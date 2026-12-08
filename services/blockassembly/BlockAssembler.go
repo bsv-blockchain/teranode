@@ -32,6 +32,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/health"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/retry"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 	"github.com/ordishs/gocore"
@@ -5039,6 +5040,12 @@ func (b *BlockAssembler) loadUnminedTransactions(ctx context.Context, isReload b
 		return err
 	}
 
+	for _, unminedTransaction := range unminedTransactions {
+		if err = b.refuseUnpositionedReload(unminedTransaction); err != nil {
+			return err
+		}
+	}
+
 	laneToday.expect(len(unminedTransactions))
 	laneToday.keep(unminedTransactions)
 
@@ -5701,6 +5708,21 @@ func (b *BlockAssembler) CheckInputValidation(ctx context.Context) (int, error) 
 	return invalidCount, nil
 }
 
+// refuseUnpositionedReload fails the unmined reload, naming the record, when lane input is strict
+// (settings.UtxoStoreSettings.LaneStrict) and tx has no valid lane position. Every live record has
+// one once the historical conversion has finished, so a record without one is a fault: added to the
+// pool, it would leave the lane bitmaps of its subtree short, and the mined step would refuse our
+// block. Below strict it refuses nothing.
+func (b *BlockAssembler) refuseUnpositionedReload(tx *utxo.UnminedTransaction) error {
+	if b.settings == nil || !b.settings.UtxoStore.LaneStrict() || lane.Valid(tx.LanePosition) {
+		return nil
+	}
+
+	lane.CountStrictRefusal(laneService, lane.StrictStoreRead, lane.StrictReasonOwnMissing, 1)
+
+	return errors.NewProcessingError("[loadUnminedTransactions] strict lane input: unmined transaction %s has no valid lane position", tx.Node.Hash.String())
+}
+
 // loadUnminedTransactionsWithDiskSort loads unmined transactions with memory
 // bounded by blockassembly_unminedTxSortBufferRecords instead of by the size of
 // the unmined set. Transactions are buffered as compact records, sorted runs are
@@ -5935,6 +5957,14 @@ func (b *BlockAssembler) loadUnminedSorted(ctx context.Context, it utxo.UnminedT
 		orderEqualCreatedAtRunsParentsFirstWithHeights(batch, validatedHeights)
 
 		batch = b.subtreeProcessor.FilterUnminedTxEra(batch, validatedHeights)
+
+		// Checked after the era filter, as the in-memory path is, so a record the template keeps
+		// out cannot fail the reload. A failed reload is retried from an empty pool.
+		for _, unminedTx := range batch {
+			if err := b.refuseUnpositionedReload(unminedTx); err != nil {
+				return err
+			}
+		}
 
 		laneToday.keepSorted(batch)
 

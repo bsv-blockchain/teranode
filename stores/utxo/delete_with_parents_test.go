@@ -158,14 +158,16 @@ func TestClearParentRefs(t *testing.T) {
 		s.AssertNotCalled(t, "Unspend", mock.Anything, mock.Anything, mock.Anything)
 	})
 
-	t.Run("tx without inputs skips unspend", func(t *testing.T) {
+	// A record trimmed or seeded to its outputs does not say what it spent, so nothing is undone.
+	t.Run("tx without inputs is refused", func(t *testing.T) {
 		tx := bt.NewTx()
 
 		s := &MockUtxostore{}
 		s.On("Get", mock.Anything, txHash, getFields).Return(&meta.Data{Tx: tx, Conflicting: true}, nil)
-		s.On("PreviousOutputsDecorate", mock.Anything, tx).Return(nil)
 
-		require.NoError(t, ClearParentRefs(ctx, s, txHash))
+		err := ClearParentRefs(ctx, s, txHash)
+		require.ErrorIs(t, err, errors.ErrProcessing)
+		s.AssertNotCalled(t, "PreviousOutputsDecorate", mock.Anything, mock.Anything)
 		s.AssertNotCalled(t, "Unspend", mock.Anything, mock.Anything, mock.Anything)
 		s.AssertNotCalled(t, "RemoveFromConflictingChildren", mock.Anything, mock.Anything)
 	})

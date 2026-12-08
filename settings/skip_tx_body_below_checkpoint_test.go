@@ -7,27 +7,27 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestSkipTxBodyBelowCheckpoint_LoaderReadsKey guards the utxoset body-skip switch against the
-// field-exists-but-loader-never-reads-it bug: a `key:` struct tag loads nothing on its own, so
-// without a getBool in NewSettings the field stays false and the documented setting is
-// silently unreadable.
-//
-// The default is false, which is also the Go zero value, so asserting the default alone would
-// pass against a loader that never ran. The honest test sets the key and reads it back.
-func TestSkipTxBodyBelowCheckpoint_LoaderReadsKey(t *testing.T) {
-	const key = "utxostore_skipTxBodyBelowCheckpoint"
+// TestBelowCheckpointSwitches_LoaderReadsKey guards each below-checkpoint switch against a key:
+// struct tag that no getBool in NewSettings reads. The default is false, the Go zero value, so
+// the test sets the key and reads it back.
+func TestBelowCheckpointSwitches_LoaderReadsKey(t *testing.T) {
+	cases := []struct {
+		key  string
+		read func(*Settings) bool
+	}{
+		{"utxostore_skipTxBodyBelowCheckpoint", func(s *Settings) bool { return s.UtxoStore.SkipTxBodyBelowCheckpoint }},
+		{"utxostore_trimExternalBelowCheckpoint", func(s *Settings) bool { return s.UtxoStore.TrimExternalBelowCheckpoint }},
+	}
 
-	require.False(t, NewSettings().UtxoStore.SkipTxBodyBelowCheckpoint,
-		"the default must be off: skipping bodies is opt-in")
+	for _, tc := range cases {
+		t.Run(tc.key, func(t *testing.T) {
+			require.False(t, tc.read(NewSettings()), "the default must be off: the switch is opt-in")
 
-	// t.Setenv rather than gocore.Config().Set, for two reasons. An environment variable wins
-	// over every settings.conf entry in gocore's lookup (config.go getInternal checks
-	// os.LookupEnv first), so the test is hermetic whatever context the run carries and needs
-	// no key.<context> dance. And t.Setenv RESTORES the previous state, where a Set has to be
-	// undone by hand and the only undo available is setting the key to "", which is a value
-	// rather than an absence and leaves the config dirty for the rest of the binary.
-	t.Setenv(key, "true")
+			// t.Setenv wins over every settings.conf entry in gocore's lookup and restores the
+			// previous state afterwards, so the test is hermetic whatever context the run carries.
+			t.Setenv(tc.key, "true")
 
-	require.True(t, NewSettings().UtxoStore.SkipTxBodyBelowCheckpoint,
-		"loader must read %s under context %q", key, gocore.Config().GetContext())
+			require.True(t, tc.read(NewSettings()), "loader must read %s under context %q", tc.key, gocore.Config().GetContext())
+		})
+	}
 }

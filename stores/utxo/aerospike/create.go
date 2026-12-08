@@ -134,7 +134,8 @@ type BatchStoreItem struct {
 	// Conflicting indicates if this transaction is conflicting with another transaction
 	conflicting bool
 
-	// proven is utxo.WithCheckpointProven: block validation's quick path created the transaction
+	// proven is utxo.WithCheckpointProven: block validation's quick path created the transaction,
+	// so an inline body may be skipped or a large transaction's external file trimmed
 	proven bool
 
 	// Locked indicates if this transaction is locked for spending
@@ -665,11 +666,17 @@ func (s *Store) sendStoreBatch(batch []*BatchStoreItem) {
 				timeStart := time.Now()
 
 				// store the tx data externally, it is not in our aerospike record
+				blob, fileType := s.externalTxBlob(bItem)
+				if fileType == fileformat.FileTypeOutputs {
+					binsToStore[0] = append(binsToStore[0], s.trimmedRecordBin(bItem.tx.Inputs))
+				}
+
 				if err = s.externalStore.Set(
 					ctx,
 					bItem.txHash[:],
-					fileformat.FileTypeTx,
-					bItem.tx.ExtendedBytes(),
+					fileType,
+					blob,
+					externalFileOverwrite(fileType)...,
 				); err != nil && !errors.Is(err, errors.ErrBlobAlreadyExists) {
 					bItem.complete(errors.NewStorageError("[sendStoreBatch] error batch writing transaction to external store [%s]", bItem.txHash.String(), err))
 					resultHandledElsewhere[idx] = true
@@ -1191,12 +1198,18 @@ func (s *Store) getBinsToStore(tx *bt.Tx, blockHeight uint32, blockIDs, blockHei
 //  4. Clears creating flag for all records
 //  5. Releases lock
 func (s *Store) StoreTransactionExternally(ctx context.Context, bItem *BatchStoreItem, binsToStore [][]*aerospike.Bin) {
+	blob, fileType := s.externalTxBlob(bItem)
+	if fileType == fileformat.FileTypeOutputs {
+		binsToStore[0] = append(binsToStore[0], s.trimmedRecordBin(bItem.tx.Inputs))
+	}
+
 	s.storeExternallyWithLock(
 		ctx,
 		bItem,
 		binsToStore,
-		bItem.tx.ExtendedBytes(),
-		fileformat.FileTypeTx,
+		blob,
+		fileType,
+		externalFileOverwrite(fileType),
 		"StoreTransactionExternally",
 	)
 }
@@ -1242,6 +1255,7 @@ func (s *Store) StorePartialTransactionExternally(ctx context.Context, bItem *Ba
 		binsToStore,
 		wrapper.Bytes(),
 		fileformat.FileTypeOutputs,
+		nil,
 		"StorePartialTransactionExternally",
 	)
 }
@@ -1475,6 +1489,7 @@ func (s *Store) storeExternallyWithLock(
 	binsToStore [][]*aerospike.Bin,
 	blobData []byte,
 	fileType fileformat.FileType,
+	fileOptions []options.FileOption,
 	funcName string,
 ) {
 	// Acquire semaphore to limit concurrent external storage operations
@@ -1549,7 +1564,8 @@ func (s *Store) storeExternallyWithLock(
 	// NOTE: Pass WithDeleteAt(0) to prevent DAH file creation. The pruner service will manage
 	// deletion of external files directly when pruning Aerospike records.
 	timeStart := time.Now()
-	if err := s.externalStore.Set(ctx, bItem.txHash[:], fileType, blobData, options.WithDeleteAt(0)); err != nil && !errors.Is(err, errors.ErrBlobAlreadyExists) {
+	writeOptions := append([]options.FileOption{options.WithDeleteAt(0)}, fileOptions...)
+	if err := s.externalStore.Set(ctx, bItem.txHash[:], fileType, blobData, writeOptions...); err != nil && !errors.Is(err, errors.ErrBlobAlreadyExists) {
 		bItem.complete(errors.NewStorageError("[%s] error writing to external store [%s]", funcName, bItem.txHash.String(), err))
 		return
 	}

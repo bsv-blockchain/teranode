@@ -3,6 +3,7 @@ package utxo
 import (
 	"context"
 
+	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
@@ -27,6 +28,18 @@ func DeleteWithParents(ctx context.Context, s Store, txHash *chainhash.Hash) err
 	return nil
 }
 
+// RequireRecordedInputs returns an error when tx, read back from a store, has no inputs. Its record
+// kept only its outputs (trimmed below the checkpoint, or seeded from a UTXO snapshot), so the
+// outputs it spent are not known: unspending nothing and deleting it, or recreating it, would leave
+// its parents' outputs spent by a transaction that no longer exists.
+func RequireRecordedInputs(tx *bt.Tx, txHash *chainhash.Hash) error {
+	if len(tx.Inputs) == 0 {
+		return errors.NewProcessingError("[%s] the store kept only the outputs of this transaction, so the outputs it spent are not known", txHash.String())
+	}
+
+	return nil
+}
+
 // ClearParentRefs removes every reference surviving parent records hold to a transaction, without
 // deleting the transaction. It unspends the outputs the transaction spent and removes the
 // transaction from the conflictingChildren list of each parent when it was marked conflicting.
@@ -44,6 +57,10 @@ func ClearParentRefs(ctx context.Context, s Store, txHash *chainhash.Hash) error
 
 	if txMeta.Tx == nil {
 		return errors.NewProcessingError("[ClearParentRefs][%s] store returned no tx, cannot unspend inputs", txHash.String())
+	}
+
+	if err = RequireRecordedInputs(txMeta.Tx, txHash); err != nil {
+		return err
 	}
 
 	if err = s.PreviousOutputsDecorate(ctx, txMeta.Tx); err != nil {
