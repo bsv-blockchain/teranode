@@ -45,13 +45,15 @@ one (pages first, the master last), or names what blocked the clear:
   create_first        on Aerospike, the record is creating with an attempt token, or rolling back.
                       Its inputs may be unspent, and its creating flag is what keeps its outputs
                       from being spent beside them, so this command is not the repair for it. The
-                      mined write's pre-flight and the pruner's creating sweep are, and both need
-                      the chain to advance: the pre-flight runs on a mined write, and the sweep is
-                      notified per block and refuses a height it has already processed. A
-                      transaction whose block keeps failing to connect therefore stalls the tip and
-                      neither runs. A retry of the transaction in block context settles the attempt
-                      without the chain advancing, so that is the route left when a node cannot get
-                      past a transaction
+                      node ends the attempt itself, and there is no command to run. While the
+                      chain advances, the mined write's pre-flight and the pruner's creating sweep
+                      end it. A block that finds the record at one of its own transactions ends it
+                      each time the node tries that block, which needs no chain advance. That
+                      block can wait for the spend lease of a crashed attempt to go stale, which
+                      takes twice utxostore_spendRollbackTimeout. One record is not ended that
+                      way: a conflict mark that stopped at a spender with no record leaves it
+                      creating and conflicting, and such a block is refused until other blocks
+                      advance the chain or free-spent-output frees the output that spender holds
   not_found           the store has no record of the transaction
   no_position, not_ready
                       at utxostore_laneMigration rows or lanes: the transaction has no lane

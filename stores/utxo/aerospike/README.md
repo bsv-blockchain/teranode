@@ -515,10 +515,12 @@ record and this command is its repair.
 That leaves the two healers above as the repair for a tokened record, and both need the chain to
 advance: the pre-flight runs on a mined write, and the sweep is notified per block and `shouldPrune`
 refuses a height it has already processed (`services/pruner/worker.go`). A transaction whose block
-keeps failing to connect therefore stalls the tip and neither healer runs. The route left is a retry
-of the transaction in block context, which settles the attempt in the validator's own call
+keeps failing to connect therefore stalls the tip and neither healer runs. That block ends the
+attempt itself, each time the node tries it, in the validator's own call
 (`utxo.SettleTentativeInTheWay`, `services/validator/Validator.go`) under the block's ignore flags,
-and so needs no chain advance.
+and so needs no chain advance and no operator command. It does not always end it on the first try:
+it leaves a record whose spender holds a live lease, which goes stale after twice
+`utxostore_spendRollbackTimeout`, and it cannot end the record of "A mark that fails" below.
 
 ### Spend lease
 
