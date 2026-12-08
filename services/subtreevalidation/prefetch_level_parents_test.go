@@ -246,13 +246,17 @@ func distinctOutpoints(level []*bt.Tx) []utxostore.Outpoint {
 	return ops
 }
 
-// A level wider than one chunk is read in sorted calls of at most parentOutputsChunkSize
-// outpoints, each asked once, with each parent's outpoints grouped.
+// A level wider than one chunk is read in sorted calls of at most
+// blockvalidation_processTxMetaUsingStore_BatchSize outpoints, each asked once.
 func Test_prefetchLevelParents_ReadsInSortedChunks(t *testing.T) {
 	server, cleanup := setupTestServer(t)
 	defer cleanup()
 
-	const children = 2*parentOutputsChunkSize + 7
+	const batchSize = 512
+
+	server.settings.BlockValidation.ProcessTxMetaUsingStoreBatchSize = batchSize
+
+	const children = 2*batchSize + 7
 
 	levelTxs := make([]missingTx, 0, children)
 	for i := 0; i < children; i++ {
@@ -270,7 +274,7 @@ func Test_prefetchLevelParents_ReadsInSortedChunks(t *testing.T) {
 	var all []utxostore.Outpoint
 
 	for _, call := range store.calls {
-		require.LessOrEqual(t, len(call), parentOutputsChunkSize)
+		require.LessOrEqual(t, len(call), batchSize)
 		require.True(t, slices.IsSortedFunc(call, compareOutpoints), "each chunk is sorted by parent, then output")
 
 		all = append(all, call...)
