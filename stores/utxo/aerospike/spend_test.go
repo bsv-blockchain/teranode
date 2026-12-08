@@ -2,6 +2,7 @@ package aerospike_test
 
 import (
 	"context"
+	"os"
 	"sync"
 	"testing"
 	"time"
@@ -687,6 +688,23 @@ func TestStore_OutpointOnlySpend(t *testing.T) {
 
 			outpointOnly := utxo.IgnoreFlags{SkipUTXOHashCheck: true}
 
+			// On the BSV fork every teranode UDF runs the C module, so the mode is on only where it
+			// proves the skip; anywhere else the store reports it off and such a spend is refused.
+			require.Equal(t, serverSkipsUtxoHash(), store.SupportsOutpointOnlySpend())
+
+			if !store.SupportsOutpointOnlySpend() {
+				fx := newTxFixtures(t)
+				_, err := store.Create(ctx, fx.tx, 101)
+				require.NoError(t, err)
+
+				spends, err := store.Spend(ctx, withoutParentOutputs(fx.spendTx), store.GetBlockHeight()+1, outpointOnly)
+				require.Error(t, err)
+				require.Len(t, spends, 1)
+				require.ErrorIs(t, spends[0].Err, errors.ErrUtxoHashMismatch, "a server without the skip refuses the spend and writes nothing")
+
+				return
+			}
+
 			utxosOf := func(t *testing.T, fx *txFixtures, vout uint32) []byte {
 				t.Helper()
 
@@ -787,6 +805,13 @@ func TestStore_OutpointOnlySpend(t *testing.T) {
 			})
 		})
 	}
+}
+
+// serverSkipsUtxoHash says whether the server under test skips the utxo hash for an outpoint-only
+// spend: stock Aerospike runs teranode.lua, which does; a fork image (TERANODE_TEST_AEROSPIKE_IMAGE)
+// does only when AEROSPIKE_EXPECT_OUTPOINT_ONLY=true says its mod-teranode reads the skip.
+func serverSkipsUtxoHash() bool {
+	return os.Getenv("TERANODE_TEST_AEROSPIKE_IMAGE") == "" || os.Getenv("AEROSPIKE_EXPECT_OUTPOINT_ONLY") == "true"
 }
 
 // withoutParentOutputs is a copy of tx whose inputs carry no parent output, as quick validation

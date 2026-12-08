@@ -3,6 +3,8 @@ package blockvalidation
 import (
 	"context"
 	"net/url"
+	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1417,4 +1419,97 @@ func TestQuickValidateBlock_StoresLaneRowsOnRealStores(t *testing.T) {
 			require.Equal(t, rowsOf(t, append(positions, lane.CoinbasePosition(block.ID))), stored, "the records' rows and the coinbase's")
 		})
 	}
+}
+
+// decorateCountingStore counts the parent outputs extendBatch asks the store to read.
+type decorateCountingStore struct {
+	utxo.Store
+
+	inputs atomic.Int64
+}
+
+func (s *decorateCountingStore) Unwrap() utxo.Store { return s.Store }
+
+func (s *decorateCountingStore) BatchPreviousOutputsDecorate(ctx context.Context, txs []*bt.Tx) error {
+	for _, tx := range txs {
+		s.inputs.Add(int64(len(tx.Inputs)))
+	}
+
+	return s.Store.BatchPreviousOutputsDecorate(ctx, txs)
+}
+
+// Below the checkpoint an Aerospike node spends a block's inputs by outpoint, so extending the
+// block reads no parent output; above it, extend still reads every parent outside the block.
+func TestQuickValidate_AerospikeOutpointOnlyReadsNoParents(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		height          uint32
+		belowCheckpoint bool
+	}{
+		{name: "below the checkpoint", height: 100, belowCheckpoint: true},
+		{name: "above the checkpoint", height: 1500},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tSettings := quickTestSettings(t, true)
+			store := &decorateCountingStore{Store: openQuickLaneAerospike(t, tSettings, false)}
+			bv := newQuickTestBlockValidation(t, tSettings, store)
+
+			// A server whose mod-teranode predates the skip does not prove it, and keeps today's path.
+			require.Equal(t, aerospikeSkipsUtxoHash(), store.SupportsOutpointOnlySpend())
+			outpointOnly := tc.belowCheckpoint && store.SupportsOutpointOnlySpend()
+
+			root, key := seedRoot(t, store, 4, "AERO_OUTPOINT_ONLY_"+tc.name)
+			extended, txs, block := quickLaneBlock(t, key, root)
+			block.Height = tc.height
+
+			require.Equal(t, outpointOnly, bv.quickValidateOutpointOnly(block))
+
+			// A block's subtree data carries its transactions unextended.
+			layout := make([][]*bt.Tx, len(extended))
+			for i, subtree := range extended {
+				for _, tx := range subtree {
+					layout[i] = append(layout[i], withoutParentOutputs(tx))
+				}
+			}
+
+			for i := range layout {
+				batch := quickLaneBatch(t, bv, block, layout, i, i+1, outpointOnly)
+				require.NoError(t, bv.createAndSpendUTXOsForBatch(context.Background(), block, batch))
+			}
+
+			if outpointOnly {
+				require.Zero(t, store.inputs.Load(), "no parent output is read below the checkpoint")
+			} else {
+				// a0, a2 and a4 spend root, which is outside the block.
+				require.Equal(t, int64(3), store.inputs.Load())
+			}
+
+			a0, a1, a2, a3, a4 := txs[0], txs[1], txs[2], txs[3], txs[4]
+			requireSpentBy(t, store, root, 0, a0)
+			requireSpentBy(t, store, root, 1, a2)
+			requireSpentBy(t, store, root, 2, a4)
+			requireSpentBy(t, store, a0, 0, a1)
+			requireSpentBy(t, store, a1, 0, a3)
+		})
+	}
+}
+
+// aerospikeSkipsUtxoHash says whether the Aerospike server under test proves the outpoint-only
+// skip: stock Aerospike runs teranode.lua, which does; a fork image (AEROSPIKE_CONTAINER_IMAGE)
+// does only when AEROSPIKE_EXPECT_OUTPOINT_ONLY=true says its mod-teranode reads the skip.
+func aerospikeSkipsUtxoHash() bool {
+	return os.Getenv("AEROSPIKE_CONTAINER_IMAGE") == "" || os.Getenv("AEROSPIKE_EXPECT_OUTPOINT_ONLY") == "true"
+}
+
+// withoutParentOutputs is a copy of tx whose inputs carry no parent output.
+func withoutParentOutputs(tx *bt.Tx) *bt.Tx {
+	clone := tx.Clone()
+	for _, input := range clone.Inputs {
+		input.PreviousTxScript = nil
+		input.PreviousTxSatoshis = 0
+	}
+
+	clone.SetExtended(false)
+
+	return clone
 }

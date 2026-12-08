@@ -99,14 +99,17 @@ func TestNativeTeranodeOpProbe_Container(t *testing.T) {
 		require.Equal(t, replayProbeUnavailable, store.probeNativeReplayProtectionVerdict(ctx, probePolicy()))
 	})
 
-	// Outpoint-only spends go native only on a dispatcher that skips the hash for them. A stock
-	// server refuses the opcode; a fork build older than the skip refuses the spend.
-	// AEROSPIKE_EXPECT_NATIVE_OUTPOINT_ONLY=true says the fork image has the skip.
+	// The outpoint-only mode is on only where the UDF route skips the hash for the spend and its
+	// undo: stock Aerospike runs teranode.lua, the fork runs mod-teranode, which must read the skip
+	// (AEROSPIKE_EXPECT_OUTPOINT_ONLY=true). Such spends go native only where the dispatcher does too.
 	t.Run("outpoint_only_probe_matches_server", func(t *testing.T) {
-		expectOutpointOnly := expectNative && os.Getenv("AEROSPIKE_EXPECT_NATIVE_OUTPOINT_ONLY") == "true"
+		expectMode := os.Getenv("AEROSPIKE_CONTAINER_IMAGE") == "" || os.Getenv("AEROSPIKE_EXPECT_OUTPOINT_ONLY") == "true"
+		expectNativeOutpointOnly := expectNative && os.Getenv("AEROSPIKE_EXPECT_OUTPOINT_ONLY") == "true"
 
-		require.Equal(t, expectOutpointOnly, store.nativeOutpointOnly.Load())
-		require.Equal(t, expectOutpointOnly, store.probeNativeOutpointOnly(ctx, probePolicy()))
+		require.Equal(t, expectMode, store.SupportsOutpointOnlySpend())
+		require.Equal(t, expectMode, store.probeOutpointOnly(ctx))
+		require.Equal(t, expectNativeOutpointOnly, store.nativeOutpointOnly.Load())
+		require.Equal(t, expectNativeOutpointOnly, store.probeNativeOutpointOnly(ctx, probePolicy()))
 	})
 
 	t.Run("replay_protection_probe_honours_cancelled_context", func(t *testing.T) {
