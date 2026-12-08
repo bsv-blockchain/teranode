@@ -120,7 +120,7 @@ func parentOutputAnswer(vout uint32, parent *bt.Tx, readErr error, external bool
 
 // externalParentOutputAnswer is parentOutputAnswer for an external parent, read as its outputs
 // only (externalParentOutputs). parent is nil when the read failed.
-func externalParentOutputAnswer(vout uint32, parent *externalOutputs, readErr error, heights []uint32, heightsErr error) utxo.ParentOutput {
+func externalParentOutputAnswer(vout uint32, parent externalOutputSource, readErr error, heights []uint32, heightsErr error) utxo.ParentOutput {
 	if parent == nil {
 		return missingParentAnswer(readErr, true)
 	}

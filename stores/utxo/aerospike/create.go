@@ -617,9 +617,9 @@ func (s *Store) sendStoreBatch(batch []*BatchStoreItem) {
 
 				setOptions := []options.FileOption{}
 
-				if err = s.externalStore.Set(
+				if err = s.writeExternalFile(
 					ctx,
-					bItem.txHash[:],
+					bItem.txHash,
 					fileformat.FileTypeOutputs,
 					wrapper.Bytes(),
 					setOptions...,
@@ -637,9 +637,9 @@ func (s *Store) sendStoreBatch(batch []*BatchStoreItem) {
 				timeStart := time.Now()
 
 				// store the tx data externally, it is not in our aerospike record
-				if err = s.externalStore.Set(
+				if err = s.writeExternalFile(
 					ctx,
-					bItem.txHash[:],
+					bItem.txHash,
 					fileformat.FileTypeTx,
 					bItem.tx.ExtendedBytes(),
 				); err != nil && !errors.Is(err, errors.ErrBlobAlreadyExists) {
@@ -1365,7 +1365,7 @@ func (s *Store) storeExternallyWithLock(
 	// NOTE: Pass WithDeleteAt(0) to prevent DAH file creation. The pruner service will manage
 	// deletion of external files directly when pruning Aerospike records.
 	timeStart := time.Now()
-	if err := s.externalStore.Set(ctx, bItem.txHash[:], fileType, blobData, options.WithDeleteAt(0)); err != nil && !errors.Is(err, errors.ErrBlobAlreadyExists) {
+	if err := s.writeExternalFile(ctx, bItem.txHash, fileType, blobData, options.WithDeleteAt(0)); err != nil && !errors.Is(err, errors.ErrBlobAlreadyExists) {
 		bItem.complete(errors.NewStorageError("[%s] error writing to external store [%s]", funcName, bItem.txHash.String(), err))
 		return
 	}

@@ -132,18 +132,30 @@ func (e *externalOutputs) measureHeldBytes() int64 {
 // two live outputs is not cached, because nothing else will ask for it. The cache is bounded by
 // heldBytes, so a parent larger than its whole budget is returned and not kept here. A parent
 // read through a reader that cannot report its size is decoded instead and not kept here: its
-// decoded copy stays in the entry-count-bounded externalOutpointsCache as before.
+// decoded copy stays in the entry-count-bounded externalOutpointsCache as before. opened, when
+// set, is the parent's file already open (readIndexedOutputs); it is read or closed here.
 func (s *Store) externalParentOutputs(ctx context.Context, previousTxHash chainhash.Hash, creationHeight uint32) (*externalOutputs, error) {
+	return s.externalParentOutputsFrom(ctx, previousTxHash, creationHeight, nil)
+}
+
+// externalParentOutputsFrom is externalParentOutputs reading from opened when it is set.
+func (s *Store) externalParentOutputsFrom(ctx context.Context, previousTxHash chainhash.Hash, creationHeight uint32, opened *openedExternal) (*externalOutputs, error) {
 	if s.externalOutputsCache == nil {
-		outputs, _, err := s.readExternalOutputs(ctx, previousTxHash, creationHeight)
+		outputs, _, err := s.readExternalOutputsFrom(ctx, previousTxHash, creationHeight, opened)
 
 		return outputs, err
 	}
 
 	key := outpointsCacheKey{txid: previousTxHash, preGenesis: creationHeight < s.settings.ChainCfgParams.GenesisActivationHeight}
 
+	// Another lookup may fill the cache first, and then this file is not read.
+	defer func() { opened.close() }()
+
 	return s.externalOutputsCache.GetOrSet(key, func() (*externalOutputs, bool, error) {
-		outputs, live, err := s.readExternalOutputs(ctx, previousTxHash, creationHeight)
+		file := opened
+		opened = nil
+
+		outputs, live, err := s.readExternalOutputsFrom(ctx, previousTxHash, creationHeight, file)
 		if err != nil {
 			return nil, false, err
 		}
@@ -165,9 +177,27 @@ func (s *Store) externalParentOutputs(ctx context.Context, previousTxHash chainh
 // transaction is hashed as it is parsed. Otherwise the lookup takes the decoding reader
 // (decodedExternalOutputs).
 func (s *Store) readExternalOutputs(ctx context.Context, previousTxHash chainhash.Hash, creationHeight uint32) (*externalOutputs, int, error) {
+	return s.readExternalOutputsFrom(ctx, previousTxHash, creationHeight, nil)
+}
+
+// readExternalOutputsFrom is readExternalOutputs reading opened, when it is set: the file already
+// open at the start of its body, read instead of opening it again, and closed here.
+func (s *Store) readExternalOutputsFrom(ctx context.Context, previousTxHash chainhash.Hash, creationHeight uint32, opened *openedExternal) (*externalOutputs, int, error) {
+	countExternalOutputRead("whole")
+
 	fileType := fileformat.FileTypeTx
 
-	reader, err := s.externalStore.GetIoReader(ctx, previousTxHash[:], fileType)
+	var (
+		reader io.ReadCloser
+		err    error
+	)
+
+	if opened != nil {
+		reader, fileType = opened.reader, opened.fileType
+	} else {
+		reader, err = s.externalStore.GetIoReader(ctx, previousTxHash[:], fileType)
+	}
+
 	if err != nil {
 		// Only absence falls back, for the reason given in readExternalTransaction.
 		if !errors.Is(err, errors.ErrNotFound) {

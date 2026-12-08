@@ -111,6 +111,11 @@ var (
 	prometheusTxMetaAerospikeMapGetExternal prometheus.Histogram
 	prometheusTxMetaAerospikeMapSetExternal prometheus.Histogram
 
+	// external parents the outpoint lookup read, by path: whole (a file read and parsed whole),
+	// indexed (a 2.0 file read by position) and indexed_reread_whole (a 2.0 file read whole after
+	// the check against the record could not settle it)
+	prometheusExternalOutputReads *prometheus.CounterVec
+
 	prometheusMetricsInitOnce sync.Once
 )
 
@@ -413,6 +418,16 @@ func _initPrometheusMetrics() {
 			Name:      "utxo_spend_expression_lua_retry_records",
 			Help:      "Number of individual records re-dispatched through Lua after being FILTERED_OUT by the expression path.",
 		},
+	)
+
+	prometheusExternalOutputReads = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "aerospike",
+			Name:      "external_output_reads",
+			Help:      "External parents the outpoint lookup read from the blob store, by path: whole, indexed, or indexed_reread_whole.",
+		},
+		[]string{"path"},
 	)
 
 	prometheusTxMetaAerospikeMapGetExternal = promauto.NewHistogram(

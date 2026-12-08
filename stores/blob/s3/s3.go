@@ -277,7 +277,11 @@ func (g *S3) SetFromReader(ctx context.Context, key []byte, fileType fileformat.
 	// Create a new buffer to hold header + content + footer
 	var buf bytes.Buffer
 
-	header := fileformat.NewHeader(fileType)
+	header, err := fileformat.NewHeaderVersion(fileType, merged.FormatVersion)
+	if err != nil {
+		return errors.NewStorageError("[S3][SetFromReader] no header for this format version", err)
+	}
+
 	if err := header.Write(&buf); err != nil {
 		return errors.NewStorageError("[S3][SetFromReader] failed to write header", err)
 	}
@@ -328,7 +332,10 @@ func (g *S3) Set(ctx context.Context, key []byte, fileType fileformat.FileType, 
 	// Prepare the full content with header and footer
 	var content []byte
 
-	header := fileformat.NewHeader(fileType)
+	header, err := fileformat.NewHeaderVersion(fileType, merged.FormatVersion)
+	if err != nil {
+		return errors.NewStorageError("[S3][Set] no header for this format version", err)
+	}
 
 	content = append(content, header.Bytes()...)
 

@@ -228,7 +228,11 @@ func (m *Memory) Set(ctx context.Context, key []byte, fileType fileformat.FileTy
 
 	var data []byte
 
-	header := fileformat.NewHeader(fileType)
+	header, err := fileformat.NewHeaderVersion(fileType, merged.FormatVersion)
+	if err != nil {
+		return errors.NewStorageError("[Memory][Set] no header for this format version", err)
+	}
+
 	data = append(data, header.Bytes()...)
 
 	data = append(data, value...)

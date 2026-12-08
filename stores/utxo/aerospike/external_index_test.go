@@ -1,0 +1,813 @@
+package aerospike
+
+import (
+	"bytes"
+	"context"
+	"encoding/binary"
+	"hash/crc32"
+	"io"
+	"math/rand/v2"
+	"net/url"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/bscript"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-chaincfg"
+	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/pkg/fileformat"
+	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/stores/blob"
+	"github.com/bsv-blockchain/teranode/stores/blob/options"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/bsv-blockchain/teranode/util/uaerospike"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/stretchr/testify/require"
+)
+
+// newIndexedStore is a store over a file blob store, whose readers can seek, as the external
+// store on a node is.
+func newIndexedStore(t testing.TB) (*Store, string) {
+	t.Helper()
+
+	chainParams := chaincfg.RegressionNetParams
+	tSettings := &settings.Settings{}
+	tSettings.ChainCfgParams = &chainParams
+
+	dir := t.TempDir()
+
+	u, err := url.Parse("file://" + dir)
+	require.NoError(t, err)
+
+	store, err := blob.NewStore(ulogger.TestLogger{}, u, options.WithDisableDAH(true))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close(context.Background()) })
+
+	cache := util.NewExpiringConcurrentCacheWithMaxWeight[externalIndexKey, *outputIndex](externalIndexCacheTTL,
+		externalIndexCacheMaxBytes, (*outputIndex).heldBytes)
+	t.Cleanup(cache.Stop)
+
+	return &Store{ctx: context.Background(), logger: ulogger.TestLogger{}, settings: tSettings, externalStore: store, externalIndexCache: cache}, dir
+}
+
+// fileMagic returns the first eight bytes of a file in dir whose name ends in suffix.
+func fileMagic(t *testing.T, dir, suffix string) string {
+	t.Helper()
+
+	var found []byte
+
+	require.NoError(t, filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(path, suffix) {
+			return err
+		}
+
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+
+		found = data[:8]
+
+		return nil
+	}))
+	require.NotNil(t, found, "no %s file in %s", suffix, dir)
+
+	return string(found)
+}
+
+// variedParent has outputs whose scripts run from empty to a few hundred bytes, so the runs
+// between index entries differ in length.
+func variedParent(t testing.TB, outputs int) *bt.Tx {
+	t.Helper()
+
+	tx := fanOutParent(t, 0)
+
+	for i := 0; i < outputs; i++ {
+		script := bscript.Script(bytes.Repeat([]byte{byte(i)}, (i*37)%300))
+		tx.AddOutput(&bt.Output{Satoshis: uint64(i) * 3, LockingScript: &script})
+	}
+
+	return tx
+}
+
+func TestOutputIndex_ReadsEachOutputAsTheWholeFileHasIt(t *testing.T) {
+	last := func(n int) uint32 { return uint32(n - 1) } //nolint:gosec // test sizes
+
+	cases := []struct {
+		name     string
+		tx       *bt.Tx
+		fileType fileformat.FileType
+		skip     map[int]bool
+	}{
+		{name: "tx of 200 outputs", tx: variedParent(t, 200), fileType: fileformat.FileTypeTx},
+		{name: "tx of exactly one stride", tx: variedParent(t, outputIndexStride), fileType: fileformat.FileTypeTx},
+		{name: "tx of one output past a stride", tx: variedParent(t, outputIndexStride+1), fileType: fileformat.FileTypeTx},
+		{name: "tx of one output", tx: fanOutParent(t, 1), fileType: fileformat.FileTypeTx},
+		{name: "outputs file", tx: variedParent(t, 200), fileType: fileformat.FileTypeOutputs},
+		{
+			name: "outputs file missing whole runs", tx: variedParent(t, 200), fileType: fileformat.FileTypeOutputs,
+			skip: skipRange(2, 150),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, dir := newIndexedStore(t)
+			ctx := context.Background()
+			txid := *tc.tx.TxIDChainHash()
+
+			body := tc.tx.ExtendedBytes()
+			if tc.fileType == fileformat.FileTypeOutputs {
+				body = outputsBlob(tc.tx, tc.skip)
+			}
+
+			require.NoError(t, s.writeExternalFile(ctx, &txid, tc.fileType, body))
+			require.Equal(t, map[fileformat.FileType]string{fileformat.FileTypeTx: "T-2.0   ", fileformat.FileTypeOutputs: "O-2.0   "}[tc.fileType],
+				fileMagic(t, dir, "."+tc.fileType.String()))
+
+			n := len(tc.tx.Outputs)
+			vouts := []uint32{0, outputIndexStride - 1, outputIndexStride, outputIndexStride + 1, last(n), last(n) + 1, 1 << 20}
+
+			outputs, handled, _, err := s.readIndexedOutputs(ctx, txid, vouts)
+			require.NoError(t, err)
+			require.True(t, handled)
+
+			for _, vout := range vouts {
+				got, asked := outputs[vout]
+				require.True(t, asked, "output %d", vout)
+
+				if int(vout) >= n || tc.skip[int(vout)] {
+					require.Nil(t, got, "output %d", vout)
+					continue
+				}
+
+				require.NotNil(t, got, "output %d", vout)
+				require.Equal(t, tc.tx.Outputs[vout].Satoshis, got.Satoshis, "output %d", vout)
+				require.Equal(t, []byte(*tc.tx.Outputs[vout].LockingScript), []byte(*got.LockingScript), "output %d", vout)
+			}
+
+			// The whole-file readers read the body and never the index after it.
+			whole, _, err := s.readExternalOutputs(ctx, txid, postGenesisHeight)
+			require.NoError(t, err)
+
+			decoded, _, err := s.readExternalTransaction(ctx, txid, true)
+			require.NoError(t, err)
+
+			for i := 0; i < n; i++ {
+				if tc.skip[i] {
+					continue
+				}
+
+				require.Equal(t, tc.tx.Outputs[i].Satoshis, whole.output(uint32(i)).Satoshis, "output %d", i) //nolint:gosec // test sizes
+				require.Equal(t, tc.tx.Outputs[i].Satoshis, decoded.Outputs[i].Satoshis, "output %d", i)
+			}
+
+			if tc.fileType == fileformat.FileTypeTx {
+				require.Equal(t, txid, *decoded.TxIDChainHash())
+
+				inpoints, err := s.GetTxInpointsFromExternalStore(ctx, txid)
+				require.NoError(t, err)
+				require.Len(t, inpoints.ParentTxHashes, 1)
+			}
+		})
+	}
+}
+
+func skipRange(from, to int) map[int]bool {
+	skip := make(map[int]bool, to-from)
+	for i := from; i < to; i++ {
+		skip[i] = true
+	}
+
+	return skip
+}
+
+// A 1.0 file, and a store whose reader cannot seek, are read whole as before, from the reader the
+// lookup already opened.
+func TestReadIndexedOutputs_LeavesWhatItCannotReadByPosition(t *testing.T) {
+	ctx := context.Background()
+	tx := variedParent(t, 100)
+	txid := *tx.TxIDChainHash()
+
+	v1, _ := newIndexedStore(t)
+	require.NoError(t, v1.externalStore.Set(ctx, txid[:], fileformat.FileTypeTx, tx.ExtendedBytes()))
+
+	unseekable := newExternalOutputsStore(t)
+	require.NoError(t, unseekable.writeExternalFile(ctx, &txid, fileformat.FileTypeTx, tx.ExtendedBytes()))
+
+	for name, s := range map[string]*Store{"1.0 file": v1, "reader with no header in front of it": unseekable} {
+		t.Run(name, func(t *testing.T) {
+			_, handled, opened, err := s.readIndexedOutputs(ctx, txid, []uint32{0})
+			require.NoError(t, err)
+			require.False(t, handled)
+			require.NotNil(t, opened)
+
+			whole, _, err := s.readExternalOutputsFrom(ctx, txid, postGenesisHeight, opened)
+			require.NoError(t, err)
+			require.Equal(t, tx.Outputs[99].Satoshis, whole.output(99).Satoshis)
+		})
+	}
+
+	_, handled, opened, err := v1.readIndexedOutputs(ctx, chainhash.Hash{1}, []uint32{0})
+	require.NoError(t, err)
+	require.False(t, handled)
+	require.Nil(t, opened, "no file: the whole read opens it and reports it")
+}
+
+// rewriteIndex rewrites the index after body with change applied to its footer, and the crc put
+// right again unless keepCRC.
+func rewriteIndex(t *testing.T, body []byte, fileType fileformat.FileType, change func(footer []byte), keepCRC bool) []byte {
+	t.Helper()
+
+	index, ok := outputIndexFor(fileType, body)
+	require.True(t, ok)
+
+	footer := index[:len(index)-outputIndexTrailerBytes]
+	change(footer)
+
+	if !keepCRC {
+		crc := crc32.Checksum(footer[:len(footer)-4], outputIndexCRCTable)
+		binary.LittleEndian.PutUint32(footer[len(footer)-4:], crc)
+	}
+
+	return index
+}
+
+// A footer that does not describe its body is a storage error, never a wrong or missing output.
+func TestReadIndexedOutputs_RefusesACorruptIndex(t *testing.T) {
+	tx := variedParent(t, 200)
+	body := tx.ExtendedBytes()
+
+	cases := []struct {
+		name  string
+		index func(t *testing.T) []byte
+	}{
+		{name: "checksum", index: func(t *testing.T) []byte {
+			return rewriteIndex(t, body, fileformat.FileTypeTx, func(f []byte) { f[12]++ }, true)
+		}},
+		{name: "stride zero", index: func(t *testing.T) []byte {
+			return rewriteIndex(t, body, fileformat.FileTypeTx, func(f []byte) { binary.LittleEndian.PutUint32(f[4:], 0) }, false)
+		}},
+		{name: "entries out of order", index: func(t *testing.T) []byte {
+			return rewriteIndex(t, body, fileformat.FileTypeTx, func(f []byte) { binary.LittleEndian.PutUint32(f[16:], 0) }, false)
+		}},
+		{name: "more outputs than entries", index: func(t *testing.T) []byte {
+			return rewriteIndex(t, body, fileformat.FileTypeTx, func(f []byte) { binary.LittleEndian.PutUint32(f[0:], 1000) }, false)
+		}},
+		{name: "outputs end past the body", index: func(t *testing.T) []byte {
+			return rewriteIndex(t, body, fileformat.FileTypeTx, func(f []byte) { binary.LittleEndian.PutUint32(f[8:], uint32(len(body)+1)) }, false) //nolint:gosec // test sizes
+		}},
+		{name: "entry inside an output", index: func(t *testing.T) []byte {
+			return rewriteIndex(t, body, fileformat.FileTypeTx, func(f []byte) {
+				binary.LittleEndian.PutUint32(f[16:], binary.LittleEndian.Uint32(f[16:])+3)
+			}, false)
+		}},
+		{name: "trailer", index: func(t *testing.T) []byte {
+			index, _ := outputIndexFor(fileformat.FileTypeTx, body)
+			index[len(index)-1]++
+
+			return index
+		}},
+		{name: "no index at all", index: func(t *testing.T) []byte { return nil }},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _ := newIndexedStore(t)
+			ctx := context.Background()
+			txid := *tx.TxIDChainHash()
+
+			file := io.NopCloser(io.MultiReader(bytes.NewReader(body), bytes.NewReader(tc.index(t))))
+			require.NoError(t, s.externalStore.SetFromReader(ctx, txid[:], fileformat.FileTypeTx, file, options.WithFormatVersion(fileformat.FormatVersion2)))
+
+			outputs, handled, _, err := s.readIndexedOutputs(ctx, txid, []uint32{1, 70, 199})
+			require.True(t, handled)
+
+			if tc.name == "entry inside an output" {
+				// The run is misaligned, so what it parses is not output 70; the hash check
+				// against the record is what refuses it (TestCheckIndexedOutputs).
+				if err == nil {
+					require.NotEqual(t, tx.Outputs[70].Satoshis, outputs[70].Satoshis)
+				}
+
+				return
+			}
+
+			require.Error(t, err)
+			require.True(t, errors.Is(err, errors.ErrStorageError), "got %v", err)
+			require.Nil(t, outputs)
+		})
+	}
+}
+
+// A run holding a script longer than maxOutputIndexSpanRead is read output by output.
+func TestReadIndexedOutputs_ReadsAroundALargeScript(t *testing.T) {
+	tx := fanOutParent(t, 10)
+	large := bscript.Script(bytes.Repeat([]byte{0x6a}, maxOutputIndexSpanRead+1))
+	tx.Outputs[4].LockingScript = &large
+
+	s, _ := newIndexedStore(t)
+	ctx := context.Background()
+	txid := *tx.TxIDChainHash()
+
+	require.NoError(t, s.writeExternalFile(ctx, &txid, fileformat.FileTypeTx, tx.ExtendedBytes()))
+
+	outputs, handled, _, err := s.readIndexedOutputs(ctx, txid, []uint32{3, 4, 9})
+	require.NoError(t, err)
+	require.True(t, handled)
+
+	for _, vout := range []uint32{3, 4, 9} {
+		require.Equal(t, tx.Outputs[vout].Satoshis, outputs[vout].Satoshis)
+		require.Equal(t, []byte(*tx.Outputs[vout].LockingScript), []byte(*outputs[vout].LockingScript))
+	}
+}
+
+// A body the writer cannot index is written as a 1.0 file, which every reader reads whole.
+func TestOutputIndexFor_RefusesBodiesItCannotIndex(t *testing.T) {
+	tx := variedParent(t, 70)
+	txid := *tx.TxIDChainHash()
+
+	descending := outputsBlob(tx, nil)
+	// Swap the first two records' indexes: 1 then 0.
+	binary.LittleEndian.PutUint32(descending[40:], 1)
+	second := 40 + outputsRecordBytes + len(*tx.Outputs[0].LockingScript)
+	binary.LittleEndian.PutUint32(descending[second:], 0)
+
+	cases := []struct {
+		name     string
+		fileType fileformat.FileType
+		body     []byte
+	}{
+		{name: "tx with a byte after its locktime", fileType: fileformat.FileTypeTx, body: append(tx.ExtendedBytes(), 0)},
+		{name: "truncated tx", fileType: fileformat.FileTypeTx, body: tx.ExtendedBytes()[:100]},
+		{name: "outputs file whose indexes fall", fileType: fileformat.FileTypeOutputs, body: descending},
+		{name: "outputs file with a byte past its records", fileType: fileformat.FileTypeOutputs, body: append(outputsBlob(tx, nil), 0)},
+		{name: "another file type", fileType: fileformat.FileTypeBlock, body: tx.ExtendedBytes()},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, ok := outputIndexFor(tc.fileType, tc.body)
+			require.False(t, ok)
+
+			if tc.fileType == fileformat.FileTypeBlock {
+				return
+			}
+
+			s, dir := newIndexedStore(t)
+			require.NoError(t, s.writeExternalFile(context.Background(), &txid, tc.fileType, tc.body))
+			require.Equal(t, map[fileformat.FileType]string{fileformat.FileTypeTx: "T-1.0   ", fileformat.FileTypeOutputs: "O-1.0   "}[tc.fileType],
+				fileMagic(t, dir, "."+tc.fileType.String()))
+		})
+	}
+}
+
+// The record decides which outputs exist and the file supplies their bytes.
+func TestCheckIndexedOutputs(t *testing.T) {
+	tx := mixedParent(t)
+	txid := *tx.TxIDChainHash()
+	const preGenesis = preGenesisHeight
+
+	hashOf := func(vout uint32) []byte {
+		h, err := util.UTXOHashFromOutput(&txid, tx.Outputs[vout], vout)
+		require.NoError(t, err)
+
+		return h[:]
+	}
+
+	spent := func(vout uint32) []byte { return append(hashOf(vout), make([]byte, 36)...) }
+
+	type slot struct {
+		value   interface{}
+		missing bool
+		err     error
+	}
+
+	cases := []struct {
+		name        string
+		height      uint32
+		outputs     indexedOutputs
+		slots       map[uint32]slot
+		wantOutputs map[uint32]bool
+		wantWhole   bool
+		wantErr     bool
+	}{
+		{name: "kept output with its hash", height: postGenesisHeight, outputs: indexedOutputs{0: tx.Outputs[0]},
+			slots: map[uint32]slot{0: {value: hashOf(0)}}, wantOutputs: map[uint32]bool{0: true}},
+		{name: "spent slot carries the hash first", height: postGenesisHeight, outputs: indexedOutputs{1: tx.Outputs[1]},
+			slots: map[uint32]slot{1: {value: spent(1)}}, wantOutputs: map[uint32]bool{1: true}},
+		{name: "past the end, no slot", height: postGenesisHeight, outputs: indexedOutputs{99: nil},
+			slots: map[uint32]slot{99: {}}, wantOutputs: map[uint32]bool{99: false}},
+		{name: "dropped by the era, no slot", height: preGenesis, outputs: indexedOutputs{3: tx.Outputs[3]},
+			slots: map[uint32]slot{3: {}}, wantOutputs: map[uint32]bool{3: false}},
+		{name: "wrong bytes for the hash", height: postGenesisHeight, outputs: indexedOutputs{0: tx.Outputs[1]},
+			slots: map[uint32]slot{0: {value: hashOf(0)}}, wantErr: true},
+		{name: "malformed slot", height: postGenesisHeight, outputs: indexedOutputs{0: tx.Outputs[0]},
+			slots: map[uint32]slot{0: {value: []byte{1, 2}}}, wantErr: true},
+		{name: "page read failed", height: postGenesisHeight, outputs: indexedOutputs{0: tx.Outputs[0]},
+			slots: map[uint32]slot{0: {err: errors.NewStorageError("read failed")}}, wantErr: true},
+		{name: "kept output with no slot", height: postGenesisHeight, outputs: indexedOutputs{0: tx.Outputs[0]},
+			slots: map[uint32]slot{0: {}}, wantWhole: true},
+		{name: "no output where the record has a hash", height: postGenesisHeight, outputs: indexedOutputs{0: nil},
+			slots: map[uint32]slot{0: {value: hashOf(0)}}, wantWhole: true},
+		{name: "era drops an output the record holds", height: preGenesis, outputs: indexedOutputs{3: tx.Outputs[3]},
+			slots: map[uint32]slot{3: {value: hashOf(3)}}, wantWhole: true},
+		{name: "page record missing", height: postGenesisHeight, outputs: indexedOutputs{0: tx.Outputs[0]},
+			slots: map[uint32]slot{0: {missing: true}}, wantWhole: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			slotOf := func(vout uint32) (interface{}, bool, error) {
+				s := tc.slots[vout]
+				return s.value, s.missing, s.err
+			}
+
+			verified, whole, err := checkIndexedOutputs(txid, tc.outputs, slotOf, tc.height, chaincfg.RegressionNetParams.GenesisActivationHeight)
+
+			if tc.wantErr {
+				require.Error(t, err)
+				require.True(t, errors.Is(err, errors.ErrStorageError), "got %v", err)
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, tc.wantWhole, whole)
+
+			if whole {
+				require.Nil(t, verified)
+				return
+			}
+
+			for vout, present := range tc.wantOutputs {
+				require.Equal(t, present, verified.output(vout) != nil, "output %d", vout)
+			}
+		})
+	}
+}
+
+// A parent with more outputs than one Aerospike record holds is external. Its 2.0 file is read
+// by position and every output checked against the utxo hash in its page record, on a real server.
+func TestParentOutputsForValidation_ReadsA20FileByPosition(t *testing.T) {
+	ctx := context.Background()
+	tSettings := test.CreateBaseTestSettings(t)
+	dir := t.TempDir()
+
+	store, client := newSharedTestStore(t, ulogger.NewErrorTestLogger(t), tSettings, "&externalStore=file://"+dir)
+	batchSize := uint32(tSettings.UtxoStore.UtxoBatchSize) //nolint:gosec // a positive setting
+	outputs := 2*int(batchSize) + 44
+	last := uint32(outputs - 1) //nolint:gosec // test sizes
+	vouts := []uint32{0, 1, outputIndexStride - 1, outputIndexStride, batchSize - 1, batchSize, last, last + 1}
+
+	// Each case has a parent of its own, since a parent read whole stays in the cache.
+	createParent := func(t *testing.T) (*bt.Tx, chainhash.Hash) {
+		t.Helper()
+
+		parent := fanOutParent(t, outputs)
+		parent.LockTime = NextUniqueLockTime()
+		parent.Inputs[0].PreviousTxSatoshis = 1e9 // covers the outputs, for the fee check at create
+		parentHash := *parent.TxIDChainHash()
+
+		_, err := store.Create(ctx, parent, 100)
+		require.NoError(t, err)
+		require.Equal(t, "T-2.0   ", fileMagic(t, dir, parentHash.String()+".tx"))
+
+		// A spent output's slot carries the spender after the utxo hash.
+		child := bt.NewTx()
+		require.NoError(t, child.From(parentHash.String(), 1, parent.Outputs[1].LockingScript.String(), parent.Outputs[1].Satoshis))
+		child.AddOutput(&bt.Output{Satoshis: 1, LockingScript: parent.Outputs[1].LockingScript})
+		_, err = store.Spend(ctx, child, 101)
+		require.NoError(t, err)
+
+		return parent, parentHash
+	}
+
+	reads := func(path string) float64 {
+		return testutil.ToFloat64(prometheusExternalOutputReads.WithLabelValues(path))
+	}
+
+	lookup := func(t *testing.T, parentHash chainhash.Hash, vouts ...uint32) []utxo.ParentOutput {
+		t.Helper()
+
+		outpoints := make([]utxo.Outpoint, len(vouts))
+		for i, vout := range vouts {
+			outpoints[i] = utxo.Outpoint{TxID: parentHash, Vout: vout}
+		}
+
+		answers, err := store.ParentOutputsForValidation(ctx, outpoints)
+		require.NoError(t, err)
+
+		return answers
+	}
+
+	requireAnswers := func(t *testing.T, parent *bt.Tx, answers []utxo.ParentOutput, vouts []uint32) {
+		t.Helper()
+
+		for i, vout := range vouts {
+			require.NoError(t, answers[i].Err, "output %d", vout)
+
+			if vout > last {
+				require.Equal(t, utxo.ParentOutputNoSuchIndex, answers[i].Status, "output %d", vout)
+				continue
+			}
+
+			require.Equal(t, parent.Outputs[vout].Satoshis, answers[i].Satoshis, "output %d", vout)
+			require.Equal(t, []byte(*parent.Outputs[vout].LockingScript), []byte(*answers[i].LockingScript), "output %d", vout)
+		}
+	}
+
+	t.Run("by position", func(t *testing.T) {
+		parent, parentHash := createParent(t)
+		indexed, whole := reads("indexed"), reads("whole")
+
+		requireAnswers(t, parent, lookup(t, parentHash, vouts...), vouts)
+		require.Greater(t, reads("indexed"), indexed)
+		require.Equal(t, whole, reads("whole"), "no parent was read whole")
+	})
+
+	t.Run("wrong bytes are a storage error", func(t *testing.T) {
+		parent, parentHash := createParent(t)
+
+		changed := parent.Clone()
+		changed.Outputs[5].Satoshis++
+		require.NoError(t, store.writeExternalFile(ctx, &parentHash, fileformat.FileTypeTx, changed.ExtendedBytes(), options.WithAllowOverwrite(true)))
+
+		answers := lookup(t, parentHash, 5)
+		require.Error(t, answers[0].Err)
+		require.True(t, errors.Is(answers[0].Err, errors.ErrStorageError), "got %v", answers[0].Err)
+
+		requireAnswers(t, parent, lookup(t, parentHash, 6), []uint32{6})
+	})
+
+	t.Run("a missing page record is read whole", func(t *testing.T) {
+		parent, parentHash := createParent(t)
+
+		key, err := aerospike.NewKey(store.namespace, store.setName, uaerospike.CalculateKeySource(&parentHash, last, int(batchSize)))
+		require.NoError(t, err)
+
+		_, err = client.Delete(nil, key)
+		require.NoError(t, err)
+
+		reread := reads("indexed_reread_whole")
+
+		requireAnswers(t, parent, lookup(t, parentHash, last), []uint32{last})
+		require.Greater(t, reads("indexed_reread_whole"), reread)
+	})
+
+	t.Run("a 1.0 file is read whole", func(t *testing.T) {
+		parent, parentHash := createParent(t)
+
+		require.NoError(t, store.externalStore.Set(ctx, parentHash[:], fileformat.FileTypeTx, parent.ExtendedBytes(), options.WithAllowOverwrite(true)))
+		require.Equal(t, "T-1.0   ", fileMagic(t, dir, parentHash.String()+".tx"))
+
+		whole := reads("whole")
+
+		requireAnswers(t, parent, lookup(t, parentHash, vouts...), vouts)
+		require.Greater(t, reads("whole"), whole)
+	})
+}
+
+// countingStore counts the files a benchmark opens and the bytes it reads from them.
+type countingStore struct {
+	blob.Store
+
+	opens, read atomic.Int64
+}
+
+func (c *countingStore) GetIoReader(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...options.FileOption) (io.ReadCloser, error) {
+	reader, err := c.Store.GetIoReader(ctx, key, fileType, opts...)
+	if err != nil {
+		return nil, err
+	}
+
+	c.opens.Add(1)
+
+	return &countingReader{ReadCloser: reader, read: &c.read}, nil
+}
+
+func (c *countingStore) reset() {
+	c.opens.Store(0)
+	c.read.Store(0)
+}
+
+// countingReader counts what is read through it and passes Seek on, as the file store's reader does.
+type countingReader struct {
+	io.ReadCloser
+
+	read *atomic.Int64
+}
+
+func (r *countingReader) Read(p []byte) (int, error) {
+	n, err := r.ReadCloser.Read(p)
+	r.read.Add(int64(n))
+
+	return n, err
+}
+
+func (r *countingReader) Seek(offset int64, whence int) (int64, error) {
+	seeker, ok := r.ReadCloser.(io.Seeker)
+	if !ok {
+		return 0, errors.NewProcessingError("reader cannot seek")
+	}
+
+	return seeker.Seek(offset, whence)
+}
+
+// p2pkhFanOut is a parent of outputs 25-byte P2PKH outputs, the shape of the 6.2 MB parents
+// mainnet-aero read at 894,462.
+func p2pkhFanOut(tb testing.TB, outputs int) *bt.Tx {
+	tb.Helper()
+
+	tx := fanOutParent(tb, 0)
+	tx.Inputs[0].PreviousTxSatoshis = 1e12
+
+	for i := 0; i < outputs; i++ {
+		script := bscript.Script{0x76, 0xa9, 0x14, byte(i), byte(i >> 8), byte(i >> 16), 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 0x88, 0xac}
+		tx.AddOutput(&bt.Output{Satoshis: uint64(546 + i), LockingScript: &script}) //nolint:gosec // test sizes
+	}
+
+	return tx
+}
+
+const benchParentOutputs = 182_701
+
+// One output of a 182,701-output parent: read whole, as today, against one lookup by position.
+func BenchmarkExternalOutputLookup_LargeParent(b *testing.B) {
+	ctx := context.Background()
+
+	s, _ := newIndexedStore(b)
+	counts := &countingStore{Store: s.externalStore}
+	s.externalStore = counts
+
+	parent := p2pkhFanOut(b, benchParentOutputs)
+	txid := *parent.TxIDChainHash()
+	require.NoError(b, s.writeExternalFile(ctx, &txid, fileformat.FileTypeTx, parent.ExtendedBytes()))
+
+	vout := uint32(benchParentOutputs/2 + 17)
+	want := parent.Outputs[vout].Satoshis
+
+	report := func(b *testing.B) {
+		b.ReportMetric(float64(counts.read.Load())/float64(b.N), "read-B/op")
+		b.ReportMetric(float64(counts.opens.Load())/float64(b.N), "opens/op")
+	}
+
+	b.Run("whole", func(b *testing.B) {
+		b.ReportAllocs()
+		counts.reset()
+
+		for i := 0; i < b.N; i++ {
+			outputs, _, err := s.readExternalOutputs(ctx, txid, postGenesisHeight)
+			require.NoError(b, err)
+			require.Equal(b, want, outputs.output(vout).Satoshis)
+		}
+
+		report(b)
+	})
+
+	indexed := func(b *testing.B, coldFooter bool) {
+		b.ReportAllocs()
+		counts.reset()
+
+		for i := 0; i < b.N; i++ {
+			if coldFooter {
+				b.StopTimer()
+				s.externalIndexCache.Stop()
+				s.externalIndexCache = util.NewExpiringConcurrentCacheWithMaxWeight[externalIndexKey, *outputIndex](externalIndexCacheTTL,
+					externalIndexCacheMaxBytes, (*outputIndex).heldBytes)
+				b.StartTimer()
+			}
+
+			outputs, handled, _, err := s.readIndexedOutputs(ctx, txid, []uint32{vout})
+			require.NoError(b, err)
+			require.True(b, handled)
+			require.Equal(b, want, outputs.output(vout).Satoshis)
+		}
+
+		report(b)
+	}
+
+	b.Run("indexed, footer cached", func(b *testing.B) { indexed(b, false) })
+	b.Run("indexed, footer not cached", func(b *testing.B) { indexed(b, true) })
+}
+
+// The shape of the 894,462 thrash: 200 parents of 182,701 outputs, their lookups interleaved at
+// random, against the whole read with the default 256 MiB cache, which holds about 28 of them.
+func BenchmarkExternalOutputLookup_Replay894462(b *testing.B) {
+	const (
+		parents        = 200
+		lookups        = 2_000
+		voutsPerLookup = 4
+	)
+
+	ctx := context.Background()
+
+	s, _ := newIndexedStore(b)
+	counts := &countingStore{Store: s.externalStore}
+	s.externalStore = counts
+
+	parent := p2pkhFanOut(b, benchParentOutputs)
+	txids := make([]chainhash.Hash, parents)
+
+	for i := range txids {
+		parent.Inputs[0].PreviousTxOutIndex = uint32(i) //nolint:gosec // test sizes
+		txids[i] = *parent.TxIDChainHash()
+		require.NoError(b, s.writeExternalFile(ctx, &txids[i], fileformat.FileTypeTx, parent.ExtendedBytes()))
+	}
+
+	type step struct {
+		txid  chainhash.Hash
+		vouts []uint32
+	}
+
+	random := rand.New(rand.NewPCG(894_462, 1)) //nolint:gosec // a fixed replay, not a secret
+	plan := make([]step, lookups)
+
+	for i := range plan {
+		vouts := make([]uint32, voutsPerLookup)
+		for v := range vouts {
+			vouts[v] = uint32(random.IntN(benchParentOutputs)) //nolint:gosec // test sizes
+		}
+
+		plan[i] = step{txid: txids[i%parents], vouts: vouts}
+	}
+
+	random.Shuffle(len(plan), func(i, j int) { plan[i], plan[j] = plan[j], plan[i] })
+
+	replay := func(b *testing.B, lookup func(step) error) {
+		b.ReportAllocs()
+		counts.reset()
+
+		var (
+			peak  uint64
+			stats runtime.MemStats
+		)
+
+		runtime.GC()
+		b.ResetTimer()
+
+		for i := 0; i < b.N; i++ {
+			for n, next := range plan {
+				require.NoError(b, lookup(next))
+
+				if n%50 == 0 {
+					runtime.ReadMemStats(&stats)
+					peak = max(peak, stats.HeapInuse)
+				}
+			}
+		}
+
+		b.ReportMetric(float64(counts.opens.Load())/float64(b.N), "opens/op")
+		b.ReportMetric(float64(counts.read.Load())/float64(b.N)/(1<<20), "read-MiB/op")
+		b.ReportMetric(float64(peak)/(1<<20), "peak-heap-MiB")
+	}
+
+	b.Run("whole, 256 MiB cache", func(b *testing.B) {
+		s.externalOutputsCache = util.NewExpiringConcurrentCacheWithMaxWeight[outpointsCacheKey, *externalOutputs](10*time.Second, 256<<20, (*externalOutputs).heldBytes)
+		defer func() {
+			s.externalOutputsCache.Stop()
+			s.externalOutputsCache = nil
+		}()
+
+		replay(b, func(next step) error {
+			outputs, err := s.externalParentOutputs(ctx, next.txid, postGenesisHeight)
+			if err != nil {
+				return err
+			}
+
+			for _, vout := range next.vouts {
+				if outputs.output(vout) == nil {
+					return errors.NewProcessingError("output %d missing", vout)
+				}
+			}
+
+			return nil
+		})
+	})
+
+	b.Run("indexed", func(b *testing.B) {
+		replay(b, func(next step) error {
+			outputs, handled, _, err := s.readIndexedOutputs(ctx, next.txid, next.vouts)
+			if err != nil {
+				return err
+			}
+
+			if !handled || len(outputs) != len(slices.Compact(slices.Sorted(slices.Values(next.vouts)))) {
+				return errors.NewProcessingError("lookup not answered by position")
+			}
+
+			return nil
+		})
+	})
+}

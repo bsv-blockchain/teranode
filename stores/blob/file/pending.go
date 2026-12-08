@@ -85,7 +85,14 @@ func (s *File) NewPendingFile(_ context.Context, fileType fileformat.FileType, o
 			dst = io.MultiWriter(p.w, p.hasher)
 		}
 
-		if err = fileformat.NewHeader(fileType).Write(dst); err != nil {
+		header, err := fileformat.NewHeaderVersion(fileType, merged.FormatVersion)
+		if err != nil {
+			p.Abort()
+
+			return nil, errors.NewStorageError("[File][NewPendingFile] no header for this format version", err)
+		}
+
+		if err = header.Write(dst); err != nil {
 			p.Abort()
 
 			return nil, errors.NewStorageError("[File][NewPendingFile] failed to write header", err)

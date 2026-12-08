@@ -16,6 +16,21 @@ import (
 // go test -v -tags test_util ./test/...
 
 func TestExpiringConcurrentCacheGetOrSet(t *testing.T) {
+	t.Run("get reads without filling", func(t *testing.T) {
+		cache := NewExpiringConcurrentCache[int, int](time.Minute)
+		t.Cleanup(cache.Stop)
+
+		_, found := cache.Get(1)
+		require.False(t, found)
+
+		_, err := cache.GetOrSet(1, func() (int, bool, error) { return 7, true, nil })
+		require.NoError(t, err)
+
+		value, found := cache.Get(1)
+		require.True(t, found)
+		require.Equal(t, 7, value)
+	})
+
 	t.Run("value is already in the cache", func(t *testing.T) {
 		cache := NewExpiringConcurrentCache[chainhash.Hash, int](120 * time.Second)
 		key, err := chainhash.NewHashFromStr("1")

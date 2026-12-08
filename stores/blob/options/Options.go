@@ -55,6 +55,10 @@ type Options struct {
 	ExtendOnly bool
 	// SkipHeader determines if the file header should be skipped for easier CLI readability
 	SkipHeader bool
+
+	// FormatVersion selects the header magic a write gives the file (fileformat.NewHeaderVersion).
+	// Zero is each file type's default magic.
+	FormatVersion int
 	// PersistSubDir is a subdirectory for persistent storage in tiered storage models
 	PersistSubDir string
 	// LongtermStoreURL is the URL for a longterm storage backend in tiered storage models
@@ -252,6 +256,15 @@ func WithSubDirectory(subDirectory string) FileOption {
 func WithAllowOverwrite(allowOverwrite bool) FileOption {
 	return func(s *Options) {
 		s.AllowOverwrite = allowOverwrite
+	}
+}
+
+// WithFormatVersion makes a write give the file the header of format version for its file type
+// (fileformat.NewHeaderVersion). A store refuses the write when the file type has no such version.
+// It sets only the header: the caller writes the body that version describes.
+func WithFormatVersion(version int) FileOption {
+	return func(s *Options) {
+		s.FormatVersion = version
 	}
 }
 

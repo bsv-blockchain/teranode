@@ -78,6 +78,14 @@ func (c *ExpiringConcurrentCache[K, V]) Stop() {
 	c.cache.Stop()
 }
 
+// Get returns the value cached for key, without fetching it or waiting for a fetch in flight.
+func (c *ExpiringConcurrentCache[K, V]) Get(key K) (V, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+
+	return c.cache.Get(key)
+}
+
 // GetOrSet retrieves a value from the cache or fetches it using the provided function.
 // If multiple goroutines request the same key simultaneously, only one fetch operation occurs.
 // The fetchFunc returns (value, shouldCache, error) where shouldCache determines if the result is cached.
