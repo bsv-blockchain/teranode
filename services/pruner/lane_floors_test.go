@@ -507,59 +507,60 @@ type stallingClient struct {
 	blockchain.ClientI
 }
 
-func (stallingClient) GetBlockHeader(ctx context.Context, _ *chainhash.Hash) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
+// stall waits for the context to end and returns its error with T's zero value.
+func stall[T any](ctx context.Context) (T, error) {
 	<-ctx.Done()
-	return nil, nil, ctx.Err()
+
+	var zero T
+
+	return zero, ctx.Err()
+}
+
+func (stallingClient) GetBlockHeader(ctx context.Context, _ *chainhash.Hash) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
+	_, err := stall[struct{}](ctx)
+	return nil, nil, err
 }
 
 func (stallingClient) GetBlockHeaders(ctx context.Context, _ *chainhash.Hash, _ uint64) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error) {
-	<-ctx.Done()
-	return nil, nil, ctx.Err()
+	_, err := stall[struct{}](ctx)
+	return nil, nil, err
 }
 
 func (stallingClient) GetBlockByID(ctx context.Context, _ uint64) (*model.Block, error) {
-	<-ctx.Done()
-	return nil, ctx.Err()
+	return stall[*model.Block](ctx)
 }
 
 func (stallingClient) CheckBlockIsAncestorOfBlock(ctx context.Context, _ []uint32, _ *chainhash.Hash) (bool, error) {
-	<-ctx.Done()
-	return false, ctx.Err()
+	return stall[bool](ctx)
 }
 
 func (stallingClient) LaneMapRows(ctx context.Context, _ uint32) ([]lane.MapRow, error) {
-	<-ctx.Done()
-	return nil, ctx.Err()
+	return stall[[]lane.MapRow](ctx)
 }
 
 func (stallingClient) LaneMapRowsEndingAboveFloors(ctx context.Context, _ []lane.RowsAbove) ([]lane.BlockMapRow, error) {
-	<-ctx.Done()
-	return nil, ctx.Err()
+	return stall[[]lane.BlockMapRow](ctx)
 }
 
 func (stallingClient) NewestLaneFloors(ctx context.Context, _ uint32) ([]lane.StoredFloor, error) {
-	<-ctx.Done()
-	return nil, ctx.Err()
+	return stall[[]lane.StoredFloor](ctx)
 }
 
 func (stallingClient) LaneFloorAnchors(ctx context.Context, _ uint32) ([]lane.FloorAnchor, error) {
-	<-ctx.Done()
-	return nil, ctx.Err()
+	return stall[[]lane.FloorAnchor](ctx)
 }
 
 func (stallingClient) LaneFloor(ctx context.Context, _ uint8, _ uint32) (*lane.StoredFloor, error) {
-	<-ctx.Done()
-	return nil, ctx.Err()
+	return stall[*lane.StoredFloor](ctx)
 }
 
 func (stallingClient) LaneLateRows(ctx context.Context) (uint64, error) {
-	<-ctx.Done()
-	return 0, ctx.Err()
+	return stall[uint64](ctx)
 }
 
 func (stallingClient) InsertLaneFloors(ctx context.Context, _ *chainhash.Hash, _ uint64, _ []lane.Floor) error {
-	<-ctx.Done()
-	return ctx.Err()
+	_, err := stall[struct{}](ctx)
+	return err
 }
 
 // Every call the floor run makes gives up after laneFloorCallTimeout, so a stalled blockchain service

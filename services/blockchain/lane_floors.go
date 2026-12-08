@@ -25,6 +25,9 @@ import (
 // anchor need not go in one call.
 
 // laneFloorsToProto encodes floors for an InsertLaneFloors request. The bytes are shared.
+// laneOutOfRange is the refusal of a lane number past a byte.
+const laneOutOfRange = "lane %d is out of range"
+
 func laneFloorsToProto(floors []lane.Floor) []*blockchain_api.LaneFloor {
 	out := make([]*blockchain_api.LaneFloor, len(floors))
 
@@ -188,7 +191,7 @@ func (b *Blockchain) GetLaneMapRowsEndingAbove(req *blockchain_api.GetLaneMapRow
 	defer deferFn()
 
 	if req.GetLane() > lane.MaxLane {
-		return errors.WrapGRPC(errors.NewInvalidArgumentError("lane %d is out of range", req.GetLane()))
+		return errors.WrapGRPC(errors.NewInvalidArgumentError(laneOutOfRange, req.GetLane()))
 	}
 
 	rows, err := b.store.LaneMapRowsEndingAbove(ctx, uint8(req.GetLane()), req.GetAbove(), req.GetMaxHeight()) //nolint:gosec // checked above
@@ -276,7 +279,7 @@ func (b *Blockchain) GetLaneFloor(ctx context.Context, req *blockchain_api.GetLa
 	defer deferFn()
 
 	if req.GetLane() > lane.MaxLane {
-		return nil, errors.WrapGRPC(errors.NewInvalidArgumentError("lane %d is out of range", req.GetLane()))
+		return nil, errors.WrapGRPC(errors.NewInvalidArgumentError(laneOutOfRange, req.GetLane()))
 	}
 
 	f, err := b.store.LaneFloor(ctx, uint8(req.GetLane()), req.GetAnchorBlockId()) //nolint:gosec // checked above
@@ -330,7 +333,7 @@ func (b *Blockchain) GetLaneMapRowsEndingAboveFloors(req *blockchain_api.GetLane
 
 	for i, r := range req.GetBounds() {
 		if r.GetLane() > lane.MaxLane {
-			return errors.WrapGRPC(errors.NewInvalidArgumentError("lane %d is out of range", r.GetLane()))
+			return errors.WrapGRPC(errors.NewInvalidArgumentError(laneOutOfRange, r.GetLane()))
 		}
 
 		bounds[i] = lane.RowsAbove{Lane: uint8(r.GetLane()), Above: r.GetAbove(), MaxHeight: r.GetMaxHeight()} //nolint:gosec // checked above
