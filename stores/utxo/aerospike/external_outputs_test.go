@@ -79,6 +79,22 @@ func (s *cancelledLeaderReads) GetIoReader(ctx context.Context, key []byte, file
 	return s.Store.GetIoReader(ctx, key, fileType, opts...)
 }
 
+// cancelledReads fails its first cancelled reads with context.Canceled, as a cancelled cache
+// leader's read hands its error to the callers waiting on it.
+type cancelledReads struct {
+	blob.Store
+	reads     atomic.Int32
+	cancelled int32
+}
+
+func (s *cancelledReads) GetIoReader(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...options.FileOption) (io.ReadCloser, error) {
+	if s.reads.Add(1) <= s.cancelled {
+		return nil, context.Canceled
+	}
+
+	return s.Store.GetIoReader(ctx, key, fileType, opts...)
+}
+
 // fanOutParent is a parent with outputs P2PKH-like outputs, each script and value distinct.
 // Every spendable output is cheap to build, so a test can make one as large as a mainnet
 // fan-out transaction.
@@ -445,6 +461,23 @@ func TestExternalParentOutputs_Caches(t *testing.T) {
 			require.Error(t, err)
 		})
 	}
+
+	t.Run("an active caller reads again after every cancelled leader", func(t *testing.T) {
+		s := newExternalOutputsStore(t)
+		reader := &cancelledReads{Store: s.externalStore, cancelled: 2}
+		s.externalStore = reader
+		s.externalOutputsCache = util.NewExpiringConcurrentCacheWithMaxWeight[outpointsCacheKey, *externalOutputs](10*time.Second, 1<<20, (*externalOutputs).heldBytes)
+		t.Cleanup(s.externalOutputsCache.Stop)
+
+		parent := fanOutParent(t, 2)
+		parentHash := *parent.TxIDChainHash()
+		require.NoError(t, s.externalStore.Set(ctx, parentHash[:], fileformat.FileTypeTx, parent.ExtendedBytes()))
+
+		outputs, err := s.externalParentOutputs(ctx, parentHash, postGenesisHeight)
+		require.NoError(t, err)
+		require.NotNil(t, outputs.output(0))
+		require.Equal(t, int32(3), reader.reads.Load(), "two cancelled reads, then one that succeeds")
+	})
 
 	t.Run("an active caller retries after the cache leader is cancelled", func(t *testing.T) {
 		s := newExternalOutputsStore(t)

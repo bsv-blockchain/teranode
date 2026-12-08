@@ -147,14 +147,14 @@ func (s *Store) externalParentOutputs(ctx context.Context, previousTxHash chainh
 		return outputs, live >= 2, nil
 	}
 
-	outputs, err := s.externalOutputsCache.GetOrSet(key, fetch)
-	if err != nil && ctx.Err() == nil && (errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
-		// A cancelled cache leader can pass its error to a still-active waiter.
-		// Its flight has ended, so the active caller can start a fresh read.
-		return s.externalOutputsCache.GetOrSet(key, fetch)
+	for {
+		outputs, err := s.externalOutputsCache.GetOrSet(key, fetch)
+		if err == nil || ctx.Err() != nil || !(errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+			return outputs, err
+		}
+		// A cancelled cache leader passed its error to this still-active caller.
+		// Its flight has ended, so read again, however many leaders were cancelled.
 	}
-
-	return outputs, err
 }
 
 // readExternalOutputs reads the external blob of previousTxHash and keeps its outputs as
