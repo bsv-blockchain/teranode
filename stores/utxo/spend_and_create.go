@@ -122,6 +122,36 @@ type LaneSpender interface {
 	SpendWithLanePosition(ctx context.Context, tx *bt.Tx, blockHeight uint32, position uint64, ignoreFlags IgnoreFlags) ([]*Spend, error)
 }
 
+// MultiSpender is a store that makes the spend-only calls of many transactions as one call, so it
+// can send the spends of one parent record together. Result i is what transaction i's own
+// spend-only SpendAndCreate gives: its spends, each with its own answer, and its error. Transaction
+// i records positions[i] in each parent's slot when positions is not nil and positions[i] is not
+// lane.None, and the options' LanePosition otherwise. Of the options, only IgnoreFlags and
+// LanePosition apply.
+type MultiSpender interface {
+	SpendMulti(ctx context.Context, txs []*bt.Tx, blockHeight uint32, positions []uint64, opts ...CreateOption) []SpendMultiResult
+}
+
+// SpendMultiResult is one transaction's outcome in MultiSpender.SpendMulti.
+type SpendMultiResult struct {
+	Spends []*Spend
+	Err    error
+}
+
+// CheckSpendOnlyPosition checks the lane position a spend-only call records in each parent's slot:
+// lane.None, a record's position, or lane.CheckpointSpender.
+func CheckSpendOnlyPosition(position uint64) error {
+	if position == lane.None {
+		return nil
+	}
+
+	if err := lane.CheckSpenderPosition(position); err != nil {
+		return errors.NewInvalidArgumentError("[CheckSpendOnlyPosition] spender lane position", err)
+	}
+
+	return nil
+}
+
 // SequentialSpendAndCreate implements the Store.SpendAndCreate contract as the
 // original two-call sequence: spend the inputs, create the outputs, and roll the
 // spends back (with retries) when the create definitely failed. Concrete stores
@@ -204,8 +234,8 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 		// that has already written the record, as a below-checkpoint list's second wave has, names
 		// that record's position so its spends record it in each parent's slot. Quick validation
 		// names lane.CheckpointSpender for a transaction it stores no record for.
-		if err := lane.CheckSpenderPosition(options.LanePosition); err != nil {
-			return nil, nil, errors.NewInvalidArgumentError("[SequentialSpendAndCreate] spender lane position", err)
+		if err := CheckSpendOnlyPosition(options.LanePosition); err != nil {
+			return nil, nil, err
 		}
 
 		spender = options.LanePosition

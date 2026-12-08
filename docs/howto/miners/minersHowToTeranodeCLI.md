@@ -38,10 +38,12 @@ Usage: teranode-cli <command> [options]
     remainderbench       Benchmark processRemainderTransactionsAndDequeue with CPU and memory profiling
     resetblockassembly   Reset block assembly state
     rewindblockchain     Rewind blockchain DB, UTXO store and subtree blobs to Block Assembly's persisted height (DESTRUCTIVE, node must be stopped)
+    rewrite-body-records Rewrite Aerospike records mined below the checkpoint without their transaction body (node must be stopped)
     seeder               Seeder
     setfsmstate          Set the FSM State
     settings             Settings
     subtreebench         Benchmark SubtreeProcessor throughput with CPU and memory profiling
+    trim-external-txs    Convert Aerospike's external .tx files below the checkpoint to outputs-only files (node must be stopped)
     txmapbench           Benchmark CreateTransactionMap with CPU and memory profiling
     utxopersister        Utxo Persister
     validate-utxo-set    Validate UTXO set file
@@ -134,6 +136,12 @@ Usage: teranode-cli <command> [options]
 |                      | (issue 1768), from a healthy peer              | `--scan` - Walk unmined txs and queue absent parents             |
 |                      | (FSM IDLE, other services stopped)             | `--dry-run` - Print the plan, write nothing (default: true)      |
 |                      |                                                | `--force-live` - Proceed when FSM is not IDLE (DANGEROUS)        |
+| `rewrite-body-records`| Rewrite Aerospike records mined below the     | `--dry-run` - Print the saving, write nothing                    |
+|                      | checkpoint without their transaction body      | `--min-avail-pct` - Pause writes below this (default: 8)        |
+|                      | (node must be stopped; Aerospike only)         | `--start-avail-pct` - Refuse to start below this (default: 14)  |
+| `trim-external-txs`  | Convert external .tx files below the           | `--dry-run` - Check every file, convert nothing                  |
+|                      | checkpoint to outputs-only files               | `--workers` - Files converted at once (default: 8)              |
+|                      | (node must be stopped; Aerospike only)         | `--limit` - Stop after this many files (default: 0 = all)       |
 
 ### Interactive Tools
 
@@ -440,6 +448,58 @@ progress, so stop the services before rewinding.
 A step-by-step operator runbook is not published yet. Until it is, do not run
 this against a production node without working through those preconditions
 yourself.
+
+### Rewrite Body Records
+
+```bash
+teranode-cli rewrite-body-records [options]
+```
+
+Aerospike UTXO store only. `utxostore_skipTxBodyBelowCheckpoint` affects new creates only; this
+command backfills the records written before it was on. A record mined only on blocks at or below
+the highest hardcoded checkpoint the stored best chain holds, and on at least one block of that
+chain, loses its inputs bin and the outputs nothing can spend. `--help` lists the records it skips.
+
+Stop teranode first. Do not run it on a node that ever synced with the catch-up checkpoint override
+(`blockvalidation_catchup_checkpoint_hash` and `_height`); while the override is set it rewrites
+nothing.
+
+Options:
+
+- `--dry-run`: Write nothing; print what a run would save
+- `--from-partition`, `--partitions`: The range of the 4,096 partitions to scan (default: all); a stopped run prints the values that finish its range
+- `--workers`: Partitions scanned at once (default: 16, at most 1024)
+- `--start-avail-pct`: Refuse to start below this `data_avail_pct` (default: 14)
+- `--min-avail-pct`: Pause writes below this `data_avail_pct` (default: 8)
+- `--pause-timeout`: Stop after writes have paused this long (default: 10m)
+
+The run writes each record's new copy before Aerospike's defrag frees the old one, so set the two
+free-space options with the namespace's `stop-writes-avail-pct` in mind; with it at 0 they are the
+only guard.
+
+### Trim External Transactions
+
+```bash
+teranode-cli trim-external-txs [options]
+```
+
+Aerospike UTXO store only. It converts the full transaction files (`.tx`) in the external blob
+store into outputs-only files (`.outputs`), for transactions mined only on blocks at or below the
+highest hardcoded checkpoint the stored best chain holds. `utxostore_trimExternalBelowCheckpoint`
+affects new creates only; this command is the backfill. A transaction with more than 1,024 inputs
+keeps no parent references: its record gets the marker `utxostore_skipTxBodyBelowCheckpoint` writes.
+`--help` lists the records it skips.
+
+Stop teranode first. The command opens the blockchain store (`blockchain_store`) to find the
+checkpoint, and stops with an error when the stored chain holds none. Do not run it on a node that
+ever synced with the catch-up checkpoint override (`blockvalidation_catchup_checkpoint_hash` and
+`_height`); while the override is set it trims nothing. Files are taken largest first.
+
+Options:
+
+- `--dry-run`: Check every file and report what would be converted; it converts no file and changes no transaction record. Opening the blockchain and Aerospike stores still makes their normal startup writes (in Aerospike: the Lua module, any missing indexes, probe records and the layout marker)
+- `--workers`: Files converted at once (default: 8)
+- `--limit`: Stop after this many files (default: 0, all)
 
 ### Logs (Interactive Log Viewer)
 
