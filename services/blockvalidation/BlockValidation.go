@@ -2043,10 +2043,14 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 			return nil
 		}
 
-		// Only a write that left records unmarked and found nothing else (model.MinedWriteIncompleteKey).
+		// Only a write that left records unmarked and found nothing else (model.MinedWriteIncompleteKey),
+		// and whose records name no unstored block: such an id is a heal cut part way, which only the
+		// failure path below finishes.
 		if hasErrorMarker(err, model.MinedWriteIncompleteKey) {
-			if marked, markErr := u.markMinedIfLaneRowsStored(ctx, block, blockHeaderMeta); markErr != nil || marked {
-				return markErr
+			if unstored, idsErr := u.recordsNameAnUnstoredBlock(ctx, queried.ids()); idsErr == nil && !unstored {
+				if marked, markErr := u.markMinedIfLaneRowsStored(ctx, block, blockHeaderMeta); markErr != nil || marked {
+					return markErr
+				}
 			}
 		}
 

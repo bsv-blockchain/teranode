@@ -377,17 +377,28 @@ func (r *ancestorQueryRecorder) ids() []uint32 {
 // during an earlier heal. Its records can all exist with their inputs unspent, which no missing
 // record would show. ids are the ones setMined's slow path asked about, empty in normal running.
 func (u *BlockValidation) healIfRecordsNameAnUnstoredBlock(ctx context.Context, blockHash *chainhash.Hash, ids []uint32) error {
+	unstored, err := u.recordsNameAnUnstoredBlock(ctx, ids)
+	if err != nil || !unstored {
+		return err
+	}
+
+	_, err = u.healIncompleteQuickValidation(ctx, blockHash, true)
+
+	return err
+}
+
+// recordsNameAnUnstoredBlock reports whether one of ids, the ones setMined's slow path asked about,
+// has no stored block.
+func (u *BlockValidation) recordsNameAnUnstoredBlock(ctx context.Context, ids []uint32) (bool, error) {
 	for _, id := range ids {
 		if _, err := u.blockchainClient.GetBlockByID(ctx, uint64(id)); err == nil {
 			continue
 		} else if !errors.Is(err, errors.ErrBlockNotFound) {
-			return err
+			return false, err
 		}
 
-		_, err := u.healIncompleteQuickValidation(ctx, blockHash, true)
-
-		return err
+		return true, nil
 	}
 
-	return nil
+	return false, nil
 }

@@ -1070,7 +1070,7 @@ func Test_updateTxMinedStatus_Internal(t *testing.T) {
 		mockStore.On("SetMinedMulti", mock.Anything, mock.Anything, mock.Anything).
 			Return(map[chainhash.Hash][]uint32(nil), errors.NewNetworkTimeoutError("simulated timeout")).Once()
 
-		err := updateTxMinedStatus(ctx, logger, tSettings, mockStore, block, 15, map[uint32]bool{}, true, nil, false)
+		err := updateTxMinedStatus(ctx, logger, tSettings, mockStore, block, 15, map[uint32]bool{9: true}, true, nil, false)
 
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to set mined status for")
@@ -1129,7 +1129,6 @@ func Test_updateTxMinedStatus_Internal(t *testing.T) {
 
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to set mined status for 1 batches and 1 coverage gap(s) detected")
-		assert.True(t, minedWriteIncomplete(err))
 		mockStore.AssertExpectations(t)
 	})
 
@@ -1142,6 +1141,7 @@ func Test_updateTxMinedStatus_Internal(t *testing.T) {
 	}{
 		{name: "a transaction already on our chain beside a failed batch", ids: []uint32{15, 9}, chainIDs: map[uint32]bool{9: true}},
 		{name: "an older block id with no blockchain client to check it", ids: []uint32{15, 3}, chainIDs: map[uint32]bool{9: true}},
+		{name: "an empty list of the chain's block ids, which skips the check", ids: []uint32{15, 9}, chainIDs: map[uint32]bool{}},
 	} {
 		t.Run(c.name+" is not marked as only unmarked records", func(t *testing.T) {
 			freshSettings := test.CreateBaseTestSettings(t)

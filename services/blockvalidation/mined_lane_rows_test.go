@@ -117,13 +117,14 @@ func (s *minedResultUtxoStore) SetMinedMulti(ctx context.Context, hashes []*chai
 	return ids, nil
 }
 
-// ancestorCheckFailsChain fails the mined write's check against older blocks.
-type ancestorCheckFailsChain struct {
+// ancestorCheckChain answers the mined write's check against older blocks with no ancestor and err.
+type ancestorCheckChain struct {
 	blockchain.ClientI
+	err error
 }
 
-func (c *ancestorCheckFailsChain) CheckBlockIsAncestorOfBlock(context.Context, []uint32, *chainhash.Hash) (bool, error) {
-	return false, errors.NewServiceError("the older-block check is down")
+func (c *ancestorCheckChain) CheckBlockIsAncestorOfBlock(context.Context, []uint32, *chainhash.Hash) (bool, error) {
+	return false, c.err
 }
 
 type minedKillBlobStore struct {
@@ -698,7 +699,17 @@ func TestMinedStepRowsRule(t *testing.T) {
 			prepare: func(t *testing.T, f quickLaneCommitFixture) {
 				storeWithRowsButNoCoinbaseRow(t, f)
 				f.bv.utxoStore = &minedResultUtxoStore{Store: f.bv.utxoStore, extra: 1 << 30}
-				f.bv.blockchainClient = &ancestorCheckFailsChain{ClientI: f.bv.blockchainClient}
+				f.bv.blockchainClient = &ancestorCheckChain{ClientI: f.bv.blockchainClient, err: errors.NewServiceError("the older-block check is down")}
+			},
+			rows: true,
+		},
+		{
+			// A record naming an id no stored block holds is a heal cut part way, as is an unmarked one.
+			name: "a block whose rows are stored at mined_set generation 0, a record naming an unstored block's id, is not marked",
+			prepare: func(t *testing.T, f quickLaneCommitFixture) {
+				storeWithRowsButNoCoinbaseRow(t, f)
+				f.bv.utxoStore = &minedResultUtxoStore{Store: f.bv.utxoStore, extra: 1 << 30, replace: true}
+				f.bv.blockchainClient = &ancestorCheckChain{ClientI: f.bv.blockchainClient}
 			},
 			rows: true,
 		},

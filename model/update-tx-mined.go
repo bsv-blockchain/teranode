@@ -161,9 +161,9 @@ func initWorker(tSettings *settings.Settings) {
 }
 
 // MinedWriteIncompleteKey is set to true in the data of the error UpdateTxMinedStatus returns when
-// some records were not marked and nothing else was found: the batches that succeeded hold no
-// transaction already on our chain, and the check against older blocks ran. The transactions of the
-// batches that failed are not checked.
+// some records were not marked and nothing else was found: the batches that succeeded were checked
+// against a non-empty list of the chain's block ids and hold no transaction already on our chain, and
+// the check against older blocks ran. The transactions of the batches that failed are not checked.
 const MinedWriteIncompleteKey = "mined_write_incomplete"
 
 func UpdateTxMinedStatus(ctx context.Context, logger ulogger.Logger, tSettings *settings.Settings, txMetaStore txMinedStatus,
@@ -470,7 +470,7 @@ func updateTxMinedStatus(ctx context.Context, logger ulogger.Logger, tSettings *
 	}
 
 	if writeErr != nil {
-		if blockInvalidError == nil && !unsetMined && (len(oldBlockIDs) == 0 || blockchainClient != nil) {
+		if blockInvalidError == nil && !unsetMined && len(chainBlockIDsMap) > 0 && (len(oldBlockIDs) == 0 || blockchainClient != nil) {
 			writeErr.SetData(MinedWriteIncompleteKey, true)
 		}
 
