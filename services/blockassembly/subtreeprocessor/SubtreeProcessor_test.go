@@ -5184,28 +5184,6 @@ func TestAwaitStoreResults_RejectsSuccessAfterDeadline(t *testing.T) {
 	}
 }
 
-// A drain that starts with a full open subtree rotates it and places the queued tx in the next
-// one; it must not leave the tx in currentTxMap without a subtree.
-func TestDequeueDuringBlockMovement_FullOpenSubtree(t *testing.T) {
-	stp, _, _, _ := newResetWALTestProcessor(t, false)
-
-	full := installFullOpenSubtree(t, stp)
-
-	queued := chainhash.HashH([]byte("queued-behind-a-full-subtree"))
-	stp.queue.enqueueBatch(
-		[]subtreepkg.Node{{Hash: queued, Fee: 1, SizeInBytes: 1}},
-		[]*subtreepkg.TxInpoints{inpointsPtr()},
-	)
-
-	require.NoError(t, stp.dequeueDuringBlockMovement(nil, nil, nil, true))
-
-	require.True(t, stp.currentTxMap.Exists(queued))
-	require.Len(t, stp.chainedSubtrees, 1, "the full subtree is rotated")
-	require.Same(t, full, stp.chainedSubtrees[0], "the subtree that was open is the one chained")
-	require.Len(t, stp.currentSubtree.Load().Nodes, 1, "the new open subtree holds the queued tx")
-	require.Equal(t, queued, stp.currentSubtree.Load().Nodes[0].Hash)
-}
-
 // installFullOpenSubtree makes a complete four-leaf subtree, coinbase placeholder first, the open one.
 func installFullOpenSubtree(t *testing.T, stp *SubtreeProcessor) *subtreepkg.Subtree {
 	t.Helper()
@@ -5224,47 +5202,94 @@ func installFullOpenSubtree(t *testing.T, stp *SubtreeProcessor) *subtreepkg.Sub
 	return full
 }
 
+// addPath adds nodes to the open subtree through one production entry point and reports the
+// skipNotification it expects to go out with a rotated subtree: the dequeue loop has no caller's.
+type addPath struct {
+	name  string
+	skips []bool
+	add   func(t *testing.T, stp *SubtreeProcessor, nodes []subtreepkg.Node, skip bool) (wantSkip bool)
+}
+
+func addPaths() []addPath {
+	both := []bool{true, false}
+
+	return []addPath{
+		{"addNode", both, func(t *testing.T, stp *SubtreeProcessor, nodes []subtreepkg.Node, skip bool) bool {
+			for _, node := range nodes {
+				require.NoError(t, stp.addNode(node, inpointsPtr(), skip))
+			}
+
+			return skip
+		}},
+		{"addNodePreValidated", both, func(t *testing.T, stp *SubtreeProcessor, nodes []subtreepkg.Node, skip bool) bool {
+			for _, node := range nodes {
+				require.NoError(t, stp.addNodePreValidated(node, 0, skip))
+			}
+
+			return skip
+		}},
+		{"AddNodesDirectly", both, func(t *testing.T, stp *SubtreeProcessor, nodes []subtreepkg.Node, skip bool) bool {
+			txs := make([]*utxo.UnminedTransaction, len(nodes))
+			for i := range nodes {
+				txs[i] = &utxo.UnminedTransaction{Node: &nodes[i], TxInpoints: inpointsPtr()}
+			}
+
+			require.NoError(t, stp.AddNodesDirectly(txs, skip))
+
+			return skip
+		}},
+		{"parallelBuildRemainderSubtrees", both, func(t *testing.T, stp *SubtreeProcessor, nodes []subtreepkg.Node, skip bool) bool {
+			for _, node := range nodes {
+				stp.currentTxMap.SetIfNotExists(node.Hash, inpointsPtr())
+			}
+
+			require.NoError(t, stp.parallelBuildRemainderSubtrees(t.Context(), nodes, nil, skip))
+
+			return skip
+		}},
+		{"dequeueDuringBlockMovement", both, func(t *testing.T, stp *SubtreeProcessor, nodes []subtreepkg.Node, skip bool) bool {
+			ptrs := make([]*subtreepkg.TxInpoints, len(nodes))
+			for i := range ptrs {
+				ptrs[i] = inpointsPtr()
+			}
+
+			stp.queue.enqueueBatch(nodes, ptrs)
+			require.NoError(t, stp.dequeueDuringBlockMovement(nil, nil, nil, skip))
+
+			for _, node := range nodes {
+				require.True(t, stp.currentTxMap.Exists(node.Hash))
+			}
+
+			return skip
+		}},
+		// the loop passes no skipNotification of its own, so there is one run
+		{"dequeue loop", []bool{false}, func(t *testing.T, stp *SubtreeProcessor, nodes []subtreepkg.Node, _ bool) bool {
+			before := stp.txCount.Load()
+
+			stp.Start(t.Context())
+
+			ptrs := make([]*subtreepkg.TxInpoints, len(nodes))
+			for i := range ptrs {
+				ptrs[i] = inpointsPtr()
+			}
+
+			stp.queue.enqueueBatch(nodes, ptrs)
+
+			// txCount is bumped after the batch is placed, so it orders the reads below
+			require.Eventually(t, func() bool { return stp.txCount.Load() == before+uint64(len(nodes)) }, 10*time.Second, 5*time.Millisecond)
+
+			return false
+		}},
+	}
+}
+
 // Every path that adds a tx to the open subtree rotates a full one first: the tx lands in the
 // next subtree, the full one is chained once, nothing is lost, and the caller's skipNotification
 // goes out with the rotated subtree.
 func TestFullOpenSubtree_EveryAddPathRotatesFirst(t *testing.T) {
-	// each path reports the skipNotification it is expected to send: the dequeue loop has no caller's
-	type addPath func(t *testing.T, stp *SubtreeProcessor, node subtreepkg.Node, skip bool) (wantSkip bool)
-
-	paths := map[string]addPath{
-		"addNode": func(t *testing.T, stp *SubtreeProcessor, node subtreepkg.Node, skip bool) bool {
-			require.NoError(t, stp.addNode(node, inpointsPtr(), skip))
-			return skip
-		},
-		"addNodePreValidated": func(t *testing.T, stp *SubtreeProcessor, node subtreepkg.Node, skip bool) bool {
-			require.NoError(t, stp.addNodePreValidated(node, 0, skip))
-			return skip
-		},
-		"AddNodesDirectly": func(t *testing.T, stp *SubtreeProcessor, node subtreepkg.Node, skip bool) bool {
-			require.NoError(t, stp.AddNodesDirectly([]*utxo.UnminedTransaction{{Node: &node, TxInpoints: inpointsPtr()}}, skip))
-			return skip
-		},
-		"parallelBuildRemainderSubtrees": func(t *testing.T, stp *SubtreeProcessor, node subtreepkg.Node, skip bool) bool {
-			stp.currentTxMap.SetIfNotExists(node.Hash, inpointsPtr())
-			require.NoError(t, stp.parallelBuildRemainderSubtrees(t.Context(), []subtreepkg.Node{node}, nil, skip))
-			return skip
-		},
-		"dequeue loop": func(t *testing.T, stp *SubtreeProcessor, node subtreepkg.Node, _ bool) bool {
-			before := stp.txCount.Load()
-
-			stp.Start(t.Context())
-			stp.queue.enqueueBatch([]subtreepkg.Node{node}, []*subtreepkg.TxInpoints{inpointsPtr()})
-
-			// txCount is bumped after the batch is placed, so it orders the reads below
-			require.Eventually(t, func() bool { return stp.txCount.Load() == before+1 }, 10*time.Second, 5*time.Millisecond)
-
-			return false
-		},
-	}
-
-	for name, add := range paths {
-		for _, skip := range []bool{true, false} {
-			t.Run(fmt.Sprintf("%s/skipNotification=%v", name, skip), func(t *testing.T) {
+	for _, path := range addPaths() {
+		for _, skip := range path.skips {
+			t.Run(fmt.Sprintf("%s/skipNotification=%v", path.name, skip), func(t *testing.T) {
 				stp, _, _, _ := newResetWALTestProcessor(t, false)
 				sent := make(chan NewSubtreeRequest, 1)
 				stp.newSubtreeChan = sent
@@ -5273,7 +5298,7 @@ func TestFullOpenSubtree_EveryAddPathRotatesFirst(t *testing.T) {
 
 				node := subtreepkg.Node{Hash: chainhash.HashH([]byte("behind-a-full-subtree")), Fee: 1, SizeInBytes: 1}
 
-				wantSkip := add(t, stp, node, skip)
+				wantSkip := path.add(t, stp, []subtreepkg.Node{node}, skip)
 
 				require.Len(t, stp.chainedSubtrees, 1, "the full subtree is chained once")
 				require.Same(t, full, stp.chainedSubtrees[0])
@@ -5287,6 +5312,54 @@ func TestFullOpenSubtree_EveryAddPathRotatesFirst(t *testing.T) {
 				req := <-sent
 				req.ErrChan <- nil
 				require.Equal(t, wantSkip, req.SkipNotification)
+			})
+		}
+	}
+}
+
+// An open subtree installed by Duplicate() has a slice capacity below its leaf count. Whatever
+// its capacity, every subtree chained from it holds exactly its leaf count, and later adds chain.
+func TestDuplicatedOpenSubtree_EveryAddPathKeepsLeafCount(t *testing.T) {
+	for _, path := range addPaths() {
+		for _, filled := range []int{1, 2, 3} {
+			t.Run(fmt.Sprintf("%s/filled=%d", path.name, filled), func(t *testing.T) {
+				stp, _, _, _ := newResetWALTestProcessor(t, false)
+
+				// the storage worker answers each chained subtree
+				sent := make(chan NewSubtreeRequest, 16)
+				stp.newSubtreeChan = sent
+
+				go func() {
+					for {
+						select {
+						case req := <-sent:
+							req.ErrChan <- nil
+						case <-t.Context().Done():
+							return
+						}
+					}
+				}()
+
+				full := installFullOpenSubtree(t, stp)
+				full.Nodes = full.Nodes[:filled]
+				stp.currentSubtree.Store(full.Duplicate())
+
+				nodes := make([]subtreepkg.Node, 9)
+				for i := range nodes {
+					nodes[i] = subtreepkg.Node{Hash: chainhash.HashH([]byte{byte(i), 0xd1}), Fee: 1, SizeInBytes: 1}
+				}
+
+				path.add(t, stp, nodes, true)
+
+				total := 0
+				for _, st := range stp.chainedSubtrees {
+					require.Equal(t, 4, st.Length(), "a chained subtree holds its leaf count")
+
+					total += st.Length()
+				}
+
+				total += stp.currentSubtree.Load().Length()
+				require.Equal(t, filled+len(nodes), total, "no node is lost")
 			})
 		}
 	}
@@ -5311,9 +5384,22 @@ func TestPlaceNodeAt_OpenSubtreeWithRoomIsNotRotated(t *testing.T) {
 
 	require.NoError(t, err)
 	require.True(t, placed)
-	require.Empty(t, stp.chainedSubtrees)
-	require.Same(t, dup, stp.currentSubtree.Load())
-	require.Equal(t, node.Hash, dup.Nodes[3].Hash)
+	require.Equal(t, node.Hash, dup.Nodes[3].Hash, "the node went into the subtree that had room")
+
+	// the append grew the capacity past the leaf count; the later adds still chain
+	for i := range 2 {
+		next := subtreepkg.Node{Hash: chainhash.HashH([]byte{byte(i), 0xd2}), Fee: 1, SizeInBytes: 1}
+		placed, err = stp.placeNode(next, inpointsPtr(), true)
+
+		require.NoError(t, err)
+		require.True(t, placed)
+	}
+
+	require.Len(t, stp.chainedSubtrees, 1)
+	require.Same(t, dup, stp.chainedSubtrees[0])
+	require.Equal(t, 4, dup.Length())
+	require.Equal(t, 2, stp.currentSubtree.Load().Length())
+	require.Equal(t, 4, stp.currentSubtree.Load().Size(), "the new subtree has the leaf count")
 }
 
 // When the rotation fails, a tx placeNodeAt inserted is not left in currentTxMap without a subtree;
@@ -5352,17 +5438,16 @@ func TestPlaceNodeAt_FailedRotation(t *testing.T) {
 func TestProcessCompleteSubtree_FailedAllocationChainsNothing(t *testing.T) {
 	stp, _, _, _ := newResetWALTestProcessor(t, false)
 
-	// four nodes in a four-leaf tree, but a slice capacity of six: the replacement, sized by the
-	// capacity, is not a power of two
+	// a height of 63 makes the leaf count negative, which newSubtree rejects
 	odd, err := subtreepkg.NewTreeByLeafCount(4)
 	require.NoError(t, err)
-
-	odd.Nodes = append(make([]subtreepkg.Node, 0, 6), odd.Nodes...)
 	require.NoError(t, odd.AddCoinbaseNode())
 
 	for i := range 3 {
 		require.NoError(t, odd.AddSubtreeNode(subtreepkg.Node{Hash: chainhash.HashH([]byte{byte(i)}), Fee: 1, SizeInBytes: 1}))
 	}
+
+	odd.Height = 63
 
 	stp.currentSubtree.Store(odd)
 

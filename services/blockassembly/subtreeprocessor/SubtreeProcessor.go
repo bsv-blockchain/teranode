@@ -1379,7 +1379,7 @@ func (stp *SubtreeProcessor) Start(ctx context.Context) {
 					}
 
 					currentSubtree = stp.currentSubtree.Load()
-					capSize = currentSubtree.Size()
+					capSize = subtreeLeafCount(currentSubtree)
 
 					// Phase 2: Filter batches in parallel goroutines
 					// Each goroutine marks rejected nodes by zeroing their Hash.
@@ -1463,7 +1463,7 @@ func (stp *SubtreeProcessor) Start(ctx context.Context) {
 
 								// Reset cap size for new subtree - reload after processCompleteSubtree creates a new one
 								currentSubtree = stp.currentSubtree.Load()
-								capSize = currentSubtree.Size()
+								capSize = subtreeLeafCount(currentSubtree)
 							}
 						}
 
@@ -3385,7 +3385,7 @@ func (stp *SubtreeProcessor) placeNodeAt(node subtreepkg.Node, parents *subtreep
 		stp.recordLanePosition(stp.currentSubtree.Load(), position)
 	}
 
-	if stp.currentSubtree.Load().IsComplete() {
+	if isFullSubtree(stp.currentSubtree.Load()) {
 		if err = stp.processCompleteSubtree(skipNotification); err != nil {
 			return true, err
 		}
@@ -3433,7 +3433,7 @@ func (stp *SubtreeProcessor) addNodePreValidated(node subtreepkg.Node, position 
 
 	stp.recordLanePosition(stp.currentSubtree.Load(), position)
 
-	if stp.currentSubtree.Load().IsComplete() {
+	if isFullSubtree(stp.currentSubtree.Load()) {
 		if err = stp.processCompleteSubtree(skipNotification); err != nil {
 			return err
 		}
@@ -3480,13 +3480,13 @@ func (stp *SubtreeProcessor) sendNewSubtree(ctx context.Context, req NewSubtreeR
 // rotateFullOpenSubtree chains the open subtree and opens a new one when the open subtree cannot
 // take another node. A subtree is normally rotated right after the node that filled it; one
 // installed full, without that rotation, would reject every node added behind it. The test
-// matches the one AddSubtreeNode makes: the node count against the tree size. A nil open
+// matches the one AddSubtreeNode makes: the node count against the leaf count (isFullSubtree). A nil open
 // subtree, or one with room, is left alone. The rotation keeps the order of the nodes and the
 // coinbase placeholder first in the block's first subtree: the full subtree is chained as it is,
 // and the new one is empty.
 func (stp *SubtreeProcessor) rotateFullOpenSubtree(skipNotification bool) error {
 	open := stp.currentSubtree.Load()
-	if open == nil || open.Length() < subtreeLeafCount(open) {
+	if open == nil || !isFullSubtree(open) {
 		return nil
 	}
 
@@ -3508,9 +3508,9 @@ func (stp *SubtreeProcessor) processCompleteSubtree(skipNotification bool) (err 
 	oldSubtree := currentSubtree
 	oldSubtreeHash := oldSubtree.RootHash()
 
-	// Create the new subtree, with the same size as the previous one, before anything is chained:
+	// Create the new subtree, with the same leaf count as the previous one, before anything is chained:
 	// a failure here must leave no partial state, or a retry would chain the same subtree twice.
-	newSubtree, err := stp.newSubtree(oldSubtree.Size())
+	newSubtree, err := stp.newSubtree(subtreeLeafCount(oldSubtree))
 	if err != nil {
 		return errors.NewProcessingError("[%s] error creating new subtree", oldSubtreeHash.String(), err)
 	}
@@ -4006,7 +4006,7 @@ func (stp *SubtreeProcessor) addNodesDirectly(txs []*utxostore.UnminedTransactio
 	}
 
 	currentSubtree = stp.currentSubtree.Load()
-	capSize := currentSubtree.Size()
+	capSize := subtreeLeafCount(currentSubtree)
 
 	// Phase 1: Parallel insertion into currentTxMap using 1024 batches
 	const numWorkers = 1024
@@ -4080,7 +4080,7 @@ func (stp *SubtreeProcessor) addNodesDirectly(txs []*utxostore.UnminedTransactio
 			}
 
 			currentSubtree = stp.currentSubtree.Load()
-			capSize = currentSubtree.Size()
+			capSize = subtreeLeafCount(currentSubtree)
 		}
 	}
 
@@ -4888,6 +4888,13 @@ func awaitStoreResults(ctx context.Context, caller string, results []chan StoreR
 // is not reliable for a subtree a tx was removed from; Height survives Duplicate().
 func subtreeLeafCount(st *subtreepkg.Subtree) int {
 	return 1 << st.Height
+}
+
+// isFullSubtree reports whether the subtree holds its leaf count and cannot take another node.
+// It is the test AddSubtreeNode makes, not IsComplete(), which compares with the slice capacity:
+// that grows past the leaf count on an append and is below it on a Duplicate()d subtree.
+func isFullSubtree(st *subtreepkg.Subtree) bool {
+	return st.Length() >= subtreeLeafCount(st)
 }
 
 // duplicateKeepingCapacity copies a subtree like Duplicate(), but keeps its leaf capacity.
@@ -9599,7 +9606,7 @@ func (stp *SubtreeProcessor) parallelBuildRemainderSubtrees(ctx context.Context,
 
 	currentSubtree = stp.currentSubtree.Load()
 
-	leafCount := currentSubtree.Size()
+	leafCount := subtreeLeafCount(currentSubtree)
 	existingFill := currentSubtree.Length()
 	firstChunkCap := leafCount - existingFill
 
