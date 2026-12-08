@@ -66,6 +66,7 @@ var laneMapPostgresTables = []struct{ name, ddl string }{
 			written_at      TIMESTAMPTZ NOT NULL,
 			PRIMARY KEY (lane, anchor_block_id)
 		);`},
+	{"lane_floor_anchor", `CREATE INDEX IF NOT EXISTS lane_floor_anchor ON lane_floor (anchor_block_id);`},
 	{"lane_gap", `
 		CREATE TABLE IF NOT EXISTS lane_gap (
 			lane        SMALLINT    NOT NULL,
@@ -202,6 +203,7 @@ const laneMapSqliteDDL = `
 		written_at      TIMESTAMP NOT NULL,
 		PRIMARY KEY (lane, anchor_block_id)
 	);
+	CREATE INDEX IF NOT EXISTS lane_floor_anchor ON lane_floor (anchor_block_id);
 	CREATE TABLE IF NOT EXISTS lane_gap (
 		lane        INTEGER   NOT NULL,
 		first       INTEGER   NOT NULL,
@@ -538,17 +540,113 @@ func (s *SQL) LaneMapRowsEndingAboveFloors(ctx context.Context, bounds []lane.Ro
 }
 
 // NewestLaneFloors returns each lane's newest floor anchored below belowHeight (by height, then by
-// block ID), checked, with its anchor: one query, where LaneFloorAnchors and LaneFloor take one plus
-// one per lane. A floor calculation starts from these when each is on its anchor's chain.
+// block ID), checked, with its anchor. A floor calculation starts from these when each is on its
+// anchor's chain. The floor writer stores every lane at every anchor, so the newest anchored height
+// below belowHeight normally holds every lane's newest floor. Take belowHeight 5,000 and floors at
+// 4,999 for lanes 7 and 9, with lane 12's newest at 4,900 because its floor was refused since: the
+// first read finds 4,999 by walking idx_height down, the second reads that height's floors through
+// lane_floor_anchor, and only lane 12, missing there, is read on its own. No read scans the keep
+// window of floors.
 func (s *SQL) NewestLaneFloors(ctx context.Context, belowHeight uint32) ([]lane.StoredFloor, error) {
-	res, err := s.db.QueryContext(ctx, `SELECT f.lane, f.anchor_block_id, f.floor, f.listed, n.height, n.hash
-		FROM (SELECT f.lane, f.anchor_block_id, b.height, b.hash,
-		             row_number() OVER (PARTITION BY f.lane ORDER BY b.height DESC, f.anchor_block_id DESC) AS newest
-		      FROM lane_floor f JOIN blocks b ON b.id = f.anchor_block_id WHERE b.height < $1) n
-		JOIN lane_floor f ON f.lane = n.lane AND f.anchor_block_id = n.anchor_block_id
-		WHERE n.newest = 1 ORDER BY f.lane`, int64(belowHeight))
+	var top int64
+
+	err := s.db.QueryRowContext(ctx, `SELECT b.height FROM blocks b
+		WHERE b.height < $1 AND EXISTS (SELECT 1 FROM lane_floor f WHERE f.anchor_block_id = b.id)
+		ORDER BY b.height DESC LIMIT 1`, int64(belowHeight)).Scan(&top)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+
 	if err != nil {
-		return nil, errors.NewStorageError("query the newest lane floors below height %d", belowHeight, err)
+		return nil, errors.NewStorageError("find the newest lane floor anchor below height %d", belowHeight, err)
+	}
+
+	// Blocks at one height are ordered by ID, newest first, so each lane's first row is its newest.
+	newest, err := queryStoredFloors(ctx, s.db, `SELECT f.lane, f.anchor_block_id, f.floor, f.listed, b.height, b.hash
+		FROM blocks b JOIN lane_floor f ON f.anchor_block_id = b.id
+		WHERE b.height = $1 ORDER BY f.lane, b.id DESC`, top)
+	if err != nil {
+		return nil, err
+	}
+
+	out := make([]lane.StoredFloor, 0, len(newest))
+	have := map[uint8]bool{}
+
+	for _, f := range newest {
+		if !have[f.Lane] {
+			have[f.Lane] = true
+			out = append(out, f)
+		}
+	}
+
+	lanes, err := storedFloorLanes(ctx, s.db)
+	if err != nil {
+		return nil, err
+	}
+
+	for _, l := range lanes {
+		if have[l] {
+			continue
+		}
+
+		older, err := queryStoredFloors(ctx, s.db, `SELECT f.lane, f.anchor_block_id, f.floor, f.listed, b.height, b.hash
+			FROM lane_floor f JOIN blocks b ON b.id = f.anchor_block_id
+			WHERE f.lane = $1 AND b.height < $2 ORDER BY b.height DESC, f.anchor_block_id DESC LIMIT 1`, int(l), int64(belowHeight))
+		if err != nil {
+			return nil, err
+		}
+
+		out = append(out, older...)
+	}
+
+	slices.SortFunc(out, func(a, b lane.StoredFloor) int { return int(a.Lane) - int(b.Lane) })
+
+	return out, nil
+}
+
+// storedFloorLanes returns every lane with a stored floor, by lane, with one primary key probe per
+// lane rather than a scan of the floors.
+func storedFloorLanes(ctx context.Context, q queryer) ([]uint8, error) {
+	res, err := q.QueryContext(ctx, `WITH RECURSIVE l(lane) AS (
+			SELECT MIN(lane) FROM lane_floor
+			UNION ALL
+			SELECT (SELECT MIN(f.lane) FROM lane_floor f WHERE f.lane > l.lane) FROM l WHERE l.lane IS NOT NULL
+		) SELECT lane FROM l WHERE lane IS NOT NULL`)
+	if err != nil {
+		return nil, errors.NewStorageError("list the lanes with a stored floor", err)
+	}
+
+	defer func() { _ = res.Close() }()
+
+	var out []uint8
+
+	for res.Next() {
+		var l int
+
+		if err = res.Scan(&l); err != nil {
+			return nil, errors.NewStorageError("scan a lane with a stored floor", err)
+		}
+
+		if l < 0 || l > lane.MaxLane {
+			return nil, errors.NewProcessingError("a stored lane floor has lane %d", l)
+		}
+
+		out = append(out, uint8(l))
+	}
+
+	if err = res.Err(); err != nil {
+		return nil, errors.NewStorageError("read the lanes with a stored floor", err)
+	}
+
+	return out, nil
+}
+
+// queryStoredFloors runs a query returning lane, anchor_block_id, floor, listed, height and hash, and
+// returns the floors, each checked.
+func queryStoredFloors(ctx context.Context, q queryer, query string, args ...any) ([]lane.StoredFloor, error) {
+	res, err := q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, errors.NewStorageError("query stored lane floors", err)
 	}
 
 	defer func() { _ = res.Close() }()
@@ -563,7 +661,7 @@ func (s *SQL) NewestLaneFloors(ctx context.Context, belowHeight uint32) ([]lane.
 		)
 
 		if err = res.Scan(&laneNum, &anchorID, &position, &listed, &height, &hash); err != nil {
-			return nil, errors.NewStorageError("scan the newest lane floors below height %d", belowHeight, err)
+			return nil, errors.NewStorageError("scan a stored lane floor", err)
 		}
 
 		f, err := storedFloorOf(laneNum, anchorID, position, listed, height, hash)
@@ -575,7 +673,7 @@ func (s *SQL) NewestLaneFloors(ctx context.Context, belowHeight uint32) ([]lane.
 	}
 
 	if err = res.Err(); err != nil {
-		return nil, errors.NewStorageError("read the newest lane floors below height %d", belowHeight, err)
+		return nil, errors.NewStorageError("read stored lane floors", err)
 	}
 
 	return out, nil
@@ -606,16 +704,29 @@ func (s *SQL) InsertLaneFloors(ctx context.Context, anchorBlockID uint32, lateRo
 
 	defer unlock()
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	// RetryTx runs the transaction again after a lock conflict, such as SQLite's shared cache
+	// reporting a deadlock against the store's own background work. A second run reads the floors
+	// the first may have committed and writes nothing for them, so a retry is safe.
+	err = s.db.RetryTx(ctx, nil, func(tx *sql.Tx) error {
+		return s.insertLaneFloorsTx(ctx, tx, anchorBlockID, lateRows, floors)
+	})
 	if err != nil {
-		return errors.NewStorageError("begin lane floor insert at anchor block %d", anchorBlockID, err)
+		var typed *errors.Error
+		if errors.As(err, &typed) {
+			return err
+		}
+
+		return errors.NewStorageError("lane floor insert at anchor block %d", anchorBlockID, err)
 	}
 
-	defer func() { _ = tx.Rollback() }()
+	return nil
+}
 
+// insertLaneFloorsTx is InsertLaneFloors' transaction.
+func (s *SQL) insertLaneFloorsTx(ctx context.Context, tx *sql.Tx, anchorBlockID uint32, lateRows uint64, floors []lane.Floor) error {
 	// Two writers take turns, so neither sees no floor while the other inserts one, and a late row
 	// insert (markLateRows) comes wholly before or after.
-	if err = s.lockLaneWrite(ctx, tx, laneFloorLockClass, laneFloorsKey); err != nil {
+	if err := s.lockLaneWrite(ctx, tx, laneFloorLockClass, laneFloorsKey); err != nil {
 		return err
 	}
 
@@ -657,15 +768,7 @@ func (s *SQL) InsertLaneFloors(ctx context.Context, anchorBlockID uint32, lateRo
 		return err
 	}
 
-	if err = s.deleteOldLaneFloors(ctx, tx, anchorBlockID); err != nil {
-		return err
-	}
-
-	if err = tx.Commit(); err != nil {
-		return errors.NewStorageError("commit lane floors at anchor block %d", anchorBlockID, err)
-	}
-
-	return nil
+	return s.deleteOldLaneFloors(ctx, tx, anchorBlockID)
 }
 
 // laneFloorKeepBlocks is how far below a lane's newest floor its older floors are kept: twice the

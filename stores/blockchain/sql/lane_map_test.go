@@ -651,20 +651,25 @@ func TestLaneConversionSegmentsAppend(t *testing.T) {
 	})
 }
 
-// Every lane_map index the reader needs exists on both engines, by its own name.
+// Every lane index the readers need exists on both engines, by its own name.
 func TestLaneMapLaneLastIndexExists(t *testing.T) {
 	t.Parallel() // a database of its own on the shared server
 
 	runLaneHandoutTests(t, "index", func(t *testing.T, s *SQL) {
-		var n int
+		for _, idx := range []struct{ table, name, columns string }{
+			{"lane_map", "lane_map_lane_last", "(lane, last)"},
+			{"lane_floor", "lane_floor_anchor", "(anchor_block_id)"},
+		} {
+			var n int
 
-		if s.engine == util.Postgres {
-			require.NoError(t, s.db.QueryRow(`SELECT count(*) FROM pg_indexes WHERE tablename = 'lane_map' AND indexname = 'lane_map_lane_last' AND indexdef LIKE '%(lane, last)%'`).Scan(&n))
-		} else {
-			require.NoError(t, s.db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type = 'index' AND tbl_name = 'lane_map' AND name = 'lane_map_lane_last'`).Scan(&n))
+			if s.engine == util.Postgres {
+				require.NoError(t, s.db.QueryRow(`SELECT count(*) FROM pg_indexes WHERE tablename = $1 AND indexname = $2 AND indexdef LIKE '%' || $3 || '%'`, idx.table, idx.name, idx.columns).Scan(&n))
+			} else {
+				require.NoError(t, s.db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type = 'index' AND tbl_name = $1 AND name = $2`, idx.table, idx.name).Scan(&n))
+			}
+
+			require.Equal(t, 1, n, idx.name)
 		}
-
-		require.Equal(t, 1, n)
 	})
 }
 
@@ -687,7 +692,7 @@ func TestLaneMapTablesAreAddedToAnOlderSchema(t *testing.T) {
 	require.NoError(t, err)
 
 	for _, table := range laneMapPostgresTables {
-		if table.name == "lane_map_lane_last" {
+		if table.name == "lane_map_lane_last" || table.name == "lane_floor_anchor" {
 			continue
 		}
 
@@ -1332,28 +1337,40 @@ func TestLaneFloorsInsertAndRead(t *testing.T) {
 		require.NoError(t, err)
 		require.Nil(t, none, "lane 200 has no floor at block 2")
 
-		// Each lane's newest floor anchored below a height, in one read.
+		anchors, err = s.LaneFloorAnchors(ctx, 2)
+		require.NoError(t, err)
+		require.Equal(t, []lane.FloorAnchor{{Lane: 7, AnchorBlockID: anchor2, AnchorHeight: 2, AnchorHash: *block2.Hash()}}, anchors, "only anchors at the height or above")
+
+		// Each lane's newest floor below a height. Lane 11's only floor is at block 2, and the fork
+		// block at height 2, stored after block 2, holds a lane 7 floor that wins the tie by its ID.
 		at1 := func(f lane.Floor) lane.StoredFloor {
 			return lane.StoredFloor{Floor: f, AnchorBlockID: anchor1, AnchorHeight: 1, AnchorHash: *block1.Hash()}
 		}
+		lane11 := lane.Floor{Lane: 11, Position: 3}
+		require.NoError(t, s.InsertLaneFloors(ctx, anchor2, 0, []lane.Floor{lane11}))
+		idAlt, _, err := s.StoreBlock(ctx, blockAlternative2, "")
+		require.NoError(t, err)
+		forkFloor := lane.Floor{Lane: 7, Position: 220_000_000}
+		require.NoError(t, s.InsertLaneFloors(ctx, uint32(idAlt), 0, []lane.Floor{forkFloor})) //nolint:gosec // a test block ID
+
 		newest, err := s.NewestLaneFloors(ctx, 3)
 		require.NoError(t, err)
 		require.Equal(t, []lane.StoredFloor{
-			{Floor: newer, AnchorBlockID: anchor2, AnchorHeight: 2, AnchorHash: *block2.Hash()},
-			at1(lane.Floor{Lane: 9, Position: 10}), at1(lane200),
+			{Floor: forkFloor, AnchorBlockID: uint32(idAlt), AnchorHeight: 2, AnchorHash: *blockAlternative2.Hash()}, //nolint:gosec // a test block ID
+			at1(lane.Floor{Lane: 9, Position: 10}),
+			{Floor: lane11, AnchorBlockID: anchor2, AnchorHeight: 2, AnchorHash: *block2.Hash()},
+			at1(lane200),
 		}, newest)
 
 		newest, err = s.NewestLaneFloors(ctx, 2)
 		require.NoError(t, err)
-		require.Equal(t, []lane.StoredFloor{at1(lane7), at1(lane.Floor{Lane: 9, Position: 10}), at1(lane200)}, newest)
+		require.Equal(t, []lane.StoredFloor{at1(lane7), at1(lane.Floor{Lane: 9, Position: 10}), at1(lane200)}, newest, "lane 11's floor at height 2 is not below 2")
 
 		newest, err = s.NewestLaneFloors(ctx, 1)
 		require.NoError(t, err)
 		require.Empty(t, newest)
 
-		anchors, err = s.LaneFloorAnchors(ctx, 2)
-		require.NoError(t, err)
-		require.Equal(t, []lane.FloorAnchor{{Lane: 7, AnchorBlockID: anchor2, AnchorHeight: 2, AnchorHash: *block2.Hash()}}, anchors, "only anchors at the height or above")
+		require.NoError(t, s.DeleteBlock(ctx, blockAlternative2.Hash()))
 
 		// A floor whose anchor block the rewind tool deleted is neither listed nor read.
 		require.NoError(t, s.DeleteBlock(ctx, block2.Hash()))

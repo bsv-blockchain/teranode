@@ -20,7 +20,7 @@ it fills no existing row. It opens the store as the node does first, and that st
 store's base schema and its metadata rows on a new database. Start the node's processes afterwards so
 each sees the same schema. The blockchain store's lane tables are not this command's: every start of
 the blockchain service creates them when its database role may CREATE. A role without CREATE needs
-the database owner to create the lane tables and the lane_map_lane_last index first, then grant
+the database owner to create the lane tables and the lane_map_lane_last and lane_floor_anchor indexes first, then grant
 SELECT and INSERT on the six map and conversion tables (lane_map, lane_floor, lane_gap and the
 three lane_conversion tables), SELECT, INSERT and UPDATE on lane_lease, SELECT and INSERT on
 lane_close, and SELECT, INSERT and DELETE on lane_handout, which lease open, renewal, release and the

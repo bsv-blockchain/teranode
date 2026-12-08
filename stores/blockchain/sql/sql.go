@@ -1212,7 +1212,7 @@ func createPostgresLaneTables(db *usql.DB) error {
 			);`},
 	}
 
-	// The map, floor, gap and conversion tables, and the map's index, go behind the same check.
+	// The map, floor, gap and conversion tables, and the map and floor indexes, go behind the same check.
 	tables = append(tables, laneMapPostgresTables...)
 
 	for _, table := range tables {
