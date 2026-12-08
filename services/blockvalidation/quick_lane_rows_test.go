@@ -65,7 +65,7 @@ func quickLaneStores() []quickLaneStore {
 		{name: "aerospike udf", open: func(t *testing.T, s *settings.Settings) utxo.Store { return openQuickLaneAerospike(t, s, false) }},
 		{name: "aerospike outpoint only", outpointOnly: true, open: func(t *testing.T, s *settings.Settings) utxo.Store {
 			store := openQuickLaneAerospike(t, s, false)
-			if !store.SupportsOutpointOnlySpend() {
+			if !utxo.OutpointOnlySpendReady(store) {
 				t.Skip("the server's mod-teranode does not skip the utxo hash, so the node never spends by outpoint")
 			}
 

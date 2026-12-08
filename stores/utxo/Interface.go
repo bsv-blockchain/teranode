@@ -685,7 +685,10 @@ type Store interface {
 	// returns false would still try to derive the UTXO hash from absent parent data
 	// and hard-error on every transaction. The SQL and Aerospike stores return true;
 	// stores without fast-path support return false. Decorators delegate to the
-	// wrapped store.
+	// wrapped store. It is fixed per store type, because the fee skip of a
+	// checkpoint-proven block reads it to know the store may hold the fee-0 records the
+	// fast path writes. Whether the node may spend by outpoint now is
+	// OutpointOnlySpendReady, which a store whose server must prove the skip refines.
 	SupportsOutpointOnlySpend() bool
 
 	// Close drains any in-flight batched writes (Create, Spend, Get, Unlock,

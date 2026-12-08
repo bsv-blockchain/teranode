@@ -690,9 +690,10 @@ func TestStore_OutpointOnlySpend(t *testing.T) {
 
 			// On the BSV fork every teranode UDF runs the C module, so the mode is on only where it
 			// proves the skip; anywhere else the store reports it off and such a spend is refused.
-			require.Equal(t, serverSkipsUtxoHash(), store.SupportsOutpointOnlySpend())
+			require.Equal(t, serverSkipsUtxoHash(), store.OutpointOnlySpendReady())
+			require.True(t, store.SupportsOutpointOnlySpend(), "the store type may hold outpoint-only records on any server")
 
-			if !store.SupportsOutpointOnlySpend() {
+			if !store.OutpointOnlySpendReady() {
 				fx := newTxFixtures(t)
 				_, err := store.Create(ctx, fx.tx, 101)
 				require.NoError(t, err)

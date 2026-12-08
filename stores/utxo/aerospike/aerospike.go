@@ -504,10 +504,6 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	// or the cluster doesn't support the new opcode. See native_op.go.
 	s.initNativeTeranodeOps(ctx)
 
-	// Report the below-checkpoint outpoint-only mode only on a server that proves it skips the utxo
-	// hash for those spends and their undos. Any other server keeps today's validation.
-	s.outpointOnly.Store(s.probeOutpointOnly(ctx))
-
 	// Record utxostore_utxoBatchSize in the namespace on first open and
 	// refuse any later open that disagrees - the value is part of every
 	// coin's stored address. See layout_marker.go.
@@ -642,6 +638,12 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	if err = registerLuaIfNecessary(logger, client, LuaPackageMined, teranodeLUA); err != nil {
 		return nil, errors.NewStorageError("Failed to register udfLUA mined", err)
 	}
+
+	// Spend by outpoint below the checkpoint only on a server that proves it skips the utxo hash
+	// for those spends and their undos, on the UDF registered above. Any other server keeps
+	// today's validation.
+	s.outpointOnly.Store(s.probeOutpointOnly(ctx))
+	s.publishNativeRouting()
 
 	// With lane positions on, check that the server records a spender's lane position in the
 	// parent's slot, on the route spends take. It only decides how spends are counted; with lane
@@ -1042,14 +1044,20 @@ func (s *Store) Close(ctx context.Context) error {
 	}
 }
 
-// SupportsOutpointOnlySpend reports whether the store honours the below-checkpoint outpoint-only
-// fast path, which the start-up probe decides (probeOutpointOnly). A create with
-// SkipExtendedInputs writes fee 0 and zeroed parent data for each input, and a spend with
-// SkipUTXOHashCheck addresses each output by outpoint alone: the server skips the utxo-hash
-// comparison for it and keeps the hash the record holds. Such spends go through the UDF unless the
-// native dispatcher proved it honours the skip (probeNativeOutpointOnly). On a server that does not
-// prove the skip it reports false, and block validation reads parent outputs as before.
-func (s *Store) SupportsOutpointOnlySpend() bool { return s.outpointOnly.Load() }
+// SupportsOutpointOnlySpend reports true: the store can hold the records the below-checkpoint
+// outpoint-only fast path writes. A create with SkipExtendedInputs writes fee 0 and zeroed parent
+// data for each input, and a spend with SkipUTXOHashCheck addresses each output by outpoint alone:
+// the server skips the utxo-hash comparison for it and keeps the hash the record holds. Whether
+// this process may spend that way is OutpointOnlySpendReady.
+func (s *Store) SupportsOutpointOnlySpend() bool { return true }
+
+// OutpointOnlySpendReady reports whether the server proved, at start-up, that it skips the utxo
+// hash for an outpoint-only spend and its undo (probeOutpointOnly). On the BSV fork every
+// teranode UDF runs the mod-teranode C module, so a server whose module predates the skip reports
+// false, and block validation reads parent outputs and spends with their hashes as before. Such
+// spends go through the UDF unless the native dispatcher proved the skip too
+// (probeNativeOutpointOnly).
+func (s *Store) OutpointOnlySpendReady() bool { return s.outpointOnly.Load() }
 
 func (s *Store) Health(ctx context.Context, checkLiveness bool) (int, string, error) {
 	/* As written by one of the Aerospike developers, Go contexts are not supported:

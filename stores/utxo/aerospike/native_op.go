@@ -872,6 +872,9 @@ func (s *Store) recordReplayProtection(verdict replayProbeVerdict) {
 const (
 	nativeRouteReplayProtection = "replay_protection"
 	nativeRouteOutpointOnly     = "outpoint_only"
+	// routeOutpointOnlyMode is 1 when the server proved the outpoint-only skip on the UDF, so
+	// below-checkpoint blocks spend by outpoint at all, natively or not.
+	routeOutpointOnlyMode = "outpoint_only_mode"
 )
 
 // publishNativeRouting sets the native routing gauge from the store's current decisions.
@@ -891,7 +894,8 @@ func (s *Store) publishNativeRouting() {
 	}
 
 	set(nativeRouteReplayProtection, s.useNativeTeranodeOps.Load() && s.nativeReplayProtection.Load())
-	set(nativeRouteOutpointOnly, s.useNativeTeranodeOps.Load() && s.nativeReplayProtection.Load() && s.nativeOutpointOnly.Load())
+	set(nativeRouteOutpointOnly, s.outpointOnly.Load() && s.useNativeTeranodeOps.Load() && s.nativeReplayProtection.Load() && s.nativeOutpointOnly.Load())
+	set(routeOutpointOnlyMode, s.outpointOnly.Load())
 }
 
 // probeNativeReplayProtection reports whether probeNativeReplayProtectionVerdict proved the
@@ -1176,10 +1180,10 @@ func (s *Store) probeOutpointOnly(ctx context.Context) bool {
 		return res, true
 	}
 
-	undo := func(key *aerospike.Key, offset uint32, spendingData *spendpkg.SpendingData, blockHeight uint32) bool {
+	undo := func(key *aerospike.Key, offset uint32, spendingData *spendpkg.SpendingData, blockHeight uint32) (*LuaMapResponse, bool) {
 		if ctx.Err() != nil {
 			s.logger.Warnf("[outpoint-only] probe aborted by context: %v", ctx.Err())
-			return false
+			return nil, false
 		}
 
 		ret, aErr := s.executeTeranodeUDF(policy, key, "unspend", []any{
@@ -1188,26 +1192,29 @@ func (s *Store) probeOutpointOnly(ctx context.Context) bool {
 		})
 		if aErr != nil {
 			s.logger.Warnf("[outpoint-only] probe undo failed: %v", aErr)
-			return false
+			return nil, false
 		}
 
 		res, err := s.ParseLuaMapResponse(ret)
-		if err != nil || res.Status != LuaStatusOK {
-			s.logger.Warnf("[outpoint-only] the server does not skip the utxo hash when it undoes an outpoint-only spend (%+v, %v)", res, err)
-			return false
+		if err != nil {
+			s.logger.Warnf("[outpoint-only] probe undo returned an unparsable response (value %s): %v", describeAerospikeValue(ret), err)
+			return nil, false
 		}
 
-		return true
+		return res, true
 	}
 
-	proven := s.proveOutpointOnly(policy, "outpoint-only probe", spend, undo)
-	if proven {
+	switch s.proveOutpointOnly(policy, "outpoint-only probe", spend, undo) {
+	case replayProbeProven:
 		s.logger.Infof("[outpoint-only] the server skips the utxo hash for outpoint-only spends and undos; below-checkpoint blocks spend by outpoint and read no parent outputs")
-	} else {
-		s.logger.Warnf("[outpoint-only] the server does not prove it skips the utxo hash for outpoint-only spends (see above); below-checkpoint blocks read every parent output and spend with its utxo hash, as before. Deploy the server build whose mod-teranode reads %q to make them spend by outpoint", spendItemSkipUtxoHash)
+		return true
+	case replayProbeMismatch:
+		s.logger.Errorf("[outpoint-only] the server answered the probe but does not skip the utxo hash for outpoint-only spends (see above); below-checkpoint blocks read every parent output and spend with its utxo hash, as before. Deploy the server build whose mod-teranode reads %q to make them spend by outpoint", spendItemSkipUtxoHash)
+	default:
+		s.logger.Warnf("[outpoint-only] the probe could not finish (see above), which says nothing about the server build; below-checkpoint blocks read every parent output and spend with its utxo hash for the life of this process, because the probe is not retried")
 	}
 
-	return proven
+	return false
 }
 
 // probeNativeOutpointOnly proves the native dispatcher honours an outpoint-only spend item
@@ -1220,7 +1227,7 @@ func (s *Store) probeNativeOutpointOnly(ctx context.Context, policy *aerospike.W
 		return s.nativeProbeSpendItems(ctx, policy, label, key, items, blockHeight)
 	}
 
-	return s.proveOutpointOnly(policy, label, spend, nil)
+	return s.proveOutpointOnly(policy, label, spend, nil) == replayProbeProven
 }
 
 // proveOutpointOnly runs the outpoint-only checks on a fresh probe record, spending through spend
@@ -1229,11 +1236,13 @@ func (s *Store) probeNativeOutpointOnly(ctx context.Context, policy *aerospike.W
 // the item carried; a second outpoint-only spend by another spender is refused as SPENT; and the
 // undo of the first spend is accepted and leaves the output unspent with its own hash. A server
 // that ignores the key fails the first step with UTXO_HASH_MISMATCH, which is the expected answer
-// from a build older than this release.
+// from a build older than this release. The verdict tells a wrong answer (replayProbeMismatch)
+// from a probe that could not finish (replayProbeUnavailable); spend and undo report false for the
+// second.
 func (s *Store) proveOutpointOnly(policy *aerospike.WritePolicy, label string,
 	spend func(key *aerospike.Key, items []aerospike.MapValue, blockHeight uint32) (*LuaMapResponse, bool),
-	undo func(key *aerospike.Key, offset uint32, spendingData *spendpkg.SpendingData, blockHeight uint32) bool,
-) bool {
+	undo func(key *aerospike.Key, offset uint32, spendingData *spendpkg.SpendingData, blockHeight uint32) (*LuaMapResponse, bool),
+) replayProbeVerdict {
 	const (
 		probeBlockHeight = uint32(1)
 		probeVout        = uint32(0)
@@ -1241,7 +1250,7 @@ func (s *Store) proveOutpointOnly(policy *aerospike.WritePolicy, label string,
 
 	key, utxoHashes, cleanup, built := s.buildProbeRecord(policy, label, probeBlockHeight, probeVout)
 	if !built {
-		return false
+		return replayProbeUnavailable
 	}
 
 	defer cleanup()
@@ -1276,52 +1285,58 @@ func (s *Store) proveOutpointOnly(policy *aerospike.WritePolicy, label string,
 
 	first, ok := spendOnce(0x01)
 	if !ok {
-		return false
+		return replayProbeUnavailable
 	}
 
 	if first.Status != LuaStatusOK || len(first.Errors) != 0 {
 		s.logger.Warnf("[outpoint-only] %s: the server does not skip the utxo hash for an outpoint-only spend (%+v)", label, first)
-		return false
+		return replayProbeMismatch
 	}
 
 	entry, ok := storedEntry()
 	if !ok {
-		return false
+		return replayProbeUnavailable
 	}
 
 	// A spent entry is the 32-byte utxo hash followed by the 36-byte spending data.
 	if len(entry) != chainhash.HashSize+36 || !bytes.Equal(entry[:chainhash.HashSize], utxoHashes[0][:]) {
 		s.logger.Errorf("[outpoint-only] %s: the server did not keep the output's utxo hash on an outpoint-only spend (entry %x)", label, entry)
-		return false
+		return replayProbeMismatch
 	}
 
 	second, ok := spendOnce(0x02)
 	if !ok {
-		return false
+		return replayProbeUnavailable
 	}
 
 	if !rejectsWith(second, LuaErrorCodeSpent) {
 		s.logger.Errorf("[outpoint-only] %s: the server did not refuse a second outpoint-only spend of one output as SPENT (%+v)", label, second)
-		return false
+		return replayProbeMismatch
 	}
 
 	if undo == nil {
-		return true
+		return replayProbeProven
 	}
 
-	if !undo(key, s.calculateOffsetForOutput(probeVout), spenderData(0x01), probeBlockHeight) {
-		return false
+	undone, ok := undo(key, s.calculateOffsetForOutput(probeVout), spenderData(0x01), probeBlockHeight)
+	if !ok {
+		return replayProbeUnavailable
+	}
+
+	if undone.Status != LuaStatusOK {
+		s.logger.Warnf("[outpoint-only] %s: the server does not skip the utxo hash when it undoes an outpoint-only spend (%+v)", label, undone)
+		return replayProbeMismatch
 	}
 
 	entry, ok = storedEntry()
 	if !ok {
-		return false
+		return replayProbeUnavailable
 	}
 
 	if !bytes.Equal(entry, utxoHashes[0][:]) {
 		s.logger.Errorf("[outpoint-only] %s: the undo of an outpoint-only spend did not leave the output unspent with its own utxo hash (entry %x)", label, entry)
-		return false
+		return replayProbeMismatch
 	}
 
-	return true
+	return replayProbeProven
 }

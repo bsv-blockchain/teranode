@@ -4732,7 +4732,7 @@ func (u *BlockValidation) quickValidateSkipsUtxoLock(block *model.Block) bool {
 // outpoint-only fast path: skip decorate, zero fees, minimal create, and spend with
 // the UTXO-hash checksum disabled. Gated by the BlockValidation.OutpointOnlyBelowCheckpoint
 // setting (default off), restricted to stores that honour the fast path (u.utxoStore
-// .SupportsOutpointOnlySpend() — the SQL and Aerospike stores), and restricted
+// utxo.OutpointOnlySpendReady — the SQL stores, and Aerospike once its server proved the skip), and restricted
 // to blocks at or below the highest HARDCODED checkpoint. Uses the standard chain-config
 // checkpoints (not the catchup override) so it fails safe — never engaging above the real
 // checkpoint (spec §2.2, invariant I2).

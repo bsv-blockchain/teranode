@@ -106,8 +106,10 @@ func TestNativeTeranodeOpProbe_Container(t *testing.T) {
 		expectMode := os.Getenv("AEROSPIKE_CONTAINER_IMAGE") == "" || os.Getenv("AEROSPIKE_EXPECT_OUTPOINT_ONLY") == "true"
 		expectNativeOutpointOnly := expectNative && os.Getenv("AEROSPIKE_EXPECT_OUTPOINT_ONLY") == "true"
 
-		require.Equal(t, expectMode, store.SupportsOutpointOnlySpend())
+		require.Equal(t, expectMode, store.OutpointOnlySpendReady())
 		require.Equal(t, expectMode, store.probeOutpointOnly(ctx))
+		require.Equal(t, expectMode, nativeRoutingGauge(routeOutpointOnlyMode) == 1)
+		require.True(t, store.SupportsOutpointOnlySpend(), "the fee skip reads a capability that does not change with the server")
 		require.Equal(t, expectNativeOutpointOnly, store.nativeOutpointOnly.Load())
 		require.Equal(t, expectNativeOutpointOnly, store.probeNativeOutpointOnly(ctx, probePolicy()))
 	})

@@ -1455,8 +1455,8 @@ func TestQuickValidate_AerospikeOutpointOnlyReadsNoParents(t *testing.T) {
 			bv := newQuickTestBlockValidation(t, tSettings, store)
 
 			// A server whose mod-teranode predates the skip does not prove it, and keeps today's path.
-			require.Equal(t, aerospikeSkipsUtxoHash(), store.SupportsOutpointOnlySpend())
-			outpointOnly := tc.belowCheckpoint && store.SupportsOutpointOnlySpend()
+			require.Equal(t, aerospikeSkipsUtxoHash(), utxo.OutpointOnlySpendReady(store))
+			outpointOnly := tc.belowCheckpoint && utxo.OutpointOnlySpendReady(store)
 
 			root, key := seedRoot(t, store, 4, "AERO_OUTPOINT_ONLY_"+tc.name)
 			extended, txs, block := quickLaneBlock(t, key, root)
