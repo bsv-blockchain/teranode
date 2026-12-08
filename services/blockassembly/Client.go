@@ -893,8 +893,9 @@ func (s *Client) GetBlockAssemblyQueueStats(ctx context.Context) (QueueStats, er
 	}, nil
 }
 
-// ReadProcessedBlock reads block assembly's processed block through GetBlockAssemblyState,
-// which answers without waiting on the subtree-processor main loop.
+// ReadProcessedBlock reads block assembly's processed block through GetBlockAssemblyState.
+// A block assembly built with the processed block answers without waiting on its
+// subtree-processor main loop; an older one can still wait on it.
 func ReadProcessedBlock(ctx context.Context, client ClientI) (ProcessedBlock, error) {
 	state, err := client.GetBlockAssemblyState(ctx)
 	if err != nil {
