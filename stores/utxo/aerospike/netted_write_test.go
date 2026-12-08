@@ -1070,3 +1070,36 @@ func deepWorkload(t *testing.T, seed byte, levels, width int) *tests.MultiWorklo
 
 	return w
 }
+
+// A batch of the netted write ends with the call that waits for it, never later than its own timeout.
+func TestBoundedBatchPolicy(t *testing.T) {
+	configured := aerospike.NewBatchPolicy()
+	configured.TotalTimeout = 5 * time.Minute
+	configured.SocketTimeout = time.Minute
+
+	shortCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+
+	longCtx, cancelLong := context.WithTimeout(context.Background(), time.Hour)
+	defer cancelLong()
+
+	for _, row := range []struct {
+		name          string
+		ctx           context.Context
+		total, socket time.Duration
+	}{
+		{name: "no deadline keeps the policy", ctx: context.Background(), total: 5 * time.Minute, socket: time.Minute},
+		{name: "a shorter deadline cuts both", ctx: shortCtx, total: 2 * time.Second, socket: 2 * time.Second},
+		{name: "a longer deadline keeps the policy", ctx: longCtx, total: 5 * time.Minute, socket: time.Minute},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			got := teranode_aerospike.BoundedBatchPolicy(row.ctx, configured)
+
+			require.LessOrEqual(t, got.TotalTimeout, row.total)
+			require.Greater(t, got.TotalTimeout, row.total-time.Second)
+			require.LessOrEqual(t, got.SocketTimeout, row.socket)
+			require.Greater(t, got.SocketTimeout, row.socket-time.Second)
+			require.Equal(t, 5*time.Minute, configured.TotalTimeout, "the configured policy is not changed")
+		})
+	}
+}

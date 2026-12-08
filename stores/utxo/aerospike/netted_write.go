@@ -244,31 +244,31 @@ func (s *Store) claimOps(parent *bt.Tx, claims []utxo.PrefilledSpend, blockHeigh
 	return ops, key, unspent, nil
 }
 
-// boundedBatchPolicy is policy with its total timeout cut to what is left of ctx's deadline, so a
-// batch does not outlive the call that waits for it.
+// boundedBatchPolicy is a copy of policy with its timeouts cut to what is left of ctx's deadline, so
+// a batch does not outlive the call that waits for it.
 func boundedBatchPolicy(ctx context.Context, policy *aerospike.BatchPolicy) *aerospike.BatchPolicy {
+	bounded := *policy
+	boundTimeouts(ctx, &bounded.BasePolicy)
+
+	return &bounded
+}
+
+// boundTimeouts cuts policy's total and socket timeouts to what is left of ctx's deadline.
+func boundTimeouts(ctx context.Context, policy *aerospike.BasePolicy) {
 	deadline, ok := ctx.Deadline()
 	if !ok {
-		return policy
+		return
 	}
 
-	left := time.Until(deadline)
-	if left <= 0 {
-		left = time.Millisecond
-	}
+	left := max(time.Until(deadline), time.Millisecond)
 
 	if policy.TotalTimeout == 0 || policy.TotalTimeout > left {
-		bounded := *policy
-		bounded.TotalTimeout = left
-
-		if bounded.SocketTimeout == 0 || bounded.SocketTimeout > left {
-			bounded.SocketTimeout = left
-		}
-
-		return &bounded
+		policy.TotalTimeout = left
 	}
 
-	return policy
+	if policy.SocketTimeout == 0 || policy.SocketTimeout > left {
+		policy.SocketTimeout = left
+	}
 }
 
 // SpendInputs implements utxo.UnfinishedListWriter.
@@ -415,6 +415,11 @@ func (s *Store) UnwindUnfinished(ctx context.Context, txs []*bt.Tx, txids []chai
 			}
 
 			for _, sp := range spends {
+				// Each reversal is bounded by its own write policy; none starts after the deadline.
+				if err := ctx.Err(); err != nil {
+					return errors.NewStorageError("[UnwindUnfinished] reversing %s's spends stopped", txids[k], err)
+				}
+
 				if err := s.unspendLua(ctx, sp); err != nil && !errors.Is(err, errors.ErrNotFound) && !errors.Is(err, errors.ErrTxNotFound) {
 					return errors.NewStorageError("[UnwindUnfinished] reversing %s's spend of %s:%d failed", txids[k], sp.TxID, sp.Vout, err)
 				}
@@ -439,8 +444,13 @@ func (s *Store) UnwindUnfinished(ctx context.Context, txs []*bt.Tx, txids []chai
 				return err
 			}
 
+			if err := ctx.Err(); err != nil {
+				return errors.NewStorageError("[UnwindUnfinished] deleting %s stopped", txids[k], err)
+			}
+
 			policy := util.GetAerospikeWritePolicy(s.settings, 0)
 			policy.FilterExpression = unfinishedFilter()
+			boundTimeouts(ctx, &policy.BasePolicy)
 
 			if _, aErr := s.client.Delete(policy, key); aErr != nil && !aErr.Matches(types.KEY_NOT_FOUND_ERROR, types.FILTERED_OUT) {
 				return errors.NewStorageError("[UnwindUnfinished] deleting %s failed", txids[k], aErr)

@@ -6,6 +6,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 )
@@ -195,4 +196,9 @@ func UsePrunerServiceForTest(t testing.TB) {
 		prunerServiceHolderMu.Unlock()
 		prunerServiceHolderCond.Broadcast()
 	})
+}
+
+// BoundedBatchPolicy exposes boundedBatchPolicy to the external test package.
+func BoundedBatchPolicy(ctx context.Context, policy *aerospike.BatchPolicy) *aerospike.BatchPolicy {
+	return boundedBatchPolicy(ctx, policy)
 }
