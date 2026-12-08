@@ -1,5 +1,7 @@
 package subtreeprocessor
 
+import "time"
+
 // StoreResult is the final outcome of storing one subtree and its meta, delivered once on
 // NewSubtreeRequest.Result. ErrChan carries an error only when the store fails before it starts
 // the writes, such as when the subtree cannot be serialized or an existing subtree's DAH update
@@ -9,9 +11,10 @@ package subtreeprocessor
 // the retries ran out.
 //
 // A retry, or a meta build, cancelled during its backoff settles its part as cancelled, and the
-// result is posted only if every other part has settled too. Nothing is posted for a worker that
-// sees its context end before it starts the store, or for requests left in the worker or retry
-// queues at shutdown.
+// result is posted only if every other part has settled too. A request a worker takes after its
+// context ended settles as cancelled, and so does each entry the retry processor finds queued when
+// it stops, or that is handed to it afterwards. Nothing is posted for requests left in the worker
+// queue at shutdown.
 // A waiter must also watch its context.
 //
 // A subtree that existed with no meta file is reported with MetaStored false and Err nil. An
@@ -38,6 +41,9 @@ type StoreResult struct {
 
 	// Err is why the store failed, when it did.
 	Err error
+
+	// CompletedAt is when the final outcome was settled, not when a waiter read it.
+	CompletedAt time.Time
 }
 
 // OK reports whether everything the store has to write is in the store.
