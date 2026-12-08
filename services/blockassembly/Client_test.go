@@ -1290,6 +1290,10 @@ func TestReadProcessedBlock(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:    "an empty reply is an error",
+			wantErr: true,
+		},
+		{
 			name:    "a state error is returned",
 			err:     status.Error(codes.Unavailable, "block assembly unavailable"),
 			wantErr: true,
