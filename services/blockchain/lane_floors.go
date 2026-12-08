@@ -24,10 +24,10 @@ import (
 // plus the anchor hash each call carries: every lane's floor stands alone, so the floors of one
 // anchor need not go in one call.
 
-// laneFloorsToProto encodes floors for an InsertLaneFloors request. The bytes are shared.
 // laneOutOfRange is the refusal of a lane number past a byte.
 const laneOutOfRange = "lane %d is out of range"
 
+// laneFloorsToProto encodes floors for an InsertLaneFloors request. The bytes are shared.
 func laneFloorsToProto(floors []lane.Floor) []*blockchain_api.LaneFloor {
 	out := make([]*blockchain_api.LaneFloor, len(floors))
 
