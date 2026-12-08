@@ -176,7 +176,7 @@ func (p *PendingFile) commit(ctx context.Context, key []byte, opts ...options.Fi
 	file := p.file
 	p.file = nil
 
-	if err = p.s.syncAndCloseTempFile(file, p.tmp); err != nil {
+	if err = p.s.syncAndCloseTempFile(file, p.tmp, merged.RequireDurable); err != nil {
 		p.Abort()
 
 		return err

@@ -159,7 +159,7 @@ func TestRenameTempFile_SecondNoOverwritePublishOfOneNameIsRefused(t *testing.T)
 
 		_, err = io.WriteString(file, body)
 		require.NoError(t, err)
-		require.NoError(t, f.syncAndCloseTempFile(file, tmp))
+		require.NoError(t, f.syncAndCloseTempFile(file, tmp, false))
 
 		return tmp
 	}
@@ -243,7 +243,7 @@ func TestRenameTempFile_WithoutExclusivePublishASecondPublishReplaces(t *testing
 
 		_, err = io.WriteString(file, body)
 		require.NoError(t, err)
-		require.NoError(t, f.syncAndCloseTempFile(file, tmp))
+		require.NoError(t, f.syncAndCloseTempFile(file, tmp, false))
 
 		require.NoError(t, f.renameTempFile(tmp, final, false, false))
 

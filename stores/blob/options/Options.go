@@ -49,6 +49,9 @@ type Options struct {
 	// created the blob and the other gets ErrBlobAlreadyExists. Ignored when AllowOverwrite
 	// is set, and by every other store.
 	ExclusivePublish bool
+	// RequireDurable makes a file store write fail unless the file and its directory entry were
+	// synced to disk, whatever the store's fsyncMode (FileOption). Ignored by every other store.
+	RequireDurable bool
 	// ExtendOnly makes SetDAH only move a blob's scheduled deletion later (FileOption). It never
 	// schedules one, so a blob with none, such as one made permanent with SetDAH 0, keeps none, and
 	// it never moves one earlier.
@@ -208,6 +211,15 @@ func WithDeleteAt(dah uint32) FileOption {
 func WithExclusivePublish() FileOption {
 	return func(s *Options) {
 		s.ExclusivePublish = true
+	}
+}
+
+// WithRequireDurable asks the file store to sync the file and its directory before the write
+// returns, and to fail the write if either sync fails (see Options.RequireDurable). The
+// external-transaction converter passes it before it deletes the full transaction file.
+func WithRequireDurable() FileOption {
+	return func(s *Options) {
+		s.RequireDurable = true
 	}
 }
 
