@@ -301,8 +301,8 @@ func (s *Store) SpendInputs(ctx context.Context, tx *bt.Tx, blockHeight uint32, 
 	return spends, err
 }
 
-// FinishUnfinished implements utxo.UnfinishedListWriter: it deletes the creating bin of every
-// record that holds it. A record without it is already finished and is not written.
+// FinishUnfinished implements utxo.UnfinishedListWriter: it deletes the creating bin of each record
+// unfinishedFilter matches, a single inline record holding it. Any other record is not written.
 func (s *Store) FinishUnfinished(ctx context.Context, txids []chainhash.Hash) []error {
 	errs := make([]error, len(txids))
 
