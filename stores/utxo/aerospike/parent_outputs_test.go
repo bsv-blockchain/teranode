@@ -22,8 +22,39 @@ func TestParentOutputsForValidation(t *testing.T) {
 	logger := ulogger.NewErrorTestLogger(t)
 	tSettings := test.CreateBaseTestSettings(t)
 
-	_, store, _, deferFn := initAerospike(t, tSettings, logger)
+	_, store, ctx, deferFn := initAerospike(t, tSettings, logger)
 	t.Cleanup(deferFn)
+
+	t.Run("decorating past an inline parent's last output is invalid", func(t *testing.T) {
+		parent := bt.NewTx()
+		require.NoError(t, parent.FromUTXOs(&bt.UTXO{
+			TxIDHash:      tests.Tx.TxIDChainHash(),
+			Vout:          7,
+			LockingScript: tests.Tx.Inputs[0].PreviousTxScript,
+			Satoshis:      tests.Tx.Inputs[0].PreviousTxSatoshis,
+		}))
+		parent.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{0x00})
+
+		for i := 0; i < 3; i++ {
+			require.NoError(t, parent.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", uint64(2000+i)))
+		}
+
+		_, err := store.Create(ctx, parent, 0)
+		require.NoError(t, err)
+
+		input := func(vout uint32) *bt.Input {
+			in := &bt.Input{PreviousTxOutIndex: vout, SequenceNumber: 0xffffffff, UnlockingScript: bscript.NewFromBytes([]byte{0x00})}
+			require.NoError(t, in.PreviousTxIDAdd(parent.TxIDChainHash()))
+
+			return in
+		}
+
+		// One item for both inputs: the valid one is still decorated, the one past the end refused.
+		child := &bt.Tx{Inputs: []*bt.Input{input(0), input(uint32(len(parent.Outputs)))}}
+		err = store.PreviousOutputsDecorate(ctx, child)
+		require.True(t, errors.Is(err, errors.ErrTxInvalid), "spending past the end is invalid: %v", err)
+		require.Equal(t, parent.Outputs[0].Satoshis, child.Inputs[0].PreviousTxSatoshis)
+	})
 
 	t.Run("contract", func(t *testing.T) {
 		tests.ParentOutputsForValidation(t, store)
