@@ -66,6 +66,11 @@ func (stp *SubtreeProcessor) maintainStoredPrefix(now time.Time) {
 
 	set.Retain(keep)
 
+	if stp.storeQueue != nil {
+		stp.storeQueue.retainAnnouncements(keep)
+		stp.runDroppedCleanups()
+	}
+
 	for root := range w.firstSeen {
 		if _, ok := keep[root]; !ok {
 			delete(w.firstSeen, root)
@@ -154,6 +159,7 @@ func (stp *SubtreeProcessor) sendChainedSubtreeAgain(i int, root chainhash.Hash,
 	st := stp.chainedSubtrees[i]
 	result := make(chan StoreResult, 1)
 
+	// No OnStorageComplete: the subtree's first request cleans up the deleted transactions.
 	req := NewSubtreeRequest{
 		Subtree:          st,
 		ParentTxMap:      stp.currentTxMap,
@@ -165,17 +171,29 @@ func (stp *SubtreeProcessor) sendChainedSubtreeAgain(i int, root chainhash.Hash,
 		Release:          stp.pinForStorage(st),
 	}
 
-	select {
-	case stp.newSubtreeChan <- req:
-		w.lastSent[root] = now
-		w.pending[root] = result
+	if stp.storeQueue != nil {
+		// A request a worker has is not recovered by waiting: a write with no deadline can hang.
+		if stp.storeQueue.queued(st) {
+			req.Done()
 
-		stp.logger.Warnf("[SubtreeProcessor] chained subtree %d is not stored, sending it to the store again", i)
+			return false
+		}
 
-		return true
-	default:
-		req.Done()
+		stp.storeQueue.Push(req)
+	} else {
+		select {
+		case stp.newSubtreeChan <- req:
+		default:
+			req.Done()
 
-		return false
+			return false
+		}
 	}
+
+	w.lastSent[root] = now
+	w.pending[root] = result
+
+	stp.logger.Warnf("[SubtreeProcessor] chained subtree %d is not stored, sending it to the store again", i)
+
+	return true
 }
