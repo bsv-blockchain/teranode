@@ -6,6 +6,8 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
 )
@@ -29,16 +31,18 @@ import (
 // store refuses floors computed before that bump. The next cycle computes again.
 //
 // A failed run never holds back the cycle's deletes: it is logged and counted, and the next cycle
-// tries the period again. The floor insert waits at most laneFloorInsertTimeout for the store's
-// floor lock, so a stuck lock holder cannot stop the deletes either. A lane whose floor cannot be
+// tries the period again. Every call the run makes to the blockchain service, the floor insert's
+// wait for the store's floor lock among them, gets at most laneFloorCallTimeout, so a stalled
+// service or a stuck lock holder cannot stop the deletes either. The walk as a whole has no limit:
+// a first run walks to genesis. A lane whose floor cannot be
 // made keeps its older floor until the next period; the others are stored.
 
 // laneFloorPeriod is how many blocks apart floors are computed: once a day.
 const laneFloorPeriod uint32 = 144
 
-// laneFloorInsertTimeout bounds the floor insert, which waits on the store's floor lock behind any
-// late row insert or other floor writer. A var so a test can shorten it.
-var laneFloorInsertTimeout = time.Minute
+// laneFloorCallTimeout bounds each call the floor run makes to the blockchain service, the floor
+// insert's wait on the store's floor lock included. A var so a test can shorten it.
+var laneFloorCallTimeout = time.Minute
 
 // The lane floor writer's outcomes per lane, the outcome label of teranode_pruner_lane_floors_total.
 const (
@@ -73,7 +77,7 @@ func (s *Server) writeLaneFloors(ctx context.Context, sig pruneSignal) {
 
 	start := time.Now()
 
-	counts, anchor, err := s.computeAndInsertLaneFloors(ctx, sig, anchorHeight)
+	counts, anchor, err := s.computeAndInsertLaneFloors(ctx, boundedFloorClient{s.blockchainClient}, sig, anchorHeight)
 	if err != nil {
 		if ctx.Err() != nil {
 			return
@@ -103,14 +107,14 @@ func (s *Server) writeLaneFloors(ctx context.Context, sig pruneSignal) {
 
 // computeAndInsertLaneFloors computes the floors at the anchor at anchorHeight below sig's block
 // and stores the changed ones, returning how many lanes had each outcome.
-func (s *Server) computeAndInsertLaneFloors(ctx context.Context, sig pruneSignal, anchorHeight uint32) (map[string]int, chainhash.Hash, error) {
+func (s *Server) computeAndInsertLaneFloors(ctx context.Context, client boundedFloorClient, sig pruneSignal, anchorHeight uint32) (map[string]int, chainhash.Hash, error) {
 	// Read before any floor or row, so a late row insert after any of those reads changes it.
-	lateRows, err := s.blockchainClient.LaneLateRows(ctx)
+	lateRows, err := client.LaneLateRows(ctx)
 	if err != nil {
 		return nil, chainhash.Hash{}, errors.NewServiceError("reading the late lane map rows count", err)
 	}
 
-	anchor, ok, err := lanereader.FloorAnchor(ctx, s.blockchainClient, sig.blockHash, sig.blockHeight-anchorHeight)
+	anchor, ok, err := lanereader.FloorAnchor(ctx, client, sig.blockHash, sig.blockHeight-anchorHeight)
 	if err != nil {
 		return nil, chainhash.Hash{}, err
 	}
@@ -119,7 +123,7 @@ func (s *Server) computeAndInsertLaneFloors(ctx context.Context, sig pruneSignal
 		return nil, chainhash.Hash{}, errors.NewProcessingError("block %s at height %d has no ancestor at height %d", sig.blockHash.String(), sig.blockHeight, anchorHeight)
 	}
 
-	floors, err := lanereader.ComputeFloors(ctx, s.blockchainClient, anchor)
+	floors, err := lanereader.ComputeFloors(ctx, client, anchor)
 	if err != nil {
 		return nil, anchor, err
 	}
@@ -141,13 +145,85 @@ func (s *Server) computeAndInsertLaneFloors(ctx context.Context, sig pruneSignal
 	}
 
 	if len(changed) > 0 {
-		insertCtx, cancel := context.WithTimeout(ctx, laneFloorInsertTimeout)
-		defer cancel()
-
-		if err = s.blockchainClient.InsertLaneFloors(insertCtx, &anchor, lateRows, changed); err != nil {
+		if err = client.InsertLaneFloors(ctx, &anchor, lateRows, changed); err != nil {
 			return nil, anchor, errors.NewServiceError("storing %d lane floors at anchor %s", len(changed), anchor.String(), err)
 		}
 	}
 
 	return counts, anchor, nil
+}
+
+// boundedFloorClient gives each call of the floor run at most laneFloorCallTimeout.
+type boundedFloorClient struct {
+	c blockchain.ClientI
+}
+
+func (b boundedFloorClient) GetBlockHeader(ctx context.Context, blockHash *chainhash.Hash) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
+	ctx, cancel := context.WithTimeout(ctx, laneFloorCallTimeout)
+	defer cancel()
+
+	return b.c.GetBlockHeader(ctx, blockHash)
+}
+
+func (b boundedFloorClient) GetBlockHeaders(ctx context.Context, blockHash *chainhash.Hash, numberOfHeaders uint64) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error) {
+	ctx, cancel := context.WithTimeout(ctx, laneFloorCallTimeout)
+	defer cancel()
+
+	return b.c.GetBlockHeaders(ctx, blockHash, numberOfHeaders)
+}
+
+func (b boundedFloorClient) GetBlockByID(ctx context.Context, id uint64) (*model.Block, error) {
+	ctx, cancel := context.WithTimeout(ctx, laneFloorCallTimeout)
+	defer cancel()
+
+	return b.c.GetBlockByID(ctx, id)
+}
+
+func (b boundedFloorClient) CheckBlockIsAncestorOfBlock(ctx context.Context, blockIDs []uint32, blockHash *chainhash.Hash) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, laneFloorCallTimeout)
+	defer cancel()
+
+	return b.c.CheckBlockIsAncestorOfBlock(ctx, blockIDs, blockHash)
+}
+
+func (b boundedFloorClient) LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, error) {
+	ctx, cancel := context.WithTimeout(ctx, laneFloorCallTimeout)
+	defer cancel()
+
+	return b.c.LaneMapRows(ctx, blockID)
+}
+
+func (b boundedFloorClient) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64, maxHeight uint32) ([]lane.BlockMapRow, error) {
+	ctx, cancel := context.WithTimeout(ctx, laneFloorCallTimeout)
+	defer cancel()
+
+	return b.c.LaneMapRowsEndingAbove(ctx, laneNum, above, maxHeight)
+}
+
+func (b boundedFloorClient) LaneFloorAnchors(ctx context.Context, minAnchorHeight uint32) ([]lane.FloorAnchor, error) {
+	ctx, cancel := context.WithTimeout(ctx, laneFloorCallTimeout)
+	defer cancel()
+
+	return b.c.LaneFloorAnchors(ctx, minAnchorHeight)
+}
+
+func (b boundedFloorClient) LaneFloor(ctx context.Context, laneNum uint8, anchorBlockID uint32) (*lane.StoredFloor, error) {
+	ctx, cancel := context.WithTimeout(ctx, laneFloorCallTimeout)
+	defer cancel()
+
+	return b.c.LaneFloor(ctx, laneNum, anchorBlockID)
+}
+
+func (b boundedFloorClient) LaneLateRows(ctx context.Context) (uint64, error) {
+	ctx, cancel := context.WithTimeout(ctx, laneFloorCallTimeout)
+	defer cancel()
+
+	return b.c.LaneLateRows(ctx)
+}
+
+func (b boundedFloorClient) InsertLaneFloors(ctx context.Context, anchor *chainhash.Hash, lateRows uint64, floors []lane.Floor) error {
+	ctx, cancel := context.WithTimeout(ctx, laneFloorCallTimeout)
+	defer cancel()
+
+	return b.c.InsertLaneFloors(ctx, anchor, lateRows, floors)
 }

@@ -128,15 +128,21 @@ func (c *floorChain) anchors(t *testing.T) []uint32 {
 	return heights
 }
 
-// floorClient counts the writer's runs, one late-rows read each, and lets a test replace the insert.
+// floorClient counts the writer's runs, one late-rows read each, and lets a test replace that read
+// and the insert.
 type floorClient struct {
 	blockchain.ClientI
-	runs   atomic.Int32
-	insert func(ctx context.Context, anchor *chainhash.Hash, lateRows uint64, floors []lane.Floor) error
+	runs     atomic.Int32
+	lateRows func(ctx context.Context) (uint64, error)
+	insert   func(ctx context.Context, anchor *chainhash.Hash, lateRows uint64, floors []lane.Floor) error
 }
 
 func (f *floorClient) LaneLateRows(ctx context.Context) (uint64, error) {
 	f.runs.Add(1)
+
+	if f.lateRows != nil {
+		return f.lateRows(ctx)
+	}
 
 	return f.ClientI.LaneLateRows(ctx)
 }
@@ -218,15 +224,16 @@ func mustID(t *testing.T, c *floorChain, height uint32) uint32 {
 	return meta.ID
 }
 
-// The cycle stores its floors before its first delete. A floor insert stuck on the floor lock times
-// out, is counted and leaves the deletes to run, and the next cycle tries the period again.
+// The cycle stores its floors before its first delete. A read of a stalled service, or a floor insert
+// stuck on the floor lock, times out, is counted and leaves the deletes to run; the next cycle retries.
 func TestLaneFloorsAreStoredBeforeTheCycleDeletes(t *testing.T) {
 	c := newFloorChain(t, 150)
 
 	var (
-		mu    sync.Mutex
-		order []string
-		hang  atomic.Bool
+		mu        sync.Mutex
+		order     []string
+		hang      atomic.Bool
+		hangReads atomic.Bool
 	)
 
 	note := func(what string) {
@@ -237,6 +244,16 @@ func TestLaneFloorsAreStoredBeforeTheCycleDeletes(t *testing.T) {
 	}
 
 	client := &floorClient{ClientI: c.client}
+	client.lateRows = func(ctx context.Context) (uint64, error) {
+		if hangReads.Load() {
+			<-ctx.Done()
+			note("reads timed out")
+
+			return 0, ctx.Err()
+		}
+
+		return c.client.LaneLateRows(ctx)
+	}
 	client.insert = func(ctx context.Context, anchor *chainhash.Hash, lateRows uint64, floors []lane.Floor) error {
 		if hang.Load() {
 			<-ctx.Done()
@@ -250,9 +267,9 @@ func TestLaneFloorsAreStoredBeforeTheCycleDeletes(t *testing.T) {
 		return c.client.InsertLaneFloors(ctx, anchor, lateRows, floors)
 	}
 
-	laneFloorInsertTimeout = 100 * time.Millisecond
+	laneFloorCallTimeout = 100 * time.Millisecond
 
-	t.Cleanup(func() { laneFloorInsertTimeout = time.Minute })
+	t.Cleanup(func() { laneFloorCallTimeout = time.Minute })
 
 	pruneSvc := &recordingPruner{calls: make(chan uint32, 4)}
 	s := newFloorServer(client, settings.LaneMigrationShadow)
@@ -265,21 +282,26 @@ func TestLaneFloorsAreStoredBeforeTheCycleDeletes(t *testing.T) {
 
 	errsBefore := getCounterValue(t, prunerErrors, "lane_floors")
 
-	hang.Store(true)
+	hangReads.Store(true)
 	s.pruneNotify <- c.sig(145)
 	waitForPrune(t, pruneSvc, 145)
 
-	require.Equal(t, errsBefore+1, getCounterValue(t, prunerErrors, "lane_floors"))
+	hangReads.Store(false)
+	hang.Store(true)
+	s.pruneNotify <- c.sig(146)
+	waitForPrune(t, pruneSvc, 146)
+
+	require.Equal(t, errsBefore+2, getCounterValue(t, prunerErrors, "lane_floors"))
 	require.False(t, s.laneFloorsWritten)
 
 	hang.Store(false)
-	s.pruneNotify <- c.sig(146)
-	waitForPrune(t, pruneSvc, 146)
+	s.pruneNotify <- c.sig(147)
+	waitForPrune(t, pruneSvc, 147)
 
 	mu.Lock()
 	defer mu.Unlock()
 
-	require.Equal(t, []string{"floors timed out", "deletes", "floors", "deletes"}, order)
+	require.Equal(t, []string{"reads timed out", "deletes", "floors timed out", "deletes", "floors", "deletes"}, order)
 	require.Equal(t, []uint32{44}, c.anchors(t))
 	require.Positive(t, testutil.ToFloat64(prunerLaneFloors.WithLabelValues(laneFloorWritten)))
 }

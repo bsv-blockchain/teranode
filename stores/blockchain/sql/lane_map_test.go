@@ -1074,10 +1074,9 @@ func listedOf(t *testing.T, positions ...uint64) []byte {
 	return listed
 }
 
-// A row insert for a block at least 100 below the highest stored block is late: in its own
-// transaction it deletes every floor of the rows' lanes anchored at or above the block, and counts
-// itself, so floors computed before it are refused. A delete that fails, as a kill between the
-// insert and the delete does, leaves neither the rows, the delete nor the count.
+// A row insert at least 100 below the highest block deletes its lanes' floors at or above the block
+// and bumps the count, so floors computed before it are refused. A failed delete, as a kill between
+// the insert and the delete does, leaves neither the rows, the delete nor the count.
 func TestLaneMapRowsBelowAFloorDeleteTheFloorsAboveThem(t *testing.T) {
 	t.Parallel() // a database of its own on the shared server
 
