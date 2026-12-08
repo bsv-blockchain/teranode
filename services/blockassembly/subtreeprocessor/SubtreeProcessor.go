@@ -6977,6 +6977,8 @@ func (stp *SubtreeProcessor) moveBackBlockBulkBuild(ctx context.Context, block *
 		// their records hold, so the subtrees rebuilt from them get complete lane bitmaps.
 		positions, err := stp.lanePositionsFromUtxoStore(ctx, block, flatHashes)
 		if err != nil {
+			// A strict failure lands after removeCoinbaseUtxos, but the read is the same either way: no
+			// block tx descends from its own coinbase. It goes to handleReorg's reset as the bulk build's do.
 			return nil, nil, err
 		}
 
