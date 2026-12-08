@@ -769,7 +769,7 @@ func (r *Reader) lowestOlderRow(ctx context.Context, f *lane.StoredFloor) (uint3
 // unflooredLaneHasRows reports whether a lane with no valid floor has a row in a stored block at or
 // below anchorHeight. Such a lane's rows may all sit below every stored anchor, where the walk never
 // reads, so the build must walk to genesis. It asks once per lane with no floor, up to 255 lanes,
-// and each ask reads at most one row, however long the lane's history.
+// and each ask returns one answer, not the lane's rows.
 func (r *Reader) unflooredLaneHasRows(ctx context.Context, floored map[uint8]bool, anchorHeight uint32) (bool, error) {
 	for l := 0; l <= lane.MaxLane; l++ {
 		laneNum := uint8(l) //nolint:gosec // l is at most MaxLane

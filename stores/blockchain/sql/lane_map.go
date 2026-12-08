@@ -375,7 +375,9 @@ func (s *SQL) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above u
 }
 
 // LaneHasRowsAtOrBelow reports whether a lane has any map row of a stored block at maxHeight or
-// below. It reads at most one row, so a lane's history costs nothing to ask about.
+// below. It stops at the first such row. Ruling a lane out examines either the lane's rows in
+// blocks above maxHeight, main chain and forks, through lane_map_lane_last, or each block at or
+// below it through the primary key, whichever the planner judges cheaper.
 func (s *SQL) LaneHasRowsAtOrBelow(ctx context.Context, laneNum uint8, maxHeight uint32) (bool, error) {
 	var one int
 

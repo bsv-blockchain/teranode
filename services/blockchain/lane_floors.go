@@ -206,7 +206,7 @@ func (b *Blockchain) GetLaneMapRowsEndingAbove(req *blockchain_api.GetLaneMapRow
 }
 
 // GetLaneHasRowsAtOrBelow reports whether a lane has any lane map row of a stored block at the
-// requested height or below, reading at most one row.
+// requested height or below. The store stops at the first such row.
 func (b *Blockchain) GetLaneHasRowsAtOrBelow(ctx context.Context, req *blockchain_api.GetLaneHasRowsAtOrBelowRequest) (*blockchain_api.GetLaneHasRowsAtOrBelowResponse, error) {
 	ctx, _, deferFn := tracing.Tracer("blockchain").Start(ctx, "GetLaneHasRowsAtOrBelow",
 		tracing.WithParentStat(b.stats),
@@ -347,7 +347,7 @@ func (c *Client) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, abov
 }
 
 // LaneHasRowsAtOrBelow reports whether a lane has any lane map row of a stored block at maxHeight
-// or below; the service reads at most one row.
+// or below. The reply is one bool, whatever the lane's history.
 func (c *Client) LaneHasRowsAtOrBelow(ctx context.Context, laneNum uint8, maxHeight uint32) (bool, error) {
 	resp, err := c.client.GetLaneHasRowsAtOrBelow(ctx, &blockchain_api.GetLaneHasRowsAtOrBelowRequest{Lane: uint32(laneNum), MaxHeight: maxHeight})
 	if err != nil {

@@ -208,7 +208,7 @@ type BlockchainAPIClient interface {
 	GetLaneCapGrants(ctx context.Context, in *GetLaneCapGrantsRequest, opts ...grpc.CallOption) (*GetLaneCapGrantsResponse, error)
 	// GetLaneMapRowsEndingAbove returns, as parts on a stream, every lane map row of a lane whose last position is above a position, from every stored block at a height or below, by block and first position. A reader passes a lane floor minus one.
 	GetLaneMapRowsEndingAbove(ctx context.Context, in *GetLaneMapRowsEndingAboveRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[GetLaneMapRowsEndingAboveResponse], error)
-	// GetLaneHasRowsAtOrBelow reports whether a lane has any lane map row of a stored block at a height or below, reading at most one row.
+	// GetLaneHasRowsAtOrBelow reports whether a lane has any lane map row of a stored block at a height or below. It returns one bool; the store stops at the first such row.
 	GetLaneHasRowsAtOrBelow(ctx context.Context, in *GetLaneHasRowsAtOrBelowRequest, opts ...grpc.CallOption) (*GetLaneHasRowsAtOrBelowResponse, error)
 	// InsertLaneFloors records the lane floors computed at an anchor block already stored, insert-only by lane and anchor.
 	InsertLaneFloors(ctx context.Context, in *InsertLaneFloorsRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
@@ -1285,7 +1285,7 @@ type BlockchainAPIServer interface {
 	GetLaneCapGrants(context.Context, *GetLaneCapGrantsRequest) (*GetLaneCapGrantsResponse, error)
 	// GetLaneMapRowsEndingAbove returns, as parts on a stream, every lane map row of a lane whose last position is above a position, from every stored block at a height or below, by block and first position. A reader passes a lane floor minus one.
 	GetLaneMapRowsEndingAbove(*GetLaneMapRowsEndingAboveRequest, grpc.ServerStreamingServer[GetLaneMapRowsEndingAboveResponse]) error
-	// GetLaneHasRowsAtOrBelow reports whether a lane has any lane map row of a stored block at a height or below, reading at most one row.
+	// GetLaneHasRowsAtOrBelow reports whether a lane has any lane map row of a stored block at a height or below. It returns one bool; the store stops at the first such row.
 	GetLaneHasRowsAtOrBelow(context.Context, *GetLaneHasRowsAtOrBelowRequest) (*GetLaneHasRowsAtOrBelowResponse, error)
 	// InsertLaneFloors records the lane floors computed at an anchor block already stored, insert-only by lane and anchor.
 	InsertLaneFloors(context.Context, *InsertLaneFloorsRequest) (*emptypb.Empty, error)

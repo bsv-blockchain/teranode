@@ -128,7 +128,7 @@ type ClientI interface {
 	LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64, maxHeight uint32) ([]lane.BlockMapRow, error)
 
 	// LaneHasRowsAtOrBelow reports whether a lane has any lane map row of a stored block at maxHeight
-	// or below, reading at most one row.
+	// or below. It returns at most one row; ruling a lane out can examine more.
 	LaneHasRowsAtOrBelow(ctx context.Context, laneNum uint8, maxHeight uint32) (bool, error)
 
 	// InsertLaneFloors stores the lane floors computed at an anchor block already stored. It refuses
