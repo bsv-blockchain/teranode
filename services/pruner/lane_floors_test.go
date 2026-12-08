@@ -511,8 +511,11 @@ func TestLaneFloorRunCallsGiveUpOnAStalledService(t *testing.T) {
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
 
+			start := time.Now()
+
 			require.ErrorIs(t, call(ctx), context.DeadlineExceeded)
 			require.NoError(t, ctx.Err(), "the call's own deadline ended it, not the test's")
+			require.Less(t, time.Since(start), 2*time.Second, "the call waited past laneFloorCallTimeout")
 		})
 	}
 }
