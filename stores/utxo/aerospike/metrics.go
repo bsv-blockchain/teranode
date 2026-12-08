@@ -343,7 +343,7 @@ func _initPrometheusMetrics() {
 			Namespace: "teranode",
 			Subsystem: "aerospike",
 			Name:      "native_routing",
-			Help:      "1 when the route is sent as a native mod-teranode op, 0 when it runs on the UDF or filtered-expression path. replay_protection covers spendMulti, spend and addDeletedChildren; outpoint_only covers the outpoint-only spends of block validation below the checkpoint; outpoint_only_mode is 1 when the server proved it skips the utxo hash for them; blockvalidation_outpoint_only_below_checkpoint still decides whether blocks use it",
+			Help:      "For replay_protection (spendMulti, spend and addDeletedChildren) and outpoint_only (outpoint-only spends): 1 when sent as a native mod-teranode op, 0 on the UDF or filtered-expression path. For outpoint_only_mode: 1 when the server proved on the UDF that it skips the utxo hash for outpoint-only spends",
 		},
 		[]string{"route"},
 	)

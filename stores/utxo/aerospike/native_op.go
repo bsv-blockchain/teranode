@@ -872,8 +872,7 @@ func (s *Store) recordReplayProtection(verdict replayProbeVerdict) {
 const (
 	nativeRouteReplayProtection = "replay_protection"
 	nativeRouteOutpointOnly     = "outpoint_only"
-	// routeOutpointOnlyMode is 1 when the server proved the outpoint-only skip on the UDF, so
-	// below-checkpoint blocks spend by outpoint at all, natively or not.
+	// routeOutpointOnlyMode is 1 when the server proved the outpoint-only skip on the UDF.
 	routeOutpointOnlyMode = "outpoint_only_mode"
 )
 
@@ -1204,7 +1203,7 @@ func (s *Store) probeOutpointOnly(ctx context.Context) bool {
 
 	switch s.proveOutpointOnly(policy, "outpoint-only probe", spend, undo) {
 	case replayProbeProven:
-		s.logger.Infof("[outpoint-only] the server skips the utxo hash for outpoint-only spends and undos; with blockvalidation_outpoint_only_below_checkpoint on, below-checkpoint blocks spend by outpoint and read no parent outputs")
+		s.logger.Infof("[outpoint-only] the server skips the utxo hash for outpoint-only spends and undos")
 		return true
 	case replayProbeMismatch:
 		s.logger.Errorf("[outpoint-only] the server answered the probe but does not skip the utxo hash for outpoint-only spends (see above); below-checkpoint blocks read every parent output and spend with its utxo hash, as before. Deploy the server build whose mod-teranode reads %q to make them spend by outpoint", spendItemSkipUtxoHash)
