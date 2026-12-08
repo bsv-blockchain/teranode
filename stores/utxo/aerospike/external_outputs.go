@@ -201,11 +201,9 @@ func (s *Store) externalParentOutputs(ctx context.Context, previousTxHash chainh
 
 // readExternalOutputs reads the external blob of previousTxHash and keeps its outputs as
 // externalOutputs, with the live-output count (0 for a decoded parent, which is never cached).
-// It reads the same blob as
-// readExternalTransaction, with the same fallback to the outputs-only file when the full
-// transaction is absent, and gives the same answers to the same faults: a full transaction is
-// re-hashed against its key, an outputs file must declare its key, and a blob that does not
-// parse is a storage fault. When the reader reports a size within maxExternalBlobRead, nothing
+// It reads the same blob as readExternalTransaction, with the same fallback to the outputs-only
+// file when the full transaction is absent. A full transaction is re-hashed against its key, an
+// outputs file must declare its key, and a blob that does not parse is a storage fault. When the reader reports a size within maxExternalBlobRead, nothing
 // is decoded into objects: the blob is read into one buffer and parsed in place, and a full
 // transaction is hashed as it is parsed. Otherwise the lookup takes the decoding reader
 // (decodedExternalOutputs).
@@ -283,17 +281,20 @@ func (s *Store) decodedExternalOutputs(ctx context.Context, previousTxHash chain
 	return &externalOutputs{decoded: tx}, 0, nil
 }
 
-// blobCursor reads fields out of a blob held in memory. A read past the end sets short and
-// returns nothing, so a parse runs to its end and checks short once.
+// blobCursor reads fields out of a blob held in memory. A read past the end, or a varint
+// that is not minimally encoded, sets short, moves pos to the end and returns nothing, so a parse
+// runs to its end and checks short once. nonMinimal says which of the two stopped it.
 type blobCursor struct {
-	blob  []byte
-	pos   int
-	short bool
+	blob       []byte
+	pos        int
+	short      bool
+	nonMinimal bool
 }
 
 func (c *blobCursor) take(n uint64) []byte {
 	if c.short || n > uint64(len(c.blob)-c.pos) {
 		c.short = true
+		c.pos = len(c.blob)
 
 		return nil
 	}
@@ -304,30 +305,65 @@ func (c *blobCursor) take(n uint64) []byte {
 	return c.blob[start:c.pos]
 }
 
+// varInt reads a varint and refuses one wider than its value needs, as bt.VarInt.ReadFrom
+// does, so the decoding reader and this parse agree on a blob with a varint written too wide.
+// The one-byte form, nearly every varint in a transaction, is read here without a call.
 func (c *blobCursor) varInt() uint64 {
+	if pos := c.pos; pos < len(c.blob) {
+		if value := c.blob[pos]; value < 0xfd {
+			c.pos = pos + 1
+
+			return uint64(value)
+		}
+	}
+
+	return c.wideVarInt()
+}
+
+// wideVarInt reads a varint whose prefix is 0xfd, 0xfe or 0xff, for varInt.
+func (c *blobCursor) wideVarInt() uint64 {
 	prefix := c.take(1)
 	if prefix == nil {
 		return 0
 	}
 
+	var value, least uint64
+
 	switch prefix[0] {
 	case 0xfd:
-		if b := c.take(2); b != nil {
-			return uint64(binary.LittleEndian.Uint16(b))
+		b := c.take(2)
+		if b == nil {
+			return 0
 		}
+
+		value, least = uint64(binary.LittleEndian.Uint16(b)), 0xfd
 	case 0xfe:
-		if b := c.take(4); b != nil {
-			return uint64(binary.LittleEndian.Uint32(b))
+		b := c.take(4)
+		if b == nil {
+			return 0
 		}
+
+		value, least = uint64(binary.LittleEndian.Uint32(b)), math.MaxUint16+1
 	case 0xff:
-		if b := c.take(8); b != nil {
-			return binary.LittleEndian.Uint64(b)
+		b := c.take(8)
+		if b == nil {
+			return 0
 		}
+
+		value, least = binary.LittleEndian.Uint64(b), math.MaxUint32+1
 	default:
 		return uint64(prefix[0])
 	}
 
-	return 0
+	if value < least {
+		c.short = true
+		c.nonMinimal = true
+		c.pos = len(c.blob)
+
+		return 0
+	}
+
+	return value
 }
 
 func (c *blobCursor) remaining() uint64 {
@@ -433,10 +469,25 @@ func txBlobOutputs(key chainhash.Hash, blob []byte, creationHeight, genesisHeigh
 	}
 
 	if c.short || outputCount > c.remaining()/minOutputBytes {
-		return nil, 0, errors.NewStorageError("[readExternalOutputs][%s] could not read tx from stream: blob ends before its outputs", key.String())
+		return nil, 0, txBlobFault(key, c, "blob ends before its outputs")
 	}
 
 	h.writeVarInt(outputCount)
+
+	// The outputs are walked once before the table is sized, so a corrupt count that the blob
+	// does not hold is refused before a table of that many entries is allocated.
+	outputsStart := c.pos
+
+	for i := uint64(0); i < outputCount && !c.short; i++ {
+		c.take(8)
+		c.take(c.varInt())
+	}
+
+	if c.short {
+		return nil, 0, txBlobFault(key, c, "blob ends before its outputs")
+	}
+
+	c.pos = outputsStart
 
 	slots := make([]externalOutputSlot, outputCount)
 
@@ -471,7 +522,7 @@ func txBlobOutputs(key chainhash.Hash, blob []byte, creationHeight, genesisHeigh
 // kept scripts out of blob, so the blob is garbage once this returns.
 func finishTxBlob(key chainhash.Hash, h *txHasher, c *blobCursor, slots []externalOutputSlot, blob []byte, kept int) (*externalOutputs, int, error) {
 	if c.short {
-		return nil, 0, errors.NewStorageError("[readExternalOutputs][%s] could not read tx from stream: blob is truncated", key.String())
+		return nil, 0, txBlobFault(key, c, "blob is truncated")
 	}
 
 	first := h.h.Sum(nil)
@@ -480,6 +531,15 @@ func finishTxBlob(key chainhash.Hash, h *txHasher, c *blobCursor, slots []extern
 	}
 
 	return packSlots(slots, blobScripts(slots, blob)), kept, nil
+}
+
+// txBlobFault is the storage fault for a transaction blob the parse stopped in, saying why.
+func txBlobFault(key chainhash.Hash, c *blobCursor, short string) error {
+	if c.nonMinimal {
+		return errors.NewStorageError("[readExternalOutputs][%s] could not read tx from stream: a varint is not minimally encoded", key.String())
+	}
+
+	return errors.NewStorageError("[readExternalOutputs][%s] could not read tx from stream: %s", key.String(), short)
 }
 
 // keptSlot applies the era rule create used (utxo.ShouldStoreOutputAsUTXO) to one output whose

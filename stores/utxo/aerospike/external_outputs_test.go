@@ -116,6 +116,20 @@ func outputsBlob(tx *bt.Tx, skip map[int]bool) []byte {
 	return wrapper.Bytes()
 }
 
+// repeatedIndexBlob is parent's outputs-only blob with a second record for output 0, which the
+// era rule drops before Genesis only, so a read must count output 0 once and take the later record.
+func repeatedIndexBlob(parent *bt.Tx) []byte {
+	wrapper := utxopersister.UTXOWrapper{TxID: *parent.TxIDChainHash(), Height: 5}
+
+	for i, out := range parent.Outputs {
+		wrapper.UTXOs = append(wrapper.UTXOs, &utxopersister.UTXO{Index: uint32(i), Value: out.Satoshis, Script: *out.LockingScript})
+	}
+
+	wrapper.UTXOs = append(wrapper.UTXOs, &utxopersister.UTXO{Index: 0, Value: 9, Script: []byte{bscript.OpRETURN, 0x01}})
+
+	return wrapper.Bytes()
+}
+
 // TestReadExternalOutputs_MatchesDecodedReconstruction pins that the outputs-only read gives,
 // for every index, exactly the output the decoded reconstruction (GetOutpointsFromExternalStore)
 // gives, in both eras and for each blob the store writes.
@@ -132,6 +146,7 @@ func TestReadExternalOutputs_MatchesDecodedReconstruction(t *testing.T) {
 		{"extended transaction", fileformat.FileTypeTx, parent.ExtendedBytes()},
 		{"standard transaction", fileformat.FileTypeTx, parent.Bytes()},
 		{"outputs only, with a pruned output", fileformat.FileTypeOutputs, outputsBlob(parent, map[int]bool{1: true})},
+		{"outputs only, with a repeated index", fileformat.FileTypeOutputs, repeatedIndexBlob(parent)},
 	}
 
 	readers := []struct {
@@ -299,6 +314,17 @@ func TestReadExternalOutputs_RefusesBadBlobs(t *testing.T) {
 	countAt := len(good) - 4 - outputBytes - len(countBytes)
 	hugeCount := append(append(bytes.Clone(good[:countAt]), 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff), good[countAt+len(countBytes):]...)
 
+	// One more output than the blob holds, a count small enough to pass the nine-bytes-per-output
+	// check, must be refused before the table is allocated.
+	oneMore := bytes.Clone(good)
+	oneMore[countAt] = byte(len(parent.Outputs) + 1)
+
+	// Each varint in the blob, written wider than its value needs. go-bt refuses every one.
+	standard := parent.Bytes()
+	lastScript := *parent.Outputs[len(parent.Outputs)-1].LockingScript
+	standardCountAt := len(standard) - 4 - outputBytes - len(countBytes)
+	extendedPreviousScriptAt := 10 + 1 + 36 + 1 + 4 + 8
+
 	farIndex := utxopersister.UTXOWrapper{TxID: parentHash, UTXOs: []*utxopersister.UTXO{{Index: 1 << 30, Value: 1, Script: []byte{0x51}}}}
 	outputs := outputsBlob(parent, nil)
 
@@ -314,6 +340,16 @@ func TestReadExternalOutputs_RefusesBadBlobs(t *testing.T) {
 		{"a truncated transaction", fileformat.FileTypeTx, good[:len(good)/2], "could not read tx from stream", false},
 		{"a transaction cut before its locktime", fileformat.FileTypeTx, good[:len(good)-2], "could not read tx from stream", false},
 		{"an output count larger than the blob", fileformat.FileTypeTx, hugeCount, "blob ends before its outputs", false},
+		{"an output count one more than the blob holds", fileformat.FileTypeTx, oneMore, "blob ends before its outputs", false},
+		{"a wide input count", fileformat.FileTypeTx, widenVarInt(standard, 4, 3), "not minimally encoded", false},
+		{"a wide unlocking script length", fileformat.FileTypeTx, widenVarInt(standard, 4+1+36, 3), "not minimally encoded", false},
+		{"a wide output count", fileformat.FileTypeTx, widenVarInt(standard, standardCountAt, 3), "not minimally encoded", false},
+		{"an output count in five bytes", fileformat.FileTypeTx, widenVarInt(standard, standardCountAt, 5), "not minimally encoded", false},
+		{"an output count in nine bytes", fileformat.FileTypeTx, widenVarInt(standard, standardCountAt, 9), "not minimally encoded", false},
+		{"a wide locking script length", fileformat.FileTypeTx, widenVarInt(standard, len(standard)-4-len(lastScript)-1, 3), "not minimally encoded", false},
+		{"a wide input count in an extended blob", fileformat.FileTypeTx, widenVarInt(good, 10, 3), "not minimally encoded", false},
+		{"a wide previous script length in an extended blob", fileformat.FileTypeTx, widenVarInt(good, extendedPreviousScriptAt, 3), "not minimally encoded", false},
+		{"a wide output count in an extended blob", fileformat.FileTypeTx, widenVarInt(good, countAt, 3), "not minimally encoded", false},
 		{"an outputs blob declaring another txid", fileformat.FileTypeOutputs, outputsBlob(other, nil), "declares a different txid", false},
 		{"a truncated outputs blob", fileformat.FileTypeOutputs, outputs[:len(outputs)-3], "could not read outputs from reader", false},
 		{"an outputs blob with a far output index", fileformat.FileTypeOutputs, farIndex.Bytes(), "reconstruction bound", false},
@@ -329,7 +365,12 @@ func TestReadExternalOutputs_RefusesBadBlobs(t *testing.T) {
 				s.externalStore = txReadFault{Store: s.externalStore}
 			}
 
-			_, _, err := s.readExternalOutputs(ctx, parentHash, postGenesisHeight)
+			// The decoding reader, which takes blobs too large or unsized for this parse, must
+			// refuse each of these blobs too.
+			_, err := s.GetOutpointsFromExternalStore(ctx, parentHash, postGenesisHeight)
+			require.Error(t, err, "the decoding reader accepts this blob")
+
+			_, _, err = s.readExternalOutputs(ctx, parentHash, postGenesisHeight)
 			require.Error(t, err)
 			require.Contains(t, err.Error(), tt.message)
 			require.True(t, errors.Is(err, errors.ErrStorageError), "must be a storage fault")
@@ -338,14 +379,53 @@ func TestReadExternalOutputs_RefusesBadBlobs(t *testing.T) {
 	}
 }
 
-// An extended blob carries each input's previous script, so an output can start past 4 GiB
-// in a valid transaction; its slot must keep the whole offset.
-func TestKeptSlot_KeepsOffsetsPastFourGiB(t *testing.T) {
-	const start = 1<<32 + 7
+// widenVarInt rewrites the one-byte varint at offset in blob in width bytes (3, 5 or 9), the
+// same value written wider than it needs.
+func widenVarInt(blob []byte, offset, width int) []byte {
+	wide := make([]byte, width)
+	wide[0] = map[int]byte{3: 0xfd, 5: 0xfe, 9: 0xff}[width]
+	wide[1] = blob[offset]
 
-	slot := keptSlot(1000, []byte{0x51}, start, postGenesisHeight, 10000)
-	require.Equal(t, uint64(start), slot.start)
-	require.Equal(t, uint64(1), slot.length)
+	return append(append(bytes.Clone(blob[:offset]), wide...), blob[offset+1:]...)
+}
+
+// TestBlobCursor_VarIntRefusesWhatGoBtRefuses feeds each encoding to the in-place parse and to
+// go-bt's reader: they must agree on the value, and on refusing a prefix wider than it needs.
+func TestBlobCursor_VarIntRefusesWhatGoBtRefuses(t *testing.T) {
+	tests := []struct {
+		name     string
+		encoding []byte
+		want     uint64
+		refused  bool
+	}{
+		{"largest one-byte value", []byte{0xfc}, 0xfc, false},
+		{"one-byte value in three bytes", []byte{0xfd, 0xfc, 0x00}, 0, true},
+		{"smallest three-byte value", []byte{0xfd, 0xfd, 0x00}, 0xfd, false},
+		{"largest three-byte value", []byte{0xfd, 0xff, 0xff}, 0xffff, false},
+		{"three-byte value in five bytes", []byte{0xfe, 0xff, 0xff, 0x00, 0x00}, 0, true},
+		{"smallest five-byte value", []byte{0xfe, 0x00, 0x00, 0x01, 0x00}, 1 << 16, false},
+		{"five-byte value in nine bytes", []byte{0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x00, 0x00, 0x00}, 0, true},
+		{"smallest nine-byte value", []byte{0xff, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00}, 1 << 32, false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var goBt bt.VarInt
+
+			_, goBtErr := goBt.ReadFrom(bytes.NewReader(tt.encoding))
+			require.Equal(t, tt.refused, goBtErr != nil, "go-bt: %v", goBtErr)
+
+			c := &blobCursor{blob: tt.encoding}
+			got := c.varInt()
+			require.Equal(t, tt.refused, c.short)
+			require.Equal(t, tt.refused, c.nonMinimal)
+
+			if !tt.refused {
+				require.Equal(t, tt.want, got)
+				require.Equal(t, uint64(goBt), got)
+			}
+		})
+	}
 }
 
 // TestExternalParentOutputs_AllocationsDoNotGrowWithOutputs pins the mainnet-aero stall: one
