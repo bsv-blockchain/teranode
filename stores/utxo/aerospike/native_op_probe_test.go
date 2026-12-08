@@ -162,6 +162,7 @@ func TestNativeTeranodeOpProbe_Container(t *testing.T) {
 			{name: "a spend refused for its hash", spend: nth(1, &LuaMapResponse{Status: LuaStatusError, ErrorCode: LuaErrorCodeUtxoHashMismatch}), undo: udfUndo, want: replayProbeMismatch},
 			{name: "a spend reported but not written", spend: nth(1, ok), undo: udfUndo, want: replayProbeMismatch},
 			{name: "a second spender accepted", spend: nth(2, ok), undo: udfUndo, want: replayProbeMismatch, realFirst: true},
+			{name: "a second spender refused under another item", spend: nth(2, &LuaMapResponse{Status: LuaStatusError, Errors: map[int]LuaErrorInfo{probeSpendIdx + 1: {ErrorCode: LuaErrorCodeSpent}}}), undo: udfUndo, want: replayProbeMismatch, realFirst: true},
 			{name: "an undo refused", spend: udfSpend, undo: func(*aerospike.Key, uint32, *spendpkg.SpendingData, uint32) (*LuaMapResponse, bool) {
 				return &LuaMapResponse{Status: LuaStatusError}, true
 			}, want: replayProbeMismatch, realFirst: true},

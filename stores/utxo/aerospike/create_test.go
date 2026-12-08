@@ -1094,6 +1094,14 @@ func TestCreateWithoutParentOutputs(t *testing.T) {
 			readBack, err := store.Get(ctx, child.TxIDChainHash(), fields.Tx)
 			require.NoError(t, err)
 			require.Nil(t, readBack.Tx.Inputs[0].PreviousTxScript)
+
+			for _, read := range [][]fields.FieldName{{fields.Inputs, fields.Outputs}, {fields.Outputs, fields.Inputs}} {
+				parts, partsErr := store.Get(ctx, child.TxIDChainHash(), read...)
+				require.NoError(t, partsErr)
+				require.NotEmpty(t, parts.Tx.Inputs, "read %v", read)
+				require.Nil(t, parts.Tx.Inputs[0].PreviousTxScript, "read %v", read)
+			}
+
 			require.NoError(t, store.PreviousOutputsDecorate(ctx, readBack.Tx))
 			require.Equal(t, fx.tx.Outputs[0].LockingScript.Bytes(), readBack.Tx.Inputs[0].PreviousTxScript.Bytes())
 			require.Equal(t, fx.tx.Outputs[0].Satoshis, readBack.Tx.Inputs[0].PreviousTxSatoshis)

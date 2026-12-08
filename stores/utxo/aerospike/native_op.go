@@ -1319,7 +1319,7 @@ func (s *Store) proveOutpointOnly(policy *aerospike.WritePolicy, label string,
 		return replayProbeUnavailable
 	}
 
-	if !rejectsWith(second, LuaErrorCodeSpent) {
+	if !rejectsItemWith(second, probeSpendIdx, LuaErrorCodeSpent) {
 		s.logger.Errorf("[outpoint-only] %s: the server did not refuse a second outpoint-only spend of one output as SPENT (%+v)", label, second)
 		return replayProbeMismatch
 	}

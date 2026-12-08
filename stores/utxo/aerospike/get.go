@@ -963,7 +963,7 @@ NEXT_BATCH_RECORD:
 
 				// If the tx is external, we already have it, otherwise we need to build it from the bins.
 				if external {
-					items[idx].Data.Tx = externalTx
+					items[idx].Data.Tx = withoutParentOutputs(bins, externalTx)
 				} else {
 					// Merge into whatever a sibling case already built rather than
 					// replacing it. A caller asking for both fields.Inputs and
