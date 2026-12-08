@@ -218,7 +218,7 @@ type Spend struct {
 	// OutpointOnly marks a spend built by GetSpendsOutpointOnly, whose UTXOHash is the zero hash
 	// and not the output's. A store that checks the hash skips the check for this spend and for
 	// its unspend (the Aerospike store does), instead of comparing the zero hash.
-	OutpointOnly bool `json:"-"`
+	OutpointOnly bool `json:"outpointOnly,omitempty"`
 
 	// ConflictingTxID is the transaction ID that conflicts with this UTXO
 	ConflictingTxID *chainhash.Hash `json:"conflictingTxId,omitempty"`

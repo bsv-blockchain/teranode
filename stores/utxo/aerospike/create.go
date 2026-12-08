@@ -1182,6 +1182,10 @@ func (s *Store) getBinsToStore(tx *bt.Tx, blockHeight uint32, blockIDs, blockHei
 		external = true
 	}
 
+	if skipExtended && len(tx.Inputs) > 0 && !skipBody {
+		batches[0] = append(batches[0], aerospike.NewBin(binNoParentOutputs, true))
+	}
+
 	switch {
 	case external:
 		batches[0] = append(batches[0], aerospike.NewBin(fields.External.String(), true))

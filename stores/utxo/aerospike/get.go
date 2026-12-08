@@ -907,7 +907,7 @@ NEXT_BATCH_RECORD:
 			case fields.Tx:
 				// If the tx is external, we already have it, otherwise we need to build it from the bins.
 				if external {
-					items[idx].Data.Tx = externalTx
+					items[idx].Data.Tx = withoutParentOutputs(bins, externalTx)
 				} else if !bodyless {
 					tx, txErr := s.getTxFromBins(bins)
 					if txErr != nil {
@@ -916,7 +916,7 @@ NEXT_BATCH_RECORD:
 						continue NEXT_BATCH_RECORD // because there was an error building the transaction from the store.
 					}
 
-					items[idx].Data.Tx = tx
+					items[idx].Data.Tx = withoutParentOutputs(bins, tx)
 				}
 
 			case fields.Inputs:
@@ -927,7 +927,7 @@ NEXT_BATCH_RECORD:
 
 				// If the tx is external, we already have it, otherwise we need to build it from the bins.
 				if external {
-					items[idx].Data.Tx = externalTx
+					items[idx].Data.Tx = withoutParentOutputs(bins, externalTx)
 				} else if !bodyless {
 					// Merge into whatever a sibling case already built, for the same
 					// reason the fields.Outputs case below does: each case assigns
@@ -952,7 +952,7 @@ NEXT_BATCH_RECORD:
 						}
 					}
 
-					items[idx].Data.Tx = tx
+					items[idx].Data.Tx = withoutParentOutputs(bins, tx)
 				}
 
 			case fields.Outputs:

@@ -1060,6 +1060,14 @@ func TestCreateWithoutParentOutputs(t *testing.T) {
 
 			fx := newTxFixtures(t)
 
+			_, err := store.Create(ctx, fx.tx, 100)
+			require.NoError(t, err)
+
+			// A create with parent outputs reads back with them.
+			parentBack, err := store.Get(ctx, fx.tx.TxIDChainHash(), fields.Tx)
+			require.NoError(t, err)
+			require.True(t, parentBack.Tx.IsExtended())
+
 			child := fx.spendTx.Clone()
 			for _, input := range child.Inputs {
 				input.PreviousTxScript = nil
@@ -1069,7 +1077,7 @@ func TestCreateWithoutParentOutputs(t *testing.T) {
 			child.SetExtended(false)
 			require.False(t, child.IsExtended())
 
-			_, err := store.Create(ctx, child, 101)
+			_, err = store.Create(ctx, child, 101)
 			require.Error(t, err, "without the option a create needs the parent outputs")
 
 			created, err := store.Create(ctx, child, 101, utxo.WithSkipExtendedInputs(true))
@@ -1079,6 +1087,15 @@ func TestCreateWithoutParentOutputs(t *testing.T) {
 			stored, err := store.Get(ctx, child.TxIDChainHash(), fields.Fee)
 			require.NoError(t, err)
 			require.Equal(t, uint64(0), stored.Fee)
+
+			// Read back, the inputs carry no parent output, so decorating fetches the real one
+			// (rewind and conflict handling hash it), as on the SQL store.
+			readBack, err := store.Get(ctx, child.TxIDChainHash(), fields.Tx)
+			require.NoError(t, err)
+			require.Nil(t, readBack.Tx.Inputs[0].PreviousTxScript)
+			require.NoError(t, store.PreviousOutputsDecorate(ctx, readBack.Tx))
+			require.Equal(t, fx.tx.Outputs[0].LockingScript.Bytes(), readBack.Tx.Inputs[0].PreviousTxScript.Bytes())
+			require.Equal(t, fx.tx.Outputs[0].Satoshis, readBack.Tx.Inputs[0].PreviousTxSatoshis)
 
 			// A hashed spend of the child's output passes the hash check, so the record holds the
 			// output's own utxo hash.
