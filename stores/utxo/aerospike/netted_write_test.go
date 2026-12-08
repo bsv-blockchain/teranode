@@ -1184,3 +1184,50 @@ func TestBoundedBatchPolicy(t *testing.T) {
 		})
 	}
 }
+
+// A chained transaction's outside input that another validator spent first, at its own lane
+// position, follows the chained record's position once the second wave spends it.
+func TestNettedListWriteMovesARacedSlotToTheRecordPosition(t *testing.T) {
+	ctx := context.Background()
+	client, store := newNettedStore(t, func(s *settings.Settings) { s.UtxoStore.LaneMigration = settings.LaneMigrationShadow })
+
+	outside := laneParent(t, 0x3f00, 1)
+	_, err := store.Create(ctx, outside, 100, utxostore.WithLanePosition(lane.Pack(2, 0x3f00)))
+	require.NoError(t, err)
+
+	grandparent := laneParent(t, 0x3f01, 1)
+	_, err = store.Create(ctx, grandparent, 100, utxostore.WithLanePosition(lane.Pack(2, 0x3f01)))
+	require.NoError(t, err)
+
+	parent := laneChild(t, grandparent, 0)
+
+	chained := laneChild(t, parent, 0)
+	require.NoError(t, chained.FromUTXOs(&bt.UTXO{
+		TxIDHash:      outside.TxIDChainHash(),
+		Vout:          0,
+		LockingScript: outside.Outputs[0].LockingScript,
+		Satoshis:      outside.Outputs[0].Satoshis,
+	}))
+
+	pod9 := lane.Pack(13, 0x3f02)
+	_, err = store.SpendInputsWithLanePosition(ctx, chained, 101, pod9, 1)
+	require.NoError(t, err)
+
+	store.SetLanePositionSource(tests.NewScriptedLanePositions(lane.Pack(202, 0x3f03), lane.Pack(202, 0x3f04)))
+	t.Cleanup(func() { store.SetLanePositionSource(nil) })
+
+	results, err := store.SpendAndCreateMulti(ctx, []*bt.Tx{parent, chained}, 101)
+	require.NoError(t, err)
+
+	for _, r := range results {
+		require.NoError(t, r.Err)
+		require.Equal(t, utxostore.MultiTxCreated, r.Status)
+	}
+
+	own := results[1].Meta.LanePosition
+	require.NotEqual(t, pod9, own, "the chained record was written before its spends, at its own position")
+
+	v, ok := recordBin(t, client, store, outside, 0, fields.SpendingLanePositions)
+	require.True(t, ok)
+	require.Equal(t, own, slotLanes(t, v)[0], "the raced slot follows the chained record's position")
+}

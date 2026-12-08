@@ -267,6 +267,10 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 			}
 
 			results[i].Spends = spends
+
+			// As on the spend-only path: a slot another validator spent first follows the record's
+			// position. A failed move is counted by the store and changes no result.
+			_ = FollowRecordLanePosition(callCtx, s, got, position)
 		})
 
 		<-claimsDone
@@ -362,7 +366,11 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 			if err != nil {
 				refused[i] = nettedRefused(err, got)
 				results[i] = SpendAndCreateMultiResult{Status: MultiTxFailed, Meta: results[i].Meta, Spends: results[i].Spends, Err: err}
+
+				return
 			}
+
+			_ = FollowRecordLanePosition(callCtx, s, got, position)
 		})
 
 		if notStarted {

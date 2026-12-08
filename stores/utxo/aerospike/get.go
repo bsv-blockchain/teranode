@@ -1965,8 +1965,10 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 
 			continue
 		} else {
-			// A single record still creating is an unfinished one (utxo.UnfinishedListWriter): its
-			// transaction's spends may not have landed, so it is read as missing, never as a parent.
+			// A record still creating that is not external is a single record, because a create of
+			// several records is always stored externally (getBinsToStore). So it is an unfinished
+			// one (utxo.UnfinishedListWriter): its transaction's spends may not have landed, and it is
+			// read as missing, never as a parent.
 			if creating, _ := bins[fields.Creating.String()].(bool); creating {
 				txErrors[previousTxHash] = errors.NewTxNotFoundError("transaction %s is unfinished", previousTxHash.String())
 
