@@ -5,6 +5,9 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"reflect"
+	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -234,15 +237,21 @@ func TestReadBlob_ReadsWholeOnlyWhenSizedAndWithinTheLimit(t *testing.T) {
 }
 
 // Many inputs claiming one large output must share its script rather than each copy it; a
-// small script is copied so a child does not hold the whole slab.
+// small script is copied so a child does not hold the whole slab, and only one of onceScriptBytes
+// or more goes through oncePerIndex's map.
 func TestExternalOutputs_SharesOnlyLargeScripts(t *testing.T) {
-	sources := [][]byte{make([]byte, sharedScriptBytes+1), {0x51}, {0x52}, make([]byte, sharedScriptBytes)}
+	sources := [][]byte{make([]byte, sharedScriptBytes+1), {0x51}, {0x52}, make([]byte, sharedScriptBytes), make([]byte, onceScriptBytes)}
 	slots := []externalOutputSlot{
 		{satoshis: 1, length: sharedScriptBytes + 1}, {satoshis: 2, length: 1}, {satoshis: 3, length: 1}, {satoshis: 4, length: sharedScriptBytes},
+		{satoshis: 5, length: onceScriptBytes},
 	}
 	parent := packSlots(slots, func(i int) []byte { return sources[i] })
 
-	require.Len(t, parent.scripts, 2, "only the small scripts are in the slab")
+	require.Len(t, parent.scripts, 2+onceScriptBytes, "only the small scripts are in the slab")
+
+	for vout, wantMap := range []bool{false, false, false, false, true, false} {
+		require.Equal(t, wantMap, parent.copiesScript(uint32(vout)), "output %d", vout)
+	}
 	require.Len(t, parent.large, 2, "a script of exactly sharedScriptBytes is large")
 	require.Equal(t, sources[3], []byte(*parent.output(3).LockingScript))
 
@@ -351,7 +360,7 @@ func TestExternalParentOutputs_AllocationsDoNotGrowWithOutputs(t *testing.T) {
 		parentHash := *parent.TxIDChainHash()
 		require.NoError(t, s.externalStore.Set(ctx, parentHash[:], fileformat.FileTypeTx, parent.ExtendedBytes()))
 
-		return testing.AllocsPerRun(3, func() {
+		return allocsInCall(t, 3, func() {
 			parentOutputs, err := s.externalParentOutputs(ctx, parentHash, postGenesisHeight)
 			require.NoError(t, err)
 			require.NotNil(t, parentOutputs.output(uint32(outputs-1)))
@@ -363,6 +372,110 @@ func TestExternalParentOutputs_AllocationsDoNotGrowWithOutputs(t *testing.T) {
 	small, large := allocsFor(10), allocsFor(20000)
 	require.Less(t, large-small, 200.0, "a lookup allocated %.0f objects for a 20,000-output parent and %.0f for a 10-output one", large, small)
 }
+
+// allocsInCall is testing.AllocsPerRun counting only allocations whose recorded stack, at most 32
+// frames, still holds fn's caller. A goroutine fn starts is not counted, so fn must do its work on
+// its own goroutine. AllocsPerRun reads the process-wide count, which other goroutines pushed past
+// the tests' limits in CI.
+func allocsInCall(t testing.TB, runs int, fn func()) float64 {
+	t.Helper()
+
+	fn() // warm up, as testing.AllocsPerRun does
+
+	defer func(rate int) { runtime.MemProfileRate = rate }(runtime.MemProfileRate)
+	runtime.MemProfileRate = 1 // record every allocation, with its stack
+
+	before := allocsUnderMarker(t)
+
+	for range runs {
+		allocMarker(fn)
+	}
+
+	return float64(allocsUnderMarker(t)-before) / float64(runs)
+}
+
+// allocMarker is the frame allocsUnderMarker looks for in an allocation's stack.
+//
+//go:noinline
+func allocMarker(fn func()) { fn() }
+
+// allocsUnderMarker returns how many objects the memory profile has recorded with allocMarker on
+// their stack.
+func allocsUnderMarker(t testing.TB) int64 {
+	t.Helper()
+
+	// The profile publishes a garbage collection's allocations at the end of the next one.
+	runtime.GC()
+	runtime.GC()
+
+	var records []runtime.MemProfileRecord
+
+	for n, ok := runtime.MemProfile(nil, true); !ok; {
+		records = make([]runtime.MemProfileRecord, n+64)
+		n, ok = runtime.MemProfile(records, true)
+		records = records[:n]
+	}
+
+	marker := runtime.FuncForPC(reflect.ValueOf(allocMarker).Pointer()).Name()
+
+	var count int64
+
+	for _, record := range records {
+		frames := runtime.CallersFrames(record.Stack())
+
+		for {
+			frame, more := frames.Next()
+			if frame.Function == marker {
+				count += record.AllocObjects
+				break
+			}
+
+			if !more {
+				break
+			}
+		}
+	}
+
+	return count
+}
+
+// allocsInCall must count each object fn allocates on its own goroutine within the 32 recorded
+// frames below allocMarker, and none that another goroutine allocates meanwhile.
+func TestAllocsInCall_CountsOnlyTheCallersObjects(t *testing.T) {
+	var stop atomic.Bool
+
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		for !stop.Load() {
+			noiseSink = &allocObject{}
+		}
+	}()
+
+	allocs := allocsInCall(t, 3, func() {
+		for range 100 {
+			allocSink = &allocObject{}
+			runtime.Gosched() // let the other goroutine allocate in between
+		}
+	})
+
+	stop.Store(true)
+	<-done
+
+	require.Equal(t, 100.0, allocs)
+}
+
+// allocObject holds a pointer, so the tiny allocator, which packs small pointer-free objects into
+// one block, does not take it.
+type allocObject struct {
+	next *allocObject
+	pad  [2]uint64
+}
+
+// allocSink and noiseSink keep the objects on the heap; each has one writer.
+var allocSink, noiseSink *allocObject
 
 // TestExternalParentOutputs_CachesAsTheDecodedReconstructionDid pins the cache rules carried
 // over from GetOutpointsFromExternalStore, a parent with two or more live outputs is served from

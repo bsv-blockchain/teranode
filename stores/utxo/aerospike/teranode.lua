@@ -98,6 +98,7 @@ local FIELD_SPENDING_DATA = "spendingData"
 local FIELD_IDEMPOTENT = "idempotent"      -- spend: indexes whose utxo already recorded exactly this spend (nothing written)
 local FIELD_IDEMPOTENT_HEIGHTS = "idempotentHeights" -- spend: index -> block height recorded with that spend; absent for an entry written without one
 local FIELD_LANE_POS = "lanePos"            -- spend and setMined: the record's own lane position; see reportLanePos and setMined
+local FIELD_IDEMPOTENT_LANE_POS = "idempotentLanePos" -- spend: index -> the spender position the slot holds, for a repeat that carried one; see getSlotLanePos
 
 -- Assigns the record's deleteAtHeight and bumps the master's version. Every writer of the bin
 -- goes through here so the version orders the writes; a nil height clears the bin. A pagination
@@ -344,6 +345,24 @@ local function setSlotLanePos(lanes, offset, position)
     return lanes
 end
 
+-- The spender position the slot holds for the output at offset (0-based), 0 when it holds none.
+-- A spend repeated by the same spender writes nothing, so its reply names what the slot holds
+-- (FIELD_IDEMPOTENT_LANE_POS): when two validators spent one transaction's inputs with different
+-- proposed positions, teranode adopts the first input's and rewrites the others.
+local function getSlotLanePos(lanes, offset)
+    if lanes == nil then
+        return 0
+    end
+
+    local base = offset * SLOT_LANE_POS_SIZE
+
+    if bytes_size(lanes) < base + SLOT_LANE_POS_SIZE then
+        return 0
+    end
+
+    return bytes_get_int64_le(lanes, base + 1)
+end
+
 -- Zeroes the position recorded for the output at offset (0-based). Returns the bin to write back,
 -- or nil when the bin does not cover the output, so there is nothing to clear.
 local function clearSlotLanePos(lanes, offset)
@@ -559,6 +578,9 @@ function spendMulti(rec, spends, ignoreConflicting, ignoreLocked, currentBlockHe
     -- idx -> the block height recorded with the matched spend; absent for an output that has none.
     -- The caller applies the age rule (utxo.IsHistoricalSpend) to it.
     local idempotentHeights = map()
+    -- idx -> the spender position the slot holds, for an idempotent match whose item carried one.
+    -- Only a repeat is reported: a fresh spend wrote the position its item carried.
+    local idempotentLanes = nil
     local spendHeights = rec[BIN_SPEND_HEIGHTS]
     local spendHeightsChanged = false
     local deletedChildren = rec[BIN_DELETED_CHILDREN]
@@ -638,6 +660,21 @@ function spendMulti(rec, spends, ignoreConflicting, ignoreLocked, currentBlockHe
                     idempotentHeights[idx] = existingSpendHeight
                 end
 
+                local repeatLanePos = spend['lanePos']
+                if repeatLanePos ~= nil and repeatLanePos ~= 0 then
+                    if idempotentLanes == nil then
+                        idempotentLanes = map()
+                    end
+
+                    -- This call may already have written the bin for an earlier item.
+                    local current = slotLanes
+                    if not slotLanesChanged then
+                        current = rec[BIN_SPEND_LANE_POS]
+                    end
+
+                    idempotentLanes[idx] = getSlotLanePos(current, offset)
+                end
+
                 goto continue
             elseif isFrozen(existingSpendingData) then
                 local error = map()
@@ -714,6 +751,10 @@ function spendMulti(rec, spends, ignoreConflicting, ignoreLocked, currentBlockHe
 
         if map.size(idempotentHeights) > 0 then
             response[FIELD_IDEMPOTENT_HEIGHTS] = idempotentHeights
+        end
+
+        if idempotentLanes ~= nil then
+            response[FIELD_IDEMPOTENT_LANE_POS] = idempotentLanes
         end
     end
 
