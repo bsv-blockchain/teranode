@@ -357,6 +357,9 @@ func TestValidate_CreateFirst_RollForwardHandoff(t *testing.T) {
 		v, childTx, shim := newCreatingExistsValidator(t, "creating_exists_handoff_fields", true)
 		shim.locked = true
 		shim.metaErr = errors.NewStorageError("read boom")
+		v.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+		require.True(t, v.laneShadow(), "fixture: block assembly is handed the meta's lane position only at shadow")
+
 		ba := withEventBlockAssembly(v, shim)
 
 		md, err := v.ValidateWithOptions(ctx, childTx, 500, creatingExistsOpts())
@@ -367,15 +370,15 @@ func TestValidate_CreateFirst_RollForwardHandoff(t *testing.T) {
 
 		// No lane position: block assembly is handed 0, which it counts, as for a record created
 		// without one. The position is in the record; this call could not read it.
-		require.Zero(t, md.LanePosition)
 		require.Equal(t, []uint64{0}, ba.lanePositions, "block assembly is handed no lane position")
+		require.Zero(t, md.LanePosition)
 
 		// The mined state was not read.
 		require.Empty(t, md.BlockIDs)
 		require.Zero(t, md.UnminedSince)
 
-		// OutpointOnlySpend builds the meta without a fee, as the store does on that path, so the
-		// hand-off carries 0 where a readable record would carry the stored fee.
+		// An outpoint-only caller builds the meta without a fee, so the hand-off carries 0. The
+		// record holds the fee of the attempt that created it.
 		require.Zero(t, md.Fee)
 	})
 

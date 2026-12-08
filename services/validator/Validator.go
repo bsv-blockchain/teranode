@@ -2375,28 +2375,23 @@ func (v *Validator) existingTxMeta(ctx context.Context, hash *chainhash.Hash) (*
 }
 
 // rolledForwardTxMeta is the metadata of a record the store rolled forward in this call, built
-// from the transaction when the record cannot be read. It is a copy, not the record, and four of
-// its fields differ from what the store holds. Each difference is one nothing reads from this meta:
+// from the transaction when the record cannot be read. Locked is true, as on the record: the
+// roll-forward leaves it locked, and the hand-off unlocks it as for a record this call created.
+// Tx and SizeInBytes are computed from the transaction and are exact. The rest can differ from
+// the record:
 //
-//   - Locked is true, because the roll-forward leaves the record locked. The hand-off below unlocks
-//     it, as it does for a record this call created.
+//   - LanePosition is unset, and it leaves this process. At lane shadow block assembly is handed
+//     0, and under strict lane input the txmeta send refuses and counts the entry, both as for a
+//     record created without one. The position is in the record; this call could not read it.
 //
-//   - LanePosition is unset, so at lane shadow block assembly is handed 0 and the txmeta send
-//     refuses and counts the entry under strict lane input, both as for a record created without
-//     one. The position is in the record; this call could not read it.
+//   - Fee goes to block assembly and into the txmeta entry. It is computed from the transaction,
+//     or is 0 when the caller is outpoint-only, which has no extended inputs to compute it from.
+//     The record holds the fee of the attempt that created it, so the two differ when only one of
+//     that attempt and this caller was outpoint-only. A caller that is not outpoint-only and
+//     hands a transaction without extended inputs gets an error.
 //
-//   - BlockIDs is empty and UnminedSince is 0, because the mined state was not read. Nothing reads
-//     either from the meta validation returns: the mined write stamps the blocks, the txmeta cache
-//     carries neither, and every reader of UnminedSince (the creating sweep, the pruner's
-//     retention, block assembly's replay) reads it from the record.
-//
-//   - Fee is the caller's own, computed from the transaction, or 0 when the caller is
-//     outpoint-only: TxMetaDataFromTx needs extended inputs, which that path does not have. The
-//     store builds the meta the same way, so a readable record on that path carries 0 too. A
-//     caller that is not outpoint-only and hands a transaction whose inputs are not extended gets
-//     an error from here rather than a meta with a fee it cannot compute.
-//
-// Tx and SizeInBytes are exact, being computed from the caller's own transaction.
+//   - BlockIDs is empty and UnminedSince is 0, because the mined state was not read. Neither goes
+//     to block assembly or into the txmeta entry.
 func rolledForwardTxMeta(tx *bt.Tx, validationOptions *Options) (*meta.Data, error) {
 	fromTx := util.TxMetaDataFromTx
 	if validationOptions.OutpointOnlySpend {
