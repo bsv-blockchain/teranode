@@ -2131,15 +2131,23 @@ func TestBlockParentsGivesUpOnItsOwnDeadline(t *testing.T) {
 	}, 3*time.Second, 10*time.Millisecond)
 }
 
-// hangingSource holds the named read until its context ends.
+// hangingSource holds the named read until its context ends, and records how long its context had
+// left when the read began.
 type hangingSource struct {
 	Source
 	hang atomic.Value // the method name to hold, or ""
+	left atomic.Int64 // the held read's time left, in nanoseconds; -1 for no deadline
 }
 
 func (h *hangingSource) hold(ctx context.Context, method string) error {
 	if name, _ := h.hang.Load().(string); name != method {
 		return nil
+	}
+
+	h.left.Store(-1)
+
+	if deadline, ok := ctx.Deadline(); ok {
+		h.left.Store(int64(time.Until(deadline)))
 	}
 
 	<-ctx.Done()
@@ -2187,8 +2195,8 @@ func (h *hangingSource) LaneFloor(ctx context.Context, laneNum uint8, anchorBloc
 	return h.Source.LaneFloor(ctx, laneNum, anchorBlockID)
 }
 
-// within runs fn and fails the test if it has not returned within 40 read deadlines (two seconds at
-// the test's 50 ms), so a read held past its own deadline fails.
+// within runs fn and fails the test if it has not returned within 40 read deadlines, two seconds at
+// the test's 50 ms.
 func within(t *testing.T, fn func()) {
 	t.Helper()
 
@@ -2244,6 +2252,10 @@ func TestReaderGivesUpAHungRead(t *testing.T) {
 				require.Error(t, err)
 			})
 			tokenFree(t, r)
+
+			left := time.Duration(source.left.Load())
+			require.Positive(t, left, "the held read had a deadline")
+			require.LessOrEqual(t, left, readTimeout, "the held read had its own read deadline")
 
 			source.hang.Store("")
 			follow(t, r)
