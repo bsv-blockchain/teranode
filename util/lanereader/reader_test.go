@@ -512,12 +512,16 @@ func TestReaderReadsALateBlocksRowsOnceTheBestBlockIsMined(t *testing.T) {
 		r.rereadRows(ctx)
 		require.Equal(t, 4, source.of(empty.id), "no time limit")
 
-		// A read during which the block's mined_set is cleared keeps it: the mined step runs again.
-		require.NoError(t, store.SetBlockMinedSet(ctx, &empty.hash, nil))
-		r.source = &clearOnRowRead{Store: source, clear: empty}
-		r.rereadRows(ctx)
-		r.source = source
-		require.Equal(t, 5, source.of(empty.id))
+		// A read during which the block's mined_set is cleared keeps it, also when the mined step
+		// has run again by the second metadata read: it may have inserted rows after the row read.
+		for i, remine := range []bool{false, true} {
+			require.NoError(t, store.SetBlockMinedSet(ctx, &empty.hash, nil))
+
+			r.source = &clearOnRowRead{Store: source, clear: empty, remine: remine}
+			r.rereadRows(ctx)
+			r.source = source
+			require.Equal(t, 5+i, source.of(empty.id), "mined again during the read: %t", remine)
+		}
 
 		finished := testutil.ToFloat64(prometheusLaneReaderLoads.WithLabelValues("mined_without_rows"))
 		ok := testutil.ToFloat64(prometheusLaneReaderLoads.WithLabelValues("ok"))
@@ -525,7 +529,7 @@ func TestReaderReadsALateBlocksRowsOnceTheBestBlockIsMined(t *testing.T) {
 		require.NoError(t, store.SetBlockMinedSet(ctx, &empty.hash, nil))
 		r.rereadRows(ctx)
 		r.rereadRows(ctx)
-		require.Equal(t, 6, source.of(empty.id), "dropped once its mined step finished without rows")
+		require.Equal(t, 7, source.of(empty.id), "dropped once its mined step finished without rows")
 		require.InDelta(t, finished+1, testutil.ToFloat64(prometheusLaneReaderLoads.WithLabelValues("mined_without_rows")), 0)
 		require.InDelta(t, ok+1, testutil.ToFloat64(prometheusLaneReaderLoads.WithLabelValues("ok")), 0, "the read that drops the block also counts ok")
 		require.Equal(t, 3, source.of(early.id), "a block that took its rows is not read again")
@@ -641,11 +645,13 @@ func (f *failMetaRead) GetBlockHeader(ctx context.Context, hash *chainhash.Hash)
 }
 
 // clearOnRowRead clears the mined_set of block clear when the reader reads its rows, after taking
-// the rows; with mine set it then stores those rows and sets mined_set again, as a mined step would.
+// the rows; with mine set it then stores those rows and sets mined_set again, as a mined step would,
+// and with remine set it sets mined_set again with no rows.
 type clearOnRowRead struct {
 	blockchainstore.Store
-	clear *stored
-	mine  []lane.MapRow
+	clear  *stored
+	mine   []lane.MapRow
+	remine bool
 }
 
 func (c *clearOnRowRead) LaneMapRows(ctx context.Context, id uint32) ([]lane.MapRow, error) {
@@ -662,7 +668,9 @@ func (c *clearOnRowRead) LaneMapRows(ctx context.Context, id uint32) ([]lane.Map
 		if err = c.Store.InsertLaneMapRows(ctx, id, c.mine); err != nil {
 			return nil, err
 		}
+	}
 
+	if c.mine != nil || c.remine {
 		if err = c.Store.SetBlockMinedSet(ctx, &c.clear.hash, nil); err != nil {
 			return nil, err
 		}
@@ -1858,7 +1866,7 @@ func TestReaderCarriesOnFromItsFloorsPastAGap(t *testing.T) {
 
 	b1 := c.mined(nil, takes(t, 6, 1))
 	pending := c.add(b1)
-	old := c.minedLine(pending, 3)
+	old := c.minedLine(c.mined(pending, takes(t, 6, 9)), 3) // a block with rows between pending and the anchor
 
 	source := &countingRows{Store: store, reads: map[uint32]int{}}
 	r := newReader(ulogger.TestLogger{}, source, 2)

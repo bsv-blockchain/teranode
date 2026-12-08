@@ -996,8 +996,8 @@ func (x *Index) StartFloor(f Floor) error {
 // StartFrom gives the index base's floors to fold on, and whether base holds the chain from genesis,
 // for an index that loads base's chain on from base's anchor, which it returns (ok false when base
 // has folded nothing). base's rows are not taken: the caller loads the blocks above the anchor
-// again. base's folded blocks below the anchor that have no rows yet are taken, so their late rows
-// still fold through FillRows. Floors are immutable once published, so the two indexes share them.
+// again. base's folded blocks below the anchor are taken, so one with no rows yet still takes its
+// late rows through FillRows, linked by parent to the anchor the caller loads. Floors are immutable once published, so the two indexes share them.
 func (x *Index) StartFrom(base *Index) (anchorID, anchorHeight uint32, ok bool) {
 	base.mu.Lock()
 	floors := make(map[uint8]*laneFloor)
@@ -1010,11 +1010,11 @@ func (x *Index) StartFrom(base *Index) (anchorID, anchorHeight uint32, ok bool) 
 
 	fromGenesis, anchored, id, h := base.fromGenesis, base.anchored, base.anchorID, base.anchorH
 
-	var waiting []IndexBlock
+	var folded []indexBlockState
 
 	for _, b := range base.blocks {
-		if b.folded && !b.hasRows && b.Height < h {
-			waiting = append(waiting, b.IndexBlock)
+		if b.folded && b.Height < h {
+			folded = append(folded, indexBlockState{IndexBlock: b.IndexBlock, hasRows: b.hasRows, folded: true})
 		}
 	}
 	base.mu.Unlock()
@@ -1026,8 +1026,9 @@ func (x *Index) StartFrom(base *Index) (anchorID, anchorHeight uint32, ok bool) 
 		x.setFloor(l, fl)
 	}
 
-	for _, b := range waiting {
-		x.blocks[b.ID] = &indexBlockState{IndexBlock: b, folded: true}
+	for i := range folded {
+		b := &folded[i]
+		x.blocks[b.ID] = b
 		x.byHash[b.Hash] = b.ID
 	}
 
