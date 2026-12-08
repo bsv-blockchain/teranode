@@ -120,16 +120,16 @@ func waitForCacheWaiter(t *testing.T) {
 	}, 2*time.Second, time.Millisecond, "no caller joined the cache leader's read")
 }
 
-// cancelledReads fails its first cancelled reads with a wrapped context.DeadlineExceeded, as an
-// HTTP blob store's client timeout does.
-type cancelledReads struct {
+// timedOutReads fails its first timeouts reads with a wrapped context.DeadlineExceeded, as an HTTP
+// blob store's client timeout does, whatever the caller's context.
+type timedOutReads struct {
 	blob.Store
-	reads     atomic.Int32
-	cancelled int32
+	reads    atomic.Int32
+	timeouts int32
 }
 
-func (s *cancelledReads) GetIoReader(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...options.FileOption) (io.ReadCloser, error) {
-	if s.reads.Add(1) <= s.cancelled {
+func (s *timedOutReads) GetIoReader(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...options.FileOption) (io.ReadCloser, error) {
+	if s.reads.Add(1) <= s.timeouts {
 		return nil, errors.NewServiceError("client timeout", context.DeadlineExceeded)
 	}
 
@@ -695,7 +695,7 @@ func TestExternalParentOutputs_Caches(t *testing.T) {
 
 	t.Run("a caller's own context-shaped read failure comes back after one read", func(t *testing.T) {
 		s := newExternalOutputsStore(t)
-		reader := &cancelledReads{Store: s.externalStore, cancelled: 1}
+		reader := &timedOutReads{Store: s.externalStore, timeouts: 1}
 		s.externalStore = reader
 		s.externalOutputsCache = util.NewExpiringConcurrentCacheWithMaxWeight[outpointsCacheKey, *externalOutputs](10*time.Second, 1<<20, (*externalOutputs).heldBytes)
 		t.Cleanup(s.externalOutputsCache.Stop)
