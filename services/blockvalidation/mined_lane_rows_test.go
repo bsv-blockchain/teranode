@@ -450,40 +450,49 @@ func storedRows(t *testing.T, f quickLaneCommitFixture) []lane.MapRow {
 
 // A process killed at any write of quick validation's commit, with the reply lost or kept, leaves
 // the block for the next quick validation or the setMined worker to finish, and the block ends
-// mined with the rows a clean commit stores.
+// mined with the rows a clean commit stores, also when a record is gone once the rows are in.
 func TestQuickCommitKilledAtEveryWrite(t *testing.T) {
 	for _, kind := range quickLaneStores()[:2] {
-		t.Run(kind.name, func(t *testing.T) {
-			clean := quickCommitKillRun(t, kind, &minedKill{})
-			require.Empty(t, clean.failure, "the clean run")
-			require.NoError(t, clean.firstErr, "the clean commit")
-			require.Contains(t, clean.names, "AddBlock")
-			require.Contains(t, clean.names, "InsertLaneMapRows")
-
-			t.Logf("a clean commit makes %d writes: %v", len(clean.names), clean.names)
-
-			for at := 1; at <= len(clean.names); at++ {
-				for _, lostReply := range []bool{false, true} {
-					t.Run(fmt.Sprintf("write %d %s lost reply %t", at, clean.names[at-1], lostReply), func(t *testing.T) {
-						t.Parallel() // each kill run has stores of its own
-
-						run := quickCommitKillRun(t, kind, &minedKill{at: at, lostReply: lostReply})
-						require.Empty(t, run.failure)
-						require.True(t, run.died, "the process never reached write %d", at)
-					})
-				}
-			}
-		})
+		for _, recordGone := range []bool{false, true} {
+			quickCommitKilledAtEveryWrite(t, kind, recordGone)
+		}
 	}
+}
+
+// quickCommitKilledAtEveryWrite is TestQuickCommitKilledAtEveryWrite over kind. With recordGone, a
+// record of the block is deleted after a kill that left its rows stored, as the pruner deletes a
+// spent record or as quick validation stores an unspendable transaction without one.
+func quickCommitKilledAtEveryWrite(t *testing.T, kind quickLaneStore, recordGone bool) {
+	t.Run(fmt.Sprintf("%s/record gone after the rows=%t", kind.name, recordGone), func(t *testing.T) {
+		clean := quickCommitKillRun(t, kind, &minedKill{}, recordGone)
+		require.Empty(t, clean.failure, "the clean run")
+		require.NoError(t, clean.firstErr, "the clean commit")
+		require.Contains(t, clean.names, "AddBlock")
+		require.Contains(t, clean.names, "InsertLaneMapRows")
+
+		t.Logf("a clean commit makes %d writes: %v", len(clean.names), clean.names)
+
+		for at := 1; at <= len(clean.names); at++ {
+			for _, lostReply := range []bool{false, true} {
+				t.Run(fmt.Sprintf("write %d %s lost reply %t", at, clean.names[at-1], lostReply), func(t *testing.T) {
+					t.Parallel() // each kill run has stores of its own
+
+					run := quickCommitKillRun(t, kind, &minedKill{at: at, lostReply: lostReply}, recordGone)
+					require.Empty(t, run.failure)
+					require.True(t, run.died, "the process never reached write %d", at)
+				})
+			}
+		}
+	})
 }
 
 // quickCommitKillRun quick-validates a block's records and commits the block on stores that die as
 // k says, checks the state the kill left, restarts and finishes the block as the next process
 // would, and reports the first broken property.
-func quickCommitKillRun(t *testing.T, kind quickLaneStore, k *minedKill) minedKillResult {
+func quickCommitKillRun(t *testing.T, kind quickLaneStore, k *minedKill, recordGone bool) minedKillResult {
 	t.Helper()
 
-	f := newQuickLaneCommitFixtureOn(t, kind, fmt.Sprintf("QUICK_KILL_%s_%d_%t", kind.name, k.at, k.lostReply))
+	f := newQuickLaneCommitFixtureOn(t, kind, fmt.Sprintf("QUICK_KILL_%s_%d_%t_%t", kind.name, k.at, k.lostReply, recordGone))
 	withSubtreeFiles(t, f)
 
 	ctx := context.Background()
@@ -506,6 +515,14 @@ func quickCommitKillRun(t *testing.T, kind quickLaneStore, k *minedKill) minedKi
 
 	if stored && blockMined(t, f) && !reflect.DeepEqual(storedRows(t, f), want) {
 		return minedKillResult{names: names, failure: "the block is mined without its rows", firstErr: firstErr, died: died}
+	}
+
+	// a4 spends the root, so every store holds a record for it.
+	gone := f.txs[4].TxIDChainHash()
+	deleted := recordGone && stored && !blockMined(t, f) && len(storedRows(t, f)) > 0
+
+	if deleted {
+		require.NoError(t, utxoStore.Delete(ctx, gone))
 	}
 
 	next := restartedBlockValidation(t, f, utxoStore, subtreeStore, chain)
@@ -534,7 +551,13 @@ func quickCommitKillRun(t *testing.T, kind quickLaneStore, k *minedKill) minedKi
 		return minedKillResult{names: names, failure: fmt.Sprintf("rows %v, want %v", got, want), firstErr: firstErr, died: died}
 	}
 
-	distinctPositions(t, f)
+	if deleted {
+		if _, err = utxoStore.Get(ctx, gone); !errors.Is(err, errors.ErrTxNotFound) {
+			return minedKillResult{names: names, failure: fmt.Sprintf("the gone record was written again: %v", err), firstErr: firstErr, died: died}
+		}
+	} else {
+		distinctPositions(t, f)
+	}
 
 	return minedKillResult{names: names, firstErr: firstErr, died: died}
 }
@@ -570,7 +593,8 @@ func TestMinedStepRowsRule(t *testing.T) {
 			mined: true,
 		},
 		{
-			name: "a block stored with other rows than its lane bitmaps files hold",
+			// A cleared mined_set moves the generation, so the stored rows no longer stand for the run.
+			name: "a block stored with other rows than its lane bitmaps files hold, its mined_set cleared once",
 			prepare: func(t *testing.T, f quickLaneCommitFixture) {
 				attempt := quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
 				require.NoError(t, f.bv.storeQuickLaneBitmaps(context.Background(), f.block, quickLanePositionsFrom(attempt).subtreeBitmaps(len(f.block.Subtrees))))
@@ -579,7 +603,42 @@ func TestMinedStepRowsRule(t *testing.T) {
 				full := &model.Block{Header: f.block.Header, CoinbaseTx: f.block.CoinbaseTx, Subtrees: f.block.Subtrees, TransactionCount: f.block.TransactionCount, Height: f.block.Height}
 				require.NoError(t, f.client.AddBlock(context.Background(), full, "legacy", blockchainoptions.WithSubtreesSet(true)))
 				require.NoError(t, f.client.InsertLaneMapRows(context.Background(), full.Hash(), rowsOf(t, []uint64{lane.Pack(9, 1)})))
+				require.NoError(t, f.client.ClearBlockMinedSet(context.Background(), full.Hash()))
 			},
+			rows:     true,
+			failures: 1,
+		},
+		{
+			// Quick validation's commit stored the rows and was cut before mined_set. Every mined
+			// write now fails, as one does on a record stored without, or since pruned.
+			name: "a block whose rows are stored at mined_set generation 0 is marked with no mined write",
+			prepare: func(t *testing.T, f quickLaneCommitFixture) {
+				ctx := context.Background()
+				attempt := quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
+				require.NoError(t, f.bv.storeQuickLaneBitmaps(ctx, f.block, quickLanePositionsFrom(attempt).subtreeBitmaps(len(f.block.Subtrees))))
+				storeUnderReservedID(t, f)
+
+				rows, err := f.bv.laneBlockRows(ctx, f.block, f.block.ID, 0)
+				require.NoError(t, err)
+				require.NoError(t, f.client.InsertLaneMapRows(ctx, f.block.Hash(), rows.Rows))
+
+				f.bv.utxoStore = &minedKillUtxoStore{Store: f.bv.utxoStore, k: &minedKill{at: 1}}
+			},
+			mined: true,
+			rows:  true,
+		},
+		{
+			// A row insert that the stored rows refuse at generation 0 keeps those rows.
+			name: "a block stored with other rows than its lane bitmaps files hold, at mined_set generation 0, is marked with them",
+			prepare: func(t *testing.T, f quickLaneCommitFixture) {
+				attempt := quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
+				require.NoError(t, f.bv.storeQuickLaneBitmaps(context.Background(), f.block, quickLanePositionsFrom(attempt).subtreeBitmaps(len(f.block.Subtrees))))
+				storeUnderReservedID(t, f)
+
+				stored := append(rowsOf(t, []uint64{lane.Pack(9, 1)}), coinbaseRowOf(t, f))
+				require.NoError(t, f.client.InsertLaneMapRows(context.Background(), f.block.Hash(), stored))
+			},
+			mined:    true,
 			rows:     true,
 			failures: 1,
 		},

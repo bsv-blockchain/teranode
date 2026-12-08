@@ -60,6 +60,48 @@ func (u *BlockValidation) storeMinedLaneRows(ctx context.Context, block *model.B
 	return nil
 }
 
+// markMinedIfLaneRowsStored runs when the mined step failed on block, at its mined write or its row
+// insert. It sets mined_set when the block's lane map rows are already stored and its mined_set
+// generation is still 0, and reports whether it did. Both writers of rows insert them as the last
+// write before mined_set: quick validation's commit after its creates, which mark every record
+// mined, and the mined step after its mined write. Only a write that bumps the generation clears
+// mined_set or untags a record, so at generation 0 stored rows mean a mined step finished the
+// block's records, and only mined_set is left. The mined write then fails on a transaction quick
+// validation stores without a record, or on a record the pruner has since deleted, and the heal
+// would add records the stored rows do not hold, so the insert would never match them. A block with
+// no rows yet, at a later generation, or invalid (as every unmarking run's block is) is left failed.
+func (u *BlockValidation) markMinedIfLaneRowsStored(ctx context.Context, block *model.Block, meta *model.BlockHeaderMeta) (bool, error) {
+	if meta.Invalid || meta.MinedSetGeneration != 0 || u.settings == nil || !u.settings.UtxoStore.LaneMigration.Stamps() {
+		return false, nil
+	}
+
+	rows, err := u.blockchainClient.LaneMapRows(ctx, meta.ID)
+	if err != nil {
+		return false, errors.NewServiceError("[setTxMined][%s] reading the block's lane map rows", block.Hash().String(), err)
+	}
+
+	if len(rows) == 0 {
+		return false, nil
+	}
+
+	// A block taken from lastValidatedBlocks may hold mmap-backed subtrees, which have no finalizer.
+	if releaseErr := block.ReleaseSubtreeNodes(nil); releaseErr != nil {
+		u.logger.Warnf("[setTxMined][%s] failed closing subtrees of a block whose lane map rows are stored: %v", block.Hash().String(), releaseErr)
+	}
+
+	if err = u.blockchainClient.SetBlockMinedSet(ctx, block.Hash(), 0); err != nil {
+		if errors.Is(err, errors.ErrStateError) {
+			return false, &setMinedRequeueError{reason: "mined_set generation moved before the block's stored rows were marked: " + err.Error()}
+		}
+
+		return false, errors.NewServiceError("[setTxMined][%s] failed to set block mined", block.Hash().String(), err)
+	}
+
+	u.logger.Infof("[setTxMined][%s] block %d already has its lane map rows at mined_set generation 0, so only mined_set was set", block.Hash().String(), meta.ID)
+
+	return true, nil
+}
+
 // rowsStoredBeforeCoinbaseLane reports whether block already has rows that are rows without its
 // coinbase's: a block whose mined step stored rows before coinbases took the coinbase lane and runs
 // again, after an upgrade between that insert and mined_set or after the block is validated again.
