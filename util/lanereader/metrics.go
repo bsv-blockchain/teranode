@@ -21,12 +21,15 @@ var (
 	prometheusLaneReaderRebuilds      *prometheus.CounterVec
 	prometheusLaneReaderFollowErrors  prometheus.Counter
 	prometheusLaneReaderLateRows      prometheus.Counter
+	prometheusLaneReaderOverflowReads *prometheus.CounterVec
+	prometheusLaneReaderSpilledRows   prometheus.Gauge
+	prometheusLaneReaderHoleBytes     prometheus.Gauge
 
 	prometheusLaneReaderPrepareFailures *prometheus.CounterVec
 
 	// answerCounters holds every reader, kind and via's counter, resolved once, so counting an
 	// answer is an atomic add rather than a label lookup.
-	answerCounters map[string]map[string][3]prometheus.Counter
+	answerCounters map[string]map[string][4]prometheus.Counter
 
 	metricsInitOnce sync.Once
 )
@@ -37,7 +40,7 @@ func initMetrics() {
 			Namespace: "teranode",
 			Subsystem: "lane_reader",
 			Name:      "answers_total",
-			Help:      "Mined-state checks answered from the lane index beside today's answer, at utxostore_laneMigration shadow, by reader (validator, subtree_prefetch, subtree_already_mined, block_parent, block_duplicate), kind (agree, lanes_only, today_only, different_block, no_position, no_rows, not_loaded, not_ready, off_chain, coinbase, mined_pending: a lanes_only answer from the row of the best block at the follower's last poll while its mined write is unfinished, for at most a minute after the block was stored, seeded: a row the seeder wrote answers mined while today's block list names only the seeder's stand-in block ID 0) and what answered on the lanes side (row, floor, none). Nothing acts on the lanes answer",
+			Help:      "Mined-state checks answered from the lane index beside today's answer, at utxostore_laneMigration shadow, by reader (validator, subtree_prefetch, subtree_already_mined, block_parent, block_duplicate), kind (agree, lanes_only, today_only, different_block, no_position, no_rows, not_loaded, not_ready, off_chain, coinbase, mined_pending: a lanes_only answer from the row of the best block at the follower's last poll while its mined write is unfinished, for at most a minute after the block was stored, seeded: a row the seeder wrote answers mined while today's block list names only the seeder's stand-in block ID 0) and what answered on the lanes side (row, floor, none; unread, a row spilled past the index's budget whose hole data could not be read back, counted not_loaded). Nothing acts on the lanes answer",
 		}, []string{"reader", "kind", "via"})
 		prometheusLaneReaderLookupSeconds = promauto.NewHistogram(prometheus.HistogramOpts{
 			Namespace: "teranode",
@@ -115,15 +118,34 @@ func initMetrics() {
 			Help:      "Failed loads of a block's ancestry for block validation's lanes shadow, by reason: read_error (a header or row read failed) and no_held_ancestor (no block the index holds within 1,024 blocks back; the block's checks count not_loaded until the tip moves)",
 		}, []string{"reason"})
 
-		answerCounters = make(map[string]map[string][3]prometheus.Counter, len(readers))
+		prometheusLaneReaderOverflowReads = promauto.NewCounterVec(prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "lane_reader",
+			Name:      "overflow_reads_total",
+			Help:      "Reads of a block's lane map rows for the hole data of a row the lane index spilled past utxostore_laneReaderHoleBudget, by outcome (ok, error). A lookup that needs a spilled row reads it once into a cache of a quarter of the budget; a row whose read failed answers not_loaded without a read for 5 s",
+		}, []string{"outcome"})
+		prometheusLaneReaderSpilledRows = promauto.NewGauge(prometheus.GaugeOpts{
+			Namespace: "teranode",
+			Subsystem: "lane_reader",
+			Name:      "index_spilled_rows",
+			Help:      "Rows the lane index holds without their hole data, spilled past utxostore_laneReaderHoleBudget; a lookup in one reads it back from the blockchain service",
+		})
+		prometheusLaneReaderHoleBytes = promauto.NewGauge(prometheus.GaugeOpts{
+			Namespace: "teranode",
+			Subsystem: "lane_reader",
+			Name:      "index_hole_bytes",
+			Help:      "Hole data the lane index's held rows keep in memory, at most utxostore_laneReaderHoleBudget, as Roaring reports its bitmaps; part of index_bytes",
+		})
+
+		answerCounters = make(map[string]map[string][4]prometheus.Counter, len(readers))
 
 		for _, reader := range readers {
-			byKind := make(map[string][3]prometheus.Counter, len(kinds))
+			byKind := make(map[string][4]prometheus.Counter, len(kinds))
 
 			for _, kind := range kinds {
-				var c [3]prometheus.Counter
+				var c [4]prometheus.Counter
 
-				for _, via := range []lane.Via{lane.ViaNone, lane.ViaRow, lane.ViaFloor} {
+				for _, via := range []lane.Via{lane.ViaNone, lane.ViaRow, lane.ViaFloor, lane.ViaUnread} {
 					c[via] = prometheusLaneReaderAnswers.WithLabelValues(reader, kind, via.String())
 				}
 

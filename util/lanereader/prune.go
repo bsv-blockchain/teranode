@@ -232,7 +232,7 @@ type PruneJudge struct {
 
 	// verdicts counts by today, lanes and reason.
 	verdicts [3][3][numReasons]uint64
-	vias     [3]uint64
+	vias     [4]uint64
 	// checkpointSpenders counts spenders taken as settled by lane.CheckpointSpender, a lookup that
 	// needs no index.
 	checkpointSpenders uint64
@@ -399,6 +399,9 @@ func (j *PruneJudge) position(spender bool, pos uint64, coinbase bool) (pruneRea
 	j.vias[a.Via]++
 
 	switch a.Via {
+	case lane.ViaUnread:
+		// A row spilled past the index's budget could not be read back.
+		return reasonNotLoaded, a
 	case lane.ViaFloor:
 		// The floor holds only positions of blocks at least the settle depth deep, which is at least
 		// the rule's depth.
@@ -411,8 +414,11 @@ func (j *PruneJudge) position(spender bool, pos uint64, coinbase bool) (pruneRea
 		return unsettledBase(spender) + kindShallow, a
 	}
 
-	if _, _, ok := j.snap.OffMainTaker(pos); ok {
+	switch _, _, ok, judged := j.snap.OffMainTaker(pos); {
+	case ok:
 		return unsettledBase(spender) + kindOffChain, a
+	case !judged:
+		return reasonNotLoaded, a
 	}
 
 	if UnjudgedCoinbase(coinbase, pos) {
@@ -536,7 +542,7 @@ func (j *PruneJudge) Done() {
 
 	for via, n := range j.vias {
 		if n > 0 {
-			prometheusLanePrunerLookups.WithLabelValues(j.store, lane.Via(via).String()).Add(float64(n)) //nolint:gosec // via is 0 to 2
+			prometheusLanePrunerLookups.WithLabelValues(j.store, lane.Via(via).String()).Add(float64(n)) //nolint:gosec // via is 0 to 3
 		}
 	}
 

@@ -109,6 +109,9 @@ type Reader struct {
 	buildChunk  int
 
 	idx atomic.Pointer[lane.Index]
+	// over is the byte budget of every index the Reader builds and the cache that reads their
+	// spilled rows back; nil builds indexes that keep every row's hole data.
+	over *lane.Overflow
 
 	// side is the index of a chain the main index's floors do not hold, a fork that joins the main
 	// chain below its anchor, built for block validation from the stored floors valid on that chain
@@ -185,6 +188,7 @@ func StartConnecting(ctx context.Context, logger ulogger.Logger, tSettings *sett
 	}
 
 	r := newReader(logger, nil, settleDepth)
+	r.over = lane.NewOverflow(tSettings.UtxoStore.LaneReaderHoleBudget, r.readSpilled, readTimeout)
 	current.Store(r)
 
 	go func() {
@@ -262,7 +266,8 @@ func (r *Reader) MainView() *lane.ChainView {
 
 // MinedOnMainChain answers whether lane position pos is mined on the main chain, from a row or a floor
 // of the newest snapshot. When it is not, reason names why: "not_ready" while the index has no tip
-// (and on a nil Reader), "no_position" for an invalid position, "not_mined" otherwise. The stuck-flag
+// (and on a nil Reader), "no_position" for an invalid position, "not_loaded" when a row spilled past
+// the index's budget could not be read back, "not_mined" otherwise. The stuck-flag
 // check judges by it at rows and lanes (utxo.RowJudge).
 func (r *Reader) MinedOnMainChain(pos uint64) (mined bool, reason string) {
 	v := r.MainView()
@@ -274,7 +279,10 @@ func (r *Reader) MinedOnMainChain(pos uint64) (mined bool, reason string) {
 		return false, "no_position"
 	}
 
-	if !v.Lookup(pos).Mined {
+	switch a := v.Lookup(pos); {
+	case a.Via == lane.ViaUnread:
+		return false, "not_loaded"
+	case !a.Mined:
 		return false, "not_mined"
 	}
 
@@ -502,7 +510,7 @@ func (r *Reader) build(ctx context.Context, tip chainhash.Hash, base *lane.Index
 	}
 
 	tipHeight := tipMeta.Height
-	idx := lane.NewIndex(r.settleDepth)
+	idx := r.newIndex()
 	hasAnchor := tipHeight >= r.settleDepth
 
 	var anchorHeight uint32
@@ -1371,4 +1379,30 @@ func (r *Reader) publishMetrics() {
 	prometheusLaneReaderIndexListed.Set(float64(st.Listed))
 	prometheusLaneReaderTipHeight.Set(float64(s.TipHeight()))
 	prometheusLaneReaderAnchorHeight.Set(float64(s.AnchorHeight()))
+	prometheusLaneReaderSpilledRows.Set(float64(st.Spilled))
+	prometheusLaneReaderHoleBytes.Set(float64(st.HoleBytes))
+}
+
+// newIndex is an empty index under the Reader's budget.
+func (r *Reader) newIndex() *lane.Index {
+	if r.over == nil {
+		return lane.NewIndex(r.settleDepth)
+	}
+
+	return lane.NewIndexWithOverflow(r.settleDepth, r.over)
+}
+
+// readSpilled reads a block's rows for the hole data of a row its index spilled. The source is set
+// before the follower builds the first index, so before any row can spill.
+func (r *Reader) readSpilled(ctx context.Context, blockID uint32) ([]lane.MapRow, error) {
+	rows, err := r.source.LaneMapRows(ctx, blockID)
+	if err != nil {
+		prometheusLaneReaderOverflowReads.WithLabelValues("error").Inc()
+
+		return nil, err
+	}
+
+	prometheusLaneReaderOverflowReads.WithLabelValues("ok").Inc()
+
+	return rows, nil
 }

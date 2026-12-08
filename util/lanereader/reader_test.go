@@ -236,7 +236,7 @@ func requireCounted(t *testing.T, reader, kind string, via lane.Via, fn func()) 
 		var sum float64
 
 		for _, k := range kinds {
-			for _, v := range []lane.Via{lane.ViaNone, lane.ViaRow, lane.ViaFloor} {
+			for _, v := range []lane.Via{lane.ViaNone, lane.ViaRow, lane.ViaFloor, lane.ViaUnread} {
 				sum += answers(reader, k, v)
 			}
 		}
@@ -343,7 +343,7 @@ func TestReaderAtOffDoesNothing(t *testing.T) {
 
 		for _, reader := range readers {
 			for _, k := range kinds {
-				for _, v := range []lane.Via{lane.ViaNone, lane.ViaRow, lane.ViaFloor} {
+				for _, v := range []lane.Via{lane.ViaNone, lane.ViaRow, lane.ViaFloor, lane.ViaUnread} {
 					sum += answers(reader, k, v)
 				}
 			}

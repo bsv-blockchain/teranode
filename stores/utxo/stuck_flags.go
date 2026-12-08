@@ -49,6 +49,9 @@ const (
 	StuckFlagNoPosition = "no_position"
 	// StuckFlagNotReady: the rows judge, and the process's lane index has not loaded the chain yet.
 	StuckFlagNotReady = "not_ready"
+	// StuckFlagNotLoaded: the rows judge, and a row the lane index spilled past its budget could not
+	// be read back, so the index cannot judge the transaction.
+	StuckFlagNotLoaded = "not_loaded"
 	// StuckFlagNotFound: the transaction's master record does not exist.
 	StuckFlagNotFound = "not_found"
 	// StuckFlagChanged: every attempt's store reported a record changed since its read (StuckFlagsChangedError).
@@ -213,7 +216,8 @@ type StuckFlagClearer interface {
 // StuckFlagJudge decides whether a transaction is mined on the main chain.
 type StuckFlagJudge interface {
 	// MinedOnMainChain reports whether the transaction state describes is mined on the main chain;
-	// when it is not, reason names why (StuckFlagNotMined, StuckFlagNoPosition, StuckFlagNotReady).
+	// when it is not, reason names why (StuckFlagNotMined, StuckFlagNoPosition, StuckFlagNotReady,
+	// StuckFlagNotLoaded).
 	MinedOnMainChain(ctx context.Context, state *StuckFlagState) (mined bool, reason string, err error)
 	// Basis names what the judge decides on (StuckFlagBasisBlockIDs or StuckFlagBasisRows).
 	Basis() string

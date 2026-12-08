@@ -1,6 +1,7 @@
 package lanereader
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"sync"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -51,6 +53,8 @@ type pruneIndex struct {
 	// block holds only its coinbase.
 	noRowsAt       uint32
 	coinbaseOnlyAt uint32
+	// over, when set, is the index's budget and the reads of its spilled rows.
+	over *lane.Overflow
 }
 
 type forkBlock struct {
@@ -79,6 +83,9 @@ func (p *pruneIndex) build(tip uint32) *Reader {
 	p.t.Helper()
 
 	p.idx = lane.NewIndex(p.settle)
+	if p.over != nil {
+		p.idx = lane.NewIndexWithOverflow(p.settle, p.over)
+	}
 
 	for h := uint32(1); h <= tip; h++ {
 		var all []lane.MapRow
@@ -380,7 +387,7 @@ func TestPruneJudgeBelowTheFloor(t *testing.T) {
 
 	j := r.PruneJudge(PruneStoreAerospike, 288)
 	require.Equal(t, PruneVerdict{PruneDelete, ReasonSettled}, j.Judge(TodayDelete, candidate(lane.Pack(7, 500), lane.Pack(9, 40))))
-	require.Equal(t, [3]uint64{0, 0, 2}, j.vias)
+	require.Equal(t, [4]uint64{0, 0, 2, 0}, j.vias)
 }
 
 // TestPruneJudgeNoRows: a main chain with a block of no rows may hold a position no row takes, so the
@@ -399,6 +406,45 @@ func TestPruneJudgeNoRows(t *testing.T) {
 
 	j = p.build(300).PruneJudge(PruneStoreAerospike, 288)
 	require.Equal(t, PruneVerdict{PruneKeep, ReasonSpenderUnmined}, j.Judge(TodayDelete, candidate(lane.Pack(7, 500), lane.Pack(9, 40))))
+}
+
+// TestUnreadRowCannotJudge: a spilled row whose hole data cannot be read back makes the pruner, the
+// shadow comparison and the stuck-flag check answer "cannot judge", never mined or unmined.
+func TestUnreadRowCannotJudge(t *testing.T) {
+	t.Cleanup(func() { current.Store(nil) })
+
+	p := newPruneIndex(t, 100).at(150, laneRows(t, 7, 500)).at(250, laneRows(t, 9, 39, 41, 42))
+	p.over = lane.NewOverflow(0, func(context.Context, uint32) ([]lane.MapRow, error) {
+		return nil, errors.NewServiceError("the blockchain service is down")
+	}, time.Second)
+
+	r := p.build(300)
+	current.Store(r)
+
+	// 41 is above the row's first hole, 40, so the lookup needs the spilled hole data.
+	require.Equal(t, lane.Answer{Via: lane.ViaUnread}, r.MainView().Lookup(lane.Pack(9, 41)))
+
+	j := r.PruneJudge(PruneStoreUtxoset, 288)
+	require.Equal(t, PruneVerdict{PruneCannotJudge, ReasonNotLoaded}, j.Judge(TodayDelete, candidate(lane.Pack(7, 500), lane.Pack(9, 41))))
+
+	mined, reason := r.MinedOnMainChain(lane.Pack(9, 41))
+	require.False(t, mined)
+	require.Equal(t, "not_loaded", reason)
+
+	requireCounted(t, ReaderValidator, KindNotLoaded, lane.ViaUnread, func() {
+		r.CompareHeight(ReaderValidator, spenderHash, lane.Pack(9, 41), false, 0)
+	})
+
+	requireCounted(t, ReaderBlockParent, KindNotLoaded, lane.ViaUnread, func() {
+		r.CompareBlocks(ReaderBlockParent, r.MainView(), spenderHash, lane.Pack(9, 41), []uint32{250})
+	})
+
+	requireCounted(t, ReaderBlockDuplicate, KindNotLoaded, lane.ViaUnread, func() {
+		r.compareDuplicates(r.MainView(), KindNotReady, spenderHash, 250, false)
+	})
+
+	// Below the first hole the entry answers without a read.
+	require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaRow, BlockID: 250, Height: 250}, r.MainView().Lookup(lane.Pack(9, 39)))
 }
 
 func TestPruneJudgeNotReady(t *testing.T) {
@@ -498,7 +544,7 @@ func TestPruneJudgeStopsAtTheFirstUnsettledPosition(t *testing.T) {
 	v, unmined := j.JudgeSpender(TodayDelete, c)
 	require.Equal(t, PruneVerdict{PruneKeep, ReasonSpenderUnmined}, v)
 	require.Same(t, &c.Spenders[0], unmined, "the spender that kept the parent")
-	require.Equal(t, [3]uint64{1, 0, 1}, j.vias, "the parent and the first spender, not the second")
+	require.Equal(t, [4]uint64{1, 0, 1, 0}, j.vias, "the parent and the first spender, not the second")
 
 	_, unmined = j.JudgeSpender(TodayDelete, candidate(lane.Pack(7, 500), lane.Pack(9, 40)))
 	require.Nil(t, unmined, "a settled verdict names no spender")

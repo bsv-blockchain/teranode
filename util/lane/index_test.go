@@ -275,7 +275,7 @@ func TestIndexFloorDoesNotHoldOnAForkBelowTheAnchor(t *testing.T) {
 	require.False(t, v.Disconnected())
 	require.Equal(t, Answer{}, c.main().Lookup(0), "position 0 is no position, even below a floor")
 
-	byRow, byFloor, hasRows := v.TakenBefore(102)
+	byRow, byFloor, hasRows, _ := v.TakenBefore(102)
 	require.True(t, hasRows)
 	require.Equal(t, uint64(0), byRow)
 	require.Equal(t, uint64(0), byFloor, "the floor is not counted on this chain")
@@ -318,7 +318,7 @@ func TestIndexBlockWithoutRows(t *testing.T) {
 	require.Equal(t, BlockHasRows, state)
 	require.Equal(t, 2, c.idx.Snapshot().MainBlocksWithoutRows())
 
-	byRow, byFloor, hasRows := c.main().TakenBefore(3)
+	byRow, byFloor, hasRows, _ := c.main().TakenBefore(3)
 	require.True(t, hasRows)
 	require.Zero(t, byRow+byFloor)
 
@@ -352,19 +352,19 @@ func TestIndexTakenBefore(t *testing.T) {
 	c.add(5, 4, 5, rowsOf(t, 4, 50, 102, 103))
 	c.tip(5)
 
-	byRow, byFloor, hasRows := c.main().TakenBefore(5)
+	byRow, byFloor, hasRows, _ := c.main().TakenBefore(5)
 	require.True(t, hasRows)
 	require.Equal(t, uint64(1), byRow, "102, block 4's")
 	require.Equal(t, uint64(1), byFloor, "50, below the floor")
 
-	byRow, byFloor, hasRows = c.main().TakenBefore(4)
+	byRow, byFloor, hasRows, _ = c.main().TakenBefore(4)
 	require.True(t, hasRows)
 	require.Equal(t, uint64(0), byRow+byFloor)
 
 	c.add(6, 5, 6)
 	c.tip(6)
 
-	_, _, hasRows = c.main().TakenBefore(6)
+	_, _, hasRows, _ = c.main().TakenBefore(6)
 	require.False(t, hasRows)
 }
 
@@ -377,10 +377,17 @@ func TestIndexTakenOffMain(t *testing.T) {
 	c.tip(2)
 
 	s := c.idx.Snapshot()
-	require.True(t, s.TakenOffMain(Pack(3, 8), 2), "the fork block at height 2 took 8")
-	require.False(t, s.TakenOffMain(Pack(3, 7), 2), "the main block took 7")
-	require.False(t, s.TakenOffMain(Pack(3, 8), 3), "another height")
-	require.False(t, s.TakenOffMain(Pack(5, 8), 2), "another lane")
+	offMain := func(pos uint64, height uint32) bool {
+		taken, judged := s.TakenOffMain(pos, height)
+		require.True(t, judged)
+
+		return taken
+	}
+
+	require.True(t, offMain(Pack(3, 8), 2), "the fork block at height 2 took 8")
+	require.False(t, offMain(Pack(3, 7), 2), "the main block took 7")
+	require.False(t, offMain(Pack(3, 8), 3), "another height")
+	require.False(t, offMain(Pack(5, 8), 2), "another lane")
 }
 
 func TestIndexIntervalTreeFindsEveryCoveringRow(t *testing.T) {
@@ -717,7 +724,7 @@ func TestIndexLateBlockSettlesAPositionBelowTheLanesFirstRow(t *testing.T) {
 	c.add(7, 6, 7, rowsOf(t, 4, 600))
 	c.tip(7)
 
-	_, byFloor, hasRows := c.main().TakenBefore(7)
+	_, byFloor, hasRows, _ := c.main().TakenBefore(7)
 	require.True(t, hasRows)
 	require.Equal(t, uint64(1), byFloor)
 }
@@ -779,7 +786,7 @@ func TestIndexBelowTheFirstRowCountsOnlyWhatFolded(t *testing.T) {
 	c.add(7, 6, 7, rowsOf(t, 4, 600, 700))
 	c.tip(7)
 
-	_, byFloor, hasRows := c.main().TakenBefore(7)
+	_, byFloor, hasRows, _ := c.main().TakenBefore(7)
 	require.True(t, hasRows)
 	require.Equal(t, uint64(1), byFloor)
 }
@@ -840,7 +847,7 @@ func TestIndexWideSparseRowKeepsItsHoles(t *testing.T) {
 	c.add(2, 1, 2, rowsOf(t, 5, 1_000_000, 500_000))
 	c.tip(2)
 
-	byRow, _, hasRows := c.main().TakenBefore(2)
+	byRow, _, hasRows, _ := c.main().TakenBefore(2)
 	require.True(t, hasRows)
 	require.Equal(t, uint64(1), byRow, "only 1,000,000 was taken before")
 
@@ -903,21 +910,21 @@ func TestIndexOffMainTakerBeforeStartAndBlocksWithoutRows(t *testing.T) {
 
 	s := c.idx.Snapshot()
 
-	id, height, ok := s.OffMainTaker(Pack(7, 90))
+	id, height, ok, _ := s.OffMainTaker(Pack(7, 90))
 	require.True(t, ok)
 	require.Equal(t, uint32(40), id)
 	require.Equal(t, uint32(4), height)
 
-	_, _, ok = s.OffMainTaker(Pack(7, 52))
+	_, _, ok, _ = s.OffMainTaker(Pack(7, 52))
 	require.False(t, ok, "a main-chain row is not an off-main taker")
 
-	_, _, ok = s.OffMainTaker(Pack(7, 91))
+	_, _, ok, _ = s.OffMainTaker(Pack(7, 91))
 	require.False(t, ok, "inside the fork row's range, but a hole in it")
 
-	_, _, ok = s.OffMainTaker(Pack(7, 93))
+	_, _, ok, _ = s.OffMainTaker(Pack(7, 93))
 	require.False(t, ok, "no row takes it")
 
-	_, _, ok = s.OffMainTaker(Pack(8, 50))
+	_, _, ok, _ = s.OffMainTaker(Pack(8, 50))
 	require.False(t, ok, "a lane the index holds nothing of")
 
 	require.True(t, s.BeforeStart(Pack(7, 49)), "below the lowest row of the lane")
