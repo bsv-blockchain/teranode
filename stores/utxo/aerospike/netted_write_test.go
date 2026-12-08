@@ -410,7 +410,6 @@ func TestNettedListWrite(t *testing.T) {
 		require.Equal(t, utxostore.ParentOutputTxNotFound, answers[0].Status)
 
 		// The unmined reload leaves it out.
-		require.True(t, waitUnminedIteratorHas(t, ctx, store, first.TxIDChainHash(), 30*time.Second))
 		require.True(t, unminedSkips(t, ctx, store, second.TxIDChainHash()), "the reload yielded the unfinished record")
 
 		require.Nil(t, store.FinishUnfinished(ctx, []chainhash.Hash{*second.TxIDChainHash()})[0])
@@ -852,8 +851,24 @@ func requireUnspent(t *testing.T, store *teranode_aerospike.Store, parent *bt.Tx
 	require.Nil(t, spendState(t, store, parent, vout).SpendingData, "%s:%d is spent", parent.TxIDChainHash(), vout)
 }
 
-// unminedSkips reports whether block assembly's reload yields hash as left out.
+// unminedSkips reports whether block assembly's reload yields hash as left out. The unmined index
+// is built asynchronously, so it reads again until hash is yielded.
 func unminedSkips(t *testing.T, ctx context.Context, store *teranode_aerospike.Store, hash *chainhash.Hash) bool {
+	t.Helper()
+
+	deadline := time.Now().Add(30 * time.Second)
+
+	for {
+		if skipped, seen := unminedScan(t, ctx, store, hash); seen {
+			return skipped
+		}
+
+		require.True(t, time.Now().Before(deadline), "%s was not yielded at all", hash)
+		time.Sleep(100 * time.Millisecond)
+	}
+}
+
+func unminedScan(t *testing.T, ctx context.Context, store *teranode_aerospike.Store, hash *chainhash.Hash) (skipped, seen bool) {
 	t.Helper()
 
 	it, err := store.GetUnminedTxIteratorSkippingMissingExternal()
@@ -861,27 +876,21 @@ func unminedSkips(t *testing.T, ctx context.Context, store *teranode_aerospike.S
 
 	defer func() { require.NoError(t, it.Close()) }()
 
-	skipped, seen := false, false
-
 	for {
 		batch, err := it.Next(ctx)
 		require.NoError(t, err)
 
 		if len(batch) == 0 {
-			break
+			return skipped, seen
 		}
 
 		for _, tx := range batch {
-			if tx.Hash == *hash {
+			if tx != nil && tx.Node != nil && tx.Hash == *hash {
 				seen = true
 				skipped = tx.Skip
 			}
 		}
 	}
-
-	require.True(t, seen, "%s was not yielded at all", hash)
-
-	return skipped
 }
 
 // deepWorkload is tests.BuildMultiWorkload's shape at any depth: each transaction pays a fee of 10
