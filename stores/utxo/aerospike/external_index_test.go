@@ -518,7 +518,7 @@ func TestCheckIndexedOutputs(t *testing.T) {
 				return s.value, s.missing, s.err
 			}
 
-			verified, whole, err := checkIndexedOutputs(txid, tc.outputs, slotOf, tc.height, chaincfg.RegressionNetParams.GenesisActivationHeight)
+			verified, whole, unsettled, err := checkIndexedOutputs(txid, tc.outputs, slotOf, tc.height, chaincfg.RegressionNetParams.GenesisActivationHeight)
 
 			if tc.wantErr {
 				require.Error(t, err)
@@ -532,6 +532,11 @@ func TestCheckIndexedOutputs(t *testing.T) {
 
 			if whole {
 				require.Nil(t, verified)
+
+				for vout := range tc.outputs {
+					require.Equal(t, vout, unsettled, "the output the check stopped at")
+				}
+
 				return
 			}
 
@@ -650,6 +655,20 @@ func TestParentOutputsForValidation_ReadsA20FileByPosition(t *testing.T) {
 		requireAnswers(t, parent, lookup(t, parentHash, last), []uint32{last})
 		require.Greater(t, reads("indexed_reread_whole"), reread)
 		require.True(t, warnings.saw(fmt.Sprintf("[%s] page record %d or its utxos bin is missing", parentHash, last/batchSize)), "the missing page is named")
+	})
+
+	t.Run("an output its record has no slot for is logged", func(t *testing.T) {
+		parent, parentHash := createParent(t)
+
+		extended := parent.Clone()
+		extended.AddOutput(&bt.Output{Satoshis: 1, LockingScript: parent.Outputs[0].LockingScript})
+		require.NoError(t, store.writeExternalFile(ctx, &parentHash, fileformat.FileTypeTx, extended.ExtendedBytes(), options.WithAllowOverwrite(true)))
+
+		reread := reads("indexed_reread_whole")
+
+		lookup(t, parentHash, last+1)
+		require.Greater(t, reads("indexed_reread_whole"), reread)
+		require.True(t, warnings.saw(fmt.Sprintf("[%s] output %d of the 2.0 file and its utxo slot disagree", parentHash, last+1)), "the output is named")
 	})
 
 	// A parent with no inputs is stored as an outputs file: by the batch writer when it fits one
@@ -782,6 +801,50 @@ func hashIndexedOutputs(txid chainhash.Hash, outputs indexedOutputs) error {
 }
 
 // One output of a 182,701-output parent: read whole, as today, against one lookup by position.
+// BenchmarkWriteExternalFile_LargeParent prices the index on the write path: serializing the
+// transaction, building its index alone, and writing it as a 1.0 and as a 2.0 file.
+func BenchmarkWriteExternalFile_LargeParent(b *testing.B) {
+	ctx := context.Background()
+	s, _ := newIndexedStore(b)
+
+	parent := p2pkhFanOut(b, benchParentOutputs)
+	txid := *parent.TxIDChainHash()
+	body := parent.ExtendedBytes()
+
+	b.Run("serialize", func(b *testing.B) {
+		b.ReportAllocs()
+
+		for i := 0; i < b.N; i++ {
+			_ = parent.ExtendedBytes()
+		}
+	})
+
+	b.Run("index", func(b *testing.B) {
+		b.ReportAllocs()
+
+		for i := 0; i < b.N; i++ {
+			_, ok := outputIndexFor(fileformat.FileTypeTx, body)
+			require.True(b, ok)
+		}
+	})
+
+	b.Run("write 1.0", func(b *testing.B) {
+		b.ReportAllocs()
+
+		for i := 0; i < b.N; i++ {
+			require.NoError(b, s.externalStore.Set(ctx, txid[:], fileformat.FileTypeTx, body, options.WithAllowOverwrite(true)))
+		}
+	})
+
+	b.Run("write 2.0", func(b *testing.B) {
+		b.ReportAllocs()
+
+		for i := 0; i < b.N; i++ {
+			require.NoError(b, s.writeExternalFile(ctx, &txid, fileformat.FileTypeTx, body, options.WithAllowOverwrite(true)))
+		}
+	})
+}
+
 func BenchmarkExternalOutputLookup_LargeParent(b *testing.B) {
 	ctx := context.Background()
 

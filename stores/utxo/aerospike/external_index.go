@@ -908,11 +908,20 @@ func (s *Store) completeIndexedParents(batchPolicy *aerospike.BatchPolicy, paren
 				return nil, false, nil
 			}
 
-			var verified indexedOutputs
+			var (
+				verified  indexedOutputs
+				unsettled uint32
+			)
 
-			verified, whole, err = checkIndexedOutputs(parent.txid, parent.outputs, slotOf, parent.creationHeight, genesisHeight)
+			verified, whole, unsettled, err = checkIndexedOutputs(parent.txid, parent.outputs, slotOf, parent.creationHeight, genesisHeight)
 			if err == nil && !whole {
 				source = verified
+			}
+
+			// A missing page is logged where it is found; any other stop is the record and the file
+			// disagreeing on whether this output exists.
+			if read := pages[utxoPage{txid: parent.txid, page: unsettled / batchSize}]; whole && read != nil && !read.missing {
+				s.logger.Warnf("[completeIndexedParents][%s] output %d of the 2.0 file and its utxo slot disagree on whether it exists, so the parent is read whole", parent.txid.String(), unsettled)
 			}
 		}
 
@@ -937,10 +946,11 @@ func (s *Store) completeIndexedParents(batchPolicy *aerospike.BatchPolicy, paren
 //   - an index with no output, or whose output the era rule drops, answers no output when its
 //     slot is empty too.
 //
-// Any other combination, or a missing page, is one the check cannot settle: whole is true and the
-// caller reads the parent whole, which gives the answer a 1.0 file gives.
+// Any other combination, or a missing page, is one the check cannot settle: whole is true, unsettled
+// is the output index it stopped at, and the caller reads the parent whole, which gives the answer
+// a 1.0 file gives.
 func checkIndexedOutputs(txid chainhash.Hash, outputs indexedOutputs, slotOf func(vout uint32) (interface{}, bool, error),
-	creationHeight, genesisHeight uint32) (verified indexedOutputs, whole bool, err error) {
+	creationHeight, genesisHeight uint32) (verified indexedOutputs, whole bool, unsettled uint32, err error) {
 	verified = make(indexedOutputs, len(outputs))
 
 	var scratch []byte
@@ -948,18 +958,18 @@ func checkIndexedOutputs(txid chainhash.Hash, outputs indexedOutputs, slotOf fun
 	for vout, output := range outputs {
 		slot, missing, err := slotOf(vout)
 		if err != nil {
-			return nil, false, err
+			return nil, false, 0, err
 		}
 
 		if missing {
-			return nil, true, nil
+			return nil, true, vout, nil
 		}
 
 		kept := output != nil && utxo.ShouldStoreScriptAsUTXO(*output.LockingScript, creationHeight, genesisHeight)
 
 		if slot == nil {
 			if kept {
-				return nil, true, nil
+				return nil, true, vout, nil
 			}
 
 			verified[vout] = nil
@@ -969,27 +979,27 @@ func checkIndexedOutputs(txid chainhash.Hash, outputs indexedOutputs, slotOf fun
 
 		stored, ok := slot.([]byte)
 		if !ok || len(stored) < chainhash.HashSize {
-			return nil, false, errors.NewStorageError("[checkIndexedOutputs][%s] utxo slot %d is malformed (%T)", txid.String(), vout, slot)
+			return nil, false, 0, errors.NewStorageError("[checkIndexedOutputs][%s] utxo slot %d is malformed (%T)", txid.String(), vout, slot)
 		}
 
 		if !kept {
-			return nil, true, nil
+			return nil, true, vout, nil
 		}
 
 		var hash chainhash.Hash
 
 		if hash, scratch, err = util.UTXOHashInto(scratch, &txid, vout, output.LockingScript, output.Satoshis); err != nil {
-			return nil, false, errors.NewProcessingError("[checkIndexedOutputs][%s] could not hash output %d", txid.String(), vout, err)
+			return nil, false, 0, errors.NewProcessingError("[checkIndexedOutputs][%s] could not hash output %d", txid.String(), vout, err)
 		}
 
 		if !bytes.Equal(hash[:], stored[:chainhash.HashSize]) {
-			return nil, false, errors.NewStorageError("[checkIndexedOutputs][%s] output %d read from the external file does not match the utxo hash in its record: corrupt file", txid.String(), vout)
+			return nil, false, 0, errors.NewStorageError("[checkIndexedOutputs][%s] output %d read from the external file does not match the utxo hash in its record: corrupt file", txid.String(), vout)
 		}
 
 		verified[vout] = output
 	}
 
-	return verified, false, nil
+	return verified, false, 0, nil
 }
 
 // countExternalOutputRead counts one external parent read on path, once the store's metrics exist.
