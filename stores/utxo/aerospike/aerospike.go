@@ -298,7 +298,7 @@ type Store struct {
 	// createBatchRecords.
 	nativeOutpointOnly atomic.Bool
 	// outpointOnly records whether the server proved it skips the utxo hash for an outpoint-only
-	// spend and its undo on the UDF route (probeOutpointOnly). SupportsOutpointOnlySpend reports it.
+	// spend and its undo on the UDF route (probeOutpointOnly). OutpointOnlySpendReady reports it.
 	outpointOnly atomic.Bool
 
 	// useNativeMarkLongestChain is whether the server also serves native sub-op 14, markLongestChain,

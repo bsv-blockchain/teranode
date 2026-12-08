@@ -4730,14 +4730,10 @@ func (u *BlockValidation) quickValidateSkipsUtxoLock(block *model.Block) bool {
 
 // quickValidateOutpointOnly reports whether this block may use the below-checkpoint
 // outpoint-only fast path: skip decorate, zero fees, minimal create, and spend with
-// the UTXO-hash checksum disabled. Gated by the BlockValidation.OutpointOnlyBelowCheckpoint
-// setting (default off), restricted to stores that honour the fast path
-// (utxo.OutpointOnlySpendReady(u.utxoStore): the SQL stores, and Aerospike once its server
-// proved the skip), and restricted to blocks at or below the highest HARDCODED checkpoint. Uses the standard chain-config
-// checkpoints (not the catchup override) so it fails safe — never engaging above the real
-// checkpoint (spec §2.2, invariant I2).
-//
-// Nil chain params and missing checkpoints now fail closed, and height 0 is excluded — via the shared model.BelowCheckpoint boundary.
+// the UTXO-hash checksum disabled. model.OutpointOnlyEligible decides, from the setting,
+// the store's readiness (utxo.OutpointOnlySpendReady) and the block's height against the
+// standard chain-config checkpoints (not the catchup override), so it never engages above
+// the real checkpoint.
 func (u *BlockValidation) quickValidateOutpointOnly(block *model.Block) bool {
 	return model.OutpointOnlyEligible(u.settings, u.utxoStore, u.settings.ChainCfgParams, block.Height)
 }
