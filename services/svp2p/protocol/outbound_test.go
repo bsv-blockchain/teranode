@@ -455,12 +455,12 @@ func TestOutboundDialerMarksAttemptOnFailedDial(t *testing.T) {
 	h := newOutboundHarness(t, outboundHarnessOptions{target: 8, extraSeeded: []Address{dead}})
 	h.start(t)
 
-	// One wait, not two. openNetworkConnection calls Attempt on the line after
-	// dialTCP returns, so the dial counter and nLastTry are two readings of one
-	// indivisible step. Waiting for the counter first and then giving nLastTry
-	// its own short budget splits that step across two clocks, and on a loaded
-	// runner the second clock can run out while the dial goroutine is still
-	// waiting to be scheduled. Waiting for nLastTry alone covers both: it is
+	// One wait, not two. The dial counter moves inside dialTCP and
+	// openNetworkConnection stamps nLastTry after dialTCP returns, so the stamp
+	// always follows the count. Waiting for the counter first and then giving
+	// nLastTry its own short budget splits one dial across two clocks, and on a
+	// loaded runner the second clock can run out while the dial goroutine is
+	// still waiting to be scheduled. Waiting for nLastTry alone covers both: it is
 	// stamped only from the dial path, so a stamp proves the dial happened.
 	require.Eventually(t, func() bool {
 		nLastTry, _ := attemptsOf(h.addrMan, dead)
