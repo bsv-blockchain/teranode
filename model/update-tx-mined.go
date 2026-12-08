@@ -160,6 +160,12 @@ func initWorker(tSettings *settings.Settings) {
 	}()
 }
 
+// MinedWriteIncompleteKey is set to true in the data of the error UpdateTxMinedStatus returns when
+// some records were not marked and nothing else was found: the batches that succeeded hold no
+// transaction already on our chain, and the check against older blocks ran. The transactions of the
+// batches that failed are not checked.
+const MinedWriteIncompleteKey = "mined_write_incomplete"
+
 func UpdateTxMinedStatus(ctx context.Context, logger ulogger.Logger, tSettings *settings.Settings, txMetaStore txMinedStatus,
 	block *Block, blockID uint32, chainBlockIDs []uint32, onLongestChain bool, blockchainClient blockchainClientI, unsetMined ...bool) error {
 	// start the worker, if not already started
@@ -452,13 +458,23 @@ func updateTxMinedStatus(ctx context.Context, logger ulogger.Logger, tSettings *
 	ioErrs := setMinedErrorCount.Load()
 	covGaps := coverageGapCount.Load()
 
+	var writeErr *errors.Error
+
 	switch {
 	case ioErrs > 0 && covGaps > 0:
-		return errors.NewProcessingError("[UpdateTxMinedStatus][%s] failed to set mined status for %d batches and %d coverage gap(s) detected", block.Hash().String(), ioErrs, covGaps)
+		writeErr = errors.NewProcessingError("[UpdateTxMinedStatus][%s] failed to set mined status for %d batches and %d coverage gap(s) detected", block.Hash().String(), ioErrs, covGaps)
 	case ioErrs > 0:
-		return errors.NewProcessingError("[UpdateTxMinedStatus][%s] failed to set mined status for %d batches", block.Hash().String(), ioErrs)
+		writeErr = errors.NewProcessingError("[UpdateTxMinedStatus][%s] failed to set mined status for %d batches", block.Hash().String(), ioErrs)
 	case covGaps > 0:
-		return errors.NewProcessingError("[UpdateTxMinedStatus][%s] failed to set mined status: %d coverage gap(s) from SetMinedMulti", block.Hash().String(), covGaps)
+		writeErr = errors.NewProcessingError("[UpdateTxMinedStatus][%s] failed to set mined status: %d coverage gap(s) from SetMinedMulti", block.Hash().String(), covGaps)
+	}
+
+	if writeErr != nil {
+		if blockInvalidError == nil && !unsetMined && (len(oldBlockIDs) == 0 || blockchainClient != nil) {
+			writeErr.SetData(MinedWriteIncompleteKey, true)
+		}
+
+		return writeErr
 	}
 
 	// if the block was found to be invalid, return that error

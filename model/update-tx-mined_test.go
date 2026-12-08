@@ -1076,6 +1076,7 @@ func Test_updateTxMinedStatus_Internal(t *testing.T) {
 		assert.Contains(t, err.Error(), "failed to set mined status for")
 		assert.Contains(t, err.Error(), "1 batches")
 		assert.NotContains(t, err.Error(), "coverage gap", "pure I/O error must not mention coverage gaps")
+		assert.True(t, minedWriteIncomplete(err), "a write that only left records unmarked is marked as such")
 		mockStore.AssertExpectations(t)
 	})
 
@@ -1128,8 +1129,67 @@ func Test_updateTxMinedStatus_Internal(t *testing.T) {
 
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to set mined status for 1 batches and 1 coverage gap(s) detected")
+		assert.True(t, minedWriteIncomplete(err))
 		mockStore.AssertExpectations(t)
 	})
+
+	// The error for unmarked records hides a verdict the write also reached, so it must not say the
+	// write found nothing else.
+	for _, c := range []struct {
+		name     string
+		ids      []uint32
+		chainIDs map[uint32]bool
+	}{
+		{name: "a transaction already on our chain beside a failed batch", ids: []uint32{15, 9}, chainIDs: map[uint32]bool{9: true}},
+		{name: "an older block id with no blockchain client to check it", ids: []uint32{15, 3}, chainIDs: map[uint32]bool{9: true}},
+	} {
+		t.Run(c.name+" is not marked as only unmarked records", func(t *testing.T) {
+			freshSettings := test.CreateBaseTestSettings(t)
+			freshSettings.UtxoStore = settings.UtxoStoreSettings{
+				SpendBatcherSize:  1,
+				MaxMinedBatchSize: 1,
+				MaxMinedRoutines:  1,
+			}
+			setWorkerSettings(freshSettings)
+
+			mockStore := &utxo.MockUtxostore{}
+
+			tx1, tx2, tx3 := newTx(501), newTx(502), newTx(503)
+			block := &Block{}
+			block.Height = 100
+			block.Subtrees = []*chainhash.Hash{tx1.TxIDChainHash()}
+			block.SubtreeSlices = []*subtree.Subtree{
+				{
+					Nodes: []subtree.Node{
+						{Hash: *tx1.TxIDChainHash()},
+						{Hash: *tx2.TxIDChainHash()},
+						{Hash: *tx3.TxIDChainHash()},
+					},
+				},
+			}
+
+			mockStore.On("SetMinedMulti", mock.Anything, mock.Anything, mock.Anything).
+				Return(map[chainhash.Hash][]uint32{
+					*tx1.TxIDChainHash(): c.ids,
+					*tx2.TxIDChainHash(): {15},
+				}, nil).Once()
+			mockStore.On("SetMinedMulti", mock.Anything, mock.Anything, mock.Anything).
+				Return(map[chainhash.Hash][]uint32(nil), errors.NewNetworkTimeoutError("simulated timeout")).Once()
+
+			err := updateTxMinedStatus(ctx, logger, freshSettings, mockStore, block, 15, c.chainIDs, true, nil, false)
+
+			require.ErrorContains(t, err, "failed to set mined status for 1 batches")
+			require.False(t, minedWriteIncomplete(err))
+			mockStore.AssertExpectations(t)
+		})
+	}
+}
+
+// minedWriteIncomplete reports whether err carries MinedWriteIncompleteKey.
+func minedWriteIncomplete(err error) bool {
+	var e *errors.Error
+
+	return errors.As(err, &e) && e.GetData(MinedWriteIncompleteKey) == true
 }
 
 // Test_updateTxMinedStatus_EdgeCases tests additional edge cases and boundary conditions
@@ -1647,6 +1707,7 @@ func TestUpdateTxMinedStatus_SlowPathDetection(t *testing.T) {
 		// Should return error from blockchain client
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to check old block IDs")
+		assert.False(t, minedWriteIncomplete(err), "the older-block check never ran to a verdict")
 
 		mockStore.AssertExpectations(t)
 	})

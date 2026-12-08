@@ -2043,8 +2043,11 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 			return nil
 		}
 
-		if marked, markErr := u.markMinedIfLaneRowsStored(ctx, block, blockHeaderMeta); markErr != nil || marked {
-			return markErr
+		// Only a write that left records unmarked and found nothing else (model.MinedWriteIncompleteKey).
+		if hasErrorMarker(err, model.MinedWriteIncompleteKey) {
+			if marked, markErr := u.markMinedIfLaneRowsStored(ctx, block, blockHeaderMeta); markErr != nil || marked {
+				return markErr
+			}
 		}
 
 		return markMinedStatusNotWritten(errors.NewProcessingError("[setTxMined][%s] error updating tx mined status", block.Hash().String(), err))

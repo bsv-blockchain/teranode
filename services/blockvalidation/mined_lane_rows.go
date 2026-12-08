@@ -60,8 +60,10 @@ func (u *BlockValidation) storeMinedLaneRows(ctx context.Context, block *model.B
 	return nil
 }
 
-// markMinedIfLaneRowsStored runs when the mined step failed on block, at its mined write or its row
-// insert. It sets mined_set when the block's lane map rows are already stored and its mined_set
+// markMinedIfLaneRowsStored runs when the mined step failed on block: at its row insert, or at its
+// mined write when that write only left records unmarked (model.MinedWriteIncompleteKey), so it
+// found no transaction already on our chain among the records it did mark, and ran the check
+// against older blocks. It does not check the transactions of the batches that failed. It sets mined_set when the block's lane map rows are already stored and its mined_set
 // generation is still 0, and reports whether it did. Two kinds of rows can be stored then:
 //   - Rows block validation wrote. Quick validation's commit inserts them after its creates, which
 //     mark every record mined, and the mined step after its mined write; both are the last write
