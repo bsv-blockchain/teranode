@@ -2,7 +2,9 @@ package aerospike_test
 
 import (
 	"context"
+	"encoding/binary"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1274,4 +1276,144 @@ func TestNettedListWriteMovesARacedSlotToTheRecordPosition(t *testing.T) {
 	v, ok := recordBin(t, client, store, outside, 0, fields.SpendingLanePositions)
 	require.True(t, ok)
 	require.Equal(t, own, slotLanes(t, v)[0], "the raced slot follows the chained record's position")
+}
+
+// ctxEndsWhen is a context that reports ended once ended returns true, so a test can stop a call at
+// the point where the store's state shows it has got to.
+type ctxEndsWhen struct {
+	context.Context
+	ended func() bool
+}
+
+func (c ctxEndsWhen) Err() error {
+	if c.ended() {
+		return context.Canceled
+	}
+
+	return c.Context.Err()
+}
+
+// TestNettedListWriteDeadlines pins where an unfinished write stops when its context ends: an unwind
+// starts no reversal or deletion after the deadline and leaves the rest to a repeat, and a chunk still
+// queued is reported as not run.
+func TestNettedListWriteDeadlines(t *testing.T) {
+	cases := []struct {
+		name            string
+		seed            byte
+		stop            func(t *testing.T, store *teranode_aerospike.Store, client *uaerospike.Client, parent *bt.Tx) (context.Context, func())
+		wantErr         string
+		wantParentSpent bool
+	}{
+		{
+			name: "a deadline after the read reverses no spend",
+			seed: 0x41,
+			stop: func(_ *testing.T, store *teranode_aerospike.Store, client *uaerospike.Client, _ *bt.Tx) (context.Context, func()) {
+				ctx, cancel := context.WithCancel(context.Background())
+				store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+					aErr := client.BatchOperate(policy, records)
+					cancel()
+
+					return aErr
+				})
+
+				return ctx, func() { store.SetBatchOperateFn(nil); cancel() }
+			},
+			wantErr:         "reversing",
+			wantParentSpent: true,
+		},
+		{
+			name: "a deadline after the reversal deletes no record",
+			seed: 0x42,
+			stop: func(t *testing.T, store *teranode_aerospike.Store, _ *uaerospike.Client, parent *bt.Tx) (context.Context, func()) {
+				utxoHash, err := util.UTXOHashFromOutput(parent.TxIDChainHash(), parent.Outputs[0], 0)
+				require.NoError(t, err)
+
+				reversed := func() bool {
+					resp, err := store.GetSpend(context.Background(), &utxostore.Spend{TxID: parent.TxIDChainHash(), Vout: 0, UTXOHash: utxoHash})
+
+					return err == nil && resp.SpendingData == nil
+				}
+
+				return ctxEndsWhen{Context: context.Background(), ended: reversed}, func() {}
+			},
+			wantErr:         "deleting",
+			wantParentSpent: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client, store := newNettedStore(t)
+			ctx := context.Background()
+
+			const height = 2100
+
+			// The root's child is written with a combined spend; the grandchild is created unfinished
+			// with its claim on the child, and the crashed finish leaves it so.
+			w := tests.BuildMultiWorkload(t, tc.seed, 2, 1)
+			w.StoreRoots(t, store, height-1)
+
+			parent, child := w.Txs[0], w.Txs[1]
+
+			rec := newNettedRecorder(store)
+			rec.kill = map[string]int{callFinish: 0, callUnwind: 0}
+
+			_, _ = utxostore.DefaultSpendAndCreateMulti(ctx, rec, utxostore.UniformSpendAndCreateMultiWidths(1), w.Txs, height, utxostore.WithIgnoreLocked(true))
+
+			require.True(t, readRaw(t, client, store, child.TxIDChainHash()).Creating)
+			requireSpender(t, store, parent, 0, child, 0)
+
+			stopCtx, done := tc.stop(t, store, client, parent)
+			err := store.UnwindUnfinished(stopCtx, []*bt.Tx{child}, []chainhash.Hash{*child.TxIDChainHash()})
+			done()
+
+			require.ErrorContains(t, err, tc.wantErr)
+			require.True(t, readRaw(t, client, store, child.TxIDChainHash()).Creating, "the record is kept for a repeat")
+
+			if tc.wantParentSpent {
+				requireSpender(t, store, parent, 0, child, 0)
+			} else {
+				requireUnspent(t, store, parent, 0)
+			}
+
+			// A repeat finds the record unfinished and completes the unwind.
+			require.NoError(t, store.UnwindUnfinished(ctx, []*bt.Tx{child}, []chainhash.Hash{*child.TxIDChainHash()}))
+			require.False(t, readRaw(t, client, store, child.TxIDChainHash()).Exists)
+			requireUnspent(t, store, parent, 0)
+		})
+	}
+
+	t.Run("a chunk still queued at the deadline is reported as not run", func(t *testing.T) {
+		_, store := newNettedStore(t)
+
+		// One chunk more than run at once, so the last waits for a slot until after the cancel.
+		n := teranode_aerospike.UnfinishedBatchSize * (teranode_aerospike.UnfinishedWidth + 1)
+		txids := make([]chainhash.Hash, n)
+
+		for k := range txids {
+			txids[k][0] = 0x43
+			binary.LittleEndian.PutUint32(txids[k][1:], uint32(k))
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var calls atomic.Int32
+
+		store.SetBatchOperateFn(func(*aerospike.BatchPolicy, []aerospike.BatchRecordIfc) aerospike.Error {
+			calls.Add(1)
+			cancel()
+
+			return nil
+		})
+		t.Cleanup(func() { store.SetBatchOperateFn(nil) })
+
+		errs := store.FinishUnfinished(ctx, txids)
+
+		require.LessOrEqual(t, int(calls.Load()), teranode_aerospike.UnfinishedWidth)
+
+		for k := n - teranode_aerospike.UnfinishedBatchSize; k < n; k++ {
+			require.ErrorIs(t, errs[k], context.Canceled, "txid %d", k)
+		}
+	})
 }

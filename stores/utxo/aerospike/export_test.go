@@ -199,6 +199,12 @@ func UsePrunerServiceForTest(t testing.TB) {
 	})
 }
 
+// UnfinishedBatchSize and UnfinishedWidth expose the chunking of the unfinished-record calls.
+const (
+	UnfinishedBatchSize = unfinishedBatchSize
+	UnfinishedWidth     = unfinishedWidth
+)
+
 // BoundedBatchPolicy exposes boundedBatchPolicy to the external test package.
 func BoundedBatchPolicy(ctx context.Context, policy *aerospike.BatchPolicy) *aerospike.BatchPolicy {
 	return boundedBatchPolicy(ctx, policy)
