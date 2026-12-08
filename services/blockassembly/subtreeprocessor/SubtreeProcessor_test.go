@@ -5385,8 +5385,10 @@ func TestPlaceNodeAt_OpenSubtreeWithRoomIsNotRotated(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, placed)
 	require.Equal(t, node.Hash, dup.Nodes[3].Hash, "the node went into the subtree that had room")
+	require.Len(t, stp.chainedSubtrees, 1, "the add that filled the leaf count chained it")
+	require.Same(t, dup, stp.chainedSubtrees[0])
 
-	// the append grew the capacity past the leaf count; the later adds still chain
+	// the append grew the capacity past the leaf count; the later adds go into the new subtree
 	for i := range 2 {
 		next := subtreepkg.Node{Hash: chainhash.HashH([]byte{byte(i), 0xd2}), Fee: 1, SizeInBytes: 1}
 		placed, err = stp.placeNode(next, inpointsPtr(), true)

@@ -3479,8 +3479,8 @@ func (stp *SubtreeProcessor) sendNewSubtree(ctx context.Context, req NewSubtreeR
 
 // rotateFullOpenSubtree chains the open subtree and opens a new one when the open subtree cannot
 // take another node. A subtree is normally rotated right after the node that filled it; one
-// installed full, without that rotation, would reject every node added behind it. The test
-// matches the one AddSubtreeNode makes: the node count against the leaf count (isFullSubtree). A nil open
+// installed full, without that rotation, would reject every node added behind it. The test is the
+// node count against the leaf count (isFullSubtree). A nil open
 // subtree, or one with room, is left alone. The rotation keeps the order of the nodes and the
 // coinbase placeholder first in the block's first subtree: the full subtree is chained as it is,
 // and the new one is empty.
@@ -4890,17 +4890,17 @@ func subtreeLeafCount(st *subtreepkg.Subtree) int {
 	return 1 << st.Height
 }
 
-// isFullSubtree reports whether the subtree holds its leaf count and cannot take another node.
-// It is the test AddSubtreeNode makes, not IsComplete(), which compares with the slice capacity:
-// that grows past the leaf count on an append and is below it on a Duplicate()d subtree.
+// isFullSubtree reports whether the subtree holds its leaf count (1 << Height). The add paths use it,
+// not IsComplete(), which compares with the slice capacity: that grows past the leaf count on an
+// append and is below it on a Duplicate()d subtree.
 func isFullSubtree(st *subtreepkg.Subtree) bool {
 	return st.Length() >= subtreeLeafCount(st)
 }
 
 // duplicateKeepingCapacity copies a subtree like Duplicate(), but keeps its leaf capacity.
 // Duplicate() allocates exactly len(Nodes), and Size() and IsComplete() derive from the
-// slice capacity, so a duplicated, partly filled current subtree would complete on the
-// next add with fewer leaves than the other subtrees of the block, making it invalid.
+// slice capacity, so a duplicated, partly filled current subtree would read as complete to
+// the callers still on IsComplete() or Size(), with fewer leaves than the other subtrees.
 // The nodes are allocated once, at full capacity. The root hash is not carried over:
 // it is recomputed on demand, and the caller's removal resets it anyway.
 func duplicateKeepingCapacity(st *subtreepkg.Subtree) (*subtreepkg.Subtree, error) {
