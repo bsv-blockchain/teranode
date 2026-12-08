@@ -58,6 +58,16 @@ func WithStoredSet(set *StoredSet) Options {
 	}
 }
 
+// WithStoreQueue makes the processor hand every store request to q, which accepts it without
+// waiting for space, instead of sending on newSubtreeChan (blockassembly_storedPrefixTemplate).
+// The processor still waits for the snapshot stores it sends itself. Nil, the default, keeps the
+// blocking send.
+func WithStoreQueue(q *StoreQueue) Options {
+	return func(stp *SubtreeProcessor) {
+		stp.storeQueue = q
+	}
+}
+
 // WithLaneBitmapsKeeper makes the processor build the lane bitmaps (util/lane) of each subtree it
 // chains, at utxostore_laneMigration shadow, and hand them to k before a mining candidate can list
 // the subtree. At off it is ignored.
