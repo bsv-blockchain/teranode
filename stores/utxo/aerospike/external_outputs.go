@@ -515,7 +515,7 @@ func packSlots(slots []externalOutputSlot, scriptOf func(i int) []byte, ownLarge
 			}
 
 			if ownLarge {
-				parent.large[i] = script[:len(script):len(script)]
+				parent.large[i] = script // retain capacity so measureHeldBytes charges the backing allocation
 			} else {
 				parent.large[i] = bytes.Clone(script)
 			}

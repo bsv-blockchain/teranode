@@ -256,7 +256,7 @@ func TestExternalOutputs_SharesOnlyLargeScripts(t *testing.T) {
 
 	owned := packSlots(slots, func(i int) []byte { return sources[i] }, true)
 	require.Same(t, &sources[0][0], &owned.large[0][0], "an owned large script is kept, not copied")
-	require.Equal(t, len(sources[0]), cap(owned.large[0]), "an append to it cannot write past it")
+	require.Equal(t, len(sources[0]), cap(*owned.output(0).LockingScript), "an append to an output cannot write past its script")
 
 	require.Len(t, parent.scripts, 2, "only the small scripts are in the slab")
 	require.Len(t, parent.large, 2, "a script of exactly sharedScriptBytes is large")
@@ -387,17 +387,19 @@ func TestExternalParentOutputs_Caches(t *testing.T) {
 	ctx := context.Background()
 
 	tests := []struct {
-		name       string
-		outputs    int
-		budget     int64
-		unsized    bool
-		wantCached bool
+		name        string
+		outputs     int
+		budget      int64
+		unsized     bool
+		largeScript bool
+		wantCached  bool
 	}{
-		{"two live outputs are kept", 2, 1 << 20, false, true},
-		{"one live output is not kept", 1, 1 << 20, false, false},
-		{"a parent larger than the byte budget is not kept", 2, 64, false, false},
-		{"a decoded parent with two live outputs is kept", 2, 1 << 20, true, true},
-		{"a decoded parent larger than the byte budget is not kept", 2, 64, true, false},
+		{"two live outputs are kept", 2, 1 << 20, false, false, true},
+		{"one live output is not kept", 1, 1 << 20, false, false, false},
+		{"a parent larger than the byte budget is not kept", 2, 64, false, false, false},
+		{"a decoded parent with two live outputs is kept", 2, 1 << 20, true, false, true},
+		{"a decoded parent larger than the byte budget is not kept", 2, 64, true, false, false},
+		{"a decoded script's backing allocation counts against the byte budget", 2, 205000, true, true, false},
 	}
 
 	for _, tt := range tests {
@@ -411,6 +413,10 @@ func TestExternalParentOutputs_Caches(t *testing.T) {
 			t.Cleanup(s.externalOutputsCache.Stop)
 
 			parent := fanOutParent(t, tt.outputs)
+			if tt.largeScript {
+				script := bscript.Script(bytes.Repeat([]byte{0x51}, 200000))
+				parent.Outputs[0].LockingScript = &script
+			}
 			parentHash := *parent.TxIDChainHash()
 
 			// A refused read first: it must not be kept, or the repaired blob below is never read.
