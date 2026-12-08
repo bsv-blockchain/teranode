@@ -246,43 +246,54 @@ func distinctOutpoints(level []*bt.Tx) []utxostore.Outpoint {
 	return ops
 }
 
-// A level wider than one chunk is read in sorted calls of at most
-// blockvalidation_processTxMetaUsingStore_BatchSize outpoints, each asked once.
+// A level wider than one chunk is read in sorted calls of at most parentOutputsChunkSize
+// outpoints, fewer when the batch size setting is lower, each outpoint asked once.
 func Test_prefetchLevelParents_ReadsInSortedChunks(t *testing.T) {
-	server, cleanup := setupTestServer(t)
-	defer cleanup()
-
-	const batchSize = 512
-
-	server.settings.BlockValidation.ProcessTxMetaUsingStoreBatchSize = batchSize
-
-	const children = 2*batchSize + 7
-
-	levelTxs := make([]missingTx, 0, children)
-	for i := 0; i < children; i++ {
-		levelTxs = append(levelTxs, missingTx{tx: mkExtendedTx(t, parentHex(1+i%3), uint32(i)), idx: i}) //nolint:gosec // test sizes
+	tests := []struct {
+		name      string
+		batchSize int
+		wantCall  int
+	}{
+		{name: "a smaller setting bounds the call", batchSize: 512, wantCall: 512},
+		{name: "a larger setting is capped", batchSize: 4 * parentOutputsChunkSize, wantCall: parentOutputsChunkSize},
+		{name: "an unset setting falls back to the cap", batchSize: 0, wantCall: parentOutputsChunkSize},
 	}
 
-	store := &recordingOutputsStore{MockUtxostore: &utxostore.MockUtxostore{}, answer: minedAnswer}
-	server.utxoStore = store
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server, cleanup := setupTestServer(t)
+			defer cleanup()
 
-	got, err := server.prefetchLevelParents(context.Background(), levelTxs)
-	require.NoError(t, err)
-	require.Len(t, got, children)
-	require.Len(t, store.calls, 3)
+			server.settings.BlockValidation.ProcessTxMetaUsingStoreBatchSize = tt.batchSize
 
-	var all []utxostore.Outpoint
+			children := 2*tt.wantCall + 7
 
-	for _, call := range store.calls {
-		require.LessOrEqual(t, len(call), batchSize)
-		require.True(t, slices.IsSortedFunc(call, compareOutpoints), "each chunk is sorted by parent, then output")
+			levelTxs := make([]missingTx, 0, children)
+			for i := 0; i < children; i++ {
+				levelTxs = append(levelTxs, missingTx{tx: mkExtendedTx(t, parentHex(1+i%3), uint32(i)), idx: i}) //nolint:gosec // test sizes
+			}
 
-		all = append(all, call...)
+			store := &recordingOutputsStore{MockUtxostore: &utxostore.MockUtxostore{}, answer: minedAnswer}
+			server.utxoStore = store
+
+			got, err := server.prefetchLevelParents(context.Background(), levelTxs)
+			require.NoError(t, err)
+			require.Len(t, got, children)
+			require.Len(t, store.calls, 3)
+
+			var all []utxostore.Outpoint
+
+			for _, call := range store.calls {
+				require.LessOrEqual(t, len(call), tt.wantCall)
+				require.True(t, slices.IsSortedFunc(call, compareOutpoints), "each chunk is sorted by parent, then output")
+
+				all = append(all, call...)
+			}
+
+			slices.SortFunc(all, compareOutpoints)
+			require.Len(t, slices.CompactFunc(all, func(a, b utxostore.Outpoint) bool { return a == b }), children, "every outpoint is asked once")
+		})
 	}
-
-	slices.SortFunc(all, compareOutpoints)
-	require.Len(t, slices.CompactFunc(all, func(a, b utxostore.Outpoint) bool { return a == b }), children, "every outpoint is asked once")
-	require.True(t, slices.IsSortedFunc(all, compareOutpoints))
 }
 
 func compareOutpoints(a, b utxostore.Outpoint) int {

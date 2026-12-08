@@ -1985,9 +1985,9 @@ func (u *Server) processTransactionsInLevels(ctx context.Context, allTransaction
 //
 // It deduplicates shared parents: a fan-out level (one funding tx, many children) asks
 // for each outpoint once, not the parent once per child. The outpoints are sorted, so
-// each parent's outpoints are grouped, and a call holds at most
-// blockvalidation_processTxMetaUsingStore_BatchSize outpoints, as the old prefetch's
-// calls held that many parents; a call boundary can still split a parent. Like the validator's own
+// each parent's outpoints are grouped, and a call holds at most parentOutputsChunkSize
+// outpoints, fewer when blockvalidation_processTxMetaUsingStore_BatchSize is set lower;
+// a call boundary can still split a parent. Like the validator's own
 // read, the level keeps only the answers for the outputs it spends, never a whole parent.
 //
 // An outpoint whose parent the store does not hold (ParentOutputTxNotFound) is
@@ -2036,9 +2036,9 @@ func (u *Server) prefetchLevelParents(ctx context.Context, levelTxs []missingTx)
 	g, gCtx := errgroup.WithContext(ctx)
 	util.SafeSetLimit(u.logger, g, u.settings.BlockValidation.ProcessTxMetaUsingStoreConcurrency)
 
-	chunkSize := u.settings.BlockValidation.ProcessTxMetaUsingStoreBatchSize
-	if chunkSize <= 0 {
-		chunkSize = parentOutputsChunkSize
+	chunkSize := parentOutputsChunkSize
+	if configured := u.settings.BlockValidation.ProcessTxMetaUsingStoreBatchSize; configured > 0 && configured < chunkSize {
+		chunkSize = configured
 	}
 
 	for chunkStart := 0; chunkStart < len(outpoints); chunkStart += chunkSize {
