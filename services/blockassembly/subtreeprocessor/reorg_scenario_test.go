@@ -693,7 +693,8 @@ func countHash(hashes []chainhash.Hash, h chainhash.Hash) int {
 
 // An empty forward block creates the coinbase and returns before resetSubtreeState, so the step
 // that resizes the subtrees is the last forward block with subtrees, not the last block. Every
-// earlier step, and every move-back but the last one, builds 1M-leaf subtrees: its output is rebuilt.
+// earlier step, and every move-back except the last when no forward block has subtrees, builds
+// 1M-leaf subtrees (the size of a subtree that is rebuilt later).
 func TestReorgScenario_SlowPathWithEmptyForwardBlocks(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
@@ -777,7 +778,7 @@ func TestReorgScenario_SlowPathWithEmptyForwardBlocks(t *testing.T) {
 				}
 			}
 
-			// The steps before the resizing one keep the 1M leaves of the move-back's rebuild.
+			// The steps before the resizing one leave 1M-leaf subtrees.
 			for i, block := range sc.forward[:max(lastWithSubtrees, 0)] {
 				require.Equal(t, 1<<20, sizeAfter[*block.Header.Hash()], "forward step %d is not the resizing one", i)
 			}
@@ -806,15 +807,20 @@ func TestReorgScenario_SlowPathWithEmptyForwardBlocks(t *testing.T) {
 	}
 }
 
-// A nil forward block is an error, not a panic, as it was before the pre-scan for the resizing step.
+// A nil forward block is rejected before the move-back changes anything: an error, not a panic,
+// and the lost block's coinbase is still in the UTXO store.
 func TestReorgScenario_SlowPathRejectsNilForwardBlock(t *testing.T) {
 	sc := newReorgScenario(t, smallScenarioConfig())
 
 	require.NotPanics(t, func() {
 		err := sc.stp.reorgBlocks(t.Context(), []*model.Block{sc.lost}, []*model.Block{sc.forward[0], nil})
 		require.Error(t, err)
-		require.Contains(t, err.Error(), "you must pass in a block")
+		require.Contains(t, err.Error(), "moveForward block 1 is nil")
+		require.NotContains(t, err.Error(), "moveBackBlock")
 	})
+
+	_, err := sc.utxo.Get(t.Context(), sc.lost.CoinbaseTx.TxIDChainHash())
+	require.NoError(t, err, "nothing was moved back, so the lost block's coinbase is not deleted")
 }
 
 func btoi(b bool) int {

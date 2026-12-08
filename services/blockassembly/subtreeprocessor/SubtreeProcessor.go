@@ -6021,6 +6021,13 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 		stp.forgetMinedSets(moveBackBlocks)
 	}
 
+	// A nil moveForward block fails here, before the moveBack loop changes anything.
+	for i, block := range moveForwardBlocks {
+		if block == nil {
+			return errors.NewProcessingError("[reorgBlocks] moveForward block %d is nil", i)
+		}
+	}
+
 	// Check the moveForward subtrees open, read every moveBack block's
 	// conflicting nodes and check them against the moveForward blocks, before
 	// the moveBack loop changes the UTXO store, so a subtree read failure aborts
@@ -6493,8 +6500,8 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 	// The resizing step's subtrees are the ones stored here. When a forward step resized them, it
 	// already sent them and most take the store's Exists path: that result covers the subtree
 	// file only, and their meta can still be in flight (PR 4b sends once). When the move-back
-	// resized them (no forward block has subtrees) nothing was sent, as the bulk build does not
-	// send, so this is the first write of every subtree. A send that writes the subtree is settled
+	// resized them (no forward block has subtrees) the bulk build does not send, so this can be the
+	// first write of every subtree. A send that writes the subtree is settled
 	// when its meta part is too, so a meta failure or its write time counts against the deadline there.
 	if err = stp.storeAndAnnounceChainedSubtrees(ctx, "reorgBlocks", len(stp.chainedSubtrees), true, stp.settings.BlockAssembly.ReorgStoreDeadline); err != nil {
 		return err

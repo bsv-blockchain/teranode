@@ -7,7 +7,7 @@ index 4a068378e..41bff50a1 100644
  		// step builds properly sized subtrees; each move-back rebuilds from a flat list, so the
  		// earlier steps' output is replaced and stays at 1M leaves
 -		subtreesNodes, conflictingHashes, err := stp.moveBackBlock(ctx, block, resizeStep < 0 && i == len(moveBackBlocks)-1)
-+		subtreesNodes, conflictingHashes, err := stp.moveBackBlock(ctx, block, len(moveForwardBlocks) == 0 && i >= 0 /* mutant: the old rule, an empty last forward block leaves 1M-leaf subtrees */)
++		subtreesNodes, conflictingHashes, err := stp.moveBackBlock(ctx, block, len(moveForwardBlocks) == 0 && i >= 0 /* mutant: the old rule, every forward block empty leaves 1M-leaf subtrees */)
  		if err != nil {
  			return err
  		}
