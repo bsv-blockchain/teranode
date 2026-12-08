@@ -2188,6 +2188,14 @@ func TestPrepareUpdatesTheSizeGauges(t *testing.T) {
 	require.Equal(t, float64(st.Bytes), testutil.ToFloat64(prometheusLaneReaderIndexBytes))
 	require.Equal(t, 1, st.Spilled)
 	require.Equal(t, float64(1), testutil.ToFloat64(prometheusLaneReaderSpilledRows))
+
+	// 9 is above the spilled row's first hole, 5: the row is read back from the blockchain store.
+	readsOK := testutil.ToFloat64(prometheusLaneReaderOverflowReads.WithLabelValues("ok"))
+	v, ok := prepareView(r, context.Background(), fork.hash)
+	require.True(t, ok)
+	require.True(t, v.Lookup(lane.Pack(3, 9)).Mined)
+	require.False(t, v.Lookup(lane.Pack(3, 7)).Mined)
+	require.Equal(t, readsOK+1, testutil.ToFloat64(prometheusLaneReaderOverflowReads.WithLabelValues("ok")))
 }
 
 // The parent check's shadow gives up on its own deadline while another load holds the token, and

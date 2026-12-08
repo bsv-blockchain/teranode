@@ -359,6 +359,47 @@ func TestOverflowJoinerWaitsItsOwnTime(t *testing.T) {
 	require.NoError(t, err)
 }
 
+// TestOverflowShortOfTimeIsNotAFailedRead checks that a read a lookup started with little of its time
+// left, which runs out, does not mark the row failed, while one given half a lookup's time does.
+func TestOverflowShortOfTimeIsNotAFailedRead(t *testing.T) {
+	rows := holed(t, 3, 1, 100)
+
+	var slow atomic.Bool
+
+	slow.Store(true)
+
+	o := NewOverflow(0, func(ctx context.Context, _ uint32) ([]MapRow, error) {
+		if slow.Load() {
+			<-ctx.Done()
+
+			return nil, ctx.Err()
+		}
+
+		return rows, nil
+	}, time.Minute)
+
+	full, err := loadRow(1, rows[0])
+	require.NoError(t, err)
+
+	_, err = o.row(full.spilledCopy(), 20*time.Millisecond)
+	require.Error(t, err)
+	require.Zero(t, o.Stats().Failures)
+
+	slow.Store(false)
+
+	_, err = o.row(full.spilledCopy(), time.Second)
+	require.NoError(t, err, "the row was not marked failed")
+
+	other, err := loadRow(2, rows[0])
+	require.NoError(t, err)
+
+	slow.Store(true)
+
+	_, err = o.row(other.spilledCopy(), overflowLookupTimeout/2)
+	require.Error(t, err)
+	require.Equal(t, uint64(1), o.Stats().Failures, "a store that cannot answer in half a lookup's time failed the read")
+}
+
 // TestOverflowRemembersFailuresPastItsBound checks that a full table of failed rows still holds a new
 // failure, dropping the one whose retry comes first.
 func TestOverflowRemembersFailuresPastItsBound(t *testing.T) {

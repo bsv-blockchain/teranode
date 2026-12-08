@@ -177,19 +177,19 @@ func (o *Overflow) row(r *indexRow, wait time.Duration) (*indexRow, error) {
 	o.inflight[key] = f
 	o.mu.Unlock()
 
-	var read bool
+	var failed bool
 
-	f.row, read, f.err = o.load(r, wait)
+	f.row, failed, f.err = o.load(r, wait)
 
 	o.mu.Lock()
 	delete(o.inflight, key)
 
 	switch {
-	case f.err != nil && read:
+	case failed:
 		o.failures.Add(1)
 		o.rememberFailed(key)
 	case f.err != nil:
-		// Out of time waiting for a read permit: the store was not asked, so the row is not failed.
+		// The caller ran out of time: the row is not failed.
 	default:
 		o.loads.Add(1)
 		delete(o.failed, key)
@@ -203,8 +203,10 @@ func (o *Overflow) row(r *indexRow, wait time.Duration) (*indexRow, error) {
 }
 
 // load reads r's block's rows and parses r's, holding a read permit until the block's rows can go.
-// read is whether the store was asked: false when the wait for a permit ran out.
-func (o *Overflow) load(r *indexRow, wait time.Duration) (row *indexRow, read bool, err error) {
+// failed is whether the store failed the read: not when the wait for a permit ran out, nor when a
+// read given less than half a lookup's time ran out of it, since a caller short of time says nothing
+// of the store. A lookup's first read gets nearly all of overflowLookupTimeout.
+func (o *Overflow) load(r *indexRow, wait time.Duration) (row *indexRow, failed bool, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), wait)
 	defer cancel()
 
@@ -217,8 +219,11 @@ func (o *Overflow) load(r *indexRow, wait time.Duration) (row *indexRow, read bo
 	defer func() { <-o.reads }()
 
 	row, err = o.parse(ctx, r)
+	if err != nil && ctx.Err() != nil && wait < overflowLookupTimeout/2 {
+		return nil, false, err
+	}
 
-	return row, true, err
+	return row, err != nil, err
 }
 
 // parse reads r's block's rows and parses r's.
