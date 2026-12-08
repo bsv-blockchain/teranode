@@ -405,6 +405,13 @@ func TestNettedListWrite(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, md.Creating, "the subtree pre-check reads the creating flag")
 
+		// The batched pre-check reads it too.
+		batch := []*utxostore.UnresolvedMetaData{{Hash: *second.TxIDChainHash(), Fields: []fields.FieldName{fields.Creating, fields.Fee}}}
+		require.NoError(t, store.BatchDecorate(ctx, batch, fields.Creating, fields.Fee))
+		require.NoError(t, batch[0].Err)
+		require.NotNil(t, batch[0].Data)
+		require.True(t, batch[0].Data.Creating, "the batched subtree pre-check reads the creating flag")
+
 		// A spend refuses it whatever the caller's flags.
 		child := nettedSpendOutput(t, second, 0)
 		_, _, err = store.SpendAndCreate(ctx, child, height, utxostore.WithIgnoreLocked(true))
