@@ -38,8 +38,8 @@ import (
 // highest record index plus one. The crc32c (Castagnoli) covers the footer bytes before it.
 // footerPos is the body's length, and footerLen counts the footer including its crc.
 //
-// A reader of the whole body parses it as it parses a 1.0 file and stops at its end. It may still
-// read the footer and trailer into memory with the body: readBlob reads the whole payload.
+// A reader of the whole file parses the body as it parses a 1.0 file. readBlob still reads the
+// footer and trailer into memory with the body.
 
 const (
 	// outputIndexStride is how many outputs one index entry covers. A lookup parses forward at

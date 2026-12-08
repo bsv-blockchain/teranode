@@ -179,8 +179,7 @@ func TestOutputIndex_ReadsEachOutputAsTheWholeFileHasIt(t *testing.T) {
 				require.Equal(t, []byte(*tc.tx.Outputs[vout].LockingScript), []byte(*got.LockingScript), "output %d", vout)
 			}
 
-			// The whole-file readers parse the body and stop at its end, though a read may take in
-			// the index after it.
+			// The whole-file readers still read a 2.0 file: its outputs, and a tx file's inputs.
 			whole, _, err := s.readExternalOutputs(ctx, txid, postGenesisHeight)
 			require.NoError(t, err)
 
@@ -510,6 +509,8 @@ func TestCheckIndexedOutputs(t *testing.T) {
 			slots: map[uint32]slot{3: {value: hashOf(3)}}, wantWhole: true},
 		{name: "page record missing", height: postGenesisHeight, outputs: indexedOutputs{0: tx.Outputs[0]},
 			slots: map[uint32]slot{0: {missing: true}}, wantWhole: true},
+		{name: "page record missing where the file has no output", height: postGenesisHeight, outputs: indexedOutputs{99: nil},
+			slots: map[uint32]slot{99: {missing: true}}, wantWhole: true},
 	}
 
 	for _, tc := range cases {
