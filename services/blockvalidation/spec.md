@@ -1171,7 +1171,8 @@ flowchart TD
 - `TestCheckSecretMiningWorkGating`, `TestQuickValidationBoundToActuallyVerifiedCheckpoint`: BV-CATCHUP-012, BV-QUICK-001
 - `TestValidateBlocksOnChannel_FinishesAStartedQuickValidationWithTheSettingOff`, `TestQuickValidate_CutShort_OnlyQuickValidationFinishesTheBlock`: BV-QUICK-001 with the setting off
 - `TestRestoreFSMState_ExhaustedPersistenceRetriesRemainCatching`: BV-STATE-003 (pins the current, non-conforming behaviour)
-- `TestStateMatrix` (`Server_test.go`, on the blockchain service's FSM through `testhelpers.WithFSM`): BV-STATE-001 for every row but Kafka consumption and adaptive fetch mode, which need `Start`; BV-STATE-002 outside a catchup. The IDLE refusal's "no peer charge" is `TestProcessCatchupChItem_OperatorIdleIsNotPeerFailure`
+- `TestStateMatrix` (`Server_test.go`, on the blockchain service's FSM through `testhelpers.WithFSM`): BV-STATE-001 for every row but Kafka consumption and adaptive fetch mode, which `TestStart_HoldsKafkaAndAdaptiveFetchUntilTheFSMLeavesIdle` covers; BV-STATE-002 outside a catchup. The IDLE refusal's "no peer charge" is `TestProcessCatchupChItem_OperatorIdleIsNotPeerFailure`
+- `TestInit_FailsOnAMissingDependency`, `TestStart_HoldsKafkaAndAdaptiveFetchUntilTheFSMLeavesIdle`, `TestStart_WithoutAKafkaConsumerFailsOnceTheFSMLeavesIdle`, `TestSetMinedSubscriptionResubscribes`: BV-STARTUP-001 to BV-STARTUP-004 and BV-STARTUP-008, on the blockchain service's FSM through `testhelpers.WithFSM`
 - `TestIsPeerBad_UnknownPeerFailsOpen`, `TestReleaseCatchupLock_ExternalErrorChargesOnlyTheFailingPeers`: BV-PEER-003, BV-PEER-007
 
 ---
@@ -1417,7 +1418,7 @@ Effective priority is recomputed only when the queue is re-sorted, and a re-sort
 
 **GAP-BV-042.** Kafka consumer close is not bounded by the stop deadline.
 *Affects:* BV-STARTUP-005, BV-NFR-006.
-The invalid-block producer close is raced against the stop context, but the block consumer's `Close()` is not; it is bounded only by the consumer's internal drain timeout (`Server.go` ~1323; `util/kafka/kafka_consumer.go` ~198-229). Not fully confirmed: the internal bound may be short enough in practice.
+The invalid-block producer close is raced against the stop context, but the block consumer's `Close()` is not; it is bounded only by the consumer's internal drain timeout (`Server.go` ~1323; `util/kafka/kafka_consumer.go` ~198-229). Confirmed with a `Close` that does not return: `Stop` is still running a second after a 200 ms deadline. Proof: `TestKnownDefect_StopReturnsWithinItsDeadlineWhateverTheKafkaConsumer` (`stop_deadline_test.go`, `bvgaps`), row `close hangs`.
 *Work required:* race the consumer close against the stop context as well.
 
 **GAP-BV-043.** The optimistic background path leaves a block on the chain when invalidating it fails.
@@ -1557,6 +1558,11 @@ Legacy and Block Validation each wait for block assembly before validating (`Wai
 *Affects:* BV-REVALIDATE-001, BV-REVALIDATE-002, BV-REVALIDATE-003.
 `runOncePerBlock` keeps a finished attempt's result published for `validationResultGrace` (100 ms) and answers any validation of the same hash in that window from it, revalidations included (`BlockValidation.go` `runOncePerBlock`). A `RevalidateBlock` that arrives within 100 ms of the block's last validation therefore returns that attempt's result without validating. After a successful `ProcessBlock` and an `InvalidateBlock`, it returns success and the block stays invalid. For a block stored valid, it returns success instead of `cannot revalidate block that is not marked as invalid`. An operator script that invalidates and reconsiders a block it has just submitted hits this. Proof: `TestKnownDefect_RevalidateBlockSoonAfterValidationValidatesAfresh` (`revalidate_block_replay_test.go`, `bvgaps`).
 *Work required:* never answer a revalidation from a finished attempt; wait for an attempt in flight, then validate.
+
+**GAP-BV-067.** `Stop` panics when the service has no Kafka block consumer.
+*Affects:* BV-STARTUP-005.
+`Stop` calls `Close` on the block consumer without checking that there is one (`Server.go` `Stop`). With no consumer, the state in which BV-STARTUP-003 fails `Start`, `Stop` dereferences a nil interface and panics instead of returning. A daemon deployment builds the consumer from `kafka_blocksConfig` and fails earlier without it, so this is reached by an embedding or a test that builds the service with none. Proof: `TestKnownDefect_StopReturnsWithinItsDeadlineWhateverTheKafkaConsumer` (`stop_deadline_test.go`, `bvgaps`), row `no consumer`.
+*Work required:* skip the consumer close when there is no consumer.
 
 ---
 

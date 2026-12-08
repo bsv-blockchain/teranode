@@ -18,6 +18,8 @@ import (
 	"context"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -53,6 +55,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/expiringmap"
 	"github.com/bsv-blockchain/teranode/util/kafka"
+	inmemorykafka "github.com/bsv-blockchain/teranode/util/kafka/in_memory_kafka"
 	kafkamessage "github.com/bsv-blockchain/teranode/util/kafka/kafka_message"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/jarcoal/httpmock"
@@ -62,6 +65,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -2415,5 +2420,204 @@ func TestStateMatrix(t *testing.T) {
 				require.Equal(t, want, fx.state(t), "FSM state after the operation")
 			})
 		}
+	}
+}
+
+// lifecycleServer is a Server started on the T01 Stack with the blockchain service's real FSM, a
+// free gRPC port and, unless withoutConsumer, a real in-memory Kafka block consumer.
+type lifecycleServer struct {
+	stack  *testhelpers.Stack
+	server *Server
+	topic  string
+	conn   blockvalidation_api.BlockValidationAPIClient
+	done   chan error
+}
+
+func startLifecycleServer(t *testing.T, state blockchain.FSMStateType, withoutConsumer bool) *lifecycleServer {
+	t.Helper()
+
+	initPrometheusMetrics()
+
+	stack := testhelpers.NewStack(t, testhelpers.WithFSM(state))
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	addr := listener.Addr().String()
+	require.NoError(t, listener.Close())
+
+	stack.Settings.BlockValidation.GRPCListenAddress = addr
+
+	// The in-memory broker is shared by the process and keeps a closed consumer listed, so each
+	// run needs a topic of its own.
+	topic := fmt.Sprintf("lifecycle_blocks_%s_%d", strings.NewReplacer("/", "_", " ", "_").Replace(t.Name()), lifecycleTopicSeq.Add(1))
+
+	var consumer kafka.KafkaConsumerGroupI
+
+	if !withoutConsumer {
+		topicURL, err := url.Parse("memory://localhost/" + topic)
+		require.NoError(t, err)
+
+		group, err := kafka.NewKafkaConsumerGroup(kafka.KafkaConsumerConfig{
+			Logger:          stack.Logger,
+			URL:             topicURL,
+			Topic:           topic,
+			ConsumerGroupID: topic,
+		})
+		require.NoError(t, err)
+
+		consumer = group
+	}
+
+	server := New(stack.Logger, stack.Settings, stack.SubtreeStore, stack.TxStore, stack.UTXOStore, nil, stack.Blockchain, consumer, nil, nil)
+	server.blockValidation = NewBlockValidation(stack.Ctx, stack.Logger, stack.Settings, stack.Blockchain,
+		stack.SubtreeStore, stack.TxStore, stack.UTXOStore, nil, &subtreevalidation.MockSubtreeValidation{})
+
+	ctx, cancel := context.WithCancel(stack.Ctx)
+	readyCh := make(chan struct{})
+	done := make(chan error, 1)
+
+	go func() { done <- server.Start(ctx, readyCh) }()
+
+	t.Cleanup(func() {
+		cancel()
+
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Error("Start did not return after its context was cancelled")
+		}
+	})
+
+	select {
+	case <-readyCh:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Start never served gRPC")
+	}
+
+	conn, err := grpc.NewClient(addr, grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = conn.Close() })
+
+	return &lifecycleServer{stack: stack, server: server, topic: topic, conn: blockvalidation_api.NewBlockValidationAPIClient(conn), done: done}
+}
+
+var lifecycleTopicSeq atomic.Int64
+
+// requireServed checks that the gRPC API answers: a catch-up status, and a RevalidateBlock that
+// the service itself refuses because the block is not stored (AC-BV-STARTUP-002.1).
+func (ls *lifecycleServer) requireServed(t *testing.T) {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(ls.stack.Ctx, 5*time.Second)
+	defer cancel()
+
+	_, err := ls.conn.GetCatchupStatus(ctx, &blockvalidation_api.EmptyMessage{})
+	require.NoError(t, err)
+
+	unknown := chainhash.HashH([]byte("not stored"))
+	_, err = ls.conn.RevalidateBlock(ctx, &blockvalidation_api.RevalidateBlockRequest{Hash: unknown[:]})
+	require.ErrorContains(t, err, "failed to get block")
+}
+
+func (ls *lifecycleServer) consuming() bool {
+	return inmemorykafka.GetSharedBroker().HasConsumer(ls.topic)
+}
+
+// The FSM's own wait polls once a second, so a gate that let the consumer through would show
+// within this window.
+const lifecycleHold = 1500 * time.Millisecond
+
+// BV-STARTUP-002 and BV-STARTUP-004, and the state matrix's Kafka and adaptive-fetch rows: in IDLE
+// the gRPC API is served while the block consumer waits; leaving IDLE starts the consumer, the
+// first RUNNING arms adaptive fetch, and a later return to IDLE stops neither.
+func TestStart_HoldsKafkaAndAdaptiveFetchUntilTheFSMLeavesIdle(t *testing.T) {
+	ls := startLifecycleServer(t, blockchain.FSMStateIDLE, false)
+	ctx := ls.stack.Ctx
+
+	ls.requireServed(t)
+	require.Never(t, ls.consuming, lifecycleHold, 50*time.Millisecond, "consuming in IDLE")
+	require.False(t, ls.server.adaptiveFetch.Armed(), "adaptive fetch armed in IDLE")
+
+	require.NoError(t, ls.stack.Blockchain.SendFSMEvent(ctx, blockchain.FSMEventCATCHUPBLOCKS))
+	require.Eventually(t, ls.consuming, 5*time.Second, 50*time.Millisecond, "not consuming after leaving IDLE")
+	require.Never(t, ls.server.adaptiveFetch.Armed, 300*time.Millisecond, 50*time.Millisecond, "adaptive fetch armed before RUNNING")
+
+	require.NoError(t, ls.stack.Blockchain.SendFSMEvent(ctx, blockchain.FSMEventRUN))
+	require.Eventually(t, ls.server.adaptiveFetch.Armed, 5*time.Second, 50*time.Millisecond, "adaptive fetch not armed in RUNNING")
+
+	require.NoError(t, ls.stack.Blockchain.Idle(ctx))
+	require.Never(t, func() bool { return !ls.consuming() }, lifecycleHold, 50*time.Millisecond, "the consumer stopped when the FSM returned to IDLE")
+	require.True(t, ls.server.adaptiveFetch.Armed(), "adaptive fetch disarmed when the FSM returned to IDLE")
+	ls.requireServed(t)
+
+	select {
+	case err := <-ls.done:
+		t.Fatalf("Start returned while its context was live: %v", err)
+	default:
+	}
+}
+
+// BV-STARTUP-003: with no Kafka block consumer, Start serves gRPC in IDLE and fails with
+// ERR_SERVICE_ERROR once the FSM leaves IDLE.
+func TestStart_WithoutAKafkaConsumerFailsOnceTheFSMLeavesIdle(t *testing.T) {
+	ls := startLifecycleServer(t, blockchain.FSMStateIDLE, true)
+
+	ls.requireServed(t)
+
+	select {
+	case err := <-ls.done:
+		t.Fatalf("Start returned in IDLE: %v", err)
+	case <-time.After(lifecycleHold):
+	}
+
+	require.NoError(t, ls.stack.Blockchain.SendFSMEvent(ls.stack.Ctx, blockchain.FSMEventRUN))
+
+	select {
+	case err := <-ls.done:
+		require.True(t, errors.Is(err, errors.ErrServiceError), "got %v", err)
+		require.ErrorContains(t, err, "kafkaConsumerClient is nil")
+
+		ls.done <- err // for the cleanup
+	case <-time.After(5 * time.Second):
+		t.Fatal("Start did not fail after the FSM left IDLE")
+	}
+}
+
+// BV-STARTUP-001: Init fails on a Subtree Validation client it cannot create, and on a missing
+// UTXO store URL.
+func TestInit_FailsOnAMissingDependency(t *testing.T) {
+	tests := []struct {
+		name     string
+		settings func(*settings.Settings)
+		want     error
+		message  string
+	}{
+		{
+			name:     "no subtree validation address",
+			settings: func(s *settings.Settings) { s.SubtreeValidation.GRPCAddress = "" },
+			want:     errors.ErrServiceError,
+			message:  "failed to create subtree validation client",
+		},
+		{
+			name: "no UTXO store URL",
+			settings: func(s *settings.Settings) {
+				s.SubtreeValidation.GRPCAddress = "localhost:1"
+				s.UtxoStore.UtxoStore = nil
+			},
+			want:    errors.ErrConfiguration,
+			message: "could not get utxostore URL",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stack := testhelpers.NewStack(t, testhelpers.WithSettings(tt.settings))
+			server := New(stack.Logger, stack.Settings, stack.SubtreeStore, stack.TxStore, stack.UTXOStore, nil, stack.Blockchain, nil, nil, nil)
+
+			err := server.Init(stack.Ctx)
+			require.True(t, errors.Is(err, tt.want), "got %v", err)
+			require.ErrorContains(t, err, tt.message)
+		})
 	}
 }

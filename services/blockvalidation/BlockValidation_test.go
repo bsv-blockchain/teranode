@@ -6247,3 +6247,80 @@ func TestCommitSequenceConvergesAfterACrashOrFailure(t *testing.T) {
 		})
 	}
 }
+
+// resubscribeClient fails or closes the first blockchain subscription and records when each
+// Subscribe call is made.
+type resubscribeClient struct {
+	blockchain.ClientI
+	closeFirst bool
+
+	mu    sync.Mutex
+	calls []time.Time
+}
+
+func (c *resubscribeClient) Subscribe(ctx context.Context, source string) (chan *blockchain_api.Notification, error) {
+	c.mu.Lock()
+	c.calls = append(c.calls, time.Now())
+	first := len(c.calls) == 1
+	c.mu.Unlock()
+
+	if first && c.closeFirst {
+		ch := make(chan *blockchain_api.Notification)
+		close(ch)
+
+		return ch, nil
+	}
+
+	if first {
+		return nil, errors.NewServiceError("blockchain unavailable")
+	}
+
+	return c.ClientI.Subscribe(ctx, source)
+}
+
+func (c *resubscribeClient) subscribed() []time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return append([]time.Time(nil), c.calls...)
+}
+
+// BV-STARTUP-008: the tagging worker's blockchain subscription is kept alive. It resubscribes
+// 5 s after a failed subscribe and 1 s after the subscription channel closes.
+func TestSetMinedSubscriptionResubscribes(t *testing.T) {
+	tests := []struct {
+		name       string
+		closeFirst bool
+		delay      time.Duration
+	}{
+		{name: "after a failed subscribe", delay: 5 * time.Second},
+		{name: "after the channel closes", closeFirst: true, delay: time.Second},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stack := testhelpers.NewStack(t)
+			client := &resubscribeClient{ClientI: stack.Blockchain, closeFirst: tt.closeFirst}
+
+			ctx, cancel := context.WithCancel(stack.Ctx)
+			bv := NewBlockValidation(ctx, stack.Logger, stack.Settings, client, stack.SubtreeStore, stack.TxStore, stack.UTXOStore, nil, &subtreevalidation.MockSubtreeValidation{})
+
+			t.Cleanup(func() {
+				cancel()
+
+				waitCtx, waitCancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer waitCancel()
+
+				bv.Wait(waitCtx)
+				bv.StopCaches()
+			})
+
+			require.Eventually(t, func() bool { return len(client.subscribed()) >= 2 }, tt.delay+3*time.Second, 20*time.Millisecond, "never resubscribed")
+
+			calls := client.subscribed()
+			gap := calls[1].Sub(calls[0])
+			require.GreaterOrEqual(t, gap, tt.delay-100*time.Millisecond, "resubscribed too early")
+			require.Never(t, func() bool { return len(client.subscribed()) > 2 }, 300*time.Millisecond, 20*time.Millisecond, "the second subscription did not hold")
+		})
+	}
+}
