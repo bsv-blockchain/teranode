@@ -998,6 +998,13 @@ func (t *TxMetaCache) BatchDecorate(ctx context.Context, hashes []*utxo.Unresolv
 		readFields = append(slices.Clip(readFields), fields.Creating)
 	}
 
+	// An item's own field list replaces readFields in the store, so it gets the same treatment.
+	for _, item := range hashes {
+		if item != nil && slices.Contains(item.Fields, fields.TxInpoints) && !slices.Contains(item.Fields, fields.Creating) {
+			item.Fields = append(slices.Clip(item.Fields), fields.Creating)
+		}
+	}
+
 	if err := t.utxoStore.BatchDecorate(ctx, hashes, readFields...); err != nil {
 		return err
 	}

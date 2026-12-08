@@ -14,6 +14,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/stores/txmetacache"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
 	teranode_aerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
@@ -425,6 +426,25 @@ func TestNettedListWrite(t *testing.T) {
 
 		requireCreating(true)
 
+		// Read through the meta cache, it is never stored, whichever field list the read names.
+		cached, err := txmetacache.NewTxMetaCache(ctx, test.CreateBaseTestSettings(t), ulogger.TestLogger{}, store, txmetacache.Unallocated)
+		require.NoError(t, err)
+
+		cache := cached.(*txmetacache.TxMetaCache)
+		readThroughCache := func() bool {
+			t.Helper()
+
+			require.NoError(t, cache.BatchDecorate(ctx, []*utxostore.UnresolvedMetaData{{Hash: *second.TxIDChainHash()}}, fields.Fee, fields.TxInpoints))
+			require.NoError(t, cache.BatchDecorate(ctx, []*utxostore.UnresolvedMetaData{{Hash: *second.TxIDChainHash(), Fields: []fields.FieldName{fields.Fee, fields.TxInpoints}}}))
+			require.NoError(t, cache.GetMeta(ctx, second.TxIDChainHash(), &meta.Data{}))
+
+			_, found := cache.GetMetaCached(ctx, *second.TxIDChainHash())
+
+			return found
+		}
+
+		require.False(t, readThroughCache(), "the meta cache stored an unfinished record")
+
 		// A spend refuses it whatever the caller's flags.
 		child := nettedSpendOutput(t, second, 0)
 		_, _, err = store.SpendAndCreate(ctx, child, height, utxostore.WithIgnoreLocked(true))
@@ -448,6 +468,7 @@ func TestNettedListWrite(t *testing.T) {
 		require.NotEqual(t, utxostore.ParentOutputTxNotFound, answers[0].Status)
 		require.False(t, unminedSkips(t, ctx, store, second.TxIDChainHash()), "the reload left out the finished record")
 		requireCreating(false)
+		require.True(t, readThroughCache(), "the meta cache left out the finished record")
 	})
 
 	t.Run("a found record keeps a claim whose spender is created after it is read", func(t *testing.T) {
