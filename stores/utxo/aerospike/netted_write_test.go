@@ -751,7 +751,7 @@ func TestNettedListWriteKillPoints(t *testing.T) {
 
 			return func(id chainhash.Hash) bool { return last[id] }
 		}, failSpend: -1},
-		{name: "during the unwind of a failed spend", kill: map[string]int{callUnwind: 0}, failSpend: width},
+		{name: "a failed spend whose unwind never starts", kill: map[string]int{callUnwind: 0}, failSpend: width},
 	}
 
 	for k, kill := range kills {
