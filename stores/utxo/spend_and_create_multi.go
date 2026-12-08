@@ -104,9 +104,8 @@ type SpendAndCreateMultiWidths struct {
 }
 
 // defaultSpendAndCreateMultiCallBound is CallBound when none is set: the
-// settings defaults of utxostore_spendWaitTimeout (30s) and
-// utxostore_spendRollbackTimeout (120s).
-const defaultSpendAndCreateMultiCallBound = 150 * time.Second
+// defaults of utxostore_spendWaitTimeout and utxostore_spendRollbackTimeout added.
+const defaultSpendAndCreateMultiCallBound = settings.DefaultSpendWaitTimeout + settings.DefaultSpendRollbackTimeout
 
 // UniformSpendAndCreateMultiWidths returns widths that bound every level and
 // every wave to n calls.
@@ -133,7 +132,7 @@ func SpendAndCreateMultiWidthsFor(tSettings *settings.Settings) SpendAndCreateMu
 		Level:     tSettings.SubtreeValidation.SpendBatcherSize * 2,
 		Create:    belowCheckpointCreateWidth(&tSettings.BlockValidation, &tSettings.UtxoStore),
 		Spend:     tSettings.UtxoStore.SpendBatcherSize * tSettings.UtxoStore.SpendBatcherConcurrency * 2,
-		CallBound: tSettings.UtxoStore.SpendWaitTimeout + tSettings.UtxoStore.SpendRollbackTimeout,
+		CallBound: tSettings.UtxoStore.EffectiveSpendWaitTimeout() + tSettings.UtxoStore.EffectiveSpendRollbackTimeout(),
 	}
 }
 

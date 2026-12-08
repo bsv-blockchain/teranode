@@ -8,6 +8,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/failpoint"
@@ -21,7 +22,7 @@ var unspendRetryBackoffBase = time.Second
 // defaultSequentialRollbackTimeout bounds the rollback of SequentialSpendAndCreate
 // for a store that does not name its own bound: the settings default of
 // utxostore_spendRollbackTimeout.
-const defaultSequentialRollbackTimeout = 120 * time.Second
+const defaultSequentialRollbackTimeout = settings.DefaultSpendRollbackTimeout
 
 // spendRollbackBounded is implemented by a SequentialStore that bounds its
 // rollbacks itself. The SQL and Aerospike stores return

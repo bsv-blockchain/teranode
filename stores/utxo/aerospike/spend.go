@@ -616,11 +616,7 @@ type spendCall struct {
 
 // spendWaitTimeout is utxostore_spendWaitTimeout, or 30 s when it is not set.
 func (s *Store) spendWaitTimeout() time.Duration {
-	if s.settings.UtxoStore.SpendWaitTimeout <= 0 {
-		return 30 * time.Second
-	}
-
-	return s.settings.UtxoStore.SpendWaitTimeout
+	return s.settings.UtxoStore.EffectiveSpendWaitTimeout()
 }
 
 // prepareSpendCall builds tx's spend items, one group for all of them, and admits each through the
@@ -1100,12 +1096,7 @@ func (s *Store) rollbackPartialSpends(tx *bt.Tx, result *spendCompletionResult, 
 // rollbackPartialSpends for why it is detached from both the caller's ctx and
 // s.ctx, and bounded by SpendRollbackTimeout rather than SpendWaitTimeout.
 func (s *Store) spendRollbackContext() (context.Context, context.CancelFunc) {
-	rbTimeout := s.settings.UtxoStore.SpendRollbackTimeout
-	if rbTimeout <= 0 {
-		rbTimeout = 120 * time.Second
-	}
-
-	return context.WithTimeout(context.Background(), rbTimeout)
+	return context.WithTimeout(context.Background(), s.settings.UtxoStore.EffectiveSpendRollbackTimeout())
 }
 
 // unspendRollback reverses rollback and reports the outcome.
@@ -2433,10 +2424,7 @@ func (s *Store) IncrementSpentRecords(txid *chainhash.Hash, increment int, block
 		item.complete(nil, enqueueErr)
 	}
 
-	spendTimeout := s.settings.UtxoStore.SpendWaitTimeout
-	if spendTimeout <= 0 {
-		spendTimeout = 30 * time.Second
-	}
+	spendTimeout := s.spendWaitTimeout()
 
 	// Bounded by spendTimeout (the previous timer budget) and additionally
 	// cancellable by store shutdown via s.ctx — the only context available to
