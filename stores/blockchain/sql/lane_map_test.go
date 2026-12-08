@@ -1226,30 +1226,31 @@ func TestLaneFloorInsertDeletesOldFloors(t *testing.T) {
 			return heights
 		}
 
+		// Positions differ from anchor heights, so a delete that compared them would fail.
 		s.laneFloorKeep = 50
 
 		for _, h := range []int{10, 49, 50} {
-			require.NoError(t, s.InsertLaneFloors(ctx, id(h), 0, []lane.Floor{{Lane: 7, Position: uint64(h)}}))
+			require.NoError(t, s.InsertLaneFloors(ctx, id(h), 0, []lane.Floor{{Lane: 7, Position: uint64(h)*1_000 + 7}}))
 		}
 
-		require.NoError(t, s.InsertLaneFloors(ctx, id(10), 0, []lane.Floor{{Lane: 9, Position: 10}}))
+		require.NoError(t, s.InsertLaneFloors(ctx, id(10), 0, []lane.Floor{{Lane: 9, Position: 5}}))
 		require.Equal(t, []uint32{50, 49, 10}, anchors(7), "nothing is 50 below a floor yet")
 
 		// Lane 7's floor at 100 keeps its floors at 50 and above; lane 9 had no new floor.
-		require.NoError(t, s.InsertLaneFloors(ctx, id(100), 0, []lane.Floor{{Lane: 7, Position: 100}}))
+		require.NoError(t, s.InsertLaneFloors(ctx, id(100), 0, []lane.Floor{{Lane: 7, Position: 100_007}}))
 		require.Equal(t, []uint32{100, 50}, anchors(7))
 		require.Equal(t, []uint32{10}, anchors(9))
 
 		// Both lanes' floors at 103: lane 9's floor at 10 goes too.
 		id103 := id(103)
-		require.NoError(t, s.InsertLaneFloors(ctx, id103, 0, []lane.Floor{{Lane: 7, Position: 103}, {Lane: 9, Position: 103}}))
+		require.NoError(t, s.InsertLaneFloors(ctx, id103, 0, []lane.Floor{{Lane: 7, Position: 103_007}, {Lane: 9, Position: 9}}))
 		require.Equal(t, []uint32{103, 100}, anchors(7))
 		require.Equal(t, []uint32{103}, anchors(9))
 
 		// A floor whose anchor block the rewind tool deleted is deleted with the next floor.
 		require.NoError(t, s.DeleteBlock(ctx, chain[103].Hash()))
 		require.Equal(t, 2, countRows(t, s, `SELECT count(*) FROM lane_floor WHERE anchor_block_id = $1`, int64(id103)))
-		require.NoError(t, s.InsertLaneFloors(ctx, id(102), 0, []lane.Floor{{Lane: 7, Position: 102}}))
+		require.NoError(t, s.InsertLaneFloors(ctx, id(102), 0, []lane.Floor{{Lane: 7, Position: 102_007}}))
 		require.Equal(t, 0, countRows(t, s, `SELECT count(*) FROM lane_floor WHERE anchor_block_id = $1 AND lane = 7`, int64(id103)))
 		require.Equal(t, []uint32{102, 100}, anchors(7))
 	})
