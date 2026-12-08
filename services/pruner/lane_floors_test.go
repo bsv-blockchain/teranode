@@ -426,3 +426,93 @@ func BenchmarkLaneFloorWriter(b *testing.B) {
 		}
 	})
 }
+
+// stallingClient answers no call until its context ends.
+type stallingClient struct {
+	blockchain.ClientI
+}
+
+func (stallingClient) GetBlockHeader(ctx context.Context, _ *chainhash.Hash) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
+	<-ctx.Done()
+	return nil, nil, ctx.Err()
+}
+
+func (stallingClient) GetBlockHeaders(ctx context.Context, _ *chainhash.Hash, _ uint64) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error) {
+	<-ctx.Done()
+	return nil, nil, ctx.Err()
+}
+
+func (stallingClient) GetBlockByID(ctx context.Context, _ uint64) (*model.Block, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func (stallingClient) CheckBlockIsAncestorOfBlock(ctx context.Context, _ []uint32, _ *chainhash.Hash) (bool, error) {
+	<-ctx.Done()
+	return false, ctx.Err()
+}
+
+func (stallingClient) LaneMapRows(ctx context.Context, _ uint32) ([]lane.MapRow, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func (stallingClient) LaneMapRowsEndingAbove(ctx context.Context, _ uint8, _ uint64, _ uint32) ([]lane.BlockMapRow, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func (stallingClient) LaneFloorAnchors(ctx context.Context, _ uint32) ([]lane.FloorAnchor, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func (stallingClient) LaneFloor(ctx context.Context, _ uint8, _ uint32) (*lane.StoredFloor, error) {
+	<-ctx.Done()
+	return nil, ctx.Err()
+}
+
+func (stallingClient) LaneLateRows(ctx context.Context) (uint64, error) {
+	<-ctx.Done()
+	return 0, ctx.Err()
+}
+
+func (stallingClient) InsertLaneFloors(ctx context.Context, _ *chainhash.Hash, _ uint64, _ []lane.Floor) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// Every call the floor run makes gives up after laneFloorCallTimeout, so a stalled blockchain service
+// returns the cycle to its deletes whichever call it stalls.
+func TestLaneFloorRunCallsGiveUpOnAStalledService(t *testing.T) {
+	laneFloorCallTimeout = 50 * time.Millisecond
+
+	t.Cleanup(func() { laneFloorCallTimeout = time.Minute })
+
+	b := boundedFloorClient{stallingClient{}}
+	hash := &chainhash.Hash{}
+
+	for name, call := range map[string]func(ctx context.Context) error{
+		"GetBlockHeader":  func(ctx context.Context) error { _, _, err := b.GetBlockHeader(ctx, hash); return err },
+		"GetBlockHeaders": func(ctx context.Context) error { _, _, err := b.GetBlockHeaders(ctx, hash, 1); return err },
+		"GetBlockByID":    func(ctx context.Context) error { _, err := b.GetBlockByID(ctx, 1); return err },
+		"CheckBlockIsAncestorOfBlock": func(ctx context.Context) error {
+			_, err := b.CheckBlockIsAncestorOfBlock(ctx, []uint32{1}, hash)
+			return err
+		},
+		"LaneMapRows":            func(ctx context.Context) error { _, err := b.LaneMapRows(ctx, 1); return err },
+		"LaneMapRowsEndingAbove": func(ctx context.Context) error { _, err := b.LaneMapRowsEndingAbove(ctx, 7, 0, 1); return err },
+		"LaneFloorAnchors":       func(ctx context.Context) error { _, err := b.LaneFloorAnchors(ctx, 0); return err },
+		"LaneFloor":              func(ctx context.Context) error { _, err := b.LaneFloor(ctx, 7, 1); return err },
+		"LaneLateRows":           func(ctx context.Context) error { _, err := b.LaneLateRows(ctx); return err },
+		"InsertLaneFloors":       func(ctx context.Context) error { return b.InsertLaneFloors(ctx, hash, 0, nil) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+
+			require.ErrorIs(t, call(ctx), context.DeadlineExceeded)
+			require.NoError(t, ctx.Err(), "the call's own deadline ended it, not the test's")
+		})
+	}
+}
