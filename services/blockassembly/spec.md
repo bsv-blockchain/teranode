@@ -246,7 +246,7 @@ For any transaction failing validation, the operation SHALL mark it conflicting 
 
 ### Observability Contract (`BA-OBSERVABILITY-NNN`)
 
-**BA-OBSERVABILITY-001.** The service SHALL expose `GetBlockAssemblyState` returning at minimum: `BlockAssemblyState` (string); `SubtreeProcessorState` (string); `CurrentHeight` (uint32); `CurrentHash` (bytes); `QueueCount` (int64); `SubtreeCount` (uint32); `SubtreeSize` (uint32); `TxCount` (uint64); `RemoveMapCount` (uint32); list of current subtree hashes.
+**BA-OBSERVABILITY-001.** The service SHALL expose `GetBlockAssemblyState` returning: `BlockAssemblyState` (string); `SubtreeCount` (uint32); `TxCount` (uint64); `QueueCount` (int64); `CurrentHeight` (uint32), the height of the current block; and the processed block of BA-OBSERVABILITY-004a. Every field is an atomic read; the call MUST NOT wait on the subtree processor's main loop.
 
 **BA-OBSERVABILITY-002.** `BlockAssemblyState` SHALL take values from a fixed enumeration: `"starting"`, `"running"`, `"resetting"`, `"reorging"`, `"moving_up"`, `"blockchain_subscription"`, `"idle"`.
 
@@ -254,7 +254,7 @@ For any transaction failing validation, the operation SHALL mark it conflicting 
 
 **BA-OBSERVABILITY-004.** `GetBlockAssemblyState` MUST be safe to call from any operational state, including `Idle`. It MUST NOT mutate state and MUST NOT block.
 
-**BA-OBSERVABILITY-004a.** The service SHALL expose `GetBlockAssemblyProcessedBlock`, returning the height and hash of the block it last finished moving to, or after a start the saved tip it resumed from, with a generation that changes whenever a reorg or reset takes blocks off its chain and starts at a random value each time it starts. Block, height and generation are published together as one value. It MUST answer without waiting on the subtree processor's main loop, so a caller is never held behind a block move. The block MUST rise only when a move, catch-up, reorg or reset succeeds: `reset()` publishes its target as the current block before `SubtreeProcessor.Reset` creates that range's coinbases (see BA-CONFIG-009). Before a reorg or reset takes blocks off the chain it MUST change the generation and, if the block is above their common ancestor, drop to that ancestor, because their coinbases are removed before the new chain's are created; a failed move leaves it there. Until `Start` has run the startup coinbase check it MUST return an error, not height zero. That check scans a bounded window below the tip and lets startup continue when it cannot repair a missing coinbase, so the published tip is no stronger than the check. A caller's earlier read is not revoked when a later reorg lowers the block; Block Validation compares the generation before and after a floater verdict (BV-BODY-014a in the Block Validation spec). Block Validation's and Legacy's readiness wait (`WaitForBlockAssemblyReady`) reads this call, not `GetBlockAssemblyState`, which waits up to 1s on the main loop for the subtree hashes. A client talking to a block assembly without the call falls back to `GetBlockAssemblyState` and reports the generation as unknown.
+**BA-OBSERVABILITY-004a.** `GetBlockAssemblyState` SHALL report `ProcessedBlock`: the height and hash of the block block assembly last finished moving to, or after a start the saved tip it resumed from, with a generation that changes whenever a reorg or reset takes blocks off its chain and starts at a random value each time it starts. Block, height and generation are published together as one value. The block MUST rise only when a move, catch-up, reorg or reset succeeds: `reset()` publishes its target as the current block before `SubtreeProcessor.Reset` creates that range's coinbases (see BA-CONFIG-009), so `CurrentHeight` can be ahead of it. Before a reorg or reset takes blocks off the chain it MUST change the generation and, if the block is above their common ancestor, drop to that ancestor, because their coinbases are removed before the new chain's are created; a failed move leaves it there. Until `Start` has run the startup coinbase check, `ProcessedBlock` MUST be unset, never height zero, and `ReportsProcessedBlock` is set so a caller can tell this apart from a block assembly that does not report it. That check scans a bounded window below the tip and lets startup continue when it cannot repair a missing coinbase, so the published tip is no stronger than the check. A caller's earlier read is not revoked when a later reorg lowers the block; Block Validation compares the generation before and after a floater verdict (BV-BODY-014a in the Block Validation spec). Block Validation's and Legacy's readiness wait (`WaitForBlockAssemblyReady`) reads `ProcessedBlock`. Against a block assembly that does not report it, the client uses `CurrentHeight` and reports the generation as unknown.
 
 **BA-OBSERVABILITY-005.** `HealthGRPC` SHALL return liveness status. It MUST be safe to call from any operational state.
 
@@ -450,21 +450,7 @@ The Block Assembly service exposes 18 gRPC operations. Each is governed by the r
 | **Idempotency** | Yes |
 | **Concurrency** | Safe; non-blocking (BA-OBSERVABILITY-004) |
 | **Persistence** | None |
-| **Requirement IDs** | BA-OBSERVABILITY-001 through BA-OBSERVABILITY-004 |
-
-### `GetBlockAssemblyProcessedBlock`
-
-| Field | Value |
-|---|---|
-| **Operation** | `GetBlockAssemblyProcessedBlock` |
-| **Valid states** | All states including `Idle` |
-| **Request validation** | None |
-| **Success effect** | Returns the height and hash of the block block assembly has finished moving to |
-| **Error responses** | Service unavailable until `Start` has run the startup coinbase check |
-| **Idempotency** | Yes |
-| **Concurrency** | Safe; reads one atomic value, never waits on the subtree processor's main loop |
-| **Persistence** | None |
-| **Requirement IDs** | BA-OBSERVABILITY-004a |
+| **Requirement IDs** | BA-OBSERVABILITY-001 through BA-OBSERVABILITY-004a |
 
 ### `GenerateBlocks`
 
@@ -568,7 +554,6 @@ stateDiagram-v2
 |---|---|---|---|---|---|---|---|
 | `HealthGRPC` | accept | accept | accept | accept | accept | accept | accept |
 | `GetBlockAssemblyState` | accept | accept | accept | accept | accept | accept | accept |
-| `GetBlockAssemblyProcessedBlock` | accept | accept | accept | accept (block before the reset, or the common ancestor) | accept | accept | accept |
 | `AddTx` / `AddTxBatch` / `AddTxBatchColumnar` | reject (not ready) | reject (not ready) | accept (enqueue) | accept (enqueue); with the in-memory limit set, non-block batches are refused as held while the reset reloads | accept (enqueue) | accept (enqueue) | reject (idle) |
 | `RemoveTx` | reject (not ready) | reject (not ready) | accept | accept | accept | accept | reject (idle) |
 | `GetMiningCandidate` | reject (not ready) | reject (not ready) | accept | accept (stale data) | accept (stale data) | accept (stale data) | reject (idle) |

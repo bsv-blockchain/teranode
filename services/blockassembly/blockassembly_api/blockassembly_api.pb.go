@@ -824,18 +824,19 @@ func (x *OKResponse) GetOk() bool {
 
 // Message containing the state of the block assembly service.
 type StateMessage struct {
-	state                 protoimpl.MessageState `protogen:"open.v1"`
-	BlockAssemblyState    string                 `protobuf:"bytes,1,opt,name=blockAssemblyState,proto3" json:"blockAssemblyState,omitempty"`       // the state of the block assembly service
-	SubtreeProcessorState string                 `protobuf:"bytes,2,opt,name=subtreeProcessorState,proto3" json:"subtreeProcessorState,omitempty"` // the state of the block assembly subtree processor
-	SubtreeCount          uint32                 `protobuf:"varint,3,opt,name=subtreeCount,proto3" json:"subtreeCount,omitempty"`                  // the number of subtrees
-	SubtreeSize           uint32                 `protobuf:"varint,4,opt,name=subtreeSize,proto3" json:"subtreeSize,omitempty"`                    // the size of each subtree
-	TxCount               uint64                 `protobuf:"varint,5,opt,name=txCount,proto3" json:"txCount,omitempty"`                            // the number of transactions
-	QueueCount            int64                  `protobuf:"varint,6,opt,name=queueCount,proto3" json:"queueCount,omitempty"`                      // the size of the queue
-	CurrentHeight         uint32                 `protobuf:"varint,7,opt,name=currentHeight,proto3" json:"currentHeight,omitempty"`                // the height of the chaintip
-	CurrentHash           string                 `protobuf:"bytes,8,opt,name=currentHash,proto3" json:"currentHash,omitempty"`                     // the hash of the chaintip
-	RemoveMapCount        uint32                 `protobuf:"varint,9,opt,name=removeMapCount,proto3" json:"removeMapCount,omitempty"`              // the number of transactions in the remove map
-	Subtrees              []string               `protobuf:"bytes,10,rep,name=subtrees,proto3" json:"subtrees,omitempty"`                          // the hashes of the current subtrees
-	QueueHeadAgeMillis    int64                  `protobuf:"varint,11,opt,name=queueHeadAgeMillis,proto3" json:"queueHeadAgeMillis,omitempty"`     // how long the oldest queued batch has been waiting, in milliseconds (0 when empty)
+	state              protoimpl.MessageState `protogen:"open.v1"`
+	BlockAssemblyState string                 `protobuf:"bytes,1,opt,name=blockAssemblyState,proto3" json:"blockAssemblyState,omitempty"` // the state of the block assembly service
+	SubtreeCount       uint32                 `protobuf:"varint,3,opt,name=subtreeCount,proto3" json:"subtreeCount,omitempty"`            // the number of subtrees
+	TxCount            uint64                 `protobuf:"varint,5,opt,name=txCount,proto3" json:"txCount,omitempty"`                      // the number of transactions
+	QueueCount         int64                  `protobuf:"varint,6,opt,name=queueCount,proto3" json:"queueCount,omitempty"`                // the size of the queue
+	CurrentHeight      uint32                 `protobuf:"varint,7,opt,name=currentHeight,proto3" json:"currentHeight,omitempty"`          // the height of the current block, set when a move starts
+	// processedBlock is the block block assembly last finished moving to (after a
+	// start, the saved tip it resumed from, once the startup coinbase check has
+	// run), with a generation. Unset until Start has published it.
+	ProcessedBlock *ProcessedBlockMessage `protobuf:"bytes,12,opt,name=processedBlock,proto3" json:"processedBlock,omitempty"`
+	// reportsProcessedBlock is true from a block assembly that sets processedBlock,
+	// so an unset processedBlock means "not started yet" rather than "older server".
+	ReportsProcessedBlock bool `protobuf:"varint,13,opt,name=reportsProcessedBlock,proto3" json:"reportsProcessedBlock,omitempty"`
 	unknownFields         protoimpl.UnknownFields
 	sizeCache             protoimpl.SizeCache
 }
@@ -877,23 +878,9 @@ func (x *StateMessage) GetBlockAssemblyState() string {
 	return ""
 }
 
-func (x *StateMessage) GetSubtreeProcessorState() string {
-	if x != nil {
-		return x.SubtreeProcessorState
-	}
-	return ""
-}
-
 func (x *StateMessage) GetSubtreeCount() uint32 {
 	if x != nil {
 		return x.SubtreeCount
-	}
-	return 0
-}
-
-func (x *StateMessage) GetSubtreeSize() uint32 {
-	if x != nil {
-		return x.SubtreeSize
 	}
 	return 0
 }
@@ -919,32 +906,18 @@ func (x *StateMessage) GetCurrentHeight() uint32 {
 	return 0
 }
 
-func (x *StateMessage) GetCurrentHash() string {
+func (x *StateMessage) GetProcessedBlock() *ProcessedBlockMessage {
 	if x != nil {
-		return x.CurrentHash
-	}
-	return ""
-}
-
-func (x *StateMessage) GetRemoveMapCount() uint32 {
-	if x != nil {
-		return x.RemoveMapCount
-	}
-	return 0
-}
-
-func (x *StateMessage) GetSubtrees() []string {
-	if x != nil {
-		return x.Subtrees
+		return x.ProcessedBlock
 	}
 	return nil
 }
 
-func (x *StateMessage) GetQueueHeadAgeMillis() int64 {
+func (x *StateMessage) GetReportsProcessedBlock() bool {
 	if x != nil {
-		return x.QueueHeadAgeMillis
+		return x.ReportsProcessedBlock
 	}
-	return 0
+	return false
 }
 
 // Slim, atomic-only view of the block-assembly ingest queue, intended for
@@ -1547,22 +1520,19 @@ const file_services_blockassembly_blockassembly_api_blockassembly_api_proto_rawD
 	"\b_version\"\x1c\n" +
 	"\n" +
 	"OKResponse\x12\x0e\n" +
-	"\x02ok\x18\x01 \x01(\bR\x02ok\"\xb0\x03\n" +
+	"\x02ok\x18\x01 \x01(\bR\x02ok\"\xcd\x03\n" +
 	"\fStateMessage\x12.\n" +
-	"\x12blockAssemblyState\x18\x01 \x01(\tR\x12blockAssemblyState\x124\n" +
-	"\x15subtreeProcessorState\x18\x02 \x01(\tR\x15subtreeProcessorState\x12\"\n" +
-	"\fsubtreeCount\x18\x03 \x01(\rR\fsubtreeCount\x12 \n" +
-	"\vsubtreeSize\x18\x04 \x01(\rR\vsubtreeSize\x12\x18\n" +
+	"\x12blockAssemblyState\x18\x01 \x01(\tR\x12blockAssemblyState\x12\"\n" +
+	"\fsubtreeCount\x18\x03 \x01(\rR\fsubtreeCount\x12\x18\n" +
 	"\atxCount\x18\x05 \x01(\x04R\atxCount\x12\x1e\n" +
 	"\n" +
 	"queueCount\x18\x06 \x01(\x03R\n" +
 	"queueCount\x12$\n" +
-	"\rcurrentHeight\x18\a \x01(\rR\rcurrentHeight\x12 \n" +
-	"\vcurrentHash\x18\b \x01(\tR\vcurrentHash\x12&\n" +
-	"\x0eremoveMapCount\x18\t \x01(\rR\x0eremoveMapCount\x12\x1a\n" +
-	"\bsubtrees\x18\n" +
-	" \x03(\tR\bsubtrees\x12.\n" +
-	"\x12queueHeadAgeMillis\x18\v \x01(\x03R\x12queueHeadAgeMillis\"\xfb\x01\n" +
+	"\rcurrentHeight\x18\a \x01(\rR\rcurrentHeight\x12P\n" +
+	"\x0eprocessedBlock\x18\f \x01(\v2(.blockassembly_api.ProcessedBlockMessageR\x0eprocessedBlock\x124\n" +
+	"\x15reportsProcessedBlock\x18\r \x01(\bR\x15reportsProcessedBlockJ\x04\b\x02\x10\x03J\x04\b\x04\x10\x05J\x04\b\b\x10\tJ\x04\b\t\x10\n" +
+	"J\x04\b\n" +
+	"\x10\vJ\x04\b\v\x10\fR\x15subtreeProcessorStateR\vsubtreeSizeR\vcurrentHashR\x0eremoveMapCountR\bsubtreesR\x12queueHeadAgeMillis\"\xfb\x01\n" +
 	"\x11QueueStatsMessage\x12\x1e\n" +
 	"\n" +
 	"queueCount\x18\x01 \x01(\x03R\n" +
@@ -1604,7 +1574,7 @@ const file_services_blockassembly_blockassembly_api_blockassembly_api_proto_rawD
 	"\vcoinbase_tx\x18\x02 \x01(\fR\n" +
 	"coinbaseTx\x12%\n" +
 	"\x0esubtree_hashes\x18\x03 \x03(\fR\rsubtreeHashes\x12+\n" +
-	"\x11transaction_count\x18\x04 \x01(\x04R\x10transactionCount2\xae\x10\n" +
+	"\x11transaction_count\x18\x04 \x01(\x04R\x10transactionCount2\xbf\x0f\n" +
 	"\x10BlockAssemblyAPI\x12R\n" +
 	"\n" +
 	"HealthGRPC\x12\x1f.blockassembly_api.EmptyMessage\x1a!.blockassembly_api.HealthResponse\"\x00\x12L\n" +
@@ -1621,8 +1591,7 @@ const file_services_blockassembly_blockassembly_api_blockassembly_api_proto_rawD
 	" ResetBlockAssemblyValidateInputs\x12\x1f.blockassembly_api.EmptyMessage\x1a\x1f.blockassembly_api.EmptyMessage\"\x00\x12f\n" +
 	" CheckBlockAssemblyValidateInputs\x12\x1f.blockassembly_api.EmptyMessage\x1a\x1f.blockassembly_api.EmptyMessage\"\x00\x12[\n" +
 	"\x15GetBlockAssemblyState\x12\x1f.blockassembly_api.EmptyMessage\x1a\x1f.blockassembly_api.StateMessage\"\x00\x12e\n" +
-	"\x1aGetBlockAssemblyQueueStats\x12\x1f.blockassembly_api.EmptyMessage\x1a$.blockassembly_api.QueueStatsMessage\"\x00\x12m\n" +
-	"\x1eGetBlockAssemblyProcessedBlock\x12\x1f.blockassembly_api.EmptyMessage\x1a(.blockassembly_api.ProcessedBlockMessage\"\x00\x12]\n" +
+	"\x1aGetBlockAssemblyQueueStats\x12\x1f.blockassembly_api.EmptyMessage\x1a$.blockassembly_api.QueueStatsMessage\"\x00\x12]\n" +
 	"\x0eGenerateBlocks\x12(.blockassembly_api.GenerateBlocksRequest\x1a\x1f.blockassembly_api.EmptyMessage\"\x00\x12V\n" +
 	"\x12CheckBlockAssembly\x12\x1f.blockassembly_api.EmptyMessage\x1a\x1d.blockassembly_api.OKResponse\"\x00\x12~\n" +
 	"\x1eGetBlockAssemblyBlockCandidate\x12\x1f.blockassembly_api.EmptyMessage\x1a9.blockassembly_api.GetBlockAssemblyBlockCandidateResponse\"\x00\x12h\n" +
@@ -1672,21 +1641,21 @@ var file_services_blockassembly_blockassembly_api_blockassembly_api_proto_goType
 var file_services_blockassembly_blockassembly_api_blockassembly_api_proto_depIdxs = []int32{
 	22, // 0: blockassembly_api.HealthResponse.timestamp:type_name -> google.protobuf.Timestamp
 	3,  // 1: blockassembly_api.AddTxBatchRequest.txRequests:type_name -> blockassembly_api.AddTxRequest
-	0,  // 2: blockassembly_api.BlockAssemblyAPI.HealthGRPC:input_type -> blockassembly_api.EmptyMessage
-	3,  // 3: blockassembly_api.BlockAssemblyAPI.AddTx:input_type -> blockassembly_api.AddTxRequest
-	7,  // 4: blockassembly_api.BlockAssemblyAPI.RemoveTx:input_type -> blockassembly_api.RemoveTxRequest
-	4,  // 5: blockassembly_api.BlockAssemblyAPI.AddTxBatch:input_type -> blockassembly_api.AddTxBatchRequest
-	5,  // 6: blockassembly_api.BlockAssemblyAPI.AddTxBatchColumnar:input_type -> blockassembly_api.AddTxBatchColumnarRequest
-	6,  // 7: blockassembly_api.BlockAssemblyAPI.GetMiningCandidate:input_type -> blockassembly_api.GetMiningCandidateRequest
-	0,  // 8: blockassembly_api.BlockAssemblyAPI.GetCurrentDifficulty:input_type -> blockassembly_api.EmptyMessage
-	10, // 9: blockassembly_api.BlockAssemblyAPI.SubmitMiningSolution:input_type -> blockassembly_api.SubmitMiningSolutionRequest
-	0,  // 10: blockassembly_api.BlockAssemblyAPI.ResetBlockAssembly:input_type -> blockassembly_api.EmptyMessage
-	0,  // 11: blockassembly_api.BlockAssemblyAPI.ResetBlockAssemblyFully:input_type -> blockassembly_api.EmptyMessage
-	0,  // 12: blockassembly_api.BlockAssemblyAPI.ResetBlockAssemblyValidateInputs:input_type -> blockassembly_api.EmptyMessage
-	0,  // 13: blockassembly_api.BlockAssemblyAPI.CheckBlockAssemblyValidateInputs:input_type -> blockassembly_api.EmptyMessage
-	0,  // 14: blockassembly_api.BlockAssemblyAPI.GetBlockAssemblyState:input_type -> blockassembly_api.EmptyMessage
-	0,  // 15: blockassembly_api.BlockAssemblyAPI.GetBlockAssemblyQueueStats:input_type -> blockassembly_api.EmptyMessage
-	0,  // 16: blockassembly_api.BlockAssemblyAPI.GetBlockAssemblyProcessedBlock:input_type -> blockassembly_api.EmptyMessage
+	14, // 2: blockassembly_api.StateMessage.processedBlock:type_name -> blockassembly_api.ProcessedBlockMessage
+	0,  // 3: blockassembly_api.BlockAssemblyAPI.HealthGRPC:input_type -> blockassembly_api.EmptyMessage
+	3,  // 4: blockassembly_api.BlockAssemblyAPI.AddTx:input_type -> blockassembly_api.AddTxRequest
+	7,  // 5: blockassembly_api.BlockAssemblyAPI.RemoveTx:input_type -> blockassembly_api.RemoveTxRequest
+	4,  // 6: blockassembly_api.BlockAssemblyAPI.AddTxBatch:input_type -> blockassembly_api.AddTxBatchRequest
+	5,  // 7: blockassembly_api.BlockAssemblyAPI.AddTxBatchColumnar:input_type -> blockassembly_api.AddTxBatchColumnarRequest
+	6,  // 8: blockassembly_api.BlockAssemblyAPI.GetMiningCandidate:input_type -> blockassembly_api.GetMiningCandidateRequest
+	0,  // 9: blockassembly_api.BlockAssemblyAPI.GetCurrentDifficulty:input_type -> blockassembly_api.EmptyMessage
+	10, // 10: blockassembly_api.BlockAssemblyAPI.SubmitMiningSolution:input_type -> blockassembly_api.SubmitMiningSolutionRequest
+	0,  // 11: blockassembly_api.BlockAssemblyAPI.ResetBlockAssembly:input_type -> blockassembly_api.EmptyMessage
+	0,  // 12: blockassembly_api.BlockAssemblyAPI.ResetBlockAssemblyFully:input_type -> blockassembly_api.EmptyMessage
+	0,  // 13: blockassembly_api.BlockAssemblyAPI.ResetBlockAssemblyValidateInputs:input_type -> blockassembly_api.EmptyMessage
+	0,  // 14: blockassembly_api.BlockAssemblyAPI.CheckBlockAssemblyValidateInputs:input_type -> blockassembly_api.EmptyMessage
+	0,  // 15: blockassembly_api.BlockAssemblyAPI.GetBlockAssemblyState:input_type -> blockassembly_api.EmptyMessage
+	0,  // 16: blockassembly_api.BlockAssemblyAPI.GetBlockAssemblyQueueStats:input_type -> blockassembly_api.EmptyMessage
 	16, // 17: blockassembly_api.BlockAssemblyAPI.GenerateBlocks:input_type -> blockassembly_api.GenerateBlocksRequest
 	0,  // 18: blockassembly_api.BlockAssemblyAPI.CheckBlockAssembly:input_type -> blockassembly_api.EmptyMessage
 	0,  // 19: blockassembly_api.BlockAssemblyAPI.GetBlockAssemblyBlockCandidate:input_type -> blockassembly_api.EmptyMessage
@@ -1707,18 +1676,17 @@ var file_services_blockassembly_blockassembly_api_blockassembly_api_proto_depIdx
 	0,  // 34: blockassembly_api.BlockAssemblyAPI.CheckBlockAssemblyValidateInputs:output_type -> blockassembly_api.EmptyMessage
 	12, // 35: blockassembly_api.BlockAssemblyAPI.GetBlockAssemblyState:output_type -> blockassembly_api.StateMessage
 	13, // 36: blockassembly_api.BlockAssemblyAPI.GetBlockAssemblyQueueStats:output_type -> blockassembly_api.QueueStatsMessage
-	14, // 37: blockassembly_api.BlockAssemblyAPI.GetBlockAssemblyProcessedBlock:output_type -> blockassembly_api.ProcessedBlockMessage
-	0,  // 38: blockassembly_api.BlockAssemblyAPI.GenerateBlocks:output_type -> blockassembly_api.EmptyMessage
-	11, // 39: blockassembly_api.BlockAssemblyAPI.CheckBlockAssembly:output_type -> blockassembly_api.OKResponse
-	17, // 40: blockassembly_api.BlockAssemblyAPI.GetBlockAssemblyBlockCandidate:output_type -> blockassembly_api.GetBlockAssemblyBlockCandidateResponse
-	18, // 41: blockassembly_api.BlockAssemblyAPI.GetBlockAssemblyTxs:output_type -> blockassembly_api.GetBlockAssemblyTxsResponse
-	21, // 42: blockassembly_api.BlockAssemblyAPI.GetCandidateBlock:output_type -> blockassembly_api.GetCandidateBlockResponse
-	0,  // 43: blockassembly_api.BlockAssemblyAPI.PrepareBlock:output_type -> blockassembly_api.EmptyMessage
-	23, // [23:44] is the sub-list for method output_type
-	2,  // [2:23] is the sub-list for method input_type
-	2,  // [2:2] is the sub-list for extension type_name
-	2,  // [2:2] is the sub-list for extension extendee
-	0,  // [0:2] is the sub-list for field type_name
+	0,  // 37: blockassembly_api.BlockAssemblyAPI.GenerateBlocks:output_type -> blockassembly_api.EmptyMessage
+	11, // 38: blockassembly_api.BlockAssemblyAPI.CheckBlockAssembly:output_type -> blockassembly_api.OKResponse
+	17, // 39: blockassembly_api.BlockAssemblyAPI.GetBlockAssemblyBlockCandidate:output_type -> blockassembly_api.GetBlockAssemblyBlockCandidateResponse
+	18, // 40: blockassembly_api.BlockAssemblyAPI.GetBlockAssemblyTxs:output_type -> blockassembly_api.GetBlockAssemblyTxsResponse
+	21, // 41: blockassembly_api.BlockAssemblyAPI.GetCandidateBlock:output_type -> blockassembly_api.GetCandidateBlockResponse
+	0,  // 42: blockassembly_api.BlockAssemblyAPI.PrepareBlock:output_type -> blockassembly_api.EmptyMessage
+	23, // [23:43] is the sub-list for method output_type
+	3,  // [3:23] is the sub-list for method input_type
+	3,  // [3:3] is the sub-list for extension type_name
+	3,  // [3:3] is the sub-list for extension extendee
+	0,  // [0:3] is the sub-list for field type_name
 }
 
 func init() { file_services_blockassembly_blockassembly_api_blockassembly_api_proto_init() }

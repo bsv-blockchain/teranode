@@ -3746,7 +3746,7 @@ func (u *BlockValidation) markBlockAssembly(ctx context.Context) blockAssemblyMa
 		return blockAssemblyMark{}
 	}
 
-	processed, err := u.blockAssemblyClient.GetBlockAssemblyProcessedBlock(ctx)
+	processed, err := blockassembly.ReadProcessedBlock(ctx, u.blockAssemblyClient)
 	if err != nil {
 		u.logger.Warnf("[ValidateBlock] could not read block assembly's processed block before validating: %v", err)
 
@@ -3761,8 +3761,8 @@ func (u *BlockValidation) markBlockAssembly(ctx context.Context) blockAssemblyMa
 // reorg deletes them, and the block can spend only coinbases at or below its height minus the
 // coinbase maturity. So the verdict stands when block assembly's generation did not change
 // between the two reads and its block was at or above that height, on the block's chain there.
-// Without a block assembly client, or with one too old to report a generation, the verdict
-// stands as it did before.
+// Without a block assembly client, or with one that reports no processed block (and so no
+// generation), the verdict stands as it did before.
 func (u *BlockValidation) missingParentIsTheBlocks(ctx context.Context, block *model.Block, before blockAssemblyMark) bool {
 	if u.blockAssemblyClient == nil {
 		return true
@@ -3776,7 +3776,7 @@ func (u *BlockValidation) missingParentIsTheBlocks(ctx context.Context, block *m
 		return true
 	}
 
-	now, err := u.blockAssemblyClient.GetBlockAssemblyProcessedBlock(ctx)
+	now, err := blockassembly.ReadProcessedBlock(ctx, u.blockAssemblyClient)
 	if err != nil {
 		u.logger.Warnf("[ValidateBlock][%s] floater verdict withheld, could not read block assembly's processed block: %v", block.Hash().String(), err)
 

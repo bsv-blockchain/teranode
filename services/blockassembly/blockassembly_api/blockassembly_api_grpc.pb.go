@@ -41,7 +41,6 @@ const (
 	BlockAssemblyAPI_CheckBlockAssemblyValidateInputs_FullMethodName = "/blockassembly_api.BlockAssemblyAPI/CheckBlockAssemblyValidateInputs"
 	BlockAssemblyAPI_GetBlockAssemblyState_FullMethodName            = "/blockassembly_api.BlockAssemblyAPI/GetBlockAssemblyState"
 	BlockAssemblyAPI_GetBlockAssemblyQueueStats_FullMethodName       = "/blockassembly_api.BlockAssemblyAPI/GetBlockAssemblyQueueStats"
-	BlockAssemblyAPI_GetBlockAssemblyProcessedBlock_FullMethodName   = "/blockassembly_api.BlockAssemblyAPI/GetBlockAssemblyProcessedBlock"
 	BlockAssemblyAPI_GenerateBlocks_FullMethodName                   = "/blockassembly_api.BlockAssemblyAPI/GenerateBlocks"
 	BlockAssemblyAPI_CheckBlockAssembly_FullMethodName               = "/blockassembly_api.BlockAssemblyAPI/CheckBlockAssembly"
 	BlockAssemblyAPI_GetBlockAssemblyBlockCandidate_FullMethodName   = "/blockassembly_api.BlockAssemblyAPI/GetBlockAssemblyBlockCandidate"
@@ -103,25 +102,15 @@ type BlockAssemblyAPIClient interface {
 	// CheckBlockAssemblyValidateInputs checks unmined tx inputs for validity without modifying state.
 	// Returns an error if any unmined transactions have inputs spent by different transactions.
 	CheckBlockAssemblyValidateInputs(ctx context.Context, in *EmptyMessage, opts ...grpc.CallOption) (*EmptyMessage, error)
-	// GetBlockAssemblyState retrieves the current state of block assembly.
-	// Provides detailed information about the assembly process status.
+	// GetBlockAssemblyState retrieves the current state of block assembly. Every
+	// field is an atomic read, so it never waits on the subtree-processor main loop
+	// and a caller is not held behind a block move.
 	GetBlockAssemblyState(ctx context.Context, in *EmptyMessage, opts ...grpc.CallOption) (*StateMessage, error)
 	// GetBlockAssemblyQueueStats retrieves a slim view of the ingest queue for
 	// high-frequency control reads (e.g. a backpressure controller). It returns
 	// only the queue depth and the head-batch age, both backed by atomic loads,
-	// so it never blocks on the subtree-processor main loop the way
-	// GetBlockAssemblyState can (that call may wait up to 1s on GetSubtreeHashes).
+	// so it never blocks on the subtree-processor main loop.
 	GetBlockAssemblyQueueStats(ctx context.Context, in *EmptyMessage, opts ...grpc.CallOption) (*QueueStatsMessage, error)
-	// GetBlockAssemblyProcessedBlock returns the block block assembly last finished
-	// moving to (after a start, the saved tip it resumed from, once the startup
-	// coinbase check has run), with a generation. It reads one atomic value and
-	// never waits on the subtree-processor main loop, so a caller that needs only
-	// the height (block validation's readiness wait) is not held behind a block
-	// move. During a forward move or reset it reports the block from before. A
-	// reorg or reset that takes blocks off the chain changes the generation and,
-	// if the reported block was above their common ancestor, lowers it to that
-	// ancestor, before it removes their coinbases.
-	GetBlockAssemblyProcessedBlock(ctx context.Context, in *EmptyMessage, opts ...grpc.CallOption) (*ProcessedBlockMessage, error)
 	// GenerateBlocks creates new blocks (typically for testing purposes).
 	// Allows specification of block count and recipient address.
 	GenerateBlocks(ctx context.Context, in *GenerateBlocksRequest, opts ...grpc.CallOption) (*EmptyMessage, error)
@@ -296,16 +285,6 @@ func (c *blockAssemblyAPIClient) GetBlockAssemblyQueueStats(ctx context.Context,
 	return out, nil
 }
 
-func (c *blockAssemblyAPIClient) GetBlockAssemblyProcessedBlock(ctx context.Context, in *EmptyMessage, opts ...grpc.CallOption) (*ProcessedBlockMessage, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(ProcessedBlockMessage)
-	err := c.cc.Invoke(ctx, BlockAssemblyAPI_GetBlockAssemblyProcessedBlock_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
 func (c *blockAssemblyAPIClient) GenerateBlocks(ctx context.Context, in *GenerateBlocksRequest, opts ...grpc.CallOption) (*EmptyMessage, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(EmptyMessage)
@@ -419,25 +398,15 @@ type BlockAssemblyAPIServer interface {
 	// CheckBlockAssemblyValidateInputs checks unmined tx inputs for validity without modifying state.
 	// Returns an error if any unmined transactions have inputs spent by different transactions.
 	CheckBlockAssemblyValidateInputs(context.Context, *EmptyMessage) (*EmptyMessage, error)
-	// GetBlockAssemblyState retrieves the current state of block assembly.
-	// Provides detailed information about the assembly process status.
+	// GetBlockAssemblyState retrieves the current state of block assembly. Every
+	// field is an atomic read, so it never waits on the subtree-processor main loop
+	// and a caller is not held behind a block move.
 	GetBlockAssemblyState(context.Context, *EmptyMessage) (*StateMessage, error)
 	// GetBlockAssemblyQueueStats retrieves a slim view of the ingest queue for
 	// high-frequency control reads (e.g. a backpressure controller). It returns
 	// only the queue depth and the head-batch age, both backed by atomic loads,
-	// so it never blocks on the subtree-processor main loop the way
-	// GetBlockAssemblyState can (that call may wait up to 1s on GetSubtreeHashes).
+	// so it never blocks on the subtree-processor main loop.
 	GetBlockAssemblyQueueStats(context.Context, *EmptyMessage) (*QueueStatsMessage, error)
-	// GetBlockAssemblyProcessedBlock returns the block block assembly last finished
-	// moving to (after a start, the saved tip it resumed from, once the startup
-	// coinbase check has run), with a generation. It reads one atomic value and
-	// never waits on the subtree-processor main loop, so a caller that needs only
-	// the height (block validation's readiness wait) is not held behind a block
-	// move. During a forward move or reset it reports the block from before. A
-	// reorg or reset that takes blocks off the chain changes the generation and,
-	// if the reported block was above their common ancestor, lowers it to that
-	// ancestor, before it removes their coinbases.
-	GetBlockAssemblyProcessedBlock(context.Context, *EmptyMessage) (*ProcessedBlockMessage, error)
 	// GenerateBlocks creates new blocks (typically for testing purposes).
 	// Allows specification of block count and recipient address.
 	GenerateBlocks(context.Context, *GenerateBlocksRequest) (*EmptyMessage, error)
@@ -513,9 +482,6 @@ func (UnimplementedBlockAssemblyAPIServer) GetBlockAssemblyState(context.Context
 }
 func (UnimplementedBlockAssemblyAPIServer) GetBlockAssemblyQueueStats(context.Context, *EmptyMessage) (*QueueStatsMessage, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetBlockAssemblyQueueStats not implemented")
-}
-func (UnimplementedBlockAssemblyAPIServer) GetBlockAssemblyProcessedBlock(context.Context, *EmptyMessage) (*ProcessedBlockMessage, error) {
-	return nil, status.Error(codes.Unimplemented, "method GetBlockAssemblyProcessedBlock not implemented")
 }
 func (UnimplementedBlockAssemblyAPIServer) GenerateBlocks(context.Context, *GenerateBlocksRequest) (*EmptyMessage, error) {
 	return nil, status.Error(codes.Unimplemented, "method GenerateBlocks not implemented")
@@ -808,24 +774,6 @@ func _BlockAssemblyAPI_GetBlockAssemblyQueueStats_Handler(srv interface{}, ctx c
 	return interceptor(ctx, in, info, handler)
 }
 
-func _BlockAssemblyAPI_GetBlockAssemblyProcessedBlock_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(EmptyMessage)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(BlockAssemblyAPIServer).GetBlockAssemblyProcessedBlock(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: BlockAssemblyAPI_GetBlockAssemblyProcessedBlock_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(BlockAssemblyAPIServer).GetBlockAssemblyProcessedBlock(ctx, req.(*EmptyMessage))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
 func _BlockAssemblyAPI_GenerateBlocks_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(GenerateBlocksRequest)
 	if err := dec(in); err != nil {
@@ -996,10 +944,6 @@ var BlockAssemblyAPI_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetBlockAssemblyQueueStats",
 			Handler:    _BlockAssemblyAPI_GetBlockAssemblyQueueStats_Handler,
-		},
-		{
-			MethodName: "GetBlockAssemblyProcessedBlock",
-			Handler:    _BlockAssemblyAPI_GetBlockAssemblyProcessedBlock_Handler,
 		},
 		{
 			MethodName: "GenerateBlocks",

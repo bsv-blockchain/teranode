@@ -1260,80 +1260,57 @@ func TestClient_GetBlockAssemblyQueueStats_RoundTrip(t *testing.T) {
 	})
 }
 
-// TestClient_GetBlockAssemblyProcessedBlock pins the conversion to native types and the fallback
-// for a block assembly built before the call: Unimplemented reads the height from
-// GetBlockAssemblyState, so block validation can be upgraded first without failing every block.
-func TestClient_GetBlockAssemblyProcessedBlock(t *testing.T) {
+// TestReadProcessedBlock pins the conversion of GetBlockAssemblyState's processed block, and that
+// an older block assembly, which reports none, is read by its current height without a generation.
+func TestReadProcessedBlock(t *testing.T) {
 	ctx := context.Background()
 	hash := chainhash.HashH([]byte("processed block"))
 
 	for _, tc := range []struct {
 		name    string
-		setup   func(m *mockBlockAssemblyAPIClient)
+		reply   *blockassembly_api.StateMessage
+		err     error
 		want    ProcessedBlock
 		wantErr bool
 	}{
 		{
 			name: "height, hash and generation survive the conversion",
-			setup: func(m *mockBlockAssemblyAPIClient) {
-				m.On("GetBlockAssemblyProcessedBlock", mock.Anything, mock.Anything, mock.Anything).
-					Return(&blockassembly_api.ProcessedBlockMessage{Height: 844418, Hash: hash.CloneBytes(), Generation: 7}, nil)
-			},
+			reply: &blockassembly_api.StateMessage{CurrentHeight: 844419, ReportsProcessedBlock: true,
+				ProcessedBlock: &blockassembly_api.ProcessedBlockMessage{Height: 844418, Hash: hash.CloneBytes(), Generation: 7}},
 			want: ProcessedBlock{Hash: hash, Height: 844418, Generation: 7, GenerationKnown: true},
 		},
 		{
-			name: "an older block assembly answers through GetBlockAssemblyState",
-			setup: func(m *mockBlockAssemblyAPIClient) {
-				m.On("GetBlockAssemblyProcessedBlock", mock.Anything, mock.Anything, mock.Anything).
-					Return(nil, status.Error(codes.Unimplemented, "unknown method"))
-				m.On("GetBlockAssemblyState", mock.Anything, mock.Anything, mock.Anything).
-					Return(&blockassembly_api.StateMessage{CurrentHeight: 844417, CurrentHash: hash.String()}, nil)
-			},
-			want: ProcessedBlock{Hash: hash, Height: 844417},
+			name:  "an older block assembly is read by its current height",
+			reply: &blockassembly_api.StateMessage{CurrentHeight: 844417},
+			want:  ProcessedBlock{Height: 844417},
 		},
 		{
-			name: "an older block assembly's state error is returned",
-			setup: func(m *mockBlockAssemblyAPIClient) {
-				m.On("GetBlockAssemblyProcessedBlock", mock.Anything, mock.Anything, mock.Anything).
-					Return(nil, status.Error(codes.Unimplemented, "unknown method"))
-				m.On("GetBlockAssemblyState", mock.Anything, mock.Anything, mock.Anything).
-					Return(nil, status.Error(codes.Unavailable, "block assembly unavailable"))
-			},
+			name:    "a block assembly that has not finished starting is an error",
+			reply:   &blockassembly_api.StateMessage{CurrentHeight: 844417, ReportsProcessedBlock: true},
 			wantErr: true,
 		},
 		{
-			name: "an older block assembly's malformed hash is an error",
-			setup: func(m *mockBlockAssemblyAPIClient) {
-				m.On("GetBlockAssemblyProcessedBlock", mock.Anything, mock.Anything, mock.Anything).
-					Return(nil, status.Error(codes.Unimplemented, "unknown method"))
-				m.On("GetBlockAssemblyState", mock.Anything, mock.Anything, mock.Anything).
-					Return(&blockassembly_api.StateMessage{CurrentHeight: 1, CurrentHash: "not a hash"}, nil)
-			},
-			wantErr: true,
-		},
-		{
-			name: "any other error is returned, without the fallback",
-			setup: func(m *mockBlockAssemblyAPIClient) {
-				m.On("GetBlockAssemblyProcessedBlock", mock.Anything, mock.Anything, mock.Anything).
-					Return(nil, status.Error(codes.Unavailable, "block assembly unavailable"))
-			},
+			name:    "a state error is returned",
+			err:     status.Error(codes.Unavailable, "block assembly unavailable"),
 			wantErr: true,
 		},
 		{
 			name: "a malformed hash is an error",
-			setup: func(m *mockBlockAssemblyAPIClient) {
-				m.On("GetBlockAssemblyProcessedBlock", mock.Anything, mock.Anything, mock.Anything).
-					Return(&blockassembly_api.ProcessedBlockMessage{Height: 1, Hash: []byte{1, 2, 3}}, nil)
-			},
+			reply: &blockassembly_api.StateMessage{ReportsProcessedBlock: true,
+				ProcessedBlock: &blockassembly_api.ProcessedBlockMessage{Height: 1, Hash: []byte{1, 2, 3}}},
 			wantErr: true,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mockClient := &mockBlockAssemblyAPIClient{}
-			tc.setup(mockClient)
+			if tc.err != nil {
+				mockClient.On("GetBlockAssemblyState", mock.Anything, mock.Anything, mock.Anything).Return(nil, tc.err).Once()
+			} else {
+				mockClient.On("GetBlockAssemblyState", mock.Anything, mock.Anything, mock.Anything).Return(tc.reply, nil).Once()
+			}
 			t.Cleanup(func() { mockClient.AssertExpectations(t) })
 
-			got, err := createTestClient(mockClient, 0).GetBlockAssemblyProcessedBlock(ctx)
+			got, err := ReadProcessedBlock(ctx, createTestClient(mockClient, 0))
 			if tc.wantErr {
 				require.Error(t, err)
 				require.Equal(t, ProcessedBlock{}, got)

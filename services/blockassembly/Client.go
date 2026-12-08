@@ -893,55 +893,40 @@ func (s *Client) GetBlockAssemblyQueueStats(ctx context.Context) (QueueStats, er
 	}, nil
 }
 
-// GetBlockAssemblyProcessedBlock retrieves the block block assembly has finished moving
-// to. A block assembly with this call answers without waiting on its subtree-processor
-// main loop.
-//
-// A block assembly built before this call answers Unimplemented. The block then comes
-// from GetBlockAssemblyState: its current block, which during a reset can already be the
-// target, as before this call existed. That read can wait on the loop, so a block
-// validation upgraded ahead of block assembly keeps working at the old pace instead of
-// failing every readiness wait.
-//
-// Parameters:
-//   - ctx: Context for cancellation
-//
-// Returns:
-//   - ProcessedBlock: Hash, height and generation of the processed block
-//   - error: Any error encountered during retrieval
-func (s *Client) GetBlockAssemblyProcessedBlock(ctx context.Context) (ProcessedBlock, error) {
-	resp, err := s.client.GetBlockAssemblyProcessedBlock(ctx, &blockassembly_api.EmptyMessage{})
-	if status.Code(err) == codes.Unimplemented {
-		return s.processedBlockFromState(ctx)
-	}
-
-	if err != nil {
-		return ProcessedBlock{}, errors.UnwrapGRPC(err)
-	}
-
-	hash, err := chainhash.NewHash(resp.Hash)
-	if err != nil {
-		return ProcessedBlock{}, errors.NewProcessingError("[GetBlockAssemblyProcessedBlock] invalid block hash in response", err)
-	}
-
-	return ProcessedBlock{Hash: *hash, Height: resp.Height, Generation: resp.Generation, GenerationKnown: true}, nil
-}
-
-// processedBlockFromState reads block assembly's current block from GetBlockAssemblyState,
-// for a block assembly that does not have GetBlockAssemblyProcessedBlock. During a reset
-// that can already be the target. It has no generation, so GenerationKnown is false.
-func (s *Client) processedBlockFromState(ctx context.Context) (ProcessedBlock, error) {
-	state, err := s.GetBlockAssemblyState(ctx)
+// ReadProcessedBlock reads block assembly's processed block through GetBlockAssemblyState,
+// which answers without waiting on the subtree-processor main loop.
+func ReadProcessedBlock(ctx context.Context, client ClientI) (ProcessedBlock, error) {
+	state, err := client.GetBlockAssemblyState(ctx)
 	if err != nil {
 		return ProcessedBlock{}, err
 	}
 
-	hash, err := chainhash.NewHashFromStr(state.CurrentHash)
-	if err != nil {
-		return ProcessedBlock{}, errors.NewProcessingError("[GetBlockAssemblyProcessedBlock] invalid block hash in block assembly state", err)
+	return processedBlockFromState(state)
+}
+
+// processedBlockFromState returns the processed block a GetBlockAssemblyState reply
+// carries. A block assembly that reports one but has not finished starting returns a
+// service-unavailable error, which a readiness wait retries. A block assembly that does
+// not report one gives its current block, with GenerationKnown false.
+func processedBlockFromState(state *blockassembly_api.StateMessage) (ProcessedBlock, error) {
+	if state == nil {
+		return ProcessedBlock{}, errors.NewProcessingError("[ReadProcessedBlock] no block assembly state")
 	}
 
-	return ProcessedBlock{Hash: *hash, Height: state.CurrentHeight}, nil
+	if state.ProcessedBlock == nil {
+		if state.ReportsProcessedBlock {
+			return ProcessedBlock{}, errors.NewServiceUnavailableError("[ReadProcessedBlock] block assembly has not finished starting")
+		}
+
+		return ProcessedBlock{Height: state.CurrentHeight}, nil
+	}
+
+	hash, err := chainhash.NewHash(state.ProcessedBlock.Hash)
+	if err != nil {
+		return ProcessedBlock{}, errors.NewProcessingError("[ReadProcessedBlock] invalid processed block hash", err)
+	}
+
+	return ProcessedBlock{Hash: *hash, Height: state.ProcessedBlock.Height, Generation: state.ProcessedBlock.Generation, GenerationKnown: true}, nil
 }
 
 // BlockAssemblyAPIClient returns the underlying gRPC client for block assembly API.

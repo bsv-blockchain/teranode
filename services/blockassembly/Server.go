@@ -3595,26 +3595,25 @@ func (ba *BlockAssembly) CheckBlockAssemblyValidateInputs(ctx context.Context, _
 	return &blockassembly_api.EmptyMessage{}, nil
 }
 
-// GetBlockAssemblyState retrieves the current operational state of the block assembly service.
+// GetBlockAssemblyState retrieves the current state of the block assembly service: its
+// running state, subtree and transaction counts, queue depth, the current block's height
+// and the processed block.
 //
-// This method provides comprehensive diagnostic information about the current state
-// of the block assembly service and its components. It returns details including:
-//   - The current operational state of both the block assembler and subtree processor
-//   - Reset wait counters and timers
-//   - Transaction and subtree counts
-//   - Current blockchain tip information (height and hash)
-//   - Transaction queue metrics
+// Every field is an atomic read, so the call never waits on the subtree-processor main
+// loop, and block validation's readiness wait is not held behind a block move.
 //
-// This information is valuable for monitoring, debugging, and ensuring the service
-// is operating correctly. It can be used both by automated monitoring systems and
-// for manual troubleshooting.
+// CurrentHeight is the current block, which a move sets when it starts: a reset reports
+// its target before the target range's coinbases exist. ProcessedBlock is the block whose
+// move finished, with a generation that changes whenever a reorg or reset takes blocks
+// off the chain (BlockAssembler.ProcessedBlock). It is unset until Start has published
+// it; ReportsProcessedBlock tells a caller that this block assembly sets it.
 //
 // Parameters:
 //   - ctx: Context for cancellation
 //   - _: Empty message request (unused)
 //
 // Returns:
-//   - *blockassembly_api.StateMessage: Detailed state information
+//   - *blockassembly_api.StateMessage: The state
 //   - error: Any error encountered while gathering state information
 func (ba *BlockAssembly) GetBlockAssemblyState(ctx context.Context, _ *blockassembly_api.EmptyMessage) (*blockassembly_api.StateMessage, error) {
 	_, _, deferFn := tracing.Tracer("blockassembly").Start(ctx, "GetBlockAssemblyState",
@@ -3628,59 +3627,33 @@ func (ba *BlockAssembly) GetBlockAssemblyState(ctx context.Context, _ *blockasse
 		return nil, errors.NewProcessingError("[GetBlockAssemblyState] error converting subtree count", err)
 	}
 
-	// Block at most 1s waiting for the SubtreeProcessor main loop to
-	// service the request. GetSubtreeHashes is ctx-aware and uses a
-	// buffered response channel internally so cancellation here cannot
-	// leak a goroutine. Previously this was a `go func` + time.After
-	// pattern that left the spawned goroutine parked on an unbuffered
-	// channel send forever every time the main loop was busy (~224
-	// observed parked on the scaling-2 pod during a moveForwardBlock
-	// stall).
-	subtreeHashesCtx, subtreeHashesCancel := context.WithTimeout(ctx, 1*time.Second)
-	subtreeHashes := ba.blockAssembler.subtreeProcessor.GetSubtreeHashes(subtreeHashesCtx)
-	subtreeHashesCancel()
-	if subtreeHashes == nil {
-		subtreeHashes = []chainhash.Hash{}
-	}
+	_, currentHeight := ba.blockAssembler.CurrentBlock()
 
-	subtreeHashesStrings := make([]string, 0, len(subtreeHashes))
-	for _, hash := range subtreeHashes {
-		subtreeHashesStrings = append(subtreeHashesStrings, hash.String())
-	}
-
-	removeMapLen32, err := safeconversion.IntToUint32(ba.blockAssembler.subtreeProcessor.GetRemoveMapLength())
-	if err != nil {
-		return nil, errors.NewProcessingError("[GetBlockAssemblyState] error converting remove map length", err)
-	}
-
-	currentHeader, currentHeight := ba.blockAssembler.CurrentBlock()
-
-	subtreeSize, err := safeconversion.IntToUint32(ba.blockAssembler.subtreeProcessor.GetCurrentSubtreeSize())
-	if err != nil {
-		return nil, errors.NewProcessingError("[GetBlockAssemblyState] error converting current subtree size", err)
-	}
-
-	return &blockassembly_api.StateMessage{
+	state := &blockassembly_api.StateMessage{
 		BlockAssemblyState:    StateStrings[ba.blockAssembler.GetCurrentRunningState()],
-		SubtreeProcessorState: subtreeprocessor.StateStrings[ba.blockAssembler.subtreeProcessor.GetCurrentRunningState()],
 		SubtreeCount:          subtreeCountUint32,
-		SubtreeSize:           subtreeSize,
 		TxCount:               ba.blockAssembler.TxCount(),
 		QueueCount:            ba.blockAssembler.QueueLength(),
 		CurrentHeight:         currentHeight,
-		CurrentHash:           currentHeader.Hash().String(),
-		RemoveMapCount:        removeMapLen32,
-		Subtrees:              subtreeHashesStrings,
-		QueueHeadAgeMillis:    ba.blockAssembler.QueueHeadAge().Milliseconds(),
-	}, nil
+		ReportsProcessedBlock: true,
+	}
+
+	if processed, ok := ba.blockAssembler.ProcessedBlock(); ok {
+		state.ProcessedBlock = &blockassembly_api.ProcessedBlockMessage{
+			Height:     processed.Height,
+			Hash:       processed.Hash.CloneBytes(),
+			Generation: processed.Generation,
+		}
+	}
+
+	return state, nil
 }
 
 // GetBlockAssemblyQueueStats returns a slim, atomic-only view of the ingest
 // queue (depth + head-batch age) for high-frequency control reads such as the
-// validator's Kafka backpressure controller. Unlike GetBlockAssemblyState it
-// deliberately does not call GetSubtreeHashes, so it never blocks on the
-// subtree-processor main loop and always returns immediately even while that
-// loop is stalled.
+// validator's Kafka backpressure controller. Like GetBlockAssemblyState it reads
+// only atomic values, so it never blocks on the subtree-processor main loop and
+// always returns immediately even while that loop is stalled.
 //
 // The reported double-spend window makes the signal self-describing: the head
 // age structurally includes this process's drain floor, and the reader that
@@ -3703,37 +3676,6 @@ func (ba *BlockAssembly) GetBlockAssemblyQueueStats(_ context.Context, _ *blocka
 		QueueMaxItems:           ba.blockAssembler.QueueMaxItems(),
 		HeldCount:               ba.blockAssembler.HeldCount(),
 		MaxHeld:                 ba.blockAssembler.MaxTransactionsInMemory(),
-	}, nil
-}
-
-// GetBlockAssemblyProcessedBlock returns the block block assembly last finished moving
-// to, with its generation. It reads one atomic value, so unlike
-// GetBlockAssemblyState it never waits on the subtree-processor main loop. Block
-// validation's readiness wait calls it before every block and needs only the height;
-// through GetBlockAssemblyState it queued behind block assembly's move to the previous
-// block.
-//
-// The height comes from BlockAssembler.ProcessedBlock, not CurrentBlock: a reset
-// reports its target as CurrentBlock before the target range's coinbases exist, and
-// a reorg removes coinbases before CurrentBlock moves.
-//
-// Parameters:
-//   - ctx: Context for cancellation
-//   - _: Empty message request (unused)
-//
-// Returns:
-//   - *blockassembly_api.ProcessedBlockMessage: Height and hash of the processed block
-//   - error: A service-unavailable error until block assembly's Start has published the block
-func (ba *BlockAssembly) GetBlockAssemblyProcessedBlock(_ context.Context, _ *blockassembly_api.EmptyMessage) (*blockassembly_api.ProcessedBlockMessage, error) {
-	processed, ok := ba.blockAssembler.ProcessedBlock()
-	if !ok {
-		return nil, errors.WrapGRPC(errors.NewServiceUnavailableError("[GetBlockAssemblyProcessedBlock] block assembly has not finished starting"))
-	}
-
-	return &blockassembly_api.ProcessedBlockMessage{
-		Height:     processed.Height,
-		Hash:       processed.Hash.CloneBytes(),
-		Generation: processed.Generation,
 	}, nil
 }
 

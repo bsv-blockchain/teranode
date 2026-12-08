@@ -3798,6 +3798,10 @@ func TestProcessedBlock_StaysAtWhatTheCoinbasesCoverUntilAMoveSucceeds(t *testin
 				<-release
 			})
 			stp.On("GetCurrentBlockHeader").Return(target).Maybe()
+			// GetBlockAssemblyState's atomic reads; a read through the held loop would block.
+			stp.On("SubtreeCount").Return(0)
+			stp.On("TxCount").Return(uint64(0))
+			stp.On("QueueLength").Return(int64(0))
 			// The loop is busy, so a read that queued on it would wait for the release.
 			stp.On("GetSubtreeHashes", mock.Anything).Run(func(mock.Arguments) { <-release }).Return([]chainhash.Hash{}).Maybe()
 			injectMockStp(t, items, stp)
@@ -3843,31 +3847,32 @@ func TestProcessedBlock_StaysAtWhatTheCoinbasesCoverUntilAMoveSucceeds(t *testin
 	}
 }
 
-// requireProcessedHeight calls GetBlockAssemblyProcessedBlock and fails if it does not answer
-// within a second, which is what a read queued behind the subtree processor loop would do.
+// requireProcessedHeight calls GetBlockAssemblyState and fails if it does not answer within
+// half a second, which a read queued behind the held subtree processor loop would not do.
 func requireProcessedHeight(t *testing.T, server *BlockAssembly, height uint32, header *model.BlockHeader, generation uint64) {
 	t.Helper()
 
 	type answer struct {
-		resp *blockassembly_api.ProcessedBlockMessage
+		resp *blockassembly_api.StateMessage
 		err  error
 	}
 
 	answerCh := make(chan answer, 1)
 
 	go func() {
-		resp, err := server.GetBlockAssemblyProcessedBlock(t.Context(), &blockassembly_api.EmptyMessage{})
+		resp, err := server.GetBlockAssemblyState(t.Context(), &blockassembly_api.EmptyMessage{})
 		answerCh <- answer{resp: resp, err: err}
 	}()
 
 	select {
 	case got := <-answerCh:
 		require.NoError(t, got.err)
-		require.Equal(t, height, got.resp.Height)
-		require.Equal(t, header.Hash().CloneBytes(), got.resp.Hash)
-		require.Equal(t, generation, got.resp.Generation, "generation")
-	case <-time.After(time.Second):
-		t.Fatal("GetBlockAssemblyProcessedBlock waited on the subtree processor loop")
+		require.NotNil(t, got.resp.ProcessedBlock)
+		require.Equal(t, height, got.resp.ProcessedBlock.Height)
+		require.Equal(t, header.Hash().CloneBytes(), got.resp.ProcessedBlock.Hash)
+		require.Equal(t, generation, got.resp.ProcessedBlock.Generation, "generation")
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("GetBlockAssemblyState waited on the subtree processor loop")
 	}
 }
 

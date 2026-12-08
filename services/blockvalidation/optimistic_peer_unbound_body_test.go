@@ -15,6 +15,7 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockassembly"
+	"github.com/bsv-blockchain/teranode/services/blockassembly/blockassembly_api"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/subtreevalidation"
 	"github.com/bsv-blockchain/teranode/settings"
@@ -320,7 +321,7 @@ func TestValidateBlock_OptimisticPeerBlocks_NonFinalCoinbaseWithSubtreesNotAdded
 		prepared <- *args.Get(1).(*model.Block).Hash()
 	}).Return(nil).Once()
 	// Read before the subtree pass for the floater verdict; not what this test pins.
-	ba.On("GetBlockAssemblyProcessedBlock", mock.Anything).Return(blockassembly.ProcessedBlock{}, nil).Maybe()
+	ba.On("GetBlockAssemblyState", mock.Anything).Return(&blockassembly_api.StateMessage{}, nil).Maybe()
 
 	bv, client, strikes, tSettings := newOptimisticPeerBlockHarness(ctx, t, blockassembly.ClientI(ba))
 
@@ -383,7 +384,7 @@ func TestValidateBlock_OptimisticPeerBlocks_SwappedCoinbaseWithSubtreesNotAddedE
 		prepared <- *args.Get(1).(*model.Block).Hash()
 	}).Return(nil).Once()
 	// Read before the subtree pass for the floater verdict; not what this test pins.
-	ba.On("GetBlockAssemblyProcessedBlock", mock.Anything).Return(blockassembly.ProcessedBlock{}, nil).Maybe()
+	ba.On("GetBlockAssemblyState", mock.Anything).Return(&blockassembly_api.StateMessage{}, nil).Maybe()
 
 	bv, client, strikes, tSettings := newOptimisticPeerBlockHarness(ctx, t, blockassembly.ClientI(ba))
 

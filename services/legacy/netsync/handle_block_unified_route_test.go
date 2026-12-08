@@ -13,6 +13,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockassembly"
+	"github.com/bsv-blockchain/teranode/services/blockassembly/blockassembly_api"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/stores/utxo/nullstore"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -55,7 +56,7 @@ func TestHandleConvertedBlock_ABlockAssemblyGateFailureIsALocalFault(t *testing.
 				// Block assembly reports a height far behind the block under test, so the
 				// gate never opens.
 				blockAssembly := blockassembly.NewMock()
-				blockAssembly.On("GetBlockAssemblyProcessedBlock", mock.Anything).Return(blockassembly.ProcessedBlock{Height: 0}, nil)
+				blockAssembly.On("GetBlockAssemblyState", mock.Anything).Return(&blockassembly_api.StateMessage{CurrentHeight: 0}, nil)
 
 				sm := &SyncManager{
 					settings:         tSettings,
@@ -110,7 +111,7 @@ func TestHandleConvertedBlock_ABlockAssemblyGateFailureIsALocalFault(t *testing.
 				require.Equal(t, parkDispositionRetryLater.name, parkCommitFailure(err).name, "a block assembly that is behind says nothing about the block: %v", err)
 				require.Equal(t, parkDispositionRetryLater, parkCommitFailure(err))
 				require.Contains(t, err.Error(), "block assembly not ready")
-				blockAssembly.AssertCalled(t, "GetBlockAssemblyProcessedBlock", mock.Anything)
+				blockAssembly.AssertCalled(t, "GetBlockAssemblyState", mock.Anything)
 			})
 		})
 	}

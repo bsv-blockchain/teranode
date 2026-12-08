@@ -10,6 +10,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockassembly"
+	"github.com/bsv-blockchain/teranode/services/blockassembly/blockassembly_api"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/subtreevalidation"
 	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
@@ -29,7 +30,7 @@ func newPrepareHarness(ctx context.Context, t *testing.T, ba blockassembly.Clien
 	// Validation reads block assembly before the subtree pass, for the floater verdict; not
 	// what these tests pin.
 	if mockBlockAssembly, ok := ba.(*blockassembly.Mock); ok {
-		mockBlockAssembly.On("GetBlockAssemblyProcessedBlock", mock.Anything).Return(blockassembly.ProcessedBlock{}, nil).Maybe()
+		mockBlockAssembly.On("GetBlockAssemblyState", mock.Anything).Return(&blockassembly_api.StateMessage{}, nil).Maybe()
 	}
 
 	tSettings := test.CreateBaseTestSettings(t)

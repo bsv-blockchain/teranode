@@ -15,6 +15,7 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockassembly"
+	"github.com/bsv-blockchain/teranode/services/blockassembly/blockassembly_api"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/subtreevalidation"
 	"github.com/bsv-blockchain/teranode/stores/blob"
@@ -462,7 +463,7 @@ func TestMissingParentIsTheBlocks_CoinbaseWindow(t *testing.T) {
 			processed := blockassembly.ProcessedBlock{Hash: tc.hash, Height: tc.height, Generation: 9, GenerationKnown: true}
 
 			blockAssembly := blockassembly.NewMock()
-			blockAssembly.On("GetBlockAssemblyProcessedBlock", mock.Anything).Return(processed, nil).Once()
+			blockAssembly.On("GetBlockAssemblyState", mock.Anything).Return(stateWithProcessedBlock(processed), nil).Once()
 			t.Cleanup(func() { blockAssembly.AssertExpectations(t) })
 
 			var client blockchain.ClientI = localClient
@@ -480,7 +481,7 @@ func TestMissingParentIsTheBlocks_CoinbaseWindow(t *testing.T) {
 		processed := blockassembly.ProcessedBlock{Hash: *chain[2].Hash(), Height: 3, Generation: 9, GenerationKnown: true}
 
 		blockAssembly := blockassembly.NewMock()
-		blockAssembly.On("GetBlockAssemblyProcessedBlock", mock.Anything).Return(processed, nil).Once()
+		blockAssembly.On("GetBlockAssemblyState", mock.Anything).Return(stateWithProcessedBlock(processed), nil).Once()
 		t.Cleanup(func() { blockAssembly.AssertExpectations(t) })
 
 		blockValidation := &BlockValidation{logger: ulogger.TestLogger{}, settings: tSettings, blockchainClient: localClient, blockAssemblyClient: blockAssembly}
@@ -490,10 +491,24 @@ func TestMissingParentIsTheBlocks_CoinbaseWindow(t *testing.T) {
 	})
 }
 
+// stateWithProcessedBlock is the GetBlockAssemblyState reply that carries processed. With
+// GenerationKnown false it is a reply from a block assembly that reports no processed block.
+func stateWithProcessedBlock(processed blockassembly.ProcessedBlock) *blockassembly_api.StateMessage {
+	if !processed.GenerationKnown {
+		return &blockassembly_api.StateMessage{CurrentHeight: processed.Height}
+	}
+
+	return &blockassembly_api.StateMessage{
+		CurrentHeight:         processed.Height,
+		ReportsProcessedBlock: true,
+		ProcessedBlock:        &blockassembly_api.ProcessedBlockMessage{Height: processed.Height, Hash: processed.Hash.CloneBytes(), Generation: processed.Generation},
+	}
+}
+
 // blockAssemblyHash stands for block assembly's block when it is not genesis.
 var blockAssemblyHash = chainhash.Hash{0xba}
 
-// blockAssemblyRead is one answer of block assembly's GetBlockAssemblyProcessedBlock: genesis at
+// blockAssemblyRead is one answer of block assembly's GetBlockAssemblyState: genesis at
 // height 0, blockAssemblyHash above it.
 type blockAssemblyRead struct {
 	height     uint32
@@ -511,7 +526,7 @@ func floaterBlockAssembly(t *testing.T, genesis chainhash.Hash, reads []blockAss
 
 	for _, read := range reads {
 		if read.err != nil {
-			blockAssembly.On("GetBlockAssemblyProcessedBlock", mock.Anything).Return(blockassembly.ProcessedBlock{}, read.err).Once()
+			blockAssembly.On("GetBlockAssemblyState", mock.Anything).Return(nil, read.err).Once()
 			continue
 		}
 
@@ -520,7 +535,7 @@ func floaterBlockAssembly(t *testing.T, genesis chainhash.Hash, reads []blockAss
 			hash = blockAssemblyHash
 		}
 
-		blockAssembly.On("GetBlockAssemblyProcessedBlock", mock.Anything).Return(blockassembly.ProcessedBlock{Hash: hash, Height: read.height, Generation: read.generation, GenerationKnown: !read.unknown}, nil).Once()
+		blockAssembly.On("GetBlockAssemblyState", mock.Anything).Return(stateWithProcessedBlock(blockassembly.ProcessedBlock{Hash: hash, Height: read.height, Generation: read.generation, GenerationKnown: !read.unknown}), nil).Once()
 	}
 
 	t.Cleanup(func() { blockAssembly.AssertExpectations(t) })
