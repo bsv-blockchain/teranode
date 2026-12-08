@@ -249,13 +249,13 @@ reorg-scale:
 # merges; it holds the GAP-BV-047 proofs. Until then `go test` reports no tests to run there.
 .PHONY: test-bvgaps
 test-bvgaps:
-	SETTINGS_CONTEXT=test go test -race -count=1 -tags "bvgaps testtxmetacache" -run '^TestKnownDefect_' ./model/... ./services/blockvalidation/... ./services/subtreevalidation/...
+	SETTINGS_CONTEXT=test go test -race -count=1 -tags "bvgaps testtxmetacache" -run '^TestKnownDefect_' ./model/... ./services/blockvalidation/... ./services/subtreevalidation/... ./settings/...
 
 # compile and vet the gap-proof tests without running them, so a rename in the code they exercise
 # breaks the build here (and in CI) instead of silently when a gap is fixed.
 .PHONY: vet-bvgaps
 vet-bvgaps:
-	go vet -tags "bvgaps testtxmetacache" ./model/... ./services/blockvalidation/... ./services/subtreevalidation/...
+	go vet -tags "bvgaps testtxmetacache" ./model/... ./services/blockvalidation/... ./services/subtreevalidation/... ./settings/...
 
 # run bitcoin-sv's consensus vectors (script, transaction and signature hash tests) in
 # test/consensus. `make test` skips everything under test/; the PR test job runs this after it.
