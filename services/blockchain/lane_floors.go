@@ -20,9 +20,9 @@ import (
 // are listed without their listed bitmaps, and a reader reads only the floor it picks, one bitmap
 // of at most lane.MaxFloorListedBytes in one message. Rows ending above a floor can come from many
 // blocks, so they, and the floor anchors, are read as parts on a stream within laneMapRowsPartBytes
-// each. Floors are written in calls of at most
-// laneMapRowsPartBytes each: every lane's floor stands alone, so the floors of one anchor need not
-// go in one call.
+// each. Floors are written in calls whose encoded floors come to at most laneMapRowsPartBytes,
+// plus the anchor hash each call carries: every lane's floor stands alone, so the floors of one
+// anchor need not go in one call.
 
 // laneFloorsToProto encodes floors for an InsertLaneFloors request. The bytes are shared.
 func laneFloorsToProto(floors []lane.Floor) []*blockchain_api.LaneFloor {
