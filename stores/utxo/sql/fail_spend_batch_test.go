@@ -26,21 +26,24 @@ func TestFailSpendBatchKeepsAnsweredItems(t *testing.T) {
 		}
 	}
 
-	pruned, spent, pending := newItem(0x01), newItem(0x02), newItem(0x03)
-	batch := []*batchSpend{pruned, spent, pending}
+	pruned, spent, pending, conflict := newItem(0x01), newItem(0x02), newItem(0x03), newItem(0x04)
+	batch := []*batchSpend{pruned, spent, pending, conflict}
 
 	validationErrors := map[int]error{
 		0: errors.NewUtxoSpendingTxPrunedError("[Spend] invalid spend: spending transaction was pruned"),
 		1: errors.NewUtxoSpentError(*spent.spend.TxID, 0, chainhash.Hash{}, spent.spend.SpendingData),
+		3: errors.NewUtxoSpentError(*conflict.spend.TxID, 0, chainhash.Hash{}, conflict.spend.SpendingData),
 	}
 
-	failSpendBatch(batch, validationErrors, "[Spend] failed: scanning bulk UPDATE results", errors.NewProcessingError("driver error"))
+	failSpendBatch(batch, validationErrors, map[int]struct{}{3: {}}, "[Spend] failed: scanning bulk UPDATE results", errors.NewProcessingError("driver error"))
 
-	pruned.spend.Err, spent.spend.Err, pending.spend.Err = <-pruned.errCh, <-spent.errCh, <-pending.errCh
+	pruned.spend.Err, spent.spend.Err, pending.spend.Err, conflict.spend.Err = <-pruned.errCh, <-spent.errCh, <-pending.errCh, <-conflict.errCh
 
 	require.ErrorIs(t, pruned.spend.Err, errors.ErrUtxoSpendingTxPruned, "a pruned replay keeps its refusal")
 	require.ErrorIs(t, spent.spend.Err, errors.ErrSpent, "a spent refusal keeps its refusal")
 	require.ErrorIs(t, pending.spend.Err, errors.ErrStorageError, "an item not yet answered gets the storage error")
+	require.ErrorIs(t, conflict.spend.Err, errors.ErrStorageError, "a conflict naming an uncommitted winner gets the storage error")
+	require.NotErrorIs(t, conflict.spend.Err, errors.ErrSpent, "a conflict naming an uncommitted winner must not stay a spent refusal")
 	require.True(t, utxo.AnyPrunedReplay([]*utxo.Spend{pruned.spend, spent.spend, pending.spend}),
 		"the rollback must still see the pruned replay and hold back historical spends")
 }

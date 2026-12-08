@@ -3116,6 +3116,19 @@ func (u *BlockValidation) spendBatchWithRetry(ctx context.Context, block *model.
 		opts = append(opts, utxo.WithLanePosition(lane.CheckpointSpender))
 	}
 
+	// A store that spends many transactions in one call gets all of them first, so it can send the
+	// spends of one parent record together. A transaction that fails there goes through the
+	// per-transaction path below, as on any other store; a repeat of a spend it made is matched.
+	if multi, ok := utxo.As[utxo.MultiSpender](u.utxoStore); ok && ctx.Err() == nil {
+		items = spendGroupedFirst(ctx, multi, block.Height, items, opts)
+
+		// The grouped call is detached, so a cancel during it is reported here rather than lost
+		// when every spend succeeded.
+		if err := ctx.Err(); err != nil {
+			return errors.NewContextCanceledError("[spendBatchWithRetry][%s] context cancelled during the grouped spend", block.Hash().String(), err)
+		}
+	}
+
 	checks := u.refusedSpendChecksBudget(ctx)
 	defer checks.stop()
 
@@ -3149,6 +3162,28 @@ func (u *BlockValidation) spendBatchWithRetry(ctx context.Context, block *model.
 
 		return nil
 	})
+}
+
+// spendGroupedFirst spends every item's transaction in one SpendMulti and returns the items whose
+// transaction it failed. The call is detached from ctx, as each per-transaction call is, and
+// SpendMulti bounds its own waits.
+func spendGroupedFirst(ctx context.Context, multi utxo.MultiSpender, height uint32, items []txApply, opts []utxo.CreateOption) []txApply {
+	txs := make([]*bt.Tx, len(items))
+	for i, item := range items {
+		txs[i] = item.tx
+	}
+
+	results := multi.SpendMulti(context.WithoutCancel(ctx), txs, height, nil, opts...)
+
+	failed := items[:0:0]
+
+	for i, result := range results {
+		if result.Err != nil {
+			failed = append(failed, items[i])
+		}
+	}
+
+	return failed
 }
 
 // applyList writes a batch's list through SpendAndCreateMulti. A store fault on the whole call

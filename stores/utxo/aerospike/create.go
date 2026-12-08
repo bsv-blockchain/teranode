@@ -133,7 +133,8 @@ type BatchStoreItem struct {
 	// Conflicting indicates if this transaction is conflicting with another transaction
 	conflicting bool
 
-	// proven is utxo.WithCheckpointProven: block validation's quick path created the transaction
+	// proven is utxo.WithCheckpointProven: block validation's quick path created the transaction,
+	// so an inline body may be skipped or a large transaction's external file trimmed
 	proven bool
 
 	// Locked indicates if this transaction is locked for spending
@@ -637,11 +638,17 @@ func (s *Store) sendStoreBatch(batch []*BatchStoreItem) {
 				timeStart := time.Now()
 
 				// store the tx data externally, it is not in our aerospike record
+				blob, fileType := s.externalTxBlob(bItem)
+				if fileType == fileformat.FileTypeOutputs {
+					binsToStore[0] = append(binsToStore[0], s.trimmedRecordBin(bItem.tx.Inputs))
+				}
+
 				if err = s.externalStore.Set(
 					ctx,
 					bItem.txHash[:],
-					fileformat.FileTypeTx,
-					bItem.tx.ExtendedBytes(),
+					fileType,
+					blob,
+					externalFileOverwrite(fileType)...,
 				); err != nil && !errors.Is(err, errors.ErrBlobAlreadyExists) {
 					bItem.complete(errors.NewStorageError("[sendStoreBatch] error batch writing transaction to external store [%s]", bItem.txHash.String(), err))
 					resultHandledElsewhere[idx] = true
@@ -710,7 +717,10 @@ func (s *Store) sendStoreBatch(batch []*BatchStoreItem) {
 				continue
 			}
 
-			bItem.complete(err)
+			// A StorageError, not the bare client error: a bare error carries no
+			// teranode code, so quick validation would not retry it and legacy sync
+			// would read it as a verdict on the block.
+			bItem.complete(errors.NewStorageError("[STORE_BATCH][batch:%d] aerospike batch write failed", batchID, err))
 		}
 
 		// MUST return here. The previous code fell through to the per-record loop
@@ -1143,12 +1153,18 @@ func (s *Store) getBinsToStore(tx *bt.Tx, blockHeight uint32, blockIDs, blockHei
 //  4. Clears creating flag for all records
 //  5. Releases lock
 func (s *Store) StoreTransactionExternally(ctx context.Context, bItem *BatchStoreItem, binsToStore [][]*aerospike.Bin) {
+	blob, fileType := s.externalTxBlob(bItem)
+	if fileType == fileformat.FileTypeOutputs {
+		binsToStore[0] = append(binsToStore[0], s.trimmedRecordBin(bItem.tx.Inputs))
+	}
+
 	s.storeExternallyWithLock(
 		ctx,
 		bItem,
 		binsToStore,
-		bItem.tx.ExtendedBytes(),
-		fileformat.FileTypeTx,
+		blob,
+		fileType,
+		externalFileOverwrite(fileType),
 		"StoreTransactionExternally",
 	)
 }
@@ -1194,6 +1210,7 @@ func (s *Store) StorePartialTransactionExternally(ctx context.Context, bItem *Ba
 		binsToStore,
 		wrapper.Bytes(),
 		fileformat.FileTypeOutputs,
+		nil,
 		"StorePartialTransactionExternally",
 	)
 }
@@ -1293,6 +1310,7 @@ func (s *Store) storeExternallyWithLock(
 	binsToStore [][]*aerospike.Bin,
 	blobData []byte,
 	fileType fileformat.FileType,
+	fileOptions []options.FileOption,
 	funcName string,
 ) {
 	// Acquire semaphore to limit concurrent external storage operations
@@ -1362,7 +1380,8 @@ func (s *Store) storeExternallyWithLock(
 	// NOTE: Pass WithDeleteAt(0) to prevent DAH file creation. The pruner service will manage
 	// deletion of external files directly when pruning Aerospike records.
 	timeStart := time.Now()
-	if err := s.externalStore.Set(ctx, bItem.txHash[:], fileType, blobData, options.WithDeleteAt(0)); err != nil && !errors.Is(err, errors.ErrBlobAlreadyExists) {
+	writeOptions := append([]options.FileOption{options.WithDeleteAt(0)}, fileOptions...)
+	if err := s.externalStore.Set(ctx, bItem.txHash[:], fileType, blobData, writeOptions...); err != nil && !errors.Is(err, errors.ErrBlobAlreadyExists) {
 		bItem.complete(errors.NewStorageError("[%s] error writing to external store [%s]", funcName, bItem.txHash.String(), err))
 		return
 	}
@@ -1395,7 +1414,7 @@ func (s *Store) storeExternallyWithLock(
 	batchPolicy := util.GetAerospikeBatchPolicy(s.settings)
 
 	if err := s.batchOperate(batchPolicy, batchRecords); err != nil {
-		failErr := errors.NewProcessingError("[%s] BatchOperate failed for tx %s", funcName, bItem.txHash, err)
+		failErr := errors.NewStorageError("[%s] BatchOperate failed for tx %s", funcName, bItem.txHash, err)
 		if isInDoubt(err) || recordMayExist(batchRecords[0].BatchRec()) {
 			bItem.complete(createMayHaveCommittedError(failErr))
 			return
@@ -1420,7 +1439,7 @@ func (s *Store) storeExternallyWithLock(
 		// Do NOT clean up partial records - leave them for the next attempt to complete
 		// The creating bin in each record prevents UTXO spending until all records exist
 		// The defer will release the lock, allowing another process to finish the creation
-		failErr := errors.NewProcessingError("failed to create all records for tx %s - partial records remain for next attempt to complete", bItem.txHash)
+		failErr := errors.NewStorageError("failed to create all records for tx %s - partial records remain for next attempt to complete", bItem.txHash)
 		if recordMayExist(batchRecords[0].BatchRec()) {
 			// The master record makes the transaction exist, creating, so its
 			// spends must stay for the next attempt to complete it.
@@ -1569,8 +1588,20 @@ func (s *Store) acquireLock(txHash *chainhash.Hash, numRecords int) (*aerospike.
 		if isKeyExists(err) {
 			return nil, "", errors.NewTxExistsError("transaction creation in progress or already exists: %s", txHash)
 		}
+		if isInDoubt(err) {
+			// The lock may have been written before the timeout. The token fence
+			// removes only this attempt's lock, so a retry can usually create the
+			// records. A write the server applies after this delete leaves the lock
+			// until its TTL, as a failed release does.
+			if releaseErr := s.releaseLock(lockKey, token); releaseErr != nil {
+				s.logger.Warnf("[acquireLock] Failed to release uncertain lock: %v", releaseErr)
+			}
+		}
 
-		return nil, "", errors.NewProcessingError("failed to acquire lock", err)
+		// Any other failure is this node's store not answering (a permit wait, a
+		// timeout, an overloaded server), never a judgement on the transaction. A
+		// StorageError is retried by quick validation and keeps a legacy block parked.
+		return nil, "", errors.NewStorageError("failed to acquire lock", err)
 	}
 
 	return lockKey, token, nil
@@ -1603,7 +1634,17 @@ func (s *Store) releaseLock(lockKey *aerospike.Key, token string) error {
 	policy := util.GetAerospikeWritePolicy(s.settings, 0)
 	policy.FilterExpression = aerospike.ExpEq(aerospike.ExpStringBin("lock_token"), aerospike.ExpStringVal(token))
 
-	existed, err := s.client.Delete(policy, lockKey)
+	var (
+		existed bool
+		err     aerospike.Error
+	)
+
+	if s.lockDeleteFn != nil {
+		existed, err = s.lockDeleteFn(policy, lockKey)
+	} else {
+		existed, err = s.client.Delete(policy, lockKey)
+	}
+
 	if err != nil {
 		if isFilteredOut(err) {
 			s.logger.Debugf("[releaseLock] Lock record for key %v is now held by a different token; not ours to delete", lockKey)

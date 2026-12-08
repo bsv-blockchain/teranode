@@ -2007,20 +2007,37 @@ func (s *Service) executeBatchExternalFileDeletions(ctx context.Context, files [
 		default:
 		}
 
-		// Delete the external file
-		err := s.external.Del(ctx, fileInfo.txHash.CloneBytes(), fileInfo.fileType)
-		if err != nil {
-			if errors.Is(err, errors.ErrNotFound) {
+		// A repeated create can leave both types under one record. Once the record is
+		// gone, neither blob has another cleanup path.
+		otherType := fileformat.FileTypeTx
+		if fileInfo.fileType == fileformat.FileTypeTx {
+			otherType = fileformat.FileTypeOutputs
+		}
+		// Only the expected type is counted: the other is normally absent, and the file store
+		// reports deleting an absent file as success. A record that really had both files (a
+		// repeated create after trimming was turned on) is counted as one; an exact count would need
+		// an existence check per record, another round trip on a remote store.
+		for _, fileType := range []fileformat.FileType{fileInfo.fileType, otherType} {
+			expected := fileType == fileInfo.fileType
+
+			err := s.external.Del(ctx, fileInfo.txHash.CloneBytes(), fileType)
+
+			switch {
+			case err == nil:
+				if expected {
+					successCount++
+				}
+			case errors.Is(err, errors.ErrNotFound):
 				// Idempotent: File already deleted by LocalDAH cleanup, concurrent pruning, or previous run
 				// This operation is safely re-runnable - treat as success
-				alreadyDeletedCount++
-				s.logger.Debugf("External file for tx %s (type %s) already deleted", fileInfo.txHash.String(), fileInfo.fileType)
-			} else {
-				s.logger.Errorf("Failed to delete external file for tx %s (type %s): %v", fileInfo.txHash.String(), fileInfo.fileType, err)
+				if expected {
+					alreadyDeletedCount++
+					s.logger.Debugf("External file for tx %s (type %s) already deleted", fileInfo.txHash.String(), fileType)
+				}
+			default:
+				s.logger.Errorf("Failed to delete external file for tx %s (type %s): %v", fileInfo.txHash.String(), fileType, err)
 				errorCount++
 			}
-		} else {
-			successCount++
 		}
 	}
 
