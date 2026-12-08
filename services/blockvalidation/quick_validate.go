@@ -17,6 +17,7 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/settings"
 	bloboptions "github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
@@ -2858,26 +2859,21 @@ type txApply struct {
 }
 
 // detachedStoreCallBoundDefault is detachedStoreCallBound when no settings are wired: the
-// settings defaults of utxostore_spendWaitTimeout (30s) and utxostore_spendRollbackTimeout
-// (120s).
-const detachedStoreCallBoundDefault = 150 * time.Second
+// defaults of utxostore_spendWaitTimeout and utxostore_spendRollbackTimeout added.
+const detachedStoreCallBoundDefault = settings.DefaultSpendWaitTimeout + settings.DefaultSpendRollbackTimeout
 
 // detachedStoreCallBound is how long one store call of applyTxsWithRetry may run once it no
 // longer follows its caller's cancellation. The call is a spend-only SpendAndCreate: a batched
 // spend and, when that spend fails part-way, the rollback of the spends that succeeded. So the
-// bound is the spend's own budget (SpendWaitTimeout) plus the rollback's (SpendRollbackTimeout),
-// whose documentation names it the longest a failed or cancelled spend can block its caller.
+// bound is the spend's own budget plus the rollback's, whose documentation names it the longest a
+// failed or cancelled spend can block its caller, each as the stores resolve it: a setting of zero
+// or less takes its default.
 func (u *BlockValidation) detachedStoreCallBound() time.Duration {
 	if u.settings == nil {
 		return detachedStoreCallBoundDefault
 	}
 
-	bound := u.settings.UtxoStore.SpendWaitTimeout + u.settings.UtxoStore.SpendRollbackTimeout
-	if bound <= 0 {
-		return detachedStoreCallBoundDefault
-	}
-
-	return bound
+	return u.settings.UtxoStore.EffectiveSpendWaitTimeout() + u.settings.UtxoStore.EffectiveSpendRollbackTimeout()
 }
 
 // spendRetryBackoffDefault is the pause between spend retry attempts. Matches the
@@ -3067,11 +3063,12 @@ func (u *BlockValidation) spendBatchWithRetry(ctx context.Context, block *model.
 		opts = append(opts, utxo.WithLanePosition(lane.CheckpointSpender))
 	}
 
-	// A store that spends many transactions in one call gets all of them first, so it can send the
-	// spends of one parent record together. A transaction that fails there goes through the
-	// per-transaction path below, as on any other store; a repeat of a spend it made is matched.
+	// A store that spends many transactions in one call gets them all first, in calls of about
+	// groupedSpendChunkSpends spends, so it can send the spends of one parent record together. A
+	// transaction that fails there goes through the per-transaction path below, as on any other
+	// store; a repeat of a spend it made is matched.
 	if multi, ok := utxo.As[utxo.MultiSpender](u.utxoStore); ok && ctx.Err() == nil {
-		items = spendGroupedFirst(ctx, multi, block.Height, items, opts)
+		items = spendGroupedFirst(ctx, u.detachedStoreCallBound(), multi, block.Height, items, opts)
 
 		// The grouped call is detached, so a cancel during it is reported here rather than lost
 		// when every spend succeeded.
@@ -3115,23 +3112,47 @@ func (u *BlockValidation) spendBatchWithRetry(ctx context.Context, block *model.
 	})
 }
 
-// spendGroupedFirst spends every item's transaction in one SpendMulti and returns the items whose
-// transaction it failed. The call is detached from ctx, as each per-transaction call is, and
-// SpendMulti bounds its own waits.
-func spendGroupedFirst(ctx context.Context, multi utxo.MultiSpender, height uint32, items []txApply, opts []utxo.CreateOption) []txApply {
-	txs := make([]*bt.Tx, len(items))
-	for i, item := range items {
-		txs[i] = item.tx
-	}
+// groupedSpendChunkSpends is the spend count at which spendGroupedFirst closes a call, the same as
+// an Aerospike SpendMulti part. Whole transactions may carry a call over it.
+var groupedSpendChunkSpends = 1 << 18
 
-	results := multi.SpendMulti(context.WithoutCancel(ctx), txs, height, nil, opts...)
-
+// spendGroupedFirst spends the items' transactions through SpendMulti, in calls of about
+// groupedSpendChunkSpends spends, and returns the items whose transaction it failed or never sent.
+// Each call runs under a context detached from ctx with a deadline of bound, as each per-transaction
+// call does; a spend batcher enqueue that blocks does not see that deadline. ctx is checked right
+// before each call, as before each per-transaction call, so a cancel after that check does not stop
+// that call.
+func spendGroupedFirst(ctx context.Context, bound time.Duration, multi utxo.MultiSpender, height uint32, items []txApply, opts []utxo.CreateOption) []txApply {
 	failed := items[:0:0]
 
-	for i, result := range results {
-		if result.Err != nil {
-			failed = append(failed, items[i])
+	for start := 0; start < len(items); {
+		end, count := start, 0
+		for end < len(items) && (end == start || count < groupedSpendChunkSpends) {
+			count += len(items[end].tx.Inputs)
+			end++
 		}
+
+		txs := make([]*bt.Tx, end-start)
+		for i, item := range items[start:end] {
+			txs[i] = item.tx
+		}
+
+		if ctx.Err() != nil {
+			return append(failed, items[start:]...)
+		}
+
+		callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bound)
+		results := multi.SpendMulti(callCtx, txs, height, nil, opts...)
+
+		cancel()
+
+		for i, result := range results {
+			if result.Err != nil {
+				failed = append(failed, items[start+i])
+			}
+		}
+
+		start = end
 	}
 
 	return failed

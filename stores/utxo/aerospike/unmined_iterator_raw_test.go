@@ -712,6 +712,27 @@ func rawExternalRecordBins(i int) []rawBin {
 	return append(bins, rawBin{fields.External.String(), particle_type.BOOL, encBool(true)})
 }
 
+// A record trimmed below the checkpoint is external with an inputs bin of 36-byte parent
+// references; its parents come from that bin, since its .outputs file has no inputs.
+func TestRawUnminedHandler_TrimmedExternalRecordReadsItsReferences(t *testing.T) {
+	parent := rawParentOf(3)
+	reference := binary.LittleEndian.AppendUint32(parent.CloneBytes(), 2)
+
+	it, h := newRawTestHandler(t)
+	require.NoError(t, feed(t, h, append(rawExternalRecordBins(3), rawBin{fields.Inputs.String(), particle_type.LIST, encInputs(reference)})))
+	require.NoError(t, h.flush())
+
+	txs := collectResults(it)
+	require.Len(t, txs, 1)
+	require.False(t, txs[0].Skip)
+	require.Equal(t, []chainhash.Hash{parent}, txs[0].TxInpoints.GetParentTxHashes())
+	require.Equal(t, uint32(2), txs[0].TxInpoints.GetTxInpoints()[0].Index)
+
+	_, h = newRawTestHandler(t)
+	bins := append(rawExternalRecordBins(3), rawBin{fields.Inputs.String(), particle_type.LIST, encInputs(reference[:35])})
+	require.ErrorContains(t, feed(t, h, bins), "failed to process transaction inpoints")
+}
+
 // An external record whose file is gone can never be read, so block assembly's
 // scan leaves it out, counts it and goes on: one such record must not stop
 // block assembly loading every other unmined transaction.
@@ -780,9 +801,11 @@ func TestRawUnminedHandler_MissingInputsSkipsOnlyWithMarker(t *testing.T) {
 	}{
 		{"with the marker", append(append([]rawBin{}, withoutInputs...), rawBin{binBodySkipped, particle_type.BOOL, encBool(true)}), true},
 		{"without the marker", withoutInputs, false},
+		{"external, with the marker", append(rawExternalRecordBins(1), rawBin{binBodySkipped, particle_type.BOOL, encBool(true)}), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			it, h := newRawTestHandler(t)
+			it.store.externalStore = memory.New()
 			it.skipMissingExternal = true
 
 			err := feed(t, h, tc.bins)
@@ -797,6 +820,11 @@ func TestRawUnminedHandler_MissingInputsSkipsOnlyWithMarker(t *testing.T) {
 			require.Zero(t, it.bodylessSkipped.Load())
 		})
 	}
+
+	// Outside block assembly's load an external record with the marker fails without reading a file.
+	_, h := newRawTestHandler(t)
+	err := feed(t, h, append(rawExternalRecordBins(1), rawBin{binBodySkipped, particle_type.BOOL, encBool(true)}))
+	require.ErrorContains(t, err, "the record holds no inputs")
 }
 
 // Any other external store failure may pass, so it still fails the scan

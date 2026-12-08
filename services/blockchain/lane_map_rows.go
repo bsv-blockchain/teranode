@@ -108,14 +108,20 @@ func insertStoredBlockLaneMapRows(ctx context.Context, store blockchain_store.St
 // splitLaneMapRows cuts rows, in order, into parts whose encoded rows come to at most maxBytes. A
 // row larger than maxBytes on its own takes a part of its own. No rows make no parts.
 func splitLaneMapRows(rows []*blockchain_api.LaneMapRow, maxBytes int) [][]*blockchain_api.LaneMapRow {
+	return splitParts(rows, maxBytes)
+}
+
+// splitParts cuts messages, in order, into parts whose encoding as a repeated field comes to at most
+// maxBytes. A message larger than maxBytes on its own takes a part of its own. None make no parts.
+func splitParts[T proto.Message](rows []T, maxBytes int) [][]T {
 	var (
-		parts [][]*blockchain_api.LaneMapRow
+		parts [][]T
 		start int
 		size  int
 	)
 
 	for i, r := range rows {
-		// A repeated message field: its tag, a length and the row.
+		// A repeated message field: its tag, a length and the message.
 		rowSize := protowire.SizeTag(1) + protowire.SizeBytes(proto.Size(r))
 
 		if i > start && size+rowSize > maxBytes {
