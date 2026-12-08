@@ -346,6 +346,26 @@ func TestTrimExternalAtCreate(t *testing.T) {
 			requireExternalFiles(t, store, tx.TxIDChainHash(), false, true)
 			requireTrimmedShape(t, store, tx, layout.height, layout.kept)
 		})
+
+		// A create without inputs, as the seeder writes, must not replace a complete file with its subset.
+		t.Run("keeps an .outputs file already there for a create without inputs, "+layout.name, func(t *testing.T) {
+			store := newTrimTestStore(t, true)
+			if layout.pageOf > 0 {
+				store.utxoBatchSize = layout.pageOf
+			}
+
+			tx := largeTx(t, layout.outputs)
+			tx.Inputs = nil
+			kept := utxopersister.UTXOWrapper{TxID: *tx.TxIDChainHash(), Height: layout.height}
+			require.NoError(t, store.externalStore.Set(context.Background(), tx.TxIDChainHash()[:], fileformat.FileTypeOutputs, kept.Bytes()))
+
+			_, err := store.Create(context.Background(), tx, layout.height)
+			require.NoError(t, err)
+
+			got, err := store.externalStore.Get(context.Background(), tx.TxIDChainHash()[:], fileformat.FileTypeOutputs)
+			require.NoError(t, err)
+			require.Equal(t, kept.Bytes(), got)
+		})
 	}
 
 	keeps := []struct {

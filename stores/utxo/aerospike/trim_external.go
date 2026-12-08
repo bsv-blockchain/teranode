@@ -77,8 +77,8 @@ func (s *Store) externalTxBlob(bItem *BatchStoreItem) ([]byte, fileformat.FileTy
 	return blob, fileformat.FileTypeOutputs
 }
 
-// externalFileOverwrite is the option a create adds to its external file write. A trimmed create
-// overwrites an .outputs file already there. A .tx file of the same txid holds the same bytes and
+// externalFileOverwrite is the option a create with inputs adds to its external file write. A trimmed
+// create overwrites an .outputs file already there; a create without inputs (the seeder's) does not. A .tx file of the same txid holds the same bytes and
 // is re-hashed when read, but an .outputs file left by a UTXO snapshot seed holds only the outputs
 // that were unspent at the snapshot, and readers do not re-hash .outputs.
 func externalFileOverwrite(fileType fileformat.FileType) []options.FileOption {
