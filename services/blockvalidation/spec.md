@@ -1173,6 +1173,7 @@ flowchart TD
 - `TestRestoreFSMState_ExhaustedPersistenceRetriesRemainCatching`: BV-STATE-003 (pins the current, non-conforming behaviour)
 - `TestStateMatrix` (`Server_test.go`, on the blockchain service's FSM through `testhelpers.WithFSM`): BV-STATE-001 for every row but Kafka consumption and adaptive fetch mode, which need `Start`; BV-STATE-002 outside a catchup. The IDLE refusal's "no peer charge" is `TestProcessCatchupChItem_OperatorIdleIsNotPeerFailure`
 - `TestIsPeerBad_UnknownPeerFailsOpen`, `TestReleaseCatchupLock_ExternalErrorChargesOnlyTheFailingPeers`: BV-PEER-003, BV-PEER-007
+- `TestReadinessFailsWhenAnyWiredDependencyFails`, `TestHealthGRPCDoesNotCallItself`: BV-OBSERVABILITY-001, BV-OBSERVABILITY-002 and BV-OBSERVABILITY-004, on the blockchain service's FSM through `testhelpers.WithFSM`. BV-OBSERVABILITY-003 is `TestStateMatrix`'s readiness row
 
 ---
 
@@ -1356,10 +1357,10 @@ Nothing prevents `blockvalidation_skipUnspendableTxStorageDuringCatchup` with th
 `blockvalidation_validation_retry_sleep`, `blockvalidation_check_subtree_from_block_timeout` and `blockvalidation_skipCheckParentMined` are read into settings but never used. (`blockValidationMaxRetries` was on this list; since bsv-blockchain/teranode#1997 it bounds block requeues, see GAP-BV-007.) `blockvalidation_catchupConcurrency` is likewise unused, and so are ten more keys read into `settings.BlockValidation` that no production code reads (Subtree Validation reads its own `SubtreeValidation.*` copies): `blockvalidation_localSetTxMinedConcurrency`, `blockvalidation_missingTransactionsBatchSize`, `blockvalidation_processTxMetaUsingCache_BatchSize`, `blockvalidation_processTxMetaUsingCache_Concurrency`, `blockvalidation_processTxMetaUsingCache_MissingTxThreshold`, `blockvalidation_subtreeFoundChConcurrency`, `blockvalidation_validateBlockSubtreesConcurrency`, `blockvalidation_batch_missing_transactions`, `blockvalidation_extend_transaction_timeout` and `blockvalidation_get_block_transactions_concurrency`. See also GAP-BV-024. Verified by grep against main.
 *Work required:* implement or remove each, and correct the `longdesc` text.
 
-**GAP-BV-034.** Invalid-block producer failure: process exit in the common case, silent in a corner case.
-*Affects:* BV-STARTUP-006.
-When the producer cannot be created after its retries (e.g. unreachable broker), the shared Kafka helper calls `Fatalf` and the process exits (`util/kafka/kafka_producer_async.go` ~248). That is stricter than BV-STARTUP-006, not weaker. Only errors returned before the retry loop, such as out-of-range `partitions` / `replication` URL parameters, leave the service running without a producer and without a readiness signal (`BlockValidation.go` ~413).
-*Work required:* fail readiness, or fail startup, on the early-error path too. Decide whether process exit is the intended contract and amend BV-STARTUP-006 accordingly.
+**GAP-BV-034.** Invalid-block producer failure: process exit in the common case, a panic on the first invalid verdict in a corner case.
+*Affects:* BV-STARTUP-006, BV-VERDICT-009.
+When the producer cannot be created after its retries (e.g. unreachable broker), the shared Kafka helper calls `Fatalf` and the process exits (`util/kafka/kafka_producer_async.go` ~248). That is stricter than BV-STARTUP-006, not weaker. Only errors returned before the retry loop, such as out-of-range `partitions` / `replication` URL parameters, leave the service running, and readiness still passes. Nor is it left without a producer: `initialiseInvalidBlockKafkaProducer` returns a nil `*KafkaAsyncProducer`, which `NewBlockValidation` stores in the producer interface, so every `!= nil` guard passes. The first invalid verdict then panics in `Publish` on the nil pointer (`BlockValidation.go` `kafkaNotifyBlockInvalid`). `markBlockAsInvalid` publishes before it calls `InvalidateBlock`, so a block found invalid after it was stored valid stays stored valid. Proof: `TestKnownDefect_ReadinessFailsWithoutTheInvalidBlockProducer` and `TestKnownDefect_InvalidVerdictLandsWithoutTheInvalidBlockProducer` (`Server_bvgaps_test.go`, `bvgaps`).
+*Work required:* keep a failed producer as a nil interface, and fail readiness, or fail startup, on the early-error path too. Decide whether process exit is the intended contract and amend BV-STARTUP-006 accordingly.
 
 **GAP-BV-035.** `GetCatchupStatus` field defects.
 *Affects:* BV-OBSERVABILITY-005.
