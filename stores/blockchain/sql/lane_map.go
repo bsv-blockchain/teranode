@@ -546,23 +546,45 @@ func (s *SQL) LaneMapRowsEndingAboveFloors(ctx context.Context, bounds []lane.Ro
 // 4,999 for lanes 7 and 9, with lane 12's newest at 4,900 because its floor was refused since: the
 // first read finds 4,999 by walking idx_height down, the second reads that height's floors through
 // lane_floor_anchor, and only lane 12, missing there, is read on its own. No read scans the keep
-// window of floors.
+// window of floors, and a floor written meanwhile is in none of the reads.
 func (s *SQL) NewestLaneFloors(ctx context.Context, belowHeight uint32) ([]lane.StoredFloor, error) {
-	var top int64
+	// The reads see one state. On Postgres they share a snapshot. On SQLite they hold the lane write
+	// mutex, which every floor and late row writer takes, rather than a read transaction that would
+	// hold the shared cache's table locks against those writers.
+	if s.engine != util.Postgres {
+		unlock, err := s.lockLaneProcessUntil(ctx)
+		if err != nil {
+			return nil, errors.NewStorageError("read the newest lane floors below height %d", belowHeight, err)
+		}
 
-	err := s.db.QueryRowContext(ctx, `SELECT b.height FROM blocks b
-		WHERE b.height < $1 AND EXISTS (SELECT 1 FROM lane_floor f WHERE f.anchor_block_id = b.id)
-		ORDER BY b.height DESC LIMIT 1`, int64(belowHeight)).Scan(&top)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
+		defer unlock()
+
+		return s.newestLaneFloors(ctx, s.db, belowHeight)
 	}
 
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
 	if err != nil {
-		return nil, errors.NewStorageError("find the newest lane floor anchor below height %d", belowHeight, err)
+		return nil, errors.NewStorageError("begin the newest lane floors read below height %d", belowHeight, err)
+	}
+
+	defer func() { _ = tx.Rollback() }()
+
+	return s.newestLaneFloors(ctx, tx, belowHeight)
+}
+
+// newestLaneFloors is NewestLaneFloors' reads, on q.
+func (s *SQL) newestLaneFloors(ctx context.Context, q queryer, belowHeight uint32) ([]lane.StoredFloor, error) {
+	top, found, err := newestFloorHeight(ctx, q, belowHeight)
+	if err != nil || !found {
+		return nil, err
+	}
+
+	if s.newestFloorsReadHook != nil {
+		s.newestFloorsReadHook()
 	}
 
 	// Blocks at one height are ordered by ID, newest first, so each lane's first row is its newest.
-	newest, err := queryStoredFloors(ctx, s.db, `SELECT f.lane, f.anchor_block_id, f.floor, f.listed, b.height, b.hash
+	newest, err := queryStoredFloors(ctx, q, `SELECT f.lane, f.anchor_block_id, f.floor, f.listed, b.height, b.hash
 		FROM blocks b JOIN lane_floor f ON f.anchor_block_id = b.id
 		WHERE b.height = $1 ORDER BY f.lane, b.id DESC`, top)
 	if err != nil {
@@ -579,7 +601,7 @@ func (s *SQL) NewestLaneFloors(ctx context.Context, belowHeight uint32) ([]lane.
 		}
 	}
 
-	lanes, err := storedFloorLanes(ctx, s.db)
+	lanes, err := storedFloorLanes(ctx, q)
 	if err != nil {
 		return nil, err
 	}
@@ -589,7 +611,7 @@ func (s *SQL) NewestLaneFloors(ctx context.Context, belowHeight uint32) ([]lane.
 			continue
 		}
 
-		older, err := queryStoredFloors(ctx, s.db, `SELECT f.lane, f.anchor_block_id, f.floor, f.listed, b.height, b.hash
+		older, err := queryStoredFloors(ctx, q, `SELECT f.lane, f.anchor_block_id, f.floor, f.listed, b.height, b.hash
 			FROM lane_floor f JOIN blocks b ON b.id = f.anchor_block_id
 			WHERE f.lane = $1 AND b.height < $2 ORDER BY b.height DESC, f.anchor_block_id DESC LIMIT 1`, int(l), int64(belowHeight))
 		if err != nil {
@@ -602,6 +624,34 @@ func (s *SQL) NewestLaneFloors(ctx context.Context, belowHeight uint32) ([]lane.
 	slices.SortFunc(out, func(a, b lane.StoredFloor) int { return int(a.Lane) - int(b.Lane) })
 
 	return out, nil
+}
+
+// newestFloorHeight returns the newest height below belowHeight with a block that anchors a floor.
+func newestFloorHeight(ctx context.Context, q queryer, belowHeight uint32) (int64, bool, error) {
+	res, err := q.QueryContext(ctx, `SELECT b.height FROM blocks b
+		WHERE b.height < $1 AND EXISTS (SELECT 1 FROM lane_floor f WHERE f.anchor_block_id = b.id)
+		ORDER BY b.height DESC LIMIT 1`, int64(belowHeight))
+	if err != nil {
+		return 0, false, errors.NewStorageError("find the newest lane floor anchor below height %d", belowHeight, err)
+	}
+
+	defer func() { _ = res.Close() }()
+
+	if !res.Next() {
+		if err = res.Err(); err != nil {
+			return 0, false, errors.NewStorageError("read the newest lane floor anchor below height %d", belowHeight, err)
+		}
+
+		return 0, false, nil
+	}
+
+	var top int64
+
+	if err = res.Scan(&top); err != nil {
+		return 0, false, errors.NewStorageError("scan the newest lane floor anchor below height %d", belowHeight, err)
+	}
+
+	return top, true, nil
 }
 
 // storedFloorLanes returns every lane with a stored floor, by lane, with one primary key probe per

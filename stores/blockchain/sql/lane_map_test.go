@@ -1347,13 +1347,33 @@ func TestLaneFloorsInsertAndRead(t *testing.T) {
 			return lane.StoredFloor{Floor: f, AnchorBlockID: anchor1, AnchorHeight: 1, AnchorHash: *block1.Hash()}
 		}
 		lane11 := lane.Floor{Lane: 11, Position: 3}
-		require.NoError(t, s.InsertLaneFloors(ctx, anchor2, 0, []lane.Floor{lane11}))
+
+		// Lane 11's floor, written while the read runs, is in none of its reads.
+		written := make(chan error, 1)
+		s.newestFloorsReadHook = func() {
+			go func() { written <- s.InsertLaneFloors(ctx, anchor2, 0, []lane.Floor{lane11}) }()
+
+			select { // Postgres commits it here; SQLite's insert waits for the read's lock
+			case err := <-written:
+				written <- err
+			case <-time.After(500 * time.Millisecond):
+			}
+		}
+		newest, err := s.NewestLaneFloors(ctx, 3)
+		s.newestFloorsReadHook = nil
+		require.NoError(t, err)
+		require.NoError(t, <-written)
+		require.Equal(t, []lane.StoredFloor{
+			{Floor: newer, AnchorBlockID: anchor2, AnchorHeight: 2, AnchorHash: *block2.Hash()},
+			at1(lane.Floor{Lane: 9, Position: 10}), at1(lane200),
+		}, newest)
+
 		idAlt, _, err := s.StoreBlock(ctx, blockAlternative2, "")
 		require.NoError(t, err)
 		forkFloor := lane.Floor{Lane: 7, Position: 220_000_000}
 		require.NoError(t, s.InsertLaneFloors(ctx, uint32(idAlt), 0, []lane.Floor{forkFloor})) //nolint:gosec // a test block ID
 
-		newest, err := s.NewestLaneFloors(ctx, 3)
+		newest, err = s.NewestLaneFloors(ctx, 3)
 		require.NoError(t, err)
 		require.Equal(t, []lane.StoredFloor{
 			{Floor: forkFloor, AnchorBlockID: uint32(idAlt), AnchorHeight: 2, AnchorHash: *blockAlternative2.Hash()}, //nolint:gosec // a test block ID

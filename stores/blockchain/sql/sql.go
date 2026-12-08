@@ -139,6 +139,10 @@ type SQL struct {
 	// height is read and before the transaction takes the chain write lock, so a test can move
 	// the best chain from another process in between. Always nil in production.
 	forkBestReadHook func()
+
+	// newestFloorsReadHook, when set by a test, runs in NewestLaneFloors after it reads the newest
+	// anchored height and before it reads the floors there.
+	newestFloorsReadHook func()
 	// storedHook, when set by a test, runs in StoreBlock once the block's row is committed and
 	// before the reservation is dropped, so a test can read the attempt's state after its INSERT.
 	// Always nil in production.
