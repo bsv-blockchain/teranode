@@ -164,6 +164,11 @@ func TestOutputIndex_ReadsEachOutputAsTheWholeFileHasIt(t *testing.T) {
 			decoded, _, err := s.readExternalTransaction(ctx, txid, true)
 			require.NoError(t, err)
 
+			if tc.fileType == fileformat.FileTypeTx {
+				_, err = s.GetTxInpointsFromExternalStore(ctx, txid)
+				require.NoError(t, err)
+			}
+
 			for i := 0; i < n; i++ {
 				if tc.skip[i] {
 					continue
@@ -249,10 +254,23 @@ func TestReadIndexedOutputs_RefusesACorruptIndex(t *testing.T) {
 	tx := variedParent(t, 200)
 	body := tx.ExtendedBytes()
 
+	// An outputs file without output 63, whose second entry skips output 64: the run for 0 to 63
+	// then reaches a record that belongs to the next run.
+	sparse := outputsBlob(tx, map[int]bool{63: true})
+
 	cases := []struct {
-		name  string
-		index func(t *testing.T) []byte
+		name     string
+		index    func(t *testing.T) []byte
+		fileType fileformat.FileType
+		body     []byte
+		vouts    []uint32
 	}{
+		{name: "record from the next run", fileType: fileformat.FileTypeOutputs, body: sparse, vouts: []uint32{63}, index: func(t *testing.T) []byte {
+			record64 := uint32(16 + len(*tx.Outputs[64].LockingScript)) //nolint:gosec // test sizes
+			return rewriteIndex(t, sparse, fileformat.FileTypeOutputs, func(f []byte) {
+				binary.LittleEndian.PutUint32(f[16:], binary.LittleEndian.Uint32(f[16:])+record64) // the second entry
+			}, false)
+		}},
 		{name: "checksum", index: func(t *testing.T) []byte {
 			return rewriteIndex(t, body, fileformat.FileTypeTx, func(f []byte) { f[12]++ }, true)
 		}},
@@ -298,10 +316,15 @@ func TestReadIndexedOutputs_RefusesACorruptIndex(t *testing.T) {
 			ctx := context.Background()
 			txid := *tx.TxIDChainHash()
 
-			file := io.NopCloser(io.MultiReader(bytes.NewReader(body), bytes.NewReader(tc.index(t))))
-			require.NoError(t, s.externalStore.SetFromReader(ctx, txid[:], fileformat.FileTypeTx, file, options.WithFormatVersion(fileformat.FormatVersion2)))
+			fileType, fileBody, vouts := fileformat.FileTypeTx, body, []uint32{1, 70, 199}
+			if tc.fileType != "" {
+				fileType, fileBody, vouts = tc.fileType, tc.body, tc.vouts
+			}
 
-			outputs, handled, _, err := s.readIndexedOutputs(ctx, txid, []uint32{1, 70, 199})
+			file := io.NopCloser(io.MultiReader(bytes.NewReader(fileBody), bytes.NewReader(tc.index(t))))
+			require.NoError(t, s.externalStore.SetFromReader(ctx, txid[:], fileType, file, options.WithFormatVersion(fileformat.FormatVersion2)))
+
+			outputs, handled, _, err := s.readIndexedOutputs(ctx, txid, vouts)
 			require.True(t, handled)
 
 			if tc.name == "entry inside an output" {
@@ -605,6 +628,39 @@ func TestParentOutputsForValidation_ReadsA20FileByPosition(t *testing.T) {
 		require.Greater(t, reads("indexed_reread_whole"), reread)
 	})
 
+	// A parent with no inputs is stored as an outputs file: by the batch writer when it fits one
+	// record, and by StorePartialTransactionExternally when it does not.
+	t.Run("outputs files", func(t *testing.T) {
+		for name, shape := range map[string]struct{ outputs, scriptBytes int }{
+			"one record":   {outputs: 100, scriptBytes: 1000},
+			"paged record": {outputs: outputs, scriptBytes: 8},
+		} {
+			t.Run(name, func(t *testing.T) {
+				parent := bt.NewTx()
+				parent.LockTime = NextUniqueLockTime()
+
+				for i := 0; i < shape.outputs; i++ {
+					script := bscript.Script(bytes.Repeat([]byte{byte(i)}, shape.scriptBytes))
+					parent.AddOutput(&bt.Output{Satoshis: uint64(1000 + i), LockingScript: &script}) //nolint:gosec // test sizes
+				}
+
+				parentHash := *parent.TxIDChainHash()
+
+				_, err := store.Create(ctx, parent, 100)
+				require.NoError(t, err)
+				require.Equal(t, "O-2.0   ", fileMagic(t, dir, parentHash.String()+".outputs"))
+
+				last := uint32(shape.outputs - 1) //nolint:gosec // test sizes
+				answers := lookup(t, parentHash, 0, outputIndexStride, last)
+
+				for i, vout := range []uint32{0, outputIndexStride, last} {
+					require.NoError(t, answers[i].Err, "output %d", vout)
+					require.Equal(t, parent.Outputs[vout].Satoshis, answers[i].Satoshis, "output %d", vout)
+				}
+			})
+		}
+	})
+
 	t.Run("a 1.0 file is read whole", func(t *testing.T) {
 		parent, parentHash := createParent(t)
 
@@ -682,6 +738,25 @@ func p2pkhFanOut(tb testing.TB, outputs int) *bt.Tx {
 
 const benchParentOutputs = 182_701
 
+// hashIndexedOutputs hashes each output read by position, the CPU work checkIndexedOutputs adds to
+// an indexed lookup. The Aerospike read of the page records it checks against is not measured.
+func hashIndexedOutputs(txid chainhash.Hash, outputs indexedOutputs) error {
+	var scratch []byte
+
+	for vout, output := range outputs {
+		if output == nil {
+			continue
+		}
+
+		var err error
+		if _, scratch, err = util.UTXOHashInto(scratch, &txid, vout, output.LockingScript, output.Satoshis); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
 // One output of a 182,701-output parent: read whole, as today, against one lookup by position.
 func BenchmarkExternalOutputLookup_LargeParent(b *testing.B) {
 	ctx := context.Background()
@@ -731,6 +806,7 @@ func BenchmarkExternalOutputLookup_LargeParent(b *testing.B) {
 			outputs, handled, _, err := s.readIndexedOutputs(ctx, txid, []uint32{vout})
 			require.NoError(b, err)
 			require.True(b, handled)
+			require.NoError(b, hashIndexedOutputs(txid, outputs))
 			require.Equal(b, want, outputs.output(vout).Satoshis)
 		}
 
@@ -743,6 +819,7 @@ func BenchmarkExternalOutputLookup_LargeParent(b *testing.B) {
 
 // The shape of the 894,462 thrash: 200 parents of 182,701 outputs, their lookups interleaved at
 // random, against the whole read with the default 256 MiB cache, which holds about 28 of them.
+// The indexed side hashes what it reads but makes no Aerospike read of the page records.
 func BenchmarkExternalOutputLookup_Replay894462(b *testing.B) {
 	const (
 		parents        = 200
@@ -846,7 +923,7 @@ func BenchmarkExternalOutputLookup_Replay894462(b *testing.B) {
 				return errors.NewProcessingError("lookup not answered by position")
 			}
 
-			return nil
+			return hashIndexedOutputs(next.txid, outputs)
 		})
 	})
 }
