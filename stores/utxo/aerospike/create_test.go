@@ -15,6 +15,7 @@ import (
 	"github.com/bsv-blockchain/go-batcher/v2"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/daemon"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
@@ -1097,10 +1098,19 @@ func TestCreateWithoutParentOutputs(t *testing.T) {
 			require.Equal(t, fx.tx.Outputs[0].LockingScript.Bytes(), readBack.Tx.Inputs[0].PreviousTxScript.Bytes())
 			require.Equal(t, fx.tx.Outputs[0].Satoshis, readBack.Tx.Inputs[0].PreviousTxSatoshis)
 
+			// Conflict handling hashes the same parent output.
+			madeBy, err := store.SpendsMadeBy(ctx, *child.TxIDChainHash())
+			require.NoError(t, err)
+			require.Equal(t, fx.utxoHash0, madeBy[0].UTXOHash)
+
 			// A hashed spend of the child's output passes the hash check, so the record holds the
 			// output's own utxo hash.
 			_, err = store.Spend(ctx, utxo2.GetSpendingTx(child, 0), 102)
 			require.NoError(t, err)
+
+			affected, _, err := store.SetConflicting(ctx, []chainhash.Hash{*child.TxIDChainHash()}, true)
+			require.NoError(t, err)
+			require.Equal(t, fx.utxoHash0, affected[0].UTXOHash)
 		})
 	}
 }

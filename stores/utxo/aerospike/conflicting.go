@@ -81,10 +81,15 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, s
 	}
 
 	// A trimmed record's transaction has no inputs: its txid cannot be recomputed and the parent
-	// spends to release are not known, so it is refused before anything is written.
+	// spends to release are not known, so it is refused before anything is written. A record created
+	// without parent outputs gets them now, before anything is written, so its spends hash correctly.
 	for idx, tx := range txs {
 		if tx != nil {
 			if err := utxo.RequireRecordedInputs(tx, &txHashes[idx]); err != nil {
+				return nil, nil, err
+			}
+
+			if err := s.decorateMissingParents(ctx, tx); err != nil {
 				return nil, nil, err
 			}
 		}
@@ -260,5 +265,20 @@ func (s *Store) SpendsMadeBy(ctx context.Context, txHash chainhash.Hash) ([]*utx
 		return nil, errors.NewProcessingError("[SpendsMadeBy][%s] the store holds no body for this transaction, so its spends cannot be listed", txHash.String())
 	}
 
+	if err := s.decorateMissingParents(ctx, txMeta.Tx); err != nil {
+		return nil, err
+	}
+
 	return utxo.SpendsForTx(txMeta.Tx)
+}
+
+// decorateMissingParents fills in the parent outputs of a transaction read back from a record
+// created without them (binNoParentOutputs), so its inputs can be hashed. Any other transaction
+// this store returns already carries them, and is left alone.
+func (s *Store) decorateMissingParents(ctx context.Context, tx *bt.Tx) error {
+	if tx.IsExtended() {
+		return nil
+	}
+
+	return s.PreviousOutputsDecorate(ctx, tx)
 }
