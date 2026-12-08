@@ -28,18 +28,19 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	utxosql "github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-func TestSeederRefusesLaneEnabledImport(t *testing.T) {
+func TestSeederRefusesALaneStepThisBuildDoesNotRun(t *testing.T) {
 	dir := t.TempDir()
 	writeEmptyUTXOSetFile(t, filepath.Join(dir, "snapshot.utxo-set"))
 	s := test.CreateBaseTestSettings(t)
 	s.ProfilerAddr = ""
-	s.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+	s.UtxoStore.LaneMigration = settings.LaneMigrationRows
 	s.UtxoStore.UtxoStore = &url.URL{Scheme: "sqlitememory"}
 	s.BlockChain.StoreURL = &url.URL{Scheme: "sqlitememory"}
 	blockPath := filepath.Join(dir, "blockstore")
@@ -815,4 +816,52 @@ func TestReadUTXOSetTip_ZstdWindowLimit(t *testing.T) {
 		require.NoError(t, err, tc.name)
 		require.Equal(t, uint32(200), tip.height, tc.name)
 	}
+}
+
+// On SQLite at shadow the header pass finishes first, so a header file that fails stops the seed
+// before it takes a grant or imports.
+func TestSeederOnSQLiteStopsOnAHeaderFailureBeforeItsLanes(t *testing.T) {
+	f := newSeedFixture(t, settings.LaneMigrationShadow, 8, fixtureHeights)
+
+	headers := filepath.Join(f.dir, f.name+".utxo-headers")
+	data, err := os.ReadFile(headers)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(headers, data[:len(data)-10], 0o600))
+
+	require.ErrorContains(t, f.seed(false), "failed to process headers")
+
+	_, ok, err := readSeederGrant(context.Background(), f.blockchainStore(), f.tip)
+	require.NoError(t, err)
+	require.False(t, ok)
+	require.False(t, utxoStoreHasRecord(t, f, &f.records[0].TxID))
+}
+
+// A seed whose rows cannot be written leaves no BlockAssembler checkpoint, so a plain re-run does
+// not take the seed as done. Here block 2 already holds a different row.
+func TestSeederWritesNoCheckpointWhenItsRowsFail(t *testing.T) {
+	f := newSeedFixture(t, settings.LaneMigrationShadow, 8, fixtureHeights)
+	ctx := context.Background()
+
+	bc, err := blockchain.NewStore(ulogger.TestLogger{}, f.settings.BlockChain.StoreURL, f.settings)
+	require.NoError(t, err)
+	require.NoError(t, processHeaders(ctx, ulogger.TestLogger{}, bc, filepath.Join(f.dir, f.name+".utxo-headers")))
+
+	_, metas, err := bc.GetBlockHeadersByHeight(ctx, 2, 2)
+	require.NoError(t, err)
+	// The store's startup work on SQLite can hold the database for a moment.
+	require.Eventually(t, func() bool {
+		return bc.InsertLaneMapRows(ctx, metas[0].ID, []lane.MapRow{{Lane: 200, First: 1, Last: 1, Tag: lane.RowTagRange}}) == nil
+	}, 10*time.Second, 50*time.Millisecond)
+	require.NoError(t, bc.Close(ctx))
+
+	require.ErrorContains(t, f.seed(false), "seeded lane rows")
+
+	exists, err := blockAssemblerStateExists(ctx, f.blockchainStore())
+	require.NoError(t, err)
+	require.False(t, exists, "no checkpoint without the rows")
+
+	// The import record alone, with no rows-done record, is a seed an import at off must clear.
+	held, err := holdsSeedRecords(ctx, f.blockchainStore(), f.utxoFile())
+	require.NoError(t, err)
+	require.True(t, held)
 }

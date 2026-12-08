@@ -7,8 +7,9 @@ name: Consensus library gate
 # consensus-change-acknowledged label, which re-runs the job and lets it pass
 # for that event's commit only. After a push, remove and reapply the label.
 #
-# The job runs on every pull request and exits early when no pin changed, so
-# it can be a required status check.
+# The job runs on every pull request and passes at once when no pin changed,
+# so it can be a required status check. The decision is made on a GitHub-hosted
+# runner; a self-hosted arm64 instance boots only when go.mod changed.
 
 on:
   pull_request:
@@ -26,10 +27,11 @@ env:
   ACK_LABEL: consensus-change-acknowledged
 
 jobs:
-  consensus-library-gate:
-    name: consensus-library-gate
-    # arm64-safe: gobdk ships arm64 libraries; the PR unit tests run there too.
-    runs-on: teranode-runner-8-core-arm
+  detect:
+    name: detect go.mod change
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.pins.outputs.changed }}
     steps:
       - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
 
@@ -45,10 +47,43 @@ jobs:
         run: |
           if git diff --quiet "$BASE_SHA" HEAD -- go.mod; then
             echo "changed=false" >> "$GITHUB_OUTPUT"
-            echo "go.mod is unchanged; nothing to check." >> "$GITHUB_STEP_SUMMARY"
           else
             echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
+
+  consensus-library-gate:
+    name: consensus-library-gate
+    needs: detect
+    # Reports even when detect failed, so a broken detect fails the check
+    # instead of leaving it skipped.
+    if: ${{ !cancelled() }}
+    # arm64-safe: gobdk ships arm64 libraries; the PR unit tests run there too.
+    # Without a go.mod change the job only reports, on a GitHub-hosted runner.
+    runs-on: ${{ needs.detect.outputs.changed == 'true' && 'bsva-aws-arm64-8' || 'ubuntu-latest' }}
+    steps:
+      - name: Require a go.mod decision
+        id: pins
+        env:
+          DETECT_RESULT: ${{ needs.detect.result }}
+          CHANGED: ${{ needs.detect.outputs.changed }}
+        run: |
+          if [ "$DETECT_RESULT" != "success" ]; then
+            echo "::error::The go.mod change check finished with result: $DETECT_RESULT"
+            exit 1
+          fi
+          echo "changed=$CHANGED" >> "$GITHUB_OUTPUT"
+          if [ "$CHANGED" != "true" ]; then
+            echo "go.mod is unchanged; nothing to check." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: actions/checkout@08eba0b27e820071cde6df949e0beb9ba4906955 # v4
+        if: steps.pins.outputs.changed == 'true'
+
+      - name: Fetch the base commit
+        if: steps.pins.outputs.changed == 'true'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: git fetch --no-tags --depth=1 origin "$BASE_SHA"
 
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5
         if: steps.pins.outputs.changed == 'true'

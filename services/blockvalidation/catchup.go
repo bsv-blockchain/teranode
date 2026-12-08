@@ -1743,7 +1743,7 @@ func (u *Server) verifyCheckpointsInHeaderChain(catchupCtx *CatchupContext) erro
 	// A store that nets below the checkpoint (utxoset) takes those blocks only through quick
 	// validation, so it ignores the setting. With the setting off the checkpoints are still
 	// verified, so a block whose quick validation already started can be finished.
-	allowed := u.settings.BlockValidation.CatchupAllowQuickValidation || utxo.NetsBelowCheckpoint(u.utxoStore)
+	allowed := u.settings.BlockValidation.QuickValidateBelowCheckpoint || utxo.NetsBelowCheckpoint(u.utxoStore)
 
 	// Get checkpoints from catchup context
 	if len(catchupCtx.checkpoints) == 0 {
@@ -2422,6 +2422,10 @@ func (u *Server) restoreFSMState(ctx context.Context, catchupCtx *CatchupContext
 	if ctx.Err() != nil {
 		return // Normal shutdown has no promotion to attempt.
 	}
+
+	if u.catchupFailedBehindTarget(ctx, catchupCtx) {
+		return
+	}
 	var err error
 	attempts := 0
 	for attempts < catchupPromotionAttempts {
@@ -2460,6 +2464,47 @@ func (u *Server) restoreFSMState(ctx context.Context, catchupCtx *CatchupContext
 		return
 	}
 	u.logger.Warnf("[catchup][%s] RUNNING not durably confirmed after %d attempts; inspect FSM state, mining readiness and store health before retrying RUN: %v", catchupCtx.blockUpTo.Hash().String(), attempts, err)
+}
+
+// catchupBehindAfterFailureBlocks is how far below a failed run's last header the tip may be and
+// still ask for RUN. It is legacy sync's threshold for moving to CATCHINGBLOCKS (startSync).
+const catchupBehindAfterFailureBlocks = 10
+
+// catchupTipReadTimeout bounds the tip read after a failed run, which happens while the run still
+// holds the catchup slot. When it expires the run asks for RUN, as it did before the read existed.
+const catchupTipReadTimeout = 10 * time.Second
+
+// catchupFailedBehindTarget reports whether a failed run's last fetched header is more than
+// catchupBehindAfterFailureBlocks above the tip. restoreFSMState then skips RUN, so a syncing node
+// keeps subtree validation's batch path instead of the per-transaction path that RUNNING selects.
+// It compares heights only: the headers passed their proof-of-work checks, but their bodies may be
+// invalid or unavailable, so a node at its valid tip offered a longer failing chain also skips RUN.
+// It returns false for a successful run and for a tip unreadable within catchupTipReadTimeout.
+func (u *Server) catchupFailedBehindTarget(ctx context.Context, catchupCtx *CatchupContext) bool {
+	if catchupCtx.catchupError == nil || len(catchupCtx.blockHeaders) == 0 ||
+		(catchupCtx.firstBlockHeight == 0 && catchupCtx.commonAncestorMeta == nil) {
+		return false
+	}
+
+	lastHeaderHeight := catchupFirstBlockHeight(catchupCtx) + uint32(len(catchupCtx.blockHeaders)) - 1 //nolint:gosec // a header run is far shorter than 2^32
+
+	readCtx, cancel := context.WithTimeout(ctx, catchupTipReadTimeout)
+	defer cancel()
+
+	_, tipMeta, err := u.blockchainClient.GetBestBlockHeaderUncached(readCtx)
+	if err != nil || tipMeta == nil {
+		u.logger.Warnf("[catchup][%s] could not read the tip after a failed catchup, asking for RUN as before: %v", catchupCtx.blockUpTo.Hash().String(), err)
+		return false
+	}
+
+	if uint64(tipMeta.Height)+catchupBehindAfterFailureBlocks >= uint64(lastHeaderHeight) {
+		return false
+	}
+
+	u.logger.Infof("[catchup][%s] catchup failed with the tip at %d, %d blocks below its last header at %d, so the node stays in CATCHINGBLOCKS: %v",
+		catchupCtx.blockUpTo.Hash().String(), tipMeta.Height, lastHeaderHeight-tipMeta.Height, lastHeaderHeight, catchupCtx.catchupError)
+
+	return true
 }
 
 func retryableFSMPromotionError(err error) bool {
@@ -2734,7 +2779,7 @@ func (c *CatchupContext) canFinishStartedQuickValidation(block *model.Block, err
 }
 
 // finishStartedQuickValidation finishes by quick validation a block whose quick validation started
-// and did not finish, with blockvalidation_catchup_allow_quick_validation off. Full validation would
+// and did not finish, with blockvalidation_quick_validate_below_checkpoint off. Full validation would
 // skip the records the cut run wrote and leave inputs it never spent unspent, so only quick validation
 // can finish the block. If quick validation falls back to full validation, the refusal is returned
 // and the block is retried.
@@ -3055,10 +3100,20 @@ func (u *Server) runQuickValidation(ctx context.Context, block *model.Block, cat
 type subtreeFreshness struct {
 	mu   sync.Mutex
 	data map[chainhash.Hash]map[fileformat.FileType]struct{}
+
+	// skipStoredBlock is set by catch-up: a subtree data body is not written when its block was
+	// stored by another path while the body was being fetched. Revalidation leaves it unset, because
+	// it fetches the files of a block that is already stored.
+	skipStoredBlock bool
 }
 
 func newSubtreeFreshness() *subtreeFreshness {
 	return &subtreeFreshness{data: make(map[chainhash.Hash]map[fileformat.FileType]struct{})}
+}
+
+// skipsStoredBlock reports whether this attempt skips writing the body of a block stored meanwhile.
+func (f *subtreeFreshness) skipsStoredBlock() bool {
+	return f != nil && f.skipStoredBlock
 }
 
 // markFresh records that this attempt itself just wrote (hash, fileType). Nil-safe: a nil tracker

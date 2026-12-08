@@ -210,6 +210,16 @@ type Store struct {
 	// counted; a spend carries its position either way.
 	laneSlotWrites atomic.Bool
 
+	// laneParentReplies is whether the server reports the spent record's own lane position in a
+	// spend reply, which the same start-up probe checks. It only decides how a spend without one is
+	// counted (countLaneParentPositions).
+	laneParentReplies atomic.Bool
+
+	// laneSlotReplies is whether the server reports, in the reply to a repeated spend by the same
+	// spender, the position the slot holds, which the same start-up probe checks. Without it two
+	// validators racing on one transaction cannot converge on one position (utxo.AdoptedLanePosition).
+	laneSlotReplies atomic.Bool
+
 	// conflictWALScans counts this store's WAL reads that scanned the set, as the process-wide
 	// metric does for every store.
 	conflictWALScans atomic.Int64
@@ -232,7 +242,13 @@ type Store struct {
 
 	lockedBatcher batcherIfc[batchLocked]
 	externalStore blob.Store
-	utxoBatchSize int
+	// trimOutputBoundForTest, when set, replaces the reader bound TrimExternalTx and the trim at
+	// create check kept output indexes against (trimOutputBound).
+	trimOutputBoundForTest uint64
+	// trimInputLimitForTest, when set, replaces the input count above which nothing is trimmed
+	// (trimInputLimit).
+	trimInputLimitForTest int
+	utxoBatchSize         int
 
 	// externalTxCache caches whatever GetTxFromExternalStore returned for a txid:
 	// the full externally-stored transaction when a .tx blob exists, otherwise the
@@ -250,6 +266,15 @@ type Store struct {
 	// whichever reader arrives first hand the other the wrong shape. It is keyed by
 	// txid and era, because the same parent rebuilt for each era keeps different outputs.
 	externalOutpointsCache *util.ExpiringConcurrentCache[outpointsCacheKey, *bt.Tx]
+
+	// externalOutputsCache caches the outpoint batcher's form of an external parent
+	// (externalParentOutputs): its outputs as a pointer-free table and script slab.
+	// It is a third cache rather than a new value for externalOutpointsCache, whose
+	// readers want a *bt.Tx. It is bounded by the bytes it holds
+	// (utxostore_externalOutputsCacheMaxBytes), not by entry count: 1,024 entries of
+	// 238 KB parents were too few for a block spending 2,125 of them, and 1,024 of
+	// 5 MB parents would be 5 GB.
+	externalOutputsCache *util.ExpiringConcurrentCache[outpointsCacheKey, *externalOutputs]
 
 	externalStoreSem chan struct{} // Semaphore to limit concurrent external storage operations
 	indexMutex       sync.Mutex    // Mutex for index creation operations
@@ -320,6 +345,17 @@ type Store struct {
 	// lockPutFn is a test-only override for the creation lock's s.client.PutBins; nil means use the real client.
 	lockPutFn func(*aerospike.WritePolicy, *aerospike.Key, ...*aerospike.Bin) aerospike.Error
 
+	// lockDeleteFn is a test-only override for the creation lock's s.client.Delete; nil means use the real client.
+	lockDeleteFn func(*aerospike.WritePolicy, *aerospike.Key) (bool, aerospike.Error)
+
+	// stuckFlagOperateFn is a test-only override for the stuck-flag clear's s.client.Operate; nil means
+	// use the real client.
+	stuckFlagOperateFn func(*aerospike.WritePolicy, *aerospike.Key, ...*aerospike.Operation) (*aerospike.Record, aerospike.Error)
+
+	// stuckFlagRecheckFn is a test-only override for the stuck-flag clear's master recheck read
+	// (s.client.Get); nil means use the real client.
+	stuckFlagRecheckFn func(*aerospike.BasePolicy, *aerospike.Key, ...string) (*aerospike.Record, aerospike.Error)
+
 	// batcherWait bounds how long a submitter waits for a batcher to deliver a
 	// result before giving up, so a wedged dispatch fn can never park a caller
 	// for the life of the process. Computed once from the batch policy.
@@ -358,6 +394,10 @@ func resolveBatcherMaxConcurrent(perBatcher, shared int) int {
 //   - or blob storage of large transactions
 func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Settings, aerospikeURL *url.URL) (*Store, error) {
 	InitPrometheusMetrics()
+
+	if tSettings.UtxoStore.ExternalOutputsCacheMaxBytes < 0 {
+		return nil, errors.NewInvalidArgumentError("utxostore_externalOutputsCacheMaxBytes must be 0 (no byte bound) or more, got %d", tSettings.UtxoStore.ExternalOutputsCacheMaxBytes)
+	}
 
 	if tSettings.Aerospike.Debug {
 		asl.Logger.SetLevel(asl.DEBUG)
@@ -414,6 +454,7 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	var (
 		externalTxCache        *util.ExpiringConcurrentCache[chainhash.Hash, *bt.Tx]
 		externalOutpointsCache *util.ExpiringConcurrentCache[outpointsCacheKey, *bt.Tx]
+		externalOutputsCache   *util.ExpiringConcurrentCache[outpointsCacheKey, *externalOutputs]
 	)
 
 	// Bounded: these hold whole transactions, external storage is the path taken by
@@ -423,6 +464,8 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 		maxItems := tSettings.UtxoStore.ExternalTxCacheMaxItems
 		externalTxCache = util.NewExpiringConcurrentCacheWithMaxSize[chainhash.Hash, *bt.Tx](10*time.Second, maxItems)
 		externalOutpointsCache = util.NewExpiringConcurrentCacheWithMaxSize[outpointsCacheKey, *bt.Tx](10*time.Second, maxItems)
+		externalOutputsCache = util.NewExpiringConcurrentCacheWithMaxWeight[outpointsCacheKey, *externalOutputs](10*time.Second,
+			tSettings.UtxoStore.ExternalOutputsCacheMaxBytes, (*externalOutputs).heldBytes)
 	}
 
 	// Initialize external store semaphore if concurrency limit is set
@@ -444,6 +487,7 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 		utxoBatchSize:          utxoBatchSize,
 		externalTxCache:        externalTxCache,
 		externalOutpointsCache: externalOutpointsCache,
+		externalOutputsCache:   externalOutputsCache,
 		externalStoreSem:       externalStoreSem,
 		batcherWait:            batcherWaitTimeout(tSettings),
 	}
@@ -962,6 +1006,11 @@ func (s *Store) Close(ctx context.Context) error {
 		}
 		if s.lockedBatcher != nil {
 			s.lockedBatcher.Close()
+		}
+
+		// The outpoint batcher has drained, so nothing reads this cache any more.
+		if s.externalOutputsCache != nil {
+			s.externalOutputsCache.Stop()
 		}
 
 		// Drains complete; close the external blob store (created in

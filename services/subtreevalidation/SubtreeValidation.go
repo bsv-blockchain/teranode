@@ -485,19 +485,38 @@ func (u *Server) readTxFromReader(body io.ReadCloser) (tx *bt.Tx, err error) {
 // where the position goes into the subtree; the block path's levels, which drop the metadata, do
 // not. blessMissing also calls it at shadow, on both paths, for a record that names a mined block,
 // before the already-mined check's lanes shadow. The position is only measured, so a failure to read it leaves it at zero, where the
-// transaction is counted as one without a position, and is not an error.
-func (u *Server) fillLanePosition(ctx context.Context, hash *chainhash.Hash, md *meta.Data) {
+// transaction is counted as one without a position, and is not an error. Under strict lane input
+// it is: this is an authoritative read of a record this node stores, and the record must have one.
+func (u *Server) fillLanePosition(ctx context.Context, hash *chainhash.Hash, md *meta.Data) error {
 	if !u.laneShadow() || lane.Valid(md.LanePosition) {
-		return
+		return nil
 	}
 
 	withLane, err := u.utxoStore.Get(ctx, hash, fields.LanePosition)
-	if err != nil || withLane == nil {
+	if err == nil && withLane != nil {
+		md.LanePosition = withLane.LanePosition
+	} else {
 		u.logger.Debugf("[fillLanePosition][%s] lane position not read: %v", hash.String(), err)
-		return
 	}
 
-	md.LanePosition = withLane.LanePosition
+	if err != nil && u.laneStrict() {
+		return errors.NewProcessingError("[fillLanePosition][%s] lane position not read under strict lane input", hash.String(), err)
+	}
+
+	return u.strictStorePosition(hash, md.LanePosition)
+}
+
+// strictStorePosition refuses, under strict lane input, a record the store returned without a
+// valid own lane position. It is an authoritative answer for a record this node stores, which must
+// carry one; nothing repairs it.
+func (u *Server) strictStorePosition(hash *chainhash.Hash, position uint64) error {
+	if !u.laneStrict() || lane.Valid(position) {
+		return nil
+	}
+
+	lane.CountStrictRefusal("subtreevalidation", lane.StrictStoreRead, lane.StrictReasonOwnMissing, 1)
+
+	return errors.NewProcessingError("[subtreevalidation][%s] the store returned no valid lane position (%d) under strict lane input", hash.String(), position)
 }
 
 // blessMissingTransaction validates a transaction and retrieves its metadata,
@@ -666,7 +685,9 @@ func (u *Server) blessMissing(ctx context.Context, blockHash chainhash.Hash, sub
 		// read, and such a record that came back without its position counts no_position even
 		// though the store holds one.
 		if len(txMeta.BlockIDs) > 0 {
-			u.fillLanePosition(ctx, tx.TxIDChainHash(), txMeta)
+			if err = u.fillLanePosition(ctx, tx.TxIDChainHash(), txMeta); err != nil {
+				return nil, unlockFailed, err
+			}
 		}
 
 		r.CompareBlocks(lanereader.ReaderSubtreeAlreadyMined, view, *tx.TxIDChainHash(), txMeta.LanePosition, txMeta.BlockIDs)
@@ -1704,7 +1725,16 @@ func (u *Server) blessMissingTransactions(ctx context.Context, subtreeHash chain
 
 					// The position goes into the subtree's lane bitmaps; fill it if the answer
 					// came without one.
-					u.fillLanePosition(gCtx, tx.TxIDChainHash(), txMeta)
+					if fillErr := u.fillLanePosition(gCtx, tx.TxIDChainHash(), txMeta); fillErr != nil {
+						errorsFound.Add(1)
+						failures.add(*tx.TxIDChainHash(), fillErr)
+
+						firstErrorOnce.Do(func() {
+							firstError = fillErr
+						})
+
+						return nil
+					}
 
 					txMetaSlice[txIdx] = metaSliceItem{
 						fee:          txMeta.Fee,

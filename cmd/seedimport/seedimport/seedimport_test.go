@@ -184,11 +184,13 @@ func TestLoadTrustedKeysErrorsWhenEmpty(t *testing.T) {
 func TestLoadTrustedKeysErrorsOnGarbageHex(t *testing.T) {
 	_, err := LoadTrustedKeys(nil, "not-hex")
 	require.Error(t, err)
+	require.NotContains(t, err.Error(), "not-hex", "the error must not echo the supplied key text")
 }
 
 func TestLoadTrustedKeysErrorsOnInvalidPubKey(t *testing.T) {
 	_, err := LoadTrustedKeys(nil, "deadbeef")
 	require.Error(t, err)
+	require.NotContains(t, err.Error(), "deadbeef", "the error must not echo the supplied key text")
 }
 
 // frameSeedBody frames a utxo-set body (blockHash|height|prevHash header,

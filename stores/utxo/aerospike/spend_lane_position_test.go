@@ -55,14 +55,43 @@ func TestValidParentLanes(t *testing.T) {
 	require.Nil(t, validParentLanes(nil))
 	require.Nil(t, validParentLanes([]uint64{lane.Pack(1, 1), lane.None}))
 
-	bins, err := withParentLanes([][]*aerospike.Bin{{}}, good)
+	bins, err := withParentLanes([][]*aerospike.Bin{{}}, &BatchStoreItem{lanes: newBatchStoreLanes(lane.Pack(3, 3), good, nil)})
 	require.NoError(t, err)
 	require.Len(t, bins[0], 1)
 	require.Equal(t, fields.ParentLanePositions.String(), bins[0][0].Name)
 
-	bins, err = withParentLanes([][]*aerospike.Bin{{}}, nil)
+	bins, err = withParentLanes([][]*aerospike.Bin{{}}, &BatchStoreItem{})
 	require.NoError(t, err)
 	require.Empty(t, bins[0], "no positions, no bin")
+}
+
+// Owed slot moves go on the master beside a record's own position, and only there: a create with no
+// position of its own has nowhere for its slots to move to, and a list over the bound is left off.
+func TestSlotMovesOwedBin(t *testing.T) {
+	owed := []uint32{1, 7}
+
+	bins, err := withParentLanes([][]*aerospike.Bin{{}, {}}, &BatchStoreItem{lanes: newBatchStoreLanes(lane.Pack(3, 3), nil, &owed)})
+	require.NoError(t, err)
+	require.Len(t, bins[0], 1)
+	require.Equal(t, fields.SlotMovesOwed.String(), bins[0][0].Name)
+	require.EqualValues(t, []int{1, 7}, bins[0][0].Value.GetObject(), "one integer per input")
+	require.Equal(t, owed, decodeSlotMovesOwed([]interface{}{1, 7}), "as the server returns it")
+	require.Nil(t, decodeSlotMovesOwed([]interface{}{1, -1}), "a malformed list is none")
+	require.Nil(t, decodeSlotMovesOwed(nil))
+	require.Empty(t, bins[1], "never on a page")
+
+	require.Nil(t, newBatchStoreLanes(lane.None, nil, &owed), "no position, no lanes")
+	require.Nil(t, newBatchStoreLanes(lane.None, []uint64{lane.Pack(1, 1)}, &owed).owed, "no position of its own, no debt")
+	require.Nil(t, newBatchStoreLanes(lane.Pack(3, 3), nil, nil).owed)
+
+	old := maxSlotMovesOwed
+	maxSlotMovesOwed = 1
+
+	t.Cleanup(func() { maxSlotMovesOwed = old })
+
+	require.Nil(t, newBatchStoreLanes(lane.Pack(3, 3), nil, &owed).owed, "over the bound, left off")
+
+	require.NotNil(t, (&Store{}).prunerOptions().MoveOwedSlots, "the pruner gets the repair of owed moves")
 }
 
 // The default bound keeps the widest list the bin can hold within its byte limit, and the limit well
@@ -89,4 +118,36 @@ func TestParentLanePositionsBinFitsTheDefaultBound(t *testing.T) {
 	size, sizeErr := bin.Value.EstimateSize()
 	require.NoError(t, sizeErr)
 	require.LessOrEqual(t, size, parentLanePositionsBinLimit, "the encoded bin fits the limit")
+}
+
+// Spends of one record batched together share one reply; only a spend that carried the spender's
+// position asked for the record's. Only a reply that says the record holds none, from a master
+// record, tells the spend so; a reply that says nothing tells it nothing.
+func TestSetParentLanePositionsOnlyForSpendsThatAsked(t *testing.T) {
+	master := func(uint32) bool { return true }
+
+	for _, tc := range []struct {
+		name     string
+		reply    *LuaMapResponse
+		onMaster func(uint32) bool
+		position uint64
+		none     bool
+	}{
+		{name: "a reply with the position", reply: &LuaMapResponse{LanePosition: lane.Pack(7, 7), HasLanePosition: true}, onMaster: master, position: lane.Pack(7, 7)},
+		{name: "a reply that the record holds none", reply: &LuaMapResponse{NoLanePosition: true}, onMaster: master, none: true},
+		{name: "a reply that says nothing", reply: &LuaMapResponse{}, onMaster: master},
+		{name: "a page that holds none", reply: &LuaMapResponse{NoLanePosition: true}, onMaster: func(uint32) bool { return false }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			asked, quiet := laneTestSpendItem(lane.Pack(4, 4)), laneTestSpendItem(lane.None)
+			byKey := []aerospike.MapValue{{"idx": 0}, {"idx": 1}}
+
+			setParentLanePositions(tc.reply, byKey, []*batchSpend{asked, quiet}, tc.onMaster)
+
+			require.Equal(t, tc.position, asked.spend.ParentLanePosition)
+			require.Equal(t, tc.none, asked.spend.ParentHasNoLanePosition)
+			require.Equal(t, lane.None, quiet.spend.ParentLanePosition, "a spend that asked nothing learns nothing")
+			require.False(t, quiet.spend.ParentHasNoLanePosition)
+		})
+	}
 }

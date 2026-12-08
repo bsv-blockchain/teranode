@@ -160,7 +160,7 @@ Status codes: **C** covered, **P** partial, **G** pins a gap, **N** none. Unless
 | INGRESS-015 | C | `Test_Server_processBlockFound_SettlesPeerSuppliedHeight` | only one wrong claim tested; property test |
 | INGRESS-016 | C | `TestProcessBlockFound_NonLegacyBlockKeepsTheCatchupDivert` | full catchup channel |
 | INGRESS-017 | G | `...NonLegacyBlockKeepsTheCatchupDivert` asserts `NoError` on divert (GAP-BV-005) | legacy route with unified route off |
-| INGRESS-018 | P | `TestWaitForBlockAssemblyReady` (util), unified-route BA-behind test | default of 20; give-up behaviour |
+| INGRESS-018 | P | `TestWaitForBlockAssemblyReady` (util), `TestProcessBlock_ABlockAssemblyGateFailureIsALocalFaultForEveryLegacyBlock` | default of 20; a give-up is `ERR_SERVICE_ERROR` for every legacy block |
 | INGRESS-019 | P | `TestIsParentFinalizing` (predicate only) | the wait loop, cancellation, ordering |
 
 ### Queue

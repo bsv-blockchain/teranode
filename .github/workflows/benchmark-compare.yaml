@@ -6,6 +6,14 @@ on:
 
 env:
   GO_VERSION: "1.27.0"
+  BENCHSTAT: golang.org/x/perf/cmd/benchstat@v0.0.0-20260615155930-9e4b9ddef5b6
+  # The PR and base binaries run from one shell, so testcontainers gives them the same
+  # session ID and each reuses the reaper the other left running. When the two sides pin
+  # different testcontainers-go versions, the reaper images differ, and the side that finds
+  # the other's reaper deadlocks before its container starts. -test.timeout does not cover
+  # benchmarks, so the job hangs until its timeout. The test jobs run without the reaper too;
+  # TestMain stops the shared containers.
+  TESTCONTAINERS_RYUK_DISABLED: "true"
 
 jobs:
   bench:
@@ -17,11 +25,58 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # Groups whose jobs took 4 to 8.5 minutes are split by benchmark name into parts of
+        # 60 to 120 s of benchmarks each, so with the 75 to 100 s of setup every job pays,
+        # each job ends near 3 minutes. Each benchmark still runs with its group's benchtime
+        # and count, PR and base alternating on one runner. A named part lists whole top-level
+        # benchmarks, anchored, and each list is written once. The group's -rest part keeps
+        # the group's filter and skips those lists, so a benchmark that matches the filter
+        # and no list, a new one included, runs there. The seconds above each part are the
+        # time its benchmarks took in the run step: the worst of twelve runs on 2026-12-03, or
+        # of four on 2026-12-02 for the subtreevalidation-sizing parts.
+        #
+        # A group without its own benchtime and count runs 6 samples a side at 300ms. benchstat
+        # needs 4 samples a side before any difference can reach p < 0.05. At 3, the old
+        # default, its smallest p is 0.1, so those rows could never be flagged. 6 samples at
+        # 300ms took a fifth to two fifths less time than 3 at 1s did, since much of a sample
+        # is setup that costs the same at any benchtime. A benchmark whose op takes longer than
+        # 300ms runs one op a sample.
+        #
+        # In 3,778 same-code comparisons of one row on 2026-12-03, 4.5% reached p < 0.05, as
+        # chance predicts, so a noisy row can be flagged with no change behind it. The run step
+        # therefore measures a flagged row a second time and flags it only if both measurements
+        # flag it the same way, unless over 20 rows in the part are flagged or the second run
+        # produces no such row.
+        # Of rows given 20% extra work, one measurement at 300ms flagged 39 of 46 and two
+        # independent ones 34 of 46, against 0 of 42 at the old default of 3 samples at 1s.
         include:
-          - group: model
+          # 86 s
+          - group: model-1
             packages: ./model
-          - group: blockassembly
+            bench_filter: &model_1 "^(BenchmarkBlock_ValidOrderAndBlessed_DiskVsMemory|BenchmarkMiningSolution_Stringify)$"
+          # 79 s
+          - group: model-2
+            packages: ./model
+            bench_filter: &model_2 "^(BenchmarkBlockTxMap|BenchmarkTxMapPut_MemoryVsDisk)$"
+          # 84 s
+          - group: model-3
+            packages: ./model
+            bench_filter: &model_3 "^(BenchmarkTxMapGetFrozen_MemoryVsDisk|BenchmarkDecodeSubtreeMeta)$"
+          # 83 s
+          - group: model-rest
+            packages: ./model
+            bench_skip: [*model_1, *model_2, *model_3]
+          # 63 s
+          - group: blockassembly-1
             packages: ./services/blockassembly
+            bench_filter: &blockassembly_1 "^(BenchmarkUnminedReloadSort|BenchmarkBuildSubtreeMeta)$"
+            # Skips stable-single-threaded, which times the test file's reference sort, not
+            # production code, at 6.2 s an op: 75 s of this job at 6 samples a side.
+            bench_skip: ["^BenchmarkUnminedReloadSort$/^stable-single-threaded$"]
+          # 53 s
+          - group: blockassembly-rest
+            packages: ./services/blockassembly
+            bench_skip: [*blockassembly_1]
           - group: mining
             packages: ./services/blockassembly/mining
           - group: subtreeprocessor-unit
@@ -45,20 +100,61 @@ jobs:
             # that reruns it at N=2 would report half its time. 1x runs it once a sample.
             benchtime: 1x
             count: 6
-          - group: blockvalidation
+          # 136 s
+          - group: blockvalidation-1
             packages: ./services/blockvalidation
-          - group: subtreevalidation-buffer
+            bench_filter: &blockvalidation_1 "^(BenchmarkCatchupSubtreeDataPrefetch)$"
+            # Too noisy to gate on. Each op takes 0.5 to 3 s over 200 to 550 MiB of fixtures, so a
+            # sample is one op, and one cell's samples of the same code differ up to tenfold. At 6
+            # samples a side it flagged a regression in 2 of 12 same-code runs and took up to 257 s.
+            # At 3 its rows stay in the report and cannot be flagged.
+            count: 3
+          # 52 s
+          - group: blockvalidation-2
+            packages: ./services/blockvalidation
+            bench_filter: &blockvalidation_2 "^(BenchmarkCatchupSubtreeDataPrefetchLatency)$"
+            # Skips the latency=200ms cell. 26.4 s of its 26.7 s op is injected sleep, so only
+            # a ninefold change in the code it runs would cross the 10% threshold, and at 6
+            # samples a side it alone took 5 minutes. The 0s and 20ms cells still run.
+            bench_skip: ["^BenchmarkCatchupSubtreeDataPrefetchLatency$/^latency=200ms$"]
+          # 117 s
+          - group: blockvalidation-rest
+            packages: ./services/blockvalidation
+            bench_skip: [*blockvalidation_1, *blockvalidation_2]
+          # 71 s
+          - group: subtreevalidation-buffer-1
+            packages: ./services/subtreevalidation
+            bench_filter: &subtreevalidation_buffer_1 "^(Benchmark_BufferPoolAllocation|Benchmark_SubtreeDataDeserializationWithBufferSizes|Benchmark_PooledVsNonPooled)$"
+          # 69 s
+          - group: subtreevalidation-buffer-rest
             packages: ./services/subtreevalidation
             bench_filter: "Benchmark_Buffer|Benchmark_Subtree|Benchmark_Pool|Benchmark_Memory"
-          - group: subtreevalidation-cache
+            bench_skip: [*subtreevalidation_buffer_1]
+          # 117 s
+          - group: subtreevalidation-cache-1
+            packages: ./services/subtreevalidation
+            bench_filter: &subtreevalidation_cache_1 "^(BenchmarkProcessTxMetaUsingCache_VariableConcurrency)$"
+            # Its 4 and 8 goroutine cells drift between two runs of the same code. At 300ms, 3 of
+            # 12 same-code runs flagged one of them by 13 to 18%; at 1s, none of 12 moved over 6%.
+            benchtime: 1s
+          # 98 s
+          - group: subtreevalidation-cache-rest
             packages: ./services/subtreevalidation
             bench_filter: "BenchmarkProcessTxMeta|Benchmark_prepareTxs"
-          - group: subtreevalidation-sizing
+            bench_skip: [*subtreevalidation_cache_1]
+          # 82 s
+          - group: subtreevalidation-sizing-1
+            packages: ./services/subtreevalidation
+            bench_filter: &subtreevalidation_sizing_1 "^(BenchmarkBlockSizeScaling)$"
+            # Each op takes 2µs to 2ms, so 100ms still runs 50 or more iterations of it.
+            benchtime: 100ms
+            count: 6
+          # 62 s
+          - group: subtreevalidation-sizing-rest
             packages: ./services/subtreevalidation
             bench_filter: "BenchmarkSubtreeSizes|BenchmarkBlockSizeScaling|BenchmarkSubtreeAllocations|BenchmarkSubtreeProcessor|BenchmarkStreamingProcessor"
-            # Each op takes 2µs to 2ms, so 100ms still runs 50 or more iterations of it. benchstat
-            # needs 4 samples a side to call any difference at p < 0.05 and 6 for a confidence
-            # interval; at the default count of 3 it reports every change as "~".
+            bench_skip: [*subtreevalidation_sizing_1]
+            # As subtreevalidation-sizing-1 above.
             benchtime: 100ms
             count: 6
           - group: blockchain
@@ -147,6 +243,13 @@ jobs:
             i=$((i + 1))
           done
 
+      # The run step below asks compare-benchmarks, as the report job will, which rows it
+      # flags. Built here so nothing compiles while benchmarks are timed.
+      - name: Build the flag check
+        run: |
+          go install "$BENCHSTAT"
+          go build -o "$RUNNER_TEMP/compare-benchmarks" ./cmd/compare-benchmarks
+
       # Fails when a benchmark function or one of its closures (where b.Run loops live) does
       # not start on a 64-byte boundary, so an edit or a toolchain that drops -funcalign=64
       # shows up here. In these cgo-linked binaries nm prints Go functions as t, not T.
@@ -174,8 +277,12 @@ jobs:
       # ran before the other, every false flag measured on same-code runs read the first
       # side as slower, and CI always ran the PR side first.
       - name: Run benchmarks, alternating PR and base
+        env:
+          BENCH_FILTER: ${{ matrix.bench_filter || '.' }}
+          # The anchored lists of the group's other parts, joined into one alternation; empty
+          # (skip nothing) for a group that is not split.
+          BENCH_SKIP: ${{ matrix.bench_skip && join(matrix.bench_skip, '|') || '' }}
         run: |
-          BENCH_FILTER="${{ matrix.bench_filter || '.' }}"
 
           # $1: pr or main, the binaries to run; $2: that side's source root; $3: output file.
           run_side() {
@@ -185,18 +292,74 @@ jobs:
               i=$((i + 1))
               # go test -c writes no binary for a package without test files.
               [ -x "$bin" ] || continue
-              (cd "$2/$pkg" && "$bin" -test.bench="$BENCH_FILTER" -test.benchmem \
-                -test.benchtime=${{ matrix.benchtime || '1s' }} -test.short -test.timeout=25m \
+              (cd "$2/$pkg" && "$bin" -test.bench="$BENCH_FILTER" -test.skip="$BENCH_SKIP" -test.benchmem \
+                -test.benchtime=${{ matrix.benchtime || '300ms' }} -test.short -test.timeout=25m \
                 -test.count=1 -test.run='^$') | tee -a "$3"
+              # The pipeline's status is tee's, so read the binary's own. A PR-side failure
+              # fails the job. A base-side one only warns: the base is main, and a PR that
+              # fixes a benchmark broken on main would otherwise fail its own job.
+              status=${PIPESTATUS[0]}
+              if [ "$status" -ne 0 ]; then
+                if [ "$1" = pr ]; then
+                  echo "::error::benchmark binary for $pkg exited $status on the PR side"
+                  exit "$status"
+                fi
+                echo "::warning::benchmark binary for $pkg exited $status on the base side, so its base results are incomplete"
+              fi
             done
           }
 
-          for round in $(seq ${{ matrix.count || 3 }}); do
+          for round in $(seq ${{ matrix.count || 6 }}); do
             echo "::group::round $round"
             run_side pr . "pr-${{ matrix.group }}.txt"
             run_side main main "main-${{ matrix.group }}.txt"
             echo "::endgroup::"
           done
+
+          # Fail when no benchmark on the PR side finished a timed run, for example a part
+          # whose list names only benchmarks that were renamed or deleted.
+          if ! grep -q ' ns/op' "pr-${{ matrix.group }}.txt"; then
+            echo "::error::no benchmark result in group ${{ matrix.group }}"
+            exit 1
+          fi
+
+          # Same-code runs put about 4% of rows at p < 0.05 by chance, and a noisy row whose
+          # medians then differ by over 10% is flagged. So a flagged row is measured again
+          # here, the same number of alternating rounds, and its new samples replace its first
+          # ones, so the report flags it only if both measurements flag it the same way. Two
+          # cases keep the first samples: over 20 flagged rows in the part, read as a real
+          # change, and a second run that produces no such row.
+          g=${{ matrix.group }}
+          "$RUNNER_TEMP/compare-benchmarks" -baseline "main-$g.txt" -current "pr-$g.txt" \
+            -output /dev/null -flagged flagged.txt > /dev/null || true
+          if [ ! -f flagged.txt ]; then
+            echo "::error::compare-benchmarks wrote no list of flagged rows"
+            exit 1
+          fi
+          if [ "$(wc -l < flagged.txt)" -gt 20 ]; then
+            echo "::notice::$g: $(wc -l < flagged.txt) rows flagged, kept without a second measurement"
+          else
+            # The list is read on fd 3, so a benchmark that reads stdin cannot eat it.
+            while IFS=$'\t' read -r name pattern direction <&3; do
+              : > pr-again.txt
+              : > main-again.txt
+              for round in $(seq ${{ matrix.count || 6 }}); do
+                BENCH_FILTER="$pattern" run_side pr . pr-again.txt
+                BENCH_FILTER="$pattern" run_side main main main-again.txt
+              done
+              # Changes neither side's file unless both second runs produced the row.
+              if "$RUNNER_TEMP/compare-benchmarks" -replace-row "$name" \
+                -baseline "main-$g.txt" -baseline-again main-again.txt \
+                -current "pr-$g.txt" -current-again pr-again.txt; then
+                echo "$name" >> "measured-twice-$g.txt"
+                echo "::notice::$g: measured $name, first $direction, a second time"
+              else
+                echo "::warning::$g: kept the first samples of $name"
+              fi
+            done 3< flagged.txt
+          fi
+          # The report job reads each row's first direction, to require the same one again.
+          mv flagged.txt "flagged-$g.txt"
 
       - name: Upload results
         if: always()
@@ -206,6 +369,8 @@ jobs:
           path: |
             pr-${{ matrix.group }}.txt
             main-${{ matrix.group }}.txt
+            measured-twice-${{ matrix.group }}.txt
+            flagged-${{ matrix.group }}.txt
           retention-days: 30
 
   report:
@@ -226,14 +391,11 @@ jobs:
           go-version: ${{ env.GO_VERSION }}
           cache: false
 
-      # Benchmarks run -bench without -race: module cache only.
-      - name: Restore Go caches
-        uses: ./.github/actions/go-cache
-        with:
-          build_cache: 'false'
-
+      # No Go cache restore: this job builds only compare-benchmarks and benchstat, which
+      # fetch their few modules from the module proxy, where restoring the whole 1.7 GB
+      # module cache took about 30 s of this job's 60.
       - name: Install benchstat
-        run: go install golang.org/x/perf/cmd/benchstat@v0.0.0-20260615155930-9e4b9ddef5b6
+        run: go install "$BENCHSTAT"
 
       - name: Download all benchmark results
         uses: actions/download-artifact@v4
@@ -241,8 +403,19 @@ jobs:
           pattern: bench-*
           merge-multiple: true
 
+      # A split group's parts must not overlap: a benchmark that ran in two parts would
+      # reach benchstat with twice the samples. Fail if any package and benchmark name
+      # appears in more than one group's file.
       - name: Merge benchmark outputs
         run: |
+          dups=$(for f in pr-*.txt; do
+            awk '/^pkg: /{pkg=$2} /^Benchmark/{name=$1; sub(/-[0-9]+$/, "", name); print pkg, name}' "$f" | sort -u
+          done | sort | uniq -d)
+          if [ -n "$dups" ]; then
+            echo "::error::benchmarks that ran in more than one group: $dups"
+            exit 1
+          fi
+
           cat pr-*.txt > pr-benchmark-output.txt
           cat main-*.txt > main-benchmark-output.txt
           echo "PR benchmarks: $(grep -c '^Benchmark' pr-benchmark-output.txt) results"
@@ -257,10 +430,14 @@ jobs:
           test -n "$sha"
           echo "value=$sha" >> "$GITHUB_OUTPUT"
 
+      # first-flags.txt lists what each bench job's first measurement flagged, so a row is
+      # flagged only if its second measurement flags it in the same direction.
       - name: Compare benchmarks
         id: compare
         run: |
+          cat flagged-*.txt > first-flags.txt 2> /dev/null || true
           go run ./cmd/compare-benchmarks \
+            -first-flags first-flags.txt \
             -baseline main-benchmark-output.txt \
             -current pr-benchmark-output.txt \
             -output benchmark-report.md \
@@ -270,6 +447,18 @@ jobs:
             -current-sha "${{ github.sha }}" \
             -baseline-ref "${{ github.event.pull_request.base.ref }}" \
             -current-ref "PR-${{ github.event.pull_request.number }}"
+
+      # Names the rows measured twice, so a reader can tell a flag that held on a second
+      # measurement from one that cleared.
+      - name: List rows measured twice
+        if: always()
+        run: |
+          if cat measured-twice-*.txt > measured-twice.txt 2> /dev/null && [ -s measured-twice.txt ]; then
+            {
+              echo
+              echo "Measured a second time after a first flag, and reported from the second: $(sort measured-twice.txt | paste -sd, - | sed 's/,/, /g')"
+            } >> benchmark-report.md
+          fi
 
       - name: Display report
         if: always()

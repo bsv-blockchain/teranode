@@ -76,9 +76,10 @@ const (
 	ReasonNotLoaded       = "not_loaded"
 	ReasonNoRows          = "no_rows"
 	ReasonSpenderUnread   = "spender_unread"
-	// ReasonCoinbase is a coinbase parent no row takes. In Phase 1 a coinbase takes an ordinary
-	// leased position after its block's rows are committed, so no row lists it and the rule cannot
-	// say it is settled; the reserved coinbase lane is Phase 2. It keeps, as any cannot_judge does.
+	// ReasonCoinbase is a coinbase parent with a valid position outside the coinbase lane that no
+	// loaded row or the floor takes: one stored before coinbases took the coinbase lane, or one the
+	// seeder imported. The mined step does not list such a position, so the rule cannot say it is
+	// unmined. It keeps, as any cannot_judge does.
 	ReasonCoinbase = "coinbase"
 )
 
@@ -90,9 +91,29 @@ const (
 
 // PruneSpender is one spent output's spender as its slot names it.
 type PruneSpender struct {
+	// Hash is the spender's txid, where the store reads it; zero on Aerospike, whose rule reads only
+	// the slot positions, so the log names the spender by Output.
 	Hash chainhash.Hash
+	// Output is the parent's output the spender spent, UnknownOutput when the store cannot say which.
+	Output uint32
 	// Pos is the spender's packed lane position the slot holds, lane.None for none.
 	Pos uint64
+}
+
+// UnknownOutput is a PruneSpender's Output when the store knows a spender with no position exists
+// but not which output it spent.
+const UnknownOutput = ^uint32(0)
+
+// name names the spender in the disagreement log: its txid where the store read it, else its output.
+func (s PruneSpender) name() string {
+	switch {
+	case s.Hash != chainhash.Hash{}:
+		return s.Hash.String()
+	case s.Output == UnknownOutput:
+		return "an output with no position"
+	default:
+		return fmt.Sprintf("output %d", s.Output)
+	}
 }
 
 // PruneCandidate is one record today's pruner decided on: the parent and the spender of every spent
@@ -106,7 +127,7 @@ type PruneCandidate struct {
 	// Conflicting is a conflict loser, which today deletes by its delete-at height and the lane rule
 	// keeps, since no main-chain block takes it.
 	Conflicting bool
-	// Coinbase is a coinbase parent, which no Phase 1 row lists (ReasonCoinbase).
+	// Coinbase is a coinbase parent, for the parent's ReasonCoinbase (see position).
 	Coinbase bool
 	// Unread is set when some of the parent's slots could not be read, such as an Aerospike page
 	// another worker deleted first: the lane rule cannot say every spender is settled.
@@ -178,10 +199,23 @@ var lanesNames = [3]string{PruneDelete, PruneKeep, PruneCannotJudge}
 
 // pruneDecider is the position that decided a verdict, for the disagreement log.
 type pruneDecider struct {
-	who    string
-	hash   chainhash.Hash
-	pos    uint64
-	answer lane.Answer
+	who string
+	// spender is the spender that decided, nil for the parent.
+	spender *PruneSpender
+	pos     uint64
+	answer  lane.Answer
+}
+
+// name names who decided, for the log: a settled verdict has no decider.
+func (d pruneDecider) name(c *PruneCandidate) string {
+	switch {
+	case d.who == "":
+		return chainhash.Hash{}.String()
+	case d.spender == nil:
+		return c.Parent.String()
+	default:
+		return d.spender.name()
+	}
 }
 
 // PruneJudge judges one batch of pruning decisions against one snapshot of the index, so a batch is
@@ -199,8 +233,12 @@ type PruneJudge struct {
 	// verdicts counts by today, lanes and reason.
 	verdicts [3][3][numReasons]uint64
 	vias     [3]uint64
-	reads    map[string]uint64
-	unjudged map[string]uint64
+	// checkpointSpenders counts spenders taken as settled by lane.CheckpointSpender, a lookup that
+	// needs no index.
+	checkpointSpenders uint64
+	reads              map[string]uint64
+	unjudged           map[string]uint64
+	slotChecks         map[string]uint64
 	// elapsed is the time the store reported in the lane rule (Time).
 	elapsed time.Duration
 	// gateKeys are the disagreement log's keys for this store, today-only then lanes-only.
@@ -236,8 +274,18 @@ func (r *Reader) PruneJudge(store string, retention uint32) *PruneJudge {
 // no clock except to rate-limit a disagreement's log line: the store times each batch it judges, the
 // decoding of the candidates included (Time).
 func (j *PruneJudge) Judge(today PruneToday, c *PruneCandidate) PruneVerdict {
+	v, _ := j.JudgeSpender(today, c)
+
+	return v
+}
+
+// JudgeSpender is Judge that also returns the spender that kept the parent when the reason is
+// spender_unmined, nil otherwise; it points into c.Spenders. A store may check that its slot names
+// the spender record's own position (SlotChecks): a slot left at a position its spender burned when
+// two validators raced keeps the parent for good, since no block ever takes it.
+func (j *PruneJudge) JudgeSpender(today PruneToday, c *PruneCandidate) (PruneVerdict, *PruneSpender) {
 	if j == nil {
-		return PruneVerdict{}
+		return PruneVerdict{}, nil
 	}
 
 	lanes, reason, d := j.decide(c)
@@ -253,7 +301,11 @@ func (j *PruneJudge) Judge(today PruneToday, c *PruneCandidate) PruneVerdict {
 		j.logDisagreement(1, c, v, d)
 	}
 
-	return v
+	if reason == reasonSpenderUnmined {
+		return v, d.spender
+	}
+
+	return v, nil
 }
 
 // decide is the lane rule: the lanes index, the reason and the position that decided.
@@ -267,23 +319,25 @@ func (j *PruneJudge) decide(c *PruneCandidate) (int, pruneReason, pruneDecider) 
 		keepBy, cannotBy pruneDecider
 	)
 
-	judge := func(spender bool, hash chainhash.Hash, pos uint64, coinbase bool) {
-		reason, a := j.position(spender, pos, coinbase)
+	// s is the spender judged; the parent's verdict passes nil.
+	judge := func(s *PruneSpender, pos uint64, coinbase bool) {
+		reason, a := j.position(s != nil, pos, coinbase)
+		who := whoName(s != nil)
 
 		switch {
 		case reason == reasonNone:
 		case reason.cannotJudge():
 			if cannot == reasonNone {
-				cannot, cannotBy = reason, pruneDecider{whoName(spender), hash, pos, a}
+				cannot, cannotBy = reason, pruneDecider{who, s, pos, a}
 			}
 		default:
 			if keep == reasonNone {
-				keep, keepBy = reason, pruneDecider{whoName(spender), hash, pos, a}
+				keep, keepBy = reason, pruneDecider{who, s, pos, a}
 			}
 		}
 	}
 
-	judge(false, c.Parent, c.ParentPos, c.Coinbase)
+	judge(nil, c.ParentPos, c.Coinbase)
 
 	if c.Conflicting && (keep == reasonParentUnmined || keep == reasonParentOffChain) {
 		keep = reasonConflicting
@@ -303,7 +357,7 @@ func (j *PruneJudge) decide(c *PruneCandidate) (int, pruneReason, pruneDecider) 
 		}
 
 		last = c.Spenders[i].Pos
-		judge(true, c.Spenders[i].Hash, c.Spenders[i].Pos, false)
+		judge(&c.Spenders[i], c.Spenders[i].Pos, false)
 	}
 
 	switch {
@@ -327,8 +381,16 @@ func whoName(spender bool) string {
 }
 
 // position judges one position: reasonNone when settled, else why it is not or cannot be judged.
-// coinbase is set for a coinbase parent, which no row lists.
+// coinbase is set for a coinbase parent: a valid position outside the coinbase lane that no row
+// or the floor takes, on or off the main chain, is answered reasonCoinbase rather than unmined.
 func (j *PruneJudge) position(spender bool, pos uint64, coinbase bool) (pruneReason, lane.Answer) {
+	// A spender quick validation stored no record for, in a block at or below the highest
+	// checkpoint, which cannot be reorged (lane.CheckpointSpender).
+	if spender && pos == lane.CheckpointSpender {
+		j.checkpointSpenders++
+		return reasonNone, lane.Answer{}
+	}
+
 	if !lane.Valid(pos) {
 		return reasonNoPosition, lane.Answer{}
 	}
@@ -353,7 +415,7 @@ func (j *PruneJudge) position(spender bool, pos uint64, coinbase bool) (pruneRea
 		return unsettledBase(spender) + kindOffChain, a
 	}
 
-	if coinbase {
+	if UnjudgedCoinbase(coinbase, pos) {
 		return reasonCoinbase, a
 	}
 
@@ -379,6 +441,44 @@ func (j *PruneJudge) Reads(kind string, n int) {
 	}
 
 	j.reads[kind] += uint64(n) //nolint:gosec // n is positive
+}
+
+// What a store found when it checked an unmined spender's slot against the spender's record
+// (SlotChecks).
+const (
+	// SlotCheckMatch: the spender's record holds the position its slot names.
+	SlotCheckMatch = "match"
+	// SlotCheckMismatch: the spender's record holds another position, so the slot names one its
+	// spender burned, and lists no owed move for it. Counted, never repaired.
+	SlotCheckMismatch = "mismatch"
+	// SlotCheckOwed: the spender's record holds another position and lists the slot's input among
+	// the slot moves its create recorded as owed, so the pruner moves the slot to the record's
+	// position.
+	SlotCheckOwed = "owed"
+	// SlotCheckNoRecord: the slot's spender has no record.
+	SlotCheckNoRecord = "no_record"
+	// SlotCheckNoPosition: the spender's record holds no position, as one written before lane
+	// positions does.
+	SlotCheckNoPosition = "no_position"
+	// SlotCheckUnread: the slot's spender or its record could not be read.
+	SlotCheckUnread = "unread"
+	// SlotCheckParentDeleted: today's rule deleted the parent before the check, so the slot's spender
+	// was not read. At shadow this is most spender_unmined verdicts: a parent today deletes at its
+	// delete-at height whatever its slots say.
+	SlotCheckParentDeleted = "parent_deleted"
+)
+
+// SlotChecks counts n checks of an unmined spender's slot against its record, by outcome.
+func (j *PruneJudge) SlotChecks(outcome string, n int) {
+	if j == nil || n <= 0 {
+		return
+	}
+
+	if j.slotChecks == nil {
+		j.slotChecks = map[string]uint64{}
+	}
+
+	j.slotChecks[outcome] += uint64(n) //nolint:gosec // n is positive
 }
 
 // Unjudged counts n records today decided on that the lane rule did not judge, by reason.
@@ -440,12 +540,20 @@ func (j *PruneJudge) Done() {
 		}
 	}
 
+	if j.checkpointSpenders > 0 {
+		prometheusLanePrunerLookups.WithLabelValues(j.store, lanePrunerViaCheckpoint).Add(float64(j.checkpointSpenders))
+	}
+
 	for kind, n := range j.reads {
 		prometheusLanePrunerReads.WithLabelValues(j.store, kind).Add(float64(n))
 	}
 
 	for reason, n := range j.unjudged {
 		prometheusLanePrunerUnjudged.WithLabelValues(j.store, reason).Add(float64(n))
+	}
+
+	for outcome, n := range j.slotChecks {
+		prometheusLanePrunerSlotChecks.WithLabelValues(j.store, outcome).Add(float64(n))
 	}
 
 	prometheusLanePrunerSeconds.WithLabelValues(j.store).Add(j.elapsed.Seconds())
@@ -474,11 +582,11 @@ func (j *PruneJudge) logDisagreement(which int, c *PruneCandidate, v PruneVerdic
 		}
 
 		sl, sp := lane.Unpack(s.Pos)
-		fmt.Fprintf(&spenders, " %s at lane %d position %d", s.Hash.String(), sl, sp)
+		fmt.Fprintf(&spenders, " %s at lane %d position %d", s.name(), sl, sp)
 	}
 
 	j.r.logger.Warnf("[lanereader] pruner %s %s (log line %d): parent %s at lane %d position %d, conflicting=%t; lanes %s (%s), decided by %s %s at lane %d position %d: mined=%t via %s block %d height %d; spenders:%s; index tip %d anchor %d start %d, depth %d",
 		j.store, direction, n, c.Parent.String(), pl, pp, c.Conflicting, v.Lanes, v.Reason,
-		d.who, d.hash.String(), dl, dp, d.answer.Mined, d.answer.Via, d.answer.BlockID, d.answer.Height,
+		d.who, d.name(c), dl, dp, d.answer.Mined, d.answer.Via, d.answer.BlockID, d.answer.Height,
 		spenders.String(), j.snap.TipHeight(), j.snap.AnchorHeight(), j.snap.StartHeight(), j.depth)
 }

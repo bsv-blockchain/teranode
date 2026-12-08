@@ -687,6 +687,19 @@ func (w *BlockchainStore) InsertLaneConversionSegment(p0 context.Context, p1 lan
 	return r0
 }
 
+func (w *BlockchainStore) InsertLaneFloors(p0 context.Context, p1 uint32, p2 []lane.Floor) (r0 error) {
+	c := w.plan.enter(p0, StoreBlockchainStore, "InsertLaneFloors", true, p1, p2)
+	if err := c.before(); err != nil {
+		r0 = c.after(err)
+		return r0
+	}
+
+	r0 = w.inner.InsertLaneFloors(p0, p1, p2)
+	r0 = c.after(r0)
+
+	return r0
+}
+
 func (w *BlockchainStore) InsertLaneMapRows(p0 context.Context, p1 uint32, p2 []lane.MapRow) (r0 error) {
 	c := w.plan.enter(p0, StoreBlockchainStore, "InsertLaneMapRows", true, p1, p2)
 	if err := c.before(); err != nil {
@@ -765,6 +778,45 @@ func (w *BlockchainStore) LaneConversionSegments(p0 context.Context) (r0 []lane.
 	return r0, r1
 }
 
+func (w *BlockchainStore) LaneFloor(p0 context.Context, p1 uint8, p2 uint32) (r0 *lane.StoredFloor, r1 error) {
+	c := w.plan.enter(p0, StoreBlockchainStore, "LaneFloor", true, p1, p2)
+	if err := c.before(); err != nil {
+		r1 = c.after(err)
+		return r0, r1
+	}
+
+	r0, r1 = w.inner.LaneFloor(p0, p1, p2)
+	r1 = c.after(r1)
+
+	return r0, r1
+}
+
+func (w *BlockchainStore) LaneFloorAnchors(p0 context.Context, p1 uint32) (r0 []lane.FloorAnchor, r1 error) {
+	c := w.plan.enter(p0, StoreBlockchainStore, "LaneFloorAnchors", true, p1)
+	if err := c.before(); err != nil {
+		r1 = c.after(err)
+		return r0, r1
+	}
+
+	r0, r1 = w.inner.LaneFloorAnchors(p0, p1)
+	r1 = c.after(r1)
+
+	return r0, r1
+}
+
+func (w *BlockchainStore) LaneGrantAtOrAbove(p0 context.Context, p1 uint32) (r0 lane.CapGrant, r1 bool, r2 error) {
+	c := w.plan.enter(p0, StoreBlockchainStore, "LaneGrantAtOrAbove", true, p1)
+	if err := c.before(); err != nil {
+		r2 = c.after(err)
+		return r0, r1, r2
+	}
+
+	r0, r1, r2 = w.inner.LaneGrantAtOrAbove(p0, p1)
+	r2 = c.after(r2)
+
+	return r0, r1, r2
+}
+
 func (w *BlockchainStore) LaneMapRows(p0 context.Context, p1 uint32) (r0 []lane.MapRow, r1 error) {
 	c := w.plan.enter(p0, StoreBlockchainStore, "LaneMapRows", true, p1)
 	if err := c.before(); err != nil {
@@ -778,14 +830,14 @@ func (w *BlockchainStore) LaneMapRows(p0 context.Context, p1 uint32) (r0 []lane.
 	return r0, r1
 }
 
-func (w *BlockchainStore) LaneMapRowsEndingAbove(p0 context.Context, p1 uint8, p2 uint64) (r0 []lane.BlockMapRow, r1 error) {
-	c := w.plan.enter(p0, StoreBlockchainStore, "LaneMapRowsEndingAbove", true, p1, p2)
+func (w *BlockchainStore) LaneMapRowsEndingAbove(p0 context.Context, p1 uint8, p2 uint64, p3 uint32) (r0 []lane.BlockMapRow, r1 error) {
+	c := w.plan.enter(p0, StoreBlockchainStore, "LaneMapRowsEndingAbove", true, p1, p2, p3)
 	if err := c.before(); err != nil {
 		r1 = c.after(err)
 		return r0, r1
 	}
 
-	r0, r1 = w.inner.LaneMapRowsEndingAbove(p0, p1, p2)
+	r0, r1 = w.inner.LaneMapRowsEndingAbove(p0, p1, p2, p3)
 	r1 = c.after(r1)
 
 	return r0, r1

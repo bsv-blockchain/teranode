@@ -96,7 +96,15 @@ type NewSubtreeRequest struct {
 	SkipNotification  bool                                                    // Whether to skip notification to the network
 	ErrChan           chan error                                              // Channel for error reporting
 	OnStorageComplete func()                                                  // Called when storage completes to trigger cleanup
+	Result            chan StoreResult                                        // Optional: receives the final outcome of the store, once; the caller makes it buffered (capacity 1)
+	Class             StoreClass                                              // Chain (default) or Snapshot; only with a StoreQueue
+	AnnounceOnly      bool                                                    // Announce an already stored subtree without storing it; only with a StoreQueue
 	Release           func()                                                  // Called once the request's work has ended; requests still queued when the context ends are not released, and Stop closes their subtrees; nil when nothing is held
+
+	superseded *atomic.Bool // set by reset() when the state this request was built from is retired; see Superseded
+
+	answered func(err error)            // set by a StoreQueue: see Answered
+	settled  func(res StoreResult) bool // set by a StoreQueue: see Settled
 }
 
 // Done tells the processor the work for this request has ended, so the subtree it held
@@ -120,6 +128,10 @@ type reorgBlocksRequest struct {
 
 	// moveForwardBlocks contains blocks that need to be added to form the new chain
 	moveForwardBlocks []*model.Block
+
+	// tipSeenAt is when the block-announcement pass behind this reorg started; zero when the caller
+	// did not say.
+	tipSeenAt time.Time
 
 	// errChan receives any error encountered during reorganization
 	errChan chan error
@@ -223,6 +235,10 @@ type SubtreeProcessor struct {
 	droppedMu    sync.Mutex
 	droppedTxs   map[chainhash.Hash]struct{}
 	droppedCount atomic.Int64
+
+	// strandedHeld is the held-back transactions a move-back dropped because their parent was not
+	// emitted, kept for the reorg that marks them. Guarded by droppedMu.
+	strandedHeld []chainhash.Hash
 
 	// recentMined holds the transaction sets of the blocks block assembly moved forward onto
 	// in the last blockassembly_minedTxSetRetention, so a late hand-off of a transaction one
@@ -341,6 +357,9 @@ type SubtreeProcessor struct {
 
 	// newSubtreeChan receives notifications about new subtrees
 	newSubtreeChan chan NewSubtreeRequest
+
+	// supersedeFlag is shared by the store requests made since the last reset; see supersedeStoreRequests
+	supersedeFlag atomic.Pointer[atomic.Bool]
 
 	// chainedSubtrees stores the ordered list of completed subtrees
 	// chainedSubtreesMu protects chainedSubtrees from races between Stop() and retireChainedSubtrees()
@@ -493,6 +512,20 @@ type SubtreeProcessor struct {
 	// txMapDirs, when non-empty, enables disk-backed DiskTxMap across these directories.
 	txMapDirs []string
 
+	// storedSet, when set, makes every mining template stop at the first chained subtree whose
+	// root is not in it (blockassembly_storedPrefixTemplate). Nil publishes the whole chain.
+	storedSet *StoredSet
+
+	// storeQueue, when set, takes every store request instead of newSubtreeChan, so that no send
+	// blocks the processor (blockassembly_storedPrefixTemplate). Nil keeps the blocking send.
+	storeQueue *StoreQueue
+
+	// storedCut is the last result of GetPrecomputedMiningData's cut.
+	storedCut atomic.Pointer[storedCut]
+
+	// prefixWatch is the state of maintainStoredPrefix. Owned by the processor goroutine.
+	prefixWatch storedPrefixWatch
+
 	// txMetaEvictor publishes txmeta DELETEs for txs this processor's conflict
 	// processing marks conflicting. Nil when the txmeta topic is not configured.
 	txMetaEvictor *TxMetaEvictor
@@ -510,6 +543,11 @@ type SubtreeProcessor struct {
 	// It is non-nil only while reorgBlocks moves its forward blocks, so no other block move records
 	// anything. Only the processor goroutine touches it.
 	reorgForwardTxMapSubtrees []chainhash.Hash
+
+	// reorgTipSeenAt is when the block-announcement pass behind the running Reorg request started,
+	// zero when the request did not say. The processor loop sets it around reorgBlocks
+	// and only the processor goroutine reads it.
+	reorgTipSeenAt time.Time
 
 	// diskTxMapShadow is the inactive half of the double-buffered disk-backed
 	// currentTxMap, mirroring currentTxMapShadow for the in-memory path. It is
@@ -613,6 +651,10 @@ type SubtreeProcessor struct {
 	// clock is the source of wall time for codepaths that need a deterministic
 	// substitute in tests (validFromMillis calculations). Replaced in tests.
 	clock clock
+
+	// phases times the phases of the fork reorg or reset that is running, and is nil otherwise
+	// (see phaseTimer). Processor goroutine only.
+	phases *phaseTimer
 
 	// lastDequeueMillis holds the wall-clock Unix milliseconds of the most
 	// recent pass through the default: dequeue branch of the Start() select
@@ -963,6 +1005,17 @@ func (stp *SubtreeProcessor) Start(ctx context.Context) {
 				}
 			}()
 
+			// The stored-prefix upkeep runs on a timer of its own; with no stored set the channel
+			// is nil and the case never fires.
+			var storedPrefixTick <-chan time.Time
+
+			if stp.storedSet != nil {
+				ticker := time.NewTicker(stp.prefixWatch.tickEvery)
+				defer ticker.Stop()
+
+				storedPrefixTick = ticker.C
+			}
+
 			// Phase 1: Dequeue multiple batches
 			dequeueBatches := make([]*TxBatch, 0, maxBatchesPerIteration)
 
@@ -1003,30 +1056,31 @@ func (stp *SubtreeProcessor) Start(ctx context.Context) {
 						send := NewSubtreeRequest{
 							Subtree:     incompleteSubtree,
 							ParentTxMap: stp.currentTxMap,
+							superseded:  stp.supersedeToken(),
 							DeletedTxs:  stp.deletedTxs,
 							ErrChan:     make(chan error),
+							Class:       StoreClassSnapshot,
 							OnStorageComplete: func() {
 								stp.cleanupDeletedTxs(incompleteSubtree)
 							},
 						}
 
 						// Send announcement, respecting context cancellation
-						select {
-						case stp.newSubtreeChan <- send:
-							// Wait for a response to ensure proper synchronization.
-							// This prevents race conditions when mining initial blocks and running coinbase splitter together.
-							// Without this wait, getMiningCandidate creates subtrees in the background while
-							// submitMiningSolution tries to setDAH on subtrees that might not yet exist.
-							select {
-							case <-send.ErrChan:
-								// Announcement completed, reset timer
-								stp.resetAnnouncementTicker()
-							case <-processorCtx.Done():
-								// Context cancelled while waiting for response
-								return
-							}
-						case <-processorCtx.Done():
+						if stp.sendNewSubtree(processorCtx, send) != nil {
 							// Context cancelled while trying to send
+							return
+						}
+
+						// Wait for a response to ensure proper synchronization.
+						// This prevents race conditions when mining initial blocks and running coinbase splitter together.
+						// Without this wait, getMiningCandidate creates subtrees in the background while
+						// submitMiningSolution tries to setDAH on subtrees that might not yet exist.
+						select {
+						case <-send.ErrChan:
+							// Announcement completed, reset timer
+							stp.resetAnnouncementTicker()
+						case <-processorCtx.Done():
+							// Context cancelled while waiting for response
 							return
 						}
 					}
@@ -1088,7 +1142,9 @@ func (stp *SubtreeProcessor) Start(ctx context.Context) {
 						stp.setCurrentRunningState(StateReorg)
 						logger.Infof("[SubtreeProcessor] reorgReq subtree processor: %d, %d", len(reorgReq.moveBackBlocks), len(reorgReq.moveForwardBlocks))
 
+						stp.reorgTipSeenAt = reorgReq.tipSeenAt
 						reorgErr := stp.reorgBlocks(processorCtx, reorgReq.moveBackBlocks, reorgReq.moveForwardBlocks)
+						stp.reorgTipSeenAt = time.Time{}
 						if reorgErr == nil {
 							// run on the next loop iteration so the caller is not held up by a resize
 							stp.blockMaxSizeCheckPending.Store(true)
@@ -1179,6 +1235,9 @@ func (stp *SubtreeProcessor) Start(ctx context.Context) {
 
 					stp.setCurrentRunningState(StateRunning)
 
+				case <-storedPrefixTick:
+					stp.maintainStoredPrefix(time.Now())
+
 				case <-stp.announcementTicker.C:
 					// Periodically announce the current subtree if it has transactions.
 					// Skip if the subtree is nearly full: a complete subtree is imminent and
@@ -1196,26 +1255,27 @@ func (stp *SubtreeProcessor) Start(ctx context.Context) {
 						send := NewSubtreeRequest{
 							Subtree:     incompleteSubtree,
 							ParentTxMap: stp.currentTxMap,
+							superseded:  stp.supersedeToken(),
 							DeletedTxs:  stp.deletedTxs,
 							ErrChan:     make(chan error),
+							Class:       StoreClassSnapshot,
 							OnStorageComplete: func() {
 								stp.cleanupDeletedTxs(incompleteSubtree)
 							},
 						}
 
 						// Send announcement, but respect context cancellation
-						select {
-						case stp.newSubtreeChan <- send:
-							// Wait for response, also respecting context cancellation
-							select {
-							case <-send.ErrChan:
-								// Announcement completed
-							case <-processorCtx.Done():
-								// Context cancelled while waiting for response
-								return
-							}
-						case <-processorCtx.Done():
+						if stp.sendNewSubtree(processorCtx, send) != nil {
 							// Context cancelled while trying to send
+							return
+						}
+
+						// Wait for response, also respecting context cancellation
+						select {
+						case <-send.ErrChan:
+							// Announcement completed
+						case <-processorCtx.Done():
+							// Context cancelled while waiting for response
 							return
 						}
 					}
@@ -1498,7 +1558,8 @@ func (stp *SubtreeProcessor) incompleteSubtreeMiningData(ctx context.Context) (d
 	}
 
 	if !stp.storeIncompleteSnapshot(ctx, data.Subtrees[0], stp.currentTxMap) {
-		return nil, true
+		// a failed or retrying write is no cancellation: the caller stops the processor on one
+		return nil, ctx.Err() != nil
 	}
 
 	stp.resetAnnouncementTicker()
@@ -1537,18 +1598,40 @@ func (stp *SubtreeProcessor) storeIncompleteSnapshot(ctx context.Context, incomp
 	send := NewSubtreeRequest{
 		Subtree:     incompleteSubtree,
 		ParentTxMap: parentTxMap,
+		superseded:  stp.supersedeToken(),
 		ErrChan:     make(chan error, 1),
+		Class:       StoreClassSnapshot,
+	}
+
+	if stp.storeQueue != nil {
+		send.Result = make(chan StoreResult, 1)
+	}
+
+	if stp.sendNewSubtree(ctx, send) != nil {
+		return false
 	}
 
 	select {
-	case stp.newSubtreeChan <- send:
-		select {
-		case <-send.ErrChan:
-			return true
-		case <-ctx.Done():
-			return false
-		}
+	case <-send.ErrChan:
+		return stp.snapshotStored(send.Result)
 	case <-ctx.Done():
+		return false
+	}
+}
+
+// snapshotStored says whether a snapshot's store left its subtree in the store. ErrChan is answered
+// with nil whatever happened to the write, so with a store queue the answer is the typed result,
+// read after ErrChan: a write that failed is retried and has no result yet, and is not stored. Without
+// a queue ErrChan is all there is.
+func (stp *SubtreeProcessor) snapshotStored(result chan StoreResult) bool {
+	if stp.storeQueue == nil {
+		return true
+	}
+
+	select {
+	case r := <-result:
+		return r.SubtreeStored && r.Err == nil && !r.Cancelled
+	default:
 		return false
 	}
 }
@@ -1562,9 +1645,10 @@ type afterBlockSnapshot struct {
 	data        *PrecomputedMiningData
 	parentTxMap TxInpointsMap // captured on the processing goroutine
 
-	mu      sync.Mutex // guards pending and stored
-	pending chan error // ErrChan of the store request in flight, if any
-	stored  bool
+	mu            sync.Mutex // guards pending, pendingResult and stored
+	pending       chan error // ErrChan of the store request in flight, if any
+	pendingResult chan StoreResult
+	stored        bool
 }
 
 // storeOnce stores (and announces) the snapshot unless it already is,
@@ -1584,27 +1668,58 @@ func (a *afterBlockSnapshot) storeOnce(ctx context.Context, stp *SubtreeProcesso
 		return false
 	}
 
-	if a.pending == nil {
+	if a.pending == nil && a.pendingResult == nil {
 		send := NewSubtreeRequest{
 			Subtree:     a.data.Subtrees[0],
 			ParentTxMap: a.parentTxMap,
 			ErrChan:     make(chan error, 1), // the worker never blocks on a caller that gave up
+			Class:       StoreClassSnapshot,
 		}
 
+		if stp.storeQueue != nil {
+			send.Result = make(chan StoreResult, 1)
+		}
+
+		if stp.sendNewSubtree(ctx, send) != nil {
+			return false
+		}
+
+		a.pending, a.pendingResult = send.ErrChan, send.Result
+	}
+
+	if a.pending != nil {
 		select {
-		case stp.newSubtreeChan <- send:
-			a.pending = send.ErrChan
+		case err := <-a.pending:
+			a.pending = nil
+
+			if err != nil {
+				a.pendingResult = nil
+
+				stp.logger.Warnf("[SubtreeProcessor] error storing the after-block incomplete subtree snapshot: %v", err)
+
+				return false
+			}
+
+			if stp.storeQueue == nil {
+				a.stored = true
+
+				return true
+			}
 		case <-ctx.Done():
 			return false
 		}
 	}
 
+	// With a store queue ErrChan says only that the first attempt ended. A write that failed is
+	// retried, and the typed result is posted when the retries end: keep waiting for that request
+	// rather than sending another for every caller of an outage.
 	select {
-	case err := <-a.pending:
-		a.pending = nil
+	case r := <-a.pendingResult:
+		a.pendingResult = nil
 
-		if err != nil {
-			stp.logger.Warnf("[SubtreeProcessor] error storing the after-block incomplete subtree snapshot: %v", err)
+		if !r.SubtreeStored || r.Err != nil || r.Cancelled {
+			stp.logger.Warnf("[SubtreeProcessor] the after-block incomplete subtree snapshot was not stored")
+
 			return false
 		}
 
@@ -1807,6 +1922,12 @@ func (stp *SubtreeProcessor) reset(blockHeader *model.BlockHeader, moveBackBlock
 
 	ctx := context.Background()
 
+	// Times each phase: a failed fork reorg ends in a reset, so its cost is part of the reorg's
+	// (issue 2269).
+	defer stp.startPhases("reset", &err)()
+
+	stp.phases.count("pending", max(int(stp.TxCount())-1, 0)) //nolint:gosec // a count, far below MaxInt
+
 	// Read the moveBack blocks' conflicting nodes and check them against the
 	// moveForward blocks before anything below changes the UTXO store, so a
 	// subtree read failure aborts the reset with nothing applied. See
@@ -1826,6 +1947,8 @@ func (stp *SubtreeProcessor) reset(blockHeader *model.BlockHeader, moveBackBlock
 	if err != nil {
 		return errors.NewProcessingError("[SubtreeProcessor][reset] error checking conflicting nodes against moveForward blocks", err)
 	}
+
+	stp.phases.done("upfront_reads")
 
 	// Mark all currently-in-assembly transactions as NOT on longest chain before clearing state.
 	//
@@ -1908,6 +2031,8 @@ func (stp *SubtreeProcessor) reset(blockHeader *model.BlockHeader, moveBackBlock
 		}
 	}
 
+	stp.phases.done("mark_assembly")
+
 	// Clear current tx map before touching chainedSubtrees/currentSubtree
 	// below: retiring and replacing them is itself irreversible (the
 	// mmap-backed ones are closed/unmapped once retired), so checking
@@ -1923,6 +2048,7 @@ func (stp *SubtreeProcessor) reset(blockHeader *model.BlockHeader, moveBackBlock
 	// still populated fails reset outright instead of silently reloading on
 	// top of stale entries (SetIfNotExists would report them as "already
 	// exists" and drop the corresponding fresh reload data).
+	stp.supersedeStoreRequests()
 	stp.currentTxMap.Clear()
 
 	if diskMap, ok := stp.currentTxMap.(*DiskTxMap); ok {
@@ -2003,6 +2129,8 @@ func (stp *SubtreeProcessor) reset(blockHeader *model.BlockHeader, moveBackBlock
 
 	// reset tx count
 	stp.setTxCountFromSubtrees()
+
+	stp.phases.done("clear_and_retire")
 
 	// the processed conflicting hashes map keeps track of all the conflicting hashes we've already processed
 	// this is to avoid processing the same conflicting hash multiple times if it appears in multiple blocks
@@ -2097,6 +2225,8 @@ func (stp *SubtreeProcessor) reset(blockHeader *model.BlockHeader, moveBackBlock
 		}
 		_ = g.Wait()
 	}
+
+	stp.phases.done("move_back")
 
 	// fast-forward reset: coinbase-only UTXO processing for checkpoint-trusted blocks
 	if useFastForwardReset {
@@ -2257,6 +2387,8 @@ func (stp *SubtreeProcessor) reset(blockHeader *model.BlockHeader, moveBackBlock
 		}
 	}
 
+	stp.phases.done("move_forward")
+
 	// persist the current state — only needed when there are NO moveForward blocks
 	// (moveForward blocks are now finalized individually in the loop above)
 	if len(moveForwardBlocks) == 0 && len(moveBackBlocks) > 0 {
@@ -2282,6 +2414,8 @@ func (stp *SubtreeProcessor) reset(blockHeader *model.BlockHeader, moveBackBlock
 		}
 	}
 
+	stp.phases.done("post_process")
+
 	// dequeue all batches enqueued up to the time anchor below. Batches
 	// arriving concurrently after this anchor (e.g. fresh producer
 	// enqueues during the reset) are intentionally left in the queue.
@@ -2298,6 +2432,8 @@ func (stp *SubtreeProcessor) reset(blockHeader *model.BlockHeader, moveBackBlock
 		// dropped, so nothing will count it
 		stp.queue.settle(int64(len(batch.nodes)))
 	}
+
+	stp.phases.done("queue_discard")
 
 	// Both reset branches complete the finished forward intents of every moveForward block. An
 	// earlier failed acknowledgement can leave one pending, even on the fast-forward branch.
@@ -2325,6 +2461,8 @@ func (stp *SubtreeProcessor) reset(blockHeader *model.BlockHeader, moveBackBlock
 	if retireErr := utxostore.RetireConflictIntentsForBlocks(ctx, stp.utxoStore, moveBackHashes); retireErr != nil {
 		stp.logger.Errorf("[SubtreeProcessor][Reset] could not retire the forward conflict checklists of the moved-back blocks: %v", retireErr)
 	}
+
+	stp.phases.done("conflict_intents")
 
 	return nil
 }
@@ -3369,9 +3507,26 @@ func (stp *SubtreeProcessor) pinForStorage(st *subtreepkg.Subtree) func() {
 // the send completes, nil on success. Mirrors the context-aware sends in the
 // Start() select loop and reorgBlocks.
 func (stp *SubtreeProcessor) sendNewSubtree(ctx context.Context, req NewSubtreeRequest) error {
+	return stp.sendNewSubtreeUntil(ctx, req, nil)
+}
+
+// errSendDeadline is returned by sendNewSubtreeUntil when expired fires before the request was sent.
+var errSendDeadline = errors.NewProcessingError("store request not sent before the deadline")
+
+// sendNewSubtreeUntil is sendNewSubtree that also gives up when expired fires (a nil expired never
+// does). The store queue never blocks, so only the channel send can wait for it.
+func (stp *SubtreeProcessor) sendNewSubtreeUntil(ctx context.Context, req NewSubtreeRequest, expired <-chan time.Time) error {
+	if stp.storeQueue != nil {
+		stp.storeQueue.Push(req)
+
+		return nil
+	}
+
 	select {
 	case stp.newSubtreeChan <- req:
 		return nil
+	case <-expired:
+		return errSendDeadline
 	case <-ctx.Done():
 		return ctx.Err()
 	}
@@ -3441,6 +3596,7 @@ func (stp *SubtreeProcessor) processCompleteSubtree(skipNotification bool) (err 
 	req := NewSubtreeRequest{
 		Subtree:          oldSubtree,
 		ParentTxMap:      stp.currentTxMap,
+		superseded:       stp.supersedeToken(),
 		DeletedTxs:       stp.deletedTxs,
 		SkipNotification: skipNotification,
 		ErrChan:          errCh,
@@ -4624,17 +4780,57 @@ func (stp *SubtreeProcessor) reChainSubtrees(fromIndex int) error {
 }
 
 // storeAndAnnounceChainedSubtrees sends every chained subtree to newSubtreeChan, which
-// stores it in the subtree store and announces it, and waits until the first wait
-// subtrees are stored; the results of the rest are logged asynchronously. Sends happen
-// in a batch before waiting, overlapping send and receive.
-func (stp *SubtreeProcessor) storeAndAnnounceChainedSubtrees(ctx context.Context, caller string, wait int) error {
+// stores it in the subtree store and, unless skipNotification is set, announces it, and waits
+// until the first wait subtrees are stored; the results of the rest are logged asynchronously.
+// Sends happen in a batch before waiting, overlapping send and receive.
+//
+// With a deadline the wait is for the typed StoreResult of each of the first wait subtrees, and a
+// store that failed, was cancelled, or did not finish within deadline of the start of the sends is an
+// error, and so is a send that is still blocked then (the queue is full because the stores hang). Without one the wait is for ErrChan, which a write that failed and went to the retry path
+// answers with nil; an error raised before the write (a failed DAH update, a serialize error) arrives.
+func (stp *SubtreeProcessor) storeAndAnnounceChainedSubtrees(ctx context.Context, caller string, wait int, skipNotification bool, deadline time.Duration) error {
 	// subtrees a bulk rebuild chained get their lane bitmaps before they are stored
 	stp.ensureLaneBitmaps(stp.chainedSubtrees)
+
+	// With a store queue the reorg's two calls (wait with no announcement, announce with no wait)
+	// do not send the chain again: it was sent as it was built.
+	if stp.storeQueue != nil && caller == "reorgBlocks" && wait > 0 && skipNotification {
+		return stp.awaitQueuedStores(ctx, caller, deadline)
+	}
+
+	if stp.storeQueue != nil && caller == "reorgBlocks" && wait == 0 && !skipNotification {
+		return stp.announceChainedSubtrees(ctx, caller)
+	}
+
+	wait = min(wait, len(stp.chainedSubtrees))
+
+	var results []chan StoreResult
+
+	// expired is nil, and never fires, without a deadline. The timer starts before the sends: a hung
+	// store blocks them once the queues are full, and the wait below is never reached.
+	var expired <-chan time.Time
+	var storeDeadline time.Time
+
+	if deadline > 0 {
+		results = make([]chan StoreResult, wait)
+
+		storeDeadline = time.Now().Add(deadline)
+		timer := time.NewTimer(time.Until(storeDeadline))
+		defer timer.Stop()
+
+		expired = timer.C
+	}
 
 	errChs := make([]chan error, len(stp.chainedSubtrees))
 	for i, subtree := range stp.chainedSubtrees {
 		errChs[i] = make(chan error, 1)
 		st := subtree // capture for closure
+
+		var result chan StoreResult
+		if i < len(results) {
+			results[i] = make(chan StoreResult, 1)
+			result = results[i]
+		}
 
 		// Respect context cancellation while sending: a full newSubtreeChan
 		// buffer during a large (>1000 subtree) reorg must not block this
@@ -4643,23 +4839,27 @@ func (stp *SubtreeProcessor) storeAndAnnounceChainedSubtrees(ctx context.Context
 		req := NewSubtreeRequest{
 			Subtree:     subtree,
 			ParentTxMap: stp.currentTxMap,
+			superseded:  stp.supersedeToken(),
 			DeletedTxs:  stp.deletedTxs,
 			ErrChan:     errChs[i],
+			Result:      result,
 			OnStorageComplete: func() {
 				stp.cleanupDeletedTxs(st)
 			},
-			Release: stp.pinForStorage(subtree),
+			SkipNotification: skipNotification,
+			Release:          stp.pinForStorage(subtree),
 		}
 
-		select {
-		case stp.newSubtreeChan <- req:
-		case <-ctx.Done():
+		if err := stp.sendNewSubtreeUntil(ctx, req, expired); err != nil {
 			req.Done()
 
-			return errors.NewProcessingError("[%s] context cancelled while announcing subtrees", caller, ctx.Err())
+			if errors.Is(err, errSendDeadline) {
+				return errors.NewStorageError("[%s] subtree %d did not finish storing within %s", caller, i, deadline)
+			}
+
+			return errors.NewProcessingError("[%s] context cancelled while announcing subtrees", caller, err)
 		}
 	}
-	wait = min(wait, len(errChs))
 
 	// the storage workers may be hashing these subtrees right now and RootHash() caches
 	// without a lock, so the async log names the subtree by its index only
@@ -4675,6 +4875,10 @@ func (stp *SubtreeProcessor) storeAndAnnounceChainedSubtrees(ctx context.Context
 		}(errChs[i], i)
 	}
 
+	if deadline > 0 {
+		return awaitStoreResults(ctx, caller, results, expired, deadline, storeDeadline)
+	}
+
 	for _, errCh := range errChs[:wait] {
 		select {
 		case err := <-errCh:
@@ -4683,6 +4887,33 @@ func (stp *SubtreeProcessor) storeAndAnnounceChainedSubtrees(ctx context.Context
 			}
 		case <-ctx.Done():
 			return errors.NewProcessingError("[%s] context cancelled while awaiting subtree announcements", caller, ctx.Err())
+		}
+	}
+
+	return nil
+}
+
+// awaitStoreResults waits for every result until expired fires (deadline is its length, for the
+// message), and fails on the first store that did not store its subtree. The deadline only ends the
+// wait: a write in progress keeps running.
+func awaitStoreResults(ctx context.Context, caller string, results []chan StoreResult, expired <-chan time.Time, deadline time.Duration, storeDeadline time.Time) error {
+	for i, result := range results {
+		select {
+		case r := <-result:
+			switch {
+			case r.Err != nil:
+				return errors.NewStorageError("[%s] subtree %d was not stored", caller, i, r.Err)
+			case r.Cancelled || !r.SubtreeStored:
+				return errors.NewStorageError("[%s] subtree %d was not stored (cancelled %t)", caller, i, r.Cancelled)
+			}
+			// The result and timer can both be ready after expiry, and select may pick the result.
+			if !time.Now().Before(storeDeadline) {
+				return errors.NewStorageError("[%s] subtree %d did not finish storing within %s", caller, i, deadline)
+			}
+		case <-expired:
+			return errors.NewStorageError("[%s] subtree %d did not finish storing within %s", caller, i, deadline)
+		case <-ctx.Done():
+			return errors.NewProcessingError("[%s] context cancelled while awaiting subtree stores", caller, ctx.Err())
 		}
 	}
 
@@ -4908,7 +5139,13 @@ func (stp *SubtreeProcessor) enforceBlockMaxSize(ctx context.Context) error {
 		wait++
 	}
 
-	err = stp.storeAndAnnounceChainedSubtrees(ctx, "enforceBlockMaxSize", wait)
+	// with a store queue the processor waits for nothing: the template stays at the stored prefix
+	// until the new subtrees are stored, and in an outage the wait would be the retry backoff
+	if stp.storeQueue != nil {
+		wait = 0
+	}
+
+	err = stp.storeAndAnnounceChainedSubtrees(ctx, "enforceBlockMaxSize", wait, false, 0)
 
 	stp.updatePrecomputedMiningData()
 
@@ -4922,6 +5159,12 @@ func (stp *SubtreeProcessor) enforceBlockMaxSize(ctx context.Context) error {
 // its input subtrees back while they are retired, and the next block retires them a
 // second time, so without this closeRetiredSubtrees would close the same subtree twice.
 func (stp *SubtreeProcessor) retireSubtrees(subtrees ...*subtreepkg.Subtree) {
+	// a subtree that left the chain no longer needs its store: it goes last, a worker cancels it
+	// when it comes to it, and it is dropped when the store queue needs the room
+	if stp.storeQueue != nil {
+		stp.storeQueue.Stale(subtrees...)
+	}
+
 	var listed map[*subtreepkg.Subtree]struct{}
 
 	for _, st := range subtrees {
@@ -4952,6 +5195,17 @@ func (stp *SubtreeProcessor) retireSubtrees(subtrees ...*subtreepkg.Subtree) {
 // jobs and unfinished storage read subtrees too (retainedSubtrees), so those are
 // kept for a later close rather than unmapped under a reader.
 func (stp *SubtreeProcessor) closeRetiredSubtrees() {
+	// the cleanups of dropped store requests read subtrees that are about to be unmapped
+	if stp.storeQueue != nil {
+		stp.runDroppedCleanups()
+
+		// the movement that retired these subtrees has committed or rolled back, and a catch-up
+		// still has its rollback ahead: its lost announcements stay until it ends
+		if !stp.catchUpRollbackPinned {
+			defer stp.storeQueue.forgetAnnounceLost()
+		}
+	}
+
 	if len(stp.retiredSubtrees) == 0 {
 		return
 	}
@@ -4973,6 +5227,20 @@ func (stp *SubtreeProcessor) closeRetiredSubtrees() {
 		}
 	}
 
+	// the queued store requests of a retired subtree nothing holds go first, with their callbacks,
+	// which read its nodes, and their pins
+	if stp.storeQueue != nil {
+		for _, st := range stp.retiredSubtrees {
+			if _, ok := held[st]; !ok {
+				stp.storeQueue.removeQueued(st)
+			}
+		}
+
+		stp.runDroppedCleanups()
+	}
+
+	// what is still pinned is read after the queue gave up its pins: a request a worker took, a
+	// reader, a cached job
 	for _, st := range stp.storagePins.Pinned() {
 		held[st] = struct{}{}
 	}
@@ -5022,6 +5290,10 @@ func (stp *SubtreeProcessor) restoreSubtrees(chainedSubtrees []*subtreepkg.Subtr
 	// A subtree in both sets is retired too and stays installed: the close skips it.
 	stp.retireSubtrees(discarded...)
 	stp.retireSubtrees(stp.currentSubtree.Load())
+
+	if stp.storeQueue != nil {
+		stp.wantRestored(chainedSubtrees)
+	}
 
 	stp.currentSubtree.Store(currentSubtree)
 	stp.updateChainedSubtreeCounts()
@@ -5148,7 +5420,43 @@ func (stp *SubtreeProcessor) GetPrecomputedMiningData() *PrecomputedMiningData {
 		return nil
 	}
 
-	return stp.precomputedMiningData.Load()
+	data := stp.precomputedMiningData.Load()
+	if stp.storedSet == nil || data == nil || len(data.Subtrees) == 0 {
+		return data
+	}
+
+	// The cut is made at read time, on every read: the set grows as stores finish, with no
+	// message to the processor, so a copy made at publish time would go stale. With nothing stored
+	// the slice is empty and the candidate is an empty block: the open subtree alone does not
+	// follow the chained ones (see incompleteSubtreeSnapshot).
+	//
+	// The result is kept until the set or the published data changes, so a read costs two atomic
+	// loads, not a lookup per chained subtree. The version is read before the prefix is computed:
+	// a store that lands meanwhile leaves the kept result stale, so the next read computes again.
+	version := stp.storedSet.Version()
+	if c := stp.storedCut.Load(); c != nil && c.data == data && c.version == version {
+		return c.cut
+	}
+
+	cut := data
+
+	if keep := stp.storedSet.PrefixLen(data.Subtrees); keep < len(data.Subtrees) {
+		copied := *data
+		copied.Subtrees = data.Subtrees[:keep:keep]
+		cut = &copied
+	}
+
+	stp.storedCut.Store(&storedCut{data: data, version: version, cut: cut})
+
+	return cut
+}
+
+// storedCut is the template cut at the stored prefix, for the published data and the version of the
+// stored set it was computed from.
+type storedCut struct {
+	data    *PrecomputedMiningData
+	version uint64
+	cut     *PrecomputedMiningData
 }
 
 // DrainingAfterBlock reports whether the work deferred past the last
@@ -5187,6 +5495,12 @@ func (stp *SubtreeProcessor) GetIncompleteSubtreeMiningData(ctx context.Context)
 		}
 
 		return stp.unlessFailedForkReorg(snapshot.data)
+	}
+
+	// With the stored-prefix cut on and subtrees chained, the answer is nil (see
+	// incompleteSubtreeSnapshot): do not wait for the processor to say so.
+	if stp.storedSet != nil && stp.chainedSubtreeCount.Load() > 0 {
+		return nil
 	}
 
 	responseCh := make(chan *PrecomputedMiningData, 1)
@@ -5282,6 +5596,10 @@ func (stp *SubtreeProcessor) handleMoveForwardRequest(processorCtx context.Conte
 			stp.restoreCurrentTxMap(originalCurrentTxMap)
 			stp.currentBlockHeader.Store(currentBlockHeader)
 			stp.setTxCountFromSubtrees()
+
+			if stp.storeQueue != nil {
+				stp.wantRestored(originalChainedSubtrees)
+			}
 		}
 
 		// Defer panic-aware rollback so a panic in moveForwardBlock unwinds
@@ -5502,15 +5820,26 @@ func (stp *SubtreeProcessor) MoveForwardBlock(block *model.Block) error {
 	}
 }
 
+// ReorgOption adds optional information to a Reorg request.
+type ReorgOption func(*reorgBlocksRequest)
+
+// WithTipSeenAt tells the processor when the block-announcement pass behind this reorg started, so a
+// fork reorg reports how long it waited before the reorg started (issue 2269). One pass can run
+// several reorgs, each given the same time, so a later one also counts the earlier moves' time.
+func WithTipSeenAt(t time.Time) ReorgOption {
+	return func(r *reorgBlocksRequest) { r.tipSeenAt = t }
+}
+
 // Reorg handles blockchain reorganization by processing moved blocks.
 //
 // Parameters:
 //   - moveBackBlocks: Blocks to move down in the chain
 //   - moveForwardBlocks: Blocks to move up in the chain
+//   - opts: Optional request information, such as WithTipSeenAt
 //
 // Returns:
 //   - error: Any error encountered during reorganization
-func (stp *SubtreeProcessor) Reorg(moveBackBlocks []*model.Block, moveForwardBlocks []*model.Block) error {
+func (stp *SubtreeProcessor) Reorg(moveBackBlocks []*model.Block, moveForwardBlocks []*model.Block, opts ...ReorgOption) error {
 	ctx := stp.processorContext()
 
 	errChan := make(chan error, 1)
@@ -5518,6 +5847,10 @@ func (stp *SubtreeProcessor) Reorg(moveBackBlocks []*model.Block, moveForwardBlo
 		moveBackBlocks:    moveBackBlocks,
 		moveForwardBlocks: moveForwardBlocks,
 		errChan:           errChan,
+	}
+
+	for _, opt := range opts {
+		opt(&req)
 	}
 
 	select {
@@ -5621,7 +5954,14 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 
 	// With DiskTxMap the fresh-allocation path leaves the displaced maps holding
 	// log directories that only Close() removes.
-	defer stp.finishReorgDiskTxMaps()
+	// A fork reorg does it inside its timed span instead (disk_map_cleanup), so it counts in the total.
+	diskMapsFinished := false
+
+	defer func() {
+		if !diskMapsFinished {
+			stp.finishReorgDiskTxMaps()
+		}
+	}()
 
 	// A failed reorg must never leave its own disk tx map errors pending for
 	// whatever succeeds next to have them misattributed.
@@ -5708,6 +6048,10 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 			stp.currentBlockHeader.Store(currentBlockHeader)
 			stp.setTxCountFromSubtrees()
 
+			if stp.storeQueue != nil {
+				stp.wantRestored(originalChainedSubtrees)
+			}
+
 			// The blocks are no longer applied, so their kept sets must not keep a late
 			// hand-off of their transactions out.
 			stp.forgetMinedSets(moveForwardBlocks)
@@ -5767,10 +6111,47 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 			}
 		}()
 
+		// Times each phase of the fork reorg; the forward steps report their own sub-phases
+		// (issue 2269). A catch-up above is not timed.
+		defer stp.startPhases("reorgBlocks", &err)()
+
+		stp.reportTipToStart()
+
+		// Registered after the timer, so it runs before the timer finishes: the cleanup of the retired
+		// disk maps and their log directories is a phase of the reorg, and in its total. A failed
+		// reorg records its failing phase first, so the cleanup is not taken for it.
+		defer func() {
+			if stp.diskTxMap == nil {
+				return
+			}
+
+			if !forkReorgSucceeded {
+				stp.phases.fail()
+			}
+
+			// The cleanup drains the retired maps, so a failed reorg takes their errors first. The
+			// join registered above runs after this defer, too late for them; it is idempotent.
+			stp.joinDiskTxMapErrOnFailure(&err)
+
+			stp.finishReorgDiskTxMaps()
+
+			diskMapsFinished = true
+
+			stp.phases.done("disk_map_cleanup")
+		}()
+
 		// other operation, wait for all blocks to be processed first, mined_set etc.
 		if err = stp.WaitForPendingBlocks(ctx); err != nil {
 			return errors.NewProcessingError("[reorgBlocks] error waiting for blocks being mined", err)
 		}
+
+		stp.phases.done("wait_pending_blocks")
+
+		// The sizes the reorg starts from. A tx map longer than the assembly holds entries no
+		// subtree has, which an in-place reorg could not tell from real ones (issue 2269).
+		stp.phases.count("pending", max(int(stp.TxCount())-1, 0)) //nolint:gosec // a count, far below MaxInt
+		stp.phases.count("tx_map", stp.currentTxMap.Length())
+		stp.phases.count("queue", int(stp.QueueLength()))
 
 		// The moved-back blocks no longer mine their transactions on the chain block assembly
 		// follows, so a late hand-off of one of them must be placed, not dropped.
@@ -5799,10 +6180,14 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 		return errors.NewProcessingError("[reorgBlocks] error checking conflicting nodes against moveForward blocks", err)
 	}
 
+	stp.phases.done("upfront_reads")
+
 	// dequeueDuringBlockMovement all transactions that are in the queue
 	if err = stp.dequeueDuringBlockMovement(nil, nil, nil, true); err != nil {
 		return errors.NewProcessingError("[reorgBlocks] error dequeueing transactions during block movement", err)
 	}
+
+	stp.phases.done("head_drain")
 
 	// A failed fork reorg keeps the subtrees and tx map of its last completed
 	// step, and each step puts back its own input if it fails part way
@@ -5856,6 +6241,9 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 	defer func() {
 		stp.reverseCascadedConflictingSet = nil
 	}()
+
+	stp.clearStrandedHeld()
+	defer stp.clearStrandedHeld()
 
 	var reversedBlocks []chainhash.Hash
 
@@ -6020,6 +6408,8 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 				}
 			}
 		}
+
+		stp.phases.done("move_back")
 	}
 
 	// The reverses undid the forward operations of these blocks, so their checklists no longer
@@ -6046,6 +6436,8 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 		// move-back retired: from here a failure goes back to this output.
 		stp.updatePrecomputedMiningData()
 		stp.closeRetiredSubtrees()
+
+		stp.phases.done("move_back_finish")
 	}
 
 	var (
@@ -6085,6 +6477,8 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 			return err
 		}
 
+		markedBefore := len(markOnLongestChain)
+
 		if transactionMap != nil {
 			transactionMap.Iter(func(hash chainhash.Hash) bool {
 				if !hash.Equal(subtreepkg.CoinbasePlaceholderHashValue) {
@@ -6101,6 +6495,9 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 			})
 		}
 
+		// D2 of this step: the block's transactions the moved-back blocks did not have.
+		stp.phases.count("d2", len(markOnLongestChain)-markedBefore)
+
 		if losingTxHashesMap != nil && losingTxHashesMap.Length() > 0 {
 			rawLosingTxHashes = appendAllTxHashes(rawLosingTxHashes, losingTxHashesMap)
 		}
@@ -6112,11 +6509,15 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 		// failure by the next iteration's moveForwardBlock call.
 		stp.drainAndLogDiskTxMapErr("reorgBlocks_moveforward_commit")
 
+		stp.phases.done("forward_mark_sets")
+
 		// The step's input is no longer a rollback target: refresh the mining
 		// snapshot and unmap the subtrees it replaced, as finalizeBlockProcessing
 		// does for a block outside a reorg.
 		stp.updatePrecomputedMiningData()
 		stp.closeRetiredSubtrees()
+
+		stp.phases.done("forward_snapshot")
 	}
 
 	// Last chance to fail the whole reorg before the external, irreversible
@@ -6194,6 +6595,10 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 	// under live children.
 	movedBackAssemblyHashes := movedBackStillInAssembly(movedBackBlockTxMap, stp.currentTxMap)
 
+	// A held-back transaction the move-back dropped is out of the tx map, but no less a moved-back
+	// transaction the winners may not mine: its record is still marked mined.
+	movedBackAssemblyHashes = append(movedBackAssemblyHashes, stp.strandedHeldNotMined(movedBackBlockTxMap)...)
+
 	movedBackBlockTxMap = nil // free up memory
 
 	// Partition into the two mark sets. partitionLongestChainMarks guarantees the
@@ -6201,6 +6606,25 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 	// running the two MarkTransactionsOnLongestChain calls concurrently below without
 	// racing on the same UTXO record.
 	filteredMarkOnLongestChain, allMarkFalse := partitionLongestChainMarks(markOnLongestChain, allLosingTxHashes, movedBackAssemblyHashes)
+
+	stp.phases.count("mark_true", len(filteredMarkOnLongestChain))
+	stp.phases.count("mark_false", len(allMarkFalse))
+	stp.phases.done("mark_sets")
+
+	// Store the subtrees this reorg built before any longest-chain mark, and announce them only
+	// after the marks (issue 2269, decision 2). With blockassembly_reorgStoreDeadline set, a store
+	// that failed or did not finish in time fails the reorg here, before anything irreversible
+	// below, and a reset follows (failedForkReorgNeedsReset). At 0 the wait is on ErrChan as before:
+	// an error there still fails the reorg, a write that failed and went to the retry path does not.
+	// Most subtrees take the store's Exists path here, because the forward steps already sent
+	// them: that result covers the subtree file only, and their meta can still be in flight (PR 4b
+	// sends once). A send that writes the subtree is settled when its meta part is too, so a meta
+	// failure or its write time counts against the deadline there.
+	if err = stp.storeAndAnnounceChainedSubtrees(ctx, "reorgBlocks", len(stp.chainedSubtrees), true, stp.settings.BlockAssembly.ReorgStoreDeadline); err != nil {
+		return err
+	}
+
+	stp.phases.done("store_wait")
 
 	// Run mark(true) and mark(false) concurrently — they operate on disjoint tx hash sets
 	// (guaranteed by partitionLongestChainMarks above).
@@ -6225,11 +6649,17 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 		return err
 	}
 
-	// announce all the subtrees to the network
-	// this will also store it by the Server in the subtree store
-	if err = stp.storeAndAnnounceChainedSubtrees(ctx, "reorgBlocks", len(stp.chainedSubtrees)); err != nil {
+	stp.phases.done("marks")
+
+	// Announce the subtrees stored above. They are in the store, so the store's Exists path
+	// announces them; nothing waits for it. A failed announcing send (its retention update on the
+	// Exists path, say) loses that one announcement and is only logged: the awaited send set the
+	// same retention, and a reset is too high a price. Do not put the wait back.
+	if err = stp.storeAndAnnounceChainedSubtrees(ctx, "reorgBlocks", 0, false, 0); err != nil {
 		return err
 	}
+
+	stp.phases.done("announce")
 
 	// Mark all the moveForwardBlocks as processed
 	for _, block := range moveForwardBlocks {
@@ -6239,6 +6669,8 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 			return errors.NewProcessingError("[reorgBlocks][%s] error setting block processed_at timestamp: %v", block.String(), err)
 		}
 	}
+
+	stp.phases.done("processed_at")
 
 	// persist the current state
 	if len(moveForwardBlocks) > 0 {
@@ -6258,6 +6690,8 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 	// subtree announcements, SetBlockProcessedAt, finalizeBlockProcessing all
 	// ran): log and count, don't fail an already-successful reorg.
 	stp.drainAndLogDiskTxMapErr("reorgBlocks_commit")
+
+	stp.phases.done("finalize")
 
 	forkReorgSucceeded = true
 
@@ -6738,10 +7172,18 @@ func (stp *SubtreeProcessor) moveBackBlockBulkBuild(ctx context.Context, block *
 	}
 	stp.droppedMu.Unlock()
 
+	// held is nil, and costs nothing below, unless a block transaction is already pending.
+	var held *heldChildren
+
 	if len(flatHashes) > 0 {
 		// At utxostore_laneMigration shadow the block's txs come back with the lane positions
 		// their records hold, so the subtrees rebuilt from them get complete lane bitmaps.
-		positions := stp.lanePositionsFromUtxoStore(ctx, block, flatHashes)
+		positions, err := stp.lanePositionsFromUtxoStore(ctx, block, flatHashes)
+		if err != nil {
+			// A strict failure lands after removeCoinbaseUtxos, but the read is the same either way: no
+			// block tx descends from its own coinbase. It goes to handleReorg's reset as the bulk build's do.
+			return nil, nil, err
+		}
 
 		wasSet := make([]bool, len(flatHashes))
 		if splitMap, ok := stp.currentTxMap.(*SplitTxInpointsMap); ok {
@@ -6757,9 +7199,22 @@ func (stp *SubtreeProcessor) moveBackBlockBulkBuild(ctx context.Context, block *
 			}
 		}
 		for i, set := range wasSet {
-			if set {
-				allNodes = append(allNodes, flatNodes[i])
+			if !set {
+				// Already pending: it keeps its pending position, and a child of it waits there.
+				if held == nil {
+					held = newHeldChildren()
+				}
+
+				held.keep(flatHashes[i])
+
+				continue
 			}
+
+			if held != nil && held.hold(flatNodes[i], flatInpoints[i].ParentTxHashes) {
+				continue
+			}
+
+			allNodes = append(allNodes, flatNodes[i])
 		}
 	}
 
@@ -6774,6 +7229,10 @@ func (stp *SubtreeProcessor) moveBackBlockBulkBuild(ctx context.Context, block *
 			if node.Hash.Equal(subtreepkg.CoinbasePlaceholderHashValue) || !keepPrevious(node.Hash) {
 				continue
 			}
+			if held != nil {
+				allNodes = held.appendPending(allNodes, node, stp.currentTxMap.Get)
+				continue
+			}
 			allNodes = append(allNodes, node)
 		}
 	}
@@ -6782,8 +7241,15 @@ func (stp *SubtreeProcessor) moveBackBlockBulkBuild(ctx context.Context, block *
 			if node.Hash.Equal(subtreepkg.CoinbasePlaceholderHashValue) || !keepPrevious(node.Hash) {
 				continue
 			}
+			if held != nil {
+				allNodes = held.appendPending(allNodes, node, stp.currentTxMap.Get)
+				continue
+			}
 			allNodes = append(allNodes, node)
 		}
+	}
+	if held != nil {
+		stp.dropStrandedHeld(block, held.stranded())
 	}
 
 	// Step 5: Determine subtree size
@@ -6883,7 +7349,13 @@ func (stp *SubtreeProcessor) applyCoinbaseUtxos(ctx context.Context, block *mode
 			hashes[i] = *tx.TxIDChainHash()
 		}
 
-		positions = stp.lanePositionsFromUtxoStore(ctx, block, hashes)
+		if positions, err = stp.lanePositionsFromUtxoStore(ctx, block, hashes); err != nil {
+			// The restore has recreated the records and deleted its saved file, so a retry of this
+			// move restores nothing: only a reset's unmined reload puts them back in block assembly.
+			stp.requestLaneReset(block)
+
+			return err
+		}
 	}
 
 	for i, tx := range restored {
@@ -7166,14 +7638,20 @@ func (stp *SubtreeProcessor) txInpointsFromUtxoStore(ctx context.Context, nodes 
 // comes back from carry no positions, so at shadow this reads the store, one read per tx, in the
 // batches the parent-link read uses, run concurrently up to blockassembly_moveBackBlockConcurrency.
 // Each batch allocates its own read entries and drops them once its positions are copied, so the
-// memory held is the batches in flight, not the block. A failed batch call is logged; an entry
-// that fails on its own (a missing record, a per-record error) also leaves its position 0. At
-// shadow a lanes read never stops a reorg: the txs are counted as without position when their
-// subtree is stored.
-func (stp *SubtreeProcessor) lanePositionsFromUtxoStore(ctx context.Context, block *model.Block, hashes []chainhash.Hash) []uint64 {
+// memory held is the batches in flight, not the block.
+//
+// Below strict lane input a lanes read never stops a reorg: a failed batch call is logged, and an
+// entry that fails on its own (a missing record, a per-record error) leaves its position 0, counted
+// as without position when its subtree is stored. Under strict lane input
+// (settings.UtxoStoreSettings.LaneStrict) any of these, or a record without a valid position, is
+// an error, as a failed parent-link read is, so no tx returns to the pool without its position: our
+// next block's rows would miss it and the mined step would refuse that block.
+func (stp *SubtreeProcessor) lanePositionsFromUtxoStore(ctx context.Context, block *model.Block, hashes []chainhash.Hash) ([]uint64, error) {
 	if !stp.keepsLanePositions() || stp.utxoStore == nil || len(hashes) == 0 {
-		return nil
+		return nil, nil
 	}
+
+	strict := stp.laneStrict()
 
 	positions := make([]uint64, len(hashes))
 
@@ -7191,7 +7669,12 @@ func (stp *SubtreeProcessor) lanePositionsFromUtxoStore(ctx context.Context, blo
 			}
 
 			if err := stp.utxoStore.BatchDecorate(ctx, unresolved, fields.LanePosition); err != nil {
+				if strict {
+					return errors.NewProcessingError("[lanePositionsFromUtxoStore][%s] strict lane input: the lane positions of %d txs could not be read", block.String(), end-start, err)
+				}
+
 				stp.logger.Warnf("[moveBackBlock][%s] returning %d txs to block assembly without lane positions, which could not be read: %v", block.String(), end-start, err)
+
 				return nil
 			}
 
@@ -7200,15 +7683,29 @@ func (stp *SubtreeProcessor) lanePositionsFromUtxoStore(ctx context.Context, blo
 				if item.Err == nil && item.Data != nil {
 					positions[item.Idx] = item.Data.LanePosition
 				}
+
+				if !strict || lane.Valid(positions[item.Idx]) {
+					continue
+				}
+
+				if item.Err != nil {
+					return errors.NewProcessingError("[lanePositionsFromUtxoStore][%s] strict lane input: the lane position of tx %s could not be read", block.String(), item.Hash.String(), item.Err)
+				}
+
+				lane.CountStrictRefusal(laneStrictService, lane.StrictStoreRead, lane.StrictReasonOwnMissing, 1)
+
+				return errors.NewProcessingError("[lanePositionsFromUtxoStore][%s] strict lane input: tx %s has no valid lane position in the UTXO store", block.String(), item.Hash.String())
 			}
 
 			return nil
 		})
 	}
 
-	_ = g.Wait()
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
 
-	return positions
+	return positions, nil
 }
 
 func (stp *SubtreeProcessor) moveBackBlockGetSubtrees(ctx context.Context, block *model.Block) ([][]subtreepkg.Node, [][]subtreepkg.TxInpoints, []chainhash.Hash, error) {
@@ -7836,10 +8333,14 @@ func (stp *SubtreeProcessor) processRemainderTransactionsAndDequeue(ctx context.
 		stp.logger.Debugf("[moveForwardBlock][%s] processing queue while moveForwardBlock: %d", params.Block.String(), stp.queue.length())
 
 		if !params.SkipDequeue {
+			stp.phases.count("drain_queue", int(stp.QueueLength()))
+
 			if err := stp.dequeueDuringBlockMovement(params.TransactionMap, params.LosingTxHashesMap, params.ConflictingHashes, params.SkipNotification); err != nil {
 				return errors.NewProcessingError("[moveForwardBlock][%s] error moving up block deQueue", params.Block.String(), err)
 			}
 		}
+
+		stp.phases.done("forward_drain")
 
 		stp.logger.Debugf("[moveForwardBlock][%s] processing queue while moveForwardBlock DONE in %s", params.Block.String(), time.Since(dequeueStartTime).String())
 	} else {
@@ -7847,6 +8348,8 @@ func (stp *SubtreeProcessor) processRemainderTransactionsAndDequeue(ctx context.
 		if err := stp.processOwnBlockNodes(ctx, params.Block, params.ChainedSubtrees, params.CurrentSubtree, params.CurrentTxMap, params.SkipNotification); err != nil {
 			return err
 		}
+
+		stp.phases.skipRemainderCounts()
 
 		// Unlike the foreign-block branch above, this path never dequeues:
 		// processOwnBlockNodes only reads the old half and SetIfNotExists's
@@ -7861,6 +8364,8 @@ func (stp *SubtreeProcessor) processRemainderTransactionsAndDequeue(ctx context.
 		if mapErr := stp.diskTxMapErr(); mapErr != nil {
 			return errors.NewStorageError("[moveForwardBlock][%s] disk tx map storage error before commit (own block)", params.Block.String(), mapErr)
 		}
+
+		stp.phases.done("forward_own_block")
 	}
 
 	return nil
@@ -8062,6 +8567,9 @@ func (stp *SubtreeProcessor) moveForwardBlockDeferringDrain(ctx context.Context,
 
 		// keeps nothing, but drops the expired kept sets, which a catch-up's dequeue loop cannot
 		stp.keepMinedSet(block, nil)
+		stp.phases.skipRemainderCounts()
+
+		stp.phases.done("forward_empty_block")
 
 		return nil, nil, nil, nil
 	}
@@ -8078,6 +8586,8 @@ func (stp *SubtreeProcessor) moveForwardBlockDeferringDrain(ctx context.Context,
 	if err != nil {
 		return nil, nil, nil, err
 	}
+
+	stp.phases.done("forward_set_build")
 
 	// The block's mined drops are forgotten before the drain below, so their queued children are
 	// admitted, and put back if the move fails after this: the block is then not applied.
@@ -8101,6 +8611,8 @@ func (stp *SubtreeProcessor) moveForwardBlockDeferringDrain(ctx context.Context,
 	if err != nil {
 		return nil, nil, nil, err
 	}
+
+	stp.phases.done("forward_conflicts")
 
 	originalChainedSubtrees := stp.chainedSubtrees
 	originalCurrentSubtree := stp.currentSubtree.Load()
@@ -8132,6 +8644,8 @@ func (stp *SubtreeProcessor) moveForwardBlockDeferringDrain(ctx context.Context,
 	if err = stp.resetSubtreeState(createProperlySizedSubtrees); err != nil {
 		return nil, nil, nil, errors.NewProcessingError("[moveForwardBlock][%s] error resetting subtree state", block.String(), err)
 	}
+
+	stp.phases.done("forward_reset_state")
 
 	// From this point the double-buffer swap has happened. Any error return
 	// before commit must swap back so the caller sees pre-reset state.
@@ -8193,6 +8707,8 @@ func (stp *SubtreeProcessor) moveForwardBlockDeferringDrain(ctx context.Context,
 	// clean slate - or, when deferring, hand that and the queue drain to the
 	// caller, which runs them after it has answered (see deferredBlockDrain).
 	stepCommitted = true
+
+	stp.phases.done("forward_commit")
 
 	if deferDrain {
 		drain = &deferredBlockDrain{
@@ -8717,12 +9233,8 @@ func (stp *SubtreeProcessor) processCoinbaseUtxos(ctx context.Context, block *mo
 	}
 
 	stp.logger.Debugf("[SubtreeProcessor][%s] height %d storeCoinbaseTx %s blockID %d", block.Header.Hash().String(), blockHeight, block.CoinbaseTx.TxIDChainHash().String(), block.ID)
-	// we pass in the block height we are working on here, since the utxo store will recognize the tx as
-	// a coinbase and add the correct spending height, which should be + 99
-	if _, _, err = stp.utxoStore.SpendAndCreate(
-		ctx,
-		block.CoinbaseTx,
-		blockHeight,
+
+	createOpts := []utxostore.CreateOption{
 		utxostore.WithCreateOnly(),
 		utxostore.WithMinedBlockInfo(
 			utxostore.MinedBlockInfo{
@@ -8731,7 +9243,13 @@ func (stp *SubtreeProcessor) processCoinbaseUtxos(ctx context.Context, block *mo
 				SubtreeIdx:  0, // Coinbase is always the first transaction in the first subtree
 			}),
 		utxostore.WithCaller(utxostore.CallerBlockAssembly),
-	); err != nil {
+	}
+
+	createOpts = stp.withCoinbaseLanePosition(createOpts, block.ID)
+
+	// we pass in the block height we are working on here, since the utxo store will recognize the tx as
+	// a coinbase and add the correct spending height, which should be + 99
+	if _, _, err = stp.utxoStore.SpendAndCreate(ctx, block.CoinbaseTx, blockHeight, createOpts...); err != nil {
 		if errors.Is(err, errors.ErrTxExists) {
 			// This will also be called for the 2 coinbase transactions that are duplicated on the network
 			// These transactions were created twice:
@@ -8747,6 +9265,28 @@ func (stp *SubtreeProcessor) processCoinbaseUtxos(ctx context.Context, block *mo
 	prometheusSubtreeProcessorProcessCoinbaseTxDuration.Observe(float64(time.Since(startTime).Microseconds()) / 1_000_000)
 
 	return nil
+}
+
+// withCoinbaseLanePosition adds the coinbase-lane position of the coinbase of block blockID to
+// opts, at utxostore_laneMigration shadow: the block's ID in the coinbase lane, never a leased one,
+// so the record carries the position its block's mined step lists in the block's rows whichever of
+// the two runs first, and a coinbase recreated after a reorg takes the same position again. A
+// coinbase that already exists keeps the position it has. Block ID 0 has no coinbase position: it
+// is counted and the coinbase takes an ordinary position, as before the coinbase lane. At off,
+// opts are returned as they are.
+func (stp *SubtreeProcessor) withCoinbaseLanePosition(opts []utxostore.CreateOption, blockID uint32) []utxostore.CreateOption {
+	if stp.settings == nil || !stp.settings.UtxoStore.LaneMigration.Stamps() {
+		return opts
+	}
+
+	position := lane.CoinbasePosition(blockID)
+	if position == lane.None {
+		lane.CountCoinbaseWithoutBlockID("blockassembly")
+
+		return opts
+	}
+
+	return append(opts, utxostore.WithLanePosition(position))
 }
 
 // remainderWorkers is how many goroutines the lookup phase of the leftover
@@ -8902,6 +9442,17 @@ func (stp *SubtreeProcessor) processRemainderTxHashes(ctx context.Context, chain
 
 	chunkRemaining := make([]int, chunkFirst[len(chainedSubtrees)])
 
+	// A chunk also counts the nodes the block mined (flagExistedInTxMap) and the position of the
+	// last one, in the order of the subtrees, for the phase timer. Each chunk writes its own slot,
+	// like chunkRemaining, and the slots merge after the wait.
+	subtreeFirstPos := make([]int, len(chainedSubtrees))
+	chunkHits := make([]int, len(chunkRemaining))
+	chunkLastHit := make([]int, len(chunkRemaining))
+
+	for idx := 1; idx < len(chainedSubtrees); idx++ {
+		subtreeFirstPos[idx] = subtreeFirstPos[idx-1] + len(chainedSubtrees[idx-1].Nodes)
+	}
+
 	g, _ := errgroup.WithContext(ctx)
 	g.SetLimit(workers)
 
@@ -8913,9 +9464,10 @@ func (stp *SubtreeProcessor) processRemainderTxHashes(ctx context.Context, chain
 		for start := 0; start < len(nodes); start += lookupChunk {
 			end := min(start+lookupChunk, len(nodes))
 			slot := chunkFirst[idx] + start/lookupChunk
+			firstPos := subtreeFirstPos[idx]
 
 			g.Go(func() error {
-				remaining := 0
+				remaining, hits, lastHit := 0, 0, -1
 
 				for i := start; i < end; i++ {
 					node := nodes[i]
@@ -8931,6 +9483,8 @@ func (stp *SubtreeProcessor) processRemainderTxHashes(ctx context.Context, chain
 
 					if transactionMap.Exists(node.Hash) {
 						flags[i] = flagExistedInTxMap
+						hits++
+						lastHit = firstPos + i
 					} else if losingTxHashesMap != nil && losingTxHashesMap.Exists(node.Hash) {
 						flags[i] = flagExistsInLosingMap
 					} else {
@@ -8939,6 +9493,8 @@ func (stp *SubtreeProcessor) processRemainderTxHashes(ctx context.Context, chain
 				}
 
 				chunkRemaining[slot] = remaining
+				chunkHits[slot] = hits
+				chunkLastHit[slot] = lastHit
 
 				return nil
 			})
@@ -8947,6 +9503,12 @@ func (stp *SubtreeProcessor) processRemainderTxHashes(ctx context.Context, chain
 
 	if err := g.Wait(); err != nil {
 		return errors.NewProcessingError("error getting remainder tx difference", err)
+	}
+
+	hits, lastHit := 0, -1
+	for slot, h := range chunkHits {
+		hits += h
+		lastHit = max(lastHit, chunkLastHit[slot])
 	}
 
 	// Phase 2: copy each subtree's remainder, in order, into its own range of
@@ -9034,6 +9596,11 @@ func (stp *SubtreeProcessor) processRemainderTxHashes(ctx context.Context, chain
 
 	totalNodes := len(remainder)
 
+	stp.phases.count("remainder", totalNodes)
+	stp.phases.count("hits", hits)
+	stp.phases.count("last_hit_position", lastHit)
+	stp.phases.done("remainder_flag_copy")
+
 	parallelThreshold := stp.settings.BlockAssembly.ParallelSetIfNotExistsThreshold
 
 	if totalNodes >= parallelThreshold {
@@ -9072,9 +9639,13 @@ func (stp *SubtreeProcessor) processRemainderTxHashes(ctx context.Context, chain
 			}
 		}
 
+		stp.phases.done("remainder_map_insert")
+
 		if err := stp.parallelBuildRemainderSubtrees(ctx, kept, keptPositions, skipNotification); err != nil {
 			return errors.NewProcessingError("[processRemainderTxHashes] parallel build error", err)
 		}
+
+		stp.phases.done("remainder_build")
 	} else {
 		// Sequential path for small remainder sets (existing behavior)
 		for _, subtreeNodes := range remainderSubtrees {
@@ -9090,6 +9661,8 @@ func (stp *SubtreeProcessor) processRemainderTxHashes(ctx context.Context, chain
 				}
 			}
 		}
+
+		stp.phases.done("remainder_add_nodes")
 	}
 
 	return nil
@@ -9386,6 +9959,7 @@ func (stp *SubtreeProcessor) parallelBuildRemainderSubtrees(ctx context.Context,
 		req := NewSubtreeRequest{
 			Subtree:           oldSubtree,
 			ParentTxMap:       stp.currentTxMap,
+			superseded:        stp.supersedeToken(),
 			DeletedTxs:        stp.deletedTxs,
 			SkipNotification:  skipNotification,
 			ErrChan:           errCh,
@@ -10449,6 +11023,26 @@ func (stp *SubtreeProcessor) getWithLanePosition(hash chainhash.Hash) (*subtreep
 	parents, found := stp.currentTxMap.Get(hash)
 
 	return parents, stp.currentTxMap.Position(hash), found
+}
+
+// requestLaneReset asks block assembly for a reset after the strict lane position read of a
+// block's restored txs failed, so the reset's unmined reload requeues them. It uses the failed
+// drain's request (TakeDrainResetRequested): txs left in no subtree, not a storage fault, so the
+// reset runs even while the disk tx map is degraded.
+func (stp *SubtreeProcessor) requestLaneReset(block *model.Block) {
+	stp.logger.Warnf("[applyCoinbaseUtxos][%s] the lane positions of the txs restored for this block could not be read; requesting a block assembly reset so its unmined reload requeues them", block.String())
+	stp.drainResetRequested.Store(true)
+}
+
+// laneStrictService is the service label the processor counts its strict lane refusals under
+// (lane.CountStrictRefusal).
+const laneStrictService = "blockassembly"
+
+// laneStrict reports whether lane input is strict (settings.UtxoStoreSettings.LaneStrict): at rows
+// and lanes, and at shadow once the historical conversion has finished. A tx then never enters the
+// pool without a valid lane position.
+func (stp *SubtreeProcessor) laneStrict() bool {
+	return stp.settings != nil && stp.settings.UtxoStore.LaneStrict()
 }
 
 // keepsLanePositions reports whether the pool keeps each transaction's own lane position (util/lane)

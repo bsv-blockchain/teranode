@@ -63,11 +63,48 @@ import (
 	"github.com/bsv-blockchain/go-batcher/v2/completion"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
 )
+
+// SpendInputsWithLanePosition spends only tx's inputs at the given indexes, each slot naming
+// position, and nothing else: no rollback, no counting. It stages what a validator that died
+// partway through its spends leaves, for tests of two validators racing on one transaction.
+func (s *Store) SpendInputsWithLanePosition(ctx context.Context, tx *bt.Tx, blockHeight uint32, position uint64, inputs ...int) ([]*utxo.Spend, error) {
+	all, err := utxo.GetSpends(tx)
+	if err != nil {
+		return nil, err
+	}
+
+	group := completion.NewGroup(int32(len(inputs))) //nolint:gosec // a test's handful of inputs
+	items := make([]*batchSpend, 0, len(inputs))
+	spends := make([]*utxo.Spend, 0, len(inputs))
+
+	for _, i := range inputs {
+		item := &batchSpend{spend: all[i], blockHeight: blockHeight, group: group, lanePos: position}
+		items = append(items, item)
+		spends = append(spends, all[i])
+	}
+
+	s.enqueueSpendItems(ctx, items)
+
+	if err := group.Wait(ctx, s.spendWaitTimeout()); err != nil {
+		return nil, err
+	}
+
+	for _, sp := range spends {
+		if sp.Err != nil {
+			return spends, errors.NewProcessingError("spend of %s:%d", sp.TxID, sp.Vout, sp.Err)
+		}
+	}
+
+	return spends, nil
+}
 
 // SetClient was implemented to facilitate testing
 func (s *Store) SetClient(c *uaerospike.Client) {
@@ -84,6 +121,12 @@ func (s *Store) SetBatchOperateFn(fn func(*aerospike.BatchPolicy, []aerospike.Ba
 // that fails for a reason other than the lock already being held.
 func (s *Store) SetLockPutFn(fn func(*aerospike.WritePolicy, *aerospike.Key, ...*aerospike.Bin) aerospike.Error) {
 	s.lockPutFn = fn
+}
+
+// SetLockDeleteFn was implemented to facilitate testing of the creation lock's
+// release without a client.
+func (s *Store) SetLockDeleteFn(fn func(*aerospike.WritePolicy, *aerospike.Key) (bool, aerospike.Error)) {
+	s.lockDeleteFn = fn
 }
 
 // GetSettings was implemented to facilitate testing
@@ -205,4 +248,34 @@ func (i *BatchStoreItem) RecvDone() error {
 		_ = i.group.Wait(context.Background(), 0)
 	}
 	return i.result
+}
+
+// LockWriteFault runs the large-transaction create with its lock write failing with lockErr,
+// and returns the error the store hands its caller. It lets a test in another package classify
+// the store's real error rather than one built by hand. The store has no client, so an in-doubt
+// lock write's release finds no lock to delete.
+func LockWriteFault(lockErr aerospike.Error) error {
+	tx := bt.NewTx()
+	if err := tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1000); err != nil {
+		return err
+	}
+
+	tSettings := &settings.Settings{}
+	tSettings.Aerospike.UseDefaultPolicies = true
+
+	store := &Store{}
+	store.SetSettings(tSettings)
+	store.SetNamespace("test")
+	store.SetLogger(ulogger.TestLogger{})
+	store.SetLockPutFn(func(*aerospike.WritePolicy, *aerospike.Key, ...*aerospike.Bin) aerospike.Error {
+		return lockErr
+	})
+	store.SetLockDeleteFn(func(*aerospike.WritePolicy, *aerospike.Key) (bool, aerospike.Error) {
+		return false, nil
+	})
+
+	item := NewBatchStoreItem(tx.TxIDChainHash(), false, tx, 1, []uint32{1}, 0, completion.NewGroup(1))
+	store.StoreTransactionExternally(context.Background(), item, [][]*aerospike.Bin{{}, {}})
+
+	return item.RecvDone()
 }

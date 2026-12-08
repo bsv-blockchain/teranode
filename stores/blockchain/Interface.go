@@ -492,13 +492,30 @@ type Store interface {
 	// LaneMapRows returns one block's map rows, checked, by lane and first position.
 	LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, error)
 
-	// LaneMapRowsEndingAbove returns every map row of a lane whose range ends above a position.
-	LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64) ([]lane.BlockMapRow, error)
+	// LaneMapRowsEndingAbove returns every map row of a lane whose last position is above the
+	// position above, from every stored block at maxHeight or below.
+	LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64, maxHeight uint32) ([]lane.BlockMapRow, error)
 
-	// LaneCapGrants returns, for each lane with a hand-out, the grant below whose first position the
+	// InsertLaneFloors records the floors computed at one anchor block, insert-only by lane and
+	// anchor: a floor that says what is stored writes nothing, and one that differs fails.
+	InsertLaneFloors(ctx context.Context, anchorBlockID uint32, floors []lane.Floor) error
+
+	// LaneFloorAnchors returns the lane and anchor of every floor whose anchor block is stored at
+	// minAnchorHeight or above, without the floors, by lane and newest anchor first.
+	LaneFloorAnchors(ctx context.Context, minAnchorHeight uint32) ([]lane.FloorAnchor, error)
+
+	// LaneFloor returns a lane's floor at an anchor block, with its anchor; nil when none is stored
+	// or its anchor block is not stored.
+	LaneFloor(ctx context.Context, laneNum uint8, anchorBlockID uint32) (*lane.StoredFloor, error)
+
+	// LaneCapGrants returns, for each lane with a hand-out other than a seed's grant (lane.SeedHolderPrefix), the grant below whose first position the
 	// lane's positions are older than height while the chain tip does not fall (lane.CapGrant), by lane: where block assembly's restart
 	// window starts.
 	LaneCapGrants(ctx context.Context, height uint32) ([]lane.CapGrant, error)
+
+	// LaneGrantAtOrAbove returns one grant handed out at or above height, in any lane, or false
+	// when there is none. It returns at most one, but may read every hand-out to find none.
+	LaneGrantAtOrAbove(ctx context.Context, height uint32) (lane.CapGrant, bool, error)
 
 	// InsertLaneConversionSegment records a historical conversion segment, insert-only. A new
 	// segment appends: its ID and first position are above every recorded segment's.
