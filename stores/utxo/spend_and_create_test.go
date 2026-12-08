@@ -769,15 +769,15 @@ func TestSequentialSpendAndCreateAdoptsTheFirstInputsLanePosition(t *testing.T) 
 		require.Equal(t, []string{"create", "read", "rewrite"}, c.calls, "a failed move settles nothing")
 	})
 
-	// A taken proposal that may still sit in a fresh slot never goes back for reuse; one the create
-	// carried and an existing record refused does.
+	// A taken proposal the spends carried into the parents' slots never goes back for reuse, adopted
+	// or kept: a fresh slot holds it until the slots follow the record, and for good if that fails.
 	for _, tc := range []struct {
 		name     string
 		spends   []*Spend
 		returned []uint64
 	}{
 		{name: "an adopted proposal is not returned when the record exists", spends: []*Spend{held(other), fresh()}},
-		{name: "a kept proposal is returned when the record exists", spends: []*Spend{fresh(), fresh()}, returned: []uint64{proposed}},
+		{name: "a kept proposal is not returned when the record exists", spends: []*Spend{fresh(), fresh()}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := newStore(t, tc.spends...)

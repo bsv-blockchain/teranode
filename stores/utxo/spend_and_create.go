@@ -344,9 +344,11 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 			taker.BurnLanePosition(options.Caller, LaneBurnReason(err, nil))
 
 			// Only the store knows whether its failed Create wrote the position; it says so by
-			// marking the error. A position given up for an adopted one is never returned: a fresh
-			// spend of this call may hold it in a slot.
-			taker.ReturnLanePosition(taken, LaneReturnExists, !adoptedAway && errors.Is(err, errors.ErrTxExists) && LanePositionUnwritten(err))
+			// marking the error. A position this call's spends carried into the parents' slots is
+			// never returned, whether it was adopted away or kept: a fresh slot holds it until the
+			// slots follow the record, and for good if that move fails, so a reuse would leave the
+			// slot naming another transaction.
+			taker.ReturnLanePosition(taken, LaneReturnExists, !spentWithLane && errors.Is(err, errors.ErrTxExists) && LanePositionUnwritten(err))
 		}
 
 		if errors.Is(err, errors.ErrTxExists) {
