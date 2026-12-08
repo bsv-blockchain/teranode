@@ -3,10 +3,16 @@ package daemon
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -71,7 +77,7 @@ func TestCheckAlertSystemRedactsCredentials(t *testing.T) {
 			if scenario == "live" {
 				require.NoError(t, err)
 				require.True(t, authenticated.Load(), "the request must retain its credentials")
-				require.Contains(t, logs.String(), "alert system is live")
+				require.Contains(t, logs.String(), "alert system is up")
 			} else {
 				require.Error(t, err)
 				require.NotContains(t, err.Error(), password)
@@ -81,7 +87,7 @@ func TestCheckAlertSystemRedactsCredentials(t *testing.T) {
 	}
 }
 
-func TestProbeAlertLivenessRedactsCredentials(t *testing.T) {
+func TestProbeAlertHealthRedactsCredentials(t *testing.T) {
 	const password = "redirect-password-secret"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		// The unescaped question mark makes net/url echo the password as an
@@ -92,20 +98,20 @@ func TestProbeAlertLivenessRedactsCredentials(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	for _, address := range []string{srv.URL, "http://health-user:" + password + "%zz@localhost"} {
-		err := probeAlertLiveness(t.Context(), srv.Client(), address)
+		err := probeAlertHealth(t.Context(), srv.Client(), address)
 		require.Error(t, err)
 		require.NotContains(t, err.Error(), password)
 	}
 }
 
-// livenessServer answers /health/liveness with 503 for the first failures requests, then 200.
-func livenessServer(t *testing.T, failures int32) (*httptest.Server, *atomic.Int32) {
+// alertHealthServer answers alertHealthPath with 503 for the first failures requests, then 200.
+func alertHealthServer(t *testing.T, failures int32) (*httptest.Server, *atomic.Int32) {
 	t.Helper()
 
 	var calls atomic.Int32
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/health/liveness" {
+		if r.URL.Path != alertHealthPath {
 			w.WriteHeader(http.StatusNotFound)
 			return
 		}
@@ -135,8 +141,11 @@ func TestCheckAlertSystem(t *testing.T) {
 
 	t.Run("alert service in this process", func(t *testing.T) {
 		tSettings := alertCheckSettings(t, "")
+		tSettings.BlockChain.RequireAlertSystem = false
 
-		require.NoError(t, checkAlertSystem(t.Context(), logger, tSettings, true))
+		var logs bytes.Buffer
+		require.NoError(t, checkAlertSystem(t.Context(), ulogger.New("alert-check-test", ulogger.WithWriter(&logs)), tSettings, true))
+		require.NotContains(t, logs.String(), "blockchain_requireAlertSystem is false", "an all-in-one node must not warn about a check it does not need")
 	})
 
 	t.Run("no health address", func(t *testing.T) {
@@ -147,15 +156,23 @@ func TestCheckAlertSystem(t *testing.T) {
 		require.ErrorContains(t, err, "alert_healthAddress is not set")
 	})
 
-	t.Run("health address without http scheme", func(t *testing.T) {
-		tSettings := alertCheckSettings(t, "alert-system:8000")
+	for _, address := range []string{
+		"alert-system:8000",
+		"http://alert-system:8000/health",
+		"http://alert-system:8000?x=1",
+		"http://alert-system:8000?",
+		"http://alert-system:8000#frag",
+	} {
+		t.Run("invalid health address "+address, func(t *testing.T) {
+			tSettings := alertCheckSettings(t, address)
 
-		err := checkAlertSystem(t.Context(), logger, tSettings, false)
-		require.ErrorIs(t, err, errors.ErrConfiguration)
-	})
+			err := checkAlertSystem(t.Context(), logger, tSettings, false)
+			require.ErrorIs(t, err, errors.ErrConfiguration)
+		})
+	}
 
 	t.Run("non-positive startup timeout", func(t *testing.T) {
-		srv, calls := livenessServer(t, 0)
+		srv, calls := alertHealthServer(t, 0)
 		tSettings := alertCheckSettings(t, srv.URL)
 		tSettings.Alert.StartupTimeout = 0
 
@@ -165,7 +182,7 @@ func TestCheckAlertSystem(t *testing.T) {
 	})
 
 	t.Run("alert system live", func(t *testing.T) {
-		srv, calls := livenessServer(t, 0)
+		srv, calls := alertHealthServer(t, 0)
 		tSettings := alertCheckSettings(t, srv.URL+"/")
 
 		require.NoError(t, checkAlertSystem(t.Context(), logger, tSettings, false))
@@ -173,7 +190,7 @@ func TestCheckAlertSystem(t *testing.T) {
 	})
 
 	t.Run("alert system becomes live", func(t *testing.T) {
-		srv, calls := livenessServer(t, 3)
+		srv, calls := alertHealthServer(t, 3)
 		tSettings := alertCheckSettings(t, srv.URL)
 
 		require.NoError(t, checkAlertSystem(t.Context(), logger, tSettings, false))
@@ -181,7 +198,7 @@ func TestCheckAlertSystem(t *testing.T) {
 	})
 
 	t.Run("alert system never live", func(t *testing.T) {
-		srv, calls := livenessServer(t, 1<<30)
+		srv, calls := alertHealthServer(t, 1<<30)
 		tSettings := alertCheckSettings(t, srv.URL)
 		tSettings.Alert.StartupTimeout = 100 * time.Millisecond
 
@@ -192,7 +209,7 @@ func TestCheckAlertSystem(t *testing.T) {
 	})
 
 	t.Run("alert system unreachable", func(t *testing.T) {
-		srv, _ := livenessServer(t, 0)
+		srv, _ := alertHealthServer(t, 0)
 		address := srv.URL
 
 		srv.Close()
@@ -202,10 +219,11 @@ func TestCheckAlertSystem(t *testing.T) {
 
 		err := checkAlertSystem(t.Context(), logger, tSettings, false)
 		require.ErrorIs(t, err, errors.ErrServiceUnavailable)
+		require.ErrorContains(t, err, "connection refused")
 	})
 
 	t.Run("parent context cancelled", func(t *testing.T) {
-		srv, _ := livenessServer(t, 1<<30)
+		srv, _ := alertHealthServer(t, 1<<30)
 		tSettings := alertCheckSettings(t, srv.URL)
 
 		ctx, cancel := context.WithCancel(t.Context())
@@ -214,4 +232,18 @@ func TestCheckAlertSystem(t *testing.T) {
 		err := checkAlertSystem(ctx, logger, tSettings, false)
 		require.ErrorIs(t, err, errors.ErrContextCanceled)
 	})
+}
+
+func TestTransportFailure(t *testing.T) {
+	refused := &url.Error{Op: "Get", URL: "http://u:secret@alert", Err: &net.OpError{Op: "dial", Err: os.NewSyscallError("connect", syscall.ECONNREFUSED)}}
+
+	for want, err := range map[string]error{
+		"host name lookup failed": &url.Error{Op: "Get", URL: "http://u:secret@alert", Err: &net.DNSError{Err: "no such host", Name: "alert"}},
+		"connection refused":      refused,
+		"TLS handshake failed":    &url.Error{Op: "Get", URL: "https://alert", Err: x509.UnknownAuthorityError{}},
+		"timed out":               &url.Error{Op: "Get", URL: "http://alert", Err: context.DeadlineExceeded},
+		"request failed":          &url.Error{Op: "Get", URL: "http://alert", Err: io.EOF},
+	} {
+		require.Equal(t, want, transportFailure(err))
+	}
 }

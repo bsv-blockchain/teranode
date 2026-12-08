@@ -244,10 +244,28 @@ func awaitReadiness(t *testing.T, child *mainChild, timeout time.Duration) bool 
 	}
 }
 
-// TestMainSplitAlertStartup starts the real alert daemon before blockchain.
-// Alert liveness must answer while its blockchain client is still connecting,
-// so blockchain can pass its alert gate and alert can initialize its service.
+// TestMainSplitAlertStartup starts the real alert daemon before blockchain. Alert must answer
+// /health/alert, and nothing else answer 200, while its blockchain client is still connecting,
+// so blockchain can pass its alert gate and alert can then start its service.
 func TestMainSplitAlertStartup(t *testing.T) {
+	// The ports are picked free, not reserved; an attempt that loses one is retried, as in
+	// TestMainExitsZeroOnRequestedShutdown. Nothing else is retried.
+	const attempts = 3
+
+	for attempt := 1; ; attempt++ {
+		if runSplitAlertStartup(t, attempt < attempts) {
+			return
+		}
+
+		t.Logf("attempt %d lost a port to another process, retrying", attempt)
+	}
+}
+
+// runSplitAlertStartup runs one attempt of TestMainSplitAlertStartup. It returns false only
+// when canRetry is set and a child failed because a port was taken.
+func runSplitAlertStartup(t *testing.T, canRetry bool) bool {
+	t.Helper()
+
 	grpcAddr := freeLocalAddr(t)
 	alertAddr := freeLocalAddr(t)
 	_, p2pPort, err := net.SplitHostPort(freeLocalAddr(t))
@@ -275,34 +293,93 @@ func TestMainSplitAlertStartup(t *testing.T) {
 			t.Logf("alert output:\n%s", alert.output())
 		}
 	})
+
+	lostPort := func(children ...*mainChild) bool {
+		for _, c := range children {
+			select {
+			case <-c.done:
+				if canRetry && strings.Contains(c.output(), "address already in use") {
+					return true
+				}
+			default:
+			}
+		}
+
+		return false
+	}
+
 	client := &http.Client{Timeout: time.Second}
 	ctx := t.Context()
-	require.Eventually(t, func() bool {
-		return readinessOK(ctx, client, "http://"+alertAddr+"/health/liveness")
-	}, 5*time.Second, 20*time.Millisecond)
-	require.False(t, readinessOK(ctx, client, "http://"+alertAddr+"/health/readiness"))
+	alertURL := "http://" + alertAddr
+
+	if !pollUntil(alert, 10*time.Second, func() bool { return readinessOK(ctx, client, alertURL+"/health/alert") }) {
+		if lostPort(alert) {
+			return false
+		}
+
+		t.Fatalf("alert never answered /health/alert:\n%s", alert.output())
+	}
+
+	// Blockchain is not up yet, so alert is still starting: only /health/alert may answer 200.
+	require.False(t, readinessOK(ctx, client, alertURL+"/health/liveness"))
+	require.False(t, readinessOK(ctx, client, alertURL+"/health/readiness"))
 
 	blockchain := startMainChild(t,
 		"blockchain_requireAlertSystem=true",
-		"alert_healthAddress=http://"+alertAddr,
+		"alert_healthAddress="+alertURL,
 		"alert_startupTimeout=10s",
 		"blockchain_store=sqlitememory:///split_blockchain",
 		"blockchain_grpcListenAddress="+grpcAddr,
 		"blockchain_grpcAddress="+grpcAddr,
 		"blockchain_httpListenAddress="+freeLocalAddr(t),
 	)
-	require.True(t, awaitReadiness(t, blockchain, 20*time.Second), "blockchain did not become ready:\n%s", blockchain.output())
+
+	if !awaitReadiness(t, blockchain, 20*time.Second) {
+		if lostPort(blockchain, alert) {
+			return false
+		}
+
+		t.Fatalf("blockchain did not become ready:\n%s", blockchain.output())
+	}
+
+	// A process without the alert service never answers /health/alert, so pointing
+	// alert_healthAddress at it cannot satisfy the gate.
+	m := healthListening.FindStringSubmatch(blockchain.output())
+	require.NotNil(t, m)
+	require.False(t, readinessOK(ctx, client, "http://"+strings.TrimPrefix(m[1], "http://")+"/health/alert"))
+
 	require.Eventually(t, func() bool {
 		return strings.Contains(alert.output(), "Starting service Alert")
 	}, 20*time.Second, 20*time.Millisecond)
-	require.True(t, readinessOK(ctx, client, "http://"+alertAddr+"/health/liveness"))
+	require.True(t, readinessOK(ctx, client, alertURL+"/health/alert"))
 
-	// Peer discovery is independent of the dependency cycle under test. Stop
-	// alert here without waiting for it to join an external alert network.
+	// The alert library dials the public bootstrap peers once its service starts; failures
+	// are logged and retried, not fatal. Stop alert here rather than wait for any peer.
 	require.NoError(t, alert.cmd.Process.Kill())
 	<-alert.done
 	require.NoError(t, blockchain.cmd.Process.Signal(syscall.SIGTERM))
 	require.Equal(t, 0, blockchain.exitCode(t, 20*time.Second), "blockchain output:\n%s", blockchain.output())
+
+	return true
+}
+
+// pollUntil polls cond every 20ms until it holds, the child exits, or timeout passes.
+func pollUntil(child *mainChild, timeout time.Duration, cond func() bool) bool {
+	deadline := time.After(timeout)
+
+	for {
+		if cond() {
+			return true
+		}
+
+		select {
+		case <-child.done:
+			return cond()
+		case <-deadline:
+			return false
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
 }
 
 func readinessOK(ctx context.Context, client *http.Client, url string) bool {

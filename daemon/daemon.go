@@ -146,6 +146,9 @@ type Daemon struct {
 	// crashed is set by crash; the shutdown path then skips closeClients and
 	// closeStores, as a killed process would.
 	crashed atomic.Bool
+	// alertConfigChecked is set once this process's alert service has checked its config and
+	// store, which is when alertHealthPath starts answering 200.
+	alertConfigChecked atomic.Bool
 }
 
 const (
@@ -381,10 +384,13 @@ func (d *Daemon) Start(logger ulogger.Logger, args []string, appSettings *settin
 
 	const defaultHealthTimeout = 5 * time.Second
 
-	// Serve liveness before dependency initialization so a separate alert daemon
-	// can unblock blockchain startup while its blockchain client is connecting.
-	// Do not inspect the service list until registration has finished.
+	// The listener is bound before the services start so a separate alert process can answer
+	// alertHealthPath while its blockchain client is still connecting. Liveness and readiness
+	// stay 503 until registration has finished, as if nothing were listening yet, and the
+	// service list is not read before then.
 	var initialized atomic.Bool
+
+	d.alertConfigChecked.Store(false)
 
 	mux := http.NewServeMux()
 	healthFunc := func(liveness bool) func(http.ResponseWriter, *http.Request) {
@@ -395,11 +401,7 @@ func (d *Daemon) Start(logger ulogger.Logger, args []string, appSettings *settin
 			}
 
 			if !initialized.Load() {
-				if liveness {
-					w.WriteHeader(http.StatusOK)
-				} else {
-					http.Error(w, "services are initializing", http.StatusServiceUnavailable)
-				}
+				http.Error(w, "services are initializing", http.StatusServiceUnavailable)
 				return
 			}
 
@@ -422,6 +424,14 @@ func (d *Daemon) Start(logger ulogger.Logger, args []string, appSettings *settin
 	mux.HandleFunc("/health", healthFunc(false))
 	mux.HandleFunc("/health/readiness", healthFunc(false))
 	mux.HandleFunc("/health/liveness", healthFunc(true))
+	mux.HandleFunc(alertHealthPath, func(w http.ResponseWriter, _ *http.Request) {
+		if sm.Ctx.Err() != nil || !d.alertConfigChecked.Load() {
+			http.Error(w, "the alert service is not running in this process", http.StatusServiceUnavailable)
+			return
+		}
+
+		w.WriteHeader(http.StatusOK)
+	})
 
 	if !healthRegistered.Load() {
 		http.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {

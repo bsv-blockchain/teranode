@@ -621,6 +621,14 @@ func (d *Daemon) startAlertService(ctx context.Context, appSettings *settings.Se
 		p2pClient           p2p.ClientI
 	)
 
+	// Check the alert config and store before connecting to the blockchain service: a separate
+	// blockchain process waits on alertHealthPath, which answers 200 only after this passes.
+	if err = alert.CheckConfig(ctx, createLogger(serviceAlert), appSettings); err != nil {
+		return err
+	}
+
+	d.alertConfigChecked.Store(true)
+
 	// Create the blockchain client for the Alert service
 	blockchainClient, err = d.daemonStores.GetBlockchainClient(
 		ctx, createLogger(loggerBlockchainClient), appSettings, serviceAlert,
