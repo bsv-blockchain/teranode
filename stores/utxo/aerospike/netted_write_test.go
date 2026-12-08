@@ -426,24 +426,36 @@ func TestNettedListWrite(t *testing.T) {
 
 		requireCreating(true)
 
-		// Read through the meta cache, it is never stored, whichever field list the read names.
-		cached, err := txmetacache.NewTxMetaCache(ctx, test.CreateBaseTestSettings(t), ulogger.TestLogger{}, store, txmetacache.Unallocated)
-		require.NoError(t, err)
-
-		cache := cached.(*txmetacache.TxMetaCache)
-		readThroughCache := func() bool {
-			t.Helper()
-
-			require.NoError(t, cache.BatchDecorate(ctx, []*utxostore.UnresolvedMetaData{{Hash: *second.TxIDChainHash()}}, fields.Fee, fields.TxInpoints))
-			require.NoError(t, cache.BatchDecorate(ctx, []*utxostore.UnresolvedMetaData{{Hash: *second.TxIDChainHash(), Fields: []fields.FieldName{fields.Fee, fields.TxInpoints}}}))
-			require.NoError(t, cache.GetMeta(ctx, second.TxIDChainHash(), &meta.Data{}))
-
-			_, found := cache.GetMetaCached(ctx, *second.TxIDChainHash())
-
-			return found
+		// Read through the meta cache, it is stored only once finished, whichever field list the read
+		// names. Each read gets a cache of its own.
+		cacheReads := map[string]func(*txmetacache.TxMetaCache) error{
+			"the call's fields": func(c *txmetacache.TxMetaCache) error {
+				return c.BatchDecorate(ctx, []*utxostore.UnresolvedMetaData{{Hash: *second.TxIDChainHash()}}, fields.Fee, fields.TxInpoints)
+			},
+			"the item's fields": func(c *txmetacache.TxMetaCache) error {
+				return c.BatchDecorate(ctx, []*utxostore.UnresolvedMetaData{{Hash: *second.TxIDChainHash(), Fields: []fields.FieldName{fields.Fee, fields.TxInpoints}}})
+			},
+			"GetMeta": func(c *txmetacache.TxMetaCache) error {
+				return c.GetMeta(ctx, second.TxIDChainHash(), &meta.Data{})
+			},
 		}
 
-		require.False(t, readThroughCache(), "the meta cache stored an unfinished record")
+		requireCachedThrough := func(want bool) {
+			t.Helper()
+
+			for name, read := range cacheReads {
+				cached, err := txmetacache.NewTxMetaCache(ctx, test.CreateBaseTestSettings(t), ulogger.TestLogger{}, store, txmetacache.Unallocated)
+				require.NoError(t, err)
+
+				c := cached.(*txmetacache.TxMetaCache)
+				require.NoError(t, read(c), name)
+
+				_, found := c.GetMetaCached(ctx, *second.TxIDChainHash())
+				require.Equal(t, want, found, "read with %s", name)
+			}
+		}
+
+		requireCachedThrough(false)
 
 		// A spend refuses it whatever the caller's flags.
 		child := nettedSpendOutput(t, second, 0)
@@ -468,7 +480,7 @@ func TestNettedListWrite(t *testing.T) {
 		require.NotEqual(t, utxostore.ParentOutputTxNotFound, answers[0].Status)
 		require.False(t, unminedSkips(t, ctx, store, second.TxIDChainHash()), "the reload left out the finished record")
 		requireCreating(false)
-		require.True(t, readThroughCache(), "the meta cache left out the finished record")
+		requireCachedThrough(true)
 	})
 
 	t.Run("a found record keeps a claim whose spender is created after it is read", func(t *testing.T) {

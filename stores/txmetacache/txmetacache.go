@@ -992,27 +992,39 @@ func (t *TxMetaCache) UnderlyingStore() utxo.Store {
 // The method optimizes retrieval by first checking the cache for each transaction,
 // then batching any cache misses into a single call to the underlying store.
 func (t *TxMetaCache) BatchDecorate(ctx context.Context, hashes []*utxo.UnresolvedMetaData, readFields ...fields.FieldName) error {
-	// A read that names the inpoints can fill a cache entry, so it also reads the creating flag:
-	// a record still being created must not go in (see GetMeta).
-	if slices.Contains(readFields, fields.TxInpoints) && !slices.Contains(readFields, fields.Creating) {
+	// Every read through the cache reads the creating flag: a record still being created must not
+	// go in (see GetMeta). An item's own field list replaces readFields in the store, so it is
+	// treated the same way, and each item is judged by the fields it is read with.
+	if len(readFields) > 0 && !slices.Contains(readFields, fields.Creating) {
 		readFields = append(slices.Clip(readFields), fields.Creating)
-	}
-
-	// An item's own field list replaces readFields in the store, so it gets the same treatment.
-	for _, item := range hashes {
-		if item != nil && slices.Contains(item.Fields, fields.TxInpoints) && !slices.Contains(item.Fields, fields.Creating) {
-			item.Fields = append(slices.Clip(item.Fields), fields.Creating)
-		}
-	}
-
-	if err := t.utxoStore.BatchDecorate(ctx, hashes, readFields...); err != nil {
-		return err
 	}
 
 	// A coinbase has no parents, so empty inpoints say nothing about whether they were read. Its
 	// meta is complete only when the read asked for them: a reduced-field read can ask for the
 	// coinbase flag and not the inpoints.
-	inpointsRead := len(readFields) == 0 || slices.Contains(readFields, fields.TxInpoints)
+	inpointsRead := make([]bool, len(hashes))
+
+	for i, item := range hashes {
+		if item == nil {
+			continue
+		}
+
+		read := readFields
+
+		if len(item.Fields) > 0 {
+			if !slices.Contains(item.Fields, fields.Creating) {
+				item.Fields = append(slices.Clip(item.Fields), fields.Creating)
+			}
+
+			read = item.Fields
+		}
+
+		inpointsRead[i] = len(read) == 0 || slices.Contains(read, fields.TxInpoints)
+	}
+
+	if err := t.utxoStore.BatchDecorate(ctx, hashes, readFields...); err != nil {
+		return err
+	}
 
 	t.metrics.getOrigin.Add(uint64(len(hashes)))
 
@@ -1034,7 +1046,7 @@ func (t *TxMetaCache) BatchDecorate(ctx context.Context, hashes []*utxo.Unresolv
 		}
 	}()
 
-	for _, data := range hashes {
+	for i, data := range hashes {
 		if data == nil || data.Data == nil {
 			continue
 		}
@@ -1054,7 +1066,7 @@ func (t *TxMetaCache) BatchDecorate(ctx context.Context, hashes []*utxo.Unresolv
 		// Every non-coinbase tx has at least one parent, so empty ParentTxHashes
 		// here means the field was not populated; skip caching it and let the
 		// store (which can reconstruct inpoints from its inputs) serve the read.
-		if len(data.Data.TxInpoints.ParentTxHashes) == 0 && (!data.Data.IsCoinbase || !inpointsRead) {
+		if len(data.Data.TxInpoints.ParentTxHashes) == 0 && (!data.Data.IsCoinbase || !inpointsRead[i]) {
 			continue
 		}
 
