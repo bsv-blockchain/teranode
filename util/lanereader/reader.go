@@ -137,9 +137,10 @@ type Reader struct {
 	minedPending atomic.Pointer[minedWait]
 	now          func() time.Time
 
-	// rowsDue are loaded blocks with no rows whose mined_set was false when loaded, by ID with their
-	// hash: the mined step inserts a block's rows before it sets mined_set, so their rows can still
-	// come. The follower reads them after a poll finds the best block mined (rereadRows), until a
+	// rowsDue are loaded blocks with no rows that may still get some (waitsForRows), by ID with their
+	// hash: ones whose mined_set was false when loaded, since the mined step inserts a block's rows
+	// before it sets mined_set, and ones of several transactions loaded as mined, whose mined_set the
+	// header batch gave and a reset during the row read may have made stale. The follower reads them after a poll finds the best block mined (rereadRows), until a
 	// read finds rows, a read finds the block's mined step finished with none, or the index no longer
 	// holds the block. There is no time limit: a main-chain block whose rows the index lacks would
 	// otherwise read unmined until the next build. Held under the load token. bestMined is that
