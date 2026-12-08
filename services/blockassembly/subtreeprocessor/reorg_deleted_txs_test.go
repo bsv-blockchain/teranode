@@ -1800,6 +1800,7 @@ func TestApplyCoinbaseUtxosRequeuesARestoredTxWithItsLanePosition(t *testing.T) 
 		{name: "shadow, record without a position", position: lane.None},
 		{name: "strict", strict: true, position: lane.Pack(13, 900)},
 		{name: "strict, record without a position", strict: true, position: lane.None, wantErr: true},
+		{name: "strict, record with the checkpoint marker", strict: true, position: lane.CheckpointSpender, wantErr: true},
 	}
 
 	for _, c := range cases {

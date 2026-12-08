@@ -583,6 +583,7 @@ func TestMoveBackLanePositionReads(t *testing.T) {
 		readFails = iota
 		recordGone
 		noPosition
+		checkpointMarker
 		allPositioned
 	)
 
@@ -601,6 +602,7 @@ func TestMoveBackLanePositionReads(t *testing.T) {
 		{name: "strict, a batch read fails", strict: true, fault: readFails, wantErr: "could not be read"},
 		{name: "strict, a record is gone", strict: true, fault: recordGone, wantErr: "could not be read"},
 		{name: "strict, a record has no position", strict: true, fault: noPosition, wantErr: "has no valid lane position", refusals: 1},
+		{name: "strict, a record holds the checkpoint marker", strict: true, fault: checkpointMarker, wantErr: "has no valid lane position", refusals: 1},
 	}
 
 	for _, c := range cases {
@@ -624,8 +626,13 @@ func TestMoveBackLanePositionReads(t *testing.T) {
 				}
 			}
 
-			if c.fault == readFails {
+			switch c.fault {
+			case readFails:
 				stp.utxoStore = failingBatchStore{Store: store, failHash: hashes[1]}
+			case checkpointMarker: // a create refuses the marker, so only a read can hand it back
+				stp.utxoStore = &lanePositionAnsweringStore{Store: store, positions: map[chainhash.Hash]uint64{
+					hashes[0]: positions[0], hashes[1]: lane.CheckpointSpender, hashes[2]: positions[2],
+				}}
 			}
 
 			refusedBefore := lane.StrictRefusals(laneStrictService, lane.StrictStoreRead, lane.StrictReasonOwnMissing)
