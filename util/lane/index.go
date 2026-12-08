@@ -30,17 +30,19 @@ import (
 // below the floor, keeps its row in the tree until its own block settles; only then does 600 leave
 // the floor's list.
 //
-// The floor is built only from the rows this index loaded. Below the first row it folded for a
-// lane, where it saw nothing settle, no position counts as settled unless a later block that took
-// it folds, so the index never calls a position settled that it did not see settle, and holds
-// nothing for the lane's history before it started. Floors from history, written by the pruner
-// and loaded at start, are Phase 2.
+// A reader starts each lane's floor from the lane's stored floor (StartFloor), the newest one whose
+// anchor is an ancestor of its tip, and folds the rows of the blocks above that anchor into it, so
+// every floor it holds rests on a floor the database holds and on rows. A lane with no stored floor
+// starts from position 1 once the reader has folded every row of the chain from genesis
+// (FromGenesis). Only a lane the index starts without either, as an index built block by block does,
+// gets a floor of what it saw: below the first row it folded, where it saw nothing settle, no
+// position counts as settled unless a later block that took it folds, so the index never calls a
+// position settled that it did not see settle (BeforeStart).
 //
-// The listed positions are never trimmed: every hole a folded row leaves stays listed until a
-// later block takes it, for as long as the process runs. That covers burnt positions, positions
-// never mined, and every position of a block with no rows. So the floors grow with uptime, not
-// with the two days of rows the index holds; teranode_lane_reader_index_listed_positions shows by
-// how much.
+// The listed positions are trimmed only by later rows: every hole a folded row leaves stays listed
+// until a later block takes it. That covers burnt positions, positions never mined, and every
+// position of a block with no rows until FillRows gives them; teranode_lane_reader_index_listed_positions
+// shows how many.
 //
 // Two writers add blocks and publish: the follower, which also moves the tip, and block
 // validation loading a block's own ancestry. They take turns, one load at a time, and every change
@@ -51,9 +53,9 @@ import (
 // the coinbase maturity, the same depth the fork-depth check accepts.
 const DefaultSettleDepth = 100
 
-// keepFoldedBlocks is how many folded blocks below the tip an index keeps the metadata of, so a
+// KeepFoldedBlocks is how many folded blocks below the tip an index keeps the metadata of, so a
 // reader can still say a block an old mined list names was loaded and folded. About four weeks.
-const keepFoldedBlocks = 4_032
+const KeepFoldedBlocks = 4_032
 
 // Via says what answered a lookup.
 type Via uint8
@@ -334,8 +336,10 @@ type IndexSnapshot struct {
 	forkHeights map[uint32]struct{}
 	// mainNoRows counts the loaded main-chain blocks with no rows.
 	mainNoRows int
-	stats      IndexStats
-	mainView   *ChainView
+	// fromGenesis is the index's: a lane with no floor and no row has no row on the chain.
+	fromGenesis bool
+	stats       IndexStats
+	mainView    *ChainView
 }
 
 // IndexStats is the index's size, for the metrics.
@@ -678,13 +682,14 @@ func (s *IndexSnapshot) OffMainTaker(pos uint64) (id, height uint32, ok bool) {
 // BeforeStart reports whether the packed lane position pos lies below everything the index saw of
 // its lane, so it cannot say whether a block took it: the lane has no row or floor in the index, or
 // pos is below both the lane's first folded row and its lowest held row, and no later block that
-// folded took it. A process that started a day ago holds nothing of a spender mined two days ago.
+// folded took it. A lane started from a stored floor or from genesis has nothing before its start,
+// and with the chain held from genesis a lane with no row has no row on the chain at all.
 func (s *IndexSnapshot) BeforeStart(pos uint64) bool {
 	laneNum, p := Unpack(pos)
 
 	ls := s.lanes[laneNum]
 	if ls == nil {
-		return true
+		return !s.fromGenesis
 	}
 
 	lowest := uint64(MaxPosition) + 1
@@ -744,6 +749,10 @@ type Index struct {
 	anchored bool
 	anchorID uint32
 	anchorH  uint32
+	// fromGenesis is set once every row of the chain up to the anchor has been folded from genesis:
+	// a lane with no floor then has no row at or below the anchor, so its floor starts at position 1
+	// rather than at the first row it folds.
+	fromGenesis bool
 }
 
 type indexBlockState struct {
@@ -823,9 +832,11 @@ func (x *Index) AddBlock(b IndexBlock, rows []MapRow) error {
 }
 
 // FillRows gives rows to block id, loaded with none, for rows its store inserted after the index
-// loaded it. It does nothing, and reports false, for a block not loaded, one that has rows (rows
-// are insert-only, so those held are never replaced), one already folded into the floors, or no
-// rows. It is published with the next SetTip or Publish.
+// loaded it. A block already folded into the floors, a settled main-chain block whose rows came
+// late, has them folded straight into the floors, which take rows in any order: its positions leave
+// the lists. It does nothing, and reports false, for a block not loaded or forgotten, one that has
+// rows (rows are insert-only, so those held are never replaced), or no rows. It is published with
+// the next SetTip or Publish.
 func (x *Index) FillRows(id uint32, rows []MapRow) (bool, error) {
 	if len(rows) == 0 {
 		return false, nil
@@ -847,11 +858,19 @@ func (x *Index) FillRows(id uint32, rows []MapRow) (bool, error) {
 	defer x.mu.Unlock()
 
 	b, ok := x.blocks[id]
-	if !ok || b.hasRows || b.folded {
+	if !ok || b.hasRows {
 		return false, nil
 	}
 
-	b.hasRows, b.rows, b.lanes = true, loaded, lanes
+	b.hasRows = true
+
+	if b.folded {
+		x.foldRows(loaded, lanes)
+
+		return true, nil
+	}
+
+	b.rows, b.lanes = loaded, lanes
 
 	byLane := map[uint8][]*indexRow{}
 	for i, r := range loaded {
@@ -896,6 +915,203 @@ func loadRow(blockID uint32, r MapRow) (*indexRow, error) {
 	}
 
 	return ir, nil
+}
+
+// floorToFold returns a copy of lane l's floor to fold into. A lane with no floor gets a new one: at
+// position 1 once the index holds the chain from genesis, otherwise one that starts at the first row
+// it folds.
+func (x *Index) floorToFold(l uint8) *laneFloor {
+	var old *laneFloor
+	if ls := x.lanes[l]; ls != nil {
+		old = ls.fl
+	}
+
+	if old == nil && x.fromGenesis {
+		return &laneFloor{floor: 1, seenFrom: 1, listed: roaring64.New(), settledBelow: roaring64.New()}
+	}
+
+	return old.copyForFold()
+}
+
+// setFloor gives lane l the floor fl, keeping its rows.
+func (x *Index) setFloor(l uint8, fl *laneFloor) {
+	if ls := x.lanes[l]; ls != nil {
+		x.lanes[l] = &laneState{rows: ls.rows, maxLast: ls.maxLast, fl: fl}
+
+		return
+	}
+
+	x.lanes[l] = newLaneState(nil, fl)
+}
+
+// foldRows folds rows, rows[i] in lanes[i], into the floors. The caller holds the mutex.
+func (x *Index) foldRows(rows []*indexRow, lanes []uint8) {
+	folds := map[uint8]*laneFloor{}
+
+	for i, r := range rows {
+		fl, ok := folds[lanes[i]]
+		if !ok {
+			fl = x.floorToFold(lanes[i])
+			folds[lanes[i]] = fl
+		}
+
+		fl.fold(r)
+	}
+
+	for l, fl := range folds {
+		fl.seal()
+		x.setFloor(l, fl)
+	}
+}
+
+// StartFloor gives lane f.Lane the stored floor f to fold on: every position below it is settled
+// unless listed, on every chain holding the floor's anchor. The caller then folds into it the rows
+// of the blocks above that anchor on its chain, and the older rows of the chain that end above the
+// floor, before it publishes. It is for an index that has not folded the lane yet.
+func (x *Index) StartFloor(f Floor) error {
+	listed, err := f.Check()
+	if err != nil {
+		return err
+	}
+
+	if listed == nil {
+		listed = roaring64.New()
+	}
+
+	fl := &laneFloor{floor: f.Position, seenFrom: 1, listed: listed, settledBelow: roaring64.New()}
+	fl.seal()
+
+	x.mu.Lock()
+	defer x.mu.Unlock()
+
+	if ls := x.lanes[f.Lane]; ls != nil && ls.fl != nil {
+		return errors.NewProcessingError("lane index: lane %d already has a floor", f.Lane)
+	}
+
+	x.setFloor(f.Lane, fl)
+
+	return nil
+}
+
+// StartFrom gives the index base's floors to fold on, and whether base holds the chain from genesis,
+// for an index that loads base's chain on from base's anchor, which it returns (ok false when base
+// has folded nothing). base's rows are not taken: the caller loads the blocks above the anchor
+// again. Floors are immutable once published, so the two indexes share them.
+func (x *Index) StartFrom(base *Index) (anchorID, anchorHeight uint32, ok bool) {
+	base.mu.Lock()
+	floors := make(map[uint8]*laneFloor)
+
+	for l, ls := range base.lanes {
+		if ls != nil && ls.fl != nil {
+			floors[uint8(l)] = ls.fl //nolint:gosec // l indexes a [MaxLane+1] array
+		}
+	}
+
+	fromGenesis, anchored, id, h := base.fromGenesis, base.anchored, base.anchorID, base.anchorH
+	base.mu.Unlock()
+
+	x.mu.Lock()
+	defer x.mu.Unlock()
+
+	for l, fl := range floors {
+		x.setFloor(l, fl)
+	}
+
+	x.fromGenesis = fromGenesis
+
+	return id, h, anchored
+}
+
+// Anchor is the newest folded block, ok false before any fold.
+func (x *Index) Anchor() (id, height uint32, ok bool) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+
+	return x.anchorID, x.anchorH, x.anchored
+}
+
+// FoldSettled folds blocks straight into the floors without holding their rows: rows[i] is every row
+// of blocks[i]. Each must be a block on the chain the index's tip will be, at least the settle depth
+// below it, so a start that walks the chain down from its tip holds only the blocks above the
+// anchor. The newest becomes the anchor if it is above the current one. A block below keepFrom is
+// folded and not remembered, so a long walk holds no metadata of blocks far below the tip; one
+// remembered with RowsPending and no rows takes its late rows through FillRows. A block already
+// loaded is skipped.
+func (x *Index) FoldSettled(blocks []IndexBlock, rows [][]MapRow, keepFrom uint32) error {
+	loaded := make([][]*indexRow, len(blocks))
+	lanes := make([][]uint8, len(blocks))
+
+	for i, b := range blocks {
+		loaded[i] = make([]*indexRow, len(rows[i]))
+		lanes[i] = make([]uint8, len(rows[i]))
+
+		for j, r := range rows[i] {
+			ir, err := loadRow(b.ID, r)
+			if err != nil {
+				return err
+			}
+
+			loaded[i][j], lanes[i][j] = ir, r.Lane
+		}
+	}
+
+	x.mu.Lock()
+	defer x.mu.Unlock()
+
+	var (
+		all      []*indexRow
+		allLanes []uint8
+	)
+
+	for i, b := range blocks {
+		if _, ok := x.blocks[b.ID]; ok {
+			continue
+		}
+
+		all, allLanes = append(all, loaded[i]...), append(allLanes, lanes[i]...)
+
+		if b.Height >= keepFrom {
+			x.blocks[b.ID] = &indexBlockState{IndexBlock: b, hasRows: len(loaded[i]) > 0 || (b.TxCount == 1 && !b.RowsPending), folded: true}
+			x.byHash[b.Hash] = b.ID
+		}
+
+		if !x.anchored || b.Height > x.anchorH {
+			x.anchored, x.anchorID, x.anchorH = true, b.ID, b.Height
+		}
+	}
+
+	x.foldRows(all, allLanes)
+
+	return nil
+}
+
+// FromGenesis records that every row of the chain from genesis up to the anchor has been folded, so
+// each floor holds the lane from position 1: a floor that started at the first row it folded lists
+// every position below that row no folded row took, and a lane with no floor starts at position 1
+// when its first row folds.
+func (x *Index) FromGenesis() {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+
+	x.fromGenesis = true
+
+	for l, ls := range x.lanes {
+		if ls == nil || ls.fl == nil || ls.fl.seenFrom <= 1 {
+			continue
+		}
+
+		fl := ls.fl.copyForFold()
+
+		below := roaring64.New()
+		below.AddRange(1, fl.seenFrom)
+		below.AndNot(fl.settledBelow)
+
+		fl.listed.Or(below)
+		fl.seenFrom, fl.settledBelow = 1, roaring64.New()
+		fl.seal()
+
+		x.lanes[l] = &laneState{rows: ls.rows, maxLast: ls.maxLast, fl: fl}
+	}
 }
 
 // replaceLane gives lane l a new state with add's rows added and drop's removed, keeping its floor.
@@ -1008,12 +1224,7 @@ func (x *Index) fold() {
 
 			f, ok := folds[l]
 			if !ok {
-				var old *laneFloor
-				if ls := x.lanes[l]; ls != nil {
-					old = ls.fl
-				}
-
-				f = &laneFold{fl: old.copyForFold(), drop: map[*indexRow]bool{}}
+				f = &laneFold{fl: x.floorToFold(l), drop: map[*indexRow]bool{}}
 				folds[l] = f
 			}
 
@@ -1070,7 +1281,7 @@ func (x *Index) forget() {
 			continue
 		}
 
-		if b.folded && x.tipHeight > keepFoldedBlocks && b.Height < x.tipHeight-keepFoldedBlocks {
+		if b.folded && x.tipHeight > KeepFoldedBlocks && b.Height < x.tipHeight-KeepFoldedBlocks {
 			delete(x.blocks, id)
 			delete(x.byHash, b.Hash)
 			delete(x.main, id)
@@ -1082,7 +1293,7 @@ func (x *Index) forget() {
 	}
 
 	for h := range x.forkHeights {
-		if x.tipHeight > keepFoldedBlocks && h < x.tipHeight-keepFoldedBlocks {
+		if x.tipHeight > KeepFoldedBlocks && h < x.tipHeight-KeepFoldedBlocks {
 			delete(x.forkHeights, h)
 		}
 	}
@@ -1113,6 +1324,7 @@ func (x *Index) publish() {
 		anchored:     x.anchored,
 		anchorID:     x.anchorID,
 		startHeight:  x.tipHeight,
+		fromGenesis:  x.fromGenesis,
 	}
 
 	for h, id := range x.byHash {

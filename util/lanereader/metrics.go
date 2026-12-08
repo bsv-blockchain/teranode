@@ -68,7 +68,7 @@ func initMetrics() {
 			Namespace: "teranode",
 			Subsystem: "lane_reader",
 			Name:      "index_listed_positions",
-			Help:      "Positions between each lane's first folded row and its floor that no folded row took, over every lane: holes, unmined and burnt positions. A lane's history before the first row the index folded is not held and not counted",
+			Help:      "Positions below each lane's floor that no folded row took, over every lane: holes, unmined and burnt positions. A lane whose floor started from a stored floor or from genesis counts them from position 1; one that started at the first row the index folded counts them from there",
 		})
 		prometheusLaneReaderTipHeight = promauto.NewGauge(prometheus.GaugeOpts{
 			Namespace: "teranode",
