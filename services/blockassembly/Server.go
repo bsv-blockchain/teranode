@@ -2172,8 +2172,9 @@ func (ba *BlockAssembly) laneStrict() bool {
 // does not have one per transaction. A transaction without one would leave the lane bitmaps of the
 // subtree it lands in short, and the mined step refuses a block whose rows miss a member, so our
 // own block would never be marked mined. The whole batch is refused, since a batch has one answer:
-// the validator leaves each of its records locked, as for any failed handoff, and the unmined
-// reload reads them again. Below strict it refuses nothing.
+// the validator leaves each of its records locked, as for any failed handoff. Nothing requests a
+// reload here: the next unmined reload, at a restart or a reset, reads them again, and under strict
+// it fails while the record without a position is still unrepaired. Below strict it refuses nothing.
 func (ba *BlockAssembly) refuseUnpositioned(handler string, nodes []subtreepkg.Node, positions []uint64) error {
 	if !ba.laneStrict() || len(nodes) == 0 {
 		return nil
