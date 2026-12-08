@@ -247,7 +247,7 @@ func distinctOutpoints(level []*bt.Tx) []utxostore.Outpoint {
 }
 
 // A level wider than one chunk is read in sorted calls of at most parentOutputsChunkSize
-// outpoints, fewer when the batch size setting is lower, each outpoint asked once.
+// outpoints, fewer when the batch size setting is positive and lower, each outpoint asked once.
 func Test_prefetchLevelParents_ReadsInSortedChunks(t *testing.T) {
 	tests := []struct {
 		name      string
