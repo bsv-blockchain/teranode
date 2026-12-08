@@ -705,6 +705,40 @@ func (m *Mock) InsertLaneMapRows(ctx context.Context, blockHash *chainhash.Hash,
 	return args.Error(0)
 }
 
+// LaneMapRowsEndingAbove mocks the LaneMapRowsEndingAbove method
+func (m *Mock) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64, maxHeight uint32) ([]lane.BlockMapRow, error) {
+	args := m.Called(ctx, laneNum, above, maxHeight)
+
+	rows, _ := args.Get(0).([]lane.BlockMapRow)
+
+	return rows, args.Error(1)
+}
+
+// InsertLaneFloors mocks the InsertLaneFloors method
+func (m *Mock) InsertLaneFloors(ctx context.Context, anchorHash *chainhash.Hash, floors []lane.Floor) error {
+	args := m.Called(ctx, anchorHash, floors)
+
+	return args.Error(0)
+}
+
+// LaneFloorAnchors mocks the LaneFloorAnchors method
+func (m *Mock) LaneFloorAnchors(ctx context.Context, minAnchorHeight uint32) ([]lane.FloorAnchor, error) {
+	args := m.Called(ctx, minAnchorHeight)
+
+	anchors, _ := args.Get(0).([]lane.FloorAnchor)
+
+	return anchors, args.Error(1)
+}
+
+// LaneFloor mocks the LaneFloor method
+func (m *Mock) LaneFloor(ctx context.Context, laneNum uint8, anchorBlockID uint32) (*lane.StoredFloor, error) {
+	args := m.Called(ctx, laneNum, anchorBlockID)
+
+	floor, _ := args.Get(0).(*lane.StoredFloor)
+
+	return floor, args.Error(1)
+}
+
 // LaneConversionFinished mocks the LaneConversionFinished method
 func (m *Mock) LaneConversionFinished(ctx context.Context) (bool, error) {
 	args := m.Called(ctx)

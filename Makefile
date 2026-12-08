@@ -239,6 +239,7 @@ reorg-mutants:
 .PHONY: reorg-scale
 reorg-scale:
 	SETTINGS_CONTEXT=test go test -tags "reorgscale testtxmetacache" -count=1 -timeout=4h -run '^TestReorgScale$$' -v ./services/blockassembly/subtreeprocessor
+	SETTINGS_CONTEXT=test go test -tags "reorgscale testtxmetacache" -count=1 -timeout=4h -run '^TestReorgScale$$' -v ./services/blockassembly
 
 # run the Block Validation known-defect proofs (services/blockvalidation/spec.md, Conformance Gaps).
 # Each is a TestKnownDefect_* test behind the bvgaps build tag that asserts spec-correct behaviour

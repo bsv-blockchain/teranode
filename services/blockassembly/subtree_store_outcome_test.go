@@ -745,6 +745,7 @@ func TestSubtreeStoreOutcome_FailureCountedOncePerRequestAndNothingSettlesAfterT
 
 			r := <-result
 
+			require.False(t, r.CompletedAt.IsZero(), "the result records when the store settled")
 			require.Equal(t, tc.wantErr == nil, r.OK(), "%+v", r)
 			require.Equal(t, tc.wantErr, r.Err)
 			require.Equal(t, before+tc.wantNew, testutil.ToFloat64(prometheusBlockAssemblySubtreeStoreFailed))
