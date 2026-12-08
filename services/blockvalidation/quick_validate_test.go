@@ -2,6 +2,8 @@ package blockvalidation
 
 import (
 	"context"
+	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"sync/atomic"
@@ -20,8 +22,12 @@ import (
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockvalidation/testhelpers"
 	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/stores/blob"
+	blobmemory "github.com/bsv-blockchain/teranode/stores/blob/memory"
+	bloboptions "github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	utxoaerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
@@ -1512,4 +1518,107 @@ func withoutParentOutputs(tx *bt.Tx) *bt.Tx {
 	clone.SetExtended(false)
 
 	return clone
+}
+
+// countingBlobStore counts the reads of an external store.
+type countingBlobStore struct {
+	blob.Store
+
+	reads atomic.Int64
+}
+
+func (s *countingBlobStore) Get(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...bloboptions.FileOption) ([]byte, error) {
+	s.reads.Add(1)
+
+	return s.Store.Get(ctx, key, fileType, opts...)
+}
+
+func (s *countingBlobStore) GetIoReader(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...bloboptions.FileOption) (io.ReadCloser, error) {
+	s.reads.Add(1)
+
+	return s.Store.GetIoReader(ctx, key, fileType, opts...)
+}
+
+// A block of many children of a few parents stored outside Aerospike, the shape that made block
+// 894,462 slow: below the checkpoint the children spend by outpoint and no parent file is read;
+// above it every child's input reads its parent's outputs. It logs the counts and the time.
+func TestQuickValidate_AerospikeManyChildrenOfFewParents(t *testing.T) {
+	const (
+		parents         = 4
+		childrenPerSide = 256
+		subtrees        = 64
+	)
+
+	for _, tc := range []struct {
+		name            string
+		height          uint32
+		belowCheckpoint bool
+	}{
+		{name: "below the checkpoint", height: 100, belowCheckpoint: true},
+		{name: "above the checkpoint", height: 1500},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tSettings := quickTestSettings(t, true)
+			tSettings.UtxoStore.ExternalizeAllTransactions = true
+
+			inner := openQuickLaneAerospike(t, tSettings, false)
+			aero, ok := utxo.As[*utxoaerospike.Store](inner)
+			require.True(t, ok)
+
+			files := &countingBlobStore{Store: blobmemory.New()}
+			aero.SetExternalStore(files)
+
+			store := &decorateCountingStore{Store: inner}
+			bv := newQuickTestBlockValidation(t, tSettings, store)
+
+			outpointOnly := tc.belowCheckpoint && utxo.OutpointOnlySpendReady(store)
+			require.Equal(t, tc.belowCheckpoint && aerospikeSkipsUtxoHash(), outpointOnly)
+
+			// Each subtree holds children of every parent, so each batch reads every parent again.
+			layout := make([][]*bt.Tx, subtrees)
+			roots := make([]*bt.Tx, parents)
+			lastChild := make([]*bt.Tx, parents)
+
+			for p := range parents {
+				root, key := seedRoot(t, store, childrenPerSide, fmt.Sprintf("AERO_FAN_OUT_%s_%d", tc.name, p))
+				roots[p] = root
+
+				for vout := range childrenPerSide {
+					child := withoutParentOutputs(spendOf(t, key, root, uint32(vout), 90_000)) //nolint:gosec // a small fixture index
+					layout[vout%subtrees] = append(layout[vout%subtrees], child)
+					lastChild[p] = child
+				}
+			}
+
+			block := netBlockFor(layout)
+			block.Height = tc.height
+			require.Equal(t, outpointOnly, bv.quickValidateOutpointOnly(block))
+
+			readsBefore := files.reads.Load()
+			start := time.Now()
+
+			for i := range layout {
+				batch := quickLaneBatch(t, bv, block, layout, i, i+1, outpointOnly)
+				require.NoError(t, bv.createAndSpendUTXOsForBatch(context.Background(), block, batch))
+			}
+
+			elapsed := time.Since(start)
+			fileReads := files.reads.Load() - readsBefore
+
+			t.Logf("outpoint-only %t: %d children of %d external parents in %d subtrees, %d parent outputs read, %d external file reads, %s",
+				outpointOnly, parents*childrenPerSide, parents, subtrees, store.inputs.Load(), fileReads, elapsed)
+
+			if outpointOnly {
+				require.Zero(t, store.inputs.Load())
+				require.Zero(t, fileReads, "no parent file is read")
+			} else {
+				require.Equal(t, int64(parents*childrenPerSide), store.inputs.Load())
+				require.Positive(t, fileReads)
+			}
+
+			for p, root := range roots {
+				requireSpentBy(t, store, root, childrenPerSide-1, lastChild[p])
+			}
+		})
+	}
 }
