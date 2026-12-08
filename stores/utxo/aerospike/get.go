@@ -2049,6 +2049,10 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 // the parent's own lane position and coinbase flag, for parent-output items.
 func completeExternalItems(items []*batchOutpoint, parentTxID chainhash.Hash, outputs externalOutputSource, readErr error,
 	heights []uint32, heightsErr error, lane uint64, coinbase bool) {
+	// Across every item, so the inputs of all the batch's transactions that spend one outpoint
+	// share one copy of its script (see oncePerIndex for which scripts).
+	outputAt := outputs.oncePerIndex()
+
 	for _, item := range items {
 		if item.parent != nil {
 			item.answer = externalParentOutputAnswer(item.parent.Vout, outputs, readErr, heights, heightsErr)
@@ -2072,7 +2076,7 @@ func completeExternalItems(items []*batchOutpoint, parentTxID chainhash.Hash, ou
 			// blob was re-hashed against its key; an outputs-only blob was checked only for the
 			// txid it declares, so a corrupt one that drops an output is still reported here as
 			// a missing index.
-			item.complete(decorateInputs(item.outpoints, parentTxID, outputs.output))
+			item.complete(decorateInputs(item.outpoints, parentTxID, outputAt))
 		}
 	}
 }
