@@ -202,3 +202,37 @@ func TestPaidStatusGoAuthFetch(t *testing.T) {
 		})
 	}
 }
+
+// An over-limit batch is refused before the payment middleware quotes a price,
+// so the payer is never asked to pay and the lookup never runs.
+func TestPaidStatusRejectsOverLimitBatchBeforePayment(t *testing.T) {
+	payer, payee := wallet.NewTestWalletForRandomKey(t), wallet.NewTestWalletForRandomKey(t)
+	payer.OnGetNetwork().ReturnSuccess(&wallet.GetNetworkResult{Network: wallet.NetworkTestnet})
+	var paid atomic.Int64
+	payer.OnCreateAction().Do(func(_ context.Context, a wallet.CreateActionArgs, _ string) (*wallet.CreateActionResult, error) {
+		paid.Add(1)
+		lock := script.Script(a.Outputs[0].LockingScript)
+		tx, raw := fixtureRemittance(t, a.Outputs[0].Satoshis, &lock)
+		return &wallet.CreateActionResult{Txid: *tx.TxID(), Tx: raw}, nil
+	})
+	payee.OnListActions().ReturnSuccess(&wallet.ListActionsResult{})
+	payee.OnInternalizeAction().ReturnSuccess(&wallet.InternalizeActionResult{Accepted: true})
+	var reads atomic.Int64
+	lookup := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		reads.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, "{}")
+	})
+	receipts := &authFetchTestReceipts{rows: make(map[string]authFetchTestReceipt)}
+	server := httptest.NewServer(newPaidUTXOStatusHandler(payee, 7, receipts, lookup, 1))
+	t.Cleanup(server.Close)
+	client := authhttp.New(payer, authhttp.WithoutLogging(), authhttp.WithHttpClient(server.Client()))
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	r, err := client.Fetch(ctx, server.URL+"/api/v1/utxos/status", &authhttp.SimplifiedFetchRequestOptions{Method: http.MethodPost, Headers: map[string]string{"content-type": "application/octet-stream"}, Body: make([]byte, 2*utxosRequestRecordSize)})
+	require.NoError(t, err)
+	defer func() { _ = r.Body.Close() }()
+	require.Equal(t, http.StatusRequestEntityTooLarge, r.StatusCode)
+	require.Zero(t, paid.Load())
+	require.Zero(t, reads.Load())
+}
