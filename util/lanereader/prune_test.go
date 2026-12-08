@@ -413,7 +413,7 @@ func TestPruneJudgeNoRows(t *testing.T) {
 func TestUnreadRowCannotJudge(t *testing.T) {
 	t.Cleanup(func() { current.Store(nil) })
 
-	p := newPruneIndex(t, 100).at(150, laneRows(t, 7, 500)).at(250, laneRows(t, 9, 39, 41, 42))
+	p := newPruneIndex(t, 100).at(150, laneRows(t, 7, 500)).at(250, laneRows(t, 9, 39, 41, 42)).fork(5000, 249, 250, laneRows(t, 11, 60, 62))
 	p.over = lane.NewOverflow(0, func(context.Context, uint32) ([]lane.MapRow, error) {
 		return nil, errors.NewServiceError("the blockchain service is down")
 	}, time.Second)
@@ -433,6 +433,11 @@ func TestUnreadRowCannotJudge(t *testing.T) {
 
 	requireCounted(t, ReaderValidator, KindNotLoaded, lane.ViaUnread, func() {
 		r.CompareHeight(ReaderValidator, spenderHash, lane.Pack(9, 41), false, 0)
+	})
+
+	// Today says mined at 250; the main chain has no row, and the fork block at 250 cannot be read.
+	requireCounted(t, ReaderValidator, KindNotLoaded, lane.ViaUnread, func() {
+		r.CompareHeight(ReaderValidator, spenderHash, lane.Pack(11, 62), true, 250)
 	})
 
 	requireCounted(t, ReaderBlockParent, KindNotLoaded, lane.ViaUnread, func() {

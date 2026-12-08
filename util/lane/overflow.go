@@ -22,8 +22,8 @@ import (
 // cached bitmap never goes stale.
 //
 // A read that fails answers "cannot judge" (ViaUnread): never settled, never taken. The row is not
-// read again for overflowRetryAfter, so a blockchain service that is down costs one failed read per
-// row, not one per parent.
+// read again for up to overflowRetryAfter while the bounded table of failures holds it, so a
+// blockchain service that is down costs about one failed read per row, not one per parent.
 
 // OverflowRead reads every map row of a block, as the blockchain client's LaneMapRows does.
 type OverflowRead func(ctx context.Context, blockID uint32) ([]MapRow, error)
@@ -37,8 +37,9 @@ const (
 	// overflowMaxFailed bounds the rows remembered as failed; past it the expired ones go, then the
 	// one whose retry comes first.
 	overflowMaxFailed = 1_024
-	// overflowLookupTimeout bounds how long a lookup waits for spilled rows: the validator's
-	// comparison waits for it. A fold waits the overflow's own timeout.
+	// overflowLookupTimeout bounds how long a lookup waits for spilled rows' reads: the validator's
+	// comparison waits for it. Parsing a row that arrived in time comes on top. A fold waits the
+	// overflow's own timeout.
 	overflowLookupTimeout = 2 * time.Second
 )
 
@@ -122,6 +123,9 @@ func (o *Overflow) Stats() OverflowStats {
 	return OverflowStats{Hits: o.hits.Load(), Loads: o.loads.Load(), Failures: o.failures.Load(), Skips: o.skips.Load(), CachedBytes: cached}
 }
 
+// errOverflowNoTime is row's answer to a caller with no time left to wait.
+var errOverflowNoTime = errors.NewProcessingError("lane index: no time left to read a spilled row")
+
 // errOverflowRecent is row's answer for a row whose read failed within overflowRetryAfter.
 var errOverflowRecent = errors.NewProcessingError("lane index: this row's hole data could not be read moments ago")
 
@@ -145,6 +149,13 @@ func (o *Overflow) row(r *indexRow, wait time.Duration) (*indexRow, error) {
 		o.skips.Add(1)
 
 		return nil, errOverflowRecent
+	}
+
+	// A lookup out of time neither reads nor marks the row failed.
+	if wait <= 0 {
+		o.mu.Unlock()
+
+		return nil, errOverflowNoTime
 	}
 
 	if f, ok := o.inflight[key]; ok {

@@ -633,10 +633,13 @@ func (v *ChainView) Lookup(pos uint64) Answer {
 }
 
 // lookupSpilled answers p from the spilled rows of the chain that cover it, reading each back, once no
-// held row took p. Its reads share one overflowLookupTimeout, and it answers ViaUnread at the first row
-// it cannot read.
+// held row took p. Its reads share one overflowLookupTimeout. It answers ViaUnread when a row could not
+// be read and no other row took p.
 func (v *ChainView) lookupSpilled(ls *laneState, p uint64) Answer {
-	var a Answer
+	var (
+		a      Answer
+		unread bool
+	)
 
 	deadline := time.Now().Add(overflowLookupTimeout)
 
@@ -652,9 +655,9 @@ func (v *ChainView) lookupSpilled(ls *laneState, p uint64) Answer {
 
 		full, err := v.snap.over.row(r, time.Until(deadline))
 		if err != nil {
-			a = Answer{Via: ViaUnread}
+			unread = true
 
-			return false
+			return true
 		}
 
 		if taken, _ := full.takes(p); !taken {
@@ -665,6 +668,10 @@ func (v *ChainView) lookupSpilled(ls *laneState, p uint64) Answer {
 
 		return false
 	})
+
+	if !a.Mined && unread {
+		return Answer{Via: ViaUnread}
+	}
 
 	return a
 }

@@ -167,66 +167,69 @@ func (r *Reader) CompareHeight(reader string, hash chainhash.Hash, pos uint64, t
 	}
 
 	a := r.lookup(s.Main(), pos)
-	kind := r.minedPendingKind(classifyHeight(s, pos, a, todayMined, todayHeight), a)
-	count(reader, kind, a.Via)
+	kind, via := classifyHeight(s, pos, a, todayMined, todayHeight)
+	kind = r.minedPendingKind(kind, a)
+	count(reader, kind, via)
 
 	if isDisagreement(kind) {
 		r.disagree.log(r, reader, kind, hash, pos, a, s, "height", todayMined, todayHeight, nil)
 	}
 }
 
-func classifyHeight(s *lane.IndexSnapshot, pos uint64, a lane.Answer, todayMined bool, todayHeight uint32) string {
+// classifyHeight returns the kind and the via to count it with: a's, or ViaUnread when a fork row the
+// comparison needed could not be read back.
+func classifyHeight(s *lane.IndexSnapshot, pos uint64, a lane.Answer, todayMined bool, todayHeight uint32) (string, lane.Via) {
 	if a.Via == lane.ViaUnread {
-		return KindNotLoaded
+		return KindNotLoaded, a.Via
 	}
 
 	if !todayMined {
 		if a.Mined {
-			return KindLanesOnly
+			return KindLanesOnly, a.Via
 		}
 
-		return KindAgree
+		return KindAgree, a.Via
 	}
 
 	if a.Via == lane.ViaRow && a.Height == todayHeight {
-		return KindAgree
+		return KindAgree, a.Via
 	}
 
 	// The height alone does not name a block: a fork block at it may be the one today means.
 	switch offMain, judged := s.TakenOffMain(pos, todayHeight); {
 	case offMain:
-		return KindOffChain
+		return KindOffChain, a.Via
 	case !judged:
-		return KindNotLoaded
+		return KindNotLoaded, lane.ViaUnread
 	}
 
 	// A fork block at that height the index cannot judge, one forgotten, such as a reorg's loser
 	// the floors have passed, or one with no rows, may be the one today means.
 	if s.ForkAt(todayHeight) && (a.Via != lane.ViaFloor || todayHeight > s.AnchorHeight()) {
-		return KindNotLoaded
+		return KindNotLoaded, a.Via
 	}
 
 	switch a.Via {
 	case lane.ViaRow:
-		return KindDifferentBlock
+		return KindDifferentBlock, a.Via
 	case lane.ViaFloor:
 		if todayHeight <= s.AnchorHeight() {
-			return KindAgree
+			return KindAgree, a.Via
 		}
 
-		return KindDifferentBlock
+		return KindDifferentBlock, a.Via
 	}
 
 	id, ok := s.MainBlockAt(todayHeight)
 	if !ok {
-		return KindNotLoaded
+		return KindNotLoaded, a.Via
 	}
 
 	if state, _ := s.Block(id); state == lane.BlockNoRows {
-		return KindNoRows
+		return KindNoRows, a.Via
 	}
 
-	return KindTodayOnly
+	return KindTodayOnly, a.Via
 }
 
 // CompareBlocks compares the lanes answer for a transaction on chain v with today's answer given

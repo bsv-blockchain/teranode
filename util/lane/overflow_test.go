@@ -313,12 +313,23 @@ func TestOverflowJoinerWaitsItsOwnTime(t *testing.T) {
 		return len(o.inflight) == 1
 	}, 5*time.Second, time.Millisecond)
 
+	start := time.Now()
 	_, err = o.row(r, 20*time.Millisecond)
 	require.Error(t, err)
+	require.Less(t, time.Since(start), 5*time.Second, "the joiner waited its own time, not the first caller's")
 
 	close(release)
 	require.NoError(t, <-first)
 	require.Equal(t, uint64(1), o.Stats().Loads)
+
+	// A caller with no time left neither reads nor marks the row failed.
+	other, err := loadRow(2, rows[0])
+	require.NoError(t, err)
+
+	_, err = o.row(other.spilledCopy(), 0)
+	require.Error(t, err)
+	stats := o.Stats()
+	require.Equal(t, []uint64{1, 0}, []uint64{stats.Loads, stats.Failures})
 }
 
 // TestOverflowRemembersFailuresPastItsBound checks that a full table of failed rows still holds a new
@@ -369,6 +380,15 @@ func TestOverflowFailedReadCannotJudge(t *testing.T) {
 
 	_, judged = v.Snapshot().TakenOffMain(Pack(3, 16), 1)
 	require.True(t, judged, "no block off the main chain covers 16")
+
+	// With block 2's row cached, block 1's failed read no longer hides block 2's answer.
+	c.store.fail.Store(false)
+	now = now.Add(overflowRetryAfter)
+	require.Equal(t, Answer{Mined: true, Via: ViaRow, BlockID: 2, Height: 2}, v.Lookup(Pack(3, 21)))
+
+	c.store.fail.Store(true)
+	now = now.Add(overflowRetryAfter)
+	require.Equal(t, Answer{Mined: true, Via: ViaRow, BlockID: 2, Height: 2}, v.Lookup(Pack(3, 21)), "block 1's read fails, block 2's cached row answers")
 
 	// The fold of block 1 needs its spilled row: the tip does not move.
 	c.line(3, 3)
