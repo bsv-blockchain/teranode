@@ -64,9 +64,10 @@ func (u *BlockValidation) storeMinedLaneRows(ctx context.Context, block *model.B
 // insert. It sets mined_set when the block's lane map rows are already stored and its mined_set
 // generation is still 0, and reports whether it did. Block validation's two writers of rows insert
 // them as the last write before mined_set: quick validation's commit after its creates, which mark
-// every record mined, and the mined step after its mined write. The seeder also writes rows, for
-// blocks it stores with mined_set already true, so its rows reach here only after mined_set was
-// cleared, at a later generation. Only a write that bumps the generation clears mined_set or untags
+// every record mined, and the mined step after its mined write. The seeder also writes rows. The
+// blocks it stores itself get mined_set true, but a block a forced seed finds already stored keeps
+// its flags, so its seeded rows can reach here at generation 0. Setting mined_set then gives it what
+// the seeder gives its own blocks, whose records carry block id 0, not the block's. Only a write that bumps the generation clears mined_set or untags
 // a record, so at generation 0 stored rows mean a mined step finished the block's records, and only
 // mined_set is left. The mined write then fails on a transaction quick
 // validation stores without a record, or on a record the pruner has since deleted, and the heal
