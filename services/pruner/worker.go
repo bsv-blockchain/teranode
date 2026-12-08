@@ -224,8 +224,9 @@ func (s *Server) prunerProcessor(ctx context.Context) {
 
 			prunerActive.Set(1)
 
-			// Lane floors first, before any phase deletes: the floor that lists a position is
-			// stored before the pruner deletes the record that holds it.
+			// Lane floors first, before any phase deletes, so a period's floors are normally stored
+			// before the cycle deletes. A failed or timed-out floor run is retried next cycle and
+			// never holds back the deletes.
 			s.writeLaneFloors(ctx, sig)
 
 			switch s.runPrunePhases(ctx, blockHeight, blockHashStr) {
