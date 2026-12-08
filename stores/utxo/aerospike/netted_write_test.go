@@ -45,10 +45,10 @@ type nettedCall struct {
 }
 
 // nettedRecorder wraps a real store for DefaultSpendAndCreateMulti, records the netted calls, and
-// can kill the process at a point: kill[kind] = n kills that kind's calls from its nth on. Once a
-// kill fires, every call of a later wave fails without reaching the store; the other kinds of the
-// same wave still run, as calls already in flight would. finishOnly, when set, lets the first finish
-// reach the store for the txids it accepts only, and then kills.
+// can simulate a crash at a point by failing calls: kill[kind] = n fails that kind's calls from its
+// nth on. Once one fails so, every call of a later wave fails without reaching the store; the other
+// kinds of the same wave still run, as calls already in flight would. finishOnly, when set, lets the
+// first finish reach the store for the txids it accepts only, and then fails the rest.
 type nettedRecorder struct {
 	*teranode_aerospike.Store
 
@@ -69,9 +69,9 @@ func newNettedRecorder(store *teranode_aerospike.Store) *nettedRecorder {
 	return &nettedRecorder{Store: store, counts: map[string]int{}}
 }
 
-var errKilled = errors.NewStorageError("the process was killed")
+var errKilled = errors.NewStorageError("injected failure simulating a crash")
 
-// enter reports whether the call is killed.
+// enter reports whether the call fails as a simulated crash.
 func (r *nettedRecorder) enter(kind string) bool {
 	if r.onCall != nil {
 		r.onCall(kind)
@@ -720,10 +720,9 @@ func TestNettedListWriteRaces(t *testing.T) {
 	})
 }
 
-// TestNettedListWriteKillPoints simulates a crash at each point the table lists: the recorder fails
-// that store call and every call of a later wave, so the list leaves what a crash there leaves. It
-// then repeats the list as the caller does, as one list and level by level (the fallback), and the
-// store ends exactly as a clean run leaves it.
+// TestNettedListWriteKillPoints simulates a crash at each listed point by failing that call and every
+// later wave's, then repeats the list as one list and level by level (the fallback): the store ends
+// exactly as a clean run leaves it.
 func TestNettedListWriteKillPoints(t *testing.T) {
 	t.Parallel()
 
