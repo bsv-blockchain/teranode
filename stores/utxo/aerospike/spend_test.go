@@ -808,11 +808,11 @@ func TestStore_OutpointOnlySpend(t *testing.T) {
 	}
 }
 
-// serverSkipsUtxoHash says whether the server under test skips the utxo hash for an outpoint-only
-// spend: stock Aerospike runs teranode.lua, which does; a fork image (TERANODE_TEST_AEROSPIKE_IMAGE)
-// does only when AEROSPIKE_EXPECT_OUTPOINT_ONLY=true says its mod-teranode reads the skip.
+// serverSkipsUtxoHash says whether the server these tests run on skips the utxo hash for an
+// outpoint-only spend: the stock image runs teranode.lua, which does; any other image (a fork) does
+// only when AEROSPIKE_EXPECT_OUTPOINT_ONLY=true says its mod-teranode reads the skip.
 func serverSkipsUtxoHash() bool {
-	return os.Getenv("TERANODE_TEST_AEROSPIKE_IMAGE") == "" || os.Getenv("AEROSPIKE_EXPECT_OUTPOINT_ONLY") == "true"
+	return aerospikeContainerImage == test.AerospikeImage || os.Getenv("AEROSPIKE_EXPECT_OUTPOINT_ONLY") == "true"
 }
 
 // withoutParentOutputs is a copy of tx whose inputs carry no parent output, as quick validation

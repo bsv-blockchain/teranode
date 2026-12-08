@@ -347,6 +347,7 @@ func TestInitNativeTeranodeOpsPublishesRouting(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := &Store{logger: ulogger.TestLogger{}, settings: test.CreateBaseTestSettings(t)}
+			s.outpointOnly.Store(true) // the UDF route proved the skip, as New finds on a server that has it
 
 			// The opposite of what the run should publish, so a missing publish shows.
 			prometheusAerospikeNativeRouting.WithLabelValues(nativeRouteReplayProtection).Set(1 - tc.wantReplay)

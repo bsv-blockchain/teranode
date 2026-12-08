@@ -588,7 +588,7 @@ func (s *Store) detectNativeTeranodeOpSupport(ctx context.Context) bool {
 		// that predates the key compares the zero hash and refuses every such spend, which is safe
 		// but would stall a below-checkpoint sync, so those spends stay on the UDF until proven.
 		// They ride spendMulti, so replay protection must hold first.
-		s.nativeOutpointOnly.Store(s.nativeReplayProtection.Load() && s.probeNativeOutpointOnly(ctx, policy))
+		s.nativeOutpointOnly.Store(s.nativeReplayProtection.Load() && s.probeNativeOutpointOnly(ctx, outpointOnlyProbePolicy()))
 
 		return true
 	}
@@ -1153,9 +1153,7 @@ func reportsIdempotent(res *LuaMapResponse, idx int) bool {
 // The UDF route carries every outpoint-only undo, and every outpoint-only spend the native route
 // has not proven, so it must pass the spend and the undo.
 func (s *Store) probeOutpointOnly(ctx context.Context) bool {
-	policy := aerospike.NewWritePolicy(0, 0)
-	policy.TotalTimeout = 2 * time.Second
-	policy.Expiration = 60
+	policy := outpointOnlyProbePolicy()
 
 	spend := func(key *aerospike.Key, items []aerospike.MapValue, blockHeight uint32) (*LuaMapResponse, bool) {
 		if ctx.Err() != nil {
@@ -1215,6 +1213,19 @@ func (s *Store) probeOutpointOnly(ctx context.Context) bool {
 	}
 
 	return false
+}
+
+// outpointOnlyProbePolicy is the write policy of the outpoint-only probes. Their verdict holds for
+// the life of the process, so a busy server gets longer than the other probes' 2 s, and a call that
+// times out is retried: every step gives the same answer when it runs twice (a repeated spend by
+// the same spender is idempotent, a repeated undo finds the output unspent).
+func outpointOnlyProbePolicy() *aerospike.WritePolicy {
+	policy := aerospike.NewWritePolicy(0, 0)
+	policy.TotalTimeout = 10 * time.Second
+	policy.MaxRetries = 2
+	policy.Expiration = 60
+
+	return policy
 }
 
 // probeNativeOutpointOnly proves the native dispatcher honours an outpoint-only spend item
