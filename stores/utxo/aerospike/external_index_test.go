@@ -179,7 +179,8 @@ func TestOutputIndex_ReadsEachOutputAsTheWholeFileHasIt(t *testing.T) {
 				require.Equal(t, []byte(*tc.tx.Outputs[vout].LockingScript), []byte(*got.LockingScript), "output %d", vout)
 			}
 
-			// The whole-file readers read the body and never the index after it.
+			// The whole-file readers parse the body and stop at its end, though a read may take in
+			// the index after it.
 			whole, _, err := s.readExternalOutputs(ctx, txid, postGenesisHeight)
 			require.NoError(t, err)
 
