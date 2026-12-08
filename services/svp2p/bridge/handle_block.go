@@ -115,7 +115,7 @@ func (sm *svp2pBridge) HandleBlockDirect(ctx context.Context, peerAddr string, b
 	}
 
 	ctx, _, deferFn := tracing.Tracer("svp2pBridge").Start(ctx, "HandleBlockDirect",
-		tracing.WithLogMessage(
+		tracing.WithDebugLogMessage(
 			sm.logger,
 			"[HandleBlockDirect][%s %d] %d txs, peer %s",
 			block.Hash().String(),
@@ -290,7 +290,7 @@ func (sm *svp2pBridge) waitForPreviousBlockMined(ctx context.Context, prevBlockH
 
 func (sm *svp2pBridge) ProcessBlock(ctx context.Context, teranodeBlock *model.Block) (err error) {
 	ctx, _, deferFn := tracing.Tracer("svp2pBridge").Start(ctx, "svp2pBridge:processBlock",
-		tracing.WithLogMessage(
+		tracing.WithDebugLogMessage(
 			sm.logger,
 			"[svp2pBridge:processBlock][%s %d] processing block",
 			teranodeBlock.Hash().String(),
@@ -323,6 +323,7 @@ type TxMapWrapper struct {
 	Tx                 *bt.Tx
 	SomeParentsInBlock bool
 	ChildLevelInBlock  uint32
+	SubtreeIdx         int
 }
 
 // blockIdent carries the scalar identity of a block through the pipeline
@@ -358,7 +359,7 @@ func (sm *svp2pBridge) prepareSubtrees(ctx context.Context, block *bsvutil.Block
 
 func (sm *svp2pBridge) prepareSubtreesFromSource(ctx context.Context, sb sourceBlock, src txSource) (subtrees []*chainhash.Hash, subtreeSlices []*subtreepkg.Subtree, blockID uint32, err error) {
 	ctx, _, deferFn := tracing.Tracer("svp2pBridge").Start(ctx, "prepareSubtrees",
-		tracing.WithLogMessage(
+		tracing.WithDebugLogMessage(
 			sm.logger,
 			"[prepareSubtrees][%s] processing subtree for block height %d, tx count %d",
 			sb.hash.String(),
@@ -599,7 +600,9 @@ func (sm *svp2pBridge) legacyOutpointOnly(height uint32) bool {
 // route. It is always false: blockvalidation quick-validates a legacy block only
 // when the caller passes a header proof (ProcessBlock headerProven), and svp2p
 // does not compute one yet. Without the proof blockvalidation fully validates the
-// block, so svp2p must do the UTXO work inline.
+// block, so svp2p must do the UTXO work inline. That holds only while the UTXO
+// store does not net below the checkpoint: such a store refuses an unproven block
+// outright, so the service does not start on one (Server.refuseNettedStore).
 func (sm *svp2pBridge) legacyUnified(uint32) bool {
 	return false
 }
@@ -637,7 +640,7 @@ func (sm *svp2pBridge) needsParentMinedWait(height uint32) bool {
 
 func (sm *svp2pBridge) checkSubtreeFromBlock(ctx context.Context, bi blockIdent, subtree *subtreepkg.Subtree) error {
 	ctx, _, deferFn := tracing.Tracer("svp2pBridge").Start(ctx, "checkSubtreeFromBlock",
-		tracing.WithLogMessage(sm.logger, "[checkSubtreeFromBlock][%s] checking subtree for block %s height %d", subtree.RootHash().String(), bi.hash.String(), bi.height),
+		tracing.WithDebugLogMessage(sm.logger, "[checkSubtreeFromBlock][%s] checking subtree for block %s height %d", subtree.RootHash().String(), bi.hash.String(), bi.height),
 	)
 
 	defer deferFn()
@@ -652,7 +655,7 @@ func (sm *svp2pBridge) checkSubtreeFromBlock(ctx context.Context, bi blockIdent,
 func (sm *svp2pBridge) writeSubtree(ctx context.Context, bi blockIdent, subtree *subtreepkg.Subtree,
 	subtreeData *subtreepkg.Data, subtreeMetaData *subtreepkg.Meta, quickValidationMode bool) error {
 	ctx, _, deferFn := tracing.Tracer("svp2pBridge").Start(ctx, "writeSubtree",
-		tracing.WithLogMessage(sm.logger, "[writeSubtree][%s] writing subtree for block %s height %d", subtree.RootHash().String(), bi.hash.String(), bi.height),
+		tracing.WithDebugLogMessage(sm.logger, "[writeSubtree][%s] writing subtree for block %s height %d", subtree.RootHash().String(), bi.hash.String(), bi.height),
 	)
 
 	subtreeFileExtension := fileformat.FileTypeSubtreeToCheck
@@ -832,7 +835,7 @@ func (sm *svp2pBridge) ValidateTransactionsLegacyMode(ctx context.Context, txMap
 	bi blockIdent, blockID uint32) (err error) {
 	ctx, _, deferFn := tracing.Tracer("svp2pBridge").Start(ctx, "validateTransactionsLegacyMode",
 		tracing.WithHistogram(prometheusSvp2pBridgeValidateTransactionsLegacyMode),
-		tracing.WithLogMessage(sm.logger, "[validateTransactionsLegacyMode] called for block %s, height %d", bi.hash, bi.height),
+		tracing.WithDebugLogMessage(sm.logger, "[validateTransactionsLegacyMode] called for block %s, height %d", bi.hash, bi.height),
 	)
 
 	defer func() {
@@ -1078,7 +1081,7 @@ func candidateParentMedianTimeFromHeaders(parentHash *chainhash.Hash, headers []
 // block is valid.
 func (sm *svp2pBridge) createUtxos(ctx context.Context, txMap *txmap.SyncedMap[chainhash.Hash, *TxMapWrapper], bi blockIdent, blockID uint32, outpointOnly bool) (err error) {
 	_, _, deferFn := tracing.Tracer("svp2pBridge").Start(ctx, "createUtxos",
-		tracing.WithLogMessage(sm.logger, "[createUtxos] called for block %s / height %d", bi.hash, bi.height),
+		tracing.WithDebugLogMessage(sm.logger, "[createUtxos] called for block %s / height %d", bi.hash, bi.height),
 		tracing.WithHistogram(prometheusSvp2pBridgeCreateUtxos),
 	)
 
@@ -1117,7 +1120,7 @@ func (sm *svp2pBridge) createUtxos(ctx context.Context, txMap *txmap.SyncedMap[c
 	// BlockIDs and fail descendant blocks with "has no block IDs".
 	var (
 		existingTxsMu    sync.Mutex
-		existingTxHashes []*chainhash.Hash
+		existingTxHashes = map[int][]*chainhash.Hash{}
 	)
 
 	// create all the utxos first
@@ -1134,7 +1137,7 @@ func (sm *svp2pBridge) createUtxos(ctx context.Context, txMap *txmap.SyncedMap[c
 				utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{
 					BlockID:     blockID,
 					BlockHeight: blockHeightUint32,
-					SubtreeIdx:  0, // legacy path produces a single subtree at index 0
+					SubtreeIdx:  txWrapper.SubtreeIdx,
 				}),
 				utxo.WithCreateOnly(),
 			)
@@ -1142,7 +1145,7 @@ func (sm *svp2pBridge) createUtxos(ctx context.Context, txMap *txmap.SyncedMap[c
 			if _, _, err := sm.utxoStore.SpendAndCreate(gCtx, txWrapper.Tx, blockHeightUint32, createOpts...); err != nil {
 				if errors.Is(err, errors.ErrTxExists) {
 					existingTxsMu.Lock()
-					existingTxHashes = append(existingTxHashes, &txHash)
+					existingTxHashes[txWrapper.SubtreeIdx] = append(existingTxHashes[txWrapper.SubtreeIdx], &txHash)
 					existingTxsMu.Unlock()
 					return nil
 				}
@@ -1164,15 +1167,22 @@ func (sm *svp2pBridge) createUtxos(ctx context.Context, txMap *txmap.SyncedMap[c
 	// Chunked via the shared helper (issue 936): a single SetMinedMulti call with every
 	// existing tx in the block overruns the aerospike client connection pool on fat
 	// blocks (e.g. mainnet 755880 = 2.87M txs).
-	if len(existingTxHashes) > 0 {
+	subtreeIdxs := make([]int, 0, len(existingTxHashes))
+	for idx := range existingTxHashes {
+		subtreeIdxs = append(subtreeIdxs, idx)
+	}
+
+	sort.Ints(subtreeIdxs)
+
+	for _, idx := range subtreeIdxs {
 		minedBlockInfo := utxo.MinedBlockInfo{
 			BlockID:        blockID,
 			BlockHeight:    blockHeightUint32,
-			SubtreeIdx:     0,
+			SubtreeIdx:     idx,
 			OnLongestChain: true,
 		}
 
-		if err = utxo.SetMinedMultiChunked(ctx, sm.logger, sm.utxoStore, existingTxHashes, minedBlockInfo,
+		if err = utxo.SetMinedMultiChunked(ctx, sm.logger, sm.utxoStore, existingTxHashes[idx], minedBlockInfo,
 			sm.settings.UtxoStore.MaxMinedBatchSize, sm.settings.UtxoStore.MaxMinedRoutines); err != nil {
 			return err
 		}
@@ -1228,7 +1238,7 @@ func (sm *svp2pBridge) reuseBlockIDFromUTXO(ctx context.Context, bi blockIdent, 
 func (sm *svp2pBridge) PreValidateTransactions(ctx context.Context, txMap *txmap.SyncedMap[chainhash.Hash, *TxMapWrapper],
 	blockHash chainhash.Hash, blockHeight uint32, candidateBlockTime uint32, candidateParentMedianTime uint32, outpointOnly bool, failClosed bool) (err error) {
 	_, _, deferFn := tracing.Tracer("svp2pBridge").Start(ctx, "PreValidateTransactions",
-		tracing.WithLogMessage(sm.logger, "[PreValidateTransactions] called for block %s / height %d", blockHash, blockHeight),
+		tracing.WithDebugLogMessage(sm.logger, "[PreValidateTransactions] called for block %s / height %d", blockHash, blockHeight),
 		tracing.WithHistogram(prometheusSvp2pBridgePreValidateTransactions),
 	)
 
@@ -1431,7 +1441,7 @@ func classifyAndCountPrewarmError(logger ulogger.Logger, err error) {
 // The levels indicate the number of parents in the block.
 func (sm *svp2pBridge) validateTransactions(ctx context.Context, maxLevel uint32, blockTxsPerLevel map[uint32][]*bt.Tx, bi blockIdent) (err error) {
 	_, _, deferFn := tracing.Tracer("svp2pBridge").Start(ctx, "validateTransactions",
-		tracing.WithLogMessage(sm.logger, "[validateTransactions] called for block %s / height %d", bi.hash, bi.height),
+		tracing.WithDebugLogMessage(sm.logger, "[validateTransactions] called for block %s / height %d", bi.hash, bi.height),
 		tracing.WithHistogram(prometheusSvp2pBridgeValidateTransactions),
 	)
 
@@ -1512,7 +1522,7 @@ func (sm *svp2pBridge) validateTransactions(ctx context.Context, maxLevel uint32
 
 func (sm *svp2pBridge) extendTransactions(ctx context.Context, bi blockIdent, txOrder []chainhash.Hash, txMap *txmap.SyncedMap[chainhash.Hash, *TxMapWrapper], outpointOnly bool) (err error) {
 	_, _, deferFn := tracing.Tracer("svp2pBridge").Start(ctx, "extendTransactions",
-		tracing.WithLogMessage(sm.logger, "[extendTransactions] called for block %s / height %d", bi.hash, bi.height),
+		tracing.WithDebugLogMessage(sm.logger, "[extendTransactions] called for block %s / height %d", bi.hash, bi.height),
 		tracing.WithHistogram(prometheusSvp2pBridgeExtendTransactions),
 	)
 
@@ -1719,7 +1729,7 @@ func (sm *svp2pBridge) extendPerTxFallback(ctx context.Context, txs []*bt.Tx) er
 func (sm *svp2pBridge) createSubtrees(ctx context.Context, bi blockIdent, txOrder []chainhash.Hash, txMap *txmap.SyncedMap[chainhash.Hash, *TxMapWrapper],
 	subtreeSlices []*subtreepkg.Subtree, subtreeDatas []*subtreepkg.Data, subtreeMetas []*subtreepkg.Meta, outpointOnly bool) (err error) {
 	_, _, deferFn := tracing.Tracer("svp2pBridge").Start(ctx, "createSubtrees",
-		tracing.WithLogMessage(sm.logger, "[createSubtrees] called for block %s / height %d", bi.hash, bi.height),
+		tracing.WithDebugLogMessage(sm.logger, "[createSubtrees] called for block %s / height %d", bi.hash, bi.height),
 	)
 
 	defer func() {
@@ -1756,6 +1766,8 @@ func (sm *svp2pBridge) createSubtrees(ctx context.Context, bi blockIdent, txOrde
 		if currentSubtreeIdx >= len(subtreeSlices) {
 			return errors.NewSubtreeError("[createSubtrees] no subtree slot remaining for tx %s", txHash.String())
 		}
+
+		txWrapper.SubtreeIdx = currentSubtreeIdx
 
 		subtree := subtreeSlices[currentSubtreeIdx]
 		subtreeData := subtreeDatas[currentSubtreeIdx]

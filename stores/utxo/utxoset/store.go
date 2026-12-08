@@ -42,6 +42,23 @@ type Store struct {
 	// store runs the statements main runs and writes no position. See openLaneColumns.
 	laneColumn bool
 
+	// laneParentColumn is whether this database also has parent_lane_positions on tx_ident,
+	// tx_mined and preserved_parent, and laneCoinColumn whether it has lane_position on utxo and
+	// spend_journal; both need laneColumn. They are read once at open, at any step, because the
+	// copies follow the columns: teranode-cli prepare-lane-schema installs them, and opening the
+	// store never adds them. See openLaneCopyColumns.
+	laneParentColumn bool
+	laneCoinColumn   bool
+
+	// laneShadow is whether lane positions are on (utxostore_laneMigration shadow or later). Only
+	// then does ParentOutputsForValidation read each parent's own position, and does the store
+	// count lane position coverage.
+	laneShadow bool
+
+	// laneJudgedLeaves holds the journal partitions the pruner's lane rule judged, so a pass that
+	// retries a failed drop does not count them twice (lane_prune.go).
+	laneJudgedLeaves sync.Map
+
 	logger   ulogger.Logger
 	settings *settings.Settings
 	pool     *pgxpool.Pool
@@ -171,6 +188,10 @@ type Store struct {
 	// detach and its drop, so a test can record the order of drops or stand in for a crash.
 	dropHook func(window string)
 
+	// stuckFlagReadHook, when set, runs in a stuck-flag clear between its read and its row locks.
+	// Tests only.
+	stuckFlagReadHook func()
+
 	// utxoIndexDecider decides whether a utxo_pN_ukey index has bloated past the point
 	// worth a REINDEX CONCURRENTLY. New sets it to utxoIndexNeedsRebuild; it exists as a
 	// field, rather than the pruner calling that function directly, so a test can swap in a
@@ -249,7 +270,7 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	}
 
 	dsn := *storeURL
-	if dsn.Scheme == "utxoset" {
+	if dsn.Scheme == utxo.NettingStoreScheme {
 		dsn.Scheme = "postgres"
 	}
 
@@ -335,8 +356,8 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 		utxoIndexDecider: utxoIndexNeedsRebuild,
 		seeding:          seeding}
 
-	s.NameLaneBurns("utxoset")
-	s.NameLaneReturns("utxoset")
+	s.NameLaneBurns(laneStoreName)
+	s.NameLaneReturns(laneStoreName)
 
 	if seeding {
 		logger.Warnf("[utxoset] seeding mode is on (seeding=true on the store URL): seeded creates write coins only, with their block height and no containment or identity row. Use it only for a seed from a UTXO snapshot, never for a running node")
@@ -401,6 +422,17 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	}
 
 	s.laneColumn = laneColumn
+	s.laneShadow = tSettings.UtxoStore.LaneMigration.Stamps()
+
+	if s.laneParentColumn, s.laneCoinColumn, err = openLaneCopyColumns(ctx, pool, laneColumn); err != nil {
+		pool.Close()
+		return nil, errors.NewStorageError("[utxoset] lane copy columns", err)
+	}
+
+	if s.laneShadow && (!s.laneParentColumn || !s.laneCoinColumn) {
+		logger.Warnf("[utxoset] lane positions are on but the lane schema is not fully installed (parent_lane_positions %t, utxo and spend_journal lane_position %t): records go without the missing copies, counted in teranode_lane_record_positions_total and teranode_lane_spend_positions_total; run teranode-cli prepare-lane-schema with the node stopped to install them",
+			s.laneParentColumn, s.laneCoinColumn)
+	}
 
 	if err := s.loadOldestUndoLeaf(ctx); err != nil {
 		pool.Close()

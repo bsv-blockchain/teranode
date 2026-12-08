@@ -281,6 +281,15 @@ func TestOnGetData_Classification(t *testing.T) {
 		require.True(t, items[0].kind.blockType())
 	})
 
+	t.Run("a compact block request is answered as a full block", func(t *testing.T) {
+		items := f.srv.OnGetData(getDataFor(&wire.InvVect{Type: invTypeCmpctBlock, Hash: blockHash}))
+
+		require.Len(t, items, 1)
+		require.Equal(t, getDataBlock, items[0].kind,
+			"a peer that asked for MSG_CMPCT_BLOCK after our sendcmpct must get the block, not silence")
+		require.True(t, items[0].kind.blockType(), "it paces like any block, one per pass")
+	})
+
 	t.Run("an inv type we do not implement is unsupported and not a block type", func(t *testing.T) {
 		items := f.srv.OnGetData(getDataFor(&wire.InvVect{Type: wire.InvType(99), Hash: blockHash}))
 
@@ -895,6 +904,49 @@ func TestServeGetData_OneBlockPerPassAndTheRemainderIsRetained(t *testing.T) {
 	}
 
 	require.Equal(t, want, got, "blocks must be served in request order across passes")
+}
+
+// TestServeGetData_CompactBlockRequestIsServedAsAFullBlock: a peer we sent
+// sendcmpct to asks for a fresh block as MSG_CMPCT_BLOCK. We hold it, so it must
+// arrive as a full block, one per pass like any other, and never be dropped
+// silently.
+func TestServeGetData_CompactBlockRequestIsServedAsAFullBlock(t *testing.T) {
+	f := newServeFixture(t, 3)
+	fetch := newStubFetcher()
+
+	invs := make([]*wire.InvVect, 0, 2)
+	want := make([]chainhash.Hash, 0, 2)
+
+	for i := 0; i < 2; i++ {
+		blk, raw := testWireBlock(t, byte(0xc0+i), 2)
+		hash := blk.BlockHash()
+		fetch.blocks[hash] = raw
+
+		invs = append(invs, &wire.InvVect{Type: invTypeCmpctBlock, Hash: hash})
+		want = append(want, hash)
+	}
+
+	p, far, _ := newServingTestPeer(t, f, fetch)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	go func() { _ = p.Run(ctx) }()
+
+	completeHandshake(t, far)
+
+	far.write(t, getDataFor(invs...))
+
+	got := make([]chainhash.Hash, 0, 2)
+
+	for i := 0; i < 2; i++ {
+		blk, ok := far.read(t).(*wire.MsgBlock)
+		require.True(t, ok, "block %d of the compact request never arrived as a full block", i)
+
+		got = append(got, blk.BlockHash())
+	}
+
+	require.Equal(t, want, got)
 }
 
 // TestServeGetData_NotFoundClosesEachPassNotTheRequest follows from the pass

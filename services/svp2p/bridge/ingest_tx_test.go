@@ -147,6 +147,35 @@ func TestIngestTx_MissingParentClassifiesOrphan(t *testing.T) {
 	require.False(t, rejected)
 }
 
+// TestIngestTx_RetryableParentStatesClassifyOrphan: a parent still committing
+// answers ErrTxLocked or ErrTxCreating. Either way the child is valid and must
+// wait as an orphan, never be recorded as rejected or sent a reject.
+func TestIngestTx_RetryableParentStatesClassifyOrphan(t *testing.T) {
+	for name, cause := range map[string]error{
+		"locked":   errors.ErrTxLocked,
+		"creating": errors.ErrTxCreating,
+	} {
+		t.Run(name, func(t *testing.T) {
+			tx := makeIngestTestTx(t, "retryable-"+name)
+			txHash := *tx.TxIDChainHash()
+
+			rv := newRecordingValidator(func(chainhash.Hash) (*meta.Data, error) {
+				return nil, cause
+			})
+
+			sm := newIngestTxTestBridge(rv.MockValidator)
+
+			result, err := sm.IngestTx(t.Context(), tx.Bytes(), "peer1:8333")
+			require.NoError(t, err)
+			require.True(t, result.Orphan)
+			require.Nil(t, result.Reject)
+
+			_, rejected := sm.rejectedTxns.Get(txHash)
+			require.False(t, rejected)
+		})
+	}
+}
+
 func TestIngestTx_InvalidTxReturnsRejectAndIsRecorded(t *testing.T) {
 	tx := makeIngestTestTx(t, "invalid-tx")
 	txHash := *tx.TxIDChainHash()

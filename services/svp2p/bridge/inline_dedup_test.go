@@ -92,7 +92,6 @@ func TestLegacyInline_DuplicateTxid_Rejected(t *testing.T) {
 	const height = int32(500)
 
 	tSettings, params := newOutpointOnlySettings(t, true, true, checkpointHeight)
-	tSettings.BlockValidation.LegacyUnifiedBelowCheckpoint = false
 
 	logger := ulogger.TestLogger{}
 

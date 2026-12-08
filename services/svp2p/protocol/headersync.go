@@ -182,6 +182,12 @@ type SyncPeer struct {
 	// scheduling.
 	State *peerSyncState
 
+	// gone is set by peerGone, under syncMu, once the peer has been finalized.
+	// A tick that sampled the peer before it disconnected still holds its
+	// handle, and without this it would grant the departed peer the sync slot
+	// again, with nothing left to release it.
+	gone bool
+
 	// nUnconnectingHeaders mirrors CNodeState::nUnconnectingHeaders: how many
 	// headers messages this peer has sent whose first header has no known
 	// parent.

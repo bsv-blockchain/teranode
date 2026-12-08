@@ -44,6 +44,14 @@ func svnodeKeeps(cite string) []Divergence {
 	}
 }
 
+// svnodeScores is the accepted divergence for rows where svp2p follows
+// SVNode's Misbehaving(n) and legacy keeps the connection without scoring.
+func svnodeScores(cite string) []Divergence {
+	return []Divergence{
+		{Field: "Scores", Reason: "legacy does not score this, it drops the headers and keeps the peer; svp2p carries SVNode's " + cite},
+	}
+}
+
 func versionMsg() *wire.MsgVersion {
 	me := wire.NewNetAddressIPPort(net.ParseIP("127.0.0.1"), 0, wire.SFNodeNetwork)
 	v := wire.NewMsgVersion(me, me, 99, 0)
@@ -119,8 +127,8 @@ func scoreRows() []scoreRow {
 			script: func(*svp2ptest.FixtureChain) svp2ptest.Script {
 				return svp2ptest.Script{BeforeVersion: []wire.Message{wire.NewMsgPing(7)}}
 			}},
-		{name: "unconnected-headers-x10", svp2pScore: 20, legacyDrops: true,
-			accepted: svnodeKeeps("Misbehaving(20, \"too-many-unconnected-headers\"); legacy drops any unrequested headers"),
+		{name: "unconnected-headers-x10", svp2pScore: 20,
+			accepted: svnodeScores("Misbehaving(20, \"too-many-unconnected-headers\")"),
 			script:   func(*svp2ptest.FixtureChain) svp2ptest.Script { return svp2ptest.Script{} },
 			afterSync: func(chain *svp2ptest.FixtureChain) []wire.Message {
 				msgs := make([]wire.Message, 0, 10)
@@ -130,8 +138,8 @@ func scoreRows() []scoreRow {
 
 				return msgs
 			}},
-		{name: "non-continuous-headers", svp2pScore: 20, legacyDrops: true,
-			accepted: svnodeKeeps("Misbehaving(20, \"disconnected headers\"); legacy drops any unrequested headers"),
+		{name: "non-continuous-headers", svp2pScore: 20,
+			accepted: svnodeScores("Misbehaving(20, \"disconnected headers\")"),
 			script:   func(*svp2ptest.FixtureChain) svp2ptest.Script { return svp2ptest.Script{} },
 			afterSync: func(chain *svp2ptest.FixtureChain) []wire.Message {
 				return []wire.Message{headersMsg(chain.Headers[0], chain.Headers[2])}

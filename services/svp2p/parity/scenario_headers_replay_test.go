@@ -67,8 +67,8 @@ func onePeer(script svp2ptest.Script) func(*testing.T, *svp2ptest.FixtureChain, 
 }
 
 // TestParity_HeadersReplayIsDropped — watch-list scenario 1. A peer that
-// replays its previous headers batch makes no progress; both implementations
-// must drop it rather than loop on it.
+// replays its previous headers batch makes no progress; svp2p must drop it
+// rather than loop on it. Legacy drops the replayed headers and keeps the peer.
 func TestParity_HeadersReplayIsDropped(t *testing.T) {
 	// More than one batch, so the round has to ask twice and the replay of the
 	// first batch is what answers the second request.
@@ -80,8 +80,15 @@ func TestParity_HeadersReplayIsDropped(t *testing.T) {
 		Tweaks: []func(Impl, *svp2ptest.FixtureChain, *settings.Settings){headersFirstParams(chain)},
 		Peers:  onePeer(replayScript()),
 		Drive: func(t *testing.T, n *nodeUnderTest, peers []*svp2ptest.ScriptedPeer) {
-			n.WaitFor(t, func() bool { return peers[0].Transcript.ClosedBy() == "node" }, 60*time.Second,
-				"the node never dropped the replaying peer")
+			if n.Impl == Svp2p {
+				n.WaitFor(t, func() bool { return peers[0].Transcript.ClosedBy() == "node" }, 60*time.Second,
+					"the node never dropped the replaying peer")
+
+				return
+			}
+
+			n.WaitFor(t, func() bool { return peers[0].Transcript.Count(svp2ptest.In, "getheaders") >= 2 }, 60*time.Second,
+				"legacy never asked twice")
 		},
 		Observe: func(t *testing.T, n *nodeUnderTest, peers []*svp2ptest.ScriptedPeer) Observation {
 			o := ObserveDefault(t, n, peers)
@@ -92,13 +99,14 @@ func TestParity_HeadersReplayIsDropped(t *testing.T) {
 		Accepted: []Divergence{
 			{Field: "Requests", Reason: "a round that ends at the first replay never reaches getdata on either side; counts are timing-dependent"},
 			{Field: "Served", Reason: "as Requests"},
+			{Field: "Disconnected", Reason: "legacy drops a replayed batch and keeps the peer; svp2p drops the peer that makes no progress"},
 			{Field: "BlocksAccepted", Reason: "whatever each side ingested before dropping the peer is timing-dependent; the drop is the assertion"},
 		},
 	})
 
-	require.Equal(t, "node", obs[Legacy].Disconnected["peer0"])
+	require.Empty(t, obs[Legacy].Disconnected, "legacy drops the replayed headers and keeps the peer")
 	require.Equal(t, "node", obs[Svp2p].Disconnected["peer0"])
-	require.GreaterOrEqual(t, obs[Legacy].GetHeadersIn, 2, "legacy must have asked twice before dropping the peer")
+	require.GreaterOrEqual(t, obs[Legacy].GetHeadersIn, 2, "legacy must have asked twice before the replay")
 	require.GreaterOrEqual(t, obs[Svp2p].GetHeadersIn, 2, "svp2p must have asked twice before dropping the peer")
 }
 

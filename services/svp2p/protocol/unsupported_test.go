@@ -201,7 +201,8 @@ func TestPeerLogsRejectAndNotFoundWithoutDisconnecting(t *testing.T) {
 			p.Disconnect("test done")
 
 			select {
-			case <-errCh:
+			case err := <-errCh:
+				require.Error(t, err)
 			case <-time.After(5 * time.Second):
 				t.Fatal("Run did not return after disconnect")
 			}

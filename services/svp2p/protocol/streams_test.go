@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -378,6 +379,168 @@ func TestInbound_SilentConnectionTimesOut(t *testing.T) {
 
 	requireEOF(t, raw, 5*time.Second)
 	require.Equal(t, 0, len(m.peerHandles()))
+}
+
+// requireHeldOpen asserts the node has not closed nc: a read times out instead of
+// returning EOF.
+func requireHeldOpen(t *testing.T, nc net.Conn) {
+	t.Helper()
+
+	require.NoError(t, nc.SetReadDeadline(time.Now().Add(150*time.Millisecond)))
+
+	_, err := nc.Read(make([]byte, 1))
+	require.Error(t, err)
+	require.True(t, isTimeout(err), "the node closed a connection it should have kept: %v", err)
+}
+
+// One host cannot hold more than MaxPeersPerIP inbound connections, silent or
+// not, and a slot comes back when its connection ends.
+func TestInbound_PerIPCeiling(t *testing.T) {
+	m := startedManagerWith(t, func(s *settings.Settings) { s.Legacy.MaxPeersPerIP = 2 }, nil)
+	addr := nodeAddr(t, m, "127.0.0.1")
+
+	first := dialRaw(t, addr)
+	second := dialRaw(t, addr)
+
+	require.Eventually(t, func() bool {
+		m.admitMu.Lock()
+		defer m.admitMu.Unlock()
+
+		return m.inboundByIP["127.0.0.1"] == 2
+	}, 5*time.Second, 5*time.Millisecond)
+
+	third := dialRaw(t, addr)
+	requireEOF(t, third, 5*time.Second)
+
+	requireHeldOpen(t, first)
+	requireHeldOpen(t, second)
+
+	require.NoError(t, first.Close())
+
+	require.Eventually(t, func() bool {
+		m.admitMu.Lock()
+		defer m.admitMu.Unlock()
+
+		return m.inboundByIP["127.0.0.1"] == 1
+	}, 5*time.Second, 5*time.Millisecond, "the slot must come back when its connection ends")
+
+	fourth := dialRaw(t, addr)
+	requireHeldOpen(t, fourth)
+}
+
+// The total ceiling is MaxPeers less the outbound target, whatever the per-IP
+// setting says.
+func TestInbound_TotalCeiling(t *testing.T) {
+	m := startedManagerWith(t, func(s *settings.Settings) {
+		s.Legacy.MaxPeers = 5
+		s.Legacy.TargetOutboundPeers = 3
+		s.Legacy.MaxPeersPerIP = 0
+	}, nil)
+
+	require.Equal(t, 2, m.inboundCap())
+
+	addr := nodeAddr(t, m, "127.0.0.1")
+
+	held := []net.Conn{dialRaw(t, addr), dialRaw(t, addr)}
+
+	require.Eventually(t, func() bool {
+		m.admitMu.Lock()
+		defer m.admitMu.Unlock()
+
+		return m.inboundTotal == 2
+	}, 5*time.Second, 5*time.Millisecond)
+
+	requireEOF(t, dialRaw(t, addr), 5*time.Second)
+
+	for _, nc := range held {
+		requireHeldOpen(t, nc)
+	}
+}
+
+// A silent connection that times out gives its slot back, so the ceiling is not
+// a way to lock real peers out for good.
+func TestInbound_SilentConnectionReleasesItsSlot(t *testing.T) {
+	m := startedManagerWith(t, func(s *settings.Settings) { s.Legacy.MaxPeersPerIP = 1 },
+		func(m *PeerManager) { m.firstMessageTimeout = 100 * time.Millisecond })
+	addr := nodeAddr(t, m, "127.0.0.1")
+
+	requireEOF(t, dialRaw(t, addr), 5*time.Second)
+
+	require.Eventually(t, func() bool {
+		m.admitMu.Lock()
+		defer m.admitMu.Unlock()
+
+		return m.inboundTotal == 0 && len(m.inboundByIP) == 0
+	}, 5*time.Second, 5*time.Millisecond)
+
+	again := dialRaw(t, addr)
+
+	require.Eventually(t, func() bool {
+		m.admitMu.Lock()
+		defer m.admitMu.Unlock()
+
+		return m.inboundTotal == 1
+	}, 5*time.Second, 2*time.Millisecond, "a new connection must be admitted once the slot is free")
+
+	_ = again
+}
+
+type flakyListener struct {
+	net.Listener
+	mu    sync.Mutex
+	fails int
+}
+
+func (f *flakyListener) Accept() (net.Conn, error) {
+	f.mu.Lock()
+
+	if f.fails > 0 {
+		f.fails--
+		f.mu.Unlock()
+
+		return nil, errors.New(errors.ERR_NETWORK_ERROR, "accept: too many open files")
+	}
+
+	f.mu.Unlock()
+
+	return f.Listener.Accept()
+}
+
+// A failed Accept pauses the loop; it does not end the listener for good.
+func TestAcceptLoop_SurvivesAcceptErrors(t *testing.T) {
+	m := newTestManager(t, nil)
+
+	real, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	t.Cleanup(func() { _ = real.Close() })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	m.wg.Add(1)
+
+	go func() {
+		defer m.wg.Done()
+		m.acceptLoop(ctx, &flakyListener{Listener: real, fails: 3})
+	}()
+
+	t.Cleanup(func() {
+		cancel()
+		_ = real.Close()
+		m.wg.Wait()
+	})
+
+	nc := dialRaw(t, real.Addr().String())
+
+	require.Eventually(t, func() bool {
+		m.admitMu.Lock()
+		defer m.admitMu.Unlock()
+
+		return m.inboundTotal == 1
+	}, 5*time.Second, 5*time.Millisecond, "the loop must still be accepting after the errors")
+
+	requireHeldOpen(t, nc)
 }
 
 // An established peer's association leaves the registry when it disconnects,

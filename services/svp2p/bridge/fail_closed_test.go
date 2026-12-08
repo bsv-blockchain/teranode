@@ -86,7 +86,6 @@ func newFailClosedSyncManager(t *testing.T, failClosed bool, cv validator.Interf
 
 	tSettings, params := newOutpointOnlySettings(t, true, true, failClosedCheckpointHeight)
 	tSettings.BlockValidation.LegacyBelowCheckpointFailClosed = failClosed
-	tSettings.BlockValidation.LegacyUnifiedBelowCheckpoint = false
 	tSettings.Legacy.SpendBatcherSize = 2
 	tSettings.Legacy.SpendBatcherConcurrency = 2
 
@@ -237,7 +236,6 @@ func TestSyncManager_legacyFailClosed(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			tSettings, params := newOutpointOnlySettings(t, tt.outpoint, true, checkpointHeight)
 			tSettings.BlockValidation.LegacyBelowCheckpointFailClosed = tt.failClosed
-			tSettings.BlockValidation.LegacyUnifiedBelowCheckpoint = tt.unified
 
 			sm := &svp2pBridge{
 				settings:    tSettings,

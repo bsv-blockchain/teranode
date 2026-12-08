@@ -42,7 +42,7 @@ type IngestTxResult struct {
 	Size uint64
 
 	// Orphan reports a missing-parent/locked classification
-	// (errors.ErrTxMissingParent or errors.ErrTxLocked). The transaction is
+	// (errors.ErrTxMissingParent, errors.ErrTxLocked or errors.ErrTxCreating). The transaction is
 	// added to the orphan pool (orphans.go) before this returns; a reject
 	// is "we refuse this", an orphan is "we cannot judge this yet" — the
 	// two sets stay distinct (see svp2pBridge.orphanPool's own doc
@@ -77,7 +77,7 @@ type IngestTxResult struct {
 //     call, no reject message (manager.go:1218-1224: BitcoinJ interop means
 //     legacy never disconnects or scores an unsolicited peer for this, and
 //     it does not re-reject a tx it already told the network was invalid).
-//  2. errors.ErrTxMissingParent / errors.ErrTxLocked — orphan. Task 15's
+//  2. errors.ErrTxMissingParent / ErrTxLocked / ErrTxCreating — orphan. Task 15's
 //     pool is the next step; this method classifies and stops
 //     (manager.go:1256-1273).
 //  3. Any other validation error — rejected: recorded in rejectedTxns (not
@@ -137,7 +137,7 @@ func (sm *svp2pBridge) IngestTx(ctx context.Context, txBytes []byte, peerAddr st
 	// know the cleanup is unconditional on outcome and runs at exactly this
 	// point in the relocated flow.
 	if err != nil {
-		if errors.Is(err, errors.ErrTxMissingParent) || errors.Is(err, errors.ErrTxLocked) {
+		if errors.Is(err, errors.ErrTxMissingParent) || errors.Is(err, errors.ErrTxLocked) || errors.Is(err, errors.ErrTxCreating) {
 			sm.logger.Debugf("[IngestTx][%s] orphan transaction from %s: %v", txHash, peerAddr, err)
 
 			if sm.orphanPool != nil {

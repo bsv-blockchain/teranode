@@ -601,6 +601,23 @@ func TestFetchTx_NotRetainedInFull(t *testing.T) {
 	require.True(t, errors.Is(err, errors.ErrTxNotFound), "expected TxNotFound, got %v", err)
 }
 
+// TestFetchTx_TxIDMismatch proves a store row whose bytes hash to another txid
+// is answered as not found: the store must never serve one transaction under another's ID.
+func TestFetchTx_TxIDMismatch(t *testing.T) {
+	ctx := context.Background()
+
+	b, _, store := newFetchBridge(ctx, t, "http://unused.invalid")
+	tx := storeRetainedTx(ctx, t, store)
+	hash := chainhash.Hash{0x0b}
+
+	_, _, err := store.SpendAndCreate(ctx, tx, 100, utxo.WithCreateOnly(), utxo.WithSkipExtendedInputs(true), utxo.WithTXID(&hash))
+	require.NoError(t, err)
+
+	_, err = b.FetchTx(ctx, &hash)
+	require.Error(t, err)
+	require.True(t, errors.Is(err, errors.ErrTxNotFound), "expected TxNotFound, got %v", err)
+}
+
 // TestFetchTx_ProjectionIsTxOnly proves the store call asks for fields.Tx
 // only, matching legacy's s.utxoStore.Get(ctx, hash, fields.Tx)
 // (services/legacy/peer_server.go:1993) — not fetching more than the caller

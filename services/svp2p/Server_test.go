@@ -11,18 +11,23 @@ import (
 
 	bt "github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-chaincfg"
 	"github.com/bsv-blockchain/go-wire"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/legacy/peer_api"
 	"github.com/bsv-blockchain/teranode/services/svp2p/svp2ptest"
+	"github.com/bsv-blockchain/teranode/settings"
 	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
+	"github.com/bsv-blockchain/teranode/stores/utxo/nullstore"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
 )
 
@@ -146,7 +151,7 @@ func TestServerBanUnbanRoundTrip(t *testing.T) {
 }
 
 func TestServerClearBanned(t *testing.T) {
-	srv, _ := newTestServer(t)
+	srv, grpcAddr := newTestServer(t)
 
 	cancel := startServer(t, srv)
 	defer cancel()
@@ -158,10 +163,18 @@ func TestServerClearBanned(t *testing.T) {
 	_, err := srv.BanPeer(ctx, &peer_api.BanPeerRequest{Addr: "10.0.0.0/8", Until: time.Now().Add(time.Hour).Unix()})
 	require.NoError(t, err)
 
+	// Over gRPC without the admin key, clearing the ban list is refused like BanPeer and UnbanPeer.
+	_, err = dialPeerAPI(t, grpcAddr).ClearBanned(ctx, &emptypb.Empty{})
+	require.Equal(t, codes.Unauthenticated, status.Code(err))
+
+	list, err := srv.ListBanned(ctx, &emptypb.Empty{})
+	require.NoError(t, err)
+	require.Contains(t, list.Banned, "10.0.0.0/8")
+
 	_, err = srv.ClearBanned(ctx, &emptypb.Empty{})
 	require.NoError(t, err)
 
-	list, err := srv.ListBanned(ctx, &emptypb.Empty{})
+	list, err = srv.ListBanned(ctx, &emptypb.Empty{})
 	require.NoError(t, err)
 	require.Empty(t, list.Banned)
 }
@@ -575,4 +588,53 @@ func TestServerInitFeedsWireLimitsFromExcessiveBlockSize(t *testing.T) {
 	require.NoError(t, srv.Init(context.Background()))
 
 	require.Equal(t, uint64(excessive), wire.MaxBlockPayload())
+}
+
+type nettingStore struct {
+	*nullstore.NullStore
+}
+
+func (nettingStore) NetsBelowCheckpoint() bool       { return true }
+func (nettingStore) SupportsOutpointOnlySpend() bool { return true }
+
+type plainSQLStore struct {
+	*nullstore.NullStore
+}
+
+func (plainSQLStore) SupportsOutpointOnlySpend() bool { return true }
+
+// TestRefuseNettedStore: a UTXO store that nets below the checkpoint takes those
+// blocks only for a caller with a header proof, which svp2p does not produce, so
+// the service must refuse to start on it instead of failing every early block.
+func TestRefuseNettedStore(t *testing.T) {
+	withCheckpoints := func(heights ...int32) *settings.Settings {
+		tSettings := test.CreateBaseTestSettings(t)
+
+		params := chaincfg.RegressionNetParams
+		for _, h := range heights {
+			params.Checkpoints = append(params.Checkpoints, chaincfg.Checkpoint{Height: h})
+		}
+
+		tSettings.ChainCfgParams = &params
+
+		return tSettings
+	}
+
+	t.Run("netting store with a checkpoint is refused", func(t *testing.T) {
+		err := refuseNettedStore(withCheckpoints(1000), nettingStore{&nullstore.NullStore{}})
+		require.Error(t, err)
+		require.True(t, errors.Is(err, errors.ErrConfiguration))
+	})
+
+	t.Run("a store that does not net is accepted", func(t *testing.T) {
+		require.NoError(t, refuseNettedStore(withCheckpoints(1000), plainSQLStore{&nullstore.NullStore{}}))
+	})
+
+	t.Run("no checkpoint, no netted blocks, nothing to refuse", func(t *testing.T) {
+		require.NoError(t, refuseNettedStore(withCheckpoints(), nettingStore{&nullstore.NullStore{}}))
+	})
+
+	t.Run("a nil store is accepted", func(t *testing.T) {
+		require.NoError(t, refuseNettedStore(withCheckpoints(1000), nil))
+	})
 }

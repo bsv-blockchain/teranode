@@ -2,6 +2,7 @@ package settings
 
 import (
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"strconv"
@@ -142,6 +143,47 @@ func getBoolPtr(key string, alternativeContext ...string) *bool {
 	return &b
 }
 
+// warnOutput is where getBoolRenamed reports a deprecated key; tests replace it to read the warning.
+var warnOutput io.Writer = os.Stderr
+
+// getBoolRenamed reads a bool setting whose key was renamed from oldKey. key wins when it is set;
+// otherwise oldKey is read, so a configuration written before the rename keeps working. A key counts
+// as set when it has a non-empty value, and its value is read as getBool reads it, so an invalid value
+// means false, as it did before the rename. Setting oldKey prints a warning naming key, whether or not
+// key is also set.
+func getBoolRenamed(key, oldKey string, defaultValue bool, alternativeContext ...string) bool {
+	oldSet := keyIsSet(oldKey, alternativeContext...)
+	if oldSet {
+		fmt.Fprintf(warnOutput, "WARN: setting %s is deprecated and is read only when %s is not set; rename it to %s\n", oldKey, key, key)
+	}
+
+	if keyIsSet(key, alternativeContext...) {
+		return getBool(key, defaultValue, alternativeContext...)
+	}
+
+	if oldSet {
+		return getBool(oldKey, defaultValue, alternativeContext...)
+	}
+
+	return defaultValue
+}
+
+// warnRemovedKey prints a warning when a configuration still sets key, a setting that no longer
+// exists, saying what decides its behaviour now.
+func warnRemovedKey(key, replacedBy string, alternativeContext ...string) {
+	if keyIsSet(key, alternativeContext...) {
+		fmt.Fprintf(warnOutput, "WARN: setting %s was removed and is ignored; %s\n", key, replacedBy)
+	}
+}
+
+// keyIsSet reports whether key has a non-empty value, the test getBool uses before it falls back to
+// its default.
+func keyIsSet(key string, alternativeContext ...string) bool {
+	str, ok := gocore.Config(alternativeContext...).Get(key)
+
+	return ok && str != ""
+}
+
 func getFloat64(key string, defaultValue float64, alternativeContext ...string) float64 {
 	value, _ := gocore.Config(alternativeContext...).GetFloat64(key, defaultValue)
 
@@ -259,6 +301,21 @@ func getBoolWithFallback(newKey, oldKey string, defaultValue bool, alternativeCo
 		warnDeprecatedKey(oldKey, newKey)
 
 		return getBool(oldKey, defaultValue, alternativeContext...)
+	}
+
+	return defaultValue
+}
+
+// getIntWithFallback is getBoolWithFallback for an int key.
+func getIntWithFallback(newKey, oldKey string, defaultValue int, alternativeContext ...string) int {
+	if v, ok := gocore.Config(alternativeContext...).Get(newKey); ok && v != "" {
+		return getInt(newKey, defaultValue, alternativeContext...)
+	}
+
+	if v, ok := gocore.Config(alternativeContext...).Get(oldKey); ok && v != "" {
+		warnDeprecatedKey(oldKey, newKey)
+
+		return getInt(oldKey, defaultValue, alternativeContext...)
 	}
 
 	return defaultValue

@@ -2,12 +2,15 @@ package utxo
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/failpoint"
 	"github.com/bsv-blockchain/teranode/util/lane"
 )
 
@@ -104,6 +107,51 @@ type SequentialStore interface {
 	Unspend(ctx context.Context, spends []*Spend, flagAsLocked ...bool) error
 }
 
+// LaneSpender is a SequentialStore whose spend can record the spender's lane position (util/lane)
+// in each parent's slot, in the same write that marks the output spent. SequentialSpendAndCreate
+// calls it, in place of Spend, when the call has a spender position: the one it just took for the
+// record it creates, or the one a spend-only caller names for a record already written. With lane
+// positions off every spend goes through Spend exactly as before. It is an
+// interface of its own rather than a field of IgnoreFlags, because IgnoreFlags sits inside
+// CreateOptions, which every create allocates, and eight more bytes there would move it up a size
+// class.
+//
+// A LaneSpender writes no parent's slot for an input whose Spend comes back with a refusal its spend
+// script makes before it writes that output (see LaneSpendWroteNothing).
+type LaneSpender interface {
+	SpendWithLanePosition(ctx context.Context, tx *bt.Tx, blockHeight uint32, position uint64, ignoreFlags IgnoreFlags) ([]*Spend, error)
+}
+
+// MultiSpender is a store that makes the spend-only calls of many transactions as one call, so it
+// can send the spends of one parent record together. Result i is what transaction i's own
+// spend-only SpendAndCreate gives: its spends, each with its own answer, and its error. Transaction
+// i records positions[i] in each parent's slot when positions is not nil and positions[i] is not
+// lane.None, and the options' LanePosition otherwise. Of the options, only IgnoreFlags and
+// LanePosition apply.
+type MultiSpender interface {
+	SpendMulti(ctx context.Context, txs []*bt.Tx, blockHeight uint32, positions []uint64, opts ...CreateOption) []SpendMultiResult
+}
+
+// SpendMultiResult is one transaction's outcome in MultiSpender.SpendMulti.
+type SpendMultiResult struct {
+	Spends []*Spend
+	Err    error
+}
+
+// CheckSpendOnlyPosition checks the lane position a spend-only call records in each parent's slot:
+// lane.None, a record's position, or lane.CheckpointSpender.
+func CheckSpendOnlyPosition(position uint64) error {
+	if position == lane.None {
+		return nil
+	}
+
+	if err := lane.CheckSpenderPosition(position); err != nil {
+		return errors.NewInvalidArgumentError("[CheckSpendOnlyPosition] spender lane position", err)
+	}
+
+	return nil
+}
+
 // SequentialSpendAndCreate implements the Store.SpendAndCreate contract as the
 // original two-call sequence: spend the inputs, create the outputs, and roll the
 // spends back (with retries) when the create definitely failed. Concrete stores
@@ -152,9 +200,18 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 	var (
 		taker LanePositionTaker
 		taken uint64
+		// spender is the record's position, which a LaneSpender records in each parent's slot;
+		// zero with lane positions off, so the spends go out exactly as before.
+		spender uint64
 	)
 
 	if !options.SpendOnly {
+		// The checkpoint marker names a spender with no record, so a call that creates one cannot
+		// carry it.
+		if options.LanePosition == lane.CheckpointSpender {
+			return nil, nil, errors.NewInvalidArgumentError("[SequentialSpendAndCreate] the checkpoint spender marker is for spend-only calls")
+		}
+
 		var ok bool
 		if taker, ok = s.(LanePositionTaker); ok {
 			position, takeErr := taker.TakeLanePosition(ctx, options)
@@ -169,13 +226,37 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 			if TookLanePosition(options.LanePosition, position) {
 				taken = position
 			}
+
+			spender = position
 		}
+	} else if options.LanePosition != lane.None {
+		// A spend-only call creates nothing, so it takes, burns and returns no position. A caller
+		// that has already written the record, as a below-checkpoint list's second wave has, names
+		// that record's position so its spends record it in each parent's slot. Quick validation
+		// names lane.CheckpointSpender for a transaction it stores no record for.
+		if err := CheckSpendOnlyPosition(options.LanePosition); err != nil {
+			return nil, nil, err
+		}
+
+		spender = options.LanePosition
 	}
 
-	var spends []*Spend
+	var (
+		spends []*Spend
+		// spentWithLane is whether the spends carried the spender's position into the parents'
+		// slots. A refused spend of that kind may still have written a slot on a parent it spent
+		// before the refusal, so it returns its position only when every input was refused before
+		// its write (LaneSpendWroteNothing).
+		spentWithLane bool
+	)
 
 	if !options.CreateOnly {
-		spends, err = s.Spend(ctx, tx, blockHeight, options.IgnoreFlags)
+		if laneSpender, ok := s.(LaneSpender); ok && spender != lane.None {
+			spentWithLane = true
+			spends, err = laneSpender.SpendWithLanePosition(ctx, tx, blockHeight, spender, options.IgnoreFlags)
+		} else {
+			spends, err = s.Spend(ctx, tx, blockHeight, options.IgnoreFlags)
+		}
 		if err != nil {
 			if taken != lane.None {
 				// The spend half failed, so the create never ran and its outcome is known even
@@ -187,8 +268,13 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 
 				taker.BurnLanePosition(options.Caller, reason)
 
-				// No record carries the position; a refused spend returns it.
-				if RefusedSpend(err, spends) {
+				// A refused plain spend wrote nothing that carries the position, so it goes back. A
+				// refused lane spend goes back only when every input was refused before its write,
+				// as a double spend of one output is. Otherwise it keeps the position burned: on
+				// Aerospike a parent spent before the refusal keeps the position in its slot when
+				// the rollback is skipped or fails, and a later spend of that output by the same
+				// spender writes nothing, so a reuse would leave the slot naming another transaction.
+				if RefusedSpend(err, spends) && (!spentWithLane || LaneSpendWroteNothing(spends)) {
 					taker.ReturnLanePosition(taken, LaneReturnSpendRejected, true)
 				}
 			}
@@ -199,6 +285,19 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 		if options.SpendOnly {
 			return nil, spends, nil
 		}
+
+		// The child's copy of its parents' lane positions, from what its spends answered, when the
+		// caller brought none: the bulk paths spend parents they never read. A spend that carried no
+		// spender position asked for none, so lane positions off changes nothing here.
+		if spender != lane.None && options.ParentLanePositions == nil {
+			if parents := SpendLanePositions(tx, spends); parents != nil {
+				opts = append(opts[:len(opts):len(opts)], WithParentLanePositions(parents))
+			}
+		}
+
+		// crash-consistency seam: parents spent, child record not yet created.
+		// Inside the spend branch so create-only calls never fire it.
+		failpoint.Inject(failpoint.UTXOSpendBeforeCreate)
 	}
 
 	md, err := s.Create(ctx, tx, blockHeight, opts...)
@@ -231,6 +330,72 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 	}
 
 	return md, spends, nil
+}
+
+// ParentLanePositions turns one lane position per input into one per distinct parent, in the order
+// subtree.TxInpoints lists a transaction's parents: by first appearance among the inputs. It
+// returns nil for nil, for a transaction with no inputs, and for a list that does not have one
+// position per input. The validator builds the list from its parent reads, and the stores from
+// their spends' answers (Spend.ParentLanePosition).
+func ParentLanePositions(tx *bt.Tx, inputLanes []uint64) []uint64 {
+	if inputLanes == nil || len(tx.Inputs) == 0 || len(inputLanes) != len(tx.Inputs) {
+		return nil
+	}
+
+	positions := make([]uint64, 0, len(tx.Inputs))
+
+	// A few inputs are compared directly; a wide transaction, a consolidation of thousands of
+	// parents, uses a set so the cost stays linear in its inputs.
+	if len(tx.Inputs) <= parentLaneLinearMax {
+		parents := make([]chainhash.Hash, 0, len(tx.Inputs))
+
+		for i, input := range tx.Inputs {
+			parent := *input.PreviousTxIDChainHash()
+			if !slices.Contains(parents, parent) {
+				parents = append(parents, parent)
+				positions = append(positions, inputLanes[i])
+			}
+		}
+
+		return positions
+	}
+
+	seen := make(map[chainhash.Hash]struct{}, len(tx.Inputs))
+
+	for i, input := range tx.Inputs {
+		parent := *input.PreviousTxIDChainHash()
+		if _, ok := seen[parent]; !ok {
+			seen[parent] = struct{}{}
+			positions = append(positions, inputLanes[i])
+		}
+	}
+
+	return positions
+}
+
+// parentLaneLinearMax is the most inputs ParentLanePositions compares directly.
+const parentLaneLinearMax = 16
+
+// SpendLanePositions is the child's copy of its parents' lane positions built from its spends'
+// answers, one per distinct parent in TxInpoints order, or nil when any parent's answer carried no
+// position: a copy is whole or absent, never partly zero. spends are one per input, in input order,
+// as Spend returns them.
+func SpendLanePositions(tx *bt.Tx, spends []*Spend) []uint64 {
+	if len(spends) == 0 || len(spends) != len(tx.Inputs) {
+		return nil
+	}
+
+	inputLanes := make([]uint64, len(spends))
+
+	for i, sp := range spends {
+		if sp == nil || sp.ParentLanePosition == lane.None {
+			return nil
+		}
+
+		inputLanes[i] = sp.ParentLanePosition
+	}
+
+	return ParentLanePositions(tx, inputLanes)
 }
 
 // unspendDetached runs unspendWithRetry under a context that ignores ctx's

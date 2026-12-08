@@ -126,6 +126,8 @@ func (b *blockIngestor) Ingest(ctx context.Context, req protocol.BlockIngestRequ
 			} else {
 				b.logger.Debugf("[svp2p] block %s retained: its parent %s is not in our chain yet", hash, req.Header.PrevBlock)
 
+				b.replayIfParentLanded(ctx, req.Header)
+
 				return protocol.IngestOutcome{Retained: true}
 			}
 		}
@@ -187,6 +189,29 @@ func (b *blockIngestor) Ingest(ctx context.Context, req protocol.BlockIngestRequ
 	b.admission.ClearFailure(hash)
 
 	return protocol.IngestOutcome{}
+}
+
+// replayIfParentLanded closes the window between the parent-missing verdict and
+// the moment Retain indexes the block. A parent that completes inside that
+// window runs its own Replay before the block is indexed, finds nothing, and
+// nothing replays the block afterwards. The check runs after the block is
+// indexed, so either it sees the parent, or the parent's Replay sees the block.
+func (b *blockIngestor) replayIfParentLanded(ctx context.Context, header *wire.BlockHeader) {
+	preAdmitCtx, cancel := b.admission.PreAdmitContext(ctx)
+	defer cancel()
+
+	result, err := b.bridge.PreAdmit(preAdmitCtx, header)
+	if err != nil {
+		b.logger.Warnf("[svp2p] block %s: parent recheck after retention failed: %v", header.BlockHash(), err)
+
+		return
+	}
+
+	if result.ParentMissing {
+		return
+	}
+
+	b.retained.Replay(ctx, header.PrevBlock, b.Ingest)
 }
 
 // isPeerAttributableReject decides whether a pipeline reject is the delivering

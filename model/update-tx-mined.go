@@ -18,6 +18,24 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
+// minedLanePositionsKey is the context key of ContextWithMinedLanePositions.
+type minedLanePositionsKey struct{}
+
+// ContextWithMinedLanePositions returns ctx carrying positions, which UpdateTxMinedStatus hands to
+// every SetMinedMulti call of a run that marks a block mined (MinedBlockInfo.LanePositions), so
+// the store reports each record's own lane position into it. Block validation sets it only at
+// utxostore_laneMigration shadow; an unmarking run never passes it on.
+func ContextWithMinedLanePositions(ctx context.Context, positions *utxo.MinedLanePositions) context.Context {
+	return context.WithValue(ctx, minedLanePositionsKey{}, positions)
+}
+
+// minedLanePositionsFrom returns the collection ctx carries, or nil.
+func minedLanePositionsFrom(ctx context.Context) *utxo.MinedLanePositions {
+	positions, _ := ctx.Value(minedLanePositionsKey{}).(*utxo.MinedLanePositions)
+
+	return positions
+}
+
 type txMinedStatus interface {
 	SetMinedMulti(ctx context.Context, hashes []*chainhash.Hash, minedBlockInfo utxo.MinedBlockInfo) (map[chainhash.Hash][]uint32, error)
 }
@@ -242,6 +260,10 @@ func updateTxMinedStatus(ctx context.Context, logger ulogger.Logger, tSettings *
 			SubtreeIdx:     subtreeIdx,
 			OnLongestChain: onLongestChain,
 			UnsetMined:     unsetMined,
+		}
+
+		if !unsetMined {
+			minedBlockInfo.LanePositions = minedLanePositionsFrom(ctx)
 		}
 
 		g.Go(func() error {

@@ -3,6 +3,7 @@ package svp2p
 import (
 	"bytes"
 	"context"
+	"io"
 	"sync"
 	"testing"
 
@@ -12,7 +13,9 @@ import (
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/svp2p/bridge"
 	"github.com/bsv-blockchain/teranode/services/svp2p/protocol"
+	"github.com/bsv-blockchain/teranode/stores/blob"
 	"github.com/bsv-blockchain/teranode/stores/blob/memory"
+	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/stretchr/testify/require"
 )
@@ -186,4 +189,103 @@ func TestExistingParentReplaysItsRetainedChildren(t *testing.T) {
 	require.Equal(t, childHash, got[0].hash)
 	require.Equal(t, body, got[0].payload, "the replay must carry the bytes the peer sent")
 	require.Zero(t, ingestor.retained.Len(), "a replayed block leaves the spool")
+}
+
+// TestParentLandingWhileChildIsSpooledStillReplaysIt: the parent completes after
+// the child's parent-missing verdict but before Retain has indexed the child, so
+// the parent's own Replay finds nothing. Nothing else replays the child, and the
+// scheduler already counts it as held. The ingestor rechecks the parent once the
+// child is indexed.
+func TestParentLandingWhileChildIsSpooledStillReplaysIt(t *testing.T) {
+	parent := testIngestHeader()
+	parentHash := parent.BlockHash()
+	child := wire.NewBlockHeader(1, &parentHash, &chainhash.Hash{0x05}, 0x207fffff, 2)
+	childHash := child.BlockHash()
+
+	br := &stubBridge{preAdmitSeq: map[chainhash.Hash][]bridge.PreAdmitResult{
+		childHash: {{ParentMissing: true}, {}},
+	}}
+
+	ingestor, _ := newTestIngestor(t, br)
+	ingestor.retained = newOrphanBlocks(ulogger.TestLogger{}, memory.New(), 1<<20)
+
+	body := []byte("child block transactions")
+	outcome := ingestor.Ingest(context.Background(), testIngestRequest(child, &countingStream{Reader: bytes.NewReader(body)}))
+	require.True(t, outcome.Retained)
+
+	ingestor.retained.Wait()
+
+	require.Zero(t, ingestor.retained.Len(), "the child must not stay retained once its parent is in the chain")
+
+	ingested := br.ingestedBlocks()
+	require.Len(t, ingested, 1)
+	require.Equal(t, childHash, ingested[0].hash)
+	require.Equal(t, body, ingested[0].payload)
+}
+
+type failingOpenStore struct {
+	blob.Store
+	err error
+}
+
+func (f failingOpenStore) GetIoReader(context.Context, []byte, fileformat.FileType, ...options.FileOption) (io.ReadCloser, error) {
+	return nil, f.err
+}
+
+// TestReplayOpenFailureReachesTheScheduler: a retained child whose spool entry
+// cannot be opened is reported as a local failure. Without the report the
+// scheduler keeps counting the block as held and never offers it again.
+func TestReplayOpenFailureReachesTheScheduler(t *testing.T) {
+	parent := testIngestHeader()
+	parentHash := parent.BlockHash()
+	child := wire.NewBlockHeader(1, &parentHash, &chainhash.Hash{0x06}, 0x207fffff, 2)
+
+	tests := []struct {
+		name      string
+		openErr   error
+		wantArmed int
+	}{
+		{name: "blob gone", openErr: errors.ErrNotFound, wantArmed: 0},
+		{name: "store fault", openErr: errors.NewStorageError("disk timeout"), wantArmed: 1},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			store := memory.New()
+			retained := newOrphanBlocks(ulogger.TestLogger{}, store, 1<<20)
+
+			body := []byte("child block transactions")
+			require.NoError(t, retained.Retain(context.Background(),
+				testIngestRequest(child, &countingStream{Reader: bytes.NewReader(body)})))
+
+			retained.store = failingOpenStore{Store: store, err: tt.openErr}
+
+			var (
+				mu       sync.Mutex
+				reported []protocol.IngestOutcome
+			)
+
+			retained.report = func(_ chainhash.Hash, outcome protocol.IngestOutcome) {
+				mu.Lock()
+				defer mu.Unlock()
+
+				reported = append(reported, outcome)
+			}
+
+			retained.Replay(context.Background(), parentHash, func(context.Context, protocol.BlockIngestRequest) protocol.IngestOutcome {
+				t.Fatal("a child that cannot be opened must not be ingested")
+
+				return protocol.IngestOutcome{}
+			})
+			retained.Wait()
+
+			mu.Lock()
+			defer mu.Unlock()
+
+			require.Len(t, reported, 1, "the open failure must reach the download scheduler")
+			require.Error(t, reported[0].Err)
+			require.True(t, reported[0].TransientLocal)
+			require.Equal(t, tt.wantArmed, retained.Len())
+		})
+	}
 }

@@ -1,0 +1,19 @@
+diff --git a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
+index 8bcf4e2c9..37b4d8298 100644
+--- a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
++++ b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
+@@ -6194,13 +6194,13 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
+ 		// the store marks unmined, and a queued tx is one, as with the last
+ 		// step's drain before. A tx that arrives after its own block's step is
+ 		// checked against that block's kept set on arrival, or when placed if
+ 		// it arrived before the set was kept, while blockassembly_minedTxSetRetention lasts (recent_mined_sets.go).
+ 		// One a positive double-spend window holds back past its block's drain
+ 		// reaches only later blocks' filters and the kept sets.
+-		if transactionMap, losingTxHashesMap, err = stp.moveForwardBlock(ctx, block, true, processedConflictingHashesMap, false, lastMoveForwardBlock); err != nil {
++		if transactionMap, losingTxHashesMap, err = stp.moveForwardBlock(ctx, block, true, processedConflictingHashesMap, false, lastMoveForwardBlock || blockIdx >= 0 /* mutant: every step sizes the subtrees properly */); err != nil {
+ 			return err
+ 		}
+ 
+ 		markedBefore := len(markOnLongestChain)
+ 
+ 		if transactionMap != nil {

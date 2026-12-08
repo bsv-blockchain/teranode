@@ -246,7 +246,21 @@ func (o *orphanBlocks) Replay(ctx context.Context, parent chainhash.Hash, ingest
 
 			reader, err := o.store.GetIoReader(ctx, hash[:], fileformat.FileTypeBlock)
 			if err != nil {
-				o.logger.Errorf("[svp2p] retained block %s lost from the spool, it will be fetched again: %v", hash, err)
+				// The scheduler counts this block as one we hold, so the local
+				// failure must reach it or the block is never offered again.
+				// A blob the store no longer has cannot be replayed and is
+				// fetched again; any other fault leaves the bytes in place, so
+				// the block is armed again for the next parent-landed event.
+				if errors.Is(err, errors.ErrNotFound) && !errors.Is(err, errors.ErrStorageError) {
+					o.logger.Errorf("[svp2p] retained block %s lost from the spool, it will be fetched again: %v", hash, err)
+				} else {
+					o.rearm(child)
+
+					o.logger.Warnf("[svp2p] retained block %s could not be opened, it stays spooled: %v", hash, err)
+				}
+
+				o.notify(hash, protocol.IngestOutcome{Err: err, TransientLocal: true})
+
 				continue
 			}
 

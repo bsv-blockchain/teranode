@@ -467,8 +467,8 @@ func TestAssociation_AttachBeforeStartRunsOnTheCallersContext(t *testing.T) {
 	}()
 
 	select {
-	case <-writeErr:
-		t.Fatal("the pre-attached stream was reading before Start")
+	case err := <-writeErr:
+		t.Fatalf("the pre-attached stream was reading before Start (write error: %v)", err)
 	case <-time.After(250 * time.Millisecond):
 	}
 

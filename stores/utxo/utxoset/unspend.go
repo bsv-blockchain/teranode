@@ -124,7 +124,9 @@ import (
 // lock bit is read from, because the conflicting bit is read from the dropped floor up and
 // SetConflicting writes every containment row of the transaction, whatever its height. A row
 // between the floors read without the lock would show its bit from before a SetConflicting the
-// restore had waited out on another row, the same race the lock bit had.
+// restore had waited out on another row, the same race the lock bit had. The share lock covers the
+// other order too: a SetConflicting that starts after the restore waits on it in its row flips,
+// and its UTXO update, a later statement, then finds the restored coin.
 //
 // The restored UTXO's pair is the copy's own, verbatim, whenever it is non-zero: a non-zero
 // pair was final when it was copied and stays final. A copy at (0,0) is the REPAIR's case. The
@@ -380,6 +382,15 @@ func (s *Store) unspendOnce(ctx context.Context, req unspendRequest) (unspendRes
 	return res, nil
 }
 
+// unspendLaneSQL is unspendSQL on a database with lane_position on utxo and spend_journal
+// (Store.laneCoinColumn): the restored UTXO takes back the lane position its journal row kept, the
+// position of the transaction that created the output.
+var unspendLaneSQL = laneStatement(unspendSQL,
+	"j.spendable_from, j.flags, j.hash_override, j.mined_height, j.block_id\n),", "j.spendable_from, j.flags, j.hash_override, j.mined_height, j.block_id, j.lane_position\n),",
+	"spendable_from, flags, hash_override, mined_height, block_id)\n    SELECT (get_byte", "spendable_from, flags, hash_override, mined_height, block_id, lane_position)\n    SELECT (get_byte",
+	"WHEN w.n = 1 THEN w.block_id ELSE 0 END\n      FROM one t", "WHEN w.n = 1 THEN w.block_id ELSE 0 END,\n           t.lane_position\n      FROM one t",
+)
+
 // unspendRequest is an Unspend call's arguments in the shape unspendSQL binds them.
 type unspendRequest struct {
 	ukeys      [][16]byte
@@ -441,7 +452,12 @@ func (s *Store) restoreIn(ctx context.Context, dbTx pgx.Tx, req unspendRequest) 
 		offending           *string
 	)
 
-	if err := dbTx.QueryRow(ctx, unspendSQL, req.ukeys, req.ptxids, req.stxids, req.extraFlags,
+	stmt := unspendSQL
+	if s.laneCoinColumn {
+		stmt = unspendLaneSQL
+	}
+
+	if err := dbTx.QueryRow(ctx, stmt, req.ukeys, req.ptxids, req.stxids, req.extraFlags,
 		int32(fence.droppedFloor), int32(fence.fence), FlagConflicting, s.lookupFloor(), FlagLocked). //nolint:gosec // heights fit int32
 		Scan(&res.restored, &res.requested, &res.alreadyLive, &res.otherOwner, &res.repaired, &noSource, &ambiguous, &offending); err != nil {
 		return unspendResult{}, errors.NewStorageError("[utxoset][Unspend] restore", err)

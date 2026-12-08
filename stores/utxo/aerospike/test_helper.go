@@ -57,6 +57,7 @@ package aerospike
 
 import (
 	"context"
+	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/go-batcher/v2/completion"
@@ -64,6 +65,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
+	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
 )
@@ -83,6 +85,12 @@ func (s *Store) SetBatchOperateFn(fn func(*aerospike.BatchPolicy, []aerospike.Ba
 // that fails for a reason other than the lock already being held.
 func (s *Store) SetLockPutFn(fn func(*aerospike.WritePolicy, *aerospike.Key, ...*aerospike.Bin) aerospike.Error) {
 	s.lockPutFn = fn
+}
+
+// SetLockDeleteFn was implemented to facilitate testing of the creation lock's
+// release without a client.
+func (s *Store) SetLockDeleteFn(fn func(*aerospike.WritePolicy, *aerospike.Key) (bool, aerospike.Error)) {
+	s.lockDeleteFn = fn
 }
 
 // GetSettings was implemented to facilitate testing
@@ -154,12 +162,12 @@ func (s *Store) SetExternalTxCache(c *util.ExpiringConcurrentCache[chainhash.Has
 	s.externalTxCache = c
 }
 
-// SetExternalOutpointsCache sets the cache for the outpoint-resolution
-// reconstruction. It is deliberately separate from the full-transaction cache —
-// see the field comments on Store — so tests that exercise both readers must wire
-// both.
-func (s *Store) SetExternalOutpointsCache(c *util.ExpiringConcurrentCache[chainhash.Hash, *bt.Tx]) {
-	s.externalOutpointsCache = c
+// SetExternalOutpointsCache gives the store a cache for the outpoint-resolution
+// reconstruction, with entries kept for ttl. It is deliberately separate from the
+// full-transaction cache (see the field comments on Store), so tests that
+// exercise both readers must wire both.
+func (s *Store) SetExternalOutpointsCache(ttl time.Duration) {
+	s.externalOutpointsCache = util.NewExpiringConcurrentCache[outpointsCacheKey, *bt.Tx](ttl)
 }
 
 // //////////////////////////////////////////////////////////////////////////////////////////////
@@ -204,4 +212,34 @@ func (i *BatchStoreItem) RecvDone() error {
 		_ = i.group.Wait(context.Background(), 0)
 	}
 	return i.result
+}
+
+// LockWriteFault runs the large-transaction create with its lock write failing with lockErr,
+// and returns the error the store hands its caller. It lets a test in another package classify
+// the store's real error rather than one built by hand. The store has no client, so an in-doubt
+// lock write's release finds no lock to delete.
+func LockWriteFault(lockErr aerospike.Error) error {
+	tx := bt.NewTx()
+	if err := tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1000); err != nil {
+		return err
+	}
+
+	tSettings := &settings.Settings{}
+	tSettings.Aerospike.UseDefaultPolicies = true
+
+	store := &Store{}
+	store.SetSettings(tSettings)
+	store.SetNamespace("test")
+	store.SetLogger(ulogger.TestLogger{})
+	store.SetLockPutFn(func(*aerospike.WritePolicy, *aerospike.Key, ...*aerospike.Bin) aerospike.Error {
+		return lockErr
+	})
+	store.SetLockDeleteFn(func(*aerospike.WritePolicy, *aerospike.Key) (bool, aerospike.Error) {
+		return false, nil
+	})
+
+	item := NewBatchStoreItem(tx.TxIDChainHash(), false, tx, 1, []uint32{1}, 0, completion.NewGroup(1))
+	store.StoreTransactionExternally(context.Background(), item, [][]*aerospike.Bin{{}, {}})
+
+	return item.RecvDone()
 }

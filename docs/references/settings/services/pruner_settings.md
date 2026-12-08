@@ -25,7 +25,7 @@ Settings are organized under the `Pruner` struct in `settings.Settings`.
 | SkipBlobDeletion | bool | false | pruner_skipBlobDeletion | Skip scheduled blob-store deletions |
 | BlobDeletionSafetyWindow | uint32 | 10 | pruner_blobDeletionSafetyWindow | Blocks behind the triggering height before a blob may be deleted |
 | BlobDeletionBatchSize | int | 1000 | pruner_blobDeletionBatchSize | Maximum blob deletions per pruning trigger |
-| BlobDeletionMaxRetries | int | 3 | pruner_blobDeletionMaxRetries | Retry attempts for a failed blob deletion |
+| BlobDeletionMaxRetries | int | 3 | pruner_blobDeletionMaxRetries | Retry attempts for a failed blob deletion. A deletion whose file is not on disk stays queued, and each pass that finds it missing uses one attempt; at 0 or 1 it is dropped at once |
 | SkipPreserveParents | bool | false | pruner_skipPreserveParents | Skip Phase 1 - parent preservation for unmined transactions |
 | SkipProcessExpiredPreservations | bool | false | pruner_skipProcessExpiredPreservations | Skip Phase 1b - expiry of old parent preservations |
 | MinBlockHeight | uint32 | 0 | pruner_min_block_height | Skip all pruning until block height exceeds this value |
@@ -143,8 +143,6 @@ full-replication ACK buys no correctness, only latency in the per-block removal 
 
 **Scope** - record removal only:
 
-- Pruner **parent updates** (the `deletedChildren` map writes and the `addDeletedChildren` UDF)
-  mutate records that survive the prune and always use `COMMIT_ALL`.
 - Every write **outside** the pruner always uses `COMMIT_ALL`. There is no cluster-wide commit-level
   setting: UTXO record creation, the transaction-creation lock, the conflict WAL, setMined, unspend
   and the preserve / delete-at-height writes are none of them self-healing, so relaxing them would
@@ -187,6 +185,16 @@ utxostore_unminedTxRetention = 7200
 Tuning both: increasing retains transactions and parents longer, which is safer for resubmissions
 but prunes more slowly; decreasing prunes sooner at higher risk. Setting `UnminedTxRetention` too
 low may cause valid resubmitted transactions to fail because their parent UTXOs were already pruned.
+
+A fully spent record is stamped for deletion at its stamp height plus the UTXO retention plus
+`UnminedTxRetention`, not the UTXO retention alone. A child that spent its parent while unmined and
+was mined within `UnminedTxRetention` blocks therefore keeps the parent for a full retention after
+its own block; a child unmined for longer has its parents preserved instead. So a reorg up to the
+UTXO retention minus one never needs a parent the pruner deleted, whatever `UnminedTxRetention` is,
+and raising `UnminedTxRetention` keeps spent records that many blocks longer. This holds only while
+the pruner runs at every height with parent preservation on (`pruner_skipPreserveParents` off and
+`utxostore_parentPreservationBlocks` above 0): a height it skips can leave a child mined during the
+skip without either protection, and with preservation off a child unmined for longer has none.
 
 When `SkipProcessExpiredPreservations` is off (the default), each pruner cycle clears expired
 `PreserveUntil` markers and re-stamps `DeleteAtHeight` on preserved parents that have become safe to

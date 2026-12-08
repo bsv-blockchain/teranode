@@ -330,6 +330,18 @@ func TestSyncManager_createSubtrees_MultiSubtreeDistribution(t *testing.T) {
 	require.True(t, subtreeSlices[0].IsComplete())
 	require.Equal(t, 2, subtreeSlices[1].Length(), "subtree 1 should hold 2 regular txs")
 	require.True(t, subtreeSlices[1].IsComplete())
+
+	for i, txHash := range txOrder[1:] {
+		wrapper, ok := txMap.Get(txHash)
+		require.True(t, ok)
+
+		wantIdx := 0
+		if i >= 3 {
+			wantIdx = 1
+		}
+
+		require.Equal(t, wantIdx, wrapper.SubtreeIdx, "tx %d must be recorded with the subtree that holds it", i+1)
+	}
 }
 
 func Benchmark_createSubtrees(b *testing.B) {
@@ -1562,4 +1574,52 @@ func TestCreateTxMap_RejectsABlockWhoseFirstTxIsNotACoinbase(t *testing.T) {
 	_, err = sm.createTxMap(context.Background(), bad, txMap)
 	require.Error(t, err)
 	require.True(t, errors.Is(err, errors.ErrBlockInvalid), "a missing coinbase is a block-level failure: %v", err)
+}
+
+func TestSyncManager_createUtxos_RecordsSubtreeIdx(t *testing.T) {
+	for _, preExisting := range []bool{false, true} {
+		name := "created"
+		if preExisting {
+			name = "merged into existing record"
+		}
+
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			logger := ulogger.TestLogger{}
+			tSettings := test.CreateBaseTestSettings(t)
+
+			storeURL, err := url.Parse("sqlitememory:///test_create_utxos_subtree_idx_" + name[:3])
+			require.NoError(t, err)
+
+			utxoStore, err := utxosql.New(ctx, logger, tSettings, storeURL)
+			require.NoError(t, err)
+
+			tx := bt.NewTx()
+			tx.Version = 1
+			require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1000))
+			txHash := *tx.TxIDChainHash()
+
+			if preExisting {
+				_, err = utxoStore.Create(ctx, tx, 100)
+				require.NoError(t, err)
+			}
+
+			sm := &svp2pBridge{settings: tSettings, logger: logger, utxoStore: utxoStore}
+
+			txMap := txmap.NewSyncedMap[chainhash.Hash, *TxMapWrapper](1)
+			txMap.Set(txHash, &TxMapWrapper{Tx: tx, SubtreeIdx: 3})
+
+			block := bsvutil.NewBlock(&wire.MsgBlock{Header: wire.BlockHeader{Version: 1}})
+			block.SetHeight(100)
+
+			require.NoError(t, sm.createUtxos(ctx, txMap, testBlockIdent(block), 42, false))
+
+			got, err := utxoStore.Get(ctx, &txHash, fields.BlockIDs, fields.SubtreeIdxs)
+			require.NoError(t, err)
+			require.Equal(t, []uint32{42}, got.BlockIDs)
+			require.Equal(t, []int{3}, got.SubtreeIdxs)
+		})
+	}
 }

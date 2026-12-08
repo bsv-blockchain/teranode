@@ -174,7 +174,6 @@ func runInlinePipeline(t *testing.T, ctx context.Context, corpus *parityCorpus, 
 	t.Helper()
 
 	tSettings, params := newOutpointOnlySettings(t, true, true, 1000)
-	tSettings.BlockValidation.LegacyUnifiedBelowCheckpoint = false
 
 	// Override the store URL to use a unique DB name for Run A.
 	u, err := url.Parse("sqlitememory:///parity_run_a")
