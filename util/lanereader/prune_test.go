@@ -438,6 +438,8 @@ func TestPruneJudgeCountsBesideToday(t *testing.T) {
 	j.Judge(TodayDelete, candidate(lane.None))
 	j.Reads("page", 2)
 	j.Unjudged("record_error", 1)
+	j.SlotChecks(SlotCheckMismatch, 3)
+	j.SlotChecks(SlotCheckMatch, 0)
 	j.Time(time.Now().Add(-time.Millisecond))
 
 	require.Equal(t, before["lanes only"], verdictCount(PruneStoreAerospike, PruneKeep, PruneDelete, ReasonSettled), "nothing is counted before Done")
@@ -447,8 +449,11 @@ func TestPruneJudgeCountsBesideToday(t *testing.T) {
 	secondsBefore := testutil.ToFloat64(prometheusLanePrunerSeconds.WithLabelValues(PruneStoreAerospike))
 	floorBefore := testutil.ToFloat64(prometheusLanePrunerLookups.WithLabelValues(PruneStoreAerospike, "floor"))
 	noneBefore := testutil.ToFloat64(prometheusLanePrunerLookups.WithLabelValues(PruneStoreAerospike, "none"))
+	mismatchBefore := testutil.ToFloat64(prometheusLanePrunerSlotChecks.WithLabelValues(PruneStoreAerospike, SlotCheckMismatch))
 
 	j.Done()
+
+	require.Equal(t, mismatchBefore+3, testutil.ToFloat64(prometheusLanePrunerSlotChecks.WithLabelValues(PruneStoreAerospike, SlotCheckMismatch)))
 
 	require.Equal(t, before["both delete"]+1, verdictCount(PruneStoreAerospike, PruneDelete, PruneDelete, ReasonSettled))
 	require.Equal(t, before["both keep"]+1, verdictCount(PruneStoreAerospike, PruneKeep, PruneKeep, ReasonSpenderUnmined))
@@ -489,8 +494,22 @@ func TestPruneJudgeStopsAtTheFirstUnsettledPosition(t *testing.T) {
 	r := newPruneIndex(t, 100).at(150, laneRows(t, 7, 500)).at(190, laneRows(t, 9, 40)).build(300)
 
 	j := r.PruneJudge(PruneStoreAerospike, 288)
-	require.Equal(t, PruneVerdict{PruneKeep, ReasonSpenderUnmined}, j.Judge(TodayDelete, candidate(lane.Pack(7, 500), lane.Pack(9, 41), lane.Pack(9, 40))))
+	c := candidate(lane.Pack(7, 500), lane.Pack(9, 41), lane.Pack(9, 40))
+	v, unmined := j.JudgeSpender(TodayDelete, c)
+	require.Equal(t, PruneVerdict{PruneKeep, ReasonSpenderUnmined}, v)
+	require.Same(t, &c.Spenders[0], unmined, "the spender that kept the parent")
 	require.Equal(t, [3]uint64{1, 0, 1}, j.vias, "the parent and the first spender, not the second")
+
+	_, unmined = j.JudgeSpender(TodayDelete, candidate(lane.Pack(7, 500), lane.Pack(9, 40)))
+	require.Nil(t, unmined, "a settled verdict names no spender")
+
+	_, unmined = j.JudgeSpender(TodayDelete, candidate(lane.Pack(7, 900), lane.Pack(9, 40)))
+	require.Nil(t, unmined, "an unmined parent names no spender")
+
+	var off *PruneJudge
+	_, unmined = off.JudgeSpender(TodayDelete, c)
+	require.Nil(t, unmined)
+	off.SlotChecks(SlotCheckMatch, 1)
 }
 
 // warnLogger records each warning's format and its formatted line.
