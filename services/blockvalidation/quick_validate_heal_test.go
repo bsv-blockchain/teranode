@@ -3,6 +3,7 @@ package blockvalidation
 import (
 	"context"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"sync"
@@ -1238,6 +1239,26 @@ func (s *killBlobStore) Set(ctx context.Context, key []byte, fileType fileformat
 	return err
 }
 
+// SetFromReader is a kill point of its own: the UTXO store streams an external transaction's
+// file through it.
+func (s *killBlobStore) SetFromReader(ctx context.Context, key []byte, fileType fileformat.FileType, reader io.ReadCloser, opts ...options.FileOption) error {
+	run, err := s.k.gate("blob.SetFromReader " + fileType.String())
+	if !run {
+		_ = reader.Close()
+
+		return err
+	}
+
+	callErr := s.Store.SetFromReader(ctx, key, fileType, reader, opts...)
+	if err == nil {
+		return callErr
+	}
+
+	s.k.die()
+
+	return err
+}
+
 func (s *killBlobStore) Del(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...options.FileOption) error {
 	run, err := s.k.gate("blob.Del " + fileType.String())
 	if !run {
@@ -1944,7 +1965,7 @@ func TestQuickValidate_KillInsideAWideTransactionsCreate_CatchupRecovers(t *test
 
 					var inner []string
 					for _, name := range names {
-						if strings.HasPrefix(name, "aerospike ") || name == "blob.Set "+fileformat.FileTypeTx.String() {
+						if strings.HasPrefix(name, "aerospike ") || name == "blob.SetFromReader "+fileformat.FileTypeTx.String() {
 							inner = append(inner, name)
 						}
 					}
