@@ -5,10 +5,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/stretchr/testify/require"
 )
@@ -17,16 +19,17 @@ import (
 // production default) whose external blob store holds the full .tx blob of a
 // transaction with one spendable and one provably-unspendable output.
 //
-// The unspendable output is what makes the two reconstructions observably
-// different: getExternalOutpoints applies the era-aware ShouldStoreOutputAsUTXO
-// rule and nils it out, while the full-transaction read keeps it.
+// The unspendable output is what makes the two reads observably different: the
+// outputs-only read applies the era-aware ShouldStoreOutputAsUTXO rule and nils it
+// out, while the full-transaction read keeps it.
 func newCachedExternalStore(t *testing.T) (*Store, *bt.Tx, uint32) {
 	t.Helper()
 
 	s := newExternalOutputsStore(t)
 	mem := s.externalStore
 	s.SetExternalTxCache(util.NewExpiringConcurrentCache[chainhash.Hash, *bt.Tx](10 * time.Second))
-	s.SetExternalOutpointsCache(10 * time.Second)
+	s.externalOutputsCache = util.NewExpiringConcurrentCache[outpointsCacheKey, *externalOutputs](10 * time.Second)
+	t.Cleanup(s.externalOutputsCache.Stop)
 
 	mkScript := func(b []byte) *bscript.Script {
 		sc := bscript.Script(b)
@@ -55,27 +58,17 @@ func newCachedExternalStore(t *testing.T) (*Store, *bt.Tx, uint32) {
 	return s, tx, 20000
 }
 
-// TestExternalTxCache_ShapesDoNotAlias pins that the two external-store
-// reconstructions never see each other's results.
-//
-// GetTxFromExternalStore returns the transaction. GetOutpointsFromExternalStore
-// returns a deliberately mutilated copy for outpoint resolution: inputs stripped
-// and every era-unspendable output nil'd. Both used to GetOrSet the same cache
-// under the same txid, so whichever ran first won for the TTL and the other
-// caller silently received the wrong shape.
-//
-// This is not prevented by the numberOfActiveOutputs < 2 "do not cache" guard:
-// util.ExpiringConcurrentCache.GetOrSet also shares the in-flight waiter map, and
-// a waiter returns the other goroutine's value regardless of whether that fetch
-// asked for it to be cached.
+// TestExternalTxCache_ShapesDoNotAlias pins that BatchDecorate's full read of an
+// external parent and its outputs-only read (inputs stripped, era-unspendable outputs
+// nil) never see each other's results, in either order.
 func TestExternalTxCache_ShapesDoNotAlias(t *testing.T) {
 	t.Run("outpoints read first must not poison the full-transaction read", func(t *testing.T) {
 		s, tx, creationHeight := newCachedExternalStore(t)
 		txHash := *tx.TxIDChainHash()
 
-		outpoints, err := s.GetOutpointsFromExternalStore(context.Background(), txHash, creationHeight)
+		outpoints, err := s.readExternalForFields(context.Background(), txHash, []fields.FieldName{fields.Outputs}, heightBins(creationHeight))
 		require.NoError(t, err)
-		require.Empty(t, outpoints.Inputs, "the outpoint reconstruction strips inputs")
+		require.Empty(t, outpoints.Inputs, "the outputs-only read strips inputs")
 
 		full, err := s.GetTxFromExternalStore(context.Background(), txHash)
 		require.NoError(t, err)
@@ -95,7 +88,7 @@ func TestExternalTxCache_ShapesDoNotAlias(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, full.Inputs, 1)
 
-		outpoints, err := s.GetOutpointsFromExternalStore(context.Background(), txHash, creationHeight)
+		outpoints, err := s.readExternalForFields(context.Background(), txHash, []fields.FieldName{fields.Outputs}, heightBins(creationHeight))
 		require.NoError(t, err)
 
 		require.Len(t, outpoints.Outputs, 3)
@@ -104,4 +97,10 @@ func TestExternalTxCache_ShapesDoNotAlias(t *testing.T) {
 		require.NotNil(t, outpoints.Outputs[0])
 		require.NotNil(t, outpoints.Outputs[2])
 	})
+}
+
+// heightBins is a record's bins carrying only its mined height, which the outputs-only read takes
+// its era from.
+func heightBins(height uint32) aerospike.BinMap {
+	return aerospike.BinMap{fields.BlockHeights.String(): []interface{}{int(height)}}
 }
