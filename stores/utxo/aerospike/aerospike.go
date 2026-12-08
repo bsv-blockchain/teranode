@@ -103,6 +103,7 @@ var (
 		fields.BlockIDs,
 		fields.UtxoSpendableIn,
 		fields.Conflicting,
+		fields.Creating,
 	}
 )
 

@@ -16,7 +16,9 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/blob/file"
 	"github.com/bsv-blockchain/teranode/stores/blob/memory"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
 	teranode_aerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
+	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
 	"github.com/bsv-blockchain/teranode/stores/utxo/txparse"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
@@ -127,6 +129,29 @@ func TestStore_GetTxFromExternalStore(t *testing.T) {
 		assert.Equal(t, memStore.Counters["set"], 1)
 		assert.Equal(t, memStore.Counters["get"], 1)
 	})
+}
+
+func TestStore_GetSpendUnfinished(t *testing.T) {
+	_, store := newNettedStore(t)
+	ctx := context.Background()
+	const height = 1400
+
+	w := tests.BuildMultiWorkload(t, 0xd3, 1, 1)
+	w.StoreRoots(t, store, height-1)
+	tx := w.Txs[0]
+
+	_, err := store.CreateUnfinished(ctx, tx, height)
+	require.NoError(t, err)
+
+	sp := &utxo.Spend{TxID: tx.TxIDChainHash(), Vout: 0}
+	resp, err := store.GetSpend(ctx, sp)
+	require.NoError(t, err)
+	require.Equal(t, int(utxo.Status_NOT_FOUND), resp.Status)
+
+	require.NoError(t, store.FinishUnfinished(ctx, []chainhash.Hash{*tx.TxIDChainHash()})[0])
+	resp, err = store.GetSpend(ctx, sp)
+	require.NoError(t, err)
+	require.Equal(t, int(utxo.Status_OK), resp.Status)
 }
 
 func TestParseInputReferencesFromExtendedTx(t *testing.T) {

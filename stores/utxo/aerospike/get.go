@@ -346,6 +346,17 @@ func (s *Store) GetSpend(_ context.Context, spend *utxo.Spend) (*utxo.SpendRespo
 	)
 
 	if value != nil {
+		creatingBin, found := value.Bins[fields.Creating.String()]
+		if found {
+			creating, ok := creatingBin.(bool)
+			if !ok {
+				return nil, errors.NewProcessingError("invalid creating", nil)
+			}
+			if creating {
+				return &utxo.SpendResponse{Status: int(utxo.Status_NOT_FOUND)}, nil
+			}
+		}
+
 		utxos, ok := value.Bins[fields.Utxos.String()].([]interface{})
 		if ok {
 			// The Utxos bin holds only the actual outputs for this batch, not a
