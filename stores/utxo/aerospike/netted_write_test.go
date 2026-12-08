@@ -648,7 +648,9 @@ func TestNettedListWriteRaces(t *testing.T) {
 	})
 
 	t.Run("a cancel between waves leaves the records unfinished, and a repeat finishes them", func(t *testing.T) {
-		client, store := newNettedStore(t)
+		var cfg *settings.Settings
+
+		client, store := newNettedStore(t, func(s *settings.Settings) { cfg = s })
 		ctx := context.Background()
 
 		const height = 2000
@@ -681,6 +683,10 @@ func TestNettedListWriteRaces(t *testing.T) {
 
 		require.Positive(t, left, "the cancel left no record unfinished")
 		requireEveryClaimBacked(t, client, store, w)
+
+		// The repeat runs with settings under which no record is created unfinished: the records left
+		// are finished from what they hold, not from the settings.
+		cfg.UtxoStore.ExternalizeAllTransactions = true
 
 		results, err := store.SpendAndCreateMulti(ctx, w.Txs, height, utxostore.WithIgnoreLocked(true))
 		require.NoError(t, err)

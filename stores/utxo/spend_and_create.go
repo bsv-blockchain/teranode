@@ -340,15 +340,15 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 }
 
 // finishFoundRecord finishes the record a combined SpendAndCreate found existing once its own
-// spends landed, when the store writes unfinished records and tx's record is one it could have
-// left so. A create-only call made no spends and finishes nothing.
+// spends landed, when the store writes unfinished records. The store decides from the record itself
+// whether it is one it left unfinished. A create-only call made no spends and finishes nothing.
 func finishFoundRecord(ctx context.Context, s SequentialStore, tx *bt.Tx, options *CreateOptions) error {
 	if options.CreateOnly {
 		return nil
 	}
 
 	w, ok := s.(UnfinishedListWriter)
-	if !ok || !w.UnfinishedRecordFits(tx) {
+	if !ok {
 		return nil
 	}
 

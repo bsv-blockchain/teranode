@@ -44,12 +44,10 @@ type UnfinishedListWriter interface {
 	// lanePos as the spender's position spends all of them, and returns their spends in input order.
 	SpendInputs(ctx context.Context, tx *bt.Tx, blockHeight uint32, lanePos uint64, inputs []bool, flags IgnoreFlags) ([]*Spend, error)
 	// FinishUnfinished finishes the records of txids that are unfinished and leaves finished ones
-	// as they are. It returns one error per txid, nil for done. Every claim the records hold must be
-	// backed: this call's own records after its unwind.
+	// as they are. It returns one error per txid, nil for done.
 	FinishUnfinished(ctx context.Context, txids []chainhash.Hash) []error
-	// FinishFoundUnfinished finishes tx's record when it is unfinished and was not written by the
-	// caller, first reversing every claim on its outputs whose spender has no record. A finished
-	// record is left as it is.
+	// FinishFoundUnfinished finishes tx's record when it is one CreateUnfinished left unfinished and
+	// was not written by the caller, keeping every claim it holds. Any other record is left as it is.
 	FinishFoundUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash.Hash) error
 	// UnwindUnfinished removes the records of txs that are still unfinished: every input's spend
 	// they own is reversed, the claims their parents hold for them included, then the record is
@@ -86,14 +84,15 @@ const (
 //     the default path. Every chained transaction is created unfinished: no spend can use it.
 //  2. Each chained parent gets its claims, the outputs its chained children spend, written spent
 //     by them, and each chained transaction spends its other inputs: outside coins and roots'
-//     outputs. A claim is written only once its spender's record exists, so a writer that meets an
-//     unfinished record never sees a claim without a record behind it unless the list stopped.
+//     outputs. A claim is written only once its spender's record exists, and an unwind reverses
+//     it before deleting that record, so every claim a writer meets has a record behind it.
 //  3. Every chained transaction whose spends landed, and whose parents in the list are good, is
 //     finished.
 //
-// A chained transaction that fails, and its chained descendants, are unwound before the third
-// wave: the spends they own are reversed, their claims in their parents included, and their records
-// deleted, so the caller's fallback finds no record, as after a failure of the default path. A
+// A chained transaction whose spend the store refuses outright, and its chained descendants, are
+// unwound before the third wave: the spends they own are reversed, their claims in their parents
+// included, and their records deleted, so the caller's fallback finds no record. Any other failure
+// leaves the records unfinished, as a crash does, for the fallback to finish (unwindNetted). A
 // chained create that finds a record already there (a repeat of a list that stopped part-way, or a
 // record another path wrote) makes the chained part of the list go level by level instead, with
 // every input spent: a parent is finished at its level before its children spend it. A transaction

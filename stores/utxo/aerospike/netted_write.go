@@ -94,6 +94,19 @@ func withUnfinished(bins [][]*aerospike.Bin, unfinished *unfinishedCreate) ([][]
 	return [][]*aerospike.Bin{record}, nil
 }
 
+// unfinishedFilter matches a record CreateUnfinished leaves: the creating bin on a single inline
+// record. A multi-record or external create also holds the bin until its own create clears it, and
+// is never matched, whatever the settings are when the record is found.
+func unfinishedFilter() *aerospike.Expression {
+	extra, external := fields.TotalExtraRecs.String(), fields.External.String()
+
+	return aerospike.ExpAnd(
+		aerospike.ExpBinExists(fields.Creating.String()),
+		aerospike.ExpOr(aerospike.ExpNot(aerospike.ExpBinExists(extra)), aerospike.ExpEq(aerospike.ExpIntBin(extra), aerospike.ExpIntVal(0))),
+		aerospike.ExpOr(aerospike.ExpNot(aerospike.ExpBinExists(external)), aerospike.ExpEq(aerospike.ExpBoolBin(external), aerospike.ExpBoolVal(false))),
+	)
+}
+
 // WriteClaims implements utxo.UnfinishedListWriter. One write per parent sets each claimed output
 // spent as the Lua spend writes it (the utxos entry with the spending data appended, spentUtxos, the
 // spend height and the spender's lane position), on condition that the record is still unfinished. A
@@ -113,7 +126,7 @@ func (s *Store) WriteClaims(ctx context.Context, parents []*bt.Tx, claims [][]ut
 		records := make([]aerospike.BatchRecordIfc, 0, end-start)
 		policy := util.GetAerospikeBatchWritePolicy(s.settings)
 		policy.RecordExistsAction = aerospike.UPDATE_ONLY
-		policy.FilterExpression = aerospike.ExpBinExists(fields.Creating.String())
+		policy.FilterExpression = unfinishedFilter()
 
 		for k := start; k < end; k++ {
 			ops, key, err := s.claimOps(parents[k], claims[k], blockHeight)
@@ -250,7 +263,7 @@ func (s *Store) FinishUnfinished(ctx context.Context, txids []chainhash.Hash) []
 		records := make([]aerospike.BatchRecordIfc, 0, end-start)
 		policy := util.GetAerospikeBatchWritePolicy(s.settings)
 		policy.RecordExistsAction = aerospike.UPDATE_ONLY
-		policy.FilterExpression = aerospike.ExpBinExists(fields.Creating.String())
+		policy.FilterExpression = unfinishedFilter()
 
 		for k := start; k < end; k++ {
 			key, err := aerospike.NewKey(s.namespace, s.setName, txids[k][:])
@@ -388,7 +401,7 @@ func (s *Store) UnwindUnfinished(ctx context.Context, txs []*bt.Tx, txids []chai
 			}
 
 			policy := util.GetAerospikeWritePolicy(s.settings, 0)
-			policy.FilterExpression = aerospike.ExpBinExists(fields.Creating.String())
+			policy.FilterExpression = unfinishedFilter()
 
 			if _, aErr := s.client.Delete(policy, key); aErr != nil && !aErr.Matches(types.KEY_NOT_FOUND_ERROR, types.FILTERED_OUT) {
 				return errors.NewStorageError("[UnwindUnfinished] deleting %s failed", txids[k], aErr)
