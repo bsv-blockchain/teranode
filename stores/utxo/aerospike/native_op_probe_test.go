@@ -172,6 +172,19 @@ func TestNativeTeranodeOpProbe_Container(t *testing.T) {
 			{name: "an undo that never came back", spend: udfSpend, undo: func(*aerospike.Key, uint32, *spendpkg.SpendingData, uint32) (*LuaMapResponse, bool) {
 				return nil, false
 			}, want: replayProbeUnavailable, realFirst: true},
+			// The native probe runs no undo, so only the spent-entry check sees a lost hash.
+			{name: "a native spend that kept the caller's zero hash", spend: func(key *aerospike.Key, items []aerospike.MapValue, height uint32) (*LuaMapResponse, bool) {
+				calls++
+				if calls > 1 {
+					return udfSpend(key, items, height)
+				}
+
+				spendingData, _ := items[0]["spendingData"].([]byte)
+				_, aerr := store.client.Operate(probePolicy(), key, aerospike.ListSetOp(fields.Utxos.String(), 0, append(make([]byte, chainhash.HashSize), spendingData...)))
+				require.Nil(t, aerr)
+
+				return ok, true
+			}, want: replayProbeMismatch},
 		} {
 			calls = 0
 

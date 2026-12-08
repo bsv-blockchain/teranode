@@ -1145,7 +1145,7 @@ func reportsIdempotent(res *LuaMapResponse, idx int) bool {
 }
 
 // probeOutpointOnly proves the server honours an outpoint-only spend on the UDF route before the
-// store reports the below-checkpoint mode (SupportsOutpointOnlySpend). On the BSV fork of
+// store reports itself ready for it (OutpointOnlySpendReady). On the BSV fork of
 // aerospike-server every teranode UDF call runs the mod-teranode C module, not teranode.lua, so
 // a server whose module predates the skip refuses every such spend and undo with
 // UTXO_HASH_MISMATCH. The mode stays off on that server, and the node validates as it did before.

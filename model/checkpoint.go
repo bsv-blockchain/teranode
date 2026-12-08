@@ -69,8 +69,8 @@ func ForkBelowCheckpoint(checkpoints []chaincfg.Checkpoint, blockHeight, tipHeig
 
 // OutpointOnlyEligible is the single eligibility gate for the below-checkpoint
 // outpoint-only fast path (PR 1178): the operator opted in, the UTXO store can spend by
-// outpoint now (utxo.OutpointOnlySpendReady: the SQL stores, and an Aerospike store whose server
-// proved the skip at start-up), chain
+// outpoint now (utxo.OutpointOnlySpendReady; for Aerospike, the server proved the skip at
+// start-up), chain
 // params exist, and the height is below the hardcoded checkpoint per
 // BelowCheckpoint. Every conjunct must hold — any one missing keeps the gate
 // closed (fail-safe, invariant I2). Chain params are passed explicitly because
