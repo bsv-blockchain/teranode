@@ -582,6 +582,12 @@ func (r *Reader) build(ctx context.Context, tip chainhash.Hash, base *lane.Index
 				stop = min(stop, int64(lowest)-1)
 			}
 		}
+
+		if !toGenesis {
+			if toGenesis, err = r.unflooredLaneHasRows(ctx, floored, anchorHeight); err != nil {
+				return nil, nil, st, err
+			}
+		}
 	}
 
 	stop = max(-1, min(stop, int64(tipHeight)-int64(r.startBlocks))) //nolint:gosec // startBlocks is small
@@ -757,6 +763,34 @@ func (r *Reader) lowestOlderRow(ctx context.Context, f *lane.StoredFloor) (uint3
 	}
 
 	return lowest, found, nil
+}
+
+// unflooredLaneHasRows reports whether a lane with no valid floor has a row in a stored block at or
+// below anchorHeight. Such a lane's rows may all sit below every stored anchor, where the walk never
+// reads, so the build must walk to genesis. It asks once per lane with no floor, up to 255 lanes; a
+// lane with no rows is an empty range of the lane map's (lane, last) index.
+func (r *Reader) unflooredLaneHasRows(ctx context.Context, floored map[uint8]bool, anchorHeight uint32) (bool, error) {
+	for l := 0; l <= lane.MaxLane; l++ {
+		laneNum := uint8(l) //nolint:gosec // l is at most MaxLane
+		if floored[laneNum] {
+			continue
+		}
+
+		readCtx, cancel := context.WithTimeout(ctx, readTimeout)
+		rows, err := r.source.LaneMapRowsEndingAbove(readCtx, laneNum, 0, anchorHeight)
+
+		cancel()
+
+		if err != nil {
+			return false, errors.NewServiceError("reading the rows of lane %d, which has no floor", laneNum, err)
+		}
+
+		if len(rows) > 0 {
+			return true, nil
+		}
+	}
+
+	return false, nil
 }
 
 // timedFloors gives each floor read of a build its own deadline, as the build's other reads have.

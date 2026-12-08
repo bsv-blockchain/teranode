@@ -1307,7 +1307,7 @@ func TestReaderCountsABlockBelowItsStartNotLoadedWithoutAWalk(t *testing.T) {
 	b1 := c.add(nil)
 	b2 := c.add(b1, takes(t, 3, 1))
 	anchor := c.line(b2, 6)
-	seedFloor(t, store, anchor)
+	require.NoError(t, store.InsertLaneFloors(t.Context(), anchor.id, []lane.Floor{{Lane: 0, Position: 1}, {Lane: 3, Position: 2}}))
 	c.line(anchor, 2)
 
 	source := &countingSource{Source: store}
@@ -1828,34 +1828,61 @@ func TestReaderBuildsFromAnOlderFloorAfterAHistoricalReset(t *testing.T) {
 	})
 }
 
-// A lane with no valid floor met in the walk sends it to genesis, so every row of the lane on the
-// chain is folded and the lane's floor holds it from position 1.
+// A lane with no valid floor sends the walk to genesis, so every row of the lane on the chain is
+// folded and the lane's floor holds it from position 1: found by a row the walk reads, or by the
+// start's check of each lane with no floor when all its rows sit below every stored anchor.
 func TestReaderWalksToGenesisForALaneWithNoFloor(t *testing.T) {
-	engines(t, func(t *testing.T, store blockchainstore.Store) {
-		c := newChain(t, store)
+	for _, rowAbove := range []bool{true, false} {
+		t.Run(fmt.Sprintf("a row above the anchor=%t", rowAbove), func(t *testing.T) {
+			engines(t, func(t *testing.T, store blockchainstore.Store) {
+				walksToGenesisForALaneWithNoFloor(t, store, rowAbove)
+			})
+		})
+	}
+}
 
-		b1 := c.mined(nil, takes(t, 3, 5, 6))
-		anchor := c.minedLine(b1, 3)
-		seedFloor(t, store, anchor) // lane 0's floor only
-		top := c.minedLine(c.mined(anchor, takes(t, 3, 7)), 2)
-		c.mined(top, takes(t, 5, 50))
+func walksToGenesisForALaneWithNoFloor(t *testing.T, store blockchainstore.Store, rowAbove bool) {
+	t.Helper()
 
-		source := &countingRows{Store: store, reads: map[uint32]int{}}
-		r := newReader(ulogger.TestLogger{}, source, 2)
-		r.startBlocks = 0
-		follow(t, r)
+	c := newChain(t, store)
 
-		require.Equal(t, 1, source.of(b1.id), "the walk reached the lane's first row")
+	b1 := c.mined(nil, takes(t, 3, 5, 6))
+	anchor := c.minedLine(b1, 3)
+	seedFloor(t, store, anchor) // lane 0's floor only
 
-		v := r.MainView()
-		require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaFloor}, v.Lookup(lane.Pack(3, 5)))
-		require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaFloor}, v.Lookup(lane.Pack(3, 7)))
-		require.Equal(t, lane.Answer{}, v.Lookup(lane.Pack(3, 1)))
-		require.False(t, r.Snapshot().BeforeStart(lane.Pack(3, 1)), "listed from position 1, not before the start")
-		require.False(t, r.Snapshot().BeforeStart(lane.Pack(9, 1)), "a lane with no row on the chain")
-		require.False(t, r.Snapshot().BeforeStart(lane.Pack(5, 1)), "a lane with only a held row")
+	var above []lane.MapRow
+	if rowAbove {
+		above = takes(t, 3, 7)
+	}
+
+	top := c.minedLine(c.mined(anchor, above), 2)
+	if rowAbove {
+		c.mined(top, takes(t, 5, 50)) // a lane with only a held row
+	}
+
+	source := &countingRows{Store: store, reads: map[uint32]int{}}
+	r := newReader(ulogger.TestLogger{}, source, 2)
+	r.startBlocks = 0
+	follow(t, r)
+
+	require.Equal(t, 1, source.of(b1.id), "the walk reached the lane's first row")
+
+	v := r.MainView()
+	require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaFloor}, v.Lookup(lane.Pack(3, 5)))
+	took7 := lane.Answer{}
+	if rowAbove {
+		took7 = lane.Answer{Mined: true, Via: lane.ViaFloor}
+	}
+
+	require.Equal(t, took7, v.Lookup(lane.Pack(3, 7)))
+	require.Equal(t, lane.Answer{}, v.Lookup(lane.Pack(3, 1)))
+	require.False(t, r.Snapshot().BeforeStart(lane.Pack(3, 1)), "listed from position 1, not before the start")
+	require.False(t, r.Snapshot().BeforeStart(lane.Pack(9, 1)), "a lane with no row on the chain")
+	require.False(t, r.Snapshot().BeforeStart(lane.Pack(5, 1)), "a lane with only a held row, or none")
+
+	if rowAbove {
 		require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaRow, BlockID: r.Snapshot().TipID(), Height: r.Snapshot().TipHeight()}, v.Lookup(lane.Pack(5, 50)))
-	})
+	}
 }
 
 // An older row of the chain ending above a stored floor, such as one the seeder wrote, sends the walk
@@ -2179,6 +2206,18 @@ func (h *hangingSource) LaneMapRows(ctx context.Context, id uint32) ([]lane.MapR
 	return h.Source.LaneMapRows(ctx, id)
 }
 
+// LaneMapRowsEndingAbove holds a read for a lane other than 0, the start's check of a lane with no
+// floor in the follower cases, which store lane 0's floor only.
+func (h *hangingSource) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64, maxHeight uint32) ([]lane.BlockMapRow, error) {
+	if laneNum != 0 {
+		if err := h.hold(ctx, "unfloored"); err != nil {
+			return nil, err
+		}
+	}
+
+	return h.Source.LaneMapRowsEndingAbove(ctx, laneNum, above, maxHeight)
+}
+
 func (h *hangingSource) LaneFloorAnchors(ctx context.Context, minAnchorHeight uint32) ([]lane.FloorAnchor, error) {
 	if err := h.hold(ctx, "anchors"); err != nil {
 		return nil, err
@@ -2234,7 +2273,7 @@ func TestReaderGivesUpAHungRead(t *testing.T) {
 		r.unlockLoad()
 	}
 
-	for _, method := range []string{"best", "headers", "rows", "anchors", "floor"} {
+	for _, method := range []string{"best", "headers", "rows", "anchors", "floor", "unfloored"} {
 		t.Run("follower "+method, func(t *testing.T) {
 			store := newStore(t, "sqlite")
 			c := newChain(t, store)
