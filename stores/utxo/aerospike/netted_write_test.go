@@ -54,6 +54,7 @@ type nettedRecorder struct {
 	kill       map[string]int
 	finishOnly func(chainhash.Hash) bool
 	failSpend  *chainhash.Hash
+	onCall     func(kind string)
 
 	mu         sync.Mutex
 	calls      []nettedCall
@@ -69,6 +70,10 @@ var errKilled = errors.NewStorageError("the process was killed")
 
 // enter reports whether the call is killed.
 func (r *nettedRecorder) enter(kind string) bool {
+	if r.onCall != nil {
+		r.onCall(kind)
+	}
+
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
@@ -199,10 +204,21 @@ func killedAll(n int) []error {
 
 func newNettedStore(t *testing.T) (*uaerospike.Client, *teranode_aerospike.Store) {
 	t.Helper()
+
+	return newNettedStoreBatch(t, 0)
+}
+
+// newNettedStoreBatch is newNettedStore with utxoBatchSize outputs per record, 0 for the default.
+func newNettedStoreBatch(t *testing.T, utxoBatchSize int) (*uaerospike.Client, *teranode_aerospike.Store) {
+	t.Helper()
 	t.Parallel()
 
 	tSettings := test.CreateBaseTestSettings(t)
 	tSettings.UtxoStore.NettedListWrite = true
+
+	if utxoBatchSize > 0 {
+		tSettings.UtxoStore.UtxoBatchSize = utxoBatchSize
+	}
 
 	client, store, _, deferFn := initAerospike(t, tSettings, ulogger.NewErrorTestLogger(t))
 	t.Cleanup(deferFn)
@@ -492,6 +508,125 @@ func TestNettedListWrite(t *testing.T) {
 	})
 }
 
+func TestNettedListWriteRaces(t *testing.T) {
+	t.Parallel()
+
+	t.Run("a parent another writer finished first refuses the claims, and the children fall back", func(t *testing.T) {
+		client, store := newNettedStore(t)
+		ctx := context.Background()
+
+		const height = 1800
+
+		w := deepWorkload(t, 0x31, 3, 1)
+		w.StoreRoots(t, store, height-1)
+
+		parent, child := w.Txs[1], w.Txs[2]
+
+		rec := newNettedRecorder(store)
+		rec.onCall = func(kind string) {
+			if kind == callClaims {
+				require.Nil(t, store.FinishUnfinished(ctx, []chainhash.Hash{*parent.TxIDChainHash()})[0])
+			}
+		}
+
+		results, err := utxostore.DefaultSpendAndCreateMulti(ctx, rec, utxostore.UniformSpendAndCreateMultiWidths(8), w.Txs, height, utxostore.WithIgnoreLocked(true))
+		require.NoError(t, err)
+
+		require.Equal(t, utxostore.MultiTxCreated, results[0].Status, "%v", results[0].Err)
+		require.Equal(t, utxostore.MultiTxCreated, results[1].Status, "%v", results[1].Err)
+		require.Equal(t, utxostore.MultiTxFailed, results[2].Status)
+		require.False(t, readRaw(t, client, store, child.TxIDChainHash()).Exists, "the child was not unwound")
+		requireUnspent(t, store, parent, 0)
+		require.False(t, readRaw(t, client, store, parent.TxIDChainHash()).Creating)
+
+		_, _, err = store.SpendAndCreate(ctx, child, height, utxostore.WithIgnoreLocked(true))
+		require.NoError(t, err)
+		requireSpender(t, store, parent, 0, child, 0)
+	})
+
+	t.Run("a transaction too big for one record is written after the waves", func(t *testing.T) {
+		client, store := newNettedStoreBatch(t, 2)
+		ctx := context.Background()
+
+		const height = 1900
+
+		w := deepWorkload(t, 0x32, 1, 1)
+		w.StoreRoots(t, store, height-1)
+
+		root := w.Txs[0]
+		big := bt.NewTx()
+		require.NoError(t, big.FromUTXOs(&bt.UTXO{TxIDHash: root.TxIDChainHash(), Vout: 0, LockingScript: root.Outputs[0].LockingScript, Satoshis: root.Outputs[0].Satoshis}))
+		big.Inputs[0].UnlockingScript = tests.Tx.Inputs[0].UnlockingScript
+
+		for o := 0; o < 3; o++ {
+			require.NoError(t, big.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1000))
+		}
+
+		small := nettedSpendOutput(t, root, 1)
+		afterBig := nettedSpendOutput(t, big, 2)
+
+		list := append(append([]*bt.Tx{}, w.Txs...), big, small, afterBig)
+
+		rec := newNettedRecorder(store)
+
+		results, err := utxostore.DefaultSpendAndCreateMulti(ctx, rec, utxostore.UniformSpendAndCreateMultiWidths(8), list, height, utxostore.WithIgnoreLocked(true))
+		require.NoError(t, err)
+
+		for i, r := range results {
+			require.Equal(t, utxostore.MultiTxCreated, r.Status, "tx %d: %v", i, r.Err)
+		}
+
+		require.Equal(t, 1, rec.count(callCreate), "only the one-record child is created unfinished")
+		require.Equal(t, 3, rec.count(callCombined), "the root, the big transaction and its child spend and create in one call each")
+
+		for _, tx := range list {
+			require.False(t, readRaw(t, client, store, tx.TxIDChainHash()).Creating)
+		}
+
+		requireSpender(t, store, root, 0, big, 0)
+		requireSpender(t, store, root, 1, small, 0)
+		requireSpender(t, store, big, 2, afterBig, 0)
+	})
+
+	t.Run("a cancel between waves unwinds every record the list left unfinished", func(t *testing.T) {
+		client, store := newNettedStore(t)
+		ctx := context.Background()
+
+		const height = 2000
+
+		w := deepWorkload(t, 0x33, 4, 3)
+		w.StoreRoots(t, store, height-1)
+
+		runCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+
+		rec := newNettedRecorder(store)
+		rec.onCall = func(kind string) {
+			if kind == callSpend || kind == callClaims {
+				cancel()
+			}
+		}
+
+		_, err := utxostore.DefaultSpendAndCreateMulti(runCtx, rec, utxostore.UniformSpendAndCreateMultiWidths(1), w.Txs, height, utxostore.WithIgnoreLocked(true))
+		require.Error(t, err)
+
+		for i, tx := range w.Txs[3:] {
+			require.False(t, readRaw(t, client, store, tx.TxIDChainHash()).Creating, "tx %d was left unfinished", i+3)
+		}
+
+		results, err := store.SpendAndCreateMulti(ctx, w.Txs, height, utxostore.WithIgnoreLocked(true))
+		require.NoError(t, err)
+
+		for i, r := range results {
+			require.Contains(t, []utxostore.SpendAndCreateMultiStatus{utxostore.MultiTxCreated, utxostore.MultiTxExisted}, r.Status, "tx %d: %v", i, r.Err)
+		}
+
+		for i := 0; i+3 < len(w.Txs); i++ {
+			requireSpender(t, store, w.Txs[i], 0, w.Txs[i+3], 0)
+		}
+	})
+}
+
 // TestNettedListWriteKillPoints kills the process at every point of a netted list, checks what it
 // leaves, and repeats it as the caller does, as one list and level by level (the fallback): the
 // store ends exactly as a clean run leaves it.
@@ -680,7 +815,12 @@ func nettedSpendOutput(t *testing.T, parent *bt.Tx, vout uint32) *bt.Tx {
 		Satoshis:      parent.Outputs[vout].Satoshis,
 	}))
 	tx.Inputs[0].UnlockingScript = tests.Tx.Inputs[0].UnlockingScript
-	require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", parent.Outputs[vout].Satoshis-200))
+	pay := parent.Outputs[vout].Satoshis
+	if pay > 200 {
+		pay -= 200
+	}
+
+	require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", pay))
 
 	return tx
 }

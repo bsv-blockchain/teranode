@@ -467,13 +467,16 @@ func XTestValidator_ValidateInternal_SpendUtxosError_WithConflicting(t *testing.
 func TestValidator_ValidateInternal_CreateConflicting_TxAlreadyExists(t *testing.T) {
 	// The existing record is marked conflicting whatever its lane position: the answer is a verdict,
 	// and under strict lane input a missing or unreadable position must not leave it unmarked, so
-	// this path reads none.
+	// this path reads none. An unfinished record is neither this transaction validated nor a
+	// conflicting one: it is refused and left unmarked, for the list's repeat to resolve.
 	for _, tc := range []struct {
-		name   string
-		strict bool
+		name       string
+		strict     bool
+		unfinished bool
 	}{
 		{name: "lane positions off"},
 		{name: "strict lane input", strict: true},
+		{name: "an unfinished record", unfinished: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -530,16 +533,30 @@ func TestValidator_ValidateInternal_CreateConflicting_TxAlreadyExists(t *testing
 			mockStore.On("SpendAndCreate", mock.Anything, tx, uint32(100), mock.Anything).Return(&meta.Data{}, nil, errors.NewTxExistsError("already exists"))
 
 			// GetMeta succeeds — tx exists in store (not yet marked conflicting)
-			mockStore.On("GetMeta", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+			mockStore.On("GetMeta", mock.Anything, mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+				args.Get(2).(*meta.Data).Creating = tc.unfinished
+			}).Return(nil)
 
-			// SetConflicting is called to mark the existing tx as conflicting
-			mockStore.On("SetConflicting", mock.Anything, mock.Anything, true).Return([]*utxo.Spend{}, []chainhash.Hash{}, nil)
+			if !tc.unfinished {
+				// SetConflicting is called to mark the existing tx as conflicting
+				mockStore.On("SetConflicting", mock.Anything, mock.Anything, true).Return([]*utxo.Spend{}, []chainhash.Hash{}, nil)
+			}
 
 			options := &Options{CreateConflicting: true}
 			_, err = v.validateInternal(ctx, tx, 100, options)
 
-			// Should return ErrTxConflicting, not a ProcessingError
 			require.Error(t, err)
+
+			if tc.unfinished {
+				require.True(t, errors.Is(err, errors.ErrProcessing), "expected a processing error, got: %v", err)
+				require.False(t, errors.Is(err, errors.ErrTxConflicting), "an unfinished record was answered as conflicting: %v", err)
+				mockStore.AssertNotCalled(t, "SetConflicting", mock.Anything, mock.Anything, mock.Anything)
+				mockStore.AssertExpectations(t)
+
+				return
+			}
+
+			// Should return ErrTxConflicting, not a ProcessingError
 			require.True(t, errors.Is(err, errors.ErrTxConflicting), "expected ErrTxConflicting, got: %v", err)
 			mockStore.AssertNotCalled(t, "Get", mock.Anything, tx.TxIDChainHash(), []fields.FieldName{fields.LanePosition})
 

@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -245,6 +246,24 @@ func newBenchNode(b *testing.B, storeName string) *benchNode {
 	params.CSVHeight = 1_000_000 // no median-time-past lookups at the bench height
 	tSettings.ChainCfgParams = &params
 	tSettings.BlockAssembly.Disabled = true
+
+	if os.Getenv("TERANODE_BLOCK_BENCH_LIVE_BATCHERS") != "" {
+		// mainnet-aero's batcher settings, from its startup dump on 2026-12-07.
+		tSettings.UtxoStore.StoreBatcherSize = 50
+		tSettings.UtxoStore.StoreBatcherDurationMillis = 5
+		tSettings.UtxoStore.SpendBatcherSize = 500
+		tSettings.UtxoStore.SpendBatcherDurationMillis = 1
+		tSettings.UtxoStore.GetBatcherSize = 500
+		tSettings.UtxoStore.GetBatcherDurationMillis = 1
+		tSettings.UtxoStore.BatcherMaxConcurrent = 64
+	}
+
+	// "aerospike-levels" is the Aerospike store writing an above-checkpoint list one dependency
+	// level at a time, as before utxostore_nettedListWrite.
+	if storeName == "aerospike-levels" {
+		tSettings.UtxoStore.NettedListWrite = false
+		storeName = "aerospike"
+	}
 
 	logBenchSettings(b, tSettings)
 
@@ -711,5 +730,142 @@ func runBlockShape(b *testing.B, storeName string, shape blockShape) {
 
 	for step, sum := range stepSums {
 		b.ReportMetric(sum/float64(b.N), "batch_"+step+"_s/block")
+	}
+}
+
+// BenchmarkBlockShapesWrite times only the UTXO store write of an above-checkpoint block, the step
+// that dominates the full path on deep blocks, on the same shape two ways: "levels" writes one
+// dependency level at a time, "netted" in three rounds (utxostore_nettedListWrite). Store operations
+// are counted from the Aerospike server's own namespace statistics.
+//
+//	TERANODE_BLOCK_BENCH=1 go test -run '^$' -bench BenchmarkBlockShapesWrite -benchtime 3x ./services/subtreevalidation/
+//
+// TERANODE_BLOCK_BENCH_LIVE_BATCHERS=1 uses mainnet-aero's batcher settings instead of the test
+// defaults.
+func BenchmarkBlockShapesWrite(b *testing.B) {
+	if os.Getenv("TERANODE_BLOCK_BENCH") == "" {
+		b.Skip("set TERANODE_BLOCK_BENCH=1 to run the block-shape bench (starts containers)")
+	}
+
+	for _, shape := range blockShapes {
+		if shape.preCreatedShare > 0 || shape.rootDataBytes > 0 {
+			continue
+		}
+
+		for _, mode := range []string{"levels", "netted"} {
+			b.Run(shape.name+"/"+mode, func(b *testing.B) {
+				storeName := "aerospike"
+				if mode == "levels" {
+					storeName = "aerospike-levels"
+				}
+
+				runBlockShapeWrite(b, shape, storeName)
+			})
+		}
+	}
+}
+
+func runBlockShapeWrite(b *testing.B, shape blockShape, storeName string) {
+	node := newBenchNode(b, storeName)
+	ctx := context.Background()
+
+	var (
+		totalTxs   int
+		totalWall  time.Duration
+		totalOps   = map[string]float64{}
+		totalLevel int
+	)
+
+	b.StopTimer()
+	b.ResetTimer()
+
+	for i := 0; i < b.N; i++ {
+		txs := buildBenchBlock(b, node, shape)
+
+		txids := make([]chainhash.Hash, len(txs))
+		for n, tx := range txs {
+			txids[n] = *tx.TxIDChainHash()
+		}
+
+		before := benchAerospikeOps(b)
+		start := time.Now()
+
+		b.StartTimer()
+
+		results, err := node.store.SpendAndCreateMulti(ctx, txs, benchHeight, utxo.WithTXIDs(txids), utxo.WithIgnoreLocked(true), utxo.WithCaller(utxo.CallerSubtreeValidation))
+
+		b.StopTimer()
+
+		totalWall += time.Since(start)
+
+		require.NoError(b, err)
+
+		for n, r := range results {
+			require.Equalf(b, utxo.MultiTxCreated, r.Status, "transaction %d: %v", n, r.Err)
+		}
+
+		after := benchAerospikeOps(b)
+		for k, v := range after {
+			totalOps[k] += v - before[k]
+		}
+
+		totalTxs += len(txs)
+		totalLevel += len(shape.widths)
+	}
+
+	b.ReportMetric(float64(totalTxs)/totalWall.Seconds(), "tx/s")
+	b.ReportMetric(totalWall.Seconds()/float64(b.N), "write_s/block")
+	b.ReportMetric(float64(totalWall.Microseconds())/float64(totalLevel), "us/level")
+
+	for k, v := range totalOps {
+		b.ReportMetric(v/float64(totalTxs), k+"/tx")
+	}
+}
+
+// benchAerospikeOps reads the bench namespace's operation counters from the server: single-record
+// writes, reads and UDF calls, and batch sub-operations.
+func benchAerospikeOps(b *testing.B) map[string]float64 {
+	u := benchStoreURL(b, "aerospike")
+
+	port, err := strconv.Atoi(u.Port())
+	require.NoError(b, err)
+
+	client, err := aero.NewClient(u.Hostname(), port)
+	require.NoError(b, err)
+
+	defer client.Close()
+
+	nodes := client.GetNodes()
+	require.NotEmpty(b, nodes)
+
+	info, err := nodes[0].RequestInfo(aero.NewInfoPolicy(), "namespace/test", "statistics")
+	require.NoError(b, err)
+
+	stats := map[string]float64{}
+
+	for _, raw := range info {
+		for _, kv := range strings.Split(raw, ";") {
+			k, v, ok := strings.Cut(kv, "=")
+			if !ok {
+				continue
+			}
+
+			f, perr := strconv.ParseFloat(v, 64)
+			if perr != nil {
+				continue
+			}
+
+			stats[k] = f
+		}
+	}
+
+	return map[string]float64{
+		"client_writes":     stats["client_write_success"] + stats["client_write_error"],
+		"client_reads":      stats["client_read_success"] + stats["client_read_not_found"],
+		"client_udfs":       stats["client_udf_complete"] + stats["client_udf_error"],
+		"batch_sub_writes":  stats["batch_sub_write_success"] + stats["batch_sub_write_error"],
+		"batch_sub_reads":   stats["batch_sub_read_success"] + stats["batch_sub_read_not_found"],
+		"batch_sub_udfs":    stats["batch_sub_udf_complete"] + stats["batch_sub_udf_error"],
+		"batch_index_calls": stats["batch_index_initiate"],
 	}
 }

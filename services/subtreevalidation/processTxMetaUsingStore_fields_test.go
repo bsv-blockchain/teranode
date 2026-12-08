@@ -25,6 +25,9 @@ import (
 type fieldRecordingStore struct {
 	utxo.Store
 
+	// creating makes every record answer as one still being written.
+	creating bool
+
 	mu     sync.Mutex
 	fields [][]fields.FieldName
 }
@@ -35,10 +38,37 @@ func (s *fieldRecordingStore) BatchDecorate(_ context.Context, items []*utxo.Unr
 	s.mu.Unlock()
 
 	for _, item := range items {
-		item.Data = &meta.Data{Fee: 1, SizeInBytes: 191}
+		item.Data = &meta.Data{Fee: 1, SizeInBytes: 191, Creating: s.creating}
 	}
 
 	return nil
+}
+
+func (s *fieldRecordingStore) GetMeta(_ context.Context, _ *chainhash.Hash, data *meta.Data) error {
+	*data = meta.Data{Fee: 1, SizeInBytes: 191, Creating: s.creating}
+
+	return nil
+}
+
+// A record still being written (a multi-record create, or a list's unfinished record) is missing on
+// both paths: its transaction is validated again rather than counted as already in the store.
+func TestProcessTxMetaUsingStore_CreatingRecordIsMissing(t *testing.T) {
+	for _, batched := range []bool{true, false} {
+		store := &fieldRecordingStore{creating: true}
+		server := newFieldTestServer(store)
+
+		txMetaSlice := make([]metaSliceItem, 1)
+
+		_, err := server.processTxMetaUsingStore(context.Background(), []chainhash.Hash{{0x01}}, txMetaSlice, map[uint32]bool{}, batched, false, false)
+		require.NoError(t, err, "batched %t", batched)
+		require.False(t, txMetaSlice[0].isSet, "batched %t: a creating record was read as stored", batched)
+
+		store.creating = false
+
+		_, err = server.processTxMetaUsingStore(context.Background(), []chainhash.Hash{{0x01}}, txMetaSlice, map[uint32]bool{}, batched, false, false)
+		require.NoError(t, err, "batched %t", batched)
+		require.True(t, txMetaSlice[0].isSet, "batched %t: a finished record was read as missing", batched)
+	}
 }
 
 func (s *fieldRecordingStore) requested(t *testing.T) []fields.FieldName {
