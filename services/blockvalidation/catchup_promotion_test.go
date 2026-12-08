@@ -40,14 +40,15 @@ func (s *promotionFaultStore) SetFSMState(ctx context.Context, state string) err
 // LocalClient has no runtime FSM. Forward these methods to the real authority.
 type promotionAuthorityClient struct {
 	blockchain.ClientI
-	authority   *blockchain.Blockchain
-	runCalls    int
-	beforeRun   func() error
-	cachedReads int
-	cachedState *blockchain.FSMStateType
-	bestErr     error
-	bestBounded bool
-	bestLeft    time.Duration
+	authority      *blockchain.Blockchain
+	runCalls       int
+	beforeRun      func() error
+	cachedReads    int
+	cachedState    *blockchain.FSMStateType
+	bestErr        error
+	bestBounded    bool
+	bestLeft       time.Duration
+	staleCachedTip bool
 }
 
 func (c *promotionAuthorityClient) GetBestBlockHeader(ctx context.Context) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
@@ -57,7 +58,20 @@ func (c *promotionAuthorityClient) GetBestBlockHeader(ctx context.Context) (*mod
 	if c.bestErr != nil {
 		return nil, nil, c.bestErr
 	}
+	if c.staleCachedTip {
+		return &model.BlockHeader{}, &model.BlockHeaderMeta{Height: 0}, nil
+	}
 	return c.ClientI.GetBestBlockHeader(ctx)
+}
+
+func (c *promotionAuthorityClient) GetBestBlockHeaderUncached(ctx context.Context) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
+	var deadline time.Time
+	deadline, c.bestBounded = ctx.Deadline()
+	c.bestLeft = time.Until(deadline)
+	if c.bestErr != nil {
+		return nil, nil, c.bestErr
+	}
+	return c.ClientI.GetBestBlockHeaderUncached(ctx)
 }
 
 func (c *promotionAuthorityClient) Run(ctx context.Context, _ string) error {
@@ -236,24 +250,26 @@ func TestRestoreFSMState_RetryPreservesOperatorIdle(t *testing.T) {
 	require.Equal(t, 2, client.runCalls, "IDLE refusal must stop further retries")
 }
 
-// One row per rule for whether a catchup run asks for RUN; each row's name states its case. The tip
-// is genesis, so a row's header count is how far its last header is above the tip.
+// One row per rule for whether a catchup run asks for RUN; each row's name states its case. The
+// cached tip is genesis, including the row where a commit has moved the uncached tip to height one.
 func TestRestoreFSMState_FailedCatchupBehindTarget(t *testing.T) {
 	failed := errors.NewProcessingError("peer data unavailable")
 
 	for _, tc := range []struct {
-		name       string
-		catchupErr error
-		headers    int // the tip is genesis, so the last header's height
-		bestErr    error
-		want       blockchain.FSMStateType
-		runCalls   int
+		name           string
+		catchupErr     error
+		headers        int // the last header's height, with genesis as the ancestor
+		bestErr        error
+		staleCachedTip bool
+		want           blockchain.FSMStateType
+		runCalls       int
 	}{
-		{"failed eleven blocks behind stays catching", failed, 11, nil, blockchain.FSMStateCATCHINGBLOCKS, 0},
-		{"failed ten blocks behind runs", failed, 10, nil, blockchain.FSMStateRUNNING, 1},
-		{"failed one block from the tip runs", failed, 1, nil, blockchain.FSMStateRUNNING, 1},
-		{"succeeded far behind runs", nil, 100, nil, blockchain.FSMStateRUNNING, 1},
-		{"failed with an unreadable tip runs", failed, 100, errors.NewServiceError("tip unavailable"), blockchain.FSMStateRUNNING, 1},
+		{"failed eleven blocks behind stays catching", failed, 11, nil, false, blockchain.FSMStateCATCHINGBLOCKS, 0},
+		{"failed ten blocks behind runs", failed, 10, nil, false, blockchain.FSMStateRUNNING, 1},
+		{"failed after commit moves cached eleven-block gap to ten runs", failed, 11, nil, true, blockchain.FSMStateRUNNING, 1},
+		{"failed one block from the tip runs", failed, 1, nil, false, blockchain.FSMStateRUNNING, 1},
+		{"succeeded far behind runs", nil, 100, nil, false, blockchain.FSMStateRUNNING, 1},
+		{"failed with an unreadable tip runs", failed, 100, errors.NewServiceError("tip unavailable"), false, blockchain.FSMStateRUNNING, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server, client, store, catchupCtx := newPromotionAuthority(t)
@@ -261,6 +277,15 @@ func TestRestoreFSMState_FailedCatchupBehindTarget(t *testing.T) {
 			catchupCtx.commonAncestorMeta = &model.BlockHeaderMeta{Height: 0}
 			catchupCtx.blockHeaders = make([]*model.BlockHeader, tc.headers)
 			client.bestErr = tc.bestErr
+			client.staleCachedTip = tc.staleCachedTip
+			if tc.staleCachedTip {
+				block := testhelpers.CreateTestBlocksWithPrev(t, 1, server.settings.ChainCfgParams.GenesisHash)[0]
+				_, _, err := store.StoreBlock(context.Background(), block, "test")
+				require.NoError(t, err)
+				_, tipMeta, err := store.GetBestBlockHeaderUncached(context.Background())
+				require.NoError(t, err)
+				require.Equal(t, uint32(1), tipMeta.Height)
+			}
 
 			server.restoreFSMState(context.Background(), catchupCtx)
 

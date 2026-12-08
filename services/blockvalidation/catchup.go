@@ -2491,7 +2491,7 @@ func (u *Server) catchupFailedBehindTarget(ctx context.Context, catchupCtx *Catc
 	readCtx, cancel := context.WithTimeout(ctx, catchupTipReadTimeout)
 	defer cancel()
 
-	_, tipMeta, err := u.blockchainClient.GetBestBlockHeader(readCtx)
+	_, tipMeta, err := u.blockchainClient.GetBestBlockHeaderUncached(readCtx)
 	if err != nil || tipMeta == nil {
 		u.logger.Warnf("[catchup][%s] could not read the tip after a failed catchup, asking for RUN as before: %v", catchupCtx.blockUpTo.Hash().String(), err)
 		return false
