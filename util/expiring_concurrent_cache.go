@@ -96,6 +96,12 @@ func (c *ExpiringConcurrentCache[K, V]) Get(key K) (V, bool) {
 // deadlock. This is unsupported by design and is not detected at runtime. Re-entrancy for DIFFERENT
 // keys is fully supported (see TestGetOrSetReentrantFetchDoesNotDeadlock).
 func (c *ExpiringConcurrentCache[K, V]) GetOrSet(key K, fetchFunc func() (V, bool, error)) (V, error) {
+	return c.GetOrSetBeforeWait(key, fetchFunc, nil)
+}
+
+// GetOrSetBeforeWait is GetOrSet, calling beforeWait, when it is set, before this call waits for
+// another goroutine's fetch of key. A caller holding something that fetch may need releases it there.
+func (c *ExpiringConcurrentCache[K, V]) GetOrSetBeforeWait(key K, fetchFunc func() (V, bool, error), beforeWait func()) (V, error) {
 	var (
 		val        V
 		found      bool
@@ -127,6 +133,10 @@ func (c *ExpiringConcurrentCache[K, V]) GetOrSet(key K, fetchFunc func() (V, boo
 	// If not, check if there is an ongoing request
 	if wgw, found = c.wg[key]; found {
 		c.mu.Unlock()
+
+		if beforeWait != nil {
+			beforeWait()
+		}
 
 		if testHookWaiterAboutToWait != nil {
 			testHookWaiterAboutToWait()

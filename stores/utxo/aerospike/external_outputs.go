@@ -148,10 +148,15 @@ func (s *Store) externalParentOutputsFrom(ctx context.Context, previousTxHash ch
 
 	key := outpointsCacheKey{txid: previousTxHash, preGenesis: creationHeight < s.settings.ChainCfgParams.GenesisActivationHeight}
 
-	// Another lookup may fill the cache first, and then this file is not read.
-	defer func() { opened.close() }()
+	// Another lookup may fill the cache first, and then this file is not read. A lookup that waits
+	// for another's read closes it first: its file permit may be the one that read needs.
+	closeOpened := func() {
+		opened.close()
+		opened = nil
+	}
+	defer closeOpened()
 
-	return s.externalOutputsCache.GetOrSet(key, func() (*externalOutputs, bool, error) {
+	return s.externalOutputsCache.GetOrSetBeforeWait(key, func() (*externalOutputs, bool, error) {
 		file := opened
 		opened = nil
 
@@ -163,7 +168,7 @@ func (s *Store) externalParentOutputsFrom(ctx context.Context, previousTxHash ch
 		// A decoded parent is already kept by externalOutpointsCache, which the decoding reader
 		// fills, so keeping it here too would only charge this budget for that cache's memory.
 		return outputs, live >= 2 && outputs.decoded == nil, nil
-	})
+	}, closeOpened)
 }
 
 // readExternalOutputs reads the external blob of previousTxHash and keeps its outputs as

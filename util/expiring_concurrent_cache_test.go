@@ -31,6 +31,49 @@ func TestExpiringConcurrentCacheGetOrSet(t *testing.T) {
 		require.Equal(t, 7, value)
 	})
 
+	// A waiter releases what it holds before it waits, and the leader, which never waits, does not.
+	t.Run("before wait runs for a waiter, before it waits", func(t *testing.T) {
+		cache := NewExpiringConcurrentCache[int, int](time.Minute)
+		t.Cleanup(cache.Stop)
+
+		started, release, released := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		leaderWaited := false
+		g := errgroup.Group{}
+
+		g.Go(func() error {
+			_, err := cache.GetOrSetBeforeWait(1, func() (int, bool, error) {
+				close(started)
+				<-release
+
+				return 7, true, nil
+			}, func() { leaderWaited = true })
+
+			return err
+		})
+
+		<-started
+
+		g.Go(func() error {
+			value, err := cache.GetOrSetBeforeWait(1, func() (int, bool, error) { return 0, false, errors.NewProcessingError("a waiter fetched") },
+				func() { close(released) })
+			if value != 7 {
+				return errors.NewProcessingError("waiter got %d", value)
+			}
+
+			return err
+		})
+
+		select {
+		case <-released:
+		case <-time.After(5 * time.Second):
+			t.Fatal("the waiter did not call before wait while the fetch was in flight")
+		}
+
+		close(release)
+		require.NoError(t, g.Wait())
+		require.False(t, leaderWaited)
+	})
+
 	t.Run("value is already in the cache", func(t *testing.T) {
 		cache := NewExpiringConcurrentCache[chainhash.Hash, int](120 * time.Second)
 		key, err := chainhash.NewHashFromStr("1")

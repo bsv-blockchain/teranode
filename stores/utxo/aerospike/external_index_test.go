@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"fmt"
 	"hash/crc32"
 	"io"
 	"math/rand/v2"
@@ -13,6 +14,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -24,7 +26,6 @@ import (
 	"github.com/bsv-blockchain/go-chaincfg"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
-	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
@@ -41,10 +42,6 @@ import (
 func newIndexedStore(t testing.TB) (*Store, string) {
 	t.Helper()
 
-	chainParams := chaincfg.RegressionNetParams
-	tSettings := &settings.Settings{}
-	tSettings.ChainCfgParams = &chainParams
-
 	dir := t.TempDir()
 
 	u, err := url.Parse("file://" + dir)
@@ -58,7 +55,32 @@ func newIndexedStore(t testing.TB) (*Store, string) {
 		externalIndexCacheMaxBytes, (*outputIndex).heldBytes)
 	t.Cleanup(cache.Stop)
 
-	return &Store{ctx: context.Background(), logger: ulogger.TestLogger{}, settings: tSettings, externalStore: store, externalIndexCache: cache}, dir
+	indexed := externalOutputsTestStore(store)
+	indexed.externalIndexCache = cache
+
+	return indexed, dir
+}
+
+// warningRecorder keeps every warning it passes on, for a test to look for one.
+type warningRecorder struct {
+	ulogger.Logger
+	mu       sync.Mutex
+	warnings []string
+}
+
+func (w *warningRecorder) Warnf(format string, args ...interface{}) {
+	w.mu.Lock()
+	w.warnings = append(w.warnings, fmt.Sprintf(format, args...))
+	w.mu.Unlock()
+
+	w.Logger.Warnf(format, args...)
+}
+
+func (w *warningRecorder) saw(part string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	return slices.ContainsFunc(w.warnings, func(warning string) bool { return strings.Contains(warning, part) })
 }
 
 // fileMagic returns the first eight bytes of a file in dir whose name ends in suffix.
@@ -527,7 +549,8 @@ func TestParentOutputsForValidation_ReadsA20FileByPosition(t *testing.T) {
 	tSettings := test.CreateBaseTestSettings(t)
 	dir := t.TempDir()
 
-	store, client := newSharedTestStore(t, ulogger.NewErrorTestLogger(t), tSettings, "&externalStore=file://"+dir)
+	warnings := &warningRecorder{Logger: ulogger.NewErrorTestLogger(t)}
+	store, client := newSharedTestStore(t, warnings, tSettings, "&externalStore=file://"+dir)
 	batchSize := uint32(tSettings.UtxoStore.UtxoBatchSize) //nolint:gosec // a positive setting
 	outputs := 2*int(batchSize) + 44
 	last := uint32(outputs - 1) //nolint:gosec // test sizes
@@ -626,6 +649,7 @@ func TestParentOutputsForValidation_ReadsA20FileByPosition(t *testing.T) {
 
 		requireAnswers(t, parent, lookup(t, parentHash, last), []uint32{last})
 		require.Greater(t, reads("indexed_reread_whole"), reread)
+		require.True(t, warnings.saw(fmt.Sprintf("[%s] page record %d or its utxos bin is missing", parentHash, last/batchSize)), "the missing page is named")
 	})
 
 	// A parent with no inputs is stored as an outputs file: by the batch writer when it fits one
