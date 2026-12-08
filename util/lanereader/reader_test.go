@@ -2187,7 +2187,8 @@ func (h *hangingSource) LaneFloor(ctx context.Context, laneNum uint8, anchorBloc
 	return h.Source.LaneFloor(ctx, laneNum, anchorBlockID)
 }
 
-// within runs fn and fails the test if it has not returned within five seconds.
+// within runs fn and fails the test if it has not returned within 40 read deadlines (two seconds at
+// the test's 50 ms), so a read held past its own deadline fails.
 func within(t *testing.T, fn func()) {
 	t.Helper()
 
@@ -2201,8 +2202,8 @@ func within(t *testing.T, fn func()) {
 
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("a hung read was not given up")
+	case <-time.After(40 * readTimeout):
+		t.Fatal("a hung read was not given up at its deadline")
 	}
 }
 
