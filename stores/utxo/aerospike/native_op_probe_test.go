@@ -149,30 +149,33 @@ func TestNativeTeranodeOpProbe_Container(t *testing.T) {
 			}
 		}
 
+		// realFirst rows let the server under test answer the first spend; one without the skip
+		// refuses it, so those rows end there as a mismatch.
 		for _, tc := range []struct {
-			name  string
-			spend func(*aerospike.Key, []aerospike.MapValue, uint32) (*LuaMapResponse, bool)
-			undo  func(*aerospike.Key, uint32, *spendpkg.SpendingData, uint32) (*LuaMapResponse, bool)
-			want  replayProbeVerdict
+			name      string
+			spend     func(*aerospike.Key, []aerospike.MapValue, uint32) (*LuaMapResponse, bool)
+			undo      func(*aerospike.Key, uint32, *spendpkg.SpendingData, uint32) (*LuaMapResponse, bool)
+			want      replayProbeVerdict
+			realFirst bool
 		}{
-			{name: "the server under test", spend: udfSpend, undo: udfUndo, want: replayProbeProven},
+			{name: "the server under test", spend: udfSpend, undo: udfUndo, want: replayProbeProven, realFirst: true},
 			{name: "a spend refused for its hash", spend: nth(1, &LuaMapResponse{Status: LuaStatusError, ErrorCode: LuaErrorCodeUtxoHashMismatch}), undo: udfUndo, want: replayProbeMismatch},
 			{name: "a spend reported but not written", spend: nth(1, ok), undo: udfUndo, want: replayProbeMismatch},
-			{name: "a second spender accepted", spend: nth(2, ok), undo: udfUndo, want: replayProbeMismatch},
+			{name: "a second spender accepted", spend: nth(2, ok), undo: udfUndo, want: replayProbeMismatch, realFirst: true},
 			{name: "an undo refused", spend: udfSpend, undo: func(*aerospike.Key, uint32, *spendpkg.SpendingData, uint32) (*LuaMapResponse, bool) {
 				return &LuaMapResponse{Status: LuaStatusError}, true
-			}, want: replayProbeMismatch},
+			}, want: replayProbeMismatch, realFirst: true},
 			{name: "an undo reported but not written", spend: udfSpend, undo: func(*aerospike.Key, uint32, *spendpkg.SpendingData, uint32) (*LuaMapResponse, bool) {
 				return ok, true
-			}, want: replayProbeMismatch},
+			}, want: replayProbeMismatch, realFirst: true},
 			{name: "a spend that never came back", spend: nth(1, nil), undo: udfUndo, want: replayProbeUnavailable},
 			{name: "an undo that never came back", spend: udfSpend, undo: func(*aerospike.Key, uint32, *spendpkg.SpendingData, uint32) (*LuaMapResponse, bool) {
 				return nil, false
-			}, want: replayProbeUnavailable},
+			}, want: replayProbeUnavailable, realFirst: true},
 		} {
 			calls = 0
 
-			if tc.want == replayProbeProven && !aerospikeServerSkipsUtxoHash() {
+			if tc.realFirst && !aerospikeServerSkipsUtxoHash() {
 				tc.want = replayProbeMismatch
 			}
 
