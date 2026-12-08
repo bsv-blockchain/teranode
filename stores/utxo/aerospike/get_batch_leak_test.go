@@ -164,7 +164,7 @@ func TestSendOutpointBatch_ExternalParentAllocationsDoNotGrowWithOutputs(t *test
 				parentHash := *parent.TxIDChainHash()
 				require.NoError(t, s.externalStore.Set(s.ctx, parentHash[:], fileformat.FileTypeTx, parent.ExtendedBytes(), options.WithAllowOverwrite(true)))
 
-				return testing.AllocsPerRun(3, func() {
+				return allocsInCall(t, 3, func() {
 					require.Equal(t, uint64(1000+outputs-1), lookup(parentHash, uint32(outputs-1)))
 				})
 			}
