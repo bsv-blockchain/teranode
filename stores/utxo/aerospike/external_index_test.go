@@ -279,6 +279,12 @@ func TestReadIndexedOutputs_RefusesACorruptIndex(t *testing.T) {
 
 			return index
 		}},
+		{name: "bytes between footer and trailer", index: func(t *testing.T) []byte {
+			index, _ := outputIndexFor(fileformat.FileTypeTx, body)
+			trailer := index[len(index)-outputIndexTrailerBytes:]
+
+			return slices.Concat(index[:len(index)-outputIndexTrailerBytes], []byte{0, 0, 0, 0}, trailer)
+		}},
 		{name: "no index at all", index: func(t *testing.T) []byte { return nil }},
 	}
 
@@ -309,6 +315,35 @@ func TestReadIndexedOutputs_RefusesACorruptIndex(t *testing.T) {
 			require.Nil(t, outputs)
 		})
 	}
+}
+
+// A file rewritten at another size, as a trim rewrites an outputs file, is indexed again rather
+// than read through the footer cached for the old file.
+func TestReadIndexedOutputs_ReindexesARewrittenFile(t *testing.T) {
+	s, _ := newIndexedStore(t)
+	ctx := context.Background()
+
+	// A longer first script moves every later output, so the old footer's offsets are wrong.
+	before, after := variedParent(t, 200), variedParent(t, 150)
+	longer := bscript.Script(bytes.Repeat([]byte{0x51}, 40))
+	after.Outputs[0].LockingScript = &longer
+	after.Outputs[120].Satoshis++
+	txid := *before.TxIDChainHash()
+
+	require.NoError(t, s.writeExternalFile(ctx, &txid, fileformat.FileTypeTx, before.ExtendedBytes()))
+
+	outputs, handled, _, err := s.readIndexedOutputs(ctx, txid, []uint32{120})
+	require.NoError(t, err)
+	require.True(t, handled)
+	require.Equal(t, before.Outputs[120].Satoshis, outputs[120].Satoshis)
+
+	require.NoError(t, s.writeExternalFile(ctx, &txid, fileformat.FileTypeTx, after.ExtendedBytes(), options.WithAllowOverwrite(true)))
+
+	outputs, handled, _, err = s.readIndexedOutputs(ctx, txid, []uint32{120, 160})
+	require.NoError(t, err)
+	require.True(t, handled)
+	require.Equal(t, after.Outputs[120].Satoshis, outputs[120].Satoshis)
+	require.Nil(t, outputs[160], "past the end of the rewritten file")
 }
 
 // A run holding a script longer than maxOutputIndexSpanRead is read output by output.
