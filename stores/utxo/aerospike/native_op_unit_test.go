@@ -11,6 +11,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	spendpkg "github.com/bsv-blockchain/teranode/stores/utxo/spend"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -377,9 +378,6 @@ func TestInitNativeTeranodeOpsPublishesRouting(t *testing.T) {
 // dispatcher proved it skips the hash for it, and every other spend keeps its route. A dispatcher
 // that predates the skip would refuse every such spend and stall a below-checkpoint sync.
 func TestCreateBatchRecordsRoutesOutpointOnlySpends(t *testing.T) {
-	key, err := aerospike.NewKey("test", "utxos", []byte("record"))
-	require.NoError(t, err)
-
 	for _, tc := range []struct {
 		name         string
 		outpointOnly bool
@@ -396,10 +394,18 @@ func TestCreateBatchRecordsRoutesOutpointOnlySpends(t *testing.T) {
 			s.nativeReplayProtection.Store(true)
 			s.nativeOutpointOnly.Store(tc.proven)
 			s.nativeOpBatchWritePolicy = aerospike.NewBatchWritePolicy()
+			s.namespace, s.setName = "test", "utxos"
 
-			records, _ := s.createBatchRecords(map[keyIgnoreLocked][]aerospike.MapValue{
-				{key: key, outpointOnly: tc.outpointOnly}: {aerospike.NewMapValue(map[any]any{"idx": 0})},
-			})
+			// The batch is grouped as a real spend batch is, so the mark travels from the spend.
+			batches, err := s.prepareSpendBatches([]*batchSpend{{spend: &utxo.Spend{
+				TxID:         &chainhash.Hash{0x01},
+				UTXOHash:     &chainhash.Hash{},
+				SpendingData: spendpkg.NewSpendingData(&chainhash.Hash{0x02}, 0),
+				OutpointOnly: tc.outpointOnly,
+			}}}, 0)
+			require.NoError(t, err)
+
+			records, _ := s.createBatchRecords(batches)
 			require.Len(t, records, 1)
 
 			_, native := records[0].(*aerospike.BatchWrite)
