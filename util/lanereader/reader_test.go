@@ -297,6 +297,12 @@ func (f failingSource) LaneMapRowsEndingAbove(context.Context, uint8, uint64, ui
 	return nil, nil
 }
 
+func (f failingSource) LaneHasRowsAtOrBelow(context.Context, uint8, uint32) (bool, error) {
+	f.t.Error("LaneHasRowsAtOrBelow called at off")
+
+	return false, nil
+}
+
 func (f failingSource) LaneFloorAnchors(context.Context, uint32) ([]lane.FloorAnchor, error) {
 	f.t.Error("LaneFloorAnchors called at off")
 
@@ -1828,6 +1834,60 @@ func TestReaderBuildsFromAnOlderFloorAfterAHistoricalReset(t *testing.T) {
 	})
 }
 
+// slowHistory holds a read of every row of one lane until its deadline, as reading a long history
+// can take longer than one read's deadline.
+type slowHistory struct {
+	Source
+	lane uint8
+}
+
+func (s *slowHistory) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64, maxHeight uint32) ([]lane.BlockMapRow, error) {
+	if laneNum == s.lane {
+		<-ctx.Done()
+
+		return nil, ctx.Err()
+	}
+
+	return s.Source.LaneMapRowsEndingAbove(ctx, laneNum, above, maxHeight)
+}
+
+// A lane with a long history and no floor, all of it below every stored anchor, is found at start
+// by a read of at most one row, so the start finishes even when reading the lane's whole history
+// would pass its deadline.
+func TestReaderFindsALongHistoryLaneWithNoFloorWithinTheDeadline(t *testing.T) {
+	saved := readTimeout
+	readTimeout = time.Second
+
+	t.Cleanup(func() { readTimeout = saved })
+
+	engines(t, func(t *testing.T, store blockchainstore.Store) {
+		c := newChain(t, store)
+
+		b1 := c.mined(nil)
+		rows := make([]lane.MapRow, 20_000)
+
+		for i := range rows {
+			// One row a 65,536-position chunk, as the map holds them.
+			rows[i] = lane.MapRow{Lane: 3, First: uint64(i)<<16 + 1, Last: uint64(i)<<16 + 2, Tag: lane.RowTagRange} //nolint:gosec // i is small
+		}
+
+		require.NoError(t, store.InsertLaneMapRows(t.Context(), b1.id, rows))
+
+		anchor := c.minedLine(b1, 3)
+		seedFloor(t, store, anchor) // lane 0's floor only
+		c.minedLine(anchor, 2)
+
+		r := newReader(ulogger.TestLogger{}, &slowHistory{Source: store, lane: 3}, 2)
+		r.startBlocks = 0
+
+		_, err := r.step(context.Background(), chainhash.Hash{})
+		require.NoError(t, err)
+		last := uint64(len(rows)-1)<<16 + 2
+		require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaFloor}, r.MainView().Lookup(lane.Pack(3, last)), "the lane's last row, folded from genesis")
+		require.Equal(t, lane.Answer{}, r.MainView().Lookup(lane.Pack(3, last+1)))
+	})
+}
+
 // A lane with no valid floor sends the walk to genesis, so every row of the lane on the chain is
 // folded and the lane's floor holds it from position 1: found by a row the walk reads, or by the
 // start's check of each lane with no floor when all its rows sit below every stored anchor.
@@ -2206,16 +2266,12 @@ func (h *hangingSource) LaneMapRows(ctx context.Context, id uint32) ([]lane.MapR
 	return h.Source.LaneMapRows(ctx, id)
 }
 
-// LaneMapRowsEndingAbove holds a read for a lane other than 0, the start's check of a lane with no
-// floor in the follower cases, which store lane 0's floor only.
-func (h *hangingSource) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64, maxHeight uint32) ([]lane.BlockMapRow, error) {
-	if laneNum != 0 {
-		if err := h.hold(ctx, "unfloored"); err != nil {
-			return nil, err
-		}
+func (h *hangingSource) LaneHasRowsAtOrBelow(ctx context.Context, laneNum uint8, maxHeight uint32) (bool, error) {
+	if err := h.hold(ctx, "unfloored"); err != nil {
+		return false, err
 	}
 
-	return h.Source.LaneMapRowsEndingAbove(ctx, laneNum, above, maxHeight)
+	return h.Source.LaneHasRowsAtOrBelow(ctx, laneNum, maxHeight)
 }
 
 func (h *hangingSource) LaneFloorAnchors(ctx context.Context, minAnchorHeight uint32) ([]lane.FloorAnchor, error) {

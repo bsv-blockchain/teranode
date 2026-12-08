@@ -952,6 +952,10 @@ func (laneRestartViewSource) LaneMapRowsEndingAbove(context.Context, uint8, uint
 	return nil, nil
 }
 
+func (laneRestartViewSource) LaneHasRowsAtOrBelow(context.Context, uint8, uint32) (bool, error) {
+	return false, nil
+}
+
 func (laneRestartViewSource) LaneFloorAnchors(context.Context, uint32) ([]lane.FloorAnchor, error) {
 	return nil, nil
 }

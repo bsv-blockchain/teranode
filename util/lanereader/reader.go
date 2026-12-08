@@ -87,9 +87,10 @@ const (
 var readTimeout = 30 * time.Second
 
 // Source is what the Reader reads: the blockchain client. It reads what the floor calculator reads,
-// and the best block.
+// the best block, and whether a lane has any row (unflooredLaneHasRows).
 type Source interface {
 	GetBestBlockHeader(ctx context.Context) (*model.BlockHeader, *model.BlockHeaderMeta, error)
+	LaneHasRowsAtOrBelow(ctx context.Context, laneNum uint8, maxHeight uint32) (bool, error)
 	FloorSource
 }
 
@@ -767,8 +768,8 @@ func (r *Reader) lowestOlderRow(ctx context.Context, f *lane.StoredFloor) (uint3
 
 // unflooredLaneHasRows reports whether a lane with no valid floor has a row in a stored block at or
 // below anchorHeight. Such a lane's rows may all sit below every stored anchor, where the walk never
-// reads, so the build must walk to genesis. It asks once per lane with no floor, up to 255 lanes; a
-// lane with no rows is an empty range of the lane map's (lane, last) index.
+// reads, so the build must walk to genesis. It asks once per lane with no floor, up to 255 lanes,
+// and each ask reads at most one row, however long the lane's history.
 func (r *Reader) unflooredLaneHasRows(ctx context.Context, floored map[uint8]bool, anchorHeight uint32) (bool, error) {
 	for l := 0; l <= lane.MaxLane; l++ {
 		laneNum := uint8(l) //nolint:gosec // l is at most MaxLane
@@ -777,15 +778,15 @@ func (r *Reader) unflooredLaneHasRows(ctx context.Context, floored map[uint8]boo
 		}
 
 		readCtx, cancel := context.WithTimeout(ctx, readTimeout)
-		rows, err := r.source.LaneMapRowsEndingAbove(readCtx, laneNum, 0, anchorHeight)
+		has, err := r.source.LaneHasRowsAtOrBelow(readCtx, laneNum, anchorHeight)
 
 		cancel()
 
 		if err != nil {
-			return false, errors.NewServiceError("reading the rows of lane %d, which has no floor", laneNum, err)
+			return false, errors.NewServiceError("reading whether lane %d, which has no floor, has rows", laneNum, err)
 		}
 
-		if len(rows) > 0 {
+		if has {
 			return true, nil
 		}
 	}

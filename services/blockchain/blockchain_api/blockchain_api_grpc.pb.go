@@ -68,6 +68,7 @@ const (
 	BlockchainAPI_GetLaneMapRowsInParts_FullMethodName               = "/blockchain_api.BlockchainAPI/GetLaneMapRowsInParts"
 	BlockchainAPI_GetLaneCapGrants_FullMethodName                    = "/blockchain_api.BlockchainAPI/GetLaneCapGrants"
 	BlockchainAPI_GetLaneMapRowsEndingAbove_FullMethodName           = "/blockchain_api.BlockchainAPI/GetLaneMapRowsEndingAbove"
+	BlockchainAPI_GetLaneHasRowsAtOrBelow_FullMethodName             = "/blockchain_api.BlockchainAPI/GetLaneHasRowsAtOrBelow"
 	BlockchainAPI_InsertLaneFloors_FullMethodName                    = "/blockchain_api.BlockchainAPI/InsertLaneFloors"
 	BlockchainAPI_GetLaneFloorAnchors_FullMethodName                 = "/blockchain_api.BlockchainAPI/GetLaneFloorAnchors"
 	BlockchainAPI_GetLaneFloor_FullMethodName                        = "/blockchain_api.BlockchainAPI/GetLaneFloor"
@@ -207,6 +208,8 @@ type BlockchainAPIClient interface {
 	GetLaneCapGrants(ctx context.Context, in *GetLaneCapGrantsRequest, opts ...grpc.CallOption) (*GetLaneCapGrantsResponse, error)
 	// GetLaneMapRowsEndingAbove returns, as parts on a stream, every lane map row of a lane whose last position is above a position, from every stored block at a height or below, by block and first position. A reader passes a lane floor minus one.
 	GetLaneMapRowsEndingAbove(ctx context.Context, in *GetLaneMapRowsEndingAboveRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[GetLaneMapRowsEndingAboveResponse], error)
+	// GetLaneHasRowsAtOrBelow reports whether a lane has any lane map row of a stored block at a height or below, reading at most one row.
+	GetLaneHasRowsAtOrBelow(ctx context.Context, in *GetLaneHasRowsAtOrBelowRequest, opts ...grpc.CallOption) (*GetLaneHasRowsAtOrBelowResponse, error)
 	// InsertLaneFloors records the lane floors computed at an anchor block already stored, insert-only by lane and anchor.
 	InsertLaneFloors(ctx context.Context, in *InsertLaneFloorsRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
 	// GetLaneFloorAnchors returns, as parts on a stream, the lane and anchor block of every lane floor whose anchor block is stored at a height or above, without the floors, by lane and newest anchor first.
@@ -711,6 +714,16 @@ func (c *blockchainAPIClient) GetLaneMapRowsEndingAbove(ctx context.Context, in 
 
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type BlockchainAPI_GetLaneMapRowsEndingAboveClient = grpc.ServerStreamingClient[GetLaneMapRowsEndingAboveResponse]
+
+func (c *blockchainAPIClient) GetLaneHasRowsAtOrBelow(ctx context.Context, in *GetLaneHasRowsAtOrBelowRequest, opts ...grpc.CallOption) (*GetLaneHasRowsAtOrBelowResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetLaneHasRowsAtOrBelowResponse)
+	err := c.cc.Invoke(ctx, BlockchainAPI_GetLaneHasRowsAtOrBelow_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
 
 func (c *blockchainAPIClient) InsertLaneFloors(ctx context.Context, in *InsertLaneFloorsRequest, opts ...grpc.CallOption) (*emptypb.Empty, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
@@ -1272,6 +1285,8 @@ type BlockchainAPIServer interface {
 	GetLaneCapGrants(context.Context, *GetLaneCapGrantsRequest) (*GetLaneCapGrantsResponse, error)
 	// GetLaneMapRowsEndingAbove returns, as parts on a stream, every lane map row of a lane whose last position is above a position, from every stored block at a height or below, by block and first position. A reader passes a lane floor minus one.
 	GetLaneMapRowsEndingAbove(*GetLaneMapRowsEndingAboveRequest, grpc.ServerStreamingServer[GetLaneMapRowsEndingAboveResponse]) error
+	// GetLaneHasRowsAtOrBelow reports whether a lane has any lane map row of a stored block at a height or below, reading at most one row.
+	GetLaneHasRowsAtOrBelow(context.Context, *GetLaneHasRowsAtOrBelowRequest) (*GetLaneHasRowsAtOrBelowResponse, error)
 	// InsertLaneFloors records the lane floors computed at an anchor block already stored, insert-only by lane and anchor.
 	InsertLaneFloors(context.Context, *InsertLaneFloorsRequest) (*emptypb.Empty, error)
 	// GetLaneFloorAnchors returns, as parts on a stream, the lane and anchor block of every lane floor whose anchor block is stored at a height or above, without the floors, by lane and newest anchor first.
@@ -1489,6 +1504,9 @@ func (UnimplementedBlockchainAPIServer) GetLaneCapGrants(context.Context, *GetLa
 }
 func (UnimplementedBlockchainAPIServer) GetLaneMapRowsEndingAbove(*GetLaneMapRowsEndingAboveRequest, grpc.ServerStreamingServer[GetLaneMapRowsEndingAboveResponse]) error {
 	return status.Error(codes.Unimplemented, "method GetLaneMapRowsEndingAbove not implemented")
+}
+func (UnimplementedBlockchainAPIServer) GetLaneHasRowsAtOrBelow(context.Context, *GetLaneHasRowsAtOrBelowRequest) (*GetLaneHasRowsAtOrBelowResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetLaneHasRowsAtOrBelow not implemented")
 }
 func (UnimplementedBlockchainAPIServer) InsertLaneFloors(context.Context, *InsertLaneFloorsRequest) (*emptypb.Empty, error) {
 	return nil, status.Error(codes.Unimplemented, "method InsertLaneFloors not implemented")
@@ -2304,6 +2322,24 @@ func _BlockchainAPI_GetLaneMapRowsEndingAbove_Handler(srv interface{}, stream gr
 
 // This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
 type BlockchainAPI_GetLaneMapRowsEndingAboveServer = grpc.ServerStreamingServer[GetLaneMapRowsEndingAboveResponse]
+
+func _BlockchainAPI_GetLaneHasRowsAtOrBelow_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetLaneHasRowsAtOrBelowRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BlockchainAPIServer).GetLaneHasRowsAtOrBelow(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BlockchainAPI_GetLaneHasRowsAtOrBelow_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BlockchainAPIServer).GetLaneHasRowsAtOrBelow(ctx, req.(*GetLaneHasRowsAtOrBelowRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
 
 func _BlockchainAPI_InsertLaneFloors_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(InsertLaneFloorsRequest)
@@ -3247,6 +3283,10 @@ var BlockchainAPI_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetLaneCapGrants",
 			Handler:    _BlockchainAPI_GetLaneCapGrants_Handler,
+		},
+		{
+			MethodName: "GetLaneHasRowsAtOrBelow",
+			Handler:    _BlockchainAPI_GetLaneHasRowsAtOrBelow_Handler,
 		},
 		{
 			MethodName: "InsertLaneFloors",

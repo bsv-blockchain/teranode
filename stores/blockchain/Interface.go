@@ -496,6 +496,10 @@ type Store interface {
 	// position above, from every stored block at maxHeight or below.
 	LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64, maxHeight uint32) ([]lane.BlockMapRow, error)
 
+	// LaneHasRowsAtOrBelow reports whether a lane has any map row of a stored block at maxHeight or
+	// below, reading at most one row.
+	LaneHasRowsAtOrBelow(ctx context.Context, laneNum uint8, maxHeight uint32) (bool, error)
+
 	// InsertLaneFloors records the floors computed at one anchor block, insert-only by lane and
 	// anchor: a floor that says what is stored writes nothing, and one that differs fails.
 	InsertLaneFloors(ctx context.Context, anchorBlockID uint32, floors []lane.Floor) error

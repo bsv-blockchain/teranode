@@ -374,6 +374,23 @@ func (s *SQL) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above u
 	return queryLaneMapRows(ctx, s.db, `SELECT m.block_id, m.lane, m.first, m.last, m.first_hole, m.tag, m.hole_data FROM lane_map m JOIN blocks b ON b.id = m.block_id WHERE m.lane = $1 AND m.last > $2 AND b.height <= $3 ORDER BY m.block_id, m.first`, int(laneNum), positionArg(above), int64(maxHeight))
 }
 
+// LaneHasRowsAtOrBelow reports whether a lane has any map row of a stored block at maxHeight or
+// below. It reads at most one row, so a lane's history costs nothing to ask about.
+func (s *SQL) LaneHasRowsAtOrBelow(ctx context.Context, laneNum uint8, maxHeight uint32) (bool, error) {
+	var one int
+
+	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM lane_map m JOIN blocks b ON b.id = m.block_id WHERE m.lane = $1 AND b.height <= $2 LIMIT 1`, int(laneNum), int64(maxHeight)).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+
+	if err != nil {
+		return false, errors.NewStorageError("read whether lane %d has rows at height %d or below", laneNum, maxHeight, err)
+	}
+
+	return true, nil
+}
+
 // InsertLaneFloors records the floors computed at one anchor block, one per lane that has one.
 // Floors are insert-only, each by lane and anchor: a floor already stored that says the same thing,
 // by lane.SameFloor, is written again as nothing; one that differs fails the call, which then writes
