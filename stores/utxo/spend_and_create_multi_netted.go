@@ -599,6 +599,8 @@ func alignedSpends(tx *bt.Tx, txid chainhash.Hash, inputs []bool, got []*Spend, 
 	spends := make([]*Spend, len(tx.Inputs))
 	k := 0
 
+	var parentPosition map[chainhash.Hash]uint64
+
 	for vin, in := range tx.Inputs {
 		if inputs[vin] {
 			if k < len(got) {
@@ -622,11 +624,17 @@ func alignedSpends(tx *bt.Tx, txid chainhash.Hash, inputs []bool, got []*Spend, 
 			sp.UTXOHash = hash
 		}
 
-		for _, p := range parents {
-			if txids[p] == *parentID {
-				sp.ParentLanePosition = lanes.position(p)
-				break
+		if parentPosition == nil {
+			parentPosition = make(map[chainhash.Hash]uint64, len(parents))
+			for _, p := range parents {
+				if _, ok := parentPosition[txids[p]]; !ok {
+					parentPosition[txids[p]] = lanes.position(p)
+				}
 			}
+		}
+
+		if position, ok := parentPosition[*parentID]; ok {
+			sp.ParentLanePosition = position
 		}
 
 		spends[vin] = sp

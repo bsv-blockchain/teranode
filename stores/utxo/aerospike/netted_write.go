@@ -3,6 +3,7 @@ package aerospike
 import (
 	"context"
 	"encoding/binary"
+	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
@@ -109,9 +110,10 @@ func unfinishedFilter() *aerospike.Expression {
 
 // WriteClaims implements utxo.UnfinishedListWriter. One write per parent sets each claimed output
 // spent as the Lua spend writes it (the utxos entry with the spending data appended, spentUtxos, the
-// spend height and the spender's lane position), on condition that the record is still unfinished. A
-// spend refuses an unfinished record, so its outputs are all unspent until this write, and nothing but
-// the call that created it writes claims into it.
+// spend height and the spender's lane position), on condition that the record is still unfinished and
+// every claimed output still holds its bare unspent entry. A frozen output, or a claim a retry of this
+// write already landed, fails that condition, so nothing is written twice or over a freeze; the parent
+// answers ErrTxExists, and its children spend those outputs as ordinary spends.
 func (s *Store) WriteClaims(ctx context.Context, parents []*bt.Tx, claims [][]utxo.PrefilledSpend, blockHeight uint32) []error {
 	errs := make([]error, len(parents))
 	if len(claims) != len(parents) {
@@ -129,7 +131,7 @@ func (s *Store) WriteClaims(ctx context.Context, parents []*bt.Tx, claims [][]ut
 		policy.FilterExpression = unfinishedFilter()
 
 		for k := start; k < end; k++ {
-			ops, key, err := s.claimOps(parents[k], claims[k], blockHeight)
+			ops, key, unspent, err := s.claimOps(parents[k], claims[k], blockHeight)
 			if err != nil {
 				errs[k] = err
 				records = append(records, aerospike.NewBatchRead(nil, placeholderKey, nil))
@@ -137,10 +139,13 @@ func (s *Store) WriteClaims(ctx context.Context, parents []*bt.Tx, claims [][]ut
 				continue
 			}
 
-			records = append(records, aerospike.NewBatchWrite(policy, key, ops...))
+			recordPolicy := *policy
+			recordPolicy.FilterExpression = aerospike.ExpAnd(append([]*aerospike.Expression{unfinishedFilter()}, unspent...)...)
+
+			records = append(records, aerospike.NewBatchWrite(&recordPolicy, key, ops...))
 		}
 
-		batchErr := s.batchOperate(util.GetAerospikeBatchPolicy(s.settings), records)
+		batchErr := s.batchOperate(boundedBatchPolicy(ctx, util.GetAerospikeBatchPolicy(s.settings)), records)
 
 		for n, record := range records {
 			k := start + n
@@ -151,7 +156,7 @@ func (s *Store) WriteClaims(ctx context.Context, parents []*bt.Tx, claims [][]ut
 			switch recErr := record.BatchRec().Err; {
 			case recErr == nil && batchErr == nil:
 			case recErr != nil && recErr.Matches(types.FILTERED_OUT):
-				errs[k] = errors.NewTxExistsError("[WriteClaims] %s was finished by another writer", parents[k].TxIDChainHash())
+				errs[k] = errors.NewTxExistsError("[WriteClaims] %s is finished, or a claimed output is no longer unspent", parents[k].TxIDChainHash())
 			case recErr != nil:
 				errs[k] = errors.NewStorageError("[WriteClaims] writing the claims on %s failed", parents[k].TxIDChainHash(), recErr)
 			default:
@@ -163,20 +168,22 @@ func (s *Store) WriteClaims(ctx context.Context, parents []*bt.Tx, claims [][]ut
 	return errs
 }
 
-// claimOps is the write of one parent's claims.
-func (s *Store) claimOps(parent *bt.Tx, claims []utxo.PrefilledSpend, blockHeight uint32) ([]*aerospike.Operation, *aerospike.Key, error) {
+// claimOps is the write of one parent's claims, and for each claimed output the condition that its
+// utxos entry is still the bare unspent hash.
+func (s *Store) claimOps(parent *bt.Tx, claims []utxo.PrefilledSpend, blockHeight uint32) ([]*aerospike.Operation, *aerospike.Key, []*aerospike.Expression, error) {
 	txid := parent.TxIDChainHash()
 
 	if !s.UnfinishedRecordFits(parent) {
-		return nil, nil, errors.NewProcessingError("[WriteClaims] %s needs more than one record", txid)
+		return nil, nil, nil, errors.NewProcessingError("[WriteClaims] %s needs more than one record", txid)
 	}
 
 	key, err := aerospike.NewKey(s.namespace, s.setName, txid[:])
 	if err != nil {
-		return nil, nil, errors.NewProcessingError("[WriteClaims] key for %s", txid, err)
+		return nil, nil, nil, errors.NewProcessingError("[WriteClaims] key for %s", txid, err)
 	}
 
 	ops := make([]*aerospike.Operation, 0, len(claims)+3)
+	unspent := make([]*aerospike.Expression, 0, len(claims))
 	maxSpent, maxLane := -1, -1
 	seen := make(map[uint32]bool, len(claims))
 
@@ -184,15 +191,20 @@ func (s *Store) claimOps(parent *bt.Tx, claims []utxo.PrefilledSpend, blockHeigh
 		offset := int(c.Vout)
 
 		if offset >= len(parent.Outputs) || seen[c.Vout] || c.SpendingData == nil {
-			return nil, nil, errors.NewProcessingError("[WriteClaims] %s output %d cannot be claimed", txid, c.Vout)
+			return nil, nil, nil, errors.NewProcessingError("[WriteClaims] %s output %d cannot be claimed", txid, c.Vout)
 		}
 
 		seen[c.Vout] = true
 
 		hash, err := util.UTXOHashFromOutput(txid, parent.Outputs[offset], c.Vout)
 		if err != nil {
-			return nil, nil, errors.NewProcessingError("[WriteClaims] %s output %d", txid, c.Vout, err)
+			return nil, nil, nil, errors.NewProcessingError("[WriteClaims] %s output %d", txid, c.Vout, err)
 		}
+
+		unspent = append(unspent, aerospike.ExpEq(
+			aerospike.ExpListGetByIndex(aerospike.ListReturnTypeValue, aerospike.ExpTypeBLOB, aerospike.ExpIntVal(int64(offset)), aerospike.ExpListBin(fields.Utxos.String())),
+			aerospike.ExpBlobVal(hash[:]),
+		))
 
 		entry := make([]byte, 0, 32+36)
 		entry = append(entry, hash[:]...)
@@ -229,7 +241,34 @@ func (s *Store) claimOps(parent *bt.Tx, claims []utxo.PrefilledSpend, blockHeigh
 		ops = append(ops, aerospike.PutOp(aerospike.NewBin(fields.SpendingLanePositions.String(), slots)))
 	}
 
-	return ops, key, nil
+	return ops, key, unspent, nil
+}
+
+// boundedBatchPolicy is policy with its total timeout cut to what is left of ctx's deadline, so a
+// batch does not outlive the call that waits for it.
+func boundedBatchPolicy(ctx context.Context, policy *aerospike.BatchPolicy) *aerospike.BatchPolicy {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return policy
+	}
+
+	left := time.Until(deadline)
+	if left <= 0 {
+		left = time.Millisecond
+	}
+
+	if policy.TotalTimeout == 0 || policy.TotalTimeout > left {
+		bounded := *policy
+		bounded.TotalTimeout = left
+
+		if bounded.SocketTimeout == 0 || bounded.SocketTimeout > left {
+			bounded.SocketTimeout = left
+		}
+
+		return &bounded
+	}
+
+	return policy
 }
 
 // SpendInputs implements utxo.UnfinishedListWriter.
@@ -277,7 +316,7 @@ func (s *Store) FinishUnfinished(ctx context.Context, txids []chainhash.Hash) []
 			records = append(records, aerospike.NewBatchWrite(policy, key, aerospike.PutOp(aerospike.NewBin(fields.Creating.String(), nil))))
 		}
 
-		batchErr := s.batchOperate(util.GetAerospikeBatchPolicy(s.settings), records)
+		batchErr := s.batchOperate(boundedBatchPolicy(ctx, util.GetAerospikeBatchPolicy(s.settings)), records)
 
 		for n, record := range records {
 			k := start + n
@@ -331,7 +370,7 @@ func (s *Store) UnwindUnfinished(ctx context.Context, txs []*bt.Tx, txids []chai
 			records = append(records, aerospike.NewBatchRead(policy, key, []string{fields.Creating.String()}))
 		}
 
-		batchErr := s.batchOperate(util.GetAerospikeBatchPolicy(s.settings), records)
+		batchErr := s.batchOperate(boundedBatchPolicy(ctx, util.GetAerospikeBatchPolicy(s.settings)), records)
 
 		for n, record := range records {
 			k := start + n

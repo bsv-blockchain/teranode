@@ -56,6 +56,7 @@ type nettedRecorder struct {
 	finishOnly func(chainhash.Hash) bool
 	failSpend  *chainhash.Hash
 	failErr    error
+	failCreate *chainhash.Hash
 	onCall     func(kind string)
 
 	mu         sync.Mutex
@@ -134,6 +135,10 @@ func (r *nettedRecorder) CreateUnfinished(ctx context.Context, tx *bt.Tx, h uint
 	}
 
 	defer r.record(callCreate, time.Now())
+
+	if r.failCreate != nil && *tx.TxIDChainHash() == *r.failCreate {
+		return nil, errors.NewStorageError("injected create failure")
+	}
 
 	return r.Store.CreateUnfinished(ctx, tx, h, opts...)
 }
@@ -422,7 +427,7 @@ func TestNettedListWrite(t *testing.T) {
 	})
 
 	t.Run("a found record keeps a claim whose spender is created after it is read", func(t *testing.T) {
-		_, store := newNettedStore(t)
+		client, store := newNettedStore(t)
 		ctx := context.Background()
 
 		const height = 1500
@@ -440,6 +445,13 @@ func TestNettedListWrite(t *testing.T) {
 			{Vout: 1, SpendingData: spend.NewSpendingData(later.TxIDChainHash(), 0), SpenderLanePosition: lane.None},
 		}}, height)
 		require.NoError(t, errs[0])
+
+		// A retry of a claim that landed writes nothing: the output no longer holds its bare entry.
+		errs = store.WriteClaims(ctx, []*bt.Tx{parent}, [][]utxostore.PrefilledSpend{{
+			{Vout: 1, SpendingData: spend.NewSpendingData(later.TxIDChainHash(), 0), SpenderLanePosition: lane.None},
+		}}, height)
+		require.True(t, errors.Is(errs[0], errors.ErrTxExists), "got %v", errs[0])
+		require.Equal(t, 1, readRaw(t, client, store, parent.TxIDChainHash()).SpentUtxos)
 
 		// The repeat of the parent finishes it while its claimant has no record yet.
 		_, _, err = store.SpendAndCreate(ctx, parent, height, utxostore.WithIgnoreLocked(true))
@@ -514,11 +526,18 @@ func TestNettedListWrite(t *testing.T) {
 		rec := newNettedRecorder(store)
 		rec.failSpend = w.Txs[3].TxIDChainHash()
 		rec.failErr = errors.NewStorageError("injected timeout")
+		rec.failCreate = w.Txs[7].TxIDChainHash() // third level, second chain
 
 		results, err := utxostore.DefaultSpendAndCreateMulti(ctx, rec, utxostore.UniformSpendAndCreateMultiWidths(64), w.Txs, height, utxostore.WithIgnoreLocked(true))
 		require.NoError(t, err)
 
 		require.Equal(t, utxostore.MultiTxFailed, results[3].Status)
+
+		// A chained create that failed writes no claim, and neither does its child on it.
+		require.Equal(t, utxostore.MultiTxFailed, results[7].Status)
+		require.Equal(t, utxostore.MultiTxParentFailed, results[10].Status)
+		require.False(t, readRaw(t, client, store, w.Txs[7].TxIDChainHash()).Exists)
+		requireUnspent(t, store, w.Txs[4], 0)
 		require.Equal(t, 0, rec.count(callUnwind), "nothing was refused, so nothing is unwound")
 
 		for _, i := range []int{3, 6, 9} {
