@@ -49,6 +49,7 @@ type promotionAuthorityClient struct {
 	bestBounded    bool
 	bestLeft       time.Duration
 	staleCachedTip bool
+	nilTipMeta     bool
 }
 
 func (c *promotionAuthorityClient) GetBestBlockHeader(ctx context.Context) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
@@ -70,6 +71,9 @@ func (c *promotionAuthorityClient) GetBestBlockHeaderUncached(ctx context.Contex
 	c.bestLeft = time.Until(deadline)
 	if c.bestErr != nil {
 		return nil, nil, c.bestErr
+	}
+	if c.nilTipMeta {
+		return &model.BlockHeader{}, nil, nil
 	}
 	return c.ClientI.GetBestBlockHeaderUncached(ctx)
 }
@@ -258,25 +262,36 @@ func TestRestoreFSMState_FailedCatchupBehindTarget(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
 		catchupErr     error
-		headers        int // the last header's height, with genesis as the ancestor
+		headers        int    // with genesis as the ancestor and no trimmed prefix, the last header's height
+		firstHeight    uint32 // the first header's height after a trimmed prefix; 0 for none
+		noAncestor     bool
 		bestErr        error
+		nilTipMeta     bool
 		staleCachedTip bool
+		skipsTipRead   bool
 		want           blockchain.FSMStateType
-		runCalls       int
 	}{
-		{"failed eleven blocks behind stays catching", failed, 11, nil, false, blockchain.FSMStateCATCHINGBLOCKS, 0},
-		{"failed ten blocks behind runs", failed, 10, nil, false, blockchain.FSMStateRUNNING, 1},
-		{"failed after commit moves cached eleven-block gap to ten runs", failed, 11, nil, true, blockchain.FSMStateRUNNING, 1},
-		{"failed one block from the tip runs", failed, 1, nil, false, blockchain.FSMStateRUNNING, 1},
-		{"succeeded far behind runs", nil, 100, nil, false, blockchain.FSMStateRUNNING, 1},
-		{"failed with an unreadable tip runs", failed, 100, errors.NewServiceError("tip unavailable"), false, blockchain.FSMStateRUNNING, 1},
+		{name: "failed eleven blocks behind stays catching", catchupErr: failed, headers: 11, want: blockchain.FSMStateCATCHINGBLOCKS},
+		{name: "failed ten blocks behind runs", catchupErr: failed, headers: 10, want: blockchain.FSMStateRUNNING},
+		{name: "failed after commit moves cached eleven-block gap to ten runs", catchupErr: failed, headers: 11, staleCachedTip: true, want: blockchain.FSMStateRUNNING},
+		{name: "failed one block from the tip runs", catchupErr: failed, headers: 1, want: blockchain.FSMStateRUNNING},
+		{name: "failed eleven blocks behind after a trimmed prefix stays catching", catchupErr: failed, headers: 10, firstHeight: 2, want: blockchain.FSMStateCATCHINGBLOCKS},
+		{name: "succeeded far behind runs", headers: 100, want: blockchain.FSMStateRUNNING},
+		{name: "failed with an unreadable tip runs", catchupErr: failed, headers: 100, bestErr: errors.NewServiceError("tip unavailable"), want: blockchain.FSMStateRUNNING},
+		{name: "failed with no tip metadata runs", catchupErr: failed, headers: 100, nilTipMeta: true, want: blockchain.FSMStateRUNNING},
+		{name: "failed with no headers runs without reading the tip", catchupErr: failed, skipsTipRead: true, want: blockchain.FSMStateRUNNING},
+		{name: "failed with no ancestor runs without reading the tip", catchupErr: failed, headers: 100, noAncestor: true, skipsTipRead: true, want: blockchain.FSMStateRUNNING},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server, client, store, catchupCtx := newPromotionAuthority(t)
 			catchupCtx.catchupError = tc.catchupErr
-			catchupCtx.commonAncestorMeta = &model.BlockHeaderMeta{Height: 0}
+			catchupCtx.firstBlockHeight = tc.firstHeight
+			if !tc.noAncestor {
+				catchupCtx.commonAncestorMeta = &model.BlockHeaderMeta{Height: 0}
+			}
 			catchupCtx.blockHeaders = make([]*model.BlockHeader, tc.headers)
 			client.bestErr = tc.bestErr
+			client.nilTipMeta = tc.nilTipMeta
 			client.staleCachedTip = tc.staleCachedTip
 			if tc.staleCachedTip {
 				block := testhelpers.CreateTestBlocksWithPrev(t, 1, server.settings.ChainCfgParams.GenesisHash)[0]
@@ -290,8 +305,12 @@ func TestRestoreFSMState_FailedCatchupBehindTarget(t *testing.T) {
 			server.restoreFSMState(context.Background(), catchupCtx)
 
 			requirePromotionState(t, client, store, tc.want)
-			require.Equal(t, tc.runCalls, client.runCalls)
-			require.Equal(t, tc.catchupErr != nil, client.bestBounded, "the tip read holds the catchup slot, so it must have a deadline")
+			runCalls := 0
+			if tc.want == blockchain.FSMStateRUNNING {
+				runCalls = 1
+			}
+			require.Equal(t, runCalls, client.runCalls)
+			require.Equal(t, tc.catchupErr != nil && !tc.skipsTipRead, client.bestBounded, "the tip read holds the catchup slot, so it must have a deadline")
 			if client.bestBounded {
 				require.LessOrEqual(t, client.bestLeft, 10*time.Second, "a hung read must free the catchup slot within ten seconds")
 			}
