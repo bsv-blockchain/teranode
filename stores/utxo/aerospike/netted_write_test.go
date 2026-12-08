@@ -564,6 +564,32 @@ func TestNettedListWrite(t *testing.T) {
 func TestNettedListWriteRaces(t *testing.T) {
 	t.Parallel()
 
+	t.Run("a conflicting parent refuses a later child claim", func(t *testing.T) {
+		client, store := newNettedStore(t)
+		ctx := context.Background()
+		const height = 1750
+
+		w := deepWorkload(t, 0x35, 3, 1)
+		w.StoreRoots(t, store, height-1)
+		root, parent, child := w.Txs[0], w.Txs[1], w.Txs[2]
+
+		_, _, err := store.SpendAndCreate(ctx, root, height)
+		require.NoError(t, err)
+		_, err = store.CreateUnfinished(ctx, parent, height)
+		require.NoError(t, err)
+		_, err = store.CreateUnfinished(ctx, child, height)
+		require.NoError(t, err)
+
+		_, _, err = store.SetConflicting(ctx, []chainhash.Hash{*parent.TxIDChainHash()}, true)
+		require.NoError(t, err)
+
+		errs := store.WriteClaims(ctx, []*bt.Tx{parent}, [][]utxostore.PrefilledSpend{{
+			{Vout: 0, SpendingData: spend.NewSpendingData(child.TxIDChainHash(), 0), SpenderLanePosition: lane.None},
+		}}, height)
+		require.True(t, errors.Is(errs[0], errors.ErrTxExists), "got %v", errs[0])
+		require.Zero(t, readRaw(t, client, store, parent.TxIDChainHash()).SpentUtxos)
+	})
+
 	t.Run("a parent another writer finished first refuses the claims, and the children spend it instead", func(t *testing.T) {
 		client, store := newNettedStore(t)
 		ctx := context.Background()
