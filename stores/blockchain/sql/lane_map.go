@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/binary"
 	"sync"
 	"time"
 
@@ -26,7 +27,8 @@ import (
 //
 // lane_floor holds the per-lane floors: below floor every position was mined in the anchor block or
 // an ancestor, except the listed positions, a portable 64-bit Roaring bitmap (NULL when none).
-// InsertLaneFloors writes them, insert-only. LaneFloorAnchors lists them without their lists, and
+// InsertLaneFloors writes them, insert-only; a late row insert deletes the floors above its block
+// (markLateRows), the one delete they get. LaneFloorAnchors lists them without their lists, and
 // LaneFloor reads one with its list.
 // lane_gap holds the stretches a restore procedure jumps over, insert-only too. Its writer comes
 // later; this build installs it so the schema exists before any historical numbering.
@@ -107,6 +109,13 @@ const (
 	laneSegmentLockClass int32 = 726_574
 	laneFloorLockClass   int32 = 726_575
 )
+
+// laneFloorsKey is laneFloorLockClass's one key. A floor insert and a late row insert each hold it,
+// so a floor insert never interleaves with a late row insert (markLateRows).
+const laneFloorsKey uint32 = 0
+
+// laneLateRowsKey is the state key of the late-rows count (LaneLateRows), eight bytes big-endian.
+const laneLateRowsKey = "LaneLateRows"
 
 // laneWriteMu does the same on SQLite, where one process owns the file.
 var laneWriteMu sync.Mutex
@@ -312,7 +321,108 @@ func (s *SQL) insertLaneMapRowsTx(ctx context.Context, tx *sql.Tx, blockID uint3
 		}
 	}
 
+	return s.markLateRows(ctx, tx, blockID, rows)
+}
+
+// markLateRows handles a row insert for a block at least lane.DefaultSettleDepth (100) below the
+// highest stored block, in the insert's transaction. Take a floor anchored at block 1,000 that lists
+// block 900's coinbase position, and a mined step run again on block 900 that inserts its row now. A
+// later floor reads only rows ending above the floor before it, so the position would stay listed
+// for good. So the insert deletes every floor of its rows' lanes anchored at or above the block's
+// height, and the next calculation starts from an older floor, or from position 1, and folds the
+// row. It also adds one to the late-rows count, so a floor computed before it, which may have read
+// the deleted floor or folded the block with no rows, is refused (InsertLaneFloors). Every anchor is
+// at least 100 below a stored block, so no other insert can be late for a floor. In normal running a
+// block's rows go in near the tip, and this is one query that finds the block shallow.
+func (s *SQL) markLateRows(ctx context.Context, tx *sql.Tx, blockID uint32, rows []lane.MapRow) error {
+	var height, highest int64
+
+	err := tx.QueryRowContext(ctx, `SELECT height, (SELECT MAX(height) FROM blocks) FROM blocks WHERE id = $1`, int64(blockID)).Scan(&height, &highest)
+	if errors.Is(err, sql.ErrNoRows) {
+		// No stored block, so no floor's walk can have read it.
+		return nil
+	}
+
+	if err != nil {
+		return errors.NewStorageError("read the height of block %d", blockID, err)
+	}
+
+	if highest-height < int64(lane.DefaultSettleDepth) {
+		return nil
+	}
+
+	if err = s.lockLaneWrite(ctx, tx, laneFloorLockClass, laneFloorsKey); err != nil {
+		return err
+	}
+
+	var lanes [lane.MaxLane + 1]bool
+
+	for _, r := range rows {
+		if lanes[r.Lane] {
+			continue
+		}
+
+		lanes[r.Lane] = true
+
+		if _, err = tx.ExecContext(ctx,
+			`DELETE FROM lane_floor WHERE lane = $1 AND anchor_block_id IN (SELECT id FROM blocks WHERE height >= $2)`,
+			int(r.Lane), height,
+		); err != nil {
+			return errors.NewStorageError("delete lane %d floors at or above block %d", r.Lane, blockID, err)
+		}
+	}
+
+	count, err := laneLateRows(ctx, tx)
+	if err != nil {
+		return err
+	}
+
+	var data [8]byte
+	binary.BigEndian.PutUint64(data[:], count+1)
+
+	if _, err = tx.ExecContext(ctx,
+		`INSERT INTO state (key, data) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET data = EXCLUDED.data, updated_at = CURRENT_TIMESTAMP`,
+		laneLateRowsKey, data[:],
+	); err != nil {
+		return errors.NewStorageError("count block %d's late lane map rows", blockID, err)
+	}
+
 	return nil
+}
+
+// laneLateRows reads the late-rows count, 0 before the first late insert.
+func laneLateRows(ctx context.Context, q queryer) (uint64, error) {
+	res, err := q.QueryContext(ctx, `SELECT data FROM state WHERE key = $1`, laneLateRowsKey)
+	if err != nil {
+		return 0, errors.NewStorageError("query the late lane map rows count", err)
+	}
+
+	defer func() { _ = res.Close() }()
+
+	if !res.Next() {
+		if err = res.Err(); err != nil {
+			return 0, errors.NewStorageError("read the late lane map rows count", err)
+		}
+
+		return 0, nil
+	}
+
+	var data []byte
+	if err = res.Scan(&data); err != nil {
+		return 0, errors.NewStorageError("scan the late lane map rows count", err)
+	}
+
+	if len(data) != 8 {
+		return 0, errors.NewProcessingError("the stored late lane map rows count is %d bytes, not 8", len(data))
+	}
+
+	return binary.BigEndian.Uint64(data), nil
+}
+
+// LaneLateRows returns how many row inserts so far were late (markLateRows). A floor writer reads it
+// before it computes and passes it to InsertLaneFloors.
+func (s *SQL) LaneLateRows(ctx context.Context) (uint64, error) {
+	return laneLateRows(ctx, s.db)
 }
 
 // sameRows compares a retry with the rows already stored for a block.
@@ -380,8 +490,10 @@ func (s *SQL) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above u
 // nothing. A lane with no floor stored at the anchor gets the one given, so a retry that adds a lane
 // adds only that lane. The floors are checked with lane.CheckFloors first, and no floor makes no
 // write. Each lane's floor stands alone: a reader picks a floor per lane, so the floors of one
-// anchor need not arrive in one call.
-func (s *SQL) InsertLaneFloors(ctx context.Context, anchorBlockID uint32, floors []lane.Floor) error {
+// anchor need not arrive in one call. lateRows is LaneLateRows as read before the floors were
+// computed: if a row insert was late since (markLateRows), the floors may miss its rows, so the call
+// is refused and writes nothing, and the writer computes them again.
+func (s *SQL) InsertLaneFloors(ctx context.Context, anchorBlockID uint32, lateRows uint64, floors []lane.Floor) error {
 	if err := lane.CheckFloors(floors); err != nil {
 		return errors.NewProcessingError("floors at anchor block %d", anchorBlockID, err)
 	}
@@ -404,9 +516,19 @@ func (s *SQL) InsertLaneFloors(ctx context.Context, anchorBlockID uint32, floors
 
 	defer func() { _ = tx.Rollback() }()
 
-	// Two writers at one anchor take turns, so neither sees no floor while the other inserts one.
-	if err = s.lockLaneWrite(ctx, tx, laneFloorLockClass, anchorBlockID); err != nil {
+	// Two writers take turns, so neither sees no floor while the other inserts one, and a late row
+	// insert (markLateRows) comes wholly before or after.
+	if err = s.lockLaneWrite(ctx, tx, laneFloorLockClass, laneFloorsKey); err != nil {
 		return err
+	}
+
+	now, err := laneLateRows(ctx, tx)
+	if err != nil {
+		return err
+	}
+
+	if now != lateRows {
+		return errors.NewStateError("lane floors at anchor block %d were computed before late lane map rows went in (late-rows count %d, now %d)", anchorBlockID, lateRows, now)
 	}
 
 	for _, f := range floors {

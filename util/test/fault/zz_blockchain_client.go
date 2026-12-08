@@ -740,14 +740,14 @@ func (w *BlockchainClient) IncrementBlobDeletionRetry(p0 context.Context, p1 int
 	return r0, r1, r2
 }
 
-func (w *BlockchainClient) InsertLaneFloors(p0 context.Context, p1 *chainhash.Hash, p2 []lane.Floor) (r0 error) {
-	c := w.plan.enter(p0, StoreBlockchain, "InsertLaneFloors", true, p1, p2)
+func (w *BlockchainClient) InsertLaneFloors(p0 context.Context, p1 *chainhash.Hash, p2 uint64, p3 []lane.Floor) (r0 error) {
+	c := w.plan.enter(p0, StoreBlockchain, "InsertLaneFloors", true, p1, p2, p3)
 	if err := c.before(); err != nil {
 		r0 = c.after(err)
 		return r0
 	}
 
-	r0 = w.inner.InsertLaneFloors(p0, p1, p2)
+	r0 = w.inner.InsertLaneFloors(p0, p1, p2, p3)
 	r0 = c.after(r0)
 
 	return r0
@@ -852,6 +852,19 @@ func (w *BlockchainClient) LaneFloorAnchors(p0 context.Context, p1 uint32) (r0 [
 	}
 
 	r0, r1 = w.inner.LaneFloorAnchors(p0, p1)
+	r1 = c.after(r1)
+
+	return r0, r1
+}
+
+func (w *BlockchainClient) LaneLateRows(p0 context.Context) (r0 uint64, r1 error) {
+	c := w.plan.enter(p0, StoreBlockchain, "LaneLateRows", true)
+	if err := c.before(); err != nil {
+		r1 = c.after(err)
+		return r0, r1
+	}
+
+	r0, r1 = w.inner.LaneLateRows(p0)
 	r1 = c.after(r1)
 
 	return r0, r1

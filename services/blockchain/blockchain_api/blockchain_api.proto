@@ -145,6 +145,9 @@ service BlockchainAPI {
   // InsertLaneFloors records the lane floors computed at an anchor block already stored, insert-only by lane and anchor.
   rpc InsertLaneFloors(InsertLaneFloorsRequest) returns (google.protobuf.Empty) {}
 
+  // GetLaneLateRows returns how many lane map row inserts so far were for a block at least 100 below the highest stored block. A floor writer reads it before it computes floors and sends it with InsertLaneFloors, which refuses the floors if it has changed since.
+  rpc GetLaneLateRows(google.protobuf.Empty) returns (GetLaneLateRowsResponse) {}
+
   // GetLaneFloorAnchors returns, as parts on a stream, the lane and anchor block of every lane floor whose anchor block is stored at a height or above, without the floors, by lane and newest anchor first.
   rpc GetLaneFloorAnchors(GetLaneFloorAnchorsRequest) returns (stream GetLaneFloorAnchorsResponse) {}
 
@@ -366,6 +369,12 @@ message LaneFloor {
 message InsertLaneFloorsRequest {
   bytes anchor_hash = 1;          // The anchor block's hash
   repeated LaneFloor floors = 2;  // At most one per lane; their anchor fields are ignored
+  uint64 late_rows = 3;           // GetLaneLateRows as read before the floors were computed; a different count now refuses them
+}
+
+// GetLaneLateRowsResponse is the count of late lane map row inserts so far.
+message GetLaneLateRowsResponse {
+  uint64 late_rows = 1;
 }
 
 // LaneFloorAnchor names a stored lane floor by its lane and anchor block, without the floor.

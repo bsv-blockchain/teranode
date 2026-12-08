@@ -130,7 +130,13 @@ type ClientI interface {
 	// InsertLaneFloors stores the lane floors computed at an anchor block already stored. It refuses
 	// an anchor it does not find stored, or finds stored as invalid. The insert is insert-only by
 	// lane and anchor: a floor that says what is stored writes nothing, and one that differs fails.
-	InsertLaneFloors(ctx context.Context, anchorHash *chainhash.Hash, floors []lane.Floor) error
+	// lateRows is LaneLateRows as read before the floors were computed; a different count now
+	// refuses them, since a late row insert may have changed what they fold.
+	InsertLaneFloors(ctx context.Context, anchorHash *chainhash.Hash, lateRows uint64, floors []lane.Floor) error
+
+	// LaneLateRows returns how many lane map row inserts so far were for a block at least 100 below
+	// the highest stored block. A floor writer reads it before it computes floors.
+	LaneLateRows(ctx context.Context) (uint64, error)
 
 	// LaneFloorAnchors returns the lane and anchor of every lane floor whose anchor block is stored
 	// at minAnchorHeight or above, without the floors, by lane and newest anchor first. A reader

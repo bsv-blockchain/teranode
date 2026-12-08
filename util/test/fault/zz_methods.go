@@ -110,6 +110,7 @@ var methodErrors = map[string]map[string]bool{
 	"LaneFloor":                            {StoreBlockchain: true, StoreBlockchainStore: true},
 	"LaneFloorAnchors":                     {StoreBlockchain: true, StoreBlockchainStore: true},
 	"LaneGrantAtOrAbove":                   {StoreBlockchainStore: true},
+	"LaneLateRows":                         {StoreBlockchain: true, StoreBlockchainStore: true},
 	"LaneMapRows":                          {StoreBlockchain: true, StoreBlockchainStore: true},
 	"LaneMapRowsEndingAbove":               {StoreBlockchain: true, StoreBlockchainStore: true},
 	"ListBlockRefsAboveHeight":             {StoreBlockchainStore: true},

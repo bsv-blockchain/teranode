@@ -28,10 +28,11 @@ import (
 // Every block the walk folds must have its mined step finished (mined_set): the mined step inserts
 // a block's rows before it sets the flag, so an unfinished block may still get rows, which a floor
 // that passed it would never fold. Such a block fails the call, and no floor is made at the anchor.
-// A later floor reads again only the rows ending above the floor before it, so rows a writer other
-// than the mined step adds to a block at or below a stored floor's anchor, ending at or below that
-// floor, are never folded. So the seeder and the historical conversion must write theirs before
-// any floor of those lanes is stored.
+// A later floor reads again only the rows ending above the floor before it, so rows added to a block
+// at or below a stored floor's anchor, ending at or below that floor, would never be folded. The
+// store prevents it: a row insert for a block at least 100 deep deletes its lanes' floors anchored at
+// or above the block and bumps the late-rows count, which refuses floors computed before it
+// (stores/blockchain/sql markLateRows), whichever writer inserts the rows.
 //
 // The loader reads no lease, hand-out or close data, and no restore gap: FloorSource has none.
 

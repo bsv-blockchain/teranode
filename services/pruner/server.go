@@ -89,6 +89,11 @@ type Server struct {
 	stamper     pruner.Stamper
 	stampNotify chan pruneSignal
 	stampRetry  time.Duration
+
+	// The lane floor writer's last period: the anchor height it last wrote floors at. Read and
+	// written only by the processing loop.
+	laneFloorsWritten bool
+	laneFloorsAnchor  uint32
 }
 
 // New creates a new Pruner server instance with the provided dependencies.

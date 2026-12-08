@@ -715,10 +715,17 @@ func (m *Mock) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above 
 }
 
 // InsertLaneFloors mocks the InsertLaneFloors method
-func (m *Mock) InsertLaneFloors(ctx context.Context, anchorHash *chainhash.Hash, floors []lane.Floor) error {
-	args := m.Called(ctx, anchorHash, floors)
+func (m *Mock) InsertLaneFloors(ctx context.Context, anchorHash *chainhash.Hash, lateRows uint64, floors []lane.Floor) error {
+	args := m.Called(ctx, anchorHash, lateRows, floors)
 
 	return args.Error(0)
+}
+
+// LaneLateRows mocks the LaneLateRows method
+func (m *Mock) LaneLateRows(ctx context.Context) (uint64, error) {
+	args := m.Called(ctx)
+
+	return args.Get(0).(uint64), args.Error(1)
 }
 
 // LaneFloorAnchors mocks the LaneFloorAnchors method

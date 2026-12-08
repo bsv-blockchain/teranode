@@ -69,6 +69,7 @@ const (
 	BlockchainAPI_GetLaneCapGrants_FullMethodName                    = "/blockchain_api.BlockchainAPI/GetLaneCapGrants"
 	BlockchainAPI_GetLaneMapRowsEndingAbove_FullMethodName           = "/blockchain_api.BlockchainAPI/GetLaneMapRowsEndingAbove"
 	BlockchainAPI_InsertLaneFloors_FullMethodName                    = "/blockchain_api.BlockchainAPI/InsertLaneFloors"
+	BlockchainAPI_GetLaneLateRows_FullMethodName                     = "/blockchain_api.BlockchainAPI/GetLaneLateRows"
 	BlockchainAPI_GetLaneFloorAnchors_FullMethodName                 = "/blockchain_api.BlockchainAPI/GetLaneFloorAnchors"
 	BlockchainAPI_GetLaneFloor_FullMethodName                        = "/blockchain_api.BlockchainAPI/GetLaneFloor"
 	BlockchainAPI_GetLaneConversionFinished_FullMethodName           = "/blockchain_api.BlockchainAPI/GetLaneConversionFinished"
@@ -209,6 +210,8 @@ type BlockchainAPIClient interface {
 	GetLaneMapRowsEndingAbove(ctx context.Context, in *GetLaneMapRowsEndingAboveRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[GetLaneMapRowsEndingAboveResponse], error)
 	// InsertLaneFloors records the lane floors computed at an anchor block already stored, insert-only by lane and anchor.
 	InsertLaneFloors(ctx context.Context, in *InsertLaneFloorsRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
+	// GetLaneLateRows returns how many lane map row inserts so far were for a block at least 100 below the highest stored block. A floor writer reads it before it computes floors and sends it with InsertLaneFloors, which refuses the floors if it has changed since.
+	GetLaneLateRows(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*GetLaneLateRowsResponse, error)
 	// GetLaneFloorAnchors returns, as parts on a stream, the lane and anchor block of every lane floor whose anchor block is stored at a height or above, without the floors, by lane and newest anchor first.
 	GetLaneFloorAnchors(ctx context.Context, in *GetLaneFloorAnchorsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[GetLaneFloorAnchorsResponse], error)
 	// GetLaneFloor returns one lane's floor at an anchor block, with its anchor; none when it is not stored.
@@ -716,6 +719,16 @@ func (c *blockchainAPIClient) InsertLaneFloors(ctx context.Context, in *InsertLa
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(emptypb.Empty)
 	err := c.cc.Invoke(ctx, BlockchainAPI_InsertLaneFloors_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *blockchainAPIClient) GetLaneLateRows(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*GetLaneLateRowsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetLaneLateRowsResponse)
+	err := c.cc.Invoke(ctx, BlockchainAPI_GetLaneLateRows_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -1274,6 +1287,8 @@ type BlockchainAPIServer interface {
 	GetLaneMapRowsEndingAbove(*GetLaneMapRowsEndingAboveRequest, grpc.ServerStreamingServer[GetLaneMapRowsEndingAboveResponse]) error
 	// InsertLaneFloors records the lane floors computed at an anchor block already stored, insert-only by lane and anchor.
 	InsertLaneFloors(context.Context, *InsertLaneFloorsRequest) (*emptypb.Empty, error)
+	// GetLaneLateRows returns how many lane map row inserts so far were for a block at least 100 below the highest stored block. A floor writer reads it before it computes floors and sends it with InsertLaneFloors, which refuses the floors if it has changed since.
+	GetLaneLateRows(context.Context, *emptypb.Empty) (*GetLaneLateRowsResponse, error)
 	// GetLaneFloorAnchors returns, as parts on a stream, the lane and anchor block of every lane floor whose anchor block is stored at a height or above, without the floors, by lane and newest anchor first.
 	GetLaneFloorAnchors(*GetLaneFloorAnchorsRequest, grpc.ServerStreamingServer[GetLaneFloorAnchorsResponse]) error
 	// GetLaneFloor returns one lane's floor at an anchor block, with its anchor; none when it is not stored.
@@ -1492,6 +1507,9 @@ func (UnimplementedBlockchainAPIServer) GetLaneMapRowsEndingAbove(*GetLaneMapRow
 }
 func (UnimplementedBlockchainAPIServer) InsertLaneFloors(context.Context, *InsertLaneFloorsRequest) (*emptypb.Empty, error) {
 	return nil, status.Error(codes.Unimplemented, "method InsertLaneFloors not implemented")
+}
+func (UnimplementedBlockchainAPIServer) GetLaneLateRows(context.Context, *emptypb.Empty) (*GetLaneLateRowsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetLaneLateRows not implemented")
 }
 func (UnimplementedBlockchainAPIServer) GetLaneFloorAnchors(*GetLaneFloorAnchorsRequest, grpc.ServerStreamingServer[GetLaneFloorAnchorsResponse]) error {
 	return status.Error(codes.Unimplemented, "method GetLaneFloorAnchors not implemented")
@@ -2319,6 +2337,24 @@ func _BlockchainAPI_InsertLaneFloors_Handler(srv interface{}, ctx context.Contex
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(BlockchainAPIServer).InsertLaneFloors(ctx, req.(*InsertLaneFloorsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _BlockchainAPI_GetLaneLateRows_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(emptypb.Empty)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BlockchainAPIServer).GetLaneLateRows(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BlockchainAPI_GetLaneLateRows_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BlockchainAPIServer).GetLaneLateRows(ctx, req.(*emptypb.Empty))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -3251,6 +3287,10 @@ var BlockchainAPI_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "InsertLaneFloors",
 			Handler:    _BlockchainAPI_InsertLaneFloors_Handler,
+		},
+		{
+			MethodName: "GetLaneLateRows",
+			Handler:    _BlockchainAPI_GetLaneLateRows_Handler,
 		},
 		{
 			MethodName: "GetLaneFloor",

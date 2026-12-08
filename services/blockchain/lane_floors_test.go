@@ -96,8 +96,8 @@ func TestLaneFloorsStoreAndReadAtAStoredAnchor(t *testing.T) {
 				c = lc
 			}
 
-			require.Error(t, c.InsertLaneFloors(ctx, blk.Hash(), floors), "an anchor not stored takes no floor")
-			require.Error(t, c.InsertLaneFloors(ctx, blk.Hash(), nil), "an anchor not stored is refused with no floor too")
+			require.Error(t, c.InsertLaneFloors(ctx, blk.Hash(), 0, floors), "an anchor not stored takes no floor")
+			require.Error(t, c.InsertLaneFloors(ctx, blk.Hash(), 0, nil), "an anchor not stored is refused with no floor too")
 
 			_, _, err := tc.server.store.StoreBlock(ctx, blk, "peer")
 			require.NoError(t, err)
@@ -105,9 +105,14 @@ func TestLaneFloorsStoreAndReadAtAStoredAnchor(t *testing.T) {
 			_, meta, err := tc.server.store.GetBlockHeader(ctx, blk.Hash())
 			require.NoError(t, err)
 
-			require.NoError(t, c.InsertLaneFloors(ctx, blk.Hash(), floors))
-			require.NoError(t, c.InsertLaneFloors(ctx, blk.Hash(), floors), "the same floors again write nothing")
-			require.Error(t, c.InsertLaneFloors(ctx, blk.Hash(), []lane.Floor{{Lane: 7, Position: 200_000_001}}), "a differing floor is refused")
+			lateRows, err := c.LaneLateRows(ctx)
+			require.NoError(t, err)
+			require.Zero(t, lateRows, "no row insert was late")
+			require.Error(t, c.InsertLaneFloors(ctx, blk.Hash(), 1, floors), "floors sent with another late-rows count are refused")
+
+			require.NoError(t, c.InsertLaneFloors(ctx, blk.Hash(), 0, floors))
+			require.NoError(t, c.InsertLaneFloors(ctx, blk.Hash(), 0, floors), "the same floors again write nothing")
+			require.Error(t, c.InsertLaneFloors(ctx, blk.Hash(), 0, []lane.Floor{{Lane: 7, Position: 200_000_001}}), "a differing floor is refused")
 
 			anchors, err := c.LaneFloorAnchors(ctx, 0)
 			require.NoError(t, err)
@@ -191,14 +196,14 @@ func TestLaneFloorsAndRowsEndingAboveTravelInPartsPastTheMessageLimit(t *testing
 
 	// The whole list is checked before the first part goes: a second floor of lane 1, or a bad
 	// floor, in the last part stores nothing.
-	require.Error(t, c.InsertLaneFloors(ctx, blk.Hash(), append(append([]lane.Floor{}, floors...), floors[0])))
-	require.Error(t, c.InsertLaneFloors(ctx, blk.Hash(), append(append([]lane.Floor{}, floors...), lane.Floor{Lane: 200})))
+	require.Error(t, c.InsertLaneFloors(ctx, blk.Hash(), 0, append(append([]lane.Floor{}, floors...), floors[0])))
+	require.Error(t, c.InsertLaneFloors(ctx, blk.Hash(), 0, append(append([]lane.Floor{}, floors...), lane.Floor{Lane: 200})))
 
 	stored, err := c.LaneFloorAnchors(ctx, 0)
 	require.NoError(t, err)
 	require.Empty(t, stored)
 
-	require.NoError(t, c.InsertLaneFloors(ctx, blk.Hash(), floors))
+	require.NoError(t, c.InsertLaneFloors(ctx, blk.Hash(), 0, floors))
 
 	anchors, err := c.LaneFloorAnchors(ctx, 0)
 	require.NoError(t, err)
@@ -302,7 +307,7 @@ func TestLaneFloorsReadRetriesTheStreamOnATransientError(t *testing.T) {
 			ctx := context.Background()
 			blk, id := storedLaneRowsBlock(t, s)
 			floors := []lane.Floor{{Lane: 7, Position: 100}}
-			require.NoError(t, s.server.store.InsertLaneFloors(ctx, id, floors))
+			require.NoError(t, s.server.store.InsertLaneFloors(ctx, id, 0, floors))
 
 			srv := &laneFloorsFlakyServer{Blockchain: s.server, failures: tc.failures}
 			client := laneRowsClient(t, s, srv, 1<<20)
