@@ -81,6 +81,45 @@ func (s *cancelledLeaderReads) GetIoReader(ctx context.Context, key []byte, file
 	return s.Store.GetIoReader(ctx, key, fileType, opts...)
 }
 
+// heldTimeoutReads holds its first read until release closes, then fails it with a wrapped
+// context.DeadlineExceeded, as an HTTP blob store's client timeout does with the caller live.
+type heldTimeoutReads struct {
+	blob.Store
+	reads   atomic.Int32
+	started chan struct{}
+	release chan struct{}
+}
+
+func (s *heldTimeoutReads) GetIoReader(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...options.FileOption) (io.ReadCloser, error) {
+	if s.reads.Add(1) == 1 {
+		close(s.started)
+		<-s.release
+
+		return nil, errors.NewServiceError("client timeout", context.DeadlineExceeded)
+	}
+
+	return s.Store.GetIoReader(ctx, key, fileType, opts...)
+}
+
+// waitForCacheWaiter waits until a goroutine is blocked in the outputs cache on another
+// caller's read.
+func waitForCacheWaiter(t *testing.T) {
+	t.Helper()
+
+	require.Eventually(t, func() bool {
+		buf := make([]byte, 1<<20)
+		buf = buf[:runtime.Stack(buf, true)]
+
+		for _, goroutine := range bytes.Split(buf, []byte("\n\n")) {
+			if bytes.Contains(goroutine, []byte("sync.(*WaitGroup).Wait")) && bytes.Contains(goroutine, []byte("ExpiringConcurrentCache")) {
+				return true
+			}
+		}
+
+		return false
+	}, 2*time.Second, time.Millisecond, "no caller joined the cache leader's read")
+}
+
 // cancelledReads fails its first cancelled reads with a wrapped context.DeadlineExceeded, as an
 // HTTP blob store's client timeout does.
 type cancelledReads struct {
@@ -671,6 +710,44 @@ func TestExternalParentOutputs_Caches(t *testing.T) {
 		require.Equal(t, int32(1), reader.reads.Load(), "a read this caller led is not retried")
 	})
 
+	t.Run("a caller waiting on a read that times out with its leader live gets the error without reading", func(t *testing.T) {
+		s := newExternalOutputsStore(t)
+		reader := &heldTimeoutReads{Store: s.externalStore, started: make(chan struct{}), release: make(chan struct{})}
+		s.externalStore = reader
+		s.externalOutputsCache = util.NewExpiringConcurrentCacheWithMaxWeight[outpointsCacheKey, *externalOutputs](10*time.Second, 1<<20, (*externalOutputs).heldBytes)
+		t.Cleanup(s.externalOutputsCache.Stop)
+
+		parent := fanOutParent(t, 2)
+		parentHash := *parent.TxIDChainHash()
+		require.NoError(t, s.externalStore.Set(ctx, parentHash[:], fileformat.FileTypeTx, parent.ExtendedBytes()))
+
+		leaderDone := make(chan error, 1)
+		go func() {
+			_, err := s.externalParentOutputs(ctx, parentHash, postGenesisHeight)
+			leaderDone <- err
+		}()
+		<-reader.started
+
+		waiterDone := make(chan error, 1)
+		go func() {
+			_, err := s.externalParentOutputs(ctx, parentHash, postGenesisHeight)
+			waiterDone <- err
+		}()
+		waitForCacheWaiter(t)
+		close(reader.release)
+
+		for name, done := range map[string]chan error{"leader": leaderDone, "waiter": waiterDone} {
+			select {
+			case err := <-done:
+				require.ErrorIs(t, err, context.DeadlineExceeded, name)
+			case <-time.After(2 * time.Second):
+				t.Fatalf("%s did not return", name)
+			}
+		}
+
+		require.Equal(t, int32(1), reader.reads.Load(), "a waiter does not read again after a blob store timeout")
+	})
+
 	t.Run("an active caller retries after the cache leader is cancelled", func(t *testing.T) {
 		s := newExternalOutputsStore(t)
 		reader := &cancelledLeaderReads{Store: s.externalStore, started: make(chan struct{})}
@@ -704,7 +781,7 @@ func TestExternalParentOutputs_Caches(t *testing.T) {
 			}
 			waiterDone <- err
 		}()
-		time.Sleep(100 * time.Millisecond)
+		waitForCacheWaiter(t)
 		cancel()
 
 		select {

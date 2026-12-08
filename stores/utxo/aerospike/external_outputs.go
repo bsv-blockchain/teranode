@@ -186,6 +186,10 @@ func (s *Store) externalParentOutputs(ctx context.Context, previousTxHash chainh
 	fetch := func() (*externalOutputs, bool, error) {
 		outputs, live, err := s.readExternalOutputs(ctx, previousTxHash, creationHeight)
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, false, &cancelledExternalRead{err: err}
+			}
+
 			return nil, false, err
 		}
 
@@ -193,19 +197,31 @@ func (s *Store) externalParentOutputs(ctx context.Context, previousTxHash chainh
 	}
 
 	for {
-		led := false
-		outputs, err := s.externalOutputsCache.GetOrSet(key, func() (*externalOutputs, bool, error) {
-			led = true
-			return fetch()
-		})
+		outputs, err := s.externalOutputsCache.GetOrSet(key, fetch)
 
-		if err == nil || led || ctx.Err() != nil || !(errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		var cancelled *cancelledExternalRead
+		if !errors.As(err, &cancelled) {
 			return outputs, err
+		}
+
+		if ctx.Err() != nil {
+			return nil, cancelled.err
 		}
 		// Another caller led the read and was cancelled, handing its error to this
 		// still-active caller. Its flight has ended, so read again.
 	}
 }
+
+// cancelledExternalRead is the error of an external parent read whose caller was cancelled. A
+// caller waiting on that read retries on it, and returns any other error, a blob store's own
+// timeout included.
+type cancelledExternalRead struct {
+	err error
+}
+
+// Error is the cancelled read's error. There is no Unwrap: externalParentOutputs returns err, never
+// this wrapper, and errors.As would convert a wrapped teranode error to its gRPC form.
+func (e *cancelledExternalRead) Error() string { return e.err.Error() }
 
 // readExternalOutputs reads the external blob of previousTxHash and keeps its outputs as
 // externalOutputs, with the live-output count. It reads the same blob as
