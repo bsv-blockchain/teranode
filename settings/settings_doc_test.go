@@ -910,8 +910,8 @@ var checkedRowsPerDoc = map[string]int{
 	"policy_settings.md":            26,
 	"alert_settings.md":             10,
 	"asset_settings.md":             38,
-	"blockassembly_settings.md":     47,
-	"blockchain_settings.md":        10, // was 11; PostgresPool's "(group)" row is exempt since #1920
+	"blockassembly_settings.md":     50,
+	"blockchain_settings.md":        10,
 	"blockpersister_settings.md":    9,
 	"blockvalidation_settings.md":   74,
 	"coinbase_settings.md":          21,
@@ -927,7 +927,7 @@ var checkedRowsPerDoc = map[string]int{
 	"validator_settings.md":         20,
 	"aerospike_settings.md":         13,
 	"blob_settings.md":              1,
-	"utxo_settings.md":              44,
+	"utxo_settings.md":              45,
 }
 
 // exampleKeyRe matches a `key = value` or `key=value` assignment inside the
