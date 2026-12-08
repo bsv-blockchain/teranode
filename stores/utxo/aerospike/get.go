@@ -821,8 +821,9 @@ func (s *Store) buildBatchRecords(items []*utxo.UnresolvedMetaData, policy *aero
 // defaultDecorateBins is the field set BatchDecorate reads when the caller
 // requests none — optimized for common use cases without scripts. Services that
 // need the full transaction (persister, API) explicitly request fields.Tx. Kept
-// package-level so the common path does not re-allocate it per item.
-var defaultDecorateBins = []fields.FieldName{fields.Fee, fields.SizeInBytes, fields.TxInpoints, fields.BlockIDs, fields.IsCoinbase}
+// package-level so the common path does not re-allocate it per item. It reads the inpoints, so a
+// meta cache can store what it returns, and so it reads the creating flag too.
+var defaultDecorateBins = []fields.FieldName{fields.Fee, fields.SizeInBytes, fields.TxInpoints, fields.BlockIDs, fields.IsCoinbase, fields.Creating}
 
 // BatchDecorate efficiently fetches metadata for multiple transactions.
 // It optimizes database access by:

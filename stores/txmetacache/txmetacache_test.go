@@ -347,9 +347,12 @@ type decoratingNullStore struct {
 	metaData *meta.Data
 	byHash   map[chainhash.Hash]*meta.Data // when set, each hash gets its own answer
 	err      error
+	read     []fields.FieldName // the fields of the last call
 }
 
-func (s *decoratingNullStore) BatchDecorate(_ context.Context, items []*utxo.UnresolvedMetaData, _ ...fields.FieldName) error {
+func (s *decoratingNullStore) BatchDecorate(_ context.Context, items []*utxo.UnresolvedMetaData, read ...fields.FieldName) error {
+	s.read = read
+
 	if s.err != nil {
 		return s.err
 	}
@@ -1010,6 +1013,19 @@ func TestBatchDecorate_CachesCompleteInpoints(t *testing.T) {
 	require.True(t, found, "BatchDecorate must cache a complete meta")
 	require.Len(t, cached.TxInpoints.ParentTxHashes, 1)
 
+	// A record still being created is not cached, and a read that names the inpoints asks for the
+	// flag that says so.
+	creating := *complete
+	creating.Creating = true
+	store.metaData = &creating
+
+	unfinished := chainhash.HashH([]byte("creating-batchdecorate"))
+	require.NoError(t, cache.BatchDecorate(ctx, []*utxo.UnresolvedMetaData{{Hash: unfinished}}, fields.Fee, fields.SizeInBytes, fields.TxInpoints))
+	require.Contains(t, store.read, fields.Creating)
+
+	_, found = cache.GetMetaCached(ctx, unfinished)
+	require.False(t, found, "BatchDecorate must not cache a record still being created")
+
 	store.err = errors.NewStorageError("batch decorate failed")
 	require.Error(t, cache.BatchDecorate(ctx, []*utxo.UnresolvedMetaData{{Hash: chainhash.HashH([]byte("failed-batchdecorate"))}}),
 		"the store's error is returned")
@@ -1404,6 +1420,9 @@ func Test_txMetaCache_GetMetaAtShadowCachesNoEntryWithoutAPosition(t *testing.T)
 	withPosition := *stored
 	withPosition.LanePosition = lane.Pack(8, 14)
 
+	creating := *stored
+	creating.Creating = true
+
 	for _, tc := range []struct {
 		name   string
 		mode   settings.LaneMigration
@@ -1413,6 +1432,7 @@ func Test_txMetaCache_GetMetaAtShadowCachesNoEntryWithoutAPosition(t *testing.T)
 		{name: "off", mode: settings.LaneMigrationOff, read: stored, cached: true},
 		{name: "shadow", mode: settings.LaneMigrationShadow, read: stored, cached: false},
 		{name: "shadow, the position read with it", mode: settings.LaneMigrationShadow, read: &withPosition, cached: true},
+		{name: "off, a record still being created", mode: settings.LaneMigrationOff, read: &creating, cached: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tSettings := test.CreateBaseTestSettings(t)

@@ -906,7 +906,9 @@ fromStore:
 	// it: an entry without the position would be a hit that leaves the transaction out of its
 	// subtree's lane bitmaps. Every GetMeta for the transaction reads the store until a read that
 	// names fields.LanePosition, subtree validation's BatchDecorate, caches it with its position.
-	if len(data.BlockIDs) == 0 && !data.Conflicting && (!t.laneShadow || lane.Valid(data.LanePosition)) {
+	// A record still being created is not cached either: the cache form drops the creating flag,
+	// so a later hit would read it as finished.
+	if len(data.BlockIDs) == 0 && !data.Conflicting && !data.Creating && (!t.laneShadow || lane.Valid(data.LanePosition)) {
 		// don't return errors from SetCache, as it is not critical if the cache fails to set
 		_ = t.SetCache(hash, data)
 	}
@@ -990,6 +992,12 @@ func (t *TxMetaCache) UnderlyingStore() utxo.Store {
 // The method optimizes retrieval by first checking the cache for each transaction,
 // then batching any cache misses into a single call to the underlying store.
 func (t *TxMetaCache) BatchDecorate(ctx context.Context, hashes []*utxo.UnresolvedMetaData, readFields ...fields.FieldName) error {
+	// A read that names the inpoints can fill a cache entry, so it also reads the creating flag:
+	// a record still being created must not go in (see GetMeta).
+	if slices.Contains(readFields, fields.TxInpoints) && !slices.Contains(readFields, fields.Creating) {
+		readFields = append(slices.Clip(readFields), fields.Creating)
+	}
+
 	if err := t.utxoStore.BatchDecorate(ctx, hashes, readFields...); err != nil {
 		return err
 	}
@@ -1024,8 +1032,9 @@ func (t *TxMetaCache) BatchDecorate(ctx context.Context, hashes []*utxo.Unresolv
 			continue
 		}
 
-		if len(data.Data.BlockIDs) > 0 || data.Data.Conflicting {
-			// Skip transactions that have already been mined or are marked as conflicting
+		if len(data.Data.BlockIDs) > 0 || data.Data.Conflicting || data.Data.Creating {
+			// Skip transactions that have already been mined, are marked as conflicting, or are
+			// still being created
 			continue
 		}
 

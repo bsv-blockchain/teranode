@@ -414,6 +414,13 @@ func TestNettedListWrite(t *testing.T) {
 			require.NoError(t, batch[0].Err)
 			require.NotNil(t, batch[0].Data)
 			require.Equal(t, want, batch[0].Data.Creating, "BatchDecorate")
+
+			// A read with the default fields brings the inpoints a cache stores, so the flag too.
+			batch = []*utxostore.UnresolvedMetaData{{Hash: *second.TxIDChainHash()}}
+			require.NoError(t, store.BatchDecorate(ctx, batch))
+			require.NoError(t, batch[0].Err)
+			require.NotNil(t, batch[0].Data)
+			require.Equal(t, want, batch[0].Data.Creating, "BatchDecorate with the default fields")
 		}
 
 		requireCreating(true)
