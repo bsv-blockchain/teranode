@@ -767,7 +767,7 @@ func batchVouts(items []*batchOutpoint) []uint32 {
 // its file is a 2.0 file (readIndexedOutputs). handled is false for a parent externalOutputsCache
 // already holds whole, which answers without a read, and for one readIndexedOutputs does not
 // handle; the caller then reads it whole, from opened when it is set.
-func (s *Store) indexedParentOutputs(txid chainhash.Hash, creationHeight uint32, items []*batchOutpoint) (indexedOutputs, bool, *openedExternal, error) {
+func (s *Store) indexedParentOutputs(ctx context.Context, txid chainhash.Hash, creationHeight uint32, items []*batchOutpoint) (indexedOutputs, bool, *openedExternal, error) {
 	if s.externalOutputsCache != nil {
 		key := outpointsCacheKey{txid: txid, preGenesis: creationHeight < s.settings.ChainCfgParams.GenesisActivationHeight}
 		if _, cached := s.externalOutputsCache.Get(key); cached {
@@ -775,7 +775,7 @@ func (s *Store) indexedParentOutputs(txid chainhash.Hash, creationHeight uint32,
 		}
 	}
 
-	outputs, handled, opened, err := s.readIndexedOutputs(s.ctx, txid, batchVouts(items))
+	outputs, handled, opened, err := s.readIndexedOutputs(ctx, txid, batchVouts(items))
 	if handled {
 		countExternalOutputRead("indexed")
 	}

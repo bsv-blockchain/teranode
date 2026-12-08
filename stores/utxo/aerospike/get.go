@@ -1971,7 +1971,27 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 			// A 2.0 file is read by position, only the outputs these items ask for. Its items are
 			// answered after the loop, once the utxo hashes of every such parent in the batch are
 			// read in one go to check those outputs against.
-			indexedOutputs, handled, opened, indexedErr := s.indexedParentOutputs(previousTxHash, creationHeight, itemsByParent[previousTxHash])
+			// Both reads run under one context, which stops once every caller waiting for this parent
+			// has cancelled.
+			var (
+				indexedOutputs      indexedOutputs
+				handled             bool
+				indexedErr, readErr error
+				outputs             *externalOutputs
+			)
+
+			func() {
+				readCtx, stopRead := s.externalOutpointReadContext(itemsByParent[previousTxHash])
+				defer stopRead()
+
+				var opened *openedExternal
+
+				indexedOutputs, handled, opened, indexedErr = s.indexedParentOutputs(readCtx, previousTxHash, creationHeight, itemsByParent[previousTxHash])
+				if !handled {
+					outputs, readErr = s.externalParentOutputsFrom(readCtx, previousTxHash, creationHeight, opened)
+				}
+			}()
+
 			if handled {
 				indexed = append(indexed, &indexedParent{
 					txid: previousTxHash, items: itemsByParent[previousTxHash], outputs: indexedOutputs, readErr: indexedErr,
@@ -1986,12 +2006,6 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 			// a decoded transaction: a fan-out parent of 180,000 outputs was about half a
 			// million objects per decode, which on a block spending from many of them
 			// kept the garbage collector running back to back.
-			outputs, readErr := func() (*externalOutputs, error) {
-				readCtx, stopRead := s.externalOutpointReadContext(itemsByParent[previousTxHash])
-				defer stopRead()
-
-				return s.externalParentOutputsFrom(readCtx, previousTxHash, creationHeight, opened)
-			}()
 
 			// Its items are answered now and the parent dropped, so a batch holds at most one
 			// parent the cache does not, beyond the scripts its answers hand to the inputs (a
