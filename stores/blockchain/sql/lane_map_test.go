@@ -1075,17 +1075,19 @@ func listedOf(t *testing.T, positions ...uint64) []byte {
 }
 
 // A row insert at least 100 below the highest block deletes its lanes' floors at or above the block
-// and bumps the count, so floors computed before it are refused. A failed delete, as a kill between
-// the insert and the delete does, leaves neither the rows, the delete nor the count.
+// and bumps the count, so floors computed before it are refused. A failed delete (as a kill between
+// insert and delete) or an unreadable count leaves neither the rows, the delete nor the count.
 func TestLaneMapRowsBelowAFloorDeleteTheFloorsAboveThem(t *testing.T) {
 	t.Parallel() // a database of its own on the shared server
 
 	for _, tc := range []struct {
-		name       string
-		failDelete bool
+		name         string
+		failDelete   bool
+		corruptCount bool
 	}{
 		{name: "late rows"},
 		{name: "late rows, delete fails", failDelete: true},
+		{name: "late rows, count corrupt", corruptCount: true},
 	} {
 		runLaneHandoutTests(t, tc.name, func(t *testing.T, s *SQL) {
 			ctx := t.Context()
@@ -1113,6 +1115,20 @@ func TestLaneMapRowsBelowAFloorDeleteTheFloorsAboveThem(t *testing.T) {
 
 			// Block 3 is 100 below block 103, so its lane 7 rows are late.
 			rows := holedRows(t, 7, 5, 9)
+
+			if tc.corruptCount {
+				require.NoError(t, s.SetState(ctx, laneLateRowsKey, []byte{1, 2, 3}))
+				require.Error(t, s.InsertLaneMapRows(ctx, id(3), rows), "a late insert that cannot read the count fails")
+				requireRowsOf(t, s, uint64(id(3)), nil)
+				require.Equal(t, 3, countRows(t, s, `SELECT count(*) FROM lane_floor WHERE lane = 7`))
+
+				_, err := s.LaneLateRows(ctx)
+				require.Error(t, err)
+				require.Error(t, s.InsertLaneFloors(ctx, id(60), 0, []lane.Floor{{Lane: 7, Position: 200}}), "no floor goes in against a count it cannot read")
+
+				return
+			}
+
 			err := s.InsertLaneMapRows(ctx, id(3), rows)
 
 			late, countErr := s.LaneLateRows(ctx)

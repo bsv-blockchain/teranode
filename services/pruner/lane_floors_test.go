@@ -364,6 +364,30 @@ func TestLaneFloorWriterFinishesAWriteStoppedPartWay(t *testing.T) {
 	require.Equal(t, uint64(4), lane9.Position)
 }
 
+// A walk that meets a block whose mined step has not finished stores nothing and is counted, and a
+// run whose context ends stores nothing and is not counted.
+func TestLaneFloorWriterStoresNothingFromAnUnfinishedWalk(t *testing.T) {
+	c := newFloorChain(t, 150)
+	ctx := t.Context()
+
+	require.NoError(t, c.store.ClearBlockMinedSet(ctx, &c.blocks[20]))
+
+	s := newFloorServer(c.client, settings.LaneMigrationShadow)
+	errsBefore := getCounterValue(t, prunerErrors, "lane_floors")
+
+	s.writeLaneFloors(ctx, c.sig(150))
+	require.False(t, s.laneFloorsWritten)
+	require.Empty(t, c.anchors(t))
+	require.Equal(t, errsBefore+1, getCounterValue(t, prunerErrors, "lane_floors"))
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+
+	s.writeLaneFloors(cancelled, c.sig(150))
+	require.False(t, s.laneFloorsWritten)
+	require.Equal(t, errsBefore+1, getCounterValue(t, prunerErrors, "lane_floors"), "a shutdown is not a failure")
+}
+
 // Two writers at one anchor store one set of floors, and neither fails.
 func TestTwoLaneFloorWritersAtOneAnchor(t *testing.T) {
 	c := newFloorChain(t, 150)
