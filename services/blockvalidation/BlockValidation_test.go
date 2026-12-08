@@ -6390,8 +6390,9 @@ func TestDependencyOutageNeverMarksABlockInvalid(t *testing.T) {
 			}
 
 			if err != nil {
-				// Past the grace window, or the failed attempt's result is replayed (GAP-BV-066).
-				time.Sleep(2 * validationResultGrace)
+				// Until the grace window drops the entry, the failed attempt's result is replayed (GAP-BV-066).
+				require.Eventually(t, func() bool { return !run.inst.bv.blocksCurrentlyValidating.Exists(*run.block.Hash()) },
+					5*time.Second, 5*time.Millisecond, "the failed validation was never dropped")
 				require.NoError(t, run.validate(), "validating the block again after the outage")
 			}
 
