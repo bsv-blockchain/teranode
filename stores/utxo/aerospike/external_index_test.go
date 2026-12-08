@@ -260,7 +260,11 @@ func TestReadIndexedOutputs_RefusesACorruptIndex(t *testing.T) {
 			return rewriteIndex(t, body, fileformat.FileTypeTx, func(f []byte) { binary.LittleEndian.PutUint32(f[4:], 0) }, false)
 		}},
 		{name: "entries out of order", index: func(t *testing.T) []byte {
-			return rewriteIndex(t, body, fileformat.FileTypeTx, func(f []byte) { binary.LittleEndian.PutUint32(f[16:], 0) }, false)
+			return rewriteIndex(t, body, fileformat.FileTypeTx, func(f []byte) {
+				first, second := binary.LittleEndian.Uint32(f[20:]), binary.LittleEndian.Uint32(f[24:])
+				binary.LittleEndian.PutUint32(f[20:], second)
+				binary.LittleEndian.PutUint32(f[24:], first)
+			}, false)
 		}},
 		{name: "more outputs than entries", index: func(t *testing.T) []byte {
 			return rewriteIndex(t, body, fileformat.FileTypeTx, func(f []byte) { binary.LittleEndian.PutUint32(f[0:], 1000) }, false)
