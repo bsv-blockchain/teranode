@@ -658,6 +658,151 @@ func TestStore_Unspend(t *testing.T) {
 	})
 }
 
+// TestStore_OutpointOnlySpend pins the below-checkpoint outpoint-only spend on both spend routes: it
+// needs no parent output, keeps the output's own utxo hash, and refuses what a hashed spend refuses.
+func TestStore_OutpointOnlySpend(t *testing.T) {
+	t.Parallel()
+
+	for _, route := range []struct {
+		name              string
+		enableExpressions bool
+		nativeOps         bool
+	}{
+		{name: "lua", enableExpressions: false},
+		{name: "expressions", enableExpressions: true},
+		// Native only on the fork image (AEROSPIKE_CONTAINER_IMAGE); the stock image falls back to Lua.
+		{name: "native ops", nativeOps: true},
+	} {
+		t.Run(route.name, func(t *testing.T) {
+			tSettings := test.CreateBaseTestSettings(t)
+			if route.enableExpressions {
+				tSettings.UtxoStore.UtxoBatchSize = 1
+				tSettings.Aerospike.EnableSpendFilterExpressions = true
+			}
+
+			tSettings.Aerospike.UseNativeTeranodeOps = route.nativeOps
+
+			client, store, ctx, deferFn := initAerospike(t, tSettings, ulogger.NewErrorTestLogger(t))
+			t.Cleanup(deferFn)
+
+			outpointOnly := utxo.IgnoreFlags{SkipUTXOHashCheck: true}
+
+			utxosOf := func(t *testing.T, fx *txFixtures, vout uint32) []byte {
+				t.Helper()
+
+				key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySource(fx.tx.TxIDChainHash(), vout, store.GetUtxoBatchSize()))
+				require.NoError(t, err)
+
+				rec, err := client.Get(util.GetAerospikeReadPolicy(tSettings), key, fields.Utxos.String())
+				require.NoError(t, err)
+
+				utxos, ok := rec.Bins[fields.Utxos.String()].([]interface{})
+				require.True(t, ok)
+
+				entry, ok := utxos[int(vout)%store.GetUtxoBatchSize()].([]byte)
+				require.True(t, ok)
+
+				return entry
+			}
+
+			newFixture := func(t *testing.T) *txFixtures {
+				t.Helper()
+
+				fx := newTxFixtures(t)
+				_, err := store.Create(ctx, fx.tx, 101)
+				require.NoError(t, err)
+
+				return fx
+			}
+
+			t.Run("spends without the parent output and keeps the utxo hash", func(t *testing.T) {
+				fx := newFixture(t)
+
+				spends, err := store.Spend(ctx, withoutParentOutputs(fx.spendTx), store.GetBlockHeight()+1, outpointOnly)
+				require.NoError(t, err)
+				require.Len(t, spends, 1)
+				require.True(t, spends[0].OutpointOnly)
+
+				entry := utxosOf(t, fx, 0)
+				require.Len(t, entry, 68, "a spent entry is the utxo hash and the spending data")
+				require.Equal(t, fx.utxoHash0[:], entry[:32], "the spend keeps the output's own hash, not the zero hash it carried")
+
+				resp, err := store.GetSpend(ctx, &utxo.Spend{TxID: fx.tx.TxIDChainHash(), Vout: 0, UTXOHash: fx.utxoHash0})
+				require.NoError(t, err)
+				require.Equal(t, int(utxo.Status_SPENT), resp.Status)
+				require.Equal(t, fx.spendTx.TxIDChainHash().String(), resp.SpendingData.TxID.String())
+			})
+
+			t.Run("a second spender is refused", func(t *testing.T) {
+				fx := newFixture(t)
+
+				_, err := store.Spend(ctx, withoutParentOutputs(fx.spendTx), store.GetBlockHeight()+1, outpointOnly)
+				require.NoError(t, err)
+
+				other := fx.spendTx2.Clone()
+				other.Version = fx.spendTx.Version + 1
+
+				spends, err := store.Spend(ctx, withoutParentOutputs(other), store.GetBlockHeight()+1, outpointOnly)
+				require.ErrorIs(t, err, errors.ErrUtxoError)
+				require.Len(t, spends, 1)
+				require.ErrorIs(t, spends[0].Err, errors.ErrSpent)
+				require.Equal(t, fx.spendTx.TxIDChainHash().String(), spends[0].ConflictingTxID.String())
+			})
+
+			t.Run("an index past the outputs fails", func(t *testing.T) {
+				fx := newFixture(t)
+
+				pastEnd := withoutParentOutputs(fx.spendTx)
+				pastEnd.Inputs[0].PreviousTxOutIndex = uint32(len(fx.tx.Outputs)) //nolint:gosec // a fixture's output count
+
+				_, err := store.Spend(ctx, pastEnd, store.GetBlockHeight()+1, outpointOnly)
+				require.Error(t, err)
+			})
+
+			t.Run("a spend without the flag still checks the hash", func(t *testing.T) {
+				fx := newFixture(t)
+
+				wrongHash := fx.spendTx.Clone()
+				wrongHash.Inputs[0].PreviousTxSatoshis++
+
+				spends, err := store.Spend(ctx, wrongHash, store.GetBlockHeight()+1)
+				require.Error(t, err)
+				require.Len(t, spends, 1)
+				require.ErrorIs(t, spends[0].Err, errors.ErrUtxoHashMismatch)
+				require.Len(t, utxosOf(t, fx, 0), 32, "nothing was spent")
+			})
+
+			t.Run("an unspend reverses it and keeps the utxo hash", func(t *testing.T) {
+				fx := newFixture(t)
+
+				spends, err := store.Spend(ctx, withoutParentOutputs(fx.spendTx), store.GetBlockHeight()+1, outpointOnly)
+				require.NoError(t, err)
+
+				require.NoError(t, store.Unspend(ctx, spends))
+				require.Equal(t, fx.utxoHash0[:], utxosOf(t, fx, 0), "the unspent entry is the output's own hash")
+
+				// A hashed spend of the same output passes the hash check, so the hash survived both writes.
+				_, err = store.Spend(ctx, fx.spendTx2, store.GetBlockHeight()+1)
+				require.NoError(t, err)
+			})
+		})
+	}
+}
+
+// withoutParentOutputs is a copy of tx whose inputs carry no parent output, as quick validation
+// hands them to the store below the checkpoint.
+func withoutParentOutputs(tx *bt.Tx) *bt.Tx {
+	clone := tx.Clone()
+	for _, input := range clone.Inputs {
+		input.PreviousTxScript = nil
+		input.PreviousTxSatoshis = 0
+	}
+
+	clone.SetExtended(false)
+
+	return clone
+}
+
 // TestStore_SpendNilTxPanicRecovery exercises the real Spend function with a nil
 // *bt.Tx, which triggers a nil pointer dereference inside utxo.GetSpends. This
 // covers the defer/named-return/&err plumbing in Spend itself rather than just

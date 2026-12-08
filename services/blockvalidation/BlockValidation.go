@@ -4447,8 +4447,8 @@ func (u *BlockValidation) enqueueRevalidation(data revalidateBlockData) {
 func (u *BlockValidation) checkpointConfirmedAncestor(ctx context.Context, b *model.Block, headerProven bool) bool {
 	// The below-checkpoint no-inflation skip requires store fast-path support too, so the
 	// ancestry predicate cannot change the outcome on a store that never produces fee=0
-	// blocks. Short-circuit before any blockchain lookup on such stores (Aerospike, the
-	// unconfigured default, and most unit-test mocks).
+	// blocks. Short-circuit before any blockchain lookup on such stores (the unconfigured
+	// default and most unit-test mocks).
 	if u.utxoStore == nil || !u.utxoStore.SupportsOutpointOnlySpend() {
 		return false
 	}
@@ -4732,7 +4732,7 @@ func (u *BlockValidation) quickValidateSkipsUtxoLock(block *model.Block) bool {
 // outpoint-only fast path: skip decorate, zero fees, minimal create, and spend with
 // the UTXO-hash checksum disabled. Gated by the BlockValidation.OutpointOnlyBelowCheckpoint
 // setting (default off), restricted to stores that honour the fast path (u.utxoStore
-// .SupportsOutpointOnlySpend() — SQL today; Aerospike deferred to Stage B), and restricted
+// .SupportsOutpointOnlySpend() — the SQL and Aerospike stores), and restricted
 // to blocks at or below the highest HARDCODED checkpoint. Uses the standard chain-config
 // checkpoints (not the catchup override) so it fails safe — never engaging above the real
 // checkpoint (spec §2.2, invariant I2).

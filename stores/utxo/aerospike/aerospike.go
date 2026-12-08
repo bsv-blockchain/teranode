@@ -282,6 +282,10 @@ type Store struct {
 	// replay-protection semantics (probeNativeReplayProtection). When false the
 	// sub-ops that carry them stay on the UDF path; see useNativeForSubOp.
 	nativeReplayProtection atomic.Bool
+	// nativeOutpointOnly records whether the native dispatcher proved it honours an outpoint-only
+	// spend item (probeNativeOutpointOnly). When false those spends run on the UDF path; see
+	// createBatchRecords.
+	nativeOutpointOnly atomic.Bool
 
 	// useNativeMarkLongestChain is whether the server also serves native sub-op 14, markLongestChain,
 	// which MarkTransactionsOnLongestChain uses in place of its expression write. Set by its own
@@ -1031,11 +1035,12 @@ func (s *Store) Close(ctx context.Context) error {
 	}
 }
 
-// SupportsOutpointOnlySpend reports false: the Aerospike store does not yet honour the
-// below-checkpoint outpoint-only fast path (it ignores SkipExtendedInputs /
-// SkipUTXOHashCheck and would hard-error on un-decorated inputs). Deferred to Stage B;
-// until then callers keep the fast path OFF on Aerospike.
-func (s *Store) SupportsOutpointOnlySpend() bool { return false }
+// SupportsOutpointOnlySpend reports true: the store honours the below-checkpoint outpoint-only
+// fast path. A create with SkipExtendedInputs writes fee 0 and zeroed parent data for each input,
+// and a spend with SkipUTXOHashCheck addresses each output by outpoint alone: teranode.lua skips the
+// utxo-hash comparison for it and keeps the hash the record holds. Such spends go through the UDF
+// unless the native dispatcher proved it honours the skip (probeNativeOutpointOnly).
+func (s *Store) SupportsOutpointOnlySpend() bool { return true }
 
 func (s *Store) Health(ctx context.Context, checkLiveness bool) (int, string, error) {
 	/* As written by one of the Aerospike developers, Go contexts are not supported:

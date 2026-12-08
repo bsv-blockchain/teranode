@@ -23,6 +23,7 @@
 package aerospike
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
@@ -583,6 +584,12 @@ func (s *Store) detectNativeTeranodeOpSupport(ctx context.Context) bool {
 		// replay-protection sub-ops are fenced (useNativeForSubOp).
 		s.recordReplayProtection(s.probeNativeReplayProtectionVerdict(ctx, policy))
 
+		// An outpoint-only spend item asks the dispatcher to skip the utxo-hash comparison. A build
+		// that predates the key compares the zero hash and refuses every such spend, which is safe
+		// but would stall a below-checkpoint sync, so those spends stay on the UDF until proven.
+		// They ride spendMulti, so replay protection must hold first.
+		s.nativeOutpointOnly.Store(s.nativeReplayProtection.Load() && s.probeNativeOutpointOnly(ctx, policy))
+
 		return true
 	}
 
@@ -790,12 +797,17 @@ func (s *Store) probeSpendItem(utxoHash *chainhash.Hash, spendingData *spendpkg.
 // probe record and returns the parsed response.
 func (s *Store) nativeProbeSpend(ctx context.Context, policy *aerospike.WritePolicy, label string, key *aerospike.Key,
 	utxoHash *chainhash.Hash, spendingData *spendpkg.SpendingData, blockHeight uint32, vout uint32) (*LuaMapResponse, bool) {
+	return s.nativeProbeSpendItems(ctx, policy, label, key, []aerospike.MapValue{s.probeSpendItem(utxoHash, spendingData, vout)}, blockHeight)
+}
+
+// nativeProbeSpendItems issues one spendMulti of items through the native dispatcher against a
+// probe record and returns the parsed response.
+func (s *Store) nativeProbeSpendItems(ctx context.Context, policy *aerospike.WritePolicy, label string, key *aerospike.Key,
+	items []aerospike.MapValue, blockHeight uint32) (*LuaMapResponse, bool) {
 	if ctx.Err() != nil {
 		s.logger.Warnf("[teranode-native-op] %s aborted by context: %v; falling back to UDF path", label, ctx.Err())
 		return nil, false
 	}
-
-	items := []aerospike.MapValue{s.probeSpendItem(utxoHash, spendingData, vout)}
 
 	payload, encErr := encodeNativeOpPayload(subOpSpendMulti, []any{
 		items, false, false, blockHeight, s.settings.GetUtxoStoreSpentDeleteRetention(),
@@ -859,6 +871,7 @@ func (s *Store) recordReplayProtection(verdict replayProbeVerdict) {
 // The routes of the native routing gauge.
 const (
 	nativeRouteReplayProtection = "replay_protection"
+	nativeRouteOutpointOnly     = "outpoint_only"
 )
 
 // publishNativeRouting sets the native routing gauge from the store's current decisions.
@@ -878,6 +891,7 @@ func (s *Store) publishNativeRouting() {
 	}
 
 	set(nativeRouteReplayProtection, s.useNativeTeranodeOps.Load() && s.nativeReplayProtection.Load())
+	set(nativeRouteOutpointOnly, s.useNativeTeranodeOps.Load() && s.nativeReplayProtection.Load() && s.nativeOutpointOnly.Load())
 }
 
 // probeNativeReplayProtection reports whether probeNativeReplayProtectionVerdict proved the
@@ -1125,4 +1139,73 @@ func reportsIdempotent(res *LuaMapResponse, idx int) bool {
 	}
 
 	return false
+}
+
+// probeNativeOutpointOnly proves the native dispatcher honours an outpoint-only spend item
+// (spendItemSkipUtxoHash) before such spends leave the UDF path. On a fresh probe record it
+// spends output 0 with the zero hash and the skip key, and requires: the spend is accepted; the
+// output keeps its own utxo hash, not the zero hash the item carried; and a second outpoint-only
+// spend by another spender is refused as SPENT. A dispatcher that ignores the key fails the first
+// step with UTXO_HASH_MISMATCH, which is the expected answer from a build older than this release.
+func (s *Store) probeNativeOutpointOnly(ctx context.Context, policy *aerospike.WritePolicy) bool {
+	const (
+		label            = "outpoint-only probe"
+		probeBlockHeight = uint32(1)
+		probeVout        = uint32(0)
+	)
+
+	key, utxoHashes, cleanup, built := s.buildProbeRecord(policy, label, probeBlockHeight, probeVout)
+	if !built {
+		return false
+	}
+
+	defer cleanup()
+
+	spendOnce := func(spender byte) (*LuaMapResponse, bool) {
+		item := s.probeSpendItem(&chainhash.Hash{}, spendpkg.NewSpendingData(&chainhash.Hash{spender}, 0), probeVout)
+		item[spendItemSkipUtxoHash] = true
+
+		return s.nativeProbeSpendItems(ctx, policy, label, key, []aerospike.MapValue{item}, probeBlockHeight)
+	}
+
+	first, ok := spendOnce(0x01)
+	if !ok {
+		return false
+	}
+
+	if first.Status != LuaStatusOK || len(first.Errors) != 0 {
+		s.logger.Warnf("[teranode-native-op] the native dispatcher does not skip the utxo hash for an outpoint-only spend (%+v); below-checkpoint outpoint-only spends run on the UDF path for the life of this process, slower but correct. Deploy the mod-teranode build that reads %q", first, spendItemSkipUtxoHash)
+		return false
+	}
+
+	rec, err := s.client.Get(nil, key, fields.Utxos.String())
+	if err != nil || rec == nil {
+		s.logger.Warnf("[teranode-native-op] %s could not read the probe record back (%v); outpoint-only spends run on the UDF path", label, err)
+		return false
+	}
+
+	utxos, _ := rec.Bins[fields.Utxos.String()].([]interface{})
+
+	var stored []byte
+	if len(utxos) > 0 {
+		stored, _ = utxos[0].([]byte)
+	}
+
+	// A spent entry is the 32-byte utxo hash followed by the 36-byte spending data.
+	if len(stored) != chainhash.HashSize+36 || !bytes.Equal(stored[:chainhash.HashSize], utxoHashes[0][:]) {
+		s.logger.Errorf("[teranode-native-op] the native dispatcher did not keep the output's utxo hash on an outpoint-only spend (entry %x); outpoint-only spends run on the UDF path", stored)
+		return false
+	}
+
+	second, ok := spendOnce(0x02)
+	if !ok {
+		return false
+	}
+
+	if !rejectsWith(second, LuaErrorCodeSpent) {
+		s.logger.Errorf("[teranode-native-op] the native dispatcher did not refuse a second outpoint-only spend of one output as SPENT (%+v); outpoint-only spends run on the UDF path", second)
+		return false
+	}
+
+	return true
 }

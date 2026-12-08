@@ -3,6 +3,7 @@ package aerospike_test
 import (
 	"context"
 	"crypto/rand"
+	"fmt"
 	"os"
 	"sync/atomic"
 	"testing"
@@ -24,6 +25,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
 	testutil "github.com/bsv-blockchain/teranode/test"
+	utxo2 "github.com/bsv-blockchain/teranode/test/longtest/stores/utxo"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
@@ -1041,4 +1043,47 @@ func TestCreateMinedReportsCreatingNotCleared(t *testing.T) {
 		_, err = store.Get(ctx, parent.TxIDChainHash())
 		require.ErrorIs(t, err, errors.ErrTxNotFound, "the failed lock write stores nothing")
 	})
+}
+
+// TestCreateWithoutParentOutputs: a below-checkpoint create (utxo.WithSkipExtendedInputs) needs no
+// parent output. It writes fee 0 and the outputs' own utxo hashes, inline or external.
+func TestCreateWithoutParentOutputs(t *testing.T) {
+	t.Parallel()
+
+	for _, external := range []bool{false, true} {
+		t.Run(fmt.Sprintf("external %t", external), func(t *testing.T) {
+			tSettings := test.CreateBaseTestSettings(t)
+			tSettings.UtxoStore.ExternalizeAllTransactions = external
+
+			_, store, ctx, deferFn := initAerospike(t, tSettings, ulogger.NewErrorTestLogger(t))
+			t.Cleanup(deferFn)
+
+			fx := newTxFixtures(t)
+
+			child := fx.spendTx.Clone()
+			for _, input := range child.Inputs {
+				input.PreviousTxScript = nil
+				input.PreviousTxSatoshis = 0
+			}
+
+			child.SetExtended(false)
+			require.False(t, child.IsExtended())
+
+			_, err := store.Create(ctx, child, 101)
+			require.Error(t, err, "without the option a create needs the parent outputs")
+
+			created, err := store.Create(ctx, child, 101, utxo.WithSkipExtendedInputs(true))
+			require.NoError(t, err)
+			require.Equal(t, uint64(0), created.Fee)
+
+			stored, err := store.Get(ctx, child.TxIDChainHash(), fields.Fee)
+			require.NoError(t, err)
+			require.Equal(t, uint64(0), stored.Fee)
+
+			// A hashed spend of the child's output passes the hash check, so the record holds the
+			// output's own utxo hash.
+			_, err = store.Spend(ctx, utxo2.GetSpendingTx(child, 0), 102)
+			require.NoError(t, err)
+		})
+	}
 }

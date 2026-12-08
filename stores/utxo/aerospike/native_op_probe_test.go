@@ -99,6 +99,16 @@ func TestNativeTeranodeOpProbe_Container(t *testing.T) {
 		require.Equal(t, replayProbeUnavailable, store.probeNativeReplayProtectionVerdict(ctx, probePolicy()))
 	})
 
+	// Outpoint-only spends go native only on a dispatcher that skips the hash for them. A stock
+	// server refuses the opcode; a fork build older than the skip refuses the spend.
+	// AEROSPIKE_EXPECT_NATIVE_OUTPOINT_ONLY=true says the fork image has the skip.
+	t.Run("outpoint_only_probe_matches_server", func(t *testing.T) {
+		expectOutpointOnly := expectNative && os.Getenv("AEROSPIKE_EXPECT_NATIVE_OUTPOINT_ONLY") == "true"
+
+		require.Equal(t, expectOutpointOnly, store.nativeOutpointOnly.Load())
+		require.Equal(t, expectOutpointOnly, store.probeNativeOutpointOnly(ctx, probePolicy()))
+	})
+
 	t.Run("replay_protection_probe_honours_cancelled_context", func(t *testing.T) {
 		cancelled, cancel := context.WithCancel(ctx)
 		cancel()
