@@ -24,7 +24,12 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	"github.com/bsv-blockchain/teranode/errors"
 )
+
+// ErrCrashed is what every call through a crashed plan returns. See Rule.Crash.
+var ErrCrashed = errors.NewServiceError("fault: the process crashed")
 
 // Store names, as recorded in Call.Store and accepted by Rule.In.
 const (
@@ -62,11 +67,13 @@ const (
 	actBlock
 	actPanic
 	actObserve
+	actCrash
+	actApplyThenCrash
 )
 
 // Rule is one fault, built with Plan.On. Its trigger methods (Always, Nth, FirstN, Every,
 // Probability) and filters (In, Where) return the rule for chaining; an action method (Fail,
-// ApplyThenFail, Delay, Block, Panic, Observe) completes it.
+// ApplyThenFail, Delay, Block, Panic, Observe, Crash, ApplyThenCrash) completes it.
 type Rule struct {
 	plan   *Plan
 	method string
@@ -94,11 +101,15 @@ type Plan struct {
 	rules   []*Rule
 	calls   []Call
 	epoch   uint64
+
+	crashed   bool          // guarded by matchMu
+	crash     chan struct{} // closed when the plan crashes
+	crashDone chan struct{} // closed when the call that crashed the plan has finished
 }
 
 // NewPlan returns an empty plan: every call passes through and is logged.
 func NewPlan() *Plan {
-	return &Plan{}
+	return &Plan{crash: make(chan struct{}), crashDone: make(chan struct{})}
 }
 
 // On starts a rule for the named method. The rule matches that method on every decorator
@@ -227,6 +238,41 @@ func (r *Rule) Observe(fn func(Call)) *Rule {
 	return r.set(func() { r.act, r.observe = actObserve, fn })
 }
 
+// Crash crashes the plan on this call, as if the process died before making it: this call
+// and every later call through the plan return ErrCrashed without reaching the wrapped
+// implementation. Calls already inside the wrapped implementation finish. Methods that return
+// no error still reach it after a crash: blob SetCurrentBlockHeight changes the store's DAH
+// height, and blockchain store GetDB returns a handle the plan does not see. A crash is not
+// undone by Reset. The method must return an error.
+func (r *Rule) Crash() *Rule {
+	r.requireErrorReturn("Crash")
+
+	return r.set(func() { r.act = actCrash })
+}
+
+// ApplyThenCrash crashes the plan on this call but lets the call reach the wrapped
+// implementation, as if the process died right after the write: the effect lands, the call
+// returns ErrCrashed, and every call that enters after it returns ErrCrashed without reaching
+// the wrapped implementation. The method must return an error.
+func (r *Rule) ApplyThenCrash() *Rule {
+	r.requireErrorReturn("ApplyThenCrash")
+
+	return r.set(func() { r.act = actApplyThenCrash })
+}
+
+// Crashed is closed when a Crash or ApplyThenCrash rule fires, as the call enters.
+func (p *Plan) Crashed() <-chan struct{} {
+	return p.crash
+}
+
+// CrashDone is closed once the call that crashed the plan is past the wrapped implementation:
+// for Crash, once the call has been refused; for ApplyThenCrash, once the wrapped
+// implementation has returned. The decorated call may still be returning to its caller. Wait
+// on it, not Crashed, before cancelling the context that call uses.
+func (p *Plan) CrashDone() <-chan struct{} {
+	return p.crashDone
+}
+
 func (r *Rule) requireErrorReturn(what string) {
 	for store, hasErr := range methodErrors[r.method] {
 		if (r.store == "" || r.store == store) && !hasErr {
@@ -287,8 +333,8 @@ func (p *Plan) Methods() []string {
 	return out
 }
 
-// Reset clears the log and every rule's match count; the rules stay. Calls already in flight
-// remain absent from the new log when they finish.
+// Reset clears the log and every rule's match count; the rules stay, and so does a crash.
+// Calls already in flight remain absent from the new log when they finish.
 func (p *Plan) Reset() {
 	p.matchMu.Lock()
 	defer p.matchMu.Unlock()
@@ -313,6 +359,8 @@ type call struct {
 	record Call
 	rule   *Rule
 	hasErr bool
+	dead   bool // entered after the plan crashed
+	crash  bool // this call crashed the plan; fixed at entry, so a later rule change cannot alter it
 }
 
 // enter logs the call and picks the rule that fires on it, if any.
@@ -323,6 +371,16 @@ func (p *Plan) enter(ctx context.Context, store, method string, hasErr bool, arg
 	p.mu.Lock()
 	c := Call{Seq: len(p.calls) + 1, Store: store, Method: method, Args: args}
 	p.mu.Unlock()
+
+	if p.crashed {
+		p.mu.Lock()
+		p.calls = append(p.calls, c)
+		idx := len(p.calls) - 1
+		epoch := p.epoch
+		p.mu.Unlock()
+
+		return &call{plan: p, ctx: ctx, idx: idx, epoch: epoch, record: c, hasErr: hasErr, dead: true}
+	}
 
 	var fired *Rule
 
@@ -344,18 +402,31 @@ func (p *Plan) enter(ctx context.Context, store, method string, hasErr bool, arg
 	}
 
 	c.Injected = fired != nil
+
+	// The plan crashes as the call enters, so no call that enters after it reaches the wrapped
+	// implementation, even one racing on another goroutine.
+	crash := fired != nil && (fired.act == actCrash || fired.act == actApplyThenCrash)
+	if crash {
+		p.crashed = true
+		close(p.crash)
+	}
+
 	p.mu.Lock()
 	p.calls = append(p.calls, c)
 	idx := len(p.calls) - 1
 	epoch := p.epoch
 	p.mu.Unlock()
 
-	return &call{plan: p, ctx: ctx, idx: idx, epoch: epoch, record: c, rule: fired, hasErr: hasErr}
+	return &call{plan: p, ctx: ctx, idx: idx, epoch: epoch, record: c, rule: fired, hasErr: hasErr, crash: crash}
 }
 
 // before runs the rule's pre-call action. A non-nil error means: return it without calling the
 // wrapped implementation.
 func (c *call) before() error {
+	if c.dead && c.hasErr {
+		return ErrCrashed
+	}
+
 	if c.rule == nil {
 		return nil
 	}
@@ -363,6 +434,8 @@ func (c *call) before() error {
 	switch c.rule.act {
 	case actFail:
 		return c.rule.err
+	case actCrash:
+		return ErrCrashed
 	case actPanic:
 		panic(c.rule.panicV)
 	case actObserve:
@@ -374,7 +447,7 @@ func (c *call) before() error {
 		return c.wait(timer.C, nil)
 	case actBlock:
 		return c.wait(nil, c.rule.release)
-	case actNone, actApplyThenFail:
+	case actNone, actApplyThenFail, actApplyThenCrash:
 	}
 
 	return nil
@@ -408,11 +481,19 @@ func (c *call) after(err error) error {
 		err = c.rule.err
 	}
 
+	if c.crash {
+		err = ErrCrashed
+	}
+
 	c.plan.mu.Lock()
 	if c.epoch == c.plan.epoch {
 		c.plan.calls[c.idx].Err = err
 	}
 	c.plan.mu.Unlock()
+
+	if c.crash {
+		close(c.plan.crashDone)
+	}
 
 	return err
 }
