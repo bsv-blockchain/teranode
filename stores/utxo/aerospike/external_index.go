@@ -709,6 +709,7 @@ func runReader(payload *payloadReader, start, end uint32) spanBytes {
 // output at: *externalOutputs for a parent read whole, indexedOutputs for one read by position.
 type externalOutputSource interface {
 	output(vout uint32) *bt.Output
+	oncePerIndex() func(vout uint32) *bt.Output
 }
 
 // wholeParent returns outputs as an externalOutputSource, and nil when the read gave none, so a
@@ -723,6 +724,11 @@ func wholeParent(outputs *externalOutputs) externalOutputSource {
 
 func (o indexedOutputs) output(vout uint32) *bt.Output {
 	return o[vout]
+}
+
+// oncePerIndex is output: the map already holds one output per index, which every lookup shares.
+func (o indexedOutputs) oncePerIndex() func(vout uint32) *bt.Output {
+	return o.output
 }
 
 // indexedParent is an external parent of one outpoint batch whose 2.0 file was read by position.

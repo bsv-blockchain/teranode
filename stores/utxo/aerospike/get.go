@@ -2051,7 +2051,10 @@ func completeExternalItems(items []*batchOutpoint, parentTxID chainhash.Hash, ou
 	heights []uint32, heightsErr error, lane uint64, coinbase bool) {
 	// Across every item, so the inputs of all the batch's transactions that spend one outpoint
 	// share one copy of its script (see oncePerIndex for which scripts).
-	outputAt := outputs.oncePerIndex()
+	var outputAt func(vout uint32) *bt.Output
+	if outputs != nil {
+		outputAt = outputs.oncePerIndex()
+	}
 
 	for _, item := range items {
 		if item.parent != nil {
