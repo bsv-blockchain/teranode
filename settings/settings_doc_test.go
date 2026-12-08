@@ -910,7 +910,7 @@ var checkedRowsPerDoc = map[string]int{
 	"policy_settings.md":            26,
 	"alert_settings.md":             10,
 	"asset_settings.md":             38,
-	"blockassembly_settings.md":     50,
+	"blockassembly_settings.md":     51,
 	"blockchain_settings.md":        10,
 	"blockpersister_settings.md":    9,
 	"blockvalidation_settings.md":   73,
