@@ -22,6 +22,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -42,6 +43,7 @@ import (
 	"github.com/bsv-blockchain/teranode/services/blockvalidation/catchup"
 	"github.com/bsv-blockchain/teranode/services/blockvalidation/testhelpers"
 	"github.com/bsv-blockchain/teranode/services/subtreevalidation"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob/memory"
 	blobmemory "github.com/bsv-blockchain/teranode/stores/blob/memory"
 	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
@@ -2209,4 +2211,209 @@ func TestIsUnvalidatablePeerError(t *testing.T) {
 	// Unrelated errors are not peer-malicious either.
 	require.False(t, isUnvalidatablePeerError(errors.NewServiceError("service down")))
 	require.False(t, isUnvalidatablePeerError(nil))
+}
+
+// stateMatrixFixture is a Server over the T01 Stack with the blockchain service's real FSM,
+// started in one state, for the BV-STATE-001 matrix.
+type stateMatrixFixture struct {
+	stack             *testhelpers.Stack
+	server            *Server
+	subtreeValidation *subtreevalidation.MockSubtreeValidation
+}
+
+func newStateMatrixFixture(t *testing.T, state blockchain.FSMStateType) *stateMatrixFixture {
+	t.Helper()
+
+	initPrometheusMetrics()
+
+	stack := testhelpers.NewStack(t, testhelpers.WithFSM(state), testhelpers.WithSettings(func(s *settings.Settings) {
+		s.BlockValidation.OptimisticMining = false
+	}))
+
+	// The store writes genesis unmined, and validation waits for the parent to be mined.
+	require.NoError(t, stack.InnerBlockchain.SetBlockMinedSet(stack.Ctx, stack.Settings.ChainCfgParams.GenesisHash, 0))
+
+	// No expectations: a coinbase-only block never reaches subtree validation, so a call panics.
+	subtreeValidation := &subtreevalidation.MockSubtreeValidation{}
+	t.Cleanup(func() { subtreeValidation.AssertExpectations(t) })
+
+	server := New(stack.Logger, stack.Settings, stack.SubtreeStore, stack.TxStore, stack.UTXOStore, nil, stack.Blockchain, nil, nil, nil)
+	server.blockValidation = NewBlockValidation(stack.Ctx, stack.Logger, stack.Settings, stack.Blockchain,
+		stack.SubtreeStore, stack.TxStore, stack.UTXOStore, nil, subtreeValidation)
+
+	return &stateMatrixFixture{stack: stack, server: server, subtreeValidation: subtreeValidation}
+}
+
+func (fx *stateMatrixFixture) state(t *testing.T) blockchain.FSMStateType {
+	t.Helper()
+
+	state, err := fx.stack.Blockchain.GetFSMCurrentState(fx.stack.Ctx)
+	require.NoError(t, err)
+
+	return *state
+}
+
+func (fx *stateMatrixFixture) blockExists(t *testing.T, hash *chainhash.Hash) bool {
+	t.Helper()
+
+	exists, err := fx.stack.InnerBlockchain.GetBlockExists(fx.stack.Ctx, hash)
+	require.NoError(t, err)
+
+	return exists
+}
+
+// BV-STATE-001: each operation of the spec's state matrix against the real FSM in IDLE, RUNNING
+// and CATCHINGBLOCKS. Only automatic catchup entry may move the FSM; Kafka consumption and the
+// adaptive-fetch latch need Start and are covered with the lifecycle tests.
+func TestStateMatrix(t *testing.T) {
+	genesis := func(fx *stateMatrixFixture) *chainhash.Hash { return fx.stack.Settings.ChainCfgParams.GenesisHash }
+
+	rows := []struct {
+		name string
+		run  func(t *testing.T, fx *stateMatrixFixture, state blockchain.FSMStateType)
+		// moves reports whether the row may change the FSM state, and to what.
+		moves func(state blockchain.FSMStateType) blockchain.FSMStateType
+	}{
+		{
+			name: "readiness passes",
+			run: func(t *testing.T, fx *stateMatrixFixture, _ blockchain.FSMStateType) {
+				resp, err := fx.server.HealthGRPC(fx.stack.Ctx, &blockvalidation_api.EmptyMessage{})
+				require.NoError(t, err)
+				require.True(t, resp.Ok, resp.Details)
+			},
+		},
+		{
+			// BV-STATE-002: the FSM state does not make this service a catchup slot holder.
+			name: "GetCatchupStatus answers without a catchup",
+			run: func(t *testing.T, fx *stateMatrixFixture, _ blockchain.FSMStateType) {
+				resp, err := fx.server.GetCatchupStatus(fx.stack.Ctx, &blockvalidation_api.EmptyMessage{})
+				require.NoError(t, err)
+				require.False(t, resp.IsCatchingUp)
+			},
+		},
+		{
+			name: "BlockFound queues the announcement",
+			run: func(t *testing.T, fx *stateMatrixFixture, _ blockchain.FSMStateType) {
+				block := ancestorVerdictCoinbaseOnlyBlock(t, genesis(fx), 1)
+
+				_, err := fx.server.BlockFound(fx.stack.Ctx, &blockvalidation_api.BlockFoundRequest{Hash: block.Hash()[:], BaseUrl: "http://peer"})
+				require.NoError(t, err)
+
+				select {
+				case found := <-fx.server.blockFoundCh:
+					require.Equal(t, *block.Hash(), *found.hash)
+				case <-time.After(5 * time.Second):
+					t.Fatal("BlockFound did not queue the announcement")
+				}
+			},
+		},
+		{
+			name: "ProcessBlock stores a valid block",
+			run: func(t *testing.T, fx *stateMatrixFixture, _ blockchain.FSMStateType) {
+				block := ancestorVerdictCoinbaseOnlyBlock(t, genesis(fx), 1)
+				blockBytes, err := block.Bytes()
+				require.NoError(t, err)
+
+				_, err = fx.server.ProcessBlock(fx.stack.Ctx, &blockvalidation_api.ProcessBlockRequest{Block: blockBytes, Height: 1})
+				require.NoError(t, err)
+				require.True(t, fx.blockExists(t, block.Hash()))
+			},
+		},
+		{
+			name: "ValidateBlock accepts a valid block",
+			run: func(t *testing.T, fx *stateMatrixFixture, _ blockchain.FSMStateType) {
+				block := ancestorVerdictCoinbaseOnlyBlock(t, genesis(fx), 1)
+				blockBytes, err := block.Bytes()
+				require.NoError(t, err)
+
+				resp, err := fx.server.ValidateBlock(fx.stack.Ctx, &blockvalidation_api.ValidateBlockRequest{Block: blockBytes, Height: 1})
+				require.NoError(t, err)
+				require.True(t, resp.Ok)
+			},
+		},
+		{
+			name: "RevalidateBlock reconsiders an invalidated block",
+			run: func(t *testing.T, fx *stateMatrixFixture, _ blockchain.FSMStateType) {
+				block := ancestorVerdictCoinbaseOnlyBlock(t, genesis(fx), 1)
+				blockBytes, err := block.Bytes()
+				require.NoError(t, err)
+
+				_, err = fx.server.ProcessBlock(fx.stack.Ctx, &blockvalidation_api.ProcessBlockRequest{Block: blockBytes, Height: 1})
+				require.NoError(t, err)
+
+				_, err = fx.stack.InnerBlockchain.InvalidateBlock(fx.stack.Ctx, block.Hash())
+				require.NoError(t, err)
+				// Past the grace window, or the earlier verdict is replayed (GAP-BV-066).
+				time.Sleep(2 * validationResultGrace)
+
+				_, err = fx.server.RevalidateBlock(fx.stack.Ctx, &blockvalidation_api.RevalidateBlockRequest{Hash: block.Hash()[:]})
+				require.NoError(t, err)
+
+				_, meta, err := fx.stack.InnerBlockchain.GetBlockHeader(fx.stack.Ctx, block.Hash())
+				require.NoError(t, err)
+				require.False(t, meta.Invalid, "valid again")
+			},
+		},
+		{
+			// BV-BODY-014: only a node known to be caught up may persist a floater as invalid.
+			name: "floater verdict follows the state",
+			run: func(t *testing.T, fx *stateMatrixFixture, state blockchain.FSMStateType) {
+				fx.subtreeValidation.On("CheckBlockSubtrees", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
+				block, _ := buildFloaterBlock(t, fx.stack.UTXOStore, fx.stack.SubtreeStore)
+
+				err := fx.server.blockValidation.ValidateBlock(fx.stack.Ctx, block, "http://peer")
+				if state == blockchain.FSMStateRUNNING {
+					require.True(t, errors.Is(err, errors.ErrBlockInvalid), "got %v", err)
+					require.True(t, fx.blockExists(t, block.Hash()), "persisted invalid")
+
+					return
+				}
+
+				require.True(t, errors.Is(err, errors.ErrBlockIncomplete), "got %v", err)
+				require.False(t, errors.Is(err, errors.ErrBlockInvalid), "got %v", err)
+				require.False(t, fx.blockExists(t, block.Hash()), "not persisted")
+			},
+		},
+		{
+			// The refusal from IDLE is not a peer fault: TestProcessCatchupChItem_OperatorIdleIsNotPeerFailure.
+			name: "automatic catchup entry",
+			run: func(t *testing.T, fx *stateMatrixFixture, state blockchain.FSMStateType) {
+				catchupCtx := &CatchupContext{blockUpTo: ancestorVerdictCoinbaseOnlyBlock(t, genesis(fx), 1)}
+
+				var size atomic.Int64
+				err := fx.server.setFSMCatchingBlocks(fx.stack.Ctx, catchupCtx, &size)
+				if state == blockchain.FSMStateIDLE {
+					require.True(t, errors.Is(err, errors.ErrStateError), "got %v", err)
+					return
+				}
+
+				require.NoError(t, err)
+			},
+			moves: func(state blockchain.FSMStateType) blockchain.FSMStateType {
+				if state == blockchain.FSMStateIDLE {
+					return state
+				}
+
+				return blockchain.FSMStateCATCHINGBLOCKS
+			},
+		},
+	}
+
+	for _, state := range []blockchain.FSMStateType{blockchain.FSMStateIDLE, blockchain.FSMStateRUNNING, blockchain.FSMStateCATCHINGBLOCKS} {
+		for _, row := range rows {
+			t.Run(state.String()+"/"+row.name, func(t *testing.T) {
+				fx := newStateMatrixFixture(t, state)
+				require.Equal(t, state, fx.state(t))
+
+				row.run(t, fx, state)
+
+				want := state
+				if row.moves != nil {
+					want = row.moves(state)
+				}
+
+				require.Equal(t, want, fx.state(t), "FSM state after the operation")
+			})
+		}
+	}
 }

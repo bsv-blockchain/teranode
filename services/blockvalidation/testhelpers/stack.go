@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/blockchain/blockchain_api"
@@ -27,6 +28,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/test/fault"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/types/known/emptypb"
 )
 
 // Stack is the real dependency stack a Block Validation test runs against: a sqlitememory
@@ -63,12 +65,16 @@ type Stack struct {
 
 	// InvalidBlocks captures the invalid-blocks topic, or is nil without WithInvalidBlocksTopic.
 	InvalidBlocks *KafkaCapture
+
+	// FSM is the blockchain service that owns the FSM, or nil without WithFSM.
+	FSM *blockchain.Blockchain
 }
 
 type stackConfig struct {
 	plan          *fault.Plan
 	settings      []func(*settings.Settings)
 	invalidBlocks bool
+	fsmState      *blockchain.FSMStateType
 }
 
 // StackOption configures NewStack.
@@ -91,6 +97,13 @@ func WithSettings(fn func(*settings.Settings)) StackOption {
 // instead of a producer mock.
 func WithInvalidBlocksTopic() StackOption {
 	return func(c *stackConfig) { c.invalidBlocks = true }
+}
+
+// WithFSM runs the blockchain service's FSM over the stack's blockchain store, starting in
+// state, and routes the client's FSM calls to it. A LocalClient alone always reports RUNNING
+// and ignores every FSM event. The FSM is the Stack's FSM field.
+func WithFSM(state blockchain.FSMStateType) StackOption {
+	return func(c *stackConfig) { c.fsmState = &state }
 }
 
 var stackSeq atomic.Int64
@@ -179,16 +192,132 @@ func NewStack(t testing.TB, opts ...StackOption) *Stack {
 	s.InnerBlockchain, err = blockchain.NewLocalClient(logger, tSettings, innerChainStore, nil, nil)
 	require.NoError(t, err)
 
+	if cfg.fsmState != nil {
+		s.FSM, err = blockchain.New(ctx, logger, tSettings, innerChainStore, nil, cfg.fsmState.String())
+		require.NoError(t, err)
+		require.NoError(t, s.FSM.Init(ctx))
+		s.FSM.SetSubscriptionManagerReadyForTesting(true)
+
+		s.InnerBlockchain = FSMClient{ClientI: s.InnerBlockchain, FSM: s.FSM}
+	}
+
 	s.Blockchain = s.InnerBlockchain
 
 	if cfg.plan != nil {
-		client, err := blockchain.NewLocalClient(logger, tSettings, s.BlockchainStore, nil, nil)
+		var client blockchain.ClientI
+
+		client, err = blockchain.NewLocalClient(logger, tSettings, s.BlockchainStore, nil, nil)
 		require.NoError(t, err)
+
+		if s.FSM != nil {
+			client = FSMClient{ClientI: client, FSM: s.FSM}
+		}
 
 		s.Blockchain = fault.NewBlockchainClient(client, cfg.plan)
 	}
 
 	return s
+}
+
+// FSMClient routes a client's FSM calls to the blockchain service in process, the way the gRPC
+// client routes them to the service over the network. Every other call goes to the wrapped
+// client. Errors come back unwrapped from their gRPC form, as the gRPC client returns them.
+type FSMClient struct {
+	blockchain.ClientI
+	FSM *blockchain.Blockchain
+}
+
+// GetFSMCurrentState returns the service's current state.
+func (c FSMClient) GetFSMCurrentState(ctx context.Context) (*blockchain.FSMStateType, error) {
+	resp, err := c.FSM.GetFSMCurrentState(ctx, &emptypb.Empty{})
+	if err != nil {
+		return nil, unwrapGRPC(err)
+	}
+
+	return &resp.State, nil
+}
+
+// unwrapGRPC returns a nil error for nil; errors.UnwrapGRPC returns a typed nil pointer.
+func unwrapGRPC(err error) error {
+	if err == nil {
+		return nil
+	}
+
+	return errors.UnwrapGRPC(err)
+}
+
+// IsFSMCurrentState reports whether the service is in state.
+func (c FSMClient) IsFSMCurrentState(ctx context.Context, state blockchain.FSMStateType) (bool, error) {
+	current, err := c.GetFSMCurrentState(ctx)
+	if err != nil {
+		return false, err
+	}
+
+	return *current == state, nil
+}
+
+// GetFSMCurrentStateForE2ETestMode returns the service's current state, or IDLE if it cannot
+// be read.
+func (c FSMClient) GetFSMCurrentStateForE2ETestMode() blockchain.FSMStateType {
+	current, err := c.GetFSMCurrentState(context.Background())
+	if err != nil {
+		return blockchain.FSMStateIDLE
+	}
+
+	return *current
+}
+
+// WaitForFSMtoTransitionToGivenState polls the service until it is in state.
+func (c FSMClient) WaitForFSMtoTransitionToGivenState(ctx context.Context, state blockchain.FSMStateType) error {
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		if ok, err := c.IsFSMCurrentState(ctx, state); err == nil && ok {
+			return nil
+		}
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+// WaitUntilFSMTransitionFromIdleState blocks until the service has left IDLE.
+func (c FSMClient) WaitUntilFSMTransitionFromIdleState(ctx context.Context) error {
+	_, err := c.FSM.WaitUntilFSMTransitionFromIdleState(ctx, &emptypb.Empty{})
+	return unwrapGRPC(err)
+}
+
+// IsFullyReady reports whether the service has left IDLE with subscriptions ready.
+func (c FSMClient) IsFullyReady(ctx context.Context) (bool, error) {
+	return c.FSM.IsFullyReady(ctx)
+}
+
+// Run is the automatic promotion to RUNNING, refused from IDLE.
+func (c FSMClient) Run(ctx context.Context, _ string) error {
+	_, err := c.FSM.Run(ctx, &emptypb.Empty{})
+	return unwrapGRPC(err)
+}
+
+// CatchUpBlocks is the automatic entry to CATCHINGBLOCKS, refused from IDLE.
+func (c FSMClient) CatchUpBlocks(ctx context.Context) error {
+	_, err := c.FSM.CatchUpBlocks(ctx, &emptypb.Empty{})
+	return unwrapGRPC(err)
+}
+
+// Idle moves the service to IDLE, as an operator stop does.
+func (c FSMClient) Idle(ctx context.Context) error {
+	_, err := c.FSM.Idle(ctx, &emptypb.Empty{})
+	return unwrapGRPC(err)
+}
+
+// SendFSMEvent sends an explicit event, as an operator does.
+func (c FSMClient) SendFSMEvent(ctx context.Context, event blockchain.FSMEventType) error {
+	_, err := c.FSM.SendFSMEvent(ctx, &blockchain_api.SendFSMEventRequest{Event: event})
+	return unwrapGRPC(err)
 }
 
 // NotifyingClient sends the notifications the blockchain service's gRPC server sends and a

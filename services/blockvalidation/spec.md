@@ -1171,6 +1171,7 @@ flowchart TD
 - `TestCheckSecretMiningWorkGating`, `TestQuickValidationBoundToActuallyVerifiedCheckpoint`: BV-CATCHUP-012, BV-QUICK-001
 - `TestValidateBlocksOnChannel_FinishesAStartedQuickValidationWithTheSettingOff`, `TestQuickValidate_CutShort_OnlyQuickValidationFinishesTheBlock`: BV-QUICK-001 with the setting off
 - `TestRestoreFSMState_ExhaustedPersistenceRetriesRemainCatching`: BV-STATE-003 (pins the current, non-conforming behaviour)
+- `TestStateMatrix` (`Server_test.go`, on the blockchain service's FSM through `testhelpers.WithFSM`): BV-STATE-001 for every row but Kafka consumption and adaptive fetch mode, which need `Start`; BV-STATE-002 outside a catchup. The IDLE refusal's "no peer charge" is `TestProcessCatchupChItem_OperatorIdleIsNotPeerFailure`
 - `TestIsPeerBad_UnknownPeerFailsOpen`, `TestReleaseCatchupLock_ExternalErrorChargesOnlyTheFailingPeers`: BV-PEER-003, BV-PEER-007
 
 ---
@@ -1551,6 +1552,11 @@ A limit between 1 and 999,999 bytes is accepted and applied: nothing checks it a
 Legacy and Block Validation each wait for block assembly before validating (`WaitForBlockAssemblyReady`, 100 tries over about 6.6 minutes). Each wraps the give-up as `ERR_SERVICE_ERROR` only for a legacy block below the checkpoint, and only when its own copy of `blockvalidation_quick_validate_below_checkpoint` is on or the UTXO store nets below the checkpoint (`HandleConvertedBlock`, `processBlockFound`). Otherwise the bare `ERR_PROCESSING` reaches Legacy's park, which reads it as a rejected block: it deletes its only copy, blames the peer and refuses the block for ten minutes. On a store that does not net, this hits every legacy block above the checkpoint, every one below it with the setting off, and Block Validation's wait when only Legacy has the setting on. Verified by passing those error shapes to `parkCommitFailure`. Tracked as bsv-blockchain/teranode#2445.
 *Work required:* wrap the give-up as `ERR_SERVICE_ERROR` for every legacy block on both services.
 *Resolved:* fixed by bsv-blockchain/teranode#2454; regression tests: `TestProcessBlock_ABlockAssemblyGateFailureIsALocalFaultForEveryLegacyBlock`, and on Legacy's side `TestHandleConvertedBlock_ABlockAssemblyGateFailureIsALocalFault` and `TestParkCommitFailure_ALocalRefusalFromBlockValidationKeepsTheBlock`. The text above describes the behaviour before the fix.
+
+**GAP-BV-066.** `RevalidateBlock` soon after a validation of the same block replays that validation's result.
+*Affects:* BV-REVALIDATE-001, BV-REVALIDATE-002, BV-REVALIDATE-003.
+`runOncePerBlock` keeps a finished attempt's result published for `validationResultGrace` (100 ms) and answers any validation of the same hash in that window from it, revalidations included (`BlockValidation.go` `runOncePerBlock`). A `RevalidateBlock` that arrives within 100 ms of the block's last validation therefore returns that attempt's result without validating. After a successful `ProcessBlock` and an `InvalidateBlock`, it returns success and the block stays invalid. For a block stored valid, it returns success instead of `cannot revalidate block that is not marked as invalid`. An operator script that invalidates and reconsiders a block it has just submitted hits this. Proof: `TestKnownDefect_RevalidateBlockSoonAfterValidationValidatesAfresh` (`revalidate_block_replay_test.go`, `bvgaps`).
+*Work required:* never answer a revalidation from a finished attempt; wait for an attempt in flight, then validate.
 
 ---
 
