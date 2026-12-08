@@ -81,8 +81,8 @@ func (s *cancelledLeaderReads) GetIoReader(ctx context.Context, key []byte, file
 	return s.Store.GetIoReader(ctx, key, fileType, opts...)
 }
 
-// cancelledReads fails its first cancelled reads with context.Canceled, as a cancelled cache
-// leader's read hands its error to the callers waiting on it.
+// cancelledReads fails its first cancelled reads with a wrapped context.DeadlineExceeded, as an
+// HTTP blob store's client timeout does.
 type cancelledReads struct {
 	blob.Store
 	reads     atomic.Int32
@@ -91,7 +91,7 @@ type cancelledReads struct {
 
 func (s *cancelledReads) GetIoReader(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...options.FileOption) (io.ReadCloser, error) {
 	if s.reads.Add(1) <= s.cancelled {
-		return nil, context.Canceled
+		return nil, errors.NewServiceError("client timeout", context.DeadlineExceeded)
 	}
 
 	return s.Store.GetIoReader(ctx, key, fileType, opts...)
@@ -654,9 +654,9 @@ func TestExternalParentOutputs_Caches(t *testing.T) {
 		})
 	}
 
-	t.Run("an active caller reads again after every cancelled leader", func(t *testing.T) {
+	t.Run("a caller's own context-shaped read failure comes back after one read", func(t *testing.T) {
 		s := newExternalOutputsStore(t)
-		reader := &cancelledReads{Store: s.externalStore, cancelled: 2}
+		reader := &cancelledReads{Store: s.externalStore, cancelled: 1}
 		s.externalStore = reader
 		s.externalOutputsCache = util.NewExpiringConcurrentCacheWithMaxWeight[outpointsCacheKey, *externalOutputs](10*time.Second, 1<<20, (*externalOutputs).heldBytes)
 		t.Cleanup(s.externalOutputsCache.Stop)
@@ -665,10 +665,10 @@ func TestExternalParentOutputs_Caches(t *testing.T) {
 		parentHash := *parent.TxIDChainHash()
 		require.NoError(t, s.externalStore.Set(ctx, parentHash[:], fileformat.FileTypeTx, parent.ExtendedBytes()))
 
-		outputs, err := s.externalParentOutputs(ctx, parentHash, postGenesisHeight)
-		require.NoError(t, err)
-		require.NotNil(t, outputs.output(0))
-		require.Equal(t, int32(3), reader.reads.Load(), "two cancelled reads, then one that succeeds")
+		// As an HTTP client timeout reads, while this caller's own context is live.
+		_, err := s.externalParentOutputs(ctx, parentHash, postGenesisHeight)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Equal(t, int32(1), reader.reads.Load(), "a read this caller led is not retried")
 	})
 
 	t.Run("an active caller retries after the cache leader is cancelled", func(t *testing.T) {

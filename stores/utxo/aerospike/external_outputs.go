@@ -193,12 +193,17 @@ func (s *Store) externalParentOutputs(ctx context.Context, previousTxHash chainh
 	}
 
 	for {
-		outputs, err := s.externalOutputsCache.GetOrSet(key, fetch)
-		if err == nil || ctx.Err() != nil || !(errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		led := false
+		outputs, err := s.externalOutputsCache.GetOrSet(key, func() (*externalOutputs, bool, error) {
+			led = true
+			return fetch()
+		})
+
+		if err == nil || led || ctx.Err() != nil || !(errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
 			return outputs, err
 		}
-		// A cancelled cache leader passed its error to this still-active caller.
-		// Its flight has ended, so read again, however many leaders were cancelled.
+		// Another caller led the read and was cancelled, handing its error to this
+		// still-active caller. Its flight has ended, so read again.
 	}
 }
 
