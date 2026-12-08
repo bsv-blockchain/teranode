@@ -2045,9 +2045,15 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 
 		// Only a write that left records unmarked and found nothing else (model.MinedWriteIncompleteKey),
 		// and whose records name no unstored block: such an id is a heal cut part way, which only the
-		// failure path below finishes.
+		// failure path below finishes. A failed lookup is returned as it is, so the worker retries the
+		// run without the heal, which would add records the stored rows do not hold.
 		if hasErrorMarker(err, model.MinedWriteIncompleteKey) {
-			if unstored, idsErr := u.recordsNameAnUnstoredBlock(ctx, queried.ids()); idsErr == nil && !unstored {
+			unstored, idsErr := u.recordsNameAnUnstoredBlock(ctx, queried.ids())
+			if idsErr != nil {
+				return errors.NewServiceError("[setTxMined][%s] checking the block ids the block's records name", block.Hash().String(), idsErr)
+			}
+
+			if !unstored {
 				if marked, markErr := u.markMinedIfLaneRowsStored(ctx, block, blockHeaderMeta); markErr != nil || marked {
 					return markErr
 				}

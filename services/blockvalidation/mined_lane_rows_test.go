@@ -117,10 +117,20 @@ func (s *minedResultUtxoStore) SetMinedMulti(ctx context.Context, hashes []*chai
 	return ids, nil
 }
 
-// ancestorCheckChain answers the mined write's check against older blocks with no ancestor and err.
+// ancestorCheckChain answers the mined write's check against older blocks with no ancestor and err,
+// and fails every lookup of a block by id with lookupErr when it is set.
 type ancestorCheckChain struct {
 	blockchain.ClientI
-	err error
+	err       error
+	lookupErr error
+}
+
+func (c *ancestorCheckChain) GetBlockByID(ctx context.Context, id uint64) (*model.Block, error) {
+	if c.lookupErr != nil {
+		return nil, c.lookupErr
+	}
+
+	return c.ClientI.GetBlockByID(ctx, id)
 }
 
 func (c *ancestorCheckChain) CheckBlockIsAncestorOfBlock(context.Context, []uint32, *chainhash.Hash) (bool, error) {
@@ -637,6 +647,8 @@ func TestMinedStepRowsRule(t *testing.T) {
 		allUnder  bool
 		absentInc float64
 		failures  float64
+		// notHealed is whether the run's error must not lead the worker to the heal.
+		notHealed bool
 	}{
 		{
 			name:     "a block whose lane bitmaps files hold no position",
@@ -712,6 +724,17 @@ func TestMinedStepRowsRule(t *testing.T) {
 				f.bv.blockchainClient = &ancestorCheckChain{ClientI: f.bv.blockchainClient}
 			},
 			rows: true,
+		},
+		{
+			// The heal would write the unmarked record, which the stored rows do not hold.
+			name: "a block whose rows are stored at mined_set generation 0, a failed lookup of a block id its records name, is not marked or healed",
+			prepare: func(t *testing.T, f quickLaneCommitFixture) {
+				storeWithRowsButNoCoinbaseRow(t, f)
+				f.bv.utxoStore = &minedResultUtxoStore{Store: f.bv.utxoStore, extra: 1 << 30, replace: true}
+				f.bv.blockchainClient = &ancestorCheckChain{ClientI: f.bv.blockchainClient, lookupErr: errors.NewServiceError("the block lookup is down")}
+			},
+			rows:      true,
+			notHealed: true,
 		},
 		{
 			// A row insert that the stored rows refuse at generation 0 keeps those rows.
@@ -794,6 +817,10 @@ func TestMinedStepRowsRule(t *testing.T) {
 			err := f.bv.setTxMinedStatus(context.Background(), f.block.Hash())
 
 			require.Equal(t, c.mined, err == nil, "%v", err)
+
+			if c.notHealed {
+				require.False(t, hasErrorMarker(err, minedStatusNotWrittenKey), "%v", err)
+			}
 			require.Equal(t, c.mined, blockMined(t, f))
 
 			coinbase, others := splitCoinbaseRows(storedRows(t, f))
