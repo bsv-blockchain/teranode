@@ -332,7 +332,9 @@ func (s *SQL) insertLaneMapRowsTx(ctx context.Context, tx *sql.Tx, blockID uint3
 // height, and the next calculation starts from an older floor, or from position 1, and folds the
 // row. It also adds one to the late-rows count, so a floor computed before it, which may have read
 // the deleted floor or folded the block with no rows, is refused (InsertLaneFloors). Every anchor is
-// at least 100 below a stored block, so no other insert can be late for a floor. In normal running a
+// at least 100 below a stored block, so no other insert can be late for a floor. An insert found
+// shallow that turns deep before it commits is safe too: the mined step sets the block's mined_set
+// only after its rows commit, and the calculator refuses a block without it. In normal running a
 // block's rows go in near the tip, and this is one query that finds the block shallow.
 func (s *SQL) markLateRows(ctx context.Context, tx *sql.Tx, blockID uint32, rows []lane.MapRow) error {
 	var height, highest int64

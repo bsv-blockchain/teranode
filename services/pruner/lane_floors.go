@@ -18,19 +18,27 @@ import (
 //
 // Take a cycle at tip 1,450. The newest multiple of 144 at or below it is 1,440, so the anchor is
 // the tip's ancestor at 1,340, the settle depth (100) below 1,440. Later cycles compute nothing until
-// the tip reaches 1,584. Every writer, and the same writer after a restart, picks the anchor at 1,340
-// for that period, so a second write of a period finds its floors stored and writes nothing.
+// the tip reaches 1,584. Every writer, and the same writer after a restart, picks height 1,340 for
+// that period, and the same block there whenever their tips share that ancestor, so a second write
+// of a period finds its floors stored and writes nothing. A reorg deeper than the anchor after a
+// period's floors are stored leaves that period's floors on the old chain; the next period computes
+// on the new one from its own ancestors' floors.
 //
 // The writer reads the late-rows count before it computes and passes it with the floors. A row
 // insert at least 100 blocks deep bumps the count and deletes the floors above its block, and the
 // store refuses floors computed before that bump. The next cycle computes again.
 //
 // A failed run never holds back the cycle's deletes: it is logged and counted, and the next cycle
-// tries the period again. A lane whose floor cannot be made keeps its older floor until the next
-// period; the others are stored.
+// tries the period again. The floor insert waits at most laneFloorInsertTimeout for the store's
+// floor lock, so a stuck lock holder cannot stop the deletes either. A lane whose floor cannot be
+// made keeps its older floor until the next period; the others are stored.
 
 // laneFloorPeriod is how many blocks apart floors are computed: once a day.
 const laneFloorPeriod uint32 = 144
+
+// laneFloorInsertTimeout bounds the floor insert, which waits on the store's floor lock behind any
+// late row insert or other floor writer. A var so a test can shorten it.
+var laneFloorInsertTimeout = time.Minute
 
 // The lane floor writer's outcomes per lane, the outcome label of teranode_pruner_lane_floors_total.
 const (
@@ -133,7 +141,10 @@ func (s *Server) computeAndInsertLaneFloors(ctx context.Context, sig pruneSignal
 	}
 
 	if len(changed) > 0 {
-		if err = s.blockchainClient.InsertLaneFloors(ctx, &anchor, lateRows, changed); err != nil {
+		insertCtx, cancel := context.WithTimeout(ctx, laneFloorInsertTimeout)
+		defer cancel()
+
+		if err = s.blockchainClient.InsertLaneFloors(insertCtx, &anchor, lateRows, changed); err != nil {
 			return nil, anchor, errors.NewServiceError("storing %d lane floors at anchor %s", len(changed), anchor.String(), err)
 		}
 	}

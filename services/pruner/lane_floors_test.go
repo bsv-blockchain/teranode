@@ -218,15 +218,15 @@ func mustID(t *testing.T, c *floorChain, height uint32) uint32 {
 	return meta.ID
 }
 
-// The cycle stores its floors before its first delete. A floor run that fails is counted and
-// leaves the deletes to run, and the next cycle tries the period again.
+// The cycle stores its floors before its first delete. A floor insert stuck on the floor lock times
+// out, is counted and leaves the deletes to run, and the next cycle tries the period again.
 func TestLaneFloorsAreStoredBeforeTheCycleDeletes(t *testing.T) {
 	c := newFloorChain(t, 150)
 
 	var (
 		mu    sync.Mutex
 		order []string
-		fail  atomic.Bool
+		hang  atomic.Bool
 	)
 
 	note := func(what string) {
@@ -238,10 +238,11 @@ func TestLaneFloorsAreStoredBeforeTheCycleDeletes(t *testing.T) {
 
 	client := &floorClient{ClientI: c.client}
 	client.insert = func(ctx context.Context, anchor *chainhash.Hash, lateRows uint64, floors []lane.Floor) error {
-		if fail.Load() {
-			note("floors failed")
+		if hang.Load() {
+			<-ctx.Done()
+			note("floors timed out")
 
-			return errors.NewStorageError("the floor insert failed")
+			return ctx.Err()
 		}
 
 		note("floors")
@@ -249,9 +250,13 @@ func TestLaneFloorsAreStoredBeforeTheCycleDeletes(t *testing.T) {
 		return c.client.InsertLaneFloors(ctx, anchor, lateRows, floors)
 	}
 
+	laneFloorInsertTimeout = 100 * time.Millisecond
+
+	t.Cleanup(func() { laneFloorInsertTimeout = time.Minute })
+
 	pruneSvc := &recordingPruner{calls: make(chan uint32, 4)}
 	s := newFloorServer(client, settings.LaneMigrationShadow)
-	s.prunerService = pruneSvc
+	s.prunerService = &notingPruner{recordingPruner: pruneSvc, note: note}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
@@ -260,25 +265,35 @@ func TestLaneFloorsAreStoredBeforeTheCycleDeletes(t *testing.T) {
 
 	errsBefore := getCounterValue(t, prunerErrors, "lane_floors")
 
-	fail.Store(true)
+	hang.Store(true)
 	s.pruneNotify <- c.sig(145)
 	waitForPrune(t, pruneSvc, 145)
-	note("deletes")
 
 	require.Equal(t, errsBefore+1, getCounterValue(t, prunerErrors, "lane_floors"))
 	require.False(t, s.laneFloorsWritten)
 
-	fail.Store(false)
+	hang.Store(false)
 	s.pruneNotify <- c.sig(146)
 	waitForPrune(t, pruneSvc, 146)
-	note("deletes")
 
 	mu.Lock()
 	defer mu.Unlock()
 
-	require.Equal(t, []string{"floors failed", "deletes", "floors", "deletes"}, order)
+	require.Equal(t, []string{"floors timed out", "deletes", "floors", "deletes"}, order)
 	require.Equal(t, []uint32{44}, c.anchors(t))
 	require.Positive(t, testutil.ToFloat64(prunerLaneFloors.WithLabelValues(laneFloorWritten)))
+}
+
+// notingPruner notes each delete pass as it starts.
+type notingPruner struct {
+	*recordingPruner
+	note func(string)
+}
+
+func (n *notingPruner) Prune(ctx context.Context, height uint32, hash string) (int64, error) {
+	n.note("deletes")
+
+	return n.recordingPruner.Prune(ctx, height, hash)
 }
 
 func waitForPrune(t *testing.T, pruneSvc *recordingPruner, height uint32) {
