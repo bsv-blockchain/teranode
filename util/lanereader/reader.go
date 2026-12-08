@@ -672,7 +672,7 @@ func (r *Reader) build(ctx context.Context, tip chainhash.Hash, base *lane.Index
 				}
 
 				// A folded block is remembered from keepFrom up, so its late rows can be given to it.
-				if len(rows[k-done]) == 0 && pending[k-done] && m.TxCount > 0 && (m.Height > anchorHeight || m.Height >= keepFrom) {
+				if waitsForRows(m, rows[k-done], pending[k-done]) && (m.Height > anchorHeight || m.Height >= keepFrom) {
 					due[m.ID] = *hs[k].Hash()
 				}
 
@@ -852,12 +852,21 @@ func (r *Reader) load(ctx context.Context, idx *lane.Index, headers []*model.Blo
 			return err
 		}
 
-		if due != nil && len(rows[i]) == 0 && pending[i] && metas[i].TxCount > 0 {
+		if due != nil && waitsForRows(metas[i], rows[i], pending[i]) {
 			due[metas[i].ID] = *h.Hash()
 		}
 	}
 
 	return nil
+}
+
+// waitsForRows reports whether a block read with no rows is read again (rereadInto): one whose
+// mined step had not finished (pending), or one of several transactions whose mined_set the read
+// trusted from the header batch, which a mined-set reset during the read may have made stale. The
+// reread drops the second kind once it finds the same mined_set write around its own read. A block
+// of only its coinbase had its mined_set checked around the read (readRows).
+func waitsForRows(m *model.BlockHeaderMeta, rows []lane.MapRow, pending bool) bool {
+	return len(rows) == 0 && m.TxCount > 0 && (pending || m.TxCount > 1)
 }
 
 // dueFor is the map of blocks waiting for rows of idx, the main index or the side index, and nil
