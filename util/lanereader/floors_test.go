@@ -269,7 +269,8 @@ func TestComputeFloorsNeverPassesAHandedOverTail(t *testing.T) {
 }
 
 // Rows of a fork block and of a block the rewind tool deleted are not on the anchor's chain, so
-// they settle nothing, and a floor anchored on a fork is not used.
+// they settle nothing, and a floor anchored on a fork is not used: lane 7 is rebuilt from genesis
+// even though lane 9's floor would stop the walk above its rows.
 func TestComputeFloorsUsesOnlyTheAnchorsChain(t *testing.T) {
 	engines(t, func(t *testing.T, store blockchainstore.Store) {
 		c := newChain(t, store)
@@ -284,9 +285,12 @@ func TestComputeFloorsUsesOnlyTheAnchorsChain(t *testing.T) {
 		// A floor on the fork that claims everything below 5,000 settled.
 		require.NoError(t, store.InsertLaneFloors(ctx, fork.id, 0, []lane.Floor{{Lane: 7, Position: 5_000}}))
 
-		a := c.minedLine(b2, 2)
+		above := c.mined(b2)
+		require.NoError(t, store.InsertLaneFloors(ctx, above.id, 0, []lane.Floor{{Lane: 9, Position: 1}}))
+		a := c.mined(above)
 
 		got := computeFloors(t, c.store, a)
+		require.Equal(t, above.id, got[9].Prev.AnchorBlockID)
 		require.Nil(t, got[7].Prev)
 		require.Equal(t, uint64(1_301), got[7].Position)
 		require.Equal(t, span(1_001, 1_200), listed(t, got[7].Floor))
@@ -297,27 +301,6 @@ func TestComputeFloorsUsesOnlyTheAnchorsChain(t *testing.T) {
 
 		_, err = ComputeFloors(ctx, c.store, a.hash)
 		require.ErrorContains(t, err, "is invalid")
-	})
-}
-
-// A lane whose every floor is on a fork is rebuilt from the whole chain, even when another lane's
-// valid floor would stop the walk above the lane's rows.
-func TestComputeFloorsRebuildsALaneWhoseFloorsAreAllOnAFork(t *testing.T) {
-	engines(t, func(t *testing.T, store blockchainstore.Store) {
-		c := newChain(t, store)
-		ctx := context.Background()
-
-		b1 := c.mined(nil, takes(t, 7, span(1, 1_000)...))
-		fork := c.mined(nil)
-		require.NoError(t, store.InsertLaneFloors(ctx, fork.id, 0, []lane.Floor{{Lane: 7, Position: 5_000}}))
-
-		b2 := c.mined(b1, takes(t, 9, span(1, 10)...))
-		require.NoError(t, store.InsertLaneFloors(ctx, b2.id, 0, []lane.Floor{{Lane: 9, Position: 11}}))
-
-		got := computeFloors(t, c.store, c.minedLine(b2, 2))
-		require.Equal(t, b2.id, got[9].Prev.AnchorBlockID)
-		require.Nil(t, got[7].Prev)
-		require.Equal(t, uint64(1_001), got[7].Position)
 	})
 }
 
