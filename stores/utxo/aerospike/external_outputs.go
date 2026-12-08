@@ -96,6 +96,51 @@ func (e *externalOutputs) tx() *bt.Tx {
 	return tx
 }
 
+// onceScriptBytes is the script length from which oncePerIndex answers an index once. Below it
+// each input keeps its own copy, under 200 bytes with the output and slice header around it, and
+// P2PKH, P2SH and P2PK scripts are all shorter, so a consolidation spending thousands builds no map.
+const onceScriptBytes = 128
+
+// oncePerIndex returns a lookup that answers an index whose script output copies, and is at least
+// onceScriptBytes, once, handing every later lookup of it the same output. Without it many inputs
+// claiming one output each held their own copy: about 100,000 sendrawtransaction inputs on one
+// script just under sharedScriptBytes held 6 to 8 GiB.
+func (e *externalOutputs) oncePerIndex() func(vout uint32) *bt.Output {
+	var answered map[uint32]*bt.Output
+
+	return func(vout uint32) *bt.Output {
+		if !e.copiesScript(vout) {
+			return e.output(vout)
+		}
+
+		if out, ok := answered[vout]; ok {
+			return out
+		}
+
+		out := e.output(vout)
+
+		if answered == nil {
+			answered = make(map[uint32]*bt.Output)
+		}
+
+		answered[vout] = out
+
+		return out
+	}
+}
+
+// copiesScript reports whether output copies vout's script out of the slab and the script is at
+// least onceScriptBytes.
+func (e *externalOutputs) copiesScript(vout uint32) bool {
+	if e == nil || uint64(vout) >= uint64(len(e.slots)) {
+		return false
+	}
+
+	length := e.slots[vout].length
+
+	return length != absentOutput && length >= onceScriptBytes && length < sharedScriptBytes
+}
+
 // Sizes heldBytes counts: one table entry and a map entry for a large script.
 const (
 	externalOutputSlotBytes  = 24
@@ -272,17 +317,20 @@ func decodedScript(out *bt.Output) []byte {
 	return *out.LockingScript
 }
 
-// blobCursor reads fields out of a blob held in memory. A read past the end sets short and
-// returns nothing, so a parse runs to its end and checks short once.
+// blobCursor reads fields out of a blob held in memory. A read past the end, or a varint
+// that is not minimally encoded, sets short, moves pos to the end and returns nothing, so a parse
+// runs to its end and checks short once. nonMinimal says which of the two stopped it.
 type blobCursor struct {
-	blob  []byte
-	pos   int
-	short bool
+	blob       []byte
+	pos        int
+	short      bool
+	nonMinimal bool
 }
 
 func (c *blobCursor) take(n uint64) []byte {
 	if c.short || n > uint64(len(c.blob)-c.pos) {
 		c.short = true
+		c.pos = len(c.blob)
 
 		return nil
 	}
@@ -293,30 +341,65 @@ func (c *blobCursor) take(n uint64) []byte {
 	return c.blob[start:c.pos]
 }
 
+// varInt reads a varint and refuses one wider than its value needs, as bt.VarInt.ReadFrom
+// does, so the decoding reader and this parse agree on a blob with a varint written too wide.
+// The one-byte form, nearly every varint in a transaction, is read here without a call.
 func (c *blobCursor) varInt() uint64 {
+	if pos := c.pos; pos < len(c.blob) {
+		if value := c.blob[pos]; value < 0xfd {
+			c.pos = pos + 1
+
+			return uint64(value)
+		}
+	}
+
+	return c.wideVarInt()
+}
+
+// wideVarInt reads a varint whose prefix is 0xfd, 0xfe or 0xff, for varInt.
+func (c *blobCursor) wideVarInt() uint64 {
 	prefix := c.take(1)
 	if prefix == nil {
 		return 0
 	}
 
+	var value, least uint64
+
 	switch prefix[0] {
 	case 0xfd:
-		if b := c.take(2); b != nil {
-			return uint64(binary.LittleEndian.Uint16(b))
+		b := c.take(2)
+		if b == nil {
+			return 0
 		}
+
+		value, least = uint64(binary.LittleEndian.Uint16(b)), 0xfd
 	case 0xfe:
-		if b := c.take(4); b != nil {
-			return uint64(binary.LittleEndian.Uint32(b))
+		b := c.take(4)
+		if b == nil {
+			return 0
 		}
+
+		value, least = uint64(binary.LittleEndian.Uint32(b)), math.MaxUint16+1
 	case 0xff:
-		if b := c.take(8); b != nil {
-			return binary.LittleEndian.Uint64(b)
+		b := c.take(8)
+		if b == nil {
+			return 0
 		}
+
+		value, least = binary.LittleEndian.Uint64(b), math.MaxUint32+1
 	default:
 		return uint64(prefix[0])
 	}
 
-	return 0
+	if value < least {
+		c.short = true
+		c.nonMinimal = true
+		c.pos = len(c.blob)
+
+		return 0
+	}
+
+	return value
 }
 
 func (c *blobCursor) remaining() uint64 {
@@ -422,10 +505,25 @@ func txBlobOutputs(key chainhash.Hash, blob []byte, creationHeight, genesisHeigh
 	}
 
 	if c.short || outputCount > c.remaining()/minOutputBytes {
-		return nil, 0, errors.NewStorageError("[readExternalOutputs][%s] could not read tx from stream: blob ends before its outputs", key.String())
+		return nil, 0, txBlobFault(key, c, "blob ends before its outputs")
 	}
 
 	h.writeVarInt(outputCount)
+
+	// The outputs are walked once before the table is sized, so a corrupt count that the blob
+	// does not hold is refused before a table of that many entries is allocated.
+	outputsStart := c.pos
+
+	for i := uint64(0); i < outputCount && !c.short; i++ {
+		c.take(8)
+		c.take(c.varInt())
+	}
+
+	if c.short {
+		return nil, 0, txBlobFault(key, c, "blob ends before its outputs")
+	}
+
+	c.pos = outputsStart
 
 	slots := make([]externalOutputSlot, outputCount)
 
@@ -460,7 +558,7 @@ func txBlobOutputs(key chainhash.Hash, blob []byte, creationHeight, genesisHeigh
 // kept scripts out of blob, so the blob is garbage once this returns.
 func finishTxBlob(key chainhash.Hash, h *txHasher, c *blobCursor, slots []externalOutputSlot, blob []byte, kept int) (*externalOutputs, int, error) {
 	if c.short {
-		return nil, 0, errors.NewStorageError("[readExternalOutputs][%s] could not read tx from stream: blob is truncated", key.String())
+		return nil, 0, txBlobFault(key, c, "blob is truncated")
 	}
 
 	first := h.h.Sum(nil)
@@ -469,6 +567,15 @@ func finishTxBlob(key chainhash.Hash, h *txHasher, c *blobCursor, slots []extern
 	}
 
 	return packSlots(slots, blobScripts(slots, blob), false), kept, nil
+}
+
+// txBlobFault is the storage fault for a transaction blob the parse stopped in, saying why.
+func txBlobFault(key chainhash.Hash, c *blobCursor, short string) error {
+	if c.nonMinimal {
+		return errors.NewStorageError("[readExternalOutputs][%s] could not read tx from stream: a varint is not minimally encoded", key.String())
+	}
+
+	return errors.NewStorageError("[readExternalOutputs][%s] could not read tx from stream: %s", key.String(), short)
 }
 
 // keptSlot applies the era rule create used (utxo.ShouldStoreOutputAsUTXO) to one output whose

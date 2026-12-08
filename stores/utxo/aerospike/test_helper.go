@@ -63,12 +63,48 @@ import (
 	"github.com/bsv-blockchain/go-batcher/v2/completion"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
 )
+
+// SpendInputsWithLanePosition spends only tx's inputs at the given indexes, each slot naming
+// position, and nothing else: no rollback, no counting. It stages what a validator that died
+// partway through its spends leaves, for tests of two validators racing on one transaction.
+func (s *Store) SpendInputsWithLanePosition(ctx context.Context, tx *bt.Tx, blockHeight uint32, position uint64, inputs ...int) ([]*utxo.Spend, error) {
+	all, err := utxo.GetSpends(tx)
+	if err != nil {
+		return nil, err
+	}
+
+	group := completion.NewGroup(int32(len(inputs))) //nolint:gosec // a test's handful of inputs
+	items := make([]*batchSpend, 0, len(inputs))
+	spends := make([]*utxo.Spend, 0, len(inputs))
+
+	for _, i := range inputs {
+		item := &batchSpend{spend: all[i], blockHeight: blockHeight, group: group, lanePos: position}
+		items = append(items, item)
+		spends = append(spends, all[i])
+	}
+
+	s.enqueueSpendItems(ctx, items)
+
+	if err := group.Wait(ctx, s.spendWaitTimeout()); err != nil {
+		return nil, err
+	}
+
+	for _, sp := range spends {
+		if sp.Err != nil {
+			return spends, errors.NewProcessingError("spend of %s:%d", sp.TxID, sp.Vout, sp.Err)
+		}
+	}
+
+	return spends, nil
+}
 
 // SetClient was implemented to facilitate testing
 func (s *Store) SetClient(c *uaerospike.Client) {

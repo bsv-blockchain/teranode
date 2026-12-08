@@ -215,6 +215,11 @@ type Store struct {
 	// counted (countLaneParentPositions).
 	laneParentReplies atomic.Bool
 
+	// laneSlotReplies is whether the server reports, in the reply to a repeated spend by the same
+	// spender, the position the slot holds, which the same start-up probe checks. Without it two
+	// validators racing on one transaction cannot converge on one position (utxo.AdoptedLanePosition).
+	laneSlotReplies atomic.Bool
+
 	// conflictWALScans counts this store's WAL reads that scanned the set, as the process-wide
 	// metric does for every store.
 	conflictWALScans atomic.Int64
