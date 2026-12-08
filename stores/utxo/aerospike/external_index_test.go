@@ -666,7 +666,9 @@ func TestParentOutputsForValidation_ReadsA20FileByPosition(t *testing.T) {
 
 		reread := reads("indexed_reread_whole")
 
-		lookup(t, parentHash, last+1)
+		// The whole read re-hashes the file against its key, and this file is no longer that transaction.
+		answers := lookup(t, parentHash, last+1)
+		require.True(t, errors.Is(answers[0].Err, errors.ErrStorageError), "got %v", answers[0].Err)
 		require.Greater(t, reads("indexed_reread_whole"), reread)
 		require.True(t, warnings.saw(fmt.Sprintf("[%s] output %d of the 2.0 file and its utxo slot disagree", parentHash, last+1)), "the output is named")
 	})
