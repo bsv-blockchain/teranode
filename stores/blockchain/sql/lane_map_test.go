@@ -1026,6 +1026,7 @@ func TestLaneFloorsInsertAndRead(t *testing.T) {
 		// Retries: the same floors write nothing, a differing one fails and adds no other lane.
 		require.NoError(t, s.InsertLaneFloors(ctx, anchor1, []lane.Floor{lane200, lane7}))
 		require.Error(t, s.InsertLaneFloors(ctx, anchor1, []lane.Floor{{Lane: 9, Position: 10}, {Lane: 7, Position: 200_000_000, Listed: listedOf(t, 1_200)}}))
+		require.Equal(t, 0, countRows(t, s, `SELECT count(*) FROM lane_floor WHERE anchor_block_id = $1 AND lane = 9`, int64(anchor1)), "a failed floor batch leaves lane 9 unwritten")
 		require.Error(t, s.InsertLaneFloors(ctx, anchor1, []lane.Floor{{Lane: 200, Position: 5_001}}))
 
 		// A later call adds a lane at the same anchor, and block 2 anchors a newer lane 7 floor.
