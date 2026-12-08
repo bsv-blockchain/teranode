@@ -72,7 +72,10 @@ var commandHelp = map[string]string{
 	"audit-mined-set":         "List blocks stored with mined_set true whose transactions lack the block id or are still locked (read-only; remedy is a resync)",
 	"prepare-lane-schema":     "Install the UTXO store's lane columns, empty, at lane migration step off (node must be stopped)",
 	"free-spent-output":       "Free one output still spent by a transaction the UTXO store has no record of (the error 78 stall; see --help)",
+	"trim-external-txs":       "Convert the aerospike store's large-transaction files below the checkpoint to outputs-only files, dropping data outputs nothing can spend (node must be stopped; see --help)",
+	"rewrite-body-records":    "Rewrite the aerospike store's records below the checkpoint without their transaction body, as a create there writes now (node must be stopped; see --help)",
 	clearStuckFlagsCommand:    "Clear the locked and creating flags left on a mined transaction's records, for one transaction or a block (see --help)",
+	repairUnminedCommand:      "List the unmined index, or mark mined the transactions a file maps to main-chain blocks (see --help)",
 }
 
 // commandLongHelp is printed by <command> --help above the flags, for a command whose
@@ -81,7 +84,10 @@ var commandLongHelp = map[string]string{
 	"audit-mined-set":      minedSetAuditLongHelp,
 	"prepare-lane-schema":  laneSchemaLongHelp,
 	"free-spent-output":    freeSpentOutputLongHelp,
+	"trim-external-txs":    trimExternalTxsLongHelp,
+	"rewrite-body-records": rewriteBodyRecordsLongHelp,
 	clearStuckFlagsCommand: clearStuckFlagsLongHelp,
+	repairUnminedCommand:   repairUnminedLongHelp,
 }
 
 var dangerousCommands = map[string]bool{}
@@ -518,8 +524,14 @@ func Start(args []string, version, commit string) {
 		cmd.Execute = laneSchemaExecute(logger, tSettings, os.Stdout)
 	case "free-spent-output":
 		cmd.Execute = freeSpentOutputExecute(logger, tSettings, registerFreeSpentOutputFlags(cmd.FlagSet), os.Stdout)
+	case "trim-external-txs":
+		cmd.Execute = trimExternalTxsExecute(logger, tSettings, registerTrimExternalTxsFlags(cmd.FlagSet), os.Stdout)
+	case "rewrite-body-records":
+		cmd.Execute = rewriteBodyRecordsExecute(logger, tSettings, registerRewriteBodyRecordsFlags(cmd.FlagSet), os.Stdout)
 	case clearStuckFlagsCommand:
 		cmd.Execute = clearStuckFlagsExecute(logger, tSettings, registerClearStuckFlagsFlags(cmd.FlagSet), os.Stdout)
+	case repairUnminedCommand:
+		cmd.Execute = repairUnminedExecute(logger, tSettings, registerRepairUnminedFlags(cmd.FlagSet), os.Stdout)
 	case "validate-utxo-set":
 		verbose := cmd.FlagSet.Bool("verbose", false, "verbose output showing individual UTXOs")
 

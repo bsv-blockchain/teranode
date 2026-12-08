@@ -148,6 +148,14 @@ type BlockAssembly struct {
 	// write failed. Nil when a BlockAssembly is built without New.
 	lateAnnounce chan chainhash.Hash
 
+	// storedSet is the set of subtree roots whose files are stored, shared with the subtree
+	// processor, which cuts its templates at it. Nil unless blockassembly_storedPrefixTemplate is on.
+	storedSet *subtreeprocessor.StoredSet
+
+	// storeQueue takes the subtree processor's store requests in place of newSubtreeChan, so that
+	// none of them blocks it. Nil unless blockassembly_storedPrefixTemplate is on.
+	storeQueue *subtreeprocessor.StoreQueue
+
 	// blockSubmissionChan handles block submission requests
 	blockSubmissionChan chan *BlockSubmissionRequest
 
@@ -388,6 +396,15 @@ func (ba *BlockAssembly) Init(ctx context.Context) (err error) {
 	txMetaEvictor := subtreeprocessor.NewTxMetaEvictor(ba.logger, ba.txMetaProducer)
 
 	assemblerOpts := []BlockAssemblerOption{WithTxMetaEvictor(txMetaEvictor), WithRetainedSubtrees(ba.retainedSubtrees)}
+
+	// one set, written by the store workers and read by the subtree processor
+	if ba.settings.BlockAssembly.StoredPrefixTemplate {
+		ba.storedSet = subtreeprocessor.NewStoredSet()
+		assemblerOpts = append(assemblerOpts, WithStoredSet(ba.storedSet))
+
+		ba.storeQueue = subtreeprocessor.NewStoreQueue(uint64(max(ba.settings.BlockAssembly.StoreQueueMaxMB, 0)) << 20)
+		assemblerOpts = append(assemblerOpts, WithStoreQueue(ba.storeQueue))
+	}
 
 	// at utxostore_laneMigration shadow the subtree processor keeps each chained subtree's lane
 	// bitmaps here, for the rows of the blocks this node mines (lane_rows.go)
@@ -656,6 +673,12 @@ type subtreeStorageResult struct {
 // runNewSubtreeListener handles incoming requests for new subtrees.
 // It uses a worker pool for parallel storage and ensures notifications are sent in order.
 func (ba *BlockAssembly) runNewSubtreeListener(ctx context.Context, newSubtreeChan <-chan subtreeprocessor.NewSubtreeRequest, subtreeRetryChan chan *subtreeRetrySend) {
+	if ba.storeQueue != nil {
+		ba.runStoreQueueListener(ctx, subtreeRetryChan)
+
+		return
+	}
+
 	numWorkers := ba.settings.BlockAssembly.SubtreeStorageWorkers
 	if numWorkers <= 0 {
 		numWorkers = 4
@@ -670,7 +693,7 @@ func (ba *BlockAssembly) runNewSubtreeListener(ctx context.Context, newSubtreeCh
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			ba.subtreeStorageWorker(ctx, workChan, subtreeRetryChan, resultChan)
+			ba.subtreeStorageWorker(ctx, func() (*subtreeStorageWork, bool) { work, ok := <-workChan; return work, ok }, subtreeRetryChan, resultChan)
 		}()
 	}
 
@@ -711,15 +734,64 @@ func (ba *BlockAssembly) runNewSubtreeListener(ctx context.Context, newSubtreeCh
 	}
 }
 
-// subtreeStorageWorker processes subtree storage work items in parallel.
-func (ba *BlockAssembly) subtreeStorageWorker(ctx context.Context, workChan <-chan *subtreeStorageWork, subtreeRetryChan chan *subtreeRetrySend, resultChan chan<- *subtreeStorageResult) {
-	for work := range workChan {
+// runStoreQueueListener is the listener with blockassembly_storedPrefixTemplate on: the workers take
+// requests from the store queue themselves, which gives each its sequence number at pickup, so a
+// request the queue drops before pickup leaves no gap for the in-order sender to wait on.
+func (ba *BlockAssembly) runStoreQueueListener(ctx context.Context, subtreeRetryChan chan *subtreeRetrySend) {
+	numWorkers := ba.settings.BlockAssembly.SubtreeStorageWorkers
+	if numWorkers <= 0 {
+		numWorkers = 4
+	}
+
+	resultChan := make(chan *subtreeStorageResult, numWorkers*2)
+
+	var wg sync.WaitGroup
+	for i := 0; i < numWorkers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ba.subtreeStorageWorker(ctx, func() (*subtreeStorageWork, bool) {
+				request, seq, ok := ba.storeQueue.Take(ctx)
+
+				return &subtreeStorageWork{seq: seq, request: request}, ok
+			}, subtreeRetryChan, resultChan)
+		}()
+	}
+
+	notifyDone := make(chan struct{})
+	go func() {
+		defer close(notifyDone)
+		ba.subtreeNotificationSender(ctx, resultChan)
+	}()
+
+	<-ctx.Done()
+	ba.logger.Infof("Stopping subtree listener")
+	wg.Wait()
+	close(resultChan)
+	<-notifyDone
+}
+
+// subtreeStorageWorker processes subtree storage work items in parallel, each taken from next until
+// it reports false.
+func (ba *BlockAssembly) subtreeStorageWorker(ctx context.Context, next func() (*subtreeStorageWork, bool), subtreeRetryChan chan *subtreeRetrySend, resultChan chan<- *subtreeStorageResult) {
+	for work, ok := next(); ok; work, ok = next() {
 		select {
 		case <-ctx.Done():
 			work.request.Done()
 
 			return
 		default:
+		}
+
+		// Nothing to store: announce a subtree that is stored, in order with the others.
+		if work.request.AnnounceOnly {
+			select {
+			case resultChan <- &subtreeStorageResult{seq: work.seq, request: work.request, storedOK: true}:
+			case <-ctx.Done():
+				return
+			}
+
+			continue
 		}
 
 		result := &subtreeStorageResult{
@@ -772,6 +844,7 @@ func (ba *BlockAssembly) subtreeStorageWorker(ctx context.Context, workChan <-ch
 
 		// Send error back to caller if channel exists.
 		sendCallerErr(ctx, work.request.ErrChan, result.err)
+		work.request.Answered(result.err)
 	}
 }
 
@@ -1176,6 +1249,7 @@ func (ba *BlockAssembly) storeSubtreeMeta(ctx context.Context, subtreeRequest su
 			outcome.metaStored()
 		} else {
 			ba.logger.Errorf("[BlockAssembly:storeSubtreeData][%s] failed to store subtree meta: %s", subtree.RootHash().String(), err)
+			outcome.toRetry()
 			subtreeRetryChan <- &subtreeRetrySend{
 				subtreeHash:      *subtree.RootHash(),
 				subtreeMetaBytes: subtreeMetaBytes,
@@ -1278,6 +1352,9 @@ func (ba *BlockAssembly) storeSubtreeData(ctx context.Context, subtreeRequest su
 	// The typed result of this request, posted to subtreeRequest.Result once its store is settled
 	metaApplicable := subtreeRequest.ParentTxMap != nil && ba.settings.BlockAssembly.StoreTxInpointsForSubtreeMeta
 	outcome := newSubtreeStoreOutcome(subtreeRequest, metaApplicable, ba.lateAnnounce)
+	if ba.storedSet != nil {
+		outcome.track(ba.storedSet, *subtree.RootHash())
+	}
 
 	// At utxostore_laneMigration shadow the subtree's lane bitmaps, kept when the subtree processor
 	// chained it, are written before the subtree file (lane_rows.go).
@@ -1305,15 +1382,26 @@ func (ba *BlockAssembly) storeSubtreeData(ctx context.Context, subtreeRequest su
 
 		if metaApplicable {
 			// Stored means both files: report whether the meta is there, checked only for a caller
-			// that reads the result. A missing one is not rebuilt, which would read the request's maps
-			// after the caller moved on (that needs pinning).
-			if subtreeRequest.Result == nil {
+			// that reads the result or the stored set. A missing one is not rebuilt, unless the stored
+			// set needs it: a subtree whose file landed and whose meta failed is sent again by the
+			// processor and would never reach the set otherwise. The build runs here, before the
+			// caller is answered, so every waiter on ErrChan or Result waits for it: a fork reorg's
+			// store pass waits for every chained subtree, and right after the forward steps a meta is
+			// often still in flight, so the reorg can build it a second time here, and a failed write
+			// can block on a full subtreeRetryChan. The processor's re-send does not wait, and reads
+			// the live maps like every first-write meta build. A reset that clears them supersedes the
+			// request, and the build then ends as cancelled, not failed. It also delays the ordered
+			// announcements behind this request by one meta build; only a re-send, which does not
+			// announce, or a rare late send finds a subtree without its meta.
+			if subtreeRequest.Result == nil && ba.storedSet == nil {
 				outcome.metaAbsent()
 			} else if metaExists, existsErr := ba.subtreeStore.Exists(ctx, subtree.RootHash()[:], fileformat.FileTypeSubtreeMeta); existsErr != nil {
 				ba.logger.Warnf("[BlockAssembly:storeSubtreeData][%s] could not check the subtree meta: %s", subtree.RootHash().String(), existsErr)
 				outcome.fail(errors.NewStorageError("[BlockAssembly:storeSubtreeData][%s] could not check the subtree meta", subtree.RootHash().String(), existsErr))
 			} else if metaExists {
 				outcome.metaStored()
+			} else if ba.storedSet != nil {
+				ba.storeSubtreeMeta(ctx, subtreeRequest, dah, outcome, subtreeRetryChan)
 			} else {
 				outcome.metaAbsent()
 			}
@@ -1384,6 +1472,7 @@ func (ba *BlockAssembly) storeSubtreeData(ctx context.Context, subtreeRequest su
 			ba.logger.Errorf("[BlockAssembly:storeSubtreeData][%s] failed to store subtree: %s", subtree.RootHash().String(), laneBitmapsErr)
 			// settled by the retry, as a failed subtree file write is, or cancelled if the shutdown
 			// keeps it from being queued
+			outcome.toRetry()
 			select {
 			case subtreeRetryChan <- &subtreeRetrySend{
 				subtreeHash:    *subtree.RootHash(),
@@ -1421,6 +1510,7 @@ func (ba *BlockAssembly) storeSubtreeData(ctx context.Context, subtreeRequest su
 				outcome.subtreeStored(true)
 			} else {
 				ba.logger.Errorf("[BlockAssembly:storeSubtreeData][%s] failed to store subtree: %s", subtree.RootHash().String(), err)
+				outcome.toRetry()
 				subtreeRetryChan <- &subtreeRetrySend{
 					subtreeHash:    *subtree.RootHash(),
 					subtreeBytes:   subtreeBytes,
@@ -1629,8 +1719,14 @@ func (ba *BlockAssembly) AddTx(ctx context.Context, req *blockassembly_api.AddTx
 			positions = []uint64{req.GetLanePosition()}
 		}
 
+		nodes := []subtreepkg.Node{{Hash: chainhash.Hash(req.Txid), Fee: req.Fee, SizeInBytes: req.Size}}
+
+		if err = ba.refuseUnpositioned("AddTx", nodes, positions); err != nil {
+			return nil, err
+		}
+
 		if err = ba.addTxBatchWithBackpressure(ctx,
-			[]subtreepkg.Node{{Hash: chainhash.Hash(req.Txid), Fee: req.Fee, SizeInBytes: req.Size}},
+			nodes,
 			[]*subtreepkg.TxInpoints{&txInpoints},
 			req.GetInBlock(),
 			[]uint32{req.ValidatedHeight},
@@ -1942,6 +2038,10 @@ func (ba *BlockAssembly) AddTxBatch(ctx context.Context, batch *blockassembly_ap
 
 	// Add entire batch in one call
 	if !ba.settings.BlockAssembly.Disabled {
+		if err := ba.refuseUnpositioned("AddTxBatch", nodes, positions); err != nil {
+			return nil, err
+		}
+
 		if err := ba.addTxBatchWithBackpressure(ctx, nodes, txInpointsList, batch.GetInBlock(), validatedHeights, positions); err != nil {
 			return nil, err
 		}
@@ -2123,6 +2223,10 @@ func (ba *BlockAssembly) AddTxBatchColumnar(ctx context.Context, req *blockassem
 		txInpointsList[i] = &txInpointsArr[i]
 	}
 
+	if err := ba.refuseUnpositioned("AddTxBatchColumnar", nodes, req.GetLanePositions()); err != nil {
+		return nil, err
+	}
+
 	if err := ba.addTxBatchWithBackpressure(ctx, nodes, txInpointsList, req.GetInBlock(), req.ValidatedHeights, ba.columnarLanePositions(req.GetLanePositions(), txCount)); err != nil {
 		return nil, err
 	}
@@ -2142,11 +2246,67 @@ func (ba *BlockAssembly) keepsLanePositions() bool {
 	return ba.settings != nil && ba.settings.UtxoStore.LaneMigration.Stamps()
 }
 
+// laneService is the service label block assembly counts its strict lane refusals under
+// (lane.CountStrictRefusal).
+const laneService = "blockassembly"
+
+// laneStrict reports whether block assembly refuses a transaction without a valid lane position:
+// strict lane input (settings.UtxoStoreSettings.LaneStrict), at rows and lanes, and at shadow once
+// the historical conversion has finished.
+func (ba *BlockAssembly) laneStrict() bool {
+	return ba.settings != nil && ba.settings.UtxoStore.LaneStrict()
+}
+
+// refuseUnpositioned refuses a handed-over batch under strict lane input when any of its
+// transactions lacks a valid own lane position, or when positions, one per node or nil for none,
+// does not have one per transaction. A transaction without one would leave the lane bitmaps of the
+// subtree it lands in short, and the mined step refuses a block whose rows miss a member, so our
+// own block would never be marked mined. The whole batch is refused, since a batch has one answer:
+// the validator leaves each of its records locked, as for any failed handoff. Nothing requests a
+// reload here: the next unmined reload, at a restart or a reset, reads them again, and under strict
+// it fails while the record without a position is still unrepaired. Below strict it refuses nothing.
+func (ba *BlockAssembly) refuseUnpositioned(handler string, nodes []subtreepkg.Node, positions []uint64) error {
+	if !ba.laneStrict() || len(nodes) == 0 {
+		return nil
+	}
+
+	if positions != nil && len(positions) != len(nodes) {
+		lane.CountStrictRefusal(laneService, lane.StrictHandoffReceived, lane.StrictReasonMalformed, len(nodes))
+		ba.logger.Errorf("[%s] strict lane input refused a batch of %d transactions carrying %d lane positions", handler, len(nodes), len(positions))
+
+		return errors.WrapGRPC(errors.NewProcessingError("[%s] strict lane input: a batch of %d transactions carries %d lane positions", handler, len(nodes), len(positions)))
+	}
+
+	missing := 0
+	first := -1
+
+	for i := range nodes {
+		if positions != nil && lane.Valid(positions[i]) {
+			continue
+		}
+
+		missing++
+
+		if first < 0 {
+			first = i
+		}
+	}
+
+	if missing == 0 {
+		return nil
+	}
+
+	lane.CountStrictRefusal(laneService, lane.StrictHandoffReceived, lane.StrictReasonOwnMissing, missing)
+	ba.logger.Errorf("[%s] strict lane input refused a batch of %d transactions: %d have no valid lane position, the first %s", handler, len(nodes), missing, nodes[first].Hash.String())
+
+	return errors.WrapGRPC(errors.NewProcessingError("[%s] strict lane input: %d of %d transactions have no valid lane position, the first %s", handler, missing, len(nodes), nodes[first].Hash.String()))
+}
+
 // columnarLanePositions returns a columnar batch's lane positions, or nil when block assembly
 // keeps none or the batch carries none. A column that does not have one position per transaction
-// is dropped with a warning: at shadow nothing about lanes may refuse a transaction, so the batch
-// is admitted without positions, and its transactions are counted as without position when their
-// subtree is sealed.
+// is dropped with a warning: below strict lane input nothing about lanes refuses a transaction, so
+// the batch is admitted without positions, and its transactions are counted as without position
+// when their subtree is sealed. Under strict lane input refuseUnpositioned has refused it already.
 func (ba *BlockAssembly) columnarLanePositions(positions []uint64, txCount int) []uint64 {
 	if len(positions) == 0 || !ba.keepsLanePositions() {
 		return nil

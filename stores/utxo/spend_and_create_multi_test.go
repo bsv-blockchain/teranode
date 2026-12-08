@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
@@ -59,6 +60,11 @@ func outOf(tx *bt.Tx, vout uint32) Outpoint {
 type laneRecordingMultiStore struct {
 	positions map[chainhash.Hash]uint64
 	existing  map[chainhash.Hash]bool
+	// failSpend fails a transaction's spend-only call after recording it. With lanesOn, the list
+	// reads an existing record's position back, and onRead runs inside that read.
+	failSpend map[chainhash.Hash]error
+	lanesOn   bool
+	onRead    func()
 
 	mu        sync.Mutex
 	spendLane map[chainhash.Hash]uint64
@@ -77,7 +83,7 @@ func (s *laneRecordingMultiStore) SpendAndCreate(_ context.Context, tx *bt.Tx, _
 		s.spendLane[txid] = o.LanePosition
 		s.mu.Unlock()
 
-		return nil, nil, nil
+		return nil, nil, s.failSpend[txid]
 	}
 
 	if s.existing[txid] {
@@ -87,32 +93,166 @@ func (s *laneRecordingMultiStore) SpendAndCreate(_ context.Context, tx *bt.Tx, _
 	return &meta.Data{LanePosition: s.positions[txid]}, nil, nil
 }
 
-// In a below-checkpoint list, a child of a parent in the list is created in the first wave and
-// spends in the second. The second wave's spends name the position the first wave wrote, so a store
-// that records the spender's position in each parent's slot has it; a child whose record already
-// existed has none to name.
-func TestBelowCheckpointListSpendsNameTheCreatedPosition(t *testing.T) {
-	parent := multiTx(t, 1, 2, outsideOutpoint(1))
-	child := multiTx(t, 2, 1, outOf(parent, 0))
-	existed := multiTx(t, 3, 1, outOf(parent, 1))
+func (s *laneRecordingMultiStore) LanePositionsOn() bool { return s.lanesOn }
 
-	store := &laneRecordingMultiStore{
-		positions: map[chainhash.Hash]uint64{
-			*parent.TxIDChainHash(): lane.Pack(4, 1),
-			*child.TxIDChainHash():  lane.Pack(4, 2),
-		},
-		existing:  map[chainhash.Hash]bool{*existed.TxIDChainHash(): true},
-		spendLane: map[chainhash.Hash]uint64{},
+func (s *laneRecordingMultiStore) BatchDecorate(context.Context, []*UnresolvedMetaData, ...fields.FieldName) error {
+	if s.onRead != nil {
+		s.onRead()
 	}
 
-	_, err := DefaultSpendAndCreateMulti(context.Background(), store, UniformSpendAndCreateMultiWidths(2),
-		[]*bt.Tx{parent, child, existed}, 100, WithBelowCheckpoint())
-	require.NoError(t, err)
+	return nil
+}
 
-	require.Equal(t, map[chainhash.Hash]uint64{
-		*child.TxIDChainHash():   lane.Pack(4, 2),
-		*existed.TxIDChainHash(): lane.None,
-	}, store.spendLane, "only the children of the in-list parent spend in the second wave")
+// groupedLaneRecordingMultiStore is laneRecordingMultiStore for a store that spends a wave in one
+// SpendMulti call. It keeps the transactions of each call, and fails a spend-only call made outside
+// one.
+type groupedLaneRecordingMultiStore struct {
+	*laneRecordingMultiStore
+	t       *testing.T
+	calls   [][]chainhash.Hash
+	onSpend func(context.Context)
+}
+
+func (s *groupedLaneRecordingMultiStore) SpendAndCreate(ctx context.Context, tx *bt.Tx, height uint32, opts ...CreateOption) (*meta.Data, []*Spend, error) {
+	o, err := ParseCreateOptions(opts...)
+	require.NoError(s.t, err)
+	require.False(s.t, o.SpendOnly, "a grouped store's second wave makes no spend-only call of its own")
+
+	return s.laneRecordingMultiStore.SpendAndCreate(ctx, tx, height, opts...)
+}
+
+func (s *groupedLaneRecordingMultiStore) SpendMulti(ctx context.Context, txs []*bt.Tx, height uint32, positions []uint64, opts ...CreateOption) []SpendMultiResult {
+	o, err := ParseCreateOptions(opts...)
+	require.NoError(s.t, err)
+	require.True(s.t, o.IgnoreFlags.RequireParentOutputs, "the second wave's spends require their parents' outputs")
+	if s.onSpend != nil {
+		s.onSpend(ctx)
+	}
+
+	call := make([]chainhash.Hash, len(txs))
+	results := make([]SpendMultiResult, len(txs))
+
+	for k, tx := range txs {
+		call[k] = *tx.TxIDChainHash()
+
+		_, spends, err := s.laneRecordingMultiStore.SpendAndCreate(ctx, tx, height,
+			append(opts[:len(opts):len(opts)], WithSpendOnly(), WithLanePosition(positions[k]))...)
+		results[k] = SpendMultiResult{Spends: spends, Err: err}
+	}
+
+	s.calls = append(s.calls, call)
+
+	return results
+}
+
+// Children of an in-list parent spend in the second wave, naming the position the first wave wrote,
+// in one call on a store that spends many at once. A cancel while the list reads an existing
+// record's position back stops the second wave before any spend.
+func TestBelowCheckpointListSpendsNameTheCreatedPosition(t *testing.T) {
+	for _, cancelled := range []bool{false, true} {
+		for _, grouped := range []bool{false, true} {
+			name := map[bool]string{false: "one call per transaction", true: "one grouped call"}[grouped]
+			if cancelled {
+				name += ", cancelled during the read-back"
+			}
+
+			t.Run(name, func(t *testing.T) {
+				parent := multiTx(t, 1, 2, outsideOutpoint(1))
+				child := multiTx(t, 2, 1, outOf(parent, 0))
+				existed := multiTx(t, 3, 1, outOf(parent, 1))
+
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+
+				recording := &laneRecordingMultiStore{
+					positions: map[chainhash.Hash]uint64{
+						*parent.TxIDChainHash(): lane.Pack(4, 1),
+						*child.TxIDChainHash():  lane.Pack(4, 2),
+					},
+					existing:  map[chainhash.Hash]bool{*existed.TxIDChainHash(): true},
+					failSpend: map[chainhash.Hash]error{*existed.TxIDChainHash(): errors.NewTxInvalidError("refused")},
+					spendLane: map[chainhash.Hash]uint64{},
+					lanesOn:   cancelled,
+				}
+
+				if cancelled {
+					recording.onRead = cancel
+				}
+
+				var store SpendAndCreateMultiStore = recording
+
+				groupedStore := &groupedLaneRecordingMultiStore{laneRecordingMultiStore: recording, t: t}
+				if grouped {
+					store = groupedStore
+				}
+
+				results, err := DefaultSpendAndCreateMulti(ctx, store, UniformSpendAndCreateMultiWidths(2),
+					[]*bt.Tx{parent, child, existed}, 100, WithBelowCheckpoint())
+
+				if cancelled {
+					require.ErrorIs(t, err, context.Canceled)
+					require.Empty(t, recording.spendLane, "no spend-only call")
+					require.Empty(t, groupedStore.calls, "no grouped call")
+					require.Equal(t, SpendAndCreateMultiResult{}, results[1])
+					require.Equal(t, SpendAndCreateMultiResult{}, results[2])
+
+					return
+				}
+
+				require.NoError(t, err)
+				require.NotEqual(t, MultiTxFailed, results[1].Status)
+				require.Equal(t, MultiTxFailed, results[2].Status, "a refused spend fails its own transaction")
+
+				require.Equal(t, map[chainhash.Hash]uint64{
+					*child.TxIDChainHash():   lane.Pack(4, 2),
+					*existed.TxIDChainHash(): lane.None,
+				}, recording.spendLane, "only the children of the in-list parent spend in the second wave")
+
+				if grouped {
+					require.Equal(t, [][]chainhash.Hash{{*child.TxIDChainHash(), *existed.TxIDChainHash()}}, groupedStore.calls)
+				}
+			})
+		}
+	}
+
+	t.Run("cancellation between grouped parts skips unstarted spends", func(t *testing.T) {
+		parent := multiTx(t, 11, 4, outsideOutpoint(11))
+		txs := []*bt.Tx{parent}
+		for i := range 4 {
+			txs = append(txs, multiTx(t, uint32(12+i), 1, outOf(parent, uint32(i))))
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		recording := &laneRecordingMultiStore{
+			positions: map[chainhash.Hash]uint64{},
+			existing:  map[chainhash.Hash]bool{},
+			failSpend: map[chainhash.Hash]error{},
+			spendLane: map[chainhash.Hash]uint64{},
+		}
+		store := &groupedLaneRecordingMultiStore{laneRecordingMultiStore: recording, t: t}
+		store.onSpend = func(callCtx context.Context) {
+			deadline, ok := callCtx.Deadline()
+			require.True(t, ok, "a detached grouped call has a deadline")
+			require.WithinDuration(t, time.Now().Add(time.Second), deadline, 200*time.Millisecond)
+			cancel()
+		}
+
+		saved := spendWaveGroupedChunkSpends
+		spendWaveGroupedChunkSpends = 2
+		t.Cleanup(func() { spendWaveGroupedChunkSpends = saved })
+
+		widths := UniformSpendAndCreateMultiWidths(2)
+		widths.CallBound = time.Second
+		results, err := DefaultSpendAndCreateMulti(ctx, store, widths, txs, 100, WithBelowCheckpoint())
+		require.ErrorIs(t, err, context.Canceled)
+		require.Len(t, store.calls, 1)
+		require.Equal(t, []chainhash.Hash{*txs[1].TxIDChainHash(), *txs[2].TxIDChainHash()}, store.calls[0])
+		for i := 3; i < len(txs); i++ {
+			require.Equal(t, SpendAndCreateMultiResult{}, results[i], "transaction %d did not start spending", i)
+		}
+	})
 }
 
 // listLaneStore is laneRecordingMultiStore's lanes-on cousin: it hands a list the positions in take,
@@ -137,6 +277,8 @@ type listLaneFakeStore struct {
 	repairs   map[chainhash.Hash][]uint64
 	held      map[chainhash.Hash][]uint64
 	own       map[chainhash.Hash]uint64
+	// adopt names the position a combined call's create adopts in place of the proposal.
+	adopt map[chainhash.Hash]uint64
 }
 
 func newListLaneFakeStore(take []uint64, real map[chainhash.Hash]uint64, existing ...*bt.Tx) *listLaneFakeStore {
@@ -191,6 +333,10 @@ func (s *listLaneFakeStore) SpendAndCreate(_ context.Context, tx *bt.Tx, _ uint3
 		return &meta.Data{LanePosition: o.LanePosition}, nil, nil
 	}
 
+	if adopted, ok := s.adopt[txid]; ok {
+		return &meta.Data{LanePosition: adopted}, s.answers(tx), nil
+	}
+
 	return &meta.Data{LanePosition: o.LanePosition}, s.answers(tx), nil
 }
 
@@ -242,9 +388,11 @@ func TestBelowCheckpointListCopiesItsParentsLanePositions(t *testing.T) {
 	repeat := multiTx(t, 8, 1, outOf(parent, 2)) // stored by an earlier attempt of this list
 	quietParent := multiTx(t, 9, 1, outsideOutpoint(5))
 	quietChild := multiTx(t, 10, 1, outOf(quietParent, 0)) // its spend answers no position, as on an older server
+	adoptedParent := multiTx(t, 11, 1, outsideOutpoint(6))
+	adoptedChild := multiTx(t, 12, 1, outOf(adoptedParent, 0)) // its spend answers no position
 
 	taken := []uint64{lane.Pack(4, 1), lane.Pack(4, 2), lane.Pack(4, 3), lane.Pack(4, 4), lane.Pack(4, 5), lane.Pack(4, 6), lane.Pack(4, 7), lane.Pack(4, 8),
-		lane.Pack(4, 9), lane.Pack(4, 10)}
+		lane.Pack(4, 9), lane.Pack(4, 10), lane.Pack(4, 11), lane.Pack(4, 12)}
 	real := map[chainhash.Hash]uint64{
 		*parent.TxIDChainHash(): taken[0],
 		outside.TxID:            lane.Pack(2, 77),
@@ -253,9 +401,10 @@ func TestBelowCheckpointListCopiesItsParentsLanePositions(t *testing.T) {
 	}
 
 	store := newListLaneFakeStore(taken, real, stored, unplaced, repeat)
+	store.adopt = map[chainhash.Hash]uint64{*adoptedParent.TxIDChainHash(): lane.Pack(6, 1)}
 
 	results, err := DefaultSpendAndCreateMulti(context.Background(), store, UniformSpendAndCreateMultiWidths(2),
-		[]*bt.Tx{parent, child, mixed, stored, orphan, unplaced, stray, repeat, quietParent, quietChild}, 100, WithBelowCheckpoint())
+		[]*bt.Tx{parent, child, mixed, stored, orphan, unplaced, stray, repeat, quietParent, quietChild, adoptedParent, adoptedChild}, 100, WithBelowCheckpoint())
 	require.NoError(t, err)
 	require.Equal(t, MultiTxExisted, results[3].Status)
 	require.Equal(t, MultiTxExisted, results[5].Status)
@@ -276,6 +425,8 @@ func TestBelowCheckpointListCopiesItsParentsLanePositions(t *testing.T) {
 		*mixed.TxIDChainHash():  {lane.Pack(2, 77), taken[0]},
 		*orphan.TxIDChainHash(): {lane.Pack(1, 9)},
 		*stray.TxIDChainHash():  nil,
+		// The parent adopted another position, so the copy names one it never held.
+		*adoptedChild.TxIDChainHash(): nil,
 	}, store.repairs, "only the children whose copy the spends contradict or cannot confirm are written again")
 	require.Equal(t, store.created[*stray.TxIDChainHash()].ParentLanePositions, store.held[*stray.TxIDChainHash()],
 		"a removal holds the copy the child was created with")
@@ -288,7 +439,8 @@ func TestBelowCheckpointListCopiesItsParentsLanePositions(t *testing.T) {
 	require.Equal(t, []uint64{taken[8]}, store.created[*quietChild.TxIDChainHash()].ParentLanePositions,
 		"a copy of a parent this list wrote stands without an answer to confirm it")
 
-	require.Equal(t, map[string]int{LaneBurnExists: 3}, store.burns, "the stored transactions' taken positions burn; every created one is on its record")
+	require.Equal(t, map[string]int{LaneBurnExists: 3, LaneBurnAdopted: 1}, store.burns,
+		"the stored transactions' taken positions burn, and so does the adopting parent's; every other created one is on its record")
 }
 
 // Without a store that takes a list's positions, a list runs as before: no create names a position

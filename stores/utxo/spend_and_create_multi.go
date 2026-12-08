@@ -104,9 +104,8 @@ type SpendAndCreateMultiWidths struct {
 }
 
 // defaultSpendAndCreateMultiCallBound is CallBound when none is set: the
-// settings defaults of utxostore_spendWaitTimeout (30s) and
-// utxostore_spendRollbackTimeout (120s).
-const defaultSpendAndCreateMultiCallBound = 150 * time.Second
+// defaults of utxostore_spendWaitTimeout and utxostore_spendRollbackTimeout added.
+const defaultSpendAndCreateMultiCallBound = settings.DefaultSpendWaitTimeout + settings.DefaultSpendRollbackTimeout
 
 // UniformSpendAndCreateMultiWidths returns widths that bound every level and
 // every wave to n calls.
@@ -133,7 +132,7 @@ func SpendAndCreateMultiWidthsFor(tSettings *settings.Settings) SpendAndCreateMu
 		Level:     tSettings.SubtreeValidation.SpendBatcherSize * 2,
 		Create:    belowCheckpointCreateWidth(&tSettings.BlockValidation, &tSettings.UtxoStore),
 		Spend:     tSettings.UtxoStore.SpendBatcherSize * tSettings.UtxoStore.SpendBatcherConcurrency * 2,
-		CallBound: tSettings.UtxoStore.SpendWaitTimeout + tSettings.UtxoStore.SpendRollbackTimeout,
+		CallBound: tSettings.UtxoStore.EffectiveSpendWaitTimeout() + tSettings.UtxoStore.EffectiveSpendRollbackTimeout(),
 	}
 }
 
@@ -466,35 +465,39 @@ func writeCreateThenSpend(ctx context.Context, s SpendAndCreateMultiStore, width
 	existing, storedCopies := existingLanePositions(ctx, s, txids, results, toSpend)
 	lanes.storedCopiesOf(existing, storedCopies)
 
-	notStarted = runDetachedWave(ctx, bound, widths.Spend, toSpend, func(callCtx context.Context, i int) {
-		spent[i] = true
+	if multi, ok := s.(MultiSpender); ok {
+		notStarted = spendWaveGrouped(ctx, bound, multi, txs, toSpend, blockHeight, items, existing, results, spent)
+	} else {
+		notStarted = runDetachedWave(ctx, bound, widths.Spend, toSpend, func(callCtx context.Context, i int) {
+			spent[i] = true
 
-		// The first wave wrote the record with its lane position; the spends name it, so a store
-		// that records the spender's position in each parent's slot records this one. A record that
-		// already existed spends with the position read back for it, or without one when the read
-		// gave none, counted as missing.
-		var spends []*Spend
-		var err error
+			// The first wave wrote the record with its lane position; the spends name it, so a store
+			// that records the spender's position in each parent's slot records this one. A record that
+			// already existed spends with the position read back for it, or without one when the read
+			// gave none, counted as missing.
+			var spends []*Spend
+			var err error
 
-		position := existing[i]
-		if md := results[i].Meta; md != nil {
-			position = md.LanePosition
-		}
+			position := existing[i]
+			if md := results[i].Meta; md != nil {
+				position = md.LanePosition
+			}
 
-		if position != lane.None {
-			_, spends, err = s.SpendAndCreate(callCtx, txs[i], blockHeight, items.option(i), spendOnly, requireParentOutputs, WithLanePosition(position))
-		} else {
-			_, spends, err = s.SpendAndCreate(callCtx, txs[i], blockHeight, items.option(i), spendOnly, requireParentOutputs)
-		}
+			if position != lane.None {
+				_, spends, err = s.SpendAndCreate(callCtx, txs[i], blockHeight, items.option(i), spendOnly, requireParentOutputs, WithLanePosition(position))
+			} else {
+				_, spends, err = s.SpendAndCreate(callCtx, txs[i], blockHeight, items.option(i), spendOnly, requireParentOutputs)
+			}
 
-		if err != nil {
-			results[i] = SpendAndCreateMultiResult{Status: MultiTxFailed, Meta: results[i].Meta, Spends: spends, Err: err}
+			if err != nil {
+				results[i] = SpendAndCreateMultiResult{Status: MultiTxFailed, Meta: results[i].Meta, Spends: spends, Err: err}
 
-			return
-		}
+				return
+			}
 
-		results[i].Spends = spends
-	})
+			results[i].Spends = spends
+		})
+	}
 
 	if notStarted {
 		// A record whose spends never ran is not a written transaction.
@@ -541,12 +544,13 @@ const listLaneRepairTimeout = 10 * time.Second
 // listLanes is a below-checkpoint list's lane positions, taken before its first wave.
 //
 // A list creates a child that has a parent in the list before spending its inputs, so no spend has
-// answered its parents' positions when it is written. Each parent in the list is written with the
-// position taken for it here, so the child's create carries those positions as its copy. Two cases
+// answered its parents' positions when it is written. Each parent in the list is proposed the
+// position taken for it here, so the child's create carries those positions as its copy. Three cases
 // make that copy wrong or impossible, and the child's own spends, which answer each parent's real
 // position, give the copy that settle then writes with one more write: a parent that was already
-// stored keeps its older position, and a child that also spends a parent from outside the list
-// cannot know that parent's position at its create.
+// stored keeps its older position, a parent whose combined call adopted another validator's
+// position holds that one, and a child that also spends a parent from outside the list cannot know
+// that parent's position at its create.
 type listLanes struct {
 	store     listLaneStore
 	list      *SpendAndCreateMultiList
@@ -554,7 +558,8 @@ type listLanes struct {
 	positions []uint64
 	// copies[i] is the copy of its parents' positions transaction i was created with, nil for none.
 	copies [][]uint64
-	// wrote[i] is whether the first wave created record i, which then holds positions[i].
+	// wrote[i] is whether the first wave created record i. The record holds positions[i] unless its
+	// combined call adopted another position, which its result's Meta then names.
 	wrote []bool
 	// stored[i] is the copy of its parents' positions an already stored chained child was read
 	// with, for every one whose record was read.
@@ -645,7 +650,10 @@ func (l *listLanes) options(i int, opts ...CreateOption) []CreateOption {
 		return opts
 	}
 
-	opts = append(opts, WithLanePosition(l.positions[i]))
+	// A proposal: a combined call gives way to the first input's slot position when another
+	// validator of the transaction spent first (AdoptedLanePosition). A create-only call spends
+	// nothing, so it keeps it.
+	opts = append(opts, WithProposedLanePosition(l.positions[i]))
 
 	if l.copies[i] != nil {
 		opts = append(opts, WithParentLanePositions(l.copies[i]))
@@ -666,11 +674,16 @@ func parentHoldsNoLanePosition(spends []*Spend) bool {
 	return false
 }
 
-// parentsWritten reports whether the first wave wrote the record of every parent of transaction i
-// in the list, so each holds the position the list took for it.
-func (l *listLanes) parentsWritten(i int) bool {
+// parentsHoldTakenPositions reports whether the first wave wrote the record of every parent of
+// transaction i in the list with the position the list took for it. A parent whose combined call
+// adopted another validator's position holds that one instead.
+func (l *listLanes) parentsHoldTakenPositions(i int, results []SpendAndCreateMultiResult) bool {
 	for _, p := range l.list.ParentsInList[i] {
 		if !l.wrote[p] {
+			return false
+		}
+
+		if md := results[p].Meta; md != nil && md.LanePosition != lane.None && md.LanePosition != l.positions[p] {
 			return false
 		}
 	}
@@ -707,6 +720,16 @@ func (l *listLanes) settle(ctx context.Context, results []SpendAndCreateMultiRes
 
 	for i := range l.positions {
 		if l.wrote[i] {
+			// A combined call that adopted another validator's position wrote the record with it,
+			// so the list's own is held by no record.
+			if md := results[i].Meta; md != nil && md.LanePosition != lane.None && md.LanePosition != l.positions[i] {
+				if counts == nil {
+					counts = make(map[string]int, 4)
+				}
+
+				counts[LaneBurnAdopted]++
+			}
+
 			if len(l.list.ParentsInList[i]) > 0 {
 				want := SpendLanePositions(l.txs[i], results[i].Spends)
 
@@ -716,7 +739,7 @@ func (l *listLanes) settle(ctx context.Context, results []SpendAndCreateMultiRes
 					own = append(own, l.positions[i])
 					parents = append(parents, want)
 					held = append(held, l.copies[i])
-				case want == nil && l.copies[i] != nil && !l.parentsWritten(i):
+				case want == nil && l.copies[i] != nil && !l.parentsHoldTakenPositions(i, results):
 					txids = append(txids, l.list.TxIDs[i])
 					own = append(own, l.positions[i])
 					parents = append(parents, nil)
@@ -1190,4 +1213,76 @@ const NettingStoreScheme = "utxoset"
 // no UTXO store, such as propagation.
 func NetsBelowCheckpointURL(storeURL *url.URL) bool {
 	return storeURL != nil && storeURL.Scheme == NettingStoreScheme
+}
+
+// Keep each detached grouped call within the same spend count as an Aerospike SpendMulti part.
+// Whole transactions may carry it over the boundary.
+var spendWaveGroupedChunkSpends = 1 << 18
+
+// spendWaveGrouped is the second wave for a store that spends many transactions in one call. Each
+// call is detached and bounded like a call of runDetachedWave. A later call does not start after
+// cancellation, and its transactions keep their own spend-only options and lane positions.
+func spendWaveGrouped(ctx context.Context, bound time.Duration, multi MultiSpender, txs []*bt.Tx, toSpend []int,
+	blockHeight uint32, items *listItems, existing map[int]uint64, results []SpendAndCreateMultiResult, spent []bool) bool {
+	for start := 0; start < len(toSpend); {
+		if ctx.Err() != nil {
+			return true
+		}
+
+		end, count := start, 0
+		for end < len(toSpend) && (end == start || count < spendWaveGroupedChunkSpends) {
+			count += len(txs[toSpend[end]].Inputs)
+			end++
+		}
+
+		waveTxs := make([]*bt.Tx, end-start)
+		positions := make([]uint64, end-start)
+		for k, i := range toSpend[start:end] {
+			waveTxs[k] = txs[i]
+
+			// As in the per-transaction wave: the position the first wave wrote, or the one read back for
+			// a record that already existed.
+			positions[k] = existing[i]
+			if md := results[i].Meta; md != nil {
+				positions[k] = md.LanePosition
+			}
+		}
+		if ctx.Err() != nil {
+			return true
+		}
+		for _, i := range toSpend[start:end] {
+			spent[i] = true
+		}
+
+		callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bound)
+
+		// The transactions' own options differ only in their txid and mined-block info, which a spend
+		// does not read, so the first member's stand for all of them.
+		out := multi.SpendMulti(callCtx, waveTxs, blockHeight, positions, items.option(toSpend[start]), WithSpendOnly(), withRequireParentOutputs())
+
+		var rewrites []SlotLaneRewrite
+
+		for k, i := range toSpend[start:end] {
+			if err := out[k].Err; err != nil {
+				results[i] = SpendAndCreateMultiResult{Status: MultiTxFailed, Meta: results[i].Meta, Spends: out[k].Spends, Err: err}
+				continue
+			}
+
+			results[i].Spends = out[k].Spends
+
+			// As in the per-transaction wave: a slot another validator spent first follows the
+			// record's position.
+			rewrites = AppendSlotLaneRewrites(rewrites, out[k].Spends, positions[k], positions[k])
+		}
+
+		// One batch for the whole call, nothing with no race. A failed rewrite is counted by the
+		// store and changes no result.
+		_ = SendSlotLaneRewrites(callCtx, multi, rewrites)
+
+		cancel()
+
+		start = end
+	}
+
+	return false
 }

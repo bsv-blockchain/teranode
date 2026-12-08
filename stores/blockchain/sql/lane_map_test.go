@@ -194,29 +194,49 @@ func TestLaneMapRowsRefuseInvalidRows(t *testing.T) {
 	})
 }
 
-// The reader query for a floor: rows of a lane ending above a position, from every block.
+// The reader query for a floor: rows of a lane ending above a position, from every stored block at
+// a height or below. Both bounds cut, and rows of a block not stored never come back.
 func TestLaneMapRowsEndingAbove(t *testing.T) {
 	t.Parallel() // a database of its own on the shared server
 
 	runLaneHandoutTests(t, "ending above", func(t *testing.T, s *SQL) {
 		ctx := t.Context()
 
-		require.NoError(t, s.InsertLaneMapRows(ctx, 10, []lane.MapRow{{Lane: 7, First: 1, Last: 1_000, Tag: lane.RowTagRange}}))
-		require.NoError(t, s.InsertLaneMapRows(ctx, 11, []lane.MapRow{{Lane: 7, First: 1_001, Last: 2_000, Tag: lane.RowTagRange}, {Lane: 8, First: 1, Last: 5_000, Tag: lane.RowTagRange}}))
-		// A late-mined transaction below the floor: its row covers only position 600.
-		require.NoError(t, s.InsertLaneMapRows(ctx, 12, []lane.MapRow{{Lane: 7, First: 600, Last: 600, Tag: lane.RowTagRange}}))
-
-		got, err := s.LaneMapRowsEndingAbove(ctx, 7, 999)
+		id1, _, err := s.StoreBlock(ctx, block1, "")
 		require.NoError(t, err)
-		require.Len(t, got, 2)
-		require.Equal(t, uint32(10), got[0].BlockID)
-		require.Equal(t, uint32(11), got[1].BlockID)
-
-		got, err = s.LaneMapRowsEndingAbove(ctx, 7, 500)
+		id2, _, err := s.StoreBlock(ctx, block2, "")
 		require.NoError(t, err)
-		require.Len(t, got, 3)
 
-		_, err = s.LaneMapRowsEndingAbove(ctx, 7, lane.MaxPosition+1)
+		at1, at2 := uint32(id1), uint32(id2) //nolint:gosec // test block IDs
+
+		// Block 1, height 1, takes lane 7's 1 to 1,000. Block 2, height 2, takes 70,001 to 71,000 and
+		// position 600, a row that ends below 999. Block 99 is not stored.
+		row1 := lane.MapRow{Lane: 7, First: 1, Last: 1_000, Tag: lane.RowTagRange}
+		late := lane.MapRow{Lane: 7, First: 600, Last: 600, Tag: lane.RowTagRange}
+		row2 := lane.MapRow{Lane: 7, First: 70_001, Last: 71_000, Tag: lane.RowTagRange}
+		require.NoError(t, s.InsertLaneMapRows(ctx, at1, []lane.MapRow{row1}))
+		require.NoError(t, s.InsertLaneMapRows(ctx, at2, []lane.MapRow{late, row2, {Lane: 8, First: 1, Last: 5_000, Tag: lane.RowTagRange}}))
+		require.NoError(t, s.InsertLaneMapRows(ctx, 99, []lane.MapRow{{Lane: 7, First: 1, Last: 3_000, Tag: lane.RowTagRange}}))
+
+		for _, c := range []struct {
+			name      string
+			above     uint64
+			maxHeight uint32
+			want      []lane.BlockMapRow
+		}{
+			{"floor 1,000 passes 999, so the row ending at 1,000 comes", 999, 2, []lane.BlockMapRow{{BlockID: at1, MapRow: row1}, {BlockID: at2, MapRow: row2}}},
+			{"above 500 to height 2", 500, 2, []lane.BlockMapRow{{BlockID: at1, MapRow: row1}, {BlockID: at2, MapRow: late}, {BlockID: at2, MapRow: row2}}},
+			{"above 500 to height 1", 500, 1, []lane.BlockMapRow{{BlockID: at1, MapRow: row1}}},
+			{"above 1,000 to height 1", 1_000, 1, nil},
+			{"to height 0, genesis", 0, 0, nil},
+			{"the largest floor", lane.MaxPosition + 1, 2, nil},
+		} {
+			got, err := s.LaneMapRowsEndingAbove(ctx, 7, c.above, c.maxHeight)
+			require.NoError(t, err, c.name)
+			require.Equal(t, c.want, got, c.name)
+		}
+
+		_, err = s.LaneMapRowsEndingAbove(ctx, 7, lane.MaxPosition+2, 2)
 		require.Error(t, err)
 	})
 }
@@ -463,11 +483,22 @@ func TestLaneReadersRefuseOutOfRangeStoredValues(t *testing.T) {
 			require.ErrorContains(t, err, "out-of-range values", name)
 		}
 
-		// A block ID out of range cannot be asked for by block, so it is read by lane.
+		// A block ID out of range cannot be asked for by block, so it is read by lane, from a stored
+		// block given that ID.
+		blockID1, _, err := s.StoreBlock(ctx, block1, "")
+		require.NoError(t, err)
+
+		storedID := int64(blockID1) //nolint:gosec // a test block ID
+
 		for name, blockID := range map[string]int64{"block below 0": -1, "block above 2^32-1": tooWide} {
+			_, err = s.db.ExecContext(ctx, `UPDATE blocks SET id = $1 WHERE id = $2`, blockID, storedID)
+			require.NoError(t, err)
+
+			storedID = blockID
+
 			mapRow(blockID, 1, 1, 10, 0, 0)
 
-			_, err := s.LaneMapRowsEndingAbove(ctx, 1, 0)
+			_, err := s.LaneMapRowsEndingAbove(ctx, 1, 0, 1)
 			require.ErrorContains(t, err, "out-of-range values", name)
 		}
 
@@ -784,6 +815,77 @@ func TestLaneConversionSegmentWaitsForTheSegmentLock(t *testing.T) {
 	})
 }
 
+// A floor write takes its anchor's floor lock before it reads what is stored: on Postgres the
+// floor advisory lock, on SQLite laneWriteMu. Held here while the holder stores lane 1's floor, the
+// lock keeps a second writer from reading too early and storing a different floor beside it.
+func TestLaneFloorsWaitForTheFloorLock(t *testing.T) {
+	runLaneHandoutTests(t, "floor lock", func(t *testing.T, s *SQL) {
+		ctx := t.Context()
+
+		anchorID, _, err := s.StoreBlock(ctx, block1, "")
+		require.NoError(t, err)
+
+		const insertHeldFloor = `INSERT INTO lane_floor (lane, anchor_block_id, floor, listed, written_at) VALUES (1, $1, 10, NULL, CURRENT_TIMESTAMP)`
+
+		var (
+			release func() error
+			insert  func() error
+		)
+
+		if s.engine == util.Postgres {
+			holder, err := s.db.BeginTx(ctx, nil)
+			require.NoError(t, err)
+
+			defer func() { _ = holder.Rollback() }()
+
+			_, err = holder.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1, $2)`, laneFloorLockClass, int32(anchorID)) //nolint:gosec // a test block ID
+			require.NoError(t, err)
+
+			insert = func() error {
+				_, err := holder.ExecContext(ctx, insertHeldFloor, int64(anchorID))
+				return err
+			}
+			release = holder.Commit
+		} else {
+			laneWriteMu.Lock()
+
+			var unlockOnce sync.Once
+			unlock := func() { unlockOnce.Do(laneWriteMu.Unlock) }
+			t.Cleanup(unlock) // a failed step below must not leave the package-wide mutex held
+
+			insert = func() error {
+				_, err := s.db.ExecContext(ctx, insertHeldFloor, int64(anchorID))
+				return err
+			}
+			release = func() error {
+				unlock()
+				return nil
+			}
+		}
+
+		done := make(chan error, 1)
+
+		go func() {
+			done <- s.InsertLaneFloors(ctx, uint32(anchorID), []lane.Floor{{Lane: 1, Position: 20}}) //nolint:gosec // a test block ID
+		}()
+
+		select {
+		case err := <-done:
+			require.Failf(t, "the floor insert did not wait for the floor lock", "returned %v", err)
+		case <-time.After(500 * time.Millisecond):
+		}
+
+		require.NoError(t, insert())
+		require.NoError(t, release())
+		require.Error(t, <-done, "lane 1 already has the holder's floor at the anchor")
+
+		got, err := s.LaneFloor(ctx, 1, uint32(anchorID)) //nolint:gosec // a test block ID
+		require.NoError(t, err)
+		require.NotNil(t, got)
+		require.Equal(t, uint64(10), got.Position)
+	})
+}
+
 // On Postgres hole_data is stored out of line with no compression attempt, on a new database and
 // on one whose lane_map an earlier build created with the default storage.
 func TestLaneMapHoleDataIsStoredExternal(t *testing.T) {
@@ -957,5 +1059,170 @@ func TestDeleteBlockLeavesItsLaneMapRows(t *testing.T) {
 		require.False(t, stored)
 
 		requireRowsOf(t, s, id1, rows)
+	})
+}
+
+// listedOf is a floor's Listed bytes for positions.
+func listedOf(t *testing.T, positions ...uint64) []byte {
+	t.Helper()
+
+	listed, err := lane.EncodeListed(roaring64.BitmapOf(positions...))
+	require.NoError(t, err)
+
+	return listed
+}
+
+// Floors are insert-only by lane and anchor. They are listed without their lists, by lane and newest
+// anchor first, and each reads alone with its list. A retry that says the same thing writes nothing,
+// one that differs writes nothing at all, and a retry may add a lane.
+func TestLaneFloorsInsertAndRead(t *testing.T) {
+	t.Parallel() // a database of its own on the shared server
+
+	runLaneHandoutTests(t, "floors", func(t *testing.T, s *SQL) {
+		ctx := t.Context()
+
+		id1, _, err := s.StoreBlock(ctx, block1, "")
+		require.NoError(t, err)
+		id2, _, err := s.StoreBlock(ctx, block2, "")
+		require.NoError(t, err)
+
+		anchor1, anchor2 := uint32(id1), uint32(id2) //nolint:gosec // test block IDs
+
+		// Lane 7's floor at block 1 is 200,000,000 with 1,200 and 88,001 listed; lane 200, top bit
+		// set, has nothing listed.
+		lane7 := lane.Floor{Lane: 7, Position: 200_000_000, Listed: listedOf(t, 1_200, 88_001)}
+		lane200 := lane.Floor{Lane: 200, Position: 5_000}
+		require.NoError(t, s.InsertLaneFloors(ctx, anchor1, []lane.Floor{lane7, lane200}))
+
+		// Retries: the same floors write nothing, a differing one fails and adds no other lane.
+		require.NoError(t, s.InsertLaneFloors(ctx, anchor1, []lane.Floor{lane200, lane7}))
+		require.Error(t, s.InsertLaneFloors(ctx, anchor1, []lane.Floor{{Lane: 9, Position: 10}, {Lane: 7, Position: 200_000_000, Listed: listedOf(t, 1_200)}}))
+		require.Equal(t, 0, countRows(t, s, `SELECT count(*) FROM lane_floor WHERE anchor_block_id = $1 AND lane = 9`, int64(anchor1)), "a failed floor batch leaves lane 9 unwritten")
+		require.Error(t, s.InsertLaneFloors(ctx, anchor1, []lane.Floor{{Lane: 200, Position: 5_001}}))
+
+		// A later call adds a lane at the same anchor, and block 2 anchors a newer lane 7 floor.
+		require.NoError(t, s.InsertLaneFloors(ctx, anchor1, []lane.Floor{lane7, {Lane: 9, Position: 10}}))
+		newer := lane.Floor{Lane: 7, Position: 210_000_000, Listed: listedOf(t, 1_200)}
+		require.NoError(t, s.InsertLaneFloors(ctx, anchor2, []lane.Floor{newer}))
+		require.NoError(t, s.InsertLaneFloors(ctx, anchor2, nil), "no floor writes nothing")
+
+		anchors, err := s.LaneFloorAnchors(ctx, 0)
+		require.NoError(t, err)
+		require.Equal(t, []lane.FloorAnchor{
+			{Lane: 7, AnchorBlockID: anchor2, AnchorHeight: 2, AnchorHash: *block2.Hash()},
+			{Lane: 7, AnchorBlockID: anchor1, AnchorHeight: 1, AnchorHash: *block1.Hash()},
+			{Lane: 9, AnchorBlockID: anchor1, AnchorHeight: 1, AnchorHash: *block1.Hash()},
+			{Lane: 200, AnchorBlockID: anchor1, AnchorHeight: 1, AnchorHash: *block1.Hash()},
+		}, anchors)
+
+		for _, want := range []lane.StoredFloor{
+			{Floor: newer, AnchorBlockID: anchor2, AnchorHeight: 2, AnchorHash: *block2.Hash()},
+			{Floor: lane7, AnchorBlockID: anchor1, AnchorHeight: 1, AnchorHash: *block1.Hash()},
+			{Floor: lane200, AnchorBlockID: anchor1, AnchorHeight: 1, AnchorHash: *block1.Hash()},
+		} {
+			got, err := s.LaneFloor(ctx, want.Lane, want.AnchorBlockID)
+			require.NoError(t, err)
+			require.Equal(t, &want, got)
+		}
+
+		none, err := s.LaneFloor(ctx, 200, anchor2)
+		require.NoError(t, err)
+		require.Nil(t, none, "lane 200 has no floor at block 2")
+
+		anchors, err = s.LaneFloorAnchors(ctx, 2)
+		require.NoError(t, err)
+		require.Equal(t, []lane.FloorAnchor{{Lane: 7, AnchorBlockID: anchor2, AnchorHeight: 2, AnchorHash: *block2.Hash()}}, anchors, "only anchors at the height or above")
+
+		// A floor whose anchor block the rewind tool deleted is neither listed nor read.
+		require.NoError(t, s.DeleteBlock(ctx, block2.Hash()))
+
+		anchors, err = s.LaneFloorAnchors(ctx, 2)
+		require.NoError(t, err)
+		require.Empty(t, anchors)
+
+		none, err = s.LaneFloor(ctx, 7, anchor2)
+		require.NoError(t, err)
+		require.Nil(t, none)
+	})
+}
+
+// A floor that does not check is refused before any write, so its valid neighbours stay unwritten.
+func TestLaneFloorsRefuseInvalidFloors(t *testing.T) {
+	t.Parallel() // a database of its own on the shared server
+
+	runLaneHandoutTests(t, "invalid floors", func(t *testing.T, s *SQL) {
+		ctx := t.Context()
+
+		id1, _, err := s.StoreBlock(ctx, block1, "")
+		require.NoError(t, err)
+
+		anchor := uint32(id1) //nolint:gosec // a test block ID
+		valid := lane.Floor{Lane: 1, Position: 100}
+
+		for name, bad := range map[string]lane.Floor{
+			"floor 0":                {Lane: 2, Position: 0},
+			"floor past the lane":    {Lane: 2, Position: lane.MaxPosition + 2},
+			"listed at the floor":    {Lane: 2, Position: 100, Listed: listedOf(t, 100)},
+			"listed not parsing":     {Lane: 2, Position: 100, Listed: []byte{1, 2, 3}},
+			"a second floor of lane": {Lane: 1, Position: 200},
+		} {
+			require.Error(t, s.InsertLaneFloors(ctx, anchor, []lane.Floor{valid, bad}), name)
+		}
+
+		anchors, err := s.LaneFloorAnchors(ctx, 0)
+		require.NoError(t, err)
+		require.Empty(t, anchors)
+
+		require.NoError(t, s.InsertLaneFloors(ctx, anchor, []lane.Floor{{Lane: 255, Position: lane.MaxPosition + 1}}), "the widest floor fits")
+	})
+}
+
+// A stored floor that does not check fails the read that meets it, rather than reaching a reader:
+// the listing for a lane out of range, the one-floor read for a floor.
+func TestLaneFloorsRefuseABadStoredFloor(t *testing.T) {
+	t.Parallel() // a database of its own on the shared server
+
+	runLaneHandoutTests(t, "bad stored floor", func(t *testing.T, s *SQL) {
+		ctx := t.Context()
+
+		id1, _, err := s.StoreBlock(ctx, block1, "")
+		require.NoError(t, err)
+
+		for name, c := range map[string]struct {
+			laneNum, floor int64
+			listed         []byte
+			listing        bool
+			anchorHash     []byte
+		}{
+			"lane above 255":              {257, 10, nil, true, nil},
+			"floor 0":                     {1, 0, nil, false, nil},
+			"floor below 0":               {1, -5, nil, false, nil},
+			"listed at the floor":         {1, 10, listedOf(t, 10), false, nil},
+			"short anchor hash, listing":  {1, 10, nil, true, block1.Hash()[:31]},
+			"short anchor hash, one read": {1, 10, nil, false, block1.Hash()[:31]},
+		} {
+			_, err = s.db.ExecContext(ctx, `DELETE FROM lane_floor`)
+			require.NoError(t, err)
+
+			anchorHash := block1.Hash()[:]
+			if c.anchorHash != nil {
+				anchorHash = c.anchorHash
+			}
+
+			_, err = s.db.ExecContext(ctx, `UPDATE blocks SET hash = $1 WHERE id = $2`, anchorHash, int64(id1)) //nolint:gosec // a test block ID
+			require.NoError(t, err)
+
+			_, err = s.db.ExecContext(ctx, `INSERT INTO lane_floor (lane, anchor_block_id, floor, listed, written_at) VALUES ($1, $2, $3, $4, CURRENT_TIMESTAMP)`,
+				c.laneNum, int64(id1), c.floor, c.listed) //nolint:gosec // a test block ID
+			require.NoError(t, err)
+
+			if c.listing {
+				_, err = s.LaneFloorAnchors(ctx, 0)
+			} else {
+				_, err = s.LaneFloor(ctx, uint8(c.laneNum), uint32(id1)) //nolint:gosec // test lane and block ID
+			}
+
+			require.Error(t, err, name)
+		}
 	})
 }
