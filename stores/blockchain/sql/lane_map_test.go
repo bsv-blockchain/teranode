@@ -1241,6 +1241,12 @@ func TestLaneFloorInsertDeletesOldFloors(t *testing.T) {
 		require.NoError(t, s.InsertLaneFloors(ctx, id(10), 0, []lane.Floor{{Lane: 9, Position: 5}}))
 		require.Equal(t, []uint32{50, 49, 10}, anchors(7), "nothing is 50 below a floor yet")
 
+		// No floor in the 50 blocks below 103, so each lane's newest is read on its own.
+		newest, err := s.NewestLaneFloors(ctx, 103)
+		require.NoError(t, err)
+		require.Len(t, newest, 2)
+		require.Equal(t, [2]uint32{50, 10}, [2]uint32{newest[0].AnchorHeight, newest[1].AnchorHeight}, "lanes 7 and 9")
+
 		// Lane 7's floor at 100 keeps its floors at 50 and above; lane 9 had no new floor.
 		require.NoError(t, s.InsertLaneFloors(ctx, id(100), 0, []lane.Floor{{Lane: 7, Position: 100_007}}))
 		require.Equal(t, []uint32{100, 50}, anchors(7))
@@ -1349,13 +1355,24 @@ func TestLaneFloorsInsertAndRead(t *testing.T) {
 		lane11 := lane.Floor{Lane: 11, Position: 3}
 
 		// Lane 11's floor, written while the read runs, is in none of its reads.
-		written := make(chan error, 1)
+		written, started := make(chan error, 1), make(chan struct{})
 		s.newestFloorsReadHook = func() {
-			go func() { written <- s.InsertLaneFloors(ctx, anchor2, 0, []lane.Floor{lane11}) }()
+			go func() {
+				close(started)
+				written <- s.InsertLaneFloors(ctx, anchor2, 0, []lane.Floor{lane11})
+			}()
+			<-started
 
-			select { // Postgres commits it here; SQLite's insert waits for the read's lock
+			if s.engine == util.Postgres { // it commits while the read's snapshot stays as it was
+				require.NoError(t, <-written)
+				written <- nil
+
+				return
+			}
+
+			select { // on SQLite it waits for the read's lock
 			case err := <-written:
-				written <- err
+				require.Failf(t, "the floor insert did not wait for the read", "err %v", err)
 			case <-time.After(500 * time.Millisecond):
 			}
 		}

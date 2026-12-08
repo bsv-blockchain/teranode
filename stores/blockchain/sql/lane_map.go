@@ -545,8 +545,11 @@ func (s *SQL) LaneMapRowsEndingAboveFloors(ctx context.Context, bounds []lane.Ro
 // below belowHeight normally holds every lane's newest floor. Take belowHeight 5,000 and floors at
 // 4,999 for lanes 7 and 9, with lane 12's newest at 4,900 because its floor was refused since: the
 // first read finds 4,999 by walking idx_height down, the second reads that height's floors through
-// lane_floor_anchor, and only lane 12, missing there, is read on its own. No read scans the keep
-// window of floors, and a floor written meanwhile is in none of the reads.
+// lane_floor_anchor, and only lane 12, missing there, is read on its own. The first read looks only
+// laneFloorKeep blocks down, so it stays short when no floor is stored; with none there, every lane
+// is read on its own. No read scans the keep window of floors, and a floor or late row written
+// meanwhile is in none of the reads. On SQLite a block deleted meanwhile by the rewind tool, which
+// takes no lane lock, can be.
 func (s *SQL) NewestLaneFloors(ctx context.Context, belowHeight uint32) ([]lane.StoredFloor, error) {
 	// The reads see one state. On Postgres they share a snapshot. On SQLite they hold the lane write
 	// mutex, which every floor and late row writer takes, rather than a read transaction that would
@@ -574,8 +577,10 @@ func (s *SQL) NewestLaneFloors(ctx context.Context, belowHeight uint32) ([]lane.
 
 // newestLaneFloors is NewestLaneFloors' reads, on q.
 func (s *SQL) newestLaneFloors(ctx context.Context, q queryer, belowHeight uint32) ([]lane.StoredFloor, error) {
-	top, found, err := newestFloorHeight(ctx, q, belowHeight)
-	if err != nil || !found {
+	lowest := max(int64(belowHeight)-int64(s.laneFloorKeep), 0)
+
+	top, found, err := newestFloorHeight(ctx, q, belowHeight, lowest)
+	if err != nil {
 		return nil, err
 	}
 
@@ -583,12 +588,16 @@ func (s *SQL) newestLaneFloors(ctx context.Context, q queryer, belowHeight uint3
 		s.newestFloorsReadHook()
 	}
 
-	// Blocks at one height are ordered by ID, newest first, so each lane's first row is its newest.
-	newest, err := queryStoredFloors(ctx, q, `SELECT f.lane, f.anchor_block_id, f.floor, f.listed, b.height, b.hash
-		FROM blocks b JOIN lane_floor f ON f.anchor_block_id = b.id
-		WHERE b.height = $1 ORDER BY f.lane, b.id DESC`, top)
-	if err != nil {
-		return nil, err
+	var newest []lane.StoredFloor
+
+	if found {
+		// Blocks at one height are ordered by ID, newest first, so each lane's first row is its newest.
+		newest, err = queryStoredFloors(ctx, q, `SELECT f.lane, f.anchor_block_id, f.floor, f.listed, b.height, b.hash
+			FROM blocks b JOIN lane_floor f ON f.anchor_block_id = b.id
+			WHERE b.height = $1 ORDER BY f.lane, b.id DESC`, top)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	out := make([]lane.StoredFloor, 0, len(newest))
@@ -626,11 +635,12 @@ func (s *SQL) newestLaneFloors(ctx context.Context, q queryer, belowHeight uint3
 	return out, nil
 }
 
-// newestFloorHeight returns the newest height below belowHeight with a block that anchors a floor.
-func newestFloorHeight(ctx context.Context, q queryer, belowHeight uint32) (int64, bool, error) {
+// newestFloorHeight returns the newest height from lowest to below belowHeight with a block that
+// anchors a floor.
+func newestFloorHeight(ctx context.Context, q queryer, belowHeight uint32, lowest int64) (int64, bool, error) {
 	res, err := q.QueryContext(ctx, `SELECT b.height FROM blocks b
-		WHERE b.height < $1 AND EXISTS (SELECT 1 FROM lane_floor f WHERE f.anchor_block_id = b.id)
-		ORDER BY b.height DESC LIMIT 1`, int64(belowHeight))
+		WHERE b.height < $1 AND b.height >= $2 AND EXISTS (SELECT 1 FROM lane_floor f WHERE f.anchor_block_id = b.id)
+		ORDER BY b.height DESC LIMIT 1`, int64(belowHeight), lowest)
 	if err != nil {
 		return 0, false, errors.NewStorageError("find the newest lane floor anchor below height %d", belowHeight, err)
 	}
