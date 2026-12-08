@@ -11,6 +11,7 @@ import (
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob/memory"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -76,6 +77,15 @@ func TestFlushCleanupBatches_DeletesTheBlobOfEveryConfirmedRecordOnly(t *testing
 		answerRecord(records[1], types.KEY_NOT_FOUND_ERROR)
 		answerRecord(records[2], types.TIMEOUT)
 	})
+	// Records 0 and 2 also have .outputs; record 1 has only .tx, as almost every record does.
+	// Record 0 expects .outputs, so its .tx is the other type and must go too.
+	fixture.files[0].fileType = fileformat.FileTypeOutputs
+
+	for _, i := range []int{0, 2} {
+		require.NoError(t, fixture.store.Set(context.Background(), fixture.files[i].txHash[:], fileformat.FileTypeOutputs, []byte("outputs")))
+	}
+
+	deletedBefore := testutil.ToFloat64(prometheusUtxoExternalFilesDeleted)
 
 	err := fixture.service.flushCleanupBatches(context.Background(), fixture.keys, fixture.files)
 	require.Error(t, err, "a failed record delete is still reported")
@@ -83,6 +93,13 @@ func TestFlushCleanupBatches_DeletesTheBlobOfEveryConfirmedRecordOnly(t *testing
 	require.False(t, fixture.blobExists(t, 0), "a deleted record's blob goes")
 	require.False(t, fixture.blobExists(t, 1), "an already-gone record's blob goes")
 	require.True(t, fixture.blobExists(t, 2), "the blob of a record whose delete failed stays")
+	for i, file := range fixture.files {
+		exists, existsErr := fixture.store.Exists(context.Background(), file.txHash[:], fileformat.FileTypeOutputs)
+		require.NoError(t, existsErr)
+		require.Equal(t, i == 2, exists, "a second .outputs blob follows its record's deletion result")
+	}
+
+	require.Equal(t, deletedBefore+2, testutil.ToFloat64(prometheusUtxoExternalFilesDeleted), "one file counted per deleted record, whatever the other type")
 }
 
 // answerRecord sets a record's answer the way the client does: OK clears the error, any other
