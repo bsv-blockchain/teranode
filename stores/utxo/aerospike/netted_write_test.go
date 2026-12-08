@@ -46,9 +46,9 @@ type nettedCall struct {
 
 // nettedRecorder wraps a real store for DefaultSpendAndCreateMulti, records the netted calls, and
 // can simulate a crash at a point by failing calls: kill[kind] = n fails that kind's calls from
-// zero-based index n on. Once one fails so, every call of a later wave fails without reaching the store; the other
-// kinds of the same wave still run, as calls already in flight would. finishOnly, when set, lets the
-// first finish reach the store for the txids it accepts only, and then fails the rest.
+// zero-based index n on. Once one fails so, every call of a later wave fails without reaching the
+// store; the other kinds of the same wave still run, as calls already in flight would. finishOnly,
+// when set, lets the first finish write the txids it accepts, then fails that call and every later one.
 type nettedRecorder struct {
 	*teranode_aerospike.Store
 
@@ -183,6 +183,7 @@ func (r *nettedRecorder) FinishUnfinished(ctx context.Context, txids []chainhash
 
 		r.Store.FinishUnfinished(ctx, some)
 		r.kill = map[string]int{callFinish: 0}
+		r.finishOnly = nil
 	}
 
 	if r.enter(callFinish) {
