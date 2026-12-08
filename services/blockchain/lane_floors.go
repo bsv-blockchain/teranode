@@ -326,9 +326,10 @@ func (c *Client) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, abov
 	return blockMapRowsFromProto(rows)
 }
 
-// InsertLaneFloors stores the floors computed at an anchor block already stored, insert-only, in
-// calls of at most laneMapRowsPartBytes each, after checking them all with lane.CheckFloors. No
-// floor is still one call, so the server checks the anchor. A call that fails leaves the floors of
+// InsertLaneFloors stores the floors computed at an anchor block already stored, insert-only,
+// after checking them all with lane.CheckFloors. It sends them in calls whose encoded floors come to
+// at most laneMapRowsPartBytes each, plus the anchor hash each call carries. No floor is still one
+// call, so the server checks the anchor. A call that fails leaves the floors of
 // the calls before it stored; the insert is insert-only, so the caller's retry settles the rest.
 func (c *Client) InsertLaneFloors(ctx context.Context, anchorHash *chainhash.Hash, floors []lane.Floor) error {
 	if err := lane.CheckFloors(floors); err != nil {
