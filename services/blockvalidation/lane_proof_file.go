@@ -16,9 +16,9 @@ import (
 // the subtree holding a transaction from its lane position. The mined step writes it, for every
 // block, this node's own included, from the lane bitmaps files it reads for the rows, after the
 // strict checks and before the rows insert. So at strict lane input a block this step marks mined
-// has its file; a block marked mined before this step wrote files, or whose write failed before
-// strict, has none, and only a backfill writes it. A rerun writes it again. It is kept as long as the block's subtree files: written with the longer of the two
-// subtree retentions, made permanent by the block persister with them, extended with them after a
+// has its file. A block marked mined before this step wrote files, or whose write failed before
+// strict, can lack one until a backfill or a later run of this step writes it. It is kept as long
+// as the block's subtree files: written with the longer of the two subtree retentions, made permanent by the block persister with them, extended with them after a
 // failed attempt or a conflicting rewrite, and deleted with them by the rewind tool. A block with
 // no subtrees has no proof file: its coinbase is the whole block.
 
@@ -74,7 +74,7 @@ func (u *BlockValidation) storeMinedProofFile(ctx context.Context, block *model.
 		return refuseMinedStep(block, lane.StrictReasonProofFile, 1, err)
 	}
 
-	u.logger.Warnf("[setTxMined][%s] the block's proof file was not stored, and its rows still go in: %v", block.Hash().String(), err)
+	u.logger.Warnf("[setTxMined][%s] the block's proof file could not be built, written or kept with its subtree files, and its rows still go in: %v", block.Hash().String(), err)
 
 	return nil
 }
