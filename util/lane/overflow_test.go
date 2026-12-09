@@ -351,7 +351,7 @@ func TestOverflowLookupNeverWaits(t *testing.T) {
 	require.Equal(t, s4.last, row.last)
 
 	// A cache of one row: question 2 uses block 3's row x and asks for block 4's row b while block 4
-	// is read for question 1's row a; question 1 then uses x too. x stays for question 2.
+	// is read for question 1's row a; question 1 then uses x and asks for b too. Both stay for question 2.
 	hold := make(chan struct{})
 	o1 := NewOverflow(0, func(_ context.Context, id uint32) ([]MapRow, error) {
 		if id == 4 {
@@ -386,8 +386,15 @@ func TestOverflowLookupNeverWaits(t *testing.T) {
 	require.ErrorIs(t, err, errOverflowQueued)
 	_, err = o1.row(x, none, first)
 	require.NoError(t, err, "question 1 uses x too, after question 2")
+	_, err = o1.row(b, inFour, first)
+	require.ErrorIs(t, err, errOverflowQueued, "question 1 asks for b too")
 
 	close(hold)
+	waitIdle(t, o1)
+
+	// Another read lands while question 2 is still the newest: it keeps x and b.
+	_, err = o1.row(spilled(5, lane3), none, 0)
+	require.ErrorIs(t, err, errOverflowQueued)
 	waitIdle(t, o1)
 
 	third := o1.question()

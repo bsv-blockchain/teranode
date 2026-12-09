@@ -120,6 +120,16 @@ type overflowRequest struct {
 	asked map[rowKey]overflowAsk
 }
 
+// ask records a lookup's ask for row key: the latest ask's order, and the newer of the questions, so
+// an older call asking again does not take the row from a newer one.
+func (req *overflowRequest) ask(key rowKey, a overflowAsk) {
+	if prev, ok := req.asked[key]; ok {
+		a.question = max(a.question, prev.question)
+	}
+
+	req.asked[key] = a
+}
+
 // overflowAsk is a lookup's ask for a row: seq orders it among all asks (Overflow.asks), and question
 // names the index call that asked (Overflow.question).
 type overflowAsk struct {
@@ -211,7 +221,7 @@ func (o *Overflow) request(key rowKey, r *indexRow, spilledOf func(blockID uint3
 
 	if o.reading != nil && o.reading.blockID == r.blockID {
 		if _, ok := o.reading.rows[key]; ok {
-			o.reading.asked[key] = ask
+			o.reading.ask(key, ask)
 
 			return
 		}
@@ -219,7 +229,7 @@ func (o *Overflow) request(key rowKey, r *indexRow, spilledOf func(blockID uint3
 
 	if req, ok := o.queued[r.blockID]; ok {
 		req.rows[key] = r
-		req.asked[key] = ask
+		req.ask(key, ask)
 
 		return
 	}
