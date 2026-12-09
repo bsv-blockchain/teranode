@@ -341,6 +341,11 @@ func (s *SQL) insertLaneMapRowsTx(ctx context.Context, tx *sql.Tx, blockID uint3
 // only after its rows commit, and the calculator refuses a block without it. In normal running a
 // block's rows go in near the tip, and this is one query that finds the block shallow.
 func (s *SQL) markLateRows(ctx context.Context, tx *sql.Tx, blockID uint32, rows []lane.MapRow) error {
+	if len(rows) == 0 {
+		// No row went in, so no floor can miss one.
+		return nil
+	}
+
 	var height, highest int64
 
 	err := tx.QueryRowContext(ctx, `SELECT height, (SELECT MAX(height) FROM blocks) FROM blocks WHERE id = $1`, int64(blockID)).Scan(&height, &highest)
@@ -371,10 +376,10 @@ func (s *SQL) markLateRows(ctx context.Context, tx *sql.Tx, blockID uint32, rows
 		lanes[r.Lane] = true
 
 		if _, err = tx.ExecContext(ctx,
-			`DELETE FROM lane_floor WHERE lane = $1 AND anchor_block_id IN (SELECT id FROM blocks WHERE height >= $2)`,
+			`DELETE FROM lane_floor WHERE lane = $1 AND EXISTS (SELECT 1 FROM blocks b WHERE b.id = lane_floor.anchor_block_id AND b.height >= $2)`,
 			int(r.Lane), height,
 		); err != nil {
-			return errors.NewStorageError("delete lane %d floors at or above block %d", r.Lane, blockID, err)
+			return floorDeleteError(err, "delete lane %d floors at or above block %d", r.Lane, blockID)
 		}
 	}
 
@@ -394,6 +399,16 @@ func (s *SQL) markLateRows(ctx context.Context, tx *sql.Tx, blockID uint32, rows
 	}
 
 	return nil
+}
+
+// floorDeleteError wraps a failed lane_floor delete, naming the missing grant when PostgreSQL refused
+// it for privilege (42501).
+func floorDeleteError(err error, format string, args ...any) error {
+	if isInsufficientPrivilege(err) {
+		return errors.NewStorageError(format+": the database role needs DELETE on lane_floor", append(args, err)...)
+	}
+
+	return errors.NewStorageError(format, append(args, err)...)
 }
 
 // laneLateRows reads the late-rows count, 0 before the first late insert.
@@ -875,7 +890,7 @@ func (s *SQL) deleteOldLaneFloors(ctx context.Context, tx *sql.Tx, anchorBlockID
 	if _, err := tx.ExecContext(ctx, `DELETE FROM lane_floor
 		WHERE lane IN (SELECT lane FROM lane_floor WHERE anchor_block_id = $2)
 		AND NOT EXISTS (SELECT 1 FROM blocks b WHERE b.id = lane_floor.anchor_block_id AND b.height >= $1)`, below, int64(anchorBlockID)); err != nil {
-		return errors.NewStorageError("delete lane floors anchored below height %d", below, err)
+		return floorDeleteError(err, "delete lane floors anchored below height %d", below)
 	}
 
 	return nil

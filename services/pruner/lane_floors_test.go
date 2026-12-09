@@ -540,6 +540,10 @@ func (stallingClient) LaneFloor(ctx context.Context, _ uint8, _ uint32) (*lane.S
 	return stall[*lane.StoredFloor](ctx)
 }
 
+func (stallingClient) LaneHasRowsAtOrBelow(ctx context.Context, _ uint8, _ uint32) (bool, error) {
+	return stall[bool](ctx)
+}
+
 func (stallingClient) LaneLateRows(ctx context.Context) (uint64, error) {
 	return stall[uint64](ctx)
 }

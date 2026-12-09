@@ -1123,8 +1123,11 @@ func TestLaneMapRowsBelowAFloorDeleteTheFloorsAboveThem(t *testing.T) {
 		name         string
 		failDelete   bool
 		corruptCount bool
+		// waitsForLock holds the floor lock while the late insert runs.
+		waitsForLock bool
 	}{
 		{name: "late rows"},
+		{name: "late rows wait for the floor lock", waitsForLock: true},
 		{name: "late rows, delete fails", failDelete: true},
 		{name: "late rows, count corrupt", corruptCount: true},
 	} {
@@ -1168,7 +1171,29 @@ func TestLaneMapRowsBelowAFloorDeleteTheFloorsAboveThem(t *testing.T) {
 				return
 			}
 
-			err := s.InsertLaneMapRows(ctx, id(3), rows)
+			// A late insert of no rows changes nothing.
+			require.NoError(t, s.InsertLaneMapRows(ctx, id(2), nil))
+
+			var err error
+
+			if tc.waitsForLock {
+				release := holdFloorLock(t, s)
+				done := make(chan error, 1)
+
+				go func() { done <- s.InsertLaneMapRows(ctx, id(3), rows) }()
+
+				select {
+				case err = <-done:
+					require.Failf(t, "the late insert did not wait for the floor lock", "returned %v", err)
+				case <-time.After(500 * time.Millisecond):
+				}
+
+				release()
+
+				err = <-done
+			} else {
+				err = s.InsertLaneMapRows(ctx, id(3), rows)
+			}
 
 			late, countErr := s.LaneLateRows(ctx)
 			require.NoError(t, countErr)
@@ -1208,6 +1233,32 @@ func TestLaneMapRowsBelowAFloorDeleteTheFloorsAboveThem(t *testing.T) {
 			require.Equal(t, uint64(1), late)
 		})
 	}
+}
+
+// holdFloorLock takes the floor lock as a floor write does, on Postgres the floor advisory lock and on
+// SQLite laneWriteMu, and returns its release.
+func holdFloorLock(t *testing.T, s *SQL) func() {
+	t.Helper()
+
+	if s.engine != util.Postgres {
+		laneWriteMu.Lock()
+
+		var once sync.Once
+		release := func() { once.Do(laneWriteMu.Unlock) }
+		t.Cleanup(release)
+
+		return release
+	}
+
+	holder, err := s.db.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+
+	t.Cleanup(func() { _ = holder.Rollback() })
+
+	_, err = holder.ExecContext(t.Context(), `SELECT pg_advisory_xact_lock($1, $2)`, laneFloorLockClass, int32(laneFloorsKey))
+	require.NoError(t, err)
+
+	return func() { require.NoError(t, holder.Commit()) }
 }
 
 // A floor insert deletes its lanes' floors more than laneFloorKeep blocks below it and leaves other

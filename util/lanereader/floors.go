@@ -50,6 +50,7 @@ type FloorSource interface {
 	LaneFloorAnchors(ctx context.Context, minAnchorHeight uint32) ([]lane.FloorAnchor, error)
 	LaneFloor(ctx context.Context, laneNum uint8, anchorBlockID uint32) (*lane.StoredFloor, error)
 	NewestLaneFloors(ctx context.Context, belowHeight uint32) ([]lane.StoredFloor, error)
+	LaneHasRowsAtOrBelow(ctx context.Context, laneNum uint8, maxHeight uint32) (bool, error)
 }
 
 // ComputedFloor is one lane's floor at an anchor, as ComputeFloors made it.
@@ -223,6 +224,44 @@ func (c *floorCalc) choosePrev(ctx context.Context) error {
 
 	// With no valid floor for any lane, or one gone, that lane's rows come from the whole chain.
 	c.toGenesis = len(c.prev) == 0 || gone
+
+	if c.toGenesis {
+		return nil
+	}
+
+	return c.chooseUnfloored(ctx)
+}
+
+// chooseUnfloored starts from position 1 every lane with no valid floor and a row in a stored block at
+// or below the anchor, and sends the walk to genesis. The walk alone would miss such a lane when all
+// its rows sit below every walked block: a late insert that deleted all its floors, or a row the
+// seeder wrote below the other lanes' floors. Its builder makes the run store it a floor, even when
+// its only rows are on forks, so the next run finds that floor. It asks once per lane with no builder,
+// as the reader's start does (unflooredLaneHasRows).
+func (c *floorCalc) chooseUnfloored(ctx context.Context) error {
+	for l := 0; l <= lane.MaxLane; l++ {
+		laneNum := uint8(l) //nolint:gosec // l is at most MaxLane
+		if _, ok := c.builders[laneNum]; ok {
+			continue
+		}
+
+		has, err := c.src.LaneHasRowsAtOrBelow(ctx, laneNum, c.anchorHeight)
+		if err != nil {
+			return errors.NewServiceError("reading whether lane %d, which has no floor, has rows at height %d or below", laneNum, c.anchorHeight, err)
+		}
+
+		if !has {
+			continue
+		}
+
+		b, err := lane.NewFloorBuilder(laneNum, nil)
+		if err != nil {
+			return err
+		}
+
+		c.builders[laneNum] = b
+		c.toGenesis = true
+	}
 
 	return nil
 }

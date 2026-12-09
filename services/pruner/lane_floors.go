@@ -255,6 +255,13 @@ func (b boundedFloorClient) LaneMapRowsEndingAboveFloors(ctx context.Context, bo
 	return b.c.LaneMapRowsEndingAboveFloors(ctx, bounds)
 }
 
+func (b boundedFloorClient) LaneHasRowsAtOrBelow(ctx context.Context, laneNum uint8, maxHeight uint32) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, laneFloorCallTimeout)
+	defer cancel()
+
+	return b.c.LaneHasRowsAtOrBelow(ctx, laneNum, maxHeight)
+}
+
 func (b boundedFloorClient) LaneLateRows(ctx context.Context) (uint64, error) {
 	ctx, cancel := context.WithTimeout(ctx, laneFloorCallTimeout)
 	defer cancel()

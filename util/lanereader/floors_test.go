@@ -488,6 +488,77 @@ func TestComputeFloorsFoldsRowsInsertedBelowAStoredFloor(t *testing.T) {
 	})
 }
 
+// A lane with rows at or below the anchor and no valid floor is folded from position 1 while other
+// lanes keep their floors, and stored, so the next run starts from that floor and not from genesis.
+func TestComputeFloorsRebuildsAnUnflooredLaneBesideFlooredOnes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// lateRow deletes lane 9's floors with a late row; otherwise lane 9's only row is a fork's.
+		lateRow bool
+	}{
+		{name: "a late row deleted every floor of the lane", lateRow: true},
+		{name: "the lane's only row is on a fork"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engines(t, func(t *testing.T, store blockchainstore.Store) {
+				ctx := t.Context()
+				c := newChain(t, store)
+
+				rows := [][]lane.MapRow{takes(t, 7, span(1, 10)...)}
+				if tc.lateRow {
+					rows = append(rows, takes(t, 9, span(1, 5)...))
+				}
+
+				old := c.mined(c.mined(nil, rows...))
+				a1 := c.minedLine(old, 2)
+				writeAllFloors(t, store, a1, computeFloors(t, store, a1))
+
+				want := uint64(7)
+				if !tc.lateRow {
+					c.mined(nil, takes(t, 9, 1))
+
+					want = 1
+				}
+
+				tip := c.minedLine(a1, int(lane.DefaultSettleDepth))
+				if tc.lateRow {
+					rerunMinedStep(t, store, old, takes(t, 9, 6))
+				}
+
+				floors, err := store.NewestLaneFloors(ctx, tip.height)
+				require.NoError(t, err)
+				require.Len(t, floors, 1, "only lane 7 keeps a floor")
+
+				got := computeFloors(t, store, tip)
+				require.Equal(t, a1.id, got[7].Prev.AnchorBlockID)
+				require.Nil(t, got[9].Prev)
+				require.Equal(t, want, got[9].Position)
+				require.Nil(t, listed(t, got[9].Floor))
+				writeAllFloors(t, store, tip, got)
+
+				next := c.mined(tip)
+				got = computeFloors(t, store, next)
+				require.Equal(t, tip.id, got[9].Prev.AnchorBlockID, "the next run starts from the stored floor")
+			})
+		})
+	}
+}
+
+// writeAllFloors stores every computed floor at anchor, as the pruner does on every block.
+func writeAllFloors(t *testing.T, store blockchainstore.Store, anchor *stored, floors map[uint8]ComputedFloor) {
+	t.Helper()
+
+	all := make([]lane.Floor, 0, len(floors))
+	for _, f := range floors {
+		all = append(all, f.Floor)
+	}
+
+	lateRows, err := store.LaneLateRows(context.Background())
+	require.NoError(t, err)
+
+	require.NoError(t, store.InsertLaneFloors(context.Background(), anchor.id, lateRows, all))
+}
+
 // rerunMinedStep runs a block's mined step again, as after its mined flag is cleared: the flag
 // goes, the rows go in, the flag comes back.
 func rerunMinedStep(t *testing.T, store blockchainstore.Store, b *stored, rows []lane.MapRow) {
