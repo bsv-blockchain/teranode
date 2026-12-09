@@ -910,6 +910,82 @@ func conversionBlockchainStore(t *testing.T, converted bool) blockchainstore.Sto
 	return store
 }
 
+// emptyConversionBlockchainStore is an in-memory blockchain store whose one conversion segment
+// assigns no position and is recorded complete, as a store synced at shadow records.
+func emptyConversionBlockchainStore(t *testing.T) blockchainstore.Store {
+	t.Helper()
+
+	store := conversionBlockchainStore(t, false)
+	segment := lane.ConversionSegment{
+		ID: 1, First: lane.BackfillFirstPosition, PrefixLast: lane.BackfillFirstPosition - 1, Last: lane.BackfillFirstPosition - 1,
+		SourceTipBlockID: 900_000, SourceTipHash: chainhash.Hash{0xEE}, ManifestDigest: chainhash.Hash{1},
+	}
+
+	require.NoError(t, store.InsertLaneConversionSegment(context.Background(), segment))
+	require.NoError(t, store.CompleteLaneConversionSegment(context.Background(), 1, chainhash.Hash{1}))
+
+	return store
+}
+
+// At rows and lanes a process starts only once the newest conversion segment is complete, read
+// the same way shadow reads it; shadow starts either way and is strict only after completion.
+func TestDecideLaneStrictRefusesRowsBeforeTheConversion(t *testing.T) {
+	orig := laneConversionFinished
+	t.Cleanup(func() { laneConversionFinished = orig })
+
+	tests := []struct {
+		name       string
+		step       settings.LaneMigration
+		finished   bool
+		readErr    error
+		emptyStore bool // the real read, in process, over a store whose empty segment is complete
+		wantErr    error
+		wantStrict bool
+	}{
+		{name: "rows, conversion complete", step: settings.LaneMigrationRows, finished: true, wantStrict: true},
+		{name: "rows, conversion not complete", step: settings.LaneMigrationRows, wantErr: errors.ErrConfiguration},
+		{name: "lanes, conversion not complete", step: settings.LaneMigrationLanes, wantErr: errors.ErrConfiguration},
+		{name: "rows, record unreadable", step: settings.LaneMigrationRows, readErr: errors.NewServiceError("no blockchain"), wantErr: errors.ErrServiceUnavailable},
+		{name: "rows, empty segment complete in the store", step: settings.LaneMigrationRows, emptyStore: true, wantStrict: true},
+		{name: "shadow, empty segment complete in the store", step: settings.LaneMigrationShadow, emptyStore: true, wantStrict: true},
+		{name: "shadow, conversion not complete", step: settings.LaneMigrationShadow},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			appSettings := test.CreateBaseTestSettings(t)
+			appSettings.UtxoStore.LaneMigration = tt.step
+
+			asked := 0
+			laneConversionFinished = func(context.Context, *Stores, ulogger.Logger, *settings.Settings) (bool, error) {
+				asked++
+				return tt.finished, tt.readErr
+			}
+
+			d := &Stores{}
+
+			if tt.emptyStore {
+				laneConversionFinished = orig
+				d.blockchainInProcess = true
+				d.mainBlockchainStore = emptyConversionBlockchainStore(t)
+			}
+
+			err := d.decideLaneStrict(context.Background(), ulogger.TestLogger{}, appSettings)
+			if !tt.emptyStore {
+				require.Equal(t, 1, asked, "the conversion record is read once")
+			}
+
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, tt.wantStrict, appSettings.UtxoStore.LaneStrict())
+		})
+	}
+}
+
 // closeCountingClient wraps a real blockchain client, counts its closes and closes the client. Right
 // after it closes the client it calls it once more and keeps that call's error in afterClose, and
 // the error of ctx, the context the client was built on, in ctxAtClose.
