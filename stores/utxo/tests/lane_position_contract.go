@@ -1208,10 +1208,9 @@ func LanePositionInUnminedIterator(t *testing.T, db utxostore.Store, shadow bool
 	}
 }
 
-// LaneStrictRefusesAParentWithoutAPosition: under strict lane input a spend of a parent that holds no
-// lane position is refused on every call shape, nothing of it is written, and a repeat is refused
-// again. A child stored before lane input was strict keeps its spends. setStrict switches db's
-// strict lane input.
+// LaneStrictRefusesAParentWithoutAPosition: under strict lane input (setStrict) a spend of a parent
+// without a lane position is refused on every call shape, writes nothing, and is refused again on a
+// repeat. A child stored before lane input was strict keeps its spends.
 func LaneStrictRefusesAParentWithoutAPosition(t *testing.T, db utxostore.Store, setStrict func(bool)) {
 	ctx := context.Background()
 
