@@ -753,6 +753,14 @@ func TestNettedListWrite(t *testing.T) {
 				}
 
 				outcome, err := utxostore.ResolveRefusedUnfinished(ctx, store, bare, spends)
+				if !store.OutpointOnlySpendReady() {
+					// A server without the hash skip cannot reverse a spend it has no hash for.
+					require.Error(t, err)
+					require.Equal(t, utxostore.RefusedUnfinishedLeft, outcome)
+
+					return
+				}
+
 				require.NoError(t, err)
 				require.Equal(t, utxostore.RefusedUnfinishedUnwound, outcome)
 				require.False(t, readRaw(t, client, store, parent.TxIDChainHash()).Exists)
@@ -1031,6 +1039,15 @@ func TestNettedListWriteRaces(t *testing.T) {
 		}}
 
 		outcome, err := utxostore.ResolveRefusedUnfinished(ctx, store, both, refused)
+		if !store.OutpointOnlySpendReady() {
+			// A server without the hash skip cannot reverse it: the record and its spend stay.
+			require.Error(t, err)
+			require.Equal(t, utxostore.RefusedUnfinishedLeft, outcome)
+			requireSpender(t, store, root, 0, both, 0)
+
+			return
+		}
+
 		require.NoError(t, err)
 		require.Equal(t, utxostore.RefusedUnfinishedUnwound, outcome)
 		require.False(t, readRaw(t, client, store, both.TxIDChainHash()).Exists)
