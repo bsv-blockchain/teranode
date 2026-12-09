@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,6 +30,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/kafka"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/labstack/echo/v4"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -382,6 +384,9 @@ type recoveryBAStore struct {
 	// arrived inside a block.
 	inBlockSeen []bool
 
+	// lanePositions records the lane position each hand-off carried.
+	lanePositions []uint64
+
 	blockUntilCtxDone bool
 	blockAfter        int
 	shedAfter         time.Duration
@@ -425,7 +430,9 @@ func (f *recoveryBAStore) ResetBlockAssembly(_ context.Context) error {
 
 var _ blockassembly.Store = (*recoveryBAStore)(nil)
 
-func (f *recoveryBAStore) Store(ctx context.Context, _ *chainhash.Hash, _, _ uint64, _ subtree.TxInpoints, _ uint32, _ uint64) (bool, error) {
+func (f *recoveryBAStore) Store(ctx context.Context, _ *chainhash.Hash, _, _ uint64, _ subtree.TxInpoints, _ uint32, lanePosition uint64) (bool, error) {
+	f.lanePositions = append(f.lanePositions, lanePosition)
+
 	if f.onStore != nil {
 		f.onStoreOnce.Do(f.onStore)
 	}
@@ -478,6 +485,31 @@ func (f *recoveryBAStore) Store(ctx context.Context, _ *chainhash.Hash, _, _ uin
 }
 
 func (f *recoveryBAStore) RemoveTx(_ context.Context, _ *chainhash.Hash) error { return nil }
+
+// lanePositionedStore returns position on every create's metadata, as utxoset and Aerospike return
+// the position they wrote; the SQL store under it keeps none.
+type lanePositionedStore struct {
+	utxostore.Store
+	position uint64
+}
+
+func (s *lanePositionedStore) Unwrap() utxostore.Store { return s.Store }
+
+func (s *lanePositionedStore) SpendAndCreate(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts ...utxostore.CreateOption) (*meta.Data, []*utxostore.Spend, error) {
+	data, spends, err := s.Store.SpendAndCreate(ctx, tx, blockHeight, opts...)
+	if err == nil && data != nil {
+		data.LanePosition = s.position
+	}
+
+	return data, spends, err
+}
+
+// withLanePositions puts v at utxostore_laneMigration shadow over a store whose creates return
+// position, so every hand-off carries it.
+func withLanePositions(v *Validator, position uint64) {
+	v.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+	v.utxoStore = &lanePositionedStore{Store: v.utxoStore, position: position}
+}
 
 // recoverySetup builds a validator backed by a real sqlitememory store (wrapped
 // in unlockSpy) and a controllable block-assembly store, plus a confirmed parent
@@ -1106,10 +1138,14 @@ func TestValidate_KafkaIngestRetriesUntilHandoffSucceeds(t *testing.T) {
 	// The first send sheds (queue full); the retry then succeeds.
 	baStore.shedFirst = 1
 
+	position := lane.Pack(5, 77)
+	withLanePositions(v, position)
+
 	_, err := v.Validate(ctx, childTx, 100, WithSkipPolicyChecks(true), WithWaitForBlockAssembly(true))
 	require.NoError(t, err, "the Kafka ingest path retries the shed until the handoff succeeds")
 
 	require.Equal(t, 2, baStore.calls, "one shed then one successful handoff")
+	require.Equal(t, []uint64{position, position}, baStore.lanePositions, "the retry hands over the position the record was created with")
 	require.Equal(t, 1, spy.unlockCalls, "the 2PC unlock runs after a successful handoff")
 
 	md := metaLocked(t, realStore, childTx.TxIDChainHash())
@@ -1177,10 +1213,14 @@ func TestValidate_KafkaIngestCtxCancelLeavesTxLocked(t *testing.T) {
 	// Cancel once validation has reached the retry loop.
 	time.AfterFunc(100*time.Millisecond, cancel)
 
+	position := lane.Pack(5, 78)
+	withLanePositions(v, position)
+
 	_, err := v.Validate(ctx, childTx, 100, WithSkipPolicyChecks(true), WithWaitForBlockAssembly(true))
 	require.Error(t, err, "a cancelled retry surfaces as an error")
 
 	require.GreaterOrEqual(t, baStore.calls, 1, "the send was attempted at least once")
+	require.Equal(t, slices.Repeat([]uint64{position}, baStore.calls), baStore.lanePositions, "every attempt hands over the record's position")
 	require.Equal(t, 0, spy.unlockCalls, "no 2PC unlock runs when the retry is cancelled")
 
 	md := metaLocked(t, realStore, childTx.TxIDChainHash())
