@@ -1888,13 +1888,22 @@ func TestRewind_ClearsBlockIDReservationsBeforeAFailure(t *testing.T) {
 	require.Zero(t, countBlockIDReservations(t, ctx, bcStore), "phase 2 must clear the reservations before it deletes any block")
 }
 
-// A proof file the subtree store fails to delete stops the rewind before it deletes the block's
-// row, so a rerun finds the block and deletes the file; a missing proof file is passed over.
+// A proof file the subtree store fails to delete stops the rewind before it changes anything of
+// the block's, its unshared subtree file included, so a rerun reads the block again and deletes it.
 func TestRewind_KeepsTheBlockWhenItsProofFileCannotBeDeleted(t *testing.T) {
 	ctx := context.Background()
 	bcStore, utxoStore, subtreeStore, tSettings := newTestStores(t, ctx)
 
-	storeChainWithPendingChild(t, ctx, bcStore, tSettings, nil)
+	// The tip's own subtree: only its coinbase placeholder.
+	st, err := gosubtree.NewTreeByLeafCount(1)
+	require.NoError(t, err)
+	require.NoError(t, st.AddCoinbaseNode())
+
+	stBytes, err := st.Serialize()
+	require.NoError(t, err)
+	require.NoError(t, subtreeStore.Set(ctx, st.RootHash()[:], fileformat.FileTypeSubtree, stBytes))
+
+	storeChainWithPendingChild(t, ctx, bcStore, tSettings, st.RootHash())
 
 	_, tipBefore, err := bcStore.GetBestBlockHeader(ctx)
 	require.NoError(t, err)
@@ -1913,6 +1922,10 @@ func TestRewind_KeepsTheBlockWhenItsProofFileCannotBeDeleted(t *testing.T) {
 	_, tipAfter, err := bcStore.GetBestBlockHeader(ctx)
 	require.NoError(t, err)
 	require.Equal(t, tipBefore.Height, tipAfter.Height, "the block whose proof file stayed is not deleted")
+
+	exists, err := subtreeStore.Exists(ctx, st.RootHash()[:], fileformat.FileTypeSubtree)
+	require.NoError(t, err)
+	require.True(t, exists, "the block's subtree file stays for the rerun to read")
 
 	stats, err := run(subtreeStore)
 	require.NoError(t, err)

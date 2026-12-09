@@ -76,6 +76,12 @@ func (e *env) rewindOneBlock(ctx context.Context, pf *preflightResult, bl blockT
 		return errors.NewStorageError("GetSubtrees", err)
 	}
 
+	// The block's proof file is its own, whichever of its subtrees another block shares. It goes
+	// before anything else of the block's, so a failure changes nothing and a rerun starts again.
+	if delErr := e.subtreeStore.Del(ctx, bl.hash[:], fileformat.FileTypeLaneProof); delErr != nil && !errors.Is(delErr, errors.ErrNotFound) {
+		return errors.NewStorageError("deleting the proof file of block %s", bl.hash.String(), delErr)
+	}
+
 	collector := newRemovalCollector()
 
 	if err = forEachBlockTx(subtrees, func(hash *chainhash.Hash) error {
@@ -97,12 +103,6 @@ func (e *env) rewindOneBlock(ctx context.Context, pf *preflightResult, bl blockT
 
 	if err = e.deleteSubtreeBlobs(ctx, pf, block.Subtrees); err != nil {
 		return err
-	}
-
-	// The block's proof file is its own, whichever of its subtrees another block shares. It goes
-	// before the block row, so a failure leaves the block for a rerun to delete again.
-	if delErr := e.subtreeStore.Del(ctx, bl.hash[:], fileformat.FileTypeLaneProof); delErr != nil && !errors.Is(delErr, errors.ErrNotFound) {
-		return errors.NewStorageError("deleting the proof file of block %s", bl.hash.String(), delErr)
 	}
 
 	if err = e.blockchainStore.DeleteBlock(ctx, bl.hash); err != nil {
