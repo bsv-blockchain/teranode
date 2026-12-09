@@ -93,7 +93,8 @@ func (u *BlockValidation) markMinedIfLaneRowsStored(ctx context.Context, block *
 // too: a block of only such transactions, or one whose records were all pruned, is marked on its
 // rows. queried is the ids the mined write's check against older blocks asked about. An error from
 // its own reads is returned for the caller to log; the block is then left to the failure path, as
-// when a condition does not hold. Only setMinedRequeueError is the run's own result.
+// when a condition does not hold. The mined_set write's own failures, setMinedRequeueError and
+// storedRowsMarkError, are the run's result.
 func (u *BlockValidation) markMinedAfterIncompleteWrite(ctx context.Context, block *model.Block, meta *model.BlockHeaderMeta, ids, queried []uint32) (bool, error) {
 	stored, err := u.laneRowsStoredAtGenerationZero(ctx, block, meta)
 	if err != nil || !stored {
