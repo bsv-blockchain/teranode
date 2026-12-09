@@ -152,6 +152,7 @@ func TestLaneAuditRefusesBeforeOpening(t *testing.T) {
 		{name: "a height past uint32", store: "utxoset://localhost/x", flags: []string{"--from-height", "4294967296"}, wantErr: "not a block height"},
 		{name: "an unknown table", store: "utxoset://localhost/x", flags: []string{"--tables", "tx_mined,utxos"}, wantErr: "\"utxos\" is not one of"},
 		{name: "a table listed twice", store: "utxoset://localhost/x", flags: []string{"--tables", "utxo,utxo"}, wantErr: "listed twice"},
+		{name: "an unreachable utxoset database", store: "utxoset://nobody:none@127.0.0.1:1/missing?connect_timeout=1", wantErr: "reach the database"},
 	}
 
 	for _, tc := range cases {
@@ -173,21 +174,6 @@ func TestLaneAuditRefusesBeforeOpening(t *testing.T) {
 			require.ErrorContains(t, err, tc.wantErr)
 		})
 	}
-}
-
-// A utxoset store gets the read-only pool scan, which fails cleanly when the database is not there.
-func TestLaneAuditScanForUtxoset(t *testing.T) {
-	tSettings := test.CreateBaseTestSettings(t)
-	u, err := url.Parse("utxoset://nobody:none@127.0.0.1:1/missing?connect_timeout=1")
-	require.NoError(t, err)
-	tSettings.UtxoStore.UtxoStore = u
-
-	fs := flag.NewFlagSet(laneAuditCommand, flag.ContinueOnError)
-	scan, err := laneAuditScanFor(ulogger.TestLogger{}, tSettings, registerLaneAuditFlags(fs), func(string) {})
-	require.NoError(t, err)
-
-	_, err = scan(context.Background(), audit.NewChain(nil, 0))
-	require.ErrorContains(t, err, "reach the database")
 }
 
 // The blockchain store opens with a lock timeout on PostgreSQL, so its schema steps cannot queue
@@ -253,7 +239,8 @@ func TestLaneAuditExecuteScanNeverWaitsOnOutput(t *testing.T) {
 
 	openLaneAuditChain = func(ulogger.Logger, *settings.Settings) (laneAuditChain, error) { return chain, nil }
 	scanned := make(chan struct{})
-	pickLaneAuditScan = func(_ ulogger.Logger, _ *settings.Settings, _ *laneAuditFlags, say func(string)) (laneAuditScan, error) {
+	released := false
+	pickLaneAuditScan = func(_ context.Context, _ ulogger.Logger, _ *settings.Settings, _ *laneAuditFlags, say func(string)) (laneAuditScan, func(), error) {
 		return func(ctx context.Context, c *audit.Chain) (*audit.Tally, error) {
 			for range laneAuditProgressQueue * 4 {
 				say("progress\n")
@@ -262,7 +249,7 @@ func TestLaneAuditExecuteScanNeverWaitsOnOutput(t *testing.T) {
 			close(scanned)
 
 			return scanOf(5)(ctx, c)
-		}, nil
+		}, func() { released = true }, nil
 	}
 
 	out := &stalledWriter{release: make(chan struct{}), only: "progress"}
@@ -281,6 +268,7 @@ func TestLaneAuditExecuteScanNeverWaitsOnOutput(t *testing.T) {
 	require.NoError(t, <-done)
 	require.Contains(t, out.got.String(), string(audit.CoverCovered))
 	require.True(t, chain.closed, "the blockchain store is closed, so its background work stops before exit")
+	require.True(t, released, "what the scan opened is released")
 }
 
 // stalledWriter holds every write until release is closed; with only set, only writes that start

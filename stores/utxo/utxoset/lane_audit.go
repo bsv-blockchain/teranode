@@ -64,6 +64,31 @@ func CheckLaneAuditTables(tables []string) error {
 	return nil
 }
 
+// CheckLaneAuditColumns refuses a store missing a lane column AuditLaneCoverage reads from one of
+// tables: lane_position on each, and parent_lane_positions on the record tables. AuditLaneCoverage
+// runs it before it reads any table; a caller can run it before anything else is opened.
+func CheckLaneAuditColumns(ctx context.Context, pool *pgxpool.Pool, tables []string) error {
+	for _, table := range tables {
+		columns := []string{"lane_position"}
+		if !slices.Contains(laneAuditCoinTables, table) {
+			columns = append(columns, "parent_lane_positions")
+		}
+
+		for _, column := range columns {
+			found, err := schemaHas(ctx, pool, table, column)
+			if err != nil {
+				return err
+			}
+
+			if !found {
+				return errors.NewProcessingError("[utxoset] %s has no %s column: the store's lane columns are not installed (prepare-lane-schema installs them)", table, column)
+			}
+		}
+	}
+
+	return nil
+}
+
 // AuditLaneCoverage reads tables, a subset of LaneAuditTables, and tallies their lane positions
 // against chain. It writes nothing. Stop teranode first, so the counts are of one state. progress,
 // if set, is called every million rows of a table and after each table.
@@ -74,24 +99,8 @@ func AuditLaneCoverage(ctx context.Context, pool *pgxpool.Pool, chain *audit.Cha
 		return tally, err
 	}
 
-	// Every lane column a read needs is checked before any table is read, so a store without the
-	// lane schema is refused before a scan rather than partway through one.
-	for _, table := range tables {
-		columns := []string{"lane_position"}
-		if !slices.Contains(laneAuditCoinTables, table) {
-			columns = append(columns, "parent_lane_positions")
-		}
-
-		for _, column := range columns {
-			found, err := schemaHas(ctx, pool, table, column)
-			if err != nil {
-				return tally, err
-			}
-
-			if !found {
-				return tally, errors.NewProcessingError("[utxoset] %s has no %s column: the store's lane columns are not installed (prepare-lane-schema installs them)", table, column)
-			}
-		}
+	if err := CheckLaneAuditColumns(ctx, pool, tables); err != nil {
+		return tally, err
 	}
 
 	for _, table := range tables {

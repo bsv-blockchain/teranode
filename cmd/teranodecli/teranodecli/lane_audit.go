@@ -150,10 +150,12 @@ func laneAuditExecute(logger ulogger.Logger, tSettings *settings.Settings, f *la
 		say, stopProgress := laneAuditProgress(out)
 		defer stopProgress()
 
-		scan, err := pickLaneAuditScan(logger, tSettings, f, say)
+		scan, release, err := pickLaneAuditScan(ctx, logger, tSettings, f, say)
 		if err != nil {
 			return err
 		}
+
+		defer release()
 
 		// The progress lines are all out before the report starts.
 		scanThenFlush := func(ctx context.Context, chain *audit.Chain) (*audit.Tally, error) {
@@ -167,6 +169,9 @@ func laneAuditExecute(logger ulogger.Logger, tSettings *settings.Settings, f *la
 		}
 
 		defer func() {
+			// A Ctrl-C while the store closes ends the command at once, not after the close.
+			stop()
+
 			closeCtx, cancel := context.WithTimeout(context.Background(), laneAuditCloseTimeout)
 			defer cancel()
 
@@ -183,23 +188,26 @@ func laneAuditExecute(logger ulogger.Logger, tSettings *settings.Settings, f *la
 var pickLaneAuditScan = laneAuditScanFor
 
 // laneAuditScanFor picks the scan for the configured UTXO store, which must be Aerospike or utxoset.
-// say takes its progress lines.
-func laneAuditScanFor(logger ulogger.Logger, tSettings *settings.Settings, f *laneAuditFlags, say func(string)) (laneAuditScan, error) {
+// say takes its progress lines. Everything it can check before the blockchain store opens it
+// checks here; release frees what it opened for the scan.
+func laneAuditScanFor(ctx context.Context, logger ulogger.Logger, tSettings *settings.Settings, f *laneAuditFlags, say func(string)) (scan laneAuditScan, release func(), err error) {
+	release = func() {}
+
 	storeURL := tSettings.UtxoStore.UtxoStore
 	if storeURL == nil {
-		return nil, errors.NewConfigurationError("%s needs a utxostore setting", laneAuditCommand)
+		return nil, release, errors.NewConfigurationError("%s needs a utxostore setting", laneAuditCommand)
 	}
 
 	switch storeURL.Scheme {
 	case "aerospike":
 		partitions, err := partitionRange(*f.fromPartition, *f.partitions)
 		if err != nil {
-			return nil, err
+			return nil, release, err
 		}
 
 		namespace, set, err := aerospike.LaneAuditTarget(storeURL)
 		if err != nil {
-			return nil, err
+			return nil, release, err
 		}
 
 		return func(ctx context.Context, chain *audit.Chain) (*audit.Tally, error) {
@@ -227,22 +235,25 @@ func laneAuditScanFor(logger ulogger.Logger, tSettings *settings.Settings, f *la
 			}
 
 			return tally, err
-		}, nil
+		}, release, nil
 
 	case utxo.NettingStoreScheme:
 		tables := strings.Split(*f.tables, ",")
 		if err := utxoset.CheckLaneAuditTables(tables); err != nil {
-			return nil, err
+			return nil, release, err
+		}
+
+		pool, err := utxoset.OpenLaneAuditPool(ctx, storeURL)
+		if err != nil {
+			return nil, release, err
+		}
+
+		if err = utxoset.CheckLaneAuditColumns(ctx, pool, tables); err != nil {
+			pool.Close()
+			return nil, release, err
 		}
 
 		return func(ctx context.Context, chain *audit.Chain) (*audit.Tally, error) {
-			pool, err := utxoset.OpenLaneAuditPool(ctx, storeURL)
-			if err != nil {
-				return nil, err
-			}
-
-			defer pool.Close()
-
 			started := time.Now()
 
 			tally, err := utxoset.AuditLaneCoverage(ctx, pool, chain, tables, func(table string, rows int64) {
@@ -253,10 +264,10 @@ func laneAuditScanFor(logger ulogger.Logger, tSettings *settings.Settings, f *la
 			}
 
 			return tally, err
-		}, nil
+		}, pool.Close, nil
 
 	default:
-		return nil, errors.NewConfigurationError("%s reads an aerospike or utxoset utxostore, not %s", laneAuditCommand, storeURL.Scheme)
+		return nil, release, errors.NewConfigurationError("%s reads an aerospike or utxoset utxostore, not %s", laneAuditCommand, storeURL.Scheme)
 	}
 }
 
