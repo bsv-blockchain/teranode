@@ -518,9 +518,17 @@ func (stp *SubtreeProcessor) buildForkSet(ctx context.Context, e *forkPrepared, 
 	if parent != nil {
 		setBytes = e.txCount * fastPathSetBytesPerHash
 
-		// a probe still running holds its gate's bound, which no gate has reserved
+		// a probe still running holds its gate's bound, which no gate has reserved. One that has not
+		// stored its bound yet is marked seen, under the lock it stores it with, and refuses at its gate.
 		if e.lost != nil && !e.lost.ready() {
-			setBytes += e.lost.gateBytes.Load()
+			stp.preparedMu.Lock()
+			bound := e.lost.gateBytes.Load()
+			if bound == 0 {
+				e.lost.seen = true
+			}
+			stp.preparedMu.Unlock()
+
+			setBytes += bound
 		}
 	}
 

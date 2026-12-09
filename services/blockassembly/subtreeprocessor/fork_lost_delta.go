@@ -41,6 +41,10 @@ type forkLostDelta struct {
 	// charged is set when the probe is charged to the memory gate with the last entry that held it.
 	// preparedMu guards it.
 	charged bool
+	// seen is set when the child's first gate read gateBytes before the probe stored its bound: the
+	// probe then refuses at its own gate's lock, as that gate cannot see the child's reservation.
+	// preparedMu guards it.
+	seen bool
 	// gateBytes is the bound of what the probe allocates, set before its memory gate under preparedMu
 	// and cleared if the gate refuses: a probe let go before it finishes is charged this until a GC.
 	gateBytes atomic.Uint64
@@ -145,14 +149,18 @@ func (stp *SubtreeProcessor) probeLostAgainstFirst(ctx context.Context, e *forkP
 
 	// Under the lock that lets the probe go: a let-go either charges this bound or stops the probe here.
 	stp.preparedMu.Lock()
-	letGo := l.charged
-	if !letGo {
+	letGo, seen := l.charged, l.seen
+	if !letGo && !seen {
 		l.gateBytes.Store(alloc)
 	}
 	stp.preparedMu.Unlock()
 
 	if letGo {
 		return errors.NewProcessingError("the probe was let go before its memory gate")
+	}
+
+	if seen {
+		return errors.NewProcessingError("the child's gate went before the probe's bound was set")
 	}
 
 	fits, _, err := stp.forkSetFits(ctx, e.txCount*fastPathSetBytesPerHash+alloc, nil, nil)
