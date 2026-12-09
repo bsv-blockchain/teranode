@@ -336,6 +336,10 @@ func (o *Overflow) settle(req *overflowRequest, rows []MapRow, err error) {
 // reportMismatch tells the OnMismatch function, if any, of err, a row read back different from its
 // entry, by a lookup's read or a fold's.
 func (o *Overflow) reportMismatch(err error) {
+	if o == nil {
+		return
+	}
+
 	o.mu.Lock()
 	mismatch := o.mismatch
 	o.mu.Unlock()

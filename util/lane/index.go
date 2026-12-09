@@ -1461,6 +1461,15 @@ func (x *Index) replaceLane(l uint8, add []*indexRow, drop map[*indexRow]bool) {
 // loaded. It returns ErrDeepReorg if the new chain does not hold the anchor; the index is then
 // unchanged and must be rebuilt.
 func (x *Index) SetTip(hash chainhash.Hash) error {
+	// A fold's rows read back different are reported once the index's lock is released.
+	var mismatches []error
+
+	defer func() {
+		for _, e := range mismatches {
+			x.over.reportMismatch(e)
+		}
+	}()
+
 	x.mu.Lock()
 	defer x.mu.Unlock()
 
@@ -1498,7 +1507,7 @@ func (x *Index) SetTip(hash chainhash.Hash) error {
 
 	// The floors fold into copies before anything changes, so a spilled row that cannot be read back
 	// leaves the index as it was and the caller tries again.
-	folds, err := x.foldDue(due)
+	folds, err := x.foldDue(due, &mismatches)
 	if err != nil {
 		return err
 	}
@@ -1542,11 +1551,11 @@ type laneFold struct {
 // foldDue folds the due blocks' rows into copies of their lanes' floors, lowest first. A block with
 // spilled rows is read once, past the cache, and its rows let go once folded, so one block's read
 // rows are held at a time. It changes nothing in x.
-func (x *Index) foldDue(due []*indexBlockState) (map[uint8]*laneFold, error) {
+func (x *Index) foldDue(due []*indexBlockState, mismatches *[]error) (map[uint8]*laneFold, error) {
 	folds := map[uint8]*laneFold{}
 
 	for _, b := range due {
-		if err := x.foldBlock(b, folds); err != nil {
+		if err := x.foldBlock(b, folds, mismatches); err != nil {
 			return nil, errors.NewProcessingError("lane index: folding block %d", b.ID, err)
 		}
 	}
@@ -1555,7 +1564,7 @@ func (x *Index) foldDue(due []*indexBlockState) (map[uint8]*laneFold, error) {
 }
 
 // foldBlock folds block b's rows into folds, reading the block's rows once if any of b's are spilled.
-func (x *Index) foldBlock(b *indexBlockState, folds map[uint8]*laneFold) error {
+func (x *Index) foldBlock(b *indexBlockState, folds map[uint8]*laneFold, mismatches *[]error) error {
 	var read []MapRow
 
 	if slices.ContainsFunc(b.rows, func(r *indexRow) bool { return r.spilled }) {
@@ -1583,14 +1592,19 @@ func (x *Index) foldBlock(b *indexBlockState, folds map[uint8]*laneFold) error {
 		if r.spilled {
 			var err error
 			if full, err = pick(r, read); err != nil {
-				x.over.reportMismatch(err)
+				// Every spilled row of the read is checked, so each mismatch is reported.
+				*mismatches = append(*mismatches, err)
 
-				return err
+				continue
 			}
 		}
 
 		f.fl.fold(full)
 		f.drop[r] = true
+	}
+
+	if len(*mismatches) > 0 {
+		return (*mismatches)[0]
 	}
 
 	return nil

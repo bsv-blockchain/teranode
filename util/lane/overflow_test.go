@@ -504,19 +504,32 @@ func TestOverflowRowReadBackDifferent(t *testing.T) {
 	require.Equal(t, Answer{Via: ViaUnread}, c.main().Lookup(Pack(4, 30)))
 	require.Equal(t, 1, c.store.readsOf(1))
 
-	// A fold whose row reads back different fails and leaves the tip and anchor where they were.
+	// A fold whose rows read back different fails and leaves the tip and anchor where they were. It
+	// reports each of its block's rows, once the index's lock is released.
 	f := newSpillChain(t, 1, 0)
-	f.add(1, 0, 1, holed(t, 3, 1, 100))
+	f.add(1, 0, 1, holed(t, 3, 1, 100), holed(t, 4, 1, 100))
 	f.tip(1)
 
 	f.store.mu.Lock()
 	f.store.rows[1] = holed(t, 3, 1, 90)
 	f.store.mu.Unlock()
 
-	f.over.OnMismatch(func(err error) { mismatched = append(mismatched, err) })
+	var unlocked []bool
+
+	f.over.OnMismatch(func(err error) {
+		mismatched = append(mismatched, err)
+
+		free := f.idx.mu.TryLock()
+		if free {
+			f.idx.mu.Unlock()
+		}
+
+		unlocked = append(unlocked, free)
+	})
 	f.line(2, 2)
 	require.Error(t, f.idx.SetTip(blockHash(2)))
 	require.Equal(t, uint32(1), f.idx.Snapshot().TipHeight())
 	require.Equal(t, uint32(0), f.idx.Snapshot().AnchorHeight())
-	require.Len(t, mismatched, 3, "the fold's mismatch is told of too")
+	require.Len(t, mismatched, 4, "the fold's two mismatched rows are told of too")
+	require.Equal(t, []bool{true, true}, unlocked)
 }
