@@ -500,8 +500,8 @@ func TestCheckIndexedOutputs(t *testing.T) {
 			slots: map[uint32]slot{99: {}}, wantOutputs: map[uint32]bool{99: false}},
 		{name: "dropped by the era, no slot", height: preGenesis, outputs: indexedOutputs{3: tx.Outputs[3]},
 			slots: map[uint32]slot{3: {}}, wantOutputs: map[uint32]bool{3: false}},
-		{name: "wrong bytes for the hash", height: postGenesisHeight, outputs: indexedOutputs{0: tx.Outputs[1]},
-			slots: map[uint32]slot{0: {value: hashOf(0)}}, wantErr: true},
+		{name: "slot hash differs from the output", height: postGenesisHeight, outputs: indexedOutputs{0: tx.Outputs[1]},
+			slots: map[uint32]slot{0: {value: hashOf(0)}}, wantWhole: true},
 		{name: "malformed slot", height: postGenesisHeight, outputs: indexedOutputs{0: tx.Outputs[0]},
 			slots: map[uint32]slot{0: {value: []byte{1, 2}}}, wantErr: true},
 		{name: "page read failed", height: postGenesisHeight, outputs: indexedOutputs{0: tx.Outputs[0]},
@@ -634,6 +634,7 @@ func TestParentOutputsForValidation_ReadsA20FileByPosition(t *testing.T) {
 		require.Equal(t, whole, reads("whole"), "no parent was read whole")
 	})
 
+	// The whole read re-hashes the file against the txid, and this file is no longer that transaction.
 	t.Run("wrong bytes are a storage error", func(t *testing.T) {
 		parent, parentHash := createParent(t)
 
@@ -646,6 +647,26 @@ func TestParentOutputsForValidation_ReadsA20FileByPosition(t *testing.T) {
 		require.True(t, errors.Is(answers[0].Err, errors.ErrStorageError), "got %v", answers[0].Err)
 
 		requireAnswers(t, parent, lookup(t, parentHash, 6), []uint32{6})
+	})
+
+	// A reassigned output's slot holds its new hash, which the file cannot match. The parent is read
+	// whole, and a sibling looked up in the same batch is still answered.
+	t.Run("a reassigned output is read whole beside its sibling", func(t *testing.T) {
+		parent, parentHash := createParent(t)
+
+		hash, err := util.UTXOHashFromOutput(&parentHash, parent.Outputs[5], 5)
+		require.NoError(t, err)
+
+		reassigned := &utxo.Spend{TxID: &parentHash, Vout: 5, UTXOHash: hash}
+		newHash := chainhash.HashH([]byte("new owner"))
+
+		require.NoError(t, store.FreezeUTXOs(ctx, []*utxo.Spend{reassigned}, tSettings))
+		require.NoError(t, store.ReAssignUTXO(ctx, reassigned, &utxo.Spend{TxID: &parentHash, Vout: 5, UTXOHash: &newHash}, tSettings))
+
+		reread := reads("indexed_reread_whole")
+
+		requireAnswers(t, parent, lookup(t, parentHash, 5, 6), []uint32{5, 6})
+		require.Greater(t, reads("indexed_reread_whole"), reread)
 	})
 
 	t.Run("a missing page record is read whole", func(t *testing.T) {

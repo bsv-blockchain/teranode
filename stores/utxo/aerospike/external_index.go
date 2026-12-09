@@ -920,9 +920,9 @@ func (s *Store) completeIndexedParents(batchPolicy *aerospike.BatchPolicy, paren
 			}
 
 			// A missing page is logged where it is found; any other stop is the record and the file
-			// disagreeing on whether this output exists.
+			// disagreeing on this output.
 			if read := pages[utxoPage{txid: parent.txid, page: unsettled / batchSize}]; whole && read != nil && !read.missing {
-				s.logger.Warnf("[completeIndexedParents][%s] output %d of the 2.0 file and its utxo slot disagree on whether it exists, so the parent is read whole", parent.txid.String(), unsettled)
+				s.logger.Warnf("[completeIndexedParents][%s] output %d of the 2.0 file and its utxo slot disagree, so the parent is read whole", parent.txid.String(), unsettled)
 			}
 		}
 
@@ -942,14 +942,15 @@ func (s *Store) completeIndexedParents(batchPolicy *aerospike.BatchPolicy, paren
 // bin is absent, or an error. The record decides which outputs exist and the file supplies only
 // their bytes:
 //
-//   - an output the era rule keeps (as readExternalOutputs applies it) must have a slot holding
-//     the utxo hash of exactly that output, or the file is corrupt: a storage error;
+//   - an output the era rule keeps (as readExternalOutputs applies it) is verified when its slot
+//     holds the utxo hash of exactly that output;
 //   - an index with no output, or whose output the era rule drops, answers no output when its
 //     slot is empty too.
 //
 // Any other combination, or a missing page, is one the check cannot settle: whole is true, unsettled
 // is the output index it stopped at, and the caller reads the parent whole, which gives the answer
-// a 1.0 file gives.
+// a 1.0 file gives. A slot whose hash differs is one of these: a reassigned output's slot holds
+// its new hash, and the whole read checks the file against the txid instead.
 func checkIndexedOutputs(txid chainhash.Hash, outputs indexedOutputs, slotOf func(vout uint32) (interface{}, bool, error),
 	creationHeight, genesisHeight uint32) (verified indexedOutputs, whole bool, unsettled uint32, err error) {
 	verified = make(indexedOutputs, len(outputs))
@@ -994,7 +995,7 @@ func checkIndexedOutputs(txid chainhash.Hash, outputs indexedOutputs, slotOf fun
 		}
 
 		if !bytes.Equal(hash[:], stored[:chainhash.HashSize]) {
-			return nil, false, 0, errors.NewStorageError("[checkIndexedOutputs][%s] output %d read from the external file does not match the utxo hash in its record: corrupt file", txid.String(), vout)
+			return nil, true, vout, nil
 		}
 
 		verified[vout] = output
