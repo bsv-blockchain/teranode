@@ -2751,10 +2751,8 @@ func (u *Server) validateBlocksOnChannel(validateBlocksChan chan blockForValidat
 func (u *Server) tryQuickValidation(ctx context.Context, block *model.Block, catchupCtx *CatchupContext, peerID, baseURL string, writeJobsChan chan<- *SubtreeWriteJob, fetchFreshlyWritten map[chainhash.Hash]map[fileformat.FileType]struct{}) (bool, error) {
 	// Determine if this specific block can use quick validation
 	// A block can use quick validation if it's at or below the highest verified checkpoint height
-	canUseQuickValidation := catchupCtx.useQuickValidation && block.Height <= catchupCtx.highestCheckpointHeight
-
 	// If block is not eligible for quick validation, use normal validation
-	if !canUseQuickValidation {
+	if !catchupCtx.quickValidates(block.Height) {
 		// A ServiceError, not a ProcessingError: the window holds no verified checkpoint above this
 		// block, which an honest peer that is still syncing, or a blockUpTo below the next
 		// checkpoint, also produces. The terminal handler scores a ServiceError as a local fault
@@ -2768,6 +2766,13 @@ func (u *Server) tryQuickValidation(ctx context.Context, block *model.Block, cat
 	}
 
 	return u.runQuickValidation(ctx, block, catchupCtx, peerID, baseURL, writeJobsChan, fetchFreshlyWritten)
+}
+
+// quickValidates reports whether catch-up quick validates the block at height in this window: this
+// run verified a checkpoint at or above it. model.CatchupWindow ends a window below the hardcoded
+// checkpoint at a checkpoint, so that every block of such a window passes.
+func (c *CatchupContext) quickValidates(height uint32) bool {
+	return c.useQuickValidation && height <= c.highestCheckpointHeight
 }
 
 // canFinishStartedQuickValidation reports whether the store refused block's full validation because

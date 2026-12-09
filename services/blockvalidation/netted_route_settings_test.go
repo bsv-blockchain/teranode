@@ -7,17 +7,27 @@ import (
 	"github.com/bsv-blockchain/go-chaincfg"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/stretchr/testify/require"
 )
 
-// On every network with checkpoints, a catch-up window that starts at a checkpoint on a netting
-// store ends exactly at the next one, whatever blockvalidation_max_accumulated_headers says. On
-// testnet the largest gap (700,000 to 800,010) is above the 100,000 default, which used to stop
-// the window short of the checkpoint.
+// On every network with checkpoints, a catch-up window that starts at a checkpoint, on a netting
+// store or on Aerospike, ends exactly at the next one, whatever blockvalidation_max_accumulated_headers
+// says. On testnet the largest gap (700,000 to 800,010) is above the 100,000 default, which used to
+// stop the window short of the checkpoint.
 func TestNettedRoute_WindowEndsAtTheNextCheckpointOnEveryNetwork(t *testing.T) {
-	bv, _, cleanup := newNetRangeHarness(t, "netted_route_networks", 65536)
+	bv, recorder, cleanup := newNetRangeHarness(t, "netted_route_networks", 65536)
 	defer cleanup()
+
+	for _, store := range []utxo.Store{nettingRecorder{recorder}, aerospikeLikeRecorder{recorder}} {
+		bv.utxoStore = store
+		windowEndsAtTheNextCheckpointOnEveryNetwork(t, bv)
+	}
+}
+
+func windowEndsAtTheNextCheckpointOnEveryNetwork(t *testing.T, bv *BlockValidation) {
+	t.Helper()
 
 	networks := []*chaincfg.Params{&chaincfg.MainNetParams, &chaincfg.TestNetParams, &chaincfg.TeraTestNetParams, &chaincfg.TeraScalingTestNetParams}
 
@@ -42,14 +52,14 @@ func TestNettedRoute_WindowEndsAtTheNextCheckpointOnEveryNetwork(t *testing.T) {
 					break
 				}
 
-				window := model.NettedRouteCatchupWindow(bv.settings, bv.utxoStore, prev, prev)
+				window := model.CatchupWindow(bv.settings, bv.utxoStore, prev, prev)
 				require.Equal(t, int(next-prev)+1, window, "%s: tip at %d, setting %d: every header from the tip to checkpoint %d", p.Name, prev, setting, next)
 
 				largest = max(largest, window)
 				prev = next
 			}
 
-			require.Equal(t, setting, model.NettedRouteCatchupWindow(bv.settings, bv.utxoStore, prev, prev), "%s: past the highest checkpoint the setting applies", p.Name)
+			require.Equal(t, setting, model.CatchupWindow(bv.settings, bv.utxoStore, prev, prev), "%s: past the highest checkpoint the setting applies", p.Name)
 		}
 
 		t.Logf("%s: largest catch-up window %d headers", p.Name, largest)
@@ -59,11 +69,12 @@ func TestNettedRoute_WindowEndsAtTheNextCheckpointOnEveryNetwork(t *testing.T) {
 // The window counts from the height the locator starts at, so a UTXO store that trails the tip
 // makes the window longer, never shorter, and it still ends at the next checkpoint above the tip.
 func TestNettedRoute_WindowIsTheDistanceToTheNextCheckpoint(t *testing.T) {
-	bv, _, cleanup := newNetRangeHarness(t, "netted_route_distance", 65536)
+	bv, recorder, cleanup := newNetRangeHarness(t, "netted_route_distance", 65536)
 	defer cleanup()
 
 	s := bv.settings
 	s.ChainCfgParams.Checkpoints = []chaincfg.Checkpoint{{Height: 400}, {Height: 1000}}
+	netting, aerospike := nettingRecorder{recorder}, aerospikeLikeRecorder{recorder}
 
 	for _, tc := range []struct {
 		tip, start uint32
@@ -78,14 +89,46 @@ func TestNettedRoute_WindowIsTheDistanceToTheNextCheckpoint(t *testing.T) {
 	} {
 		for _, setting := range []int{1, 5000} {
 			s.BlockValidation.CatchupMaxAccumulatedHeaders = setting
-			require.Equal(t, tc.want, model.NettedRouteCatchupWindow(s, bv.utxoStore, tc.tip, tc.start), "%s, setting %d", tc.why, setting)
+
+			for _, store := range []utxo.Store{netting, aerospike, recorder} {
+				require.Equal(t, tc.want, model.CatchupWindow(s, store, tc.tip, tc.start), "%T: %s, setting %d", store, tc.why, setting)
+			}
 		}
 	}
 
-	// Above the hardcoded checkpoint, and on a store that does not net, the setting applies.
+	// The setting applies above the hardcoded checkpoint, and where catch-up does not quick validate
+	// against the hardcoded checkpoints, except on a netting store, which quick validates there anyway.
 	s.BlockValidation.CatchupMaxAccumulatedHeaders = 5000
-	require.Equal(t, 5000, model.NettedRouteCatchupWindow(s, bv.utxoStore, 1000, 1000))
-	require.Equal(t, 5000, model.NettedRouteCatchupWindow(s, bv.utxoStore.(nettingRecorder).applyRecorder, 400, 400))
+
+	for _, tc := range []struct {
+		why         string
+		store       utxo.Store
+		tip         uint32
+		quickOff    bool
+		overridden  bool
+		wantSetting bool
+	}{
+		{"netting, above the checkpoint", netting, 1000, false, false, true},
+		{"aerospike, above the checkpoint", aerospike, 1000, false, false, true},
+		{"aerospike, quick validation off", aerospike, 400, true, false, true},
+		{"aerospike, catch-up checkpoint overridden", aerospike, 400, false, true, true},
+		{"netting, quick validation off", netting, 400, true, false, false},
+	} {
+		s.BlockValidation.QuickValidateBelowCheckpoint = !tc.quickOff
+		s.BlockValidation.CatchupCheckpointHash, s.BlockValidation.CatchupCheckpointHeight = "", 0
+
+		if tc.overridden {
+			s.BlockValidation.CatchupCheckpointHash, s.BlockValidation.CatchupCheckpointHeight = chainhash.Hash{}.String(), 700
+		}
+
+		want := 601
+		if tc.wantSetting {
+			want = 5000
+		}
+
+		require.Equal(t, want, model.CatchupWindow(s, tc.store, tc.tip, tc.tip), tc.why)
+		require.Equal(t, !tc.wantSetting, model.CatchupWindowEndsAtCheckpoint(s, tc.store, tc.tip+1), tc.why)
+	}
 }
 
 // A block below the checkpoint on a netting store, in a window with no verified checkpoint above

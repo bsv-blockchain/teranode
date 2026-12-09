@@ -156,8 +156,9 @@ func (u *Server) catchupGetBlockHeaders(ctx context.Context, blockUpTo *model.Bl
 	// (handleExhaustedAncestorWalk), so the peer is not charged, but the catchup cannot get past
 	// that point until the lag shrinks. That needs a lag of 100k blocks by default, so the cap is
 	// kept for now, but it is a trade and not the free conservatism it looks like. On the netted
-	// route the caveat does not apply: the window there counts from the locator height to the
-	// next checkpoint (model.NettedRouteCatchupWindow), so lag lengthens the window instead of
+	// route, and below the checkpoint wherever catch-up quick validates, the caveat does not
+	// apply: the window there counts from the locator height to the next checkpoint
+	// (model.CatchupWindow), so lag lengthens the window instead of
 	// truncating it. Note it also sets
 	// startHash/startHeight, which are reported on the catchup Result and not used in any
 	// decision.
@@ -206,11 +207,12 @@ func (u *Server) catchupGetBlockHeaders(ctx context.Context, blockUpTo *model.Bl
 
 	// iteration variables
 	iteration := 0
-	// When the next block is on the netted route, the window ends at the next hardcoded checkpoint
-	// above the tip, counted from the height the locator starts at (model.NettedRouteCatchupWindow);
-	// elsewhere this is the setting.
-	maxAccumulatedHeaders := model.NettedRouteCatchupWindow(u.settings, u.utxoStore, bestBlockMeta.Height, locatorHeight)
-	windowEndsAtCheckpoint := model.NettedRouteAt(u.settings, u.utxoStore, bestBlockMeta.Height+1)
+	// When catch-up quick validates the next block, below the hardcoded checkpoint, the window ends
+	// at the next hardcoded checkpoint above the tip, counted from the height the locator starts at
+	// (model.CatchupWindow), so no block of the window is above its verified checkpoint and fully
+	// validated; elsewhere this is the setting.
+	maxAccumulatedHeaders := model.CatchupWindow(u.settings, u.utxoStore, bestBlockMeta.Height, locatorHeight)
+	windowEndsAtCheckpoint := model.CatchupWindowEndsAtCheckpoint(u.settings, u.utxoStore, bestBlockMeta.Height+1)
 	totalHeadersFetched := 0
 	reachedTarget := false
 	stoppedOnCap := false
