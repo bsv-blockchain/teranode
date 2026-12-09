@@ -94,6 +94,7 @@ func startOwnLaneServer(t *testing.T, storeURL string, shadow bool) *ownLaneServ
 	const subtreeSize = 4
 	common.Settings.BlockAssembly.InitialMerkleItemsPerSubtree = subtreeSize
 	common.Settings.BlockAssembly.MinimumMerkleItemsPerSubtree = subtreeSize
+	common.Settings.BlockAssembly.UseDynamicSubtreeSize = false // the size stays 4 after a block
 	common.Settings.BlockAssembly.SubmitMiningSolutionWaitForResponse = true
 
 	if shadow {
@@ -147,11 +148,21 @@ func (o *ownLaneServer) candidateOfTwoSubtrees(t *testing.T) *model.MiningCandid
 	_, err := o.server.AddTxBatchColumnar(o.ctx, ownLaneColumnarBatch(t))
 	require.NoError(t, err)
 
-	var candidate *model.MiningCandidate
+	return o.candidateOf(t, 2)
+}
+
+// candidateOf returns the mining candidate once it lists n complete subtrees, each stored.
+func (o *ownLaneServer) candidateOf(t *testing.T, n int) *model.MiningCandidate {
+	t.Helper()
+
+	var (
+		candidate *model.MiningCandidate
+		err       error
+	)
 
 	require.Eventually(t, func() bool {
 		candidate, err = o.server.GetMiningCandidate(o.ctx, &blockassembly_api.GetMiningCandidateRequest{IncludeSubtrees: true})
-		if err != nil || candidate == nil || len(candidate.SubtreeHashes) != 2 {
+		if err != nil || candidate == nil || len(candidate.SubtreeHashes) != n {
 			return false
 		}
 
@@ -162,26 +173,19 @@ func (o *ownLaneServer) candidateOfTwoSubtrees(t *testing.T) *model.MiningCandid
 		}
 
 		return true
-	}, 10*time.Second, 50*time.Millisecond, "the two complete subtrees were not stored")
+	}, 10*time.Second, 50*time.Millisecond, "the candidate's %d complete subtrees were not stored", n)
 
 	return candidate
 }
 
-// mineOwnLaneBlock runs block assembly at shadow or off on the blockchain store at storeURL, hands
-// it ownLaneTxs with their positions through AddTxBatchColumnar, mines the candidate and returns the
-// block, the AddBlock options and the rows the store holds for it.
-func mineOwnLaneBlock(t *testing.T, storeURL string, shadow bool) *ownLaneBlock {
+// mine mines candidate and returns the block the blockchain store holds for it.
+func (o *ownLaneServer) mine(t *testing.T, candidate *model.MiningCandidate) *model.Block {
 	t.Helper()
 
-	o := startOwnLaneServer(t, storeURL, shadow)
-	ctx, server, realBlockchainClient, spy, store, subtreeStore := o.ctx, o.server, o.client, o.spy, o.store, o.subtreeStore
-
-	candidate := o.candidateOfTwoSubtrees(t)
-
-	solution, err := mining.Mine(ctx, server.settings, candidate, nil)
+	solution, err := mining.Mine(o.ctx, o.server.settings, candidate, nil)
 	require.NoError(t, err)
 
-	resp, err := server.SubmitMiningSolution(ctx, &blockassembly_api.SubmitMiningSolutionRequest{
+	resp, err := o.server.SubmitMiningSolution(o.ctx, &blockassembly_api.SubmitMiningSolutionRequest{
 		Id:         candidate.Id,
 		Nonce:      solution.Nonce,
 		Time:       solution.Time,
@@ -191,13 +195,61 @@ func mineOwnLaneBlock(t *testing.T, storeURL string, shadow bool) *ownLaneBlock 
 	require.NoError(t, err)
 	require.True(t, resp.Ok)
 
-	bestHeader, _, err := realBlockchainClient.GetBestBlockHeader(ctx)
+	bestHeader, _, err := o.client.GetBestBlockHeader(o.ctx)
 	require.NoError(t, err)
 
-	block, err := realBlockchainClient.GetBlock(ctx, bestHeader.Hash())
+	block, err := o.client.GetBlock(o.ctx, bestHeader.Hash())
 	require.NoError(t, err)
 
-	_, meta, err := realBlockchainClient.GetBlockHeader(ctx, bestHeader.Hash())
+	// Block assembly has moved onto the block, so what is handed over next is after it.
+	require.Eventually(t, func() bool {
+		_, height := o.server.blockAssembler.CurrentBlock()
+
+		return height == block.Height && o.server.blockAssembler.GetCurrentRunningState() == StateRunning
+	}, 10*time.Second, 10*time.Millisecond, "block assembly did not move onto block %d", block.Height)
+
+	return block
+}
+
+// blockLanes is the positions block's subtrees' lane bitmaps files hold, by lane.
+func (o *ownLaneServer) blockLanes(t *testing.T, block *model.Block) map[uint8][]uint64 {
+	t.Helper()
+
+	bitmaps := make([]lane.LaneBitmaps, len(block.Subtrees))
+
+	for i, subtreeHash := range block.Subtrees {
+		data, err := o.subtreeStore.Get(o.ctx, subtreeHash[:], fileformat.FileTypeSubtreeLaneBitmaps)
+		require.NoError(t, err, "subtree %s is stored with its lane bitmaps", subtreeHash)
+
+		decoded, err := lane.DecodeSubtreeBitmaps(data)
+		require.NoError(t, err)
+
+		bitmaps[i] = decoded.Lanes
+	}
+
+	rows, err := lane.BuildBlockRows(bitmaps)
+	require.NoError(t, err)
+
+	out := map[uint8][]uint64{}
+	for l, bm := range rows.Taken {
+		out[l] = bm.ToArray()
+	}
+
+	return out
+}
+
+// mineOwnLaneBlock runs block assembly at shadow or off on the blockchain store at storeURL, hands
+// it ownLaneTxs with their positions through AddTxBatchColumnar, mines the candidate and returns the
+// block, the AddBlock options and the rows the store holds for it.
+func mineOwnLaneBlock(t *testing.T, storeURL string, shadow bool) *ownLaneBlock {
+	t.Helper()
+
+	o := startOwnLaneServer(t, storeURL, shadow)
+	ctx, realBlockchainClient, spy, store, subtreeStore := o.ctx, o.client, o.spy, o.store, o.subtreeStore
+
+	block := o.mine(t, o.candidateOfTwoSubtrees(t))
+
+	_, meta, err := realBlockchainClient.GetBlockHeader(ctx, block.Hash())
 	require.NoError(t, err)
 
 	reader, ok := store.(laneRowsReader)
@@ -213,15 +265,23 @@ func mineOwnLaneBlock(t *testing.T, storeURL string, shadow bool) *ownLaneBlock 
 func ownLaneColumnarBatch(t *testing.T) *blockassembly_api.AddTxBatchColumnarRequest {
 	t.Helper()
 
+	return laneColumnarBatch(t, "own-lane-block", ownLaneTxs)
+}
+
+// laneColumnarBatch is one transaction per position, named from name, as the validator's client
+// sends them at shadow.
+func laneColumnarBatch(t *testing.T, name string, positions []uint64) *blockassembly_api.AddTxBatchColumnarRequest {
+	t.Helper()
+
 	req := &blockassembly_api.AddTxBatchColumnarRequest{
 		ParentTxOffsets:   []uint32{0},
 		VoutIdxsTxOffsets: []uint32{0},
-		LanePositions:     ownLaneTxs,
+		LanePositions:     positions,
 	}
 
-	for i := range ownLaneTxs {
-		txid := chainhash.HashH(fmt.Appendf(nil, "own-lane-block-tx-%d", i))
-		parent := chainhash.HashH(fmt.Appendf(nil, "own-lane-block-parent-%d", i))
+	for i := range positions {
+		txid := chainhash.HashH(fmt.Appendf(nil, "%s-tx-%d", name, i))
+		parent := chainhash.HashH(fmt.Appendf(nil, "%s-parent-%d", name, i))
 
 		req.TxidsPacked = append(req.TxidsPacked, txid[:]...)
 		req.Fees = append(req.Fees, uint64(1000+i))
@@ -362,6 +422,34 @@ func TestOwnBlockLaneRows(t *testing.T) {
 				require.Equal(t, uint64(len(ownLaneTxs)-1), rows.Members, "six members for seven txs besides the coinbase")
 				require.Equal(t, withoutPosition+1, ownLaneMetric(t, "teranode_lane_txs_without_position_total", unpositioned))
 				require.Equal(t, missing, ownLaneMetric(t, "teranode_lane_missing_bitmaps_total", own))
+			})
+
+			// The design's late batch: handed over after the candidate's cut, it is in none of that
+			// block's files, and the next block takes it, over the first block's hole at lane 3, 13.
+			t.Run("shadow: a batch handed over after the cut goes in the next block", func(t *testing.T) {
+				o := startOwnLaneServer(t, storeURL(t), true)
+
+				// An empty first block takes the chain past regtest's rule change at height 2, whose
+				// template rebuild would wait for a mined flag no block validation sets here.
+				o.mine(t, o.candidateOf(t, 0))
+
+				candidate := o.candidateOfTwoSubtrees(t)
+
+				late := []uint64{lane.Pack(3, 13), lane.Pack(9, 501), lane.Pack(3, 16)}
+				_, err := o.server.AddTxBatchColumnar(o.ctx, laneColumnarBatch(t, "late-lane-batch", late))
+				require.NoError(t, err)
+
+				first := o.mine(t, candidate)
+				require.Equal(t, map[uint8][]uint64{3: {10, 11, 12, 14}, 9: {500, 502}}, o.blockLanes(t, first), "the cut block holds none of the late batch")
+
+				// The late batch fills the next block's first subtree beside its coinbase, which seals
+				// when the next transaction arrives; that one stays in the open subtree.
+				_, err = o.server.AddTxBatchColumnar(o.ctx, laneColumnarBatch(t, "after-the-block", []uint64{lane.Pack(3, 30)}))
+				require.NoError(t, err)
+
+				second := o.mine(t, o.candidateOf(t, 1))
+				require.Equal(t, first.Hash(), second.Header.HashPrevBlock)
+				require.Equal(t, map[uint8][]uint64{3: {13, 16}, 9: {501}}, o.blockLanes(t, second), "the next block takes the late batch")
 			})
 
 			t.Run("off: nothing written or sent", func(t *testing.T) {
