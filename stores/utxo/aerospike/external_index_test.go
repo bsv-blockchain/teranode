@@ -691,7 +691,7 @@ func TestParentOutputsForValidation_ReadsA20FileByPosition(t *testing.T) {
 
 	// An index past the file's last output is not warned about: it is usually a bad outpoint, not lost data.
 	t.Run("a missing page record is read whole", func(t *testing.T) {
-		for _, vouts := range [][]uint32{{last}, {last + 1}, {last + 1, last}} {
+		for _, vouts := range [][]uint32{{last}, {last + 1}, {last + 1, last}, {3 * batchSize, last}} {
 			parent, parentHash := createParent(t)
 
 			key, err := aerospike.NewKey(store.namespace, store.setName, uaerospike.CalculateKeySource(&parentHash, last, int(batchSize)))

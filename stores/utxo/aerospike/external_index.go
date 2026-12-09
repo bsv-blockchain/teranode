@@ -905,17 +905,6 @@ func (s *Store) completeIndexedParents(batchPolicy *aerospike.BatchPolicy, paren
 		if err == nil {
 			slotOf := func(vout uint32) (slot interface{}, missing bool, err error) {
 				read := pages[utxoPage{txid: parent.txid, page: vout / batchSize}]
-				if read.missing {
-					// A page asked for only at indexes the file has no output at is usually a bad outpoint
-					// from the network, not lost data.
-					logf := s.logger.Debugf
-					if parent.outputs.anyOnPage(vout/batchSize, batchSize) {
-						logf = s.logger.Warnf
-					}
-
-					logf("[completeIndexedParents][%s] page record %d or its utxos bin is missing, so the parent is read whole", parent.txid.String(), vout/batchSize)
-				}
-
 				if read.err != nil || read.missing {
 					return nil, read.missing, read.err
 				}
@@ -937,10 +926,14 @@ func (s *Store) completeIndexedParents(batchPolicy *aerospike.BatchPolicy, paren
 				source = verified
 			}
 
-			// A missing page is logged where it is found; any other stop is the record and the file
+			// A stop at a missing page is logged below; any other stop is the record and the file
 			// disagreeing on this output.
 			if read := pages[utxoPage{txid: parent.txid, page: unsettled / batchSize}]; whole && read != nil && !read.missing {
 				s.logger.Warnf("[completeIndexedParents][%s] output %d of the 2.0 file and its utxo slot disagree, so the parent is read whole", parent.txid.String(), unsettled)
+			}
+
+			if whole {
+				s.logMissingPages(parent, pages, batchSize)
 			}
 		}
 
@@ -952,6 +945,30 @@ func (s *Store) completeIndexedParents(batchPolicy *aerospike.BatchPolicy, paren
 		}
 
 		completeExternalItems(parent.items, parent.txid, source, err, parent.heights, parent.heightsErr, parent.lane, parent.coinbase)
+	}
+}
+
+// logMissingPages logs each page record a parent's lookup asked for and found missing, once the
+// check is done, so the level does not depend on which index the check reached first. A page where
+// the file gave an output asked for may have lost data, and is a warning. A page asked for only at
+// indexes the file has no output at is usually a bad outpoint from the network, and is logged at
+// debug.
+func (s *Store) logMissingPages(parent *indexedParent, pages map[utxoPage]*utxoPageRead, batchSize uint32) {
+	missing := make(map[uint32]struct{})
+
+	for vout := range parent.outputs {
+		if read := pages[utxoPage{txid: parent.txid, page: vout / batchSize}]; read != nil && read.missing {
+			missing[vout/batchSize] = struct{}{}
+		}
+	}
+
+	for page := range missing {
+		logf := s.logger.Debugf
+		if parent.outputs.anyOnPage(page, batchSize) {
+			logf = s.logger.Warnf
+		}
+
+		logf("[completeIndexedParents][%s] page record %d or its utxos bin is missing, so the parent is read whole", parent.txid.String(), page)
 	}
 }
 
