@@ -767,10 +767,9 @@ func TestLaneRestartWindowStart(t *testing.T) {
 	}
 }
 
-// A seed's lane holds only the seeder's grant, handed out at height 0 for records created far below
-// the cap height, all mined. With no other hand-out the run reads nothing. Once a lane has a later
-// grant, Aerospike's window starts at its hand-out, after the seed's records were written, and
-// utxoset's at the scan height, above their heights: neither reads them.
+// With only a seed's grant the run reads nothing; after a later hand-out, Aerospike's window starts
+// at it and utxoset's at the scan height, so neither store reads the seed's records, which a fresh
+// node would otherwise read in full on every reload.
 func TestLaneRestartWindowSkipsASeedsLane(t *testing.T) {
 	if testing.Short() {
 		t.Skip("needs Postgres and Aerospike containers")

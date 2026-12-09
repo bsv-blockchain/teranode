@@ -12,8 +12,8 @@ import (
 // "Job two: block assembly's restart"). Each store reads it by what it can bound a read with.
 type LaneWindow struct {
 	// From is the window's start: the cap time, when the blockchain database first stored a block at
-	// or above the cap height (lane.Cap.Time). Aerospike reads every record last updated at or after
-	// From.
+	// or above the cap height (lane.Cap.Time), or the cap grants' earliest hand-out when every one is
+	// later and no lane is unknown. Aerospike reads every record last updated at or after From.
 	From time.Time
 
 	// FromHeight is the window's start as a height: the cap's scan height, the lower of the cap
