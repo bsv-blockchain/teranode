@@ -109,7 +109,7 @@ func (u *BlockValidation) healIncompleteQuickValidation(ctx context.Context, blo
 		}
 	}()
 
-	existing, carried, missing, total, err := u.countMissingRecords(ctx, block)
+	existing, carried, missing, total, _, err := u.countMissingRecords(ctx, block)
 	if err != nil || (missing == 0 && (len(evenWithEveryRecord) == 0 || !evenWithEveryRecord[0])) {
 		return false, err
 	}
@@ -192,13 +192,17 @@ func (u *BlockValidation) recordsMayBePruned(ctx context.Context, block *model.B
 	return true, nil
 }
 
+// recordReadChunk is the most records countMissingRecords reads in one batch. A var so tests can
+// shrink it.
+var recordReadChunk = 1000
+
 // countMissingRecords loads block's subtrees and counts the transactions, coinbase aside, that
 // have no record in the UTXO store. It returns those that have one by subtree index, and by each
-// block id their records carry.
-func (u *BlockValidation) countMissingRecords(ctx context.Context, block *model.Block) (existing map[int][]*chainhash.Hash, carried map[uint32]map[int][]*chainhash.Hash, missing, total int, err error) {
+// block id their records carry, and counts the records that are locked.
+func (u *BlockValidation) countMissingRecords(ctx context.Context, block *model.Block) (existing map[int][]*chainhash.Hash, carried map[uint32]map[int][]*chainhash.Hash, missing, total, locked int, err error) {
 	subtrees, err := block.GetSubtrees(ctx, u.logger, u.subtreeStore, u.settings.Block.GetAndValidateSubtreesConcurrency)
 	if err != nil {
-		return nil, nil, 0, 0, err
+		return nil, nil, 0, 0, 0, err
 	}
 
 	var (
@@ -217,8 +221,17 @@ func (u *BlockValidation) countMissingRecords(ctx context.Context, block *model.
 		}
 	}
 
-	if err = u.utxoStore.BatchDecorate(ctx, unresolved, fields.BlockIDs); err != nil {
-		return nil, nil, 0, 0, err
+	// In chunks: Aerospike refuses a batch over its batch-max-requests, 5,000 keys per node by
+	// default, and its reads take no context.
+	for start := 0; start < len(unresolved); start += recordReadChunk {
+		if err = ctx.Err(); err != nil {
+			return nil, nil, 0, 0, 0, err
+		}
+
+		end := min(start+recordReadChunk, len(unresolved))
+		if err = u.utxoStore.BatchDecorate(ctx, unresolved[start:end], fields.BlockIDs, fields.Locked); err != nil {
+			return nil, nil, 0, 0, 0, err
+		}
 	}
 
 	existing = make(map[int][]*chainhash.Hash)
@@ -234,6 +247,10 @@ func (u *BlockValidation) countMissingRecords(ctx context.Context, block *model.
 				continue
 			}
 
+			if item.Data.Locked {
+				locked++
+			}
+
 			for _, id := range item.Data.BlockIDs {
 				if carried[id] == nil {
 					carried[id] = make(map[int][]*chainhash.Hash)
@@ -244,11 +261,11 @@ func (u *BlockValidation) countMissingRecords(ctx context.Context, block *model.
 		case errors.Is(item.Err, errors.ErrTxNotFound):
 			missing++
 		default:
-			return nil, nil, 0, 0, item.Err
+			return nil, nil, 0, 0, 0, item.Err
 		}
 	}
 
-	return existing, carried, missing, len(unresolved), nil
+	return existing, carried, missing, len(unresolved), locked, nil
 }
 
 // healMarkerHash is the hash the heal of blockHash reserves its marker id under. No block has it, and

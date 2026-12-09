@@ -933,7 +933,7 @@ func TestSetMined_InterruptedHealPastTheRetention_LeavesTheBlockUnmarked(t *test
 			stored, err := h.chain.GetBlock(h.ctx, f.block.Hash())
 			require.NoError(t, err)
 
-			existing, _, _, _, err := h.bv.countMissingRecords(h.ctx, stored)
+			existing, _, _, _, _, err := h.bv.countMissingRecords(h.ctx, stored)
 			require.NoError(t, err)
 
 			markerID, err := h.bv.healMarkerID(h.ctx, f.block.Hash())
@@ -2344,7 +2344,7 @@ func TestDropUnstoredIDs_FailedLookupKeepsTheID(t *testing.T) {
 	_, meta, err := h.chain.GetBlockHeader(h.ctx, f.block.Hash())
 	require.NoError(t, err)
 
-	existing, _, _, _, err := h.bv.countMissingRecords(h.ctx, stored)
+	existing, _, _, _, _, err := h.bv.countMissingRecords(h.ctx, stored)
 	require.NoError(t, err)
 
 	otherID := meta.ID + 1000

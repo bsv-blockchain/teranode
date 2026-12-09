@@ -122,13 +122,98 @@ func (s *minedResultUtxoStore) SetMinedMulti(ctx context.Context, hashes []*chai
 	return ids, nil
 }
 
-// A shortcut read that fails sends the block to the heal; the heal's record changes the rows the retry
-// builds, so the row step's shortcut marks the block on its stored rows and it does not stay unmarked.
-func TestMinedStepFailedShortcutReadHealsAndMarks(t *testing.T) {
-	f := newQuickLaneCommitFixtureOn(t, quickLaneStores()[1], "SHORTCUT_READ_HEAL")
-	withSubtreeFiles(t, f)
+// The shortcut on the Aerospike store, where the heal runs, with a fault that clears later or stays
+// for a retry: the block is never marked over a record it would leave locked or unmarked, and is
+// marked once the fault clears.
+func TestMinedStepShortcutAfterTheHeal(t *testing.T) {
+	cases := []struct {
+		name string
+		// prepare stores f's block and puts the fault in place; clear removes it.
+		prepare func(t *testing.T, f quickLaneCommitFixture) (clear func())
+		// keep is whether the fault is still in place on the worker's heal and retry, and markedWithIt
+		// whether they mark the block all the same.
+		keep         bool
+		markedWithIt bool
+	}{
+		{
+			// The heal's record makes the retry's rows differ, so the row step's shortcut marks the block.
+			name:    "a lookup that fails once sends the block to the heal, and the retry marks it",
+			prepare: lookupFailsAfterARecordIsDeleted,
+		},
+		{
+			// Neither the heal nor the row step's shortcut needs the lookup.
+			name:         "a lookup that keeps failing sends the block to the heal, and the retry marks it",
+			prepare:      lookupFailsAfterARecordIsDeleted,
+			keep:         true,
+			markedWithIt: true,
+		},
+		{
+			// As the heal leaves the records it creates, until a mined write marks them.
+			name: "a locked record leaves the block to the mined write, which unlocks it",
+			prepare: func(t *testing.T, f quickLaneCommitFixture) func() {
+				storeWithRows(t, f)
+				require.NoError(t, f.bv.utxoStore.SetLocked(context.Background(), []chainhash.Hash{*f.txs[4].TxIDChainHash()}, true))
+				store := f.bv.utxoStore
+				f.bv.utxoStore = &minedKillUtxoStore{Store: store, k: &minedKill{at: 1}}
 
-	// The stored rows differ from those the retry builds, as the heal's new records made them differ.
+				return func() { f.bv.utxoStore = store }
+			},
+			keep: true,
+		},
+	}
+
+	// The store refuses a read batch over the chunk, as Aerospike refuses one over batch-max-requests.
+	chunk := recordReadChunk
+	recordReadChunk = 2
+
+	t.Cleanup(func() { recordReadChunk = chunk })
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			f := newQuickLaneCommitFixtureOn(t, quickLaneStores()[1], "SHORTCUT_HEAL_"+c.name)
+			withSubtreeFiles(t, f)
+			require.Greater(t, len(f.txs), recordReadChunk+1, "the block's records span several chunks")
+
+			ctx := context.Background()
+			f.bv.utxoStore = &batchLimitUtxoStore{Store: f.bv.utxoStore, limit: recordReadChunk}
+			clear := c.prepare(t, f)
+
+			setMinedErr := f.bv.setTxMinedStatus(ctx, f.block.Hash())
+			require.True(t, hasErrorMarker(setMinedErr, minedStatusNotWrittenKey), "%v", setMinedErr)
+			require.False(t, blockMined(t, f))
+
+			switch {
+			case c.markedWithIt:
+				setMinedErr = f.bv.retrySetMinedAfterHeal(ctx, f.block.Hash(), setMinedErr)
+			case c.keep:
+				require.Error(t, f.bv.retrySetMinedAfterHeal(ctx, f.block.Hash(), setMinedErr))
+				require.False(t, blockMined(t, f), "the fault is still there")
+
+				clear()
+
+				setMinedErr = f.bv.setTxMinedStatus(ctx, f.block.Hash())
+				if setMinedErr != nil {
+					setMinedErr = f.bv.retrySetMinedAfterHeal(ctx, f.block.Hash(), setMinedErr)
+				}
+			default:
+				clear()
+
+				setMinedErr = f.bv.retrySetMinedAfterHeal(ctx, f.block.Hash(), setMinedErr)
+			}
+
+			require.NoError(t, setMinedErr)
+			require.True(t, blockMined(t, f))
+
+			meta, err := f.bv.utxoStore.Get(ctx, f.txs[4].TxIDChainHash(), fields.Locked)
+			require.NoError(t, err)
+			require.False(t, meta.Locked, "the mined write unlocked the record")
+		})
+	}
+}
+
+// lookupFailsAfterARecordIsDeleted stores f's block with rows that differ from those a retry builds,
+// as a heal's new record makes them differ, deletes a record and fails every block lookup.
+func lookupFailsAfterARecordIsDeleted(t *testing.T, f quickLaneCommitFixture) func() {
 	ctx := context.Background()
 	attempt := quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
 	require.NoError(t, f.bv.storeQuickLaneBitmaps(ctx, f.block, quickLanePositionsFrom(attempt).subtreeBitmaps(len(f.block.Subtrees))))
@@ -139,15 +224,24 @@ func TestMinedStepFailedShortcutReadHealsAndMarks(t *testing.T) {
 	chain := f.bv.blockchainClient
 	f.bv.blockchainClient = &ancestorCheckChain{ClientI: chain, lookupErr: errors.NewServiceError("the block lookup is down")}
 
-	setMinedErr := f.bv.setTxMinedStatus(ctx, f.block.Hash())
-	require.True(t, hasErrorMarker(setMinedErr, minedStatusNotWrittenKey), "%v", setMinedErr)
-	require.False(t, blockMined(t, f))
+	return func() { f.bv.blockchainClient = chain }
+}
 
-	f.bv.blockchainClient = chain
-	require.NoError(t, f.bv.retrySetMinedAfterHeal(ctx, f.block.Hash(), setMinedErr))
-	require.True(t, blockMined(t, f))
-	_, healed := f.bv.quickValidationHealed.Load(*f.block.Hash())
-	require.True(t, healed, "the heal ran")
+// batchLimitUtxoStore refuses a BatchDecorate of more than limit records, as Aerospike refuses a batch
+// over its batch-max-requests.
+type batchLimitUtxoStore struct {
+	utxo.Store
+	limit int
+}
+
+func (s *batchLimitUtxoStore) NetsBelowCheckpoint() bool { return utxo.NetsBelowCheckpoint(s.Store) }
+
+func (s *batchLimitUtxoStore) BatchDecorate(ctx context.Context, items []*utxo.UnresolvedMetaData, names ...fields.FieldName) error {
+	if len(items) > s.limit {
+		return errors.NewStorageError("batch of %d records over the limit of %d", len(items), s.limit)
+	}
+
+	return s.Store.BatchDecorate(ctx, items, names...)
 }
 
 // carriedIDsUtxoStore reads f's txs[4] back from BatchDecorate carrying ids in place of the block ids
@@ -553,14 +647,21 @@ func storeWithRows(t *testing.T, f quickLaneCommitFixture) {
 	require.NoError(t, f.client.InsertLaneMapRows(context.Background(), f.block.Hash(), storeWithBitmaps(t, f)))
 }
 
-// storeWithBitmaps writes f's block's lane bitmaps files, stores the block under its reserved id and
-// returns the rows its mined step would store.
+// storeWithBitmaps writes f's block's lane bitmaps files, unlocks its records, stores the block under
+// its reserved id and returns the rows its mined step would store.
 func storeWithBitmaps(t *testing.T, f quickLaneCommitFixture) []lane.MapRow {
 	t.Helper()
 
 	ctx := context.Background()
 	attempt := quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
 	require.NoError(t, f.bv.storeQuickLaneBitmaps(ctx, f.block, quickLanePositionsFrom(attempt).subtreeBitmaps(len(f.block.Subtrees))))
+	// As commitBlock's unlock pass does, every record is unlocked before the block is stored.
+	hashes := make([]chainhash.Hash, 0, len(f.txs))
+	for _, tx := range f.txs {
+		hashes = append(hashes, *tx.TxIDChainHash())
+	}
+
+	require.NoError(t, f.bv.utxoStore.SetLocked(ctx, hashes, false))
 	storeUnderReservedID(t, f)
 
 	rows, err := f.bv.laneBlockRows(ctx, f.block, f.block.ID, 0)

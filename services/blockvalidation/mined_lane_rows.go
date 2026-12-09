@@ -82,7 +82,8 @@ func (u *BlockValidation) markMinedIfLaneRowsStored(ctx context.Context, block *
 // succeeded hold no transaction already on our chain, and the check against older blocks ran. It sets
 // mined_set when all of these hold, and reports whether it did:
 //   - the block's lane map rows are stored at mined_set generation 0;
-//   - every record of the block carries the block's id (ids[0]), the failed batches' included;
+//   - every record of the block carries the block's id (ids[0]), the failed batches' included, and
+//     none is locked;
 //   - no record names a block id that no stored block holds, which is a heal cut part way;
 //   - no record names a block on our chain other than the block itself.
 //
@@ -97,9 +98,15 @@ func (u *BlockValidation) markMinedAfterIncompleteWrite(ctx context.Context, blo
 		return false, err
 	}
 
-	existing, carried, _, _, err := u.countMissingRecords(ctx, block)
+	existing, carried, _, _, locked, err := u.countMissingRecords(ctx, block)
 	if err != nil {
 		return false, errors.NewServiceError("[setTxMined][%s] reading the block ids the block's records carry", block.Hash().String(), err)
+	}
+
+	// The heal creates records locked, and only the mined write unlocks them; a record locked by
+	// conflict processing is not ours to judge. Marked here, the block would never unlock either.
+	if locked > 0 {
+		return false, nil
 	}
 
 	// Rows at generation 0 mean an earlier step marked every record with the block's id. A record
