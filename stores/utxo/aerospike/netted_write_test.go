@@ -992,6 +992,13 @@ func TestNettedListWriteRaces(t *testing.T) {
 		resp, err := store.GetSpend(ctx, &utxostore.Spend{TxID: other.Txs[1].TxIDChainHash(), Vout: 0})
 		require.NoError(t, err)
 		require.Equal(t, int(utxostore.Status_OK), resp.Status)
+
+		// The validator's route leaves that create as it is, though it holds its input.
+		outcome, err := utxostore.ResolveRefusedUnfinished(ctx, store, other.Txs[1], []*utxostore.Spend{{TxID: other.Txs[0].TxIDChainHash(), Vout: 0, Err: errors.NewUtxoHashMismatchError("injected")}})
+		require.NoError(t, err)
+		require.Equal(t, utxostore.RefusedUnfinishedLeft, outcome)
+		require.True(t, readRaw(t, client, store, other.Txs[1].TxIDChainHash()).Creating)
+
 		// A finished claimant in the unwind set keeps its unfinished parent, and so its grandparent.
 		chain := deepWorkload(t, 0x51, 4, 1)
 		chain.StoreRoots(t, store, height-1)
@@ -1020,9 +1027,16 @@ func TestNettedListWriteRaces(t *testing.T) {
 		requireSpender(t, store, second, 0, third, 0)
 		requireSpender(t, store, first, 0, second, 0)
 
-		// The validator's route finishes a record that holds every input, so its spends landed.
+		// The validator's route finishes a record that holds every input, so its spends landed, read
+		// by outpoint alone as the outpoint-only path, with no previous scripts, leaves the inputs.
 		badSpends := []*utxostore.Spend{{TxID: first.TxIDChainHash(), Vout: 0, Err: errors.NewUtxoHashMismatchError("injected")}}
-		outcome, err := utxostore.ResolveRefusedUnfinished(ctx, store, second, badSpends)
+		bare := second.Clone()
+		for _, in := range bare.Inputs {
+			in.PreviousTxScript = nil
+		}
+		require.Equal(t, *second.TxIDChainHash(), *bare.TxIDChainHash())
+
+		outcome, err = utxostore.ResolveRefusedUnfinished(ctx, store, bare, badSpends)
 		require.NoError(t, err)
 		require.Equal(t, utxostore.RefusedUnfinishedFinished, outcome)
 		require.False(t, readRaw(t, client, store, second.TxIDChainHash()).Creating)

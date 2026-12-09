@@ -791,9 +791,10 @@ const (
 // validator does before it creates a block's double spend as conflicting. A record that holds every
 // one of its inputs had its spends land, so a refusal there comes from a parent's flag: it is
 // finished, and the caller marks it as it marks any existing record. A record that does not, refused
-// for good (refusedForGood), had no spends land on the contested input and backs nothing finished:
-// it is unwound, and reported unwound only once it is gone. Anything else is left for a retry. A
-// store that writes no unfinished records leaves it.
+// for good (refusedForGood), had no spend land on the contested input: it is unwound, and reported
+// unwound only once it is gone, which it is not while it backs a finished claimant. Anything else,
+// another kind of create still running among it, is left for a retry. A store that writes no
+// unfinished records leaves it.
 func ResolveRefusedUnfinished(ctx context.Context, s Store, tx *bt.Tx, spends []*Spend) (RefusedUnfinishedOutcome, error) {
 	w, ok := As[UnfinishedListWriter](s)
 	if !ok {
@@ -810,6 +811,17 @@ func ResolveRefusedUnfinished(ctx context.Context, s Store, tx *bt.Tx, spends []
 	if holds {
 		if errs := w.FinishUnfinished(ctx, []chainhash.Hash{txid}); len(errs) > 0 && errs[0] != nil {
 			return RefusedUnfinishedLeft, errs[0]
+		}
+
+		// The finish writes only an unfinished record; a multi-record or external create still
+		// running holds the creating bin too, and keeps it.
+		md, err := s.Get(ctx, &txid, fields.Creating)
+		if err != nil {
+			return RefusedUnfinishedLeft, err
+		}
+
+		if md.Creating {
+			return RefusedUnfinishedLeft, nil
 		}
 
 		return RefusedUnfinishedFinished, nil
@@ -832,13 +844,12 @@ func ResolveRefusedUnfinished(ctx context.Context, s Store, tx *bt.Tx, spends []
 }
 
 // holdsEveryInput reports whether every input of tx is spent by tx itself, as its own spend left it.
+// It reads each output by outpoint alone, with no utxo hash, so an input without its previous script
+// (the outpoint-only path below the checkpoint) is read as well.
 func holdsEveryInput(ctx context.Context, s Store, tx *bt.Tx, txid chainhash.Hash) (bool, error) {
-	spends, err := GetSpends(tx)
-	if err != nil {
-		return false, err
-	}
+	for _, in := range tx.Inputs {
+		sp := &Spend{TxID: in.PreviousTxIDChainHash(), Vout: in.PreviousTxOutIndex}
 
-	for _, sp := range spends {
 		// A store read may take no context, so the loop checks it.
 		if err := ctx.Err(); err != nil {
 			return false, err
