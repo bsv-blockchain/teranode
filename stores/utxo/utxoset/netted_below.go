@@ -93,18 +93,32 @@ var nettedBelowMaxChunkOutputs = 50_000
 var nettedCoinsBatchRows = 50_000
 
 // nettedCoinsBatchBytes is the most bytes one statement of netBelowCoins sends, each row counted at
-// its script and coinRowOverhead. Postgres refuses a protocol message of 1 GB or more: on mainnet
+// its script and batchRowOverhead. Postgres refuses a protocol message of 1 GB or more: on mainnet
 // at block 863,817 on 2026-10-09, 50,000 rows with large scripts failed with "message body too
 // large" on every attempt. A variable so a test can set a small limit.
 var nettedCoinsBatchBytes int64 = 256 << 20
 
-// coinRowOverhead is the bytes of a coin row beside its script: the fixed columns, the txid and
-// the array framing of each value.
-const coinRowOverhead = 128
+// nettedBodiesBatchRows and nettedBodiesBatchBytes bound one statement of the bodies netBelowCoins
+// writes, each row counted at its body and batchRowOverhead. On mainnet at block 736,085 the
+// bodies of one chunk went past the 1 GB message limit in a single statement and the block failed
+// on every attempt. Variables so a test can set small limits.
+var (
+	nettedBodiesBatchRows        = 50_000
+	nettedBodiesBatchBytes int64 = 256 << 20
+)
 
-// coinBatches cuts rows, in sequence, into batches of at most maxRows rows and maxBytes bytes; a
-// batch has one row at least.
-func coinBatches(rows []int, scripts [][]byte, maxRows int, maxBytes int64) [][]int {
+// batchRowOverhead is the bytes of a row beside its one variable-width value: the fixed columns,
+// the txid and the array framing of each value.
+const batchRowOverhead = 128
+
+// maxMessageBody is the largest protocol message body pgx sends, Postgres's own limit
+// (PQ_LARGE_MESSAGE_LIMIT); a larger one fails with "message body too large" before it is sent.
+const maxMessageBody = 0x3fffffff - 1
+
+// rowBatches cuts rows, in sequence, into batches of at most maxRows rows and maxBytes bytes, each
+// row counted at the length of its value and batchRowOverhead; a batch has one row at least, so a
+// row larger than maxBytes is a batch of its own.
+func rowBatches(rows []int, values [][]byte, maxRows int, maxBytes int64) [][]int {
 	var (
 		batches [][]int
 		start   int
@@ -112,7 +126,7 @@ func coinBatches(rows []int, scripts [][]byte, maxRows int, maxBytes int64) [][]
 	)
 
 	for i, r := range rows {
-		n := int64(len(scripts[r])) + coinRowOverhead
+		n := int64(len(values[r])) + batchRowOverhead
 
 		if i > start && (i-start >= maxRows || bytes+n > maxBytes) {
 			batches = append(batches, rows[start:i])
@@ -869,7 +883,7 @@ func (s *Store) netBelowCoins(ctx context.Context, dbTx pgx.Tx, p *createPlan, c
 			}
 		}
 
-		for _, batch := range coinBatches(rows, p.utxoScripts, nettedCoinsBatchRows, nettedCoinsBatchBytes) {
+		for _, batch := range rowBatches(rows, p.utxoScripts, nettedCoinsBatchRows, nettedCoinsBatchBytes) {
 			stmt := nettedCoinsSQL
 			args := []any{
 				permute(p.utxoSats, batch), permute(p.utxoHeights, batch), permute(p.utxoSpendable, batch),
@@ -889,22 +903,33 @@ func (s *Store) netBelowCoins(ctx context.Context, dbTx pgx.Tx, p *createPlan, c
 		}
 	}
 
-	var (
-		heights []int32
-		txids   [][]byte
-		bodies  [][]byte
-	)
+	return s.netBelowBodies(ctx, dbTx, p, claimed)
+}
+
+// netBelowBodies writes the bodies of the newly claimed transactions in batches of
+// nettedBodiesBatchRows rows and nettedBodiesBatchBytes bytes, inside the chunk's database
+// transaction, so the chunk still commits whole.
+func (s *Store) netBelowBodies(ctx context.Context, dbTx pgx.Tx, p *createPlan, claimed map[string]bool) error {
+	var rows []int
 
 	for i, id := range p.txids {
-		if claimed[string(id)] && p.bodies[i] != nil {
-			heights = append(heights, p.heights[i])
-			txids = append(txids, id)
-			bodies = append(bodies, p.bodies[i])
+		if !claimed[string(id)] || p.bodies[i] == nil {
+			continue
 		}
+
+		// A body that alone does not fit one message fails here, by name, rather than as "message
+		// body too large" on every retry. A body within the consensus limit of 1,000,000,000
+		// bytes always fits.
+		if int64(len(p.bodies[i]))+batchRowOverhead > maxMessageBody {
+			return errors.NewProcessingError("[utxoset][SpendAndCreateMulti] body of transaction %s is %d bytes, more than one Postgres message carries",
+				chainhash.Hash(id).String(), len(p.bodies[i]))
+		}
+
+		rows = append(rows, i)
 	}
 
-	if len(bodies) > 0 {
-		if _, err := dbTx.Exec(ctx, nettedBodiesSQL, heights, txids, bodies); err != nil {
+	for _, batch := range rowBatches(rows, p.bodies, nettedBodiesBatchRows, nettedBodiesBatchBytes) {
+		if _, err := dbTx.Exec(ctx, nettedBodiesSQL, permute(p.heights, batch), permute(p.txids, batch), permute(p.bodies, batch)); err != nil {
 			return errors.NewStorageError("[utxoset][SpendAndCreateMulti] bodies of netted chunk", err)
 		}
 	}

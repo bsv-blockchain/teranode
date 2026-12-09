@@ -1,11 +1,14 @@
 package utxoset
 
 import (
+	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 )
 
@@ -82,24 +85,23 @@ func TestNettedBelowWritesTheCoinsInBatches(t *testing.T) {
 	require.Equal(t, expectedNetState(w.Roots, list), readNetState(t, s, ctx, w.Roots, list, height))
 }
 
-// A coin statement ends at nettedCoinsBatchBytes as well as at nettedCoinsBatchRows. On mainnet at
-// block 863,817 on 2026-10-09, 50,000 rows with large scripts went past the Postgres limit of 1 GB
-// for one protocol message ("write failed: message body too large"), and the block failed on
-// every attempt.
-func TestCoinBatchesEndAtTheByteLimit(t *testing.T) {
+// A coin or body statement ends at its byte limit as well as at its row limit. On mainnet, 50,000
+// coin rows at block 863,817 and one chunk's bodies at block 736,085 went past the Postgres limit
+// of 1 GB for one protocol message ("message body too large") on every attempt.
+func TestRowBatchesEndAtTheByteLimit(t *testing.T) {
 	scripts := [][]byte{make([]byte, 100), make([]byte, 100), make([]byte, 100), make([]byte, 10), make([]byte, 10)}
 	rows := []int{0, 1, 2, 3, 4}
 
-	// Each row costs its script and coinRowOverhead bytes. With room for two 100-byte rows, rows 2
+	// Each row costs its value and batchRowOverhead bytes. With room for two 100-byte rows, rows 2
 	// and 3 fit together and row 4 does not.
-	batches := coinBatches(rows, scripts, 10, 2*(100+coinRowOverhead))
+	batches := rowBatches(rows, scripts, 10, 2*(100+batchRowOverhead))
 	require.Equal(t, [][]int{{0, 1}, {2, 3}, {4}}, batches)
 
-	require.Equal(t, [][]int{{0, 1}, {2, 3}, {4}}, coinBatches(rows, scripts, 2, 1<<30), "the row limit still applies")
+	require.Equal(t, [][]int{{0, 1}, {2, 3}, {4}}, rowBatches(rows, scripts, 2, 1<<30), "the row limit still applies")
 
-	require.Equal(t, [][]int{{0}, {1}, {2}, {3}, {4}}, coinBatches(rows, scripts, 10, 1), "a row larger than the limit is a batch of its own")
+	require.Equal(t, [][]int{{0}, {1}, {2}, {3}, {4}}, rowBatches(rows, scripts, 10, 1), "a row larger than the limit is a batch of its own")
 
-	require.Empty(t, coinBatches(nil, scripts, 10, 1<<30))
+	require.Empty(t, rowBatches(nil, scripts, 10, 1<<30))
 }
 
 // Coins written in batches cut by bytes give the same net effect.
@@ -120,6 +122,72 @@ func TestNettedBelowWritesTheCoinsInByteBoundedBatches(t *testing.T) {
 
 	_, err := s.SpendAndCreateMulti(ctx, list, height, belowCheckpointOptions(height)...)
 	require.NoError(t, err)
+
+	require.Equal(t, expectedNetState(w.Roots, list), readNetState(t, s, ctx, w.Roots, list, height))
+}
+
+// bodyStatements counts the statements of nettedBodiesSQL a store's pool runs.
+type bodyStatements struct {
+	statements atomic.Int64
+}
+
+func (b *bodyStatements) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
+	if data.SQL == nettedBodiesSQL {
+		b.statements.Add(1)
+	}
+
+	return ctx
+}
+
+func (b *bodyStatements) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
+
+// The bodies of a chunk whose total passes nettedBodiesBatchBytes go out in more than one
+// statement of the chunk's transaction, and every body lands. Block 736,085 failed on mainnet
+// because they went out in one statement past the 1 GB message limit.
+func TestNettedBelowWritesTheBodiesInByteBoundedBatches(t *testing.T) {
+	tracer := &bodyStatements{}
+	poolTracer = tracer
+
+	t.Cleanup(func() { poolTracer = nil })
+
+	s, ctx := newTestStore(t)
+
+	const (
+		height = 980
+		width  = 4
+	)
+
+	w := tests.BuildMultiWorkload(t, 0x7d, 1, width)
+	w.StoreRoots(t, s, height-1)
+
+	for _, tx := range w.Txs {
+		require.NoError(t, tx.AddOpReturnOutput(make([]byte, 4096)))
+	}
+
+	list := outpointOnly(w.Txs)
+
+	// Room for two bodies a statement, so the four of the chunk take two.
+	old := nettedBodiesBatchBytes
+	nettedBodiesBatchBytes = 2 * (int64(len(list[0].Bytes())) + batchRowOverhead)
+
+	t.Cleanup(func() { nettedBodiesBatchBytes = old })
+
+	tracer.statements.Store(0)
+
+	results, err := s.SpendAndCreateMulti(ctx, list, height, belowCheckpointOptions(height)...)
+	require.NoError(t, err)
+
+	for i, r := range results {
+		require.Equal(t, utxo.MultiTxCreated, r.Status, "tx %d: %v", i, r.Err)
+	}
+
+	require.Equal(t, int64(width/2), tracer.statements.Load(), "two bodies a statement")
+
+	for _, tx := range list {
+		var raw []byte
+		require.NoError(t, s.pool.QueryRow(ctx, `SELECT raw_tx FROM tx_body WHERE txid = $1`, tx.TxIDChainHash()[:]).Scan(&raw))
+		require.Equal(t, tx.Bytes(), raw)
+	}
 
 	require.Equal(t, expectedNetState(w.Roots, list), readNetState(t, s, ctx, w.Roots, list, height))
 }
