@@ -3592,10 +3592,9 @@ func AssertCircuitBreakerState(t *testing.T, server *Server, peerID string, expe
 // Checkpoint Validation and Common Ancestor Tests
 // ============================================================================
 
-// TestCheckpointValidationWithSuboptimalAncestor tests the scenario where
-// checkpoint validation fails due to wrong height calculations caused by
-// incorrect common ancestor determination
-func TestCheckpointValidationWithSuboptimalAncestor(t *testing.T) {
+// TestCheckpointValidation_WindowFromTheTipEndsAtTheNextCheckpoint checks that a header window from
+// the tip at 12 ends on checkpoint 15 and that checkpoint verification over it covers block 15.
+func TestCheckpointValidation_WindowFromTheTipEndsAtTheNextCheckpoint(t *testing.T) {
 	// Create test suite with checkpoints configured
 	config := &testhelpers.CatchupServerConfig{
 		SecretMiningThreshold:   100,
@@ -3707,7 +3706,7 @@ func TestCheckpointValidationWithSuboptimalAncestor(t *testing.T) {
 	assert.NotNil(t, result)
 	// The tip at 12 is below checkpoint 15, so the window ends at that checkpoint, short of the target,
 	// and catch-up quick validates every new block in it.
-	assert.True(t, result.PartialSuccess, "Should be partially successful")
+	require.True(t, result.PartialSuccess, "Should be partially successful")
 	require.Equal(t, checkpoint15Hash, result.Headers[len(result.Headers)-1].Hash(), "the window ends at checkpoint 15")
 
 	catchupCtx := &CatchupContext{
