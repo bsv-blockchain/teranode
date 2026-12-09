@@ -971,6 +971,26 @@ func TestPrepareForkBlock_ABindThatGoesStaleEndsAndIsDropped(t *testing.T) {
 	}
 }
 
+// A bind whose read ended before another competitor took the slot is not cancelled, so only the slot's
+// generation, which moved on since its hint was heard, keeps it from replacing the newer competitor.
+func TestPrepareForkBlock_ABindFromAnOlderSlotGenerationIsDropped(t *testing.T) {
+	f := newForkFixture(t)
+
+	f.stp.preparedMu.Lock()
+	gen := f.stp.forkGen
+	f.stp.preparedMu.Unlock()
+
+	other := f.child(t, model.GenesisBlockHeader.Hash())
+	f.stp.PrepareBlock(other)
+	waitForkDone(t, f.stp, 1)
+
+	f.stp.startForkBlock(f.block, true, gen)
+
+	entries := forkEntries(f.stp)
+	require.Len(t, entries, 1)
+	require.Equal(t, *other.Hash(), entries[0].blocks[0], "the newer competitor stays prepared")
+}
+
 // A reorg waits for every let-go build to end, so each step a build can block in ends with its
 // context: a cancel while any of the build's store reads is held ends the build there.
 func TestPrepareForkBlock_ACancelledBuildEndsAtEveryRead(t *testing.T) {
