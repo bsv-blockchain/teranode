@@ -1108,6 +1108,33 @@ func TestForkAndReorgGates_ChargeWhatTheOtherReserved(t *testing.T) {
 		require.True(t, f.stp.reserveReorgMemory(room-100))
 	})
 
+	t.Run("a fork builder held past its gate is charged by the reorg", func(t *testing.T) {
+		f := newForkFixture(t)
+
+		var once sync.Once
+
+		sample := reorgMemoryStats
+		defer func() { reorgMemoryStats = sample }()
+
+		reorgMemoryStats = func() (uint64, int64) {
+			once.Do(f.gated.hold) // the first sample is the gate's: the build that follows reads the store
+			return live, limit
+		}
+		defer f.gated.release()
+
+		f.stp.PrepareBlock(f.block)
+		require.Eventually(t, func() bool {
+			f.stp.preparedMu.Lock()
+			defer f.stp.preparedMu.Unlock()
+
+			return f.stp.forkReserved > 0
+		}, 10*time.Second, time.Millisecond)
+		require.False(t, f.stp.reserveReorgMemory(room-400), "the builder past its gate is charged")
+
+		f.gated.release()
+		waitForkDone(t, f.stp, 1)
+	})
+
 	t.Run("an admitted reorg refuses a fork gate until the reorg ends", func(t *testing.T) {
 		sc := newReorgScenario(t, smallScenarioConfig())
 		forkBytes := uint64(1 << 10)
