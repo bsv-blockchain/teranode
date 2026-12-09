@@ -14,6 +14,7 @@ import (
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/usql"
 )
 
 // The map and its neighbours, in the blockchain database.
@@ -176,7 +177,7 @@ func (s *SQL) lockLaneWrite(ctx context.Context, tx *sql.Tx, class int32, key ui
 	}
 
 	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1, $2)`, class, int32(key)); err != nil { //nolint:gosec // the key is a block ID, bit for bit
-		return errors.NewStorageError("take the lane write lock", err)
+		return storageTxError(err, "take the lane write lock")
 	}
 
 	return nil
@@ -408,6 +409,16 @@ func floorDeleteError(err error, format string, args ...any) error {
 		return errors.NewStorageError(format+": the database role needs DELETE on lane_floor", append(args, err)...)
 	}
 
+	return storageTxError(err, format, args...)
+}
+
+// storageTxError wraps a driver error in a storage error, unless RetryTx would retry it: that one goes
+// back as it is, since RetryTx reads the driver's error code and the wrap keeps only the text.
+func storageTxError(err error, format string, args ...any) error {
+	if usql.IsRetriable(err) {
+		return err
+	}
+
 	return errors.NewStorageError(format, append(args, err)...)
 }
 
@@ -415,14 +426,14 @@ func floorDeleteError(err error, format string, args ...any) error {
 func laneLateRows(ctx context.Context, q queryer) (uint64, error) {
 	res, err := q.QueryContext(ctx, `SELECT data FROM state WHERE key = $1`, laneLateRowsKey)
 	if err != nil {
-		return 0, errors.NewStorageError("query the late lane map rows count", err)
+		return 0, storageTxError(err, "query the late lane map rows count")
 	}
 
 	defer func() { _ = res.Close() }()
 
 	if !res.Next() {
 		if err = res.Err(); err != nil {
-			return 0, errors.NewStorageError("read the late lane map rows count", err)
+			return 0, storageTxError(err, "read the late lane map rows count")
 		}
 
 		return 0, nil
@@ -430,7 +441,7 @@ func laneLateRows(ctx context.Context, q queryer) (uint64, error) {
 
 	var data []byte
 	if err = res.Scan(&data); err != nil {
-		return 0, errors.NewStorageError("scan the late lane map rows count", err)
+		return 0, storageTxError(err, "scan the late lane map rows count")
 	}
 
 	if len(data) != 8 {
@@ -562,9 +573,8 @@ func (s *SQL) LaneMapRowsEndingAboveFloors(ctx context.Context, bounds []lane.Ro
 // first read finds 4,999 by walking idx_height down, the second reads that height's floors through
 // lane_floor_anchor, and only lane 12, missing there, is read on its own. The first read looks only
 // laneFloorKeep blocks down, so it stays short when no floor is stored; with none there, every lane
-// is read on its own. No read scans the keep window of floors, and a floor or late row written
-// meanwhile is in none of the reads. On SQLite a block deleted meanwhile by the rewind tool, which
-// takes no lane lock, can be.
+// is read on its own. A floor or late row written meanwhile is in none of the reads. On SQLite a
+// block deleted meanwhile by the rewind tool, which takes no lane lock, can be.
 func (s *SQL) NewestLaneFloors(ctx context.Context, belowHeight uint32) ([]lane.StoredFloor, error) {
 	// The reads see one state. On Postgres they share a snapshot. On SQLite they hold the lane write
 	// mutex, which every floor and late row writer takes, rather than a read transaction that would
@@ -881,7 +891,7 @@ func (s *SQL) deleteOldLaneFloors(ctx context.Context, tx *sql.Tx, anchorBlockID
 	var height int64
 
 	if err := tx.QueryRowContext(ctx, `SELECT height FROM blocks WHERE id = $1`, int64(anchorBlockID)).Scan(&height); err != nil {
-		return errors.NewStorageError("read the height of lane floor anchor block %d", anchorBlockID, err)
+		return storageTxError(err, "read the height of lane floor anchor block %d", anchorBlockID)
 	}
 
 	// Below 0 nothing is old enough, but a floor whose anchor block is gone still goes.
@@ -900,7 +910,7 @@ func (s *SQL) deleteOldLaneFloors(ctx context.Context, tx *sql.Tx, anchorBlockID
 func storedLaneFloorsAt(ctx context.Context, q queryer, anchorBlockID uint32) (map[uint8]lane.Floor, error) {
 	res, err := q.QueryContext(ctx, `SELECT lane, floor, listed FROM lane_floor WHERE anchor_block_id = $1`, int64(anchorBlockID))
 	if err != nil {
-		return nil, errors.NewStorageError("query the lane floors at anchor block %d", anchorBlockID, err)
+		return nil, storageTxError(err, "query the lane floors at anchor block %d", anchorBlockID)
 	}
 
 	defer func() { _ = res.Close() }()
@@ -915,7 +925,7 @@ func storedLaneFloorsAt(ctx context.Context, q queryer, anchorBlockID uint32) (m
 		)
 
 		if err = res.Scan(&laneNum, &position, &listed); err != nil {
-			return nil, errors.NewStorageError("scan a lane floor at anchor block %d", anchorBlockID, err)
+			return nil, storageTxError(err, "scan a lane floor at anchor block %d", anchorBlockID)
 		}
 
 		if laneNum < 0 || laneNum > lane.MaxLane || position <= 0 {
@@ -930,7 +940,7 @@ func storedLaneFloorsAt(ctx context.Context, q queryer, anchorBlockID uint32) (m
 	}
 
 	if err = res.Err(); err != nil {
-		return nil, errors.NewStorageError("read the lane floors at anchor block %d", anchorBlockID, err)
+		return nil, storageTxError(err, "read the lane floors at anchor block %d", anchorBlockID)
 	}
 
 	return out, nil
@@ -955,7 +965,7 @@ func (s *SQL) insertLaneFloorRows(ctx context.Context, tx *sql.Tx, anchorBlockID
 		if _, err := tx.ExecContext(ctx, `INSERT INTO lane_floor (lane, anchor_block_id, floor, listed, written_at)
 			SELECT q.lane, $1, q.floor, q.listed, clock_timestamp() FROM unnest($2::int[], $3::bigint[], $4::bytea[]) AS q(lane, floor, listed)`,
 			int64(anchorBlockID), lanes, positions, listed); err != nil {
-			return errors.NewStorageError("insert %d lane floors at anchor block %d", len(floors), anchorBlockID, err)
+			return storageTxError(err, "insert %d lane floors at anchor block %d", len(floors), anchorBlockID)
 		}
 
 		return nil
@@ -968,7 +978,7 @@ func (s *SQL) insertLaneFloorRows(ctx context.Context, tx *sql.Tx, anchorBlockID
 		}
 
 		if _, err := tx.ExecContext(ctx, insertLaneFloorSQLite, int(f.Lane), int64(anchorBlockID), positionArg(f.Position), listed); err != nil {
-			return errors.NewStorageError("insert lane %d floor at anchor block %d", f.Lane, anchorBlockID, err)
+			return storageTxError(err, "insert lane %d floor at anchor block %d", f.Lane, anchorBlockID)
 		}
 	}
 

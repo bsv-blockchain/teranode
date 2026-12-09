@@ -1117,7 +1117,7 @@ func listedOf(t *testing.T, positions ...uint64) []byte {
 // and bumps the count, so floors computed before it are refused. A failed delete (as a kill between
 // insert and delete) or an unreadable count leaves neither the rows, the delete nor the count.
 func TestLaneMapRowsBelowAFloorDeleteTheFloorsAboveThem(t *testing.T) {
-	t.Parallel() // a database of its own on the shared server
+	// Not parallel: a case holds laneWriteMu, which every SQLite store in the package shares, for 500 ms.
 
 	for _, tc := range []struct {
 		name         string
@@ -1134,15 +1134,7 @@ func TestLaneMapRowsBelowAFloorDeleteTheFloorsAboveThem(t *testing.T) {
 		runLaneHandoutTests(t, tc.name, func(t *testing.T, s *SQL) {
 			ctx := t.Context()
 
-			chain := mtpTestChain(t, ctx, s, 103)
-			requireStored(t, ctx, s, chain[1:]...)
-
-			id := func(height int) uint32 {
-				_, meta, err := s.GetBlockHeader(ctx, chain[height].Hash())
-				require.NoError(t, err)
-
-				return meta.ID
-			}
+			_, id := floorTestChain(t, s)
 
 			// Lane 7 has floors at heights 2, 3 and 50, lane 9 one at 50.
 			for _, h := range []int{2, 3, 50} {
@@ -1236,6 +1228,35 @@ func TestLaneMapRowsBelowAFloorDeleteTheFloorsAboveThem(t *testing.T) {
 	}
 }
 
+// floorTestChain stores a chain of 103 blocks and returns it, with the block ID at each height.
+func floorTestChain(t *testing.T, s *SQL) ([]*model.Block, func(height int) uint32) {
+	t.Helper()
+
+	ctx := t.Context()
+	chain := mtpTestChain(t, ctx, s, 103)
+	requireStored(t, ctx, s, chain[1:]...)
+
+	return chain, func(height int) uint32 {
+		_, meta, err := s.GetBlockHeader(ctx, chain[height].Hash())
+		require.NoError(t, err)
+
+		return meta.ID
+	}
+}
+
+// A role without DELETE on lane_floor gets an error naming that grant from both floor deletes: the
+// floor insert's delete of old floors and a late map-row insert's delete.
+func TestLaneFloorDeletesNameTheGrantTheRoleLacks(t *testing.T) {
+	owner, s := storeWithoutDelete(t, "floor_no_delete")
+	ctx := t.Context()
+	_, id := floorTestChain(t, s)
+
+	require.ErrorContains(t, s.InsertLaneFloors(ctx, id(50), 0, []lane.Floor{{Lane: 7, Position: 100}}), "needs DELETE on lane_floor")
+
+	require.NoError(t, owner.InsertLaneFloors(ctx, id(50), 0, []lane.Floor{{Lane: 7, Position: 100}}))
+	require.ErrorContains(t, s.InsertLaneMapRows(ctx, id(3), holedRows(t, 7, 5, 9)), "needs DELETE on lane_floor")
+}
+
 // holdFloorLock takes the floor lock as a floor write does, on Postgres the floor advisory lock and on
 // SQLite laneWriteMu, and returns its release.
 func holdFloorLock(t *testing.T, s *SQL) func() {
@@ -1277,15 +1298,7 @@ func TestLaneFloorInsertDeletesOldFloors(t *testing.T) {
 	runLaneHandoutTests(t, "old floors", func(t *testing.T, s *SQL) {
 		ctx := t.Context()
 
-		chain := mtpTestChain(t, ctx, s, 103)
-		requireStored(t, ctx, s, chain[1:]...)
-
-		id := func(height int) uint32 {
-			_, meta, err := s.GetBlockHeader(ctx, chain[height].Hash())
-			require.NoError(t, err)
-
-			return meta.ID
-		}
+		chain, id := floorTestChain(t, s)
 
 		anchors := func(laneNum uint8) []uint32 {
 			got, err := s.LaneFloorAnchors(ctx, 0)
@@ -1355,6 +1368,37 @@ func refuseLaneFloorDeletes(t *testing.T, s *SQL) {
 
 	_, err := s.db.Exec(`CREATE TRIGGER refuse_lane_floor_delete BEFORE DELETE ON lane_floor BEGIN SELECT RAISE(ABORT, 'killed before the floor delete'); END`)
 	require.NoError(t, err)
+}
+
+// A lock conflict inside the floor insert's transaction is retried, since it reaches RetryTx as the
+// driver's own error with its code. Postgres only: there a trigger can raise one.
+func TestLaneFloorInsertRetriesALockConflict(t *testing.T) {
+	t.Parallel() // a database of its own on the shared server
+
+	runLaneHandoutTests(t, "conflict", func(t *testing.T, s *SQL) {
+		if s.engine != util.Postgres {
+			t.Skip("a SQLite trigger cannot raise a lock conflict")
+		}
+
+		ctx := t.Context()
+		_, id := floorTestChain(t, s)
+
+		// Retries are off on Postgres unless postgres_retryEnabled is set.
+		s.db.SetRetryConfig(usql.RetryConfig{MaxAttempts: 3, BaseDelay: time.Millisecond, Enabled: true})
+
+		for _, q := range []string{
+			`CREATE SEQUENCE lane_floor_conflicts`,
+			`CREATE FUNCTION conflict_once() RETURNS trigger AS 'BEGIN IF nextval(''lane_floor_conflicts'') = 1 THEN RAISE EXCEPTION ''injected conflict'' USING ERRCODE = ''deadlock_detected''; END IF; RETURN NULL; END' LANGUAGE plpgsql`,
+			`CREATE TRIGGER conflict_once BEFORE INSERT ON lane_floor FOR EACH STATEMENT EXECUTE FUNCTION conflict_once()`,
+		} {
+			_, err := s.db.ExecContext(ctx, q)
+			require.NoError(t, err, q)
+		}
+
+		require.NoError(t, s.InsertLaneFloors(ctx, id(50), 0, []lane.Floor{{Lane: 7, Position: 100}}))
+		require.Equal(t, 2, countRows(t, s, `SELECT last_value FROM lane_floor_conflicts`), "one conflict, then the insert")
+		require.Equal(t, 1, countRows(t, s, `SELECT count(*) FROM lane_floor WHERE lane = 7`))
+	})
 }
 
 // Floors are insert-only by lane and anchor. They are listed without their lists, by lane and newest
