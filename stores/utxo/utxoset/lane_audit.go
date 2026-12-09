@@ -96,14 +96,21 @@ func AuditLaneCoverage(ctx context.Context, pool *pgxpool.Pool, chain *audit.Cha
 // auditRecordTable tallies each row r of a table holding transaction records. blocks is the
 // expression for the IDs of the blocks the row is mined in, NULL for none.
 func auditRecordTable(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tally, table, blocks string, progress func(string, int64)) (int64, error) {
-	rows, err := pool.Query(ctx, `SELECT `+blocks+`, r.flags, r.lane_position, r.parent_lane_positions FROM `+table+` r`)
+	rows, err := pool.Query(ctx, `SELECT `+blocks+`, r.flags, r.lane_position, r.parent_lane_positions, r.txid FROM `+table+` r`)
 	if err != nil {
 		return 0, errors.NewStorageError("[utxoset] read %s", table, err)
 	}
 
 	defer rows.Close()
 
-	var n int64
+	var (
+		n int64
+
+		// otherBlocks holds coinbase records whose position names none of the row's blocks. A
+		// duplicate coinbase has one row per block, each with the first block's position, so each is
+		// judged against all the blocks the table lists for its txid once the scan is done.
+		otherBlocks []pendingCoinbase
+	)
 
 	for rows.Next() {
 		var (
@@ -111,9 +118,10 @@ func auditRecordTable(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tall
 			flags    int16
 			own      *int64
 			parents  []byte
+			txid     []byte
 		)
 
-		if err = rows.Scan(&blockIDs, &flags, &own, &parents); err != nil {
+		if err = rows.Scan(&blockIDs, &flags, &own, &parents, &txid); err != nil {
 			return n, errors.NewStorageError("[utxoset] read a %s row", table, err)
 		}
 
@@ -125,11 +133,13 @@ func auditRecordTable(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tall
 			record.Own = lane.FromSigned(*own)
 		}
 
-		for _, id := range blockIDs {
-			record.BlockIDs = append(record.BlockIDs, uint32(id)) //nolint:gosec // block IDs are stored from uint32
-		}
+		record.BlockIDs = blockIDList(blockIDs)
 
-		tally.Add(record)
+		if coinbase && inCoinbaseLane(record.Own) && !namesOneOf(record.Own, record.BlockIDs) {
+			otherBlocks = append(otherBlocks, pendingCoinbase{record: record, txid: txid})
+		} else {
+			tally.Add(record)
+		}
 
 		n++
 		if progress != nil && n%laneAuditProgressRows == 0 {
@@ -141,7 +151,54 @@ func auditRecordTable(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tall
 		return n, errors.NewStorageError("[utxoset] read %s", table, err)
 	}
 
+	rows.Close()
+
+	for _, p := range otherBlocks {
+		var blockIDs []int32
+
+		if err = pool.QueryRow(ctx, `SELECT array_agg(block_id) FROM `+table+` WHERE txid = $1`, p.txid).Scan(&blockIDs); err != nil {
+			return n, errors.NewStorageError("[utxoset] read the blocks of a coinbase in %s", table, err)
+		}
+
+		if len(blockIDs) > 0 {
+			p.record.BlockIDs = blockIDList(blockIDs)
+		}
+
+		tally.Add(p.record)
+	}
+
 	return n, nil
+}
+
+// pendingCoinbase is a coinbase record waiting for the other blocks its txid is listed in.
+type pendingCoinbase struct {
+	record audit.Record
+	txid   []byte
+}
+
+func inCoinbaseLane(own uint64) bool {
+	l, _ := lane.Unpack(own)
+	return lane.Valid(own) && l == lane.CoinbaseLane
+}
+
+// namesOneOf reports whether own is the coinbase-lane position of one of blockIDs.
+func namesOneOf(own uint64, blockIDs []uint32) bool {
+	for _, id := range blockIDs {
+		if lane.CoinbasePosition(id) == own {
+			return true
+		}
+	}
+
+	return false
+}
+
+func blockIDList(ids []int32) []uint32 {
+	out := make([]uint32, 0, len(ids))
+	for _, id := range ids {
+		out = append(out, uint32(id)) //nolint:gosec // block IDs are stored from uint32
+	}
+
+	return out
 }
 
 // parentCopy judges a row's parent_lane_positions: eight bytes per distinct parent, each a valid

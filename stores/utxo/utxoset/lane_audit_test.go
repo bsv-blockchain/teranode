@@ -40,6 +40,9 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 	require.NoError(t, err)
 	_, err = s.SetMinedMulti(ctx, hashes(cbTx), utxo.MinedBlockInfo{BlockID: 11, BlockHeight: 100, OnLongestChain: true})
 	require.NoError(t, err)
+	// A duplicate coinbase: block 12 holds it too, and its row keeps block 11's position.
+	_, err = s.SetMinedMulti(ctx, hashes(cbTx), utxo.MinedBlockInfo{BlockID: 12, BlockHeight: 101, OnLongestChain: true})
+	require.NoError(t, err)
 
 	for _, table := range []string{"tx_ident", "tx_mined"} {
 		_, err = s.pool.Exec(ctx, `UPDATE `+table+` SET flags = flags | $1, lane_position = $2 WHERE txid = $3`,
@@ -76,27 +79,27 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 
 	var progressed []string
 
-	tally, err := AuditLaneCoverage(ctx, pool, audit.NewChain([]audit.Block{{ID: 11, Height: 100, MinedSet: true}}, 0),
+	tally, err := AuditLaneCoverage(ctx, pool, audit.NewChain([]audit.Block{{ID: 11, Height: 100, MinedSet: true}, {ID: 12, Height: 101}}, 0),
 		LaneAuditTables, func(table string, _ int64) { progressed = append(progressed, table) })
 	require.NoError(t, err)
 	require.Equal(t, LaneAuditTables, progressed)
 
 	require.Equal(t, map[audit.Count]int64{
 		audit.OwnLane:              4, // main, off-chain, and both rows of the mined-later record
-		audit.OwnCoinbaseLane:      2, // both rows of the mined-later coinbase
+		audit.OwnCoinbaseLane:      3, // the mined-later coinbase's identity row and its rows for blocks 11 and 12
 		audit.OwnNone:              1, // the unmined record
-		audit.CoverQueued:          5, // main, and both rows of each mined-later record
+		audit.CoverQueued:          6, // main, and every row of each mined-later record
 		audit.CoverOffMain:         1,
 		audit.CoverNoOwn:           1,
 		audit.ParentsPresent:       1,
 		audit.ParentsMalformed:     1,
 		audit.ParentsMissing:       3, // unmined, and both rows of the mined-later record
-		audit.ParentsNotApplicable: 2,
+		audit.ParentsNotApplicable: 3,
 		audit.CoinWithPosition:     int64(len(mainTx.Outputs) + len(identTx.Outputs)),
 		audit.CoinWithoutPosition:  int64(len(unminedTx.Outputs) + len(cbTx.Outputs)),
 		audit.CoinInvalid:          int64(len(offTx.Outputs)),
 	}, tally.Counts)
-	require.Equal(t, map[string]int64{"utxoset tx_mined": 4, "utxoset tx_ident": 3}, tally.Kinds)
+	require.Equal(t, map[string]int64{"utxoset tx_mined": 5, "utxoset tx_ident": 3}, tally.Kinds)
 
 	// Block 11's rows list the main record, the mined-later record's tx_mined copy and the coinbase,
 	// but not the identity row's own position.
