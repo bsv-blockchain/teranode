@@ -58,7 +58,8 @@ node writing unmined transactions without a new block is not caught by that chec
 The UTXO store is opened read only: an Aerospike client with no store startup, or a Postgres pool
 whose transactions are all read only. The blockchain store is not: it opens as rewrite-body-records
 opens it, with its normal startup. On Postgres that runs its create-if-missing schema steps, sets
-the blocks table's autovacuum option, makes sure its chain-write row exists, and starts its background
+the blocks table's autovacuum option, makes sure its chain-write row exists,
+stores the genesis block if the database has none, and starts its background
 work: a rebuild of its on_main_chain flags, and a periodic sweep that deletes old block-ID
 reservation rows whose blocks are stored. The audit reads none of those flags; it walks the chain by
 parent hash. On Postgres it opens the store with a lock_timeout of 10 seconds, so a step that would

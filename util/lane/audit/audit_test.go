@@ -37,7 +37,8 @@ func TestTallyClassifiesARecord(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			tally := NewTally(testChain(0))
+			// A walk from height 0 holds genesis, whose block ID is 0 too.
+			tally := NewTally(NewChain(append([]Block{{ID: 0, Height: 0}}, testChain(0).Blocks...), 0))
 			tc.record.Kind = "test"
 			tc.record.Parents = ParentsPresent
 			tally.Add(tc.record)
@@ -104,4 +105,13 @@ func TestReportListsCountsFaultsAndSamples(t *testing.T) {
 	require.Contains(t, text, "height 101 (block ID 11) lane 3 position 9")
 	require.Contains(t, text, "faults: 2")
 	require.Equal(t, int64(2), tally.Faults())
+}
+
+// A chain's blocks are in rising height whatever order they are given in.
+func TestNewChainOrdersBlocksByHeight(t *testing.T) {
+	blocks := testChain(0).Blocks
+	reversed := []Block{blocks[2], blocks[1], blocks[0]}
+
+	require.Equal(t, blocks, NewChain(reversed, 0).Blocks)
+	require.Equal(t, blocks[2], reversed[0], "the caller's slice is left as it was")
 }

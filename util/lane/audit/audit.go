@@ -4,8 +4,10 @@
 package audit
 
 import (
+	"cmp"
 	"fmt"
 	"io"
+	"slices"
 	"sort"
 
 	"github.com/RoaringBitmap/roaring/v2"
@@ -98,8 +100,11 @@ type Chain struct {
 	main       *roaring.Bitmap
 }
 
-// NewChain builds a Chain from its blocks in rising height.
+// NewChain builds a Chain from its blocks, which it orders by rising height.
 func NewChain(blocks []Block, fromHeight uint32) *Chain {
+	blocks = slices.Clone(blocks)
+	slices.SortStableFunc(blocks, func(a, b Block) int { return cmp.Compare(a.Height, b.Height) })
+
 	c := &Chain{Blocks: blocks, FromHeight: fromHeight, main: roaring.New()}
 
 	for _, b := range blocks {
@@ -203,14 +208,15 @@ func (t *Tally) queue(r Record, own Count) {
 
 	for _, id := range r.BlockIDs {
 		switch {
+		case id == 0:
+			// Seeded. Genesis also has ID 0, and its coinbase cannot be spent, so 0 is never checked.
+			seenZero = true
 		case t.chain.OnMain(id):
 			if own == OwnCoinbaseLane && lane.CoinbasePosition(id) != r.Own {
 				continue
 			}
 
 			blocks = append(blocks, id)
-		case id == 0:
-			seenZero = true
 		case t.chain.FromHeight > 0:
 			// Not walked: a main-chain block below --from-height and an off-chain block look the
 			// same here, since the walk read no height for either.
