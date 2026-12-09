@@ -6277,12 +6277,16 @@ type outageRun struct {
 	block   *model.Block
 }
 
-func newOutageRun(t *testing.T, optimistic bool, plan *fault.Plan, subtreeValidationErr error) *outageRun {
+func newOutageRun(t *testing.T, optimistic bool, plan *fault.Plan, subtreeValidationErr error, dry bool) *outageRun {
 	t.Helper()
 
 	f := newCrashFixture(t, testhelpers.WithInvalidBlocksTopic())
 	f.stack.Settings.BlockValidation.OptimisticMining = optimistic
 	f.stack.Settings.BlockValidation.OptimisticMiningPeerBlocks = optimistic
+	if dry {
+		// Discover validation calls before a periodic sweep can use the same methods.
+		f.stack.Settings.BlockValidation.PeriodicProcessingInterval = time.Hour
+	}
 
 	ctx, cancel := context.WithCancel(f.stack.Ctx)
 	t.Cleanup(cancel)
@@ -6308,6 +6312,9 @@ func newOutageRun(t *testing.T, optimistic bool, plan *fault.Plan, subtreeValida
 
 	inst := &crashInstance{ctx: ctx, cancel: cancel, plan: plan, bv: bv}
 	t.Cleanup(inst.stop)
+	require.Eventually(t, func() bool {
+		return plan.Count("GetBlocksSubtreesNotSet") > 0 && plan.Count("GetBlocksMinedNotSet") > 0
+	}, 5*time.Second, time.Millisecond, "the startup sweeps did not run")
 
 	block, err := model.NewBlockFromBytes(mustBytes(f.blocks[0]))
 	require.NoError(t, err)
@@ -6351,14 +6358,15 @@ func TestDependencyOutageNeverMarksABlockInvalid(t *testing.T) {
 
 	for _, optimistic := range []bool{false, true} {
 		dry := fault.NewPlan()
-		run := newOutageRun(t, optimistic, dry, nil)
+		run := newOutageRun(t, optimistic, dry, nil, true)
 		require.NoError(t, run.validate())
 		run.settle(t)
 
 		seen := map[outageCase]int{}
 
 		for _, call := range dry.Calls() {
-			if !fault.ReturnsError(call.Store, call.Method) {
+			if !fault.ReturnsError(call.Store, call.Method) ||
+				call.Method == "Subscribe" || call.Method == "GetBlocksSubtreesNotSet" || call.Method == "GetBlocksMinedNotSet" {
 				continue
 			}
 
@@ -6373,6 +6381,9 @@ func TestDependencyOutageNeverMarksABlockInvalid(t *testing.T) {
 
 	for _, c := range cases {
 		t.Run(c.name(), func(t *testing.T) {
+			require.NotContains(t, []string{"Subscribe", "GetBlocksSubtreesNotSet", "GetBlocksMinedNotSet"}, c.method,
+				"startup or sweep calls are not validation outage cases")
+
 			plan := fault.NewPlan()
 
 			var subtreeValidationErr error
@@ -6382,7 +6393,7 @@ func TestDependencyOutageNeverMarksABlockInvalid(t *testing.T) {
 				plan.On(c.method).In(c.store).Nth(c.nth).Fail(errors.NewStorageError("%s unavailable", c.store))
 			}
 
-			run := newOutageRun(t, c.optimistic, plan, subtreeValidationErr)
+			run := newOutageRun(t, c.optimistic, plan, subtreeValidationErr, false)
 
 			err := run.validate()
 			for _, verdict := range []error{errors.ErrBlockInvalid, errors.ErrBlockCorrupt, errors.ErrBlockIncomplete, errors.ErrBlockHeaderContext, errors.ErrBlockPolicyDeclined} {
