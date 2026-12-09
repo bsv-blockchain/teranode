@@ -16,7 +16,9 @@ import (
 // computes each lane's floor from the lane map alone (lanereader.ComputeFloors) at the anchor 100
 // blocks (the settle depth) below the tip, and stores every lane's floor there, moved or not. A
 // floor at the newest anchor for every lane keeps each run's walk to the blocks since the last run,
-// one block in normal running, and lets readers hold only 100 blocks of rows. The store deletes a
+// one block in normal running. A reader needs the rows above the floor it selects: about 100 blocks
+// in normal running, more while a run is slow or keeps failing, and every row before the first run
+// stores a floor. The store deletes a
 // lane's floors more than 200 blocks, or the retention height, below its newest one. It runs on its
 // own goroutine, the lane floor worker, for every UTXO store: the processor hands it each cycle's
 // signal once the cycle's start conditions pass, as it does the stamp worker, and goes on to the
@@ -66,6 +68,13 @@ func laneFloorAnchorHeight(tip uint32) (uint32, bool) {
 // with a blockchain client to compute and store them through.
 func (s *Server) laneFloorsOn() bool {
 	return s.blockchainClient != nil && s.settings != nil && s.settings.UtxoStore.LaneMigration.Stamps()
+}
+
+// startLaneFloorWorker starts the lane floor worker when this node writes lane floors.
+func (s *Server) startLaneFloorWorker(ctx context.Context) {
+	if s.laneFloorsOn() {
+		go s.laneFloorWorker(ctx)
+	}
 }
 
 // laneFloorWorker is the lane floor worker's goroutine. One wake is one floor run. A signal that

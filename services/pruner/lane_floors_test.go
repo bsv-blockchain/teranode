@@ -248,8 +248,8 @@ func mustID(t *testing.T, c *floorChain, height uint32) uint32 {
 	return meta.ID
 }
 
-// A floor run never holds back the deletes: with the run stuck in its first read, two cycles delete.
-// Once it is free, the signal that waited meanwhile gets the next run, and both anchors are stored.
+// A floor run never holds back the deletes: with the run stuck in its first read, three cycles delete.
+// Once it is free, only the newest signal that waited gets a run, so two anchors are stored.
 func TestLaneFloorRunNeverHoldsBackTheDeletes(t *testing.T) {
 	c := newFloorChain(t, 150)
 
@@ -272,22 +272,28 @@ func TestLaneFloorRunNeverHoldsBackTheDeletes(t *testing.T) {
 	defer cancel()
 
 	go s.prunerProcessor(ctx)
-	go s.laneFloorWorker(ctx)
+	s.startLaneFloorWorker(ctx)
 
 	s.pruneNotify <- c.sig(145)
-	<-started
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no floor run started")
+	}
 	waitForPrune(t, pruneSvc, 145)
 
 	s.pruneNotify <- c.sig(146)
 	waitForPrune(t, pruneSvc, 146)
+	s.pruneNotify <- c.sig(147)
+	waitForPrune(t, pruneSvc, 147)
 	require.Empty(t, c.anchors(t))
 
 	close(release)
 	require.Eventually(t, func() bool {
 		got, err := c.store.LaneFloorAnchors(context.Background(), 0)
-		return err == nil && len(got) > 0 && got[0].AnchorHeight == 46
+		return err == nil && len(got) > 0 && got[0].AnchorHeight == 47
 	}, 10*time.Second, 10*time.Millisecond)
-	require.Equal(t, []uint32{46, 45}, c.anchors(t))
+	require.Equal(t, []uint32{47, 45}, c.anchors(t))
 	require.Equal(t, int32(2), client.runs.Load())
 }
 

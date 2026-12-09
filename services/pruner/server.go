@@ -340,9 +340,7 @@ func (s *Server) Start(ctx context.Context, readyCh chan<- struct{}) error {
 	}
 
 	// And the lane floor worker, the same way
-	if s.laneFloorsOn() {
-		go s.laneFloorWorker(ctx)
-	}
+	s.startLaneFloorWorker(ctx)
 
 	// Start blob deletion metrics updater
 	go s.updateBlobDeletionMetrics()
