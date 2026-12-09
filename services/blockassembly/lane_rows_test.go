@@ -237,6 +237,32 @@ func (o *ownLaneServer) blockLanes(t *testing.T, block *model.Block) map[uint8][
 	return out
 }
 
+// blockHolds reports, per name in txids, whether one of block's subtree files lists it.
+func (o *ownLaneServer) blockHolds(t *testing.T, block *model.Block, txids []chainhash.Hash) []bool {
+	t.Helper()
+
+	listed := map[chainhash.Hash]bool{}
+
+	for _, subtreeHash := range block.Subtrees {
+		data, err := o.subtreeStore.Get(o.ctx, subtreeHash[:], fileformat.FileTypeSubtree)
+		require.NoError(t, err)
+
+		st, err := subtreepkg.NewSubtreeFromBytes(data)
+		require.NoError(t, err)
+
+		for _, node := range st.Nodes {
+			listed[node.Hash] = true
+		}
+	}
+
+	out := make([]bool, len(txids))
+	for i, txid := range txids {
+		out[i] = listed[txid]
+	}
+
+	return out
+}
+
 // mineOwnLaneBlock runs block assembly at shadow or off on the blockchain store at storeURL, hands
 // it ownLaneTxs with their positions through AddTxBatchColumnar, mines the candidate and returns the
 // block, the AddBlock options and the rows the store holds for it.
@@ -441,6 +467,13 @@ func TestOwnBlockLaneRows(t *testing.T) {
 				first := o.mine(t, candidate)
 				require.Equal(t, map[uint8][]uint64{3: {10, 11, 12, 14}, 9: {500, 502}}, o.blockLanes(t, first), "the cut block holds none of the late batch")
 
+				lateTxids := make([]chainhash.Hash, len(late))
+				for i := range late {
+					lateTxids[i] = chainhash.HashH(fmt.Appendf(nil, "late-lane-batch-tx-%d", i))
+				}
+
+				require.Equal(t, []bool{false, false, false}, o.blockHolds(t, first, lateTxids), "nor its transactions")
+
 				// The late batch fills the next block's first subtree beside its coinbase, which seals
 				// when the next transaction arrives; that one stays in the open subtree.
 				_, err = o.server.AddTxBatchColumnar(o.ctx, laneColumnarBatch(t, "after-the-block", []uint64{lane.Pack(3, 30)}))
@@ -449,6 +482,7 @@ func TestOwnBlockLaneRows(t *testing.T) {
 				second := o.mine(t, o.candidateOf(t, 1))
 				require.Equal(t, first.Hash(), second.Header.HashPrevBlock)
 				require.Equal(t, map[uint8][]uint64{3: {13, 16}, 9: {501}}, o.blockLanes(t, second), "the next block takes the late batch")
+				require.Equal(t, []bool{true, true, true}, o.blockHolds(t, second, lateTxids), "with its transactions")
 			})
 
 			t.Run("off: nothing written or sent", func(t *testing.T) {
