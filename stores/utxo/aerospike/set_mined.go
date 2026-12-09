@@ -241,6 +241,7 @@ func (s *Store) SetMinedMulti(ctx context.Context, hashes []*chainhash.Hash, min
 	// stays free of follow-up I/O. Runs even when err != nil so a tx mined
 	// successfully is fully unlocked despite a sibling failure in the same batch.
 	if clearErr := s.applyLockClearWork(ctx, work); clearErr != nil {
+		clearErr = markCleanupIncomplete(clearErr)
 		// errors.Join(nil, clearErr) would flatten clearErr into a plain error and drop its code.
 		if err == nil {
 			err = clearErr
@@ -718,6 +719,20 @@ type lockClearWork struct {
 	// every extra record was cleared. SetLocked(false) clears `locked` on every
 	// record.
 	fullUnlock []chainhash.Hash
+}
+
+// markCleanupIncomplete sets utxo.SetMinedCleanupIncompleteKey on the error of a lock-clear follow-up
+// that did not finish, so the caller does not take the master records the mined update marked as
+// fully unlocked. An error that is not an *errors.Error is wrapped in a storage error to carry it.
+func markCleanupIncomplete(err error) error {
+	var e *errors.Error
+	if !errors.As(err, &e) {
+		e = errors.NewStorageError("[applyLockClearWork] lock clear did not finish", err)
+	}
+
+	e.SetData(utxo.SetMinedCleanupIncompleteKey, true)
+
+	return e
 }
 
 // applyLockClearWork performs the lock-clearing follow-up I/O collected by a

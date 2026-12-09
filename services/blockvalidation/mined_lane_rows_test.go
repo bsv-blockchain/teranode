@@ -93,6 +93,25 @@ func (s *minedKillUtxoStore) SetMinedMulti(ctx context.Context, hashes []*chainh
 	return ids, setErr
 }
 
+// cleanupFailUtxoStore runs every mined write, then fails it as the Aerospike store does when the
+// lock clear of a transaction's extra records does not finish after its master was marked.
+type cleanupFailUtxoStore struct {
+	utxo.Store
+}
+
+func (s *cleanupFailUtxoStore) NetsBelowCheckpoint() bool { return utxo.NetsBelowCheckpoint(s.Store) }
+
+func (s *cleanupFailUtxoStore) SetMinedMulti(ctx context.Context, hashes []*chainhash.Hash, info utxo.MinedBlockInfo) (map[chainhash.Hash][]uint32, error) {
+	if _, err := s.Store.SetMinedMulti(ctx, hashes, info); err != nil {
+		return nil, err
+	}
+
+	cleanupErr := errors.NewStorageError("[clearLockedOnRecordsMulti] failed to clear locked flag")
+	cleanupErr.SetData(utxo.SetMinedCleanupIncompleteKey, true)
+
+	return nil, cleanupErr
+}
+
 // minedResultUtxoStore adds extra to the block ids SetMinedMulti returns for the first transaction
 // of each call, in place of the block's own id when replace is set.
 type minedResultUtxoStore struct {
@@ -293,6 +312,16 @@ type ancestorCheckChain struct {
 	// ancestor; minedSetErr fails every SetBlockMinedSet.
 	recentID    uint32
 	minedSetErr error
+	// laneRowsErr fails every LaneMapRows.
+	laneRowsErr error
+}
+
+func (c *ancestorCheckChain) LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, error) {
+	if c.laneRowsErr != nil {
+		return nil, c.laneRowsErr
+	}
+
+	return c.ClientI.LaneMapRows(ctx, blockID)
 }
 
 func (c *ancestorCheckChain) GetBlockHeaderIDs(ctx context.Context, blockHash *chainhash.Hash, numberOfHeaders uint64) ([]uint32, error) {
@@ -881,6 +910,10 @@ func TestMinedStepRowsRule(t *testing.T) {
 		failurePath    bool
 		requeue        bool
 		coinbaseStored bool
+		// blockGone is whether a failing run's error still matches ErrBlockNotFound, which drops the block.
+		blockGone bool
+		// errNot is text a failing run's error must not hold.
+		errNot string
 	}{
 		{
 			name:     "a block whose lane bitmaps files hold no position",
@@ -920,6 +953,17 @@ func TestMinedStepRowsRule(t *testing.T) {
 			},
 			mined: true,
 			rows:  true,
+		},
+		{
+			// A marked master can hide an extra record its lock clear left locked; only a retry clears it.
+			name: "a block whose rows are stored at mined_set generation 0, its mined write leaving an extra record's lock clear unfinished, is not marked",
+			prepare: func(t *testing.T, f quickLaneCommitFixture) {
+				storeWithRows(t, f)
+				f.bv.utxoStore = &cleanupFailUtxoStore{Store: f.bv.utxoStore}
+			},
+			rows:           true,
+			failurePath:    true,
+			coinbaseStored: true,
 		},
 		{
 			// The write's error for an unmarked record also hides a transaction already on our chain.
@@ -1029,6 +1073,17 @@ func TestMinedStepRowsRule(t *testing.T) {
 			coinbaseStored: true,
 		},
 		{
+			name: "a block whose rows are stored at mined_set generation 0, gone before its mined_set write, is dropped",
+			prepare: func(t *testing.T, f quickLaneCommitFixture) {
+				storeWithRows(t, f)
+				f.bv.utxoStore = &minedKillUtxoStore{Store: f.bv.utxoStore, k: &minedKill{at: 1}}
+				f.bv.blockchainClient = &ancestorCheckChain{ClientI: f.bv.blockchainClient, minedSetErr: errors.NewBlockNotFoundError("deleted under the run")}
+			},
+			rows:           true,
+			coinbaseStored: true,
+			blockGone:      true,
+		},
+		{
 			name: "a block whose rows are stored at mined_set generation 0, its generation moving before mined_set, is requeued",
 			prepare: func(t *testing.T, f quickLaneCommitFixture) {
 				storeWithRows(t, f)
@@ -1122,6 +1177,23 @@ func TestMinedStepRowsRule(t *testing.T) {
 			failures:       1,
 		},
 		{
+			// The shortcut's own failed read is logged; the run's result stays the row step's error.
+			name: "a block stored with other rows than its lane bitmaps files hold, the stored-rows read failing, returns the row step's error",
+			prepare: func(t *testing.T, f quickLaneCommitFixture) {
+				attempt := quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
+				require.NoError(t, f.bv.storeQuickLaneBitmaps(context.Background(), f.block, quickLanePositionsFrom(attempt).subtreeBitmaps(len(f.block.Subtrees))))
+				storeUnderReservedID(t, f)
+
+				stored := append(rowsOf(t, []uint64{lane.Pack(9, 1)}), coinbaseRowOf(t, f))
+				require.NoError(t, f.client.InsertLaneMapRows(context.Background(), f.block.Hash(), stored))
+				f.bv.blockchainClient = &ancestorCheckChain{ClientI: f.bv.blockchainClient, laneRowsErr: errors.NewServiceError("the rows read failed")}
+			},
+			rows:           true,
+			coinbaseStored: true,
+			failures:       1,
+			errNot:         "the rows read failed",
+		},
+		{
 			name:    "a block whose lane bitmaps files hold one position fewer than its transactions",
 			mined:   true,
 			rows:    true,
@@ -1189,6 +1261,11 @@ func TestMinedStepRowsRule(t *testing.T) {
 
 			if err != nil {
 				require.Equal(t, c.failurePath, hasErrorMarker(err, minedStatusNotWrittenKey), "%v", err)
+				require.Equal(t, c.blockGone, errors.Is(err, errors.ErrBlockNotFound), "%v", err)
+
+				if c.errNot != "" {
+					require.NotContains(t, err.Error(), c.errNot)
+				}
 			}
 
 			var requeue *setMinedRequeueError

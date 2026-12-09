@@ -1058,9 +1058,12 @@ func Test_updateTxMinedStatus_Internal(t *testing.T) {
 	for _, c := range []struct {
 		name       string
 		unsetMined bool
+		// cleanupIncomplete has the store report that an extra record may still be locked.
+		cleanupIncomplete bool
 	}{
 		{name: "I/O-only failure reports a batch-specific error"},
 		{name: "an I/O failure of a run that unmarks the block is not marked as only unmarked records", unsetMined: true},
+		{name: "a lock clear of extra records that did not finish is not marked as only unmarked records", cleanupIncomplete: true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			mockStore := &utxo.MockUtxostore{}
@@ -1071,8 +1074,16 @@ func Test_updateTxMinedStatus_Internal(t *testing.T) {
 			block.Subtrees = []*chainhash.Hash{testTx.TxIDChainHash()}
 			block.SubtreeSlices = []*subtree.Subtree{{Nodes: []subtree.Node{{Hash: *testTx.TxIDChainHash()}}}}
 
+			storeErr := errors.NewNetworkTimeoutError("simulated timeout")
+			if c.cleanupIncomplete {
+				// The store's cleanup error comes first and wraps the mined update's.
+				cleanupErr := errors.NewStorageError("[clearLockedOnRecordsMulti] failed to clear locked flag")
+				cleanupErr.SetData(utxo.SetMinedCleanupIncompleteKey, true)
+				storeErr = errors.Join(cleanupErr, storeErr).(*errors.Error)
+			}
+
 			mockStore.On("SetMinedMulti", mock.Anything, mock.Anything, mock.Anything).
-				Return(map[chainhash.Hash][]uint32(nil), errors.NewNetworkTimeoutError("simulated timeout")).Once()
+				Return(map[chainhash.Hash][]uint32(nil), storeErr).Once()
 
 			err := updateTxMinedStatus(ctx, logger, tSettings, mockStore, block, 15, map[uint32]bool{9: true}, true, nil, c.unsetMined)
 
@@ -1080,7 +1091,7 @@ func Test_updateTxMinedStatus_Internal(t *testing.T) {
 			require.Contains(t, err.Error(), "failed to set mined status for")
 			require.Contains(t, err.Error(), "1 batches")
 			require.NotContains(t, err.Error(), "coverage gap", "pure I/O error must not mention coverage gaps")
-			require.Equal(t, !c.unsetMined, minedWriteIncomplete(err), "only a write that marks the block judges what it left")
+			require.Equal(t, !c.unsetMined && !c.cleanupIncomplete, minedWriteIncomplete(err), "only a write that marks the block and left no extra record locked judges what it left")
 			mockStore.AssertExpectations(t)
 		})
 	}

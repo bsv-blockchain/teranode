@@ -696,6 +696,12 @@ type ParentOutputOptions struct{}
 // ParentOutputOption configures a ParentOutputsForValidation call.
 type ParentOutputOption func(*ParentOutputOptions)
 
+// SetMinedCleanupIncompleteKey is set to true in the data of an error SetMinedMulti returns when the
+// write after the mined update, which clears locked and creating on a transaction's extra records,
+// did not finish. Records whose master the update marked may then still hold a locked or creating
+// extra record, which only a repeat of the mined write clears.
+const SetMinedCleanupIncompleteKey = "set_mined_cleanup_incomplete"
+
 type MinedBlockInfo struct {
 	BlockID        uint32
 	BlockHeight    uint32

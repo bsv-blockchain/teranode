@@ -84,7 +84,8 @@ func (u *BlockValidation) markMinedIfLaneRowsStored(ctx context.Context, block *
 // mined_set when all of these hold, and reports whether it did:
 //   - the block's lane map rows are stored at mined_set generation 0;
 //   - every record of the block carries the block's id (ids[0]), the failed batches' included, and
-//     none is locked;
+//     none is locked (the write is not marked incomplete when it left an extra record's lock clear
+//     unfinished, which a master record does not show);
 //   - no record names a block id that no stored block holds, which is a heal cut part way;
 //   - no record names a block on our chain other than the block itself.
 //

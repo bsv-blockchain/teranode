@@ -163,8 +163,33 @@ func initWorker(tSettings *settings.Settings) {
 // MinedWriteIncompleteKey is set to true in the data of the error UpdateTxMinedStatus returns when
 // some records were not marked and nothing else was found: the batches that succeeded were checked
 // against a non-empty list of the chain's block ids and hold no transaction already on our chain, and
-// the check against older blocks ran. The transactions of the batches that failed are not checked.
+// the check against older blocks ran, and no failed batch reported an unfinished lock clear of extra
+// records (utxo.SetMinedCleanupIncompleteKey), which a marked master record would hide. The
+// transactions of the batches that failed are not checked.
 const MinedWriteIncompleteKey = "mined_write_incomplete"
+
+// hasDataFlag is true when an *errors.Error in err's chain has key set to true in its data.
+func hasDataFlag(err error, key string) bool {
+	var e *errors.Error
+	if !errors.As(err, &e) {
+		return false
+	}
+
+	for depth := 0; e != nil && depth < 64; depth++ {
+		if v, ok := e.GetData(key).(bool); ok && v {
+			return true
+		}
+
+		var next *errors.Error
+		if wrapped := e.WrappedErr(); wrapped == nil || !errors.As(wrapped, &next) {
+			return false
+		}
+
+		e = next
+	}
+
+	return false
+}
 
 func UpdateTxMinedStatus(ctx context.Context, logger ulogger.Logger, tSettings *settings.Settings, txMetaStore txMinedStatus,
 	block *Block, blockID uint32, chainBlockIDs []uint32, onLongestChain bool, blockchainClient blockchainClientI, unsetMined ...bool) error {
@@ -239,6 +264,7 @@ func updateTxMinedStatus(ctx context.Context, logger ulogger.Logger, tSettings *
 		blockInvalidErrorMu = sync.Mutex{}
 		setMinedErrorCount  = atomic.Uint64{}   // SetMinedMulti returned an error (I/O / store failure)
 		coverageGapCount    = atomic.Uint64{}   // SetMinedMulti returned success but a submitted tx was not durably tagged
+		cleanupIncomplete   = atomic.Bool{}     // a SetMinedMulti error says an extra record may still be locked or creating
 		oldBlockIDs         = make([]uint32, 0) // Collect old block IDs for slow-path
 		oldBlockIDsMu       sync.Mutex
 	)
@@ -361,6 +387,10 @@ func updateTxMinedStatus(ctx context.Context, logger ulogger.Logger, tSettings *
 						// Log error, increment counter, and continue processing all transactions
 						logger.Warnf("[UpdateTxMinedStatus][%s] error setting mined tx for batch %d/%d: %v", block.Hash().String(), batchNr, batchTotal, err)
 						setMinedErrorCount.Add(1)
+
+						if hasDataFlag(err, utxo.SetMinedCleanupIncompleteKey) {
+							cleanupIncomplete.Store(true)
+						}
 					} else {
 						checkBatchResults(hashes, blockIDsMap)
 					}
@@ -384,6 +414,10 @@ func updateTxMinedStatus(ctx context.Context, logger ulogger.Logger, tSettings *
 					// Log error, increment counter, and continue processing all transactions
 					logger.Warnf("[UpdateTxMinedStatus][%s] error setting mined tx for remainder batch: %v", block.Hash().String(), err)
 					setMinedErrorCount.Add(1)
+
+					if hasDataFlag(err, utxo.SetMinedCleanupIncompleteKey) {
+						cleanupIncomplete.Store(true)
+					}
 				} else {
 					checkBatchResults(hashes, blockIDsMap)
 				}
@@ -470,7 +504,7 @@ func updateTxMinedStatus(ctx context.Context, logger ulogger.Logger, tSettings *
 	}
 
 	if writeErr != nil {
-		if blockInvalidError == nil && !unsetMined && len(chainBlockIDsMap) > 0 && (len(oldBlockIDs) == 0 || blockchainClient != nil) {
+		if blockInvalidError == nil && !unsetMined && !cleanupIncomplete.Load() && len(chainBlockIDsMap) > 0 && (len(oldBlockIDs) == 0 || blockchainClient != nil) {
 			writeErr.SetData(MinedWriteIncompleteKey, true)
 		}
 

@@ -168,8 +168,11 @@ type storedRowsMarkError struct {
 	err error
 }
 
-// No Unwrap: errors.As finds the first *errors.Error in a chain and never checks the outer error,
-// so a wrapper that unwraps to one is not found by type.
+// Is matches what the failed write matched, so the worker still drops a block deleted under the run.
+// There is no Unwrap: errors.As finds the first *errors.Error in a chain and never checks the outer
+// error, so a wrapper that unwraps to one is not found by type.
+func (e *storedRowsMarkError) Is(target error) bool { return errors.Is(e.err, target) }
+
 func (e *storedRowsMarkError) Error() string {
 	return "the stored-rows shortcut's mined_set write failed: " + e.err.Error()
 }
@@ -2123,14 +2126,26 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 	// At shadow the block's lane map rows go in before mined_set goes true, as the last step before
 	// it, so records an earlier step finished are in them.
 	if err = u.storeMinedLaneRows(ctx, block, blockHeaderMeta, len(unsetMined) > 0 && unsetMined[0], 0, members); err != nil {
-		if marked, markErr := u.markMinedIfLaneRowsStored(ctx, block, blockHeaderMeta); markErr != nil || marked {
-			if marked {
-				u.logger.Warnf("[setTxMined][%s] kept the block's stored lane map rows after the row step failed: %v", block.Hash().String(), err)
-			} else {
-				u.logger.Warnf("[setTxMined][%s] the row step failed and the stored-rows shortcut failed too, returning the shortcut's error; the row step's: %v", block.Hash().String(), err)
-			}
+		// As at the mined write: the shortcut's mined_set write failures are the run's result, and a
+		// failed read of its own leaves the row step's error as the result.
+		marked, markErr := u.markMinedIfLaneRowsStored(ctx, block, blockHeaderMeta)
+
+		var (
+			requeue   *setMinedRequeueError
+			markWrite *storedRowsMarkError
+		)
+
+		switch {
+		case marked:
+			u.logger.Warnf("[setTxMined][%s] kept the block's stored lane map rows after the row step failed: %v", block.Hash().String(), err)
+
+			return nil
+		case errors.As(markErr, &requeue), errors.As(markErr, &markWrite):
+			u.logger.Warnf("[setTxMined][%s] the stored-rows shortcut's mined_set write did not go through (%v) after the row step failed: %v", block.Hash().String(), markErr, err)
 
 			return markErr
+		case markErr != nil:
+			u.logger.Warnf("[setTxMined][%s] the stored-rows shortcut could not judge the block after the row step failed: %v", block.Hash().String(), markErr)
 		}
 
 		return err
