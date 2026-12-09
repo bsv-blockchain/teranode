@@ -1212,6 +1212,10 @@ func TestMinedStepStrictRefusals(t *testing.T) {
 			f.bv.settings.UtxoStore.SetLaneConversionFinished(true)
 			require.True(t, f.bv.settings.UtxoStore.LaneStrict())
 
+			// A proof file an earlier attempt wrote, which a refusal must leave as it is.
+			earlier := []byte("an earlier attempt's proof file")
+			require.NoError(t, f.bv.subtreeStore.Set(ctx, f.block.Hash()[:], fileformat.FileTypeLaneProof, earlier))
+
 			stores := &strictGateStores{}
 			f.bv.subtreeStore = strictGateBlobStore{Store: f.bv.subtreeStore, s: stores}
 			f.bv.utxoStore = strictGateUtxoStore{Store: f.bv.utxoStore, s: stores}
@@ -1246,9 +1250,9 @@ func TestMinedStepStrictRefusals(t *testing.T) {
 			require.Zero(t, stores.bitmapsWrites.Load(), "no lane bitmaps file is rewritten")
 			require.Zero(t, stores.positionReads.Load(), "no lane position is read from the UTXO store")
 
-			proofExists, err := f.bv.subtreeStore.Exists(ctx, f.block.Hash()[:], fileformat.FileTypeLaneProof)
+			proof, err := f.bv.subtreeStore.Get(ctx, f.block.Hash()[:], fileformat.FileTypeLaneProof)
 			require.NoError(t, err)
-			require.False(t, proofExists, "a refused block leaves no proof file")
+			require.Equal(t, earlier, proof, "a refused attempt neither writes a proof file nor removes the earlier one")
 
 			_, meta, err := f.client.GetBlockHeader(ctx, f.block.Hash())
 			require.NoError(t, err)
