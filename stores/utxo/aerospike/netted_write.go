@@ -442,6 +442,11 @@ func (s *Store) UnwindUnfinished(ctx context.Context, txs []*bt.Tx, txids []chai
 				continue
 			}
 
+			// An Aerospike read takes no context, so the loop checks it.
+			if err := ctx.Err(); err != nil {
+				return errors.NewStorageError("[UnwindUnfinished] reading the claimants of %s stopped", txids[k], err)
+			}
+
 			finished, err := s.RecordFinished(ctx, claimant)
 			if err != nil {
 				return errors.NewStorageError("[UnwindUnfinished] reading %s, a claimant of %s, failed", claimant, txids[k], err)

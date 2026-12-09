@@ -839,6 +839,11 @@ func holdsEveryInput(ctx context.Context, s Store, tx *bt.Tx, txid chainhash.Has
 	}
 
 	for _, sp := range spends {
+		// A store read may take no context, so the loop checks it.
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+
 		resp, err := s.GetSpend(ctx, sp)
 		if err != nil {
 			return false, err
