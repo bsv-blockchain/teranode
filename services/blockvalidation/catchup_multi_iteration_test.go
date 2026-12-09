@@ -383,19 +383,19 @@ func TestCatchup_HeaderChainCacheWithMultiIteration(t *testing.T) {
 	cache.Clear()
 
 	err := cache.BuildFromHeaders(result.Headers, 10)
-	assert.NoError(t, err, "Header chain cache should build successfully without chain breaks")
+	require.NoError(t, err, "Header chain cache should build successfully without chain breaks")
 
 	// Verify cache stats
 	totalHeaders, validationSets := cache.GetCacheStats()
-	assert.Equal(t, numHeaders, totalHeaders, "Cache should contain all headers")
-	assert.Equal(t, numHeaders, validationSets, "Cache should have validation sets for all headers")
+	require.Equal(t, numHeaders, totalHeaders, "Cache should contain all headers")
+	require.Equal(t, numHeaders, validationSets, "Cache should have validation sets for all headers")
 
 	// Verify we can retrieve validation headers for a block at the boundary
 	if len(result.Headers) > 10_000 {
 		blockAt10k := result.Headers[10_000]
 		validationHeaders, found := cache.GetValidationHeaders(blockAt10k.Hash())
-		assert.True(t, found, "Should find validation headers for block at position 10000")
-		assert.NotNil(t, validationHeaders, "Validation headers should not be nil")
+		require.True(t, found, "Should find validation headers for block at position 10000")
+		require.NotNil(t, validationHeaders, "Validation headers should not be nil")
 	}
 }
 
