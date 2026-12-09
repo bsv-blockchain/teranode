@@ -669,20 +669,24 @@ func TestParentOutputsForValidation_ReadsA20FileByPosition(t *testing.T) {
 		require.Greater(t, reads("indexed_reread_whole"), reread)
 	})
 
+	// An index past the file's last output is not warned about: it is usually a bad outpoint, not lost data.
 	t.Run("a missing page record is read whole", func(t *testing.T) {
-		parent, parentHash := createParent(t)
+		for _, vout := range []uint32{last, last + 1} {
+			parent, parentHash := createParent(t)
 
-		key, err := aerospike.NewKey(store.namespace, store.setName, uaerospike.CalculateKeySource(&parentHash, last, int(batchSize)))
-		require.NoError(t, err)
+			key, err := aerospike.NewKey(store.namespace, store.setName, uaerospike.CalculateKeySource(&parentHash, last, int(batchSize)))
+			require.NoError(t, err)
 
-		_, err = client.Delete(nil, key)
-		require.NoError(t, err)
+			_, err = client.Delete(nil, key)
+			require.NoError(t, err)
 
-		reread := reads("indexed_reread_whole")
+			reread := reads("indexed_reread_whole")
 
-		requireAnswers(t, parent, lookup(t, parentHash, last), []uint32{last})
-		require.Greater(t, reads("indexed_reread_whole"), reread)
-		require.True(t, warnings.saw(fmt.Sprintf("[%s] page record %d or its utxos bin is missing", parentHash, last/batchSize)), "the missing page is named")
+			requireAnswers(t, parent, lookup(t, parentHash, vout), []uint32{vout})
+			require.Greater(t, reads("indexed_reread_whole"), reread)
+			require.Equal(t, vout == last, warnings.saw(fmt.Sprintf("[%s] page record %d or its utxos bin is missing", parentHash, last/batchSize)),
+				"output %d: the missing page is warned about only where the file has an output", vout)
+		}
 	})
 
 	t.Run("an output its record has no slot for is logged", func(t *testing.T) {

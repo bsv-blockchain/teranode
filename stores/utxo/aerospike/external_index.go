@@ -895,7 +895,13 @@ func (s *Store) completeIndexedParents(batchPolicy *aerospike.BatchPolicy, paren
 			slotOf := func(vout uint32) (slot interface{}, missing bool, err error) {
 				read := pages[utxoPage{txid: parent.txid, page: vout / batchSize}]
 				if read.missing {
-					s.logger.Warnf("[completeIndexedParents][%s] page record %d or its utxos bin is missing, so the parent is read whole", parent.txid.String(), vout/batchSize)
+					// An index the file has no output at is usually a bad outpoint from the network, not lost data.
+					logf := s.logger.Warnf
+					if parent.outputs[vout] == nil {
+						logf = s.logger.Debugf
+					}
+
+					logf("[completeIndexedParents][%s] page record %d or its utxos bin is missing, so the parent is read whole", parent.txid.String(), vout/batchSize)
 				}
 
 				if read.err != nil || read.missing {
