@@ -258,3 +258,115 @@ func TestPeerDropsTxWhenIngestQueueFull(t *testing.T) {
 
 	peer.Disconnect("test done")
 }
+
+// TestPeerRefusesTxPastByteBudget pins the node-wide byte bound on queued txs:
+// a tx that would pass the budget is dropped, its dedup entries are cleared so
+// it is asked for again, and the bytes come back once the held tx finishes.
+func TestPeerRefusesTxPastByteBudget(t *testing.T) {
+	ing := newBlockingTxIngestor(TxIngestOutcome{})
+	logger := &debugCaptureLogger{}
+	peer, sp := newTxIngestingTestPeerWithLogger(t, ing, logger)
+
+	first := wire.NewMsgTx(1)
+	budget := newByteBudget(int64(first.SerializeSize()) + 5)
+
+	var (
+		forgetMu sync.Mutex
+		forgot   []chainhash.Hash
+	)
+
+	peer.cfg.TxBudget = budget
+	peer.cfg.ForgetRequestedTx = func(_ *SyncPeer, h chainhash.Hash) {
+		forgetMu.Lock()
+		forgot = append(forgot, h)
+		forgetMu.Unlock()
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	go func() { _ = peer.Run(ctx) }()
+
+	completeHandshake(t, sp)
+
+	sp.write(t, first)
+
+	select {
+	case <-ing.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("tx ingestor was never called for the first tx")
+	}
+
+	second := wire.NewMsgTx(1)
+	second.LockTime = 7
+	sp.write(t, second)
+
+	require.Eventually(t, func() bool {
+		return logger.contains("tx ingest byte budget exhausted")
+	}, 5*time.Second, 10*time.Millisecond, "a tx past the byte budget must be dropped and logged")
+
+	require.Equal(t, uint64(1), peer.Info().TxDropped)
+	require.Equal(t, int64(first.SerializeSize()), budget.outstanding(), "only the held tx may stay charged")
+
+	forgetMu.Lock()
+	require.Equal(t, []chainhash.Hash{second.TxHash()}, forgot, "the refused tx must be forgotten so a later inv requests it again")
+	forgetMu.Unlock()
+
+	close(ing.release)
+
+	require.Eventually(t, func() bool { return budget.outstanding() == 0 }, 5*time.Second, 10*time.Millisecond,
+		"the bytes must return to the budget once the tx is judged")
+
+	peer.Disconnect("test done")
+}
+
+// TestPeerReleasesQueuedTxBytesOnExit pins that a peer leaving with txs still
+// queued gives their bytes back to the node-wide budget.
+func TestPeerReleasesQueuedTxBytesOnExit(t *testing.T) {
+	ing := newBlockingTxIngestor(TxIngestOutcome{})
+	peer, sp := newTxIngestingTestPeer(t, ing)
+
+	budget := newByteBudget(1 << 20)
+	peer.cfg.TxBudget = budget
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	done := make(chan struct{})
+
+	go func() {
+		_ = peer.Run(ctx)
+
+		close(done)
+	}()
+
+	completeHandshake(t, sp)
+
+	sp.write(t, wire.NewMsgTx(1))
+
+	select {
+	case <-ing.started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("tx ingestor was never called for the first tx")
+	}
+
+	for i := 1; i <= 3; i++ {
+		tx := wire.NewMsgTx(1)
+		tx.LockTime = uint32(i) //nolint:gosec // test data, distinguishes each tx's hash
+		sp.write(t, tx)
+	}
+
+	require.Eventually(t, func() bool { return budget.outstanding() > int64(wire.NewMsgTx(1).SerializeSize()) },
+		5*time.Second, 10*time.Millisecond, "the queued txs must be charged")
+
+	peer.Disconnect("test done")
+
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("peer never stopped")
+	}
+
+	require.Eventually(t, func() bool { return budget.outstanding() == 0 }, 5*time.Second, 10*time.Millisecond,
+		"a departed peer must leave no bytes charged")
+}

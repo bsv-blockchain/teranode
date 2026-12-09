@@ -398,7 +398,7 @@ func TestGetNextWorkRequired_HistoricErasNotValidated(t *testing.T) {
 }
 
 // TestGetNextWorkRequired_InsufficientContext pins the policy for a parent
-// whose 147-block DAA window is not fully in the index: the check is skipped,
+// whose 148-block DAA window is not fully in the index: the check is skipped,
 // not failed.
 func TestGetNextWorkRequired_InsufficientContext(t *testing.T) {
 	params := daaTestParams()
@@ -411,8 +411,8 @@ func TestGetNextWorkRequired_InsufficientContext(t *testing.T) {
 	}
 
 	// GetSuitableBlock asserts a height of at least 3 for both the last and
-	// the first block of the window, so the shallowest parent the DAA can be
-	// computed for sits at 144 + 3.
+	// the first block of the window, so the shallowest parent answered for sits at 144 + 4,
+	// where services/blockchain also starts its DAA.
 	for height := int32(0); height < daaMinParentHeight; height++ {
 		parent, ok := chain.idx.Ancestor(chain.tip.BlockHash(), height)
 		require.True(t, ok)
@@ -431,4 +431,35 @@ func TestGetNextWorkRequired_InsufficientContext(t *testing.T) {
 	// no ancestors, so it is reported as uncheckable rather than panicking.
 	_, validated = GetNextWorkRequired(chain.idx, params, HeaderNode{Height: 600000}, 0)
 	require.False(t, validated)
+}
+
+// TestGetNextWorkRequired_ShallowestParentMatchesBlockchain pins that the first
+// parent svp2p answers for is 148, where services/blockchain also starts its
+// DAA. At parent 147 on teratestnet a fast window must be skipped, not checked.
+func TestGetNextWorkRequired_ShallowestParentMatchesBlockchain(t *testing.T) {
+	params := chaincfg.TeraTestNetParams
+	require.Zero(t, params.DaaForkHeight)
+	require.False(t, params.NoDifficultyAdjustment)
+
+	startBits := compactFromTarget(new(big.Int).Rsh(params.PowLimit, 8))
+
+	chain := newDaaChain(t, 1269211443, startBits)
+	for i := 0; i < 148; i++ {
+		chain.extend(t, 60, startBits)
+	}
+
+	parent147, ok := chain.idx.Ancestor(chain.tip.BlockHash(), 147)
+	require.True(t, ok)
+	require.EqualValues(t, 147, parent147.Height)
+
+	_, validated := GetNextWorkRequired(chain.idx, &params, parent147, parent147.Time+600)
+	require.False(t, validated, "parent 147 is below services/blockchain's DAA start and must not be checked")
+
+	parent148, ok := chain.idx.Lookup(chain.tip.BlockHash())
+	require.True(t, ok)
+	require.EqualValues(t, 148, parent148.Height)
+
+	nBits, validated := GetNextWorkRequired(chain.idx, &params, parent148, parent148.Time+600)
+	require.True(t, validated, "parent 148 has the full window")
+	require.NotEqual(t, params.PowLimitBits, nBits, "a window mined at a tenth of the target spacing must retarget below the powLimit")
 }

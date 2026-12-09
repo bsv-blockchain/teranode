@@ -38,12 +38,24 @@ func newDownloadFixture(t *testing.T, height int) *downloadFixture {
 
 	// A checkpoint far above the fixture height keeps headers-first mode on
 	// once a peer takes the sync slot, which is the state the rotation rules
-	// are exercised in.
+	// are exercised in. The checkpoint at the chain's own tip anchors every
+	// block the fixture holds, because blocks below an unreached checkpoint are
+	// only fetched along a branch that reaches one.
 	cpHash := chainhash.Hash{0xC0}
+	tipHash := genesis.BlockHash()
+
+	if height > 0 {
+		tipHash = chain[height-1].BlockHash()
+	}
+
+	checkpoints := []chaincfg.Checkpoint{{Height: 100000, Hash: &cpHash}}
+	if height > 0 {
+		checkpoints = append([]chaincfg.Checkpoint{{Height: int32(height), Hash: &tipHash}}, checkpoints...) //nolint:gosec // test-bounded height
+	}
 
 	hs, err := NewHeaderSync(HeaderSyncConfig{
 		Index:  idx,
-		Params: syncTestParams([]chaincfg.Checkpoint{{Height: 100000, Hash: &cpHash}}),
+		Params: syncTestParams(checkpoints),
 	})
 	require.NoError(t, err)
 
@@ -186,6 +198,78 @@ func TestFindNextBlocksToDownload_ReturnsSuccessorsInOrder(t *testing.T) {
 	})
 }
 
+// TestFindNextBlocksToDownload_FetchesBelowACheckpointOnlyAlongAPinnedBranch pins
+// the gate on the script-skipping route: the bridge treats a block below the
+// highest checkpoint as canonical, so the downloader requests one only when the
+// peer's branch holds a checkpoint at or above it with the pinned hash.
+func TestFindNextBlocksToDownload_FetchesBelowACheckpointOnlyAlongAPinnedBranch(t *testing.T) {
+	wrong := chainhash.Hash{0xBA, 0xD0}
+	far := chainhash.Hash{0xC0}
+
+	tests := []struct {
+		name        string
+		tip         int
+		checkpoints func(f *downloadFixture, t *testing.T) []chaincfg.Checkpoint
+		wantHeights []int32
+	}{
+		{
+			name: "no checkpoint on the branch yet closes every height below the first one",
+			checkpoints: func(*downloadFixture, *testing.T) []chaincfg.Checkpoint {
+				return []chaincfg.Checkpoint{{Height: 3, Hash: &wrong}}
+			},
+		},
+		{
+			name: "a branch that has not reached the next checkpoint is open only up to the last pinned one",
+			tip:  2,
+			checkpoints: func(f *downloadFixture, t *testing.T) []chaincfg.Checkpoint {
+				h4 := f.node(t, 4).Hash
+
+				return []chaincfg.Checkpoint{{Height: 4, Hash: &h4}, {Height: 100000, Hash: &far}}
+			},
+			wantHeights: []int32{3, 4},
+		},
+		{
+			name: "a branch pinned at the highest checkpoint is open above it too",
+			checkpoints: func(f *downloadFixture, t *testing.T) []chaincfg.Checkpoint {
+				h6 := f.node(t, 6).Hash
+
+				return []chaincfg.Checkpoint{{Height: 6, Hash: &h6}}
+			},
+			wantHeights: []int32{5, 6, 7, 8, 9, 10},
+		},
+		{
+			name: "no checkpoints leaves the walk unlimited",
+			checkpoints: func(*downloadFixture, *testing.T) []chaincfg.Checkpoint {
+				return nil
+			},
+			wantHeights: []int32{5, 6, 7, 8, 9, 10},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newDownloadFixture(t, 10)
+			f.hs.cfg.Params.Checkpoints = tc.checkpoints(f, t)
+
+			peer := f.peerAt(t, "1.2.3.4:8333", 10)
+
+			tip := tc.tip
+			if tip == 0 {
+				tip = 4
+			}
+
+			blocks, _ := f.bd.FindNextBlocksToDownload(peer, f.node(t, tip), MaxBlocksInTransitPerPeer, testNow)
+
+			got := make([]int32, 0, len(blocks))
+			for _, b := range blocks {
+				got = append(got, b.Height)
+			}
+
+			require.Equal(t, tc.wantHeights, append([]int32(nil), got...))
+		})
+	}
+}
+
 func TestFindNextBlocksToDownload_SkipsBlocksAlreadyInFlight(t *testing.T) {
 	f := newDownloadFixture(t, 10)
 	activeTip := f.node(t, 4)
@@ -233,10 +317,14 @@ func TestFindNextBlocksToDownload_ComparesChainWorkNotHeight(t *testing.T) {
 		light := buildChainBits(t, idx, nc, genesis, lightLen, difficulty1Bits)
 
 		cpHash := chainhash.Hash{0xC0}
+		heavyTipHash := heavy[len(heavy)-1].BlockHash()
 
 		hs, err := NewHeaderSync(HeaderSyncConfig{
-			Index:  idx,
-			Params: syncTestParams([]chaincfg.Checkpoint{{Height: 100000, Hash: &cpHash}}),
+			Index: idx,
+			Params: syncTestParams([]chaincfg.Checkpoint{
+				{Height: heavyLen, Hash: &heavyTipHash},
+				{Height: 100000, Hash: &cpHash},
+			}),
 		})
 		require.NoError(t, err)
 
@@ -299,6 +387,14 @@ func TestFindNextBlocksToDownload_FollowsAPeerReorg(t *testing.T) {
 	sideTip, ok := f.idx.Lookup(side[len(side)-1].BlockHash())
 	require.True(t, ok)
 	require.Equal(t, int32(7), sideTip.Height)
+
+	// The peer's branch is the one pinned by a checkpoint, so its blocks are
+	// fetchable; the main branch below it is not on this peer's chain.
+	farHash := chainhash.Hash{0xC0}
+	f.hs.cfg.Params.Checkpoints = []chaincfg.Checkpoint{
+		{Height: sideTip.Height, Hash: &sideTip.Hash},
+		{Height: 100000, Hash: &farHash},
+	}
 
 	peer := fullNodePeer("1.2.3.4:8333")
 	peer.State.pindexBestKnownBlock = &sideTip

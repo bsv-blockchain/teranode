@@ -849,9 +849,7 @@ func (hs *HeaderSync) acceptHeaders(peer *SyncPeer, headers []*wire.BlockHeader,
 		// does not. The loop stops at the checkpoint either way.
 		if checkpointRound && node.Height == hs.nextCheckpoint.Height {
 			if !node.Hash.IsEqual(hs.nextCheckpoint.Hash) {
-				return nil, 0, errors.New(errors.ERR_NETWORK_PEER_MALICIOUS,
-					"svp2p: block header at height %d/hash %s does not match expected checkpoint hash %s",
-					node.Height, node.Hash, hs.nextCheckpoint.Hash, ErrCheckpointMismatch)
+				return nil, 0, checkpointMismatchError(node.Height, node.Hash, hs.nextCheckpoint.Hash)
 			}
 
 			reachedCheckpoint = true
@@ -977,6 +975,14 @@ func (hs *HeaderSync) acceptHeader(header *wire.BlockHeader, hash chainhash.Hash
 			parent.Height+1, fence.Height, ErrCheckpointFork)
 	}
 
+	// Checkpoints::CheckBlock: a header at a checkpoint height must carry the
+	// pinned hash. It runs before the insert, so a wrong header never becomes
+	// the index tip, where the next peer's round would find the checkpoint
+	// passed and skip its check.
+	if cp := hs.checkpointAtHeight(parent.Height + 1); cp != nil && !hash.IsEqual(cp.Hash) {
+		return HeaderNode{}, 0, false, checkpointMismatchError(parent.Height+1, hash, cp.Hash)
+	}
+
 	// ContextualCheckBlockHeader (validation.cpp:5896-5901): "Check proof of
 	// work" — the header's nBits must be exactly what GetNextWorkRequired
 	// demands for this parent → state.DoS(100, ..., "bad-diffbits").
@@ -1049,27 +1055,10 @@ func (hs *HeaderSync) acceptHeader(header *wire.BlockHeader, hash chainhash.Hash
 // never adopt.
 //
 // The source's first half — Checkpoints::CheckBlock, the hash-must-match rule
-// at a checkpoint height — is not repeated here. This port already carries it
-// in acceptHeaders, from legacy netsync manager.go, where it is scoped to the
-// headers-first round and answers with ErrCheckpointMismatch. Running it twice
-// would give one rule two different refusal shapes.
-//
-// WHAT THAT COSTS. The two rules cover different sets, and the omission leaves
-// a real gap rather than a redundancy. Take a checkpoint height ABOVE the
-// highest checkpoint currently in the index — one the sync has not reached yet:
-//
-//   - this fence does not refuse a wrong-hash header there, because the header's
-//     height is above the fence height, which is all this rule tests;
-//   - the round's check does not see it either, unless the header arrives from
-//     the peer holding the sync slot while headers-first mode is running.
-//
-// So a NON-SYNC peer's header claiming a wrong hash at an unreached checkpoint
-// height is checked by neither rule, and is indexed if it satisfies the
-// difficulty and timestamp gates. It cannot mislead the sync round, which
-// re-checks the checkpoint when it gets there, and it cannot take the tip
-// without out-working the honest chain. It does cost an index entry. Closing it
-// means porting CheckBlock here and accepting two refusal shapes for one rule,
-// or unifying both onto this one — a deliberate design change, not an edit.
+// at a checkpoint height — runs in acceptHeader, before the insert, for every
+// new header from every peer, and answers with the same ErrCheckpointMismatch
+// the headers-first round's own check does. This fence alone would not refuse a
+// wrong-hash header at a checkpoint height above the highest one in the index.
 //
 // It runs for every new header, in a round or outside one, which is what
 // bounds HeaderIndex growth below the final checkpoint: a peer cannot spend a
@@ -1088,6 +1077,25 @@ func checkIndexAgainstCheckpoint(parent HeaderNode, checkpoint *chaincfg.Checkpo
 
 	// int32_t nHeight = pindexPrev->GetHeight() + 1;
 	return parent.Height+1 >= checkpoint.Height
+}
+
+// checkpointAtHeight returns the checkpoint pinned at exactly height, or nil.
+func (hs *HeaderSync) checkpointAtHeight(height int32) *chaincfg.Checkpoint {
+	for i := range hs.checkpoints {
+		if hs.checkpoints[i].Height == height {
+			return &hs.checkpoints[i]
+		}
+	}
+
+	return nil
+}
+
+// checkpointMismatchError is the refusal for a header whose hash differs from
+// the one pinned at its height.
+func checkpointMismatchError(height int32, got chainhash.Hash, want *chainhash.Hash) error {
+	return errors.New(errors.ERR_NETWORK_PEER_MALICIOUS,
+		"svp2p: block header at height %d/hash %s does not match expected checkpoint hash %s",
+		height, got, want, ErrCheckpointMismatch)
 }
 
 // lastCheckpointInIndex is checkpoints.cpp Checkpoints::GetLastCheckpoint

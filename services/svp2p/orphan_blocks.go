@@ -45,8 +45,12 @@ type orphanBlocks struct {
 	// that does not exercise the seam.
 	report func(hash chainhash.Hash, outcome protocol.IngestOutcome)
 
-	mu       sync.Mutex
-	bytes    int64
+	mu    sync.Mutex
+	bytes int64
+	// reserved is the budget granted to Retain calls still spooling. It is
+	// counted with bytes, so concurrent children cannot each pass a check that
+	// only one of them fits.
+	reserved int64
 	byHash   map[chainhash.Hash]retainedBlock
 	byParent map[chainhash.Hash][]chainhash.Hash
 
@@ -92,25 +96,51 @@ func (o *orphanBlocks) Bytes() int64 {
 // to observe a replay that has already been started.
 func (o *orphanBlocks) Wait() { o.replays.Wait() }
 
-// fits reserves budget for a block of the declared size; false means the
-// caller must fall back to refusing the block.
-func (o *orphanBlocks) fits(hash chainhash.Hash, sizeBytes uint64) bool {
+// reserve grants the budget a Retain may spool into, or refuses. A block that
+// declares its size is granted exactly that; one that does not (a compact block
+// declares no total) is granted whatever budget remains, so nothing else is
+// retained while it spools. The grant is counted before any byte is written.
+func (o *orphanBlocks) reserve(hash chainhash.Hash, declared uint64) (int64, bool) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 
 	if _, dup := o.byHash[hash]; dup {
-		return false
+		return 0, false
 	}
 
-	return o.bytes+int64(sizeBytes) <= o.budget //nolint:gosec // a block payload is bounded by MaxBlockPayload
+	remaining := o.budget - o.bytes - o.reserved
+	if remaining <= 0 {
+		return 0, false
+	}
+
+	grant := remaining
+
+	if declared > 0 {
+		if declared > uint64(remaining) { //nolint:gosec // remaining is positive here
+			return 0, false
+		}
+
+		grant = int64(declared) //nolint:gosec // bounded by remaining, which is an int64
+	}
+
+	o.reserved += grant
+
+	return grant, true
 }
 
 // Retain spools the request's remaining stream into the store and indexes the
-// block under its parent. The stream is fully consumed and closed either way.
-func (o *orphanBlocks) Retain(ctx context.Context, req protocol.BlockIngestRequest) error {
+// block under its parent. It reports false, with the stream untouched, when the
+// budget cannot hold the block. The spool is capped at the reserved grant, so a
+// stream longer than it declared cannot exceed the budget either.
+func (o *orphanBlocks) Retain(ctx context.Context, req protocol.BlockIngestRequest) (bool, error) {
 	hash := req.Header.BlockHash()
 
-	counted := &countingReader{r: req.TxReader}
+	grant, ok := o.reserve(hash, req.SizeBytes)
+	if !ok {
+		return false, nil
+	}
+
+	counted := &countingReader{r: req.TxReader, limit: grant}
 
 	// The spool is keyed by block hash, and the same hash can reach here twice:
 	// a replay that finds the parent STILL missing re-retains the block before
@@ -119,12 +149,21 @@ func (o *orphanBlocks) Retain(ctx context.Context, req protocol.BlockIngestReque
 	// block is refused instead of retained.
 	if err := o.store.SetFromReader(ctx, hash[:], fileformat.FileTypeBlock, counted,
 		options.WithAllowOverwrite(true)); err != nil {
-		return errors.NewStorageError("[svp2p] failed to spool orphan block %s", hash, err)
+		o.mu.Lock()
+		o.reserved -= grant
+		o.mu.Unlock()
+
+		if delErr := o.store.Del(ctx, hash[:], fileformat.FileTypeBlock); delErr != nil {
+			o.logger.Debugf("[svp2p] partial spool entry %s not removed: %v", hash, delErr)
+		}
+
+		return false, errors.NewStorageError("[svp2p] failed to spool orphan block %s", hash, err)
 	}
 
 	o.mu.Lock()
 	defer o.mu.Unlock()
 
+	o.reserved -= grant
 	o.byHash[hash] = retainedBlock{
 		header:    req.Header,
 		txCount:   req.TxCount,
@@ -135,7 +174,7 @@ func (o *orphanBlocks) Retain(ctx context.Context, req protocol.BlockIngestReque
 	o.byParent[req.Header.PrevBlock] = append(o.byParent[req.Header.PrevBlock], hash)
 	o.bytes += counted.n
 
-	return nil
+	return true, nil
 }
 
 // take removes and returns the blocks retained under parent.
@@ -193,7 +232,7 @@ func (o *orphanBlocks) rearm(rb retainedBlock) {
 // discard forgets a retained copy of hash and deletes its spool entry. It is
 // what stops a re-armed block leaking its budget when the same block is
 // ingested from the network instead of from the spool.
-func (o *orphanBlocks) discard(ctx context.Context, hash chainhash.Hash) {
+func (o *orphanBlocks) discard(ctx context.Context, hash chainhash.Hash) bool {
 	o.mu.Lock()
 
 	rb, held := o.byHash[hash]
@@ -218,11 +257,23 @@ func (o *orphanBlocks) discard(ctx context.Context, hash chainhash.Hash) {
 	o.mu.Unlock()
 
 	if !held {
-		return
+		return false
 	}
 
 	if err := o.store.Del(ctx, hash[:], fileformat.FileTypeBlock); err != nil {
 		o.logger.Debugf("[svp2p] spool entry %s not removed: %v", hash, err)
+	}
+
+	return true
+}
+
+// abandon drops a retained block the service cannot replay and tells the
+// scheduler, which counts it as held, so the block is fetched again. It reports
+// nothing when a replay has already taken the block, because that replay owns
+// the report.
+func (o *orphanBlocks) abandon(ctx context.Context, hash chainhash.Hash, err error) {
+	if o.discard(ctx, hash) {
+		o.notify(hash, protocol.IngestOutcome{Err: err, TransientLocal: true})
 	}
 }
 
@@ -278,6 +329,13 @@ func (o *orphanBlocks) Replay(ctx context.Context, parent chainhash.Hash, ingest
 				// retention: neither the spool entry nor the scheduler's record
 				// may be touched here.
 				o.logger.Debugf("[svp2p] retained block %s re-spooled: its parent is still not in our chain", hash)
+
+				// No peer report follows a replay, so the recheck that closes
+				// the window before the new entry is indexed runs here.
+				if outcome.AfterReport != nil {
+					outcome.AfterReport()
+				}
+
 				continue
 			}
 
@@ -327,11 +385,19 @@ func (o *orphanBlocks) notify(hash chainhash.Hash, outcome protocol.IngestOutcom
 type countingReader struct {
 	r io.ReadCloser
 	n int64
+	// limit, when positive, fails the read that passes it.
+	limit int64
 }
+
+var errRetentionOverrun = errors.New(errors.ERR_THRESHOLD_EXCEEDED, "svp2p: retained block is longer than the budget reserved for it")
 
 func (c *countingReader) Read(p []byte) (int, error) {
 	n, err := c.r.Read(p)
 	c.n += int64(n)
+
+	if c.limit > 0 && c.n > c.limit {
+		return n, errRetentionOverrun
+	}
 
 	return n, err
 }

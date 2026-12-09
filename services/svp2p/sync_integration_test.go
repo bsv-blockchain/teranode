@@ -55,7 +55,7 @@ func newSyncHarness(t *testing.T, name string, connectPeers []string, maxLastBlo
 	tSettings.Legacy.GRPCListenAddress = svp2ptest.FreePort(t)
 	tSettings.Legacy.WorkingDir = t.TempDir()
 	tSettings.Legacy.ConnectPeers = connectPeers
-	tSettings.GRPCAdminAPIKey = "test-admin-key"
+	tSettings.GRPCAdminAPIKey = "test-admin-key-0123456789abcdef0123456789"
 	tSettings.BlockAssembly.GRPCListenAddress = svp2ptest.FreePort(t)
 	tSettings.BlockAssembly.GRPCAddress = tSettings.BlockAssembly.GRPCListenAddress
 	tSettings.SubtreeValidation.GRPCListenAddress = svp2ptest.FreePort(t)

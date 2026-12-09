@@ -468,15 +468,9 @@ func (s *Server) Start(ctx context.Context, readyCh chan<- struct{}) error {
 
 	s.legacyInvConsumer = legacyInvConsumer
 
-	apiKey := s.settings.GRPCAdminAPIKey
-	if apiKey == "" {
-		key := make([]byte, 32)
-		if _, err := rand.Read(key); err != nil {
-			return errors.New(errors.ERR_SERVICE_NOT_STARTED, "svp2p: failed to generate API key", err)
-		}
-
-		apiKey = hex.EncodeToString(key)
-		s.logger.Infof("[svp2p] generated admin API key: %s", apiKey)
+	apiKey, err := s.resolveAdminAPIKey()
+	if err != nil {
+		return err
 	}
 
 	authOptions := &util.AuthOptions{
@@ -1219,4 +1213,28 @@ func outboundIP() (net.IP, error) {
 	}
 
 	return localAddr.IP, nil
+}
+
+// resolveAdminAPIKey returns the configured admin key, or a random one when
+// none is configured or the configured value is a well-known placeholder. A
+// random key is never logged, so admin RPCs stay unreachable until an operator
+// sets one.
+func (s *Server) resolveAdminAPIKey() (string, error) {
+	apiKey := s.settings.GRPCAdminAPIKey
+	if util.ValidateAdminAPIKey(s.logger, "svp2p", apiKey, s.settings.Legacy.GRPCListenAddress, s.settings.SecurityLevelGRPC) {
+		apiKey = ""
+	}
+
+	if apiKey != "" {
+		return apiKey, nil
+	}
+
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		return "", errors.New(errors.ERR_SERVICE_NOT_STARTED, "svp2p: failed to generate API key", err)
+	}
+
+	s.logger.Warnf("[svp2p] grpc_admin_api_key is not set; a random key was generated so admin RPCs (ban, unban, clear banned) are unreachable until a key is configured")
+
+	return hex.EncodeToString(key), nil
 }

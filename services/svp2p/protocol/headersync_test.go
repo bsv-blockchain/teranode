@@ -1256,6 +1256,34 @@ func TestHeaderSync_Checkpoints(t *testing.T) {
 		require.False(t, peer.State.fSyncStarted)
 	})
 
+	t.Run("a wrong header at a checkpoint height is never indexed", func(t *testing.T) {
+		f := newSyncFixture(t, 1)
+
+		wrong := chainhash.Hash{0xDE, 0xAD}
+		hs, peer := startedSync(t, f, []chaincfg.Checkpoint{{Height: 3, Hash: &wrong}})
+
+		batch := minedRun(f.tip(), 3, 800)
+
+		_, _, err := hs.OnHeaders(peer, headersMsg(batch))
+		require.True(t, errors.Is(err, ErrCheckpointMismatch))
+
+		_, indexed := f.idx.Lookup(batch[1].BlockHash())
+		require.False(t, indexed, "the wrong header must be refused before the insert, or it becomes the tip the next peer sees")
+
+		tipHash, _ := f.idx.Tip()
+		require.Equal(t, batch[0].BlockHash(), tipHash, "the tip must stay below the checkpoint height")
+
+		// With the round over, a peer that never held the slot is refused the
+		// same way, so the check is not scoped to the round owner.
+		hs.PeerDisconnected(peer)
+
+		other := fullNodePeer("5.6.7.8:8333")
+		_ = hs.PeerEstablished(other)
+
+		_, _, err = hs.OnHeaders(other, headersMsg(batch))
+		require.True(t, errors.Is(err, ErrCheckpointMismatch), "the next peer is refused the same way instead of finding the checkpoint passed")
+	})
+
 	t.Run("matching a checkpoint asks for headers up to the next one", func(t *testing.T) {
 		f := newSyncFixture(t, 1)
 
@@ -1371,17 +1399,24 @@ func TestHeaderSync_Checkpoints(t *testing.T) {
 		require.Equal(t, batch[len(batch)-1].BlockHash(), bystander.State.hashLastUnknownBlock)
 
 		// Once the round ends, the same peer's headers index normally — the
-		// restriction is round-scoped, not permanent.
+		// restriction is round-scoped, not permanent. The header at the
+		// checkpoint height is still held to the pinned hash.
 		hs.PeerDisconnected(holder)
 		require.False(t, hs.IsHeadersFirstMode())
 
-		msgs, misbehavior, err = hs.OnHeaders(bystander, headersMsg(batch))
+		msgs, misbehavior, err = hs.OnHeaders(bystander, headersMsg(batch[:1]))
 		require.NoError(t, err)
 		require.Zero(t, misbehavior)
 		require.Nil(t, msgs)
 
 		_, tipHeight = f.idx.Tip()
-		require.Equal(t, int32(4), tipHeight)
+		require.Equal(t, int32(2), tipHeight)
+
+		_, _, err = hs.OnHeaders(bystander, headersMsg(batch))
+		require.True(t, errors.Is(err, ErrCheckpointMismatch))
+
+		_, tipHeight = f.idx.Tip()
+		require.Equal(t, int32(2), tipHeight, "the checkpoint-height header must not be indexed")
 	})
 
 	t.Run("findNextHeaderCheckpoint picks the first checkpoint above the height", func(t *testing.T) {

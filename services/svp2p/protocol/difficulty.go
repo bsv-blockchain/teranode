@@ -61,10 +61,11 @@ import (
 // that one reads a model.SuitableBlock the store produces, not a HeaderNode.
 // The two agree ON EVERY REACHABLE INPUT — same work difference, same
 // [72, 288] spacing clamp, same (2**256 - work) / work, same powLimit clip,
-// and the same shallowest height they will answer for (that one's
+// and the same shallowest parent height they will answer for (that one's
 // `blockHeight < DifficultyAdjustmentWindow+4` is this one's
-// daaMinParentHeight, one height lower because it counts the block being built
-// rather than its parent). A change to the arithmetic here belongs in both.
+// daaMinParentHeight; every caller of that one passes the parent's height, as
+// this one does). A change to the arithmetic or to that height gate here
+// belongs in both.
 //
 // They differ only in degenerate branches, in three places, none of which a
 // shipped network can reach:
@@ -86,17 +87,21 @@ import (
 // in pow.cpp GetNextCashWorkRequired's `int32_t nHeightFirst = nHeight - 144`.
 const daaWindow int32 = 144
 
-// daaMinParentHeight is the shallowest parent the DAA can be computed for.
-// GetSuitableBlock asserts `pindex->GetHeight() >= 3` (pow.cpp:215) and runs
-// on both ends of the window, so the first block of the window — the parent's
-// ancestor at height-144 — must itself be at height 3 or more.
+// daaMinParentHeight is the shallowest parent this port answers for. The
+// arithmetic itself needs a parent at 144 + 3: GetSuitableBlock asserts
+// `pindex->GetHeight() >= 3` (pow.cpp:215) and runs on both ends of the
+// window, so the first block of the window — the parent's ancestor at
+// height-144 — must be at height 3 or more. One more is added to match
+// services/blockchain, which answers the powLimit for a parent below
+// DifficultyAdjustmentWindow+4 (148); a gate of 147 would compute a DAA there
+// where Teranode answers the powLimit, and ban an honest header.
 //
 // SVNode instead asserts `nHeight >= params.DifficultyAdjustmentInterval()`
 // (2016) at pow.cpp:275, which it can do because it validates every block in
 // order from genesis and because daaHeight exceeds 2016 on every network. This
 // port checks the arithmetic's real requirement, so the answer does not depend
 // on a constant that is only incidentally larger.
-const daaMinParentHeight = daaWindow + 3
+const daaMinParentHeight = daaWindow + 4
 
 // twoTo256 is 2**256, the value arith_uint256 cannot hold and works around
 // with a complement. math/big has no such limit, so ComputeTarget's
@@ -249,7 +254,7 @@ func computeTarget(first, last HeaderNode, params *chaincfg.Params) *big.Int {
 // the DAA: "Compute the next required proof of work using a weighted average
 // of the estimated hashrate per block."
 //
-// validated is false when this port cannot answer — the parent's 147-block
+// validated is false when this port cannot answer — the parent's 148-block
 // window is not fully in the index, or the params declare no target spacing.
 // See the insufficient-context note on GetNextWorkRequired.
 func getNextCashWorkRequired(idx *HeaderIndex, params *chaincfg.Params, parent HeaderNode, headerTime int64) (nBits uint32, validated bool) {
@@ -304,7 +309,7 @@ func getNextCashWorkRequired(idx *HeaderIndex, params *chaincfg.Params, parent H
 //   - the parent sits below daaHeight, in a historic difficulty era this port
 //     deliberately does not implement (see the scope note at the top of this
 //     file);
-//   - the parent's 147-block DAA window is not fully in the index;
+//   - the parent's 148-block DAA window is not fully in the index;
 //   - the params carry no target spacing.
 //
 // INSUFFICIENT CONTEXT — the policy and why. SVNode always has the window,
@@ -316,7 +321,7 @@ func getNextCashWorkRequired(idx *HeaderIndex, params *chaincfg.Params, parent H
 // The short-window case IS REACHABLE, on two of the six networks go-chaincfg
 // defines. teratestnet and tstn both set DaaForkHeight 0 with
 // NoDifficultyAdjustment false, and settings.conf configures both, so on those
-// chains heights 0 to 146 reach the DAA and are skipped for a short window.
+// chains heights 0 to 147 reach the DAA and are skipped for a short window.
 // (On mainnet 504031, testnet 1188697 and STN 2200 the daaHeight gate refuses
 // first, and regtest takes the no-retarget branch before either; on those four
 // the case is unreachable, because HeaderIndex is genesis-rooted — see its doc
@@ -324,9 +329,9 @@ func getNextCashWorkRequired(idx *HeaderIndex, params *chaincfg.Params, parent H
 // ancestor chain.)
 //
 // Skipping is preferred to refusing because of what the two buy. The whole
-// exposure is 147 heights at the very start of a chain, once, and refusing
+// exposure is 148 heights at the very start of a chain, once, and refusing
 // would reject the honest early headers of a real teratestnet or tstn sync to
-// gain a bound worth those 147 heights. Below-fence heights also stay covered
+// gain a bound worth those 148 heights. Below-fence heights also stay covered
 // by the checkpoint gates as soon as the node holds a checkpoint.
 func GetNextWorkRequired(idx *HeaderIndex, params *chaincfg.Params, parent HeaderNode, headerTime int64) (nBits uint32, validated bool) {
 	if idx == nil || params == nil || params.PowLimit == nil {

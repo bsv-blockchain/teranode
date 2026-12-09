@@ -90,8 +90,13 @@ type HandshakeConfig struct {
 	StartingHeight       int32
 	MaxRecvPayloadLength uint32
 	AllowBlockPriority   bool
-	LocalAddr            *wire.NetAddress
-	RemoteAddr           *wire.NetAddress
+
+	// DisableBanning stops the handshake recording misbehavior scores, matching
+	// PeerConfig.DisableBanning, which fills it. It never suppresses a
+	// disconnect the handshake itself returns.
+	DisableBanning bool
+	LocalAddr      *wire.NetAddress
+	RemoteAddr     *wire.NetAddress
 
 	// AssociationID rides in our version message when non-nil
 	// (net_processing.cpp PushNodeVersion). Outbound only: the manager sets
@@ -215,7 +220,7 @@ func (h *Handshake) OnMessage(msg wire.Message) ([]wire.Message, error) {
 	// before anything else" → Misbehaving(1, "missing-version").
 	// createstream/streamack arrive in Phase 4 (associations).
 	if !h.versionRecvd {
-		h.misbehavior += scoreMissingVersion
+		h.addMisbehavior(scoreMissingVersion)
 		return nil, nil
 	}
 
@@ -241,7 +246,7 @@ func (h *Handshake) onVersion(m *wire.MsgVersion) ([]wire.Message, error) {
 	// net_processing.cpp ProcessVersionMessage: "Each connection can only
 	// send one version message" → REJECT + Misbehaving(1, "multiple-version").
 	if h.versionRecvd {
-		h.misbehavior += scoreMultipleVersion
+		h.addMisbehavior(scoreMultipleVersion)
 		return nil, nil
 	}
 
@@ -382,7 +387,14 @@ func (h *Handshake) MisbehaviorScore() int { return h.misbehavior }
 // counter per peer stays one counter here too. The owning Peer serializes it
 // with the rest of the handshake state.
 func (h *Handshake) AddMisbehavior(delta int) {
-	if delta > 0 {
+	h.addMisbehavior(delta)
+}
+
+// addMisbehavior is the one place the counter moves, so the operator's
+// no-banning switch covers the handshake's own offences as well as the
+// machines that report through AddMisbehavior.
+func (h *Handshake) addMisbehavior(delta int) {
+	if delta > 0 && !h.cfg.DisableBanning {
 		h.misbehavior += delta
 	}
 }

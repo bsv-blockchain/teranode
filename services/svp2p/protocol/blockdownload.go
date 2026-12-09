@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"math"
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -621,6 +622,8 @@ func (bd *BlockDownloader) FindNextBlocksToDownload(peer *SyncPeer, activeTip He
 		return nil, nil
 	}
 
+	fetchCeiling := bd.fetchCeiling(*best)
+
 	var (
 		waitingFor *SyncPeer
 		// contiguous ports the GetChainTx() guard on the pindexLastCommonBlock
@@ -707,6 +710,13 @@ func (bd *BlockDownloader) FindNextBlocksToDownload(peer *SyncPeer, activeTip He
 			break
 		}
 
+		// A block below the highest checkpoint is judged by height alone
+		// downstream (the bridge skips its script checks there), so it is only
+		// fetched once the peer's branch is pinned to a checkpoint above it.
+		if node.Height > fetchCeiling {
+			break
+		}
+
 		blocks = append(blocks, node)
 
 		if len(blocks) == count {
@@ -715,6 +725,36 @@ func (bd *BlockDownloader) FindNextBlocksToDownload(peer *SyncPeer, activeTip He
 	}
 
 	return blocks, staller
+}
+
+// fetchCeiling is the highest height whose block may be requested along best's
+// branch. The bridge treats every block below the highest checkpoint as
+// canonical and skips its script validation, which holds only for a block whose
+// chain reaches a pinned checkpoint. So a height is fetchable once best's branch
+// holds the checkpoint at or above it with the pinned hash; heights above the
+// highest checkpoint take full validation and are not limited.
+//
+// Heights between the last matched checkpoint and the next stay closed until
+// header sync brings the branch to that next checkpoint, which is how the
+// headers-first rounds already advance.
+func (bd *BlockDownloader) fetchCeiling(best HeaderNode) int32 {
+	checkpoints := bd.hs.cfg.Params.Checkpoints
+	if len(checkpoints) == 0 {
+		return math.MaxInt32
+	}
+
+	var ceiling int32
+
+	for i := range checkpoints {
+		ancestor, ok := bd.idx.Ancestor(best.Hash, checkpoints[i].Height)
+		if !ok || checkpoints[i].Hash == nil || !ancestor.Hash.IsEqual(checkpoints[i].Hash) {
+			return ceiling
+		}
+
+		ceiling = checkpoints[i].Height
+	}
+
+	return math.MaxInt32
 }
 
 // branchBetween returns the nodes on best's branch at heights from..to
