@@ -462,6 +462,26 @@ func TestOutputIndexFor_RefusesBodiesItCannotIndex(t *testing.T) {
 	}
 }
 
+// A missing page is warned about when the file gave an output on it, whatever order a batch asked in.
+func TestIndexedOutputs_AnyOnPage(t *testing.T) {
+	output := &bt.Output{Satoshis: 1, LockingScript: &bscript.Script{}}
+
+	for _, tc := range []struct {
+		name    string
+		outputs indexedOutputs
+		want    bool
+	}{
+		{name: "an output on the page", outputs: indexedOutputs{25: output}, want: true},
+		{name: "no output at an index on the page", outputs: indexedOutputs{25: nil}},
+		{name: "an output and an index with none, on one page", outputs: indexedOutputs{25: nil, 24: output}, want: true},
+		{name: "an output on another page", outputs: indexedOutputs{25: nil, 5: output}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, tc.outputs.anyOnPage(2, 10))
+		})
+	}
+}
+
 // The record decides which outputs exist and the file supplies their bytes.
 func TestCheckIndexedOutputs(t *testing.T) {
 	tx := mixedParent(t)
@@ -671,7 +691,7 @@ func TestParentOutputsForValidation_ReadsA20FileByPosition(t *testing.T) {
 
 	// An index past the file's last output is not warned about: it is usually a bad outpoint, not lost data.
 	t.Run("a missing page record is read whole", func(t *testing.T) {
-		for _, vout := range []uint32{last, last + 1} {
+		for _, vouts := range [][]uint32{{last}, {last + 1}, {last + 1, last}} {
 			parent, parentHash := createParent(t)
 
 			key, err := aerospike.NewKey(store.namespace, store.setName, uaerospike.CalculateKeySource(&parentHash, last, int(batchSize)))
@@ -682,10 +702,10 @@ func TestParentOutputsForValidation_ReadsA20FileByPosition(t *testing.T) {
 
 			reread := reads("indexed_reread_whole")
 
-			requireAnswers(t, parent, lookup(t, parentHash, vout), []uint32{vout})
+			requireAnswers(t, parent, lookup(t, parentHash, vouts...), vouts)
 			require.Greater(t, reads("indexed_reread_whole"), reread)
-			require.Equal(t, vout == last, warnings.saw(fmt.Sprintf("[%s] page record %d or its utxos bin is missing", parentHash, last/batchSize)),
-				"output %d: the missing page is warned about only where the file has an output", vout)
+			require.Equal(t, slices.Contains(vouts, last), warnings.saw(fmt.Sprintf("[%s] page record %d or its utxos bin is missing", parentHash, last/batchSize)),
+				"outputs %v: the missing page is warned about only where the file has an output on it", vouts)
 		}
 	})
 

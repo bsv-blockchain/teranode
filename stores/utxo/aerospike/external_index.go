@@ -539,6 +539,17 @@ type externalIndexKey struct {
 // checkIndexedOutputs.
 type indexedOutputs map[uint32]*bt.Output
 
+// anyOnPage reports whether the file gave an output at any index asked for on page, a record of batchSize slots.
+func (o indexedOutputs) anyOnPage(page, batchSize uint32) bool {
+	for vout, output := range o {
+		if output != nil && vout/batchSize == page {
+			return true
+		}
+	}
+
+	return false
+}
+
 // openedExternal is an external file a lookup opened and did not read by position, handed to
 // the whole read so the file is not opened twice. reader is at the start of the body.
 type openedExternal struct {
@@ -895,10 +906,11 @@ func (s *Store) completeIndexedParents(batchPolicy *aerospike.BatchPolicy, paren
 			slotOf := func(vout uint32) (slot interface{}, missing bool, err error) {
 				read := pages[utxoPage{txid: parent.txid, page: vout / batchSize}]
 				if read.missing {
-					// An index the file has no output at is usually a bad outpoint from the network, not lost data.
-					logf := s.logger.Warnf
-					if parent.outputs[vout] == nil {
-						logf = s.logger.Debugf
+					// A page asked for only at indexes the file has no output at is usually a bad outpoint
+					// from the network, not lost data.
+					logf := s.logger.Debugf
+					if parent.outputs.anyOnPage(vout/batchSize, batchSize) {
+						logf = s.logger.Warnf
 					}
 
 					logf("[completeIndexedParents][%s] page record %d or its utxos bin is missing, so the parent is read whole", parent.txid.String(), vout/batchSize)
