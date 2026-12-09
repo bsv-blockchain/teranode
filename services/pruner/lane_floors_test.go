@@ -286,6 +286,24 @@ func TestLaneFloorWriterAsksAboutFloorlessLanesOnlyWhenOneMayExist(t *testing.T)
 	client.moreRows = nil
 
 	require.Positive(t, run(258), "a run after a refused lane asks")
+
+	// A refused lane that keeps its older floor, here lane 7, needs no look.
+	_, meta, err = c.store.GetBlockHeader(ctx, &c.blocks[159])
+	require.NoError(t, err)
+
+	client.moreRows = func(blockID uint32) []lane.MapRow {
+		if blockID != meta.ID {
+			return nil
+		}
+
+		return takesLane(t, 7, 1<<40)
+	}
+
+	require.Zero(t, run(259))
+
+	client.moreRows = nil
+
+	require.Zero(t, run(260), "a refused lane with a floor makes no look")
 }
 
 // forkBlock stores a block without rows on the main-chain block below height and returns its ID.
