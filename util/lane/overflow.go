@@ -57,13 +57,13 @@ type Overflow struct {
 	foldReads  chan struct{}
 	now        func() time.Time
 
-	mu      sync.Mutex
-	cached  map[rowKey]*list.Element
-	lru     *list.List
-	bytes   uint64
-	failed  map[rowKey]time.Time
-	queue   []uint32
-	queued  map[uint32]*overflowRequest
+	mu     sync.Mutex
+	cached map[rowKey]*list.Element
+	lru    *list.List
+	bytes  uint64
+	failed map[rowKey]time.Time
+	queue  []uint32
+	queued map[uint32]*overflowRequest
 	// reading is the request the background reader is reading, until its rows are settled.
 	reading *overflowRequest
 	// idle closes when the background reader ends with nothing queued; nil while no reader runs.
