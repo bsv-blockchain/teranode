@@ -87,10 +87,12 @@ const (
 var readTimeout = 30 * time.Second
 
 // Source is what the Reader reads: the blockchain client. It reads what the floor calculator reads,
-// the best block, and whether a lane has any row (unflooredLaneHasRows).
+// the best block, whether a lane has any row (unflooredLaneHasRows), and one lane's rows ending above
+// its floor (lowestOlderRow).
 type Source interface {
 	GetBestBlockHeader(ctx context.Context) (*model.BlockHeader, *model.BlockHeaderMeta, error)
 	LaneHasRowsAtOrBelow(ctx context.Context, laneNum uint8, maxHeight uint32) (bool, error)
+	LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64, maxHeight uint32) ([]lane.BlockMapRow, error)
 	FloorSource
 }
 

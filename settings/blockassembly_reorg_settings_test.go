@@ -26,15 +26,6 @@ func TestBlockAssemblyStoredPrefixTemplate(t *testing.T) {
 	require.True(t, NewSettings().BlockAssembly.StoredPrefixTemplate, "loader must read blockassembly_storedPrefixTemplate")
 }
 
-// The in-place fork reorg is off by default (issue 2269). Only a non-default override read back
-// proves NewSettings reads the key.
-func TestBlockAssemblyReorgFastPath(t *testing.T) {
-	require.False(t, NewSettings().BlockAssembly.ReorgFastPath, "off by default")
-
-	t.Setenv("blockassembly_reorgFastPath", "true")
-	require.True(t, NewSettings().BlockAssembly.ReorgFastPath, "loader must read blockassembly_reorgFastPath")
-}
-
 // The store queue's byte limit (issue 2269) has a default that only applies with the stored-prefix
 // template on. Only a non-default override read back proves NewSettings reads the key.
 func TestBlockAssemblyStoreQueueMaxMB(t *testing.T) {
@@ -54,4 +45,22 @@ func TestBlockAssemblySubtreeStorageStageWidths(t *testing.T) {
 	s := NewSettings().BlockAssembly
 	require.Equal(t, 12, s.SubtreeStorageMetaWorkers, "loader must read blockassembly_subtreeStorageMetaWorkers")
 	require.Equal(t, 34, s.SubtreeStorageWriters, "loader must read blockassembly_subtreeStorageWriters")
+}
+
+// The in-place fork reorg is off by default (issue 2269). Only a non-default override read back
+// proves NewSettings reads the key.
+func TestBlockAssemblyReorgFastPath(t *testing.T) {
+	require.False(t, NewSettings().BlockAssembly.ReorgFastPath, "off by default")
+
+	t.Setenv("blockassembly_reorgFastPath", "true")
+	require.True(t, NewSettings().BlockAssembly.ReorgFastPath, "loader must read blockassembly_reorgFastPath")
+}
+
+// The reorg's awaited subtrees default to 0, the full wait (issue 2269). Only a non-default override
+// read back proves NewSettings reads the key.
+func TestBlockAssemblyReorgAwaitedSubtrees(t *testing.T) {
+	require.Zero(t, NewSettings().BlockAssembly.ReorgAwaitedSubtrees, "the full wait by default")
+
+	t.Setenv("blockassembly_reorgAwaitedSubtrees", "4")
+	require.Equal(t, 4, NewSettings().BlockAssembly.ReorgAwaitedSubtrees, "loader must read blockassembly_reorgAwaitedSubtrees")
 }

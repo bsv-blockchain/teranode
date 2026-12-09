@@ -115,6 +115,7 @@ func TestS3_SetFromReader(t *testing.T) {
 	tests := []struct {
 		name    string
 		key     []byte
+		before  []byte // set and cached first, then overwritten
 		value   []byte
 		wantErr bool
 	}{
@@ -130,11 +131,22 @@ func TestS3_SetFromReader(t *testing.T) {
 			value:   []byte("test-value-2"),
 			wantErr: false,
 		},
+		{
+			name:   "overwrite of a cached value",
+			key:    []byte("test-key-3"),
+			before: []byte("old-value"),
+			value:  []byte("new-value"),
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var opts []options.FileOption
+
+			if tt.before != nil {
+				opts = append(opts, options.WithAllowOverwrite(true))
+				require.NoError(t, s3Store.Set(ctx, tt.key, fileformat.FileTypeTesting, tt.before, opts...))
+			}
 
 			reader := io.NopCloser(bytes.NewReader(tt.value))
 
