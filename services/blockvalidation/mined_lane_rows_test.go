@@ -37,6 +37,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/expiringmap"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lane/backfill"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/require"
 )
@@ -330,6 +331,55 @@ func storeUnderReservedID(t *testing.T, f quickLaneCommitFixture) {
 }
 
 // blockMined is the stored block's mined_set.
+// importedEvidence is f's block as the historical import builds it (backfill.ImportBlock): each
+// subtree's transactions, in order, given the positions of good's bitmaps for that subtree.
+func importedEvidence(t *testing.T, f quickLaneCommitFixture, good []lane.LaneBitmaps) backfill.ImportedBlock {
+	t.Helper()
+
+	ctx := context.Background()
+
+	_, meta, err := f.client.GetBlockHeader(ctx, f.block.Hash())
+	require.NoError(t, err)
+
+	source := backfill.SourceBlock{BlockID: meta.ID, Height: f.block.Height, Hash: *f.block.Hash(), Coinbase: *f.block.CoinbaseTx.TxIDChainHash()}
+	assign := backfill.MapAssignment{source.Coinbase: lane.CoinbasePosition(meta.ID)}
+
+	for i, hash := range f.block.Subtrees {
+		data, err := f.bv.subtreeStore.Get(ctx, hash[:], fileformat.FileTypeSubtree)
+		require.NoError(t, err)
+
+		st, err := subtreepkg.NewSubtreeFromBytes(data)
+		require.NoError(t, err)
+
+		var positions []uint64
+		for l := 0; l <= lane.MaxLane; l++ {
+			if bm, ok := good[i][uint8(l)]; ok { //nolint:gosec // l is at most 255
+				for _, p := range bm.ToArray() {
+					positions = append(positions, lane.Pack(uint8(l), p)) //nolint:gosec // l is at most 255
+				}
+			}
+		}
+
+		txids := make([]chainhash.Hash, 0, len(st.Nodes))
+		for _, node := range st.Nodes {
+			txids = append(txids, node.Hash)
+			if node.Hash != subtreepkg.CoinbasePlaceholderHashValue {
+				assign[node.Hash] = positions[0]
+				positions = positions[1:]
+			}
+		}
+
+		require.Empty(t, positions, "subtree %d has a position for each of its transactions", i)
+		source.Subtrees = append(source.Subtrees, backfill.SourceSubtree{Hash: *hash, TxIDs: txids})
+	}
+
+	imported, err := backfill.ImportBlock(source, assign)
+	require.NoError(t, err)
+	require.NotEmpty(t, imported.Rows)
+
+	return imported
+}
+
 func blockMined(t *testing.T, f quickLaneCommitFixture) bool {
 	t.Helper()
 
@@ -1183,6 +1233,27 @@ func TestMinedStepStrictRefusals(t *testing.T) {
 		reason string
 		n      float64
 		fault  func(t *testing.T, g gate) func(t *testing.T)
+	}{"evidence only from a historical import", lane.StrictReasonBitmapsAbsent, 2, func(t *testing.T, g gate) func(t *testing.T) {
+		store(t, g)
+		imported := importedEvidence(t, g.f, g.good)
+
+		// What a historical import stores: the rows and the proof file, and no lane bitmaps file.
+		require.NoError(t, g.f.client.InsertLaneMapRows(ctx, g.f.block.Hash(), imported.Rows))
+
+		data, err := lane.EncodeProofFile(imported.Proof)
+		require.NoError(t, err)
+		require.NoError(t, g.f.bv.subtreeStore.Set(ctx, g.f.block.Hash()[:], fileformat.FileTypeLaneProof, data, withOverwrite()...))
+
+		for _, hash := range g.f.block.Subtrees {
+			require.NoError(t, g.f.bv.subtreeStore.Del(ctx, hash[:], fileformat.FileTypeSubtreeLaneBitmaps))
+		}
+
+		return nil
+	}}, struct {
+		name   string
+		reason string
+		n      float64
+		fault  func(t *testing.T, g gate) func(t *testing.T)
 	}{"a member whose position the mined write could not say", lane.StrictReasonMembershipUnread, 1, func(t *testing.T, g gate) func(t *testing.T) {
 		store(t, g)
 		g.stores.unread.Store(true)
@@ -1224,13 +1295,17 @@ func TestMinedStepStrictRefusals(t *testing.T) {
 			g := gate{f: f, good: good, stores: stores}
 			repair := c.fault(t, g)
 
+			rowsBefore := storedRows(t, f)
+			proofBefore, err := f.bv.subtreeStore.Get(ctx, f.block.Hash()[:], fileformat.FileTypeLaneProof)
+			require.NoError(t, err)
+
 			before := lane.StrictRefusals(laneBlockValidationService, lane.StrictMinedStep, c.reason)
 			stores.bitmapsWrites.Store(0)
 
 			// The block validation just cached, its subtrees loaded: the step takes it from the cache.
 			cached := cachedWithSubtrees(t, f)
 
-			err := f.bv.setTxMinedStatus(ctx, f.block.Hash())
+			err = f.bv.setTxMinedStatus(ctx, f.block.Hash())
 			require.Empty(t, slices.DeleteFunc(slices.Clone(cached.SubtreeSlices), func(s *subtreepkg.Subtree) bool { return s == nil }), "the step releases the subtrees it took")
 
 			if c.reason == "" {
@@ -1245,14 +1320,14 @@ func TestMinedStepStrictRefusals(t *testing.T) {
 			require.False(t, hasErrorMarker(err, minedStatusNotWrittenKey), "a refusal must not start the quick-validation heal")
 			require.Equal(t, before+c.n, lane.StrictRefusals(laneBlockValidationService, lane.StrictMinedStep, c.reason))
 			require.False(t, blockMined(t, f), "mined_set stays false")
-			require.Empty(t, storedRows(t, f), "no rows are inserted")
+			require.Equal(t, rowsBefore, storedRows(t, f), "no rows are inserted")
 			require.Zero(t, stores.inserts.Load())
 			require.Zero(t, stores.bitmapsWrites.Load(), "no lane bitmaps file is rewritten")
 			require.Zero(t, stores.positionReads.Load(), "no lane position is read from the UTXO store")
 
 			proof, err := f.bv.subtreeStore.Get(ctx, f.block.Hash()[:], fileformat.FileTypeLaneProof)
 			require.NoError(t, err)
-			require.Equal(t, earlier, proof, "a refused attempt neither writes a proof file nor removes the earlier one")
+			require.Equal(t, proofBefore, proof, "a refused attempt neither writes a proof file nor removes the earlier one")
 
 			_, meta, err := f.client.GetBlockHeader(ctx, f.block.Hash())
 			require.NoError(t, err)
