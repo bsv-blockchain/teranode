@@ -363,8 +363,8 @@ func rewriteIndex(t *testing.T, body []byte, fileType fileformat.FileType, chang
 	return index
 }
 
-// stridedIndex is the index of a tx file body of 200 outputs rewritten to four entries at stride
-// 128, as at 64 for 200 outputs, so only the stride is wrong.
+// stridedIndex is the index of a tx file body of 200 outputs rewritten to stride 128 with a count of
+// 500, so its four entries agree with the footer while the body still holds 200 outputs.
 func stridedIndex(t *testing.T, body []byte) []byte {
 	t.Helper()
 
