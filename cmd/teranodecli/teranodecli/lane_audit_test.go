@@ -16,10 +16,12 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
 	blockchainstore "github.com/bsv-blockchain/teranode/stores/blockchain"
+	tpostgres "github.com/bsv-blockchain/teranode/test/utils/postgres"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lane/audit"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 )
 
@@ -150,17 +152,19 @@ func TestLaneAuditIsDispatched(t *testing.T) {
 func TestLaneAuditRefusesBeforeOpening(t *testing.T) {
 	restore := newLaneAuditBlockchainStore
 	t.Cleanup(func() { newLaneAuditBlockchainStore = restore })
+	opened := false
 	newLaneAuditBlockchainStore = func(ulogger.Logger, *url.URL, *settings.Settings) (blockchainstore.Store, error) {
-		t.Error("the blockchain store was opened before the flags were checked")
+		opened = true
 		return nil, errors.NewProcessingError("not opened")
 	}
 
 	cases := []struct {
-		name    string
-		store   string
-		args    []string
-		flags   []string
-		wantErr string
+		name      string
+		store     string
+		args      []string
+		flags     []string
+		wantErr   string
+		oldSchema bool
 	}{
 		{name: "no store", wantErr: "needs a utxostore setting"},
 		{name: "another store", store: "sqlite:///utxo", wantErr: "not sqlite"},
@@ -172,12 +176,31 @@ func TestLaneAuditRefusesBeforeOpening(t *testing.T) {
 		{name: "an unknown table", store: "utxoset://localhost/x", flags: []string{"--tables", "tx_mined,utxos"}, wantErr: "\"utxos\" is not one of"},
 		{name: "a table listed twice", store: "utxoset://localhost/x", flags: []string{"--tables", "utxo,utxo"}, wantErr: "listed twice"},
 		{name: "an unreachable utxoset database", store: "utxoset://nobody:none@127.0.0.1:1/missing?connect_timeout=1", wantErr: "reach the database"},
+		{name: "old utxoset schema", oldSchema: true, flags: []string{"--tables", "tx_mined"}, wantErr: "has no lane_position column"},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			opened = false
 			tSettings := test.CreateBaseTestSettings(t)
 			tSettings.UtxoStore.UtxoStore = nil
+			if tc.oldSchema {
+				dsn, cleanup, err := tpostgres.SetupTestPostgresContainer()
+				if err != nil {
+					test.SkipIfContainerUnavailable(t, err)
+					require.NoError(t, err)
+				}
+				t.Cleanup(func() { require.NoError(t, cleanup()) })
+				conn, err := pgx.Connect(context.Background(), dsn)
+				require.NoError(t, err)
+				_, err = conn.Exec(context.Background(), "CREATE TABLE tx_mined (txid bytea)")
+				require.NoError(t, err)
+				require.NoError(t, conn.Close(context.Background()))
+				u, err := url.Parse(dsn)
+				require.NoError(t, err)
+				u.Scheme = "utxoset"
+				tSettings.UtxoStore.UtxoStore = u
+			}
 
 			if tc.store != "" {
 				u, err := url.Parse(tc.store)
@@ -190,6 +213,7 @@ func TestLaneAuditRefusesBeforeOpening(t *testing.T) {
 			require.NoError(t, fs.Parse(tc.flags))
 
 			err := laneAuditExecute(ulogger.TestLogger{}, tSettings, f, &bytes.Buffer{})(tc.args)
+			require.False(t, opened, "the blockchain store opened before the flags and schema were checked")
 			require.ErrorContains(t, err, tc.wantErr)
 		})
 	}
