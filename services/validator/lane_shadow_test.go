@@ -174,23 +174,23 @@ func TestParentReadIsShadowedByTheLaneIndex(t *testing.T) {
 	require.Equal(t, agree+1, agree2)
 
 	t.Run("prefetched", func(t *testing.T) {
-		// The record names block 999, which the index never loaded, mined at height 1, where the
-		// index holds a main-chain block with no rows. Judged by its block list the parent is
-		// not_loaded; judged by its height it would be no_rows.
-		prefetched := map[chainhash.Hash]*meta.Data{
-			*mined.TxIDChainHash(): {Tx: mined, BlockIDs: []uint32{999}, BlockHeights: []uint32{1}, LanePosition: lane.Pack(9, 1)},
-		}
+		// The prefetched answer is the store's ParentOutputsForValidation answer, so it is judged by
+		// its height, as the validator's own read is, and counted under subtree_prefetch. The index
+		// holds no block at height 120, so it is not_loaded.
+		prefetched := prefetchedOutputs(tx, map[chainhash.Hash]*meta.Data{
+			*mined.TxIDChainHash(): {Tx: mined, BlockHeights: []uint32{120}, LanePosition: lane.Pack(9, 1)},
+		})
 
 		prefetchAll, prefetchNotLoaded := laneReaderAnswers(t, lanereader.ReaderSubtreePrefetch, lanereader.KindNotLoaded)
 		validatorAll, _ := laneReaderAnswers(t, lanereader.ReaderValidator, lanereader.KindAgree)
 
-		_, _, _, err := laneShadowValidator(t, store).getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), &Options{PrefetchedParents: prefetched})
+		_, _, _, err := laneShadowValidator(t, store).getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), &Options{PrefetchedOutputs: prefetched})
 		require.NoError(t, err)
 
 		prefetchAll2, prefetchNotLoaded2 := laneReaderAnswers(t, lanereader.ReaderSubtreePrefetch, lanereader.KindNotLoaded)
 		validatorAll2, _ := laneReaderAnswers(t, lanereader.ReaderValidator, lanereader.KindAgree)
 		require.Equal(t, prefetchAll+1, prefetchAll2)
-		require.Equal(t, prefetchNotLoaded+1, prefetchNotLoaded2, "judged by the block list, not the height")
+		require.Equal(t, prefetchNotLoaded+1, prefetchNotLoaded2, "judged by the height, as the validator's own read")
 		require.Equal(t, validatorAll+1, validatorAll2)
 	})
 
@@ -267,7 +267,7 @@ func TestCoinbaseParentCountsAsItsOwnKind(t *testing.T) {
 
 		before := counts()
 
-		_, _, _, err := laneShadowValidator(t, store).getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), &Options{PrefetchedParents: tc.prefetched})
+		_, _, _, err := laneShadowValidator(t, store).getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), &Options{PrefetchedOutputs: prefetchedOutputs(tx, tc.prefetched)})
 		require.NoError(t, err)
 
 		require.Equal(t, [4]float64{before[0] + 4, before[1] + 1, before[2] + 1, before[3] + 2}, counts(),
