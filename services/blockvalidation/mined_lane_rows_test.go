@@ -648,7 +648,8 @@ func TestMinedStepRowsRule(t *testing.T) {
 		absentInc float64
 		failures  float64
 		// notHealed is whether the run's error must not lead the worker to the heal.
-		notHealed bool
+		notHealed      bool
+		coinbaseStored bool
 	}{
 		{
 			name:     "a block whose lane bitmaps files hold no position",
@@ -705,6 +706,30 @@ func TestMinedStepRowsRule(t *testing.T) {
 				f.bv.utxoStore = &minedResultUtxoStore{Store: f.bv.utxoStore, extra: parentID, replace: true}
 			},
 			rows: true,
+		},
+		{
+			name: "a failed mined-write batch hiding an unfinished heal marker does not mark stored rows",
+			prepare: func(t *testing.T, f quickLaneCommitFixture) {
+				ctx := context.Background()
+				attempt := quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
+				require.NoError(t, f.bv.storeQuickLaneBitmaps(ctx, f.block, quickLanePositionsFrom(attempt).subtreeBitmaps(len(f.block.Subtrees))))
+				storeUnderReservedID(t, f)
+
+				rows, err := f.bv.laneBlockRows(ctx, f.block, f.block.ID, 0)
+				require.NoError(t, err)
+				require.NoError(t, f.client.InsertLaneMapRows(ctx, f.block.Hash(), rows.Rows))
+
+				markerID, err := f.bv.healMarkerID(ctx, f.block.Hash())
+				require.NoError(t, err)
+				markedIDs, err := f.bv.utxoStore.SetMinedMulti(ctx, []*chainhash.Hash{f.txs[4].TxIDChainHash()}, utxo.MinedBlockInfo{
+					BlockID: markerID, BlockHeight: f.block.Height, OnLongestChain: true,
+				})
+				require.NoError(t, err)
+				require.Contains(t, markedIDs[*f.txs[4].TxIDChainHash()], markerID)
+				f.bv.utxoStore = &minedKillUtxoStore{Store: f.bv.utxoStore, k: &minedKill{at: 1}}
+			},
+			rows:           true,
+			coinbaseStored: true,
 		},
 		{
 			name: "a block whose rows are stored at mined_set generation 0, its check against older blocks failing, is not marked",
@@ -825,8 +850,8 @@ func TestMinedStepRowsRule(t *testing.T) {
 
 			coinbase, others := splitCoinbaseRows(storedRows(t, f))
 			require.Equal(t, c.rows, len(others) > 0)
-			// Every block the mined step marks has its coinbase's row; one it fails has none.
-			require.Equal(t, c.mined, coinbase != nil, "coinbase row %v", coinbase)
+			// Stored rows can already include the coinbase row when the mined step fails.
+			require.Equal(t, c.mined || c.coinbaseStored, coinbase != nil, "coinbase row %v", coinbase)
 
 			if coinbase != nil {
 				require.Equal(t, coinbaseRowOf(t, f), *coinbase)
