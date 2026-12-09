@@ -1933,16 +1933,19 @@ func rewindWithProofDeleteFailing(t *testing.T, migration settings.LaneMigration
 		return
 	}
 
-	_, err = run(proofDelFailsStore{Store: subtreeStore})
-	require.ErrorContains(t, err, "deleting the proof file")
+	// A rerun while the delete still fails is refused the same way.
+	for range 2 {
+		_, err = run(proofDelFailsStore{Store: subtreeStore})
+		require.ErrorContains(t, err, "deleting the proof file")
 
-	_, tipAfter, err := bcStore.GetBestBlockHeader(ctx)
-	require.NoError(t, err)
-	require.Equal(t, tipBefore.Height, tipAfter.Height, "the block whose proof file stayed is not deleted")
+		_, tipAfter, err := bcStore.GetBestBlockHeader(ctx)
+		require.NoError(t, err)
+		require.Equal(t, tipBefore.Height, tipAfter.Height, "the block whose proof file stayed is not deleted")
 
-	exists, err := subtreeStore.Exists(ctx, st.RootHash()[:], fileformat.FileTypeSubtree)
-	require.NoError(t, err)
-	require.True(t, exists, "the block's subtree file stays for the rerun to read")
+		exists, err := subtreeStore.Exists(ctx, st.RootHash()[:], fileformat.FileTypeSubtree)
+		require.NoError(t, err)
+		require.True(t, exists, "the block's subtree file stays for the rerun to read")
+	}
 
 	stats, err := run(subtreeStore)
 	require.NoError(t, err)

@@ -1302,36 +1302,39 @@ func TestMinedStepStrictRefusals(t *testing.T) {
 			before := lane.StrictRefusals(laneBlockValidationService, lane.StrictMinedStep, c.reason)
 			stores.bitmapsWrites.Store(0)
 
-			// The block validation just cached, its subtrees loaded: the step takes it from the cache.
-			cached := cachedWithSubtrees(t, f)
+			// The second attempt keeps the fault in place and is refused the same way.
+			for attempt := 1; attempt <= 2; attempt++ {
+				// The block validation just cached, its subtrees loaded: the step takes it from the cache.
+				cached := cachedWithSubtrees(t, f)
 
-			err = f.bv.setTxMinedStatus(ctx, f.block.Hash())
-			require.Empty(t, slices.DeleteFunc(slices.Clone(cached.SubtreeSlices), func(s *subtreepkg.Subtree) bool { return s == nil }), "the step releases the subtrees it took")
+				err = f.bv.setTxMinedStatus(ctx, f.block.Hash())
+				require.Empty(t, slices.DeleteFunc(slices.Clone(cached.SubtreeSlices), func(s *subtreepkg.Subtree) bool { return s == nil }), "the step releases the subtrees it took")
 
-			if c.reason == "" {
+				if c.reason == "" {
+					require.NoError(t, err)
+					require.True(t, blockMined(t, f))
+					require.Equal(t, int64(1), stores.inserts.Load(), "the rows go in once")
+
+					return
+				}
+
+				require.Error(t, err)
+				require.False(t, hasErrorMarker(err, minedStatusNotWrittenKey), "a refusal must not start the quick-validation heal")
+				require.Equal(t, before+c.n*float64(attempt), lane.StrictRefusals(laneBlockValidationService, lane.StrictMinedStep, c.reason))
+				require.False(t, blockMined(t, f), "mined_set stays false")
+				require.Equal(t, rowsBefore, storedRows(t, f), "no rows are inserted")
+				require.Zero(t, stores.inserts.Load())
+				require.Zero(t, stores.bitmapsWrites.Load(), "no lane bitmaps file is rewritten")
+				require.Zero(t, stores.positionReads.Load(), "no lane position is read from the UTXO store")
+
+				proof, err := f.bv.subtreeStore.Get(ctx, f.block.Hash()[:], fileformat.FileTypeLaneProof)
 				require.NoError(t, err)
-				require.True(t, blockMined(t, f))
-				require.Equal(t, int64(1), stores.inserts.Load(), "the rows go in once")
+				require.Equal(t, proofBefore, proof, "a refused attempt neither writes a proof file nor removes the earlier one")
 
-				return
+				_, meta, err := f.client.GetBlockHeader(ctx, f.block.Hash())
+				require.NoError(t, err)
+				require.False(t, meta.Invalid, "a refusal never marks the block invalid")
 			}
-
-			require.Error(t, err)
-			require.False(t, hasErrorMarker(err, minedStatusNotWrittenKey), "a refusal must not start the quick-validation heal")
-			require.Equal(t, before+c.n, lane.StrictRefusals(laneBlockValidationService, lane.StrictMinedStep, c.reason))
-			require.False(t, blockMined(t, f), "mined_set stays false")
-			require.Equal(t, rowsBefore, storedRows(t, f), "no rows are inserted")
-			require.Zero(t, stores.inserts.Load())
-			require.Zero(t, stores.bitmapsWrites.Load(), "no lane bitmaps file is rewritten")
-			require.Zero(t, stores.positionReads.Load(), "no lane position is read from the UTXO store")
-
-			proof, err := f.bv.subtreeStore.Get(ctx, f.block.Hash()[:], fileformat.FileTypeLaneProof)
-			require.NoError(t, err)
-			require.Equal(t, proofBefore, proof, "a refused attempt neither writes a proof file nor removes the earlier one")
-
-			_, meta, err := f.client.GetBlockHeader(ctx, f.block.Hash())
-			require.NoError(t, err)
-			require.False(t, meta.Invalid, "a refusal never marks the block invalid")
 
 			if repair == nil {
 				return
@@ -1648,8 +1651,12 @@ func laneFileLifetimeCase(t *testing.T, tc laneFileLifetime) {
 	require.Zero(t, store.writtenDAH)
 
 	if tc.checkFails {
-		// Kept for good: a later attempt may not check it again.
+		// Kept for good: a later attempt may not check it again. A rerun with the check still failing
+		// leaves it the same.
 		require.Error(t, err)
+		require.Zero(t, store.dah)
+		require.Error(t, tc.write(f))
+		require.Zero(t, store.writtenDAH)
 		require.Zero(t, store.dah)
 
 		exists, existsErr := store.Exists(ctx, tc.key(f), tc.fileType)

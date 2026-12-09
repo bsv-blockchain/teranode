@@ -99,8 +99,9 @@ func (u *BlockValidation) writeMinedProofFile(ctx context.Context, block *model.
 
 	hash := block.Hash()
 
-	// As a rewritten lane bitmaps file: written with no deletion height, so a failed check or a stop
-	// before it keeps the file for good rather than due before its subtree files.
+	// As a rewritten lane bitmaps file, written with no deletion height, which schedules nothing and
+	// cancels nothing. A failed check, or a stop before it, leaves the file with no deletion height or
+	// with the one an earlier attempt gave it while the subtree files were not yet permanent.
 	if err = u.subtreeStore.Set(ctx, hash[:], fileformat.FileTypeLaneProof, data, bloboptions.WithAllowOverwrite(true)); err != nil {
 		return errors.NewStorageError("[setTxMined][%s] storing the block's proof file", hash.String(), err)
 	}
