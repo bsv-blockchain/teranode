@@ -1356,17 +1356,17 @@ func LaneStrictRefusesAParentWithoutAPosition(t *testing.T, db utxostore.Store, 
 
 		requireRefused(t, child, utxostore.WithLanePosition(lane.Pack(5, 61_021)))
 
+		// The refused child comes after the accepted one, so a refusal is pinned to its own input.
 		for attempt := 0; attempt < 2; attempt++ {
-			results, err := db.SpendAndCreateMulti(ctx, []*bt.Tx{parent, child, parent2, child2}, 901)
-			if err == nil {
-				require.Len(t, results, 4)
-				require.Equal(t, utxostore.MultiTxFailed, results[1].Status, "attempt %d", attempt)
-				require.NotEqual(t, utxostore.MultiTxFailed, results[3].Status, "attempt %d: %v", attempt, results[3].Err)
-				err = results[1].Err
-			}
-
-			requireLaneRefusal(t, err, "attempt %d", attempt)
+			results, err := db.SpendAndCreateMulti(ctx, []*bt.Tx{parent2, child2, parent, child}, 901)
+			require.NoError(t, err, "attempt %d", attempt)
+			require.Len(t, results, 4)
+			require.Equal(t, utxostore.MultiTxExisted, results[1].Status, "attempt %d: %v", attempt, results[1].Err)
+			require.Equal(t, utxostore.MultiTxFailed, results[3].Status, "attempt %d", attempt)
+			requireLaneRefusal(t, results[3].Err, "attempt %d", attempt)
 		}
+
+		requireSpentBy(t, db, parent2, 0, child2, 0)
 
 		requireSpentBy(t, db, parent, 0, child, 0)
 	})
