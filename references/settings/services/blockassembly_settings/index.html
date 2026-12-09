@@ -8001,6 +8001,7 @@ operator that the UTXO state needs manual intervention.</p>
 <li><code>ParentValidationBatchSize</code>: Controls batch processing size (default: 1000)</li>
 <li><code>OnRestartRemoveInvalidParentChainTxs = true</code> (default): Filters out transactions with invalid parent chains</li>
 <li><code>OnRestartRemoveInvalidParentChainTxs = false</code>: Keeps transactions despite invalid parents</li>
+<li>With <code>OnRestartValidateParentChain = true</code>, a transaction that sorts before its unmined parent (CreatedAt order) is dropped on reload, and so are all its descendants. With <code>OnRestartRemoveInvalidParentChainTxs = false</code>, a failing parent listed before the unmined parent skips the direct check, so that transaction is kept</li>
 </ul>
 <h2 id="service-dependencies">Service Dependencies<a class="headerlink" href="#service-dependencies" title="Permanent link">&para;</a></h2>
 <table>
