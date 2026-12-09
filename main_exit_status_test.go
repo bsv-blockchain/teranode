@@ -244,44 +244,63 @@ func awaitReadiness(t *testing.T, child *mainChild, timeout time.Duration) bool 
 	}
 }
 
-// TestMainSplitAlertStartup starts the real alert daemon before blockchain. Alert must answer
-// /health/alert, and nothing else answer 200, while its blockchain client is still connecting,
-// so blockchain can pass its alert gate and alert can then start its service.
+// TestMainSplitAlertStartup starts alert, alone or with P2P, before blockchain. Only
+// /health/alert may answer 200 while an earlier starter waits for blockchain, so blockchain
+// can pass its alert gate and alert can then start its service.
 func TestMainSplitAlertStartup(t *testing.T) {
 	// The ports are picked free, not reserved; an attempt that loses one is retried, as in
 	// TestMainExitsZeroOnRequestedShutdown. Nothing else is retried.
 	const attempts = 3
 
-	for attempt := 1; ; attempt++ {
-		if runSplitAlertStartup(t, attempt < attempts) {
-			return
-		}
+	for _, tc := range []struct {
+		name string
+		args string
+	}{
+		{"alert_only", "-all=0 -alert=1 -blockchain=0"},
+		{"alert_with_p2p", "-all=0 -alert=1 -p2p=1 -blockchain=0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for attempt := 1; ; attempt++ {
+				if runSplitAlertStartup(t, tc.args, attempt < attempts) {
+					return
+				}
 
-		t.Logf("attempt %d lost a port to another process, retrying", attempt)
+				t.Logf("attempt %d lost a port to another process, retrying", attempt)
+			}
+		})
 	}
 }
 
 // runSplitAlertStartup runs one attempt of TestMainSplitAlertStartup. It returns false only
 // when canRetry is set and a child failed because a port was taken.
-func runSplitAlertStartup(t *testing.T, canRetry bool) bool {
+func runSplitAlertStartup(t *testing.T, args string, canRetry bool) bool {
 	t.Helper()
 
 	grpcAddr := freeLocalAddr(t)
 	alertAddr := freeLocalAddr(t)
 	_, p2pPort, err := net.SplitHostPort(freeLocalAddr(t))
 	require.NoError(t, err)
+	_, cohostP2PPort, err := net.SplitHostPort(freeLocalAddr(t))
+	require.NoError(t, err)
 	_, keyBytes, err := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, err)
+	dataDir := t.TempDir()
 
 	alert := startMainChild(t,
-		mainSubprocessArgs+"=-all=0 -alert=1 -blockchain=0",
+		mainSubprocessArgs+"="+args,
 		"health_check_httpListenAddress="+alertAddr,
 		"blockchain_grpcAddress="+grpcAddr,
 		"blockchain_maxRetries=100",
 		"blockchain_retrySleep=10",
+		"blockchain_store=sqlitememory:///split_alert_blockchain",
 		"alert_store=sqlitememory:///split_alert",
 		"utxostore=sqlitememory:///split_alert_utxo",
-		"dataFolder="+t.TempDir(),
+		"dataFolder="+dataDir,
+		"p2p_peer_cache_dir="+dataDir,
+		"p2p_port="+cohostP2PPort,
+		"p2p_grpcListenAddress=127.0.0.1:0",
+		"p2p_httpListenAddress=127.0.0.1:0",
+		"p2p_bootstrap_peers=",
 		"alert_p2p_private_key="+hex.EncodeToString(keyBytes),
 		"ALERT_P2P_PORT="+p2pPort,
 		"alert_p2p_allow_private_ips=true",
