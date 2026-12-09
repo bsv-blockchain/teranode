@@ -117,8 +117,8 @@ func (s *minedResultUtxoStore) SetMinedMulti(ctx context.Context, hashes []*chai
 	return ids, nil
 }
 
-// ancestorCheckChain answers the mined write's check against older blocks with no ancestor and err,
-// and fails every lookup of a block by id with lookupErr when it is set.
+// ancestorCheckChain answers every check against older blocks with ancestor and err, and fails every
+// lookup of a block by id with lookupErr when it is set.
 type ancestorCheckChain struct {
 	blockchain.ClientI
 	err       error
