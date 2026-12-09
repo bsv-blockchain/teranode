@@ -1972,7 +1972,7 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 			// answered after the loop, once the utxo hashes of every such parent in the batch are
 			// read in one go to check those outputs against.
 			// Both reads open the file under one context, cancelled once every caller waiting for this
-			// parent has cancelled. A file already open is read to its end: its reader ignores the context.
+			// parent has cancelled. A read whose file is open finishes what it reads: the reader ignores it.
 			var (
 				indexedOutputs      indexedOutputs
 				handled             bool
