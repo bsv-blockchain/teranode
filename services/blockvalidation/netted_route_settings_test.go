@@ -12,10 +12,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// On every network with checkpoints, a catch-up window that starts at a checkpoint, on a netting
-// store or on Aerospike, ends exactly at the next one, whatever blockvalidation_max_accumulated_headers
-// says. On testnet the largest gap (700,000 to 800,010) is above the 100,000 default, which used to
-// stop the window short of the checkpoint.
+// On every network, a catch-up window from a checkpoint ends at the next one on a netting store and on
+// Aerospike, whatever the header setting says. Testnet's largest gap, 100,010, is above the 100,000
+// default, which used to stop the window short of the checkpoint.
 func TestNettedRoute_WindowEndsAtTheNextCheckpointOnEveryNetwork(t *testing.T) {
 	bv, recorder, cleanup := newNetRangeHarness(t, "netted_route_networks", 65536)
 	defer cleanup()

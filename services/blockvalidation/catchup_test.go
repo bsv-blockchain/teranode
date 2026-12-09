@@ -3683,11 +3683,9 @@ func TestCheckpointValidationWithSuboptimalAncestor(t *testing.T) {
 	// Mock UTXO store current height
 	suite.MockUTXOStore.On("GetBlockHeight").Return(uint32(12)).Maybe()
 
-	// Create the scenario where peer returns headers from the common ancestor onwards
-	// Let's simulate that headers_from_common_ancestor returns blocks 10-19
-	// (so common ancestor is block 10, and we get blocks 10-19)
+	// The peer serves its chain from the first locator hash it holds, our tip at 12, as a peer does.
 	var headerBytes []byte
-	for i := 10; i < 20; i++ {
+	for i := 12; i < 20; i++ {
 		headerBytes = append(headerBytes, blocks[i].Header.Bytes()...)
 	}
 
@@ -3707,9 +3705,19 @@ func TestCheckpointValidationWithSuboptimalAncestor(t *testing.T) {
 	// The test should succeed if common ancestor finding and checkpoint validation work correctly
 	require.NoError(t, err, "Catchup should succeed with proper checkpoint validation")
 	assert.NotNil(t, result)
-	// The tip at 12 is below checkpoint 15, so the window ends at that checkpoint, short of the target.
+	// The tip at 12 is below checkpoint 15, so the window ends at that checkpoint, short of the target,
+	// and catch-up quick validates every new block in it.
 	assert.True(t, result.PartialSuccess, "Should be partially successful")
-	assert.Contains(t, result.StopReason, "Reached the next checkpoint")
+	require.Equal(t, checkpoint15Hash, result.Headers[len(result.Headers)-1].Hash(), "the window ends at checkpoint 15")
+
+	catchupCtx := &CatchupContext{
+		blockUpTo:          targetBlock,
+		checkpoints:        suite.Server.settings.ChainCfgParams.Checkpoints,
+		commonAncestorMeta: &model.BlockHeaderMeta{Height: 12},
+		blockHeaders:       result.Headers[1:],
+	}
+	require.NoError(t, suite.Server.verifyCheckpointsInHeaderChain(catchupCtx))
+	require.True(t, catchupCtx.quickValidates(15), "checkpoint 15 is verified in the window")
 
 	t.Logf("Catchup result: Success=%v, ReachedTarget=%v, HeadersRetrieved=%d",
 		result.Success, result.ReachedTarget, result.HeadersRetrieved)
