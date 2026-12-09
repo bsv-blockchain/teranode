@@ -801,8 +801,9 @@ const (
 // validator does before it creates a block's double spend as conflicting. A record that holds every
 // one of its inputs had its spends land, so a refusal there comes from a parent's flag: it is
 // finished, and the caller marks it as it marks any existing record. A record that does not, refused
-// for good (refusedForGood), had no spend land on the contested input: it is unwound, and reported
-// unwound only once it is gone, which it is not while it backs a finished claimant. Anything else,
+// for good (refusedForGood), had no spend land on the contested input: it is unwound once no parent
+// is unfinished, and reported unwound only once it is gone, which it is not while it backs a finished
+// claimant. Anything else,
 // another kind of create still running among it, is left for a retry. A store that writes no
 // unfinished records leaves it.
 func ResolveRefusedUnfinished(ctx context.Context, s Store, tx *bt.Tx, spends []*Spend) (RefusedUnfinishedOutcome, error) {
@@ -842,6 +843,14 @@ func ResolveRefusedUnfinished(ctx context.Context, s Store, tx *bt.Tx, spends []
 		return RefusedUnfinishedLeft, err
 	}
 
+	// A list in its claim wave can still write the record's claim on an unfinished parent after the
+	// unwind reversed its spends, leaving a claim with no record behind it. So the record is left while
+	// a parent is unfinished: the list unwinds it itself after its claims, and no claim lands on a
+	// finished parent.
+	if pending, err := parentUnfinished(ctx, s, tx); pending || err != nil {
+		return RefusedUnfinishedLeft, err
+	}
+
 	if _, err := w.UnwindUnfinished(ctx, []*bt.Tx{tx}, []chainhash.Hash{txid}); err != nil {
 		return RefusedUnfinishedLeft, err
 	}
@@ -851,6 +860,37 @@ func ResolveRefusedUnfinished(ctx context.Context, s Store, tx *bt.Tx, spends []
 	}
 
 	return RefusedUnfinishedUnwound, nil
+}
+
+// parentUnfinished reports whether a parent of tx has a record that still holds the creating bin.
+func parentUnfinished(ctx context.Context, s Store, tx *bt.Tx) (bool, error) {
+	seen := make(map[chainhash.Hash]bool, len(tx.Inputs))
+
+	for _, in := range tx.Inputs {
+		parent := *in.PreviousTxIDChainHash()
+		if seen[parent] {
+			continue
+		}
+
+		seen[parent] = true
+
+		// A store read may take no context, so the loop checks it.
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+
+		md, err := s.Get(ctx, &parent, fields.Creating)
+
+		switch {
+		case errors.Is(err, errors.ErrTxNotFound):
+		case err != nil:
+			return false, err
+		case md.Creating:
+			return true, nil
+		}
+	}
+
+	return false, nil
 }
 
 // holdsEveryInput reports whether every input of tx is spent by tx itself, as its own spend left it.

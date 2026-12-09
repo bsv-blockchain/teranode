@@ -613,6 +613,8 @@ func TestValidator_ValidateInternal_CreateConflicting_TxAlreadyExists(t *testing
 
 			if unwinds {
 				// The unfinished record is unwound, and the conflicting create then writes the tx.
+				// The parent is finished, so no claim of a running list can land on it.
+				mockStore.On("Get", mock.Anything, tx.Inputs[0].PreviousTxIDChainHash(), []fields.FieldName{fields.Creating}).Return(&meta.Data{}, nil)
 				mockStore.On("UnwindUnfinished", mock.Anything, []*bt.Tx{tx}, []chainhash.Hash{*tx.TxIDChainHash()}).Return([]bool{true}, nil)
 				mockStore.On("Get", mock.Anything, tx.TxIDChainHash(), []fields.FieldName{fields.Creating}).Return(nil, errors.NewTxNotFoundError("unwound"))
 				mockStore.On("SpendAndCreate", mock.Anything, tx, uint32(100), mock.Anything).Return(&meta.Data{}, nil, nil).Once()

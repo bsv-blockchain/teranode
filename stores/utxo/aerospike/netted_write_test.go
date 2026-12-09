@@ -825,6 +825,36 @@ func TestNettedListWrite(t *testing.T) {
 }
 
 func TestNettedListWriteRaces(t *testing.T) {
+	t.Run("the validator leaves a record while its parent is unfinished, so a claim still to land is backed", func(t *testing.T) {
+		client, store := newNettedStore(t)
+		ctx := context.Background()
+
+		const height = 1695
+
+		w := deepWorkload(t, 0x57, 3, 1)
+		w.StoreRoots(t, store, height-1)
+		root, child := w.Txs[0], w.Txs[2]
+
+		// Before the list writes the child's claim on its unfinished parent, a validator finds the
+		// child's record and a finished transaction refusing one of its spends.
+		rec := newNettedRecorder(store)
+		rec.before = map[string]func(){callClaims: func() {
+			outcome, err := utxostore.ResolveRefusedUnfinished(ctx, store, child, refusedByFinished(root, root))
+			require.NoError(t, err)
+			require.Equal(t, utxostore.RefusedUnfinishedLeft, outcome)
+		}}
+
+		results, err := utxostore.DefaultSpendAndCreateMulti(ctx, rec, utxostore.UniformSpendAndCreateMultiWidths(8), w.Txs, height, utxostore.WithIgnoreLocked(true))
+		require.NoError(t, err)
+
+		for i, r := range results {
+			require.Equal(t, utxostore.MultiTxCreated, r.Status, "tx %d: %v", i, r.Err)
+		}
+
+		requireEveryClaimBacked(t, client, store, w)
+		requireSpender(t, store, w.Txs[1], 0, child, 0)
+	})
+
 	t.Run("a root refused by a conflicting parent leaves no record of its descendants", func(t *testing.T) {
 		client, store := newNettedStore(t)
 		ctx := context.Background()
