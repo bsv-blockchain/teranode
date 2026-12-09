@@ -16,6 +16,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/uaerospike"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -617,6 +618,34 @@ func (s *Store) RecordFinished(ctx context.Context, txid chainhash.Hash) (bool, 
 	default:
 		return !md.Creating, nil
 	}
+}
+
+// readUnfinished reads whether txid's master record exists and whether it is one CreateUnfinished
+// left unfinished (unfinishedShape). Another kind of create still running holds the creating bin too,
+// and reads as an existing record.
+func (s *Store) readUnfinished(ctx context.Context, txid *chainhash.Hash) (exists, unfinished bool, err error) {
+	if err := ctx.Err(); err != nil {
+		return false, false, err
+	}
+
+	key, err := aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySource(txid, 0, s.utxoBatchSize))
+	if err != nil {
+		return false, false, err
+	}
+
+	policy := util.GetAerospikeReadPolicy(s.settings)
+	boundTimeouts(ctx, policy)
+
+	rec, aErr := s.client.Get(policy, key, fields.Creating.String(), fields.TotalExtraRecs.String(), fields.External.String())
+	if aErr != nil {
+		if aErr.Matches(types.KEY_NOT_FOUND_ERROR) {
+			return false, false, nil
+		}
+
+		return false, false, aErr
+	}
+
+	return true, unfinishedShape(rec.Bins), nil
 }
 
 // FinishFoundUnfinished implements utxo.UnfinishedListWriter. A spend refuses an unfinished record,

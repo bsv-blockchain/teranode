@@ -427,8 +427,19 @@ func TestUnspendAfterAHistoricalMatchReleasesTheOutput_Aerospike(t *testing.T) {
 func TestHistoricalMatchPassesWhenTheSpenderRecordExists_Aerospike(t *testing.T) {
 	t.Parallel()
 
-	for _, unfinished := range []bool{false, true} {
-		t.Run(fmt.Sprintf("unfinished %v", unfinished), func(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// unfinished: CreateUnfinished wrote the record; running: another kind of create still holds
+		// the creating bin on it.
+		unfinished, running bool
+	}{
+		{name: "finished"},
+		{name: "unfinished", unfinished: true},
+		{name: "another kind of create running", running: true},
+	} {
+		unfinished := tc.unfinished
+
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
 			f := newReplayFixture(t, replayConfig{})
@@ -442,6 +453,10 @@ func TestHistoricalMatchPassesWhenTheSpenderRecordExists_Aerospike(t *testing.T)
 			}
 
 			require.NoError(t, err)
+
+			if tc.running {
+				require.NoError(t, f.client.PutBins(nil, f.childKey, aerospike.NewBin(fields.Creating.String(), true), aerospike.NewBin(fields.External.String(), true)))
+			}
 
 			_, err = f.store.Spend(f.ctx, f.child, replayBlock, utxo.IgnoreFlags{RequireParentOutputs: true})
 			if unfinished {
