@@ -33,10 +33,12 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	spendpkg "github.com/bsv-blockchain/teranode/stores/utxo/spend"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
+	"github.com/bsv-blockchain/teranode/test/utils/transactions"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/expiringmap"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lane/backfill"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/require"
 )
@@ -1049,9 +1051,105 @@ func (u strictGateUtxoStore) BatchDecorate(ctx context.Context, items []*utxo.Un
 	return u.Store.BatchDecorate(ctx, items, fieldNames...)
 }
 
+// scriptedLaneSource hands out its positions in order, as takes that interleave lanes and run
+// backwards would; a take past the last is an error.
+type scriptedLaneSource struct {
+	mu        sync.Mutex
+	positions []uint64
+}
+
+func (s *scriptedLaneSource) Next(context.Context) (uint64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if len(s.positions) == 0 {
+		return 0, errors.NewProcessingError("no scripted lane position left")
+	}
+
+	next := s.positions[0]
+	s.positions = s.positions[1:]
+
+	return next, nil
+}
+
+// rivalOf is a rival miner's block to f's: the same parent, height, subtrees and transactions,
+// and a coinbase of its own.
+func rivalOf(t *testing.T, f quickLaneCommitFixture) *model.Block {
+	t.Helper()
+
+	coinbase := transactions.Create(t,
+		transactions.WithCoinbaseData(f.block.Height, "/quick-lane-rival/"),
+		transactions.WithP2PKHOutputs(1, 50*100_000_000, quickLaneCoinbaseKey(t)),
+	)
+
+	leaves := make([]chainhash.Hash, 0, 1+len(f.txs))
+	leaves = append(leaves, *coinbase.TxIDChainHash())
+
+	for _, tx := range f.txs {
+		leaves = append(leaves, *tx.TxIDChainHash())
+	}
+
+	header := *f.block.Header
+	header.HashMerkleRoot = merkleRootOf(leaves)
+
+	for ok, _, _ := header.HasMetTargetDifficulty(); !ok; ok, _, _ = header.HasMetTargetDifficulty() {
+		header.Nonce++
+	}
+
+	return &model.Block{Header: &header, CoinbaseTx: coinbase, Subtrees: f.block.Subtrees, TransactionCount: f.block.TransactionCount, Height: f.block.Height}
+}
+
+// importedRows is what the historical import builds for f's stored block from an assignment of its
+// records' positions and its coinbase's: rows, and no lane bitmaps file.
+func importedRows(t *testing.T, f quickLaneCommitFixture) []lane.MapRow {
+	t.Helper()
+
+	_, meta, err := f.client.GetBlockHeader(context.Background(), f.block.Hash())
+	require.NoError(t, err)
+
+	positions := distinctPositions(t, f)
+	assign := backfill.MapAssignment{}
+	require.NoError(t, assign.Add(*f.block.CoinbaseTx.TxIDChainHash(), lane.CoinbasePosition(meta.ID)))
+
+	for i, tx := range f.txs {
+		require.NoError(t, assign.Add(*tx.TxIDChainHash(), positions[i]))
+	}
+
+	source := backfill.SourceBlock{BlockID: meta.ID, Height: f.block.Height, Hash: *f.block.Hash(), Coinbase: *f.block.CoinbaseTx.TxIDChainHash()}
+
+	for i, txs := range f.layout {
+		st := backfill.SourceSubtree{Hash: *f.block.Subtrees[i]}
+		if i == 0 {
+			st.TxIDs = append(st.TxIDs, subtreepkg.CoinbasePlaceholderHashValue)
+		}
+
+		for _, tx := range txs {
+			st.TxIDs = append(st.TxIDs, *tx.TxIDChainHash())
+		}
+
+		source.Subtrees = append(source.Subtrees, st)
+	}
+
+	imported, err := backfill.ImportBlock(source, assign)
+	require.NoError(t, err)
+	require.Equal(t, len(f.txs)+1, imported.Members)
+
+	return imported.Rows
+}
+
+// exceptionReasons is res's exceptions as reason and count, whatever the route.
+func exceptionReasons(res membershipResult) map[string]uint64 {
+	out := map[string]uint64{}
+	for _, e := range res.exceptions {
+		out[e.reason] += e.n
+	}
+
+	return out
+}
+
 // At strict lane input the mined step refuses a block whose lane rows cannot be proven complete:
 // no rows, mined_set false, the block still valid, and no bitmaps rewrite or position read. Once
-// the fault is cleared, the next run inserts the rows once.
+// the fault is cleared, the next run inserts the rows once. A block it can prove gets its rows.
 func TestMinedStepStrictRefusals(t *testing.T) {
 	ctx := context.Background()
 
@@ -1059,16 +1157,17 @@ func TestMinedStepStrictRefusals(t *testing.T) {
 		f      quickLaneCommitFixture
 		good   []lane.LaneBitmaps
 		stores *strictGateStores
+		rival  *model.Block
 	}
 
 	// store stores f's block under its reserved id, not yet mined.
-	store := func(t *testing.T, g gate) {
+	store := func(t *testing.T, g *gate) {
 		full := &model.Block{Header: g.f.block.Header, CoinbaseTx: g.f.block.CoinbaseTx, Subtrees: g.f.block.Subtrees, TransactionCount: g.f.block.TransactionCount, Height: g.f.block.Height}
 		require.NoError(t, g.f.client.AddBlock(ctx, full, "legacy", blockchainoptions.WithSubtreesSet(true), blockchainoptions.WithID(uint64(g.f.block.ID))))
 	}
 
 	// writeBitmaps writes subtree 1's lane bitmaps file as edit leaves the good one.
-	writeBitmaps := func(t *testing.T, g gate, edit func(bm *roaring64.Bitmap)) {
+	writeBitmaps := func(t *testing.T, g *gate, edit func(bm *roaring64.Bitmap)) {
 		bitmaps := slices.Clone(g.good)
 		bitmaps[1] = lane.LaneBitmaps{}
 
@@ -1080,31 +1179,46 @@ func TestMinedStepStrictRefusals(t *testing.T) {
 		require.NoError(t, g.f.bv.storeQuickLaneBitmaps(ctx, g.f.block, bitmaps))
 	}
 
-	restore := func(t *testing.T, g gate) {
+	restore := func(t *testing.T, g *gate) {
 		require.NoError(t, g.f.bv.storeQuickLaneBitmaps(ctx, g.f.block, g.good))
 	}
 
-	cases := []struct {
+	storedID := func(t *testing.T, f quickLaneCommitFixture, hash *chainhash.Hash) uint32 {
+		_, meta, err := f.client.GetBlockHeader(ctx, hash)
+		require.NoError(t, err)
+
+		return meta.ID
+	}
+
+	type strictCase struct {
 		name string
 		// reason is the strict refusal the fault gives, empty when the block is accepted.
 		reason string
 		n      float64
+		// source, when set, is the positions quick validation takes for the block's records.
+		source []uint64
 		// fault stores the block and breaks it; it returns the repair, nil when nothing repairs it.
-		fault func(t *testing.T, g gate) func(t *testing.T)
-	}{
-		{"bitmaps file absent", lane.StrictReasonBitmapsAbsent, 1, func(t *testing.T, g gate) func(t *testing.T) {
+		fault func(t *testing.T, g *gate) func(t *testing.T)
+		// exception is the membership exception an accepted block's coinbase row is counted under.
+		exception string
+		// check, when set, checks more of an accepted block.
+		check func(t *testing.T, g *gate)
+	}
+
+	cases := []strictCase{
+		{name: "bitmaps file absent", reason: lane.StrictReasonBitmapsAbsent, n: 1, fault: func(t *testing.T, g *gate) func(t *testing.T) {
 			store(t, g)
 			require.NoError(t, g.f.bv.subtreeStore.Del(ctx, g.f.block.Subtrees[1][:], fileformat.FileTypeSubtreeLaneBitmaps))
 
 			return func(t *testing.T) { restore(t, g) }
 		}},
-		{"bitmaps file unreadable", lane.StrictReasonBitmapsUnreadable, 1, func(t *testing.T, g gate) func(t *testing.T) {
+		{name: "bitmaps file unreadable", reason: lane.StrictReasonBitmapsUnreadable, n: 1, fault: func(t *testing.T, g *gate) func(t *testing.T) {
 			store(t, g)
 			require.NoError(t, g.f.bv.subtreeStore.Set(ctx, g.f.block.Subtrees[1][:], fileformat.FileTypeSubtreeLaneBitmaps, []byte("not bitmaps"), withOverwrite()...))
 
 			return func(t *testing.T) { restore(t, g) }
 		}},
-		{"bitmaps file of another subtree", lane.StrictReasonBitmapsForeign, 1, func(t *testing.T, g gate) func(t *testing.T) {
+		{name: "bitmaps file of another subtree", reason: lane.StrictReasonBitmapsForeign, n: 1, fault: func(t *testing.T, g *gate) func(t *testing.T) {
 			store(t, g)
 
 			other, err := g.f.bv.subtreeStore.Get(ctx, g.f.block.Subtrees[0][:], fileformat.FileTypeSubtreeLaneBitmaps)
@@ -1113,7 +1227,7 @@ func TestMinedStepStrictRefusals(t *testing.T) {
 
 			return func(t *testing.T) { restore(t, g) }
 		}},
-		{"bitmaps files not read in time", lane.StrictReasonBitmapsTimedOut, 2, func(t *testing.T, g gate) func(t *testing.T) {
+		{name: "bitmaps files not read in time", reason: lane.StrictReasonBitmapsTimedOut, n: 2, fault: func(t *testing.T, g *gate) func(t *testing.T) {
 			store(t, g)
 
 			was := laneBitmapReadTimeout
@@ -1125,7 +1239,7 @@ func TestMinedStepStrictRefusals(t *testing.T) {
 				laneBitmapReadTimeout = was
 			}
 		}},
-		{"one member fewer than the block's transactions", lane.StrictReasonCountMismatch, 1, func(t *testing.T, g gate) func(t *testing.T) {
+		{name: "one member fewer than the block's transactions", reason: lane.StrictReasonCountMismatch, n: 1, fault: func(t *testing.T, g *gate) func(t *testing.T) {
 			store(t, g)
 
 			removed := false
@@ -1138,13 +1252,13 @@ func TestMinedStepStrictRefusals(t *testing.T) {
 
 			return func(t *testing.T) { restore(t, g) }
 		}},
-		{"one member more than the block's transactions", lane.StrictReasonCountMismatch, 1, func(t *testing.T, g gate) func(t *testing.T) {
+		{name: "one member more than the block's transactions", reason: lane.StrictReasonCountMismatch, n: 1, fault: func(t *testing.T, g *gate) func(t *testing.T) {
 			store(t, g)
 			writeBitmaps(t, g, func(bm *roaring64.Bitmap) { bm.Add(bm.Maximum() + 1000) })
 
 			return func(t *testing.T) { restore(t, g) }
 		}},
-		{"rows the mined write disagrees with", lane.StrictReasonMembershipMismatch, 1, func(t *testing.T, g gate) func(t *testing.T) {
+		{name: "rows the mined write disagrees with", reason: lane.StrictReasonMembershipMismatch, n: 1, fault: func(t *testing.T, g *gate) func(t *testing.T) {
 			store(t, g)
 
 			moved := false
@@ -1158,84 +1272,220 @@ func TestMinedStepStrictRefusals(t *testing.T) {
 
 			return func(t *testing.T) { restore(t, g) }
 		}},
+		{name: "a member whose position the mined write could not say", reason: lane.StrictReasonMembershipUnread, n: 1, fault: func(t *testing.T, g *gate) func(t *testing.T) {
+			store(t, g)
+			g.stores.unread.Store(true)
+
+			return func(t *testing.T) { g.stores.unread.Store(false) }
+		}},
+		// Import-only evidence: the historical import's rows are stored, but no subtree has a lane
+		// bitmaps file, so the gate refuses the block and keeps the rows as they were.
+		{name: "only an import's rows, no lane bitmaps files", reason: lane.StrictReasonBitmapsAbsent, n: 2, fault: func(t *testing.T, g *gate) func(t *testing.T) {
+			store(t, g)
+
+			for _, h := range g.f.block.Subtrees {
+				require.NoError(t, g.f.bv.subtreeStore.Del(ctx, h[:], fileformat.FileTypeSubtreeLaneBitmaps))
+			}
+
+			require.NoError(t, g.f.client.InsertLaneMapRows(ctx, g.f.block.Hash(), importedRows(t, g.f)))
+
+			return func(t *testing.T) { restore(t, g) }
+		}},
+		// The first block after the conversion: its rows list its coinbase at its block ID in lane 254.
+		{name: "the first block at strict", fault: func(t *testing.T, g *gate) func(t *testing.T) {
+			store(t, g)
+
+			return nil
+		}, check: func(t *testing.T, g *gate) {
+			coinbase, _ := splitCoinbaseRows(storedRows(t, g.f))
+			require.Equal(t, lane.MapRow{Lane: lane.CoinbaseLane, First: uint64(g.f.block.ID), Last: uint64(g.f.block.ID), Tag: lane.RowTagRange}, *coinbase)
+		}},
+		// A retry after a run that inserted the rows and died before mined_set.
+		{name: "a retry after the rows were stored", fault: func(t *testing.T, g *gate) func(t *testing.T) {
+			store(t, g)
+			require.NoError(t, g.f.client.InsertLaneMapRows(ctx, g.f.block.Hash(), storedRowsWant(t, g.f, distinctPositions(t, g.f))))
+
+			return nil
+		}},
+		// A block stored under a fresh ID once quick validation's reservation was dropped: its coinbase
+		// row takes the ID it was stored under.
+		{name: "stored under a fresh ID after its reservation was dropped", fault: func(t *testing.T, g *gate) func(t *testing.T) {
+			storeByFullValidation(t, g.f)
+
+			return nil
+		}, check: func(t *testing.T, g *gate) {
+			id := storedID(t, g.f, g.f.block.Hash())
+			require.NotEqual(t, g.f.block.ID, id, "stored under another ID than the one reserved")
+
+			coinbase, _ := splitCoinbaseRows(storedRows(t, g.f))
+			require.Equal(t, uint64(id), coinbase.First)
+		}},
+		// Two rival blocks listing the same subtrees each take their rows from the one bitmaps file,
+		// with a coinbase row at their own block ID.
+		{name: "a rival block listing the same subtrees", fault: func(t *testing.T, g *gate) func(t *testing.T) {
+			store(t, g)
+
+			g.rival = rivalOf(t, g.f)
+			require.NoError(t, g.f.client.AddBlock(ctx, g.rival, "legacy", blockchainoptions.WithSubtreesSet(true)))
+
+			return nil
+		}, check: func(t *testing.T, g *gate) {
+			require.NoError(t, g.f.bv.setTxMinedStatus(ctx, g.rival.Hash()))
+			require.Equal(t, int64(2), g.stores.inserts.Load(), "each block's rows go in once")
+
+			_, rivalMeta, err := g.f.client.GetBlockHeader(ctx, g.rival.Hash())
+			require.NoError(t, err)
+			require.True(t, rivalMeta.MinedSet)
+			require.NotEqual(t, g.f.block.ID, rivalMeta.ID)
+
+			rivalRows, err := g.f.client.LaneMapRows(ctx, rivalMeta.ID)
+			require.NoError(t, err)
+
+			ours, ourOthers := splitCoinbaseRows(storedRows(t, g.f))
+			theirs, theirOthers := splitCoinbaseRows(rivalRows)
+			require.Equal(t, ourOthers, theirOthers, "both blocks' rows come from the one bitmaps file")
+			require.Equal(t, uint64(g.f.block.ID), ours.First)
+			require.Equal(t, uint64(rivalMeta.ID), theirs.First)
+		}},
+		// One of the two historical blocks whose coinbase repeats an earlier block's: the coinbase
+		// record exists at the earlier block's position, and the block's own coinbase row is excused.
+		{name: "a duplicate coinbase's block", exception: lane.MembershipDuplicateCoinbase, fault: func(t *testing.T, g *gate) func(t *testing.T) {
+			store(t, g)
+
+			hash := *g.f.block.Hash()
+			duplicateCoinbaseBlocks[hash] = struct{}{}
+
+			t.Cleanup(func() { delete(duplicateCoinbaseBlocks, hash) })
+
+			_, _, err := g.f.store.SpendAndCreate(ctx, g.f.block.CoinbaseTx, g.f.block.Height, utxo.WithCreateOnly(), utxo.WithCaller(utxo.CallerBlockAssembly),
+				utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: g.f.block.ID + 1000, BlockHeight: g.f.block.Height}),
+				utxo.WithLanePosition(lane.CoinbasePosition(g.f.block.ID+1000)))
+			require.NoError(t, err)
+
+			return nil
+		}, check: func(t *testing.T, g *gate) {
+			require.Equal(t, []uint64{lane.CoinbasePosition(g.f.block.ID + 1000)}, storedLanePositions(t, g.f.store, []*bt.Tx{g.f.block.CoinbaseTx}),
+				"the earlier block's coinbase record keeps its position")
+		}},
+		// A peer's subtrees whose positions interleave three lanes and run backwards: the rows hold
+		// exactly the members, with the holes between them.
+		{name: "positions that interleave lanes and run backwards", source: []uint64{lane.Pack(9, 40), lane.Pack(3, 20), lane.Pack(7, 12), lane.Pack(9, 38), lane.Pack(3, 17)},
+			fault: func(t *testing.T, g *gate) func(t *testing.T) {
+				store(t, g)
+
+				return nil
+			}, check: func(t *testing.T, g *gate) {
+				_, others := splitCoinbaseRows(storedRows(t, g.f))
+
+				taken, holes := map[uint8][]uint64{}, map[uint8]uint64{}
+
+				for _, r := range others {
+					bm, err := r.Check()
+					require.NoError(t, err)
+
+					if bm == nil { // a range row takes First to Last whole
+						bm = roaring64.New()
+						bm.AddRange(r.First, r.Last+1)
+					}
+
+					taken[r.Lane] = append(taken[r.Lane], bm.ToArray()...)
+					holes[r.Lane] += r.Last - r.First + 1 - bm.GetCardinality()
+				}
+
+				require.Equal(t, map[uint8][]uint64{3: {17, 20}, 7: {12}, 9: {38, 40}}, taken)
+				require.Equal(t, map[uint8]uint64{3: 2, 7: 0, 9: 1}, holes)
+			}},
 	}
 
-	cases = append(cases, struct {
-		name   string
-		reason string
-		n      float64
-		fault  func(t *testing.T, g gate) func(t *testing.T)
-	}{"a member whose position the mined write could not say", lane.StrictReasonMembershipUnread, 1, func(t *testing.T, g gate) func(t *testing.T) {
-		store(t, g)
-		g.stores.unread.Store(true)
+	for _, kind := range quickLaneStores()[:2] {
+		for _, c := range cases {
+			t.Run(kind.name+"/"+c.name, func(t *testing.T) {
+				f := newQuickLaneCommitFixtureOn(t, kind, "STRICT_GATE_"+kind.name+"_"+c.name)
+				withSubtreeFiles(t, f)
 
-		return func(t *testing.T) { g.stores.unread.Store(false) }
-	}})
+				if c.source != nil {
+					taker, ok := utxo.As[utxo.LanePositionTaker](f.store)
+					require.True(t, ok)
+					taker.SetLanePositionSource(&scriptedLaneSource{positions: slices.Clone(c.source)})
+				}
 
-	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			f := newQuickLaneCommitFixture(t, "STRICT_GATE_"+c.name)
-			withSubtreeFiles(t, f)
+				attempt := quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
+				good := quickLanePositionsFrom(attempt).subtreeBitmaps(len(f.block.Subtrees))
+				require.NoError(t, f.bv.storeQuickLaneBitmaps(ctx, f.block, good))
 
-			attempt := quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
-			good := quickLanePositionsFrom(attempt).subtreeBitmaps(len(f.block.Subtrees))
-			require.NoError(t, f.bv.storeQuickLaneBitmaps(ctx, f.block, good))
+				f.bv.settings.UtxoStore.SetLaneConversionFinished(true)
+				require.True(t, f.bv.settings.UtxoStore.LaneStrict())
 
-			f.bv.settings.UtxoStore.SetLaneConversionFinished(true)
-			require.True(t, f.bv.settings.UtxoStore.LaneStrict())
+				stores := &strictGateStores{}
+				f.bv.subtreeStore = strictGateBlobStore{Store: f.bv.subtreeStore, s: stores}
+				f.bv.utxoStore = strictGateUtxoStore{Store: f.bv.utxoStore, s: stores}
+				f.bv.blockchainClient = strictGateChain{ClientI: f.bv.blockchainClient, s: stores}
 
-			stores := &strictGateStores{}
-			f.bv.subtreeStore = strictGateBlobStore{Store: f.bv.subtreeStore, s: stores}
-			f.bv.utxoStore = strictGateUtxoStore{Store: f.bv.utxoStore, s: stores}
-			f.bv.blockchainClient = strictGateChain{ClientI: f.bv.blockchainClient, s: stores}
+				var membership []membershipResult
 
-			g := gate{f: f, good: good, stores: stores}
-			repair := c.fault(t, g)
+				f.bv.laneMembershipChecked = func(_ *model.Block, res membershipResult) { membership = append(membership, res) }
 
-			before := lane.StrictRefusals(laneBlockValidationService, lane.StrictMinedStep, c.reason)
-			stores.bitmapsWrites.Store(0)
+				g := &gate{f: f, good: good, stores: stores}
+				repair := c.fault(t, g)
+				rowsBefore := storedRows(t, f)
 
-			// The block validation just cached, its subtrees loaded: the step takes it from the cache.
-			cached := cachedWithSubtrees(t, f)
+				before := lane.StrictRefusals(laneBlockValidationService, lane.StrictMinedStep, c.reason)
+				stores.bitmapsWrites.Store(0)
 
-			err := f.bv.setTxMinedStatus(ctx, f.block.Hash())
-			require.Empty(t, slices.DeleteFunc(slices.Clone(cached.SubtreeSlices), func(s *subtreepkg.Subtree) bool { return s == nil }), "the step releases the subtrees it took")
+				// The block validation just cached, its subtrees loaded: the step takes it from the cache.
+				cached := cachedWithSubtrees(t, f)
 
-			if c.reason == "" {
+				err := f.bv.setTxMinedStatus(ctx, f.block.Hash())
+				require.Empty(t, slices.DeleteFunc(slices.Clone(cached.SubtreeSlices), func(s *subtreepkg.Subtree) bool { return s == nil }), "the step releases the subtrees it took")
+
+				if c.reason == "" {
+					require.NoError(t, err)
+					require.True(t, blockMined(t, f))
+					require.Equal(t, int64(1), stores.inserts.Load(), "the rows go in once")
+					require.Equal(t, storedRowsWant(t, f, distinctPositions(t, f)), storedRows(t, f))
+					require.Zero(t, stores.bitmapsWrites.Load(), "no lane bitmaps file is rewritten")
+
+					exception := c.exception
+					if exception == "" {
+						exception = lane.MembershipCoinbase
+					}
+
+					require.Len(t, membership, 1)
+					require.Equal(t, lane.MembershipMatch, membership[0].outcome())
+					require.Equal(t, map[string]uint64{exception: 1}, exceptionReasons(membership[0]), "only the coinbase's row is excused")
+
+					if c.check != nil {
+						c.check(t, g)
+					}
+
+					return
+				}
+
+				require.Error(t, err)
+				require.False(t, hasErrorMarker(err, minedStatusNotWrittenKey), "a refusal must not start the quick-validation heal")
+				require.Equal(t, before+c.n, lane.StrictRefusals(laneBlockValidationService, lane.StrictMinedStep, c.reason))
+				require.False(t, blockMined(t, f), "mined_set stays false")
+				require.Equal(t, rowsBefore, storedRows(t, f), "no rows are inserted")
+				require.Zero(t, stores.inserts.Load())
+				require.Zero(t, stores.bitmapsWrites.Load(), "no lane bitmaps file is rewritten")
+				require.Zero(t, stores.positionReads.Load(), "no lane position is read from the UTXO store")
+
+				_, meta, err := f.client.GetBlockHeader(ctx, f.block.Hash())
 				require.NoError(t, err)
+				require.False(t, meta.Invalid, "a refusal never marks the block invalid")
+
+				if repair == nil {
+					return
+				}
+
+				repair(t)
+
+				require.NoError(t, f.bv.setTxMinedStatus(ctx, f.block.Hash()))
 				require.True(t, blockMined(t, f))
 				require.Equal(t, int64(1), stores.inserts.Load(), "the rows go in once")
-
-				return
-			}
-
-			require.Error(t, err)
-			require.False(t, hasErrorMarker(err, minedStatusNotWrittenKey), "a refusal must not start the quick-validation heal")
-			require.Equal(t, before+c.n, lane.StrictRefusals(laneBlockValidationService, lane.StrictMinedStep, c.reason))
-			require.False(t, blockMined(t, f), "mined_set stays false")
-			require.Empty(t, storedRows(t, f), "no rows are inserted")
-			require.Zero(t, stores.inserts.Load())
-			require.Zero(t, stores.bitmapsWrites.Load(), "no lane bitmaps file is rewritten")
-			require.Zero(t, stores.positionReads.Load(), "no lane position is read from the UTXO store")
-
-			_, meta, err := f.client.GetBlockHeader(ctx, f.block.Hash())
-			require.NoError(t, err)
-			require.False(t, meta.Invalid, "a refusal never marks the block invalid")
-
-			if repair == nil {
-				return
-			}
-
-			repair(t)
-
-			require.NoError(t, f.bv.setTxMinedStatus(ctx, f.block.Hash()))
-			require.True(t, blockMined(t, f))
-			require.Equal(t, int64(1), stores.inserts.Load(), "the rows go in once")
-
-			coinbase, others := splitCoinbaseRows(storedRows(t, f))
-			require.NotNil(t, coinbase)
-			require.NotEmpty(t, others)
-		})
+				require.Equal(t, storedRowsWant(t, f, distinctPositions(t, f)), storedRows(t, f))
+			})
+		}
 	}
 }
 
