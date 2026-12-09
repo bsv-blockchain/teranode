@@ -1194,6 +1194,22 @@ func TestMinedStepRowsRule(t *testing.T) {
 			errNot:         "the rows read failed",
 		},
 		{
+			name: "a block stored with other rows than its lane bitmaps files hold, at mined_set generation 0, its generation moving before mined_set, is requeued",
+			prepare: func(t *testing.T, f quickLaneCommitFixture) {
+				attempt := quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
+				require.NoError(t, f.bv.storeQuickLaneBitmaps(context.Background(), f.block, quickLanePositionsFrom(attempt).subtreeBitmaps(len(f.block.Subtrees))))
+				storeUnderReservedID(t, f)
+
+				stored := append(rowsOf(t, []uint64{lane.Pack(9, 1)}), coinbaseRowOf(t, f))
+				require.NoError(t, f.client.InsertLaneMapRows(context.Background(), f.block.Hash(), stored))
+				f.bv.blockchainClient = &ancestorCheckChain{ClientI: f.bv.blockchainClient, minedSetErr: errors.NewStateError("the generation moved")}
+			},
+			rows:           true,
+			coinbaseStored: true,
+			failures:       1,
+			requeue:        true,
+		},
+		{
 			name:    "a block whose lane bitmaps files hold one position fewer than its transactions",
 			mined:   true,
 			rows:    true,
