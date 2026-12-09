@@ -71,7 +71,7 @@ const (
 	CoverNoOwn             Count = "rows check: no own position, or a faulty one, to check"
 	CoverCoinQueued        Count = "rows check: utxoset coin (unspent output or journal row) queued against its creator's main-chain block"
 	CoverCoinNotCB         Count = "rows check: utxoset coin in coinbase lane 254 whose creator is not a coinbase (FAULT)"
-	CoverCoinCoinbaseWrong Count = "rows check: utxoset coinbase coin whose lane 254 position names a block off the main chain or above its own (FAULT)"
+	CoverCoinCoinbaseWrong Count = "rows check: utxoset coinbase coin whose lane 254 position names no block ID, a block off the main chain, or a block above its own (FAULT)"
 	CoverCoinSkipped       Count = "rows check: utxoset coin not checked: names no block yet (its creator is unmined or not stamped), block ID 0, a coinbase outside lane 254, or not a walked main-chain block"
 	CoverCovered           Count = "rows check: a queued block and position its block's rows list"
 	CoverNoRows            Count = "rows check: a queued block and position whose block has no rows"
