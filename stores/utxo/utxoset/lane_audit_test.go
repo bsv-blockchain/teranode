@@ -1,9 +1,11 @@
 package utxoset
 
 import (
+	"context"
 	"net/url"
 	"testing"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lane/audit"
@@ -21,7 +23,7 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 	// A store writes the columns it found when it opened, so open it again to write the new ones.
 	s = reopenWithFlag(t, s, true)
 
-	mainTx, unminedTx, offTx, identTx := mkTx(t, 2, 5_000), mkTx(t, 1, 6_000), mkTx(t, 3, 7_000), mkTx(t, 4, 8_000)
+	mainTx, unminedTx, offTx, identTx, cbTx := mkTx(t, 2, 5_000), mkTx(t, 1, 6_000), mkTx(t, 3, 7_000), mkTx(t, 4, 8_000), mkTx(t, 5, 9_000)
 
 	_, err := s.Create(ctx, mainTx, 100, utxo.WithLanePosition(lane.Pack(3, 5)),
 		utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 11, BlockHeight: 100, OnLongestChain: true}))
@@ -32,6 +34,21 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 	_, err = s.Create(ctx, identTx, 100, utxo.WithLanePosition(lane.Pack(3, 11)))
 	require.NoError(t, err)
 	_, err = s.SetMinedMulti(ctx, hashes(identTx), utxo.MinedBlockInfo{BlockID: 11, BlockHeight: 100, OnLongestChain: true})
+	require.NoError(t, err)
+	// The same, as a coinbase in lane 254 at block 11's position; no create makes one, so edit it.
+	_, err = s.Create(ctx, cbTx, 100)
+	require.NoError(t, err)
+	_, err = s.SetMinedMulti(ctx, hashes(cbTx), utxo.MinedBlockInfo{BlockID: 11, BlockHeight: 100, OnLongestChain: true})
+	require.NoError(t, err)
+
+	for _, table := range []string{"tx_ident", "tx_mined"} {
+		_, err = s.pool.Exec(ctx, `UPDATE `+table+` SET flags = flags | $1, lane_position = $2 WHERE txid = $3`,
+			FlagCoinbase, lane.ToSigned(lane.CoinbasePosition(11)), cbTx.TxIDChainHash()[:])
+		require.NoError(t, err)
+	}
+
+	// The identity row's position differs from its tx_mined copy's, and only the copy's is in the map.
+	_, err = s.pool.Exec(ctx, `UPDATE tx_ident SET lane_position = $1 WHERE txid = $2`, lane.ToSigned(lane.Pack(3, 12)), identTx.TxIDChainHash()[:])
 	require.NoError(t, err)
 	_, err = s.Create(ctx, offTx, 100, utxo.WithLanePosition(lane.Pack(3, 9)),
 		utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 99, BlockHeight: 100}))
@@ -65,20 +82,31 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 	require.Equal(t, LaneAuditTables, progressed)
 
 	require.Equal(t, map[audit.Count]int64{
-		audit.OwnLane:             4, // main, off-chain, and both rows of the mined-later record
-		audit.OwnNone:             1, // the unmined record
-		audit.CoverQueued:         3, // main, and both rows of the mined-later record
-		audit.CoverOffMain:        1,
-		audit.CoverNoOwn:          1,
-		audit.ParentsPresent:      1,
-		audit.ParentsMalformed:    1,
-		audit.ParentsMissing:      3, // unmined, and both rows of the mined-later record
-		audit.CoinWithPosition:    int64(len(mainTx.Outputs) + len(identTx.Outputs)),
-		audit.CoinWithoutPosition: int64(len(unminedTx.Outputs)),
-		audit.CoinInvalid:         int64(len(offTx.Outputs)),
+		audit.OwnLane:              4, // main, off-chain, and both rows of the mined-later record
+		audit.OwnCoinbaseLane:      2, // both rows of the mined-later coinbase
+		audit.OwnNone:              1, // the unmined record
+		audit.CoverQueued:          5, // main, and both rows of each mined-later record
+		audit.CoverOffMain:         1,
+		audit.CoverNoOwn:           1,
+		audit.ParentsPresent:       1,
+		audit.ParentsMalformed:     1,
+		audit.ParentsMissing:       3, // unmined, and both rows of the mined-later record
+		audit.ParentsNotApplicable: 2,
+		audit.CoinWithPosition:     int64(len(mainTx.Outputs) + len(identTx.Outputs)),
+		audit.CoinWithoutPosition:  int64(len(unminedTx.Outputs) + len(cbTx.Outputs)),
+		audit.CoinInvalid:          int64(len(offTx.Outputs)),
 	}, tally.Counts)
-	require.Equal(t, map[string]int64{"utxoset tx_mined": 3, "utxoset tx_ident": 2}, tally.Kinds)
-	require.Equal(t, int64(1+len(offTx.Outputs)), tally.Faults())
+	require.Equal(t, map[string]int64{"utxoset tx_mined": 4, "utxoset tx_ident": 3}, tally.Kinds)
+
+	// Block 11's rows list the main record, the mined-later record's tx_mined copy and the coinbase,
+	// but not the identity row's own position.
+	_, coinbasePosition := lane.Unpack(lane.CoinbasePosition(11))
+	_, err = audit.Compare(ctx, laneAuditRows{11: {3: {5, 11}, lane.CoinbaseLane: {coinbasePosition}}}, tally, 0)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), tally.Counts[audit.BlocksWithRows])
+	require.Equal(t, int64(3), tally.Counts[audit.CoverCovered], "the coinbase's two rows share one block and position")
+	require.Equal(t, int64(1), tally.Counts[audit.CoverMissed], "the identity row's own position is checked")
+	require.Equal(t, int64(2+len(offTx.Outputs)), tally.Faults())
 }
 
 func TestAuditLaneCoverageRefusesUtxoset(t *testing.T) {
@@ -92,4 +120,22 @@ func TestAuditLaneCoverageRefusesUtxoset(t *testing.T) {
 
 	_, err = AuditLaneCoverage(ctx, s.pool, chain, []string{"tx_body"}, nil)
 	require.ErrorContains(t, err, "is not one of")
+}
+
+// laneAuditRows lists, per block ID, the positions in each lane that the block's map rows hold.
+type laneAuditRows map[uint32]map[uint8][]uint64
+
+func (r laneAuditRows) LaneMapRows(_ context.Context, blockID uint32) ([]lane.MapRow, error) {
+	var rows []lane.MapRow
+
+	for l, positions := range r[blockID] {
+		built, err := lane.BuildMapRows(l, roaring64.BitmapOf(positions...))
+		if err != nil {
+			return nil, err
+		}
+
+		rows = append(rows, built...)
+	}
+
+	return rows, nil
 }
