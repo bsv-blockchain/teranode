@@ -1811,78 +1811,96 @@ func TestMinedStepStrictRefusals(t *testing.T) {
 		return func(t *testing.T) { g.stores.unread.Store(false) }
 	}})
 
+	// Each fault runs again with the block's rows already stored at mined_set generation 0, as quick
+	// validation's commit leaves them when its mined_set write fails: the refusal still stands.
 	for _, c := range cases {
-		t.Run(c.name, func(t *testing.T) {
-			f := newQuickLaneCommitFixture(t, "STRICT_GATE_"+c.name)
-			withSubtreeFiles(t, f)
+		for _, rowsFirst := range []bool{false, true} {
+			name := c.name
+			if rowsFirst {
+				name += ", rows stored first"
+			}
 
-			attempt := quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
-			good := quickLanePositionsFrom(attempt).subtreeBitmaps(len(f.block.Subtrees))
-			require.NoError(t, f.bv.storeQuickLaneBitmaps(ctx, f.block, good))
+			t.Run(name, func(t *testing.T) {
+				f := newQuickLaneCommitFixture(t, "STRICT_GATE_"+name)
+				withSubtreeFiles(t, f)
 
-			f.bv.settings.UtxoStore.SetLaneConversionFinished(true)
-			require.True(t, f.bv.settings.UtxoStore.LaneStrict())
+				attempt := quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
+				good := quickLanePositionsFrom(attempt).subtreeBitmaps(len(f.block.Subtrees))
+				require.NoError(t, f.bv.storeQuickLaneBitmaps(ctx, f.block, good))
 
-			stores := &strictGateStores{}
-			f.bv.subtreeStore = strictGateBlobStore{Store: f.bv.subtreeStore, s: stores}
-			f.bv.utxoStore = strictGateUtxoStore{Store: f.bv.utxoStore, s: stores}
-			f.bv.blockchainClient = strictGateChain{ClientI: f.bv.blockchainClient, s: stores}
-
-			g := gate{f: f, good: good, stores: stores}
-			repair := c.fault(t, g)
-
-			before := lane.StrictRefusals(laneBlockValidationService, lane.StrictMinedStep, c.reason)
-			stores.bitmapsWrites.Store(0)
-
-			// The block validation just cached, its subtrees loaded: the step takes it from the cache.
-			cached := cachedWithSubtrees(t, f)
-
-			err := f.bv.setTxMinedStatus(ctx, f.block.Hash())
-			require.Empty(t, slices.DeleteFunc(slices.Clone(cached.SubtreeSlices), func(s *subtreepkg.Subtree) bool { return s == nil }), "the step releases the subtrees it took")
-
-			if c.reason == "" {
+				goodRows, err := f.bv.laneBlockRows(ctx, f.block, f.block.ID, nil)
 				require.NoError(t, err)
+
+				f.bv.settings.UtxoStore.SetLaneConversionFinished(true)
+				require.True(t, f.bv.settings.UtxoStore.LaneStrict())
+
+				stores := &strictGateStores{}
+				f.bv.subtreeStore = strictGateBlobStore{Store: f.bv.subtreeStore, s: stores}
+				f.bv.utxoStore = strictGateUtxoStore{Store: f.bv.utxoStore, s: stores}
+				f.bv.blockchainClient = strictGateChain{ClientI: f.bv.blockchainClient, s: stores}
+
+				g := gate{f: f, good: good, stores: stores}
+				repair := c.fault(t, g)
+
+				var rowsBefore []lane.MapRow
+				if rowsFirst {
+					rowsBefore = goodRows.Rows
+					require.NoError(t, f.client.InsertLaneMapRows(ctx, f.block.Hash(), rowsBefore))
+				}
+
+				before := lane.StrictRefusals(laneBlockValidationService, lane.StrictMinedStep, c.reason)
+				stores.bitmapsWrites.Store(0)
+
+				// The block validation just cached, its subtrees loaded: the step takes it from the cache.
+				cached := cachedWithSubtrees(t, f)
+
+				err = f.bv.setTxMinedStatus(ctx, f.block.Hash())
+				require.Empty(t, slices.DeleteFunc(slices.Clone(cached.SubtreeSlices), func(s *subtreepkg.Subtree) bool { return s == nil }), "the step releases the subtrees it took")
+
+				if c.reason == "" {
+					require.NoError(t, err)
+					require.True(t, blockMined(t, f))
+					require.Equal(t, int64(1), stores.inserts.Load(), "the rows go in once")
+
+					return
+				}
+
+				require.Error(t, err)
+				require.False(t, hasErrorMarker(err, minedStatusNotWrittenKey), "a refusal must not start the quick-validation heal")
+				require.Equal(t, before+c.n, lane.StrictRefusals(laneBlockValidationService, lane.StrictMinedStep, c.reason))
+				require.False(t, blockMined(t, f), "mined_set stays false")
+				require.Len(t, storedRows(t, f), len(rowsBefore), "no rows are inserted")
+				require.Zero(t, stores.inserts.Load())
+				require.Zero(t, stores.bitmapsWrites.Load(), "no lane bitmaps file is rewritten")
+				require.Zero(t, stores.positionReads.Load(), "no lane position is read from the UTXO store")
+
+				_, meta, err := f.client.GetBlockHeader(ctx, f.block.Hash())
+				require.NoError(t, err)
+				require.False(t, meta.Invalid, "a refusal never marks the block invalid")
+
+				// With the fault still in place, the retry refuses again and leaves the same state.
+				cachedWithSubtrees(t, f)
+				require.Error(t, f.bv.setTxMinedStatus(ctx, f.block.Hash()))
+				require.Equal(t, before+2*c.n, lane.StrictRefusals(laneBlockValidationService, lane.StrictMinedStep, c.reason))
+				require.False(t, blockMined(t, f))
+				require.Zero(t, stores.inserts.Load())
+				require.Zero(t, stores.bitmapsWrites.Load())
+
+				if repair == nil {
+					return
+				}
+
+				repair(t)
+
+				require.NoError(t, f.bv.setTxMinedStatus(ctx, f.block.Hash()))
 				require.True(t, blockMined(t, f))
 				require.Equal(t, int64(1), stores.inserts.Load(), "the rows go in once")
 
-				return
-			}
-
-			require.Error(t, err)
-			require.False(t, hasErrorMarker(err, minedStatusNotWrittenKey), "a refusal must not start the quick-validation heal")
-			require.Equal(t, before+c.n, lane.StrictRefusals(laneBlockValidationService, lane.StrictMinedStep, c.reason))
-			require.False(t, blockMined(t, f), "mined_set stays false")
-			require.Empty(t, storedRows(t, f), "no rows are inserted")
-			require.Zero(t, stores.inserts.Load())
-			require.Zero(t, stores.bitmapsWrites.Load(), "no lane bitmaps file is rewritten")
-			require.Zero(t, stores.positionReads.Load(), "no lane position is read from the UTXO store")
-
-			_, meta, err := f.client.GetBlockHeader(ctx, f.block.Hash())
-			require.NoError(t, err)
-			require.False(t, meta.Invalid, "a refusal never marks the block invalid")
-
-			// With the fault still in place, the retry refuses again and leaves the same state.
-			cachedWithSubtrees(t, f)
-			require.Error(t, f.bv.setTxMinedStatus(ctx, f.block.Hash()))
-			require.Equal(t, before+2*c.n, lane.StrictRefusals(laneBlockValidationService, lane.StrictMinedStep, c.reason))
-			require.False(t, blockMined(t, f))
-			require.Zero(t, stores.inserts.Load())
-			require.Zero(t, stores.bitmapsWrites.Load())
-
-			if repair == nil {
-				return
-			}
-
-			repair(t)
-
-			require.NoError(t, f.bv.setTxMinedStatus(ctx, f.block.Hash()))
-			require.True(t, blockMined(t, f))
-			require.Equal(t, int64(1), stores.inserts.Load(), "the rows go in once")
-
-			coinbase, others := splitCoinbaseRows(storedRows(t, f))
-			require.NotNil(t, coinbase)
-			require.NotEmpty(t, others)
-		})
+				coinbase, others := splitCoinbaseRows(storedRows(t, f))
+				require.NotNil(t, coinbase)
+				require.NotEmpty(t, others)
+			})
+		}
 	}
 }
 

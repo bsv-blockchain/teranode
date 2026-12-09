@@ -2205,6 +2205,11 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 	// At shadow the block's lane map rows go in before mined_set goes true, as the last step before
 	// it, so records an earlier step finished are in them.
 	if err = u.storeMinedLaneRows(ctx, block, blockHeaderMeta, len(unsetMined) > 0 && unsetMined[0], laneFiles, members); err != nil {
+		// A strict refusal found the block's rows or files wrong, so stored rows cannot stand for them.
+		if hasErrorMarker(err, strictRefusalKey) {
+			return err
+		}
+
 		// As at the mined write: the shortcut's mined_set write failures are the run's result, and a
 		// failed read of its own leaves the row step's error as the result.
 		marked, markErr := u.markMinedIfLaneRowsStored(ctx, block, blockHeaderMeta)
