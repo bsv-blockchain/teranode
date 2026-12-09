@@ -299,10 +299,17 @@ func deriveForkDelta(pre *reorgDelta, mask []atomic.Uint64, union *SortedHashSet
 		return nil
 	}
 
-	delta := &reorgDelta{}
-
+	n := 0
 	for _, chunk := range chunks {
-		delta.D1 = append(delta.D1, chunk...)
+		n += len(chunk)
+	}
+
+	delta := &reorgDelta{D1: make([]reorgDeltaNode, 0, n)}
+
+	// each chunk is let go once copied: the flat delta and the chunks are not held together
+	for c := range chunks {
+		delta.D1 = append(delta.D1, chunks[c]...)
+		chunks[c] = nil
 	}
 
 	delta.Hits = pre.Hits + uint64(len(pre.D1)-len(delta.D1))

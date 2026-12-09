@@ -429,8 +429,13 @@ func (stp *SubtreeProcessor) bindThenPrepareFork(hash chainhash.Hash) {
 }
 
 // endForkBindsLocked ends the binds running for the slot: their hints are stale, and a bind's result
-// would be dropped. preparedMu is held.
+// would be dropped. A hint queued behind a running bind is stale too: it ends with the bind, as a
+// worker that took it would start a competitor in the slot. preparedMu is held.
 func (stp *SubtreeProcessor) endForkBindsLocked() {
+	for hash := range stp.forkBinding {
+		stp.forkBinding[hash] = nil
+	}
+
 	if stp.forkBindCancel != nil {
 		stp.forkBindCancel()
 		stp.forkBindCtx, stp.forkBindCancel = nil, nil
@@ -512,6 +517,11 @@ func (stp *SubtreeProcessor) buildForkSet(ctx context.Context, e *forkPrepared, 
 
 	if parent != nil {
 		setBytes = e.txCount * fastPathSetBytesPerHash
+
+		// a probe still running holds its gate's bound, which no gate has reserved
+		if e.lost != nil && !e.lost.ready() {
+			setBytes += e.lost.gateBytes.Load()
+		}
 	}
 
 	fits, live, err := stp.forkSetFits(ctx, setBytes, parent, e)

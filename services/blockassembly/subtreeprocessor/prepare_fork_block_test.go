@@ -926,9 +926,11 @@ func TestPrepareForkBlock_ABindThatGoesStaleEndsAndIsDropped(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
 		competing bool // another competitor replaces the slot; else a block on the tip lets it go
+		queued    bool // another list for the block is heard while the bind runs
 	}{
-		{"another competitor replaces the slot", true},
-		{"a block on the tip lets the slot go", false},
+		{"another competitor replaces the slot", true, false},
+		{"a block on the tip lets the slot go", false, false},
+		{"a hint queued behind the bind ends with it", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newForkFixture(t)
@@ -940,6 +942,11 @@ func TestPrepareForkBlock_ABindThatGoesStaleEndsAndIsDropped(t *testing.T) {
 			f.stp.PrepareBlock(doctored) // in the slot, its bind waiting on the store
 			f.stp.PrepareBlock(f.block)  // the real list, bound off the hint's path
 			require.Eventually(t, func() bool { return f.gated.reads.Load() >= 2 }, 10*time.Second, time.Millisecond)
+
+			if tc.queued {
+				bogus := chainhash.HashH([]byte("queued"))
+				f.stp.PrepareBlock(f.withSubtrees(t, f.subtrees[0].RootHash(), &bogus))
+			}
 
 			other := f.child(t, model.GenesisBlockHeader.Hash())
 			if tc.competing {
@@ -962,6 +969,8 @@ func TestPrepareForkBlock_ABindThatGoesStaleEndsAndIsDropped(t *testing.T) {
 
 			if !tc.competing {
 				require.Empty(t, forkEntries(f.stp))
+				require.Never(t, func() bool { return len(forkEntries(f.stp)) > 0 }, 200*time.Millisecond, 10*time.Millisecond, "a queued hint started a competitor")
+
 				return
 			}
 
