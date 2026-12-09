@@ -217,7 +217,6 @@ func (u *Server) catchupGetBlockHeaders(ctx context.Context, blockUpTo *model.Bl
 	totalHeadersFetched := 0
 	reachedTarget := false
 	stoppedOnCap := false
-	stoppedOnCheckpoint := false
 	startsAtLocator := false
 	stopReason := ""
 
@@ -493,7 +492,6 @@ func (u *Server) catchupGetBlockHeaders(ctx context.Context, blockUpTo *model.Bl
 				stoppedOnCap = true
 				stopReason = fmt.Sprintf("Memory limit reached (%d headers)", maxAccumulatedHeaders)
 				if windowEndsAtCheckpoint {
-					stoppedOnCheckpoint = true
 					stopReason = fmt.Sprintf("Reached the next checkpoint (%d headers)", maxAccumulatedHeaders)
 				}
 				break
@@ -544,10 +542,11 @@ func (u *Server) catchupGetBlockHeaders(ctx context.Context, blockUpTo *model.Bl
 		u.logger.Warnf("[catchup][%s] stopped after %d iterations without reaching target", chainTipHash.String(), iteration)
 	}
 
-	// A window that stopped on its checkpoint and starts at our locator's first entry has its last
-	// header at that checkpoint's height, so it must be the checkpoint. A peer that serves another
-	// block there is refused, at any fork depth.
-	endsOnCheckpoint := stoppedOnCheckpoint && startsAtLocator
+	// A window sized to its checkpoint that starts at our locator's first entry and holds the whole
+	// window has its last header at that checkpoint's height, whether the fetch stopped on the cap or
+	// the peer's list ended there, so it must be the checkpoint. A peer that serves another block
+	// there is refused, at any fork depth.
+	endsOnCheckpoint := windowEndsAtCheckpoint && startsAtLocator && len(allCatchupHeaders) == maxAccumulatedHeaders
 	if endsOnCheckpoint {
 		if err := checkWindowEndsOnCheckpoint(u.settings.ChainCfgParams.Checkpoints, locatorHeight, allCatchupHeaders); err != nil {
 			if circuitBreaker != nil {

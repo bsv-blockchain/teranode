@@ -102,8 +102,8 @@ func CatchupWindowEndsAtCheckpoint(tSettings *settings.Settings, store utxo.Stor
 // startHeight, the block at startHeight included, needs checkpoint - startHeight + 1 headers to
 // reach it. Counting from startHeight rather than from the tip makes the window hold the checkpoint
 // however far the locator trails the tip, when the peer serves from startHeight and its chain
-// reaches the checkpoint. A window is one
-// checkpoint gap plus any such lag: about 8 MB for testnet's largest gap of 100,010 blocks.
+// reaches the checkpoint. A window is one checkpoint gap plus any such lag, uncapped: testnet's
+// largest gap of 100,010 blocks is about 8 MB of headers, and each block of lag adds one header.
 //
 // Elsewhere it is the setting.
 func CatchupWindow(tSettings *settings.Settings, store utxo.Store, tipHeight, startHeight uint32) int {

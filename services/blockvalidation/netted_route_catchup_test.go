@@ -413,6 +413,18 @@ func TestCatchupWindow_HeaderWindowEndsAtTheNextCheckpoint(t *testing.T) {
 
 	target := &model.Block{Header: other[29].Header, Height: 40}
 
+	// A peer whose chain ends at 30", on the checkpoint's height, fills the window exactly without
+	// reaching the cap. Its last header is still compared with checkpoint 30.
+	httpmock.RegisterResponder("GET", `=~^http://short-peer/headers_from_common_ancestor/.*`,
+		func(*http.Request) (*http.Response, error) {
+			body := append(blocks[9].Header.Bytes(), blocks[10].Header.Bytes()...)
+			for _, b := range other[:20] {
+				body = append(body, b.Header.Bytes()...)
+			}
+
+			return httpmock.NewBytesResponse(http.StatusOK, body), nil
+		})
+
 	for _, store := range []utxo.Store{nettingRecorder{recorder}, aerospikeLikeRecorder{recorder}} {
 		bv.utxoStore, u.utxoStore = store, store
 		require.NoError(t, store.SetBlockHeight(9))
@@ -421,6 +433,10 @@ func TestCatchupWindow_HeaderWindowEndsAtTheNextCheckpoint(t *testing.T) {
 		require.True(t, errors.Is(err, errors.ErrNetworkInvalidResponse), "%T: %v", store, err)
 		require.Equal(t, "Checkpoint violation", result.StopReason)
 		require.Len(t, result.Headers, 22, "%T: blocks 9 and 10, then 11\" to 30\"", store)
+
+		result, _, err = u.catchupGetBlockHeaders(t.Context(), &model.Block{Header: other[19].Header, Height: 30}, "short-peer-id", "http://short-peer")
+		require.True(t, errors.Is(err, errors.ErrNetworkInvalidResponse), "%T: a list that ends on the checkpoint's height without the cap: %v", store, err)
+		require.Equal(t, "Checkpoint violation", result.StopReason)
 
 		// Catch-up's own call, the route production takes, keeps it the peer's fault.
 		err = u.fetchHeaders(t.Context(), &CatchupContext{blockUpTo: target, peerID: "other-peer-id", baseURL: "http://other-peer"})
