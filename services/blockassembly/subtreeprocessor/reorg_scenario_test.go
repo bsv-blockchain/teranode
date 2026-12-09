@@ -13,6 +13,7 @@ import (
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	blockchainoptions "github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/stretchr/testify/require"
@@ -715,10 +716,17 @@ func TestReorgScenario_SlowPathWithEmptyForwardBlocks(t *testing.T) {
 			cfg.forwardBlocks = tc.forwardBlocks
 			cfg.emptyForwardFirst, cfg.emptyForwardLast = tc.first, tc.last
 
+			var (
+				scPtr    atomic.Pointer[reorgScenario]
+				storeErr *atomic.Pointer[error]
+			)
+
 			if tc.noWinners {
 				cfg.noWinnerBlocks, cfg.lostInWinners, cfg.pendingInWinners, cfg.winnerOnly = true, 0, 0, 0
+				cfg.storeConsumer, storeErr = storingConsumer(&scPtr)
 			}
 			sc := newReorgScenario(t, cfg)
+			scPtr.Store(sc)
 
 			require.Len(t, sc.forward, tc.forwardBlocks+btoi(tc.first)+btoi(tc.last))
 
@@ -801,6 +809,43 @@ func TestReorgScenario_SlowPathWithEmptyForwardBlocks(t *testing.T) {
 
 			// Only this size kills the forward_resize_on_last_block_only mutant.
 			require.Equal(t, tc.wantSize, sc.stp.GetCurrentSubtree().Size(), "the subtree size the reorg leaves behind")
+
+			if tc.noWinners {
+				// The move-back's subtrees are the first write the reorg's store wait sees: each must
+				// be readable, with its meta, and hold its leaves. release() drains the consumer.
+				type chainedSubtree struct {
+					root   chainhash.Hash
+					length int
+				}
+
+				var chained []chainedSubtree
+
+				for _, st := range sc.stp.GetChainedSubtrees() {
+					chained = append(chained, chainedSubtree{*st.RootHash(), st.Length()})
+				}
+
+				require.NotEmpty(t, chained)
+				sc.release()
+				require.Nil(t, storeErr.Load(), "the store consumer failed a write")
+
+				for i, st := range chained {
+					root := st.root[:]
+
+					subtreeBytes, err := sc.blobStore.Get(t.Context(), root, fileformat.FileTypeSubtree)
+					require.NoError(t, err, "chained subtree %d is not in the store", i)
+
+					stored, err := subtreepkg.NewSubtreeFromBytes(subtreeBytes)
+					require.NoError(t, err)
+					require.Equal(t, tc.wantSize, stored.Length(), "chained subtree %d leaf count", i)
+					require.Equal(t, st.length, stored.Length())
+
+					metaBytes, err := sc.blobStore.Get(t.Context(), root, fileformat.FileTypeSubtreeMeta)
+					require.NoError(t, err, "chained subtree %d has no meta in the store", i)
+
+					_, err = subtreepkg.NewSubtreeMetaFromBytes(stored, metaBytes)
+					require.NoError(t, err)
+				}
+			}
 		})
 	}
 }
