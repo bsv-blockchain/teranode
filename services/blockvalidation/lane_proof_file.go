@@ -16,12 +16,15 @@ import (
 // the subtree holding a transaction from its lane position. The mined step writes it, for every
 // block, this node's own included, from the lane bitmaps files it reads for the rows, after the
 // strict checks and before the rows insert. So at strict lane input a block this step marks mined
-// has its file. A block marked mined before this step wrote files, or whose write failed before
-// strict, can lack one until a backfill or a later run of this step writes it. It is kept as long
-// as the block's subtree files: written permanent and lowered to the longer of the two subtree
-// retentions unless they are permanent already, made permanent by the block persister with them,
-// extended with them after a failed attempt or a conflicting rewrite, and deleted with them by the
-// rewind tool. A block with no subtrees has no proof file: its coinbase is the whole block.
+// has its file, holding the positions its rows hold. Before strict a block can be marked mined with
+// no file (marked before this step wrote files, or its write failed), with one as incomplete as its
+// lane bitmaps files (a count mismatch the step logs and lets through), or with one due for deletion
+// before its subtree files (a keep that failed), until a backfill or a later run of this step writes
+// it again. Otherwise it lives as the block's subtree files do: written permanent and lowered to the
+// longer of the two subtree retentions unless they are permanent already, made permanent by the
+// block persister with them, extended with them after a failed attempt or a conflicting rewrite,
+// and deleted with them by the rewind tool. A block with no subtrees has no proof file: its
+// coinbase is the whole block.
 
 // minedProofFile is block's proof file from files, its subtrees' lane bitmaps in subtree order,
 // with the coinbase's position in the coinbase lane (lane.CoinbaseLaneBitmaps) in subtree 0, which
@@ -100,8 +103,10 @@ func (u *BlockValidation) writeMinedProofFile(ctx context.Context, block *model.
 	hash := block.Hash()
 
 	// As a rewritten lane bitmaps file, written with no deletion height, which schedules nothing and
-	// cancels nothing. A failed check, or a stop before it, leaves the file with no deletion height or
-	// with the one an earlier attempt gave it while the subtree files were not yet permanent.
+	// cancels nothing. A failed first check, or a stop before it, leaves the file with no deletion
+	// height or with the one an earlier attempt gave it. An attempt stopped between its lowering and
+	// its second check can leave it lowered under subtree files the block persister promoted in
+	// between; the next attempt whose check succeeds cancels that.
 	if err = u.subtreeStore.Set(ctx, hash[:], fileformat.FileTypeLaneProof, data, bloboptions.WithAllowOverwrite(true)); err != nil {
 		return errors.NewStorageError("[setTxMined][%s] storing the block's proof file", hash.String(), err)
 	}
