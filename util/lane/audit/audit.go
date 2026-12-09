@@ -267,7 +267,8 @@ func (t *Tally) queue(r Record, own Count) {
 // whose rows must list it: for a coinbase in lane 254 the block its position names, otherwise
 // blockID, the block the coin names as its creator's. A coin in lane 254 whose creator is not a
 // coinbase is a fault and is not queued, and so is a coinbase coin mined in a walked main-chain
-// block whose position names a block off the main chain or above that one. A duplicate coinbase
+// block whose position names a block above that one, a block off the main chain on a walk from
+// height 0, or no block ID at all. A duplicate coinbase
 // (BIP30) names the earlier of its two blocks, so a named block below the coin's own is not a
 // fault. A value that is not a valid position is neither counted nor queued: the caller counts the
 // value itself. mined is false for a coin that names no block yet.
