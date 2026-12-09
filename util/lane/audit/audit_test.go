@@ -69,6 +69,8 @@ func TestTallyQueuesACoinAtTheBlockItsRowsMustListItIn(t *testing.T) {
 		{"block ID 0", 0, true, false, lane.Pack(3, 7), 0, ""},
 		{"off the main chain", 99, true, false, lane.Pack(3, 7), 0, ""},
 		{"conversion lane", 11, true, false, lane.Pack(lane.BackfillLane, 2), 11, ""},
+		{"no position", 11, true, false, lane.None, 0, "none"},
+		{"zero position part", 11, true, false, lane.Pack(3, 0), 0, "none"},
 		{"coinbase naming its block", 11, true, true, lane.CoinbasePosition(11), 11, ""},
 		{"duplicate coinbase naming the other block", 12, true, true, lane.CoinbasePosition(10), 10, ""},
 		{"coinbase naming a block off the main chain", 11, true, true, lane.CoinbasePosition(99), 0, ""},
@@ -81,6 +83,13 @@ func TestTallyQueuesACoinAtTheBlockItsRowsMustListItIn(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			tally := NewTally(NewChain(append([]Block{{ID: 0, Height: 0}}, testChain(0).Blocks...), 0))
 			tally.AddCoin(tc.blockID, tc.mined, tc.coinbase, tc.own)
+
+			if tc.skipped == "none" {
+				require.Empty(t, tally.Counts)
+				require.Empty(t, tally.want)
+
+				return
+			}
 
 			if tc.queuedAt == 0 {
 				skipped := cmp.Or(tc.skipped, CoverCoinSkipped)

@@ -74,8 +74,8 @@ func AuditLaneCoverage(ctx context.Context, pool *pgxpool.Pool, chain *audit.Cha
 		return tally, err
 	}
 
-	// Every column a read needs is checked before any table is read, so a store without the lane
-	// schema is refused before a scan rather than partway through one.
+	// Every lane column a read needs is checked before any table is read, so a store without the
+	// lane schema is refused before a scan rather than partway through one.
 	for _, table := range tables {
 		columns := []string{"lane_position"}
 		if !slices.Contains(laneAuditCoinTables, table) {
@@ -262,8 +262,8 @@ func parentCopy(coinbase bool, b []byte) audit.Count {
 
 // auditCoinTable counts a coin table's rows with a valid position, without one, and with a value
 // that is not a valid position, and queues each valid one against the block it names. The stamp
-// writes that block onto the coins when it deletes the creator's identity row; from then on the
-// coins hold the only copy of the creator's position the store keeps.
+// writes that block onto the coins when it deletes the creator's identity row; once the creator's
+// tx_mined partition is dropped too, the coins hold the only copy of its position the store keeps.
 func auditCoinTable(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tally, table string, with, without, invalid audit.Count, progress func(string, int64)) (int64, error) {
 	rows, err := pool.Query(ctx, `SELECT mined_height, block_id, flags, lane_position FROM `+table)
 	if err != nil {

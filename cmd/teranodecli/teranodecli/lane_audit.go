@@ -38,8 +38,8 @@ marker a record-less spender leaves, or empty), page records with a position, wi
 a value that is not a position, and slot moves still owed. It does not compare a page's position
 with its master's. On utxoset it also counts the unspent outputs and spend
 journal rows that hold their creator's position, and checks each valid one that names its
-creator's block against that block: once a transaction is stamped, its coins hold the only copy of
-its position and its block.
+creator's block against that block. Once the stamp has deleted a transaction's identity row and its
+tx_mined partition has been dropped, its coins hold the only copy of its position and its block.
 
 It walks the main chain from the best block down to --from-height by parent hash, then reads each
 block's map rows and checks the positions queued against it. A coinbase in lane 254 is checked

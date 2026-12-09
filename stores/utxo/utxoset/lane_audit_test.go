@@ -26,7 +26,7 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 
 	mainTx, unminedTx, offTx, identTx, cbTx := mkTx(t, 2, 5_000), mkTx(t, 1, 6_000), mkTx(t, 3, 7_000), mkTx(t, 4, 8_000), mkTx(t, 5, 9_000)
 	strayCoinbase, preservedOnly := mkTx(t, 6, 9_500), mkTx(t, 7, 9_700)
-	stamped, stampedOff := mkTx(t, 8, 9_800), mkTx(t, 9, 9_900)
+	stamped, stampedOff, spentStamped := mkTx(t, 8, 9_800), mkTx(t, 9, 9_900), mkTx(t, 1, 9_950)
 
 	_, err := s.Create(ctx, mainTx, 100, utxo.WithLanePosition(lane.Pack(3, 5)),
 		utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 11, BlockHeight: 100, OnLongestChain: true}))
@@ -99,12 +99,23 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 		utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 99, BlockHeight: 100}))
 	require.NoError(t, err)
 
-	for _, tx := range []*bt.Tx{stamped, stampedOff} {
+	_, err = s.Create(ctx, spentStamped, 100, utxo.WithLanePosition(lane.Pack(3, 9)),
+		utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 11, BlockHeight: 100, OnLongestChain: true}))
+	require.NoError(t, err)
+
+	for _, tx := range []*bt.Tx{stamped, stampedOff, spentStamped} {
 		for _, table := range []string{"tx_ident", "tx_mined"} {
 			_, err = s.pool.Exec(ctx, `DELETE FROM `+table+` WHERE txid = $1`, tx.TxIDChainHash()[:])
 			require.NoError(t, err)
 		}
 	}
+
+	// Spent: spentStamped's only output leaves its position on its journal row alone, and a
+	// journal row of the main record is made invalid. The spenders are unmined and hold no position.
+	spendOneOutput(t, s, ctx, spentStamped, 0, 101)
+	spendOneOutput(t, s, ctx, mainTx, 0, 101)
+	_, err = s.pool.Exec(ctx, `UPDATE spend_journal SET lane_position = $1 WHERE txid = $2`, lane.ToSigned(lane.Pack(3, 0)), mainTx.TxIDChainHash()[:])
+	require.NoError(t, err)
 
 	// The coinbase's coins hold its lane 254 position, checked against the block it names.
 	// Stamped at block 12, they are still checked against block 11.
@@ -135,31 +146,33 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 		audit.OwnLane:              4, // main, off-chain, and both rows of the mined-later record
 		audit.OwnCoinbaseLane:      6, // the duplicate coinbases: identity row, rows for blocks 11 and 12, preserved copies
 		audit.OwnCoinbaseLaneWrong: 1, // the unmined coinbase naming block 13
-		audit.OwnNone:              1, // the unmined record
+		audit.OwnNone:              3, // the unmined record and the two spenders
 		audit.CoverQueued:          9, // main, every row of each mined-later record, and the duplicate coinbases' rows
 		audit.CoverOffMain:         1,
-		audit.CoverNoOwn:           2,
+		audit.CoverNoOwn:           4,
 		audit.ParentsPresent:       1,
 		audit.ParentsMalformed:     1,
-		audit.ParentsMissing:       3, // unmined, and both rows of the mined-later record
+		audit.ParentsMissing:       5, // unmined, both rows of the mined-later record, and the two spenders
 		audit.ParentsNotApplicable: 7,
-		audit.CoinWithPosition:     int64(len(mainTx.Outputs) + len(identTx.Outputs) + len(cbTx.Outputs) + len(stamped.Outputs) + len(stampedOff.Outputs)),
-		audit.CoinWithoutPosition:  int64(len(unminedTx.Outputs) + len(strayCoinbase.Outputs) + len(preservedOnly.Outputs)),
+		audit.CoinWithPosition:     int64(len(mainTx.Outputs) - 1 + len(identTx.Outputs) + len(cbTx.Outputs) + len(stamped.Outputs) + len(stampedOff.Outputs)),
+		audit.CoinWithoutPosition:  int64(len(unminedTx.Outputs) + len(strayCoinbase.Outputs) + len(preservedOnly.Outputs) + 2), // and the spenders'
+		audit.JournalWithPosition:  1,                                                                                           // spentStamped's only output
+		audit.JournalInvalid:       1,                                                                                           // the main record's spent output
 		audit.CoinInvalid:          int64(len(offTx.Outputs)),
-		audit.CoverCoinQueued:      int64(len(mainTx.Outputs) + len(cbTx.Outputs) + len(stamped.Outputs)),
-		audit.CoverCoinSkipped:     int64(len(identTx.Outputs) + len(stampedOff.Outputs)), // not stamped; off the main chain
+		audit.CoverCoinQueued:      int64(len(mainTx.Outputs) - 1 + len(cbTx.Outputs) + len(stamped.Outputs) + 1), // and spentStamped's journal row
+		audit.CoverCoinSkipped:     int64(len(identTx.Outputs) + len(stampedOff.Outputs)),                         // not stamped; off the main chain
 	}, tally.Counts)
-	require.Equal(t, map[string]int64{"utxoset tx_mined": 6, "utxoset tx_ident": 4, "utxoset preserved_parent": 2}, tally.Kinds)
+	require.Equal(t, map[string]int64{"utxoset tx_mined": 6, "utxoset tx_ident": 6, "utxoset preserved_parent": 2}, tally.Kinds)
 
 	// Block 11's rows list the main record, the mined-later record's tx_mined copy and the coinbase,
-	// but not the identity row's own position or the stamped transaction's.
+	// but not the identity row's own position or the stamped transactions'.
 	_, coinbasePosition := lane.Unpack(lane.CoinbasePosition(11))
 	_, err = audit.Compare(ctx, laneAuditRows{11: {3: {5, 13}, lane.CoinbaseLane: {coinbasePosition}}}, tally, 0)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), tally.Counts[audit.BlocksWithRows])
 	require.Equal(t, int64(3), tally.Counts[audit.CoverCovered], "the coinbase's two rows share one block and position")
-	require.Equal(t, int64(2), tally.Counts[audit.CoverMissed], "the identity row's own position and the stamped coins' are checked")
-	require.Equal(t, int64(4+len(offTx.Outputs)), tally.Faults())
+	require.Equal(t, int64(3), tally.Counts[audit.CoverMissed], "the identity row's own position, the stamped coins' and the journal row's are checked")
+	require.Equal(t, int64(6+len(offTx.Outputs)), tally.Faults())
 }
 
 func TestAuditLaneCoverageRefusesUtxoset(t *testing.T) {

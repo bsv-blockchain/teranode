@@ -257,9 +257,13 @@ func (t *Tally) queue(r Record, own Count) {
 // AddCoin queues the position a coin holds of the transaction that created it against the block
 // whose rows must list it: for a coinbase in lane 254 the block its position names, otherwise
 // blockID, the block the coin names as its creator's. A coin in lane 254 whose creator is not a
-// coinbase is a fault and is not queued. own must be a valid position; the caller counts the value
-// itself. mined is false for a coin that names no block yet.
+// coinbase is a fault and is not queued. A value that is not a valid position is neither counted
+// nor queued: the caller counts the value itself. mined is false for a coin that names no block yet.
 func (t *Tally) AddCoin(blockID uint32, mined, coinbase bool, own uint64) {
+	if !lane.Valid(own) {
+		return
+	}
+
 	l, position := lane.Unpack(own)
 	target := blockID
 
