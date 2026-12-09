@@ -288,3 +288,35 @@ func (w *stalledWriter) Write(p []byte) (int, error) {
 
 	return len(p), nil
 }
+
+// The walk and the rows check read a real blockchain store: genesis, a block whose rows list lane 3
+// position 5, and a block marked mined_set with no rows.
+func TestRunLaneAuditReadsARealBlockchainStore(t *testing.T) {
+	h := newMinedSetAuditHarness(t)
+	_, first := h.storeBlock(true, true)
+	_, second := h.storeBlock(true, true)
+
+	rows, err := lane.BuildMapRows(3, roaringOf(5))
+	require.NoError(t, err)
+	require.NoError(t, h.chain.InsertLaneMapRows(h.ctx, first, rows))
+
+	scan := func(_ context.Context, chain *audit.Chain) (*audit.Tally, error) {
+		require.True(t, chain.OnMain(first))
+		require.True(t, chain.OnMain(second))
+
+		tally := audit.NewTally(chain)
+		tally.Scope = []string{"test store"}
+		tally.Add(audit.Record{Kind: "test", Own: lane.Pack(3, 5), BlockIDs: []uint32{first}, Parents: audit.ParentsPresent})
+		tally.Add(audit.Record{Kind: "test", Own: lane.Pack(3, 9), BlockIDs: []uint32{first}, Parents: audit.ParentsPresent})
+
+		return tally, nil
+	}
+
+	var out bytes.Buffer
+	err = runLaneAudit(h.ctx, h.chain, scan, 0, 5, &out)
+	require.ErrorContains(t, err, "found 2 faults", out.String())
+	require.Contains(t, out.String(), "at height 2; 3 main-chain blocks from height 0")
+	require.Contains(t, out.String(), "lane 3 position 9")
+	require.Contains(t, out.String(), string(audit.CoverCovered))
+	require.Contains(t, out.String(), string(audit.BlocksGapMined))
+}
