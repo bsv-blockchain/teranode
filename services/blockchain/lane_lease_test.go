@@ -630,6 +630,8 @@ func TestLaneLeaseRateCurrentLastAndLastTakenCrossTheWire(t *testing.T) {
 // which a single-process daemon uses in place of the gRPC client.
 func TestLocalClientCarriesRateCurrentLastAndLastTaken(t *testing.T) {
 	client, store := newLocalLeaseClient(t)
+	// At rows the open is refused unless the local client passes its own stop to the timing check.
+	client.settings.UtxoStore.LaneMigration = settings.LaneMigrationRows
 
 	requireLaneLeaseRoundTrip(t, client, store)
 }
@@ -820,7 +822,7 @@ func TestLaneLeaseOpenChecksTheHolderStopAgainstTheServiceClose(t *testing.T) {
 			var leases, cleans int
 
 			require.NoError(t, server.store.GetDB().QueryRow(`SELECT COUNT(*) FROM lane_lease`).Scan(&leases))
-			require.NoError(t, server.store.GetDB().QueryRow(`SELECT COUNT(*) FROM lane_close WHERE kind = 'clean'`).Scan(&cleans))
+			require.NoError(t, server.store.GetDB().QueryRow(`SELECT COUNT(*) FROM lane_close WHERE kind = 'clean' AND settles_last_taken IS NULL`).Scan(&cleans))
 
 			switch tt.refusedBy {
 			case "":
@@ -835,7 +837,7 @@ func TestLaneLeaseOpenChecksTheHolderStopAgainstTheServiceClose(t *testing.T) {
 			case "holder":
 				require.True(t, errors.Is(err, errors.ErrConfiguration), "got %v", err)
 				require.Contains(t, err.Error(), "holder refuses")
-				require.Equal(t, []int{1, 1}, []int{leases, cleans}, "the holder releases the lease it refused")
+				require.Equal(t, []int{1, 1}, []int{leases, cleans}, "the holder releases the lease it refused, with no handover")
 			}
 
 			for _, side := range sides {
