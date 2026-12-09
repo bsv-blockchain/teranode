@@ -857,6 +857,19 @@ func (w *BlockchainClient) LaneFloorAnchors(p0 context.Context, p1 uint32) (r0 [
 	return r0, r1
 }
 
+func (w *BlockchainClient) LaneHasRowsAtOrBelow(p0 context.Context, p1 uint8, p2 uint32) (r0 bool, r1 error) {
+	c := w.plan.enter(p0, StoreBlockchain, "LaneHasRowsAtOrBelow", true, p1, p2)
+	if err := c.before(); err != nil {
+		r1 = c.after(err)
+		return r0, r1
+	}
+
+	r0, r1 = w.inner.LaneHasRowsAtOrBelow(p0, p1, p2)
+	r1 = c.after(r1)
+
+	return r0, r1
+}
+
 func (w *BlockchainClient) LaneLateRows(p0 context.Context) (r0 uint64, r1 error) {
 	c := w.plan.enter(p0, StoreBlockchain, "LaneLateRows", true)
 	if err := c.before(); err != nil {

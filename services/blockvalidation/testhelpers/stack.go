@@ -12,7 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/services/blockchain/blockchain_api"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	blobmemory "github.com/bsv-blockchain/teranode/stores/blob/memory"
@@ -186,6 +189,54 @@ func NewStack(t testing.TB, opts ...StackOption) *Stack {
 	}
 
 	return s
+}
+
+// NotifyingClient sends the notifications the blockchain service's gRPC server sends and a
+// LocalClient does not: BlockSubtreesSet after SetBlockSubtreesSet, Block and BlockMinedUnset
+// after InvalidateBlock, and Block after RevalidateBlock. It sends them through the wrapped
+// client's SendNotification, so a fault plan on that client can drop one, and like the server
+// it ignores a failed send.
+type NotifyingClient struct {
+	blockchain.ClientI
+}
+
+// SetBlockSubtreesSet implements blockchain.ClientI.
+func (c NotifyingClient) SetBlockSubtreesSet(ctx context.Context, blockHash *chainhash.Hash) error {
+	if err := c.ClientI.SetBlockSubtreesSet(ctx, blockHash); err != nil {
+		return err
+	}
+
+	c.notify(ctx, model.NotificationType_BlockSubtreesSet, blockHash)
+
+	return nil
+}
+
+// InvalidateBlock implements blockchain.ClientI.
+func (c NotifyingClient) InvalidateBlock(ctx context.Context, blockHash *chainhash.Hash) ([]chainhash.Hash, error) {
+	invalidated, err := c.ClientI.InvalidateBlock(ctx, blockHash)
+	if err != nil {
+		return nil, err
+	}
+
+	c.notify(ctx, model.NotificationType_Block, blockHash)
+	c.notify(ctx, model.NotificationType_BlockMinedUnset, blockHash)
+
+	return invalidated, nil
+}
+
+// RevalidateBlock implements blockchain.ClientI.
+func (c NotifyingClient) RevalidateBlock(ctx context.Context, blockHash *chainhash.Hash) error {
+	if err := c.ClientI.RevalidateBlock(ctx, blockHash); err != nil {
+		return err
+	}
+
+	c.notify(ctx, model.NotificationType_Block, blockHash)
+
+	return nil
+}
+
+func (c NotifyingClient) notify(ctx context.Context, kind model.NotificationType, blockHash *chainhash.Hash) {
+	_ = c.SendNotification(ctx, &blockchain_api.Notification{Type: kind, Hash: blockHash.CloneBytes()})
 }
 
 // NewPeer starts an HTTP server standing in for a peer's DataHub and closes it when the test

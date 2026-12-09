@@ -714,6 +714,13 @@ func (m *Mock) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above 
 	return rows, args.Error(1)
 }
 
+// LaneHasRowsAtOrBelow mocks the LaneHasRowsAtOrBelow method
+func (m *Mock) LaneHasRowsAtOrBelow(ctx context.Context, laneNum uint8, maxHeight uint32) (bool, error) {
+	args := m.Called(ctx, laneNum, maxHeight)
+
+	return args.Bool(0), args.Error(1)
+}
+
 // InsertLaneFloors mocks the InsertLaneFloors method
 func (m *Mock) InsertLaneFloors(ctx context.Context, anchorHash *chainhash.Hash, lateRows uint64, floors []lane.Floor) error {
 	args := m.Called(ctx, anchorHash, lateRows, floors)

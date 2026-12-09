@@ -275,6 +275,17 @@ func TestLaneFloorsAndRowsEndingAboveTravelInPartsPastTheMessageLimit(t *testing
 	batched, err = c.LaneMapRowsEndingAboveFloors(ctx, nil)
 	require.NoError(t, err)
 	require.Nil(t, batched)
+
+	// Whether a lane has a row answers in one message, however large the lane's rows.
+	for _, q := range []struct {
+		lane      uint8
+		maxHeight uint32
+		want      bool
+	}{{1, 1, true}, {1, 0, false}, {2, 1, false}} {
+		has, err := c.LaneHasRowsAtOrBelow(ctx, q.lane, q.maxHeight)
+		require.NoError(t, err)
+		require.Equal(t, q.want, has, "lane %d to height %d", q.lane, q.maxHeight)
+	}
 }
 
 // laneFloorsFlakyServer fails its first failures floor-anchor and rows-ending-above reads with
@@ -425,6 +436,9 @@ func TestGetLaneMapRowsEndingAboveRefusesWhatDoesNotFit(t *testing.T) {
 
 	_, err = c.LaneMapRowsEndingAboveFloors(context.Background(), []lane.RowsAbove{{Lane: 7, Above: lane.MaxPosition + 2}})
 	require.Error(t, err, "a position past the largest floor, in one call for several lanes")
+
+	_, err = c.client.GetLaneHasRowsAtOrBelow(context.Background(), &blockchain_api.GetLaneHasRowsAtOrBelowRequest{Lane: 256})
+	require.ErrorIs(t, errors.UnwrapGRPC(err), errors.ErrInvalidArgument, "whether lane 256 has rows")
 
 	got, err := c.LaneMapRowsEndingAbove(context.Background(), 7, lane.MaxPosition+1, 1)
 	require.NoError(t, err, "the largest floor")

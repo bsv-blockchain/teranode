@@ -208,6 +208,26 @@ func (b *Blockchain) GetLaneMapRowsEndingAbove(req *blockchain_api.GetLaneMapRow
 	return nil
 }
 
+// GetLaneHasRowsAtOrBelow reports whether a lane has any lane map row of a stored block at the
+// requested height or below. The store stops at the first such row.
+func (b *Blockchain) GetLaneHasRowsAtOrBelow(ctx context.Context, req *blockchain_api.GetLaneHasRowsAtOrBelowRequest) (*blockchain_api.GetLaneHasRowsAtOrBelowResponse, error) {
+	ctx, _, deferFn := tracing.Tracer("blockchain").Start(ctx, "GetLaneHasRowsAtOrBelow",
+		tracing.WithParentStat(b.stats),
+	)
+	defer deferFn()
+
+	if req.GetLane() > lane.MaxLane {
+		return nil, errors.WrapGRPC(errors.NewInvalidArgumentError("lane %d is out of range", req.GetLane()))
+	}
+
+	has, err := b.store.LaneHasRowsAtOrBelow(ctx, uint8(req.GetLane()), req.GetMaxHeight()) //nolint:gosec // checked above
+	if err != nil {
+		return nil, errors.WrapGRPC(err)
+	}
+
+	return &blockchain_api.GetLaneHasRowsAtOrBelowResponse{HasRows: has}, nil
+}
+
 // InsertLaneFloors stores the floors computed at an anchor block already stored, insert-only.
 func (b *Blockchain) InsertLaneFloors(ctx context.Context, req *blockchain_api.InsertLaneFloorsRequest) (*emptypb.Empty, error) {
 	ctx, _, deferFn := tracing.Tracer("blockchain").Start(ctx, "InsertLaneFloors",
@@ -403,6 +423,17 @@ func (c *Client) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, abov
 	return blockMapRowsFromProto(rows)
 }
 
+// LaneHasRowsAtOrBelow reports whether a lane has any lane map row of a stored block at maxHeight
+// or below. The reply is one bool, whatever the lane's history.
+func (c *Client) LaneHasRowsAtOrBelow(ctx context.Context, laneNum uint8, maxHeight uint32) (bool, error) {
+	resp, err := c.client.GetLaneHasRowsAtOrBelow(ctx, &blockchain_api.GetLaneHasRowsAtOrBelowRequest{Lane: uint32(laneNum), MaxHeight: maxHeight})
+	if err != nil {
+		return false, errors.UnwrapGRPC(err)
+	}
+
+	return resp.GetHasRows(), nil
+}
+
 // InsertLaneFloors stores the floors computed at an anchor block already stored, insert-only,
 // after checking them all with lane.CheckFloors. It sends them in calls whose encoded floors come to
 // at most laneMapRowsPartBytes each, plus the anchor hash each call carries. No floor is still one
@@ -522,6 +553,10 @@ func (c *LocalClient) LaneMapRowsEndingAboveFloors(ctx context.Context, bounds [
 
 func (c *LocalClient) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64, maxHeight uint32) ([]lane.BlockMapRow, error) {
 	return c.store.LaneMapRowsEndingAbove(ctx, laneNum, above, maxHeight)
+}
+
+func (c *LocalClient) LaneHasRowsAtOrBelow(ctx context.Context, laneNum uint8, maxHeight uint32) (bool, error) {
+	return c.store.LaneHasRowsAtOrBelow(ctx, laneNum, maxHeight)
 }
 
 func (c *LocalClient) InsertLaneFloors(ctx context.Context, anchorHash *chainhash.Hash, lateRows uint64, floors []lane.Floor) error {

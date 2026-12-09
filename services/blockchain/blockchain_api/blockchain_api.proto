@@ -142,6 +142,9 @@ service BlockchainAPI {
   // GetLaneMapRowsEndingAbove returns, as parts on a stream, every lane map row of a lane whose last position is above a position, from every stored block at a height or below, by block and first position. A reader passes a lane floor minus one.
   rpc GetLaneMapRowsEndingAbove(GetLaneMapRowsEndingAboveRequest) returns (stream GetLaneMapRowsEndingAboveResponse) {}
 
+  // GetLaneHasRowsAtOrBelow reports whether a lane has any lane map row of a stored block at a height or below. It returns one bool; the store stops at the first such row.
+  rpc GetLaneHasRowsAtOrBelow(GetLaneHasRowsAtOrBelowRequest) returns (GetLaneHasRowsAtOrBelowResponse) {}
+
   // InsertLaneFloors records the lane floors computed at an anchor block already stored, insert-only by lane and anchor.
   rpc InsertLaneFloors(InsertLaneFloorsRequest) returns (google.protobuf.Empty) {}
 
@@ -359,6 +362,17 @@ message LaneBlockMapRow {
 // GetLaneMapRowsEndingAboveResponse is one part of the rows.
 message GetLaneMapRowsEndingAboveResponse {
   repeated LaneBlockMapRow rows = 1;
+}
+
+// GetLaneHasRowsAtOrBelowRequest names a lane and a block height.
+message GetLaneHasRowsAtOrBelowRequest {
+  uint32 lane = 1;        // Lane number, 0 to 255
+  uint32 max_height = 2;  // Rows of blocks at this height or below
+}
+
+// GetLaneHasRowsAtOrBelowResponse says whether the lane has such a row.
+message GetLaneHasRowsAtOrBelowResponse {
+  bool has_rows = 1;
 }
 
 // LaneFloor is one lane's floor (util/lane Floor): every position from 1 to one below floor was mined in the anchor block or one of its ancestors, except the listed positions.

@@ -940,6 +940,38 @@ func (laneRestartViewSource) LaneMapRows(context.Context, uint32) ([]lane.MapRow
 	return nil, nil
 }
 
+func (laneRestartViewSource) GetBlockByID(context.Context, uint64) (*model.Block, error) {
+	return nil, errors.NewProcessingError("no block by ID in this source")
+}
+
+func (laneRestartViewSource) CheckBlockIsAncestorOfBlock(context.Context, []uint32, *chainhash.Hash) (bool, error) {
+	return false, nil
+}
+
+func (laneRestartViewSource) LaneMapRowsEndingAbove(context.Context, uint8, uint64, uint32) ([]lane.BlockMapRow, error) {
+	return nil, nil
+}
+
+func (laneRestartViewSource) LaneHasRowsAtOrBelow(context.Context, uint8, uint32) (bool, error) {
+	return false, nil
+}
+
+func (laneRestartViewSource) LaneFloorAnchors(context.Context, uint32) ([]lane.FloorAnchor, error) {
+	return nil, nil
+}
+
+func (laneRestartViewSource) LaneFloor(context.Context, uint8, uint32) (*lane.StoredFloor, error) {
+	return nil, nil
+}
+
+func (laneRestartViewSource) LaneMapRowsEndingAboveFloors(context.Context, []lane.RowsAbove) ([]lane.BlockMapRow, error) {
+	return nil, nil
+}
+
+func (laneRestartViewSource) NewestLaneFloors(context.Context, uint32) ([]lane.StoredFloor, error) {
+	return nil, nil
+}
+
 // startLaneTestReader starts the process's lane index on a chain of genesis alone, and stops it
 // when the test ends.
 func startLaneTestReader(t *testing.T, ctx context.Context) {

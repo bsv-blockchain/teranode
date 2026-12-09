@@ -127,6 +127,10 @@ type ClientI interface {
 	// itself come back. above is at most lane.MaxPosition+1; a larger one is refused.
 	LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64, maxHeight uint32) ([]lane.BlockMapRow, error)
 
+	// LaneHasRowsAtOrBelow reports whether a lane has any lane map row of a stored block at maxHeight
+	// or below.
+	LaneHasRowsAtOrBelow(ctx context.Context, laneNum uint8, maxHeight uint32) (bool, error)
+
 	// InsertLaneFloors stores the lane floors computed at an anchor block already stored. It refuses
 	// an anchor it does not find stored, or finds stored as invalid. The insert is insert-only by
 	// lane and anchor: a floor that says what is stored writes nothing, and one that differs fails.

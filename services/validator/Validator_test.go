@@ -2958,7 +2958,7 @@ func TestParentLanePositionsComeFromTheParentRead(t *testing.T) {
 		calls := store.calls
 
 		_, parentLanes, _, err := laneShadowValidator(t, store).getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(),
-			&Options{PrefetchedParents: prefetched})
+			&Options{PrefetchedOutputs: prefetchedOutputs(tx, prefetched)})
 		require.NoError(t, err)
 		require.Equal(t, []uint64{lane.Pack(8, 200), lane.Pack(9, 1)}, parentLanes)
 		require.Equal(t, calls+1, store.calls, "only the parent not prefetched is read")
@@ -3007,9 +3007,9 @@ func TestParentLanePositionsComeFromTheParentRead(t *testing.T) {
 
 			opts := &Options{}
 			if c.prefetched {
-				opts.PrefetchedParents = map[chainhash.Hash]*meta.Data{
+				opts.PrefetchedOutputs = prefetchedOutputs(tx, map[chainhash.Hash]*meta.Data{
 					*first.TxIDChainHash(): {Tx: first, BlockHeights: []uint32{120}, LanePosition: c.position},
-				}
+				})
 			}
 
 			_, parentLanes, _, err := v.getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), opts)
@@ -3104,9 +3104,9 @@ func TestStrictLaneRefusalNeverHidesAParentVerdict(t *testing.T) {
 			v := laneShadowValidator(t, store)
 			v.settings.UtxoStore.SetLaneConversionFinished(true)
 
-			opts := &Options{PrefetchedParents: map[chainhash.Hash]*meta.Data{}}
+			prefetched := map[chainhash.Hash]*meta.Data{}
 			for _, p := range c.prefetched {
-				opts.PrefetchedParents[p] = prefetchedEntry[p]
+				prefetched[p] = prefetchedEntry[p]
 			}
 
 			parents := make([]chainhash.Hash, len(c.inputs))
@@ -3117,6 +3117,7 @@ func TestStrictLaneRefusalNeverHidesAParentVerdict(t *testing.T) {
 			}
 
 			tx := parentOutputsChild(t, parents, vouts)
+			opts := &Options{PrefetchedOutputs: prefetchedOutputs(tx, prefetched)}
 			before := lane.StrictRefusals("validator", lane.StrictStoreRead, lane.StrictReasonParentMissing)
 
 			_, _, _, err := v.getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), opts)
@@ -3143,8 +3144,8 @@ func TestStrictLaneRefusalNeverHidesAParentVerdict(t *testing.T) {
 			v := laneShadowValidator(t, store)
 			v.settings.UtxoStore.SetLaneConversionFinished(true)
 
-			opts := &Options{PrefetchedParents: c.prefetched}
 			tx := parentOutputsChild(t, c.parents, c.vouts)
+			opts := &Options{PrefetchedOutputs: prefetchedOutputs(tx, c.prefetched)}
 			before := lane.StrictRefusals("validator", lane.StrictStoreRead, lane.StrictReasonParentMissing)
 
 			_, _, _, err := v.getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), opts)
