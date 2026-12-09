@@ -39,8 +39,9 @@ parent copies present (a copy is not read, so one missing a parent passes), spen
 spender position, the checkpoint marker or a frozen output, pages with or without their own
 position (a page's own position is not compared with its master's), unmined or off-chain records,
 records whose block's rows list them, and one main-chain block without rows below the first with
-rows (genesis). Records in lane 255, which only a numbering conversion assigns, are refused.
-Anything else is listed as a gap and the command exits 1 having recorded nothing.
+rows (genesis). A record whose own position is in lane 255, which only a numbering conversion
+assigns, is refused; a page's own position is not checked by lane. Anything else is listed as a
+gap and the command exits 1 having recorded nothing.
 
 When the store is complete it writes the assignment manifest at --manifest, records the segment
 in the blockchain database, reads the best block again, and records the segment complete with a
