@@ -465,10 +465,9 @@ func XTestValidator_ValidateInternal_SpendUtxosError_WithConflicting(t *testing.
 }
 
 func TestValidator_ValidateInternal_CreateConflicting_TxAlreadyExists(t *testing.T) {
-	// The existing record is marked conflicting whatever its lane position: the answer is a verdict,
-	// and under strict lane input a missing or unreadable position must not leave it unmarked, so
-	// this path reads none. An unfinished record is neither this transaction validated nor a
-	// conflicting one: it is refused and left unmarked, for the list's repeat to resolve.
+	// The existing record is marked conflicting whatever its lane position, so this path reads none.
+	// An unfinished record is neither this transaction validated nor a conflicting one: it is
+	// refused and left unmarked, for the list's repeat to resolve.
 	for _, tc := range []struct {
 		name       string
 		strict     bool

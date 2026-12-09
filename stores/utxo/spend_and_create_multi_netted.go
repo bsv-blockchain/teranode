@@ -38,9 +38,10 @@ type UnfinishedListWriter interface {
 	// WriteClaims writes, into each parent's unfinished record, its claims: the outputs its
 	// children in the list spend, written spent by them. A spend refuses an unfinished record, so
 	// this is how a child spends a parent before the parent is finished. It writes nothing into a
-	// record that is no longer unfinished, is conflicting, or has a claimed output that is no longer
-	// bare, and answers ErrTxExists for it. One error per parent.
-	WriteClaims(ctx context.Context, parents []*bt.Tx, claims [][]PrefilledSpend, blockHeight uint32) []error
+	// record that is no longer unfinished, is conflicting, is locked while ignoreLocked is false (as
+	// a spend refuses it), or has a claimed output that is no longer bare, and answers ErrTxExists
+	// for it. One error per parent.
+	WriteClaims(ctx context.Context, parents []*bt.Tx, claims [][]PrefilledSpend, blockHeight uint32, ignoreLocked bool) []error
 	// SpendInputs spends the inputs of tx that inputs marks, as a spend-only SpendAndCreate with
 	// lanePos as the spender's position spends all of them, and returns their spends in input order.
 	SpendInputs(ctx context.Context, tx *bt.Tx, blockHeight uint32, lanePos uint64, inputs []bool, flags IgnoreFlags) ([]*Spend, error)
@@ -245,7 +246,7 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 			}
 
 			claimCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bound)
-			claimErrs = w.WriteClaims(claimCtx, parentTxs, claims, blockHeight)
+			claimErrs = w.WriteClaims(claimCtx, parentTxs, claims, blockHeight, spendFlags.IgnoreLocked)
 
 			cancel()
 		}()
@@ -275,8 +276,8 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 
 		<-claimsDone
 
-		// A claim answered ErrTxExists (the parent finished by another writer, conflicting, or holding
-		// an output that is no longer bare) becomes an ordinary spend of that output (late). A parent
+		// A claim answered ErrTxExists (the parent finished by another writer, conflicting, locked
+		// while the list does not ignore locks, or holding an output that is no longer bare) becomes an ordinary spend of that output (late). A parent
 		// that is still unfinished refuses it as creating, which is not a refusal that unwinds, so the
 		// child stays unfinished for the caller's fallback. Any other claim not written fails its
 		// spender: its parent's output is not spent by it.
