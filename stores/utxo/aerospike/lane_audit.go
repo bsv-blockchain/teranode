@@ -45,9 +45,14 @@ var conversionSlotMarker = lane.Pack(lane.BackfillLane, lane.BackfillSlotSentine
 // frozenByte fills the spending data of a frozen output (FROZEN_BYTE in teranode.lua).
 const frozenByte = 0xFF
 
-// LaneAuditTarget is the namespace and set a store URL names, as New reads them. A URL that names
-// no namespace is refused.
+// LaneAuditTarget is the namespace and set a store URL names, read as New reads them.
 func LaneAuditTarget(storeURL *url.URL) (namespace, set string, err error) {
+	return namespaceAndSet(storeURL)
+}
+
+// namespaceAndSet reads the namespace and set a store URL names; the set defaults to txmeta. A URL
+// that names no namespace is refused.
+func namespaceAndSet(storeURL *url.URL) (namespace, set string, err error) {
 	namespace = strings.TrimPrefix(storeURL.Path, "/")
 	if namespace == "" {
 		return "", "", errors.NewConfigurationError("[aerospike] the store URL %s names no namespace", storeURL.Redacted())

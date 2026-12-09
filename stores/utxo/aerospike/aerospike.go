@@ -396,7 +396,7 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 		asl.Logger.SetLevel(asl.DEBUG)
 	}
 
-	namespace, setName, err := LaneAuditTarget(aerospikeURL)
+	namespace, setName, err := namespaceAndSet(aerospikeURL)
 	if err != nil {
 		return nil, err
 	}
