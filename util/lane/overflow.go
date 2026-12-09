@@ -44,7 +44,8 @@ const (
 )
 
 // Overflow holds an index's byte budget for hole data and the bounded cache that serves the rows past
-// it. Its cache holds a quarter of the budget and always the row a lookup asked for last. One
+// it. Its cache holds a quarter of the budget, and past that keeps every row the index call that asked
+// last needs (question), so that call can answer once the rows are read. One
 // background reader reads the blocks lookups queue, one at a time, and a fold reads its block itself
 // under a permit of its own, so at most two blocks' rows are read at once. One Overflow may serve
 // several indexes in turn, as a reader's rebuilds do: a row is keyed by block, lane and first
@@ -74,6 +75,19 @@ type Overflow struct {
 	mismatch func(error)
 
 	hits, loads, failures, skips, dropped atomic.Uint64
+	// questions numbers the index calls that may need spilled rows (question).
+	questions atomic.Uint64
+}
+
+// question returns a new number for one index call, such as one Lookup or TakenBefore, that may need
+// several spilled rows at once. A row admitted for a call never pushes that call's other rows out of
+// the cache, so once its reads land the call can answer. A nil Overflow returns 0.
+func (o *Overflow) question() uint64 {
+	if o == nil {
+		return 0
+	}
+
+	return o.questions.Add(1)
 }
 
 // rowKey names one map row for good: rows are insert-only, and a block's rows of one lane never share
@@ -90,6 +104,8 @@ type cachedRow struct {
 	key   rowKey
 	row   *indexRow
 	bytes uint64
+	// question is the latest index call that asked for the row or used it from the cache.
+	question uint64
 }
 
 // overflowRequest is one block queued for a read: its spilled rows, and those a lookup asked for,
@@ -97,8 +113,14 @@ type cachedRow struct {
 type overflowRequest struct {
 	blockID uint32
 	rows    map[rowKey]*indexRow
-	// asked are the rows lookups asked for, each with the order of its latest ask (Overflow.asks).
-	asked map[rowKey]uint64
+	// asked are the rows lookups asked for, each with its latest ask.
+	asked map[rowKey]overflowAsk
+}
+
+// overflowAsk is a lookup's ask for a row: seq orders it among all asks (Overflow.asks), and question
+// names the index call that asked (Overflow.question).
+type overflowAsk struct {
+	seq, question uint64
 }
 
 // OverflowStats is what the overflow has done since it was made: Hits are lookups the cache served,
@@ -149,7 +171,7 @@ var errOverflowRecent = errors.NewProcessingError("lane index: this row's hole d
 // row returns the spilled row r with its hole data from the cache, without waiting. A row not there
 // answers errOverflowQueued, and its block is queued for the background reader with every spilled row
 // spilledOf names for it, unless it is queued or being read already.
-func (o *Overflow) row(r *indexRow, spilledOf func(blockID uint32) []*indexRow) (*indexRow, error) {
+func (o *Overflow) row(r *indexRow, spilledOf func(blockID uint32) []*indexRow, question uint64) (*indexRow, error) {
 	key := keyOf(r)
 
 	o.mu.Lock()
@@ -159,7 +181,10 @@ func (o *Overflow) row(r *indexRow, spilledOf func(blockID uint32) []*indexRow) 
 		o.lru.MoveToFront(e)
 		o.hits.Add(1)
 
-		return e.Value.(*cachedRow).row, nil
+		c := e.Value.(*cachedRow)
+		c.question = question
+
+		return c.row, nil
 	}
 
 	if until, ok := o.failed[key]; ok && o.now().Before(until) {
@@ -168,18 +193,19 @@ func (o *Overflow) row(r *indexRow, spilledOf func(blockID uint32) []*indexRow) 
 		return nil, errOverflowRecent
 	}
 
-	o.request(key, r, spilledOf)
+	o.request(key, r, spilledOf, question)
 
 	return nil, errOverflowQueued
 }
 
 // request queues r's block for a read. The caller holds the mutex.
-func (o *Overflow) request(key rowKey, r *indexRow, spilledOf func(blockID uint32) []*indexRow) {
+func (o *Overflow) request(key rowKey, r *indexRow, spilledOf func(blockID uint32) []*indexRow, question uint64) {
 	o.asks++
+	ask := overflowAsk{seq: o.asks, question: question}
 
 	if o.reading != nil && o.reading.blockID == r.blockID {
 		if _, ok := o.reading.rows[key]; ok {
-			o.reading.asked[key] = o.asks
+			o.reading.asked[key] = ask
 
 			return
 		}
@@ -187,7 +213,7 @@ func (o *Overflow) request(key rowKey, r *indexRow, spilledOf func(blockID uint3
 
 	if req, ok := o.queued[r.blockID]; ok {
 		req.rows[key] = r
-		req.asked[key] = o.asks
+		req.asked[key] = ask
 
 		return
 	}
@@ -198,7 +224,7 @@ func (o *Overflow) request(key rowKey, r *indexRow, spilledOf func(blockID uint3
 		return
 	}
 
-	req := &overflowRequest{blockID: r.blockID, rows: map[rowKey]*indexRow{key: r}, asked: map[rowKey]uint64{key: o.asks}}
+	req := &overflowRequest{blockID: r.blockID, rows: map[rowKey]*indexRow{key: r}, asked: map[rowKey]overflowAsk{key: ask}}
 
 	for _, s := range spilledOf(r.blockID) {
 		req.rows[keyOf(s)] = s
@@ -311,12 +337,12 @@ func (o *Overflow) settle(req *overflowRequest, rows []MapRow, err error) {
 	o.mu.Lock()
 
 	// Rows no lookup asked for first, then the asked ones in the order of their latest ask.
-	slices.SortFunc(ok, func(a, b parsed) int { return cmp.Compare(req.asked[a.key], req.asked[b.key]) })
+	slices.SortFunc(ok, func(a, b parsed) int { return cmp.Compare(req.asked[a.key].seq, req.asked[b.key].seq) })
 
 	for _, p := range ok {
 		o.loads.Add(1)
 		delete(o.failed, p.key)
-		o.admit(p.key, p.row)
+		o.admit(p.key, p.row, req.asked[p.key].question)
 	}
 
 	for _, key := range bad {
@@ -398,9 +424,10 @@ func pick(r *indexRow, rows []MapRow) (*indexRow, error) {
 	return nil, errors.NewProcessingError("lane index: block %d has no lane %d row at %d", r.blockID, r.lane, r.first)
 }
 
-// admit caches row in place of any cached copy, dropping the least recently used rows until it fits;
-// the row admitted last always stays. The caller holds the mutex.
-func (o *Overflow) admit(key rowKey, row *indexRow) {
+// admit caches row for question in place of any cached copy, dropping the least recently used rows
+// until it fits, but none question asked for or used: the rows one index call needs stay together, past
+// the cache's size if they must. The row admitted last always stays. The caller holds the mutex.
+func (o *Overflow) admit(key rowKey, row *indexRow, question uint64) {
 	if el, ok := o.cached[key]; ok {
 		old := o.lru.Remove(el).(*cachedRow)
 		delete(o.cached, key)
@@ -409,13 +436,19 @@ func (o *Overflow) admit(key rowKey, row *indexRow) {
 
 	n := row.holeBytes()
 
-	for o.lru.Len() > 0 && o.bytes+n > o.cacheBytes {
-		old := o.lru.Remove(o.lru.Back()).(*cachedRow)
-		delete(o.cached, old.key)
-		o.bytes -= old.bytes
+	for el := o.lru.Back(); el != nil && o.bytes+n > o.cacheBytes; {
+		prev := el.Prev()
+
+		if old := el.Value.(*cachedRow); question == 0 || old.question != question {
+			o.lru.Remove(el)
+			delete(o.cached, old.key)
+			o.bytes -= old.bytes
+		}
+
+		el = prev
 	}
 
-	o.cached[key] = o.lru.PushFront(&cachedRow{key: key, row: row, bytes: n})
+	o.cached[key] = o.lru.PushFront(&cachedRow{key: key, row: row, bytes: n, question: question})
 	o.bytes += n
 }
 

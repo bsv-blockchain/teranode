@@ -235,6 +235,24 @@ func TestOverflowReadsARowOncePerRow(t *testing.T) {
 	c.store.delay.Store(0)
 	require.True(t, c.main().Lookup(Pack(8, 20)).Mined)
 	require.Equal(t, 1, c.store.readsOf(4))
+
+	// One question that needs spilled rows of two blocks at once keeps both cached once read, though
+	// the cache holds one row: block 6's row, cached for an earlier lookup, stays while block 5's is
+	// read, so a hole both rows cover answers unmined, and block 6 counts the positions it took again.
+	c.add(5, 4, 5, holed(t, 9, 1, 100))
+	c.add(6, 5, 6, holed(t, 9, 1, 200))
+	c.tip(6)
+	require.True(t, settled(t, c.over, c.main(), Pack(9, 150)).Mined, "only block 6's row covers 150")
+	require.Equal(t, Answer{}, settled(t, c.over, c.main(), Pack(9, 11)))
+
+	byRow, judged := uint64(0), false
+	for i := 0; i < 5 && !judged; i++ {
+		waitIdle(t, c.over)
+		byRow, _, _, judged = c.main().TakenBefore(6)
+	}
+
+	require.True(t, judged, "block 6's row and block 5's are cached together")
+	require.Positive(t, byRow)
 }
 
 // TestOverflowLookupNeverWaits checks that a lookup answers at once while its block's read hangs, that
@@ -269,7 +287,7 @@ func TestOverflowLookupNeverWaits(t *testing.T) {
 	start := time.Now()
 
 	for range 100 {
-		_, err := o.row(r3, both)
+		_, err := o.row(r3, both, 0)
 		require.ErrorIs(t, err, errOverflowQueued)
 	}
 
@@ -278,11 +296,11 @@ func TestOverflowLookupNeverWaits(t *testing.T) {
 
 	// Block 1's read hangs; the queue fills behind it, and past it a request is turned away.
 	for id := uint32(2); id < 2+overflowQueueLen; id++ {
-		_, err := o.row(spilled(id, lane3), func(uint32) []*indexRow { return nil })
+		_, err := o.row(spilled(id, lane3), func(uint32) []*indexRow { return nil }, 0)
 		require.ErrorIs(t, err, errOverflowQueued)
 	}
 
-	_, err := o.row(spilled(1_000, lane3), func(uint32) []*indexRow { return nil })
+	_, err := o.row(spilled(1_000, lane3), func(uint32) []*indexRow { return nil }, 0)
 	require.ErrorIs(t, err, errOverflowQueued)
 	require.Equal(t, uint64(1), o.Stats().Dropped)
 
@@ -290,7 +308,7 @@ func TestOverflowLookupNeverWaits(t *testing.T) {
 	waitIdle(t, o)
 	require.Equal(t, int32(1+overflowQueueLen), reads.Load(), "block 1 read once for its 100 lookups")
 
-	row, err := o.row(r4, both)
+	row, err := o.row(r4, both, 0)
 	require.NoError(t, err, "lane 4's row came with lane 3's read")
 	require.Equal(t, r4.last, row.last)
 	require.Equal(t, int32(1+overflowQueueLen), reads.Load())
@@ -298,7 +316,7 @@ func TestOverflowLookupNeverWaits(t *testing.T) {
 	// Block 1 read again while both its rows are cached: each replaces its cached copy.
 	o.mu.Lock()
 	cachedRows := o.lru.Len()
-	o.request(keyOf(r3), r3, both)
+	o.request(keyOf(r3), r3, both, 0)
 	o.mu.Unlock()
 	waitIdle(t, o)
 	require.Equal(t, cachedRows, o.lru.Len())
@@ -320,16 +338,16 @@ func TestOverflowLookupNeverWaits(t *testing.T) {
 
 	o0.OnMismatch(func(error) {
 		if calls++; calls == 1 {
-			_, asked = o0.row(s4, all)
+			_, asked = o0.row(s4, all, 0)
 		}
 	})
 
-	_, err = o0.row(s3, all)
+	_, err = o0.row(s3, all, 0)
 	require.ErrorIs(t, err, errOverflowQueued)
 	waitIdle(t, o0)
 	require.ErrorIs(t, asked, errOverflowQueued, "lane 4's row was evicted by lane 3's")
 
-	row, err = o0.row(s4, all)
+	row, err = o0.row(s4, all, 0)
 	require.NoError(t, err, "the lookup after the read settled queued a read of its own")
 	require.Equal(t, s4.last, row.last)
 }
@@ -361,11 +379,11 @@ func TestOverflowFailedReadMarksTheRow(t *testing.T) {
 
 		r := full.spilledCopy()
 
-		_, err = o.row(r, none)
+		_, err = o.row(r, none, 0)
 		require.ErrorIs(t, err, errOverflowQueued)
 		waitIdle(t, o)
 
-		_, err = o.row(r, none)
+		_, err = o.row(r, none, 0)
 		require.ErrorIs(t, err, errOverflowRecent)
 	}
 
@@ -381,11 +399,11 @@ func TestOverflowFailedReadMarksTheRow(t *testing.T) {
 	full, err := loadRow(1, rows[0])
 	require.NoError(t, err)
 
-	_, err = o.row(full.spilledCopy(), none)
+	_, err = o.row(full.spilledCopy(), none, 0)
 	require.ErrorIs(t, err, errOverflowQueued)
 	waitIdle(t, o)
 
-	_, err = o.row(full.spilledCopy(), none)
+	_, err = o.row(full.spilledCopy(), none, 0)
 	require.ErrorIs(t, err, errOverflowRecent)
 	require.Equal(t, uint64(3), o.Stats().Failures)
 }

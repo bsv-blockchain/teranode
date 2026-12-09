@@ -386,12 +386,13 @@ type IndexSnapshot struct {
 
 // resident returns r with its hole data: r itself, or, for a spilled row, the row from the overflow's
 // cache. A spilled row not in the cache answers an error at once, and its block is queued for a read.
-func (s *IndexSnapshot) resident(r *indexRow) (*indexRow, error) {
+// question names the index call that asks (Overflow.question), so the rows it needs stay cached together.
+func (s *IndexSnapshot) resident(r *indexRow, question uint64) (*indexRow, error) {
 	if !r.spilled {
 		return r, nil
 	}
 
-	return s.over.row(r, s.spilledOf)
+	return s.over.row(r, s.spilledOf, question)
 }
 
 // spilledOf is block id's spilled rows, for the overflow to read back together.
@@ -654,8 +655,9 @@ func (v *ChainView) Lookup(pos uint64) Answer {
 // It answers ViaUnread when a row was not in the overflow's cache and no other row took p.
 func (v *ChainView) lookupSpilled(ls *laneState, p uint64) Answer {
 	var (
-		a      Answer
-		unread bool
+		a        Answer
+		unread   bool
+		question = v.snap.over.question()
 	)
 
 	ls.covering(p, func(r *indexRow) bool {
@@ -668,7 +670,7 @@ func (v *ChainView) lookupSpilled(ls *laneState, p uint64) Answer {
 			return true
 		}
 
-		full, err := v.snap.resident(r)
+		full, err := v.snap.resident(r, question)
 		if err != nil {
 			unread = true
 
@@ -704,7 +706,7 @@ func (v *ChainView) TakenBefore(id uint32) (byRow, byFloor uint64, hasRows, judg
 		return 0, 0, false, true
 	}
 
-	unread := false
+	unread, question := false, v.snap.over.question()
 
 	for i, own := range b.rows {
 		ls := v.snap.lanes[b.lanes[i]]
@@ -713,7 +715,7 @@ func (v *ChainView) TakenBefore(id uint32) (byRow, byFloor uint64, hasRows, judg
 			continue
 		}
 
-		ownRow, err := v.snap.resident(own)
+		ownRow, err := v.snap.resident(own, question)
 		if err != nil {
 			unread = true
 		}
@@ -732,7 +734,7 @@ func (v *ChainView) TakenBefore(id uint32) (byRow, byFloor uint64, hasRows, judg
 				continue
 			}
 
-			full, err := v.snap.resident(r)
+			full, err := v.snap.resident(r, question)
 			if err != nil {
 				unread = true
 			}
@@ -767,7 +769,7 @@ func (s *IndexSnapshot) TakenOffMain(pos uint64, height uint32) (taken, judged b
 		return false, true
 	}
 
-	found, unread := false, false
+	found, unread, question := false, false, s.over.question()
 
 	ls.covering(p, func(r *indexRow) bool {
 		b, ok := s.blocks[r.blockID]
@@ -779,7 +781,7 @@ func (s *IndexSnapshot) TakenOffMain(pos uint64, height uint32) (taken, judged b
 			return true
 		}
 
-		if !s.rowTakes(r, p, &unread) {
+		if !s.rowTakes(r, p, question, &unread) {
 			return true
 		}
 
@@ -791,15 +793,15 @@ func (s *IndexSnapshot) TakenOffMain(pos uint64, height uint32) (taken, judged b
 	return found, found || !unread
 }
 
-// rowTakes reports whether row r took p, taking a spilled row from the overflow's cache; one not there sets
-// *unread and reports false.
-func (s *IndexSnapshot) rowTakes(r *indexRow, p uint64, unread *bool) bool {
+// rowTakes reports whether row r took p, taking a spilled row from the overflow's cache for question;
+// one not there sets *unread and reports false.
+func (s *IndexSnapshot) rowTakes(r *indexRow, p uint64, question uint64, unread *bool) bool {
 	taken, known := r.takes(p)
 	if known {
 		return taken
 	}
 
-	full, err := s.resident(r)
+	full, err := s.resident(r, question)
 	if err != nil {
 		*unread = true
 
@@ -836,7 +838,7 @@ func (s *IndexSnapshot) OffMainTaker(pos uint64) (id, height uint32, ok, judged 
 		return 0, 0, false, true
 	}
 
-	unread := false
+	unread, question := false, s.over.question()
 
 	ls.covering(p, func(r *indexRow) bool {
 		if _, onMain := s.main[r.blockID]; onMain {
@@ -844,7 +846,7 @@ func (s *IndexSnapshot) OffMainTaker(pos uint64) (id, height uint32, ok, judged 
 		}
 
 		b, loaded := s.blocks[r.blockID]
-		if !loaded || !s.rowTakes(r, p, &unread) {
+		if !loaded || !s.rowTakes(r, p, question, &unread) {
 			return true
 		}
 
