@@ -2073,6 +2073,10 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 
 			if !unstored && !onChain {
 				if marked, markErr := u.markMinedIfLaneRowsStored(ctx, block, blockHeaderMeta); markErr != nil || marked {
+					if marked {
+						u.logger.Warnf("[setTxMined][%s] kept the block's stored lane map rows after the mined write left records unmarked: %v", block.Hash().String(), err)
+					}
+
 					return markErr
 				}
 			}
