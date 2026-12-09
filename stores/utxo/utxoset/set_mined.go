@@ -451,6 +451,7 @@ func (s *Store) answerMinedLongAgo(ctx context.Context, missing []chainhash.Hash
 	var notFound []chainhash.Hash
 
 	unmarked := 0
+	answered := 0
 
 	for _, h := range missing {
 		if ferr, failed := res.failed[h]; failed {
@@ -471,6 +472,7 @@ func (s *Store) answerMinedLongAgo(ctx context.Context, missing []chainhash.Hash
 		ids := append([]uint32(nil), d.BlockIDs...)
 		if !slices.Contains(ids, info.BlockID) {
 			ids = append(ids, info.BlockID)
+			answered++ // answered with the block's id, which recordMined did not write
 		}
 
 		out[h] = ids
@@ -478,7 +480,7 @@ func (s *Store) answerMinedLongAgo(ctx context.Context, missing []chainhash.Hash
 
 	if len(notFound) > 0 {
 		err := errors.NewTxNotFoundError("[utxoset][SetMinedMulti] %s (%d not found, %d of them with a record and no block id)", notFound[0].String(), len(notFound), unmarked)
-		if unmarked > 0 {
+		if unmarked > 0 || answered > 0 {
 			return err
 		}
 

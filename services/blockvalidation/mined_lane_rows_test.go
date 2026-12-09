@@ -1950,6 +1950,22 @@ func TestMinedStepStrictRefusals(t *testing.T) {
 		require.Error(t, f.bv.setTxMinedStatus(ctx, f.block.Hash()))
 		require.False(t, blockMined(t, f), "mined_set stays false")
 	})
+
+	// The mined-write shortcut never compares the stored rows with the block, so at strict a write
+	// whose only failures are missing records leaves the block not yet mined.
+	t.Run("a mined write that only left missing records unmarked", func(t *testing.T) {
+		f := newQuickLaneCommitFixture(t, "STRICT_GATE_only_missing")
+		withSubtreeFiles(t, f)
+		storeWithRows(t, f)
+
+		f.bv.settings.UtxoStore.SetLaneConversionFinished(true)
+		require.True(t, f.bv.settings.UtxoStore.LaneStrict())
+
+		f.bv.utxoStore = &unmarkedUtxoStore{Store: f.bv.utxoStore}
+
+		require.Error(t, f.bv.setTxMinedStatus(ctx, f.block.Hash()))
+		require.False(t, blockMined(t, f), "mined_set stays false")
+	})
 }
 
 // dataOnlyOf is a data-only transaction spending output 3 of root, which quickLaneBlock leaves

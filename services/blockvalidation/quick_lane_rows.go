@@ -465,8 +465,8 @@ func (u *BlockValidation) writeQuickLaneBitmaps(ctx context.Context, block *mode
 // record mined, so it runs the mined step's lane part (storeMinedLaneRows), which builds the rows
 // from the files writeQuickLaneBitmaps wrote, and sets mined_set. A failure leaves mined_set false,
 // and the block is queued for the setMined worker, whose full run is the retry the mined-not-set
-// sweep also reaches. When the rows had landed at mined_set generation 0, a failed row step before
-// lane input is strict (a late lane bitmaps read, rows that cannot be built, or the insert) or a mined
+// sweep also reaches. Before lane input is strict, when the rows had landed at mined_set generation 0,
+// a failed row step (a late lane bitmaps read, rows that cannot be built, or the insert) or a mined
 // write that only left records unmarked can still set mined_set through the stored-rows shortcut, under the conditions
 // markMinedIfLaneRowsStored and markMinedAfterIncompleteWrite check. A block AddBlock found stored,
 // possibly by another route under another id, is left to that worker too: only it marks the records

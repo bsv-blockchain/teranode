@@ -2144,7 +2144,9 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 		// refuse costs no more than before; one they pass pays the shortcut's reads on every retry. A
 		// failed read leaves the block to the failure path. A failed mined_set write returns without
 		// the heal marker, since the write may have committed.
-		if hasErrorMarker(err, model.MinedWriteIncompleteKey) {
+		// At strict lane input the stored rows must be proven, and this shortcut never compares them
+		// with the block, so the block takes the failure path.
+		if !u.settings.UtxoStore.LaneStrict() && hasErrorMarker(err, model.MinedWriteIncompleteKey) {
 			marked, shortcutErr := u.markMinedAfterIncompleteWrite(ctx, block, blockHeaderMeta, ids, queried.ids())
 
 			var (
