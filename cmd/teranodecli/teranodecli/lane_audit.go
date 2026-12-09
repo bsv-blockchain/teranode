@@ -32,8 +32,9 @@ utxoset UTXO store and writes nothing to it.
 For each transaction record it counts whether the record holds its own position and in which
 lane, and whether a record that has parents holds its copy of their positions. On Aerospike it
 also counts the spender position in the slot of every spent output (a position, the checkpoint
-marker a record-less spender leaves, or empty), page records with and without their master's
-position, and slot moves still owed. On utxoset it also counts the unspent outputs and spend
+marker a record-less spender leaves, or empty), page records with a position, without one, or with
+a value that is not a position, and slot moves still owed. It does not compare a page's position
+with its master's. On utxoset it also counts the unspent outputs and spend
 journal rows that hold their creator's position.
 
 It walks the main chain from the best block down to --from-height by parent hash, then reads each
@@ -52,8 +53,9 @@ node writing unmined transactions without a new block is not caught by that chec
 The UTXO store is opened read only: an Aerospike client with no store startup, or a Postgres pool
 whose transactions are all read only. The blockchain store is not: it opens as rewrite-body-records
 opens it, with its normal startup. On Postgres that runs its create-if-missing schema steps, sets
-the blocks table's autovacuum option, makes sure its chain-write row exists, and starts a background
-rebuild of its on_main_chain flags. The audit reads none of those flags; it walks the chain by
+the blocks table's autovacuum option, makes sure its chain-write row exists, and starts its background
+work: a rebuild of its on_main_chain flags, and a periodic sweep that deletes old block-ID
+reservation rows whose blocks are stored. The audit reads none of those flags; it walks the chain by
 parent hash.
 
 The Aerospike scan reads every record in the chosen partitions. The utxoset utxo and spend_journal
