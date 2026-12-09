@@ -23,6 +23,7 @@ import (
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
+	blobfile "github.com/bsv-blockchain/teranode/stores/blob/file"
 	blobmemory "github.com/bsv-blockchain/teranode/stores/blob/memory"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/blob/storetypes"
@@ -1424,6 +1425,51 @@ func (s *bitmapsDAHStore) SetDAH(ctx context.Context, key []byte, fileType filef
 	return s.Store.SetDAH(ctx, key, fileType, dah, opts...)
 }
 
+// chainDeletionScheduler schedules and cancels blob deletions in the test's blockchain store, as the
+// blockchain service does for the production subtree store.
+type chainDeletionScheduler struct {
+	store interface {
+		ScheduleBlobDeletion(context.Context, *blockchainsql.ScheduleRequest) (int64, error)
+		CancelBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType int32) error
+	}
+}
+
+func (s chainDeletionScheduler) ScheduleBlobDeletion(ctx context.Context, key []byte, fileType string, storeType storetypes.BlobStoreType, dah uint32) (int64, bool, error) {
+	id, err := s.store.ScheduleBlobDeletion(ctx, &blockchainsql.ScheduleRequest{BlobKey: key, FileType: fileType, StoreType: int32(storeType), DeleteAtHeight: dah})
+
+	return id, err == nil, err
+}
+
+func (s chainDeletionScheduler) CancelBlobDeletion(ctx context.Context, key []byte, fileType string, storeType storetypes.BlobStoreType) (bool, error) {
+	return true, s.store.CancelBlobDeletion(ctx, key, fileType, int32(storeType))
+}
+
+// fileSubtreeStoreFrom is a file subtree store holding from's subtree and subtree data files of
+// subtrees, scheduling its deletions with scheduler.
+func fileSubtreeStoreFrom(t *testing.T, from blob.Store, subtrees []*chainhash.Hash, scheduler options.BlobDeletionScheduler) blob.Store {
+	t.Helper()
+
+	storeURL, err := url.Parse("file://" + t.TempDir())
+	require.NoError(t, err)
+
+	store, err := blobfile.New(ulogger.TestLogger{}, storeURL, options.WithBlobDeletionScheduler(scheduler), options.WithStoreType(storetypes.SUBTREESTORE))
+	require.NoError(t, err)
+
+	for _, hash := range subtrees {
+		for _, fileType := range []fileformat.FileType{fileformat.FileTypeSubtree, fileformat.FileTypeSubtreeData} {
+			data, getErr := from.Get(context.Background(), hash[:], fileType)
+			if errors.Is(getErr, errors.ErrNotFound) {
+				continue
+			}
+
+			require.NoError(t, getErr)
+			require.NoError(t, store.Set(context.Background(), hash[:], fileType, data))
+		}
+	}
+
+	return store
+}
+
 // extendFailsChain answers ExtendBlobDeletion with an error from its failFrom'th call on, counting
 // from 1, and passes the calls before it through.
 type extendFailsChain struct {
@@ -1457,6 +1503,8 @@ func TestRewrittenLaneBitmapsFileLivesAsLongAsItsSubtreeFile(t *testing.T) {
 		checkFailsFrom int
 		// earlierDAH is a deletion an earlier writer scheduled for the lane bitmaps file.
 		earlierDAH uint32
+		// fileStore runs on the file store and the SQL deletion scheduler, with earlierDAH's row in it.
+		fileStore bool
 		// permanent: the file ends with no deletion height; otherwise it ends at the tip plus retention.
 		permanent bool
 	}{
@@ -1465,6 +1513,7 @@ func TestRewrittenLaneBitmapsFileLivesAsLongAsItsSubtreeFile(t *testing.T) {
 		{name: "subtree file not yet validated", toCheck: true},
 		{name: "the check fails", checkFailsFrom: 1, permanent: true},
 		{name: "the check fails, with an earlier writer's deletion", checkFailsFrom: 1, earlierDAH: 7, permanent: true},
+		{name: "the check fails, with an earlier writer's deletion, on the file store", checkFailsFrom: 1, earlierDAH: 7, fileStore: true, permanent: true},
 		{name: "the check after the lowering fails", scheduled: true, checkFailsFrom: 2, permanent: true},
 		{name: "the subtree file is promoted alongside", scheduled: true, promoted: true, permanent: true},
 	}
@@ -1506,6 +1555,12 @@ func TestRewrittenLaneBitmapsFileLivesAsLongAsItsSubtreeFile(t *testing.T) {
 			require.NoError(t, f.subtreeStore.Del(ctx, hash[:], fileformat.FileTypeSubtreeLaneBitmaps))
 			store.dah = tc.earlierDAH
 
+			if tc.fileStore {
+				store.Store = fileSubtreeStoreFrom(t, f.subtreeStore, f.block.Subtrees, chainDeletionScheduler{scheduler})
+				_, err := scheduler.ScheduleBlobDeletion(ctx, &blockchainsql.ScheduleRequest{BlobKey: hash[:], FileType: string(fileformat.FileTypeSubtreeLaneBitmaps), StoreType: int32(storetypes.SUBTREESTORE), DeleteAtHeight: tc.earlierDAH})
+				require.NoError(t, err)
+			}
+
 			if tc.promoted {
 				store.onLower = func() {
 					require.NoError(t, scheduler.CancelBlobDeletion(ctx, hash[:], string(fileformat.FileTypeSubtree), int32(storetypes.SUBTREESTORE)))
@@ -1530,6 +1585,13 @@ func TestRewrittenLaneBitmapsFileLivesAsLongAsItsSubtreeFile(t *testing.T) {
 				_, _, err = f.bv.subtreeLaneBitmaps(ctx, f.block, false)
 				require.NoError(t, err)
 				require.Zero(t, store.dah)
+
+				if tc.fileStore {
+					// The deletion the earlier writer scheduled is gone from the scheduler.
+					scheduledDeletions, _, listErr := scheduler.ListScheduledBlobDeletions(ctx, &blockchainsql.ListFilters{Limit: 10})
+					require.NoError(t, listErr)
+					require.Empty(t, scheduledDeletions)
+				}
 
 				return
 			}
