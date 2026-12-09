@@ -231,13 +231,22 @@ func (s *Store) unspendLua(ctx context.Context, spend *utxo.Spend) error {
 		return errors.NewProcessingError("[Unspend] SpendingData is required for %s:%d", spend.TxID, spend.Vout)
 	}
 
-	ret, aErr := s.executeTeranodeOp(policy, key, subOpUnspend, "unspend",
+	args := []any{
 		int(offset),                // vout adjusted for utxoBatchSize
 		spend.UTXOHash[:],          // utxo hash
 		spend.SpendingData.Bytes(), // expected stored spending data (mandatory ownership check; #766)
 		int(s.GetBlockHeight()),
 		s.settings.GetUtxoStoreSpentDeleteRetention(),
-	)
+	}
+
+	// An outpoint-only spend recorded no utxo hash of its own (its UTXOHash is the zero hash), so
+	// its unspend asks teranode.lua to skip the hash comparison; the ownership check still runs.
+	// Every other unspend sends the arguments it always did.
+	if spend.OutpointOnly {
+		args = append(args, true)
+	}
+
+	ret, aErr := s.executeTeranodeOp(policy, key, subOpUnspend, "unspend", args...)
 	if aErr != nil {
 		if e, ok := aErr.(*aerospike.AerospikeError); ok {
 			prometheusUtxoMapErrors.WithLabelValues("Reset", e.ResultCode.String()).Inc()

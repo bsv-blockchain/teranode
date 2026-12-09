@@ -392,12 +392,14 @@ func (s *Server) runPrunePhases(ctx context.Context, blockHeight uint32, blockHa
 	if s.prunerService != nil {
 		startTime := time.Now()
 		recordsProcessed, err := s.prunerService.Prune(ctx, blockHeight, blockHashStr)
+		// A failed prune can still have deleted records before the error, so they are counted either way.
+		prunerDeletingChildren.Add(float64(recordsProcessed))
+
 		if err != nil {
 			s.logger.Errorf("[pruner][%s:%d] phase 2: DAH pruner failed: %v", blockHashStr, blockHeight, err)
 			prunerErrors.WithLabelValues("dah_pruner").Inc()
 		} else {
 			prunerDuration.WithLabelValues("dah_pruner").Observe(time.Since(startTime).Seconds())
-			prunerDeletingChildren.Add(float64(recordsProcessed))
 		}
 	}
 

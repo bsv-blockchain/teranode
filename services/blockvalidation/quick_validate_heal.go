@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	safeconversion "github.com/bsv-blockchain/go-safe-conversion"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
@@ -13,6 +14,7 @@ import (
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/util/lane"
 )
 
 // minedStatusNotWrittenKey marks setTxMinedStatus failing to write the block's mined status to
@@ -61,7 +63,8 @@ func (u *BlockValidation) retrySetMinedAfterHeal(ctx context.Context, blockHash 
 // below the checkpoint quick validation runs under, with a record missing unless
 // evenWithEveryRecord is set, and not again in this process once it has finished a block. It does not run once the chain has gone half the UTXO
 // retention past the block, because by then a missing record may be one the pruner deleted after
-// it was spent, and writing it again would bring back spent outputs.
+// it was spent, and writing it again would bring back spent outputs. At strict lane input it runs
+// only when evenWithEveryRecord is set and every record its lane bitmaps files do not list exists.
 func (u *BlockValidation) healIncompleteQuickValidation(ctx context.Context, blockHash *chainhash.Hash, evenWithEveryRecord ...bool) (bool, error) {
 	if _, done := u.quickValidationHealed.Load(*blockHash); done {
 		return false, nil
@@ -109,16 +112,44 @@ func (u *BlockValidation) healIncompleteQuickValidation(ctx context.Context, blo
 		}
 	}()
 
-	existing, carried, missing, total, _, err := u.countMissingRecords(ctx, block)
+	// At strict lane input the subtrees' lane bitmaps files list the data-only transactions quick
+	// validation stored no record for. Those are not counted missing, and the heal pass creates none.
+	strict := u.settings.UtxoStore.LaneStrict()
+
+	var withoutRecord map[int]*roaring64.Bitmap
+
+	if strict {
+		files, err := u.readMinedLaneFiles(ctx, block)
+		if err != nil {
+			return false, err
+		}
+
+		withoutRecord = files.noRecordBySubtree()
+	}
+
+	existing, carried, missing, total, _, err := u.countMissingRecords(ctx, block, withoutRecord)
 	if err != nil || (missing == 0 && (len(evenWithEveryRecord) == 0 || !evenWithEveryRecord[0])) {
 		return false, err
 	}
 
-	// At shadow the mined step builds the block's rows from its subtrees' lane bitmaps files, which
-	// predate the records this heal creates. Deleted before the heal's first write, the mined step
-	// writes each one again from the records whenever it next runs, however far the heal got.
-	if err = u.deleteLaneBitmapsFiles(ctx, block); err != nil {
-		return false, err
+	// At strict lane input a missing record the files do not list is refused: the blockchain store
+	// refuses to store a block over a quick validation that stopped part way, so such a record is a
+	// fault. The block stays not yet mined, with its lane bitmaps files kept. Records that all exist
+	// but name an id no stored block holds, as a retry after a refused stale id reservation leaves
+	// them, are healed, with the files kept: the pass creates no record they list.
+	if strict && missing > 0 {
+		lane.CountStrictRefusal(laneBlockValidationService, lane.StrictMinedStep, lane.StrictReasonHeal, 1)
+
+		return false, errors.NewProcessingError("[setTxMined][%s] block %d has %d of %d records missing; strict lane input does not write them again, so the block is left not yet mined", blockHash.String(), block.Height, missing, total)
+	}
+
+	// Before strict lane input the mined step builds the block's rows from its subtrees' lane bitmaps
+	// files, which predate the records this heal creates. Deleted before the heal's first write, the
+	// mined step writes each one again from the records whenever it next runs, however far the heal got.
+	if !strict {
+		if err = u.deleteLaneBitmapsFiles(ctx, block); err != nil {
+			return false, err
+		}
 	}
 
 	markerID, err := u.healMarkerID(ctx, block.Hash())
@@ -138,7 +169,7 @@ func (u *BlockValidation) healIncompleteQuickValidation(ctx context.Context, blo
 
 	// In parent order, so a kill part way leaves records missing, which brings the heal back, rather
 	// than records whose inputs are unspent, which setMined would pass.
-	if _, err = u.processBlockSubtrees(withHealPass(ctx), block, u.quickValidateOutpointOnly(block), nil); err != nil {
+	if _, err = u.processBlockSubtrees(withHealPass(ctx, withoutRecord), block, u.quickValidateOutpointOnly(block), nil); err != nil {
 		return false, err
 	}
 
@@ -197,9 +228,10 @@ func (u *BlockValidation) recordsMayBePruned(ctx context.Context, block *model.B
 var recordReadChunk = 1000
 
 // countMissingRecords loads block's subtrees and counts the transactions, coinbase aside, that
-// have no record in the UTXO store. It returns those that have one by subtree index, and by each
-// block id their records carry, and counts the records that are locked.
-func (u *BlockValidation) countMissingRecords(ctx context.Context, block *model.Block) (existing map[int][]*chainhash.Hash, carried map[uint32]map[int][]*chainhash.Hash, missing, total, locked int, err error) {
+// have no record in the UTXO store and that withoutRecord, by subtree index and node index, does
+// not list. It returns those that have one by subtree index, and by each block id their records carry,
+// and counts the records that are locked.
+func (u *BlockValidation) countMissingRecords(ctx context.Context, block *model.Block, withoutRecord map[int]*roaring64.Bitmap) (existing map[int][]*chainhash.Hash, carried map[uint32]map[int][]*chainhash.Hash, missing, total, locked int, err error) {
 	subtrees, err := block.GetSubtrees(ctx, u.logger, u.subtreeStore, u.settings.Block.GetAndValidateSubtreesConcurrency)
 	if err != nil {
 		return nil, nil, 0, 0, 0, err
@@ -208,16 +240,18 @@ func (u *BlockValidation) countMissingRecords(ctx context.Context, block *model.
 	var (
 		unresolved  []*utxo.UnresolvedMetaData
 		subtreeIdxs []int
+		nodeIdxs    []uint64
 	)
 
 	for subtreeIdx, subtree := range subtrees {
-		for _, node := range subtree.Nodes {
+		for nodeIdx, node := range subtree.Nodes {
 			if node.Hash.Equal(subtreepkg.CoinbasePlaceholderHashValue) {
 				continue
 			}
 
 			unresolved = append(unresolved, &utxo.UnresolvedMetaData{Hash: node.Hash, Idx: len(unresolved)})
 			subtreeIdxs = append(subtreeIdxs, subtreeIdx)
+			nodeIdxs = append(nodeIdxs, uint64(nodeIdx)) //nolint:gosec // a node index is never negative
 		}
 	}
 
@@ -259,7 +293,9 @@ func (u *BlockValidation) countMissingRecords(ctx context.Context, block *model.
 				carried[id][subtreeIdx] = append(carried[id][subtreeIdx], &item.Hash)
 			}
 		case errors.Is(item.Err, errors.ErrTxNotFound):
-			missing++
+			if listed := withoutRecord[subtreeIdxs[item.Idx]]; listed == nil || !listed.Contains(nodeIdxs[item.Idx]) {
+				missing++
+			}
 		default:
 			return nil, nil, 0, 0, 0, item.Err
 		}
@@ -393,15 +429,14 @@ func (r *ancestorQueryRecorder) ids() []uint32 {
 // that id, so such an id means a run that stopped part way, before another route stored the block or
 // during an earlier heal. Its records can all exist with their inputs unspent, which no missing
 // record would show. ids are the ones setMined's slow path asked about, empty in normal running.
-func (u *BlockValidation) healIfRecordsNameAnUnstoredBlock(ctx context.Context, blockHash *chainhash.Hash, ids []uint32) error {
+// It reports true when the heal ran.
+func (u *BlockValidation) healIfRecordsNameAnUnstoredBlock(ctx context.Context, blockHash *chainhash.Hash, ids []uint32) (bool, error) {
 	unstored, err := u.recordsNameAnUnstoredBlock(ctx, ids)
 	if err != nil || !unstored {
-		return err
+		return false, err
 	}
 
-	_, err = u.healIncompleteQuickValidation(ctx, blockHash, true)
-
-	return err
+	return u.healIncompleteQuickValidation(ctx, blockHash, true)
 }
 
 // recordsNameAnUnstoredBlock reports whether one of ids, block ids the block's records carry, has no

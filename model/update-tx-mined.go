@@ -6,6 +6,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
@@ -27,6 +28,23 @@ type minedLanePositionsKey struct{}
 // utxostore_laneMigration shadow; an unmarking run never passes it on.
 func ContextWithMinedLanePositions(ctx context.Context, positions *utxo.MinedLanePositions) context.Context {
 	return context.WithValue(ctx, minedLanePositionsKey{}, positions)
+}
+
+// txsWithoutRecordKey is the context key of ContextWithTxsWithoutRecord.
+type txsWithoutRecordKey struct{}
+
+// ContextWithTxsWithoutRecord returns ctx carrying, by subtree index, the node indexes of a block's
+// transactions stored without a record, which a run that marks the block mined passes over: quick
+// validation skipped their creates as data-only, and lists them in each subtree's lane bitmaps
+// file. Block validation sets it at utxostore_laneMigration shadow and the steps after it.
+func ContextWithTxsWithoutRecord(ctx context.Context, nodes map[int]*roaring64.Bitmap) context.Context {
+	return context.WithValue(ctx, txsWithoutRecordKey{}, nodes)
+}
+
+func txsWithoutRecordFrom(ctx context.Context) map[int]*roaring64.Bitmap {
+	nodes, _ := ctx.Value(txsWithoutRecordKey{}).(map[int]*roaring64.Bitmap)
+
+	return nodes
 }
 
 // minedLanePositionsFrom returns the collection ctx carries, or nil.
@@ -269,6 +287,11 @@ func updateTxMinedStatus(ctx context.Context, logger ulogger.Logger, tSettings *
 		oldBlockIDsMu       sync.Mutex
 	)
 
+	var withoutRecord map[int]*roaring64.Bitmap
+	if !unsetMined {
+		withoutRecord = txsWithoutRecordFrom(ctx)
+	}
+
 	for subtreeIdx, subtree := range block.SubtreeSlices {
 		subtreeIdx := subtreeIdx
 		subtree := subtree
@@ -358,6 +381,8 @@ func updateTxMinedStatus(ctx context.Context, logger ulogger.Logger, tSettings *
 				}
 			}
 
+			skip := withoutRecord[subtreeIdx]
+
 			for idx := 0; idx < len(subtree.Nodes); idx++ {
 				if subtree.Nodes[idx].Hash.IsEqual(subtreepkg.CoinbasePlaceholderHash) {
 					if subtreeIdx != 0 || idx != 0 {
@@ -367,9 +392,12 @@ func updateTxMinedStatus(ctx context.Context, logger ulogger.Logger, tSettings *
 					continue
 				}
 
-				hashes = append(hashes, &subtree.Nodes[idx].Hash)
+				// A transaction stored without a record has nothing to mark.
+				if skip == nil || !skip.Contains(uint64(idx)) { //nolint:gosec // idx is never negative
+					hashes = append(hashes, &subtree.Nodes[idx].Hash)
+				}
 
-				if idx > 0 && idx%maxMinedBatchSize == 0 {
+				if idx > 0 && idx%maxMinedBatchSize == 0 && len(hashes) > 0 {
 					batchNr := idx / maxMinedBatchSize
 					batchTotal := len(subtree.Nodes) / maxMinedBatchSize
 

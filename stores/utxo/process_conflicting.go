@@ -1206,7 +1206,10 @@ func refuseConfirmedWinningInputOwner(ctx context.Context, s Store, winningSpend
 	refused.add(confirmed...)
 
 	for _, sp := range winningSpends {
-		response, err := s.GetSpend(ctx, sp)
+		// Only the recorded spender matters here; an outpoint-only spend carries a zero hash marker.
+		query := *sp
+		query.UTXOHash = nil
+		response, err := s.GetSpend(ctx, &query)
 		if err != nil {
 			return errors.NewProcessingError("[ProcessConflicting] cannot read the spender of winning input %s:%d", sp.TxID.String(), sp.Vout, err)
 		}

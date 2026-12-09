@@ -215,6 +215,11 @@ type Spend struct {
 	// This will be nil if the UTXO is unspent
 	SpendingData *spend.SpendingData `json:"spendingData,omitempty"`
 
+	// OutpointOnly marks a spend built by GetSpendsOutpointOnly, whose UTXOHash is the zero hash
+	// and not the output's. A store that checks the hash skips the check for this spend and for
+	// its unspend (the Aerospike store does), instead of comparing the zero hash.
+	OutpointOnly bool `json:"outpointOnly,omitempty"`
+
 	// ConflictingTxID is the transaction ID that conflicts with this UTXO
 	ConflictingTxID *chainhash.Hash `json:"conflictingTxId,omitempty"`
 
@@ -233,6 +238,7 @@ func (s *Spend) Clone() *Spend {
 		Vout:               s.Vout,
 		Err:                s.Err,
 		ParentLanePosition: s.ParentLanePosition,
+		OutpointOnly:       s.OutpointOnly,
 
 		ParentHasNoLanePosition: s.ParentHasNoLanePosition,
 		SlotLanePosition:        s.SlotLanePosition,
@@ -614,9 +620,8 @@ func WithIgnoreLocked(b bool) CreateOption {
 
 // WithSkipUTXOHashCheck disables the per-input utxo-hash integrity comparison in
 // the spend phase of SpendAndCreate. Set ONLY on the gated below-checkpoint
-// outpoint-only path (see IgnoreFlags.SkipUTXOHashCheck). The Aerospike store
-// does not implement the outpoint-only fast path and treats this flag as a
-// no-op (see SupportsOutpointOnlySpend).
+// outpoint-only path (see IgnoreFlags.SkipUTXOHashCheck). A store that does not
+// implement the outpoint-only fast path ignores it (see SupportsOutpointOnlySpend).
 func WithSkipUTXOHashCheck(b bool) CreateOption {
 	if b {
 		return optSkipUTXOHashCheckTrue
@@ -729,9 +734,12 @@ type Store interface {
 	// than silently ignoring them. Callers that intend to skip decorate (and hence
 	// hand un-decorated inputs to Create/Spend) MUST consult this first: a store that
 	// returns false would still try to derive the UTXO hash from absent parent data
-	// and hard-error on every transaction. SQL stores return true; stores without
-	// fast-path support (e.g. Aerospike, pending Stage B) return false. Decorators
-	// delegate to the wrapped store.
+	// and hard-error on every transaction. The SQL and Aerospike stores return true;
+	// stores without fast-path support return false. Decorators delegate to the
+	// wrapped store. It is fixed per store type, because the fee skip of a
+	// checkpoint-proven block reads it to know the store may hold the fee-0 records the
+	// fast path writes. Whether the node may spend by outpoint now is
+	// OutpointOnlySpendReady, which a store whose server must prove the skip refines.
 	SupportsOutpointOnlySpend() bool
 
 	// Close drains any in-flight batched writes (Create, Spend, Get, Unlock,

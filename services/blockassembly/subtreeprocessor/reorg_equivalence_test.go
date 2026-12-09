@@ -599,7 +599,8 @@ func runPartialFailureReorg(t *testing.T) partialFailureReorg {
 	ctx := context.Background()
 
 	settings := test.CreateBaseTestSettings(t)
-	settings.BlockAssembly.InitialMerkleItemsPerSubtree = 4
+	// the empty forward block leaves the move-back sized for it: room for the coinbase and three txs without completing
+	settings.BlockAssembly.InitialMerkleItemsPerSubtree = 8
 
 	utxoStoreURL, err := url.Parse("sqlitememory:///reorgRollback")
 	require.NoError(t, err)
