@@ -116,25 +116,38 @@ func TestPartialSpendRollbackSuppressedByCreatingParent(t *testing.T) {
 }
 
 // A spend refused for good under the spender's unfinished record (utxo.UnfinishedListWriter) reverses
-// the outputs it spent fresh and keeps one the record already held. A refusal that can clear, or
-// another kind of create still running, keeps every spend: a writer may still finish the record.
+// the outputs it spent fresh and keeps one the record already held; a refusal that can clear keeps
+// every spend, since a writer may still finish the record. A RequireParentOutputs call reverses as on
+// main, and a list spend whatever the record's state by then.
 func TestPartialSpendRollbackUnderAnUnfinishedRecordReversesOnlyFreshSpends(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {
 		name string
 		// unfinished: CreateUnfinished wrote the record, else an external create still runs on it;
-		// winnerFinished: the transaction holding the contested output has a finished record.
-		unfinished, winnerFinished bool
+		// winnerFinished: the transaction holding the contested output has a finished record;
+		// mismatch: nothing holds the contested output, the call carries the wrong satoshis for it,
+		// and another writer finishes the record just before the rollback reads it.
+		unfinished, winnerFinished, mismatch bool
 	}{
 		{name: "refused for good", unfinished: true, winnerFinished: true},
 		{name: "refused by a spender still being validated", unfinished: true},
 		{name: "another kind of create running", winnerFinished: true},
+		{name: "refused by a hash mismatch, then finished by another writer", unfinished: true, mismatch: true},
 	} {
-		for _, requireParent := range []bool{false, true} {
+		for _, mode := range []struct {
+			name  string
+			flags utxo.IgnoreFlags
+			// released reports whether the call's fresh spend is reversed.
+			released bool
+		}{
+			{name: "plain", released: tc.unfinished && tc.winnerFinished},
+			{name: "parent outputs required", flags: utxo.IgnoreFlags{RequireParentOutputs: true}, released: true},
+			{name: "list spend", flags: utxo.IgnoreFlags{RequireParentOutputs: true, ListSpend: true}, released: tc.winnerFinished},
+		} {
 			unfinished := tc.unfinished
 
-			t.Run(fmt.Sprintf("%s, parent outputs required %v", tc.name, requireParent), func(t *testing.T) {
+			t.Run(fmt.Sprintf("%s, %s", tc.name, mode.name), func(t *testing.T) {
 				t.Parallel()
 
 				logger := ulogger.NewErrorTestLogger(t)
@@ -190,9 +203,12 @@ func TestPartialSpendRollbackUnderAnUnfinishedRecordReversesOnlyFreshSpends(t *t
 
 				// Another transaction holds the contested output.
 				var err error
-				if tc.winnerFinished {
+
+				switch {
+				case tc.mismatch:
+				case tc.winnerFinished:
 					_, _, err = store.SpendAndCreate(ctx, spender(contested), height)
-				} else {
+				default:
 					_, err = store.Spend(ctx, spender(contested), height, utxo.IgnoreFlags{})
 				}
 
@@ -217,9 +233,19 @@ func TestPartialSpendRollbackUnderAnUnfinishedRecordReversesOnlyFreshSpends(t *t
 				_, err = store.SpendInputs(ctx, child, height, lane.None, []bool{true, false, false}, utxo.IgnoreFlags{})
 				require.NoError(t, err)
 
-				// The list's spend wave requires its parents' outputs, and takes its own rollback branch.
-				_, err = store.Spend(ctx, child, height, utxo.IgnoreFlags{RequireParentOutputs: requireParent})
-				require.ErrorIs(t, err, errors.ErrSpent)
+				refusal := errors.ErrSpent
+
+				if tc.mismatch {
+					refusal = errors.ErrUtxoHashMismatch
+					child.Inputs[2].PreviousTxSatoshis++
+
+					store.SetRollbackBeforeProbeForTest(func() {
+						require.NoError(t, store.FinishUnfinished(ctx, []chainhash.Hash{*child.TxIDChainHash()})[0])
+					})
+				}
+
+				_, err = store.Spend(ctx, child, height, mode.flags)
+				require.ErrorIs(t, err, refusal)
 
 				spenderOf := func(p *bt.Tx) *chainhash.Hash {
 					utxoHash, err := util.UTXOHashFromOutput(p.TxIDChainHash(), p.Outputs[0], 0)
@@ -237,8 +263,7 @@ func TestPartialSpendRollbackUnderAnUnfinishedRecordReversesOnlyFreshSpends(t *t
 
 				require.Equal(t, *child.TxIDChainHash(), *spenderOf(held), "the output the record already held was reversed")
 
-				// The parent-output branch rolls back under any other record, as on main.
-				if (unfinished && tc.winnerFinished) || (!unfinished && requireParent) {
+				if mode.released {
 					require.Nil(t, spenderOf(fresh), "the output this call spent fresh was not reversed")
 
 					return

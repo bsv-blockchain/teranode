@@ -119,6 +119,8 @@ type batchSpend struct {
 	// idempotent matches, which are the record's own spends
 	// (spendCompletionResult.rollbackSet).
 	requireParentOutput bool
+	// listSpend is set for utxo.IgnoreFlags.ListSpend; see rollbackPartialSpends.
+	listSpend bool
 	// idempotent is set from the Lua response when the utxo already recorded
 	// exactly this spend, so nothing was written. Whether the match is history
 	// is decided from recordedHeight by the age rule (utxo.IsHistoricalSpend): a
@@ -639,6 +641,7 @@ func (s *Store) prepareSpendCallInputs(tx *bt.Tx, blockHeight uint32, lanePos ui
 	// class. The record may be a live transaction's, so a failed call reverses
 	// what it wrote and leaves its idempotent matches.
 	useRequireParentOutputs := len(ignoreFlags) > 0 && ignoreFlags[0].RequireParentOutputs
+	useListSpend := len(ignoreFlags) > 0 && ignoreFlags[0].ListSpend
 
 	// SkipUTXOHashCheck is the below-checkpoint outpoint-only path: the inputs carry no parent
 	// output to hash, so each spend names its output by outpoint alone (Spend.OutpointOnly) and the
@@ -702,6 +705,7 @@ func (s *Store) prepareSpendCallInputs(tx *bt.Tx, blockHeight uint32, lanePos ui
 			ignoreConflicting:   useIgnoreConflicting,
 			ignoreLocked:        useIgnoreLocked,
 			requireParentOutput: useRequireParentOutputs,
+			listSpend:           useListSpend,
 			lanePos:             lanePos,
 		}
 		items[idx] = item
@@ -889,6 +893,9 @@ type spendCompletionResult struct {
 
 	// refused holds every input this call was refused, for utxo.RefusedForGood.
 	refused []*utxo.Spend
+
+	// listSpend mirrors the batchSpend field for the call.
+	listSpend bool
 }
 
 // rollbackSet is the set a failed call reverses (see utxo.RollbackSet). A
@@ -1014,13 +1021,16 @@ func (s *Store) rollbackPartialSpends(tx *bt.Tx, result *spendCompletionResult, 
 		rbCtx, cancel := s.spendRollbackContext()
 		defer cancel()
 
-		// The netted list write spends this way under its own unfinished record, which another writer
-		// can finish on this call's spends unless the refusal holds for every writer.
+		if s.rollbackBeforeProbe != nil {
+			s.rollbackBeforeProbe()
+		}
+
 		decision := rollbackFire
 
-		if unfinishedDecision, unfinished, err := s.unfinishedRollback(rbCtx, tx, result); unfinished || err != nil {
-			decision = unfinishedDecision
+		if result.listSpend {
+			var err error
 
+			decision, rollback, err = s.listSpendRollback(rbCtx, tx, result, rollback)
 			if err != nil {
 				s.logger.Errorf("[SPEND][%s] cannot determine whether a writer can still finish the record, skipping rollback of %d partial spend(s) (%s): %v",
 					tx.TxID(), len(rollback), phase, err)
@@ -1163,10 +1173,7 @@ func (s *Store) rollbackPartialSpends(tx *bt.Tx, result *spendCompletionResult, 
 }
 
 // unfinishedRollback decides a rollback of a failed call under tx's record when that record is one
-// CreateUnfinished left (utxo.UnfinishedListWriter). It fires only when an input of the call was
-// refused for good (utxo.RefusedForGood): no writer of the transaction gets past that refusal, so none
-// can finish the record on a spend reversed here. Any other refusal can clear, and another writer may
-// finish the record on this call's spends, so they stay. unfinished is false for any other record. A
+// CreateUnfinished left (utxo.UnfinishedListWriter); unfinished is false for any other record. A
 // failed read is indeterminate and returned.
 func (s *Store) unfinishedRollback(ctx context.Context, tx *bt.Tx, result *spendCompletionResult) (decision rollbackDecision, unfinished bool, err error) {
 	_, unfinished, err = s.readUnfinished(ctx, tx.TxIDChainHash())
@@ -1178,15 +1185,42 @@ func (s *Store) unfinishedRollback(ctx context.Context, tx *bt.Tx, result *spend
 		return rollbackFire, false, nil
 	}
 
-	good, err := utxo.RefusedForGood(ctx, s, result.refused)
+	decision, err = decideRefusedRollback(utxo.RefusedForGood(ctx, s, result.refused))
 
+	return decision, true, err
+}
+
+// listSpendRollback decides the rollback of a failed spend of the netted list write
+// (utxo.IgnoreFlags.ListSpend), and the spends it reverses. With no record of the spender, it
+// reverses them as any RequireParentOutputs call does. With a record in any state, another writer
+// may finish or have finished it on this call's spends, so it reverses only the spends this call
+// wrote, and only after a refusal no writer gets past; the record's earlier spends stay.
+func (s *Store) listSpendRollback(ctx context.Context, tx *bt.Tx, result *spendCompletionResult, rollback []*utxo.Spend) (rollbackDecision, []*utxo.Spend, error) {
+	_, getErr := s.Get(ctx, tx.TxIDChainHash(), fields.Fee)
+
+	switch decideRollback(getErr) {
+	case rollbackFire:
+		return rollbackFire, rollback, nil
+	case rollbackSkipIndeterminate:
+		return rollbackSkipIndeterminate, rollback, getErr
+	}
+
+	decision, err := decideRefusedRollback(utxo.RefusedForGood(ctx, s, result.refused))
+
+	return decision, result.spentSpends, err
+}
+
+// decideRefusedRollback maps utxo.RefusedForGood's answer for a failed call under a spender record
+// another writer can finish: fire after a refusal no writer gets past, indeterminate when the
+// refusal could not be read, and otherwise leave the spends to that writer.
+func decideRefusedRollback(good bool, err error) (rollbackDecision, error) {
 	switch {
 	case good:
-		return rollbackFire, true, nil
+		return rollbackFire, nil
 	case err != nil:
-		return rollbackSkipIndeterminate, true, err
+		return rollbackSkipIndeterminate, err
 	default:
-		return rollbackSkipSpenderExists, true, nil
+		return rollbackSkipSpenderExists, nil
 	}
 }
 
@@ -1269,6 +1303,10 @@ func (s *Store) resolveSpendCompletions(ctx context.Context, tx *bt.Tx, items []
 		// is safe to read on an unpublished item too.
 		if item.requireParentOutput {
 			result.requireParentOutput = true
+		}
+
+		if item.listSpend {
+			result.listSpend = true
 		}
 
 		if !onlyCompleted {

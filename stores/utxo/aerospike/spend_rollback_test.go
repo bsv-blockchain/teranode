@@ -97,6 +97,30 @@ func TestDecideRollback(t *testing.T) {
 	}
 }
 
+// A failed call under a spender record another writer can finish rolls back only after a refusal
+// no writer gets past; a refusal that could not be read is indeterminate, not a live spender.
+func TestDecideRefusedRollback(t *testing.T) {
+	readErr := errors.NewStorageError("double spender read failed")
+
+	for _, tc := range []struct {
+		name    string
+		good    bool
+		err     error
+		want    rollbackDecision
+		wantErr error
+	}{
+		{name: "refused for good", good: true, want: rollbackFire},
+		{name: "refusal can clear", want: rollbackSkipSpenderExists},
+		{name: "refusal unread", err: readErr, want: rollbackSkipIndeterminate, wantErr: readErr},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := decideRefusedRollback(tc.good, tc.err)
+			require.Equal(t, tc.want, got)
+			require.Equal(t, tc.wantErr, err)
+		})
+	}
+}
+
 // TestRollbackDecisionLabels guards the metric contract: the decision's String
 // is used directly as the "outcome" label value on
 // prometheusUtxoPartialSpendRollbacks, so renaming one silently breaks

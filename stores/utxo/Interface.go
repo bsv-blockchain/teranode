@@ -283,6 +283,11 @@ type IgnoreFlags struct {
 	// whose records the first wave created before any of those spends, so the record proves
 	// nothing. Its first-wave combined calls spend before they create and leave it unset.
 	RequireParentOutputs bool
+	// ListSpend marks a spend of the netted list write (UnfinishedListWriter), whose spender's
+	// record the list leaves unfinished, where another writer can finish it on this call's spends.
+	// A failed call then reverses its spends only when the spender has no record, or after a
+	// refusal no writer gets past (RefusedForGood). Stores without that write ignore it.
+	ListSpend bool
 }
 
 // ConflictingChildRemoval identifies one (parent, child) pair that should be
@@ -469,6 +474,15 @@ func (o *CreateOptions) ItemOptions(i int) *CreateOptions {
 func withRequireParentOutputs() CreateOption {
 	return func(o *CreateOptions) {
 		o.IgnoreFlags.RequireParentOutputs = true
+	}
+}
+
+// withListSpend sets IgnoreFlags.RequireParentOutputs and IgnoreFlags.ListSpend, for a spend of
+// the netted list write.
+func withListSpend() CreateOption {
+	return func(o *CreateOptions) {
+		o.IgnoreFlags.RequireParentOutputs = true
+		o.IgnoreFlags.ListSpend = true
 	}
 }
 

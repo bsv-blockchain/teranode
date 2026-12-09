@@ -103,9 +103,8 @@ const (
 //
 // A chained transaction whose spend is refused for good (RefusedForGood: the output is spent by
 // another transaction whose record is finished, or its parent is conflicting), and its chained
-// descendants, are unwound before the
-// third wave: the spends they own are reversed, their claims in their parents
-// included, and their records deleted, so the caller's fallback finds no record. Any other failure
+// descendants, are unwound before the third wave: the spends they own are reversed, their claims in
+// their parents included, and their records deleted, so the caller's fallback finds no record. Any other failure
 // leaves the records unfinished, as a crash does, for the fallback to finish (unwindNetted). A
 // chained create that finds a record already there (a repeat of a list that stopped part-way, or a
 // record another path wrote) makes the chained part of the list go level by level instead, with
@@ -131,9 +130,12 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 
 	// Every spend of the list refuses a missing parent output: an unfinished record of the spender
 	// may already exist, and must not be read as proof of an earlier spend.
-	requireParentOutputs := withRequireParentOutputs()
+	// Each is marked a list spend, so a failed call's rollback leaves spends another writer may
+	// finish the record on.
+	requireParentOutputs := withListSpend()
 	spendFlags := list.Options.IgnoreFlags
 	spendFlags.RequireParentOutputs = true
+	spendFlags.ListSpend = true
 
 	first := make([]int, 0, len(txs))
 	for i := range txs {
@@ -144,8 +146,8 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 
 	// createdUnfinished[i]: this call created chained transaction i's record unfinished.
 	// foundExisting[i]: chained transaction i's record was already there, possibly unfinished.
-	// refused[i]: the store refused a spend of transaction i outright (nettedRefused), so another
-	// writer of the same transaction is refused too.
+	// refused[i]: a spend of transaction i was refused for good (nettedRefused), so another writer
+	// of the same transaction is refused too.
 	createdUnfinished := make([]bool, len(txs))
 	foundExisting := make([]bool, len(txs))
 	refused := make([]bool, len(txs))

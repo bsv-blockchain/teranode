@@ -71,6 +71,8 @@ type nettedRecorder struct {
 	calls      []nettedCall
 	counts     map[string]int
 	killedWave int
+	// unmarked counts the spend calls made without utxostore.IgnoreFlags.ListSpend.
+	unmarked int
 }
 
 func newNettedRecorder(store *teranode_aerospike.Store) *nettedRecorder {
@@ -143,7 +145,24 @@ func (r *nettedRecorder) SpendAndCreate(ctx context.Context, tx *bt.Tx, h uint32
 
 	defer r.record(callCombined, time.Now())
 
+	options := &utxostore.CreateOptions{}
+	for _, opt := range opts {
+		opt(options)
+	}
+
+	r.markSpend(options.IgnoreFlags)
+
 	return r.Store.SpendAndCreate(ctx, tx, h, opts...)
+}
+
+func (r *nettedRecorder) markSpend(flags utxostore.IgnoreFlags) {
+	if flags.ListSpend {
+		return
+	}
+
+	r.mu.Lock()
+	r.unmarked++
+	r.mu.Unlock()
 }
 
 func (r *nettedRecorder) CreateUnfinished(ctx context.Context, tx *bt.Tx, h uint32, opts ...utxostore.CreateOption) (*meta.Data, error) {
@@ -185,6 +204,8 @@ func (r *nettedRecorder) SpendInputs(ctx context.Context, tx *bt.Tx, h uint32, l
 	}
 
 	defer r.record(callSpend, time.Now())
+
+	r.markSpend(flags)
 
 	if r.failSpend != nil && *tx.TxIDChainHash() == *r.failSpend {
 		if r.failErr != nil {
@@ -416,6 +437,7 @@ func TestNettedListWrite(t *testing.T) {
 			require.Equal(t, 1, rec.count(callClaims))
 			require.Equal(t, 1, rec.count(callFinish))
 			require.Zero(t, rec.count(callUnwind))
+			require.Zero(t, rec.unmarked, "a spend of the list went out unmarked, so its rollback could reverse a finished record's spend")
 
 			requireWavesInOrder(t, rec.calls)
 
