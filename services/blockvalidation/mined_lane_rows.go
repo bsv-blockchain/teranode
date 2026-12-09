@@ -60,26 +60,88 @@ func (u *BlockValidation) storeMinedLaneRows(ctx context.Context, block *model.B
 	return nil
 }
 
-// markMinedIfLaneRowsStored runs when the mined step failed on block: at its row insert, or at its
-// mined write when that write only left records unmarked (model.MinedWriteIncompleteKey), so it
-// found no transaction already on our chain among the records it did mark, and ran the check
-// against older blocks. It does not check the transactions of the batches that failed. It sets mined_set when the block's lane map rows are already stored and its mined_set
-// generation is still 0, and reports whether it did. Two kinds of rows can be stored then:
-//   - Rows block validation wrote. Quick validation's commit inserts them after its creates, which
-//     mark every record mined, and the mined step after its mined write; both are the last write
-//     before mined_set. Only a write that bumps the generation clears mined_set or untags a record,
-//     so at generation 0 these rows mean a mined step finished the block's records.
-//   - Rows the seeder wrote. They stand for the snapshot's records, which carry block id 0, not the
-//     block's, and no mined step ran. The seeder stores its own blocks with mined_set true, so only
-//     a block a forced seed found already stored reaches here, and setting mined_set gives it the
-//     state the seeder gives its own blocks.
-//
-// Either way only mined_set is left. A full run would fail at the mined write on a transaction
-// quick validation stores without a record, or on a record the pruner has since deleted, and the
-// heal would add records the stored rows do not hold, so the insert would never match them. A
-// block with no rows yet, at a later generation, or invalid (as every unmarking run's block is) is
-// left failed.
+// markMinedIfLaneRowsStored is the stored-rows shortcut at the mined step's row insert: when the insert
+// failed and the block's lane map rows are already stored at mined_set generation 0, it sets mined_set
+// and reports that it did. The mined write before the insert succeeded, so every record is marked.
+// The membership check does not run for a block marked this way.
 func (u *BlockValidation) markMinedIfLaneRowsStored(ctx context.Context, block *model.Block, meta *model.BlockHeaderMeta) (bool, error) {
+	stored, err := u.laneRowsStoredAtGenerationZero(ctx, block, meta)
+	if err != nil || !stored {
+		return false, err
+	}
+
+	if err = u.setMinedOnStoredRows(ctx, block, meta); err != nil {
+		return false, err
+	}
+
+	return true, nil
+}
+
+// markMinedAfterIncompleteWrite is the stored-rows shortcut at the mined write. It runs only when the
+// write left records unmarked and found nothing else (model.MinedWriteIncompleteKey): the batches that
+// succeeded hold no transaction already on our chain, and the check against older blocks ran. It sets
+// mined_set when all of these hold, and reports whether it did:
+//   - the block's lane map rows are stored at mined_set generation 0;
+//   - every record of the block carries the block's id (ids[0]), the failed batches' included;
+//   - no record names a block id that no stored block holds, which is a heal cut part way;
+//   - no record names a block on our chain other than the block itself.
+//
+// A record the store does not have is allowed: quick validation stores a transaction with only
+// unspendable outputs without one, and the pruner deletes spent ones. queried is the ids the mined
+// write's check against older blocks asked about. An error from its own reads is returned for the
+// caller to log; the block is then left to the failure path, as when a condition does not hold.
+// Only setMinedRequeueError is the run's own result.
+func (u *BlockValidation) markMinedAfterIncompleteWrite(ctx context.Context, block *model.Block, meta *model.BlockHeaderMeta, ids, queried []uint32) (bool, error) {
+	stored, err := u.laneRowsStoredAtGenerationZero(ctx, block, meta)
+	if err != nil || !stored {
+		return false, err
+	}
+
+	existing, carried, _, _, err := u.countMissingRecords(ctx, block)
+	if err != nil {
+		return false, errors.NewServiceError("[setTxMined][%s] reading the block ids the block's records carry", block.Hash().String(), err)
+	}
+
+	// Rows at generation 0 mean an earlier step marked every record with the block's id. A record
+	// without it was never finished, or was untagged since, and the full run must finish it.
+	if countHashes(carried[ids[0]]) != countHashes(existing) {
+		return false, nil
+	}
+
+	allIDs := queried
+	for id := range carried {
+		allIDs = append(allIDs, id)
+	}
+
+	if unstored, idsErr := u.recordsNameAnUnstoredBlock(ctx, allIDs); idsErr != nil || unstored {
+		return false, idsErr
+	}
+
+	// A record of a failed batch that names a block on our chain only keeps the shortcut off. The
+	// verdict is held on purpose: the mined write gives it once that batch goes through, as it does
+	// for every batch, and the block stays unmarked until then.
+	if onChain, chainErr := u.recordsNameABlockOnOurChain(ctx, block.Hash(), ids, carried); chainErr != nil || onChain {
+		return false, chainErr
+	}
+
+	if err = u.setMinedOnStoredRows(ctx, block, meta); err != nil {
+		return false, err
+	}
+
+	return true, nil
+}
+
+// laneRowsStoredAtGenerationZero reports whether block's lane map rows are stored and its mined_set
+// generation is still 0, on a valid block with lanes stamping: the state both stored-rows shortcuts
+// need. Two kinds of rows can be stored then. Rows block validation wrote go in after quick
+// validation's creates, which mark every record mined, or after the mined step's mined write; both are
+// the last write before mined_set, and only a write that bumps the generation clears mined_set or
+// untags a record. Rows the seeder wrote stand for snapshot records that carry block id 0, not the
+// block's, so at the mined write the record check leaves such a block to the failure path. A block
+// with no rows yet, at a later generation, or invalid (as every unmarking run's block is) is left
+// failed: a full run would fail at the mined write on a transaction stored without a record, or on
+// a record the pruner has since deleted, and the heal would add records the stored rows do not hold.
+func (u *BlockValidation) laneRowsStoredAtGenerationZero(ctx context.Context, block *model.Block, meta *model.BlockHeaderMeta) (bool, error) {
 	if meta.Invalid || meta.MinedSetGeneration != 0 || u.settings == nil || !u.settings.UtxoStore.LaneMigration.Stamps() {
 		return false, nil
 	}
@@ -89,26 +151,33 @@ func (u *BlockValidation) markMinedIfLaneRowsStored(ctx context.Context, block *
 		return false, errors.NewServiceError("[setTxMined][%s] reading the block's lane map rows", block.Hash().String(), err)
 	}
 
-	if len(rows) == 0 {
-		return false, nil
-	}
+	return len(rows) > 0, nil
+}
 
-	// A block taken from lastValidatedBlocks may hold mmap-backed subtrees, which have no finalizer.
-	if releaseErr := block.ReleaseSubtreeNodes(nil); releaseErr != nil {
-		u.logger.Warnf("[setTxMined][%s] failed closing subtrees of a block whose lane map rows are stored: %v", block.Hash().String(), releaseErr)
-	}
-
-	if err = u.blockchainClient.SetBlockMinedSet(ctx, block.Hash(), 0); err != nil {
+// setMinedOnStoredRows sets mined_set at generation 0 on block, whose lane map rows are stored. A
+// generation that moved since is returned as setMinedRequeueError.
+func (u *BlockValidation) setMinedOnStoredRows(ctx context.Context, block *model.Block, meta *model.BlockHeaderMeta) error {
+	if err := u.blockchainClient.SetBlockMinedSet(ctx, block.Hash(), 0); err != nil {
 		if errors.Is(err, errors.ErrStateError) {
-			return false, &setMinedRequeueError{reason: "mined_set generation moved before the block's stored rows were marked: " + err.Error()}
+			return &setMinedRequeueError{reason: "mined_set generation moved before the block's stored rows were marked: " + err.Error()}
 		}
 
-		return false, errors.NewServiceError("[setTxMined][%s] failed to set block mined", block.Hash().String(), err)
+		return errors.NewServiceError("[setTxMined][%s] failed to set block mined", block.Hash().String(), err)
 	}
 
 	u.logger.Infof("[setTxMined][%s] block %d already has its lane map rows at mined_set generation 0, so only mined_set was set", block.Hash().String(), meta.ID)
 
-	return true, nil
+	return nil
+}
+
+// countHashes is the number of hashes across bySubtree's lists.
+func countHashes(bySubtree map[int][]*chainhash.Hash) int {
+	n := 0
+	for _, hashes := range bySubtree {
+		n += len(hashes)
+	}
+
+	return n
 }
 
 // rowsStoredBeforeCoinbaseLane reports whether block already has rows that are rows without its
@@ -210,9 +279,7 @@ func (u *BlockValidation) rewriteSubtreeLaneBitmaps(ctx context.Context, block *
 // other than itself, which means a transaction already on our chain. It judges carried ids, every
 // block id the block's records hold, the way the mined write judges the ids of the batches that
 // succeeded. ids is the block's own id followed by its recent ancestors' ids, and older ids are
-// asked of the blockchain. The batches that failed are judged only here. Block id 0 is skipped: the
-// seeder writes it on every snapshot record it creates, and no transaction of a later block can be
-// mined in genesis.
+// asked of the blockchain. The batches that failed are judged only here.
 func (u *BlockValidation) recordsNameABlockOnOurChain(ctx context.Context, blockHash *chainhash.Hash, ids []uint32, carried map[uint32]map[int][]*chainhash.Hash) (bool, error) {
 	recent := make(map[uint32]struct{}, len(ids))
 	for _, id := range ids[1:] {
@@ -222,7 +289,7 @@ func (u *BlockValidation) recordsNameABlockOnOurChain(ctx context.Context, block
 	var older []uint32
 
 	for id := range carried {
-		if id == ids[0] || id == 0 {
+		if id == ids[0] {
 			continue
 		}
 

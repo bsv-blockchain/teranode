@@ -2032,6 +2032,14 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 		queried, // blockchain client for slow-path checks of older block IDs
 		unsetMined...,
 	)); err != nil {
+		// Nothing uses the block's subtrees after this run; one taken from lastValidatedBlocks may hold
+		// mmap-backed subtrees, which have no finalizer.
+		defer func() {
+			if releaseErr := block.ReleaseSubtreeNodes(nil); releaseErr != nil {
+				u.logger.Warnf("[setTxMined][%s] failed closing subtrees after the mined write failed: %v", block.Hash().String(), releaseErr)
+			}
+		}()
+
 		// check whether we got already mined errors and mark the block as invalid
 		if errors.Is(err, errors.ErrBlockInvalid) {
 			// mark the block as invalid in the blockchain
@@ -2043,42 +2051,23 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 			return nil
 		}
 
-		// Only a write that left records unmarked and found nothing else (model.MinedWriteIncompleteKey),
-		// and whose records name no unstored block: such an id is a heal cut part way, which only the
-		// failure path below finishes. Failed batches return no IDs, so read the records directly before
-		// taking the shortcut, and judge their ids for a transaction already on our chain as the mined
-		// write judges the batches that succeeded. A failed read or lookup leaves the block unmarked.
+		// The stored-rows shortcut, only after a write that left records unmarked and found nothing
+		// else (markMinedAfterIncompleteWrite). Its gates run before its reads, so a block it cannot
+		// mark costs no more than before, and a failed read leaves the block to the failure path.
 		if hasErrorMarker(err, model.MinedWriteIncompleteKey) {
-			_, carried, _, _, readErr := u.countMissingRecords(ctx, block)
-			if readErr != nil {
-				return errors.NewServiceError("[setTxMined][%s] reading the block ids the block's records name", block.Hash().String(), readErr)
-			}
+			marked, shortcutErr := u.markMinedAfterIncompleteWrite(ctx, block, blockHeaderMeta, ids, queried.ids())
 
-			allIDs := queried.ids()
-			for id := range carried {
-				allIDs = append(allIDs, id)
-			}
+			var requeue *setMinedRequeueError
 
-			unstored, idsErr := u.recordsNameAnUnstoredBlock(ctx, allIDs)
-			if idsErr != nil {
-				return errors.NewServiceError("[setTxMined][%s] checking the block ids the block's records name", block.Hash().String(), idsErr)
-			}
+			switch {
+			case marked:
+				u.logger.Warnf("[setTxMined][%s] kept the block's stored lane map rows after the mined write left records unmarked: %v", block.Hash().String(), err)
 
-			onChain := false
-			if !unstored {
-				if onChain, idsErr = u.recordsNameABlockOnOurChain(ctx, block.Hash(), ids, carried); idsErr != nil {
-					return errors.NewServiceError("[setTxMined][%s] checking the block ids the block's records name against its chain", block.Hash().String(), idsErr)
-				}
-			}
-
-			if !unstored && !onChain {
-				if marked, markErr := u.markMinedIfLaneRowsStored(ctx, block, blockHeaderMeta); markErr != nil || marked {
-					if marked {
-						u.logger.Warnf("[setTxMined][%s] kept the block's stored lane map rows after the mined write left records unmarked: %v", block.Hash().String(), err)
-					}
-
-					return markErr
-				}
+				return nil
+			case errors.As(shortcutErr, &requeue):
+				return shortcutErr
+			case shortcutErr != nil:
+				u.logger.Warnf("[setTxMined][%s] the stored-rows shortcut could not judge the block, leaving it to the failure path: %v", block.Hash().String(), shortcutErr)
 			}
 		}
 
@@ -2117,6 +2106,8 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 		if marked, markErr := u.markMinedIfLaneRowsStored(ctx, block, blockHeaderMeta); markErr != nil || marked {
 			if marked {
 				u.logger.Warnf("[setTxMined][%s] kept the block's stored lane map rows after the row step failed: %v", block.Hash().String(), err)
+			} else {
+				u.logger.Warnf("[setTxMined][%s] the row step failed and the stored-rows shortcut failed too, returning the shortcut's error; the row step's: %v", block.Hash().String(), err)
 			}
 
 			return markErr
