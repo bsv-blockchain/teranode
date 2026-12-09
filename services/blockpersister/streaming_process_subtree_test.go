@@ -1470,18 +1470,22 @@ func TestCreateSubtreeDataFileStreaming_PromotesTheLaneBitmapsFile(t *testing.T)
 
 // The block persister makes a block's proof file permanent once every subtree file is, before the
 // block file ends the block's retries, and passes over a proof file the mined step has not written.
+// A failed promotion leaves no block file, so the block is retried.
 func TestPersistBlock_PromotesTheProofFileAfterItsSubtreeFiles(t *testing.T) {
 	for _, c := range []struct {
 		name    string
 		lanes   settings.LaneMigration
 		written bool
 		want    []fileformat.FileType
+		fails   bool
 	}{
-		{"lanes off", settings.LaneMigrationOff, true, []fileformat.FileType{fileformat.FileTypeSubtree}},
+		{"lanes off", settings.LaneMigrationOff, true, []fileformat.FileType{fileformat.FileTypeSubtree}, false},
 		{"lanes at shadow", settings.LaneMigrationShadow, true,
-			[]fileformat.FileType{fileformat.FileTypeSubtree, fileformat.FileTypeSubtreeLaneBitmaps, fileformat.FileTypeLaneProof}},
+			[]fileformat.FileType{fileformat.FileTypeSubtree, fileformat.FileTypeSubtreeLaneBitmaps, fileformat.FileTypeLaneProof}, false},
 		{"lanes at shadow, proof file not yet written", settings.LaneMigrationShadow, false,
-			[]fileformat.FileType{fileformat.FileTypeSubtree, fileformat.FileTypeSubtreeLaneBitmaps, fileformat.FileTypeLaneProof}},
+			[]fileformat.FileType{fileformat.FileTypeSubtree, fileformat.FileTypeSubtreeLaneBitmaps, fileformat.FileTypeLaneProof}, false},
+		{"lanes at shadow, the proof file's promotion fails", settings.LaneMigrationShadow, true,
+			[]fileformat.FileType{fileformat.FileTypeSubtree, fileformat.FileTypeSubtreeLaneBitmaps, fileformat.FileTypeLaneProof}, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			block, blockBytes, _, mockUTXOStore, subtreeStore, blockStore, blockchainClient, tSettings := setup(t)
@@ -1493,26 +1497,33 @@ func TestPersistBlock_PromotesTheProofFileAfterItsSubtreeFiles(t *testing.T) {
 				require.NoError(t, subtreeStore.Set(t.Context(), hash[:], fileformat.FileTypeLaneProof, []byte("proof"), options.WithDeleteAt(10)))
 			}
 
-			recording := &promotionStore{Store: subtreeStore}
+			recording := &promotionStore{Store: subtreeStore, proofFails: c.fails}
 			persister := New(t.Context(), ulogger.TestLogger{}, tSettings, blockStore, recording, mockUTXOStore, blockchainClient)
 
-			require.NoError(t, persister.persistBlock(t.Context(), hash, blockBytes))
+			err := persister.persistBlock(t.Context(), hash, blockBytes)
+			if c.fails {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+
 			require.Equal(t, c.want, recording.promoted)
 
 			exists, err := blockStore.Exists(t.Context(), hash[:], fileformat.FileTypeBlock)
 			require.NoError(t, err)
-			require.True(t, exists)
+			require.Equal(t, !c.fails, exists)
 		})
 	}
 }
 
 // promotionStore records, in order, the file types made permanent among a block's subtree, lane
-// bitmaps and proof files.
+// bitmaps and proof files. With proofFails, making the proof file permanent fails.
 type promotionStore struct {
 	blob.Store
 
-	mu       sync.Mutex
-	promoted []fileformat.FileType
+	mu         sync.Mutex
+	promoted   []fileformat.FileType
+	proofFails bool
 }
 
 func (s *promotionStore) SetDAH(ctx context.Context, key []byte, fileType fileformat.FileType, dah uint32, opts ...options.FileOption) error {
@@ -1523,6 +1534,10 @@ func (s *promotionStore) SetDAH(ctx context.Context, key []byte, fileType filefo
 			s.promoted = append(s.promoted, fileType)
 			s.mu.Unlock()
 		}
+	}
+
+	if fileType == fileformat.FileTypeLaneProof && s.proofFails {
+		return errors.NewStorageError("the subtree store refuses the proof file")
 	}
 
 	return s.Store.SetDAH(ctx, key, fileType, dah, opts...)

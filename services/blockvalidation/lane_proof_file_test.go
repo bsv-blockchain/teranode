@@ -32,6 +32,7 @@ func TestMinedProofFile(t *testing.T) {
 		{"coinbase beside subtree 0's positions", 7, lane.LaneBitmaps{3: roaring64.BitmapOf(10, 11)}},
 		{"subtree 0 with no position", 7, nil},
 		{"block ID 0 gives the coinbase no position", 0, lane.LaneBitmaps{3: roaring64.BitmapOf(10, 11)}},
+		{"subtree 0 already holding a coinbase-lane position", 7, lane.LaneBitmaps{lane.CoinbaseLane: roaring64.BitmapOf(3)}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			files := &minedLaneFiles{bitmaps: []lane.LaneBitmaps{
