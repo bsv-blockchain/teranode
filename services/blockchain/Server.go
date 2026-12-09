@@ -1900,10 +1900,9 @@ const (
 // service may give the lane to another holder close after it received that renewal, so stop must
 // be below close or two holders can give out positions in one lane at once. Each side runs the
 // check with the other's value from the open: side is "service" or "holder", the process running
-// it. A zero value comes from a build that does not send it. The close is compared at whole
-// milliseconds, rounded down, since the stores apply it no finer: Postgres in microseconds and
-// SQLite in milliseconds. At rows and lanes a missing value or a stop not below the close is
-// refused; at off and shadow it is only counted and logged. It runs at the open only, so a close
+// it. A zero value comes from a build that does not send it. The comparison is CheckLaneLease's,
+// so a local open passes whenever the start check did. At rows and lanes a missing value or a stop
+// not below the close is refused; at off and shadow it is only counted and logged. It runs at the open only, so a close
 // changed by a restart of the service alone is not checked against leases already open.
 func checkLaneLeaseTimings(logger ulogger.Logger, step settings.LaneMigration, side, holder string, stop, closeAfter time.Duration) error {
 	var reason string
@@ -1911,7 +1910,7 @@ func checkLaneLeaseTimings(logger ulogger.Logger, step settings.LaneMigration, s
 	switch {
 	case stop <= 0 || closeAfter <= 0:
 		reason = laneLeaseTimingMissing
-	case stop >= closeAfter.Truncate(time.Millisecond):
+	case stop >= closeAfter:
 		reason = laneLeaseTimingStopNotBelow
 	default:
 		return nil
