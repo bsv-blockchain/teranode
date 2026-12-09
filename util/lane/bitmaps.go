@@ -15,12 +15,12 @@ import (
 // The subtree lane bitmaps file sits beside a subtree's files, keyed by the subtree's hash:
 //
 //	[4]  magic "LNSB"
-//	[1]  format version, 2 (version 1 files, without the list below, are still read)
+//	[1]  format version: 2 with the list below, 1 without it, which is written when the list is empty
 //	[32] subtree root hash
 //	lanes
-//	[4]  no-record list length, uint32 LE, then the list in the portable 64-bit Roaring format,
-//	     canonical, possibly empty: the node indexes, within the subtree, of the transactions stored
-//	     without a record (quick validation's skipped data-only transactions)
+//	[4]  version 2 only: no-record list length, uint32 LE, then the list in the portable 64-bit
+//	     Roaring format, canonical (read when empty too): the node indexes, within the subtree, of the
+//	     transactions stored without a record (quick validation's skipped data-only transactions)
 //
 // The proof file sits beside a block's subtree files, one per block:
 //
@@ -44,7 +44,7 @@ const (
 	// without a no-record list.
 	BitmapFormatVersion = byte(1)
 
-	// SubtreeBitmapsFormatVersion is the version a subtree lane bitmaps file is written with.
+	// SubtreeBitmapsFormatVersion is the version of a subtree lane bitmaps file with a no-record list.
 	SubtreeBitmapsFormatVersion = byte(2)
 
 	subtreeBitmapsMagic = "LNSB"
@@ -63,8 +63,8 @@ type SubtreeBitmaps struct {
 	SubtreeHash chainhash.Hash
 	Lanes       LaneBitmaps
 	// NoRecord holds the node index, within the subtree, of each transaction stored without a
-	// record. Read from a version 1 file it is nil: that file does not say. Written as nil it is
-	// written empty.
+	// record. Read from a version 1 file it is nil. Written nil or empty, the file is version 1,
+	// which a build that predates the list also reads.
 	NoRecord *roaring64.Bitmap
 }
 
@@ -75,9 +75,15 @@ type ProofFile struct {
 	Subtrees  []SubtreeBitmaps
 }
 
-// EncodeSubtreeBitmaps serializes s, in format version 2.
+// EncodeSubtreeBitmaps serializes s: in format version 2 when s lists transactions stored without a
+// record, and otherwise in version 1.
 func EncodeSubtreeBitmaps(s SubtreeBitmaps) ([]byte, error) {
-	buf := append([]byte(subtreeBitmapsMagic), SubtreeBitmapsFormatVersion)
+	version := SubtreeBitmapsFormatVersion
+	if s.NoRecord == nil || s.NoRecord.IsEmpty() {
+		version = BitmapFormatVersion
+	}
+
+	buf := append([]byte(subtreeBitmapsMagic), version)
 	buf = append(buf, s.SubtreeHash[:]...)
 
 	buf, err := appendLanes(buf, s.Lanes)
@@ -85,12 +91,11 @@ func EncodeSubtreeBitmaps(s SubtreeBitmaps) ([]byte, error) {
 		return nil, err
 	}
 
-	noRecord := s.NoRecord
-	if noRecord == nil {
-		noRecord = roaring64.New()
+	if version == BitmapFormatVersion {
+		return buf, nil
 	}
 
-	c := noRecord.Clone()
+	c := s.NoRecord.Clone()
 	c.RunOptimize()
 
 	data, err := c.ToBytes()
