@@ -477,7 +477,8 @@ func (f *laneFill) ownPositions(ctx context.Context, txids []chainhash.Hash) (ma
 		rec := r.BatchRec()
 
 		switch {
-		case rec.Err != nil && rec.Err.Matches(types.KEY_NOT_FOUND_ERROR):
+		case rec.Err != nil && rec.Err.Matches(types.KEY_NOT_FOUND_ERROR),
+			rec.Err == nil && rec.Record == nil && rec.ResultCode == types.KEY_NOT_FOUND_ERROR:
 			continue
 		case rec.Err != nil:
 			return nil, errors.NewStorageError("[lane fill] reading the lane position of %s", distinct[i], rec.Err)
@@ -743,7 +744,8 @@ func (f *laneFill) planOwedMoves(ctx context.Context, key *aerospike.Key, txid c
 		rd := reads[i]
 
 		switch {
-		case rec.Err != nil && rec.Err.Matches(types.KEY_NOT_FOUND_ERROR):
+		case rec.Err != nil && rec.Err.Matches(types.KEY_NOT_FOUND_ERROR),
+			rec.Err == nil && rec.Record == nil && rec.ResultCode == types.KEY_NOT_FOUND_ERROR:
 			// The parent is gone, and its slot with it.
 			counts[FillOwedSettled]++
 			settled++

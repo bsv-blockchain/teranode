@@ -301,26 +301,36 @@ func TestRestoreConflictSpendsCountsEachRestoredSpend(t *testing.T) {
 
 	// A restore that cannot read its spenders' positions writes nothing, rather than leave the slots
 	// empty for good; conflict processing retries or rolls back.
-	t.Run("a failed spender read restores nothing", func(t *testing.T) {
-		s.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+	// A read that fails, and one that comes back with neither a record nor a not-found result.
+	for _, tc := range []struct {
+		name string
+		read aerospike.Error
+		want string
+	}{
+		{name: "a failed spender read restores nothing", read: aerospike.ErrNetwork, want: "lane positions"},
+		{name: "a spender read with no record and no error restores nothing", want: "no record and no error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
 
-		s.batchOperateFn = func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
-			if _, isRead := records[0].(*aerospike.BatchRead); isRead {
-				return aerospike.ErrNetwork
+			s.batchOperateFn = func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+				if _, isRead := records[0].(*aerospike.BatchRead); isRead {
+					return tc.read
+				}
+
+				return s.client.BatchOperate(policy, records)
 			}
+			t.Cleanup(func() { s.batchOperateFn = nil })
 
-			return s.client.BatchOperate(policy, records)
-		}
-		t.Cleanup(func() { s.batchOperateFn = nil })
+			require.ErrorContains(t, s.RestoreConflictSpends(ctx, spends, 2), tc.want)
 
-		require.ErrorContains(t, s.RestoreConflictSpends(ctx, spends, 2), "lane positions")
+			s.batchOperateFn = nil
 
-		s.batchOperateFn = nil
-
-		for _, sp := range spends {
-			res, err := s.GetSpend(ctx, sp)
-			require.NoError(t, err)
-			require.Nil(t, res.SpendingData, "no spend was restored")
-		}
-	})
+			for _, sp := range spends {
+				res, err := s.GetSpend(ctx, sp)
+				require.NoError(t, err)
+				require.Nil(t, res.SpendingData, "no spend was restored")
+			}
+		})
+	}
 }

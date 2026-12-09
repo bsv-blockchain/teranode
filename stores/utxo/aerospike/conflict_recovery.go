@@ -312,8 +312,10 @@ func (s *Store) restoredSpenderPositions(ctx context.Context, spends []*utxo.Spe
 			continue
 		case rec.Err != nil:
 			return nil, errors.NewStorageError("[RestoreConflictSpends] reading spender %s's lane position", spenders[i], rec.Err)
-		case rec.Record == nil:
+		case rec.Record == nil && rec.ResultCode == types.KEY_NOT_FOUND_ERROR:
 			continue
+		case rec.Record == nil:
+			return nil, errors.NewStorageError("[RestoreConflictSpends] no record and no error read for spender %s (result %v)", spenders[i], rec.ResultCode)
 		}
 
 		if p, ok := lanePositionFromBins(rec.Record.Bins); ok && lane.Valid(p) {

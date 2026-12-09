@@ -483,4 +483,23 @@ func TestConversionScanThenListsTheDryRunGenesisRow(t *testing.T) {
 		require.NoError(t, err)
 		require.Empty(t, stored, "nothing was written")
 	}
+
+	// Genesis holding another row: the dry run refuses, as a run's insert would be refused.
+	c.addRows(genesis, 9)
+
+	dryScan := func(_ context.Context, chain *audit.Chain, _ laneMapRowInserter) (*audit.Tally, *aerospike.LaneFillReport, error) {
+		return audit.NewTally(chain), &aerospike.LaneFillReport{DryRun: true, Counts: map[aerospike.LaneFillCount]int64{aerospike.FillSlotSentinel: 1}}, nil
+	}
+
+	_, err = conversionScanThen(dryScan, c.chain, &dryRunRows{laneConversionChain: c.chain}, func() {}, &bytes.Buffer{})(c.ctx, walked)
+	require.ErrorContains(t, err, "already holds lane map rows other than")
+
+	// The same row a real run wrote earlier fits.
+	c2 := newLaneConversionHarness(t)
+	walked2, _, err := audit.WalkMainChain(c2.ctx, c2.chain, 0)
+	require.NoError(t, err)
+	require.NoError(t, backfillSentinelRow(c2.chain, walked2)(c2.ctx))
+
+	_, err = conversionScanThen(dryScan, c2.chain, &dryRunRows{laneConversionChain: c2.chain}, func() {}, &bytes.Buffer{})(c2.ctx, walked2)
+	require.NoError(t, err)
 }

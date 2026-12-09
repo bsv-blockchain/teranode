@@ -250,12 +250,42 @@ func conversionScanThen(scan laneConversionScan, chain laneMapRowInserter, src *
 			err = wErr
 		}
 
-		if report.DryRun && report.Counts[aerospike.FillSlotSentinel] > 0 && len(walked.Blocks) > 0 {
-			src.sentinelAt(walked.Blocks[0].ID)
+		if err == nil && report.DryRun && report.Counts[aerospike.FillSlotSentinel] > 0 && len(walked.Blocks) > 0 {
+			// A run would insert the row, which the store refuses when genesis holds other rows.
+			if err = sentinelRowFits(ctx, src.laneConversionChain, walked.Blocks[0].ID); err == nil {
+				src.sentinelAt(walked.Blocks[0].ID)
+			}
 		}
 
 		return tally, err
 	}
+}
+
+// sentinelRowFits fails when the genesis block already holds map rows other than the lane 255
+// position 1 row, since a run's insert-only write of that row would then be refused.
+func sentinelRowFits(ctx context.Context, src audit.RowSource, genesisID uint32) error {
+	stored, err := src.LaneMapRows(ctx, genesisID)
+	if err != nil || len(stored) == 0 {
+		return err
+	}
+
+	want, err := sentinelMapRows()
+	if err != nil {
+		return err
+	}
+
+	same := len(stored) == len(want)
+	for i := 0; same && i < len(want); i++ {
+		if same, err = lane.SameRow(stored[i], want[i]); err != nil {
+			return err
+		}
+	}
+
+	if !same {
+		return errors.NewProcessingError("genesis block ID %d already holds lane map rows other than the row of lane %d position %d, so a run could not write that row", genesisID, lane.BackfillLane, lane.BackfillSlotSentinel)
+	}
+
+	return nil
 }
 
 // dryRunRows is the blockchain store as the conversion reads it. After sentinelAt, a block with no
