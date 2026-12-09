@@ -63,7 +63,8 @@ type nettedRecorder struct {
 	failCreate *chainhash.Hash
 	failRead   error
 	onCall     func(kind string)
-	// before[kind] runs once, before the first call of that kind; the waves call concurrently.
+	// before[kind] runs once, before the call of that kind that takes it. The waves call
+	// concurrently, so another call of the same kind can reach the store while it runs.
 	before map[string]func()
 
 	mu         sync.Mutex
