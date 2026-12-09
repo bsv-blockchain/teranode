@@ -395,6 +395,76 @@ func TestForkLostDelta_ARunningProbeIsChargedItsBound(t *testing.T) {
 		})
 	}
 
+	t.Run("the child's first gate charges the running probe", func(t *testing.T) {
+		f := newForkFixture(t)
+		lost := f.child(t, model.GenesisBlockHeader.Hash())
+		childBlock := f.child(t, f.block.Hash())
+
+		// only the probe's reads are held: the child's build reads both blocks' subtrees
+		for _, h := range append(slices.Clone(f.block.Subtrees), childBlock.Subtrees...) {
+			f.gated.free.Store(string(h.CloneBytes()), struct{}{})
+		}
+
+		var heldFrom atomic.Int32
+
+		heldFrom.Store(-1)
+
+		client := &blockchain.Mock{}
+		client.On("GetBlock", mock.Anything, mock.Anything).Run(func(mock.Arguments) {
+			heldFrom.Store(f.gated.reads.Load())
+			f.gated.hold()
+		}).Return(lost, nil)
+		f.stp.blockchainClient = client
+
+		defer f.gated.release()
+
+		const live = uint64(1 << 20)
+
+		var limit atomic.Int64
+
+		limit.Store(1 << 40)
+
+		old := reorgMemoryStats
+
+		// the child's gate samples the heap with its entry in the slot: take the entry there
+		var child atomic.Pointer[forkPrepared]
+
+		reorgMemoryStats = func() (uint64, int64) {
+			for _, e := range forkEntries(f.stp) {
+				if len(e.blocks) == 2 {
+					child.Store(e)
+				}
+			}
+
+			return live, limit.Load()
+		}
+		t.Cleanup(func() { reorgMemoryStats = old })
+
+		f.stp.PrepareBlock(f.block)
+		competitor := waitForkDone(t, f.stp, 1)[0]
+		require.Eventually(t, func() bool { h := heldFrom.Load(); return h >= 0 && f.gated.reads.Load() > h }, 10*time.Second, 5*time.Millisecond)
+		require.False(t, competitor.lost.ready())
+
+		// room for the child's set without the probe's bound, not with it
+		bound := competitor.lost.gateBytes.Load()
+		require.NotZero(t, bound)
+
+		childSet := uint64(2*competitor.txCount) * fastPathSetBytesPerHash
+		need := live + competitor.txCount*fastPathSetBytesPerHash + childSet + f.stp.TxCount()*fastPathBytesPerPending
+		limit.Store(int64((need+bound/2)/3*4 + 8))
+
+		f.stp.PrepareBlock(childBlock)
+		require.Eventually(t, func() bool { return child.Load() != nil }, 10*time.Second, time.Millisecond)
+
+		select {
+		case <-child.Load().done:
+		case <-time.After(10 * time.Second):
+			require.FailNow(t, "the child's build did not end")
+		}
+
+		require.ErrorContains(t, child.Load().err, "not enough memory")
+	})
+
 	t.Run("let go before its gate, it stops there", func(t *testing.T) {
 		f := newForkFixture(t)
 		lost := f.child(t, model.GenesisBlockHeader.Hash())

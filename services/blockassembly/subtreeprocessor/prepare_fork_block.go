@@ -512,6 +512,11 @@ func (stp *SubtreeProcessor) buildForkSet(ctx context.Context, e *forkPrepared, 
 
 	if parent != nil {
 		setBytes = e.txCount * fastPathSetBytesPerHash
+
+		// a probe still running holds its gate's bound, which no gate has reserved
+		if e.lost != nil && !e.lost.ready() {
+			setBytes += e.lost.gateBytes.Load()
+		}
 	}
 
 	fits, live, err := stp.forkSetFits(ctx, setBytes, parent, e)
