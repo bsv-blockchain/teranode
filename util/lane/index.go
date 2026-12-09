@@ -704,27 +704,6 @@ func (v *ChainView) TakenBefore(ctx context.Context, id uint32) (byRow, byFloor 
 
 	var deadline time.Time
 
-	// A row read back once in this call is not read again: a lane split into several rows has
-	// ancestors that overlap more than one of them.
-	var read map[*indexRow]*indexRow
-
-	resident := func(r *indexRow) (*indexRow, error) {
-		if full, ok := read[r]; ok {
-			return full, nil
-		}
-
-		full, err := v.snap.resident(ctx, r, &deadline)
-		if err == nil && r.spilled {
-			if read == nil {
-				read = map[*indexRow]*indexRow{}
-			}
-
-			read[r] = full
-		}
-
-		return full, err
-	}
-
 	for i, own := range b.rows {
 		ls := v.snap.lanes[b.lanes[i]]
 
@@ -732,7 +711,7 @@ func (v *ChainView) TakenBefore(ctx context.Context, id uint32) (byRow, byFloor 
 			continue
 		}
 
-		ownRow, err := resident(own)
+		ownRow, err := v.snap.resident(ctx, own, &deadline)
 		if err != nil {
 			return 0, 0, true, false
 		}
@@ -753,7 +732,7 @@ func (v *ChainView) TakenBefore(ctx context.Context, id uint32) (byRow, byFloor 
 				continue
 			}
 
-			full, err := resident(r)
+			full, err := v.snap.resident(ctx, r, &deadline)
 			if err != nil {
 				return 0, 0, true, false
 			}

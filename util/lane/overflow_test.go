@@ -424,4 +424,18 @@ func TestOverflowRowReadBackDifferent(t *testing.T) {
 	require.Equal(t, Answer{Via: ViaUnread}, c.main().Lookup(context.Background(), Pack(3, 30)), "lane 3's row reads back 1 to 90")
 	require.Equal(t, Answer{Via: ViaUnread}, c.main().Lookup(context.Background(), Pack(4, 30)), "lane 4's row is missing")
 	require.Equal(t, uint64(2), c.over.Stats().Failures)
+
+	// A fold whose row reads back different fails and leaves the tip and anchor where they were.
+	f := newSpillChain(t, 1, 0)
+	f.add(1, 0, 1, holed(t, 3, 1, 100))
+	f.tip(1)
+
+	f.store.mu.Lock()
+	f.store.rows[1] = holed(t, 3, 1, 90)
+	f.store.mu.Unlock()
+
+	f.line(2, 2)
+	require.Error(t, f.idx.SetTip(blockHash(2)))
+	require.Equal(t, uint32(1), f.idx.Snapshot().TipHeight())
+	require.Equal(t, uint32(0), f.idx.Snapshot().AnchorHeight())
 }
