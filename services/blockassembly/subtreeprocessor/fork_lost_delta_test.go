@@ -733,6 +733,7 @@ func requireDerivedMatches(t *testing.T, stp *SubtreeProcessor, lost *model.Bloc
 	require.Equal(t, want.Hits, got.Hits)
 	require.True(t, slices.Equal(want.D1, got.D1))
 	require.True(t, slices.Equal(want.D2, got.D2))
+	require.Equal(t, len(got.D1), cap(got.D1), "D1 is sized to the chunks, not grown by append: the gate charges capacity")
 }
 
 // heldByTheEntry is where the test keeps a hold, on the heap, as an entry's cancel is kept.
