@@ -2,11 +2,14 @@ package utxoset
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 
+	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
 	"github.com/jackc/pgx/v5"
@@ -146,106 +149,105 @@ func (b *bodyStatements) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data 
 
 func (b *bodyStatements) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
-// The bodies of a chunk whose total passes nettedBodiesBatchBytes go out in more than one
-// statement of the chunk's transaction, and every body lands. Block 736,085 failed on mainnet
-// because they went out in one statement past the 1 GB message limit.
-func TestNettedBelowWritesTheBodiesInByteBoundedBatches(t *testing.T) {
-	tracer := &bodyStatements{}
-	poolTracer = tracer
-
-	t.Cleanup(func() { poolTracer = nil })
-
-	s, ctx := newTestStore(t)
-
+// A chunk of large bodies goes out in statements of at most nettedBodiesBatchBytes, for new
+// transactions and for those stored unmined before their block; a body past one message fails by
+// name and the chunk writes nothing. Block 736,085 failed on mainnet past the 1 GB message limit.
+func TestNettedBelowWritesLargeChunksInByteBoundedBatches(t *testing.T) {
 	const (
-		height = 980
-		width  = 4
+		width   = 4
+		dataLen = 4096
 	)
 
-	w := tests.BuildMultiWorkload(t, 0x7d, 1, width)
-	w.StoreRoots(t, s, height-1)
+	for _, tc := range []struct {
+		name         string
+		seed         byte
+		height       uint32
+		storeUnmined bool
+		// tooLarge lowers maxMessageBody under one body.
+		tooLarge bool
+		status   utxo.SpendAndCreateMultiStatus
+	}{
+		{name: "new transactions", seed: 0x7d, height: 980, status: utxo.MultiTxCreated},
+		{name: "stored unmined", seed: 0x7f, height: 985, storeUnmined: true, status: utxo.MultiTxExisted},
+		{name: "body past one message", seed: 0x80, height: 990, tooLarge: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tracer := &bodyStatements{}
+			poolTracer = tracer
 
-	for _, tx := range w.Txs {
-		require.NoError(t, tx.AddOpReturnOutput(make([]byte, 4096)))
-	}
+			t.Cleanup(func() { poolTracer = nil })
 
-	list := outpointOnly(w.Txs)
+			s, ctx := newTestStore(t)
 
-	// Room for two bodies a statement, so the four of the chunk take two.
-	old := nettedBodiesBatchBytes
-	nettedBodiesBatchBytes = 2 * (int64(len(list[0].Bytes())) + batchRowOverhead)
+			w := tests.BuildMultiWorkload(t, tc.seed, 1, width)
+			w.StoreRoots(t, s, tc.height-1)
 
-	t.Cleanup(func() { nettedBodiesBatchBytes = old })
+			for _, tx := range w.Txs {
+				require.NoError(t, tx.AddOpReturnOutput(make([]byte, dataLen)))
 
-	tracer.statements.Store(0)
+				if tc.storeUnmined {
+					_, _, err := s.SpendAndCreate(ctx, tx, tc.height-1)
+					require.NoError(t, err)
+				}
+			}
 
-	results, err := s.SpendAndCreateMulti(ctx, list, height, belowCheckpointOptions(height)...)
-	require.NoError(t, err)
+			list := outpointOnly(w.Txs)
+			bodyLen := int64(len(list[0].Bytes()))
 
-	for i, r := range results {
-		require.Equal(t, utxo.MultiTxCreated, r.Status, "tx %d: %v", i, r.Err)
-	}
+			// Room for two of the transactions, their bodies and coins, a statement.
+			oldBatch, oldMessage := nettedBodiesBatchBytes, maxMessageBody
+			nettedBodiesBatchBytes = bodyLen * 5 / 2
 
-	require.Equal(t, int64(width/2), tracer.statements.Load(), "two bodies a statement")
+			if tc.tooLarge {
+				maxMessageBody = bodyLen
+			}
 
-	for _, tx := range list {
-		var raw []byte
-		require.NoError(t, s.pool.QueryRow(ctx, `SELECT raw_tx FROM tx_body WHERE txid = $1`, tx.TxIDChainHash()[:]).Scan(&raw))
-		require.Equal(t, tx.Bytes(), raw)
-	}
+			t.Cleanup(func() { nettedBodiesBatchBytes, maxMessageBody = oldBatch, oldMessage })
 
-	require.Equal(t, expectedNetState(w.Roots, list), readNetState(t, s, ctx, w.Roots, list, height))
-}
+			tracer.statements.Store(0)
+			tracer.minedPlans.Store(0)
 
-// The transactions a chunk finds stored unmined take the block-path create, whose statement
-// carries their bodies and scripts. It goes out in batches bounded like the bodies, so a chunk
-// of large stored-unmined transactions does not pass the 1 GB message limit either.
-func TestNettedBelowWritesTheStoredUnminedInByteBoundedBatches(t *testing.T) {
-	tracer := &bodyStatements{}
-	poolTracer = tracer
+			results, err := s.SpendAndCreateMulti(ctx, list, tc.height, belowCheckpointOptions(tc.height)...)
 
-	t.Cleanup(func() { poolTracer = nil })
+			if tc.tooLarge {
+				require.Error(t, err)
+				require.False(t, errors.IsRetryableError(err), "a body past one message never fits: %v", err)
+				require.True(t, slices.ContainsFunc(list, func(tx *bt.Tx) bool {
+					return strings.Contains(err.Error(), tx.TxIDChainHash().String())
+				}), "the error names the transaction: %v", err)
 
-	s, ctx := newTestStore(t)
+				var n int
+				require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM tx_mined WHERE mined_height = $1`, int32(tc.height)).Scan(&n)) //nolint:gosec // test height
+				require.Zero(t, n, "the chunk wrote nothing")
 
-	const (
-		height = 985
-		width  = 4
-	)
+				return
+			}
 
-	w := tests.BuildMultiWorkload(t, 0x7f, 1, width)
-	w.StoreRoots(t, s, height-1)
+			require.NoError(t, err)
 
-	for _, tx := range w.Txs {
-		require.NoError(t, tx.AddOpReturnOutput(make([]byte, 4096)))
+			for i, r := range results {
+				require.Equal(t, tc.status, r.Status, "tx %d: %v", i, r.Err)
+			}
 
-		_, _, err := s.SpendAndCreate(ctx, tx, height-1)
-		require.NoError(t, err)
-	}
+			if tc.storeUnmined {
+				require.Equal(t, int64(width/2), tracer.minedPlans.Load(), "two transactions a statement")
+				require.Zero(t, tracer.statements.Load(), "a stored transaction writes no body")
+			} else {
+				require.Equal(t, int64(width/2), tracer.statements.Load(), "two bodies a statement")
+			}
 
-	list := outpointOnly(w.Txs)
+			for _, tx := range list {
+				var raw []byte
+				require.NoError(t, s.pool.QueryRow(ctx, `SELECT raw_tx FROM tx_body WHERE txid = $1`, tx.TxIDChainHash()[:]).Scan(&raw))
+				require.Equal(t, tx.Bytes(), raw)
 
-	// Room for two of the transactions, their bodies and coins, a statement.
-	old := nettedBodiesBatchBytes
-	nettedBodiesBatchBytes = int64(len(list[0].Bytes())) * 5 / 2
+				var n int
+				require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM tx_mined WHERE txid = $1 AND mined_height = $2`,
+					tx.TxIDChainHash()[:], int32(tc.height)).Scan(&n)) //nolint:gosec // test height
+				require.Equal(t, 1, n, "the containment is recorded")
+			}
 
-	t.Cleanup(func() { nettedBodiesBatchBytes = old })
-
-	tracer.minedPlans.Store(0)
-
-	results, err := s.SpendAndCreateMulti(ctx, list, height, belowCheckpointOptions(height)...)
-	require.NoError(t, err)
-
-	for i, r := range results {
-		require.Equal(t, utxo.MultiTxExisted, r.Status, "tx %d: %v", i, r.Err)
-	}
-
-	require.Equal(t, int64(width/2), tracer.minedPlans.Load(), "two transactions a statement")
-
-	for _, tx := range list {
-		var n int
-		require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM tx_mined WHERE txid = $1 AND mined_height = $2`,
-			tx.TxIDChainHash()[:], int32(height)).Scan(&n))
-		require.Equal(t, 1, n, "the containment is recorded")
+			require.Equal(t, expectedNetState(w.Roots, list), readNetState(t, s, ctx, w.Roots, list, tc.height))
+		})
 	}
 }

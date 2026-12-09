@@ -114,7 +114,8 @@ const batchRowOverhead = 128
 
 // maxMessageBody is the largest protocol message body pgx sends, Postgres's own limit
 // (PQ_LARGE_MESSAGE_LIMIT); a larger one fails with "message body too large" before it is sent.
-const maxMessageBody = 0x3fffffff - 1
+// A variable so a test can set a small limit.
+var maxMessageBody int64 = 0x3fffffff - 1
 
 // rowBatches cuts rows, in sequence, into batches of at most maxRows rows and maxBytes bytes, each
 // row counted at the length of its value and batchRowOverhead; a batch has one row at least, so a
