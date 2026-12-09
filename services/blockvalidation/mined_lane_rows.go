@@ -238,8 +238,11 @@ func (u *BlockValidation) rewrittenLaneBitmapsDAH(block *model.Block) uint32 {
 // It runs once per block and process; a stop during it leaves the block for the next process. Until
 // a pass records, after one failed, it runs for every block.
 func (u *BlockValidation) reconcileLaneBitmapsAfterStop(ctx context.Context, block *model.Block, outcomes []int) error {
+	// The flag first: once it reads set, the pass's stores of the blocks before it are visible.
+	recorded := u.minedNotSetAtStartRecorded.Load()
 	_, rerun := u.minedNotSetAtStart.Load(*block.Hash())
-	if !rerun && (u.minedNotSetAtStartRecorded.Load() || !u.minedNotSetUnrecorded.Load()) {
+
+	if !rerun && (recorded || !u.minedNotSetUnrecorded.Load()) {
 		return nil
 	}
 
