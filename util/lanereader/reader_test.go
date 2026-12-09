@@ -160,6 +160,25 @@ func (c *chain) addBlock(parent *stored, txCount uint64, rows ...[]lane.MapRow) 
 	return &stored{hash: *blk.Hash(), id: uint32(id), height: h} //nolint:gosec // test block IDs are small
 }
 
+// mined stores a block on parent with rows and finishes its mined step.
+func (c *chain) mined(parent *stored, rows ...[]lane.MapRow) *stored {
+	c.t.Helper()
+
+	b := c.add(parent, rows...)
+	require.NoError(c.t, c.store.SetBlockMinedSet(context.Background(), &b.hash, nil))
+
+	return b
+}
+
+// minedLine stores n mined blocks without rows on parent and returns the last.
+func (c *chain) minedLine(parent *stored, n int) *stored {
+	for range n {
+		parent = c.mined(parent)
+	}
+
+	return parent
+}
+
 // line stores n blocks on parent without rows and returns the last.
 func (c *chain) line(parent *stored, n int) *stored {
 	for range n {
