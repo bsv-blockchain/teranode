@@ -5242,6 +5242,9 @@ type addPath struct {
 	name  string
 	skips []bool
 	add   func(t *testing.T, stp *SubtreeProcessor, nodes []subtreepkg.Node, skip bool) (wantSkip bool)
+	// failRotation adds node to a full open subtree whose rotation fails, and asserts the path's own
+	// contract for that failure beyond the open subtree and the chain, which the caller checks.
+	failRotation func(t *testing.T, stp *SubtreeProcessor, node subtreepkg.Node)
 }
 
 func addPaths() []addPath {
@@ -5254,6 +5257,9 @@ func addPaths() []addPath {
 			}
 
 			return skip
+		}, func(t *testing.T, stp *SubtreeProcessor, node subtreepkg.Node) {
+			require.Error(t, stp.addNode(node, inpointsPtr(), true))
+			require.False(t, stp.currentTxMap.Exists(node.Hash), "a tx no subtree holds is not left in the map")
 		}},
 		{"addNodePreValidated", both, func(t *testing.T, stp *SubtreeProcessor, nodes []subtreepkg.Node, skip bool) bool {
 			for _, node := range nodes {
@@ -5261,6 +5267,11 @@ func addPaths() []addPath {
 			}
 
 			return skip
+		}, func(t *testing.T, stp *SubtreeProcessor, node subtreepkg.Node) {
+			stp.currentTxMap.SetIfNotExists(node.Hash, inpointsPtr())
+
+			require.Error(t, stp.addNodePreValidated(node, 0, true))
+			require.False(t, stp.currentTxMap.Exists(node.Hash), "a tx no subtree holds is not left in the map")
 		}},
 		{"AddNodesDirectly", both, func(t *testing.T, stp *SubtreeProcessor, nodes []subtreepkg.Node, skip bool) bool {
 			txs := make([]*utxo.UnminedTransaction, len(nodes))
@@ -5271,6 +5282,14 @@ func addPaths() []addPath {
 			require.NoError(t, stp.AddNodesDirectly(txs, skip))
 
 			return skip
+		}, func(t *testing.T, stp *SubtreeProcessor, node subtreepkg.Node) {
+			before := stp.txCount.Load()
+
+			txs := []*utxo.UnminedTransaction{{Node: &node, TxInpoints: inpointsPtr()}}
+
+			require.ErrorContains(t, stp.AddNodesDirectly(txs, true), "rotating a full open subtree")
+			require.False(t, stp.currentTxMap.Exists(node.Hash), "the rotation fails before any tx is inserted")
+			require.Equal(t, before, stp.txCount.Load(), "no tx is counted")
 		}},
 		{"parallelBuildRemainderSubtrees", both, func(t *testing.T, stp *SubtreeProcessor, nodes []subtreepkg.Node, skip bool) bool {
 			for _, node := range nodes {
@@ -5280,6 +5299,13 @@ func addPaths() []addPath {
 			require.NoError(t, stp.parallelBuildRemainderSubtrees(t.Context(), nodes, nil, skip))
 
 			return skip
+		}, func(t *testing.T, stp *SubtreeProcessor, node subtreepkg.Node) {
+			before := stp.txCount.Load()
+
+			stp.currentTxMap.SetIfNotExists(node.Hash, inpointsPtr())
+
+			require.ErrorContains(t, stp.parallelBuildRemainderSubtrees(t.Context(), []subtreepkg.Node{node}, nil, true), "rotating a full open subtree")
+			require.Equal(t, before, stp.txCount.Load(), "no tx is counted")
 		}},
 		{"dequeueDuringBlockMovement", both, func(t *testing.T, stp *SubtreeProcessor, nodes []subtreepkg.Node, skip bool) bool {
 			ptrs := make([]*subtreepkg.TxInpoints, len(nodes))
@@ -5295,7 +5321,7 @@ func addPaths() []addPath {
 			}
 
 			return skip
-		}},
+		}, nil},
 		// the loop passes no skipNotification of its own, so there is one run
 		{"dequeue loop", []bool{false}, func(t *testing.T, stp *SubtreeProcessor, nodes []subtreepkg.Node, _ bool) bool {
 			before := stp.txCount.Load()
@@ -5313,6 +5339,23 @@ func addPaths() []addPath {
 			require.Eventually(t, func() bool { return stp.txCount.Load() == before+uint64(len(nodes)) }, 10*time.Second, 5*time.Millisecond)
 
 			return false
+		}, func(t *testing.T, stp *SubtreeProcessor, node subtreepkg.Node) {
+			before := stp.txCount.Load()
+
+			stp.Start(t.Context())
+
+			// the loop runs on its own context; the rotation's send uses the cancelled one
+			cancelled, cancel := context.WithCancel(context.Background())
+			cancel()
+			stp.processorCtx.Store(&cancelled)
+
+			stp.queue.enqueueBatch([]subtreepkg.Node{node}, []*subtreepkg.TxInpoints{inpointsPtr()})
+
+			// the batch is dropped, not held: the queue no longer counts it
+			require.Eventually(t, func() bool { return stp.queue.length() == 0 && stp.queue.unsettled.Load() == 0 }, 10*time.Second, time.Millisecond)
+
+			require.False(t, stp.currentTxMap.Exists(node.Hash), "a dropped tx is not left in the map")
+			require.Equal(t, before, stp.txCount.Load(), "no tx is counted")
 		}},
 	}
 }
@@ -5348,6 +5391,38 @@ func TestFullOpenSubtree_EveryAddPathRotatesFirst(t *testing.T) {
 				require.Equal(t, wantSkip, req.SkipNotification)
 			})
 		}
+	}
+}
+
+// When the rotation of a full open subtree fails, no add path swallows it: the error reaches the
+// caller (or the dequeue loop drops the batch), and the tx is not added. The full subtree is
+// chained before it is sent, so the failed send leaves it chained and an empty subtree open.
+func TestFullOpenSubtree_EveryAddPathSurfacesAFailedRotation(t *testing.T) {
+	for _, path := range addPaths() {
+		if path.failRotation == nil {
+			continue
+		}
+
+		t.Run(path.name, func(t *testing.T) {
+			stp, _, _, _ := newResetWALTestProcessor(t, false)
+			stp.newSubtreeChan = make(chan NewSubtreeRequest) // nobody reads: the send waits for the context
+
+			cancelled, cancel := context.WithCancel(context.Background())
+			cancel()
+			stp.processorCtx.Store(&cancelled)
+
+			full := installFullOpenSubtree(t, stp)
+
+			path.failRotation(t, stp, subtreepkg.Node{Hash: chainhash.HashH([]byte("rotation-fails")), Fee: 1, SizeInBytes: 1})
+
+			require.Len(t, stp.chainedSubtrees, 1)
+			require.Same(t, full, stp.chainedSubtrees[0], "the full subtree is chained once")
+			require.Equal(t, 4, full.Length())
+
+			open := stp.currentSubtree.Load()
+			require.NotSame(t, full, open)
+			require.Zero(t, open.Length(), "the tx is not added to the new open subtree")
+		})
 	}
 }
 
