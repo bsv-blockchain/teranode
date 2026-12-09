@@ -119,8 +119,8 @@ func TestHTTPHandlerPath_LegacyOctetStream_BackwardCompat(t *testing.T) {
 }
 
 // TestValidateRequest_FlagWireRoundTrip pins the client-build, marshal and
-// server-reconstruction path for each boolean option a block or catch-up path sets
-// on a remote validator. A flag the wire drops is silently false on the server.
+// server-reconstruction path for the boolean options listed below, each set by a block
+// or catch-up path on a remote validator. A flag the wire drops is silently false.
 func TestValidateRequest_FlagWireRoundTrip(t *testing.T) {
 	cases := []struct {
 		name string
@@ -160,6 +160,13 @@ func TestValidateRequest_FlagWireRoundTrip(t *testing.T) {
 
 		t.Run(tc.name+"/default", func(t *testing.T) {
 			require.False(t, tc.read(roundTrip(t, ProcessOptions())))
+		})
+
+		// An old sender leaves the field out of the request altogether.
+		t.Run(tc.name+"/absent", func(t *testing.T) {
+			reconstructed, err := optionsFromValidateRequest(&validator_api.ValidateTransactionRequest{})
+			require.NoError(t, err)
+			require.False(t, tc.read(reconstructed))
 		})
 	}
 }
