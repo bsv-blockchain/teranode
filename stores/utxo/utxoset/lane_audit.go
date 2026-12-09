@@ -69,11 +69,12 @@ func AuditLaneCoverage(ctx context.Context, pool *pgxpool.Pool, chain *audit.Cha
 
 		switch table {
 		case "tx_mined", "preserved_parent":
-			rows, err = auditRecordTable(ctx, pool, tally, table, "block_id", "false", progress)
+			rows, err = auditRecordTable(ctx, pool, tally, table, "ARRAY[r.block_id]", progress)
 		case "tx_ident":
-			// An identity row with no off_chain_since marker is of a mined transaction, whose
-			// blocks its tx_mined rows name.
-			rows, err = auditRecordTable(ctx, pool, tally, table, "NULL::integer", "off_chain_since IS NULL", progress)
+			// An identity row stays after its transaction is mined, and names no block itself:
+			// its blocks are those of its tx_mined rows.
+			rows, err = auditRecordTable(ctx, pool, tally, table,
+				"(SELECT array_agg(m.block_id) FROM tx_mined m WHERE m.txid = r.txid)", progress)
 		case "utxo":
 			rows, err = auditCoinTable(ctx, pool, tally, table, audit.CoinWithPosition, audit.CoinWithoutPosition, audit.CoinInvalid)
 		default: // spend_journal
@@ -92,11 +93,10 @@ func AuditLaneCoverage(ctx context.Context, pool *pgxpool.Pool, chain *audit.Cha
 	return tally, nil
 }
 
-// auditRecordTable tallies each row of a table holding transaction records. blockColumn is the
-// column naming the block the row is mined in, or a NULL for a table that names none.
-// minedElsewhere is true for a row whose blocks another table names.
-func auditRecordTable(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tally, table, blockColumn, minedElsewhere string, progress func(string, int64)) (int64, error) {
-	rows, err := pool.Query(ctx, `SELECT `+blockColumn+`, flags, lane_position, parent_lane_positions, `+minedElsewhere+` FROM `+table)
+// auditRecordTable tallies each row r of a table holding transaction records. blocks is the
+// expression for the IDs of the blocks the row is mined in, NULL for none.
+func auditRecordTable(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tally, table, blocks string, progress func(string, int64)) (int64, error) {
+	rows, err := pool.Query(ctx, `SELECT `+blocks+`, r.flags, r.lane_position, r.parent_lane_positions FROM `+table+` r`)
 	if err != nil {
 		return 0, errors.NewStorageError("[utxoset] read %s", table, err)
 	}
@@ -107,27 +107,26 @@ func auditRecordTable(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tall
 
 	for rows.Next() {
 		var (
-			blockID *int32
-			flags   int16
-			own     *int64
-			parents []byte
-			mined   bool
+			blockIDs []int32
+			flags    int16
+			own      *int64
+			parents  []byte
 		)
 
-		if err = rows.Scan(&blockID, &flags, &own, &parents, &mined); err != nil {
+		if err = rows.Scan(&blockIDs, &flags, &own, &parents); err != nil {
 			return n, errors.NewStorageError("[utxoset] read a %s row", table, err)
 		}
 
 		coinbase := flags&FlagCoinbase != 0
 
-		record := audit.Record{Kind: "utxoset " + table, Coinbase: coinbase, Parents: parentCopy(coinbase, parents), MinedElsewhere: mined}
+		record := audit.Record{Kind: "utxoset " + table, Coinbase: coinbase, Parents: parentCopy(coinbase, parents)}
 
 		if own != nil {
 			record.Own = lane.FromSigned(*own)
 		}
 
-		if blockID != nil {
-			record.BlockIDs = []uint32{uint32(*blockID)} //nolint:gosec // block IDs are stored from uint32
+		for _, id := range blockIDs {
+			record.BlockIDs = append(record.BlockIDs, uint32(id)) //nolint:gosec // block IDs are stored from uint32
 		}
 
 		tally.Add(record)

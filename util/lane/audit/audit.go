@@ -64,7 +64,6 @@ const (
 	CoverBelowWalk   Count = "rows check: mined only in blocks the walk did not reach (below --from-height, or off the main chain)"
 	CoverQueued      Count = "rows check: queued against its main-chain block"
 	CoverNoOwn       Count = "rows check: no own position, or a faulty one, to check"
-	CoverElsewhere   Count = "rows check: a copy of a mined record, checked through the row naming its blocks"
 	CoverCovered     Count = "rows check: listed by its block's row"
 	CoverNoRows      Count = "rows check: its block has no rows"
 	CoverMissed      Count = "rows check: its block's rows do not list it (FAULT)"
@@ -124,10 +123,6 @@ type Record struct {
 	Own      uint64   // lane.None when the record holds no own position
 	BlockIDs []uint32 // the blocks it is mined in; none for an unmined record
 	Parents  Count    // one of the parent copy counts
-
-	// MinedElsewhere marks a copy of a mined record whose blocks another row names, such as a
-	// utxoset identity row: its own position is counted, and the rows check is left to that row.
-	MinedElsewhere bool
 }
 
 // Tally adds up what an audit read. A Tally is not safe for concurrent use: give each worker its
@@ -157,8 +152,6 @@ func (t *Tally) Add(r Record) {
 	switch {
 	case !lane.Valid(r.Own) || IsFault(own):
 		t.Counts[CoverNoOwn]++
-	case r.MinedElsewhere:
-		t.Counts[CoverElsewhere]++
 	case len(r.BlockIDs) == 0:
 		t.Counts[CoverUnmined]++
 	case own == OwnCoinbaseElsewhere:
@@ -382,7 +375,7 @@ var reportOrder = []Count{
 	SlotPosition, SlotCheckpoint, SlotEmpty, SlotFrozen, SlotInvalid, SlotUnreadable,
 	PageWithOwn, PageWithoutOwn, PageInvalidOwn, OwedMoves, Unrecognised,
 	CoinWithPosition, CoinWithoutPosition, CoinInvalid, JournalWithPosition, JournalWithoutPosition, JournalInvalid,
-	CoverNoOwn, CoverElsewhere, CoverUnmined, CoverOffMain, CoverBlockZero, CoverCoinbase, CoverBelowWalk, CoverQueued, CoverCovered, CoverNoRows, CoverMissed,
+	CoverNoOwn, CoverUnmined, CoverOffMain, CoverBlockZero, CoverCoinbase, CoverBelowWalk, CoverQueued, CoverCovered, CoverNoRows, CoverMissed,
 	BlocksWithRows, BlocksBefore, BlocksBeforeWalk, BlocksGap, BlocksGapMined,
 }
 

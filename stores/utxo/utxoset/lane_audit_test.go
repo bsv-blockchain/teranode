@@ -67,8 +67,7 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 	require.Equal(t, map[audit.Count]int64{
 		audit.OwnLane:             4, // main, off-chain, and both rows of the mined-later record
 		audit.OwnNone:             1, // the unmined record
-		audit.CoverQueued:         2, // main, and the mined-later record's tx_mined row
-		audit.CoverElsewhere:      1, // the mined-later record's identity row
+		audit.CoverQueued:         3, // main, and both rows of the mined-later record
 		audit.CoverOffMain:        1,
 		audit.CoverNoOwn:          1,
 		audit.ParentsPresent:      1,
