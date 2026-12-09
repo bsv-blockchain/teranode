@@ -127,7 +127,7 @@ func initRowsMetrics() {
 			Namespace: "teranode",
 			Subsystem: "lane",
 			Name:      "proof_file_failures_total",
-			Help:      "Blocks whose proof file block validation's mined step could not build, write or keep as long as the block's subtree files, under block peer, for every block, this node's own included. Before strict lane input the block's rows still go in and mined_set goes true without the file; at strict the block stays not yet mined, the step runs again and counts again, and teranode_lane_strict_refusals_total counts it with reason proof_file",
+			Help:      "Blocks whose proof file block validation's mined step could not build, write or keep as long as the block's subtree files, under block peer, for every block, this node's own included. At strict lane input teranode_lane_strict_refusals_total also counts it, with reason proof_file",
 		}, []string{"block"})
 	})
 }
