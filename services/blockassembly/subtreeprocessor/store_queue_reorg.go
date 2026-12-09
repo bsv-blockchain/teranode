@@ -107,6 +107,15 @@ func (stp *SubtreeProcessor) sendForAwait(st *subtreepkg.Subtree, push func(NewS
 	})
 }
 
+// pastStoreDeadline is always ready: past the store deadline, a wait takes only a result that is
+// already in.
+var pastStoreDeadline = func() <-chan time.Time {
+	c := make(chan time.Time)
+	close(c)
+
+	return c
+}()
+
 // awaitOne waits for one request and reports whether the queue dropped it instead.
 func (stp *SubtreeProcessor) awaitOne(ctx context.Context, caller string, i int, it *storeItem, deadline time.Duration, timer <-chan time.Time, storeDeadline time.Time) (dropped bool, err error) {
 	if it == nil {
@@ -130,25 +139,34 @@ func (stp *SubtreeProcessor) awaitOne(ctx context.Context, caller string, i int,
 		return false, nil
 	}
 
+	// The caller's timer fires once, and an earlier wait may have read it.
+	if !time.Now().Before(storeDeadline) {
+		timer = pastStoreDeadline
+	}
+
 	select {
 	case <-it.finished:
-		r := it.final
-		if r.Cancelled && stp.storeQueue.wasDropped(it) {
-			return true, nil
-		}
-
-		if !r.OK() {
-			return false, errors.NewStorageError("[%s] subtree %d was not stored (cancelled %t)", caller, i, r.Cancelled, r.Err)
-		}
-
-		// finished and the timer can both be ready after expiry, and select may pick finished
-		if !time.Now().Before(storeDeadline) {
+	case <-timer:
+		// The timer may win even when the store finished before the deadline.
+		select {
+		case <-it.finished:
+		default:
 			return false, errors.NewStorageError("[%s] subtree %d did not finish storing within %s", caller, i, deadline)
 		}
-	case <-timer:
-		return false, errors.NewStorageError("[%s] subtree %d did not finish storing within %s", caller, i, deadline)
 	case <-ctx.Done():
 		return false, errors.NewProcessingError("[%s] context cancelled while awaiting subtree stores", caller, ctx.Err())
+	}
+	r := it.final
+	if r.Cancelled && stp.storeQueue.wasDropped(it) {
+		return true, nil
+	}
+
+	if !r.OK() {
+		return false, errors.NewStorageError("[%s] subtree %d was not stored (cancelled %t)", caller, i, r.Cancelled, r.Err)
+	}
+
+	if r.CompletedAt.IsZero() || !r.CompletedAt.Before(storeDeadline) {
+		return false, errors.NewStorageError("[%s] subtree %d did not finish storing within %s", caller, i, deadline)
 	}
 
 	return false, nil

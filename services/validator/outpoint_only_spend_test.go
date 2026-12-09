@@ -456,10 +456,11 @@ func TestValidate_OutpointOnlySpend_RejectedOnUnsupportingStore(t *testing.T) {
 	// Checkpoint well above the height so the height guard passes; the STORE guard fires.
 	tSettings.ChainCfgParams.Checkpoints = []chaincfg.Checkpoint{{Height: 1_000_000}}
 
-	// A store that reports no fast-path support — the guard must reject before touching it.
-	store, err := nullstore.NewNullStore()
+	// A store that reports no fast-path support, and one whose server has not proven the skip
+	// (Aerospike on a server without it): the guard must reject before touching either.
+	nullStore, err := nullstore.NewNullStore()
 	require.NoError(t, err)
-	require.False(t, store.SupportsOutpointOnlySpend(), "precondition: store does not support the fast path")
+	require.False(t, nullStore.SupportsOutpointOnlySpend(), "precondition: store does not support the fast path")
 
 	childTx := bt.NewTx()
 	coinbaseScript, err := bscript.NewP2PKHFromAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa")
@@ -472,6 +473,21 @@ func TestValidate_OutpointOnlySpend_RejectedOnUnsupportingStore(t *testing.T) {
 	require.NoError(t, childInput.PreviousTxIDAdd(new(chainhash.Hash)))
 	childTx.Inputs = append(childTx.Inputs, childInput)
 	childTx.Outputs = append(childTx.Outputs, &bt.Output{Satoshis: 400, LockingScript: coinbaseScript})
+
+	for name, store := range map[string]utxostore.Store{
+		"store without the fast path":         nullStore,
+		"server that has not proven the skip": &unprovenOutpointOnlyStore{NullStore: nullStore},
+	} {
+		t.Run(name, func(t *testing.T) {
+			requireOutpointOnlyRejected(t, ctx, logger, tSettings, store, childTx)
+		})
+	}
+}
+
+// requireOutpointOnlyRejected validates childTx outpoint-only over store and requires the
+// validator's store guard to refuse it.
+func requireOutpointOnlyRejected(t *testing.T, ctx context.Context, logger ulogger.Logger, tSettings *settings.Settings, store utxostore.Store, childTx *bt.Tx) {
+	t.Helper()
 
 	v := &Validator{
 		logger:      logger,
@@ -488,10 +504,19 @@ func TestValidate_OutpointOnlySpend_RejectedOnUnsupportingStore(t *testing.T) {
 		IgnoreLocked:         true,
 	}
 
-	_, err = v.ValidateWithOptions(ctx, childTx, 500, opts)
+	_, err := v.ValidateWithOptions(ctx, childTx, 500, opts)
 	require.Error(t, err, "OutpointOnlySpend on a store that does not support it must be rejected")
 	require.Contains(t, err.Error(), "requires a UTXO store that supports it")
 }
+
+// unprovenOutpointOnlyStore supports the fast path but its server has not proven the skip.
+type unprovenOutpointOnlyStore struct {
+	*nullstore.NullStore
+}
+
+func (s *unprovenOutpointOnlyStore) SupportsOutpointOnlySpend() bool { return true }
+
+func (s *unprovenOutpointOnlyStore) OutpointOnlySpendReady() bool { return false }
 
 // TestValidate_OutpointOnlySpend_NoParentRead is the TDD regression guard for the bug
 // where validateTransaction (~line 1677) contained an ungated re-extend block:

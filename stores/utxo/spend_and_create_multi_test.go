@@ -686,3 +686,44 @@ func TestBelowCheckpointGroupedWaveChecksParentLanes(t *testing.T) {
 		})
 	}
 }
+
+// readinessStore answers OutpointOnlySpendReady with ready.
+type readinessStore struct {
+	MockUtxostore
+	ready bool
+}
+
+func (s *readinessStore) OutpointOnlySpendReady() bool { return s.ready }
+
+// unwrappingStore wraps a store the way a decorator without its own forwarding method does.
+type unwrappingStore struct {
+	MockUtxostore
+	inner Store
+}
+
+func (s *unwrappingStore) Unwrap() Store { return s.inner }
+
+// The node spends by outpoint only on a store that supports it and, when its server must prove the
+// skip (Aerospike), proved it; the answer is found through decorators.
+func TestOutpointOnlySpendReady(t *testing.T) {
+	proven := &readinessStore{MockUtxostore: MockUtxostore{SupportsOutpointOnlySpendResult: true}, ready: true}
+	unproven := &readinessStore{MockUtxostore: MockUtxostore{SupportsOutpointOnlySpendResult: true}}
+
+	for _, tc := range []struct {
+		name  string
+		store Store
+		want  bool
+	}{
+		{name: "no store", store: nil, want: false},
+		{name: "store without the fast path", store: &MockUtxostore{}, want: false},
+		{name: "store that needs no proof", store: &MockUtxostore{SupportsOutpointOnlySpendResult: true}, want: true},
+		{name: "server proved the skip", store: proven, want: true},
+		{name: "server did not prove the skip", store: unproven, want: false},
+		{name: "decorator over an unproven server", store: &unwrappingStore{MockUtxostore: MockUtxostore{SupportsOutpointOnlySpendResult: true}, inner: unproven}, want: false},
+		{name: "decorator over a proven server", store: &unwrappingStore{MockUtxostore: MockUtxostore{SupportsOutpointOnlySpendResult: true}, inner: proven}, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, OutpointOnlySpendReady(tc.store))
+		})
+	}
+}
