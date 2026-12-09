@@ -158,9 +158,9 @@ func (s *Server) computeAndInsertLaneFloors(ctx context.Context, client boundedF
 	}
 
 	// A late insert deletes its lanes' floors and moves the count. So the run asks about lanes with no
-	// floor when the count moved, on the worker's first run, and after a run that failed or that
-	// refused a lane that had no floor. A lane whose only rows are on forks, written since the last
-	// ask, waits for the next ask or its first main-chain row.
+	// floor when the count moved, on the worker's first run, and after a run that failed. A refused
+	// lane is not asked about again: its rows refuse it until a late insert or a new row changes them.
+	// A lane whose only rows are on forks waits for the next ask or its first main-chain row.
 	ask := !s.laneFloorsAsked || lateRows != s.laneFloorsAskedAt
 
 	floors, err := lanereader.ComputeFloors(ctx, client, anchor, ask)
@@ -171,14 +171,10 @@ func (s *Server) computeAndInsertLaneFloors(ctx context.Context, client boundedF
 	counts := map[string]int{}
 	store := make([]lane.Floor, 0, len(floors))
 
-	// A refused lane with no floor of its own is found again only by a look.
-	refusedUnfloored := false
-
 	for _, f := range floors {
 		switch {
 		case f.Err != nil:
 			counts[laneFloorRefused]++
-			refusedUnfloored = refusedUnfloored || f.Prev == nil
 			s.logger.Warnf("[pruner][%s:%d] lane %d gets no floor at anchor %s, it keeps its older one: %v", sig.blockHash.String(), sig.blockHeight, f.Lane, anchor.String(), f.Err)
 
 			continue
@@ -197,7 +193,7 @@ func (s *Server) computeAndInsertLaneFloors(ctx context.Context, client boundedF
 		}
 	}
 
-	s.laneFloorsAsked, s.laneFloorsAskedAt = !refusedUnfloored, lateRows
+	s.laneFloorsAsked, s.laneFloorsAskedAt = true, lateRows
 
 	return counts, anchor, nil
 }

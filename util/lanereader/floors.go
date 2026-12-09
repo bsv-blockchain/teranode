@@ -22,7 +22,7 @@ import (
 // folds lane 7's into that floor. It then folds the lane 7 rows of blocks at or below 9,856 on the
 // chain whose range ends above that floor, which a floor this calculator wrote never has. A lane
 // with no valid floor, met in a block's rows, is folded from position 1 over every row of the
-// lane on the anchor's chain, and the walk goes on to genesis. A row ending above a floor whose
+// lane on the anchor's chain, and the walk goes on to genesis; with no such row it gets no floor. A row ending above a floor whose
 // block is below the walk sends the walk down to that block's height.
 //
 // Every block the walk folds must have its mined step finished (mined_set): the mined step inserts
@@ -125,8 +125,9 @@ func FloorAnchor(ctx context.Context, src FloorSource, tip chainhash.Hash, settl
 // block the walk reads, the lane's floor at the anchor, by lane. A lane's valid floor is its
 // newest stored floor whose anchor is an ancestor of anchor, below it; the walk goes down to the
 // oldest of them, so a lane whose floor stopped changing long ago makes the walk that long.
-// With askUnfloored it also asks, for each lane with neither, whether the lane has a row in a stored
-// block at or below the anchor, and computes such a lane from position 1 (chooseUnfloored).
+// With askUnfloored, or when no lane has a valid floor, it also asks, for each lane with neither,
+// whether the lane has a row in a stored block at or below the anchor, and computes such a lane from
+// position 1 (chooseUnfloored). A lane with no valid floor and no row on the anchor's chain gets none.
 func ComputeFloors(ctx context.Context, src FloorSource, anchor chainhash.Hash, askUnfloored bool) ([]ComputedFloor, error) {
 	_, anchorMeta, err := src.GetBlockHeader(ctx, &anchor)
 	if err != nil {
@@ -141,7 +142,7 @@ func ComputeFloors(ctx context.Context, src FloorSource, anchor chainhash.Hash, 
 		return nil, errors.NewProcessingError("floor anchor %s is invalid", anchor.String())
 	}
 
-	c := &floorCalc{src: src, askUnfloored: askUnfloored, anchor: anchor, anchorHeight: anchorMeta.Height, from: anchor, next: int64(anchorMeta.Height), below: int64(anchorMeta.Height), prev: map[uint8]*lane.StoredFloor{}, builders: map[uint8]*lane.FloorBuilder{}, ancestor: map[uint32]bool{}, walked: map[uint32]uint32{}}
+	c := &floorCalc{src: src, askUnfloored: askUnfloored, anchor: anchor, anchorHeight: anchorMeta.Height, from: anchor, next: int64(anchorMeta.Height), below: int64(anchorMeta.Height), prev: map[uint8]*lane.StoredFloor{}, builders: map[uint8]*lane.FloorBuilder{}, folded: map[uint8]bool{}, asked: map[uint8]bool{}, ancestor: map[uint32]bool{}, walked: map[uint32]uint32{}}
 
 	if err = c.choosePrev(ctx); err != nil {
 		return nil, err
@@ -188,6 +189,8 @@ type floorCalc struct {
 
 	mu       sync.Mutex
 	builders map[uint8]*lane.FloorBuilder
+	// folded is every lane a row was folded into, and asked every lane chooseUnfloored started.
+	folded, asked map[uint8]bool
 }
 
 // choosePrev picks each lane's valid floor: the newest stored floor anchored below the anchor, on
@@ -228,10 +231,12 @@ func (c *floorCalc) choosePrev(ctx context.Context) error {
 		return err
 	}
 
-	// With no valid floor for any lane, or one gone, that lane's rows come from the whole chain.
-	c.toGenesis = len(c.prev) == 0 || gone
+	// A lane whose floor is gone has its rows folded from the whole chain. With no valid floor for any
+	// lane, the walk goes to genesis only for a lane with a row at or below the anchor: until the first
+	// rows are that deep, as just after the migration is switched on, there is nothing to walk.
+	c.toGenesis = gone
 
-	if !c.askUnfloored {
+	if !c.askUnfloored && (len(c.prev) > 0 || gone) {
 		return nil
 	}
 
@@ -241,8 +246,8 @@ func (c *floorCalc) choosePrev(ctx context.Context) error {
 // chooseUnfloored starts from position 1 every lane with no valid floor and a row in a stored block at
 // or below the anchor, and sends the walk to genesis. The walk alone would miss such a lane when all
 // its rows sit below every walked block: a late insert that deleted all its floors, or a row the
-// seeder wrote below the other lanes' floors. Its builder makes the run store it a floor, even when
-// its only rows are on forks, so the next run finds that floor. It asks once per lane with no builder,
+// seeder wrote below the other lanes' floors. A lane whose rows are all on forks folds nothing and
+// gets no floor (results), so no later run's walk goes down to its fork rows. It asks once per lane with no builder,
 // as the reader's start does (unflooredLaneHasRows).
 func (c *floorCalc) chooseUnfloored(ctx context.Context) error {
 	for l := 0; l <= lane.MaxLane; l++ {
@@ -266,6 +271,7 @@ func (c *floorCalc) chooseUnfloored(ctx context.Context) error {
 		}
 
 		c.builders[laneNum] = b
+		c.asked[laneNum] = true
 		c.toGenesis = true
 	}
 
@@ -579,6 +585,7 @@ func (c *floorCalc) foldBlock(ctx context.Context, h *model.BlockHeader, m *mode
 // builder keeps the error, and results returns it as the lane's Err. The caller holds c.mu or runs
 // alone.
 func (c *floorCalc) fold(b *lane.FloorBuilder, blockID uint32, r lane.MapRow) {
+	c.folded[r.Lane] = true
 	_ = b.Fold(blockID, r)
 }
 
@@ -650,6 +657,12 @@ func (c *floorCalc) results() ([]ComputedFloor, error) {
 	out := make([]ComputedFloor, 0, len(c.builders))
 
 	for l, b := range c.builders {
+		// A floor at position 1 for a lane whose rows are all on forks would send every later walk
+		// down to those rows, as they end above it.
+		if c.asked[l] && !c.folded[l] {
+			continue
+		}
+
 		cf := ComputedFloor{Prev: c.prev[l]}
 
 		f, err := b.Floor()

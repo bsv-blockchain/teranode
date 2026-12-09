@@ -520,15 +520,8 @@ func TestComputeFloorsRebuildsAnUnflooredLaneBesideFlooredOnes(t *testing.T) {
 				writeAllFloors(t, store, a1, first)
 
 				if !tc.lateRow {
-					require.Nil(t, first[11].Prev)
-					require.Equal(t, lane.Floor{Lane: 11, Position: 1}, first[11].Floor)
-				}
-
-				want := uint64(7)
-				if !tc.lateRow {
+					require.NotContains(t, first, uint8(11), "a lane whose only row is a fork's gets no floor")
 					c.mined(nil, takes(t, 9, 1))
-
-					want = 1
 				}
 
 				tip := c.minedLine(a1, int(lane.DefaultSettleDepth))
@@ -545,8 +538,23 @@ func TestComputeFloorsRebuildsAnUnflooredLaneBesideFlooredOnes(t *testing.T) {
 
 				got := computeFloors(t, store, tip)
 				require.Equal(t, a1.id, got[7].Prev.AnchorBlockID)
+
+				if !tc.lateRow {
+					require.NotContains(t, got, uint8(9), "a lane whose only row is a fork's gets no floor")
+					writeAllFloors(t, store, tip, got)
+
+					// The next run reads only its own block and the floors' anchor: no fork row draws the walk down.
+					next := c.mined(tip)
+					src := &countingRowReads{FloorSource: store, read: map[uint32]bool{}}
+					_, err = ComputeFloors(ctx, src, next.hash, false)
+					require.NoError(t, err)
+					require.Equal(t, map[uint32]bool{next.id: true, tip.id: true}, src.read)
+
+					return
+				}
+
 				require.Nil(t, got[9].Prev)
-				require.Equal(t, want, got[9].Position)
+				require.Equal(t, uint64(7), got[9].Position)
 				require.Nil(t, listed(t, got[9].Floor))
 				writeAllFloors(t, store, tip, got)
 
@@ -556,6 +564,29 @@ func TestComputeFloorsRebuildsAnUnflooredLaneBesideFlooredOnes(t *testing.T) {
 			})
 		})
 	}
+}
+
+// With no floor stored, a run walks only once a lane has a row at or below the anchor: before that,
+// as just after the migration is switched on, it reads no rows, asked about lanes with no floor or not.
+func TestComputeFloorsWalksNothingUntilTheFirstRowsAreDeepEnough(t *testing.T) {
+	engines(t, func(t *testing.T, store blockchainstore.Store) {
+		c := newChain(t, store)
+		anchor := c.minedLine(nil, 5)
+		top := c.mined(anchor, takes(t, 7, 1))
+
+		for _, ask := range []bool{false, true} {
+			src := &countingRowReads{FloorSource: store, read: map[uint32]bool{}}
+			got, err := ComputeFloors(t.Context(), src, anchor.hash, ask)
+			require.NoError(t, err)
+			require.Empty(t, got)
+			require.Empty(t, src.read)
+		}
+
+		got, err := ComputeFloors(t.Context(), store, top.hash, false)
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		require.Equal(t, lane.Floor{Lane: 7, Position: 2}, got[0].Floor)
+	})
 }
 
 // writeAllFloors stores every computed floor at anchor, as the pruner does on every block.
@@ -793,8 +824,14 @@ func TestComputeFloorsKeepsRowReadsWithinTheBudget(t *testing.T) {
 	weights := map[uint32]int64{}
 
 	var parent *stored
-	for range 3 * floorReadConcurrency {
-		parent = c.mined(parent)
+	for i := range 3 * floorReadConcurrency {
+		var rows [][]lane.MapRow
+		if i == 0 {
+			// A row in the first block, so the run with no floor stored walks every block.
+			rows = append(rows, takes(t, 7, 1))
+		}
+
+		parent = c.mined(parent, rows...)
 		weights[parent.id] = rowBytesEstimate(2)
 	}
 
@@ -817,7 +854,7 @@ func TestComputeFloorsKeepsRowReadsWithinTheBudget(t *testing.T) {
 		txCount := tc.txCount
 
 		// A floor anchored at the last block keeps the walk to the new blocks and that one.
-		require.NoError(t, c.store.InsertLaneFloors(ctx, parent.id, 0, []lane.Floor{{Lane: 7, Position: 1}}))
+		require.NoError(t, c.store.InsertLaneFloors(ctx, parent.id, 0, []lane.Floor{{Lane: 7, Position: 2}}))
 
 		for range 4 {
 			parent = c.addBlock(parent, txCount)

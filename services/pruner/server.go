@@ -95,8 +95,8 @@ type Server struct {
 	laneFloorNotify   chan pruneSignal
 	laneFloorsWritten bool
 	laneFloorsAnchor  uint32
-	// laneFloorsAsked says the last run asked about every lane with no floor, or needed not to, and
-	// stored every lane; laneFloorsAskedAt is the late-rows count that run read. Worker-owned.
+	// laneFloorsAsked says a run asked about every lane with no floor and no run has failed since;
+	// laneFloorsAskedAt is the late-rows count the last run read. Worker-owned.
 	laneFloorsAsked   bool
 	laneFloorsAskedAt uint64
 }

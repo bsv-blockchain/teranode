@@ -269,7 +269,8 @@ func TestLaneFloorWriterAsksAboutFloorlessLanesOnlyWhenOneMayExist(t *testing.T)
 
 	require.Positive(t, run(256), "a failed run asks next time")
 
-	// A run that refuses a lane, here lane 12 with a row too far above position 1, makes the next ask.
+	// A refused lane, here lane 12 with a row too far above position 1, makes no look: its rows would
+	// refuse it again.
 	_, meta, err := c.store.GetBlockHeader(ctx, &c.blocks[157])
 	require.NoError(t, err)
 
@@ -285,25 +286,8 @@ func TestLaneFloorWriterAsksAboutFloorlessLanesOnlyWhenOneMayExist(t *testing.T)
 
 	client.moreRows = nil
 
-	require.Positive(t, run(258), "a run after a refused lane asks")
-
-	// A refused lane that keeps its older floor, here lane 7, needs no look.
-	_, meta, err = c.store.GetBlockHeader(ctx, &c.blocks[159])
-	require.NoError(t, err)
-
-	client.moreRows = func(blockID uint32) []lane.MapRow {
-		if blockID != meta.ID {
-			return nil
-		}
-
-		return takesLane(t, 7, 1<<40)
-	}
-
-	require.Zero(t, run(259))
-
-	client.moreRows = nil
-
-	require.Zero(t, run(260), "a refused lane with a floor makes no look")
+	require.False(t, c.laneFloorAt(t, 12, 157), "lane 12 was refused")
+	require.Zero(t, run(258), "a run after a refused lane makes no look")
 }
 
 // forkBlock stores a block without rows on the main-chain block below height and returns its ID.
@@ -741,6 +725,10 @@ func TestLaneFloorRunCallsGiveUpOnAStalledService(t *testing.T) {
 		"LaneFloorAnchors": func(ctx context.Context) error { _, err := b.LaneFloorAnchors(ctx, 0); return err },
 		"LaneFloor":        func(ctx context.Context) error { _, err := b.LaneFloor(ctx, 7, 1); return err },
 		"LaneLateRows":     func(ctx context.Context) error { _, err := b.LaneLateRows(ctx); return err },
+		"LaneHasRowsAtOrBelow": func(ctx context.Context) error {
+			_, err := b.LaneHasRowsAtOrBelow(ctx, 7, 1)
+			return err
+		},
 		"InsertLaneFloors": func(ctx context.Context) error { return b.InsertLaneFloors(ctx, hash, 0, nil) },
 	} {
 		t.Run(name, func(t *testing.T) {
