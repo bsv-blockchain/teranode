@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-chaincfg"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockvalidation/testhelpers"
@@ -459,4 +460,55 @@ func TestCatchup_HeaderChainCacheWithMultiIteration(t *testing.T) {
 		assert.True(t, found, "Should find validation headers for block at position 10000")
 		assert.NotNil(t, validationHeaders, "Validation headers should not be nil")
 	}
+}
+
+// A window that ends at a checkpoint keeps ending there when the fetch takes a second batch: only
+// the first batch's start is compared with our locator, and later batches start at the last held header.
+func TestCatchup_MultiIterationWindowEndsAtTheCheckpoint(t *testing.T) {
+	ctx := context.Background()
+	server, mockBlockchainClient, mockUTXOStore, cleanup := setupTestCatchupServer(t)
+	defer cleanup()
+
+	numHeaders := 10_006
+	allHeaders := testhelpers.CreateTestHeaders(t, numHeaders)
+	server.settings.ChainCfgParams = &chaincfg.Params{Checkpoints: []chaincfg.Checkpoint{{Height: 10_000, Hash: allHeaders[10_000].Hash()}}}
+
+	mockUTXOStore.On("GetBlockHeight").Return(uint32(0))
+
+	targetBlock := &model.Block{Header: allHeaders[numHeaders-1], Height: uint32(numHeaders - 1)}
+	mockBlockchainClient.On("GetBlockExists", mock.Anything, targetBlock.Header.Hash()).Return(false, nil).Once()
+	mockBlockchainClient.On("GetBestBlockHeader", mock.Anything).Return(allHeaders[0], &model.BlockHeaderMeta{Height: 0}, nil)
+	mockBlockchainClient.On("GetBlockLocator", mock.Anything, allHeaders[0].Hash(), uint32(0)).Return([]*chainhash.Hash{allHeaders[0].Hash()}, nil)
+	mockBlockchainClient.On("GetBlockExists", mock.Anything, mock.Anything).Return(false, nil).Maybe()
+	mockBlockchainClient.On("GetBlockHeader", mock.Anything, mock.Anything).Return(nil, nil, errors.NewNotFoundError("block not found")).Maybe()
+
+	httpmock.ActivateNonDefault(util.HTTPClient())
+	defer httpmock.DeactivateAndReset()
+
+	// The first batch is our locator's block 0 and the next 9,999; the second starts at block 9,999.
+	batch := 0
+	httpmock.RegisterResponder("GET", `=~^http://test-peer/headers_from_common_ancestor/.*`,
+		func(req *http.Request) (*http.Response, error) {
+			batch++
+
+			from, to := 0, 10_000
+			if batch > 1 {
+				from, to = 9_999, numHeaders
+			}
+
+			var responseHeaders []byte
+			for i := from; i < to; i++ {
+				responseHeaders = append(responseHeaders, allHeaders[i].Bytes()...)
+			}
+
+			return httpmock.NewBytesResponse(200, responseHeaders), nil
+		},
+	)
+
+	result, _, err := server.catchupGetBlockHeaders(ctx, targetBlock, "peer-test-001", "http://test-peer")
+	require.NoError(t, err)
+	require.Equal(t, 2, batch)
+	require.Len(t, result.Headers, 10_001, "blocks 0 to checkpoint 10,000")
+	require.Equal(t, allHeaders[10_000].Hash(), result.Headers[len(result.Headers)-1].Hash())
+	require.Equal(t, "Reached the next checkpoint (10001 headers)", result.StopReason)
 }

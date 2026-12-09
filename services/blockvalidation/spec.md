@@ -358,7 +358,7 @@ On success it returns `ok = true` with a message of the form `Block <summary> is
 
 **BV-CATCHUP-005.** Each header-request iteration MUST be bounded by `blockvalidation_catchup_iteration_timeout` (default 30 s) and retried at most `blockvalidation_catchup_max_retries` (default 3) times. The header phase as a whole MUST be bounded by `blockvalidation_catchup_operation_timeout` (default 300 s).
 
-**BV-CATCHUP-006.** A single catchup MUST NOT accumulate more than `blockvalidation_max_accumulated_headers` (default 100,000) headers. On the netted route (BV-QUICK-032) the limit SHALL instead be the headers up to and including the next hardcoded checkpoint above the tip, counted from the locator start, whatever the setting says.
+**BV-CATCHUP-006.** A single catchup MUST NOT accumulate more than `blockvalidation_max_accumulated_headers` (default 100,000) headers. Below the highest hardcoded checkpoint, where catch-up quick validates against the hardcoded checkpoints (`blockvalidation_quick_validate_below_checkpoint` on with no catch-up checkpoint override, or the netted route, BV-QUICK-032), the limit SHALL instead be the headers up to and including the next hardcoded checkpoint above the tip, counted from the locator start, whatever the setting says. If the peer's first header is not the locator's first entry, as on a fork, the limit SHALL be the larger of that window and the setting.
 
 **BV-CATCHUP-007.** Every fetched header MUST meet the target of its own nBits. A violation MUST abort the catchup and be treated as a malicious response from the peer. The service MAY additionally apply two sanity heuristics that are not consensus rules: a non-zero merkle root (unless the previous hash is zero), and a timestamp no earlier than 2009-01-03; a violation MUST abort the catchup. A header timestamped more than 7200 s ahead of the local clock MUST abort the catchup without a malicious report (BV-HEADER-006). The `powLimit` bound and version floors are deferred to per-block validation.
 
@@ -793,7 +793,7 @@ stateDiagram-v2
 
 **BV-NFR-002.** Memory bounds on peer input. The service MUST bound each of the following by the setting named, independent of what a peer declares:
 
-- accumulated headers per catchup (`blockvalidation_max_accumulated_headers`; on the netted route, up to the next hardcoded checkpoint above the tip);
+- accumulated headers per catchup (`blockvalidation_max_accumulated_headers`; below the checkpoint where catch-up quick validates, up to the next hardcoded checkpoint above the tip, BV-CATCHUP-006);
 - bytes per block message (`blockvalidation_max_incoming_block_message_bytes`);
 - declared bytes admitted to prefetch concurrently (`blockvalidation_catchup_prefetch_budget_bytes`);
 - tracked forks (`blockvalidation_max_tracked_forks`).

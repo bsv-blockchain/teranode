@@ -3592,21 +3592,18 @@ func AssertCircuitBreakerState(t *testing.T, server *Server, peerID string, expe
 // Checkpoint Validation and Common Ancestor Tests
 // ============================================================================
 
-// A header window from the tip at 12 ends on checkpoint 15, which catch-up then verifies. When our
-// tip is on a fork off the peer's heavier chain, or the peer's first header cannot be looked up, the
-// window is the setting's, so it is not cut short of the checkpoint on every retry.
-func TestCheckpointValidationWithSuboptimalAncestor(t *testing.T) {
+// A header window from our locator at 12 ends on checkpoint 15, which catch-up then verifies. When
+// our tip is on a fork off the peer's heavier chain, the peer starts elsewhere and the window is at
+// least the setting's, so it is not cut short of the checkpoint on every retry.
+func TestCatchupHeaderWindow_EndsAtTheCheckpointFromOurLocator(t *testing.T) {
 	blocks := testhelpers.CreateTestBlockChain(t, 20)
 	fork := testhelpers.CreateTestBlocksWithPrev(t, 2, blocks[10].Header.Hash()) // our 11' and 12'
 	checkpoint15Hash := blocks[15].Header.Hash()
 	targetBlock := blocks[19]
 
-	// lookupFails and lookupFindsNothing make the lookup of the peer's first header fail.
-	lookupFails, lookupFindsNothing := errors.NewServiceError("blockchain unavailable"), errors.NewProcessingError("no metadata")
-
 	// run catches up from localTip at height 12 to block 19, with a peer that serves its chain from
-	// block serveFrom; lookup fails the lookup of that first header, and maxHeaders sets the setting.
-	run := func(t *testing.T, localTip *model.BlockHeader, locator []*chainhash.Hash, serveFrom int, lookup error, maxHeaders int) (*catchup.Result, *Server) {
+	// block serveFrom, and maxHeaders sets the setting.
+	run := func(t *testing.T, localTip *model.BlockHeader, locator []*chainhash.Hash, serveFrom int, maxHeaders int) (*catchup.Result, *Server) {
 		suite := NewCatchupTestSuiteWithConfig(t, &testhelpers.CatchupServerConfig{
 			SecretMiningThreshold:   100,
 			MaxRetries:              3,
@@ -3614,6 +3611,7 @@ func TestCheckpointValidationWithSuboptimalAncestor(t *testing.T) {
 			CatchupOperationTimeout: 30,
 		})
 		t.Cleanup(suite.Cleanup)
+		t.Cleanup(func() { suite.MockBlockchain.AssertExpectations(t) })
 
 		if maxHeaders > 0 {
 			suite.Server.settings.BlockValidation.CatchupMaxAccumulatedHeaders = maxHeaders
@@ -3639,15 +3637,8 @@ func TestCheckpointValidationWithSuboptimalAncestor(t *testing.T) {
 			suite.MockBlockchain.On("GetBlockExists", mock.Anything, blocks[i].Header.Hash()).Return(i <= 10, nil).Maybe()
 		}
 
-		switch lookup {
-		case lookupFails:
-			suite.MockBlockchain.On("GetBlockHeader", mock.Anything, blocks[serveFrom].Header.Hash()).Return(nil, nil, lookupFails)
-		case lookupFindsNothing:
-			suite.MockBlockchain.On("GetBlockHeader", mock.Anything, blocks[serveFrom].Header.Hash()).Return((*model.BlockHeader)(nil), (*model.BlockHeaderMeta)(nil), nil)
-		default:
-			suite.MockBlockchain.On("GetBlockHeader", mock.Anything, blocks[serveFrom].Header.Hash()).Return(
-				blocks[serveFrom].Header, &model.BlockHeaderMeta{Height: uint32(serveFrom), ID: uint32(serveFrom)}, nil)
-		}
+		suite.MockBlockchain.On("GetBlockHeader", mock.Anything, blocks[serveFrom].Header.Hash()).Return(
+			blocks[serveFrom].Header, &model.BlockHeaderMeta{Height: uint32(serveFrom), ID: uint32(serveFrom)}, nil).Maybe()
 
 		suite.MockUTXOStore.On("GetBlockHeight").Return(uint32(12)).Maybe()
 
@@ -3668,7 +3659,7 @@ func TestCheckpointValidationWithSuboptimalAncestor(t *testing.T) {
 
 	t.Run("peer serves from our tip", func(t *testing.T) {
 		locator := []*chainhash.Hash{blocks[12].Header.Hash(), blocks[11].Header.Hash(), blocks[10].Header.Hash(), blocks[8].Header.Hash(), blocks[4].Header.Hash(), blocks[0].Header.Hash()}
-		result, server := run(t, blocks[12].Header, locator, 12, nil, 0)
+		result, server := run(t, blocks[12].Header, locator, 12, 0)
 
 		require.True(t, result.PartialSuccess, "the window stops short of the target")
 		require.Equal(t, checkpoint15Hash, result.Headers[len(result.Headers)-1].Hash(), "the window ends at checkpoint 15")
@@ -3686,21 +3677,15 @@ func TestCheckpointValidationWithSuboptimalAncestor(t *testing.T) {
 
 	forkLocator := []*chainhash.Hash{fork[1].Header.Hash(), fork[0].Header.Hash(), blocks[10].Header.Hash(), blocks[8].Header.Hash(), blocks[4].Header.Hash(), blocks[0].Header.Hash()}
 
-	for name, lookup := range map[string]error{
-		"our tip is on a fork off the peer's heavier chain":   nil,
-		"the peer's first header cannot be looked up":         lookupFails,
-		"the lookup of the peer's first header finds nothing": lookupFindsNothing,
-	} {
-		t.Run(name, func(t *testing.T) {
-			result, _ := run(t, fork[1].Header, forkLocator, 10, lookup, 0)
+	t.Run("our tip is on a fork off the peer's heavier chain", func(t *testing.T) {
+		result, _ := run(t, fork[1].Header, forkLocator, 10, 0)
 
-			require.True(t, result.ReachedTarget, "the window reaches the peer's tip past checkpoint 15")
-			require.Len(t, result.Headers, 10)
-		})
-	}
+		require.True(t, result.ReachedTarget, "the window reaches the peer's tip past checkpoint 15")
+		require.Len(t, result.Headers, 10)
+	})
 
 	t.Run("on a fork with a setting below the checkpoint window", func(t *testing.T) {
-		result, _ := run(t, fork[1].Header, forkLocator, 10, nil, 3)
+		result, _ := run(t, fork[1].Header, forkLocator, 10, 3)
 
 		require.Len(t, result.Headers, 4, "the window is the larger checkpoint window, blocks 10 to 13")
 		require.Equal(t, "Memory limit reached (4 headers)", result.StopReason, "a window short of checkpoint 15 does not claim to reach it")

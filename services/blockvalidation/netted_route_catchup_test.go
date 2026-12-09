@@ -218,7 +218,7 @@ func TestNettedRoute_ReleaseCatchupLockScoresTheRefusals(t *testing.T) {
 // Below the checkpoint, on a netting store and on Aerospike alike, the header window ends at the
 // next checkpoint (10, then 30), so catch-up quick validates every block in it. A peer whose tip
 // stops short of 30 still sends its blocks to full validation on Aerospike, not to a refusal.
-func TestNettedRoute_HeaderWindowEndsAtTheNextCheckpoint(t *testing.T) {
+func TestCatchupWindow_HeaderWindowEndsAtTheNextCheckpoint(t *testing.T) {
 	bv, recorder, cleanup := newNetRangeHarness(t, "netted_route_header_window", 65536)
 	defer cleanup()
 

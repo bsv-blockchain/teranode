@@ -155,8 +155,8 @@ func (u *Server) catchupGetBlockHeaders(ctx context.Context, blockUpTo *model.Bl
 	// ends the run as a local fault rather than reading the end of the list as a fork
 	// (handleExhaustedAncestorWalk), so the peer is not charged, but the catchup cannot get past
 	// that point until the lag shrinks. That needs a lag of 100k blocks by default, so the cap is
-	// kept for now, but it is a trade and not the free conservatism it looks like. On the netted
-	// route, and below the checkpoint wherever catch-up quick validates, the caveat does not
+	// kept for now, but it is a trade and not the free conservatism it looks like. Where the
+	// window ends at a checkpoint (model.CatchupWindowEndsAtCheckpoint), the caveat does not
 	// apply: the window there counts from the locator height to the next checkpoint
 	// (model.CatchupWindow), so lag lengthens the window instead of
 	// truncating it. Note it also sets
@@ -404,10 +404,11 @@ func (u *Server) catchupGetBlockHeaders(ctx context.Context, blockUpTo *model.Bl
 
 		u.logger.Infof("[catchup][%s] iteration %d: received %d headers from peer", chainTipHash.String(), iteration, len(blockHeaders))
 
-		// A window that ends at a checkpoint is counted from our locator height. A peer that starts
-		// its headers below that height, as on a fork, would stop short of the checkpoint on every
-		// retry, so there, or when the start cannot be looked up, the window is at least the setting.
-		if iteration == 1 && windowEndsAtCheckpoint && !u.servedFromLocator(ctx, chainTipHash, blockHeaders[0], locatorHeight) {
+		// A window that ends at a checkpoint is counted from our locator height, so it reaches the
+		// checkpoint only when the peer starts at our locator's first entry. A peer that starts
+		// anywhere else, as on a fork, would stop short of it on every retry, so it gets at least
+		// the setting's window.
+		if iteration == 1 && windowEndsAtCheckpoint && !blockHeaders[0].Hash().IsEqual(locatorHashes[0]) {
 			windowEndsAtCheckpoint = false
 			maxAccumulatedHeaders = max(maxAccumulatedHeaders, u.settings.BlockValidation.CatchupMaxAccumulatedHeaders)
 		}
@@ -654,21 +655,4 @@ func (u *Server) catchupTargetHash(ctx context.Context, blockUpTo *model.Block, 
 		u.logger.Infof("[catchup][%s] Using peer %s's actual chain tip %s instead of announced block %s", announced.String(), peerID, peerChainTip.String(), announced.String())
 		return peerChainTip
 	}
-}
-
-// servedFromLocator reports whether first, the first header the peer served, is a block we hold at
-// locatorHeight or above. It is true on the netted route, which refuses a fork below the checkpoint.
-// A failed lookup is logged and reported as false.
-func (u *Server) servedFromLocator(ctx context.Context, chainTipHash *chainhash.Hash, first *model.BlockHeader, locatorHeight uint32) bool {
-	if model.NettedRouteAt(u.settings, u.utxoStore, locatorHeight+1) {
-		return true
-	}
-
-	_, meta, err := u.blockchainClient.GetBlockHeader(ctx, first.Hash())
-	if err != nil || meta == nil {
-		u.logger.Warnf("[catchup][%s] could not look up the first header %s the peer served, so the window is at least blockvalidation_max_accumulated_headers: %v", chainTipHash.String(), first.Hash().String(), err)
-		return false
-	}
-
-	return meta.Height >= locatorHeight
 }

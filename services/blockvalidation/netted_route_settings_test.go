@@ -15,7 +15,7 @@ import (
 // On every network, a catch-up window from a checkpoint ends at the next one on a netting store and on
 // Aerospike, whatever the header setting says. Testnet's largest gap, 100,010, is above the 100,000
 // default, which used to stop the window short of the checkpoint.
-func TestNettedRoute_WindowEndsAtTheNextCheckpointOnEveryNetwork(t *testing.T) {
+func TestCatchupWindow_EndsAtTheNextCheckpointOnEveryNetwork(t *testing.T) {
 	bv, recorder, cleanup := newNetRangeHarness(t, "netted_route_networks", 65536)
 	defer cleanup()
 
@@ -67,7 +67,7 @@ func windowEndsAtTheNextCheckpointOnEveryNetwork(t *testing.T, bv *BlockValidati
 
 // The window counts from the height the locator starts at, so a UTXO store that trails the tip
 // makes the window longer, never shorter, and it still ends at the next checkpoint above the tip.
-func TestNettedRoute_WindowIsTheDistanceToTheNextCheckpoint(t *testing.T) {
+func TestCatchupWindow_IsTheDistanceToTheNextCheckpoint(t *testing.T) {
 	bv, recorder, cleanup := newNetRangeHarness(t, "netted_route_distance", 65536)
 	defer cleanup()
 
@@ -100,25 +100,24 @@ func TestNettedRoute_WindowIsTheDistanceToTheNextCheckpoint(t *testing.T) {
 	s.BlockValidation.CatchupMaxAccumulatedHeaders = 5000
 
 	for _, tc := range []struct {
-		why         string
-		store       utxo.Store
-		tip         uint32
-		quickOff    bool
-		overridden  bool
-		wantSetting bool
+		why            string
+		store          utxo.Store
+		tip            uint32
+		quickOff       bool
+		overrideHash   string
+		overrideHeight int32
+		wantSetting    bool
 	}{
-		{"netting, above the checkpoint", netting, 1000, false, false, true},
-		{"aerospike, above the checkpoint", aerospike, 1000, false, false, true},
-		{"aerospike, quick validation off", aerospike, 400, true, false, true},
-		{"aerospike, catch-up checkpoint overridden", aerospike, 400, false, true, true},
-		{"netting, quick validation off", netting, 400, true, false, false},
+		{"netting, above the checkpoint", netting, 1000, false, "", 0, true},
+		{"aerospike, above the checkpoint", aerospike, 1000, false, "", 0, true},
+		{"aerospike, quick validation off", aerospike, 400, true, "", 0, true},
+		{"aerospike, catch-up checkpoint overridden", aerospike, 400, false, chainhash.Hash{}.String(), 700, true},
+		{"aerospike, only the override hash set, which catch-up ignores", aerospike, 400, false, chainhash.Hash{}.String(), 0, false},
+		{"aerospike, only the override height set, which catch-up ignores", aerospike, 400, false, "", 700, false},
+		{"netting, quick validation off", netting, 400, true, "", 0, false},
 	} {
 		s.BlockValidation.QuickValidateBelowCheckpoint = !tc.quickOff
-		s.BlockValidation.CatchupCheckpointHash, s.BlockValidation.CatchupCheckpointHeight = "", 0
-
-		if tc.overridden {
-			s.BlockValidation.CatchupCheckpointHash, s.BlockValidation.CatchupCheckpointHeight = chainhash.Hash{}.String(), 700
-		}
+		s.BlockValidation.CatchupCheckpointHash, s.BlockValidation.CatchupCheckpointHeight = tc.overrideHash, tc.overrideHeight
 
 		want := 601
 		if tc.wantSetting {
