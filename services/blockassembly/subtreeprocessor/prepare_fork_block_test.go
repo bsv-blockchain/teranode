@@ -1107,4 +1107,34 @@ func TestForkAndReorgGates_ChargeWhatTheOtherReserved(t *testing.T) {
 		cycle.Add(1) // a GC after the build sampled the set
 		require.True(t, f.stp.reserveReorgMemory(room-100))
 	})
+
+	t.Run("an admitted reorg refuses a fork gate until the reorg ends", func(t *testing.T) {
+		sc := newReorgScenario(t, smallScenarioConfig())
+		forkBytes := uint64(1 << 10)
+
+		sample := reorgMemoryStats
+		defer func() { reorgMemoryStats = sample }()
+
+		base := sc.lost.TransactionCount*fastPathSetBytesPerHash +
+			2*uint64(installedNodeCount(sc.stp.installedSubtrees()))*fastPathBytesPerPending
+		for _, block := range sc.forward {
+			base += block.TransactionCount * fastPathSetBytesPerHash
+		}
+
+		// room for the reorg alone, then for a fork build alone
+		reorgMemoryStats = func() (uint64, int64) { return live, int64((live + base + forkBytes/2) / 3 * 4) }
+
+		plan, reason := sc.stp.planFastReorg(ctx, []*model.Block{sc.lost}, sc.forward, [][]chainhash.Hash{nil})
+		require.NotNil(t, plan, "declined: %s", reason)
+
+		fits, _, err := sc.stp.forkSetFits(ctx, forkBytes, nil, &forkPrepared{})
+		require.NoError(t, err)
+		require.False(t, fits, "the admitted reorg's reservation is charged")
+
+		sc.stp.endReorgReservation()
+
+		fits, _, err = sc.stp.forkSetFits(ctx, forkBytes, nil, &forkPrepared{})
+		require.NoError(t, err)
+		require.True(t, fits)
+	})
 }
