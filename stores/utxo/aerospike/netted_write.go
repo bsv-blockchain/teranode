@@ -218,6 +218,10 @@ func (s *Store) claimOps(parent *bt.Tx, claims []utxo.PrefilledSpend, blockHeigh
 			return nil, nil, nil, errors.NewProcessingError("[WriteClaims] %s output %d", txid, c.Vout, err)
 		}
 
+		if c.UTXOHash != nil && *c.UTXOHash != *hash {
+			return nil, nil, nil, errors.NewUtxoHashMismatchError("[WriteClaims] %s output %d does not match the spender's input", txid, c.Vout)
+		}
+
 		unspent = append(unspent, aerospike.ExpEq(
 			aerospike.ExpListGetByIndex(aerospike.ListReturnTypeValue, aerospike.ExpTypeBLOB, aerospike.ExpIntVal(int64(offset)), aerospike.ExpListBin(fields.Utxos.String())),
 			aerospike.ExpBlobVal(hash[:]),

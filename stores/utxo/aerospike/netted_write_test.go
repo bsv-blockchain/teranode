@@ -235,7 +235,6 @@ func killedAll(n int) []error {
 // newNettedStore is a store with the netted list write on, each configure applied to its settings.
 func newNettedStore(t *testing.T, configure ...func(*settings.Settings)) (*uaerospike.Client, *teranode_aerospike.Store) {
 	t.Helper()
-	t.Parallel()
 
 	tSettings := test.CreateBaseTestSettings(t)
 	tSettings.UtxoStore.NettedListWrite = true
@@ -304,8 +303,6 @@ func rawRecords(t *testing.T, client *uaerospike.Client, store *teranode_aerospi
 }
 
 func TestNettedListWrite(t *testing.T) {
-	t.Parallel()
-
 	t.Run("leaves every bin a loop of SpendAndCreate leaves", func(t *testing.T) {
 		client, store := newNettedStore(t)
 		ctx := context.Background()
@@ -528,8 +525,19 @@ func TestNettedListWrite(t *testing.T) {
 		_, err := store.CreateUnfinished(ctx, parent, height)
 		require.NoError(t, err)
 
+		// A claim whose spender's input does not match the output writes nothing, as a spend refuses it.
+		wrong := chainhash.Hash{0x4c}
 		errs := store.WriteClaims(ctx, []*bt.Tx{parent}, [][]utxostore.PrefilledSpend{{
-			{Vout: 1, SpendingData: spend.NewSpendingData(later.TxIDChainHash(), 0), SpenderLanePosition: lane.None},
+			{Vout: 1, SpendingData: spend.NewSpendingData(later.TxIDChainHash(), 0), SpenderLanePosition: lane.None, UTXOHash: &wrong},
+		}}, height, false)
+		require.True(t, errors.Is(errs[0], errors.ErrUtxoHashMismatch), "got %v", errs[0])
+		requireUnspent(t, store, parent, 1)
+
+		right, err := util.UTXOHashFromInput(later.Inputs[0])
+		require.NoError(t, err)
+
+		errs = store.WriteClaims(ctx, []*bt.Tx{parent}, [][]utxostore.PrefilledSpend{{
+			{Vout: 1, SpendingData: spend.NewSpendingData(later.TxIDChainHash(), 0), SpenderLanePosition: lane.None, UTXOHash: right},
 		}}, height, false)
 		require.NoError(t, errs[0])
 
@@ -734,8 +742,6 @@ func TestNettedListWrite(t *testing.T) {
 }
 
 func TestNettedListWriteRaces(t *testing.T) {
-	t.Parallel()
-
 	t.Run("a conflicting parent, or a locked one unless the list ignores locks, refuses a later child claim", func(t *testing.T) {
 		client, store := newNettedStore(t)
 		ctx := context.Background()
@@ -1102,8 +1108,6 @@ func TestNettedListWriteRaces(t *testing.T) {
 // later wave's, then repeats the list as one list and level by level (the fallback): the store ends
 // exactly as a clean run leaves it.
 func TestNettedListWriteKillPoints(t *testing.T) {
-	t.Parallel()
-
 	const (
 		height = 1700
 		levels = 4

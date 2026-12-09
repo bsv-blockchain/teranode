@@ -20,6 +20,9 @@ type PrefilledSpend struct {
 	Vout                uint32
 	SpendingData        *spend.SpendingData
 	SpenderLanePosition uint64
+	// UTXOHash is the hash the spender's input gives the output, which a claim checks against the
+	// parent's own output as a spend does. Nil skips the check.
+	UTXOHash *chainhash.Hash
 }
 
 // UnfinishedListWriter is a store that writes an above-checkpoint SpendAndCreateMulti list in about
@@ -592,11 +595,17 @@ func nettedClaims(txs []*bt.Tx, txids []chainhash.Hash, role []uint8, results []
 				claimants = append(claimants, nil)
 			}
 
-			claims[k] = append(claims[k], PrefilledSpend{
+			claim := PrefilledSpend{
 				Vout:                in.PreviousTxOutIndex,
 				SpendingData:        spend.NewSpendingData(&txids[i], vin),
 				SpenderLanePosition: lanes.position(i),
-			})
+			}
+
+			if hash, err := util.UTXOHashFromInput(in); err == nil {
+				claim.UTXOHash = hash
+			}
+
+			claims[k] = append(claims[k], claim)
 
 			if n := len(claimants[k]); n == 0 || claimants[k][n-1] != i {
 				claimants[k] = append(claimants[k], i)
