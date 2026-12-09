@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -381,7 +382,14 @@ func TestRunLaneConversionRefusesWhenTheTipMoves(t *testing.T) {
 
 // The command scans the whole store: every partition, every utxoset table, from genesis.
 func TestWholeStoreAuditFlags(t *testing.T) {
-	f := wholeStoreAuditFlags(3, 7)
+	f := wholeStoreAuditFlags(3, 7, 11)
+
+	fields := reflect.ValueOf(*f)
+	for i := range fields.NumField() {
+		require.False(t, fields.Field(i).IsNil(), "the scan reads every flag: %s", fields.Type().Field(i).Name)
+	}
+
+	require.Equal(t, 11, *f.parentSamples)
 	require.Zero(t, *f.fromHeight)
 	require.Zero(t, *f.fromPartition)
 	require.Zero(t, *f.partitions)

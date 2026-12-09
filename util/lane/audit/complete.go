@@ -75,7 +75,11 @@ const digestVersion = "teranode lane conversion audit 1\n"
 
 // Digest identifies this audit of a conversion segment: SHA-256 over the segment's bounds, source
 // tip and manifest digest, then the tally's counts, record kinds, lanes and scope, each sorted. It
-// leaves out timings and samples, so auditing the same frozen store again gives the same digest.
+// leaves out timings, samples and the parent-copy sample counts, which depend on which records the
+// scan reached first, so auditing the same frozen store again gives the same digest.
+// digestSkips are the counts Digest leaves out.
+var digestSkips = map[Count]bool{ParentsSampleMatch: true, ParentsSampleWrong: true, ParentsSampleUnchecked: true}
+
 func (t *Tally) Digest(seg lane.ConversionSegment) chainhash.Hash {
 	h := sha256.New()
 
@@ -85,7 +89,7 @@ func (t *Tally) Digest(seg lane.ConversionSegment) chainhash.Hash {
 
 	counts := make([]string, 0, len(t.Counts))
 	for c, n := range t.Counts {
-		if n != 0 {
+		if n != 0 && !digestSkips[c] {
 			counts = append(counts, fmt.Sprintf("count %s %d\n", c, n))
 		}
 	}

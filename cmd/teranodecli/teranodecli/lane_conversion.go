@@ -66,18 +66,20 @@ to the blockchain database (its schema steps, the genesis block, background main
 dry run or a run that finds a gap.`
 
 type laneConversionFlags struct {
-	manifest *string
-	dryRun   *bool
-	workers  *int
-	samples  *int
+	manifest      *string
+	dryRun        *bool
+	workers       *int
+	samples       *int
+	parentSamples *int
 }
 
 func registerLaneConversionFlags(fs *flag.FlagSet) *laneConversionFlags {
 	return &laneConversionFlags{
-		manifest: fs.String("manifest", "", "Path of the assignment manifest to write, or to continue after a failed run"),
-		dryRun:   fs.Bool("dry-run", false, "Write no manifest and record no segment; see --help for what it still does"),
-		workers:  fs.Int("workers", 8, "Aerospike: partitions scanned at once"),
-		samples:  fs.Int("samples", 20, "Findings to list by block and position"),
+		manifest:      fs.String("manifest", "", "Path of the assignment manifest to write, or to continue after a failed run"),
+		dryRun:        fs.Bool("dry-run", false, "Write no manifest and record no segment; see --help for what it still does"),
+		workers:       fs.Int("workers", 8, "Aerospike: partitions scanned at once"),
+		samples:       fs.Int("samples", 20, "Findings to list by block and position"),
+		parentSamples: fs.Int("parent-samples", 1000, "Records whose parent copy has each entry checked against its parent's own position, one read per parent"),
 	}
 }
 
@@ -116,7 +118,7 @@ func laneConversionExecute(logger ulogger.Logger, tSettings *settings.Settings, 
 		say, stopProgress := laneAuditProgress(out)
 		defer stopProgress()
 
-		scan, release, err := pickLaneAuditScan(ctx, logger, tSettings, wholeStoreAuditFlags(*f.workers, *f.samples), say)
+		scan, release, err := pickLaneAuditScan(ctx, logger, tSettings, wholeStoreAuditFlags(*f.workers, *f.samples, *f.parentSamples), say)
 		if err != nil {
 			return err
 		}
@@ -151,7 +153,7 @@ func laneConversionExecute(logger ulogger.Logger, tSettings *settings.Settings, 
 
 // wholeStoreAuditFlags are the audit's flags for a scan of every Aerospike partition and every
 // utxoset table: completion vouches for the whole store, so no part of it may be left unread.
-func wholeStoreAuditFlags(workers, samples int) *laneAuditFlags {
+func wholeStoreAuditFlags(workers, samples, parentSamples int) *laneAuditFlags {
 	var (
 		fromHeight    uint
 		fromPartition int
@@ -159,7 +161,7 @@ func wholeStoreAuditFlags(workers, samples int) *laneAuditFlags {
 		tables        = strings.Join(utxoset.LaneAuditTables, ",")
 	)
 
-	return &laneAuditFlags{fromHeight: &fromHeight, fromPartition: &fromPartition, partitions: &partitions, workers: &workers, tables: &tables, samples: &samples}
+	return &laneAuditFlags{fromHeight: &fromHeight, fromPartition: &fromPartition, partitions: &partitions, workers: &workers, tables: &tables, samples: &samples, parentSamples: &parentSamples}
 }
 
 // emptySegmentPlan is what a run records: the manifest header of the segment, or that the newest

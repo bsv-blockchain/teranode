@@ -99,6 +99,12 @@ func TestTallyDigest(t *testing.T) {
 	zero.Counts[OwnNone] = 0
 	require.Equal(t, base, zero.Digest(seg), "a zero count is no count")
 
+	sampled := build("partitions 0 to 2047", "partitions 2048 to 4095")
+	sampled.Counts[ParentsSampleMatch] = 3
+	sampled.Counts[ParentsSampleUnchecked] = 2
+	sampled.Counts[ParentsSampleWrong] = 1
+	require.Equal(t, base, sampled.Digest(seg), "which records the parent sample reached does not matter")
+
 	changes := map[string]func(*Tally, *lane.ConversionSegment){
 		"count":    func(t *Tally, _ *lane.ConversionSegment) { t.Counts[OwnLane]++ },
 		"kind":     func(t *Tally, _ *lane.ConversionSegment) { t.Kinds["aerospike page record"]++ },
