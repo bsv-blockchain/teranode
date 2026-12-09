@@ -44,7 +44,9 @@ import (
 const (
 	// outputIndexStride is how many outputs one index entry covers. A lookup parses forward at
 	// most this many outputs from an entry. 64 outputs of a P2PKH fan-out are about 2.2 KB, inside
-	// the one 16 KB record a read from mainnet-aero's external store costs at least.
+	// the one 16 KB record a read from mainnet-aero's external store costs at least. Each footer
+	// records its stride and a reader refuses any other (parseOutputIndex), so a change here needs a
+	// new format version: every 2.0 file already written would otherwise fault to a whole read.
 	outputIndexStride = 64
 
 	outputIndexTrailerBytes = 8
@@ -304,9 +306,11 @@ func (ix *outputIndex) span(vout uint32) (start, end uint32, ok bool) {
 
 // parseOutputIndex parses the trailer of a payload of payloadSize bytes, then the footer it
 // points at, read through readAt. Any inconsistency is a storage error: the file is corrupt. An
-// index of more than maxCount outputs (maxExternalOutputCount, which the whole read applies too) is
-// refused: a footer longer than such an index before it is read, and a larger count after. A stride
-// other than outputIndexStride is refused once the footer is read.
+// index of more than maxCount outputs is refused: a footer longer than such an index before it is
+// read, and a larger count after. maxCount is maxExternalOutputCount, the bound the whole read of an
+// outputs file applies (outputsBlobOutputs). The whole read of a tx file (txBlobOutputs) has no such
+// bound, so a tx file of more outputs is refused here and read whole, with a warning on each lookup.
+// A stride other than outputIndexStride is refused once the footer is read.
 func parseOutputIndex(readAt func(pos int64, n int) ([]byte, error), payloadSize int64, maxCount uint64) (*outputIndex, error) {
 	if payloadSize < outputIndexFixedBytes+outputIndexTrailerBytes {
 		return nil, errors.NewStorageError("output index: payload of %d bytes is too short for an index", payloadSize)

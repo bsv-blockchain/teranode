@@ -482,7 +482,8 @@ func (o *slowOpenStore) GetIoReader(ctx context.Context, key []byte, fileType fi
 	return o.Store.GetIoReader(ctx, key, fileType, opts...)
 }
 
-// An index of more outputs than the whole read reads, or of another stride, is refused.
+// An index of more outputs than this node reads (maxExternalOutputCount), or of another stride, is
+// refused.
 func TestParseOutputIndex_RefusesMoreOutputsThanItReads(t *testing.T) {
 	body := variedParent(t, 200).ExtendedBytes()
 	index, ok := outputIndexFor(fileformat.FileTypeTx, body)
