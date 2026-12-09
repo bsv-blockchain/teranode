@@ -341,21 +341,31 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 	require.Equal(t, int64(18), tally.Faults())
 
 	// A point read that fails is counted, and the scan goes on: with a read policy that times out
-	// at once, no page is compared with its master and no sampled parent is checked.
+	// at once, given or as the client's default for a nil one, no page is compared with its master
+	// and no sampled parent is checked.
 	failing := aerospike.NewPolicy()
 	failing.TotalTimeout = time.Nanosecond
 	failing.MaxRetries = 0
 
-	unread, err := teranode_aerospike.AuditLaneCoverage(ctx, client, namespace, set,
-		audit.NewChain([]audit.Block{{ID: 11, Height: 100, MinedSet: true}}, 0),
-		teranode_aerospike.LaneAuditOptions{Partitions: partitions, Workers: 8, External: blobs, ParentSamples: 100, ReadPolicy: failing})
-	require.NoError(t, err)
+	for _, policyFrom := range []struct {
+		name          string
+		given, client *aerospike.BasePolicy
+	}{{"given", failing, client.DefaultPolicy}, {"client default", nil, failing}} {
+		saved := client.DefaultPolicy
+		client.DefaultPolicy = policyFrom.client
 
-	for count, want := range map[audit.Count]int64{
-		audit.PageMasterUnread: 4, audit.PageOwnWrong: 0, audit.PageNoMaster: 0,
-		audit.ParentsSampleUnread: 8, audit.ParentsSampleMatch: 0, audit.ParentsSampleWrong: 0, audit.ParentsSampleUnchecked: 0,
-	} {
-		require.Equal(t, want, unread.Counts[count], string(count))
+		unread, err := teranode_aerospike.AuditLaneCoverage(ctx, client, namespace, set,
+			audit.NewChain([]audit.Block{{ID: 11, Height: 100, MinedSet: true}}, 0),
+			teranode_aerospike.LaneAuditOptions{Partitions: partitions, Workers: 8, External: blobs, ParentSamples: 100, ReadPolicy: policyFrom.given})
+		client.DefaultPolicy = saved
+		require.NoError(t, err, policyFrom.name)
+
+		for count, want := range map[audit.Count]int64{
+			audit.PageMasterUnread: 4, audit.PageOwnWrong: 0, audit.PageNoMaster: 0,
+			audit.ParentsSampleUnread: 8, audit.ParentsSampleMatch: 0, audit.ParentsSampleWrong: 0, audit.ParentsSampleUnchecked: 0,
+		} {
+			require.Equal(t, want, unread.Counts[count], policyFrom.name+": "+string(count))
+		}
 	}
 
 	// An external transaction the audit cannot read stops it: with no store to read from, and with
