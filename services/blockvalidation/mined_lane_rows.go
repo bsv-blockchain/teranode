@@ -184,9 +184,7 @@ func (u *BlockValidation) rewriteSubtreeLaneBitmaps(ctx context.Context, block *
 	// From the higher of the block's height and the current one, and with the longer of the two
 	// retentions the subtree file's writers use: an older block's subtree file, validated during
 	// catch-up, is kept from the current height, and block assembly keeps its own for the global one.
-	dah := max(block.Height, u.utxoStore.GetBlockHeight()) + max(u.subtreeBlockHeightRetention, u.settings.GlobalBlockHeightRetention)
-
-	if err = u.keepLaneBitmapsWithTheirSubtree(ctx, hash, dah); err != nil {
+	if err = u.keepLaneBitmapsWithTheirSubtree(ctx, hash, u.rewrittenLaneBitmapsDAH(block)); err != nil {
 		return nil, errors.NewStorageError("[setTxMined][%s] keeping the lane bitmaps of subtree %d (%s) as long as its subtree file", block.Hash().String(), i, hash.String(), err)
 	}
 
@@ -224,6 +222,40 @@ func (u *BlockValidation) keepLaneBitmapsWithTheirSubtree(ctx context.Context, h
 
 	// Also cancels a deletion an earlier writer of this file scheduled.
 	return u.subtreeStore.SetDAH(ctx, hash[:], fileformat.FileTypeSubtreeLaneBitmaps, 0)
+}
+
+// rewrittenLaneBitmapsDAH is the deletion height a lane bitmaps file of block is lowered to under a
+// subtree file due for deletion: the higher of the block's height and the current one, plus the
+// longer of the subtree and global retentions.
+func (u *BlockValidation) rewrittenLaneBitmapsDAH(block *model.Block) uint32 {
+	return max(block.Height, u.utxoStore.GetBlockHeight()) + max(u.subtreeBlockHeightRetention, u.settings.GlobalBlockHeightRetention)
+}
+
+// reconcileLaneBitmapsAfterStop runs, for a block this process's first mined-not-set pass found,
+// keepLaneBitmapsWithTheirSubtree on each lane bitmaps file it read. A stop between a rewrite's
+// lowering and its second check, after the block persister promoted the subtree file, leaves the
+// file due under a permanent subtree file and the block without mined_set, so this run repairs it.
+// It runs once per block and process; a stop during it leaves the block for the next process.
+func (u *BlockValidation) reconcileLaneBitmapsAfterStop(ctx context.Context, block *model.Block, outcomes []int) error {
+	if _, rerun := u.minedNotSetAtStart.Load(*block.Hash()); !rerun {
+		return nil
+	}
+
+	dah := u.rewrittenLaneBitmapsDAH(block)
+
+	for i, outcome := range outcomes {
+		if outcome != bitmapsRead {
+			continue
+		}
+
+		if err := u.keepLaneBitmapsWithTheirSubtree(ctx, block.Subtrees[i], dah); err != nil {
+			return errors.NewStorageError("[setTxMined][%s] keeping the lane bitmaps of subtree %d (%s), read after a restart, as long as its subtree file", block.Hash().String(), i, block.Subtrees[i].String(), err)
+		}
+	}
+
+	u.minedNotSetAtStart.Delete(*block.Hash())
+
+	return nil
 }
 
 // keepLaneBitmapsTimeout bounds keepLaneBitmapsForGood.

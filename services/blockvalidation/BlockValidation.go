@@ -263,6 +263,13 @@ type BlockValidation struct {
 	// has written in this process, so it writes them at most once.
 	quickValidationHealed sync.Map
 
+	// minedNotSetAtStart holds the blocks this process's first mined-not-set pass found without
+	// mined_set: a stop may have cut an earlier run of their mined step part way, so the step
+	// brings their lane bitmaps files into line with their subtree files once (see
+	// reconcileLaneBitmapsAfterStop). minedNotSetAtStartRecorded is set by that first pass.
+	minedNotSetAtStart         sync.Map
+	minedNotSetAtStartRecorded atomic.Bool
+
 	// settings contains operational parameters and feature flags
 	settings *settings.Settings
 
@@ -1251,6 +1258,12 @@ func (u *BlockValidation) processBlockMinedNotSet(ctx context.Context) {
 		u.logger.Errorf("[BlockValidation:start] failed to get blocks mined not set: %s", err)
 
 		return
+	}
+
+	if u.minedNotSetAtStartRecorded.CompareAndSwap(false, true) {
+		for _, block := range blocksMinedNotSet {
+			u.minedNotSetAtStart.Store(*block.Hash(), struct{}{})
+		}
 	}
 
 	if len(blocksMinedNotSet) == 0 {

@@ -1400,7 +1400,12 @@ type bitmapsDAHStore struct {
 	blob.Store
 	writtenDAH, dah uint32
 	onLower         func()
+	// stopAfterLower panics with errStopped once the file is lowered, as a process stop there would.
+	stopAfterLower bool
 }
+
+// errStopped is what bitmapsDAHStore panics with to stop the process at a kill point.
+var errStopped = errors.NewProcessingError("stopped at a kill point")
 
 func (s *bitmapsDAHStore) Set(ctx context.Context, key []byte, fileType fileformat.FileType, value []byte, opts ...options.FileOption) error {
 	if fileType == fileformat.FileTypeSubtreeLaneBitmaps {
@@ -1422,7 +1427,12 @@ func (s *bitmapsDAHStore) SetDAH(ctx context.Context, key []byte, fileType filef
 		s.dah = dah
 	}
 
-	return s.Store.SetDAH(ctx, key, fileType, dah, opts...)
+	err := s.Store.SetDAH(ctx, key, fileType, dah, opts...)
+	if fileType == fileformat.FileTypeSubtreeLaneBitmaps && dah > 0 && s.stopAfterLower {
+		panic(errStopped)
+	}
+
+	return err
 }
 
 // chainDeletionScheduler schedules and cancels blob deletions in the test's blockchain store, as the
@@ -1470,6 +1480,21 @@ func fileSubtreeStoreFrom(t *testing.T, from blob.Store, subtrees []*chainhash.H
 	return store
 }
 
+// runUntilStop runs run, reporting whether it stopped at a kill point (see bitmapsDAHStore).
+func runUntilStop(run func() error) (stopped bool, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			if r != errStopped {
+				panic(r)
+			}
+
+			stopped = true
+		}
+	}()
+
+	return false, run()
+}
+
 // extendFailsChain answers ExtendBlobDeletion with an error from its failFrom'th call on, counting
 // from 1, and passes the calls before it through.
 type extendFailsChain struct {
@@ -1505,6 +1530,8 @@ func TestRewrittenLaneBitmapsFileLivesAsLongAsItsSubtreeFile(t *testing.T) {
 		earlierDAH uint32
 		// fileStore runs on the file store and the SQL deletion scheduler, with earlierDAH's row in it.
 		fileStore bool
+		// stopAfterLower stops the process once the file is lowered, then restarts it.
+		stopAfterLower bool
 		// permanent: the file ends with no deletion height; otherwise it ends at the tip plus retention.
 		permanent bool
 	}{
@@ -1516,6 +1543,7 @@ func TestRewrittenLaneBitmapsFileLivesAsLongAsItsSubtreeFile(t *testing.T) {
 		{name: "the check fails, with an earlier writer's deletion, on the file store", checkFailsFrom: 1, earlierDAH: 7, fileStore: true, permanent: true},
 		{name: "the check after the lowering fails", scheduled: true, checkFailsFrom: 2, permanent: true},
 		{name: "the subtree file is promoted alongside", scheduled: true, promoted: true, permanent: true},
+		{name: "a stop after the lowering, the subtree file promoted before it", scheduled: true, promoted: true, stopAfterLower: true, permanent: true},
 	}
 
 	for _, tc := range cases {
@@ -1567,10 +1595,29 @@ func TestRewrittenLaneBitmapsFileLivesAsLongAsItsSubtreeFile(t *testing.T) {
 				}
 			}
 
-			_, _, err := f.bv.subtreeLaneBitmaps(ctx, f.block, false)
+			store.stopAfterLower = tc.stopAfterLower
+			stopped, err := runUntilStop(func() error {
+				_, _, runErr := f.bv.subtreeLaneBitmaps(ctx, f.block, false)
+				return runErr
+			})
+			require.Equal(t, tc.stopAfterLower, stopped)
 
 			// Written permanent, so a stop between the write and the check keeps the file for good.
 			require.Zero(t, store.writtenDAH)
+
+			if tc.stopAfterLower {
+				// Lowered under a subtree file promoted just before: the block persister will not
+				// promote it again, and the block has no mined_set.
+				require.Equal(t, tip+f.bv.settings.GlobalBlockHeightRetention, store.dah)
+
+				// The restart's first mined-not-set pass finds the block, and its mined step reads
+				// the file and gives it its subtree file's deletion state.
+				store.onLower, store.stopAfterLower = nil, false
+				restarted, stopRestarted := context.WithCancel(ctx)
+				f.bv.processBlockMinedNotSet(restarted)
+				_, _, err = f.bv.subtreeLaneBitmaps(ctx, f.block, false)
+				stopRestarted()
+			}
 
 			if tc.checkFailsFrom > 0 {
 				// Kept for good: the next attempt reads the file and checks nothing.
