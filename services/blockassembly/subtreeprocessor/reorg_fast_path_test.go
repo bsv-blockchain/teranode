@@ -1165,9 +1165,10 @@ func TestReorgDifferential_FastPathDeclineKeepsPerBlockSets(t *testing.T) {
 	cfg.emptyForwardLast = true
 
 	keptBlocks := func(sc *reorgScenario) []chainhash.Hash {
-		var hashes []chainhash.Hash
+		sets := sc.stp.recentMined.load()
+		hashes := make([]chainhash.Hash, 0, len(sets))
 
-		for _, set := range sc.stp.recentMined.load() {
+		for _, set := range sets {
 			hashes = append(hashes, set.blockHash)
 		}
 
