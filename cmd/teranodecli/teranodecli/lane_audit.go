@@ -95,8 +95,9 @@ and spend_journal ones probe every height partition of their table. A run limite
 --tables counts only what it read; the report prints its scope.
 
 The positions queued for the rows check stay in memory until it runs. Measured on synthetic
-positions, that is about 470 bytes for each block and lane plus 3 to 14 bytes a position: from about
-3.4 GiB to about 12 GiB for 900 million positions over 900,000 blocks, by how densely they pack. --from-height bounds it, since nothing
+positions, that is about 470 bytes for each block and lane plus 3 to 14 bytes a position, by how
+densely they pack: 900 million synthetic positions over 900,000 blocks took 2.7 to 3.4 GiB, and at
+14 bytes a position they would take about 12 GiB. --from-height bounds it, since nothing
 mined only below it is queued.`
 
 type laneAuditFlags struct {
