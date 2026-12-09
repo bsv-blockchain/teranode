@@ -51,11 +51,17 @@ func OpenLaneAuditPool(ctx context.Context, storeURL *url.URL) (*pgxpool.Pool, e
 func AuditLaneCoverage(ctx context.Context, pool *pgxpool.Pool, chain *audit.Chain, tables []string, progress func(table string, rows int64)) (*audit.Tally, error) {
 	tally := audit.NewTally(chain)
 
-	for _, table := range tables {
+	for i, table := range tables {
 		if !slices.Contains(LaneAuditTables, table) {
 			return tally, errors.NewInvalidArgumentError("[utxoset] %q is not one of %s", table, strings.Join(LaneAuditTables, ", "))
 		}
 
+		if slices.Contains(tables[:i], table) {
+			return tally, errors.NewInvalidArgumentError("[utxoset] %s is listed twice, which would count it twice", table)
+		}
+	}
+
+	for _, table := range tables {
 		hasLane, err := schemaHas(ctx, pool, table, "lane_position")
 		if err != nil {
 			return tally, err

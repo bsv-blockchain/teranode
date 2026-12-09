@@ -147,6 +147,9 @@ func TestAuditLaneCoverageRefusesUtxoset(t *testing.T) {
 
 	_, err = AuditLaneCoverage(ctx, s.pool, chain, []string{"tx_body"}, nil)
 	require.ErrorContains(t, err, "is not one of")
+
+	_, err = AuditLaneCoverage(ctx, s.pool, chain, []string{"utxo", "utxo"}, nil)
+	require.ErrorContains(t, err, "listed twice")
 }
 
 // laneAuditRows lists, per block ID, the positions in each lane that the block's map rows hold.
