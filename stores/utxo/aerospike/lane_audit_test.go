@@ -172,7 +172,8 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 	// A scan that fails in a worker fails the audit.
 	_, err = teranode_aerospike.AuditLaneCoverage(ctx, client, "no-such-namespace", set, audit.NewChain(nil, 0),
 		teranode_aerospike.LaneAuditOptions{Partitions: partitions[:8], Workers: 2})
-	require.Error(t, err)
+	require.ErrorContains(t, err, "partition")
+	require.NotErrorIs(t, err, context.Canceled, "the worker's own error, not the cancel it caused")
 }
 
 func TestLaneAuditTargetDefaultsTheSet(t *testing.T) {
