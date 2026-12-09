@@ -201,3 +201,33 @@ func TestLaneAuditStoreURLBoundsLockWaits(t *testing.T) {
 	require.Error(t, err)
 	require.Equal(t, laneAuditLockTimeout, opened.Query().Get("lock_timeout"))
 }
+
+// A progress line never waits for the reader of the output: with the writer stalled, say returns
+// at once and drops what does not fit; once the writer moves, stop delivers the queued lines.
+func TestLaneAuditProgressNeverBlocksTheScan(t *testing.T) {
+	out := &stalledWriter{release: make(chan struct{})}
+	say, stop := laneAuditProgress(out)
+
+	for range laneAuditProgressQueue * 4 {
+		say("line\n")
+	}
+
+	close(out.release)
+	stop()
+	stop()
+
+	require.LessOrEqual(t, out.lines, laneAuditProgressQueue+1)
+	require.Positive(t, out.lines)
+}
+
+type stalledWriter struct {
+	release chan struct{}
+	lines   int
+}
+
+func (w *stalledWriter) Write(p []byte) (int, error) {
+	<-w.release
+	w.lines++
+
+	return len(p), nil
+}

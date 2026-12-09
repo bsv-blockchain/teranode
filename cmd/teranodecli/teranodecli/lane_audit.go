@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/signal"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -175,13 +176,16 @@ func laneAuditScanFor(logger ulogger.Logger, tSettings *settings.Settings, f *la
 
 			started := time.Now()
 
+			say, stop := laneAuditProgress(out)
+			defer stop()
+
 			tally, err := aerospike.AuditLaneCoverage(ctx, client, namespace, set, chain, aerospike.LaneAuditOptions{
 				Partitions: partitions,
 				Workers:    *f.workers,
 				Progress: func(_ int, scanned int64) {
 					if n := done.Add(1); n%256 == 0 || int(n) == len(partitions) {
-						_, _ = fmt.Fprintf(out, "scanned %d of %d partitions, %d records, %.0f records a second\n",
-							n, len(partitions), scanned, float64(scanned)/time.Since(started).Seconds())
+						say(fmt.Sprintf("scanned %d of %d partitions, %d records, %.0f records a second\n",
+							n, len(partitions), scanned, float64(scanned)/time.Since(started).Seconds()))
 					}
 				},
 			})
@@ -205,8 +209,11 @@ func laneAuditScanFor(logger ulogger.Logger, tSettings *settings.Settings, f *la
 
 			started := time.Now()
 
+			say, stop := laneAuditProgress(out)
+			defer stop()
+
 			tally, err := utxoset.AuditLaneCoverage(ctx, pool, chain, tables, func(table string, rows int64) {
-				_, _ = fmt.Fprintf(out, "read %d rows of %s, %.0f rows a second\n", rows, table, float64(rows)/time.Since(started).Seconds())
+				say(fmt.Sprintf("read %d rows of %s, %.0f rows a second\n", rows, table, float64(rows)/time.Since(started).Seconds()))
 			})
 			if tally != nil {
 				tally.Scope = append(tally.Scope, "utxoset tables "+strings.Join(tables, ", "))
@@ -218,6 +225,37 @@ func laneAuditScanFor(logger ulogger.Logger, tSettings *settings.Settings, f *la
 	default:
 		return nil, errors.NewConfigurationError("%s reads an aerospike or utxoset utxostore, not %s", laneAuditCommand, storeURL.Scheme)
 	}
+}
+
+// laneAuditProgressQueue is how many progress lines wait for a slow reader before more are dropped.
+const laneAuditProgressQueue = 16
+
+// laneAuditProgress returns say, which hands a progress line to a goroutine writing to out and
+// never waits for it, and stop, which waits for the queued lines. A line that finds the queue full
+// is dropped, so a stalled reader of out cannot hold up a scan that has a table or partition open.
+func laneAuditProgress(out io.Writer) (say func(string), stop func()) {
+	lines := make(chan string, laneAuditProgressQueue)
+	written := make(chan struct{})
+
+	go func() {
+		defer close(written)
+
+		for line := range lines {
+			_, _ = io.WriteString(out, line)
+		}
+	}()
+
+	var once sync.Once
+
+	return func(line string) {
+			select {
+			case lines <- line:
+			default:
+			}
+		}, func() {
+			once.Do(func() { close(lines) })
+			<-written
+		}
 }
 
 // runLaneAudit walks the main chain, scans the store, checks the queued positions against the map

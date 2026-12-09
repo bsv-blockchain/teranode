@@ -50,11 +50,24 @@ func LaneAuditTarget(storeURL *url.URL) (namespace, set string) {
 	return storeURL.Path[1:], set
 }
 
+// laneAuditPartitionCount is the number of partitions an Aerospike namespace has.
+const laneAuditPartitionCount = 4096
+
 // AuditLaneCoverage reads every record in opts.Partitions and tallies its lane positions against
 // chain: each master record's own position, parent copy and owed slot moves, each page record's
 // position, and the slot of every spent output. It writes nothing. Stop teranode first, so the
 // counts are of one state.
 func AuditLaneCoverage(ctx context.Context, client *uaerospike.Client, namespace, set string, chain *audit.Chain, opts LaneAuditOptions) (*audit.Tally, error) {
+	seen := make(map[int]bool, len(opts.Partitions))
+
+	for _, partition := range opts.Partitions {
+		if partition < 0 || partition >= laneAuditPartitionCount || seen[partition] {
+			return nil, errors.NewInvalidArgumentError("[lane audit] partition %d is out of range or listed twice", partition)
+		}
+
+		seen[partition] = true
+	}
+
 	total := audit.NewTally(chain)
 
 	var (

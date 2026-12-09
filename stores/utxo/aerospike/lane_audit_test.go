@@ -2,6 +2,7 @@ package aerospike_test
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"net/url"
 	"testing"
@@ -160,4 +161,13 @@ func TestLaneAuditTargetDefaultsTheSet(t *testing.T) {
 	namespace, set := teranode_aerospike.LaneAuditTarget(u)
 	require.Equal(t, "utxo-store", namespace)
 	require.Equal(t, "txmeta", set)
+}
+
+func TestAuditLaneCoverageRefusesBadPartitions(t *testing.T) {
+	chain := audit.NewChain(nil, 0)
+
+	for _, partitions := range [][]int{{-1}, {4096}, {4, 4}} {
+		_, err := teranode_aerospike.AuditLaneCoverage(context.Background(), nil, "test", "txmeta", chain, teranode_aerospike.LaneAuditOptions{Partitions: partitions})
+		require.ErrorContains(t, err, "out of range or listed twice", "partitions %v", partitions)
+	}
 }
