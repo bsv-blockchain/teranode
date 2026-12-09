@@ -404,6 +404,15 @@ func (u *Server) catchupGetBlockHeaders(ctx context.Context, blockUpTo *model.Bl
 
 		u.logger.Infof("[catchup][%s] iteration %d: received %d headers from peer", chainTipHash.String(), iteration, len(blockHeaders))
 
+		// A window that ends at a checkpoint is counted from our locator height. A peer that starts
+		// its headers at a block we hold below that height, as on a fork, would leave the window
+		// short of the checkpoint on every retry, so the window falls back to the setting.
+		if iteration == 1 && windowEndsAtCheckpoint && u.servedBelowLocator(ctx, blockHeaders[0], locatorHeight) {
+			if setting := u.settings.BlockValidation.CatchupMaxAccumulatedHeaders; setting > maxAccumulatedHeaders {
+				maxAccumulatedHeaders, windowEndsAtCheckpoint = setting, false
+			}
+		}
+
 		// Validate headers batch (checkpoint validation) and proof of work
 		if err = u.validateBatchHeaders(ctx, blockHeaders); err != nil {
 			if errors.IsMaliciousResponseError(err) {
@@ -646,4 +655,16 @@ func (u *Server) catchupTargetHash(ctx context.Context, blockUpTo *model.Block, 
 		u.logger.Infof("[catchup][%s] Using peer %s's actual chain tip %s instead of announced block %s", announced.String(), peerID, peerChainTip.String(), announced.String())
 		return peerChainTip
 	}
+}
+
+// servedBelowLocator reports whether first, the first header the peer served, is a block we hold
+// below locatorHeight. It is false on the netted route, which refuses a fork below the checkpoint.
+func (u *Server) servedBelowLocator(ctx context.Context, first *model.BlockHeader, locatorHeight uint32) bool {
+	if model.NettedRouteAt(u.settings, u.utxoStore, locatorHeight+1) {
+		return false
+	}
+
+	_, meta, err := u.blockchainClient.GetBlockHeader(ctx, first.Hash())
+
+	return err == nil && meta != nil && meta.Height < locatorHeight
 }

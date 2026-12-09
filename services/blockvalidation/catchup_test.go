@@ -3592,9 +3592,10 @@ func AssertCircuitBreakerState(t *testing.T, server *Server, peerID string, expe
 // Checkpoint Validation and Common Ancestor Tests
 // ============================================================================
 
-// TestCheckpointValidation_WindowFromTheTipEndsAtTheNextCheckpoint checks that a header window from
-// the tip at 12 ends on checkpoint 15 and that checkpoint verification over it covers block 15.
-func TestCheckpointValidation_WindowFromTheTipEndsAtTheNextCheckpoint(t *testing.T) {
+// A header window from the tip at 12 ends on checkpoint 15, which catch-up then verifies. A peer that
+// starts at block 10, below our locator as on a fork, gets the setting's window, so it is not cut
+// short of the checkpoint on every retry.
+func TestCheckpointValidationWithSuboptimalAncestor(t *testing.T) {
 	// Create test suite with checkpoints configured
 	config := &testhelpers.CatchupServerConfig{
 		SecretMiningThreshold:   100,
@@ -3682,30 +3683,25 @@ func TestCheckpointValidation_WindowFromTheTipEndsAtTheNextCheckpoint(t *testing
 	// Mock UTXO store current height
 	suite.MockUTXOStore.On("GetBlockHeight").Return(uint32(12)).Maybe()
 
-	// The peer serves its chain from the first locator hash it holds, our tip at 12, as a peer does.
-	var headerBytes []byte
-	for i := 12; i < 20; i++ {
-		headerBytes = append(headerBytes, blocks[i].Header.Bytes()...)
-	}
-
-	// Set up HTTP mock to return these headers
 	httpmock.ActivateNonDefault(util.HTTPClient())
 	defer httpmock.DeactivateAndReset()
 
-	httpmock.RegisterResponder(
-		"GET",
-		`=~^http://test-peer/headers_from_common_ancestor/.*`,
-		httpmock.NewBytesResponder(200, headerBytes),
-	)
+	// serveFrom registers a peer that serves its chain from block start to block 19.
+	serveFrom := func(start int) {
+		var headerBytes []byte
+		for i := start; i < 20; i++ {
+			headerBytes = append(headerBytes, blocks[i].Header.Bytes()...)
+		}
 
-	// Test the issue: Run catchup and see if checkpoint validation works correctly
+		httpmock.Reset()
+		httpmock.RegisterResponder("GET", `=~^http://test-peer/headers_from_common_ancestor/.*`, httpmock.NewBytesResponder(200, headerBytes))
+	}
+
+	// From the first locator hash, our tip at 12: the window ends at checkpoint 15, short of the target.
+	serveFrom(12)
+
 	result, _, err := suite.Server.catchupGetBlockHeaders(suite.Ctx, targetBlock, "test-peer-id", "http://test-peer")
-
-	// The test should succeed if common ancestor finding and checkpoint validation work correctly
-	require.NoError(t, err, "Catchup should succeed with proper checkpoint validation")
-	assert.NotNil(t, result)
-	// The tip at 12 is below checkpoint 15, so the window ends at that checkpoint, short of the target,
-	// and catch-up quick validates every new block in it.
+	require.NoError(t, err)
 	require.True(t, result.PartialSuccess, "Should be partially successful")
 	require.Equal(t, checkpoint15Hash, result.Headers[len(result.Headers)-1].Hash(), "the window ends at checkpoint 15")
 
@@ -3718,8 +3714,13 @@ func TestCheckpointValidation_WindowFromTheTipEndsAtTheNextCheckpoint(t *testing
 	require.NoError(t, suite.Server.verifyCheckpointsInHeaderChain(catchupCtx))
 	require.True(t, catchupCtx.quickValidates(15), "checkpoint 15 is verified in the window")
 
-	t.Logf("Catchup result: Success=%v, ReachedTarget=%v, HeadersRetrieved=%d",
-		result.Success, result.ReachedTarget, result.HeadersRetrieved)
+	// From block 10, below our locator: the window is the setting, so it passes checkpoint 15.
+	serveFrom(10)
+
+	result, _, err = suite.Server.catchupGetBlockHeaders(suite.Ctx, targetBlock, "test-peer-id", "http://test-peer")
+	require.NoError(t, err)
+	require.True(t, result.ReachedTarget, "the window reaches the target past checkpoint 15")
+	require.Len(t, result.Headers, 10)
 }
 
 // TestCheckpointValidationHeightCalculation tests that checkpoint validation
