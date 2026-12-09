@@ -51,6 +51,22 @@ func waitIdle(t *testing.T, o *Overflow) {
 	for start := time.Now(); ; time.Sleep(time.Millisecond) {
 		o.mu.Lock()
 		idle := o.reading == nil && len(o.queue) == 0
+
+		if idle {
+			// The cache's map, list and byte count agree: one entry per row.
+			var bytes uint64
+
+			for el := o.lru.Front(); el != nil; el = el.Next() {
+				c := el.Value.(*cachedRow)
+				require.Same(t, el, o.cached[c.key], "a cached row has one entry")
+
+				bytes += c.bytes
+			}
+
+			require.Len(t, o.cached, o.lru.Len())
+			require.Equal(t, o.bytes, bytes)
+		}
+
 		o.mu.Unlock()
 
 		if idle {
@@ -202,6 +218,23 @@ func TestOverflowReadsARowOncePerRow(t *testing.T) {
 	require.True(t, settled(t, c.over, c.main(), Pack(5, 20)).Mined)
 	require.True(t, c.main().Lookup(Pack(5, 22)).Mined)
 	require.Equal(t, 1, c.store.readsOf(3))
+
+	// A row asked for while its block is being read is the one that stays.
+	c.add(4, 3, 4, holed(t, 7, 1, 1_000), holed(t, 8, 1, 1_000))
+	c.tip(4)
+	c.store.delay.Store(int64(300 * time.Millisecond))
+	require.Equal(t, ViaUnread, c.main().Lookup(Pack(7, 20)).Via)
+	require.Eventually(t, func() bool {
+		c.over.mu.Lock()
+		defer c.over.mu.Unlock()
+
+		return c.over.reading != nil
+	}, 5*time.Second, time.Millisecond)
+	require.Equal(t, ViaUnread, c.main().Lookup(Pack(8, 20)).Via)
+	waitIdle(t, c.over)
+	c.store.delay.Store(0)
+	require.True(t, c.main().Lookup(Pack(8, 20)).Mined)
+	require.Equal(t, 1, c.store.readsOf(4))
 }
 
 // TestOverflowLookupNeverWaits checks that a lookup answers at once while its block's read hangs, that
@@ -261,6 +294,14 @@ func TestOverflowLookupNeverWaits(t *testing.T) {
 	require.NoError(t, err, "lane 4's row came with lane 3's read")
 	require.Equal(t, r4.last, row.last)
 	require.Equal(t, int32(1+overflowQueueLen), reads.Load())
+
+	// Block 1 read again while both its rows are cached: each replaces its cached copy.
+	o.mu.Lock()
+	cachedRows := o.lru.Len()
+	o.request(keyOf(r3), r3, both)
+	o.mu.Unlock()
+	waitIdle(t, o)
+	require.Equal(t, cachedRows, o.lru.Len())
 }
 
 // TestOverflowFailedReadMarksTheRow checks that a store that refuses, or does not answer within the
@@ -424,7 +465,11 @@ func TestOverflowRowReadBackDifferent(t *testing.T) {
 	c.store.rows[1] = c.store.rows[1][:1]
 	c.store.mu.Unlock()
 
+	var mismatched []error
+
+	c.over.OnMismatch(func(err error) { mismatched = append(mismatched, err) })
 	require.Equal(t, Answer{Via: ViaUnread}, settled(t, c.over, c.main(), Pack(3, 30)), "lane 3's row reads back 1 to 90")
+	require.Len(t, mismatched, 2, "both rows are told of")
 	require.Equal(t, uint64(2), c.over.Stats().Failures, "one read for both rows: lane 4's row is missing")
 	require.Equal(t, Answer{Via: ViaUnread}, c.main().Lookup(Pack(4, 30)))
 	require.Equal(t, 1, c.store.readsOf(1))

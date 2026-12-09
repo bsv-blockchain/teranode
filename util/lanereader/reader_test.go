@@ -2172,8 +2172,9 @@ func TestPrepareUpdatesTheSizeGauges(t *testing.T) {
 
 	b1 := c.add(nil)
 
-	r := newReader(ulogger.TestLogger{}, store, 100)
-	r.over = lane.NewOverflow(0, r.readSpilled, time.Second)
+	src := &emptiedRows{Source: store}
+	r := newReader(ulogger.TestLogger{}, src, 100)
+	r.over = r.newOverflow(0, time.Second)
 	follow(t, r)
 
 	c.add(b1)
@@ -2197,6 +2198,31 @@ func TestPrepareUpdatesTheSizeGauges(t *testing.T) {
 	require.Eventually(t, func() bool { return v.Lookup(lane.Pack(3, 9)).Mined }, 5*time.Second, time.Millisecond)
 	require.False(t, v.Lookup(lane.Pack(3, 7)).Mined)
 	require.Equal(t, readsOK+1, testutil.ToFloat64(prometheusLaneReaderOverflowReads.WithLabelValues("ok")))
+
+	// A second side block's row reads back missing: it cannot be judged, and it is counted.
+	fork2 := c.add(b1, takes(t, 4, 4, 9))
+	v2, ok := prepareView(r, context.Background(), fork2.hash)
+	require.True(t, ok)
+
+	mismatches := testutil.ToFloat64(prometheusLaneReaderMismatches)
+	src.emptied.Store(true)
+	require.Equal(t, lane.ViaUnread, v2.Lookup(lane.Pack(4, 9)).Via)
+	require.Eventually(t, func() bool { return testutil.ToFloat64(prometheusLaneReaderMismatches) == mismatches+1 }, 5*time.Second, time.Millisecond)
+	require.Equal(t, lane.ViaUnread, v2.Lookup(lane.Pack(4, 9)).Via)
+}
+
+// emptiedRows is a source whose LaneMapRows returns no rows once emptied is set.
+type emptiedRows struct {
+	Source
+	emptied atomic.Bool
+}
+
+func (s *emptiedRows) LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, error) {
+	if s.emptied.Load() {
+		return nil, nil
+	}
+
+	return s.Source.LaneMapRows(ctx, blockID)
 }
 
 // The parent check's shadow gives up on its own deadline while another load holds the token, and

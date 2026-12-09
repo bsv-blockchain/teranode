@@ -188,7 +188,7 @@ func StartConnecting(ctx context.Context, logger ulogger.Logger, tSettings *sett
 	}
 
 	r := newReader(logger, nil, settleDepth)
-	r.over = lane.NewOverflow(tSettings.UtxoStore.LaneReaderHoleBudget, r.readSpilled, readTimeout)
+	r.over = r.newOverflow(tSettings.UtxoStore.LaneReaderHoleBudget, readTimeout)
 	current.Store(r)
 
 	go func() {
@@ -1407,6 +1407,18 @@ func (r *Reader) newIndex() *lane.Index {
 	}
 
 	return lane.NewIndexWithOverflow(r.settleDepth, r.over)
+}
+
+// newOverflow is the Reader's overflow under budget: it reads spilled rows with readSpilled, and logs
+// and counts each row read back different from its entry (overflow_mismatched_rows_total).
+func (r *Reader) newOverflow(budget uint64, timeout time.Duration) *lane.Overflow {
+	over := lane.NewOverflow(budget, r.readSpilled, timeout)
+	over.OnMismatch(func(err error) {
+		prometheusLaneReaderMismatches.Inc()
+		r.logger.Errorf("[lanereader] a spilled row read back different from its entry, so it cannot be judged: %v", err)
+	})
+
+	return over
 }
 
 // readSpilled reads a block's rows for the hole data of a row its index spilled. The source is set

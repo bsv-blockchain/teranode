@@ -1,8 +1,10 @@
 package lane
 
 import (
+	"cmp"
 	"container/list"
 	"context"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -65,6 +67,10 @@ type Overflow struct {
 	reading *overflowRequest
 	// idle closes when the background reader ends with nothing queued; nil while no reader runs.
 	idle chan struct{}
+	// asks numbers the asks of queued and read rows, so the row asked for last is admitted last.
+	asks uint64
+	// mismatch, when set, is told of each row a read returned that does not match its entry.
+	mismatch func(error)
 
 	hits, loads, failures, skips, dropped atomic.Uint64
 }
@@ -90,7 +96,8 @@ type cachedRow struct {
 type overflowRequest struct {
 	blockID uint32
 	rows    map[rowKey]*indexRow
-	asked   map[rowKey]struct{}
+	// asked are the rows lookups asked for, each with the order of its latest ask (Overflow.asks).
+	asked map[rowKey]uint64
 }
 
 // OverflowStats is what the overflow has done since it was made: Hits are lookups the cache served,
@@ -167,15 +174,19 @@ func (o *Overflow) row(r *indexRow, spilledOf func(blockID uint32) []*indexRow) 
 
 // request queues r's block for a read. The caller holds the mutex.
 func (o *Overflow) request(key rowKey, r *indexRow, spilledOf func(blockID uint32) []*indexRow) {
+	o.asks++
+
 	if o.reading != nil && o.reading.blockID == r.blockID {
 		if _, ok := o.reading.rows[key]; ok {
+			o.reading.asked[key] = o.asks
+
 			return
 		}
 	}
 
 	if req, ok := o.queued[r.blockID]; ok {
 		req.rows[key] = r
-		req.asked[key] = struct{}{}
+		req.asked[key] = o.asks
 
 		return
 	}
@@ -186,7 +197,7 @@ func (o *Overflow) request(key rowKey, r *indexRow, spilledOf func(blockID uint3
 		return
 	}
 
-	req := &overflowRequest{blockID: r.blockID, rows: map[rowKey]*indexRow{key: r}, asked: map[rowKey]struct{}{key: {}}}
+	req := &overflowRequest{blockID: r.blockID, rows: map[rowKey]*indexRow{key: r}, asked: map[rowKey]uint64{key: o.asks}}
 
 	for _, s := range spilledOf(r.blockID) {
 		req.rows[keyOf(s)] = s
@@ -261,18 +272,22 @@ func (o *Overflow) readBlock(blockID uint32) ([]MapRow, error) {
 	return rows, nil
 }
 
-// settle parses req's rows from the block's rows, outside the mutex, and caches them, the rows a
-// lookup asked for last. A failed read, or a row that does not match its entry, marks the row failed.
+// settle parses req's rows from the block's rows, outside the mutex, and caches them: rows no lookup
+// asked for first, then the asked ones in the order of their latest ask, so the row asked for last
+// stays. A failed read, or a row that does not match its entry, marks the row failed.
 func (o *Overflow) settle(req *overflowRequest, rows []MapRow, err error) {
 	type parsed struct {
 		key rowKey
 		row *indexRow
 	}
 
-	var ok, asked []parsed
+	var (
+		ok         []parsed
+		bad        []rowKey
+		mismatches []error
+	)
 
-	var bad []rowKey
-
+	// The read is the only writer of req.rows by now; lookups still add to req.asked, under the mutex.
 	for key, r := range req.rows {
 		if err != nil {
 			bad = append(bad, key)
@@ -283,21 +298,20 @@ func (o *Overflow) settle(req *overflowRequest, rows []MapRow, err error) {
 		row, perr := pick(r, rows)
 		if perr != nil {
 			bad = append(bad, key)
+			mismatches = append(mismatches, perr)
 
 			continue
 		}
 
-		if _, a := req.asked[key]; a {
-			asked = append(asked, parsed{key, row})
-		} else {
-			ok = append(ok, parsed{key, row})
-		}
+		ok = append(ok, parsed{key, row})
 	}
 
 	o.mu.Lock()
-	defer o.mu.Unlock()
 
-	for _, p := range append(ok, asked...) {
+	// Rows no lookup asked for first, then the asked ones in the order of their latest ask.
+	slices.SortFunc(ok, func(a, b parsed) int { return cmp.Compare(req.asked[a.key], req.asked[b.key]) })
+
+	for _, p := range ok {
 		o.loads.Add(1)
 		delete(o.failed, p.key)
 		o.admit(p.key, p.row)
@@ -307,6 +321,23 @@ func (o *Overflow) settle(req *overflowRequest, rows []MapRow, err error) {
 		o.failures.Add(1)
 		o.rememberFailed(key)
 	}
+
+	mismatch := o.mismatch
+	o.mu.Unlock()
+
+	if mismatch != nil {
+		for _, e := range mismatches {
+			mismatch(e)
+		}
+	}
+}
+
+// OnMismatch makes f told of each row a read returned that does not match the index's entry for it:
+// a different range, first hole or tag, or no row at all. Such a row cannot be judged.
+func (o *Overflow) OnMismatch(f func(error)) {
+	o.mu.Lock()
+	o.mismatch = f
+	o.mu.Unlock()
 }
 
 // foldRows reads every row of block blockID for a fold, under the folds' own read permit, so a fold
@@ -350,9 +381,15 @@ func pick(r *indexRow, rows []MapRow) (*indexRow, error) {
 	return nil, errors.NewProcessingError("lane index: block %d has no lane %d row at %d", r.blockID, r.lane, r.first)
 }
 
-// admit caches row, dropping the least recently used rows until it fits; the row admitted last
-// always stays. The caller holds the mutex.
+// admit caches row in place of any cached copy, dropping the least recently used rows until it fits;
+// the row admitted last always stays. The caller holds the mutex.
 func (o *Overflow) admit(key rowKey, row *indexRow) {
+	if el, ok := o.cached[key]; ok {
+		old := o.lru.Remove(el).(*cachedRow)
+		delete(o.cached, key)
+		o.bytes -= old.bytes
+	}
+
 	n := row.holeBytes()
 
 	for o.lru.Len() > 0 && o.bytes+n > o.cacheBytes {
