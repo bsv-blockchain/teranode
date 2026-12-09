@@ -700,9 +700,8 @@ func requireLaneLeaseRoundTrip(t *testing.T, src lane.LeaseSource, store blockch
 type oldBuildAPI struct {
 	blockchain_api.BlockchainAPIClient
 	dropStop, dropClose bool
-	// cancelAfterOpen and cancel end the open's context once its reply is in.
-	cancelAfterOpen bool
-	cancel          context.CancelFunc
+	// cancel, when set, ends the open's context once its reply is in.
+	cancel context.CancelFunc
 }
 
 func (o *oldBuildAPI) OpenLaneLease(ctx context.Context, in *blockchain_api.OpenLaneLeaseRequest, opts ...grpc.CallOption) (*blockchain_api.LaneLeaseGrant, error) {
@@ -795,7 +794,7 @@ func TestLaneLeaseOpenChecksTheHolderStopAgainstTheServiceClose(t *testing.T) {
 			// reads the field the wrapper would replace.
 			dialled := client.(*Client)
 			c := &Client{
-				client:   &oldBuildAPI{BlockchainAPIClient: dialled.client, dropStop: tt.dropStop, dropClose: tt.dropClose, cancelAfterOpen: tt.cancelAfterOpen},
+				client:   &oldBuildAPI{BlockchainAPIClient: dialled.client, dropStop: tt.dropStop, dropClose: tt.dropClose},
 				logger:   dialled.logger,
 				settings: &holderSettings,
 			}

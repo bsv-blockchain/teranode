@@ -571,7 +571,7 @@ func _initPrometheusMetrics() {
 			Namespace: "teranode",
 			Subsystem: "blockchain",
 			Name:      "lane_lease_timing_mismatches_total",
-			Help:      "Number of lane lease opens whose holder stop and service close failed the check, by side (service or holder, the process that found it) and reason (missing from an older build, or stop_not_below_close). Refused at rows and lanes, only counted at off and shadow.",
+			Help:      "Number of lane lease opens whose holder stop and service close failed the check, by side (service or holder, the process that found it) and reason (missing: zero, as an older build sends, or below zero; or stop_not_below_close). Refused at rows and lanes, only counted at off and shadow.",
 		},
 		[]string{"side", "reason"},
 	)

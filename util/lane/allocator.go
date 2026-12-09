@@ -57,8 +57,7 @@ type Timings struct {
 	// creates up to Renew sooner than Stop. Positions can run out sooner still: the spare is asked
 	// for only at half of a grant, so at a steady rate a holder can use up its grant about half of
 	// blockchain_laneGrantDuration into an outage. Set it shorter than the service's close time, on
-	// every process. The blockchain client, not the allocator, sends it with each lease open and
-	// compares it with the close time the service sends back.
+	// every process.
 	Stop time.Duration
 }
 

@@ -90,8 +90,9 @@ func CheckLaneMigration(m LaneMigration) error {
 // holder's stop to the service and the service's close back, and at rows and lanes either side
 // refuses the lease when the pair fails; at off and shadow it only counts it. The check runs at
 // the open only: a service restarted with a shorter close does not recheck leases already open, so
-// change either setting only with every process stopped, as the migration steps are changed. A process renews every LaneLeaseRenewInterval, so one renewal must fit inside the stop or
-// the lease could never be kept.
+// change either setting only with every process stopped, as the migration steps are changed. A
+// process renews every LaneLeaseRenewInterval, so one renewal must fit inside the stop or the lease
+// could never be kept.
 func (s BlockChainSettings) CheckLaneLease() error {
 	if s.LaneLeaseRenewInterval <= 0 {
 		return errors.NewConfigurationError("blockchain_laneLeaseRenewInterval must be positive, got %s", s.LaneLeaseRenewInterval)
