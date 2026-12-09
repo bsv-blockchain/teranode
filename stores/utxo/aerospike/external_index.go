@@ -895,6 +895,9 @@ func (s *Store) readUtxoSlotResults(pages map[utxoPage]*utxoPageRead, order []ut
 			read.missing = true
 		case result.Err != nil:
 			read.err = errors.NewStorageError("error reading utxo page %d of %s", order[i].page, order[i].txid.String(), result.Err)
+		case result.Record == nil:
+			// No error and no record: the page was not answered, which says nothing about whether it exists.
+			read.err = errors.NewStorageError("utxo page %d of %s gave neither a record nor an error", order[i].page, order[i].txid.String())
 		default:
 			slots, ok := result.Record.Bins[fields.Utxos.String()].([]interface{})
 			if !ok {
