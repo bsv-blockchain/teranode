@@ -2431,6 +2431,21 @@ type lifecycleServer struct {
 	topic  string
 	conn   blockvalidation_api.BlockValidationAPIClient
 	done   chan error
+
+	// consumer records whether the server closed the Kafka consumer, or is nil with no consumer.
+	consumer *closeRecordingConsumer
+}
+
+// closeRecordingConsumer records a Close. The in-memory broker keeps a closed consumer listed
+// and still delivers to it, so the topic alone cannot show the server stopped consuming.
+type closeRecordingConsumer struct {
+	kafka.KafkaConsumerGroupI
+	closed atomic.Bool
+}
+
+func (c *closeRecordingConsumer) Close() error {
+	c.closed.Store(true)
+	return c.KafkaConsumerGroupI.Close()
 }
 
 func startLifecycleServer(t *testing.T, state blockchain.FSMStateType, withoutConsumer bool) *lifecycleServer {
@@ -2452,7 +2467,10 @@ func startLifecycleServer(t *testing.T, state blockchain.FSMStateType, withoutCo
 	// run needs a topic of its own.
 	topic := fmt.Sprintf("lifecycle_blocks_%s_%d", strings.NewReplacer("/", "_", " ", "_").Replace(t.Name()), lifecycleTopicSeq.Add(1))
 
-	var consumer kafka.KafkaConsumerGroupI
+	var (
+		consumer  kafka.KafkaConsumerGroupI
+		recording *closeRecordingConsumer
+	)
 
 	if !withoutConsumer {
 		topicURL, err := url.Parse("memory://localhost/" + topic)
@@ -2466,7 +2484,8 @@ func startLifecycleServer(t *testing.T, state blockchain.FSMStateType, withoutCo
 		})
 		require.NoError(t, err)
 
-		consumer = group
+		recording = &closeRecordingConsumer{KafkaConsumerGroupI: group}
+		consumer = recording
 	}
 
 	server := New(stack.Logger, stack.Settings, stack.SubtreeStore, stack.TxStore, stack.UTXOStore, nil, stack.Blockchain, consumer, nil, nil)
@@ -2499,7 +2518,7 @@ func startLifecycleServer(t *testing.T, state blockchain.FSMStateType, withoutCo
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = conn.Close() })
 
-	return &lifecycleServer{stack: stack, server: server, topic: topic, conn: blockvalidation_api.NewBlockValidationAPIClient(conn), done: done}
+	return &lifecycleServer{stack: stack, server: server, topic: topic, conn: blockvalidation_api.NewBlockValidationAPIClient(conn), done: done, consumer: recording}
 }
 
 var lifecycleTopicSeq atomic.Int64
@@ -2520,8 +2539,9 @@ func (ls *lifecycleServer) requireServed(t *testing.T) {
 	require.ErrorContains(t, err, "failed to get block")
 }
 
+// consuming reports whether the consumer has joined the topic and the server has not closed it.
 func (ls *lifecycleServer) consuming() bool {
-	return inmemorykafka.GetSharedBroker().HasConsumer(ls.topic)
+	return inmemorykafka.GetSharedBroker().HasConsumer(ls.topic) && !ls.consumer.closed.Load()
 }
 
 // The FSM's own wait polls once a second, so a gate that let the consumer through would show

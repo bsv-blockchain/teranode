@@ -6248,11 +6248,12 @@ func TestCommitSequenceConvergesAfterACrashOrFailure(t *testing.T) {
 	}
 }
 
-// resubscribeClient fails or closes the first blockchain subscription and records when each
-// Subscribe call is made.
+// resubscribeClient fails or closes the first blockchain subscription, hands out live for every
+// later one, and records when each Subscribe call is made.
 type resubscribeClient struct {
 	blockchain.ClientI
 	closeFirst bool
+	live       chan *blockchain_api.Notification
 
 	mu    sync.Mutex
 	calls []time.Time
@@ -6275,7 +6276,7 @@ func (c *resubscribeClient) Subscribe(ctx context.Context, source string) (chan 
 		return nil, errors.NewServiceError("blockchain unavailable")
 	}
 
-	return c.ClientI.Subscribe(ctx, source)
+	return c.live, nil
 }
 
 func (c *resubscribeClient) subscribed() []time.Time {
@@ -6300,7 +6301,7 @@ func TestSetMinedSubscriptionResubscribes(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			stack := testhelpers.NewStack(t)
-			client := &resubscribeClient{ClientI: stack.Blockchain, closeFirst: tt.closeFirst}
+			client := &resubscribeClient{ClientI: stack.Blockchain, closeFirst: tt.closeFirst, live: make(chan *blockchain_api.Notification)}
 
 			ctx, cancel := context.WithCancel(stack.Ctx)
 			bv := NewBlockValidation(ctx, stack.Logger, stack.Settings, client, stack.SubtreeStore, stack.TxStore, stack.UTXOStore, nil, &subtreevalidation.MockSubtreeValidation{})
@@ -6320,7 +6321,20 @@ func TestSetMinedSubscriptionResubscribes(t *testing.T) {
 			calls := client.subscribed()
 			gap := calls[1].Sub(calls[0])
 			require.GreaterOrEqual(t, gap, tt.delay-100*time.Millisecond, "resubscribed too early")
-			require.Never(t, func() bool { return len(client.subscribed()) > 2 }, 300*time.Millisecond, 20*time.Millisecond, "the second subscription did not hold")
+
+			// An unbuffered send completes only while the worker reads the subscription, and the
+			// worker skips a nil notification. The window outlasts the 1 s reconnect delay.
+			requireReading := func() {
+				select {
+				case client.live <- nil:
+				case <-time.After(2 * time.Second):
+					t.Fatal("the worker is not reading the second subscription")
+				}
+			}
+
+			requireReading()
+			require.Never(t, func() bool { return len(client.subscribed()) > 2 }, 1500*time.Millisecond, 20*time.Millisecond, "the second subscription did not hold")
+			requireReading()
 		})
 	}
 }
