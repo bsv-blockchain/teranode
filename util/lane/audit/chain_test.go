@@ -36,7 +36,7 @@ func (f *fakeHeaders) meta(h int) *model.BlockHeaderMeta {
 	return &model.BlockHeaderMeta{ID: uint32(h + 10), Height: uint32(h), MinedSet: h%2 == 0} //nolint:gosec // small
 }
 
-func (f *fakeHeaders) GetBestBlockHeader(context.Context) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
+func (f *fakeHeaders) GetBestBlockHeaderUncached(context.Context) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
 	top := len(f.headers) - 1
 	return f.headers[top], f.meta(top), nil
 }

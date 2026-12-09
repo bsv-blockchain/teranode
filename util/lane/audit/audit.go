@@ -48,8 +48,9 @@ const (
 
 // Aerospike page records and moves still owed.
 const (
-	PageWithOwn    Count = "page record: holds its master's position"
+	PageWithOwn    Count = "page record: holds a position (not compared with its master's)"
 	PageWithoutOwn Count = "page record: holds no position"
+	PageInvalidOwn Count = "page record: holds a value that is not a valid position (FAULT)"
 	OwedMoves      Count = "master record: slot moves still owed"
 	Unrecognised   Count = "record that is not a transaction record"
 )
@@ -60,7 +61,7 @@ const (
 	CoverOffMain   Count = "rows check: mined only off the main chain"
 	CoverBlockZero Count = "rows check: names block ID 0 (seeded), so no row lists it"
 	CoverCoinbase  Count = "rows check: coinbase outside lane 254, which no row lists"
-	CoverBelowWalk Count = "rows check: mined below --from-height, not checked"
+	CoverBelowWalk Count = "rows check: mined only in blocks the walk did not reach (below --from-height, or off the main chain)"
 	CoverQueued    Count = "rows check: queued against its main-chain block"
 	CoverNoOwn     Count = "rows check: no own position, or a faulty one, to check"
 	CoverCovered   Count = "rows check: listed by its block's row"
@@ -75,7 +76,7 @@ const (
 // faults are the counts that mean a store or the rows are wrong, not merely not yet filled.
 var faults = map[Count]bool{
 	OwnInvalid: true, OwnCoinbaseLaneWrong: true, OwnCoinbaseLaneNotCB: true, ParentsMalformed: true,
-	SlotInvalid: true, SlotUnreadable: true, CoverMissed: true, BlocksGapMined: true, CoinInvalid: true, JournalInvalid: true,
+	SlotInvalid: true, SlotUnreadable: true, PageInvalidOwn: true, CoverMissed: true, BlocksGapMined: true, CoinInvalid: true, JournalInvalid: true,
 }
 
 // IsFault reports whether c counts something wrong rather than something not yet filled.
@@ -210,7 +211,8 @@ func (t *Tally) queue(r Record, own Count) {
 		case id == 0:
 			seenZero = true
 		case t.chain.FromHeight > 0:
-			// Not walked: it may be a main-chain block below --from-height.
+			// Not walked: a main-chain block below --from-height and an off-chain block look the
+			// same here, since the walk read no height for either.
 			seenBelow = true
 		}
 	}
@@ -370,7 +372,7 @@ var reportOrder = []Count{
 	OwnNone, OwnInvalid, OwnLane, OwnCoinbaseLane, OwnCoinbaseLaneWrong, OwnCoinbaseLaneNotCB, OwnCoinbaseElsewhere, OwnConversionLane,
 	ParentsNotApplicable, ParentsMissing, ParentsMalformed, ParentsPresent,
 	SlotPosition, SlotCheckpoint, SlotEmpty, SlotFrozen, SlotInvalid, SlotUnreadable,
-	PageWithOwn, PageWithoutOwn, OwedMoves, Unrecognised,
+	PageWithOwn, PageWithoutOwn, PageInvalidOwn, OwedMoves, Unrecognised,
 	CoinWithPosition, CoinWithoutPosition, CoinInvalid, JournalWithPosition, JournalWithoutPosition, JournalInvalid,
 	CoverNoOwn, CoverUnmined, CoverOffMain, CoverBlockZero, CoverCoinbase, CoverBelowWalk, CoverQueued, CoverCovered, CoverNoRows, CoverMissed,
 	BlocksWithRows, BlocksBefore, BlocksGap, BlocksGapMined,

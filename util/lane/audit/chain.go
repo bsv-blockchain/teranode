@@ -9,9 +9,10 @@ import (
 	"github.com/bsv-blockchain/teranode/util/lane"
 )
 
-// HeaderSource is the part of the blockchain store the chain walk reads.
+// HeaderSource is the part of the blockchain store the chain walk reads. The best block is read
+// past the store's response cache, so a block another process stored is seen.
 type HeaderSource interface {
-	GetBestBlockHeader(ctx context.Context) (*model.BlockHeader, *model.BlockHeaderMeta, error)
+	GetBestBlockHeaderUncached(ctx context.Context) (*model.BlockHeader, *model.BlockHeaderMeta, error)
 	GetBlockHeadersByParentLinks(ctx context.Context, blockHash *chainhash.Hash, numberOfHeaders uint64) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error)
 }
 
@@ -31,7 +32,7 @@ const walkBatch = 10_000
 
 // BestTip reads the best block.
 func BestTip(ctx context.Context, src HeaderSource) (Tip, error) {
-	header, meta, err := src.GetBestBlockHeader(ctx)
+	header, meta, err := src.GetBestBlockHeaderUncached(ctx)
 	if err != nil {
 		return Tip{}, errors.NewStorageError("could not read the best block", err)
 	}

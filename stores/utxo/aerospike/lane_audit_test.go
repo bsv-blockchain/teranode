@@ -87,6 +87,10 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 		fields.TxID.String():  txB[:],
 		fields.Utxos.String(): []interface{}{unspent},
 	})
+	put(uaerospike.CalculateKeySourceInternal(&txB, 2), aerospike.BinMap{
+		fields.TxID.String():         txB[:],
+		fields.LanePosition.String(): "not an integer",
+	})
 	put(txC[:], aerospike.BinMap{
 		fields.TxID.String():         txC[:],
 		fields.IsCoinbase.String():   true,
@@ -141,11 +145,12 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 		audit.OwedMoves:            2,
 		audit.PageWithOwn:          1,
 		audit.PageWithoutOwn:       1,
+		audit.PageInvalidOwn:       1,
 		audit.Unrecognised:         1,
 	}, tally.Counts)
 	require.Equal(t, map[string]int64{"aerospike master record": 5}, tally.Kinds)
 	require.Equal(t, map[uint8]int64{3: 3, lane.CoinbaseLane: 1}, tally.Lanes)
-	require.Equal(t, int64(2), tally.Faults())
+	require.Equal(t, int64(3), tally.Faults())
 }
 
 func TestLaneAuditTargetDefaultsTheSet(t *testing.T) {

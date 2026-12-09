@@ -50,8 +50,11 @@ Stop teranode first. The command reads the best block before and after and fails
 node writing unmined transactions without a new block is not caught by that check.
 
 The UTXO store is opened read only: an Aerospike client with no store startup, or a Postgres pool
-whose transactions are all read only. The blockchain store opens as every teranode-cli command opens
-it, which on a node's own database finds its schema already in place.
+whose transactions are all read only. The blockchain store is not: it opens as rewrite-body-records
+opens it, with its normal startup. On Postgres that runs its create-if-missing schema steps, sets
+the blocks table's autovacuum option, makes sure its chain-write row exists, and starts a background
+rebuild of its on_main_chain flags. The audit reads none of those flags; it walks the chain by
+parent hash.
 
 The Aerospike scan reads every record in the chosen partitions. The utxoset utxo and spend_journal
 tables are read with one count each, a full scan of each table. A run limited with --partitions or

@@ -29,7 +29,7 @@ func newLaneAuditFakeChain() *laneAuditFakeChain {
 	return &laneAuditFakeChain{header: &model.BlockHeader{Version: 1, HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{1}}}
 }
 
-func (f *laneAuditFakeChain) GetBestBlockHeader(context.Context) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
+func (f *laneAuditFakeChain) GetBestBlockHeaderUncached(context.Context) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
 	f.bestReads++
 	if f.moved != nil && f.bestReads > 1 {
 		return f.moved, &model.BlockHeaderMeta{ID: 2, Height: 1}, nil

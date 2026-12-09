@@ -175,10 +175,13 @@ func auditLaneRecord(namespace, set string, rec *aerospike.Record, tally *audit.
 	own := binLanePosition(bins[fields.LanePosition.String()])
 
 	if !bytes.Equal(masterKey.Digest(), rec.Key.Digest()) {
-		if own == lane.None {
+		switch {
+		case own == lane.None:
 			tally.Inc(audit.PageWithoutOwn, 1)
-		} else {
+		case lane.Valid(own):
 			tally.Inc(audit.PageWithOwn, 1)
+		default:
+			tally.Inc(audit.PageInvalidOwn, 1)
 		}
 
 		return nil
