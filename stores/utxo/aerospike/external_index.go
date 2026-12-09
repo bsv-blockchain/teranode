@@ -309,7 +309,8 @@ func (ix *outputIndex) span(vout uint32) (start, end uint32, ok bool) {
 // index of more than maxCount outputs is refused: a footer longer than such an index before it is
 // read, and a larger count after. maxCount is maxExternalOutputCount, the bound the whole read of an
 // outputs file applies (outputsBlobOutputs). The whole read of a tx file (txBlobOutputs) has no such
-// bound, so a tx file of more outputs is refused here and read whole, with a warning on each lookup.
+// bound, so a tx file of more outputs is refused here and read whole, with a warning each time a
+// lookup that is not answered from the whole-parent cache reaches this index.
 // A stride other than outputIndexStride is refused once the footer is read.
 func parseOutputIndex(readAt func(pos int64, n int) ([]byte, error), payloadSize int64, maxCount uint64) (*outputIndex, error) {
 	if payloadSize < outputIndexFixedBytes+outputIndexTrailerBytes {
