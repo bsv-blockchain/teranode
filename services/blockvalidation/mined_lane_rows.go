@@ -69,7 +69,7 @@ func (u *BlockValidation) storeMinedLaneRows(ctx context.Context, block *model.B
 	}
 
 	// The proof file goes in after the checks and before the rows. An attempt the checks refuse
-	// writes none; a file an earlier attempt wrote stays until a later attempt writes it again.
+	// neither writes one nor removes one an earlier attempt wrote.
 	if files != nil {
 		if err = u.storeMinedProofFile(ctx, block, meta.ID, files); err != nil {
 			return err
