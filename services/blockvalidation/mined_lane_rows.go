@@ -235,9 +235,11 @@ func (u *BlockValidation) rewrittenLaneBitmapsDAH(block *model.Block) uint32 {
 // keepLaneBitmapsWithTheirSubtree on each lane bitmaps file it read. A stop between a rewrite's
 // lowering and its second check, after the block persister promoted the subtree file, leaves the
 // file due under a permanent subtree file and the block without mined_set, so this run repairs it.
-// It runs once per block and process; a stop during it leaves the block for the next process.
+// It runs once per block and process; a stop during it leaves the block for the next process. Until
+// a pass records, after one failed, it runs for every block.
 func (u *BlockValidation) reconcileLaneBitmapsAfterStop(ctx context.Context, block *model.Block, outcomes []int) error {
-	if _, rerun := u.minedNotSetAtStart.Load(*block.Hash()); !rerun {
+	_, rerun := u.minedNotSetAtStart.Load(*block.Hash())
+	if !rerun && (u.minedNotSetAtStartRecorded.Load() || !u.minedNotSetUnrecorded.Load()) {
 		return nil
 	}
 

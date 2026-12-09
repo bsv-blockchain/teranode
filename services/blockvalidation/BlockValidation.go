@@ -269,6 +269,9 @@ type BlockValidation struct {
 	// reconcileLaneBitmapsAfterStop). minedNotSetAtStartRecorded is set by that first pass.
 	minedNotSetAtStart         sync.Map
 	minedNotSetAtStartRecorded atomic.Bool
+	// minedNotSetUnrecorded is set when a pass failed before any pass recorded: until one records,
+	// every block's mined step reconciles, since a block a stop cut part way may be among them.
+	minedNotSetUnrecorded atomic.Bool
 
 	// settings contains operational parameters and feature flags
 	settings *settings.Settings
@@ -1255,6 +1258,7 @@ func (u *BlockValidation) processBlockMinedNotSet(ctx context.Context) {
 	blocksMinedNotSet, err := u.blockchainClient.GetBlocksMinedNotSet(ctx)
 	if err != nil {
 		u.minedNotSetFeederActive.Store(false)
+		u.minedNotSetUnrecorded.Store(true)
 		u.logger.Errorf("[BlockValidation:start] failed to get blocks mined not set: %s", err)
 
 		return

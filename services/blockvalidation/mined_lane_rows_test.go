@@ -1495,6 +1495,13 @@ func runUntilStop(run func() error) (stopped bool, err error) {
 	return false, run()
 }
 
+// minedNotSetFailsChain answers every GetBlocksMinedNotSet with an error.
+type minedNotSetFailsChain struct{ blockchain.ClientI }
+
+func (minedNotSetFailsChain) GetBlocksMinedNotSet(context.Context) ([]*model.Block, error) {
+	return nil, errors.NewServiceUnavailableError("blockchain service down")
+}
+
 // extendFailsChain answers ExtendBlobDeletion with an error from its failFrom'th call on, counting
 // from 1, and passes the calls before it through.
 type extendFailsChain struct {
@@ -1532,6 +1539,8 @@ func TestRewrittenLaneBitmapsFileLivesAsLongAsItsSubtreeFile(t *testing.T) {
 		fileStore bool
 		// stopAfterLower stops the process once the file is lowered, then restarts it.
 		stopAfterLower bool
+		// restartPassFails fails the restart's first mined-not-set pass.
+		restartPassFails bool
 		// permanent: the file ends with no deletion height; otherwise it ends at the tip plus retention.
 		permanent bool
 	}{
@@ -1544,6 +1553,7 @@ func TestRewrittenLaneBitmapsFileLivesAsLongAsItsSubtreeFile(t *testing.T) {
 		{name: "the check after the lowering fails", scheduled: true, checkFailsFrom: 2, permanent: true},
 		{name: "the subtree file is promoted alongside", scheduled: true, promoted: true, permanent: true},
 		{name: "a stop after the lowering, the subtree file promoted before it", scheduled: true, promoted: true, stopAfterLower: true, permanent: true},
+		{name: "a stop after the lowering, and the restart's first pass fails", scheduled: true, promoted: true, stopAfterLower: true, restartPassFails: true, permanent: true},
 	}
 
 	for _, tc := range cases {
@@ -1614,7 +1624,14 @@ func TestRewrittenLaneBitmapsFileLivesAsLongAsItsSubtreeFile(t *testing.T) {
 				// the file and gives it its subtree file's deletion state.
 				store.onLower, store.stopAfterLower = nil, false
 				restarted, stopRestarted := context.WithCancel(ctx)
-				f.bv.processBlockMinedNotSet(restarted)
+				if tc.restartPassFails {
+					chain := f.bv.blockchainClient
+					f.bv.blockchainClient = minedNotSetFailsChain{ClientI: chain}
+					f.bv.processBlockMinedNotSet(restarted)
+					f.bv.blockchainClient = chain
+				} else {
+					f.bv.processBlockMinedNotSet(restarted)
+				}
 				_, _, err = f.bv.subtreeLaneBitmaps(ctx, f.block, false)
 				stopRestarted()
 			}
