@@ -587,7 +587,7 @@ type UTXO struct {
 }
 ```
 
-**Format 1.0 and 2.0.** Each file starts with an 8-byte header that names its type and format version. A 1.0 file (`T-1.0`, `O-1.0`) is read whole. The external writers now write 2.0 (`T-2.0`, `O-2.0`): the same body, followed by an output index, so a lookup reads the run of up to 64 outputs that holds the one it wants instead of the whole file. Offsets below count from the start of the body, after the header. The index is:
+**Format 1.0 and 2.0.** Each file starts with an 8-byte header that names its type and format version. A 1.0 file (`T-1.0`, `O-1.0`) is read whole. The external writers now write 2.0 (`T-2.0`, `O-2.0`): the same body, followed by an output index, so a lookup starts reading near the output it wants instead of reading the whole file. Offsets below count from the start of the body, after the header. The index is:
 
 - a footer of little-endian uint32 values: the output count (for an `.outputs` file, the highest stored index plus one), the stride (64), the offset where the outputs end, one entry for every 64th output giving where that output starts in the body, and a CRC32C (Castagnoli) checksum of the values before it;
 - an 8-byte trailer: the footer's offset, then its length.
