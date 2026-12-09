@@ -2030,7 +2030,7 @@ func (v *Validator) precheckTransaction(tx *bt.Tx, txID string, blockHeight uint
 	// un-decorated inputs, stalling IBD. Ask the store directly (the capability lives on
 	// the store, not a settings scheme guess) so a misconfigured caller cannot reach an
 	// unsupported store on the fast path.
-	if validationOptions.OutpointOnlySpend && !v.utxoStore.SupportsOutpointOnlySpend() {
+	if validationOptions.OutpointOnlySpend && !utxo.OutpointOnlySpendReady(v.utxoStore) {
 		return errors.NewProcessingError("[Validate][%s] OutpointOnlySpend requires a UTXO store that supports it", txID)
 	}
 

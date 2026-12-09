@@ -57,8 +57,7 @@ type Timings struct {
 	// creates up to Renew sooner than Stop. Positions can run out sooner still: the spare is asked
 	// for only at half of a grant, so at a steady rate a holder can use up its grant about half of
 	// blockchain_laneGrantDuration into an outage. Set it shorter than the service's close time, on
-	// every process: each process can check only its own settings, so nothing here compares it with
-	// the close time the blockchain service runs on.
+	// every process.
 	Stop time.Duration
 }
 
@@ -131,6 +130,9 @@ type Allocator struct {
 	// lastGood is when the last renewal (or the open) that succeeded was sent.
 	lastGood time.Time
 	released bool
+	// lastErr is the last lease request that failed since one last succeeded. AwaitGrant names it
+	// when its own wait runs out.
+	lastErr error
 	// changed is closed and replaced whenever a waiting Next could now succeed or should give up.
 	changed chan struct{}
 	// taken counts new positions given out, not returned ones given out again, and samples hold it
@@ -246,10 +248,29 @@ func (a *Allocator) AwaitGrant(ctx context.Context, wait time.Duration) error {
 		select {
 		case <-changed:
 		case <-timer.C:
-			return errors.NewServiceUnavailableError("[lane] %s got no lane grant within %s", a.holder, wait)
+			a.mu.Lock()
+			defer a.mu.Unlock()
+
+			return a.waitOverLocked(wait)
 		case <-ctx.Done():
 			return errors.NewServiceUnavailableError("[lane] %s got no lane grant before the caller gave up", a.holder, ctx.Err())
 		}
+	}
+}
+
+// waitOverLocked is AwaitGrant's answer once its wait runs out. It reads the state again under the
+// lock, so a grant that landed as the timer fired still counts. Otherwise it names the last failed
+// request the loop recorded, if there is one.
+func (a *Allocator) waitOverLocked(wait time.Duration) error {
+	switch {
+	case a.released:
+		return errors.NewServiceUnavailableError("[lane] %s has released its lane lease", a.holder)
+	case a.canTakeLocked() && a.withinStopLocked():
+		return nil
+	case a.lastErr == nil:
+		return errors.NewServiceUnavailableError("[lane] %s got no lane grant within %s", a.holder, wait)
+	default:
+		return errors.NewServiceUnavailableError("[lane] %s got no lane grant within %s", a.holder, wait, a.lastErr)
 	}
 }
 
@@ -559,6 +580,10 @@ func (a *Allocator) run() {
 
 			a.logger.Warnf("[lane] lane lease request for %s failed, retrying in %s: %v", a.holder, backoff, err)
 
+			a.mu.Lock()
+			a.lastErr = err
+			a.mu.Unlock()
+
 			select {
 			case <-time.After(backoff):
 			case <-ticker.C:
@@ -575,6 +600,7 @@ func (a *Allocator) run() {
 		backoff = retryMin
 
 		a.mu.Lock()
+		a.lastErr = nil
 		again := !a.leased || a.wantGrantLocked()
 		a.mu.Unlock()
 

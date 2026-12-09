@@ -1204,6 +1204,36 @@ func NetsBelowCheckpoint(s any) bool {
 	return ok && n.NetsBelowCheckpoint()
 }
 
+// OutpointOnlyReadiness is implemented by a store whose server must prove, at start-up, that it
+// skips the utxo hash for an outpoint-only spend and its undo (Aerospike, whose fork servers run the
+// spend in a C module of their own). Decorators forward the wrapped store's answer.
+type OutpointOnlyReadiness interface {
+	OutpointOnlySpendReady() bool
+}
+
+// OutpointOnlySpendReady reports whether the node may spend by outpoint on s now: s supports the
+// below-checkpoint fast path and, when its server must prove the skip, has proven it.
+func OutpointOnlySpendReady(s Store) bool {
+	if s == nil || !s.SupportsOutpointOnlySpend() {
+		return false
+	}
+
+	for s != nil {
+		if r, ok := s.(OutpointOnlyReadiness); ok {
+			return r.OutpointOnlySpendReady()
+		}
+
+		wrapper, ok := s.(Unwrapper)
+		if !ok {
+			break
+		}
+
+		s = wrapper.Unwrap()
+	}
+
+	return true
+}
+
 // NettingStoreScheme is the settings URL scheme of the one store that nets below the checkpoint,
 // utxoset.
 const NettingStoreScheme = "utxoset"
