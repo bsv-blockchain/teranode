@@ -18,9 +18,10 @@ import (
 // strict checks and before the rows insert. So at strict lane input a block this step marks mined
 // has its file. A block marked mined before this step wrote files, or whose write failed before
 // strict, can lack one until a backfill or a later run of this step writes it. It is kept as long
-// as the block's subtree files: written with the longer of the two subtree retentions, made permanent by the block persister with them, extended with them after a
-// failed attempt or a conflicting rewrite, and deleted with them by the rewind tool. A block with
-// no subtrees has no proof file: its coinbase is the whole block.
+// as the block's subtree files: written permanent and lowered to the longer of the two subtree
+// retentions unless they are permanent already, made permanent by the block persister with them,
+// extended with them after a failed attempt or a conflicting rewrite, and deleted with them by the
+// rewind tool. A block with no subtrees has no proof file: its coinbase is the whole block.
 
 // minedProofFile is block's proof file from files, its subtrees' lane bitmaps in subtree order,
 // with the coinbase's position in the coinbase lane (lane.CoinbaseLaneBitmaps) in subtree 0, which
@@ -79,8 +80,8 @@ func (u *BlockValidation) storeMinedProofFile(ctx context.Context, block *model.
 	return nil
 }
 
-// writeMinedProofFile encodes and writes block's proof file, then keeps it as long as the block's
-// subtree files (keepProofFileWithItsSubtrees). A block with no subtrees has none.
+// writeMinedProofFile encodes and writes block's proof file, then gives it the life of the block's
+// subtree files. A block with no subtrees has none.
 func (u *BlockValidation) writeMinedProofFile(ctx context.Context, block *model.Block, blockID uint32, files *minedLaneFiles) error {
 	if len(block.Subtrees) == 0 {
 		return nil
@@ -98,46 +99,20 @@ func (u *BlockValidation) writeMinedProofFile(ctx context.Context, block *model.
 
 	hash := block.Hash()
 
-	// As a rewritten lane bitmaps file: from the higher of the block's height and the current one,
-	// with the longer of the two retentions the subtree files' writers use.
-	dah := max(block.Height, u.utxoStore.GetBlockHeight()) + max(u.subtreeBlockHeightRetention, u.settings.GlobalBlockHeightRetention)
-
-	if err = u.subtreeStore.Set(ctx, hash[:], fileformat.FileTypeLaneProof, data,
-		bloboptions.WithAllowOverwrite(true), bloboptions.WithDeleteAt(dah)); err != nil {
+	// As a rewritten lane bitmaps file: written with no deletion height, so a failed check or a stop
+	// before it keeps the file for good rather than due before its subtree files.
+	if err = u.subtreeStore.Set(ctx, hash[:], fileformat.FileTypeLaneProof, data, bloboptions.WithAllowOverwrite(true)); err != nil {
 		return errors.NewStorageError("[setTxMined][%s] storing the block's proof file", hash.String(), err)
 	}
 
-	return u.keepProofFileWithItsSubtrees(ctx, block)
-}
+	// The block persister promotes the proof file after every subtree file, so the first subtree
+	// file stands for them all. Its deletion height, as a rewritten lane bitmaps file's, is from the
+	// higher of the block's height and the current one, with the longer of the two retentions the
+	// subtree files' writers use.
+	dah := max(block.Height, u.utxoStore.GetBlockHeight()) + max(u.subtreeBlockHeightRetention, u.settings.GlobalBlockHeightRetention)
 
-// keepProofFileWithItsSubtrees makes block's proof file, just written with a deletion height,
-// permanent when the block persister has already made the block's subtree files permanent: the
-// persister promotes the proof file only after every subtree file, and passes over one not yet
-// written. So a first subtree file that is permanent after the write means the persister may have
-// passed the proof file over, and one that is not means its promotion is still to come and finds
-// the file. When the check fails it tries to make the file permanent, so it is kept too long rather
-// than deleted early, and returns the error; if that also fails, the file keeps its deletion height.
-func (u *BlockValidation) keepProofFileWithItsSubtrees(ctx context.Context, block *model.Block) error {
-	hash := block.Hash()
-
-	permanent, err := u.subtreeFilePermanent(ctx, block.Subtrees[0][:])
-	if err != nil {
-		keepCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), keepLaneBitmapsTimeout)
-		if keepErr := u.subtreeStore.SetDAH(keepCtx, hash[:], fileformat.FileTypeLaneProof, 0); keepErr != nil {
-			u.logger.Errorf("[setTxMined][%s] making the block's proof file permanent after its check failed: %v", hash.String(), keepErr)
-		}
-
-		cancel()
-
+	if err = u.keepLaneFileWithSubtree(ctx, block.Subtrees[0], hash[:], fileformat.FileTypeLaneProof, dah); err != nil {
 		return errors.NewStorageError("[setTxMined][%s] keeping the block's proof file as long as its subtree files", hash.String(), err)
-	}
-
-	if !permanent {
-		return nil
-	}
-
-	if err = u.subtreeStore.SetDAH(ctx, hash[:], fileformat.FileTypeLaneProof, 0); err != nil {
-		return errors.NewStorageError("[setTxMined][%s] making the block's proof file permanent with its subtree files", hash.String(), err)
 	}
 
 	return nil

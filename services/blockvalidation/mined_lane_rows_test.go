@@ -1496,11 +1496,13 @@ func TestMinedStepPassesOverTransactionsStoredWithoutARecord(t *testing.T) {
 }
 
 // bitmapsDAHStore keeps the deletion height a file of type fileType, a lane bitmaps file when
-// unset, was last given, 0 for permanent.
+// unset, was written with and the one it was last given, 0 for permanent. onLower runs before the
+// file is given a deletion height.
 type bitmapsDAHStore struct {
 	blob.Store
-	fileType fileformat.FileType
-	dah      uint32
+	fileType        fileformat.FileType
+	writtenDAH, dah uint32
+	onLower         func()
 }
 
 func (s *bitmapsDAHStore) tracks(fileType fileformat.FileType) bool {
@@ -1513,7 +1515,8 @@ func (s *bitmapsDAHStore) tracks(fileType fileformat.FileType) bool {
 
 func (s *bitmapsDAHStore) Set(ctx context.Context, key []byte, fileType fileformat.FileType, value []byte, opts ...options.FileOption) error {
 	if s.tracks(fileType) {
-		s.dah = options.NewFileOptions(opts...).DAH
+		s.writtenDAH = options.NewFileOptions(opts...).DAH
+		s.dah = s.writtenDAH
 	}
 
 	return s.Store.Set(ctx, key, fileType, value, opts...)
@@ -1521,6 +1524,10 @@ func (s *bitmapsDAHStore) Set(ctx context.Context, key []byte, fileType fileform
 
 func (s *bitmapsDAHStore) SetDAH(ctx context.Context, key []byte, fileType fileformat.FileType, dah uint32, opts ...options.FileOption) error {
 	if s.tracks(fileType) {
+		if dah > 0 && s.onLower != nil {
+			s.onLower()
+		}
+
 		s.dah = dah
 	}
 
@@ -1536,33 +1543,36 @@ func (extendFailsChain) ExtendBlobDeletion(context.Context, []byte, string, stor
 
 // A lane bitmaps file the mined step writes again, and a block's proof file, live as long as the
 // subtree file: permanent once the block persister made it permanent, whichever ran first, and
-// otherwise kept from the current height for the longer retention.
+// otherwise kept from the current height for the longer retention. A failed check or a stop keeps them.
 func TestMinedStepLaneFilesLiveAsLongAsTheirSubtreeFiles(t *testing.T) {
 	ctx := context.Background()
 
 	cases := []struct {
 		name string
 		// scheduled gives the subtree file a scheduled deletion; toCheck stores it as not yet validated.
-		scheduled, toCheck, checkFails bool
+		// promoted: the persister makes the subtree file permanent while the file is being lowered.
+		scheduled, toCheck, checkFails, promoted bool
 		// permanent: the file ends with no deletion height; otherwise it ends at the tip plus retention.
 		permanent bool
 	}{
 		{name: "subtree file permanent", permanent: true},
 		{name: "subtree file due for deletion", scheduled: true},
 		{name: "subtree file not yet validated", toCheck: true},
-		{name: "the check fails", checkFails: true},
+		{name: "the check fails", checkFails: true, permanent: true},
+		{name: "the subtree file is promoted alongside", scheduled: true, promoted: true, permanent: true},
 	}
 
 	writers := []struct {
 		fileType fileformat.FileType
+		key      func(f *setMinedFixture) []byte
 		write    func(f *setMinedFixture) error
 	}{
-		{fileformat.FileTypeSubtreeLaneBitmaps, func(f *setMinedFixture) error {
+		{fileformat.FileTypeSubtreeLaneBitmaps, func(f *setMinedFixture) []byte { return f.block.Subtrees[0][:] }, func(f *setMinedFixture) error {
 			_, err := f.bv.rewriteSubtreeLaneBitmaps(ctx, f.block, 0)
 
 			return err
 		}},
-		{fileformat.FileTypeLaneProof, func(f *setMinedFixture) error {
+		{fileformat.FileTypeLaneProof, func(f *setMinedFixture) []byte { return f.block.Hash()[:] }, func(f *setMinedFixture) error {
 			return f.bv.writeMinedProofFile(ctx, f.block, 1, &minedLaneFiles{bitmaps: make([]lane.LaneBitmaps, len(f.block.Subtrees))})
 		}},
 	}
@@ -1570,15 +1580,25 @@ func TestMinedStepLaneFilesLiveAsLongAsTheirSubtreeFiles(t *testing.T) {
 	for _, w := range writers {
 		for _, tc := range cases {
 			t.Run(string(w.fileType)+"/"+tc.name, func(t *testing.T) {
-				laneFileLifetimeCase(t, tc.scheduled, tc.toCheck, tc.checkFails, tc.permanent, w.fileType, w.write)
+				laneFileLifetimeCase(t, laneFileLifetime{
+					scheduled: tc.scheduled, toCheck: tc.toCheck, checkFails: tc.checkFails, promoted: tc.promoted, permanent: tc.permanent,
+					fileType: w.fileType, key: w.key, write: w.write,
+				})
 			})
 		}
 	}
 }
 
-// laneFileLifetimeCase is one case of TestMinedStepLaneFilesLiveAsLongAsTheirSubtreeFiles: write
-// writes a file of type fileType beside the subtree file of the block's first subtree.
-func laneFileLifetimeCase(t *testing.T, scheduled, toCheck, checkFails, permanent bool, fileType fileformat.FileType, write func(f *setMinedFixture) error) {
+// laneFileLifetime is one case of TestMinedStepLaneFilesLiveAsLongAsTheirSubtreeFiles: write writes a
+// file of type fileType, at key, beside the subtree file of the block's first subtree.
+type laneFileLifetime struct {
+	scheduled, toCheck, checkFails, promoted, permanent bool
+	fileType                                            fileformat.FileType
+	key                                                 func(f *setMinedFixture) []byte
+	write                                               func(f *setMinedFixture) error
+}
+
+func laneFileLifetimeCase(t *testing.T, tc laneFileLifetime) {
 	t.Helper()
 
 	ctx := context.Background()
@@ -1588,7 +1608,7 @@ func laneFileLifetimeCase(t *testing.T, scheduled, toCheck, checkFails, permanen
 	f := newSetMinedFixture(t, 2)
 	// Subtree validation's retention shorter than the global one block assembly uses.
 	f.bv.subtreeBlockHeightRetention = 5
-	store := &bitmapsDAHStore{Store: f.subtreeStore, fileType: fileType}
+	store := &bitmapsDAHStore{Store: f.subtreeStore, fileType: tc.fileType}
 	f.bv.subtreeStore = store
 	require.NoError(t, f.utxoStore.SetBlockHeight(tip))
 	hash := f.block.Subtrees[0]
@@ -1596,38 +1616,52 @@ func laneFileLifetimeCase(t *testing.T, scheduled, toCheck, checkFails, permanen
 	scheduler, ok := f.chainStore.(interface {
 		ScheduleBlobDeletion(context.Context, *blockchainsql.ScheduleRequest) (int64, error)
 		ListScheduledBlobDeletions(context.Context, *blockchainsql.ListFilters) ([]*blockchainsql.ScheduledDeletion, int, error)
+		CancelBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType int32) error
 	})
 	require.True(t, ok)
 
-	if scheduled {
+	if tc.scheduled {
 		_, err := scheduler.ScheduleBlobDeletion(ctx, &blockchainsql.ScheduleRequest{BlobKey: hash[:], FileType: string(fileformat.FileTypeSubtree), StoreType: int32(storetypes.SUBTREESTORE), DeleteAtHeight: scheduledAt})
 		require.NoError(t, err)
 	}
 
-	if toCheck {
+	if tc.toCheck {
 		data, err := f.subtreeStore.Get(ctx, hash[:], fileformat.FileTypeSubtree)
 		require.NoError(t, err)
 		require.NoError(t, f.subtreeStore.Set(ctx, hash[:], fileformat.FileTypeSubtreeToCheck, data))
 		require.NoError(t, f.subtreeStore.Del(ctx, hash[:], fileformat.FileTypeSubtree))
 	}
 
-	if checkFails {
+	if tc.checkFails {
 		f.bv.blockchainClient = extendFailsChain{ClientI: f.bv.blockchainClient}
 	}
 
-	err := write(f)
+	if tc.promoted {
+		store.onLower = func() {
+			require.NoError(t, scheduler.CancelBlobDeletion(ctx, hash[:], string(fileformat.FileTypeSubtree), int32(storetypes.SUBTREESTORE)))
+		}
+	}
 
-	if checkFails {
-		// The file is kept for good, since the next attempt reads it and checks nothing.
+	err := tc.write(f)
+
+	// Written permanent, so a stop between the write and the check keeps the file for good.
+	require.Zero(t, store.writtenDAH)
+
+	if tc.checkFails {
+		// Kept for good: a later attempt may not check it again.
 		require.Error(t, err)
 		require.Zero(t, store.dah)
+
+		exists, existsErr := store.Exists(ctx, tc.key(f), tc.fileType)
+		require.NoError(t, existsErr)
+		require.True(t, exists)
 
 		return
 	}
 
 	require.NoError(t, err)
 
-	if permanent {
+	if tc.permanent {
 		require.Zero(t, store.dah)
 	} else {
 		require.Equal(t, tip+f.bv.settings.GlobalBlockHeightRetention, store.dah)
@@ -1637,10 +1671,13 @@ func laneFileLifetimeCase(t *testing.T, scheduled, toCheck, checkFails, permanen
 	scheduledDeletions, _, err := scheduler.ListScheduledBlobDeletions(ctx, &blockchainsql.ListFilters{Limit: 10})
 	require.NoError(t, err)
 
-	if scheduled {
+	switch {
+	case tc.promoted:
+		require.Empty(t, scheduledDeletions)
+	case tc.scheduled:
 		require.Len(t, scheduledDeletions, 1)
 		require.Equal(t, scheduledAt, scheduledDeletions[0].DeleteAtHeight)
-	} else {
+	default:
 		require.Empty(t, scheduledDeletions)
 	}
 }
