@@ -5,7 +5,9 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"net/url"
+	"runtime"
 	"testing"
 	"time"
 
@@ -185,7 +187,7 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 	put(txA[:], aerospike.BinMap{
 		fields.TxID.String():                  txA[:],
 		fields.IsCoinbase.String():            false,
-		fields.BlockIDs.String():              []interface{}{11},
+		fields.BlockIDs.String():              []interface{}{11, int64(math.MaxUint32)}, // the largest block ID is readable
 		fields.LanePosition.String():          signed(lane.Pack(3, 5)),
 		fields.ParentLanePositions.String():   []interface{}{signed(lane.Pack(2, 1))},
 		fields.Utxos.String():                 []interface{}{unspent, spent, spent, frozen},
@@ -307,6 +309,14 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 	require.Equal(t, map[string]int64{"aerospike master record": 20}, tally.Kinds)
 	require.Equal(t, map[uint8]int64{3: 17, lane.CoinbaseLane: 1}, tally.Lanes)
 	require.Equal(t, int64(14), tally.Faults())
+
+	// A scan of one partition starts one worker, however many it is given.
+	before := runtime.NumGoroutine()
+	running := 0
+	_, err = teranode_aerospike.AuditLaneCoverage(ctx, client, namespace, set, audit.NewChain(nil, 0),
+		teranode_aerospike.LaneAuditOptions{Partitions: []int{0}, Workers: 10_000, External: blobs, Progress: func(int, int64) { running = runtime.NumGoroutine() }})
+	require.NoError(t, err)
+	require.Less(t, running, before+100, "workers started beyond the one partition")
 
 	// An external transaction the audit cannot read stops it: with no store to read from, and with
 	// a read that fails other than by finding nothing.
