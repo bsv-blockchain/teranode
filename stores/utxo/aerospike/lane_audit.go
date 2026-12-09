@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"net/url"
+	"strings"
 	"sync"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
@@ -37,17 +38,27 @@ var laneAuditBins = []string{
 // data. An unspent slot is the hash alone.
 const spentUtxoSize = 68
 
+// conversionSlotMarker is the value the conversion leaves in an old spent slot whose spender
+// legacy pruning had already deleted. It is a valid position, but no record holds it.
+var conversionSlotMarker = lane.Pack(lane.BackfillLane, lane.BackfillSlotSentinel)
+
 // frozenByte fills the spending data of a frozen output (FROZEN_BYTE in teranode.lua).
 const frozenByte = 0xFF
 
-// LaneAuditTarget is the namespace and set a store URL names, as New reads them.
-func LaneAuditTarget(storeURL *url.URL) (namespace, set string) {
+// LaneAuditTarget is the namespace and set a store URL names, as New reads them. A URL that names
+// no namespace is refused.
+func LaneAuditTarget(storeURL *url.URL) (namespace, set string, err error) {
+	namespace = strings.TrimPrefix(storeURL.Path, "/")
+	if namespace == "" {
+		return "", "", errors.NewConfigurationError("[aerospike] the store URL %s names no namespace", storeURL.Redacted())
+	}
+
 	set = storeURL.Query().Get("set")
 	if set == "" {
 		set = "txmeta"
 	}
 
-	return storeURL.Path[1:], set
+	return namespace, set, nil
 }
 
 // laneAuditPartitionCount is the number of partitions an Aerospike namespace has.
@@ -313,6 +324,8 @@ func auditSlots(bins aerospike.BinMap, tally *audit.Tally) {
 			tally.Inc(audit.SlotEmpty, 1)
 		case v == lane.CheckpointSpender:
 			tally.Inc(audit.SlotCheckpoint, 1)
+		case v == conversionSlotMarker:
+			tally.Inc(audit.SlotConversionMarker, 1)
 		case lane.Valid(v):
 			tally.Inc(audit.SlotPosition, 1)
 		default:

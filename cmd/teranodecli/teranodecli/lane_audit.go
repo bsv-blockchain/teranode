@@ -181,13 +181,16 @@ func laneAuditScanFor(logger ulogger.Logger, tSettings *settings.Settings, f *la
 			return nil, err
 		}
 
+		namespace, set, err := aerospike.LaneAuditTarget(storeURL)
+		if err != nil {
+			return nil, err
+		}
+
 		return func(ctx context.Context, chain *audit.Chain) (*audit.Tally, error) {
 			client, err := util.GetAerospikeClient(logger, storeURL, tSettings)
 			if err != nil {
 				return nil, errors.NewStorageError("could not connect to aerospike", err)
 			}
-
-			namespace, set := aerospike.LaneAuditTarget(storeURL)
 
 			var done atomic.Int64
 

@@ -396,7 +396,10 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 		asl.Logger.SetLevel(asl.DEBUG)
 	}
 
-	namespace := aerospikeURL.Path[1:]
+	namespace, setName, err := LaneAuditTarget(aerospikeURL)
+	if err != nil {
+		return nil, err
+	}
 
 	client, err := util.GetAerospikeClient(logger, aerospikeURL, tSettings)
 	if err != nil {
@@ -410,8 +413,6 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	if err != nil {
 		log.Fatal("Failed to init placeholder key")
 	}
-
-	_, setName := LaneAuditTarget(aerospikeURL)
 
 	externalStoreURL, err := parseExternalStoreURL(aerospikeURL.Query().Get("externalStore"))
 	if err != nil {

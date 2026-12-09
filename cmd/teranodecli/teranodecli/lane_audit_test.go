@@ -141,6 +141,7 @@ func TestLaneAuditRefusesBeforeOpening(t *testing.T) {
 		{name: "no store", wantErr: "needs a utxostore setting"},
 		{name: "another store", store: "sqlite:///utxo", wantErr: "not sqlite"},
 		{name: "partitions past the last", store: "aerospike://localhost:3000/test", flags: []string{"--from-partition", "4095", "--partitions", "2"}, wantErr: "not within 0 to 4095"},
+		{name: "no aerospike namespace", store: "aerospike://localhost:3000", wantErr: "names no namespace"},
 		{name: "an argument", store: "utxoset://localhost/x", args: []string{"extra"}, wantErr: "takes no arguments"},
 		{name: "a height past uint32", store: "utxoset://localhost/x", flags: []string{"--from-height", "4294967296"}, wantErr: "not a block height"},
 		{name: "an unknown table", store: "utxoset://localhost/x", flags: []string{"--tables", "tx_mined,utxos"}, wantErr: "\"utxos\" is not one of"},

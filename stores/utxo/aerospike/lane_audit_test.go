@@ -75,8 +75,8 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 	put(uaerospike.CalculateKeySourceInternal(&txA, 1), aerospike.BinMap{
 		fields.TxID.String():                  txA[:],
 		fields.LanePosition.String():          signed(lane.Pack(3, 5)),
-		fields.Utxos.String():                 []interface{}{spent},
-		fields.SpendingLanePositions.String(): slots(lane.Pack(4, 10)),
+		fields.Utxos.String():                 []interface{}{spent, spent},
+		fields.SpendingLanePositions.String(): slots(lane.Pack(4, 10), lane.Pack(lane.BackfillLane, lane.BackfillSlotSentinel)),
 	})
 	put(txB[:], aerospike.BinMap{
 		fields.TxID.String():       txB[:],
@@ -132,7 +132,8 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 		partitions[i] = i
 	}
 
-	namespace, gotSet := teranode_aerospike.LaneAuditTarget(&storeURL)
+	namespace, gotSet, err := teranode_aerospike.LaneAuditTarget(&storeURL)
+	require.NoError(t, err)
 	require.Equal(t, set, gotSet)
 
 	var progressed int
@@ -156,6 +157,7 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 		audit.ParentsMalformed:     2, // D and E
 		audit.SlotPosition:         2, // A and its page
 		audit.SlotCheckpoint:       1,
+		audit.SlotConversionMarker: 1, // A's page
 		audit.SlotFrozen:           1,
 		audit.SlotEmpty:            1, // B
 		audit.SlotUnreadable:       3, // D, its page and E
@@ -180,9 +182,19 @@ func TestLaneAuditTargetDefaultsTheSet(t *testing.T) {
 	u, err := url.Parse("aerospike://host:3000/utxo-store")
 	require.NoError(t, err)
 
-	namespace, set := teranode_aerospike.LaneAuditTarget(u)
+	namespace, set, err := teranode_aerospike.LaneAuditTarget(u)
+	require.NoError(t, err)
 	require.Equal(t, "utxo-store", namespace)
 	require.Equal(t, "txmeta", set)
+
+	// A URL naming no namespace is refused, not read past its end.
+	for _, noNamespace := range []string{"aerospike://host:3000", "aerospike://host:3000/"} {
+		u, err = url.Parse(noNamespace)
+		require.NoError(t, err)
+
+		_, _, err = teranode_aerospike.LaneAuditTarget(u)
+		require.ErrorContains(t, err, "names no namespace", noNamespace)
+	}
 }
 
 func TestAuditLaneCoverageRefusesBadPartitions(t *testing.T) {

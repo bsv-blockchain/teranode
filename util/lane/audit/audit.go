@@ -42,12 +42,13 @@ const (
 
 // What the slot of a spent output holds: the spender's position.
 const (
-	SlotPosition   Count = "spent slot: spender position"
-	SlotCheckpoint Count = "spent slot: checkpoint marker (spender stored no record)"
-	SlotEmpty      Count = "spent slot: empty"
-	SlotFrozen     Count = "spent slot: frozen output, not a spend"
-	SlotInvalid    Count = "spent slot: not a position or the marker (FAULT)"
-	SlotUnreadable Count = "spent slot: record whose slot bin is unreadable (FAULT)"
+	SlotPosition         Count = "spent slot: spender position"
+	SlotCheckpoint       Count = "spent slot: checkpoint marker (spender stored no record)"
+	SlotConversionMarker Count = "spent slot: conversion marker (spender pruned before the conversion)"
+	SlotEmpty            Count = "spent slot: empty"
+	SlotFrozen           Count = "spent slot: frozen output, not a spend"
+	SlotInvalid          Count = "spent slot: not a position or the marker (FAULT)"
+	SlotUnreadable       Count = "spent slot: record whose slot bin is unreadable (FAULT)"
 )
 
 // Aerospike page records and moves still owed.
@@ -419,7 +420,7 @@ func (t *Tally) Report(w io.Writer, samples []Sample) error {
 var reportOrder = []Count{
 	OwnNone, OwnInvalid, OwnLane, OwnCoinbaseLane, OwnCoinbaseLaneWrong, OwnCoinbaseLaneNotCB, OwnCoinbaseElsewhere, OwnConversionLane,
 	ParentsNotApplicable, ParentsMissing, ParentsMalformed, ParentsPresent,
-	SlotPosition, SlotCheckpoint, SlotEmpty, SlotFrozen, SlotInvalid, SlotUnreadable,
+	SlotPosition, SlotCheckpoint, SlotConversionMarker, SlotEmpty, SlotFrozen, SlotInvalid, SlotUnreadable,
 	PageWithOwn, PageWithoutOwn, PageInvalidOwn, OwedMoves, Unrecognised,
 	CoinWithPosition, CoinWithoutPosition, CoinInvalid, JournalWithPosition, JournalWithoutPosition, JournalInvalid,
 	CoverNoOwn, CoverUnmined, CoverOffMain, CoverBlockZero, CoverCoinbase, CoverBelowWalk, CoverQueued, CoverCoinSkipped, CoverCoinQueued, CoverCovered, CoverNoRows, CoverMissed, CoverBadRow,
