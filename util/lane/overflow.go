@@ -133,7 +133,7 @@ var errOverflowRecent = errors.NewProcessingError("lane index: this row's hole d
 // row returns the spilled row r with its hole data, from the cache or read from the store. wait bounds
 // a joiner's wait and the context of the read; the first caller also converts and parses the rows the
 // read returned, which can take it past wait. Lookups of one row share one read.
-func (o *Overflow) row(r *indexRow, wait time.Duration) (*indexRow, error) {
+func (o *Overflow) row(ctx context.Context, r *indexRow, wait time.Duration) (*indexRow, error) {
 	key := rowKey{blockID: r.blockID, lane: r.lane, first: r.first}
 
 	o.mu.Lock()
@@ -153,8 +153,8 @@ func (o *Overflow) row(r *indexRow, wait time.Duration) (*indexRow, error) {
 		return nil, errOverflowRecent
 	}
 
-	// A lookup out of time neither reads nor marks the row failed.
-	if wait <= 0 {
+	// A lookup out of time, or whose caller is done, neither reads nor marks the row failed.
+	if wait <= 0 || ctx.Err() != nil {
 		o.mu.Unlock()
 
 		return nil, errOverflowNoTime
@@ -171,6 +171,8 @@ func (o *Overflow) row(r *indexRow, wait time.Duration) (*indexRow, error) {
 			return f.row, f.err
 		case <-timer.C:
 			return nil, errors.NewProcessingError("lane index: waited %s for block %d lane %d row %d", wait, r.blockID, r.lane, r.first)
+		case <-ctx.Done():
+			return nil, errors.NewProcessingError("lane index: stopped waiting for block %d lane %d row %d", r.blockID, r.lane, r.first, ctx.Err())
 		}
 	}
 
@@ -180,7 +182,7 @@ func (o *Overflow) row(r *indexRow, wait time.Duration) (*indexRow, error) {
 
 	var failed bool
 
-	f.row, failed, f.err = o.load(r, wait)
+	f.row, failed, f.err = o.load(ctx, r, wait)
 
 	o.mu.Lock()
 	delete(o.inflight, key)
@@ -207,8 +209,8 @@ func (o *Overflow) row(r *indexRow, wait time.Duration) (*indexRow, error) {
 // failed is whether the row should be taken as failed: the store answered with an error before the
 // deadline, or its rows do not match r. A read that ran out of time is never failed, since whose time
 // ran out, the caller's or the store's, cannot be told.
-func (o *Overflow) load(r *indexRow, wait time.Duration) (row *indexRow, failed bool, err error) {
-	ctx, cancel := context.WithTimeout(context.Background(), wait)
+func (o *Overflow) load(caller context.Context, r *indexRow, wait time.Duration) (row *indexRow, failed bool, err error) {
+	ctx, cancel := context.WithTimeout(caller, wait)
 	defer cancel()
 
 	select {

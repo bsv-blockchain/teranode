@@ -897,7 +897,7 @@ func TestQuickValidatedBlockCommit(t *testing.T) {
 		v := r.MainView()
 
 		for i, pos := range positions {
-			require.True(t, v.Lookup(pos).Mined, "transaction %d of the quick-validated block is mined", i)
+			require.True(t, v.Lookup(context.Background(), pos).Mined, "transaction %d of the quick-validated block is mined", i)
 		}
 
 		judge := r.PruneJudge(lanereader.PruneStoreUtxoset, bv.settings.GlobalBlockHeightRetention)

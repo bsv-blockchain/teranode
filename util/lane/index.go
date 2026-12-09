@@ -3,6 +3,7 @@ package lane
 import (
 	"bytes"
 	"cmp"
+	"context"
 	"math/bits"
 	"slices"
 	"sync"
@@ -387,12 +388,12 @@ type IndexSnapshot struct {
 
 // resident returns r with its hole data: r itself, or, for a spilled row, the row read back
 // through the overflow.
-func (s *IndexSnapshot) resident(r *indexRow) (*indexRow, error) {
+func (s *IndexSnapshot) resident(ctx context.Context, r *indexRow) (*indexRow, error) {
 	if !r.spilled {
 		return r, nil
 	}
 
-	return s.over.row(r, overflowLookupTimeout)
+	return s.over.row(ctx, r, overflowLookupTimeout)
 }
 
 // IndexStats is the index's size, for the metrics.
@@ -577,8 +578,9 @@ func (s *IndexSnapshot) ViewOfIDs(ids map[uint32]bool) *ChainView {
 }
 
 // Lookup answers whether the chain holds a block that took the packed lane position pos, and
-// which. A pos that is not a valid lane position is not mined.
-func (v *ChainView) Lookup(pos uint64) Answer {
+// which. A pos that is not a valid lane position is not mined. ctx bounds only the reads of spilled
+// rows, beside their own time limit.
+func (v *ChainView) Lookup(ctx context.Context, pos uint64) Answer {
 	if !Valid(pos) {
 		return Answer{}
 	}
@@ -629,13 +631,13 @@ func (v *ChainView) Lookup(pos uint64) Answer {
 		return a
 	}
 
-	return v.lookupSpilled(ls, p)
+	return v.lookupSpilled(ctx, ls, p)
 }
 
 // lookupSpilled answers p from the spilled rows of the chain that cover it, reading each back, once no
 // held row took p. Its reads share one overflowLookupTimeout. It answers ViaUnread when a row could not
 // be read and no other row took p.
-func (v *ChainView) lookupSpilled(ls *laneState, p uint64) Answer {
+func (v *ChainView) lookupSpilled(ctx context.Context, ls *laneState, p uint64) Answer {
 	var (
 		a      Answer
 		unread bool
@@ -653,7 +655,7 @@ func (v *ChainView) lookupSpilled(ls *laneState, p uint64) Answer {
 			return true
 		}
 
-		full, err := v.snap.over.row(r, time.Until(deadline))
+		full, err := v.snap.over.row(ctx, r, time.Until(deadline))
 		if err != nil {
 			unread = true
 
@@ -683,7 +685,7 @@ func (v *ChainView) lookupSpilled(ls *laneState, p uint64) Answer {
 // coinbase loaded without RowsPending has complete rows: none from before the coinbase lane, or its
 // coinbase's row since. judged is false when a spilled row the count needs could not be read back;
 // the counts are then zero.
-func (v *ChainView) TakenBefore(id uint32) (byRow, byFloor uint64, hasRows, judged bool) {
+func (v *ChainView) TakenBefore(ctx context.Context, id uint32) (byRow, byFloor uint64, hasRows, judged bool) {
 	b, ok := v.snap.blocks[id]
 	if !ok || !b.hasRows || b.folded {
 		return 0, 0, false, true
@@ -696,7 +698,7 @@ func (v *ChainView) TakenBefore(id uint32) (byRow, byFloor uint64, hasRows, judg
 			continue
 		}
 
-		ownRow, err := v.snap.resident(own)
+		ownRow, err := v.snap.resident(ctx, own)
 		if err != nil {
 			return 0, 0, true, false
 		}
@@ -717,7 +719,7 @@ func (v *ChainView) TakenBefore(id uint32) (byRow, byFloor uint64, hasRows, judg
 				continue
 			}
 
-			full, err := v.snap.resident(r)
+			full, err := v.snap.resident(ctx, r)
 			if err != nil {
 				return 0, 0, true, false
 			}
@@ -734,7 +736,7 @@ func (v *ChainView) TakenBefore(id uint32) (byRow, byFloor uint64, hasRows, judg
 // never one: a block there is a new tip block validation loaded before the follower moved, or a
 // fork about to become the main chain. judged is false when no such block was found and a spilled
 // row of one could not be read back.
-func (s *IndexSnapshot) TakenOffMain(pos uint64, height uint32) (taken, judged bool) {
+func (s *IndexSnapshot) TakenOffMain(ctx context.Context, pos uint64, height uint32) (taken, judged bool) {
 	if height > s.tipHeight {
 		return false, true
 	}
@@ -758,7 +760,7 @@ func (s *IndexSnapshot) TakenOffMain(pos uint64, height uint32) (taken, judged b
 			return true
 		}
 
-		if !s.rowTakes(r, p, &unread) {
+		if !s.rowTakes(ctx, r, p, &unread) {
 			return true
 		}
 
@@ -772,13 +774,13 @@ func (s *IndexSnapshot) TakenOffMain(pos uint64, height uint32) (taken, judged b
 
 // rowTakes reports whether row r took p, reading a spilled row back; one that cannot be read sets
 // *unread and reports false.
-func (s *IndexSnapshot) rowTakes(r *indexRow, p uint64, unread *bool) bool {
+func (s *IndexSnapshot) rowTakes(ctx context.Context, r *indexRow, p uint64, unread *bool) bool {
 	taken, known := r.takes(p)
 	if known {
 		return taken
 	}
 
-	full, err := s.resident(r)
+	full, err := s.resident(ctx, r)
 	if err != nil {
 		*unread = true
 
@@ -803,7 +805,7 @@ func (s *IndexSnapshot) ForkAt(height uint32) bool {
 // pos, with its height: a fork block, such as one a reorg replaced. The pruner's lane rule uses it to
 // tell a spender only a fork block took from one no block took. judged is false when none was found
 // and a spilled row of a loaded block off the main chain could not be read back.
-func (s *IndexSnapshot) OffMainTaker(pos uint64) (id, height uint32, ok, judged bool) {
+func (s *IndexSnapshot) OffMainTaker(ctx context.Context, pos uint64) (id, height uint32, ok, judged bool) {
 	if !Valid(pos) {
 		return 0, 0, false, true
 	}
@@ -823,7 +825,7 @@ func (s *IndexSnapshot) OffMainTaker(pos uint64) (id, height uint32, ok, judged 
 		}
 
 		b, loaded := s.blocks[r.blockID]
-		if !loaded || !s.rowTakes(r, p, &unread) {
+		if !loaded || !s.rowTakes(ctx, r, p, &unread) {
 			return true
 		}
 
@@ -1538,7 +1540,7 @@ func (x *Index) foldDue(due []*indexBlockState) (map[uint8]*laneFold, error) {
 
 			if r.spilled {
 				var err error
-				if full, err = x.over.row(r, x.over.timeout); err != nil {
+				if full, err = x.over.row(context.Background(), r, x.over.timeout); err != nil {
 					return nil, errors.NewProcessingError("lane index: folding block %d", b.ID, err)
 				}
 			}

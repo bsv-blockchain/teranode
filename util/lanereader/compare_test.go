@@ -1,6 +1,7 @@
 package lanereader
 
 import (
+	"context"
 	"math/rand/v2"
 	"sync"
 	"sync/atomic"
@@ -85,7 +86,7 @@ func BenchmarkCompareHeightParallel(b *testing.B) {
 
 	for i := range probes {
 		pos := lane.Pack(uint8(rng.IntN(lanes)), uint64(rng.IntN(perBlock*blocks))+1) //nolint:gosec // lanes fits a byte
-		a := v.Lookup(pos)
+		a := v.Lookup(context.Background(), pos)
 
 		height := a.Height
 		if a.Via == lane.ViaFloor {
@@ -101,9 +102,9 @@ func BenchmarkCompareHeightParallel(b *testing.B) {
 	disagreeHeight := s.TipHeight() + 1
 
 	for _, p := range probes[:1_000] {
-		kind, _ := classifyHeight(s, p.pos, v.Lookup(p.pos), true, p.height)
+		kind, _ := classifyHeight(context.Background(), s, p.pos, v.Lookup(context.Background(), p.pos), true, p.height)
 		require.Equal(b, KindAgree, kind)
-		kind, _ = classifyHeight(s, p.pos, v.Lookup(p.pos), true, disagreeHeight)
+		kind, _ = classifyHeight(context.Background(), s, p.pos, v.Lookup(context.Background(), p.pos), true, disagreeHeight)
 		require.Equal(b, KindDifferentBlock, kind)
 	}
 
@@ -125,7 +126,7 @@ func BenchmarkCompareHeightParallel(b *testing.B) {
 						height = disagreeHeight
 					}
 
-					r.CompareHeight(ReaderValidator, chainhash.Hash{}, p.pos, true, height)
+					r.CompareHeight(context.Background(), ReaderValidator, chainhash.Hash{}, p.pos, true, height)
 					i++
 				}
 			})
@@ -155,7 +156,7 @@ func TestDisagreementLogIsRateLimited(t *testing.T) {
 	r.idx.Store(idx)
 
 	for range 20 {
-		r.CompareHeight(ReaderValidator, chainhash.Hash{}, lane.Pack(2, 7), false, 0) // lanes_only
+		r.CompareHeight(context.Background(), ReaderValidator, chainhash.Hash{}, lane.Pack(2, 7), false, 0) // lanes_only
 	}
 
 	require.Equal(t, int64(5), logger.warns.Load(), "the first five, then none within the minute")
@@ -167,7 +168,7 @@ func TestDisagreementLogIsRateLimited(t *testing.T) {
 	g.(*logGate).last.Store(time.Now().Add(-59 * time.Second).UnixNano())
 
 	for range 20 {
-		r.CompareHeight(ReaderValidator, chainhash.Hash{}, lane.Pack(2, 7), false, 0)
+		r.CompareHeight(context.Background(), ReaderValidator, chainhash.Hash{}, lane.Pack(2, 7), false, 0)
 	}
 
 	require.Equal(t, int64(5), logger.warns.Load(), "nothing within the minute")
@@ -176,7 +177,7 @@ func TestDisagreementLogIsRateLimited(t *testing.T) {
 	g.(*logGate).last.Store(time.Now().Add(-61 * time.Second).UnixNano())
 
 	for range 20 {
-		r.CompareHeight(ReaderValidator, chainhash.Hash{}, lane.Pack(2, 7), false, 0)
+		r.CompareHeight(context.Background(), ReaderValidator, chainhash.Hash{}, lane.Pack(2, 7), false, 0)
 	}
 
 	require.Equal(t, int64(6), logger.warns.Load(), "one more a minute later")
@@ -204,7 +205,7 @@ func TestLookupTimesASampleOfLookups(t *testing.T) {
 	const lookups = 64 * 200
 
 	for range lookups {
-		r.lookup(r.MainView(), lane.Pack(1, 1))
+		r.lookup(context.Background(), r.MainView(), lane.Pack(1, 1))
 	}
 
 	// One in 64: about 200 of 12,800, the rate the hot path's cost was measured at.
@@ -231,10 +232,10 @@ func TestFloorAnswerDoesNotAgreeWithAnUnloadedBlock(t *testing.T) {
 
 	require.NoError(t, idx.SetTip(benchBlockHash(4)))
 	r.idx.Store(idx)
-	require.Equal(t, lane.ViaFloor, r.MainView().Lookup(lane.Pack(2, 7)).Via)
+	require.Equal(t, lane.ViaFloor, r.MainView().Lookup(context.Background(), lane.Pack(2, 7)).Via)
 
 	requireCounted(t, ReaderBlockParent, KindNotLoaded, lane.ViaFloor, func() {
-		r.CompareBlocks(ReaderBlockParent, r.MainView(), chainhash.Hash{}, lane.Pack(2, 7), []uint32{999})
+		r.CompareBlocks(context.Background(), ReaderBlockParent, r.MainView(), chainhash.Hash{}, lane.Pack(2, 7), []uint32{999})
 	})
 }
 
@@ -275,11 +276,11 @@ func TestSeededRowAgainstTheSeedersStandInBlock(t *testing.T) {
 		}
 
 		for _, c := range cases {
-			require.Equal(t, c.want, classifyBlocks(v, v.Lookup(c.pos), c.today), "%s, genesis loaded %t", c.name, genesisLoaded)
+			require.Equal(t, c.want, classifyBlocks(v, v.Lookup(context.Background(), c.pos), c.today), "%s, genesis loaded %t", c.name, genesisLoaded)
 		}
 
 		requireCounted(t, ReaderBlockParent, KindSeeded, lane.ViaRow, func() {
-			r.CompareBlocks(ReaderBlockParent, v, chainhash.Hash{}, seeded, []uint32{0})
+			r.CompareBlocks(context.Background(), ReaderBlockParent, v, chainhash.Hash{}, seeded, []uint32{0})
 		})
 	}
 }
@@ -312,7 +313,7 @@ func TestDisagreementLogHoldsItsFiveLinesUnderConcurrentChecks(t *testing.T) {
 				<-start
 
 				for range 4 {
-					r.CompareHeight(ReaderValidator, chainhash.Hash{}, lane.Pack(2, 7), false, 0) // lanes_only
+					r.CompareHeight(context.Background(), ReaderValidator, chainhash.Hash{}, lane.Pack(2, 7), false, 0) // lanes_only
 				}
 			}()
 		}
@@ -339,11 +340,11 @@ func TestCompareBlocksDoesNotAllocate(t *testing.T) {
 	ids := []uint32{1}
 
 	requireCounted(t, ReaderValidator, KindAgree, lane.ViaRow, func() {
-		r.CompareBlocks(ReaderValidator, v, chainhash.Hash{}, lane.Pack(2, 7), ids)
+		r.CompareBlocks(context.Background(), ReaderValidator, v, chainhash.Hash{}, lane.Pack(2, 7), ids)
 	})
 
 	require.Zero(t, testing.AllocsPerRun(1_000, func() {
-		r.CompareBlocks(ReaderValidator, v, chainhash.Hash{}, lane.Pack(2, 7), ids)
+		r.CompareBlocks(context.Background(), ReaderValidator, v, chainhash.Hash{}, lane.Pack(2, 7), ids)
 	}))
 }
 
@@ -364,6 +365,6 @@ func BenchmarkCompareBlocks(b *testing.B) {
 	b.ReportAllocs()
 
 	for b.Loop() {
-		r.CompareBlocks(ReaderValidator, v, chainhash.Hash{}, lane.Pack(2, 7), ids)
+		r.CompareBlocks(context.Background(), ReaderValidator, v, chainhash.Hash{}, lane.Pack(2, 7), ids)
 	}
 }

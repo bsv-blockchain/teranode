@@ -1,6 +1,8 @@
 package validator
 
 import (
+	"context"
+
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
 )
@@ -20,7 +22,7 @@ type parentShadow struct {
 
 // compare answers parent, at lane position pos, beside today's answer: mined at height, or not. A
 // coinbase parent outside the coinbase lane is counted as one, not compared (lanereader.KindCoinbase).
-func (s *parentShadow) compare(reader string, parent chainhash.Hash, pos uint64, coinbase, mined bool, height uint32) {
+func (s *parentShadow) compare(ctx context.Context, reader string, parent chainhash.Hash, pos uint64, coinbase, mined bool, height uint32) {
 	if s.reader == nil || s.repeat(parent) {
 		return
 	}
@@ -31,7 +33,7 @@ func (s *parentShadow) compare(reader string, parent chainhash.Hash, pos uint64,
 		return
 	}
 
-	s.reader.CompareHeight(reader, parent, pos, mined, height)
+	s.reader.CompareHeight(ctx, reader, parent, pos, mined, height)
 }
 
 // repeat reports whether parent was seen before, and records it.

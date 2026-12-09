@@ -382,8 +382,8 @@ func TestPruneJudgeEachReason(t *testing.T) {
 func TestPruneJudgeBelowTheFloor(t *testing.T) {
 	r := newPruneIndex(t, 100).at(20, laneRows(t, 7, 500)).at(30, laneRows(t, 9, 40)).build(300)
 
-	require.Equal(t, lane.ViaFloor, r.MainView().Lookup(lane.Pack(7, 500)).Via)
-	require.Equal(t, lane.ViaFloor, r.MainView().Lookup(lane.Pack(9, 40)).Via)
+	require.Equal(t, lane.ViaFloor, r.MainView().Lookup(context.Background(), lane.Pack(7, 500)).Via)
+	require.Equal(t, lane.ViaFloor, r.MainView().Lookup(context.Background(), lane.Pack(9, 40)).Via)
 
 	j := r.PruneJudge(PruneStoreAerospike, 288)
 	require.Equal(t, PruneVerdict{PruneDelete, ReasonSettled}, j.Judge(TodayDelete, candidate(lane.Pack(7, 500), lane.Pack(9, 40))))
@@ -408,48 +408,93 @@ func TestPruneJudgeNoRows(t *testing.T) {
 	require.Equal(t, PruneVerdict{PruneKeep, ReasonSpenderUnmined}, j.Judge(TodayDelete, candidate(lane.Pack(7, 500), lane.Pack(9, 40))))
 }
 
-// TestUnreadRowCannotJudge: a spilled row whose hole data cannot be read back makes the pruner, the
-// shadow comparison and the stuck-flag check answer "cannot judge", never mined or unmined.
+// TestUnreadRowCannotJudge: a spilled row whose hole data cannot be read back, because the store
+// refuses or the caller is done, makes the pruner, the shadow comparisons and the stuck-flag check
+// answer "cannot judge", never mined or unmined.
 func TestUnreadRowCannotJudge(t *testing.T) {
 	t.Cleanup(func() { current.Store(nil) })
 
-	p := newPruneIndex(t, 100).at(150, laneRows(t, 7, 500)).at(250, laneRows(t, 9, 39, 41, 42)).fork(5000, 249, 250, laneRows(t, 11, 60, 62))
-	p.over = lane.NewOverflow(0, func(context.Context, uint32) ([]lane.MapRow, error) {
-		return nil, errors.NewServiceError("the blockchain service is down")
-	}, time.Second)
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
 
-	r := p.build(300)
-	current.Store(r)
+	for _, tc := range []struct {
+		name    string
+		refuses bool
+		ctx     context.Context
+	}{
+		{name: "the store refuses the read", refuses: true, ctx: context.Background()},
+		{name: "the caller is done before the read", ctx: cancelled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newPruneIndex(t, 100).at(150, laneRows(t, 7, 500)).at(250, laneRows(t, 9, 39, 41, 42)).fork(5000, 249, 250, laneRows(t, 11, 60, 62))
+			p.over = lane.NewOverflow(0, func(_ context.Context, id uint32) ([]lane.MapRow, error) {
+				if tc.refuses {
+					return nil, errors.NewServiceError("the blockchain service is down")
+				}
 
-	// 41 is above the row's first hole, 40, so the lookup needs the spilled hole data.
-	require.Equal(t, lane.Answer{Via: lane.ViaUnread}, r.MainView().Lookup(lane.Pack(9, 41)))
+				return p.rowsOf(id), nil
+			}, time.Second)
 
-	j := r.PruneJudge(PruneStoreUtxoset, 288)
-	require.Equal(t, PruneVerdict{PruneCannotJudge, ReasonNotLoaded}, j.Judge(TodayDelete, candidate(lane.Pack(7, 500), lane.Pack(9, 41))))
+			r := p.build(300)
+			current.Store(r)
 
-	mined, reason := r.MinedOnMainChain(lane.Pack(9, 41))
-	require.False(t, mined)
-	require.Equal(t, "not_loaded", reason)
+			// 41 is above the row's first hole, 40, so the lookup needs the spilled hole data.
+			require.Equal(t, lane.Answer{Via: lane.ViaUnread}, r.MainView().Lookup(tc.ctx, lane.Pack(9, 41)))
 
-	requireCounted(t, ReaderValidator, KindNotLoaded, lane.ViaUnread, func() {
-		r.CompareHeight(ReaderValidator, spenderHash, lane.Pack(9, 41), false, 0)
-	})
+			requireCounted(t, ReaderValidator, KindNotLoaded, lane.ViaUnread, func() {
+				r.CompareHeight(tc.ctx, ReaderValidator, spenderHash, lane.Pack(9, 41), false, 0)
+			})
 
-	// Today says mined at 250; the main chain has no row, and the fork block at 250 cannot be read.
-	requireCounted(t, ReaderValidator, KindNotLoaded, lane.ViaUnread, func() {
-		r.CompareHeight(ReaderValidator, spenderHash, lane.Pack(11, 62), true, 250)
-	})
+			// Today says mined at 250; the main chain has no row, and the fork block at 250 cannot be read.
+			requireCounted(t, ReaderValidator, KindNotLoaded, lane.ViaUnread, func() {
+				r.CompareHeight(tc.ctx, ReaderValidator, spenderHash, lane.Pack(11, 62), true, 250)
+			})
 
-	requireCounted(t, ReaderBlockParent, KindNotLoaded, lane.ViaUnread, func() {
-		r.CompareBlocks(ReaderBlockParent, r.MainView(), spenderHash, lane.Pack(9, 41), []uint32{250})
-	})
+			requireCounted(t, ReaderBlockParent, KindNotLoaded, lane.ViaUnread, func() {
+				r.CompareBlocks(tc.ctx, ReaderBlockParent, r.MainView(), spenderHash, lane.Pack(9, 41), []uint32{250})
+			})
 
-	requireCounted(t, ReaderBlockDuplicate, KindNotLoaded, lane.ViaUnread, func() {
-		r.compareDuplicates(r.MainView(), KindNotReady, spenderHash, 250, false)
-	})
+			requireCounted(t, ReaderBlockDuplicate, KindNotLoaded, lane.ViaUnread, func() {
+				r.compareDuplicates(tc.ctx, r.MainView(), KindNotReady, spenderHash, 250, false)
+			})
 
-	// Below the first hole the entry answers without a read.
-	require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaRow, BlockID: 250, Height: 250}, r.MainView().Lookup(lane.Pack(9, 39)))
+			// Below the first hole the entry answers without a read.
+			require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaRow, BlockID: 250, Height: 250}, r.MainView().Lookup(tc.ctx, lane.Pack(9, 39)))
+
+			if !tc.refuses {
+				require.Equal(t, []uint64{0, 0}, []uint64{p.over.Stats().Loads, p.over.Stats().Failures}, "a caller that is done neither reads nor marks a row failed")
+				require.True(t, r.MainView().Lookup(context.Background(), lane.Pack(9, 41)).Mined, "the row reads back for a caller with time")
+
+				return
+			}
+
+			j := r.PruneJudge(PruneStoreUtxoset, 288)
+			require.Equal(t, PruneVerdict{PruneCannotJudge, ReasonNotLoaded}, j.Judge(TodayDelete, candidate(lane.Pack(7, 500), lane.Pack(9, 41))))
+
+			mined, reason := r.MinedOnMainChain(lane.Pack(9, 41))
+			require.False(t, mined)
+			require.Equal(t, "not_loaded", reason)
+		})
+	}
+}
+
+// rowsOf returns the rows the index was given for block id, as the blockchain store returns them.
+func (p *pruneIndex) rowsOf(id uint32) []lane.MapRow {
+	var all []lane.MapRow
+
+	for _, rows := range p.took[id] {
+		all = append(all, rows...)
+	}
+
+	for _, f := range p.forks {
+		if f.id == id {
+			for _, rows := range f.rows {
+				all = append(all, rows...)
+			}
+		}
+	}
+
+	return all
 }
 
 func TestPruneJudgeNotReady(t *testing.T) {

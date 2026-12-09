@@ -1,6 +1,7 @@
 package lanereader
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -395,7 +396,7 @@ func (j *PruneJudge) position(spender bool, pos uint64, coinbase bool) (pruneRea
 		return reasonNoPosition, lane.Answer{}
 	}
 
-	a := j.snap.Main().Lookup(pos)
+	a := j.snap.Main().Lookup(context.Background(), pos)
 	j.vias[a.Via]++
 
 	switch a.Via {
@@ -414,7 +415,7 @@ func (j *PruneJudge) position(spender bool, pos uint64, coinbase bool) (pruneRea
 		return unsettledBase(spender) + kindShallow, a
 	}
 
-	switch _, _, ok, judged := j.snap.OffMainTaker(pos); {
+	switch _, _, ok, judged := j.snap.OffMainTaker(context.Background(), pos); {
 	case ok:
 		return unsettledBase(spender) + kindOffChain, a
 	case !judged:

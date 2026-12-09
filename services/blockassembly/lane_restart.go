@@ -656,7 +656,7 @@ func (j *laneJudge) outcome(rec *utxo.LaneWindowRecord) string {
 		return laneRecConflicting
 	}
 
-	a := j.view.Lookup(rec.LanePosition)
+	a := j.view.Lookup(context.Background(), rec.LanePosition)
 
 	switch {
 	case a.Via == lane.ViaUnread:

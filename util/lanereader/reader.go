@@ -279,7 +279,7 @@ func (r *Reader) MinedOnMainChain(pos uint64) (mined bool, reason string) {
 		return false, "no_position"
 	}
 
-	switch a := v.Lookup(pos); {
+	switch a := v.Lookup(context.Background(), pos); {
 	case a.Via == lane.ViaUnread:
 		return false, "not_loaded"
 	case !a.Mined:

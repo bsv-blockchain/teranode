@@ -169,24 +169,24 @@ func TestOverflowAnswersAsHeld(t *testing.T) {
 				for _, l := range []uint8{3, 4, 5} {
 					for p := uint64(1); p <= 2200; p++ {
 						pos := Pack(l, p)
-						require.Equal(t, refSnap.Main().Lookup(pos), snap.Main().Lookup(pos), "lane %d position %d on the main chain", l, p)
-						require.Equal(t, refFork.Lookup(pos), fork.Lookup(pos), "lane %d position %d on the fork", l, p)
+						require.Equal(t, refSnap.Main().Lookup(context.Background(), pos), snap.Main().Lookup(context.Background(), pos), "lane %d position %d on the main chain", l, p)
+						require.Equal(t, refFork.Lookup(context.Background(), pos), fork.Lookup(context.Background(), pos), "lane %d position %d on the fork", l, p)
 
-						refTaken, _ := refSnap.TakenOffMain(pos, 3)
-						taken, judged := snap.TakenOffMain(pos, 3)
+						refTaken, _ := refSnap.TakenOffMain(context.Background(), pos, 3)
+						taken, judged := snap.TakenOffMain(context.Background(), pos, 3)
 						require.True(t, judged)
 						require.Equal(t, refTaken, taken)
 
-						refID, refHeight, refOK, _ := refSnap.OffMainTaker(pos)
-						id, height, ok, judged := snap.OffMainTaker(pos)
+						refID, refHeight, refOK, _ := refSnap.OffMainTaker(context.Background(), pos)
+						id, height, ok, judged := snap.OffMainTaker(context.Background(), pos)
 						require.True(t, judged)
 						require.Equal(t, []any{refID, refHeight, refOK}, []any{id, height, ok})
 					}
 				}
 
 				for _, id := range []uint32{2, 3, 5, 6, 103} {
-					refRow, refFloor, refHas, _ := refFork.TakenBefore(id)
-					byRow, byFloor, has, judged := fork.TakenBefore(id)
+					refRow, refFloor, refHas, _ := refFork.TakenBefore(context.Background(), id)
+					byRow, byFloor, has, judged := fork.TakenBefore(context.Background(), id)
 					require.True(t, judged)
 					require.Equal(t, []any{refRow, refFloor, refHas}, []any{byRow, byFloor, has}, "block %d", id)
 				}
@@ -222,21 +222,21 @@ func TestOverflowReadsARowOncePerRow(t *testing.T) {
 	v := c.main()
 
 	for p := uint64(1); p <= 10; p++ {
-		require.Equal(t, ViaRow, v.Lookup(Pack(3, p)).Via)
+		require.Equal(t, ViaRow, v.Lookup(context.Background(), Pack(3, p)).Via)
 	}
 
 	require.Zero(t, c.store.readsOf(1), "a lookup below the first hole ends at the entry")
 
 	for p := uint64(11); p <= 10_000; p++ {
-		require.Equal(t, (p-1)%5 != 0 || p == 10_000, v.Lookup(Pack(3, p)).Mined, "position %d", p)
+		require.Equal(t, (p-1)%5 != 0 || p == 10_000, v.Lookup(context.Background(), Pack(3, p)).Mined, "position %d", p)
 	}
 
 	require.Equal(t, 1, c.store.readsOf(1), "about 2,000 parents in the row, one read")
 
 	// Two rows taking turns under a cache that holds one read each again; one at a time reads once.
-	v.Lookup(Pack(4, 20))
-	v.Lookup(Pack(3, 20))
-	v.Lookup(Pack(4, 20))
+	v.Lookup(context.Background(), Pack(4, 20))
+	v.Lookup(context.Background(), Pack(3, 20))
+	v.Lookup(context.Background(), Pack(4, 20))
 	require.Equal(t, 2, c.store.readsOf(1))
 	require.Equal(t, 2, c.store.readsOf(2))
 }
@@ -266,13 +266,13 @@ func TestOverflowKeepsTheNewestRows(t *testing.T) {
 	require.Equal(t, 2, snap.Stats().Spilled)
 	require.Equal(t, oneBlock, snap.Stats().HoleBytes)
 
-	require.False(t, c.main().Lookup(Pack(3, 2_016)).Mined)
+	require.False(t, c.main().Lookup(context.Background(), Pack(3, 2_016)).Mined)
 	require.Zero(t, c.store.readsOf(3), "the newest block's row is held")
 
-	require.False(t, c.main().Lookup(Pack(3, 16)).Mined)
+	require.False(t, c.main().Lookup(context.Background(), Pack(3, 16)).Mined)
 	require.Equal(t, 1, c.store.readsOf(1), "the oldest block's row was spilled")
 
-	_, _, _, judged := held.Main().TakenBefore(2)
+	_, _, _, judged := held.Main().TakenBefore(context.Background(), 2)
 	require.True(t, judged)
 	require.Zero(t, c.store.readsOf(2), "the snapshot published before block 2 spilled still holds its row")
 
@@ -316,7 +316,7 @@ func TestOverflowJoinerWaitsItsOwnTime(t *testing.T) {
 	first := make(chan error, 1)
 
 	go func() {
-		_, err := o.row(r, time.Minute)
+		_, err := o.row(context.Background(), r, time.Minute)
 		first <- err
 	}()
 
@@ -328,9 +328,18 @@ func TestOverflowJoinerWaitsItsOwnTime(t *testing.T) {
 	}, 5*time.Second, time.Millisecond)
 
 	start := time.Now()
-	_, err = o.row(r, 20*time.Millisecond)
+	_, err = o.row(context.Background(), r, 20*time.Millisecond)
 	require.Error(t, err)
 	require.Less(t, time.Since(start), time.Second, "the joiner waited about its own 20 ms, not the first caller's minute")
+
+	// A joiner whose caller is done stops waiting at once, whatever its own wait.
+	done, stop := context.WithCancel(context.Background())
+	time.AfterFunc(20*time.Millisecond, stop)
+
+	start = time.Now()
+	_, err = o.row(done, r, time.Minute)
+	require.Error(t, err)
+	require.Less(t, time.Since(start), time.Second, "the joiner stopped when its caller was done")
 
 	close(release)
 	require.NoError(t, <-first)
@@ -340,7 +349,7 @@ func TestOverflowJoinerWaitsItsOwnTime(t *testing.T) {
 	other, err := loadRow(2, rows[0])
 	require.NoError(t, err)
 
-	_, err = o.row(other.spilledCopy(), 0)
+	_, err = o.row(context.Background(), other.spilledCopy(), 0)
 	require.Error(t, err)
 	stats := o.Stats()
 	require.Equal(t, []uint64{1, 0}, []uint64{stats.Loads, stats.Failures})
@@ -349,13 +358,13 @@ func TestOverflowJoinerWaitsItsOwnTime(t *testing.T) {
 	o.reads <- struct{}{}
 	o.reads <- struct{}{}
 
-	_, err = o.row(other.spilledCopy(), 20*time.Millisecond)
+	_, err = o.row(context.Background(), other.spilledCopy(), 20*time.Millisecond)
 	require.Error(t, err)
 
 	<-o.reads
 	<-o.reads
 
-	_, err = o.row(other.spilledCopy(), time.Second)
+	_, err = o.row(context.Background(), other.spilledCopy(), time.Second)
 	require.NoError(t, err)
 }
 
@@ -385,15 +394,24 @@ func TestOverflowTimedOutReadIsNotAFailedRead(t *testing.T) {
 	require.NoError(t, err)
 
 	for _, wait := range []time.Duration{20 * time.Millisecond, 200 * time.Millisecond} {
-		_, err = o.row(full.spilledCopy(), wait)
+		_, err = o.row(context.Background(), full.spilledCopy(), wait)
 		require.Error(t, err)
 	}
+
+	// A read whose caller is done stops then, and is not failed either.
+	done, stop := context.WithCancel(context.Background())
+	time.AfterFunc(20*time.Millisecond, stop)
+
+	start := time.Now()
+	_, err = o.row(done, full.spilledCopy(), time.Minute)
+	require.Error(t, err)
+	require.Less(t, time.Since(start), 10*time.Second, "the read stopped when its caller was done")
 
 	require.Zero(t, o.Stats().Failures)
 
 	slow.Store(false)
 
-	_, err = o.row(full.spilledCopy(), time.Second)
+	_, err = o.row(context.Background(), full.spilledCopy(), time.Second)
 	require.NoError(t, err, "the row was not marked failed")
 
 	other, err := loadRow(2, rows[0])
@@ -401,7 +419,7 @@ func TestOverflowTimedOutReadIsNotAFailedRead(t *testing.T) {
 
 	refuse.Store(true)
 
-	_, err = o.row(other.spilledCopy(), time.Second)
+	_, err = o.row(context.Background(), other.spilledCopy(), time.Second)
 	require.Error(t, err)
 	require.Equal(t, uint64(1), o.Stats().Failures, "the store refused the read")
 }
@@ -440,29 +458,29 @@ func TestOverflowFailedReadCannotJudge(t *testing.T) {
 	c.store.fail.Store(true)
 
 	v := c.main()
-	require.Equal(t, Answer{Mined: true, Via: ViaRow, BlockID: 1, Height: 1}, v.Lookup(Pack(3, 5)), "below the first hole")
-	require.Equal(t, Answer{Mined: true, Via: ViaRow, BlockID: 2, Height: 2}, v.Lookup(Pack(3, 16)), "block 2's entry answers whatever block 1's unread row holds")
+	require.Equal(t, Answer{Mined: true, Via: ViaRow, BlockID: 1, Height: 1}, v.Lookup(context.Background(), Pack(3, 5)), "below the first hole")
+	require.Equal(t, Answer{Mined: true, Via: ViaRow, BlockID: 2, Height: 2}, v.Lookup(context.Background(), Pack(3, 16)), "block 2's entry answers whatever block 1's unread row holds")
 	require.Zero(t, c.store.readsOf(1), "a held answer needs no spilled row read")
-	require.Equal(t, Answer{Via: ViaUnread}, v.Lookup(Pack(3, 21)), "both rows may take 21")
+	require.Equal(t, Answer{Via: ViaUnread}, v.Lookup(context.Background(), Pack(3, 21)), "both rows may take 21")
 
 	reads := c.store.readsOf(1)
-	require.Equal(t, Answer{Via: ViaUnread}, v.Lookup(Pack(3, 26)))
+	require.Equal(t, Answer{Via: ViaUnread}, v.Lookup(context.Background(), Pack(3, 26)))
 	require.Equal(t, reads, c.store.readsOf(1), "a failed row is not read again within the retry time")
 
-	_, _, _, judged := v.TakenBefore(2)
+	_, _, _, judged := v.TakenBefore(context.Background(), 2)
 	require.False(t, judged)
 
-	_, judged = v.Snapshot().TakenOffMain(Pack(3, 16), 1)
+	_, judged = v.Snapshot().TakenOffMain(context.Background(), Pack(3, 16), 1)
 	require.True(t, judged, "no block off the main chain covers 16")
 
 	// With block 2's row cached, block 1's failed read no longer hides block 2's answer.
 	c.store.fail.Store(false)
 	now = now.Add(overflowRetryAfter)
-	require.Equal(t, Answer{Mined: true, Via: ViaRow, BlockID: 2, Height: 2}, v.Lookup(Pack(3, 21)))
+	require.Equal(t, Answer{Mined: true, Via: ViaRow, BlockID: 2, Height: 2}, v.Lookup(context.Background(), Pack(3, 21)))
 
 	c.store.fail.Store(true)
 	now = now.Add(overflowRetryAfter)
-	require.Equal(t, Answer{Mined: true, Via: ViaRow, BlockID: 2, Height: 2}, v.Lookup(Pack(3, 21)), "block 1's read fails, block 2's cached row answers")
+	require.Equal(t, Answer{Mined: true, Via: ViaRow, BlockID: 2, Height: 2}, v.Lookup(context.Background(), Pack(3, 21)), "block 1's read fails, block 2's cached row answers")
 
 	// The fold of block 1 needs its spilled row: the tip does not move.
 	c.line(3, 3)
@@ -477,9 +495,9 @@ func TestOverflowFailedReadCannotJudge(t *testing.T) {
 	require.Equal(t, uint32(1), c.idx.Snapshot().AnchorHeight())
 
 	v = c.main()
-	require.Equal(t, Answer{Mined: true, Via: ViaFloor}, v.Lookup(Pack(3, 50)))
-	require.Equal(t, Answer{}, v.Lookup(Pack(3, 26)), "a hole of block 1 no block took")
-	require.Equal(t, Answer{Mined: true, Via: ViaRow, BlockID: 2, Height: 2}, v.Lookup(Pack(3, 21)))
+	require.Equal(t, Answer{Mined: true, Via: ViaFloor}, v.Lookup(context.Background(), Pack(3, 50)))
+	require.Equal(t, Answer{}, v.Lookup(context.Background(), Pack(3, 26)), "a hole of block 1 no block took")
+	require.Equal(t, Answer{Mined: true, Via: ViaRow, BlockID: 2, Height: 2}, v.Lookup(context.Background(), Pack(3, 21)))
 }
 
 // TestOverflowRowReadBackDifferent checks that a row read back with another range or first hole than
@@ -494,8 +512,8 @@ func TestOverflowRowReadBackDifferent(t *testing.T) {
 	c.store.rows[1] = c.store.rows[1][:1]
 	c.store.mu.Unlock()
 
-	require.Equal(t, Answer{Via: ViaUnread}, c.main().Lookup(Pack(3, 30)), "lane 3's row reads back 1 to 90")
-	require.Equal(t, Answer{Via: ViaUnread}, c.main().Lookup(Pack(4, 30)), "lane 4's row is missing")
+	require.Equal(t, Answer{Via: ViaUnread}, c.main().Lookup(context.Background(), Pack(3, 30)), "lane 3's row reads back 1 to 90")
+	require.Equal(t, Answer{Via: ViaUnread}, c.main().Lookup(context.Background(), Pack(4, 30)), "lane 4's row is missing")
 	require.Equal(t, uint64(2), c.over.Stats().Failures)
 }
 
@@ -510,15 +528,15 @@ func TestOverflowFailedReadOffTheMainChain(t *testing.T) {
 
 	c.store.fail.Store(true)
 
-	taken, judged := c.idx.Snapshot().TakenOffMain(Pack(3, 30), 2)
+	taken, judged := c.idx.Snapshot().TakenOffMain(context.Background(), Pack(3, 30), 2)
 	require.False(t, taken)
 	require.False(t, judged)
 
-	_, _, ok, judged := c.idx.Snapshot().OffMainTaker(Pack(3, 30))
+	_, _, ok, judged := c.idx.Snapshot().OffMainTaker(context.Background(), Pack(3, 30))
 	require.False(t, ok)
 	require.False(t, judged)
 
-	_, _, ok, judged = c.idx.Snapshot().OffMainTaker(Pack(3, 5))
+	_, _, ok, judged = c.idx.Snapshot().OffMainTaker(context.Background(), Pack(3, 5))
 	require.True(t, ok, "below the first hole the entry answers")
 	require.True(t, judged)
 }
@@ -555,7 +573,7 @@ func TestOverflowSplitBacklogRows(t *testing.T) {
 
 	// Parents in rising order: each row is read once, then serves every parent in it.
 	for p := uint64(1); p <= 400_010; p += 1 + uint64(rng.IntN(40)) {
-		require.Equal(t, ref.main().Lookup(Pack(3, p)), c.main().Lookup(Pack(3, p)), "position %d", p)
+		require.Equal(t, ref.main().Lookup(context.Background(), Pack(3, p)), c.main().Lookup(context.Background(), Pack(3, p)), "position %d", p)
 	}
 
 	require.Equal(t, len(rows), c.store.readsOf(1), "one read per row")
@@ -581,7 +599,7 @@ func TestOverflowConcurrentLookupsAndWriters(t *testing.T) {
 			defer wg.Done()
 
 			for p := uint64(1); !stop.Load(); p = p%30_000 + 1 {
-				c.idx.Snapshot().Main().Lookup(Pack(3, p))
+				c.idx.Snapshot().Main().Lookup(context.Background(), Pack(3, p))
 			}
 		}()
 	}
@@ -595,5 +613,5 @@ func TestOverflowConcurrentLookupsAndWriters(t *testing.T) {
 	wg.Wait()
 
 	require.Equal(t, uint32(25), c.idx.Snapshot().AnchorHeight())
-	require.Equal(t, Answer{}, c.main().Lookup(Pack(3, 11)), "a hole of a folded spilled row")
+	require.Equal(t, Answer{}, c.main().Lookup(context.Background(), Pack(3, 11)), "a hole of a folded spilled row")
 }

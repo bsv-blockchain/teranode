@@ -112,13 +112,13 @@ func isDisagreement(kind string) bool {
 
 // lookup answers pos on v, timing one lookup in lookupSampleEvery, chosen at random so the hot
 // path shares no counter between goroutines.
-func (r *Reader) lookup(v *lane.ChainView, pos uint64) lane.Answer {
+func (r *Reader) lookup(ctx context.Context, v *lane.ChainView, pos uint64) lane.Answer {
 	if rand.Uint64()%lookupSampleEvery != 0 {
-		return v.Lookup(pos)
+		return v.Lookup(ctx, pos)
 	}
 
 	start := time.Now()
-	a := v.Lookup(pos)
+	a := v.Lookup(ctx, pos)
 	prometheusLaneReaderLookupSeconds.Observe(time.Since(start).Seconds())
 
 	return a
@@ -147,7 +147,7 @@ func (r *Reader) CountCoinbase(reader string) {
 
 // CompareHeight compares the lanes answer for a transaction on the main chain with today's answer
 // given as a height: mined at height, or not mined. The validator's parent read answers so.
-func (r *Reader) CompareHeight(reader string, hash chainhash.Hash, pos uint64, todayMined bool, todayHeight uint32) {
+func (r *Reader) CompareHeight(ctx context.Context, reader string, hash chainhash.Hash, pos uint64, todayMined bool, todayHeight uint32) {
 	if r == nil {
 		return
 	}
@@ -165,8 +165,8 @@ func (r *Reader) CompareHeight(reader string, hash chainhash.Hash, pos uint64, t
 		return
 	}
 
-	a := r.lookup(s.Main(), pos)
-	kind, via := classifyHeight(s, pos, a, todayMined, todayHeight)
+	a := r.lookup(ctx, s.Main(), pos)
+	kind, via := classifyHeight(ctx, s, pos, a, todayMined, todayHeight)
 	kind = r.minedPendingKind(kind, a)
 	count(reader, kind, via)
 
@@ -177,7 +177,7 @@ func (r *Reader) CompareHeight(reader string, hash chainhash.Hash, pos uint64, t
 
 // classifyHeight returns the kind and the via to count it with: a's, or ViaUnread when a fork row the
 // comparison needed could not be read back.
-func classifyHeight(s *lane.IndexSnapshot, pos uint64, a lane.Answer, todayMined bool, todayHeight uint32) (string, lane.Via) {
+func classifyHeight(ctx context.Context, s *lane.IndexSnapshot, pos uint64, a lane.Answer, todayMined bool, todayHeight uint32) (string, lane.Via) {
 	if a.Via == lane.ViaUnread {
 		return KindNotLoaded, a.Via
 	}
@@ -195,7 +195,7 @@ func classifyHeight(s *lane.IndexSnapshot, pos uint64, a lane.Answer, todayMined
 	}
 
 	// The height alone does not name a block: a fork block at it may be the one today means.
-	switch offMain, judged := s.TakenOffMain(pos, todayHeight); {
+	switch offMain, judged := s.TakenOffMain(ctx, pos, todayHeight); {
 	case offMain:
 		return KindOffChain, a.Via
 	case !judged:
@@ -234,12 +234,12 @@ func classifyHeight(s *lane.IndexSnapshot, pos uint64, a lane.Answer, todayMined
 // CompareBlocks compares the lanes answer for a transaction on chain v with today's answer given
 // as the record's mined block list: today's answer is the listed blocks on v, so both answers are
 // judged against the same chain.
-func (r *Reader) CompareBlocks(reader string, v *lane.ChainView, hash chainhash.Hash, pos uint64, todayBlockIDs []uint32) {
-	r.compareBlocks(reader, v, KindNotReady, hash, pos, todayBlockIDs)
+func (r *Reader) CompareBlocks(ctx context.Context, reader string, v *lane.ChainView, hash chainhash.Hash, pos uint64, todayBlockIDs []uint32) {
+	r.compareBlocks(ctx, reader, v, KindNotReady, hash, pos, todayBlockIDs)
 }
 
 // compareBlocks is CompareBlocks counting noView when v is nil.
-func (r *Reader) compareBlocks(reader string, v *lane.ChainView, noView string, hash chainhash.Hash, pos uint64, todayBlockIDs []uint32) {
+func (r *Reader) compareBlocks(ctx context.Context, reader string, v *lane.ChainView, noView string, hash chainhash.Hash, pos uint64, todayBlockIDs []uint32) {
 	if r == nil {
 		return
 	}
@@ -256,7 +256,7 @@ func (r *Reader) compareBlocks(reader string, v *lane.ChainView, noView string, 
 		return
 	}
 
-	a := r.lookup(v, pos)
+	a := r.lookup(ctx, v, pos)
 	kind := r.minedPendingKind(classifyBlocks(v, a, todayBlockIDs), a)
 	count(reader, kind, a.Via)
 
@@ -394,13 +394,13 @@ func (r *Reader) ShadowDuplicates(ctx context.Context, hash chainhash.Hash, bloc
 	}
 
 	v, noView := r.prepare(ctx, hash)
-	r.compareDuplicates(v, noView, hash, blockID, todayDuplicate)
+	r.compareDuplicates(ctx, v, noView, hash, blockID, todayDuplicate)
 }
 
 // compareDuplicates compares the lanes answer to block validation's duplicate check for block
 // blockID on chain v, which must include it, with today's verdict: whether setMined found a
 // transaction of the block already mined on its chain. With v nil it counts noView.
-func (r *Reader) compareDuplicates(v *lane.ChainView, noView string, hash chainhash.Hash, blockID uint32, todayDuplicate bool) {
+func (r *Reader) compareDuplicates(ctx context.Context, v *lane.ChainView, noView string, hash chainhash.Hash, blockID uint32, todayDuplicate bool) {
 	if r == nil {
 		return
 	}
@@ -411,7 +411,7 @@ func (r *Reader) compareDuplicates(v *lane.ChainView, noView string, hash chainh
 		return
 	}
 
-	byRow, byFloor, hasRows, judged := v.TakenBefore(blockID)
+	byRow, byFloor, hasRows, judged := v.TakenBefore(ctx, blockID)
 	taken := byRow + byFloor
 
 	if !judged {

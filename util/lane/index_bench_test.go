@@ -98,7 +98,7 @@ func buildBenchIndexUnder(b *testing.B, budget uint64, takes func(laneNum uint8,
 	v := idx.Snapshot().Main()
 
 	for _, pos := range lookups {
-		switch v.Lookup(pos).Via {
+		switch v.Lookup(context.Background(), pos).Via {
 		case ViaRow:
 			byRow++
 		case ViaFloor:
@@ -132,7 +132,7 @@ func (bi *benchIndex) run(b *testing.B) {
 	b.ResetTimer()
 
 	for b.Loop() {
-		if v.Lookup(bi.lookups[i]).Mined {
+		if v.Lookup(context.Background(), bi.lookups[i]).Mined {
 			mined++
 		}
 
@@ -372,14 +372,14 @@ func BenchmarkIndexTakenBeforeMainnet(b *testing.B) {
 			bi := buildBenchIndex(b, takes, sample)
 			v := bi.idx.Snapshot().Main()
 
-			_, _, hasRows, _ := v.TakenBefore(benchBlocks)
+			_, _, hasRows, _ := v.TakenBefore(context.Background(), benchBlocks)
 			require.True(b, hasRows)
 
 			b.ReportAllocs()
 			b.ResetTimer()
 
 			for b.Loop() {
-				v.TakenBefore(benchBlocks)
+				v.TakenBefore(context.Background(), benchBlocks)
 			}
 		})
 	}
