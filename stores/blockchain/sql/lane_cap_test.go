@@ -6,7 +6,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	modeltime "github.com/bsv-blockchain/teranode/model/time"
 	"github.com/bsv-blockchain/teranode/stores/blockchain/options"
@@ -476,4 +478,107 @@ func TestLaneCapScanHeight(t *testing.T) {
 		require.True(t, capAt(5).Equal(got.Time), "the invalidated orphan was stored first: %s", got.Time)
 		require.Equal(t, uint32(3), got.ScanHeight)
 	})
+}
+
+// A failed read of the cap time, the target or the blocks fails the call. A failed read of one
+// lane's hand-outs, a query error or a row that does not scan, makes only that lane unknown.
+func TestLaneCapReadErrors(t *testing.T) {
+	const (
+		capTimeQ = `SELECT inserted_at FROM blocks`
+		targetQ  = `SELECT id, height FROM blocks WHERE hash`
+		blocksQ  = `SELECT id, parent_id, height FROM blocks`
+		grantsQ  = `SELECT first, height, handed_at FROM lane_handout`
+	)
+
+	target := &chainhash.Hash{0x42}
+	capRow := func() *sqlmock.Rows { return sqlmock.NewRows([]string{"inserted_at"}).AddRow(capBase) }
+	noGrants := func(mock sqlmock.Sqlmock, from int) {
+		for l := from; l <= lane.MaxLane; l++ {
+			mock.ExpectQuery(grantsQ).WillReturnRows(sqlmock.NewRows([]string{"first", "height", "handed_at"}))
+		}
+	}
+
+	for _, tc := range []struct {
+		name    string
+		target  *chainhash.Hash
+		expect  func(mock sqlmock.Sqlmock)
+		wantErr string
+		unknown []uint8
+	}{
+		{
+			name: "the cap time",
+			expect: func(mock sqlmock.Sqlmock) {
+				mock.ExpectQuery(capTimeQ).WillReturnError(errors.NewStorageError("connection reset"))
+			},
+			wantErr: "read when the first block at or above height 3 was stored",
+		},
+		{
+			name:   "the target",
+			target: target,
+			expect: func(mock sqlmock.Sqlmock) {
+				mock.ExpectQuery(capTimeQ).WillReturnRows(capRow())
+				mock.ExpectQuery(targetQ).WillReturnError(errors.NewStorageError("connection reset"))
+			},
+			wantErr: "read the restart target",
+		},
+		{
+			name:   "the blocks",
+			target: target,
+			expect: func(mock sqlmock.Sqlmock) {
+				mock.ExpectQuery(capTimeQ).WillReturnRows(capRow())
+				mock.ExpectQuery(targetQ).WillReturnRows(sqlmock.NewRows([]string{"id", "height"}).AddRow(5, 5))
+				mock.ExpectQuery(blocksQ).WillReturnError(errors.NewStorageError("connection reset"))
+			},
+			wantErr: "read the blocks from height 3",
+		},
+		{
+			name:   "a block that does not scan",
+			target: target,
+			expect: func(mock sqlmock.Sqlmock) {
+				mock.ExpectQuery(capTimeQ).WillReturnRows(capRow())
+				mock.ExpectQuery(targetQ).WillReturnRows(sqlmock.NewRows([]string{"id", "height"}).AddRow(5, 5))
+				mock.ExpectQuery(blocksQ).WillReturnRows(sqlmock.NewRows([]string{"id", "parent_id", "height"}).AddRow("x", 4, 5))
+			},
+			wantErr: "scan the blocks from height 3",
+		},
+		{
+			name:   "a block at a height out of range",
+			target: target,
+			expect: func(mock sqlmock.Sqlmock) {
+				mock.ExpectQuery(capTimeQ).WillReturnRows(capRow())
+				mock.ExpectQuery(targetQ).WillReturnRows(sqlmock.NewRows([]string{"id", "height"}).AddRow(5, 5))
+				mock.ExpectQuery(blocksQ).WillReturnRows(sqlmock.NewRows([]string{"id", "parent_id", "height"}).AddRow(5, 4, -1))
+			},
+			wantErr: "out-of-range height",
+		},
+		{
+			name: "one lane's query and another's row",
+			expect: func(mock sqlmock.Sqlmock) {
+				mock.ExpectQuery(capTimeQ).WillReturnRows(capRow())
+				mock.ExpectQuery(grantsQ).WillReturnError(errors.NewStorageError("connection reset"))
+				mock.ExpectQuery(grantsQ).WillReturnRows(sqlmock.NewRows([]string{"first", "height", "handed_at"}).AddRow(1, 3, "not a time"))
+				noGrants(mock, 2)
+			},
+			unknown: []uint8{0, 1},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, mock, err := createMockSQL()
+			require.NoError(t, err)
+
+			tc.expect(mock)
+
+			got, err := s.LaneCap(context.Background(), tc.target, 3)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, tc.unknown, got.Unknown)
+			require.Empty(t, got.Grants)
+			require.NoError(t, mock.ExpectationsWereMet())
+		})
+	}
 }

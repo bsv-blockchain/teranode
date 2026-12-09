@@ -66,8 +66,9 @@ var laneCapForkStep = 288
 // LaneCap returns where block assembly's restart window starts for a reload against target with the
 // cap at height (lane.Cap): the cap time, each lane's cap grant chosen by that time, the lanes whose
 // hand-outs could not be read, and the height utxoset's scan starts from. A nil target, from an
-// older client, leaves the scan height at the cap height. A lane whose rows hold values out of range
-// is unknown; a failed query fails the call.
+// older client, leaves the scan height at the cap height. A lane whose walk fails, by a query error
+// or a row out of range, is unknown and caps nothing; a failed cap time or scan height read, or a
+// cancelled context, fails the call.
 func (s *SQL) LaneCap(ctx context.Context, target *chainhash.Hash, height uint32) (*lane.Cap, error) {
 	capTime, err := s.laneCapTime(ctx, height)
 	if err != nil {
@@ -85,14 +86,12 @@ func (s *SQL) LaneCap(ctx context.Context, target *chainhash.Hash, height uint32
 	for l := 0; l <= lane.MaxLane; l++ {
 		g, ok, err := s.laneCapGrant(ctx, uint8(l), capTime)
 
-		var bad *laneCapBadRow
-
 		switch {
-		case errors.As(err, &bad):
+		case err != nil && ctx.Err() != nil:
+			return nil, err
+		case err != nil:
 			s.logger.Warnf("[LaneCap] lane %d is unknown and caps nothing: %v", l, err)
 			c.Unknown = append(c.Unknown, uint8(l))
-		case err != nil:
-			return nil, err
 		case ok:
 			c.Grants = append(c.Grants, g)
 		}
@@ -125,9 +124,11 @@ type laneCapBlock struct {
 
 // laneCapScanHeight returns the lower of height and one above the lowest fork point between
 // target's chain and any stored block at or above height that is not one of target's ancestors.
-// A fall of the tip below height leaves such a block, the losing branch or the invalidated block,
-// and a record created after the fall has a created_height of the tip it was created on plus one,
-// at least the fork point plus one. A block that descends from target forks at target. Blocks are
+// A fall of the tip below height usually leaves such a block, the losing branch or the invalidated
+// block, and a record the validator creates after the fall has a created_height of the tip plus
+// one, at least the fork point plus one. A block that descends from target forks at target. Limit:
+// a fall that ends back on the same chain, a block invalidated and then revalidated, leaves no
+// such block, so a record created during the dip below height is outside utxoset's scan. Blocks are
 // read by height and walked by parent_id, so a branch that forks below height costs one more read
 // of the heights below it, doubling, until every branch meets target's chain.
 func (s *SQL) laneCapScanHeight(ctx context.Context, target *chainhash.Hash, height uint32) (uint32, error) {
@@ -312,17 +313,6 @@ func (s *SQL) readLaneCapBlocks(ctx context.Context, blocks map[int64]laneCapBlo
 	return nil
 }
 
-// laneCapBadRow is a hand-out row of one lane that holds values out of range: that lane is unknown.
-type laneCapBadRow struct {
-	lane  uint8
-	first int64
-	h     int64
-}
-
-func (e *laneCapBadRow) Error() string {
-	return fmt.Sprintf("lane %d hand-out at height %d holds out-of-range values (first position %d)", e.lane, e.h, e.first)
-}
-
 // laneCapGrant walks lane l's grants from the newest down. Call G_j the lane's first grant handed
 // out at or after capTime, the first block at or above the cap height (laneCapTime), or the slot
 // after the newest grant when the newest was handed out before it. Every position of a row's
@@ -334,8 +324,7 @@ func (e *laneCapBadRow) Error() string {
 // recorded by rising first, so the walk stops at the second row handed out before capTime. Its
 // Height and HandedAt are the lowest of every row the walk read, from G_{j-2}, or the lane's first
 // grant when there is none, up to the newest. The walk never reads a seed's grant
-// (laneCapGrantSQL), so it returns false for a lane with no other hand-out. A row with values out
-// of range returns a *laneCapBadRow.
+// (laneCapGrantSQL), so it returns false for a lane with no other hand-out.
 func (s *SQL) laneCapGrant(ctx context.Context, l uint8, capTime time.Time) (lane.CapGrant, bool, error) {
 	var (
 		g = lane.CapGrant{Lane: l, First: lane.FirstPosition, Height: math.MaxUint32}
@@ -369,7 +358,7 @@ func (s *SQL) laneCapGrant(ctx context.Context, l uint8, capTime time.Time) (lan
 			if first <= 0 || first > int64(lane.MaxPosition) || h < 0 || h > math.MaxUint32 {
 				_ = rows.Close()
 
-				return g, false, &laneCapBadRow{lane: l, first: first, h: h}
+				return g, false, errors.NewProcessingError("lane %d hand-out at height %d holds out-of-range values (first position %d)", l, h, first)
 			}
 
 			n++
