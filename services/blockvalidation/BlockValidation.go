@@ -2205,8 +2205,9 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 	// At shadow the block's lane map rows go in before mined_set goes true, as the last step before
 	// it, so records an earlier step finished are in them.
 	if err = u.storeMinedLaneRows(ctx, block, blockHeaderMeta, len(unsetMined) > 0 && unsetMined[0], laneFiles, members); err != nil {
-		// A strict refusal found the block's rows or files wrong, so stored rows cannot stand for them.
-		if hasErrorMarker(err, strictRefusalKey) {
+		// At strict lane input the rows must be proven: a refusal found them wrong, and a failed insert
+		// may meet different stored rows. Neither leaves stored rows to stand for the block.
+		if u.settings.UtxoStore.LaneStrict() {
 			return err
 		}
 

@@ -1050,21 +1050,25 @@ func Test_updateTxMinedStatus_Internal(t *testing.T) {
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "coverage gap(s) from SetMinedMulti")
 		require.NotContains(t, err.Error(), "batches", "pure coverage-gap error must not mention batches")
-		require.True(t, minedWriteIncomplete(err), "a write that only left a record unmarked is marked as such")
+		require.False(t, minedWriteIncomplete(err), "a coverage gap does not say the record is missing")
 		mockStore.AssertExpectations(t)
 	})
 
 	// Pure I/O: SetMinedMulti returns an error, which the model layer surfaces as a batches-failed
-	// error. Only a run that marks the block judges what the write left, so only it is marked.
+	// error. Only a run that marks the block, and whose store says its only failures are missing
+	// records, is marked as having left only unmarked records.
 	for _, c := range []struct {
 		name       string
 		unsetMined bool
-		// cleanupIncomplete has the store report that an extra record may still be locked.
-		cleanupIncomplete bool
+		// onlyMissing has the store say every failure is a transaction with no record; cleanupOnTop
+		// joins a failed lock clear of extra records on top of that error, as the store does.
+		onlyMissing  bool
+		cleanupOnTop bool
 	}{
 		{name: "I/O-only failure reports a batch-specific error"},
-		{name: "an I/O failure of a run that unmarks the block is not marked as only unmarked records", unsetMined: true},
-		{name: "a lock clear of extra records that did not finish is not marked as only unmarked records", cleanupIncomplete: true},
+		{name: "a batch whose only failures are missing records is marked as only unmarked records", onlyMissing: true},
+		{name: "an I/O failure of a run that unmarks the block is not marked as only unmarked records", unsetMined: true, onlyMissing: true},
+		{name: "a lock clear of extra records that did not finish is not marked as only unmarked records", onlyMissing: true, cleanupOnTop: true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			mockStore := &utxo.MockUtxostore{}
@@ -1075,12 +1079,14 @@ func Test_updateTxMinedStatus_Internal(t *testing.T) {
 			block.Subtrees = []*chainhash.Hash{testTx.TxIDChainHash()}
 			block.SubtreeSlices = []*subtree.Subtree{{Nodes: []subtree.Node{{Hash: *testTx.TxIDChainHash()}}}}
 
-			storeErr := errors.NewNetworkTimeoutError("simulated timeout")
-			if c.cleanupIncomplete {
+			var storeErr error = errors.NewNetworkTimeoutError("simulated timeout")
+			if c.onlyMissing {
+				storeErr = utxo.MarkSetMinedOnlyMissing(errors.NewTxNotFoundError("transaction not found"))
+			}
+
+			if c.cleanupOnTop {
 				// The store's cleanup error comes first and wraps the mined update's.
-				cleanupErr := errors.NewStorageError("[clearLockedOnRecordsMulti] failed to clear locked flag")
-				cleanupErr.SetData(utxo.SetMinedCleanupIncompleteKey, true)
-				storeErr = errors.Join(cleanupErr, storeErr).(*errors.Error)
+				storeErr = errors.Join(errors.NewStorageError("[clearLockedOnRecordsMulti] failed to clear locked flag"), storeErr)
 			}
 
 			mockStore.On("SetMinedMulti", mock.Anything, mock.Anything, mock.Anything).
@@ -1092,7 +1098,7 @@ func Test_updateTxMinedStatus_Internal(t *testing.T) {
 			require.Contains(t, err.Error(), "failed to set mined status for")
 			require.Contains(t, err.Error(), "1 batches")
 			require.NotContains(t, err.Error(), "coverage gap", "pure I/O error must not mention coverage gaps")
-			require.Equal(t, !c.unsetMined && !c.cleanupIncomplete, minedWriteIncomplete(err), "only a write that marks the block and left no extra record locked judges what it left")
+			require.Equal(t, !c.unsetMined && c.onlyMissing && !c.cleanupOnTop, minedWriteIncomplete(err), "only a write that marks the block and failed only on missing records judges what it left")
 			mockStore.AssertExpectations(t)
 		})
 	}
@@ -1146,7 +1152,7 @@ func Test_updateTxMinedStatus_Internal(t *testing.T) {
 
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "failed to set mined status for 1 batches and 1 coverage gap(s) detected")
-		require.True(t, minedWriteIncomplete(err), "a write that only left records unmarked is marked as such")
+		require.False(t, minedWriteIncomplete(err), "neither a timeout nor a coverage gap says the records are missing")
 		mockStore.AssertExpectations(t)
 	})
 
@@ -1196,7 +1202,7 @@ func Test_updateTxMinedStatus_Internal(t *testing.T) {
 					*tx2.TxIDChainHash(): {15},
 				}, nil).Once()
 			mockStore.On("SetMinedMulti", mock.Anything, mock.Anything, mock.Anything).
-				Return(map[chainhash.Hash][]uint32(nil), errors.NewNetworkTimeoutError("simulated timeout")).Once()
+				Return(map[chainhash.Hash][]uint32(nil), utxo.MarkSetMinedOnlyMissing(errors.NewTxNotFoundError("transaction not found"))).Once()
 
 			var client blockchainClientI
 			if c.client != nil {

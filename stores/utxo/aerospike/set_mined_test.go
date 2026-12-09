@@ -857,7 +857,7 @@ func TestSetMinedMultiKeepsTheStorageCodeOfAFailedCleanup(t *testing.T) {
 			require.ErrorIs(t, err, errors.ErrStorageError)
 			require.ErrorContains(t, err, tc.cleanup)
 
-			require.True(t, cleanupIncompleteInChain(err), "the caller must know an extra record may still be locked")
+			require.False(t, utxo.SetMinedOnlyMissing(err), "an extra record may still be locked, so the error must not say only records are missing")
 
 			if tc.sibling {
 				require.ErrorContains(t, err, missing.String(), "the sibling's failure must survive the cleanup's")
@@ -873,24 +873,6 @@ func TestSetMinedMultiKeepsTheStorageCodeOfAFailedCleanup(t *testing.T) {
 			require.True(t, errors.IsTransientLocalError(err), "got %v", err)
 		})
 	}
-}
-
-// cleanupIncompleteInChain is true when an *errors.Error in err's chain carries
-// utxo.SetMinedCleanupIncompleteKey.
-func cleanupIncompleteInChain(err error) bool {
-	var e *errors.Error
-	for ok := errors.As(err, &e); ok && e != nil; {
-		if e.GetData(utxo.SetMinedCleanupIncompleteKey) == true {
-			return true
-		}
-
-		var next *errors.Error
-		if ok = e.WrappedErr() != nil && errors.As(e.WrappedErr(), &next); ok {
-			e = next
-		}
-	}
-
-	return false
 }
 
 // failClearRecords runs each batch for real, then marks every written record

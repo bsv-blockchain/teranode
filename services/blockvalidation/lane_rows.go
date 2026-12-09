@@ -168,15 +168,8 @@ func (u *BlockValidation) laneBlockRows(ctx context.Context, block *model.Block,
 func refuseMinedStep(block *model.Block, reason string, n int, cause error) error {
 	lane.CountStrictRefusal(laneBlockValidationService, lane.StrictMinedStep, reason, n)
 
-	err := errors.NewProcessingError("[laneRows][%s] strict lanes leave the block not yet mined (%s)", block.Hash().String(), reason, cause)
-	err.SetData(strictRefusalKey, true)
-
-	return err
+	return errors.NewProcessingError("[laneRows][%s] strict lanes leave the block not yet mined (%s)", block.Hash().String(), reason, cause)
 }
-
-// strictRefusalKey marks the error of a strict refusal (refuseMinedStep), which the stored-rows
-// shortcut at the row step must not override.
-const strictRefusalKey = "lane_strict_refusal"
 
 // subtreeLaneBitmaps reads the lane bitmaps file of each of block's subtrees. Before strict lane
 // input it writes a missing, unreadable or foreign one again from its subtree's records; at strict

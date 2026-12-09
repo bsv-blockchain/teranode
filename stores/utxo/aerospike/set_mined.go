@@ -241,13 +241,13 @@ func (s *Store) SetMinedMulti(ctx context.Context, hashes []*chainhash.Hash, min
 	// stays free of follow-up I/O. Runs even when err != nil so a tx mined
 	// successfully is fully unlocked despite a sibling failure in the same batch.
 	if clearErr := s.applyLockClearWork(ctx, work); clearErr != nil {
-		clearErr = markCleanupIncomplete(clearErr)
 		// errors.Join(nil, clearErr) would flatten clearErr into a plain error and drop its code.
 		if err == nil {
 			err = clearErr
 		} else {
 			// The cleanup error goes first: Error() prints at most 20 links, and the
-			// mined batch's own errors are not capped.
+			// mined batch's own errors are not capped. On top, it also hides an only-missing
+			// mark on err: a record may still hold a locked extra record.
 			err = errors.Join(clearErr, err)
 		}
 	}
@@ -373,6 +373,9 @@ func (s *Store) processBatchResultsForSetMined(ctx context.Context, batchRecords
 	var errs error
 	okUpdates := 0
 	nrErrors := 0
+	// otherErrors counts the failures that are not a transaction with no record; with none, the
+	// returned error is marked as reporting only missing records (utxo.MarkSetMinedOnlyMissing).
+	otherErrors := 0
 	blockIDs := make(map[chainhash.Hash][]uint32, len(hashes))
 
 	// Collect follow-up actions to execute in batches after the loop
@@ -417,6 +420,10 @@ func (s *Store) processBatchResultsForSetMined(ctx context.Context, batchRecords
 			}
 
 			nrErrors++
+
+			if !errors.Is(err, errors.ErrTxNotFound) {
+				otherErrors++
+			}
 		} else if result {
 			okUpdates++
 
@@ -442,6 +449,7 @@ func (s *Store) processBatchResultsForSetMined(ctx context.Context, batchRecords
 				if err != nil {
 					errs = errors.Join(errs, errors.NewProcessingError("aerospike SetMinedMulti blockID conversion error", err))
 					nrErrors++
+					otherErrors++
 					continue
 				}
 
@@ -451,6 +459,7 @@ func (s *Store) processBatchResultsForSetMined(ctx context.Context, batchRecords
 			if hashes[idx] == nil {
 				errs = errors.Join(errs, errors.NewProcessingError("aerospike SetMinedMulti returned blockIDs for nil hash at index %d", idx))
 				nrErrors++
+				otherErrors++
 
 				continue
 			}
@@ -506,7 +515,14 @@ func (s *Store) processBatchResultsForSetMined(ctx context.Context, batchRecords
 		}
 
 		prometheusTxMetaAerospikeMapSetMinedBatchErrN.Add(float64(nrErrors))
-		return blockIDs, work, errors.NewError("aerospike batchRecord errors", errs)
+
+		batchErr := errors.NewError("aerospike batchRecord errors", errs)
+		if otherErrors == 0 && postErr == nil {
+			// SetMinedMulti joins a failed lock clear on top, which hides this mark.
+			return blockIDs, work, utxo.MarkSetMinedOnlyMissing(batchErr)
+		}
+
+		return blockIDs, work, batchErr
 	}
 
 	if postErr != nil {
@@ -719,20 +735,6 @@ type lockClearWork struct {
 	// every extra record was cleared. SetLocked(false) clears `locked` on every
 	// record.
 	fullUnlock []chainhash.Hash
-}
-
-// markCleanupIncomplete sets utxo.SetMinedCleanupIncompleteKey on the error of a lock-clear follow-up
-// that did not finish, so the caller does not take the master records the mined update marked as
-// fully unlocked. An error that is not an *errors.Error is wrapped in a storage error to carry it.
-func markCleanupIncomplete(err error) error {
-	var e *errors.Error
-	if !errors.As(err, &e) {
-		e = errors.NewStorageError("[applyLockClearWork] lock clear did not finish", err)
-	}
-
-	e.SetData(utxo.SetMinedCleanupIncompleteKey, true)
-
-	return e
 }
 
 // applyLockClearWork performs the lock-clearing follow-up I/O collected by a

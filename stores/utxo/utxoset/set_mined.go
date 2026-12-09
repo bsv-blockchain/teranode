@@ -448,6 +448,10 @@ func (s *Store) answerMinedLongAgo(ctx context.Context, missing []chainhash.Hash
 		return err
 	}
 
+	var notFound []chainhash.Hash
+
+	unmarked := 0
+
 	for _, h := range missing {
 		if ferr, failed := res.failed[h]; failed {
 			return ferr
@@ -455,7 +459,13 @@ func (s *Store) answerMinedLongAgo(ctx context.Context, missing []chainhash.Hash
 
 		d, ok := res.found[h]
 		if !ok || len(d.BlockIDs) == 0 {
-			return errors.NewTxNotFoundError("[utxoset][SetMinedMulti] %s", h.String())
+			notFound = append(notFound, h)
+
+			if ok {
+				unmarked++ // a record the write left without a block id
+			}
+
+			continue
 		}
 
 		ids := append([]uint32(nil), d.BlockIDs...)
@@ -464,6 +474,17 @@ func (s *Store) answerMinedLongAgo(ctx context.Context, missing []chainhash.Hash
 		}
 
 		out[h] = ids
+	}
+
+	if len(notFound) > 0 {
+		err := errors.NewTxNotFoundError("[utxoset][SetMinedMulti] %s (%d not found, %d of them with a record and no block id)", notFound[0].String(), len(notFound), unmarked)
+		if unmarked > 0 {
+			return err
+		}
+
+		// recordMined wrote and unlocked every other transaction in one database transaction, so
+		// the error says only records are missing.
+		return utxo.MarkSetMinedOnlyMissing(err)
 	}
 
 	return nil

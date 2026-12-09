@@ -99,23 +99,40 @@ func (s *minedKillUtxoStore) SetMinedMulti(ctx context.Context, hashes []*chainh
 	return ids, setErr
 }
 
-// cleanupFailUtxoStore runs every mined write, then fails it as the Aerospike store does when the
-// lock clear of a transaction's extra records does not finish after its master was marked.
-type cleanupFailUtxoStore struct {
+// unmarkedUtxoStore fails every mined write without writing, reporting each transaction as having no
+// record, as a store does for records stored without one or pruned since.
+type unmarkedUtxoStore struct {
 	utxo.Store
 }
 
-func (s *cleanupFailUtxoStore) NetsBelowCheckpoint() bool { return utxo.NetsBelowCheckpoint(s.Store) }
+func (s *unmarkedUtxoStore) NetsBelowCheckpoint() bool { return utxo.NetsBelowCheckpoint(s.Store) }
 
-func (s *cleanupFailUtxoStore) SetMinedMulti(ctx context.Context, hashes []*chainhash.Hash, info utxo.MinedBlockInfo) (map[chainhash.Hash][]uint32, error) {
+func (s *unmarkedUtxoStore) SetMinedMulti(_ context.Context, hashes []*chainhash.Hash, _ utxo.MinedBlockInfo) (map[chainhash.Hash][]uint32, error) {
+	return nil, utxo.MarkSetMinedOnlyMissing(errors.NewTxNotFoundError("transaction not found: %d records", len(hashes)))
+}
+
+// pageClearThenTimeoutUtxoStore plays the Aerospike mined write that marks every master and then
+// leaves a page record's lock clear unfinished, and once timeout is set, a batch that fails whole
+// before any record answers.
+type pageClearThenTimeoutUtxoStore struct {
+	utxo.Store
+	timeout atomic.Bool
+}
+
+func (s *pageClearThenTimeoutUtxoStore) NetsBelowCheckpoint() bool {
+	return utxo.NetsBelowCheckpoint(s.Store)
+}
+
+func (s *pageClearThenTimeoutUtxoStore) SetMinedMulti(ctx context.Context, hashes []*chainhash.Hash, info utxo.MinedBlockInfo) (map[chainhash.Hash][]uint32, error) {
+	if s.timeout.Load() {
+		return nil, errors.NewStorageError("aerospike BatchOperate error for setMined batch with %d records: i/o timeout", len(hashes))
+	}
+
 	if _, err := s.Store.SetMinedMulti(ctx, hashes, info); err != nil {
 		return nil, err
 	}
 
-	cleanupErr := errors.NewStorageError("[clearLockedOnRecordsMulti] failed to clear locked flag")
-	cleanupErr.SetData(utxo.SetMinedCleanupIncompleteKey, true)
-
-	return nil, cleanupErr
+	return nil, errors.NewStorageError("[clearLockedOnRecordsMulti] failed to clear locked flag")
 }
 
 // minedResultUtxoStore adds extra to the block ids SetMinedMulti returns for the first transaction
@@ -173,7 +190,8 @@ func TestMinedStepShortcutAfterTheHeal(t *testing.T) {
 			markedWithIt: true,
 		},
 		{
-			// As the heal leaves the records it creates, until a mined write marks them.
+			// A mined write cut short proves nothing, so a record the heal left locked waits for one
+			// that finishes and unlocks it.
 			name: "a locked record leaves the block to the mined write, which unlocks it",
 			prepare: func(t *testing.T, f quickLaneCommitFixture) func() {
 				storeWithRows(t, f)
@@ -262,9 +280,9 @@ type batchLimitUtxoStore struct {
 func (s *batchLimitUtxoStore) NetsBelowCheckpoint() bool { return utxo.NetsBelowCheckpoint(s.Store) }
 
 func (s *batchLimitUtxoStore) BatchDecorate(ctx context.Context, items []*utxo.UnresolvedMetaData, names ...fields.FieldName) error {
-	// Only the record counter (countMissingRecords) asks for locked; the lane bitmaps rewrite's own
-	// read is left alone.
-	if slices.Contains(names, fields.Locked) && len(items) > s.limit {
+	// Only reads of block ids, the record counter's (countMissingRecords), are limited; the lane
+	// bitmaps rewrite's own read of lane positions is left alone.
+	if slices.Contains(names, fields.BlockIDs) && len(items) > s.limit {
 		return errors.NewStorageError("batch of %d records over the limit of %d", len(items), s.limit)
 	}
 
@@ -918,6 +936,28 @@ func quickCommitKillRun(t *testing.T, kind quickLaneStore, k *minedKill, recordG
 	return minedKillResult{names: names, firstErr: firstErr, died: died}
 }
 
+// A page lock clear left unfinished on one run, then a batch that fails whole on the next, must not let
+// the stored-rows shortcut mark the block: neither run proves the page record was unlocked.
+func TestMinedStepShortcutAfterAnUnfinishedPageClear(t *testing.T) {
+	ctx := context.Background()
+
+	f := newQuickLaneCommitFixture(t, "PAGE_CLEAR_THEN_TIMEOUT")
+	withSubtreeFiles(t, f)
+	storeWithRows(t, f)
+
+	store := &pageClearThenTimeoutUtxoStore{Store: f.bv.utxoStore}
+	f.bv.utxoStore = store
+
+	for _, timeout := range []bool{false, true} {
+		store.timeout.Store(timeout)
+
+		err := f.bv.setTxMinedStatus(ctx, f.block.Hash())
+		require.Error(t, err, "timeout %v", timeout)
+		require.True(t, hasErrorMarker(err, minedStatusNotWrittenKey), "timeout %v: %v", timeout, err)
+		require.False(t, blockMined(t, f), "timeout %v", timeout)
+	}
+}
+
 // The mined step marks a block that can have no rows mined without them, and one whose files hold a
 // position fewer mined with its rows, the mismatch counted; a refused insert leaves the block not
 // yet mined. A block with transactions and no subtree list is marked mined, as today's step marks it.
@@ -979,21 +1019,10 @@ func TestMinedStepRowsRule(t *testing.T) {
 			name: "a block whose rows are stored at mined_set generation 0 is marked with no mined write",
 			prepare: func(t *testing.T, f quickLaneCommitFixture) {
 				storeWithRows(t, f)
-				f.bv.utxoStore = &minedKillUtxoStore{Store: f.bv.utxoStore, k: &minedKill{at: 1}}
+				f.bv.utxoStore = &unmarkedUtxoStore{Store: f.bv.utxoStore}
 			},
 			mined: true,
 			rows:  true,
-		},
-		{
-			// A marked master can hide an extra record its lock clear left locked; only a retry clears it.
-			name: "a block whose rows are stored at mined_set generation 0, its mined write leaving an extra record's lock clear unfinished, is not marked",
-			prepare: func(t *testing.T, f quickLaneCommitFixture) {
-				storeWithRows(t, f)
-				f.bv.utxoStore = &cleanupFailUtxoStore{Store: f.bv.utxoStore}
-			},
-			rows:           true,
-			failurePath:    true,
-			coinbaseStored: true,
 		},
 		{
 			// The write's error for an unmarked record also hides a transaction already on our chain.
@@ -1013,7 +1042,7 @@ func TestMinedStepRowsRule(t *testing.T) {
 				markerID, err := f.bv.healMarkerID(context.Background(), f.block.Hash())
 				require.NoError(t, err)
 				markRecord(t, f, markerID)
-				f.bv.utxoStore = &minedKillUtxoStore{Store: f.bv.utxoStore, k: &minedKill{at: 1}}
+				f.bv.utxoStore = &unmarkedUtxoStore{Store: f.bv.utxoStore}
 			},
 			rows:           true,
 			failurePath:    true,
@@ -1024,7 +1053,7 @@ func TestMinedStepRowsRule(t *testing.T) {
 			name: "a failed mined-write batch holding a record that carries no block id does not mark stored rows",
 			prepare: func(t *testing.T, f quickLaneCommitFixture) {
 				storeWithRows(t, f)
-				f.bv.utxoStore = &carriedIDsUtxoStore{Store: &minedKillUtxoStore{Store: f.bv.utxoStore, k: &minedKill{at: 1}}, hash: *f.txs[4].TxIDChainHash()}
+				f.bv.utxoStore = &carriedIDsUtxoStore{Store: &unmarkedUtxoStore{Store: f.bv.utxoStore}, hash: *f.txs[4].TxIDChainHash()}
 			},
 			rows:           true,
 			coinbaseStored: true,
@@ -1035,7 +1064,7 @@ func TestMinedStepRowsRule(t *testing.T) {
 			name: "a failed mined-write batch holding a record with only the seeder's block id does not mark stored rows",
 			prepare: func(t *testing.T, f quickLaneCommitFixture) {
 				storeWithRows(t, f)
-				f.bv.utxoStore = &carriedIDsUtxoStore{Store: &minedKillUtxoStore{Store: f.bv.utxoStore, k: &minedKill{at: 1}}, hash: *f.txs[4].TxIDChainHash(), ids: []uint32{0}}
+				f.bv.utxoStore = &carriedIDsUtxoStore{Store: &unmarkedUtxoStore{Store: f.bv.utxoStore}, hash: *f.txs[4].TxIDChainHash(), ids: []uint32{0}}
 			},
 			rows:           true,
 			coinbaseStored: true,
@@ -1048,7 +1077,7 @@ func TestMinedStepRowsRule(t *testing.T) {
 
 				const recentID = 1 << 28
 				markRecord(t, f, recentID)
-				f.bv.utxoStore = &minedKillUtxoStore{Store: f.bv.utxoStore, k: &minedKill{at: 1}}
+				f.bv.utxoStore = &unmarkedUtxoStore{Store: f.bv.utxoStore}
 				f.bv.blockchainClient = &ancestorCheckChain{ClientI: f.bv.blockchainClient, recentID: recentID}
 			},
 			rows:           true,
@@ -1062,7 +1091,7 @@ func TestMinedStepRowsRule(t *testing.T) {
 
 				const olderID = 1 << 29
 				markRecord(t, f, olderID)
-				f.bv.utxoStore = &minedKillUtxoStore{Store: f.bv.utxoStore, k: &minedKill{at: 1}}
+				f.bv.utxoStore = &unmarkedUtxoStore{Store: f.bv.utxoStore}
 				f.bv.blockchainClient = &ancestorCheckChain{ClientI: f.bv.blockchainClient, olderID: olderID, err: errors.NewServiceError("the older-block check is down")}
 			},
 			rows:           true,
@@ -1073,7 +1102,7 @@ func TestMinedStepRowsRule(t *testing.T) {
 			name: "a failed mined-write batch, reading the block's records failing, does not mark stored rows",
 			prepare: func(t *testing.T, f quickLaneCommitFixture) {
 				storeWithRows(t, f)
-				f.bv.utxoStore = &decorateFailUtxoStore{Store: &minedKillUtxoStore{Store: f.bv.utxoStore, k: &minedKill{at: 1}}}
+				f.bv.utxoStore = &decorateFailUtxoStore{Store: &unmarkedUtxoStore{Store: f.bv.utxoStore}}
 			},
 			rows:           true,
 			coinbaseStored: true,
@@ -1085,7 +1114,7 @@ func TestMinedStepRowsRule(t *testing.T) {
 			prepare: func(t *testing.T, f quickLaneCommitFixture) {
 				storeWithRows(t, f)
 				require.NoError(t, f.client.ClearBlockMinedSet(context.Background(), f.block.Hash()))
-				f.bv.utxoStore = &minedKillUtxoStore{Store: f.bv.utxoStore, k: &minedKill{at: 1}}
+				f.bv.utxoStore = &unmarkedUtxoStore{Store: f.bv.utxoStore}
 			},
 			rows:           true,
 			coinbaseStored: true,
@@ -1096,7 +1125,7 @@ func TestMinedStepRowsRule(t *testing.T) {
 			name: "a block whose rows are stored at mined_set generation 0, its mined_set write failing, is not sent to the heal",
 			prepare: func(t *testing.T, f quickLaneCommitFixture) {
 				storeWithRows(t, f)
-				f.bv.utxoStore = &minedKillUtxoStore{Store: f.bv.utxoStore, k: &minedKill{at: 1}}
+				f.bv.utxoStore = &unmarkedUtxoStore{Store: f.bv.utxoStore}
 				f.bv.blockchainClient = &ancestorCheckChain{ClientI: f.bv.blockchainClient, minedSetErr: errors.NewServiceError("the reply was lost")}
 			},
 			rows:           true,
@@ -1106,7 +1135,7 @@ func TestMinedStepRowsRule(t *testing.T) {
 			name: "a block whose rows are stored at mined_set generation 0, gone before its mined_set write, is dropped",
 			prepare: func(t *testing.T, f quickLaneCommitFixture) {
 				storeWithRows(t, f)
-				f.bv.utxoStore = &minedKillUtxoStore{Store: f.bv.utxoStore, k: &minedKill{at: 1}}
+				f.bv.utxoStore = &unmarkedUtxoStore{Store: f.bv.utxoStore}
 				f.bv.blockchainClient = &ancestorCheckChain{ClientI: f.bv.blockchainClient, minedSetErr: errors.NewBlockNotFoundError("deleted under the run")}
 			},
 			rows:           true,
@@ -1117,7 +1146,7 @@ func TestMinedStepRowsRule(t *testing.T) {
 			name: "a block whose rows are stored at mined_set generation 0, its generation moving before mined_set, is requeued",
 			prepare: func(t *testing.T, f quickLaneCommitFixture) {
 				storeWithRows(t, f)
-				f.bv.utxoStore = &minedKillUtxoStore{Store: f.bv.utxoStore, k: &minedKill{at: 1}}
+				f.bv.utxoStore = &unmarkedUtxoStore{Store: f.bv.utxoStore}
 				f.bv.blockchainClient = &ancestorCheckChain{ClientI: f.bv.blockchainClient, minedSetErr: errors.NewStateError("the generation moved")}
 			},
 			rows:           true,
@@ -1136,7 +1165,7 @@ func TestMinedStepRowsRule(t *testing.T) {
 				})
 				require.NoError(t, err)
 				require.Contains(t, markedIDs[*f.txs[4].TxIDChainHash()], uint32(olderID))
-				f.bv.utxoStore = &minedKillUtxoStore{Store: f.bv.utxoStore, k: &minedKill{at: 1}}
+				f.bv.utxoStore = &unmarkedUtxoStore{Store: f.bv.utxoStore}
 				f.bv.blockchainClient = &ancestorCheckChain{ClientI: f.bv.blockchainClient, ancestor: true, olderID: olderID}
 			},
 			rows:           true,
@@ -1902,6 +1931,25 @@ func TestMinedStepStrictRefusals(t *testing.T) {
 			})
 		}
 	}
+
+	// At strict the stored rows must be the proven ones: an insert refused by other rows stored before
+	// leaves the block not yet mined, where at shadow the stored-rows shortcut keeps those rows.
+	t.Run("rows stored before that differ from the proven ones", func(t *testing.T) {
+		f := newQuickLaneCommitFixture(t, "STRICT_GATE_other_rows")
+		withSubtreeFiles(t, f)
+
+		attempt := quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
+		require.NoError(t, f.bv.storeQuickLaneBitmaps(ctx, f.block, quickLanePositionsFrom(attempt).subtreeBitmaps(len(f.block.Subtrees))))
+
+		f.bv.settings.UtxoStore.SetLaneConversionFinished(true)
+		require.True(t, f.bv.settings.UtxoStore.LaneStrict())
+
+		store(t, gate{f: f})
+		require.NoError(t, f.client.InsertLaneMapRows(ctx, f.block.Hash(), append(rowsOf(t, []uint64{lane.Pack(9, 1)}), coinbaseRowOf(t, f))))
+
+		require.Error(t, f.bv.setTxMinedStatus(ctx, f.block.Hash()))
+		require.False(t, blockMined(t, f), "mined_set stays false")
+	})
 }
 
 // dataOnlyOf is a data-only transaction spending output 3 of root, which quickLaneBlock leaves

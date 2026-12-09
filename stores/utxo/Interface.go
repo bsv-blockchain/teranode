@@ -701,12 +701,6 @@ type ParentOutputOptions struct{}
 // ParentOutputOption configures a ParentOutputsForValidation call.
 type ParentOutputOption func(*ParentOutputOptions)
 
-// SetMinedCleanupIncompleteKey is set to true in the data of an error SetMinedMulti returns when the
-// write after the mined update, which clears locked and creating on a transaction's extra records,
-// did not finish. Records whose master the update marked may then still hold a locked or creating
-// extra record, which only a repeat of the mined write clears.
-const SetMinedCleanupIncompleteKey = "set_mined_cleanup_incomplete"
-
 type MinedBlockInfo struct {
 	BlockID        uint32
 	BlockHeight    uint32
@@ -895,6 +889,9 @@ type Store interface {
 	//   - Every hash in `hashes` MUST appear as a key in the returned map.
 	//   - Every returned slice MUST contain minedBlockInfo.BlockID.
 	// Implementations that cannot prove this MUST return a non-nil error.
+	//
+	// An implementation marks that error with MarkSetMinedOnlyMissing only when every hash it failed
+	// has no record, and it marked and unlocked every other hash in full.
 	//
 	// When minedBlockInfo.UnsetMined is true, missing or empty entries are tolerated:
 	// the call may no-op for transactions that no longer exist.
