@@ -55,7 +55,7 @@ type LaneAuditBlobs interface {
 var laneAuditBins = []string{
 	fields.TxID.String(), fields.IsCoinbase.String(), fields.BlockIDs.String(), fields.Utxos.String(),
 	fields.LanePosition.String(), fields.ParentLanePositions.String(), fields.SpendingLanePositions.String(),
-	fields.SlotMovesOwed.String(), fields.Inputs.String(), fields.External.String(), binBodySkipped,
+	fields.SlotMovesOwed.String(), fields.Inputs.String(), fields.External.String(),
 }
 
 // spentUtxoSize is a spent slot in the utxos bin: the 32-byte utxo hash and 36 bytes of spending
@@ -357,8 +357,9 @@ func (r *laneAuditReader) ownPositionAt(key *aerospike.Key) ([]uint64, error) {
 }
 
 // recordParents returns a master record's distinct parents in the order its parent copy lists
-// them. counted is false when the store keeps nothing to count them by: a record stored without
-// its body, or an external transaction whose full stored copy is gone.
+// them. counted is false when the store keeps nothing to count them by: a record with no inputs
+// bin (one stored without its body), or an external one with no input references and no full
+// stored copy (gone, or trimmed to its outputs with more inputs than it keeps references for).
 func (r *laneAuditReader) recordParents(txid []byte, bins aerospike.BinMap) (parents []chainhash.Hash, counted bool, err error) {
 	var inpoints subtree.TxInpoints
 
@@ -367,8 +368,6 @@ func (r *laneAuditReader) recordParents(txid []byte, bins aerospike.BinMap) (par
 	switch {
 	case external && bins[fields.Inputs.String()] != nil:
 		inpoints, err = trimmedTxInpoints(bins)
-	case bodyNotRetained(bins):
-		return nil, false, nil
 	case external:
 		if r.external == nil {
 			return nil, false, errors.NewConfigurationError("transaction %x is stored externally, and the audit has no external store to read it from", txid)

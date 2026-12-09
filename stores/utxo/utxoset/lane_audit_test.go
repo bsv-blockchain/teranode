@@ -145,7 +145,12 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 	// Unmined children, whose identity rows keep their inpoints, so their parent copies are counted.
 	// mainTx's own copy is on a mined row, which keeps none. identTx's parent position differs by
 	// table, the stamped parents' survives only on a coin, and one parent was never stored.
-	never := mkTx(t, 1, 123)
+	// ghost's position survives only in preserved_parent, as after its tx_mined partition is dropped.
+	never, ghost := mkTx(t, 1, 123), mkTx(t, 1, 777)
+	_, err = s.pool.Exec(ctx, `INSERT INTO preserved_parent (txid, mined_height, block_id, subtree_idx, created_height, flags, preserve_until, lane_position)
+		VALUES ($1, 100, 99, 0, 100, 0, 1000, $2)`, ghost.TxIDChainHash()[:], lane.ToSigned(lane.Pack(3, 21)))
+	require.NoError(t, err)
+
 	children := []struct {
 		parent *bt.Tx
 		vout   uint32
@@ -157,6 +162,8 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 		{identTx, 2, lane.Pack(3, 13)},     // matches the tx_mined row, not the identity row
 		{stamped, 0, lane.Pack(3, 7)},      // matches the unspent coin
 		{spentStamped, 0, lane.Pack(3, 9)}, // matches the journal row
+		{offTx, 0, lane.Pack(3, 9)},        // matches the tx_mined row; its coins hold another
+		{ghost, 0, lane.Pack(3, 21)},       // matches the preserved_parent row
 		{never, 0, lane.Pack(1, 1)},        // its parent has no row
 	}
 
@@ -199,20 +206,20 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 	require.Equal(t, LaneAuditTables, progressed)
 
 	require.Equal(t, map[audit.Count]int64{
-		audit.OwnLane:                4,  // main, off-chain, and both rows of the mined-later record
-		audit.OwnCoinbaseLane:        6,  // the duplicate coinbases: identity row, rows for blocks 11 and 12, preserved copies
-		audit.OwnCoinbaseLaneWrong:   1,  // the unmined coinbase naming block 13
-		audit.OwnNone:                11, // the unmined record, the three spenders and the seven children
-		audit.CoverQueued:            9,  // main, every row of each mined-later record, and the duplicate coinbases' rows
-		audit.CoverOffMain:           1,
-		audit.CoverNoOwn:             12, // the unmined record, the stray coinbase, the three spenders and the seven children
-		audit.ParentsPresent:         6,  // the children with one entry for their one parent
-		audit.ParentsUncounted:       1,  // mainTx, mined through the block path, which keeps no inpoints
-		audit.ParentsMalformed:       2,  // the off-chain record's, and the child with two entries for one parent
-		audit.ParentsSampleMatch:     4,
+		audit.OwnLane:                5,                        // main, off-chain, both rows of the mined-later record, and ghost's preserved row
+		audit.OwnCoinbaseLane:        6,                        // the duplicate coinbases: identity row, rows for blocks 11 and 12, preserved copies
+		audit.OwnCoinbaseLaneWrong:   1,                        // the unmined coinbase naming block 13
+		audit.OwnNone:                int64(4 + len(children)), // the unmined record, the three spenders and the children
+		audit.CoverQueued:            9,                        // main, every row of each mined-later record, and the duplicate coinbases' rows
+		audit.CoverOffMain:           2,                        // the off-chain record and ghost's preserved row
+		audit.CoverNoOwn:             int64(5 + len(children)), // the unmined record, the stray coinbase, the three spenders and the children
+		audit.ParentsPresent:         8,                        // the children with one entry for their one parent
+		audit.ParentsUncounted:       1,                        // mainTx, mined through the block path, which keeps no inpoints
+		audit.ParentsMalformed:       2,                        // the off-chain record's, and the child with two entries for one parent
+		audit.ParentsSampleMatch:     6,
 		audit.ParentsSampleWrong:     1,
 		audit.ParentsSampleUnchecked: 1, // the child of a transaction never stored
-		audit.ParentsMissing:         6, // unmined, both rows of the mined-later record, and the three spenders
+		audit.ParentsMissing:         7, // unmined, both rows of the mined-later record, the three spenders and ghost's preserved row
 		audit.ParentsNotApplicable:   7,
 		audit.CoinWithPosition: int64(len(mainTx.Outputs) - 1 + len(identTx.Outputs) + len(cbTx.Outputs) + len(stamped.Outputs) + len(stampedOff.Outputs) +
 			len(stampedCoinbase.Outputs) - 1 + len(wrongCoinbase.Outputs) + len(notCoinbase.Outputs)),
@@ -226,7 +233,7 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 		audit.CoverCoinNotCB:         int64(len(notCoinbase.Outputs)),
 		audit.CoverCoinSkipped:       int64(len(identTx.Outputs) + len(stampedOff.Outputs)), // not stamped; off the main chain
 	}, tally.Counts)
-	require.Equal(t, map[string]int64{"utxoset tx_mined": 6, "utxoset tx_ident": 7 + int64(len(children)), "utxoset preserved_parent": 2}, tally.Kinds)
+	require.Equal(t, map[string]int64{"utxoset tx_mined": 6, "utxoset tx_ident": 7 + int64(len(children)), "utxoset preserved_parent": 3}, tally.Kinds)
 
 	// Block 11's rows list the main record, the mined-later record's tx_mined copy and the coinbase,
 	// but not the identity row's own position or the stamped transactions'.
