@@ -1279,6 +1279,58 @@ func TestForkAndReorgGates_ChargeWhatTheOtherReserved(t *testing.T) {
 		waitForkDone(t, f.stp, 1)
 	})
 
+	t.Run("a set retired while its build runs is charged until a GC after the build ends", func(t *testing.T) {
+		f := newForkFixture(t)
+		_, _, _, _, snapshot := f.stp.takePreparedForkSet([]*model.Block{f.block})
+
+		var once sync.Once
+
+		sample := reorgMemoryStats
+		defer func() { reorgMemoryStats = sample }()
+
+		reorgMemoryStats = func() (uint64, int64) {
+			once.Do(f.gated.hold) // the first sample is the fork gate's: its build then waits on the store
+			return live, limit
+		}
+		defer f.gated.release()
+
+		f.stp.PrepareBlock(f.block)
+		require.Eventually(t, func() bool {
+			f.stp.preparedMu.Lock()
+			defer f.stp.preparedMu.Unlock()
+
+			return f.stp.forkReserved > 0
+		}, 10*time.Second, time.Millisecond)
+
+		entry := forkEntries(f.stp)[0]
+		f.stp.releaseForkPrepared() // retired after the reorg's snapshot, while its build still runs
+		require.False(t, f.stp.reserveReorgMemory(room-400, snapshot), "the builder past its gate is charged")
+
+		cycle.Add(1) // a GC while the retired build still runs
+		f.gated.release()
+		select {
+		case <-entry.done:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the retired build did not end")
+		}
+
+		require.False(t, f.stp.reserveReorgMemory(room-100, snapshot), "a GC during the build did not sample its set")
+		cycle.Add(1) // a GC after the build ended
+		require.True(t, f.stp.reserveReorgMemory(room-100, snapshot))
+	})
+
+	t.Run("a set whose reservation ended before its build closed done stays charged", func(t *testing.T) {
+		f := newForkFixture(t)
+		cycle.Add(1) // any sample cycle: the set is charged whatever it is until its build ends
+
+		// endForkReservation has published the count and released the reservation; done is not closed yet
+		f.stp.preparedMu.Lock()
+		f.stp.retireForkLocked(&forkPrepared{charge: &forkCharge{done: make(chan struct{}), txCount: 8}})
+		f.stp.preparedMu.Unlock()
+
+		require.False(t, f.stp.reserveReorgMemory(room-100, 0), "the set is charged between its reservation and done")
+	})
+
 	t.Run("an admitted reorg refuses a fork gate until the reorg ends", func(t *testing.T) {
 		sc := newReorgScenario(t, smallScenarioConfig())
 		forkBytes := uint64(1 << 10)

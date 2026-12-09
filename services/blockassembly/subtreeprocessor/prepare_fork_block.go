@@ -143,10 +143,17 @@ func (stp *SubtreeProcessor) reserveReorgMemory(bytes, retiredSince uint64) bool
 		if retired.seq <= retiredSince {
 			continue
 		}
-		if !retired.recorded {
-			retired.gcCycle, retired.recorded = reorgGCCycles(), true
+		// forkReserved charges a build until its reservation ends, and this set's count from then until
+		// done closes; its sample cycle is recorded only after done, so a GC during the build does not
+		// release the set the build finishes after that GC
+		select {
+		case <-retired.charge.done:
+			if !retired.recorded {
+				retired.gcCycle, retired.recorded = reorgGCCycles(), true
+			}
+		default:
 		}
-		if gcCycle <= retired.gcCycle {
+		if !retired.recorded || gcCycle <= retired.gcCycle {
 			charged += retired.charge.txCount * fastPathSetBytesPerHash
 		}
 	}
