@@ -27,6 +27,8 @@ import (
 
 const laneAuditCommand = "audit-lane-coverage"
 
+const laneAuditMaxWorkers = 64
+
 const laneAuditLongHelp = `Counts how far the UTXO store's records carry lane positions, and checks that the lane map
 rows of the main chain list every position a record mined there holds. It reads an Aerospike or
 utxoset UTXO store and writes none of its records.
@@ -224,6 +226,9 @@ func laneAuditScanFor(ctx context.Context, logger ulogger.Logger, tSettings *set
 		partitions, err := partitionRange(*f.fromPartition, *f.partitions)
 		if err != nil {
 			return nil, release, err
+		}
+		if *f.workers > laneAuditMaxWorkers {
+			return nil, release, errors.NewInvalidArgumentError("--workers %d exceeds the maximum of %d", *f.workers, laneAuditMaxWorkers)
 		}
 
 		namespace, set, err := aerospike.LaneAuditTarget(storeURL)

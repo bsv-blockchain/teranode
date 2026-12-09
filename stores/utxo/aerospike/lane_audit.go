@@ -142,7 +142,7 @@ func AuditLaneCoverage(ctx context.Context, client *uaerospike.Client, namespace
 
 	jobs := make(chan int)
 
-	for i := 0; i < max(opts.Workers, 1); i++ {
+	for i := 0; i < min(max(opts.Workers, 1), len(opts.Partitions)); i++ {
 		wg.Add(1)
 
 		go func() {
