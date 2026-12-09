@@ -6,15 +6,14 @@ import (
 	"flag"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
-	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
-	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/settings"
 	blockchainstore "github.com/bsv-blockchain/teranode/stores/blockchain"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -24,86 +23,112 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// laneAuditFakeChain is a one-block main chain, block ID 1 at height 0, whose best block can move
-// to another header after the first read.
-type laneAuditFakeChain struct {
-	header, moved *model.BlockHeader
-	bestReads     int
-	rows          []lane.MapRow
-}
-
-func newLaneAuditFakeChain() *laneAuditFakeChain {
-	return &laneAuditFakeChain{header: &model.BlockHeader{Version: 1, HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{1}}}
-}
-
-func (f *laneAuditFakeChain) GetBestBlockHeaderUncached(context.Context) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
-	f.bestReads++
-	if f.moved != nil && f.bestReads > 1 {
-		return f.moved, &model.BlockHeaderMeta{ID: 2, Height: 1}, nil
-	}
-
-	return f.header, &model.BlockHeaderMeta{ID: 1, Height: 0, MinedSet: true}, nil
-}
-
-func (f *laneAuditFakeChain) GetBlockHeadersByParentLinks(context.Context, *chainhash.Hash, uint64) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error) {
-	return []*model.BlockHeader{f.header}, []*model.BlockHeaderMeta{{ID: 1, Height: 0, MinedSet: true}}, nil
-}
-
-func (f *laneAuditFakeChain) LaneMapRows(context.Context, uint32) ([]lane.MapRow, error) {
-	return f.rows, nil
-}
-
 func roaringOf(positions ...uint64) *roaring64.Bitmap { return roaring64.BitmapOf(positions...) }
 
-// scanOf is a store scan that finds one record mined in block 1 at lane 3 position own.
-func scanOf(own uint64) laneAuditScan {
+// scanOf is a store scan that finds one record mined in blockID at lane 3 position own.
+func scanOf(blockID uint32, own uint64) laneAuditScan {
 	return func(_ context.Context, chain *audit.Chain) (*audit.Tally, error) {
 		tally := audit.NewTally(chain)
 		tally.Scope = []string{"test store"}
-		tally.Add(audit.Record{Kind: "test", Own: lane.Pack(3, own), BlockIDs: []uint32{1}, Parents: audit.ParentsPresent})
+		tally.Add(audit.Record{Kind: "test", Own: lane.Pack(3, own), BlockIDs: []uint32{blockID}, Parents: audit.ParentsPresent})
 
 		return tally, nil
 	}
 }
 
+// TestRunLaneAudit runs the walk and the rows check against a real blockchain store: genesis, a
+// block whose rows list lane 3 position 5, and in the gap case a block marked mined_set with no rows
+// and one whose stored row the store refuses.
 func TestRunLaneAudit(t *testing.T) {
+	type record struct {
+		block int // index into the stored blocks
+		own   uint64
+	}
+
 	cases := []struct {
-		name    string
-		moved   bool
-		own     uint64
-		wantErr string
-		wantOut string
+		name       string
+		gaps       bool // store a block with no rows and one with a row running from 9 down to 1
+		moved      bool
+		records    []record
+		wantErr    string
+		wantHeight string
+		wantOut    []string
 	}{
-		{name: "the rows list the position", own: 5, wantOut: string(audit.CoverCovered)},
-		{name: "the rows miss the position", own: 9, wantErr: "found 1 faults", wantOut: "lane 3 position 9"},
-		{name: "the best block moved", own: 5, moved: true, wantErr: "teranode is running"},
+		{name: "the rows list the position", records: []record{{0, 5}}, wantHeight: "at height 1; 2 main-chain blocks from height 0",
+			wantOut: []string{string(audit.CoverCovered)}},
+		{name: "the rows miss the position", records: []record{{0, 9}}, wantErr: "found 1 faults", wantHeight: "at height 1; 2 main-chain blocks from height 0",
+			wantOut: []string{"lane 3 position 9"}},
+		{name: "the best block moved", records: []record{{0, 5}}, moved: true, wantErr: "teranode is running", wantHeight: "at height 1; 2 main-chain blocks from height 0"},
+		{name: "a block without rows and a block whose rows the store refuses", gaps: true, records: []record{{0, 5}, {0, 9}, {2, 4}},
+			wantErr: "found 4 faults", wantHeight: "at height 3; 4 main-chain blocks from height 0",
+			wantOut: []string{"lane 3 position 9", string(audit.CoverCovered), string(audit.BlocksGapMined), string(audit.BlocksBadRows) + ": ",
+				"lane 3 map row"}},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			chain := newLaneAuditFakeChain()
+			h := newMinedSetAuditHarness(t)
+			_, first := h.storeBlock(true, true)
+			blocks := []uint32{first}
+
 			rows, err := lane.BuildMapRows(3, roaringOf(5))
 			require.NoError(t, err)
-			chain.rows = rows
+			require.NoError(t, h.chain.InsertLaneMapRows(h.ctx, first, rows))
+
+			if tc.gaps {
+				_, second := h.storeBlock(true, true)
+				_, third := h.storeBlock(true, true)
+				blocks = append(blocks, second, third)
+
+				_, err = h.chain.GetDB().ExecContext(h.ctx, fmt.Sprintf("INSERT INTO lane_map (block_id, lane, first, last, first_hole, tag, hole_data) VALUES (%d, 3, 9, 1, 0, 0, NULL)", third))
+				require.NoError(t, err)
+			}
+
+			scan := func(_ context.Context, chain *audit.Chain) (*audit.Tally, error) {
+				for _, id := range blocks {
+					require.True(t, chain.OnMain(id))
+				}
+
+				tally := audit.NewTally(chain)
+				tally.Scope = []string{"test store"}
+
+				for _, r := range tc.records {
+					tally.Add(audit.Record{Kind: "test", Own: lane.Pack(3, r.own), BlockIDs: []uint32{blocks[r.block]}, Parents: audit.ParentsPresent})
+				}
+
+				return tally, nil
+			}
 
 			if tc.moved {
-				chain.moved = &model.BlockHeader{Version: 1, HashPrevBlock: chain.header.Hash(), HashMerkleRoot: &chainhash.Hash{2}}
+				// A block stored while the scan runs moves the best block.
+				inner := scan
+				scan = func(ctx context.Context, chain *audit.Chain) (*audit.Tally, error) {
+					h.storeBlock(true, true)
+					return inner(ctx, chain)
+				}
 			}
 
 			var out bytes.Buffer
-			err = runLaneAudit(context.Background(), chain, scanOf(tc.own), 0, 5, &out)
+			err = runLaneAudit(h.ctx, h.chain, scan, 0, 5, &out)
 
 			if tc.wantErr == "" {
 				require.NoError(t, err)
 			} else {
-				require.ErrorContains(t, err, tc.wantErr)
+				require.ErrorContains(t, err, tc.wantErr, out.String())
 			}
 
-			require.Contains(t, out.String(), "at height 0; 1 main-chain blocks from height 0")
+			require.Contains(t, out.String(), tc.wantHeight)
 
-			if tc.wantOut != "" {
-				require.Contains(t, out.String(), tc.wantOut)
+			for _, want := range tc.wantOut {
+				require.Contains(t, out.String(), want)
+			}
+
+			if tc.wantOut != nil {
 				require.Contains(t, out.String(), "scope: test store")
+			}
+
+			if tc.gaps {
+				require.Regexp(t, regexp.QuoteMeta(string(audit.CoverBadRow))+` +1\n`, out.String())
 			}
 		})
 	}
@@ -118,11 +143,18 @@ func TestLaneAuditIsDispatched(t *testing.T) {
 	out, err := runCLIChild("TestLaneAuditIsDispatched", laneAuditCommand, "--help")
 	require.NoError(t, err, out)
 	require.Contains(t, out, "Usage of "+laneAuditCommand)
-	require.Contains(t, out, "writes nothing to it")
+	require.Contains(t, out, "writes none of its records")
 }
 
 // The command reads only an Aerospike or utxoset store, and checks its flags before it opens anything.
 func TestLaneAuditRefusesBeforeOpening(t *testing.T) {
+	restore := newLaneAuditBlockchainStore
+	t.Cleanup(func() { newLaneAuditBlockchainStore = restore })
+	newLaneAuditBlockchainStore = func(ulogger.Logger, *url.URL, *settings.Settings) (blockchainstore.Store, error) {
+		t.Error("the blockchain store was opened before the flags were checked")
+		return nil, errors.NewProcessingError("not opened")
+	}
+
 	cases := []struct {
 		name    string
 		store   string
@@ -133,8 +165,12 @@ func TestLaneAuditRefusesBeforeOpening(t *testing.T) {
 		{name: "no store", wantErr: "needs a utxostore setting"},
 		{name: "another store", store: "sqlite:///utxo", wantErr: "not sqlite"},
 		{name: "partitions past the last", store: "aerospike://localhost:3000/test", flags: []string{"--from-partition", "4095", "--partitions", "2"}, wantErr: "not within 0 to 4095"},
+		{name: "no aerospike namespace", store: "aerospike://localhost:3000", wantErr: "names no namespace"},
 		{name: "an argument", store: "utxoset://localhost/x", args: []string{"extra"}, wantErr: "takes no arguments"},
 		{name: "a height past uint32", store: "utxoset://localhost/x", flags: []string{"--from-height", "4294967296"}, wantErr: "not a block height"},
+		{name: "an unknown table", store: "utxoset://localhost/x", flags: []string{"--tables", "tx_mined,utxos"}, wantErr: "\"utxos\" is not one of"},
+		{name: "a table listed twice", store: "utxoset://localhost/x", flags: []string{"--tables", "utxo,utxo"}, wantErr: "listed twice"},
+		{name: "an unreachable utxoset database", store: "utxoset://nobody:none@127.0.0.1:1/missing?connect_timeout=1", wantErr: "reach the database"},
 	}
 
 	for _, tc := range cases {
@@ -156,21 +192,6 @@ func TestLaneAuditRefusesBeforeOpening(t *testing.T) {
 			require.ErrorContains(t, err, tc.wantErr)
 		})
 	}
-}
-
-// A utxoset store gets the read-only pool scan, which fails cleanly when the database is not there.
-func TestLaneAuditScanForUtxoset(t *testing.T) {
-	tSettings := test.CreateBaseTestSettings(t)
-	u, err := url.Parse("utxoset://nobody:none@127.0.0.1:1/missing?connect_timeout=1")
-	require.NoError(t, err)
-	tSettings.UtxoStore.UtxoStore = u
-
-	fs := flag.NewFlagSet(laneAuditCommand, flag.ContinueOnError)
-	scan, err := laneAuditScanFor(ulogger.TestLogger{}, tSettings, registerLaneAuditFlags(fs), func(string) {})
-	require.NoError(t, err)
-
-	_, err = scan(context.Background(), audit.NewChain(nil, 0))
-	require.ErrorContains(t, err, "reach the database")
 }
 
 // The blockchain store opens with a lock timeout on PostgreSQL, so its schema steps cannot queue
@@ -226,17 +247,19 @@ func TestLaneAuditProgressNeverBlocksTheScan(t *testing.T) {
 
 // The command's scan never waits on a stalled reader of its progress lines.
 func TestLaneAuditExecuteScanNeverWaitsOnOutput(t *testing.T) {
-	chain := newLaneAuditFakeChain()
+	h := newMinedSetAuditHarness(t)
+	_, blockID := h.storeBlock(true, true)
 	rows, err := lane.BuildMapRows(3, roaringOf(5))
 	require.NoError(t, err)
-	chain.rows = rows
+	require.NoError(t, h.chain.InsertLaneMapRows(h.ctx, blockID, rows))
 
 	restoreChain, restoreScan := openLaneAuditChain, pickLaneAuditScan
 	t.Cleanup(func() { openLaneAuditChain, pickLaneAuditScan = restoreChain, restoreScan })
 
-	openLaneAuditChain = func(ulogger.Logger, *settings.Settings) (laneAuditChain, error) { return chain, nil }
+	openLaneAuditChain = func(ulogger.Logger, *settings.Settings) (laneAuditChain, error) { return h.chain, nil }
 	scanned := make(chan struct{})
-	pickLaneAuditScan = func(_ ulogger.Logger, _ *settings.Settings, _ *laneAuditFlags, say func(string)) (laneAuditScan, error) {
+	released := false
+	pickLaneAuditScan = func(_ context.Context, _ ulogger.Logger, _ *settings.Settings, _ *laneAuditFlags, say func(string)) (laneAuditScan, func(), error) {
 		return func(ctx context.Context, c *audit.Chain) (*audit.Tally, error) {
 			for range laneAuditProgressQueue * 4 {
 				say("progress\n")
@@ -244,8 +267,8 @@ func TestLaneAuditExecuteScanNeverWaitsOnOutput(t *testing.T) {
 
 			close(scanned)
 
-			return scanOf(5)(ctx, c)
-		}, nil
+			return scanOf(blockID, 5)(ctx, c)
+		}, func() { released = true }, nil
 	}
 
 	out := &stalledWriter{release: make(chan struct{}), only: "progress"}
@@ -263,6 +286,8 @@ func TestLaneAuditExecuteScanNeverWaitsOnOutput(t *testing.T) {
 	close(out.release)
 	require.NoError(t, <-done)
 	require.Contains(t, out.got.String(), string(audit.CoverCovered))
+	require.Error(t, h.chain.GetDB().PingContext(h.ctx), "the blockchain store is closed, so its background work stops before exit")
+	require.True(t, released, "what the scan opened is released")
 }
 
 // stalledWriter holds every write until release is closed; with only set, only writes that start
@@ -287,36 +312,4 @@ func (w *stalledWriter) Write(p []byte) (int, error) {
 	w.got.Write(p)
 
 	return len(p), nil
-}
-
-// The walk and the rows check read a real blockchain store: genesis, a block whose rows list lane 3
-// position 5, and a block marked mined_set with no rows.
-func TestRunLaneAuditReadsARealBlockchainStore(t *testing.T) {
-	h := newMinedSetAuditHarness(t)
-	_, first := h.storeBlock(true, true)
-	_, second := h.storeBlock(true, true)
-
-	rows, err := lane.BuildMapRows(3, roaringOf(5))
-	require.NoError(t, err)
-	require.NoError(t, h.chain.InsertLaneMapRows(h.ctx, first, rows))
-
-	scan := func(_ context.Context, chain *audit.Chain) (*audit.Tally, error) {
-		require.True(t, chain.OnMain(first))
-		require.True(t, chain.OnMain(second))
-
-		tally := audit.NewTally(chain)
-		tally.Scope = []string{"test store"}
-		tally.Add(audit.Record{Kind: "test", Own: lane.Pack(3, 5), BlockIDs: []uint32{first}, Parents: audit.ParentsPresent})
-		tally.Add(audit.Record{Kind: "test", Own: lane.Pack(3, 9), BlockIDs: []uint32{first}, Parents: audit.ParentsPresent})
-
-		return tally, nil
-	}
-
-	var out bytes.Buffer
-	err = runLaneAudit(h.ctx, h.chain, scan, 0, 5, &out)
-	require.ErrorContains(t, err, "found 2 faults", out.String())
-	require.Contains(t, out.String(), "at height 2; 3 main-chain blocks from height 0")
-	require.Contains(t, out.String(), "lane 3 position 9")
-	require.Contains(t, out.String(), string(audit.CoverCovered))
-	require.Contains(t, out.String(), string(audit.BlocksGapMined))
 }

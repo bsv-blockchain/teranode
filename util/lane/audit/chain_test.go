@@ -2,12 +2,17 @@ package audit
 
 import (
 	"context"
+	"fmt"
+	"net/url"
 	"testing"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/model"
+	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
+	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/require"
 )
 
@@ -16,7 +21,9 @@ import (
 type fakeHeaders struct {
 	headers []*model.BlockHeader // by height
 	perCall int
-	broken  int // height whose parent link is replaced, or -1
+	broken  int  // height whose parent link is replaced, or -1
+	missing int  // heights below this are not stored
+	short   bool // each read returns one meta fewer than headers
 }
 
 func newFakeHeaders(n int) *fakeHeaders {
@@ -52,7 +59,7 @@ func (f *fakeHeaders) GetBlockHeadersByParentLinks(_ context.Context, hash *chai
 			continue
 		}
 
-		for ; h >= 0 && len(hs) < f.perCall && uint64(len(hs)) < n; h-- {
+		for ; h >= f.missing && len(hs) < f.perCall && uint64(len(hs)) < n; h-- {
 			header := f.headers[h]
 			if h == f.broken {
 				header = &model.BlockHeader{Version: 2, HashPrevBlock: header.HashPrevBlock, HashMerkleRoot: header.HashMerkleRoot}
@@ -63,6 +70,10 @@ func (f *fakeHeaders) GetBlockHeadersByParentLinks(_ context.Context, hash *chai
 		}
 
 		break
+	}
+
+	if f.short && len(ms) > 0 {
+		ms = ms[:len(ms)-1]
 	}
 
 	return hs, ms, nil
@@ -102,8 +113,45 @@ func TestWalkMainChainRefuses(t *testing.T) {
 	src.broken = 4
 	_, _, err = WalkMainChain(context.Background(), src, 0)
 	require.ErrorContains(t, err, "is not the parent")
+
+	src = newFakeHeaders(8)
+	src.missing = 3
+	_, _, err = WalkMainChain(context.Background(), src, 0)
+	require.ErrorContains(t, err, "ends before height 0")
+
+	src = newFakeHeaders(8)
+	src.short = true
+	_, _, err = WalkMainChain(context.Background(), src, 0)
+	require.ErrorContains(t, err, "ends before height 0")
 }
 
+// rowStore is a sqlitememory blockchain store holding the given map rows for each block ID.
+func rowStore(t *testing.T, rows map[uint32][]lane.MapRow) *blockchainsql.SQL {
+	t.Helper()
+
+	store, err := blockchainsql.New(ulogger.TestLogger{}, &url.URL{Scheme: "sqlitememory", Path: "/lane-audit"}, test.CreateBaseTestSettings(t))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close(context.Background()) })
+
+	for id, blockRows := range rows {
+		require.NoError(t, store.InsertLaneMapRows(context.Background(), id, blockRows))
+	}
+
+	return store
+}
+
+// storeBadRow writes a lane 3 row running from 9 down to 1 for blockID, which the store refuses
+// on reading, with every other row of the block.
+func storeBadRow(t *testing.T, store *blockchainsql.SQL, blockID uint32) {
+	t.Helper()
+
+	_, err := store.GetDB().ExecContext(context.Background(),
+		fmt.Sprintf("INSERT INTO lane_map (block_id, lane, first, last, first_hole, tag, hole_data) VALUES (%d, 3, 9, 1, 0, 0, NULL)", blockID))
+	require.NoError(t, err)
+}
+
+// fakeRows is a row source other than the SQL store, which refuses a block whose rows fail
+// their check; this one hands them over, so one lane's bad row is judged on its own.
 type fakeRows map[uint32][]lane.MapRow
 
 func (f fakeRows) LaneMapRows(_ context.Context, blockID uint32) ([]lane.MapRow, error) {
@@ -136,9 +184,7 @@ func TestCompareChecksQueuedPositionsAgainstEachBlocksRows(t *testing.T) {
 		tally.Add(r)
 	}
 
-	src := fakeRows{11: mustRows(t, 3, 5, 6, 8)}
-
-	samples, err := Compare(context.Background(), src, tally, 10)
+	samples, err := Compare(context.Background(), rowStore(t, map[uint32][]lane.MapRow{11: mustRows(t, 3, 5, 6, 8)}), tally, 10)
 	require.NoError(t, err)
 
 	require.Equal(t, int64(2), tally.Counts[CoverCovered])
@@ -158,13 +204,69 @@ func TestCompareChecksQueuedPositionsAgainstEachBlocksRows(t *testing.T) {
 	require.Equal(t, int64(3), tally.Faults())
 }
 
+// A row source that hands over a lane's row failing its check (First above Last) gets that lane's
+// queued positions counted as a fault, and the block's other lanes are still checked.
+func TestCompareCountsALanesBadRowAndChecksTheOthers(t *testing.T) {
+	tally := NewTally(NewChain([]Block{{ID: 11, Height: 101, MinedSet: true}}, 0))
+	tally.Add(Record{Own: lane.Pack(3, 5), BlockIDs: []uint32{11}, Parents: ParentsPresent})
+	tally.Add(Record{Own: lane.Pack(5, 1), BlockIDs: []uint32{11}, Parents: ParentsPresent})
+	tally.Add(Record{Own: lane.Pack(5, 2), BlockIDs: []uint32{11}, Parents: ParentsPresent})
+
+	src := fakeRows{11: append(mustRows(t, 3, 5), lane.MapRow{Lane: 5, First: 9, Last: 1, Tag: lane.RowTagRange})}
+
+	samples, err := Compare(context.Background(), src, tally, 10)
+	require.NoError(t, err)
+	require.Equal(t, int64(2), tally.Counts[CoverBadRow])
+	require.Equal(t, int64(1), tally.Counts[CoverCovered])
+	require.Equal(t, []Sample{{Height: 101, BlockID: 11, Lane: 5, What: CoverBadRow}}, samples)
+}
+
+// A store that refuses a block's rows as failing their check is a fault the audit counts and goes
+// past; a store that cannot read them stops the audit.
+func TestCompareCountsRefusedRowsAndStopsOnAFailedRead(t *testing.T) {
+	newTally := func() *Tally {
+		tally := NewTally(testChain(0))
+		tally.Add(Record{Own: lane.Pack(3, 5), BlockIDs: []uint32{11}, Parents: ParentsPresent})
+		tally.Add(Record{Own: lane.Pack(4, 6), BlockIDs: []uint32{11}, Parents: ParentsPresent})
+		tally.Add(Record{Own: lane.Pack(3, 2), BlockIDs: []uint32{12}, Parents: ParentsPresent})
+
+		return tally
+	}
+
+	// Block 12 has no rows; after a block whose rows were refused, that is a gap.
+	tally := newTally()
+	src := rowStore(t, nil)
+	storeBadRow(t, src, 11)
+
+	samples, err := Compare(context.Background(), src, tally, 10)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), tally.Counts[BlocksBadRows])
+	require.Equal(t, int64(2), tally.Counts[CoverBadRow])
+	require.Equal(t, int64(1), tally.Counts[CoverNoRows], "block 12 is still read")
+	require.Equal(t, int64(1), tally.Counts[BlocksBefore])
+	require.Equal(t, int64(1), tally.Counts[BlocksGap], "a block with refused rows has rows")
+	require.Len(t, samples, 2)
+	require.Contains(t, samples[0].Detail, "stored lane map row of block 11", "the store's reason")
+	samples[0].Detail = ""
+	require.Equal(t, []Sample{
+		{Height: 101, BlockID: 11, What: BlocksBadRows},
+		{Height: 102, BlockID: 12, What: BlocksGapMined},
+	}, samples)
+	require.Equal(t, int64(4), tally.Faults())
+
+	// A store that cannot read at all stops the audit at the first block it reads.
+	require.NoError(t, src.GetDB().Close())
+	_, err = Compare(context.Background(), src, newTally(), 10)
+	require.ErrorContains(t, err, "could not read the map rows of block ID 10")
+}
+
 func TestCompareKeepsAtMostMaxSamples(t *testing.T) {
 	tally := NewTally(testChain(0))
 	for p := uint64(1); p <= 5; p++ {
 		tally.Add(Record{Own: lane.Pack(3, p), BlockIDs: []uint32{11}, Parents: ParentsPresent})
 	}
 
-	samples, err := Compare(context.Background(), fakeRows{11: mustRows(t, 4, 1)}, tally, 2)
+	samples, err := Compare(context.Background(), rowStore(t, map[uint32][]lane.MapRow{11: mustRows(t, 4, 1)}), tally, 2)
 	require.NoError(t, err)
 	require.Len(t, samples, 2)
 	require.Equal(t, int64(5), tally.Counts[CoverMissed])
@@ -175,9 +277,11 @@ func TestCompareKeepsAtMostMaxSamples(t *testing.T) {
 func TestCompareDoesNotJudgeBlocksBeforeRowsWhenTheWalkIsCut(t *testing.T) {
 	cut, whole := NewTally(testChain(100)), NewTally(testChain(0))
 
-	_, err := Compare(context.Background(), fakeRows{}, cut, 0)
+	src := rowStore(t, nil)
+
+	_, err := Compare(context.Background(), src, cut, 0)
 	require.NoError(t, err)
-	_, err = Compare(context.Background(), fakeRows{}, whole, 0)
+	_, err = Compare(context.Background(), src, whole, 0)
 	require.NoError(t, err)
 
 	require.Equal(t, map[Count]int64{BlocksBeforeWalk: 3}, cut.Counts)

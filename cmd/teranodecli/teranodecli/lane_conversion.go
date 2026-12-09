@@ -35,14 +35,15 @@ empty spent slots and missing parent copies, come in later builds.
 It runs the same scan as audit-lane-coverage over the whole store, walking the main chain from
 genesis. The store is complete when the audit finds no fault and every count is one an empty
 segment accepts: own positions in lanes 0 to 253, coinbases in lane 254 at one of their blocks,
-parent copies present (a copy is not read, so one missing a parent passes), spent slots holding a
-spender position, the checkpoint marker or a frozen output, pages with or without their own
-position (a page's own position is not compared with its master's), unmined or off-chain records,
-records whose block's rows list them, and one main-chain block without rows below the first with
-rows (genesis). A transaction record whose own position is in lane 255, which only a numbering
-conversion assigns, is refused; positions on Aerospike pages and in utxoset's coin and journal
-rows are not checked by lane. Anything else is listed as a gap and the command exits 1 having
-recorded nothing.
+parent copies holding one entry per distinct parent (or present, where the store keeps no inputs
+to count them by), spent slots holding a spender position, the checkpoint marker or a frozen
+output, pages holding no position or their master's, pages whose master record is gone, unmined
+or off-chain records, records whose block's rows list them, utxoset coins the rows check queued
+or skipped, and one main-chain block without rows below the first with rows (genesis). A
+transaction record whose own position is in lane 255, which only a numbering conversion assigns,
+is refused; positions in utxoset's coin and journal rows, and on pages whose master is gone, are
+not checked by lane. Anything else is listed as a gap and the command exits 1 having recorded
+nothing.
 
 When the store is complete it writes the assignment manifest at --manifest, records the segment
 in the blockchain database, reads the best block again, and records the segment complete with a
@@ -115,10 +116,12 @@ func laneConversionExecute(logger ulogger.Logger, tSettings *settings.Settings, 
 		say, stopProgress := laneAuditProgress(out)
 		defer stopProgress()
 
-		scan, err := pickLaneAuditScan(logger, tSettings, wholeStoreAuditFlags(*f.workers, *f.samples), say)
+		scan, release, err := pickLaneAuditScan(ctx, logger, tSettings, wholeStoreAuditFlags(*f.workers, *f.samples), say)
 		if err != nil {
 			return err
 		}
+
+		defer release()
 
 		scanThenFlush := func(ctx context.Context, chain *audit.Chain) (*audit.Tally, error) {
 			defer stopProgress()
@@ -129,6 +132,18 @@ func laneConversionExecute(logger ulogger.Logger, tSettings *settings.Settings, 
 		if err != nil {
 			return errors.NewStorageError("could not open the blockchain store", err)
 		}
+
+		defer func() {
+			// A Ctrl-C while the store closes ends the command at once, not after the close.
+			stop()
+
+			closeCtx, cancel := context.WithTimeout(context.Background(), laneAuditCloseTimeout)
+			defer cancel()
+
+			if err := chain.Close(closeCtx); err != nil {
+				logger.Warnf("[%s] could not close the blockchain store: %v", laneConversionCommand, err)
+			}
+		}()
 
 		return runLaneConversion(ctx, chain, scanThenFlush, laneConversionOptions{manifest: *f.manifest, dryRun: *f.dryRun, samples: *f.samples}, out)
 	}

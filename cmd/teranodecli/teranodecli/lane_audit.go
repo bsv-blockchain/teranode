@@ -29,15 +29,28 @@ const laneAuditCommand = "audit-lane-coverage"
 
 const laneAuditLongHelp = `Counts how far the UTXO store's records carry lane positions, and checks that the lane map
 rows of the main chain list every position a record mined there holds. It reads an Aerospike or
-utxoset UTXO store and writes nothing to it.
+utxoset UTXO store and writes none of its records.
 
 For each transaction record it counts whether the record holds its own position and in which
-lane, and whether a record that has parents holds its copy of their positions. On Aerospike it
+lane, and whether a record that has parents holds its copy of their positions, with one entry
+for each distinct parent its inputs name. On Aerospike the inputs come from the inputs bin, or
+from the stored transaction of an external one; on utxoset from tx_inpoints. A record whose
+store keeps no inputs (an Aerospike record stored without its body) is counted apart, its copy
+not counted; utxoset writes a copy only beside tx_inpoints. The first --parent-samples records with a counted
+copy also have each entry checked against the position its parent's records hold. On Aerospike it
 also counts the spender position in the slot of every spent output (a position, the checkpoint
-marker a record-less spender leaves, or empty), page records with a position, without one, or with
-a value that is not a position, and slot moves still owed. It does not compare a page's position
-with its master's. On utxoset it also counts the unspent outputs and spend
-journal rows that hold their creator's position.
+marker a record-less spender leaves, the conversion's marker for a spender pruned before it, empty,
+or a frozen output), page records with a position, without one, or with
+a value that is not a position, and slot moves still owed. A page's position is compared with
+its master's, and a page whose master holds another is a fault. On utxoset it also counts the unspent outputs and spend
+journal rows that hold their creator's position, and checks each valid one that names its
+creator's block against that block, or for a coinbase in lane 254 against the block its position
+names. A coinbase coin mined in a walked main-chain block is a fault when its position names a
+block above its own or, on a walk from height 0, a block off the main chain; a walk cut by
+--from-height cannot judge a named block it did not reach. A lane 254 position past any block ID is
+a fault, and so is a coin in lane 254 whose creator is not a coinbase. Once the stamp has deleted a
+transaction's identity row and its tx_mined partition has been dropped, its coins may be the only
+rows left holding its position and its block (preserved_parent can keep another copy).
 
 It walks the main chain from the best block down to --from-height by parent hash, then reads each
 block's map rows and checks the positions queued against it. A coinbase in lane 254 is checked
@@ -57,7 +70,10 @@ Stop teranode first. The command reads the best block before and after and fails
 node writing unmined transactions without a new block is not caught by that check.
 
 The UTXO store is opened read only: an Aerospike client with no store startup, or a Postgres pool
-whose transactions are all read only. The blockchain store is not: it opens as rewrite-body-records
+whose transactions are all read only and whose lock waits fail after 10 seconds. On Aerospike the external transaction store the store URL
+names is opened as the node opens it; a file store there creates its directories if they are
+missing and, in the background, removes write files left unfinished for over an hour, as every
+service does when it opens one. The blockchain store is not: it opens as rewrite-body-records
 opens it, with its normal startup. On Postgres that runs its create-if-missing schema steps, sets
 the blocks table's autovacuum option, makes sure its chain-write row exists,
 stores the genesis block if the database has none, and starts its background
@@ -66,9 +82,17 @@ reservation rows whose blocks are stored. The audit reads none of those flags; i
 parent hash. On Postgres it opens the store with a lock_timeout of 10 seconds, so a step that would
 wait on another session's lock fails the command instead of queuing.
 
-The Aerospike scan reads every record in the chosen partitions. The utxoset utxo and spend_journal
-tables are read with one count each, a full scan of each table. A run limited with --partitions or
---tables counts only what it read; the report prints its scope.`
+The Aerospike scan reads every record in the chosen partitions with its inputs bin, plus the
+stored transaction of each external record with a parent copy, the master of each page holding a
+position, and one record per parent for each sampled copy. The utxoset utxo and spend_journal
+tables are read row by row, a full scan of each table; the record tables are read with their
+tx_inpoints, and each sampled copy costs five key lookups per parent. A run limited with --partitions or
+--tables counts only what it read; the report prints its scope.
+
+The positions queued for the rows check stay in memory until it runs. Measured on synthetic
+positions, that is about 470 bytes for each block and lane plus 3 to 14 bytes a position: about
+3.4 GiB for 900 million positions over 900,000 blocks. --from-height bounds it, since nothing
+mined only below it is queued.`
 
 type laneAuditFlags struct {
 	fromHeight    *uint
@@ -77,6 +101,7 @@ type laneAuditFlags struct {
 	workers       *int
 	tables        *string
 	samples       *int
+	parentSamples *int
 }
 
 func registerLaneAuditFlags(fs *flag.FlagSet) *laneAuditFlags {
@@ -87,14 +112,19 @@ func registerLaneAuditFlags(fs *flag.FlagSet) *laneAuditFlags {
 		workers:       fs.Int("workers", 8, "Aerospike: partitions scanned at once"),
 		tables:        fs.String("tables", strings.Join(utxoset.LaneAuditTables, ","), "utxoset: the tables to read"),
 		samples:       fs.Int("samples", 20, "Findings to list by block and position"),
+		parentSamples: fs.Int("parent-samples", 1000, "Records whose parent copy has each entry checked against its parent's own position, one read per parent"),
 	}
 }
 
-// laneAuditChain is what the command reads of the blockchain store.
+// laneAuditChain is what the command reads of the blockchain store, and its Close.
 type laneAuditChain interface {
 	audit.HeaderSource
 	audit.RowSource
+	Close(ctx context.Context) error
 }
+
+// laneAuditCloseTimeout bounds the wait for the blockchain store's background work to stop.
+const laneAuditCloseTimeout = 10 * time.Second
 
 // newLaneAuditBlockchainStore opens the blockchain store; a test replaces it to see the URL it gets.
 var newLaneAuditBlockchainStore = blockchainstore.NewStore
@@ -141,10 +171,12 @@ func laneAuditExecute(logger ulogger.Logger, tSettings *settings.Settings, f *la
 		say, stopProgress := laneAuditProgress(out)
 		defer stopProgress()
 
-		scan, err := pickLaneAuditScan(logger, tSettings, f, say)
+		scan, release, err := pickLaneAuditScan(ctx, logger, tSettings, f, say)
 		if err != nil {
 			return err
 		}
+
+		defer release()
 
 		// The progress lines are all out before the report starts.
 		scanThenFlush := func(ctx context.Context, chain *audit.Chain) (*audit.Tally, error) {
@@ -157,6 +189,18 @@ func laneAuditExecute(logger ulogger.Logger, tSettings *settings.Settings, f *la
 			return errors.NewStorageError("could not open the blockchain store", err)
 		}
 
+		defer func() {
+			// A Ctrl-C while the store closes ends the command at once, not after the close.
+			stop()
+
+			closeCtx, cancel := context.WithTimeout(context.Background(), laneAuditCloseTimeout)
+			defer cancel()
+
+			if err := chain.Close(closeCtx); err != nil {
+				logger.Warnf("[%s] could not close the blockchain store: %v", laneAuditCommand, err)
+			}
+		}()
+
 		return runLaneAudit(ctx, chain, scanThenFlush, uint32(*f.fromHeight), *f.samples, out) //nolint:gosec // checked above
 	}
 }
@@ -165,18 +209,26 @@ func laneAuditExecute(logger ulogger.Logger, tSettings *settings.Settings, f *la
 var pickLaneAuditScan = laneAuditScanFor
 
 // laneAuditScanFor picks the scan for the configured UTXO store, which must be Aerospike or utxoset.
-// say takes its progress lines.
-func laneAuditScanFor(logger ulogger.Logger, tSettings *settings.Settings, f *laneAuditFlags, say func(string)) (laneAuditScan, error) {
+// say takes its progress lines. Everything it can check before the blockchain store opens it
+// checks here; release frees what it opened for the scan.
+func laneAuditScanFor(ctx context.Context, logger ulogger.Logger, tSettings *settings.Settings, f *laneAuditFlags, say func(string)) (scan laneAuditScan, release func(), err error) {
+	release = func() {}
+
 	storeURL := tSettings.UtxoStore.UtxoStore
 	if storeURL == nil {
-		return nil, errors.NewConfigurationError("%s needs a utxostore setting", laneAuditCommand)
+		return nil, release, errors.NewConfigurationError("%s needs a utxostore setting", laneAuditCommand)
 	}
 
 	switch storeURL.Scheme {
 	case "aerospike":
 		partitions, err := partitionRange(*f.fromPartition, *f.partitions)
 		if err != nil {
-			return nil, err
+			return nil, release, err
+		}
+
+		namespace, set, err := aerospike.LaneAuditTarget(storeURL)
+		if err != nil {
+			return nil, release, err
 		}
 
 		return func(ctx context.Context, chain *audit.Chain) (*audit.Tally, error) {
@@ -185,15 +237,27 @@ func laneAuditScanFor(logger ulogger.Logger, tSettings *settings.Settings, f *la
 				return nil, errors.NewStorageError("could not connect to aerospike", err)
 			}
 
-			namespace, set := aerospike.LaneAuditTarget(storeURL)
+			external, err := aerospike.LaneAuditExternalStore(logger, storeURL, tSettings)
+			if err != nil {
+				return nil, errors.NewStorageError("could not open the external transaction store", err)
+			}
+
+			defer func() {
+				closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), laneAuditCloseTimeout)
+				defer cancel()
+
+				_ = external.Close(closeCtx)
+			}()
 
 			var done atomic.Int64
 
 			started := time.Now()
 
 			tally, err := aerospike.AuditLaneCoverage(ctx, client, namespace, set, chain, aerospike.LaneAuditOptions{
-				Partitions: partitions,
-				Workers:    *f.workers,
+				Partitions:    partitions,
+				Workers:       *f.workers,
+				External:      external,
+				ParentSamples: *f.parentSamples,
 				Progress: func(_ int, scanned int64) {
 					if n := done.Add(1); n%256 == 0 || int(n) == len(partitions) {
 						say(fmt.Sprintf("scanned %d of %d partitions, %d records, %.0f records a second\n",
@@ -206,22 +270,28 @@ func laneAuditScanFor(logger ulogger.Logger, tSettings *settings.Settings, f *la
 			}
 
 			return tally, err
-		}, nil
+		}, release, nil
 
 	case utxo.NettingStoreScheme:
 		tables := strings.Split(*f.tables, ",")
+		if err := utxoset.CheckLaneAuditTables(tables); err != nil {
+			return nil, release, err
+		}
+
+		pool, err := utxoset.OpenLaneAuditPool(ctx, storeURL)
+		if err != nil {
+			return nil, release, err
+		}
+
+		if err = utxoset.CheckLaneAuditColumns(ctx, pool, tables); err != nil {
+			pool.Close()
+			return nil, release, err
+		}
 
 		return func(ctx context.Context, chain *audit.Chain) (*audit.Tally, error) {
-			pool, err := utxoset.OpenLaneAuditPool(ctx, storeURL)
-			if err != nil {
-				return nil, err
-			}
-
-			defer pool.Close()
-
 			started := time.Now()
 
-			tally, err := utxoset.AuditLaneCoverage(ctx, pool, chain, tables, func(table string, rows int64) {
+			tally, err := utxoset.AuditLaneCoverage(ctx, pool, chain, tables, *f.parentSamples, func(table string, rows int64) {
 				say(fmt.Sprintf("read %d rows of %s, %.0f rows a second\n", rows, table, float64(rows)/time.Since(started).Seconds()))
 			})
 			if tally != nil {
@@ -229,10 +299,10 @@ func laneAuditScanFor(logger ulogger.Logger, tSettings *settings.Settings, f *la
 			}
 
 			return tally, err
-		}, nil
+		}, pool.Close, nil
 
 	default:
-		return nil, errors.NewConfigurationError("%s reads an aerospike or utxoset utxostore, not %s", laneAuditCommand, storeURL.Scheme)
+		return nil, release, errors.NewConfigurationError("%s reads an aerospike or utxoset utxostore, not %s", laneAuditCommand, storeURL.Scheme)
 	}
 }
 

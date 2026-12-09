@@ -12,18 +12,22 @@ import (
 )
 
 // emptySegmentAccepts are the counts a store may hold and still complete a conversion segment that
-// assigns nothing. ParentsPresent counts a stored parent copy without reading it, so a copy missing
-// a parent or holding the wrong ones passes. Every other count must be zero, so a count added later
-// blocks completion until someone decides it is safe.
+// assigns nothing. Every other count must be zero, so a count added later blocks completion until
+// someone decides it is safe.
 var emptySegmentAccepts = map[Count]bool{
 	OwnLane: true, OwnCoinbaseLane: true,
 	ParentsNotApplicable: true, ParentsPresent: true,
+	// A copy on a record whose store keeps no inputs (an Aerospike record stored without its body)
+	// was written only by the process that created the record while it held the transaction; the
+	// fill and the converters never write one there (orchestrator, 2026-12-09).
+	ParentsUncounted:   true,
+	ParentsSampleMatch: true, ParentsSampleUnchecked: true,
 	SlotPosition: true, SlotCheckpoint: true, SlotFrozen: true,
-	// A page without its own position is answered with its master's. A page with one is accepted
-	// unchecked: the audit does not compare it with its master's.
 	PageWithOwn: true, PageWithoutOwn: true,
+	PageNoMaster:     true,
 	CoinWithPosition: true, JournalWithPosition: true,
 	CoverUnmined: true, CoverOffMain: true, CoverQueued: true, CoverCovered: true,
+	CoverCoinQueued: true, CoverCoinSkipped: true,
 	BlocksWithRows: true,
 }
 

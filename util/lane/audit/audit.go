@@ -7,8 +7,11 @@ import (
 	"cmp"
 	"fmt"
 	"io"
+	"math"
 	"slices"
 	"sort"
+	"strings"
+	"sync/atomic"
 
 	"github.com/RoaringBitmap/roaring/v2"
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
@@ -34,23 +37,35 @@ const (
 const (
 	ParentsNotApplicable Count = "parent copy: none needed (coinbase)"
 	ParentsMissing       Count = "parent copy: missing"
-	ParentsMalformed     Count = "parent copy: unreadable or holds an invalid position (FAULT)"
-	ParentsPresent       Count = "parent copy: present"
+	ParentsMalformed     Count = "parent copy: unreadable, holds an invalid position, or holds more or fewer entries than the record has distinct parents (FAULT)"
+	ParentsPresent       Count = "parent copy: present, one entry per distinct parent"
+	ParentsUncounted     Count = "parent copy: present, but the store keeps no inputs to count its parents by (body not stored, inpoints not stored, or no stored transaction)"
+)
+
+// What a sampled parent copy holds against each parent's own position, read from the parent's
+// records. Only the first records with a counted copy are sampled.
+const (
+	ParentsSampleMatch     Count = "parent copy, sampled: every entry is its parent's own position"
+	ParentsSampleWrong     Count = "parent copy, sampled: an entry is not its parent's own position (FAULT)"
+	ParentsSampleUnchecked Count = "parent copy, sampled: a parent has no record holding a position, so it is not checked"
 )
 
 // What the slot of a spent output holds: the spender's position.
 const (
-	SlotPosition   Count = "spent slot: spender position"
-	SlotCheckpoint Count = "spent slot: checkpoint marker (spender stored no record)"
-	SlotEmpty      Count = "spent slot: empty"
-	SlotFrozen     Count = "spent slot: frozen output, not a spend"
-	SlotInvalid    Count = "spent slot: not a position or the marker (FAULT)"
-	SlotUnreadable Count = "spent slot: record whose slot bin is unreadable (FAULT)"
+	SlotPosition         Count = "spent slot: spender position"
+	SlotCheckpoint       Count = "spent slot: checkpoint marker (spender stored no record)"
+	SlotConversionMarker Count = "spent slot: conversion marker (spender pruned before the conversion)"
+	SlotEmpty            Count = "spent slot: empty"
+	SlotFrozen           Count = "spent slot: frozen output, not a spend"
+	SlotInvalid          Count = "spent slot: not a position or the marker (FAULT)"
+	SlotUnreadable       Count = "spent slot: record whose slot bin is unreadable (FAULT)"
 )
 
 // Aerospike page records and moves still owed.
 const (
-	PageWithOwn    Count = "page record: holds a position (not compared with its master's)"
+	PageWithOwn    Count = "page record: holds a position"
+	PageOwnWrong   Count = "page record: holds a position its master record does not hold (FAULT)"
+	PageNoMaster   Count = "page record: holds a position, but its master record is gone"
 	PageWithoutOwn Count = "page record: holds no position"
 	PageInvalidOwn Count = "page record: holds a value that is not a valid position (FAULT)"
 	OwedMoves      Count = "master record: slot moves still owed"
@@ -59,27 +74,33 @@ const (
 
 // Whether the audit can check a record's own position against the map rows.
 const (
-	CoverUnmined     Count = "rows check: not mined, so no row lists it"
-	CoverOffMain     Count = "rows check: mined only off the main chain"
-	CoverBlockZero   Count = "rows check: names block ID 0 (seeded), so no row lists it"
-	CoverCoinbase    Count = "rows check: coinbase outside lane 254, which no row lists"
-	CoverBelowWalk   Count = "rows check: mined only in blocks the walk did not reach (below --from-height, or off the main chain)"
-	CoverQueued      Count = "rows check: queued against its main-chain block (rows sharing a block and position are checked once)"
-	CoverNoOwn       Count = "rows check: no own position, or a faulty one, to check"
-	CoverCovered     Count = "rows check: a queued block and position its block's rows list"
-	CoverNoRows      Count = "rows check: a queued block and position whose block has no rows"
-	CoverMissed      Count = "rows check: a queued block and position its block's rows do not list (FAULT)"
-	BlocksWithRows   Count = "blocks: on the main chain with rows"
-	BlocksBefore     Count = "blocks: on the main chain without rows, below the first with rows"
-	BlocksBeforeWalk Count = "blocks: on the main chain without rows, below the first walked block with rows (--from-height hides any lower block with rows)"
-	BlocksGap        Count = "blocks: on the main chain without rows, above the first with rows"
-	BlocksGapMined   Count = "blocks: of those above, mined_set (FAULT)"
+	CoverUnmined           Count = "rows check: not mined, so no row lists it"
+	CoverOffMain           Count = "rows check: mined only off the main chain"
+	CoverBlockZero         Count = "rows check: names block ID 0 (seeded), so no row lists it"
+	CoverCoinbase          Count = "rows check: coinbase outside lane 254, which no row lists"
+	CoverBelowWalk         Count = "rows check: mined only in blocks the walk did not reach (below --from-height, or off the main chain)"
+	CoverQueued            Count = "rows check: queued against its main-chain block (rows sharing a block and position are checked once)"
+	CoverNoOwn             Count = "rows check: no own position, or a faulty one, to check"
+	CoverCoinQueued        Count = "rows check: utxoset coin (unspent output or journal row) queued against its creator's main-chain block"
+	CoverCoinNotCB         Count = "rows check: utxoset coin in coinbase lane 254 whose creator is not a coinbase (FAULT)"
+	CoverCoinCoinbaseWrong Count = "rows check: utxoset coinbase coin whose lane 254 position names no block ID, a block off the main chain, or a block above its own (FAULT)"
+	CoverCoinSkipped       Count = "rows check: utxoset coin not checked: names no block yet (its creator is unmined or not stamped), block ID 0, a coinbase outside lane 254, or not a walked main-chain block"
+	CoverCovered           Count = "rows check: a queued block and position its block's rows list"
+	CoverNoRows            Count = "rows check: a queued block and position whose block has no rows"
+	CoverMissed            Count = "rows check: a queued block and position its block's rows do not list (FAULT)"
+	CoverBadRow            Count = "rows check: a queued block and position whose map rows fail their check (FAULT)"
+	BlocksWithRows         Count = "blocks: on the main chain with rows"
+	BlocksBefore           Count = "blocks: on the main chain without rows, below the first with rows"
+	BlocksBeforeWalk       Count = "blocks: on the main chain without rows, below the first walked block with rows (--from-height hides any lower block with rows)"
+	BlocksGap              Count = "blocks: on the main chain without rows, above the first with rows"
+	BlocksGapMined         Count = "blocks: of those above, mined_set (FAULT)"
+	BlocksBadRows          Count = "blocks: on the main chain whose stored rows fail their check (FAULT)"
 )
 
 // faults are the counts that mean a store or the rows are wrong, not merely not yet filled.
 var faults = map[Count]bool{
-	OwnInvalid: true, OwnCoinbaseLaneWrong: true, OwnCoinbaseLaneNotCB: true, ParentsMalformed: true,
-	SlotInvalid: true, SlotUnreadable: true, PageInvalidOwn: true, CoverMissed: true, BlocksGapMined: true, CoinInvalid: true, JournalInvalid: true,
+	OwnInvalid: true, OwnCoinbaseLaneWrong: true, OwnCoinbaseLaneNotCB: true, ParentsMalformed: true, ParentsSampleWrong: true,
+	SlotInvalid: true, SlotUnreadable: true, PageInvalidOwn: true, PageOwnWrong: true, CoverMissed: true, CoverBadRow: true, CoverCoinNotCB: true, CoverCoinCoinbaseWrong: true, BlocksBadRows: true, BlocksGapMined: true, CoinInvalid: true, JournalInvalid: true,
 }
 
 // IsFault reports whether c counts something wrong rather than something not yet filled.
@@ -98,6 +119,7 @@ type Chain struct {
 	Blocks     []Block
 	FromHeight uint32
 	main       *roaring.Bitmap
+	heights    map[uint32]uint32 // block ID to height
 }
 
 // NewChain builds a Chain from its blocks, which it orders by rising height.
@@ -105,10 +127,11 @@ func NewChain(blocks []Block, fromHeight uint32) *Chain {
 	blocks = slices.Clone(blocks)
 	slices.SortStableFunc(blocks, func(a, b Block) int { return cmp.Compare(a.Height, b.Height) })
 
-	c := &Chain{Blocks: blocks, FromHeight: fromHeight, main: roaring.New()}
+	c := &Chain{Blocks: blocks, FromHeight: fromHeight, main: roaring.New(), heights: make(map[uint32]uint32, len(blocks))}
 
 	for _, b := range blocks {
 		c.main.Add(b.ID)
+		c.heights[b.ID] = b.Height
 	}
 
 	return c
@@ -116,6 +139,12 @@ func NewChain(blocks []Block, fromHeight uint32) *Chain {
 
 // OnMain reports whether the block with this ID is on the walked main chain.
 func (c *Chain) OnMain(id uint32) bool { return c.main.Contains(id) }
+
+// height is the height of a walked main-chain block, and whether the walk holds it.
+func (c *Chain) height(id uint32) (uint32, bool) {
+	h, ok := c.heights[id]
+	return h, ok
+}
 
 // UnreadablePosition is what a store hands Add for a stored own position that is not an integer:
 // it is not None and not a valid position, so it counts as OwnInvalid.
@@ -242,20 +271,92 @@ func (t *Tally) queue(r Record, own Count) {
 	l, position := lane.Unpack(r.Own)
 
 	for _, id := range blocks {
-		lanes := t.want[id]
-		if lanes == nil {
-			lanes = lane.LaneBitmaps{}
-			t.want[id] = lanes
-		}
-
-		bm := lanes[l]
-		if bm == nil {
-			bm = roaring64.New()
-			lanes[l] = bm
-		}
-
-		bm.Add(position)
+		t.wantPosition(id, l, position)
 	}
+}
+
+// AddCoin queues the position a coin holds of the transaction that created it against the block
+// whose rows must list it: for a coinbase in lane 254 the block its position names, otherwise
+// blockID, the block the coin names as its creator's. A coin in lane 254 whose creator is not a
+// coinbase is a fault and is not queued. So is a coinbase coin whose position names no block ID
+// at all, or, for one mined in a walked main-chain block, a block above that one or a block off
+// the main chain on a walk from height 0. A duplicate coinbase (BIP30) names the earlier of its
+// two blocks, so a named block below the coin's own is not a fault. A value that is not a valid position is neither counted nor queued: the caller counts the
+// value itself. mined is false for a coin that names no block yet.
+func (t *Tally) AddCoin(blockID uint32, mined, coinbase bool, own uint64) {
+	if !lane.Valid(own) {
+		return
+	}
+
+	l, position := lane.Unpack(own)
+	target := blockID
+
+	switch {
+	case !coinbase && l == lane.CoinbaseLane:
+		t.Counts[CoverCoinNotCB]++
+		return
+	case coinbase && l == lane.CoinbaseLane:
+		named, ok := t.coinbaseBlock(blockID, mined, position)
+		if !ok {
+			t.Counts[CoverCoinCoinbaseWrong]++
+			return
+		}
+
+		target = named
+	case coinbase:
+		target = 0 // no row lists a coinbase outside lane 254
+	}
+
+	if !mined || target == 0 || !t.chain.OnMain(target) {
+		t.Counts[CoverCoinSkipped]++
+		return
+	}
+
+	t.Counts[CoverCoinQueued]++
+	t.wantPosition(target, l, position)
+}
+
+// coinbaseBlock is the block a coinbase coin's lane 254 position names, and false when that
+// cannot be its block: a position past any block ID, or, for a coin mined in a walked main-chain
+// block, a named block off the main chain or above the coin's own. A named block the walk did not
+// reach may lie below --from-height, so it is judged off the main chain only on a walk from 0.
+func (t *Tally) coinbaseBlock(blockID uint32, mined bool, position uint64) (uint32, bool) {
+	if position > math.MaxUint32 {
+		return 0, false
+	}
+
+	named := uint32(position)
+
+	ownHeight, ownWalked := t.chain.height(blockID)
+	if !mined || !ownWalked {
+		return named, true
+	}
+
+	namedHeight, namedWalked := t.chain.height(named)
+
+	switch {
+	case namedWalked:
+		return named, namedHeight <= ownHeight
+	default:
+		return named, t.chain.FromHeight > 0
+	}
+}
+
+// wantPosition adds a position to those the rows of block id must list.
+func (t *Tally) wantPosition(id uint32, l uint8, position uint64) {
+	lanes := t.want[id]
+	if lanes == nil {
+		lanes = lane.LaneBitmaps{}
+		t.want[id] = lanes
+	}
+
+	bm := lanes[l]
+	if bm == nil {
+		bm = roaring64.New()
+		lanes[l] = bm
+	}
+
+	bm.Add(position)
 }
 
 // Inc adds n to a count that is not about a whole record: a slot, a page, an owed move.
@@ -318,6 +419,7 @@ type Sample struct {
 	Lane     uint8
 	Position uint64 // 0 for a block finding
 	What     Count
+	Detail   string // the store's reason, when it gave one
 }
 
 // Report writes the counts, one per line, in a fixed order, then the samples.
@@ -357,9 +459,14 @@ func (t *Tally) Report(w io.Writer, samples []Sample) error {
 	}
 
 	for _, s := range samples {
-		if s.Position == 0 {
+		switch {
+		case s.What == CoverBadRow:
+			lines = append(lines, fmt.Sprintf("sample: height %d (block ID %d) lane %d: %s", s.Height, s.BlockID, s.Lane, s.What))
+		case s.Position == 0 && s.Detail != "":
+			lines = append(lines, fmt.Sprintf("sample: height %d (block ID %d): %s: %s", s.Height, s.BlockID, s.What, strings.ReplaceAll(s.Detail, "\n", " ")))
+		case s.Position == 0:
 			lines = append(lines, fmt.Sprintf("sample: height %d (block ID %d): %s", s.Height, s.BlockID, s.What))
-		} else {
+		default:
 			lines = append(lines, fmt.Sprintf("sample: height %d (block ID %d) lane %d position %d: %s", s.Height, s.BlockID, s.Lane, s.Position, s.What))
 		}
 	}
@@ -377,12 +484,13 @@ func (t *Tally) Report(w io.Writer, samples []Sample) error {
 
 var reportOrder = []Count{
 	OwnNone, OwnInvalid, OwnLane, OwnCoinbaseLane, OwnCoinbaseLaneWrong, OwnCoinbaseLaneNotCB, OwnCoinbaseElsewhere, OwnConversionLane,
-	ParentsNotApplicable, ParentsMissing, ParentsMalformed, ParentsPresent,
-	SlotPosition, SlotCheckpoint, SlotEmpty, SlotFrozen, SlotInvalid, SlotUnreadable,
-	PageWithOwn, PageWithoutOwn, PageInvalidOwn, OwedMoves, Unrecognised,
+	ParentsNotApplicable, ParentsMissing, ParentsMalformed, ParentsPresent, ParentsUncounted,
+	ParentsSampleMatch, ParentsSampleWrong, ParentsSampleUnchecked,
+	SlotPosition, SlotCheckpoint, SlotConversionMarker, SlotEmpty, SlotFrozen, SlotInvalid, SlotUnreadable,
+	PageWithOwn, PageOwnWrong, PageNoMaster, PageWithoutOwn, PageInvalidOwn, OwedMoves, Unrecognised,
 	CoinWithPosition, CoinWithoutPosition, CoinInvalid, JournalWithPosition, JournalWithoutPosition, JournalInvalid,
-	CoverNoOwn, CoverUnmined, CoverOffMain, CoverBlockZero, CoverCoinbase, CoverBelowWalk, CoverQueued, CoverCovered, CoverNoRows, CoverMissed,
-	BlocksWithRows, BlocksBefore, BlocksBeforeWalk, BlocksGap, BlocksGapMined,
+	CoverNoOwn, CoverUnmined, CoverOffMain, CoverBlockZero, CoverCoinbase, CoverBelowWalk, CoverQueued, CoverCoinSkipped, CoverCoinQueued, CoverCoinNotCB, CoverCoinCoinbaseWrong, CoverCovered, CoverNoRows, CoverMissed, CoverBadRow,
+	BlocksWithRows, BlocksBefore, BlocksBeforeWalk, BlocksGap, BlocksGapMined, BlocksBadRows,
 }
 
 // The utxoset copies of a coin's creating position: on the unspent output, and on the journal row
@@ -395,3 +503,57 @@ const (
 	JournalWithoutPosition Count = "spend journal row: holds no position"
 	JournalInvalid         Count = "spend journal row: not a valid position (FAULT)"
 )
+
+// ParentCopy judges a parent copy that holds only valid positions against the record's distinct
+// parents. counted is false when the store keeps nothing to count them by.
+func ParentCopy(entries, parents int, counted bool) Count {
+	switch {
+	case !counted:
+		return ParentsUncounted
+	case entries != parents:
+		return ParentsMalformed
+	default:
+		return ParentsPresent
+	}
+}
+
+// Sampler hands out at most a fixed number of turns, to any number of goroutines.
+type Sampler struct {
+	left atomic.Int64
+}
+
+// NewSampler returns a Sampler with n turns; n of 0 or less gives none.
+func NewSampler(n int) *Sampler {
+	s := &Sampler{}
+	s.left.Store(int64(max(n, 0)))
+
+	return s
+}
+
+// Take reports whether the caller has a turn.
+func (s *Sampler) Take() bool {
+	return s != nil && s.left.Add(-1) >= 0
+}
+
+// JudgeParentSample checks each entry of a parent copy against the own positions that parent's
+// records hold. positions reads them for parent i, with none when the parent has no record left.
+// One entry that is not among its parent's positions makes the copy wrong.
+func JudgeParentSample(entries []uint64, positions func(i int) ([]uint64, error)) (Count, error) {
+	result := ParentsSampleMatch
+
+	for i, entry := range entries {
+		held, err := positions(i)
+		if err != nil {
+			return "", err
+		}
+
+		switch {
+		case len(held) == 0:
+			result = ParentsSampleUnchecked
+		case !slices.Contains(held, entry):
+			return ParentsSampleWrong, nil
+		}
+	}
+
+	return result, nil
+}

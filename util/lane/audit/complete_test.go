@@ -30,7 +30,9 @@ func TestEmptySegmentGaps(t *testing.T) {
 
 	refused := []Count{
 		OwnNone, OwnInvalid, OwnCoinbaseLaneWrong, OwnCoinbaseLaneNotCB, OwnCoinbaseElsewhere,
-		OwnConversionLane, ParentsMissing, ParentsMalformed, SlotEmpty, SlotInvalid, SlotUnreadable, PageInvalidOwn, OwedMoves, Unrecognised,
+		OwnConversionLane, ParentsMissing, ParentsMalformed, ParentsSampleWrong,
+		SlotConversionMarker, SlotEmpty, SlotInvalid, SlotUnreadable, PageOwnWrong, PageInvalidOwn, OwedMoves, Unrecognised,
+		CoverCoinNotCB, CoverCoinCoinbaseWrong, CoverBadRow, BlocksBadRows,
 		CoinWithoutPosition, CoinInvalid, JournalWithoutPosition, JournalInvalid,
 		CoverNoOwn, CoverBlockZero, CoverCoinbase, CoverBelowWalk, CoverNoRows, CoverMissed,
 		BlocksBeforeWalk, BlocksGap, BlocksGapMined,
@@ -43,6 +45,19 @@ func TestEmptySegmentGaps(t *testing.T) {
 		gaps, err := tally.EmptySegmentGaps()
 		require.NoError(t, err)
 		require.Equal(t, []Gap{{What: c, N: 2}}, gaps, string(c))
+	}
+
+	accepted := []Count{
+		ParentsUncounted, ParentsSampleMatch, ParentsSampleUnchecked, PageNoMaster, CoverCoinQueued, CoverCoinSkipped,
+	}
+
+	for _, c := range accepted {
+		tally := coveredTally(0)
+		tally.Counts[c] = 2
+
+		gaps, err := tally.EmptySegmentGaps()
+		require.NoError(t, err)
+		require.Empty(t, gaps, string(c))
 	}
 
 	tally := coveredTally(0)
