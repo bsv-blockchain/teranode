@@ -521,6 +521,10 @@ func ProcessConflicting(ctx context.Context, s Store, blockHeight uint32, blockH
 //     moveForwardBlock pass skips ProcessConflicting on these hashes —
 //     re-running it would double-apply the UTXO swap and fail.
 func ReverseProcessConflicting(ctx context.Context, s Store, blockHeight uint32, blockHash chainhash.Hash, demotedTxHashes []chainhash.Hash, guards ...CurrentChainGuard) (cascadedToConflicting []chainhash.Hash, allTouched []chainhash.Hash, err error) {
+	// The strict lane check only reads, so it takes the store as given: the chain guard's wrapper
+	// does not pass on whether lane input is strict.
+	unguarded := s
+
 	for _, guard := range guards {
 		s = guard.protect(s)
 	}
@@ -674,7 +678,7 @@ func ReverseProcessConflicting(ctx context.Context, s Store, blockHeight uint32,
 
 		// Under strict lane input a counter spending a parent without a lane position is refused
 		// here, before D is marked or unspent: refused after the unspend, the output would have no owner.
-		if laneErr := checkConflictLanes(ctx, s, counterInputSpends(counterTxs)); laneErr != nil {
+		if laneErr := checkConflictLanes(ctx, unguarded, counterInputSpends(counterTxs)); laneErr != nil {
 			return nil, nil, laneErr
 		}
 

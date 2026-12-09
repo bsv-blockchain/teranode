@@ -1317,6 +1317,42 @@ func LaneStrictRefusesAParentWithoutAPosition(t *testing.T, db utxostore.Store, 
 		requireUnspent(t, db, root0, 0)
 	})
 
+	// A stored child whose stored parent comes in the same list is refused, as its repeat alone is,
+	// whichever way the list is written.
+	t.Run("a repeat of a stored parent and child in one list", func(t *testing.T) {
+		setStrict(false)
+
+		grand := multiSpend(t, 11, []*bt.Tx{root1}, []uint32{0}, 1)
+		_, _, err := db.SpendAndCreate(ctx, grand, 901, utxostore.WithCreateOnly(), utxostore.WithLanePosition(lane.Pack(5, 61_020)))
+		require.NoError(t, err)
+
+		// The parent keeps an unspent output, so the create claim finds both stored at once.
+		parent := multiSpend(t, 12, []*bt.Tx{grand}, []uint32{0}, 2)
+		_, _, err = db.SpendAndCreate(ctx, parent, 901)
+		require.NoError(t, err)
+
+		child := multiSpend(t, 13, []*bt.Tx{parent}, []uint32{0}, 1)
+		_, _, err = db.SpendAndCreate(ctx, child, 901, utxostore.WithLanePosition(lane.Pack(5, 61_021)))
+		require.NoError(t, err)
+
+		setStrict(true)
+
+		requireRefused(t, child, utxostore.WithLanePosition(lane.Pack(5, 61_021)))
+
+		for attempt := 0; attempt < 2; attempt++ {
+			results, err := db.SpendAndCreateMulti(ctx, []*bt.Tx{parent, child}, 901)
+			if err == nil {
+				require.Len(t, results, 2)
+				require.Equal(t, utxostore.MultiTxFailed, results[1].Status, "attempt %d", attempt)
+				err = results[1].Err
+			}
+
+			requireLaneRefusal(t, err, "attempt %d", attempt)
+		}
+
+		requireSpentBy(t, db, parent, 0, child, 0)
+	})
+
 	t.Run("a conflict restoration", func(t *testing.T) {
 		child := multiSpend(t, 7, []*bt.Tx{root0}, []uint32{1}, 1)
 
@@ -1386,9 +1422,12 @@ func LaneStrictRefusesAParentWithoutAPosition(t *testing.T, db utxostore.Store, 
 		}
 
 		// The reverse, demoting the loser to restore the conflicting winner, is refused before the
-		// loser is marked or unspent, so the output keeps its owner.
+		// loser is marked or unspent, so the output keeps its owner. It runs under a chain guard,
+		// as every production caller's does.
+		offChain := utxostore.NewCurrentChainGuard(func(context.Context, []uint32) (bool, error) { return false, nil })
+
 		for attempt := 0; attempt < 2; attempt++ {
-			_, _, err = utxostore.ReverseProcessConflicting(ctx, db, 902, chainhash.Hash{}, []chainhash.Hash{*loser.TxIDChainHash()})
+			_, _, err = utxostore.ReverseProcessConflicting(ctx, db, 902, chainhash.Hash{}, []chainhash.Hash{*loser.TxIDChainHash()}, offChain)
 			requireLaneRefusal(t, err, "attempt %d", attempt)
 			require.Equal(t, loser.TxIDChainHash(), crashSpender(t, ctx, db, root0), "attempt %d", attempt)
 			require.False(t, crashConflicting(t, ctx, db, loser.TxIDChainHash()), "attempt %d", attempt)
