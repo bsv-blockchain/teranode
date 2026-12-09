@@ -166,6 +166,7 @@ func TestReportListsCountsFaultsAndSamples(t *testing.T) {
 	tally.Scope = []string{"aerospike partitions 0-4095"}
 	tally.Add(Record{Kind: "master", Own: lane.Pack(3, 0), Parents: ParentsMalformed})
 	tally.Inc(SlotCheckpoint, 4)
+	tally.AddCoin(11, true, true, lane.Pack(lane.CoinbaseLane, 1<<40)) // a position past any block ID
 
 	var out bytes.Buffer
 	require.NoError(t, tally.Report(&out, []Sample{
@@ -180,8 +181,9 @@ func TestReportListsCountsFaultsAndSamples(t *testing.T) {
 	require.Contains(t, text, "height 101 (block ID 11) lane 3 position 9")
 	require.Contains(t, text, "height 101 (block ID 11) lane 5: "+string(CoverBadRow))
 	require.Contains(t, text, "height 102 (block ID 12): "+string(BlocksGapMined))
-	require.Contains(t, text, "faults: 2")
-	require.Equal(t, int64(2), tally.Faults())
+	require.Contains(t, text, "coinbase coin whose lane 254 position names no block ID")
+	require.Contains(t, text, "faults: 3")
+	require.Equal(t, int64(3), tally.Faults())
 }
 
 // A chain's blocks are in rising height whatever order they are given in.
