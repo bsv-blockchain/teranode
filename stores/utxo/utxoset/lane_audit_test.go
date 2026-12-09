@@ -150,6 +150,17 @@ func TestAuditLaneCoverageRefusesUtxoset(t *testing.T) {
 
 	_, err = AuditLaneCoverage(ctx, s.pool, chain, []string{"utxo", "utxo"}, nil)
 	require.ErrorContains(t, err, "listed twice")
+
+	// A record table without its parent copy column is refused before any table is read.
+	require.NoError(t, s.PrepareLaneSchema(ctx))
+	_, err = s.pool.Exec(ctx, `ALTER TABLE preserved_parent DROP COLUMN parent_lane_positions`)
+	require.NoError(t, err)
+
+	var progressed []string
+
+	_, err = AuditLaneCoverage(ctx, s.pool, chain, LaneAuditTables, func(table string, _ int64) { progressed = append(progressed, table) })
+	require.ErrorContains(t, err, "preserved_parent has no parent_lane_positions column")
+	require.Empty(t, progressed)
 }
 
 // laneAuditRows lists, per block ID, the positions in each lane that the block's map rows hold.

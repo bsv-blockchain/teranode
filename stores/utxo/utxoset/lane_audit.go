@@ -17,6 +17,9 @@ import (
 // which hold a coin's copy of its creator's position. The last two are read as one count each.
 var LaneAuditTables = []string{"tx_mined", "tx_ident", "preserved_parent", "utxo", "spend_journal"}
 
+// laneAuditCoinTables are the LaneAuditTables that hold coins, not transaction records.
+var laneAuditCoinTables = []string{"utxo", "spend_journal"}
+
 // laneAuditProgressRows is how many rows of a table pass between two progress calls.
 const laneAuditProgressRows = 1_000_000
 
@@ -71,17 +74,31 @@ func AuditLaneCoverage(ctx context.Context, pool *pgxpool.Pool, chain *audit.Cha
 		return tally, err
 	}
 
+	// Every column a read needs is checked before any table is read, so a store without the lane
+	// schema is refused before a scan rather than partway through one.
 	for _, table := range tables {
-		hasLane, err := schemaHas(ctx, pool, table, "lane_position")
-		if err != nil {
-			return tally, err
+		columns := []string{"lane_position"}
+		if !slices.Contains(laneAuditCoinTables, table) {
+			columns = append(columns, "parent_lane_positions")
 		}
 
-		if !hasLane {
-			return tally, errors.NewProcessingError("[utxoset] %s has no lane_position column: the store's lane columns are not installed", table)
-		}
+		for _, column := range columns {
+			found, err := schemaHas(ctx, pool, table, column)
+			if err != nil {
+				return tally, err
+			}
 
-		var rows int64
+			if !found {
+				return tally, errors.NewProcessingError("[utxoset] %s has no %s column: the store's lane columns are not installed (prepare-lane-schema installs them)", table, column)
+			}
+		}
+	}
+
+	for _, table := range tables {
+		var (
+			rows int64
+			err  error
+		)
 
 		switch table {
 		case "tx_mined", "preserved_parent":
