@@ -164,6 +164,10 @@ type reorgScenarioConfig struct {
 	// storedSet, when set, is the processor's stored set (WithStoredSet); the consumer fills it.
 	storedSet *StoredSet
 
+	// storeQueue, when set, is the processor's store queue (WithStoreQueue), which the test drains;
+	// no consumer of newSubtreeChan sees a request then.
+	storeQueue *StoreQueue
+
 	// expectErr marks a scenario meant to fail. The differential harness treats an error as a
 	// difference unless it is set, and a success as one when it is.
 	expectErr bool
@@ -1068,6 +1072,10 @@ func (sc *reorgScenario) buildProcessor(t testing.TB) {
 		opts = append(opts, WithStoredSet(sc.cfg.storedSet))
 	}
 
+	if sc.cfg.storeQueue != nil {
+		opts = append(opts, WithStoreQueue(sc.cfg.storeQueue))
+	}
+
 	if sc.cfg.mmapDir != "" {
 		opts = append(opts, WithMmapDir(sc.cfg.mmapDir))
 	}
@@ -1179,7 +1187,7 @@ func (sc *reorgScenario) startIntake(tps int) (stop func() int) {
 // answerStored answers a store request as a store that stored it.
 func answerStored(req NewSubtreeRequest) {
 	if req.Result != nil {
-		req.Result <- StoreResult{SubtreeStored: true, MetaNotApplicable: true}
+		req.Result <- StoreResult{SubtreeStored: true, MetaNotApplicable: true, CompletedAt: time.Now()}
 	}
 
 	if req.ErrChan != nil {

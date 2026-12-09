@@ -2,6 +2,7 @@ package utxoset
 
 import (
 	"context"
+	"sync"
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2"
@@ -623,7 +624,7 @@ func TestParentOutputsCarryThePositionFromCoinAndJournalRows(t *testing.T) {
 		require.Equal(t, want, answers[0].LanePosition, "answered from the %s", from)
 		require.Equal(t, parent.IsCoinbase(), answers[0].IsCoinbase, "answered from the %s", from)
 
-		// The block parent check's Get and the subtree prefetch's BatchDecorate read the flag too.
+		// The block parent check's Get and a BatchDecorate read the flag too.
 		md, err := s.Get(ctx, parent.TxIDChainHash(), fields.BlockIDs, fields.LanePosition, fields.IsCoinbase)
 		require.NoError(t, err)
 		require.Equal(t, parent.IsCoinbase(), md.IsCoinbase, "block parent read, from the %s", from)
@@ -631,7 +632,7 @@ func TestParentOutputsCarryThePositionFromCoinAndJournalRows(t *testing.T) {
 		items := []*utxo.UnresolvedMetaData{{Hash: *parent.TxIDChainHash()}}
 		require.NoError(t, s.BatchDecorate(ctx, items, fields.BlockIDs, fields.BlockHeights, fields.Outputs, fields.LanePosition, fields.IsCoinbase))
 		require.NoError(t, items[0].Err)
-		require.Equal(t, parent.IsCoinbase(), items[0].Data.IsCoinbase, "prefetch read, from the %s", from)
+		require.Equal(t, parent.IsCoinbase(), items[0].Data.IsCoinbase, "batch read, from the %s", from)
 	}
 
 	for _, parent := range parents {
@@ -789,4 +790,75 @@ func TestChildTakesItsParentsLanePositionsFromItsSpends(t *testing.T) {
 			require.Equal(t, expectedParentLanes(t, s, ctx, tx), got, "transaction %d", i)
 		}
 	})
+}
+
+// Two validators of one transaction cannot leave it two positions on utxoset: a transaction's spends
+// and its create commit in one database transaction, and the pruner judges a spender by its own
+// record's position, not by a copy beside the spent output. So whichever validator commits first
+// gives the transaction its position, the other changes nothing, and the store needs no slot rewrite.
+func TestTwoValidatorsLeaveOneLanePositionOnUtxoset(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newLaneCopyStore(t)
+
+	_, isRewriter := any(s).(utxo.SlotLaneRewriter)
+	require.False(t, isRewriter, "utxoset keeps no spender position beside a spent output")
+
+	pod3, pod9 := lane.Pack(7, 41_000), lane.Pack(13, 600)
+
+	for round := range 20 {
+		parent := mkTx(t, 2, uint64(5_000+round))                                                                                  //nolint:gosec // a small round
+		_, _, err := s.SpendAndCreate(ctx, parent, 100, utxo.WithCreateOnly(), utxo.WithLanePosition(lane.Pack(2, uint64(round)))) //nolint:gosec // a small round
+		require.NoError(t, err)
+
+		child := bt.NewTx()
+		for vout := uint32(0); vout < 2; vout++ {
+			require.NoError(t, child.FromUTXOs(&bt.UTXO{
+				TxIDHash:      parent.TxIDChainHash(),
+				Vout:          vout,
+				LockingScript: parent.Outputs[vout].LockingScript,
+				Satoshis:      parent.Outputs[vout].Satoshis,
+			}))
+		}
+
+		child.AddOutput(&bt.Output{Satoshis: 1_000, LockingScript: parent.Outputs[0].LockingScript})
+
+		errs := make([]error, 2)
+		positions := []uint64{pod3, pod9}
+
+		var wg sync.WaitGroup
+
+		for pod := range positions {
+			wg.Add(1)
+
+			go func() {
+				defer wg.Done()
+
+				_, _, errs[pod] = s.SpendAndCreate(ctx, child, 101, utxo.WithLanePosition(positions[pod]))
+			}()
+		}
+
+		wg.Wait()
+
+		winners := 0
+
+		var winner uint64
+
+		for pod, err := range errs {
+			if err == nil {
+				winners++
+				winner = positions[pod]
+			}
+		}
+
+		require.Equal(t, 1, winners, "round %d: one validator creates the transaction: %v", round, errs)
+
+		v, ok := coinLane(t, s, ctx, child, 0)
+		requireLaneValue(t, winner, v, ok, "the transaction holds the winner's position")
+
+		for vout := uint32(0); vout < 2; vout++ {
+			v, ok = journalLane(t, s, ctx, parent, vout)
+			requireLaneValue(t, lane.Pack(2, uint64(round)), v, ok, "a spent output keeps its parent's position, never a spender's") //nolint:gosec // a small round
+		}
+	}
 }
