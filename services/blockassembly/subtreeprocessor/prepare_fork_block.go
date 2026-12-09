@@ -39,6 +39,10 @@ type forkPrepared struct {
 	lost      *forkLostDelta
 	firstMask []atomic.Uint64
 	charge    *forkCharge
+	// kept is what the reorg gate still charges for the built set while it is in the slot, until a GC
+	// after cycle keptCycle has sampled it; guarded by preparedMu
+	kept      uint64
+	keptCycle uint64
 }
 
 // forkCharge is what the memory gate needs of a discarded set. It is kept apart from the entry, so a
@@ -102,17 +106,26 @@ func (stp *SubtreeProcessor) forkSetFits(ctx context.Context, setBytes uint64, p
 }
 
 // endForkReservation ends what e's gate reserved: its build has ended, and its set is in the slot,
-// charged as a competitor or a retired set, or gone.
+// charged as a competitor or a retired set, or gone. A built set that is still in the slot stays
+// charged to the reorg gate (see reserveReorgMemory): the last GC sample may predate it, and the
+// reorg may have looked at the slot before the set was in it.
 func (stp *SubtreeProcessor) endForkReservation(e *forkPrepared) {
 	stp.preparedMu.Lock()
 	stp.forkReserved -= e.reserved
+
+	if e.err == nil && slices.Contains(stp.preparedFork, e) {
+		// the set itself, not the room a competitor reserved for its child's
+		e.kept, e.keptCycle = e.txCount*fastPathSetBytesPerHash, reorgGCCycles()
+	}
+
 	e.reserved = 0
 	stp.preparedMu.Unlock()
 }
 
 // reserveReorgMemory admits what the reorg is about to allocate on top of the live heap and of what
-// the fork builds past their gates have reserved, and reserves it until endReorgReservation.
+// the fork builds past their gates have reserved and of the sets they built that no GC has sampled yet, and reserves it until endReorgReservation.
 func (stp *SubtreeProcessor) reserveReorgMemory(bytes uint64) bool {
+	gcCycle := reorgGCCycles() // read before the live sample, so a GC between them can only overcharge
 	live, limit := reorgMemoryStats()
 	if limit <= 0 || limit >= 1<<62 {
 		return true
@@ -121,7 +134,18 @@ func (stp *SubtreeProcessor) reserveReorgMemory(bytes uint64) bool {
 	stp.preparedMu.Lock()
 	defer stp.preparedMu.Unlock()
 
-	if live+bytes+stp.forkReserved > uint64(limit)/4*3 { //nolint:gosec // limit is positive
+	charged := stp.forkReserved
+
+	// a built set still in the slot, until a GC after its build has sampled it; one taken or retired
+	// has left the slot: a taken one is the winners' set, a retired one is charged by the gates that
+	// read the retired list
+	for _, e := range stp.preparedFork {
+		if e.kept > 0 && gcCycle <= e.keptCycle {
+			charged += e.kept
+		}
+	}
+
+	if live+bytes+charged > uint64(limit)/4*3 { //nolint:gosec // limit is positive
 		return false
 	}
 

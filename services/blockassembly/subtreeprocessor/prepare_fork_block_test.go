@@ -1388,6 +1388,13 @@ func TestForkAndReorgGates_ChargeWhatTheOtherReserved(t *testing.T) {
 	reorgMemoryStats = func() (uint64, int64) { return live, limit }
 	defer func() { reorgMemoryStats = old }()
 
+	// no real GC between a build and the gate that charges it: the tests move the cycle themselves
+	var cycle atomic.Uint64
+
+	oldCycles := reorgGCCycles
+	reorgGCCycles = cycle.Load
+	defer func() { reorgGCCycles = oldCycles }()
+
 	ctx := context.Background()
 
 	t.Run("a reorg's reservation refuses a fork build until the reorg ends", func(t *testing.T) {
@@ -1439,6 +1446,82 @@ func TestForkAndReorgGates_ChargeWhatTheOtherReserved(t *testing.T) {
 		f.stp.PrepareBlock(f.block)
 		entries := waitForkDone(t, f.stp, 1)
 		require.NoError(t, entries[0].err)
-		require.True(t, f.stp.reserveReorgMemory(room), "the whole room is free again")
+		require.Zero(t, f.stp.forkReserved)
+
+		// the set is resident and the last GC may predate it: the reorg gate charges it until it is taken
+		require.False(t, f.stp.reserveReorgMemory(room-100), "a completed set in the slot stays charged")
+
+		_, _, _, _ = f.stp.takePreparedForkSet([]*model.Block{f.block})
+		require.True(t, f.stp.reserveReorgMemory(room), "the whole room is free once the set is taken")
+	})
+
+	t.Run("a set completed after the reorg took the prepared sets is charged", func(t *testing.T) {
+		f := newForkFixture(t)
+
+		// the reorg's snapshot of the prepared sets, then a build completes before its admission
+		_, _, _, _ = f.stp.takePreparedForkSet([]*model.Block{f.block})
+		f.stp.PrepareBlock(f.block)
+		waitForkDone(t, f.stp, 1)
+		require.False(t, f.stp.reserveReorgMemory(room-100), "the completed set is charged")
+
+		cycle.Add(1) // a GC after the build sampled the set
+		require.True(t, f.stp.reserveReorgMemory(room-100))
+	})
+
+	t.Run("a fork builder held past its gate is charged by the reorg", func(t *testing.T) {
+		f := newForkFixture(t)
+
+		var once sync.Once
+
+		sample := reorgMemoryStats
+		defer func() { reorgMemoryStats = sample }()
+
+		reorgMemoryStats = func() (uint64, int64) {
+			once.Do(f.gated.hold) // the first sample is the gate's: the build that follows reads the store
+			return live, limit
+		}
+		defer f.gated.release()
+
+		f.stp.PrepareBlock(f.block)
+		require.Eventually(t, func() bool {
+			f.stp.preparedMu.Lock()
+			defer f.stp.preparedMu.Unlock()
+
+			return f.stp.forkReserved > 0
+		}, 10*time.Second, time.Millisecond)
+		require.False(t, f.stp.reserveReorgMemory(room-400), "the builder past its gate is charged")
+
+		f.gated.release()
+		waitForkDone(t, f.stp, 1)
+	})
+
+	t.Run("an admitted reorg refuses a fork gate until the reorg ends", func(t *testing.T) {
+		sc := newReorgScenario(t, smallScenarioConfig())
+		forkBytes := uint64(1 << 10)
+
+		sample := reorgMemoryStats
+		defer func() { reorgMemoryStats = sample }()
+
+		base := sc.lost.TransactionCount*fastPathSetBytesPerHash +
+			2*uint64(installedNodeCount(sc.stp.installedSubtrees()))*fastPathBytesPerPending
+		for _, block := range sc.forward {
+			base += block.TransactionCount * fastPathSetBytesPerHash
+		}
+
+		// room for the reorg alone, then for a fork build alone
+		reorgMemoryStats = func() (uint64, int64) { return live, int64((live + base + forkBytes/2) / 3 * 4) }
+
+		plan, reason := sc.stp.planFastReorg(ctx, []*model.Block{sc.lost}, sc.forward, [][]chainhash.Hash{nil})
+		require.NotNil(t, plan, "declined: %s", reason)
+
+		fits, _, err := sc.stp.forkSetFits(ctx, forkBytes, nil, &forkPrepared{})
+		require.NoError(t, err)
+		require.False(t, fits, "the admitted reorg's reservation is charged")
+
+		sc.stp.endReorgReservation()
+
+		fits, _, err = sc.stp.forkSetFits(ctx, forkBytes, nil, &forkPrepared{})
+		require.NoError(t, err)
+		require.True(t, fits)
 	})
 }
