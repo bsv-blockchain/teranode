@@ -16,11 +16,15 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/services/blockassembly"
 	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/stores/blob/memory"
 	"github.com/bsv-blockchain/teranode/stores/txmetacache"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	teranode_aerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	storelogger "github.com/bsv-blockchain/teranode/stores/utxo/logger"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/nullstore"
+	"github.com/bsv-blockchain/teranode/stores/utxo/spend"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	utxotests "github.com/bsv-blockchain/teranode/stores/utxo/tests"
 	"github.com/bsv-blockchain/teranode/test/utils/transactions"
@@ -28,6 +32,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util/kafka"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
+	aeroTest "github.com/bsv-blockchain/testcontainers-aerospike-go"
 	"github.com/prometheus/client_golang/prometheus"
 	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
@@ -581,6 +586,11 @@ func TestValidator_ValidateInternal_CreateConflicting_TxAlreadyExists(t *testing
 
 			// CreateInUtxoStore returns ErrTxExists — tx was already validated via P2P
 			mockStore.On("SpendAndCreate", mock.Anything, tx, uint32(100), mock.Anything).Return(&meta.Data{}, nil, errors.NewTxExistsError("already exists")).Once()
+
+			if tc.writer {
+				// The unfinished record does not hold its input: the winner does.
+				mockStore.On("GetSpend", mock.Anything, mock.Anything).Return(&utxo.SpendResponse{SpendingData: spend.NewSpendingData(&winner, 0)}, nil)
+			}
 
 			switch {
 			case tc.readFails:
@@ -1521,4 +1531,116 @@ func hasV2HeaderSignature(value []byte) bool {
 	buckets := binary.LittleEndian.Uint16(value[txmetacache.WireV2BucketsOffset:])
 
 	return buckets == 0 || buckets&(buckets-1) == 0
+}
+
+// The validator's conflicting create resolves an unfinished record against a real Aerospike store,
+// through the logger wrapper the factory adds: unwound when a finished transaction holds its input,
+// finished and marked conflicting when it holds its input and its parent turned conflicting.
+func TestValidator_CreateConflicting_UnfinishedRecordOnAerospike(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		holds bool
+	}{
+		{name: "a finished double spend holds the input"},
+		{name: "the record holds its input and its parent turned conflicting", holds: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+
+			container, err := aeroTest.RunContainer(ctx, aeroTest.WithImage(test.AerospikeImage))
+			test.SkipIfContainerUnavailable(t, err)
+
+			t.Cleanup(func() { _ = container.Terminate(ctx) })
+
+			host, err := container.Host(ctx)
+			require.NoError(t, err)
+
+			port, err := container.ServicePort(ctx)
+			require.NoError(t, err)
+
+			aeroURL, err := url.Parse(fmt.Sprintf("aerospike://%s:%d/test?set=test&expiration=1m&externalStore=file://./data/externalStore", host, port))
+			require.NoError(t, err)
+
+			tSettings := test.CreateBaseTestSettings(t)
+			tSettings.UtxoStore.NettedListWrite = true
+
+			db, err := teranode_aerospike.New(ctx, ulogger.TestLogger{}, tSettings, aeroURL)
+			require.NoError(t, err)
+
+			db.SetExternalStore(memory.New())
+
+			const height = 1000
+
+			require.NoError(t, db.SetBlockState(height, 1_000_000_000))
+
+			store := storelogger.New(ctx, ulogger.TestLogger{}, db)
+
+			privateKey, publicKey := bec.PrivateKeyFromBytes([]byte("THIS_IS_A_DETERMINISTIC_PRIVATE_KEY"))
+			coinbaseTx := transactions.Create(t,
+				transactions.WithCoinbaseData(100, "/Test miner/"),
+				transactions.WithP2PKHOutputs(1, 50e8, publicKey),
+			)
+			parent := transactions.Create(t,
+				transactions.WithPrivateKey(privateKey),
+				transactions.WithInput(coinbaseTx, 0),
+				transactions.WithP2PKHOutputs(1, 10e8, publicKey),
+				transactions.WithChangeOutput(),
+			)
+			tx := transactions.Create(t,
+				transactions.WithPrivateKey(privateKey),
+				transactions.WithInput(parent, 0),
+				transactions.WithP2PKHOutputs(1, 1000, publicKey),
+				transactions.WithChangeOutput(),
+			)
+			other := transactions.Create(t,
+				transactions.WithPrivateKey(privateKey),
+				transactions.WithInput(parent, 0),
+				transactions.WithP2PKHOutputs(1, 2000, publicKey),
+				transactions.WithChangeOutput(),
+			)
+
+			_, err = db.Create(ctx, parent, height-1)
+			require.NoError(t, err)
+
+			// The record a list wrote unfinished before the block's repeat.
+			_, err = db.CreateUnfinished(ctx, tx, height)
+			require.NoError(t, err)
+
+			if tc.holds {
+				_, err = db.SpendInputs(ctx, tx, height, lane.None, []bool{true}, utxo.IgnoreFlags{})
+				require.NoError(t, err)
+
+				_, _, err = db.SetConflicting(ctx, []chainhash.Hash{*parent.TxIDChainHash()}, true)
+				require.NoError(t, err)
+			} else {
+				_, _, err = db.SpendAndCreate(ctx, other, height)
+				require.NoError(t, err)
+			}
+
+			v, err := New(ctx, ulogger.TestLogger{}, tSettings, store, nil, nil, nil, nil, nil)
+			require.NoError(t, err)
+
+			_, err = v.(*Validator).validateInternal(ctx, tx, height, &Options{CreateConflicting: true})
+			require.True(t, errors.Is(err, errors.ErrTxConflicting), "got %v", err)
+
+			md, err := db.Get(ctx, tx.TxIDChainHash(), fields.Creating, fields.Conflicting)
+			require.NoError(t, err)
+			require.False(t, md.Creating, "the record is still unfinished")
+			require.True(t, md.Conflicting, "the record is not marked conflicting")
+
+			txSpends, err := utxo.GetSpends(tx)
+			require.NoError(t, err)
+
+			resp, err := db.GetSpend(ctx, txSpends[0])
+			require.NoError(t, err)
+			require.NotNil(t, resp.SpendingData)
+
+			want := other.TxIDChainHash()
+			if tc.holds {
+				want = tx.TxIDChainHash()
+			}
+
+			require.Equal(t, *want, *resp.SpendingData.TxID, "the parent output's spender")
+		})
+	}
 }

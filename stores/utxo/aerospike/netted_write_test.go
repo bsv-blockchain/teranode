@@ -719,9 +719,9 @@ func TestNettedListWrite(t *testing.T) {
 				spends, err := store.Spend(ctx, parent, height, utxostore.IgnoreFlags{IgnoreLocked: true})
 				require.Error(t, err)
 
-				unwound, err := utxostore.UnwindRefusedUnfinished(ctx, store, parent, spends)
+				outcome, err := utxostore.ResolveRefusedUnfinished(ctx, store, parent, spends)
 				require.NoError(t, err)
-				require.True(t, unwound)
+				require.Equal(t, utxostore.RefusedUnfinishedUnwound, outcome)
 				require.False(t, readRaw(t, client, store, parent.TxIDChainHash()).Exists)
 				requireSpender(t, store, root, 0, other, 0)
 
@@ -951,11 +951,18 @@ func TestNettedListWriteRaces(t *testing.T) {
 		requireSpender(t, store, second, 0, third, 0)
 		requireSpender(t, store, first, 0, second, 0)
 
-		// The validator's route reports a record the unwind keeps as not unwound.
-		badSpends := []*utxostore.Spend{{TxID: chain.Txs[0].TxIDChainHash(), Vout: 0, Err: errors.NewUtxoHashMismatchError("injected")}}
-		unwound, err := utxostore.UnwindRefusedUnfinished(ctx, store, second, badSpends)
+		// The validator's route finishes a record that holds every input, so its spends landed.
+		badSpends := []*utxostore.Spend{{TxID: first.TxIDChainHash(), Vout: 0, Err: errors.NewUtxoHashMismatchError("injected")}}
+		outcome, err := utxostore.ResolveRefusedUnfinished(ctx, store, second, badSpends)
 		require.NoError(t, err)
-		require.False(t, unwound)
+		require.Equal(t, utxostore.RefusedUnfinishedFinished, outcome)
+		require.False(t, readRaw(t, client, store, second.TxIDChainHash()).Creating)
+
+		// One that does not hold its input and backs a finished claimant is kept: neither unwound nor finished.
+		outcome, err = utxostore.ResolveRefusedUnfinished(ctx, store, first, []*utxostore.Spend{{TxID: chain.Txs[0].TxIDChainHash(), Vout: 0, Err: errors.NewUtxoHashMismatchError("injected")}})
+		require.NoError(t, err)
+		require.Equal(t, utxostore.RefusedUnfinishedLeft, outcome)
+		require.True(t, readRaw(t, client, store, first.TxIDChainHash()).Creating)
 	})
 
 	t.Run("a parent another writer finished first refuses the claims, and the children spend it instead", func(t *testing.T) {
