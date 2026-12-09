@@ -35,17 +35,18 @@ empty spent slots and missing parent copies, come in later builds.
 It runs the same scan as audit-lane-coverage over the whole store, walking the main chain from
 genesis. The store is complete when the audit finds no fault and every count is one an empty
 segment accepts: own positions in lanes 0 to 253, coinbases in lane 254 at one of their blocks,
-parent copies present, spent slots holding a
-spender position, the checkpoint marker or a frozen output, pages with or without their own
-position, unmined or off-chain records, records whose block's rows list them, and one main-chain
+parent copies present, spent slots holding a spender position, the checkpoint marker or a frozen
+output, pages with or without their own position (a page's own position is not compared with its
+master's), unmined or off-chain records, records whose block's rows list them, and one main-chain
 block without rows below the first with rows (genesis). Records in lane 255 are accepted only when
 an earlier segment that assigned positions is complete. Anything else is listed as a gap and the
-command exits 1 having written nothing.
+command exits 1 having recorded nothing.
 
 When the store is complete it writes the assignment manifest at --manifest, records the segment
 in the blockchain database, reads the best block again, and records the segment complete with a
 digest of the audit's counts. Each step can be repeated: run again after a failure at any point
-and it continues. A segment already complete at the same best block is left as it is. If the best
+and it continues. A segment already complete at the same best block is left as it is: the run,
+with or without --dry-run, stops before the scan. If the best
 block moved after a segment was recorded but before it completed, the run records a new segment
 above it, and needs a new --manifest path.
 
@@ -53,7 +54,12 @@ Stop every teranode process first. The command reads the best block at the start
 and before it records completion, and fails if it moved. It does not detect a process that writes
 records without storing a block.
 
---dry-run runs the scan and the checks, prints the segment it would record and writes nothing.`
+--dry-run runs the scan and the checks and prints the segment it would record, but writes no
+manifest and records no segment.
+
+Like audit-lane-coverage, it opens the blockchain store with its normal startup, which can write
+to the blockchain database (its schema steps, the genesis block, background maintenance) even on a
+dry run or a run that finds a gap.`
 
 type laneConversionFlags struct {
 	manifest *string
@@ -314,7 +320,7 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 	}
 
 	if opts.dryRun {
-		_, _ = fmt.Fprintf(out, "dry run: would record conversion segment %d, empty, from position %d at best block %s at height %d; nothing was written\n",
+		_, _ = fmt.Fprintf(out, "dry run: would record conversion segment %d, empty, from position %d at best block %s at height %d; no manifest written and no segment recorded\n",
 			plan.header.Segment, plan.header.First, tip.Hash, tip.Height)
 
 		return nil

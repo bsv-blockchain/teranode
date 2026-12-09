@@ -418,6 +418,23 @@ func TestManifestFinishesAnEmptySegment(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, seg, otherSeg)
 	require.NoError(t, other.Close())
+
+	// A segment that is not valid is refused before the end record is written. No header the
+	// writer accepts makes one, so the test spoils the header held in memory.
+	bad, err := CreateManifest(filepath.Join(dir, "bad"), h)
+	require.NoError(t, err)
+
+	bad.header.Segment = 0
+
+	_, err = bad.Finish()
+	require.Error(t, err)
+	require.False(t, bad.Finished())
+	require.NoError(t, bad.Close())
+
+	bad, err = ResumeManifest(filepath.Join(dir, "bad"))
+	require.NoError(t, err)
+	require.False(t, bad.Finished(), "no end record reached the disk")
+	require.NoError(t, bad.Close())
 }
 
 // A write that fails leaves the manifest refusing every later append, even once the disk would

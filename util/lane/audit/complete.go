@@ -18,7 +18,8 @@ var emptySegmentAccepts = map[Count]bool{
 	OwnLane: true, OwnCoinbaseLane: true,
 	ParentsNotApplicable: true, ParentsPresent: true,
 	SlotPosition: true, SlotCheckpoint: true, SlotFrozen: true,
-	// Readers take a page's position from its master, which the audit checks.
+	// A page without its own position is answered with its master's. A page with one is accepted
+	// unchecked: the audit does not compare it with its master's.
 	PageWithOwn: true, PageWithoutOwn: true,
 	CoinWithPosition: true, JournalWithPosition: true,
 	CoverUnmined: true, CoverOffMain: true, CoverQueued: true, CoverCovered: true,

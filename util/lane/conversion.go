@@ -85,7 +85,7 @@ func (s ConversionSegment) Check() error {
 		return errors.NewProcessingError("conversion segment ID 0 is not a segment")
 	}
 
-	if s.First < BackfillFirstPosition || s.Last > MaxPosition {
+	if s.First < BackfillFirstPosition || s.First > MaxPosition || s.Last > MaxPosition {
 		return errors.NewProcessingError("conversion segment %d: positions %d to %d are outside %d to %d", s.ID, s.First, s.Last, BackfillFirstPosition, MaxPosition)
 	}
 

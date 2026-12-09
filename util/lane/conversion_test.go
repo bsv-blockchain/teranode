@@ -20,6 +20,8 @@ func TestConversionSegmentCheck(t *testing.T) {
 	require.Error(t, ConversionSegment{ID: 1, First: 5, PrefixLast: 2, Last: 5}.Check())
 	require.Error(t, ConversionSegment{ID: 1, First: 2, PrefixLast: 5, Last: MaxPosition + 1}.Check())
 	require.Error(t, ConversionSegment{ID: 1, First: 5, PrefixLast: 4, Last: 3}.Check(), "last two below first")
+	require.Error(t, ConversionSegment{ID: 1, First: MaxPosition + 1, PrefixLast: MaxPosition, Last: MaxPosition}.Check(), "an empty segment past the lane")
+	require.NoError(t, ConversionSegment{ID: 1, First: MaxPosition, PrefixLast: MaxPosition - 1, Last: MaxPosition - 1}.Check(), "an empty segment at the lane's last position")
 	require.Error(t, ConversionSegment{ID: 1, First: 5, PrefixLast: 3, Last: 3}.Check(), "prefix two below first")
 }
 
