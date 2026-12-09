@@ -28,6 +28,7 @@ func TestTallyClassifiesARecord(t *testing.T) {
 		{"unmined", Record{Own: lane.Pack(3, 7)}, OwnLane, CoverUnmined},
 		{"mined off the main chain", Record{Own: lane.Pack(3, 7), BlockIDs: []uint32{99}}, OwnLane, CoverOffMain},
 		{"seeded at block ID 0", Record{Own: lane.Pack(3, 7), BlockIDs: []uint32{0}}, OwnLane, CoverBlockZero},
+		{"seeded and mined in a walked block", Record{Own: lane.Pack(3, 7), BlockIDs: []uint32{0, 11}}, OwnLane, CoverQueued},
 		{"conversion lane", Record{Own: lane.Pack(lane.BackfillLane, 2), BlockIDs: []uint32{11}}, OwnConversionLane, CoverQueued},
 		{"coinbase at its block", Record{Coinbase: true, Own: lane.CoinbasePosition(11), BlockIDs: []uint32{11}}, OwnCoinbaseLane, CoverQueued},
 		{"coinbase naming another block", Record{Coinbase: true, Own: lane.CoinbasePosition(11), BlockIDs: []uint32{12}}, OwnCoinbaseLaneWrong, CoverNoOwn},
