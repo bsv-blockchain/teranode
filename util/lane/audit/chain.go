@@ -140,7 +140,11 @@ func Compare(ctx context.Context, src RowSource, t *Tally, maxSamples int) ([]Sa
 		for l, bm := range want {
 			taken, err := takenBy(rows, l)
 			if err != nil {
-				return samples, errors.NewProcessingError("block ID %d at height %d", b.ID, b.Height, err)
+				// A row that fails its check is a fault in the rows; the audit counts it and goes on.
+				t.Counts[CoverBadRow] += int64(bm.GetCardinality()) //nolint:gosec // a lane's positions fit int64
+				sample(Sample{Height: b.Height, BlockID: b.ID, Lane: l, What: CoverBadRow})
+
+				continue
 			}
 
 			it := bm.Iterator()

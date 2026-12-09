@@ -16,7 +16,9 @@ import (
 type fakeHeaders struct {
 	headers []*model.BlockHeader // by height
 	perCall int
-	broken  int // height whose parent link is replaced, or -1
+	broken  int  // height whose parent link is replaced, or -1
+	missing int  // heights below this are not stored
+	short   bool // each read returns one meta fewer than headers
 }
 
 func newFakeHeaders(n int) *fakeHeaders {
@@ -52,7 +54,7 @@ func (f *fakeHeaders) GetBlockHeadersByParentLinks(_ context.Context, hash *chai
 			continue
 		}
 
-		for ; h >= 0 && len(hs) < f.perCall && uint64(len(hs)) < n; h-- {
+		for ; h >= f.missing && len(hs) < f.perCall && uint64(len(hs)) < n; h-- {
 			header := f.headers[h]
 			if h == f.broken {
 				header = &model.BlockHeader{Version: 2, HashPrevBlock: header.HashPrevBlock, HashMerkleRoot: header.HashMerkleRoot}
@@ -63,6 +65,10 @@ func (f *fakeHeaders) GetBlockHeadersByParentLinks(_ context.Context, hash *chai
 		}
 
 		break
+	}
+
+	if f.short && len(ms) > 0 {
+		ms = ms[:len(ms)-1]
 	}
 
 	return hs, ms, nil
@@ -102,6 +108,16 @@ func TestWalkMainChainRefuses(t *testing.T) {
 	src.broken = 4
 	_, _, err = WalkMainChain(context.Background(), src, 0)
 	require.ErrorContains(t, err, "is not the parent")
+
+	src = newFakeHeaders(8)
+	src.missing = 3
+	_, _, err = WalkMainChain(context.Background(), src, 0)
+	require.ErrorContains(t, err, "ends before height 0")
+
+	src = newFakeHeaders(8)
+	src.short = true
+	_, _, err = WalkMainChain(context.Background(), src, 0)
+	require.ErrorContains(t, err, "ends before height 0")
 }
 
 type fakeRows map[uint32][]lane.MapRow
@@ -130,16 +146,20 @@ func TestCompareChecksQueuedPositionsAgainstEachBlocksRows(t *testing.T) {
 		{Own: lane.Pack(3, 8), BlockIDs: []uint32{11}},
 		{Own: lane.Pack(3, 7), BlockIDs: []uint32{11}},
 		{Own: lane.Pack(4, 5), BlockIDs: []uint32{11}},
+		{Own: lane.Pack(5, 1), BlockIDs: []uint32{11}},
+		{Own: lane.Pack(5, 2), BlockIDs: []uint32{11}},
 		{Own: lane.Pack(3, 2), BlockIDs: []uint32{12}},
 	} {
 		r.Parents = ParentsPresent
 		tally.Add(r)
 	}
 
-	src := fakeRows{11: mustRows(t, 3, 5, 6, 8)}
+	// Lane 5's row fails its check (First above Last): a fault, and the audit goes on.
+	src := fakeRows{11: append(mustRows(t, 3, 5, 6, 8), lane.MapRow{Lane: 5, First: 9, Last: 1, Tag: lane.RowTagRange})}
 
 	samples, err := Compare(context.Background(), src, tally, 10)
 	require.NoError(t, err)
+	require.Equal(t, int64(2), tally.Counts[CoverBadRow])
 
 	require.Equal(t, int64(2), tally.Counts[CoverCovered])
 	require.Equal(t, int64(2), tally.Counts[CoverMissed])
@@ -153,9 +173,10 @@ func TestCompareChecksQueuedPositionsAgainstEachBlocksRows(t *testing.T) {
 	require.ElementsMatch(t, []Sample{
 		{Height: 101, BlockID: 11, Lane: 3, Position: 7, What: CoverMissed},
 		{Height: 101, BlockID: 11, Lane: 4, Position: 5, What: CoverMissed},
+		{Height: 101, BlockID: 11, Lane: 5, What: CoverBadRow},
 		{Height: 102, BlockID: 12, What: BlocksGapMined},
 	}, samples)
-	require.Equal(t, int64(3), tally.Faults())
+	require.Equal(t, int64(5), tally.Faults())
 }
 
 func TestCompareKeepsAtMostMaxSamples(t *testing.T) {

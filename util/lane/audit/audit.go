@@ -69,6 +69,7 @@ const (
 	CoverCovered     Count = "rows check: a queued block and position its block's rows list"
 	CoverNoRows      Count = "rows check: a queued block and position whose block has no rows"
 	CoverMissed      Count = "rows check: a queued block and position its block's rows do not list (FAULT)"
+	CoverBadRow      Count = "rows check: a queued block and position whose lane's map row fails its check (FAULT)"
 	BlocksWithRows   Count = "blocks: on the main chain with rows"
 	BlocksBefore     Count = "blocks: on the main chain without rows, below the first with rows"
 	BlocksBeforeWalk Count = "blocks: on the main chain without rows, below the first walked block with rows (--from-height hides any lower block with rows)"
@@ -79,7 +80,7 @@ const (
 // faults are the counts that mean a store or the rows are wrong, not merely not yet filled.
 var faults = map[Count]bool{
 	OwnInvalid: true, OwnCoinbaseLaneWrong: true, OwnCoinbaseLaneNotCB: true, ParentsMalformed: true,
-	SlotInvalid: true, SlotUnreadable: true, PageInvalidOwn: true, CoverMissed: true, BlocksGapMined: true, CoinInvalid: true, JournalInvalid: true,
+	SlotInvalid: true, SlotUnreadable: true, PageInvalidOwn: true, CoverMissed: true, CoverBadRow: true, BlocksGapMined: true, CoinInvalid: true, JournalInvalid: true,
 }
 
 // IsFault reports whether c counts something wrong rather than something not yet filled.
@@ -381,7 +382,7 @@ var reportOrder = []Count{
 	SlotPosition, SlotCheckpoint, SlotEmpty, SlotFrozen, SlotInvalid, SlotUnreadable,
 	PageWithOwn, PageWithoutOwn, PageInvalidOwn, OwedMoves, Unrecognised,
 	CoinWithPosition, CoinWithoutPosition, CoinInvalid, JournalWithPosition, JournalWithoutPosition, JournalInvalid,
-	CoverNoOwn, CoverUnmined, CoverOffMain, CoverBlockZero, CoverCoinbase, CoverBelowWalk, CoverQueued, CoverCovered, CoverNoRows, CoverMissed,
+	CoverNoOwn, CoverUnmined, CoverOffMain, CoverBlockZero, CoverCoinbase, CoverBelowWalk, CoverQueued, CoverCovered, CoverNoRows, CoverMissed, CoverBadRow,
 	BlocksWithRows, BlocksBefore, BlocksBeforeWalk, BlocksGap, BlocksGapMined,
 }
 

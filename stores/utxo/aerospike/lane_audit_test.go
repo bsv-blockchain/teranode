@@ -54,7 +54,7 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 	slots := func(vs ...uint64) []byte { return lane.AppendPositions(nil, vs) }
 	signed := func(v uint64) int64 { return lane.ToSigned(v) }
 
-	txA, txB, txC, txD := chainhash.Hash{0xA}, chainhash.Hash{0xB}, chainhash.Hash{0xC}, chainhash.Hash{0xD}
+	txA, txB, txC, txD, txE := chainhash.Hash{0xA}, chainhash.Hash{0xB}, chainhash.Hash{0xC}, chainhash.Hash{0xD}, chainhash.Hash{0xE}
 
 	put := func(keySource []byte, bins aerospike.BinMap) {
 		key, err := aerospike.NewKey(aerospikeNamespace, set, keySource)
@@ -107,6 +107,22 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 		fields.Utxos.String():                 []interface{}{spent},
 		fields.SpendingLanePositions.String(): make([]byte, 7),
 	})
+	// E's slot bin covers more outputs than it holds and its parent copy is not a list; D's page
+	// holds a slot bin that is not bytes.
+	put(txE[:], aerospike.BinMap{
+		fields.TxID.String():                  txE[:],
+		fields.IsCoinbase.String():            false,
+		fields.BlockIDs.String():              []interface{}{99},
+		fields.LanePosition.String():          signed(lane.Pack(3, 7)),
+		fields.ParentLanePositions.String():   signed(lane.Pack(2, 1)),
+		fields.Utxos.String():                 []interface{}{spent},
+		fields.SpendingLanePositions.String(): slots(lane.Pack(4, 11), lane.Pack(4, 12)),
+	})
+	put(uaerospike.CalculateKeySourceInternal(&txD, 1), aerospike.BinMap{
+		fields.TxID.String():                  txD[:],
+		fields.Utxos.String():                 []interface{}{spent},
+		fields.SpendingLanePositions.String(): "not bytes",
+	})
 	// The scan names its bins, so a record holding none of them never reaches the audit.
 	put([]byte("not a transaction"), aerospike.BinMap{"other": 1})
 	put([]byte("no txid"), aerospike.BinMap{"other": 1, fields.BlockIDs.String(): []interface{}{11}})
@@ -128,30 +144,35 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 	require.Equal(t, 4096, progressed)
 
 	require.Equal(t, map[audit.Count]int64{
-		audit.OwnLane:              3, // A, D and the created record
+		audit.OwnLane:              4, // A, D, E and the created record
 		audit.OwnNone:              1, // B
 		audit.OwnCoinbaseLane:      1, // C
 		audit.CoverQueued:          3, // A, C and the created record
 		audit.CoverNoOwn:           1, // B
-		audit.CoverOffMain:         1, // D
+		audit.CoverOffMain:         2, // D and E
 		audit.ParentsPresent:       1, // A
 		audit.ParentsMissing:       2, // B and the created record
 		audit.ParentsNotApplicable: 1, // C
-		audit.ParentsMalformed:     1, // D
+		audit.ParentsMalformed:     2, // D and E
 		audit.SlotPosition:         2, // A and its page
 		audit.SlotCheckpoint:       1,
 		audit.SlotFrozen:           1,
 		audit.SlotEmpty:            1, // B
-		audit.SlotUnreadable:       1, // D
+		audit.SlotUnreadable:       3, // D, its page and E
 		audit.OwedMoves:            2,
 		audit.PageWithOwn:          1,
-		audit.PageWithoutOwn:       1,
+		audit.PageWithoutOwn:       2,
 		audit.PageInvalidOwn:       1,
 		audit.Unrecognised:         1,
 	}, tally.Counts)
-	require.Equal(t, map[string]int64{"aerospike master record": 5}, tally.Kinds)
-	require.Equal(t, map[uint8]int64{3: 3, lane.CoinbaseLane: 1}, tally.Lanes)
-	require.Equal(t, int64(3), tally.Faults())
+	require.Equal(t, map[string]int64{"aerospike master record": 6}, tally.Kinds)
+	require.Equal(t, map[uint8]int64{3: 4, lane.CoinbaseLane: 1}, tally.Lanes)
+	require.Equal(t, int64(6), tally.Faults())
+
+	// A scan that fails in a worker fails the audit.
+	_, err = teranode_aerospike.AuditLaneCoverage(ctx, client, "no-such-namespace", set, audit.NewChain(nil, 0),
+		teranode_aerospike.LaneAuditOptions{Partitions: partitions[:8], Workers: 2})
+	require.Error(t, err)
 }
 
 func TestLaneAuditTargetDefaultsTheSet(t *testing.T) {
