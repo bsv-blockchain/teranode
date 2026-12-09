@@ -691,6 +691,53 @@ func TestNettedListWriteRaces(t *testing.T) {
 		require.Contains(t, spenders, *child.TxIDChainHash())
 	})
 
+	for _, tc := range []struct {
+		name         string
+		seed         byte
+		ignoreLocked bool
+	}{
+		{"a list that ignores locks claims a parent locked before its claims", 0x4a, true},
+		{"a list that does not ignore locks leaves a parent locked before its claims unclaimed", 0x4b, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, store := newNettedStore(t)
+			ctx := context.Background()
+			const height = 1770
+
+			w := deepWorkload(t, tc.seed, 3, 1)
+			w.StoreRoots(t, store, height-1)
+			parent, child := w.Txs[1], w.Txs[2]
+
+			rec := newNettedRecorder(store)
+			rec.onCall = func(kind string) {
+				if kind == callClaims {
+					require.NoError(t, store.SetLocked(ctx, []chainhash.Hash{*parent.TxIDChainHash()}, true))
+				}
+			}
+
+			opts := []utxostore.CreateOption{}
+			if tc.ignoreLocked {
+				opts = append(opts, utxostore.WithIgnoreLocked(true))
+			}
+
+			results, _ := utxostore.DefaultSpendAndCreateMulti(ctx, rec, utxostore.UniformSpendAndCreateMultiWidths(8), w.Txs, height, opts...)
+			require.Equal(t, 1, rec.count(callClaims))
+
+			raw := readRaw(t, client, store, parent.TxIDChainHash())
+			if tc.ignoreLocked {
+				require.Equal(t, utxostore.MultiTxCreated, results[2].Status, "%v", results[2].Err)
+				require.Equal(t, 1, raw.SpentUtxos)
+				require.NoError(t, store.SetLocked(ctx, []chainhash.Hash{*parent.TxIDChainHash()}, false))
+				requireSpender(t, store, parent, 0, child, 0)
+
+				return
+			}
+
+			require.NotEqual(t, utxostore.MultiTxCreated, results[2].Status)
+			require.Zero(t, raw.SpentUtxos)
+		})
+	}
+
 	t.Run("a parent another writer finished first refuses the claims, and the children spend it instead", func(t *testing.T) {
 		client, store := newNettedStore(t)
 		ctx := context.Background()
