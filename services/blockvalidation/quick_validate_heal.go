@@ -387,8 +387,9 @@ func (u *BlockValidation) healIfRecordsNameAnUnstoredBlock(ctx context.Context, 
 	return err
 }
 
-// recordsNameAnUnstoredBlock reports whether one of ids, the ones setMined's slow path asked about,
-// has no stored block.
+// recordsNameAnUnstoredBlock reports whether one of ids, block ids the block's records carry, has no
+// stored block. setMined passes the ids its slow path asked about, and the stored-rows shortcut adds
+// every id the records hold, failed batches included.
 func (u *BlockValidation) recordsNameAnUnstoredBlock(ctx context.Context, ids []uint32) (bool, error) {
 	for _, id := range ids {
 		if _, err := u.blockchainClient.GetBlockByID(ctx, uint64(id)); err == nil {
