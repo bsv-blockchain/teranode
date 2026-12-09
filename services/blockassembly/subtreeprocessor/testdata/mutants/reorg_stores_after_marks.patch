@@ -1,27 +1,27 @@
 diff --git a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
-index e0a187d..0034ea4 100644
+index 77d14fd..3918ef7 100644
 --- a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
 +++ b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
-@@ -6759,10 +6759,6 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
+@@ -6762,10 +6762,6 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
  	// resized them (no forward block has subtrees) the bulk build does not send, so this can be the
  	// first write of every subtree. A send that writes the subtree is settled
  	// when its meta part is too, so a meta failure or its write time counts against the deadline there.
--	if err = stp.storeAndAnnounceChainedSubtrees(ctx, "reorgBlocks", len(stp.chainedSubtrees), true, stp.settings.BlockAssembly.ReorgStoreDeadline); err != nil {
+-	if err = stp.storeAndAnnounceChainedSubtrees(ctx, "reorgBlocks", stp.reorgAwaitedSubtrees(), true, stp.settings.BlockAssembly.ReorgStoreDeadline); err != nil {
 -		return err
 -	}
 -
  	stp.phases.done("store_wait")
  
  	// Run mark(true) and mark(false) concurrently — they operate on disjoint tx hash sets
-@@ -6788,6 +6784,11 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
+@@ -6791,6 +6787,11 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
  		return err
  	}
  
 +	// mutant: the stores run after the marks
-+	if err = stp.storeAndAnnounceChainedSubtrees(ctx, "reorgBlocks", len(stp.chainedSubtrees), true, stp.settings.BlockAssembly.ReorgStoreDeadline); err != nil {
++	if err = stp.storeAndAnnounceChainedSubtrees(ctx, "reorgBlocks", stp.reorgAwaitedSubtrees(), true, stp.settings.BlockAssembly.ReorgStoreDeadline); err != nil {
 +		return err
 +	}
 +
  	stp.phases.done("marks")
  
- 	// Announce the subtrees stored above. They are in the store, so the store's Exists path
+ 	// Announce the subtrees stored above. The awaited ones are in the store, so the store's Exists
