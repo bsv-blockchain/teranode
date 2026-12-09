@@ -209,6 +209,10 @@ func planEmptySegment(ctx context.Context, src laneConversionChain, tipID uint32
 		}
 	}
 
+	if plan.done != nil {
+		return plan, nil
+	}
+
 	if !continued {
 		if newest.ID == ^uint32(0) {
 			return emptySegmentPlan{}, errors.NewProcessingError("conversion segment %d is the last ID; no segment can follow it", newest.ID)

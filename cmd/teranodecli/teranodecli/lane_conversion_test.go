@@ -19,6 +19,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lane/audit"
+	"github.com/bsv-blockchain/teranode/util/lane/backfill"
 	"github.com/stretchr/testify/require"
 )
 
@@ -315,6 +316,43 @@ func TestRunLaneConversionRefusesAnUnfinishedNumbering(t *testing.T) {
 	require.ErrorContains(t, err, "assigned positions 2 to 4 and is not complete", out)
 	require.False(t, scanned)
 	require.Len(t, c.segments(), 1)
+}
+
+// A newest segment complete at the best block means nothing to do, even when its ID is the last
+// one, so no later segment could be recorded.
+func TestRunLaneConversionFindsTheLastIDComplete(t *testing.T) {
+	c := newLaneConversionHarness(t)
+
+	chain, tip, err := audit.WalkMainChain(c.ctx, c.chain, 0)
+	require.NoError(t, err)
+
+	last := lane.ConversionSegment{ID: ^uint32(0), First: 2, PrefixLast: 1, Last: 1, SourceTipBlockID: chain.Blocks[len(chain.Blocks)-1].ID, SourceTipHash: tip.Hash}
+	require.NoError(t, c.chain.InsertLaneConversionSegment(c.ctx, last))
+	require.NoError(t, c.chain.CompleteLaneConversionSegment(c.ctx, last.ID, chainhash.Hash{1}))
+
+	out, err := c.run(c.chain, c.scan(), "m", false)
+	require.NoError(t, err, out)
+	require.Contains(t, out, "already complete")
+}
+
+// A manifest at --manifest that already assigns positions belongs to a numbering run, so this
+// build refuses to finish it as an empty segment and records nothing.
+func TestRunLaneConversionRefusesAManifestThatAssignsPositions(t *testing.T) {
+	c := newLaneConversionHarness(t)
+
+	chain, tip, err := audit.WalkMainChain(c.ctx, c.chain, 0)
+	require.NoError(t, err)
+
+	m, err := backfill.CreateManifest(filepath.Join(c.dir, "m"), backfill.Header{Segment: 1, First: lane.BackfillFirstPosition, SourceTipBlockID: chain.Blocks[len(chain.Blocks)-1].ID, SourceTipHash: tip.Hash})
+	require.NoError(t, err)
+
+	_, err = m.AppendBlock(c.first, 1, []chainhash.Hash{{7}})
+	require.NoError(t, err)
+	require.NoError(t, m.Close())
+
+	out, err := c.run(c.chain, c.scan(), "m", false)
+	require.ErrorContains(t, err, "assigns positions", out)
+	require.Empty(t, c.segments())
 }
 
 // A block stored during the scan means teranode is running: nothing is recorded.
