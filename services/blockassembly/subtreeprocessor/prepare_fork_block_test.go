@@ -1083,13 +1083,28 @@ func TestForkAndReorgGates_ChargeWhatTheOtherReserved(t *testing.T) {
 
 	t.Run("a prepared build ends its reservation", func(t *testing.T) {
 		f := newForkFixture(t)
+
+		cycle.Store(7) // the build ends in a cycle other than 0, so the cycle it records is observable
+
 		f.stp.PrepareBlock(f.block)
 		entries := waitForkDone(t, f.stp, 1)
 		require.NoError(t, entries[0].err)
 		require.Zero(t, f.stp.forkReserved)
 
-		// the set is resident and the last GC may predate it: the reorg gate charges it until it is taken
-		require.False(t, f.stp.reserveReorgMemory(room-100), "a completed set in the slot stays charged")
+		// the set is resident and the last GC may predate it: the reorg gate charges it until it is taken.
+		// The charge is exactly the set's size: that much less room admits, one byte more does not.
+		kept := entries[0].txCount * fastPathSetBytesPerHash
+		require.NotZero(t, kept)
+		require.False(t, f.stp.reserveReorgMemory(room-kept+1), "a completed set in the slot stays charged in full")
+		require.True(t, f.stp.reserveReorgMemory(room-kept))
+		f.stp.endReorgReservation()
+
+		// still charged while no GC has sampled it, and not once a GC after the build has
+		require.False(t, f.stp.reserveReorgMemory(room-kept+1), "the charge holds in the cycle of the build")
+		cycle.Add(1)
+		require.True(t, f.stp.reserveReorgMemory(room-kept+1), "a GC after the build sampled the set")
+		f.stp.endReorgReservation()
+		cycle.Store(7)
 
 		_, _, _, _ = f.stp.takePreparedForkSet([]*model.Block{f.block})
 		require.True(t, f.stp.reserveReorgMemory(room), "the whole room is free once the set is taken")
