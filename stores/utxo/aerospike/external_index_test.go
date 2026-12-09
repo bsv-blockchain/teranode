@@ -768,15 +768,20 @@ func TestParentOutputsForValidation_ReadsA20FileByPosition(t *testing.T) {
 		refused, refusedHash := createParent(t)
 		failed, failedHash := createParent(t)
 		healthy, healthyHash := createParent(t)
+		both, bothHash := createParent(t) // one page missing, another failing
 
-		pageKey := func(txid chainhash.Hash) string {
-			key, err := aerospike.NewKey(store.namespace, store.setName, uaerospike.CalculateKeySourceInternal(&txid, last/batchSize))
+		pageKey := func(txid chainhash.Hash, page uint32) *aerospike.Key {
+			key, err := aerospike.NewKey(store.namespace, store.setName, uaerospike.CalculateKeySourceInternal(&txid, page))
 			require.NoError(t, err)
 
-			return string(key.Digest())
+			return key
 		}
 
-		refusedKey, failedKey := pageKey(refusedHash), pageKey(failedHash)
+		_, deleteErr := client.Delete(nil, pageKey(bothHash, last/batchSize))
+		require.NoError(t, deleteErr)
+
+		refusedKey := string(pageKey(refusedHash, last/batchSize).Digest())
+		failedKeys := map[string]bool{string(pageKey(failedHash, last/batchSize).Digest()): true, string(pageKey(bothHash, 1).Digest()): true}
 
 		chunk := utxoSlotReadChunk
 		utxoSlotReadChunk = 1
@@ -792,7 +797,7 @@ func TestParentOutputsForValidation_ReadsA20FileByPosition(t *testing.T) {
 			}
 
 			for _, record := range records {
-				if result := record.BatchRec(); string(result.Key.Digest()) == failedKey {
+				if result := record.BatchRec(); failedKeys[string(result.Key.Digest())] {
 					result.Err, result.ResultCode = &aerospike.AerospikeError{ResultCode: types.TIMEOUT}, types.TIMEOUT
 				}
 			}
@@ -803,7 +808,8 @@ func TestParentOutputsForValidation_ReadsA20FileByPosition(t *testing.T) {
 		t.Cleanup(func() { utxoSlotReadChunk, store.batchOperateFn = chunk, nil })
 
 		reread := reads("indexed_reread_whole")
-		outpoints := []utxo.Outpoint{{TxID: refusedHash, Vout: last}, {TxID: failedHash, Vout: last}, {TxID: healthyHash, Vout: last}}
+		outpoints := []utxo.Outpoint{{TxID: refusedHash, Vout: last}, {TxID: failedHash, Vout: last}, {TxID: healthyHash, Vout: last},
+			{TxID: bothHash, Vout: batchSize}, {TxID: bothHash, Vout: last}}
 
 		answers, err := store.ParentOutputsForValidation(ctx, outpoints)
 		require.NoError(t, err)
@@ -812,7 +818,10 @@ func TestParentOutputsForValidation_ReadsA20FileByPosition(t *testing.T) {
 			requireAnswers(t, parent, answers[i:i+1], []uint32{last})
 		}
 
-		require.Equal(t, reread+2, reads("indexed_reread_whole"), "the refused and the failed parent, not the healthy one")
+		requireAnswers(t, both, answers[3:], []uint32{batchSize, last})
+		require.Equal(t, reread+3, reads("indexed_reread_whole"), "every parent with a page it could not read, not the healthy one")
+		require.True(t, warnings.saw(fmt.Sprintf("[%s] page record %d or its utxos bin is missing", bothHash, last/batchSize)),
+			"a missing page is logged beside a page that failed")
 		require.True(t, warnings.saw(fmt.Sprintf("[%s] a utxo page could not be read", refusedHash)))
 		require.True(t, warnings.saw(fmt.Sprintf("[%s] a utxo page could not be read", failedHash)))
 	})

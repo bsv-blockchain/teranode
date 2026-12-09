@@ -304,8 +304,9 @@ func (ix *outputIndex) span(vout uint32) (start, end uint32, ok bool) {
 
 // parseOutputIndex parses the trailer of a payload of payloadSize bytes, then the footer it
 // points at, read through readAt. Any inconsistency is a storage error: the file is corrupt. An
-// index of more than maxCount outputs (maxExternalOutputCount, which the whole read applies too), or
-// of a stride other than outputIndexStride, is refused before its footer is read.
+// index of more than maxCount outputs (maxExternalOutputCount, which the whole read applies too) is
+// refused: a footer longer than such an index before it is read, and a larger count after. A stride
+// other than outputIndexStride is refused once the footer is read.
 func parseOutputIndex(readAt func(pos int64, n int) ([]byte, error), payloadSize int64, maxCount uint64) (*outputIndex, error) {
 	if payloadSize < outputIndexFixedBytes+outputIndexTrailerBytes {
 		return nil, errors.NewStorageError("output index: payload of %d bytes is too short for an index", payloadSize)
@@ -941,6 +942,7 @@ func (s *Store) completeIndexedParents(batchPolicy *aerospike.BatchPolicy, paren
 			// the whole read does not need the record.
 			if unreadErr := unreadPage(parent, pages, batchSize); unreadErr != nil {
 				s.logger.Warnf("[completeIndexedParents][%s] a utxo page could not be read, so the parent is read whole: %v", parent.txid.String(), unreadErr)
+				s.logMissingPages(parent, pages, batchSize)
 
 				whole = true
 			} else {
