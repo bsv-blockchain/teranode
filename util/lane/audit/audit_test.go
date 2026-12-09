@@ -73,9 +73,11 @@ func TestTallyQueuesACoinAtTheBlockItsRowsMustListItIn(t *testing.T) {
 		{"zero position part", 11, true, false, lane.Pack(3, 0), 0, "none"},
 		{"coinbase naming its block", 11, true, true, lane.CoinbasePosition(11), 11, ""},
 		{"duplicate coinbase naming the other block", 12, true, true, lane.CoinbasePosition(10), 10, ""},
-		{"coinbase naming a block off the main chain", 11, true, true, lane.CoinbasePosition(99), 0, ""},
+		{"coinbase naming a block off the main chain", 11, true, true, lane.CoinbasePosition(99), 0, CoverCoinCoinbaseWrong},
+		{"coinbase naming a later block", 10, true, true, lane.CoinbasePosition(11), 0, CoverCoinCoinbaseWrong},
+		{"coinbase off the main chain naming a main-chain block", 99, true, true, lane.CoinbasePosition(11), 11, ""},
 		{"coinbase in another lane", 11, true, true, lane.Pack(3, 7), 0, ""},
-		{"coinbase lane past any block ID", 11, true, true, lane.Pack(lane.CoinbaseLane, 1<<40), 11, ""},
+		{"coinbase lane past any block ID", 11, true, true, lane.Pack(lane.CoinbaseLane, 1<<40), 0, CoverCoinCoinbaseWrong},
 		{"coinbase lane on a non-coinbase", 11, true, false, lane.CoinbasePosition(11), 0, CoverCoinNotCB},
 	}
 
@@ -107,6 +109,15 @@ func TestTallyQueuesACoinAtTheBlockItsRowsMustListItIn(t *testing.T) {
 			require.True(t, tally.want[tc.queuedAt][l].Contains(position))
 		})
 	}
+}
+
+// A coinbase coin naming a block the walk did not reach is not judged on a walk cut by
+// --from-height, since that block may be below the walk.
+func TestTallyDoesNotJudgeACoinbaseCoinNamingABlockBelowTheWalk(t *testing.T) {
+	tally := NewTally(testChain(101))
+	tally.AddCoin(12, true, true, lane.CoinbasePosition(5))
+
+	require.Equal(t, map[Count]int64{CoverCoinSkipped: 1}, tally.Counts)
 }
 
 // A block the walk did not reach may be a main-chain block below --from-height, so a record mined

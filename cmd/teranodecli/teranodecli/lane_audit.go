@@ -34,11 +34,14 @@ utxoset UTXO store and writes nothing to it.
 For each transaction record it counts whether the record holds its own position and in which
 lane, and whether a record that has parents holds its copy of their positions. On Aerospike it
 also counts the spender position in the slot of every spent output (a position, the checkpoint
-marker a record-less spender leaves, or empty), page records with a position, without one, or with
+marker a record-less spender leaves, the conversion's marker for a spender pruned before it, empty,
+or a frozen output), page records with a position, without one, or with
 a value that is not a position, and slot moves still owed. It does not compare a page's position
 with its master's. On utxoset it also counts the unspent outputs and spend
 journal rows that hold their creator's position, and checks each valid one that names its
-creator's block against that block. Once the stamp has deleted a transaction's identity row and its
+creator's block against that block, or for a coinbase in lane 254 against the block its position
+names. A coinbase coin whose position names a block off the main chain or above its own is a fault,
+and so is a coin in lane 254 whose creator is not a coinbase. Once the stamp has deleted a transaction's identity row and its
 tx_mined partition has been dropped, its coins hold the only copy of its position and its block.
 
 It walks the main chain from the best block down to --from-height by parent hash, then reads each

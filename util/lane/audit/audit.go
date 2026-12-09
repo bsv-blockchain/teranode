@@ -62,32 +62,33 @@ const (
 
 // Whether the audit can check a record's own position against the map rows.
 const (
-	CoverUnmined     Count = "rows check: not mined, so no row lists it"
-	CoverOffMain     Count = "rows check: mined only off the main chain"
-	CoverBlockZero   Count = "rows check: names block ID 0 (seeded), so no row lists it"
-	CoverCoinbase    Count = "rows check: coinbase outside lane 254, which no row lists"
-	CoverBelowWalk   Count = "rows check: mined only in blocks the walk did not reach (below --from-height, or off the main chain)"
-	CoverQueued      Count = "rows check: queued against its main-chain block (rows sharing a block and position are checked once)"
-	CoverNoOwn       Count = "rows check: no own position, or a faulty one, to check"
-	CoverCoinQueued  Count = "rows check: utxoset coin (unspent output or journal row) queued against its creator's main-chain block"
-	CoverCoinNotCB   Count = "rows check: utxoset coin in coinbase lane 254 whose creator is not a coinbase (FAULT)"
-	CoverCoinSkipped Count = "rows check: utxoset coin not checked: names no block yet (its creator is unmined or not stamped), block ID 0, a coinbase outside lane 254, or not a walked main-chain block"
-	CoverCovered     Count = "rows check: a queued block and position its block's rows list"
-	CoverNoRows      Count = "rows check: a queued block and position whose block has no rows"
-	CoverMissed      Count = "rows check: a queued block and position its block's rows do not list (FAULT)"
-	CoverBadRow      Count = "rows check: a queued block and position whose map rows fail their check (FAULT)"
-	BlocksWithRows   Count = "blocks: on the main chain with rows"
-	BlocksBefore     Count = "blocks: on the main chain without rows, below the first with rows"
-	BlocksBeforeWalk Count = "blocks: on the main chain without rows, below the first walked block with rows (--from-height hides any lower block with rows)"
-	BlocksGap        Count = "blocks: on the main chain without rows, above the first with rows"
-	BlocksGapMined   Count = "blocks: of those above, mined_set (FAULT)"
-	BlocksBadRows    Count = "blocks: on the main chain whose stored rows fail their check (FAULT)"
+	CoverUnmined           Count = "rows check: not mined, so no row lists it"
+	CoverOffMain           Count = "rows check: mined only off the main chain"
+	CoverBlockZero         Count = "rows check: names block ID 0 (seeded), so no row lists it"
+	CoverCoinbase          Count = "rows check: coinbase outside lane 254, which no row lists"
+	CoverBelowWalk         Count = "rows check: mined only in blocks the walk did not reach (below --from-height, or off the main chain)"
+	CoverQueued            Count = "rows check: queued against its main-chain block (rows sharing a block and position are checked once)"
+	CoverNoOwn             Count = "rows check: no own position, or a faulty one, to check"
+	CoverCoinQueued        Count = "rows check: utxoset coin (unspent output or journal row) queued against its creator's main-chain block"
+	CoverCoinNotCB         Count = "rows check: utxoset coin in coinbase lane 254 whose creator is not a coinbase (FAULT)"
+	CoverCoinCoinbaseWrong Count = "rows check: utxoset coinbase coin whose lane 254 position names a block off the main chain or above its own (FAULT)"
+	CoverCoinSkipped       Count = "rows check: utxoset coin not checked: names no block yet (its creator is unmined or not stamped), block ID 0, a coinbase outside lane 254, or not a walked main-chain block"
+	CoverCovered           Count = "rows check: a queued block and position its block's rows list"
+	CoverNoRows            Count = "rows check: a queued block and position whose block has no rows"
+	CoverMissed            Count = "rows check: a queued block and position its block's rows do not list (FAULT)"
+	CoverBadRow            Count = "rows check: a queued block and position whose map rows fail their check (FAULT)"
+	BlocksWithRows         Count = "blocks: on the main chain with rows"
+	BlocksBefore           Count = "blocks: on the main chain without rows, below the first with rows"
+	BlocksBeforeWalk       Count = "blocks: on the main chain without rows, below the first walked block with rows (--from-height hides any lower block with rows)"
+	BlocksGap              Count = "blocks: on the main chain without rows, above the first with rows"
+	BlocksGapMined         Count = "blocks: of those above, mined_set (FAULT)"
+	BlocksBadRows          Count = "blocks: on the main chain whose stored rows fail their check (FAULT)"
 )
 
 // faults are the counts that mean a store or the rows are wrong, not merely not yet filled.
 var faults = map[Count]bool{
 	OwnInvalid: true, OwnCoinbaseLaneWrong: true, OwnCoinbaseLaneNotCB: true, ParentsMalformed: true,
-	SlotInvalid: true, SlotUnreadable: true, PageInvalidOwn: true, CoverMissed: true, CoverBadRow: true, CoverCoinNotCB: true, BlocksBadRows: true, BlocksGapMined: true, CoinInvalid: true, JournalInvalid: true,
+	SlotInvalid: true, SlotUnreadable: true, PageInvalidOwn: true, CoverMissed: true, CoverBadRow: true, CoverCoinNotCB: true, CoverCoinCoinbaseWrong: true, BlocksBadRows: true, BlocksGapMined: true, CoinInvalid: true, JournalInvalid: true,
 }
 
 // IsFault reports whether c counts something wrong rather than something not yet filled.
@@ -106,6 +107,7 @@ type Chain struct {
 	Blocks     []Block
 	FromHeight uint32
 	main       *roaring.Bitmap
+	heights    map[uint32]uint32 // block ID to height
 }
 
 // NewChain builds a Chain from its blocks, which it orders by rising height.
@@ -113,10 +115,11 @@ func NewChain(blocks []Block, fromHeight uint32) *Chain {
 	blocks = slices.Clone(blocks)
 	slices.SortStableFunc(blocks, func(a, b Block) int { return cmp.Compare(a.Height, b.Height) })
 
-	c := &Chain{Blocks: blocks, FromHeight: fromHeight, main: roaring.New()}
+	c := &Chain{Blocks: blocks, FromHeight: fromHeight, main: roaring.New(), heights: make(map[uint32]uint32, len(blocks))}
 
 	for _, b := range blocks {
 		c.main.Add(b.ID)
+		c.heights[b.ID] = b.Height
 	}
 
 	return c
@@ -124,6 +127,12 @@ func NewChain(blocks []Block, fromHeight uint32) *Chain {
 
 // OnMain reports whether the block with this ID is on the walked main chain.
 func (c *Chain) OnMain(id uint32) bool { return c.main.Contains(id) }
+
+// height is the height of a walked main-chain block, and whether the walk holds it.
+func (c *Chain) height(id uint32) (uint32, bool) {
+	h, ok := c.heights[id]
+	return h, ok
+}
 
 // UnreadablePosition is what a store hands Add for a stored own position that is not an integer:
 // it is not None and not a valid position, so it counts as OwnInvalid.
@@ -257,8 +266,11 @@ func (t *Tally) queue(r Record, own Count) {
 // AddCoin queues the position a coin holds of the transaction that created it against the block
 // whose rows must list it: for a coinbase in lane 254 the block its position names, otherwise
 // blockID, the block the coin names as its creator's. A coin in lane 254 whose creator is not a
-// coinbase is a fault and is not queued. A value that is not a valid position is neither counted
-// nor queued: the caller counts the value itself. mined is false for a coin that names no block yet.
+// coinbase is a fault and is not queued, and so is a coinbase coin mined in a walked main-chain
+// block whose position names a block off the main chain or above that one. A duplicate coinbase
+// (BIP30) names the earlier of its two blocks, so a named block below the coin's own is not a
+// fault. A value that is not a valid position is neither counted nor queued: the caller counts the
+// value itself. mined is false for a coin that names no block yet.
 func (t *Tally) AddCoin(blockID uint32, mined, coinbase bool, own uint64) {
 	if !lane.Valid(own) {
 		return
@@ -271,9 +283,15 @@ func (t *Tally) AddCoin(blockID uint32, mined, coinbase bool, own uint64) {
 	case !coinbase && l == lane.CoinbaseLane:
 		t.Counts[CoverCoinNotCB]++
 		return
-	case coinbase && l == lane.CoinbaseLane && position <= math.MaxUint32:
-		target = uint32(position)
-	case coinbase && l != lane.CoinbaseLane:
+	case coinbase && l == lane.CoinbaseLane:
+		named, ok := t.coinbaseBlock(blockID, mined, position)
+		if !ok {
+			t.Counts[CoverCoinCoinbaseWrong]++
+			return
+		}
+
+		target = named
+	case coinbase:
 		target = 0 // no row lists a coinbase outside lane 254
 	}
 
@@ -284,6 +302,32 @@ func (t *Tally) AddCoin(blockID uint32, mined, coinbase bool, own uint64) {
 
 	t.Counts[CoverCoinQueued]++
 	t.wantPosition(target, l, position)
+}
+
+// coinbaseBlock is the block a coinbase coin's lane 254 position names, and false when that
+// cannot be its block: a position past any block ID, or, for a coin mined in a walked main-chain
+// block, a named block off the main chain or above the coin's own. A named block the walk did not
+// reach may lie below --from-height, so it is judged off the main chain only on a walk from 0.
+func (t *Tally) coinbaseBlock(blockID uint32, mined bool, position uint64) (uint32, bool) {
+	if position > math.MaxUint32 {
+		return 0, false
+	}
+
+	named := uint32(position)
+
+	ownHeight, ownWalked := t.chain.height(blockID)
+	if !mined || !ownWalked {
+		return named, true
+	}
+
+	namedHeight, namedWalked := t.chain.height(named)
+
+	switch {
+	case namedWalked:
+		return named, namedHeight <= ownHeight
+	default:
+		return named, t.chain.FromHeight > 0
+	}
 }
 
 // wantPosition adds a position to those the rows of block id must list.
@@ -432,7 +476,7 @@ var reportOrder = []Count{
 	SlotPosition, SlotCheckpoint, SlotConversionMarker, SlotEmpty, SlotFrozen, SlotInvalid, SlotUnreadable,
 	PageWithOwn, PageWithoutOwn, PageInvalidOwn, OwedMoves, Unrecognised,
 	CoinWithPosition, CoinWithoutPosition, CoinInvalid, JournalWithPosition, JournalWithoutPosition, JournalInvalid,
-	CoverNoOwn, CoverUnmined, CoverOffMain, CoverBlockZero, CoverCoinbase, CoverBelowWalk, CoverQueued, CoverCoinSkipped, CoverCoinQueued, CoverCoinNotCB, CoverCovered, CoverNoRows, CoverMissed, CoverBadRow,
+	CoverNoOwn, CoverUnmined, CoverOffMain, CoverBlockZero, CoverCoinbase, CoverBelowWalk, CoverQueued, CoverCoinSkipped, CoverCoinQueued, CoverCoinNotCB, CoverCoinCoinbaseWrong, CoverCovered, CoverNoRows, CoverMissed, CoverBadRow,
 	BlocksWithRows, BlocksBefore, BlocksBeforeWalk, BlocksGap, BlocksGapMined, BlocksBadRows,
 }
 
