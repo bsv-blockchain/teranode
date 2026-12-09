@@ -96,7 +96,7 @@ func TestLaneAuditIsDispatched(t *testing.T) {
 	out, err := runCLIChild("TestLaneAuditIsDispatched", laneAuditCommand, "--help")
 	require.NoError(t, err, out)
 	require.Contains(t, out, "Usage of "+laneAuditCommand)
-	require.Contains(t, out, "writes nothing to it")
+	require.Contains(t, out, "writes none of its records")
 }
 
 // The command reads only an Aerospike or utxoset store, and checks its flags before it opens anything.

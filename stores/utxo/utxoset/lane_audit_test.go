@@ -142,6 +142,43 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 		FlagCoinbase, lane.ToSigned(lane.CoinbasePosition(11)), cbTx.TxIDChainHash()[:])
 	require.NoError(t, err)
 
+	// Unmined children, whose identity rows keep their inpoints, so their parent copies are counted.
+	// mainTx's own copy is on a mined row, which keeps none. identTx's parent position differs by
+	// table, the stamped parents' survives only on a coin, and one parent was never stored.
+	never := mkTx(t, 1, 123)
+	children := []struct {
+		parent *bt.Tx
+		vout   uint32
+		copied uint64
+	}{
+		{mainTx, 1, lane.Pack(3, 5)},       // matches the tx_mined row
+		{identTx, 0, lane.Pack(3, 13)},     // given a second entry below
+		{identTx, 1, lane.Pack(3, 99)},     // not its parent's position
+		{identTx, 2, lane.Pack(3, 13)},     // matches the tx_mined row, not the identity row
+		{stamped, 0, lane.Pack(3, 7)},      // matches the unspent coin
+		{spentStamped, 0, lane.Pack(3, 9)}, // matches the journal row
+		{never, 0, lane.Pack(1, 1)},        // its parent has no row
+	}
+
+	// Paying 2,000 less than childOf's spender, so none is a spender the test creates elsewhere.
+	copyChild := func(parent *bt.Tx, vout uint32) *bt.Tx {
+		child := bt.NewTx()
+		require.NoError(t, child.FromUTXOs(&bt.UTXO{TxIDHash: parent.TxIDChainHash(), Vout: vout,
+			LockingScript: parent.Outputs[vout].LockingScript, Satoshis: parent.Outputs[vout].Satoshis}))
+		child.AddOutput(&bt.Output{Satoshis: parent.Outputs[vout].Satoshis - 2_000, LockingScript: parent.Outputs[vout].LockingScript})
+
+		return child
+	}
+
+	for _, c := range children {
+		_, err = s.Create(ctx, copyChild(c.parent, c.vout), 101, utxo.WithParentLanePositions([]uint64{c.copied}))
+		require.NoError(t, err)
+	}
+
+	_, err = s.pool.Exec(ctx, `UPDATE tx_ident SET parent_lane_positions = $1 WHERE txid = $2`,
+		lane.AppendPositions(nil, []uint64{lane.Pack(3, 13), lane.Pack(3, 13)}), copyChild(identTx, 0).TxIDChainHash()[:])
+	require.NoError(t, err)
+
 	dsn, ok := storeDSNs.Load(s)
 	require.True(t, ok)
 	storeURL, err := url.Parse(dsn.(string))
@@ -157,27 +194,31 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 	var progressed []string
 
 	tally, err := AuditLaneCoverage(ctx, pool, audit.NewChain([]audit.Block{{ID: 11, Height: 100, MinedSet: true}, {ID: 12, Height: 101}}, 0),
-		LaneAuditTables, func(table string, _ int64) { progressed = append(progressed, table) })
+		LaneAuditTables, 100, func(table string, _ int64) { progressed = append(progressed, table) })
 	require.NoError(t, err)
 	require.Equal(t, LaneAuditTables, progressed)
 
 	require.Equal(t, map[audit.Count]int64{
-		audit.OwnLane:              4, // main, off-chain, and both rows of the mined-later record
-		audit.OwnCoinbaseLane:      6, // the duplicate coinbases: identity row, rows for blocks 11 and 12, preserved copies
-		audit.OwnCoinbaseLaneWrong: 1, // the unmined coinbase naming block 13
-		audit.OwnNone:              4, // the unmined record and the three spenders
-		audit.CoverQueued:          9, // main, every row of each mined-later record, and the duplicate coinbases' rows
-		audit.CoverOffMain:         1,
-		audit.CoverNoOwn:           5, // the unmined record, the stray coinbase and the three spenders
-		audit.ParentsPresent:       1,
-		audit.ParentsMalformed:     1,
-		audit.ParentsMissing:       6, // unmined, both rows of the mined-later record, and the three spenders
-		audit.ParentsNotApplicable: 7,
+		audit.OwnLane:                4,  // main, off-chain, and both rows of the mined-later record
+		audit.OwnCoinbaseLane:        6,  // the duplicate coinbases: identity row, rows for blocks 11 and 12, preserved copies
+		audit.OwnCoinbaseLaneWrong:   1,  // the unmined coinbase naming block 13
+		audit.OwnNone:                11, // the unmined record, the three spenders and the seven children
+		audit.CoverQueued:            9,  // main, every row of each mined-later record, and the duplicate coinbases' rows
+		audit.CoverOffMain:           1,
+		audit.CoverNoOwn:             12, // the unmined record, the stray coinbase, the three spenders and the seven children
+		audit.ParentsPresent:         6,  // the children with one entry for their one parent
+		audit.ParentsUncounted:       1,  // mainTx, mined through the block path, which keeps no inpoints
+		audit.ParentsMalformed:       2,  // the off-chain record's, and the child with two entries for one parent
+		audit.ParentsSampleMatch:     4,
+		audit.ParentsSampleWrong:     1,
+		audit.ParentsSampleUnchecked: 1, // the child of a transaction never stored
+		audit.ParentsMissing:         6, // unmined, both rows of the mined-later record, and the three spenders
+		audit.ParentsNotApplicable:   7,
 		audit.CoinWithPosition: int64(len(mainTx.Outputs) - 1 + len(identTx.Outputs) + len(cbTx.Outputs) + len(stamped.Outputs) + len(stampedOff.Outputs) +
 			len(stampedCoinbase.Outputs) - 1 + len(wrongCoinbase.Outputs) + len(notCoinbase.Outputs)),
-		audit.CoinWithoutPosition: int64(len(unminedTx.Outputs) + len(strayCoinbase.Outputs) + len(preservedOnly.Outputs) + 3), // and the spenders'
-		audit.JournalWithPosition: 2,                                                                                           // spentStamped's and the stamped coinbase's
-		audit.JournalInvalid:      1,                                                                                           // the main record's spent output
+		audit.CoinWithoutPosition: int64(len(unminedTx.Outputs) + len(strayCoinbase.Outputs) + len(preservedOnly.Outputs) + 3 + len(children)), // and the spenders' and children's
+		audit.JournalWithPosition: 2,                                                                                                           // spentStamped's and the stamped coinbase's
+		audit.JournalInvalid:      1,                                                                                                           // the main record's spent output
 		audit.CoinInvalid:         int64(len(offTx.Outputs)),
 		// The journal rows of spentStamped and the stamped coinbase are queued too.
 		audit.CoverCoinQueued:        int64(len(mainTx.Outputs) - 1 + len(cbTx.Outputs) + len(stamped.Outputs) + 1 + len(stampedCoinbase.Outputs)),
@@ -185,7 +226,7 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 		audit.CoverCoinNotCB:         int64(len(notCoinbase.Outputs)),
 		audit.CoverCoinSkipped:       int64(len(identTx.Outputs) + len(stampedOff.Outputs)), // not stamped; off the main chain
 	}, tally.Counts)
-	require.Equal(t, map[string]int64{"utxoset tx_mined": 6, "utxoset tx_ident": 7, "utxoset preserved_parent": 2}, tally.Kinds)
+	require.Equal(t, map[string]int64{"utxoset tx_mined": 6, "utxoset tx_ident": 7 + int64(len(children)), "utxoset preserved_parent": 2}, tally.Kinds)
 
 	// Block 11's rows list the main record, the mined-later record's tx_mined copy and the coinbase,
 	// but not the identity row's own position or the stamped transactions'.
@@ -195,7 +236,7 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 	require.Equal(t, int64(1), tally.Counts[audit.BlocksWithRows])
 	require.Equal(t, int64(3), tally.Counts[audit.CoverCovered], "the coinbase's two rows share one block and position")
 	require.Equal(t, int64(3), tally.Counts[audit.CoverMissed], "the identity row's own position, the stamped coins' and the journal row's are checked")
-	require.Equal(t, int64(6+len(offTx.Outputs)+len(wrongCoinbase.Outputs)+len(notCoinbase.Outputs)), tally.Faults())
+	require.Equal(t, int64(8+len(offTx.Outputs)+len(wrongCoinbase.Outputs)+len(notCoinbase.Outputs)), tally.Faults())
 }
 
 func TestAuditLaneCoverageRefusesUtxoset(t *testing.T) {
@@ -204,13 +245,13 @@ func TestAuditLaneCoverageRefusesUtxoset(t *testing.T) {
 	s, ctx := newLaneStore(t)
 	chain := audit.NewChain(nil, 0)
 
-	_, err := AuditLaneCoverage(ctx, s.pool, chain, []string{"utxo"}, nil)
+	_, err := AuditLaneCoverage(ctx, s.pool, chain, []string{"utxo"}, 0, nil)
 	require.ErrorContains(t, err, "lane columns are not installed")
 
-	_, err = AuditLaneCoverage(ctx, s.pool, chain, []string{"tx_body"}, nil)
+	_, err = AuditLaneCoverage(ctx, s.pool, chain, []string{"tx_body"}, 0, nil)
 	require.ErrorContains(t, err, "is not one of")
 
-	_, err = AuditLaneCoverage(ctx, s.pool, chain, []string{"utxo", "utxo"}, nil)
+	_, err = AuditLaneCoverage(ctx, s.pool, chain, []string{"utxo", "utxo"}, 0, nil)
 	require.ErrorContains(t, err, "listed twice")
 
 	// A record table without its parent copy column is refused before any table is read.
@@ -220,7 +261,7 @@ func TestAuditLaneCoverageRefusesUtxoset(t *testing.T) {
 
 	var progressed []string
 
-	_, err = AuditLaneCoverage(ctx, s.pool, chain, LaneAuditTables, func(table string, _ int64) { progressed = append(progressed, table) })
+	_, err = AuditLaneCoverage(ctx, s.pool, chain, LaneAuditTables, 0, func(table string, _ int64) { progressed = append(progressed, table) })
 	require.ErrorContains(t, err, "preserved_parent has no parent_lane_positions column")
 	require.Empty(t, progressed)
 }

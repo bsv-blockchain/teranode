@@ -4,13 +4,21 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net/url"
 	"testing"
 	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-chaincfg"
+	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/pkg/fileformat"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob/memory"
+	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	teranode_aerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
@@ -38,14 +46,81 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 
 	store, err := teranode_aerospike.New(ctx, ulogger.TestLogger{}, tSettings, &storeURL)
 	require.NoError(t, err)
-	store.SetExternalStore(memory.New())
 	store.LeaveSharedClientOpenOnClose()
 
+	blobs := memory.New()
+	store.SetExternalStore(blobs)
+
 	fixtures := newTxFixtures(t)
-	_, err = store.Create(ctx, fixtures.tx, 100,
-		utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 11, BlockHeight: 100}),
-		utxo.WithLanePosition(lane.Pack(3, 77)))
+	parent := lane.Pack(3, 77)
+	mined := utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 11, BlockHeight: 100})
+	_, err = store.Create(ctx, fixtures.tx, 100, mined, utxo.WithLanePosition(parent))
 	require.NoError(t, err)
+
+	// Children of fixtures.tx, each with its parent copy, through every store shape the audit
+	// counts parents from: the inputs bin, the external transaction, the trimmed record's input
+	// references, and a record stored without its body, which it cannot count.
+	var made uint64
+
+	child := func(on *teranode_aerospike.Store, spends *bt.Tx, outputs int, copied []uint64, opts ...utxo.CreateOption) *bt.Tx {
+		made++
+
+		tx := bt.NewTx()
+		require.NoError(t, tx.From(spends.TxIDChainHash().String(), 0, spends.Outputs[0].LockingScript.String(), spends.Outputs[0].Satoshis))
+		// Long enough that a trimmed copy, the outputs alone, is smaller than the transaction.
+		tx.Inputs[0].UnlockingScript = bscript.NewFromBytes(bytes.Repeat([]byte{0x51}, 200))
+
+		for i := 0; i < outputs; i++ {
+			tx.AddOutput(&bt.Output{Satoshis: made, LockingScript: spends.Outputs[0].LockingScript})
+		}
+
+		opts = append(opts, mined, utxo.WithLanePosition(lane.Pack(3, 78)), utxo.WithParentLanePositions(copied))
+		_, err := on.Create(ctx, tx, 100, opts...)
+		require.NoError(t, err)
+
+		return tx
+	}
+
+	belowCheckpoint := func(adjust func(*settings.Settings)) *teranode_aerospike.Store {
+		below := test.CreateBaseTestSettings(t)
+		params := *below.ChainCfgParams
+		params.Checkpoints = []chaincfg.Checkpoint{{Height: 1000, Hash: &chainhash.Hash{}}}
+		below.ChainCfgParams = &params
+		adjust(below)
+
+		other, err := teranode_aerospike.New(ctx, ulogger.TestLogger{}, below, &storeURL)
+		require.NoError(t, err)
+		other.SetExternalStore(blobs)
+		other.LeaveSharedClientOpenOnClose()
+
+		return other
+	}
+	skipping := belowCheckpoint(func(s *settings.Settings) { s.UtxoStore.SkipTxBodyBelowCheckpoint = true })
+	external := belowCheckpoint(func(s *settings.Settings) {
+		s.UtxoStore.ExternalizeAllTransactions = true
+		s.UtxoStore.TrimExternalBelowCheckpoint = true
+	})
+
+	child(store, fixtures.tx, 3, []uint64{parent})                  // present, sampled match
+	child(store, fixtures.tx, 3, []uint64{parent, parent})          // two entries for one parent
+	child(store, fixtures.tx, 3, []uint64{lane.Pack(3, 99)})        // present, sampled wrong
+	child(store, fixtures.coinbaseTx, 3, []uint64{lane.Pack(1, 1)}) // its parent has no record
+	child(store, fixtures.tx, 130, []uint64{parent})                // external with a page, sampled match
+	blobGone := child(external, fixtures.tx, 3, []uint64{parent})   // external, stored copy gone
+	trimmed := child(external, fixtures.tx, 3, []uint64{parent, parent}, utxo.WithCheckpointProven())
+	noBody := child(skipping, fixtures.tx, 3, []uint64{parent}, utxo.WithCheckpointProven())
+	require.NoError(t, blobs.Del(ctx, blobGone.TxIDChainHash()[:], fileformat.FileTypeTx))
+
+	recordBins := func(tx *bt.Tx) aerospike.BinMap {
+		key, err := aerospike.NewKey(aerospikeNamespace, set, tx.TxIDChainHash()[:])
+		require.NoError(t, err)
+		rec, err := client.Get(nil, key)
+		require.NoError(t, err)
+
+		return rec.Bins
+	}
+	require.NotNil(t, recordBins(trimmed)[fields.Inputs.String()], "the trimmed record keeps its input references")
+	require.Equal(t, true, recordBins(noBody)["noBody"], "the record is stored without its body")
 
 	unspent := bytes.Repeat([]byte{1}, 32)
 	spent := append(bytes.Repeat([]byte{2}, 32), bytes.Repeat([]byte{3}, 36)...)
@@ -54,7 +129,7 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 	slots := func(vs ...uint64) []byte { return lane.AppendPositions(nil, vs) }
 	signed := func(v uint64) int64 { return lane.ToSigned(v) }
 
-	txA, txB, txC, txD, txE := chainhash.Hash{0xA}, chainhash.Hash{0xB}, chainhash.Hash{0xC}, chainhash.Hash{0xD}, chainhash.Hash{0xE}
+	txA, txB, txC, txD, txE, txF := chainhash.Hash{0xA}, chainhash.Hash{0xB}, chainhash.Hash{0xC}, chainhash.Hash{0xD}, chainhash.Hash{0xE}, chainhash.Hash{0xF}
 
 	put := func(keySource []byte, bins aerospike.BinMap) {
 		key, err := aerospike.NewKey(aerospikeNamespace, set, keySource)
@@ -123,6 +198,15 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 		fields.Utxos.String():                 []interface{}{spent},
 		fields.SpendingLanePositions.String(): "not bytes",
 	})
+	// E's page holds a position its master does not; F's page has no master left.
+	put(uaerospike.CalculateKeySourceInternal(&txE, 1), aerospike.BinMap{
+		fields.TxID.String():         txE[:],
+		fields.LanePosition.String(): signed(lane.Pack(3, 8)),
+	})
+	put(uaerospike.CalculateKeySourceInternal(&txF, 1), aerospike.BinMap{
+		fields.TxID.String():         txF[:],
+		fields.LanePosition.String(): signed(lane.Pack(3, 9)),
+	})
 	// The scan names its bins, so a record holding none of them never reaches the audit.
 	put([]byte("not a transaction"), aerospike.BinMap{"other": 1})
 	put([]byte("no txid"), aerospike.BinMap{"other": 1, fields.BlockIDs.String(): []interface{}{11}})
@@ -140,36 +224,54 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 
 	tally, err := teranode_aerospike.AuditLaneCoverage(ctx, client, namespace, set,
 		audit.NewChain([]audit.Block{{ID: 11, Height: 100, MinedSet: true}}, 0),
-		teranode_aerospike.LaneAuditOptions{Partitions: partitions, Workers: 8, Progress: func(int, int64) { progressed++ }})
+		teranode_aerospike.LaneAuditOptions{Partitions: partitions, Workers: 8, External: blobs, ParentSamples: 100, Progress: func(int, int64) { progressed++ }})
 	require.NoError(t, err)
 	require.Equal(t, 4096, progressed)
 
 	require.Equal(t, map[audit.Count]int64{
-		audit.OwnLane:              4, // A, D, E and the created record
-		audit.OwnNone:              1, // B
-		audit.OwnCoinbaseLane:      1, // C
-		audit.CoverQueued:          3, // A, C and the created record
-		audit.CoverNoOwn:           1, // B
-		audit.CoverOffMain:         2, // D and E
-		audit.ParentsPresent:       1, // A
-		audit.ParentsMissing:       2, // B and the created record
-		audit.ParentsNotApplicable: 1, // C
-		audit.ParentsMalformed:     2, // D and E
-		audit.SlotPosition:         2, // A and its page
-		audit.SlotCheckpoint:       1,
-		audit.SlotConversionMarker: 1, // A's page
-		audit.SlotFrozen:           1,
-		audit.SlotEmpty:            1, // B
-		audit.SlotUnreadable:       3, // D, its page and E
-		audit.OwedMoves:            2,
-		audit.PageWithOwn:          1,
-		audit.PageWithoutOwn:       2,
-		audit.PageInvalidOwn:       1,
-		audit.Unrecognised:         1,
+		audit.OwnLane:                12, // A, D, E and the created records
+		audit.OwnNone:                1,  // B
+		audit.OwnCoinbaseLane:        1,  // C
+		audit.CoverQueued:            11, // A, C and the created records
+		audit.CoverNoOwn:             1,  // B
+		audit.CoverOffMain:           2,  // D and E
+		audit.ParentsPresent:         4,  // the children with one entry for their one parent, inline and external
+		audit.ParentsUncounted:       3,  // A, whose record keeps no inputs, the child whose stored copy is gone, and the body-less child
+		audit.ParentsMissing:         2,  // B and the parent
+		audit.ParentsNotApplicable:   1,  // C
+		audit.ParentsMalformed:       4,  // D, E, and the inline and trimmed children with two entries for one parent
+		audit.ParentsSampleMatch:     2,
+		audit.ParentsSampleWrong:     1,
+		audit.ParentsSampleUnchecked: 1, // the child of a coinbase the store never held
+		audit.SlotPosition:           2, // A and its page
+		audit.SlotCheckpoint:         1,
+		audit.SlotConversionMarker:   1, // A's page
+		audit.SlotFrozen:             1,
+		audit.SlotEmpty:              1, // B
+		audit.SlotUnreadable:         3, // D, its page and E
+		audit.OwedMoves:              2,
+		audit.PageWithOwn:            4, // A's, the 130-output child's, E's and F's
+		audit.PageOwnWrong:           1, // E's
+		audit.PageNoMaster:           1, // F's
+		audit.PageWithoutOwn:         2,
+		audit.PageInvalidOwn:         1,
+		audit.Unrecognised:           1,
 	}, tally.Counts)
-	require.Equal(t, map[string]int64{"aerospike master record": 6}, tally.Kinds)
-	require.Equal(t, map[uint8]int64{3: 4, lane.CoinbaseLane: 1}, tally.Lanes)
-	require.Equal(t, int64(6), tally.Faults())
+	require.Equal(t, map[string]int64{"aerospike master record": 14}, tally.Kinds)
+	require.Equal(t, map[uint8]int64{3: 12, lane.CoinbaseLane: 1}, tally.Lanes)
+	require.Equal(t, int64(10), tally.Faults())
+
+	// An external transaction the audit cannot read stops it: with no store to read from, and with
+	// a read that fails other than by finding nothing.
+	for _, blobsFor := range []struct {
+		name  string
+		blobs teranode_aerospike.LaneAuditBlobs
+		want  string
+	}{{"none", nil, "no external store"}, {"failing", failingBlobs{}, "could not read external transaction"}} {
+		_, err = teranode_aerospike.AuditLaneCoverage(ctx, client, namespace, set, audit.NewChain(nil, 0),
+			teranode_aerospike.LaneAuditOptions{Partitions: partitions, Workers: 8, External: blobsFor.blobs})
+		require.ErrorContains(t, err, blobsFor.want, blobsFor.name)
+	}
 
 	// A scan that fails in a worker fails the audit.
 	_, err = teranode_aerospike.AuditLaneCoverage(ctx, client, "no-such-namespace", set, audit.NewChain(nil, 0),
@@ -178,9 +280,31 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 	require.NotErrorIs(t, err, context.Canceled, "the worker's own error, not the cancel it caused")
 }
 
+// failingBlobs is an external store whose every read fails.
+type failingBlobs struct{}
+
+func (failingBlobs) GetIoReader(context.Context, []byte, fileformat.FileType, ...options.FileOption) (io.ReadCloser, error) {
+	return nil, errors.NewStorageError("the disk is gone")
+}
+
 func TestLaneAuditTargetDefaultsTheSet(t *testing.T) {
 	u, err := url.Parse("aerospike://host:3000/utxo-store")
 	require.NoError(t, err)
+
+	// The external store is the one the URL names, opened as New opens it.
+	for query, wantErr := range map[string]string{"?externalStore=memory://": "", "?externalStore=nosuch://x": "nosuch"} {
+		withExternal, err := url.Parse(u.String() + query)
+		require.NoError(t, err)
+
+		blobs, err := teranode_aerospike.LaneAuditExternalStore(ulogger.TestLogger{}, withExternal, test.CreateBaseTestSettings(t))
+		if wantErr != "" {
+			require.ErrorContains(t, err, wantErr)
+			continue
+		}
+
+		require.NoError(t, err)
+		require.NoError(t, blobs.Close(context.Background()))
+	}
 
 	namespace, set, err := teranode_aerospike.LaneAuditTarget(u)
 	require.NoError(t, err)

@@ -114,7 +114,7 @@ Usage: teranode-cli <command> [options]
 |                      |                                                | `--end-height` - Ending block height (default: 0 for tip)       |
 | `audit-lane-coverage`| Count the UTXO store's lane positions and      | `--from-height` - Lowest height to walk and check (default: 0)  |
 |                      | check the main chain's lane map rows list      | `--tables` - utxoset: the tables to read (default: all five)    |
-|                      | them (writes nothing to the UTXO store; node   | `--partitions` - Aerospike: partitions to scan (default: all)   |
+|                      | them (writes no UTXO store record; node        | `--partitions` - Aerospike: partitions to scan (default: all)   |
 |                      | must be stopped; Aerospike or utxoset)         |                                                                 |
 | `audit-mined-set`    | List blocks stored with mined_set true whose   | `--start-height` - First height to audit (default: 0)           |
 |                      | sampled transactions lack the block ID or are  | `--end-height` - Last height to audit (required)                |
@@ -453,7 +453,7 @@ teranode-cli audit-lane-coverage [options]
 
 Aerospike or utxoset UTXO store. It counts how far the store's records carry lane positions, and
 checks that the lane map rows of the main chain list every position a record mined there holds. It
-writes nothing to the UTXO store. Counts marked FAULT mean a store or the rows are wrong, and the
+writes none of the UTXO store's records. Counts marked FAULT mean a store or the rows are wrong, and the
 command exits 1 when it finds one.
 
 Stop teranode first: the command reads the best block before and after the scan and fails if it
@@ -467,6 +467,7 @@ Options:
 - `--workers`: Aerospike: partitions scanned at once (default: 8)
 - `--tables`: utxoset: the tables to read (default: tx_mined, tx_ident, preserved_parent, utxo, spend_journal)
 - `--samples`: Findings to list by block and position (default: 20)
+- `--parent-samples`: Records whose parent copy is checked entry by entry, one read per parent (default: 1000)
 
 A run limited with `--partitions` or `--tables` counts only what it read; the report prints its scope.
 

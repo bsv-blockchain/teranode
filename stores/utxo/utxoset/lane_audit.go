@@ -6,6 +6,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lane/audit"
@@ -92,7 +93,7 @@ func CheckLaneAuditColumns(ctx context.Context, pool *pgxpool.Pool, tables []str
 // AuditLaneCoverage reads tables, a subset of LaneAuditTables, and tallies their lane positions
 // against chain. It writes nothing. Stop teranode first, so the counts are of one state. progress,
 // if set, is called every million rows of a table and after each table.
-func AuditLaneCoverage(ctx context.Context, pool *pgxpool.Pool, chain *audit.Chain, tables []string, progress func(table string, rows int64)) (*audit.Tally, error) {
+func AuditLaneCoverage(ctx context.Context, pool *pgxpool.Pool, chain *audit.Chain, tables []string, parentSamples int, progress func(table string, rows int64)) (*audit.Tally, error) {
 	tally := audit.NewTally(chain)
 
 	if err := CheckLaneAuditTables(tables); err != nil {
@@ -103,6 +104,8 @@ func AuditLaneCoverage(ctx context.Context, pool *pgxpool.Pool, chain *audit.Cha
 		return tally, err
 	}
 
+	samples := audit.NewSampler(parentSamples)
+
 	for _, table := range tables {
 		var (
 			rows int64
@@ -111,11 +114,11 @@ func AuditLaneCoverage(ctx context.Context, pool *pgxpool.Pool, chain *audit.Cha
 
 		switch table {
 		case "tx_mined", "preserved_parent":
-			rows, err = auditRecordTable(ctx, pool, tally, table, "ARRAY[r.block_id]", progress)
+			rows, err = auditRecordTable(ctx, pool, tally, samples, table, "ARRAY[r.block_id]", progress)
 		case "tx_ident":
 			// An identity row stays after its transaction is mined, and names no block itself:
 			// its blocks are those of its tx_mined rows.
-			rows, err = auditRecordTable(ctx, pool, tally, table,
+			rows, err = auditRecordTable(ctx, pool, tally, samples, table,
 				"(SELECT array_agg(m.block_id) FROM tx_mined m WHERE m.txid = r.txid)", progress)
 		case "utxo":
 			rows, err = auditCoinTable(ctx, pool, tally, table, audit.CoinWithPosition, audit.CoinWithoutPosition, audit.CoinInvalid, progress)
@@ -136,9 +139,11 @@ func AuditLaneCoverage(ctx context.Context, pool *pgxpool.Pool, chain *audit.Cha
 }
 
 // auditRecordTable tallies each row r of a table holding transaction records. blocks is the
-// expression for the IDs of the blocks the row is mined in, NULL for none.
-func auditRecordTable(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tally, table, blocks string, progress func(string, int64)) (int64, error) {
-	rows, err := pool.Query(ctx, `SELECT `+blocks+`, r.flags, r.lane_position, r.parent_lane_positions, r.txid FROM `+table+` r`)
+// expression for the IDs of the blocks the row is mined in, NULL for none. A row's parent copy is
+// counted against the distinct parents its tx_inpoints lists; the first rows samples allows have
+// each entry checked against the parent's own position as well.
+func auditRecordTable(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tally, samples *audit.Sampler, table, blocks string, progress func(string, int64)) (int64, error) {
+	rows, err := pool.Query(ctx, `SELECT `+blocks+`, r.flags, r.lane_position, r.parent_lane_positions, r.txid, r.tx_inpoints FROM `+table+` r`)
 	if err != nil {
 		return 0, errors.NewStorageError("[utxoset] read %s", table, err)
 	}
@@ -162,15 +167,23 @@ func auditRecordTable(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tall
 			own      *int64
 			parents  []byte
 			txid     []byte
+			inpoints []byte
 		)
 
-		if err = rows.Scan(&blockIDs, &flags, &own, &parents, &txid); err != nil {
+		if err = rows.Scan(&blockIDs, &flags, &own, &parents, &txid, &inpoints); err != nil {
 			return n, errors.NewStorageError("[utxoset] read a %s row", table, err)
 		}
 
 		coinbase := flags&FlagCoinbase != 0
 
-		record := audit.Record{Kind: "utxoset " + table, Coinbase: coinbase, Parents: parentCopy(coinbase, parents)}
+		copyCount, entries := parentCopy(coinbase, parents)
+		if copyCount == audit.ParentsPresent {
+			if copyCount, err = countParents(ctx, pool, tally, samples, txid, entries, inpoints); err != nil {
+				return n, err
+			}
+		}
+
+		record := audit.Record{Kind: "utxoset " + table, Coinbase: coinbase, Parents: copyCount}
 
 		if own != nil {
 			record.Own = lane.FromSigned(*own)
@@ -250,24 +263,86 @@ func blockIDList(ids []int32) []uint32 {
 	return out
 }
 
-// parentCopy judges a row's parent_lane_positions: eight bytes per distinct parent, each a valid
-// position. The audit does not read tx_inpoints, so it cannot check the count against the parents.
-func parentCopy(coinbase bool, b []byte) audit.Count {
+// parentCopy judges a row's parent_lane_positions by itself: eight bytes per entry, each a valid
+// position. It returns the entries; their count is checked against the parents afterwards.
+func parentCopy(coinbase bool, b []byte) (audit.Count, []uint64) {
 	switch {
 	case coinbase:
-		return audit.ParentsNotApplicable
+		return audit.ParentsNotApplicable, nil
 	case b == nil:
-		return audit.ParentsMissing
+		return audit.ParentsMissing, nil
 	case len(b) == 0 || len(b)%lane.PositionSize != 0:
-		return audit.ParentsMalformed
+		return audit.ParentsMalformed, nil
 	}
 
-	if _, _, err := lane.ReadPositions(b, len(b)/lane.PositionSize); err != nil {
-		return audit.ParentsMalformed
+	entries, _, err := lane.ReadPositions(b, len(b)/lane.PositionSize)
+	if err != nil {
+		return audit.ParentsMalformed, nil
 	}
 
-	return audit.ParentsPresent
+	return audit.ParentsPresent, entries
 }
+
+// countParents judges a parent copy whose entries are valid against the distinct parents the row's
+// tx_inpoints lists, and checks each entry of a sampled copy against its parent's own position.
+// A row the block path wrote has no tx_inpoints, so its parents cannot be counted.
+func countParents(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tally, samples *audit.Sampler, txid []byte, entries []uint64, inpoints []byte) (audit.Count, error) {
+	if inpoints == nil {
+		return audit.ParentsUncounted, nil
+	}
+
+	decoded, err := subtree.NewTxInpointsFromBytes(inpoints)
+	if err != nil {
+		return "", errors.NewStorageError("[utxoset] read the tx_inpoints of %x", txid, err)
+	}
+
+	parents := decoded.GetParentTxHashes()
+
+	result := audit.ParentCopy(len(entries), len(parents), true)
+	if result != audit.ParentsPresent || !samples.Take() {
+		return result, nil
+	}
+
+	sample, err := audit.JudgeParentSample(entries, func(i int) ([]uint64, error) {
+		var held []int64
+
+		txid := parents[i][:]
+		if err := pool.QueryRow(ctx, laneAuditOwnPositionsSQL, txid, LeafFor(txid), Pack(txid, 0), Pack(txid, ^uint32(0))).Scan(&held); err != nil {
+			return nil, errors.NewStorageError("[utxoset] read the position of parent %s", parents[i], err)
+		}
+
+		positions := make([]uint64, len(held))
+		for j, p := range held {
+			positions[j] = lane.FromSigned(p)
+		}
+
+		return positions, nil
+	})
+	if err != nil {
+		return "", err
+	}
+
+	tally.Inc(sample, 1)
+
+	return result, nil
+}
+
+// laneAuditOwnPositionsSQL lists the own positions a transaction's rows hold: its records, and one
+// coin it created, unspent or journalled, for a transaction whose records are gone. Each arm is a
+// key lookup: the records by txid, the coins by leaf and the range of their keys, as Delete finds them.
+const laneAuditOwnPositionsSQL = `SELECT array_agg(DISTINCT lane_position) FROM (
+    SELECT lane_position FROM tx_ident WHERE leaf = $2 AND txid = $1
+    UNION ALL
+    SELECT lane_position FROM tx_mined WHERE txid = $1
+    UNION ALL
+    SELECT lane_position FROM preserved_parent WHERE txid = $1
+    UNION ALL
+    (SELECT lane_position FROM utxo
+      WHERE leaf = $2 AND ukey >= $3 AND ukey <= $4 AND txid = $1 AND lane_position IS NOT NULL LIMIT 1)
+    UNION ALL
+    (SELECT lane_position FROM spend_journal
+      WHERE ukey >= $3 AND ukey <= $4 AND txid = $1 AND lane_position IS NOT NULL LIMIT 1)) held
+  WHERE lane_position IS NOT NULL`
 
 // auditCoinTable counts a coin table's rows with a valid position, without one, and with a value
 // that is not a valid position, and queues each valid one against the block it names. The stamp

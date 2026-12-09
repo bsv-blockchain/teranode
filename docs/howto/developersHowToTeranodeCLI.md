@@ -307,7 +307,7 @@ Count how far the UTXO store's records carry lane positions, and check that the 
 SETTINGS_CONTEXT=dev.[YOUR_CONTEXT] ./teranode-cli audit-lane-coverage [options]
 ```
 
-It reads an Aerospike or utxoset UTXO store and writes nothing to it. Stop teranode first: the command reads the best block before and after the scan and fails if it moved. The blockchain store opens with its normal startup, which on Postgres runs its create-if-missing schema steps; `--help` lists them. Counts marked FAULT mean a store or the rows are wrong, and the command exits 1 when it finds one. A run limited with `--partitions` or `--tables` counts only what it read, and the report prints its scope.
+It reads an Aerospike or utxoset UTXO store and writes none of its records. It counts each record's copy of its parents' positions against the distinct parents its inputs name, and checks the first `--parent-samples` copies entry by entry against the parents' own positions. On Aerospike it compares each page record's position with its master's, and reads an external transaction from the external store, which opens as the node opens it. Stop teranode first: the command reads the best block before and after the scan and fails if it moved. The blockchain store opens with its normal startup, which on Postgres runs its create-if-missing schema steps; `--help` lists them. Counts marked FAULT mean a store or the rows are wrong, and the command exits 1 when it finds one. A run limited with `--partitions` or `--tables` counts only what it read, and the report prints its scope.
 
 Options:
 
@@ -316,6 +316,7 @@ Options:
 - `--workers` - Aerospike: partitions scanned at once (default: 8)
 - `--tables` - utxoset: the tables to read (default: tx_mined, tx_ident, preserved_parent, utxo, spend_journal)
 - `--samples` - Findings to list by block and position (default: 20)
+- `--parent-samples` - Records whose parent copy is checked entry by entry, one read per parent (default: 1000)
 
 #### Free Spent Output
 

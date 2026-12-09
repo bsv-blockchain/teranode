@@ -76,7 +76,6 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
-	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/aerospike/pruner"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
@@ -414,15 +413,7 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 		log.Fatal("Failed to init placeholder key")
 	}
 
-	externalStoreURL, err := parseExternalStoreURL(aerospikeURL.Query().Get("externalStore"))
-	if err != nil {
-		return nil, err
-	}
-
-	// Create external store with DAH explicitly disabled
-	// External file lifecycle is managed by the Aerospike pruner service, not by DAH files
-	externalStore, err := blob.NewStore(logger, externalStoreURL, options.WithDisableDAH(true),
-		options.WithHTTPAuthToken(tSettings.BlobHTTPAuthToken))
+	externalStore, err := openExternalStore(logger, aerospikeURL, tSettings)
 	if err != nil {
 		return nil, err
 	}

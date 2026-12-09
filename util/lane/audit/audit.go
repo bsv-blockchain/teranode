@@ -11,6 +11,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 
 	"github.com/RoaringBitmap/roaring/v2"
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
@@ -36,8 +37,17 @@ const (
 const (
 	ParentsNotApplicable Count = "parent copy: none needed (coinbase)"
 	ParentsMissing       Count = "parent copy: missing"
-	ParentsMalformed     Count = "parent copy: unreadable or holds an invalid position (FAULT)"
-	ParentsPresent       Count = "parent copy: present"
+	ParentsMalformed     Count = "parent copy: unreadable, holds an invalid position, or holds more or fewer entries than the record has distinct parents (FAULT)"
+	ParentsPresent       Count = "parent copy: present, one entry per distinct parent"
+	ParentsUncounted     Count = "parent copy: present, but the store keeps no inputs to count its parents by (body not stored, inpoints not stored, or no stored transaction)"
+)
+
+// What a sampled parent copy holds against each parent's own position, read from the parent's
+// records. Only the first records with a counted copy are sampled.
+const (
+	ParentsSampleMatch     Count = "parent copy, sampled: every entry is its parent's own position"
+	ParentsSampleWrong     Count = "parent copy, sampled: an entry is not its parent's own position (FAULT)"
+	ParentsSampleUnchecked Count = "parent copy, sampled: a parent has no record left holding its position, so it is not checked"
 )
 
 // What the slot of a spent output holds: the spender's position.
@@ -53,7 +63,9 @@ const (
 
 // Aerospike page records and moves still owed.
 const (
-	PageWithOwn    Count = "page record: holds a position (not compared with its master's)"
+	PageWithOwn    Count = "page record: holds a position"
+	PageOwnWrong   Count = "page record: holds a position its master record does not hold (FAULT)"
+	PageNoMaster   Count = "page record: holds a position, but its master record is gone"
 	PageWithoutOwn Count = "page record: holds no position"
 	PageInvalidOwn Count = "page record: holds a value that is not a valid position (FAULT)"
 	OwedMoves      Count = "master record: slot moves still owed"
@@ -87,8 +99,8 @@ const (
 
 // faults are the counts that mean a store or the rows are wrong, not merely not yet filled.
 var faults = map[Count]bool{
-	OwnInvalid: true, OwnCoinbaseLaneWrong: true, OwnCoinbaseLaneNotCB: true, ParentsMalformed: true,
-	SlotInvalid: true, SlotUnreadable: true, PageInvalidOwn: true, CoverMissed: true, CoverBadRow: true, CoverCoinNotCB: true, CoverCoinCoinbaseWrong: true, BlocksBadRows: true, BlocksGapMined: true, CoinInvalid: true, JournalInvalid: true,
+	OwnInvalid: true, OwnCoinbaseLaneWrong: true, OwnCoinbaseLaneNotCB: true, ParentsMalformed: true, ParentsSampleWrong: true,
+	SlotInvalid: true, SlotUnreadable: true, PageInvalidOwn: true, PageOwnWrong: true, CoverMissed: true, CoverBadRow: true, CoverCoinNotCB: true, CoverCoinCoinbaseWrong: true, BlocksBadRows: true, BlocksGapMined: true, CoinInvalid: true, JournalInvalid: true,
 }
 
 // IsFault reports whether c counts something wrong rather than something not yet filled.
@@ -472,9 +484,10 @@ func (t *Tally) Report(w io.Writer, samples []Sample) error {
 
 var reportOrder = []Count{
 	OwnNone, OwnInvalid, OwnLane, OwnCoinbaseLane, OwnCoinbaseLaneWrong, OwnCoinbaseLaneNotCB, OwnCoinbaseElsewhere, OwnConversionLane,
-	ParentsNotApplicable, ParentsMissing, ParentsMalformed, ParentsPresent,
+	ParentsNotApplicable, ParentsMissing, ParentsMalformed, ParentsPresent, ParentsUncounted,
+	ParentsSampleMatch, ParentsSampleWrong, ParentsSampleUnchecked,
 	SlotPosition, SlotCheckpoint, SlotConversionMarker, SlotEmpty, SlotFrozen, SlotInvalid, SlotUnreadable,
-	PageWithOwn, PageWithoutOwn, PageInvalidOwn, OwedMoves, Unrecognised,
+	PageWithOwn, PageOwnWrong, PageNoMaster, PageWithoutOwn, PageInvalidOwn, OwedMoves, Unrecognised,
 	CoinWithPosition, CoinWithoutPosition, CoinInvalid, JournalWithPosition, JournalWithoutPosition, JournalInvalid,
 	CoverNoOwn, CoverUnmined, CoverOffMain, CoverBlockZero, CoverCoinbase, CoverBelowWalk, CoverQueued, CoverCoinSkipped, CoverCoinQueued, CoverCoinNotCB, CoverCoinCoinbaseWrong, CoverCovered, CoverNoRows, CoverMissed, CoverBadRow,
 	BlocksWithRows, BlocksBefore, BlocksBeforeWalk, BlocksGap, BlocksGapMined, BlocksBadRows,
@@ -490,3 +503,57 @@ const (
 	JournalWithoutPosition Count = "spend journal row: holds no position"
 	JournalInvalid         Count = "spend journal row: not a valid position (FAULT)"
 )
+
+// ParentCopy judges a parent copy that holds only valid positions against the record's distinct
+// parents. counted is false when the store keeps nothing to count them by.
+func ParentCopy(entries, parents int, counted bool) Count {
+	switch {
+	case !counted:
+		return ParentsUncounted
+	case entries != parents:
+		return ParentsMalformed
+	default:
+		return ParentsPresent
+	}
+}
+
+// Sampler hands out at most a fixed number of turns, to any number of goroutines.
+type Sampler struct {
+	left atomic.Int64
+}
+
+// NewSampler returns a Sampler with n turns; n of 0 or less gives none.
+func NewSampler(n int) *Sampler {
+	s := &Sampler{}
+	s.left.Store(int64(max(n, 0)))
+
+	return s
+}
+
+// Take reports whether the caller has a turn.
+func (s *Sampler) Take() bool {
+	return s != nil && s.left.Add(-1) >= 0
+}
+
+// JudgeParentSample checks each entry of a parent copy against the own positions that parent's
+// records hold. positions reads them for parent i, with none when the parent has no record left.
+// One entry that is not among its parent's positions makes the copy wrong.
+func JudgeParentSample(entries []uint64, positions func(i int) ([]uint64, error)) (Count, error) {
+	result := ParentsSampleMatch
+
+	for i, entry := range entries {
+		held, err := positions(i)
+		if err != nil {
+			return "", err
+		}
+
+		switch {
+		case len(held) == 0:
+			result = ParentsSampleUnchecked
+		case !slices.Contains(held, entry):
+			return ParentsSampleWrong, nil
+		}
+	}
+
+	return result, nil
+}

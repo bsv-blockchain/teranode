@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"testing"
 
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/stretchr/testify/require"
 )
@@ -190,4 +191,36 @@ func TestNewChainOrdersBlocksByHeight(t *testing.T) {
 
 	require.Equal(t, blocks, NewChain(reversed, 0).Blocks)
 	require.Equal(t, blocks[2], reversed[0], "the caller's slice is left as it was")
+}
+
+// A sampled copy is wrong on the first entry its parent does not hold, unchecked when a parent has
+// no position left, and a failed read stops the judgement. Only a sampler's turns are sampled.
+func TestJudgeParentSample(t *testing.T) {
+	held := map[int][]uint64{0: {lane.Pack(3, 5), lane.Pack(3, 6)}, 1: nil}
+	positions := func(i int) ([]uint64, error) { return held[i], nil }
+
+	for _, c := range []struct {
+		entries []uint64
+		want    Count
+	}{
+		{[]uint64{lane.Pack(3, 6)}, ParentsSampleMatch},
+		{[]uint64{lane.Pack(3, 6), lane.Pack(1, 1)}, ParentsSampleUnchecked},
+		{[]uint64{lane.Pack(3, 7), lane.Pack(1, 1)}, ParentsSampleWrong},
+	} {
+		got, err := JudgeParentSample(c.entries, positions)
+		require.NoError(t, err)
+		require.Equal(t, c.want, got, "%v", c.entries)
+	}
+
+	_, err := JudgeParentSample([]uint64{lane.Pack(3, 6)}, func(int) ([]uint64, error) { return nil, errors.NewStorageError("gone") })
+	require.ErrorContains(t, err, "gone")
+
+	require.Equal(t, ParentsUncounted, ParentCopy(1, 2, false))
+	require.Equal(t, ParentsMalformed, ParentCopy(1, 2, true))
+	require.Equal(t, ParentsPresent, ParentCopy(2, 2, true))
+
+	sampler := NewSampler(2)
+	require.Equal(t, []bool{true, true, false}, []bool{sampler.Take(), sampler.Take(), sampler.Take()})
+	require.False(t, NewSampler(-1).Take())
+	require.False(t, (*Sampler)(nil).Take())
 }
