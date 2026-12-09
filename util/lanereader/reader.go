@@ -1421,10 +1421,15 @@ func (r *Reader) newIndex() *lane.Index {
 	return lane.NewIndexWithOverflow(r.settleDepth, r.over)
 }
 
-// newOverflow is the Reader's overflow under budget: it reads spilled rows with readSpilled, and logs
-// and counts each row read back different from its entry (overflow_mismatched_rows_total).
+// newOverflow is the Reader's overflow under budget, reading spilled rows with readSpilled (watch).
 func (r *Reader) newOverflow(budget uint64, timeout time.Duration) *lane.Overflow {
-	over := lane.NewOverflow(budget, r.readSpilled, timeout)
+	return r.watch(lane.NewOverflow(budget, r.readSpilled, timeout))
+}
+
+// watch counts each request over's full queue drops (overflow_dropped_requests_total), and logs and
+// counts each row read back different from its entry (overflow_mismatched_rows_total).
+func (r *Reader) watch(over *lane.Overflow) *lane.Overflow {
+	over.OnDrop(prometheusLaneReaderOverflowDropped.Inc)
 	over.OnMismatch(func(err error) {
 		prometheusLaneReaderMismatches.Inc()
 		r.logger.Errorf("[lanereader] a spilled row read back different from its entry, so it cannot be judged: %v", err)

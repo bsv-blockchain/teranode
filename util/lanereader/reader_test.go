@@ -2506,8 +2506,16 @@ func TestReaderCountsNotReadyWhileItConnects(t *testing.T) {
 		Current().CompareHeight(ReaderValidator, chainhash.Hash{}, lane.Pack(2, 7), true, b1.height)
 	})
 
-	// Once the Reader's context ends, its overflow reads end too: a spilled row's read fails.
+	// Ending the Reader's context closes its overflow, which cancels the reads' context: this
+	// store's read honours it, so a spilled row's read fails.
 	cancel()
+
+	select {
+	case <-r.over.Done():
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "the overflow did not close when the Reader's context ended")
+	}
+
 	require.Equal(t, lane.ViaUnread, r.MainView().Lookup(lane.Pack(2, 9)).Via)
 	require.Eventually(t, func() bool { return r.over.Stats().Failures == 1 }, 5*time.Second, time.Millisecond)
 }
@@ -2585,6 +2593,8 @@ func TestUnreadRowCannotJudge(t *testing.T) {
 			r := p.build(300)
 			current.Store(r)
 
+			dropped := testutil.ToFloat64(prometheusLaneReaderOverflowDropped)
+
 			// 41 is above the row's first hole, 40, so the lookup needs the spilled hole data.
 			require.Equal(t, lane.Answer{Via: lane.ViaUnread}, r.MainView().Lookup(lane.Pack(9, 41)))
 
@@ -2635,13 +2645,13 @@ func TestUnreadRowCannotJudge(t *testing.T) {
 			// Block 250's read is still running, so the fork blocks past the queue's 64 were dropped.
 			first := p.over.Stats().Dropped
 			require.NotZero(t, first)
-			require.Equal(t, float64(first), testutil.ToFloat64(prometheusLaneReaderOverflowDropped), "read when scraped")
+			require.Equal(t, float64(first), testutil.ToFloat64(prometheusLaneReaderOverflowDropped)-dropped)
 
-			// Asking again drops the same blocks again.
+			// Asking again drops the same blocks again, and the counter counts each drop.
 			_, _, _, judged := r.Snapshot().OffMainTaker(lane.Pack(11, 62))
 			require.False(t, judged)
 			require.Greater(t, p.over.Stats().Dropped, first)
-			require.Equal(t, float64(p.over.Stats().Dropped), testutil.ToFloat64(prometheusLaneReaderOverflowDropped))
+			require.Equal(t, float64(p.over.Stats().Dropped), testutil.ToFloat64(prometheusLaneReaderOverflowDropped)-dropped)
 
 			time.AfterFunc(10*time.Millisecond, func() { close(release) })
 

@@ -74,6 +74,8 @@ type Overflow struct {
 	asks uint64
 	// mismatch, when set, is told of each row a read returned that does not match its entry.
 	mismatch func(error)
+	// drop, when set, is told of each request the full queue turns away, under mu.
+	drop func()
 
 	hits, loads, failures, skips, dropped atomic.Uint64
 	// questions numbers the index calls that may need spilled rows (question).
@@ -250,6 +252,10 @@ func (o *Overflow) request(key rowKey, r *indexRow, spilledOf func(blockID uint3
 	if len(o.queue) >= overflowQueueLen {
 		o.dropped.Add(1)
 
+		if o.drop != nil {
+			o.drop()
+		}
+
 		return
 	}
 
@@ -412,6 +418,17 @@ func (o *Overflow) OnMismatch(f func(error)) {
 	o.mismatch = f
 	o.mu.Unlock()
 }
+
+// OnDrop sets f to be told of each request the full queue turns away. f runs under the overflow's
+// mutex, so it must not call back into the overflow.
+func (o *Overflow) OnDrop(f func()) {
+	o.mu.Lock()
+	o.drop = f
+	o.mu.Unlock()
+}
+
+// Done is closed once Close has been called.
+func (o *Overflow) Done() <-chan struct{} { return o.ctx.Done() }
 
 // foldRows reads every row of block blockID for a fold, under the folds' own read permit, so a fold
 // never waits behind lookups' reads. It waits up to the overflow's timeout for the permit and as long

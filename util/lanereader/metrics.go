@@ -24,7 +24,7 @@ var (
 	prometheusLaneReaderOverflowReads      *prometheus.CounterVec
 	prometheusLaneReaderMismatches         prometheus.Counter
 	prometheusLaneReaderOverflowCacheBytes prometheus.GaugeFunc
-	prometheusLaneReaderOverflowDropped    prometheus.CounterFunc
+	prometheusLaneReaderOverflowDropped    prometheus.Counter
 	prometheusLaneReaderSpilledRows        prometheus.Gauge
 	prometheusLaneReaderHoleBytes          prometheus.Gauge
 
@@ -139,12 +139,12 @@ func initMetrics() {
 			Name:      "overflow_cache_bytes",
 			Help:      "Hole data of spilled rows the overflow's cache holds, a quarter of utxostore_laneReaderHoleBudget, and past that the rows the newest lookup needs",
 		}, func() float64 { return float64(overflowStats().CachedBytes) })
-		prometheusLaneReaderOverflowDropped = promauto.NewCounterFunc(prometheus.CounterOpts{
+		prometheusLaneReaderOverflowDropped = promauto.NewCounter(prometheus.CounterOpts{
 			Namespace: "teranode",
 			Subsystem: "lane_reader",
 			Name:      "overflow_dropped_requests_total",
 			Help:      "Reads of a spilled row's block a lookup asked for while 64 blocks already waited; the lookup answers not_loaded, and a later one asks again",
-		}, func() float64 { return float64(overflowStats().Dropped) })
+		})
 		prometheusLaneReaderSpilledRows = promauto.NewGauge(prometheus.GaugeOpts{
 			Namespace: "teranode",
 			Subsystem: "lane_reader",

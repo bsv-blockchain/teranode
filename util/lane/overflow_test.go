@@ -293,7 +293,11 @@ func TestOverflowLookupNeverWaits(t *testing.T) {
 	require.Less(t, time.Since(start), time.Second, "no lookup waited for the hanging read")
 	require.Eventually(t, func() bool { return reads.Load() == 1 }, 5*time.Second, time.Millisecond)
 
-	// Block 1's read hangs; the queue fills behind it, and past it a request is turned away.
+	// Block 1's read hangs; the queue fills behind it, and past it a request is turned away and told.
+	var told int
+
+	o.OnDrop(func() { told++ })
+
 	for id := uint32(2); id < 2+overflowQueueLen; id++ {
 		_, err := o.row(spilled(id, lane3), func(uint32) []*indexRow { return nil }, 0)
 		require.ErrorIs(t, err, errOverflowQueued)
@@ -302,6 +306,7 @@ func TestOverflowLookupNeverWaits(t *testing.T) {
 	_, err := o.row(spilled(1_000, lane3), func(uint32) []*indexRow { return nil }, 0)
 	require.ErrorIs(t, err, errOverflowQueued)
 	require.Equal(t, uint64(1), o.Stats().Dropped)
+	require.Equal(t, 1, told)
 
 	close(release)
 	waitIdle(t, o)
