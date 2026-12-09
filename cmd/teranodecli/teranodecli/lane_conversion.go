@@ -69,7 +69,7 @@ and before it records completion, and fails if it moved. It does not detect a pr
 records without storing a block.
 
 --dry-run runs the scan and the checks and prints the segment it would record, but fills nothing
-and writes no row, manifest or segment: the "fill:" lines count what a run would fill, and the
+and writes no lane map row, manifest or segment: the "fill:" lines count what a run would fill, and the
 audit counts each record as that run would leave it. When the newest segment is already complete at the best block it
 stops before the scan, as a run without it does.
 
@@ -77,7 +77,9 @@ Like audit-lane-coverage, it opens the blockchain store with its normal startup,
 to the blockchain database (its schema steps, the genesis block, background maintenance) even on a
 dry run or a run that finds a gap. On Aerospike it also opens the UTXO store with its normal
 startup, even on a dry run: that registers the Lua module, creates the indexes if they are
-missing, and writes and deletes one probe record.`
+missing, writes and deletes one probe record, and, on a namespace that has no layout marker yet,
+writes one that records utxostore_utxoBatchSize as this command is configured; a later open with
+another batch size is then refused.`
 
 type laneConversionFlags struct {
 	manifest *string
