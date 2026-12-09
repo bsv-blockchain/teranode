@@ -1019,13 +1019,41 @@ func requireResetRecoversEveryUnminedTx(t *testing.T, sc *reorgScenario) {
 func TestReorgScenario_FastPathFailureBeforeTheBuildEndsInAResetThatSweepsEffectiveD1(t *testing.T) {
 	first := fastPathFirstBeat(t, smallScenarioConfig())
 
+	// Strict lane input: an effective D1 record without a valid lane position fails the D1 insert on
+	// its own, with no cancel, and the reset still recovers every unmined tx.
+	strictLane := func(sc *reorgScenario) {
+		sc.stp.settings.UtxoStore.SetLaneConversionFinished(true)
+
+		positions := make(map[chainhash.Hash]uint64)
+		for _, h := range sc.rawD1() {
+			positions[h] = scenarioLanePosition(h)
+		}
+
+		positions[sc.rawD1()[0]] = 0
+		sc.stp.utxoStore = &lanePositionAnsweringStore{Store: sc.stp.utxoStore, positions: positions}
+	}
+
 	for _, c := range []struct {
-		name string
-		beat int
-	}{{"after the coinbase removal", first}, {"after the D1 insert", first + 1}} {
+		name    string
+		beat    int
+		lanes   bool
+		arm     func(sc *reorgScenario)
+		wantErr string
+	}{
+		{name: "after the coinbase removal", beat: first},
+		{name: "after the D1 insert", beat: first + 1},
+		{name: "strict lane input without a lane position", lanes: true, arm: strictLane, wantErr: "has no valid lane position"},
+	} {
 		t.Run(c.name, func(t *testing.T) {
-			sc := newReorgScenario(t, smallScenarioConfig())
+			cfg := smallScenarioConfig()
+			cfg.lanePositions = c.lanes
+
+			sc := newReorgScenario(t, cfg)
 			sc.stp.settings.BlockAssembly.ReorgFastPath = true
+
+			if c.arm != nil {
+				c.arm(sc)
+			}
 
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -1033,14 +1061,17 @@ func TestReorgScenario_FastPathFailureBeforeTheBuildEndsInAResetThatSweepsEffect
 			beats := 0
 
 			sc.stp.SetProgressHook(func() {
-				if beats++; beats == c.beat {
+				if beats++; c.beat != 0 && beats == c.beat {
 					cancel()
 				}
 			})
 
+			before := readFastPathCounts()
 			err := sc.stp.reorgBlocks(ctx, []*model.Block{sc.lost}, sc.forward)
 
 			require.Error(t, err)
+			require.ErrorContains(t, err, c.wantErr)
+			require.Empty(t, readFastPathCounts().declinedSince(before), "a failure of the fast path, not a decline")
 			require.NotEmpty(t, sc.stp.reorgPendingD1, "effective D1 is recorded for the reset")
 			require.Equal(t, sc.pendingOrder(), txHashes(assemblyNodes(sc.stp)), "the pending set is back in the subtrees")
 			require.Empty(t, sc.utxo.marked(true))
