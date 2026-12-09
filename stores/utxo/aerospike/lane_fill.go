@@ -210,6 +210,26 @@ func goneSinceScan(rec *aerospike.Record, aErr aerospike.Error) bool {
 	return (aErr != nil && aErr.Matches(types.KEY_NOT_FOUND_ERROR)) || (aErr == nil && rec == nil)
 }
 
+// fillBatchKeys is the most keys one batch of the fill sends. Aerospike refuses a batch over its
+// batch-max-requests, 5,000 keys by default, and one transaction can name more parents or owed moves.
+var fillBatchKeys = 1_000
+
+// batchInChunks sends records in batches of at most fillBatchKeys, each under ctx's deadline.
+func (f *laneFill) batchInChunks(ctx context.Context, records []aerospike.BatchRecordIfc) error {
+	for start := 0; start < len(records); start += fillBatchKeys {
+		policy, err := f.s.deadlineBatchPolicy(ctx)
+		if err != nil {
+			return err
+		}
+
+		if aErr := f.s.batchOperate(policy, records[start:min(start+fillBatchKeys, len(records))]); aErr != nil {
+			return aErr
+		}
+	}
+
+	return nil
+}
+
 // fillOnce plans and writes one record's changes. changed reports that the write found the record
 // changed since rec was read, so nothing was written to it.
 func (f *laneFill) fillOnce(ctx context.Context, rec *aerospike.Record) (aerospike.BinMap, map[LaneFillCount]int64, bool, error) {
@@ -472,13 +492,8 @@ func (f *laneFill) ownPositions(ctx context.Context, txids []chainhash.Hash) (ma
 		records[i] = aerospike.NewBatchRead(readPolicy, key, []string{fields.LanePosition.String()})
 	}
 
-	policy, err := f.s.deadlineBatchPolicy(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	if aErr := f.s.batchOperate(policy, records); aErr != nil {
-		return nil, errors.NewStorageError("[lane fill] reading %d records' lane positions", len(records), aErr)
+	if err := f.batchInChunks(ctx, records); err != nil {
+		return nil, errors.NewStorageError("[lane fill] reading %d records' lane positions", len(records), err)
 	}
 
 	positions := make(map[chainhash.Hash]uint64, len(distinct))
@@ -742,15 +757,8 @@ func (f *laneFill) planOwedMoves(ctx context.Context, key *aerospike.Key, txid c
 		settled   int
 	)
 
-	if len(records) > 0 {
-		policy, pErr := f.s.deadlineBatchPolicy(ctx)
-		if pErr != nil {
-			return pErr
-		}
-
-		if aErr := f.s.batchOperate(policy, records); aErr != nil {
-			return errors.NewStorageError("[lane fill] reading %d parents of owed slot moves", len(records), aErr)
-		}
+	if err = f.batchInChunks(ctx, records); err != nil {
+		return errors.NewStorageError("[lane fill] reading %d parents of owed slot moves", len(records), err)
 	}
 
 	for i, r := range records {
@@ -807,11 +815,15 @@ func (f *laneFill) planOwedMoves(ctx context.Context, key *aerospike.Key, txid c
 				landed[i] = true
 			}
 		} else {
-			var mErr error
+			for start := 0; start < len(moves); start += fillBatchKeys {
+				end := min(start+fillBatchKeys, len(moves))
 
-			landed, mErr = f.s.moveSlots(ctx, moves)
-			if mErr != nil {
-				return mErr
+				chunk, mErr := f.s.moveSlots(ctx, moves[start:end])
+				if mErr != nil {
+					return mErr
+				}
+
+				copy(landed[start:end], chunk)
 			}
 		}
 

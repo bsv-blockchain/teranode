@@ -438,6 +438,13 @@ func TestFillLaneCoverage(t *testing.T) {
 		})
 		require.ErrorContains(t, err, "deadline exceeded")
 
+		// Run again with the row write still stalled: the same failure, and still no slot.
+		_, err = store.FillLaneRecordForTest(ctx, rec, func(rowCtx context.Context) error {
+			<-rowCtx.Done()
+			return rowCtx.Err()
+		})
+		require.ErrorContains(t, err, "deadline exceeded")
+
 		_, filled := recordBin(t, client, store, parent, 0, fields.SpendingLanePositions)
 		require.False(t, filled, "no slot names a row that was not written")
 	})
@@ -511,6 +518,61 @@ func TestFillLaneCoverage(t *testing.T) {
 
 		_, err := store.FillLaneRecordForTest(ctx, rec, nil)
 		require.ErrorContains(t, err, "is gone since the scan read it")
+	})
+
+	t.Run("a transaction naming more keys than one batch takes is read and moved in chunks", func(t *testing.T) {
+		t.Cleanup(teranode_aerospike.SetMaxParentLanePositions(10))
+		t.Cleanup(teranode_aerospike.SetFillBatchKeys(2))
+
+		// A child of three positioned parents with no copy, and a spender owing three slot moves.
+		parents, owedParents := make([]*bt.Tx, 0, 3), make([]*bt.Tx, 0, 3)
+
+		for i := range uint32(3) {
+			p := laneParent(t, 20+i, 1)
+			create(p, utxo.WithLanePosition(lane.Pack(8, uint64(31+i))), stub)
+			parents = append(parents, p)
+
+			q := laneParent(t, 30+i, 1)
+			create(q, utxo.WithLanePosition(lane.Pack(9, uint64(61+i))), stub)
+			owedParents = append(owedParents, q)
+		}
+
+		child := spendingTx(t, parents...)
+		create(child, utxo.WithLanePosition(lane.Pack(8, 34)))
+
+		owing := spendingTx(t, owedParents...)
+		spend(owing, lane.Pack(9, 98))
+		create(owing, utxo.WithLanePosition(lane.Pack(9, 64)),
+			utxo.WithParentLanePositions([]uint64{lane.Pack(9, 61), lane.Pack(9, 62), lane.Pack(9, 63)}), utxo.WithSlotMovesOwed([]uint32{0, 1, 2}))
+
+		var widest atomic.Int64
+
+		t.Cleanup(store.WrapBatchOperateForTest(func(records []aerospike.BatchRecordIfc) {
+			if n := int64(len(records)); n > widest.Load() {
+				widest.Store(n)
+			}
+		}))
+
+		for _, tx := range []*bt.Tx{child, owing} {
+			rec, aErr := client.Get(nil, recordKey(t, store, tx, 0), teranode_aerospike.LaneAuditBins...)
+			require.NoError(t, aErr)
+
+			_, err := store.FillLaneRecordForTest(ctx, rec, nil)
+			require.NoError(t, err)
+		}
+
+		require.Equal(t, int64(2), widest.Load(), "no batch past the limit")
+
+		v, _ := recordBin(t, client, store, child, 0, fields.ParentLanePositions)
+		require.Equal(t, []interface{}{int(lane.ToSigned(lane.Pack(8, 31))), int(lane.ToSigned(lane.Pack(8, 32))), int(lane.ToSigned(lane.Pack(8, 33)))}, v)
+
+		for _, q := range owedParents {
+			slot, _ := recordBin(t, client, store, q, 0, fields.SpendingLanePositions)
+			require.Equal(t, []uint64{lane.Pack(9, 64)}, slotLanes(t, slot), "every owed move made")
+		}
+
+		_, owes := recordBin(t, client, store, owing, 0, fields.SlotMovesOwed)
+		require.False(t, owes, "and settled")
 	})
 }
 

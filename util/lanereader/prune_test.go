@@ -282,6 +282,18 @@ func TestPruneJudgeEachReason(t *testing.T) {
 			want:  PruneVerdict{PruneDelete, ReasonSettled},
 		},
 		{
+			name:  "a spender the conversion found no record for is settled, its genesis row unloaded",
+			chain: func(p *pruneIndex) *pruneIndex { return p.at(150, laneRows(t, 7, 500)) },
+			c:     candidate(parent, lane.Pack(lane.BackfillLane, lane.BackfillSlotSentinel)),
+			want:  PruneVerdict{PruneDelete, ReasonSettled},
+		},
+		{
+			name:  "the conversion's sentinel never stands for a parent",
+			chain: func(p *pruneIndex) *pruneIndex { return p.at(190, laneRows(t, 9, 40)) },
+			c:     candidate(lane.Pack(lane.BackfillLane, lane.BackfillSlotSentinel), spender),
+			want:  PruneVerdict{PruneCannotJudge, ReasonNotLoaded},
+		},
+		{
 			name:  "the checkpoint marker never stands for a parent",
 			chain: func(p *pruneIndex) *pruneIndex { return p.at(190, laneRows(t, 9, 40)) },
 			c:     candidate(lane.CheckpointSpender, spender),

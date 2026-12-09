@@ -236,9 +236,11 @@ type PruneJudge struct {
 	// checkpointSpenders counts spenders taken as settled by lane.CheckpointSpender, a lookup that
 	// needs no index.
 	checkpointSpenders uint64
-	reads              map[string]uint64
-	unjudged           map[string]uint64
-	slotChecks         map[string]uint64
+	// backfillSentinels counts spenders taken as settled by lane.BackfillSlotSentinel.
+	backfillSentinels uint64
+	reads             map[string]uint64
+	unjudged          map[string]uint64
+	slotChecks        map[string]uint64
 	// elapsed is the time the store reported in the lane rule (Time).
 	elapsed time.Duration
 	// gateKeys are the disagreement log's keys for this store, today-only then lanes-only.
@@ -380,6 +382,9 @@ func whoName(spender bool) string {
 	return "parent"
 }
 
+// backfillSentinel is the slot position the historical conversion gives a spender with no record.
+var backfillSentinel = lane.Pack(lane.BackfillLane, lane.BackfillSlotSentinel)
+
 // position judges one position: reasonNone when settled, else why it is not or cannot be judged.
 // coinbase is set for a coinbase parent: a valid position outside the coinbase lane that no row
 // or the floor takes, on or off the main chain, is answered reasonCoinbase rather than unmined.
@@ -388,6 +393,13 @@ func (j *PruneJudge) position(spender bool, pos uint64, coinbase bool) (pruneRea
 	// checkpoint, which cannot be reorged (lane.CheckpointSpender).
 	if spender && pos == lane.CheckpointSpender {
 		j.checkpointSpenders++
+		return reasonNone, lane.Answer{}
+	}
+
+	// A spender the historical conversion found no record for (lane.BackfillSlotSentinel). Its one
+	// row is at genesis, which the index never loads on a long chain, so it is settled here.
+	if spender && pos == backfillSentinel {
+		j.backfillSentinels++
 		return reasonNone, lane.Answer{}
 	}
 
@@ -542,6 +554,10 @@ func (j *PruneJudge) Done() {
 
 	if j.checkpointSpenders > 0 {
 		prometheusLanePrunerLookups.WithLabelValues(j.store, lanePrunerViaCheckpoint).Add(float64(j.checkpointSpenders))
+	}
+
+	if j.backfillSentinels > 0 {
+		prometheusLanePrunerLookups.WithLabelValues(j.store, lanePrunerViaBackfillSentinel).Add(float64(j.backfillSentinels))
 	}
 
 	for kind, n := range j.reads {

@@ -219,6 +219,14 @@ func SetSentinelRowTimeout(d time.Duration) (restore func()) {
 	return func() { sentinelRowTimeout = was }
 }
 
+// SetFillBatchKeys lowers the most keys one batch of the fill sends, and returns the restore.
+func SetFillBatchKeys(n int) (restore func()) {
+	old := fillBatchKeys
+	fillBatchKeys = n
+
+	return func() { fillBatchKeys = old }
+}
+
 // WrapBatchOperateForTest has every batch the store sends pass through wrap after the server
 // answered it, and returns the restore.
 func (s *Store) WrapBatchOperateForTest(wrap func(records []aerospike.BatchRecordIfc)) (restore func()) {

@@ -11,6 +11,10 @@ import (
 // lane.CheckpointSpender.
 const lanePrunerViaCheckpoint = "checkpoint"
 
+// lanePrunerViaBackfillSentinel is the lookups_total via of a spender taken as settled by
+// lane.BackfillSlotSentinel.
+const lanePrunerViaBackfillSentinel = "backfill_sentinel"
+
 var (
 	prometheusLanePrunerVerdicts *prometheus.CounterVec
 	prometheusLanePrunerLookups  *prometheus.CounterVec
