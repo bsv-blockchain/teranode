@@ -1,6 +1,7 @@
 package blockchain
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"net"
@@ -697,6 +698,9 @@ func requireLaneLeaseRoundTrip(t *testing.T, src lane.LeaseSource, store blockch
 type oldBuildAPI struct {
 	blockchain_api.BlockchainAPIClient
 	dropStop, dropClose bool
+	// cancelAfterOpen and cancel end the open's context once its reply is in.
+	cancelAfterOpen bool
+	cancel          context.CancelFunc
 }
 
 func (o *oldBuildAPI) OpenLaneLease(ctx context.Context, in *blockchain_api.OpenLaneLeaseRequest, opts ...grpc.CallOption) (*blockchain_api.LaneLeaseGrant, error) {
@@ -709,6 +713,10 @@ func (o *oldBuildAPI) OpenLaneLease(ctx context.Context, in *blockchain_api.Open
 		resp.CloseAfterNanos = 0
 	}
 
+	if o.cancel != nil {
+		o.cancel()
+	}
+
 	return resp, err
 }
 
@@ -718,21 +726,34 @@ func (o *oldBuildAPI) OpenLaneLease(ctx context.Context, in *blockchain_api.Open
 func TestLaneLeaseOpenChecksTheHolderStopAgainstTheServiceClose(t *testing.T) {
 	const (
 		rows   = settings.LaneMigrationRows
+		lanes  = settings.LaneMigrationLanes
 		shadow = settings.LaneMigrationShadow
 	)
 
 	type count struct{ side, reason string }
 
 	tests := []struct {
-		name                string
-		service, holder     settings.LaneMigration
-		stop                time.Duration
+		name            string
+		service, holder settings.LaneMigration
+		stop            time.Duration
+		// closeAfter is the service's close, 3m when zero.
+		closeAfter          time.Duration
 		dropStop, dropClose bool
+		// cancelAfterOpen cancels the open's context once the reply is in, before any release.
+		cancelAfterOpen bool
 		// refusedBy is the side that refuses the open, "" when it opens.
 		refusedBy string
 		counted   []count
 	}{
 		{name: "matching pods at rows", service: rows, holder: rows, stop: 2 * time.Minute},
+		{name: "a stop equal to the close at lanes", service: lanes, holder: lanes, stop: 3 * time.Minute,
+			refusedBy: "service", counted: []count{{"service", laneLeaseTimingStopNotBelow}}},
+		{name: "a stop below the close by less than the stores' millisecond", service: rows, holder: rows, stop: 3*time.Minute + 100*time.Microsecond,
+			closeAfter: 3*time.Minute + 500*time.Microsecond,
+			refusedBy:  "service", counted: []count{{"service", laneLeaseTimingStopNotBelow}}},
+		{name: "an older service at lanes, with the open's caller gone before the release", service: shadow, holder: lanes, stop: 2 * time.Minute,
+			dropClose: true, cancelAfterOpen: true,
+			refusedBy: "holder", counted: []count{{"holder", laneLeaseTimingMissing}}},
 		{name: "a stop equal to the close at rows", service: rows, holder: rows, stop: 3 * time.Minute,
 			refusedBy: "service", counted: []count{{"service", laneLeaseTimingStopNotBelow}}},
 		{name: "an older holder at rows", service: rows, holder: rows, stop: 2 * time.Minute, dropStop: true,
@@ -753,7 +774,7 @@ func TestLaneLeaseOpenChecksTheHolderStopAgainstTheServiceClose(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			server, s, _ := startTunedBlockchain(t, false, func(tuned *settings.Settings) {
 				tuned.BlockChain.LaneGrantMin = 100
-				tuned.BlockChain.LaneLeaseCloseAfter = 3 * time.Minute
+				tuned.BlockChain.LaneLeaseCloseAfter = cmp.Or(tt.closeAfter, 3*time.Minute)
 				tuned.UtxoStore.LaneMigration = tt.service
 			})
 
@@ -773,7 +794,7 @@ func TestLaneLeaseOpenChecksTheHolderStopAgainstTheServiceClose(t *testing.T) {
 			// reads the field the wrapper would replace.
 			dialled := client.(*Client)
 			c := &Client{
-				client:   &oldBuildAPI{BlockchainAPIClient: dialled.client, dropStop: tt.dropStop, dropClose: tt.dropClose},
+				client:   &oldBuildAPI{BlockchainAPIClient: dialled.client, dropStop: tt.dropStop, dropClose: tt.dropClose, cancelAfterOpen: tt.cancelAfterOpen},
 				logger:   dialled.logger,
 				settings: &holderSettings,
 			}
@@ -788,7 +809,14 @@ func TestLaneLeaseOpenChecksTheHolderStopAgainstTheServiceClose(t *testing.T) {
 				}
 			}
 
-			id, g, err := c.OpenLaneLease(ctx, "holder-timings")
+			openCtx, cancelOpen := context.WithCancel(ctx)
+			defer cancelOpen()
+
+			if tt.cancelAfterOpen {
+				c.client.(*oldBuildAPI).cancel = cancelOpen
+			}
+
+			id, g, err := c.OpenLaneLease(openCtx, "holder-timings")
 
 			var leases, cleans int
 

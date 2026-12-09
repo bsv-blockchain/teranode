@@ -493,10 +493,16 @@ func (c *Client) AssignBlockID(ctx context.Context, blockHash *chainhash.Hash) (
 	return resp.BlockId, nil
 }
 
+// laneRefusedReleaseTimeout bounds the release of a lease OpenLaneLease refused, as the allocator
+// bounds the release of a grant it refused.
+const laneRefusedReleaseTimeout = 5 * time.Second
+
 // OpenLaneLease asks the blockchain service for a lease on a free lane, with its first grant. It
 // sends this process's blockchain_laneLeaseStopAfter and checks it against the close time the
-// service sends back (checkLaneLeaseTimings). A lease it refuses is released at once, with nothing
-// taken and no handover, so the lane is free again without waiting for the close.
+// service sends back (checkLaneLeaseTimings). A lease it refuses is released, with nothing taken
+// and no handover, on a context of its own bounded by laneRefusedReleaseTimeout, so a caller that
+// gave up meanwhile does not cancel it. The release is best effort: if it fails, the lane stays held
+// until the service closes the lease as lapsed.
 func (c *Client) OpenLaneLease(ctx context.Context, holder string) (lane.LeaseID, lane.Grant, error) {
 	stop := c.settings.BlockChain.LaneLeaseStopAfter
 
@@ -513,7 +519,11 @@ func (c *Client) OpenLaneLease(ctx context.Context, holder string) (lane.LeaseID
 	initPrometheusMetrics()
 
 	if err = checkLaneLeaseTimings(c.logger, c.settings.UtxoStore.LaneMigration, "holder", holder, stop, time.Duration(resp.GetCloseAfterNanos())); err != nil {
-		if _, releaseErr := c.ReleaseLaneLease(ctx, lane.Release{Lease: id, Lane: l}); releaseErr != nil {
+		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), laneRefusedReleaseTimeout)
+		_, releaseErr := c.ReleaseLaneLease(releaseCtx, lane.Release{Lease: id, Lane: l})
+		cancel()
+
+		if releaseErr != nil {
 			c.logger.Warnf("[lane] could not release the lease on lane %d that %s refused: %v", l, holder, releaseErr)
 		}
 
