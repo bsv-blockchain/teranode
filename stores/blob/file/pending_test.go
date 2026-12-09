@@ -11,6 +11,7 @@ import (
 
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
+	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/stretchr/testify/require"
 )
@@ -72,6 +73,33 @@ func TestAPendingFileIsReadableUnderItsKeyOnceCommitted(t *testing.T) {
 
 	_, err = os.Stat(mustName(t, f, key) + checksumExtension)
 	require.NoError(t, err, "a checksum sidecar is published, as for a Set")
+}
+
+// A pending file takes the header of the format version it is given, and one its file type has no
+// such version for is refused before anything is written.
+func TestAPendingFileTakesItsFormatVersion(t *testing.T) {
+	ctx := context.Background()
+	f, dir := pendingStore(t)
+
+	p, err := f.NewPendingFile(ctx, fileformat.FileTypeTx, options.WithFormatVersion(fileformat.FormatVersion2))
+	require.NoError(t, err)
+
+	_, err = p.Write([]byte("body"))
+	require.NoError(t, err)
+
+	key := []byte("pending-2.0")
+	require.NoError(t, p.Commit(ctx, key))
+
+	name, err := f.constructFilename(key, fileformat.FileTypeTx, nil)
+	require.NoError(t, err)
+
+	raw, err := os.ReadFile(name)
+	require.NoError(t, err)
+	require.Equal(t, "T-2.0   body", string(raw))
+
+	_, err = f.NewPendingFile(ctx, fileformat.FileTypeTesting, options.WithFormatVersion(fileformat.FormatVersion2))
+	require.Error(t, err)
+	require.Empty(t, tempFilesIn(t, dir), "the refused file left nothing behind")
 }
 
 func mustName(t *testing.T, f *File, key []byte) string {
