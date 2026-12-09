@@ -30,6 +30,8 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 	mainTx, unminedTx, offTx, identTx, cbTx := mkTx(t, 2, 5_000), mkTx(t, 1, 6_000), mkTx(t, 3, 7_000), mkTx(t, 4, 8_000), mkTx(t, 5, 9_000)
 	strayCoinbase, preservedOnly := mkTx(t, 6, 9_500), mkTx(t, 7, 9_700)
 	stamped, stampedOff, spentStamped := mkTx(t, 8, 9_800), mkTx(t, 9, 9_900), mkTx(t, 1, 9_950)
+	stampedCoinbase, wrongCoinbase, notCoinbase := mkCoinbase(t, 12_000), mkCoinbase(t, 13_000), mkTx(t, 2, 9_990)
+	stampedCoinbase.AddOutput(&bt.Output{Satoshis: 1_000, LockingScript: stampedCoinbase.Outputs[0].LockingScript})
 
 	_, err := s.Create(ctx, mainTx, 100, utxo.WithLanePosition(lane.Pack(3, 5)),
 		utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 11, BlockHeight: 100, OnLongestChain: true}))
@@ -106,21 +108,30 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 		utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 11, BlockHeight: 100, OnLongestChain: true}))
 	require.NoError(t, err)
 
-	for _, tx := range []*bt.Tx{stamped, stampedOff, spentStamped} {
+	// Created through the store, so the coinbase flag on their coins is the create path's: a
+	// coinbase at block 11's position, one naming block 12 above its own, and a non-coinbase in
+	// lane 254.
+	for _, created := range []struct {
+		tx       *bt.Tx
+		position uint64
+	}{{stampedCoinbase, lane.CoinbasePosition(11)}, {wrongCoinbase, lane.CoinbasePosition(12)}, {notCoinbase, lane.CoinbasePosition(11)}} {
+		_, err = s.Create(ctx, created.tx, 100, utxo.WithLanePosition(created.position),
+			utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 11, BlockHeight: 100, OnLongestChain: true}))
+		require.NoError(t, err)
+	}
+
+	for _, tx := range []*bt.Tx{stamped, stampedOff, spentStamped, stampedCoinbase, wrongCoinbase, notCoinbase} {
 		for _, table := range []string{"tx_ident", "tx_mined"} {
 			_, err = s.pool.Exec(ctx, `DELETE FROM `+table+` WHERE txid = $1`, tx.TxIDChainHash()[:])
 			require.NoError(t, err)
 		}
 	}
 
-	// A coinbase coin mined in block 11 whose position names block 12, above its own: a fault.
-	_, err = s.pool.Exec(ctx, `UPDATE utxo SET flags = flags | $1, lane_position = $2, mined_height = 100, block_id = 11 WHERE txid = $3`,
-		FlagCoinbase, lane.ToSigned(lane.CoinbasePosition(12)), preservedOnly.TxIDChainHash()[:])
-	require.NoError(t, err)
-
-	// Spent: spentStamped's only output leaves its position on its journal row alone, and a
-	// journal row of the main record is made invalid. The spenders are unmined and hold no position.
+	// Spent: spentStamped's only output leaves its position on its journal row alone, the stamped
+	// coinbase's first output journals its flag, and a journal row of the main record is made
+	// invalid. The spenders are unmined and hold no position.
 	spendOneOutput(t, s, ctx, spentStamped, 0, 101)
+	spendOneOutput(t, s, ctx, stampedCoinbase, 0, uint32(101+s.settings.ChainCfgParams.CoinbaseMaturity))
 	spendOneOutput(t, s, ctx, mainTx, 0, 101)
 	_, err = s.pool.Exec(ctx, `UPDATE spend_journal SET lane_position = $1 WHERE txid = $2`, lane.ToSigned(lane.Pack(3, 0)), mainTx.TxIDChainHash()[:])
 	require.NoError(t, err)
@@ -151,27 +162,30 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 	require.Equal(t, LaneAuditTables, progressed)
 
 	require.Equal(t, map[audit.Count]int64{
-		audit.OwnLane:                4, // main, off-chain, and both rows of the mined-later record
-		audit.OwnCoinbaseLane:        6, // the duplicate coinbases: identity row, rows for blocks 11 and 12, preserved copies
-		audit.OwnCoinbaseLaneWrong:   1, // the unmined coinbase naming block 13
-		audit.OwnNone:                3, // the unmined record and the two spenders
-		audit.CoverQueued:            9, // main, every row of each mined-later record, and the duplicate coinbases' rows
-		audit.CoverOffMain:           1,
-		audit.CoverNoOwn:             4,
-		audit.ParentsPresent:         1,
-		audit.ParentsMalformed:       1,
-		audit.ParentsMissing:         5, // unmined, both rows of the mined-later record, and the two spenders
-		audit.ParentsNotApplicable:   7,
-		audit.CoinWithPosition:       int64(len(mainTx.Outputs) - 1 + len(identTx.Outputs) + len(cbTx.Outputs) + len(stamped.Outputs) + len(stampedOff.Outputs) + len(preservedOnly.Outputs)),
-		audit.CoinWithoutPosition:    int64(len(unminedTx.Outputs) + len(strayCoinbase.Outputs) + 2), // and the spenders'
-		audit.JournalWithPosition:    1,                                                              // spentStamped's only output
-		audit.JournalInvalid:         1,                                                              // the main record's spent output
-		audit.CoinInvalid:            int64(len(offTx.Outputs)),
-		audit.CoverCoinQueued:        int64(len(mainTx.Outputs) - 1 + len(cbTx.Outputs) + len(stamped.Outputs) + 1), // and spentStamped's journal row
-		audit.CoverCoinCoinbaseWrong: int64(len(preservedOnly.Outputs)),
+		audit.OwnLane:              4, // main, off-chain, and both rows of the mined-later record
+		audit.OwnCoinbaseLane:      6, // the duplicate coinbases: identity row, rows for blocks 11 and 12, preserved copies
+		audit.OwnCoinbaseLaneWrong: 1, // the unmined coinbase naming block 13
+		audit.OwnNone:              4, // the unmined record and the three spenders
+		audit.CoverQueued:          9, // main, every row of each mined-later record, and the duplicate coinbases' rows
+		audit.CoverOffMain:         1,
+		audit.CoverNoOwn:           5, // the unmined record, the stray coinbase and the three spenders
+		audit.ParentsPresent:       1,
+		audit.ParentsMalformed:     1,
+		audit.ParentsMissing:       6, // unmined, both rows of the mined-later record, and the three spenders
+		audit.ParentsNotApplicable: 7,
+		audit.CoinWithPosition: int64(len(mainTx.Outputs) - 1 + len(identTx.Outputs) + len(cbTx.Outputs) + len(stamped.Outputs) + len(stampedOff.Outputs) +
+			len(stampedCoinbase.Outputs) - 1 + len(wrongCoinbase.Outputs) + len(notCoinbase.Outputs)),
+		audit.CoinWithoutPosition: int64(len(unminedTx.Outputs) + len(strayCoinbase.Outputs) + len(preservedOnly.Outputs) + 3), // and the spenders'
+		audit.JournalWithPosition: 2,                                                                                           // spentStamped's and the stamped coinbase's
+		audit.JournalInvalid:      1,                                                                                           // the main record's spent output
+		audit.CoinInvalid:         int64(len(offTx.Outputs)),
+		// The journal rows of spentStamped and the stamped coinbase are queued too.
+		audit.CoverCoinQueued:        int64(len(mainTx.Outputs) - 1 + len(cbTx.Outputs) + len(stamped.Outputs) + 1 + len(stampedCoinbase.Outputs)),
+		audit.CoverCoinCoinbaseWrong: int64(len(wrongCoinbase.Outputs)),
+		audit.CoverCoinNotCB:         int64(len(notCoinbase.Outputs)),
 		audit.CoverCoinSkipped:       int64(len(identTx.Outputs) + len(stampedOff.Outputs)), // not stamped; off the main chain
 	}, tally.Counts)
-	require.Equal(t, map[string]int64{"utxoset tx_mined": 6, "utxoset tx_ident": 6, "utxoset preserved_parent": 2}, tally.Kinds)
+	require.Equal(t, map[string]int64{"utxoset tx_mined": 6, "utxoset tx_ident": 7, "utxoset preserved_parent": 2}, tally.Kinds)
 
 	// Block 11's rows list the main record, the mined-later record's tx_mined copy and the coinbase,
 	// but not the identity row's own position or the stamped transactions'.
@@ -181,7 +195,7 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 	require.Equal(t, int64(1), tally.Counts[audit.BlocksWithRows])
 	require.Equal(t, int64(3), tally.Counts[audit.CoverCovered], "the coinbase's two rows share one block and position")
 	require.Equal(t, int64(3), tally.Counts[audit.CoverMissed], "the identity row's own position, the stamped coins' and the journal row's are checked")
-	require.Equal(t, int64(6+len(offTx.Outputs)+len(preservedOnly.Outputs)), tally.Faults())
+	require.Equal(t, int64(6+len(offTx.Outputs)+len(wrongCoinbase.Outputs)+len(notCoinbase.Outputs)), tally.Faults())
 }
 
 func TestAuditLaneCoverageRefusesUtxoset(t *testing.T) {
