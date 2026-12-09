@@ -417,6 +417,21 @@ func TestPrepareForkBlock_DroppedWhenTheTipMoves(t *testing.T) {
 	require.Eventually(t, func() bool { return len(forkEntries(f.stp)) == 0 }, 10*time.Second, 5*time.Millisecond)
 	require.Equal(t, int32(2), f.gated.reads.Load()-reads, "only the bind read the subtrees, no set was built")
 
+	// the tip moves at the memory gate, the last step before the build: the built set is not kept
+	old := reorgMemoryStats
+	reorgMemoryStats = func() (uint64, int64) {
+		f.stp.currentBlockHeader.Store(f.block.Header)
+		return 0, 0
+	}
+
+	reads = f.gated.reads.Load()
+
+	f.stp.currentBlockHeader.Store(f.tip)
+	f.stp.PrepareBlock(f.block)
+	require.Eventually(t, func() bool { return len(forkEntries(f.stp)) == 0 }, 10*time.Second, 5*time.Millisecond)
+	reorgMemoryStats = old
+	require.Greater(t, f.gated.reads.Load()-reads, int32(2), "the set was built before it was let go")
+
 	f.stp.currentBlockHeader.Store(f.tip)
 	f.stp.PrepareBlock(f.block)
 	waitForkDone(t, f.stp, 1)
