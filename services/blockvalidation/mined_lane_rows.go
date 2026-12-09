@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"maps"
-	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
@@ -168,54 +167,63 @@ func (u *BlockValidation) rewriteSubtreeLaneBitmaps(ctx context.Context, block *
 		return nil, errors.NewProcessingError("[setTxMined][%s] encoding the lane bitmaps of subtree %d (%s)", block.Hash().String(), i, hash.String(), err)
 	}
 
+	// Written with no deletion height, for which the subtree store schedules nothing: a failed
+	// check, or a stop before it, leaves the file kept for good rather than due before its subtree
+	// file. A file that is there is read and not checked again.
+	if err = u.subtreeStore.Set(ctx, hash[:], fileformat.FileTypeSubtreeLaneBitmaps, data, bloboptions.WithAllowOverwrite(true)); err != nil {
+		return nil, errors.NewStorageError("[setTxMined][%s] storing the lane bitmaps of subtree %d (%s)", block.Hash().String(), i, hash.String(), err)
+	}
+
 	// From the higher of the block's height and the current one, and with the longer of the two
 	// retentions the subtree file's writers use: an older block's subtree file, validated during
 	// catch-up, is kept from the current height, and block assembly keeps its own for the global one.
 	dah := max(block.Height, u.utxoStore.GetBlockHeight()) + max(u.subtreeBlockHeightRetention, u.settings.GlobalBlockHeightRetention)
 
-	if err = u.subtreeStore.Set(ctx, hash[:], fileformat.FileTypeSubtreeLaneBitmaps, data,
-		bloboptions.WithAllowOverwrite(true), bloboptions.WithDeleteAt(dah)); err != nil {
-		return nil, errors.NewStorageError("[setTxMined][%s] storing the lane bitmaps of subtree %d (%s)", block.Hash().String(), i, hash.String(), err)
-	}
-
-	if err = u.keepLaneBitmapsWithTheirSubtree(ctx, hash); err != nil {
-		// A file that is there is read and not checked again, so a file whose check failed is
-		// deleted: the next attempt finds it absent, writes it again and checks again. The delete goes
-		// to the subtree blob store, not to the blockchain service the check may have failed on. The
-		// caller's context may have ended, so the delete has its own bound.
-		delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dropLaneBitmapsTimeout)
-		if delErr := u.subtreeStore.Del(delCtx, hash[:], fileformat.FileTypeSubtreeLaneBitmaps); delErr != nil {
-			u.logger.Errorf("[setTxMined][%s] deleting the lane bitmaps file of subtree %d (%s) after its check failed: %v", block.Hash().String(), i, hash.String(), delErr)
-		}
-
-		cancel()
-
+	if err = u.keepLaneBitmapsWithTheirSubtree(ctx, hash, dah); err != nil {
 		return nil, errors.NewStorageError("[setTxMined][%s] keeping the lane bitmaps of subtree %d (%s) as long as its subtree file", block.Hash().String(), i, hash.String(), err)
 	}
 
 	return lanes, nil
 }
 
-// dropLaneBitmapsTimeout bounds deleting a rewritten lane bitmaps file after its check failed.
-const dropLaneBitmapsTimeout = 10 * time.Second
+// keepLaneBitmapsWithTheirSubtree gives the subtree's lane bitmaps file, just written with no
+// deletion height, the life of its subtree file. It stays permanent when the validated subtree
+// file has no scheduled deletion, as after the block persister made it permanent, and is otherwise
+// lowered to dah. The persister makes the subtree file permanent before it promotes this file, so
+// the subtree file is checked again after the lowering, and a promotion that ran alongside is not
+// undone. On an error the file keeps what the last step that succeeded gave it.
+func (u *BlockValidation) keepLaneBitmapsWithTheirSubtree(ctx context.Context, hash *chainhash.Hash, dah uint32) error {
+	permanent, err := u.subtreeFilePermanent(ctx, hash)
+	if err != nil {
+		return err
+	}
 
-// keepLaneBitmapsWithTheirSubtree makes the subtree's lane bitmaps file, just written with a
-// deletion height, permanent when its validated subtree file exists with no scheduled deletion, as
-// after the block persister made it permanent. Otherwise a rewrite after the persister's promotion
-// would let the file expire while the subtree file stays, and a strict mined step run again on the
-// block would refuse it. The persister makes the subtree file permanent once it exists, and only
-// then promotes this file. Both checks run after the write, so a promotion running alongside is
-// never undone. Extending a deletion to height 0 moves nothing; it only says whether one is scheduled.
-func (u *BlockValidation) keepLaneBitmapsWithTheirSubtree(ctx context.Context, hash *chainhash.Hash) error {
+	if !permanent {
+		if err = u.subtreeStore.SetDAH(ctx, hash[:], fileformat.FileTypeSubtreeLaneBitmaps, dah); err != nil {
+			return err
+		}
+
+		if permanent, err = u.subtreeFilePermanent(ctx, hash); err != nil || !permanent {
+			return err
+		}
+	}
+
+	// Also cancels a deletion an earlier writer of this file scheduled.
+	return u.subtreeStore.SetDAH(ctx, hash[:], fileformat.FileTypeSubtreeLaneBitmaps, 0)
+}
+
+// subtreeFilePermanent reports whether the subtree's validated file exists with no scheduled
+// deletion. Extending a deletion to height 0 moves nothing; it only says whether one is scheduled.
+func (u *BlockValidation) subtreeFilePermanent(ctx context.Context, hash *chainhash.Hash) (bool, error) {
 	validated, err := u.subtreeStore.Exists(ctx, hash[:], fileformat.FileTypeSubtree)
 	if err != nil || !validated {
-		return err
+		return false, err
 	}
 
 	scheduled, err := u.blockchainClient.ExtendBlobDeletion(ctx, hash[:], string(fileformat.FileTypeSubtree), storetypes.SUBTREESTORE, 0)
-	if err != nil || scheduled {
-		return err
+	if err != nil {
+		return false, err
 	}
 
-	return u.subtreeStore.SetDAH(ctx, hash[:], fileformat.FileTypeSubtreeLaneBitmaps, 0)
+	return !scheduled, nil
 }
