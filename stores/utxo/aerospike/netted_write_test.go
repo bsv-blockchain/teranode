@@ -158,6 +158,15 @@ func (r *nettedRecorder) WriteClaims(ctx context.Context, parents []*bt.Tx, clai
 	return r.Store.WriteClaims(ctx, parents, claims, h, ignoreLocked)
 }
 
+// refusedByFinished is a spend of output 0 of parent refused because winner, a finished record,
+// spent it first.
+func refusedByFinished(parent, winner *bt.Tx) []*utxostore.Spend {
+	return []*utxostore.Spend{{
+		TxID: parent.TxIDChainHash(), Vout: 0, ConflictingTxID: winner.TxIDChainHash(),
+		Err: errors.NewUtxoSpentError(*parent.TxIDChainHash(), 0, chainhash.Hash{}, spend.NewSpendingData(winner.TxIDChainHash(), 0)),
+	}}
+}
+
 func (r *nettedRecorder) SpendInputs(ctx context.Context, tx *bt.Tx, h uint32, lanePos uint64, inputs []bool, flags utxostore.IgnoreFlags) ([]*utxostore.Spend, error) {
 	if r.enter(callSpend) {
 		return nil, errCrashed
@@ -170,7 +179,8 @@ func (r *nettedRecorder) SpendInputs(ctx context.Context, tx *bt.Tx, h uint32, l
 			return nil, r.failErr
 		}
 
-		// A refusal that holds for every writer: a utxo hash mismatch on each input it spends.
+		// A refusal that holds for every writer: each input it spends is spent by a transaction whose
+		// record is finished. The output's own transaction, a finished record, stands in for it.
 		all, err := utxostore.GetSpends(tx)
 		if err != nil {
 			return nil, err
@@ -180,7 +190,8 @@ func (r *nettedRecorder) SpendInputs(ctx context.Context, tx *bt.Tx, h uint32, l
 
 		for vin, sp := range all {
 			if inputs[vin] {
-				sp.Err = errors.NewUtxoHashMismatchError("injected refusal")
+				sp.ConflictingTxID = sp.TxID
+				sp.Err = errors.NewUtxoSpentError(*sp.TxID, sp.Vout, *sp.UTXOHash, spend.NewSpendingData(sp.TxID, 0))
 				refused = append(refused, sp)
 			}
 		}
@@ -735,7 +746,13 @@ func TestNettedListWrite(t *testing.T) {
 				spends, err := store.Spend(ctx, parent, height, utxostore.IgnoreFlags{IgnoreLocked: true})
 				require.Error(t, err)
 
-				outcome, err := utxostore.ResolveRefusedUnfinished(ctx, store, parent, spends)
+				// As the outpoint-only path leaves it: no previous scripts on its inputs.
+				bare := parent.Clone()
+				for _, in := range bare.Inputs {
+					in.PreviousTxScript = nil
+				}
+
+				outcome, err := utxostore.ResolveRefusedUnfinished(ctx, store, bare, spends)
 				require.NoError(t, err)
 				require.Equal(t, utxostore.RefusedUnfinishedUnwound, outcome)
 				require.False(t, readRaw(t, client, store, parent.TxIDChainHash()).Exists)
@@ -944,6 +961,40 @@ func TestNettedListWriteRaces(t *testing.T) {
 		require.Zero(t, readRaw(t, client, store, parent.TxIDChainHash()).SpentUtxos, "the output was claimed")
 	})
 
+	t.Run("a utxo hash mismatch leaves the records for a writer with the right previous outputs", func(t *testing.T) {
+		client, store := newNettedStore(t)
+		ctx := context.Background()
+
+		const height = 1696
+
+		w := deepWorkload(t, 0x54, 3, 1)
+		w.StoreRoots(t, store, height-1)
+		root, parent := w.Txs[0], w.Txs[1]
+
+		// This writer carries wrong satoshis for the parent's input, which the txid does not cover.
+		right := parent.Inputs[0].PreviousTxSatoshis
+		parent.Inputs[0].PreviousTxSatoshis++
+
+		rec := newNettedRecorder(store)
+		results, err := utxostore.DefaultSpendAndCreateMulti(ctx, rec, utxostore.UniformSpendAndCreateMultiWidths(8), w.Txs, height, utxostore.WithIgnoreLocked(true))
+		require.NoError(t, err)
+		require.NotEqual(t, utxostore.MultiTxCreated, results[1].Status)
+		require.Zero(t, rec.count(callUnwind), "a mismatch unwinds nothing")
+		require.True(t, readRaw(t, client, store, parent.TxIDChainHash()).Creating)
+		require.Zero(t, readRaw(t, client, store, root.TxIDChainHash()).SpentUtxos)
+
+		// A writer with the right ones finishes the same record.
+		parent.Inputs[0].PreviousTxSatoshis = right
+
+		_, _, err = store.SpendAndCreate(ctx, parent, height, utxostore.WithIgnoreLocked(true))
+		if err != nil {
+			require.ErrorIs(t, err, errors.ErrTxExists)
+		}
+
+		require.False(t, readRaw(t, client, store, parent.TxIDChainHash()).Creating)
+		requireSpender(t, store, root, 0, parent, 0)
+	})
+
 	t.Run("an unwind leaves a record a finished claimant or another kind of create holds", func(t *testing.T) {
 		client, store := newNettedStore(t)
 		ctx := context.Background()
@@ -994,7 +1045,7 @@ func TestNettedListWriteRaces(t *testing.T) {
 		require.Equal(t, int(utxostore.Status_OK), resp.Status)
 
 		// The validator's route leaves that create as it is, though it holds its input.
-		outcome, err := utxostore.ResolveRefusedUnfinished(ctx, store, other.Txs[1], []*utxostore.Spend{{TxID: other.Txs[0].TxIDChainHash(), Vout: 0, Err: errors.NewUtxoHashMismatchError("injected")}})
+		outcome, err := utxostore.ResolveRefusedUnfinished(ctx, store, other.Txs[1], refusedByFinished(other.Txs[0], other.Txs[0]))
 		require.NoError(t, err)
 		require.Equal(t, utxostore.RefusedUnfinishedLeft, outcome)
 		require.True(t, readRaw(t, client, store, other.Txs[1].TxIDChainHash()).Creating)
@@ -1029,7 +1080,7 @@ func TestNettedListWriteRaces(t *testing.T) {
 
 		// The validator's route finishes a record that holds every input, so its spends landed, read
 		// by outpoint alone as the outpoint-only path, with no previous scripts, leaves the inputs.
-		badSpends := []*utxostore.Spend{{TxID: first.TxIDChainHash(), Vout: 0, Err: errors.NewUtxoHashMismatchError("injected")}}
+		badSpends := refusedByFinished(first, chain.Txs[0])
 		bare := second.Clone()
 		for _, in := range bare.Inputs {
 			in.PreviousTxScript = nil
@@ -1042,7 +1093,7 @@ func TestNettedListWriteRaces(t *testing.T) {
 		require.False(t, readRaw(t, client, store, second.TxIDChainHash()).Creating)
 
 		// One that does not hold its input and backs a finished claimant is kept: neither unwound nor finished.
-		outcome, err = utxostore.ResolveRefusedUnfinished(ctx, store, first, []*utxostore.Spend{{TxID: chain.Txs[0].TxIDChainHash(), Vout: 0, Err: errors.NewUtxoHashMismatchError("injected")}})
+		outcome, err = utxostore.ResolveRefusedUnfinished(ctx, store, first, refusedByFinished(chain.Txs[0], chain.Txs[0]))
 		require.NoError(t, err)
 		require.Equal(t, utxostore.RefusedUnfinishedLeft, outcome)
 		require.True(t, readRaw(t, client, store, first.TxIDChainHash()).Creating)

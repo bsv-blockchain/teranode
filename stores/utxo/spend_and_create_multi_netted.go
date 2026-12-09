@@ -740,10 +740,12 @@ var prometheusNettedDoubleSpenderUnread = promauto.NewCounter(
 
 // refusedForGood reports whether an input's refusal holds for every writer from now on, and the
 // transaction does not hold that input: its output is spent by another transaction whose record is
-// finished, or its utxo hash does not match. A locked, creating, frozen or conflicting parent (a
-// reorg can clear the flag), a missing parent, a spender whose own validation may still roll back,
-// and an answer the store could not read can all clear. It returns the first
-// failed read of a double spender's record, with false unless another input settles it.
+// finished. A utxo hash mismatch does not count: the hash comes from the input's previous script and
+// satoshis, which the txid does not cover, so another writer of the same transaction can carry the
+// right ones. A locked, creating, frozen or conflicting parent (a reorg can clear the flag), a missing
+// parent, a spender whose own validation may still roll back, and an answer the store could not read
+// can all clear too. It returns the first failed read of a double spender's record, with false unless
+// another input settles it.
 func refusedForGood(ctx context.Context, w UnfinishedListWriter, spends []*Spend) (bool, error) {
 	var readErr error
 
@@ -752,10 +754,7 @@ func refusedForGood(ctx context.Context, w UnfinishedListWriter, spends []*Spend
 			continue
 		}
 
-		switch {
-		case errors.Is(sp.Err, errors.ErrUtxoHashMismatch):
-			return true, nil
-		case errors.Is(sp.Err, errors.ErrSpent) && sp.ConflictingTxID != nil:
+		if errors.Is(sp.Err, errors.ErrSpent) && sp.ConflictingTxID != nil {
 			finished, err := w.RecordFinished(ctx, *sp.ConflictingTxID)
 			if err != nil {
 				if readErr == nil {

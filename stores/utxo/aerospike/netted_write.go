@@ -491,6 +491,13 @@ func (s *Store) UnwindUnfinished(ctx context.Context, txs []*bt.Tx, txids []chai
 
 		g.Go(func() error {
 			spends, err := utxo.GetSpends(txs[k])
+			if err != nil && s.OutpointOnlySpendReady() {
+				// An input without its previous script (the outpoint-only path below the checkpoint) has
+				// no hash. A server proven to skip the hash check reverses it by outpoint, under the
+				// ownership check alone.
+				spends, err = utxo.GetSpendsOutpointOnly(txs[k])
+			}
+
 			if err != nil {
 				return err
 			}
