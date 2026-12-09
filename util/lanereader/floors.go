@@ -32,7 +32,9 @@ import (
 // at or below a stored floor's anchor, ending at or below that floor, would never be folded. The
 // store prevents it: a row insert for a block at least 100 deep deletes its lanes' floors anchored at
 // or above the block and bumps the late-rows count, which refuses floors computed before it
-// (stores/blockchain/sql markLateRows), whichever writer inserts the rows. The seeder writes rows for
+// (stores/blockchain/sql markLateRows), whichever writer inserts the rows. A lane the delete left
+// with no floor is computed from position 1 when the caller asks about lanes with no floor
+// (askUnfloored), as the pruner does after the count moves. The seeder writes rows for
 // blocks already marked mined, so it relies on its documented procedure of running with the node's
 // services stopped; beside a live pruner, a row it inserts at 99 deep can commit after a floor at
 // that block was stored.
@@ -123,7 +125,9 @@ func FloorAnchor(ctx context.Context, src FloorSource, tip chainhash.Hash, settl
 // block the walk reads, the lane's floor at the anchor, by lane. A lane's valid floor is its
 // newest stored floor whose anchor is an ancestor of anchor, below it; the walk goes down to the
 // oldest of them, so a lane whose floor stopped changing long ago makes the walk that long.
-func ComputeFloors(ctx context.Context, src FloorSource, anchor chainhash.Hash) ([]ComputedFloor, error) {
+// With askUnfloored it also asks, for each lane with neither, whether the lane has a row in a stored
+// block at or below the anchor, and computes such a lane from position 1 (chooseUnfloored).
+func ComputeFloors(ctx context.Context, src FloorSource, anchor chainhash.Hash, askUnfloored bool) ([]ComputedFloor, error) {
 	_, anchorMeta, err := src.GetBlockHeader(ctx, &anchor)
 	if err != nil {
 		return nil, errors.NewServiceError("reading floor anchor %s", anchor.String(), err)
@@ -137,7 +141,7 @@ func ComputeFloors(ctx context.Context, src FloorSource, anchor chainhash.Hash) 
 		return nil, errors.NewProcessingError("floor anchor %s is invalid", anchor.String())
 	}
 
-	c := &floorCalc{src: src, anchor: anchor, anchorHeight: anchorMeta.Height, from: anchor, next: int64(anchorMeta.Height), below: int64(anchorMeta.Height), prev: map[uint8]*lane.StoredFloor{}, builders: map[uint8]*lane.FloorBuilder{}, ancestor: map[uint32]bool{}, walked: map[uint32]uint32{}}
+	c := &floorCalc{src: src, askUnfloored: askUnfloored, anchor: anchor, anchorHeight: anchorMeta.Height, from: anchor, next: int64(anchorMeta.Height), below: int64(anchorMeta.Height), prev: map[uint8]*lane.StoredFloor{}, builders: map[uint8]*lane.FloorBuilder{}, ancestor: map[uint32]bool{}, walked: map[uint32]uint32{}}
 
 	if err = c.choosePrev(ctx); err != nil {
 		return nil, err
@@ -162,7 +166,9 @@ func ComputeFloors(ctx context.Context, src FloorSource, anchor chainhash.Hash) 
 }
 
 type floorCalc struct {
-	src          FloorSource
+	src FloorSource
+	// askUnfloored makes choosePrev ask about each lane with no valid floor (chooseUnfloored).
+	askUnfloored bool
 	anchor       chainhash.Hash
 	anchorHeight uint32
 	// prev is each lane's valid floor.
@@ -225,7 +231,7 @@ func (c *floorCalc) choosePrev(ctx context.Context) error {
 	// With no valid floor for any lane, or one gone, that lane's rows come from the whole chain.
 	c.toGenesis = len(c.prev) == 0 || gone
 
-	if c.toGenesis {
+	if c.toGenesis || !c.askUnfloored {
 		return nil
 	}
 

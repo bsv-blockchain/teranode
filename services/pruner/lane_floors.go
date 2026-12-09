@@ -36,10 +36,11 @@ import (
 //
 // The writer reads the late-rows count before it computes and passes it with the floors. A row
 // insert at least 100 blocks deep bumps the count and deletes the floors above its block, and the
-// store refuses floors computed before that bump. The next cycle computes again.
+// store refuses floors computed before that bump. The next cycle computes again, and because the
+// count moved it asks about every lane with no floor, so a lane the delete left with none is rebuilt.
 //
 // No run holds back the pruning phases, however long its walk: a first run walks to genesis, and so
-// does every run while a lane with rows has no stored floor. A failed run is logged and counted, and
+// does a run that finds a lane with rows and no stored floor, until that lane is stored. A failed run is logged and counted, and
 // the next signal tries again. Every call the run makes to the blockchain service, the floor insert's
 // wait for the store's floor lock among them, gets at most laneFloorCallTimeout, so a stalled service
 // or a stuck lock holder holds up only the floor worker, and only for that long. A lane whose floor
@@ -110,6 +111,8 @@ func (s *Server) writeLaneFloors(ctx context.Context, sig pruneSignal) {
 
 	counts, anchor, err := s.computeAndInsertLaneFloors(ctx, boundedFloorClient{s.blockchainClient}, sig, anchorHeight)
 	if err != nil {
+		s.laneFloorsAsked = false
+
 		if ctx.Err() != nil {
 			return
 		}
@@ -154,7 +157,12 @@ func (s *Server) computeAndInsertLaneFloors(ctx context.Context, client boundedF
 		return nil, chainhash.Hash{}, errors.NewProcessingError("block %s at height %d has no ancestor at height %d", sig.blockHash.String(), sig.blockHeight, anchorHeight)
 	}
 
-	floors, err := lanereader.ComputeFloors(ctx, client, anchor)
+	// A late insert deletes its lanes' floors and moves the count. So the run asks about lanes with no
+	// floor when the count moved, on the worker's first run, and after a run that failed or refused a
+	// lane. A lane whose only rows are on forks waits for its first main-chain row.
+	ask := !s.laneFloorsAsked || lateRows != s.laneFloorsAskedAt
+
+	floors, err := lanereader.ComputeFloors(ctx, client, anchor, ask)
 	if err != nil {
 		return nil, anchor, err
 	}
@@ -183,6 +191,8 @@ func (s *Server) computeAndInsertLaneFloors(ctx context.Context, client boundedF
 			return nil, anchor, errors.NewServiceError("storing %d lane floors at anchor %s", len(store), anchor.String(), err)
 		}
 	}
+
+	s.laneFloorsAsked, s.laneFloorsAskedAt = counts[laneFloorRefused] == 0, lateRows
 
 	return counts, anchor, nil
 }

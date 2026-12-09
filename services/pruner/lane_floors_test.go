@@ -149,6 +149,7 @@ func (c *floorChain) anchors(t *testing.T) []uint32 {
 type floorClient struct {
 	blockchain.ClientI
 	runs     atomic.Int32
+	probes   atomic.Int32
 	lateRows func(ctx context.Context) (uint64, error)
 	insert   func(ctx context.Context, anchor *chainhash.Hash, lateRows uint64, floors []lane.Floor) error
 }
@@ -161,6 +162,12 @@ func (f *floorClient) LaneLateRows(ctx context.Context) (uint64, error) {
 	}
 
 	return f.ClientI.LaneLateRows(ctx)
+}
+
+func (f *floorClient) LaneHasRowsAtOrBelow(ctx context.Context, laneNum uint8, maxHeight uint32) (bool, error) {
+	f.probes.Add(1)
+
+	return f.ClientI.LaneHasRowsAtOrBelow(ctx, laneNum, maxHeight)
 }
 
 func (f *floorClient) InsertLaneFloors(ctx context.Context, anchor *chainhash.Hash, lateRows uint64, floors []lane.Floor) error {
@@ -182,6 +189,111 @@ func newFloorServer(client blockchain.ClientI, migration settings.LaneMigration)
 		laneFloorNotify:  make(chan pruneSignal, 1),
 		settings:         &settings.Settings{UtxoStore: settings.UtxoStoreSettings{LaneMigration: migration}},
 	}
+}
+
+// laneFloorAt reports whether lane has a stored floor anchored at the main-chain block at height.
+func (c *floorChain) laneFloorAt(t *testing.T, laneNum uint8, height uint32) bool {
+	t.Helper()
+
+	_, meta, err := c.store.GetBlockHeader(context.Background(), &c.blocks[height])
+	require.NoError(t, err)
+
+	f, err := c.store.LaneFloor(context.Background(), laneNum, meta.ID)
+	require.NoError(t, err)
+
+	return f != nil
+}
+
+// A run asks about lanes with no floor on the worker's first run and after a late insert, and so
+// rebuilds lane 9 when it has rows and no floor; in steady state it asks nothing.
+func TestLaneFloorWriterAsksAboutFloorlessLanesOnlyWhenOneMayExist(t *testing.T) {
+	ctx := t.Context()
+	c := newFloorChain(t, 300)
+	client := &floorClient{ClientI: c.client}
+
+	newFloorServer(client, settings.LaneMigrationShadow).writeLaneFloors(ctx, c.sig(250))
+	require.True(t, c.laneFloorAt(t, 9, 150))
+
+	// A restart finds lane 9, which has rows, with no floor.
+	_, err := c.store.(*blockchainsql.SQL).GetDB().ExecContext(ctx, "DELETE FROM lane_floor WHERE lane = 9")
+	require.NoError(t, err)
+
+	s := newFloorServer(client, settings.LaneMigrationShadow)
+
+	run := func(height uint32) int32 {
+		client.probes.Store(0)
+		s.writeLaneFloors(ctx, c.sig(height))
+		require.True(t, c.laneFloorAt(t, 9, height-lane.DefaultSettleDepth), "lane 9 stored at height %d", height)
+
+		return client.probes.Load()
+	}
+
+	require.Positive(t, run(251), "the first run asks")
+	require.Zero(t, run(252), "steady state asks nothing")
+
+	// A late insert for a fork block 100 below the top deletes every floor of lane 9 and moves the count.
+	fork := c.forkBlock(t, 100)
+	require.NoError(t, c.store.InsertLaneMapRows(ctx, fork, takesLane(t, 9, 4)))
+
+	floors, err := c.store.NewestLaneFloors(ctx, 300)
+	require.NoError(t, err)
+
+	for _, f := range floors {
+		require.NotEqual(t, uint8(9), f.Lane)
+	}
+
+	require.Positive(t, run(253), "a moved count asks")
+	require.Zero(t, run(254))
+
+	// A run that fails makes the next one ask.
+	client.insert = func(context.Context, *chainhash.Hash, uint64, []lane.Floor) error {
+		return errors.NewServiceError("insert refused")
+	}
+
+	s.writeLaneFloors(ctx, c.sig(255))
+
+	client.insert = nil
+
+	require.Positive(t, run(256), "a failed run asks next time")
+}
+
+// forkBlock stores a block without rows on the main-chain block below height and returns its ID.
+func (c *floorChain) forkBlock(t *testing.T, height uint32) uint32 {
+	t.Helper()
+
+	coinbase, err := bt.NewTxFromString(model.CoinbaseHex)
+	require.NoError(t, err)
+
+	bits, err := model.NewNBitFromString("207fffff")
+	require.NoError(t, err)
+
+	blk := &model.Block{
+		Header: &model.BlockHeader{
+			Version:        1,
+			Timestamp:      1_729_259_727 + height,
+			Nonce:          1_000_000 + height,
+			HashPrevBlock:  &c.blocks[height-1],
+			HashMerkleRoot: &chainhash.Hash{},
+			Bits:           *bits,
+		},
+		Height:           height,
+		CoinbaseTx:       coinbase,
+		TransactionCount: 2,
+	}
+
+	id, _, err := c.store.StoreBlock(context.Background(), blk, "")
+	require.NoError(t, err)
+
+	return uint32(id) //nolint:gosec // test block IDs are small
+}
+
+func takesLane(t *testing.T, laneNum uint8, positions ...uint64) []lane.MapRow {
+	t.Helper()
+
+	rows, err := lane.BuildMapRows(laneNum, roaring64.BitmapOf(positions...))
+	require.NoError(t, err)
+
+	return rows
 }
 
 // A floor is computed on every block, 100 below the tip, for every lane, moved or not; a cycle

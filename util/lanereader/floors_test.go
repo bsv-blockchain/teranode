@@ -26,7 +26,7 @@ var (
 func computeFloors(t *testing.T, src FloorSource, anchor *stored) map[uint8]ComputedFloor {
 	t.Helper()
 
-	got, err := ComputeFloors(context.Background(), src, anchor.hash)
+	got, err := ComputeFloors(context.Background(), src, anchor.hash, true)
 	require.NoError(t, err)
 
 	out := map[uint8]ComputedFloor{}
@@ -179,7 +179,7 @@ func TestComputeFloorsListsWhatNoSettledRowTook(t *testing.T) {
 		require.Equal(t, a1.id, second[7].Prev.AnchorBlockID)
 		require.True(t, second[7].Changed)
 
-		fromNothing, err := ComputeFloors(context.Background(), noFloors{c.store}, a2.hash)
+		fromNothing, err := ComputeFloors(context.Background(), noFloors{c.store}, a2.hash, true)
 		require.NoError(t, err)
 		require.Len(t, fromNothing, 1)
 
@@ -196,7 +196,7 @@ func TestComputeFloorsListsWhatNoSettledRowTook(t *testing.T) {
 		require.Equal(t, second[7].Floor, passed[7].Floor)
 		require.Equal(t, a1.id, passed[7].Prev.AnchorBlockID)
 
-		gone, err := ComputeFloors(context.Background(), goneFloors{c.store}, a2.hash)
+		gone, err := ComputeFloors(context.Background(), goneFloors{c.store}, a2.hash, true)
 		require.NoError(t, err)
 		require.Len(t, gone, 1)
 		require.Nil(t, gone[0].Prev)
@@ -227,7 +227,7 @@ func TestComputeFloorsRefusesOneLaneAlone(t *testing.T) {
 		far := uint64(lane.MaxFloorListedBytes/8)<<16 + 1
 		a := c.minedLine(c.mined(nil, takes(t, 7, span(1, 10)...), takes(t, 9, far)), 2)
 
-		got, err := ComputeFloors(context.Background(), store, a.hash)
+		got, err := ComputeFloors(context.Background(), store, a.hash, true)
 		require.NoError(t, err)
 		require.Len(t, got, 2)
 		require.NoError(t, got[0].Err)
@@ -299,7 +299,7 @@ func TestComputeFloorsUsesOnlyTheAnchorsChain(t *testing.T) {
 		_, err := store.InvalidateBlock(ctx, &a.hash)
 		require.NoError(t, err)
 
-		_, err = ComputeFloors(ctx, c.store, a.hash)
+		_, err = ComputeFloors(ctx, c.store, a.hash, true)
 		require.ErrorContains(t, err, "is invalid")
 	})
 }
@@ -323,7 +323,7 @@ func TestComputeFloorsFailsOnAForkFloorTheStoreCallsAnAncestor(t *testing.T) {
 
 	a := c.minedLine(b1, 2)
 
-	_, err := ComputeFloors(ctx, alwaysAncestor{c.store}, a.hash)
+	_, err := ComputeFloors(ctx, alwaysAncestor{c.store}, a.hash, true)
 	require.ErrorContains(t, err, "is not on floor anchor")
 }
 
@@ -405,7 +405,7 @@ func TestComputeFloorsRefusesABlockWithItsMinedStepUnfinished(t *testing.T) {
 		b1 := c.mined(unfinishedBelow, takes(t, 7, span(1, 100)...))
 		a1 := c.minedLine(b1, 2)
 
-		_, err := ComputeFloors(context.Background(), c.store, a1.hash)
+		_, err := ComputeFloors(context.Background(), c.store, a1.hash, true)
 		require.ErrorContains(t, err, "has not finished its mined step")
 
 		require.NoError(t, store.SetBlockMinedSet(context.Background(), &unfinishedBelow.hash, nil))
@@ -414,7 +414,7 @@ func TestComputeFloorsRefusesABlockWithItsMinedStepUnfinished(t *testing.T) {
 		unfinished := c.add(a1, takes(t, 7, span(101, 200)...))
 		a2 := c.minedLine(unfinished, 2)
 
-		_, err = ComputeFloors(context.Background(), c.store, a2.hash)
+		_, err = ComputeFloors(context.Background(), c.store, a2.hash, true)
 		require.ErrorContains(t, err, "has not finished its mined step")
 
 		require.NoError(t, store.SetBlockMinedSet(context.Background(), &unfinished.hash, nil))
@@ -437,7 +437,7 @@ func TestComputeFloorsRefusesABlockWithItsMinedStepUnfinished(t *testing.T) {
 					source.mine = row
 				}
 
-				got, err := ComputeFloors(ctx, source, anchor.hash)
+				got, err := ComputeFloors(ctx, source, anchor.hash, true)
 				require.ErrorContains(t, err, "mined step")
 				require.Nil(t, got, "a stale row read must not produce a floor to store")
 
@@ -671,7 +671,7 @@ func TestComputeFloorsRefusesHeadersOfAnotherChain(t *testing.T) {
 	tip := c.mined(c.mined(c.mined(nil, takes(t, 7, span(1, 100)...))))
 	other := c.mined(c.mined(c.mined(nil, takes(t, 7, span(1, 200)...))))
 
-	_, err := ComputeFloors(ctx, otherChainHeaders{c.store, tip.hash, other.hash}, tip.hash)
+	_, err := ComputeFloors(ctx, otherChainHeaders{c.store, tip.hash, other.hash}, tip.hash, true)
 	require.ErrorContains(t, err, "breaks the walk")
 
 	_, _, err = FloorAnchor(ctx, otherChainHeaders{c.store, tip.hash, other.hash}, tip.hash, 2)
@@ -785,7 +785,7 @@ func TestComputeFloorsKeepsRowReadsWithinTheBudget(t *testing.T) {
 	}
 
 	src := &inFlightRows{FloorSource: c.store, weights: weights}
-	_, err := ComputeFloors(ctx, src, parent.hash)
+	_, err := ComputeFloors(ctx, src, parent.hash, true)
 	require.NoError(t, err)
 	require.Greater(t, src.max, 1)
 	require.LessOrEqual(t, src.max, floorReadConcurrency)
@@ -812,7 +812,7 @@ func TestComputeFloorsKeepsRowReadsWithinTheBudget(t *testing.T) {
 		}
 
 		src = &inFlightRows{FloorSource: c.store, weights: weights}
-		_, err = ComputeFloors(ctx, src, parent.hash)
+		_, err = ComputeFloors(ctx, src, parent.hash, true)
 		require.NoError(t, err)
 		require.LessOrEqual(t, src.maxSeen, int64(floorReadBudget), "blocks of %d transactions", txCount)
 		require.Equal(t, tc.overlap, src.max > 1, "blocks of %d transactions", txCount)
