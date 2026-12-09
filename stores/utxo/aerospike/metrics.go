@@ -425,7 +425,7 @@ func _initPrometheusMetrics() {
 			Namespace: "teranode",
 			Subsystem: "aerospike",
 			Name:      "external_output_reads",
-			Help:      "External parents the outpoint lookup read from the blob store, by path: whole, indexed, or indexed_reread_whole.",
+			Help:      "External parents the outpoint lookup read from the blob store, by path: whole (every whole read, the fallbacks below included), indexed (read by position), indexed_reread_whole (read whole after the record could not confirm the outputs read by position) and indexed_fault_whole (read whole after the 2.0 file could not be read by position).",
 		},
 		[]string{"path"},
 	)

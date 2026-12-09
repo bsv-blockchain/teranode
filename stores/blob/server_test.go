@@ -127,6 +127,12 @@ func TestServerOperations(t *testing.T) {
 
 		require.Equal(t, "T-2.0   ", string(magic))
 		require.NoError(t, client.Del(context.Background(), key, fileformat.FileTypeTx))
+
+		// A file type with no 2.0 header is refused as a bad request, and the reply names no server path.
+		err := client.SetFromReader(context.Background(), key, fileformat.FileTypeBlock, io.NopCloser(strings.NewReader("body")),
+			options.WithFormatVersion(fileformat.FormatVersion2))
+		require.ErrorContains(t, err, "400")
+		require.NotContains(t, err.Error(), tempDir)
 	})
 
 	t.Run("SetFromReader", func(t *testing.T) {

@@ -303,8 +303,10 @@ func (ix *outputIndex) span(vout uint32) (start, end uint32, ok bool) {
 }
 
 // parseOutputIndex parses the trailer of a payload of payloadSize bytes, then the footer it
-// points at, read through readAt. Any inconsistency is a storage error: the file is corrupt.
-func parseOutputIndex(readAt func(pos int64, n int) ([]byte, error), payloadSize int64) (*outputIndex, error) {
+// points at, read through readAt. Any inconsistency is a storage error: the file is corrupt. An
+// index of more than maxCount outputs (maxExternalOutputCount, which the whole read applies too), or
+// of a stride other than outputIndexStride, is refused before its footer is read.
+func parseOutputIndex(readAt func(pos int64, n int) ([]byte, error), payloadSize int64, maxCount uint64) (*outputIndex, error) {
 	if payloadSize < outputIndexFixedBytes+outputIndexTrailerBytes {
 		return nil, errors.NewStorageError("output index: payload of %d bytes is too short for an index", payloadSize)
 	}
@@ -319,6 +321,10 @@ func parseOutputIndex(readAt func(pos int64, n int) ([]byte, error), payloadSize
 
 	if footerLen < outputIndexFixedBytes || footerLen%4 != 0 || footerPos+footerLen+outputIndexTrailerBytes != payloadSize {
 		return nil, errors.NewStorageError("output index: trailer gives a footer of %d bytes at %d in a payload of %d bytes", footerLen, footerPos, payloadSize)
+	}
+
+	if maxFooterLen := outputIndexFixedBytes + 4*((maxCount+outputIndexStride-1)/outputIndexStride); uint64(footerLen) > maxFooterLen {
+		return nil, errors.NewStorageError("output index: footer of %d bytes is longer than an index of %d outputs", footerLen, maxCount)
 	}
 
 	footer, err := readAt(footerPos, int(footerLen))
@@ -338,8 +344,12 @@ func parseOutputIndex(readAt func(pos int64, n int) ([]byte, error), payloadSize
 		payloadSize: payloadSize,
 	}
 
-	if ix.stride == 0 {
-		return nil, errors.NewStorageError("output index: stride is zero")
+	if ix.stride != outputIndexStride {
+		return nil, errors.NewStorageError("output index: stride is %d, not %d", ix.stride, outputIndexStride)
+	}
+
+	if uint64(ix.count) > maxCount {
+		return nil, errors.NewStorageError("output index: %d outputs, more than the %d this node reads", ix.count, maxCount)
 	}
 
 	if int64(ix.outputsEnd) > footerPos {
@@ -617,7 +627,9 @@ func (s *Store) readIndexedOutputs(ctx context.Context, previousTxHash chainhash
 // externalOutputIndex returns the index of the open 2.0 file, from externalIndexCache when it
 // holds one for a file of the same size.
 func (s *Store) externalOutputIndex(txid chainhash.Hash, fileType fileformat.FileType, payload *payloadReader) (*outputIndex, error) {
-	parse := func() (*outputIndex, error) { return parseOutputIndex(payload.readAt, payload.size) }
+	parse := func() (*outputIndex, error) {
+		return parseOutputIndex(payload.readAt, payload.size, maxExternalOutputCount(s.settings))
+	}
 
 	if s.externalIndexCache == nil {
 		return parse()
@@ -801,7 +813,8 @@ type utxoPage struct {
 }
 
 // utxoPageRead is what one page record gave: the utxo slots from offset first, or missing when
-// the record or its utxos bin is absent, or err.
+// the record or its utxos bin is absent, or err when it could not be read (its chunk of the batch
+// was refused, or the record gave an error).
 type utxoPageRead struct {
 	first   uint32
 	last    uint32
@@ -810,8 +823,15 @@ type utxoPageRead struct {
 	err     error
 }
 
-// readUtxoSlots reads, in one batch, the utxo hash slots of every output parents read from their
-// 2.0 files: from each page record, the range of slots those outputs fall in.
+// utxoSlotReadChunk is the most page records one batch read asks for. An Aerospike server refuses
+// a batch over its batch-max-requests, 5,000 by default, and a batch of parents with many pages
+// each can ask for more.
+var utxoSlotReadChunk = 4000
+
+// readUtxoSlots reads the utxo hash slots of every output parents read from their 2.0 files: from
+// each page record, the range of slots those outputs fall in, in batches of at most
+// utxoSlotReadChunk records. A page whose batch fails, or whose record gives an error, holds that
+// error. err is only a key that cannot be built.
 func (s *Store) readUtxoSlots(batchPolicy *aerospike.BatchPolicy, parents []*indexedParent) (map[utxoPage]*utxoPageRead, error) {
 	batchSize := uint32(s.utxoBatchSize) //nolint:gosec // a positive setting
 	pages := make(map[utxoPage]*utxoPageRead)
@@ -852,10 +872,26 @@ func (s *Store) readUtxoSlots(batchPolicy *aerospike.BatchPolicy, parents []*ind
 		order = append(order, page)
 	}
 
-	if err := s.batchOperate(batchPolicy, records); err != nil {
-		return nil, errors.NewStorageError("error reading the utxo hashes of external parents read by position", err)
+	for start := 0; start < len(records); start += utxoSlotReadChunk {
+		end := min(start+utxoSlotReadChunk, len(records))
+
+		if err := s.batchOperate(batchPolicy, records[start:end]); err != nil {
+			chunkErr := errors.NewStorageError("error reading %d utxo pages of external parents read by position", end-start, err)
+			for _, page := range order[start:end] {
+				pages[page].err = chunkErr
+			}
+
+			continue
+		}
+
+		s.readUtxoSlotResults(pages, order[start:end], records[start:end])
 	}
 
+	return pages, nil
+}
+
+// readUtxoSlotResults records what each record of one successful batch read gave for its page.
+func (s *Store) readUtxoSlotResults(pages map[utxoPage]*utxoPageRead, order []utxoPage, records []aerospike.BatchRecordIfc) {
 	for i, record := range records {
 		read := pages[order[i]]
 		result := record.BatchRec()
@@ -875,8 +911,6 @@ func (s *Store) readUtxoSlots(batchPolicy *aerospike.BatchPolicy, parents []*ind
 			read.slots = slots
 		}
 	}
-
-	return pages, nil
 }
 
 // completeIndexedParents checks the outputs each parent's 2.0 file gave against the utxo hashes
@@ -903,49 +937,79 @@ func (s *Store) completeIndexedParents(batchPolicy *aerospike.BatchPolicy, paren
 		}
 
 		if err == nil {
-			slotOf := func(vout uint32) (slot interface{}, missing bool, err error) {
-				read := pages[utxoPage{txid: parent.txid, page: vout / batchSize}]
-				if read.err != nil || read.missing {
-					return nil, read.missing, read.err
-				}
+			// A page that could not be read leaves nothing to check the file's outputs against, and
+			// the whole read does not need the record.
+			if unreadErr := unreadPage(parent, pages, batchSize); unreadErr != nil {
+				s.logger.Warnf("[completeIndexedParents][%s] a utxo page could not be read, so the parent is read whole: %v", parent.txid.String(), unreadErr)
 
-				if offset := vout%batchSize - read.first; int(offset) < len(read.slots) {
-					return read.slots[offset], false, nil
-				}
-
-				return nil, false, nil
-			}
-
-			var (
-				verified  indexedOutputs
-				unsettled uint32
-			)
-
-			verified, whole, unsettled, err = checkIndexedOutputs(parent.txid, parent.outputs, slotOf, parent.creationHeight, genesisHeight)
-			if err == nil && !whole {
-				source = verified
-			}
-
-			// A stop at a missing page is logged below; any other stop is the record and the file
-			// disagreeing on this output.
-			if read := pages[utxoPage{txid: parent.txid, page: unsettled / batchSize}]; whole && read != nil && !read.missing {
-				s.logger.Warnf("[completeIndexedParents][%s] output %d of the 2.0 file and its utxo slot disagree, so the parent is read whole", parent.txid.String(), unsettled)
-			}
-
-			if whole {
-				s.logMissingPages(parent, pages, batchSize)
+				whole = true
+			} else {
+				source, whole = s.checkIndexedParent(parent, pages, batchSize, genesisHeight)
 			}
 		}
 
 		if whole {
 			countExternalOutputRead("indexed_reread_whole")
 
-			outputs, readErr := s.externalParentOutputs(s.ctx, parent.txid, parent.creationHeight)
-			source, err = wholeParent(outputs), readErr
+			source, err = s.rereadWhole(parent)
 		}
 
 		completeExternalItems(parent.items, parent.txid, source, err, parent.heights, parent.heightsErr, parent.lane, parent.coinbase)
 	}
+}
+
+// unreadPage returns the error of a page parent asked for that could not be read, or nil.
+func unreadPage(parent *indexedParent, pages map[utxoPage]*utxoPageRead, batchSize uint32) error {
+	for vout := range parent.outputs {
+		if read := pages[utxoPage{txid: parent.txid, page: vout / batchSize}]; read != nil && read.err != nil {
+			return read.err
+		}
+	}
+
+	return nil
+}
+
+// checkIndexedParent checks the outputs parent's 2.0 file gave against the utxo slots its pages
+// hold (checkIndexedOutputs), and logs why when the parent has to be read whole.
+func (s *Store) checkIndexedParent(parent *indexedParent, pages map[utxoPage]*utxoPageRead, batchSize, genesisHeight uint32) (externalOutputSource, bool) {
+	slotOf := func(vout uint32) (slot interface{}, missing bool) {
+		read := pages[utxoPage{txid: parent.txid, page: vout / batchSize}]
+		if read.missing {
+			return nil, true
+		}
+
+		if offset := vout%batchSize - read.first; int(offset) < len(read.slots) {
+			return read.slots[offset], false
+		}
+
+		return nil, false
+	}
+
+	verified, whole, unsettled := checkIndexedOutputs(parent.txid, parent.outputs, slotOf, parent.creationHeight, genesisHeight)
+	if !whole {
+		return verified, false
+	}
+
+	// A stop at a missing page is logged by logMissingPages; any other stop is the record and the
+	// file disagreeing on this output.
+	if read := pages[utxoPage{txid: parent.txid, page: unsettled / batchSize}]; read != nil && !read.missing {
+		s.logger.Warnf("[completeIndexedParents][%s] output %d of the 2.0 file and its utxo slot disagree, so the parent is read whole", parent.txid.String(), unsettled)
+	}
+
+	s.logMissingPages(parent, pages, batchSize)
+
+	return nil, true
+}
+
+// rereadWhole reads parent whole after its indexed read could not be settled, under a context
+// cancelled once every caller waiting for the parent has cancelled.
+func (s *Store) rereadWhole(parent *indexedParent) (externalOutputSource, error) {
+	ctx, stop := s.externalOutpointReadContext(parent.items)
+	defer stop()
+
+	outputs, err := s.externalParentOutputs(ctx, parent.txid, parent.creationHeight)
+
+	return wholeParent(outputs), err
 }
 
 // logMissingPages logs each page record a parent's lookup asked for and found missing, once the
@@ -973,41 +1037,37 @@ func (s *Store) logMissingPages(parent *indexedParent, pages map[utxoPage]*utxoP
 }
 
 // checkIndexedOutputs checks the outputs a 2.0 file gave against the record's utxo slots, which
-// slotOf returns for an index: the slot (nil for none), missing when the page record or its utxos
-// bin is absent, or an error. The record decides which outputs exist and the file supplies only
-// their bytes:
+// slotOf returns for an index: the slot (nil for none), or missing when the page record or its
+// utxos bin is absent. The record decides which outputs exist and the file supplies only their
+// bytes:
 //
 //   - an output the era rule keeps (as readExternalOutputs applies it) is verified when its slot
 //     holds the utxo hash of exactly that output;
 //   - an index with no output, or whose output the era rule drops, answers no output when its
 //     slot is empty too.
 //
-// Any other combination, or a missing page, is one the check cannot settle: whole is true, unsettled
-// is the output index it stopped at, and the caller reads the parent whole, which gives the answer
-// a 1.0 file gives. A slot whose hash differs is one of these, since a reassigned output's slot
-// holds its new owner's hash. So a changed output in an outputs file gets the answer a 1.0
+// Any other combination, a missing page or a malformed slot, is one the check cannot settle: whole
+// is true, unsettled is the output index it stopped at, and the caller reads the parent whole, which
+// gives the answer a 1.0 file gives. A slot whose hash differs is one of these, since a reassigned
+// output's slot holds its new owner's hash. So a changed output in an outputs file gets the answer a 1.0
 // outputs file with the same change gives.
-func checkIndexedOutputs(txid chainhash.Hash, outputs indexedOutputs, slotOf func(vout uint32) (interface{}, bool, error),
-	creationHeight, genesisHeight uint32) (verified indexedOutputs, whole bool, unsettled uint32, err error) {
+func checkIndexedOutputs(txid chainhash.Hash, outputs indexedOutputs, slotOf func(vout uint32) (interface{}, bool),
+	creationHeight, genesisHeight uint32) (verified indexedOutputs, whole bool, unsettled uint32) {
 	verified = make(indexedOutputs, len(outputs))
 
 	var scratch []byte
 
 	for vout, output := range outputs {
-		slot, missing, err := slotOf(vout)
-		if err != nil {
-			return nil, false, 0, err
-		}
-
+		slot, missing := slotOf(vout)
 		if missing {
-			return nil, true, vout, nil
+			return nil, true, vout
 		}
 
 		kept := output != nil && utxo.ShouldStoreScriptAsUTXO(*output.LockingScript, creationHeight, genesisHeight)
 
 		if slot == nil {
 			if kept {
-				return nil, true, vout, nil
+				return nil, true, vout
 			}
 
 			verified[vout] = nil
@@ -1016,28 +1076,23 @@ func checkIndexedOutputs(txid chainhash.Hash, outputs indexedOutputs, slotOf fun
 		}
 
 		stored, ok := slot.([]byte)
-		if !ok || len(stored) < chainhash.HashSize {
-			return nil, false, 0, errors.NewStorageError("[checkIndexedOutputs][%s] utxo slot %d is malformed (%T)", txid.String(), vout, slot)
+		if !ok || len(stored) < chainhash.HashSize || !kept {
+			return nil, true, vout
 		}
 
-		if !kept {
-			return nil, true, vout, nil
-		}
+		var (
+			hash chainhash.Hash
+			err  error
+		)
 
-		var hash chainhash.Hash
-
-		if hash, scratch, err = util.UTXOHashInto(scratch, &txid, vout, output.LockingScript, output.Satoshis); err != nil {
-			return nil, false, 0, errors.NewProcessingError("[checkIndexedOutputs][%s] could not hash output %d", txid.String(), vout, err)
-		}
-
-		if !bytes.Equal(hash[:], stored[:chainhash.HashSize]) {
-			return nil, true, vout, nil
+		if hash, scratch, err = util.UTXOHashInto(scratch, &txid, vout, output.LockingScript, output.Satoshis); err != nil || !bytes.Equal(hash[:], stored[:chainhash.HashSize]) {
+			return nil, true, vout
 		}
 
 		verified[vout] = output
 	}
 
-	return verified, false, 0, nil
+	return verified, false, 0
 }
 
 // countExternalOutputRead counts one external parent read on path, once the store's metrics exist.

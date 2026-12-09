@@ -1987,6 +1987,15 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 				var opened *openedExternal
 
 				indexedOutputs, handled, opened, indexedErr = s.indexedParentOutputs(readCtx, previousTxHash, creationHeight, itemsByParent[previousTxHash])
+				if handled && indexedErr != nil && readCtx.Err() == nil {
+					// A fault in the 2.0 file's index or in reading by position: the whole read does
+					// not use the index.
+					s.logger.Warnf("[sendOutpointBatch][%s] the 2.0 file could not be read by position, so the parent is read whole: %v", previousTxHash.String(), indexedErr)
+					countExternalOutputRead("indexed_fault_whole")
+
+					handled, indexedErr = false, nil
+				}
+
 				if !handled {
 					outputs, readErr = s.externalParentOutputsFrom(readCtx, previousTxHash, creationHeight, opened)
 				}

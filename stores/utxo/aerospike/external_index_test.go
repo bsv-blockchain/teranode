@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -320,6 +321,12 @@ func TestReadIndexedOutputs_RefusesACorruptIndex(t *testing.T) {
 		{name: "stride zero", index: func(t *testing.T) []byte {
 			return rewriteIndex(t, body, fileformat.FileTypeTx, func(f []byte) { binary.LittleEndian.PutUint32(f[4:], 0) }, false)
 		}},
+		{name: "stride other than the writer's, entries consistent", index: func(t *testing.T) []byte {
+			return rewriteIndex(t, body, fileformat.FileTypeTx, func(f []byte) {
+				binary.LittleEndian.PutUint32(f[0:], 500) // four entries at stride 128, as at 64 for 200
+				binary.LittleEndian.PutUint32(f[4:], 128)
+			}, false)
+		}},
 		{name: "entries out of order", index: func(t *testing.T) []byte {
 			return rewriteIndex(t, body, fileformat.FileTypeTx, func(f []byte) {
 				first, second := binary.LittleEndian.Uint32(f[20:]), binary.LittleEndian.Uint32(f[24:])
@@ -384,6 +391,84 @@ func TestReadIndexedOutputs_RefusesACorruptIndex(t *testing.T) {
 			require.True(t, errors.Is(err, errors.ErrStorageError), "got %v", err)
 			require.Nil(t, outputs)
 		})
+	}
+}
+
+// The whole re-read after an unsettled indexed read stops once every caller waiting for the parent
+// has cancelled, as the first read does.
+func TestRereadWhole_StopsWithItsCallers(t *testing.T) {
+	s, _ := newIndexedStore(t)
+	tx := variedParent(t, 200)
+	txid := *tx.TxIDChainHash()
+	require.NoError(t, s.writeExternalFile(context.Background(), &txid, fileformat.FileTypeTx, tx.ExtendedBytes()))
+
+	s.externalStore = &slowOpenStore{Store: s.externalStore}
+
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	parent := &indexedParent{txid: txid, items: []*batchOutpoint{{parent: &utxo.Outpoint{TxID: txid, Vout: 1}, ctx: cancelled}}}
+
+	_, err := s.rereadWhole(parent)
+	require.ErrorIs(t, err, context.Canceled)
+
+	parent.items[0].ctx = context.Background()
+
+	source, err := s.rereadWhole(parent)
+	require.NoError(t, err)
+	require.Equal(t, tx.Outputs[1].Satoshis, source.oncePerIndex()(1).Satoshis)
+}
+
+// slowOpenStore takes a second to open a file, and gives up when its context is cancelled first, as
+// a remote store does.
+type slowOpenStore struct {
+	blob.Store
+}
+
+func (o *slowOpenStore) GetIoReader(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...options.FileOption) (io.ReadCloser, error) {
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-time.After(time.Second):
+	}
+
+	return o.Store.GetIoReader(ctx, key, fileType, opts...)
+}
+
+// An index of more outputs than the whole read reads, or of another stride, is refused.
+func TestParseOutputIndex_RefusesMoreOutputsThanItReads(t *testing.T) {
+	body := variedParent(t, 200).ExtendedBytes()
+	index, ok := outputIndexFor(fileformat.FileTypeTx, body)
+	require.True(t, ok)
+
+	// Four entries at stride 128, as at 64 for 200 outputs, so only the stride is wrong.
+	strided := rewriteIndex(t, body, fileformat.FileTypeTx, func(f []byte) {
+		binary.LittleEndian.PutUint32(f[0:], 500)
+		binary.LittleEndian.PutUint32(f[4:], 128)
+	}, false)
+
+	for _, tc := range []struct {
+		index    []byte
+		maxCount uint64
+		want     string
+	}{
+		{index: index, maxCount: 200},
+		{index: index, maxCount: 199, want: "more than the 199"},
+		{index: index, maxCount: 100, want: "longer than an index of 100"},
+		{index: strided, maxCount: 1000, want: "stride is 128"},
+	} {
+		payload := slices.Concat(body, tc.index)
+		readAt := func(pos int64, n int) ([]byte, error) { return payload[pos : pos+int64(n)], nil }
+
+		ix, err := parseOutputIndex(readAt, int64(len(payload)), tc.maxCount)
+		if tc.want == "" {
+			require.NoError(t, err)
+			require.Equal(t, uint32(200), ix.count)
+
+			continue
+		}
+
+		require.ErrorContains(t, err, tc.want)
 	}
 }
 
@@ -516,7 +601,6 @@ func TestCheckIndexedOutputs(t *testing.T) {
 	type slot struct {
 		value   interface{}
 		missing bool
-		err     error
 	}
 
 	cases := []struct {
@@ -526,7 +610,6 @@ func TestCheckIndexedOutputs(t *testing.T) {
 		slots       map[uint32]slot
 		wantOutputs map[uint32]bool
 		wantWhole   bool
-		wantErr     bool
 	}{
 		{name: "kept output with its hash", height: postGenesisHeight, outputs: indexedOutputs{0: tx.Outputs[0]},
 			slots: map[uint32]slot{0: {value: hashOf(0)}}, wantOutputs: map[uint32]bool{0: true}},
@@ -539,9 +622,9 @@ func TestCheckIndexedOutputs(t *testing.T) {
 		{name: "slot hash differs from the output", height: postGenesisHeight, outputs: indexedOutputs{0: tx.Outputs[1]},
 			slots: map[uint32]slot{0: {value: hashOf(0)}}, wantWhole: true},
 		{name: "malformed slot", height: postGenesisHeight, outputs: indexedOutputs{0: tx.Outputs[0]},
-			slots: map[uint32]slot{0: {value: []byte{1, 2}}}, wantErr: true},
-		{name: "page read failed", height: postGenesisHeight, outputs: indexedOutputs{0: tx.Outputs[0]},
-			slots: map[uint32]slot{0: {err: errors.NewStorageError("read failed")}}, wantErr: true},
+			slots: map[uint32]slot{0: {value: []byte{1, 2}}}, wantWhole: true},
+		{name: "slot that is not bytes", height: postGenesisHeight, outputs: indexedOutputs{0: tx.Outputs[0]},
+			slots: map[uint32]slot{0: {value: 7}}, wantWhole: true},
 		{name: "kept output with no slot", height: postGenesisHeight, outputs: indexedOutputs{0: tx.Outputs[0]},
 			slots: map[uint32]slot{0: {}}, wantWhole: true},
 		{name: "no output where the record has a hash", height: postGenesisHeight, outputs: indexedOutputs{0: nil},
@@ -556,21 +639,12 @@ func TestCheckIndexedOutputs(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			slotOf := func(vout uint32) (interface{}, bool, error) {
+			slotOf := func(vout uint32) (interface{}, bool) {
 				s := tc.slots[vout]
-				return s.value, s.missing, s.err
+				return s.value, s.missing
 			}
 
-			verified, whole, unsettled, err := checkIndexedOutputs(txid, tc.outputs, slotOf, tc.height, chaincfg.RegressionNetParams.GenesisActivationHeight)
-
-			if tc.wantErr {
-				require.Error(t, err)
-				require.True(t, errors.Is(err, errors.ErrStorageError), "got %v", err)
-
-				return
-			}
-
-			require.NoError(t, err)
+			verified, whole, unsettled := checkIndexedOutputs(txid, tc.outputs, slotOf, tc.height, chaincfg.RegressionNetParams.GenesisActivationHeight)
 			require.Equal(t, tc.wantWhole, whole)
 
 			if whole {
@@ -674,6 +748,9 @@ func TestParentOutputsForValidation_ReadsA20FileByPosition(t *testing.T) {
 	t.Run("wrong bytes are a storage error", func(t *testing.T) {
 		parent, parentHash := createParent(t)
 
+		// The footer cached here stays in use for the rewrite below, which keeps the file's size.
+		requireAnswers(t, parent, lookup(t, parentHash, 6), []uint32{6})
+
 		changed := parent.Clone()
 		changed.Outputs[5].Satoshis++
 		require.NoError(t, store.writeExternalFile(ctx, &parentHash, fileformat.FileTypeTx, changed.ExtendedBytes(), options.WithAllowOverwrite(true)))
@@ -683,6 +760,81 @@ func TestParentOutputsForValidation_ReadsA20FileByPosition(t *testing.T) {
 		require.True(t, errors.Is(answers[0].Err, errors.ErrStorageError), "got %v", answers[0].Err)
 
 		requireAnswers(t, parent, lookup(t, parentHash, 6), []uint32{6})
+	})
+
+	// A page read the server refuses, or a page record that gives an error, leaves nothing to check
+	// the file against, so that parent is read whole; a parent read in another batch stays indexed.
+	t.Run("a page that cannot be read reads its parent whole", func(t *testing.T) {
+		refused, refusedHash := createParent(t)
+		failed, failedHash := createParent(t)
+		healthy, healthyHash := createParent(t)
+
+		pageKey := func(txid chainhash.Hash) string {
+			key, err := aerospike.NewKey(store.namespace, store.setName, uaerospike.CalculateKeySourceInternal(&txid, last/batchSize))
+			require.NoError(t, err)
+
+			return string(key.Digest())
+		}
+
+		refusedKey, failedKey := pageKey(refusedHash), pageKey(failedHash)
+
+		chunk := utxoSlotReadChunk
+		utxoSlotReadChunk = 1
+		store.batchOperateFn = func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+			for _, record := range records {
+				if string(record.BatchRec().Key.Digest()) == refusedKey {
+					return &aerospike.AerospikeError{ResultCode: types.BATCH_MAX_REQUESTS_EXCEEDED}
+				}
+			}
+
+			if err := store.client.BatchOperate(policy, records); err != nil {
+				return err
+			}
+
+			for _, record := range records {
+				if result := record.BatchRec(); string(result.Key.Digest()) == failedKey {
+					result.Err, result.ResultCode = &aerospike.AerospikeError{ResultCode: types.TIMEOUT}, types.TIMEOUT
+				}
+			}
+
+			return nil
+		}
+
+		t.Cleanup(func() { utxoSlotReadChunk, store.batchOperateFn = chunk, nil })
+
+		reread := reads("indexed_reread_whole")
+		outpoints := []utxo.Outpoint{{TxID: refusedHash, Vout: last}, {TxID: failedHash, Vout: last}, {TxID: healthyHash, Vout: last}}
+
+		answers, err := store.ParentOutputsForValidation(ctx, outpoints)
+		require.NoError(t, err)
+
+		for i, parent := range []*bt.Tx{refused, failed, healthy} {
+			requireAnswers(t, parent, answers[i:i+1], []uint32{last})
+		}
+
+		require.Equal(t, reread+2, reads("indexed_reread_whole"), "the refused and the failed parent, not the healthy one")
+		require.True(t, warnings.saw(fmt.Sprintf("[%s] a utxo page could not be read", refusedHash)))
+		require.True(t, warnings.saw(fmt.Sprintf("[%s] a utxo page could not be read", failedHash)))
+	})
+
+	// A 2.0 file whose index is corrupt is read whole: the whole read does not use the index.
+	t.Run("a corrupt index reads the parent whole", func(t *testing.T) {
+		parent, parentHash := createParent(t)
+
+		body := parent.ExtendedBytes()
+		index, ok := outputIndexFor(fileformat.FileTypeTx, body)
+		require.True(t, ok)
+
+		index[0]++ // the footer's first byte, so its checksum no longer matches
+		file := io.NopCloser(io.MultiReader(bytes.NewReader(body), bytes.NewReader(index)))
+		require.NoError(t, store.externalStore.SetFromReader(ctx, parentHash[:], fileformat.FileTypeTx, file,
+			options.WithFormatVersion(fileformat.FormatVersion2), options.WithAllowOverwrite(true)))
+
+		fault := reads("indexed_fault_whole")
+
+		requireAnswers(t, parent, lookup(t, parentHash, 5, last), []uint32{5, last})
+		require.Greater(t, reads("indexed_fault_whole"), fault)
+		require.True(t, warnings.saw(fmt.Sprintf("[%s] the 2.0 file could not be read by position", parentHash)))
 	})
 
 	// A reassigned output's slot holds its new hash, which the file cannot match. The parent is read
@@ -697,6 +849,12 @@ func TestParentOutputsForValidation_ReadsA20FileByPosition(t *testing.T) {
 		newHash := chainhash.HashH([]byte("new owner"))
 
 		require.NoError(t, store.FreezeUTXOs(ctx, []*utxo.Spend{reassigned}, tSettings))
+
+		// A frozen slot still carries the utxo hash first, so it is read by position.
+		frozenReread := reads("indexed_reread_whole")
+		requireAnswers(t, parent, lookup(t, parentHash, 5), []uint32{5})
+		require.Equal(t, frozenReread, reads("indexed_reread_whole"), "a frozen output is not reread")
+
 		require.NoError(t, store.ReAssignUTXO(ctx, reassigned, &utxo.Spend{TxID: &parentHash, Vout: 5, UTXOHash: &newHash}, tSettings))
 
 		reread := reads("indexed_reread_whole")
@@ -725,6 +883,11 @@ func TestParentOutputsForValidation_ReadsA20FileByPosition(t *testing.T) {
 				"outputs %v: the missing page is warned about only where the file has an output on it", vouts)
 			require.Equal(t, !slices.Contains(vouts, last), warnings.sawDebug(missingPage),
 				"outputs %v: a missing page with no output asked on it is logged at debug", vouts)
+
+			// The whole read left the parent in the whole-parent cache, which answers the next lookup.
+			indexed := reads("indexed")
+			requireAnswers(t, parent, lookup(t, parentHash, vouts...), vouts)
+			require.Equal(t, indexed, reads("indexed"), "outputs %v: a cached parent is not read by position", vouts)
 		}
 	})
 
