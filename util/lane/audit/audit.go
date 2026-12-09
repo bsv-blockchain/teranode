@@ -9,6 +9,7 @@ import (
 	"io"
 	"slices"
 	"sort"
+	"strings"
 
 	"github.com/RoaringBitmap/roaring/v2"
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
@@ -320,6 +321,7 @@ type Sample struct {
 	Lane     uint8
 	Position uint64 // 0 for a block finding
 	What     Count
+	Detail   string // the store's reason, when it gave one
 }
 
 // Report writes the counts, one per line, in a fixed order, then the samples.
@@ -362,6 +364,8 @@ func (t *Tally) Report(w io.Writer, samples []Sample) error {
 		switch {
 		case s.What == CoverBadRow:
 			lines = append(lines, fmt.Sprintf("sample: height %d (block ID %d) lane %d: %s", s.Height, s.BlockID, s.Lane, s.What))
+		case s.Position == 0 && s.Detail != "":
+			lines = append(lines, fmt.Sprintf("sample: height %d (block ID %d): %s: %s", s.Height, s.BlockID, s.What, strings.ReplaceAll(s.Detail, "\n", " ")))
 		case s.Position == 0:
 			lines = append(lines, fmt.Sprintf("sample: height %d (block ID %d): %s", s.Height, s.BlockID, s.What))
 		default:

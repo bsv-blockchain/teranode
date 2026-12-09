@@ -119,7 +119,7 @@ func Compare(ctx context.Context, src RowSource, t *Tally, maxSamples int) ([]Sa
 			// so the audit counts the block and its queued positions and goes on.
 			seenRows = true
 			t.Counts[BlocksBadRows]++
-			sample(Sample{Height: b.Height, BlockID: b.ID, What: BlocksBadRows})
+			sample(Sample{Height: b.Height, BlockID: b.ID, What: BlocksBadRows, Detail: err.Error()})
 
 			for _, bm := range t.want[b.ID] {
 				t.Counts[CoverBadRow] += int64(bm.GetCardinality()) //nolint:gosec // a lane's positions fit int64

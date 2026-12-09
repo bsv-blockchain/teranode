@@ -206,18 +206,23 @@ func TestCompareCountsRefusedRowsAndStopsOnAFailedRead(t *testing.T) {
 		return tally
 	}
 
+	// Block 12 has no rows; after a block whose rows were refused, that is a gap.
 	tally := newTally()
-	src := refusingRows{fakeRows: fakeRows{12: mustRows(t, 3, 2)}, refuse: map[uint32]error{11: errors.NewProcessingError("stored lane map row of block 11")}}
+	refused := errors.NewProcessingError("stored lane map row of block 11")
+	src := refusingRows{fakeRows: fakeRows{}, refuse: map[uint32]error{11: refused}}
 
 	samples, err := Compare(context.Background(), src, tally, 10)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), tally.Counts[BlocksBadRows])
 	require.Equal(t, int64(2), tally.Counts[CoverBadRow])
-	require.Equal(t, int64(1), tally.Counts[CoverCovered], "block 12 is still checked")
-	require.Equal(t, int64(1), tally.Counts[BlocksWithRows])
-	require.Zero(t, tally.Counts[BlocksGap], "a block with refused rows has rows")
-	require.Equal(t, []Sample{{Height: 101, BlockID: 11, What: BlocksBadRows}}, samples)
-	require.Equal(t, int64(3), tally.Faults())
+	require.Equal(t, int64(1), tally.Counts[CoverNoRows], "block 12 is still read")
+	require.Equal(t, int64(1), tally.Counts[BlocksBefore])
+	require.Equal(t, int64(1), tally.Counts[BlocksGap], "a block with refused rows has rows")
+	require.Equal(t, []Sample{
+		{Height: 101, BlockID: 11, What: BlocksBadRows, Detail: refused.Error()},
+		{Height: 102, BlockID: 12, What: BlocksGapMined},
+	}, samples)
+	require.Equal(t, int64(4), tally.Faults())
 
 	src.refuse[11] = errors.NewStorageError("query lane map rows")
 	_, err = Compare(context.Background(), src, newTally(), 10)

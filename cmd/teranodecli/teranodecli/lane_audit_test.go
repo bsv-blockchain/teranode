@@ -326,6 +326,7 @@ func TestRunLaneAuditReadsARealBlockchainStore(t *testing.T) {
 	require.Contains(t, out.String(), "lane 3 position 9")
 	require.Contains(t, out.String(), string(audit.CoverCovered))
 	require.Contains(t, out.String(), string(audit.BlocksGapMined))
-	require.Contains(t, out.String(), string(audit.BlocksBadRows))
+	require.Contains(t, out.String(), string(audit.BlocksBadRows)+": ")
+	require.Contains(t, out.String(), "lane 3 map row", "the store's reason names the row's lane")
 	require.Regexp(t, regexp.QuoteMeta(string(audit.CoverBadRow))+` +1\n`, out.String())
 }
