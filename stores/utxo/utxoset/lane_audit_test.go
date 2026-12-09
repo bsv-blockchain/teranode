@@ -31,7 +31,7 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 	_, err = s.Create(ctx, unminedTx, 100)
 	require.NoError(t, err)
 	// Created unmined, then mined: its identity row stays, with its blocks named in tx_mined.
-	_, err = s.Create(ctx, identTx, 100, utxo.WithLanePosition(lane.Pack(3, 11)))
+	_, err = s.Create(ctx, identTx, 100, utxo.WithLanePosition(lane.Pack(3, 13)))
 	require.NoError(t, err)
 	_, err = s.SetMinedMulti(ctx, hashes(identTx), utxo.MinedBlockInfo{BlockID: 11, BlockHeight: 100, OnLongestChain: true})
 	require.NoError(t, err)
@@ -101,7 +101,7 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 	// Block 11's rows list the main record, the mined-later record's tx_mined copy and the coinbase,
 	// but not the identity row's own position.
 	_, coinbasePosition := lane.Unpack(lane.CoinbasePosition(11))
-	_, err = audit.Compare(ctx, laneAuditRows{11: {3: {5, 11}, lane.CoinbaseLane: {coinbasePosition}}}, tally, 0)
+	_, err = audit.Compare(ctx, laneAuditRows{11: {3: {5, 13}, lane.CoinbaseLane: {coinbasePosition}}}, tally, 0)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), tally.Counts[audit.BlocksWithRows])
 	require.Equal(t, int64(3), tally.Counts[audit.CoverCovered], "the coinbase's two rows share one block and position")
