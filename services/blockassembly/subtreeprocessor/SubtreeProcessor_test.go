@@ -5398,9 +5398,9 @@ func TestFullOpenSubtree_EveryAddPathRotatesFirst(t *testing.T) {
 	}
 }
 
-// When the rotation of a full open subtree fails, the paths with a failRotation row return the
-// error (the dequeue loop drops the batch) and do not add the tx. The sequential movement drain
-// logs the error instead and has no row. The full subtree stays chained, an empty one open.
+// A failed rotation of a full open subtree is returned by addNode, addNodePreValidated,
+// AddNodesDirectly and parallelBuildRemainderSubtrees (the dequeue loop drops the batch), and the tx
+// is not added. dequeueDuringBlockMovement has no row: its sequential drain logs the error instead.
 func TestFullOpenSubtree_EveryAddPathSurfacesAFailedRotation(t *testing.T) {
 	for _, path := range addPaths() {
 		if path.failRotation == nil {
