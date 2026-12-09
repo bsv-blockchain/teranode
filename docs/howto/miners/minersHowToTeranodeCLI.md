@@ -464,7 +464,7 @@ Options:
 
 - `--from-height`: Lowest main-chain height to walk and check (default: 0)
 - `--from-partition`, `--partitions`: Aerospike: the range of the 4,096 partitions to scan (default: all)
-- `--workers`: Aerospike: partitions scanned at once (default: 8)
+- `--workers`: Aerospike: partitions scanned at once (default: 8, at most 64)
 - `--tables`: utxoset: the tables to read (default: tx_mined, tx_ident, preserved_parent, utxo, spend_journal)
 - `--samples`: Findings to list by block and position (default: 20)
 - `--parent-samples`: Records whose parent copy is checked entry by entry, one read per parent (default: 1000)

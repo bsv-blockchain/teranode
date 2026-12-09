@@ -173,6 +173,7 @@ func TestReportListsCountsFaultsAndSamples(t *testing.T) {
 		{Height: 101, BlockID: 11, Lane: 3, Position: 9, What: CoverMissed},
 		{Height: 101, BlockID: 11, Lane: 5, What: CoverBadRow},
 		{Height: 102, BlockID: 12, What: BlocksGapMined},
+		{Height: 103, BlockID: 13, What: BlocksBadRows, Detail: "lane 3 map row\nruns backwards"},
 	}))
 
 	text := out.String()
@@ -181,6 +182,7 @@ func TestReportListsCountsFaultsAndSamples(t *testing.T) {
 	require.Contains(t, text, "height 101 (block ID 11) lane 3 position 9")
 	require.Contains(t, text, "height 101 (block ID 11) lane 5: "+string(CoverBadRow))
 	require.Contains(t, text, "height 102 (block ID 12): "+string(BlocksGapMined))
+	require.Contains(t, text, "height 103 (block ID 13): "+string(BlocksBadRows)+": lane 3 map row runs backwards\n", "the store's reason is one line")
 	require.Contains(t, text, "coinbase coin whose lane 254 position names no block ID")
 	require.Contains(t, text, "faults: 3")
 	require.Equal(t, int64(3), tally.Faults())
@@ -198,7 +200,7 @@ func TestNewChainOrdersBlocksByHeight(t *testing.T) {
 // A sampled copy is wrong on the first entry its parent does not hold, unchecked when a parent has
 // no position left, and a failed read stops the judgement. Only a sampler's turns are sampled.
 func TestJudgeParentSample(t *testing.T) {
-	held := map[int][]uint64{0: {lane.Pack(3, 5), lane.Pack(3, 6)}, 1: nil}
+	held := map[int][]uint64{0: {lane.Pack(3, 5), lane.Pack(3, 6)}, 1: nil, 2: {lane.Pack(3, 9)}}
 	positions := func(i int) ([]uint64, error) { return held[i], nil }
 
 	for _, c := range []struct {
@@ -208,6 +210,7 @@ func TestJudgeParentSample(t *testing.T) {
 		{[]uint64{lane.Pack(3, 6)}, ParentsSampleMatch},
 		{[]uint64{lane.Pack(3, 6), lane.Pack(1, 1)}, ParentsSampleUnchecked},
 		{[]uint64{lane.Pack(3, 7), lane.Pack(1, 1)}, ParentsSampleWrong},
+		{[]uint64{lane.Pack(3, 6), lane.Pack(1, 1), lane.Pack(3, 8)}, ParentsSampleWrong}, // an unchecked parent before a wrong entry
 	} {
 		got, err := JudgeParentSample(c.entries, positions)
 		require.NoError(t, err)

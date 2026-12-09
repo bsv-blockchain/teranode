@@ -14,6 +14,7 @@ import (
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/settings"
 	blockchainstore "github.com/bsv-blockchain/teranode/stores/blockchain"
 	tpostgres "github.com/bsv-blockchain/teranode/test/utils/postgres"
@@ -51,6 +52,7 @@ func TestRunLaneAudit(t *testing.T) {
 		name       string
 		gaps       bool // store a block with no rows and one with a row running from 9 down to 1
 		moved      bool
+		switched   bool // the best block changes to another block at the same height
 		records    []record
 		wantErr    string
 		wantHeight string
@@ -61,6 +63,7 @@ func TestRunLaneAudit(t *testing.T) {
 		{name: "the rows miss the position", records: []record{{0, 9}}, wantErr: "found 1 faults", wantHeight: "at height 1; 2 main-chain blocks from height 0",
 			wantOut: []string{"lane 3 position 9"}},
 		{name: "the best block moved", records: []record{{0, 5}}, moved: true, wantErr: "teranode is running", wantHeight: "at height 1; 2 main-chain blocks from height 0"},
+		{name: "the best block switched at the same height", records: []record{{0, 5}}, switched: true, wantErr: "teranode is running", wantHeight: "at height 1; 2 main-chain blocks from height 0"},
 		{name: "a block without rows and a block whose rows the store refuses", gaps: true, records: []record{{0, 5}, {0, 9}, {2, 4}},
 			wantErr: "found 4 faults", wantHeight: "at height 3; 4 main-chain blocks from height 0",
 			wantOut: []string{"lane 3 position 9", string(audit.CoverCovered), string(audit.BlocksGapMined), string(audit.BlocksBadRows) + ": ",
@@ -110,8 +113,13 @@ func TestRunLaneAudit(t *testing.T) {
 				}
 			}
 
+			var chainSrc laneAuditChain = h.chain
+			if tc.switched {
+				chainSrc = &switchedTipChain{laneAuditChain: h.chain}
+			}
+
 			var out bytes.Buffer
-			err = runLaneAudit(h.ctx, h.chain, scan, 0, 5, &out)
+			err = runLaneAudit(h.ctx, chainSrc, scan, 0, 5, &out)
 
 			if tc.wantErr == "" {
 				require.NoError(t, err)
@@ -134,6 +142,25 @@ func TestRunLaneAudit(t *testing.T) {
 			}
 		})
 	}
+}
+
+// switchedTipChain answers every read of the best block after the first with another block at the
+// same height, as a reorg to a sibling block would.
+type switchedTipChain struct {
+	laneAuditChain
+	reads int
+}
+
+func (c *switchedTipChain) GetBestBlockHeaderUncached(ctx context.Context) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
+	header, meta, err := c.laneAuditChain.GetBestBlockHeaderUncached(ctx)
+	if c.reads++; err != nil || c.reads == 1 {
+		return header, meta, err
+	}
+
+	sibling := *header
+	sibling.Nonce++
+
+	return &sibling, meta, nil
 }
 
 // teranode-cli dispatches audit-lane-coverage to this command: its --help prints the long help.

@@ -111,7 +111,7 @@ func registerLaneAuditFlags(fs *flag.FlagSet) *laneAuditFlags {
 		fromHeight:    fs.Uint("from-height", 0, "Lowest main-chain height to walk and check; records mined below it are counted but not checked"),
 		fromPartition: fs.Int("from-partition", 0, "Aerospike: first of the 4,096 partitions to scan"),
 		partitions:    fs.Int("partitions", 0, "Aerospike: how many partitions to scan from --from-partition (0 = to the last)"),
-		workers:       fs.Int("workers", 8, "Aerospike: partitions scanned at once"),
+		workers:       fs.Int("workers", 8, "Aerospike: partitions scanned at once, at most 64"),
 		tables:        fs.String("tables", strings.Join(utxoset.LaneAuditTables, ","), "utxoset: the tables to read"),
 		samples:       fs.Int("samples", 20, "Findings to list by block and position"),
 		parentSamples: fs.Int("parent-samples", 1000, "Records whose parent copy has each entry checked against its parent's own position, one read per parent"),
@@ -316,7 +316,8 @@ const laneAuditProgressQueue = 16
 
 // laneAuditProgress returns say, which hands a progress line to a goroutine writing to out and
 // never waits for it, and stop, which waits for the queued lines. A line that finds the queue full
-// is dropped, so a stalled reader of out cannot hold up a scan that has a table or partition open.
+// is dropped, so a stalled reader of out cannot hold up the scan while it reads. It still holds up
+// the command after the scan: stop waits for the queued lines, and the report goes to out directly.
 func laneAuditProgress(out io.Writer) (say func(string), stop func()) {
 	lines := make(chan string, laneAuditProgressQueue)
 	written := make(chan struct{})

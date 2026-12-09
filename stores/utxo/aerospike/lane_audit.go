@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"io"
+	"math"
 	"net/url"
 	"strings"
 	"sync"
@@ -298,11 +299,16 @@ func auditLaneRecord(r *laneAuditReader, rec *aerospike.Record, tally *audit.Tal
 		}
 	}
 
+	blockIDs, readable := binBlockIDs(bins[fields.BlockIDs.String()])
+	if !readable {
+		tally.Inc(audit.BlockIDsUnreadable, 1)
+	}
+
 	tally.Add(audit.Record{
 		Kind:     "aerospike master record",
 		Coinbase: coinbase,
 		Own:      own,
-		BlockIDs: binBlockIDs(bins[fields.BlockIDs.String()]),
+		BlockIDs: blockIDs,
 		Parents:  parents,
 	})
 
@@ -441,20 +447,38 @@ func binLanePosition(v interface{}) uint64 {
 	}
 }
 
-func binBlockIDs(v interface{}) []uint32 {
-	list, _ := v.([]interface{})
+// binBlockIDs reads a master's block IDs bin, and false when the bin or one of its entries is not
+// a block ID: not a list, not an integer, or outside uint32. The entries that are block IDs are kept.
+func binBlockIDs(v interface{}) ([]uint32, bool) {
+	if v == nil {
+		return nil, true
+	}
+
+	list, ok := v.([]interface{})
 	ids := make([]uint32, 0, len(list))
 
 	for _, e := range list {
+		var id int64
+
 		switch t := e.(type) {
 		case int:
-			ids = append(ids, uint32(t)) //nolint:gosec // block IDs are stored from uint32
+			id = int64(t)
 		case int64:
-			ids = append(ids, uint32(t)) //nolint:gosec // block IDs are stored from uint32
+			id = t
+		default:
+			ok = false
+			continue
 		}
+
+		if id < 0 || id > math.MaxUint32 {
+			ok = false
+			continue
+		}
+
+		ids = append(ids, uint32(id))
 	}
 
-	return ids
+	return ids, ok
 }
 
 // parentCopy judges a master's parent copy by itself and returns its entries when every one is a

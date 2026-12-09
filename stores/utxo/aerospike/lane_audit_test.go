@@ -198,10 +198,11 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 		fields.Utxos.String():                 []interface{}{spent, spent},
 		fields.SpendingLanePositions.String(): slots(lane.Pack(4, 10), lane.Pack(lane.BackfillLane, lane.BackfillSlotSentinel)),
 	})
+	// B's block IDs hold a value that is not an integer, and D's one past uint32.
 	put(txB[:], aerospike.BinMap{
 		fields.TxID.String():       txB[:],
 		fields.IsCoinbase.String(): false,
-		fields.BlockIDs.String():   []interface{}{11},
+		fields.BlockIDs.String():   []interface{}{11, "eleven"},
 		fields.Utxos.String():      []interface{}{spent},
 	})
 	put(uaerospike.CalculateKeySourceInternal(&txB, 1), aerospike.BinMap{
@@ -221,7 +222,7 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 	put(txD[:], aerospike.BinMap{
 		fields.TxID.String():                  txD[:],
 		fields.IsCoinbase.String():            false,
-		fields.BlockIDs.String():              []interface{}{99},
+		fields.BlockIDs.String():              []interface{}{99, int64(1) << 40},
 		fields.LanePosition.String():          signed(lane.Pack(3, 6)),
 		fields.ParentLanePositions.String():   []interface{}{0},
 		fields.Utxos.String():                 []interface{}{spent},
@@ -301,10 +302,11 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 		audit.PageWithoutOwn:         2,
 		audit.PageInvalidOwn:         1,
 		audit.Unrecognised:           1,
+		audit.BlockIDsUnreadable:     2, // B and D
 	}, tally.Counts)
 	require.Equal(t, map[string]int64{"aerospike master record": 20}, tally.Kinds)
 	require.Equal(t, map[uint8]int64{3: 17, lane.CoinbaseLane: 1}, tally.Lanes)
-	require.Equal(t, int64(12), tally.Faults())
+	require.Equal(t, int64(14), tally.Faults())
 
 	// An external transaction the audit cannot read stops it: with no store to read from, and with
 	// a read that fails other than by finding nothing.

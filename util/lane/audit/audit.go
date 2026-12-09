@@ -70,6 +70,10 @@ const (
 	PageInvalidOwn Count = "page record: holds a value that is not a valid position (FAULT)"
 	OwedMoves      Count = "master record: slot moves still owed"
 	Unrecognised   Count = "record that is not a transaction record"
+
+	// BlockIDsUnreadable counts records whose block IDs hold a value that is not a block ID; the
+	// record is judged by the IDs that are.
+	BlockIDsUnreadable Count = "block IDs: record holding a value that is not a block ID (FAULT)"
 )
 
 // Whether the audit can check a record's own position against the map rows.
@@ -101,6 +105,7 @@ const (
 var faults = map[Count]bool{
 	OwnInvalid: true, OwnCoinbaseLaneWrong: true, OwnCoinbaseLaneNotCB: true, ParentsMalformed: true, ParentsSampleWrong: true,
 	SlotInvalid: true, SlotUnreadable: true, PageInvalidOwn: true, PageOwnWrong: true, CoverMissed: true, CoverBadRow: true, CoverCoinNotCB: true, CoverCoinCoinbaseWrong: true, BlocksBadRows: true, BlocksGapMined: true, CoinInvalid: true, JournalInvalid: true,
+	BlockIDsUnreadable: true,
 }
 
 // IsFault reports whether c counts something wrong rather than something not yet filled.
@@ -281,7 +286,9 @@ func (t *Tally) queue(r Record, own Count) {
 // coinbase is a fault and is not queued. So is a coinbase coin whose position names no block ID
 // at all, or, for one mined in a walked main-chain block, a block above that one or a block off
 // the main chain on a walk from height 0. A duplicate coinbase (BIP30) names the earlier of its
-// two blocks, so a named block below the coin's own is not a fault. A value that is not a valid position is neither counted nor queued: the caller counts the
+// two blocks, so a named block below the coin's own is not a fault. AddCoin has no txid, so this
+// holds for every coinbase coin, not only mainnet's two duplicates (heights 91,842 and 91,880): a
+// wrong position that names an earlier main-chain block is not caught. A value that is not a valid position is neither counted nor queued: the caller counts the
 // value itself. mined is false for a coin that names no block yet.
 func (t *Tally) AddCoin(blockID uint32, mined, coinbase bool, own uint64) {
 	if !lane.Valid(own) {
@@ -487,7 +494,7 @@ var reportOrder = []Count{
 	ParentsNotApplicable, ParentsMissing, ParentsMalformed, ParentsPresent, ParentsUncounted,
 	ParentsSampleMatch, ParentsSampleWrong, ParentsSampleUnchecked,
 	SlotPosition, SlotCheckpoint, SlotConversionMarker, SlotEmpty, SlotFrozen, SlotInvalid, SlotUnreadable,
-	PageWithOwn, PageOwnWrong, PageNoMaster, PageWithoutOwn, PageInvalidOwn, OwedMoves, Unrecognised,
+	PageWithOwn, PageOwnWrong, PageNoMaster, PageWithoutOwn, PageInvalidOwn, OwedMoves, Unrecognised, BlockIDsUnreadable,
 	CoinWithPosition, CoinWithoutPosition, CoinInvalid, JournalWithPosition, JournalWithoutPosition, JournalInvalid,
 	CoverNoOwn, CoverUnmined, CoverOffMain, CoverBlockZero, CoverCoinbase, CoverBelowWalk, CoverQueued, CoverCoinSkipped, CoverCoinQueued, CoverCoinNotCB, CoverCoinCoinbaseWrong, CoverCovered, CoverNoRows, CoverMissed, CoverBadRow,
 	BlocksWithRows, BlocksBefore, BlocksBeforeWalk, BlocksGap, BlocksGapMined, BlocksBadRows,
