@@ -7,6 +7,7 @@ import (
 	"cmp"
 	"fmt"
 	"io"
+	"math"
 	"slices"
 	"sort"
 	"strings"
@@ -67,6 +68,8 @@ const (
 	CoverBelowWalk   Count = "rows check: mined only in blocks the walk did not reach (below --from-height, or off the main chain)"
 	CoverQueued      Count = "rows check: queued against its main-chain block (rows sharing a block and position are checked once)"
 	CoverNoOwn       Count = "rows check: no own position, or a faulty one, to check"
+	CoverCoinQueued  Count = "rows check: utxoset coin (unspent output or journal row) queued against its creator's main-chain block"
+	CoverCoinSkipped Count = "rows check: utxoset coin not checked: names no block yet (its creator is unmined or not stamped), block ID 0, a coinbase outside lane 254, or not a walked main-chain block"
 	CoverCovered     Count = "rows check: a queued block and position its block's rows list"
 	CoverNoRows      Count = "rows check: a queued block and position whose block has no rows"
 	CoverMissed      Count = "rows check: a queued block and position its block's rows do not list (FAULT)"
@@ -245,20 +248,49 @@ func (t *Tally) queue(r Record, own Count) {
 	l, position := lane.Unpack(r.Own)
 
 	for _, id := range blocks {
-		lanes := t.want[id]
-		if lanes == nil {
-			lanes = lane.LaneBitmaps{}
-			t.want[id] = lanes
-		}
-
-		bm := lanes[l]
-		if bm == nil {
-			bm = roaring64.New()
-			lanes[l] = bm
-		}
-
-		bm.Add(position)
+		t.wantPosition(id, l, position)
 	}
+}
+
+// AddCoin queues the position a coin holds of the transaction that created it against the block
+// whose rows must list it: for a coinbase in lane 254 the block its position names, otherwise
+// blockID, the block the coin names as its creator's. own must be a valid position; the caller
+// counts the value itself. mined is false for a coin that names no block yet.
+func (t *Tally) AddCoin(blockID uint32, mined, coinbase bool, own uint64) {
+	l, position := lane.Unpack(own)
+	target := blockID
+
+	switch {
+	case coinbase && l == lane.CoinbaseLane && position <= math.MaxUint32:
+		target = uint32(position)
+	case coinbase && l != lane.CoinbaseLane:
+		target = 0 // no row lists a coinbase outside lane 254
+	}
+
+	if !mined || target == 0 || !t.chain.OnMain(target) {
+		t.Counts[CoverCoinSkipped]++
+		return
+	}
+
+	t.Counts[CoverCoinQueued]++
+	t.wantPosition(target, l, position)
+}
+
+// wantPosition adds a position to those the rows of block id must list.
+func (t *Tally) wantPosition(id uint32, l uint8, position uint64) {
+	lanes := t.want[id]
+	if lanes == nil {
+		lanes = lane.LaneBitmaps{}
+		t.want[id] = lanes
+	}
+
+	bm := lanes[l]
+	if bm == nil {
+		bm = roaring64.New()
+		lanes[l] = bm
+	}
+
+	bm.Add(position)
 }
 
 // Inc adds n to a count that is not about a whole record: a slot, a page, an owed move.
@@ -390,7 +422,7 @@ var reportOrder = []Count{
 	SlotPosition, SlotCheckpoint, SlotEmpty, SlotFrozen, SlotInvalid, SlotUnreadable,
 	PageWithOwn, PageWithoutOwn, PageInvalidOwn, OwedMoves, Unrecognised,
 	CoinWithPosition, CoinWithoutPosition, CoinInvalid, JournalWithPosition, JournalWithoutPosition, JournalInvalid,
-	CoverNoOwn, CoverUnmined, CoverOffMain, CoverBlockZero, CoverCoinbase, CoverBelowWalk, CoverQueued, CoverCovered, CoverNoRows, CoverMissed, CoverBadRow,
+	CoverNoOwn, CoverUnmined, CoverOffMain, CoverBlockZero, CoverCoinbase, CoverBelowWalk, CoverQueued, CoverCoinSkipped, CoverCoinQueued, CoverCovered, CoverNoRows, CoverMissed, CoverBadRow,
 	BlocksWithRows, BlocksBefore, BlocksBeforeWalk, BlocksGap, BlocksGapMined, BlocksBadRows,
 }
 

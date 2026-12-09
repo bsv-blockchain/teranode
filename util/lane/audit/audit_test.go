@@ -51,6 +51,51 @@ func TestTallyClassifiesARecord(t *testing.T) {
 	}
 }
 
+// A coin is queued against the block it names, or for a coinbase in lane 254 the block its position
+// names; a coin naming no walked main-chain block, or a coinbase outside lane 254, is not checked.
+func TestTallyQueuesACoinAtTheBlockItsRowsMustListItIn(t *testing.T) {
+	cases := []struct {
+		name     string
+		blockID  uint32
+		mined    bool
+		coinbase bool
+		own      uint64
+		queuedAt uint32 // 0 when not checked
+	}{
+		{"mined on the main chain", 11, true, false, lane.Pack(3, 7), 11},
+		{"names no block yet", 11, false, false, lane.Pack(3, 7), 0},
+		{"block ID 0", 0, true, false, lane.Pack(3, 7), 0},
+		{"off the main chain", 99, true, false, lane.Pack(3, 7), 0},
+		{"conversion lane", 11, true, false, lane.Pack(lane.BackfillLane, 2), 11},
+		{"coinbase naming its block", 11, true, true, lane.CoinbasePosition(11), 11},
+		{"duplicate coinbase naming the other block", 12, true, true, lane.CoinbasePosition(10), 10},
+		{"coinbase naming a block off the main chain", 11, true, true, lane.CoinbasePosition(99), 0},
+		{"coinbase in another lane", 11, true, true, lane.Pack(3, 7), 0},
+		{"coinbase lane past any block ID", 11, true, true, lane.Pack(lane.CoinbaseLane, 1<<40), 11},
+		{"coinbase lane on a non-coinbase", 11, true, false, lane.CoinbasePosition(10), 11},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tally := NewTally(NewChain(append([]Block{{ID: 0, Height: 0}}, testChain(0).Blocks...), 0))
+			tally.AddCoin(tc.blockID, tc.mined, tc.coinbase, tc.own)
+
+			if tc.queuedAt == 0 {
+				require.Equal(t, map[Count]int64{CoverCoinSkipped: 1}, tally.Counts)
+				require.Empty(t, tally.want)
+
+				return
+			}
+
+			l, position := lane.Unpack(tc.own)
+
+			require.Equal(t, map[Count]int64{CoverCoinQueued: 1}, tally.Counts)
+			require.Len(t, tally.want, 1)
+			require.True(t, tally.want[tc.queuedAt][l].Contains(position))
+		})
+	}
+}
+
 // A block the walk did not reach may be a main-chain block below --from-height, so a record mined
 // there is not called off the main chain.
 func TestTallyDoesNotJudgeBlocksBelowTheWalk(t *testing.T) {

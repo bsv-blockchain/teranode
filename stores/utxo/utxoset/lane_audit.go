@@ -14,7 +14,7 @@ import (
 
 // LaneAuditTables are the tables AuditLaneCoverage can read: the three that hold a transaction's
 // record with its own position and parent copy, then the unspent outputs and the spend journal,
-// which hold a coin's copy of its creator's position. The last two are read as one count each.
+// which hold a coin's copy of its creator's position.
 var LaneAuditTables = []string{"tx_mined", "tx_ident", "preserved_parent", "utxo", "spend_journal"}
 
 // laneAuditCoinTables are the LaneAuditTables that hold coins, not transaction records.
@@ -66,7 +66,7 @@ func CheckLaneAuditTables(tables []string) error {
 
 // AuditLaneCoverage reads tables, a subset of LaneAuditTables, and tallies their lane positions
 // against chain. It writes nothing. Stop teranode first, so the counts are of one state. progress,
-// if set, is called every million rows of a record table and after each table.
+// if set, is called every million rows of a table and after each table.
 func AuditLaneCoverage(ctx context.Context, pool *pgxpool.Pool, chain *audit.Chain, tables []string, progress func(table string, rows int64)) (*audit.Tally, error) {
 	tally := audit.NewTally(chain)
 
@@ -109,9 +109,9 @@ func AuditLaneCoverage(ctx context.Context, pool *pgxpool.Pool, chain *audit.Cha
 			rows, err = auditRecordTable(ctx, pool, tally, table,
 				"(SELECT array_agg(m.block_id) FROM tx_mined m WHERE m.txid = r.txid)", progress)
 		case "utxo":
-			rows, err = auditCoinTable(ctx, pool, tally, table, audit.CoinWithPosition, audit.CoinWithoutPosition, audit.CoinInvalid)
+			rows, err = auditCoinTable(ctx, pool, tally, table, audit.CoinWithPosition, audit.CoinWithoutPosition, audit.CoinInvalid, progress)
 		default: // spend_journal
-			rows, err = auditCoinTable(ctx, pool, tally, table, audit.JournalWithPosition, audit.JournalWithoutPosition, audit.JournalInvalid)
+			rows, err = auditCoinTable(ctx, pool, tally, table, audit.JournalWithPosition, audit.JournalWithoutPosition, audit.JournalInvalid, progress)
 		}
 
 		if err != nil {
@@ -261,19 +261,52 @@ func parentCopy(coinbase bool, b []byte) audit.Count {
 }
 
 // auditCoinTable counts a coin table's rows with a valid position, without one, and with a value
-// that is not a valid position, in one pass on the server.
-func auditCoinTable(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tally, table string, with, without, invalid audit.Count) (int64, error) {
-	var total, present, bad int64
-
-	err := pool.QueryRow(ctx, `SELECT count(*), count(lane_position), count(*) FILTER (WHERE lane_position & $1 = 0) FROM `+table,
-		lane.ToSigned(lane.MaxPosition)).Scan(&total, &present, &bad)
+// that is not a valid position, and queues each valid one against the block it names. The stamp
+// writes that block onto the coins when it deletes the creator's identity row; from then on the
+// coins hold the only copy of the creator's position the store keeps.
+func auditCoinTable(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tally, table string, with, without, invalid audit.Count, progress func(string, int64)) (int64, error) {
+	rows, err := pool.Query(ctx, `SELECT mined_height, block_id, flags, lane_position FROM `+table)
 	if err != nil {
-		return 0, errors.NewStorageError("[utxoset] count %s", table, err)
+		return 0, errors.NewStorageError("[utxoset] read %s", table, err)
 	}
 
-	tally.Inc(with, present-bad)
-	tally.Inc(without, total-present)
+	defer rows.Close()
+
+	var n, present, bad int64
+
+	for rows.Next() {
+		var (
+			minedHeight, blockID int32
+			flags                int16
+			own                  *int64
+		)
+
+		if err = rows.Scan(&minedHeight, &blockID, &flags, &own); err != nil {
+			return n, errors.NewStorageError("[utxoset] read a %s row", table, err)
+		}
+
+		switch {
+		case own == nil:
+		case !lane.Valid(lane.FromSigned(*own)):
+			bad++
+		default:
+			present++
+			tally.AddCoin(uint32(blockID), minedHeight > 0, flags&FlagCoinbase != 0, lane.FromSigned(*own)) //nolint:gosec // block IDs are stored from uint32
+		}
+
+		n++
+		if progress != nil && n%laneAuditProgressRows == 0 {
+			progress(table, n)
+		}
+	}
+
+	if err = rows.Err(); err != nil {
+		return n, errors.NewStorageError("[utxoset] read %s", table, err)
+	}
+
+	tally.Inc(with, present)
+	tally.Inc(without, n-present-bad)
 	tally.Inc(invalid, bad)
 
-	return total, nil
+	return n, nil
 }

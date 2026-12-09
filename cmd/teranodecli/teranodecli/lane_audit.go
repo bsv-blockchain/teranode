@@ -37,7 +37,9 @@ also counts the spender position in the slot of every spent output (a position, 
 marker a record-less spender leaves, or empty), page records with a position, without one, or with
 a value that is not a position, and slot moves still owed. It does not compare a page's position
 with its master's. On utxoset it also counts the unspent outputs and spend
-journal rows that hold their creator's position.
+journal rows that hold their creator's position, and checks each valid one that names its
+creator's block against that block: once a transaction is stamped, its coins hold the only copy of
+its position and its block.
 
 It walks the main chain from the best block down to --from-height by parent hash, then reads each
 block's map rows and checks the positions queued against it. A coinbase in lane 254 is checked
@@ -67,7 +69,7 @@ parent hash. On Postgres it opens the store with a lock_timeout of 10 seconds, s
 wait on another session's lock fails the command instead of queuing.
 
 The Aerospike scan reads every record in the chosen partitions. The utxoset utxo and spend_journal
-tables are read with one count each, a full scan of each table. A run limited with --partitions or
+tables are read row by row, a full scan of each table. A run limited with --partitions or
 --tables counts only what it read; the report prints its scope.`
 
 type laneAuditFlags struct {
