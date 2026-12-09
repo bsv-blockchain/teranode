@@ -45,20 +45,30 @@ func OpenLaneAuditPool(ctx context.Context, storeURL *url.URL) (*pgxpool.Pool, e
 	return pool, nil
 }
 
+// CheckLaneAuditTables refuses a table list AuditLaneCoverage would refuse by name: a table not in
+// LaneAuditTables, or one listed twice.
+func CheckLaneAuditTables(tables []string) error {
+	for i, table := range tables {
+		if !slices.Contains(LaneAuditTables, table) {
+			return errors.NewInvalidArgumentError("[utxoset] %q is not one of %s", table, strings.Join(LaneAuditTables, ", "))
+		}
+
+		if slices.Contains(tables[:i], table) {
+			return errors.NewInvalidArgumentError("[utxoset] %s is listed twice, which would count it twice", table)
+		}
+	}
+
+	return nil
+}
+
 // AuditLaneCoverage reads tables, a subset of LaneAuditTables, and tallies their lane positions
 // against chain. It writes nothing. Stop teranode first, so the counts are of one state. progress,
 // if set, is called every million rows of a record table and after each table.
 func AuditLaneCoverage(ctx context.Context, pool *pgxpool.Pool, chain *audit.Chain, tables []string, progress func(table string, rows int64)) (*audit.Tally, error) {
 	tally := audit.NewTally(chain)
 
-	for i, table := range tables {
-		if !slices.Contains(LaneAuditTables, table) {
-			return tally, errors.NewInvalidArgumentError("[utxoset] %q is not one of %s", table, strings.Join(LaneAuditTables, ", "))
-		}
-
-		if slices.Contains(tables[:i], table) {
-			return tally, errors.NewInvalidArgumentError("[utxoset] %s is listed twice, which would count it twice", table)
-		}
+	if err := CheckLaneAuditTables(tables); err != nil {
+		return tally, err
 	}
 
 	for _, table := range tables {

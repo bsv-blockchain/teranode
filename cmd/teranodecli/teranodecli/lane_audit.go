@@ -210,6 +210,9 @@ func laneAuditScanFor(logger ulogger.Logger, tSettings *settings.Settings, f *la
 
 	case utxo.NettingStoreScheme:
 		tables := strings.Split(*f.tables, ",")
+		if err := utxoset.CheckLaneAuditTables(tables); err != nil {
+			return nil, err
+		}
 
 		return func(ctx context.Context, chain *audit.Chain) (*audit.Tally, error) {
 			pool, err := utxoset.OpenLaneAuditPool(ctx, storeURL)
