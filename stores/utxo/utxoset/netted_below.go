@@ -99,7 +99,8 @@ var nettedCoinsBatchRows = 50_000
 var nettedCoinsBatchBytes int64 = 256 << 20
 
 // nettedBodiesBatchRows and nettedBodiesBatchBytes bound one statement of the bodies netBelowCoins
-// writes, each row counted at its body and batchRowOverhead. On mainnet at block 736,085 the
+// writes, each row counted at its body and batchRowOverhead, and one block-path create of the
+// transactions a chunk finds stored unmined (planBatches). On mainnet at block 736,085 the
 // bodies of one chunk went past the 1 GB message limit in a single statement and the block failed
 // on every attempt. Variables so a test can set small limits.
 var (
@@ -119,6 +120,26 @@ const maxMessageBody = 0x3fffffff - 1
 // row counted at the length of its value and batchRowOverhead; a batch has one row at least, so a
 // row larger than maxBytes is a batch of its own.
 func rowBatches(rows []int, values [][]byte, maxRows int, maxBytes int64) [][]int {
+	return sizedBatches(rows, func(r int) int64 { return int64(len(values[r])) + batchRowOverhead }, maxRows, maxBytes)
+}
+
+// planBatches cuts plan rows, in sequence, into batches of at most maxRows transactions and
+// maxBytes bytes, each transaction counted at its body, its coins' scripts and batchRowOverhead
+// for itself and each coin: what one createMinedPlanSQL statement of it sends.
+func planBatches(p *createPlan, rows []int, maxRows int, maxBytes int64) [][]int {
+	coins := make(map[string]int64, len(rows))
+	for c, id := range p.utxoTxids {
+		coins[string(id)] += int64(len(p.utxoScripts[c])) + batchRowOverhead
+	}
+
+	return sizedBatches(rows, func(r int) int64 {
+		return int64(len(p.bodies[r])) + batchRowOverhead + coins[string(p.txids[r])]
+	}, maxRows, maxBytes)
+}
+
+// sizedBatches cuts rows, in sequence, into batches of at most maxRows rows and maxBytes bytes,
+// each row counted at size(row); a batch has one row at least.
+func sizedBatches(rows []int, size func(int) int64, maxRows int, maxBytes int64) [][]int {
 	var (
 		batches [][]int
 		start   int
@@ -126,7 +147,7 @@ func rowBatches(rows []int, values [][]byte, maxRows int, maxBytes int64) [][]in
 	)
 
 	for i, r := range rows {
-		n := int64(len(values[r])) + batchRowOverhead
+		n := size(r)
 
 		if i > start && (i-start >= maxRows || bytes+n > maxBytes) {
 			batches = append(batches, rows[start:i])
@@ -561,10 +582,14 @@ func (s *Store) netBelowChunk(ctx context.Context, chunk []*netBelowTx, list *ut
 	}
 
 	// A transaction stored unmined before its block takes today's block-path create, which
-	// records its containment from the identity row and writes nothing else.
+	// records its containment from the identity row and writes nothing else. The statement still
+	// carries each transaction's body and scripts, so it goes out in batches bounded like the
+	// bodies, in this database transaction.
 	if len(identRows) > 0 {
-		if err = s.runMinedPlan(ctx, dbTx, plan.subset(identRows)); err != nil {
-			return err
+		for _, rows := range planBatches(plan, identRows, nettedBodiesBatchRows, nettedBodiesBatchBytes) {
+			if err = s.runMinedPlan(ctx, dbTx, plan.subset(rows)); err != nil {
+				return err
+			}
 		}
 	}
 

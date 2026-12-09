@@ -2,6 +2,7 @@ package utxoset
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -126,14 +127,18 @@ func TestNettedBelowWritesTheCoinsInByteBoundedBatches(t *testing.T) {
 	require.Equal(t, expectedNetState(w.Roots, list), readNetState(t, s, ctx, w.Roots, list, height))
 }
 
-// bodyStatements counts the statements of nettedBodiesSQL a store's pool runs.
+// bodyStatements counts the statements of nettedBodiesSQL, and of the block-path create, a
+// store's pool runs.
 type bodyStatements struct {
-	statements atomic.Int64
+	statements, minedPlans atomic.Int64
 }
 
 func (b *bodyStatements) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceQueryStartData) context.Context {
-	if data.SQL == nettedBodiesSQL {
+	switch {
+	case data.SQL == nettedBodiesSQL:
 		b.statements.Add(1)
+	case strings.Contains(data.SQL, "INSERT INTO tx_mined") && strings.Contains(data.SQL, "body AS ("):
+		b.minedPlans.Add(1)
 	}
 
 	return ctx
@@ -190,4 +195,57 @@ func TestNettedBelowWritesTheBodiesInByteBoundedBatches(t *testing.T) {
 	}
 
 	require.Equal(t, expectedNetState(w.Roots, list), readNetState(t, s, ctx, w.Roots, list, height))
+}
+
+// The transactions a chunk finds stored unmined take the block-path create, whose statement
+// carries their bodies and scripts. It goes out in batches bounded like the bodies, so a chunk
+// of large stored-unmined transactions does not pass the 1 GB message limit either.
+func TestNettedBelowWritesTheStoredUnminedInByteBoundedBatches(t *testing.T) {
+	tracer := &bodyStatements{}
+	poolTracer = tracer
+
+	t.Cleanup(func() { poolTracer = nil })
+
+	s, ctx := newTestStore(t)
+
+	const (
+		height = 985
+		width  = 4
+	)
+
+	w := tests.BuildMultiWorkload(t, 0x7f, 1, width)
+	w.StoreRoots(t, s, height-1)
+
+	for _, tx := range w.Txs {
+		require.NoError(t, tx.AddOpReturnOutput(make([]byte, 4096)))
+
+		_, _, err := s.SpendAndCreate(ctx, tx, height-1)
+		require.NoError(t, err)
+	}
+
+	list := outpointOnly(w.Txs)
+
+	// Room for two of the transactions, their bodies and coins, a statement.
+	old := nettedBodiesBatchBytes
+	nettedBodiesBatchBytes = int64(len(list[0].Bytes())) * 5 / 2
+
+	t.Cleanup(func() { nettedBodiesBatchBytes = old })
+
+	tracer.minedPlans.Store(0)
+
+	results, err := s.SpendAndCreateMulti(ctx, list, height, belowCheckpointOptions(height)...)
+	require.NoError(t, err)
+
+	for i, r := range results {
+		require.Equal(t, utxo.MultiTxExisted, r.Status, "tx %d: %v", i, r.Err)
+	}
+
+	require.Equal(t, int64(width/2), tracer.minedPlans.Load(), "two transactions a statement")
+
+	for _, tx := range list {
+		var n int
+		require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM tx_mined WHERE txid = $1 AND mined_height = $2`,
+			tx.TxIDChainHash()[:], int32(height)).Scan(&n))
+		require.Equal(t, 1, n, "the containment is recorded")
+	}
 }
