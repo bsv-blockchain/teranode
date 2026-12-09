@@ -237,10 +237,11 @@ func TestOverflowReadsARowOncePerRow(t *testing.T) {
 	require.Equal(t, 1, c.store.readsOf(4))
 
 	// One question that needs spilled rows of two blocks at once keeps both cached once read, though
-	// the cache holds one row: block 6's row, cached for an earlier lookup, stays while block 5's is
-	// read, so a hole both rows cover answers unmined, and block 6 counts the positions it took again.
-	c.add(5, 4, 5, holed(t, 9, 1, 100))
-	c.add(6, 5, 6, holed(t, 9, 1, 200))
+	// the cache holds one row: block 6's lane 9 row, cached for an earlier lookup, stays while block 5's
+	// rows are read, lane 10's too, so a hole both lane 9 rows cover answers unmined, and block 6
+	// counts the positions it took again.
+	c.add(5, 4, 5, holed(t, 9, 1, 100), holed(t, 10, 1, 100))
+	c.add(6, 5, 6, holed(t, 9, 1, 200), holed(t, 10, 101, 200))
 	c.tip(6)
 	require.True(t, settled(t, c.over, c.main(), Pack(9, 150)).Mined, "only block 6's row covers 150")
 	require.Equal(t, Answer{}, settled(t, c.over, c.main(), Pack(9, 11)))

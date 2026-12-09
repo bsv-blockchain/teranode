@@ -339,10 +339,25 @@ func (o *Overflow) settle(req *overflowRequest, rows []MapRow, err error) {
 	// Rows no lookup asked for first, then the asked ones in the order of their latest ask.
 	slices.SortFunc(ok, func(a, b parsed) int { return cmp.Compare(req.asked[a.key].seq, req.asked[b.key].seq) })
 
+	// A row no lookup asked for never pushes out the rows of the latest ask's question, and is not
+	// kept for it either.
+	var latest overflowAsk
+
+	for _, a := range req.asked {
+		if a.seq > latest.seq {
+			latest = a
+		}
+	}
+
 	for _, p := range ok {
+		question, guard := uint64(0), latest.question
+		if a, asked := req.asked[p.key]; asked {
+			question, guard = a.question, a.question
+		}
+
 		o.loads.Add(1)
 		delete(o.failed, p.key)
-		o.admit(p.key, p.row, req.asked[p.key].question)
+		o.admit(p.key, p.row, question, guard)
 	}
 
 	for _, key := range bad {
@@ -424,14 +439,20 @@ func pick(r *indexRow, rows []MapRow) (*indexRow, error) {
 	return nil, errors.NewProcessingError("lane index: block %d has no lane %d row at %d", r.blockID, r.lane, r.first)
 }
 
-// admit caches row for question in place of any cached copy, dropping the least recently used rows
-// until it fits, but none question asked for or used: the rows one index call needs stay together, past
-// the cache's size if they must. The row admitted last always stays. The caller holds the mutex.
-func (o *Overflow) admit(key rowKey, row *indexRow, question uint64) {
+// admit caches row for question (0 for a row no lookup asked for) in place of any cached copy,
+// dropping the least recently used rows until it fits, but none that guard asked for or used: the rows
+// one index call needs stay together, past the cache's size if they must. The row admitted last always
+// stays. The caller holds the mutex.
+func (o *Overflow) admit(key rowKey, row *indexRow, question, guard uint64) {
 	if el, ok := o.cached[key]; ok {
 		old := o.lru.Remove(el).(*cachedRow)
 		delete(o.cached, key)
 		o.bytes -= old.bytes
+
+		// A row read again that no lookup asked for keeps the question its copy was kept for.
+		if question == 0 {
+			question = old.question
+		}
 	}
 
 	n := row.holeBytes()
@@ -439,7 +460,7 @@ func (o *Overflow) admit(key rowKey, row *indexRow, question uint64) {
 	for el := o.lru.Back(); el != nil && o.bytes+n > o.cacheBytes; {
 		prev := el.Prev()
 
-		if old := el.Value.(*cachedRow); question == 0 || old.question != question {
+		if old := el.Value.(*cachedRow); guard == 0 || old.question != guard {
 			o.lru.Remove(el)
 			delete(o.cached, old.key)
 			o.bytes -= old.bytes
