@@ -46,7 +46,7 @@ type LaneAuditOptions struct {
 	// its parent's own position, one record read per parent.
 	ParentSamples int
 	// ReadPolicy is the policy of the point reads of a page's master and a sampled parent; nil is
-	// the client's default.
+	// the client's DefaultPolicy, which the client applies to a nil policy.
 	ReadPolicy *aerospike.BasePolicy
 }
 
@@ -144,7 +144,7 @@ func AuditLaneCoverage(ctx context.Context, client *uaerospike.Client, namespace
 	defer cancel()
 
 	reader := &laneAuditReader{ctx: ctx, client: client, namespace: namespace, set: set, external: opts.External, samples: audit.NewSampler(opts.ParentSamples),
-		policy: cmp.Or(opts.ReadPolicy, aerospike.NewPolicy())}
+		policy: opts.ReadPolicy}
 
 	jobs := make(chan int)
 
@@ -422,8 +422,13 @@ func (r *laneAuditReader) recordParents(txid []byte, bins aerospike.BinMap) (par
 			return nil, "", errors.NewStorageError("could not read external transaction %x", txid, readErr)
 		}
 
-		inputs, parseErr := txparse.ParseInputReferencesFromExtendedTx(reader)
+		stream := &streamFailure{reader: reader}
+		inputs, parseErr := txparse.ParseInputReferencesFromExtendedTx(stream)
 		_ = reader.Close()
+
+		if stream.err != nil {
+			return nil, "", errors.NewStorageError("could not read external transaction %x", txid, stream.err)
+		}
 
 		if parseErr != nil {
 			return nil, audit.ParentsMalformed, nil
@@ -473,6 +478,22 @@ func binLanePosition(v interface{}) uint64 {
 	default:
 		return audit.UnreadablePosition
 	}
+}
+
+// streamFailure keeps the first error its reader returns other than io.EOF, so a stream that
+// breaks part way is told apart from a stored transaction that does not parse.
+type streamFailure struct {
+	reader io.Reader
+	err    error
+}
+
+func (s *streamFailure) Read(p []byte) (int, error) {
+	n, err := s.reader.Read(p)
+	if err != nil && err != io.EOF && s.err == nil {
+		s.err = err
+	}
+
+	return n, err
 }
 
 // laneAuditWorkerCount is how many workers a scan of partitions starts: workers, but at least one

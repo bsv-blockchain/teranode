@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/url"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
@@ -363,7 +364,11 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 		name  string
 		blobs teranode_aerospike.LaneAuditBlobs
 		want  string
-	}{{"none", nil, "no external store"}, {"failing", failingBlobs{}, "could not read external transaction"}} {
+	}{
+		{"none", nil, "no external store"},
+		{"failing", failingBlobs{}, "could not read external transaction"},
+		{"failing part way", failingBlobs{partWay: true}, "could not read external transaction"},
+	} {
 		_, err = teranode_aerospike.AuditLaneCoverage(ctx, client, namespace, set, audit.NewChain(nil, 0),
 			teranode_aerospike.LaneAuditOptions{Partitions: partitions, Workers: 8, External: blobsFor.blobs})
 		require.ErrorContains(t, err, blobsFor.want, blobsFor.name)
@@ -376,10 +381,15 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 	require.NotErrorIs(t, err, context.Canceled, "the worker's own error, not the cancel it caused")
 }
 
-// failingBlobs is an external store whose every read fails.
-type failingBlobs struct{}
+// failingBlobs is an external store whose every read fails, at the open or partWay through the
+// stream.
+type failingBlobs struct{ partWay bool }
 
-func (failingBlobs) GetIoReader(context.Context, []byte, fileformat.FileType, ...options.FileOption) (io.ReadCloser, error) {
+func (f failingBlobs) GetIoReader(context.Context, []byte, fileformat.FileType, ...options.FileOption) (io.ReadCloser, error) {
+	if f.partWay {
+		return io.NopCloser(io.MultiReader(bytes.NewReader([]byte{1, 0}), iotest.ErrReader(io.ErrClosedPipe))), nil
+	}
+
 	return nil, errors.NewStorageError("the disk is gone")
 }
 
