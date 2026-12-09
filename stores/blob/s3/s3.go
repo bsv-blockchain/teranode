@@ -305,7 +305,7 @@ func (g *S3) SetFromReader(ctx context.Context, key []byte, fileType fileformat.
 		return errors.NewStorageError("[S3] [%s/%s] failed to set data from reader", g.bucket, aws.ToString(objectKey), err)
 	}
 
-	// The body is not held in memory to cache, so drop what Set or Get cached for an overwritten object.
+	// Drop any copy Set or Get cached of an overwritten object, so a later Get reads the new bytes.
 	cache.Delete(*objectKey)
 
 	return nil

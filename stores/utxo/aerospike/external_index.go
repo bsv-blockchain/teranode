@@ -949,8 +949,9 @@ func (s *Store) completeIndexedParents(batchPolicy *aerospike.BatchPolicy, paren
 //
 // Any other combination, or a missing page, is one the check cannot settle: whole is true, unsettled
 // is the output index it stopped at, and the caller reads the parent whole, which gives the answer
-// a 1.0 file gives. A slot whose hash differs is one of these: a reassigned output's slot holds
-// its new hash, and the whole read checks the file against the txid instead.
+// a 1.0 file gives. A slot whose hash differs is one of these, since a reassigned output's slot
+// holds its new owner's hash. So a changed output in an outputs file is answered as that file
+// holds it, as from a 1.0 outputs file.
 func checkIndexedOutputs(txid chainhash.Hash, outputs indexedOutputs, slotOf func(vout uint32) (interface{}, bool, error),
 	creationHeight, genesisHeight uint32) (verified indexedOutputs, whole bool, unsettled uint32, err error) {
 	verified = make(indexedOutputs, len(outputs))
