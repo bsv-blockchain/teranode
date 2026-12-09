@@ -10,6 +10,7 @@ import (
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/test/utils/postgres"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -1193,7 +1194,7 @@ func TestLaneMapRowsBelowAFloorDeleteTheFloorsAboveThem(t *testing.T) {
 			lane7 := countRows(t, s, `SELECT count(*) FROM lane_floor WHERE lane = 7`)
 
 			if tc.failDelete {
-				require.Error(t, err)
+				require.ErrorIs(t, err, errors.ErrStorageError, "a lock conflict outside RetryTx still comes back as a storage error")
 				require.Error(t, s.InsertLaneMapRows(ctx, id(3), rows), "the retry fails while the delete still fails")
 				requireRowsOf(t, s, uint64(id(3)), nil)
 				require.Equal(t, 3, lane7, "a failed delete leaves every floor")
@@ -1357,7 +1358,7 @@ func refuseLaneFloorDeletes(t *testing.T, s *SQL) {
 	t.Helper()
 
 	if s.engine == util.Postgres {
-		_, err := s.db.Exec(`CREATE FUNCTION refuse_lane_floor_delete() RETURNS trigger AS 'BEGIN RAISE EXCEPTION ''killed before the floor delete''; END' LANGUAGE plpgsql`)
+		_, err := s.db.Exec(`CREATE FUNCTION refuse_lane_floor_delete() RETURNS trigger AS 'BEGIN RAISE EXCEPTION ''killed before the floor delete'' USING ERRCODE = ''deadlock_detected''; END' LANGUAGE plpgsql`)
 		require.NoError(t, err)
 
 		_, err = s.db.Exec(`CREATE TRIGGER refuse_lane_floor_delete BEFORE DELETE ON lane_floor FOR EACH ROW EXECUTE FUNCTION refuse_lane_floor_delete()`)

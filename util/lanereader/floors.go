@@ -22,7 +22,8 @@ import (
 // folds lane 7's into that floor. It then folds the lane 7 rows of blocks at or below 9,856 on the
 // chain whose range ends above that floor, which a floor this calculator wrote never has. A lane
 // with no valid floor, met in a block's rows, is folded from position 1 over every row of the
-// lane on the anchor's chain, and the walk goes on to genesis; with no such row it gets no floor. A row ending above a floor whose
+// lane on the anchor's chain, and the walk goes on to genesis. A lane found only by asking
+// (askUnfloored) whose rows are all on forks gets no floor. A row ending above a floor whose
 // block is below the walk sends the walk down to that block's height.
 //
 // Every block the walk folds must have its mined step finished (mined_set): the mined step inserts
@@ -247,8 +248,8 @@ func (c *floorCalc) choosePrev(ctx context.Context) error {
 // or below the anchor, and sends the walk to genesis. The walk alone would miss such a lane when all
 // its rows sit below every walked block: a late insert that deleted all its floors, or a row the
 // seeder wrote below the other lanes' floors. A lane whose rows are all on forks folds nothing and
-// gets no floor (results), so no later run's walk goes down to its fork rows. It asks once per lane with no builder,
-// as the reader's start does (unflooredLaneHasRows).
+// gets no floor (results), so no later run's walk goes down to its fork rows. It asks once per lane
+// with no builder, as the reader's start does (unflooredLaneHasRows).
 func (c *floorCalc) chooseUnfloored(ctx context.Context) error {
 	for l := 0; l <= lane.MaxLane; l++ {
 		laneNum := uint8(l) //nolint:gosec // l is at most MaxLane

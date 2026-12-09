@@ -283,7 +283,7 @@ func (s *SQL) InsertLaneMapRows(ctx context.Context, blockID uint32, rows []lane
 	defer func() { _ = tx.Rollback() }()
 
 	if err = s.insertLaneMapRowsTx(ctx, tx, blockID, rows); err != nil {
-		return err
+		return asStorageError(err, "lane map insert for block %d", blockID)
 	}
 
 	if err = tx.Commit(); err != nil {
@@ -422,6 +422,17 @@ func storageTxError(err error, format string, args ...any) error {
 	return errors.NewStorageError(format, append(args, err)...)
 }
 
+// asStorageError wraps in a storage error a driver error that storageTxError returned as it is,
+// once the transaction is over; a teranode error, and nil, pass through.
+func asStorageError(err error, format string, args ...any) error {
+	var typed *errors.Error
+	if err == nil || errors.As(err, &typed) {
+		return err
+	}
+
+	return errors.NewStorageError(format, append(args, err)...)
+}
+
 // laneLateRows reads the late-rows count, 0 before the first late insert.
 func laneLateRows(ctx context.Context, q queryer) (uint64, error) {
 	res, err := q.QueryContext(ctx, `SELECT data FROM state WHERE key = $1`, laneLateRowsKey)
@@ -454,7 +465,9 @@ func laneLateRows(ctx context.Context, q queryer) (uint64, error) {
 // LaneLateRows returns how many row inserts so far were late (markLateRows). A floor writer reads it
 // before it computes and passes it to InsertLaneFloors.
 func (s *SQL) LaneLateRows(ctx context.Context) (uint64, error) {
-	return laneLateRows(ctx, s.db)
+	count, err := laneLateRows(ctx, s.db)
+
+	return count, asStorageError(err, "read the late lane map rows count")
 }
 
 // sameRows compares a retry with the rows already stored for a block.
@@ -812,16 +825,8 @@ func (s *SQL) InsertLaneFloors(ctx context.Context, anchorBlockID uint32, lateRo
 	err = s.db.RetryTx(ctx, nil, func(tx *sql.Tx) error {
 		return s.insertLaneFloorsTx(ctx, tx, anchorBlockID, lateRows, floors)
 	})
-	if err != nil {
-		var typed *errors.Error
-		if errors.As(err, &typed) {
-			return err
-		}
 
-		return errors.NewStorageError("lane floor insert at anchor block %d", anchorBlockID, err)
-	}
-
-	return nil
+	return asStorageError(err, "lane floor insert at anchor block %d", anchorBlockID)
 }
 
 // insertLaneFloorsTx is InsertLaneFloors' transaction.
@@ -1174,7 +1179,7 @@ func (s *SQL) InsertLaneConversionSegment(ctx context.Context, seg lane.Conversi
 	defer func() { _ = tx.Rollback() }()
 
 	if err = s.lockLaneWrite(ctx, tx, laneSegmentLockClass, 0); err != nil {
-		return err
+		return asStorageError(err, "take the lane conversion lock")
 	}
 
 	segments, err := querySegments(ctx, tx)
@@ -1295,7 +1300,7 @@ func (s *SQL) InsertLaneConversionBlocks(ctx context.Context, segment uint32, bl
 	defer func() { _ = tx.Rollback() }()
 
 	if err = s.lockLaneWrite(ctx, tx, laneSegmentLockClass, 0); err != nil {
-		return err
+		return asStorageError(err, "take the lane conversion lock")
 	}
 
 	seg, complete, err := segmentState(ctx, tx, segment)
@@ -1547,7 +1552,7 @@ func (s *SQL) CompleteLaneConversionSegment(ctx context.Context, segment uint32,
 	defer func() { _ = tx.Rollback() }()
 
 	if err = s.lockLaneWrite(ctx, tx, laneSegmentLockClass, 0); err != nil {
-		return err
+		return asStorageError(err, "take the lane conversion lock")
 	}
 
 	seg, complete, err := segmentState(ctx, tx, segment)
