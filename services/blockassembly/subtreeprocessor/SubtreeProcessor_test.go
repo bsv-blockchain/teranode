@@ -5567,32 +5567,66 @@ func TestPlaceNodeAt_FailedRotation(t *testing.T) {
 }
 
 // A failed allocation of the replacement subtree leaves nothing chained, so a retry cannot chain
-// the same subtree twice.
-func TestProcessCompleteSubtree_FailedAllocationChainsNothing(t *testing.T) {
-	stp, _, _, _ := newResetWALTestProcessor(t, false)
+// the same subtree twice. A failed send comes after the chaining: the subtree is chained once, a new
+// empty one is open, and a retry finds room instead of chaining it again.
+func TestProcessCompleteSubtree_FailedAllocationOrSendChainsAtMostOnce(t *testing.T) {
+	t.Run("allocation fails", func(t *testing.T) {
+		stp, _, _, _ := newResetWALTestProcessor(t, false)
 
-	// a height of 63 makes the leaf count negative, which newSubtree rejects
-	odd, err := subtreepkg.NewTreeByLeafCount(4)
-	require.NoError(t, err)
-	require.NoError(t, odd.AddCoinbaseNode())
+		// a height of 63 makes the leaf count negative, which newSubtree rejects
+		odd, err := subtreepkg.NewTreeByLeafCount(4)
+		require.NoError(t, err)
+		require.NoError(t, odd.AddCoinbaseNode())
 
-	for i := range 3 {
-		require.NoError(t, odd.AddSubtreeNode(subtreepkg.Node{Hash: chainhash.HashH([]byte{byte(i)}), Fee: 1, SizeInBytes: 1}))
-	}
+		for i := range 3 {
+			require.NoError(t, odd.AddSubtreeNode(subtreepkg.Node{Hash: chainhash.HashH([]byte{byte(i)}), Fee: 1, SizeInBytes: 1}))
+		}
 
-	odd.Height = 63
+		odd.Height = 63
 
-	stp.currentSubtree.Store(odd)
+		stp.currentSubtree.Store(odd)
 
-	inBlock := stp.subtreesInBlock
+		inBlock := stp.subtreesInBlock
 
-	for range 2 {
-		require.Error(t, stp.processCompleteSubtree(true))
+		for range 2 {
+			require.Error(t, stp.processCompleteSubtree(true))
 
-		require.Empty(t, stp.chainedSubtrees)
-		require.Zero(t, stp.chainedSubtreeCount.Load())
-		require.Zero(t, stp.chainedSubtreesTotalSize.Load())
-		require.Equal(t, inBlock, stp.subtreesInBlock)
-		require.Same(t, odd, stp.currentSubtree.Load())
-	}
+			require.Empty(t, stp.chainedSubtrees)
+			require.Zero(t, stp.chainedSubtreeCount.Load())
+			require.Zero(t, stp.chainedSubtreesTotalSize.Load())
+			require.Equal(t, inBlock, stp.subtreesInBlock)
+			require.Same(t, odd, stp.currentSubtree.Load())
+		}
+	})
+
+	t.Run("send fails", func(t *testing.T) {
+		stp, _, _, _ := newResetWALTestProcessor(t, false)
+		stp.newSubtreeChan = make(chan NewSubtreeRequest) // nobody reads: the send waits for the context
+
+		cancelled, cancel := context.WithCancel(context.Background())
+		cancel()
+		stp.processorCtx.Store(&cancelled)
+
+		full := installFullOpenSubtree(t, stp)
+		inBlock := stp.subtreesInBlock
+
+		require.ErrorContains(t, stp.processCompleteSubtree(true), "cancelled while sending subtree")
+
+		require.Len(t, stp.chainedSubtrees, 1)
+		require.Same(t, full, stp.chainedSubtrees[0], "the subtree is chained once")
+		require.Equal(t, 4, full.Length(), "nothing is lost from it")
+		require.EqualValues(t, 1, stp.chainedSubtreeCount.Load())
+		require.Equal(t, full.SizeInBytes, stp.chainedSubtreesTotalSize.Load())
+		require.Equal(t, inBlock+1, stp.subtreesInBlock)
+
+		open := stp.currentSubtree.Load()
+		require.NotSame(t, full, open)
+		require.Zero(t, open.Length())
+		require.Equal(t, 4, open.Size(), "the new subtree has the leaf count")
+
+		// the subtree has room, so a later add does not chain the same one again
+		require.NoError(t, stp.rotateFullOpenSubtree(true))
+		require.Len(t, stp.chainedSubtrees, 1)
+		require.Same(t, open, stp.currentSubtree.Load())
+	})
 }
