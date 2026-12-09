@@ -920,13 +920,18 @@ func (w *nettedWrite) markExisting(run *chunkRun) {
 // checkExistedLanes refuses, under strict lane input, a transaction found stored whose input spends
 // an output of another transaction of this chunk. An earlier round netted that input, so no spend
 // checked it, where the transaction's own replay checks the coin's journal row. Its inputs from
-// outside the chunk were spent, and checked, in the round that found it stored.
+// outside the chunk were spent, and checked, in the round that found it stored. One query checks
+// the whole chunk.
 func (w *nettedWrite) checkExistedLanes(ctx context.Context, dbTx pgx.Tx, run *chunkRun) error {
 	if !w.s.laneStrict() {
 		return nil
 	}
 
-	var inChunk map[chainhash.Hash]struct{}
+	var (
+		inChunk map[chainhash.Hash]struct{}
+		spends  []*utxo.Spend
+		owners  []int
+	)
 
 	for k, it := range run.its {
 		if run.st[k] != chunkExisted {
@@ -941,33 +946,32 @@ func (w *nettedWrite) checkExistedLanes(ctx context.Context, dbTx pgx.Tx, run *c
 			}
 		}
 
-		var spends []*utxo.Spend
-
 		for _, in := range it.tx.Inputs {
 			parent := in.PreviousTxIDChainHash()
 			if _, ok := inChunk[*parent]; ok {
 				spends = append(spends, &utxo.Spend{TxID: parent, Vout: in.PreviousTxOutIndex})
+				owners = append(owners, k)
 			}
 		}
+	}
 
-		if len(spends) == 0 {
+	refused, err := w.s.refusedSpendLanes(ctx, dbTx, spends)
+	if err != nil {
+		return err
+	}
+
+	for _, i := range refused {
+		k := owners[i]
+		if run.st[k] == chunkFailed {
 			continue
-		}
-
-		laneErr := w.s.checkSpendLanes(ctx, dbTx, spends)
-		if laneErr == nil {
-			continue
-		}
-
-		if !utxo.IsLaneParentMissing(laneErr) {
-			return laneErr
 		}
 
 		// It stays refused for the rest of this attempt, as a refused spend does (reprobeRefused).
 		run.forcedExisted[k] = false
 		run.spendFailed[k] = true
 		run.st[k] = chunkFailed
-		run.res[k] = utxo.SpendAndCreateMultiResult{Status: utxo.MultiTxFailed, Err: laneErr}
+		run.res[k] = utxo.SpendAndCreateMultiResult{Status: utxo.MultiTxFailed,
+			Err: utxo.NewLaneParentMissingError(spends[i].TxID, spends[i].Vout)}
 	}
 
 	return nil

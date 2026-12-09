@@ -1337,13 +1337,31 @@ func LaneStrictRefusesAParentWithoutAPosition(t *testing.T, db utxostore.Store, 
 
 		setStrict(true)
 
+		// A second stored pair whose parent holds a position, in the same list, is not refused.
+		setStrict(false)
+
+		grand2 := multiSpend(t, 14, []*bt.Tx{root1}, []uint32{0}, 1)
+		_, _, err = db.SpendAndCreate(ctx, grand2, 901, utxostore.WithCreateOnly(), utxostore.WithLanePosition(lane.Pack(5, 61_022)))
+		require.NoError(t, err)
+
+		parent2 := multiSpend(t, 15, []*bt.Tx{grand2}, []uint32{0}, 2)
+		_, _, err = db.SpendAndCreate(ctx, parent2, 901, utxostore.WithLanePosition(lane.Pack(5, 61_023)))
+		require.NoError(t, err)
+
+		child2 := multiSpend(t, 16, []*bt.Tx{parent2}, []uint32{0}, 1)
+		_, _, err = db.SpendAndCreate(ctx, child2, 901, utxostore.WithLanePosition(lane.Pack(5, 61_024)))
+		require.NoError(t, err)
+
+		setStrict(true)
+
 		requireRefused(t, child, utxostore.WithLanePosition(lane.Pack(5, 61_021)))
 
 		for attempt := 0; attempt < 2; attempt++ {
-			results, err := db.SpendAndCreateMulti(ctx, []*bt.Tx{parent, child}, 901)
+			results, err := db.SpendAndCreateMulti(ctx, []*bt.Tx{parent, child, parent2, child2}, 901)
 			if err == nil {
-				require.Len(t, results, 2)
+				require.Len(t, results, 4)
 				require.Equal(t, utxostore.MultiTxFailed, results[1].Status, "attempt %d", attempt)
+				require.NotEqual(t, utxostore.MultiTxFailed, results[3].Status, "attempt %d: %v", attempt, results[3].Err)
 				err = results[1].Err
 			}
 

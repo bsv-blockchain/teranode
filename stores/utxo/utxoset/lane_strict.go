@@ -46,16 +46,20 @@ func spendsFailed(spends []*utxo.Spend, failures, n int, first error) error {
 
 // spendLanesSQL is the 1-based place in its arrays of the first spend whose coin, live or taken into
 // the spend journal by its current spender, holds no valid lane position (lane.Valid).
-var spendLanesSQL = `SELECT k.n
+var spendLanesSQL = refusedSpendLanesSQL + `
+ ORDER BY k.n
+ LIMIT 1`
+
+// refusedSpendLanesSQL is the 1-based place in its arrays of every spend whose coin, live or taken
+// into the spend journal by its current spender, holds no valid lane position (lane.Valid).
+var refusedSpendLanesSQL = `SELECT k.n
   FROM unnest($1::uuid[], $2::bytea[]) WITH ORDINALITY AS k(ukey, txid, n)
  WHERE EXISTS (SELECT 1 FROM utxo u
                 WHERE u.leaf = (get_byte(k.txid, 0) & 7)::smallint AND u.ukey = k.ukey AND u.txid = k.txid
                   AND (u.lane_position IS NULL OR (u.lane_position & ` + laneMask + `) = 0))
     OR EXISTS (SELECT 1 FROM spend_journal j
                 WHERE j.ukey = k.ukey AND j.txid = k.txid
-                  AND (j.lane_position IS NULL OR (j.lane_position & ` + laneMask + `) = 0))
- ORDER BY k.n
- LIMIT 1`
+                  AND (j.lane_position IS NULL OR (j.lane_position & ` + laneMask + `) = 0))`
 
 // laneMask is lane.MaxPosition as SQL, the bits of a lane_position that must not all be zero.
 var laneMask = strconv.FormatUint(lane.MaxPosition, 10)
@@ -145,6 +149,60 @@ var storedParentLanesSQL = `SELECT k.n
                       AND (x.lane_position & ` + laneMask + `) <> 0)
  ORDER BY k.n
  LIMIT 1`
+
+// refusedSpendLanes returns the index in spends of every spend whose coin, live or in the spend
+// journal, holds no valid lane position, in ascending order, from one query: every spend on a
+// database without the coin column. Every spend must name its parent.
+func (s *Store) refusedSpendLanes(ctx context.Context, dbTx pgx.Tx, spends []*utxo.Spend) ([]int, error) {
+	if len(spends) == 0 {
+		return nil, nil
+	}
+
+	if !s.laneCoinColumn {
+		all := make([]int, len(spends))
+		for i := range spends {
+			all[i] = i
+		}
+
+		return all, nil
+	}
+
+	ukeys := make([][16]byte, len(spends))
+	txids := make([][]byte, len(spends))
+
+	for i, sp := range spends {
+		ukeys[i] = Pack(sp.TxID[:], sp.Vout)
+		txids[i] = sp.TxID[:]
+	}
+
+	rows, err := dbTx.Query(ctx, refusedSpendLanesSQL+"\n ORDER BY k.n", ukeys, txids)
+	if err != nil {
+		return nil, errors.NewStorageError("[utxoset][SpendAndCreateMulti] reading the lane positions of %d coins", len(spends), err)
+	}
+
+	defer rows.Close()
+
+	var refused []int
+
+	for rows.Next() {
+		var n int64
+		if err := rows.Scan(&n); err != nil {
+			return nil, errors.NewStorageError("[utxoset][SpendAndCreateMulti] scanning a coin without a lane position", err)
+		}
+
+		if n < 1 || int(n) > len(spends) {
+			return nil, errors.NewProcessingError("[utxoset][SpendAndCreateMulti] the check named place %d of %d coins", n, len(spends))
+		}
+
+		refused = append(refused, int(n-1))
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, errors.NewStorageError("[utxoset][SpendAndCreateMulti] reading the lane positions of %d coins", len(spends), err)
+	}
+
+	return refused, nil
+}
 
 // rowQuerier is a pool or a database transaction.
 type rowQuerier interface {
