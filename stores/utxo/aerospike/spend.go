@@ -1266,12 +1266,14 @@ func (s *Store) resolveSpendCompletions(ctx context.Context, tx *bt.Tx, items []
 			// on the next ErrTxNotFound item in this batch. rollbackPartialSpends
 			// does not read this memo at all; it always probes fresh.
 			if !result.spenderChecked {
-				if _, getErr := s.Get(ctx, tx.TxIDChainHash(), fields.Fee); getErr == nil {
+				// An unfinished record (utxo.UnfinishedListWriter) is not a validated transaction:
+				// its own spends may not have landed, so it blesses nothing.
+				if md, getErr := s.Get(ctx, tx.TxIDChainHash(), fields.Fee, fields.Creating); getErr == nil && !md.Creating {
 					s.logger.Warnf("[Validate][%s] parent tx not found, but tx already exists in store, assuming already blessed", tx.TxID())
 
 					result.spenderExists = true
 					result.spenderChecked = true
-				} else if errors.Is(getErr, errors.ErrTxNotFound) {
+				} else if getErr == nil || errors.Is(getErr, errors.ErrTxNotFound) {
 					result.spenderChecked = true
 				}
 			}

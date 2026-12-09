@@ -53,8 +53,11 @@ type UnfinishedListWriter interface {
 	FinishFoundUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash.Hash) error
 	// UnwindUnfinished removes the records of txs that are still unfinished: every input's spend
 	// they own is reversed, the claims their parents hold for them included, then the record is
-	// deleted. A finished or missing record is left alone.
+	// deleted. A finished or missing record is left alone, and so is one holding a claim of a
+	// transaction outside txs whose record is finished.
 	UnwindUnfinished(ctx context.Context, txs []*bt.Tx, txids []chainhash.Hash) error
+	// RecordFinished reports whether txid has a record that is not unfinished.
+	RecordFinished(ctx context.Context, txid chainhash.Hash) (bool, error)
 }
 
 // asUnfinishedListWriter returns s as an UnfinishedListWriter that nets lists above the checkpoint.
@@ -150,7 +153,7 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 			md, spends, err := s.SpendAndCreate(callCtx, txs[i], blockHeight, lanes.options(i, items.option(i), requireParentOutputs)...)
 			lanes.created(i, err == nil)
 			results[i] = levelResult(md, spends, err)
-			refused[i] = results[i].Status == MultiTxFailed && nettedRefused(err, spends)
+			refused[i] = results[i].Status == MultiTxFailed && nettedRefused(callCtx, w, err, spends)
 
 			return
 		}
@@ -209,7 +212,7 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 				finished[i] = true
 				results[i] = SpendAndCreateMultiResult{Status: MultiTxExisted, Spends: spends}
 			default:
-				refused[i] = nettedRefused(err, spends)
+				refused[i] = nettedRefused(callCtx, w, err, spends)
 				results[i] = SpendAndCreateMultiResult{Status: MultiTxFailed, Meta: results[i].Meta, Spends: spends, Err: err}
 			}
 		})
@@ -261,7 +264,7 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 			spends := alignedSpends(txs[i], txids[i], inputs[i], got, lanes, txids, parentsInList[i])
 
 			if err != nil {
-				refused[i] = nettedRefused(err, got)
+				refused[i] = nettedRefused(callCtx, w, err, got)
 				results[i] = SpendAndCreateMultiResult{Status: MultiTxFailed, Meta: results[i].Meta, Spends: spends, Err: err}
 
 				return
@@ -365,7 +368,7 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 			}
 
 			if err != nil {
-				refused[i] = nettedRefused(err, got)
+				refused[i] = nettedRefused(callCtx, w, err, got)
 				results[i] = SpendAndCreateMultiResult{Status: MultiTxFailed, Meta: results[i].Meta, Spends: results[i].Spends, Err: err}
 
 				return
@@ -381,11 +384,10 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 		markChainedParentFailed(role, parentsInList, txids, results)
 	}
 
-	// Unwind every chained transaction that did not come through and whose record this call wrote
-	// unfinished (or may have, when its create failed), before any parent is finished. A record
-	// found existing is never unwound here: a child of it may already be finished, holding a claim
-	// it backs.
-	if err := unwindNetted(ctx, w, bound, txs, txids, parentsInList, lanes, role, results, createdUnfinished, refused, finished); err != nil {
+	// Unwind every dead transaction's unfinished record, whether this call wrote it or an earlier
+	// write left it, before any parent is finished, so a refusal that holds does not leave a record
+	// no repeat can finish.
+	if err := unwindNetted(ctx, w, bound, txs, txids, parentsInList, lanes, role, results, refused, finished); err != nil {
 		// Nothing is finished: a repeat of the list finds the records and goes level by level.
 		for i := range txs {
 			if role[i] == nettedChained && !finished[i] && results[i].Status == MultiTxCreated {
@@ -455,13 +457,16 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 	return results, err
 }
 
-// unwindNetted unwinds every chained transaction this call created unfinished, did not finish, and
-// that is dead: the store refused one of its spends outright, or a parent of it in the list is dead.
-// Another writer of a dead transaction is refused the same way, so it cannot finish the record while
-// the unwind reverses its spends. Every other failure (a cancel, a timeout, a create or claim write
-// that failed) leaves the record unfinished, as a crash would, for the caller's fallback to finish.
+// unwindNetted unwinds the unfinished record of every root or chained transaction that did not come
+// through and is dead: the store refused one of its spends for good (nettedRefused), or a parent of it
+// in the list is dead. The record may be this call's or one an earlier write left, which a repeat
+// meets as a root or a found record; UnwindUnfinished leaves a missing or finished record alone.
+// Another writer of a dead transaction meets the same refusal, or a dead parent's unfinished record,
+// so it cannot finish the record while the unwind reverses its spends. Every other failure (a
+// cancel, a timeout, a refusal that can clear, a create or claim write that failed) leaves the record
+// unfinished, as a crash would, for the caller's fallback to finish.
 func unwindNetted(ctx context.Context, w UnfinishedListWriter, bound time.Duration, txs []*bt.Tx, txids []chainhash.Hash, parentsInList [][]int,
-	lanes *listLanes, role []uint8, results []SpendAndCreateMultiResult, createdUnfinished, refused, finished []bool) error {
+	lanes *listLanes, role []uint8, results []SpendAndCreateMultiResult, refused, finished []bool) error {
 	var unwind []int
 
 	dead := make([]bool, len(txs))
@@ -480,7 +485,7 @@ func unwindNetted(ctx context.Context, w UnfinishedListWriter, bound time.Durati
 			}
 		}
 
-		if dead[i] && role[i] == nettedChained && createdUnfinished[i] {
+		if dead[i] {
 			unwind = append(unwind, i)
 		}
 	}
@@ -692,21 +697,50 @@ func nettedStopped(ctx context.Context, lanes *listLanes, role []uint8, results 
 	return results, errors.NewProcessingError("SpendAndCreateMulti: the list stopped before it was written")
 }
 
-// nettedRefused reports whether a failed spend was refused outright, so a concurrent writer of the
-// same transaction is refused too. A locked or creating parent is refused only for now, and a
-// timeout, an unavailable store or a cancel refused nothing.
-func nettedRefused(err error, spends []*Spend) bool {
-	if !RefusedSpend(err, spends) {
-		return false
-	}
+// nettedRefused reports whether a failed spend was refused for good, so every later writer of the
+// same transaction is refused too and nothing can finish its record while an unwind runs.
+func nettedRefused(ctx context.Context, w UnfinishedListWriter, err error, spends []*Spend) bool {
+	return RefusedSpend(err, spends) && refusedForGood(ctx, w, spends)
+}
 
+// refusedForGood reports whether an input's refusal holds for every writer from now on: its output is
+// spent by a transaction whose record is finished, its parent is conflicting, or its utxo hash does
+// not match. A locked, creating or frozen parent, a missing parent, a spender whose own validation
+// may still roll back, and an answer the store could not read can all clear.
+func refusedForGood(ctx context.Context, w UnfinishedListWriter, spends []*Spend) bool {
 	for _, sp := range spends {
-		if sp != nil && sp.Err != nil && (errors.Is(sp.Err, errors.ErrTxLocked) || errors.Is(sp.Err, errors.ErrTxCreating)) {
-			return false
+		if sp == nil || sp.Err == nil {
+			continue
+		}
+
+		switch {
+		case errors.Is(sp.Err, errors.ErrUtxoHashMismatch), errors.Is(sp.Err, errors.ErrTxConflicting):
+			return true
+		case errors.Is(sp.Err, errors.ErrSpent) && sp.ConflictingTxID != nil:
+			if finished, err := w.RecordFinished(ctx, *sp.ConflictingTxID); err == nil && finished {
+				return true
+			}
 		}
 	}
 
-	return !errors.Is(err, errors.ErrTxLocked) && !errors.Is(err, errors.ErrTxCreating)
+	return false
+}
+
+// UnwindRefusedUnfinished unwinds tx's unfinished record when its spends were refused for good
+// (refusedForGood), so the caller can create the transaction in its place, as the validator creates
+// a block's double spend as conflicting. It reports whether it unwound. A store that writes no
+// unfinished records, or a refusal that can clear, unwinds nothing.
+func UnwindRefusedUnfinished(ctx context.Context, s Store, tx *bt.Tx, spends []*Spend) (bool, error) {
+	w, ok := As[UnfinishedListWriter](s)
+	if !ok || !refusedForGood(ctx, w, spends) {
+		return false, nil
+	}
+
+	if err := w.UnwindUnfinished(ctx, []*bt.Tx{tx}, []chainhash.Hash{*tx.TxIDChainHash()}); err != nil {
+		return false, err
+	}
+
+	return true, nil
 }
 
 func anyInput(inputs []bool) bool {

@@ -3,6 +3,7 @@ package aerospike
 import (
 	"context"
 	"encoding/binary"
+	"slices"
 	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
@@ -357,11 +358,13 @@ func (s *Store) FinishUnfinished(ctx context.Context, txids []chainhash.Hash) []
 	return errs
 }
 
-// UnwindUnfinished implements utxo.UnfinishedListWriter. It reads which records still hold the
-// creating bin, reverses every input's spend those transactions own (the ownership check of the
-// unspend leaves an output another transaction spent as it is, and a parent that has no record is
-// skipped), the claims their parents hold for them included, and only then deletes each record, if it
-// still holds the bin. A failure leaves the rest for a repeat, which finds the same records unfinished.
+// UnwindUnfinished implements utxo.UnfinishedListWriter. It reads which records are still unfinished
+// (the shape unfinishedFilter matches), reverses every input's spend those transactions own (the
+// ownership check of the unspend leaves an output another transaction spent as it is, and a parent
+// that has no record is skipped), the claims their parents hold for them included, and only then
+// deletes each record, if it is still unfinished. A record holding a claim of a transaction outside
+// txs whose record is finished is left whole, so that transaction keeps the output it spent. A
+// failure leaves the rest for a repeat, which finds the same records unfinished.
 func (s *Store) UnwindUnfinished(ctx context.Context, txs []*bt.Tx, txids []chainhash.Hash) error {
 	if len(txs) != len(txids) {
 		return errors.NewProcessingError("[UnwindUnfinished] %d transactions for %d txids", len(txs), len(txids))
@@ -369,6 +372,12 @@ func (s *Store) UnwindUnfinished(ctx context.Context, txs []*bt.Tx, txids []chai
 
 	unfinished := make([]bool, len(txids))
 	readErrs := make([]error, len(txids))
+	outsideClaimants := make([][]chainhash.Hash, len(txids))
+
+	inSet := make(map[chainhash.Hash]bool, len(txids))
+	for _, id := range txids {
+		inSet[id] = true
+	}
 
 	s.forUnfinishedChunks(ctx, len(txids), readErrs, func(start, end int) {
 		records := make([]aerospike.BatchRecordIfc, 0, end-start)
@@ -383,7 +392,9 @@ func (s *Store) UnwindUnfinished(ctx context.Context, txs []*bt.Tx, txids []chai
 				continue
 			}
 
-			records = append(records, aerospike.NewBatchRead(policy, key, []string{fields.Creating.String()}))
+			records = append(records, aerospike.NewBatchRead(policy, key, []string{
+				fields.Creating.String(), fields.TotalExtraRecs.String(), fields.External.String(), fields.Utxos.String(),
+			}))
 		}
 
 		batchErr := s.batchOperate(boundedBatchPolicy(ctx, util.GetAerospikeBatchPolicy(s.settings)), records)
@@ -403,8 +414,10 @@ func (s *Store) UnwindUnfinished(ctx context.Context, txs []*bt.Tx, txids []chai
 			case batchErr != nil && rec.Record == nil:
 				readErrs[k] = batchErr
 			case rec.Record != nil:
-				creating, _ := rec.Record.Bins[fields.Creating.String()].(bool)
-				unfinished[k] = creating
+				unfinished[k] = unfinishedShape(rec.Record.Bins)
+				if unfinished[k] {
+					outsideClaimants[k] = claimantsOutside(rec.Record.Bins, inSet)
+				}
 			}
 		}
 	})
@@ -412,6 +425,20 @@ func (s *Store) UnwindUnfinished(ctx context.Context, txs []*bt.Tx, txids []chai
 	for k, err := range readErrs {
 		if err != nil {
 			return errors.NewStorageError("[UnwindUnfinished] reading %s failed", txids[k], err)
+		}
+	}
+
+	for k, claimants := range outsideClaimants {
+		for _, claimant := range claimants {
+			finished, err := s.RecordFinished(ctx, claimant)
+			if err != nil {
+				return errors.NewStorageError("[UnwindUnfinished] reading %s, a claimant of %s, failed", claimant, txids[k], err)
+			}
+
+			if finished {
+				unfinished[k] = false
+				break
+			}
 		}
 	}
 
@@ -477,6 +504,55 @@ func (s *Store) UnwindUnfinished(ctx context.Context, txs []*bt.Tx, txids []chai
 	}
 
 	return g.Wait()
+}
+
+// unfinishedShape reports whether bins, a record's creating, extra-record and external bins, are those
+// of a record CreateUnfinished leaves, as unfinishedFilter matches it.
+func unfinishedShape(bins aerospike.BinMap) bool {
+	creating, _ := bins[fields.Creating.String()].(bool)
+	extra, _ := bins[fields.TotalExtraRecs.String()].(int)
+	external, _ := bins[fields.External.String()].(bool)
+
+	return creating && extra == 0 && !external
+}
+
+// claimantsOutside returns the spenders named in bins' utxos entries that are not in inSet. Every
+// spent output of an unfinished record is a claim, since a spend refuses the record.
+func claimantsOutside(bins aerospike.BinMap, inSet map[chainhash.Hash]bool) []chainhash.Hash {
+	utxos, _ := bins[fields.Utxos.String()].([]interface{})
+
+	var outside []chainhash.Hash
+
+	for _, u := range utxos {
+		entry, _ := u.([]byte)
+		if len(entry) < 32+32 {
+			continue
+		}
+
+		var spender chainhash.Hash
+
+		copy(spender[:], entry[32:64])
+
+		if !inSet[spender] && !slices.Contains(outside, spender) {
+			outside = append(outside, spender)
+		}
+	}
+
+	return outside
+}
+
+// RecordFinished implements utxo.UnfinishedListWriter.
+func (s *Store) RecordFinished(ctx context.Context, txid chainhash.Hash) (bool, error) {
+	md, err := s.Get(ctx, &txid, fields.Creating)
+
+	switch {
+	case errors.Is(err, errors.ErrTxNotFound):
+		return false, nil
+	case err != nil:
+		return false, err
+	default:
+		return !md.Creating, nil
+	}
 }
 
 // FinishFoundUnfinished implements utxo.UnfinishedListWriter. A spend refuses an unfinished record,

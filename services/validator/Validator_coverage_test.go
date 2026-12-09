@@ -464,18 +464,62 @@ func XTestValidator_ValidateInternal_SpendUtxosError_WithConflicting(t *testing.
 	mockStore.AssertExpectations(t)
 }
 
+// unfinishedListStore is a mock store that writes unfinished records (utxo.UnfinishedListWriter).
+// Only the two methods the validator's conflicting-create path calls are mocked.
+type unfinishedListStore struct {
+	*utxo.MockUtxostore
+}
+
+func (s *unfinishedListStore) NetsAboveCheckpoint() bool { return true }
+
+func (s *unfinishedListStore) UnfinishedRecordFits(*bt.Tx) bool { return true }
+
+func (s *unfinishedListStore) CreateUnfinished(context.Context, *bt.Tx, uint32, ...utxo.CreateOption) (*meta.Data, error) {
+	return nil, errors.NewProcessingError("not used")
+}
+
+func (s *unfinishedListStore) WriteClaims(_ context.Context, parents []*bt.Tx, _ [][]utxo.PrefilledSpend, _ uint32, _ bool) []error {
+	return make([]error, len(parents))
+}
+
+func (s *unfinishedListStore) SpendInputs(context.Context, *bt.Tx, uint32, uint64, []bool, utxo.IgnoreFlags) ([]*utxo.Spend, error) {
+	return nil, errors.NewProcessingError("not used")
+}
+
+func (s *unfinishedListStore) FinishUnfinished(_ context.Context, txids []chainhash.Hash) []error {
+	return make([]error, len(txids))
+}
+
+func (s *unfinishedListStore) FinishFoundUnfinished(context.Context, *bt.Tx, chainhash.Hash) error {
+	return nil
+}
+
+func (s *unfinishedListStore) UnwindUnfinished(ctx context.Context, txs []*bt.Tx, txids []chainhash.Hash) error {
+	return s.Called(ctx, txs, txids).Error(0)
+}
+
+func (s *unfinishedListStore) RecordFinished(ctx context.Context, txid chainhash.Hash) (bool, error) {
+	args := s.Called(ctx, txid)
+
+	return args.Bool(0), args.Error(1)
+}
+
 func TestValidator_ValidateInternal_CreateConflicting_TxAlreadyExists(t *testing.T) {
 	// The existing record is marked conflicting whatever its lane position, so this path reads none.
-	// An unfinished record is neither this transaction validated nor a conflicting one: it is
-	// refused and left unmarked, for the list's repeat to resolve.
+	// An unfinished record is unwound and the tx created conflicting when its double spender is
+	// finished; otherwise it is refused and left unmarked, for the block's retry.
 	for _, tc := range []struct {
 		name       string
 		strict     bool
 		unfinished bool
+		// writer: the store writes unfinished records; winnerFinished: the double spender's record is finished.
+		writer, winnerFinished bool
 	}{
 		{name: "lane positions off"},
 		{name: "strict lane input", strict: true},
 		{name: "an unfinished record", unfinished: true},
+		{name: "an unfinished record whose double spender is still being validated", unfinished: true, writer: true},
+		{name: "an unfinished record whose double spender is finished", unfinished: true, writer: true, winnerFinished: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -488,7 +532,12 @@ func TestValidator_ValidateInternal_CreateConflicting_TxAlreadyExists(t *testing
 				tSettings.UtxoStore.SetLaneConversionFinished(true)
 			}
 
-			validator, err := New(ctx, logger, tSettings, mockStore, nil, nil, nil, nil, nil)
+			var store utxo.Store = mockStore
+			if tc.writer {
+				store = &unfinishedListStore{MockUtxostore: mockStore}
+			}
+
+			validator, err := New(ctx, logger, tSettings, store, nil, nil, nil, nil, nil)
 			require.NoError(t, err)
 			v := validator.(*Validator)
 
@@ -529,7 +578,17 @@ func TestValidator_ValidateInternal_CreateConflicting_TxAlreadyExists(t *testing
 			mockStore.On("SpendAndCreate", mock.Anything, tx, mock.Anything, mock.Anything).Return(nil, spends, errors.NewUtxoError("utxo error", errors.ErrUtxoError)).Once()
 
 			// CreateInUtxoStore returns ErrTxExists — tx was already validated via P2P
-			mockStore.On("SpendAndCreate", mock.Anything, tx, uint32(100), mock.Anything).Return(&meta.Data{}, nil, errors.NewTxExistsError("already exists"))
+			mockStore.On("SpendAndCreate", mock.Anything, tx, uint32(100), mock.Anything).Return(&meta.Data{}, nil, errors.NewTxExistsError("already exists")).Once()
+
+			if tc.writer {
+				mockStore.On("RecordFinished", mock.Anything, winner).Return(tc.winnerFinished, nil)
+			}
+
+			if tc.winnerFinished {
+				// The unfinished record is unwound, and the conflicting create then writes the tx.
+				mockStore.On("UnwindUnfinished", mock.Anything, []*bt.Tx{tx}, []chainhash.Hash{*tx.TxIDChainHash()}).Return(nil)
+				mockStore.On("SpendAndCreate", mock.Anything, tx, uint32(100), mock.Anything).Return(&meta.Data{}, nil, nil).Once()
+			}
 
 			// GetMeta succeeds — tx exists in store (not yet marked conflicting)
 			mockStore.On("GetMeta", mock.Anything, mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
@@ -546,7 +605,16 @@ func TestValidator_ValidateInternal_CreateConflicting_TxAlreadyExists(t *testing
 
 			require.Error(t, err)
 
+			if tc.winnerFinished {
+				require.True(t, errors.Is(err, errors.ErrTxConflicting), "expected ErrTxConflicting, got: %v", err)
+				mockStore.AssertNotCalled(t, "SetConflicting", mock.Anything, mock.Anything, mock.Anything)
+				mockStore.AssertExpectations(t)
+
+				return
+			}
+
 			if tc.unfinished {
+				mockStore.AssertNotCalled(t, "UnwindUnfinished", mock.Anything, mock.Anything, mock.Anything)
 				require.True(t, errors.Is(err, errors.ErrProcessing), "expected a processing error, got: %v", err)
 				require.False(t, errors.Is(err, errors.ErrTxConflicting), "an unfinished record was answered as conflicting: %v", err)
 				mockStore.AssertNotCalled(t, "SetConflicting", mock.Anything, mock.Anything, mock.Anything)

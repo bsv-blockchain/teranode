@@ -1511,13 +1511,29 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 						}
 
 						// An unfinished record (utxo.UnfinishedListWriter) is an above-checkpoint list's write that
-						// did not finish: it is neither this conflicting transaction nor a validated one. The
-						// block is retried, and the list's repeat unwinds or finishes it.
+						// did not finish: it is neither this conflicting transaction nor a validated one. When
+						// its spends are refused for good it is unwound, and this transaction is created as
+						// conflicting in its place; otherwise the block is retried.
 						if txMetaData.Creating {
-							err = errors.NewProcessingError("[Validate][%s] tx exists with an unfinished record; not marking it conflicting", txID)
+							unwound, unwindErr := utxo.UnwindRefusedUnfinished(decoupledCtx, v.utxoStore, tx, spentUtxos)
+							if unwindErr != nil || !unwound {
+								err = errors.NewProcessingError("[Validate][%s] tx exists with an unfinished record; not marking it conflicting", txID, unwindErr)
+								span.RecordError(err)
+
+								return nil, err
+							}
+
+							if txMetaData, utxoMapErr = v.CreateInUtxoStore(decoupledCtx, tx, blockHeight, true, false, conflictingCreateOpts...); utxoMapErr != nil {
+								err = errors.NewProcessingError("[Validate][%s] creating the tx as conflicting after unwinding its unfinished record failed", txID, utxoMapErr)
+								span.RecordError(err)
+
+								return nil, err
+							}
+
+							err = errors.NewTxConflictingError("[Validate][%s] tx is conflicting", txID, err)
 							span.RecordError(err)
 
-							return nil, err
+							return txMetaData, err
 						}
 
 						// No lane position is read here: under strict lane input a failed or missing read
