@@ -27,11 +27,13 @@ import (
 	"github.com/bsv-blockchain/go-chaincfg"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -744,21 +746,41 @@ func TestParentOutputsForValidation_ReadsA20FileByPosition(t *testing.T) {
 		require.Equal(t, whole, reads("whole"), "no parent was read whole")
 	})
 
-	// A coinbase parent's outputs are checked as any other parent's, so it is read by position too.
+	// A coinbase parent is read by position too, and with lane positions on the answers carry the
+	// parent's coinbase flag and lane position, as a whole read's do.
 	t.Run("a coinbase parent by position", func(t *testing.T) {
+		laneSettings := test.CreateBaseTestSettings(t)
+		laneSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+		laneStore, _ := newSharedTestStore(t, warnings, laneSettings, "&externalStore=file://"+dir)
+
 		parent := fanOutParent(t, outputs)
 		parent.LockTime = NextUniqueLockTime()
 		parent.Inputs[0].PreviousTxSatoshis = 1e9
 		parentHash := *parent.TxIDChainHash()
+		position := lane.Pack(7, 99)
 
-		_, err := store.Create(ctx, parent, 100, utxo.WithSetCoinbase(true))
+		_, err := laneStore.Create(ctx, parent, 100, utxo.WithSetCoinbase(true), utxo.WithLanePosition(position))
 		require.NoError(t, err)
 
 		indexed, whole := reads("indexed"), reads("whole")
 
-		requireAnswers(t, parent, lookup(t, parentHash, vouts...), vouts)
+		outpoints := make([]utxo.Outpoint, len(vouts))
+		for i, vout := range vouts {
+			outpoints[i] = utxo.Outpoint{TxID: parentHash, Vout: vout}
+		}
+
+		answers, err := laneStore.ParentOutputsForValidation(ctx, outpoints)
+		require.NoError(t, err)
+		requireAnswers(t, parent, answers, vouts)
 		require.Greater(t, reads("indexed"), indexed)
 		require.Equal(t, whole, reads("whole"), "no parent was read whole")
+
+		for i, vout := range vouts {
+			if vout <= last {
+				require.True(t, answers[i].IsCoinbase, "output %d", vout)
+				require.Equal(t, position, answers[i].LanePosition, "output %d", vout)
+			}
+		}
 	})
 
 	// The whole read re-hashes the file against the txid, and this file is no longer that transaction.
