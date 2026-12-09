@@ -291,6 +291,57 @@ func TestPrepareForkBlock_UnfinishedSetIsCancelledAndItsBuildEnded(t *testing.T)
 	}
 }
 
+// A reorg that declines before it reads the prepared sets (here: two blocks to move back) still has
+// the build of an unfinished set ended before the slow path allocates.
+func TestPrepareForkBlock_UnfinishedSetIsAwaitedAfterAnEarlyDecline(t *testing.T) {
+	f := newForkFixture(t)
+
+	allow := make(chan struct{})
+	cancelled := make(chan struct{})
+
+	unfinished := &forkPrepared{tip: *f.tip.Hash(), blocks: []chainhash.Hash{*f.block.Hash()}, done: make(chan struct{})}
+	unfinished.charge = &forkCharge{done: unfinished.done}
+	unfinished.cancel = func() {
+		close(cancelled)
+
+		go func() {
+			<-allow
+			close(unfinished.done)
+		}()
+	}
+
+	f.stp.preparedMu.Lock()
+	f.stp.preparedFork = append(f.stp.preparedFork, unfinished)
+	f.stp.preparedMu.Unlock()
+
+	returned := make(chan *reorgFastResult, 1)
+	go func() {
+		res, err := f.stp.reorgInPlace(context.Background(), []*model.Block{f.block, f.block}, []*model.Block{f.block}, nil)
+		if err != nil {
+			t.Errorf("reorgInPlace: %v", err)
+		}
+
+		returned <- res
+	}()
+
+	<-cancelled
+
+	select {
+	case <-returned:
+		require.FailNow(t, "the reorg declined while the build of the unfinished set was still running")
+	case <-time.After(100 * time.Millisecond): // a decline that does not wait returns in microseconds
+	}
+
+	close(allow)
+
+	select {
+	case res := <-returned:
+		require.Nil(t, res, "declined, so the slow path runs")
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "the reorg did not return after the build ended")
+	}
+}
+
 // A set prepared for other blocks than the reorg's is cancelled and charged as well: its allocation
 // can outlive the cancel, and an unfinished build has ended when the reorg goes on.
 func TestPrepareForkBlock_UnmatchedSetIsChargedAndItsBuildEnded(t *testing.T) {

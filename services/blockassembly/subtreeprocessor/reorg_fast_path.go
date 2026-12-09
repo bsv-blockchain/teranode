@@ -94,8 +94,10 @@ func (stp *SubtreeProcessor) reorgInPlace(ctx context.Context, moveBackBlocks, m
 
 	plan, reason := stp.planFastReorg(ctx, moveBackBlocks, moveForwardBlocks, moveBackConflicting)
 	if plan == nil {
-		// the sets prepared for the winners are no use to the slow path, which allocates next
+		// the sets prepared for the winners are no use to the slow path, which allocates next: their
+		// builds are cancelled and ended first, as the take does, for a decline before the take too
 		stp.releaseForkPrepared()
+		_, _ = stp.retiredForkBytes(context.Background(), reorgGCCycles(), nil)
 		stp.declineFastPath(reason)
 
 		return nil, nil
