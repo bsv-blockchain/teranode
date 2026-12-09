@@ -118,22 +118,30 @@ func TestHTTPHandlerPath_LegacyOctetStream_BackwardCompat(t *testing.T) {
 	}
 }
 
-// TestUnconfirmedParentsAtCandidateHeight_WireRoundTrip pins the
-// client-build → wire → server-reconstruction path for the
-// unconfirmed_parents_at_candidate_height flag set by the block-validation
-// paths (subtreevalidation's CheckBlockSubtrees and the legacy
-// CheckSubtreeFromBlock branch). A silently-dropped flag would reintroduce the
-// bad-txns-unconfirmed-input-in-block wedge on deployments with a remote
-// validator, so the mapping on both sides is pinned here.
-func TestUnconfirmedParentsAtCandidateHeight_WireRoundTrip(t *testing.T) {
-	t.Run("set flag survives build, marshal, and reconstruction", func(t *testing.T) {
-		opts := ProcessOptions(WithUnconfirmedParentsAtCandidateHeight(true))
+// TestValidateRequest_FlagWireRoundTrip pins the client-build, marshal and
+// server-reconstruction path for each boolean option a block or catch-up path sets
+// on a remote validator. A flag the wire drops is silently false on the server.
+func TestValidateRequest_FlagWireRoundTrip(t *testing.T) {
+	cases := []struct {
+		name string
+		set  Option
+		read func(*Options) bool
+	}{
+		// CheckBlockSubtrees and the legacy CheckSubtreeFromBlock branch.
+		{"unconfirmed parents at candidate height", WithUnconfirmedParentsAtCandidateHeight(true),
+			func(o *Options) bool { return o.UnconfirmedParentsAtCandidateHeight }},
+		// The below-checkpoint fast path on the netsync leg.
+		{"skip script validation", WithSkipScriptValidation(true),
+			func(o *Options) bool { return o.SkipScriptValidation }},
+		{"outpoint only spend", WithOutpointOnlySpend(true),
+			func(o *Options) bool { return o.OutpointOnlySpend }},
+		// Every block path: a block's child must spend a parent whose unlock never landed.
+		{"ignore locked", WithIgnoreLocked(true),
+			func(o *Options) bool { return o.IgnoreLocked }},
+	}
 
-		req := buildValidateTxRequest([]byte{1, 2, 3}, 1730003, opts)
-		require.NotNil(t, req.UnconfirmedParentsAtCandidateHeight)
-		require.True(t, *req.UnconfirmedParentsAtCandidateHeight)
-
-		bytesOut, err := proto.Marshal(req)
+	roundTrip := func(t *testing.T, opts *Options) *Options {
+		bytesOut, err := proto.Marshal(buildValidateTxRequest([]byte{1, 2, 3}, 1730003, opts))
 		require.NoError(t, err)
 
 		got := &validator_api.ValidateTransactionRequest{}
@@ -141,71 +149,17 @@ func TestUnconfirmedParentsAtCandidateHeight_WireRoundTrip(t *testing.T) {
 
 		reconstructed, err := optionsFromValidateRequest(got)
 		require.NoError(t, err)
-		require.True(t, reconstructed.UnconfirmedParentsAtCandidateHeight)
-	})
 
-	t.Run("default stays false through the round-trip", func(t *testing.T) {
-		opts := ProcessOptions()
+		return reconstructed
+	}
 
-		req := buildValidateTxRequest([]byte{1, 2, 3}, 1730003, opts)
+	for _, tc := range cases {
+		t.Run(tc.name+"/set", func(t *testing.T) {
+			require.True(t, tc.read(roundTrip(t, ProcessOptions(tc.set))))
+		})
 
-		bytesOut, err := proto.Marshal(req)
-		require.NoError(t, err)
-
-		got := &validator_api.ValidateTransactionRequest{}
-		require.NoError(t, proto.Unmarshal(bytesOut, got))
-
-		reconstructed, err := optionsFromValidateRequest(got)
-		require.NoError(t, err)
-		require.False(t, reconstructed.UnconfirmedParentsAtCandidateHeight)
-	})
-}
-
-// TestSkipScriptValidationAndOutpointOnlySpend_WireRoundTrip pins the
-// client-build → wire → server-reconstruction path for skip_script_validation
-// (field 13) and outpoint_only_spend (field 14). Both flags are set by the
-// below-checkpoint fast path on the netsync leg; a silently-dropped flag
-// would cause the validator to perform full script validation and extend+spend
-// instead of the cheap outpoint-only path.
-func TestSkipScriptValidationAndOutpointOnlySpend_WireRoundTrip(t *testing.T) {
-	t.Run("both true survive build, marshal, and reconstruction", func(t *testing.T) {
-		opts := ProcessOptions(
-			WithSkipScriptValidation(true),
-			WithOutpointOnlySpend(true),
-		)
-
-		req := buildValidateTxRequest([]byte{1, 2, 3}, 500000, opts)
-		require.NotNil(t, req.SkipScriptValidation)
-		require.True(t, *req.SkipScriptValidation)
-		require.NotNil(t, req.OutpointOnlySpend)
-		require.True(t, *req.OutpointOnlySpend)
-
-		bytesOut, err := proto.Marshal(req)
-		require.NoError(t, err)
-
-		got := &validator_api.ValidateTransactionRequest{}
-		require.NoError(t, proto.Unmarshal(bytesOut, got))
-
-		reconstructed, err := optionsFromValidateRequest(got)
-		require.NoError(t, err)
-		require.True(t, reconstructed.SkipScriptValidation)
-		require.True(t, reconstructed.OutpointOnlySpend)
-	})
-
-	t.Run("both false survive round-trip (byte-identical to pre-existing behaviour)", func(t *testing.T) {
-		opts := ProcessOptions()
-
-		req := buildValidateTxRequest([]byte{1, 2, 3}, 500000, opts)
-
-		bytesOut, err := proto.Marshal(req)
-		require.NoError(t, err)
-
-		got := &validator_api.ValidateTransactionRequest{}
-		require.NoError(t, proto.Unmarshal(bytesOut, got))
-
-		reconstructed, err := optionsFromValidateRequest(got)
-		require.NoError(t, err)
-		require.False(t, reconstructed.SkipScriptValidation)
-		require.False(t, reconstructed.OutpointOnlySpend)
-	})
+		t.Run(tc.name+"/default", func(t *testing.T) {
+			require.False(t, tc.read(roundTrip(t, ProcessOptions())))
+		})
+	}
 }

@@ -21,12 +21,17 @@ import (
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
+	utxosql "github.com/bsv-blockchain/teranode/stores/utxo/sql"
+	"github.com/bsv-blockchain/teranode/test/utils/transactions"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/labstack/echo/v4"
+	"github.com/ordishs/gocore"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
 
 var (
@@ -693,4 +698,98 @@ func nettingSettings(t *testing.T) *settings.Settings {
 	tSettings.UtxoStore.UtxoStore = &url.URL{Scheme: "utxoset", Host: "localhost"}
 
 	return tSettings
+}
+
+// TestValidateTransaction_BlockPathSpendsLockedParent sends a block transaction to a remote
+// validator over the gRPC request, spending a parent whose two-phase-commit unlock never
+// landed. The block path ignores the lock; a request that drops it refuses the block for good.
+func TestValidateTransaction_BlockPathSpendsLockedParent(t *testing.T) {
+	cases := []struct {
+		name         string
+		ignoreLocked bool
+		wantErr      error
+	}{
+		{name: "block path: the child spends the locked parent", ignoreLocked: true},
+		{name: "lock not ignored: refused as locked", ignoreLocked: false, wantErr: errors.ErrTxLocked},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+
+			tSettings := test.CreateBaseTestSettings(t)
+			tSettings.Validator.TxLockedMaxRetries = 0
+
+			storeURL, err := url.Parse("sqlitememory:///block_path_locked_parent")
+			require.NoError(t, err)
+
+			store, err := utxosql.New(ctx, ulogger.TestLogger{}, tSettings, storeURL)
+			require.NoError(t, err)
+
+			const height = uint32(101)
+
+			require.NoError(t, store.SetBlockHeight(height-1))
+			require.NoError(t, store.SetMedianBlockTime(1700000000))
+
+			txs := transactions.CreateTestTransactionChainWithCount(t, 4)
+			parent, child := txs[1], txs[2]
+
+			// The parent was validated and delivered, but its unlock failed: still locked, not mined.
+			_, err = store.Create(ctx, parent, height, utxo.WithLocked(true))
+			require.NoError(t, err)
+
+			srv := NewServer(ulogger.TestLogger{}, tSettings, store, nil, nil, nil, nil, nil, nil)
+			srv.validator = &Validator{
+				logger:      ulogger.TestLogger{},
+				utxoStore:   store,
+				settings:    tSettings,
+				txValidator: NewTxValidator(ulogger.TestLogger{}, tSettings),
+				stats:       gocore.NewStat("validator"),
+			}
+
+			// The options CheckBlockSubtrees validates a block's transactions with.
+			opts := ProcessOptions(
+				WithSkipPolicyChecks(true),
+				WithInBlock(true),
+				WithCreateConflicting(true),
+				WithIgnoreLocked(tc.ignoreLocked),
+				WithCandidateBlockTime(1700000600),
+				WithCandidateParentMedianTime(1700000000),
+				WithUnconfirmedParentsAtCandidateHeight(true),
+				WithAddTXToBlockAssembly(false),
+			)
+
+			wire, err := proto.Marshal(buildValidateTxRequest(child.SerializeBytes(), height, opts))
+			require.NoError(t, err)
+
+			req := &validator_api.ValidateTransactionRequest{}
+			require.NoError(t, proto.Unmarshal(wire, req))
+
+			_, validateErr := srv.ValidateTransaction(ctx, req)
+
+			parentHash := *parent.TxIDChainHash()
+
+			utxoHash, err := util.UTXOHashFromInput(child.Inputs[0])
+			require.NoError(t, err)
+
+			spend, getErr := store.GetSpend(ctx, &utxo.Spend{
+				TxID:     &parentHash,
+				Vout:     child.Inputs[0].PreviousTxOutIndex,
+				UTXOHash: utxoHash,
+			})
+			require.NoError(t, getErr)
+
+			if tc.wantErr != nil {
+				require.ErrorIs(t, errors.UnwrapGRPC(validateErr), tc.wantErr)
+				require.Nil(t, spend.SpendingData, "a refused child must not spend the parent")
+
+				return
+			}
+
+			require.NoError(t, validateErr)
+			require.NotNil(t, spend.SpendingData, "the child must have spent the locked parent")
+			require.Equal(t, *child.TxIDChainHash(), *spend.SpendingData.TxID)
+		})
+	}
 }
