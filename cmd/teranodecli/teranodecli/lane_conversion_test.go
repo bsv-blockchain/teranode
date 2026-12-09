@@ -159,6 +159,10 @@ func TestRunLaneConversionRefusesWithoutWriting(t *testing.T) {
 			return []audit.Record{{Kind: "test", Own: lane.Pack(3, 8), BlockIDs: []uint32{0}, Parents: audit.ParentsPresent}}
 		},
 			wantErr: "numbered or filled", wantOut: "this build cannot complete a seeded store"},
+		{name: "a lane 255 record", extra: func(uint32) []audit.Record {
+			return []audit.Record{{Kind: "test", Own: lane.Pack(lane.BackfillLane, 2), Parents: audit.ParentsPresent}}
+		},
+			wantErr: "numbered or filled", wantOut: "only a numbering conversion assigns"},
 		// Position 9 is in no row of the first block, so the record is a fault.
 		{name: "a fault", extra: func(first uint32) []audit.Record {
 			return []audit.Record{{Kind: "test", Own: lane.Pack(3, 9), BlockIDs: []uint32{first}, Parents: audit.ParentsPresent}}

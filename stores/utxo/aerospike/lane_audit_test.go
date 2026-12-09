@@ -223,7 +223,7 @@ func TestAuditLaneCoverageOfAStoreSyncedAtShadow(t *testing.T) {
 		_, err = audit.Compare(ctx, laneAuditRowSource{11: {3: {5, 6}}}, tally, 0)
 		require.NoError(t, err)
 
-		found, err := tally.EmptySegmentGaps(false)
+		found, err := tally.EmptySegmentGaps()
 		require.NoError(t, err)
 
 		return tally, found

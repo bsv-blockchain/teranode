@@ -34,12 +34,12 @@ type Gap struct {
 }
 
 // EmptySegmentGaps returns every count that keeps the store from completing a conversion segment
-// that assigns no position, by name. None means the store is complete as it stands. Two counts
-// are accepted only in part: one main-chain block below the first with rows, which is genesis,
-// since its coinbase has no position, and records in conversion lane 255 when an earlier segment
-// is complete. Those positions are trusted, not checked against that segment's bounds. It fails for
-// a walk that did not start at genesis, because blocks below it were never checked.
-func (t *Tally) EmptySegmentGaps(earlierSegmentComplete bool) ([]Gap, error) {
+// that assigns no position, by name. None means the store is complete as it stands. One count is
+// accepted in part: one main-chain block below the first with rows, which is genesis, since its
+// coinbase has no position. Records in conversion lane 255 are refused, since only a numbering
+// conversion assigns them and this audit cannot check them against its bounds. It fails for a walk
+// that did not start at genesis, because blocks below it were never checked.
+func (t *Tally) EmptySegmentGaps() ([]Gap, error) {
 	if t.chain == nil || t.chain.FromHeight != 0 {
 		return nil, errors.NewProcessingError("an empty conversion segment needs the whole main chain walked from height 0")
 	}
@@ -52,10 +52,6 @@ func (t *Tally) EmptySegmentGaps(earlierSegmentComplete bool) ([]Gap, error) {
 		}
 
 		if c == BlocksBefore && n == 1 {
-			continue
-		}
-
-		if c == OwnConversionLane && earlierSegmentComplete {
 			continue
 		}
 

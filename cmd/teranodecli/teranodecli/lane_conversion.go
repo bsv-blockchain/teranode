@@ -39,8 +39,7 @@ parent copies present (a copy is not read, so one missing a parent passes), spen
 spender position, the checkpoint marker or a frozen output, pages with or without their own
 position (a page's own position is not compared with its master's), unmined or off-chain records,
 records whose block's rows list them, and one main-chain block without rows below the first with
-rows (genesis). Records in lane 255 are accepted only when an earlier segment that assigned
-positions is complete, and their positions are not checked against that segment's bounds.
+rows (genesis). Records in lane 255, which only a numbering conversion assigns, are refused.
 Anything else is listed as a gap and the command exits 1 having recorded nothing.
 
 When the store is complete it writes the assignment manifest at --manifest, records the segment
@@ -146,13 +145,11 @@ func wholeStoreAuditFlags(workers, samples int) *laneAuditFlags {
 	return &laneAuditFlags{fromHeight: &fromHeight, fromPartition: &fromPartition, partitions: &partitions, workers: &workers, tables: &tables, samples: &samples}
 }
 
-// emptySegmentPlan is what a run records: the manifest header of the segment, whether an earlier
-// segment that assigned positions is complete, or that the newest segment is already complete at
-// this best block, so there is nothing to do.
+// emptySegmentPlan is what a run records: the manifest header of the segment, or that the newest
+// segment is already complete at this best block, so there is nothing to do.
 type emptySegmentPlan struct {
-	header          backfill.Header
-	earlierComplete bool
-	done            *lane.ConversionSegment
+	header backfill.Header
+	done   *lane.ConversionSegment
 }
 
 // planEmptySegment chooses the segment a run at this best block records. A newest segment that is
@@ -185,28 +182,24 @@ func planEmptySegment(ctx context.Context, src laneConversionChain, tipID uint32
 		}
 	}
 
-	for _, seg := range segments {
-		complete, err := src.LaneConversionComplete(ctx, seg.ID)
-		if err != nil {
-			return emptySegmentPlan{}, err
-		}
+	complete, err := src.LaneConversionComplete(ctx, newest.ID)
+	if err != nil {
+		return emptySegmentPlan{}, err
+	}
 
-		sameTip := seg.SourceTipBlockID == tipID && seg.SourceTipHash == tipHash
+	sameTip := newest.SourceTipBlockID == tipID && newest.SourceTipHash == tipHash
 
-		switch {
-		case seg.ID != newest.ID:
-			plan.earlierComplete = plan.earlierComplete || (complete && seg.Last >= seg.First)
-		case complete && sameTip:
-			plan.done = &seg
-		case complete:
-			plan.earlierComplete = plan.earlierComplete || seg.Last >= seg.First
-		case seg.Last >= seg.First:
-			return emptySegmentPlan{}, errors.NewProcessingError("conversion segment %d assigned positions %d to %d and is not complete; this build records only a segment that assigns nothing, and cannot finish it", seg.ID, seg.First, seg.Last)
-		case sameTip:
-			// Recorded by a run that stopped before completing it: continue it.
-			plan.header.Segment, plan.header.First = seg.ID, seg.First
-			continued = true
-		}
+	switch {
+	case complete && sameTip:
+		plan.done = &newest
+	case complete:
+		// A new segment goes above it.
+	case newest.Last >= newest.First:
+		return emptySegmentPlan{}, errors.NewProcessingError("conversion segment %d assigned positions %d to %d and is not complete; this build records only a segment that assigns nothing, and cannot finish it", newest.ID, newest.First, newest.Last)
+	case sameTip:
+		// Recorded by a run that stopped before completing it: continue it.
+		plan.header.Segment, plan.header.First = newest.ID, newest.First
+		continued = true
 	}
 
 	if plan.done != nil {
@@ -308,7 +301,7 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 		return errors.NewProcessingError("%s found %d faults; nothing was recorded", laneConversionCommand, n)
 	}
 
-	gaps, err := tally.EmptySegmentGaps(plan.earlierComplete)
+	gaps, err := tally.EmptySegmentGaps()
 	if err != nil {
 		return err
 	}
@@ -365,7 +358,7 @@ var laneConversionGapHints = map[audit.Count]string{
 	audit.CoverBlockZero:       "seeded records name block ID 0, which the audit cannot check against a block's rows; this build cannot complete a seeded store",
 	audit.CoverCoinbase:        "a coinbase stored before coinbases took lane 254 is listed by no row; this build cannot complete the store",
 	audit.OwnCoinbaseElsewhere: "a coinbase stored before coinbases took lane 254 is listed by no row; this build cannot complete the store",
-	audit.OwnConversionLane:    "records hold conversion lane 255 positions that no complete segment assigned; this build cannot complete the store",
+	audit.OwnConversionLane:    "records hold conversion lane 255 positions, which only a numbering conversion assigns; this build cannot complete the store",
 	audit.BlocksBefore:         "more than genesis has no rows below the first block with rows, so the store holds blocks from before shadow; it needs the numbering conversion of a later build",
 }
 
