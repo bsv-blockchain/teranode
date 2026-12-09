@@ -1402,6 +1402,9 @@ type bitmapsDAHStore struct {
 	onLower         func()
 	// stopAfterLower panics with errStopped once the file is lowered, as a process stop there would.
 	stopAfterLower bool
+	// hangFinalCancel makes the first SetDAH(0) after a lowering wait until its context ends.
+	hangFinalCancel, lowered bool
+	lowerTo                  uint32
 }
 
 // errStopped is what bitmapsDAHStore panics with to stop the process at a kill point.
@@ -1427,9 +1430,22 @@ func (s *bitmapsDAHStore) SetDAH(ctx context.Context, key []byte, fileType filef
 		s.dah = dah
 	}
 
+	if fileType == fileformat.FileTypeSubtreeLaneBitmaps && dah == 0 && s.lowered && s.hangFinalCancel {
+		s.hangFinalCancel = false
+		s.dah = s.lowerTo
+
+		<-ctx.Done()
+
+		return ctx.Err()
+	}
+
 	err := s.Store.SetDAH(ctx, key, fileType, dah, opts...)
-	if fileType == fileformat.FileTypeSubtreeLaneBitmaps && dah > 0 && s.stopAfterLower {
-		panic(errStopped)
+	if fileType == fileformat.FileTypeSubtreeLaneBitmaps && dah > 0 {
+		s.lowered, s.lowerTo = true, dah
+
+		if s.stopAfterLower {
+			panic(errStopped)
+		}
 	}
 
 	return err
@@ -1551,6 +1567,8 @@ func TestRewrittenLaneBitmapsFileLivesAsLongAsItsSubtreeFile(t *testing.T) {
 		stopAfterLower bool
 		// restartPassFails fails the restart's first mined-not-set pass.
 		restartPassFails bool
+		// finalCancelHangs makes the cancel after the second check wait until the bound ends.
+		finalCancelHangs bool
 		// permanent: the file ends with no deletion height; otherwise it ends at the tip plus retention.
 		permanent bool
 	}{
@@ -1563,6 +1581,7 @@ func TestRewrittenLaneBitmapsFileLivesAsLongAsItsSubtreeFile(t *testing.T) {
 		{name: "the check after the lowering fails", scheduled: true, checkFailsFrom: 2, permanent: true},
 		{name: "the check after the lowering hangs", scheduled: true, checkFailsFrom: 2, checkHangs: true, permanent: true},
 		{name: "the subtree file is promoted alongside", scheduled: true, promoted: true, permanent: true},
+		{name: "the subtree file is promoted alongside, and the final cancel hangs", scheduled: true, promoted: true, finalCancelHangs: true, permanent: true},
 		{name: "a stop after the lowering, the subtree file promoted before it", scheduled: true, promoted: true, stopAfterLower: true, permanent: true},
 		{name: "a stop after the lowering, and the restart's first pass fails", scheduled: true, promoted: true, stopAfterLower: true, restartPassFails: true, permanent: true},
 	}
@@ -1623,7 +1642,14 @@ func TestRewrittenLaneBitmapsFileLivesAsLongAsItsSubtreeFile(t *testing.T) {
 				}
 			}
 
-			store.stopAfterLower = tc.stopAfterLower
+			store.stopAfterLower, store.hangFinalCancel = tc.stopAfterLower, tc.finalCancelHangs
+
+			if tc.finalCancelHangs {
+				bound := keepLaneBitmapsCheckTimeout
+				keepLaneBitmapsCheckTimeout = 50 * time.Millisecond
+
+				t.Cleanup(func() { keepLaneBitmapsCheckTimeout = bound })
+			}
 			stopped, err := runUntilStop(func() error {
 				_, _, runErr := f.bv.subtreeLaneBitmaps(ctx, f.block, false)
 				return runErr
@@ -1674,6 +1700,14 @@ func TestRewrittenLaneBitmapsFileLivesAsLongAsItsSubtreeFile(t *testing.T) {
 					require.NoError(t, listErr)
 					require.Empty(t, scheduledDeletions)
 				}
+
+				return
+			}
+
+			if tc.finalCancelHangs {
+				// The bound ended the cancel with the file lowered; it is made permanent again.
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+				require.Zero(t, store.dah)
 
 				return
 			}

@@ -196,8 +196,8 @@ func (u *BlockValidation) rewriteSubtreeLaneBitmaps(ctx context.Context, block *
 // file has no scheduled deletion, as after the block persister made it permanent, and is otherwise
 // lowered to dah. The persister makes the subtree file permanent before it promotes this file, so
 // the subtree file is checked again after the lowering, and a promotion that ran alongside is not
-// undone. When the lowering or the second check fails, the file is made permanent again, as a failed
-// first check leaves it. The calls are bounded by keepLaneBitmapsCheckTimeout.
+// undone. When the lowering, the second check or the final cancel fails, the file is made permanent
+// again, as a failed first check leaves it. The calls are bounded by keepLaneBitmapsCheckTimeout.
 func (u *BlockValidation) keepLaneBitmapsWithTheirSubtree(ctx context.Context, hash *chainhash.Hash, dah uint32) error {
 	ctx, cancel := context.WithTimeout(ctx, keepLaneBitmapsCheckTimeout)
 	defer cancel()
@@ -223,8 +223,15 @@ func (u *BlockValidation) keepLaneBitmapsWithTheirSubtree(ctx context.Context, h
 		}
 	}
 
-	// Also cancels a deletion an earlier writer of this file scheduled.
-	return u.subtreeStore.SetDAH(ctx, hash[:], fileformat.FileTypeSubtreeLaneBitmaps, 0)
+	// Also cancels a deletion an earlier writer of this file scheduled. Failed, as when the bound
+	// ends, the file may be left lowered under a permanent subtree file, so it is made permanent again.
+	if err = u.subtreeStore.SetDAH(ctx, hash[:], fileformat.FileTypeSubtreeLaneBitmaps, 0); err != nil {
+		u.keepLaneBitmapsForGood(ctx, hash)
+
+		return err
+	}
+
+	return nil
 }
 
 // rewrittenLaneBitmapsDAH is the deletion height a lane bitmaps file of block is lowered to under a
