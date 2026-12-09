@@ -498,7 +498,21 @@ func TestPrepareForkBlock_DroppedWhenTheTipMoves(t *testing.T) {
 		f.stp.PrepareBlock(f.block)
 	}()
 
-	time.Sleep(50 * time.Millisecond) // the hint has read the tip and waits for the slot
+	// the hint has read the tip and waits for the slot: its goroutine is blocked on the mutex
+	require.Eventually(t, func() bool {
+		buf := make([]byte, 1<<20)
+		buf = buf[:runtime.Stack(buf, true)]
+
+		for _, g := range bytes.Split(buf, []byte("\n\n")) {
+			if bytes.Contains(g, []byte("prepareForkBlock")) && bytes.Contains(g, []byte("sync.(*Mutex).Lock")) &&
+				(bytes.Contains(g, []byte("[sync.Mutex.Lock")) || bytes.Contains(g, []byte("[semacquire"))) {
+				return true
+			}
+		}
+
+		return false
+	}, 10*time.Second, time.Millisecond)
+
 	f.stp.currentBlockHeader.Store(f.block.Header)
 	f.stp.preparedMu.Unlock()
 	<-hinted
