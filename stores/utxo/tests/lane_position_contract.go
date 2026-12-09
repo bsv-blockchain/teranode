@@ -1430,20 +1430,21 @@ func LaneStrictRefusesAParentWithoutAPosition(t *testing.T, db utxostore.Store, 
 
 		setStrict(true)
 
+		// Both directions run with the chain guard every production caller passes.
+		offChain := utxostore.NewCurrentChainGuard(func(context.Context, []uint32) (bool, error) { return false, nil })
+
 		// Refused before the loser is unspent, so the loser keeps the output and the winner stays
 		// conflicting.
 		for attempt := 0; attempt < 2; attempt++ {
-			_, _, err = utxostore.ProcessConflicting(ctx, db, 902, chainhash.Hash{}, []chainhash.Hash{*winner.TxIDChainHash()}, nil, utxostore.NoAncestryGuard)
+			_, _, err = utxostore.ProcessConflicting(ctx, db, 902, chainhash.Hash{}, []chainhash.Hash{*winner.TxIDChainHash()}, nil, utxostore.NoAncestryGuard,
+				utxostore.WithDeferredConflictCompletion(), utxostore.WithRecoveryChainGuard(offChain))
 			requireLaneRefusal(t, err, "attempt %d", attempt)
 			require.Equal(t, loser.TxIDChainHash(), crashSpender(t, ctx, db, root0), "attempt %d", attempt)
 			require.True(t, crashConflicting(t, ctx, db, winner.TxIDChainHash()), "attempt %d", attempt)
 		}
 
 		// The reverse, demoting the loser to restore the conflicting winner, is refused before the
-		// loser is marked or unspent, so the output keeps its owner. It runs under a chain guard,
-		// as every production caller's does.
-		offChain := utxostore.NewCurrentChainGuard(func(context.Context, []uint32) (bool, error) { return false, nil })
-
+		// loser is marked or unspent, so the output keeps its owner.
 		for attempt := 0; attempt < 2; attempt++ {
 			_, _, err = utxostore.ReverseProcessConflicting(ctx, db, 902, chainhash.Hash{}, []chainhash.Hash{*loser.TxIDChainHash()}, offChain)
 			requireLaneRefusal(t, err, "attempt %d", attempt)
