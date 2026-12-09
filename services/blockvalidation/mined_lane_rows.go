@@ -281,16 +281,16 @@ const keepLaneBitmapsTimeout = 10 * time.Second
 // holding every queued block. A var so a test can shorten it.
 var keepLaneBitmapsCheckTimeout = 30 * time.Second
 
-// keepLaneBitmapsForGood makes the subtree's lane bitmaps file permanent again after its lowering
-// or the check after it failed, which may have left it lowered under a subtree file the block
-// persister made permanent alongside. The caller's context may have ended, at shutdown say, so the
+// keepLaneBitmapsForGood makes the subtree's lane bitmaps file permanent after keeping it with its
+// subtree file failed past the first check, which may have left it lowered under a subtree file
+// the block persister made permanent alongside. The caller's context may have ended, at shutdown say, so the
 // call has its own bound. If it fails too, the failure is logged and the file keeps what it had.
 func (u *BlockValidation) keepLaneBitmapsForGood(ctx context.Context, hash *chainhash.Hash) {
 	keepCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), keepLaneBitmapsTimeout)
 	defer cancel()
 
 	if err := u.subtreeStore.SetDAH(keepCtx, hash[:], fileformat.FileTypeSubtreeLaneBitmaps, 0); err != nil {
-		u.logger.Errorf("[setTxMined] making the lane bitmaps file of subtree %s permanent again after its lowering could not be checked: %v", hash.String(), err)
+		u.logger.Errorf("[setTxMined] making the lane bitmaps file of subtree %s permanent after keeping it with its subtree file failed: %v", hash.String(), err)
 	}
 }
 
