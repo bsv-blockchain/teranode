@@ -114,8 +114,9 @@ func (stp *SubtreeProcessor) endForkReservation(e *forkPrepared) {
 	stp.forkReserved -= e.reserved
 
 	if e.err == nil && slices.Contains(stp.preparedFork, e) {
-		// the set itself, not the room a competitor reserved for its child's
-		e.kept, e.keptCycle = e.txCount*fastPathSetBytesPerHash, reorgGCCycles()
+		// the set and its first-winner mask, not the room a competitor reserved for its child's
+		e.kept = e.txCount*fastPathSetBytesPerHash + uint64(len(e.firstMask))*8
+		e.keptCycle = reorgGCCycles()
 	}
 
 	e.reserved = 0

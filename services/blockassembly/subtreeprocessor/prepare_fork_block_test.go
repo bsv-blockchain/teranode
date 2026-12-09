@@ -1468,6 +1468,31 @@ func TestForkAndReorgGates_ChargeWhatTheOtherReserved(t *testing.T) {
 		require.True(t, f.stp.reserveReorgMemory(room-100))
 	})
 
+	t.Run("a built child's first-winner mask is charged with its set", func(t *testing.T) {
+		f := newForkFixture(t)
+
+		const txCount, maskWords = uint64(1000), 16
+		setKept, maskKept := txCount*fastPathSetBytesPerHash, uint64(maskWords)*8
+
+		e := &forkPrepared{txCount: txCount, firstMask: make([]atomic.Uint64, maskWords)}
+		f.stp.preparedMu.Lock()
+		f.stp.preparedFork = append(f.stp.preparedFork, e)
+		f.stp.preparedMu.Unlock()
+		f.stp.endForkReservation(e)
+
+		// room for the set but not for the set and its mask
+		sample := reorgMemoryStats
+		defer func() { reorgMemoryStats = sample }()
+
+		tight := int64((live + setKept + maskKept/2) / 3 * 4)
+		reorgMemoryStats = func() (uint64, int64) { return live, tight }
+
+		require.False(t, f.stp.reserveReorgMemory(0), "the set and its mask are charged")
+
+		cycle.Add(1) // a GC after the build sampled them
+		require.True(t, f.stp.reserveReorgMemory(0))
+	})
+
 	t.Run("a fork builder held past its gate is charged by the reorg", func(t *testing.T) {
 		f := newForkFixture(t)
 
