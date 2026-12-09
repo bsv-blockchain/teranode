@@ -103,6 +103,26 @@ func (w *warningRecorder) sawDebug(part string) bool {
 	return slices.ContainsFunc(w.debugs, func(line string) bool { return strings.Contains(line, part) })
 }
 
+type changingPageLogger struct {
+	ulogger.TestLogger
+	outputs  indexedOutputs
+	warnings int
+	debugs   int
+}
+
+func (l *changingPageLogger) Warnf(_ string, _ ...interface{}) {
+	l.warnings++
+	if l.warnings == 1 {
+		for vout := range l.outputs {
+			l.outputs[vout] = nil
+		}
+	}
+}
+
+func (l *changingPageLogger) Debugf(_ string, _ ...interface{}) {
+	l.debugs++
+}
+
 // fileMagic returns the first eight bytes of a file in dir whose name ends in suffix.
 func fileMagic(t *testing.T, dir, suffix string) string {
 	t.Helper()
@@ -590,24 +610,30 @@ func TestOutputIndexFor_RefusesBodiesItCannotIndex(t *testing.T) {
 	}
 }
 
-// A missing page is warned about when the file gave an output on it, whatever order a batch asked in.
-func TestIndexedOutputs_AnyOnPage(t *testing.T) {
-	output := &bt.Output{Satoshis: 1, LockingScript: &bscript.Script{}}
-
-	for _, tc := range []struct {
-		name    string
-		outputs indexedOutputs
-		want    bool
-	}{
-		{name: "an output on the page", outputs: indexedOutputs{25: output}, want: true},
-		{name: "no output at an index on the page", outputs: indexedOutputs{25: nil}},
-		{name: "an output and an index with none, on one page", outputs: indexedOutputs{25: nil, 24: output}, want: true},
-		{name: "an output on another page", outputs: indexedOutputs{25: nil, 5: output}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.want, tc.outputs.anyOnPage(2, 10))
-		})
+// Every missing page is classified before logging, so logging cannot cause later pages to
+// rescan the requested outputs.
+func TestStore_LogMissingPages(t *testing.T) {
+	outputs := indexedOutputs{
+		10: &bt.Output{},
+		11: nil,
+		20: &bt.Output{},
+		30: &bt.Output{},
+		40: nil,
 	}
+	logger := &changingPageLogger{outputs: outputs}
+	store := &Store{logger: logger}
+	parent := &indexedParent{outputs: outputs}
+	pages := map[utxoPage]*utxoPageRead{
+		{txid: parent.txid, page: 1}: {missing: true},
+		{txid: parent.txid, page: 2}: {missing: true},
+		{txid: parent.txid, page: 3}: {missing: true},
+		{txid: parent.txid, page: 4}: {missing: true},
+	}
+
+	store.logMissingPages(parent, pages, 10)
+
+	require.Equal(t, 3, logger.warnings)
+	require.Equal(t, 1, logger.debugs)
 }
 
 // The record decides which outputs exist and the file supplies their bytes.

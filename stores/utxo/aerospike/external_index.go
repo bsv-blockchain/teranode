@@ -550,17 +550,6 @@ type externalIndexKey struct {
 // checkIndexedOutputs.
 type indexedOutputs map[uint32]*bt.Output
 
-// anyOnPage reports whether the file gave an output at any index asked for on page, a record of batchSize slots.
-func (o indexedOutputs) anyOnPage(page, batchSize uint32) bool {
-	for vout, output := range o {
-		if output != nil && vout/batchSize == page {
-			return true
-		}
-	}
-
-	return false
-}
-
 // openedExternal is an external file a lookup opened and did not read by position, handed to
 // the whole read so the file is not opened twice. reader is at the start of the body.
 type openedExternal struct {
@@ -1020,17 +1009,17 @@ func (s *Store) rereadWhole(parent *indexedParent) (externalOutputSource, error)
 // indexes the file has no output at is usually a bad outpoint from the network, and is logged at
 // debug.
 func (s *Store) logMissingPages(parent *indexedParent, pages map[utxoPage]*utxoPageRead, batchSize uint32) {
-	missing := make(map[uint32]struct{})
+	missing := make(map[uint32]bool)
 
-	for vout := range parent.outputs {
+	for vout, output := range parent.outputs {
 		if read := pages[utxoPage{txid: parent.txid, page: vout / batchSize}]; read != nil && read.missing {
-			missing[vout/batchSize] = struct{}{}
+			missing[vout/batchSize] = missing[vout/batchSize] || output != nil
 		}
 	}
 
-	for page := range missing {
+	for page, hasOutput := range missing {
 		logf := s.logger.Debugf
-		if parent.outputs.anyOnPage(page, batchSize) {
+		if hasOutput {
 			logf = s.logger.Warnf
 		}
 
