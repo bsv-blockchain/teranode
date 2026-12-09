@@ -7,9 +7,12 @@ import (
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2"
+	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lane/audit"
+	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/require"
 )
 
@@ -173,7 +176,7 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 	// Block 11's rows list the main record, the mined-later record's tx_mined copy and the coinbase,
 	// but not the identity row's own position or the stamped transactions'.
 	_, coinbasePosition := lane.Unpack(lane.CoinbasePosition(11))
-	_, err = audit.Compare(ctx, laneAuditRows{11: {3: {5, 13}, lane.CoinbaseLane: {coinbasePosition}}}, tally, 0)
+	_, err = audit.Compare(ctx, laneAuditRowStore(t, map[uint32]map[uint8][]uint64{11: {3: {5, 13}, lane.CoinbaseLane: {coinbasePosition}}}), tally, 0)
 	require.NoError(t, err)
 	require.Equal(t, int64(1), tally.Counts[audit.BlocksWithRows])
 	require.Equal(t, int64(3), tally.Counts[audit.CoverCovered], "the coinbase's two rows share one block and position")
@@ -208,20 +211,27 @@ func TestAuditLaneCoverageRefusesUtxoset(t *testing.T) {
 	require.Empty(t, progressed)
 }
 
-// laneAuditRows lists, per block ID, the positions in each lane that the block's map rows hold.
-type laneAuditRows map[uint32]map[uint8][]uint64
+// laneAuditRowStore is a sqlitememory blockchain store whose map rows list, per block ID, the
+// positions in each lane given.
+func laneAuditRowStore(t *testing.T, positions map[uint32]map[uint8][]uint64) *blockchainsql.SQL {
+	t.Helper()
 
-func (r laneAuditRows) LaneMapRows(_ context.Context, blockID uint32) ([]lane.MapRow, error) {
-	var rows []lane.MapRow
+	store, err := blockchainsql.New(ulogger.TestLogger{}, &url.URL{Scheme: "sqlitememory", Path: "/lane-audit"}, test.CreateBaseTestSettings(t))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close(context.Background()) })
 
-	for l, positions := range r[blockID] {
-		built, err := lane.BuildMapRows(l, roaring64.BitmapOf(positions...))
-		if err != nil {
-			return nil, err
+	for blockID, lanes := range positions {
+		var rows []lane.MapRow
+
+		for l, ps := range lanes {
+			built, err := lane.BuildMapRows(l, roaring64.BitmapOf(ps...))
+			require.NoError(t, err)
+
+			rows = append(rows, built...)
 		}
 
-		rows = append(rows, built...)
+		require.NoError(t, store.InsertLaneMapRows(context.Background(), blockID, rows))
 	}
 
-	return rows, nil
+	return store
 }

@@ -13,9 +13,7 @@ import (
 	"time"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
-	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
-	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/settings"
 	blockchainstore "github.com/bsv-blockchain/teranode/stores/blockchain"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -25,49 +23,14 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// laneAuditFakeChain is a one-block main chain, block ID 1 at height 0, whose best block can move
-// to another header after the first read.
-type laneAuditFakeChain struct {
-	header, moved *model.BlockHeader
-	bestReads     int
-	rows          []lane.MapRow
-	closed        bool
-}
-
-func newLaneAuditFakeChain() *laneAuditFakeChain {
-	return &laneAuditFakeChain{header: &model.BlockHeader{Version: 1, HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{1}}}
-}
-
-func (f *laneAuditFakeChain) GetBestBlockHeaderUncached(context.Context) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
-	f.bestReads++
-	if f.moved != nil && f.bestReads > 1 {
-		return f.moved, &model.BlockHeaderMeta{ID: 2, Height: 1}, nil
-	}
-
-	return f.header, &model.BlockHeaderMeta{ID: 1, Height: 0, MinedSet: true}, nil
-}
-
-func (f *laneAuditFakeChain) GetBlockHeadersByParentLinks(context.Context, *chainhash.Hash, uint64) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error) {
-	return []*model.BlockHeader{f.header}, []*model.BlockHeaderMeta{{ID: 1, Height: 0, MinedSet: true}}, nil
-}
-
-func (f *laneAuditFakeChain) LaneMapRows(context.Context, uint32) ([]lane.MapRow, error) {
-	return f.rows, nil
-}
-
-func (f *laneAuditFakeChain) Close(context.Context) error {
-	f.closed = true
-	return nil
-}
-
 func roaringOf(positions ...uint64) *roaring64.Bitmap { return roaring64.BitmapOf(positions...) }
 
-// scanOf is a store scan that finds one record mined in block 1 at lane 3 position own.
-func scanOf(own uint64) laneAuditScan {
+// scanOf is a store scan that finds one record mined in blockID at lane 3 position own.
+func scanOf(blockID uint32, own uint64) laneAuditScan {
 	return func(_ context.Context, chain *audit.Chain) (*audit.Tally, error) {
 		tally := audit.NewTally(chain)
 		tally.Scope = []string{"test store"}
-		tally.Add(audit.Record{Kind: "test", Own: lane.Pack(3, own), BlockIDs: []uint32{1}, Parents: audit.ParentsPresent})
+		tally.Add(audit.Record{Kind: "test", Own: lane.Pack(3, own), BlockIDs: []uint32{blockID}, Parents: audit.ParentsPresent})
 
 		return tally, nil
 	}
@@ -88,17 +51,25 @@ func TestRunLaneAudit(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			chain := newLaneAuditFakeChain()
+			h := newMinedSetAuditHarness(t)
+			_, blockID := h.storeBlock(true, true)
+
 			rows, err := lane.BuildMapRows(3, roaringOf(5))
 			require.NoError(t, err)
-			chain.rows = rows
+			require.NoError(t, h.chain.InsertLaneMapRows(h.ctx, blockID, rows))
 
+			scan := scanOf(blockID, tc.own)
 			if tc.moved {
-				chain.moved = &model.BlockHeader{Version: 1, HashPrevBlock: chain.header.Hash(), HashMerkleRoot: &chainhash.Hash{2}}
+				// A block stored while the scan runs moves the best block.
+				inner := scan
+				scan = func(ctx context.Context, chain *audit.Chain) (*audit.Tally, error) {
+					h.storeBlock(true, true)
+					return inner(ctx, chain)
+				}
 			}
 
 			var out bytes.Buffer
-			err = runLaneAudit(context.Background(), chain, scanOf(tc.own), 0, 5, &out)
+			err = runLaneAudit(h.ctx, h.chain, scan, 0, 5, &out)
 
 			if tc.wantErr == "" {
 				require.NoError(t, err)
@@ -106,7 +77,7 @@ func TestRunLaneAudit(t *testing.T) {
 				require.ErrorContains(t, err, tc.wantErr)
 			}
 
-			require.Contains(t, out.String(), "at height 0; 1 main-chain blocks from height 0")
+			require.Contains(t, out.String(), "at height 1; 2 main-chain blocks from height 0")
 
 			if tc.wantOut != "" {
 				require.Contains(t, out.String(), tc.wantOut)
@@ -229,15 +200,16 @@ func TestLaneAuditProgressNeverBlocksTheScan(t *testing.T) {
 
 // The command's scan never waits on a stalled reader of its progress lines.
 func TestLaneAuditExecuteScanNeverWaitsOnOutput(t *testing.T) {
-	chain := newLaneAuditFakeChain()
+	h := newMinedSetAuditHarness(t)
+	_, blockID := h.storeBlock(true, true)
 	rows, err := lane.BuildMapRows(3, roaringOf(5))
 	require.NoError(t, err)
-	chain.rows = rows
+	require.NoError(t, h.chain.InsertLaneMapRows(h.ctx, blockID, rows))
 
 	restoreChain, restoreScan := openLaneAuditChain, pickLaneAuditScan
 	t.Cleanup(func() { openLaneAuditChain, pickLaneAuditScan = restoreChain, restoreScan })
 
-	openLaneAuditChain = func(ulogger.Logger, *settings.Settings) (laneAuditChain, error) { return chain, nil }
+	openLaneAuditChain = func(ulogger.Logger, *settings.Settings) (laneAuditChain, error) { return h.chain, nil }
 	scanned := make(chan struct{})
 	released := false
 	pickLaneAuditScan = func(_ context.Context, _ ulogger.Logger, _ *settings.Settings, _ *laneAuditFlags, say func(string)) (laneAuditScan, func(), error) {
@@ -248,7 +220,7 @@ func TestLaneAuditExecuteScanNeverWaitsOnOutput(t *testing.T) {
 
 			close(scanned)
 
-			return scanOf(5)(ctx, c)
+			return scanOf(blockID, 5)(ctx, c)
 		}, func() { released = true }, nil
 	}
 
@@ -267,7 +239,7 @@ func TestLaneAuditExecuteScanNeverWaitsOnOutput(t *testing.T) {
 	close(out.release)
 	require.NoError(t, <-done)
 	require.Contains(t, out.got.String(), string(audit.CoverCovered))
-	require.True(t, chain.closed, "the blockchain store is closed, so its background work stops before exit")
+	require.Error(t, h.chain.GetDB().PingContext(h.ctx), "the blockchain store is closed, so its background work stops before exit")
 	require.True(t, released, "what the scan opened is released")
 }
 
