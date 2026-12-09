@@ -40,8 +40,10 @@ a value that is not a position, and slot moves still owed. It does not compare a
 with its master's. On utxoset it also counts the unspent outputs and spend
 journal rows that hold their creator's position, and checks each valid one that names its
 creator's block against that block, or for a coinbase in lane 254 against the block its position
-names. A coinbase coin whose position names a block off the main chain or above its own is a fault,
-and so is a coin in lane 254 whose creator is not a coinbase. Once the stamp has deleted a
+names. A coinbase coin mined in a walked main-chain block is a fault when its position names a
+block above its own or, on a walk from height 0, a block off the main chain; a walk cut by
+--from-height cannot judge a named block it did not reach. A lane 254 position past any block ID is
+a fault, and so is a coin in lane 254 whose creator is not a coinbase. Once the stamp has deleted a
 transaction's identity row and its tx_mined partition has been dropped, its coins may be the only
 rows left holding its position and its block (preserved_parent can keep another copy).
 
