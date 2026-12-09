@@ -251,6 +251,10 @@ func (a *Allocator) AwaitGrant(ctx context.Context, wait time.Duration) error {
 			lastErr := a.lastErr
 			a.mu.Unlock()
 
+			if lastErr == nil {
+				return errors.NewServiceUnavailableError("[lane] %s got no lane grant within %s", a.holder, wait)
+			}
+
 			return errors.NewServiceUnavailableError("[lane] %s got no lane grant within %s", a.holder, wait, lastErr)
 		case <-ctx.Done():
 			return errors.NewServiceUnavailableError("[lane] %s got no lane grant before the caller gave up", a.holder, ctx.Err())

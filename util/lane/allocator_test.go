@@ -423,6 +423,16 @@ func TestAllocatorAwaitGrant(t *testing.T) {
 		require.ErrorIs(t, err, errors.ErrConfiguration, "the error says why no grant came")
 	})
 
+	t.Run("first open still in flight", func(t *testing.T) {
+		src := &hangingLeases{fakeLeases: newFakeLeases(10)}
+		src.hangOpens.Store(1)
+		a := newTestAllocator(t, src, quiet, nil)
+
+		err := a.AwaitGrant(context.Background(), 50*time.Millisecond)
+		require.ErrorIs(t, err, errors.ErrServiceUnavailable)
+		require.NotContains(t, err.Error(), "EXTRA", "no failure yet, so no cause to name")
+	})
+
 	t.Run("caller gives up", func(t *testing.T) {
 		src := newFakeLeases(10)
 		src.setDown(true)
