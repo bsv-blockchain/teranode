@@ -9,7 +9,10 @@ import (
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/settings"
+	blockchainstore "github.com/bsv-blockchain/teranode/stores/blockchain"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lane/audit"
@@ -180,4 +183,21 @@ func TestLaneAuditStoreURLBoundsLockWaits(t *testing.T) {
 	sqlite, err := url.Parse("sqlite:///blockchain")
 	require.NoError(t, err)
 	require.Same(t, sqlite, laneAuditStoreURL(sqlite))
+
+	// The command opens the store with the bounded URL.
+	var opened *url.URL
+
+	restore := newLaneAuditBlockchainStore
+	t.Cleanup(func() { newLaneAuditBlockchainStore = restore })
+	newLaneAuditBlockchainStore = func(_ ulogger.Logger, u *url.URL, _ *settings.Settings) (blockchainstore.Store, error) {
+		opened = u
+		return nil, errors.NewProcessingError("not opened in this test")
+	}
+
+	tSettings := &settings.Settings{}
+	tSettings.BlockChain.StoreURL = pg
+
+	_, err = openLaneAuditChain(ulogger.TestLogger{}, tSettings)
+	require.Error(t, err)
+	require.Equal(t, laneAuditLockTimeout, opened.Query().Get("lock_timeout"))
 }

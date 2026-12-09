@@ -93,8 +93,11 @@ type laneAuditChain interface {
 	audit.RowSource
 }
 
+// newLaneAuditBlockchainStore opens the blockchain store; a test replaces it to see the URL it gets.
+var newLaneAuditBlockchainStore = blockchainstore.NewStore
+
 var openLaneAuditChain = func(logger ulogger.Logger, tSettings *settings.Settings) (laneAuditChain, error) {
-	return blockchainstore.NewStore(logger, laneAuditStoreURL(tSettings.BlockChain.StoreURL), tSettings)
+	return newLaneAuditBlockchainStore(logger, laneAuditStoreURL(tSettings.BlockChain.StoreURL), tSettings)
 }
 
 // laneAuditLockTimeout bounds each lock wait while the blockchain store opens. Its schema steps
