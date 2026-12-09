@@ -26,6 +26,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 )
 
@@ -60,6 +61,7 @@ type nettedRecorder struct {
 	failSpend  *chainhash.Hash
 	failErr    error
 	failCreate *chainhash.Hash
+	failRead   error
 	onCall     func(kind string)
 
 	mu         sync.Mutex
@@ -211,6 +213,15 @@ func (r *nettedRecorder) FinishUnfinished(ctx context.Context, txids []chainhash
 	defer r.record(callFinish, time.Now())
 
 	return r.Store.FinishUnfinished(ctx, txids)
+}
+
+// RecordFinished fails with failRead when it is set.
+func (r *nettedRecorder) RecordFinished(ctx context.Context, txid chainhash.Hash) (bool, error) {
+	if r.failRead != nil {
+		return false, r.failRead
+	}
+
+	return r.Store.RecordFinished(ctx, txid)
 }
 
 func (r *nettedRecorder) UnwindUnfinished(ctx context.Context, txs []*bt.Tx, txids []chainhash.Hash) error {
@@ -879,6 +890,54 @@ func TestNettedListWriteRaces(t *testing.T) {
 			require.Zero(t, raw.SpentUtxos)
 		})
 	}
+
+	t.Run("a double spender that cannot be read leaves the records for the fallback and is counted", func(t *testing.T) {
+		client, store := newNettedStore(t)
+		ctx := context.Background()
+
+		const height = 1690
+
+		w := deepWorkload(t, 0x52, 3, 1)
+		w.StoreRoots(t, store, height-1)
+		root, parent := w.Txs[0], w.Txs[1]
+
+		rec := newNettedRecorder(store)
+		rec.failRead = errors.NewStorageError("injected read failure")
+		rec.onCall = func(kind string) {
+			if kind != callSpend {
+				return
+			}
+
+			rec.onCall = nil
+
+			_, _, err := store.SpendAndCreate(ctx, nettedSpendOutput(t, root, 0), height, utxostore.WithIgnoreLocked(true))
+			require.NoError(t, err)
+		}
+
+		before := nettedUnreadCount(t)
+
+		_, _ = utxostore.DefaultSpendAndCreateMulti(ctx, rec, utxostore.UniformSpendAndCreateMultiWidths(8), w.Txs, height, utxostore.WithIgnoreLocked(true))
+
+		require.Zero(t, rec.count(callUnwind), "an unread double spender unwound the records")
+		require.True(t, readRaw(t, client, store, parent.TxIDChainHash()).Creating)
+		require.Greater(t, nettedUnreadCount(t), before)
+	})
+
+	t.Run("an input whose hash cannot be computed is spent, not claimed", func(t *testing.T) {
+		client, store := newNettedStore(t)
+		ctx := context.Background()
+
+		const height = 1695
+
+		w := deepWorkload(t, 0x53, 3, 1)
+		w.StoreRoots(t, store, height-1)
+		parent, child := w.Txs[1], w.Txs[2]
+		child.Inputs[0].PreviousTxScript = nil
+
+		results, _ := utxostore.DefaultSpendAndCreateMulti(ctx, store, utxostore.UniformSpendAndCreateMultiWidths(8), w.Txs, height, utxostore.WithIgnoreLocked(true))
+		require.NotEqual(t, utxostore.MultiTxCreated, results[2].Status)
+		require.Zero(t, readRaw(t, client, store, parent.TxIDChainHash()).SpentUtxos, "the output was claimed")
+	})
 
 	t.Run("an unwind leaves a record a finished claimant or another kind of create holds", func(t *testing.T) {
 		client, store := newNettedStore(t)
@@ -1755,4 +1814,20 @@ func TestNettedListWriteDeadlines(t *testing.T) {
 			require.ErrorIs(t, errs[k], context.Canceled, "txid %d", k)
 		}
 	})
+}
+
+// nettedUnreadCount reads teranode_utxo_netted_double_spender_unread_total from the default registry.
+func nettedUnreadCount(t *testing.T) float64 {
+	t.Helper()
+
+	families, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+
+	for _, family := range families {
+		if family.GetName() == "teranode_utxo_netted_double_spender_unread_total" && len(family.GetMetric()) > 0 {
+			return family.GetMetric()[0].GetCounter().GetValue()
+		}
+	}
+
+	return 0
 }
