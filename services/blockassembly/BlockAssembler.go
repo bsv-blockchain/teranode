@@ -4247,6 +4247,12 @@ func (b *BlockAssembler) validateParentChain(
 					orderingDropped[tx.Hash] = struct{}{}
 					skippedCount++
 
+					// As in the cascade branch: a skipped parent listed after the unmined one
+					// still puts a queued copy of this tx in the drop set.
+					if filteringEnabled && descendsFromDropped(b.unminedDropHashes, parentHashes) {
+						b.unminedDropHashes[tx.Hash] = struct{}{}
+					}
+
 					continue
 				}
 

@@ -820,24 +820,38 @@ func TestLoadUnminedTransactions_OrderingDropParentKeepsOtherVerdicts(t *testing
 		parents      []string
 		wantConflict bool
 		wantDropSet  bool
+		cSkipped     string // C itself also spends S: "after P" or "before P"
 	}{
-		{"ordering then conflicting", true, []string{ordering, conflict}, true, false},
-		{"conflicting then ordering", true, []string{conflict, ordering}, true, false},
-		{"ordering then skipped", true, []string{ordering, skipped}, false, true},
-		{"skipped then ordering", true, []string{skipped, ordering}, false, true},
-		{"filtering off, failing then ordering", false, []string{missingTx, ordering}, false, false},
-		{"filtering off, ordering then failing", false, []string{ordering, missingTx}, false, false},
+		{"ordering then conflicting", true, []string{ordering, conflict}, true, false, ""},
+		{"conflicting then ordering", true, []string{conflict, ordering}, true, false, ""},
+		{"ordering then skipped", true, []string{ordering, skipped}, false, true, ""},
+		{"skipped then ordering", true, []string{skipped, ordering}, false, true, ""},
+		{"filtering off, failing then ordering", false, []string{missingTx, ordering}, false, false, ""},
+		{"filtering off, ordering then failing", false, []string{ordering, missingTx}, false, false, ""},
+		{"C spends P then skipped", true, []string{ordering}, false, true, "after P"},
+		{"C spends skipped then P", true, []string{ordering}, false, true, "before P"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
 			f := newReloadFixture(t, tc.filtering)
 
 			p := f.spend(t, 71, true, f.mined)
-			c := f.spend(t, 72, true, p)
+			s := f.spend(t, 76, true, f.mined)
+
+			var c *bt.Tx
+
+			switch tc.cSkipped {
+			case "after P":
+				c = f.spend(t, 72, true, p, s)
+			case "before P":
+				c = f.spend(t, 72, true, s, p)
+			default:
+				c = f.spend(t, 72, true, p)
+			}
+
 			y := f.spend(t, 75, true, f.mined)
 			_, _, err := f.items.utxoStore.SetConflicting(ctx, []chainhash.Hash{*y.TxIDChainHash()}, true)
 			require.NoError(t, err)
-			s := f.spend(t, 76, true, f.mined)
 			x := f.spend(t, 77, false, f.mined) // never stored
 
 			byName := map[string]*bt.Tx{ordering: c, conflict: y, skipped: s, missingTx: x}
@@ -867,6 +881,10 @@ func TestLoadUnminedTransactions_OrderingDropParentKeepsOtherVerdicts(t *testing
 			stored, err := f.items.utxoStore.Get(ctx, tx.TxIDChainHash(), fields.Conflicting)
 			require.NoError(t, err)
 			require.Equal(t, tc.wantConflict, stored.Conflicting, "T is marked conflicting only through a conflicting parent")
+
+			if tc.cSkipped != "" {
+				require.Contains(t, f.items.blockAssembler.unminedDropHashes, *c.TxIDChainHash(), "a queued copy of C, which spends a skipped record, must be dropped in either parent order")
+			}
 
 			if tc.wantDropSet {
 				require.Contains(t, f.items.blockAssembler.unminedDropHashes, *tx.TxIDChainHash(), "a queued copy of a child of a skipped parent must be dropped")
