@@ -256,12 +256,14 @@ func TestLaneFloorWriterAsksAboutFloorlessLanesOnlyWhenOneMayExist(t *testing.T)
 	require.Positive(t, run(253), "a moved count asks")
 	require.Zero(t, run(254))
 
-	// A run that fails makes the next one ask.
+	// A run that fails, and fails again, makes the next one ask.
 	client.insert = func(context.Context, *chainhash.Hash, uint64, []lane.Floor) error {
 		return errors.NewServiceError("insert refused")
 	}
 
 	s.writeLaneFloors(ctx, c.sig(255))
+	s.writeLaneFloors(ctx, c.sig(255))
+	require.False(t, s.laneFloorsAsked)
 
 	client.insert = nil
 

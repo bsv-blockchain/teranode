@@ -1202,6 +1202,7 @@ func TestLaneMapRowsBelowAFloorDeleteTheFloorsAboveThem(t *testing.T) {
 
 			if tc.failDelete {
 				require.Error(t, err)
+				require.Error(t, s.InsertLaneMapRows(ctx, id(3), rows), "the retry fails while the delete still fails")
 				requireRowsOf(t, s, uint64(id(3)), nil)
 				require.Equal(t, 3, lane7, "a failed delete leaves every floor")
 				require.Zero(t, late, "a failed delete leaves the count")
