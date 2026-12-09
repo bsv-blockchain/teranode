@@ -123,7 +123,7 @@ func initMetrics() {
 			Namespace: "teranode",
 			Subsystem: "lane_reader",
 			Name:      "overflow_reads_total",
-			Help:      "Reads of a block's lane map rows for the hole data of a row the lane index spilled past utxostore_laneReaderHoleBudget, by outcome (ok, error). A lookup that needs a spilled row not in memory answers not_loaded and queues its block; one background read puts every spilled row of the block in a cache of a quarter of the budget, and a fold reads its block itself. A row whose read the blockchain service refused or did not answer in time answers not_loaded without a read for up to 5 s",
+			Help:      "Reads of a block's lane map rows for the hole data of a row the lane index spilled past utxostore_laneReaderHoleBudget, by outcome (ok, error). A lookup that needs a spilled row not in memory answers not_loaded and queues its block; one background read offers every spilled row of the block to a cache of a quarter of the budget, and a fold reads its block itself. A row whose read the blockchain service refused or did not answer in time answers not_loaded without a read for up to 5 s",
 		}, []string{"outcome"})
 		prometheusLaneReaderMismatches = promauto.NewCounter(prometheus.CounterOpts{
 			Namespace: "teranode",

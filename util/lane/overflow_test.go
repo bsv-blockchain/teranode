@@ -236,10 +236,8 @@ func TestOverflowReadsARowOncePerRow(t *testing.T) {
 	require.True(t, c.main().Lookup(Pack(8, 20)).Mined)
 	require.Equal(t, 1, c.store.readsOf(4))
 
-	// One question that needs spilled rows of two blocks at once keeps both cached once read, though
-	// the cache holds one row: block 6's lane 9 row, cached for an earlier lookup, stays while block 5's
-	// rows are read, lane 10's too, so a hole both lane 9 rows cover answers unmined, and block 6
-	// counts the positions it took again.
+	// A cache of one row still keeps both rows one question needs from two blocks, with block 6's
+	// cached first and unasked lane 10 rows read beside them: a hole both cover answers unmined.
 	c.add(5, 4, 5, holed(t, 9, 1, 100), holed(t, 10, 1, 100))
 	c.add(6, 5, 6, holed(t, 9, 1, 200), holed(t, 10, 101, 200))
 	c.tip(6)
@@ -258,7 +256,7 @@ func TestOverflowReadsARowOncePerRow(t *testing.T) {
 
 // TestOverflowLookupNeverWaits checks that a lookup answers at once while its block's read hangs, that
 // a block is queued once however many lookups ask, that a full queue turns requests away, and that one
-// read caches every spilled row of its block.
+// read offers every spilled row of its block to the cache.
 func TestOverflowLookupNeverWaits(t *testing.T) {
 	lane3, lane4 := holed(t, 3, 1, 100), holed(t, 4, 1, 100)
 	release := make(chan struct{})

@@ -20,8 +20,9 @@ import (
 // 1 to last 1,000 and first hole 400. A lookup of 150 still ends at the entry, since 150 is below
 // the first hole. A lookup of 977 needs the bitmap. If the cache holds it, the lookup tests it. If
 // not, the lookup answers "cannot judge" (ViaUnread) at once and queues block 1,101 for a read. The
-// overflow's reader reads block 1,101's rows from the blockchain store in the background and puts
-// every spilled row of the block in the cache, so the next lookup in any of them answers from memory.
+// overflow's reader reads block 1,101's rows from the blockchain store in the background and offers
+// every spilled row of the block to the cache, the row asked for last, so the next lookup of 977
+// answers from memory. A small cache keeps fewer of the others.
 // Rows are insert-only, so a cached bitmap never goes stale.
 //
 // No lookup waits for a read. "Cannot judge" is never settled and never taken: every caller keeps
