@@ -199,6 +199,10 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 	_, err = pool.Exec(ctx, `UPDATE utxo SET lane_position = NULL`)
 	require.ErrorContains(t, err, "read-only", "the audit pool refuses writes")
 
+	var lockTimeout string
+	require.NoError(t, pool.QueryRow(ctx, `SHOW lock_timeout`).Scan(&lockTimeout))
+	require.Equal(t, "10s", lockTimeout, "a lock wait fails rather than queuing behind the scan")
+
 	var progressed []string
 
 	tally, err := AuditLaneCoverage(ctx, pool, audit.NewChain([]audit.Block{{ID: 11, Height: 100, MinedSet: true}, {ID: 12, Height: 101}}, 0),

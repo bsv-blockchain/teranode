@@ -21,11 +21,16 @@ var LaneAuditTables = []string{"tx_mined", "tx_ident", "preserved_parent", "utxo
 // laneAuditCoinTables are the LaneAuditTables that hold coins, not transaction records.
 var laneAuditCoinTables = []string{"utxo", "spend_journal"}
 
+// laneAuditLockTimeout bounds each lock wait of the audit pool's sessions.
+const laneAuditLockTimeout = "10s"
+
 // laneAuditProgressRows is how many rows of a table pass between two progress calls.
 const laneAuditProgressRows = 1_000_000
 
 // OpenLaneAuditPool opens a pool on the store's database in which every transaction is read only,
 // so the server refuses any write the audit could make. It runs none of the schema steps New runs.
+// A lock wait is bounded: a sampled parent lookup on the second connection that queued behind
+// another session's lock request, itself queued behind the scan, would otherwise wait for ever.
 func OpenLaneAuditPool(ctx context.Context, storeURL *url.URL) (*pgxpool.Pool, error) {
 	cfg, _, err := poolConfig(storeURL)
 	if err != nil {
@@ -34,6 +39,7 @@ func OpenLaneAuditPool(ctx context.Context, storeURL *url.URL) (*pgxpool.Pool, e
 
 	cfg.ConnConfig.RuntimeParams["default_transaction_read_only"] = "on"
 	cfg.ConnConfig.RuntimeParams["jit"] = "off"
+	cfg.ConnConfig.RuntimeParams["lock_timeout"] = laneAuditLockTimeout
 	cfg.MaxConns = 2
 
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)

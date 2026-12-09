@@ -70,7 +70,7 @@ Stop teranode first. The command reads the best block before and after and fails
 node writing unmined transactions without a new block is not caught by that check.
 
 The UTXO store is opened read only: an Aerospike client with no store startup, or a Postgres pool
-whose transactions are all read only. On Aerospike the external transaction store the store URL
+whose transactions are all read only and whose lock waits fail after 10 seconds. On Aerospike the external transaction store the store URL
 names is opened as the node opens it; a file store there creates its directories if they are
 missing and, in the background, removes write files left unfinished for over an hour, as every
 service does when it opens one. The blockchain store is not: it opens as rewrite-body-records

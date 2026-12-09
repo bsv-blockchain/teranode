@@ -327,14 +327,20 @@ func (r *laneAuditReader) comparePageWithMaster(masterKey *aerospike.Key, own ui
 	return nil
 }
 
-// ownPosition reads the own position of the master record of txid: none when there is no record.
+// ownPosition reads the own position of the master record of txid: none when there is no record
+// or the record holds no position, so neither judges a parent copy.
 func (r *laneAuditReader) ownPosition(txid chainhash.Hash) ([]uint64, error) {
-	key, err := aerospike.NewKey(r.namespace, r.set, txid[:])
-	if err != nil {
+	key, keyErr := aerospike.NewKey(r.namespace, r.set, txid[:])
+	if keyErr != nil {
+		return nil, keyErr
+	}
+
+	held, err := r.ownPositionAt(key)
+	if err != nil || len(held) == 0 || held[0] == lane.None {
 		return nil, err
 	}
 
-	return r.ownPositionAt(key)
+	return held, nil
 }
 
 // ownPositionAt reads the own position bin of the record at key: nil when there is no record, and

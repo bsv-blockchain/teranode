@@ -105,8 +105,16 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 	child(store, fixtures.tx, 3, []uint64{parent, parent})          // two entries for one parent
 	child(store, fixtures.tx, 3, []uint64{lane.Pack(3, 99)})        // present, sampled wrong
 	child(store, fixtures.coinbaseTx, 3, []uint64{lane.Pack(1, 1)}) // its parent has no record
-	child(store, fixtures.tx, 130, []uint64{parent})                // external with a page, sampled match
-	blobGone := child(external, fixtures.tx, 3, []uint64{parent})   // external, stored copy gone
+
+	// A parent stored before lane positions: its record holds none, so its child's copy is unchecked.
+	unpositioned := bt.NewTx()
+	require.NoError(t, unpositioned.From(fixtures.tx.TxIDChainHash().String(), 1, fixtures.tx.Outputs[1].LockingScript.String(), fixtures.tx.Outputs[1].Satoshis))
+	unpositioned.AddOutput(&bt.Output{Satoshis: fixtures.tx.Outputs[1].Satoshis / 2, LockingScript: fixtures.tx.Outputs[1].LockingScript})
+	_, err = store.Create(ctx, unpositioned, 100, mined)
+	require.NoError(t, err)
+	child(store, unpositioned, 3, []uint64{lane.Pack(1, 2)})
+	child(store, fixtures.tx, 130, []uint64{parent})              // external with a page, sampled match
+	blobGone := child(external, fixtures.tx, 3, []uint64{parent}) // external, stored copy gone
 	trimmed := child(external, fixtures.tx, 3, []uint64{parent, parent}, utxo.WithCheckpointProven())
 	noBody := child(skipping, fixtures.tx, 3, []uint64{parent}, utxo.WithCheckpointProven())
 	require.NoError(t, blobs.Del(ctx, blobGone.TxIDChainHash()[:], fileformat.FileTypeTx))
@@ -229,20 +237,20 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 	require.Equal(t, 4096, progressed)
 
 	require.Equal(t, map[audit.Count]int64{
-		audit.OwnLane:                12, // A, D, E and the created records
-		audit.OwnNone:                1,  // B
+		audit.OwnLane:                13, // A, D, E and the created records with a position
+		audit.OwnNone:                2,  // B and the unpositioned parent
 		audit.OwnCoinbaseLane:        1,  // C
-		audit.CoverQueued:            11, // A, C and the created records
-		audit.CoverNoOwn:             1,  // B
+		audit.CoverQueued:            12, // A, C and the created records with a position
+		audit.CoverNoOwn:             2,  // B and the unpositioned parent
 		audit.CoverOffMain:           2,  // D and E
-		audit.ParentsPresent:         4,  // the children with one entry for their one parent, inline and external
+		audit.ParentsPresent:         5,  // the children with one entry for their one parent, inline and external
 		audit.ParentsUncounted:       3,  // A, whose record keeps no inputs, the child whose stored copy is gone, and the body-less child
-		audit.ParentsMissing:         2,  // B and the parent
+		audit.ParentsMissing:         3,  // B and the two parents
 		audit.ParentsNotApplicable:   1,  // C
 		audit.ParentsMalformed:       4,  // D, E, and the inline and trimmed children with two entries for one parent
 		audit.ParentsSampleMatch:     2,
 		audit.ParentsSampleWrong:     1,
-		audit.ParentsSampleUnchecked: 1, // the child of a coinbase the store never held
+		audit.ParentsSampleUnchecked: 2, // the children of a coinbase the store never held and of the unpositioned parent
 		audit.SlotPosition:           2, // A and its page
 		audit.SlotCheckpoint:         1,
 		audit.SlotConversionMarker:   1, // A's page
@@ -257,8 +265,8 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 		audit.PageInvalidOwn:         1,
 		audit.Unrecognised:           1,
 	}, tally.Counts)
-	require.Equal(t, map[string]int64{"aerospike master record": 14}, tally.Kinds)
-	require.Equal(t, map[uint8]int64{3: 12, lane.CoinbaseLane: 1}, tally.Lanes)
+	require.Equal(t, map[string]int64{"aerospike master record": 16}, tally.Kinds)
+	require.Equal(t, map[uint8]int64{3: 13, lane.CoinbaseLane: 1}, tally.Lanes)
 	require.Equal(t, int64(10), tally.Faults())
 
 	// An external transaction the audit cannot read stops it: with no store to read from, and with

@@ -47,7 +47,7 @@ const (
 const (
 	ParentsSampleMatch     Count = "parent copy, sampled: every entry is its parent's own position"
 	ParentsSampleWrong     Count = "parent copy, sampled: an entry is not its parent's own position (FAULT)"
-	ParentsSampleUnchecked Count = "parent copy, sampled: a parent has no record left holding its position, so it is not checked"
+	ParentsSampleUnchecked Count = "parent copy, sampled: a parent has no record holding a position, so it is not checked"
 )
 
 // What the slot of a spent output holds: the spender's position.
