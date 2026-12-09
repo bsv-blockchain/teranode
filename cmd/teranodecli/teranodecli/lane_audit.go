@@ -1,0 +1,234 @@
+package teranodecli
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"strings"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/settings"
+	blockchainstore "github.com/bsv-blockchain/teranode/stores/blockchain"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
+	"github.com/bsv-blockchain/teranode/stores/utxo/utxoset"
+	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane/audit"
+)
+
+const laneAuditCommand = "audit-lane-coverage"
+
+const laneAuditLongHelp = `Counts how far the UTXO store's records carry lane positions, and checks that the lane map
+rows of the main chain list every position a record mined there holds. It reads an Aerospike or
+utxoset UTXO store and writes nothing to it.
+
+For each transaction record it counts whether the record holds its own position and in which
+lane, and whether a record that has parents holds its copy of their positions. On Aerospike it
+also counts the spender position in the slot of every spent output (a position, the checkpoint
+marker a record-less spender leaves, or empty), page records with and without their master's
+position, and slot moves still owed. On utxoset it also counts the unspent outputs and spend
+journal rows that hold their creator's position.
+
+It walks the main chain from the best block down to --from-height by parent hash, then reads each
+block's map rows and checks the positions queued against it. A coinbase in lane 254 is checked
+against the block its position names only, so a duplicate coinbase (BIP30) is not a fault. A
+coinbase in another lane, a record that names block ID 0 (seeded) and an unmined record are
+counted but not checked, because no row lists them.
+
+Counts marked FAULT mean a store or the rows are wrong. The others count what is not yet filled,
+which is expected on a store that was synced before lane positions. The command exits 1 when any
+fault is found.
+
+Stop teranode first. The command reads the best block before and after and fails if it moved. A
+node writing unmined transactions without a new block is not caught by that check.
+
+The UTXO store is opened read only: an Aerospike client with no store startup, or a Postgres pool
+whose transactions are all read only. The blockchain store opens as every teranode-cli command opens
+it, which on a node's own database finds its schema already in place.
+
+The Aerospike scan reads every record in the chosen partitions. The utxoset utxo and spend_journal
+tables are read with one count each, a full scan of each table. A run limited with --partitions or
+--tables counts only what it read; the report prints its scope.`
+
+type laneAuditFlags struct {
+	fromHeight    *uint
+	fromPartition *int
+	partitions    *int
+	workers       *int
+	tables        *string
+	samples       *int
+}
+
+func registerLaneAuditFlags(fs *flag.FlagSet) *laneAuditFlags {
+	return &laneAuditFlags{
+		fromHeight:    fs.Uint("from-height", 0, "Lowest main-chain height to walk and check; records mined below it are counted but not checked"),
+		fromPartition: fs.Int("from-partition", 0, "Aerospike: first of the 4,096 partitions to scan"),
+		partitions:    fs.Int("partitions", 0, "Aerospike: how many partitions to scan from --from-partition (0 = to the last)"),
+		workers:       fs.Int("workers", 8, "Aerospike: partitions scanned at once"),
+		tables:        fs.String("tables", strings.Join(utxoset.LaneAuditTables, ","), "utxoset: the tables to read"),
+		samples:       fs.Int("samples", 20, "Findings to list by block and position"),
+	}
+}
+
+// laneAuditChain is what the command reads of the blockchain store.
+type laneAuditChain interface {
+	audit.HeaderSource
+	audit.RowSource
+}
+
+var openLaneAuditChain = func(logger ulogger.Logger, tSettings *settings.Settings) (laneAuditChain, error) {
+	return blockchainstore.NewStore(logger, tSettings.BlockChain.StoreURL, tSettings)
+}
+
+// laneAuditScan reads the UTXO store's records against chain.
+type laneAuditScan func(ctx context.Context, chain *audit.Chain) (*audit.Tally, error)
+
+func laneAuditExecute(logger ulogger.Logger, tSettings *settings.Settings, f *laneAuditFlags, out io.Writer) func(args []string) error {
+	return func(args []string) error {
+		if len(args) > 0 {
+			return errors.NewInvalidArgumentError("%s takes no arguments, got %q", laneAuditCommand, args)
+		}
+
+		if *f.fromHeight > uint(^uint32(0)) {
+			return errors.NewInvalidArgumentError("--from-height %d is not a block height", *f.fromHeight)
+		}
+
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+
+		scan, err := laneAuditScanFor(logger, tSettings, f, out)
+		if err != nil {
+			return err
+		}
+
+		chain, err := openLaneAuditChain(logger, tSettings)
+		if err != nil {
+			return errors.NewStorageError("could not open the blockchain store", err)
+		}
+
+		return runLaneAudit(ctx, chain, scan, uint32(*f.fromHeight), *f.samples, out) //nolint:gosec // checked above
+	}
+}
+
+// laneAuditScanFor picks the scan for the configured UTXO store, which must be Aerospike or utxoset.
+func laneAuditScanFor(logger ulogger.Logger, tSettings *settings.Settings, f *laneAuditFlags, out io.Writer) (laneAuditScan, error) {
+	storeURL := tSettings.UtxoStore.UtxoStore
+	if storeURL == nil {
+		return nil, errors.NewConfigurationError("%s needs a utxostore setting", laneAuditCommand)
+	}
+
+	switch storeURL.Scheme {
+	case "aerospike":
+		partitions, err := partitionRange(*f.fromPartition, *f.partitions)
+		if err != nil {
+			return nil, err
+		}
+
+		return func(ctx context.Context, chain *audit.Chain) (*audit.Tally, error) {
+			client, err := util.GetAerospikeClient(logger, storeURL, tSettings)
+			if err != nil {
+				return nil, errors.NewStorageError("could not connect to aerospike", err)
+			}
+
+			namespace, set := aerospike.LaneAuditTarget(storeURL)
+
+			var done atomic.Int64
+
+			started := time.Now()
+
+			tally, err := aerospike.AuditLaneCoverage(ctx, client, namespace, set, chain, aerospike.LaneAuditOptions{
+				Partitions: partitions,
+				Workers:    *f.workers,
+				Progress: func(_ int, scanned int64) {
+					if n := done.Add(1); n%256 == 0 || int(n) == len(partitions) {
+						_, _ = fmt.Fprintf(out, "scanned %d of %d partitions, %d records, %.0f records a second\n",
+							n, len(partitions), scanned, float64(scanned)/time.Since(started).Seconds())
+					}
+				},
+			})
+			if tally != nil {
+				tally.Scope = append(tally.Scope, fmt.Sprintf("aerospike %s.%s partitions %d to %d", namespace, set, partitions[0], partitions[len(partitions)-1]))
+			}
+
+			return tally, err
+		}, nil
+
+	case utxo.NettingStoreScheme:
+		tables := strings.Split(*f.tables, ",")
+
+		return func(ctx context.Context, chain *audit.Chain) (*audit.Tally, error) {
+			pool, err := utxoset.OpenLaneAuditPool(ctx, storeURL)
+			if err != nil {
+				return nil, err
+			}
+
+			defer pool.Close()
+
+			started := time.Now()
+
+			tally, err := utxoset.AuditLaneCoverage(ctx, pool, chain, tables, func(table string, rows int64) {
+				_, _ = fmt.Fprintf(out, "read %d rows of %s, %.0f rows a second\n", rows, table, float64(rows)/time.Since(started).Seconds())
+			})
+			if tally != nil {
+				tally.Scope = append(tally.Scope, "utxoset tables "+strings.Join(tables, ", "))
+			}
+
+			return tally, err
+		}, nil
+
+	default:
+		return nil, errors.NewConfigurationError("%s reads an aerospike or utxoset utxostore, not %s", laneAuditCommand, storeURL.Scheme)
+	}
+}
+
+// runLaneAudit walks the main chain, scans the store, checks the queued positions against the map
+// rows and prints the report. It fails when the best block moved during the run or a fault was
+// found.
+func runLaneAudit(ctx context.Context, chainSrc laneAuditChain, scan laneAuditScan, fromHeight uint32, samples int, out io.Writer) error {
+	started := time.Now()
+
+	chain, tip, err := audit.WalkMainChain(ctx, chainSrc, fromHeight)
+	if err != nil {
+		return err
+	}
+
+	_, _ = fmt.Fprintf(out, "best block %s at height %d; %d main-chain blocks from height %d\n", tip.Hash, tip.Height, len(chain.Blocks), fromHeight)
+
+	tally, err := scan(ctx, chain)
+	if err != nil {
+		return err
+	}
+
+	found, err := audit.Compare(ctx, chainSrc, tally, samples)
+	if err != nil {
+		return err
+	}
+
+	after, err := audit.BestTip(ctx, chainSrc)
+	if err != nil {
+		return err
+	}
+
+	if after != tip {
+		return errors.NewProcessingError("the best block moved from %s at %d to %s at %d during the audit, so teranode is running; stop it and run again", tip.Hash, tip.Height, after.Hash, after.Height)
+	}
+
+	if err = tally.Report(out, found); err != nil {
+		return err
+	}
+
+	_, _ = fmt.Fprintf(out, "took %s\n", time.Since(started).Round(time.Second))
+
+	if n := tally.Faults(); n > 0 {
+		return errors.NewProcessingError("%s found %d faults", laneAuditCommand, n)
+	}
+
+	return nil
+}

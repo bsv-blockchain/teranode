@@ -1,0 +1,166 @@
+package audit
+
+import (
+	"context"
+	"testing"
+
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/stretchr/testify/require"
+)
+
+// fakeHeaders is a chain of headers linked by parent hash, block ID height+10, returning at most
+// perCall headers a read so a walk needs several reads.
+type fakeHeaders struct {
+	headers []*model.BlockHeader // by height
+	perCall int
+	broken  int // height whose parent link is replaced, or -1
+}
+
+func newFakeHeaders(n int) *fakeHeaders {
+	f := &fakeHeaders{perCall: 3, broken: -1}
+	prev := &chainhash.Hash{}
+
+	for h := 0; h < n; h++ {
+		header := &model.BlockHeader{Version: 1, HashPrevBlock: prev, HashMerkleRoot: &chainhash.Hash{byte(h)}, Nonce: uint32(h)} //nolint:gosec // small
+		f.headers = append(f.headers, header)
+		prev = header.Hash()
+	}
+
+	return f
+}
+
+func (f *fakeHeaders) meta(h int) *model.BlockHeaderMeta {
+	return &model.BlockHeaderMeta{ID: uint32(h + 10), Height: uint32(h), MinedSet: h%2 == 0} //nolint:gosec // small
+}
+
+func (f *fakeHeaders) GetBestBlockHeader(context.Context) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
+	top := len(f.headers) - 1
+	return f.headers[top], f.meta(top), nil
+}
+
+func (f *fakeHeaders) GetBlockHeadersByParentLinks(_ context.Context, hash *chainhash.Hash, n uint64) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error) {
+	var (
+		hs []*model.BlockHeader
+		ms []*model.BlockHeaderMeta
+	)
+
+	for h := len(f.headers) - 1; h >= 0; h-- {
+		if *f.headers[h].Hash() != *hash {
+			continue
+		}
+
+		for ; h >= 0 && len(hs) < f.perCall && uint64(len(hs)) < n; h-- {
+			header := f.headers[h]
+			if h == f.broken {
+				header = &model.BlockHeader{Version: 2, HashPrevBlock: header.HashPrevBlock, HashMerkleRoot: header.HashMerkleRoot}
+			}
+
+			hs = append(hs, header)
+			ms = append(ms, f.meta(h))
+		}
+
+		break
+	}
+
+	return hs, ms, nil
+}
+
+func TestWalkMainChainReadsDownToFromHeightInRisingOrder(t *testing.T) {
+	src := newFakeHeaders(8)
+
+	chain, tip, err := WalkMainChain(context.Background(), src, 0)
+	require.NoError(t, err)
+	require.Equal(t, uint32(7), tip.Height)
+	require.Equal(t, *src.headers[7].Hash(), tip.Hash)
+	require.Len(t, chain.Blocks, 8)
+
+	for h, b := range chain.Blocks {
+		require.Equal(t, Block{ID: uint32(h + 10), Height: uint32(h), MinedSet: h%2 == 0}, b) //nolint:gosec // small
+		require.True(t, chain.OnMain(b.ID))
+	}
+
+	chain, _, err = WalkMainChain(context.Background(), src, 5)
+	require.NoError(t, err)
+	require.Equal(t, []Block{{ID: 15, Height: 5}, {ID: 16, Height: 6, MinedSet: true}, {ID: 17, Height: 7}}, chain.Blocks)
+	require.False(t, chain.OnMain(14))
+}
+
+func TestWalkMainChainRefuses(t *testing.T) {
+	src := newFakeHeaders(8)
+
+	_, _, err := WalkMainChain(context.Background(), src, 8)
+	require.ErrorContains(t, err, "above the best block")
+
+	src.broken = 4
+	_, _, err = WalkMainChain(context.Background(), src, 0)
+	require.ErrorContains(t, err, "is not the parent")
+}
+
+type fakeRows map[uint32][]lane.MapRow
+
+func (f fakeRows) LaneMapRows(_ context.Context, blockID uint32) ([]lane.MapRow, error) {
+	return f[blockID], nil
+}
+
+func mustRows(t *testing.T, l uint8, positions ...uint64) []lane.MapRow {
+	t.Helper()
+
+	rows, err := lane.BuildMapRows(l, roaring64.BitmapOf(positions...))
+	require.NoError(t, err)
+
+	return rows
+}
+
+// Block 100 has no rows and comes before any block with rows; 101 has rows; 102 has none though
+// mined_set, a gap. Lane 3 of block 101 takes 5, 6 and 8 (a hole at 7).
+func TestCompareChecksQueuedPositionsAgainstEachBlocksRows(t *testing.T) {
+	tally := NewTally(testChain(0))
+
+	for _, r := range []Record{
+		{Own: lane.Pack(3, 1), BlockIDs: []uint32{10}},
+		{Own: lane.Pack(3, 5), BlockIDs: []uint32{11}},
+		{Own: lane.Pack(3, 8), BlockIDs: []uint32{11}},
+		{Own: lane.Pack(3, 7), BlockIDs: []uint32{11}},
+		{Own: lane.Pack(4, 5), BlockIDs: []uint32{11}},
+		{Own: lane.Pack(3, 2), BlockIDs: []uint32{12}},
+	} {
+		r.Parents = ParentsPresent
+		tally.Add(r)
+	}
+
+	src := fakeRows{11: mustRows(t, 3, 5, 6, 8)}
+
+	samples, err := Compare(context.Background(), src, tally, 10)
+	require.NoError(t, err)
+
+	require.Equal(t, int64(2), tally.Counts[CoverCovered])
+	require.Equal(t, int64(2), tally.Counts[CoverMissed])
+	require.Equal(t, int64(2), tally.Counts[CoverNoRows])
+	require.Equal(t, int64(1), tally.Counts[BlocksWithRows])
+	require.Equal(t, int64(1), tally.Counts[BlocksBefore])
+	require.Equal(t, int64(1), tally.Counts[BlocksGap])
+	require.Equal(t, int64(1), tally.Counts[BlocksGapMined])
+	require.Empty(t, tally.want, "positions are released block by block")
+
+	require.ElementsMatch(t, []Sample{
+		{Height: 101, BlockID: 11, Lane: 3, Position: 7, What: CoverMissed},
+		{Height: 101, BlockID: 11, Lane: 4, Position: 5, What: CoverMissed},
+		{Height: 102, BlockID: 12, What: BlocksGapMined},
+	}, samples)
+	require.Equal(t, int64(3), tally.Faults())
+}
+
+func TestCompareKeepsAtMostMaxSamples(t *testing.T) {
+	tally := NewTally(testChain(0))
+	for p := uint64(1); p <= 5; p++ {
+		tally.Add(Record{Own: lane.Pack(3, p), BlockIDs: []uint32{11}, Parents: ParentsPresent})
+	}
+
+	samples, err := Compare(context.Background(), fakeRows{11: mustRows(t, 4, 1)}, tally, 2)
+	require.NoError(t, err)
+	require.Len(t, samples, 2)
+	require.Equal(t, int64(5), tally.Counts[CoverMissed])
+}

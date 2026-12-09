@@ -411,10 +411,7 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 		log.Fatal("Failed to init placeholder key")
 	}
 
-	setName := aerospikeURL.Query().Get("set")
-	if setName == "" {
-		setName = "txmeta"
-	}
+	_, setName := LaneAuditTarget(aerospikeURL)
 
 	externalStoreURL, err := parseExternalStoreURL(aerospikeURL.Query().Get("externalStore"))
 	if err != nil {

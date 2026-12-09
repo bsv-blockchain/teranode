@@ -1,0 +1,107 @@
+package audit
+
+import (
+	"bytes"
+	"testing"
+
+	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/stretchr/testify/require"
+)
+
+// testChain is main-chain blocks with IDs 10, 11 and 12 at heights 100 to 102.
+func testChain(fromHeight uint32) *Chain {
+	return NewChain([]Block{{ID: 10, Height: 100, MinedSet: true}, {ID: 11, Height: 101, MinedSet: true}, {ID: 12, Height: 102, MinedSet: true}}, fromHeight)
+}
+
+// Each record lands in one own-position count and one rows-check count; only a record that can be
+// checked is queued against a block.
+func TestTallyClassifiesARecord(t *testing.T) {
+	cases := []struct {
+		name   string
+		record Record
+		own    Count
+		cover  Count
+	}{
+		{"no position", Record{Own: lane.None, BlockIDs: []uint32{11}}, OwnNone, CoverNoOwn},
+		{"zero position part", Record{Own: lane.Pack(3, 0), BlockIDs: []uint32{11}}, OwnInvalid, CoverNoOwn},
+		{"mined on the main chain", Record{Own: lane.Pack(3, 7), BlockIDs: []uint32{11}}, OwnLane, CoverQueued},
+		{"unmined", Record{Own: lane.Pack(3, 7)}, OwnLane, CoverUnmined},
+		{"mined off the main chain", Record{Own: lane.Pack(3, 7), BlockIDs: []uint32{99}}, OwnLane, CoverOffMain},
+		{"seeded at block ID 0", Record{Own: lane.Pack(3, 7), BlockIDs: []uint32{0}}, OwnLane, CoverBlockZero},
+		{"conversion lane", Record{Own: lane.Pack(lane.BackfillLane, 2), BlockIDs: []uint32{11}}, OwnConversionLane, CoverQueued},
+		{"coinbase at its block", Record{Coinbase: true, Own: lane.CoinbasePosition(11), BlockIDs: []uint32{11}}, OwnCoinbaseLane, CoverQueued},
+		{"coinbase naming another block", Record{Coinbase: true, Own: lane.CoinbasePosition(11), BlockIDs: []uint32{12}}, OwnCoinbaseLaneWrong, CoverNoOwn},
+		{"coinbase lane on a non-coinbase", Record{Own: lane.CoinbasePosition(11), BlockIDs: []uint32{11}}, OwnCoinbaseLaneNotCB, CoverNoOwn},
+		{"coinbase in another lane", Record{Coinbase: true, Own: lane.Pack(3, 7), BlockIDs: []uint32{11}}, OwnCoinbaseElsewhere, CoverCoinbase},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tally := NewTally(testChain(0))
+			tc.record.Kind = "test"
+			tc.record.Parents = ParentsPresent
+			tally.Add(tc.record)
+
+			require.Equal(t, map[Count]int64{tc.own: 1, tc.cover: 1, ParentsPresent: 1}, tally.Counts)
+			require.Equal(t, map[string]int64{"test": 1}, tally.Kinds)
+			require.Equal(t, tc.cover == CoverQueued, len(tally.want) == 1)
+		})
+	}
+}
+
+// A block the walk did not reach may be a main-chain block below --from-height, so a record mined
+// there is not called off the main chain.
+func TestTallyDoesNotJudgeBlocksBelowTheWalk(t *testing.T) {
+	tally := NewTally(testChain(101))
+	tally.Add(Record{Own: lane.Pack(3, 7), BlockIDs: []uint32{5}, Parents: ParentsMissing})
+
+	require.Equal(t, int64(1), tally.Counts[CoverBelowWalk])
+	require.Zero(t, tally.Counts[CoverOffMain])
+}
+
+// A duplicate coinbase (BIP30) sits in two main-chain blocks, but only the block its position names
+// lists it.
+func TestTallyQueuesADuplicateCoinbaseAtItsOwnBlockOnly(t *testing.T) {
+	tally := NewTally(testChain(0))
+	tally.Add(Record{Coinbase: true, Own: lane.CoinbasePosition(10), BlockIDs: []uint32{10, 12}, Parents: ParentsNotApplicable})
+
+	require.Len(t, tally.want, 1)
+	require.True(t, tally.want[10][lane.CoinbaseLane].Contains(10))
+}
+
+func TestMergeAddsCountsKindsLanesAndPositions(t *testing.T) {
+	a, b := NewTally(testChain(0)), NewTally(testChain(0))
+	a.Add(Record{Kind: "x", Own: lane.Pack(3, 7), BlockIDs: []uint32{11}, Parents: ParentsPresent})
+	b.Add(Record{Kind: "x", Own: lane.Pack(3, 8), BlockIDs: []uint32{11}, Parents: ParentsPresent})
+	b.Add(Record{Kind: "y", Own: lane.Pack(4, 1), BlockIDs: []uint32{12}, Parents: ParentsMissing})
+	b.Inc(SlotEmpty, 2)
+	b.Scope = []string{"b"}
+
+	a.Merge(b)
+
+	require.Equal(t, map[string]int64{"x": 2, "y": 1}, a.Kinds)
+	require.Equal(t, map[uint8]int64{3: 2, 4: 1}, a.Lanes)
+	require.Equal(t, int64(2), a.Counts[SlotEmpty])
+	require.Equal(t, int64(3), a.Counts[CoverQueued])
+	require.ElementsMatch(t, []uint64{7, 8}, a.want[11][3].ToArray())
+	require.ElementsMatch(t, []uint64{1}, a.want[12][4].ToArray())
+	require.Equal(t, []string{"b"}, a.Scope)
+}
+
+// The report prints every count it has, the faults total, and the samples.
+func TestReportListsCountsFaultsAndSamples(t *testing.T) {
+	tally := NewTally(testChain(0))
+	tally.Scope = []string{"aerospike partitions 0-4095"}
+	tally.Add(Record{Kind: "master", Own: lane.Pack(3, 0), Parents: ParentsMalformed})
+	tally.Inc(SlotCheckpoint, 4)
+
+	var out bytes.Buffer
+	require.NoError(t, tally.Report(&out, []Sample{{Height: 101, BlockID: 11, Lane: 3, Position: 9, What: CoverMissed}}))
+
+	text := out.String()
+	require.Contains(t, text, "scope: aerospike partitions 0-4095")
+	require.Contains(t, text, string(SlotCheckpoint))
+	require.Contains(t, text, "height 101 (block ID 11) lane 3 position 9")
+	require.Contains(t, text, "faults: 2")
+	require.Equal(t, int64(2), tally.Faults())
+}

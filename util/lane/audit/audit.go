@@ -1,0 +1,388 @@
+// Package audit counts how far a UTXO store's records carry lane positions, and whether the lane
+// map rows of the main chain cover the positions the records hold. The stores hand it what they
+// read; it writes nothing. teranode-cli audit-lane-coverage runs it over a stopped node.
+package audit
+
+import (
+	"fmt"
+	"io"
+	"sort"
+
+	"github.com/RoaringBitmap/roaring/v2"
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
+	"github.com/bsv-blockchain/teranode/util/lane"
+)
+
+// Count names one thing the audit counts. Its text is the report line.
+type Count string
+
+// What a record's own position is.
+const (
+	OwnNone              Count = "own position: none"
+	OwnInvalid           Count = "own position: not a valid position (FAULT)"
+	OwnLane              Count = "own position: lanes 0 to 253"
+	OwnCoinbaseLane      Count = "own position: coinbase lane 254 at one of its blocks"
+	OwnCoinbaseLaneWrong Count = "own position: coinbase lane 254 naming none of its blocks (FAULT)"
+	OwnCoinbaseLaneNotCB Count = "own position: coinbase lane 254 on a record that is not a coinbase (FAULT)"
+	OwnCoinbaseElsewhere Count = "own position: a coinbase outside lane 254 (stored before coinbases took that lane, or seeded)"
+	OwnConversionLane    Count = "own position: conversion lane 255"
+)
+
+// What a record's copy of its parents' positions is.
+const (
+	ParentsNotApplicable Count = "parent copy: none needed (coinbase)"
+	ParentsMissing       Count = "parent copy: missing"
+	ParentsMalformed     Count = "parent copy: unreadable or holds an invalid position (FAULT)"
+	ParentsPresent       Count = "parent copy: present"
+)
+
+// What the slot of a spent output holds: the spender's position.
+const (
+	SlotPosition   Count = "spent slot: spender position"
+	SlotCheckpoint Count = "spent slot: checkpoint marker (spender stored no record)"
+	SlotEmpty      Count = "spent slot: empty"
+	SlotFrozen     Count = "spent slot: frozen output, not a spend"
+	SlotInvalid    Count = "spent slot: not a position or the marker (FAULT)"
+	SlotUnreadable Count = "spent slot: record whose slot bin is unreadable (FAULT)"
+)
+
+// Aerospike page records and moves still owed.
+const (
+	PageWithOwn    Count = "page record: holds its master's position"
+	PageWithoutOwn Count = "page record: holds no position"
+	OwedMoves      Count = "master record: slot moves still owed"
+	Unrecognised   Count = "record that is not a transaction record"
+)
+
+// Whether the audit can check a record's own position against the map rows.
+const (
+	CoverUnmined   Count = "rows check: not mined, so no row lists it"
+	CoverOffMain   Count = "rows check: mined only off the main chain"
+	CoverBlockZero Count = "rows check: names block ID 0 (seeded), so no row lists it"
+	CoverCoinbase  Count = "rows check: coinbase outside lane 254, which no row lists"
+	CoverBelowWalk Count = "rows check: mined below --from-height, not checked"
+	CoverQueued    Count = "rows check: queued against its main-chain block"
+	CoverNoOwn     Count = "rows check: no own position, or a faulty one, to check"
+	CoverCovered   Count = "rows check: listed by its block's row"
+	CoverNoRows    Count = "rows check: its block has no rows"
+	CoverMissed    Count = "rows check: its block's rows do not list it (FAULT)"
+	BlocksWithRows Count = "blocks: on the main chain with rows"
+	BlocksBefore   Count = "blocks: on the main chain without rows, below the first with rows"
+	BlocksGap      Count = "blocks: on the main chain without rows, above the first with rows"
+	BlocksGapMined Count = "blocks: of those above, mined_set (FAULT)"
+)
+
+// faults are the counts that mean a store or the rows are wrong, not merely not yet filled.
+var faults = map[Count]bool{
+	OwnInvalid: true, OwnCoinbaseLaneWrong: true, OwnCoinbaseLaneNotCB: true, ParentsMalformed: true,
+	SlotInvalid: true, SlotUnreadable: true, CoverMissed: true, BlocksGapMined: true, CoinInvalid: true, JournalInvalid: true,
+}
+
+// IsFault reports whether c counts something wrong rather than something not yet filled.
+func IsFault(c Count) bool { return faults[c] }
+
+// Block is one main-chain block.
+type Block struct {
+	ID       uint32
+	Height   uint32
+	MinedSet bool
+}
+
+// Chain is the main chain the audit checks against: its blocks from FromHeight to the tip, in
+// rising height.
+type Chain struct {
+	Blocks     []Block
+	FromHeight uint32
+	main       *roaring.Bitmap
+}
+
+// NewChain builds a Chain from its blocks in rising height.
+func NewChain(blocks []Block, fromHeight uint32) *Chain {
+	c := &Chain{Blocks: blocks, FromHeight: fromHeight, main: roaring.New()}
+
+	for _, b := range blocks {
+		c.main.Add(b.ID)
+	}
+
+	return c
+}
+
+// OnMain reports whether the block with this ID is on the walked main chain.
+func (c *Chain) OnMain(id uint32) bool { return c.main.Contains(id) }
+
+// UnreadablePosition is what a store hands Add for a stored own position that is not an integer:
+// it is not None and not a valid position, so it counts as OwnInvalid.
+const UnreadablePosition = uint64(1) << 56
+
+// Record is what a store read about one transaction record.
+type Record struct {
+	Kind     string // the store's name for where it came from, for the report
+	Coinbase bool
+	Own      uint64   // lane.None when the record holds no own position
+	BlockIDs []uint32 // the blocks it is mined in; none for an unmined record
+	Parents  Count    // one of the parent copy counts
+}
+
+// Tally adds up what an audit read. A Tally is not safe for concurrent use: give each worker its
+// own and Merge them.
+type Tally struct {
+	Counts map[Count]int64
+	Kinds  map[string]int64
+	Lanes  map[uint8]int64 // valid own positions by lane
+	chain  *Chain
+	want   map[uint32]lane.LaneBitmaps // main-chain block ID to the positions its records hold
+	Scope  []string                    // what the run read, for the report
+}
+
+// NewTally starts a Tally that checks records against chain.
+func NewTally(chain *Chain) *Tally {
+	return &Tally{Counts: map[Count]int64{}, Kinds: map[string]int64{}, Lanes: map[uint8]int64{}, chain: chain, want: map[uint32]lane.LaneBitmaps{}}
+}
+
+// Add counts one transaction record.
+func (t *Tally) Add(r Record) {
+	t.Kinds[r.Kind]++
+	t.Counts[r.Parents]++
+
+	own := t.own(r)
+	t.Counts[own]++
+
+	switch {
+	case !lane.Valid(r.Own) || IsFault(own):
+		t.Counts[CoverNoOwn]++
+	case len(r.BlockIDs) == 0:
+		t.Counts[CoverUnmined]++
+	case own == OwnCoinbaseElsewhere:
+		t.Counts[CoverCoinbase]++
+	default:
+		t.queue(r, own)
+	}
+}
+
+func (t *Tally) own(r Record) Count {
+	if r.Own == lane.None {
+		return OwnNone
+	}
+
+	if !lane.Valid(r.Own) {
+		return OwnInvalid
+	}
+
+	l := lane.Lane(r.Own)
+	t.Lanes[l]++
+
+	switch {
+	case l == lane.CoinbaseLane && !r.Coinbase:
+		return OwnCoinbaseLaneNotCB
+	case l == lane.CoinbaseLane:
+		for _, id := range r.BlockIDs {
+			if lane.CoinbasePosition(id) == r.Own {
+				return OwnCoinbaseLane
+			}
+		}
+
+		return OwnCoinbaseLaneWrong
+	case r.Coinbase:
+		return OwnCoinbaseElsewhere
+	case l == lane.BackfillLane:
+		return OwnConversionLane
+	default:
+		return OwnLane
+	}
+}
+
+// queue adds the record's position to the block whose row must list it: for a coinbase in its lane
+// the block it names (a duplicate coinbase, BIP30, sits in two blocks and only one row lists it),
+// otherwise each main-chain block it is mined in.
+func (t *Tally) queue(r Record, own Count) {
+	var blocks []uint32
+
+	seenZero, seenBelow := false, false
+
+	for _, id := range r.BlockIDs {
+		switch {
+		case t.chain.OnMain(id):
+			if own == OwnCoinbaseLane && lane.CoinbasePosition(id) != r.Own {
+				continue
+			}
+
+			blocks = append(blocks, id)
+		case id == 0:
+			seenZero = true
+		case t.chain.FromHeight > 0:
+			// Not walked: it may be a main-chain block below --from-height.
+			seenBelow = true
+		}
+	}
+
+	switch {
+	case len(blocks) > 0:
+	case seenZero:
+		t.Counts[CoverBlockZero]++
+		return
+	case seenBelow:
+		t.Counts[CoverBelowWalk]++
+		return
+	default:
+		t.Counts[CoverOffMain]++
+		return
+	}
+
+	t.Counts[CoverQueued]++
+
+	l, position := lane.Unpack(r.Own)
+
+	for _, id := range blocks {
+		lanes := t.want[id]
+		if lanes == nil {
+			lanes = lane.LaneBitmaps{}
+			t.want[id] = lanes
+		}
+
+		bm := lanes[l]
+		if bm == nil {
+			bm = roaring64.New()
+			lanes[l] = bm
+		}
+
+		bm.Add(position)
+	}
+}
+
+// Inc adds n to a count that is not about a whole record: a slot, a page, an owed move.
+func (t *Tally) Inc(c Count, n int64) {
+	if n != 0 {
+		t.Counts[c] += n
+	}
+}
+
+// Merge adds other's counts and queued positions into t. Both must check against the same chain.
+func (t *Tally) Merge(other *Tally) {
+	for c, n := range other.Counts {
+		t.Counts[c] += n
+	}
+
+	for k, n := range other.Kinds {
+		t.Kinds[k] += n
+	}
+
+	for l, n := range other.Lanes {
+		t.Lanes[l] += n
+	}
+
+	for id, lanes := range other.want {
+		mine := t.want[id]
+		if mine == nil {
+			t.want[id] = lanes
+			continue
+		}
+
+		for l, bm := range lanes {
+			if mine[l] == nil {
+				mine[l] = bm
+			} else {
+				mine[l].Or(bm)
+			}
+		}
+	}
+
+	t.Scope = append(t.Scope, other.Scope...)
+}
+
+// Faults is the total of the fault counts.
+func (t *Tally) Faults() int64 {
+	var n int64
+
+	for c, v := range t.Counts {
+		if IsFault(c) {
+			n += v
+		}
+	}
+
+	return n
+}
+
+// Sample is one finding the report names by place.
+type Sample struct {
+	Height   uint32
+	BlockID  uint32
+	Lane     uint8
+	Position uint64 // 0 for a block finding
+	What     Count
+}
+
+// Report writes the counts, one per line, in a fixed order, then the samples.
+func (t *Tally) Report(w io.Writer, samples []Sample) error {
+	var lines []string
+
+	for _, s := range t.Scope {
+		lines = append(lines, "scope: "+s)
+	}
+
+	kinds := make([]string, 0, len(t.Kinds))
+	for k := range t.Kinds {
+		kinds = append(kinds, k)
+	}
+
+	sort.Strings(kinds)
+
+	for _, k := range kinds {
+		lines = append(lines, fmt.Sprintf("records: %-40s %d", k, t.Kinds[k]))
+	}
+
+	for _, c := range reportOrder {
+		if n, ok := t.Counts[c]; ok {
+			lines = append(lines, fmt.Sprintf("%-100s %d", string(c), n))
+		}
+	}
+
+	lanes := make([]int, 0, len(t.Lanes))
+	for l := range t.Lanes {
+		lanes = append(lanes, int(l))
+	}
+
+	sort.Ints(lanes)
+
+	for _, l := range lanes {
+		lines = append(lines, fmt.Sprintf("own positions in lane %d: %d", l, t.Lanes[uint8(l)])) //nolint:gosec // from a uint8
+	}
+
+	for _, s := range samples {
+		if s.Position == 0 {
+			lines = append(lines, fmt.Sprintf("sample: height %d (block ID %d): %s", s.Height, s.BlockID, s.What))
+		} else {
+			lines = append(lines, fmt.Sprintf("sample: height %d (block ID %d) lane %d position %d: %s", s.Height, s.BlockID, s.Lane, s.Position, s.What))
+		}
+	}
+
+	lines = append(lines, fmt.Sprintf("faults: %d", t.Faults()))
+
+	for _, l := range lines {
+		if _, err := fmt.Fprintln(w, l); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+var reportOrder = []Count{
+	OwnNone, OwnInvalid, OwnLane, OwnCoinbaseLane, OwnCoinbaseLaneWrong, OwnCoinbaseLaneNotCB, OwnCoinbaseElsewhere, OwnConversionLane,
+	ParentsNotApplicable, ParentsMissing, ParentsMalformed, ParentsPresent,
+	SlotPosition, SlotCheckpoint, SlotEmpty, SlotFrozen, SlotInvalid, SlotUnreadable,
+	PageWithOwn, PageWithoutOwn, OwedMoves, Unrecognised,
+	CoinWithPosition, CoinWithoutPosition, CoinInvalid, JournalWithPosition, JournalWithoutPosition, JournalInvalid,
+	CoverNoOwn, CoverUnmined, CoverOffMain, CoverBlockZero, CoverCoinbase, CoverBelowWalk, CoverQueued, CoverCovered, CoverNoRows, CoverMissed,
+	BlocksWithRows, BlocksBefore, BlocksGap, BlocksGapMined,
+}
+
+// The utxoset copies of a coin's creating position: on the unspent output, and on the journal row
+// a spend keeps of it.
+const (
+	CoinWithPosition       Count = "unspent output: holds its creator's position"
+	CoinWithoutPosition    Count = "unspent output: holds no position"
+	CoinInvalid            Count = "unspent output: not a valid position (FAULT)"
+	JournalWithPosition    Count = "spend journal row: holds its coin's position"
+	JournalWithoutPosition Count = "spend journal row: holds no position"
+	JournalInvalid         Count = "spend journal row: not a valid position (FAULT)"
+)
