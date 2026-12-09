@@ -60,9 +60,10 @@ func (u *BlockValidation) storeMinedLaneRows(ctx context.Context, block *model.B
 	return nil
 }
 
-// markMinedIfLaneRowsStored is the stored-rows shortcut at the mined step's row insert: when the insert
-// failed and the block's lane map rows are already stored at mined_set generation 0, it sets mined_set
-// and reports that it did. The mined write before the insert succeeded, so every record is marked.
+// markMinedIfLaneRowsStored is the stored-rows shortcut at the mined step's row step: when the step
+// failed (a lane bitmaps read not done in time, rows that cannot be built, or the insert) and the
+// block's lane map rows are already stored at mined_set generation 0, it sets mined_set and reports
+// that it did. The mined write before the insert succeeded, so every record is marked.
 // The membership check does not run for a block marked this way.
 func (u *BlockValidation) markMinedIfLaneRowsStored(ctx context.Context, block *model.Block, meta *model.BlockHeaderMeta) (bool, error) {
 	stored, err := u.laneRowsStoredAtGenerationZero(ctx, block, meta)
