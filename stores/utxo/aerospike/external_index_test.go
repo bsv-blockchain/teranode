@@ -31,6 +31,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/txparse"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
@@ -230,6 +231,16 @@ func TestOutputIndex_ReadsEachOutputAsTheWholeFileHasIt(t *testing.T) {
 				vouts, err := inpoints.GetParentVoutsAtIndex(0)
 				require.NoError(t, err)
 				require.Equal(t, []uint32{tc.tx.Inputs[0].PreviousTxOutIndex}, vouts)
+
+				// The pruner's input parser, which reads the same file.
+				reader, err := s.externalStore.GetIoReader(ctx, txid[:], fileformat.FileTypeTx)
+				require.NoError(t, err)
+
+				inputs, err := txparse.ParseInputReferencesFromExtendedTx(reader)
+				require.NoError(t, reader.Close())
+				require.NoError(t, err)
+				require.Len(t, inputs, 1)
+				require.Equal(t, *tc.tx.Inputs[0].PreviousTxIDChainHash(), *inputs[0].PreviousTxIDChainHash())
 			}
 		})
 	}
@@ -257,7 +268,14 @@ func TestReadIndexedOutputs_LeavesWhatItCannotReadByPosition(t *testing.T) {
 	unseekable := newExternalOutputsStore(t)
 	require.NoError(t, unseekable.writeExternalFile(ctx, &txid, fileformat.FileTypeTx, tx.ExtendedBytes()))
 
-	for name, s := range map[string]*Store{"1.0 file": v1, "reader with no header in front of it": unseekable} {
+	// A blob server older than 2.0 writes a 1.0 header in front of the indexed body.
+	index, ok := outputIndexFor(fileformat.FileTypeTx, tx.ExtendedBytes())
+	require.True(t, ok)
+
+	oldServer, _ := newIndexedStore(t)
+	require.NoError(t, oldServer.externalStore.Set(ctx, txid[:], fileformat.FileTypeTx, slices.Concat(tx.ExtendedBytes(), index)))
+
+	for name, s := range map[string]*Store{"1.0 file": v1, "reader with no header in front of it": unseekable, "1.0 header in front of an indexed body": oldServer} {
 		t.Run(name, func(t *testing.T) {
 			_, handled, opened, err := s.readIndexedOutputs(ctx, txid, []uint32{0})
 			require.NoError(t, err)
@@ -267,6 +285,13 @@ func TestReadIndexedOutputs_LeavesWhatItCannotReadByPosition(t *testing.T) {
 			whole, _, err := s.readExternalOutputsFrom(ctx, txid, postGenesisHeight, opened)
 			require.NoError(t, err)
 			require.Equal(t, tx.Outputs[99].Satoshis, whole.output(99).Satoshis)
+
+			decoded, _, err := s.readExternalTransaction(ctx, txid, true)
+			require.NoError(t, err)
+			require.Equal(t, txid, *decoded.TxIDChainHash())
+
+			_, err = s.GetTxInpointsFromExternalStore(ctx, txid)
+			require.NoError(t, err)
 		})
 	}
 
