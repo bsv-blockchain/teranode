@@ -3,7 +3,9 @@ package aerospike_test
 import (
 	"context"
 	"encoding/binary"
+	"fmt"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -17,7 +19,9 @@ import (
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	teranodeaerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
+	aeropruner "github.com/bsv-blockchain/teranode/stores/utxo/aerospike/pruner"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
@@ -551,7 +555,7 @@ func TestParentLanePositionsOnAerospike(t *testing.T) {
 	require.True(t, answers[0].IsCoinbase, "the parent read says the parent is a coinbase")
 	require.Equal(t, lane.Pack(7, 99), answers[0].LanePosition)
 
-	// The block parent check's Get and the subtree prefetch's BatchDecorate read the flag too.
+	// The block parent check's Get and a BatchDecorate read the flag too.
 	for _, tx := range []*bt.Tx{parent, coinbase} {
 		md, err := store.Get(ctx, tx.TxIDChainHash(), fields.BlockIDs, fields.LanePosition, fields.IsCoinbase)
 		require.NoError(t, err)
@@ -560,7 +564,7 @@ func TestParentLanePositionsOnAerospike(t *testing.T) {
 		items := []*utxo.UnresolvedMetaData{{Hash: *tx.TxIDChainHash()}}
 		require.NoError(t, store.BatchDecorate(ctx, items, fields.BlockIDs, fields.BlockHeights, fields.Outputs, fields.LanePosition, fields.IsCoinbase))
 		require.NoError(t, items[0].Err)
-		require.Equal(t, tx.IsCoinbase(), items[0].Data.IsCoinbase, "prefetch read")
+		require.Equal(t, tx.IsCoinbase(), items[0].Data.IsCoinbase, "batch read")
 	}
 
 	// The parent read takes a record without the coinbase bin as not a coinbase.
@@ -1400,4 +1404,1129 @@ func TestMinedWriteReturnsLanePositionOnAerospike(t *testing.T) {
 		require.Equal(t, int(lane.ToSigned(lane.Pack(200, 99))), setMined(aerospike.NewValue(1))["lanePos"], "asked for the own position")
 		require.NotContains(t, setMined(aerospike.NewValue(2)), "lanePos", "bit 1 alone, reserved, asks for nothing yet")
 	})
+}
+
+// BenchmarkSpendAndCreateLanePosition is the validator's spend and create of a two-input transaction
+// at shadow, each parent a record of its own, from many callers at once so the spend batcher fills
+// its batches. Compare runs from before and after a change to the spend reply with benchstat.
+func BenchmarkSpendAndCreateLanePosition(b *testing.B) {
+	tSettings := test.CreateBaseTestSettings(b)
+	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+
+	store, ctx, deferFn := initAerospikeBench(b, tSettings, ulogger.NewErrorTestLogger(b))
+	defer deferFn()
+
+	positions := make([]uint64, b.N)
+	for i := range positions {
+		positions[i] = lane.Pack(9, uint64(i)+1) //nolint:gosec // i counts up from 0
+	}
+
+	store.SetLanePositionSource(tests.NewScriptedLanePositions(positions...))
+	defer store.SetLanePositionSource(nil)
+
+	children := make([]*bt.Tx, b.N)
+
+	for i := range children {
+		child := bt.NewTx()
+
+		for k := range 2 {
+			parent := bt.NewTx()
+			parent.LockTime = teranodeaerospike.NextUniqueLockTime()
+			require.NoError(b, parent.From("00000000000000000000000000000000000000000000000000000000000000ab", uint32(2*i+k), //nolint:gosec // a small count
+				"76a914000000000000000000000000000000000000000088ac", 1_000_000))
+			require.NoError(b, parent.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1_000))
+
+			_, err := store.Create(ctx, parent, 100, utxo.WithLanePosition(lane.Pack(8, uint64(2*i+k)+1))) //nolint:gosec // a small count
+			require.NoError(b, err)
+
+			require.NoError(b, child.FromUTXOs(&bt.UTXO{
+				TxIDHash:      parent.TxIDChainHash(),
+				Vout:          0,
+				LockingScript: parent.Outputs[0].LockingScript,
+				Satoshis:      parent.Outputs[0].Satoshis,
+			}))
+		}
+
+		require.NoError(b, child.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 500))
+		children[i] = child
+	}
+
+	var next atomic.Int64
+
+	b.SetParallelism(64)
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	b.RunParallel(func(pb *testing.PB) {
+		for pb.Next() {
+			i := next.Add(1) - 1
+
+			if _, _, err := store.SpendAndCreate(ctx, children[i], 101); err != nil {
+				b.Errorf("spend and create %d: %v", i, err)
+			}
+		}
+	})
+}
+
+// laneRaceParents creates the two parents of a race test: P1 spent at output 0 on its master, P2 at
+// an output on its first page, so every case covers a paged slot.
+func laneRaceParents(t *testing.T, ctx context.Context, store *teranodeaerospike.Store, seed uint32, batch int) (p1, p2 *bt.Tx, child *bt.Tx) {
+	t.Helper()
+
+	p1 = laneParent(t, seed, 1)
+	p2 = laneParent(t, seed+1, batch+2)
+
+	for _, p := range []*bt.Tx{p1, p2} {
+		_, err := store.Create(ctx, p, 100, utxo.WithLanePosition(lane.Pack(2, uint64(seed))))
+		require.NoError(t, err)
+	}
+
+	child = bt.NewTx()
+
+	for _, in := range []struct {
+		parent *bt.Tx
+		vout   uint32
+	}{{p1, 0}, {p2, uint32(batch + 1)}} { //nolint:gosec // a small test batch size
+		require.NoError(t, child.FromUTXOs(&bt.UTXO{
+			TxIDHash:      in.parent.TxIDChainHash(),
+			Vout:          in.vout,
+			LockingScript: in.parent.Outputs[in.vout].LockingScript,
+			Satoshis:      in.parent.Outputs[in.vout].Satoshis,
+		}))
+	}
+
+	require.NoError(t, child.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 500))
+
+	return p1, p2, child
+}
+
+// Two validators of one transaction T, which spends P1 (master record) and P2 (a page), converge on
+// one lane position: the first input's slot position wins, every other slot naming T is rewritten
+// to it, and the create carries it, in every order the spends and creates can land.
+func TestTwoValidatorsConvergeOnOneLanePosition(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	logger := ulogger.NewErrorTestLogger(t)
+	tSettings := test.CreateBaseTestSettings(t)
+
+	client, store, _, deferFn := initAerospike(t, tSettings, logger)
+	t.Cleanup(deferFn)
+
+	batch := tSettings.UtxoStore.UtxoBatchSize
+
+	// Pod 3 proposes lane 7 position 41,000, pod 9 lane 13 position 600, a third validation lane 21
+	// position 77.
+	pod3, pod9, third := lane.Pack(7, 41_000), lane.Pack(13, 600), lane.Pack(21, 77)
+
+	slots := func(t *testing.T, p1, p2 *bt.Tx) [2]uint64 {
+		t.Helper()
+
+		v1, ok := recordBin(t, client, store, p1, 0, fields.SpendingLanePositions)
+		require.True(t, ok)
+		v2, ok := recordBin(t, client, store, p2, 1, fields.SpendingLanePositions)
+		require.True(t, ok)
+
+		return [2]uint64{slotLanes(t, v1)[0], slotLanes(t, v2)[1]}
+	}
+
+	for i, tc := range []struct {
+		name string
+		// stage leaves what earlier validators left before the call under test.
+		stage func(t *testing.T, child *bt.Tx)
+		// proposed is what the call under test takes from its source.
+		proposed uint64
+		want     uint64
+	}{
+		{
+			name: "pod 9 spent P2 first and died, pod 3 keeps its own",
+			stage: func(t *testing.T, child *bt.Tx) {
+				_, err := store.SpendInputsWithLanePosition(ctx, child, 101, pod9, 1)
+				require.NoError(t, err)
+			},
+			proposed: pod3, want: pod3,
+		},
+		{
+			name: "pod 9 spent P1 first and died, pod 3 adopts pod 9's",
+			stage: func(t *testing.T, child *bt.Tx) {
+				_, err := store.SpendInputsWithLanePosition(ctx, child, 101, pod9, 0)
+				require.NoError(t, err)
+			},
+			proposed: pod3, want: pod9,
+		},
+		{
+			name: "pod 3 spent everything and died before its create, pod 9 adopts pod 3's",
+			stage: func(t *testing.T, child *bt.Tx) {
+				_, err := store.SpendInputsWithLanePosition(ctx, child, 101, pod3, 0, 1)
+				require.NoError(t, err)
+			},
+			proposed: pod9, want: pod3,
+		},
+		{
+			name: "both died before the create, a third validation repairs",
+			stage: func(t *testing.T, child *bt.Tx) {
+				_, err := store.SpendInputsWithLanePosition(ctx, child, 101, pod3, 0)
+				require.NoError(t, err)
+				_, err = store.SpendInputsWithLanePosition(ctx, child, 101, pod9, 1)
+				require.NoError(t, err)
+			},
+			proposed: third, want: pod3,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p1, p2, child := laneRaceParents(t, ctx, store, uint32(30+2*i), batch) //nolint:gosec // a small index
+
+			tc.stage(t, child)
+
+			store.SetLanePositionSource(tests.NewScriptedLanePositions(tc.proposed))
+			t.Cleanup(func() { store.SetLanePositionSource(nil) })
+
+			md, _, err := store.SpendAndCreate(ctx, child, 101)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, md.LanePosition, "the create carries the first input's slot position")
+
+			require.Equal(t, [2]uint64{tc.want, tc.want}, slots(t, p1, p2), "every slot names T at the record's position")
+
+			got, err := store.Get(ctx, child.TxIDChainHash(), fields.LanePosition)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got.LanePosition)
+
+			// The other validator's call, arriving last, changes nothing.
+			store.SetLanePositionSource(tests.NewScriptedLanePositions(lane.Pack(30, 1)))
+
+			_, _, err = store.SpendAndCreate(ctx, child, 101)
+			require.ErrorIs(t, err, errors.ErrTxExists)
+			require.Equal(t, [2]uint64{tc.want, tc.want}, slots(t, p1, p2))
+		})
+	}
+
+	// Slots written before this rule can disagree with a record that already exists: P1 names T at
+	// pod 9's 600, P2 at pod 3's 41,000, and T's record holds 41,000. A later call adopts 600 from
+	// P1, finds the record, and moves every slot to the record's 41,000.
+	t.Run("an existing record's position wins", func(t *testing.T) {
+		p1, p2, child := laneRaceParents(t, ctx, store, 50, batch)
+
+		_, err := store.SpendInputsWithLanePosition(ctx, child, 101, pod9, 0)
+		require.NoError(t, err)
+		_, err = store.SpendInputsWithLanePosition(ctx, child, 101, pod3, 1)
+		require.NoError(t, err)
+		_, err = store.Create(ctx, child, 101, utxo.WithLanePosition(pod3))
+		require.NoError(t, err)
+
+		store.SetLanePositionSource(tests.NewScriptedLanePositions(third))
+		t.Cleanup(func() { store.SetLanePositionSource(nil) })
+
+		_, _, err = store.SpendAndCreate(ctx, child, 101)
+		require.ErrorIs(t, err, errors.ErrTxExists)
+
+		require.Equal(t, [2]uint64{pod3, pod3}, slots(t, p1, p2))
+	})
+
+	// A record written before its spends, as a below-checkpoint list's first wave writes it, wins
+	// over a slot another validator spent first, by every route that spends for it.
+	recordOwn := lane.Pack(3, 3)
+
+	for i, tc := range []struct {
+		name  string
+		spend func(t *testing.T, child *bt.Tx)
+	}{
+		{name: "a spend-only call for the record", spend: func(t *testing.T, child *bt.Tx) {
+			_, _, err := store.SpendAndCreate(ctx, child, 101, utxo.WithSpendOnly(), utxo.WithLanePosition(recordOwn))
+			require.NoError(t, err)
+		}},
+		{name: "a fresh spend whose create finds the record", spend: func(t *testing.T, child *bt.Tx) {
+			store.SetLanePositionSource(tests.NewScriptedLanePositions(pod3))
+			t.Cleanup(func() { store.SetLanePositionSource(nil) })
+
+			_, _, err := store.SpendAndCreate(ctx, child, 101)
+			require.ErrorIs(t, err, errors.ErrTxExists)
+		}},
+	} {
+		t.Run("the record's position wins: "+tc.name, func(t *testing.T) {
+			p1, p2, child := laneRaceParents(t, ctx, store, uint32(100+2*i), batch) //nolint:gosec // a small index
+
+			_, err := store.Create(ctx, child, 101, utxo.WithLanePosition(recordOwn))
+			require.NoError(t, err)
+
+			if tc.name != "a fresh spend whose create finds the record" {
+				_, err = store.SpendInputsWithLanePosition(ctx, child, 101, pod9, 0)
+				require.NoError(t, err)
+			}
+
+			tc.spend(t, child)
+
+			require.Equal(t, [2]uint64{recordOwn, recordOwn}, slots(t, p1, p2))
+		})
+	}
+
+	// A slot naming another spender is a double spend: the call fails as it always did, and neither
+	// the call nor a direct rewrite touches the other spender's slot.
+	t.Run("a slot naming another spender is left alone", func(t *testing.T) {
+		p1, p2, child := laneRaceParents(t, ctx, store, 60, batch)
+
+		other := laneChild(t, p2, uint32(batch+1)) //nolint:gosec // a small test batch size
+		otherPosition := lane.Pack(40, 4)
+
+		_, err := store.SpendWithLanePosition(ctx, other, 101, otherPosition, utxo.IgnoreFlags{})
+		require.NoError(t, err)
+
+		store.SetLanePositionSource(tests.NewScriptedLanePositions(pod3))
+		t.Cleanup(func() { store.SetLanePositionSource(nil) })
+
+		_, _, err = store.SpendAndCreate(ctx, child, 101)
+		require.ErrorIs(t, err, errors.ErrSpent)
+
+		v, ok := recordBin(t, client, store, p2, 1, fields.SpendingLanePositions)
+		require.True(t, ok)
+		require.Equal(t, otherPosition, slotLanes(t, v)[1])
+
+		spends, err := utxo.GetSpends(child)
+		require.NoError(t, err)
+
+		require.NoError(t, store.RewriteSlotLanePositions(ctx, []utxo.SlotLaneRewrite{{Spend: spends[1], From: otherPosition, To: pod3}}),
+			"a filtered rewrite is skipped, not failed")
+
+		v, _ = recordBin(t, client, store, p2, 1, fields.SpendingLanePositions)
+		require.Equal(t, otherPosition, slotLanes(t, v)[1], "the other spender's slot is untouched")
+
+		_, ok = recordBin(t, client, store, p1, 0, fields.SpendingLanePositions)
+		if ok {
+			v, _ = recordBin(t, client, store, p1, 0, fields.SpendingLanePositions)
+			require.Equal(t, lane.None, slotLanes(t, v)[0], "the refused call's spend of P1 was rolled back")
+		}
+	})
+
+	// One batch can move slots to different records' positions, as the grouped spend wave sends it.
+	t.Run("one batch writes each rewrite's own target", func(t *testing.T) {
+		p1, p2, child := laneRaceParents(t, ctx, store, 62, batch)
+
+		spends, err := store.SpendInputsWithLanePosition(ctx, child, 101, pod9, 0, 1)
+		require.NoError(t, err)
+
+		first, second := lane.Pack(50, 5), lane.Pack(51, 6)
+		require.NoError(t, store.RewriteSlotLanePositions(ctx, []utxo.SlotLaneRewrite{
+			{Spend: spends[0], From: pod9, To: first},
+			{Spend: spends[1], From: pod9, To: second},
+		}))
+		require.Equal(t, [2]uint64{first, second}, slots(t, p1, p2))
+	})
+
+	// Two validators running at once, with their own positions, leave every slot at the record's
+	// position, whichever order their spends, creates and rewrites land in.
+	t.Run("two validators at once, 30 rounds", func(t *testing.T) {
+		const rounds = 30
+
+		positions := make([]uint64, 2*rounds)
+		for i := range positions {
+			positions[i] = lane.Pack(uint8(10+i%2), uint64(i)+1) //nolint:gosec // a small count
+		}
+
+		store.SetLanePositionSource(tests.NewScriptedLanePositions(positions...))
+		t.Cleanup(func() { store.SetLanePositionSource(nil) })
+
+		for round := range rounds {
+			p1, p2, child := laneRaceParents(t, ctx, store, uint32(200+2*round), batch) //nolint:gosec // a small round
+
+			var (
+				wg   sync.WaitGroup
+				errs [2]error
+			)
+
+			for pod := range errs {
+				wg.Add(1)
+
+				go func() {
+					defer wg.Done()
+
+					_, _, errs[pod] = store.SpendAndCreate(ctx, child, 101)
+				}()
+			}
+
+			wg.Wait()
+
+			created := 0
+
+			for _, err := range errs {
+				if err == nil {
+					created++
+				} else {
+					require.ErrorIs(t, err, errors.ErrTxExists, "round %d", round)
+				}
+			}
+
+			require.Equal(t, 1, created, "round %d", round)
+
+			md, err := store.Get(ctx, child.TxIDChainHash(), fields.LanePosition)
+			require.NoError(t, err)
+			require.Equal(t, [2]uint64{md.LanePosition, md.LanePosition}, slots(t, p1, p2), "round %d: every slot names the record's position", round)
+		}
+	})
+
+	// Validators held at the boundaries between their spends, creates and rewrites still converge.
+	run := func(s utxo.SequentialStore, child *bt.Tx, position uint64) chan error {
+		done := make(chan error, 1)
+
+		go func() {
+			_, _, err := utxo.SequentialSpendAndCreate(ctx, logger, s, child, 101, utxo.WithProposedLanePosition(position))
+			done <- err
+		}()
+
+		return done
+	}
+
+	t.Run("one waits before its create while the other creates", func(t *testing.T) {
+		p1, p2, child := laneRaceParents(t, ctx, store, 300, batch)
+
+		pause, reached, release := gate()
+		a := run(&gatedStore{Store: store, beforeCreate: pause}, child, pod3)
+		<-reached
+
+		require.NoError(t, <-run(store, child, pod9), "the other adopts pod 3's slots and creates")
+
+		close(release)
+		require.ErrorIs(t, <-a, errors.ErrTxExists)
+
+		md, err := store.Get(ctx, child.TxIDChainHash(), fields.LanePosition)
+		require.NoError(t, err)
+		require.Equal(t, pod3, md.LanePosition)
+		require.Equal(t, [2]uint64{pod3, pod3}, slots(t, p1, p2))
+	})
+
+	// A create that timed out may or may not have written its record; a retry with another proposal
+	// converges on the first attempt's position either way.
+	for _, committed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("a retry after a timed-out create, committed %v", committed), func(t *testing.T) {
+			p1, p2, child := laneRaceParents(t, ctx, store, map[bool]uint32{false: 304, true: 306}[committed], batch)
+
+			_, _, err := utxo.SequentialSpendAndCreate(ctx, logger, &timedOutCreateStore{Store: store, commit: committed}, child, 101,
+				utxo.WithProposedLanePosition(pod3))
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+
+			_, _, err = utxo.SequentialSpendAndCreate(ctx, logger, store, child, 101, utxo.WithProposedLanePosition(pod9))
+			if committed {
+				require.ErrorIs(t, err, errors.ErrTxExists)
+			} else {
+				require.NoError(t, err)
+			}
+
+			md, err := store.Get(ctx, child.TxIDChainHash(), fields.LanePosition)
+			require.NoError(t, err)
+			require.Equal(t, pod3, md.LanePosition)
+			require.Equal(t, [2]uint64{pod3, pod3}, slots(t, p1, p2))
+		})
+	}
+
+	t.Run("one waits before its rewrite while a third validation repairs", func(t *testing.T) {
+		p1, p2, child := laneRaceParents(t, ctx, store, 302, batch)
+
+		_, err := store.SpendInputsWithLanePosition(ctx, child, 101, pod9, 1)
+		require.NoError(t, err)
+
+		pause, reached, release := gate()
+		a := run(&gatedStore{Store: store, beforeRewrite: pause}, child, pod3)
+		<-reached
+
+		require.ErrorIs(t, <-run(store, child, third), errors.ErrTxExists, "the third finds pod 3's record and moves P2's slot to it")
+		require.Equal(t, [2]uint64{pod3, pod3}, slots(t, p1, p2))
+
+		close(release)
+		require.NoError(t, <-a, "pod 3's late rewrite writes the same bytes")
+		require.Equal(t, [2]uint64{pod3, pod3}, slots(t, p1, p2))
+	})
+
+	t.Run("a pod killed before its last slot move", func(t *testing.T) {
+		killedPodRepairs(t, ctx, logger, client, store, batch)
+	})
+}
+
+// killedPodRepairs kills pod 3 at each point between its create and its last slot move, then lets
+// each repairer find what it left. T spends P1, P2 (a page) and P3; pod 9 spent P2 and P3 first, so
+// pod 3 creates T at its own 41,000 with inputs 1 and 2 owed. Every repairer leaves every slot at
+// 41,000; the debt goes once every listed slot is answered.
+func killedPodRepairs(t *testing.T, ctx context.Context, logger ulogger.Logger, client *uaerospike.Client, store *teranodeaerospike.Store,
+	batch int) {
+	pod3, pod9, third := lane.Pack(7, 41_000), lane.Pack(13, 600), lane.Pack(21, 77)
+
+	type race struct {
+		parents [3]*bt.Tx
+		child   *bt.Tx
+	}
+
+	newRace := func(t *testing.T, seed uint32) race {
+		p1, p2, child := laneRaceParents(t, ctx, store, seed, batch)
+
+		p3 := laneParent(t, seed+2, 1)
+		_, err := store.Create(ctx, p3, 100, utxo.WithLanePosition(lane.Pack(2, uint64(seed+2))))
+		require.NoError(t, err)
+
+		require.NoError(t, child.FromUTXOs(&bt.UTXO{TxIDHash: p3.TxIDChainHash(), Vout: 0, LockingScript: p3.Outputs[0].LockingScript,
+			Satoshis: p3.Outputs[0].Satoshis}))
+
+		return race{parents: [3]*bt.Tx{p1, p2, p3}, child: child}
+	}
+
+	// Each input's parent record and the output's offset in it: P2's output is on its first page.
+	where := [3]struct{ record, offset uint32 }{{0, 0}, {1, 1}, {0, 0}}
+
+	slots := func(t *testing.T, r race) [3]uint64 {
+		t.Helper()
+
+		var out [3]uint64
+
+		for i, p := range r.parents {
+			v, ok := recordBin(t, client, store, p, where[i].record, fields.SpendingLanePositions)
+			require.True(t, ok)
+			out[i] = slotLanes(t, v)[where[i].offset]
+		}
+
+		return out
+	}
+
+	owed := func(t *testing.T, r race) []uint32 {
+		t.Helper()
+
+		v, ok := recordBin(t, client, store, r.child, 0, fields.SlotMovesOwed)
+		if !ok {
+			return nil
+		}
+
+		list, isList := v.([]interface{})
+		require.True(t, isList, "the owed bin is a list, got %T", v)
+
+		out := make([]uint32, len(list))
+		for i, e := range list {
+			out[i] = uint32(e.(int)) //nolint:gosec,forcetypeassert // a test's small input index
+		}
+
+		return out
+	}
+
+	// pruner moves each listed slot that names another position, as checkUnminedSlots finds it: from
+	// the parent's utxos entry, the slot it judged and the record's own position. A slot already moved
+	// is never revisited, so its index stays listed.
+	pruner := func(t *testing.T, r race) {
+		t.Helper()
+
+		var slotsOwed []aeropruner.OwedSlot
+
+		for _, in := range owed(t, r) {
+			if got := slots(t, r)[in]; got != pod3 {
+				v, ok := recordBin(t, client, store, r.parents[in], where[in].record, fields.Utxos)
+				require.True(t, ok)
+
+				entry, isEntry := v.([]interface{})[where[in].offset].([]byte)
+				require.True(t, isEntry)
+
+				slotsOwed = append(slotsOwed, aeropruner.OwedSlot{Parent: *r.parents[in].TxIDChainHash(),
+					Output: r.child.Inputs[in].PreviousTxOutIndex, Entry: entry, From: got, To: pod3})
+			}
+		}
+
+		require.NoError(t, store.MoveOwedSlots(ctx, slotsOwed))
+	}
+
+	scripted := func(t *testing.T, positions ...uint64) {
+		store.SetLanePositionSource(tests.NewScriptedLanePositions(positions...))
+		t.Cleanup(func() { store.SetLanePositionSource(nil) })
+	}
+
+	repairers := []struct {
+		name   string
+		repair func(t *testing.T, r race)
+		// lingers is whether a listed index whose slot was already moved stays listed.
+		lingers bool
+	}{
+		{name: "a later validation", repair: func(t *testing.T, r race) {
+			scripted(t, third)
+
+			_, _, err := store.SpendAndCreate(ctx, r.child, 101)
+			if err != nil {
+				require.ErrorIs(t, err, errors.ErrTxExists)
+			}
+		}},
+		{name: "a below-checkpoint list's repeat", repair: func(t *testing.T, r race) {
+			scripted(t, third)
+
+			results, err := store.SpendAndCreateMulti(ctx, []*bt.Tx{r.child}, 101, utxo.WithBelowCheckpoint())
+			require.NoError(t, err)
+			require.Contains(t, []utxo.SpendAndCreateMultiStatus{utxo.MultiTxCreated, utxo.MultiTxExisted}, results[0].Status, results[0].Err)
+		}},
+		{name: "two later validations at once", repair: func(t *testing.T, r race) {
+			scripted(t, third, lane.Pack(22, 78))
+
+			var wg sync.WaitGroup
+
+			errs := make([]error, 2)
+
+			for i := range errs {
+				wg.Add(1)
+
+				go func() {
+					defer wg.Done()
+
+					_, _, errs[i] = store.SpendAndCreate(ctx, r.child, 101)
+				}()
+			}
+
+			wg.Wait()
+
+			for _, err := range errs {
+				if err != nil {
+					require.ErrorIs(t, err, errors.ErrTxExists)
+				}
+			}
+		}},
+		{name: "the pruner", repair: pruner, lingers: true},
+	}
+
+	for k, kill := range []struct {
+		name string
+		// moves and settles are how many of pod 3's slot moves and settled indexes land before it
+		// dies, -1 for all; spendsOnly is a pod that dies before its create.
+		moves, settles int
+		spendsOnly     bool
+		// leftSlots and leftOwed are what the kill leaves.
+		leftSlots [3]uint64
+		leftOwed  []uint32
+	}{
+		{name: "before its create", spendsOnly: true, leftSlots: [3]uint64{pod3, pod9, pod9}},
+		{name: "after its create, before its moves", leftSlots: [3]uint64{pod3, pod9, pod9}, leftOwed: []uint32{1, 2}},
+		{name: "partway through its moves", moves: 1, leftSlots: [3]uint64{pod3, pod3, pod9}, leftOwed: []uint32{1, 2}},
+		{name: "after its moves, before it settles", moves: -1, leftSlots: [3]uint64{pod3, pod3, pod3}, leftOwed: []uint32{1, 2}},
+		{name: "partway through its settle", moves: -1, settles: 1, leftSlots: [3]uint64{pod3, pod3, pod3}, leftOwed: []uint32{2}},
+		{name: "never, the control", moves: -1, settles: -1, leftSlots: [3]uint64{pod3, pod3, pod3}},
+	} {
+		for j, repairer := range repairers {
+			if kill.spendsOnly && repairer.lingers {
+				continue // no record: nothing for the pruner to read
+			}
+
+			t.Run(kill.name+", then "+repairer.name, func(t *testing.T) {
+				r := newRace(t, uint32(400+40*k+4*j)) //nolint:gosec // small indexes
+
+				_, err := store.SpendInputsWithLanePosition(ctx, r.child, 101, pod9, 1, 2)
+				require.NoError(t, err)
+
+				if kill.spendsOnly {
+					_, err = store.SpendInputsWithLanePosition(ctx, r.child, 101, pod3, 0)
+				} else {
+					_, _, err = utxo.SequentialSpendAndCreate(ctx, logger, &killedStore{Store: store, moves: kill.moves, settles: kill.settles}, r.child, 101,
+						utxo.WithProposedLanePosition(pod3))
+				}
+
+				require.NoError(t, err)
+				require.Equal(t, kill.leftSlots, slots(t, r), "what the kill leaves in the slots")
+
+				if !kill.spendsOnly {
+					require.Equal(t, kill.leftOwed, owed(t, r), "what the kill leaves owed")
+				}
+
+				repairer.repair(t, r)
+
+				md, err := store.Get(ctx, r.child.TxIDChainHash(), fields.LanePosition)
+				require.NoError(t, err)
+				require.Equal(t, pod3, md.LanePosition)
+				require.Equal(t, [3]uint64{pod3, pod3, pod3}, slots(t, r), "every slot names T at its record's position")
+
+				var stillOwed []uint32
+
+				if repairer.lingers {
+					for _, in := range kill.leftOwed {
+						if kill.leftSlots[in] == pod3 {
+							stillOwed = append(stillOwed, in)
+						}
+					}
+				}
+
+				require.Equal(t, stillOwed, owed(t, r), "the debt goes once its slots are answered")
+			})
+		}
+	}
+
+	// The pruner never brings back a parent today's rule deleted: the move finds no record, and the
+	// debt is settled, since the slot is gone with it.
+	t.Run("the pruner's move on a deleted parent writes nothing", func(t *testing.T) {
+		r := newRace(t, 700)
+
+		_, err := store.SpendInputsWithLanePosition(ctx, r.child, 101, pod9, 1, 2)
+		require.NoError(t, err)
+		_, _, err = utxo.SequentialSpendAndCreate(ctx, logger, &killedStore{Store: store}, r.child, 101, utxo.WithProposedLanePosition(pod3))
+		require.NoError(t, err)
+
+		v, ok := recordBin(t, client, store, r.parents[2], 0, fields.Utxos)
+		require.True(t, ok)
+
+		entry, isEntry := v.([]interface{})[0].([]byte)
+		require.True(t, isEntry)
+
+		p3Key, kErr := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(r.parents[2].TxIDChainHash(), 0))
+		require.NoError(t, kErr)
+
+		_, kErr = client.Delete(nil, p3Key)
+		require.NoError(t, kErr)
+
+		require.NoError(t, store.MoveOwedSlots(ctx, []aeropruner.OwedSlot{{Parent: *r.parents[2].TxIDChainHash(), Output: 0, Entry: entry, From: pod9, To: pod3}}))
+
+		exists, kErr := client.Exists(nil, p3Key)
+		require.NoError(t, kErr)
+		require.False(t, exists, "the deleted parent stays deleted")
+		require.Equal(t, []uint32{1}, owed(t, r), "the deleted parent's slot is settled, P2's is still owed")
+	})
+
+	// A settle names the position the moves went to; a record holding another, as one deleted and
+	// created again, keeps its list.
+	t.Run("a settle for another position leaves the list", func(t *testing.T) {
+		r := newRace(t, 720)
+
+		_, err := store.SpendInputsWithLanePosition(ctx, r.child, 101, pod9, 1, 2)
+		require.NoError(t, err)
+		_, _, err = utxo.SequentialSpendAndCreate(ctx, logger, &killedStore{Store: store}, r.child, 101, utxo.WithProposedLanePosition(pod3))
+		require.NoError(t, err)
+
+		require.NoError(t, store.SettleSlotLaneMoves(ctx, r.child.TxIDChainHash(), pod9, []uint32{1, 2}))
+		require.Equal(t, []uint32{1, 2}, owed(t, r))
+
+		require.NoError(t, store.SettleSlotLaneMoves(ctx, r.child.TxIDChainHash(), pod3, []uint32{2, 5}))
+		require.Equal(t, []uint32{1}, owed(t, r), "an index it does not hold is ignored")
+	})
+
+	// A move whose entry names another spender, as a slot reused after T's spend was undone, is
+	// filtered out and its slot left as it is.
+	t.Run("the pruner leaves a slot another spender holds", func(t *testing.T) {
+		r := newRace(t, 710)
+
+		_, err := store.SpendInputsWithLanePosition(ctx, r.child, 101, pod9, 1, 2)
+		require.NoError(t, err)
+		_, _, err = utxo.SequentialSpendAndCreate(ctx, logger, &killedStore{Store: store}, r.child, 101, utxo.WithProposedLanePosition(pod3))
+		require.NoError(t, err)
+
+		v, ok := recordBin(t, client, store, r.parents[2], 0, fields.Utxos)
+		require.True(t, ok)
+
+		entry := slices.Clone(v.([]interface{})[0].([]byte)) //nolint:forcetypeassert // the spent entry
+		entry[2*chainhash.HashSize] ^= 1                     // another input index
+
+		require.NoError(t, store.MoveOwedSlots(ctx, []aeropruner.OwedSlot{{Parent: *r.parents[2].TxIDChainHash(), Output: 0, Entry: entry, From: pod9, To: pod3}}))
+		require.Equal(t, [3]uint64{pod3, pod9, pod9}, slots(t, r), "nothing moved")
+		require.Equal(t, []uint32{1, 2}, owed(t, r))
+	})
+
+	// A move whose slot changed since the pruner read it, as one spent again at a third position, is
+	// refused and stays owed, so a later pass that reads the slot again moves it.
+	t.Run("a move the filter refuses stays owed", func(t *testing.T) {
+		r := newRace(t, 730)
+
+		_, err := store.SpendInputsWithLanePosition(ctx, r.child, 101, pod9, 1, 2)
+		require.NoError(t, err)
+		_, _, err = utxo.SequentialSpendAndCreate(ctx, logger, &killedStore{Store: store}, r.child, 101, utxo.WithProposedLanePosition(pod3))
+		require.NoError(t, err)
+
+		v, ok := recordBin(t, client, store, r.parents[2], 0, fields.Utxos)
+		require.True(t, ok)
+
+		entry, isEntry := v.([]interface{})[0].([]byte)
+		require.True(t, isEntry)
+
+		move := aeropruner.OwedSlot{Parent: *r.parents[2].TxIDChainHash(), Output: 0, Entry: entry, From: lane.Pack(22, 5), To: pod3}
+		require.NoError(t, store.MoveOwedSlots(ctx, []aeropruner.OwedSlot{move}))
+		require.Equal(t, [3]uint64{pod3, pod9, pod9}, slots(t, r), "nothing moved")
+		require.Equal(t, []uint32{1, 2}, owed(t, r), "the refused move is still owed")
+
+		move.From = pod9
+		require.NoError(t, store.MoveOwedSlots(ctx, []aeropruner.OwedSlot{move}))
+		require.Equal(t, [3]uint64{pod3, pod9, pod3}, slots(t, r))
+		require.Equal(t, []uint32{1}, owed(t, r))
+	})
+}
+
+// errKilled is what a killed pod's store calls answer: nothing it would send from there reaches the
+// store.
+var errKilled = errors.NewServiceUnavailableError("the pod was killed")
+
+// killedStore is a validator pod that dies between its create and its last slot move: moves of its
+// slot moves land, then it dies; or it makes all of them (-1) and settles settles indexes (-1: all)
+// first. The zero value dies right after its create.
+type killedStore struct {
+	*teranodeaerospike.Store
+	moves, settles int
+}
+
+func (k *killedStore) RewriteSlotLanePositions(ctx context.Context, rewrites []utxo.SlotLaneRewrite) error {
+	if k.moves < 0 {
+		return k.Store.RewriteSlotLanePositions(ctx, rewrites)
+	}
+
+	if k.moves > 0 {
+		_ = k.Store.RewriteSlotLanePositions(ctx, rewrites[:min(k.moves, len(rewrites))])
+	}
+
+	return errKilled
+}
+
+func (k *killedStore) SettleSlotLaneMoves(ctx context.Context, txid *chainhash.Hash, position uint64, inputs []uint32) error {
+	if k.settles < 0 {
+		return k.Store.SettleSlotLaneMoves(ctx, txid, position, inputs)
+	}
+
+	if k.settles > 0 {
+		_ = k.Store.SettleSlotLaneMoves(ctx, txid, position, inputs[:min(k.settles, len(inputs))])
+	}
+
+	return errKilled
+}
+
+// A below-checkpoint list's combined call proposes its bulk-taken position: another validator's
+// spend of its first input wins, the list's own burns, and the in-list child's copy follows.
+// Not parallel: it reads the process-wide burned position counter.
+func TestBelowCheckpointListAdoptsTheFirstInputsLanePosition(t *testing.T) {
+	ctx := context.Background()
+	logger := ulogger.NewErrorTestLogger(t)
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+
+	client, store, _, deferFn := initAerospike(t, tSettings, logger)
+	t.Cleanup(deferFn)
+
+	batch := tSettings.UtxoStore.UtxoBatchSize
+	p1, p2, tx := laneRaceParents(t, ctx, store, 70, batch)
+	child := laneChild(t, tx, 0)
+
+	pod9 := lane.Pack(13, 600)
+
+	_, err := store.SpendInputsWithLanePosition(ctx, tx, 101, pod9, 0)
+	require.NoError(t, err)
+
+	listT, listChild := lane.Pack(202, 70), lane.Pack(202, 71)
+	store.SetLanePositionSource(tests.NewScriptedLanePositions(listT, listChild))
+	t.Cleanup(func() { store.SetLanePositionSource(nil) })
+
+	before := tests.ReadLaneBurns(t, "aerospike")
+
+	results, err := store.SpendAndCreateMulti(ctx, []*bt.Tx{tx, child}, 101, utxo.WithBelowCheckpoint(),
+		utxo.WithCaller(utxo.CallerBlockValidation))
+	require.NoError(t, err)
+
+	for _, r := range results {
+		require.NoError(t, r.Err)
+		require.Equal(t, utxo.MultiTxCreated, r.Status)
+	}
+
+	require.Equal(t, pod9, results[0].Meta.LanePosition, "the combined call adopted the first input's slot position")
+
+	v1, _ := recordBin(t, client, store, p1, 0, fields.SpendingLanePositions)
+	v2, _ := recordBin(t, client, store, p2, 1, fields.SpendingLanePositions)
+	require.Equal(t, pod9, slotLanes(t, v1)[0])
+	require.Equal(t, pod9, slotLanes(t, v2)[1], "the list's own spend of P2 was rewritten")
+
+	v, ok := recordBin(t, client, store, tx, 0, fields.SpendingLanePositions)
+	require.True(t, ok)
+	require.Equal(t, listChild, slotLanes(t, v)[0], "the child's own position, pinned")
+
+	copied, ok := recordBin(t, client, store, child, 0, fields.ParentLanePositions)
+	require.True(t, ok)
+	require.Equal(t, []interface{}{int(lane.ToSigned(pod9))}, copied, "the child's copy follows its parent's adopted position")
+
+	require.Equal(t, tests.LaneBurns{utxo.LaneBurnAdopted + "/block_validation": 1}, tests.ReadLaneBurns(t, "aerospike").Since(before),
+		"the list's own position for the transaction is counted burned, once")
+
+	// A transaction an earlier attempt stored is spent with its record's position, and a slot another
+	// validator spent first follows it.
+	q1, q2, stored := laneRaceParents(t, ctx, store, 74, batch)
+	storedOwn := lane.Pack(202, 90)
+
+	_, err = store.Create(ctx, stored, 101, utxo.WithLanePosition(storedOwn))
+	require.NoError(t, err)
+
+	_, err = store.SpendInputsWithLanePosition(ctx, stored, 101, pod9, 0)
+	require.NoError(t, err)
+
+	store.SetLanePositionSource(tests.NewScriptedLanePositions(lane.Pack(202, 91)))
+
+	results, err = store.SpendAndCreateMulti(ctx, []*bt.Tx{stored}, 101, utxo.WithBelowCheckpoint())
+	require.NoError(t, err)
+	require.Equal(t, utxo.MultiTxExisted, results[0].Status)
+
+	v1, _ = recordBin(t, client, store, q1, 0, fields.SpendingLanePositions)
+	v2, _ = recordBin(t, client, store, q2, 1, fields.SpendingLanePositions)
+	require.Equal(t, [2]uint64{storedOwn, storedOwn}, [2]uint64{slotLanes(t, v1)[0], slotLanes(t, v2)[1]})
+
+	// A chained child is created in the first wave and spent in the second: an input another
+	// validator spent first follows the child's record position.
+	grandparent := laneParent(t, 76, 1)
+	store.SetLanePositionSource(tests.NewScriptedLanePositions(lane.Pack(202, 95)))
+	_, _, err = store.SpendAndCreate(ctx, grandparent, 100, utxo.WithCreateOnly())
+	require.NoError(t, err)
+
+	parent := laneChild(t, grandparent, 0)
+	require.NoError(t, parent.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 500))
+
+	store.SetLanePositionSource(tests.NewScriptedLanePositions(lane.Pack(202, 92)))
+	_, _, err = store.SpendAndCreate(ctx, parent, 100)
+	require.NoError(t, err)
+
+	chained := laneChild(t, parent, 1)
+	_, err = store.SpendInputsWithLanePosition(ctx, chained, 101, pod9, 0)
+	require.NoError(t, err)
+
+	store.SetLanePositionSource(tests.NewScriptedLanePositions(lane.Pack(202, 93), lane.Pack(202, 94)))
+
+	results, err = store.SpendAndCreateMulti(ctx, []*bt.Tx{parent, chained}, 101, utxo.WithBelowCheckpoint())
+	require.NoError(t, err)
+	require.Equal(t, utxo.MultiTxCreated, results[1].Status)
+
+	v, ok = recordBin(t, client, store, parent, 0, fields.SpendingLanePositions)
+	require.True(t, ok)
+	require.Equal(t, results[1].Meta.LanePosition, slotLanes(t, v)[1], "the second wave moved the slot to the child's record position")
+
+	// A parent that adopts another validator's position leaves its chained child's copy naming the
+	// list's; when the child's spend answers nothing to confirm it, the copy is removed.
+	grandparent2 := laneParent(t, 77, 1)
+	store.SetLanePositionSource(tests.NewScriptedLanePositions(lane.Pack(202, 96)))
+	_, _, err = store.SpendAndCreate(ctx, grandparent2, 100, utxo.WithCreateOnly())
+	require.NoError(t, err)
+
+	adopting := laneChild(t, grandparent2, 0)
+	_, err = store.SpendInputsWithLanePosition(ctx, adopting, 101, pod9, 0)
+	require.NoError(t, err)
+
+	unconfirmed := laneChild(t, adopting, 0)
+
+	store.SetLanePositionSource(tests.NewScriptedLanePositions(lane.Pack(202, 97), lane.Pack(202, 98)))
+
+	// The child's second-wave spend times out, so it answers nothing.
+	failing := &failingSpendStore{Store: store, fail: *unconfirmed.TxIDChainHash()}
+	results, _ = utxo.DefaultSpendAndCreateMulti(ctx, failing, utxo.UniformSpendAndCreateMultiWidths(2), []*bt.Tx{adopting, unconfirmed}, 101,
+		utxo.WithBelowCheckpoint())
+	require.Equal(t, pod9, results[0].Meta.LanePosition, "the parent adopted the other validator's position")
+	require.NotEqual(t, utxo.MultiTxCreated, results[1].Status)
+
+	_, err = store.Get(ctx, unconfirmed.TxIDChainHash(), fields.LanePosition)
+	require.NoError(t, err, "the child's record stays")
+
+	_, ok = recordBin(t, client, store, unconfirmed, 0, fields.ParentLanePositions)
+	require.False(t, ok, "the copy naming a position the parent never held is removed")
+}
+
+// timedOutCreateStore answers every create with a deadline error, after writing it when commit is set.
+type timedOutCreateStore struct {
+	*teranodeaerospike.Store
+	commit bool
+}
+
+func (s *timedOutCreateStore) Create(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts ...utxo.CreateOption) (*meta.Data, error) {
+	if s.commit {
+		if _, err := s.Store.Create(ctx, tx, blockHeight, opts...); err != nil {
+			return nil, err
+		}
+	}
+
+	return nil, context.DeadlineExceeded
+}
+
+// failingSpendStore fails the grouped spend of one transaction without sending it, as a timeout would.
+type failingSpendStore struct {
+	*teranodeaerospike.Store
+	fail chainhash.Hash
+}
+
+func (s *failingSpendStore) SpendMulti(ctx context.Context, txs []*bt.Tx, height uint32, positions []uint64, opts ...utxo.CreateOption) []utxo.SpendMultiResult {
+	for _, tx := range txs {
+		if tx.TxIDChainHash().IsEqual(&s.fail) {
+			out := make([]utxo.SpendMultiResult, len(txs))
+			for k := range out {
+				out[k].Err = errors.NewServiceUnavailableError("injected timeout")
+			}
+
+			return out
+		}
+	}
+
+	return s.Store.SpendMulti(ctx, txs, height, positions, opts...)
+}
+
+// The expression spend route writes no slot position, and a repeat it hands to Lua answers an empty
+// slot, which takes no part in adoption: two validators racing there create as before, the first
+// create's position held by the record, with no rewrite and no error.
+func TestTwoValidatorsOnTheExpressionSpendRoute(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	logger := ulogger.NewErrorTestLogger(t)
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.UtxoBatchSize = 1
+	tSettings.Aerospike.EnableSpendFilterExpressions = true
+
+	client, store, _, deferFn := initAerospike(t, tSettings, logger)
+	t.Cleanup(deferFn)
+
+	p1, _, child := laneRaceParents(t, ctx, store, 80, 1)
+	pod3, pod9 := lane.Pack(7, 41_000), lane.Pack(13, 600)
+
+	_, err := store.SpendInputsWithLanePosition(ctx, child, 101, pod9, 0)
+	require.NoError(t, err)
+
+	_, ok := recordBin(t, client, store, p1, 0, fields.SpendingLanePositions)
+	require.False(t, ok, "the expression route writes no slot")
+
+	store.SetLanePositionSource(tests.NewScriptedLanePositions(pod3))
+	t.Cleanup(func() { store.SetLanePositionSource(nil) })
+
+	md, _, err := store.SpendAndCreate(ctx, child, 101)
+	require.NoError(t, err)
+	require.Equal(t, pod3, md.LanePosition, "an empty slot is not adopted")
+
+	_, ok = recordBin(t, client, store, p1, 0, fields.SpendingLanePositions)
+	require.False(t, ok, "nothing was rewritten")
+}
+
+// BenchmarkSpendAndCreateMultiBelowCheckpointLanePosition is one below-checkpoint list of 16
+// transactions per op at shadow, each spending a fresh parent output, with no race: the list's
+// positions are proposals that no slot contradicts, so the list path must cost what it did.
+func BenchmarkSpendAndCreateMultiBelowCheckpointLanePosition(b *testing.B) {
+	const listSize = 16
+
+	tSettings := test.CreateBaseTestSettings(b)
+	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+
+	store, ctx, deferFn := initAerospikeBench(b, tSettings, ulogger.NewErrorTestLogger(b))
+	defer deferFn()
+
+	positions := make([]uint64, b.N*listSize)
+	for i := range positions {
+		positions[i] = lane.Pack(9, uint64(i)+1) //nolint:gosec // i counts up from 0
+	}
+
+	store.SetLanePositionSource(tests.NewScriptedLanePositions(positions...))
+	defer store.SetLanePositionSource(nil)
+
+	lists := make([][]*bt.Tx, b.N)
+
+	for i := range lists {
+		lists[i] = make([]*bt.Tx, listSize)
+
+		for k := range listSize {
+			n := i*listSize + k
+
+			parent := bt.NewTx()
+			parent.LockTime = teranodeaerospike.NextUniqueLockTime()
+			require.NoError(b, parent.From("00000000000000000000000000000000000000000000000000000000000000ac", uint32(n), //nolint:gosec // a small count
+				"76a914000000000000000000000000000000000000000088ac", 1_000_000))
+			require.NoError(b, parent.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1_000))
+
+			_, err := store.Create(ctx, parent, 100, utxo.WithLanePosition(lane.Pack(8, uint64(n)+1))) //nolint:gosec // a small count
+			require.NoError(b, err)
+
+			child := bt.NewTx()
+			require.NoError(b, child.FromUTXOs(&bt.UTXO{
+				TxIDHash:      parent.TxIDChainHash(),
+				Vout:          0,
+				LockingScript: parent.Outputs[0].LockingScript,
+				Satoshis:      parent.Outputs[0].Satoshis,
+			}))
+			require.NoError(b, child.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 500))
+			lists[i][k] = child
+		}
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+
+	for i := range lists {
+		results, err := store.SpendAndCreateMulti(ctx, lists[i], 101, utxo.WithBelowCheckpoint())
+		if err != nil {
+			b.Fatalf("list %d: %v", i, err)
+		}
+
+		for _, r := range results {
+			if r.Err != nil {
+				b.Fatalf("list %d: %v", i, r.Err)
+			}
+		}
+	}
+}
+
+// laneRaceCounters sums the race repair counters: repeats, rewrites and adoptions, every label.
+func laneRaceCounters(t *testing.T) float64 {
+	t.Helper()
+
+	families, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+
+	var sum float64
+
+	for _, family := range families {
+		switch family.GetName() {
+		case "teranode_lane_slot_repeats_total", "teranode_lane_slot_rewrites_total", "teranode_lane_adoptions_total":
+			for _, m := range family.GetMetric() {
+				sum += m.GetCounter().GetValue()
+			}
+		}
+	}
+
+	return sum
+}
+
+// With no race no spend is a repeat: a spend and create and a below-checkpoint list of new
+// transactions count no repeat, rewrite or adoption.
+// Not parallel: it reads process-wide counters.
+func TestNoRaceSendsNothingExtra(t *testing.T) {
+	ctx := context.Background()
+	logger := ulogger.NewErrorTestLogger(t)
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+
+	_, store, _, deferFn := initAerospike(t, tSettings, logger)
+	t.Cleanup(deferFn)
+
+	batch := tSettings.UtxoStore.UtxoBatchSize
+	_, _, child := laneRaceParents(t, ctx, store, 90, batch)
+	_, _, listTx := laneRaceParents(t, ctx, store, 92, batch)
+
+	store.SetLanePositionSource(tests.NewScriptedLanePositions(lane.Pack(7, 1), lane.Pack(7, 2)))
+	t.Cleanup(func() { store.SetLanePositionSource(nil) })
+
+	before := laneRaceCounters(t)
+
+	_, _, err := store.SpendAndCreate(ctx, child, 101)
+	require.NoError(t, err)
+
+	_, err = store.SpendAndCreateMulti(ctx, []*bt.Tx{listTx}, 101, utxo.WithBelowCheckpoint())
+	require.NoError(t, err)
+
+	require.InDelta(t, before, laneRaceCounters(t), 0, "no repeat, rewrite or adoption")
+}
+
+// gatedStore pauses a validator at a stage boundary: before its create or before its slot rewrite.
+type gatedStore struct {
+	*teranodeaerospike.Store
+	beforeCreate, beforeRewrite func()
+}
+
+func (g *gatedStore) Create(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts ...utxo.CreateOption) (*meta.Data, error) {
+	if g.beforeCreate != nil {
+		g.beforeCreate()
+	}
+
+	return g.Store.Create(ctx, tx, blockHeight, opts...)
+}
+
+func (g *gatedStore) RewriteSlotLanePositions(ctx context.Context, rewrites []utxo.SlotLaneRewrite) error {
+	if g.beforeRewrite != nil {
+		g.beforeRewrite()
+	}
+
+	return g.Store.RewriteSlotLanePositions(ctx, rewrites)
+}
+
+// gate returns a pause that signals reached and waits for release, once.
+func gate() (pause func(), reached, release chan struct{}) {
+	reached, release = make(chan struct{}), make(chan struct{})
+	once := sync.Once{}
+
+	return func() {
+		once.Do(func() {
+			close(reached)
+			<-release
+		})
+	}, reached, release
 }
