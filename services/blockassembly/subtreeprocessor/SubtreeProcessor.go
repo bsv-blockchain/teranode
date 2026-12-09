@@ -10692,10 +10692,6 @@ func (stp *SubtreeProcessor) markConflictingTxsInSubtrees(ctx context.Context, l
 					); err != nil {
 						return errors.NewServiceError("error saving subtree %s", subtreeHash.String(), err)
 					}
-
-					if err = stp.keepLaneBitmapsWithSubtree(gCtx, subtreeHash, dah); err != nil {
-						return err
-					}
 				}
 
 				return nil
