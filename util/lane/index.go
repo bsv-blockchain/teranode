@@ -720,8 +720,14 @@ func (v *ChainView) TakenBefore(id uint32) (byRow, byFloor uint64, hasRows, judg
 			unread = true
 		}
 
+		// The own row's bitmap is built once, not once per ancestor row.
+		var ownBits *roaring64.Bitmap
+		if !unread {
+			ownBits = ownRow.bitmap()
+		}
+
 		if !unread && v.floorValid && ls.fl != nil && ls.fl.floor > own.first {
-			byFloor += ls.fl.settledIn(ownRow.bitmap()).GetCardinality()
+			byFloor += ls.fl.settledIn(ownBits).GetCardinality()
 		}
 
 		for _, r := range ls.rows {
@@ -740,7 +746,7 @@ func (v *ChainView) TakenBefore(id uint32) (byRow, byFloor uint64, hasRows, judg
 			}
 
 			if !unread {
-				byRow += ownRow.bitmap().AndCardinality(full.bitmap())
+				byRow += ownBits.AndCardinality(full.bitmap())
 			}
 		}
 	}

@@ -2197,6 +2197,10 @@ func TestPrepareUpdatesTheSizeGauges(t *testing.T) {
 	require.Equal(t, lane.ViaUnread, v.Lookup(lane.Pack(3, 9)).Via, "not in memory yet: the read is queued")
 	require.Eventually(t, func() bool { return v.Lookup(lane.Pack(3, 9)).Mined }, 5*time.Second, time.Millisecond)
 	require.False(t, v.Lookup(lane.Pack(3, 7)).Mined)
+
+	r.publishMetrics()
+	require.NotZero(t, r.over.Stats().CachedBytes)
+	require.Equal(t, float64(r.over.Stats().CachedBytes), testutil.ToFloat64(prometheusLaneReaderOverflowCacheBytes))
 	require.Equal(t, readsOK+1, testutil.ToFloat64(prometheusLaneReaderOverflowReads.WithLabelValues("ok")))
 
 	// A second side block's row reads back missing: it cannot be judged, and it is counted.
@@ -2554,6 +2558,11 @@ func TestUnreadRowCannotJudge(t *testing.T) {
 			release := make(chan struct{})
 
 			p := newPruneIndex(t, 100).at(150, laneRows(t, 7, 500)).at(250, laneRows(t, 9, 39, 41, 42)).fork(5000, 249, 250, laneRows(t, 11, 60, 62))
+
+			// More fork blocks at 250 than the overflow's queue holds take lane 11 too.
+			for id := uint32(5001); id <= 5070; id++ {
+				p = p.fork(id, 249, 250, laneRows(t, 11, 60, 62))
+			}
 			p.over = lane.NewOverflow(0, func(_ context.Context, id uint32) ([]lane.MapRow, error) {
 				if tc.refuses {
 					return nil, errors.NewServiceError("the blockchain service is down")
@@ -2594,8 +2603,12 @@ func TestUnreadRowCannotJudge(t *testing.T) {
 			unread := testutil.ToFloat64(prometheusLanePrunerLookups.WithLabelValues(PruneStoreUtxoset, lane.ViaUnread.String()))
 			require.Equal(t, PruneVerdict{PruneCannotJudge, ReasonNotLoaded}, j.Judge(TodayDelete, candidate(lane.Pack(7, 500), lane.Pack(9, 41))))
 			require.Equal(t, PruneVerdict{PruneCannotJudge, ReasonNotLoaded}, j.Judge(TodayDelete, candidate(lane.Pack(7, 500), lane.Pack(11, 62))), "only a fork block took it, and its row cannot be read")
+
+			reason2, a := j.position(true, lane.Pack(11, 62), false)
+			require.Equal(t, reasonNotLoaded, reason2)
+			require.Equal(t, lane.ViaUnread, a.Via, "the answer the pruner logs says why")
 			j.Done()
-			require.Equal(t, unread+2, testutil.ToFloat64(prometheusLanePrunerLookups.WithLabelValues(PruneStoreUtxoset, lane.ViaUnread.String())))
+			require.Equal(t, unread+3, testutil.ToFloat64(prometheusLanePrunerLookups.WithLabelValues(PruneStoreUtxoset, lane.ViaUnread.String())))
 
 			mined, reason := r.MinedOnMainChain(lane.Pack(9, 41))
 			require.False(t, mined)
@@ -2609,6 +2622,20 @@ func TestUnreadRowCannotJudge(t *testing.T) {
 			}
 
 			require.Zero(t, p.over.Stats().Failures, "a read still running marks nothing")
+
+			// Block 250's read is still running, so the fork blocks past the queue's 64 were dropped.
+			dropped := testutil.ToFloat64(prometheusLaneReaderOverflowDropped)
+			r.publishMetrics()
+			require.Equal(t, float64(p.over.Stats().Dropped), testutil.ToFloat64(prometheusLaneReaderOverflowDropped)-dropped)
+			first := p.over.Stats().Dropped
+			require.NotZero(t, first)
+
+			// Asking again drops the same blocks again, and each drop is counted once.
+			_, _, _, judged := r.Snapshot().OffMainTaker(lane.Pack(11, 62))
+			require.False(t, judged)
+			require.Greater(t, p.over.Stats().Dropped, first)
+			r.publishMetrics()
+			require.Equal(t, float64(p.over.Stats().Dropped), testutil.ToFloat64(prometheusLaneReaderOverflowDropped)-dropped, "counted once")
 
 			time.AfterFunc(10*time.Millisecond, func() { close(release) })
 

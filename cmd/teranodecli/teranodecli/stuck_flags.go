@@ -43,9 +43,10 @@ one (pages first, the master last), or names what blocked the clear:
                       aerospike_useDefaultPolicies on, the lock has no TTL and does not expire
   conflict_lock_held  on SQL, conflict resolution has locked the transaction
   not_found           the store has no record of the transaction
-  no_position, not_ready
+  no_position, not_ready, not_loaded
                       at utxostore_laneMigration rows or lanes: the transaction has no lane
-                      position, or the lane index did not load
+                      position, the lane index did not load, or a lane row it needs could not be
+                      read back from the blockchain service
   changed             a record kept changing between the check and the clear
 
 "Mined on the main chain" is judged by the utxostore_laneMigration step: from the record's mined

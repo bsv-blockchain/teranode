@@ -9,22 +9,24 @@ import (
 )
 
 var (
-	prometheusLaneReaderAnswers       *prometheus.CounterVec
-	prometheusLaneReaderLookupSeconds prometheus.Histogram
-	prometheusLaneReaderIndexBytes    prometheus.Gauge
-	prometheusLaneReaderIndexRows     prometheus.Gauge
-	prometheusLaneReaderIndexBlocks   prometheus.Gauge
-	prometheusLaneReaderIndexListed   prometheus.Gauge
-	prometheusLaneReaderTipHeight     prometheus.Gauge
-	prometheusLaneReaderAnchorHeight  prometheus.Gauge
-	prometheusLaneReaderLoads         *prometheus.CounterVec
-	prometheusLaneReaderRebuilds      *prometheus.CounterVec
-	prometheusLaneReaderFollowErrors  prometheus.Counter
-	prometheusLaneReaderLateRows      prometheus.Counter
-	prometheusLaneReaderOverflowReads *prometheus.CounterVec
-	prometheusLaneReaderMismatches    prometheus.Counter
-	prometheusLaneReaderSpilledRows   prometheus.Gauge
-	prometheusLaneReaderHoleBytes     prometheus.Gauge
+	prometheusLaneReaderAnswers            *prometheus.CounterVec
+	prometheusLaneReaderLookupSeconds      prometheus.Histogram
+	prometheusLaneReaderIndexBytes         prometheus.Gauge
+	prometheusLaneReaderIndexRows          prometheus.Gauge
+	prometheusLaneReaderIndexBlocks        prometheus.Gauge
+	prometheusLaneReaderIndexListed        prometheus.Gauge
+	prometheusLaneReaderTipHeight          prometheus.Gauge
+	prometheusLaneReaderAnchorHeight       prometheus.Gauge
+	prometheusLaneReaderLoads              *prometheus.CounterVec
+	prometheusLaneReaderRebuilds           *prometheus.CounterVec
+	prometheusLaneReaderFollowErrors       prometheus.Counter
+	prometheusLaneReaderLateRows           prometheus.Counter
+	prometheusLaneReaderOverflowReads      *prometheus.CounterVec
+	prometheusLaneReaderMismatches         prometheus.Counter
+	prometheusLaneReaderOverflowCacheBytes prometheus.Gauge
+	prometheusLaneReaderOverflowDropped    prometheus.Counter
+	prometheusLaneReaderSpilledRows        prometheus.Gauge
+	prometheusLaneReaderHoleBytes          prometheus.Gauge
 
 	prometheusLaneReaderPrepareFailures *prometheus.CounterVec
 
@@ -130,6 +132,18 @@ func initMetrics() {
 			Subsystem: "lane_reader",
 			Name:      "overflow_mismatched_rows_total",
 			Help:      "Spilled rows a read of their block, for a lookup or a fold, returned with a different range, first hole or tag from the lane index's entry, or not at all. Such a row answers not_loaded, and each one is logged at error level",
+		})
+		prometheusLaneReaderOverflowCacheBytes = promauto.NewGauge(prometheus.GaugeOpts{
+			Namespace: "teranode",
+			Subsystem: "lane_reader",
+			Name:      "overflow_cache_bytes",
+			Help:      "Hole data of spilled rows the overflow's cache holds, a quarter of utxostore_laneReaderHoleBudget, and past that the rows the newest lookup needs",
+		})
+		prometheusLaneReaderOverflowDropped = promauto.NewCounter(prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "lane_reader",
+			Name:      "overflow_dropped_requests_total",
+			Help:      "Reads of a spilled row's block a lookup asked for while 64 blocks already waited; the lookup answers not_loaded, and a later one asks again",
 		})
 		prometheusLaneReaderSpilledRows = promauto.NewGauge(prometheus.GaugeOpts{
 			Namespace: "teranode",

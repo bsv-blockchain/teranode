@@ -421,6 +421,7 @@ func (j *PruneJudge) position(spender bool, pos uint64, coinbase bool) (pruneRea
 		// No row on the main chain took pos, and a fork block's spilled row was not in memory (its read queued or failed).
 		j.vias[lane.ViaNone]--
 		j.vias[lane.ViaUnread]++
+		a.Via = lane.ViaUnread
 
 		return reasonNotLoaded, a
 	}

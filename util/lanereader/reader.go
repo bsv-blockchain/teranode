@@ -112,6 +112,8 @@ type Reader struct {
 	// over is the byte budget of every index the Reader builds and the cache that reads their
 	// spilled rows back; nil builds indexes that keep every row's hole data.
 	over *lane.Overflow
+	// overDropped is the overflow's drops publishMetrics has counted.
+	overDropped atomic.Uint64
 
 	// side is the index of a chain the main index's floors do not hold, a fork that joins the main
 	// chain below its anchor, built for block validation from the stored floors valid on that chain
@@ -189,6 +191,7 @@ func StartConnecting(ctx context.Context, logger ulogger.Logger, tSettings *sett
 
 	r := newReader(logger, nil, settleDepth)
 	r.over = r.newOverflow(tSettings.UtxoStore.LaneReaderHoleBudget, readTimeout)
+	context.AfterFunc(ctx, r.over.Close)
 	current.Store(r)
 
 	go func() {
@@ -1398,6 +1401,27 @@ func (r *Reader) publishMetrics() {
 	prometheusLaneReaderAnchorHeight.Set(float64(s.AnchorHeight()))
 	prometheusLaneReaderSpilledRows.Set(float64(st.Spilled))
 	prometheusLaneReaderHoleBytes.Set(float64(st.HoleBytes))
+
+	if r.over == nil {
+		return
+	}
+
+	os := r.over.Stats()
+	prometheusLaneReaderOverflowCacheBytes.Set(float64(os.CachedBytes))
+
+	// Each drop is counted once, whichever caller publishes it first.
+	for {
+		prev := r.overDropped.Load()
+		if os.Dropped <= prev {
+			break
+		}
+
+		if r.overDropped.CompareAndSwap(prev, os.Dropped) {
+			prometheusLaneReaderOverflowDropped.Add(float64(os.Dropped - prev))
+
+			break
+		}
+	}
 }
 
 // newIndex is an empty index under the Reader's budget.

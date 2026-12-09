@@ -409,6 +409,35 @@ func TestOverflowLookupNeverWaits(t *testing.T) {
 		_, err = o1.row(b, inFour, third)
 		require.NoError(t, err, "b stays for question 2, block %d held", held)
 	}
+
+	// Close ends a read still running and a fold's wait for its permit, so neither outlives the Reader.
+	oc := NewOverflow(0, func(ctx context.Context, _ uint32) ([]MapRow, error) {
+		<-ctx.Done()
+
+		return nil, ctx.Err()
+	}, time.Hour)
+
+	_, err = oc.row(spilled(3, lane3), func(uint32) []*indexRow { return nil }, 0)
+	require.ErrorIs(t, err, errOverflowQueued)
+
+	oc.foldReads <- struct{}{}
+	folded := make(chan error, 1)
+
+	go func() {
+		_, _, err := oc.foldRows(4)
+		folded <- err
+	}()
+
+	oc.Close()
+	waitIdle(t, oc)
+	require.Equal(t, uint64(1), oc.Stats().Failures)
+
+	select {
+	case err := <-folded:
+		require.Error(t, err)
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "a fold waiting for its permit outlived Close")
+	}
 }
 
 // TestOverflowFailedReadMarksTheRow checks that a store that refuses, or does not answer within the

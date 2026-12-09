@@ -80,6 +80,10 @@ type Overflow struct {
 	questions atomic.Uint64
 	// latestQuestion is the newest question that asked for a row or used one; under mu.
 	latestQuestion uint64
+
+	// ctx ends every read and a fold's wait for its permit once Close is called.
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
 // question returns a new number for one index call, such as one Lookup or TakenBefore, that may need
@@ -148,7 +152,11 @@ type OverflowStats struct {
 // NewOverflow returns an overflow with budget bytes of hole data per index, reading spilled rows with
 // read, each read given timeout.
 func NewOverflow(budget uint64, read OverflowRead, timeout time.Duration) *Overflow {
+	ctx, cancel := context.WithCancel(context.Background())
+
 	return &Overflow{
+		ctx:        ctx,
+		cancel:     cancel,
 		budget:     budget,
 		cacheBytes: budget / 4,
 		read:       read,
@@ -161,6 +169,11 @@ func NewOverflow(budget uint64, read OverflowRead, timeout time.Duration) *Overf
 		queued:     map[uint32]*overflowRequest{},
 	}
 }
+
+// Close ends the overflow's reads, running and later, and a fold's wait for its permit, so none
+// outlives the process part that owns it. A row whose read Close ended cannot be judged, as after
+// any failed read.
+func (o *Overflow) Close() { o.cancel() }
 
 // Budget is the hole data, in bytes, an index keeps in memory before it spills rows.
 func (o *Overflow) Budget() uint64 { return o.budget }
@@ -305,7 +318,7 @@ func (o *Overflow) readQueued() {
 
 // readBlock reads every row of block blockID within the overflow's timeout.
 func (o *Overflow) readBlock(blockID uint32) ([]MapRow, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), o.timeout)
+	ctx, cancel := context.WithTimeout(o.ctx, o.timeout)
 	defer cancel()
 
 	rows, err := o.read(ctx, blockID)
@@ -411,6 +424,8 @@ func (o *Overflow) foldRows(blockID uint32) (rows []MapRow, release func(), err 
 	case o.foldReads <- struct{}{}:
 	case <-permit.C:
 		return nil, nil, errors.NewProcessingError("lane index: waited %s to read block %d for a fold", o.timeout, blockID)
+	case <-o.ctx.Done():
+		return nil, nil, errors.NewProcessingError("lane index: the overflow closed before block %d was read for a fold", blockID)
 	}
 
 	release = func() { <-o.foldReads }
