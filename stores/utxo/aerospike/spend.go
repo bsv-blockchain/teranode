@@ -1030,7 +1030,7 @@ func (s *Store) rollbackPartialSpends(tx *bt.Tx, result *spendCompletionResult, 
 		if result.listSpend {
 			var err error
 
-			decision, rollback, err = s.listSpendRollback(rbCtx, tx, result, rollback)
+			decision, err = s.listSpendRollback(rbCtx, tx, result)
 			if err != nil {
 				s.logger.Errorf("[SPEND][%s] cannot determine whether a writer can still finish the record, skipping rollback of %d partial spend(s) (%s): %v",
 					tx.TxID(), len(rollback), phase, err)
@@ -1191,23 +1191,21 @@ func (s *Store) unfinishedRollback(ctx context.Context, tx *bt.Tx, result *spend
 }
 
 // listSpendRollback decides the rollback of a failed spend of the netted list write
-// (utxo.IgnoreFlags.ListSpend), and the spends it reverses. With no record of the spender, it
-// reverses them as any RequireParentOutputs call does. With a record in any state, another writer
-// may finish or have finished it on this call's spends, so it reverses only the spends this call
-// wrote, and only after a refusal no writer gets past; the record's earlier spends stay.
-func (s *Store) listSpendRollback(ctx context.Context, tx *bt.Tx, result *spendCompletionResult, rollback []*utxo.Spend) (rollbackDecision, []*utxo.Spend, error) {
+// (utxo.IgnoreFlags.ListSpend). Like any RequireParentOutputs call, it reverses only the spends this
+// call wrote, never its idempotent matches (spendCompletionResult.rollbackSet). With no record of
+// the spender it fires. With a record in any state, another writer may finish or have finished it
+// on this call's spends, so it fires only after a refusal no writer gets past.
+func (s *Store) listSpendRollback(ctx context.Context, tx *bt.Tx, result *spendCompletionResult) (rollbackDecision, error) {
 	_, getErr := s.Get(ctx, tx.TxIDChainHash(), fields.Fee)
 
 	switch decideRollback(getErr) {
 	case rollbackFire:
-		return rollbackFire, rollback, nil
+		return rollbackFire, nil
 	case rollbackSkipIndeterminate:
-		return rollbackSkipIndeterminate, rollback, getErr
+		return rollbackSkipIndeterminate, getErr
 	}
 
-	decision, err := decideRefusedRollback(utxo.RefusedForGood(ctx, s, result.refused))
-
-	return decision, result.spentSpends, err
+	return decideRefusedRollback(utxo.RefusedForGood(ctx, s, result.refused))
 }
 
 // decideRefusedRollback maps utxo.RefusedForGood's answer for a failed call under a spender record
