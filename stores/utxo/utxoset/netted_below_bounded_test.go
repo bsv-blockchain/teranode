@@ -1,6 +1,7 @@
 package utxoset
 
 import (
+	"bytes"
 	"context"
 	"slices"
 	"strings"
@@ -9,7 +10,9 @@ import (
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
 	"github.com/jackc/pgx/v5"
@@ -149,9 +152,9 @@ func (b *bodyStatements) TraceQueryStart(ctx context.Context, _ *pgx.Conn, data 
 
 func (b *bodyStatements) TraceQueryEnd(context.Context, *pgx.Conn, pgx.TraceQueryEndData) {}
 
-// A chunk of large bodies goes out in statements of at most nettedBodiesBatchBytes, for new
-// transactions and for those stored unmined before their block; a body past one message fails by
-// name and the chunk writes nothing. Block 736,085 failed on mainnet past the 1 GB message limit.
+// A chunk of large bodies or scripts goes out in statements of at most nettedBodiesBatchBytes and
+// nettedBodiesBatchRows, for new transactions and for those stored unmined before their block; a
+// body past one message fails by name. Block 736,085 failed on mainnet past the 1 GB limit.
 func TestNettedBelowWritesLargeChunksInByteBoundedBatches(t *testing.T) {
 	const (
 		width   = 4
@@ -163,12 +166,23 @@ func TestNettedBelowWritesLargeChunksInByteBoundedBatches(t *testing.T) {
 		seed         byte
 		height       uint32
 		storeUnmined bool
+		// skipBodies turns utxostore_skipTxBodyBelowCheckpoint on, so the chunk carries no bodies.
+		skipBodies bool
+		// script gives each transaction a large spendable output instead of a large data output.
+		script bool
+		// rowCap cuts at one row a statement, with no byte bound to speak of.
+		rowCap bool
 		// tooLarge lowers maxMessageBody under one body.
-		tooLarge bool
-		status   utxo.SpendAndCreateMultiStatus
+		tooLarge          bool
+		status            utxo.SpendAndCreateMultiStatus
+		bodies, minedPlan int64
 	}{
-		{name: "new transactions", seed: 0x7d, height: 980, status: utxo.MultiTxCreated},
-		{name: "stored unmined", seed: 0x7f, height: 985, storeUnmined: true, status: utxo.MultiTxExisted},
+		{name: "new transactions", seed: 0x7d, height: 980, status: utxo.MultiTxCreated, bodies: width / 2},
+		{name: "new transactions at the row cap", seed: 0x81, height: 981, rowCap: true, status: utxo.MultiTxCreated, bodies: width},
+		{name: "stored unmined", seed: 0x7f, height: 985, storeUnmined: true, status: utxo.MultiTxExisted, minedPlan: width / 2},
+		{name: "stored unmined at the row cap", seed: 0x82, height: 986, storeUnmined: true, rowCap: true, status: utxo.MultiTxExisted, minedPlan: width},
+		{name: "stored unmined scripts without bodies", seed: 0x83, height: 987, storeUnmined: true, skipBodies: true, script: true,
+			status: utxo.MultiTxExisted, minedPlan: width / 2},
 		{name: "body past one message", seed: 0x80, height: 990, tooLarge: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -177,13 +191,18 @@ func TestNettedBelowWritesLargeChunksInByteBoundedBatches(t *testing.T) {
 
 			t.Cleanup(func() { poolTracer = nil })
 
-			s, ctx := newTestStore(t)
+			s, ctx := newTestStoreWith(t, func(ts *settings.Settings) { ts.UtxoStore.SkipTxBodyBelowCheckpoint = tc.skipBodies })
 
 			w := tests.BuildMultiWorkload(t, tc.seed, 1, width)
 			w.StoreRoots(t, s, tc.height-1)
 
 			for _, tx := range w.Txs {
-				require.NoError(t, tx.AddOpReturnOutput(make([]byte, dataLen)))
+				if tc.script {
+					big := bscript.Script(bytes.Repeat([]byte{bscript.OpTRUE}, dataLen))
+					tx.AddOutput(&bt.Output{Satoshis: 1, LockingScript: &big})
+				} else {
+					require.NoError(t, tx.AddOpReturnOutput(make([]byte, dataLen)))
+				}
 
 				if tc.storeUnmined {
 					_, _, err := s.SpendAndCreate(ctx, tx, tc.height-1)
@@ -192,17 +211,24 @@ func TestNettedBelowWritesLargeChunksInByteBoundedBatches(t *testing.T) {
 			}
 
 			list := outpointOnly(w.Txs)
-			bodyLen := int64(len(list[0].Bytes()))
 
-			// Room for two of the transactions, their bodies and coins, a statement.
-			oldBatch, oldMessage := nettedBodiesBatchBytes, maxMessageBody
-			nettedBodiesBatchBytes = bodyLen * 5 / 2
+			// Room for two transactions a statement: the body of each, or its large script when the
+			// chunk carries no bodies.
+			oldBytes, oldRows, oldMessage := nettedBodiesBatchBytes, nettedBodiesBatchRows, maxMessageBody
+			t.Cleanup(func() { nettedBodiesBatchBytes, nettedBodiesBatchRows, maxMessageBody = oldBytes, oldRows, oldMessage })
 
-			if tc.tooLarge {
-				maxMessageBody = bodyLen
+			switch {
+			case tc.rowCap:
+				nettedBodiesBatchBytes, nettedBodiesBatchRows = 1<<40, 1
+			case tc.skipBodies:
+				nettedBodiesBatchBytes = dataLen * 5 / 2
+			default:
+				nettedBodiesBatchBytes = int64(len(list[0].Bytes())) * 5 / 2
 			}
 
-			t.Cleanup(func() { nettedBodiesBatchBytes, maxMessageBody = oldBatch, oldMessage })
+			if tc.tooLarge {
+				maxMessageBody = int64(len(list[0].Bytes()))
+			}
 
 			tracer.statements.Store(0)
 			tracer.minedPlans.Store(0)
@@ -229,12 +255,8 @@ func TestNettedBelowWritesLargeChunksInByteBoundedBatches(t *testing.T) {
 				require.Equal(t, tc.status, r.Status, "tx %d: %v", i, r.Err)
 			}
 
-			if tc.storeUnmined {
-				require.Equal(t, int64(width/2), tracer.minedPlans.Load(), "two transactions a statement")
-				require.Zero(t, tracer.statements.Load(), "a stored transaction writes no body")
-			} else {
-				require.Equal(t, int64(width/2), tracer.statements.Load(), "two bodies a statement")
-			}
+			require.Equal(t, tc.bodies, tracer.statements.Load(), "bodies statements")
+			require.Equal(t, tc.minedPlan, tracer.minedPlans.Load(), "block-path create statements")
 
 			for _, tx := range list {
 				var raw []byte
