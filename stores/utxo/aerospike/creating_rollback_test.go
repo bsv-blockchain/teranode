@@ -1,7 +1,6 @@
 package aerospike_test
 
 import (
-	"fmt"
 	"testing"
 
 	aerospike "github.com/bsv-blockchain/aerospike-client-go/v8"
@@ -115,14 +114,25 @@ func TestPartialSpendRollbackSuppressedByCreatingParent(t *testing.T) {
 	require.Equal(t, child.TxIDChainHash().String(), resp.SpendingData.TxID.String())
 }
 
-// A spend that fails under the spender's unfinished record (utxo.UnfinishedListWriter) reverses the
-// outputs it spent fresh, since that record reads as missing, and keeps one the record already held.
-// Another kind of create still running holds the creating bin too, and keeps every spend.
+// A spend refused for good under the spender's unfinished record (utxo.UnfinishedListWriter) reverses
+// the outputs it spent fresh and keeps one the record already held. A refusal that can clear, or
+// another kind of create still running, keeps every spend: a writer may still finish the record.
 func TestPartialSpendRollbackUnderAnUnfinishedRecordReversesOnlyFreshSpends(t *testing.T) {
 	t.Parallel()
 
-	for _, unfinished := range []bool{true, false} {
-		t.Run(fmt.Sprintf("unfinished %v", unfinished), func(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// unfinished: CreateUnfinished wrote the record, else an external create still runs on it;
+		// winnerFinished: the transaction holding the contested output has a finished record.
+		unfinished, winnerFinished bool
+	}{
+		{name: "refused for good", unfinished: true, winnerFinished: true},
+		{name: "refused by a spender still being validated", unfinished: true},
+		{name: "another kind of create running", winnerFinished: true},
+	} {
+		unfinished := tc.unfinished
+
+		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 
 			logger := ulogger.NewErrorTestLogger(t)
@@ -176,8 +186,14 @@ func TestPartialSpendRollbackUnderAnUnfinishedRecordReversesOnlyFreshSpends(t *t
 
 			height := store.GetBlockHeight() + 1
 
-			// A finished transaction holds the contested output.
-			_, _, err := store.SpendAndCreate(ctx, spender(contested), height)
+			// Another transaction holds the contested output.
+			var err error
+			if tc.winnerFinished {
+				_, _, err = store.SpendAndCreate(ctx, spender(contested), height)
+			} else {
+				_, err = store.Spend(ctx, spender(contested), height, utxo.IgnoreFlags{})
+			}
+
 			require.NoError(t, err)
 
 			// The child's record already holds its first input.
@@ -218,13 +234,13 @@ func TestPartialSpendRollbackUnderAnUnfinishedRecordReversesOnlyFreshSpends(t *t
 
 			require.Equal(t, *child.TxIDChainHash(), *spenderOf(held), "the output the record already held was reversed")
 
-			if unfinished {
+			if unfinished && tc.winnerFinished {
 				require.Nil(t, spenderOf(fresh), "the output this call spent fresh is still spent by a record that reads as missing")
 
 				return
 			}
 
-			require.Equal(t, *child.TxIDChainHash(), *spenderOf(fresh), "a running create's spend was reversed")
+			require.Equal(t, *child.TxIDChainHash(), *spenderOf(fresh), "a spend a writer may still finish the record on was reversed")
 		})
 	}
 }

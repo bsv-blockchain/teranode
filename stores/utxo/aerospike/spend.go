@@ -886,6 +886,9 @@ type spendCompletionResult struct {
 	// Create either, meaning nobody can be a legitimate owner of the partial
 	// spends and the rollback is both safe and required (#1214).
 	sawUnwinnable bool
+
+	// refused holds every input this call was refused, for utxo.RefusedForGood.
+	refused []*utxo.Spend
 }
 
 // rollbackSet is the set a failed call reverses (see utxo.RollbackSet). A
@@ -1100,14 +1103,23 @@ func (s *Store) rollbackPartialSpends(tx *bt.Tx, result *spendCompletionResult, 
 
 	decision := decideRollback(getErr)
 
-	// An unfinished record (utxo.UnfinishedListWriter) reads as missing to every other reader, so it
-	// is no live spender here either. Only the spends this call wrote are reversed: a match was
-	// spent by an earlier write of the record, which its fallback relies on. A failed read keeps the
-	// record as a live spender.
+	// An unfinished record (utxo.UnfinishedListWriter) is no live spender once one of this call's
+	// inputs is refused for good (utxo.RefusedForGood): no writer of the transaction gets past that
+	// refusal, so none can finish the record on a spend reversed here. Only the spends this call wrote
+	// are reversed: a match was spent by an earlier write of the record, which its fallback relies on.
+	// Any other refusal can clear, and a writer may finish the record on this call's spends.
 	if decision == rollbackSkipSpenderExists {
-		if _, unfinished, readErr := s.readUnfinished(rbCtx, tx.TxIDChainHash()); readErr == nil && unfinished {
-			decision = rollbackFire
-			rollback = result.spentSpends
+		_, unfinished, readErr := s.readUnfinished(rbCtx, tx.TxIDChainHash())
+
+		switch {
+		case readErr != nil:
+			decision = rollbackSkipIndeterminate
+			getErr = readErr
+		case unfinished:
+			if good, _ := utxo.RefusedForGood(rbCtx, s, result.refused); good {
+				decision = rollbackFire
+				rollback = result.spentSpends
+			}
 		}
 	}
 
@@ -1324,6 +1336,8 @@ func (s *Store) resolveSpendCompletions(ctx context.Context, tx *bt.Tx, items []
 				spend.ConflictingTxID = errSpent.SpendingData.TxID
 			}
 
+			result.refused = append(result.refused, spend)
+
 			if utxo.IsSpendRollbackError(spend.Err, item.requireParentOutput) {
 				result.rollbackNeeded = true
 			}
@@ -1437,8 +1451,9 @@ func (s *Store) refuseHistoricalReplays(ctx context.Context, tx *bt.Tx, items []
 }
 
 // spenderRecordExists reads whether the transaction has a record in the store: one read of its master
-// record, the key every transaction's own record lives under. An unfinished record
-// (utxo.UnfinishedListWriter) reads as missing, as it does to every other reader.
+// record, the key every transaction's own record lives under. This probe counts an unfinished record
+// (utxo.UnfinishedListWriter) as missing, so a replay of a pruned transaction that a list writes
+// unfinished is still refused.
 func (s *Store) spenderRecordExists(ctx context.Context, txHash *chainhash.Hash) (bool, error) {
 	exists, unfinished, err := s.readUnfinished(ctx, txHash)
 	if err != nil {

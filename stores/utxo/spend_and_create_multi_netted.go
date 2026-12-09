@@ -101,7 +101,7 @@ const (
 //  3. Every chained transaction whose spends landed, and whose parents in the list are good, is
 //     finished.
 //
-// A chained transaction whose spend is refused for good (refusedForGood: the output is spent by
+// A chained transaction whose spend is refused for good (RefusedForGood: the output is spent by
 // another transaction whose record is finished, or its parent is conflicting), and its chained
 // descendants, are unwound before the
 // third wave: the spends they own are reversed, their claims in their parents
@@ -728,7 +728,7 @@ func nettedRefused(ctx context.Context, w UnfinishedListWriter, err error, spend
 		return false
 	}
 
-	good, readErr := refusedForGood(ctx, w, spends)
+	good, readErr := RefusedForGood(ctx, w, spends)
 	if readErr != nil {
 		prometheusNettedDoubleSpenderUnread.Inc()
 	}
@@ -745,7 +745,7 @@ var prometheusNettedDoubleSpenderUnread = promauto.NewCounter(
 	},
 )
 
-// refusedForGood reports whether an input's refusal holds for every writer until a reorg: its output
+// RefusedForGood reports whether an input's refusal holds for every writer until a reorg: its output
 // is spent by another transaction whose record is finished, or its parent is conflicting. The store's
 // spend rollback counts both as refusals no writer of the same transaction gets past. A utxo hash
 // mismatch does not count: the hash comes from the input's previous script and satoshis, which the
@@ -753,7 +753,7 @@ var prometheusNettedDoubleSpenderUnread = promauto.NewCounter(
 // creating or frozen parent, a missing parent, a spender whose own validation may still roll back,
 // and an answer the store could not read can all clear without a reorg. It returns the first failed
 // read of a double spender's record, with false unless another input settles it.
-func refusedForGood(ctx context.Context, w UnfinishedListWriter, spends []*Spend) (bool, error) {
+func RefusedForGood(ctx context.Context, w UnfinishedListWriter, spends []*Spend) (bool, error) {
 	var readErr error
 
 	for _, sp := range spends {
@@ -801,7 +801,7 @@ const (
 // validator does before it creates a block's double spend as conflicting. A record that holds every
 // one of its inputs had its spends land, so a refusal there comes from a parent's flag: it is
 // finished, and the caller marks it as it marks any existing record. A record that does not, refused
-// for good (refusedForGood), had no spend land on the contested input: it is unwound once no parent
+// for good (RefusedForGood), had no spend land on the contested input: it is unwound once no parent
 // is unfinished, and reported unwound only once it is gone, which it is not while it backs a finished
 // claimant. Anything else,
 // another kind of create still running among it, is left for a retry. A store that writes no
@@ -838,7 +838,7 @@ func ResolveRefusedUnfinished(ctx context.Context, s Store, tx *bt.Tx, spends []
 		return RefusedUnfinishedFinished, nil
 	}
 
-	good, err := refusedForGood(ctx, w, spends)
+	good, err := RefusedForGood(ctx, w, spends)
 	if !good {
 		return RefusedUnfinishedLeft, err
 	}
