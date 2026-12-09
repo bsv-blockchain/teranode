@@ -5469,7 +5469,8 @@ func TestFullOpenSubtree_EveryAddPathSurfacesAFailedRotation(t *testing.T) {
 }
 
 // An open subtree installed by Duplicate() has a slice capacity below its leaf count. Whatever
-// its capacity, every subtree chained from it holds exactly its leaf count, and later adds chain.
+// its capacity, it is not rotated while it has room, every subtree chained from it holds exactly
+// its leaf count, and later adds chain.
 func TestDuplicatedOpenSubtree_EveryAddPathKeepsLeafCount(t *testing.T) {
 	for _, path := range addPaths() {
 		for _, filled := range []int{1, 2, 3} {
@@ -5493,7 +5494,12 @@ func TestDuplicatedOpenSubtree_EveryAddPathKeepsLeafCount(t *testing.T) {
 
 				full := installFullOpenSubtree(t, stp)
 				full.Nodes = full.Nodes[:filled]
-				stp.currentSubtree.Store(full.Duplicate())
+
+				// Duplicate() sizes the slice to its length: capacity filled, tree size four
+				dup := full.Duplicate()
+				require.Equal(t, filled, dup.Size())
+				require.True(t, dup.IsComplete(), "precondition: len == cap")
+				stp.currentSubtree.Store(dup)
 
 				nodes := make([]subtreepkg.Node, 9)
 				for i := range nodes {
@@ -5509,50 +5515,24 @@ func TestDuplicatedOpenSubtree_EveryAddPathKeepsLeafCount(t *testing.T) {
 					total += st.Length()
 				}
 
-				total += stp.currentSubtree.Load().Length()
+				open := stp.currentSubtree.Load()
+				total += open.Length()
 				require.Equal(t, filled+len(nodes), total, "no node is lost")
+
+				// the open subtree has room, so it is not rotated before it is full, whatever its
+				// slice capacity: the first nodes went into it, and it is the first one chained
+				require.Same(t, dup, stp.chainedSubtrees[0])
+
+				for i := filled; i < 4; i++ {
+					require.Equal(t, nodes[i-filled].Hash, dup.Nodes[i].Hash, "the node went into the subtree that had room")
+				}
+
+				require.Len(t, stp.chainedSubtrees, (filled+len(nodes))/4)
+				require.Equal(t, (filled+len(nodes))%4, open.Length())
+				require.Equal(t, 4, open.Size(), "the new subtree has the leaf count")
 			})
 		}
 	}
-}
-
-// An open subtree with room is not rotated, whatever its slice capacity: the test is the one
-// AddSubtreeNode makes, the node count against the tree size, not len == cap.
-func TestPlaceNodeAt_OpenSubtreeWithRoomIsNotRotated(t *testing.T) {
-	stp, _, _, _ := newResetWALTestProcessor(t, false)
-
-	three := installFullOpenSubtree(t, stp)
-	three.Nodes = three.Nodes[:3]
-
-	// Duplicate() sizes the slice to its length: three nodes, capacity three, tree size four
-	dup := three.Duplicate()
-	require.Equal(t, 3, dup.Size())
-	require.True(t, dup.IsComplete(), "precondition: len == cap")
-	stp.currentSubtree.Store(dup)
-
-	node := subtreepkg.Node{Hash: chainhash.HashH([]byte("room")), Fee: 1, SizeInBytes: 1}
-	placed, err := stp.placeNode(node, inpointsPtr(), true)
-
-	require.NoError(t, err)
-	require.True(t, placed)
-	require.Equal(t, node.Hash, dup.Nodes[3].Hash, "the node went into the subtree that had room")
-	require.Len(t, stp.chainedSubtrees, 1, "the add that filled the leaf count chained it")
-	require.Same(t, dup, stp.chainedSubtrees[0])
-
-	// the append grew the capacity past the leaf count; the later adds go into the new subtree
-	for i := range 2 {
-		next := subtreepkg.Node{Hash: chainhash.HashH([]byte{byte(i), 0xd2}), Fee: 1, SizeInBytes: 1}
-		placed, err = stp.placeNode(next, inpointsPtr(), true)
-
-		require.NoError(t, err)
-		require.True(t, placed)
-	}
-
-	require.Len(t, stp.chainedSubtrees, 1)
-	require.Same(t, dup, stp.chainedSubtrees[0])
-	require.Equal(t, 4, dup.Length())
-	require.Equal(t, 2, stp.currentSubtree.Load().Length())
-	require.Equal(t, 4, stp.currentSubtree.Load().Size(), "the new subtree has the leaf count")
 }
 
 // When the rotation fails, a tx the add inserted is not left in currentTxMap without a subtree.
