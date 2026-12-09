@@ -262,7 +262,8 @@ of those regimes is entered.
 blockvalidation_useCatchupWhenBehind=true
 blockvalidation_catchup_max_retries=5
 blockvalidation_catchup_iteration_timeout=60
-# Not used below the hardcoded checkpoint while catch-up quick validates there
+# Not used below the hardcoded checkpoint while catch-up quick validates there,
+# unless blockvalidation_catchup_checkpoint_hash and _height override the checkpoints
 blockvalidation_max_accumulated_headers=50000
 ```
 
