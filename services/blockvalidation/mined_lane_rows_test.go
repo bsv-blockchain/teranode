@@ -1441,10 +1441,8 @@ func (c extendFailsChain) ExtendBlobDeletion(ctx context.Context, key []byte, fi
 	return c.ClientI.ExtendBlobDeletion(ctx, key, fileType, storeType, dah)
 }
 
-// A lane bitmaps file the mined step writes again lives as long as its subtree file: permanent once
-// the block persister made the subtree file permanent, and otherwise kept from the current height
-// for the longer retention. It is written permanent, with any earlier deletion cancelled first, so a
-// failed check or a stop keeps it for good, and a failed check after the lowering makes it permanent.
+// A lane bitmaps file the mined step writes again lives as long as its subtree file, and a failed
+// check or a stop keeps it for good, so a strict mined step run again later still finds it.
 func TestRewrittenLaneBitmapsFileLivesAsLongAsItsSubtreeFile(t *testing.T) {
 	ctx := context.Background()
 
