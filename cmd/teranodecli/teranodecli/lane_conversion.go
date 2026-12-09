@@ -72,7 +72,7 @@ type laneConversionFlags struct {
 func registerLaneConversionFlags(fs *flag.FlagSet) *laneConversionFlags {
 	return &laneConversionFlags{
 		manifest: fs.String("manifest", "", "Path of the assignment manifest to write, or to continue after a failed run"),
-		dryRun:   fs.Bool("dry-run", false, "Scan and check, and print the segment it would record; write no manifest and record no segment (the blockchain store's startup still runs, see --help)"),
+		dryRun:   fs.Bool("dry-run", false, "Write no manifest and record no segment; see --help for what it still does"),
 		workers:  fs.Int("workers", 8, "Aerospike: partitions scanned at once"),
 		samples:  fs.Int("samples", 20, "Findings to list by block and position"),
 	}

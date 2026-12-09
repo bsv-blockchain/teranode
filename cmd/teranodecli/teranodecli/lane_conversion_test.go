@@ -123,6 +123,14 @@ func TestRunLaneConversionCompletesACoveredStore(t *testing.T) {
 	require.Contains(t, out, "already complete")
 	require.Len(t, c.segments(), 1, "nothing more recorded")
 
+	// A dry run stops there too, before the scan.
+	out, err = c.run(c.chain, func(context.Context, *audit.Chain) (*audit.Tally, error) {
+		t.Fatal("a dry run scanned a store already complete at its best block")
+		return nil, nil
+	}, "m3", true)
+	require.NoError(t, err, out)
+	require.Contains(t, out, "already complete")
+
 	_, err = os.Stat(filepath.Join(c.dir, "m2"))
 	require.True(t, os.IsNotExist(err), "and no manifest written")
 }
