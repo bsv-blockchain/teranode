@@ -31,6 +31,7 @@ type laneAuditFakeChain struct {
 	header, moved *model.BlockHeader
 	bestReads     int
 	rows          []lane.MapRow
+	closed        bool
 }
 
 func newLaneAuditFakeChain() *laneAuditFakeChain {
@@ -52,6 +53,11 @@ func (f *laneAuditFakeChain) GetBlockHeadersByParentLinks(context.Context, *chai
 
 func (f *laneAuditFakeChain) LaneMapRows(context.Context, uint32) ([]lane.MapRow, error) {
 	return f.rows, nil
+}
+
+func (f *laneAuditFakeChain) Close(context.Context) error {
+	f.closed = true
+	return nil
 }
 
 func roaringOf(positions ...uint64) *roaring64.Bitmap { return roaring64.BitmapOf(positions...) }
@@ -274,6 +280,7 @@ func TestLaneAuditExecuteScanNeverWaitsOnOutput(t *testing.T) {
 	close(out.release)
 	require.NoError(t, <-done)
 	require.Contains(t, out.got.String(), string(audit.CoverCovered))
+	require.True(t, chain.closed, "the blockchain store is closed, so its background work stops before exit")
 }
 
 // stalledWriter holds every write until release is closed; with only set, only writes that start

@@ -92,11 +92,15 @@ func registerLaneAuditFlags(fs *flag.FlagSet) *laneAuditFlags {
 	}
 }
 
-// laneAuditChain is what the command reads of the blockchain store.
+// laneAuditChain is what the command reads of the blockchain store, and its Close.
 type laneAuditChain interface {
 	audit.HeaderSource
 	audit.RowSource
+	Close(ctx context.Context) error
 }
+
+// laneAuditCloseTimeout bounds the wait for the blockchain store's background work to stop.
+const laneAuditCloseTimeout = 10 * time.Second
 
 // newLaneAuditBlockchainStore opens the blockchain store; a test replaces it to see the URL it gets.
 var newLaneAuditBlockchainStore = blockchainstore.NewStore
@@ -158,6 +162,15 @@ func laneAuditExecute(logger ulogger.Logger, tSettings *settings.Settings, f *la
 		if err != nil {
 			return errors.NewStorageError("could not open the blockchain store", err)
 		}
+
+		defer func() {
+			closeCtx, cancel := context.WithTimeout(context.Background(), laneAuditCloseTimeout)
+			defer cancel()
+
+			if err := chain.Close(closeCtx); err != nil {
+				logger.Warnf("[%s] could not close the blockchain store: %v", laneAuditCommand, err)
+			}
+		}()
 
 		return runLaneAudit(ctx, chain, scanThenFlush, uint32(*f.fromHeight), *f.samples, out) //nolint:gosec // checked above
 	}
