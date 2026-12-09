@@ -378,13 +378,15 @@ func TestAuditLaneCoverageRefusesBadPartitions(t *testing.T) {
 	}
 }
 
-// A scan starts as many workers as it is given, at least one, and no more than its partitions.
+// A scan starts as many workers as it is given, at least one, and no more than its partitions: none
+// for an empty list.
 func TestLaneAuditWorkerCount(t *testing.T) {
 	for _, c := range []struct{ workers, partitions, want int }{
 		{workers: 8, partitions: 4096, want: 8},
 		{workers: 10_000, partitions: 1, want: 1},
 		{workers: 0, partitions: 3, want: 1},
 		{workers: -2, partitions: 3, want: 1},
+		{workers: 8, partitions: 0, want: 0},
 	} {
 		require.Equal(t, c.want, teranode_aerospike.LaneAuditWorkerCount(c.workers, c.partitions), "%+v", c)
 	}

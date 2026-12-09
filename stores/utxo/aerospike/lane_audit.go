@@ -449,8 +449,8 @@ func binLanePosition(v interface{}) uint64 {
 
 // binBlockIDs reads a master's block IDs bin, and false when the bin or one of its entries is not
 // a block ID: not a list, not an integer, or outside uint32. The entries that are block IDs are kept.
-// laneAuditWorkerCount is how many workers a scan of partitions starts: workers, at least one, and
-// never more than there are partitions to scan.
+// laneAuditWorkerCount is how many workers a scan of partitions starts: workers, but at least one
+// and never more than there are partitions to scan, so none for an empty list.
 func laneAuditWorkerCount(workers, partitions int) int {
 	return min(max(workers, 1), partitions)
 }
