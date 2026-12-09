@@ -397,110 +397,132 @@ func TestBodylessRecordSpendAndMine(t *testing.T) {
 	}
 }
 
-// TestUnminedBodylessRecordIsLeftOutOfTheLoad un-mines a body-less record: block assembly's scan
-// leaves it out, the plain scan still fails, and the pruner warns that it cannot preserve its parents.
+// TestUnminedBodylessRecordIsLeftOutOfTheLoad un-mines a record stored without its inputs: block
+// assembly's scan leaves it out, the plain scan still fails, and the pruner warns that it cannot
+// preserve its parents.
 func TestUnminedBodylessRecordIsLeftOutOfTheLoad(t *testing.T) {
-	ctx := context.Background()
-	tSettings := bodyTestSettings(t, true)
+	for _, shape := range []struct {
+		name     string
+		external bool
+	}{
+		{"inline, stored without its body", false},
+		{"external, trimmed with more inputs than it keeps references for", true},
+	} {
+		t.Run(shape.name, func(t *testing.T) {
+			ctx := context.Background()
+			tSettings := bodyTestSettings(t, !shape.external, func(s *settings.Settings) { s.UtxoStore.TrimExternalBelowCheckpoint = shape.external })
 
-	// A server of its own: the scans read every unmined record in the set.
-	server := acquireOwnTestServerForInternalTests(t)
-	storeURL, err := url.Parse(fmt.Sprintf("aerospike://%s:%d/%s?set=%s&externalStore=file://%s", server.Host, server.Port, SharedTestNamespace, SharedTestSet, t.TempDir()))
-	require.NoError(t, err)
-
-	// Set before New: the store's background self-test reads the logger.
-	logger := &capturingLogger{}
-
-	store, err := New(ctx, logger, tSettings, storeURL)
-	require.NoError(t, err)
-	t.Cleanup(store.StopConflictingIndexSelfTest)
-
-	tx := bodyTestTx(t)
-	_, err = store.Create(ctx, tx, 500, minedAt(500))
-	require.NoError(t, err)
-	requireBodyShape(t, store, tx, true)
-
-	_, err = store.SetMinedMulti(ctx, []*chainhash.Hash{tx.TxIDChainHash()}, utxo.MinedBlockInfo{BlockID: 10_500, BlockHeight: 500, UnsetMined: true})
-	require.NoError(t, err)
-
-	// The unmined_since index is built asynchronously: scan until the record shows up. A scan error
-	// fails at once rather than being retried.
-	scan := func() (found, skip bool) {
-		it, err := store.GetUnminedTxIteratorSkippingMissingExternal()
-		require.NoError(t, err)
-
-		defer func() { require.NoError(t, it.Close()) }()
-
-		for {
-			batch, err := it.Next(ctx)
+			// A server of its own: the scans read every unmined record in the set.
+			server := acquireOwnTestServerForInternalTests(t)
+			storeURL, err := url.Parse(fmt.Sprintf("aerospike://%s:%d/%s?set=%s&externalStore=file://%s", server.Host, server.Port, SharedTestNamespace, SharedTestSet, t.TempDir()))
 			require.NoError(t, err)
 
-			if len(batch) == 0 {
-				return found, skip
+			// Set before New: the store's background self-test reads the logger.
+			logger := &capturingLogger{}
+
+			store, err := New(ctx, logger, tSettings, storeURL)
+			require.NoError(t, err)
+			t.Cleanup(store.StopConflictingIndexSelfTest)
+
+			tx := bodyTestTx(t)
+			if shape.external {
+				store.trimInputLimitForTest = -1
+				tx = largeTx(t, []trimOutput{dataOutput, payOutput})
 			}
 
-			for _, unmined := range batch {
-				if unmined.Node != nil && unmined.Hash == *tx.TxIDChainHash() {
-					found, skip = true, unmined.Skip
+			_, err = store.Create(ctx, tx, 500, minedAt(500))
+			require.NoError(t, err)
+
+			if shape.external {
+				requireExternalFiles(t, store, tx.TxIDChainHash(), false, true)
+				require.True(t, bodyNotRetained(rawBins(t, store, tx.TxIDChainHash())), "no inputs bin, and the marker")
+			} else {
+				requireBodyShape(t, store, tx, true)
+			}
+
+			_, err = store.SetMinedMulti(ctx, []*chainhash.Hash{tx.TxIDChainHash()}, utxo.MinedBlockInfo{BlockID: 10_500, BlockHeight: 500, UnsetMined: true})
+			require.NoError(t, err)
+
+			// The unmined_since index is built asynchronously: scan until the record shows up. A scan error
+			// fails at once rather than being retried.
+			scan := func() (found, skip bool) {
+				it, err := store.GetUnminedTxIteratorSkippingMissingExternal()
+				require.NoError(t, err)
+
+				defer func() { require.NoError(t, it.Close()) }()
+
+				for {
+					batch, err := it.Next(ctx)
+					require.NoError(t, err)
+
+					if len(batch) == 0 {
+						return found, skip
+					}
+
+					for _, unmined := range batch {
+						if unmined.Node != nil && unmined.Hash == *tx.TxIDChainHash() {
+							found, skip = true, unmined.Skip
+						}
+					}
 				}
 			}
-		}
+
+			found, skip := scan()
+			for deadline := time.Now().Add(30 * time.Second); !found && time.Now().Before(deadline); found, skip = scan() {
+				time.Sleep(200 * time.Millisecond)
+			}
+
+			require.True(t, found, "the scan returns the un-mined record")
+			require.True(t, skip, "left out of the load")
+
+			plain, err := store.GetUnminedTxIterator()
+			require.NoError(t, err)
+
+			var plainErr error
+			for plainErr == nil {
+				var batch []*utxo.UnminedTransaction
+				if batch, plainErr = plain.Next(ctx); plainErr == nil && len(batch) == 0 {
+					break
+				}
+			}
+
+			require.Error(t, plainErr, "outside block assembly's load the record still fails the scan")
+			require.NoError(t, plain.Close())
+
+			// The pruner cannot preserve its parents: it leaves the record out, and says so.
+			pruner, err := store.GetPrunableUnminedTxIterator(1_000_000)
+			require.NoError(t, err)
+
+			for {
+				batch, err := pruner.Next(ctx)
+				require.NoError(t, err)
+
+				if len(batch) == 0 {
+					break
+				}
+
+				for _, unmined := range batch {
+					require.NotEqual(t, *tx.TxIDChainHash(), unmined.Hash)
+				}
+			}
+
+			require.NoError(t, pruner.Close())
+
+			logger.mu.Lock()
+			defer logger.mu.Unlock()
+
+			var preservationWarns []string
+
+			for _, warn := range logger.warns {
+				if strings.Contains(warn, "its parents cannot be preserved") {
+					preservationWarns = append(preservationWarns, warn)
+				}
+			}
+
+			require.Len(t, preservationWarns, 1)
+			require.Contains(t, preservationWarns[0], tx.TxIDChainHash().String())
+		})
 	}
-
-	found, skip := scan()
-	for deadline := time.Now().Add(30 * time.Second); !found && time.Now().Before(deadline); found, skip = scan() {
-		time.Sleep(200 * time.Millisecond)
-	}
-
-	require.True(t, found, "the scan returns the un-mined record")
-	require.True(t, skip, "left out of the load")
-
-	plain, err := store.GetUnminedTxIterator()
-	require.NoError(t, err)
-
-	var plainErr error
-	for plainErr == nil {
-		var batch []*utxo.UnminedTransaction
-		if batch, plainErr = plain.Next(ctx); plainErr == nil && len(batch) == 0 {
-			break
-		}
-	}
-
-	require.Error(t, plainErr, "outside block assembly's load the record still fails the scan")
-	require.NoError(t, plain.Close())
-
-	// The pruner cannot preserve its parents: it leaves the record out, and says so.
-	pruner, err := store.GetPrunableUnminedTxIterator(1_000_000)
-	require.NoError(t, err)
-
-	for {
-		batch, err := pruner.Next(ctx)
-		require.NoError(t, err)
-
-		if len(batch) == 0 {
-			break
-		}
-
-		for _, unmined := range batch {
-			require.NotEqual(t, *tx.TxIDChainHash(), unmined.Hash)
-		}
-	}
-
-	require.NoError(t, pruner.Close())
-
-	logger.mu.Lock()
-	defer logger.mu.Unlock()
-
-	var preservationWarns []string
-
-	for _, warn := range logger.warns {
-		if strings.Contains(warn, "its parents cannot be preserved") {
-			preservationWarns = append(preservationWarns, warn)
-		}
-	}
-
-	require.Len(t, preservationWarns, 1)
-	require.Contains(t, preservationWarns[0], tx.TxIDChainHash().String())
 }
 
 // TestBodylessRecordIsPruned prunes a spent body-less record the way it prunes a whole one: the

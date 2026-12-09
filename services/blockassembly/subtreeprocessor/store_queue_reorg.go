@@ -107,6 +107,15 @@ func (stp *SubtreeProcessor) sendForAwait(st *subtreepkg.Subtree, push func(NewS
 	})
 }
 
+// pastStoreDeadline is always ready: past the store deadline, a wait takes only a result that is
+// already in.
+var pastStoreDeadline = func() <-chan time.Time {
+	c := make(chan time.Time)
+	close(c)
+
+	return c
+}()
+
 // awaitOne waits for one request and reports whether the queue dropped it instead.
 func (stp *SubtreeProcessor) awaitOne(ctx context.Context, caller string, i int, it *storeItem, deadline time.Duration, timer <-chan time.Time, storeDeadline time.Time) (dropped bool, err error) {
 	if it == nil {
@@ -130,25 +139,34 @@ func (stp *SubtreeProcessor) awaitOne(ctx context.Context, caller string, i int,
 		return false, nil
 	}
 
+	// The caller's timer fires once, and an earlier wait may have read it.
+	if !time.Now().Before(storeDeadline) {
+		timer = pastStoreDeadline
+	}
+
 	select {
 	case <-it.finished:
-		r := it.final
-		if r.Cancelled && stp.storeQueue.wasDropped(it) {
-			return true, nil
-		}
-
-		if !r.OK() {
-			return false, errors.NewStorageError("[%s] subtree %d was not stored (cancelled %t)", caller, i, r.Cancelled, r.Err)
-		}
-
-		// finished and the timer can both be ready after expiry, and select may pick finished
-		if !time.Now().Before(storeDeadline) {
+	case <-timer:
+		// The timer may win even when the store finished before the deadline.
+		select {
+		case <-it.finished:
+		default:
 			return false, errors.NewStorageError("[%s] subtree %d did not finish storing within %s", caller, i, deadline)
 		}
-	case <-timer:
-		return false, errors.NewStorageError("[%s] subtree %d did not finish storing within %s", caller, i, deadline)
 	case <-ctx.Done():
 		return false, errors.NewProcessingError("[%s] context cancelled while awaiting subtree stores", caller, ctx.Err())
+	}
+	r := it.final
+	if r.Cancelled && stp.storeQueue.wasDropped(it) {
+		return true, nil
+	}
+
+	if !r.OK() {
+		return false, errors.NewStorageError("[%s] subtree %d was not stored (cancelled %t)", caller, i, r.Cancelled, r.Err)
+	}
+
+	if r.CompletedAt.IsZero() || !r.CompletedAt.Before(storeDeadline) {
+		return false, errors.NewStorageError("[%s] subtree %d did not finish storing within %s", caller, i, deadline)
 	}
 
 	return false, nil
@@ -194,13 +212,30 @@ func (stp *SubtreeProcessor) announceChainedSubtrees(ctx context.Context, caller
 }
 
 // wantRestored is for a failed block movement that put its chain back. Retiring the chain it built
-// on marked its requests stale, and at the byte limit that dropped them; the restored subtrees are
-// wanted again, so the ones left are unmarked and the ones dropped are sent again.
+// on marked its requests stale, and a worker that came to one cancelled it (or the byte limit dropped
+// it); the restored subtrees are wanted again, so the ones left are unmarked and the ones dropped are
+// sent again. Nothing else announces after a rollback, so a subtree whose announcement was lost with
+// a dropped request is announced by the request that is outstanding for it, by an announce-only one
+// when it is stored, or by the request sent again.
 func (stp *SubtreeProcessor) wantRestored(chained []*subtreepkg.Subtree) {
 	stp.storeQueue.Wanted(chained...)
 
 	for _, st := range chained {
-		if stp.storeQueue.entry(st) != nil || (stp.storedSet != nil && stp.storedSet.Has(*st.RootHash())) {
+		lost := stp.storeQueue.announceWasLost(st)
+
+		if lost && stp.storeQueue.AnnounceOnSuccess(st) {
+			continue
+		}
+
+		if stp.storeQueue.entry(st) != nil {
+			continue
+		}
+
+		if stp.storedSet != nil && stp.storedSet.Has(*st.RootHash()) {
+			if lost {
+				stp.storeQueue.Push(NewSubtreeRequest{Subtree: st, AnnounceOnly: true})
+			}
+
 			continue
 		}
 
@@ -209,7 +244,7 @@ func (stp *SubtreeProcessor) wantRestored(chained []*subtreepkg.Subtree) {
 			ParentTxMap:       stp.currentTxMap,
 			superseded:        stp.supersedeToken(),
 			DeletedTxs:        stp.deletedTxs,
-			SkipNotification:  true,
+			SkipNotification:  !lost,
 			ErrChan:           make(chan error, 1),
 			OnStorageComplete: func() { stp.cleanupDeletedTxs(st) },
 			Release:           stp.pinForStorage(st),

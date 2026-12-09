@@ -2,9 +2,11 @@ package subtreeprocessor
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"slices"
 	"sort"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -18,11 +20,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// Issue 2269, plan PR 4b: with blockassembly_storedPrefixTemplate on, store requests go to a
-// store-side queue that never blocks the processor, enforces a byte limit, takes snapshots first,
-// then wanted chain requests in the order they were sent, then stale ones, and never drops a snapshot.
-
-// takenStore is one request a worker took, in the order of its sequence number.
 type takenStore struct {
 	seq          uint64
 	root         chainhash.Hash
@@ -32,15 +29,11 @@ type takenStore struct {
 	marks        int  // longest-chain marks written when it was taken
 }
 
-// queueWorkers are n workers that take requests from a StoreQueue the way the block assembly
-// listener does, answer each as stored, and record what they took.
 type queueWorkers struct {
 	mu    sync.Mutex
 	taken []takenStore
 }
 
-// startQueueWorkers runs n workers on q until the test ends. hold, when not nil, is waited for after
-// a request is taken and before it is answered.
 func startQueueWorkers(t testing.TB, q *StoreQueue, set *StoredSet, n int, hold <-chan struct{}, marks ...func() int) *queueWorkers {
 	t.Helper()
 
@@ -94,7 +87,6 @@ func startQueueWorkers(t testing.TB, q *StoreQueue, set *StoredSet, n int, hold 
 	return w
 }
 
-// answerFromQueue answers a taken request the way the block assembly worker does.
 func answerFromQueue(req NewSubtreeRequest, set *StoredSet, res StoreResult) {
 	if req.AnnounceOnly {
 		req.Settled()
@@ -127,7 +119,6 @@ func answerFromQueue(req NewSubtreeRequest, set *StoredSet, res StoreResult) {
 	}
 }
 
-// bySeq is what the workers took, in sequence order.
 func (w *queueWorkers) bySeq() []takenStore {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -191,8 +182,6 @@ func TestReorgScenario_StoreQueue_EachChainedSubtreeIsStoredOnce(t *testing.T) {
 	}, 10*time.Second, 5*time.Millisecond, "the announce after the marks stores nothing")
 }
 
-// A failed awaited store fails the reorg before the marks, as it does without a queue, and the
-// request that failed is the one the forward step sent.
 func TestReorgScenario_StoreQueue_AFailedAwaitedStoreFailsTheReorg(t *testing.T) {
 	q := NewStoreQueue(1 << 40)
 	cfg := smallScenarioConfig()
@@ -237,8 +226,6 @@ func TestStoreQueue_ASnapshotIsServedAheadOfABacklog(t *testing.T) {
 	require.Same(t, snap.Subtree, got.Subtree)
 }
 
-// A characterization test, not a red one: it pins the blocking send that blockassembly_storedPrefixTemplate
-// off keeps, and passes on the base too.
 func TestStoreQueue_CharacterizationWithoutAQueueTheSendBlocksOnAFullChannel(t *testing.T) {
 	stp := &SubtreeProcessor{newSubtreeChan: make(chan NewSubtreeRequest, 1)}
 
@@ -452,8 +439,6 @@ func TestStoreQueue_HeldBytesNeverPassTheLimitUnlessOneRequestIsLarger(t *testin
 	require.LessOrEqual(t, q.Held(), 3*per)
 }
 
-// A snapshot waiter must not serve a subtree whose write failed: ErrChan only says that the first
-// attempt ended, so it reads the typed result.
 func TestStoreQueue_ASnapshotWhoseWriteFailedIsNotServedAsStored(t *testing.T) {
 	for name, tc := range map[string]struct {
 		res    *StoreResult // nil: the result is not posted yet, as while a failed write is retried
@@ -521,8 +506,6 @@ func TestStoreQueue_ASnapshotWhoseWriteFailedIsNotServedAsStored(t *testing.T) {
 	}
 }
 
-// A block movement that failed puts its chain back after retiring the one it built on. At the byte
-// limit the retire dropped the requests of that chain, which is wanted again: they are sent again.
 func TestStoreQueue_ARestoredChainIsWantedAgain(t *testing.T) {
 	q := NewStoreQueue(StoreRequestBytes(chainRequest(t, 1))) // room for one request
 	stp, _ := newStoredPrefixProcessor(t, 8, NewStoredSet(), func(stp *SubtreeProcessor) { stp.storeQueue = q })
@@ -543,7 +526,6 @@ func TestStoreQueue_ARestoredChainIsWantedAgain(t *testing.T) {
 	}
 }
 
-// ErrChan can be answered after the request settled: a store that aborted settles first.
 func TestStoreQueue_ARequestThatAbortedStillReportsItsError(t *testing.T) {
 	q := NewStoreQueue(1 << 30)
 	req := chainRequest(t, 1)
@@ -567,8 +549,6 @@ func TestStoreQueue_ARequestThatAbortedStillReportsItsError(t *testing.T) {
 	require.ErrorIs(t, it.firstErr, context.DeadlineExceeded)
 }
 
-// While a snapshot's write is retried, every caller of an outage waits for that request; none sends
-// another.
 func TestStoreQueue_AFailedAfterBlockSnapshotIsNotSentAgainByEveryCaller(t *testing.T) {
 	q := NewStoreQueue(1 << 30)
 	stp, _ := newStoredPrefixProcessor(t, 8, NewStoredSet(), func(stp *SubtreeProcessor) { stp.storeQueue = q })
@@ -611,8 +591,6 @@ func TestStoreQueue_AFailedAfterBlockSnapshotIsNotSentAgainByEveryCaller(t *test
 	require.Equal(t, 1, q.Len(), "the next caller sends it again")
 }
 
-// Nothing is announced before the reorg's marks: the forward steps send silently and the announce
-// comes after the marks.
 func TestReorgScenario_StoreQueue_NothingIsAnnouncedBeforeTheMarks(t *testing.T) {
 	q := NewStoreQueue(1 << 40)
 	set := NewStoredSet()
@@ -641,8 +619,6 @@ func TestReorgScenario_StoreQueue_NothingIsAnnouncedBeforeTheMarks(t *testing.T)
 	}
 }
 
-// Rolled back to the chain a catch-up started from, after the first block retired it: the requests of
-// that chain must not be taken last or dropped at the limit.
 func TestStoreQueue_ACatchUpThatFailedLeavesItsRestoredChainWanted(t *testing.T) {
 	q := NewStoreQueue(StoreRequestBytes(chainRequest(t, 1))) // room for one request
 	f := newCatchUpQueueFixture(t, false, WithStoreQueue(q), WithStoredSet(NewStoredSet()))
@@ -664,8 +640,6 @@ func TestStoreQueue_ACatchUpThatFailedLeavesItsRestoredChainWanted(t *testing.T)
 	}
 }
 
-// A dropped request never stores, so its callback never runs; the processor cleans up for it, before
-// the subtree can be unmapped.
 func TestStoreQueue_ADroppedRequestsDeletedTxsAreCleanedUp(t *testing.T) {
 	q := NewStoreQueue(StoreRequestBytes(chainRequest(t, 1))) // room for one request
 	stp, _ := newStoredPrefixProcessor(t, 8, NewStoredSet(), func(stp *SubtreeProcessor) { stp.storeQueue = q })
@@ -705,8 +679,6 @@ func TestStoreQueue_AZeroByteRequestDoesNotWaitBehindOneThatDoesNotFit(t *testin
 	require.True(t, second.AnnounceOnly, "the announcement holds nothing, so it did not wait for room")
 }
 
-// With a queue enforceBlockMaxSize waits for nothing: in an outage the first attempt of its new
-// subtrees would not end for as long as the retries hold the limit.
 func TestStoreQueue_EnforceBlockMaxSizeDoesNotWaitForTheStores(t *testing.T) {
 	q := NewStoreQueue(1 << 40) // nothing takes a request
 	stp, _ := newBlockMaxSizeProcessor(t, 64, model.BlockHeaderSize+blockMaxSizeTestBudget, WithStoreQueue(q))
@@ -725,9 +697,6 @@ func TestStoreQueue_EnforceBlockMaxSizeDoesNotWaitForTheStores(t *testing.T) {
 	}
 }
 
-// A subtree whose request is still queued or being retried is not stored again by the announce after
-// the marks: its request is told to announce when it is stored. The watch does not send a queued one
-// again either, but does send one a worker has, since a write with no deadline can hang.
 func TestStoreQueue_ASubtreeStillBeingStoredIsNotSentAgain(t *testing.T) {
 	q := NewStoreQueue(1 << 40)
 	stp, _ := newStoredPrefixProcessor(t, 8, NewStoredSet(), func(stp *SubtreeProcessor) { stp.storeQueue = q })
@@ -753,42 +722,6 @@ func TestStoreQueue_ASubtreeStillBeingStoredIsNotSentAgain(t *testing.T) {
 	require.Equal(t, before, q.Len(), "a worker has had the first for as long as the watch waited: it is sent again")
 }
 
-// A post-mark announcement remains due when the first silent store fails and the stored-prefix
-// watch sends the chained subtree again. The first successful store claims that duty once.
-func TestStoreQueue_AFailedStoreRecoveredByTheWatchAnnouncesOnce(t *testing.T) {
-	q := NewStoreQueue(1 << 20)
-	set := NewStoredSet()
-	st := testQueueSubtree(t, 78)
-	stp, _ := newStoredPrefixProcessor(t, 8, set, func(stp *SubtreeProcessor) { stp.storeQueue = q })
-	stp.chainedSubtrees = []*subtreepkg.Subtree{st}
-
-	q.Push(NewSubtreeRequest{Subtree: st, SkipNotification: true, ErrChan: make(chan error, 1)})
-	require.NoError(t, stp.announceChainedSubtrees(context.Background(), "test"))
-
-	first, _, ok := q.Take(t.Context())
-	require.True(t, ok)
-	require.True(t, first.SkipNotification)
-	answerFromQueue(first, set, StoreResult{Err: errors.NewStorageError("retries exhausted")})
-	require.True(t, set.HasFailed(*st.RootHash()))
-
-	stp.maintainStoredPrefix(time.Now())
-	recovered, _, ok := q.Take(t.Context())
-	require.True(t, ok)
-	require.True(t, recovered.SkipNotification)
-	require.True(t, recovered.SettledFunc()(StoreResult{SubtreeStored: true, MetaNotApplicable: true}),
-		"the recovered store still owes the post-mark announcement")
-	require.False(t, recovered.SettledFunc()(StoreResult{SubtreeStored: true, MetaNotApplicable: true}),
-		"the announcement is claimed only once")
-
-	q.Push(NewSubtreeRequest{Subtree: st, SkipNotification: true})
-	again, _, ok := q.Take(t.Context())
-	require.True(t, ok)
-	require.False(t, again.SettledFunc()(StoreResult{SubtreeStored: true, MetaNotApplicable: true}),
-		"a later store has no outstanding announcement duty")
-}
-
-// A request dropped while the reorg waits for it is sent again, once. With no deadline a failed
-// subtree write sent to retry does not fail the reorg; with one, the deadline still applies.
 func TestStoreQueue_AReorgWaitingForADroppedRequestSendsItAgain(t *testing.T) {
 	for name, deadline := range map[string]time.Duration{"no deadline": 0, "deadline": 5 * time.Second} {
 		t.Run(name, func(t *testing.T) {
@@ -837,26 +770,6 @@ func TestStoreQueue_AReorgWaitingForADroppedRequestSendsItAgain(t *testing.T) {
 	}
 }
 
-// A zero deadline still fails the reorg when the first store attempt reports an error before a
-// subtree write can enter retry, such as a failed retention update.
-func TestStoreQueue_AZeroDeadlineFailsOnFirstAttemptError(t *testing.T) {
-	q := NewStoreQueue(1 << 20)
-	stp, _ := newStoredPrefixProcessor(t, 8, NewStoredSet(), func(stp *SubtreeProcessor) { stp.storeQueue = q })
-	st := testQueueSubtree(t, 79)
-	stp.chainedSubtrees = []*subtreepkg.Subtree{st}
-	q.Push(NewSubtreeRequest{Subtree: st, ErrChan: make(chan error, 1)})
-
-	req, _, ok := q.Take(t.Context())
-	require.True(t, ok)
-	req.Answered(errors.NewStorageError("retention update failed"))
-
-	err := stp.awaitQueuedStores(t.Context(), "test", 0)
-	require.ErrorContains(t, err, "retention update failed")
-}
-
-// Retired, with its request still queued; its mapping is closed; a later push at the limit drops the
-// request. The callback would read unmapped nodes. The request goes, with its callback, before the
-// subtree is closed.
 func TestStoreQueue_ARetiredSubtreesQueuedRequestGoesBeforeItIsUnmapped(t *testing.T) {
 	q := NewStoreQueue(1 << 40)
 	stp, _ := newStoredPrefixProcessor(t, 8, NewStoredSet(), func(stp *SubtreeProcessor) {
@@ -886,8 +799,6 @@ func TestStoreQueue_ARetiredSubtreesQueuedRequestGoesBeforeItIsUnmapped(t *testi
 	require.Empty(t, q.takeCleanups(), "and no callback is left that would read it after")
 }
 
-// newMmapQueueProcessor is a processor in mmap mode that sends to a store queue of limit bytes, with
-// five subtrees chained. Nothing takes from the queue, so a test decides which requests a worker has.
 func newMmapQueueProcessor(t *testing.T, limit uint64) (*SubtreeProcessor, *StoreQueue) {
 	t.Helper()
 
@@ -902,8 +813,6 @@ func newMmapQueueProcessor(t *testing.T, limit uint64) (*SubtreeProcessor, *Stor
 	return stp, q
 }
 
-// In mmap mode a request the queue drops, or removes with its retired subtree, releases its pin after
-// its callback ran, and a request a worker took keeps its subtree mapped until it is done.
 func TestStoreQueue_ARemovedRequestReleasesItsPinAndATakenOneKeepsItsSubtreeMapped(t *testing.T) {
 	stp, q := newMmapQueueProcessor(t, 3000) // room for two of the processor's requests, 1408 bytes each
 
@@ -935,8 +844,6 @@ func TestStoreQueue_ARemovedRequestReleasesItsPinAndATakenOneKeepsItsSubtreeMapp
 	require.Empty(t, stp.retiredSubtrees)
 }
 
-// Two requests for one subtree each hold a pin: the queue dropping the one no worker took must not
-// unmap what the worker that took the other reads.
 func TestStoreQueue_ADroppedRequestDoesNotReleaseTheSiblingAWorkerTook(t *testing.T) {
 	stp, q := newMmapQueueProcessor(t, 1<<40)
 
@@ -977,8 +884,6 @@ func TestStoreQueue_ADroppedRequestDoesNotReleaseTheSiblingAWorkerTook(t *testin
 	require.False(t, slices.Contains(stp.retiredSubtrees, st), "the subtree stayed mapped after its last request was done")
 }
 
-// In mmap mode every store request the reorg and the restore of a failed movement send to the queue
-// reads its subtree's nodes, so each holds a pin until the store is done with it.
 func TestStoreQueue_ReorgAndRestoreSendsPinTheirSubtrees(t *testing.T) {
 	paths := map[string]func(stp *SubtreeProcessor, ctx context.Context){
 		"awaitQueuedStores": func(stp *SubtreeProcessor, ctx context.Context) {
@@ -1029,7 +934,26 @@ func TestStoreQueue_ReorgAndRestoreSendsPinTheirSubtrees(t *testing.T) {
 	}
 }
 
-// handleMoveForwardRequest's rollback puts its chain back after the block's rechain retired it.
+func TestStoreQueue_ARequestCancelledAtDequeueReleasesItsPin(t *testing.T) {
+	stp, q := newMmapQueueProcessor(t, 1<<40)
+
+	stp.precomputedMiningData.Store(nil)
+	stp.retireChainedSubtrees() // every request of the chain is stale now
+
+	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	defer cancel()
+
+	_, _, ok := q.Take(ctx) // cancels them all, finds nothing to take
+	require.False(t, ok)
+	require.Zero(t, q.Len())
+	require.NotEmpty(t, stp.storagePins.Pinned(), "the pins wait for the callbacks of the cancelled requests")
+
+	stp.closeRetiredSubtrees()
+
+	require.Empty(t, stp.storagePins.Pinned(), "a cancelled request left its subtree pinned")
+	require.Empty(t, stp.retiredSubtrees)
+}
+
 func TestStoreQueue_AFailedMoveForwardLeavesItsRestoredChainWanted(t *testing.T) {
 	stp, block := newMoveForwardCommitBoundaryProcessor(t)
 	q := NewStoreQueue(StoreRequestBytes(chainRequest(t, 1))) // room for one request
@@ -1055,7 +979,6 @@ func TestStoreQueue_AFailedMoveForwardLeavesItsRestoredChainWanted(t *testing.T)
 	}
 }
 
-// With a deadline a request dropped a second time, after the reorg sent it again, fails the reorg.
 func TestStoreQueue_AReorgWaitingForARequestDroppedTwiceFailsWithADeadline(t *testing.T) {
 	q := NewStoreQueue(StoreRequestBytes(chainRequest(t, 1)))
 	set := NewStoredSet()
@@ -1091,8 +1014,6 @@ func TestStoreQueue_AReorgWaitingForARequestDroppedTwiceFailsWithADeadline(t *te
 	}
 }
 
-// Two requests for one subtree are outstanding when the reorg asks for its announcement. Whichever
-// stores first announces it, once, even if it is the older one.
 func TestStoreQueue_TheOlderOfTwoRequestsForASubtreeAnnouncesOnce(t *testing.T) {
 	q := NewStoreQueue(1 << 40)
 	older := chainRequest(t, 1)
@@ -1114,8 +1035,6 @@ func TestStoreQueue_TheOlderOfTwoRequestsForASubtreeAnnouncesOnce(t *testing.T) 
 	require.False(t, second.SettledFunc()(StoreResult{SubtreeStored: true, MetaNotApplicable: true}), "the newer one stays silent")
 }
 
-// A worker that settles a failed store before the reorg looks for the request must still fail the
-// reorg: Push hands the reorg its request, which a second lookup could miss.
 func TestStoreQueue_AFailedStoreThatSettledBeforeTheReorgLookedFailsItWithADeadline(t *testing.T) {
 	q := NewStoreQueue(1 << 40)
 	stp, _ := newStoredPrefixProcessor(t, 8, NewStoredSet(), func(stp *SubtreeProcessor) { stp.storeQueue = q })
@@ -1143,8 +1062,6 @@ func TestStoreQueue_AFailedStoreThatSettledBeforeTheReorgLookedFailsItWithADeadl
 	require.ErrorContains(t, err, "was not stored")
 }
 
-// The stored-prefix watcher drains a request's Result channel; the reorg waiting for the same request
-// must not depend on it, and must not take the value the watcher needs.
 func TestStoreQueue_AReorgAndTheWatcherBothSeeTheResultOfOneRequest(t *testing.T) {
 	q := NewStoreQueue(1 << 40)
 	stp, _ := newStoredPrefixProcessor(t, 8, NewStoredSet(), func(stp *SubtreeProcessor) { stp.storeQueue = q })
@@ -1185,6 +1102,587 @@ func TestStoreQueue_AReorgAndTheWatcherBothSeeTheResultOfOneRequest(t *testing.T
 	require.Equal(t, stored, <-req2.Result, "the reorg left the value for the watcher")
 }
 
+// Issue 2269, plan PR 4c: a worker that takes a chain request whose subtree has left the chain
+// cancels it instead of storing it. The queue only exists with blockassembly_storedPrefixTemplate on.
+
+func takeCtx(t testing.TB, d time.Duration) context.Context {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(context.Background(), d)
+	t.Cleanup(cancel)
+
+	return ctx
+}
+
+func TestReorgScenario_StoreQueue_ARemoveCancelsTheRequestsOfTheSubtreesItRetired(t *testing.T) {
+	q := NewStoreQueue(1 << 40)
+	set := NewStoredSet()
+	stp, _ := newStoredPrefixProcessor(t, 8, set, func(stp *SubtreeProcessor) { stp.storeQueue = q })
+	addStoredPrefixTxs(t, stp, 8*5)
+	require.GreaterOrEqual(t, len(stp.chainedSubtrees), 4)
+
+	before := append([]*subtreepkg.Subtree(nil), stp.chainedSubtrees...)
+	oldItems := make(map[*subtreepkg.Subtree]*storeItem, len(before))
+
+	for _, st := range before {
+		oldItems[st] = q.entry(st)
+		require.NotNil(t, oldItems[st], "the backlog holds a request per chained subtree")
+	}
+
+	require.NoError(t, stp.removeTxFromSubtrees(context.Background(), before[1].Nodes[1].Hash))
+
+	var retired []*subtreepkg.Subtree
+
+	for _, st := range before {
+		if !slices.Contains(stp.chainedSubtrees, st) {
+			retired = append(retired, st)
+		}
+	}
+
+	require.NotEmpty(t, retired, "the Remove rebuilt the chain from subtree 1")
+	require.NotContains(t, retired, before[0], "subtree 0 is untouched")
+
+	w := startQueueWorkers(t, q, set, 2, nil)
+
+	require.Eventually(t, func() bool {
+		for _, st := range stp.chainedSubtrees {
+			if !set.Has(*st.RootHash()) {
+				return false
+			}
+		}
+
+		return q.Len() == 0 && q.Held() == 0
+	}, 10*time.Second, 5*time.Millisecond, "every subtree of the chain is stored and nothing is held")
+
+	for _, st := range retired {
+		require.Zero(t, w.stores(*st.RootHash()), "a retired subtree is not stored")
+
+		select {
+		case r := <-oldItems[st].result:
+			require.True(t, r.Cancelled, "its request reports cancelled")
+		case <-time.After(5 * time.Second):
+			t.Fatal("a cancelled request must report its result")
+		}
+	}
+
+	for _, st := range stp.chainedSubtrees {
+		require.Equal(t, 1, w.stores(*st.RootHash()), "a subtree of the chain is stored once")
+	}
+}
+
+func TestStoreQueue_ACandidateWhoseSubtreeLeftTheChainStillHasItsFiles(t *testing.T) {
+	q := NewStoreQueue(1 << 40)
+	set := NewStoredSet()
+	stp, _ := newStoredPrefixProcessor(t, 8, set, func(stp *SubtreeProcessor) { stp.storeQueue = q })
+	addStoredPrefixTxs(t, stp, 8*5)
+	require.GreaterOrEqual(t, len(stp.chainedSubtrees), 4)
+
+	for range 2 { // the first two subtrees are stored, the rest wait
+		req, _, ok := q.Take(takeCtx(t, 5*time.Second))
+		require.True(t, ok)
+		answerFromQueue(req, set, StoreResult{SubtreeStored: true, MetaNotApplicable: true})
+	}
+
+	stp.updatePrecomputedMiningData()
+
+	candidate := stp.GetPrecomputedMiningData()
+	require.NotNil(t, candidate)
+	require.Len(t, candidate.Subtrees, 2, "the template is cut at the stored prefix")
+
+	before := append([]*subtreepkg.Subtree(nil), stp.chainedSubtrees...)
+	require.NoError(t, stp.removeTxFromSubtrees(context.Background(), before[1].Nodes[1].Hash))
+	stp.updatePrecomputedMiningData()
+
+	requireTemplateStored(t, stp, set)
+
+	w := startQueueWorkers(t, q, set, 2, nil)
+
+	require.Eventually(t, func() bool { return q.Len() == 0 && q.Held() == 0 }, 10*time.Second, 5*time.Millisecond)
+
+	for _, st := range candidate.Subtrees {
+		require.True(t, set.Has(*st.RootHash()), "a subtree of the candidate stays stored")
+		require.Zero(t, w.stores(*st.RootHash()), "and the backlog did not store it again: it was stored before the workers started")
+	}
+
+	for _, st := range before[2:] {
+		if !slices.Contains(stp.chainedSubtrees, st) {
+			require.NotContains(t, candidate.Subtrees, st, "a subtree that left the chain unstored belongs to no template")
+		}
+	}
+}
+
+func TestStoreQueue_ACancelledRequestsCleanupRunsBeforeItsSubtreeIsUnmapped(t *testing.T) {
+	q := NewStoreQueue(1 << 40)
+	stp, _ := newStoredPrefixProcessor(t, 8, NewStoredSet(), func(stp *SubtreeProcessor) {
+		stp.storeQueue = q
+		stp.mmapDir = t.TempDir()
+	})
+	addStoredPrefixTxs(t, stp, 8*5)
+	require.GreaterOrEqual(t, len(stp.chainedSubtrees), 4)
+
+	x := stp.chainedSubtrees[3]
+	require.True(t, x.IsMmapBacked(), "precondition: mmap mode")
+
+	hash := x.Nodes[1].Hash
+	stp.deletedTxs.Set(hash, subtreepkg.TxInpoints{})
+
+	stp.retireChainedSubtrees() // no pressure: its request stays queued, stale
+	stp.precomputedMiningData.Store(nil)
+
+	_, _, ok := q.Take(takeCtx(t, 200*time.Millisecond)) // a worker comes: every request is stale
+	require.False(t, ok)
+	require.Zero(t, q.Len(), "the requests of the retired chain were cancelled")
+	require.Nil(t, q.entry(x))
+
+	stp.closeRetiredSubtrees()
+
+	_, held := stp.deletedTxs.Get(hash)
+	require.False(t, held, "its callback ran while the subtree was mapped")
+	require.Empty(t, q.takeCleanups(), "and none is left that would read it after")
+}
+
+func TestReorgScenario_StoreQueue_ACancelledRequestIsAnsweredCleanedUpAndLeavesNoGap(t *testing.T) {
+	per := StoreRequestBytes(chainRequest(t, 1))
+	q := NewStoreQueue(10 * per)
+
+	cleaned := 0
+	a, b, c, d := chainRequest(t, 1), chainRequest(t, 2), chainRequest(t, 3), chainRequest(t, 4)
+	b.Result = make(chan StoreResult, 1)
+	b.OnStorageComplete = func() { cleaned++ }
+
+	q.Push(a)
+	q.Push(b)
+	q.Push(c)
+	q.Stale(b.Subtree) // its subtree left the chain; the queue is not at its limit, so nothing is dropped here
+	require.Equal(t, 3*per, q.Held())
+
+	first, seq0, ok := q.Take(takeCtx(t, 5*time.Second))
+	require.True(t, ok)
+	require.Same(t, a.Subtree, first.Subtree)
+	require.Zero(t, seq0)
+
+	second, seq1, ok := q.Take(takeCtx(t, 5*time.Second))
+	require.True(t, ok)
+	require.Same(t, c.Subtree, second.Subtree, "the wanted request is taken before the stale one")
+	require.Equal(t, uint64(1), seq1)
+
+	// only the stale request is left: a worker that takes it cancels it, and has nothing to store
+	_, _, ok = q.Take(takeCtx(t, 100*time.Millisecond))
+	require.False(t, ok, "the stale request is not handed to a worker")
+
+	select {
+	case err := <-b.ErrChan:
+		require.NoError(t, err, "ErrChan is answered, as a retry that is still going would")
+	default:
+		t.Fatal("a cancelled request answers ErrChan")
+	}
+
+	select {
+	case r := <-b.Result:
+		require.True(t, r.Cancelled)
+		require.False(t, r.OK())
+	default:
+		t.Fatal("a cancelled request reports cancelled")
+	}
+
+	require.Equal(t, 2*per, q.Held(), "its bytes are released while the other two are still held")
+
+	require.Zero(t, cleaned, "the cleanup does not run on the worker that cancels: the processor runs it")
+
+	for _, cleanup := range q.takeCleanups() {
+		cleanup()
+	}
+
+	require.Equal(t, 1, cleaned, "its deletedTxs cleanup is handed to the processor")
+
+	q.Push(d)
+
+	third, seq2, ok := q.Take(takeCtx(t, 5*time.Second))
+	require.True(t, ok)
+	require.Same(t, d.Subtree, third.Subtree)
+	require.Equal(t, uint64(2), seq2, "the cancelled request left no gap in the sequence")
+}
+
+func indexedChainRequest(t testing.TB, i int) NewSubtreeRequest {
+	t.Helper()
+
+	st, err := subtreepkg.NewTreeByLeafCount(2)
+	require.NoError(t, err)
+
+	var seed [8]byte
+	binary.BigEndian.PutUint64(seed[:], uint64(i)) //nolint:gosec // not negative
+	require.NoError(t, st.AddNode(chainhash.HashH(seed[:]), 1, 100))
+
+	return NewSubtreeRequest{Subtree: st, ErrChan: make(chan error, 1)}
+}
+
+func TestStoreQueue_ATakeOverAStaleBacklogCancelsItInOnePass(t *testing.T) {
+	const total = 300
+
+	probe := indexedChainRequest(t, 0)
+	q := NewStoreQueue(1 << 40) // not at the limit, so marking them stale drops nothing
+
+	items := make([]*storeItem, total)
+	subtrees := make([]*subtreepkg.Subtree, total)
+	cleaned := 0
+
+	for i := range total {
+		req := indexedChainRequest(t, i)
+		req.OnStorageComplete = func() { cleaned++ }
+		items[i] = q.Push(req)
+		subtrees[i] = req.Subtree
+	}
+
+	require.Equal(t, total*StoreRequestBytes(probe), q.Held())
+
+	q.Stale(subtrees...)
+	q.dropPasses = 0
+
+	_, _, ok := q.Take(takeCtx(t, 200*time.Millisecond))
+	require.False(t, ok, "every request is stale, so there is nothing to hand out")
+	require.LessOrEqual(t, q.dropPasses, 2, "the backlog is dropped in a constant number of passes")
+	require.Zero(t, q.Held())
+	require.Zero(t, q.Len())
+
+	for i, it := range items {
+		select {
+		case <-it.finished:
+		default:
+			t.Fatalf("request %d is not finished", i)
+		}
+
+		require.True(t, it.final.Cancelled, "request %d", i)
+		require.True(t, q.wasDropped(it))
+		require.True(t, q.announceWasLost(subtrees[i]), "request %d would have announced", i)
+	}
+
+	for _, cleanup := range q.takeCleanups() {
+		cleanup()
+	}
+
+	require.Equal(t, total, cleaned, "every dropped request's cleanup is handed to the processor")
+
+	q.Push(indexedChainRequest(t, total))
+
+	_, seq, ok := q.Take(takeCtx(t, 5*time.Second))
+	require.True(t, ok)
+	require.Zero(t, seq, "the cancelled requests used no sequence number")
+}
+
+func BenchmarkStoreQueueTakeStaleBacklog(b *testing.B) {
+	for _, n := range []int{1000, 5000, 20000} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			reqs := make([]NewSubtreeRequest, n)
+			subtrees := make([]*subtreepkg.Subtree, n)
+
+			for i := range n {
+				reqs[i] = indexedChainRequest(b, i)
+				subtrees[i] = reqs[i].Subtree
+			}
+
+			// Take cancels the stale requests before it looks at ctx, so a cancelled ctx ends it right after
+			ctx, cancel := context.WithCancel(context.Background())
+			cancel()
+
+			b.ResetTimer()
+
+			for range b.N {
+				b.StopTimer()
+
+				q := NewStoreQueue(1 << 40)
+				for _, req := range reqs {
+					q.Push(req)
+				}
+
+				q.Stale(subtrees...)
+				b.StartTimer()
+
+				q.Take(ctx)
+				require.Zero(b, q.Len())
+			}
+		})
+	}
+}
+
+func TestStoreQueue_ASnapshotIsNeverCancelled(t *testing.T) {
+	q := NewStoreQueue(1 << 40)
+
+	st := chainRequest(t, 1)
+	snap := NewSubtreeRequest{Subtree: st.Subtree, Class: StoreClassSnapshot, ErrChan: make(chan error, 1), Result: make(chan StoreResult, 1)}
+
+	q.Push(snap)
+	q.Push(st)
+	q.Stale(st.Subtree) // the subtree left the chain: its chain request is stale, its snapshot is not a chain request
+
+	got, _, ok := q.Take(takeCtx(t, 5*time.Second))
+	require.True(t, ok)
+	require.Equal(t, StoreClassSnapshot, got.Class, "the snapshot is handed to a worker")
+
+	select {
+	case r := <-snap.Result:
+		t.Fatalf("a snapshot is not settled by the queue: %+v", r)
+	default:
+	}
+
+	_, _, ok = q.Take(takeCtx(t, 100*time.Millisecond))
+	require.False(t, ok, "only the chain request was cancelled")
+}
+
+func TestReorgScenario_StoreQueue_ARequestWantedAgainBeforeItIsTakenIsStored(t *testing.T) {
+	q := NewStoreQueue(1 << 40)
+	a, b := chainRequest(t, 1), chainRequest(t, 2)
+	q.Push(a)
+	q.Push(b)
+	q.Stale(a.Subtree)
+
+	first, _, ok := q.Take(takeCtx(t, 5*time.Second))
+	require.True(t, ok)
+	require.Same(t, b.Subtree, first.Subtree, "the wanted request is taken before the stale one")
+
+	select {
+	case <-a.ErrChan:
+		t.Fatal("the stale request is cancelled when a worker comes to it, not before")
+	default:
+		require.NotNil(t, q.entry(a.Subtree))
+	}
+
+	q.Wanted(a.Subtree) // the block movement failed and put the chain back
+
+	second, _, ok := q.Take(takeCtx(t, 5*time.Second))
+	require.True(t, ok)
+	require.Same(t, a.Subtree, second.Subtree, "wanted again: stored, not cancelled")
+}
+
+func TestStoreQueue_WithoutAQueueARemoveStillStoresTheRetiredSubtrees(t *testing.T) {
+	stp, sent := newStoredPrefixProcessor(t, 8, nil)
+	addStoredPrefixTxs(t, stp, 8*5)
+	require.GreaterOrEqual(t, len(stp.chainedSubtrees), 4)
+
+	before := append([]*subtreepkg.Subtree(nil), stp.chainedSubtrees...)
+	require.NoError(t, stp.removeTxFromSubtrees(context.Background(), before[1].Nodes[1].Hash))
+
+	require.Eventually(t, func() bool {
+		for _, st := range append(append([]*subtreepkg.Subtree(nil), before[:len(before)-1]...), stp.chainedSubtrees...) {
+			if !sent.has(*st.RootHash()) {
+				return false
+			}
+		}
+
+		return true
+	}, 5*time.Second, 5*time.Millisecond, "the retired subtrees and their replacements were all sent")
+}
+
+func drainAnnouncements(t testing.TB, q *StoreQueue) int {
+	t.Helper()
+
+	n := 0
+
+	for {
+		req, _, ok := q.Take(takeCtx(t, 200*time.Millisecond))
+		if !ok {
+			return n
+		}
+
+		n += announcementsOnSettle(req, !req.AnnounceOnly)
+	}
+}
+
+func announcementsOnSettle(req NewSubtreeRequest, stored bool) int {
+	n := 0
+	if req.AnnounceOnly || !req.SkipNotification {
+		n++
+	}
+
+	if stored && req.SettledFunc()(StoreResult{SubtreeStored: true, MetaNotApplicable: true}) {
+		n++
+	}
+
+	return n
+}
+
+func TestReorgScenario_StoreQueue_ARollbackAnnouncesEachRestoredSubtreeOnce(t *testing.T) {
+	stored := StoreResult{SubtreeStored: true, MetaNotApplicable: true}
+
+	cases := []struct {
+		name  string
+		setup func(t *testing.T, stp *SubtreeProcessor, q *StoreQueue, set *StoredSet, st *subtreepkg.Subtree) (announced int, held []NewSubtreeRequest)
+	}{
+		{"an announcing request", func(t *testing.T, stp *SubtreeProcessor, q *StoreQueue, _ *StoredSet, st *subtreepkg.Subtree) (int, []NewSubtreeRequest) {
+			q.Push(NewSubtreeRequest{Subtree: st, ErrChan: make(chan error, 1)})
+			stp.retireSubtrees(st)
+
+			return 0, nil
+		}},
+		{"a silent request a reorg told to announce", func(t *testing.T, stp *SubtreeProcessor, q *StoreQueue, _ *StoredSet, st *subtreepkg.Subtree) (int, []NewSubtreeRequest) {
+			q.Push(NewSubtreeRequest{Subtree: st, SkipNotification: true, ErrChan: make(chan error, 1)})
+			require.True(t, q.AnnounceOnSuccess(st))
+			stp.retireSubtrees(st)
+
+			return 0, nil
+		}},
+		{"an announcing request cancelled beside a silent one a worker holds", func(t *testing.T, stp *SubtreeProcessor, q *StoreQueue, _ *StoredSet, st *subtreepkg.Subtree) (int, []NewSubtreeRequest) {
+			q.Push(NewSubtreeRequest{Subtree: st, SkipNotification: true, ErrChan: make(chan error, 1)})
+			taken, _, ok := q.Take(takeCtx(t, time.Second))
+			require.True(t, ok)
+			q.Push(NewSubtreeRequest{Subtree: st, ErrChan: make(chan error, 1)})
+			stp.retireSubtrees(st)
+
+			return 0, []NewSubtreeRequest{taken}
+		}},
+		{"an announcing request cancelled beside a silent one that stored", func(t *testing.T, stp *SubtreeProcessor, q *StoreQueue, set *StoredSet, st *subtreepkg.Subtree) (int, []NewSubtreeRequest) {
+			q.Push(NewSubtreeRequest{Subtree: st, SkipNotification: true, ErrChan: make(chan error, 1)})
+			taken, _, ok := q.Take(takeCtx(t, time.Second))
+			require.True(t, ok)
+			q.Push(NewSubtreeRequest{Subtree: st, ErrChan: make(chan error, 1)})
+			stp.retireSubtrees(st)
+
+			_, _, ok = q.Take(takeCtx(t, 200*time.Millisecond)) // cancels the announcing one
+			require.False(t, ok)
+			answerFromQueue(taken, set, stored)
+
+			return 0, nil
+		}},
+		{"a sibling holds the announcement", func(t *testing.T, stp *SubtreeProcessor, q *StoreQueue, _ *StoredSet, st *subtreepkg.Subtree) (int, []NewSubtreeRequest) {
+			q.Push(NewSubtreeRequest{Subtree: st, SkipNotification: true, ErrChan: make(chan error, 1)})
+			taken, _, ok := q.Take(takeCtx(t, time.Second))
+			require.True(t, ok)
+			q.Push(NewSubtreeRequest{Subtree: st, SkipNotification: true, ErrChan: make(chan error, 1)})
+			require.True(t, q.AnnounceOnSuccess(st))
+			stp.retireSubtrees(st)
+
+			return 0, []NewSubtreeRequest{taken}
+		}},
+		{"the sibling announced before the rollback", func(t *testing.T, stp *SubtreeProcessor, q *StoreQueue, set *StoredSet, st *subtreepkg.Subtree) (int, []NewSubtreeRequest) {
+			q.Push(NewSubtreeRequest{Subtree: st, SkipNotification: true, ErrChan: make(chan error, 1)})
+			taken, _, ok := q.Take(takeCtx(t, time.Second))
+			require.True(t, ok)
+			q.Push(NewSubtreeRequest{Subtree: st, SkipNotification: true, ErrChan: make(chan error, 1)})
+			require.True(t, q.AnnounceOnSuccess(st))
+			stp.retireSubtrees(st)
+
+			_, _, ok = q.Take(takeCtx(t, 200*time.Millisecond)) // cancels the sibling
+			require.False(t, ok)
+			set.Finish(*st.RootHash(), stored, false)
+
+			return announcementsOnSettle(taken, true), nil
+		}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			q := NewStoreQueue(1 << 40)
+			set := NewStoredSet()
+			stp, _ := newStoredPrefixProcessor(t, 8, set, func(stp *SubtreeProcessor) { stp.storeQueue = q })
+			st := testQueueSubtree(t, 1)
+
+			announced, held := tc.setup(t, stp, q, set, st)
+
+			_, _, ok := q.Take(takeCtx(t, 200*time.Millisecond)) // an idle worker cancels the stale requests
+			require.False(t, ok)
+
+			stp.wantRestored([]*subtreepkg.Subtree{st})
+
+			for _, req := range held {
+				announced += announcementsOnSettle(req, true)
+			}
+
+			announced += drainAnnouncements(t, q)
+
+			require.Equal(t, 1, announced, "the restored subtree is announced exactly once")
+		})
+	}
+}
+
+func TestStoreQueue_TheLostAnnouncementsAreForgottenWhenTheMovementEnds(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		pinned       bool
+		wantRemember bool
+	}{
+		{"a movement that ends", false, false},
+		{"inside a catch-up", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := NewStoreQueue(1 << 40)
+			stp, _ := newStoredPrefixProcessor(t, 8, NewStoredSet(), func(stp *SubtreeProcessor) { stp.storeQueue = q })
+			st := testQueueSubtree(t, 1)
+
+			q.mu.Lock()
+			q.noteAnnounceLost(*st.RootHash())
+			q.mu.Unlock()
+
+			stp.catchUpRollbackPinned = tc.pinned
+			stp.closeRetiredSubtrees()
+
+			require.Equal(t, tc.wantRemember, q.announceWasLost(st))
+		})
+	}
+}
+
+func TestStoreQueue_ALostAnnouncementSurvivesAnyNumberOfOthers(t *testing.T) {
+	q := NewStoreQueue(1 << 40)
+	st := testQueueSubtree(t, 1)
+
+	q.mu.Lock()
+	q.noteAnnounceLost(*st.RootHash())
+
+	for i := range 70000 {
+		var h chainhash.Hash
+		binary.LittleEndian.PutUint64(h[:], uint64(i))
+		q.noteAnnounceLost(h)
+	}
+	q.mu.Unlock()
+
+	require.True(t, q.announceWasLost(st))
+}
+
+func TestStoreQueue_AFailedStoreRecoveredByTheWatchAnnouncesOnce(t *testing.T) {
+	q := NewStoreQueue(1 << 20)
+	set := NewStoredSet()
+	st := testQueueSubtree(t, 78)
+	stp, _ := newStoredPrefixProcessor(t, 8, set, func(stp *SubtreeProcessor) { stp.storeQueue = q })
+	stp.chainedSubtrees = []*subtreepkg.Subtree{st}
+
+	q.Push(NewSubtreeRequest{Subtree: st, SkipNotification: true, ErrChan: make(chan error, 1)})
+	require.NoError(t, stp.announceChainedSubtrees(context.Background(), "test"))
+
+	first, _, ok := q.Take(t.Context())
+	require.True(t, ok)
+	require.True(t, first.SkipNotification)
+	answerFromQueue(first, set, StoreResult{Err: errors.NewStorageError("retries exhausted")})
+	require.True(t, set.HasFailed(*st.RootHash()))
+
+	stp.maintainStoredPrefix(time.Now())
+	recovered, _, ok := q.Take(t.Context())
+	require.True(t, ok)
+	require.True(t, recovered.SkipNotification)
+	require.True(t, recovered.SettledFunc()(StoreResult{SubtreeStored: true, MetaNotApplicable: true}),
+		"the recovered store still owes the post-mark announcement")
+	require.False(t, recovered.SettledFunc()(StoreResult{SubtreeStored: true, MetaNotApplicable: true}),
+		"the announcement is claimed only once")
+
+	q.Push(NewSubtreeRequest{Subtree: st, SkipNotification: true})
+	again, _, ok := q.Take(t.Context())
+	require.True(t, ok)
+	require.False(t, again.SettledFunc()(StoreResult{SubtreeStored: true, MetaNotApplicable: true}),
+		"a later store has no outstanding announcement duty")
+}
+
+func TestStoreQueue_AZeroDeadlineFailsOnFirstAttemptError(t *testing.T) {
+	q := NewStoreQueue(1 << 20)
+	stp, _ := newStoredPrefixProcessor(t, 8, NewStoredSet(), func(stp *SubtreeProcessor) { stp.storeQueue = q })
+	st := testQueueSubtree(t, 79)
+	stp.chainedSubtrees = []*subtreepkg.Subtree{st}
+	q.Push(NewSubtreeRequest{Subtree: st, ErrChan: make(chan error, 1)})
+
+	req, _, ok := q.Take(t.Context())
+	require.True(t, ok)
+	req.Answered(errors.NewStorageError("retention update failed"))
+
+	err := stp.awaitQueuedStores(t.Context(), "test", 0)
+	require.ErrorContains(t, err, "retention update failed")
+}
+
 // At the limit a Push scans the backlog for stale requests only when some were marked, so an outage
 // backlog does not cost a scan per Push, and a mark costs one scan, not one per later Push.
 func TestStoreQueue_AtTheLimitAPushScansForStaleRequestsOnlyWhenSomeWereMarked(t *testing.T) {
@@ -1217,8 +1715,6 @@ func TestStoreQueue_AtTheLimitAPushScansForStaleRequestsOnlyWhenSomeWereMarked(t
 	require.Equal(t, 2, q.scans(), "the scans cleared the marks: later pushes do not scan")
 }
 
-// BenchmarkStoreQueue_RemoveQueuedOverABacklog retires, one by one, every subtree of a backlog
-// that no worker has taken; the time per retire grows with the backlog when each one rescans it.
 func BenchmarkStoreQueue_RemoveQueuedOverABacklog(b *testing.B) {
 	for _, n := range []int{1000, 4000, 16000} {
 		b.Run(fmt.Sprintf("backlog=%d", n), func(b *testing.B) {
@@ -1264,4 +1760,50 @@ func TestStoreQueue_AwaitOneRejectsASuccessAfterTheDeadline(t *testing.T) {
 		_, err := stp.awaitOne(t.Context(), "test", 0, it, time.Second, expired, past)
 		require.ErrorContains(t, err, "did not finish storing within")
 	}
+
+	t.Run("completed before deadline but read afterward", func(t *testing.T) {
+		it := q.Push(chainRequest(t, 1))
+		taken, _, ok := q.Take(t.Context())
+		require.True(t, ok)
+		taken.SettledFunc()(StoreResult{SubtreeStored: true, MetaNotApplicable: true})
+		deadline := time.Now().Add(50 * time.Millisecond)
+		time.Sleep(time.Until(deadline) + 10*time.Millisecond)
+		expired := make(chan time.Time, 1)
+		expired <- deadline
+
+		_, err := stp.awaitOne(t.Context(), "test", 0, it, 50*time.Millisecond, expired, deadline)
+		require.NoError(t, err)
+	})
+
+	// awaitQueuedStores passes one timer to every wait: a wait that read it with a finished request
+	// must not leave a later hung store unbounded
+	t.Run("a hung store after the timer was read", func(t *testing.T) {
+		deadline := time.Now().Add(20 * time.Millisecond)
+		time.Sleep(time.Until(deadline) + 5*time.Millisecond)
+
+		for range 20 {
+			done := q.Push(chainRequest(t, 1))
+			taken, _, ok := q.Take(t.Context())
+			require.True(t, ok)
+			taken.SettledFunc()(StoreResult{SubtreeStored: true, MetaNotApplicable: true, CompletedAt: deadline.Add(-time.Millisecond)})
+
+			hung := q.Push(chainRequest(t, 2))
+
+			expired := make(chan time.Time, 1)
+			expired <- deadline
+
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			_, err := stp.awaitOne(ctx, "test", 0, done, 20*time.Millisecond, expired, deadline)
+			require.NoError(t, err)
+
+			_, err = stp.awaitOne(ctx, "test", 1, hung, 20*time.Millisecond, expired, deadline)
+			cancel()
+
+			require.ErrorContains(t, err, "subtree 1 did not finish storing within")
+
+			taken, _, ok = q.Take(t.Context())
+			require.True(t, ok)
+			taken.SettledFunc()(StoreResult{Cancelled: true})
+		}
+	})
 }

@@ -663,7 +663,7 @@ func TestExtendGraceRequiresEveryParentAbsent(t *testing.T) {
 		tx, parentA := makeTwoParentGraceTx(t)
 		v, mockStore, chainClient := setupExtendGraceValidator(t, tx, chain, extendGraceSetup{childMeta: minedRecord(t, tx, chain.mainIDs[0]), parentResult: []utxo.ParentOutput{notFound}})
 
-		opts := &Options{PrefetchedParents: map[chainhash.Hash]*meta.Data{*parentA.TxIDChainHash(): {Tx: parentA, BlockHeights: []uint32{50}}}}
+		opts := &Options{PrefetchedOutputs: prefetchedOutputs(tx, map[chainhash.Hash]*meta.Data{*parentA.TxIDChainHash(): {Tx: parentA, BlockHeights: []uint32{50}}})}
 
 		txMetaData, err := v.validateInternal(context.Background(), tx, 100, opts)
 

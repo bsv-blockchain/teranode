@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math/rand/v2"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -206,6 +207,11 @@ func TestLaneShadowJudgesEveryDecisionOnAerospike(t *testing.T) {
 	tSettings.Pruner.UTXOPartitionQueries = 1
 	tSettings.Pruner.UTXOChunkSize = 1000
 
+	var (
+		movesMu sync.Mutex
+		moves   []OwedSlot
+	)
+
 	service, err := NewService(tSettings, Options{
 		Logger:        ulogger.New("test"),
 		Client:        client,
@@ -213,6 +219,14 @@ func TestLaneShadowJudgesEveryDecisionOnAerospike(t *testing.T) {
 		Namespace:     namespace,
 		Set:           set,
 		IndexWaiter:   &MockIndexWaiter{Client: client, Namespace: namespace, Set: set},
+		MoveOwedSlots: func(_ context.Context, owed []OwedSlot) error {
+			movesMu.Lock()
+			defer movesMu.Unlock()
+
+			moves = append(moves, owed...)
+
+			return nil
+		},
 	})
 	require.NoError(t, err)
 
@@ -272,6 +286,48 @@ func TestLaneShadowJudgesEveryDecisionOnAerospike(t *testing.T) {
 	put("coinbase", 0, aerospike.BinMap{totalExtra: 0, fields.IsCoinbase.String(): true, lanePos: signed(laneUnminedParent), spent: 1,
 		utxos: []interface{}{spentUtxo("cb0", spenderA)}, slots: slotPositions(laneSettled)})
 
+	// Two parents today keeps whose spender's slot no block takes: the slot is checked against the
+	// spender's own record, which holds another position (a race left the slot at a burnt one) or the
+	// same. The paged parent above is checked too, but today deleted it first.
+	spenderRecord := func(name string, position uint64, owed ...interface{}) chainhash.Hash {
+		txID := chainhash.HashH([]byte(name))
+		key, kerr := aerospike.NewKey(namespace, set, uaerospike.CalculateKeySourceInternal(&txID, 0))
+		require.NoError(t, kerr)
+
+		bins := aerospike.BinMap{fields.TxID.String(): txID.CloneBytes(), lanePos: signed(position)}
+		if len(owed) > 0 {
+			bins[fields.SlotMovesOwed.String()] = owed
+		}
+
+		require.NoError(t, client.Put(writePolicy, key, bins))
+
+		return txID
+	}
+
+	staleSpender := spenderRecord("stale spender", lane.Pack(9, 1000))
+	agreeingSpender := spenderRecord("agreeing spender", laneUnmined)
+	// A pod killed before its last slot move: the spender's record lists input 3 as owed, the input
+	// the owed slot's entry names.
+	owingSpender := spenderRecord("owing spender", lane.Pack(9, 1001), 3)
+	owedEntry := spentUtxo("os0", owingSpender)
+	binary.LittleEndian.PutUint32(owedEntry[2*chainhash.HashSize:], 3)
+
+	put("stale-slot", 0, aerospike.BinMap{totalExtra: 0, unmined: 3, lanePos: signed(laneSettledParent), spent: 1,
+		utxos: []interface{}{spentUtxo("ss0", staleSpender)}, slots: slotPositions(laneUnmined)})
+	put("agreeing-slot", 0, aerospike.BinMap{totalExtra: 0, unmined: 3, lanePos: signed(laneSettledParent), spent: 1,
+		utxos: []interface{}{spentUtxo("as0", agreeingSpender)}, slots: slotPositions(laneUnmined)})
+	put("owed-slot", 0, aerospike.BinMap{totalExtra: 0, unmined: 3, lanePos: signed(laneSettledParent), spent: 1,
+		utxos: []interface{}{owedEntry}, slots: slotPositions(laneUnmined)})
+
+	slotChecks := func(outcome string) float64 {
+		return laneMetric(t, "teranode_lane_pruner_slot_checks_total", map[string]string{"store": lanereader.PruneStoreAerospike, "outcome": outcome})
+	}
+
+	checksBefore := map[string]float64{}
+	for _, outcome := range []string{lanereader.SlotCheckMatch, lanereader.SlotCheckMismatch, lanereader.SlotCheckOwed, lanereader.SlotCheckParentDeleted, lanereader.SlotCheckUnread} {
+		checksBefore[outcome] = slotChecks(outcome)
+	}
+
 	before := map[string]float64{
 		"both delete": laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneDelete, lanereader.ReasonSettled),
 		"shallow":     laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneKeep, lanereader.ReasonSpenderShallow),
@@ -305,6 +361,28 @@ func TestLaneShadowJudgesEveryDecisionOnAerospike(t *testing.T) {
 	require.Equal(t, before["fork"]+1, laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneKeep, lanereader.ReasonSpenderOffChain))
 	require.Equal(t, before["coinbase"]+1, laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneCannotJudge, lanereader.ReasonCoinbase))
 	require.Equal(t, before["page reads"]+1, lanePageReads(t))
+
+	require.Equal(t, checksBefore[lanereader.SlotCheckMismatch]+1, slotChecks(lanereader.SlotCheckMismatch), "the stale slot")
+	require.Equal(t, checksBefore[lanereader.SlotCheckOwed]+1, slotChecks(lanereader.SlotCheckOwed), "the owed slot")
+
+	// Only the owed slot is handed over, from the slot's position to its spender record's; the stale
+	// slot its spender's record does not list stays as it is.
+	movesMu.Lock()
+	require.Equal(t, []OwedSlot{{Parent: chainhash.HashH([]byte("owed-slot")), Output: 0, Entry: owedEntry,
+		From: laneUnmined, To: lane.Pack(9, 1001)}}, moves)
+	movesMu.Unlock()
+
+	staleTx := chainhash.HashH([]byte("stale-slot"))
+
+	staleKey, kErr := aerospike.NewKey(namespace, set, uaerospike.CalculateKeySourceInternal(&staleTx, 0))
+	require.NoError(t, kErr)
+
+	staleRec, kErr := client.Get(nil, staleKey, slots)
+	require.NoError(t, kErr)
+	require.Equal(t, slotPositions(laneUnmined), staleRec.Bins[slots], "a mismatch with no owed move is left alone")
+	require.Equal(t, checksBefore[lanereader.SlotCheckMatch]+1, slotChecks(lanereader.SlotCheckMatch), "the agreeing slot")
+	require.Equal(t, checksBefore[lanereader.SlotCheckParentDeleted]+1, slotChecks(lanereader.SlotCheckParentDeleted), "the paged parent today deleted")
+	require.Equal(t, checksBefore[lanereader.SlotCheckUnread], slotChecks(lanereader.SlotCheckUnread))
 
 	// A pass whose budget is spent still deletes a paged parent and its page, and judges nothing.
 	spend := laneJudgePassBudget
@@ -1409,4 +1487,243 @@ func TestLaneShadowReadsNoPageBeforeTheIndexIsReady(t *testing.T) {
 
 	require.Equal(t, notReady+1, laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneCannotJudge, lanereader.ReasonNotReady))
 	require.Equal(t, pages, laneMetric(t, "teranode_lane_pruner_extra_reads_total", map[string]string{"store": lanereader.PruneStoreAerospike, "kind": "page"}))
+}
+
+// An unmined spender's slot is checked against its record only for parents today keeps, or whose
+// bins carried the spender; each failure of the two reads counts unread, a record with no position
+// no_position, and a missing one no_record.
+func TestLaneShadowChecksAnUnminedSpendersSlot(t *testing.T) {
+	installLaneIndex(t, laneIndexForTests(t))
+
+	parent := chainhash.HashH([]byte("parent"))
+	stale, missing, old := chainhash.HashH([]byte("stale")), chainhash.HashH([]byte("missing")), chainhash.HashH([]byte("old"))
+
+	checks := func() []laneSlotCheck {
+		return []laneSlotCheck{
+			{parent: parent, output: 0, pos: laneUnmined},                    // read the entry: stale
+			{parent: parent, output: 1, pos: laneUnmined, spender: &missing}, // carried: no record
+			{parent: parent, output: 2, pos: laneUnmined, spender: &old},     // carried: no position
+			{parent: parent, output: 3, pos: laneUnmined},                    // entry unspent: unread
+		}
+	}
+
+	slotChecks := func(outcome string) float64 {
+		return laneMetric(t, "teranode_lane_pruner_slot_checks_total", map[string]string{"store": lanereader.PruneStoreAerospike, "outcome": outcome})
+	}
+
+	for _, tc := range []struct {
+		name  string
+		fail  int // the read that fails, 1 or 2; 0 for none
+		want  map[string]float64
+		calls int
+		// first runs during the first read, as a read outliving its bound or a spent budget would.
+		first func(svc *Service)
+	}{
+		{name: "the first read leaves a read stale", calls: 1, want: map[string]float64{lanereader.SlotCheckUnread: 4},
+			first: func(svc *Service) { svc.lanePageReadsStale.Add(1) }},
+		{name: "the first read spends the budget", calls: 1, want: map[string]float64{lanereader.SlotCheckUnread: 4},
+			first: func(svc *Service) {
+				spent := time.Now().Add(-time.Second)
+				svc.laneJudgeDeadline.Store(&spent)
+			}},
+		{name: "both reads answer", calls: 2, want: map[string]float64{
+			lanereader.SlotCheckMismatch: 1, lanereader.SlotCheckNoRecord: 1, lanereader.SlotCheckNoPosition: 1, lanereader.SlotCheckUnread: 1}},
+		{name: "the entry read fails", fail: 1, calls: 2, want: map[string]float64{
+			lanereader.SlotCheckNoRecord: 1, lanereader.SlotCheckNoPosition: 1, lanereader.SlotCheckUnread: 2}},
+		{name: "the record read fails", fail: 2, calls: 2, want: map[string]float64{lanereader.SlotCheckUnread: 4}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := newTestService(t)
+			calls := 0
+
+			svc.batchOperateFn = func(_ *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) error {
+				calls++
+				if calls == tc.fail {
+					return aerospike.ErrTimeout
+				}
+
+				if calls == 1 && tc.first != nil {
+					tc.first(svc)
+				}
+
+				for _, r := range records {
+					br := r.BatchRec()
+
+					if calls == 1 {
+						entry := spentUtxo("e", stale)
+						if len(records) > 1 && r == records[1] {
+							entry = entry[:32]
+						}
+
+						br.Record = &aerospike.Record{Key: br.Key, Bins: aerospike.BinMap{svc.fieldUtxos: entry}}
+
+						continue
+					}
+
+					switch {
+					case bytesEqualDigest(br.Key, missing):
+						br.Err = aerospike.ErrKeyNotFound
+					case bytesEqualDigest(br.Key, old):
+						br.Record = &aerospike.Record{Key: br.Key, Bins: aerospike.BinMap{}}
+					default:
+						br.Record = &aerospike.Record{Key: br.Key, Bins: aerospike.BinMap{fields.LanePosition.String(): int(lane.ToSigned(lane.Pack(9, 1000)))}}
+					}
+				}
+
+				return nil
+			}
+
+			before := map[string]float64{}
+			for outcome := range tc.want {
+				before[outcome] = slotChecks(outcome)
+			}
+
+			l := &laneShadow{s: svc, judge: lanereader.Current().PruneJudge(lanereader.PruneStoreAerospike, 288)}
+			l.checkUnminedSlots(checks())
+			l.judge.Done()
+
+			require.Equal(t, tc.calls, calls, "the entry read, then the record read")
+
+			for outcome, n := range tc.want {
+				require.Equal(t, before[outcome]+n, slotChecks(outcome), outcome)
+			}
+		})
+	}
+
+	// A mismatch is moved only when the spender's record lists the slot's input as owed, and then to
+	// the record's own position, within a bound, unless the pass's budget is spent.
+	own := lane.Pack(9, 1000)
+
+	for _, tc := range []struct {
+		name    string
+		owed    interface{} // the spender record's slotMovesOwed bin, nil for none
+		spend   bool        // the record read spends the pass's budget
+		moveErr error
+		want    string
+		moved   bool
+	}{
+		{name: "the record lists the input", owed: []interface{}{3, 0}, want: lanereader.SlotCheckOwed, moved: true},
+		{name: "the record lists another input", owed: []interface{}{1}, want: lanereader.SlotCheckMismatch},
+		{name: "the record lists nothing", want: lanereader.SlotCheckMismatch},
+		{name: "the budget runs out before the move", owed: []interface{}{0}, spend: true, want: lanereader.SlotCheckOwed},
+		{name: "a failed move waits for a later pass", owed: []interface{}{0}, moveErr: aerospike.ErrTimeout, want: lanereader.SlotCheckOwed, moved: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := newTestService(t)
+			calls := 0
+
+			svc.batchOperateFn = func(_ *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) error {
+				calls++
+
+				br := records[0].BatchRec()
+
+				if calls == 1 {
+					br.Record = &aerospike.Record{Key: br.Key, Bins: aerospike.BinMap{svc.fieldUtxos: spentUtxo("e", stale)}}
+
+					return nil
+				}
+
+				require.True(t, bytesEqualDigest(br.Key, stale), "the spender's master record")
+
+				read, isRead := records[0].(*aerospike.BatchRead)
+				require.True(t, isRead)
+				require.Empty(t, read.BinNames, "the record read asks for the position and one input's count, not whole bins")
+				require.Len(t, read.Ops, 2, "the record read asks for the position and one input's count, not whole bins")
+
+				// The server counts the checked input (0, from the entry) in the owed list.
+				bins := aerospike.BinMap{fields.LanePosition.String(): int(lane.ToSigned(own))}
+				if list, isList := tc.owed.([]interface{}); isList {
+					bins[fields.SlotMovesOwed.String()] = slices.Index(list, interface{}(0)) + 1
+				}
+
+				br.Record = &aerospike.Record{Key: br.Key, Bins: bins}
+
+				if tc.spend {
+					spent := time.Now().Add(-time.Second)
+					svc.laneJudgeDeadline.Store(&spent)
+				}
+
+				return nil
+			}
+
+			var moved []OwedSlot
+
+			svc.moveOwedSlots = func(ctx context.Context, owed []OwedSlot) error {
+				_, bounded := ctx.Deadline()
+				require.True(t, bounded, "the move is bounded")
+
+				moved = owed
+
+				return tc.moveErr
+			}
+
+			before := slotChecks(tc.want)
+
+			l := &laneShadow{s: svc, judge: lanereader.Current().PruneJudge(lanereader.PruneStoreAerospike, 288)}
+			l.checkUnminedSlots([]laneSlotCheck{{parent: parent, output: 4, pos: laneUnmined}})
+			l.judge.Done()
+
+			require.Equal(t, 2, calls, "the two reads the check always made, and no other")
+			require.Equal(t, before+1, slotChecks(tc.want))
+
+			if tc.moved {
+				require.Equal(t, []OwedSlot{{Parent: parent, Output: 4, Entry: spentUtxo("e", stale), From: laneUnmined, To: own}}, moved)
+			} else {
+				require.Nil(t, moved, "nothing moved")
+			}
+		})
+	}
+
+	t.Run("nothing to check reads nothing", func(t *testing.T) {
+		svc := newTestService(t)
+		svc.batchOperateFn = func(*aerospike.BatchPolicy, []aerospike.BatchRecordIfc) error {
+			t.Fatal("no read")
+
+			return nil
+		}
+
+		l := &laneShadow{s: svc, judge: lanereader.Current().PruneJudge(lanereader.PruneStoreAerospike, 288)}
+		l.checkUnminedSlots(nil)
+	})
+
+	t.Run("a stale read skips the check", func(t *testing.T) {
+		svc := newTestService(t)
+		svc.lanePageReadsStale.Add(1)
+		svc.batchOperateFn = func(*aerospike.BatchPolicy, []aerospike.BatchRecordIfc) error {
+			t.Fatal("no read")
+
+			return nil
+		}
+
+		unread := slotChecks(lanereader.SlotCheckUnread)
+
+		l := &laneShadow{s: svc, judge: lanereader.Current().PruneJudge(lanereader.PruneStoreAerospike, 288)}
+		l.checkUnminedSlots(checks())
+		l.judge.Done()
+
+		require.Equal(t, unread+4, slotChecks(lanereader.SlotCheckUnread))
+	})
+
+	t.Run("defensive bins carry the spender", func(t *testing.T) {
+		svc := newTestService(t)
+
+		l := &laneShadow{s: svc}
+		rec := &aerospike.Result{Record: &aerospike.Record{Bins: aerospike.BinMap{svc.fieldUtxos: []interface{}{spentUtxo("e", stale), make([]byte, 32)}}}}
+
+		require.Equal(t, spentUtxo("e", stale), l.entryFromBins(rec, 0))
+		require.Equal(t, &stale, spenderOfEntry(l.entryFromBins(rec, 0)))
+		require.Nil(t, l.entryFromBins(rec, 1), "unspent")
+		require.Nil(t, l.entryFromBins(rec, 2), "past the list")
+		require.Nil(t, l.entryFromBins(rec, uint32(svc.utxoBatchSize)), "on a page") //nolint:gosec // a test batch size
+
+		delete(rec.Record.Bins, svc.fieldUtxos)
+		require.Nil(t, l.entryFromBins(rec, 0), "the query did not carry the bin")
+	})
+}
+
+// bytesEqualDigest reports whether key is txID's master record key.
+func bytesEqualDigest(key *aerospike.Key, txID chainhash.Hash) bool {
+	want, err := aerospike.NewKey(key.Namespace(), key.SetName(), uaerospike.CalculateKeySourceInternal(&txID, 0))
+
+	return err == nil && string(want.Digest()) == string(key.Digest())
 }
