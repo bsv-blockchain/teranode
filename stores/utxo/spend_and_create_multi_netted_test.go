@@ -6,23 +6,20 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
-	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/stretchr/testify/require"
 )
 
 // A chained input is claimed with the hash its own data gives the output, so the claim write can
-// check it as a spend does; one without a hash is spent instead, and a wrong one is refused for good.
+// check it as a spend does; an input whose hash cannot be computed is spent instead.
 func TestNettedClaimsCarryTheInputHash(t *testing.T) {
 	script := bscript.NewFromBytes([]byte{0x51})
 
 	for _, tc := range []struct {
-		name          string
-		noScript      bool
-		wrongSatoshis bool
+		name     string
+		noScript bool
 	}{
 		{name: "an input with its previous output is claimed with its hash"},
 		{name: "an input without its previous script is spent, not claimed", noScript: true},
-		{name: "an input whose hash differs from its parent's output is refused for good", wrongSatoshis: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			parent := bt.NewTx()
@@ -44,10 +41,6 @@ func TestNettedClaimsCarryTheInputHash(t *testing.T) {
 				in.PreviousTxScript = nil
 			}
 
-			if tc.wrongSatoshis {
-				in.PreviousTxSatoshis = 999
-			}
-
 			child.Inputs = append(child.Inputs, in)
 			child.AddOutput(&bt.Output{Satoshis: 900, LockingScript: script})
 
@@ -55,20 +48,7 @@ func TestNettedClaimsCarryTheInputHash(t *testing.T) {
 			txids := []chainhash.Hash{*parent.TxIDChainHash(), *child.TxIDChainHash()}
 			results := []SpendAndCreateMultiResult{{Status: MultiTxCreated}, {Status: MultiTxCreated}}
 
-			refused := make([]bool, len(txs))
-			_, claims, _, inputs := nettedClaims(txs, txids, []uint8{nettedChained, nettedChained}, results, nil, refused)
-
-			if tc.wrongSatoshis {
-				require.Empty(t, claims)
-				require.True(t, refused[1])
-				require.Equal(t, MultiTxFailed, results[1].Status)
-				require.ErrorIs(t, results[1].Err, errors.ErrUtxoHashMismatch)
-				require.False(t, anyInput(inputs[1]))
-
-				return
-			}
-
-			require.False(t, refused[1])
+			_, claims, _, inputs := nettedClaims(txs, txids, []uint8{nettedChained, nettedChained}, results, nil)
 
 			if tc.noScript {
 				require.Empty(t, claims)

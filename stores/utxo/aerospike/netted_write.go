@@ -490,9 +490,7 @@ func (s *Store) UnwindUnfinished(ctx context.Context, txs []*bt.Tx, txids []chai
 		}
 
 		g.Go(func() error {
-			// By outpoint, so the unspend's ownership check alone decides: an input whose hash does not
-			// match its output was never spent by this transaction, and a hash check refuses its reversal.
-			spends, err := utxo.GetSpendsOutpointOnly(txs[k])
+			spends, err := utxo.GetSpends(txs[k])
 			if err != nil {
 				return err
 			}

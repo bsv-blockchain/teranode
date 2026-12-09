@@ -228,7 +228,7 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 	} else {
 		markChainedParentFailed(role, parentsInList, txids, results)
 
-		claimParents, claims, claimants, inputs := nettedClaims(txs, txids, role, results, lanes, refused)
+		claimParents, claims, claimants, inputs := nettedClaims(txs, txids, role, results, lanes)
 
 		toSpend := make([]int, 0, len(txs))
 
@@ -553,7 +553,7 @@ func nettedRoles(w UnfinishedListWriter, txs []*bt.Tx, parentsInList [][]int) []
 // its chained children, also still created, make on its outputs, and those children; and for each
 // chained transaction the inputs it spends itself: every input whose parent is not chained in the list.
 func nettedClaims(txs []*bt.Tx, txids []chainhash.Hash, role []uint8, results []SpendAndCreateMultiResult,
-	lanes *listLanes, refused []bool) (claimParents []int, claims [][]PrefilledSpend, claimants [][]int, inputs [][]bool) {
+	lanes *listLanes) (claimParents []int, claims [][]PrefilledSpend, claimants [][]int, inputs [][]bool) {
 	inputs = make([][]bool, len(txs))
 
 	var (
@@ -577,18 +577,6 @@ func nettedClaims(txs []*bt.Tx, txids []chainhash.Hash, role []uint8, results []
 
 		mask := make([]bool, len(tx.Inputs))
 		live := results[i].Status == MultiTxCreated
-
-		// A claim the parent's output already refuses is refused for good, as the spend of it would
-		// be, so the transaction writes no claim and spend, and is unwound with its descendants.
-		if live {
-			if err := claimMismatch(txs, txids, position, role, results, i); err != nil {
-				results[i] = SpendAndCreateMultiResult{Status: MultiTxFailed, Meta: results[i].Meta, Err: err}
-				refused[i] = true
-				inputs[i] = mask
-
-				continue
-			}
-		}
 
 		for vin, in := range tx.Inputs {
 			p, inList := position[*in.PreviousTxIDChainHash()]
@@ -634,35 +622,6 @@ func nettedClaims(txs []*bt.Tx, txids []chainhash.Hash, role []uint8, results []
 	}
 
 	return claimParents, claims, claimants, inputs
-}
-
-// claimMismatch is the hash mismatch a claim of chained transaction i would meet: an input whose hash
-// differs from the one its in-list parent's output gives. An input whose hash cannot be computed is
-// spent rather than claimed, and is not checked here.
-func claimMismatch(txs []*bt.Tx, txids []chainhash.Hash, position map[chainhash.Hash]int, role []uint8,
-	results []SpendAndCreateMultiResult, i int) error {
-	for vin, in := range txs[i].Inputs {
-		p, inList := position[*in.PreviousTxIDChainHash()]
-		if !inList || role[p] != nettedChained || results[p].Status != MultiTxCreated || int(in.PreviousTxOutIndex) >= len(txs[p].Outputs) {
-			continue
-		}
-
-		have, err := util.UTXOHashFromInput(in)
-		if err != nil {
-			continue
-		}
-
-		want, err := util.UTXOHashFromOutput(&txids[p], txs[p].Outputs[in.PreviousTxOutIndex], in.PreviousTxOutIndex)
-		if err != nil {
-			continue
-		}
-
-		if *have != *want {
-			return errors.NewUtxoHashMismatchError("input %d of %s does not match output %d of %s", vin, txids[i], in.PreviousTxOutIndex, txids[p])
-		}
-	}
-
-	return nil
 }
 
 // alignedSpends is chained transaction i's spends, one per input in input order, as Spend returns
