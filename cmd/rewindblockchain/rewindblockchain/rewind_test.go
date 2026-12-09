@@ -486,6 +486,10 @@ func TestRewindBlockchain_Integration(t *testing.T) {
 	require.NoError(t, subtreeStore.Set(ctx, subtree3Root[:], fileformat.FileTypeSubtreeConflicting, []byte{0x01}))
 	// And lane bitmaps, at utxostore_laneMigration shadow.
 	require.NoError(t, subtreeStore.Set(ctx, subtree3Root[:], fileformat.FileTypeSubtreeLaneBitmaps, []byte{0x01}))
+	// And each block's proof file.
+	for _, b := range []*model.Block{block2, block3, block4, block3alt} {
+		require.NoError(t, subtreeStore.Set(ctx, b.Hash()[:], fileformat.FileTypeLaneProof, []byte{0x01}))
+	}
 
 	opts := Options{
 		TargetHeight: 2,
@@ -577,6 +581,16 @@ func TestRewindBlockchain_Integration(t *testing.T) {
 	exists, err = subtreeStore.Exists(ctx, subtree3Root[:], fileformat.FileTypeSubtreeLaneBitmaps)
 	require.NoError(t, err)
 	require.False(t, exists, "lane bitmaps of subtree3 should be deleted from blob store")
+
+	for name, b := range map[string]*model.Block{"block3": block3, "block4": block4, "block3alt": block3alt} {
+		exists, err = subtreeStore.Exists(ctx, b.Hash()[:], fileformat.FileTypeLaneProof)
+		require.NoError(t, err)
+		require.False(t, exists, "the proof file of %s should be deleted from blob store", name)
+	}
+
+	exists, err = subtreeStore.Exists(ctx, block2.Hash()[:], fileformat.FileTypeLaneProof)
+	require.NoError(t, err)
+	require.True(t, exists, "the proof file of block2 should survive the rewind")
 
 	// Surviving subtree blobs remain.
 	for name, h := range map[string]*chainhash.Hash{

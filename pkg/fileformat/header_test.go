@@ -424,6 +424,10 @@ func TestFileTypeMagicsAreDistinct(t *testing.T) {
 	// The lane bitmaps file's name and magic are on disk beside every subtree.
 	require.Equal(t, "subtreeLaneBitmaps", FileTypeSubtreeLaneBitmaps.String())
 	require.Equal(t, [8]byte{'S', 'L', 'B', '-', '1', '.', '0', ' '}, FileTypeSubtreeLaneBitmaps.ToMagicBytes())
+
+	// And the proof file's, beside every block's subtrees.
+	require.Equal(t, "laneProof", FileTypeLaneProof.String())
+	require.Equal(t, [8]byte{'L', 'P', 'F', '-', '1', '.', '0', ' '}, FileTypeLaneProof.ToMagicBytes())
 }
 
 // TestMagicToFileTypeMapping tests the magicToFileType mapping

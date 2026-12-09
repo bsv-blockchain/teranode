@@ -1,0 +1,287 @@
+package blockvalidation
+
+import (
+	"context"
+	"fmt"
+	"maps"
+	"math/rand/v2"
+	"testing"
+
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/pkg/fileformat"
+	"github.com/bsv-blockchain/teranode/stores/blob"
+	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/stretchr/testify/require"
+)
+
+// The proof file lists the block's subtrees in order, each with the positions it took, and the
+// coinbase in subtree 0 at its block's ID; its union is the rows' positions, and the files' bitmaps
+// the rows are built from are left as they were.
+func TestMinedProofFile(t *testing.T) {
+	subtrees := []*chainhash.Hash{{0x01}, {0x02}, {0x03}}
+
+	for _, c := range []struct {
+		name    string
+		blockID uint32
+		first   lane.LaneBitmaps
+	}{
+		{"coinbase beside subtree 0's positions", 7, lane.LaneBitmaps{3: roaring64.BitmapOf(10, 11)}},
+		{"subtree 0 with no position", 7, nil},
+		{"block ID 0 gives the coinbase no position", 0, lane.LaneBitmaps{3: roaring64.BitmapOf(10, 11)}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			files := &minedLaneFiles{bitmaps: []lane.LaneBitmaps{
+				c.first,
+				{3: roaring64.BitmapOf(12, 40), 9: roaring64.BitmapOf(5)},
+				{9: roaring64.BitmapOf(1, 2, 3)},
+			}}
+			before := cloneLaneBitmaps(files.bitmaps)
+			block := &model.Block{Header: &model.BlockHeader{Version: 1, HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{}}, Subtrees: subtrees}
+
+			p, err := minedProofFile(block, c.blockID, files)
+			require.NoError(t, err)
+
+			data, err := lane.EncodeProofFile(p)
+			require.NoError(t, err)
+
+			decoded, err := lane.DecodeProofFile(data)
+			require.NoError(t, err)
+			require.Equal(t, *block.Hash(), decoded.BlockHash)
+			require.Len(t, decoded.Subtrees, len(subtrees))
+
+			for i, hash := range subtrees {
+				require.Equal(t, *hash, decoded.Subtrees[i].SubtreeHash)
+
+				for l, bm := range files.bitmaps[i] {
+					for _, position := range bm.ToArray() {
+						require.Equal(t, i, decoded.SubtreeOf(lane.Pack(l, position)), "lane %d position %d", l, position)
+					}
+				}
+			}
+
+			coinbase := lane.CoinbaseLaneBitmaps(c.blockID)
+			if c.blockID == 0 {
+				require.Nil(t, coinbase)
+				require.NotContains(t, decoded.LaneUnion(), lane.CoinbaseLane)
+			} else {
+				require.Equal(t, 0, decoded.SubtreeOf(lane.CoinbasePosition(c.blockID)))
+			}
+
+			rows, err := lane.BuildBlockRows(append(cloneLaneBitmaps(files.bitmaps), coinbase))
+			require.NoError(t, err)
+
+			union := decoded.LaneUnion()
+			require.Len(t, union, len(rows.Taken))
+
+			for l, taken := range rows.Taken {
+				require.Equal(t, taken.ToArray(), union[l].ToArray(), "lane %d", l)
+			}
+
+			require.Equal(t, before, files.bitmaps, "the files' bitmaps are left as they were")
+		})
+	}
+
+	_, err := minedProofFile(&model.Block{Header: &model.BlockHeader{HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{}}, Subtrees: subtrees}, 7,
+		&minedLaneFiles{bitmaps: make([]lane.LaneBitmaps, 2)})
+	require.Error(t, err, "bitmaps for fewer subtrees than the block has")
+}
+
+// cloneLaneBitmaps copies every lane's bitmap of each subtree.
+func cloneLaneBitmaps(in []lane.LaneBitmaps) []lane.LaneBitmaps {
+	out := make([]lane.LaneBitmaps, len(in))
+
+	for i, lanes := range in {
+		if lanes == nil {
+			continue
+		}
+
+		out[i] = maps.Clone(lanes)
+		for l, bm := range lanes {
+			out[i][l] = bm.Clone()
+		}
+	}
+
+	return out
+}
+
+// The mined step writes the block's proof file before its rows, and a rerun writes the same bytes.
+// Before strict lane input a proof file the store refuses is counted, and the rows still go in.
+func TestMinedStepWritesTheBlocksProofFile(t *testing.T) {
+	for _, refused := range []bool{false, true} {
+		t.Run(fmt.Sprintf("the store refuses the file=%t", refused), func(t *testing.T) {
+			ctx := context.Background()
+			f := newQuickLaneCommitFixture(t, fmt.Sprintf("PROOF_FILE_%t", refused))
+			withSubtreeFiles(t, f)
+
+			attempt := quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
+			require.NoError(t, f.bv.storeQuickLaneBitmaps(ctx, f.block, quickLanePositionsFrom(attempt).subtreeBitmaps(len(f.block.Subtrees))))
+			require.False(t, f.bv.settings.UtxoStore.LaneStrict())
+			storeUnderReservedID(t, f)
+
+			stores := &strictGateStores{}
+			stores.proofFails.Store(refused)
+			f.bv.subtreeStore = strictGateBlobStore{Store: f.bv.subtreeStore, s: stores}
+			failures := lane.ProofFileFailures(lane.BlockPeer)
+
+			require.NoError(t, f.bv.setTxMinedStatus(ctx, f.block.Hash()))
+			require.True(t, blockMined(t, f))
+			require.NotEmpty(t, storedRows(t, f))
+
+			if refused {
+				require.Equal(t, failures+1, lane.ProofFileFailures(lane.BlockPeer))
+
+				exists, err := f.bv.subtreeStore.Exists(ctx, f.block.Hash()[:], fileformat.FileTypeLaneProof)
+				require.NoError(t, err)
+				require.False(t, exists)
+
+				return
+			}
+
+			require.Equal(t, failures, lane.ProofFileFailures(lane.BlockPeer))
+			require.Empty(t, proofFileFault(t, f, f.bv.subtreeStore))
+
+			written, err := f.bv.subtreeStore.Get(ctx, f.block.Hash()[:], fileformat.FileTypeLaneProof)
+			require.NoError(t, err)
+
+			_, meta, err := f.client.GetBlockHeader(ctx, f.block.Hash())
+			require.NoError(t, err)
+			require.NoError(t, f.bv.storeMinedLaneRows(ctx, f.block, meta, false, nil, nil))
+
+			again, err := f.bv.subtreeStore.Get(ctx, f.block.Hash()[:], fileformat.FileTypeLaneProof)
+			require.NoError(t, err)
+			require.Equal(t, written, again, "a rerun writes the same bytes")
+
+			// A block with no subtrees has no proof file: its coinbase is the whole block.
+			empty := &model.Block{Header: &model.BlockHeader{Version: 2, HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{}}}
+			require.NoError(t, f.bv.writeMinedProofFile(ctx, empty, 9, &minedLaneFiles{}))
+
+			exists, err := f.bv.subtreeStore.Exists(ctx, empty.Hash()[:], fileformat.FileTypeLaneProof)
+			require.NoError(t, err)
+			require.False(t, exists)
+		})
+	}
+}
+
+// proofFileFault is what is wrong with the proof file of f's block in store, "" when it lists the
+// block's subtrees in order, each record's position in the subtree holding the record, the
+// coinbase at the block's stored ID in subtree 0, and nothing else.
+func proofFileFault(t *testing.T, f quickLaneCommitFixture, store blob.Store) string {
+	t.Helper()
+
+	ctx := context.Background()
+
+	data, err := store.Get(ctx, f.block.Hash()[:], fileformat.FileTypeLaneProof)
+	if err != nil {
+		return "no proof file: " + err.Error()
+	}
+
+	p, err := lane.DecodeProofFile(data)
+	if err != nil {
+		return "a proof file that does not decode: " + err.Error()
+	}
+
+	if p.BlockHash != *f.block.Hash() || len(p.Subtrees) != len(f.block.Subtrees) {
+		return fmt.Sprintf("a proof file of block %s with %d subtrees", p.BlockHash, len(p.Subtrees))
+	}
+
+	for i, hash := range f.block.Subtrees {
+		if p.Subtrees[i].SubtreeHash != *hash {
+			return fmt.Sprintf("subtree %d of the proof file named %s", i, p.Subtrees[i].SubtreeHash)
+		}
+	}
+
+	_, meta, err := f.client.GetBlockHeader(ctx, f.block.Hash())
+	require.NoError(t, err)
+
+	if got := p.SubtreeOf(lane.CoinbasePosition(meta.ID)); got != 0 {
+		return fmt.Sprintf("the coinbase in subtree %d of the proof file", got)
+	}
+
+	members := uint64(1)
+
+	for i, txs := range f.layout {
+		for j, position := range storedLanePositions(t, f.store, txs) {
+			if got := p.SubtreeOf(position); got != i {
+				return fmt.Sprintf("transaction %d of subtree %d in subtree %d of the proof file", j, i, got)
+			}
+
+			members++
+		}
+	}
+
+	var positions uint64
+	for _, bm := range p.LaneUnion() {
+		positions += bm.GetCardinality()
+	}
+
+	if positions != members {
+		return fmt.Sprintf("%d positions in the proof file, %d members", positions, members)
+	}
+
+	return ""
+}
+
+// BenchmarkMinedProofFile builds and encodes a block's proof file: members transactions in subtrees
+// of 1,024 over 17 lanes, in creation order (our own block and a teranode peer's, one run per lane
+// per subtree) or scattered (a miner that orders the block its own way).
+func BenchmarkMinedProofFile(b *testing.B) {
+	const subtreeSize, lanes = 1024, 17
+
+	for _, members := range []int{100_000, 1_000_000} {
+		for _, scattered := range []bool{false, true} {
+			b.Run(fmt.Sprintf("members=%d/scattered=%t", members, scattered), func(b *testing.B) {
+				rng := rand.New(rand.NewPCG(1, 2)) //nolint:gosec // a benchmark's fixed layout
+				order := make([]uint64, members)
+
+				for i := range order {
+					order[i] = lane.Pack(uint8(i%lanes), uint64(i/lanes)+1) //nolint:gosec // i%lanes < 17
+				}
+
+				if scattered {
+					rng.Shuffle(len(order), func(i, j int) { order[i], order[j] = order[j], order[i] })
+				}
+
+				subtrees := (members + subtreeSize - 1) / subtreeSize
+				files := &minedLaneFiles{bitmaps: make([]lane.LaneBitmaps, subtrees)}
+				block := &model.Block{Header: &model.BlockHeader{HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{}}, Subtrees: make([]*chainhash.Hash, subtrees)}
+
+				for i := range subtrees {
+					block.Subtrees[i] = &chainhash.Hash{byte(i), byte(i >> 8), byte(i >> 16)}
+					files.bitmaps[i] = lane.LaneBitmaps{}
+
+					for _, v := range order[i*subtreeSize : min((i+1)*subtreeSize, members)] {
+						l, position := lane.Unpack(v)
+						if files.bitmaps[i][l] == nil {
+							files.bitmaps[i][l] = roaring64.New()
+						}
+
+						files.bitmaps[i][l].Add(position)
+					}
+
+					for _, bm := range files.bitmaps[i] {
+						bm.RunOptimize()
+					}
+				}
+
+				var size int
+
+				b.ResetTimer()
+
+				for range b.N {
+					p, err := minedProofFile(block, 7, files)
+					require.NoError(b, err)
+
+					data, err := lane.EncodeProofFile(p)
+					require.NoError(b, err)
+
+					size = len(data)
+				}
+
+				b.ReportMetric(float64(size), "bytes")
+				b.ReportMetric(float64(size)/float64(members), "bytes/member")
+			})
+		}
+	}
+}

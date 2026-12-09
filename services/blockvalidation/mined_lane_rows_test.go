@@ -243,6 +243,10 @@ func minedKillRun(t *testing.T, kind quickLaneStore, files, reservedID bool, k *
 		return minedKillResult{names: names, failure: "the block is mined without its rows", firstErr: firstErr, died: died}
 	}
 
+	if fault := proofFileFault(t, f, subtreeStore); blockMined(t, f) && fault != "" {
+		return minedKillResult{names: names, failure: "the block is mined with " + fault, firstErr: firstErr, died: died}
+	}
+
 	next := restartedBlockValidation(t, f, utxoStore, subtreeStore, chain)
 
 	// The retry's mined write repeats the block on records the killed run may already have marked,
@@ -284,6 +288,10 @@ func minedKillRun(t *testing.T, kind quickLaneStore, files, reservedID bool, k *
 
 	if got := storedRows(t, f); !reflect.DeepEqual(got, want) {
 		return minedKillResult{names: names, failure: fmt.Sprintf("rows %v, want %v", got, want), firstErr: firstErr, died: died}
+	}
+
+	if fault := proofFileFault(t, f, subtreeStore); fault != "" {
+		return minedKillResult{names: names, failure: "after the retry, " + fault, firstErr: firstErr, died: died}
 	}
 
 	distinctPositions(t, f)
@@ -534,6 +542,10 @@ func quickCommitKillRun(t *testing.T, kind quickLaneStore, k *minedKill) minedKi
 
 	if stored && blockMined(t, f) && !reflect.DeepEqual(storedRows(t, f), want) {
 		return minedKillResult{names: names, failure: "the block is mined without its rows", firstErr: firstErr, died: died}
+	}
+
+	if fault := proofFileFault(t, f, subtreeStore); stored && blockMined(t, f) && fault != "" {
+		return minedKillResult{names: names, failure: "the block is mined with " + fault, firstErr: firstErr, died: died}
 	}
 
 	next := restartedBlockValidation(t, f, utxoStore, subtreeStore, chain)
@@ -979,6 +991,8 @@ type strictGateStores struct {
 	blockReads                            chan struct{}
 	// unread, when set, makes the mined write's route unable to say any member's position.
 	unread atomic.Bool
+	// proofFails, when set, makes the subtree store refuse the block's proof file.
+	proofFails atomic.Bool
 }
 
 type strictGateChain struct {
@@ -1000,6 +1014,10 @@ type strictGateBlobStore struct {
 func (b strictGateBlobStore) Set(ctx context.Context, key []byte, fileType fileformat.FileType, value []byte, opts ...options.FileOption) error {
 	if fileType == fileformat.FileTypeSubtreeLaneBitmaps {
 		b.s.bitmapsWrites.Add(1)
+	}
+
+	if fileType == fileformat.FileTypeLaneProof && b.s.proofFails.Load() {
+		return errors.NewStorageError("the subtree store refuses the proof file")
 	}
 
 	return b.Store.Set(ctx, key, fileType, value, opts...)
@@ -1170,6 +1188,16 @@ func TestMinedStepStrictRefusals(t *testing.T) {
 		g.stores.unread.Store(true)
 
 		return func(t *testing.T) { g.stores.unread.Store(false) }
+	}}, struct {
+		name   string
+		reason string
+		n      float64
+		fault  func(t *testing.T, g gate) func(t *testing.T)
+	}{"the proof file not written", lane.StrictReasonProofFile, 1, func(t *testing.T, g gate) func(t *testing.T) {
+		store(t, g)
+		g.stores.proofFails.Store(true)
+
+		return func(t *testing.T) { g.stores.proofFails.Store(false) }
 	}})
 
 	for _, c := range cases {
@@ -1218,6 +1246,10 @@ func TestMinedStepStrictRefusals(t *testing.T) {
 			require.Zero(t, stores.bitmapsWrites.Load(), "no lane bitmaps file is rewritten")
 			require.Zero(t, stores.positionReads.Load(), "no lane position is read from the UTXO store")
 
+			proofExists, err := f.bv.subtreeStore.Exists(ctx, f.block.Hash()[:], fileformat.FileTypeLaneProof)
+			require.NoError(t, err)
+			require.False(t, proofExists, "a refused block leaves no proof file")
+
 			_, meta, err := f.client.GetBlockHeader(ctx, f.block.Hash())
 			require.NoError(t, err)
 			require.False(t, meta.Invalid, "a refusal never marks the block invalid")
@@ -1235,6 +1267,7 @@ func TestMinedStepStrictRefusals(t *testing.T) {
 			coinbase, others := splitCoinbaseRows(storedRows(t, f))
 			require.NotNil(t, coinbase)
 			require.NotEmpty(t, others)
+			require.Empty(t, proofFileFault(t, f, f.bv.subtreeStore))
 		})
 	}
 }
@@ -1383,14 +1416,24 @@ func TestMinedStepPassesOverTransactionsStoredWithoutARecord(t *testing.T) {
 	}
 }
 
-// bitmapsDAHStore keeps the deletion height a lane bitmaps file was last given, 0 for permanent.
+// bitmapsDAHStore keeps the deletion height a file of type fileType, a lane bitmaps file when
+// unset, was last given, 0 for permanent.
 type bitmapsDAHStore struct {
 	blob.Store
-	dah uint32
+	fileType fileformat.FileType
+	dah      uint32
+}
+
+func (s *bitmapsDAHStore) tracks(fileType fileformat.FileType) bool {
+	if s.fileType == "" {
+		return fileType == fileformat.FileTypeSubtreeLaneBitmaps
+	}
+
+	return fileType == s.fileType
 }
 
 func (s *bitmapsDAHStore) Set(ctx context.Context, key []byte, fileType fileformat.FileType, value []byte, opts ...options.FileOption) error {
-	if fileType == fileformat.FileTypeSubtreeLaneBitmaps {
+	if s.tracks(fileType) {
 		s.dah = options.NewFileOptions(opts...).DAH
 	}
 
@@ -1398,7 +1441,7 @@ func (s *bitmapsDAHStore) Set(ctx context.Context, key []byte, fileType fileform
 }
 
 func (s *bitmapsDAHStore) SetDAH(ctx context.Context, key []byte, fileType fileformat.FileType, dah uint32, opts ...options.FileOption) error {
-	if fileType == fileformat.FileTypeSubtreeLaneBitmaps {
+	if s.tracks(fileType) {
 		s.dah = dah
 	}
 
@@ -1412,13 +1455,11 @@ func (extendFailsChain) ExtendBlobDeletion(context.Context, []byte, string, stor
 	return false, errors.NewServiceUnavailableError("blockchain service down")
 }
 
-// A lane bitmaps file the mined step writes again lives as long as its subtree file: permanent once
-// the block persister made the subtree file permanent, and otherwise kept from the current height
-// for the longer retention.
-func TestRewrittenLaneBitmapsFileLivesAsLongAsItsSubtreeFile(t *testing.T) {
+// A lane bitmaps file the mined step writes again, and a block's proof file, live as long as the
+// subtree file: permanent once the block persister made it permanent, whichever ran first, and
+// otherwise kept from the current height for the longer retention.
+func TestMinedStepLaneFilesLiveAsLongAsTheirSubtreeFiles(t *testing.T) {
 	ctx := context.Background()
-
-	const scheduledAt, tip = uint32(5), uint32(50)
 
 	cases := []struct {
 		name string
@@ -1433,66 +1474,94 @@ func TestRewrittenLaneBitmapsFileLivesAsLongAsItsSubtreeFile(t *testing.T) {
 		{name: "the check fails", checkFails: true},
 	}
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			f := newSetMinedFixture(t, 2)
-			// Subtree validation's retention shorter than the global one block assembly uses.
-			f.bv.subtreeBlockHeightRetention = 5
-			store := &bitmapsDAHStore{Store: f.subtreeStore}
-			f.bv.subtreeStore = store
-			require.NoError(t, f.utxoStore.SetBlockHeight(tip))
-			hash := f.block.Subtrees[0]
-
-			scheduler, ok := f.chainStore.(interface {
-				ScheduleBlobDeletion(context.Context, *blockchainsql.ScheduleRequest) (int64, error)
-				ListScheduledBlobDeletions(context.Context, *blockchainsql.ListFilters) ([]*blockchainsql.ScheduledDeletion, int, error)
-			})
-			require.True(t, ok)
-
-			if tc.scheduled {
-				_, err := scheduler.ScheduleBlobDeletion(ctx, &blockchainsql.ScheduleRequest{BlobKey: hash[:], FileType: string(fileformat.FileTypeSubtree), StoreType: int32(storetypes.SUBTREESTORE), DeleteAtHeight: scheduledAt})
-				require.NoError(t, err)
-			}
-
-			if tc.toCheck {
-				data, err := f.subtreeStore.Get(ctx, hash[:], fileformat.FileTypeSubtree)
-				require.NoError(t, err)
-				require.NoError(t, f.subtreeStore.Set(ctx, hash[:], fileformat.FileTypeSubtreeToCheck, data))
-				require.NoError(t, f.subtreeStore.Del(ctx, hash[:], fileformat.FileTypeSubtree))
-			}
-
-			if tc.checkFails {
-				f.bv.blockchainClient = extendFailsChain{ClientI: f.bv.blockchainClient}
-			}
-
+	writers := []struct {
+		fileType fileformat.FileType
+		write    func(f *setMinedFixture) error
+	}{
+		{fileformat.FileTypeSubtreeLaneBitmaps, func(f *setMinedFixture) error {
 			_, err := f.bv.rewriteSubtreeLaneBitmaps(ctx, f.block, 0)
 
-			if tc.checkFails {
-				// The file is kept for good, since the next attempt reads it and checks nothing.
-				require.Error(t, err)
-				require.Zero(t, store.dah)
+			return err
+		}},
+		{fileformat.FileTypeLaneProof, func(f *setMinedFixture) error {
+			return f.bv.writeMinedProofFile(ctx, f.block, 1, &minedLaneFiles{bitmaps: make([]lane.LaneBitmaps, len(f.block.Subtrees))})
+		}},
+	}
 
-				return
-			}
+	for _, w := range writers {
+		for _, tc := range cases {
+			t.Run(string(w.fileType)+"/"+tc.name, func(t *testing.T) {
+				laneFileLifetimeCase(t, tc.scheduled, tc.toCheck, tc.checkFails, tc.permanent, w.fileType, w.write)
+			})
+		}
+	}
+}
 
-			require.NoError(t, err)
+// laneFileLifetimeCase is one case of TestMinedStepLaneFilesLiveAsLongAsTheirSubtreeFiles: write
+// writes a file of type fileType beside the subtree file of the block's first subtree.
+func laneFileLifetimeCase(t *testing.T, scheduled, toCheck, checkFails, permanent bool, fileType fileformat.FileType, write func(f *setMinedFixture) error) {
+	t.Helper()
 
-			if tc.permanent {
-				require.Zero(t, store.dah)
-			} else {
-				require.Equal(t, tip+f.bv.settings.GlobalBlockHeightRetention, store.dah)
-			}
+	ctx := context.Background()
 
-			// The check leaves the subtree file's own deletion where it was.
-			scheduledDeletions, _, err := scheduler.ListScheduledBlobDeletions(ctx, &blockchainsql.ListFilters{Limit: 10})
-			require.NoError(t, err)
+	const scheduledAt, tip = uint32(5), uint32(50)
 
-			if tc.scheduled {
-				require.Len(t, scheduledDeletions, 1)
-				require.Equal(t, scheduledAt, scheduledDeletions[0].DeleteAtHeight)
-			} else {
-				require.Empty(t, scheduledDeletions)
-			}
-		})
+	f := newSetMinedFixture(t, 2)
+	// Subtree validation's retention shorter than the global one block assembly uses.
+	f.bv.subtreeBlockHeightRetention = 5
+	store := &bitmapsDAHStore{Store: f.subtreeStore, fileType: fileType}
+	f.bv.subtreeStore = store
+	require.NoError(t, f.utxoStore.SetBlockHeight(tip))
+	hash := f.block.Subtrees[0]
+
+	scheduler, ok := f.chainStore.(interface {
+		ScheduleBlobDeletion(context.Context, *blockchainsql.ScheduleRequest) (int64, error)
+		ListScheduledBlobDeletions(context.Context, *blockchainsql.ListFilters) ([]*blockchainsql.ScheduledDeletion, int, error)
+	})
+	require.True(t, ok)
+
+	if scheduled {
+		_, err := scheduler.ScheduleBlobDeletion(ctx, &blockchainsql.ScheduleRequest{BlobKey: hash[:], FileType: string(fileformat.FileTypeSubtree), StoreType: int32(storetypes.SUBTREESTORE), DeleteAtHeight: scheduledAt})
+		require.NoError(t, err)
+	}
+
+	if toCheck {
+		data, err := f.subtreeStore.Get(ctx, hash[:], fileformat.FileTypeSubtree)
+		require.NoError(t, err)
+		require.NoError(t, f.subtreeStore.Set(ctx, hash[:], fileformat.FileTypeSubtreeToCheck, data))
+		require.NoError(t, f.subtreeStore.Del(ctx, hash[:], fileformat.FileTypeSubtree))
+	}
+
+	if checkFails {
+		f.bv.blockchainClient = extendFailsChain{ClientI: f.bv.blockchainClient}
+	}
+
+	err := write(f)
+
+	if checkFails {
+		// The file is kept for good, since the next attempt reads it and checks nothing.
+		require.Error(t, err)
+		require.Zero(t, store.dah)
+
+		return
+	}
+
+	require.NoError(t, err)
+
+	if permanent {
+		require.Zero(t, store.dah)
+	} else {
+		require.Equal(t, tip+f.bv.settings.GlobalBlockHeightRetention, store.dah)
+	}
+
+	// The check leaves the subtree file's own deletion where it was.
+	scheduledDeletions, _, err := scheduler.ListScheduledBlobDeletions(ctx, &blockchainsql.ListFilters{Limit: 10})
+	require.NoError(t, err)
+
+	if scheduled {
+		require.Len(t, scheduledDeletions, 1)
+		require.Equal(t, scheduledAt, scheduledDeletions[0].DeleteAtHeight)
+	} else {
+		require.Empty(t, scheduledDeletions)
 	}
 }

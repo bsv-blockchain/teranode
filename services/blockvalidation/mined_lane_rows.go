@@ -24,8 +24,9 @@ import (
 // insert-only and takes the same rows twice, so a retry after a kill changes nothing. An invalid
 // block and a run that unmarks a block take no rows, and neither holds mined_set back. A failure
 // returns an error, which leaves mined_set false for the retry.
+// Before the insert it writes the block's proof file from the same files (storeMinedProofFile).
 // files are the block's lane bitmaps files the setMined worker read before its mined write, or nil
-// to read them here (laneBlockRows). members is what the block's mined write returned
+// to read them here (readMinedLaneFiles). members is what the block's mined write returned
 // for its members' own lane positions, nil when the run made no mined write (quick validation's
 // commit); once the rows are in, the membership check compares the two (checkLaneMembership), and
 // at strict lane input it compares them before the insert and refuses a mismatch or a member whose
@@ -34,6 +35,14 @@ func (u *BlockValidation) storeMinedLaneRows(ctx context.Context, block *model.B
 	files *minedLaneFiles, members *utxo.MinedLanePositions) error {
 	if unsetMined || meta.Invalid || u.settings == nil || !u.settings.UtxoStore.LaneMigration.Stamps() {
 		return nil
+	}
+
+	if files == nil {
+		var err error
+
+		if files, err = u.readMinedLaneFiles(ctx, block); err != nil {
+			return err
+		}
 	}
 
 	rows, err := u.laneBlockRows(ctx, block, meta.ID, files)
@@ -57,6 +66,14 @@ func (u *BlockValidation) storeMinedLaneRows(ctx context.Context, block *model.B
 		}
 
 		members = nil
+	}
+
+	// The proof file goes in after the checks, so a refused block leaves none, and before the rows,
+	// so a block with mined_set has one.
+	if files != nil {
+		if err = u.storeMinedProofFile(ctx, block, meta.ID, files); err != nil {
+			return err
+		}
 	}
 
 	taken := rows.Taken
@@ -204,17 +221,29 @@ const keepLaneBitmapsTimeout = 10 * time.Second
 // would let the file expire while the subtree file stays, and a strict mined step run again on the
 // block would refuse it. The persister makes the subtree file permanent once it exists, and only
 // then promotes this file. Both checks run after the write, so a promotion running alongside is
-// never undone. Extending a deletion to height 0 moves nothing; it only says whether one is scheduled.
+// never undone.
 func (u *BlockValidation) keepLaneBitmapsWithTheirSubtree(ctx context.Context, hash *chainhash.Hash) error {
-	validated, err := u.subtreeStore.Exists(ctx, hash[:], fileformat.FileTypeSubtree)
-	if err != nil || !validated {
-		return err
-	}
-
-	scheduled, err := u.blockchainClient.ExtendBlobDeletion(ctx, hash[:], string(fileformat.FileTypeSubtree), storetypes.SUBTREESTORE, 0)
-	if err != nil || scheduled {
+	permanent, err := u.subtreeFilePermanent(ctx, hash[:])
+	if err != nil || !permanent {
 		return err
 	}
 
 	return u.subtreeStore.SetDAH(ctx, hash[:], fileformat.FileTypeSubtreeLaneBitmaps, 0)
+}
+
+// subtreeFilePermanent reports whether the validated subtree file of the subtree with hash key
+// exists with no scheduled deletion, as after the block persister made it permanent. Extending a
+// deletion to height 0 moves nothing; it only says whether one is scheduled.
+func (u *BlockValidation) subtreeFilePermanent(ctx context.Context, key []byte) (bool, error) {
+	validated, err := u.subtreeStore.Exists(ctx, key, fileformat.FileTypeSubtree)
+	if err != nil || !validated {
+		return false, err
+	}
+
+	scheduled, err := u.blockchainClient.ExtendBlobDeletion(ctx, key, string(fileformat.FileTypeSubtree), storetypes.SUBTREESTORE, 0)
+	if err != nil {
+		return false, err
+	}
+
+	return !scheduled, nil
 }

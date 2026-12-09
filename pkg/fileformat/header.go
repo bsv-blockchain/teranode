@@ -48,6 +48,11 @@ const (
 	// Roaring bitmap per lane (util/lane EncodeSubtreeBitmaps), keyed by the subtree's hash and
 	// written before the subtree file with the same expiry.
 	FileTypeSubtreeLaneBitmaps FileType = "subtreeLaneBitmaps"
+
+	// FileTypeLaneProof is a block's proof file: its subtrees in block order, each with the lane
+	// positions it took, one Roaring bitmap per lane (util/lane EncodeProofFile), keyed by the
+	// block's hash and kept as long as the block's subtree files.
+	FileTypeLaneProof FileType = "laneProof"
 )
 
 func (f FileType) String() string {
@@ -88,6 +93,7 @@ var (
 	magicSubtreeConflicting = [8]byte{'S', 'C', 'F', '-', '1', '.', '0', ' '} // SCF-1.0
 	magicReorgDeletedTxs    = [8]byte{'R', 'D', 'T', '-', '1', '.', '0', ' '} // RDT-1.0
 	magicSubtreeLaneBitmaps = [8]byte{'S', 'L', 'B', '-', '1', '.', '0', ' '} // SLB-1.0
+	magicLaneProof          = [8]byte{'L', 'P', 'F', '-', '1', '.', '0', ' '} // LPF-1.0
 )
 
 var fileTypeToMagic = map[FileType][8]byte{
@@ -118,6 +124,7 @@ var fileTypeToMagic = map[FileType][8]byte{
 	FileTypeSubtreeConflicting: magicSubtreeConflicting,
 	FileTypeReorgDeletedTxs:    magicReorgDeletedTxs,
 	FileTypeSubtreeLaneBitmaps: magicSubtreeLaneBitmaps,
+	FileTypeLaneProof:          magicLaneProof,
 }
 
 var magicToFileType = map[[8]byte]FileType{
@@ -149,6 +156,7 @@ var magicToFileType = map[[8]byte]FileType{
 	magicSubtreeConflicting: FileTypeSubtreeConflicting,
 	magicReorgDeletedTxs:    FileTypeReorgDeletedTxs,
 	magicSubtreeLaneBitmaps: FileTypeSubtreeLaneBitmaps,
+	magicLaneProof:          FileTypeLaneProof,
 }
 
 type Header struct {
