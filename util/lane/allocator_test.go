@@ -423,6 +423,25 @@ func TestAllocatorAwaitGrant(t *testing.T) {
 		require.ErrorIs(t, err, errors.ErrConfiguration, "the error says why no grant came")
 	})
 
+	t.Run("cause cleared once a request succeeds", func(t *testing.T) {
+		src := &hangingLeases{fakeLeases: newFakeLeases(10)}
+		src.setDown(true)
+		a := newTestAllocator(t, src, quiet, nil)
+
+		require.ErrorIs(t, a.AwaitGrant(context.Background(), 50*time.Millisecond), errors.ErrServiceUnavailable)
+		src.hangRenews.Store(1) // the spare request hangs, so the grant runs out with no failure yet
+		src.setDown(false)
+		require.NoError(t, a.AwaitGrant(context.Background(), 5*time.Second))
+
+		for i := 0; i < 10; i++ {
+			next(t, a)
+		}
+
+		err := a.AwaitGrant(context.Background(), 50*time.Millisecond)
+		require.ErrorIs(t, err, errors.ErrServiceUnavailable)
+		require.NotContains(t, err.Error(), "blockchain service down", "the open's old failure is not named")
+	})
+
 	t.Run("first open still in flight", func(t *testing.T) {
 		src := &hangingLeases{fakeLeases: newFakeLeases(10)}
 		src.hangOpens.Store(1)

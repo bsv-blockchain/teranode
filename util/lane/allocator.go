@@ -588,6 +588,7 @@ func (a *Allocator) run() {
 		backoff = retryMin
 
 		a.mu.Lock()
+		a.lastErr = nil
 		again := !a.leased || a.wantGrantLocked()
 		a.mu.Unlock()
 
