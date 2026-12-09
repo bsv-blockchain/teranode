@@ -11,7 +11,8 @@ import (
 // agreement (util/lanereader). It never changes the check's verdict. coinbase is whether the parent
 // is a coinbase, read in the same Get. ObserveParent may be called from many goroutines at once,
 // and must not hold on to blockIDs. ctx is the parent check's: a lookup made during the call stops
-// when it ends, but one the observer queues for later need not.
+// waiting for a spilled row's read when it ends, though parsing a row already read finishes; one the
+// observer queues for later need not stop.
 type LaneParentObserver interface {
 	ObserveParent(ctx context.Context, parentHash chainhash.Hash, lanePosition uint64, blockIDs []uint32, coinbase bool)
 }

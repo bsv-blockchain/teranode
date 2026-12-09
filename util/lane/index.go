@@ -578,8 +578,8 @@ func (s *IndexSnapshot) ViewOfIDs(ids map[uint32]bool) *ChainView {
 }
 
 // Lookup answers whether the chain holds a block that took the packed lane position pos, and
-// which. A pos that is not a valid lane position is not mined. ctx bounds only the reads of spilled
-// rows, beside their own time limit.
+// which. A pos that is not a valid lane position is not mined. ctx bounds only the wait for reads of
+// spilled rows, beside their own time limit; parsing a row already read finishes.
 func (v *ChainView) Lookup(ctx context.Context, pos uint64) Answer {
 	if !Valid(pos) {
 		return Answer{}
