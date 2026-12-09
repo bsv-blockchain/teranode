@@ -2111,6 +2111,10 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 	// it, so records an earlier step finished are in them.
 	if err = u.storeMinedLaneRows(ctx, block, blockHeaderMeta, len(unsetMined) > 0 && unsetMined[0], 0, members); err != nil {
 		if marked, markErr := u.markMinedIfLaneRowsStored(ctx, block, blockHeaderMeta); markErr != nil || marked {
+			if marked {
+				u.logger.Warnf("[setTxMined][%s] kept the block's stored lane map rows after the row step failed: %v", block.Hash().String(), err)
+			}
+
 			return markErr
 		}
 
