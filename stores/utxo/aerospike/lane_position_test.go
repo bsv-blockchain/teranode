@@ -630,24 +630,46 @@ func TestParentLanePositionsOnAerospike(t *testing.T) {
 	require.Equal(t, int(lane.ToSigned(lane.Pack(7, 104))), v)
 
 	// A spend at shadow on a server that passed the probe counts as carrying its position.
+	grandchildPosition := lane.Pack(7, 103)
 	before := laneSpendsCounted(t, "yes")
 	grandchild := laneChild(t, child, 0)
-	spends, err := store.SpendWithLanePosition(ctx, grandchild, 102, lane.Pack(7, 103), utxo.IgnoreFlags{})
+	_, err = store.Create(ctx, grandchild, 102, utxo.WithLanePosition(grandchildPosition))
+	require.NoError(t, err)
+	spends, err := store.SpendWithLanePosition(ctx, grandchild, 102, grandchildPosition, utxo.IgnoreFlags{})
 	require.NoError(t, err)
 	require.Equal(t, before+1, laneSpendsCounted(t, "yes"))
 
-	// Conflict resolution unspends and then spends again through RestoreConflictSpends, which sends
-	// no position: the slot stays zero and the restored spend counts as not carrying one.
+	// Conflict resolution unspends, which zeroes the slot, and then spends again through
+	// RestoreConflictSpends, which sends the spender's own position read from its record.
 	require.NoError(t, store.Unspend(ctx, spends))
-
-	carriedBefore, missingBefore := laneSpendsCounted(t, "yes"), laneSpendsCounted(t, "no")
-	require.NoError(t, store.RestoreConflictSpends(ctx, spends, 102))
-	require.Equal(t, carriedBefore, laneSpendsCounted(t, "yes"), "a restored spend carries no position")
-	require.Equal(t, missingBefore+1, laneSpendsCounted(t, "no"), "a restored spend counts as missing")
 
 	v, ok = recordBin(t, client, store, child, 0, fields.SpendingLanePositions)
 	require.True(t, ok)
-	require.Equal(t, []uint64{0}, slotLanes(t, v), "the restore leaves the zeroed slot as it is")
+	require.Equal(t, []uint64{0}, slotLanes(t, v), "the unspend zeroed the slot")
+
+	carriedBefore, missingBefore := laneSpendsCounted(t, "yes"), laneSpendsCounted(t, "no")
+	require.NoError(t, store.RestoreConflictSpends(ctx, spends, 102))
+	require.Equal(t, carriedBefore+1, laneSpendsCounted(t, "yes"), "a restored spend carries its spender's position")
+	require.Equal(t, missingBefore, laneSpendsCounted(t, "no"))
+
+	v, ok = recordBin(t, client, store, child, 0, fields.SpendingLanePositions)
+	require.True(t, ok)
+	require.Equal(t, []uint64{grandchildPosition}, slotLanes(t, v), "the restore writes the spender's position back")
+
+	// A restored spend whose spender has no record is restored without a position, as before.
+	orphanParent := laneParent(t, 9, 1)
+	_, err = store.Create(ctx, orphanParent, 100, utxo.WithLanePosition(lane.Pack(7, 105)))
+	require.NoError(t, err)
+	orphanSpends, err := store.SpendWithLanePosition(ctx, laneChild(t, orphanParent, 0), 102, lane.Pack(7, 106), utxo.IgnoreFlags{})
+	require.NoError(t, err)
+	require.NoError(t, store.Unspend(ctx, orphanSpends))
+
+	missingBefore = laneSpendsCounted(t, "no")
+	require.NoError(t, store.RestoreConflictSpends(ctx, orphanSpends, 102))
+	require.Equal(t, missingBefore+1, laneSpendsCounted(t, "no"), "a spender without a record sends no position")
+
+	v, _ = recordBin(t, client, store, orphanParent, 0, fields.SpendingLanePositions)
+	require.Equal(t, []uint64{0}, slotLanes(t, v), "and its slot stays empty")
 }
 
 // laneSpendsCounted reads teranode_lane_spend_positions_total{store="aerospike", carried=carried}.

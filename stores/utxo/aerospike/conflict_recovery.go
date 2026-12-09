@@ -13,7 +13,9 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane"
 )
 
 const recoveryChunkSize = 64 * 1024
@@ -231,9 +233,14 @@ func (s *Store) RestoreConflictSpends(ctx context.Context, spends []*utxo.Spend,
 		}
 		batch := spends[start:min(start+batchSize, len(spends))]
 		group := completion.NewGroup(int32(len(batch))) //nolint:gosec // bounded by the spend batcher size
+		positions, err := s.restoredSpenderPositions(ctx, batch)
+		if err != nil {
+			return err
+		}
 		items := make([]*batchSpend, len(batch))
 		for i, sp := range batch {
-			items[i] = &batchSpend{spend: sp, blockHeight: height, group: group, ignoreConflicting: true, ignoreLocked: true, requireParentOutput: true}
+			items[i] = &batchSpend{spend: sp, blockHeight: height, group: group, ignoreConflicting: true, ignoreLocked: true, requireParentOutput: true,
+				lanePos: positions[*sp.SpendingData.TxID]}
 		}
 		// Direct synchronous dispatch avoids an outstanding queued write after rollback:
 		// sendSpendBatchLua completes every item before it returns, so the wait does not block.
@@ -246,14 +253,94 @@ func (s *Store) RestoreConflictSpends(ctx context.Context, spends []*utxo.Spend,
 				return sp.Err
 			}
 		}
-		// A restored spend sends no lane position, so the output's slot, which the unspend before
-		// it zeroed, stays zero; count it as not carrying one. Restoring the winner's position needs
-		// a read of the spender's record and comes with Phase 2.
 		if s.laneShadow() {
-			s.countLaneSpends(len(batch), false)
+			s.countRestoredLaneSpends(items)
 		}
 	}
 	return nil
+}
+
+// restoredSpenderPositions reads, at shadow, the own lane position of each spender a batch of
+// restored spends names, from its master record, in one batch read under ctx's deadline. The
+// unspend before a restore zeroed each output's slot, so the restore writes the spender's position
+// back, as its first spend did. A spender whose record is missing, or holds no position, is left
+// out, and its spend is restored without one, as before. A read that fails fails the restore, which
+// conflict processing retries or rolls back, rather than leaving a slot empty for good.
+func (s *Store) restoredSpenderPositions(ctx context.Context, spends []*utxo.Spend) (map[chainhash.Hash]uint64, error) {
+	if !s.laneShadow() || len(spends) == 0 {
+		return nil, nil
+	}
+
+	spenders := make([]chainhash.Hash, 0, len(spends))
+	seen := make(map[chainhash.Hash]struct{}, len(spends))
+
+	for _, sp := range spends {
+		if _, ok := seen[*sp.SpendingData.TxID]; !ok {
+			seen[*sp.SpendingData.TxID] = struct{}{}
+			spenders = append(spenders, *sp.SpendingData.TxID)
+		}
+	}
+
+	readPolicy := as.NewBatchReadPolicy()
+	records := make([]as.BatchRecordIfc, len(spenders))
+
+	for i := range spenders {
+		key, err := as.NewKey(s.namespace, s.setName, spenders[i].CloneBytes())
+		if err != nil {
+			return nil, errors.NewProcessingError("[RestoreConflictSpends] key for spender %s", spenders[i], err)
+		}
+
+		records[i] = as.NewBatchRead(readPolicy, key, []string{fields.LanePosition.String()})
+	}
+
+	policy, err := s.deadlineBatchPolicy(ctx)
+	if err != nil {
+		return nil, errors.NewContextCanceledError("[RestoreConflictSpends] no time left to read %d spenders' lane positions", len(spenders), err)
+	}
+
+	if err = s.batchOperate(policy, records); err != nil {
+		return nil, errors.NewStorageError("[RestoreConflictSpends] reading %d spenders' lane positions", len(spenders), err)
+	}
+
+	positions := make(map[chainhash.Hash]uint64, len(spenders))
+
+	for i, r := range records {
+		rec := r.BatchRec()
+
+		switch {
+		case rec.Err != nil && rec.Err.Matches(types.KEY_NOT_FOUND_ERROR):
+			continue
+		case rec.Err != nil:
+			return nil, errors.NewStorageError("[RestoreConflictSpends] reading spender %s's lane position", spenders[i], rec.Err)
+		case rec.Record == nil:
+			continue
+		}
+
+		if p, ok := lanePositionFromBins(rec.Record.Bins); ok && lane.Valid(p) {
+			positions[spenders[i]] = p
+		}
+	}
+
+	return positions, nil
+}
+
+// countRestoredLaneSpends counts each restored spend once: as carrying a position when it sent one
+// and the start-up probe found the server writing slots, as not carrying one otherwise. A restore
+// always takes the Lua or native route, never the expression spend.
+func (s *Store) countRestoredLaneSpends(items []*batchSpend) {
+	carried := 0
+
+	for _, it := range items {
+		if it.lanePos != lane.None {
+			carried++
+		}
+	}
+
+	if !s.laneSlotWrites.Load() {
+		carried = 0
+	}
+
+	utxo.CountLaneSpends(laneStoreName, carried, len(items)-carried)
 }
 
 // Aerospike Unspend does not acquire parent locks. Do not release boolean locks

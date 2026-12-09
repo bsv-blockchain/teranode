@@ -248,8 +248,9 @@ func TestConflictRecovery_DamagedRecords(t *testing.T) {
 	require.Nil(t, r, "the record is gone")
 }
 
-// At shadow every spend RestoreConflictSpends writes counts once as not carrying a lane position,
-// across batches; with lane positions off nothing is counted, and a batch that fails counts nothing.
+// At shadow every spend RestoreConflictSpends writes counts once, here as not carrying a lane
+// position, since the spender holds none; with lane positions off nothing is counted, and a batch
+// that fails counts nothing.
 func TestRestoreConflictSpendsCountsEachRestoredSpend(t *testing.T) {
 	// Not parallel: it reads the process-wide lane spend counts, which other tests' spends add to.
 	s, _ := setupStoreForLockTest(t)
@@ -296,5 +297,30 @@ func TestRestoreConflictSpendsCountsEachRestoredSpend(t *testing.T) {
 		missing := laneSpendCount(t, "no")
 		require.Error(t, s.RestoreConflictSpends(ctx, spends, 2))
 		require.InDelta(t, missing, laneSpendCount(t, "no"), 0)
+	})
+
+	// A restore that cannot read its spenders' positions writes nothing, rather than leave the slots
+	// empty for good; conflict processing retries or rolls back.
+	t.Run("a failed spender read restores nothing", func(t *testing.T) {
+		s.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+
+		s.batchOperateFn = func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+			if _, isRead := records[0].(*aerospike.BatchRead); isRead {
+				return aerospike.ErrNetwork
+			}
+
+			return s.client.BatchOperate(policy, records)
+		}
+		t.Cleanup(func() { s.batchOperateFn = nil })
+
+		require.ErrorContains(t, s.RestoreConflictSpends(ctx, spends, 2), "lane positions")
+
+		s.batchOperateFn = nil
+
+		for _, sp := range spends {
+			res, err := s.GetSpend(ctx, sp)
+			require.NoError(t, err)
+			require.Nil(t, res.SpendingData, "no spend was restored")
+		}
 	})
 }
