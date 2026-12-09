@@ -44,8 +44,8 @@ const (
 )
 
 // Overflow holds an index's byte budget for hole data and the bounded cache that serves the rows past
-// it. Its cache holds a quarter of the budget, and past that keeps every row the index call that asked
-// last needs (question), so that call can answer once the rows are read. One
+// it. Its cache holds a quarter of the budget, and past that keeps every row the newest index call
+// asked for or used (question), so that call can answer once the rows are read. One
 // background reader reads the blocks lookups queue, one at a time, and a fold reads its block itself
 // under a permit of its own, so at most two blocks' rows are read at once. One Overflow may serve
 // several indexes in turn, as a reader's rebuilds do: a row is keyed by block, lane and first
@@ -77,11 +77,13 @@ type Overflow struct {
 	hits, loads, failures, skips, dropped atomic.Uint64
 	// questions numbers the index calls that may need spilled rows (question).
 	questions atomic.Uint64
+	// latestQuestion is the newest question that asked for a row or used one; under mu.
+	latestQuestion uint64
 }
 
 // question returns a new number for one index call, such as one Lookup or TakenBefore, that may need
-// several spilled rows at once. A row admitted for a call never pushes that call's other rows out of
-// the cache, so once its reads land the call can answer. A nil Overflow returns 0.
+// several spilled rows at once. No row admitted pushes out the rows the newest call asked for or used,
+// so once its reads land the call can answer (admit). A nil Overflow returns 0.
 func (o *Overflow) question() uint64 {
 	if o == nil {
 		return 0
@@ -176,6 +178,8 @@ func (o *Overflow) row(r *indexRow, spilledOf func(blockID uint32) []*indexRow, 
 
 	o.mu.Lock()
 	defer o.mu.Unlock()
+
+	o.latestQuestion = max(o.latestQuestion, question)
 
 	if e, ok := o.cached[key]; ok {
 		o.lru.MoveToFront(e)
@@ -339,25 +343,11 @@ func (o *Overflow) settle(req *overflowRequest, rows []MapRow, err error) {
 	// Rows no lookup asked for first, then the asked ones in the order of their latest ask.
 	slices.SortFunc(ok, func(a, b parsed) int { return cmp.Compare(req.asked[a.key].seq, req.asked[b.key].seq) })
 
-	// A row no lookup asked for never pushes out the rows of the latest ask's question, and is not
-	// kept for it either.
-	var latest overflowAsk
-
-	for _, a := range req.asked {
-		if a.seq > latest.seq {
-			latest = a
-		}
-	}
-
+	// A row no lookup asked for is cached for no question.
 	for _, p := range ok {
-		question, guard := uint64(0), latest.question
-		if a, asked := req.asked[p.key]; asked {
-			question, guard = a.question, a.question
-		}
-
 		o.loads.Add(1)
 		delete(o.failed, p.key)
-		o.admit(p.key, p.row, question, guard)
+		o.admit(p.key, p.row, req.asked[p.key].question)
 	}
 
 	for _, key := range bad {
@@ -440,10 +430,11 @@ func pick(r *indexRow, rows []MapRow) (*indexRow, error) {
 }
 
 // admit caches row for question (0 for a row no lookup asked for) in place of any cached copy,
-// dropping the least recently used rows until it fits, but none that guard asked for or used: the rows
-// one index call needs stay together, past the cache's size if they must. The row admitted last always
-// stays. The caller holds the mutex.
-func (o *Overflow) admit(key rowKey, row *indexRow, question, guard uint64) {
+// dropping the least recently used rows until it fits, but none kept for the newest question to ask
+// for a row or use one: the rows that index call needs stay together, past the cache's size if they
+// must, so once its reads land it answers. A caller that asks again is the newest question then. The
+// row admitted last always stays. The caller holds the mutex.
+func (o *Overflow) admit(key rowKey, row *indexRow, question uint64) {
 	if el, ok := o.cached[key]; ok {
 		old := o.lru.Remove(el).(*cachedRow)
 		delete(o.cached, key)
@@ -460,7 +451,7 @@ func (o *Overflow) admit(key rowKey, row *indexRow, question, guard uint64) {
 	for el := o.lru.Back(); el != nil && o.bytes+n > o.cacheBytes; {
 		prev := el.Prev()
 
-		if old := el.Value.(*cachedRow); guard == 0 || old.question != guard {
+		if old := el.Value.(*cachedRow); old.question == 0 || old.question != o.latestQuestion {
 			o.lru.Remove(el)
 			delete(o.cached, old.key)
 			o.bytes -= old.bytes

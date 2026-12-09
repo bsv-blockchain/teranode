@@ -351,6 +351,49 @@ func TestOverflowLookupNeverWaits(t *testing.T) {
 	row, err = o0.row(s4, all, 0)
 	require.NoError(t, err, "the lookup after the read settled queued a read of its own")
 	require.Equal(t, s4.last, row.last)
+
+	// A cache of one row: question 2 uses block 3's row x and asks for block 4's row b while block 4
+	// is being read for question 1's row a. Admitting a for question 1 keeps x for question 2.
+	hold := make(chan struct{})
+	o1 := NewOverflow(0, func(_ context.Context, id uint32) ([]MapRow, error) {
+		if id == 4 {
+			<-hold
+		}
+
+		return append(append([]MapRow{}, lane3...), lane4...), nil
+	}, time.Minute)
+
+	x, a, b := spilled(3, lane3), spilled(4, lane3), spilled(4, lane4)
+	none := func(uint32) []*indexRow { return nil }
+	inFour := func(uint32) []*indexRow { return []*indexRow{a, b} }
+
+	_, err = o1.row(x, none, o1.question())
+	require.ErrorIs(t, err, errOverflowQueued)
+	waitIdle(t, o1)
+
+	_, err = o1.row(a, inFour, o1.question())
+	require.ErrorIs(t, err, errOverflowQueued)
+	require.Eventually(t, func() bool {
+		o1.mu.Lock()
+		defer o1.mu.Unlock()
+
+		return o1.reading != nil
+	}, 5*time.Second, time.Millisecond)
+
+	second := o1.question()
+	_, err = o1.row(x, none, second)
+	require.NoError(t, err)
+	_, err = o1.row(b, inFour, second)
+	require.ErrorIs(t, err, errOverflowQueued)
+
+	close(hold)
+	waitIdle(t, o1)
+
+	third := o1.question()
+	_, err = o1.row(x, none, third)
+	require.NoError(t, err, "x stays for question 2")
+	_, err = o1.row(b, inFour, third)
+	require.NoError(t, err)
 }
 
 // TestOverflowFailedReadMarksTheRow checks that a store that refuses, or does not answer within the
