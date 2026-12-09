@@ -1352,7 +1352,6 @@ func (stp *SubtreeProcessor) Start(ctx context.Context) {
 					currentItemsPerFile := int(stp.currentItemsPerFile.Load())
 					addedCount := uint64(0)
 					currentSubtree := stp.currentSubtree.Load()
-					capSize := currentSubtree.Size()
 
 					// Check if we need to create a new subtree
 					if currentSubtree == nil {
@@ -1388,7 +1387,7 @@ func (stp *SubtreeProcessor) Start(ctx context.Context) {
 					}
 
 					currentSubtree = stp.currentSubtree.Load()
-					capSize = subtreeLeafCount(currentSubtree)
+					capSize := subtreeLeafCount(currentSubtree)
 
 					// Phase 2: Filter batches in parallel goroutines
 					// Each goroutine marks rejected nodes by zeroing their Hash.
