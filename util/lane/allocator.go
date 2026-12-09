@@ -130,7 +130,8 @@ type Allocator struct {
 	// lastGood is when the last renewal (or the open) that succeeded was sent.
 	lastGood time.Time
 	released bool
-	// lastErr is the last failed lease request, which AwaitGrant reports when it gives up.
+	// lastErr is the last lease request that failed since one last succeeded. AwaitGrant names it
+	// when its own wait runs out.
 	lastErr error
 	// changed is closed and replaced whenever a waiting Next could now succeed or should give up.
 	changed chan struct{}
