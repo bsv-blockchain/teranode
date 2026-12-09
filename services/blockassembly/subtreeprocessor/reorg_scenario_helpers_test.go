@@ -167,6 +167,9 @@ type reorgScenarioConfig struct {
 	// reorgStoreDeadline sets blockassembly_reorgStoreDeadline.
 	reorgStoreDeadline time.Duration
 
+	// reorgAwaitedSubtrees sets blockassembly_reorgAwaitedSubtrees.
+	reorgAwaitedSubtrees int
+
 	// mmapDir, when set, makes the processor's subtrees mmap-backed (blockassembly_subtreeMmapDir).
 	mmapDir string
 
@@ -1078,6 +1081,7 @@ func (sc *reorgScenario) buildProcessor(t testing.TB) {
 	tSettings.BlockAssembly.InitialMerkleItemsPerSubtree = sc.cfg.subtreeSize
 	tSettings.BlockAssembly.UseDynamicSubtreeSize = false
 	tSettings.BlockAssembly.ReorgStoreDeadline = sc.cfg.reorgStoreDeadline
+	tSettings.BlockAssembly.ReorgAwaitedSubtrees = sc.cfg.reorgAwaitedSubtrees
 
 	if sc.cfg.parallelThreshold > 0 {
 		tSettings.BlockAssembly.ParallelSetIfNotExistsThreshold = sc.cfg.parallelThreshold
