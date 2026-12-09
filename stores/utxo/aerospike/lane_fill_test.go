@@ -1,0 +1,373 @@
+package aerospike_test
+
+import (
+	"context"
+	"encoding/binary"
+	"fmt"
+	"testing"
+	"time"
+
+	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/stores/blob/memory"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
+	teranode_aerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lane/audit"
+	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/bsv-blockchain/teranode/util/uaerospike"
+	"github.com/stretchr/testify/require"
+)
+
+// laneFillStore is a store at shadow on a set of its own, so a fill scan reads and writes only the
+// test's records.
+func laneFillStore(t *testing.T) (*uaerospike.Client, *teranode_aerospike.Store, context.Context) {
+	t.Helper()
+
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+
+	client, _, ctx, cleanup, sharedURL := initAerospikeWithURL(t, tSettings, ulogger.TestLogger{}, nil)
+	t.Cleanup(cleanup)
+
+	storeURL := *sharedURL
+	query := storeURL.Query()
+	query.Set("set", fmt.Sprintf("lanefill%d", time.Now().UnixNano()%1_000_000_000))
+	storeURL.RawQuery = query.Encode()
+
+	store, err := teranode_aerospike.New(ctx, ulogger.TestLogger{}, tSettings, &storeURL)
+	require.NoError(t, err)
+	store.SetExternalStore(memory.New())
+	store.LeaveSharedClientOpenOnClose()
+
+	return client, store, ctx
+}
+
+// spendingTx spends output 0 of each parent.
+func spendingTx(t *testing.T, parents ...*bt.Tx) *bt.Tx {
+	t.Helper()
+
+	tx := bt.NewTx()
+
+	for _, p := range parents {
+		require.NoError(t, tx.FromUTXOs(&bt.UTXO{TxIDHash: p.TxIDChainHash(), Vout: 0, LockingScript: p.Outputs[0].LockingScript, Satoshis: p.Outputs[0].Satoshis}))
+	}
+
+	require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 500))
+
+	return tx
+}
+
+// The conversion's fill on one store holding a record of every kind it fills or cannot fill. A dry
+// run writes nothing; a run stopped after half the partitions and run again fills every record once;
+// a repeat writes nothing.
+func TestFillLaneCoverage(t *testing.T) {
+	// Not parallel: it lowers the parent copy limit, which every create in the package reads.
+	client, store, ctx := laneFillStore(t)
+	batch := store.GetUtxoBatchSize()
+
+	// Every parent below spends an output no store holds, so it carries a copy of its own.
+	stub := utxo.WithParentLanePositions([]uint64{lane.Pack(1, 1)})
+
+	create := func(tx *bt.Tx, opts ...utxo.CreateOption) {
+		t.Helper()
+
+		_, err := store.Create(ctx, tx, 100, opts...)
+		require.NoError(t, err)
+	}
+
+	spend := func(tx *bt.Tx, position uint64) {
+		t.Helper()
+
+		var err error
+		if position == lane.None {
+			_, err = store.Spend(ctx, tx, 101)
+		} else {
+			_, err = store.SpendWithLanePosition(ctx, tx, 101, position, utxo.IgnoreFlags{})
+		}
+
+		require.NoError(t, err)
+	}
+
+	// A record spent at off has no slot bin at all; its spender holds a position.
+	offParent := laneParent(t, 1, 1)
+	create(offParent, utxo.WithLanePosition(lane.Pack(7, 1)), stub)
+	offSpender := laneChild(t, offParent, 0)
+	create(offSpender, utxo.WithLanePosition(lane.Pack(7, 2)), utxo.WithParentLanePositions([]uint64{lane.Pack(7, 1)}))
+	spend(offSpender, lane.None)
+
+	// A slot bin shorter than the output: output 0 spent with a position, output 2 at off.
+	shortParent := laneParent(t, 2, 3)
+	create(shortParent, utxo.WithLanePosition(lane.Pack(7, 3)), stub)
+	first, third := laneChild(t, shortParent, 0), laneChild(t, shortParent, 2)
+	create(first, utxo.WithLanePosition(lane.Pack(7, 4)), utxo.WithParentLanePositions([]uint64{lane.Pack(7, 3)}))
+	create(third, utxo.WithLanePosition(lane.Pack(7, 5)), utxo.WithParentLanePositions([]uint64{lane.Pack(7, 3)}))
+	spend(first, lane.Pack(7, 4))
+	spend(third, lane.None)
+
+	// A spender legacy pruning deleted: no record.
+	prunedParent := laneParent(t, 3, 1)
+	create(prunedParent, utxo.WithLanePosition(lane.Pack(7, 6)), stub)
+	spend(laneChild(t, prunedParent, 0), lane.None)
+
+	// A spender whose record holds no position, and whose parent copy is missing but fillable.
+	unpositionedParent := laneParent(t, 4, 1)
+	create(unpositionedParent, utxo.WithLanePosition(lane.Pack(7, 7)), stub)
+	unpositioned := laneChild(t, unpositionedParent, 0)
+	create(unpositioned)
+	spend(unpositioned, lane.None)
+
+	// An output on a page record, spent at off.
+	pageParent := laneParent(t, 5, batch+1)
+	create(pageParent, utxo.WithLanePosition(lane.Pack(7, 8)), stub)
+	pageSpender := laneChild(t, pageParent, uint32(batch)) //nolint:gosec // a small test batch size
+	create(pageSpender, utxo.WithLanePosition(lane.Pack(7, 9)), utxo.WithParentLanePositions([]uint64{lane.Pack(7, 8)}))
+	spend(pageSpender, lane.None)
+
+	// Missing parent copies: two positioned parents (filled, in input order), a parent gone, a
+	// parent without a position, three parents over a limit of two, and no stored inputs.
+	parentA, parentB := laneParent(t, 6, 1), laneParent(t, 7, 1)
+	create(parentA, utxo.WithLanePosition(lane.Pack(8, 1)), stub)
+	create(parentB, utxo.WithLanePosition(lane.Pack(8, 2)), stub)
+	copyChild := spendingTx(t, parentB, parentA)
+	create(copyChild, utxo.WithLanePosition(lane.Pack(8, 3)))
+	orphan := laneChild(t, laneParent(t, 8, 1), 0)
+	create(orphan, utxo.WithLanePosition(lane.Pack(8, 4)))
+	unpositionedChild := laneChild(t, unpositioned, 0)
+	create(unpositionedChild, utxo.WithLanePosition(lane.Pack(8, 5)))
+	wide := spendingTx(t, parentA, parentB, offSpender)
+	create(wide, utxo.WithLanePosition(lane.Pack(8, 6)))
+
+	bodiless := chainhash.HashH([]byte(t.Name() + " bodiless"))
+	bodilessKey, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), bodiless[:])
+	require.NoError(t, err)
+	require.NoError(t, client.Put(nil, bodilessKey, aerospike.BinMap{
+		fields.TxID.String():         bodiless[:],
+		fields.IsCoinbase.String():   false,
+		fields.Utxos.String():        []interface{}{},
+		fields.LanePosition.String(): lane.ToSigned(lane.Pack(8, 7)),
+		"noBody":                     true, // as utxostore_skipTxBodyBelowCheckpoint writes it
+	}))
+
+	// Parent copies read from an external transaction kept whole, and from a trimmed external
+	// record's input references (utxostore_trimExternalBelowCheckpoint), with no file at all.
+	externalChild := spendingTx(t, parentB, parentA)
+	for range batch {
+		require.NoError(t, externalChild.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1))
+	}
+	create(externalChild, utxo.WithLanePosition(lane.Pack(8, 8)))
+	external, _ := recordBin(t, client, store, externalChild, 0, fields.External)
+	require.Equal(t, true, external)
+
+	trimmed := chainhash.HashH([]byte(t.Name() + " trimmed"))
+	trimmedKey, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), trimmed[:])
+	require.NoError(t, err)
+
+	reference := func(p *bt.Tx, vout uint32) []byte {
+		return binary.LittleEndian.AppendUint32(p.TxIDChainHash().CloneBytes(), vout)
+	}
+	require.NoError(t, client.Put(nil, trimmedKey, aerospike.BinMap{
+		fields.TxID.String():         trimmed[:],
+		fields.IsCoinbase.String():   false,
+		fields.External.String():     true,
+		fields.Inputs.String():       []interface{}{reference(parentA, 0), reference(parentB, 0)},
+		fields.Utxos.String():        []interface{}{},
+		fields.LanePosition.String(): lane.ToSigned(lane.Pack(8, 9)),
+	}))
+
+	// Owed slot moves: the spender holds 9:20 but both parents' slots name 9:99, a racing
+	// validator's proposal. The second parent is then deleted, so its move has nothing to do.
+	owedParent, goneParent := laneParent(t, 9, 1), laneParent(t, 10, 1)
+	create(owedParent, utxo.WithLanePosition(lane.Pack(9, 1)), stub)
+	create(goneParent, utxo.WithLanePosition(lane.Pack(9, 2)), stub)
+	owedSpender := spendingTx(t, owedParent, goneParent)
+	spend(owedSpender, lane.Pack(9, 99))
+	create(owedSpender, utxo.WithLanePosition(lane.Pack(9, 20)), utxo.WithParentLanePositions([]uint64{lane.Pack(9, 1), lane.Pack(9, 2)}),
+		utxo.WithSlotMovesOwed([]uint32{0, 1}))
+	_, err = client.Delete(nil, recordKey(t, store, goneParent, 0))
+	require.NoError(t, err)
+
+	_, owes := recordBin(t, client, store, owedSpender, 0, fields.SlotMovesOwed)
+	require.True(t, owes, "the create recorded the moves as owed")
+
+	t.Cleanup(teranode_aerospike.SetMaxParentLanePositions(2))
+
+	sentinelRows := 0
+	fill := func(t *testing.T, dryRun bool, partitions []int) (*audit.Tally, *teranode_aerospike.LaneFillReport) {
+		t.Helper()
+
+		tally, report, err := store.FillLaneCoverage(ctx, audit.NewChain(nil, 0), teranode_aerospike.LaneFillOptions{
+			LaneAuditOptions: teranode_aerospike.LaneAuditOptions{Partitions: partitions, Workers: 4},
+			DryRun:           dryRun,
+			SentinelRow: func(context.Context) error {
+				sentinelRows++
+				return nil
+			},
+		})
+		require.NoError(t, err)
+
+		return tally, report
+	}
+
+	all := make([]int, 4096)
+	for i := range all {
+		all[i] = i
+	}
+
+	scanned := []*bt.Tx{offParent, offSpender, shortParent, first, third, prunedParent, unpositionedParent, unpositioned, pageParent, pageSpender,
+		parentA, parentB, copyChild, orphan, unpositionedChild, wide, owedParent, owedSpender, externalChild}
+
+	generations := func() map[string]uint32 {
+		out := map[string]uint32{}
+
+		keys := make([]*aerospike.Key, 0, 3+len(scanned))
+		keys = append(keys, bodilessKey, trimmedKey, recordKey(t, store, pageParent, 1))
+
+		for _, tx := range scanned {
+			keys = append(keys, recordKey(t, store, tx, 0))
+		}
+
+		for _, key := range keys {
+			rec, err := client.Get(nil, key)
+			require.NoError(t, err)
+
+			out[fmt.Sprintf("%x", key.Digest())] = rec.Generation
+		}
+
+		return out
+	}
+
+	unfillable := map[teranode_aerospike.LaneFillCount]int64{
+		teranode_aerospike.FillSlotNoPosition:       1,
+		teranode_aerospike.FillCopyParentGone:       1,
+		teranode_aerospike.FillCopyParentNoPosition: 1,
+		teranode_aerospike.FillCopyTooMany:          1,
+		teranode_aerospike.FillCopyNoInputs:         1,
+	}
+
+	before := generations()
+
+	t.Run("a dry run counts what a run writes and writes nothing", func(t *testing.T) {
+		tally, report := fill(t, true, all)
+
+		want := map[teranode_aerospike.LaneFillCount]int64{
+			teranode_aerospike.FillSlotSpender:  3,
+			teranode_aerospike.FillSlotSentinel: 1,
+			teranode_aerospike.FillCopyWritten:  4,
+			teranode_aerospike.FillOwedMoved:    1,
+			teranode_aerospike.FillOwedSettled:  1,
+		}
+		for c, n := range unfillable {
+			want[c] = n
+		}
+
+		require.Equal(t, want, report.Counts)
+		require.Equal(t, before, generations(), "nothing written")
+		require.Zero(t, sentinelRows)
+
+		// The tally counts each record as the run would leave it.
+		require.Equal(t, int64(1), tally.Counts[audit.SlotEmpty])
+		require.Equal(t, int64(4), tally.Counts[audit.ParentsMissing])
+		require.Zero(t, tally.Counts[audit.OwedMoves])
+	})
+
+	t.Run("a run stopped after half the partitions, then run again", func(t *testing.T) {
+		fill(t, false, all[:2048])
+		tally, _ := fill(t, false, all)
+
+		require.Equal(t, 1, sentinelRows, "the genesis row is written once, before its slot")
+		require.Equal(t, int64(1), tally.Counts[audit.SlotEmpty])
+		require.Equal(t, int64(4), tally.Counts[audit.ParentsMissing])
+		require.Zero(t, tally.Counts[audit.OwedMoves])
+
+		slots := func(tx *bt.Tx, record uint32) []uint64 {
+			v, ok := recordBin(t, client, store, tx, record, fields.SpendingLanePositions)
+			require.True(t, ok)
+
+			return slotLanes(t, v)
+		}
+
+		require.Equal(t, []uint64{lane.Pack(7, 2)}, slots(offParent, 0), "a record spent at off gets its slot")
+		require.Equal(t, []uint64{lane.Pack(7, 4), 0, lane.Pack(7, 5)}, slots(shortParent, 0), "a short bin grows")
+		require.Equal(t, []uint64{lane.Pack(lane.BackfillLane, lane.BackfillSlotSentinel)}, slots(prunedParent, 0))
+		require.Equal(t, []uint64{lane.Pack(7, 9)}, slots(pageParent, 1), "a page's slot is filled on the page")
+		require.Equal(t, []uint64{lane.Pack(9, 20)}, slots(owedParent, 0), "the owed move is made")
+
+		_, ok := recordBin(t, client, store, unpositionedParent, 0, fields.SpendingLanePositions)
+		require.False(t, ok, "a spender without a position leaves the slot empty")
+
+		_, owes := recordBin(t, client, store, owedSpender, 0, fields.SlotMovesOwed)
+		require.False(t, owes, "and settled")
+
+		copyOf := func(tx *bt.Tx) interface{} {
+			v, _ := recordBin(t, client, store, tx, 0, fields.ParentLanePositions)
+			return v
+		}
+
+		require.Equal(t, []interface{}{int(lane.ToSigned(lane.Pack(8, 2))), int(lane.ToSigned(lane.Pack(8, 1)))}, copyOf(copyChild), "in input order")
+		require.Equal(t, []interface{}{int(lane.ToSigned(lane.Pack(7, 7)))}, copyOf(unpositioned))
+		require.Equal(t, []interface{}{int(lane.ToSigned(lane.Pack(8, 2))), int(lane.ToSigned(lane.Pack(8, 1)))}, copyOf(externalChild), "from the external transaction")
+
+		v, err := client.Get(nil, trimmedKey, fields.ParentLanePositions.String())
+		require.NoError(t, err)
+		require.Equal(t, []interface{}{int(lane.ToSigned(lane.Pack(8, 1))), int(lane.ToSigned(lane.Pack(8, 2)))}, v.Bins[fields.ParentLanePositions.String()], "from the input references")
+
+		for _, tx := range []*bt.Tx{orphan, unpositionedChild, wide} {
+			require.Nil(t, copyOf(tx), "a copy that cannot be whole is left absent")
+		}
+	})
+
+	t.Run("a repeat writes nothing", func(t *testing.T) {
+		filled := generations()
+
+		_, report := fill(t, false, all)
+		require.Equal(t, unfillable, report.Counts, "only what cannot be filled is counted again")
+		require.Equal(t, filled, generations())
+		require.Equal(t, 1, sentinelRows)
+	})
+
+	t.Run("a record changed after it was read is read again", func(t *testing.T) {
+		parent := laneParent(t, 11, 1)
+		create(parent, utxo.WithLanePosition(lane.Pack(7, 30)), stub)
+		spender := laneChild(t, parent, 0)
+		create(spender, utxo.WithLanePosition(lane.Pack(7, 31)), utxo.WithParentLanePositions([]uint64{lane.Pack(7, 30)}))
+		spend(spender, lane.None)
+
+		key := recordKey(t, store, parent, 0)
+		rec, err := client.Get(nil, key, teranode_aerospike.LaneAuditBins...)
+		require.NoError(t, err)
+
+		// After the read, the slot takes a position, as an owed move made on another record would.
+		moved := lane.Pack(7, 32)
+		require.NoError(t, client.Put(nil, key, aerospike.BinMap{fields.SpendingLanePositions.String(): slotBytes(moved)}))
+
+		counts, fErr := store.FillLaneRecordForTest(ctx, rec, nil)
+		require.NoError(t, fErr)
+		require.Empty(t, counts, "read again, the slot holds a position: nothing to fill")
+
+		v, _ := recordBin(t, client, store, parent, 0, fields.SpendingLanePositions)
+		require.Equal(t, []uint64{moved}, slotLanes(t, v), "the stale read did not overwrite the slot")
+	})
+}
+
+func slotBytes(positions ...uint64) []byte {
+	out := make([]byte, 0, 8*len(positions))
+	for _, p := range positions {
+		out = binary.LittleEndian.AppendUint64(out, p)
+	}
+
+	return out
+}
+
+func recordKey(t *testing.T, store *teranode_aerospike.Store, tx *bt.Tx, recordIdx uint32) *aerospike.Key {
+	t.Helper()
+
+	key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(tx.TxIDChainHash(), recordIdx))
+	require.NoError(t, err)
+
+	return key
+}

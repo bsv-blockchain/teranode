@@ -5,15 +5,19 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
 	"syscall"
 	"time"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/utxoset"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
@@ -27,10 +31,18 @@ const laneConversionLongHelp = `Records the historical lane conversion of a stop
 strict at utxostore_laneMigration shadow from the next start of every process, and lets a node
 start at rows once a build allows that step.
 
-This build converts only a store that needs nothing numbered or filled: one synced at shadow,
-where every record already holds its lane position. It records an empty conversion segment, which
-assigns no position, at the frozen best block. Numbering records without a position, and filling
-empty spent slots and missing parent copies, come in later builds.
+This build converts a store synced at shadow, where every record already holds its lane position,
+and records an empty conversion segment, which assigns no position, at the frozen best block.
+Numbering records without a position comes in a later build.
+
+On Aerospike the scan also fills what such a store can still lack, on each record as it reads it:
+an empty spent slot takes its spender's position, or lane 255 position 1 when legacy pruning
+deleted the spender's record (the run first writes the lane 255 row at genesis that lists that
+position); a master record without a copy of its parents' positions gets one when every parent's
+record holds a position; and each slot move a record lists as owed is made, as the pruner makes
+it, and settled. A record's changes are one write, made only if the record is unchanged since it
+was read, so a run stopped at any point can be run again and does not write a change twice. Lines
+starting "fill:" count what was filled and why anything was not. A utxoset store is only read.
 
 It runs the same scan as audit-lane-coverage over the whole store, walking the main chain from
 genesis. The store is complete when the audit finds no fault and every count is one an empty
@@ -41,7 +53,8 @@ position (a page's own position is not compared with its master's), unmined or o
 records whose block's rows list them, and one main-chain block without rows below the first with
 rows (genesis). Records in lane 255 are accepted only when an earlier segment that assigned
 positions is complete, and their positions are not checked against that segment's bounds.
-Anything else is listed as a gap and the command exits 1 having recorded nothing.
+Anything else is listed as a gap and the command exits 1 having recorded no segment; what the
+fill wrote stays.
 
 When the store is complete it writes the assignment manifest at --manifest, records the segment
 in the blockchain database, reads the best block again, and records the segment complete with a
@@ -55,13 +68,16 @@ Stop every teranode process first. The command reads the best block at the start
 and before it records completion, and fails if it moved. It does not detect a process that writes
 records without storing a block.
 
---dry-run runs the scan and the checks and prints the segment it would record, but writes no
-manifest and records no segment. When the newest segment is already complete at the best block it
+--dry-run runs the scan and the checks and prints the segment it would record, but fills nothing
+and writes no row, manifest or segment: the "fill:" lines count what a run would fill, and the
+audit counts each record as that run would leave it. When the newest segment is already complete at the best block it
 stops before the scan, as a run without it does.
 
 Like audit-lane-coverage, it opens the blockchain store with its normal startup, which can write
 to the blockchain database (its schema steps, the genesis block, background maintenance) even on a
-dry run or a run that finds a gap.`
+dry run or a run that finds a gap. On Aerospike it also opens the UTXO store with its normal
+startup, even on a dry run: that registers the Lua module, creates the indexes if they are
+missing, and writes and deletes one probe record.`
 
 type laneConversionFlags struct {
 	manifest *string
@@ -86,6 +102,12 @@ type laneConversionChain interface {
 	LaneConversionComplete(ctx context.Context, segment uint32) (bool, error)
 	InsertLaneConversionSegment(ctx context.Context, seg lane.ConversionSegment) error
 	CompleteLaneConversionSegment(ctx context.Context, segment uint32, auditDigest chainhash.Hash) error
+	laneMapRowInserter
+}
+
+// laneMapRowInserter records a block's lane map rows, insert-only (blockchain.Store.InsertLaneMapRows).
+type laneMapRowInserter interface {
+	InsertLaneMapRows(ctx context.Context, blockID uint32, rows []lane.MapRow) error
 }
 
 var openLaneConversionChain = func(logger ulogger.Logger, tSettings *settings.Settings) (laneConversionChain, error) {
@@ -114,19 +136,28 @@ func laneConversionExecute(logger ulogger.Logger, tSettings *settings.Settings, 
 		say, stopProgress := laneAuditProgress(out)
 		defer stopProgress()
 
-		scan, err := pickLaneAuditScan(logger, tSettings, wholeStoreAuditFlags(*f.workers, *f.samples), say)
+		scan, err := pickLaneConversionScan(logger, tSettings, f, say)
 		if err != nil {
 			return err
-		}
-
-		scanThenFlush := func(ctx context.Context, chain *audit.Chain) (*audit.Tally, error) {
-			defer stopProgress()
-			return scan(ctx, chain)
 		}
 
 		chain, err := openLaneConversionChain(logger, tSettings)
 		if err != nil {
 			return errors.NewStorageError("could not open the blockchain store", err)
+		}
+
+		// The progress lines are all out before the fill's counts, and both before the report.
+		scanThenFlush := func(ctx context.Context, walked *audit.Chain) (*audit.Tally, error) {
+			tally, report, err := scan(ctx, walked, chain)
+			stopProgress()
+
+			if report != nil {
+				if wErr := report.Write(out); wErr != nil && err == nil {
+					err = wErr
+				}
+			}
+
+			return tally, err
 		}
 
 		return runLaneConversion(ctx, chain, scanThenFlush, laneConversionOptions{manifest: *f.manifest, dryRun: *f.dryRun, samples: *f.samples}, out)
@@ -144,6 +175,93 @@ func wholeStoreAuditFlags(workers, samples int) *laneAuditFlags {
 	)
 
 	return &laneAuditFlags{fromHeight: &fromHeight, fromPartition: &fromPartition, partitions: &partitions, workers: &workers, tables: &tables, samples: &samples}
+}
+
+// laneConversionScan is the conversion's scan of the whole store. On Aerospike it fills what a
+// store synced at shadow can lack, as it reads (aerospike.Store.FillLaneCoverage), and returns
+// what it filled; rows takes the genesis row for lane 255 position 1. On utxoset it only reads, as
+// audit-lane-coverage does, and returns no fill report.
+type laneConversionScan func(ctx context.Context, chain *audit.Chain, rows laneMapRowInserter) (*audit.Tally, *aerospike.LaneFillReport, error)
+
+// laneCoverageFiller is the store call the conversion makes on Aerospike; a test stands in for it.
+type laneCoverageFiller interface {
+	FillLaneCoverage(ctx context.Context, chain *audit.Chain, opts aerospike.LaneFillOptions) (*audit.Tally, *aerospike.LaneFillReport, error)
+	Close(ctx context.Context) error
+}
+
+var openLaneCoverageFiller = func(ctx context.Context, logger ulogger.Logger, tSettings *settings.Settings, storeURL *url.URL) (laneCoverageFiller, error) {
+	return aerospike.New(ctx, logger, tSettings, storeURL)
+}
+
+// pickLaneConversionScan is laneConversionScanFor; a test replaces it.
+var pickLaneConversionScan = laneConversionScanFor
+
+// laneConversionScanFor picks the conversion's scan for the configured UTXO store.
+func laneConversionScanFor(logger ulogger.Logger, tSettings *settings.Settings, f *laneConversionFlags, say func(string)) (laneConversionScan, error) {
+	auditFlags := wholeStoreAuditFlags(*f.workers, *f.samples)
+
+	storeURL := tSettings.UtxoStore.UtxoStore
+	if storeURL == nil || storeURL.Scheme == utxo.NettingStoreScheme {
+		scan, err := pickLaneAuditScan(logger, tSettings, auditFlags, say)
+		if err != nil {
+			return nil, err
+		}
+
+		return func(ctx context.Context, chain *audit.Chain, _ laneMapRowInserter) (*audit.Tally, *aerospike.LaneFillReport, error) {
+			tally, err := scan(ctx, chain)
+			return tally, nil, err
+		}, nil
+	}
+
+	if storeURL.Scheme != "aerospike" {
+		return nil, errors.NewConfigurationError("%s reads an aerospike or utxoset utxostore, not %s", laneConversionCommand, storeURL.Scheme)
+	}
+
+	partitions, err := partitionRange(*auditFlags.fromPartition, *auditFlags.partitions)
+	if err != nil {
+		return nil, err
+	}
+
+	dryRun := *f.dryRun
+
+	return func(ctx context.Context, chain *audit.Chain, rows laneMapRowInserter) (*audit.Tally, *aerospike.LaneFillReport, error) {
+		store, err := openLaneCoverageFiller(ctx, logger, tSettings, storeURL)
+		if err != nil {
+			return nil, nil, errors.NewStorageError("could not open the aerospike utxo store", err)
+		}
+
+		defer func() { _ = store.Close(ctx) }()
+
+		tally, report, err := store.FillLaneCoverage(ctx, chain, aerospike.LaneFillOptions{
+			LaneAuditOptions: aerospike.LaneAuditOptions{Partitions: partitions, Workers: *auditFlags.workers, Progress: partitionProgress(say, len(partitions))},
+			DryRun:           dryRun,
+			SentinelRow:      backfillSentinelRow(rows, chain),
+		})
+		if tally != nil {
+			namespace, set := aerospike.LaneAuditTarget(storeURL)
+			tally.Scope = append(tally.Scope, fmt.Sprintf("aerospike %s.%s partitions %d to %d", namespace, set, partitions[0], partitions[len(partitions)-1]))
+		}
+
+		return tally, report, err
+	}, nil
+}
+
+// backfillSentinelRow records the map row that lists lane 255 position 1 at the genesis block, the
+// position the fill gives a spent slot whose spender legacy pruning deleted. The row is
+// insert-only, so a run after one that wrote it writes nothing.
+func backfillSentinelRow(rows laneMapRowInserter, chain *audit.Chain) func(ctx context.Context) error {
+	return func(ctx context.Context) error {
+		if len(chain.Blocks) == 0 || chain.Blocks[0].Height != 0 {
+			return errors.NewProcessingError("the walk did not start at genesis, so it has no block for the row of lane %d position %d", lane.BackfillLane, lane.BackfillSlotSentinel)
+		}
+
+		built, err := lane.BuildMapRows(lane.BackfillLane, roaring64.BitmapOf(lane.BackfillSlotSentinel))
+		if err != nil {
+			return err
+		}
+
+		return rows.InsertLaneMapRows(ctx, chain.Blocks[0].ID, built)
+	}
 }
 
 // emptySegmentPlan is what a run records: the manifest header of the segment, whether an earlier
@@ -258,8 +376,9 @@ func finishEmptyManifest(path string, h backfill.Header) (lane.ConversionSegment
 	return m.Finish()
 }
 
-// runLaneConversion audits the whole store against the main chain and, when it needs nothing
-// numbered or filled, records an empty conversion segment at the best block and completes it.
+// runLaneConversion audits the whole store against the main chain, through a scan that may fill
+// records as it reads them (laneConversionScan), and, when nothing is left to number or fill,
+// records an empty conversion segment at the best block and completes it.
 func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAuditScan, opts laneConversionOptions, out io.Writer) error {
 	started := time.Now()
 
@@ -318,7 +437,7 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 	}
 
 	if len(gaps) > 0 {
-		return errors.NewProcessingError("the store needs %d kinds of record numbered or filled, which this build cannot do; nothing was recorded", len(gaps))
+		return errors.NewProcessingError("the store needs %d kinds of record numbered or filled, which this build cannot do; no segment was recorded", len(gaps))
 	}
 
 	if opts.dryRun {

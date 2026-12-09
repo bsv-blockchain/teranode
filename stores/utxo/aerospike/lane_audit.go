@@ -58,6 +58,15 @@ const laneAuditPartitionCount = 4096
 // position, and the slot of every spent output. It writes nothing. Stop teranode first, so the
 // counts are of one state.
 func AuditLaneCoverage(ctx context.Context, client *uaerospike.Client, namespace, set string, chain *audit.Chain, opts LaneAuditOptions) (*audit.Tally, error) {
+	return auditLaneCoverage(ctx, client, namespace, set, chain, opts, nil)
+}
+
+// laneRecordFill changes a scanned record and returns its bins as it left them, for the audit to
+// tally (FillLaneCoverage).
+type laneRecordFill func(ctx context.Context, rec *aerospike.Record) (aerospike.BinMap, error)
+
+// auditLaneCoverage is AuditLaneCoverage, with each record first handed to fill when it is not nil.
+func auditLaneCoverage(ctx context.Context, client *uaerospike.Client, namespace, set string, chain *audit.Chain, opts LaneAuditOptions, fill laneRecordFill) (*audit.Tally, error) {
 	seen := make(map[int]bool, len(opts.Partitions))
 
 	for _, partition := range opts.Partitions {
@@ -89,7 +98,7 @@ func AuditLaneCoverage(ctx context.Context, client *uaerospike.Client, namespace
 			defer wg.Done()
 
 			for partition := range jobs {
-				part, n, err := auditPartition(ctx, client, namespace, set, chain, partition)
+				part, n, err := auditPartition(ctx, client, namespace, set, chain, partition, fill)
 
 				mu.Lock()
 				total.Merge(part)
@@ -129,7 +138,7 @@ feed:
 }
 
 // auditPartition tallies the records of one partition.
-func auditPartition(ctx context.Context, client *uaerospike.Client, namespace, set string, chain *audit.Chain, partition int) (*audit.Tally, int64, error) {
+func auditPartition(ctx context.Context, client *uaerospike.Client, namespace, set string, chain *audit.Chain, partition int, fill laneRecordFill) (*audit.Tally, int64, error) {
 	tally := audit.NewTally(chain)
 
 	var scanned int64
@@ -159,6 +168,15 @@ func auditPartition(ctx context.Context, client *uaerospike.Client, namespace, s
 			}
 
 			scanned++
+
+			if fill != nil {
+				bins, err := fill(ctx, result.Record)
+				if err != nil {
+					return tally, scanned, errors.NewProcessingError("partition %d", partition, err)
+				}
+
+				result.Record.Bins = bins
+			}
 
 			if err := auditLaneRecord(namespace, set, result.Record, tally); err != nil {
 				return tally, scanned, errors.NewProcessingError("partition %d", partition, err)

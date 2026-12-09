@@ -187,19 +187,10 @@ func laneAuditScanFor(logger ulogger.Logger, tSettings *settings.Settings, f *la
 
 			namespace, set := aerospike.LaneAuditTarget(storeURL)
 
-			var done atomic.Int64
-
-			started := time.Now()
-
 			tally, err := aerospike.AuditLaneCoverage(ctx, client, namespace, set, chain, aerospike.LaneAuditOptions{
 				Partitions: partitions,
 				Workers:    *f.workers,
-				Progress: func(_ int, scanned int64) {
-					if n := done.Add(1); n%256 == 0 || int(n) == len(partitions) {
-						say(fmt.Sprintf("scanned %d of %d partitions, %d records, %.0f records a second\n",
-							n, len(partitions), scanned, float64(scanned)/time.Since(started).Seconds()))
-					}
-				},
+				Progress:   partitionProgress(say, len(partitions)),
 			})
 			if tally != nil {
 				tally.Scope = append(tally.Scope, fmt.Sprintf("aerospike %s.%s partitions %d to %d", namespace, set, partitions[0], partitions[len(partitions)-1]))
@@ -233,6 +224,20 @@ func laneAuditScanFor(logger ulogger.Logger, tSettings *settings.Settings, f *la
 
 	default:
 		return nil, errors.NewConfigurationError("%s reads an aerospike or utxoset utxostore, not %s", laneAuditCommand, storeURL.Scheme)
+	}
+}
+
+// partitionProgress says a line after every 256 partitions scanned and after the last.
+func partitionProgress(say func(string), total int) func(partition int, scanned int64) {
+	var done atomic.Int64
+
+	started := time.Now()
+
+	return func(_ int, scanned int64) {
+		if n := done.Add(1); n%256 == 0 || int(n) == total {
+			say(fmt.Sprintf("scanned %d of %d partitions, %d records, %.0f records a second\n",
+				n, total, scanned, float64(scanned)/time.Since(started).Seconds()))
+		}
 	}
 }
 

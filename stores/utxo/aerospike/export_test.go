@@ -6,6 +6,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
@@ -207,4 +208,19 @@ func (s *Store) ExternalParentOutputsForTest(ctx context.Context, hash chainhash
 	}
 
 	return outputs.tx(), nil
+}
+
+// LaneAuditBins are the bins the conversion's scan reads of each record.
+var LaneAuditBins = laneAuditBins
+
+// FillLaneRecordForTest runs the conversion's fill on one record as rec holds it, read with
+// LaneAuditBins, and returns what the fill counted.
+func (s *Store) FillLaneRecordForTest(ctx context.Context, rec *aerospike.Record, sentinelRow func(context.Context) error) (map[LaneFillCount]int64, error) {
+	f := &laneFill{s: s, opts: LaneFillOptions{SentinelRow: sentinelRow}, report: &LaneFillReport{Counts: map[LaneFillCount]int64{}}}
+
+	if _, err := f.record(ctx, rec); err != nil {
+		return nil, err
+	}
+
+	return f.report.Counts, nil
 }

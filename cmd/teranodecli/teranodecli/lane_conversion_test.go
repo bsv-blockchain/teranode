@@ -15,7 +15,9 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/settings"
 	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
+	"github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lane/audit"
@@ -349,4 +351,96 @@ func TestLaneConversionExecuteChecksItsFlags(t *testing.T) {
 
 	require.ErrorContains(t, execute([]string{"x"}), "takes no arguments")
 	require.ErrorContains(t, execute(nil), "needs --manifest")
+}
+
+// The genesis row for lane 255 position 1 is written once, a repeat writes nothing, and a store
+// holding it still completes: genesis then counts as a block with rows.
+func TestBackfillSentinelRow(t *testing.T) {
+	c := newLaneConversionHarness(t)
+
+	walked, _, err := audit.WalkMainChain(c.ctx, c.chain, 0)
+	require.NoError(t, err)
+
+	write := backfillSentinelRow(c.chain, walked)
+	require.NoError(t, write(c.ctx))
+	require.NoError(t, write(c.ctx), "a repeat writes the same row")
+
+	rows, err := c.chain.LaneMapRows(c.ctx, walked.Blocks[0].ID)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, lane.BackfillLane, rows[0].Lane)
+	require.Equal(t, lane.BackfillSlotSentinel, rows[0].First)
+	require.Equal(t, lane.BackfillSlotSentinel, rows[0].Last)
+
+	out, err := c.run(c.chain, c.scan(), "manifest", false)
+	require.NoError(t, err, out)
+	require.True(t, c.finished())
+
+	err = backfillSentinelRow(c.chain, &audit.Chain{Blocks: []audit.Block{{ID: 9, Height: 5}}, FromHeight: 5})(c.ctx)
+	require.ErrorContains(t, err, "did not start at genesis")
+}
+
+// fakeFiller records the fill's options and hands back a tally.
+type fakeFiller struct {
+	opts   aerospike.LaneFillOptions
+	closed bool
+}
+
+func (f *fakeFiller) FillLaneCoverage(ctx context.Context, chain *audit.Chain, opts aerospike.LaneFillOptions) (*audit.Tally, *aerospike.LaneFillReport, error) {
+	f.opts = opts
+
+	if err := opts.SentinelRow(ctx); err != nil {
+		return nil, nil, err
+	}
+
+	return audit.NewTally(chain), &aerospike.LaneFillReport{DryRun: opts.DryRun, Counts: map[aerospike.LaneFillCount]int64{aerospike.FillSlotSentinel: 1}}, nil
+}
+
+func (f *fakeFiller) Close(context.Context) error {
+	f.closed = true
+	return nil
+}
+
+// On Aerospike the conversion's scan is the fill over every partition, dry or not as the flag
+// says, writing its genesis row through the blockchain store; on utxoset it only reads.
+func TestLaneConversionScanFor(t *testing.T) {
+	c := newLaneConversionHarness(t)
+
+	walked, _, err := audit.WalkMainChain(c.ctx, c.chain, 0)
+	require.NoError(t, err)
+
+	filler := &fakeFiller{}
+	was := openLaneCoverageFiller
+	openLaneCoverageFiller = func(context.Context, ulogger.Logger, *settings.Settings, *url.URL) (laneCoverageFiller, error) {
+		return filler, nil
+	}
+	t.Cleanup(func() { openLaneCoverageFiller = was })
+
+	tSettings := *c.settings
+	tSettings.UtxoStore.UtxoStore = &url.URL{Scheme: "aerospike", Host: "localhost:3000", Path: "/test", RawQuery: "set=utxo"}
+
+	f := registerLaneConversionFlags(flag.NewFlagSet(laneConversionCommand, flag.ContinueOnError))
+	*f.dryRun = true
+
+	scan, err := laneConversionScanFor(ulogger.TestLogger{}, &tSettings, f, func(string) {})
+	require.NoError(t, err)
+
+	tally, report, err := scan(c.ctx, walked, c.chain)
+	require.NoError(t, err)
+	require.NotNil(t, tally)
+	require.True(t, filler.opts.DryRun)
+	require.Len(t, filler.opts.Partitions, 4096)
+	require.True(t, filler.closed)
+
+	var out bytes.Buffer
+	require.NoError(t, report.Write(&out))
+	require.Equal(t, "fill (dry run, nothing written): "+string(aerospike.FillSlotSentinel)+": 1\n", out.String())
+
+	rows, err := c.chain.LaneMapRows(c.ctx, walked.Blocks[0].ID)
+	require.NoError(t, err)
+	require.Len(t, rows, 1, "the row went to the blockchain store the scan was given")
+
+	tSettings.UtxoStore.UtxoStore = &url.URL{Scheme: "sqlite"}
+	_, err = laneConversionScanFor(ulogger.TestLogger{}, &tSettings, f, func(string) {})
+	require.ErrorContains(t, err, "not sqlite")
 }
