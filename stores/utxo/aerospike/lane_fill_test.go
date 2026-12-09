@@ -493,6 +493,25 @@ func TestFillLaneCoverage(t *testing.T) {
 		_, err := store.FillLaneRecordForTest(ctx, rec, nil)
 		require.ErrorContains(t, err, "is gone since the scan read it")
 	})
+
+	t.Run("a record gone before its fill is written fails the run", func(t *testing.T) {
+		// A slot to fill and nothing else to read, so the write is refused and the re-read finds none.
+		parent := laneParent(t, 18, 1)
+		create(parent, utxo.WithLanePosition(lane.Pack(7, 80)), stub)
+		spender := laneChild(t, parent, 0)
+		create(spender, utxo.WithLanePosition(lane.Pack(7, 81)), utxo.WithParentLanePositions([]uint64{lane.Pack(7, 80)}))
+		spend(spender, lane.None)
+
+		key := recordKey(t, store, parent, 0)
+		rec, aErr := client.Get(nil, key, teranode_aerospike.LaneAuditBins...)
+		require.NoError(t, aErr)
+
+		_, aErr = client.Delete(nil, key)
+		require.NoError(t, aErr)
+
+		_, err := store.FillLaneRecordForTest(ctx, rec, nil)
+		require.ErrorContains(t, err, "is gone since the scan read it")
+	})
 }
 
 func slotBytes(positions ...uint64) []byte {
