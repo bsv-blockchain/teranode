@@ -1222,6 +1222,14 @@ func TestMinedStepStrictRefusals(t *testing.T) {
 			require.NoError(t, err)
 			require.False(t, meta.Invalid, "a refusal never marks the block invalid")
 
+			// With the fault still in place, the retry refuses again and leaves the same state.
+			cachedWithSubtrees(t, f)
+			require.Error(t, f.bv.setTxMinedStatus(ctx, f.block.Hash()))
+			require.Equal(t, before+2*c.n, lane.StrictRefusals(laneBlockValidationService, lane.StrictMinedStep, c.reason))
+			require.False(t, blockMined(t, f))
+			require.Zero(t, stores.inserts.Load())
+			require.Zero(t, stores.bitmapsWrites.Load())
+
 			if repair == nil {
 				return
 			}
