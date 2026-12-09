@@ -7,7 +7,6 @@ import (
 	"io"
 	"math"
 	"net/url"
-	"runtime"
 	"testing"
 	"time"
 
@@ -310,14 +309,6 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 	require.Equal(t, map[uint8]int64{3: 17, lane.CoinbaseLane: 1}, tally.Lanes)
 	require.Equal(t, int64(14), tally.Faults())
 
-	// A scan of one partition starts one worker, however many it is given.
-	before := runtime.NumGoroutine()
-	running := 0
-	_, err = teranode_aerospike.AuditLaneCoverage(ctx, client, namespace, set, audit.NewChain(nil, 0),
-		teranode_aerospike.LaneAuditOptions{Partitions: []int{0}, Workers: 10_000, External: blobs, Progress: func(int, int64) { running = runtime.NumGoroutine() }})
-	require.NoError(t, err)
-	require.Less(t, running, before+100, "workers started beyond the one partition")
-
 	// An external transaction the audit cannot read stops it: with no store to read from, and with
 	// a read that fails other than by finding nothing.
 	for _, blobsFor := range []struct {
@@ -384,5 +375,17 @@ func TestAuditLaneCoverageRefusesBadPartitions(t *testing.T) {
 	for _, partitions := range [][]int{{-1}, {4096}, {4, 4}} {
 		_, err := teranode_aerospike.AuditLaneCoverage(context.Background(), nil, "test", "txmeta", chain, teranode_aerospike.LaneAuditOptions{Partitions: partitions})
 		require.ErrorContains(t, err, "out of range or listed twice", "partitions %v", partitions)
+	}
+}
+
+// A scan starts as many workers as it is given, at least one, and no more than its partitions.
+func TestLaneAuditWorkerCount(t *testing.T) {
+	for _, c := range []struct{ workers, partitions, want int }{
+		{workers: 8, partitions: 4096, want: 8},
+		{workers: 10_000, partitions: 1, want: 1},
+		{workers: 0, partitions: 3, want: 1},
+		{workers: -2, partitions: 3, want: 1},
+	} {
+		require.Equal(t, c.want, teranode_aerospike.LaneAuditWorkerCount(c.workers, c.partitions), "%+v", c)
 	}
 }
