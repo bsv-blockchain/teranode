@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/go-bt/v2"
@@ -208,6 +209,14 @@ func (s *Store) ExternalParentOutputsForTest(ctx context.Context, hash chainhash
 	}
 
 	return outputs.tx(), nil
+}
+
+// SetSentinelRowTimeout lowers how long the fill waits for its genesis row, and returns the restore.
+func SetSentinelRowTimeout(d time.Duration) (restore func()) {
+	was := sentinelRowTimeout
+	sentinelRowTimeout = d
+
+	return func() { sentinelRowTimeout = was }
 }
 
 // LaneAuditBins are the bins the conversion's scan reads of each record.

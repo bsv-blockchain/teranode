@@ -3,19 +3,15 @@ package aerospike_test
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"net/url"
 	"testing"
-	"time"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
-	"github.com/bsv-blockchain/teranode/stores/blob/memory"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	teranode_aerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
-	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lane/audit"
 	"github.com/bsv-blockchain/teranode/util/test"
@@ -26,24 +22,11 @@ import (
 // One record of every kind the audit counts, in a set of its own, plus one record the store's own
 // create wrote, so the audit reads the bin formats the store writes. Block 11 is the main chain.
 func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
-	tSettings := test.CreateBaseTestSettings(t)
-	client, _, ctx, cleanup, sharedURL := initAerospikeWithURL(t, tSettings, ulogger.TestLogger{}, nil)
-	t.Cleanup(cleanup)
-
-	set := fmt.Sprintf("laneaudit%d", time.Now().UnixNano()%1_000_000_000)
-
-	storeURL := *sharedURL
-	query := storeURL.Query()
-	query.Set("set", set)
-	storeURL.RawQuery = query.Encode()
-
-	store, err := teranode_aerospike.New(ctx, ulogger.TestLogger{}, tSettings, &storeURL)
-	require.NoError(t, err)
-	store.SetExternalStore(memory.New())
-	store.LeaveSharedClientOpenOnClose()
+	client, store, ctx, storeURL := initAerospikeOnOwnSet(t, test.CreateBaseTestSettings(t))
+	set := store.GetName()
 
 	fixtures := newTxFixtures(t)
-	_, err = store.Create(ctx, fixtures.tx, 100,
+	_, err := store.Create(ctx, fixtures.tx, 100,
 		utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 11, BlockHeight: 100}),
 		utxo.WithLanePosition(lane.Pack(3, 77)))
 	require.NoError(t, err)
@@ -117,7 +100,7 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 		partitions[i] = i
 	}
 
-	namespace, gotSet := teranode_aerospike.LaneAuditTarget(&storeURL)
+	namespace, gotSet := teranode_aerospike.LaneAuditTarget(storeURL)
 	require.Equal(t, set, gotSet)
 
 	var progressed int
@@ -174,27 +157,14 @@ func TestAuditLaneCoverageRefusesBadPartitions(t *testing.T) {
 }
 
 // A store written at shadow by its own creates, spends and mined step needs nothing numbered, so an
-// empty segment may complete it. A conflict restore unspends and spends again without the
-// spender's position, which leaves the slot empty and blocks completion.
+// empty segment may complete it. A spend made without the spender's position, as one at off is,
+// leaves the slot empty and blocks completion.
 func TestAuditLaneCoverageOfAStoreSyncedAtShadow(t *testing.T) {
-	tSettings := test.CreateBaseTestSettings(t)
-	client, _, ctx, cleanup, sharedURL := initAerospikeWithURL(t, tSettings, ulogger.TestLogger{}, nil)
-	t.Cleanup(cleanup)
-
-	set := fmt.Sprintf("lanecomplete%d", time.Now().UnixNano()%1_000_000_000)
-
-	storeURL := *sharedURL
-	query := storeURL.Query()
-	query.Set("set", set)
-	storeURL.RawQuery = query.Encode()
-
-	store, err := teranode_aerospike.New(ctx, ulogger.TestLogger{}, tSettings, &storeURL)
-	require.NoError(t, err)
-	store.SetExternalStore(memory.New())
-	store.LeaveSharedClientOpenOnClose()
+	client, store, ctx, storeURL := initAerospikeOnOwnSet(t, test.CreateBaseTestSettings(t))
+	set := store.GetName()
 
 	parent := laneParent(t, 61, 2)
-	_, err = store.Create(ctx, parent, 100, utxo.WithLanePosition(lane.Pack(3, 5)), utxo.WithParentLanePositions([]uint64{lane.Pack(2, 1)}))
+	_, err := store.Create(ctx, parent, 100, utxo.WithLanePosition(lane.Pack(3, 5)), utxo.WithParentLanePositions([]uint64{lane.Pack(2, 1)}))
 	require.NoError(t, err)
 
 	child := laneChild(t, parent, 0, 1)
@@ -212,7 +182,7 @@ func TestAuditLaneCoverageOfAStoreSyncedAtShadow(t *testing.T) {
 		partitions[i] = i
 	}
 
-	namespace, _ := teranode_aerospike.LaneAuditTarget(&storeURL)
+	namespace, _ := teranode_aerospike.LaneAuditTarget(storeURL)
 
 	gaps := func() (*audit.Tally, []audit.Gap) {
 		tally, err := teranode_aerospike.AuditLaneCoverage(ctx, client, namespace, set,
@@ -234,7 +204,7 @@ func TestAuditLaneCoverageOfAStoreSyncedAtShadow(t *testing.T) {
 	require.Equal(t, int64(2), tally.Counts[audit.SlotPosition], "both spent slots hold the spender's position")
 	require.Equal(t, int64(2), tally.Counts[audit.CoverCovered])
 
-	// The conflict restore: unspend, then spend again without the spender's position.
+	// Unspend, then spend again without the spender's position.
 	require.NoError(t, store.Unspend(ctx, spends))
 	_, err = store.Spend(ctx, child, 101)
 	require.NoError(t, err)

@@ -12,41 +12,15 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/settings"
-	"github.com/bsv-blockchain/teranode/stores/blob/memory"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	teranode_aerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
-	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lane/audit"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
 	"github.com/stretchr/testify/require"
 )
-
-// laneFillStore is a store at shadow on a set of its own, so a fill scan reads and writes only the
-// test's records.
-func laneFillStore(t *testing.T) (*uaerospike.Client, *teranode_aerospike.Store, context.Context) {
-	t.Helper()
-
-	tSettings := test.CreateBaseTestSettings(t)
-	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
-
-	client, _, ctx, cleanup, sharedURL := initAerospikeWithURL(t, tSettings, ulogger.TestLogger{}, nil)
-	t.Cleanup(cleanup)
-
-	storeURL := *sharedURL
-	query := storeURL.Query()
-	query.Set("set", fmt.Sprintf("lanefill%d", time.Now().UnixNano()%1_000_000_000))
-	storeURL.RawQuery = query.Encode()
-
-	store, err := teranode_aerospike.New(ctx, ulogger.TestLogger{}, tSettings, &storeURL)
-	require.NoError(t, err)
-	store.SetExternalStore(memory.New())
-	store.LeaveSharedClientOpenOnClose()
-
-	return client, store, ctx
-}
 
 // spendingTx spends output 0 of each parent.
 func spendingTx(t *testing.T, parents ...*bt.Tx) *bt.Tx {
@@ -68,7 +42,10 @@ func spendingTx(t *testing.T, parents ...*bt.Tx) *bt.Tx {
 // a repeat writes nothing.
 func TestFillLaneCoverage(t *testing.T) {
 	// Not parallel: it lowers the parent copy limit, which every create in the package reads.
-	client, store, ctx := laneFillStore(t)
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+
+	client, store, ctx, _ := initAerospikeOnOwnSet(t, tSettings)
 	batch := store.GetUtxoBatchSize()
 
 	// Every parent below spends an output no store holds, so it carries a copy of its own.
@@ -414,6 +391,54 @@ func TestFillLaneCoverage(t *testing.T) {
 
 		v, _ := recordBin(t, client, store, parent, 0, fields.SpendingLanePositions)
 		require.Equal(t, []uint64{moved}, slotLanes(t, v), "the stale read did not overwrite the slot")
+	})
+
+	t.Run("a fill keeps the record's expiration", func(t *testing.T) {
+		parent := laneParent(t, 13, 1)
+		create(parent, utxo.WithLanePosition(lane.Pack(7, 50)), stub)
+		spender := laneChild(t, parent, 0)
+		create(spender, utxo.WithLanePosition(lane.Pack(7, 51)), utxo.WithParentLanePositions([]uint64{lane.Pack(7, 50)}))
+		spend(spender, lane.None)
+
+		key := recordKey(t, store, parent, 0)
+		policy := aerospike.NewWritePolicy(0, 7200)
+		_, aErr := client.Operate(policy, key, aerospike.TouchOp())
+		require.NoError(t, aErr)
+
+		rec, aErr := client.Get(nil, key, teranode_aerospike.LaneAuditBins...)
+		require.NoError(t, aErr)
+
+		counts, err := store.FillLaneRecordForTest(ctx, rec, nil)
+		require.NoError(t, err)
+		require.Equal(t, int64(1), counts[teranode_aerospike.FillSlotSpender])
+
+		after, aErr := client.Get(nil, key, fields.SpendingLanePositions.String())
+		require.NoError(t, aErr)
+		require.Equal(t, []uint64{lane.Pack(7, 51)}, slotLanes(t, after.Bins[fields.SpendingLanePositions.String()]))
+		require.LessOrEqual(t, after.Expiration, uint32(7200), "the fill's write left the expiration as it was")
+		require.Positive(t, after.Expiration)
+	})
+
+	t.Run("a genesis row write that does not finish fails the run", func(t *testing.T) {
+		t.Cleanup(teranode_aerospike.SetSentinelRowTimeout(50 * time.Millisecond))
+
+		parent := laneParent(t, 14, 1)
+		create(parent, utxo.WithLanePosition(lane.Pack(7, 60)), stub)
+		spend(laneChild(t, parent, 0), lane.None)
+
+		key := recordKey(t, store, parent, 0)
+		rec, aErr := client.Get(nil, key, teranode_aerospike.LaneAuditBins...)
+		require.NoError(t, aErr)
+
+		// A row write held on a lock elsewhere, until its deadline.
+		_, err := store.FillLaneRecordForTest(ctx, rec, func(rowCtx context.Context) error {
+			<-rowCtx.Done()
+			return rowCtx.Err()
+		})
+		require.ErrorContains(t, err, "deadline exceeded")
+
+		_, filled := recordBin(t, client, store, parent, 0, fields.SpendingLanePositions)
+		require.False(t, filled, "no slot names a row that was not written")
 	})
 }
 

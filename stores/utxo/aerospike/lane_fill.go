@@ -9,6 +9,7 @@ import (
 	"maps"
 	"sort"
 	"sync"
+	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
@@ -56,6 +57,11 @@ const (
 // FillRecordChanged counts records the fill left as they were because each of its attempts found
 // the record changed since it was read.
 const FillRecordChanged LaneFillCount = "record: not written, it changed while being filled"
+
+// sentinelRowTimeout bounds the SentinelRow call. Every scan worker that needs the row waits for
+// it, so a write held on a lock elsewhere fails the run, which can then run again, rather than
+// stalling it. A variable so a test can lower it.
+var sentinelRowTimeout = time.Minute
 
 // fillAttempts is how many times the fill reads and writes one record before it counts it as
 // FillRecordChanged. Only an owed move the fill itself made on another record changes a record
@@ -848,7 +854,10 @@ func (f *laneFill) writeSentinelRow(ctx context.Context) error {
 		return errors.NewProcessingError("[lane fill] a slot needs lane 255 position 1, and the run has no writer for its genesis row")
 	}
 
-	if err := f.opts.SentinelRow(ctx); err != nil {
+	rowCtx, cancel := context.WithTimeout(ctx, sentinelRowTimeout)
+	defer cancel()
+
+	if err := f.opts.SentinelRow(rowCtx); err != nil {
 		return errors.NewStorageError("[lane fill] recording the genesis row for lane 255 position 1", err)
 	}
 

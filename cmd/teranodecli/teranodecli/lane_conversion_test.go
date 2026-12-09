@@ -444,3 +444,43 @@ func TestLaneConversionScanFor(t *testing.T) {
 	_, err = laneConversionScanFor(ulogger.TestLogger{}, &tSettings, f, func(string) {})
 	require.ErrorContains(t, err, "not sqlite")
 }
+
+// A dry run whose fill would write the genesis row audits genesis as holding it, as a real run
+// leaves it, and writes nothing; a real run's report changes nothing.
+func TestConversionScanThenListsTheDryRunGenesisRow(t *testing.T) {
+	c := newLaneConversionHarness(t)
+
+	walked, _, err := audit.WalkMainChain(c.ctx, c.chain, 0)
+	require.NoError(t, err)
+
+	genesis := walked.Blocks[0].ID
+
+	for _, dryRun := range []bool{true, false} {
+		src := &dryRunRows{laneConversionChain: c.chain}
+		scan := func(_ context.Context, chain *audit.Chain, _ laneMapRowInserter) (*audit.Tally, *aerospike.LaneFillReport, error) {
+			return audit.NewTally(chain), &aerospike.LaneFillReport{DryRun: dryRun, Counts: map[aerospike.LaneFillCount]int64{aerospike.FillSlotSentinel: 1}}, nil
+		}
+
+		var out bytes.Buffer
+
+		stopped := false
+		tally, err := conversionScanThen(scan, c.chain, src, func() { stopped = true }, &out)(c.ctx, walked)
+		require.NoError(t, err)
+		require.True(t, stopped)
+		require.Contains(t, out.String(), string(aerospike.FillSlotSentinel))
+
+		_, err = audit.Compare(c.ctx, src, tally, 0)
+		require.NoError(t, err)
+
+		if dryRun {
+			require.Equal(t, int64(3), tally.Counts[audit.BlocksWithRows], "genesis counts as a block with rows")
+			require.Zero(t, tally.Counts[audit.BlocksBefore])
+		} else {
+			require.Equal(t, int64(1), tally.Counts[audit.BlocksBefore], "a real run's row is the store's own")
+		}
+
+		stored, err := c.chain.LaneMapRows(c.ctx, genesis)
+		require.NoError(t, err)
+		require.Empty(t, stored, "nothing was written")
+	}
+}

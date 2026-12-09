@@ -146,21 +146,9 @@ func laneConversionExecute(logger ulogger.Logger, tSettings *settings.Settings, 
 			return errors.NewStorageError("could not open the blockchain store", err)
 		}
 
-		// The progress lines are all out before the fill's counts, and both before the report.
-		scanThenFlush := func(ctx context.Context, walked *audit.Chain) (*audit.Tally, error) {
-			tally, report, err := scan(ctx, walked, chain)
-			stopProgress()
+		src := &dryRunRows{laneConversionChain: chain}
 
-			if report != nil {
-				if wErr := report.Write(out); wErr != nil && err == nil {
-					err = wErr
-				}
-			}
-
-			return tally, err
-		}
-
-		return runLaneConversion(ctx, chain, scanThenFlush, laneConversionOptions{manifest: *f.manifest, dryRun: *f.dryRun, samples: *f.samples}, out)
+		return runLaneConversion(ctx, src, conversionScanThen(scan, chain, src, stopProgress, out), laneConversionOptions{manifest: *f.manifest, dryRun: *f.dryRun, samples: *f.samples}, out)
 	}
 }
 
@@ -246,16 +234,67 @@ func laneConversionScanFor(logger ulogger.Logger, tSettings *settings.Settings, 
 	}, nil
 }
 
+// conversionScanThen runs the conversion's scan, writing the genesis row through chain, then waits
+// for the progress lines and prints the fill's counts. On a dry run whose fill would have written
+// the genesis row, it lists that row in src, so the audit counts genesis as a real run leaves it.
+func conversionScanThen(scan laneConversionScan, chain laneMapRowInserter, src *dryRunRows, stopProgress func(), out io.Writer) laneAuditScan {
+	return func(ctx context.Context, walked *audit.Chain) (*audit.Tally, error) {
+		tally, report, err := scan(ctx, walked, chain)
+		stopProgress()
+
+		if report == nil {
+			return tally, err
+		}
+
+		if wErr := report.Write(out); wErr != nil && err == nil {
+			err = wErr
+		}
+
+		if report.DryRun && report.Counts[aerospike.FillSlotSentinel] > 0 && len(walked.Blocks) > 0 {
+			src.sentinelAt(walked.Blocks[0].ID)
+		}
+
+		return tally, err
+	}
+}
+
+// dryRunRows is the blockchain store as the conversion reads it. After sentinelAt, a block with no
+// rows of its own reads as holding the genesis row for lane 255 position 1, which a dry run's fill
+// would have written there.
+type dryRunRows struct {
+	laneConversionChain
+	sentinel  bool
+	genesisID uint32
+}
+
+func (d *dryRunRows) sentinelAt(genesisID uint32) {
+	d.sentinel, d.genesisID = true, genesisID
+}
+
+func (d *dryRunRows) LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, error) {
+	rows, err := d.laneConversionChain.LaneMapRows(ctx, blockID)
+	if err != nil || !d.sentinel || blockID != d.genesisID || len(rows) > 0 {
+		return rows, err
+	}
+
+	return sentinelMapRows()
+}
+
+// sentinelMapRows is the map row that lists lane 255 position 1.
+func sentinelMapRows() ([]lane.MapRow, error) {
+	return lane.BuildMapRows(lane.BackfillLane, roaring64.BitmapOf(lane.BackfillSlotSentinel))
+}
+
 // backfillSentinelRow records the map row that lists lane 255 position 1 at the genesis block, the
-// position the fill gives a spent slot whose spender legacy pruning deleted. The row is
-// insert-only, so a run after one that wrote it writes nothing.
+// position the fill gives a spent slot whose spender has no record. The row is insert-only, so a
+// run after one that wrote it writes nothing.
 func backfillSentinelRow(rows laneMapRowInserter, chain *audit.Chain) func(ctx context.Context) error {
 	return func(ctx context.Context) error {
 		if len(chain.Blocks) == 0 || chain.Blocks[0].Height != 0 {
 			return errors.NewProcessingError("the walk did not start at genesis, so it has no block for the row of lane %d position %d", lane.BackfillLane, lane.BackfillSlotSentinel)
 		}
 
-		built, err := lane.BuildMapRows(lane.BackfillLane, roaring64.BitmapOf(lane.BackfillSlotSentinel))
+		built, err := sentinelMapRows()
 		if err != nil {
 			return err
 		}
