@@ -113,6 +113,9 @@ func (u *BlockValidation) writeMinedProofFile(ctx context.Context, block *model.
 
 	// The block persister promotes the proof file after every subtree file, so the first subtree
 	// file stands for them all. It is lowered to the deletion height a rewritten lane bitmaps file is.
+	// A block that shares its first subtree with a persisted block finds it permanent and keeps its
+	// proof file for good, even if the block never reaches the main chain: a small file kept too
+	// long, never one deleted too early.
 	if err = u.keepLaneFileWithSubtree(ctx, block.Subtrees[0], hash, fileformat.FileTypeLaneProof, u.rewrittenLaneBitmapsDAH(block)); err != nil {
 		return errors.NewStorageError("[setTxMined][%s] keeping the block's proof file as long as its subtree files", hash.String(), err)
 	}
