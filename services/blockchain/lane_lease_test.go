@@ -849,6 +849,27 @@ func TestLaneLeaseOpenChecksTheHolderStopAgainstTheServiceClose(t *testing.T) {
 					require.Equal(t, want, testutil.ToFloat64(prometheusBlockchainLaneLeaseTimingMismatches.WithLabelValues(side, reason)), "%s %s", side, reason)
 				}
 			}
+
+			if tt.refusedBy == "" {
+				return
+			}
+
+			// The allocator retries a refused open with the refusal still in place: the service's
+			// takes nothing again, and the holder's closes a second lease, on another lane.
+			_, _, err = c.OpenLaneLease(ctx, "holder-timings")
+			require.True(t, errors.Is(err, errors.ErrConfiguration), "got %v", err)
+
+			var lanesUsed int
+
+			require.NoError(t, server.store.GetDB().QueryRow(`SELECT COUNT(*) FROM lane_lease`).Scan(&leases))
+			require.NoError(t, server.store.GetDB().QueryRow(`SELECT COUNT(*) FROM lane_close WHERE kind = 'clean' AND settles_last_taken IS NULL`).Scan(&cleans))
+			require.NoError(t, server.store.GetDB().QueryRow(`SELECT COUNT(DISTINCT lane) FROM lane_lease`).Scan(&lanesUsed))
+
+			if tt.refusedBy == "service" {
+				require.Equal(t, 0, leases, "a repeated refusal by the service takes no lease either")
+			} else {
+				require.Equal(t, []int{2, 2, 2}, []int{leases, cleans, lanesUsed}, "each refused lease is closed clean, and the retry spends another lane (bsv-blockchain/teranode#2517)")
+			}
 		})
 	}
 }

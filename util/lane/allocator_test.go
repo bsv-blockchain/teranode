@@ -442,6 +442,21 @@ func TestAllocatorAwaitGrant(t *testing.T) {
 		require.NotContains(t, err.Error(), "blockchain service down", "the open's old failure is not named")
 	})
 
+	t.Run("a grant that lands as the wait runs out", func(t *testing.T) {
+		src := newFakeLeases(10)
+		a := newTestAllocator(t, src, quiet, nil)
+		require.NoError(t, a.AwaitGrant(context.Background(), 5*time.Second))
+
+		// The state a timer that fires between the open's publish and the loop clearing the old
+		// cause would read.
+		a.mu.Lock()
+		a.lastErr = errors.NewServiceUnavailableError("blockchain service down")
+		err := a.waitOverLocked(time.Second)
+		a.mu.Unlock()
+
+		require.NoError(t, err, "the grant is there, so the wait succeeds")
+	})
+
 	t.Run("first open still in flight", func(t *testing.T) {
 		src := &hangingLeases{fakeLeases: newFakeLeases(10)}
 		src.hangOpens.Store(1)

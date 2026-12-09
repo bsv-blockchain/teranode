@@ -249,17 +249,28 @@ func (a *Allocator) AwaitGrant(ctx context.Context, wait time.Duration) error {
 		case <-changed:
 		case <-timer.C:
 			a.mu.Lock()
-			lastErr := a.lastErr
-			a.mu.Unlock()
+			defer a.mu.Unlock()
 
-			if lastErr == nil {
-				return errors.NewServiceUnavailableError("[lane] %s got no lane grant within %s", a.holder, wait)
-			}
-
-			return errors.NewServiceUnavailableError("[lane] %s got no lane grant within %s", a.holder, wait, lastErr)
+			return a.waitOverLocked(wait)
 		case <-ctx.Done():
 			return errors.NewServiceUnavailableError("[lane] %s got no lane grant before the caller gave up", a.holder, ctx.Err())
 		}
+	}
+}
+
+// waitOverLocked is AwaitGrant's answer once its wait runs out. It reads the state again under the
+// lock, so a grant that landed as the timer fired still counts. Otherwise it names the last failed
+// request the loop recorded, if there is one.
+func (a *Allocator) waitOverLocked(wait time.Duration) error {
+	switch {
+	case a.released:
+		return errors.NewServiceUnavailableError("[lane] %s has released its lane lease", a.holder)
+	case a.canTakeLocked() && a.withinStopLocked():
+		return nil
+	case a.lastErr == nil:
+		return errors.NewServiceUnavailableError("[lane] %s got no lane grant within %s", a.holder, wait)
+	default:
+		return errors.NewServiceUnavailableError("[lane] %s got no lane grant within %s", a.holder, wait, a.lastErr)
 	}
 }
 
