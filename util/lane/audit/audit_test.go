@@ -32,7 +32,8 @@ func TestTallyClassifiesARecord(t *testing.T) {
 		{"coinbase at its block", Record{Coinbase: true, Own: lane.CoinbasePosition(11), BlockIDs: []uint32{11}}, OwnCoinbaseLane, CoverQueued},
 		{"coinbase naming another block", Record{Coinbase: true, Own: lane.CoinbasePosition(11), BlockIDs: []uint32{12}}, OwnCoinbaseLaneWrong, CoverNoOwn},
 		{"coinbase lane on a non-coinbase", Record{Own: lane.CoinbasePosition(11), BlockIDs: []uint32{11}}, OwnCoinbaseLaneNotCB, CoverNoOwn},
-		{"coinbase in another lane", Record{Coinbase: true, Own: lane.Pack(3, 7), BlockIDs: []uint32{11}}, OwnCoinbaseElsewhere, CoverCoinbase}}
+		{"coinbase in another lane", Record{Coinbase: true, Own: lane.Pack(3, 7), BlockIDs: []uint32{11}}, OwnCoinbaseElsewhere, CoverCoinbase},
+	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
