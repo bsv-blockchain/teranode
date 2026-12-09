@@ -52,7 +52,7 @@ func (s *quickLaneSource) Next(context.Context) (uint64, error) {
 
 // quickLaneStore is a UTXO store the quick-validation lane tests run on. outpointOnly is the
 // block's below-checkpoint mode on that store: utxoset nets the block (BV-QUICK-032); Aerospike
-// does not support outpoint-only spends, so it takes the ordinary quick path.
+// spends by outpoint only there, and its other rows take the ordinary quick path.
 type quickLaneStore struct {
 	name         string
 	outpointOnly bool
@@ -63,6 +63,14 @@ func quickLaneStores() []quickLaneStore {
 	return []quickLaneStore{
 		{name: "utxoset", outpointOnly: true, open: openQuickLaneUtxoset},
 		{name: "aerospike udf", open: func(t *testing.T, s *settings.Settings) utxo.Store { return openQuickLaneAerospike(t, s, false) }},
+		{name: "aerospike outpoint only", outpointOnly: true, open: func(t *testing.T, s *settings.Settings) utxo.Store {
+			store := openQuickLaneAerospike(t, s, false)
+			if !utxo.OutpointOnlySpendReady(store) {
+				t.Skip("the server's mod-teranode does not skip the utxo hash, so the node never spends by outpoint")
+			}
+
+			return store
+		}},
 		{name: "aerospike native", open: func(t *testing.T, s *settings.Settings) utxo.Store { return openQuickLaneAerospike(t, s, true) }},
 		{name: "aerospike one at a time", open: func(t *testing.T, s *settings.Settings) utxo.Store {
 			return listRefusingStore{openQuickLaneAerospike(t, s, false)}
