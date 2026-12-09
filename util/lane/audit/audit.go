@@ -57,20 +57,22 @@ const (
 
 // Whether the audit can check a record's own position against the map rows.
 const (
-	CoverUnmined   Count = "rows check: not mined, so no row lists it"
-	CoverOffMain   Count = "rows check: mined only off the main chain"
-	CoverBlockZero Count = "rows check: names block ID 0 (seeded), so no row lists it"
-	CoverCoinbase  Count = "rows check: coinbase outside lane 254, which no row lists"
-	CoverBelowWalk Count = "rows check: mined only in blocks the walk did not reach (below --from-height, or off the main chain)"
-	CoverQueued    Count = "rows check: queued against its main-chain block"
-	CoverNoOwn     Count = "rows check: no own position, or a faulty one, to check"
-	CoverCovered   Count = "rows check: listed by its block's row"
-	CoverNoRows    Count = "rows check: its block has no rows"
-	CoverMissed    Count = "rows check: its block's rows do not list it (FAULT)"
-	BlocksWithRows Count = "blocks: on the main chain with rows"
-	BlocksBefore   Count = "blocks: on the main chain without rows, below the first with rows"
-	BlocksGap      Count = "blocks: on the main chain without rows, above the first with rows"
-	BlocksGapMined Count = "blocks: of those above, mined_set (FAULT)"
+	CoverUnmined     Count = "rows check: not mined, so no row lists it"
+	CoverOffMain     Count = "rows check: mined only off the main chain"
+	CoverBlockZero   Count = "rows check: names block ID 0 (seeded), so no row lists it"
+	CoverCoinbase    Count = "rows check: coinbase outside lane 254, which no row lists"
+	CoverBelowWalk   Count = "rows check: mined only in blocks the walk did not reach (below --from-height, or off the main chain)"
+	CoverQueued      Count = "rows check: queued against its main-chain block"
+	CoverNoOwn       Count = "rows check: no own position, or a faulty one, to check"
+	CoverElsewhere   Count = "rows check: a copy of a mined record, checked through the row naming its blocks"
+	CoverCovered     Count = "rows check: listed by its block's row"
+	CoverNoRows      Count = "rows check: its block has no rows"
+	CoverMissed      Count = "rows check: its block's rows do not list it (FAULT)"
+	BlocksWithRows   Count = "blocks: on the main chain with rows"
+	BlocksBefore     Count = "blocks: on the main chain without rows, below the first with rows"
+	BlocksBeforeWalk Count = "blocks: on the main chain without rows, below the first walked block with rows (--from-height hides any lower block with rows)"
+	BlocksGap        Count = "blocks: on the main chain without rows, above the first with rows"
+	BlocksGapMined   Count = "blocks: of those above, mined_set (FAULT)"
 )
 
 // faults are the counts that mean a store or the rows are wrong, not merely not yet filled.
@@ -122,6 +124,10 @@ type Record struct {
 	Own      uint64   // lane.None when the record holds no own position
 	BlockIDs []uint32 // the blocks it is mined in; none for an unmined record
 	Parents  Count    // one of the parent copy counts
+
+	// MinedElsewhere marks a copy of a mined record whose blocks another row names, such as a
+	// utxoset identity row: its own position is counted, and the rows check is left to that row.
+	MinedElsewhere bool
 }
 
 // Tally adds up what an audit read. A Tally is not safe for concurrent use: give each worker its
@@ -151,6 +157,8 @@ func (t *Tally) Add(r Record) {
 	switch {
 	case !lane.Valid(r.Own) || IsFault(own):
 		t.Counts[CoverNoOwn]++
+	case r.MinedElsewhere:
+		t.Counts[CoverElsewhere]++
 	case len(r.BlockIDs) == 0:
 		t.Counts[CoverUnmined]++
 	case own == OwnCoinbaseElsewhere:
@@ -374,8 +382,8 @@ var reportOrder = []Count{
 	SlotPosition, SlotCheckpoint, SlotEmpty, SlotFrozen, SlotInvalid, SlotUnreadable,
 	PageWithOwn, PageWithoutOwn, PageInvalidOwn, OwedMoves, Unrecognised,
 	CoinWithPosition, CoinWithoutPosition, CoinInvalid, JournalWithPosition, JournalWithoutPosition, JournalInvalid,
-	CoverNoOwn, CoverUnmined, CoverOffMain, CoverBlockZero, CoverCoinbase, CoverBelowWalk, CoverQueued, CoverCovered, CoverNoRows, CoverMissed,
-	BlocksWithRows, BlocksBefore, BlocksGap, BlocksGapMined,
+	CoverNoOwn, CoverElsewhere, CoverUnmined, CoverOffMain, CoverBlockZero, CoverCoinbase, CoverBelowWalk, CoverQueued, CoverCovered, CoverNoRows, CoverMissed,
+	BlocksWithRows, BlocksBefore, BlocksBeforeWalk, BlocksGap, BlocksGapMined,
 }
 
 // The utxoset copies of a coin's creating position: on the unspent output, and on the journal row

@@ -69,9 +69,11 @@ func AuditLaneCoverage(ctx context.Context, pool *pgxpool.Pool, chain *audit.Cha
 
 		switch table {
 		case "tx_mined", "preserved_parent":
-			rows, err = auditRecordTable(ctx, pool, tally, table, "block_id", progress)
+			rows, err = auditRecordTable(ctx, pool, tally, table, "block_id", "false", progress)
 		case "tx_ident":
-			rows, err = auditRecordTable(ctx, pool, tally, table, "NULL::integer", progress)
+			// An identity row with no off_chain_since marker is of a mined transaction, whose
+			// blocks its tx_mined rows name.
+			rows, err = auditRecordTable(ctx, pool, tally, table, "NULL::integer", "off_chain_since IS NULL", progress)
 		case "utxo":
 			rows, err = auditCoinTable(ctx, pool, tally, table, audit.CoinWithPosition, audit.CoinWithoutPosition, audit.CoinInvalid)
 		default: // spend_journal
@@ -91,9 +93,10 @@ func AuditLaneCoverage(ctx context.Context, pool *pgxpool.Pool, chain *audit.Cha
 }
 
 // auditRecordTable tallies each row of a table holding transaction records. blockColumn is the
-// column naming the block the row is mined in, or a NULL for a table of unmined records.
-func auditRecordTable(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tally, table, blockColumn string, progress func(string, int64)) (int64, error) {
-	rows, err := pool.Query(ctx, `SELECT `+blockColumn+`, flags, lane_position, parent_lane_positions FROM `+table)
+// column naming the block the row is mined in, or a NULL for a table that names none.
+// minedElsewhere is true for a row whose blocks another table names.
+func auditRecordTable(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tally, table, blockColumn, minedElsewhere string, progress func(string, int64)) (int64, error) {
+	rows, err := pool.Query(ctx, `SELECT `+blockColumn+`, flags, lane_position, parent_lane_positions, `+minedElsewhere+` FROM `+table)
 	if err != nil {
 		return 0, errors.NewStorageError("[utxoset] read %s", table, err)
 	}
@@ -108,15 +111,16 @@ func auditRecordTable(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tall
 			flags   int16
 			own     *int64
 			parents []byte
+			mined   bool
 		)
 
-		if err = rows.Scan(&blockID, &flags, &own, &parents); err != nil {
+		if err = rows.Scan(&blockID, &flags, &own, &parents, &mined); err != nil {
 			return n, errors.NewStorageError("[utxoset] read a %s row", table, err)
 		}
 
 		coinbase := flags&FlagCoinbase != 0
 
-		record := audit.Record{Kind: "utxoset " + table, Coinbase: coinbase, Parents: parentCopy(coinbase, parents)}
+		record := audit.Record{Kind: "utxoset " + table, Coinbase: coinbase, Parents: parentCopy(coinbase, parents), MinedElsewhere: mined}
 
 		if own != nil {
 			record.Own = lane.FromSigned(*own)

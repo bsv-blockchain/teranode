@@ -120,6 +120,9 @@ func Compare(ctx context.Context, src RowSource, t *Tally, maxSamples int) ([]Sa
 		case len(rows) > 0:
 			seenRows = true
 			t.Counts[BlocksWithRows]++
+		case !seenRows && t.chain.FromHeight > 0:
+			// A block below the walk may have rows, so these may be gaps; the report says so.
+			t.Counts[BlocksBeforeWalk]++
 		case !seenRows:
 			t.Counts[BlocksBefore]++
 		default:

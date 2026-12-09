@@ -164,3 +164,17 @@ func TestCompareKeepsAtMostMaxSamples(t *testing.T) {
 	require.Len(t, samples, 2)
 	require.Equal(t, int64(5), tally.Counts[CoverMissed])
 }
+
+// With --from-height set, a block below the walk may have rows, so blocks without rows before the
+// first walked block with rows are not called "before the first with rows".
+func TestCompareDoesNotJudgeBlocksBeforeRowsWhenTheWalkIsCut(t *testing.T) {
+	cut, whole := NewTally(testChain(100)), NewTally(testChain(0))
+
+	_, err := Compare(context.Background(), fakeRows{}, cut, 0)
+	require.NoError(t, err)
+	_, err = Compare(context.Background(), fakeRows{}, whole, 0)
+	require.NoError(t, err)
+
+	require.Equal(t, map[Count]int64{BlocksBeforeWalk: 3}, cut.Counts)
+	require.Equal(t, map[Count]int64{BlocksBefore: 3}, whole.Counts)
+}

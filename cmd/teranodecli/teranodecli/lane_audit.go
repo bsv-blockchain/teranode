@@ -41,7 +41,10 @@ It walks the main chain from the best block down to --from-height by parent hash
 block's map rows and checks the positions queued against it. A coinbase in lane 254 is checked
 against the block its position names only, so a duplicate coinbase (BIP30) is not a fault. A
 coinbase in another lane, a record that names block ID 0 (seeded) and an unmined record are
-counted but not checked, because no row lists them.
+counted but not checked, because no row lists them. On utxoset, a mined transaction's identity row
+in tx_ident is counted, and its tx_mined rows carry the rows check. With --from-height set, blocks
+without rows below the first walked block with rows are counted apart, since a block below the
+walk may have rows.
 
 Counts marked FAULT mean a store or the rows are wrong. The others count what is not yet filled,
 which is expected on a store that was synced before lane positions. The command exits 1 when any

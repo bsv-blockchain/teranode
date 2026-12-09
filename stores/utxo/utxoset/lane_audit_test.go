@@ -21,12 +21,17 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 	// A store writes the columns it found when it opened, so open it again to write the new ones.
 	s = reopenWithFlag(t, s, true)
 
-	mainTx, unminedTx, offTx := mkTx(t, 2, 5_000), mkTx(t, 1, 6_000), mkTx(t, 3, 7_000)
+	mainTx, unminedTx, offTx, identTx := mkTx(t, 2, 5_000), mkTx(t, 1, 6_000), mkTx(t, 3, 7_000), mkTx(t, 4, 8_000)
 
 	_, err := s.Create(ctx, mainTx, 100, utxo.WithLanePosition(lane.Pack(3, 5)),
 		utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 11, BlockHeight: 100, OnLongestChain: true}))
 	require.NoError(t, err)
 	_, err = s.Create(ctx, unminedTx, 100)
+	require.NoError(t, err)
+	// Created unmined, then mined: its identity row stays, with its blocks named in tx_mined.
+	_, err = s.Create(ctx, identTx, 100, utxo.WithLanePosition(lane.Pack(3, 11)))
+	require.NoError(t, err)
+	_, err = s.SetMinedMulti(ctx, hashes(identTx), utxo.MinedBlockInfo{BlockID: 11, BlockHeight: 100, OnLongestChain: true})
 	require.NoError(t, err)
 	_, err = s.Create(ctx, offTx, 100, utxo.WithLanePosition(lane.Pack(3, 9)),
 		utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 99, BlockHeight: 100}))
@@ -60,19 +65,20 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 	require.Equal(t, LaneAuditTables, progressed)
 
 	require.Equal(t, map[audit.Count]int64{
-		audit.OwnLane:             2, // the main-chain and the off-chain record
+		audit.OwnLane:             4, // main, off-chain, and both rows of the mined-later record
 		audit.OwnNone:             1, // the unmined record
-		audit.CoverQueued:         1,
+		audit.CoverQueued:         2, // main, and the mined-later record's tx_mined row
+		audit.CoverElsewhere:      1, // the mined-later record's identity row
 		audit.CoverOffMain:        1,
 		audit.CoverNoOwn:          1,
 		audit.ParentsPresent:      1,
 		audit.ParentsMalformed:    1,
-		audit.ParentsMissing:      1,
-		audit.CoinWithPosition:    int64(len(mainTx.Outputs)),
+		audit.ParentsMissing:      3, // unmined, and both rows of the mined-later record
+		audit.CoinWithPosition:    int64(len(mainTx.Outputs) + len(identTx.Outputs)),
 		audit.CoinWithoutPosition: int64(len(unminedTx.Outputs)),
 		audit.CoinInvalid:         int64(len(offTx.Outputs)),
 	}, tally.Counts)
-	require.Equal(t, map[string]int64{"utxoset tx_mined": 2, "utxoset tx_ident": 1}, tally.Kinds)
+	require.Equal(t, map[string]int64{"utxoset tx_mined": 3, "utxoset tx_ident": 2}, tally.Kinds)
 	require.Equal(t, int64(1+len(offTx.Outputs)), tally.Faults())
 }
 
