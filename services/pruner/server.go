@@ -90,8 +90,9 @@ type Server struct {
 	stampNotify chan pruneSignal
 	stampRetry  time.Duration
 
-	// The lane floor writer's last period: the anchor height it last wrote floors at. Read and
-	// written only by the processing loop.
+	// The lane floor worker. laneFloorNotify holds one signal, the latest. laneFloorsAnchor is the
+	// anchor height it last wrote floors at, read and written only by the worker.
+	laneFloorNotify   chan pruneSignal
 	laneFloorsWritten bool
 	laneFloorsAnchor  uint32
 }
@@ -118,6 +119,7 @@ func New(
 		pruneNotify:         make(chan pruneSignal, 1),
 		blobNotify:          make(chan pruneSignal, 1),
 		stampNotify:         make(chan pruneSignal, 1),
+		laneFloorNotify:     make(chan pruneSignal, 1),
 		stampRetry:          stampRetryInterval,
 		stats:               gocore.NewStat("pruner"),
 	}
@@ -335,6 +337,11 @@ func (s *Server) Start(ctx context.Context, readyCh chan<- struct{}) error {
 	// Start the stamp worker, beside the pruner processor and never in front of it
 	if s.stamper != nil {
 		go s.stampWorker(ctx)
+	}
+
+	// And the lane floor worker, the same way
+	if s.laneFloorsOn() {
+		go s.laneFloorWorker(ctx)
 	}
 
 	// Start blob deletion metrics updater

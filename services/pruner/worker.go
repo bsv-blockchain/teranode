@@ -222,12 +222,18 @@ func (s *Server) prunerProcessor(ctx context.Context) {
 				s.logger.Debugf("[pruner][%s:%d] notified stamp worker", blockHashStr, blockHeight)
 			}
 
-			prunerActive.Set(1)
+			// And the lane floor worker, the same way. Its walk can be long, a first run walks to
+			// genesis, so it runs beside the pruning phases and never in front of them.
+			if s.laneFloorsOn() {
+				select {
+				case <-s.laneFloorNotify:
+				default:
+				}
+				s.laneFloorNotify <- sig
+				s.logger.Debugf("[pruner][%s:%d] notified lane floor worker", blockHashStr, blockHeight)
+			}
 
-			// Lane floors before the pruning phases, so a block's floors are normally stored before
-			// the phases delete; the blob deletion worker, notified above, runs beside them. A failed
-			// or timed-out floor run is retried next cycle and never holds back the phases.
-			s.writeLaneFloors(ctx, sig)
+			prunerActive.Set(1)
 
 			switch s.runPrunePhases(ctx, blockHeight, blockHashStr) {
 			case prunePhasesShutdown:

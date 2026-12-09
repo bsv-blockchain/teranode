@@ -17,10 +17,11 @@ import (
 // blocks (the settle depth) below the tip, and stores every lane's floor there, moved or not. A
 // floor at the newest anchor for every lane keeps each run's walk to the blocks since the last run,
 // one block in normal running, and lets readers hold only 100 blocks of rows. The store deletes a
-// lane's floors more than 200 blocks, or the retention height, below its newest one. It runs on the
-// processor's own goroutine before the cycle's pruning phases, for every UTXO store; the blob
-// deletion worker, notified just before it, runs beside it. Nothing reads the floors yet; readers
-// start from them in a later step.
+// lane's floors more than 200 blocks, or the retention height, below its newest one. It runs on its
+// own goroutine, the lane floor worker, for every UTXO store: the processor hands it each cycle's
+// signal once the cycle's start conditions pass, as it does the stamp worker, and goes on to the
+// pruning phases without waiting. So a cycle's floors can land after its deletes. Nothing reads the
+// floors yet; readers start from them in a later step.
 //
 // Take a cycle at tip 1,450: the anchor is the tip's ancestor at 1,350. Every writer, and the same
 // writer after a restart, picks height 1,350 for that tip, and the same block there whenever their
@@ -32,11 +33,12 @@ import (
 // insert at least 100 blocks deep bumps the count and deletes the floors above its block, and the
 // store refuses floors computed before that bump. The next cycle computes again.
 //
-// A failed run never holds back the cycle's pruning phases: it is logged and counted, and the next cycle
-// tries again. Every call the run makes to the blockchain service, the floor insert's wait for the
-// store's floor lock among them, gets at most laneFloorCallTimeout, so a stalled service or a stuck
-// lock holder cannot stop the deletes either. The walk as a whole has no limit: a first run walks to
-// genesis. A lane whose floor cannot be made keeps its older floor; the others are stored.
+// No run holds back the pruning phases, however long its walk: a first run walks to genesis, and so
+// does every run while a lane with rows has no stored floor. A failed run is logged and counted, and
+// the next signal tries again. Every call the run makes to the blockchain service, the floor insert's
+// wait for the store's floor lock among them, gets at most laneFloorCallTimeout, so a stalled service
+// or a stuck lock holder holds up only the floor worker, and only for that long. A lane whose floor
+// cannot be made keeps its older floor; the others are stored.
 
 // laneFloorCallTimeout bounds each call the floor run makes to the blockchain service, the floor
 // insert's wait on the store's floor lock included. A var so a test can shorten it.
@@ -60,11 +62,30 @@ func laneFloorAnchorHeight(tip uint32) (uint32, bool) {
 	return tip - lane.DefaultSettleDepth, true
 }
 
+// laneFloorsOn says whether this node writes lane floors: from utxostore_laneMigration shadow on,
+// with a blockchain client to compute and store them through.
+func (s *Server) laneFloorsOn() bool {
+	return s.blockchainClient != nil && s.settings != nil && s.settings.UtxoStore.LaneMigration.Stamps()
+}
+
+// laneFloorWorker is the lane floor worker's goroutine. One wake is one floor run. A signal that
+// arrives during a run waits in the one-slot channel, replacing any older one, and starts the next.
+func (s *Server) laneFloorWorker(ctx context.Context) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case sig := <-s.laneFloorNotify:
+			s.writeLaneFloors(ctx, sig)
+		}
+	}
+}
+
 // writeLaneFloors writes the lane floors for the cycle at sig, unless a floor at its anchor height or
-// above is already stored. It runs on the pruner processor's goroutine only, which owns
+// above is already stored. It runs on the lane floor worker's goroutine only, which owns
 // laneFloorsAnchor.
 func (s *Server) writeLaneFloors(ctx context.Context, sig pruneSignal) {
-	if s.blockchainClient == nil || s.settings == nil || !s.settings.UtxoStore.LaneMigration.Stamps() {
+	if !s.laneFloorsOn() {
 		return
 	}
 

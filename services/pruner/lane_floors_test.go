@@ -21,7 +21,6 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
-	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -180,6 +179,7 @@ func newFloorServer(client blockchain.ClientI, migration settings.LaneMigration)
 		blockchainClient: client,
 		pruneNotify:      make(chan pruneSignal, 1),
 		blobNotify:       make(chan pruneSignal, 1),
+		laneFloorNotify:  make(chan pruneSignal, 1),
 		settings:         &settings.Settings{UtxoStore: settings.UtxoStoreSettings{LaneMigration: migration}},
 	}
 }
@@ -248,98 +248,47 @@ func mustID(t *testing.T, c *floorChain, height uint32) uint32 {
 	return meta.ID
 }
 
-// The cycle stores its floors before its first delete. A read of a stalled service, or a floor insert
-// stuck on the floor lock, times out, is counted and leaves the deletes to run; the next cycle retries.
-func TestLaneFloorsAreStoredBeforeTheCycleDeletes(t *testing.T) {
+// A floor run never holds back the deletes: with the run stuck in its first read, two cycles delete.
+// Once it is free, the signal that waited meanwhile gets the next run, and both anchors are stored.
+func TestLaneFloorRunNeverHoldsBackTheDeletes(t *testing.T) {
 	c := newFloorChain(t, 150)
 
-	var (
-		mu        sync.Mutex
-		order     []string
-		hang      atomic.Bool
-		hangReads atomic.Bool
-	)
-
-	note := func(what string) {
-		mu.Lock()
-		defer mu.Unlock()
-
-		order = append(order, what)
-	}
+	release := make(chan struct{})
+	started := make(chan struct{}, 4)
 
 	client := &floorClient{ClientI: c.client}
 	client.lateRows = func(ctx context.Context) (uint64, error) {
-		if hangReads.Load() {
-			<-ctx.Done()
-			note("reads timed out")
-
-			return 0, ctx.Err()
-		}
+		started <- struct{}{}
+		<-release
 
 		return c.client.LaneLateRows(ctx)
 	}
-	client.insert = func(ctx context.Context, anchor *chainhash.Hash, lateRows uint64, floors []lane.Floor) error {
-		if hang.Load() {
-			<-ctx.Done()
-			note("floors timed out")
-
-			return ctx.Err()
-		}
-
-		note("floors")
-
-		return c.client.InsertLaneFloors(ctx, anchor, lateRows, floors)
-	}
-
-	laneFloorCallTimeout = 100 * time.Millisecond
-
-	t.Cleanup(func() { laneFloorCallTimeout = time.Minute })
 
 	pruneSvc := &recordingPruner{calls: make(chan uint32, 4)}
 	s := newFloorServer(client, settings.LaneMigrationShadow)
-	s.prunerService = &notingPruner{recordingPruner: pruneSvc, note: note}
+	s.prunerService = pruneSvc
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	go s.prunerProcessor(ctx)
+	go s.laneFloorWorker(ctx)
 
-	errsBefore := getCounterValue(t, prunerErrors, "lane_floors")
-
-	hangReads.Store(true)
 	s.pruneNotify <- c.sig(145)
+	<-started
 	waitForPrune(t, pruneSvc, 145)
 
-	hangReads.Store(false)
-	hang.Store(true)
 	s.pruneNotify <- c.sig(146)
 	waitForPrune(t, pruneSvc, 146)
+	require.Empty(t, c.anchors(t))
 
-	require.Equal(t, errsBefore+2, getCounterValue(t, prunerErrors, "lane_floors"))
-	require.False(t, s.laneFloorsWritten)
-
-	hang.Store(false)
-	s.pruneNotify <- c.sig(147)
-	waitForPrune(t, pruneSvc, 147)
-
-	mu.Lock()
-	defer mu.Unlock()
-
-	require.Equal(t, []string{"reads timed out", "deletes", "floors timed out", "deletes", "floors", "deletes"}, order)
-	require.Equal(t, []uint32{47}, c.anchors(t))
-	require.Positive(t, testutil.ToFloat64(prunerLaneFloors.WithLabelValues(laneFloorMoved)))
-}
-
-// notingPruner notes each delete pass as it starts.
-type notingPruner struct {
-	*recordingPruner
-	note func(string)
-}
-
-func (n *notingPruner) Prune(ctx context.Context, height uint32, hash string) (int64, error) {
-	n.note("deletes")
-
-	return n.recordingPruner.Prune(ctx, height, hash)
+	close(release)
+	require.Eventually(t, func() bool {
+		got, err := c.store.LaneFloorAnchors(context.Background(), 0)
+		return err == nil && len(got) > 0 && got[0].AnchorHeight == 46
+	}, 10*time.Second, 10*time.Millisecond)
+	require.Equal(t, []uint32{46, 45}, c.anchors(t))
+	require.Equal(t, int32(2), client.runs.Load())
 }
 
 func waitForPrune(t *testing.T, pruneSvc *recordingPruner, height uint32) {
