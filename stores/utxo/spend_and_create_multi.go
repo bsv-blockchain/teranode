@@ -465,27 +465,22 @@ func writeCreateThenSpend(ctx context.Context, s SpendAndCreateMultiStore, width
 	existing, storedCopies := existingLanePositions(ctx, s, txids, results, toSpend)
 	lanes.storedCopiesOf(existing, storedCopies)
 
-	single := toSpend
+	// A transaction whose create found a record at its txid keeps its own call, which completes the
+	// record when it is the tentative one of a create-first attempt; a grouped spend does not. Those
+	// calls run first: the outputs of a tentative record cannot be spent, so a child that spends
+	// one, in the rest of the wave, must find it completed.
+	var completing, rest []int
 
-	if multi, ok := s.(MultiSpender); ok {
-		// A grouped spend does not complete a tentative record, so a transaction whose create found a
-		// record at its txid keeps its own call.
-		grouped := make([]int, 0, len(toSpend))
-		single = nil
-
-		for _, i := range toSpend {
-			if results[i].Status == MultiTxExisted {
-				single = append(single, i)
-			} else {
-				grouped = append(grouped, i)
-			}
+	for _, i := range toSpend {
+		if results[i].Status == MultiTxExisted {
+			completing = append(completing, i)
+		} else {
+			rest = append(rest, i)
 		}
-
-		notStarted = spendWaveGrouped(ctx, bound, multi, txs, grouped, blockHeight, items, existing, results, spent)
 	}
 
-	if !notStarted && len(single) > 0 {
-		notStarted = runDetachedWave(ctx, bound, widths.Spend, single, func(callCtx context.Context, i int) {
+	spendSingly := func(members []int, existed bool) bool {
+		return runDetachedWave(ctx, bound, widths.Spend, members, func(callCtx context.Context, i int) {
 			spent[i] = true
 
 			// The first wave wrote the record with its lane position; the spends name it, so a store
@@ -500,7 +495,7 @@ func writeCreateThenSpend(ctx context.Context, s SpendAndCreateMultiStore, width
 				position = md.LanePosition
 			}
 
-			switch existed := results[i].Status == MultiTxExisted; {
+			switch {
 			case existed && position != lane.None:
 				// The create found a record at the txid and did not look at it. It can be the tentative
 				// record of a create-first attempt, which is not a stored transaction until it is
@@ -520,8 +515,40 @@ func writeCreateThenSpend(ctx context.Context, s SpendAndCreateMultiStore, width
 				return
 			}
 
+			// A call made again after a refusal behind a tentative parent has its first result.
+			if results[i].Status == MultiTxFailed {
+				results[i] = SpendAndCreateMultiResult{Status: MultiTxExisted, Meta: results[i].Meta}
+			}
+
 			results[i].Spends = spends
 		})
+	}
+
+	for pending := completing; len(pending) > 0 && !notStarted; {
+		notStarted = spendSingly(pending, true)
+
+		// A tentative record whose parent in the list is tentative too is refused while that parent
+		// is not completed, which the same pass does. It is called again while a pass completes
+		// any, so a chain of them costs one pass for each of its links.
+		var behind []int
+
+		for _, i := range pending {
+			if results[i].Status == MultiTxFailed && behindCreatingParent(results[i]) {
+				behind = append(behind, i)
+			}
+		}
+
+		if notStarted || len(behind) == len(pending) {
+			break
+		}
+
+		pending = behind
+	}
+
+	if multi, ok := s.(MultiSpender); ok && !notStarted {
+		notStarted = spendWaveGrouped(ctx, bound, multi, txs, rest, blockHeight, items, existing, results, spent)
+	} else if !notStarted && len(rest) > 0 {
+		notStarted = spendSingly(rest, false)
 	}
 
 	if notStarted {
@@ -540,6 +567,22 @@ func writeCreateThenSpend(ctx context.Context, s SpendAndCreateMultiStore, width
 	lanes.settle(ctx, results)
 
 	return results, nil
+}
+
+// behindCreatingParent reports whether a failed spend was refused because an input's parent is a
+// tentative create-first record (ErrTxCreating), which ends when that record is completed.
+func behindCreatingParent(result SpendAndCreateMultiResult) bool {
+	if errors.Is(result.Err, errors.ErrTxCreating) {
+		return true
+	}
+
+	for _, sp := range result.Spends {
+		if sp != nil && errors.Is(sp.Err, errors.ErrTxCreating) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // listLaneStore is a store that takes a below-checkpoint list's lane positions before the list's
