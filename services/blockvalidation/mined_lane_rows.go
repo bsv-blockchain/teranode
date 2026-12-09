@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"maps"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
@@ -167,9 +168,15 @@ func (u *BlockValidation) rewriteSubtreeLaneBitmaps(ctx context.Context, block *
 		return nil, errors.NewProcessingError("[setTxMined][%s] encoding the lane bitmaps of subtree %d (%s)", block.Hash().String(), i, hash.String(), err)
 	}
 
-	// Written with no deletion height, for which the subtree store schedules nothing: a failed
-	// check, or a stop before it, leaves the file kept for good rather than due before its subtree
-	// file. A file that is there is read and not checked again.
+	// A deletion an earlier writer scheduled for this key, such as quick validation's or the one a
+	// deleted file leaves behind, is cancelled first: a write with no deletion height does not cancel
+	// it. The file is then written with none, so a failed check, or a stop before it, leaves the file
+	// kept for good rather than due before its subtree file. A file that is there is read and not
+	// checked again.
+	if err = u.subtreeStore.SetDAH(ctx, hash[:], fileformat.FileTypeSubtreeLaneBitmaps, 0); err != nil && !errors.Is(err, errors.ErrNotFound) {
+		return nil, errors.NewStorageError("[setTxMined][%s] cancelling an earlier deletion of the lane bitmaps of subtree %d (%s)", block.Hash().String(), i, hash.String(), err)
+	}
+
 	if err = u.subtreeStore.Set(ctx, hash[:], fileformat.FileTypeSubtreeLaneBitmaps, data, bloboptions.WithAllowOverwrite(true)); err != nil {
 		return nil, errors.NewStorageError("[setTxMined][%s] storing the lane bitmaps of subtree %d (%s)", block.Hash().String(), i, hash.String(), err)
 	}
@@ -191,7 +198,8 @@ func (u *BlockValidation) rewriteSubtreeLaneBitmaps(ctx context.Context, block *
 // file has no scheduled deletion, as after the block persister made it permanent, and is otherwise
 // lowered to dah. The persister makes the subtree file permanent before it promotes this file, so
 // the subtree file is checked again after the lowering, and a promotion that ran alongside is not
-// undone. On an error the file keeps what the last step that succeeded gave it.
+// undone. When the lowering or the second check fails, the file is made permanent again, as a failed
+// first check leaves it.
 func (u *BlockValidation) keepLaneBitmapsWithTheirSubtree(ctx context.Context, hash *chainhash.Hash, dah uint32) error {
 	permanent, err := u.subtreeFilePermanent(ctx, hash)
 	if err != nil {
@@ -199,17 +207,39 @@ func (u *BlockValidation) keepLaneBitmapsWithTheirSubtree(ctx context.Context, h
 	}
 
 	if !permanent {
-		if err = u.subtreeStore.SetDAH(ctx, hash[:], fileformat.FileTypeSubtreeLaneBitmaps, dah); err != nil {
+		if err = u.subtreeStore.SetDAH(ctx, hash[:], fileformat.FileTypeSubtreeLaneBitmaps, dah); err == nil {
+			permanent, err = u.subtreeFilePermanent(ctx, hash)
+		}
+
+		if err != nil {
+			u.keepLaneBitmapsForGood(ctx, hash)
+
 			return err
 		}
 
-		if permanent, err = u.subtreeFilePermanent(ctx, hash); err != nil || !permanent {
-			return err
+		if !permanent {
+			return nil
 		}
 	}
 
 	// Also cancels a deletion an earlier writer of this file scheduled.
 	return u.subtreeStore.SetDAH(ctx, hash[:], fileformat.FileTypeSubtreeLaneBitmaps, 0)
+}
+
+// keepLaneBitmapsTimeout bounds keepLaneBitmapsForGood.
+const keepLaneBitmapsTimeout = 10 * time.Second
+
+// keepLaneBitmapsForGood makes the subtree's lane bitmaps file permanent again after its lowering
+// or the check after it failed, which may have left it lowered under a subtree file the block
+// persister made permanent alongside. The caller's context may have ended, at shutdown say, so the
+// call has its own bound. If it fails too, the failure is logged and the file keeps what it had.
+func (u *BlockValidation) keepLaneBitmapsForGood(ctx context.Context, hash *chainhash.Hash) {
+	keepCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), keepLaneBitmapsTimeout)
+	defer cancel()
+
+	if err := u.subtreeStore.SetDAH(keepCtx, hash[:], fileformat.FileTypeSubtreeLaneBitmaps, 0); err != nil {
+		u.logger.Errorf("[setTxMined] making the lane bitmaps file of subtree %s permanent again after its lowering could not be checked: %v", hash.String(), err)
+	}
 }
 
 // subtreeFilePermanent reports whether the subtree's validated file exists with no scheduled
