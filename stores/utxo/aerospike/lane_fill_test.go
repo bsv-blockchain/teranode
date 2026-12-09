@@ -394,6 +394,41 @@ func TestFillLaneCoverage(t *testing.T) {
 		require.Equal(t, []uint64{moved}, slotLanes(t, v), "the stale read did not overwrite the slot")
 	})
 
+	t.Run("a record that changes on every try is counted, left unfilled, and filled by a later run", func(t *testing.T) {
+		parent := laneParent(t, 19, 1)
+		create(parent, utxo.WithLanePosition(lane.Pack(7, 90)), stub)
+		spender := laneChild(t, parent, 0)
+		create(spender, utxo.WithLanePosition(lane.Pack(7, 91)), utxo.WithParentLanePositions([]uint64{lane.Pack(7, 90)}))
+		spend(spender, lane.None)
+
+		key := recordKey(t, store, parent, 0)
+
+		// Each try reads the spender's position in a batch; the record changes right after it.
+		restore := store.WrapBatchOperateForTest(func([]aerospike.BatchRecordIfc) {
+			_, aErr := client.Operate(nil, key, aerospike.TouchOp())
+			require.NoError(t, aErr)
+		})
+
+		rec, aErr := client.Get(nil, key, teranode_aerospike.LaneAuditBins...)
+		require.NoError(t, aErr)
+
+		counts, err := store.FillLaneRecordForTest(ctx, rec, nil)
+		require.NoError(t, err)
+		require.Equal(t, map[teranode_aerospike.LaneFillCount]int64{teranode_aerospike.FillRecordChanged: 1}, counts)
+
+		_, filled := recordBin(t, client, store, parent, 0, fields.SpendingLanePositions)
+		require.False(t, filled, "nothing written while the record kept changing")
+
+		restore()
+
+		rec, aErr = client.Get(nil, key, teranode_aerospike.LaneAuditBins...)
+		require.NoError(t, aErr)
+
+		counts, err = store.FillLaneRecordForTest(ctx, rec, nil)
+		require.NoError(t, err)
+		require.Equal(t, int64(1), counts[teranode_aerospike.FillSlotSpender])
+	})
+
 	t.Run("a fill keeps the record's expiration", func(t *testing.T) {
 		parent := laneParent(t, 13, 1)
 		create(parent, utxo.WithLanePosition(lane.Pack(7, 50)), stub)

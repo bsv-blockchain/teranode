@@ -351,6 +351,8 @@ func TestRestoreConflictSpendsCountsEachRestoredSpend(t *testing.T) {
 			}
 
 			require.ErrorContains(t, s.RestoreConflictSpends(ctx, spends, 2), tc.want)
+			// Retried with the read still failing, as conflict processing's rollback retries it.
+			require.ErrorContains(t, s.RestoreConflictSpends(ctx, spends, 2), tc.want)
 
 			s.batchOperateFn = nil
 

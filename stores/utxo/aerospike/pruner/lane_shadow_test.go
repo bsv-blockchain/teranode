@@ -262,6 +262,10 @@ func TestLaneShadowJudgesEveryDecisionOnAerospike(t *testing.T) {
 	// Both rules delete: parent and spender below the floor.
 	put("settled", 0, aerospike.BinMap{totalExtra: 0, lanePos: signed(laneSettledParent), spent: 1,
 		utxos: []interface{}{spentUtxo("s0", spenderA)}, slots: slotPositions(laneSettled)})
+	// A spender the historical conversion found no record for: its slot holds lane 255 position 1,
+	// whose genesis row the index never loads. Both delete.
+	put("backfill-sentinel", 0, aerospike.BinMap{totalExtra: 0, lanePos: signed(laneSettledParent), spent: 1,
+		utxos: []interface{}{spentUtxo("bs0", spenderA)}, slots: slotPositions(lane.Pack(lane.BackfillLane, lane.BackfillSlotSentinel))})
 	// A zero-output parent, mined deep: both delete.
 	put("zero-output", 0, aerospike.BinMap{totalExtra: 0, lanePos: signed(laneSettledParent), spent: 0, utxos: []interface{}{nil}})
 	// Today deletes, lanes keeps: the spender is 50 deep.
@@ -352,7 +356,7 @@ func TestLaneShadowJudgesEveryDecisionOnAerospike(t *testing.T) {
 	require.False(t, deadline.Before(passStart.Add(2*time.Minute)), "a pass starts a two-minute judging budget")
 	require.False(t, deadline.After(time.Now().Add(2*time.Minute)), "a pass starts a two-minute judging budget")
 
-	require.Equal(t, before["both delete"]+2, laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneDelete, lanereader.ReasonSettled), "settled and zero-output")
+	require.Equal(t, before["both delete"]+3, laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneDelete, lanereader.ReasonSettled), "settled, backfill sentinel and zero-output")
 	require.Equal(t, before["shallow"]+1, laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneKeep, lanereader.ReasonSpenderShallow))
 	require.Equal(t, before["lanes only"]+1, laneVerdicts(t, lanereader.PruneKeep, lanereader.PruneDelete, lanereader.ReasonSettled), "the unmined record today keeps")
 	require.Equal(t, before["no position"]+1, laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneCannotJudge, lanereader.ReasonNoPosition))
