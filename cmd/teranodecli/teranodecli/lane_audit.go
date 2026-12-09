@@ -41,8 +41,9 @@ with its master's. On utxoset it also counts the unspent outputs and spend
 journal rows that hold their creator's position, and checks each valid one that names its
 creator's block against that block, or for a coinbase in lane 254 against the block its position
 names. A coinbase coin whose position names a block off the main chain or above its own is a fault,
-and so is a coin in lane 254 whose creator is not a coinbase. Once the stamp has deleted a transaction's identity row and its
-tx_mined partition has been dropped, its coins hold the only copy of its position and its block.
+and so is a coin in lane 254 whose creator is not a coinbase. Once the stamp has deleted a
+transaction's identity row and its tx_mined partition has been dropped, its coins may be the only
+rows left holding its position and its block (preserved_parent can keep another copy).
 
 It walks the main chain from the best block down to --from-height by parent hash, then reads each
 block's map rows and checks the positions queued against it. A coinbase in lane 254 is checked
