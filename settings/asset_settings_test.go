@@ -1,11 +1,28 @@
 package settings
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/ordishs/gocore"
 	"github.com/stretchr/testify/require"
 )
+
+func TestPaidStatusSettingsLoadEnvironmentWithoutExportingSecrets(t *testing.T) {
+	const token = "fixture-paid-status-token"
+	const dsn = "postgresql://receipt:test-only-password@localhost/receipts"
+	t.Setenv("TERANODE_UTXO_STATUS_WALLET_TOKEN", token)
+	t.Setenv("TERANODE_UTXO_STATUS_RECEIPTS_DSN", dsn)
+
+	s := NewSettings()
+	require.Equal(t, token, s.Asset.UTXOStatusWalletToken)
+	require.Equal(t, dsn, s.Asset.UTXOStatusReceiptsDSN)
+
+	export, err := json.Marshal(s.Asset)
+	require.NoError(t, err)
+	require.NotContains(t, string(export), token)
+	require.NotContains(t, string(export), "test-only-password")
+}
 
 // TestAssetSettings_LoaderReadsAllRateLimitKeys guards against the same class
 // of bug as #933 / #643 PR review: a struct field exists with a `key:` tag but

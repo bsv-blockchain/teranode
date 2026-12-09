@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
@@ -19,6 +20,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util/tracing"
 	"github.com/labstack/echo/v4"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/time/rate"
 )
 
 const (
@@ -43,7 +45,8 @@ const (
 	// default) answers about this many per window, so a lower bound costs latency
 	// on large batches: 1024 distinct funding transactions take up to
 	// 1024/utxoStatusBodyReads windows.
-	utxoStatusBodyReads = 32
+	utxoStatusBodyReads  = 32
+	utxoStatusSpendReads = 128
 
 	// utxoStatusRecordMaxBytes is an upper bound on the JSON size of one result,
 	// used to charge asset_maxBatchResponseBytes before any lookup runs. It holds
@@ -74,6 +77,9 @@ const (
 // utxoStatusBodySem bounds the funding-record reads of every
 // POST /api/v1/utxos/status request in this process together.
 var utxoStatusBodySem = make(chan struct{}, utxoStatusBodyReads)
+
+// Unlike the funding reads, Aerospike GetSpend sends one unbatched request per outpoint.
+var utxoStatusSpendSem = make(chan struct{}, utxoStatusSpendReads)
 
 // UTXOStatusBlockRef names the best block the batch was read against.
 type UTXOStatusBlockRef struct {
@@ -118,7 +124,7 @@ type UTXOStatusRecord struct {
 	// funding transaction body. Absent means "not known", not zero.
 	Satoshis            *uint64 `json:"satoshis,omitempty"`
 	LockingScriptSha256 string  `json:"lockingScriptSha256,omitempty"`
-	// Immature is true when the output is not yet spendable: coinbase maturity,
+	// Immature is true when the output is not spendable at the current tip: coinbase maturity,
 	// or a spend-height hold set by the alert system or a reassignment. A coinbase
 	// output whose maturity cannot be checked, and a hold that may hide another
 	// state, are reported as unknown instead.
@@ -213,6 +219,10 @@ type UTXOStatusResponse struct {
 // too large or body over asset_httpBodyLimit), 429 (heavy-route rate limit),
 // 503 (best block cannot be read), 500 (transport error).
 func (h *HTTP) GetUTXOStatuses() func(c echo.Context) error {
+	return h.getUTXOStatuses(nil)
+}
+
+func (h *HTTP) getUTXOStatuses(freeBudget *rate.Limiter) echo.HandlerFunc {
 	return func(c echo.Context) error {
 		ctx, _, deferFn := tracing.Tracer("asset").Start(c.Request().Context(), "GetUTXOStatuses_http",
 			tracing.WithParentStat(AssetStat),
@@ -249,12 +259,19 @@ func (h *HTTP) GetUTXOStatuses() func(c echo.Context) error {
 		if err := h.enforceBatchResponseBytes("GetUTXOStatuses", int64(numRecords)*utxoStatusRecordMaxBytes, h.settings.Asset.MaxBatchResponseBytes); err != nil {
 			return err
 		}
-
-		best, err := h.utxoStatusBestBlock(ctx)
-		if err != nil {
-			return echo.NewHTTPError(http.StatusServiceUnavailable, errors.NewServiceUnavailableError("best block unavailable", err).Error())
+		if freeBudget != nil && !freeBudget.AllowN(time.Now(), numRecords) {
+			c.Response().Header().Set("Retry-After", "1")
+			return echo.NewHTTPError(http.StatusTooManyRequests, "Free UTXO status record rate exceeded")
 		}
 
+		_, paid := ctx.Value(receiptAttemptKey{}).(*receiptAttempt)
+		best, err := h.utxoStatusBestBlock(ctx)
+		if err != nil {
+			if paid {
+				return echo.NewHTTPError(http.StatusServiceUnavailable, "best block unavailable")
+			}
+			return echo.NewHTTPError(http.StatusServiceUnavailable, errors.NewServiceUnavailableError("best block unavailable", err).Error())
+		}
 		lk := newUTXOStatusLookup(h, best.Height, utxoStatusWanted(reqBytes, numRecords))
 		results := make([]UTXOStatusRecord, numRecords)
 
@@ -272,6 +289,10 @@ func (h *HTTP) GetUTXOStatuses() func(c echo.Context) error {
 			g.Go(func() (retErr error) {
 				defer func() {
 					if r := recover(); r != nil {
+						if paid {
+							retErr = echo.NewHTTPError(http.StatusInternalServerError, "internal error getting paid UTXO status")
+							return
+						}
 						h.logger.Errorf("[Asset_http:GetUTXOStatuses] recovered panic on %s:%d: %v", txHash.String(), vout, r)
 						retErr = echo.NewHTTPError(http.StatusInternalServerError, errors.NewProcessingError("internal error getting utxo %s:%d", txHash.String(), vout).Error())
 					}
@@ -293,13 +314,23 @@ func (h *HTTP) GetUTXOStatuses() func(c echo.Context) error {
 		lk.logFailures(ctx)
 
 		if err != nil {
-			h.logger.Errorf("[Asset_http:GetUTXOStatuses] fan-out failed: %s", err.Error())
+			if paid {
+				h.logger.Errorf("[Asset_http:GetUTXOStatuses] paid lookup failed")
+				if ctx.Err() != nil {
+					return echo.NewHTTPError(http.StatusServiceUnavailable, "paid status lookup timed out")
+				}
+				return echo.NewHTTPError(http.StatusInternalServerError, "internal error getting paid UTXO status")
+			}
 
+			h.logger.Errorf("[Asset_http:GetUTXOStatuses] fan-out failed: %s", err.Error())
 			return err
 		}
 
 		after, err := h.utxoStatusBestBlock(ctx)
 		if err != nil {
+			if paid {
+				return echo.NewHTTPError(http.StatusServiceUnavailable, "best block unavailable")
+			}
 			return echo.NewHTTPError(http.StatusServiceUnavailable, errors.NewServiceUnavailableError("best block unavailable", err).Error())
 		}
 
@@ -693,7 +724,7 @@ func (l *utxoStatusLookup) record(ctx context.Context, txHash *chainhash.Hash, v
 		}
 	}
 
-	sr, err := l.h.repository.GetUtxo(ctx, spend)
+	sr, err := l.readSpend(ctx, spend)
 	if err != nil && !isStoreNotFound(err) {
 		if ctx.Err() != nil {
 			return rec, ctx.Err()
@@ -871,6 +902,19 @@ func (l *utxoStatusLookup) record(ctx context.Context, txHash *chainhash.Hash, v
 	}
 
 	return rec, nil
+}
+
+func (l *utxoStatusLookup) readSpend(ctx context.Context, spend *utxo.Spend) (*utxo.SpendResponse, error) {
+	select {
+	case utxoStatusSpendSem <- struct{}{}:
+		defer func() { <-utxoStatusSpendSem }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return l.h.repository.GetUtxo(ctx, spend)
 }
 
 // storable applies the script rules of the era the output was created in.

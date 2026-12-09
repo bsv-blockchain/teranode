@@ -4,6 +4,7 @@ import (
 	"errors" //nolint:depguard // refactor needed to use the internal errors package
 	"fmt"
 	"net/url"
+	"os"
 	"runtime"
 	"strings"
 	"time"
@@ -279,6 +280,8 @@ func NewSettings(alternativeContext ...string) *Settings {
 			// own longdesc for its current status.
 			UTXOStatusPriceSatoshis: utxoStatusPrice,
 			UTXOStatusWalletURL:     getString("asset_utxoStatusWalletURL", "", alternativeContext...),
+			UTXOStatusWalletToken:   os.Getenv("TERANODE_UTXO_STATUS_WALLET_TOKEN"),
+			UTXOStatusReceiptsDSN:   os.Getenv("TERANODE_UTXO_STATUS_RECEIPTS_DSN"),
 			MaxBatchRecords:         getInt("asset_maxBatchRecords", 16384, alternativeContext...),
 			MaxBatchResponseBytes:   getInt64("asset_maxBatchResponseBytes", 0, alternativeContext...),
 			MaxUTXOsPerTx:           getInt("asset_maxUTXOsPerTx", 0, alternativeContext...),

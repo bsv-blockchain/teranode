@@ -4,10 +4,10 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -19,6 +19,7 @@ import (
 	"github.com/bsv-blockchain/go-sdk/transaction"
 	"github.com/bsv-blockchain/go-sdk/transaction/template/p2pkh"
 	"github.com/bsv-blockchain/go-sdk/wallet"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/stretchr/testify/require"
 )
 
@@ -36,7 +37,7 @@ func TestPaidStatusWalletAcceptanceRecovery(t *testing.T) {
 		return &rows, nil
 	})
 	calls := 0
-	lost := errors.New("wallet ACK lost after commit")
+	lost := errors.NewError("wallet ACK lost after commit")
 	payee.OnInternalizeAction().Do(func(_ context.Context, args wallet.InternalizeActionArgs, _ string) (*wallet.InternalizeActionResult, error) {
 		calls++
 		require.Equal(t, []string{binding.label}, args.Labels)
@@ -67,7 +68,7 @@ func TestPaidStatusWalletAcceptanceRecovery(t *testing.T) {
 		require.Nil(t, reply)
 	}
 	payee.OnListActions().Do(func(context.Context, wallet.ListActionsArgs, string) (*wallet.ListActionsResult, error) {
-		return nil, errors.New("wallet offline")
+		return nil, errors.NewError("wallet offline")
 	})
 	_, err = w.InternalizeAction(ctx, wallet.InternalizeActionArgs{}, "")
 	require.ErrorContains(t, err, "unable to reconcile")
@@ -198,6 +199,9 @@ func TestPaidStatusGoAuthFetch(t *testing.T) {
 			} else {
 				require.Equal(t, http.StatusBadRequest, r.StatusCode)
 				require.Zero(t, reads.Load())
+				receipts.mu.Lock()
+				defer receipts.mu.Unlock()
+				require.Empty(t, receipts.rows)
 			}
 		})
 	}
@@ -235,4 +239,19 @@ func TestPaidStatusRejectsOverLimitBatchBeforePayment(t *testing.T) {
 	require.Equal(t, http.StatusRequestEntityTooLarge, r.StatusCode)
 	require.Zero(t, paid.Load())
 	require.Zero(t, reads.Load())
+}
+
+func TestPaidStatusUsesReceiptStoreFreshness(t *testing.T) {
+	// The receipt store checked this observation against its own clock. A
+	// replica with a different local clock must still send the result.
+	response := httptest.NewRecorder()
+	observed := time.Now().Add(-time.Minute)
+	writePaidStatusResponse(response, paidStatusResponse{
+		Status: http.StatusOK, Body: []byte("{}"), CreatedAt: observed,
+	}, nil, 7)
+
+	require.Equal(t, http.StatusOK, response.Code)
+	require.Equal(t, "{}", response.Body.String())
+	require.Equal(t, strconv.FormatInt(observed.UnixMilli(), 10), response.Header().Get(paidStatusObservedAt))
+	require.Equal(t, "7", response.Header().Get("X-BSV-Payment-Satoshis-Paid"))
 }

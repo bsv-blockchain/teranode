@@ -2,10 +2,13 @@ package httpimpl
 
 import (
 	"context"
-	"errors"
+	"net/http"
 	"time"
 
+	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -15,30 +18,37 @@ const (
 	statusReceiptLockRetry = 25 * time.Millisecond
 )
 
-var errStatusReceiptBusy = errors.New("payment is being redeemed")
-
 // Sharing this table across payee replicas gives one redemption per payment.
 // Keep the transaction ID longer than the maximum lifetime of a valid quote.
 type postgresStatusReceipts struct {
-	pool   *pgxpool.Pool
-	cancel context.CancelFunc
-	done   chan struct{}
+	pool        *pgxpool.Pool
+	redemptions chan struct{}
+	logger      ulogger.Logger
+	cancel      context.CancelFunc
+	done        chan struct{}
 }
 
-func openStatusReceipts(ctx context.Context, dsn string) (*postgresStatusReceipts, error) {
+func statusReceiptPoolConfig(dsn string) (*pgxpool.Config, error) {
 	cfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
-		return nil, errors.New("invalid UTXO status receipts DSN")
+		return nil, errors.NewConfigurationError("invalid UTXO status receipts DSN")
 	}
 	// The pool is dedicated to paid lookups. Allow an operator to set a
 	// lower ceiling in the DSN to fit the total budget across replicas.
 	cfg.MaxConns = min(cfg.MaxConns, statusReceiptPoolSize)
-	if cfg.MinConns > cfg.MaxConns || cfg.MinIdleConns > cfg.MaxConns {
-		return nil, errors.New("UTXO status receipt pool minimum exceeds its maximum")
+	if cfg.MaxConns < 2 {
+		return nil, errors.NewConfigurationError("UTXO status receipt pool needs at least two connections")
 	}
-	pool, err := pgxpool.NewWithConfig(ctx, cfg)
+	if cfg.MinConns > cfg.MaxConns || cfg.MinIdleConns > cfg.MaxConns {
+		return nil, errors.NewConfigurationError("UTXO status receipt pool minimum exceeds its maximum")
+	}
+	return cfg, nil
+}
+
+func openStatusReceipts(ctx context.Context, cfg *pgxpool.Config, logger ulogger.Logger) (*postgresStatusReceipts, error) {
+	pool, err := pgxpool.NewWithConfig(ctx, cfg.Copy())
 	if err != nil {
-		return nil, errors.New("unable to open UTXO status receipt pool")
+		return nil, errors.NewServiceUnavailableError("unable to open UTXO status receipt pool")
 	}
 	err = pgx.BeginFunc(ctx, pool, func(tx pgx.Tx) error {
 		// IF NOT EXISTS alone can race in PostgreSQL's catalogs during two
@@ -62,11 +72,14 @@ func openStatusReceipts(ctx context.Context, dsn string) (*postgresStatusReceipt
 
 	if err != nil {
 		pool.Close()
-		return nil, errors.New("unable to initialize UTXO status receipts")
+		return nil, errors.NewServiceUnavailableError("unable to initialize UTXO status receipts")
 	}
 	// The sweeper also prunes the final responses after traffic stops.
 	sweepCtx, cancel := context.WithCancel(context.Background())
-	s := &postgresStatusReceipts{pool: pool, cancel: cancel, done: make(chan struct{})}
+	s := &postgresStatusReceipts{
+		pool: pool, redemptions: make(chan struct{}, cfg.MaxConns-1), logger: logger,
+		cancel: cancel, done: make(chan struct{}),
+	}
 	go s.prune(sweepCtx)
 	return s, nil
 }
@@ -90,9 +103,23 @@ func (s *postgresStatusReceipts) prune(ctx context.Context) {
 func (s *postgresStatusReceipts) sweep(parent context.Context) {
 	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
-	for ctx.Err() == nil {
+	for {
 		cleared, removed, err := s.pruneBatch(ctx)
-		if err != nil || max(cleared, removed) < 128 {
+		if err != nil {
+			if parent.Err() == nil {
+				var pgErr *pgconn.PgError
+				switch {
+				case errors.As(err, &pgErr):
+					s.logger.Warnf("Paid UTXO status receipt sweep failed (PostgreSQL SQLSTATE %s)", pgErr.Code)
+				case ctx.Err() != nil:
+					s.logger.Warnf("Paid UTXO status receipt sweep timed out")
+				default:
+					s.logger.Warnf("Paid UTXO status receipt sweep failed (%T)", err)
+				}
+			}
+			return
+		}
+		if max(cleared, removed) < 128 {
 			return
 		}
 	}
@@ -118,6 +145,12 @@ func (s *postgresStatusReceipts) Redeem(ctx context.Context, txid, key string, r
 
 func (s *postgresStatusReceipts) redeemOnce(ctx context.Context, txid, key string, run func() (paidStatusResponse, error)) (paidStatusResponse, error) {
 	var result paidStatusResponse
+	admitted := false
+	defer func() {
+		if admitted {
+			<-s.redemptions
+		}
+	}()
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
 		var locked bool
 		if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))`, txid).Scan(&locked); err != nil {
@@ -128,18 +161,19 @@ func (s *postgresStatusReceipts) redeemOnce(ctx context.Context, txid, key strin
 		}
 
 		var bound string
-		var observed time.Time
-		err := tx.QueryRow(ctx, `SELECT request_hash, observed_at, response FROM teranode_paid_utxo_status WHERE txid=$1`, txid).
-			Scan(&bound, &observed, &result.Body)
+		var fresh bool
+		err := tx.QueryRow(ctx, `SELECT request_hash, observed_at, response,
+			observed_at > statement_timestamp() - $2::bigint * interval '1 second'
+			FROM teranode_paid_utxo_status WHERE txid=$1`, txid, int64(paidStatusFreshness/time.Second)).
+			Scan(&bound, &result.CreatedAt, &result.Body, &fresh)
 		if err == nil {
 			if key != bound {
 				return errPaymentReused
 			}
-			if len(result.Body) == 0 || time.Since(observed) >= paidStatusFreshness {
+			if len(result.Body) == 0 || !fresh {
 				return errStatusExpired
 			}
-			result.CreatedAt = observed
-			result.Status = 200
+			result.Status = http.StatusOK
 			return nil
 		}
 		if !errors.Is(err, pgx.ErrNoRows) {
@@ -147,29 +181,37 @@ func (s *postgresStatusReceipts) redeemOnce(ctx context.Context, txid, key strin
 		}
 
 		// Keep one connection and the transaction-scoped lock across wallet
-		// acceptance. A lease could expire while the wallet is still
-		// committing, allowing a second replica to internalize the payment.
+		// acceptance. Leave at least one connection for replays and pruning
+		// even if the wallet is slow to refuse a series of payments.
+		select {
+		case s.redemptions <- struct{}{}:
+		default:
+			return errStatusReceiptFull
+		}
+		// Release the permit after the transaction commits or rolls back.
+		admitted = true
 		result, err = run()
 		if err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `INSERT INTO teranode_paid_utxo_status(txid,request_hash,observed_at,response)
-			VALUES ($1,$2,$3,$4)`, txid, key, result.CreatedAt, result.Body)
-		return err
+		// PostgreSQL timestamps the completed observation. Transaction time
+		// would measure from before the wallet acceptance and lookup.
+		return tx.QueryRow(ctx, `INSERT INTO teranode_paid_utxo_status(txid,request_hash,observed_at,response)
+			VALUES ($1,$2,statement_timestamp(),$3) RETURNING observed_at`, txid, key, result.Body).Scan(&result.CreatedAt)
 	})
 	return result, err
 }
 
 func (s *postgresStatusReceipts) pruneBatch(ctx context.Context) (int64, int64, error) {
-	now := time.Now().UTC()
 	removed, err := s.pool.Exec(ctx, `DELETE FROM teranode_paid_utxo_status WHERE txid IN
-		(SELECT txid FROM teranode_paid_utxo_status WHERE observed_at <= $1
-		 ORDER BY observed_at LIMIT 128 FOR UPDATE SKIP LOCKED)`, now.Add(-statusReceiptRetention))
+		(SELECT txid FROM teranode_paid_utxo_status WHERE observed_at <= statement_timestamp() - $1::bigint * interval '1 second'
+		 ORDER BY observed_at LIMIT 128 FOR UPDATE SKIP LOCKED)`, int64(statusReceiptRetention/time.Second))
 	if err != nil {
 		return 0, 0, err
 	}
 	cleared, err := s.pool.Exec(ctx, `UPDATE teranode_paid_utxo_status SET response=NULL WHERE txid IN
-		(SELECT txid FROM teranode_paid_utxo_status WHERE response IS NOT NULL AND observed_at <= $1
-		 ORDER BY observed_at LIMIT 128 FOR UPDATE SKIP LOCKED)`, now.Add(-paidStatusFreshness))
+		(SELECT txid FROM teranode_paid_utxo_status WHERE response IS NOT NULL
+		 AND observed_at <= statement_timestamp() - $1::bigint * interval '1 second'
+		 ORDER BY observed_at LIMIT 128 FOR UPDATE SKIP LOCKED)`, int64(paidStatusFreshness/time.Second))
 	return cleared.RowsAffected(), removed.RowsAffected(), err
 }

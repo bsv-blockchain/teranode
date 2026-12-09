@@ -41,6 +41,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/time/rate"
 )
 
 type statusOutpoint struct {
@@ -305,6 +306,52 @@ type countingLogger struct {
 func (l *countingLogger) Warnf(format string, args ...interface{}) {
 	l.warns.Add(1)
 	l.Logger.Warnf(format, args...)
+}
+
+func TestGetUTXOStatusesChargesFreeBudgetPerRecord(t *testing.T) {
+	initPrometheusMetrics()
+	outpoint := statusOutpoint{statusHash(1), 0}
+	h, repo, c, rec := mockStatusHTTP(t, statusBody(outpoint, outpoint))
+	c.Request().Method = http.MethodPost
+
+	err := h.getUTXOStatuses(rate.NewLimiter(0, 1))(c)
+
+	var httpErr *echo.HTTPError
+	require.ErrorAs(t, err, &httpErr)
+	require.Equal(t, http.StatusTooManyRequests, httpErr.Code)
+	require.Equal(t, "1", rec.Header().Get("Retry-After"))
+	repo.AssertNotCalled(t, "GetBestBlockHeader")
+}
+
+type statusErrorLogger struct {
+	ulogger.TestLogger
+	lastError string
+}
+
+func (l *statusErrorLogger) Errorf(format string, args ...interface{}) {
+	l.lastError = fmt.Sprintf(format, args...)
+}
+
+func TestGetUTXOStatusesRedactsPaidPanic(t *testing.T) {
+	initPrometheusMetrics()
+	outpoint := statusOutpoint{statusHash(1), 4}
+	h, repo, c, _ := mockStatusHTTP(t, statusBody(outpoint))
+	logger := &statusErrorLogger{}
+	h.logger = logger
+	repo.On("GetBestBlockHeader").Return(testBlockHeader, &model.BlockHeaderMeta{Height: statusChainTip}, nil).Once()
+	repo.On("GetTxFundingRecord", &outpoint.TxID).Panic("fixture outpoint " + outpoint.TxID.String())
+	ctx := context.WithValue(c.Request().Context(), receiptAttemptKey{}, &receiptAttempt{})
+	c.SetRequest(c.Request().WithContext(ctx))
+	c.Request().Method = http.MethodPost
+
+	err := h.GetUTXOStatuses()(c)
+
+	var httpErr *echo.HTTPError
+	require.ErrorAs(t, err, &httpErr)
+	require.Equal(t, http.StatusInternalServerError, httpErr.Code)
+	require.NotContains(t, err.Error(), outpoint.TxID.String())
+	require.Contains(t, logger.lastError, "paid lookup failed")
+	require.NotContains(t, logger.lastError, outpoint.TxID.String())
 }
 
 func TestGetUTXOStatuses(t *testing.T) {
@@ -1562,10 +1609,14 @@ func (r *authFetchTestReceipts) Redeem(_ context.Context, txid, requestHash stri
 		if previous.requestHash != requestHash {
 			return paidStatusResponse{}, errPaymentReused
 		}
+		if time.Since(previous.response.CreatedAt) >= paidStatusFreshness {
+			return paidStatusResponse{}, errStatusExpired
+		}
 		return previous.response, nil
 	}
 	response, err := run()
 	if err == nil {
+		response.CreatedAt = time.Now().UTC()
 		r.rows[txid] = authFetchTestReceipt{requestHash: requestHash, response: response}
 	}
 	return response, err

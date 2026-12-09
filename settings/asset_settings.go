@@ -4,6 +4,9 @@ const UTXOStatusPriceUnset = -1
 
 // AssetSettings configures the Asset Server/DataHub service.
 type AssetSettings struct {
+	// Environment-only secrets are excluded from settings exports and JSON responses.
+	UTXOStatusWalletToken               string  `key:"-" json:"-" redact:"true"`
+	UTXOStatusReceiptsDSN               string  `key:"-" json:"-" redact:"true"`
 	UTXOStatusPriceSatoshis             int     `key:"asset_utxoStatusPriceSatoshis" type:"int" desc:"Satoshis charged per anchored UTXO status request" default:"-1" category:"Asset" usage:"Omit to disable the route. Set zero to explicitly serve free status, or a positive price to enable BRC-105 with a wallet and shared PostgreSQL."`
 	UTXOStatusWalletURL                 string  `key:"asset_utxoStatusWalletURL" type:"string" desc:"BRC-100 WalletWire payment wallet URL" default:"" category:"Asset" usage:"Dedicated payee wallet; remote endpoints require HTTPS and TERANODE_UTXO_STATUS_WALLET_TOKEN. Configure shared receipts in TERANODE_UTXO_STATUS_RECEIPTS_DSN."`
 	APIPrefix                           string  `key:"asset_apiPrefix" desc:"API path prefix" default:"/api/v1" category:"Asset" usage:"URL prefix for REST endpoints" type:"string" longdesc:"### Purpose\nSets the URL path prefix for Asset Server REST API endpoints.\n\n### How It Works\nAll API routes are mounted under this prefix. For example, with prefix /api/v1, the transaction endpoint becomes /api/v1/tx/{txid}.\n\n### Use Cases\n- Running multiple API versions simultaneously\n- Mounting API under custom path for reverse proxy configurations\n\n### Recommendations\n- **/api/v1** (default) - Provides versioned API namespace\n- Use versioned prefixes to support API evolution"`

@@ -360,11 +360,14 @@ func (repo *Repository) GetTxFundingRecord(ctx context.Context, hash *chainhash.
 	// A store may return from a cancelled read while its batch and external
 	// blob work carries on under its own context. The permit is the
 	// process-wide bound, so the read is detached from the caller's
-	// cancellation: the permit is held until the store's read returns. How long
-	// that takes is bounded by the store itself (for Aerospike, its batch
-	// timeout, 5 minutes by default, and its batch-completion guard). The wait
-	// for the permit above still honours the caller's context.
-	readCtx := context.WithoutCancel(ctx)
+	// cancellation. Retain the caller's deadline and add a ceiling for calls
+	// without a deadline, including on SQL stores without a read timeout.
+	deadline := time.Now().Add(30 * time.Second)
+	if callerDeadline, ok := ctx.Deadline(); ok && callerDeadline.Before(deadline) {
+		deadline = callerDeadline
+	}
+	readCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
+	defer cancel()
 
 	return repo.UtxoStore.Get(readCtx, hash, TxFundingRecordFields...)
 }
@@ -1111,6 +1114,13 @@ func (repo *Repository) GetSubtreeHead(ctx context.Context, hash *chainhash.Hash
 	return subtree, numNodesInt, nil
 }
 
+type redactOutpointLogKey struct{}
+
+// WithOutpointLogRedaction suppresses repository diagnostics that name an outpoint.
+func WithOutpointLogRedaction(ctx context.Context) context.Context {
+	return context.WithValue(ctx, redactOutpointLogKey{}, true)
+}
+
 // GetUtxo retrieves detailed spend information for a specific UTXO.
 //
 // Parameters:
@@ -1129,7 +1139,9 @@ func (repo *Repository) GetUtxo(ctx context.Context, spend *utxo.Spend) (*utxo.S
 	// spend.UTXOHash may be nil — callers that locate the record by primary
 	// key (txid, vout) intentionally skip recomputing the hash. Log identifiers
 	// that are always present instead of dereferencing UTXOHash.
-	repo.logger.Debugf("[Repository] GetUtxo: %s:%d", spend.TxID, spend.Vout)
+	if ctx.Value(redactOutpointLogKey{}) == nil {
+		repo.logger.Debugf("[Repository] GetUtxo: %s:%d", spend.TxID, spend.Vout)
+	}
 
 	resp, err := repo.UtxoStore.GetSpend(ctx, spend)
 	if err != nil {
