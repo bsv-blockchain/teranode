@@ -5,6 +5,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
@@ -59,7 +60,8 @@ opens it, with its normal startup. On Postgres that runs its create-if-missing s
 the blocks table's autovacuum option, makes sure its chain-write row exists, and starts its background
 work: a rebuild of its on_main_chain flags, and a periodic sweep that deletes old block-ID
 reservation rows whose blocks are stored. The audit reads none of those flags; it walks the chain by
-parent hash.
+parent hash. On Postgres it opens the store with a lock_timeout of 10 seconds, so a step that would
+wait on another session's lock fails the command instead of queuing.
 
 The Aerospike scan reads every record in the chosen partitions. The utxoset utxo and spend_journal
 tables are read with one count each, a full scan of each table. A run limited with --partitions or
@@ -92,7 +94,26 @@ type laneAuditChain interface {
 }
 
 var openLaneAuditChain = func(logger ulogger.Logger, tSettings *settings.Settings) (laneAuditChain, error) {
-	return blockchainstore.NewStore(logger, tSettings.BlockChain.StoreURL, tSettings)
+	return blockchainstore.NewStore(logger, laneAuditStoreURL(tSettings.BlockChain.StoreURL), tSettings)
+}
+
+// laneAuditLockTimeout bounds each lock wait while the blockchain store opens. Its schema steps
+// would otherwise queue behind another session's lock and hold up that table's readers.
+const laneAuditLockTimeout = "10s"
+
+// laneAuditStoreURL returns a copy of a PostgreSQL store URL with laneAuditLockTimeout set; any
+// other URL is returned as it is.
+func laneAuditStoreURL(u *url.URL) *url.URL {
+	if u == nil || u.Scheme != "postgres" {
+		return u
+	}
+
+	withTimeout := *u
+	query := withTimeout.Query()
+	query.Set("lock_timeout", laneAuditLockTimeout)
+	withTimeout.RawQuery = query.Encode()
+
+	return &withTimeout
 }
 
 // laneAuditScan reads the UTXO store's records against chain.

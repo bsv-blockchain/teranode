@@ -165,3 +165,19 @@ func TestLaneAuditScanForUtxoset(t *testing.T) {
 	_, err = scan(context.Background(), audit.NewChain(nil, 0))
 	require.ErrorContains(t, err, "reach the database")
 }
+
+// The blockchain store opens with a lock timeout on PostgreSQL, so its schema steps cannot queue
+// behind another session's lock; the settings' own URL is left as it was.
+func TestLaneAuditStoreURLBoundsLockWaits(t *testing.T) {
+	pg, err := url.Parse("postgres://user:pass@db:5432/blockchain?sslmode=disable")
+	require.NoError(t, err)
+
+	got := laneAuditStoreURL(pg)
+	require.Equal(t, laneAuditLockTimeout, got.Query().Get("lock_timeout"))
+	require.Equal(t, "disable", got.Query().Get("sslmode"))
+	require.Empty(t, pg.Query().Get("lock_timeout"))
+
+	sqlite, err := url.Parse("sqlite:///blockchain")
+	require.NoError(t, err)
+	require.Same(t, sqlite, laneAuditStoreURL(sqlite))
+}

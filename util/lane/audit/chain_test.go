@@ -82,6 +82,11 @@ func TestWalkMainChainReadsDownToFromHeightInRisingOrder(t *testing.T) {
 		require.True(t, chain.OnMain(b.ID))
 	}
 
+	// A walk from the tip's own height holds the tip.
+	chain, _, err = WalkMainChain(context.Background(), src, 7)
+	require.NoError(t, err)
+	require.Equal(t, []Block{{ID: 17, Height: 7}}, chain.Blocks)
+
 	chain, _, err = WalkMainChain(context.Background(), src, 5)
 	require.NoError(t, err)
 	require.Equal(t, []Block{{ID: 15, Height: 5}, {ID: 16, Height: 6, MinedSet: true}, {ID: 17, Height: 7}}, chain.Blocks)
