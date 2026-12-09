@@ -536,6 +536,10 @@ func TestUnspendableColumnAndIndexesAreAddedToAnOldDatabase(t *testing.T) {
 		_, err := store.Create(ctx, old, 1000)
 		require.NoError(t, err)
 
+		// The DDL below skips the build lock schema startup takes, so it waits for the open's
+		// background CREATE INDEX CONCURRENTLY: DROP INDEX queued behind it deadlocks on Postgres.
+		require.Eventually(t, store.conflictingIndexReady.Load, 30*time.Second, 10*time.Millisecond)
+
 		for _, name := range indexes {
 			_, err = store.db.ExecContext(ctx, `DROP INDEX `+name)
 			require.NoError(t, err)

@@ -549,6 +549,12 @@ type SubtreeProcessor struct {
 	// and only the processor goroutine reads it.
 	reorgTipSeenAt time.Time
 
+	// reorgPendingD1 is the transactions a fork reorg moved back that the fast path flagged mined and
+	// has not put in the installed subtrees yet: the ones only the lost block had and the pending set
+	// did not. reset() sweeps them next to the installed subtrees, and clears it once it has. Only the
+	// processor goroutine touches it.
+	reorgPendingD1 []chainhash.Hash
+
 	// diskTxMapShadow is the inactive half of the double-buffered disk-backed
 	// currentTxMap, mirroring currentTxMapShadow for the in-memory path. It is
 	// always empty while inactive: resetSubtreeState swaps it in, and the commit
@@ -2033,6 +2039,18 @@ func (stp *SubtreeProcessor) reset(blockHeader *model.BlockHeader, moveBackBlock
 			return err
 		}
 
+		// A failed in-place fork reorg (reorgInPlace) flagged the lost block's transactions mined and has
+		// not put them in the subtrees above yet.
+		for _, hash := range stp.reorgPendingD1 {
+			chunk = append(chunk, hash)
+
+			if len(chunk) == resetSweepChunkSize {
+				if err := markChunk(); err != nil {
+					return err
+				}
+			}
+		}
+
 		if err := markChunk(); err != nil {
 			return err
 		}
@@ -2040,6 +2058,8 @@ func (stp *SubtreeProcessor) reset(blockHeader *model.BlockHeader, moveBackBlock
 		if marked > 0 {
 			stp.logger.Infof("[SubtreeProcessor][reset] marked %d assembly txs as not on longest chain before clearing state", marked)
 		}
+
+		stp.reorgPendingD1 = nil
 	}
 
 	stp.phases.done("mark_assembly")
@@ -6330,26 +6350,45 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 	stp.clearStrandedHeld()
 	defer stp.clearStrandedHeld()
 
+	// The in-place fast path (issue 2269) takes the whole move back and forward when it applies. A decline
+	// leaves everything as it found it and falls through to the loops below.
+	slowBackBlocks, slowForwardBlocks := moveBackBlocks, moveForwardBlocks
+
+	var fastMarkOnLongestChain []chainhash.Hash
+
+	if stp.settings.BlockAssembly.ReorgFastPath {
+		fast, fastErr := stp.reorgInPlace(ctx, moveBackBlocks, moveForwardBlocks, moveBackConflicting)
+		if fastErr != nil {
+			return fastErr
+		}
+
+		if fast != nil {
+			slowBackBlocks, slowForwardBlocks = nil, nil
+			movedBackBlockTxMap = fast.movedBack
+			fastMarkOnLongestChain = fast.markOnLongestChain
+		}
+	}
+
 	var reversedBlocks []chainhash.Hash
 
 	// A forward block without subtrees returns before resetSubtreeState, so the step that
 	// resizes the subtrees is the last forward block that has some, or the move-back when none does.
 	resizeStep := -1
 
-	for blockIdx, block := range moveForwardBlocks {
+	for blockIdx, block := range slowForwardBlocks {
 		if block != nil && len(block.Subtrees) > 0 {
 			resizeStep = blockIdx
 		}
 	}
 
-	for i, block := range moveBackBlocks {
+	for i, block := range slowBackBlocks {
 		stp.reportProgressUnlessDone(ctx)
 
 		// move back the block, getting all the transactions in the block and any conflicting hashes
 		// when no forward block has subtrees, nothing after the move-back resizes them, so its last
 		// step builds properly sized subtrees; each move-back rebuilds from a flat list, so the
 		// earlier steps' output is replaced and stays at 1M leaves
-		subtreesNodes, conflictingHashes, err := stp.moveBackBlock(ctx, block, resizeStep < 0 && i == len(moveBackBlocks)-1)
+		subtreesNodes, conflictingHashes, err := stp.moveBackBlock(ctx, block, resizeStep < 0 && i == len(slowBackBlocks)-1)
 		if err != nil {
 			return err
 		}
@@ -6516,7 +6555,7 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 		stp.logger.Warnf("[reorgBlocks] could not retire the forward conflict checklists of %d reversed blocks: %v", len(reversedBlocks), retireErr)
 	}
 
-	if len(moveBackBlocks) > 0 {
+	if len(slowBackBlocks) > 0 {
 		// we've moved back x blocks, we need to set the current block header to the parent of the last block we moved back
 		lastMoveBackBlock := moveBackBlocks[len(moveBackBlocks)-1]
 		parentHeader, _, err := stp.blockchainClient.GetBlockHeader(ctx, lastMoveBackBlock.Header.HashPrevBlock)
@@ -6543,10 +6582,12 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 		rawLosingTxHashes  = make([]chainhash.Hash, 0, 1024)
 	)
 
+	markOnLongestChain = append(markOnLongestChain, fastMarkOnLongestChain...)
+
 	stp.reorgForwardTxMapSubtrees = []chainhash.Hash{}
 	defer func() { stp.reorgForwardTxMapSubtrees = nil }()
 
-	for blockIdx, block := range moveForwardBlocks {
+	for blockIdx, block := range slowForwardBlocks {
 		stp.reportProgressUnlessDone(ctx)
 
 		resizeSubtrees := blockIdx == resizeStep
