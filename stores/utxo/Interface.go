@@ -278,15 +278,18 @@ type IgnoreFlags struct {
 	// RequireParentOutputs makes a spend whose parent output is not found fail, even when the
 	// spending transaction already has a record. Without it the store reads that record as
 	// proof the spends were made in an earlier attempt and the parent has since been pruned
-	// ("already blessed"), which holds only when records are created after their spends. Set
-	// ONLY by DefaultSpendAndCreateMulti's second-wave spends for a WithBelowCheckpoint list,
-	// whose records the first wave created before any of those spends, so the record proves
-	// nothing. Its first-wave combined calls spend before they create and leave it unset.
+	// ("already blessed"), which holds only when records are created after their spends. Set by
+	// DefaultSpendAndCreateMulti's second-wave spends for a WithBelowCheckpoint list, whose records
+	// the first wave created before any of those spends, so the record proves nothing; its
+	// first-wave combined calls spend before they create and leave it unset. Also set, with
+	// ListSpend, on every spend of the netted list write, where a spender's unfinished record may
+	// already exist.
 	RequireParentOutputs bool
 	// ListSpend marks a spend of the netted list write (UnfinishedListWriter), whose spender's
 	// record the list leaves unfinished, where another writer can finish it on this call's spends.
 	// A failed call then reverses its spends only when the spender has no record, or after a
-	// refusal no writer gets past (RefusedForGood). Stores without that write ignore it.
+	// refusal no writer gets past (RefusedForGood). It takes effect only with RequireParentOutputs,
+	// which the netted list sets with it. Stores without that write ignore it.
 	ListSpend bool
 }
 

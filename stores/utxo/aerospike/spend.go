@@ -641,7 +641,7 @@ func (s *Store) prepareSpendCallInputs(tx *bt.Tx, blockHeight uint32, lanePos ui
 	// class. The record may be a live transaction's, so a failed call reverses
 	// what it wrote and leaves its idempotent matches.
 	useRequireParentOutputs := len(ignoreFlags) > 0 && ignoreFlags[0].RequireParentOutputs
-	useListSpend := len(ignoreFlags) > 0 && ignoreFlags[0].ListSpend
+	useListSpend := useRequireParentOutputs && ignoreFlags[0].ListSpend
 
 	// SkipUTXOHashCheck is the below-checkpoint outpoint-only path: the inputs carry no parent
 	// output to hash, so each spend names its output by outpoint alone (Spend.OutpointOnly) and the
