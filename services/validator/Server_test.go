@@ -727,6 +727,8 @@ func TestValidateTransaction_BlockPathSpendsLockedParent(t *testing.T) {
 			store, err := utxosql.New(ctx, ulogger.TestLogger{}, tSettings, storeURL)
 			require.NoError(t, err)
 
+			t.Cleanup(func() { _ = store.Close(ctx) })
+
 			const height = uint32(101)
 
 			require.NoError(t, store.SetBlockHeight(height-1))
