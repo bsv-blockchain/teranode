@@ -24,7 +24,7 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 	s = reopenWithFlag(t, s, true)
 
 	mainTx, unminedTx, offTx, identTx, cbTx := mkTx(t, 2, 5_000), mkTx(t, 1, 6_000), mkTx(t, 3, 7_000), mkTx(t, 4, 8_000), mkTx(t, 5, 9_000)
-	strayCoinbase := mkTx(t, 6, 9_500)
+	strayCoinbase, preservedOnly := mkTx(t, 6, 9_500), mkTx(t, 7, 9_700)
 
 	_, err := s.Create(ctx, mainTx, 100, utxo.WithLanePosition(lane.Pack(3, 5)),
 		utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 11, BlockHeight: 100, OnLongestChain: true}))
@@ -54,6 +54,16 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 	// The duplicate coinbase's preserved copy is for block 12 and still names block 11.
 	_, err = s.pool.Exec(ctx, `INSERT INTO preserved_parent (txid, mined_height, block_id, subtree_idx, created_height, flags, preserve_until, lane_position)
 		VALUES ($1, 101, 12, 0, 101, $2, 1000, $3)`, cbTx.TxIDChainHash()[:], FlagCoinbase, lane.ToSigned(lane.CoinbasePosition(11)))
+	require.NoError(t, err)
+
+	// A duplicate coinbase whose block-11 row survives only in preserved_parent.
+	_, err = s.Create(ctx, preservedOnly, 101, utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 12, BlockHeight: 101, OnLongestChain: true}))
+	require.NoError(t, err)
+	_, err = s.pool.Exec(ctx, `UPDATE tx_mined SET flags = flags | $1, lane_position = $2 WHERE txid = $3`,
+		FlagCoinbase, lane.ToSigned(lane.CoinbasePosition(11)), preservedOnly.TxIDChainHash()[:])
+	require.NoError(t, err)
+	_, err = s.pool.Exec(ctx, `INSERT INTO preserved_parent (txid, mined_height, block_id, subtree_idx, created_height, flags, preserve_until, lane_position)
+		VALUES ($1, 100, 11, 0, 100, $2, 1000, $3)`, preservedOnly.TxIDChainHash()[:], FlagCoinbase, lane.ToSigned(lane.CoinbasePosition(11)))
 	require.NoError(t, err)
 
 	// An unmined coinbase whose identity row names block 13, which holds no copy of it: a fault.
@@ -99,21 +109,21 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 
 	require.Equal(t, map[audit.Count]int64{
 		audit.OwnLane:              4, // main, off-chain, and both rows of the mined-later record
-		audit.OwnCoinbaseLane:      4, // the duplicate coinbase's identity row, its rows for blocks 11 and 12, and its preserved copy
+		audit.OwnCoinbaseLane:      6, // the duplicate coinbases: identity row, rows for blocks 11 and 12, preserved copies
 		audit.OwnCoinbaseLaneWrong: 1, // the unmined coinbase naming block 13
 		audit.OwnNone:              1, // the unmined record
-		audit.CoverQueued:          7, // main, every row of each mined-later record, and the preserved copy
+		audit.CoverQueued:          9, // main, every row of each mined-later record, and the duplicate coinbases' rows
 		audit.CoverOffMain:         1,
 		audit.CoverNoOwn:           2,
 		audit.ParentsPresent:       1,
 		audit.ParentsMalformed:     1,
 		audit.ParentsMissing:       3, // unmined, and both rows of the mined-later record
-		audit.ParentsNotApplicable: 5,
+		audit.ParentsNotApplicable: 7,
 		audit.CoinWithPosition:     int64(len(mainTx.Outputs) + len(identTx.Outputs)),
-		audit.CoinWithoutPosition:  int64(len(unminedTx.Outputs) + len(cbTx.Outputs) + len(strayCoinbase.Outputs)),
+		audit.CoinWithoutPosition:  int64(len(unminedTx.Outputs) + len(cbTx.Outputs) + len(strayCoinbase.Outputs) + len(preservedOnly.Outputs)),
 		audit.CoinInvalid:          int64(len(offTx.Outputs)),
 	}, tally.Counts)
-	require.Equal(t, map[string]int64{"utxoset tx_mined": 5, "utxoset tx_ident": 4, "utxoset preserved_parent": 1}, tally.Kinds)
+	require.Equal(t, map[string]int64{"utxoset tx_mined": 6, "utxoset tx_ident": 4, "utxoset preserved_parent": 2}, tally.Kinds)
 
 	// Block 11's rows list the main record, the mined-later record's tx_mined copy and the coinbase,
 	// but not the identity row's own position.
