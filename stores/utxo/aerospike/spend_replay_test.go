@@ -421,21 +421,36 @@ func TestUnspendAfterAHistoricalMatchReleasesTheOutput_Aerospike(t *testing.T) {
 	require.NoError(t, err, "a different spender can take the released output")
 }
 
-// TestHistoricalMatchPassesWhenTheSpenderRecordExists_Aerospike pins an open decision. The existence
-// read asks whether the call's own transaction has a record. A create-first caller (the second wave
-// of SpendAndCreateMulti, RequireParentOutputs, which creates every record before spending) has
-// written that record already, so a replay of a pruned transaction arriving that way finds it and
-// its historical match passes. Such a call carries a transaction of a block being applied, not a
-// mempool submission.
+// TestHistoricalMatchPassesWhenTheSpenderRecordExists_Aerospike pins an open decision: a create-first
+// caller's finished record lets its historical match pass. An unfinished record (the netted write's)
+// reads as missing, so a replay of a pruned transaction written that way is still refused.
 func TestHistoricalMatchPassesWhenTheSpenderRecordExists_Aerospike(t *testing.T) {
 	t.Parallel()
 
-	f := newReplayFixture(t, replayConfig{})
-	f.prune(replayPruneBlock)
+	for _, unfinished := range []bool{false, true} {
+		t.Run(fmt.Sprintf("unfinished %v", unfinished), func(t *testing.T) {
+			t.Parallel()
 
-	_, err := f.store.Create(f.ctx, f.child, replayBlock)
-	require.NoError(t, err)
+			f := newReplayFixture(t, replayConfig{})
+			f.prune(replayPruneBlock)
 
-	_, err = f.store.Spend(f.ctx, f.child, replayBlock, utxo.IgnoreFlags{RequireParentOutputs: true})
-	require.NoError(t, err, "the record exists, so the historical match is an ordinary one")
+			var err error
+			if unfinished {
+				_, err = f.store.CreateUnfinished(f.ctx, f.child, replayBlock)
+			} else {
+				_, err = f.store.Create(f.ctx, f.child, replayBlock)
+			}
+
+			require.NoError(t, err)
+
+			_, err = f.store.Spend(f.ctx, f.child, replayBlock, utxo.IgnoreFlags{RequireParentOutputs: true})
+			if unfinished {
+				require.ErrorIs(t, err, errors.ErrUtxoSpendingTxPruned, "an unfinished record is no live spender")
+
+				return
+			}
+
+			require.NoError(t, err, "the record exists, so the historical match is an ordinary one")
+		})
+	}
 }

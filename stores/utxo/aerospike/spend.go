@@ -1096,9 +1096,17 @@ func (s *Store) rollbackPartialSpends(tx *bt.Tx, result *spendCompletionResult, 
 		s.rollbackBeforeProbe()
 	}
 
-	_, getErr := s.Get(rbCtx, tx.TxIDChainHash(), fields.Fee)
+	md, getErr := s.Get(rbCtx, tx.TxIDChainHash(), fields.Fee, fields.Creating)
 
 	decision := decideRollback(getErr)
+
+	// An unfinished record (utxo.UnfinishedListWriter) reads as missing to every other reader, so it
+	// is no live spender here either. Only the spends this call wrote are reversed: a match was
+	// spent by an earlier write of the record, which its fallback relies on.
+	if decision == rollbackSkipSpenderExists && md != nil && md.Creating {
+		decision = rollbackFire
+		rollback = result.spentSpends
+	}
 
 	if prometheusUtxoPartialSpendRollbacks != nil {
 		prometheusUtxoPartialSpendRollbacks.WithLabelValues(decision.String()).Inc()
@@ -1425,8 +1433,9 @@ func (s *Store) refuseHistoricalReplays(ctx context.Context, tx *bt.Tx, items []
 	return historical
 }
 
-// spenderRecordExists reads whether the transaction has a record in the store: one existence read
-// of its master record, the key every transaction's own record lives under.
+// spenderRecordExists reads whether the transaction has a finished record in the store: one read of
+// the creating bin of its master record, the key every transaction's own record lives under. An
+// unfinished record (utxo.UnfinishedListWriter) reads as missing, as it does to every other reader.
 func (s *Store) spenderRecordExists(ctx context.Context, txHash *chainhash.Hash) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
@@ -1437,12 +1446,18 @@ func (s *Store) spenderRecordExists(ctx context.Context, txHash *chainhash.Hash)
 		return false, err
 	}
 
-	exists, aErr := s.client.Exists(util.GetAerospikeReadPolicy(s.settings), key)
+	rec, aErr := s.client.Get(util.GetAerospikeReadPolicy(s.settings), key, fields.Creating.String())
 	if aErr != nil {
+		if aErr.Matches(types.KEY_NOT_FOUND_ERROR) {
+			return false, nil
+		}
+
 		return false, aErr
 	}
 
-	return exists, nil
+	creating, _ := rec.Bins[fields.Creating.String()].(bool)
+
+	return !creating, nil
 }
 
 type keyIgnoreLocked struct {

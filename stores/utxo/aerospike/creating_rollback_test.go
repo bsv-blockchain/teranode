@@ -6,11 +6,13 @@ import (
 	aerospike "github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/require"
 )
@@ -109,4 +111,94 @@ func TestPartialSpendRollbackSuppressedByCreatingParent(t *testing.T) {
 	require.NotNil(t, resp.SpendingData,
 		"ErrTxCreating is a transient 2PC window like ErrTxLocked: rolling back can clear a slot a concurrent winner owns")
 	require.Equal(t, child.TxIDChainHash().String(), resp.SpendingData.TxID.String())
+}
+
+// A spend that fails under the spender's unfinished record (utxo.UnfinishedListWriter) reverses the
+// outputs it spent fresh, since that record reads as missing, and keeps one the record already held.
+func TestPartialSpendRollbackUnderAnUnfinishedRecordReversesOnlyFreshSpends(t *testing.T) {
+	t.Parallel()
+
+	logger := ulogger.NewErrorTestLogger(t)
+	tSettings := test.CreateBaseTestSettings(t)
+
+	_, store, ctx, deferFn := initAerospike(t, tSettings, logger)
+	t.Cleanup(deferFn)
+
+	dummy := bscript.NewFromBytes([]byte{0x00, 0x48, 0x30, 0x45})
+	address := "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"
+
+	// Three stored parents, each from a root of its own: the root's first output, less a fee.
+	newParent := func() *bt.Tx {
+		root := uniqueTx(tests.Tx.Clone())
+		_, _, err := store.SpendAndCreate(ctx, root, 1000, utxo.WithCreateOnly())
+		require.NoError(t, err)
+
+		in := root.Outputs[0]
+
+		tx := bt.NewTx()
+		require.NoError(t, tx.From(root.TxIDChainHash().String(), 0, in.LockingScript.String(), in.Satoshis))
+		tx.Inputs[0].UnlockingScript = dummy
+		require.NoError(t, tx.PayToAddress(address, in.Satoshis-1_000))
+
+		_, _, err = store.SpendAndCreate(ctx, tx, 1000, utxo.WithCreateOnly())
+		require.NoError(t, err)
+
+		return tx
+	}
+
+	held, fresh, contested := newParent(), newParent(), newParent()
+
+	spender := func(parents ...*bt.Tx) *bt.Tx {
+		tx := bt.NewTx()
+
+		var total uint64
+
+		for _, p := range parents {
+			require.NoError(t, tx.From(p.TxIDChainHash().String(), 0, p.Outputs[0].LockingScript.String(), p.Outputs[0].Satoshis))
+			total += p.Outputs[0].Satoshis
+		}
+
+		for _, in := range tx.Inputs {
+			in.UnlockingScript = dummy
+		}
+
+		require.NoError(t, tx.PayToAddress(address, total-1_000))
+
+		return tx
+	}
+
+	height := store.GetBlockHeight() + 1
+
+	// A finished transaction holds the contested output.
+	_, _, err := store.SpendAndCreate(ctx, spender(contested), height)
+	require.NoError(t, err)
+
+	// The child's unfinished record already holds its first input.
+	child := spender(held, fresh, contested)
+
+	_, err = store.CreateUnfinished(ctx, child, height)
+	require.NoError(t, err)
+
+	_, err = store.SpendInputs(ctx, child, height, lane.None, []bool{true, false, false}, utxo.IgnoreFlags{})
+	require.NoError(t, err)
+
+	_, err = store.Spend(ctx, child, height, utxo.IgnoreFlags{})
+	require.ErrorIs(t, err, errors.ErrSpent)
+
+	spenderOf := func(p *bt.Tx) *chainhash.Hash {
+		utxoHash, err := util.UTXOHashFromOutput(p.TxIDChainHash(), p.Outputs[0], 0)
+		require.NoError(t, err)
+
+		resp, err := store.GetSpend(ctx, &utxo.Spend{TxID: p.TxIDChainHash(), Vout: 0, UTXOHash: utxoHash})
+		require.NoError(t, err)
+
+		if resp.SpendingData == nil {
+			return nil
+		}
+
+		return resp.SpendingData.TxID
+	}
+
+	require.Nil(t, spenderOf(fresh), "the output this call spent fresh is still spent by a record that reads as missing")
+	require.Equal(t, *child.TxIDChainHash(), *spenderOf(held), "the output the record already held was reversed")
 }

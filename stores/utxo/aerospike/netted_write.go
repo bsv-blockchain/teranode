@@ -370,9 +370,9 @@ func (s *Store) FinishUnfinished(ctx context.Context, txids []chainhash.Hash) []
 // record stays (finished, in txs or not, or itself left whole) is left whole, so that transaction
 // keeps the output it spent. A failure leaves the rest for a repeat, which finds the same records
 // unfinished.
-func (s *Store) UnwindUnfinished(ctx context.Context, txs []*bt.Tx, txids []chainhash.Hash) error {
+func (s *Store) UnwindUnfinished(ctx context.Context, txs []*bt.Tx, txids []chainhash.Hash) ([]bool, error) {
 	if len(txs) != len(txids) {
-		return errors.NewProcessingError("[UnwindUnfinished] %d transactions for %d txids", len(txs), len(txids))
+		return nil, errors.NewProcessingError("[UnwindUnfinished] %d transactions for %d txids", len(txs), len(txids))
 	}
 
 	unfinished := make([]bool, len(txids))
@@ -431,7 +431,7 @@ func (s *Store) UnwindUnfinished(ctx context.Context, txs []*bt.Tx, txids []chai
 
 	for k, err := range readErrs {
 		if err != nil {
-			return errors.NewStorageError("[UnwindUnfinished] reading %s failed", txids[k], err)
+			return nil, errors.NewStorageError("[UnwindUnfinished] reading %s failed", txids[k], err)
 		}
 	}
 
@@ -444,12 +444,12 @@ func (s *Store) UnwindUnfinished(ctx context.Context, txs []*bt.Tx, txids []chai
 
 			// An Aerospike read takes no context, so the loop checks it.
 			if err := ctx.Err(); err != nil {
-				return errors.NewStorageError("[UnwindUnfinished] reading the claimants of %s stopped", txids[k], err)
+				return nil, errors.NewStorageError("[UnwindUnfinished] reading the claimants of %s stopped", txids[k], err)
 			}
 
 			finished, err := s.RecordFinished(ctx, claimant)
 			if err != nil {
-				return errors.NewStorageError("[UnwindUnfinished] reading %s, a claimant of %s, failed", claimant, txids[k], err)
+				return nil, errors.NewStorageError("[UnwindUnfinished] reading %s, a claimant of %s, failed", claimant, txids[k], err)
 			}
 
 			if finished {
@@ -521,7 +521,12 @@ func (s *Store) UnwindUnfinished(ctx context.Context, txs []*bt.Tx, txids []chai
 	}
 
 	if err := g.Wait(); err != nil {
-		return err
+		return nil, err
+	}
+
+	gone := make([]bool, len(txids))
+	for k := range txids {
+		gone[k] = !exists[k]
 	}
 
 	for k := range txs {
@@ -543,7 +548,14 @@ func (s *Store) UnwindUnfinished(ctx context.Context, txs []*bt.Tx, txids []chai
 			policy.FilterExpression = unfinishedFilter()
 			boundTimeouts(ctx, &policy.BasePolicy)
 
-			if _, aErr := s.client.Delete(policy, key); aErr != nil && !aErr.Matches(types.KEY_NOT_FOUND_ERROR, types.FILTERED_OUT) {
+			_, aErr := s.client.Delete(policy, key)
+
+			switch {
+			case aErr == nil || aErr.Matches(types.KEY_NOT_FOUND_ERROR):
+				gone[k] = true
+			case aErr.Matches(types.FILTERED_OUT):
+				// Finished meanwhile: the record stays.
+			default:
 				return errors.NewStorageError("[UnwindUnfinished] deleting %s failed", txids[k], aErr)
 			}
 
@@ -551,7 +563,11 @@ func (s *Store) UnwindUnfinished(ctx context.Context, txs []*bt.Tx, txids []chai
 		})
 	}
 
-	return g.Wait()
+	if err := g.Wait(); err != nil {
+		return nil, err
+	}
+
+	return gone, nil
 }
 
 // unfinishedShape reports whether bins, a record's creating, extra-record and external bins, are those

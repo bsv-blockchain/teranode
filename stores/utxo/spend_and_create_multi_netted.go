@@ -60,8 +60,9 @@ type UnfinishedListWriter interface {
 	// UnwindUnfinished removes the records of txs that are still unfinished: every input's spend
 	// they own is reversed, the claims their parents hold for them included, then the record is
 	// deleted. A finished or missing record is left alone, and so is one holding a claim of a
-	// transaction outside txs whose record is finished.
-	UnwindUnfinished(ctx context.Context, txs []*bt.Tx, txids []chainhash.Hash) error
+	// transaction outside txs whose record is finished. gone[k] reports that txids[k] has no record
+	// once it returns: it was missing, or this call deleted it.
+	UnwindUnfinished(ctx context.Context, txs []*bt.Tx, txids []chainhash.Hash) (gone []bool, err error)
 	// RecordFinished reports whether txid has a record that is not unfinished.
 	RecordFinished(ctx context.Context, txid chainhash.Hash) (bool, error)
 }
@@ -101,7 +102,8 @@ const (
 //     finished.
 //
 // A chained transaction whose spend is refused for good (refusedForGood: the output is spent by
-// another transaction whose record is finished), and its chained descendants, are unwound before the
+// another transaction whose record is finished, or its parent is conflicting), and its chained
+// descendants, are unwound before the
 // third wave: the spends they own are reversed, their claims in their parents
 // included, and their records deleted, so the caller's fallback finds no record. Any other failure
 // leaves the records unfinished, as a crash does, for the fallback to finish (unwindNetted). A
@@ -512,12 +514,16 @@ func unwindNetted(ctx context.Context, w UnfinishedListWriter, bound time.Durati
 	unwindCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bound)
 	defer cancel()
 
-	if err := w.UnwindUnfinished(unwindCtx, unwindTxs, unwindIDs); err != nil {
+	gone, err := w.UnwindUnfinished(unwindCtx, unwindTxs, unwindIDs)
+	if err != nil {
 		return errors.NewProcessingError("SpendAndCreateMulti: unwinding %d unfinished records failed", len(unwind), err)
 	}
 
-	for _, i := range unwind {
-		lanes.unwritten(i)
+	// A record left whole for a finished claimant still holds its position.
+	for k, i := range unwind {
+		if k < len(gone) && gone[k] {
+			lanes.unwritten(i)
+		}
 	}
 
 	return nil
@@ -739,20 +745,24 @@ var prometheusNettedDoubleSpenderUnread = promauto.NewCounter(
 	},
 )
 
-// refusedForGood reports whether an input's refusal holds for every writer from now on, and the
-// transaction does not hold that input: its output is spent by another transaction whose record is
-// finished. A utxo hash mismatch does not count: the hash comes from the input's previous script and
-// satoshis, which the txid does not cover, so another writer of the same transaction can carry the
-// right ones. A locked, creating, frozen or conflicting parent (a reorg can clear the flag), a missing
-// parent, a spender whose own validation may still roll back, and an answer the store could not read
-// can all clear too. It returns the first failed read of a double spender's record, with false unless
-// another input settles it.
+// refusedForGood reports whether an input's refusal holds for every writer until a reorg: its output
+// is spent by another transaction whose record is finished, or its parent is conflicting. The store's
+// spend rollback counts both as refusals no writer of the same transaction gets past. A utxo hash
+// mismatch does not count: the hash comes from the input's previous script and satoshis, which the
+// txid does not cover, so another writer of the same transaction can carry the right ones. A locked,
+// creating or frozen parent, a missing parent, a spender whose own validation may still roll back,
+// and an answer the store could not read can all clear without a reorg. It returns the first failed
+// read of a double spender's record, with false unless another input settles it.
 func refusedForGood(ctx context.Context, w UnfinishedListWriter, spends []*Spend) (bool, error) {
 	var readErr error
 
 	for _, sp := range spends {
 		if sp == nil || sp.Err == nil {
 			continue
+		}
+
+		if errors.Is(sp.Err, errors.ErrTxConflicting) {
+			return true, nil
 		}
 
 		if errors.Is(sp.Err, errors.ErrSpent) && sp.ConflictingTxID != nil {
@@ -832,7 +842,7 @@ func ResolveRefusedUnfinished(ctx context.Context, s Store, tx *bt.Tx, spends []
 		return RefusedUnfinishedLeft, err
 	}
 
-	if err := w.UnwindUnfinished(ctx, []*bt.Tx{tx}, []chainhash.Hash{txid}); err != nil {
+	if _, err := w.UnwindUnfinished(ctx, []*bt.Tx{tx}, []chainhash.Hash{txid}); err != nil {
 		return RefusedUnfinishedLeft, err
 	}
 

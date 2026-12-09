@@ -1512,7 +1512,8 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 
 						// An unfinished record (utxo.UnfinishedListWriter) is an above-checkpoint list's write that
 						// did not finish. utxo.ResolveRefusedUnfinished finishes it when its spends landed, so it is
-						// marked below as any existing record, or unwinds it when they were refused for good, so
+						// marked below as any existing record, or unwinds it when they were refused for good (by a
+						// finished double spender or a conflicting parent), so
 						// this transaction is created as conflicting in its place. Otherwise the block is retried.
 						if txMetaData.Creating {
 							outcome, resolveErr := utxo.ResolveRefusedUnfinished(decoupledCtx, v.utxoStore, tx, spentUtxos)
@@ -1533,7 +1534,12 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 
 								return txMetaData, err
 							default:
-								err = errors.NewProcessingError("[Validate][%s] tx exists with an unfinished record; not marking it conflicting", txID, resolveErr)
+								if resolveErr != nil {
+									err = errors.NewProcessingError("[Validate][%s] tx exists with an unfinished record; not marking it conflicting", txID, resolveErr)
+								} else {
+									err = errors.NewProcessingError("[Validate][%s] tx exists with an unfinished record; not marking it conflicting", txID)
+								}
+
 								span.RecordError(err)
 
 								return nil, err
