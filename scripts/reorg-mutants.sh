@@ -29,7 +29,7 @@ tests=${1:-${REORG_MUTANT_TESTS:-^(TestReorgScenario|TestReorgDifferential|TestO
 # "--- FAIL", so a panic anywhere in the output makes the run broken, not killed.
 run_tests() {
 	local out status=0
-	out=$(go test -count=1 -timeout 15m -tags testtxmetacache -run "$tests" "$pkg" 2>&1) || status=$?
+	out=$(TERANODE_HEAVY_TESTS=1 go test -count=1 -timeout 15m -tags testtxmetacache -run "$tests" "$pkg" 2>&1) || status=$?
 	[[ $status -eq 0 ]] && return 0
 
 	if grep -q '^--- FAIL' <<<"$out" && ! grep -Eq 'panic: |\[recovered\]|^goroutine [0-9]+ ' <<<"$out"; then
