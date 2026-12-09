@@ -94,7 +94,6 @@ func startOwnLaneServer(t *testing.T, storeURL string, shadow bool) *ownLaneServ
 	const subtreeSize = 4
 	common.Settings.BlockAssembly.InitialMerkleItemsPerSubtree = subtreeSize
 	common.Settings.BlockAssembly.MinimumMerkleItemsPerSubtree = subtreeSize
-	common.Settings.BlockAssembly.UseDynamicSubtreeSize = false // the size stays 4 after a block
 	common.Settings.BlockAssembly.SubmitMiningSolutionWaitForResponse = true
 
 	if shadow {

@@ -23,6 +23,7 @@ import (
 	"github.com/bsv-blockchain/teranode/services/validator/validator_api"
 	"github.com/bsv-blockchain/teranode/settings"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/nullstore"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
@@ -486,29 +487,36 @@ func (f *recoveryBAStore) Store(ctx context.Context, _ *chainhash.Hash, _, _ uin
 
 func (f *recoveryBAStore) RemoveTx(_ context.Context, _ *chainhash.Hash) error { return nil }
 
-// lanePositionedStore returns position on every create's metadata, as utxoset and Aerospike return
-// the position they wrote; the SQL store under it keeps none.
-type lanePositionedStore struct {
-	utxostore.Store
-	position uint64
+// nextLanePosition hands out positions in lane 5, one after another.
+type nextLanePosition struct{ taken atomic.Uint64 }
+
+func (s *nextLanePosition) Next(context.Context) (uint64, error) {
+	return lane.Pack(5, s.taken.Add(1)), nil
 }
 
-func (s *lanePositionedStore) Unwrap() utxostore.Store { return s.Store }
+// withLanePositions puts v at utxostore_laneMigration shadow, with store taking each created
+// record's position from a source as a leased store does.
+func withLanePositions(t *testing.T, v *Validator, store *sql.Store) {
+	t.Helper()
 
-func (s *lanePositionedStore) SpendAndCreate(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts ...utxostore.CreateOption) (*meta.Data, []*utxostore.Spend, error) {
-	data, spends, err := s.Store.SpendAndCreate(ctx, tx, blockHeight, opts...)
-	if err == nil && data != nil {
-		data.LanePosition = s.position
-	}
-
-	return data, spends, err
-}
-
-// withLanePositions puts v at utxostore_laneMigration shadow over a store whose creates return
-// position, so every hand-off carries it.
-func withLanePositions(v *Validator, position uint64) {
 	v.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
-	v.utxoStore = &lanePositionedStore{Store: v.utxoStore, position: position}
+
+	taker, ok := utxostore.As[utxostore.LanePositionTaker](store)
+	require.True(t, ok)
+
+	taker.SetLanePositionSource(&nextLanePosition{})
+	t.Cleanup(func() { taker.SetLanePositionSource(nil) })
+}
+
+// storedLanePosition is the lane position of the record store holds for hash.
+func storedLanePosition(t *testing.T, store *sql.Store, hash *chainhash.Hash) uint64 {
+	t.Helper()
+
+	md, err := store.Get(context.Background(), hash, fields.LanePosition)
+	require.NoError(t, err)
+	require.True(t, lane.Valid(md.LanePosition), "the record has a lane position")
+
+	return md.LanePosition
 }
 
 // recoverySetup builds a validator backed by a real sqlitememory store (wrapped
@@ -1138,13 +1146,13 @@ func TestValidate_KafkaIngestRetriesUntilHandoffSucceeds(t *testing.T) {
 	// The first send sheds (queue full); the retry then succeeds.
 	baStore.shedFirst = 1
 
-	position := lane.Pack(5, 77)
-	withLanePositions(v, position)
+	withLanePositions(t, v, realStore)
 
 	_, err := v.Validate(ctx, childTx, 100, WithSkipPolicyChecks(true), WithWaitForBlockAssembly(true))
 	require.NoError(t, err, "the Kafka ingest path retries the shed until the handoff succeeds")
 
 	require.Equal(t, 2, baStore.calls, "one shed then one successful handoff")
+	position := storedLanePosition(t, realStore, childTx.TxIDChainHash())
 	require.Equal(t, []uint64{position, position}, baStore.lanePositions, "the retry hands over the position the record was created with")
 	require.Equal(t, 1, spy.unlockCalls, "the 2PC unlock runs after a successful handoff")
 
@@ -1213,13 +1221,13 @@ func TestValidate_KafkaIngestCtxCancelLeavesTxLocked(t *testing.T) {
 	// Cancel once validation has reached the retry loop.
 	time.AfterFunc(100*time.Millisecond, cancel)
 
-	position := lane.Pack(5, 78)
-	withLanePositions(v, position)
+	withLanePositions(t, v, realStore)
 
 	_, err := v.Validate(ctx, childTx, 100, WithSkipPolicyChecks(true), WithWaitForBlockAssembly(true))
 	require.Error(t, err, "a cancelled retry surfaces as an error")
 
 	require.GreaterOrEqual(t, baStore.calls, 1, "the send was attempted at least once")
+	position := storedLanePosition(t, realStore, childTx.TxIDChainHash())
 	require.Equal(t, slices.Repeat([]uint64{position}, baStore.calls), baStore.lanePositions, "every attempt hands over the record's position")
 	require.Equal(t, 0, spy.unlockCalls, "no 2PC unlock runs when the retry is cancelled")
 
