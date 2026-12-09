@@ -74,7 +74,7 @@ func (u *BlockValidation) storeMinedProofFile(ctx context.Context, block *model.
 		return refuseMinedStep(block, lane.StrictReasonProofFile, 1, err)
 	}
 
-	u.logger.Warnf("[setTxMined][%s] the block's proof file could not be built, written or kept with its subtree files, and its rows still go in: %v", block.Hash().String(), err)
+	u.logger.Warnf("[setTxMined][%s] the block's proof file could not be built, written or kept with its subtree files, and the step goes on to its rows: %v", block.Hash().String(), err)
 
 	return nil
 }
@@ -115,8 +115,8 @@ func (u *BlockValidation) writeMinedProofFile(ctx context.Context, block *model.
 // persister promotes the proof file only after every subtree file, and passes over one not yet
 // written. So a first subtree file that is permanent after the write means the persister may have
 // passed the proof file over, and one that is not means its promotion is still to come and finds
-// the file. When the check fails the file is made permanent, kept too long rather than deleted
-// while its subtree files stay, and the error is returned.
+// the file. When the check fails it tries to make the file permanent, so it is kept too long rather
+// than deleted early, and returns the error; if that also fails, the file keeps its deletion height.
 func (u *BlockValidation) keepProofFileWithItsSubtrees(ctx context.Context, block *model.Block) error {
 	hash := block.Hash()
 
