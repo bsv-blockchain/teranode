@@ -361,10 +361,24 @@ func (repo *Repository) GetTxFundingRecord(ctx context.Context, hash *chainhash.
 	// blob work carries on under its own context. The permit is the
 	// process-wide bound, so the read is detached from the caller's
 	// cancellation: the permit is held until the store's read returns. How long
-	// that takes is bounded by the store itself (for Aerospike, its batch
-	// timeout, 5 minutes by default, and its batch-completion guard). The wait
-	// for the permit above still honours the caller's context.
+	// that takes is bounded by the store itself only on Aerospike (its batch
+	// timeout and batch-completion guard). The SQL batched Get and the utxoset
+	// getBatched wait with no deadline, and pgx sets no statement timeout, so a
+	// stalled store or a swallowed batch panic would otherwise pin this permit
+	// and the caller's body slot until restart. A ceiling bounds that: on expiry
+	// the read is cancelled and the permit released, and the caller gets a store
+	// error rather than a wrong status. The ceiling is kept at least as long as
+	// Aerospike's own bound (asset_funding_detached_read_timeout, default 10m) so
+	// an Aerospike read is never cut short. The wait for the permit above still
+	// honours the caller's context.
 	readCtx := context.WithoutCancel(ctx)
+
+	if d := repo.settings.Asset.FundingDetachedReadTimeout; d > 0 {
+		var cancel context.CancelFunc
+
+		readCtx, cancel = context.WithTimeout(readCtx, d)
+		defer cancel()
+	}
 
 	return repo.UtxoStore.Get(readCtx, hash, TxFundingRecordFields...)
 }

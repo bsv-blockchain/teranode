@@ -273,26 +273,6 @@ func callStatus(t *testing.T, httpServer *HTTP, ec echo.Context, rec *httptest.R
 	return out
 }
 
-// blockingFundingRepo answers GetTxFundingRecord like Aerospike's get(): it returns as soon as the
-// context it is given is cancelled, or when release is closed.
-type blockingFundingRepo struct {
-	*repository.Mock
-	entered chan struct{}
-	release chan struct{}
-	data    *meta.Data
-}
-
-func (r *blockingFundingRepo) GetTxFundingRecord(ctx context.Context, _ *chainhash.Hash) (*meta.Data, error) {
-	close(r.entered)
-
-	select {
-	case <-ctx.Done():
-	case <-r.release:
-	}
-
-	return r.data, nil
-}
-
 // countingLogger counts Warnf calls.
 type countingLogger struct {
 	ulogger.Logger
@@ -537,14 +517,16 @@ func TestGetUTXOStatuses(t *testing.T) {
 		require.False(t, r.Immature)
 	})
 
-	// Funding height 50 with maturity 100: the output is immature up to best height 149 and mature from 150,
-	// the same boundary the SQL store's GetSpend applies (coinbase spending height > store height).
+	// Funding height 50 with maturity 100: the validator enforces coinbase maturity at the height the spend
+	// would land, the next block (tip+1), so a coinbase output is spendable once fundingHeight+maturity <=
+	// bestHeight+1. Here that is bestHeight 149 (a spend at height 150 satisfies 50+100). The status ends
+	// immaturity on the same block the validator does: immature up to best height 148, mature from 149.
 	for _, tc := range []struct {
 		bestHeight   uint32
 		wantImmature bool
 	}{
-		{bestHeight: 149, wantImmature: true},
-		{bestHeight: 150, wantImmature: false},
+		{bestHeight: 148, wantImmature: true},
+		{bestHeight: 149, wantImmature: false},
 	} {
 		t.Run(fmt.Sprintf("coinbase maturity boundary at best height %d", tc.bestHeight), func(t *testing.T) {
 			httpServer, mockRepo, ec, rec, _ := statusHTTP(t, ch, statusBody(statusOutpoint{fundID, 0}))
@@ -738,6 +720,29 @@ func TestGetUTXOStatuses(t *testing.T) {
 		bestBlockMocks(mockRepo, statusChainTip)
 		mockRepo.On("GetUtxo", mock.Anything).Return(&utxo.SpendResponse{Status: int(utxo.Status_OK)}, nil)
 		mockRepo.On("GetTxFundingRecord", mock.Anything, mock.Anything).Return(&meta.Data{Tx: dataTx, UnminedSince: 150}, nil)
+
+		r := callStatus(t, httpServer, ec, rec).Results[0]
+
+		require.Equal(t, utxoStatusUnknown, r.Status)
+		require.Equal(t, utxoReasonUnspend, r.Reason)
+	})
+
+	t.Run("OP_FALSE OP_RETURN output is unspendable, not reassigned, when the store commitment mismatches", func(t *testing.T) {
+		// pebble keeps no UTXO slot for an output it never stores, so its stored
+		// commitment is a zero hash and GetUtxo returns a hash mismatch for the
+		// body's UTXO hash. The output must read as unspendable, never as an
+		// alert-system reassignment. The requested txid matches the funding tx, so
+		// the body is verified and its hash would be sent to the store.
+		retTx := bt.NewTx()
+		require.NoError(t, retTx.From(strings.Repeat("12", 32), 0, "76a914000000000000000000000000000000000000000088ac", 5000))
+		retTx.AddOutput(&bt.Output{Satoshis: 0, LockingScript: bscript.NewFromBytes([]byte{bscript.OpFALSE, bscript.OpRETURN, 0x01, 0xaa})})
+		retID := *retTx.TxIDChainHash()
+
+		httpServer, mockRepo, ec, rec, _ := statusHTTP(t, ch, statusBody(statusOutpoint{retID, 0}))
+
+		bestBlockMocks(mockRepo, statusChainTip)
+		mockRepo.On("GetUtxo", mock.Anything).Return((*utxo.SpendResponse)(nil), errors.ErrUtxoHashMismatch)
+		mockRepo.On("GetTxFundingRecord", mock.Anything, mock.Anything).Return(ch.minedAt(retTx, 50), nil)
 
 		r := callStatus(t, httpServer, ec, rec).Results[0]
 

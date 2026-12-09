@@ -221,7 +221,11 @@ func (h *HTTP) GetUTXOStatuses() func(c echo.Context) error {
 
 		defer deferFn()
 
-		reqBytes, err := readUTXOsBody(c)
+		// Bound the body read to this route's hard record ceiling so a client
+		// cannot force a read up to asset_httpBodyLimit before the count is
+		// checked. A smaller asset_maxBatchRecords, if set, is enforced on the
+		// record count below.
+		reqBytes, err := readUTXOsBody(c, utxoStatusMaxRecords)
 		if err != nil {
 			return err
 		}
@@ -315,7 +319,20 @@ func (h *HTTP) GetUTXOStatuses() func(c echo.Context) error {
 
 // isStoreNotFound reports whether a store error means "no such record". Stores
 // differ on whether they return ErrNotFound or ErrTxNotFound for that.
+//
+// A storage failure that happens to wrap a not-found is not a genuine miss: when
+// both external blobs of an Aerospike record are gone (a lost blob, or the
+// pruner's delete-then-write window), the read returns a StorageError wrapping
+// ErrNotFound. errors.Is would match ErrNotFound through the chain and the record
+// would be read as absent (changed_during_read or not_found_may_be_pruned) with
+// nothing logged. Treat any StorageError as a store error instead, so the output
+// is reported as store_unavailable and the failure is surfaced. A genuine miss is
+// a bare ErrNotFound or ErrTxNotFound, never wrapped in a StorageError.
 func isStoreNotFound(err error) bool {
+	if errors.Is(err, errors.ErrStorageError) {
+		return false
+	}
+
 	return errors.Is(err, errors.ErrNotFound) || errors.Is(err, errors.ErrTxNotFound)
 }
 
@@ -613,6 +630,24 @@ func (l *utxoStatusLookup) blockRefs(ctx context.Context, hash *chainhash.Hash) 
 	l.mu.Unlock()
 
 	e.once.Do(func() {
+		// Bound these reads by the same process-wide semaphore as the funding
+		// reads, so the spender block-ref lookups cannot run unbounded. The
+		// funding read for this record has already released its slot by the time
+		// the spender path runs, so this does not nest.
+		if err := ctx.Err(); err != nil {
+			e.err = err
+			return
+		}
+
+		select {
+		case utxoStatusBodySem <- struct{}{}:
+		case <-ctx.Done():
+			e.err = ctx.Err()
+			return
+		}
+
+		defer func() { <-utxoStatusBodySem }()
+
 		e.data, e.err = l.h.repository.GetTxBlockRefs(ctx, hash)
 		if e.err != nil && isStoreNotFound(e.err) {
 			e.data, e.err = nil, nil
@@ -655,7 +690,14 @@ func (l *utxoStatusLookup) record(ctx context.Context, txHash *chainhash.Hash, v
 	rec := UTXOStatusRecord{TxID: txHash.String(), Vout: vout}
 
 	unknown := func(reason string) (UTXOStatusRecord, error) {
+		// Only TxID, Vout, Status and Reason are meaningful for an unknown
+		// result. Clear any value, maturity, funding or spender state an earlier
+		// step may have set, so the record matches its documented contract.
+		rec.Satoshis, rec.LockingScriptSha256 = nil, ""
+		rec.Immature = false
+		rec.Funding, rec.Spender = nil, nil
 		rec.Status, rec.Reason = utxoStatusUnknown, reason
+
 		return rec, nil
 	}
 
@@ -686,6 +728,16 @@ func (l *utxoStatusLookup) record(ctx context.Context, txHash *chainhash.Hash, v
 			uh := out.utxoHash
 			spend.UTXOHash = &uh
 		}
+	}
+
+	// An output the script rules never keep as a UTXO in either era (for
+	// example OP_FALSE OP_RETURN) can never be spent. A store that holds a zero
+	// commitment for such an output (pebble) returns a hash mismatch when the
+	// body's UTXO hash is sent below, which must read as unspendable, not as a
+	// reassignment. Deciding this from the script rules needs no main-chain
+	// placement, so it is cheap and does not depend on the store's answer.
+	if haveOut && !out.storablePre && !out.storablePost {
+		return unknown(utxoReasonUnspend)
 	}
 
 	sr, err := l.h.repository.GetUtxo(ctx, spend)
@@ -829,7 +881,15 @@ func (l *utxoStatusLookup) record(ctx context.Context, txHash *chainhash.Hash, v
 
 		rec.Spender = &UTXOStatusSpender{TxID: sr.SpendingData.TxID.String(), Vin: sr.SpendingData.Vin}
 
-		if sd, sErr := l.blockRefs(ctx, sr.SpendingData.TxID); sErr == nil && sd != nil {
+		sd, sErr := l.blockRefs(ctx, sr.SpendingData.TxID)
+		switch {
+		case sErr != nil:
+			// The spend is still known; only the spender's placement could not be
+			// read. Count the failure rather than drop it silently, and leave
+			// Spender.Mined absent (not false) so "not established" is not read as
+			// "unmined".
+			l.failed(txHash, vout, "spender block refs", sErr)
+		case sd != nil:
 			// The same placement as the funding transaction, including the
 			// block-ID check at the height: the chain check alone can report a
 			// swept reservation's ID as on the main chain.
@@ -860,7 +920,13 @@ func (l *utxoStatusLookup) record(ctx context.Context, txHash *chainhash.Hash, v
 			return unknown(utxoReasonMaturity)
 		}
 
-		if uint64(rec.Funding.BlockHeight)+uint64(l.h.settings.ChainCfgParams.CoinbaseMaturity) > uint64(l.bestH) { //nolint:gosec
+		// The validator enforces maturity at the height the spend would land, the
+		// next block (tip+1): a coinbase output is spendable once
+		// fundingHeight+maturity <= bestH+1 (services/validator/stored_at_height.go,
+		// immatureCoinbase). Marking it immature while fundingHeight+maturity > bestH
+		// would report immature for one block longer than the validator enforces, so
+		// compare against bestH+1 to end immaturity on the same block.
+		if uint64(rec.Funding.BlockHeight)+uint64(l.h.settings.ChainCfgParams.CoinbaseMaturity) > uint64(l.bestH)+1 { //nolint:gosec
 			rec.Immature = true
 		}
 	}
