@@ -63,6 +63,8 @@ type nettedRecorder struct {
 	failCreate *chainhash.Hash
 	failRead   error
 	onCall     func(kind string)
+	// before[kind] runs once, before the first call of that kind; the waves call concurrently.
+	before map[string]func()
 
 	mu         sync.Mutex
 	calls      []nettedCall
@@ -80,6 +82,15 @@ var errCrashed = errors.NewStorageError("injected failure simulating a crash")
 func (r *nettedRecorder) enter(kind string) bool {
 	if r.onCall != nil {
 		r.onCall(kind)
+	}
+
+	r.mu.Lock()
+	once := r.before[kind]
+	delete(r.before, kind)
+	r.mu.Unlock()
+
+	if once != nil {
+		once()
 	}
 
 	r.mu.Lock()
@@ -706,13 +717,7 @@ func TestNettedListWrite(t *testing.T) {
 
 			// Another transaction spends the root's output the parent spends, just before it does.
 			rec := newNettedRecorder(store)
-			rec.onCall = func(kind string) {
-				if kind != callSpend {
-					return
-				}
-
-				rec.onCall = nil
-
+			rec.before = map[string]func(){callSpend: func() {
 				if tc.finished {
 					_, _, err := store.SpendAndCreate(ctx, other, height, utxostore.WithIgnoreLocked(true))
 					require.NoError(t, err)
@@ -722,7 +727,7 @@ func TestNettedListWrite(t *testing.T) {
 
 				_, err := store.Spend(ctx, other, height, utxostore.IgnoreFlags{IgnoreLocked: true})
 				require.NoError(t, err)
-			}
+			}}
 
 			if tc.finished {
 				rec.kill = map[string]int{callUnwind: 0}
@@ -935,16 +940,10 @@ func TestNettedListWriteRaces(t *testing.T) {
 
 		rec := newNettedRecorder(store)
 		rec.failRead = errors.NewStorageError("injected read failure")
-		rec.onCall = func(kind string) {
-			if kind != callSpend {
-				return
-			}
-
-			rec.onCall = nil
-
+		rec.before = map[string]func(){callSpend: func() {
 			_, _, err := store.SpendAndCreate(ctx, nettedSpendOutput(t, root, 0), height, utxostore.WithIgnoreLocked(true))
 			require.NoError(t, err)
-		}
+		}}
 
 		before := nettedUnreadCount(t)
 
