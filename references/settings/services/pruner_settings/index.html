@@ -8172,6 +8172,9 @@ query-threads-limit; a value above 0 fixes the worker count (capped at 4096).</p
 parallel, at most <code>UTXOChunkGroupLimit</code> chunks at a time. Higher chunk sizes mean fewer chunks, less
 parallelism overhead and more memory per chunk; higher group limits mean more parallelism, faster
 pruning and higher resource usage.</p>
+<p>On the SQL UTXO store (<code>postgres://</code>, <code>sqlite://</code>), <code>UTXOChunkSize</code> is the number of transactions
+one pruner <code>DELETE</code> statement removes. Each statement commits on its own, and a value below 1 means
+1000.</p>
 <p><code>UTXOChunkGroupLimit</code> is bounded by the Aerospike connection pool. On startup the pruner validates
 <code>(workers × chunkGroupLimit) + workers</code> against <code>ConnectionQueueSize × ConnectionPoolWarningThreshold</code>
 and reduces the group limit if it would exceed the threshold. <code>settings.conf</code> deliberately ships a

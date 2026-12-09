@@ -8334,7 +8334,7 @@ The primary language used for implementing the service's logic.</p>
 <p><strong>Sql</strong>:</p>
 <ul>
 <li>A SQL database, currently Postgresql and SqlLite are in scope, can be used to store UTXOs.</li>
-<li>Provides a balance of performance and persistence, suitable for medium to large-scale applications.</li>
+<li><code>postgres://</code> is for development and testing, not for mainnet. The other PostgreSQL store is Utxoset (<code>utxoset://</code>), below.</li>
 <li>Offers the ability to query and analyze UTXO data using SQL.</li>
 </ul>
 </li>
