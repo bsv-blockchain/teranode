@@ -36,29 +36,69 @@ func scanOf(blockID uint32, own uint64) laneAuditScan {
 	}
 }
 
+// TestRunLaneAudit runs the walk and the rows check against a real blockchain store: genesis, a
+// block whose rows list lane 3 position 5, and in the gap case a block marked mined_set with no rows
+// and one whose stored row the store refuses.
 func TestRunLaneAudit(t *testing.T) {
+	type record struct {
+		block int // index into the stored blocks
+		own   uint64
+	}
+
 	cases := []struct {
-		name    string
-		moved   bool
-		own     uint64
-		wantErr string
-		wantOut string
+		name       string
+		gaps       bool // store a block with no rows and one with a row running from 9 down to 1
+		moved      bool
+		records    []record
+		wantErr    string
+		wantHeight string
+		wantOut    []string
 	}{
-		{name: "the rows list the position", own: 5, wantOut: string(audit.CoverCovered)},
-		{name: "the rows miss the position", own: 9, wantErr: "found 1 faults", wantOut: "lane 3 position 9"},
-		{name: "the best block moved", own: 5, moved: true, wantErr: "teranode is running"},
+		{name: "the rows list the position", records: []record{{0, 5}}, wantHeight: "at height 1; 2 main-chain blocks from height 0",
+			wantOut: []string{string(audit.CoverCovered)}},
+		{name: "the rows miss the position", records: []record{{0, 9}}, wantErr: "found 1 faults", wantHeight: "at height 1; 2 main-chain blocks from height 0",
+			wantOut: []string{"lane 3 position 9"}},
+		{name: "the best block moved", records: []record{{0, 5}}, moved: true, wantErr: "teranode is running", wantHeight: "at height 1; 2 main-chain blocks from height 0"},
+		{name: "a block without rows and a block whose rows the store refuses", gaps: true, records: []record{{0, 5}, {0, 9}, {2, 4}},
+			wantErr: "found 4 faults", wantHeight: "at height 3; 4 main-chain blocks from height 0",
+			wantOut: []string{"lane 3 position 9", string(audit.CoverCovered), string(audit.BlocksGapMined), string(audit.BlocksBadRows) + ": ",
+				"lane 3 map row"}},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newMinedSetAuditHarness(t)
-			_, blockID := h.storeBlock(true, true)
+			_, first := h.storeBlock(true, true)
+			blocks := []uint32{first}
 
 			rows, err := lane.BuildMapRows(3, roaringOf(5))
 			require.NoError(t, err)
-			require.NoError(t, h.chain.InsertLaneMapRows(h.ctx, blockID, rows))
+			require.NoError(t, h.chain.InsertLaneMapRows(h.ctx, first, rows))
 
-			scan := scanOf(blockID, tc.own)
+			if tc.gaps {
+				_, second := h.storeBlock(true, true)
+				_, third := h.storeBlock(true, true)
+				blocks = append(blocks, second, third)
+
+				_, err = h.chain.GetDB().ExecContext(h.ctx, fmt.Sprintf("INSERT INTO lane_map (block_id, lane, first, last, first_hole, tag, hole_data) VALUES (%d, 3, 9, 1, 0, 0, NULL)", third))
+				require.NoError(t, err)
+			}
+
+			scan := func(_ context.Context, chain *audit.Chain) (*audit.Tally, error) {
+				for _, id := range blocks {
+					require.True(t, chain.OnMain(id))
+				}
+
+				tally := audit.NewTally(chain)
+				tally.Scope = []string{"test store"}
+
+				for _, r := range tc.records {
+					tally.Add(audit.Record{Kind: "test", Own: lane.Pack(3, r.own), BlockIDs: []uint32{blocks[r.block]}, Parents: audit.ParentsPresent})
+				}
+
+				return tally, nil
+			}
+
 			if tc.moved {
 				// A block stored while the scan runs moves the best block.
 				inner := scan
@@ -74,14 +114,21 @@ func TestRunLaneAudit(t *testing.T) {
 			if tc.wantErr == "" {
 				require.NoError(t, err)
 			} else {
-				require.ErrorContains(t, err, tc.wantErr)
+				require.ErrorContains(t, err, tc.wantErr, out.String())
 			}
 
-			require.Contains(t, out.String(), "at height 1; 2 main-chain blocks from height 0")
+			require.Contains(t, out.String(), tc.wantHeight)
 
-			if tc.wantOut != "" {
-				require.Contains(t, out.String(), tc.wantOut)
+			for _, want := range tc.wantOut {
+				require.Contains(t, out.String(), want)
+			}
+
+			if tc.wantOut != nil {
 				require.Contains(t, out.String(), "scope: test store")
+			}
+
+			if tc.gaps {
+				require.Regexp(t, regexp.QuoteMeta(string(audit.CoverBadRow))+` +1\n`, out.String())
 			}
 		})
 	}
@@ -265,45 +312,4 @@ func (w *stalledWriter) Write(p []byte) (int, error) {
 	w.got.Write(p)
 
 	return len(p), nil
-}
-
-// The walk and the rows check read a real blockchain store: genesis, a block whose rows list lane 3
-// position 5, and a block marked mined_set with no rows.
-func TestRunLaneAuditReadsARealBlockchainStore(t *testing.T) {
-	h := newMinedSetAuditHarness(t)
-	_, first := h.storeBlock(true, true)
-	_, second := h.storeBlock(true, true)
-	_, third := h.storeBlock(true, true)
-
-	rows, err := lane.BuildMapRows(3, roaringOf(5))
-	require.NoError(t, err)
-	require.NoError(t, h.chain.InsertLaneMapRows(h.ctx, first, rows))
-
-	// The third block's stored row runs from 9 down to 1, so the store refuses its rows.
-	_, err = h.chain.GetDB().ExecContext(h.ctx, fmt.Sprintf("INSERT INTO lane_map (block_id, lane, first, last, first_hole, tag, hole_data) VALUES (%d, 3, 9, 1, 0, 0, NULL)", third))
-	require.NoError(t, err)
-
-	scan := func(_ context.Context, chain *audit.Chain) (*audit.Tally, error) {
-		require.True(t, chain.OnMain(first))
-		require.True(t, chain.OnMain(second))
-
-		tally := audit.NewTally(chain)
-		tally.Scope = []string{"test store"}
-		tally.Add(audit.Record{Kind: "test", Own: lane.Pack(3, 5), BlockIDs: []uint32{first}, Parents: audit.ParentsPresent})
-		tally.Add(audit.Record{Kind: "test", Own: lane.Pack(3, 9), BlockIDs: []uint32{first}, Parents: audit.ParentsPresent})
-		tally.Add(audit.Record{Kind: "test", Own: lane.Pack(3, 4), BlockIDs: []uint32{third}, Parents: audit.ParentsPresent})
-
-		return tally, nil
-	}
-
-	var out bytes.Buffer
-	err = runLaneAudit(h.ctx, h.chain, scan, 0, 5, &out)
-	require.ErrorContains(t, err, "found 4 faults", out.String())
-	require.Contains(t, out.String(), "at height 3; 4 main-chain blocks from height 0")
-	require.Contains(t, out.String(), "lane 3 position 9")
-	require.Contains(t, out.String(), string(audit.CoverCovered))
-	require.Contains(t, out.String(), string(audit.BlocksGapMined))
-	require.Contains(t, out.String(), string(audit.BlocksBadRows)+": ")
-	require.Contains(t, out.String(), "lane 3 map row", "the store's reason names the row's lane")
-	require.Regexp(t, regexp.QuoteMeta(string(audit.CoverBadRow))+` +1\n`, out.String())
 }
