@@ -944,6 +944,25 @@ func TestNettedListWriteRaces(t *testing.T) {
 		require.Zero(t, readRaw(t, client, store, parent.TxIDChainHash()).SpentUtxos, "the output was claimed")
 	})
 
+	t.Run("a claim whose input hash differs from the parent's output unwinds the claimant and its child", func(t *testing.T) {
+		client, store := newNettedStore(t)
+		ctx := context.Background()
+
+		const height = 1696
+
+		w := deepWorkload(t, 0x54, 4, 1)
+		w.StoreRoots(t, store, height-1)
+		parent, child, grandchild := w.Txs[1], w.Txs[2], w.Txs[3]
+		child.Inputs[0].PreviousTxSatoshis++
+
+		results, err := utxostore.DefaultSpendAndCreateMulti(ctx, store, utxostore.UniformSpendAndCreateMultiWidths(8), w.Txs, height, utxostore.WithIgnoreLocked(true))
+		require.NoError(t, err)
+		require.NotEqual(t, utxostore.MultiTxCreated, results[2].Status)
+		require.False(t, readRaw(t, client, store, child.TxIDChainHash()).Exists, "the claimant's record was left")
+		require.False(t, readRaw(t, client, store, grandchild.TxIDChainHash()).Exists, "its child's record was left")
+		require.Zero(t, readRaw(t, client, store, parent.TxIDChainHash()).SpentUtxos, "the output was claimed")
+	})
+
 	t.Run("an unwind leaves a record a finished claimant or another kind of create holds", func(t *testing.T) {
 		client, store := newNettedStore(t)
 		ctx := context.Background()
