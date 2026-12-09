@@ -691,10 +691,8 @@ func countHash(hashes []chainhash.Hash, h chainhash.Hash) int {
 	return n
 }
 
-// An empty forward block creates the coinbase and returns before resetSubtreeState, so the step
-// that resizes the subtrees is the last forward block with subtrees, not the last block. Every
-// earlier step, and every move-back except the last when no forward block has subtrees, builds
-// 1M-leaf subtrees (the size of a subtree that is rebuilt later).
+// An empty forward block returns before resetSubtreeState, so the last forward block with subtrees
+// resizes, or the last move-back when none has any; every earlier step stays at 1M leaves.
 func TestReorgScenario_SlowPathWithEmptyForwardBlocks(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
