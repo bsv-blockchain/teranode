@@ -39,9 +39,10 @@ parent copies present (a copy is not read, so one missing a parent passes), spen
 spender position, the checkpoint marker or a frozen output, pages with or without their own
 position (a page's own position is not compared with its master's), unmined or off-chain records,
 records whose block's rows list them, and one main-chain block without rows below the first with
-rows (genesis). A record whose own position is in lane 255, which only a numbering conversion
-assigns, is refused; a page's own position is not checked by lane. Anything else is listed as a
-gap and the command exits 1 having recorded nothing.
+rows (genesis). A transaction record whose own position is in lane 255, which only a numbering
+conversion assigns, is refused; positions on Aerospike pages and in utxoset's coin and journal
+rows are not checked by lane. Anything else is listed as a gap and the command exits 1 having
+recorded nothing.
 
 When the store is complete it writes the assignment manifest at --manifest, records the segment
 in the blockchain database, reads the best block again, and records the segment complete with a
@@ -359,7 +360,7 @@ var laneConversionGapHints = map[audit.Count]string{
 	audit.CoverBlockZero:       "seeded records name block ID 0, which the audit cannot check against a block's rows; this build cannot complete a seeded store",
 	audit.CoverCoinbase:        "a coinbase stored before coinbases took lane 254 is listed by no row; this build cannot complete the store",
 	audit.OwnCoinbaseElsewhere: "a coinbase stored before coinbases took lane 254 is listed by no row; this build cannot complete the store",
-	audit.OwnConversionLane:    "records hold conversion lane 255 positions, which only a numbering conversion assigns; this build cannot complete the store",
+	audit.OwnConversionLane:    "transaction records hold conversion lane 255 positions, which only a numbering conversion assigns; this build cannot complete the store",
 	audit.BlocksBefore:         "more than genesis has no rows below the first block with rows, so the store holds blocks from before shadow; it needs the numbering conversion of a later build",
 }
 

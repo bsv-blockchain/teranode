@@ -22,7 +22,7 @@ func coveredTally(fromHeight uint32) *Tally {
 }
 
 // Completion accepts only the listed counts; any other count, a second block without rows below
-// the first with rows, or any lane 255 record blocks it.
+// the first with rows, or a transaction record whose own position is in lane 255 blocks it.
 func TestEmptySegmentGaps(t *testing.T) {
 	gaps, err := coveredTally(0).EmptySegmentGaps()
 	require.NoError(t, err)
