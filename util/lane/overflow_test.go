@@ -300,6 +300,23 @@ func TestOverflowFailedReadMarksTheRow(t *testing.T) {
 
 	stats := o.Stats()
 	require.Equal(t, []uint64{2, 2, 0}, []uint64{stats.Failures, stats.Skips, stats.Loads})
+
+	// Past the 5 s back-off with the store still refusing, the row is read again and fails again.
+	hang.Store(false)
+
+	later := time.Now().Add(overflowRetryAfter)
+	o.now = func() time.Time { return later }
+
+	full, err := loadRow(1, rows[0])
+	require.NoError(t, err)
+
+	_, err = o.row(full.spilledCopy(), none)
+	require.ErrorIs(t, err, errOverflowQueued)
+	waitIdle(t, o)
+
+	_, err = o.row(full.spilledCopy(), none)
+	require.ErrorIs(t, err, errOverflowRecent)
+	require.Equal(t, uint64(3), o.Stats().Failures)
 }
 
 // recountHoleBytes is heldHoleBytes counted afresh from the blocks' rows.
@@ -372,10 +389,15 @@ func TestOverflowFailedReadCannotJudge(t *testing.T) {
 	c.store.fail.Store(true)
 	now = now.Add(overflowRetryAfter)
 
-	// The fold of block 1 needs its spilled row: the tip does not move.
+	// The fold of block 1 needs its spilled row: the tip does not move, and while the store refuses,
+	// each later try refuses again.
 	c.line(3, 3)
 	require.Error(t, c.idx.SetTip(blockHash(3)))
 	require.Equal(t, uint32(2), c.idx.Snapshot().TipHeight())
+	require.Equal(t, uint32(0), c.idx.Snapshot().AnchorHeight())
+
+	now = now.Add(overflowRetryAfter)
+	require.Error(t, c.idx.SetTip(blockHash(3)))
 	require.Equal(t, uint32(0), c.idx.Snapshot().AnchorHeight())
 
 	c.store.fail.Store(false)

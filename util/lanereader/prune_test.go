@@ -117,6 +117,7 @@ func (p *pruneIndex) build(tip uint32) *Reader {
 
 	r := newReader(ulogger.TestLogger{}, nil, p.settle)
 	r.idx.Store(p.idx)
+	r.over = p.over
 
 	return r
 }

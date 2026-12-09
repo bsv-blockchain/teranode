@@ -289,6 +289,23 @@ func (r *Reader) MinedOnMainChain(pos uint64) (mined bool, reason string) {
 	return true, ""
 }
 
+// MinedOnMainChainWait is MinedOnMainChain for a caller that may wait, such as a one-shot command
+// whose index starts with nothing cached: while pos answers "not_loaded", it waits for the reads the
+// lookup queued and asks again, at most three times, and stops early when ctx ends.
+func (r *Reader) MinedOnMainChainWait(ctx context.Context, pos uint64) (mined bool, reason string) {
+	mined, reason = r.MinedOnMainChain(pos)
+
+	for i := 0; i < 3 && reason == "not_loaded" && r != nil && r.over != nil; i++ {
+		if r.over.Wait(ctx) != nil {
+			break
+		}
+
+		mined, reason = r.MinedOnMainChain(pos)
+	}
+
+	return mined, reason
+}
+
 // follow builds the index, then keeps its tip on the main chain's until ctx ends.
 func (r *Reader) follow(ctx context.Context) {
 	var tip chainhash.Hash

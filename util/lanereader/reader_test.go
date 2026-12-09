@@ -2575,12 +2575,19 @@ func TestUnreadRowCannotJudge(t *testing.T) {
 			require.False(t, mined)
 			require.Equal(t, "not_loaded", reason)
 
-			if !tc.refuses {
-				require.Zero(t, p.over.Stats().Failures, "a read still running marks nothing")
+			if tc.refuses {
+				mined, reason = r.MinedOnMainChainWait(t.Context(), lane.Pack(9, 41))
+				require.Equal(t, []any{false, "not_loaded"}, []any{mined, reason}, "a caller that waits still cannot judge a row the store refuses")
 
-				close(release)
-				require.Eventually(t, func() bool { return r.MainView().Lookup(lane.Pack(9, 41)).Mined }, 5*time.Second, time.Millisecond, "the row answers once its read lands")
+				return
 			}
+
+			require.Zero(t, p.over.Stats().Failures, "a read still running marks nothing")
+
+			time.AfterFunc(10*time.Millisecond, func() { close(release) })
+
+			mined, reason = r.MinedOnMainChainWait(t.Context(), lane.Pack(9, 41))
+			require.Equal(t, []any{true, ""}, []any{mined, reason}, "a caller that waits gets the answer once the read lands")
 		})
 	}
 }

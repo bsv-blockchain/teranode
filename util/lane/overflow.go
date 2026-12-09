@@ -63,6 +63,8 @@ type Overflow struct {
 	queue   []uint32
 	queued  map[uint32]*overflowRequest
 	reading *overflowRequest
+	// idle closes when the background reader ends with nothing queued; nil while no reader runs.
+	idle chan struct{}
 
 	hits, loads, failures, skips, dropped atomic.Uint64
 }
@@ -194,7 +196,28 @@ func (o *Overflow) request(key rowKey, r *indexRow, spilledOf func(blockID uint3
 	o.queue = append(o.queue, r.blockID)
 
 	if o.reading == nil && len(o.queue) == 1 {
+		o.idle = make(chan struct{})
+
 		go o.readQueued()
+	}
+}
+
+// Wait waits until the background reader has read every block queued so far, or ctx ends. A lookup
+// never calls it; a caller that may wait, such as a one-shot command, asks again after it.
+func (o *Overflow) Wait(ctx context.Context) error {
+	o.mu.Lock()
+	idle := o.idle
+	o.mu.Unlock()
+
+	if idle == nil {
+		return nil
+	}
+
+	select {
+	case <-idle:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
@@ -205,6 +228,8 @@ func (o *Overflow) readQueued() {
 
 		if len(o.queue) == 0 {
 			o.reading = nil
+			close(o.idle)
+			o.idle = nil
 			o.mu.Unlock()
 
 			return

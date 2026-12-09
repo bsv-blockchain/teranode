@@ -253,7 +253,20 @@ func clearStuckFlagsJudge(ctx context.Context, logger ulogger.Logger, tSettings 
 		}
 	}
 
-	return utxostore.NewStuckFlagJudge(step, chain, reader), nil
+	return utxostore.NewStuckFlagJudge(step, chain, waitingLaneRows{ctx: ctx, reader: reader}), nil
+}
+
+// waitingLaneRows is the lane index of a one-shot run, which starts with nothing cached: a position in
+// a row spilled past the index's budget waits for that row's read rather than answering not_loaded,
+// which every run would otherwise answer again.
+type waitingLaneRows struct {
+	ctx    context.Context
+	reader *lanereader.Reader
+}
+
+// MinedOnMainChain implements utxostore.LaneRowLookup.
+func (w waitingLaneRows) MinedOnMainChain(pos uint64) (bool, string) {
+	return w.reader.MinedOnMainChainWait(w.ctx, pos)
 }
 
 // stuckFlagBatch is the most transactions --block reads from a subtree file before checking them.
