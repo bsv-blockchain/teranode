@@ -1192,6 +1192,26 @@ func TestIndexSpilledSplitBacklogRows(t *testing.T) {
 	require.Equal(t, uint32(1), f.idx.Snapshot().AnchorHeight())
 	require.Equal(t, 1, f.store.readsOf(1))
 	require.Equal(t, OverflowStats{}, f.over.Stats())
+
+	// A duplicate check whose split rows all overlap one spilled ancestor counts as the held index
+	// does, though the cache cannot keep the ancestor beside them and reads it again.
+	dup := newSpillChain(t, 100, 1<<10)
+	dupRef := newTestChain(t, 100)
+
+	for _, add := range []func(id, parent, height uint32, rows ...[]MapRow){dupRef.add, dup.add} {
+		add(1, 0, 1, holed(t, 3, 1, 400_010))
+		add(2, 1, 2, rows)
+	}
+
+	dupRef.tip(2)
+	dup.tip(2)
+
+	refRow, refFloor, _, _ := dupRef.main().TakenBefore(context.Background(), 2)
+	byRow, byFloor, _, judged := dup.main().TakenBefore(context.Background(), 2)
+	require.True(t, judged)
+	require.Equal(t, []uint64{refRow, refFloor}, []uint64{byRow, byFloor})
+	require.Positive(t, byRow)
+	require.Greater(t, dup.store.readsOf(1), 1, "block 1's row is read again for block 2's later rows")
 }
 
 // TestIndexSpilledReadsShareOneWait checks that one TakenBefore's spilled-row reads share one
