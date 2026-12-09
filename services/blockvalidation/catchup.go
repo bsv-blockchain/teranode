@@ -416,8 +416,8 @@ func (u *Server) catchup(ctx context.Context, blockUpTo *model.Block, peerID, ba
 		return err
 	}
 
-	// Step 9.6: If a fork was detected, reset mined_set on the local blocks it replaces, for
-	// transaction state consistency. This runs only once every check on the offered chain has
+	// Step 9.6: If a fork can replace our tip, reset mined_set on the local blocks it replaces,
+	// for transaction state consistency. This runs only once every check on the offered chain has
 	// passed (fork depth, secret mining, linkage, checkpoints, difficulty), immediately before the
 	// blocks are fetched. Run any earlier, and a peer offering a fork that a later check rejects
 	// would un-stamp this node's own still-canonical txs for no reorg (issue #1145).
@@ -438,11 +438,22 @@ func (u *Server) catchup(ctx context.Context, blockUpTo *model.Block, peerID, ba
 }
 
 // clearMinedSetOnForkedBlocks clears mined_set on the local blocks above the common ancestor and
-// sends a BlockMinedUnset notification for each, ahead of the reorg that fetchAndValidateBlocks
-// applies. It does nothing when the offered chain does not fork our own. Failures are logged, not
-// returned, as they were when this ran inline as step 5.5.
+// sends a BlockMinedUnset notification for each, ahead of a possible reorg in
+// fetchAndValidateBlocks. It does nothing when the offered chain does not fork our own or a
+// checkpoint-truncated prefix has less work than our tip. Failures are logged, not returned,
+// as they were when this ran inline as step 5.5.
 func (u *Server) clearMinedSetOnForkedBlocks(ctx context.Context, catchupCtx *CatchupContext) {
 	if catchupCtx.forkDepth == 0 {
+		return
+	}
+
+	// A checkpoint-ended window can stop before the announced target. Its genuine
+	// checkpoint does not prove that this prefix can replace our heavier tip, so
+	// leave the selected chain's mined status intact while fetching the side chain.
+	if catchupCtx.headersFetchResult != nil && catchupCtx.headersFetchResult.EndsOnCheckpoint &&
+		catchupCtx.bestBlockMeta != nil && catchupCtx.commonAncestorMeta != nil &&
+		offeredChainWork(catchupCtx.commonAncestorMeta, offeredHeadersAfterAncestor(catchupCtx)).Cmp(
+			new(big.Int).SetBytes(catchupCtx.bestBlockMeta.ChainWork)) < 0 {
 		return
 	}
 
