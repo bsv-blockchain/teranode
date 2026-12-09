@@ -995,6 +995,49 @@ func TestNettedListWriteRaces(t *testing.T) {
 		requireSpender(t, store, root, 0, parent, 0)
 	})
 
+	t.Run("an unwind reverses a spend an earlier writer made with other previous outputs", func(t *testing.T) {
+		client, store := newNettedStore(t)
+		ctx := context.Background()
+
+		const height = 1697
+
+		w := deepWorkload(t, 0x55, 1, 1)
+		w.StoreRoots(t, store, height-1)
+		root := w.Txs[0]
+		_, _, err := store.SpendAndCreate(ctx, root, height)
+		require.NoError(t, err)
+
+		both := bt.NewTx()
+		for vout := uint32(0); vout < 2; vout++ {
+			require.NoError(t, both.FromUTXOs(&bt.UTXO{TxIDHash: root.TxIDChainHash(), Vout: vout, LockingScript: root.Outputs[vout].LockingScript, Satoshis: root.Outputs[vout].Satoshis}))
+			both.Inputs[vout].UnlockingScript = tests.Tx.Inputs[0].UnlockingScript
+		}
+		require.NoError(t, both.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1_000_000_000))
+
+		// The first writer spends input 0 with the right previous output; a finished transaction takes output 1.
+		_, err = store.CreateUnfinished(ctx, both, height)
+		require.NoError(t, err)
+		_, err = store.SpendInputs(ctx, both, height, lane.None, []bool{true, false}, utxostore.IgnoreFlags{IgnoreLocked: true})
+		require.NoError(t, err)
+		winner := nettedSpendOutput(t, root, 1)
+		_, _, err = store.SpendAndCreate(ctx, winner, height, utxostore.WithIgnoreLocked(true))
+		require.NoError(t, err)
+
+		// The validator's route carries other satoshis for input 0, and is refused on input 1.
+		both.Inputs[0].PreviousTxSatoshis++
+		refused := []*utxostore.Spend{{
+			TxID: root.TxIDChainHash(), Vout: 1, ConflictingTxID: winner.TxIDChainHash(),
+			Err: errors.NewUtxoSpentError(*root.TxIDChainHash(), 1, chainhash.Hash{}, spend.NewSpendingData(winner.TxIDChainHash(), 0)),
+		}}
+
+		outcome, err := utxostore.ResolveRefusedUnfinished(ctx, store, both, refused)
+		require.NoError(t, err)
+		require.Equal(t, utxostore.RefusedUnfinishedUnwound, outcome)
+		require.False(t, readRaw(t, client, store, both.TxIDChainHash()).Exists)
+		require.Equal(t, 1, readRaw(t, client, store, root.TxIDChainHash()).SpentUtxos, "only the winner's spend is left")
+		requireSpender(t, store, root, 1, winner, 0)
+	})
+
 	t.Run("an unwind leaves a record a finished claimant or another kind of create holds", func(t *testing.T) {
 		client, store := newNettedStore(t)
 		ctx := context.Background()

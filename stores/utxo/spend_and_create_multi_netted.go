@@ -100,8 +100,9 @@ const (
 //  3. Every chained transaction whose spends landed, and whose parents in the list are good, is
 //     finished.
 //
-// A chained transaction whose spend the store refuses outright, and its chained descendants, are
-// unwound before the third wave: the spends they own are reversed, their claims in their parents
+// A chained transaction whose spend is refused for good (refusedForGood: the output is spent by
+// another transaction whose record is finished), and its chained descendants, are unwound before the
+// third wave: the spends they own are reversed, their claims in their parents
 // included, and their records deleted, so the caller's fallback finds no record. Any other failure
 // leaves the records unfinished, as a crash does, for the fallback to finish (unwindNetted). A
 // chained create that finds a record already there (a repeat of a list that stopped part-way, or a

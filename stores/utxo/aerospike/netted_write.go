@@ -490,14 +490,17 @@ func (s *Store) UnwindUnfinished(ctx context.Context, txs []*bt.Tx, txids []chai
 		}
 
 		g.Go(func() error {
-			spends, err := utxo.GetSpends(txs[k])
-			if err != nil && s.OutpointOnlySpendReady() {
-				// An input without its previous script (the outpoint-only path below the checkpoint) has
-				// no hash. A server proven to skip the hash check reverses it by outpoint, under the
-				// ownership check alone.
-				spends, err = utxo.GetSpendsOutpointOnly(txs[k])
+			// A server proven at start-up to skip the hash check reverses by outpoint, under the
+			// ownership check alone, so the previous outputs this caller carries do not decide: an earlier
+			// writer may have spent an input with other ones, or this caller may have none (the
+			// outpoint-only path below the checkpoint). The refusal that makes a record dead holds for every
+			// writer, so no writer can finish it meanwhile. Any other server reverses with the hash.
+			spendsOf := utxo.GetSpends
+			if s.OutpointOnlySpendReady() {
+				spendsOf = utxo.GetSpendsOutpointOnly
 			}
 
+			spends, err := spendsOf(txs[k])
 			if err != nil {
 				return err
 			}
