@@ -1454,6 +1454,11 @@ func (t *TxMetaCache) SupportsOutpointOnlySpend() bool {
 	return t.utxoStore.SupportsOutpointOnlySpend()
 }
 
+// OutpointOnlySpendReady forwards the wrapped store's answer.
+func (t *TxMetaCache) OutpointOnlySpendReady() bool {
+	return utxo.OutpointOnlySpendReady(t.utxoStore)
+}
+
 // NetsBelowCheckpoint forwards the wrapped store's answer.
 func (t *TxMetaCache) NetsBelowCheckpoint() bool {
 	return utxo.NetsBelowCheckpoint(t.utxoStore)
