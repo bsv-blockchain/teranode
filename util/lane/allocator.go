@@ -130,6 +130,8 @@ type Allocator struct {
 	// lastGood is when the last renewal (or the open) that succeeded was sent.
 	lastGood time.Time
 	released bool
+	// lastErr is the last failed lease request, which AwaitGrant reports when it gives up.
+	lastErr error
 	// changed is closed and replaced whenever a waiting Next could now succeed or should give up.
 	changed chan struct{}
 	// taken counts new positions given out, not returned ones given out again, and samples hold it
@@ -245,7 +247,11 @@ func (a *Allocator) AwaitGrant(ctx context.Context, wait time.Duration) error {
 		select {
 		case <-changed:
 		case <-timer.C:
-			return errors.NewServiceUnavailableError("[lane] %s got no lane grant within %s", a.holder, wait)
+			a.mu.Lock()
+			lastErr := a.lastErr
+			a.mu.Unlock()
+
+			return errors.NewServiceUnavailableError("[lane] %s got no lane grant within %s", a.holder, wait, lastErr)
 		case <-ctx.Done():
 			return errors.NewServiceUnavailableError("[lane] %s got no lane grant before the caller gave up", a.holder, ctx.Err())
 		}
@@ -557,6 +563,10 @@ func (a *Allocator) run() {
 			}
 
 			a.logger.Warnf("[lane] lane lease request for %s failed, retrying in %s: %v", a.holder, backoff, err)
+
+			a.mu.Lock()
+			a.lastErr = err
+			a.mu.Unlock()
 
 			select {
 			case <-time.After(backoff):

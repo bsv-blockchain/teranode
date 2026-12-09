@@ -414,6 +414,15 @@ func TestAllocatorAwaitGrant(t *testing.T) {
 		require.Less(t, time.Since(start), 5*time.Second)
 	})
 
+	t.Run("open refused", func(t *testing.T) {
+		src := &timedDownLeases{openErr: errors.NewConfigurationError("lease timings refused")}
+		a := newTestAllocator(t, src, quiet, nil)
+
+		err := a.AwaitGrant(context.Background(), 200*time.Millisecond)
+		require.ErrorIs(t, err, errors.ErrServiceUnavailable)
+		require.ErrorIs(t, err, errors.ErrConfiguration, "the error says why no grant came")
+	})
+
 	t.Run("caller gives up", func(t *testing.T) {
 		src := newFakeLeases(10)
 		src.setDown(true)
@@ -1229,10 +1238,11 @@ func TestAllocatorGivesUpOnAHungGrantRequestAndRetries(t *testing.T) {
 	require.Eventually(t, a.hasSpareGrant, 5*time.Second, time.Millisecond, "the retry after the hung request brings the spare")
 }
 
-// timedDownLeases always fails, and records when each request came.
+// timedDownLeases always fails, with openErr on an open when set, and records when each request came.
 type timedDownLeases struct {
-	mu    sync.Mutex
-	times []time.Time
+	mu      sync.Mutex
+	times   []time.Time
+	openErr error
 }
 
 func (s *timedDownLeases) OpenLaneLease(context.Context, string) (LeaseID, Grant, error) {
@@ -1240,6 +1250,10 @@ func (s *timedDownLeases) OpenLaneLease(context.Context, string) (LeaseID, Grant
 	defer s.mu.Unlock()
 
 	s.times = append(s.times, time.Now())
+
+	if s.openErr != nil {
+		return LeaseID{}, Grant{}, s.openErr
+	}
 
 	return LeaseID{}, Grant{}, errors.NewServiceUnavailableError("blockchain service down")
 }
