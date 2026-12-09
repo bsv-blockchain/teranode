@@ -20,7 +20,8 @@ type LaneAuditOptions struct {
 	Partitions []int // the partitions to scan, each once
 	Workers    int   // partitions scanned at once
 
-	// Progress is called after each partition with its number and the records scanned so far.
+	// Progress is called after each partition with its number and the records scanned so far, one
+	// call at a time.
 	Progress func(partition int, scanned int64)
 }
 
@@ -86,12 +87,11 @@ func AuditLaneCoverage(ctx context.Context, client *uaerospike.Client, namespace
 					cancel()
 				}
 
-				soFar := scanned
-				mu.Unlock()
-
 				if err == nil && opts.Progress != nil {
-					opts.Progress(partition, soFar)
+					opts.Progress(partition, scanned)
 				}
+
+				mu.Unlock()
 			}
 		}()
 	}
