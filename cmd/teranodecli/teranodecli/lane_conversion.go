@@ -78,8 +78,8 @@ to the blockchain database (its schema steps, the genesis block, background main
 dry run or a run that finds a gap. On Aerospike it also opens the UTXO store with its normal
 startup, even on a dry run: that registers the Lua module, creates the indexes if they are
 missing, writes and deletes one probe record, and, on a namespace that has no layout marker yet,
-writes one that records utxostore_utxoBatchSize as this command is configured; a later open with
-another batch size is then refused.`
+writes one that records utxostore_utxoBatchSize as this command is configured, so run it with
+the node's own settings.`
 
 type laneConversionFlags struct {
 	manifest *string
