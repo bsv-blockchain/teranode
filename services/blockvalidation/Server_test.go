@@ -2478,12 +2478,13 @@ func TestReadinessFailsWhenAnyWiredDependencyFails(t *testing.T) {
 
 	rows := []struct {
 		dependency string
+		wantStatus string
 		breakIt    func(t *testing.T, fx *stateMatrixFixture, plan *fault.Plan)
 	}{
-		{"gRPC Server", func(t *testing.T, fx *stateMatrixFixture, _ *fault.Plan) {
+		{"gRPC Server", "503", func(t *testing.T, fx *stateMatrixFixture, _ *fault.Plan) {
 			fx.server.settings.BlockValidation.GRPCListenAddress = unusedAddress(t)
 		}},
-		{"Kafka", func(t *testing.T, fx *stateMatrixFixture, _ *fault.Plan) {
+		{"Kafka", "503", func(t *testing.T, fx *stateMatrixFixture, _ *fault.Plan) {
 			consumer, err := kafka.NewKafkaConsumerGroup(kafka.KafkaConsumerConfig{
 				Logger:          fx.stack.Logger,
 				URL:             &url.URL{Scheme: "memory", Host: "localhost", Path: "/readiness_" + strconv.FormatInt(time.Now().UnixNano(), 10)},
@@ -2494,23 +2495,23 @@ func TestReadinessFailsWhenAnyWiredDependencyFails(t *testing.T) {
 
 			fx.server.kafkaConsumerClient = deadBrokerConsumer{KafkaConsumerGroupI: consumer, broker: unusedAddress(t)}
 		}},
-		{"BlockchainClient", func(_ *testing.T, fx *stateMatrixFixture, plan *fault.Plan) {
+		{"BlockchainClient", "0", func(_ *testing.T, fx *stateMatrixFixture, plan *fault.Plan) {
 			plan.On("Health").In(fault.StoreBlockchain).Always().Fail(healthDown)
 			fx.server.blockchainClient = fault.NewBlockchainClient(fx.server.blockchainClient, plan)
 		}},
-		{"FSM", func(_ *testing.T, fx *stateMatrixFixture, plan *fault.Plan) {
+		{"FSM", "503", func(_ *testing.T, fx *stateMatrixFixture, plan *fault.Plan) {
 			plan.On("GetFSMCurrentState").In(fault.StoreBlockchain).Always().Fail(healthDown)
 			fx.server.blockchainClient = fault.NewBlockchainClient(fx.server.blockchainClient, plan)
 		}},
-		{"SubtreeStore", func(_ *testing.T, fx *stateMatrixFixture, plan *fault.Plan) {
+		{"SubtreeStore", "0", func(_ *testing.T, fx *stateMatrixFixture, plan *fault.Plan) {
 			plan.On("Health").In(fault.StoreBlob).Always().Fail(healthDown)
 			fx.server.subtreeStore = fault.NewBlobStore(fx.server.subtreeStore, plan)
 		}},
-		{"TxStore", func(_ *testing.T, fx *stateMatrixFixture, plan *fault.Plan) {
+		{"TxStore", "0", func(_ *testing.T, fx *stateMatrixFixture, plan *fault.Plan) {
 			plan.On("Health").In(fault.StoreBlob).Always().Fail(healthDown)
 			fx.server.txStore = fault.NewBlobStore(fx.server.txStore, plan)
 		}},
-		{"UTXOStore", func(_ *testing.T, fx *stateMatrixFixture, plan *fault.Plan) {
+		{"UTXOStore", "0", func(_ *testing.T, fx *stateMatrixFixture, plan *fault.Plan) {
 			plan.On("Health").In(fault.StoreUTXO).Always().Fail(healthDown)
 			fx.server.utxoStore = fault.NewUTXOStore(fx.server.utxoStore, plan)
 		}},
@@ -2549,15 +2550,15 @@ func TestReadinessFailsWhenAnyWiredDependencyFails(t *testing.T) {
 			report := readiness(t, fx.server)
 			require.Equal(t, http.StatusServiceUnavailable, report.status)
 
-			for name, status := range report.deps {
-				if name == row.dependency {
-					require.NotEqual(t, "200", status, "the broken dependency passed")
-				} else {
-					require.Equal(t, "200", status, "%s failed when only %s was broken", name, row.dependency)
-				}
+			want := make(map[string]string, len(healthy)+1)
+			for name, status := range healthy {
+				want[name] = status
 			}
-
-			require.Contains(t, report.deps, row.dependency)
+			want[row.dependency] = row.wantStatus
+			if row.dependency == "BlockchainClient" {
+				delete(want, "BlockchainStore") // The failed client has no nested store report.
+			}
+			require.Equal(t, want, report.deps)
 
 			plan.Reset()
 
