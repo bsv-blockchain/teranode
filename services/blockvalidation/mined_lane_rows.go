@@ -197,7 +197,8 @@ func (u *BlockValidation) rewriteSubtreeLaneBitmaps(ctx context.Context, block *
 // lowered to dah. The persister makes the subtree file permanent before it promotes this file, so
 // the subtree file is checked again after the lowering, and a promotion that ran alongside is not
 // undone. When the lowering, the second check or the final cancel fails, the file is made permanent
-// again, as a failed first check leaves it. The calls are bounded by keepLaneBitmapsCheckTimeout.
+// again, as a failed first check leaves a file just written. A file read after a restart keeps
+// what it had when the first check fails, and the retry, which reconciles it again, decides. The calls are bounded by keepLaneBitmapsCheckTimeout.
 func (u *BlockValidation) keepLaneBitmapsWithTheirSubtree(ctx context.Context, hash *chainhash.Hash, dah uint32) error {
 	ctx, cancel := context.WithTimeout(ctx, keepLaneBitmapsCheckTimeout)
 	defer cancel()

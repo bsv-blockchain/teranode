@@ -1581,7 +1581,7 @@ func TestRewrittenLaneBitmapsFileLivesAsLongAsItsSubtreeFile(t *testing.T) {
 		{name: "the check after the lowering fails", scheduled: true, checkFailsFrom: 2, permanent: true},
 		{name: "the check after the lowering hangs", scheduled: true, checkFailsFrom: 2, checkHangs: true, permanent: true},
 		{name: "the subtree file is promoted alongside", scheduled: true, promoted: true, permanent: true},
-		{name: "the subtree file is promoted alongside, and the final cancel hangs", scheduled: true, promoted: true, finalCancelHangs: true, permanent: true},
+		{name: "the subtree file is promoted alongside, and the final cancel hangs", scheduled: true, promoted: true, finalCancelHangs: true, fileStore: true, permanent: true},
 		{name: "a stop after the lowering, the subtree file promoted before it", scheduled: true, promoted: true, stopAfterLower: true, permanent: true},
 		{name: "a stop after the lowering, and the restart's first pass fails", scheduled: true, promoted: true, stopAfterLower: true, restartPassFails: true, permanent: true},
 	}
@@ -1632,8 +1632,11 @@ func TestRewrittenLaneBitmapsFileLivesAsLongAsItsSubtreeFile(t *testing.T) {
 
 			if tc.fileStore {
 				store.Store = fileSubtreeStoreFrom(t, f.subtreeStore, f.block.Subtrees, chainDeletionScheduler{scheduler})
-				_, err := scheduler.ScheduleBlobDeletion(ctx, &blockchainsql.ScheduleRequest{BlobKey: hash[:], FileType: string(fileformat.FileTypeSubtreeLaneBitmaps), StoreType: int32(storetypes.SUBTREESTORE), DeleteAtHeight: tc.earlierDAH})
-				require.NoError(t, err)
+
+				if tc.earlierDAH > 0 {
+					_, err := scheduler.ScheduleBlobDeletion(ctx, &blockchainsql.ScheduleRequest{BlobKey: hash[:], FileType: string(fileformat.FileTypeSubtreeLaneBitmaps), StoreType: int32(storetypes.SUBTREESTORE), DeleteAtHeight: tc.earlierDAH})
+					require.NoError(t, err)
+				}
 			}
 
 			if tc.promoted {
@@ -1705,9 +1708,14 @@ func TestRewrittenLaneBitmapsFileLivesAsLongAsItsSubtreeFile(t *testing.T) {
 			}
 
 			if tc.finalCancelHangs {
-				// The bound ended the cancel with the file lowered; it is made permanent again.
+				// The bound ended the cancel with the file lowered; it is made permanent again, and
+				// the scheduler holds no deletion for it.
 				require.ErrorIs(t, err, context.DeadlineExceeded)
 				require.Zero(t, store.dah)
+
+				scheduledDeletions, _, listErr := scheduler.ListScheduledBlobDeletions(ctx, &blockchainsql.ListFilters{Limit: 10})
+				require.NoError(t, listErr)
+				require.Empty(t, scheduledDeletions)
 
 				return
 			}
