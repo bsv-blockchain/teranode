@@ -767,9 +767,9 @@ func TestLaneRestartWindowStart(t *testing.T) {
 	}
 }
 
-// With only a seed's grant the run reads nothing; after a later hand-out, Aerospike's window starts
-// at it and utxoset's at the scan height, so neither store reads the seed's records, which a fresh
-// node would otherwise read in full on every reload.
+// With only a seed's grant the run reads nothing. After a later hand-out, Aerospike's window starts at
+// it and utxoset's at the scan height, so seeded records last updated before that hand-out and created
+// below the scan height, as a fresh seed's are, are not read.
 func TestLaneRestartWindowSkipsASeedsLane(t *testing.T) {
 	if testing.Short() {
 		t.Skip("needs Postgres and Aerospike containers")
