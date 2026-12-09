@@ -7490,7 +7490,7 @@
 <td>time.Duration</td>
 <td>0s</td>
 <td>blockassembly_reorgStoreDeadline</td>
-<td>Fail a fork reorg whose rebuilt subtrees are not stored within this time, before any longest-chain mark; 0 = wait for every store with no time limit; a subtree write that fails and is retried does not fail the reorg</td>
+<td>Fail a fork reorg whose rebuilt subtrees are not stored within this time, before any longest-chain mark; 0 = wait with no time limit for the subtrees the reorg waits for (every one, or the first K0 with blockassembly_reorgAwaitedSubtrees); a subtree write that fails and is retried does not fail the reorg</td>
 </tr>
 <tr>
 <td>StoredPrefixTemplate</td>
@@ -7512,6 +7512,13 @@
 <td>false</td>
 <td>blockassembly_reorgFastPath</td>
 <td>Apply a fork reorg that passes every gate to the pending set in place; startup only; false = every fork reorg rebuilds it</td>
+</tr>
+<tr>
+<td>ReorgAwaitedSubtrees</td>
+<td>int</td>
+<td>0</td>
+<td>blockassembly_reorgAwaitedSubtrees</td>
+<td>Subtrees a fork reorg waits to have stored before its marks, with the stored-prefix template on; 0 = wait for every subtree</td>
 </tr>
 <tr>
 <td>LocalDAHCache</td>
