@@ -1,0 +1,13 @@
+diff --git a/services/blockassembly/subtreeprocessor/prepare_fork_block.go b/services/blockassembly/subtreeprocessor/prepare_fork_block.go
+index b133209f0..bc17919cf 100644
+--- a/services/blockassembly/subtreeprocessor/prepare_fork_block.go
++++ b/services/blockassembly/subtreeprocessor/prepare_fork_block.go
+@@ -515,7 +515,7 @@ func (stp *SubtreeProcessor) buildForkSet(ctx context.Context, e *forkPrepared,
+ 
+ 		// a probe still running holds its gate's bound, which no gate has reserved
+ 		if e.lost != nil && !e.lost.ready() {
+-			setBytes += e.lost.gateBytes.Load()
++			setBytes += 0
+ 		}
+ 	}
+ 
