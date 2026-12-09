@@ -10575,6 +10575,13 @@ func (stp *SubtreeProcessor) markConflictingTxsInSubtrees(ctx context.Context, l
 					}
 
 					dah := stp.utxoStore.GetBlockHeight() + stp.settings.GlobalBlockHeightRetention
+
+					// The lane bitmaps file is extended first, so a stop between the two writes leaves it
+					// kept longer than the subtree file, never shorter.
+					if err = stp.keepLaneBitmapsWithSubtree(gCtx, subtreeHash, dah); err != nil {
+						return err
+					}
+
 					if err = stp.subtreeStore.Set(gCtx,
 						subtreeHash[:],
 						fileformat.FileTypeSubtree,
@@ -10583,10 +10590,6 @@ func (stp *SubtreeProcessor) markConflictingTxsInSubtrees(ctx context.Context, l
 						options.WithDeleteAt(dah),
 					); err != nil {
 						return errors.NewServiceError("error saving subtree %s", subtreeHash.String(), err)
-					}
-
-					if err = stp.keepLaneBitmapsWithSubtree(gCtx, subtreeHash, dah); err != nil {
-						return err
 					}
 				}
 
