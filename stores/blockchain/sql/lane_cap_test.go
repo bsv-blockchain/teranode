@@ -502,6 +502,7 @@ func TestLaneCapReadErrors(t *testing.T) {
 		name    string
 		target  *chainhash.Hash
 		expect  func(mock sqlmock.Sqlmock)
+		cancel  bool
 		wantErr string
 		unknown []uint8
 	}{
@@ -552,6 +553,15 @@ func TestLaneCapReadErrors(t *testing.T) {
 			wantErr: "out-of-range height",
 		},
 		{
+			name:   "a lane walk cut short by a cancelled context",
+			cancel: true,
+			expect: func(mock sqlmock.Sqlmock) {
+				mock.ExpectQuery(capTimeQ).WillReturnRows(capRow())
+				mock.ExpectQuery(grantsQ).WillDelayFor(time.Minute).WillReturnRows(sqlmock.NewRows([]string{"first", "height", "handed_at"}))
+			},
+			wantErr: "canceling query due to user request",
+		},
+		{
 			name: "one lane's query and another's row",
 			expect: func(mock sqlmock.Sqlmock) {
 				mock.ExpectQuery(capTimeQ).WillReturnRows(capRow())
@@ -568,9 +578,17 @@ func TestLaneCapReadErrors(t *testing.T) {
 
 			tc.expect(mock)
 
-			got, err := s.LaneCap(context.Background(), tc.target, 3)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			if tc.cancel {
+				time.AfterFunc(100*time.Millisecond, cancel)
+			}
+
+			got, err := s.LaneCap(ctx, tc.target, 3)
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr)
+				require.Nil(t, got)
 
 				return
 			}
