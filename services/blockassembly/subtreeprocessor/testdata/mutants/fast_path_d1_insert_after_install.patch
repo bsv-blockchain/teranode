@@ -1,11 +1,8 @@
 diff --git a/services/blockassembly/subtreeprocessor/reorg_fast_path.go b/services/blockassembly/subtreeprocessor/reorg_fast_path.go
-index c5d9aaf43..f350b187f 100644
+index d438e5d..c394e87 100644
 --- a/services/blockassembly/subtreeprocessor/reorg_fast_path.go
 +++ b/services/blockassembly/subtreeprocessor/reorg_fast_path.go
-@@ -474,35 +474,12 @@ func (stp *SubtreeProcessor) applyFastReorg(ctx context.Context, plan *fastReorg
- 		stp.logger.Errorf("[reorgInPlace][%s] error clearing block processed_at timestamp: %v", lost.String(), err)
- 	}
- 
+@@ -477,34 +477,6 @@ func (stp *SubtreeProcessor) applyFastReorg(ctx context.Context, plan *fastReorg
  	stp.phases.done("fast_remove_coinbase")
  	stp.reportProgressUnlessDone(ctx)
  
@@ -13,7 +10,12 @@ index c5d9aaf43..f350b187f 100644
 -	// that holds one reads its inpoints from the map.
 -	// At utxostore_laneMigration shadow each goes in with the lane position the UTXO store holds for it,
 -	// as in a move-back, so the subtrees built from it keep complete lane bitmaps.
--	d1Positions := stp.lanePositionsFromUtxoStore(ctx, lost, d1Hashes)
+-	d1Positions, err := stp.lanePositionsFromUtxoStore(ctx, lost, d1Hashes)
+-	if err != nil {
+-		// Strict lane input only. As in moveBackBlock, the coinbase is already removed: the error
+-		// goes to handleReorg's reset.
+-		return nil, err
+-	}
 -
 -	for i := range plan.d1Nodes {
 -		var d1Position uint64
@@ -35,20 +37,19 @@ index c5d9aaf43..f350b187f 100644
  	stp.phases.done("fast_d1_insert")
  	stp.reportProgressUnlessDone(ctx)
  
- 	workers := remainderWorkers(stp.settings.BlockAssembly.ProcessRemainderTxHashesConcurrency)
- 
- 	kept := stp.copySurvivors(plan, workers)
-@@ -571,12 +548,34 @@ func (stp *SubtreeProcessor) applyFastReorg(ctx context.Context, plan *fastReorg
- 
- 	stp.phases.done("fast_build")
- 	stp.reportProgressUnlessDone(ctx)
+@@ -579,6 +551,33 @@ func (stp *SubtreeProcessor) applyFastReorg(ctx context.Context, plan *fastReorg
  
  	stp.deleteFlaggedEntries(plan, workers)
  
 +	// mutant: effective D1 goes into the map after the subtrees are installed
 +	// At utxostore_laneMigration shadow each goes in with the lane position the UTXO store holds for it,
 +	// as in a move-back, so the subtrees built from it keep complete lane bitmaps.
-+	d1Positions := stp.lanePositionsFromUtxoStore(ctx, lost, d1Hashes)
++	d1Positions, err := stp.lanePositionsFromUtxoStore(ctx, lost, d1Hashes)
++	if err != nil {
++		// Strict lane input only. As in moveBackBlock, the coinbase is already removed: the error
++		// goes to handleReorg's reset.
++		return nil, err
++	}
 +
 +	for i := range plan.d1Nodes {
 +		var d1Position uint64
@@ -70,6 +71,3 @@ index c5d9aaf43..f350b187f 100644
  	stp.flushDiskTxMapWriters()
  
  	if mapErr := stp.diskTxMapErr(); mapErr != nil {
- 		return nil, errors.NewStorageError("[reorgInPlace][%s] disk tx map storage error after the build", lost.String(), mapErr)
- 	}
- 
