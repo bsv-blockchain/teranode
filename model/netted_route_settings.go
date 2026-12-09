@@ -97,11 +97,12 @@ func CatchupWindowEndsAtCheckpoint(tSettings *settings.Settings, store utxo.Stor
 // When the window ends at a checkpoint (CatchupWindowEndsAtCheckpoint for the block after the tip),
 // it ends at the next hardcoded checkpoint above the tip, whatever
 // blockvalidation_max_accumulated_headers says. Quick validation needs a verified checkpoint at or
-// above each block of the window, so a window must hold that checkpoint, and blocks past it wait
-// for the next window instead of being fully validated. The peer serves every header from
-// startHeight to the checkpoint, the block at startHeight included, which is
-// checkpoint - startHeight + 1 headers. Counting from startHeight rather than from the tip makes
-// the window hold the checkpoint however far the locator trails the tip. A window is one
+// above each block of the window, so the window is sized to hold that checkpoint, and blocks past
+// it wait for the next window instead of being fully validated. A peer that serves from
+// startHeight, the block at startHeight included, needs checkpoint - startHeight + 1 headers to
+// reach it. Counting from startHeight rather than from the tip makes the window hold the checkpoint
+// however far the locator trails the tip, when the peer serves from startHeight and its chain
+// reaches the checkpoint. A window is one
 // checkpoint gap plus any such lag: about 8 MB for testnet's largest gap of 100,010 blocks.
 //
 // Elsewhere it is the setting.

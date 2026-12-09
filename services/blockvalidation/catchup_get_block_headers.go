@@ -207,10 +207,10 @@ func (u *Server) catchupGetBlockHeaders(ctx context.Context, blockUpTo *model.Bl
 
 	// iteration variables
 	iteration := 0
-	// When catch-up quick validates the next block, below the hardcoded checkpoint, the window ends
-	// at the next hardcoded checkpoint above the tip, counted from the height the locator starts at
-	// (model.CatchupWindow), so no block of the window is above its verified checkpoint and fully
-	// validated; elsewhere this is the setting.
+	// When catch-up quick validates the next block, below the hardcoded checkpoint, the window is
+	// sized to reach the next hardcoded checkpoint above the tip, counted from the height the locator
+	// starts at (model.CatchupWindow); elsewhere this is the setting. A peer chain short of that
+	// checkpoint, or a fork, can still leave the window without a verified checkpoint.
 	maxAccumulatedHeaders := model.CatchupWindow(u.settings, u.utxoStore, bestBlockMeta.Height, locatorHeight)
 	windowEndsAtCheckpoint := model.CatchupWindowEndsAtCheckpoint(u.settings, u.utxoStore, bestBlockMeta.Height+1)
 	totalHeadersFetched := 0
