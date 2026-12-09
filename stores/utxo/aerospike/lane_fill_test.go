@@ -477,6 +477,22 @@ func TestFillLaneCoverage(t *testing.T) {
 			require.Equal(t, int64(1), counts[want])
 		}
 	})
+
+	t.Run("a record gone since the scan read it fails the run", func(t *testing.T) {
+		// A child with no parent copy, so the fill reads its inputs after the scan read it.
+		child := laneChild(t, laneParent(t, 17, 1), 0)
+		create(child, utxo.WithLanePosition(lane.Pack(8, 20)))
+
+		key := recordKey(t, store, child, 0)
+		rec, aErr := client.Get(nil, key, teranode_aerospike.LaneAuditBins...)
+		require.NoError(t, aErr)
+
+		_, aErr = client.Delete(nil, key)
+		require.NoError(t, aErr)
+
+		_, err := store.FillLaneRecordForTest(ctx, rec, nil)
+		require.ErrorContains(t, err, "is gone since the scan read it")
+	})
 }
 
 func slotBytes(positions ...uint64) []byte {

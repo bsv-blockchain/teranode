@@ -489,7 +489,7 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 	}
 
 	if n := tally.Faults(); n > 0 {
-		return errors.NewProcessingError("%s found %d faults; nothing was recorded", laneConversionCommand, n)
+		return errors.NewProcessingError("%s found %d faults; no conversion segment was recorded, and what the fill wrote stays", laneConversionCommand, n)
 	}
 
 	gaps, err := tally.EmptySegmentGaps(plan.earlierComplete)

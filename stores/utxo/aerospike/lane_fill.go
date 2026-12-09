@@ -192,12 +192,22 @@ func (f *laneFill) record(ctx context.Context, rec *aerospike.Record) (aerospike
 		}
 
 		fresh, aErr := f.s.client.Get(nil, rec.Key, laneAuditBins...)
+		if goneSinceScan(fresh, aErr) {
+			return nil, errors.NewProcessingError("[lane fill] a record changed while being filled is gone since the scan read it; run again")
+		}
+
 		if aErr != nil {
 			return nil, errors.NewStorageError("[lane fill] reading a record again after it changed", aErr)
 		}
 
 		rec = fresh
 	}
+}
+
+// goneSinceScan reports that a read found no record where the scan read one: it was deleted or
+// expired since. The client answers that either with a not-found error or with no record.
+func goneSinceScan(rec *aerospike.Record, aErr aerospike.Error) bool {
+	return (aErr != nil && aErr.Matches(types.KEY_NOT_FOUND_ERROR)) || (aErr == nil && rec == nil)
 }
 
 // fillOnce plans and writes one record's changes. changed reports that the write found the record
@@ -520,6 +530,10 @@ func (fi *fillInputs) get(ctx context.Context, f *laneFill, key *aerospike.Key, 
 	}
 
 	rec, aErr := f.s.client.Get(nil, key, fields.Inputs.String(), fields.External.String(), binBodySkipped)
+	if goneSinceScan(rec, aErr) {
+		return nil, errors.NewProcessingError("[lane fill] the record of %s is gone since the scan read it; run again", txid)
+	}
+
 	if aErr != nil {
 		return nil, errors.NewStorageError("[lane fill] reading the inputs of %s", txid, aErr)
 	}
