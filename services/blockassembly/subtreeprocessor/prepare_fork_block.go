@@ -48,6 +48,7 @@ type forkCharge struct {
 // retiredForkSet keeps a discarded set charged until a GC after its build has ended.
 type retiredForkSet struct {
 	charge   *forkCharge
+	seq      uint64
 	gcCycle  uint64
 	recorded bool
 }
@@ -101,6 +102,9 @@ func (stp *SubtreeProcessor) forkSetFits(ctx context.Context, setBytes uint64, p
 func (stp *SubtreeProcessor) endForkReservation(e *forkPrepared) {
 	stp.preparedMu.Lock()
 	stp.forkReserved -= e.reserved
+	if e.charge != nil {
+		e.charge.txCount = e.txCount
+	}
 
 	if e.err == nil && slices.Contains(stp.preparedFork, e) {
 		// the set itself, not the room a competitor reserved for its child's
@@ -113,7 +117,7 @@ func (stp *SubtreeProcessor) endForkReservation(e *forkPrepared) {
 
 // reserveReorgMemory admits what the reorg is about to allocate on top of the live heap and of what
 // the fork builds past their gates have reserved and of the sets they built that no GC has sampled yet, and reserves it until endReorgReservation.
-func (stp *SubtreeProcessor) reserveReorgMemory(bytes uint64) bool {
+func (stp *SubtreeProcessor) reserveReorgMemory(bytes, retiredSince uint64) bool {
 	gcCycle := reorgGCCycles() // read before the live sample, so a GC between them can only overcharge
 	live, limit := reorgMemoryStats()
 	if limit <= 0 || limit >= 1<<62 {
@@ -131,6 +135,19 @@ func (stp *SubtreeProcessor) reserveReorgMemory(bytes uint64) bool {
 	for _, e := range stp.preparedFork {
 		if e.kept > 0 && gcCycle <= e.keptCycle {
 			charged += e.kept
+		}
+	}
+	// The take already charged older retired sets. Include sets retired between that snapshot
+	// and this admission, while holding the same lock as their retirement and reservation release.
+	for _, retired := range stp.retiredFork {
+		if retired.seq <= retiredSince {
+			continue
+		}
+		if !retired.recorded {
+			retired.gcCycle, retired.recorded = reorgGCCycles(), true
+		}
+		if gcCycle <= retired.gcCycle {
+			charged += retired.charge.txCount * fastPathSetBytesPerHash
 		}
 	}
 
@@ -199,6 +216,12 @@ func (stp *SubtreeProcessor) retiredForkBytes(ctx context.Context, sampleCycle u
 		stp.preparedMu.Unlock()
 		return bytes, nil
 	}
+}
+
+// retireForkLocked publishes a discarded set and its sequence under preparedMu.
+func (stp *SubtreeProcessor) retireForkLocked(e *forkPrepared) {
+	stp.retiredForkSeq++
+	stp.retiredFork = append(stp.retiredFork, &retiredForkSet{charge: e.charge, seq: stp.retiredForkSeq})
 }
 
 // prepareForkBlock starts building the set of a block that is not a child of the tip: a competitor
@@ -281,7 +304,7 @@ func (stp *SubtreeProcessor) prepareForkBlock(block *model.Block) {
 		// another competitor: its fork replaces the one prepared
 		for _, existing := range stp.preparedFork {
 			existing.cancel()
-			stp.retiredFork = append(stp.retiredFork, &retiredForkSet{charge: existing.charge})
+			stp.retireForkLocked(existing)
 		}
 
 		stp.preparedFork = nil
@@ -300,7 +323,6 @@ func (stp *SubtreeProcessor) prepareForkBlock(block *model.Block) {
 // the competitor too when parent is set. A failure takes e out of the slot.
 func (stp *SubtreeProcessor) runForkPrepare(ctx context.Context, e *forkPrepared, parent *forkPrepared, block *model.Block) {
 	defer func() {
-		e.charge.txCount = e.txCount
 		stp.endForkReservation(e)
 		close(e.done)
 	}()
@@ -432,7 +454,7 @@ func (stp *SubtreeProcessor) dropStaleForkLocked(tip chainhash.Hash) {
 		}
 
 		e.cancel()
-		stp.retiredFork = append(stp.retiredFork, &retiredForkSet{charge: e.charge})
+		stp.retireForkLocked(e)
 	}
 
 	clear(stp.preparedFork[len(kept):])
@@ -446,7 +468,7 @@ func (stp *SubtreeProcessor) removeFork(e *forkPrepared) {
 	for i, existing := range stp.preparedFork {
 		if existing == e {
 			stp.preparedFork = append(stp.preparedFork[:i:i], stp.preparedFork[i+1:]...)
-			stp.retiredFork = append(stp.retiredFork, &retiredForkSet{charge: e.charge})
+			stp.retireForkLocked(e)
 			break
 		}
 	}
@@ -460,7 +482,7 @@ func (stp *SubtreeProcessor) releaseForkPrepared() {
 	entries := stp.preparedFork
 	stp.preparedFork = nil
 	for _, e := range entries {
-		stp.retiredFork = append(stp.retiredFork, &retiredForkSet{charge: e.charge})
+		stp.retireForkLocked(e)
 	}
 	stp.preparedMu.Unlock()
 
@@ -476,9 +498,10 @@ func (stp *SubtreeProcessor) releaseForkPrepared() {
 // limit. A cancel stops only the work that checks the context: a subtree already opened is still
 // read, checked and inserted, depending on the store, and the set can still be frozen. Every
 // prepared set is let go, taken or not, and a set for other blocks is ended the same way, so the
-// reorg can also wait on the build of a set it does not need. The final return value
+// reorg can also wait on the build of a set it does not need. The fourth return value
 // bounds a discarded set's allocation, which can remain in the heap until GC after cancellation.
-func (stp *SubtreeProcessor) takePreparedForkSet(blocks []*model.Block) (*SortedHashSet, []chainhash.Hash, bool, uint64) {
+// The fifth identifies retirements that admission must charge after this take.
+func (stp *SubtreeProcessor) takePreparedForkSet(blocks []*model.Block) (*SortedHashSet, []chainhash.Hash, bool, uint64, uint64) {
 	gcCycle := reorgGCCycles()
 
 	// Every entry leaves the slot for the retired list under one lock, so the gate of a fork hint that
@@ -494,8 +517,9 @@ func (stp *SubtreeProcessor) takePreparedForkSet(blocks []*model.Block) (*Sorted
 			taken = e
 		}
 
-		stp.retiredFork = append(stp.retiredFork, &retiredForkSet{charge: e.charge})
+		stp.retireForkLocked(e)
 	}
+	retiredSnapshot := stp.retiredForkSeq
 	stp.preparedMu.Unlock()
 
 	usable := false
@@ -534,10 +558,10 @@ func (stp *SubtreeProcessor) takePreparedForkSet(blocks []*model.Block) (*Sorted
 	retiredBytes, _ := stp.retiredForkBytes(context.Background(), gcCycle, skip)
 
 	if !usable {
-		return nil, nil, false, retiredBytes
+		return nil, nil, false, retiredBytes, retiredSnapshot
 	}
 
-	return taken.txMap, taken.conflicting, true, retiredBytes
+	return taken.txMap, taken.conflicting, true, retiredBytes, retiredSnapshot
 }
 
 // matches reports whether e was prepared for exactly these blocks and subtree lists.

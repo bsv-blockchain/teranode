@@ -11,7 +11,7 @@ index 89e157420..57f91f9d4 100644
  
 -		e.cancel()
 +		_ = e // mutant: a set prepared for a moved tip keeps building
- 		stp.retiredFork = append(stp.retiredFork, &retiredForkSet{charge: e.charge})
+ 		stp.retireForkLocked(e)
  	}
  
  	clear(stp.preparedFork[len(kept):])

@@ -182,7 +182,7 @@ func (stp *SubtreeProcessor) planFastReorg(ctx context.Context, moveBackBlocks, 
 
 	// A set prepared while the winners were validated is not read again below. The gate charges it all
 	// the same: the live figure is the heap the last GC found, which need not include a set built since.
-	preparedWinners, preparedConflicting, usePrepared, cancelledSetBytes := stp.takePreparedForkSet(moveForwardBlocks)
+	preparedWinners, preparedConflicting, usePrepared, cancelledSetBytes, retiredSnapshot := stp.takePreparedForkSet(moveForwardBlocks)
 
 	// The lost block is charged like a winner: D1 and its subtrees' nodes and inpoints grow with it.
 	setBytes := lost.TransactionCount * fastPathSetBytesPerHash
@@ -196,7 +196,7 @@ func (stp *SubtreeProcessor) planFastReorg(ctx context.Context, moveBackBlocks, 
 	// The pending set is charged twice: the flat copy of the survivors (copySurvivors) is alive while the
 	// build copies it into the new subtrees, and the old subtrees are alive until the install. A fork
 	// build past its gate is charged too, and this reorg's allocation is reserved against the next one.
-	if !stp.reserveReorgMemory(setBytes + 2*uint64(nodeCount)*fastPathBytesPerPending) {
+	if !stp.reserveReorgMemory(setBytes+2*uint64(nodeCount)*fastPathBytesPerPending, retiredSnapshot) {
 		return nil, "memory"
 	}
 
