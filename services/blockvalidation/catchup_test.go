@@ -3707,7 +3707,9 @@ func TestCheckpointValidationWithSuboptimalAncestor(t *testing.T) {
 	// The test should succeed if common ancestor finding and checkpoint validation work correctly
 	require.NoError(t, err, "Catchup should succeed with proper checkpoint validation")
 	assert.NotNil(t, result)
-	assert.True(t, result.Success || result.ReachedTarget, "Should successfully reach target or be partially successful")
+	// The tip at 12 is below checkpoint 15, so the window ends at that checkpoint, short of the target.
+	assert.True(t, result.PartialSuccess, "Should be partially successful")
+	assert.Contains(t, result.StopReason, "Reached the next checkpoint")
 
 	t.Logf("Catchup result: Success=%v, ReachedTarget=%v, HeadersRetrieved=%d",
 		result.Success, result.ReachedTarget, result.HeadersRetrieved)
