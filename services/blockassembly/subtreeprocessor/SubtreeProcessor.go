@@ -1379,7 +1379,7 @@ func (stp *SubtreeProcessor) Start(ctx context.Context) {
 
 					// A full open subtree would reject every node of this drain. Normally the node
 					// that fills it rotates it, below.
-					if err = stp.rotateFullOpenSubtree(false); err != nil {
+					if err = stp.rotateFullOpenSubtree(stp.processorContext(), false); err != nil {
 						stp.logger.Errorf("[SubtreeProcessor] error rotating a full open subtree: %s", err)
 						stp.queue.settle(dequeuedItems)
 
@@ -3425,7 +3425,7 @@ func (stp *SubtreeProcessor) placeNodeAt(node subtreepkg.Node, parents *subtreep
 		stp.txCount.Add(1)
 	}
 
-	if err = stp.rotateFullOpenSubtree(skipNotification); err != nil {
+	if err = stp.rotateFullOpenSubtree(stp.processorContext(), skipNotification); err != nil {
 		if parents != nil {
 			// the tx was inserted above and no subtree holds it
 			stp.currentTxMap.Delete(node.Hash)
@@ -3485,7 +3485,7 @@ func (stp *SubtreeProcessor) addNodePreValidated(node subtreepkg.Node, position 
 		stp.txCount.Add(1)
 	}
 
-	if err = stp.rotateFullOpenSubtree(skipNotification); err != nil {
+	if err = stp.rotateFullOpenSubtree(stp.processorContext(), skipNotification); err != nil {
 		// the caller inserted the tx and no subtree holds it, as in placeNodeAt
 		stp.currentTxMap.Delete(node.Hash)
 
@@ -3565,8 +3565,8 @@ func (stp *SubtreeProcessor) sendNewSubtreeUntil(ctx context.Context, req NewSub
 // node count against the leaf count (isFullSubtree). A nil open
 // subtree, or one with room, is left alone. The rotation keeps the order of the nodes and the
 // coinbase placeholder first in the block's first subtree: the full subtree is chained as it is,
-// and the new one is empty.
-func (stp *SubtreeProcessor) rotateFullOpenSubtree(skipNotification bool) error {
+// and the new one is empty. ctx bounds the send of the chained subtree.
+func (stp *SubtreeProcessor) rotateFullOpenSubtree(ctx context.Context, skipNotification bool) error {
 	open := stp.currentSubtree.Load()
 	if open == nil || !isFullSubtree(open) {
 		return nil
@@ -3574,10 +3574,16 @@ func (stp *SubtreeProcessor) rotateFullOpenSubtree(skipNotification bool) error 
 
 	stp.logger.Warnf("[SubtreeProcessor] rotating a full open subtree before adding to it, length %d, root %s", open.Length(), open.RootHash().String())
 
-	return stp.processCompleteSubtree(skipNotification)
+	return stp.processCompleteSubtreeCtx(ctx, skipNotification)
 }
 
 func (stp *SubtreeProcessor) processCompleteSubtree(skipNotification bool) (err error) {
+	return stp.processCompleteSubtreeCtx(stp.processorContext(), skipNotification)
+}
+
+// processCompleteSubtreeCtx is processCompleteSubtree with the context that bounds the send to
+// newSubtreeChan. The wait for the storage result below stays on the processor's context.
+func (stp *SubtreeProcessor) processCompleteSubtreeCtx(sendCtx context.Context, skipNotification bool) (err error) {
 	currentSubtree := stp.currentSubtree.Load()
 
 	_, _, deferFn := tracing.Tracer("blockassembly").Start(context.Background(), "storeSubtree",
@@ -3656,12 +3662,13 @@ func (stp *SubtreeProcessor) processCompleteSubtree(skipNotification bool) (err 
 	// Respect processor context cancellation while sending: a full newSubtreeChan buffer with a
 	// stalled or shut-down listener must not block the processor goroutine forever. Matches the
 	// context-aware sends in the Start() select loop and reorgBlocks.
-	ctx := stp.processorContext()
-	if err := stp.sendNewSubtree(ctx, req); err != nil {
+	if err := stp.sendNewSubtree(sendCtx, req); err != nil {
 		req.Done()
 
 		return errors.NewProcessingError("[%s] cancelled while sending subtree to newSubtreeChan", oldSubtreeHash.String(), err)
 	}
+
+	ctx := stp.processorContext()
 
 	// wait for the writing of the subtree to complete in a separate goroutine, abandoning the
 	// wait if the processor is cancelled so this goroutine cannot leak during shutdown
@@ -4083,7 +4090,7 @@ func (stp *SubtreeProcessor) addNodesDirectly(txs []*utxostore.UnminedTransactio
 	}
 
 	// before capSize and the predicted subtree indexes below, which both start from the open subtree
-	if err = stp.rotateFullOpenSubtree(skipNotification); err != nil {
+	if err = stp.rotateFullOpenSubtree(stp.processorContext(), skipNotification); err != nil {
 		return errors.NewProcessingError("error rotating a full open subtree", err)
 	}
 
@@ -9786,7 +9793,7 @@ func (stp *SubtreeProcessor) parallelBuildRemainderSubtrees(ctx context.Context,
 	}
 
 	// a full open subtree is rotated, not failed: the chunks start in the new one
-	if err := stp.rotateFullOpenSubtree(skipNotification); err != nil {
+	if err := stp.rotateFullOpenSubtree(ctx, skipNotification); err != nil {
 		return errors.NewProcessingError("[parallelBuildRemainderSubtrees] error rotating a full open subtree", err)
 	}
 

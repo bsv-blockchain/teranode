@@ -5304,7 +5304,11 @@ func addPaths() []addPath {
 
 			stp.currentTxMap.SetIfNotExists(node.Hash, inpointsPtr())
 
-			require.ErrorContains(t, stp.parallelBuildRemainderSubtrees(t.Context(), []subtreepkg.Node{node}, nil, true), "rotating a full open subtree")
+			// the rotation's send waits on the caller's context, so a live one would wait for good
+			cancelled, cancel := context.WithCancel(t.Context())
+			cancel()
+
+			require.ErrorContains(t, stp.parallelBuildRemainderSubtrees(cancelled, []subtreepkg.Node{node}, nil, true), "rotating a full open subtree")
 			require.Equal(t, before, stp.txCount.Load(), "no tx is counted")
 		}},
 		{"dequeueDuringBlockMovement", both, func(t *testing.T, stp *SubtreeProcessor, nodes []subtreepkg.Node, skip bool) bool {
@@ -5424,6 +5428,44 @@ func TestFullOpenSubtree_EveryAddPathSurfacesAFailedRotation(t *testing.T) {
 			require.Zero(t, open.Length(), "the tx is not added to the new open subtree")
 		})
 	}
+
+	// the rotation's send honours the caller's context, not only the processor's: cancelling a
+	// block movement ends the wait while the processor keeps running
+	t.Run("parallelBuildRemainderSubtrees/caller context cancelled, processor live", func(t *testing.T) {
+		stp, _, _, _ := newResetWALTestProcessor(t, false)
+		stp.newSubtreeChan = make(chan NewSubtreeRequest) // nobody reads
+
+		live, stopProcessor := context.WithCancel(context.Background())
+		stp.processorCtx.Store(&live)
+		t.Cleanup(stopProcessor) // frees the send if the code under test still waits on the processor
+
+		full := installFullOpenSubtree(t, stp)
+
+		node := subtreepkg.Node{Hash: chainhash.HashH([]byte("caller-cancelled")), Fee: 1, SizeInBytes: 1}
+		stp.currentTxMap.SetIfNotExists(node.Hash, inpointsPtr())
+
+		callerCtx, cancelCaller := context.WithCancel(context.Background())
+
+		done := make(chan error, 1)
+
+		go func() { done <- stp.parallelBuildRemainderSubtrees(callerCtx, []subtreepkg.Node{node}, nil, true) }()
+
+		time.Sleep(50 * time.Millisecond) // let the rotation reach its send
+		cancelCaller()
+
+		select {
+		case err := <-done:
+			require.ErrorContains(t, err, "rotating a full open subtree")
+		case <-time.After(5 * time.Second):
+			require.Fail(t, "cancelling the caller's context did not end the rotation's send")
+		}
+
+		require.NoError(t, live.Err(), "the processor is still running")
+		require.Len(t, stp.chainedSubtrees, 1)
+		require.Same(t, full, stp.chainedSubtrees[0], "the full subtree is chained once")
+		require.Equal(t, 4, full.Length())
+		require.Zero(t, stp.currentSubtree.Load().Length(), "the tx is not added")
+	})
 }
 
 // An open subtree installed by Duplicate() has a slice capacity below its leaf count. Whatever
@@ -5625,7 +5667,7 @@ func TestProcessCompleteSubtree_FailedAllocationOrSendChainsAtMostOnce(t *testin
 		require.Equal(t, 4, open.Size(), "the new subtree has the leaf count")
 
 		// the subtree has room, so a later add does not chain the same one again
-		require.NoError(t, stp.rotateFullOpenSubtree(true))
+		require.NoError(t, stp.rotateFullOpenSubtree(stp.processorContext(), true))
 		require.Len(t, stp.chainedSubtrees, 1)
 		require.Same(t, open, stp.currentSubtree.Load())
 	})
