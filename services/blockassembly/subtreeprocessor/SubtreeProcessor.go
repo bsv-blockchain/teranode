@@ -3486,6 +3486,9 @@ func (stp *SubtreeProcessor) addNodePreValidated(node subtreepkg.Node, position 
 	}
 
 	if err = stp.rotateFullOpenSubtree(skipNotification); err != nil {
+		// the caller inserted the tx and no subtree holds it, as in placeNodeAt
+		stp.currentTxMap.Delete(node.Hash)
+
 		return err
 	}
 

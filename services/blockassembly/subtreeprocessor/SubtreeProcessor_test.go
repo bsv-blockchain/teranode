@@ -5438,11 +5438,24 @@ func TestPlaceNodeAt_OpenSubtreeWithRoomIsNotRotated(t *testing.T) {
 	require.Equal(t, 4, stp.currentSubtree.Load().Size(), "the new subtree has the leaf count")
 }
 
-// When the rotation fails, a tx placeNodeAt inserted is not left in currentTxMap without a subtree;
-// one the map already held (parents nil) stays.
+// When the rotation fails, a tx the add inserted is not left in currentTxMap without a subtree.
+// placeNodeAt leaves one the map already held (parents nil); addNodePreValidated is only called
+// for a tx its caller inserted, so it always removes it.
 func TestPlaceNodeAt_FailedRotation(t *testing.T) {
-	for _, held := range []bool{false, true} {
-		t.Run(fmt.Sprintf("held=%v", held), func(t *testing.T) {
+	rows := []struct {
+		name     string
+		inserted bool // the tx is in the map before the call
+		parents  bool // placeNode is given the parents (so it inserts the tx itself)
+		preVal   bool // call addNodePreValidated instead of placeNode
+		wantHeld bool
+	}{
+		{name: "placeNode/inserted", parents: true},
+		{name: "placeNode/held", inserted: true, wantHeld: true},
+		{name: "addNodePreValidated/inserted by the caller", inserted: true, preVal: true},
+	}
+
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
 			stp, _, _, _ := newResetWALTestProcessor(t, false)
 			stp.newSubtreeChan = make(chan NewSubtreeRequest) // nobody reads: the send waits for the context
 
@@ -5453,18 +5466,27 @@ func TestPlaceNodeAt_FailedRotation(t *testing.T) {
 			installFullOpenSubtree(t, stp)
 
 			hash := chainhash.HashH([]byte("rotation-fails"))
-			parents := inpointsPtr()
+			node := subtreepkg.Node{Hash: hash, Fee: 1, SizeInBytes: 1}
 
-			if held {
-				stp.currentTxMap.SetIfNotExists(hash, parents)
-				parents = nil
+			if row.inserted {
+				stp.currentTxMap.SetIfNotExists(hash, inpointsPtr())
 			}
 
-			placed, err := stp.placeNode(subtreepkg.Node{Hash: hash, Fee: 1, SizeInBytes: 1}, parents, true)
+			if row.preVal {
+				require.Error(t, stp.addNodePreValidated(node, 0, true))
+			} else {
+				var parents *subtreepkg.TxInpoints
+				if row.parents {
+					parents = inpointsPtr()
+				}
 
-			require.Error(t, err)
-			require.False(t, placed)
-			require.Equal(t, held, stp.currentTxMap.Exists(hash))
+				placed, err := stp.placeNode(node, parents, true)
+
+				require.Error(t, err)
+				require.False(t, placed)
+			}
+
+			require.Equal(t, row.wantHeld, stp.currentTxMap.Exists(hash))
 		})
 	}
 }
