@@ -210,7 +210,7 @@ func TestPrepareForkBlock_TakenByHashAndSubtreeList(t *testing.T) {
 			waitForkDone(t, f.stp, 1)
 		}
 
-		set, _, ok, _ := f.stp.takePreparedForkSet(blocks)
+		set, _, ok, _, _ := f.stp.takePreparedForkSet(blocks)
 		require.False(t, ok, name)
 		require.Nil(t, set, name)
 		require.Empty(t, forkEntries(f.stp), "%s: the slot is let go either way", name)
@@ -222,7 +222,7 @@ func TestPrepareForkBlock_TakenByHashAndSubtreeList(t *testing.T) {
 	require.Eventually(t, func() bool { e := forkEntries(f.stp); return len(e) == 1 && len(e[0].blocks) == 2 }, 10*time.Second, 5*time.Millisecond)
 	waitForkDone(t, f.stp, 1)
 
-	set, conflicting, ok, _ := f.stp.takePreparedForkSet([]*model.Block{f.block, f2})
+	set, conflicting, ok, _, _ := f.stp.takePreparedForkSet([]*model.Block{f.block, f2})
 	require.True(t, ok)
 	require.Equal(t, 15, set.Length())
 	require.Empty(t, conflicting)
@@ -242,7 +242,7 @@ func TestPrepareForkBlock_TakenByHashAndSubtreeList(t *testing.T) {
 	f.stp.PrepareBlock(f.block)
 	waitForkDone(t, f.stp, 1)
 
-	_, _, ok, retired := f.stp.takePreparedForkSet([]*model.Block{f.block})
+	_, _, ok, retired, _ := f.stp.takePreparedForkSet([]*model.Block{f.block})
 	require.True(t, ok)
 	require.Len(t, f.stp.retiredFork, 1, "the taken set's record is not pruned yet")
 	require.Zero(t, retired, "the taken set is not charged as a discarded one")
@@ -262,7 +262,7 @@ func TestPrepareForkBlock_TakenByHashAndSubtreeList(t *testing.T) {
 	f.stp.preparedFork = append(f.stp.preparedFork, gates)
 	f.stp.preparedMu.Unlock()
 
-	_, _, ok, retired = f.stp.takePreparedForkSet([]*model.Block{f.block})
+	_, _, ok, retired, _ = f.stp.takePreparedForkSet([]*model.Block{f.block})
 	require.True(t, ok)
 	require.Zero(t, retired, "nothing else is retired")
 }
@@ -280,7 +280,7 @@ func TestPrepareForkBlock_UnfinishedSetIsCancelledAndItsBuildEnded(t *testing.T)
 	entries := forkEntries(f.stp)
 	require.Len(t, entries, 1)
 
-	_, _, ok, _ := f.stp.takePreparedForkSet([]*model.Block{f.block})
+	_, _, ok, _, _ := f.stp.takePreparedForkSet([]*model.Block{f.block})
 	require.False(t, ok)
 	require.Empty(t, forkEntries(f.stp))
 
@@ -300,7 +300,7 @@ func TestPrepareForkBlock_UnmatchedSetIsChargedAndItsBuildEnded(t *testing.T) {
 	f.stp.PrepareBlock(f.block)
 	waitForkDone(t, f.stp, 1)
 
-	_, _, ok, bound := f.stp.takePreparedForkSet([]*model.Block{f.block, f2})
+	_, _, ok, bound, _ := f.stp.takePreparedForkSet([]*model.Block{f.block, f2})
 	require.False(t, ok)
 	require.Equal(t, uint64(8*fastPathSetBytesPerHash), bound, "the built set that did not match")
 	require.Empty(t, forkEntries(f.stp))
@@ -315,7 +315,7 @@ func TestPrepareForkBlock_UnmatchedSetIsChargedAndItsBuildEnded(t *testing.T) {
 
 	took := make(chan bool, 1)
 	go func() {
-		_, _, ok, _ := f.stp.takePreparedForkSet([]*model.Block{f.block, f2})
+		_, _, ok, _, _ := f.stp.takePreparedForkSet([]*model.Block{f.block, f2})
 		took <- ok
 	}()
 
@@ -421,7 +421,7 @@ func TestPrepareForkBlock_DroppedWhenTheTipMoves(t *testing.T) {
 	// the tip moved some other way: the set is not given, and a hint for another block lets go of it
 	f.stp.currentBlockHeader.Store(f.block.Header)
 
-	set, _, ok, _ := f.stp.takePreparedForkSet([]*model.Block{f.block})
+	set, _, ok, _, _ := f.stp.takePreparedForkSet([]*model.Block{f.block})
 	require.False(t, ok)
 	require.Nil(t, set)
 
@@ -1025,7 +1025,7 @@ func TestPrepareForkBlock_LetGoSetsHaveTheirBuildCancelled(t *testing.T) {
 		prepared := waitForkDone(t, f.stp, 1)[0]
 		cancels := countCancels(f.stp, prepared)
 
-		_, _, ok, _ := f.stp.takePreparedForkSet([]*model.Block{f.child(t, model.GenesisBlockHeader.Hash())})
+		_, _, ok, _, _ := f.stp.takePreparedForkSet([]*model.Block{f.child(t, model.GenesisBlockHeader.Hash())})
 		require.False(t, ok)
 		require.Equal(t, int32(1), cancels.Load())
 	})
@@ -1055,7 +1055,7 @@ func TestForkAndReorgGates_ChargeWhatTheOtherReserved(t *testing.T) {
 
 	t.Run("a reorg's reservation refuses a fork build until the reorg ends", func(t *testing.T) {
 		f := newForkFixture(t)
-		require.True(t, f.stp.reserveReorgMemory(setBytes))
+		require.True(t, f.stp.reserveReorgMemory(setBytes, 0))
 
 		fits, _, err := f.stp.forkSetFits(ctx, setBytes, nil, &forkPrepared{})
 		require.NoError(t, err)
@@ -1075,10 +1075,10 @@ func TestForkAndReorgGates_ChargeWhatTheOtherReserved(t *testing.T) {
 		fits, _, err := f.stp.forkSetFits(ctx, setBytes, nil, e)
 		require.NoError(t, err)
 		require.True(t, fits)
-		require.False(t, f.stp.reserveReorgMemory(setBytes))
+		require.False(t, f.stp.reserveReorgMemory(setBytes, 0))
 
 		f.stp.endForkReservation(e)
-		require.True(t, f.stp.reserveReorgMemory(setBytes))
+		require.True(t, f.stp.reserveReorgMemory(setBytes, 0))
 	})
 
 	t.Run("a prepared build ends its reservation", func(t *testing.T) {
@@ -1089,23 +1089,55 @@ func TestForkAndReorgGates_ChargeWhatTheOtherReserved(t *testing.T) {
 		require.Zero(t, f.stp.forkReserved)
 
 		// the set is resident and the last GC may predate it: the reorg gate charges it until it is taken
-		require.False(t, f.stp.reserveReorgMemory(room-100), "a completed set in the slot stays charged")
+		require.False(t, f.stp.reserveReorgMemory(room-100, 0), "a completed set in the slot stays charged")
 
-		_, _, _, _ = f.stp.takePreparedForkSet([]*model.Block{f.block})
-		require.True(t, f.stp.reserveReorgMemory(room), "the whole room is free once the set is taken")
+		_, _, _, _, snapshot := f.stp.takePreparedForkSet([]*model.Block{f.block})
+		require.True(t, f.stp.reserveReorgMemory(room, snapshot), "the whole room is free once the set is taken")
 	})
 
 	t.Run("a set completed after the reorg took the prepared sets is charged", func(t *testing.T) {
 		f := newForkFixture(t)
 
 		// the reorg's snapshot of the prepared sets, then a build completes before its admission
-		_, _, _, _ = f.stp.takePreparedForkSet([]*model.Block{f.block})
+		_, _, _, _, snapshot := f.stp.takePreparedForkSet([]*model.Block{f.block})
 		f.stp.PrepareBlock(f.block)
 		waitForkDone(t, f.stp, 1)
-		require.False(t, f.stp.reserveReorgMemory(room-100), "the completed set is charged")
+		require.False(t, f.stp.reserveReorgMemory(room-100, snapshot), "the completed set is charged")
 
 		cycle.Add(1) // a GC after the build sampled the set
-		require.True(t, f.stp.reserveReorgMemory(room-100))
+		require.True(t, f.stp.reserveReorgMemory(room-100, snapshot))
+	})
+
+	t.Run("a completed set retired after the reorg takes its snapshot is charged", func(t *testing.T) {
+		f := newForkFixture(t)
+		_, _, _, cancelled, snapshot := f.stp.takePreparedForkSet([]*model.Block{f.block})
+		require.Zero(t, cancelled)
+
+		f.stp.PrepareBlock(f.block)
+		first := waitForkDone(t, f.stp, 1)[0]
+		require.NoError(t, first.err)
+
+		second := f.child(t, model.GenesisBlockHeader.Hash())
+		f.gated.hold()
+		defer f.gated.release()
+		f.stp.PrepareBlock(second)
+		require.Eventually(t, func() bool {
+			entries := forkEntries(f.stp)
+			return len(entries) == 1 && entries[0].blocks[0] == *second.Hash()
+		}, 10*time.Second, time.Millisecond)
+		require.Zero(t, f.stp.forkReserved)
+
+		require.False(t, f.stp.reserveReorgMemory(room-100, snapshot), "the retired set was absent from the snapshot")
+		cycle.Add(1) // a later GC sample includes the retired set
+		require.True(t, f.stp.reserveReorgMemory(room-100, snapshot))
+
+		entry := forkEntries(f.stp)[0]
+		f.gated.release()
+		select {
+		case <-entry.done:
+		case <-time.After(10 * time.Second):
+			t.Fatal("the replacement build did not finish")
+		}
 	})
 
 	t.Run("a fork builder held past its gate is charged by the reorg", func(t *testing.T) {
@@ -1129,7 +1161,7 @@ func TestForkAndReorgGates_ChargeWhatTheOtherReserved(t *testing.T) {
 
 			return f.stp.forkReserved > 0
 		}, 10*time.Second, time.Millisecond)
-		require.False(t, f.stp.reserveReorgMemory(room-400), "the builder past its gate is charged")
+		require.False(t, f.stp.reserveReorgMemory(room-400, 0), "the builder past its gate is charged")
 
 		f.gated.release()
 		waitForkDone(t, f.stp, 1)

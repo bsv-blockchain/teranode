@@ -11,7 +11,7 @@ index 89e157420..0d792cc35 100644
  		for _, existing := range stp.preparedFork {
 -			existing.cancel()
 +			_ = existing // mutant: the replaced fork keeps building
- 			stp.retiredFork = append(stp.retiredFork, &retiredForkSet{charge: existing.charge})
+ 			stp.retireForkLocked(existing)
  		}
  
  		stp.preparedFork = nil

@@ -449,6 +449,8 @@ type SubtreeProcessor struct {
 
 	// retiredFork holds discarded sets until a later GC sample includes their allocation.
 	retiredFork []*retiredForkSet
+	// retiredForkSeq orders retirements across the reorg's take and admission; guarded by preparedMu.
+	retiredForkSeq uint64
 	// forkReserved is what the fork builds past their memory gate are about to allocate, and
 	// reorgReserved what the reorg past its gate is: each gate charges the other's, as both sample the
 	// same heap. Guarded by preparedMu.

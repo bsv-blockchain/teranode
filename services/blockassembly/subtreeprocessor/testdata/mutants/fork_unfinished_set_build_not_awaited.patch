@@ -11,4 +11,4 @@ index 4a1f0c77c..d273660b8 100644
 +	_, _ = gcCycle, skip
  
  	if !usable {
- 		return nil, nil, false, retiredBytes
+ 		return nil, nil, false, retiredBytes, retiredSnapshot
