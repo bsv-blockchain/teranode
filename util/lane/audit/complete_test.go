@@ -76,8 +76,8 @@ func TestEmptySegmentGaps(t *testing.T) {
 	require.Error(t, err, "a walk that skipped blocks checked nothing below them")
 }
 
-// The digest covers the segment and every count, kind, lane and scope line, in a fixed order, so
-// the same frozen store gives the same digest however its workers' tallies merged.
+// The digest covers the segment and every count but the parent-copy sample's, kind, lane and scope
+// line, in a fixed order, so the same frozen store gives the same digest however its workers' tallies merged.
 func TestTallyDigest(t *testing.T) {
 	seg := lane.ConversionSegment{ID: 1, First: 2, PrefixLast: 1, Last: 1, SourceTipBlockID: 7, SourceTipHash: chainhash.Hash{7}, ManifestDigest: chainhash.Hash{9}}
 

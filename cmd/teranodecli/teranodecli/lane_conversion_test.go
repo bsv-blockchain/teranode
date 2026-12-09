@@ -16,6 +16,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/settings"
 	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
@@ -408,4 +409,18 @@ func TestLaneConversionExecuteChecksItsFlags(t *testing.T) {
 
 	require.ErrorContains(t, execute([]string{"x"}), "takes no arguments")
 	require.ErrorContains(t, execute(nil), "needs --manifest")
+
+	restoreScan := pickLaneAuditScan
+	t.Cleanup(func() { pickLaneAuditScan = restoreScan })
+
+	var scanned *laneAuditFlags
+
+	pickLaneAuditScan = func(_ context.Context, _ ulogger.Logger, _ *settings.Settings, af *laneAuditFlags, _ func(string)) (laneAuditScan, func(), error) {
+		scanned = af
+		return nil, nil, errors.NewProcessingError("no store")
+	}
+
+	require.NoError(t, fs.Parse([]string{"--dry-run", "--workers", "5", "--samples", "9", "--parent-samples", "13"}))
+	require.ErrorContains(t, execute(nil), "no store")
+	require.Equal(t, []int{5, 9, 13}, []int{*scanned.workers, *scanned.samples, *scanned.parentSamples})
 }
