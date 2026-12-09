@@ -664,6 +664,7 @@ func TestCheckIndexedOutputs(t *testing.T) {
 		slots       map[uint32]slot
 		wantOutputs map[uint32]bool
 		wantWhole   bool
+		wantLog     string // what checkIndexedParent logs when the parent is read whole
 	}{
 		{name: "kept output with its hash", height: postGenesisHeight, outputs: indexedOutputs{0: tx.Outputs[0]},
 			slots: map[uint32]slot{0: {value: hashOf(0)}}, wantOutputs: map[uint32]bool{0: true}},
@@ -674,21 +675,21 @@ func TestCheckIndexedOutputs(t *testing.T) {
 		{name: "dropped by the era, no slot", height: preGenesis, outputs: indexedOutputs{3: tx.Outputs[3]},
 			slots: map[uint32]slot{3: {}}, wantOutputs: map[uint32]bool{3: false}},
 		{name: "slot hash differs from the output", height: postGenesisHeight, outputs: indexedOutputs{0: tx.Outputs[1]},
-			slots: map[uint32]slot{0: {value: hashOf(0)}}, wantWhole: true},
+			slots: map[uint32]slot{0: {value: hashOf(0)}}, wantWhole: true, wantLog: "disagree"},
 		{name: "malformed slot", height: postGenesisHeight, outputs: indexedOutputs{0: tx.Outputs[0]},
-			slots: map[uint32]slot{0: {value: []byte{1, 2}}}, wantWhole: true},
+			slots: map[uint32]slot{0: {value: []byte{1, 2}}}, wantWhole: true, wantLog: "is malformed"},
 		{name: "slot that is not bytes", height: postGenesisHeight, outputs: indexedOutputs{0: tx.Outputs[0]},
-			slots: map[uint32]slot{0: {value: 7}}, wantWhole: true},
+			slots: map[uint32]slot{0: {value: 7}}, wantWhole: true, wantLog: "is malformed"},
 		{name: "kept output with no slot", height: postGenesisHeight, outputs: indexedOutputs{0: tx.Outputs[0]},
-			slots: map[uint32]slot{0: {}}, wantWhole: true},
+			slots: map[uint32]slot{0: {}}, wantWhole: true, wantLog: "disagree"},
 		{name: "no output where the record has a hash", height: postGenesisHeight, outputs: indexedOutputs{0: nil},
-			slots: map[uint32]slot{0: {value: hashOf(0)}}, wantWhole: true},
+			slots: map[uint32]slot{0: {value: hashOf(0)}}, wantWhole: true, wantLog: "disagree"},
 		{name: "era drops an output the record holds", height: preGenesis, outputs: indexedOutputs{3: tx.Outputs[3]},
-			slots: map[uint32]slot{3: {value: hashOf(3)}}, wantWhole: true},
+			slots: map[uint32]slot{3: {value: hashOf(3)}}, wantWhole: true, wantLog: "disagree"},
 		{name: "page record missing", height: postGenesisHeight, outputs: indexedOutputs{0: tx.Outputs[0]},
-			slots: map[uint32]slot{0: {missing: true}}, wantWhole: true},
+			slots: map[uint32]slot{0: {missing: true}}, wantWhole: true, wantLog: "page record 0 or its utxos bin is missing"},
 		{name: "page record missing where the file has no output", height: postGenesisHeight, outputs: indexedOutputs{99: nil},
-			slots: map[uint32]slot{99: {missing: true}}, wantWhole: true},
+			slots: map[uint32]slot{99: {missing: true}}, wantWhole: true, wantLog: "page record 0 or its utxos bin is missing"},
 	}
 
 	for _, tc := range cases {
@@ -707,6 +708,21 @@ func TestCheckIndexedOutputs(t *testing.T) {
 				for vout := range tc.outputs {
 					require.Equal(t, vout, unsettled, "the output the check stopped at")
 				}
+
+				// The same slots as page records, for the log of why the parent is read whole.
+				const batchSize = 128
+
+				pages := make(map[utxoPage]*utxoPageRead)
+				for vout, s := range tc.slots {
+					pages[utxoPage{txid: txid, page: vout / batchSize}] = &utxoPageRead{first: vout % batchSize, last: vout % batchSize,
+						slots: []interface{}{s.value}, missing: s.missing}
+				}
+
+				logs := &warningRecorder{Logger: ulogger.TestLogger{}}
+				_, whole := (&Store{logger: logs}).checkIndexedParent(&indexedParent{txid: txid, outputs: tc.outputs, creationHeight: tc.height},
+					pages, batchSize, chaincfg.RegressionNetParams.GenesisActivationHeight)
+				require.True(t, whole)
+				require.True(t, logs.saw(tc.wantLog) || logs.sawDebug(tc.wantLog), "got %v and %v", logs.warnings, logs.debugs)
 
 				return
 			}

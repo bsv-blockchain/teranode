@@ -985,15 +985,30 @@ func (s *Store) checkIndexedParent(parent *indexedParent, pages map[utxoPage]*ut
 		return verified, false
 	}
 
-	// A stop at a missing page is logged by logMissingPages; any other stop is the record and the
-	// file disagreeing on this output.
+	// A stop at a missing page is logged by logMissingPages; any other stop is a slot that does not
+	// hold a utxo hash, or the record and the file disagreeing on this output.
 	if read := pages[utxoPage{txid: parent.txid, page: unsettled / batchSize}]; read != nil && !read.missing {
-		s.logger.Warnf("[completeIndexedParents][%s] output %d of the 2.0 file and its utxo slot disagree, so the parent is read whole", parent.txid.String(), unsettled)
+		if slot, _ := slotOf(unsettled); malformedUtxoSlot(slot) {
+			s.logger.Warnf("[completeIndexedParents][%s] the utxo slot of output %d is malformed, so the parent is read whole", parent.txid.String(), unsettled)
+		} else {
+			s.logger.Warnf("[completeIndexedParents][%s] output %d of the 2.0 file and its utxo slot disagree, so the parent is read whole", parent.txid.String(), unsettled)
+		}
 	}
 
 	s.logMissingPages(parent, pages, batchSize)
 
 	return nil, true
+}
+
+// malformedUtxoSlot reports whether slot is set but does not start with a utxo hash.
+func malformedUtxoSlot(slot interface{}) bool {
+	if slot == nil {
+		return false
+	}
+
+	stored, ok := slot.([]byte)
+
+	return !ok || len(stored) < chainhash.HashSize
 }
 
 // rereadWhole reads parent whole after its indexed read could not be settled, under a context
