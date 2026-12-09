@@ -355,6 +355,14 @@ func (s *Store) GetSpend(_ context.Context, spend *utxo.Spend) (*utxo.SpendRespo
 			}
 		}
 
+		// Only a single inline record still creating is an unfinished one (utxo.UnfinishedListWriter);
+		// a record of a multi-record or external create holds the bin only while that create runs.
+		if creating {
+			extra, _ := value.Bins[fields.TotalExtraRecs.String()].(int)
+			external, _ := value.Bins[fields.External.String()].(bool)
+			creating = extra == 0 && !external && int(spend.Vout) < s.utxoBatchSize
+		}
+
 		utxos, ok := value.Bins[fields.Utxos.String()].([]interface{})
 		if ok {
 			// The Utxos bin holds only the actual outputs for this batch, not a

@@ -104,6 +104,8 @@ var (
 		fields.UtxoSpendableIn,
 		fields.Conflicting,
 		fields.Creating,
+		fields.TotalExtraRecs,
+		fields.External,
 	}
 )
 

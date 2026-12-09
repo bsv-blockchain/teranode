@@ -449,6 +449,11 @@ func TestNettedListWrite(t *testing.T) {
 
 		requireCreating(true)
 
+		// An unspent output of it answers not found to a spend lookup.
+		unspentResp, err := store.GetSpend(ctx, &utxostore.Spend{TxID: second.TxIDChainHash(), Vout: 0})
+		require.NoError(t, err)
+		require.Equal(t, int(utxostore.Status_NOT_FOUND), unspentResp.Status)
+
 		// Read through the meta cache, it is stored only once finished, whichever field list the read
 		// names. Each read gets a cache of its own.
 		cacheReads := map[string]func(*txmetacache.TxMetaCache) error{
@@ -982,6 +987,11 @@ func TestNettedListWriteRaces(t *testing.T) {
 		require.NoError(t, store.UnwindUnfinished(ctx, []*bt.Tx{other.Txs[1]}, []chainhash.Hash{*other.Txs[1].TxIDChainHash()}))
 		require.True(t, readRaw(t, client, store, other.Txs[1].TxIDChainHash()).Exists, "another kind of create was unwound")
 		requireSpender(t, store, other.Txs[0], 0, other.Txs[1], 0)
+
+		// A spend lookup answers that record's unspent output as it is, not as not found.
+		resp, err := store.GetSpend(ctx, &utxostore.Spend{TxID: other.Txs[1].TxIDChainHash(), Vout: 0})
+		require.NoError(t, err)
+		require.Equal(t, int(utxostore.Status_OK), resp.Status)
 		// A finished claimant in the unwind set keeps its unfinished parent, and so its grandparent.
 		chain := deepWorkload(t, 0x51, 4, 1)
 		chain.StoreRoots(t, store, height-1)
