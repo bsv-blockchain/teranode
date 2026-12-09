@@ -2769,8 +2769,8 @@ func (u *Server) tryQuickValidation(ctx context.Context, block *model.Block, cat
 }
 
 // quickValidates reports whether catch-up quick validates the block at height in this window: this
-// run verified a checkpoint at or above it. model.CatchupWindow ends a window below the hardcoded
-// checkpoint at a checkpoint, so that every block of such a window passes.
+// run verified a checkpoint at or above it. model.CatchupWindow sizes a window below the hardcoded
+// checkpoint to end at the next one; a peer chain short of it, or a fork, can leave none verified.
 func (c *CatchupContext) quickValidates(height uint32) bool {
 	return c.useQuickValidation && height <= c.highestCheckpointHeight
 }
