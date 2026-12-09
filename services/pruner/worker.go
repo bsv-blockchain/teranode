@@ -222,6 +222,17 @@ func (s *Server) prunerProcessor(ctx context.Context) {
 				s.logger.Debugf("[pruner][%s:%d] notified stamp worker", blockHashStr, blockHeight)
 			}
 
+			// And the lane floor worker, the same way. Its walk can be long, a first run walks to
+			// genesis, so it runs beside the pruning phases and never in front of them.
+			if s.laneFloorsOn() {
+				select {
+				case <-s.laneFloorNotify:
+				default:
+				}
+				s.laneFloorNotify <- sig
+				s.logger.Debugf("[pruner][%s:%d] notified lane floor worker", blockHashStr, blockHeight)
+			}
+
 			prunerActive.Set(1)
 
 			switch s.runPrunePhases(ctx, blockHeight, blockHashStr) {

@@ -1,0 +1,19 @@
+diff --git a/services/blockassembly/subtreeprocessor/reorg_fast_path.go b/services/blockassembly/subtreeprocessor/reorg_fast_path.go
+index c5d9aaf43..a6d65f7ad 100644
+--- a/services/blockassembly/subtreeprocessor/reorg_fast_path.go
++++ b/services/blockassembly/subtreeprocessor/reorg_fast_path.go
+@@ -343,13 +343,13 @@ func (stp *SubtreeProcessor) flagPending(plan *fastReorgPlan, suppressed map[cha
+ 					hash := nodes[i].Hash
+ 
+ 					switch {
+ 					case hash.Equal(subtreepkg.CoinbasePlaceholderHashValue):
+ 						flags[i] = fastFlagCoinbase
+ 						continue
+-					case removeMapLength > 0 && stp.removeMap.Exists(hash):
++					case false && removeMapLength > 0 && stp.removeMap.Exists(hash): // mutant: a removeMap entry stays
+ 						flags[i] = fastFlagRemoveMap
+ 						res.deletes++
+ 					case plan.winners.Exists(hash):
+ 						flags[i] = fastFlagHit
+ 						res.deletes++
+ 					default:

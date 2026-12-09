@@ -1016,6 +1016,14 @@ func (laneRestartViewSource) LaneFloor(context.Context, uint8, uint32) (*lane.St
 	return nil, nil
 }
 
+func (laneRestartViewSource) LaneMapRowsEndingAboveFloors(context.Context, []lane.RowsAbove) ([]lane.BlockMapRow, error) {
+	return nil, nil
+}
+
+func (laneRestartViewSource) NewestLaneFloors(context.Context, uint32) ([]lane.StoredFloor, error) {
+	return nil, nil
+}
+
 // startLaneTestReader starts the process's lane index on a chain of genesis alone, and stops it
 // when the test ends.
 func startLaneTestReader(t *testing.T, ctx context.Context) {

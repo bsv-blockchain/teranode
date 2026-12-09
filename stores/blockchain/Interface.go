@@ -501,8 +501,13 @@ type Store interface {
 	LaneHasRowsAtOrBelow(ctx context.Context, laneNum uint8, maxHeight uint32) (bool, error)
 
 	// InsertLaneFloors records the floors computed at one anchor block, insert-only by lane and
-	// anchor: a floor that says what is stored writes nothing, and one that differs fails.
-	InsertLaneFloors(ctx context.Context, anchorBlockID uint32, floors []lane.Floor) error
+	// anchor: a floor that says what is stored writes nothing, and one that differs fails. lateRows
+	// is LaneLateRows as read before the floors were computed; a different count now refuses them.
+	InsertLaneFloors(ctx context.Context, anchorBlockID uint32, lateRows uint64, floors []lane.Floor) error
+
+	// LaneLateRows returns how many lane map row inserts so far were late: for a block at least 100
+	// below the highest stored block. Such an insert deletes the floors above its block.
+	LaneLateRows(ctx context.Context) (uint64, error)
 
 	// LaneFloorAnchors returns the lane and anchor of every floor whose anchor block is stored at
 	// minAnchorHeight or above, without the floors, by lane and newest anchor first.
@@ -511,6 +516,14 @@ type Store interface {
 	// LaneFloor returns a lane's floor at an anchor block, with its anchor; nil when none is stored
 	// or its anchor block is not stored.
 	LaneFloor(ctx context.Context, laneNum uint8, anchorBlockID uint32) (*lane.StoredFloor, error)
+
+	// NewestLaneFloors returns each lane's newest floor anchored below belowHeight, with its anchor,
+	// in one read: where a floor calculation starts when each is on its anchor's chain.
+	NewestLaneFloors(ctx context.Context, belowHeight uint32) ([]lane.StoredFloor, error)
+
+	// LaneMapRowsEndingAboveFloors returns what LaneMapRowsEndingAbove returns for each of several
+	// lanes, in one read, by lane.
+	LaneMapRowsEndingAboveFloors(ctx context.Context, bounds []lane.RowsAbove) ([]lane.BlockMapRow, error)
 
 	// LaneCap returns where block assembly's restart window starts for a reload against target with
 	// the cap at height (lane.Cap): the cap time, each lane's cap grant chosen by it (a seed's grant,

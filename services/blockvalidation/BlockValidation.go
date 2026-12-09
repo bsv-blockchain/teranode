@@ -273,6 +273,16 @@ type BlockValidation struct {
 	// has written in this process, so it writes them at most once.
 	quickValidationHealed sync.Map
 
+	// minedNotSetAtStart holds the blocks this process's first mined-not-set pass found without
+	// mined_set: a stop may have cut an earlier run of their mined step part way, so the step
+	// brings their lane bitmaps files into line with their subtree files once (see
+	// reconcileLaneBitmapsAfterStop). minedNotSetAtStartRecorded is set by that first pass.
+	minedNotSetAtStart         sync.Map
+	minedNotSetAtStartRecorded atomic.Bool
+	// minedNotSetUnrecorded is set when a pass failed before any pass recorded: until one records,
+	// every block's mined step reconciles, since a block a stop cut part way may be among them.
+	minedNotSetUnrecorded atomic.Bool
+
 	// settings contains operational parameters and feature flags
 	settings *settings.Settings
 
@@ -1282,9 +1292,20 @@ func (u *BlockValidation) processBlockMinedNotSet(ctx context.Context) {
 	blocksMinedNotSet, err := u.blockchainClient.GetBlocksMinedNotSet(ctx)
 	if err != nil {
 		u.minedNotSetFeederActive.Store(false)
+		u.minedNotSetUnrecorded.Store(true)
 		u.logger.Errorf("[BlockValidation:start] failed to get blocks mined not set: %s", err)
 
 		return
+	}
+
+	// The blocks are stored before the flag, so a mined step never sees it set without its block.
+	// Passes are single-flight (minedNotSetFeederActive).
+	if !u.minedNotSetAtStartRecorded.Load() {
+		for _, block := range blocksMinedNotSet {
+			u.minedNotSetAtStart.Store(*block.Hash(), struct{}{})
+		}
+
+		u.minedNotSetAtStartRecorded.Store(true)
 	}
 
 	if len(blocksMinedNotSet) == 0 {
@@ -2053,6 +2074,23 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 	members := u.minedLanePositions(blockHeaderMeta, len(unsetMined) > 0 && unsetMined[0])
 	minedCtx := model.ContextWithMinedLanePositions(ctx, members)
 
+	// The block's lane bitmaps files are read before the mined write, which passes over the
+	// transactions they list as stored without a record; the mined step's rows come from them too.
+	var laneFiles *minedLaneFiles
+
+	if members != nil {
+		if laneFiles, err = u.readMinedLaneFiles(ctx, block); err != nil {
+			// A block refused at strict lane input is tried again, loading its subtrees each time.
+			if releaseErr := block.ReleaseSubtreeNodes(nil); releaseErr != nil {
+				u.logger.Warnf("[setTxMined][%s] failed closing subtrees after the lane bitmaps read failed: %v", blockHash.String(), releaseErr)
+			}
+
+			return err
+		}
+
+		minedCtx = model.ContextWithTxsWithoutRecord(minedCtx, laneFiles.noRecordBySubtree())
+	}
+
 	// add the transactions in this block to the block IDs in the utxo store
 	if err = shadowLaneDuplicates(ctx, block, ids[0], unsetMined, model.UpdateTxMinedStatus(
 		minedCtx,
@@ -2095,8 +2133,15 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 	// Unmarking runs only for an invalid block, which the heal refuses as off the main chain, so
 	// skipping it here saves only the lookups.
 	if len(unsetMined) == 0 || !unsetMined[0] {
-		if err = u.healIfRecordsNameAnUnstoredBlock(ctx, blockHash, queried.ids()); err != nil {
-			return err
+		healed, healErr := u.healIfRecordsNameAnUnstoredBlock(ctx, blockHash, queried.ids())
+		if healErr != nil {
+			return healErr
+		}
+
+		// The heal can write records the mined write above passed over, and at shadow it deletes the
+		// lane bitmaps files this run read, so the step runs again, as retrySetMinedAfterHeal runs it.
+		if healed {
+			return u.setTxMinedStatus(ctx, blockHash, false)
 		}
 	}
 
@@ -2108,7 +2153,7 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 	// longer holds.
 	// At shadow the block's lane map rows go in before mined_set goes true, as the last step before
 	// it, so records an earlier step finished are in them.
-	if err = u.storeMinedLaneRows(ctx, block, blockHeaderMeta, len(unsetMined) > 0 && unsetMined[0], 0, members); err != nil {
+	if err = u.storeMinedLaneRows(ctx, block, blockHeaderMeta, len(unsetMined) > 0 && unsetMined[0], laneFiles, members); err != nil {
 		return err
 	}
 
