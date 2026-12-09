@@ -683,8 +683,9 @@ func (u *Server) catchupTargetHash(ctx context.Context, blockUpTo *model.Block, 
 	}
 }
 
-// checkWindowEndsOnCheckpoint returns an invalid-response error unless the last of headers, a
-// window whose first header is at startHeight, is the hardcoded checkpoint at its height.
+// checkWindowEndsOnCheckpoint checks the last of headers, a window whose first header is at
+// startHeight, against the hardcoded checkpoint at its height. It returns an invalid-response error
+// when that header is another block, and a processing error when no checkpoint is at that height.
 func checkWindowEndsOnCheckpoint(checkpoints []chaincfg.Checkpoint, startHeight uint32, headers []*model.BlockHeader) error {
 	last := headers[len(headers)-1]
 	lastHeight := startHeight + uint32(len(headers)) - 1
