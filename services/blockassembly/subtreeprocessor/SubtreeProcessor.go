@@ -10647,6 +10647,23 @@ func (stp *SubtreeProcessor) CreateTransactionMap(ctx context.Context, blockSubt
 	return transactionMap, conflictingNodes, nil
 }
 
+// keepLaneBitmapsWithSubtree extends subtree subtreeHash's lane bitmaps file to delete-at height dah,
+// the height its rewritten subtree file was just given, at utxostore_laneMigration shadow and later,
+// so the file is kept as long as the subtree file. It never shortens a later deletion or ends a
+// permanent file's permanence. A subtree without the file is passed over.
+func (stp *SubtreeProcessor) keepLaneBitmapsWithSubtree(ctx context.Context, subtreeHash *chainhash.Hash, dah uint32) error {
+	if stp.settings == nil || !stp.settings.UtxoStore.LaneMigration.Stamps() {
+		return nil
+	}
+
+	err := stp.subtreeStore.SetDAH(ctx, subtreeHash[:], fileformat.FileTypeSubtreeLaneBitmaps, dah, options.WithExtendOnly())
+	if err != nil && !errors.Is(err, errors.ErrNotFound) {
+		return errors.NewServiceError("error extending the lane bitmaps of subtree %s to height %d", subtreeHash.String(), dah, err)
+	}
+
+	return nil
+}
+
 func (stp *SubtreeProcessor) markConflictingTxsInSubtrees(ctx context.Context, losingTxHashesMap txmap.TxMap) error {
 	if losingTxHashesMap == nil || losingTxHashesMap.Length() == 0 {
 		return nil
@@ -10704,6 +10721,13 @@ func (stp *SubtreeProcessor) markConflictingTxsInSubtrees(ctx context.Context, l
 					}
 
 					dah := stp.utxoStore.GetBlockHeight() + stp.settings.GlobalBlockHeightRetention
+
+					// The lane bitmaps file is extended first, so a stop between the two writes leaves it
+					// kept longer than the subtree file, never shorter.
+					if err = stp.keepLaneBitmapsWithSubtree(gCtx, subtreeHash, dah); err != nil {
+						return err
+					}
+
 					if err = stp.subtreeStore.Set(gCtx,
 						subtreeHash[:],
 						fileformat.FileTypeSubtree,

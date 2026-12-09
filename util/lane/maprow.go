@@ -255,33 +255,9 @@ func firstHole(bm *roaring64.Bitmap, lowest, highest uint64) uint64 {
 // run-optimized form every writer here produces, exact length, no empty bucket, and every position
 // within 1 to MaxPosition.
 func DecodeHoleData(data []byte) (*roaring64.Bitmap, error) {
-	if len(data) < 8 {
-		return nil, errors.NewProcessingError("lane hole data is %d bytes, too short", len(data))
-	}
-
-	bm := roaring64.New()
-	r := bytes.NewReader(data)
-
-	if _, err := bm.ReadPortableFrom(r); err != nil {
-		return nil, errors.NewProcessingError("lane hole data does not parse", err)
-	}
-
-	if r.Len() != 0 {
-		return nil, errors.NewProcessingError("lane hole data has %d trailing bytes", r.Len())
-	}
-
-	// What Roaring's Validate checks, in one linear pass: Validate compares every pair of runs in a
-	// run container, which on a block of scattered takes cost most of a second (checkContainers).
-	if err := checkContainers(data); err != nil {
-		return nil, errors.NewProcessingError("lane hole data is inconsistent", err)
-	}
-
-	canonical := bm.Clone()
-	canonical.RunOptimize()
-
-	again, err := canonical.ToBytes()
-	if err != nil || !bytes.Equal(again, data) {
-		return nil, errors.NewProcessingError("lane hole data is not in canonical run-optimized form", err)
+	bm, err := decodeCanonicalBitmap(data)
+	if err != nil {
+		return nil, errors.NewProcessingError("lane hole data", err)
 	}
 
 	if bm.IsEmpty() {
@@ -290,6 +266,41 @@ func DecodeHoleData(data []byte) (*roaring64.Bitmap, error) {
 
 	if bm.Minimum() == 0 || bm.Maximum() > MaxPosition {
 		return nil, errors.NewProcessingError("lane hole data holds positions %d to %d, outside 1 to %d", bm.Minimum(), bm.Maximum(), MaxPosition)
+	}
+
+	return bm, nil
+}
+
+// decodeCanonicalBitmap parses a portable 64-bit Roaring bitmap and checks it is consistent and in
+// canonical run-optimized form, with nothing after it. It may be empty.
+func decodeCanonicalBitmap(data []byte) (*roaring64.Bitmap, error) {
+	if len(data) < 8 {
+		return nil, errors.NewProcessingError("bitmap is %d bytes, too short", len(data))
+	}
+
+	bm := roaring64.New()
+	r := bytes.NewReader(data)
+
+	if _, err := bm.ReadPortableFrom(r); err != nil {
+		return nil, errors.NewProcessingError("bitmap does not parse", err)
+	}
+
+	if r.Len() != 0 {
+		return nil, errors.NewProcessingError("bitmap has %d trailing bytes", r.Len())
+	}
+
+	// What Roaring's Validate checks, in one linear pass: Validate compares every pair of runs in a
+	// run container, which on a block of scattered takes cost most of a second (checkContainers).
+	if err := checkContainers(data); err != nil {
+		return nil, errors.NewProcessingError("bitmap is inconsistent", err)
+	}
+
+	canonical := bm.Clone()
+	canonical.RunOptimize()
+
+	again, err := canonical.ToBytes()
+	if err != nil || !bytes.Equal(again, data) {
+		return nil, errors.NewProcessingError("bitmap is not in canonical run-optimized form", err)
 	}
 
 	return bm, nil
