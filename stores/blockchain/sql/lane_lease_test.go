@@ -1147,6 +1147,22 @@ func TestOpenLaneLeaseHandsOver(t *testing.T) {
 // handover, may not delete the released lease's untaken grants. Its open then appends, as before the
 // handover, rather than failing every start.
 func TestOpenLaneLeaseAppendsWhenTheRoleMayNotDelete(t *testing.T) {
+	_, s := storeWithoutDelete(t, "lane_no_delete")
+
+	id, g1 := openFor(t, s, "pod")
+	require.False(t, releaseWith(t, s, id, 0, 400, true))
+
+	_, h := openFor(t, s, "pod")
+	require.Equal(t, lane.Grant{Lane: 0, First: g1.Last + 1, Last: g1.Last + g1.Len()}, h, "appends above the untaken grant it may not replace")
+	require.Equal(t, [][2]uint64{{1, 10_000}, {10_001, 20_000}}, laneRanges(t, s, 0))
+}
+
+// storeWithoutDelete opens, beside the owner's store, a store as a new role granted SELECT, INSERT
+// and UPDATE on every table but no DELETE. The role owns blocks, which every start of the store
+// alters; the lane tables stay the owner's.
+func storeWithoutDelete(t *testing.T, name string) (owner, s *SQL) {
+	t.Helper()
+
 	if testing.Short() {
 		t.Skip("skipping postgres-backed test in -short mode")
 	}
@@ -1155,11 +1171,13 @@ func TestOpenLaneLeaseAppendsWhenTheRoleMayNotDelete(t *testing.T) {
 	// the database.
 	u, _ := newSchemaTestDB(t)
 
-	owner, err := New(ulogger.TestLogger{}, u, test.CreateBaseTestSettings(t))
+	var err error
+
+	owner, err = New(ulogger.TestLogger{}, u, test.CreateBaseTestSettings(t))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = owner.Close(context.Background()) })
 
-	role := testRoleName("lane_no_delete", u)
+	role := testRoleName(name, u)
 	for _, q := range []string{
 		`CREATE ROLE ` + role + ` LOGIN PASSWORD 'lane'`,
 		`GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA public TO ` + role,
@@ -1182,16 +1200,11 @@ func TestOpenLaneLeaseAppendsWhenTheRoleMayNotDelete(t *testing.T) {
 	roleURL := *u
 	roleURL.User = url.UserPassword(role, "lane")
 
-	s, err := New(ulogger.TestLogger{}, &roleURL, test.CreateBaseTestSettings(t))
+	s, err = New(ulogger.TestLogger{}, &roleURL, test.CreateBaseTestSettings(t))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = s.Close(context.Background()) })
 
-	id, g1 := openFor(t, s, "pod")
-	require.False(t, releaseWith(t, s, id, 0, 400, true))
-
-	_, h := openFor(t, s, "pod")
-	require.Equal(t, lane.Grant{Lane: 0, First: g1.Last + 1, Last: g1.Last + g1.Len()}, h, "appends above the untaken grant it may not replace")
-	require.Equal(t, [][2]uint64{{1, 10_000}, {10_001, 20_000}}, laneRanges(t, s, 0))
+	return owner, s
 }
 
 // checkLaneInvariants checks what must hold however the lease calls interleave: every hand-out in a
