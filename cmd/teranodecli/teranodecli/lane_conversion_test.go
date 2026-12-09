@@ -246,6 +246,15 @@ func TestRunLaneConversionResumesAfterAKill(t *testing.T) {
 			require.ErrorContains(t, err, "killed", out)
 			require.False(t, c.finished())
 
+			recorded := len(c.segments())
+
+			// With the failure still in place a rerun fails the same way and continues the same
+			// segment rather than recording another.
+			out, err = c.run(failing, c.scan(), "m", false)
+			require.ErrorContains(t, err, "killed", out)
+			require.False(t, c.finished())
+			require.Len(t, c.segments(), recorded)
+
 			out, err = c.run(chain, c.scan(), "m", false)
 			require.NoError(t, err, out)
 			require.Contains(t, out, "recorded conversion segment 1 complete")
