@@ -923,7 +923,7 @@ func TestNettedListWriteRaces(t *testing.T) {
 		require.Greater(t, nettedUnreadCount(t), before)
 	})
 
-	t.Run("an input whose hash cannot be computed is spent, not claimed", func(t *testing.T) {
+	t.Run("an input without its previous script is refused before any claim", func(t *testing.T) {
 		client, store := newNettedStore(t)
 		ctx := context.Background()
 
