@@ -11,6 +11,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/go-subtree"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockassembly/subtreeprocessor"
 	"github.com/bsv-blockchain/teranode/settings"
@@ -884,6 +885,30 @@ func (s laneRestartViewSource) GetBlockHeader(context.Context, *chainhash.Hash) 
 }
 
 func (laneRestartViewSource) LaneMapRows(context.Context, uint32) ([]lane.MapRow, error) {
+	return nil, nil
+}
+
+func (laneRestartViewSource) GetBlockByID(context.Context, uint64) (*model.Block, error) {
+	return nil, errors.NewProcessingError("no block by ID in this source")
+}
+
+func (laneRestartViewSource) CheckBlockIsAncestorOfBlock(context.Context, []uint32, *chainhash.Hash) (bool, error) {
+	return false, nil
+}
+
+func (laneRestartViewSource) LaneMapRowsEndingAbove(context.Context, uint8, uint64, uint32) ([]lane.BlockMapRow, error) {
+	return nil, nil
+}
+
+func (laneRestartViewSource) LaneHasRowsAtOrBelow(context.Context, uint8, uint32) (bool, error) {
+	return false, nil
+}
+
+func (laneRestartViewSource) LaneFloorAnchors(context.Context, uint32) ([]lane.FloorAnchor, error) {
+	return nil, nil
+}
+
+func (laneRestartViewSource) LaneFloor(context.Context, uint8, uint32) (*lane.StoredFloor, error) {
 	return nil, nil
 }
 

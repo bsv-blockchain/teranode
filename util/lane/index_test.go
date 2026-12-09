@@ -481,10 +481,10 @@ func TestIndexAddBlockTwiceAddsItsRowsOnce(t *testing.T) {
 	require.Equal(t, Answer{}, c.main().Lookup(Pack(3, 8)), "the second load's rows are ignored")
 }
 
-// FillRows gives a loaded block that has no rows and is not folded the rows inserted after it was
-// loaded, and does nothing for a folded block, one with rows, one of only its coinbase, one not
-// loaded, or no rows. Rows that do not parse are refused.
-func TestIndexFillRowsGivesRowsOnlyToARowlessUnfoldedBlock(t *testing.T) {
+// FillRows gives a loaded block that has no rows the rows inserted after it was loaded, folding them
+// into the floors for a folded block, and does nothing for one with rows, one of only its coinbase,
+// one not loaded, or no rows. Rows that do not parse are refused.
+func TestIndexFillRowsGivesRowsOnlyToARowlessBlock(t *testing.T) {
 	c := newTestChain(t, 2)
 
 	c.add(1, 0, 1)
@@ -494,12 +494,13 @@ func TestIndexFillRowsGivesRowsOnlyToARowlessUnfoldedBlock(t *testing.T) {
 	c.add(5, 4, 5)
 	c.tip(5) // blocks 1 to 3 fold
 
+	require.Error(t, c.idx.FoldSettled([]IndexBlock{{ID: 9, Height: 1}}, nil, 0), "rows for every block")
+
 	for _, tc := range []struct {
 		name string
 		id   uint32
 		rows []MapRow
 	}{
-		{"folded", 1, rowsOf(t, 3, 1)},
 		{"has rows", 2, rowsOf(t, 3, 6)},
 		{"coinbase only", 3, rowsOf(t, 3, 7)},
 		{"not loaded", 9, rowsOf(t, 3, 8)},
@@ -538,6 +539,23 @@ func TestIndexFillRowsGivesRowsOnlyToARowlessUnfoldedBlock(t *testing.T) {
 	a = c.main().Lookup(Pack(3, 9))
 	require.True(t, a.Mined)
 	require.Equal(t, ViaFloor, a.Via, "folded into the floor")
+
+	// Block 1 folded with no rows, so the floor lists position 1, below block 2's row; its late row
+	// folds straight into the floor, once.
+	require.Equal(t, Answer{}, c.main().Lookup(Pack(3, 1)))
+
+	got, err = c.idx.FillRows(1, rowsOf(t, 3, 1))
+	require.NoError(t, err)
+	require.True(t, got, "a folded block's late rows")
+
+	got, err = c.idx.FillRows(1, rowsOf(t, 3, 2))
+	require.NoError(t, err)
+	require.False(t, got, "rows already given are never replaced")
+
+	c.idx.Publish()
+	require.Equal(t, Answer{Mined: true, Via: ViaFloor}, c.main().Lookup(Pack(3, 1)))
+	require.Equal(t, Answer{}, c.main().Lookup(Pack(3, 2)))
+	require.Equal(t, 0, c.idx.Snapshot().Stats().Rows, "the folded block's rows are not held")
 }
 
 // A row whose hole data does not parse is refused.
@@ -835,14 +853,14 @@ func TestIndexWideSparseRowKeepsItsHoles(t *testing.T) {
 	require.Equal(t, Answer{}, v.Lookup(Pack(5, 999_999)))
 }
 
-// Folded blocks' metadata is kept for keepFoldedBlocks below the tip, then dropped, while the
+// Folded blocks' metadata is kept for KeepFoldedBlocks below the tip, then dropped, while the
 // floor still answers for the positions they took.
 func TestIndexForgetsFoldedBlocksPastTheRetention(t *testing.T) {
 	c := newTestChain(t, 2)
 
 	c.add(1, 0, 1, rowsOf(t, 6, 9))
 
-	const top = keepFoldedBlocks + 10
+	const top = KeepFoldedBlocks + 10
 
 	for h := uint32(2); h <= top; h++ {
 		c.add(h, h-1, h)
@@ -857,7 +875,7 @@ func TestIndexForgetsFoldedBlocksPastTheRetention(t *testing.T) {
 	require.False(t, c.idx.Has(blockHash(1)))
 	require.False(t, s.OnMain(1))
 
-	boundary := uint32(top - keepFoldedBlocks)
+	boundary := uint32(top - KeepFoldedBlocks)
 	state, _ = s.Block(boundary)
 	require.NotEqual(t, BlockNotLoaded, state, "at the boundary the block is kept")
 	require.True(t, s.OnMain(boundary))
@@ -866,7 +884,7 @@ func TestIndexForgetsFoldedBlocksPastTheRetention(t *testing.T) {
 	require.Equal(t, BlockNotLoaded, state)
 
 	require.Equal(t, Answer{Mined: true, Via: ViaFloor}, s.Main().Lookup(Pack(6, 9)), "the floor still answers")
-	require.Less(t, s.Stats().Blocks, keepFoldedBlocks+20)
+	require.Less(t, s.Stats().Blocks, KeepFoldedBlocks+20)
 }
 
 // TestIndexOffMainTakerBeforeStartAndBlocksWithoutRows covers the three lookups the pruner's lane
