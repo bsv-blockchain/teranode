@@ -800,6 +800,8 @@ func TestStore_Constants(t *testing.T) {
 			fields.UtxoSpendableIn,
 			fields.Conflicting,
 			fields.Creating,
+			fields.TotalExtraRecs,
+			fields.External,
 		}
 
 		assert.Len(t, binNames, len(expectedFields))
