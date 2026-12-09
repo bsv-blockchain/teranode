@@ -668,9 +668,9 @@ func (s *Store) sendStoreBatch(batch []*BatchStoreItem) {
 
 				setOptions := []options.FileOption{}
 
-				if err = s.externalStore.Set(
+				if err = s.writeExternalFile(
 					ctx,
-					bItem.txHash[:],
+					bItem.txHash,
 					fileformat.FileTypeOutputs,
 					wrapper.Bytes(),
 					setOptions...,
@@ -693,9 +693,9 @@ func (s *Store) sendStoreBatch(batch []*BatchStoreItem) {
 					binsToStore[0] = append(binsToStore[0], s.trimmedRecordBin(bItem.tx.Inputs))
 				}
 
-				if err = s.externalStore.Set(
+				if err = s.writeExternalFile(
 					ctx,
-					bItem.txHash[:],
+					bItem.txHash,
 					fileType,
 					blob,
 					externalFileOverwrite(fileType)...,
@@ -1441,7 +1441,7 @@ func (s *Store) storeExternallyWithLock(
 	// deletion of external files directly when pruning Aerospike records.
 	timeStart := time.Now()
 	writeOptions := append([]options.FileOption{options.WithDeleteAt(0)}, fileOptions...)
-	if err := s.externalStore.Set(ctx, bItem.txHash[:], fileType, blobData, writeOptions...); err != nil && !errors.Is(err, errors.ErrBlobAlreadyExists) {
+	if err := s.writeExternalFile(ctx, bItem.txHash, fileType, blobData, writeOptions...); err != nil && !errors.Is(err, errors.ErrBlobAlreadyExists) {
 		bItem.complete(errors.NewStorageError("[%s] error writing to external store [%s]", funcName, bItem.txHash.String(), err))
 		return
 	}
