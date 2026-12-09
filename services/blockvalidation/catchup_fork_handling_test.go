@@ -1017,11 +1017,24 @@ func TestCatchup_NoMinedSetChurnOnRejectedFork(t *testing.T) {
 			server.settings.BlockValidation.QuickValidateBelowCheckpoint = true
 			server.settings.BlockValidation.SecretMiningThreshold = 50
 
+			// Record how many blocks were fetched when mined_set is cleared: the clear must come first.
+			fetchesAtClear := -1
+			for _, call := range mockBlockchainClient.ExpectedCalls {
+				if call.Method == "ClearBlockMinedSet" {
+					call.Run(func(mock.Arguments) {
+						if fetchesAtClear < 0 {
+							fetchesAtClear = blockFetches()
+						}
+					})
+				}
+			}
+
 			_ = server.catchup(context.Background(), targetBlock, "peer-checkpoint", "http://peer")
 
 			require.NotZero(t, blockFetches(), "the genuine checkpoint prefix must reach block fetching")
 			if tc.wantClear {
 				mockBlockchainClient.AssertCalled(t, "ClearBlockMinedSet", mock.Anything, mock.Anything)
+				require.Zero(t, fetchesAtClear, "mined_set is cleared before any block is fetched")
 				return
 			}
 

@@ -372,7 +372,7 @@ On success it returns `ok = true` with a message of the form `Block <summary> is
 
 **BV-CATCHUP-012.** Let T = `blockvalidation_secret_mining_threshold` (default `CoinbaseMaturity − 1`). When local best height > T and fork depth > T, and the cumulative work of the ancestor plus every offered header after it does not exceed the local tip's chainwork, the catchup MUST be rejected and the peer reported for secret mining. An offered chain with more work MUST be followed.
 
-**BV-CATCHUP-013.** When fork depth > 0, the service SHALL clear `mined_set` on the local blocks above the common ancestor and emit `BlockMinedUnset` for each. This clearing MUST NOT happen until every header-chain check in BV-CATCHUP-007 through BV-CATCHUP-012, BV-CATCHUP-014 and the passed-checkpoint fork check in BV-CATCHUP-030 has passed. If reading the fork-side headers or clearing `mined_set` on any of them fails, the catchup MUST abort before any catchup block is validated, without charging the peer (the fault is local); it MUST NOT proceed with the reorg. (Today it logs and proceeds: GAP-BV-061.)
+**BV-CATCHUP-013.** When fork depth > 0, the service SHALL clear `mined_set` on the local blocks above the common ancestor and emit `BlockMinedUnset` for each, except when the header window ends on its hardcoded checkpoint (BV-CATCHUP-006) and the offered headers through it carry less cumulative work than the local tip; then the local blocks MUST keep `mined_set`, and the offered blocks are still fetched. This clearing MUST NOT happen until every header-chain check in BV-CATCHUP-007 through BV-CATCHUP-012, BV-CATCHUP-014 and the passed-checkpoint fork check in BV-CATCHUP-030 has passed. If reading the fork-side headers or clearing `mined_set` on any of them fails, the catchup MUST abort before any catchup block is validated, without charging the peer (the fault is local); it MUST NOT proceed with the reorg. (Today it logs and proceeds: GAP-BV-061.)
 
 **BV-CATCHUP-014.** When quick validation is allowed (`blockvalidation_quick_validate_below_checkpoint`, or the netted route, BV-QUICK-032) and fork depth is 0, every checkpoint whose height falls within the fetched header range MUST match the fetched header's hash. A mismatch MUST abort the catchup.
 
@@ -933,6 +933,8 @@ stateDiagram-v2
 **AC-BV-CATCHUP-012.1.** Given T = 99, local best height 500 and fork depth 100, when the offered chain has more cumulative work than the local tip, then the peer MUST NOT be reported for secret mining.
 
 **AC-BV-CATCHUP-013.1.** Given a fork with depth 3 whose offered headers fail the DAA check, then no local block MUST have `mined_set` cleared.
+
+**AC-BV-CATCHUP-013.2.** Given a fork whose header window ends on its hardcoded checkpoint with less cumulative work than the local tip, then no local block MUST have `mined_set` cleared; with more work, the local blocks above the common ancestor MUST have it cleared.
 
 **AC-BV-CATCHUP-015.1.** Given the FSM is `IDLE`, when catchup reaches its block phase, then the catchup MUST end, no peer MUST be charged, and no attempt MUST be counted against the block.
 
