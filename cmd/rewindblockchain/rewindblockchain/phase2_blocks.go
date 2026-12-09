@@ -76,10 +76,13 @@ func (e *env) rewindOneBlock(ctx context.Context, pf *preflightResult, bl blockT
 		return errors.NewStorageError("GetSubtrees", err)
 	}
 
-	// The block's proof file is its own, whichever of its subtrees another block shares. It goes
-	// before anything else of the block's, so a failure changes nothing and a rerun starts again.
-	if delErr := e.subtreeStore.Del(ctx, bl.hash[:], fileformat.FileTypeLaneProof); delErr != nil && !errors.Is(delErr, errors.ErrNotFound) {
-		return errors.NewStorageError("deleting the proof file of block %s", bl.hash.String(), delErr)
+	// The block's proof file, at utxostore_laneMigration shadow and later, is its own, whichever of
+	// its subtrees another block shares. It goes before anything else of the block's, so a failure
+	// changes nothing and a rerun starts again.
+	if e.settings != nil && e.settings.UtxoStore.LaneMigration.Stamps() {
+		if delErr := e.subtreeStore.Del(ctx, bl.hash[:], fileformat.FileTypeLaneProof); delErr != nil && !errors.Is(delErr, errors.ErrNotFound) {
+			return errors.NewStorageError("deleting the proof file of block %s", bl.hash.String(), delErr)
+		}
 	}
 
 	collector := newRemovalCollector()

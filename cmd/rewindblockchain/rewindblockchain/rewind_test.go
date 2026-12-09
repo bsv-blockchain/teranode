@@ -504,6 +504,8 @@ func TestRewindBlockchain_Integration(t *testing.T) {
 		},
 	}
 
+	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+
 	stats, err := Rewind(ctx, logger, tSettings, opts)
 	require.NoError(t, err)
 	require.NotNil(t, stats)
@@ -1888,11 +1890,18 @@ func TestRewind_ClearsBlockIDReservationsBeforeAFailure(t *testing.T) {
 	require.Zero(t, countBlockIDReservations(t, ctx, bcStore), "phase 2 must clear the reservations before it deletes any block")
 }
 
-// A proof file the subtree store fails to delete stops the rewind before it changes anything of
-// the block's, its unshared subtree file included, so a rerun reads the block again and deletes it.
+// At shadow, a proof file the subtree store fails to delete stops the rewind before it changes
+// anything of the block's, so a rerun reads the block again; with lanes off no proof file is touched.
 func TestRewind_KeepsTheBlockWhenItsProofFileCannotBeDeleted(t *testing.T) {
+	for _, migration := range []settings.LaneMigration{settings.LaneMigrationOff, settings.LaneMigrationShadow} {
+		t.Run(string(migration), func(t *testing.T) { rewindWithProofDeleteFailing(t, migration) })
+	}
+}
+
+func rewindWithProofDeleteFailing(t *testing.T, migration settings.LaneMigration) {
 	ctx := context.Background()
 	bcStore, utxoStore, subtreeStore, tSettings := newTestStores(t, ctx)
+	tSettings.UtxoStore.LaneMigration = migration
 
 	// The tip's own subtree: only its coinbase placeholder.
 	st, err := gosubtree.NewTreeByLeafCount(1)
@@ -1914,6 +1923,14 @@ func TestRewind_KeepsTheBlockWhenItsProofFileCannotBeDeleted(t *testing.T) {
 			AssumeYes:    true,
 			Stores:       &Stores{Blockchain: bcStore, UTXO: utxoStore, Subtree: subtree},
 		})
+	}
+
+	if !migration.Stamps() {
+		stats, err := run(proofDelFailsStore{Store: subtreeStore})
+		require.NoError(t, err, "with lanes off the rewind makes no proof file call")
+		require.Equal(t, 2, stats.BlocksDeleted)
+
+		return
 	}
 
 	_, err = run(proofDelFailsStore{Store: subtreeStore})
