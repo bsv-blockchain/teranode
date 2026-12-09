@@ -51,8 +51,8 @@ one (pages first, the master last), or names what blocked the clear:
 "Mined on the main chain" is judged by the utxostore_laneMigration step: from the record's mined
 block list at off and shadow, and from the lane rows at rows and lanes, which this build refuses
 at start, for the node and for this command alike. At rows and lanes the command's lane index
-loads the last 288 blocks and no older history, so a transaction mined before them is refused
-not_mined. On SQL and utxoset the clear of a stuck transaction holds its rows' write locks from
+starts from the lane floors the blockchain database holds, or folds every lane row from genesis
+when it holds none, so a transaction mined long ago is judged by its lane's floor. On SQL and utxoset the clear of a stuck transaction holds its rows' write locks from
 its locked read to its write. On Aerospike each flagged record's write expects the generation the
 check read; a write that finds another fails, and the clear reads and judges the transaction again.
 

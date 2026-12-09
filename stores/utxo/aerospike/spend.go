@@ -58,6 +58,7 @@ package aerospike
 import (
 	"context"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -616,11 +617,7 @@ type spendCall struct {
 
 // spendWaitTimeout is utxostore_spendWaitTimeout, or 30 s when it is not set.
 func (s *Store) spendWaitTimeout() time.Duration {
-	if s.settings.UtxoStore.SpendWaitTimeout <= 0 {
-		return 30 * time.Second
-	}
-
-	return s.settings.UtxoStore.SpendWaitTimeout
+	return s.settings.UtxoStore.EffectiveSpendWaitTimeout()
 }
 
 // prepareSpendCall builds tx's spend items, one group for all of them, and admits each through the
@@ -637,7 +634,20 @@ func (s *Store) prepareSpendCall(tx *bt.Tx, blockHeight uint32, lanePos uint64, 
 	// what it wrote and leaves its idempotent matches.
 	useRequireParentOutputs := len(ignoreFlags) > 0 && ignoreFlags[0].RequireParentOutputs
 
-	spends, err := utxo.GetSpends(tx)
+	// SkipUTXOHashCheck is the below-checkpoint outpoint-only path: the inputs carry no parent
+	// output to hash, so each spend names its output by outpoint alone (Spend.OutpointOnly) and the
+	// store skips the hash comparison for it.
+	var (
+		spends []*utxo.Spend
+		err    error
+	)
+
+	if len(ignoreFlags) > 0 && ignoreFlags[0].SkipUTXOHashCheck {
+		spends, err = utxo.GetSpendsOutpointOnly(tx)
+	} else {
+		spends, err = utxo.GetSpends(tx)
+	}
+
 	if err != nil {
 		return nil, err
 	}
@@ -1100,12 +1110,7 @@ func (s *Store) rollbackPartialSpends(tx *bt.Tx, result *spendCompletionResult, 
 // rollbackPartialSpends for why it is detached from both the caller's ctx and
 // s.ctx, and bounded by SpendRollbackTimeout rather than SpendWaitTimeout.
 func (s *Store) spendRollbackContext() (context.Context, context.CancelFunc) {
-	rbTimeout := s.settings.UtxoStore.SpendRollbackTimeout
-	if rbTimeout <= 0 {
-		rbTimeout = 120 * time.Second
-	}
-
-	return context.WithTimeout(context.Background(), rbTimeout)
+	return context.WithTimeout(context.Background(), s.settings.UtxoStore.EffectiveSpendRollbackTimeout())
 }
 
 // unspendRollback reverses rollback and reports the outcome.
@@ -1424,6 +1429,9 @@ type keyIgnoreLocked struct {
 	blockHeight       uint32
 	ignoreConflicting bool
 	ignoreLocked      bool
+	// outpointOnly keeps outpoint-only spends (utxo.Spend.OutpointOnly) in records of their own, so
+	// one record's spends take one route: createBatchRecords may send these through the UDF.
+	outpointOnly bool
 }
 
 // useExpressionSpend returns true when the expression-based spend path is safe for
@@ -1465,11 +1473,42 @@ func (s *Store) sendSpendBatchLua(batch []*batchSpend) {
 	// byte-compare the specific UTXO hash at a list offset, so we fall back to Lua which
 	// performs the strict precondition check inside the UDF.
 	if s.useExpressionSpend() {
-		s.SpendMultiWithExpressions(s.ctx, batch)
+		// The expression's first-seen filter compares the element with the output's hash, which an
+		// outpoint-only spend does not carry, so those spends go to the Lua UDF directly.
+		expressionBatch, luaBatch := splitOutpointOnlySpends(batch)
+		if len(luaBatch) > 0 {
+			s.executeLuaSpendBatch(luaBatch)
+		}
+
+		if len(expressionBatch) > 0 {
+			s.SpendMultiWithExpressions(s.ctx, expressionBatch)
+		}
+
 		return
 	}
 
 	s.executeLuaSpendBatch(batch)
+}
+
+// splitOutpointOnlySpends returns the batch's spends that carry a utxo hash and those that do not
+// (utxo.Spend.OutpointOnly). A batch with no outpoint-only spend comes back as it is.
+func splitOutpointOnlySpends(batch []*batchSpend) (hashed, outpointOnly []*batchSpend) {
+	first := slices.IndexFunc(batch, func(item *batchSpend) bool { return item.spend.OutpointOnly })
+	if first < 0 {
+		return batch, nil
+	}
+
+	hashed = append(make([]*batchSpend, 0, len(batch)), batch[:first]...)
+
+	for _, item := range batch[first:] {
+		if item.spend.OutpointOnly {
+			outpointOnly = append(outpointOnly, item)
+		} else {
+			hashed = append(hashed, item)
+		}
+	}
+
+	return hashed, outpointOnly
 }
 
 // executeLuaSpendBatch runs the Lua UDF spend pipeline for the provided batch. It is the
@@ -1560,6 +1599,7 @@ func (s *Store) prepareSpendBatches(batch []*batchSpend, batchID uint64) (map[ke
 			blockHeight:       bItem.blockHeight,
 			ignoreConflicting: bItem.ignoreConflicting,
 			ignoreLocked:      bItem.ignoreLocked,
+			outpointOnly:      bItem.spend.OutpointOnly,
 		}
 
 		batchesByKey[useKey] = append(batchesByKey[useKey], mapValue)
@@ -1618,11 +1658,21 @@ func (s *Store) createSpendMapValue(idx int, bItem *batchSpend) aerospike.MapVal
 		m[spendItemLanePos] = lane.ToSigned(bItem.lanePos)
 	}
 
+	// An outpoint-only spend carries the zero hash, which teranode.lua and the C module compare
+	// unless the item asks them to skip the comparison. A server that predates the key compares
+	// it and refuses the spend with UTXO_HASH_MISMATCH, so an old server fails closed.
+	if bItem.spend.OutpointOnly {
+		m[spendItemSkipUtxoHash] = true
+	}
+
 	return aerospike.NewMapValue(m)
 }
 
 // spendItemLanePos is the spend item key that carries the spender's lane position.
 const spendItemLanePos = "lanePos"
+
+// spendItemSkipUtxoHash is the spend item key that marks an outpoint-only spend (utxo.Spend.OutpointOnly).
+const spendItemSkipUtxoHash = "skipUtxoHash"
 
 // createBatchRecords creates the batch records for Aerospike operations
 func (s *Store) createBatchRecords(batchesByKey map[keyIgnoreLocked][]aerospike.MapValue) ([]aerospike.BatchRecordIfc, []keyIgnoreLocked) {
@@ -1637,13 +1687,22 @@ func (s *Store) createBatchRecords(batchesByKey map[keyIgnoreLocked][]aerospike.
 			useLuaPackage = s.spendLuaPackages[batchKey.hash[0]%uint8(s.settings.Aerospike.SeparateSpendUDFModuleCount)]
 		}
 
-		batchRecords = append(batchRecords, s.teranodeBatchRecord(batchUDFPolicy, useLuaPackage, batchKey.key, subOpSpendMulti, "spendMulti",
+		args := []any{
 			batchItems,
 			batchKey.ignoreConflicting,
 			batchKey.ignoreLocked,
 			batchKey.blockHeight,
 			s.settings.GetUtxoStoreSpentDeleteRetention(),
-		))
+		}
+
+		// Outpoint-only spends go native only once the dispatcher proved it skips the hash
+		// comparison for them; otherwise teranode.lua, which always does, takes them.
+		if batchKey.outpointOnly && !s.nativeOutpointOnly.Load() {
+			batchRecords = append(batchRecords, s.teranodeBatchUDFRecord(batchUDFPolicy, useLuaPackage, batchKey.key, "spendMulti", args))
+		} else {
+			batchRecords = append(batchRecords, s.teranodeBatchRecord(batchUDFPolicy, useLuaPackage, batchKey.key, subOpSpendMulti, "spendMulti", args...))
+		}
+
 		batchRecordKeys = append(batchRecordKeys, batchKey)
 	}
 
@@ -1733,6 +1792,7 @@ func (s *Store) processSingleBatchResult(ctx context.Context, batchRecord aerosp
 	// Flag idempotent matches before any item is completed: the rollback
 	// decision reads the flag once the item is published.
 	markIdempotentSpends(res.Idempotent, res.IdempotentHeights, batchByKey, batch)
+	s.setSlotLanePositions(res, batchByKey, batch)
 	setParentLanePositions(res, batchByKey, batch, s.onMasterRecord)
 
 	if res.Signal != "" {
@@ -1781,6 +1841,40 @@ func setParentLanePositions(res *LuaMapResponse, batchByKey []aerospike.MapValue
 			b.spend.ParentLanePosition = res.LanePosition
 		case res.NoLanePosition && onMaster(b.spend.Vout):
 			b.spend.ParentHasNoLanePosition = true
+		}
+	}
+}
+
+// setSlotLanePositions gives each idempotent spend of one record that carried the spender's lane
+// position what the reply says its slot holds (utxo.Spend.SlotLaneHeld). It runs after
+// markIdempotentSpends and before any item is completed. A repeat the reply says nothing about,
+// from a server that does not report slots, is counted, and its caller keeps the position it
+// proposed, as before this reply existed.
+func (s *Store) setSlotLanePositions(res *LuaMapResponse, batchByKey []aerospike.MapValue, batch []*batchSpend) {
+	if len(res.Idempotent) == 0 {
+		return
+	}
+
+	for _, item := range batchByKey {
+		b := batch[item["idx"].(int)]
+		if !b.idempotent || b.lanePos == lane.None {
+			continue
+		}
+
+		position, ok := res.IdempotentLanePositions[item["idx"].(int)]
+		if !ok {
+			utxo.CountLaneSlotRepeats(laneStoreName, utxo.LaneSlotRepeatUnreported)
+
+			continue
+		}
+
+		b.spend.SlotLanePosition = position
+		b.spend.SlotLaneHeld = true
+
+		if position == b.lanePos {
+			utxo.CountLaneSlotRepeats(laneStoreName, utxo.LaneSlotRepeatSame)
+		} else {
+			utxo.CountLaneSlotRepeats(laneStoreName, utxo.LaneSlotRepeatOther)
 		}
 	}
 }
@@ -2398,10 +2492,7 @@ func (s *Store) IncrementSpentRecords(txid *chainhash.Hash, increment int, block
 		item.complete(nil, enqueueErr)
 	}
 
-	spendTimeout := s.settings.UtxoStore.SpendWaitTimeout
-	if spendTimeout <= 0 {
-		spendTimeout = 30 * time.Second
-	}
+	spendTimeout := s.spendWaitTimeout()
 
 	// Bounded by spendTimeout (the previous timer budget) and additionally
 	// cancellable by store shutdown via s.ctx — the only context available to

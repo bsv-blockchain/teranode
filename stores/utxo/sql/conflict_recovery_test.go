@@ -32,7 +32,7 @@ func TestConflictRecoveryForwardOwnBlock(t *testing.T) {
 
 func TestConflictRecoveryConfirmedLoserNotDemoted(t *testing.T) {
 	store, _ := newTestStore(t)
-	tests.ConflictRecoveryConfirmedLoserNotDemoted(t, store)
+	tests.ConflictRecoveryConfirmedLoserNotDemoted(t, store, false)
 }
 
 func TestConflictRecoveryConfirmedLoserOwnsWinningInput(t *testing.T) {

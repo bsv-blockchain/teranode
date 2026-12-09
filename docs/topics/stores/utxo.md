@@ -527,7 +527,7 @@ The following datastores are supported (either in development / experimental or 
 3. **Sql**:
 
     - A SQL database, currently Postgresql and SqlLite are in scope, can be used to store UTXOs.
-    - Provides a balance of performance and persistence, suitable for medium to large-scale applications.
+    - `postgres://` is for development and testing, not for mainnet. The other PostgreSQL store is Utxoset (`utxoset://`), below.
     - Offers the ability to query and analyze UTXO data using SQL.
 
 4. **Utxoset**:
