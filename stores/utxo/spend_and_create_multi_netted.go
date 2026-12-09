@@ -7,6 +7,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/spend"
 	"github.com/bsv-blockchain/teranode/util"
@@ -708,15 +709,25 @@ func nettedStopped(ctx context.Context, lanes *listLanes, role []uint8, results 
 
 // nettedRefused reports whether a failed spend was refused for good, so every later writer of the
 // same transaction is refused too and nothing can finish its record while an unwind runs.
+// A failed read of a double spender's record counts as a refusal that can clear.
 func nettedRefused(ctx context.Context, w UnfinishedListWriter, err error, spends []*Spend) bool {
-	return RefusedSpend(err, spends) && refusedForGood(ctx, w, spends)
+	if !RefusedSpend(err, spends) {
+		return false
+	}
+
+	good, _ := refusedForGood(ctx, w, spends)
+
+	return good
 }
 
 // refusedForGood reports whether an input's refusal holds for every writer from now on: its output is
 // spent by a transaction whose record is finished, its parent is conflicting, or its utxo hash does
 // not match. A locked, creating or frozen parent, a missing parent, a spender whose own validation
-// may still roll back, and an answer the store could not read can all clear.
-func refusedForGood(ctx context.Context, w UnfinishedListWriter, spends []*Spend) bool {
+// may still roll back, and an answer the store could not read can all clear. It returns the first
+// failed read of a double spender's record, with false unless another input settles it.
+func refusedForGood(ctx context.Context, w UnfinishedListWriter, spends []*Spend) (bool, error) {
+	var readErr error
+
 	for _, sp := range spends {
 		if sp == nil || sp.Err == nil {
 			continue
@@ -724,28 +735,49 @@ func refusedForGood(ctx context.Context, w UnfinishedListWriter, spends []*Spend
 
 		switch {
 		case errors.Is(sp.Err, errors.ErrUtxoHashMismatch), errors.Is(sp.Err, errors.ErrTxConflicting):
-			return true
+			return true, nil
 		case errors.Is(sp.Err, errors.ErrSpent) && sp.ConflictingTxID != nil:
-			if finished, err := w.RecordFinished(ctx, *sp.ConflictingTxID); err == nil && finished {
-				return true
+			finished, err := w.RecordFinished(ctx, *sp.ConflictingTxID)
+			if err != nil {
+				if readErr == nil {
+					readErr = errors.NewStorageError("reading %s, the double spender of %s:%d, failed", sp.ConflictingTxID, sp.TxID, sp.Vout, err)
+				}
+
+				continue
+			}
+
+			if finished {
+				return true, nil
 			}
 		}
 	}
 
-	return false
+	return false, readErr
 }
 
 // UnwindRefusedUnfinished unwinds tx's unfinished record when its spends were refused for good
 // (refusedForGood), so the caller can create the transaction in its place, as the validator creates
-// a block's double spend as conflicting. It reports whether it unwound. A store that writes no
-// unfinished records, or a refusal that can clear, unwinds nothing.
+// a block's double spend as conflicting. It reports whether the record is gone. A store that writes
+// no unfinished records, a refusal that can clear, and a record the unwind leaves whole (it backs a
+// finished claimant) unwind nothing.
 func UnwindRefusedUnfinished(ctx context.Context, s Store, tx *bt.Tx, spends []*Spend) (bool, error) {
 	w, ok := As[UnfinishedListWriter](s)
-	if !ok || !refusedForGood(ctx, w, spends) {
+	if !ok {
 		return false, nil
 	}
 
-	if err := w.UnwindUnfinished(ctx, []*bt.Tx{tx}, []chainhash.Hash{*tx.TxIDChainHash()}); err != nil {
+	good, err := refusedForGood(ctx, w, spends)
+	if !good {
+		return false, err
+	}
+
+	txid := *tx.TxIDChainHash()
+
+	if err := w.UnwindUnfinished(ctx, []*bt.Tx{tx}, []chainhash.Hash{txid}); err != nil {
+		return false, err
+	}
+
+	if _, err := s.Get(ctx, &txid, fields.Creating); !errors.Is(err, errors.ErrTxNotFound) {
 		return false, err
 	}
 

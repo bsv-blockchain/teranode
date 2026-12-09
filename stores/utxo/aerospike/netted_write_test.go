@@ -659,9 +659,12 @@ func TestNettedListWrite(t *testing.T) {
 		name     string
 		seed     byte
 		finished bool
+		// validator: the record is unwound by the validator's conflicting create, not by a repeat.
+		validator bool
 	}{
-		{"a double spend by a finished transaction unwinds the records a killed unwind left, on the repeat", 0x4c, true},
-		{"a double spend by a transaction still being validated leaves the records for the fallback", 0x4d, false},
+		{"a double spend by a finished transaction unwinds the records a killed unwind left, on the repeat", 0x4c, true, false},
+		{"a double spend by a transaction still being validated leaves the records for the fallback", 0x4d, false, false},
+		{"a double spend by a finished transaction lets the validator unwind the record and create it conflicting", 0x50, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client, store := newNettedStore(t)
@@ -709,6 +712,23 @@ func TestNettedListWrite(t *testing.T) {
 				otherSpends, err := utxostore.GetSpends(other)
 				require.NoError(t, err)
 				require.NoError(t, store.Unspend(ctx, otherSpends))
+			}
+
+			if tc.validator {
+				// The validator's route: the parent's spend is refused, so its record is unwound.
+				spends, err := store.Spend(ctx, parent, height, utxostore.IgnoreFlags{IgnoreLocked: true})
+				require.Error(t, err)
+
+				unwound, err := utxostore.UnwindRefusedUnfinished(ctx, store, parent, spends)
+				require.NoError(t, err)
+				require.True(t, unwound)
+				require.False(t, readRaw(t, client, store, parent.TxIDChainHash()).Exists)
+				requireSpender(t, store, root, 0, other, 0)
+
+				_, err = store.Create(ctx, parent, height, utxostore.WithConflicting(true))
+				require.NoError(t, err)
+
+				return
 			}
 
 			// The block's repeat, as one list of what is still missing.
@@ -903,6 +923,39 @@ func TestNettedListWriteRaces(t *testing.T) {
 		require.NoError(t, store.UnwindUnfinished(ctx, []*bt.Tx{other.Txs[1]}, []chainhash.Hash{*other.Txs[1].TxIDChainHash()}))
 		require.True(t, readRaw(t, client, store, other.Txs[1].TxIDChainHash()).Exists, "another kind of create was unwound")
 		requireSpender(t, store, other.Txs[0], 0, other.Txs[1], 0)
+		// A finished claimant in the unwind set keeps its unfinished parent, and so its grandparent.
+		chain := deepWorkload(t, 0x51, 4, 1)
+		chain.StoreRoots(t, store, height-1)
+		first, second, third := chain.Txs[1], chain.Txs[2], chain.Txs[3]
+
+		_, _, err = store.SpendAndCreate(ctx, chain.Txs[0], height)
+		require.NoError(t, err)
+
+		for _, tx := range []*bt.Tx{first, second, third} {
+			_, err = store.CreateUnfinished(ctx, tx, height)
+			require.NoError(t, err)
+		}
+
+		errs = store.WriteClaims(ctx, []*bt.Tx{first, second}, [][]utxostore.PrefilledSpend{
+			{{Vout: 0, SpendingData: spend.NewSpendingData(second.TxIDChainHash(), 0), SpenderLanePosition: lane.None}},
+			{{Vout: 0, SpendingData: spend.NewSpendingData(third.TxIDChainHash(), 0), SpenderLanePosition: lane.None}},
+		}, height, true)
+		require.NoError(t, errs[0])
+		require.NoError(t, errs[1])
+		require.NoError(t, store.FinishUnfinished(ctx, []chainhash.Hash{*third.TxIDChainHash()})[0])
+
+		require.NoError(t, store.UnwindUnfinished(ctx, []*bt.Tx{first, second, third},
+			[]chainhash.Hash{*first.TxIDChainHash(), *second.TxIDChainHash(), *third.TxIDChainHash()}))
+		require.True(t, readRaw(t, client, store, first.TxIDChainHash()).Creating, "the grandparent was unwound")
+		require.True(t, readRaw(t, client, store, second.TxIDChainHash()).Creating, "the parent was unwound")
+		requireSpender(t, store, second, 0, third, 0)
+		requireSpender(t, store, first, 0, second, 0)
+
+		// The validator's route reports a record the unwind keeps as not unwound.
+		badSpends := []*utxostore.Spend{{TxID: chain.Txs[0].TxIDChainHash(), Vout: 0, Err: errors.NewUtxoHashMismatchError("injected")}}
+		unwound, err := utxostore.UnwindRefusedUnfinished(ctx, store, second, badSpends)
+		require.NoError(t, err)
+		require.False(t, unwound)
 	})
 
 	t.Run("a parent another writer finished first refuses the claims, and the children spend it instead", func(t *testing.T) {

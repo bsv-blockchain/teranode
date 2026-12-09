@@ -366,21 +366,23 @@ func (s *Store) FinishUnfinished(ctx context.Context, txids []chainhash.Hash) []
 // (the shape unfinishedFilter matches), reverses every input's spend those transactions own (the
 // ownership check of the unspend leaves an output another transaction spent as it is, and a parent
 // that has no record is skipped), the claims their parents hold for them included, and only then
-// deletes each record, if it is still unfinished. A record holding a claim of a transaction outside
-// txs whose record is finished is left whole, so that transaction keeps the output it spent. A
-// failure leaves the rest for a repeat, which finds the same records unfinished.
+// deletes each record, if it is still unfinished. A record holding a claim of a transaction whose
+// record stays (finished, in txs or not, or itself left whole) is left whole, so that transaction
+// keeps the output it spent. A failure leaves the rest for a repeat, which finds the same records
+// unfinished.
 func (s *Store) UnwindUnfinished(ctx context.Context, txs []*bt.Tx, txids []chainhash.Hash) error {
 	if len(txs) != len(txids) {
 		return errors.NewProcessingError("[UnwindUnfinished] %d transactions for %d txids", len(txs), len(txids))
 	}
 
 	unfinished := make([]bool, len(txids))
+	exists := make([]bool, len(txids))
 	readErrs := make([]error, len(txids))
-	outsideClaimants := make([][]chainhash.Hash, len(txids))
+	claimants := make([][]chainhash.Hash, len(txids))
 
-	inSet := make(map[chainhash.Hash]bool, len(txids))
-	for _, id := range txids {
-		inSet[id] = true
+	index := make(map[chainhash.Hash]int, len(txids))
+	for k, id := range txids {
+		index[id] = k
 	}
 
 	s.forUnfinishedChunks(ctx, len(txids), readErrs, func(start, end int) {
@@ -418,9 +420,10 @@ func (s *Store) UnwindUnfinished(ctx context.Context, txs []*bt.Tx, txids []chai
 			case batchErr != nil && rec.Record == nil:
 				readErrs[k] = batchErr
 			case rec.Record != nil:
+				exists[k] = true
 				unfinished[k] = unfinishedShape(rec.Record.Bins)
 				if unfinished[k] {
-					outsideClaimants[k] = claimantsOutside(rec.Record.Bins, inSet)
+					claimants[k] = claimantsOf(rec.Record.Bins, txids[k])
 				}
 			}
 		}
@@ -432,8 +435,13 @@ func (s *Store) UnwindUnfinished(ctx context.Context, txs []*bt.Tx, txids []chai
 		}
 	}
 
-	for k, claimants := range outsideClaimants {
-		for _, claimant := range claimants {
+	// A claimant outside txs stays when its record is finished.
+	for k := range txids {
+		for _, claimant := range claimants[k] {
+			if _, in := index[claimant]; in {
+				continue
+			}
+
 			finished, err := s.RecordFinished(ctx, claimant)
 			if err != nil {
 				return errors.NewStorageError("[UnwindUnfinished] reading %s, a claimant of %s, failed", claimant, txids[k], err)
@@ -442,6 +450,27 @@ func (s *Store) UnwindUnfinished(ctx context.Context, txs []*bt.Tx, txids []chai
 			if finished {
 				unfinished[k] = false
 				break
+			}
+		}
+	}
+
+	// A claimant in txs stays when its record exists and is not unwound, so a record it claims
+	// from stays too, and so on up its ancestors.
+	for changed := true; changed; {
+		changed = false
+
+		for k := range txids {
+			if !unfinished[k] {
+				continue
+			}
+
+			for _, claimant := range claimants[k] {
+				if c, in := index[claimant]; in && exists[c] && !unfinished[c] {
+					unfinished[k] = false
+					changed = true
+
+					break
+				}
 			}
 		}
 	}
@@ -520,12 +549,12 @@ func unfinishedShape(bins aerospike.BinMap) bool {
 	return creating && extra == 0 && !external
 }
 
-// claimantsOutside returns the spenders named in bins' utxos entries that are not in inSet. Every
-// spent output of an unfinished record is a claim, since a spend refuses the record.
-func claimantsOutside(bins aerospike.BinMap, inSet map[chainhash.Hash]bool) []chainhash.Hash {
+// claimantsOf returns the spenders named in bins' utxos entries, the record's own txid left out.
+// Every spent output of an unfinished record is a claim, since a spend refuses the record.
+func claimantsOf(bins aerospike.BinMap, self chainhash.Hash) []chainhash.Hash {
 	utxos, _ := bins[fields.Utxos.String()].([]interface{})
 
-	var outside []chainhash.Hash
+	var spenders []chainhash.Hash
 
 	for _, u := range utxos {
 		entry, _ := u.([]byte)
@@ -537,12 +566,12 @@ func claimantsOutside(bins aerospike.BinMap, inSet map[chainhash.Hash]bool) []ch
 
 		copy(spender[:], entry[32:64])
 
-		if !inSet[spender] && !slices.Contains(outside, spender) {
-			outside = append(outside, spender)
+		if spender != self && !slices.Contains(spenders, spender) {
+			spenders = append(spenders, spender)
 		}
 	}
 
-	return outside
+	return spenders
 }
 
 // RecordFinished implements utxo.UnfinishedListWriter.

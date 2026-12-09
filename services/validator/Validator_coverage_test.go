@@ -512,14 +512,16 @@ func TestValidator_ValidateInternal_CreateConflicting_TxAlreadyExists(t *testing
 		name       string
 		strict     bool
 		unfinished bool
-		// writer: the store writes unfinished records; winnerFinished: the double spender's record is finished.
-		writer, winnerFinished bool
+		// writer: the store writes unfinished records; winnerFinished: the double spender's record is
+		// finished; readFails: reading the double spender's record fails.
+		writer, winnerFinished, readFails bool
 	}{
 		{name: "lane positions off"},
 		{name: "strict lane input", strict: true},
 		{name: "an unfinished record", unfinished: true},
 		{name: "an unfinished record whose double spender is still being validated", unfinished: true, writer: true},
 		{name: "an unfinished record whose double spender is finished", unfinished: true, writer: true, winnerFinished: true},
+		{name: "an unfinished record whose double spender cannot be read", unfinished: true, writer: true, readFails: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -580,13 +582,17 @@ func TestValidator_ValidateInternal_CreateConflicting_TxAlreadyExists(t *testing
 			// CreateInUtxoStore returns ErrTxExists — tx was already validated via P2P
 			mockStore.On("SpendAndCreate", mock.Anything, tx, uint32(100), mock.Anything).Return(&meta.Data{}, nil, errors.NewTxExistsError("already exists")).Once()
 
-			if tc.writer {
+			switch {
+			case tc.readFails:
+				mockStore.On("RecordFinished", mock.Anything, winner).Return(false, errors.NewStorageError("injected read failure"))
+			case tc.writer:
 				mockStore.On("RecordFinished", mock.Anything, winner).Return(tc.winnerFinished, nil)
 			}
 
 			if tc.winnerFinished {
 				// The unfinished record is unwound, and the conflicting create then writes the tx.
 				mockStore.On("UnwindUnfinished", mock.Anything, []*bt.Tx{tx}, []chainhash.Hash{*tx.TxIDChainHash()}).Return(nil)
+				mockStore.On("Get", mock.Anything, tx.TxIDChainHash(), []fields.FieldName{fields.Creating}).Return(nil, errors.NewTxNotFoundError("unwound"))
 				mockStore.On("SpendAndCreate", mock.Anything, tx, uint32(100), mock.Anything).Return(&meta.Data{}, nil, nil).Once()
 			}
 
@@ -611,6 +617,10 @@ func TestValidator_ValidateInternal_CreateConflicting_TxAlreadyExists(t *testing
 				mockStore.AssertExpectations(t)
 
 				return
+			}
+
+			if tc.readFails {
+				require.True(t, errors.Is(err, errors.ErrStorageError), "the failed read is not in the error: %v", err)
 			}
 
 			if tc.unfinished {
