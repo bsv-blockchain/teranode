@@ -70,6 +70,7 @@ const (
 	CoverQueued      Count = "rows check: queued against its main-chain block (rows sharing a block and position are checked once)"
 	CoverNoOwn       Count = "rows check: no own position, or a faulty one, to check"
 	CoverCoinQueued  Count = "rows check: utxoset coin (unspent output or journal row) queued against its creator's main-chain block"
+	CoverCoinNotCB   Count = "rows check: utxoset coin in coinbase lane 254 whose creator is not a coinbase (FAULT)"
 	CoverCoinSkipped Count = "rows check: utxoset coin not checked: names no block yet (its creator is unmined or not stamped), block ID 0, a coinbase outside lane 254, or not a walked main-chain block"
 	CoverCovered     Count = "rows check: a queued block and position its block's rows list"
 	CoverNoRows      Count = "rows check: a queued block and position whose block has no rows"
@@ -86,7 +87,7 @@ const (
 // faults are the counts that mean a store or the rows are wrong, not merely not yet filled.
 var faults = map[Count]bool{
 	OwnInvalid: true, OwnCoinbaseLaneWrong: true, OwnCoinbaseLaneNotCB: true, ParentsMalformed: true,
-	SlotInvalid: true, SlotUnreadable: true, PageInvalidOwn: true, CoverMissed: true, CoverBadRow: true, BlocksBadRows: true, BlocksGapMined: true, CoinInvalid: true, JournalInvalid: true,
+	SlotInvalid: true, SlotUnreadable: true, PageInvalidOwn: true, CoverMissed: true, CoverBadRow: true, CoverCoinNotCB: true, BlocksBadRows: true, BlocksGapMined: true, CoinInvalid: true, JournalInvalid: true,
 }
 
 // IsFault reports whether c counts something wrong rather than something not yet filled.
@@ -255,13 +256,17 @@ func (t *Tally) queue(r Record, own Count) {
 
 // AddCoin queues the position a coin holds of the transaction that created it against the block
 // whose rows must list it: for a coinbase in lane 254 the block its position names, otherwise
-// blockID, the block the coin names as its creator's. own must be a valid position; the caller
-// counts the value itself. mined is false for a coin that names no block yet.
+// blockID, the block the coin names as its creator's. A coin in lane 254 whose creator is not a
+// coinbase is a fault and is not queued. own must be a valid position; the caller counts the value
+// itself. mined is false for a coin that names no block yet.
 func (t *Tally) AddCoin(blockID uint32, mined, coinbase bool, own uint64) {
 	l, position := lane.Unpack(own)
 	target := blockID
 
 	switch {
+	case !coinbase && l == lane.CoinbaseLane:
+		t.Counts[CoverCoinNotCB]++
+		return
 	case coinbase && l == lane.CoinbaseLane && position <= math.MaxUint32:
 		target = uint32(position)
 	case coinbase && l != lane.CoinbaseLane:
@@ -423,7 +428,7 @@ var reportOrder = []Count{
 	SlotPosition, SlotCheckpoint, SlotConversionMarker, SlotEmpty, SlotFrozen, SlotInvalid, SlotUnreadable,
 	PageWithOwn, PageWithoutOwn, PageInvalidOwn, OwedMoves, Unrecognised,
 	CoinWithPosition, CoinWithoutPosition, CoinInvalid, JournalWithPosition, JournalWithoutPosition, JournalInvalid,
-	CoverNoOwn, CoverUnmined, CoverOffMain, CoverBlockZero, CoverCoinbase, CoverBelowWalk, CoverQueued, CoverCoinSkipped, CoverCoinQueued, CoverCovered, CoverNoRows, CoverMissed, CoverBadRow,
+	CoverNoOwn, CoverUnmined, CoverOffMain, CoverBlockZero, CoverCoinbase, CoverBelowWalk, CoverQueued, CoverCoinSkipped, CoverCoinQueued, CoverCoinNotCB, CoverCovered, CoverNoRows, CoverMissed, CoverBadRow,
 	BlocksWithRows, BlocksBefore, BlocksBeforeWalk, BlocksGap, BlocksGapMined, BlocksBadRows,
 }
 

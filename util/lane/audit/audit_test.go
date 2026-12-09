@@ -2,6 +2,7 @@ package audit
 
 import (
 	"bytes"
+	"cmp"
 	"testing"
 
 	"github.com/bsv-blockchain/teranode/util/lane"
@@ -60,19 +61,20 @@ func TestTallyQueuesACoinAtTheBlockItsRowsMustListItIn(t *testing.T) {
 		mined    bool
 		coinbase bool
 		own      uint64
-		queuedAt uint32 // 0 when not checked
+		queuedAt uint32 // 0 when not queued
+		skipped  Count  // the count a coin that is not queued lands in
 	}{
-		{"mined on the main chain", 11, true, false, lane.Pack(3, 7), 11},
-		{"names no block yet", 11, false, false, lane.Pack(3, 7), 0},
-		{"block ID 0", 0, true, false, lane.Pack(3, 7), 0},
-		{"off the main chain", 99, true, false, lane.Pack(3, 7), 0},
-		{"conversion lane", 11, true, false, lane.Pack(lane.BackfillLane, 2), 11},
-		{"coinbase naming its block", 11, true, true, lane.CoinbasePosition(11), 11},
-		{"duplicate coinbase naming the other block", 12, true, true, lane.CoinbasePosition(10), 10},
-		{"coinbase naming a block off the main chain", 11, true, true, lane.CoinbasePosition(99), 0},
-		{"coinbase in another lane", 11, true, true, lane.Pack(3, 7), 0},
-		{"coinbase lane past any block ID", 11, true, true, lane.Pack(lane.CoinbaseLane, 1<<40), 11},
-		{"coinbase lane on a non-coinbase", 11, true, false, lane.CoinbasePosition(10), 11},
+		{"mined on the main chain", 11, true, false, lane.Pack(3, 7), 11, ""},
+		{"names no block yet", 11, false, false, lane.Pack(3, 7), 0, ""},
+		{"block ID 0", 0, true, false, lane.Pack(3, 7), 0, ""},
+		{"off the main chain", 99, true, false, lane.Pack(3, 7), 0, ""},
+		{"conversion lane", 11, true, false, lane.Pack(lane.BackfillLane, 2), 11, ""},
+		{"coinbase naming its block", 11, true, true, lane.CoinbasePosition(11), 11, ""},
+		{"duplicate coinbase naming the other block", 12, true, true, lane.CoinbasePosition(10), 10, ""},
+		{"coinbase naming a block off the main chain", 11, true, true, lane.CoinbasePosition(99), 0, ""},
+		{"coinbase in another lane", 11, true, true, lane.Pack(3, 7), 0, ""},
+		{"coinbase lane past any block ID", 11, true, true, lane.Pack(lane.CoinbaseLane, 1<<40), 11, ""},
+		{"coinbase lane on a non-coinbase", 11, true, false, lane.CoinbasePosition(11), 0, CoverCoinNotCB},
 	}
 
 	for _, tc := range cases {
@@ -81,7 +83,9 @@ func TestTallyQueuesACoinAtTheBlockItsRowsMustListItIn(t *testing.T) {
 			tally.AddCoin(tc.blockID, tc.mined, tc.coinbase, tc.own)
 
 			if tc.queuedAt == 0 {
-				require.Equal(t, map[Count]int64{CoverCoinSkipped: 1}, tally.Counts)
+				skipped := cmp.Or(tc.skipped, CoverCoinSkipped)
+				require.Equal(t, map[Count]int64{skipped: 1}, tally.Counts)
+				require.Equal(t, IsFault(skipped), tally.Faults() == 1)
 				require.Empty(t, tally.want)
 
 				return
