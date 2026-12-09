@@ -48,7 +48,7 @@ func (s *Store) ParentOutputsForValidation(ctx context.Context, outpoints []utxo
 	for i := range outpoints {
 		op := outpoints[i]
 		if _, seen := slotsByOutpoint[op]; !seen {
-			items = append(items, &batchOutpoint{parent: &op})
+			items = append(items, &batchOutpoint{parent: &op, ctx: ctx})
 		}
 
 		slotsByOutpoint[op] = append(slotsByOutpoint[op], i)

@@ -195,7 +195,8 @@ func TestLaneMapRowsRefuseInvalidRows(t *testing.T) {
 }
 
 // The reader query for a floor: rows of a lane ending above a position, from every stored block at
-// a height or below. Both bounds cut, and rows of a block not stored never come back.
+// a height or below. Both bounds cut, and rows of a block not stored never come back. Whether a lane
+// has any row at a height or below follows the same two rules.
 func TestLaneMapRowsEndingAbove(t *testing.T) {
 	t.Parallel() // a database of its own on the shared server
 
@@ -216,7 +217,7 @@ func TestLaneMapRowsEndingAbove(t *testing.T) {
 		row2 := lane.MapRow{Lane: 7, First: 70_001, Last: 71_000, Tag: lane.RowTagRange}
 		require.NoError(t, s.InsertLaneMapRows(ctx, at1, []lane.MapRow{row1}))
 		require.NoError(t, s.InsertLaneMapRows(ctx, at2, []lane.MapRow{late, row2, {Lane: 8, First: 1, Last: 5_000, Tag: lane.RowTagRange}}))
-		require.NoError(t, s.InsertLaneMapRows(ctx, 99, []lane.MapRow{{Lane: 7, First: 1, Last: 3_000, Tag: lane.RowTagRange}}))
+		require.NoError(t, s.InsertLaneMapRows(ctx, 99, []lane.MapRow{{Lane: 7, First: 1, Last: 3_000, Tag: lane.RowTagRange}, {Lane: 9, First: 1, Last: 5, Tag: lane.RowTagRange}}))
 
 		for _, c := range []struct {
 			name      string
@@ -238,6 +239,24 @@ func TestLaneMapRowsEndingAbove(t *testing.T) {
 
 		_, err = s.LaneMapRowsEndingAbove(ctx, 7, lane.MaxPosition+2, 2)
 		require.Error(t, err)
+
+		for _, c := range []struct {
+			name      string
+			lane      uint8
+			maxHeight uint32
+			want      bool
+		}{
+			{"lane 7 to height 1", 7, 1, true},
+			{"lane 7 to height 0, genesis", 7, 0, false},
+			{"lane 8, taken at height 2, to height 1", 8, 1, false},
+			{"lane 8 to height 2", 8, 2, true},
+			{"lane 9, only in a block not stored", 9, 2, false},
+			{"lane 10, no rows", 10, 2, false},
+		} {
+			got, err := s.LaneHasRowsAtOrBelow(ctx, c.lane, c.maxHeight)
+			require.NoError(t, err, c.name)
+			require.Equal(t, c.want, got, c.name)
+		}
 	})
 }
 

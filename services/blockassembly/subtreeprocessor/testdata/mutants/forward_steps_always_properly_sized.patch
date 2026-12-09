@@ -1,13 +1,13 @@
 diff --git a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
-index b5c52c03f..1b73756c9 100644
+index e0a187d..10151e8 100644
 --- a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
 +++ b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
-@@ -6271,7 +6271,7 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
- 		// it arrived before the set was kept, while blockassembly_minedTxSetRetention lasts (recent_mined_sets.go).
- 		// One a positive double-spend window holds back past its block's drain
- 		// reaches only later blocks' filters and the kept sets.
--		if transactionMap, losingTxHashesMap, err = stp.moveForwardBlock(ctx, block, true, processedConflictingHashesMap, false, lastMoveForwardBlock); err != nil {
-+		if transactionMap, losingTxHashesMap, err = stp.moveForwardBlock(ctx, block, true, processedConflictingHashesMap, false, lastMoveForwardBlock || blockIdx >= 0 /* mutant: every step sizes the subtrees properly */); err != nil {
- 			return err
- 		}
+@@ -6590,7 +6590,7 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
+ 	for blockIdx, block := range slowForwardBlocks {
+ 		stp.reportProgressUnlessDone(ctx)
  
+-		resizeSubtrees := blockIdx == resizeStep
++		resizeSubtrees := blockIdx >= 0 /* mutant: every forward step builds properly sized subtrees, not only the resizing one */
+ 		// we skip the notifications for now and do them all at the end
+ 		// transactionMap is returned so we can check which transactions need to be marked as on the longest chain
+ 		//

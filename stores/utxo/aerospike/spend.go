@@ -58,6 +58,7 @@ package aerospike
 import (
 	"context"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -633,7 +634,20 @@ func (s *Store) prepareSpendCall(tx *bt.Tx, blockHeight uint32, lanePos uint64, 
 	// what it wrote and leaves its idempotent matches.
 	useRequireParentOutputs := len(ignoreFlags) > 0 && ignoreFlags[0].RequireParentOutputs
 
-	spends, err := utxo.GetSpends(tx)
+	// SkipUTXOHashCheck is the below-checkpoint outpoint-only path: the inputs carry no parent
+	// output to hash, so each spend names its output by outpoint alone (Spend.OutpointOnly) and the
+	// store skips the hash comparison for it.
+	var (
+		spends []*utxo.Spend
+		err    error
+	)
+
+	if len(ignoreFlags) > 0 && ignoreFlags[0].SkipUTXOHashCheck {
+		spends, err = utxo.GetSpendsOutpointOnly(tx)
+	} else {
+		spends, err = utxo.GetSpends(tx)
+	}
+
 	if err != nil {
 		return nil, err
 	}
@@ -1415,6 +1429,9 @@ type keyIgnoreLocked struct {
 	blockHeight       uint32
 	ignoreConflicting bool
 	ignoreLocked      bool
+	// outpointOnly keeps outpoint-only spends (utxo.Spend.OutpointOnly) in records of their own, so
+	// one record's spends take one route: createBatchRecords may send these through the UDF.
+	outpointOnly bool
 }
 
 // useExpressionSpend returns true when the expression-based spend path is safe for
@@ -1456,11 +1473,42 @@ func (s *Store) sendSpendBatchLua(batch []*batchSpend) {
 	// byte-compare the specific UTXO hash at a list offset, so we fall back to Lua which
 	// performs the strict precondition check inside the UDF.
 	if s.useExpressionSpend() {
-		s.SpendMultiWithExpressions(s.ctx, batch)
+		// The expression's first-seen filter compares the element with the output's hash, which an
+		// outpoint-only spend does not carry, so those spends go to the Lua UDF directly.
+		expressionBatch, luaBatch := splitOutpointOnlySpends(batch)
+		if len(luaBatch) > 0 {
+			s.executeLuaSpendBatch(luaBatch)
+		}
+
+		if len(expressionBatch) > 0 {
+			s.SpendMultiWithExpressions(s.ctx, expressionBatch)
+		}
+
 		return
 	}
 
 	s.executeLuaSpendBatch(batch)
+}
+
+// splitOutpointOnlySpends returns the batch's spends that carry a utxo hash and those that do not
+// (utxo.Spend.OutpointOnly). A batch with no outpoint-only spend comes back as it is.
+func splitOutpointOnlySpends(batch []*batchSpend) (hashed, outpointOnly []*batchSpend) {
+	first := slices.IndexFunc(batch, func(item *batchSpend) bool { return item.spend.OutpointOnly })
+	if first < 0 {
+		return batch, nil
+	}
+
+	hashed = append(make([]*batchSpend, 0, len(batch)), batch[:first]...)
+
+	for _, item := range batch[first:] {
+		if item.spend.OutpointOnly {
+			outpointOnly = append(outpointOnly, item)
+		} else {
+			hashed = append(hashed, item)
+		}
+	}
+
+	return hashed, outpointOnly
 }
 
 // executeLuaSpendBatch runs the Lua UDF spend pipeline for the provided batch. It is the
@@ -1551,6 +1599,7 @@ func (s *Store) prepareSpendBatches(batch []*batchSpend, batchID uint64) (map[ke
 			blockHeight:       bItem.blockHeight,
 			ignoreConflicting: bItem.ignoreConflicting,
 			ignoreLocked:      bItem.ignoreLocked,
+			outpointOnly:      bItem.spend.OutpointOnly,
 		}
 
 		batchesByKey[useKey] = append(batchesByKey[useKey], mapValue)
@@ -1609,11 +1658,21 @@ func (s *Store) createSpendMapValue(idx int, bItem *batchSpend) aerospike.MapVal
 		m[spendItemLanePos] = lane.ToSigned(bItem.lanePos)
 	}
 
+	// An outpoint-only spend carries the zero hash, which teranode.lua and the C module compare
+	// unless the item asks them to skip the comparison. A server that predates the key compares
+	// it and refuses the spend with UTXO_HASH_MISMATCH, so an old server fails closed.
+	if bItem.spend.OutpointOnly {
+		m[spendItemSkipUtxoHash] = true
+	}
+
 	return aerospike.NewMapValue(m)
 }
 
 // spendItemLanePos is the spend item key that carries the spender's lane position.
 const spendItemLanePos = "lanePos"
+
+// spendItemSkipUtxoHash is the spend item key that marks an outpoint-only spend (utxo.Spend.OutpointOnly).
+const spendItemSkipUtxoHash = "skipUtxoHash"
 
 // createBatchRecords creates the batch records for Aerospike operations
 func (s *Store) createBatchRecords(batchesByKey map[keyIgnoreLocked][]aerospike.MapValue) ([]aerospike.BatchRecordIfc, []keyIgnoreLocked) {
@@ -1628,13 +1687,22 @@ func (s *Store) createBatchRecords(batchesByKey map[keyIgnoreLocked][]aerospike.
 			useLuaPackage = s.spendLuaPackages[batchKey.hash[0]%uint8(s.settings.Aerospike.SeparateSpendUDFModuleCount)]
 		}
 
-		batchRecords = append(batchRecords, s.teranodeBatchRecord(batchUDFPolicy, useLuaPackage, batchKey.key, subOpSpendMulti, "spendMulti",
+		args := []any{
 			batchItems,
 			batchKey.ignoreConflicting,
 			batchKey.ignoreLocked,
 			batchKey.blockHeight,
 			s.settings.GetUtxoStoreSpentDeleteRetention(),
-		))
+		}
+
+		// Outpoint-only spends go native only once the dispatcher proved it skips the hash
+		// comparison for them; otherwise teranode.lua, which always does, takes them.
+		if batchKey.outpointOnly && !s.nativeOutpointOnly.Load() {
+			batchRecords = append(batchRecords, s.teranodeBatchUDFRecord(batchUDFPolicy, useLuaPackage, batchKey.key, "spendMulti", args))
+		} else {
+			batchRecords = append(batchRecords, s.teranodeBatchRecord(batchUDFPolicy, useLuaPackage, batchKey.key, subOpSpendMulti, "spendMulti", args...))
+		}
+
 		batchRecordKeys = append(batchRecordKeys, batchKey)
 	}
 

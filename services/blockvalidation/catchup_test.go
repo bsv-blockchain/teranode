@@ -1785,9 +1785,8 @@ func TestCatchupIntegrationScenarios(t *testing.T) {
 
 		// Mock block assembly client methods
 		mockBAClient.On("GetBlockAssemblyState", mock.Anything).Return(&blockassembly_api.StateMessage{
-			BlockAssemblyState:    "IDLE",
-			SubtreeProcessorState: "IDLE",
-			CurrentHeight:         uint32(1017),
+			BlockAssemblyState: "IDLE",
+			CurrentHeight:      uint32(1017),
 		}, nil).Maybe()
 
 		// Mock block validation methods - use mock.Anything for hash to handle any other headers
