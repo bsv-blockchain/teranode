@@ -258,10 +258,10 @@ func newBenchNode(b *testing.B, storeName string) *benchNode {
 		tSettings.UtxoStore.BatcherMaxConcurrent = 64
 	}
 
-	// "aerospike-levels" is the Aerospike store writing an above-checkpoint list one dependency
-	// level at a time, as before utxostore_nettedListWrite.
+	// "aerospike" writes an above-checkpoint list netted (utxostore_nettedListWrite, off by default);
+	// "aerospike-levels" writes it one dependency level at a time, as before.
+	tSettings.UtxoStore.NettedListWrite = storeName == "aerospike"
 	if storeName == "aerospike-levels" {
-		tSettings.UtxoStore.NettedListWrite = false
 		storeName = "aerospike"
 	}
 
