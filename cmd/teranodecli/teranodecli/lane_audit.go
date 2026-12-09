@@ -73,7 +73,12 @@ wait on another session's lock fails the command instead of queuing.
 
 The Aerospike scan reads every record in the chosen partitions. The utxoset utxo and spend_journal
 tables are read row by row, a full scan of each table. A run limited with --partitions or
---tables counts only what it read; the report prints its scope.`
+--tables counts only what it read; the report prints its scope.
+
+The positions queued for the rows check stay in memory until it runs. Measured on synthetic
+positions, that is about 470 bytes for each block and lane plus 3 to 14 bytes a position: about
+3.4 GiB for 900 million positions over 900,000 blocks. --from-height bounds it, since nothing
+mined only below it is queued.`
 
 type laneAuditFlags struct {
 	fromHeight    *uint
