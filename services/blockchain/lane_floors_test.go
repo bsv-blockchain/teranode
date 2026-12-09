@@ -96,8 +96,8 @@ func TestLaneFloorsStoreAndReadAtAStoredAnchor(t *testing.T) {
 				c = lc
 			}
 
-			require.Error(t, c.InsertLaneFloors(ctx, blk.Hash(), floors), "an anchor not stored takes no floor")
-			require.Error(t, c.InsertLaneFloors(ctx, blk.Hash(), nil), "an anchor not stored is refused with no floor too")
+			require.Error(t, c.InsertLaneFloors(ctx, blk.Hash(), 0, floors), "an anchor not stored takes no floor")
+			require.Error(t, c.InsertLaneFloors(ctx, blk.Hash(), 0, nil), "an anchor not stored is refused with no floor too")
 
 			_, _, err := tc.server.store.StoreBlock(ctx, blk, "peer")
 			require.NoError(t, err)
@@ -105,9 +105,14 @@ func TestLaneFloorsStoreAndReadAtAStoredAnchor(t *testing.T) {
 			_, meta, err := tc.server.store.GetBlockHeader(ctx, blk.Hash())
 			require.NoError(t, err)
 
-			require.NoError(t, c.InsertLaneFloors(ctx, blk.Hash(), floors))
-			require.NoError(t, c.InsertLaneFloors(ctx, blk.Hash(), floors), "the same floors again write nothing")
-			require.Error(t, c.InsertLaneFloors(ctx, blk.Hash(), []lane.Floor{{Lane: 7, Position: 200_000_001}}), "a differing floor is refused")
+			lateRows, err := c.LaneLateRows(ctx)
+			require.NoError(t, err)
+			require.Zero(t, lateRows, "no row insert was late")
+			require.Error(t, c.InsertLaneFloors(ctx, blk.Hash(), 1, floors), "floors sent with another late-rows count are refused")
+
+			require.NoError(t, c.InsertLaneFloors(ctx, blk.Hash(), 0, floors))
+			require.NoError(t, c.InsertLaneFloors(ctx, blk.Hash(), 0, floors), "the same floors again write nothing")
+			require.Error(t, c.InsertLaneFloors(ctx, blk.Hash(), 0, []lane.Floor{{Lane: 7, Position: 200_000_001}}), "a differing floor is refused")
 
 			anchors, err := c.LaneFloorAnchors(ctx, 0)
 			require.NoError(t, err)
@@ -125,6 +130,18 @@ func TestLaneFloorsStoreAndReadAtAStoredAnchor(t *testing.T) {
 			none, err := c.LaneFloor(ctx, 8, meta.ID)
 			require.NoError(t, err)
 			require.Nil(t, none, "lane 8 has no floor")
+
+			newest, err := c.NewestLaneFloors(ctx, meta.Height+1)
+			require.NoError(t, err)
+			require.Len(t, newest, len(floors))
+
+			for i, f := range floors {
+				require.Equal(t, lane.StoredFloor{Floor: f, AnchorBlockID: meta.ID, AnchorHeight: meta.Height, AnchorHash: *blk.Hash()}, newest[i])
+			}
+
+			newest, err = c.NewestLaneFloors(ctx, meta.Height)
+			require.NoError(t, err)
+			require.Empty(t, newest, "no floor anchored below the anchor")
 
 			anchors, err = c.LaneFloorAnchors(ctx, meta.Height+1)
 			require.NoError(t, err)
@@ -191,14 +208,14 @@ func TestLaneFloorsAndRowsEndingAboveTravelInPartsPastTheMessageLimit(t *testing
 
 	// The whole list is checked before the first part goes: a second floor of lane 1, or a bad
 	// floor, in the last part stores nothing.
-	require.Error(t, c.InsertLaneFloors(ctx, blk.Hash(), append(append([]lane.Floor{}, floors...), floors[0])))
-	require.Error(t, c.InsertLaneFloors(ctx, blk.Hash(), append(append([]lane.Floor{}, floors...), lane.Floor{Lane: 200})))
+	require.Error(t, c.InsertLaneFloors(ctx, blk.Hash(), 0, append(append([]lane.Floor{}, floors...), floors[0])))
+	require.Error(t, c.InsertLaneFloors(ctx, blk.Hash(), 0, append(append([]lane.Floor{}, floors...), lane.Floor{Lane: 200})))
 
 	stored, err := c.LaneFloorAnchors(ctx, 0)
 	require.NoError(t, err)
 	require.Empty(t, stored)
 
-	require.NoError(t, c.InsertLaneFloors(ctx, blk.Hash(), floors))
+	require.NoError(t, c.InsertLaneFloors(ctx, blk.Hash(), 0, floors))
 
 	anchors, err := c.LaneFloorAnchors(ctx, 0)
 	require.NoError(t, err)
@@ -250,6 +267,14 @@ func TestLaneFloorsAndRowsEndingAboveTravelInPartsPastTheMessageLimit(t *testing
 	none, err = c.LaneMapRowsEndingAbove(ctx, 1, 0, 0)
 	require.NoError(t, err)
 	require.Empty(t, none, "the block is above height 0")
+
+	batched, err := c.LaneMapRowsEndingAboveFloors(ctx, []lane.RowsAbove{{Lane: 1, MaxHeight: 1}, {Lane: 2, MaxHeight: 1}})
+	require.NoError(t, err)
+	require.Equal(t, above, batched, "several lanes in one call, in parts")
+
+	batched, err = c.LaneMapRowsEndingAboveFloors(ctx, nil)
+	require.NoError(t, err)
+	require.Nil(t, batched)
 
 	// Whether a lane has a row answers in one message, however large the lane's rows.
 	for _, q := range []struct {
@@ -313,7 +338,7 @@ func TestLaneFloorsReadRetriesTheStreamOnATransientError(t *testing.T) {
 			ctx := context.Background()
 			blk, id := storedLaneRowsBlock(t, s)
 			floors := []lane.Floor{{Lane: 7, Position: 100}}
-			require.NoError(t, s.server.store.InsertLaneFloors(ctx, id, floors))
+			require.NoError(t, s.server.store.InsertLaneFloors(ctx, id, 0, floors))
 
 			srv := &laneFloorsFlakyServer{Blockchain: s.server, failures: tc.failures}
 			client := laneRowsClient(t, s, srv, 1<<20)
@@ -402,6 +427,15 @@ func TestGetLaneMapRowsEndingAboveRefusesWhatDoesNotFit(t *testing.T) {
 
 	_, err = stream.Recv()
 	require.ErrorIs(t, errors.UnwrapGRPC(err), errors.ErrInvalidArgument)
+
+	batch, err := c.client.GetLaneMapRowsEndingAboveFloors(context.Background(), &blockchain_api.GetLaneMapRowsEndingAboveFloorsRequest{Bounds: []*blockchain_api.GetLaneMapRowsEndingAboveRequest{{Lane: 7}, {Lane: 256}}})
+	require.NoError(t, err, "the stream opens")
+
+	_, err = batch.Recv()
+	require.ErrorIs(t, errors.UnwrapGRPC(err), errors.ErrInvalidArgument)
+
+	_, err = c.LaneMapRowsEndingAboveFloors(context.Background(), []lane.RowsAbove{{Lane: 7, Above: lane.MaxPosition + 2}})
+	require.Error(t, err, "a position past the largest floor, in one call for several lanes")
 
 	_, err = c.client.GetLaneHasRowsAtOrBelow(context.Background(), &blockchain_api.GetLaneHasRowsAtOrBelowRequest{Lane: 256})
 	require.ErrorIs(t, errors.UnwrapGRPC(err), errors.ErrInvalidArgument, "whether lane 256 has rows")

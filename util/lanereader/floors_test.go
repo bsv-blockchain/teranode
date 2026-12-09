@@ -26,7 +26,7 @@ var (
 func computeFloors(t *testing.T, src FloorSource, anchor *stored) map[uint8]ComputedFloor {
 	t.Helper()
 
-	got, err := ComputeFloors(context.Background(), src, anchor.hash)
+	got, err := ComputeFloors(context.Background(), src, anchor.hash, true)
 	require.NoError(t, err)
 
 	out := map[uint8]ComputedFloor{}
@@ -50,7 +50,7 @@ func writeFloors(t *testing.T, store blockchainstore.Store, anchor *stored, floo
 		}
 	}
 
-	require.NoError(t, store.InsertLaneFloors(context.Background(), anchor.id, changed))
+	require.NoError(t, store.InsertLaneFloors(context.Background(), anchor.id, 0, changed))
 }
 
 func listed(t *testing.T, f lane.Floor) []uint64 {
@@ -82,15 +82,31 @@ func (noFloors) LaneFloorAnchors(context.Context, uint32) ([]lane.FloorAnchor, e
 	return nil, nil
 }
 
+func (noFloors) NewestLaneFloors(context.Context, uint32) ([]lane.StoredFloor, error) {
+	return nil, nil
+}
+
+// headerCounts records how many headers each GetBlockHeaders call asks for.
+type headerCounts struct {
+	FloorSource
+	asked *[]uint64
+}
+
+func (s headerCounts) GetBlockHeaders(ctx context.Context, blockHash *chainhash.Hash, n uint64) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error) {
+	*s.asked = append(*s.asked, n)
+
+	return s.FloorSource.GetBlockHeaders(ctx, blockHash, n)
+}
+
 // goneFloors lists the stored anchors but finds no floor at any of them, as when each anchor block
-// is deleted between the listing and the read.
+// is deleted between the listing and the read. Only a lane whose newest floor is a fork's is read so.
 type goneFloors struct{ FloorSource }
 
 func (goneFloors) LaneFloor(context.Context, uint8, uint32) (*lane.StoredFloor, error) {
 	return nil, nil
 }
 
-// goneLane finds no floor for one lane, and reads the others' as stored.
+// goneLane finds no floor for one lane where it lists one, and reads the others' as stored.
 type goneLane struct {
 	FloorSource
 	lane uint8
@@ -116,6 +132,10 @@ func TestComputeFloorsRebuildsALaneWhoseFloorIsGone(t *testing.T) {
 
 		a2 := c.minedLine(c.mined(a1, takes(t, 7, span(1_001, 1_200)...)), 2)
 
+		// Newer fork floors send lanes 9 and 11 to the listing, where their own floors are gone.
+		fork := c.mined(a1)
+		require.NoError(t, store.InsertLaneFloors(context.Background(), fork.id, 0, []lane.Floor{{Lane: 9, Position: 1}, {Lane: 11, Position: 1}}))
+
 		got := computeFloors(t, goneLane{FloorSource: c.store, lane: 9}, a2)
 		require.Equal(t, a1.id, got[7].Prev.AnchorBlockID)
 		require.Equal(t, uint64(1_201), got[7].Position)
@@ -124,7 +144,7 @@ func TestComputeFloorsRebuildsALaneWhoseFloorIsGone(t *testing.T) {
 		require.Nil(t, listed(t, got[9].Floor))
 
 		// A lane with no rows on the chain still gets a floor when its stored one is gone.
-		require.NoError(t, store.InsertLaneFloors(context.Background(), b1.id, []lane.Floor{{Lane: 11, Position: 1}}))
+		require.NoError(t, store.InsertLaneFloors(context.Background(), b1.id, 0, []lane.Floor{{Lane: 11, Position: 1}}))
 
 		got = computeFloors(t, goneLane{FloorSource: c.store, lane: 11}, a2)
 		require.Nil(t, got[11].Prev)
@@ -159,7 +179,7 @@ func TestComputeFloorsListsWhatNoSettledRowTook(t *testing.T) {
 		require.Equal(t, a1.id, second[7].Prev.AnchorBlockID)
 		require.True(t, second[7].Changed)
 
-		fromNothing, err := ComputeFloors(context.Background(), noFloors{c.store}, a2.hash)
+		fromNothing, err := ComputeFloors(context.Background(), noFloors{c.store}, a2.hash, true)
 		require.NoError(t, err)
 		require.Len(t, fromNothing, 1)
 
@@ -167,8 +187,16 @@ func TestComputeFloorsListsWhatNoSettledRowTook(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, same)
 
-		// A floor gone between listing the anchors and reading it leaves the lane with none.
-		gone, err := ComputeFloors(context.Background(), goneFloors{c.store}, a2.hash)
+		// A floor gone between listing the anchors and reading it leaves the lane with none. A newer
+		// fork floor sends lane 7 to the listing; with its floor read, the fork floor is passed over.
+		fork := c.mined(a1)
+		require.NoError(t, store.InsertLaneFloors(context.Background(), fork.id, 0, []lane.Floor{{Lane: 7, Position: 1}}))
+
+		passed := computeFloors(t, c.store, a2)
+		require.Equal(t, second[7].Floor, passed[7].Floor)
+		require.Equal(t, a1.id, passed[7].Prev.AnchorBlockID)
+
+		gone, err := ComputeFloors(context.Background(), goneFloors{c.store}, a2.hash, true)
 		require.NoError(t, err)
 		require.Len(t, gone, 1)
 		require.Nil(t, gone[0].Prev)
@@ -181,9 +209,12 @@ func TestComputeFloorsListsWhatNoSettledRowTook(t *testing.T) {
 		require.Equal(t, a1.id, again[7].Prev.AnchorBlockID)
 		writeFloors(t, c.store, a2, again)
 
-		// With nothing new, the next anchor's floor is unchanged.
+		// With nothing new, the next anchor's floor is unchanged, and the walk asks only for the two
+		// headers above the floor's anchor and the anchor's own, which proves it is on the chain.
 		a3 := c.minedLine(a2, 2)
-		require.False(t, computeFloors(t, c.store, a3)[7].Changed)
+		var asked []uint64
+		require.False(t, computeFloors(t, headerCounts{FloorSource: c.store, asked: &asked}, a3)[7].Changed)
+		require.Equal(t, []uint64{3}, asked)
 	})
 }
 
@@ -196,7 +227,7 @@ func TestComputeFloorsRefusesOneLaneAlone(t *testing.T) {
 		far := uint64(lane.MaxFloorListedBytes/8)<<16 + 1
 		a := c.minedLine(c.mined(nil, takes(t, 7, span(1, 10)...), takes(t, 9, far)), 2)
 
-		got, err := ComputeFloors(context.Background(), store, a.hash)
+		got, err := ComputeFloors(context.Background(), store, a.hash, true)
 		require.NoError(t, err)
 		require.Len(t, got, 2)
 		require.NoError(t, got[0].Err)
@@ -238,7 +269,8 @@ func TestComputeFloorsNeverPassesAHandedOverTail(t *testing.T) {
 }
 
 // Rows of a fork block and of a block the rewind tool deleted are not on the anchor's chain, so
-// they settle nothing, and a floor anchored on a fork is not used.
+// they settle nothing, and a floor anchored on a fork is not used: lane 7 is rebuilt from genesis
+// even though lane 9's floor would stop the walk above its rows.
 func TestComputeFloorsUsesOnlyTheAnchorsChain(t *testing.T) {
 	engines(t, func(t *testing.T, store blockchainstore.Store) {
 		c := newChain(t, store)
@@ -251,11 +283,14 @@ func TestComputeFloorsUsesOnlyTheAnchorsChain(t *testing.T) {
 		require.NoError(t, store.DeleteBlock(ctx, &deleted.hash))
 
 		// A floor on the fork that claims everything below 5,000 settled.
-		require.NoError(t, store.InsertLaneFloors(ctx, fork.id, []lane.Floor{{Lane: 7, Position: 5_000}}))
+		require.NoError(t, store.InsertLaneFloors(ctx, fork.id, 0, []lane.Floor{{Lane: 7, Position: 5_000}}))
 
-		a := c.minedLine(b2, 2)
+		above := c.mined(b2)
+		require.NoError(t, store.InsertLaneFloors(ctx, above.id, 0, []lane.Floor{{Lane: 9, Position: 1}}))
+		a := c.mined(above)
 
 		got := computeFloors(t, c.store, a)
+		require.Equal(t, above.id, got[9].Prev.AnchorBlockID)
 		require.Nil(t, got[7].Prev)
 		require.Equal(t, uint64(1_301), got[7].Position)
 		require.Equal(t, span(1_001, 1_200), listed(t, got[7].Floor))
@@ -264,7 +299,7 @@ func TestComputeFloorsUsesOnlyTheAnchorsChain(t *testing.T) {
 		_, err := store.InvalidateBlock(ctx, &a.hash)
 		require.NoError(t, err)
 
-		_, err = ComputeFloors(ctx, c.store, a.hash)
+		_, err = ComputeFloors(ctx, c.store, a.hash, true)
 		require.ErrorContains(t, err, "is invalid")
 	})
 }
@@ -284,11 +319,11 @@ func TestComputeFloorsFailsOnAForkFloorTheStoreCallsAnAncestor(t *testing.T) {
 
 	b1 := c.mined(nil, takes(t, 7, span(1, 1_000)...))
 	fork := c.mined(nil, takes(t, 7, span(1_001, 1_100)...))
-	require.NoError(t, c.store.InsertLaneFloors(ctx, fork.id, []lane.Floor{{Lane: 7, Position: 5_000}}))
+	require.NoError(t, c.store.InsertLaneFloors(ctx, fork.id, 0, []lane.Floor{{Lane: 7, Position: 5_000}}))
 
 	a := c.minedLine(b1, 2)
 
-	_, err := ComputeFloors(ctx, alwaysAncestor{c.store}, a.hash)
+	_, err := ComputeFloors(ctx, alwaysAncestor{c.store}, a.hash, true)
 	require.ErrorContains(t, err, "is not on floor anchor")
 }
 
@@ -302,7 +337,7 @@ func TestComputeFloorsFoldsOlderRowsEndingAboveTheFloor(t *testing.T) {
 		b1 := c.mined(nil, takes(t, 7, span(1, 1_000)...))
 		c.mined(nil, takes(t, 7, span(2_001, 2_100)...))
 		a1 := c.minedLine(b1, 2)
-		require.NoError(t, store.InsertLaneFloors(ctx, a1.id, []lane.Floor{{Lane: 7, Position: 501}}))
+		require.NoError(t, store.InsertLaneFloors(ctx, a1.id, 0, []lane.Floor{{Lane: 7, Position: 501}}))
 
 		a2 := c.minedLine(a1, 2)
 
@@ -326,7 +361,7 @@ func TestComputeFloorsTakesAStoredFloorAsHoldingItsAnchorsRows(t *testing.T) {
 		listedAt2000.Add(2_000)
 		enc, err := lane.EncodeListed(listedAt2000)
 		require.NoError(t, err)
-		require.NoError(t, store.InsertLaneFloors(ctx, a1.id, []lane.Floor{{Lane: 7, Position: 3_000, Listed: enc}}))
+		require.NoError(t, store.InsertLaneFloors(ctx, a1.id, 0, []lane.Floor{{Lane: 7, Position: 3_000, Listed: enc}}))
 
 		a2 := c.minedLine(a1, 2)
 
@@ -370,7 +405,7 @@ func TestComputeFloorsRefusesABlockWithItsMinedStepUnfinished(t *testing.T) {
 		b1 := c.mined(unfinishedBelow, takes(t, 7, span(1, 100)...))
 		a1 := c.minedLine(b1, 2)
 
-		_, err := ComputeFloors(context.Background(), c.store, a1.hash)
+		_, err := ComputeFloors(context.Background(), c.store, a1.hash, true)
 		require.ErrorContains(t, err, "has not finished its mined step")
 
 		require.NoError(t, store.SetBlockMinedSet(context.Background(), &unfinishedBelow.hash, nil))
@@ -379,7 +414,7 @@ func TestComputeFloorsRefusesABlockWithItsMinedStepUnfinished(t *testing.T) {
 		unfinished := c.add(a1, takes(t, 7, span(101, 200)...))
 		a2 := c.minedLine(unfinished, 2)
 
-		_, err = ComputeFloors(context.Background(), c.store, a2.hash)
+		_, err = ComputeFloors(context.Background(), c.store, a2.hash, true)
 		require.ErrorContains(t, err, "has not finished its mined step")
 
 		require.NoError(t, store.SetBlockMinedSet(context.Background(), &unfinished.hash, nil))
@@ -402,7 +437,7 @@ func TestComputeFloorsRefusesABlockWithItsMinedStepUnfinished(t *testing.T) {
 					source.mine = row
 				}
 
-				got, err := ComputeFloors(ctx, source, anchor.hash)
+				got, err := ComputeFloors(ctx, source, anchor.hash, true)
 				require.ErrorContains(t, err, "mined step")
 				require.Nil(t, got, "a stale row read must not produce a floor to store")
 
@@ -419,6 +454,219 @@ func TestComputeFloorsRefusesABlockWithItsMinedStepUnfinished(t *testing.T) {
 			})
 		}
 	})
+}
+
+// A mined step run again on a coinbase-only block below stored floors inserts the block's row late.
+// The insert deletes the coinbase lane's floors from the block up, so the next calculation folds the
+// row from an older floor, or from position 1, and the coinbase position leaves the list.
+func TestComputeFloorsFoldsRowsInsertedBelowAStoredFloor(t *testing.T) {
+	engines(t, func(t *testing.T, store blockchainstore.Store) {
+		ctx := t.Context()
+		c := newChain(t, store)
+
+		old := c.addCoinbaseOnly(nil)
+		b1 := c.mined(old, takes(t, lane.CoinbaseLane, uint64(old.id)+1))
+		a1 := c.minedLine(b1, 2)
+
+		first := computeFloors(t, store, a1)
+		require.Contains(t, listed(t, first[lane.CoinbaseLane].Floor), uint64(old.id))
+		writeFloors(t, store, a1, first)
+
+		a2 := c.minedLine(a1, 2)
+		second := computeFloors(t, store, a2)
+		require.Equal(t, a1.id, second[lane.CoinbaseLane].Prev.AnchorBlockID)
+		require.Contains(t, listed(t, second[lane.CoinbaseLane].Floor), uint64(old.id))
+		require.NoError(t, store.InsertLaneFloors(ctx, a2.id, 0, []lane.Floor{second[lane.CoinbaseLane].Floor}))
+
+		// Old is the settle depth deep when its mined step runs again and inserts its coinbase row.
+		tip := c.minedLine(a2, int(lane.DefaultSettleDepth))
+		rerunMinedStep(t, store, old, takes(t, lane.CoinbaseLane, uint64(old.id)))
+
+		third := computeFloors(t, store, tip)
+		require.Nil(t, third[lane.CoinbaseLane].Prev, "both floors stood above old and are gone")
+		require.NotContains(t, listed(t, third[lane.CoinbaseLane].Floor), uint64(old.id))
+	})
+}
+
+// A lane with rows at or below the anchor and no valid floor is folded from position 1 while other
+// lanes keep their floors, and stored, so the next run starts from that floor and not from genesis.
+func TestComputeFloorsRebuildsAnUnflooredLaneBesideFlooredOnes(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// lateRow deletes lane 9's floors with a late row; otherwise lane 9's only row is a fork's.
+		lateRow bool
+	}{
+		{name: "a late row deleted every floor of the lane", lateRow: true},
+		{name: "the lane's only row is on a fork"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engines(t, func(t *testing.T, store blockchainstore.Store) {
+				ctx := t.Context()
+				c := newChain(t, store)
+
+				rows := [][]lane.MapRow{takes(t, 7, span(1, 10)...)}
+				if tc.lateRow {
+					rows = append(rows, takes(t, 9, span(1, 5)...))
+				}
+
+				if !tc.lateRow {
+					// Lane 11's only row is a fork's when the first run, with no floor stored, walks to genesis.
+					c.mined(nil, takes(t, 11, 1))
+				}
+
+				old := c.mined(c.mined(nil, rows...))
+				a1 := c.minedLine(old, 2)
+				first := computeFloors(t, store, a1)
+				writeAllFloors(t, store, a1, first)
+
+				if !tc.lateRow {
+					require.NotContains(t, first, uint8(11), "a lane whose only row is a fork's gets no floor")
+					c.mined(nil, takes(t, 9, 1))
+				}
+
+				tip := c.minedLine(a1, int(lane.DefaultSettleDepth))
+				if tc.lateRow {
+					rerunMinedStep(t, store, old, takes(t, 9, 6))
+				}
+
+				floors, err := store.NewestLaneFloors(ctx, tip.height)
+				require.NoError(t, err)
+
+				for _, f := range floors {
+					require.NotEqual(t, uint8(9), f.Lane, "lane 9 has no floor")
+				}
+
+				got := computeFloors(t, store, tip)
+				require.Equal(t, a1.id, got[7].Prev.AnchorBlockID)
+
+				if !tc.lateRow {
+					require.NotContains(t, got, uint8(9), "a lane whose only row is a fork's gets no floor")
+					writeAllFloors(t, store, tip, got)
+
+					// The next run reads only its own block and the floors' anchor: no fork row draws the walk down.
+					next := c.mined(tip)
+					src := &countingRowReads{FloorSource: store, read: map[uint32]bool{}}
+					_, err = ComputeFloors(ctx, src, next.hash, false)
+					require.NoError(t, err)
+					require.Equal(t, map[uint32]bool{next.id: true, tip.id: true}, src.read)
+
+					return
+				}
+
+				require.Nil(t, got[9].Prev)
+				require.Equal(t, uint64(7), got[9].Position)
+				require.Nil(t, listed(t, got[9].Floor))
+				writeAllFloors(t, store, tip, got)
+
+				next := c.mined(tip)
+				got = computeFloors(t, store, next)
+				require.Equal(t, tip.id, got[9].Prev.AnchorBlockID, "the next run starts from the stored floor")
+			})
+		})
+	}
+}
+
+// With no floor stored, a run walks only once a lane has a row at or below the anchor: before that,
+// as just after the migration is switched on, it reads no rows, asked about lanes with no floor or not.
+func TestComputeFloorsWalksNothingUntilTheFirstRowsAreDeepEnough(t *testing.T) {
+	engines(t, func(t *testing.T, store blockchainstore.Store) {
+		c := newChain(t, store)
+		anchor := c.minedLine(nil, 5)
+		top := c.mined(anchor, takes(t, 7, 1))
+
+		for _, ask := range []bool{false, true} {
+			src := &countingRowReads{FloorSource: store, read: map[uint32]bool{}}
+			got, err := ComputeFloors(t.Context(), src, anchor.hash, ask)
+			require.NoError(t, err)
+			require.Empty(t, got)
+			require.Empty(t, src.read)
+		}
+
+		got, err := ComputeFloors(t.Context(), store, top.hash, false)
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		require.Equal(t, lane.Floor{Lane: 7, Position: 2}, got[0].Floor)
+	})
+}
+
+// writeAllFloors stores every computed floor at anchor, as the pruner does on every block.
+func writeAllFloors(t *testing.T, store blockchainstore.Store, anchor *stored, floors map[uint8]ComputedFloor) {
+	t.Helper()
+
+	all := make([]lane.Floor, 0, len(floors))
+	for _, f := range floors {
+		all = append(all, f.Floor)
+	}
+
+	lateRows, err := store.LaneLateRows(context.Background())
+	require.NoError(t, err)
+
+	require.NoError(t, store.InsertLaneFloors(context.Background(), anchor.id, lateRows, all))
+}
+
+// rerunMinedStep runs a block's mined step again, as after its mined flag is cleared: the flag
+// goes, the rows go in, the flag comes back.
+func rerunMinedStep(t *testing.T, store blockchainstore.Store, b *stored, rows []lane.MapRow) {
+	t.Helper()
+
+	ctx := t.Context()
+
+	require.NoError(t, store.ClearBlockMinedSet(ctx, &b.hash))
+	require.NoError(t, store.InsertLaneMapRows(ctx, b.id, rows))
+	require.NoError(t, store.SetBlockMinedSet(ctx, &b.hash, nil))
+}
+
+// A floor computed before rows went in late is refused, and the floor computed again settles the
+// position. In one case the late insert deletes the floor the calculation read; in the other the
+// calculation folded the block before it had rows.
+func TestLaneFloorsComputedBeforeLateRowsAreRefused(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// belowPrev puts the late block at or below the previous floor's anchor, else above it.
+		belowPrev bool
+	}{
+		{name: "late rows below the previous floor's anchor", belowPrev: true},
+		{name: "late rows in the walked blocks"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engines(t, func(t *testing.T, store blockchainstore.Store) {
+				ctx := t.Context()
+				c := newChain(t, store)
+
+				var old, a1 *stored
+
+				if tc.belowPrev {
+					old = c.addCoinbaseOnly(nil)
+					a1 = c.minedLine(c.mined(old, takes(t, lane.CoinbaseLane, uint64(old.id)+1)), 2)
+				} else {
+					a1 = c.minedLine(c.mined(nil, takes(t, lane.CoinbaseLane, 1)), 2)
+					old = c.addCoinbaseOnly(a1)
+				}
+
+				writeFloors(t, store, a1, computeFloors(t, store, a1))
+
+				a2 := c.minedLine(c.mined(old, takes(t, lane.CoinbaseLane, uint64(old.id)+1)), int(lane.DefaultSettleDepth))
+
+				lateRows, err := store.LaneLateRows(ctx)
+				require.NoError(t, err)
+
+				stale := computeFloors(t, store, a2)
+				require.Contains(t, listed(t, stale[lane.CoinbaseLane].Floor), uint64(old.id))
+
+				// The mined step runs again on old while the floor at a2 is on its way to the store.
+				rerunMinedStep(t, store, old, takes(t, lane.CoinbaseLane, uint64(old.id)))
+
+				require.Error(t, store.InsertLaneFloors(ctx, a2.id, lateRows, []lane.Floor{stale[lane.CoinbaseLane].Floor}))
+
+				lateRows, err = store.LaneLateRows(ctx)
+				require.NoError(t, err)
+
+				fresh := computeFloors(t, store, a2)
+				require.NotContains(t, listed(t, fresh[lane.CoinbaseLane].Floor), uint64(old.id))
+				require.NoError(t, store.InsertLaneFloors(ctx, a2.id, lateRows, []lane.Floor{fresh[lane.CoinbaseLane].Floor}))
+			})
+		})
+	}
 }
 
 func TestFloorAnchorIsTheSettleDepthBelowTheTip(t *testing.T) {
@@ -468,7 +716,7 @@ func TestComputeFloorsRefusesHeadersOfAnotherChain(t *testing.T) {
 	tip := c.mined(c.mined(c.mined(nil, takes(t, 7, span(1, 100)...))))
 	other := c.mined(c.mined(c.mined(nil, takes(t, 7, span(1, 200)...))))
 
-	_, err := ComputeFloors(ctx, otherChainHeaders{c.store, tip.hash, other.hash}, tip.hash)
+	_, err := ComputeFloors(ctx, otherChainHeaders{c.store, tip.hash, other.hash}, tip.hash, true)
 	require.ErrorContains(t, err, "breaks the walk")
 
 	_, _, err = FloorAnchor(ctx, otherChainHeaders{c.store, tip.hash, other.hash}, tip.hash, 2)
@@ -576,13 +824,19 @@ func TestComputeFloorsKeepsRowReadsWithinTheBudget(t *testing.T) {
 	weights := map[uint32]int64{}
 
 	var parent *stored
-	for range 3 * floorReadConcurrency {
-		parent = c.mined(parent)
+	for i := range 3 * floorReadConcurrency {
+		var rows [][]lane.MapRow
+		if i == 0 {
+			// A row in the first block, so the run with no floor stored walks every block.
+			rows = append(rows, takes(t, 7, 1))
+		}
+
+		parent = c.mined(parent, rows...)
 		weights[parent.id] = rowBytesEstimate(2)
 	}
 
 	src := &inFlightRows{FloorSource: c.store, weights: weights}
-	_, err := ComputeFloors(ctx, src, parent.hash)
+	_, err := ComputeFloors(ctx, src, parent.hash, true)
 	require.NoError(t, err)
 	require.Greater(t, src.max, 1)
 	require.LessOrEqual(t, src.max, floorReadConcurrency)
@@ -600,7 +854,7 @@ func TestComputeFloorsKeepsRowReadsWithinTheBudget(t *testing.T) {
 		txCount := tc.txCount
 
 		// A floor anchored at the last block keeps the walk to the new blocks and that one.
-		require.NoError(t, c.store.InsertLaneFloors(ctx, parent.id, []lane.Floor{{Lane: 7, Position: 1}}))
+		require.NoError(t, c.store.InsertLaneFloors(ctx, parent.id, 0, []lane.Floor{{Lane: 7, Position: 2}}))
 
 		for range 4 {
 			parent = c.addBlock(parent, txCount)
@@ -609,7 +863,7 @@ func TestComputeFloorsKeepsRowReadsWithinTheBudget(t *testing.T) {
 		}
 
 		src = &inFlightRows{FloorSource: c.store, weights: weights}
-		_, err = ComputeFloors(ctx, src, parent.hash)
+		_, err = ComputeFloors(ctx, src, parent.hash, true)
 		require.NoError(t, err)
 		require.LessOrEqual(t, src.maxSeen, int64(floorReadBudget), "blocks of %d transactions", txCount)
 		require.Equal(t, tc.overlap, src.max > 1, "blocks of %d transactions", txCount)

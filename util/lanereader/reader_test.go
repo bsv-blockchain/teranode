@@ -205,7 +205,7 @@ func takes(t *testing.T, laneNum uint8, positions ...uint64) []lane.MapRow {
 func seedFloor(t *testing.T, store blockchainstore.Store, anchor *stored) {
 	t.Helper()
 
-	require.NoError(t, store.InsertLaneFloors(context.Background(), anchor.id, []lane.Floor{{Lane: 0, Position: 1}}))
+	require.NoError(t, store.InsertLaneFloors(context.Background(), anchor.id, 0, []lane.Floor{{Lane: 0, Position: 1}}))
 }
 
 // follow runs one follower step and requires it to reach the best block.
@@ -305,6 +305,18 @@ func (f failingSource) LaneHasRowsAtOrBelow(context.Context, uint8, uint32) (boo
 
 func (f failingSource) LaneFloorAnchors(context.Context, uint32) ([]lane.FloorAnchor, error) {
 	f.t.Error("LaneFloorAnchors called at off")
+
+	return nil, nil
+}
+
+func (f failingSource) LaneMapRowsEndingAboveFloors(context.Context, []lane.RowsAbove) ([]lane.BlockMapRow, error) {
+	f.t.Error("LaneMapRowsEndingAboveFloors called at off")
+
+	return nil, nil
+}
+
+func (f failingSource) NewestLaneFloors(context.Context, uint32) ([]lane.StoredFloor, error) {
+	f.t.Error("NewestLaneFloors called at off")
 
 	return nil, nil
 }
@@ -1313,7 +1325,7 @@ func TestReaderCountsABlockBelowItsStartNotLoadedWithoutAWalk(t *testing.T) {
 	b1 := c.add(nil)
 	b2 := c.add(b1, takes(t, 3, 1))
 	anchor := c.line(b2, 6)
-	require.NoError(t, store.InsertLaneFloors(t.Context(), anchor.id, []lane.Floor{{Lane: 0, Position: 1}, {Lane: 3, Position: 2}}))
+	require.NoError(t, store.InsertLaneFloors(t.Context(), anchor.id, 0, []lane.Floor{{Lane: 0, Position: 1}, {Lane: 3, Position: 2}}))
 	c.line(anchor, 2)
 
 	source := &countingSource{Source: store}
@@ -1954,7 +1966,7 @@ func TestReaderFoldsOlderRowsEndingAboveTheFloor(t *testing.T) {
 		b1 := c.mined(nil)
 		fork := c.mined(nil)
 		anchor := c.minedLine(b1, 2)
-		require.NoError(t, store.InsertLaneFloors(context.Background(), anchor.id, []lane.Floor{{Lane: 7, Position: 1}}))
+		require.NoError(t, store.InsertLaneFloors(context.Background(), anchor.id, 0, []lane.Floor{{Lane: 7, Position: 1}}))
 		require.NoError(t, store.InsertLaneMapRows(context.Background(), b1.id, takes(t, 7, 1)))
 		require.NoError(t, store.InsertLaneMapRows(context.Background(), fork.id, takes(t, 7, 2)))
 		c.minedLine(anchor, 3)
