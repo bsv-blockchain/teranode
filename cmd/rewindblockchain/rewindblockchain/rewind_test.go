@@ -1891,8 +1891,8 @@ func TestRewind_ClearsBlockIDReservationsBeforeAFailure(t *testing.T) {
 }
 
 // At shadow, a proof file the subtree store fails to delete stops the rewind before it changes
-// anything of the block's, so a rerun reads the block again; with lanes off the rewind still tries
-// to delete it, and goes on when that fails.
+// anything of the block's, so a rerun reads the block again. With lanes off the rewind still
+// deletes a proof file left from shadow, and goes on when a delete fails.
 func TestRewind_KeepsTheBlockWhenItsProofFileCannotBeDeleted(t *testing.T) {
 	for _, migration := range []settings.LaneMigration{settings.LaneMigrationOff, settings.LaneMigrationShadow} {
 		t.Run(string(migration), func(t *testing.T) { rewindWithProofDeleteFailing(t, migration) })
@@ -1915,7 +1915,7 @@ func rewindWithProofDeleteFailing(t *testing.T, migration settings.LaneMigration
 
 	storeChainWithPendingChild(t, ctx, bcStore, tSettings, st.RootHash())
 
-	_, tipBefore, err := bcStore.GetBestBlockHeader(ctx)
+	tipHeader, tipBefore, err := bcStore.GetBestBlockHeader(ctx)
 	require.NoError(t, err)
 
 	run := func(subtree blob.Store) (*Stats, error) {
@@ -1927,11 +1927,21 @@ func rewindWithProofDeleteFailing(t *testing.T, migration settings.LaneMigration
 	}
 
 	if !migration.Stamps() {
-		failing := proofDelFailsStore{Store: subtreeStore, dels: new(int)}
+		// A proof file left by an earlier run at shadow: the tip's parent's is deleted, the tip's
+		// delete fails and the rewind goes on.
+		tipHash := tipHeader.Hash()
+		parentHash := tipHeader.HashPrevBlock
+		require.NoError(t, subtreeStore.Set(ctx, parentHash[:], fileformat.FileTypeLaneProof, []byte{0x01}))
+
+		failing := proofDelFailsStore{Store: subtreeStore, dels: new(int), only: tipHash}
 		stats, err := run(failing)
 		require.NoError(t, err, "with lanes off a failed proof file delete does not stop the rewind")
 		require.Equal(t, 2, stats.BlocksDeleted)
 		require.Equal(t, 2, *failing.dels, "each rewound block's proof file delete is tried")
+
+		exists, err := subtreeStore.Exists(ctx, parentHash[:], fileformat.FileTypeLaneProof)
+		require.NoError(t, err)
+		require.False(t, exists, "a proof file left from shadow is deleted with lanes off")
 
 		return
 	}
@@ -1955,18 +1965,22 @@ func rewindWithProofDeleteFailing(t *testing.T, migration settings.LaneMigration
 	require.Equal(t, 2, stats.BlocksDeleted, "the rerun deletes the blocks, with no proof file to find")
 }
 
-// proofDelFailsStore fails every delete of a proof file, and counts them in dels.
+// proofDelFailsStore counts every delete of a proof file in dels, and fails it: every one, or with
+// only set, only that block's.
 type proofDelFailsStore struct {
 	blob.Store
 
 	dels *int
+	only *chainhash.Hash
 }
 
 func (s proofDelFailsStore) Del(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...options.FileOption) error {
 	if fileType == fileformat.FileTypeLaneProof {
 		*s.dels++
 
-		return errors.NewStorageError("the subtree store is read-only")
+		if s.only == nil || bytes.Equal(key, s.only[:]) {
+			return errors.NewStorageError("the subtree store is read-only")
+		}
 	}
 
 	return s.Store.Del(ctx, key, fileType, opts...)
