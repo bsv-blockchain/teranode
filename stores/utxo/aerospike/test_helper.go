@@ -215,10 +215,16 @@ func (s *Store) ResetExternalCaches() {
 		s.externalOutputsCache.Stop()
 	}
 
+	if s.externalIndexCache != nil {
+		s.externalIndexCache.Stop()
+	}
+
 	maxItems := s.settings.UtxoStore.ExternalTxCacheMaxItems
 	s.externalTxCache = util.NewExpiringConcurrentCacheWithMaxSize[chainhash.Hash, *bt.Tx](10*time.Second, maxItems)
 	s.externalOutputsCache = util.NewExpiringConcurrentCacheWithMaxWeight[outpointsCacheKey, *externalOutputs](10*time.Second,
 		s.settings.UtxoStore.ExternalOutputsCacheMaxBytes, (*externalOutputs).heldBytes)
+	s.externalIndexCache = util.NewExpiringConcurrentCacheWithMaxWeight[externalIndexKey, *outputIndex](externalIndexCacheTTL,
+		externalIndexCacheMaxBytes, (*outputIndex).heldBytes)
 }
 
 // //////////////////////////////////////////////////////////////////////////////////////////////

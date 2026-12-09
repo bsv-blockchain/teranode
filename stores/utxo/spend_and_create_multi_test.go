@@ -443,6 +443,32 @@ func TestBelowCheckpointListCopiesItsParentsLanePositions(t *testing.T) {
 		"the stored transactions' taken positions burn, and so does the adopting parent's; every other created one is on its record")
 }
 
+// strictReadFailingStore is a strict store whose read of the list's parents' lane positions fails.
+type strictReadFailingStore struct {
+	*listLaneFakeStore
+}
+
+func (s *strictReadFailingStore) LaneStrict() bool { return true }
+
+func (s *strictReadFailingStore) ReadLanePositions(context.Context, []chainhash.Hash) (map[chainhash.Hash]uint64, error) {
+	return nil, errors.NewStorageError("read failed")
+}
+
+// Under strict lane input a below-checkpoint list whose read of its parents' positions fails returns
+// the error and writes nothing, since that read comes before the first wave.
+func TestBelowCheckpointListWritesNothingWhenItsStrictParentReadFails(t *testing.T) {
+	parent := multiTx(t, 1, 1, outsideOutpoint(1))
+	child := multiTx(t, 2, 1, outOf(parent, 0))
+
+	store := &strictReadFailingStore{newListLaneFakeStore([]uint64{lane.Pack(4, 1), lane.Pack(4, 2)}, map[chainhash.Hash]uint64{})}
+
+	_, err := DefaultSpendAndCreateMulti(context.Background(), store, UniformSpendAndCreateMultiWidths(2),
+		[]*bt.Tx{parent, child}, 100, WithBelowCheckpoint())
+	require.ErrorIs(t, err, errors.ErrStorageError)
+	require.Empty(t, store.created)
+	require.Empty(t, store.spendLane)
+}
+
 // Without a store that takes a list's positions, a list runs as before: no create names a position
 // or a copy.
 func TestBelowCheckpointListWithoutListLanesNamesNoPositions(t *testing.T) {
@@ -596,6 +622,67 @@ func TestBelowCheckpointListReconcilesAStoredChildsCopy(t *testing.T) {
 			if tc.readErr == nil && !tc.unreadable {
 				require.Equal(t, lane.Pack(1, 5), store.spendLane[*child.TxIDChainHash()], "spent with its record's own position")
 			}
+		})
+	}
+}
+
+// strictGroupedMultiStore is groupedLaneRecordingMultiStore under strict lane input: each read of
+// lane positions answers the next of reads, the last one again once they run out.
+type strictGroupedMultiStore struct {
+	*groupedLaneRecordingMultiStore
+	strict    bool
+	reads     []map[chainhash.Hash]uint64
+	readCalls int
+}
+
+func (s *strictGroupedMultiStore) LaneStrict() bool { return s.strict }
+
+func (s *strictGroupedMultiStore) ReadLanePositions(context.Context, []chainhash.Hash) (map[chainhash.Hash]uint64, error) {
+	read := s.reads[min(s.readCalls, len(s.reads)-1)]
+	s.readCalls++
+
+	return read, nil
+}
+
+// Under strict lane input a grouped second wave reads again the parents of a child without a full
+// copy, as its own spend-only call would, and refuses it for one found without a position.
+// Lenient, nothing is read and the child spends.
+func TestBelowCheckpointGroupedWaveChecksParentLanes(t *testing.T) {
+	for _, strict := range []bool{true, false} {
+		t.Run(map[bool]string{true: "strict", false: "lenient"}[strict], func(t *testing.T) {
+			parent := multiTx(t, 1, 1, outsideOutpoint(1))
+			child := multiTx(t, 2, 1, outOf(parent, 0), outsideOutpoint(2))
+
+			recording := &laneRecordingMultiStore{
+				positions: map[chainhash.Hash]uint64{},
+				spendLane: map[chainhash.Hash]uint64{},
+			}
+			store := &strictGroupedMultiStore{
+				groupedLaneRecordingMultiStore: &groupedLaneRecordingMultiStore{laneRecordingMultiStore: recording, t: t},
+				strict:                         strict,
+				// The list's read finds no outside parent; by the second wave one holds no position.
+				reads: []map[chainhash.Hash]uint64{{}, {outsideOutpoint(2).TxID: lane.None}},
+			}
+
+			results, err := DefaultSpendAndCreateMulti(context.Background(), store, UniformSpendAndCreateMultiWidths(2),
+				[]*bt.Tx{parent, child}, 100, WithBelowCheckpoint())
+			require.NoError(t, err)
+			require.Equal(t, MultiTxCreated, results[0].Status)
+
+			_, spent := recording.spendLane[*child.TxIDChainHash()]
+
+			if !strict {
+				require.Zero(t, store.readCalls)
+				require.True(t, spent, "lenient, the child spends")
+				require.NotEqual(t, MultiTxFailed, results[1].Status)
+
+				return
+			}
+
+			require.Equal(t, 2, store.readCalls, "the list's read and the wave's")
+			require.Equal(t, MultiTxFailed, results[1].Status)
+			require.True(t, IsLaneParentMissing(results[1].Err), "%v", results[1].Err)
+			require.False(t, spent, "the refused child is not spent")
 		})
 	}
 }

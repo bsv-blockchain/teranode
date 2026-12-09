@@ -59,6 +59,7 @@ All metrics are CounterVec type with labels: `function` (handler function name),
 | `teranode_blockassembly_block_assembler_candidate_time_clock_skew` | Counter | Mining-candidate polls refused because the parent's median-time-past floor is above the two-hour future bound, so no valid block timestamp exists; a non-zero rate means the local clock is far behind the network and block production has stopped |
 | `teranode_blockassembly_subtree_stored`                       | Histogram | Histogram of subtree stored duration in block assembler                          |
 | `teranode_blockassembly_subtree_store_failed_total`           | Counter   | Subtree stores reported failed, whatever the cause; a request counts once         |
+| `teranode_blockassembly_late_announcement_dropped_total`      | Counter   | Announcements of a stored subtree given up because the notification sender did not take them within a minute; nothing records them, so the subtree is not announced |
 | `teranode_blockassembly_transactions`                         | Gauge     | Number of transactions currently in the block assembler subtree processor        |
 | `teranode_blockassembly_queued_transactions`                  | Gauge     | Number of transactions currently queued in the block assembler subtree processor |
 | `teranode_blockassembly_subtrees`                             | Gauge     | Number of subtrees currently in the block assembler subtree processor            |
@@ -468,6 +469,7 @@ CounterVec metrics use labels: `function` (function name), `error` (error type).
 | `teranode_aerospike_txmeta_set_mined_batch_n`     | Counter    | Number of txmeta set_mined_batch txs done to aerospike map      |
 | `teranode_aerospike_txmeta_set_mined_batch_err_n` | Counter    | Number of txmeta set_mined_batch txs errors to aerospike map    |
 | `teranode_aerospike_expired_preservation_restore_failed` | Counter | Expired preservations whose master could not be restored after a failed child DAH follow-up |
+| `teranode_aerospike_external_output_reads` | CounterVec | External parents the outpoint lookup read from the blob store, by label `path`: `whole` (every whole read, the fallbacks below included), `indexed` (a 2.0 file read by position), `indexed_reread_whole` (read whole after the record could not confirm what was read by position) and `indexed_fault_whole` (read whole after the 2.0 file could not be read by position). The labels overlap, so they do not add up to the reads made. |
 | `teranode_aerospike_longest_chain_restore_failed` | Counter | Longest-chain DAH updates whose master could not be restored after a failed pagination-record write |
 | `teranode_aerospike_utxo_get`                     | Counter    | Number of utxo get calls done to aerospike                      |
 | `teranode_aerospike_utxo_spend`                   | Counter    | Number of utxo spend calls done to aerospike                    |

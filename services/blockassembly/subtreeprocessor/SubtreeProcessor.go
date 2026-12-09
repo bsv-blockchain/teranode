@@ -105,6 +105,7 @@ type NewSubtreeRequest struct {
 
 	answered func(err error)            // set by a StoreQueue: see Answered
 	settled  func(res StoreResult) bool // set by a StoreQueue: see Settled
+	failing  func()                     // set by a StoreQueue: see Failing
 }
 
 // Done tells the processor the work for this request has ended, so the subtree it held
@@ -548,6 +549,12 @@ type SubtreeProcessor struct {
 	// zero when the request did not say. The processor loop sets it around reorgBlocks
 	// and only the processor goroutine reads it.
 	reorgTipSeenAt time.Time
+
+	// reorgPendingD1 is the transactions a fork reorg moved back that the fast path flagged mined and
+	// has not put in the installed subtrees yet: the ones only the lost block had and the pending set
+	// did not. reset() sweeps them next to the installed subtrees, and clears it once it has. Only the
+	// processor goroutine touches it.
+	reorgPendingD1 []chainhash.Hash
 
 	// diskTxMapShadow is the inactive half of the double-buffered disk-backed
 	// currentTxMap, mirroring currentTxMapShadow for the in-memory path. It is
@@ -2033,6 +2040,18 @@ func (stp *SubtreeProcessor) reset(blockHeader *model.BlockHeader, moveBackBlock
 			return err
 		}
 
+		// A failed in-place fork reorg (reorgInPlace) flagged the lost block's transactions mined and has
+		// not put them in the subtrees above yet.
+		for _, hash := range stp.reorgPendingD1 {
+			chunk = append(chunk, hash)
+
+			if len(chunk) == resetSweepChunkSize {
+				if err := markChunk(); err != nil {
+					return err
+				}
+			}
+		}
+
 		if err := markChunk(); err != nil {
 			return err
 		}
@@ -2040,6 +2059,8 @@ func (stp *SubtreeProcessor) reset(blockHeader *model.BlockHeader, moveBackBlock
 		if marked > 0 {
 			stp.logger.Infof("[SubtreeProcessor][reset] marked %d assembly txs as not on longest chain before clearing state", marked)
 		}
+
+		stp.reorgPendingD1 = nil
 	}
 
 	stp.phases.done("mark_assembly")
@@ -4855,7 +4876,7 @@ func (stp *SubtreeProcessor) storeAndAnnounceChainedSubtrees(ctx context.Context
 	// With a store queue the reorg's two calls (wait with no announcement, announce with no wait)
 	// do not send the chain again: it was sent as it was built.
 	if stp.storeQueue != nil && caller == "reorgBlocks" && wait > 0 && skipNotification {
-		return stp.awaitQueuedStores(ctx, caller, deadline)
+		return stp.awaitQueuedStores(ctx, caller, wait, deadline)
 	}
 
 	if stp.storeQueue != nil && caller == "reorgBlocks" && wait == 0 && !skipNotification {
@@ -6330,26 +6351,45 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 	stp.clearStrandedHeld()
 	defer stp.clearStrandedHeld()
 
+	// The in-place fast path (issue 2269) takes the whole move back and forward when it applies. A decline
+	// leaves everything as it found it and falls through to the loops below.
+	slowBackBlocks, slowForwardBlocks := moveBackBlocks, moveForwardBlocks
+
+	var fastMarkOnLongestChain []chainhash.Hash
+
+	if stp.settings.BlockAssembly.ReorgFastPath {
+		fast, fastErr := stp.reorgInPlace(ctx, moveBackBlocks, moveForwardBlocks, moveBackConflicting)
+		if fastErr != nil {
+			return fastErr
+		}
+
+		if fast != nil {
+			slowBackBlocks, slowForwardBlocks = nil, nil
+			movedBackBlockTxMap = fast.movedBack
+			fastMarkOnLongestChain = fast.markOnLongestChain
+		}
+	}
+
 	var reversedBlocks []chainhash.Hash
 
 	// A forward block without subtrees returns before resetSubtreeState, so the step that
 	// resizes the subtrees is the last forward block that has some, or the move-back when none does.
 	resizeStep := -1
 
-	for blockIdx, block := range moveForwardBlocks {
+	for blockIdx, block := range slowForwardBlocks {
 		if block != nil && len(block.Subtrees) > 0 {
 			resizeStep = blockIdx
 		}
 	}
 
-	for i, block := range moveBackBlocks {
+	for i, block := range slowBackBlocks {
 		stp.reportProgressUnlessDone(ctx)
 
 		// move back the block, getting all the transactions in the block and any conflicting hashes
 		// when no forward block has subtrees, nothing after the move-back resizes them, so its last
 		// step builds properly sized subtrees; each move-back rebuilds from a flat list, so the
 		// earlier steps' output is replaced and stays at 1M leaves
-		subtreesNodes, conflictingHashes, err := stp.moveBackBlock(ctx, block, resizeStep < 0 && i == len(moveBackBlocks)-1)
+		subtreesNodes, conflictingHashes, err := stp.moveBackBlock(ctx, block, resizeStep < 0 && i == len(slowBackBlocks)-1)
 		if err != nil {
 			return err
 		}
@@ -6516,7 +6556,7 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 		stp.logger.Warnf("[reorgBlocks] could not retire the forward conflict checklists of %d reversed blocks: %v", len(reversedBlocks), retireErr)
 	}
 
-	if len(moveBackBlocks) > 0 {
+	if len(slowBackBlocks) > 0 {
 		// we've moved back x blocks, we need to set the current block header to the parent of the last block we moved back
 		lastMoveBackBlock := moveBackBlocks[len(moveBackBlocks)-1]
 		parentHeader, _, err := stp.blockchainClient.GetBlockHeader(ctx, lastMoveBackBlock.Header.HashPrevBlock)
@@ -6543,10 +6583,12 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 		rawLosingTxHashes  = make([]chainhash.Hash, 0, 1024)
 	)
 
+	markOnLongestChain = append(markOnLongestChain, fastMarkOnLongestChain...)
+
 	stp.reorgForwardTxMapSubtrees = []chainhash.Hash{}
 	defer func() { stp.reorgForwardTxMapSubtrees = nil }()
 
-	for blockIdx, block := range moveForwardBlocks {
+	for blockIdx, block := range slowForwardBlocks {
 		stp.reportProgressUnlessDone(ctx)
 
 		resizeSubtrees := blockIdx == resizeStep
@@ -6708,7 +6750,9 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 	stp.phases.done("mark_sets")
 
 	// Store the subtrees this reorg built before any longest-chain mark, and announce them only
-	// after the marks (issue 2269, decision 2). With blockassembly_reorgStoreDeadline set, a store
+	// after the marks (issue 2269, decision 2). With blockassembly_storedPrefixTemplate on and
+	// blockassembly_reorgAwaitedSubtrees set, only the first K0 are waited for here; the tail stays
+	// queued and is announced when its store settles. With blockassembly_reorgStoreDeadline set, a store
 	// that failed or did not finish in time fails the reorg here, before anything irreversible
 	// below, and a reset follows (failedForkReorgNeedsReset). At 0 the wait is on ErrChan as before:
 	// an error there still fails the reorg, a write that failed and went to the retry path does not.
@@ -6718,7 +6762,7 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 	// resized them (no forward block has subtrees) the bulk build does not send, so this can be the
 	// first write of every subtree. A send that writes the subtree is settled
 	// when its meta part is too, so a meta failure or its write time counts against the deadline there.
-	if err = stp.storeAndAnnounceChainedSubtrees(ctx, "reorgBlocks", len(stp.chainedSubtrees), true, stp.settings.BlockAssembly.ReorgStoreDeadline); err != nil {
+	if err = stp.storeAndAnnounceChainedSubtrees(ctx, "reorgBlocks", stp.reorgAwaitedSubtrees(), true, stp.settings.BlockAssembly.ReorgStoreDeadline); err != nil {
 		return err
 	}
 
@@ -6749,8 +6793,9 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 
 	stp.phases.done("marks")
 
-	// Announce the subtrees stored above. They are in the store, so the store's Exists path
-	// announces them; nothing waits for it. A failed announcing send (its retention update on the
+	// Announce the subtrees stored above. The awaited ones are in the store, so the store's Exists
+	// path announces them; with K0 the tail is tagged to announce when its queued store settles
+	// (announceChainedSubtrees). Nothing waits for it. A failed announcing send (its retention update on the
 	// Exists path, say) loses that one announcement and is only logged: the awaited send set the
 	// same retention, and a reset is too high a price. Do not put the wait back.
 	if err = stp.storeAndAnnounceChainedSubtrees(ctx, "reorgBlocks", 0, false, 0); err != nil {

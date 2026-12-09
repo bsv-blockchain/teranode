@@ -1,7 +1,9 @@
 package subtreeprocessor
 
 import (
+	"bytes"
 	"context"
+	"io"
 	"sync/atomic"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -35,8 +37,8 @@ type reorgDelta struct {
 // buildUnionSet builds one frozen set of every leaf of the blocks' subtrees, with the
 // reading and bucketing of CreateTransactionMap. The coinbase placeholder is in it once
 // per block, so with several blocks the set has duplicates; Find and IterPositions
-// treat them as one hash.
-func (stp *SubtreeProcessor) buildUnionSet(ctx context.Context, blocks []*model.Block) (*SortedHashSet, error) {
+// treat them as one hash. It also returns the conflicting nodes the subtrees list.
+func (stp *SubtreeProcessor) buildUnionSet(ctx context.Context, blocks []*model.Block) (*SortedHashSet, []chainhash.Hash, error) {
 	subtrees := make(map[chainhash.Hash]int)
 
 	var txCount uint64
@@ -52,12 +54,12 @@ func (stp *SubtreeProcessor) buildUnionSet(ctx context.Context, blocks []*model.
 		}
 	}
 
-	set, _, err := stp.CreateTransactionMap(ctx, subtrees, len(subtrees), txCount)
+	set, conflicting, err := stp.CreateTransactionMap(ctx, subtrees, len(subtrees), txCount)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	return set, nil
+	return set, conflicting, nil
 }
 
 // computeReorgDelta probes every node of the lost blocks against the frozen winners
@@ -104,6 +106,20 @@ func (stp *SubtreeProcessor) computeReorgDelta(ctx context.Context, lost []*mode
 
 			defer func() { _ = reader.Close() }()
 
+			// The stored root leads the file. A file that is another subtree has leaves that could all
+			// be winners', and the lost block's own transactions in this subtree would be dropped.
+			var stored chainhash.Hash
+
+			if _, err = io.ReadFull(reader, stored[:]); err != nil {
+				return errors.NewProcessingError("error reading the root of lost subtree: %s", root.String(), err)
+			}
+
+			if stored != *root {
+				return errors.NewProcessingError("lost subtree does not match its key %s: file was built for %s", root.String(), stored.String())
+			}
+
+			body := io.MultiReader(bytes.NewReader(stored[:]), reader)
+
 			// One bucket keeps the leaves in node order. The subtree's own leaf count is only
 			// read inside the deserializer, so size by the block's average (subtrees are full
 			// but the last), bounded by what a subtree may hold, to skip the append doublings.
@@ -112,7 +128,7 @@ func (stp *SubtreeProcessor) computeReorgDelta(ctx context.Context, lost []*mode
 
 			var conflicting []chainhash.Hash
 
-			if err = deserializeHashesIntoBuckets(reader, func(chainhash.Hash) uint16 { return 0 }, maxSize, &leaves, &conflicting); err != nil {
+			if err = deserializeHashesIntoBuckets(body, func(chainhash.Hash) uint16 { return 0 }, maxSize, &leaves, &conflicting); err != nil {
 				return errors.NewProcessingError("error deserializing lost subtree: %s", root.String(), err)
 			}
 
