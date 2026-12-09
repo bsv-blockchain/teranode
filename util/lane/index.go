@@ -387,13 +387,24 @@ type IndexSnapshot struct {
 }
 
 // resident returns r with its hole data: r itself, or, for a spilled row, the row read back
-// through the overflow.
-func (s *IndexSnapshot) resident(ctx context.Context, r *indexRow) (*indexRow, error) {
+// through the overflow. The reads of one call share one overflowLookupTimeout, counted from the first
+// (spillDeadline).
+func (s *IndexSnapshot) resident(ctx context.Context, r *indexRow, deadline *time.Time) (*indexRow, error) {
 	if !r.spilled {
 		return r, nil
 	}
 
-	return s.over.row(ctx, r, overflowLookupTimeout)
+	return s.over.row(ctx, r, spillWait(deadline))
+}
+
+// spillWait returns how long a call may still wait for spilled rows' reads, starting its
+// overflowLookupTimeout at the first read, so a call that reads nothing never reads the clock.
+func spillWait(deadline *time.Time) time.Duration {
+	if deadline.IsZero() {
+		*deadline = time.Now().Add(overflowLookupTimeout)
+	}
+
+	return time.Until(*deadline)
 }
 
 // IndexStats is the index's size, for the metrics.
@@ -578,8 +589,8 @@ func (s *IndexSnapshot) ViewOfIDs(ids map[uint32]bool) *ChainView {
 }
 
 // Lookup answers whether the chain holds a block that took the packed lane position pos, and
-// which. A pos that is not a valid lane position is not mined. ctx bounds only the wait for reads of
-// spilled rows, beside their own time limit; parsing a row already read finishes.
+// which. A pos that is not a valid lane position is not mined. ctx and overflowLookupTimeout bound how
+// long it waits for spilled rows' reads; the reads themselves run on (Overflow.row).
 func (v *ChainView) Lookup(ctx context.Context, pos uint64) Answer {
 	if !Valid(pos) {
 		return Answer{}
@@ -691,6 +702,29 @@ func (v *ChainView) TakenBefore(ctx context.Context, id uint32) (byRow, byFloor 
 		return 0, 0, false, true
 	}
 
+	var deadline time.Time
+
+	// A row read back once in this call is not read again: a lane split into several rows has
+	// ancestors that overlap more than one of them.
+	var read map[*indexRow]*indexRow
+
+	resident := func(r *indexRow) (*indexRow, error) {
+		if full, ok := read[r]; ok {
+			return full, nil
+		}
+
+		full, err := v.snap.resident(ctx, r, &deadline)
+		if err == nil && r.spilled {
+			if read == nil {
+				read = map[*indexRow]*indexRow{}
+			}
+
+			read[r] = full
+		}
+
+		return full, err
+	}
+
 	for i, own := range b.rows {
 		ls := v.snap.lanes[b.lanes[i]]
 
@@ -698,7 +732,7 @@ func (v *ChainView) TakenBefore(ctx context.Context, id uint32) (byRow, byFloor 
 			continue
 		}
 
-		ownRow, err := v.snap.resident(ctx, own)
+		ownRow, err := resident(own)
 		if err != nil {
 			return 0, 0, true, false
 		}
@@ -719,7 +753,7 @@ func (v *ChainView) TakenBefore(ctx context.Context, id uint32) (byRow, byFloor 
 				continue
 			}
 
-			full, err := v.snap.resident(ctx, r)
+			full, err := resident(r)
 			if err != nil {
 				return 0, 0, true, false
 			}
@@ -748,6 +782,8 @@ func (s *IndexSnapshot) TakenOffMain(ctx context.Context, pos uint64, height uin
 		return false, true
 	}
 
+	var deadline time.Time
+
 	found, unread := false, false
 
 	ls.covering(p, func(r *indexRow) bool {
@@ -760,7 +796,7 @@ func (s *IndexSnapshot) TakenOffMain(ctx context.Context, pos uint64, height uin
 			return true
 		}
 
-		if !s.rowTakes(ctx, r, p, &unread) {
+		if !s.rowTakes(ctx, r, p, &deadline, &unread) {
 			return true
 		}
 
@@ -774,13 +810,13 @@ func (s *IndexSnapshot) TakenOffMain(ctx context.Context, pos uint64, height uin
 
 // rowTakes reports whether row r took p, reading a spilled row back; one that cannot be read sets
 // *unread and reports false.
-func (s *IndexSnapshot) rowTakes(ctx context.Context, r *indexRow, p uint64, unread *bool) bool {
+func (s *IndexSnapshot) rowTakes(ctx context.Context, r *indexRow, p uint64, deadline *time.Time, unread *bool) bool {
 	taken, known := r.takes(p)
 	if known {
 		return taken
 	}
 
-	full, err := s.resident(ctx, r)
+	full, err := s.resident(ctx, r, deadline)
 	if err != nil {
 		*unread = true
 
@@ -817,6 +853,8 @@ func (s *IndexSnapshot) OffMainTaker(ctx context.Context, pos uint64) (id, heigh
 		return 0, 0, false, true
 	}
 
+	var deadline time.Time
+
 	unread := false
 
 	ls.covering(p, func(r *indexRow) bool {
@@ -825,7 +863,7 @@ func (s *IndexSnapshot) OffMainTaker(ctx context.Context, pos uint64) (id, heigh
 		}
 
 		b, loaded := s.blocks[r.blockID]
-		if !loaded || !s.rowTakes(ctx, r, p, &unread) {
+		if !loaded || !s.rowTakes(ctx, r, p, &deadline, &unread) {
 			return true
 		}
 
@@ -1520,37 +1558,59 @@ type laneFold struct {
 	drop map[*indexRow]bool
 }
 
-// foldDue folds the due blocks' rows into copies of their lanes' floors, lowest first. A spilled row
-// is read back when its turn comes and let go once folded, so one read-back row is held at a time
-// beside the cache. It changes nothing in x.
+// foldDue folds the due blocks' rows into copies of their lanes' floors, lowest first. A block with
+// spilled rows is read once, past the cache, and its rows let go once folded, so one block's read
+// rows are held at a time. It changes nothing in x.
 func (x *Index) foldDue(due []*indexBlockState) (map[uint8]*laneFold, error) {
 	folds := map[uint8]*laneFold{}
 
 	for _, b := range due {
-		for i, r := range b.rows {
-			l := b.lanes[i]
-
-			f, ok := folds[l]
-			if !ok {
-				f = &laneFold{fl: x.floorToFold(l), drop: map[*indexRow]bool{}}
-				folds[l] = f
-			}
-
-			full := r
-
-			if r.spilled {
-				var err error
-				if full, err = x.over.row(context.Background(), r, x.over.timeout); err != nil {
-					return nil, errors.NewProcessingError("lane index: folding block %d", b.ID, err)
-				}
-			}
-
-			f.fl.fold(full)
-			f.drop[r] = true
+		if err := x.foldBlock(b, folds); err != nil {
+			return nil, errors.NewProcessingError("lane index: folding block %d", b.ID, err)
 		}
 	}
 
 	return folds, nil
+}
+
+// foldBlock folds block b's rows into folds, reading the block's rows once if any of b's are spilled.
+func (x *Index) foldBlock(b *indexBlockState, folds map[uint8]*laneFold) error {
+	var read []MapRow
+
+	if slices.ContainsFunc(b.rows, func(r *indexRow) bool { return r.spilled }) {
+		rows, release, _, err := x.over.blockRows(b.ID)
+		if err != nil {
+			return err
+		}
+
+		defer release()
+
+		read = rows
+	}
+
+	for i, r := range b.rows {
+		l := b.lanes[i]
+
+		f, ok := folds[l]
+		if !ok {
+			f = &laneFold{fl: x.floorToFold(l), drop: map[*indexRow]bool{}}
+			folds[l] = f
+		}
+
+		full := r
+
+		if r.spilled {
+			var err error
+			if full, err = pick(r, read); err != nil {
+				return err
+			}
+		}
+
+		f.fl.fold(full)
+		f.drop[r] = true
+	}
+
+	return nil
 }
 
 // commitFold marks the due blocks folded and gives each lane its folded floor and the rows left.

@@ -109,6 +109,21 @@ func (s *Service) startLanePass() {
 	s.laneBudgetLogged.Store(false)
 }
 
+// judgeContext is the context of the pass's judging: the store's, ended at the pass's judging deadline,
+// so a lookup that waits for a spilled row's read stops there.
+func (l *laneShadow) judgeContext() (context.Context, context.CancelFunc) {
+	parent := l.s.ctx
+	if parent == nil {
+		parent = context.Background()
+	}
+
+	if deadline := l.s.laneJudgeDeadline.Load(); deadline != nil {
+		return context.WithDeadline(parent, *deadline)
+	}
+
+	return context.WithCancel(parent)
+}
+
 // overBudget reports whether the pass's judging budget is spent, logging it once a pass. A chunk
 // processed before the service's first pass has no budget; after that, the last pass's deadline holds.
 func (l *laneShadow) overBudget() bool {
@@ -561,8 +576,11 @@ func (l *laneShadow) run() {
 
 	var unmined []laneSlotCheck
 
+	ctx, cancel := l.judgeContext()
+	defer cancel()
+
 	for i := range masters {
-		_, s := l.judge.JudgeSpender(masters[i].today, &masters[i].c)
+		_, s := l.judge.JudgeSpender(ctx, masters[i].today, &masters[i].c)
 
 		if s != nil && s.Output != lanereader.UnknownOutput && lane.Valid(s.Pos) {
 			c := laneSlotCheck{parent: masters[i].c.Parent, output: s.Output, pos: s.Pos}

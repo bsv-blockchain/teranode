@@ -1634,7 +1634,7 @@ func TestSeededParentsThroughTheLaneReaderAndPruner(t *testing.T) {
 	defer judge.Done()
 
 	verdict := func(c lanereader.PruneCandidate) lanereader.PruneVerdict {
-		return judge.Judge(lanereader.TodayDelete, &c)
+		return judge.Judge(context.Background(), lanereader.TodayDelete, &c)
 	}
 
 	require.Equal(t, lanereader.PruneVerdict{Lanes: lanereader.PruneDelete, Reason: lanereader.ReasonSettled},

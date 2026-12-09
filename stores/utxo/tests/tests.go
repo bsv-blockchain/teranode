@@ -2990,7 +2990,7 @@ func ReverseKeepsTheWinnerWhenTheCounterHasNoBody(t *testing.T, db utxostore.Sto
 // block on the main chain.
 type stuckFlagLaneRows map[uint64]bool
 
-func (r stuckFlagLaneRows) MinedOnMainChain(pos uint64) (bool, string) {
+func (r stuckFlagLaneRows) MinedOnMainChain(_ context.Context, pos uint64) (bool, string) {
 	if r[pos] {
 		return true, ""
 	}

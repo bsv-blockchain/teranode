@@ -904,7 +904,7 @@ func TestQuickValidatedBlockCommit(t *testing.T) {
 		defer judge.Done()
 
 		// a0 is spent by a1, both in the quick-validated block.
-		verdict := judge.Judge(lanereader.TodayDelete, &lanereader.PruneCandidate{
+		verdict := judge.Judge(context.Background(), lanereader.TodayDelete, &lanereader.PruneCandidate{
 			ParentPos: positions[0],
 			Spenders:  []lanereader.PruneSpender{{Pos: positions[1]}},
 		})

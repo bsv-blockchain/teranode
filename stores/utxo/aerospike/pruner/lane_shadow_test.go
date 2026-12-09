@@ -855,7 +855,7 @@ func TestLaneCountRuleMatchesTheUtxosRule(t *testing.T) {
 		counted.Spenders, ok = appendSlotPositions(nil, 0, spent, positions)
 		require.True(t, ok)
 
-		want, got := judge.Judge(lanereader.TodayDelete, &old), judge.Judge(lanereader.TodayDelete, &counted)
+		want, got := judge.Judge(context.Background(), lanereader.TodayDelete, &old), judge.Judge(context.Background(), lanereader.TodayDelete, &counted)
 		require.Equal(t, want.Lanes, got.Lanes, "record %d: %v", n, utxos)
 
 		if want.Reason != got.Reason {
@@ -1277,6 +1277,12 @@ func TestLaneShadowStopsJudgingOnceThePassBudgetIsSpent(t *testing.T) {
 	laneJudgePassBudget = time.Minute
 	svc.startLanePass()
 	require.False(t, svc.laneBudgetLogged.Load(), "a new pass logs its own budget")
+
+	judgeCtx, cancel := (&laneShadow{s: svc}).judgeContext()
+	ends, hasDeadline := judgeCtx.Deadline()
+	cancel()
+	require.True(t, hasDeadline)
+	require.True(t, ends.Equal(*svc.laneJudgeDeadline.Load()), "a lookup waiting on a spilled row stops at the pass's deadline")
 
 	svc.laneJudgeDeadline.Store(nil)
 	svc.batchOperateFn = func(_ *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) error {

@@ -135,7 +135,7 @@ func (j *turningJudge) Basis() string { return StuckFlagBasisBlockIDs }
 
 type fakeRows map[uint64]bool
 
-func (r fakeRows) MinedOnMainChain(pos uint64) (bool, string) {
+func (r fakeRows) MinedOnMainChain(_ context.Context, pos uint64) (bool, string) {
 	if r[pos] {
 		return true, ""
 	}

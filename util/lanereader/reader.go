@@ -269,7 +269,7 @@ func (r *Reader) MainView() *lane.ChainView {
 // (and on a nil Reader), "no_position" for an invalid position, "not_loaded" when a row spilled past
 // the index's budget could not be read back, "not_mined" otherwise. The stuck-flag
 // check judges by it at rows and lanes (utxo.RowJudge).
-func (r *Reader) MinedOnMainChain(pos uint64) (mined bool, reason string) {
+func (r *Reader) MinedOnMainChain(ctx context.Context, pos uint64) (mined bool, reason string) {
 	v := r.MainView()
 	if v == nil {
 		return false, "not_ready"
@@ -279,7 +279,7 @@ func (r *Reader) MinedOnMainChain(pos uint64) (mined bool, reason string) {
 		return false, "no_position"
 	}
 
-	switch a := v.Lookup(context.Background(), pos); {
+	switch a := v.Lookup(ctx, pos); {
 	case a.Via == lane.ViaUnread:
 		return false, "not_loaded"
 	case !a.Mined:

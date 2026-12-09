@@ -2,8 +2,11 @@ package lane
 
 import (
 	"context"
+	"math/rand/v2"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -991,4 +994,275 @@ func TestIndexCoinbaseLaneWithForksAndOutOfOrderIDs(t *testing.T) {
 	v = c.main()
 	require.Equal(t, Answer{Mined: true, Via: ViaFloor}, v.Lookup(context.Background(), CoinbasePosition(15)))
 	require.Equal(t, Answer{}, v.Lookup(context.Background(), CoinbasePosition(14)), "below the floor, the rival block's coinbase stays listed")
+}
+
+// TestIndexSpilledAnswersAsHeld checks that an index that spills past its budget answers every question
+// as one that holds every row, before and after the spilled rows fold, at every budget.
+func TestIndexSpilledAnswersAsHeld(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		budget uint64
+	}{
+		{"zero", 0},
+		{"one row", 200},
+		{"everything", 1 << 30},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ref := newTestChain(t, 3)
+			c := newSpillChain(t, 3, tc.budget)
+
+			overflowChain(t, ref.add)
+			overflowChain(t, c.add)
+
+			compare := func(tip uint32) {
+				ref.tip(tip)
+				c.tip(tip)
+
+				refSnap, snap := ref.idx.Snapshot(), c.idx.Snapshot()
+				require.LessOrEqual(t, snap.Stats().HoleBytes, tc.budget)
+				require.Equal(t, ref.idx.recountHoleBytes(), ref.idx.heldHoleBytes)
+				require.Equal(t, c.idx.recountHoleBytes(), c.idx.heldHoleBytes)
+
+				// The fork block is forgotten once the floors pass its height; the main chain then
+				// stands in for it.
+				refFork, refOK := refSnap.ViewFrom(blockHash(103))
+				fork, ok := snap.ViewFrom(blockHash(103))
+				require.Equal(t, refOK, ok)
+
+				if !ok {
+					refFork, fork = refSnap.Main(), snap.Main()
+				}
+
+				for _, l := range []uint8{3, 4, 5} {
+					for p := uint64(1); p <= 2200; p++ {
+						pos := Pack(l, p)
+						require.Equal(t, refSnap.Main().Lookup(context.Background(), pos), snap.Main().Lookup(context.Background(), pos), "lane %d position %d on the main chain", l, p)
+						require.Equal(t, refFork.Lookup(context.Background(), pos), fork.Lookup(context.Background(), pos), "lane %d position %d on the fork", l, p)
+
+						refTaken, _ := refSnap.TakenOffMain(context.Background(), pos, 3)
+						taken, judged := snap.TakenOffMain(context.Background(), pos, 3)
+						require.True(t, judged)
+						require.Equal(t, refTaken, taken)
+
+						refID, refHeight, refOK, _ := refSnap.OffMainTaker(context.Background(), pos)
+						id, height, ok, judged := snap.OffMainTaker(context.Background(), pos)
+						require.True(t, judged)
+						require.Equal(t, []any{refID, refHeight, refOK}, []any{id, height, ok})
+					}
+				}
+
+				for _, id := range []uint32{2, 3, 5, 6, 103} {
+					refRow, refFloor, refHas, _ := refFork.TakenBefore(context.Background(), id)
+					byRow, byFloor, has, judged := fork.TakenBefore(context.Background(), id)
+					require.True(t, judged)
+					require.Equal(t, []any{refRow, refFloor, refHas}, []any{byRow, byFloor, has}, "block %d", id)
+				}
+			}
+
+			compare(3)
+
+			if tc.budget == 0 {
+				require.Positive(t, c.idx.Snapshot().Stats().Spilled)
+			}
+
+			if tc.budget == 1<<30 {
+				require.Zero(t, c.idx.Snapshot().Stats().Spilled)
+				require.Zero(t, c.over.Stats().Loads, "nothing spilled, nothing read")
+			}
+
+			// Blocks 1 to 3 fold, spilled rows included, so the floor must read them back.
+			compare(6)
+			require.Equal(t, uint32(3), c.idx.Snapshot().AnchorHeight())
+		})
+	}
+}
+
+// TestIndexSpillKeepsTheNewestRows checks that the index spills its oldest rows first, so the newest
+// block's rows stay in memory and answer without a read; that rows filled late spill too; and that a
+// published snapshot keeps the rows it held.
+func TestIndexSpillKeepsTheNewestRows(t *testing.T) {
+	newest := holed(t, 3, 2_001, 3_000)
+
+	ir, err := loadRow(3, newest[0])
+	require.NoError(t, err)
+
+	oneBlock := ir.holeBytes()
+
+	c := newSpillChain(t, 100, oneBlock)
+	c.add(1, 0, 1, holed(t, 3, 1, 1_000))
+	c.add(2, 1, 2, holed(t, 3, 1_001, 2_000))
+	c.tip(2)
+
+	held := c.idx.Snapshot()
+
+	c.add(3, 2, 3, newest)
+	c.tip(3)
+
+	snap := c.idx.Snapshot()
+	require.Equal(t, 2, snap.Stats().Spilled)
+	require.Equal(t, oneBlock, snap.Stats().HoleBytes)
+
+	require.False(t, c.main().Lookup(context.Background(), Pack(3, 2_016)).Mined)
+	require.Zero(t, c.store.readsOf(3), "the newest block's row is held")
+
+	require.False(t, c.main().Lookup(context.Background(), Pack(3, 16)).Mined)
+	require.Equal(t, 1, c.store.readsOf(1), "the oldest block's row was spilled")
+
+	_, _, _, judged := held.Main().TakenBefore(context.Background(), 2)
+	require.True(t, judged)
+	require.Zero(t, c.store.readsOf(2), "the snapshot published before block 2 spilled still holds its row")
+
+	c.add(4, 3, 4)
+	got, err := c.idx.FillRows(4, holed(t, 3, 3_001, 4_000))
+	require.NoError(t, err)
+	require.True(t, got)
+	c.idx.Publish()
+	require.Equal(t, 3, c.idx.Snapshot().Stats().Spilled, "rows filled late push block 3's out")
+	require.Equal(t, c.idx.recountHoleBytes(), c.idx.heldHoleBytes)
+}
+
+// TestIndexSpilledReadFailsOffTheMainChain checks the fork-side questions when a fork block's spilled
+// row cannot be read back.
+func TestIndexSpilledReadFailsOffTheMainChain(t *testing.T) {
+	c := newSpillChain(t, 100, 0)
+	c.add(1, 0, 1)
+	c.add(2, 1, 2, holed(t, 3, 1, 100))
+	c.add(102, 1, 2, holed(t, 3, 1, 100))
+	c.tip(2)
+
+	c.store.fail.Store(true)
+
+	taken, judged := c.idx.Snapshot().TakenOffMain(context.Background(), Pack(3, 30), 2)
+	require.False(t, taken)
+	require.False(t, judged)
+
+	_, _, ok, judged := c.idx.Snapshot().OffMainTaker(context.Background(), Pack(3, 30))
+	require.False(t, ok)
+	require.False(t, judged)
+
+	_, _, ok, judged = c.idx.Snapshot().OffMainTaker(context.Background(), Pack(3, 5))
+	require.True(t, ok, "below the first hole the entry answers")
+	require.True(t, judged)
+}
+
+// TestIndexSpilledSplitBacklogRows checks a backlog block whose lane splits into several rows, as one past
+// MaxRowHoleDataBytes does, under a budget smaller than any of them: each row reads back by its own
+// first position and answers as the held block does.
+func TestIndexSpilledSplitBacklogRows(t *testing.T) {
+	rng := rand.New(rand.NewPCG(7, 8))
+	taken := roaring64.New()
+
+	for p := uint64(1); p <= 400_000; p++ {
+		if rng.IntN(2) == 0 {
+			taken.Add(p)
+		}
+	}
+
+	// A split limit of 16 KB, one Roaring container a row, gives the several rows a 64 MB limit gives
+	// a design-rate backlog block.
+	rows, err := buildMapRows(3, taken, 16<<10)
+	require.NoError(t, err)
+	require.Greater(t, len(rows), 4)
+
+	ref := newTestChain(t, 100)
+	c := newSpillChain(t, 100, 1<<10)
+
+	for _, add := range []func(id, parent, height uint32, rows ...[]MapRow){ref.add, c.add} {
+		add(1, 0, 1, rows)
+	}
+
+	ref.tip(1)
+	c.tip(1)
+	require.Equal(t, len(rows), c.idx.Snapshot().Stats().Spilled)
+
+	// Parents in rising order: each row is read once, then serves every parent in it.
+	for p := uint64(1); p <= 400_010; p += 1 + uint64(rng.IntN(40)) {
+		require.Equal(t, ref.main().Lookup(context.Background(), Pack(3, p)), c.main().Lookup(context.Background(), Pack(3, p)), "position %d", p)
+	}
+
+	require.Equal(t, len(rows), c.store.readsOf(1), "one read per row")
+	require.Equal(t, uint64(0), c.over.Stats().Failures)
+
+	// Folding the block reads it once for all its spilled rows, past the lookups' cache.
+	f := newSpillChain(t, 1, 1<<10)
+	f.add(1, 0, 1, rows)
+	f.tip(1)
+	f.add(2, 1, 2)
+	f.tip(2)
+	require.Equal(t, uint32(1), f.idx.Snapshot().AnchorHeight())
+	require.Equal(t, 1, f.store.readsOf(1))
+	require.Equal(t, OverflowStats{}, f.over.Stats())
+
+	// A block whose rows all overlap one spilled ancestor row reads that row once per TakenBefore.
+	dup := newSpillChain(t, 100, 1<<10)
+	dupRef := newTestChain(t, 100)
+
+	for _, add := range []func(id, parent, height uint32, rows ...[]MapRow){dupRef.add, dup.add} {
+		add(1, 0, 1, holed(t, 3, 1, 400_010))
+		add(2, 1, 2, rows)
+	}
+
+	dupRef.tip(2)
+	dup.tip(2)
+
+	refRow, refFloor, _, _ := dupRef.main().TakenBefore(context.Background(), 2)
+	byRow, byFloor, _, judged := dup.main().TakenBefore(context.Background(), 2)
+	require.True(t, judged)
+	require.Equal(t, []uint64{refRow, refFloor}, []uint64{byRow, byFloor})
+	require.Positive(t, byRow)
+	require.Equal(t, 1, dup.store.readsOf(1), "block 1's row read once for all of block 2's rows")
+}
+
+// TestIndexSpilledReadsShareOneWait checks that one TakenBefore's spilled-row reads share one
+// overflowLookupTimeout: three 800 ms reads outlast it, so the count cannot be judged.
+func TestIndexSpilledReadsShareOneWait(t *testing.T) {
+	c := newSpillChain(t, 100, 0)
+	c.add(1, 0, 1, holed(t, 3, 1, 100))
+	c.add(2, 1, 2, holed(t, 3, 50, 150))
+	c.add(3, 2, 3, holed(t, 3, 90, 200))
+	c.tip(3)
+	require.Equal(t, 3, c.idx.Snapshot().Stats().Spilled)
+
+	c.store.delay.Store(int64(800 * time.Millisecond))
+
+	start := time.Now()
+	_, _, _, judged := c.main().TakenBefore(context.Background(), 3)
+	require.False(t, judged)
+	require.Less(t, time.Since(start), overflowLookupTimeout+500*time.Millisecond)
+}
+
+// TestIndexSpilledLookupsBesideWriters runs lookups of spilled rows beside a writer adding blocks
+// and moving the tip, for the race detector.
+func TestIndexSpilledLookupsBesideWriters(t *testing.T) {
+	c := newSpillChain(t, 5, 0)
+	c.add(1, 0, 1, holed(t, 3, 1, 1_000))
+	c.tip(1)
+
+	var (
+		wg   sync.WaitGroup
+		stop atomic.Bool
+	)
+
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+
+		go func() {
+			defer wg.Done()
+
+			for p := uint64(1); !stop.Load(); p = p%30_000 + 1 {
+				c.idx.Snapshot().Main().Lookup(context.Background(), Pack(3, p))
+			}
+		}()
+	}
+
+	for h := uint32(2); h <= 30; h++ {
+		c.add(h, h-1, h, holed(t, 3, uint64(h-1)*1_000+1, uint64(h)*1_000))
+		c.tip(h)
+	}
+
+	stop.Store(true)
+	wg.Wait()
+
+	require.Equal(t, uint32(25), c.idx.Snapshot().AnchorHeight())
+	require.Equal(t, Answer{}, c.main().Lookup(context.Background(), Pack(3, 11)), "a hole of a folded spilled row")
 }

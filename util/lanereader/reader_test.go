@@ -2477,17 +2477,17 @@ func TestReaderCountsNotReadyWhileItConnects(t *testing.T) {
 func TestReaderMinedOnMainChain(t *testing.T) {
 	r := newReader(ulogger.TestLogger{}, nil, lane.DefaultSettleDepth)
 
-	mined, reason := r.MinedOnMainChain(lane.Pack(3, 2))
+	mined, reason := r.MinedOnMainChain(context.Background(), lane.Pack(3, 2))
 	require.False(t, mined)
 	require.Equal(t, "not_ready", reason, "no index yet")
 
-	mined, reason = r.MinedOnMainChain(lane.None)
+	mined, reason = r.MinedOnMainChain(context.Background(), lane.None)
 	require.False(t, mined)
 	require.Equal(t, "not_ready", reason, "no index yet, whatever the position")
 
 	var none *Reader
 
-	mined, reason = none.MinedOnMainChain(lane.None)
+	mined, reason = none.MinedOnMainChain(context.Background(), lane.None)
 	require.False(t, mined)
 	require.Equal(t, "not_ready", reason, "a nil Reader")
 
@@ -2497,15 +2497,87 @@ func TestReaderMinedOnMainChain(t *testing.T) {
 	require.NoError(t, idx.SetTip(benchBlockHash(1)))
 	r.idx.Store(idx)
 
-	mined, reason = r.MinedOnMainChain(lane.Pack(3, 2))
+	mined, reason = r.MinedOnMainChain(context.Background(), lane.Pack(3, 2))
 	require.True(t, mined)
 	require.Empty(t, reason)
 
-	mined, reason = r.MinedOnMainChain(lane.Pack(3, 9))
+	mined, reason = r.MinedOnMainChain(context.Background(), lane.Pack(3, 9))
 	require.False(t, mined)
 	require.Equal(t, "not_mined", reason)
 
-	mined, reason = r.MinedOnMainChain(lane.None)
+	mined, reason = r.MinedOnMainChain(context.Background(), lane.None)
 	require.False(t, mined)
 	require.Equal(t, "no_position", reason)
+}
+
+// TestUnreadRowCannotJudge: a spilled row whose hole data cannot be read back, because the store
+// refuses or the caller is done, makes the pruner, the shadow comparisons and the stuck-flag check
+// answer "cannot judge", never mined or unmined.
+func TestUnreadRowCannotJudge(t *testing.T) {
+	t.Cleanup(func() { current.Store(nil) })
+
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	for _, tc := range []struct {
+		name    string
+		refuses bool
+		ctx     context.Context
+	}{
+		{name: "the store refuses the read", refuses: true, ctx: context.Background()},
+		{name: "the caller is done before the read", ctx: cancelled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newPruneIndex(t, 100).at(150, laneRows(t, 7, 500)).at(250, laneRows(t, 9, 39, 41, 42)).fork(5000, 249, 250, laneRows(t, 11, 60, 62))
+			p.over = lane.NewOverflow(0, func(_ context.Context, id uint32) ([]lane.MapRow, error) {
+				if tc.refuses {
+					return nil, errors.NewServiceError("the blockchain service is down")
+				}
+
+				return p.rowsOf(id), nil
+			}, time.Second)
+
+			r := p.build(300)
+			current.Store(r)
+
+			// 41 is above the row's first hole, 40, so the lookup needs the spilled hole data.
+			require.Equal(t, lane.Answer{Via: lane.ViaUnread}, r.MainView().Lookup(tc.ctx, lane.Pack(9, 41)))
+
+			requireCounted(t, ReaderValidator, KindNotLoaded, lane.ViaUnread, func() {
+				r.CompareHeight(tc.ctx, ReaderValidator, spenderHash, lane.Pack(9, 41), false, 0)
+			})
+
+			// Today says mined at 250; the main chain has no row, and the fork block at 250 cannot be read.
+			requireCounted(t, ReaderValidator, KindNotLoaded, lane.ViaUnread, func() {
+				r.CompareHeight(tc.ctx, ReaderValidator, spenderHash, lane.Pack(11, 62), true, 250)
+			})
+
+			requireCounted(t, ReaderBlockParent, KindNotLoaded, lane.ViaUnread, func() {
+				r.CompareBlocks(tc.ctx, ReaderBlockParent, r.MainView(), spenderHash, lane.Pack(9, 41), []uint32{250})
+			})
+
+			requireCounted(t, ReaderBlockDuplicate, KindNotLoaded, lane.ViaUnread, func() {
+				r.compareDuplicates(tc.ctx, r.MainView(), KindNotReady, spenderHash, 250, false)
+			})
+
+			// Below the first hole the entry answers without a read.
+			require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaRow, BlockID: 250, Height: 250}, r.MainView().Lookup(tc.ctx, lane.Pack(9, 39)))
+
+			j := r.PruneJudge(PruneStoreUtxoset, 288)
+			unread := testutil.ToFloat64(prometheusLanePrunerLookups.WithLabelValues(PruneStoreUtxoset, lane.ViaUnread.String()))
+			require.Equal(t, PruneVerdict{PruneCannotJudge, ReasonNotLoaded}, j.Judge(tc.ctx, TodayDelete, candidate(lane.Pack(7, 500), lane.Pack(9, 41))))
+			require.Equal(t, PruneVerdict{PruneCannotJudge, ReasonNotLoaded}, j.Judge(tc.ctx, TodayDelete, candidate(lane.Pack(7, 500), lane.Pack(11, 62))), "only a fork block took it, and its row cannot be read")
+			j.Done()
+			require.Equal(t, unread+2, testutil.ToFloat64(prometheusLanePrunerLookups.WithLabelValues(PruneStoreUtxoset, lane.ViaUnread.String())))
+
+			mined, reason := r.MinedOnMainChain(tc.ctx, lane.Pack(9, 41))
+			require.False(t, mined)
+			require.Equal(t, "not_loaded", reason)
+
+			if !tc.refuses {
+				require.Equal(t, []uint64{0, 0}, []uint64{p.over.Stats().Loads, p.over.Stats().Failures}, "a caller that is done neither reads nor marks a row failed")
+				require.True(t, r.MainView().Lookup(context.Background(), lane.Pack(9, 41)).Mined, "the row reads back for a caller with time")
+			}
+		})
+	}
 }

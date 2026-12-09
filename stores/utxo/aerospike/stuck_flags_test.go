@@ -42,7 +42,7 @@ func (c stuckChain) CheckBlockIsInCurrentChain(_ context.Context, blockIDs []uin
 // stuckRows is the lane index the rows judgement reads: the positions mined on the main chain.
 type stuckRows map[uint64]bool
 
-func (r stuckRows) MinedOnMainChain(pos uint64) (bool, string) {
+func (r stuckRows) MinedOnMainChain(_ context.Context, pos uint64) (bool, string) {
 	return r[pos], utxo.StuckFlagNotMined
 }
 

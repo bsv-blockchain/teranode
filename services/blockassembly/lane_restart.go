@@ -542,7 +542,7 @@ func runLaneRestartDryRun(ctx context.Context, deps laneRestartDeps, t *laneRest
 
 	res.stats, err = deps.window.ReadLaneWindow(ctx, res.window, func(batch []utxo.LaneWindowRecord) error {
 		for i := range batch {
-			res.records[j.judge(&batch[i])]++
+			res.records[j.judge(ctx, &batch[i])]++
 		}
 
 		return nil
@@ -618,8 +618,8 @@ func (j *laneJudge) capped(pos uint64) bool {
 }
 
 // judge judges one record and notes it in the sample.
-func (j *laneJudge) judge(rec *utxo.LaneWindowRecord) string {
-	outcome := j.outcome(rec)
+func (j *laneJudge) judge(ctx context.Context, rec *utxo.LaneWindowRecord) string {
+	outcome := j.outcome(ctx, rec)
 
 	if rec.NotMaster || rec.Missing || !laneSampled(rec.Hash, j.t.rate) {
 		return outcome
@@ -642,7 +642,7 @@ func (j *laneJudge) judge(rec *utxo.LaneWindowRecord) string {
 	return outcome
 }
 
-func (j *laneJudge) outcome(rec *utxo.LaneWindowRecord) string {
+func (j *laneJudge) outcome(ctx context.Context, rec *utxo.LaneWindowRecord) string {
 	switch {
 	case rec.NotMaster:
 		return laneRecNotMaster
@@ -656,7 +656,7 @@ func (j *laneJudge) outcome(rec *utxo.LaneWindowRecord) string {
 		return laneRecConflicting
 	}
 
-	a := j.view.Lookup(context.Background(), rec.LanePosition)
+	a := j.view.Lookup(ctx, rec.LanePosition)
 
 	switch {
 	case a.Via == lane.ViaUnread:

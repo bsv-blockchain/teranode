@@ -231,7 +231,7 @@ type ChainChecker interface {
 // LaneRowLookup answers whether a lane position is mined on the main chain from the process's lane
 // index (lanereader.Reader.MinedOnMainChain).
 type LaneRowLookup interface {
-	MinedOnMainChain(pos uint64) (mined bool, reason string)
+	MinedOnMainChain(ctx context.Context, pos uint64) (mined bool, reason string)
 }
 
 // BlockIDJudge judges from the record's mined block list, at off and shadow: mined on the main chain
@@ -272,12 +272,12 @@ type RowJudge struct {
 }
 
 // MinedOnMainChain implements StuckFlagJudge.
-func (j RowJudge) MinedOnMainChain(_ context.Context, state *StuckFlagState) (bool, string, error) {
+func (j RowJudge) MinedOnMainChain(ctx context.Context, state *StuckFlagState) (bool, string, error) {
 	if j.Rows == nil {
 		return false, StuckFlagNotReady, nil
 	}
 
-	mined, reason := j.Rows.MinedOnMainChain(state.LanePosition)
+	mined, reason := j.Rows.MinedOnMainChain(ctx, state.LanePosition)
 
 	return mined, reason, nil
 }

@@ -336,11 +336,9 @@ func BenchmarkIndexLookupDesignRateScattered(b *testing.B) {
 	(&benchIndex{idx: idx, lookups: lookups, heapUnit: "heap-MB/row", heapDivisor: blocks, over: over, store: store}).run(b)
 }
 
-// BenchmarkIndexLookupOverBudget times a lookup on mainnet's backlog shape, nine rows overlapping,
-// under a budget of 1 MiB, a third of the hole data the two days hold: most rows are spilled, and a
-// lookup at or above a spilled row's first hole reads it back through the cache of a quarter of the
-// budget. The store is in memory, so the time is the cache and the parse, not a database read;
-// reads/op is how often a lookup read a row back.
+// BenchmarkIndexLookupOverBudget times a lookup on mainnet's backlog shape under a 1 MiB budget, a
+// third of its hole data, so most rows are spilled and read back through the cache. The store is in
+// memory: the time is the cache and the parse, and reads/op how often a lookup read a row back.
 func BenchmarkIndexLookupOverBudget(b *testing.B) {
 	takes, sample := mainnetShape(1_430, 9)
 	buildBenchIndexUnder(b, 1<<20, takes, sample).run(b)

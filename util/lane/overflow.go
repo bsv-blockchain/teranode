@@ -21,17 +21,18 @@ import (
 // tests the cached bitmap until the cache drops it for rows read since. Rows are insert-only, so a
 // cached bitmap never goes stale.
 //
-// A read that fails answers "cannot judge" (ViaUnread): never settled, never taken. A row the store
-// refused, or whose rows do not match its entry, is not read again for up to overflowRetryAfter while
-// the bounded table of failures holds it, so a blockchain service that refuses costs about one failed
-// read per row, not one per parent. A read that times out is tried again by the next lookup.
+// A read that fails answers "cannot judge" (ViaUnread): never settled, never taken. The read runs on
+// its own, apart from the lookups waiting for it, so its failure is the store's: a refusal, no answer
+// within the overflow's timeout, or rows that do not match the entry. Such a row is not read again for
+// up to overflowRetryAfter while the bounded table of failures holds it, so a failing blockchain
+// service costs about one read per row, not one per parent.
 
 // OverflowRead reads every map row of a block, as the blockchain client's LaneMapRows does.
 type OverflowRead func(ctx context.Context, blockID uint32) ([]MapRow, error)
 
 const (
-	// overflowReadsAtOnce bounds the reads running at once, and so the rows read but not yet parsed:
-	// a read returns every row of its block.
+	// overflowReadsAtOnce bounds the reads running at once, lookups' and folds' together, and so the
+	// blocks' rows read but not yet parsed or folded: a read returns every row of its block.
 	overflowReadsAtOnce = 2
 	// overflowRetryAfter is how long a row whose read failed answers "cannot judge" without a read.
 	overflowRetryAfter = 5 * time.Second
@@ -39,8 +40,8 @@ const (
 	// one whose retry comes first.
 	overflowMaxFailed = 1_024
 	// overflowLookupTimeout bounds how long a lookup waits for spilled rows' reads: the validator's
-	// comparison waits for it. Converting and parsing rows that arrived in time come on top. A fold
-	// waits the overflow's own timeout.
+	// comparison waits for it. The read itself goes on for up to the overflow's own timeout, and a
+	// fold waits that long.
 	overflowLookupTimeout = 2 * time.Second
 )
 
@@ -124,15 +125,15 @@ func (o *Overflow) Stats() OverflowStats {
 	return OverflowStats{Hits: o.hits.Load(), Loads: o.loads.Load(), Failures: o.failures.Load(), Skips: o.skips.Load(), CachedBytes: cached}
 }
 
-// errOverflowNoTime is row's answer to a caller with no time left to wait.
+// errOverflowNoTime is row's answer to a caller with no time left to wait, or already done.
 var errOverflowNoTime = errors.NewProcessingError("lane index: no time left to read a spilled row")
 
 // errOverflowRecent is row's answer for a row whose read failed within overflowRetryAfter.
 var errOverflowRecent = errors.NewProcessingError("lane index: this row's hole data could not be read moments ago")
 
-// row returns the spilled row r with its hole data, from the cache or read from the store. wait bounds
-// a joiner's wait and the context of the read; the first caller also converts and parses the rows the
-// read returned, which can take it past wait. Lookups of one row share one read.
+// row returns the spilled row r with its hole data, from the cache or read from the store. Lookups of
+// one row share one read, which runs on its own for up to the overflow's timeout whoever started it;
+// each caller waits for it only until its own wait or context ends.
 func (o *Overflow) row(ctx context.Context, r *indexRow, wait time.Duration) (*indexRow, error) {
 	key := rowKey{blockID: r.blockID, lane: r.lane, first: r.first}
 
@@ -153,36 +154,49 @@ func (o *Overflow) row(ctx context.Context, r *indexRow, wait time.Duration) (*i
 		return nil, errOverflowRecent
 	}
 
-	// A lookup out of time, or whose caller is done, neither reads nor marks the row failed.
+	// A caller with no time left, or already done, starts no read.
 	if wait <= 0 || ctx.Err() != nil {
 		o.mu.Unlock()
 
 		return nil, errOverflowNoTime
 	}
 
-	if f, ok := o.inflight[key]; ok {
-		o.mu.Unlock()
+	f, ok := o.inflight[key]
+	if !ok {
+		f = &overflowFlight{done: make(chan struct{})}
+		o.inflight[key] = f
 
-		timer := time.NewTimer(wait)
-		defer timer.Stop()
-
-		select {
-		case <-f.done:
-			return f.row, f.err
-		case <-timer.C:
-			return nil, errors.NewProcessingError("lane index: waited %s for block %d lane %d row %d", wait, r.blockID, r.lane, r.first)
-		case <-ctx.Done():
-			return nil, errors.NewProcessingError("lane index: stopped waiting for block %d lane %d row %d", r.blockID, r.lane, r.first, ctx.Err())
-		}
+		go o.fly(key, r, f)
 	}
 
-	f := &overflowFlight{done: make(chan struct{})}
-	o.inflight[key] = f
 	o.mu.Unlock()
 
-	var failed bool
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
 
-	f.row, failed, f.err = o.load(ctx, r, wait)
+	select {
+	case <-f.done:
+		return f.row, f.err
+	case <-timer.C:
+		return nil, errors.NewProcessingError("lane index: waited %s for block %d lane %d row %d", wait, r.blockID, r.lane, r.first)
+	case <-ctx.Done():
+		return nil, errors.NewProcessingError("lane index: stopped waiting for block %d lane %d row %d", r.blockID, r.lane, r.first, ctx.Err())
+	}
+}
+
+// fly reads r's row for flight f and settles it: a row read is cached, and a read the store refused,
+// did not answer within the overflow's timeout, or answered with rows that do not match r marks the
+// row failed. A wait for a read permit that runs out is not the store's failure and marks nothing.
+func (o *Overflow) fly(key rowKey, r *indexRow, f *overflowFlight) {
+	rows, release, failed, err := o.blockRows(r.blockID)
+	if err == nil {
+		f.row, err = pick(r, rows)
+		failed = err != nil
+
+		release()
+	}
+
+	f.err = err
 
 	o.mu.Lock()
 	delete(o.inflight, key)
@@ -191,8 +205,8 @@ func (o *Overflow) row(ctx context.Context, r *indexRow, wait time.Duration) (*i
 	case failed:
 		o.failures.Add(1)
 		o.rememberFailed(key)
-	case f.err != nil:
-		// The caller ran out of time: the row is not failed.
+	case err != nil:
+		// No read permit came in time: the store was not asked.
 	default:
 		o.loads.Add(1)
 		delete(o.failed, key)
@@ -201,34 +215,33 @@ func (o *Overflow) row(ctx context.Context, r *indexRow, wait time.Duration) (*i
 
 	o.mu.Unlock()
 	close(f.done)
-
-	return f.row, f.err
 }
 
-// load reads r's block's rows and parses r's, holding a read permit until the block's rows can go.
-// failed is whether the row should be taken as failed: the store answered with an error before the
-// deadline, or its rows do not match r. A read that ran out of time is never failed, since whose time
-// ran out, the caller's or the store's, cannot be told.
-func (o *Overflow) load(caller context.Context, r *indexRow, wait time.Duration) (row *indexRow, failed bool, err error) {
-	ctx, cancel := context.WithTimeout(caller, wait)
-	defer cancel()
+// blockRows reads every row of block blockID under a read permit, waiting up to the overflow's
+// timeout for the permit and as long again for the read. release gives the permit back once the
+// rows can go. failed is whether the store failed the read, not a permit wait that ran out.
+func (o *Overflow) blockRows(blockID uint32) (rows []MapRow, release func(), failed bool, err error) {
+	permit := time.NewTimer(o.timeout)
+	defer permit.Stop()
 
 	select {
 	case o.reads <- struct{}{}:
-	case <-ctx.Done():
-		return nil, false, errors.NewProcessingError("lane index: waiting to read block %d lane %d row %d", r.blockID, r.lane, r.first, ctx.Err())
+	case <-permit.C:
+		return nil, nil, false, errors.NewProcessingError("lane index: waited %s to read block %d", o.timeout, blockID)
 	}
 
-	defer func() { <-o.reads }()
+	release = func() { <-o.reads }
 
-	rows, err := o.read(ctx, r.blockID)
-	if err != nil {
-		return nil, ctx.Err() == nil, errors.NewProcessingError("lane index: reading block %d's rows for its lane %d row %d", r.blockID, r.lane, r.first, err)
+	ctx, cancel := context.WithTimeout(context.Background(), o.timeout)
+	defer cancel()
+
+	if rows, err = o.read(ctx, blockID); err != nil {
+		release()
+
+		return nil, nil, true, errors.NewProcessingError("lane index: reading block %d's rows", blockID, err)
 	}
 
-	row, err = pick(r, rows)
-
-	return row, err != nil, err
+	return rows, release, false, nil
 }
 
 // pick parses r's row from its block's rows.

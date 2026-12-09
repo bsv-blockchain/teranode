@@ -494,7 +494,7 @@ func (l *laneJournalJudge) judgeBatch(ctx context.Context, batch []laneJournalRo
 			}
 		}
 
-		l.judge.Judge(today, &c)
+		l.judge.Judge(ctx, today, &c)
 	}
 
 	l.judge.Time(start)
