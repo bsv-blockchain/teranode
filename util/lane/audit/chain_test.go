@@ -6,6 +6,7 @@ import (
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/stretchr/testify/require"
@@ -177,6 +178,50 @@ func TestCompareChecksQueuedPositionsAgainstEachBlocksRows(t *testing.T) {
 		{Height: 102, BlockID: 12, What: BlocksGapMined},
 	}, samples)
 	require.Equal(t, int64(5), tally.Faults())
+}
+
+// refusingRows refuses the rows of some blocks with the error the store gives.
+type refusingRows struct {
+	fakeRows
+	refuse map[uint32]error
+}
+
+func (f refusingRows) LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, error) {
+	if err := f.refuse[blockID]; err != nil {
+		return nil, err
+	}
+
+	return f.fakeRows.LaneMapRows(ctx, blockID)
+}
+
+// A store that refuses a block's rows as failing their check is a fault the audit counts and goes
+// past; a store that cannot read them stops the audit.
+func TestCompareCountsRefusedRowsAndStopsOnAFailedRead(t *testing.T) {
+	newTally := func() *Tally {
+		tally := NewTally(testChain(0))
+		tally.Add(Record{Own: lane.Pack(3, 5), BlockIDs: []uint32{11}, Parents: ParentsPresent})
+		tally.Add(Record{Own: lane.Pack(4, 6), BlockIDs: []uint32{11}, Parents: ParentsPresent})
+		tally.Add(Record{Own: lane.Pack(3, 2), BlockIDs: []uint32{12}, Parents: ParentsPresent})
+
+		return tally
+	}
+
+	tally := newTally()
+	src := refusingRows{fakeRows: fakeRows{12: mustRows(t, 3, 2)}, refuse: map[uint32]error{11: errors.NewProcessingError("stored lane map row of block 11")}}
+
+	samples, err := Compare(context.Background(), src, tally, 10)
+	require.NoError(t, err)
+	require.Equal(t, int64(1), tally.Counts[BlocksBadRows])
+	require.Equal(t, int64(2), tally.Counts[CoverBadRow])
+	require.Equal(t, int64(1), tally.Counts[CoverCovered], "block 12 is still checked")
+	require.Equal(t, int64(1), tally.Counts[BlocksWithRows])
+	require.Zero(t, tally.Counts[BlocksGap], "a block with refused rows has rows")
+	require.Equal(t, []Sample{{Height: 101, BlockID: 11, What: BlocksBadRows}}, samples)
+	require.Equal(t, int64(3), tally.Faults())
+
+	src.refuse[11] = errors.NewStorageError("query lane map rows")
+	_, err = Compare(context.Background(), src, newTally(), 10)
+	require.ErrorContains(t, err, "could not read the map rows of block ID 11")
 }
 
 func TestCompareKeepsAtMostMaxSamples(t *testing.T) {

@@ -69,18 +69,19 @@ const (
 	CoverCovered     Count = "rows check: a queued block and position its block's rows list"
 	CoverNoRows      Count = "rows check: a queued block and position whose block has no rows"
 	CoverMissed      Count = "rows check: a queued block and position its block's rows do not list (FAULT)"
-	CoverBadRow      Count = "rows check: a queued block and position whose lane's map row fails its check (FAULT)"
+	CoverBadRow      Count = "rows check: a queued block and position whose map rows fail their check (FAULT)"
 	BlocksWithRows   Count = "blocks: on the main chain with rows"
 	BlocksBefore     Count = "blocks: on the main chain without rows, below the first with rows"
 	BlocksBeforeWalk Count = "blocks: on the main chain without rows, below the first walked block with rows (--from-height hides any lower block with rows)"
 	BlocksGap        Count = "blocks: on the main chain without rows, above the first with rows"
 	BlocksGapMined   Count = "blocks: of those above, mined_set (FAULT)"
+	BlocksBadRows    Count = "blocks: on the main chain whose stored rows fail their check (FAULT)"
 )
 
 // faults are the counts that mean a store or the rows are wrong, not merely not yet filled.
 var faults = map[Count]bool{
 	OwnInvalid: true, OwnCoinbaseLaneWrong: true, OwnCoinbaseLaneNotCB: true, ParentsMalformed: true,
-	SlotInvalid: true, SlotUnreadable: true, PageInvalidOwn: true, CoverMissed: true, CoverBadRow: true, BlocksGapMined: true, CoinInvalid: true, JournalInvalid: true,
+	SlotInvalid: true, SlotUnreadable: true, PageInvalidOwn: true, CoverMissed: true, CoverBadRow: true, BlocksBadRows: true, BlocksGapMined: true, CoinInvalid: true, JournalInvalid: true,
 }
 
 // IsFault reports whether c counts something wrong rather than something not yet filled.
@@ -358,9 +359,12 @@ func (t *Tally) Report(w io.Writer, samples []Sample) error {
 	}
 
 	for _, s := range samples {
-		if s.Position == 0 {
+		switch {
+		case s.What == CoverBadRow:
+			lines = append(lines, fmt.Sprintf("sample: height %d (block ID %d) lane %d: %s", s.Height, s.BlockID, s.Lane, s.What))
+		case s.Position == 0:
 			lines = append(lines, fmt.Sprintf("sample: height %d (block ID %d): %s", s.Height, s.BlockID, s.What))
-		} else {
+		default:
 			lines = append(lines, fmt.Sprintf("sample: height %d (block ID %d) lane %d position %d: %s", s.Height, s.BlockID, s.Lane, s.Position, s.What))
 		}
 	}
@@ -383,7 +387,7 @@ var reportOrder = []Count{
 	PageWithOwn, PageWithoutOwn, PageInvalidOwn, OwedMoves, Unrecognised,
 	CoinWithPosition, CoinWithoutPosition, CoinInvalid, JournalWithPosition, JournalWithoutPosition, JournalInvalid,
 	CoverNoOwn, CoverUnmined, CoverOffMain, CoverBlockZero, CoverCoinbase, CoverBelowWalk, CoverQueued, CoverCovered, CoverNoRows, CoverMissed, CoverBadRow,
-	BlocksWithRows, BlocksBefore, BlocksBeforeWalk, BlocksGap, BlocksGapMined,
+	BlocksWithRows, BlocksBefore, BlocksBeforeWalk, BlocksGap, BlocksGapMined, BlocksBadRows,
 }
 
 // The utxoset copies of a coin's creating position: on the unspent output, and on the journal row

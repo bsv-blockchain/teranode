@@ -98,12 +98,18 @@ func TestReportListsCountsFaultsAndSamples(t *testing.T) {
 	tally.Inc(SlotCheckpoint, 4)
 
 	var out bytes.Buffer
-	require.NoError(t, tally.Report(&out, []Sample{{Height: 101, BlockID: 11, Lane: 3, Position: 9, What: CoverMissed}}))
+	require.NoError(t, tally.Report(&out, []Sample{
+		{Height: 101, BlockID: 11, Lane: 3, Position: 9, What: CoverMissed},
+		{Height: 101, BlockID: 11, Lane: 5, What: CoverBadRow},
+		{Height: 102, BlockID: 12, What: BlocksGapMined},
+	}))
 
 	text := out.String()
 	require.Contains(t, text, "scope: aerospike partitions 0-4095")
 	require.Contains(t, text, string(SlotCheckpoint))
 	require.Contains(t, text, "height 101 (block ID 11) lane 3 position 9")
+	require.Contains(t, text, "height 101 (block ID 11) lane 5: "+string(CoverBadRow))
+	require.Contains(t, text, "height 102 (block ID 12): "+string(BlocksGapMined))
 	require.Contains(t, text, "faults: 2")
 	require.Equal(t, int64(2), tally.Faults())
 }

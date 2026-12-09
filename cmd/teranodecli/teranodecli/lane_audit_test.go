@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -295,10 +296,15 @@ func TestRunLaneAuditReadsARealBlockchainStore(t *testing.T) {
 	h := newMinedSetAuditHarness(t)
 	_, first := h.storeBlock(true, true)
 	_, second := h.storeBlock(true, true)
+	_, third := h.storeBlock(true, true)
 
 	rows, err := lane.BuildMapRows(3, roaringOf(5))
 	require.NoError(t, err)
 	require.NoError(t, h.chain.InsertLaneMapRows(h.ctx, first, rows))
+
+	// The third block's stored row runs from 9 down to 1, so the store refuses its rows.
+	_, err = h.chain.GetDB().ExecContext(h.ctx, fmt.Sprintf("INSERT INTO lane_map (block_id, lane, first, last, first_hole, tag, hole_data) VALUES (%d, 3, 9, 1, 0, 0, NULL)", third))
+	require.NoError(t, err)
 
 	scan := func(_ context.Context, chain *audit.Chain) (*audit.Tally, error) {
 		require.True(t, chain.OnMain(first))
@@ -308,15 +314,18 @@ func TestRunLaneAuditReadsARealBlockchainStore(t *testing.T) {
 		tally.Scope = []string{"test store"}
 		tally.Add(audit.Record{Kind: "test", Own: lane.Pack(3, 5), BlockIDs: []uint32{first}, Parents: audit.ParentsPresent})
 		tally.Add(audit.Record{Kind: "test", Own: lane.Pack(3, 9), BlockIDs: []uint32{first}, Parents: audit.ParentsPresent})
+		tally.Add(audit.Record{Kind: "test", Own: lane.Pack(3, 4), BlockIDs: []uint32{third}, Parents: audit.ParentsPresent})
 
 		return tally, nil
 	}
 
 	var out bytes.Buffer
 	err = runLaneAudit(h.ctx, h.chain, scan, 0, 5, &out)
-	require.ErrorContains(t, err, "found 2 faults", out.String())
-	require.Contains(t, out.String(), "at height 2; 3 main-chain blocks from height 0")
+	require.ErrorContains(t, err, "found 4 faults", out.String())
+	require.Contains(t, out.String(), "at height 3; 4 main-chain blocks from height 0")
 	require.Contains(t, out.String(), "lane 3 position 9")
 	require.Contains(t, out.String(), string(audit.CoverCovered))
 	require.Contains(t, out.String(), string(audit.BlocksGapMined))
+	require.Contains(t, out.String(), string(audit.BlocksBadRows))
+	require.Regexp(t, regexp.QuoteMeta(string(audit.CoverBadRow))+` +1\n`, out.String())
 }
