@@ -587,9 +587,9 @@ type UTXO struct {
 }
 ```
 
-**Format 1.0 and 2.0.** Each file starts with an 8-byte header that names its type and format version. A 1.0 file (`T-1.0`, `O-1.0`) is read whole. The external writers now write 2.0 (`T-2.0`, `O-2.0`): the same body, followed by an output index, so a lookup reads one output instead of the whole file. The index is:
+**Format 1.0 and 2.0.** Each file starts with an 8-byte header that names its type and format version. A 1.0 file (`T-1.0`, `O-1.0`) is read whole. The external writers now write 2.0 (`T-2.0`, `O-2.0`): the same body, followed by an output index, so a lookup reads the run of up to 64 outputs that holds the one it wants instead of the whole file. Offsets below count from the start of the body, after the header. The index is:
 
-- a footer of little-endian uint32 values: the output count, the stride (64), the offset where the outputs end, one entry for every 64th output giving where that output starts in the body, and a CRC32C (Castagnoli) checksum of the values before it;
+- a footer of little-endian uint32 values: the output count (for an `.outputs` file, the highest stored index plus one), the stride (64), the offset where the outputs end, one entry for every 64th output giving where that output starts in the body, and a CRC32C (Castagnoli) checksum of the values before it;
 - an 8-byte trailer: the footer's offset, then its length.
 
 In an `.outputs` file, an entry points at the first record whose index is at least the entry number times 64, because an outputs file can skip outputs. A body the writer cannot index is written as 1.0 with a warning. A binary older than the 2.0 format refuses 2.0 files. The writer and reader are in `stores/utxo/aerospike/external_index.go`.
