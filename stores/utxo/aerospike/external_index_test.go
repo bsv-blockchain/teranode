@@ -66,6 +66,7 @@ type warningRecorder struct {
 	ulogger.Logger
 	mu       sync.Mutex
 	warnings []string
+	debugs   []string
 }
 
 func (w *warningRecorder) Warnf(format string, args ...interface{}) {
@@ -81,6 +82,21 @@ func (w *warningRecorder) saw(part string) bool {
 	defer w.mu.Unlock()
 
 	return slices.ContainsFunc(w.warnings, func(warning string) bool { return strings.Contains(warning, part) })
+}
+
+func (w *warningRecorder) Debugf(format string, args ...interface{}) {
+	w.mu.Lock()
+	w.debugs = append(w.debugs, fmt.Sprintf(format, args...))
+	w.mu.Unlock()
+
+	w.Logger.Debugf(format, args...)
+}
+
+func (w *warningRecorder) sawDebug(part string) bool {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	return slices.ContainsFunc(w.debugs, func(line string) bool { return strings.Contains(line, part) })
 }
 
 // fileMagic returns the first eight bytes of a file in dir whose name ends in suffix.
@@ -704,8 +720,11 @@ func TestParentOutputsForValidation_ReadsA20FileByPosition(t *testing.T) {
 
 			requireAnswers(t, parent, lookup(t, parentHash, vouts...), vouts)
 			require.Greater(t, reads("indexed_reread_whole"), reread)
-			require.Equal(t, slices.Contains(vouts, last), warnings.saw(fmt.Sprintf("[%s] page record %d or its utxos bin is missing", parentHash, last/batchSize)),
+			missingPage := fmt.Sprintf("[%s] page record %d or its utxos bin is missing", parentHash, last/batchSize)
+			require.Equal(t, slices.Contains(vouts, last), warnings.saw(missingPage),
 				"outputs %v: the missing page is warned about only where the file has an output on it", vouts)
+			require.Equal(t, !slices.Contains(vouts, last), warnings.sawDebug(missingPage),
+				"outputs %v: a missing page with no output asked on it is logged at debug", vouts)
 		}
 	})
 
