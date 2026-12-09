@@ -392,6 +392,34 @@ func TestPrepareForkBlock_UnmatchedSetIsChargedAndItsBuildEnded(t *testing.T) {
 	f.stp.preparedFork = append(f.stp.preparedFork, unfinished)
 	f.stp.preparedMu.Unlock()
 
+	// an observer that takes the lock sees the entry in the slot or in the retired list, never in
+	// neither: the hand-off is one lock hold
+	var gap atomic.Bool
+
+	stopObserving := make(chan struct{})
+	observed := make(chan struct{})
+
+	go func() {
+		defer close(observed)
+
+		for {
+			select {
+			case <-stopObserving:
+				return
+			default:
+			}
+
+			f.stp.preparedMu.Lock()
+			inSlot := slices.Contains(f.stp.preparedFork, unfinished)
+			retired := slices.ContainsFunc(f.stp.retiredFork, func(r *retiredForkSet) bool { return r.charge == unfinished.charge })
+			f.stp.preparedMu.Unlock()
+
+			if !inSlot && !retired {
+				gap.Store(true)
+			}
+		}
+	}()
+
 	taken := make(chan struct{})
 	go func() {
 		defer close(taken)
@@ -404,6 +432,10 @@ func TestPrepareForkBlock_UnmatchedSetIsChargedAndItsBuildEnded(t *testing.T) {
 
 		return slices.ContainsFunc(f.stp.retiredFork, func(r *retiredForkSet) bool { return r.charge == unfinished.charge })
 	}, 5*time.Second, time.Millisecond, "the entry is retired before its build has ended")
+
+	close(stopObserving)
+	<-observed
+	require.False(t, gap.Load(), "the entry was in neither the slot nor the retired list while its build ran")
 
 	close(unfinished.done)
 	<-taken
