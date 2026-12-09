@@ -629,6 +629,9 @@ func (j *laneJudge) todayKind(e *laneTodayEntry) string {
 		switch {
 		case !lane.Valid(e.pos):
 			return laneSampleTodayNoPosition
+		// createdAt is stamped by the clock of the host that wrote the record, the floor by the
+		// blockchain database's clock, so skew between them can misjudge a record created within
+		// that skew of the cap time. Only this sample count is affected.
 		case j.capped(e.pos), e.createdAt > 0 && e.createdAt < j.floor.UnixMilli():
 			return laneSampleTodayCapped
 		}
