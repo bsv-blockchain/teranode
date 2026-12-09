@@ -67,6 +67,8 @@ func (r *Reader) BlockParents(ctx context.Context, parent chainhash.Hash) *Block
 		b.pending = nil
 		b.mu.Unlock()
 
+		// Parents queued while the chain loaded are answered under the preparation's own deadline,
+		// not their callers' contexts, which they do not keep.
 		for _, p := range pending {
 			r.compareBlocks(prepareCtx, ReaderBlockParent, view, noView, p.hash, p.pos, p.blockIDs)
 		}

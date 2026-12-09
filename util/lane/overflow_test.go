@@ -354,6 +354,21 @@ func TestOverflowJoinerWaitsItsOwnTime(t *testing.T) {
 	stats := o.Stats()
 	require.Equal(t, []uint64{1, 0}, []uint64{stats.Loads, stats.Failures})
 
+	// Nor does a caller that is already done, whatever its wait.
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	for id := uint32(10); id < 30; id++ {
+		done, err := loadRow(id, rows[0])
+		require.NoError(t, err)
+
+		_, err = o.row(cancelled, done.spilledCopy(), time.Minute)
+		require.Error(t, err)
+	}
+
+	stats = o.Stats()
+	require.Equal(t, []uint64{1, 0}, []uint64{stats.Loads, stats.Failures})
+
 	// A caller out of time waiting for a read permit has not asked the store: the row is not failed.
 	o.reads <- struct{}{}
 	o.reads <- struct{}{}
