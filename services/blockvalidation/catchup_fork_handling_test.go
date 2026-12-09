@@ -1007,9 +1007,20 @@ func TestCatchup_NoMinedSetChurnOnRejectedFork(t *testing.T) {
 		{name: "GenuineCheckpointPrefixWithMoreWorkClearsMinedSet", extraLocalWork: 0, wantClear: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			server, mockBlockchainClient, targetBlock, cleanup, _, forkHeaders := buildForkScenarioWithHeaders(t, 100, 103, tc.extraLocalWork)
+			server, mockBlockchainClient, targetBlock, cleanup, ancestorHeader, forkHeaders := buildForkScenarioWithHeaders(t, 100, 103, tc.extraLocalWork)
 			defer cleanup()
 			t.Cleanup(func() { mockBlockchainClient.AssertExpectations(t) })
+
+			// Our own blocks 101 to 103 differ from the peer's fork blocks.
+			localBlocks := make([]*model.BlockHeader, 3)
+			for i := range localBlocks {
+				local := *forkHeaders[i]
+				local.Nonce += 1000
+				localBlocks[i] = &local
+			}
+			mockBlockchainClient.On("GetBlockHeadersByHeight", mock.Anything, mock.Anything, mock.Anything).Unset()
+			mockBlockchainClient.On("GetBlockHeadersByHeight", mock.Anything, uint32(101), uint32(103)).
+				Return(localBlocks, []*model.BlockHeaderMeta{{Height: 101}, {Height: 102}, {Height: 103}}, nil).Maybe()
 
 			params := *server.settings.ChainCfgParams
 			params.Checkpoints = []chaincfg.Checkpoint{{Height: 104, Hash: forkHeaders[3].Hash()}}
@@ -1035,6 +1046,10 @@ func TestCatchup_NoMinedSetChurnOnRejectedFork(t *testing.T) {
 			if tc.wantClear {
 				mockBlockchainClient.AssertCalled(t, "ClearBlockMinedSet", mock.Anything, mock.Anything)
 				require.Zero(t, fetchesAtClear, "mined_set is cleared before any block is fetched")
+				for _, local := range localBlocks {
+					mockBlockchainClient.AssertCalled(t, "ClearBlockMinedSet", mock.Anything, local.Hash())
+				}
+				mockBlockchainClient.AssertNotCalled(t, "ClearBlockMinedSet", mock.Anything, ancestorHeader.Hash())
 				return
 			}
 
