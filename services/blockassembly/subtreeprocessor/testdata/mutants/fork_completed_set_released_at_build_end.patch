@@ -1,8 +1,8 @@
 diff --git a/services/blockassembly/subtreeprocessor/prepare_fork_block.go b/services/blockassembly/subtreeprocessor/prepare_fork_block.go
-index 086ef0d3d..45dfb11fd 100644
+index d551f94..e045d46 100644
 --- a/services/blockassembly/subtreeprocessor/prepare_fork_block.go
 +++ b/services/blockassembly/subtreeprocessor/prepare_fork_block.go
-@@ -99,13 +99,13 @@ func (stp *SubtreeProcessor) forkSetFits(ctx context.Context, setBytes uint64, p
+@@ -110,13 +110,13 @@ func (stp *SubtreeProcessor) forkSetFits(ctx context.Context, setBytes uint64, p
  // charged to the reorg gate (see reserveReorgMemory): the last GC sample may predate it, and the
  // reorg may have looked at the slot before the set was in it.
  func (stp *SubtreeProcessor) endForkReservation(e *forkPrepared) {
@@ -11,9 +11,9 @@ index 086ef0d3d..45dfb11fd 100644
  
 -	if e.err == nil && slices.Contains(stp.preparedFork, e) {
 +	if false && e.err == nil && slices.Contains(stp.preparedFork, e) { // mutant: the completed set is not kept charged
- 		// the set itself, not the room a competitor reserved for its child's
- 		e.kept, e.keptCycle = e.txCount*fastPathSetBytesPerHash, reorgGCCycles()
+ 		// the set and its first-winner mask, not the room a competitor reserved for its child's
+ 		e.kept = e.txCount*fastPathSetBytesPerHash + uint64(len(e.firstMask))*8
+ 		e.keptCycle = reorgGCCycles()
  	}
  
  	e.reserved = 0
- 	stp.preparedMu.Unlock()
