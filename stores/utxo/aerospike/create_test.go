@@ -3,6 +3,7 @@ package aerospike_test
 import (
 	"context"
 	"crypto/rand"
+	"fmt"
 	"os"
 	"sync/atomic"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	"github.com/bsv-blockchain/go-batcher/v2"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/daemon"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
@@ -24,6 +26,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
 	testutil "github.com/bsv-blockchain/teranode/test"
+	utxo2 "github.com/bsv-blockchain/teranode/test/longtest/stores/utxo"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
@@ -1111,4 +1114,81 @@ func TestCreateMinedReportsCreatingNotCleared_WithCreateFirstOn(t *testing.T) {
 
 	_, err = store.Spend(ctx, child, spendHeight)
 	require.NoError(t, err, "an output on an extra record must be spendable")
+}
+
+// TestCreateWithoutParentOutputs: a below-checkpoint create (utxo.WithSkipExtendedInputs) needs no
+// parent output. It writes fee 0 and the outputs' own utxo hashes, inline or external.
+func TestCreateWithoutParentOutputs(t *testing.T) {
+	t.Parallel()
+
+	for _, external := range []bool{false, true} {
+		t.Run(fmt.Sprintf("external %t", external), func(t *testing.T) {
+			tSettings := test.CreateBaseTestSettings(t)
+			tSettings.UtxoStore.ExternalizeAllTransactions = external
+
+			_, store, ctx, deferFn := initAerospike(t, tSettings, ulogger.NewErrorTestLogger(t))
+			t.Cleanup(deferFn)
+
+			fx := newTxFixtures(t)
+
+			_, err := store.Create(ctx, fx.tx, 100)
+			require.NoError(t, err)
+
+			// A create with parent outputs reads back with them.
+			parentBack, err := store.Get(ctx, fx.tx.TxIDChainHash(), fields.Tx)
+			require.NoError(t, err)
+			require.True(t, parentBack.Tx.IsExtended())
+
+			child := fx.spendTx.Clone()
+			for _, input := range child.Inputs {
+				input.PreviousTxScript = nil
+				input.PreviousTxSatoshis = 0
+			}
+
+			child.SetExtended(false)
+			require.False(t, child.IsExtended())
+
+			_, err = store.Create(ctx, child, 101)
+			require.Error(t, err, "without the option a create needs the parent outputs")
+
+			created, err := store.Create(ctx, child, 101, utxo.WithSkipExtendedInputs(true))
+			require.NoError(t, err)
+			require.Equal(t, uint64(0), created.Fee)
+
+			stored, err := store.Get(ctx, child.TxIDChainHash(), fields.Fee)
+			require.NoError(t, err)
+			require.Equal(t, uint64(0), stored.Fee)
+
+			// Read back, the inputs carry no parent output, so decorating fetches the real one
+			// (rewind and conflict handling hash it), as on the SQL store.
+			readBack, err := store.Get(ctx, child.TxIDChainHash(), fields.Tx)
+			require.NoError(t, err)
+			require.Nil(t, readBack.Tx.Inputs[0].PreviousTxScript)
+
+			for _, read := range [][]fields.FieldName{{fields.Inputs, fields.Outputs}, {fields.Outputs, fields.Inputs}} {
+				parts, partsErr := store.Get(ctx, child.TxIDChainHash(), read...)
+				require.NoError(t, partsErr)
+				require.NotEmpty(t, parts.Tx.Inputs, "read %v", read)
+				require.Nil(t, parts.Tx.Inputs[0].PreviousTxScript, "read %v", read)
+			}
+
+			require.NoError(t, store.PreviousOutputsDecorate(ctx, readBack.Tx))
+			require.Equal(t, fx.tx.Outputs[0].LockingScript.Bytes(), readBack.Tx.Inputs[0].PreviousTxScript.Bytes())
+			require.Equal(t, fx.tx.Outputs[0].Satoshis, readBack.Tx.Inputs[0].PreviousTxSatoshis)
+
+			// Conflict handling hashes the same parent output.
+			madeBy, err := store.SpendsMadeBy(ctx, *child.TxIDChainHash())
+			require.NoError(t, err)
+			require.Equal(t, fx.utxoHash0, madeBy[0].UTXOHash)
+
+			// A hashed spend of the child's output passes the hash check, so the record holds the
+			// output's own utxo hash.
+			_, err = store.Spend(ctx, utxo2.GetSpendingTx(child, 0), 102)
+			require.NoError(t, err)
+
+			affected, _, err := store.SetConflicting(ctx, []chainhash.Hash{*child.TxIDChainHash()}, true)
+			require.NoError(t, err)
+			require.Equal(t, fx.utxoHash0, affected[0].UTXOHash)
+		})
+	}
 }

@@ -301,7 +301,7 @@ func unspendUDF(t *testing.T, store *teranode_aerospike.Store, parent *bt.Tx, sp
 
 	tSettings := test.CreateBaseTestSettings(t)
 
-	args := make([]aerospike.Value, 0, 5+len(keepBelow))
+	args := make([]aerospike.Value, 0, 5+2*len(keepBelow))
 	args = append(args,
 		aerospike.NewIntegerValue(int(spend.Vout)),
 		aerospike.NewValue(spend.UTXOHash[:]),
@@ -311,7 +311,7 @@ func unspendUDF(t *testing.T, store *teranode_aerospike.Store, parent *bt.Tx, sp
 	)
 
 	for _, keep := range keepBelow {
-		args = append(args, aerospike.NewIntegerValue(keep))
+		args = append(args, aerospike.NewValue(false), aerospike.NewIntegerValue(keep))
 	}
 
 	ret, aErr := store.GetClient().Execute(util.GetAerospikeWritePolicy(tSettings, 0), spendHeightKey(t, store, parent.TxIDChainHash()), teranode_aerospike.LuaPackage, "unspend", args...)

@@ -52,8 +52,9 @@ func (s *Store) probeLaneSlotWrites(ctx context.Context) bool {
 		return false
 	}
 
-	// Each probe answers for the server it reaches: a failed or older one leaves this false.
+	// Each probe answers for the server it reaches: a failed or older one leaves these false.
 	s.laneParentReplies.Store(false)
+	s.laneSlotReplies.Store(false)
 
 	if s.utxoBatchSize <= 0 {
 		return warn("invalid utxoBatchSize %d", s.utxoBatchSize)
@@ -158,7 +159,39 @@ func (s *Store) probeLaneSlotWrites(ctx context.Context) bool {
 
 	s.logger.Infof("[lane] slot position probe: the server records spenders' lane positions")
 
+	s.probeLaneSlotReplies(key, item)
+
 	return true
+}
+
+// probeLaneSlotReplies repeats the probe's spend, as a second validator of the same transaction
+// would, and checks that the reply reports the position the slot holds (laneSlotReplies). Without
+// it two validators racing on one transaction cannot converge on one position: each keeps its own,
+// and a parent's slot can be left naming a position no record holds (utxo.AdoptedLanePosition).
+func (s *Store) probeLaneSlotReplies(key *aerospike.Key, item aerospike.MapValue) {
+	record := s.teranodeBatchRecord(aerospike.NewBatchUDFPolicy(), LuaPackage, key, subOpSpendMulti, "spendMulti",
+		[]aerospike.MapValue{item}, false, false, uint32(1), uint32(0))
+
+	if err := s.batchOperate(util.GetAerospikeBatchPolicy(s.settings), []aerospike.BatchRecordIfc{record}); err != nil {
+		s.logger.Warnf("[lane] slot position probe: repeated spend: %v", err)
+		return
+	}
+
+	res, err := s.teranodeBatchRecordResponse("[lane] slot position probe", record)
+	if err != nil || res.Status != LuaStatusOK {
+		s.logger.Warnf("[lane] slot position probe: repeated spend not accepted (%+v): %v", res, err)
+		return
+	}
+
+	if got, ok := res.IdempotentLanePositions[0]; ok && got == probeLaneSlotPosition {
+		s.laneSlotReplies.Store(true)
+		s.logger.Infof("[lane] slot position probe: the server reports a repeated spend's slot position, so two validators of one transaction converge on one lane position")
+
+		return
+	}
+
+	s.logger.Warnf("[lane] slot position probe: a repeated spend's reply did not report the slot's position %#x; two validators racing on one transaction keep their own positions and may leave a parent's slot naming a position no record holds (teranode_lane_slot_repeats_total answer=unreported)",
+		probeLaneSlotPosition)
 }
 
 // withoutProbeBins is a probe record's bins without the ones that would make it a transaction other
@@ -177,6 +210,13 @@ func withoutProbeBins(bins []*aerospike.Bin) []*aerospike.Bin {
 	}
 
 	return kept
+}
+
+// LaneSlotPositionsReported reports what the start-up probe found: whether the server reports, in
+// the reply to a repeated spend by the same spender, the position the slot holds. It is false with
+// lane positions off, where the probe does not run.
+func (s *Store) LaneSlotPositionsReported() bool {
+	return s.laneSlotReplies.Load()
 }
 
 // LaneSlotPositionsRecorded reports what the start-up probe found: whether the server records a

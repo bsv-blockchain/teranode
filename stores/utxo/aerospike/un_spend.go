@@ -248,6 +248,14 @@ func (s *Store) unspendLua(ctx context.Context, spend *utxo.Spend, keepBelow uin
 		s.settings.GetUtxoStoreSpentDeleteRetention(),
 	}
 
+	// An outpoint-only spend recorded no utxo hash of its own (its UTXOHash is the zero hash), so
+	// its unspend asks teranode.lua to skip the hash comparison; the ownership check still runs.
+	// keepBelowHeight follows skipUtxoHash in the Lua signature, so a call that carries it sends
+	// skipUtxoHash too. Every other unspend sends the arguments it always did.
+	if spend.OutpointOnly || keepBelow > 0 {
+		args = append(args, spend.OutpointOnly)
+	}
+
 	if keepBelow > 0 {
 		args = append(args, int(keepBelow))
 	}

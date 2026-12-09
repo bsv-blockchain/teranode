@@ -81,11 +81,15 @@ import (
 // when the record has no such bin.
 const responseLanePos = "lanePos"
 
+// responseIdempotentLanePos is the spendMulti reply key mapping each idempotent index whose item
+// carried a lanePos to the spender position its slot holds.
+const responseIdempotentLanePos = "idempotentLanePos"
+
 //go:embed teranode.lua
 var teranodeLUA []byte
 
 var (
-	LuaPackage      = "teranode_v76" // N.B. Do not have any "." in this string
+	LuaPackage      = "teranode_v77" // N.B. Do not have any "." in this string
 	LuaPackageMined = LuaPackage + "_mined"
 )
 
@@ -436,6 +440,10 @@ type LuaMapResponse struct {
 	// Kept is true when an unspend that carried keepBelowHeight left the spend in place, because
 	// the spend was recorded below it. The unspend is then a success that cleared nothing.
 	Kept bool `json:"kept,omitempty"`
+	// IdempotentLanePositions holds, for each idempotent index whose spend item carried the
+	// spender's lane position, the spender position the output's slot holds, 0 for none. A server
+	// that predates it sends none; laneSlotReplies says whether this one does.
+	IdempotentLanePositions map[int]uint64 `json:"-"`
 	// LanePosition is the record's own lane position (util/lane), set (HasLanePosition) when the
 	// reply carries one: a spendMulti reply when a spend item of the call carried the spender's lane
 	// position, or a setMined reply when its laneReply argument asked. A value that is not a valid
@@ -484,6 +492,7 @@ func (r *LuaMapResponse) Reset() {
 	r.Idempotent = nil
 	r.IdempotentHeights = nil
 	r.Kept = false
+	r.IdempotentLanePositions = nil
 	r.LanePosition = 0
 	r.HasLanePosition = false
 	r.NoLanePosition = false
@@ -681,6 +690,31 @@ func (s *Store) parseLuaMapResponseInto(response interface{}, result *LuaMapResp
 		result.Kept = kept
 	}
 
+	// Parse the slot positions of the idempotent matches, keyed by index. Each travels as a signed
+	// integer holding the 64 bits (lane.ToSigned); 0 means the slot holds none.
+	if lanesField, ok := respMap[responseIdempotentLanePos]; ok {
+		lanesMap, ok := luaResponseMap(lanesField)
+		if !ok {
+			return errors.NewProcessingError("invalid %s (%T)", responseIdempotentLanePos, lanesField)
+		}
+
+		result.IdempotentLanePositions = make(map[int]uint64, len(lanesMap))
+
+		for k, v := range lanesMap {
+			idx, ok := luaResponseInt(k)
+			if !ok {
+				return errors.NewProcessingError("invalid %s index type: %T", responseIdempotentLanePos, k)
+			}
+
+			p, ok := luaResponseInt64(v)
+			if !ok {
+				return errors.NewProcessingError("invalid %s position for index %d: %v (%T)", responseIdempotentLanePos, idx, v, v)
+			}
+
+			result.IdempotentLanePositions[idx] = lane.FromSigned(p)
+		}
+	}
+
 	if v, ok := respMap[responseLanePos]; ok {
 		if p, ok := luaResponseInt(v); ok && p == 0 {
 			result.NoLanePosition = true
@@ -823,4 +857,17 @@ func luaResponseInt(v interface{}) (int, bool) {
 	default:
 		return 0, false
 	}
+}
+
+// luaResponseInt64 is a 64-bit pattern from a response, such as a lane position: a signed integer
+// as it is, and an unsigned one bit for bit, so a value with the top bit set survives either
+// encoding.
+func luaResponseInt64(v interface{}) (int64, bool) {
+	if n, ok := v.(uint64); ok {
+		return int64(n), true //nolint:gosec // a bit pattern, not a quantity
+	}
+
+	n, ok := luaResponseInt(v)
+
+	return int64(n), ok
 }

@@ -115,6 +115,11 @@ type Options struct {
 	// keeps a record whose references could not be cleared.
 	ClearParentRefs func(ctx context.Context, txHash *chainhash.Hash) error
 
+	// MoveOwedSlots moves each slot to its spender's own lane position and removes it from the slot
+	// moves the spender's record owes. The lane rule's slot check calls it for a parent it keeps for
+	// a slot the spender's record lists as owed (checkUnminedSlots). nil moves nothing.
+	MoveOwedSlots func(ctx context.Context, owed []OwedSlot) error
+
 	// Observers is a list of observers to notify when pruning completes
 	Observers []pruner.Observer
 }
@@ -144,6 +149,7 @@ type Service struct {
 	laneRetention                  uint32
 	defensiveEnabled               bool
 	clearParentRefs                func(ctx context.Context, txHash *chainhash.Hash) error
+	moveOwedSlots                  func(ctx context.Context, owed []OwedSlot) error
 	defensiveBatchReadSize         int
 	chunkSize                      int
 	chunkGroupLimit                int
@@ -292,6 +298,7 @@ func NewService(settings *settings.Settings, opts Options) (*Service, error) {
 		laneRetention:                  settings.GlobalBlockHeightRetention,
 		defensiveEnabled:               settings.Pruner.UTXODefensiveEnabled,
 		clearParentRefs:                opts.ClearParentRefs,
+		moveOwedSlots:                  opts.MoveOwedSlots,
 		defensiveBatchReadSize:         settings.Pruner.UTXODefensiveBatchReadSize,
 		chunkSize:                      settings.Pruner.UTXOChunkSize,
 		chunkGroupLimit:                settings.Pruner.UTXOChunkGroupLimit,

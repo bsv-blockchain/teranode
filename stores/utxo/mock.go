@@ -351,12 +351,18 @@ func (m *MockUtxostore) SpendAndCreateMulti(ctx context.Context, txs []*bt.Tx, b
 	return args.Get(0).([]SpendAndCreateMultiResult), args.Error(1)
 }
 
-// ParentOutputsForValidation mocks the read of parent outputs for validation.
+// ParentOutputsForValidation mocks the read of parent outputs for validation. The
+// first return value may be a func([]Outpoint) []ParentOutput, which then answers
+// each call from the outpoints it was given.
 func (m *MockUtxostore) ParentOutputsForValidation(ctx context.Context, outpoints []Outpoint, opts ...ParentOutputOption) ([]ParentOutput, error) {
 	args := m.Called(ctx, outpoints)
 
 	if args.Get(0) == nil {
 		return nil, args.Error(1)
+	}
+
+	if answer, ok := args.Get(0).(func([]Outpoint) []ParentOutput); ok {
+		return answer(outpoints), args.Error(1)
 	}
 
 	return args.Get(0).([]ParentOutput), args.Error(1)

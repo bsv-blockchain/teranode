@@ -198,6 +198,27 @@ func TestSkipTxBodyAtCreate(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, tx.TxIDChainHash(), data.Tx.TxIDChainHash())
 	})
+
+	// A create without parent outputs that splits into page records keeps its file, so it keeps the
+	// marker that reads its inputs back without a parent output.
+	t.Run("paged create without parent outputs", func(t *testing.T) {
+		store := newBodyTestStore(t, true, func(s *settings.Settings) { s.UtxoStore.UtxoBatchSize = 2 })
+		tx := bodyTestTx(t)
+		require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 3000))
+		tx.Inputs[0].PreviousTxScript = nil
+		tx.Inputs[0].PreviousTxSatoshis = 0
+
+		_, err := store.Create(context.Background(), tx, 500, minedAt(500), utxo.WithSkipExtendedInputs(true))
+		require.NoError(t, err)
+
+		bins := rawBins(t, store, tx.TxIDChainHash())
+		require.Equal(t, true, bins[fields.External.String()])
+		require.Equal(t, true, bins[binNoParentOutputs])
+
+		data, err := store.Get(context.Background(), tx.TxIDChainHash(), fields.Tx)
+		require.NoError(t, err)
+		require.Nil(t, data.Tx.Inputs[0].PreviousTxScript)
+	})
 }
 
 // TestBodylessRecordReaders pins what a body-less record answers: Tx nil and no inpoints without an

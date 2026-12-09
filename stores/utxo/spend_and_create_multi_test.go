@@ -283,6 +283,8 @@ type listLaneFakeStore struct {
 	repairs   map[chainhash.Hash][]uint64
 	held      map[chainhash.Hash][]uint64
 	own       map[chainhash.Hash]uint64
+	// adopt names the position a combined call's create adopts in place of the proposal.
+	adopt map[chainhash.Hash]uint64
 }
 
 func newListLaneFakeStore(take []uint64, real map[chainhash.Hash]uint64, existing ...*bt.Tx) *listLaneFakeStore {
@@ -335,6 +337,10 @@ func (s *listLaneFakeStore) SpendAndCreate(_ context.Context, tx *bt.Tx, _ uint3
 
 	if o.CreateOnly {
 		return &meta.Data{LanePosition: o.LanePosition}, nil, nil
+	}
+
+	if adopted, ok := s.adopt[txid]; ok {
+		return &meta.Data{LanePosition: adopted}, s.answers(tx), nil
 	}
 
 	return &meta.Data{LanePosition: o.LanePosition}, s.answers(tx), nil
@@ -390,9 +396,11 @@ func TestBelowCheckpointListCopiesItsParentsLanePositions(t *testing.T) {
 	repeat := multiTx(t, 8, 1, outOf(parent, 2)) // stored by an earlier attempt of this list
 	quietParent := multiTx(t, 9, 1, outsideOutpoint(5))
 	quietChild := multiTx(t, 10, 1, outOf(quietParent, 0)) // its spend answers no position, as on an older server
+	adoptedParent := multiTx(t, 11, 1, outsideOutpoint(6))
+	adoptedChild := multiTx(t, 12, 1, outOf(adoptedParent, 0)) // its spend answers no position
 
 	taken := []uint64{lane.Pack(4, 1), lane.Pack(4, 2), lane.Pack(4, 3), lane.Pack(4, 4), lane.Pack(4, 5), lane.Pack(4, 6), lane.Pack(4, 7), lane.Pack(4, 8),
-		lane.Pack(4, 9), lane.Pack(4, 10)}
+		lane.Pack(4, 9), lane.Pack(4, 10), lane.Pack(4, 11), lane.Pack(4, 12)}
 	real := map[chainhash.Hash]uint64{
 		*parent.TxIDChainHash(): taken[0],
 		outside.TxID:            lane.Pack(2, 77),
@@ -401,9 +409,10 @@ func TestBelowCheckpointListCopiesItsParentsLanePositions(t *testing.T) {
 	}
 
 	store := newListLaneFakeStore(taken, real, stored, unplaced, repeat)
+	store.adopt = map[chainhash.Hash]uint64{*adoptedParent.TxIDChainHash(): lane.Pack(6, 1)}
 
 	results, err := DefaultSpendAndCreateMulti(context.Background(), store, UniformSpendAndCreateMultiWidths(2),
-		[]*bt.Tx{parent, child, mixed, stored, orphan, unplaced, stray, repeat, quietParent, quietChild}, 100, WithBelowCheckpoint())
+		[]*bt.Tx{parent, child, mixed, stored, orphan, unplaced, stray, repeat, quietParent, quietChild, adoptedParent, adoptedChild}, 100, WithBelowCheckpoint())
 	require.NoError(t, err)
 	require.Equal(t, MultiTxExisted, results[3].Status)
 	require.Equal(t, MultiTxExisted, results[5].Status)
@@ -424,6 +433,8 @@ func TestBelowCheckpointListCopiesItsParentsLanePositions(t *testing.T) {
 		*mixed.TxIDChainHash():  {lane.Pack(2, 77), taken[0]},
 		*orphan.TxIDChainHash(): {lane.Pack(1, 9)},
 		*stray.TxIDChainHash():  nil,
+		// The parent adopted another position, so the copy names one it never held.
+		*adoptedChild.TxIDChainHash(): nil,
 	}, store.repairs, "only the children whose copy the spends contradict or cannot confirm are written again")
 	require.Equal(t, store.created[*stray.TxIDChainHash()].ParentLanePositions, store.held[*stray.TxIDChainHash()],
 		"a removal holds the copy the child was created with")
@@ -436,7 +447,8 @@ func TestBelowCheckpointListCopiesItsParentsLanePositions(t *testing.T) {
 	require.Equal(t, []uint64{taken[8]}, store.created[*quietChild.TxIDChainHash()].ParentLanePositions,
 		"a copy of a parent this list wrote stands without an answer to confirm it")
 
-	require.Equal(t, map[string]int{LaneBurnExists: 3}, store.burns, "the stored transactions' taken positions burn; every created one is on its record")
+	require.Equal(t, map[string]int{LaneBurnExists: 3, LaneBurnAdopted: 1}, store.burns,
+		"the stored transactions' taken positions burn, and so does the adopting parent's; every other created one is on its record")
 }
 
 // Without a store that takes a list's positions, a list runs as before: no create names a position
@@ -637,6 +649,47 @@ func TestBelowCheckpointListCopiesAnOutsideParentUnderCreateFirst(t *testing.T) 
 			require.Equal(t, taken[0], store.own[*root.TxIDChainHash()],
 				"the repair is fenced on the position the record was created with")
 			require.Nil(t, store.held[*root.TxIDChainHash()], "it held no copy before")
+		})
+	}
+}
+
+// readinessStore answers OutpointOnlySpendReady with ready.
+type readinessStore struct {
+	MockUtxostore
+	ready bool
+}
+
+func (s *readinessStore) OutpointOnlySpendReady() bool { return s.ready }
+
+// unwrappingStore wraps a store the way a decorator without its own forwarding method does.
+type unwrappingStore struct {
+	MockUtxostore
+	inner Store
+}
+
+func (s *unwrappingStore) Unwrap() Store { return s.inner }
+
+// The node spends by outpoint only on a store that supports it and, when its server must prove the
+// skip (Aerospike), proved it; the answer is found through decorators.
+func TestOutpointOnlySpendReady(t *testing.T) {
+	proven := &readinessStore{MockUtxostore: MockUtxostore{SupportsOutpointOnlySpendResult: true}, ready: true}
+	unproven := &readinessStore{MockUtxostore: MockUtxostore{SupportsOutpointOnlySpendResult: true}}
+
+	for _, tc := range []struct {
+		name  string
+		store Store
+		want  bool
+	}{
+		{name: "no store", store: nil, want: false},
+		{name: "store without the fast path", store: &MockUtxostore{}, want: false},
+		{name: "store that needs no proof", store: &MockUtxostore{SupportsOutpointOnlySpendResult: true}, want: true},
+		{name: "server proved the skip", store: proven, want: true},
+		{name: "server did not prove the skip", store: unproven, want: false},
+		{name: "decorator over an unproven server", store: &unwrappingStore{MockUtxostore: MockUtxostore{SupportsOutpointOnlySpendResult: true}, inner: unproven}, want: false},
+		{name: "decorator over a proven server", store: &unwrappingStore{MockUtxostore: MockUtxostore{SupportsOutpointOnlySpendResult: true}, inner: proven}, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, OutpointOnlySpendReady(tc.store))
 		})
 	}
 }

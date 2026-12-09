@@ -265,3 +265,14 @@ func UsePrunerServiceForTest(t testing.TB) {
 func (s *Store) MarkFinalizingForTest(ctx context.Context, hash *chainhash.Hash, attempt, lease []byte) (bool, error) {
 	return s.markFinalizing(ctx, hash, attempt, lease)
 }
+
+// ExternalParentOutputsForTest returns what the outpoint lookups read of the external parent hash
+// at creationHeight's era, as a transaction without inputs whose dropped outputs are nil.
+func (s *Store) ExternalParentOutputsForTest(ctx context.Context, hash chainhash.Hash, creationHeight uint32) (*bt.Tx, error) {
+	outputs, err := s.externalParentOutputs(ctx, hash, creationHeight)
+	if err != nil {
+		return nil, err
+	}
+
+	return outputs.tx(), nil
+}

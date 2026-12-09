@@ -1004,8 +1004,8 @@ func (t *TxMetaCache) BatchDecorate(ctx context.Context, hashes []*utxo.Unresolv
 	}
 
 	// A coinbase has no parents, so empty inpoints say nothing about whether they were read. Its
-	// meta is complete only when the read asked for them: the parent prefetch at lane shadow reads
-	// the coinbase flag and not the inpoints.
+	// meta is complete only when the read asked for them: a reduced-field read can ask for the
+	// coinbase flag and not the inpoints.
 	inpointsRead := len(readFields) == 0 || slices.Contains(readFields, fields.TxInpoints)
 
 	t.metrics.getOrigin.Add(uint64(len(hashes)))
@@ -1040,8 +1040,8 @@ func (t *TxMetaCache) BatchDecorate(ctx context.Context, hashes []*utxo.Unresolv
 
 		// Never cache a partial meta. A cached entry must be complete enough to
 		// serialize for subtree validation, which requires TxInpoints (the parent
-		// tx hashes). A reduced-field BatchDecorate — e.g. the {BlockIDs,
-		// BlockHeights} parent prefetch in subtree validation — leaves TxInpoints
+		// tx hashes). A reduced-field BatchDecorate (one asking only for
+		// BlockIDs and BlockHeights, say) leaves TxInpoints
 		// empty, so caching it would poison the cache: a later subtree-meta
 		// serialize rejects the inpoints-less node and the block wedges forever.
 		// Every non-coinbase tx has at least one parent, so empty ParentTxHashes
@@ -1518,6 +1518,11 @@ func (t *TxMetaCache) Health(ctx context.Context, checkLiveness bool) (int, stri
 // SupportsOutpointOnlySpend delegates to the wrapped store.
 func (t *TxMetaCache) SupportsOutpointOnlySpend() bool {
 	return t.utxoStore.SupportsOutpointOnlySpend()
+}
+
+// OutpointOnlySpendReady forwards the wrapped store's answer.
+func (t *TxMetaCache) OutpointOnlySpendReady() bool {
+	return utxo.OutpointOnlySpendReady(t.utxoStore)
 }
 
 // NetsBelowCheckpoint forwards the wrapped store's answer.

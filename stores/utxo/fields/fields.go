@@ -142,6 +142,13 @@ const (
 	// the list's length against the parent count: the caller builds one position
 	// per distinct parent.
 	ParentLanePositions FieldName = "parentLanePos"
+	// SlotMovesOwed is the slot moves a transaction's record still owes its parents: a list on
+	// the master record of the input indexes whose parent slot named the transaction at another
+	// validator's lane position when its create was written (utxo.AdoptedLanePosition). Only a
+	// create that adopted or found such a slot writes it, in the same write as the record, so a
+	// record without a race has no such bin. Whoever moves a listed slot to the record's own
+	// position removes its index, and the bin goes with the last one (utxo.SlotLaneRewriter).
+	SlotMovesOwed FieldName = "slotMovesOwed"
 )
 
 // String returns the string representation of the FieldName.

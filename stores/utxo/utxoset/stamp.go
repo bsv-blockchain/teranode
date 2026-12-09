@@ -70,7 +70,7 @@ func (s *Store) undoMaxLife() uint32 {
 	return s.journalRetention + SpendJournalPartitionBlocks
 }
 
-// The three fixed advisory-lock keys, all in the two-integer form. The store's per-transaction
+// The fixed advisory-lock keys, all in the two-integer form. The store's per-transaction
 // locks are single bigints keyed on the first eight bytes of a txid, and postgres keeps the two
 // forms in separate key spaces, so these cannot collide with a transaction.
 const (
@@ -82,6 +82,9 @@ const (
 	// so two drains cannot run at once. Always the try form: a second drain is skipped, never
 	// queued.
 	stampSessionLockKey1, stampSessionLockKey2 = 0x75747873, 0x7374616d // "utxs", "stam"
+	// The class of the partition-creation locks. Key 2 is a hash of the partition's name, so it
+	// has a class of its own rather than sharing "utxs" with the two fixed locks above.
+	partitionLockKey1 = 0x75747870 // "utxp"
 )
 
 // fenceLockTimeout is how long the stamp's step 1 waits for the exclusive fence lock before

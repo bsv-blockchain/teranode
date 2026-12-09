@@ -155,6 +155,11 @@ func (s *Store) SupportsOutpointOnlySpend() bool {
 	return s.store.SupportsOutpointOnlySpend()
 }
 
+// OutpointOnlySpendReady forwards the wrapped store's answer.
+func (s *Store) OutpointOnlySpendReady() bool {
+	return utxo.OutpointOnlySpendReady(s.store)
+}
+
 // NetsBelowCheckpoint forwards the wrapped store's answer.
 func (s *Store) NetsBelowCheckpoint() bool {
 	return utxo.NetsBelowCheckpoint(s.store)

@@ -621,7 +621,7 @@ owns only the spends recorded at or after the height it was created at (its `unm
   it. A tentative record accepts it only when the spend was recorded at or after its `unminedSince`.
 - The refusal is a verdict, so the attempt rolls its record back.
 - The rollback keeps a spend that predates the record and is also history. The unspend UDF takes an
-  optional `keepBelowHeight`, and a spend recorded below it stays, with `kept` in the response. The
+  optional `keepBelowHeight` after `skipUtxoHash`, and a spend recorded below it stays, with `kept` in the response. The
   reversals of a create-first rollback run under `utxo.WithReversedRecord`, and the store reads the
   `unminedSince` of the record and passes the lower of it and the first height that is not history
   (`utxo.KeepBelowHeight`). A spend with no recorded height is cleared, as are the spends of the
@@ -917,7 +917,7 @@ the legacy cleanup still clears it.
 
 ### Lua package version and re-registration
 
-The Lua package name carries a version (`teranode_v76`). A UDF registered under the same
+The Lua package name carries a version (`teranode_v77`). A UDF registered under the same
 filename is no longer trusted: at startup the registered body is read back (`udf-get`) and
 compared byte for byte with the embedded script. On a mismatch the store logs a warning with
 both SHA-1 digests and the listed hash, and registers the embedded script again
