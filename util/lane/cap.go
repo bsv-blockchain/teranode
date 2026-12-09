@@ -14,7 +14,8 @@ type Cap struct {
 	Height uint32
 	// Time is the cap time: when the blockchain database first stored a block at or above Height, on
 	// any chain, invalid blocks included, on the database's clock. Before it the tip was below
-	// Height. Aerospike's window starts here.
+	// Height. Aerospike's window starts here, or at the earliest HandedAt of Grants when that is later
+	// and Unknown is empty.
 	Time time.Time
 	// ScanHeight is where utxoset's window starts: the lower of Height and one above the lowest fork
 	// point between the target's chain and any stored block at or above Height that is off it.
@@ -49,7 +50,8 @@ type CapGrant struct {
 	// among them. The restart window does not start from it.
 	Height uint32
 	// HandedAt is the earliest time the blockchain service recorded on the same grants, on the
-	// database's clock. The restart window does not start from it.
+	// database's clock. No record at or above First is older, so Aerospike's window starts no earlier
+	// than the earliest HandedAt of the cap grants when that is after the cap time.
 	HandedAt time.Time
 }
 

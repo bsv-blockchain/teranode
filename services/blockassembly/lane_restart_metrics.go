@@ -43,7 +43,7 @@ func initLaneRestartMetrics() {
 			Namespace: "teranode",
 			Subsystem: "blockassembly",
 			Name:      "lane_restart_runs_total",
-			Help:      "Lanes restart dry runs by outcome: done, unsupported, not_ready, error, cancelled",
+			Help:      "Lanes restart dry runs by outcome: done, unsupported, no_qualifying_grant, not_ready, error, cancelled",
 		}, []string{"outcome"})
 
 		prometheusLaneRestartRecords = promauto.NewCounterVec(prometheus.CounterOpts{
@@ -71,7 +71,7 @@ func initLaneRestartMetrics() {
 			Namespace: "teranode",
 			Subsystem: "blockassembly",
 			Name:      "lane_restart_last",
-			Help:      "The last lanes restart dry run that ended done, by measure",
+			Help:      "The last lanes restart dry run that ended done or no_qualifying_grant, by measure; a no_qualifying_grant run reads no window and consults no lane index, so its read and cap measures are 0",
 		}, []string{"measure"})
 
 		prometheusLaneRestartDuration = promauto.NewHistogram(prometheus.HistogramOpts{
@@ -91,7 +91,7 @@ func publishLaneRestart(res laneRestartResult) {
 	prometheusLaneRestartRuns.WithLabelValues(res.outcome).Inc()
 	prometheusLaneRestartDuration.Observe(res.duration.Seconds())
 
-	if res.outcome != laneRunDone {
+	if res.outcome != laneRunDone && res.outcome != laneRunNoGrant {
 		return
 	}
 

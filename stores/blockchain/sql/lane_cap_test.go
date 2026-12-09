@@ -12,8 +12,10 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	modeltime "github.com/bsv-blockchain/teranode/model/time"
 	"github.com/bsv-blockchain/teranode/stores/blockchain/options"
+	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/usql"
 	"github.com/stretchr/testify/require"
 )
 
@@ -574,16 +576,30 @@ func TestLaneCapReadErrors(t *testing.T) {
 			name: "one lane's query and another's row",
 			expect: func(mock sqlmock.Sqlmock) {
 				mock.ExpectQuery(capTimeQ).WillReturnRows(capRow())
-				mock.ExpectQuery(grantsQ).WillReturnError(errors.NewStorageError("connection reset"))
+				mock.ExpectQuery(grantsQ).WillReturnError(errors.NewStorageError("statement timeout"))
+				mock.ExpectPing()
 				mock.ExpectQuery(grantsQ).WillReturnRows(sqlmock.NewRows([]string{"first", "height", "handed_at"}).AddRow(1, 3, "not a time"))
+				mock.ExpectPing()
 				noGrants(mock, 2)
 			},
 			unknown: []uint8{0, 1},
 		},
+		{
+			// A database restart partway through the lanes fails the call, not every lane after it.
+			name: "a lane's query while the database does not answer",
+			expect: func(mock sqlmock.Sqlmock) {
+				mock.ExpectQuery(capTimeQ).WillReturnRows(capRow())
+				mock.ExpectQuery(grantsQ).WillReturnError(errors.NewStorageError("connection reset"))
+				mock.ExpectPing().WillReturnError(errors.NewStorageError("connection refused"))
+			},
+			wantErr: "read lane 0 hand-outs",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s, mock, err := createMockSQL()
+			db, mock, err := sqlmock.New(sqlmock.MonitorPingsOption(true))
 			require.NoError(t, err)
+
+			s := &SQL{db: &usql.DB{DB: db}, logger: ulogger.TestLogger{}}
 
 			tc.expect(mock)
 

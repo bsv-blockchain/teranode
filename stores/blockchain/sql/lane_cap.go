@@ -67,8 +67,10 @@ var laneCapForkStep = 288
 // cap at height (lane.Cap): the cap time, each lane's cap grant chosen by that time, the lanes whose
 // hand-outs could not be read, and the height utxoset's scan starts from. A nil target, from an
 // older client, leaves the scan height at the cap height. A lane whose walk fails, by a query error
-// or a row out of range, is unknown and caps nothing; a failed cap time or scan height read, or a
-// cancelled context, fails the call.
+// or a row out of range, while the database still answers a ping, is unknown and caps nothing; a
+// failed cap time or scan height read, a walk that fails while the database does not answer, or a
+// cancelled context, fails the call, so a database restart partway through the lanes fails the run
+// rather than making every lane after it unknown.
 func (s *SQL) LaneCap(ctx context.Context, target *chainhash.Hash, height uint32) (*lane.Cap, error) {
 	capTime, err := s.laneCapTime(ctx, height)
 	if err != nil {
@@ -88,6 +90,8 @@ func (s *SQL) LaneCap(ctx context.Context, target *chainhash.Hash, height uint32
 
 		switch {
 		case err != nil && ctx.Err() != nil:
+			return nil, err
+		case err != nil && s.db.PingContext(ctx) != nil:
 			return nil, err
 		case err != nil:
 			s.logger.Warnf("[LaneCap] lane %d is unknown and caps nothing: %v", l, err)
@@ -125,10 +129,13 @@ type laneCapBlock struct {
 // laneCapScanHeight returns the lower of height and one above the lowest fork point between
 // target's chain and any stored block at or above height that is not one of target's ancestors.
 // A fall of the tip below height usually leaves such a block, the losing branch or the invalidated
-// block, and a record the validator creates after the fall has a created_height of the tip plus
-// one, at least the fork point plus one. A block that descends from target forks at target. Limit:
-// a fall that ends back on the same chain, a block invalidated and then revalidated, leaves no
-// such block, so a record created during the dip below height is outside utxoset's scan. Blocks are
+// block, and a record the validator creates after the fall, on target's chain or a branch of it that
+// forks at or above the fork point, has a created_height of the tip plus one, at least the fork
+// point plus one. A block that descends from target forks at target. Limits: a fall that ends back
+// on the same chain, a block invalidated and then revalidated, leaves no such block; and a fall onto
+// a branch that forks lower and lies wholly below height is not among the blocks read, so its fork
+// point is not counted. A record created during such a dip below the fork point counted is outside
+// utxoset's scan. Blocks are
 // read by height and walked by parent_id, so a branch that forks below height costs one more read
 // of the heights below it, doubling, until every branch meets target's chain.
 func (s *SQL) laneCapScanHeight(ctx context.Context, target *chainhash.Hash, height uint32) (uint32, error) {
