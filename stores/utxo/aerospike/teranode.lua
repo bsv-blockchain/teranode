@@ -98,6 +98,7 @@ local FIELD_SPENDING_DATA = "spendingData"
 local FIELD_IDEMPOTENT = "idempotent"      -- spend: indexes whose utxo already recorded exactly this spend (nothing written)
 local FIELD_IDEMPOTENT_HEIGHTS = "idempotentHeights" -- spend: index -> block height recorded with that spend; absent for an entry written without one
 local FIELD_LANE_POS = "lanePos"            -- spend and setMined: the record's own lane position; see reportLanePos and setMined
+local FIELD_IDEMPOTENT_LANE_POS = "idempotentLanePos" -- spend: index -> the spender position the slot holds, for a repeat that carried one; see getSlotLanePos
 
 -- Assigns the record's deleteAtHeight and bumps the master's version. Every writer of the bin
 -- goes through here so the version orders the writes; a nil height clears the bin. A pagination
@@ -344,6 +345,24 @@ local function setSlotLanePos(lanes, offset, position)
     return lanes
 end
 
+-- The spender position the slot holds for the output at offset (0-based), 0 when it holds none.
+-- A spend repeated by the same spender writes nothing, so its reply names what the slot holds
+-- (FIELD_IDEMPOTENT_LANE_POS): when two validators spent one transaction's inputs with different
+-- proposed positions, teranode adopts the first input's and rewrites the others.
+local function getSlotLanePos(lanes, offset)
+    if lanes == nil then
+        return 0
+    end
+
+    local base = offset * SLOT_LANE_POS_SIZE
+
+    if bytes_size(lanes) < base + SLOT_LANE_POS_SIZE then
+        return 0
+    end
+
+    return bytes_get_int64_le(lanes, base + 1)
+end
+
 -- Zeroes the position recorded for the output at offset (0-based). Returns the bin to write back,
 -- or nil when the bin does not cover the output, so there is nothing to clear.
 local function clearSlotLanePos(lanes, offset)
@@ -365,7 +384,8 @@ end
 --- Retrieves and validates a UTXO and its spending data
 -- @param rec table The record containing UTXOs
 -- @param offset number The offset into the UTXO array (0-based, will be adjusted for Lua)
--- @param expectedHash string The expected hash to validate against
+-- @param expectedHash string The expected hash to validate against, or nil to skip the comparison.
+--        Only an outpoint-only spend or its unspend passes nil (see skipUtxoHash in spendMulti).
 -- @return string|nil utxo The specific UTXO if found
 -- @return string|nil spendingData The spending data if present
 -- @return table|nil errorInfo A map containing errorCode and message if an error occurs
@@ -387,15 +407,17 @@ local function getUTXOAndSpendingData(utxos, offset, expectedHash)
     end
 
     -- Inline hash comparison to avoid allocation of existingHash
-    for i = 1, UTXO_HASH_SIZE do
-        if utxo[i] ~= expectedHash[i] then
-            local response = map()
+    if expectedHash ~= nil then
+        for i = 1, UTXO_HASH_SIZE do
+            if utxo[i] ~= expectedHash[i] then
+                local response = map()
 
-            response[FIELD_STATUS] = STATUS_ERROR
-            response[FIELD_ERROR_CODE] = ERROR_CODE_UTXO_HASH_MISMATCH
-            response[FIELD_MESSAGE] = ERR_UTXO_HASH_MISMATCH
+                response[FIELD_STATUS] = STATUS_ERROR
+                response[FIELD_ERROR_CODE] = ERROR_CODE_UTXO_HASH_MISMATCH
+                response[FIELD_MESSAGE] = ERR_UTXO_HASH_MISMATCH
 
-            return nil, nil, response
+                return nil, nil, response
+            end
         end
     end
 
@@ -556,6 +578,9 @@ function spendMulti(rec, spends, ignoreConflicting, ignoreLocked, currentBlockHe
     -- idx -> the block height recorded with the matched spend; absent for an output that has none.
     -- The caller applies the age rule (utxo.IsHistoricalSpend) to it.
     local idempotentHeights = map()
+    -- idx -> the spender position the slot holds, for an idempotent match whose item carried one.
+    -- Only a repeat is reported: a fresh spend wrote the position its item carried.
+    local idempotentLanes = nil
     local spendHeights = rec[BIN_SPEND_HEIGHTS]
     local spendHeightsChanged = false
     local deletedChildren = rec[BIN_DELETED_CHILDREN]
@@ -572,6 +597,14 @@ function spendMulti(rec, spends, ignoreConflicting, ignoreLocked, currentBlockHe
         local utxoHash = spend['utxoHash']
         local spendingData = spend['spendingData']
         local idx = spend['idx']
+
+        -- An outpoint-only spend (block validation below the hardcoded checkpoint) carries no
+        -- real utxo hash, so the comparison is skipped and the entry keeps the hash it holds.
+        -- Every other check below still runs. An older package ignores the key and compares
+        -- the zero hash the item carries, so it refuses the spend rather than accept it.
+        if spend['skipUtxoHash'] == true then
+            utxoHash = nil
+        end
 
         -- Get and validate specific UTXO
         local utxo, existingSpendingData, errorInfo = getUTXOAndSpendingData(utxos, offset, utxoHash)
@@ -627,6 +660,21 @@ function spendMulti(rec, spends, ignoreConflicting, ignoreLocked, currentBlockHe
                     idempotentHeights[idx] = existingSpendHeight
                 end
 
+                local repeatLanePos = spend['lanePos']
+                if repeatLanePos ~= nil and repeatLanePos ~= 0 then
+                    if idempotentLanes == nil then
+                        idempotentLanes = map()
+                    end
+
+                    -- This call may already have written the bin for an earlier item.
+                    local current = slotLanes
+                    if not slotLanesChanged then
+                        current = rec[BIN_SPEND_LANE_POS]
+                    end
+
+                    idempotentLanes[idx] = getSlotLanePos(current, offset)
+                end
+
                 goto continue
             elseif isFrozen(existingSpendingData) then
                 local error = map()
@@ -650,8 +698,9 @@ function spendMulti(rec, spends, ignoreConflicting, ignoreLocked, currentBlockHe
             end
         end
 
-        -- Create new UTXO with spending data
-        local newUtxo = createUTXOWithSpendingData(utxoHash, spendingData)
+        -- Create new UTXO with spending data. The stored hash is the one the comparison above
+        -- matched, or the only one there is when it was skipped.
+        local newUtxo = createUTXOWithSpendingData(utxo, spendingData)
 
         -- Update the record
         utxos[offset + 1] = newUtxo -- NB - lua arrays are 1-based!!!!
@@ -702,6 +751,10 @@ function spendMulti(rec, spends, ignoreConflicting, ignoreLocked, currentBlockHe
 
         if map.size(idempotentHeights) > 0 then
             response[FIELD_IDEMPOTENT_HEIGHTS] = idempotentHeights
+        end
+
+        if idempotentLanes ~= nil then
+            response[FIELD_IDEMPOTENT_LANE_POS] = idempotentLanes
         end
     end
 
@@ -757,7 +810,9 @@ end
 --  \__,_|_| |_|____/| .__/ \___|_| |_|\__,_|
 --                   |_|
 --
-function unspend(rec, offset, utxoHash, expectedSpendingData, currentBlockHeight, blockHeightRetention)
+-- skipUtxoHash, when true, reverses an outpoint-only spend, which recorded no real utxo hash: the
+-- hash comparison is skipped and the entry keeps the hash it holds. The ownership check still runs.
+function unspend(rec, offset, utxoHash, expectedSpendingData, currentBlockHeight, blockHeightRetention, skipUtxoHash)
     local response = map()
 
     if not aerospike:exists(rec) then
@@ -777,7 +832,12 @@ function unspend(rec, offset, utxoHash, expectedSpendingData, currentBlockHeight
         return response
     end
 
-    local utxo, existingSpendingData, errorInfo = getUTXOAndSpendingData(utxos, offset, utxoHash)
+    local expectedHash = utxoHash
+    if skipUtxoHash == true then
+        expectedHash = nil
+    end
+
+    local utxo, existingSpendingData, errorInfo = getUTXOAndSpendingData(utxos, offset, expectedHash)
     if errorInfo then
         response[FIELD_STATUS] = STATUS_ERROR
         response[FIELD_ERROR_CODE] = errorInfo.errorCode
@@ -805,7 +865,7 @@ function unspend(rec, offset, utxoHash, expectedSpendingData, currentBlockHeight
             return response
         end
 
-        local newUtxo = createUTXOWithSpendingData(utxoHash, nil)
+        local newUtxo = createUTXOWithSpendingData(utxo, nil)
 
         -- Update the record
         utxos[offset + 1] = newUtxo -- NB - lua arrays are 1-based!!!!

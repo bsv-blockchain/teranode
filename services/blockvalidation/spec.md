@@ -189,8 +189,10 @@ A failure MUST be classified `ERR_BLOCK_CORRUPT`. Separately, after every consen
 
 **BV-BODY-014.** When a parent outside the block has no UTXO-store record, or no recorded block IDs (a floater):
 
-- while the Blockchain FSM is `RUNNING`, the block SHALL be classified `ERR_BLOCK_INVALID` and persisted under BV-VERDICT-004;
+- while the Blockchain FSM is `RUNNING`, the block SHALL be classified `ERR_BLOCK_INVALID` and persisted under BV-VERDICT-004, unless block assembly may have deleted the parent (BV-BODY-014a);
 - in any other FSM state, it SHALL be classified as a transient `ERR_BLOCK_INCOMPLETE` and not persisted.
+
+**BV-BODY-014a.** Block assembly creates coinbase outputs and a reorg deletes them, and a block can spend only coinbases at or below its height minus the coinbase maturity (the bottom of its coinbase window). So with a Block Assembly client a `RUNNING` floater verdict SHALL stand only when block assembly's generation is unchanged between a read before the block's parents are checked and a read at the verdict, and the first read's block is at or above the bottom of the window and on the block's chain there. A block too low for any coinbase to be spendable needs only the unchanged generation. Otherwise, or when either read fails, the block SHALL be handled as in a non-`RUNNING` state. A block already added optimistically is queued for revalidation; the revalidation worker checks it again every `revalidateParentNotMinedDelay` (5 s) up to `revalidateParentNotMinedMaxRetries` (32) times, then applies the floater verdict without asking block assembly. Without a Block Assembly client, or when block assembly is too old to report a generation, the verdict stands.
 
 **BV-BODY-015.** Transaction-level validation of a block's non-coinbase transactions SHALL be delegated to the Subtree Validation service (and through it to the Validator). A block with no subtrees skips this step. The delegated rules are:
 
@@ -270,7 +272,7 @@ One exception to the INVALID row: the `legacy` transaction-invalid outcome of BV
 
 **BV-OPTIMISTIC-004.** In optimistic mode, before adding the block, the service MUST synchronously evaluate BV-HEADER-001 through BV-HEADER-008, bind the body (the coinbase-only binding of BV-BODY-001, or, for a body with subtrees, the first and last subtrees against the header), and apply BV-BODY-006 through BV-BODY-009 and BV-BODY-019 to the coinbase (`model.Block.CheckIntegrityFloor`). If any of these cannot be shown to pass, the block SHALL NOT be added optimistically; it SHALL be validated non-optimistically first.
 
-**BV-OPTIMISTIC-005.** In optimistic mode, when background validation reaches an INVALID outcome, or a floater outcome while `RUNNING`, the block MUST be invalidated in the Blockchain service and the invalid-block notification published.
+**BV-OPTIMISTIC-005.** In optimistic mode, when background validation reaches an INVALID outcome, or a floater outcome while `RUNNING` that BV-BODY-014a lets stand, the block MUST be invalidated in the Blockchain service and the invalid-block notification published.
 
 **BV-OPTIMISTIC-006.** In optimistic mode, when background validation reaches a CORRUPT outcome, the block MUST be invalidated. This is the single permitted exception to BV-VERDICT-002: no primitive exists to remove an added block without poisoning it.
 
@@ -774,7 +776,7 @@ stateDiagram-v2
 | `ValidateBlock` | accept | accept | accept |
 | `RevalidateBlock` | accept | accept | accept |
 | Automatic catchup entry | refused (`ERR_STATE`), no peer charge | enter CATCHINGBLOCKS | proceeds when the catchup slot is free — `CATCHUPBLOCKS` is an idempotent no-op in this state — otherwise waits for the slot (BV-CATCHUP-002) |
-| Floater (BV-BODY-014) | `ERR_BLOCK_INCOMPLETE`, not persisted | `ERR_BLOCK_INVALID`, persisted | `ERR_BLOCK_INCOMPLETE`, not persisted |
+| Floater (BV-BODY-014) | `ERR_BLOCK_INCOMPLETE`, not persisted | `ERR_BLOCK_INVALID`, persisted (BV-BODY-014a can make it `ERR_BLOCK_INCOMPLETE`) | `ERR_BLOCK_INCOMPLETE`, not persisted |
 | Adaptive fetch mode (BV-STARTUP-004) | pessimistic until first RUNNING | optimistic from first RUNNING | as last set |
 
 **BV-STATE-001.** The service SHALL conform to the matrix above. An implementation MUST NOT add or remove cells without amending this spec.

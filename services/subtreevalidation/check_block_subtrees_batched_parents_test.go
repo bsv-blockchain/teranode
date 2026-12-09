@@ -194,11 +194,9 @@ func TestProcessTransactionsBatched_RepeatedParentFallsBackWithChild(t *testing.
 	}
 }
 
-// On the level path, which RUNNING takes, a transaction spending an output its
-// parent does not have is invalid, the verdict the store path and the batch
-// path give. Level-path parents are prefetched, so this exercises
-// extendInputFromPrefetchedParent; reported as a processing error there, the
-// block was retried for ever and the peer never penalised.
+// On the level path, which RUNNING takes and whose parents are prefetched, a spend of an
+// output its parent does not have is invalid, as on the store and batch paths; a processing
+// error there would retry the block for ever.
 func TestCheckBlockSubtrees_LevelPathRejectsSpendOfMissingOutput(t *testing.T) {
 	f := newBatchedFixture(t, blockchain.FSMStateRUNNING)
 

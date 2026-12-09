@@ -409,6 +409,7 @@ func TestMarkConflictingTxsInSubtrees(t *testing.T) {
 			err = blobStore.Set(context.Background(), subtreeHash[:], fileformat.FileTypeSubtree, subtreeBytes)
 			require.NoError(t, err)
 			require.NoError(t, blobStore.Set(context.Background(), subtreeHash[:], fileformat.FileTypeSubtreeLaneBitmaps, []byte("bitmaps")))
+			blobStore.subtreeWrites = nil
 
 			// Create a block that includes this subtree
 			block := &model.Block{
@@ -450,8 +451,10 @@ func TestMarkConflictingTxsInSubtrees(t *testing.T) {
 			// Note: IsConflicting is not a field or method on subtree.Subtree, so we need to check another way
 			// For example, we could check if the node is still in the subtree or if its status has changed
 
-			// The lane bitmaps and proof files keep the rewritten subtree file's delete-at height, never shortened.
+			// The lane bitmaps and proof files keep the rewritten subtree file's delete-at height, never
+			// shortened, and are extended before the subtree file is written, so a stop between keeps them longer.
 			require.Equal(t, c.bitmapsDAHs, blobStore.dahs)
+			require.Equal(t, []int{len(c.bitmapsDAHs)}, blobStore.subtreeWrites)
 
 			// Verify mock expectations
 			mockBlockchainClient.AssertExpectations(t)
@@ -467,12 +470,24 @@ type laneBitmapsDAH struct {
 	extendOnly bool
 }
 
-// laneBitmapsDAHStore records each delete-at height given to a lane bitmaps or proof file.
+// laneBitmapsDAHStore records each delete-at height given to a lane bitmaps or proof file, and for
+// each subtree file write how many of those came before it.
 type laneBitmapsDAHStore struct {
 	blob.Store
 
-	mu   sync.Mutex
-	dahs []laneBitmapsDAH
+	mu            sync.Mutex
+	dahs          []laneBitmapsDAH
+	subtreeWrites []int
+}
+
+func (s *laneBitmapsDAHStore) Set(ctx context.Context, key []byte, fileType fileformat.FileType, value []byte, opts ...blobOptions.FileOption) error {
+	if fileType == fileformat.FileTypeSubtree {
+		s.mu.Lock()
+		s.subtreeWrites = append(s.subtreeWrites, len(s.dahs))
+		s.mu.Unlock()
+	}
+
+	return s.Store.Set(ctx, key, fileType, value, opts...)
 }
 
 func (s *laneBitmapsDAHStore) SetDAH(ctx context.Context, key []byte, fileType fileformat.FileType, dah uint32, opts ...blobOptions.FileOption) error {

@@ -178,7 +178,8 @@ func (c *LocalClient) AssignBlockID(ctx context.Context, blockHash *chainhash.Ha
 }
 
 func (c *LocalClient) OpenLaneLease(ctx context.Context, holder string) (lane.LeaseID, lane.Grant, error) {
-	return openLaneLease(ctx, c.store, c.settings, holder)
+	// The holder runs in this process, on these settings, so the service's check covers its pair.
+	return openLaneLease(ctx, c.logger, c.store, c.settings, holder, c.settings.BlockChain.LaneLeaseStopAfter)
 }
 
 func (c *LocalClient) RenewLaneLease(ctx context.Context, r lane.Renewal) (lane.RenewResult, error) {

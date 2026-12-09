@@ -12,6 +12,8 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/stores/blob"
+	"github.com/bsv-blockchain/teranode/stores/blob/storetypes"
+	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/stretchr/testify/require"
 )
@@ -283,5 +285,118 @@ func BenchmarkMinedProofFile(b *testing.B) {
 				b.ReportMetric(float64(size)/float64(members), "bytes/member")
 			})
 		}
+	}
+}
+
+// A block's proof file lives as long as its subtree files: written with no deletion height, lowered
+// only under a first subtree file due for deletion or not yet validated, and made permanent again
+// when a step after the first check fails.
+func TestMinedProofFileLivesAsLongAsItsSubtreeFiles(t *testing.T) {
+	ctx := context.Background()
+
+	const scheduledAt, tip = uint32(5), uint32(50)
+
+	cases := []struct {
+		name string
+		// scheduled gives the first subtree file a scheduled deletion; toCheck stores it as not yet
+		// validated; promoted: the persister makes it permanent while the proof file is being lowered.
+		scheduled, toCheck, promoted bool
+		// checkFailsFrom fails the subtree file checks from that call on (1 is the first check).
+		checkFailsFrom int
+		// permanent: the file ends with no deletion height; otherwise it ends at the tip plus retention.
+		permanent bool
+	}{
+		{name: "subtree file permanent", permanent: true},
+		{name: "subtree file due for deletion", scheduled: true},
+		{name: "subtree file not yet validated", toCheck: true},
+		{name: "the check fails", checkFailsFrom: 1, permanent: true},
+		{name: "the check after the lowering fails", scheduled: true, checkFailsFrom: 2, permanent: true},
+		{name: "the subtree file is promoted alongside", scheduled: true, promoted: true, permanent: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSetMinedFixture(t, 2)
+			// Subtree validation's retention shorter than the global one block assembly uses.
+			f.bv.subtreeBlockHeightRetention = 5
+			store := &bitmapsDAHStore{Store: f.subtreeStore, fileType: fileformat.FileTypeLaneProof}
+			f.bv.subtreeStore = store
+			require.NoError(t, f.utxoStore.SetBlockHeight(tip))
+			hash := f.block.Subtrees[0]
+
+			scheduler, ok := f.chainStore.(interface {
+				ScheduleBlobDeletion(context.Context, *blockchainsql.ScheduleRequest) (int64, error)
+				ListScheduledBlobDeletions(context.Context, *blockchainsql.ListFilters) ([]*blockchainsql.ScheduledDeletion, int, error)
+				CancelBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType int32) error
+			})
+			require.True(t, ok)
+
+			if tc.scheduled {
+				_, err := scheduler.ScheduleBlobDeletion(ctx, &blockchainsql.ScheduleRequest{BlobKey: hash[:], FileType: string(fileformat.FileTypeSubtree), StoreType: int32(storetypes.SUBTREESTORE), DeleteAtHeight: scheduledAt})
+				require.NoError(t, err)
+			}
+
+			if tc.toCheck {
+				data, err := f.subtreeStore.Get(ctx, hash[:], fileformat.FileTypeSubtree)
+				require.NoError(t, err)
+				require.NoError(t, f.subtreeStore.Set(ctx, hash[:], fileformat.FileTypeSubtreeToCheck, data))
+				require.NoError(t, f.subtreeStore.Del(ctx, hash[:], fileformat.FileTypeSubtree))
+			}
+
+			if tc.checkFailsFrom > 0 {
+				f.bv.blockchainClient = extendFailsChain{ClientI: f.bv.blockchainClient, calls: new(int), failFrom: tc.checkFailsFrom}
+			}
+
+			if tc.promoted {
+				store.onLower = func() {
+					require.NoError(t, scheduler.CancelBlobDeletion(ctx, hash[:], string(fileformat.FileTypeSubtree), int32(storetypes.SUBTREESTORE)))
+				}
+			}
+
+			write := func() error {
+				return f.bv.writeMinedProofFile(ctx, f.block, 1, &minedLaneFiles{bitmaps: make([]lane.LaneBitmaps, len(f.block.Subtrees))})
+			}
+
+			err := write()
+
+			// Written permanent, so a stop between the write and the check keeps the file for good.
+			require.Zero(t, store.writtenDAH)
+
+			if tc.checkFailsFrom > 0 {
+				// Kept for good, and a rerun with the check still failing leaves it the same.
+				require.Error(t, err)
+				require.Zero(t, store.dah)
+				require.Error(t, write())
+				require.Zero(t, store.dah)
+
+				exists, existsErr := store.Exists(ctx, f.block.Hash()[:], fileformat.FileTypeLaneProof)
+				require.NoError(t, existsErr)
+				require.True(t, exists)
+
+				return
+			}
+
+			require.NoError(t, err)
+
+			if tc.permanent {
+				require.Zero(t, store.dah)
+			} else {
+				require.Equal(t, tip+f.bv.settings.GlobalBlockHeightRetention, store.dah)
+			}
+
+			// The check leaves the subtree file's own deletion where it was.
+			scheduledDeletions, _, err := scheduler.ListScheduledBlobDeletions(ctx, &blockchainsql.ListFilters{Limit: 10})
+			require.NoError(t, err)
+
+			switch {
+			case tc.promoted:
+				require.Empty(t, scheduledDeletions)
+			case tc.scheduled:
+				require.Len(t, scheduledDeletions, 1)
+				require.Equal(t, scheduledAt, scheduledDeletions[0].DeleteAtHeight)
+			default:
+				require.Empty(t, scheduledDeletions)
+			}
+		})
 	}
 }

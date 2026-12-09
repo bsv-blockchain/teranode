@@ -38,7 +38,8 @@ func TestSubtreeBitmapsGolden(t *testing.T) {
 		read     *roaring64.Bitmap
 	}{
 		{"with transactions stored without a record", bitmapOf(0, 5), "4c4e534202" + body + hex.EncodeToString([]byte{byte(len(noRecord)), 0, 0, 0}) + hex.EncodeToString(noRecord), bitmapOf(0, 5)},
-		{"written with no list", nil, "4c4e534202" + body + hex.EncodeToString([]byte{byte(len(empty)), 0, 0, 0}) + hex.EncodeToString(empty), roaring64.New()},
+		{"written with no list", nil, "4c4e534201" + body, nil},
+		{"written with an empty list", roaring64.New(), "4c4e534201" + body, nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			s := SubtreeBitmaps{SubtreeHash: chainhash.Hash{0xAA}, Lanes: LaneBitmaps{7: bitmapOf(1)}, NoRecord: c.noRecord}
@@ -51,7 +52,13 @@ func TestSubtreeBitmapsGolden(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, s.SubtreeHash, got.SubtreeHash)
 			require.True(t, got.Lanes[7].Equals(s.Lanes[7]))
-			require.NotNil(t, got.NoRecord)
+			if c.read == nil {
+				// Version 1, which a build that predates the list reads too.
+				require.Nil(t, got.NoRecord)
+
+				return
+			}
+
 			require.True(t, got.NoRecord.Equals(c.read))
 		})
 	}

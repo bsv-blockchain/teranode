@@ -1696,6 +1696,11 @@ func TestCatchupIntegrationScenarios(t *testing.T) {
 			&model.BlockHeaderMeta{Height: blocks[17].Height, ID: 17},
 			nil,
 		)
+		mockBlockchainClient.On("GetBestBlockHeaderUncached", mock.Anything).Return(
+			blocks[17].Header,
+			&model.BlockHeaderMeta{Height: blocks[17].Height, ID: 17},
+			nil,
+		)
 
 		// Mock GetBlockLocator - use blocks going back from our best block (17)
 		// This helps the common ancestor finder locate the fork point
@@ -1780,9 +1785,8 @@ func TestCatchupIntegrationScenarios(t *testing.T) {
 
 		// Mock block assembly client methods
 		mockBAClient.On("GetBlockAssemblyState", mock.Anything).Return(&blockassembly_api.StateMessage{
-			BlockAssemblyState:    "IDLE",
-			SubtreeProcessorState: "IDLE",
-			CurrentHeight:         uint32(1017),
+			BlockAssemblyState: "IDLE",
+			CurrentHeight:      uint32(1017),
 		}, nil).Maybe()
 
 		// Mock block validation methods - use mock.Anything for hash to handle any other headers

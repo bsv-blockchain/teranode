@@ -215,6 +215,10 @@ func (u *BlockValidation) subtreeLaneBitmaps(ctx context.Context, block *model.B
 		return nil, nil, errors.NewProcessingError("[laneRows][%s] %d of its %d subtrees' lane bitmaps were not read in time", block.Hash().String(), timedOut, len(block.Subtrees))
 	}
 
+	if err := u.reconcileLaneBitmapsAfterStop(ctx, block, outcomes); err != nil {
+		return nil, nil, err
+	}
+
 	for i, o := range outcomes {
 		if o != bitmapsAbsent && o != bitmapsUnreadable && o != bitmapsForeign {
 			continue

@@ -42,6 +42,8 @@
 | ParentValidationBatchSize            | int           | 1000             | blockassembly_parentValidationBatchSize            | Parent validation batch size                                                         |
 | OnRestartRemoveInvalidParentChainTxs | bool          | true             | blockassembly_onRestartRemoveInvalidParentChainTxs | Filters transactions with invalid parent chains                                      |
 | SubtreeStorageWorkers                | int           | 4                | blockassembly_subtreeStorageWorkers                | Workers for subtree storage operations                                               |
+| SubtreeStorageMetaWorkers            | int           | 0                | blockassembly_subtreeStorageMetaWorkers            | Subtree meta builds that run at once; 0 means GOMAXPROCS; only with blockassembly_storedPrefixTemplate on |
+| SubtreeStorageWriters                | int           | 0                | blockassembly_subtreeStorageWriters                | Subtree and meta blob writes that run at once; 0 means twice blockassembly_subtreeStorageWorkers; only with blockassembly_storedPrefixTemplate on |
 | SubtreeAnnouncementInterval          | time.Duration | 10s              | blockassembly_subtreeAnnouncementInterval          | Subtree announcement frequency                                                       |
 | UseColumnarBatch                     | bool          | false            | blockassembly_useColumnarBatch                     | Use columnar batch format for data layout                                            |
 | UnminedTxDiskSortPaths               | []string      | []               | blockassembly_unminedTxDiskSortPath                | Pipe-separated directories for disk-sorted unmined reload runs (OS temp dir if empty) |
@@ -249,6 +251,7 @@ operator that the UTXO state needs manual intervention.
 - `ParentValidationBatchSize`: Controls batch processing size (default: 1000)
 - `OnRestartRemoveInvalidParentChainTxs = true` (default): Filters out transactions with invalid parent chains
 - `OnRestartRemoveInvalidParentChainTxs = false`: Keeps transactions despite invalid parents
+- With `OnRestartValidateParentChain = true`, a transaction that sorts before its unmined parent (CreatedAt order) is dropped on reload, and so are all its descendants. With `OnRestartRemoveInvalidParentChainTxs = false`, a failing parent listed before the unmined parent skips the direct check, so that transaction is kept
 
 ## Service Dependencies
 

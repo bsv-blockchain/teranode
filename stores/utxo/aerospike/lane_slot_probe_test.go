@@ -100,6 +100,23 @@ func TestLaneSlotProbeAnswersFalseWithoutProof(t *testing.T) {
 		require.InDelta(t, 0, laneParentReasonCount(t, utxo.LaneParentPositionServer)-before, 0)
 	})
 
+	t.Run("a server that does not report a repeat's slot position", func(t *testing.T) {
+		const reply = "            response[FIELD_IDEMPOTENT_LANE_POS] = idempotentLanes\n"
+
+		require.Contains(t, string(teranodeLUA), reply)
+		registerLua(t, []byte(strings.Replace(string(teranodeLUA), reply, "", 1)))
+		t.Cleanup(func() { registerLua(t, teranodeLUA) })
+
+		s.laneSlotWrites.Store(s.probeLaneSlotWrites(ctx))
+		require.True(t, s.LaneSlotPositionsRecorded(), "the slot write still passes")
+		require.False(t, s.LaneSlotPositionsReported(), "the repeat's reply carried no slot position")
+
+		registerLua(t, teranodeLUA)
+
+		s.laneSlotWrites.Store(s.probeLaneSlotWrites(ctx))
+		require.True(t, s.LaneSlotPositionsReported(), "the real script reports it")
+	})
+
 	t.Run("a probe spend that reports an error", func(t *testing.T) {
 		// The spend reaches the server and records the position, but the call reports an error,
 		// so the probe must not trust what it would read back.
