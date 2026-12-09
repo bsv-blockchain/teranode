@@ -180,8 +180,8 @@ func (u *BlockValidation) rewriteSubtreeLaneBitmaps(ctx context.Context, block *
 
 	if err = u.keepLaneBitmapsWithTheirSubtree(ctx, hash); err != nil {
 		// A file that is there is read and not checked again, so a file whose check failed is
-		// deleted: the next attempt finds it absent, writes it again and checks again. The delete is
-		// local, so it does not wait on the blockchain service the check may have failed on. The
+		// deleted: the next attempt finds it absent, writes it again and checks again. The delete goes
+		// to the subtree blob store, not to the blockchain service the check may have failed on. The
 		// caller's context may have ended, so the delete has its own bound.
 		delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dropLaneBitmapsTimeout)
 		if delErr := u.subtreeStore.Del(delCtx, hash[:], fileformat.FileTypeSubtreeLaneBitmaps); delErr != nil {
