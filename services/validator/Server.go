@@ -733,6 +733,10 @@ func optionsFromValidateRequest(req *validator_api.ValidateTransactionRequest) (
 		opts.OutpointOnlySpend = *req.OutpointOnlySpend
 	}
 
+	if req.IgnoreLocked != nil {
+		opts.IgnoreLocked = *req.IgnoreLocked
+	}
+
 	if req.CandidateForkStartHeight != nil {
 		opts.CandidateForkStartHeight = *req.CandidateForkStartHeight
 	}
