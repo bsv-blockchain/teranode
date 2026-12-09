@@ -122,6 +122,34 @@ func (s *minedResultUtxoStore) SetMinedMulti(ctx context.Context, hashes []*chai
 	return ids, nil
 }
 
+// A shortcut read that fails sends the block to the heal; the heal's record changes the rows the retry
+// builds, so the row step's shortcut marks the block on its stored rows and it does not stay unmarked.
+func TestMinedStepFailedShortcutReadHealsAndMarks(t *testing.T) {
+	f := newQuickLaneCommitFixtureOn(t, quickLaneStores()[1], "SHORTCUT_READ_HEAL")
+	withSubtreeFiles(t, f)
+
+	// The stored rows differ from those the retry builds, as the heal's new records made them differ.
+	ctx := context.Background()
+	attempt := quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
+	require.NoError(t, f.bv.storeQuickLaneBitmaps(ctx, f.block, quickLanePositionsFrom(attempt).subtreeBitmaps(len(f.block.Subtrees))))
+	storeUnderReservedID(t, f)
+	require.NoError(t, f.client.InsertLaneMapRows(ctx, f.block.Hash(), append(rowsOf(t, []uint64{lane.Pack(9, 1)}), coinbaseRowOf(t, f))))
+	require.NoError(t, f.bv.utxoStore.Delete(ctx, f.txs[4].TxIDChainHash()))
+
+	chain := f.bv.blockchainClient
+	f.bv.blockchainClient = &ancestorCheckChain{ClientI: chain, lookupErr: errors.NewServiceError("the block lookup is down")}
+
+	setMinedErr := f.bv.setTxMinedStatus(ctx, f.block.Hash())
+	require.True(t, hasErrorMarker(setMinedErr, minedStatusNotWrittenKey), "%v", setMinedErr)
+	require.False(t, blockMined(t, f))
+
+	f.bv.blockchainClient = chain
+	require.NoError(t, f.bv.retrySetMinedAfterHeal(ctx, f.block.Hash(), setMinedErr))
+	require.True(t, blockMined(t, f))
+	_, healed := f.bv.quickValidationHealed.Load(*f.block.Hash())
+	require.True(t, healed, "the heal ran")
+}
+
 // carriedIDsUtxoStore reads f's txs[4] back from BatchDecorate carrying ids in place of the block ids
 // it holds, as a record left untagged, or created by the seeder, would read.
 type carriedIDsUtxoStore struct {
@@ -1021,7 +1049,6 @@ func TestMinedStepRowsRule(t *testing.T) {
 			}
 
 			err := f.bv.setTxMinedStatus(context.Background(), f.block.Hash())
-
 			require.Equal(t, c.mined, err == nil, "%v", err)
 
 			if c.failurePath {
