@@ -179,12 +179,13 @@ func (u *BlockValidation) rewriteSubtreeLaneBitmaps(ctx context.Context, block *
 	}
 
 	if err = u.keepLaneBitmapsWithTheirSubtree(ctx, hash); err != nil {
-		// The next attempt reads this file and checks nothing, so when the check fails the file is
-		// made permanent: kept too long rather than deleted while its subtree file stays. The caller's
-		// context may have ended, so this write has its own bound.
-		keepCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), keepLaneBitmapsTimeout)
-		if keepErr := u.subtreeStore.SetDAH(keepCtx, hash[:], fileformat.FileTypeSubtreeLaneBitmaps, 0); keepErr != nil {
-			u.logger.Errorf("[setTxMined][%s] making the lane bitmaps file of subtree %d (%s) permanent after its check failed: %v", block.Hash().String(), i, hash.String(), keepErr)
+		// A file that is there is read and not checked again, so a file whose check failed is
+		// deleted: the next attempt finds it absent, writes it again and checks again. The delete is
+		// local, so it does not wait on the blockchain service the check may have failed on. The
+		// caller's context may have ended, so the delete has its own bound.
+		delCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), dropLaneBitmapsTimeout)
+		if delErr := u.subtreeStore.Del(delCtx, hash[:], fileformat.FileTypeSubtreeLaneBitmaps); delErr != nil {
+			u.logger.Errorf("[setTxMined][%s] deleting the lane bitmaps file of subtree %d (%s) after its check failed: %v", block.Hash().String(), i, hash.String(), delErr)
 		}
 
 		cancel()
@@ -195,8 +196,8 @@ func (u *BlockValidation) rewriteSubtreeLaneBitmaps(ctx context.Context, block *
 	return lanes, nil
 }
 
-// keepLaneBitmapsTimeout bounds making a rewritten lane bitmaps file permanent after its check failed.
-const keepLaneBitmapsTimeout = 10 * time.Second
+// dropLaneBitmapsTimeout bounds deleting a rewritten lane bitmaps file after its check failed.
+const dropLaneBitmapsTimeout = 10 * time.Second
 
 // keepLaneBitmapsWithTheirSubtree makes the subtree's lane bitmaps file, just written with a
 // deletion height, permanent when its validated subtree file exists with no scheduled deletion, as

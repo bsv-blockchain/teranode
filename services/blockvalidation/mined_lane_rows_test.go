@@ -1414,7 +1414,7 @@ func (extendFailsChain) ExtendBlobDeletion(context.Context, []byte, string, stor
 
 // A lane bitmaps file the mined step writes again lives as long as its subtree file: permanent once
 // the block persister made the subtree file permanent, and otherwise kept from the current height
-// for the longer retention.
+// for the longer retention. When that check fails the file is deleted, so the next attempt checks.
 func TestRewrittenLaneBitmapsFileLivesAsLongAsItsSubtreeFile(t *testing.T) {
 	ctx := context.Background()
 
@@ -1461,15 +1461,26 @@ func TestRewrittenLaneBitmapsFileLivesAsLongAsItsSubtreeFile(t *testing.T) {
 				require.NoError(t, f.subtreeStore.Del(ctx, hash[:], fileformat.FileTypeSubtree))
 			}
 
+			healthy := f.bv.blockchainClient
 			if tc.checkFails {
-				f.bv.blockchainClient = extendFailsChain{ClientI: f.bv.blockchainClient}
+				f.bv.blockchainClient = extendFailsChain{ClientI: healthy}
 			}
 
 			_, err := f.bv.rewriteSubtreeLaneBitmaps(ctx, f.block, 0)
 
 			if tc.checkFails {
-				// The file is kept for good, since the next attempt reads it and checks nothing.
+				// The file is deleted, since a file that is there is read and not checked again.
 				require.Error(t, err)
+
+				exists, existsErr := store.Exists(ctx, hash[:], fileformat.FileTypeSubtreeLaneBitmaps)
+				require.NoError(t, existsErr)
+				require.False(t, exists)
+
+				// The next attempt writes the file again and checks it: the subtree file is permanent.
+				f.bv.blockchainClient = healthy
+				store.dah = tip
+				_, _, err = f.bv.subtreeLaneBitmaps(ctx, f.block, false)
+				require.NoError(t, err)
 				require.Zero(t, store.dah)
 
 				return
