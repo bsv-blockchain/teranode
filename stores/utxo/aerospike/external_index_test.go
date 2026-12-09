@@ -744,6 +744,23 @@ func TestParentOutputsForValidation_ReadsA20FileByPosition(t *testing.T) {
 		require.Equal(t, whole, reads("whole"), "no parent was read whole")
 	})
 
+	// A coinbase parent's outputs are checked as any other parent's, so it is read by position too.
+	t.Run("a coinbase parent by position", func(t *testing.T) {
+		parent := fanOutParent(t, outputs)
+		parent.LockTime = NextUniqueLockTime()
+		parent.Inputs[0].PreviousTxSatoshis = 1e9
+		parentHash := *parent.TxIDChainHash()
+
+		_, err := store.Create(ctx, parent, 100, utxo.WithSetCoinbase(true))
+		require.NoError(t, err)
+
+		indexed, whole := reads("indexed"), reads("whole")
+
+		requireAnswers(t, parent, lookup(t, parentHash, vouts...), vouts)
+		require.Greater(t, reads("indexed"), indexed)
+		require.Equal(t, whole, reads("whole"), "no parent was read whole")
+	})
+
 	// The whole read re-hashes the file against the txid, and this file is no longer that transaction.
 	t.Run("wrong bytes are a storage error", func(t *testing.T) {
 		parent, parentHash := createParent(t)
