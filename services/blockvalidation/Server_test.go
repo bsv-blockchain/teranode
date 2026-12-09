@@ -2372,6 +2372,9 @@ func TestStateMatrix(t *testing.T) {
 				if state == blockchain.FSMStateRUNNING {
 					require.True(t, errors.Is(err, errors.ErrBlockInvalid), "got %v", err)
 					require.True(t, fx.blockExists(t, block.Hash()), "persisted invalid")
+					_, meta, err := fx.stack.InnerBlockchain.GetBlockHeader(fx.stack.Ctx, block.Hash())
+					require.NoError(t, err)
+					require.True(t, meta.Invalid, "persisted invalid")
 
 					return
 				}
