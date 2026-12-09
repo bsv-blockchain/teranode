@@ -151,6 +151,8 @@ type floorClient struct {
 	runs     atomic.Int32
 	probes   atomic.Int32
 	lateRows func(ctx context.Context) (uint64, error)
+	// moreRows adds rows to what LaneMapRows reads for a block.
+	moreRows func(blockID uint32) []lane.MapRow
 	insert   func(ctx context.Context, anchor *chainhash.Hash, lateRows uint64, floors []lane.Floor) error
 }
 
@@ -162,6 +164,15 @@ func (f *floorClient) LaneLateRows(ctx context.Context) (uint64, error) {
 	}
 
 	return f.ClientI.LaneLateRows(ctx)
+}
+
+func (f *floorClient) LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, error) {
+	rows, err := f.ClientI.LaneMapRows(ctx, blockID)
+	if err != nil || f.moreRows == nil {
+		return rows, err
+	}
+
+	return append(rows, f.moreRows(blockID)...), nil
 }
 
 func (f *floorClient) LaneHasRowsAtOrBelow(ctx context.Context, laneNum uint8, maxHeight uint32) (bool, error) {
@@ -255,6 +266,24 @@ func TestLaneFloorWriterAsksAboutFloorlessLanesOnlyWhenOneMayExist(t *testing.T)
 	client.insert = nil
 
 	require.Positive(t, run(256), "a failed run asks next time")
+
+	// A run that refuses a lane, here lane 12 with a row too far above position 1, makes the next ask.
+	_, meta, err := c.store.GetBlockHeader(ctx, &c.blocks[157])
+	require.NoError(t, err)
+
+	client.moreRows = func(blockID uint32) []lane.MapRow {
+		if blockID != meta.ID {
+			return nil
+		}
+
+		return takesLane(t, 12, 1<<40)
+	}
+
+	require.Zero(t, run(257))
+
+	client.moreRows = nil
+
+	require.Positive(t, run(258), "a run after a refused lane asks")
 }
 
 // forkBlock stores a block without rows on the main-chain block below height and returns its ID.

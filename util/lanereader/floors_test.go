@@ -509,9 +509,20 @@ func TestComputeFloorsRebuildsAnUnflooredLaneBesideFlooredOnes(t *testing.T) {
 					rows = append(rows, takes(t, 9, span(1, 5)...))
 				}
 
+				if !tc.lateRow {
+					// Lane 11's only row is a fork's when the first run, with no floor stored, walks to genesis.
+					c.mined(nil, takes(t, 11, 1))
+				}
+
 				old := c.mined(c.mined(nil, rows...))
 				a1 := c.minedLine(old, 2)
-				writeAllFloors(t, store, a1, computeFloors(t, store, a1))
+				first := computeFloors(t, store, a1)
+				writeAllFloors(t, store, a1, first)
+
+				if !tc.lateRow {
+					require.Nil(t, first[11].Prev)
+					require.Equal(t, lane.Floor{Lane: 11, Position: 1}, first[11].Floor)
+				}
 
 				want := uint64(7)
 				if !tc.lateRow {
@@ -527,7 +538,10 @@ func TestComputeFloorsRebuildsAnUnflooredLaneBesideFlooredOnes(t *testing.T) {
 
 				floors, err := store.NewestLaneFloors(ctx, tip.height)
 				require.NoError(t, err)
-				require.Len(t, floors, 1, "only lane 7 keeps a floor")
+
+				for _, f := range floors {
+					require.NotEqual(t, uint8(9), f.Lane, "lane 9 has no floor")
+				}
 
 				got := computeFloors(t, store, tip)
 				require.Equal(t, a1.id, got[7].Prev.AnchorBlockID)

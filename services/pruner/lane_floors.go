@@ -159,7 +159,8 @@ func (s *Server) computeAndInsertLaneFloors(ctx context.Context, client boundedF
 
 	// A late insert deletes its lanes' floors and moves the count. So the run asks about lanes with no
 	// floor when the count moved, on the worker's first run, and after a run that failed or refused a
-	// lane. A lane whose only rows are on forks waits for its first main-chain row.
+	// lane. A lane whose only rows are on forks, written since the last ask, waits for the next ask or
+	// its first main-chain row.
 	ask := !s.laneFloorsAsked || lateRows != s.laneFloorsAskedAt
 
 	floors, err := lanereader.ComputeFloors(ctx, client, anchor, ask)

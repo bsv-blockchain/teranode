@@ -231,7 +231,7 @@ func (c *floorCalc) choosePrev(ctx context.Context) error {
 	// With no valid floor for any lane, or one gone, that lane's rows come from the whole chain.
 	c.toGenesis = len(c.prev) == 0 || gone
 
-	if c.toGenesis || !c.askUnfloored {
+	if !c.askUnfloored {
 		return nil
 	}
 
