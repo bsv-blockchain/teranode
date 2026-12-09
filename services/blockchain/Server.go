@@ -1798,23 +1798,43 @@ func (b *Blockchain) InsertLaneMapRowsInParts(stream grpc.ClientStreamingServer[
 	return stream.SendAndClose(&emptypb.Empty{})
 }
 
-// GetLaneCapGrants returns, for each lane with a hand-out other than a seed's grant, the grant below whose first position the
-// lane's positions are older than a height while the chain tip does not fall (lane.CapGrant), for
-// block assembly's restart dry run.
+// GetLaneCapGrants returns where block assembly's restart window starts for a reload against a
+// target with the cap at a height (lane.Cap), for its restart dry run. A request without a target,
+// from an older client, gets the cap height as its scan height.
 func (b *Blockchain) GetLaneCapGrants(ctx context.Context, req *blockchain_api.GetLaneCapGrantsRequest) (*blockchain_api.GetLaneCapGrantsResponse, error) {
 	ctx, _, deferFn := tracing.Tracer("blockchain").Start(ctx, "GetLaneCapGrants",
 		tracing.WithParentStat(b.stats),
 	)
 	defer deferFn()
 
-	grants, err := b.store.LaneCapGrants(ctx, req.GetHeight())
+	var target *chainhash.Hash
+
+	if t := req.GetTarget(); len(t) > 0 {
+		h, err := chainhash.NewHash(t)
+		if err != nil {
+			return nil, errors.WrapGRPC(errors.NewInvalidArgumentError("the restart target is not a block hash", err))
+		}
+
+		target = h
+	}
+
+	c, err := b.store.LaneCap(ctx, target, req.GetHeight())
 	if err != nil {
 		return nil, errors.WrapGRPC(err)
 	}
 
-	resp := &blockchain_api.GetLaneCapGrantsResponse{Grants: make([]*blockchain_api.LaneCapGrant, 0, len(grants))}
+	resp := &blockchain_api.GetLaneCapGrantsResponse{
+		Grants:       make([]*blockchain_api.LaneCapGrant, 0, len(c.Grants)),
+		CapTimeNanos: c.Time.UnixNano(),
+		ScanHeight:   c.ScanHeight,
+		UnknownLanes: make([]uint32, 0, len(c.Unknown)),
+	}
 
-	for _, g := range grants {
+	for _, l := range c.Unknown {
+		resp.UnknownLanes = append(resp.UnknownLanes, uint32(l))
+	}
+
+	for _, g := range c.Grants {
 		resp.Grants = append(resp.Grants, &blockchain_api.LaneCapGrant{
 			Lane:          uint32(g.Lane),
 			First:         g.First,

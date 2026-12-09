@@ -141,10 +141,11 @@ type ClientI interface {
 	// stored or its anchor block is not stored.
 	LaneFloor(ctx context.Context, laneNum uint8, anchorBlockID uint32) (*lane.StoredFloor, error)
 
-	// LaneCapGrants returns, for each lane with a hand-out other than a seed's grant, the grant below whose first position the
-	// lane's positions are older than height while the chain tip does not fall (lane.CapGrant), by lane. Block assembly's restart dry run
-	// at utxostore_laneMigration shadow starts its window there.
-	LaneCapGrants(ctx context.Context, height uint32) ([]lane.CapGrant, error)
+	// LaneCap returns where block assembly's restart window starts for a reload against target with
+	// the cap at height (lane.Cap): the cap time, each lane's cap grant chosen by it, the lanes whose
+	// hand-outs could not be read, and where utxoset's scan starts. Block assembly's restart dry run at
+	// utxostore_laneMigration shadow reads its window from there.
+	LaneCap(ctx context.Context, target *chainhash.Hash, height uint32) (*lane.Cap, error)
 
 	// LaneConversionFinished reports whether the newest recorded historical lane conversion segment
 	// is complete, false when none is recorded. At utxostore_laneMigration shadow it makes a

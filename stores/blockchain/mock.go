@@ -733,7 +733,7 @@ func (m *MockStore) LaneFloor(ctx context.Context, laneNum uint8, anchorBlockID 
 	panic(implementMe)
 }
 
-func (m *MockStore) LaneCapGrants(ctx context.Context, height uint32) ([]lane.CapGrant, error) {
+func (m *MockStore) LaneCap(ctx context.Context, target *chainhash.Hash, height uint32) (*lane.Cap, error) {
 	panic(implementMe)
 }
 

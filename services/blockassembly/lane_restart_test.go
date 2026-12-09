@@ -11,10 +11,8 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/go-subtree"
-	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockassembly/subtreeprocessor"
-	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/settings"
 	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
 	blockchainoptions "github.com/bsv-blockchain/teranode/stores/blockchain/options"
@@ -202,7 +200,7 @@ func TestLaneRestartDryRunCounts(t *testing.T) {
 			y := create(6, nil, 1000, lane.Pack(1, 61))  // block 1004 took it: mined_row, and in today's pool
 			create(7, nil, 1000, lane.Pack(1, 5))        // below lane 1's floor: mined_floor before capped
 			i := create(8, nil, 1000, lane.Pack(2, 500)) // an idle grant older than the cap: capped
-			create(9, nil, 1000, lane.Pack(9, 5))        // a lane with no grant inside the cap: capped
+			create(9, nil, 1000, lane.Pack(9, 5))        // a lane with no readable grant caps nothing: keep
 			c := create(10, nil, 1000, lane.Pack(1, 40)) // a double-spend's loser: conflicting
 			z := create(11, nil, 1000, lane.None)        // no_position, and in today's pool
 
@@ -241,18 +239,15 @@ func TestLaneRestartDryRunCounts(t *testing.T) {
 				logger:    ulogger.TestLogger{},
 				window:    store,
 				retention: 10,
-				grants: func(_ context.Context, height uint32) ([]lane.CapGrant, error) {
+				laneCap: func(_ context.Context, target *chainhash.Hash, height uint32) (*lane.Cap, error) {
 					require.Equal(t, uint32(995), height)
+					require.Equal(t, laneTestHash(1005), *target)
 
-					// Lane 2's grant comes first, so the window's start is each value's earliest, not the
-					// first grant's.
-					return []lane.CapGrant{
-						{Lane: 2, First: 1_000, Height: 998, HandedAt: handedAt.Add(time.Minute)},
-						{Lane: 1, First: 15, Height: 996, HandedAt: handedAt},
-					}, nil
-				},
-				capTime: func(context.Context, *chainhash.Hash, uint32, uint32) (time.Time, error) {
-					return handedAt.Add(-time.Hour), nil
+					// The window starts at the cap time and scan height, whatever the grants' own.
+					return &lane.Cap{Height: height, Time: handedAt, ScanHeight: 995, Grants: []lane.CapGrant{
+						{Lane: 2, First: 1_000, Height: 998, HandedAt: handedAt.Add(-time.Hour)},
+						{Lane: 1, First: 15, Height: 996, HandedAt: handedAt.Add(-2 * time.Hour)},
+					}}, nil
 				},
 				view: func(_ context.Context, _ uint32, ids map[uint32]bool) *lane.ChainView {
 					return idx.Snapshot().ViewOfIDs(ids)
@@ -272,10 +267,10 @@ func TestLaneRestartDryRunCounts(t *testing.T) {
 			}
 
 			require.Equal(t, map[string]uint64{
-				laneRecKeep:        4,
+				laneRecKeep:        5,
 				laneRecMinedRow:    minedRow,
 				laneRecMinedFloor:  1,
-				laneRecCapped:      2,
+				laneRecCapped:      1,
 				laneRecConflicting: 1,
 				laneRecNoPosition:  1,
 				laneRecAfterReload: 1,
@@ -284,7 +279,7 @@ func TestLaneRestartDryRunCounts(t *testing.T) {
 
 			require.Equal(t, map[string]uint64{
 				laneSampleBoth:            2,
-				laneSampleLanesOnly:       2,
+				laneSampleLanesOnly:       3,
 				laneSampleTodayMined:      1,
 				laneSampleTodayCapped:     1,
 				laneSampleTodayNoPosition: 1,
@@ -295,7 +290,8 @@ func TestLaneRestartDryRunCounts(t *testing.T) {
 			require.Equal(t, uint64(6), res.todayKept)
 			require.Equal(t, uint64(1), res.sampleRate)
 			require.Equal(t, handedAt, res.window.From)
-			require.Equal(t, uint32(996), res.window.FromHeight)
+			require.Equal(t, uint32(995), res.window.FromHeight)
+			require.Equal(t, uint64(1), res.keptWithoutCapGrant, "lane 9's record")
 
 			// Blocks 995 to 1005; only 1003 and 1004 took positions.
 			require.Equal(t, uint64(11), res.capBlocks)
@@ -307,11 +303,13 @@ func TestLaneRestartDryRunCounts(t *testing.T) {
 				laneLastReadRecords:          float64(read),
 				laneLastTodayReadRecords:     9,
 				laneLastTodayKept:            6,
-				laneLastWouldKeep:            4,
+				laneLastWouldKeep:            5,
 				laneLastReadRatio:            float64(read) / 9,
 				laneLastCapBlocks:            11,
 				laneLastCapBlocksWithoutRows: 9,
 				laneLastSampleRate:           1,
+				laneLastUnknownLanes:         0,
+				laneLastKeptWithoutCapGrant:  1,
 			}
 
 			requireLaneRestartPublished(t, res, last)
@@ -358,12 +356,17 @@ func (f *fakeLaneWindow) ReadLaneWindow(ctx context.Context, _ utxo.LaneWindow, 
 	return utxo.LaneWindowStats{Records: uint64(len(f.records))}, fn(f.records)
 }
 
+// capWith answers a run's cap read with grants and unknown lanes, a zero cap time and scan height.
+func capWith(unknown []uint8, grants ...lane.CapGrant) func(context.Context, *chainhash.Hash, uint32) (*lane.Cap, error) {
+	return func(_ context.Context, _ *chainhash.Hash, height uint32) (*lane.Cap, error) {
+		return &lane.Cap{Height: height, Grants: grants, Unknown: unknown}, nil
+	}
+}
+
 // The run's outcomes that need no store: no lane with a grant, no view of the target's chain, a
 // store that cannot read the window, a run cancelled during its read, and a sample rate above one.
 func TestLaneRestartDryRunOutcomes(t *testing.T) {
-	grants := func(context.Context, uint32) ([]lane.CapGrant, error) {
-		return []lane.CapGrant{{Lane: 1, First: 15, Height: 900, HandedAt: time.Now()}}, nil
-	}
+	grants := capWith(nil, lane.CapGrant{Lane: 1, First: 15, Height: 900, HandedAt: time.Now()})
 	noView := func(context.Context, uint32, map[uint32]bool) *lane.ChainView { return nil }
 	idx := laneTestIndex(t)
 	view := func(_ context.Context, _ uint32, ids map[uint32]bool) *lane.ChainView {
@@ -376,47 +379,52 @@ func TestLaneRestartDryRunOutcomes(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		window *fakeLaneWindow
-		grants func(context.Context, uint32) ([]lane.CapGrant, error)
-		// capTime is the cap block's time; nil for a zero time, which floors nothing.
-		capTime func(context.Context, *chainhash.Hash, uint32, uint32) (time.Time, error)
-		view    func(context.Context, uint32, map[uint32]bool) *lane.ChainView
-		pool    []*utxo.UnminedTransaction
-		rate    int // today's expected pool size, which sets the sample rate; 0 for the pool's size
-		cancel  bool
+		grants func(context.Context, *chainhash.Hash, uint32) (*lane.Cap, error)
+		view   func(context.Context, uint32, map[uint32]bool) *lane.ChainView
+		pool   []*utxo.UnminedTransaction
+		rate   int // today's expected pool size, which sets the sample rate; 0 for the pool's size
+		cancel bool
 		// sampleMax lowers laneRestartLaneSampleMax when set, and overflow is the count expected past it.
 		sampleMax int
 		overflow  uint64
 		outcome   string
 		records   map[string]uint64
 		sample    map[string]uint64
+		// unknownLanes and keptWithoutCapGrant are the lanes counted unknown and the kept records in a
+		// lane with no readable grant.
+		unknownLanes, keptWithoutCapGrant uint64
 	}{
 		{
-			// No lane has a hand-out: the window is not read, and today's positioned pool is capped.
-			name:    "no lane has a grant",
-			window:  &fakeLaneWindow{},
-			grants:  func(context.Context, uint32) ([]lane.CapGrant, error) { return nil, nil },
-			view:    func(context.Context, uint32, map[uint32]bool) *lane.ChainView { panic("no view is needed") },
-			pool:    []*utxo.UnminedTransaction{tx(1, lane.Pack(1, 5)), tx(2, lane.None)},
-			outcome: laneRunNoGrant,
-			records: map[string]uint64{},
-			sample:  map[string]uint64{laneSampleTodayCapped: 1, laneSampleTodayNoPosition: 1},
+			// No lane has a hand-out: the window is still read from the cap, and nothing is capped,
+			// so today's positioned transaction the window did not read is not read, not capped.
+			name:                "no lane has a grant",
+			window:              &fakeLaneWindow{records: []utxo.LaneWindowRecord{{Hash: laneTestHash(4), LanePosition: lane.Pack(1, 30), CreatedAt: 1}}},
+			grants:              capWith(nil),
+			view:                view,
+			pool:                []*utxo.UnminedTransaction{tx(1, lane.Pack(1, 5)), tx(2, lane.None)},
+			outcome:             laneRunDone,
+			records:             map[string]uint64{laneRecKeep: 1},
+			sample:              map[string]uint64{laneSampleLanesOnly: 1, laneSampleTodayNotRead: 1, laneSampleTodayNoPosition: 1},
+			keptWithoutCapGrant: 1,
 		},
 		{
-			// A lane with too few grants has First lane.FirstPosition and caps nothing; a lane with no
-			// grant while others have one caps every record. The window is read either way.
-			name: "a lane with no cap grant caps nothing and an absent lane caps all",
+			// A lane with too few grants has First lane.FirstPosition and caps nothing; so does a lane
+			// with no grant while others have one, and a lane whose hand-outs could not be read, which
+			// is counted.
+			name: "a lane with no cap grant, an absent lane and an unknown lane cap nothing",
 			window: &fakeLaneWindow{records: []utxo.LaneWindowRecord{
 				{Hash: laneTestHash(2), LanePosition: lane.Pack(1, 12), CreatedAt: 1},
 				{Hash: laneTestHash(3), LanePosition: lane.Pack(1, 30), CreatedAt: 1},
 				{Hash: laneTestHash(4), LanePosition: lane.Pack(2, 7), CreatedAt: 1},
+				{Hash: laneTestHash(6), LanePosition: lane.Pack(3, 7), CreatedAt: 1},
 			}},
-			grants: func(context.Context, uint32) ([]lane.CapGrant, error) {
-				return []lane.CapGrant{{Lane: 1, First: lane.FirstPosition, Height: 900, HandedAt: time.Now()}}, nil
-			},
-			view:    view,
-			outcome: laneRunDone,
-			records: map[string]uint64{laneRecKeep: 2, laneRecCapped: 1},
-			sample:  map[string]uint64{laneSampleLanesOnly: 2},
+			grants:              capWith([]uint8{3}, lane.CapGrant{Lane: 1, First: lane.FirstPosition, Height: 900, HandedAt: time.Now()}),
+			view:                view,
+			outcome:             laneRunDone,
+			records:             map[string]uint64{laneRecKeep: 4},
+			sample:              map[string]uint64{laneSampleLanesOnly: 4},
+			unknownLanes:        1,
+			keptWithoutCapGrant: 2,
 		},
 		{
 			// A handover's first grant starts right after the released lease's last taken, 15, inside
@@ -427,9 +435,7 @@ func TestLaneRestartDryRunOutcomes(t *testing.T) {
 				{Hash: laneTestHash(2), LanePosition: lane.Pack(1, 15), CreatedAt: 1},
 				{Hash: laneTestHash(3), LanePosition: lane.Pack(1, 16), CreatedAt: 1},
 			}},
-			grants: func(context.Context, uint32) ([]lane.CapGrant, error) {
-				return []lane.CapGrant{{Lane: 1, First: 16, Height: 900, HandedAt: time.Now()}}, nil
-			},
+			grants:  capWith(nil, lane.CapGrant{Lane: 1, First: 16, Height: 900, HandedAt: time.Now()}),
 			view:    view,
 			outcome: laneRunDone,
 			records: map[string]uint64{laneRecKeep: 1, laneRecCapped: 1},
@@ -492,20 +498,10 @@ func TestLaneRestartDryRunOutcomes(t *testing.T) {
 			overflow:  2,
 		},
 		{
-			name:    "the grants cannot be read",
-			window:  &fakeLaneWindow{},
-			grants:  func(context.Context, uint32) ([]lane.CapGrant, error) { return nil, context.DeadlineExceeded },
-			view:    view,
-			outcome: laneRunError,
-			records: map[string]uint64{},
-			sample:  map[string]uint64{},
-		},
-		{
-			name:   "the cap block's time cannot be read",
+			name:   "the cap cannot be read",
 			window: &fakeLaneWindow{},
-			grants: grants,
-			capTime: func(context.Context, *chainhash.Hash, uint32, uint32) (time.Time, error) {
-				return time.Time{}, context.DeadlineExceeded
+			grants: func(context.Context, *chainhash.Hash, uint32) (*lane.Cap, error) {
+				return nil, context.DeadlineExceeded
 			},
 			view:    view,
 			outcome: laneRunError,
@@ -564,10 +560,7 @@ func TestLaneRestartDryRunOutcomes(t *testing.T) {
 			today.expect(max(tc.rate, len(tc.pool)))
 			today.keep(tc.pool)
 
-			deps := laneRestartDeps{logger: ulogger.TestLogger{}, retention: 144, grants: tc.grants, capTime: tc.capTime, view: tc.view}
-			if deps.capTime == nil {
-				deps.capTime = func(context.Context, *chainhash.Hash, uint32, uint32) (time.Time, error) { return time.Time{}, nil }
-			}
+			deps := laneRestartDeps{logger: ulogger.TestLogger{}, retention: 144, laneCap: tc.grants, view: tc.view}
 
 			if tc.window != nil {
 				deps.window = tc.window
@@ -579,14 +572,15 @@ func TestLaneRestartDryRunOutcomes(t *testing.T) {
 			require.Equal(t, tc.records, res.records)
 			require.Equal(t, tc.sample, res.sample)
 			require.Equal(t, tc.overflow, res.laneSampleOverflow)
+			require.Equal(t, tc.unknownLanes, res.unknownLanes)
+			require.Equal(t, tc.keptWithoutCapGrant, res.keptWithoutCapGrant)
 
-			if tc.outcome == laneRunNoGrant || tc.outcome == laneRunNotReady || tc.outcome == laneRunError {
+			if tc.outcome == laneRunNotReady || tc.outcome == laneRunError {
 				require.False(t, tc.window.called, "no window is read")
 			}
 
-			// Only a run that ends done or no_qualifying_grant sets the last-run gauges and adds
-			// to the counters.
-			if tc.outcome != laneRunDone && tc.outcome != laneRunNoGrant {
+			// Only a run that ends done sets the last-run gauges and adds to the counters.
+			if tc.outcome != laneRunDone {
 				initLaneRestartMetrics()
 
 				prometheusLaneRestartLast.WithLabelValues(laneLastReadRecords).Set(12_345)
@@ -603,9 +597,9 @@ func TestLaneRestartDryRunOutcomes(t *testing.T) {
 	}
 }
 
-// The window starts at the earliest time and lowest height over the lanes' cap grants, but no
-// earlier than the cap block. Unread transactions in a lane that caps nothing count as capped only
-// if created before it.
+// The window starts at the cap time and the cap's scan height, whatever the times and heights on the
+// lanes' grants. Unread transactions in a lane that caps nothing count as capped only if created
+// before the cap time.
 func TestLaneRestartWindowStart(t *testing.T) {
 	idx := laneTestIndex(t)
 	now := time.Now()
@@ -618,6 +612,8 @@ func TestLaneRestartWindowStart(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		target     uint32 // 1010 when 0
+		capAt      time.Time
+		scan       uint32 // the cap height when 0
 		grants     []lane.CapGrant
 		read       []utxo.LaneWindowRecord
 		pool       []*utxo.UnminedTransaction
@@ -627,28 +623,31 @@ func TestLaneRestartWindowStart(t *testing.T) {
 		sample     map[string]uint64
 	}{
 		{
-			name: "the lowest over the lanes, from different grants",
+			// Grants handed out after the cap time, or recorded above the cap height, do not move it;
+			// a scan height below the cap height, after the tip fell, is where utxoset reads from.
+			name: "the cap time and scan height, not the grants'",
+			scan: 860,
 			grants: []lane.CapGrant{
-				{Lane: 1, First: lane.FirstPosition, Height: 950, HandedAt: now.Add(time.Hour)},
-				{Lane: 2, First: 30, Height: 990, HandedAt: now},
-				{Lane: 3, First: 40, Height: 970, HandedAt: now.Add(2 * time.Hour)},
+				{Lane: 1, First: lane.FirstPosition, Height: 950, HandedAt: capAt.Add(time.Hour)},
+				{Lane: 2, First: 30, Height: 990, HandedAt: capAt.Add(-time.Hour)},
+				{Lane: 3, First: 40, Height: 970, HandedAt: capAt.Add(2 * time.Hour)},
 			},
-			from:       now,
-			fromHeight: 950,
+			from:       capAt,
+			fromHeight: 860,
 			records:    map[string]uint64{},
 			sample:     map[string]uint64{},
 		},
 		{
 			// A lane with one grant handed out 30 days ago caps nothing, and can still be taking from it.
-			name:   "no earlier than the cap block",
+			name:   "a lane that caps nothing from the cap time",
 			grants: []lane.CapGrant{{Lane: 1, First: lane.FirstPosition, Height: 100, HandedAt: now.Add(-30 * 24 * time.Hour)}},
 			read:   []utxo.LaneWindowRecord{{Hash: laneTestHash(2), LanePosition: lane.Pack(1, 30), CreatedAt: now.Add(-time.Hour).UnixMilli()}},
 			pool: []*utxo.UnminedTransaction{
 				tx(2, lane.Pack(1, 30), now.Add(-time.Hour)),
 				tx(4, lane.Pack(1, 31), capAt.Add(-time.Hour)),
 				tx(6, lane.Pack(1, 32), capAt.Add(time.Hour)),
-				tx(10, lane.Pack(1, 34), capAt.Add(-time.Second)), // a second before the cap block: capped
-				tx(16, lane.Pack(1, 36), capAt),                   // at the cap block: missed, not capped
+				tx(10, lane.Pack(1, 34), capAt.Add(-time.Second)), // a second before the cap time: capped
+				tx(16, lane.Pack(1, 36), capAt),                   // at the cap time: missed, not capped
 				tx(12, lane.None, capAt.Add(-time.Hour)),          // no position, however old
 				tx(8, lane.Pack(1, 33), time.UnixMilli(0)),        // no creation time: missed, not capped
 			},
@@ -658,37 +657,52 @@ func TestLaneRestartWindowStart(t *testing.T) {
 			sample:     map[string]uint64{laneSampleBoth: 1, laneSampleTodayCapped: 2, laneSampleTodayNotRead: 3, laneSampleTodayNoPosition: 1},
 		},
 		{
-			// A target within the retention has cap height 0: no floor, so age caps nothing.
-			name:       "no time rule at cap height 0",
+			// A target within the retention has cap height 0, and its cap time is when genesis was
+			// stored, before any transaction: age caps nothing.
+			name:       "cap height 0",
 			target:     100,
+			capAt:      now.Add(-30 * 24 * time.Hour),
 			grants:     []lane.CapGrant{{Lane: 1, First: lane.FirstPosition, Height: 50, HandedAt: now.Add(-2 * time.Hour)}},
 			pool:       []*utxo.UnminedTransaction{tx(14, lane.Pack(1, 35), now.Add(-3*time.Hour))},
-			from:       now.Add(-2 * time.Hour),
-			fromHeight: 50,
+			from:       now.Add(-30 * 24 * time.Hour),
+			fromHeight: 0,
 			records:    map[string]uint64{},
 			sample:     map[string]uint64{laneSampleTodayNotRead: 1},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			target := tc.target
+			if target == 0 {
+				target = 1010
+			}
+
+			wantCapHeight := uint32(0)
+			if target > 144 {
+				wantCapHeight = target - 144
+			}
+
 			deps := laneRestartDeps{
 				logger:    ulogger.TestLogger{},
 				retention: 144,
 				window:    &fakeLaneWindow{records: tc.read},
-				grants:    func(context.Context, uint32) ([]lane.CapGrant, error) { return tc.grants, nil },
-				capTime: func(_ context.Context, _ *chainhash.Hash, targetHeight, height uint32) (time.Time, error) {
-					require.Equal(t, uint32(1010), targetHeight)
-					require.Equal(t, uint32(1010-144), height)
+				laneCap: func(_ context.Context, hash *chainhash.Hash, height uint32) (*lane.Cap, error) {
+					require.Equal(t, laneTestHash(target), *hash)
+					require.Equal(t, wantCapHeight, height)
 
-					return capAt, nil
+					c := &lane.Cap{Height: height, Time: capAt, ScanHeight: height, Grants: tc.grants}
+					if !tc.capAt.IsZero() {
+						c.Time = tc.capAt
+					}
+
+					if tc.scan != 0 {
+						c.ScanHeight = tc.scan
+					}
+
+					return c, nil
 				},
 				view: func(_ context.Context, _ uint32, ids map[uint32]bool) *lane.ChainView {
 					return idx.Snapshot().ViewOfIDs(ids)
 				},
-			}
-
-			target := tc.target
-			if target == 0 {
-				target = 1010
 			}
 
 			today := &laneRestartToday{target: laneTestHash(target), targetHeight: target, ids: laneTestIDs(900, 1010), started: now}
@@ -707,8 +721,8 @@ func TestLaneRestartWindowStart(t *testing.T) {
 }
 
 // A seed's lane holds only the seeder's grant, handed out at height 0 for records created far below
-// the cap height. The cap grants leave a seed's grant out, so no lane has a grant and the dry run
-// reads none of the seed's records.
+// the cap height. The cap grants leave a seed's grant out, and the window, from the cap, reads none
+// of the seed's records.
 func TestLaneRestartWindowSkipsASeedsLane(t *testing.T) {
 	if testing.Short() {
 		t.Skip("needs a Postgres container")
@@ -744,10 +758,7 @@ func TestLaneRestartWindowSkipsASeedsLane(t *testing.T) {
 		logger:    ulogger.TestLogger{},
 		window:    store,
 		retention: 144,
-		grants:    bc.LaneCapGrants,
-		capTime: func(context.Context, *chainhash.Hash, uint32, uint32) (time.Time, error) {
-			return time.Now().Add(-time.Hour), nil
-		},
+		laneCap:   laneCapOfStore(t, bc, time.Now().Add(-time.Hour)),
 		view: func(_ context.Context, _ uint32, ids map[uint32]bool) *lane.ChainView {
 			return idx.Snapshot().ViewOfIDs(ids)
 		},
@@ -758,8 +769,33 @@ func TestLaneRestartWindowSkipsASeedsLane(t *testing.T) {
 	today.expect(0)
 
 	res := runLaneRestartDryRun(ctx, deps, today)
-	require.Equal(t, laneRunNoGrant, res.outcome)
+	require.Equal(t, laneRunDone, res.outcome)
 	require.Zero(t, res.stats.Records, "no seeded record is read")
+	require.Zero(t, res.keptWithoutCapGrant)
+}
+
+// laneCapOfStore answers a run's cap read with the grants bc chooses when the cap time is at, the
+// cap height as the scan height. bc holds genesis alone, so the cap time is set on it and read at
+// cap height 0.
+func laneCapOfStore(t *testing.T, bc blockchain_store.Store, at time.Time) func(context.Context, *chainhash.Hash, uint32) (*lane.Cap, error) {
+	t.Helper()
+
+	withDB, ok := bc.(interface{ GetDB() *usql.DB })
+	require.True(t, ok)
+
+	_, err := withDB.GetDB().ExecContext(context.Background(), `UPDATE blocks SET inserted_at = $1 WHERE height = 0`, at.UTC().Format("2006-01-02 15:04:05"))
+	require.NoError(t, err)
+
+	return func(ctx context.Context, _ *chainhash.Hash, height uint32) (*lane.Cap, error) {
+		c, err := bc.LaneCap(ctx, nil, 0)
+		if err != nil {
+			return nil, err
+		}
+
+		c.Height, c.ScanHeight = height, height
+
+		return c, nil
+	}
 }
 
 // A chain started at genesis gives its first lease a grant at height 0, used until it is used up. After
@@ -795,8 +831,7 @@ func TestLaneRestartReadsAClosedGenesisGrant(t *testing.T) {
 		logger:    ulogger.TestLogger{},
 		window:    window,
 		retention: 144,
-		grants:    bc.LaneCapGrants,
-		capTime:   func(context.Context, *chainhash.Hash, uint32, uint32) (time.Time, error) { return capAt, nil },
+		laneCap:   laneCapOfStore(t, bc, capAt),
 		view: func(_ context.Context, _ uint32, ids map[uint32]bool) *lane.ChainView {
 			return idx.Snapshot().ViewOfIDs(ids)
 		},
@@ -831,94 +866,6 @@ func (w *timedLaneWindow) ReadLaneWindow(_ context.Context, win utxo.LaneWindow,
 	}
 
 	return utxo.LaneWindowStats{Records: uint64(len(read))}, fn(read)
-}
-
-// At cap height 0, where no cap block floors the window, a seed's height-0 grant is left out of the
-// cap grants: its records count as capped and the window starts at a later validator's grant. A
-// genesis-started node's height-0 grant is a real one, and the window reads its records.
-func TestLaneRestartWindowLeavesOutASeedsGrant(t *testing.T) {
-	if testing.Short() {
-		t.Skip("needs a Postgres container")
-	}
-
-	for _, tc := range []struct {
-		name       string
-		holder     string
-		read       uint64
-		fromHeight uint32
-		// afterGrant: the window starts after the height-0 grant was handed out.
-		afterGrant bool
-	}{
-		{"a seed", lane.SeedHolderPrefix + "host", 0, 60, true},
-		{"a genesis-started node", "teranode@host", 50, 0, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
-			store := newLaneUtxosetStore(t)
-
-			bcURL, err := url.Parse("sqlitememory://")
-			require.NoError(t, err)
-
-			bc, err := blockchain_store.NewStore(ulogger.TestLogger{}, bcURL, laneShadowSettings(t))
-			require.NoError(t, err)
-
-			t.Cleanup(func() { _ = bc.Close(context.Background()) })
-
-			const records = 50
-
-			id, g, _, err := bc.OpenLaneLease(ctx, blockchainoptions.LaneLeaseOpen{Holder: tc.holder, Height: 0, GrantMin: records, CloseAfter: time.Minute})
-			require.NoError(t, err)
-
-			_, err = bc.ReleaseLaneLease(ctx, blockchainoptions.LaneLeaseRelease{Lease: id, Lane: g.Lane, LastTaken: g.First + records - 1})
-			require.NoError(t, err)
-
-			grantAt := time.Now().Add(-24 * time.Hour).UTC()
-
-			withDB, ok := bc.(interface{ GetDB() *usql.DB })
-			require.True(t, ok)
-
-			_, err = withDB.GetDB().ExecContext(ctx, `UPDATE lane_handout SET handed_at = $1 WHERE lane = $2`, grantAt, int(g.Lane))
-			require.NoError(t, err)
-
-			for i := range uint32(records) {
-				createLaneTestTx(t, store, laneTestTx(t, 100+i), 1+i, lane.Pack(g.Lane, g.First+uint64(i)), true)
-			}
-
-			_, live, _, err := bc.OpenLaneLease(ctx, blockchainoptions.LaneLeaseOpen{Holder: "validator@host", Height: 60, GrantMin: 100, CloseAfter: time.Minute})
-			require.NoError(t, err)
-			require.NotEqual(t, g.Lane, live.Lane)
-
-			idx := laneTestIndex(t)
-
-			deps := laneRestartDeps{
-				logger:    ulogger.TestLogger{},
-				window:    store,
-				retention: 144,
-				grants:    bc.LaneCapGrants,
-				capTime: func(context.Context, *chainhash.Hash, uint32, uint32) (time.Time, error) {
-					t.Fatal("a target within the retention has cap height 0 and no cap block")
-
-					return time.Time{}, nil
-				},
-				view: func(_ context.Context, _ uint32, ids map[uint32]bool) *lane.ChainView {
-					return idx.Snapshot().ViewOfIDs(ids)
-				},
-			}
-			deps.lastUpdate, _ = utxo.As[utxo.LaneLastUpdateReader](store)
-
-			today := &laneRestartToday{target: laneTestHash(100), targetHeight: 100, ids: laneTestIDs(1, 100), started: time.Now().Add(time.Minute)}
-			today.expect(0)
-
-			res := runLaneRestartDryRun(ctx, deps, today)
-			require.Equal(t, laneRunDone, res.outcome)
-
-			t.Logf("window from %s, height %d, records read %d, judged %v", res.window.From, res.window.FromHeight, res.stats.Records, res.records)
-
-			require.Equal(t, tc.read, res.stats.Records)
-			require.Equal(t, tc.fromHeight, res.window.FromHeight)
-			require.Equal(t, tc.afterGrant, res.window.From.After(grantAt), "on Aerospike the window starts by time")
-		})
-	}
 }
 
 // laneRestartViewSource is a lane index source with one block, genesis, and no rows.
@@ -1013,7 +960,7 @@ func TestLaneIndexHoldsTarget(t *testing.T) {
 	require.True(t, laneIndexHoldsTarget(laneTestBlocks{1: 4, 2: 5, 3: 6}, 6, ids))
 }
 
-// A run from a reload reads its grants through the assembler's blockchain client and waits for the
+// A run from a reload reads its cap through the assembler's blockchain client and waits for the
 // process's lane index, and judges with the UTXO store's window read where the store has one.
 func TestLaneRestartDepsComeFromTheAssembler(t *testing.T) {
 	ba, _, cleanup := setupDiskSortTest(t)
@@ -1023,19 +970,18 @@ func TestLaneRestartDepsComeFromTheAssembler(t *testing.T) {
 	require.NoError(t, err)
 
 	deps := ba.laneRestartDeps()
+	genesis := ba.settings.ChainCfgParams.GenesisHash
 
-	got, err := deps.grants(context.Background(), 0)
+	got, err := deps.laneCap(context.Background(), genesis, 0)
 	require.NoError(t, err)
-	require.Len(t, got, 1)
-	require.Equal(t, grant.Lane, got[0].Lane)
-	require.Equal(t, lane.FirstPosition, got[0].First, "a lane with one grant has none two before it, so it caps nothing")
-	require.Zero(t, got[0].Height)
+	require.Len(t, got.Grants, 1)
+	require.Equal(t, grant.Lane, got.Grants[0].Lane)
+	require.Equal(t, lane.FirstPosition, got.Grants[0].First, "a lane with one grant has none two before it, so it caps nothing")
+	require.Zero(t, got.Grants[0].Height)
+	require.False(t, got.Time.IsZero(), "the cap time, when genesis was stored")
 
-	got, err = deps.grants(context.Background(), 1)
-	require.NoError(t, err)
-	require.Len(t, got, 1, "a lane with a grant is present at any height, though that grant was handed out at height 0")
-	require.Equal(t, grant.Lane, got[0].Lane)
-	require.Equal(t, lane.FirstPosition, got[0].First)
+	_, err = deps.laneCap(context.Background(), genesis, 1)
+	require.Error(t, err, "no block is stored at or above the cap height")
 
 	coinbaseTx, err := bt.NewTxFromString("02000000010000000000000000000000000000000000000000000000000000000000000000ffffffff03510101ffffffff0100f2052a01000000232103656065e6886ca1e947de3471c9e723673ab6ba34724476417fa9fcef8bafa604ac00000000")
 	require.NoError(t, err)
@@ -1044,42 +990,15 @@ func TestLaneRestartDepsComeFromTheAssembler(t *testing.T) {
 		require.NoError(t, ba.blockchainClient.AddBlock(context.Background(), &model.Block{Header: h, CoinbaseTx: coinbaseTx, TransactionCount: 1, Subtrees: []*chainhash.Hash{}}, ""))
 	}
 
-	_, capMeta, err := ba.blockchainClient.GetBlockHeader(context.Background(), blockHeader1.Hash())
+	got, err = deps.laneCap(context.Background(), blockHeader3.Hash(), 1)
 	require.NoError(t, err)
-
-	at, err := deps.capTime(context.Background(), blockHeader2.Hash(), 2, 1)
-	require.NoError(t, err)
-	require.Equal(t, time.Unix(int64(capMeta.Timestamp), 0), at, "the cap block's insert time, a block below the target")
-
-	_, err = deps.capTime(context.Background(), blockHeader2.Hash(), 3, 3)
-	require.Error(t, err, "no block at that height on the target's chain")
-
-	limited := &headerLimitClient{ClientI: ba.blockchainClient, limit: 2}
-	ba.blockchainClient, ba.settings.BlockChain.MaxBlockHeadersPerRequest = limited, 2
-	at, err = deps.capTime(context.Background(), blockHeader3.Hash(), 3, 1)
-	require.NoError(t, err, "a server limit below the blocks to read")
-	require.Equal(t, time.Unix(int64(capMeta.Timestamp), 0), at, "the next request starts below the oldest header of the one before")
-	require.Equal(t, []uint64{2, 1}, limited.counts, "each request within the limit")
+	require.Len(t, got.Grants, 1, "a lane with a grant is present at any height, though that grant was handed out at height 0")
+	require.Equal(t, lane.FirstPosition, got.Grants[0].First)
+	require.Equal(t, uint32(1), got.ScanHeight, "no block off the target's chain")
 
 	require.Equal(t, reflect.ValueOf(laneRestartReaderView).Pointer(), reflect.ValueOf(deps.view).Pointer(), "the process's lane index")
 	require.Nil(t, deps.window, "the SQL store cannot read the window")
 	require.Equal(t, ba.settings.UtxoStore.UnminedTxRetention, deps.retention)
-}
-
-// headerLimitClient refuses a header read above limit, as the blockchain service does, and records each count.
-type headerLimitClient struct {
-	blockchain.ClientI
-	limit  uint64
-	counts []uint64
-}
-
-func (c *headerLimitClient) GetBlockHeaders(ctx context.Context, hash *chainhash.Hash, count uint64) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error) {
-	c.counts = append(c.counts, count)
-	if count > c.limit {
-		return nil, nil, errors.NewInvalidArgumentError("%d headers requested, maximum is %d", count, c.limit)
-	}
-
-	return c.ClientI.GetBlockHeaders(ctx, hash, count)
 }
 
 // blockingWindowStore is a UTXO store whose window read blocks until its run is cancelled, and says

@@ -11,14 +11,15 @@ import (
 // utxostore_laneMigration shadow: every record written since the window's start (the lanes design,
 // "Job two: block assembly's restart"). Each store reads it by what it can bound a read with.
 type LaneWindow struct {
-	// From is the window's start: the earliest hand-out time over the lanes' cap grants
-	// (lane.CapGrant.HandedAt), but no earlier than the time the blockchain database recorded the cap
-	// block. Aerospike reads every record last updated at or after From.
+	// From is the window's start: the cap time, when the blockchain database first stored a block at
+	// or above the cap height (lane.Cap.Time). Aerospike reads every record last updated at or after
+	// From.
 	From time.Time
 
-	// FromHeight is the window's start as a height: the lowest height over the lanes' cap grants
-	// (lane.CapGrant.Height), but no lower than the cap height. utxoset reads every tx_body row
-	// created at or above FromHeight, and every row of tx_body_carry.
+	// FromHeight is the window's start as a height: the cap's scan height, the lower of the cap
+	// height and one above the lowest fork point of a block at or above it off the target's chain
+	// (lane.Cap.ScanHeight). utxoset reads every tx_body row created at or above FromHeight, and
+	// every row of tx_body_carry.
 	FromHeight uint32
 }
 
