@@ -39,6 +39,7 @@ const (
 	FillCopyParentGone       LaneFillCount = "parent copy: not filled, a parent's record is gone"
 	FillCopyParentNoPosition LaneFillCount = "parent copy: not filled, a parent's record holds no position"
 	FillCopyNoInputs         LaneFillCount = "parent copy: not filled, the record's inputs are not stored"
+	FillCopyExternalMissing  LaneFillCount = "parent copy: not filled, the record's external transaction is missing from the external store"
 )
 
 // What the fill did with a slot move a spender's record lists as owed.
@@ -47,6 +48,7 @@ const (
 	FillOwedSettled    LaneFillCount = "owed slot move: settled, nothing to move"
 	FillOwedNotMoved   LaneFillCount = "owed slot move: not made, the parent's slot holds the checkpoint marker or refused the move"
 	FillOwedNoInputs   LaneFillCount = "owed slot move: not made, the spender's inputs are not stored"
+	FillOwedNoExternal LaneFillCount = "owed slot move: not made, the spender's external transaction is missing from the external store"
 	FillOwedNoPosition LaneFillCount = "owed slot move: not made, the spender's record holds no position"
 	FillOwedBadInput   LaneFillCount = "owed slot move: not made, it names an input the spender does not have"
 )
@@ -129,10 +131,11 @@ type LaneFillOptions struct {
 // still lack, and tallies the record as the fill left it. On each record it fills:
 //
 //   - each spent slot that holds no position, with its spender's own position, read from the
-//     spender's record. A spender whose record is gone was deleted by legacy pruning, which deletes
-//     a record only once it is mined, fully spent and past its delete height, so its slot gets lane
-//     255 position 1, which the genesis row SentinelRow writes covers. A spender whose record holds
-//     no position leaves its slot empty;
+//     spender's record. A slot whose spender has no record gets lane 255 position 1, which the
+//     genesis row SentinelRow writes covers: the spender was deleted by legacy pruning, or, on a
+//     node stopped between a spend at off and its create, never stored. The fill cannot tell the
+//     two apart; either way the spend stands, as it does for the parent's delete height today. A
+//     spender whose record holds no position leaves its slot empty;
 //   - on a master record that is not a coinbase and has no copy of its parents' positions, the copy,
 //     from the record's inputs and each parent's own position. A copy is whole or absent: one
 //     parent gone or without a position, too many parents for the bin, or no stored inputs leave it
@@ -237,7 +240,11 @@ func (f *laneFill) fillOnce(ctx context.Context, rec *aerospike.Record) (aerospi
 		}
 	}
 
-	ops := plan.ops()
+	ops, err := plan.ops()
+	if err != nil {
+		return nil, nil, false, errors.NewProcessingError("[lane fill] record of %s", txid, err)
+	}
+
 	if len(ops) == 0 {
 		return bins, counts, false, nil
 	}
@@ -280,7 +287,7 @@ type fillPlan struct {
 	stillOwed []uint32 // the owed moves left; empty removes the bin
 }
 
-func (p *fillPlan) ops() []*aerospike.Operation {
+func (p *fillPlan) ops() ([]*aerospike.Operation, error) {
 	var ops []*aerospike.Operation
 
 	if p.slots != nil {
@@ -289,9 +296,11 @@ func (p *fillPlan) ops() []*aerospike.Operation {
 
 	if p.copy != nil {
 		bin, err := parentLanePositionsBin(p.copy)
-		if err == nil {
-			ops = append(ops, aerospike.PutOp(bin))
+		if err != nil {
+			return nil, err
 		}
+
+		ops = append(ops, aerospike.PutOp(bin))
 	}
 
 	if p.settle {
@@ -302,7 +311,7 @@ func (p *fillPlan) ops() []*aerospike.Operation {
 		}
 	}
 
-	return ops
+	return ops, nil
 }
 
 // apply returns bins as the record holds them after the plan's write, in the types a read returns.
@@ -487,8 +496,9 @@ func binLanePositionOrNone(v interface{}) uint64 {
 
 // fillInputs reads a master record's inputs once, for the parent copy and the owed moves.
 type fillInputs struct {
-	read   bool
-	inputs []*bt.Input // nil when the record stores none
+	read            bool
+	inputs          []*bt.Input // nil when the record stores none
+	externalMissing bool        // the record is external and the external store has no file for it
 }
 
 // get returns the record's inputs, nil when none are stored. Only each input's parent outpoint is
@@ -528,6 +538,7 @@ func (fi *fillInputs) get(ctx context.Context, f *laneFill, key *aerospike.Key, 
 		tx, err := f.s.GetTxFromExternalStore(ctx, txid)
 		if err != nil {
 			if errors.Is(err, errors.ErrNotFound) {
+				fi.externalMissing = true
 				return nil, nil
 			}
 
@@ -590,7 +601,11 @@ func (f *laneFill) planParentCopy(ctx context.Context, key *aerospike.Key, txid 
 		return err
 	}
 
-	if len(inputs) == 0 {
+	switch {
+	case fi.externalMissing:
+		counts[FillCopyExternalMissing]++
+		return nil
+	case len(inputs) == 0:
 		counts[FillCopyNoInputs]++
 		return nil
 	}
@@ -653,7 +668,11 @@ func (f *laneFill) planOwedMoves(ctx context.Context, key *aerospike.Key, txid c
 		return err
 	}
 
-	if len(inputs) == 0 {
+	switch {
+	case fi.externalMissing:
+		counts[FillOwedNoExternal] += int64(len(owed))
+		return nil
+	case len(inputs) == 0:
 		counts[FillOwedNoInputs] += int64(len(owed))
 		return nil
 	}

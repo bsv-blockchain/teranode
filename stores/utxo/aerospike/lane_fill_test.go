@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -194,6 +195,27 @@ func TestFillLaneCoverage(t *testing.T) {
 	_, owes := recordBin(t, client, store, owedSpender, 0, fields.SlotMovesOwed)
 	require.True(t, owes, "the create recorded the moves as owed")
 
+	// An owed move a run made before it was killed, but did not yet settle: the parent's slot
+	// already holds the spender's position. A run again settles it without a write to the parent.
+	movedParent := laneParent(t, 12, 1)
+	create(movedParent, utxo.WithLanePosition(lane.Pack(9, 3)), stub)
+	movedSpender := laneChild(t, movedParent, 0)
+	spend(movedSpender, lane.Pack(9, 30))
+	create(movedSpender, utxo.WithLanePosition(lane.Pack(9, 30)), utxo.WithParentLanePositions([]uint64{lane.Pack(9, 3)}),
+		utxo.WithSlotMovesOwed([]uint32{0}))
+
+	// An external record whose transaction file is missing from the external store.
+	lost := chainhash.HashH([]byte(t.Name() + " lost"))
+	lostKey, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), lost[:])
+	require.NoError(t, err)
+	require.NoError(t, client.Put(nil, lostKey, aerospike.BinMap{
+		fields.TxID.String():         lost[:],
+		fields.IsCoinbase.String():   false,
+		fields.External.String():     true,
+		fields.Utxos.String():        []interface{}{},
+		fields.LanePosition.String(): lane.ToSigned(lane.Pack(8, 10)),
+	}))
+
 	t.Cleanup(teranode_aerospike.SetMaxParentLanePositions(2))
 
 	sentinelRows := 0
@@ -219,13 +241,13 @@ func TestFillLaneCoverage(t *testing.T) {
 	}
 
 	scanned := []*bt.Tx{offParent, offSpender, shortParent, first, third, prunedParent, unpositionedParent, unpositioned, pageParent, pageSpender,
-		parentA, parentB, copyChild, orphan, unpositionedChild, wide, owedParent, owedSpender, externalChild}
+		parentA, parentB, copyChild, orphan, unpositionedChild, wide, owedParent, owedSpender, externalChild, movedParent, movedSpender}
 
 	generations := func() map[string]uint32 {
 		out := map[string]uint32{}
 
-		keys := make([]*aerospike.Key, 0, 3+len(scanned))
-		keys = append(keys, bodilessKey, trimmedKey, recordKey(t, store, pageParent, 1))
+		keys := make([]*aerospike.Key, 0, 4+len(scanned))
+		keys = append(keys, bodilessKey, trimmedKey, lostKey, recordKey(t, store, pageParent, 1))
 
 		for _, tx := range scanned {
 			keys = append(keys, recordKey(t, store, tx, 0))
@@ -247,6 +269,7 @@ func TestFillLaneCoverage(t *testing.T) {
 		teranode_aerospike.FillCopyParentNoPosition: 1,
 		teranode_aerospike.FillCopyTooMany:          1,
 		teranode_aerospike.FillCopyNoInputs:         1,
+		teranode_aerospike.FillCopyExternalMissing:  1,
 	}
 
 	before := generations()
@@ -259,7 +282,7 @@ func TestFillLaneCoverage(t *testing.T) {
 			teranode_aerospike.FillSlotSentinel: 1,
 			teranode_aerospike.FillCopyWritten:  4,
 			teranode_aerospike.FillOwedMoved:    1,
-			teranode_aerospike.FillOwedSettled:  1,
+			teranode_aerospike.FillOwedSettled:  2,
 		}
 		for c, n := range unfillable {
 			want[c] = n
@@ -271,17 +294,36 @@ func TestFillLaneCoverage(t *testing.T) {
 
 		// The tally counts each record as the run would leave it.
 		require.Equal(t, int64(1), tally.Counts[audit.SlotEmpty])
-		require.Equal(t, int64(4), tally.Counts[audit.ParentsMissing])
+		require.Equal(t, int64(5), tally.Counts[audit.ParentsMissing])
 		require.Zero(t, tally.Counts[audit.OwedMoves])
 	})
 
-	t.Run("a run stopped after half the partitions, then run again", func(t *testing.T) {
-		fill(t, false, all[:2048])
+	t.Run("a run killed part way, then run again", func(t *testing.T) {
+		movedParentGeneration := before[fmt.Sprintf("%x", recordKey(t, store, movedParent, 0).Digest())]
+
+		killCtx, kill := context.WithCancel(ctx)
+		defer kill()
+
+		var partitionsDone atomic.Int64
+
+		_, _, err := store.FillLaneCoverage(killCtx, audit.NewChain(nil, 0), teranode_aerospike.LaneFillOptions{
+			LaneAuditOptions: teranode_aerospike.LaneAuditOptions{Partitions: all, Workers: 4, Progress: func(int, int64) {
+				if partitionsDone.Add(1) == 1500 {
+					kill()
+				}
+			}},
+			SentinelRow: func(context.Context) error {
+				sentinelRows++
+				return nil
+			},
+		})
+		require.ErrorContains(t, err, "context canceled")
+
 		tally, _ := fill(t, false, all)
 
-		require.Equal(t, 1, sentinelRows, "the genesis row is written once, before its slot")
+		require.GreaterOrEqual(t, sentinelRows, 1, "the genesis row is written before its slot")
 		require.Equal(t, int64(1), tally.Counts[audit.SlotEmpty])
-		require.Equal(t, int64(4), tally.Counts[audit.ParentsMissing])
+		require.Equal(t, int64(5), tally.Counts[audit.ParentsMissing])
 		require.Zero(t, tally.Counts[audit.OwedMoves])
 
 		slots := func(tx *bt.Tx, record uint32) []uint64 {
@@ -303,6 +345,11 @@ func TestFillLaneCoverage(t *testing.T) {
 		_, owes := recordBin(t, client, store, owedSpender, 0, fields.SlotMovesOwed)
 		require.False(t, owes, "and settled")
 
+		_, owes = recordBin(t, client, store, movedSpender, 0, fields.SlotMovesOwed)
+		require.False(t, owes, "a move made before the kill is settled")
+		require.Equal(t, movedParentGeneration, generations()[fmt.Sprintf("%x", recordKey(t, store, movedParent, 0).Digest())],
+			"without a write to its parent")
+
 		copyOf := func(tx *bt.Tx) interface{} {
 			v, _ := recordBin(t, client, store, tx, 0, fields.ParentLanePositions)
 			return v
@@ -322,12 +369,28 @@ func TestFillLaneCoverage(t *testing.T) {
 	})
 
 	t.Run("a repeat writes nothing", func(t *testing.T) {
-		filled := generations()
+		filled, rowsBefore := generations(), sentinelRows
 
 		_, report := fill(t, false, all)
 		require.Equal(t, unfillable, report.Counts, "only what cannot be filled is counted again")
 		require.Equal(t, filled, generations())
-		require.Equal(t, 1, sentinelRows)
+		require.Equal(t, rowsBefore, sentinelRows)
+	})
+
+	t.Run("a live spend and unspend on a slot bin the fill grew", func(t *testing.T) {
+		second := laneChild(t, shortParent, 1)
+		create(second, utxo.WithLanePosition(lane.Pack(7, 40)), utxo.WithParentLanePositions([]uint64{lane.Pack(7, 3)}))
+
+		spends, err := store.SpendWithLanePosition(ctx, second, 101, lane.Pack(7, 40), utxo.IgnoreFlags{})
+		require.NoError(t, err)
+
+		v, _ := recordBin(t, client, store, shortParent, 0, fields.SpendingLanePositions)
+		require.Equal(t, []uint64{lane.Pack(7, 4), lane.Pack(7, 40), lane.Pack(7, 5)}, slotLanes(t, v))
+
+		require.NoError(t, store.Unspend(ctx, spends))
+
+		v, _ = recordBin(t, client, store, shortParent, 0, fields.SpendingLanePositions)
+		require.Equal(t, []uint64{lane.Pack(7, 4), 0, lane.Pack(7, 5)}, slotLanes(t, v))
 	})
 
 	t.Run("a record changed after it was read is read again", func(t *testing.T) {
