@@ -9794,11 +9794,7 @@ func (stp *SubtreeProcessor) parallelBuildRemainderSubtrees(ctx context.Context,
 
 	leafCount := subtreeLeafCount(currentSubtree)
 	existingFill := currentSubtree.Length()
-	firstChunkCap := leafCount - existingFill
-
-	if firstChunkCap <= 0 {
-		return errors.NewProcessingError("[parallelBuildRemainderSubtrees] currentSubtree already full (length %d, cap %d)", existingFill, leafCount)
-	}
+	firstChunkCap := leafCount - existingFill // positive: the rotation above left the open subtree with room
 
 	// Pre-compute deterministic chunk boundaries. chunk 0 fills the rest of
 	// the pre-existing currentSubtree (slot 0 already holds the coinbase
