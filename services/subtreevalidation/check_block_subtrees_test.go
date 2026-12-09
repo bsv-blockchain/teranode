@@ -2366,6 +2366,16 @@ func mockTipHeaders(server *Server, tip *model.BlockHeader) {
 		Return([]*model.BlockHeader{tip}, []*model.BlockHeaderMeta{{ID: 100}}, nil).Maybe()
 }
 
+// parentsNotFound answers every outpoint as a parent the store does not hold.
+func parentsNotFound(outpoints []utxo.Outpoint) []utxo.ParentOutput {
+	answers := make([]utxo.ParentOutput, len(outpoints))
+	for i := range answers {
+		answers[i].Status = utxo.ParentOutputTxNotFound
+	}
+
+	return answers
+}
+
 func setupTestServer(t *testing.T) (*Server, func()) {
 	logger := &ulogger.TestLogger{}
 
@@ -2387,6 +2397,9 @@ func setupTestServer(t *testing.T) (*Server, func()) {
 	mockUtxoStore.On("BatchDecorate",
 		mock.Anything, mock.Anything, mock.Anything).
 		Return(nil).Maybe()
+	// The level prefetch's read: no parent is in the store by default.
+	mockUtxoStore.On("ParentOutputsForValidation", mock.Anything, mock.Anything).
+		Return(parentsNotFound, nil).Maybe()
 	// Set up default mock for GetBlockHeight method
 	// No conflicting index: cached subtrees take the per-transaction path these
 	// tests were written against. Tests of the index path wrap the store.
