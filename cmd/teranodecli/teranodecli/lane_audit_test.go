@@ -199,6 +199,7 @@ func TestLaneAuditRefusesBeforeOpening(t *testing.T) {
 		{name: "no aerospike namespace", store: "aerospike://localhost:3000", wantErr: "names no namespace"},
 		{name: "workers above limit", store: "aerospike://localhost:3000/test", flags: []string{"--workers", "65"}, wantErr: "--workers"},
 		{name: "64 workers pass the limit", store: "aerospike://localhost:3000", flags: []string{"--workers", "64"}, wantErr: "names no namespace"},
+		{name: "an unreachable aerospike cluster", store: "aerospike://127.0.0.1:1/test", wantErr: "could not connect to aerospike"},
 		{name: "an argument", store: "utxoset://localhost/x", args: []string{"extra"}, wantErr: "takes no arguments"},
 		{name: "a height past uint32", store: "utxoset://localhost/x", flags: []string{"--from-height", "4294967296"}, wantErr: "not a block height"},
 		{name: "an unknown table", store: "utxoset://localhost/x", flags: []string{"--tables", "tx_mined,utxos"}, wantErr: "\"utxos\" is not one of"},

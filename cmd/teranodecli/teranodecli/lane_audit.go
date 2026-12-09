@@ -44,7 +44,9 @@ also counts the spender position in the slot of every spent output (a position, 
 marker a record-less spender leaves, the conversion's marker for a spender pruned before it, empty,
 or a frozen output), page records with a position, without one, or with
 a value that is not a position, and slot moves still owed. A page's position is compared with
-its master's, and a page whose master holds another is a fault. On utxoset it also counts the unspent outputs and spend
+its master's, and a page whose master holds another or none is a fault; a master that cannot be
+read is counted apart, and so is a sampled parent that cannot be read. A record whose inputs cannot
+be read has its copy counted as malformed, a fault, and the scan goes on. On utxoset it also counts the unspent outputs and spend
 journal rows that hold their creator's position, and checks each valid one that names its
 creator's block against that block, or for a coinbase in lane 254 against the block its position
 names. A coinbase coin mined in a walked main-chain block is a fault when its position names a
@@ -88,12 +90,13 @@ The Aerospike scan reads every record in the chosen partitions with its inputs b
 stored transaction of each external record with a parent copy, the master of each page holding a
 position, and one record per parent for each sampled copy. The utxoset utxo and spend_journal
 tables are read row by row, a full scan of each table; the record tables are read with their
-tx_inpoints, and each sampled copy costs five key lookups per parent. A run limited with --partitions or
+tx_inpoints, and each sampled copy costs five lookups per parent: three by key, and the tx_mined
+and spend_journal ones probe every height partition of their table. A run limited with --partitions or
 --tables counts only what it read; the report prints its scope.
 
 The positions queued for the rows check stay in memory until it runs. Measured on synthetic
-positions, that is about 470 bytes for each block and lane plus 3 to 14 bytes a position: about
-3.4 GiB for 900 million positions over 900,000 blocks. --from-height bounds it, since nothing
+positions, that is about 470 bytes for each block and lane plus 3 to 14 bytes a position: from about
+3.4 GiB to about 12 GiB for 900 million positions over 900,000 blocks, by how densely they pack. --from-height bounds it, since nothing
 mined only below it is queued.`
 
 type laneAuditFlags struct {
@@ -236,24 +239,26 @@ func laneAuditScanFor(ctx context.Context, logger ulogger.Logger, tSettings *set
 			return nil, release, err
 		}
 
+		// Both open here, before the blockchain store, so a cluster that cannot be reached or an
+		// external store that cannot open fails the command before that store's startup writes.
+		client, err := util.GetAerospikeClient(logger, storeURL, tSettings)
+		if err != nil {
+			return nil, release, errors.NewStorageError("could not connect to aerospike", err)
+		}
+
+		external, err := aerospike.LaneAuditExternalStore(logger, storeURL, tSettings)
+		if err != nil {
+			return nil, release, errors.NewStorageError("could not open the external transaction store", err)
+		}
+
+		release = func() {
+			closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), laneAuditCloseTimeout)
+			defer cancel()
+
+			_ = external.Close(closeCtx)
+		}
+
 		return func(ctx context.Context, chain *audit.Chain) (*audit.Tally, error) {
-			client, err := util.GetAerospikeClient(logger, storeURL, tSettings)
-			if err != nil {
-				return nil, errors.NewStorageError("could not connect to aerospike", err)
-			}
-
-			external, err := aerospike.LaneAuditExternalStore(logger, storeURL, tSettings)
-			if err != nil {
-				return nil, errors.NewStorageError("could not open the external transaction store", err)
-			}
-
-			defer func() {
-				closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), laneAuditCloseTimeout)
-				defer cancel()
-
-				_ = external.Close(closeCtx)
-			}()
-
 			var done atomic.Int64
 
 			started := time.Now()
@@ -263,6 +268,7 @@ func laneAuditScanFor(ctx context.Context, logger ulogger.Logger, tSettings *set
 				Workers:       *f.workers,
 				External:      external,
 				ParentSamples: *f.parentSamples,
+				ReadPolicy:    util.GetAerospikeReadPolicy(tSettings),
 				Progress: func(_ int, scanned int64) {
 					if n := done.Add(1); n%256 == 0 || int(n) == len(partitions) {
 						say(fmt.Sprintf("scanned %d of %d partitions, %d records, %.0f records a second\n",

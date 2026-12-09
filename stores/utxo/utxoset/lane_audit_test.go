@@ -227,6 +227,13 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 		lane.AppendPositions(nil, []uint64{main}), families[3].TxIDChainHash()[:])
 	require.NoError(t, err)
 
+	// One more child keeps a valid copy beside tx_inpoints that do not parse.
+	unreadable := family([]uint64{main, stampedAt}, false, outpoint{mainTx, 1}, outpoint{stamped, 6})
+	_, err = s.pool.Exec(ctx, `UPDATE tx_ident SET tx_inpoints = '\x01'::bytea WHERE txid = $1`, unreadable.TxIDChainHash()[:])
+	require.NoError(t, err)
+
+	families = append(families, unreadable)
+
 	dsn, ok := storeDSNs.Load(s)
 	require.True(t, ok)
 	storeURL, err := url.Parse(dsn.(string))
@@ -260,7 +267,7 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 		audit.CoverNoOwn:             int64(5 + len(children) + len(families)), // the unmined record, the stray coinbase, the three spenders and the children
 		audit.ParentsPresent:         12,                                       // the children with one entry for each distinct parent
 		audit.ParentsUncounted:       1,                                        // mainTx, mined through the block path, which keeps no inpoints
-		audit.ParentsMalformed:       3,                                        // the off-chain record's, the child with two entries for one parent, and the one short of a parent
+		audit.ParentsMalformed:       4,                                        // the off-chain record's, the child with two entries for one parent, the one short of a parent, and the one whose tx_inpoints do not parse
 		audit.ParentsSampleMatch:     9,
 		audit.ParentsSampleWrong:     2,
 		audit.ParentsSampleUnchecked: 1, // the child of a transaction never stored
@@ -288,7 +295,7 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 	require.Equal(t, int64(1), tally.Counts[audit.BlocksWithRows])
 	require.Equal(t, int64(3), tally.Counts[audit.CoverCovered], "the coinbase's two rows share one block and position")
 	require.Equal(t, int64(3), tally.Counts[audit.CoverMissed], "the identity row's own position, the stamped coins' and the journal row's are checked")
-	require.Equal(t, int64(10+len(offTx.Outputs)+len(wrongCoinbase.Outputs)+len(notCoinbase.Outputs)), tally.Faults())
+	require.Equal(t, int64(11+len(offTx.Outputs)+len(wrongCoinbase.Outputs)+len(notCoinbase.Outputs)), tally.Faults())
 }
 
 func TestAuditLaneCoverageRefusesUtxoset(t *testing.T) {

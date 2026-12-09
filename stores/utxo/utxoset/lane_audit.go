@@ -299,7 +299,7 @@ func countParents(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tally, s
 
 	decoded, err := subtree.NewTxInpointsFromBytes(inpoints)
 	if err != nil {
-		return "", errors.NewStorageError("[utxoset] read the tx_inpoints of %x", txid, err)
+		return audit.ParentsMalformed, nil
 	}
 
 	parents := decoded.GetParentTxHashes()

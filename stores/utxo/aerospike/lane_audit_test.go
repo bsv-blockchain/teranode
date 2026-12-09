@@ -254,6 +254,36 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 		fields.TxID.String():         txF[:],
 		fields.LanePosition.String(): signed(lane.Pack(3, 9)),
 	})
+	// G, H, I and J hold a parent copy beside inputs that cannot be read: an input that is not bytes,
+	// one that does not parse, a trimmed reference of the wrong length, and an external copy that
+	// does not parse.
+	txG, txH, txI, txJ := chainhash.Hash{0x10}, chainhash.Hash{0x11}, chainhash.Hash{0x12}, chainhash.Hash{0x13}
+	for i, unreadable := range []struct {
+		txid     chainhash.Hash
+		external bool
+		inputs   interface{}
+	}{
+		{txG, false, []interface{}{"not bytes"}},
+		{txH, false, []interface{}{[]byte{1, 2, 3}}},
+		{txI, true, []interface{}{[]byte{1, 2, 3}}},
+		{txJ, true, nil},
+	} {
+		bins := aerospike.BinMap{
+			fields.TxID.String():                unreadable.txid[:],
+			fields.IsCoinbase.String():          false,
+			fields.BlockIDs.String():            []interface{}{11},
+			fields.LanePosition.String():        signed(lane.Pack(3, uint64(30+i))),
+			fields.ParentLanePositions.String(): []interface{}{signed(lane.Pack(3, 5))},
+			fields.External.String():            unreadable.external,
+		}
+		if unreadable.inputs != nil {
+			bins[fields.Inputs.String()] = unreadable.inputs
+		}
+
+		put(unreadable.txid[:], bins)
+	}
+	require.NoError(t, blobs.Set(ctx, txJ[:], fileformat.FileTypeTx, []byte{1, 2, 3}))
+
 	// The scan names its bins, so a record holding none of them never reaches the audit.
 	put([]byte("not a transaction"), aerospike.BinMap{"other": 1})
 	put([]byte("no txid"), aerospike.BinMap{"other": 1, fields.BlockIDs.String(): []interface{}{11}})
@@ -276,17 +306,17 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 	require.Equal(t, 4096, progressed)
 
 	require.Equal(t, map[audit.Count]int64{
-		audit.OwnLane:                17, // A, D, E and the created records with a position
+		audit.OwnLane:                21, // A, D, E, G to J and the created records with a position
 		audit.OwnNone:                2,  // B and the unpositioned parent
 		audit.OwnCoinbaseLane:        1,  // C
-		audit.CoverQueued:            16, // A, C and the created records with a position
+		audit.CoverQueued:            20, // A, C, G to J and the created records with a position
 		audit.CoverNoOwn:             2,  // B and the unpositioned parent
 		audit.CoverOffMain:           2,  // D and E
 		audit.ParentsPresent:         8,  // the children with one entry for each distinct parent, inline and external
 		audit.ParentsUncounted:       3,  // A, whose record keeps no inputs, the child whose stored copy is gone, and the body-less child
 		audit.ParentsMissing:         3,  // B and the two parents
 		audit.ParentsNotApplicable:   1,  // C
-		audit.ParentsMalformed:       5,  // D, E, the inline and trimmed children with two entries for one parent, and the one short of a parent
+		audit.ParentsMalformed:       9,  // D, E, G to J, the inline and trimmed children with two entries for one parent, and the one short of a parent
 		audit.ParentsSampleMatch:     4,
 		audit.ParentsSampleWrong:     2,
 		audit.ParentsSampleUnchecked: 2, // the children of a coinbase the store never held and of the unpositioned parent
@@ -305,9 +335,27 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 		audit.Unrecognised:           1,
 		audit.BlockIDsUnreadable:     2, // B and D
 	}, tally.Counts)
-	require.Equal(t, map[string]int64{"aerospike master record": 20}, tally.Kinds)
-	require.Equal(t, map[uint8]int64{3: 17, lane.CoinbaseLane: 1}, tally.Lanes)
-	require.Equal(t, int64(14), tally.Faults())
+	require.Equal(t, map[string]int64{"aerospike master record": 24}, tally.Kinds)
+	require.Equal(t, map[uint8]int64{3: 21, lane.CoinbaseLane: 1}, tally.Lanes)
+	require.Equal(t, int64(18), tally.Faults())
+
+	// A point read that fails is counted, and the scan goes on: with a read policy that times out
+	// at once, no page is compared with its master and no sampled parent is checked.
+	failing := aerospike.NewPolicy()
+	failing.TotalTimeout = time.Nanosecond
+	failing.MaxRetries = 0
+
+	unread, err := teranode_aerospike.AuditLaneCoverage(ctx, client, namespace, set,
+		audit.NewChain([]audit.Block{{ID: 11, Height: 100, MinedSet: true}}, 0),
+		teranode_aerospike.LaneAuditOptions{Partitions: partitions, Workers: 8, External: blobs, ParentSamples: 100, ReadPolicy: failing})
+	require.NoError(t, err)
+
+	for count, want := range map[audit.Count]int64{
+		audit.PageMasterUnread: 4, audit.PageOwnWrong: 0, audit.PageNoMaster: 0,
+		audit.ParentsSampleUnread: 8, audit.ParentsSampleMatch: 0, audit.ParentsSampleWrong: 0, audit.ParentsSampleUnchecked: 0,
+	} {
+		require.Equal(t, want, unread.Counts[count], string(count))
+	}
 
 	// An external transaction the audit cannot read stops it: with no store to read from, and with
 	// a read that fails other than by finding nothing.

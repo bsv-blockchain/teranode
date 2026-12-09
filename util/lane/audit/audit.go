@@ -37,7 +37,7 @@ const (
 const (
 	ParentsNotApplicable Count = "parent copy: none needed (coinbase)"
 	ParentsMissing       Count = "parent copy: missing"
-	ParentsMalformed     Count = "parent copy: unreadable, holds an invalid position, or holds more or fewer entries than the record has distinct parents (FAULT)"
+	ParentsMalformed     Count = "parent copy: unreadable, holds an invalid position, holds more or fewer entries than the record has distinct parents, or sits beside inputs that cannot be read (FAULT)"
 	ParentsPresent       Count = "parent copy: present, one entry per distinct parent"
 	ParentsUncounted     Count = "parent copy: present, but the store keeps no inputs to count its parents by (body not stored, inpoints not stored, or no stored transaction)"
 )
@@ -48,6 +48,7 @@ const (
 	ParentsSampleMatch     Count = "parent copy, sampled: every entry is its parent's own position"
 	ParentsSampleWrong     Count = "parent copy, sampled: an entry is not its parent's own position (FAULT)"
 	ParentsSampleUnchecked Count = "parent copy, sampled: a parent has no record holding a position, so it is not checked"
+	ParentsSampleUnread    Count = "parent copy, sampled: a parent's record could not be read, so it is not checked"
 )
 
 // What the slot of a spent output holds: the spender's position.
@@ -63,13 +64,14 @@ const (
 
 // Aerospike page records and moves still owed.
 const (
-	PageWithOwn    Count = "page record: holds a position"
-	PageOwnWrong   Count = "page record: holds a position its master record does not hold (FAULT)"
-	PageNoMaster   Count = "page record: holds a position, but its master record is gone"
-	PageWithoutOwn Count = "page record: holds no position"
-	PageInvalidOwn Count = "page record: holds a value that is not a valid position (FAULT)"
-	OwedMoves      Count = "master record: slot moves still owed"
-	Unrecognised   Count = "record that is not a transaction record"
+	PageWithOwn      Count = "page record: holds a position"
+	PageOwnWrong     Count = "page record: holds a position its master record does not hold (FAULT)"
+	PageNoMaster     Count = "page record: holds a position, but its master record is gone"
+	PageMasterUnread Count = "page record: its master could not be read, so it is not compared"
+	PageWithoutOwn   Count = "page record: holds no position"
+	PageInvalidOwn   Count = "page record: holds a value that is not a valid position (FAULT)"
+	OwedMoves        Count = "master record: slot moves still owed"
+	Unrecognised     Count = "record that is not a transaction record"
 
 	// BlockIDsUnreadable counts records whose block IDs hold a value that is not a block ID; the
 	// record is judged by the IDs that are.
@@ -492,9 +494,9 @@ func (t *Tally) Report(w io.Writer, samples []Sample) error {
 var reportOrder = []Count{
 	OwnNone, OwnInvalid, OwnLane, OwnCoinbaseLane, OwnCoinbaseLaneWrong, OwnCoinbaseLaneNotCB, OwnCoinbaseElsewhere, OwnConversionLane,
 	ParentsNotApplicable, ParentsMissing, ParentsMalformed, ParentsPresent, ParentsUncounted,
-	ParentsSampleMatch, ParentsSampleWrong, ParentsSampleUnchecked,
+	ParentsSampleMatch, ParentsSampleWrong, ParentsSampleUnchecked, ParentsSampleUnread,
 	SlotPosition, SlotCheckpoint, SlotConversionMarker, SlotEmpty, SlotFrozen, SlotInvalid, SlotUnreadable,
-	PageWithOwn, PageOwnWrong, PageNoMaster, PageWithoutOwn, PageInvalidOwn, OwedMoves, Unrecognised, BlockIDsUnreadable,
+	PageWithOwn, PageOwnWrong, PageNoMaster, PageMasterUnread, PageWithoutOwn, PageInvalidOwn, OwedMoves, Unrecognised, BlockIDsUnreadable,
 	CoinWithPosition, CoinWithoutPosition, CoinInvalid, JournalWithPosition, JournalWithoutPosition, JournalInvalid,
 	CoverNoOwn, CoverUnmined, CoverOffMain, CoverBlockZero, CoverCoinbase, CoverBelowWalk, CoverQueued, CoverCoinSkipped, CoverCoinQueued, CoverCoinNotCB, CoverCoinCoinbaseWrong, CoverCovered, CoverNoRows, CoverMissed, CoverBadRow,
 	BlocksWithRows, BlocksBefore, BlocksBeforeWalk, BlocksGap, BlocksGapMined, BlocksBadRows,
