@@ -99,9 +99,10 @@ func (e *env) rewindOneBlock(ctx context.Context, pf *preflightResult, bl blockT
 		return err
 	}
 
-	// The block's proof file is its own, whichever of its subtrees another block shares.
-	if delErr := e.subtreeStore.Del(ctx, bl.hash[:], fileformat.FileTypeLaneProof); delErr != nil {
-		e.logger.Debugf("proof file delete %s: %v", bl.hash.String(), delErr)
+	// The block's proof file is its own, whichever of its subtrees another block shares. It goes
+	// before the block row, so a failure leaves the block for a rerun to delete again.
+	if delErr := e.subtreeStore.Del(ctx, bl.hash[:], fileformat.FileTypeLaneProof); delErr != nil && !errors.Is(delErr, errors.ErrNotFound) {
+		return errors.NewStorageError("deleting the proof file of block %s", bl.hash.String(), delErr)
 	}
 
 	if err = e.blockchainStore.DeleteBlock(ctx, bl.hash); err != nil {

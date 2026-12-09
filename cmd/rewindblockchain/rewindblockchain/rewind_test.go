@@ -1888,6 +1888,48 @@ func TestRewind_ClearsBlockIDReservationsBeforeAFailure(t *testing.T) {
 	require.Zero(t, countBlockIDReservations(t, ctx, bcStore), "phase 2 must clear the reservations before it deletes any block")
 }
 
+// A proof file the subtree store fails to delete stops the rewind before it deletes the block's
+// row, so a rerun finds the block and deletes the file; a missing proof file is passed over.
+func TestRewind_KeepsTheBlockWhenItsProofFileCannotBeDeleted(t *testing.T) {
+	ctx := context.Background()
+	bcStore, utxoStore, subtreeStore, tSettings := newTestStores(t, ctx)
+
+	storeChainWithPendingChild(t, ctx, bcStore, tSettings, nil)
+
+	_, tipBefore, err := bcStore.GetBestBlockHeader(ctx)
+	require.NoError(t, err)
+
+	run := func(subtree blob.Store) (*Stats, error) {
+		return Rewind(ctx, logger(), tSettings, Options{
+			TargetHeight: 2,
+			AssumeYes:    true,
+			Stores:       &Stores{Blockchain: bcStore, UTXO: utxoStore, Subtree: subtree},
+		})
+	}
+
+	_, err = run(proofDelFailsStore{Store: subtreeStore})
+	require.ErrorContains(t, err, "deleting the proof file")
+
+	_, tipAfter, err := bcStore.GetBestBlockHeader(ctx)
+	require.NoError(t, err)
+	require.Equal(t, tipBefore.Height, tipAfter.Height, "the block whose proof file stayed is not deleted")
+
+	stats, err := run(subtreeStore)
+	require.NoError(t, err)
+	require.Equal(t, 2, stats.BlocksDeleted, "the rerun deletes the blocks, with no proof file to find")
+}
+
+// proofDelFailsStore fails every delete of a proof file.
+type proofDelFailsStore struct{ blob.Store }
+
+func (s proofDelFailsStore) Del(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...options.FileOption) error {
+	if fileType == fileformat.FileTypeLaneProof {
+		return errors.NewStorageError("the subtree store is read-only")
+	}
+
+	return s.Store.Del(ctx, key, fileType, opts...)
+}
+
 // TestClearBlockIDReservations_StoreAndForceNotIdle covers the two edges of the
 // clear: a store that keeps no reservations is refused rather than skipped, and
 // with --force-not-idle the operator is warned that a running node's in-memory

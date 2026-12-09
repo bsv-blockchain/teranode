@@ -15,8 +15,9 @@ import (
 // block's subtrees in block order, each with the positions it took by lane, so a merkle proof finds
 // the subtree holding a transaction from its lane position. The mined step writes it, for every
 // block, this node's own included, from the lane bitmaps files it reads for the rows, after the
-// strict checks and before the rows insert, so a block with mined_set has its file. A rerun writes
-// it again. It is kept as long as the block's subtree files: written with the longer of the two
+// strict checks and before the rows insert. So at strict lane input a block this step marks mined
+// has its file; a block marked mined before this step wrote files, or whose write failed before
+// strict, has none, and only a backfill writes it. A rerun writes it again. It is kept as long as the block's subtree files: written with the longer of the two
 // subtree retentions, made permanent by the block persister with them, extended with them after a
 // failed attempt or a conflicting rewrite, and deleted with them by the rewind tool. A block with
 // no subtrees has no proof file: its coinbase is the whole block.
