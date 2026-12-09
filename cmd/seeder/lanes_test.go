@@ -1623,18 +1623,18 @@ func TestSeededParentsThroughTheLaneReaderAndPruner(t *testing.T) {
 
 	v := r.MainView()
 
-	deep := v.Lookup(context.Background(), pos(of(200, false)))
+	deep := v.Lookup(pos(of(200, false)))
 	require.True(t, deep.Mined)
 	require.Equal(t, lane.ViaFloor, deep.Via, "a block more than the settle depth deep is folded into the floor")
 
-	shallow := v.Lookup(context.Background(), pos(of(395, false)))
+	shallow := v.Lookup(pos(of(395, false)))
 	require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaRow, BlockID: shallow.BlockID, Height: 395, Seeded: true}, shallow)
 
 	judge := r.PruneJudge(lanereader.PruneStoreUtxoset, 288)
 	defer judge.Done()
 
 	verdict := func(c lanereader.PruneCandidate) lanereader.PruneVerdict {
-		return judge.Judge(context.Background(), lanereader.TodayDelete, &c)
+		return judge.Judge(lanereader.TodayDelete, &c)
 	}
 
 	require.Equal(t, lanereader.PruneVerdict{Lanes: lanereader.PruneDelete, Reason: lanereader.ReasonSettled},

@@ -1,7 +1,6 @@
 package lanereader
 
 import (
-	"context"
 	"math/rand/v2"
 	"testing"
 
@@ -64,7 +63,7 @@ func runPruneBench(b *testing.B, r *Reader, retention uint32, candidates []*Prun
 	b.ResetTimer()
 
 	for b.Loop() {
-		j.Judge(context.Background(), TodayDelete, candidates[i])
+		j.Judge(TodayDelete, candidates[i])
 
 		i++
 		if i == len(candidates) {

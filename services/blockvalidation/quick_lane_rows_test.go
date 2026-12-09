@@ -897,14 +897,14 @@ func TestQuickValidatedBlockCommit(t *testing.T) {
 		v := r.MainView()
 
 		for i, pos := range positions {
-			require.True(t, v.Lookup(context.Background(), pos).Mined, "transaction %d of the quick-validated block is mined", i)
+			require.True(t, v.Lookup(pos).Mined, "transaction %d of the quick-validated block is mined", i)
 		}
 
 		judge := r.PruneJudge(lanereader.PruneStoreUtxoset, bv.settings.GlobalBlockHeightRetention)
 		defer judge.Done()
 
 		// a0 is spent by a1, both in the quick-validated block.
-		verdict := judge.Judge(context.Background(), lanereader.TodayDelete, &lanereader.PruneCandidate{
+		verdict := judge.Judge(lanereader.TodayDelete, &lanereader.PruneCandidate{
 			ParentPos: positions[0],
 			Spenders:  []lanereader.PruneSpender{{Pos: positions[1]}},
 		})

@@ -44,6 +44,38 @@ func (s *rowStore) readsOf(blockID uint32) int {
 	return s.reads[blockID]
 }
 
+// waitIdle waits until the overflow's background reader has read every queued block.
+func waitIdle(t *testing.T, o *Overflow) {
+	t.Helper()
+
+	for start := time.Now(); ; time.Sleep(time.Millisecond) {
+		o.mu.Lock()
+		idle := o.reading == nil && len(o.queue) == 0
+		o.mu.Unlock()
+
+		if idle {
+			return
+		}
+
+		require.Less(t, time.Since(start), 5*time.Second, "the background reader is still busy")
+	}
+}
+
+// settled looks pos up on v again after each background read it queued, up to five times: a spilled
+// row not yet in the cache answers ViaUnread at first.
+func settled(t *testing.T, o *Overflow, v *ChainView, pos uint64) Answer {
+	t.Helper()
+
+	a := v.Lookup(pos)
+
+	for i := 0; i < 5 && a.Via == ViaUnread; i++ {
+		waitIdle(t, o)
+		a = v.Lookup(pos)
+	}
+
+	return a
+}
+
 // spillChain is a testChain whose index spills past budget, and the store its rows are read back
 // from.
 type spillChain struct {
@@ -132,8 +164,8 @@ func overflowChain(t *testing.T, add func(id, parent, height uint32, rows ...[]M
 }
 
 // TestOverflowReadsARowOncePerRow checks that many parents in one spilled row read it once, that a
-// lookup below the row's first hole reads nothing, and that the cache keeps the row read last even at
-// a budget of zero.
+// lookup below the row's first hole reads nothing, and that the cache keeps the row asked for last
+// even at a budget of zero.
 func TestOverflowReadsARowOncePerRow(t *testing.T) {
 	c := newSpillChain(t, 100, 0)
 	c.add(1, 0, 1, holed(t, 3, 1, 10_000))
@@ -143,23 +175,131 @@ func TestOverflowReadsARowOncePerRow(t *testing.T) {
 	v := c.main()
 
 	for p := uint64(1); p <= 10; p++ {
-		require.Equal(t, ViaRow, v.Lookup(context.Background(), Pack(3, p)).Via)
+		require.Equal(t, ViaRow, v.Lookup(Pack(3, p)).Via)
 	}
 
 	require.Zero(t, c.store.readsOf(1), "a lookup below the first hole ends at the entry")
 
+	require.Equal(t, Answer{Via: ViaUnread}, v.Lookup(Pack(3, 12)), "not in the cache yet: cannot judge, and the block is queued")
+	waitIdle(t, c.over)
+
 	for p := uint64(11); p <= 10_000; p++ {
-		require.Equal(t, (p-1)%5 != 0 || p == 10_000, v.Lookup(context.Background(), Pack(3, p)).Mined, "position %d", p)
+		require.Equal(t, (p-1)%5 != 0 || p == 10_000, v.Lookup(Pack(3, p)).Mined, "position %d", p)
 	}
 
 	require.Equal(t, 1, c.store.readsOf(1), "about 2,000 parents in the row, one read")
 
-	// Two rows taking turns under a cache that holds one read each again; one at a time reads once.
-	v.Lookup(context.Background(), Pack(4, 20))
-	v.Lookup(context.Background(), Pack(3, 20))
-	v.Lookup(context.Background(), Pack(4, 20))
+	// Two rows taking turns under a cache that holds one row each read again; one at a time reads once.
+	settled(t, c.over, v, Pack(4, 20))
+	settled(t, c.over, v, Pack(3, 20))
+	settled(t, c.over, v, Pack(4, 20))
 	require.Equal(t, 2, c.store.readsOf(1))
 	require.Equal(t, 2, c.store.readsOf(2))
+
+	// A block read for one row brings its other spilled rows; the row asked for stays cached.
+	c.add(3, 2, 3, holed(t, 5, 1, 1_000), holed(t, 6, 1, 1_000))
+	c.tip(3)
+	require.True(t, settled(t, c.over, c.main(), Pack(5, 20)).Mined)
+	require.True(t, c.main().Lookup(Pack(5, 22)).Mined)
+	require.Equal(t, 1, c.store.readsOf(3))
+}
+
+// TestOverflowLookupNeverWaits checks that a lookup answers at once while its block's read hangs, that
+// a block is queued once however many lookups ask, that a full queue turns requests away, and that one
+// read caches every spilled row of its block.
+func TestOverflowLookupNeverWaits(t *testing.T) {
+	lane3, lane4 := holed(t, 3, 1, 100), holed(t, 4, 1, 100)
+	release := make(chan struct{})
+
+	var reads atomic.Int32
+
+	o := NewOverflow(1<<20, func(_ context.Context, blockID uint32) ([]MapRow, error) {
+		reads.Add(1)
+
+		if blockID == 1 {
+			<-release
+		}
+
+		return append(append([]MapRow{}, lane3...), lane4...), nil
+	}, time.Minute)
+
+	spilled := func(id uint32, rows []MapRow) *indexRow {
+		full, err := loadRow(id, rows[0])
+		require.NoError(t, err)
+
+		return full.spilledCopy()
+	}
+
+	r3, r4 := spilled(1, lane3), spilled(1, lane4)
+	both := func(uint32) []*indexRow { return []*indexRow{r3, r4} }
+
+	start := time.Now()
+
+	for range 100 {
+		_, err := o.row(r3, both)
+		require.ErrorIs(t, err, errOverflowQueued)
+	}
+
+	require.Less(t, time.Since(start), time.Second, "no lookup waited for the hanging read")
+	require.Eventually(t, func() bool { return reads.Load() == 1 }, 5*time.Second, time.Millisecond)
+
+	// Block 1's read hangs; the queue fills behind it, and past it a request is turned away.
+	for id := uint32(2); id < 2+overflowQueueLen; id++ {
+		_, err := o.row(spilled(id, lane3), func(uint32) []*indexRow { return nil })
+		require.ErrorIs(t, err, errOverflowQueued)
+	}
+
+	_, err := o.row(spilled(1_000, lane3), func(uint32) []*indexRow { return nil })
+	require.ErrorIs(t, err, errOverflowQueued)
+	require.Equal(t, uint64(1), o.Stats().Dropped)
+
+	close(release)
+	waitIdle(t, o)
+	require.Equal(t, int32(1+overflowQueueLen), reads.Load(), "block 1 read once for its 100 lookups")
+
+	row, err := o.row(r4, both)
+	require.NoError(t, err, "lane 4's row came with lane 3's read")
+	require.Equal(t, r4.last, row.last)
+	require.Equal(t, int32(1+overflowQueueLen), reads.Load())
+}
+
+// TestOverflowFailedReadMarksTheRow checks that a store that refuses, or does not answer within the
+// overflow's time, marks the rows of the read failed, so they answer at once without a read.
+func TestOverflowFailedReadMarksTheRow(t *testing.T) {
+	rows := holed(t, 3, 1, 100)
+
+	var hang atomic.Bool
+
+	o := NewOverflow(0, func(ctx context.Context, _ uint32) ([]MapRow, error) {
+		if hang.Load() {
+			<-ctx.Done()
+
+			return nil, ctx.Err()
+		}
+
+		return nil, errors.NewServiceError("the blockchain service is down")
+	}, 50*time.Millisecond)
+
+	none := func(uint32) []*indexRow { return nil }
+
+	for i, stuck := range []bool{false, true} {
+		hang.Store(stuck)
+
+		full, err := loadRow(uint32(1+i), rows[0])
+		require.NoError(t, err)
+
+		r := full.spilledCopy()
+
+		_, err = o.row(r, none)
+		require.ErrorIs(t, err, errOverflowQueued)
+		waitIdle(t, o)
+
+		_, err = o.row(r, none)
+		require.ErrorIs(t, err, errOverflowRecent)
+	}
+
+	stats := o.Stats()
+	require.Equal(t, []uint64{2, 2, 0}, []uint64{stats.Failures, stats.Skips, stats.Loads})
 }
 
 // recountHoleBytes is heldHoleBytes counted afresh from the blocks' rows.
@@ -171,166 +311,6 @@ func (x *Index) recountHoleBytes() uint64 {
 	}
 
 	return n
-}
-
-// TestOverflowJoinerWaitsItsOwnTime checks that a lookup joining another's slow read gives up at its
-// own wait, while the read carries on for its first caller.
-func TestOverflowJoinerWaitsItsOwnTime(t *testing.T) {
-	rows := holed(t, 3, 1, 100)
-	release := make(chan struct{})
-
-	o := NewOverflow(0, func(context.Context, uint32) ([]MapRow, error) {
-		<-release
-
-		return rows, nil
-	}, time.Minute)
-
-	full, err := loadRow(1, rows[0])
-	require.NoError(t, err)
-
-	r := full.spilledCopy()
-
-	first := make(chan error, 1)
-
-	go func() {
-		_, err := o.row(context.Background(), r, time.Minute)
-		first <- err
-	}()
-
-	require.Eventually(t, func() bool {
-		o.mu.Lock()
-		defer o.mu.Unlock()
-
-		return len(o.inflight) == 1
-	}, 5*time.Second, time.Millisecond)
-
-	start := time.Now()
-	_, err = o.row(context.Background(), r, 20*time.Millisecond)
-	require.Error(t, err)
-	require.Less(t, time.Since(start), time.Second, "the joiner waited about its own 20 ms, not the first caller's minute")
-
-	// A joiner whose caller is done stops waiting at once, whatever its own wait.
-	done, stop := context.WithCancel(context.Background())
-	time.AfterFunc(20*time.Millisecond, stop)
-
-	start = time.Now()
-	_, err = o.row(done, r, time.Minute)
-	require.Error(t, err)
-	require.Less(t, time.Since(start), time.Second, "the joiner stopped when its caller was done")
-
-	close(release)
-	require.NoError(t, <-first)
-	require.Equal(t, uint64(1), o.Stats().Loads)
-
-	// A caller with no time left neither reads nor marks the row failed.
-	other, err := loadRow(2, rows[0])
-	require.NoError(t, err)
-
-	_, err = o.row(context.Background(), other.spilledCopy(), 0)
-	require.Error(t, err)
-	stats := o.Stats()
-	require.Equal(t, []uint64{1, 0}, []uint64{stats.Loads, stats.Failures})
-
-	// Nor does a caller that is already done, whatever its wait.
-	cancelled, cancel := context.WithCancel(context.Background())
-	cancel()
-
-	for id := uint32(10); id < 30; id++ {
-		done, err := loadRow(id, rows[0])
-		require.NoError(t, err)
-
-		_, err = o.row(cancelled, done.spilledCopy(), time.Minute)
-		require.Error(t, err)
-	}
-
-	stats = o.Stats()
-	require.Equal(t, []uint64{1, 0}, []uint64{stats.Loads, stats.Failures})
-
-	// A caller out of time waiting for a read permit has not asked the store: the row is not failed.
-	o.reads <- struct{}{}
-	o.reads <- struct{}{}
-
-	_, err = o.row(context.Background(), other.spilledCopy(), 20*time.Millisecond)
-	require.Error(t, err)
-
-	<-o.reads
-	<-o.reads
-
-	_, err = o.row(context.Background(), other.spilledCopy(), time.Second)
-	require.NoError(t, err)
-}
-
-// TestOverflowSharedReadOutlivesItsCaller checks that a read runs on its own: a caller that stops
-// waiting, by its wait or its context, neither cuts the read short for the lookups joined to it nor
-// marks the row failed, while a store that refuses or does not answer in the overflow's time does.
-func TestOverflowSharedReadOutlivesItsCaller(t *testing.T) {
-	rows := holed(t, 3, 1, 100)
-
-	var hang, refuse atomic.Bool
-
-	o := NewOverflow(0, func(ctx context.Context, _ uint32) ([]MapRow, error) {
-		switch {
-		case hang.Load():
-			<-ctx.Done()
-
-			return nil, ctx.Err()
-		case refuse.Load():
-			return nil, errors.NewServiceError("the blockchain service is down")
-		}
-
-		select {
-		case <-time.After(100 * time.Millisecond):
-			return rows, nil
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		}
-	}, 500*time.Millisecond)
-
-	spilled := func(id uint32) *indexRow {
-		full, err := loadRow(id, rows[0])
-		require.NoError(t, err)
-
-		return full.spilledCopy()
-	}
-
-	done, stop := context.WithCancel(context.Background())
-	time.AfterFunc(20*time.Millisecond, stop)
-
-	for i, start := range []func(r *indexRow) error{
-		func(r *indexRow) error { _, err := o.row(context.Background(), r, 20*time.Millisecond); return err },
-		func(r *indexRow) error { _, err := o.row(done, r, time.Minute); return err },
-	} {
-		r := spilled(uint32(1 + i))
-		joined := make(chan error, 1)
-
-		go func() {
-			time.Sleep(5 * time.Millisecond)
-
-			_, err := o.row(context.Background(), r, time.Second)
-			joined <- err
-		}()
-
-		require.Error(t, start(r), "the first caller stops at its own wait or context")
-		require.NoError(t, <-joined, "the joined lookup still gets the row")
-	}
-
-	stats := o.Stats()
-	require.Equal(t, []uint64{2, 0}, []uint64{stats.Loads, stats.Failures})
-
-	hang.Store(true)
-
-	_, err := o.row(context.Background(), spilled(3), time.Second)
-	require.Error(t, err)
-
-	refuse.Store(true)
-	hang.Store(false)
-
-	_, err = o.row(context.Background(), spilled(4), time.Second)
-	require.Error(t, err)
-	require.Equal(t, uint64(2), o.Stats().Failures, "no answer within the overflow's time and a refusal are the store's failures")
-
-	_, err = o.row(context.Background(), spilled(3), time.Second)
-	require.ErrorIs(t, err, errOverflowRecent)
 }
 
 // TestOverflowRemembersFailuresPastItsBound checks that a full table of failed rows still holds a new
@@ -367,29 +347,30 @@ func TestOverflowFailedReadCannotJudge(t *testing.T) {
 	c.store.fail.Store(true)
 
 	v := c.main()
-	require.Equal(t, Answer{Mined: true, Via: ViaRow, BlockID: 1, Height: 1}, v.Lookup(context.Background(), Pack(3, 5)), "below the first hole")
-	require.Equal(t, Answer{Mined: true, Via: ViaRow, BlockID: 2, Height: 2}, v.Lookup(context.Background(), Pack(3, 16)), "block 2's entry answers whatever block 1's unread row holds")
+	require.Equal(t, Answer{Mined: true, Via: ViaRow, BlockID: 1, Height: 1}, v.Lookup(Pack(3, 5)), "below the first hole")
+	require.Equal(t, Answer{Mined: true, Via: ViaRow, BlockID: 2, Height: 2}, v.Lookup(Pack(3, 16)), "block 2's entry answers whatever block 1's unread row holds")
 	require.Zero(t, c.store.readsOf(1), "a held answer needs no spilled row read")
-	require.Equal(t, Answer{Via: ViaUnread}, v.Lookup(context.Background(), Pack(3, 21)), "both rows may take 21")
+	require.Equal(t, Answer{Via: ViaUnread}, settled(t, c.over, v, Pack(3, 21)), "both rows may take 21")
 
 	reads := c.store.readsOf(1)
-	require.Equal(t, Answer{Via: ViaUnread}, v.Lookup(context.Background(), Pack(3, 26)))
+	require.Equal(t, 1, reads)
+	require.Equal(t, Answer{Via: ViaUnread}, v.Lookup(Pack(3, 26)))
 	require.Equal(t, reads, c.store.readsOf(1), "a failed row is not read again within the retry time")
 
-	_, _, _, judged := v.TakenBefore(context.Background(), 2)
+	_, _, _, judged := v.TakenBefore(2)
 	require.False(t, judged)
 
-	_, judged = v.Snapshot().TakenOffMain(context.Background(), Pack(3, 16), 1)
+	_, judged = v.Snapshot().TakenOffMain(Pack(3, 16), 1)
 	require.True(t, judged, "no block off the main chain covers 16")
 
-	// With block 2's row cached, block 1's failed read no longer hides block 2's answer.
+	// A row not in the cache does not hide a cached row's answer: block 2's row answers 21.
 	c.store.fail.Store(false)
 	now = now.Add(overflowRetryAfter)
-	require.Equal(t, Answer{Mined: true, Via: ViaRow, BlockID: 2, Height: 2}, v.Lookup(context.Background(), Pack(3, 21)))
+	require.Equal(t, Answer{Mined: true, Via: ViaRow, BlockID: 2, Height: 2}, settled(t, c.over, v, Pack(3, 21)))
+	waitIdle(t, c.over)
 
 	c.store.fail.Store(true)
 	now = now.Add(overflowRetryAfter)
-	require.Equal(t, Answer{Mined: true, Via: ViaRow, BlockID: 2, Height: 2}, v.Lookup(context.Background(), Pack(3, 21)), "block 1's read fails, block 2's cached row answers")
 
 	// The fold of block 1 needs its spilled row: the tip does not move.
 	c.line(3, 3)
@@ -404,9 +385,9 @@ func TestOverflowFailedReadCannotJudge(t *testing.T) {
 	require.Equal(t, uint32(1), c.idx.Snapshot().AnchorHeight())
 
 	v = c.main()
-	require.Equal(t, Answer{Mined: true, Via: ViaFloor}, v.Lookup(context.Background(), Pack(3, 50)))
-	require.Equal(t, Answer{}, v.Lookup(context.Background(), Pack(3, 26)), "a hole of block 1 no block took")
-	require.Equal(t, Answer{Mined: true, Via: ViaRow, BlockID: 2, Height: 2}, v.Lookup(context.Background(), Pack(3, 21)))
+	require.Equal(t, Answer{Mined: true, Via: ViaFloor}, v.Lookup(Pack(3, 50)))
+	require.Equal(t, Answer{}, v.Lookup(Pack(3, 26)), "a hole of block 1 no block took")
+	require.Equal(t, Answer{Mined: true, Via: ViaRow, BlockID: 2, Height: 2}, settled(t, c.over, v, Pack(3, 21)))
 }
 
 // TestOverflowRowReadBackDifferent checks that a row read back with another range or first hole than
@@ -421,9 +402,10 @@ func TestOverflowRowReadBackDifferent(t *testing.T) {
 	c.store.rows[1] = c.store.rows[1][:1]
 	c.store.mu.Unlock()
 
-	require.Equal(t, Answer{Via: ViaUnread}, c.main().Lookup(context.Background(), Pack(3, 30)), "lane 3's row reads back 1 to 90")
-	require.Equal(t, Answer{Via: ViaUnread}, c.main().Lookup(context.Background(), Pack(4, 30)), "lane 4's row is missing")
-	require.Equal(t, uint64(2), c.over.Stats().Failures)
+	require.Equal(t, Answer{Via: ViaUnread}, settled(t, c.over, c.main(), Pack(3, 30)), "lane 3's row reads back 1 to 90")
+	require.Equal(t, uint64(2), c.over.Stats().Failures, "one read for both rows: lane 4's row is missing")
+	require.Equal(t, Answer{Via: ViaUnread}, c.main().Lookup(Pack(4, 30)))
+	require.Equal(t, 1, c.store.readsOf(1))
 
 	// A fold whose row reads back different fails and leaves the tip and anchor where they were.
 	f := newSpillChain(t, 1, 0)

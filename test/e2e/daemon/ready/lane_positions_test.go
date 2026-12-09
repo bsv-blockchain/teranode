@@ -1,7 +1,6 @@
 package smoke
 
 import (
-	"context"
 	"net/url"
 	"slices"
 	"testing"
@@ -143,7 +142,7 @@ func runLanePositionsScenario(t *testing.T, td *daemon.TestDaemon, restart func(
 
 		require.Eventually(t, func() bool {
 			s := lanereader.Current().Snapshot() // nil-safe: nil until the index connects
-			return s != nil && s.Main().Lookup(context.Background(), lane.CoinbasePosition(b.ID)).Mined
+			return s != nil && s.Main().Lookup(lane.CoinbasePosition(b.ID)).Mined
 		}, 10*time.Second, 50*time.Millisecond, "the lane index answers block %d's coinbase as mined", height)
 	}
 

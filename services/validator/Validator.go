@@ -2593,7 +2593,7 @@ func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID st
 			}
 
 			inputLanes[inputIdx] = answer.LanePosition
-			shadow.compare(ctx, reader, parentTxHash, answer.LanePosition, answer.IsCoinbase, answer.Status == utxo.ParentOutputMined, answer.Height)
+			shadow.compare(reader, parentTxHash, answer.LanePosition, answer.IsCoinbase, answer.Status == utxo.ParentOutputMined, answer.Height)
 		}
 	}
 

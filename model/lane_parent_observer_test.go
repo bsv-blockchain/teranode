@@ -41,7 +41,7 @@ type recordingObserver struct {
 	seen []observedParent
 }
 
-func (o *recordingObserver) ObserveParent(_ context.Context, h chainhash.Hash, pos uint64, blockIDs []uint32, coinbase bool) {
+func (o *recordingObserver) ObserveParent(h chainhash.Hash, pos uint64, blockIDs []uint32, coinbase bool) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 

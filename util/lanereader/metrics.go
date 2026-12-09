@@ -40,7 +40,7 @@ func initMetrics() {
 			Namespace: "teranode",
 			Subsystem: "lane_reader",
 			Name:      "answers_total",
-			Help:      "Mined-state checks answered from the lane index beside today's answer, at utxostore_laneMigration shadow, by reader (validator, subtree_prefetch, subtree_already_mined, block_parent, block_duplicate), kind (agree, lanes_only, today_only, different_block, no_position, no_rows, not_loaded, not_ready, off_chain, coinbase, mined_pending: a lanes_only answer from the row of the best block at the follower's last poll while its mined write is unfinished, for at most a minute after the block was stored, seeded: a row the seeder wrote answers mined while today's block list names only the seeder's stand-in block ID 0) and what answered on the lanes side (row, floor, none; unread, a row spilled past the index's budget whose hole data could not be read back, counted not_loaded). Nothing acts on the lanes answer",
+			Help:      "Mined-state checks answered from the lane index beside today's answer, at utxostore_laneMigration shadow, by reader (validator, subtree_prefetch, subtree_already_mined, block_parent, block_duplicate), kind (agree, lanes_only, today_only, different_block, no_position, no_rows, not_loaded, not_ready, off_chain, coinbase, mined_pending: a lanes_only answer from the row of the best block at the follower's last poll while its mined write is unfinished, for at most a minute after the block was stored, seeded: a row the seeder wrote answers mined while today's block list names only the seeder's stand-in block ID 0) and what answered on the lanes side (row, floor, none; unread, a row spilled past the index's budget whose hole data was not in memory (its read queued or failed), counted not_loaded). Nothing acts on the lanes answer",
 		}, []string{"reader", "kind", "via"})
 		prometheusLaneReaderLookupSeconds = promauto.NewHistogram(prometheus.HistogramOpts{
 			Namespace: "teranode",
@@ -122,13 +122,13 @@ func initMetrics() {
 			Namespace: "teranode",
 			Subsystem: "lane_reader",
 			Name:      "overflow_reads_total",
-			Help:      "Reads of a block's lane map rows for the hole data of a row the lane index spilled past utxostore_laneReaderHoleBudget, by outcome (ok, error). A lookup that needs a spilled row reads it once into a cache of a quarter of the budget; a row whose read the blockchain service refused or did not answer in time answers not_loaded without a read for up to 5 s",
+			Help:      "Reads of a block's lane map rows for the hole data of a row the lane index spilled past utxostore_laneReaderHoleBudget, by outcome (ok, error). A lookup that needs a spilled row not in memory answers not_loaded and queues its block; one background read puts every spilled row of the block in a cache of a quarter of the budget, and a fold reads its block itself. A row whose read the blockchain service refused or did not answer in time answers not_loaded without a read for up to 5 s",
 		}, []string{"outcome"})
 		prometheusLaneReaderSpilledRows = promauto.NewGauge(prometheus.GaugeOpts{
 			Namespace: "teranode",
 			Subsystem: "lane_reader",
 			Name:      "index_spilled_rows",
-			Help:      "Rows the lane index holds without their hole data, spilled past utxostore_laneReaderHoleBudget; a lookup in one reads it back from the blockchain service",
+			Help:      "Rows the lane index holds without their hole data, spilled past utxostore_laneReaderHoleBudget; a lookup in one answers from the overflow's cache, or not_loaded while the block's read is queued",
 		})
 		prometheusLaneReaderHoleBytes = promauto.NewGauge(prometheus.GaugeOpts{
 			Namespace: "teranode",

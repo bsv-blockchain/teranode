@@ -98,7 +98,7 @@ func buildBenchIndexUnder(b *testing.B, budget uint64, takes func(laneNum uint8,
 	v := idx.Snapshot().Main()
 
 	for _, pos := range lookups {
-		switch v.Lookup(context.Background(), pos).Via {
+		switch v.Lookup(pos).Via {
 		case ViaRow:
 			byRow++
 		case ViaFloor:
@@ -125,15 +125,18 @@ func (bi *benchIndex) run(b *testing.B) {
 	b.Helper()
 
 	v := bi.idx.Snapshot().Main()
-	mined := 0
+	mined, unread := 0, 0
 	i := 0
 	loads := bi.over.Stats().Loads
 
 	b.ResetTimer()
 
 	for b.Loop() {
-		if v.Lookup(context.Background(), bi.lookups[i]).Mined {
+		switch a := v.Lookup(bi.lookups[i]); {
+		case a.Mined:
 			mined++
+		case a.Via == ViaUnread:
+			unread++
 		}
 
 		i++
@@ -144,7 +147,8 @@ func (bi *benchIndex) run(b *testing.B) {
 
 	b.StopTimer()
 
-	b.ReportMetric(float64(bi.over.Stats().Loads-loads)/float64(b.N), "reads/op")
+	b.ReportMetric(float64(bi.over.Stats().Loads-loads)/float64(b.N), "rows-read/op")
+	b.ReportMetric(100*float64(unread)/float64(b.N), "%unread")
 
 	for unit, value := range bi.metrics {
 		b.ReportMetric(value, unit)
@@ -337,8 +341,8 @@ func BenchmarkIndexLookupDesignRateScattered(b *testing.B) {
 }
 
 // BenchmarkIndexLookupOverBudget times a lookup on mainnet's backlog shape under a 1 MiB budget, a
-// third of its hole data, so most rows are spilled and read back through the cache. The store is in
-// memory: the time is the cache and the parse, and reads/op how often a lookup read a row back.
+// third of its hole data, so most rows spill. A row not cached answers cannot judge and queues a
+// read; %unread is how often a lookup could not judge, rows-read/op the rows read back per lookup.
 func BenchmarkIndexLookupOverBudget(b *testing.B) {
 	takes, sample := mainnetShape(1_430, 9)
 	buildBenchIndexUnder(b, 1<<20, takes, sample).run(b)
@@ -370,14 +374,14 @@ func BenchmarkIndexTakenBeforeMainnet(b *testing.B) {
 			bi := buildBenchIndex(b, takes, sample)
 			v := bi.idx.Snapshot().Main()
 
-			_, _, hasRows, _ := v.TakenBefore(context.Background(), benchBlocks)
+			_, _, hasRows, _ := v.TakenBefore(benchBlocks)
 			require.True(b, hasRows)
 
 			b.ReportAllocs()
 			b.ResetTimer()
 
 			for b.Loop() {
-				v.TakenBefore(context.Background(), benchBlocks)
+				v.TakenBefore(benchBlocks)
 			}
 		})
 	}

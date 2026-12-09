@@ -16,55 +16,55 @@ import (
 // push the index past its budget, the index drops the hole data of its oldest held rows, block
 // 1,101's first, until it is back under. Block 1,101's lane 7 row keeps its entry: block 1,101, first
 // 1 to last 1,000 and first hole 400. A lookup of 150 still ends at the entry, since 150 is below
-// the first hole. A lookup of 977 needs the bitmap, so the overflow reads block 1,101's rows from the
-// blockchain store once, keeps that row's bitmap in its cache, and every later lookup in that row
-// tests the cached bitmap until the cache drops it for rows read since. Rows are insert-only, so a
-// cached bitmap never goes stale.
+// the first hole. A lookup of 977 needs the bitmap. If the cache holds it, the lookup tests it. If
+// not, the lookup answers "cannot judge" (ViaUnread) at once and queues block 1,101 for a read. The
+// overflow's reader reads block 1,101's rows from the blockchain store in the background and puts
+// every spilled row of the block in the cache, so the next lookup in any of them answers from memory.
+// Rows are insert-only, so a cached bitmap never goes stale.
 //
-// A read that fails answers "cannot judge" (ViaUnread): never settled, never taken. The read runs on
-// its own, apart from the lookups waiting for it, so its failure is the store's: a refusal, no answer
-// within the overflow's timeout, or rows that do not match the entry. Such a row is not read again for
-// up to overflowRetryAfter while the bounded table of failures holds it, so a failing blockchain
-// service costs about one read per row, not one per parent.
+// No lookup waits for a read. "Cannot judge" is never settled and never taken: every caller keeps
+// what it would keep for a position the index has not loaded. A row whose read failed (a refusal, no
+// answer within the overflow's timeout, or rows that do not match the entry) is not asked for again
+// for up to overflowRetryAfter while the bounded table of failures holds it.
 
 // OverflowRead reads every map row of a block, as the blockchain client's LaneMapRows does.
 type OverflowRead func(ctx context.Context, blockID uint32) ([]MapRow, error)
 
 const (
-	// overflowReadsAtOnce bounds the reads running at once, lookups' and folds' together, and so the
-	// blocks' rows read but not yet parsed or folded: a read returns every row of its block.
-	overflowReadsAtOnce = 2
+	// overflowQueueLen bounds the blocks waiting for the background reader. A lookup that finds the
+	// queue full asks for nothing; a later lookup of the row asks again.
+	overflowQueueLen = 64
 	// overflowRetryAfter is how long a row whose read failed answers "cannot judge" without a read.
 	overflowRetryAfter = 5 * time.Second
 	// overflowMaxFailed bounds the rows remembered as failed; past it the expired ones go, then the
 	// one whose retry comes first.
 	overflowMaxFailed = 1_024
-	// overflowLookupTimeout bounds how long a lookup waits for spilled rows' reads: the validator's
-	// comparison waits for it. The read itself goes on for up to the overflow's own timeout, and a
-	// fold waits that long.
-	overflowLookupTimeout = 2 * time.Second
 )
 
 // Overflow holds an index's byte budget for hole data and the bounded cache that serves the rows past
-// it. Its cache holds a quarter of the budget and always the row read last, so many parents in one
-// row read it once even at a budget of zero. One Overflow may serve several indexes in turn, as a
-// reader's rebuilds do: a row is keyed by block, lane and first position, which name one row for good.
+// it. Its cache holds a quarter of the budget and always the row a lookup asked for last. One
+// background reader reads the blocks lookups queue, one at a time, and a fold reads its block itself
+// under a permit of its own, so at most two blocks' rows are read at once. One Overflow may serve
+// several indexes in turn, as a reader's rebuilds do: a row is keyed by block, lane and first
+// position, which name one row for good.
 type Overflow struct {
 	budget     uint64
 	cacheBytes uint64
 	read       OverflowRead
 	timeout    time.Duration
-	reads      chan struct{}
+	foldReads  chan struct{}
 	now        func() time.Time
 
-	mu       sync.Mutex
-	cached   map[rowKey]*list.Element
-	lru      *list.List
-	bytes    uint64
-	inflight map[rowKey]*overflowFlight
-	failed   map[rowKey]time.Time
+	mu      sync.Mutex
+	cached  map[rowKey]*list.Element
+	lru     *list.List
+	bytes   uint64
+	failed  map[rowKey]time.Time
+	queue   []uint32
+	queued  map[uint32]*overflowRequest
+	reading *overflowRequest
 
-	hits, loads, failures, skips atomic.Uint64
+	hits, loads, failures, skips, dropped atomic.Uint64
 }
 
 // rowKey names one map row for good: rows are insert-only, and a block's rows of one lane never share
@@ -75,25 +75,29 @@ type rowKey struct {
 	first   uint64
 }
 
+func keyOf(r *indexRow) rowKey { return rowKey{blockID: r.blockID, lane: r.lane, first: r.first} }
+
 type cachedRow struct {
 	key   rowKey
 	row   *indexRow
 	bytes uint64
 }
 
-type overflowFlight struct {
-	done chan struct{}
-	row  *indexRow
-	err  error
+// overflowRequest is one block queued for a read: its spilled rows, and those a lookup asked for,
+// which the cache takes last so they stay.
+type overflowRequest struct {
+	blockID uint32
+	rows    map[rowKey]*indexRow
+	asked   map[rowKey]struct{}
 }
 
 // OverflowStats is what the overflow has done since it was made: Hits are lookups the cache served,
-// Loads rows read from the store, Failures reads that failed, and Skips lookups answered "cannot
-// judge" without a read because the row's read failed within overflowRetryAfter. CachedBytes is the
-// cache's size now.
+// Loads rows read back into the cache, Failures rows whose read failed, Skips lookups answered
+// "cannot judge" without asking because the row's read failed within overflowRetryAfter, and Dropped
+// requests the full queue turned away. CachedBytes is the cache's size now.
 type OverflowStats struct {
-	Hits, Loads, Failures, Skips uint64
-	CachedBytes                  uint64
+	Hits, Loads, Failures, Skips, Dropped uint64
+	CachedBytes                           uint64
 }
 
 // NewOverflow returns an overflow with budget bytes of hole data per index, reading spilled rows with
@@ -104,12 +108,12 @@ func NewOverflow(budget uint64, read OverflowRead, timeout time.Duration) *Overf
 		cacheBytes: budget / 4,
 		read:       read,
 		timeout:    timeout,
-		reads:      make(chan struct{}, overflowReadsAtOnce),
+		foldReads:  make(chan struct{}, 1),
 		now:        time.Now,
 		cached:     map[rowKey]*list.Element{},
 		lru:        list.New(),
-		inflight:   map[rowKey]*overflowFlight{},
 		failed:     map[rowKey]time.Time{},
+		queued:     map[uint32]*overflowRequest{},
 	}
 }
 
@@ -122,126 +126,186 @@ func (o *Overflow) Stats() OverflowStats {
 	cached := o.bytes
 	o.mu.Unlock()
 
-	return OverflowStats{Hits: o.hits.Load(), Loads: o.loads.Load(), Failures: o.failures.Load(), Skips: o.skips.Load(), CachedBytes: cached}
+	return OverflowStats{Hits: o.hits.Load(), Loads: o.loads.Load(), Failures: o.failures.Load(), Skips: o.skips.Load(), Dropped: o.dropped.Load(), CachedBytes: cached}
 }
 
-// errOverflowNoTime is row's answer to a caller with no time left to wait, or already done.
-var errOverflowNoTime = errors.NewProcessingError("lane index: no time left to read a spilled row")
+// errOverflowQueued is row's answer for a row not in the cache: its block is queued for a read, or
+// the queue was full.
+var errOverflowQueued = errors.NewProcessingError("lane index: this row's hole data is not in memory yet")
 
 // errOverflowRecent is row's answer for a row whose read failed within overflowRetryAfter.
 var errOverflowRecent = errors.NewProcessingError("lane index: this row's hole data could not be read moments ago")
 
-// row returns the spilled row r with its hole data, from the cache or read from the store. Lookups of
-// one row share one read, which runs on its own for up to the overflow's timeout whoever started it;
-// each caller waits for it only until its own wait or context ends.
-func (o *Overflow) row(ctx context.Context, r *indexRow, wait time.Duration) (*indexRow, error) {
-	key := rowKey{blockID: r.blockID, lane: r.lane, first: r.first}
+// row returns the spilled row r with its hole data from the cache, without waiting. A row not there
+// answers errOverflowQueued, and its block is queued for the background reader with every spilled row
+// spilledOf names for it, unless it is queued or being read already.
+func (o *Overflow) row(r *indexRow, spilledOf func(blockID uint32) []*indexRow) (*indexRow, error) {
+	key := keyOf(r)
 
 	o.mu.Lock()
+	defer o.mu.Unlock()
 
 	if e, ok := o.cached[key]; ok {
 		o.lru.MoveToFront(e)
-		o.mu.Unlock()
 		o.hits.Add(1)
 
 		return e.Value.(*cachedRow).row, nil
 	}
 
 	if until, ok := o.failed[key]; ok && o.now().Before(until) {
-		o.mu.Unlock()
 		o.skips.Add(1)
 
 		return nil, errOverflowRecent
 	}
 
-	// A caller with no time left, or already done, starts no read.
-	if wait <= 0 || ctx.Err() != nil {
+	o.request(key, r, spilledOf)
+
+	return nil, errOverflowQueued
+}
+
+// request queues r's block for a read. The caller holds the mutex.
+func (o *Overflow) request(key rowKey, r *indexRow, spilledOf func(blockID uint32) []*indexRow) {
+	if o.reading != nil && o.reading.blockID == r.blockID {
+		if _, ok := o.reading.rows[key]; ok {
+			return
+		}
+	}
+
+	if req, ok := o.queued[r.blockID]; ok {
+		req.rows[key] = r
+		req.asked[key] = struct{}{}
+
+		return
+	}
+
+	if len(o.queue) >= overflowQueueLen {
+		o.dropped.Add(1)
+
+		return
+	}
+
+	req := &overflowRequest{blockID: r.blockID, rows: map[rowKey]*indexRow{key: r}, asked: map[rowKey]struct{}{key: {}}}
+
+	for _, s := range spilledOf(r.blockID) {
+		req.rows[keyOf(s)] = s
+	}
+
+	o.queued[r.blockID] = req
+	o.queue = append(o.queue, r.blockID)
+
+	if o.reading == nil && len(o.queue) == 1 {
+		go o.readQueued()
+	}
+}
+
+// readQueued reads the queued blocks one at a time, oldest first, and returns once the queue is empty.
+func (o *Overflow) readQueued() {
+	for {
+		o.mu.Lock()
+
+		if len(o.queue) == 0 {
+			o.reading = nil
+			o.mu.Unlock()
+
+			return
+		}
+
+		id := o.queue[0]
+		o.queue = append(o.queue[:0], o.queue[1:]...)
+		req := o.queued[id]
+		delete(o.queued, id)
+		o.reading = req
+
 		o.mu.Unlock()
 
-		return nil, errOverflowNoTime
-	}
-
-	f, ok := o.inflight[key]
-	if !ok {
-		f = &overflowFlight{done: make(chan struct{})}
-		o.inflight[key] = f
-
-		go o.fly(key, r, f)
-	}
-
-	o.mu.Unlock()
-
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
-
-	select {
-	case <-f.done:
-		return f.row, f.err
-	case <-timer.C:
-		return nil, errors.NewProcessingError("lane index: waited %s for block %d lane %d row %d", wait, r.blockID, r.lane, r.first)
-	case <-ctx.Done():
-		return nil, errors.NewProcessingError("lane index: stopped waiting for block %d lane %d row %d", r.blockID, r.lane, r.first, ctx.Err())
+		rows, err := o.readBlock(id)
+		o.settle(req, rows, err)
 	}
 }
 
-// fly reads r's row for flight f and settles it: a row read is cached, and a read the store refused,
-// did not answer within the overflow's timeout, or answered with rows that do not match r marks the
-// row failed. A wait for a read permit that runs out is not the store's failure and marks nothing.
-func (o *Overflow) fly(key rowKey, r *indexRow, f *overflowFlight) {
-	rows, release, failed, err := o.blockRows(r.blockID)
-	if err == nil {
-		f.row, err = pick(r, rows)
-		failed = err != nil
+// readBlock reads every row of block blockID within the overflow's timeout.
+func (o *Overflow) readBlock(blockID uint32) ([]MapRow, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), o.timeout)
+	defer cancel()
 
-		release()
+	rows, err := o.read(ctx, blockID)
+	if err != nil {
+		return nil, errors.NewProcessingError("lane index: reading block %d's rows", blockID, err)
 	}
 
-	f.err = err
+	return rows, nil
+}
+
+// settle parses req's rows from the block's rows, outside the mutex, and caches them, the rows a
+// lookup asked for last. A failed read, or a row that does not match its entry, marks the row failed.
+func (o *Overflow) settle(req *overflowRequest, rows []MapRow, err error) {
+	type parsed struct {
+		key rowKey
+		row *indexRow
+	}
+
+	var ok, asked []parsed
+
+	var bad []rowKey
+
+	for key, r := range req.rows {
+		if err != nil {
+			bad = append(bad, key)
+
+			continue
+		}
+
+		row, perr := pick(r, rows)
+		if perr != nil {
+			bad = append(bad, key)
+
+			continue
+		}
+
+		if _, a := req.asked[key]; a {
+			asked = append(asked, parsed{key, row})
+		} else {
+			ok = append(ok, parsed{key, row})
+		}
+	}
 
 	o.mu.Lock()
-	delete(o.inflight, key)
+	defer o.mu.Unlock()
 
-	switch {
-	case failed:
-		o.failures.Add(1)
-		o.rememberFailed(key)
-	case err != nil:
-		// No read permit came in time: the store was not asked.
-	default:
+	for _, p := range append(ok, asked...) {
 		o.loads.Add(1)
-		delete(o.failed, key)
-		o.admit(key, f.row)
+		delete(o.failed, p.key)
+		o.admit(p.key, p.row)
 	}
 
-	o.mu.Unlock()
-	close(f.done)
+	for _, key := range bad {
+		o.failures.Add(1)
+		o.rememberFailed(key)
+	}
 }
 
-// blockRows reads every row of block blockID under a read permit, waiting up to the overflow's
-// timeout for the permit and as long again for the read. release gives the permit back once the
-// rows can go. failed is whether the store failed the read, not a permit wait that ran out.
-func (o *Overflow) blockRows(blockID uint32) (rows []MapRow, release func(), failed bool, err error) {
+// foldRows reads every row of block blockID for a fold, under the folds' own read permit, so a fold
+// never waits behind lookups' reads. It waits up to the overflow's timeout for the permit and as long
+// again for the read. release gives the permit back once the rows can go.
+func (o *Overflow) foldRows(blockID uint32) (rows []MapRow, release func(), err error) {
 	permit := time.NewTimer(o.timeout)
 	defer permit.Stop()
 
 	select {
-	case o.reads <- struct{}{}:
+	case o.foldReads <- struct{}{}:
 	case <-permit.C:
-		return nil, nil, false, errors.NewProcessingError("lane index: waited %s to read block %d", o.timeout, blockID)
+		return nil, nil, errors.NewProcessingError("lane index: waited %s to read block %d for a fold", o.timeout, blockID)
 	}
 
-	release = func() { <-o.reads }
+	release = func() { <-o.foldReads }
 
-	ctx, cancel := context.WithTimeout(context.Background(), o.timeout)
-	defer cancel()
-
-	if rows, err = o.read(ctx, blockID); err != nil {
+	if rows, err = o.readBlock(blockID); err != nil {
 		release()
 
-		return nil, nil, true, errors.NewProcessingError("lane index: reading block %d's rows", blockID, err)
+		return nil, nil, err
 	}
 
-	return rows, release, false, nil
+	return rows, release, nil
 }
 
 // pick parses r's row from its block's rows.
@@ -261,8 +325,8 @@ func pick(r *indexRow, rows []MapRow) (*indexRow, error) {
 	return nil, errors.NewProcessingError("lane index: block %d has no lane %d row at %d", r.blockID, r.lane, r.first)
 }
 
-// admit caches row, dropping the least recently used rows until it fits; the row read last always
-// stays. The caller holds the mutex.
+// admit caches row, dropping the least recently used rows until it fits; the row admitted last
+// always stays. The caller holds the mutex.
 func (o *Overflow) admit(key rowKey, row *indexRow) {
 	n := row.holeBytes()
 

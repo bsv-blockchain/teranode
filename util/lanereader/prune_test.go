@@ -1,7 +1,6 @@
 package lanereader
 
 import (
-	"context"
 	"fmt"
 	"strings"
 	"sync"
@@ -155,7 +154,7 @@ func TestPruneJudgeAtOffDoesNothing(t *testing.T) {
 	j := r.PruneJudge(PruneStoreUtxoset, 288)
 	require.Nil(t, j)
 
-	require.Equal(t, PruneVerdict{}, j.Judge(context.Background(), TodayDelete, candidate(lane.Pack(7, 500))))
+	require.Equal(t, PruneVerdict{}, j.Judge(TodayDelete, candidate(lane.Pack(7, 500))))
 	j.Reads("page", 3)
 	j.Unjudged("record_error", 1)
 	require.Zero(t, j.Elapsed())
@@ -371,7 +370,7 @@ func TestPruneJudgeEachReason(t *testing.T) {
 
 			r := tc.chain(newPruneIndex(t, 100)).build(300)
 			j := r.PruneJudge(PruneStoreUtxoset, retention)
-			require.Equal(t, tc.want, j.Judge(context.Background(), TodayDelete, tc.c))
+			require.Equal(t, tc.want, j.Judge(TodayDelete, tc.c))
 		})
 	}
 }
@@ -381,11 +380,11 @@ func TestPruneJudgeEachReason(t *testing.T) {
 func TestPruneJudgeBelowTheFloor(t *testing.T) {
 	r := newPruneIndex(t, 100).at(20, laneRows(t, 7, 500)).at(30, laneRows(t, 9, 40)).build(300)
 
-	require.Equal(t, lane.ViaFloor, r.MainView().Lookup(context.Background(), lane.Pack(7, 500)).Via)
-	require.Equal(t, lane.ViaFloor, r.MainView().Lookup(context.Background(), lane.Pack(9, 40)).Via)
+	require.Equal(t, lane.ViaFloor, r.MainView().Lookup(lane.Pack(7, 500)).Via)
+	require.Equal(t, lane.ViaFloor, r.MainView().Lookup(lane.Pack(9, 40)).Via)
 
 	j := r.PruneJudge(PruneStoreAerospike, 288)
-	require.Equal(t, PruneVerdict{PruneDelete, ReasonSettled}, j.Judge(context.Background(), TodayDelete, candidate(lane.Pack(7, 500), lane.Pack(9, 40))))
+	require.Equal(t, PruneVerdict{PruneDelete, ReasonSettled}, j.Judge(TodayDelete, candidate(lane.Pack(7, 500), lane.Pack(9, 40))))
 	require.Equal(t, [4]uint64{0, 0, 2, 0}, j.vias)
 }
 
@@ -397,14 +396,14 @@ func TestPruneJudgeNoRows(t *testing.T) {
 
 	r := p.build(300)
 	j := r.PruneJudge(PruneStoreAerospike, 288)
-	require.Equal(t, PruneVerdict{PruneCannotJudge, ReasonNoRows}, j.Judge(context.Background(), TodayDelete, candidate(lane.Pack(7, 500), lane.Pack(9, 40))))
+	require.Equal(t, PruneVerdict{PruneCannotJudge, ReasonNoRows}, j.Judge(TodayDelete, candidate(lane.Pack(7, 500), lane.Pack(9, 40))))
 
 	// A block of only its coinbase mined before the coinbase lane is not one: it has no row and is complete.
 	p = newPruneIndex(t, 100).at(150, laneRows(t, 7, 500)).at(160, laneRows(t, 9, 39))
 	p.coinbaseOnlyAt = 250
 
 	j = p.build(300).PruneJudge(PruneStoreAerospike, 288)
-	require.Equal(t, PruneVerdict{PruneKeep, ReasonSpenderUnmined}, j.Judge(context.Background(), TodayDelete, candidate(lane.Pack(7, 500), lane.Pack(9, 40))))
+	require.Equal(t, PruneVerdict{PruneKeep, ReasonSpenderUnmined}, j.Judge(TodayDelete, candidate(lane.Pack(7, 500), lane.Pack(9, 40))))
 }
 
 // rowsOf returns the rows the index was given for block id, as the blockchain store returns them.
@@ -432,7 +431,7 @@ func TestPruneJudgeNotReady(t *testing.T) {
 
 	j := r.PruneJudge(PruneStoreUtxoset, 288)
 	require.False(t, j.Ready())
-	require.Equal(t, PruneVerdict{PruneCannotJudge, ReasonNotReady}, j.Judge(context.Background(), TodayKeep, candidate(lane.Pack(7, 500))))
+	require.Equal(t, PruneVerdict{PruneCannotJudge, ReasonNotReady}, j.Judge(TodayKeep, candidate(lane.Pack(7, 500))))
 
 	require.False(t, (*PruneJudge)(nil).Ready())
 	require.True(t, newPruneIndex(t, 100).at(150, laneRows(t, 7, 500)).build(300).PruneJudge(PruneStoreUtxoset, 288).Ready())
@@ -455,12 +454,12 @@ func TestPruneJudgeCountsBesideToday(t *testing.T) {
 	}
 
 	j := r.PruneJudge(PruneStoreAerospike, 288)
-	j.Judge(context.Background(), TodayDelete, settled)
-	j.Judge(context.Background(), TodayKeep, unmined)
-	j.Judge(context.Background(), TodayDelete, unmined)
-	j.Judge(context.Background(), TodayKeep, settled)
-	j.Judge(context.Background(), TodayKeep, settled)
-	j.Judge(context.Background(), TodayDelete, candidate(lane.None))
+	j.Judge(TodayDelete, settled)
+	j.Judge(TodayKeep, unmined)
+	j.Judge(TodayDelete, unmined)
+	j.Judge(TodayKeep, settled)
+	j.Judge(TodayKeep, settled)
+	j.Judge(TodayDelete, candidate(lane.None))
 	j.Reads("page", 2)
 	j.Unjudged("record_error", 1)
 	j.SlotChecks(SlotCheckMismatch, 3)
@@ -500,7 +499,7 @@ func TestPruneJudgeSkipsARepeatedSpender(t *testing.T) {
 	r := newPruneIndex(t, 100).at(150, laneRows(t, 7, 500)).at(190, laneRows(t, 9, 40)).build(300)
 
 	j := r.PruneJudge(PruneStoreAerospike, 288)
-	require.Equal(t, PruneVerdict{PruneDelete, ReasonSettled}, j.Judge(context.Background(), TodayDelete, candidate(lane.Pack(7, 500), lane.Pack(9, 40), lane.Pack(9, 40), lane.Pack(9, 40))))
+	require.Equal(t, PruneVerdict{PruneDelete, ReasonSettled}, j.Judge(TodayDelete, candidate(lane.Pack(7, 500), lane.Pack(9, 40), lane.Pack(9, 40), lane.Pack(9, 40))))
 	require.Equal(t, uint64(2), j.vias[lane.ViaFloor])
 }
 
@@ -520,19 +519,19 @@ func TestPruneJudgeStopsAtTheFirstUnsettledPosition(t *testing.T) {
 
 	j := r.PruneJudge(PruneStoreAerospike, 288)
 	c := candidate(lane.Pack(7, 500), lane.Pack(9, 41), lane.Pack(9, 40))
-	v, unmined := j.JudgeSpender(context.Background(), TodayDelete, c)
+	v, unmined := j.JudgeSpender(TodayDelete, c)
 	require.Equal(t, PruneVerdict{PruneKeep, ReasonSpenderUnmined}, v)
 	require.Same(t, &c.Spenders[0], unmined, "the spender that kept the parent")
 	require.Equal(t, [4]uint64{1, 0, 1, 0}, j.vias, "the parent and the first spender, not the second")
 
-	_, unmined = j.JudgeSpender(context.Background(), TodayDelete, candidate(lane.Pack(7, 500), lane.Pack(9, 40)))
+	_, unmined = j.JudgeSpender(TodayDelete, candidate(lane.Pack(7, 500), lane.Pack(9, 40)))
 	require.Nil(t, unmined, "a settled verdict names no spender")
 
-	_, unmined = j.JudgeSpender(context.Background(), TodayDelete, candidate(lane.Pack(7, 900), lane.Pack(9, 40)))
+	_, unmined = j.JudgeSpender(TodayDelete, candidate(lane.Pack(7, 900), lane.Pack(9, 40)))
 	require.Nil(t, unmined, "an unmined parent names no spender")
 
 	var off *PruneJudge
-	_, unmined = off.JudgeSpender(context.Background(), TodayDelete, c)
+	_, unmined = off.JudgeSpender(TodayDelete, c)
 	require.Nil(t, unmined)
 	off.SlotChecks(SlotCheckMatch, 1)
 }
@@ -579,30 +578,30 @@ func TestPruneJudgeLogsEachDirectionUnderItsOwnGate(t *testing.T) {
 	j := r.PruneJudge(PruneStoreUtxoset, 288)
 
 	for range disagreementsLogged + 3 {
-		j.Judge(context.Background(), TodayDelete, unmined)
+		j.Judge(TodayDelete, unmined)
 	}
 
 	require.Len(t, log.warns, disagreementsLogged, "the first lines of today's-only direction, then none inside the minute")
 
-	j.Judge(context.Background(), TodayKeep, settled)
+	j.Judge(TodayKeep, settled)
 
 	require.Len(t, log.warns, disagreementsLogged+1, "the alarm direction logs under its own gate")
 	require.Contains(t, log.last(), "decided by  "+chainhash.Hash{}.String(), "a settled verdict has no decider")
 	require.True(t, strings.Contains(log.warns[disagreementsLogged], "%s %s (log line %d)"))
 
-	j.Judge(context.Background(), TodayKeepUndo, settled)
-	j.Judge(context.Background(), TodayDelete, settled)
+	j.Judge(TodayKeepUndo, settled)
+	j.Judge(TodayDelete, settled)
 	require.Len(t, log.warns, disagreementsLogged+1, "neither keep_undo nor agreement logs")
 	require.Contains(t, log.lines[0], "decided by spender "+unmined.Spenders[0].Hash.String(), "utxoset names a spender by its txid")
 
 	// Aerospike's rule reads no spender txid, so it names a spender by the output it spent.
 	j = r.PruneJudge(PruneStoreAerospike, 288)
-	j.Judge(context.Background(), TodayDelete, &PruneCandidate{ParentPos: lane.Pack(7, 500),
+	j.Judge(TodayDelete, &PruneCandidate{ParentPos: lane.Pack(7, 500),
 		Spenders: []PruneSpender{{Output: UnknownOutput, Pos: lane.None}, {Output: 3, Pos: lane.Pack(9, 41)}}})
 	require.Contains(t, log.last(), "decided by spender output 3 at lane 9 position 41")
 	require.Contains(t, log.last(), "spenders: an output with no position at lane 0 position 0 output 3 at lane 9 position 41;")
 
 	parent := &PruneCandidate{Parent: chainhash.Hash{0x42}, ParentPos: lane.Pack(9, 41)}
-	j.Judge(context.Background(), TodayDelete, parent)
+	j.Judge(TodayDelete, parent)
 	require.Contains(t, log.last(), "decided by parent "+parent.Parent.String())
 }

@@ -65,7 +65,7 @@ func newFileSQLiteStore(t *testing.T) (*Store, context.Context) {
 // rowsWithoutNone is a lane index on which every position but lane.None is mined.
 type rowsWithoutNone struct{}
 
-func (rowsWithoutNone) MinedOnMainChain(_ context.Context, pos uint64) (bool, string) {
+func (rowsWithoutNone) MinedOnMainChain(pos uint64) (bool, string) {
 	return pos != lane.None, utxo.StuckFlagNoPosition
 }
 

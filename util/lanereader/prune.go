@@ -1,7 +1,6 @@
 package lanereader
 
 import (
-	"context"
 	"fmt"
 	"strings"
 	"time"
@@ -274,8 +273,8 @@ func (r *Reader) PruneJudge(store string, retention uint32) *PruneJudge {
 // disagreements of each direction. today is today's decision, the only one acted on. It reads
 // no clock except to rate-limit a disagreement's log line: the store times each batch it judges, the
 // decoding of the candidates included (Time).
-func (j *PruneJudge) Judge(ctx context.Context, today PruneToday, c *PruneCandidate) PruneVerdict {
-	v, _ := j.JudgeSpender(ctx, today, c)
+func (j *PruneJudge) Judge(today PruneToday, c *PruneCandidate) PruneVerdict {
+	v, _ := j.JudgeSpender(today, c)
 
 	return v
 }
@@ -284,12 +283,12 @@ func (j *PruneJudge) Judge(ctx context.Context, today PruneToday, c *PruneCandid
 // spender_unmined, nil otherwise; it points into c.Spenders. A store may check that its slot names
 // the spender record's own position (SlotChecks): a slot left at a position its spender burned when
 // two validators raced keeps the parent for good, since no block ever takes it.
-func (j *PruneJudge) JudgeSpender(ctx context.Context, today PruneToday, c *PruneCandidate) (PruneVerdict, *PruneSpender) {
+func (j *PruneJudge) JudgeSpender(today PruneToday, c *PruneCandidate) (PruneVerdict, *PruneSpender) {
 	if j == nil {
 		return PruneVerdict{}, nil
 	}
 
-	lanes, reason, d := j.decide(ctx, c)
+	lanes, reason, d := j.decide(c)
 
 	j.verdicts[today][lanes][reason]++
 
@@ -310,7 +309,7 @@ func (j *PruneJudge) JudgeSpender(ctx context.Context, today PruneToday, c *Prun
 }
 
 // decide is the lane rule: the lanes index, the reason and the position that decided.
-func (j *PruneJudge) decide(ctx context.Context, c *PruneCandidate) (int, pruneReason, pruneDecider) {
+func (j *PruneJudge) decide(c *PruneCandidate) (int, pruneReason, pruneDecider) {
 	if j.snap == nil {
 		return lanesCannot, reasonNotReady, pruneDecider{}
 	}
@@ -322,7 +321,7 @@ func (j *PruneJudge) decide(ctx context.Context, c *PruneCandidate) (int, pruneR
 
 	// s is the spender judged; the parent's verdict passes nil.
 	judge := func(s *PruneSpender, pos uint64, coinbase bool) {
-		reason, a := j.position(ctx, s != nil, pos, coinbase)
+		reason, a := j.position(s != nil, pos, coinbase)
 		who := whoName(s != nil)
 
 		switch {
@@ -384,7 +383,7 @@ func whoName(spender bool) string {
 // position judges one position: reasonNone when settled, else why it is not or cannot be judged.
 // coinbase is set for a coinbase parent: a valid position outside the coinbase lane that no row
 // or the floor takes, on or off the main chain, is answered reasonCoinbase rather than unmined.
-func (j *PruneJudge) position(ctx context.Context, spender bool, pos uint64, coinbase bool) (pruneReason, lane.Answer) {
+func (j *PruneJudge) position(spender bool, pos uint64, coinbase bool) (pruneReason, lane.Answer) {
 	// A spender quick validation stored no record for, in a block at or below the highest
 	// checkpoint, which cannot be reorged (lane.CheckpointSpender).
 	if spender && pos == lane.CheckpointSpender {
@@ -396,12 +395,12 @@ func (j *PruneJudge) position(ctx context.Context, spender bool, pos uint64, coi
 		return reasonNoPosition, lane.Answer{}
 	}
 
-	a := j.snap.Main().Lookup(ctx, pos)
+	a := j.snap.Main().Lookup(pos)
 	j.vias[a.Via]++
 
 	switch a.Via {
 	case lane.ViaUnread:
-		// A row spilled past the index's budget could not be read back.
+		// A row spilled past the index's budget was not in memory (its read queued or failed).
 		return reasonNotLoaded, a
 	case lane.ViaFloor:
 		// The floor holds only positions of blocks at least the settle depth deep, which is at least
@@ -415,11 +414,11 @@ func (j *PruneJudge) position(ctx context.Context, spender bool, pos uint64, coi
 		return unsettledBase(spender) + kindShallow, a
 	}
 
-	switch _, _, ok, judged := j.snap.OffMainTaker(ctx, pos); {
+	switch _, _, ok, judged := j.snap.OffMainTaker(pos); {
 	case ok:
 		return unsettledBase(spender) + kindOffChain, a
 	case !judged:
-		// No row on the main chain took pos, and a fork block's spilled row could not be read back.
+		// No row on the main chain took pos, and a fork block's spilled row was not in memory (its read queued or failed).
 		j.vias[lane.ViaNone]--
 		j.vias[lane.ViaUnread]++
 

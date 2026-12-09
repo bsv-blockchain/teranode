@@ -2667,7 +2667,7 @@ func getParentTxMetaBlockIDs(gCtx context.Context, txMetaStore utxo.Store, paren
 
 	parentTxMeta, err := txMetaStore.Get(gCtx, &parentTxStruct.parentTxHash, readFields...)
 	if err == nil && observer != nil {
-		observer.ObserveParent(gCtx, parentTxStruct.parentTxHash, parentTxMeta.LanePosition, parentTxMeta.BlockIDs, parentTxMeta.IsCoinbase)
+		observer.ObserveParent(parentTxStruct.parentTxHash, parentTxMeta.LanePosition, parentTxMeta.BlockIDs, parentTxMeta.IsCoinbase)
 	}
 
 	if err != nil {

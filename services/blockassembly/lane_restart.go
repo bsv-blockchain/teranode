@@ -98,7 +98,7 @@ const (
 	// any other record. Where today's reload keeps a coinbase, the sample counts today_only_coinbase.
 	laneRecCoinbase = "coinbase"
 	// laneRecNotLoaded: a row of the target's chain that may take the position was spilled past the
-	// lane index's budget and could not be read back, so the index cannot judge the record.
+	// lane index's budget and was not in memory (its read queued or failed), so the index cannot judge the record.
 	laneRecNotLoaded = "not_loaded"
 )
 
@@ -542,7 +542,7 @@ func runLaneRestartDryRun(ctx context.Context, deps laneRestartDeps, t *laneRest
 
 	res.stats, err = deps.window.ReadLaneWindow(ctx, res.window, func(batch []utxo.LaneWindowRecord) error {
 		for i := range batch {
-			res.records[j.judge(ctx, &batch[i])]++
+			res.records[j.judge(&batch[i])]++
 		}
 
 		return nil
@@ -618,8 +618,8 @@ func (j *laneJudge) capped(pos uint64) bool {
 }
 
 // judge judges one record and notes it in the sample.
-func (j *laneJudge) judge(ctx context.Context, rec *utxo.LaneWindowRecord) string {
-	outcome := j.outcome(ctx, rec)
+func (j *laneJudge) judge(rec *utxo.LaneWindowRecord) string {
+	outcome := j.outcome(rec)
 
 	if rec.NotMaster || rec.Missing || !laneSampled(rec.Hash, j.t.rate) {
 		return outcome
@@ -642,7 +642,7 @@ func (j *laneJudge) judge(ctx context.Context, rec *utxo.LaneWindowRecord) strin
 	return outcome
 }
 
-func (j *laneJudge) outcome(ctx context.Context, rec *utxo.LaneWindowRecord) string {
+func (j *laneJudge) outcome(rec *utxo.LaneWindowRecord) string {
 	switch {
 	case rec.NotMaster:
 		return laneRecNotMaster
@@ -656,7 +656,7 @@ func (j *laneJudge) outcome(ctx context.Context, rec *utxo.LaneWindowRecord) str
 		return laneRecConflicting
 	}
 
-	a := j.view.Lookup(ctx, rec.LanePosition)
+	a := j.view.Lookup(rec.LanePosition)
 
 	switch {
 	case a.Via == lane.ViaUnread:

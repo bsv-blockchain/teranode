@@ -67,10 +67,8 @@ func (r *Reader) BlockParents(ctx context.Context, parent chainhash.Hash) *Block
 		b.pending = nil
 		b.mu.Unlock()
 
-		// Parents queued while the chain loaded are answered under the preparation's own deadline,
-		// not their callers' contexts, which they do not keep.
 		for _, p := range pending {
-			r.compareBlocks(prepareCtx, ReaderBlockParent, view, noView, p.hash, p.pos, p.blockIDs)
+			r.compareBlocks(ReaderBlockParent, view, noView, p.hash, p.pos, p.blockIDs)
 		}
 	}()
 
@@ -80,7 +78,7 @@ func (r *Reader) BlockParents(ctx context.Context, parent chainhash.Hash) *Block
 // ObserveParent answers one parent, or holds it until the chain's rows are in. A coinbase parent
 // outside the coinbase lane is counted at once, with no lookup (KindCoinbase); one in the coinbase
 // lane is answered like any other. On a nil BlockParents it does nothing.
-func (b *BlockParents) ObserveParent(ctx context.Context, parentHash chainhash.Hash, lanePosition uint64, blockIDs []uint32, coinbase bool) {
+func (b *BlockParents) ObserveParent(parentHash chainhash.Hash, lanePosition uint64, blockIDs []uint32, coinbase bool) {
 	if b == nil {
 		return
 	}
@@ -92,7 +90,7 @@ func (b *BlockParents) ObserveParent(ctx context.Context, parentHash chainhash.H
 	}
 
 	if l := b.loaded.Load(); l != nil {
-		b.r.compareBlocks(ctx, ReaderBlockParent, l.view, l.noView, parentHash, lanePosition, blockIDs)
+		b.r.compareBlocks(ReaderBlockParent, l.view, l.noView, parentHash, lanePosition, blockIDs)
 
 		return
 	}
@@ -101,7 +99,7 @@ func (b *BlockParents) ObserveParent(ctx context.Context, parentHash chainhash.H
 
 	if l := b.loaded.Load(); l != nil {
 		b.mu.Unlock()
-		b.r.compareBlocks(ctx, ReaderBlockParent, l.view, l.noView, parentHash, lanePosition, blockIDs)
+		b.r.compareBlocks(ReaderBlockParent, l.view, l.noView, parentHash, lanePosition, blockIDs)
 
 		return
 	}
