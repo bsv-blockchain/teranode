@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-chaincfg"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockvalidation/catchup"
@@ -216,6 +217,7 @@ func (u *Server) catchupGetBlockHeaders(ctx context.Context, blockUpTo *model.Bl
 	totalHeadersFetched := 0
 	reachedTarget := false
 	stoppedOnCap := false
+	stoppedOnCheckpoint := false
 	stopReason := ""
 
 	// Iterate until we reach the target or chain tip
@@ -485,6 +487,7 @@ func (u *Server) catchupGetBlockHeaders(ctx context.Context, blockUpTo *model.Bl
 				stoppedOnCap = true
 				stopReason = fmt.Sprintf("Memory limit reached (%d headers)", maxAccumulatedHeaders)
 				if windowEndsAtCheckpoint {
+					stoppedOnCheckpoint = true
 					stopReason = fmt.Sprintf("Reached the next checkpoint (%d headers)", maxAccumulatedHeaders)
 				}
 				break
@@ -533,6 +536,22 @@ func (u *Server) catchupGetBlockHeaders(ctx context.Context, blockUpTo *model.Bl
 		stoppedOnCap = true
 		stopReason = fmt.Sprintf("Reached maximum iterations (%d)", maxCatchupIterations)
 		u.logger.Warnf("[catchup][%s] stopped after %d iterations without reaching target", chainTipHash.String(), iteration)
+	}
+
+	// A window that stopped on its checkpoint starts at our locator's first entry (the fork check
+	// above), so its last header is at that checkpoint's height and must be the checkpoint. A peer
+	// that serves another block there is refused, at any fork depth.
+	if stoppedOnCheckpoint {
+		if err := checkWindowEndsOnCheckpoint(u.settings.ChainCfgParams.Checkpoints, locatorHeight, allCatchupHeaders); err != nil {
+			if circuitBreaker != nil {
+				circuitBreaker.RecordFailure()
+			}
+
+			return catchup.CreateCatchupResult(
+				allCatchupHeaders, blockUpTo.Hash(), startHash, startHeight, startTime, baseURL,
+				iteration, failedIterations, false, "Checkpoint violation",
+			), nil, err
+		}
 	}
 
 	// Credit the peer for serving headers. This is a generic interaction success
@@ -655,4 +674,23 @@ func (u *Server) catchupTargetHash(ctx context.Context, blockUpTo *model.Block, 
 		u.logger.Infof("[catchup][%s] Using peer %s's actual chain tip %s instead of announced block %s", announced.String(), peerID, peerChainTip.String(), announced.String())
 		return peerChainTip
 	}
+}
+
+// checkWindowEndsOnCheckpoint returns an invalid-response error unless the last of headers, a
+// window whose first header is at startHeight, is the hardcoded checkpoint at its height.
+func checkWindowEndsOnCheckpoint(checkpoints []chaincfg.Checkpoint, startHeight uint32, headers []*model.BlockHeader) error {
+	last := headers[len(headers)-1]
+	lastHeight := startHeight + uint32(len(headers)) - 1
+
+	for _, checkpoint := range checkpoints {
+		if checkpoint.Height > 0 && uint32(checkpoint.Height) == lastHeight {
+			if last.Hash().IsEqual(checkpoint.Hash) {
+				return nil
+			}
+
+			return errors.NewNetworkInvalidResponseError("CHECKPOINT VERIFICATION FAILED: the header window ends at checkpoint height %d with hash %s, not the checkpoint's %s", lastHeight, last.Hash().String(), checkpoint.Hash.String())
+		}
+	}
+
+	return errors.NewProcessingError("the header window ends at height %d, where there is no hardcoded checkpoint", lastHeight)
 }
