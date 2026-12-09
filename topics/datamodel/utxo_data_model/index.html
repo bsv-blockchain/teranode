@@ -9010,6 +9010,12 @@
 </span><span id="__span-8-11"><a id="__codelineno-8-11" name="__codelineno-8-11" href="#__codelineno-8-11"></a><span class="w">    </span><span class="nx">Script</span><span class="w"> </span><span class="p">[]</span><span class="kt">byte</span><span class="w">      </span><span class="c1">// Locking script</span>
 </span><span id="__span-8-12"><a id="__codelineno-8-12" name="__codelineno-8-12" href="#__codelineno-8-12"></a><span class="p">}</span>
 </span></code></pre></div>
+<p><strong>Format 1.0 and 2.0.</strong> Each file starts with an 8-byte header that names its type and format version. A 1.0 file (<code>T-1.0</code>, <code>O-1.0</code>) is read whole. The external writers now write 2.0 (<code>T-2.0</code>, <code>O-2.0</code>): the same body, followed by an output index, so a lookup starts reading near the output it wants instead of reading the whole file. Offsets below count from the start of the body, after the header. The index is:</p>
+<ul>
+<li>a footer of little-endian uint32 values: the output count (for an <code>.outputs</code> file, the highest stored index plus one), the stride (64), the offset where the outputs end, one entry for every 64<sup>th</sup> output giving where that output starts in the body, and a CRC32C (Castagnoli) checksum of the values before it;</li>
+<li>an 8-byte trailer: the footer's offset, then its length.</li>
+</ul>
+<p>In an <code>.outputs</code> file, an entry points at the first record whose index is at least the entry number times 64, because an outputs file can skip outputs. A body the writer cannot index is written as 1.0 with a warning. A binary older than the 2.0 format refuses 2.0 files. The writer and reader are in <code>stores/utxo/aerospike/external_index.go</code>.</p>
 <h4 id="storage-flow">Storage Flow<a class="headerlink" href="#storage-flow" title="Permanent link">&para;</a></h4>
 <p><strong>Normal Transactions</strong> (from <code>stores/utxo/aerospike/create.go:sendStoreBatch()</code>):</p>
 <ol>

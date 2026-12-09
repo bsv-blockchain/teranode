@@ -9406,6 +9406,11 @@
 <td>Expired preservations whose master could not be restored after a failed child DAH follow-up</td>
 </tr>
 <tr>
+<td><code>teranode_aerospike_external_output_reads</code></td>
+<td>CounterVec</td>
+<td>External parents the outpoint lookup read from the blob store, by label <code>path</code>: <code>whole</code> (every whole read, the fallbacks below included), <code>indexed</code> (a 2.0 file read by position), <code>indexed_reread_whole</code> (read whole after the record could not confirm what was read by position) and <code>indexed_fault_whole</code> (read whole after the 2.0 file could not be read by position). The labels overlap, so they do not add up to the reads made.</td>
+</tr>
+<tr>
 <td><code>teranode_aerospike_longest_chain_restore_failed</code></td>
 <td>Counter</td>
 <td>Longest-chain DAH updates whose master could not be restored after a failed pagination-record write</td>
