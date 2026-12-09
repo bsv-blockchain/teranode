@@ -448,7 +448,6 @@ func distinctPositions(t *testing.T, f quickLaneCommitFixture) []uint64 {
 	return positions
 }
 
-// storedRows is the rows stored for f's block.
 // storeWithRowsButNoCoinbaseRow stores f's block under its reserved id with its rows but not its
 // coinbase's, as a quick validation cut before mined_set leaves it, and returns its parent's id.
 func storeWithRowsButNoCoinbaseRow(t *testing.T, f quickLaneCommitFixture) uint32 {
@@ -504,6 +503,7 @@ func splitCoinbaseRows(rows []lane.MapRow) (*lane.MapRow, []lane.MapRow) {
 	return coinbase, others
 }
 
+// storedRows is the rows stored for f's block.
 func storedRows(t *testing.T, f quickLaneCommitFixture) []lane.MapRow {
 	t.Helper()
 
@@ -730,6 +730,21 @@ func TestMinedStepRowsRule(t *testing.T) {
 			},
 			rows:           true,
 			coinbaseStored: true,
+		},
+		{
+			// The mined write never judges a failed batch, so the shortcut must.
+			name: "a failed mined-write batch hiding a record already on our chain does not mark stored rows",
+			prepare: func(t *testing.T, f quickLaneCommitFixture) {
+				parentID := storeWithRowsButNoCoinbaseRow(t, f)
+
+				markedIDs, err := f.bv.utxoStore.SetMinedMulti(context.Background(), []*chainhash.Hash{f.txs[4].TxIDChainHash()}, utxo.MinedBlockInfo{
+					BlockID: parentID, BlockHeight: f.block.Height - 1, OnLongestChain: true,
+				})
+				require.NoError(t, err)
+				require.Contains(t, markedIDs[*f.txs[4].TxIDChainHash()], parentID)
+				f.bv.utxoStore = &minedKillUtxoStore{Store: f.bv.utxoStore, k: &minedKill{at: 1}}
+			},
+			rows: true,
 		},
 		{
 			name: "a block whose rows are stored at mined_set generation 0, its check against older blocks failing, is not marked",
