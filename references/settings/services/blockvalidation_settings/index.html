@@ -7832,7 +7832,7 @@ configuration sets it. The
 <td>bool</td>
 <td>false</td>
 <td>blockvalidation_outpoint_only_below_checkpoint</td>
-<td>How quick validation spends below the hardcoded checkpoint on a store that supports outpoint-only spends (SQL). True spends by outpoint and skips parent reads, fees and the UTXO-hash checksum; false reads every parent output. Does not decide whether a block is quick-validated. No effect on utxoset, which always spends by outpoint there</td>
+<td>How quick validation spends below the hardcoded checkpoint on a store that supports outpoint-only spends (SQL, and Aerospike on a server that proves at start-up it skips the UTXO-hash check for them). True spends by outpoint and skips parent reads, fees and the UTXO-hash checksum; false reads every parent output. Does not decide whether a block is quick-validated. No effect on utxoset, which always spends by outpoint there</td>
 </tr>
 <tr>
 <td>QuickValidateNetRange</td>
