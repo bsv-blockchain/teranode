@@ -301,4 +301,15 @@ func TestLaneConversionFinishedFromTheStore(t *testing.T) {
 
 	require.NoError(t, tc.server.store.InsertLaneConversionSegment(ctx, segment(2, 1_000_004, 1_000_004)))
 	require.False(t, finished(), "a newer segment has started")
+
+	// An empty segment, as a store synced at shadow records, finishes the conversion once complete.
+	empty := lane.ConversionSegment{
+		ID: 3, First: 1_000_005, PrefixLast: 1_000_004, Last: 1_000_004,
+		SourceTipBlockID: 900_001, SourceTipHash: chainhash.Hash{0xEF}, ManifestDigest: chainhash.Hash{3},
+	}
+	require.NoError(t, tc.server.store.InsertLaneConversionSegment(ctx, empty))
+	require.False(t, finished(), "the empty segment is not complete yet")
+
+	require.NoError(t, tc.server.store.CompleteLaneConversionSegment(ctx, 3, chainhash.Hash{3}))
+	require.True(t, finished(), "the empty segment is complete")
 }

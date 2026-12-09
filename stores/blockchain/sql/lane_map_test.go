@@ -309,6 +309,26 @@ func TestLaneConversionSegmentLifecycle(t *testing.T) {
 		require.NoError(t, s.InsertLaneConversionSegment(ctx, testSegment(2, 1_000_007, 1_000_007, 1_000_007)))
 		require.NoError(t, s.InsertLaneConversionBlocks(ctx, 2, []lane.ConversionBlock{{Seq: 0, BlockID: 650_000, Height: 650_000, First: 1_000_007, Count: 1}}))
 		require.NoError(t, s.CompleteLaneConversionSegment(ctx, 2, chainhash.Hash{3}))
+
+		// A store synced at shadow records an empty segment: no position, no block, then complete.
+		// A later segment that numbers records starts at the same first position, above it.
+		empty := testSegment(3, 1_000_008, 1_000_007, 1_000_007)
+		require.NoError(t, s.InsertLaneConversionSegment(ctx, empty))
+		require.NoError(t, s.CompleteLaneConversionSegment(ctx, 3, chainhash.Hash{4}), "an empty segment completes with no blocks")
+
+		complete, err = s.LaneConversionComplete(ctx, 3)
+		require.NoError(t, err)
+		require.True(t, complete)
+
+		require.Error(t, s.InsertLaneConversionSegment(ctx, testSegment(4, 1_000_007, 1_000_007, 1_000_007)), "below the empty segment's first position")
+		require.NoError(t, s.InsertLaneConversionSegment(ctx, testSegment(4, 1_000_008, 1_000_008, 1_000_009)))
+		require.NoError(t, s.InsertLaneConversionBlocks(ctx, 4, []lane.ConversionBlock{{Seq: 0, BlockID: 660_000, Height: 660_000, First: 1_000_008, Count: 1}}))
+		require.NoError(t, s.CompleteLaneConversionSegment(ctx, 4, chainhash.Hash{5}))
+
+		segs, err = s.LaneConversionSegments(ctx)
+		require.NoError(t, err)
+		require.Len(t, segs, 4)
+		require.Equal(t, empty, segs[2])
 	})
 }
 
