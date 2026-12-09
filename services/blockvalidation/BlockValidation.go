@@ -1264,10 +1264,14 @@ func (u *BlockValidation) processBlockMinedNotSet(ctx context.Context) {
 		return
 	}
 
-	if u.minedNotSetAtStartRecorded.CompareAndSwap(false, true) {
+	// The blocks are stored before the flag, so a mined step never sees it set without its block.
+	// Passes are single-flight (minedNotSetFeederActive).
+	if !u.minedNotSetAtStartRecorded.Load() {
 		for _, block := range blocksMinedNotSet {
 			u.minedNotSetAtStart.Store(*block.Hash(), struct{}{})
 		}
+
+		u.minedNotSetAtStartRecorded.Store(true)
 	}
 
 	if len(blocksMinedNotSet) == 0 {
