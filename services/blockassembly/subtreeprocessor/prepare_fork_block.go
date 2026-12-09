@@ -124,6 +124,8 @@ func (stp *SubtreeProcessor) reserveReorgMemory(bytes, retiredSince uint64) bool
 		return true
 	}
 
+	// Known window, as in forkSetFits: a GC and another gate's prune between the sample above and this
+	// lock can drop a retirement the sample need not include. It costs a transient overcount of headroom.
 	stp.preparedMu.Lock()
 	defer stp.preparedMu.Unlock()
 
