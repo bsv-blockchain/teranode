@@ -12,8 +12,9 @@ import (
 )
 
 // emptySegmentAccepts are the counts a store may hold and still complete a conversion segment that
-// assigns nothing: every record already carries what readers at rows need. Every other count must
-// be zero, so a count added later blocks completion until someone decides it is safe.
+// assigns nothing. ParentsPresent counts a stored parent copy without reading it, so a copy missing
+// a parent or holding the wrong ones passes. Every other count must be zero, so a count added later
+// blocks completion until someone decides it is safe.
 var emptySegmentAccepts = map[Count]bool{
 	OwnLane: true, OwnCoinbaseLane: true,
 	ParentsNotApplicable: true, ParentsPresent: true,
@@ -36,8 +37,8 @@ type Gap struct {
 // that assigns no position, by name. None means the store is complete as it stands. Two counts
 // are accepted only in part: one main-chain block below the first with rows, which is genesis,
 // since its coinbase has no position, and records in conversion lane 255 when an earlier segment
-// is complete, since that segment's audit covered them. It fails for a walk that did not start at
-// genesis, because blocks below it were never checked.
+// is complete. Those positions are trusted, not checked against that segment's bounds. It fails for
+// a walk that did not start at genesis, because blocks below it were never checked.
 func (t *Tally) EmptySegmentGaps(earlierSegmentComplete bool) ([]Gap, error) {
 	if t.chain == nil || t.chain.FromHeight != 0 {
 		return nil, errors.NewProcessingError("an empty conversion segment needs the whole main chain walked from height 0")

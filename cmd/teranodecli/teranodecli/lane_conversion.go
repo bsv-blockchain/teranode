@@ -35,12 +35,13 @@ empty spent slots and missing parent copies, come in later builds.
 It runs the same scan as audit-lane-coverage over the whole store, walking the main chain from
 genesis. The store is complete when the audit finds no fault and every count is one an empty
 segment accepts: own positions in lanes 0 to 253, coinbases in lane 254 at one of their blocks,
-parent copies present, spent slots holding a spender position, the checkpoint marker or a frozen
-output, pages with or without their own position (a page's own position is not compared with its
-master's), unmined or off-chain records, records whose block's rows list them, and one main-chain
-block without rows below the first with rows (genesis). Records in lane 255 are accepted only when
-an earlier segment that assigned positions is complete. Anything else is listed as a gap and the
-command exits 1 having recorded nothing.
+parent copies present (a copy is not read, so one missing a parent passes), spent slots holding a
+spender position, the checkpoint marker or a frozen output, pages with or without their own
+position (a page's own position is not compared with its master's), unmined or off-chain records,
+records whose block's rows list them, and one main-chain block without rows below the first with
+rows (genesis). Records in lane 255 are accepted only when an earlier segment that assigned
+positions is complete, and their positions are not checked against that segment's bounds.
+Anything else is listed as a gap and the command exits 1 having recorded nothing.
 
 When the store is complete it writes the assignment manifest at --manifest, records the segment
 in the blockchain database, reads the best block again, and records the segment complete with a
