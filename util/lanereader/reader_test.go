@@ -2198,9 +2198,10 @@ func TestPrepareUpdatesTheSizeGauges(t *testing.T) {
 	require.Eventually(t, func() bool { return v.Lookup(lane.Pack(3, 9)).Mined }, 5*time.Second, time.Millisecond)
 	require.False(t, v.Lookup(lane.Pack(3, 7)).Mined)
 
-	r.publishMetrics()
+	current.Store(r)
+	t.Cleanup(func() { current.Store(nil) })
 	require.NotZero(t, r.over.Stats().CachedBytes)
-	require.Equal(t, float64(r.over.Stats().CachedBytes), testutil.ToFloat64(prometheusLaneReaderOverflowCacheBytes))
+	require.Equal(t, float64(r.over.Stats().CachedBytes), testutil.ToFloat64(prometheusLaneReaderOverflowCacheBytes), "read when scraped")
 	require.Equal(t, readsOK+1, testutil.ToFloat64(prometheusLaneReaderOverflowReads.WithLabelValues("ok")))
 
 	// A second side block's row reads back missing: it cannot be judged, and it is counted.
@@ -2462,18 +2463,21 @@ func TestReaderWalkEndsAtGenesisInAFullBatch(t *testing.T) {
 func TestReaderCountsNotReadyWhileItConnects(t *testing.T) {
 	store := newStore(t, "sqlite")
 	c := newChain(t, store)
-	b1 := c.add(nil, takes(t, 2, 7))
+	b1 := c.add(nil, takes(t, 2, 7, 9))
 
 	tSettings := test.CreateBaseTestSettings(t)
 	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+	tSettings.UtxoStore.LaneReaderHoleBudget = 0
 
 	t.Cleanup(func() { Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
+
+	ctx, cancel := context.WithCancel(t.Context())
 
 	var attempts atomic.Int32
 
 	release := make(chan struct{})
 
-	r := StartConnecting(t.Context(), ulogger.TestLogger{}, tSettings, func(ctx context.Context) (Source, error) {
+	r := StartConnecting(ctx, ulogger.TestLogger{}, tSettings, func(ctx context.Context) (Source, error) {
 		if attempts.Add(1) == 1 {
 			return nil, errors.NewServiceError("not yet")
 		}
@@ -2501,6 +2505,11 @@ func TestReaderCountsNotReadyWhileItConnects(t *testing.T) {
 	requireCounted(t, ReaderValidator, KindAgree, lane.ViaRow, func() {
 		Current().CompareHeight(ReaderValidator, chainhash.Hash{}, lane.Pack(2, 7), true, b1.height)
 	})
+
+	// Once the Reader's context ends, its overflow reads end too: a spilled row's read fails.
+	cancel()
+	require.Equal(t, lane.ViaUnread, r.MainView().Lookup(lane.Pack(2, 9)).Via)
+	require.Eventually(t, func() bool { return r.over.Stats().Failures == 1 }, 5*time.Second, time.Millisecond)
 }
 
 // MinedOnMainChain is the stuck-flag clear's judge at rows and lanes: a position in a row of a block on
@@ -2624,18 +2633,15 @@ func TestUnreadRowCannotJudge(t *testing.T) {
 			require.Zero(t, p.over.Stats().Failures, "a read still running marks nothing")
 
 			// Block 250's read is still running, so the fork blocks past the queue's 64 were dropped.
-			dropped := testutil.ToFloat64(prometheusLaneReaderOverflowDropped)
-			r.publishMetrics()
-			require.Equal(t, float64(p.over.Stats().Dropped), testutil.ToFloat64(prometheusLaneReaderOverflowDropped)-dropped)
 			first := p.over.Stats().Dropped
 			require.NotZero(t, first)
+			require.Equal(t, float64(first), testutil.ToFloat64(prometheusLaneReaderOverflowDropped), "read when scraped")
 
-			// Asking again drops the same blocks again, and each drop is counted once.
+			// Asking again drops the same blocks again.
 			_, _, _, judged := r.Snapshot().OffMainTaker(lane.Pack(11, 62))
 			require.False(t, judged)
 			require.Greater(t, p.over.Stats().Dropped, first)
-			r.publishMetrics()
-			require.Equal(t, float64(p.over.Stats().Dropped), testutil.ToFloat64(prometheusLaneReaderOverflowDropped)-dropped, "counted once")
+			require.Equal(t, float64(p.over.Stats().Dropped), testutil.ToFloat64(prometheusLaneReaderOverflowDropped))
 
 			time.AfterFunc(10*time.Millisecond, func() { close(release) })
 

@@ -170,9 +170,9 @@ func NewOverflow(budget uint64, read OverflowRead, timeout time.Duration) *Overf
 	}
 }
 
-// Close ends the overflow's reads, running and later, and a fold's wait for its permit, so none
-// outlives the process part that owns it. A row whose read Close ended cannot be judged, as after
-// any failed read.
+// Close cancels the context of the overflow's reads, running and later, and ends a fold's wait for
+// its permit. A read callback that does not stop on its context runs until it returns. A row whose
+// read fails this way cannot be judged, as after any failed read.
 func (o *Overflow) Close() { o.cancel() }
 
 // Budget is the hole data, in bytes, an index keeps in memory before it spills rows.
