@@ -1583,6 +1583,8 @@ func (x *Index) foldBlock(b *indexBlockState, folds map[uint8]*laneFold) error {
 		if r.spilled {
 			var err error
 			if full, err = pick(r, read); err != nil {
+				x.over.reportMismatch(err)
+
 				return err
 			}
 		}

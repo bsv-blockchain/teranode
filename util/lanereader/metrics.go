@@ -129,7 +129,7 @@ func initMetrics() {
 			Namespace: "teranode",
 			Subsystem: "lane_reader",
 			Name:      "overflow_mismatched_rows_total",
-			Help:      "Spilled rows a read of their block returned with a different range, first hole or tag from the lane index's entry, or not at all. Such a row answers not_loaded, and each one is logged at error level",
+			Help:      "Spilled rows a read of their block, for a lookup or a fold, returned with a different range, first hole or tag from the lane index's entry, or not at all. Such a row answers not_loaded, and each one is logged at error level",
 		})
 		prometheusLaneReaderSpilledRows = promauto.NewGauge(prometheus.GaugeOpts{
 			Namespace: "teranode",

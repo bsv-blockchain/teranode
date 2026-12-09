@@ -64,6 +64,7 @@ type Overflow struct {
 	failed  map[rowKey]time.Time
 	queue   []uint32
 	queued  map[uint32]*overflowRequest
+	// reading is the request the background reader is reading, until its rows are settled.
 	reading *overflowRequest
 	// idle closes when the background reader ends with nothing queued; nil while no reader runs.
 	idle chan struct{}
@@ -206,7 +207,8 @@ func (o *Overflow) request(key rowKey, r *indexRow, spilledOf func(blockID uint3
 	o.queued[r.blockID] = req
 	o.queue = append(o.queue, r.blockID)
 
-	if o.reading == nil && len(o.queue) == 1 {
+	// idle is set exactly while a reader runs, so one reader serves the queue at a time.
+	if o.idle == nil {
 		o.idle = make(chan struct{})
 
 		go o.readQueued()
@@ -322,13 +324,24 @@ func (o *Overflow) settle(req *overflowRequest, rows []MapRow, err error) {
 		o.rememberFailed(key)
 	}
 
+	// Settled: a lookup that misses from here on queues a read of its own.
+	o.reading = nil
+	o.mu.Unlock()
+
+	for _, e := range mismatches {
+		o.reportMismatch(e)
+	}
+}
+
+// reportMismatch tells the OnMismatch function, if any, of err, a row read back different from its
+// entry, by a lookup's read or a fold's.
+func (o *Overflow) reportMismatch(err error) {
+	o.mu.Lock()
 	mismatch := o.mismatch
 	o.mu.Unlock()
 
 	if mismatch != nil {
-		for _, e := range mismatches {
-			mismatch(e)
-		}
+		mismatch(err)
 	}
 }
 

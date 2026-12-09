@@ -50,7 +50,7 @@ func waitIdle(t *testing.T, o *Overflow) {
 
 	for start := time.Now(); ; time.Sleep(time.Millisecond) {
 		o.mu.Lock()
-		idle := o.reading == nil && len(o.queue) == 0
+		idle := o.idle == nil && len(o.queue) == 0
 
 		if idle {
 			// The cache's map, list and byte count agree: one entry per row.
@@ -302,6 +302,36 @@ func TestOverflowLookupNeverWaits(t *testing.T) {
 	o.mu.Unlock()
 	waitIdle(t, o)
 	require.Equal(t, cachedRows, o.lru.Len())
+
+	// A cache of one row: a read of block 2 keeps lane 3's row, the one asked for. A lookup of lane
+	// 4's row after the read has settled, here while it reports lane 5's missing row, reads again.
+	lane5 := holed(t, 5, 1, 100)
+	o0 := NewOverflow(0, func(context.Context, uint32) ([]MapRow, error) {
+		return append(append([]MapRow{}, lane3...), lane4...), nil
+	}, time.Minute)
+
+	s3, s4, s5 := spilled(2, lane3), spilled(2, lane4), spilled(2, lane5)
+	all := func(uint32) []*indexRow { return []*indexRow{s3, s4, s5} }
+
+	var (
+		asked error
+		calls int
+	)
+
+	o0.OnMismatch(func(error) {
+		if calls++; calls == 1 {
+			_, asked = o0.row(s4, all)
+		}
+	})
+
+	_, err = o0.row(s3, all)
+	require.ErrorIs(t, err, errOverflowQueued)
+	waitIdle(t, o0)
+	require.ErrorIs(t, asked, errOverflowQueued, "lane 4's row was evicted by lane 3's")
+
+	row, err = o0.row(s4, all)
+	require.NoError(t, err, "the lookup after the read settled queued a read of its own")
+	require.Equal(t, s4.last, row.last)
 }
 
 // TestOverflowFailedReadMarksTheRow checks that a store that refuses, or does not answer within the
@@ -483,8 +513,10 @@ func TestOverflowRowReadBackDifferent(t *testing.T) {
 	f.store.rows[1] = holed(t, 3, 1, 90)
 	f.store.mu.Unlock()
 
+	f.over.OnMismatch(func(err error) { mismatched = append(mismatched, err) })
 	f.line(2, 2)
 	require.Error(t, f.idx.SetTip(blockHash(2)))
 	require.Equal(t, uint32(1), f.idx.Snapshot().TipHeight())
 	require.Equal(t, uint32(0), f.idx.Snapshot().AnchorHeight())
+	require.Len(t, mismatched, 3, "the fold's mismatch is told of too")
 }
