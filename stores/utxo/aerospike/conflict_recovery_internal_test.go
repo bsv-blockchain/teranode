@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -301,26 +302,53 @@ func TestRestoreConflictSpendsCountsEachRestoredSpend(t *testing.T) {
 
 	// A restore that cannot read its spenders' positions writes nothing, rather than leave the slots
 	// empty for good; conflict processing retries or rolls back.
-	// A read that fails, and one that comes back with neither a record nor a not-found result.
+	// A read that fails, one that comes back with neither a record nor a not-found result, and one
+	// that reports every spender not found by its result code, which restores without positions.
+	notFoundByCode := func(records []aerospike.BatchRecordIfc) aerospike.Error {
+		for _, r := range records {
+			rec := r.BatchRec()
+			rec.Record, rec.Err, rec.ResultCode = nil, nil, types.KEY_NOT_FOUND_ERROR
+		}
+
+		return nil
+	}
+
 	for _, tc := range []struct {
 		name string
-		read aerospike.Error
-		want string
+		read func(records []aerospike.BatchRecordIfc) aerospike.Error
+		want string // "" when the restore succeeds
 	}{
-		{name: "a failed spender read restores nothing", read: aerospike.ErrNetwork, want: "lane positions"},
-		{name: "a spender read with no record and no error restores nothing", want: "no record and no error"},
+		{name: "a failed spender read restores nothing", read: func([]aerospike.BatchRecordIfc) aerospike.Error { return aerospike.ErrNetwork }, want: "lane positions"},
+		{name: "a spender read with no record and no error restores nothing", read: func([]aerospike.BatchRecordIfc) aerospike.Error { return nil }, want: "no record and no error"},
+		{name: "spenders not found by result code are restored without positions", read: notFoundByCode},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
 
 			s.batchOperateFn = func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
 				if _, isRead := records[0].(*aerospike.BatchRead); isRead {
-					return tc.read
+					return tc.read(records)
 				}
 
 				return s.client.BatchOperate(policy, records)
 			}
 			t.Cleanup(func() { s.batchOperateFn = nil })
+
+			if tc.want == "" {
+				require.NoError(t, s.RestoreConflictSpends(ctx, spends, 2))
+
+				s.batchOperateFn = nil
+
+				for _, sp := range spends {
+					res, err := s.GetSpend(ctx, sp)
+					require.NoError(t, err)
+					require.NotNil(t, res.SpendingData, "the spend was restored")
+				}
+
+				require.NoError(t, s.Unspend(ctx, spends))
+
+				return
+			}
 
 			require.ErrorContains(t, s.RestoreConflictSpends(ctx, spends, 2), tc.want)
 

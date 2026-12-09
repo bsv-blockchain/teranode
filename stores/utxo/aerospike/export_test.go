@@ -219,6 +219,19 @@ func SetSentinelRowTimeout(d time.Duration) (restore func()) {
 	return func() { sentinelRowTimeout = was }
 }
 
+// WrapBatchOperateForTest has every batch the store sends pass through wrap after the server
+// answered it, and returns the restore.
+func (s *Store) WrapBatchOperateForTest(wrap func(records []aerospike.BatchRecordIfc)) (restore func()) {
+	s.batchOperateFn = func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+		err := s.client.BatchOperate(policy, records)
+		wrap(records)
+
+		return err
+	}
+
+	return func() { s.batchOperateFn = nil }
+}
+
 // LaneAuditBins are the bins the conversion's scan reads of each record.
 var LaneAuditBins = laneAuditBins
 

@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/settings"
@@ -439,6 +440,42 @@ func TestFillLaneCoverage(t *testing.T) {
 
 		_, filled := recordBin(t, client, store, parent, 0, fields.SpendingLanePositions)
 		require.False(t, filled, "no slot names a row that was not written")
+	})
+
+	t.Run("a record reported not found by its result code reads as missing", func(t *testing.T) {
+		// A spender legacy pruning deleted, and an owed move whose parent is gone.
+		prunedSpenderParent := laneParent(t, 15, 1)
+		create(prunedSpenderParent, utxo.WithLanePosition(lane.Pack(7, 70)), stub)
+		spend(laneChild(t, prunedSpenderParent, 0), lane.None)
+
+		goneOwedParent := laneParent(t, 16, 1)
+		create(goneOwedParent, utxo.WithLanePosition(lane.Pack(9, 4)), stub)
+		owing := laneChild(t, goneOwedParent, 0)
+		spend(owing, lane.Pack(9, 97))
+		create(owing, utxo.WithLanePosition(lane.Pack(9, 40)), utxo.WithParentLanePositions([]uint64{lane.Pack(9, 4)}),
+			utxo.WithSlotMovesOwed([]uint32{0}))
+		_, aErr := client.Delete(nil, recordKey(t, store, goneOwedParent, 0))
+		require.NoError(t, aErr)
+
+		t.Cleanup(store.WrapBatchOperateForTest(func(records []aerospike.BatchRecordIfc) {
+			for _, r := range records {
+				if rec := r.BatchRec(); rec.Err != nil && rec.Err.Matches(types.KEY_NOT_FOUND_ERROR) {
+					rec.Record, rec.Err, rec.ResultCode = nil, nil, types.KEY_NOT_FOUND_ERROR
+				}
+			}
+		}))
+
+		for tx, want := range map[*bt.Tx]teranode_aerospike.LaneFillCount{
+			prunedSpenderParent: teranode_aerospike.FillSlotSentinel,
+			owing:               teranode_aerospike.FillOwedSettled,
+		} {
+			rec, getErr := client.Get(nil, recordKey(t, store, tx, 0), teranode_aerospike.LaneAuditBins...)
+			require.NoError(t, getErr)
+
+			counts, err := store.FillLaneRecordForTest(ctx, rec, func(context.Context) error { return nil })
+			require.NoError(t, err)
+			require.Equal(t, int64(1), counts[want])
+		}
 	})
 }
 
