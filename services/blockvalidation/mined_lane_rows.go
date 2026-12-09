@@ -88,10 +88,11 @@ func (u *BlockValidation) markMinedIfLaneRowsStored(ctx context.Context, block *
 //   - no record names a block on our chain other than the block itself.
 //
 // A record the store does not have is allowed: quick validation stores a transaction with only
-// unspendable outputs without one, and the pruner deletes spent ones. queried is the ids the mined
-// write's check against older blocks asked about. An error from its own reads is returned for the
-// caller to log; the block is then left to the failure path, as when a condition does not hold.
-// Only setMinedRequeueError is the run's own result.
+// unspendable outputs without one, and the pruner deletes spent ones. That holds for every record
+// too: a block of only such transactions, or one whose records were all pruned, is marked on its
+// rows. queried is the ids the mined write's check against older blocks asked about. An error from
+// its own reads is returned for the caller to log; the block is then left to the failure path, as
+// when a condition does not hold. Only setMinedRequeueError is the run's own result.
 func (u *BlockValidation) markMinedAfterIncompleteWrite(ctx context.Context, block *model.Block, meta *model.BlockHeaderMeta, ids, queried []uint32) (bool, error) {
 	stored, err := u.laneRowsStoredAtGenerationZero(ctx, block, meta)
 	if err != nil || !stored {
@@ -149,6 +150,8 @@ func (u *BlockValidation) markMinedAfterIncompleteWrite(ctx context.Context, blo
 // failed: a full run would fail at the mined write on a transaction stored without a record, or on
 // a record the pruner has since deleted, and the heal would add records the stored rows do not hold.
 func (u *BlockValidation) laneRowsStoredAtGenerationZero(ctx context.Context, block *model.Block, meta *model.BlockHeaderMeta) (bool, error) {
+	// meta.Invalid repeats what callers already ensure (every unmarking run's block is invalid, and
+	// neither shortcut runs for one); it is kept so the gate reads whole on its own.
 	if meta.Invalid || meta.MinedSetGeneration != 0 || u.settings == nil || !u.settings.UtxoStore.LaneMigration.Stamps() {
 		return false, nil
 	}
@@ -162,14 +165,15 @@ func (u *BlockValidation) laneRowsStoredAtGenerationZero(ctx context.Context, bl
 }
 
 // setMinedOnStoredRows sets mined_set at generation 0 on block, whose lane map rows are stored. A
-// generation that moved since is returned as setMinedRequeueError.
+// generation that moved since is returned as setMinedRequeueError, and any other failure as
+// storedRowsMarkError, which keeps the block from the heal.
 func (u *BlockValidation) setMinedOnStoredRows(ctx context.Context, block *model.Block, meta *model.BlockHeaderMeta) error {
 	if err := u.blockchainClient.SetBlockMinedSet(ctx, block.Hash(), 0); err != nil {
 		if errors.Is(err, errors.ErrStateError) {
 			return &setMinedRequeueError{reason: "mined_set generation moved before the block's stored rows were marked: " + err.Error()}
 		}
 
-		return errors.NewServiceError("[setTxMined][%s] failed to set block mined", block.Hash().String(), err)
+		return &storedRowsMarkError{err: errors.NewServiceError("[setTxMined][%s] failed to set block mined", block.Hash().String(), err)}
 	}
 
 	u.logger.Infof("[setTxMined][%s] block %d already has its lane map rows at mined_set generation 0, so only mined_set was set", block.Hash().String(), meta.ID)

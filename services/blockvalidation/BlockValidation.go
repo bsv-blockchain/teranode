@@ -161,6 +161,19 @@ func (e *setMinedRequeueError) Error() string {
 	return "set-mined run must be re-queued: " + e.reason
 }
 
+// storedRowsMarkError is a failed mined_set write of the stored-rows shortcut. The write may have
+// committed before the failure came back, so the error carries no heal marker: the heal would delete
+// the lane bitmaps files and re-tag the records of a block that may already be marked.
+type storedRowsMarkError struct {
+	err error
+}
+
+// No Unwrap: errors.As finds the first *errors.Error in a chain and never checks the outer error,
+// so a wrapper that unwraps to one is not found by type.
+func (e *storedRowsMarkError) Error() string {
+	return "the stored-rows shortcut's mined_set write failed: " + e.err.Error()
+}
+
 // setMinedRetryBackoff computes the exponential-with-cap backoff for the
 // (attempt)th retry. attempt is 1-indexed (1 = first retry after the initial
 // failure). 1s, 2s, 4s, 8s, 16s, 16s, ...
@@ -2052,19 +2065,26 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 		}
 
 		// The stored-rows shortcut, only after a write that left records unmarked and found nothing
-		// else (markMinedAfterIncompleteWrite). Its gates run before its reads, so a block it cannot
-		// mark costs no more than before, and a failed read leaves the block to the failure path.
+		// else (markMinedAfterIncompleteWrite). Its gates run before its reads, so a block the gates
+		// refuse costs no more than before; one they pass pays the shortcut's reads on every retry. A
+		// failed read leaves the block to the failure path. A failed mined_set write returns without
+		// the heal marker, since the write may have committed.
 		if hasErrorMarker(err, model.MinedWriteIncompleteKey) {
 			marked, shortcutErr := u.markMinedAfterIncompleteWrite(ctx, block, blockHeaderMeta, ids, queried.ids())
 
-			var requeue *setMinedRequeueError
+			var (
+				requeue   *setMinedRequeueError
+				markWrite *storedRowsMarkError
+			)
 
 			switch {
 			case marked:
 				u.logger.Warnf("[setTxMined][%s] kept the block's stored lane map rows after the mined write left records unmarked: %v", block.Hash().String(), err)
 
 				return nil
-			case errors.As(shortcutErr, &requeue):
+			case errors.As(shortcutErr, &requeue), errors.As(shortcutErr, &markWrite):
+				u.logger.Warnf("[setTxMined][%s] the stored-rows shortcut's mined_set write did not go through (%v) after the mined write left records unmarked: %v", block.Hash().String(), shortcutErr, err)
+
 				return shortcutErr
 			case shortcutErr != nil:
 				u.logger.Warnf("[setTxMined][%s] the stored-rows shortcut could not judge the block, leaving it to the failure path: %v", block.Hash().String(), shortcutErr)
@@ -5265,7 +5285,8 @@ func (u *BlockValidation) iterateOldBlockIDsWithCachedLookup(
 //     nothing that outlives the worker.
 //
 // The daemon path can reach ctx first too, since commitBlock registers its commit tail here: a
-// store that hangs past the stop deadline holds the tail for up to postCommitTimeout. Server.Stop
+// store that hangs past the stop deadline holds the tail for up to postCommitTimeout twice, once for
+// the unlock and once for the mined step's lane rows. Server.Stop
 // passes a ctx that ends before its own deadline (stopWaitContext), so Close still runs. Wait then
 // returns on ctx, the commit tail keeps running until the process exits, and the inner goroutine
 // ends with it.
