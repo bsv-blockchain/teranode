@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -21,6 +22,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 )
 
 // setLaneLeaseTimings gives hand-built settings the default lease timings, which Init checks.
@@ -688,6 +690,133 @@ func requireLaneLeaseRoundTrip(t *testing.T, src lane.LeaseSource, store blockch
 	_, reopened, err := src.OpenLaneLease(ctx, "holder-wire")
 	require.NoError(t, err)
 	require.Equal(t, lane.Grant{Lane: 0, First: 9001, Last: 19_000}, reopened)
+}
+
+// oldBuildAPI stands in for a peer on a build from before lease opens carried timings: it drops the
+// holder's stop from the open request, or the service's close from its reply.
+type oldBuildAPI struct {
+	blockchain_api.BlockchainAPIClient
+	dropStop, dropClose bool
+}
+
+func (o *oldBuildAPI) OpenLaneLease(ctx context.Context, in *blockchain_api.OpenLaneLeaseRequest, opts ...grpc.CallOption) (*blockchain_api.LaneLeaseGrant, error) {
+	if o.dropStop {
+		in = &blockchain_api.OpenLaneLeaseRequest{Holder: in.GetHolder()}
+	}
+
+	resp, err := o.BlockchainAPIClient.OpenLaneLease(ctx, in, opts...)
+	if err == nil && o.dropClose {
+		resp.CloseAfterNanos = 0
+	}
+
+	return resp, err
+}
+
+// A lease open carries the holder's stop to the service and the service's close back. At rows and
+// lanes each side refuses a missing value or a stop not below the close; at shadow it only counts.
+// A refusal by the service takes no lease; one by the holder releases the lease it was given.
+func TestLaneLeaseOpenChecksTheHolderStopAgainstTheServiceClose(t *testing.T) {
+	const (
+		rows   = settings.LaneMigrationRows
+		shadow = settings.LaneMigrationShadow
+	)
+
+	type count struct{ side, reason string }
+
+	tests := []struct {
+		name                string
+		service, holder     settings.LaneMigration
+		stop                time.Duration
+		dropStop, dropClose bool
+		// refusedBy is the side that refuses the open, "" when it opens.
+		refusedBy string
+		counted   []count
+	}{
+		{name: "matching pods at rows", service: rows, holder: rows, stop: 2 * time.Minute},
+		{name: "a stop equal to the close at rows", service: rows, holder: rows, stop: 3 * time.Minute,
+			refusedBy: "service", counted: []count{{"service", laneLeaseTimingStopNotBelow}}},
+		{name: "an older holder at rows", service: rows, holder: rows, stop: 2 * time.Minute, dropStop: true,
+			refusedBy: "service", counted: []count{{"service", laneLeaseTimingMissing}}},
+		{name: "a longer stop, the service at shadow, the holder at rows", service: shadow, holder: rows, stop: 4 * time.Minute,
+			refusedBy: "holder", counted: []count{{"service", laneLeaseTimingStopNotBelow}, {"holder", laneLeaseTimingStopNotBelow}}},
+		{name: "an older service, the holder at rows", service: shadow, holder: rows, stop: 2 * time.Minute, dropClose: true,
+			refusedBy: "holder", counted: []count{{"holder", laneLeaseTimingMissing}}},
+		{name: "an older holder at shadow", service: shadow, holder: shadow, stop: 2 * time.Minute, dropStop: true,
+			counted: []count{{"service", laneLeaseTimingMissing}}},
+		{name: "an older service at shadow", service: shadow, holder: shadow, stop: 2 * time.Minute, dropClose: true,
+			counted: []count{{"holder", laneLeaseTimingMissing}}},
+		{name: "a longer stop at shadow", service: shadow, holder: shadow, stop: 4 * time.Minute,
+			counted: []count{{"service", laneLeaseTimingStopNotBelow}, {"holder", laneLeaseTimingStopNotBelow}}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server, s, _ := startTunedBlockchain(t, false, func(tuned *settings.Settings) {
+				tuned.BlockChain.LaneGrantMin = 100
+				tuned.BlockChain.LaneLeaseCloseAfter = 3 * time.Minute
+				tuned.UtxoStore.LaneMigration = tt.service
+			})
+
+			holderSettings := *s
+			holderSettings.UtxoStore.LaneMigration = tt.holder
+			holderSettings.BlockChain.LaneLeaseStopAfter = tt.stop
+
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+
+			client, err := NewClient(ctx, ulogger.NewErrorTestLogger(t), &holderSettings, "lane-timings-client")
+			require.NoError(t, err)
+
+			defer func() { require.NoError(t, client.(*Client).Close()) }()
+
+			c := client.(*Client)
+			c.client = &oldBuildAPI{BlockchainAPIClient: c.client, dropStop: tt.dropStop, dropClose: tt.dropClose}
+
+			sides := []string{"service", "holder"}
+			reasons := []string{laneLeaseTimingMissing, laneLeaseTimingStopNotBelow}
+			before := map[count]float64{}
+
+			for _, side := range sides {
+				for _, reason := range reasons {
+					before[count{side, reason}] = testutil.ToFloat64(prometheusBlockchainLaneLeaseTimingMismatches.WithLabelValues(side, reason))
+				}
+			}
+
+			id, g, err := c.OpenLaneLease(ctx, "holder-timings")
+
+			var leases, cleans int
+
+			require.NoError(t, server.store.GetDB().QueryRow(`SELECT COUNT(*) FROM lane_lease`).Scan(&leases))
+			require.NoError(t, server.store.GetDB().QueryRow(`SELECT COUNT(*) FROM lane_close WHERE kind = 'clean'`).Scan(&cleans))
+
+			switch tt.refusedBy {
+			case "":
+				require.NoError(t, err)
+				require.False(t, id.IsZero())
+				require.Equal(t, lane.Grant{Lane: 0, First: 1, Last: 100}, g)
+				require.Equal(t, []int{1, 0}, []int{leases, cleans}, "the lease is open")
+			case "service":
+				require.True(t, errors.Is(err, errors.ErrConfiguration), "got %v", err)
+				require.Contains(t, err.Error(), "service refuses")
+				require.Equal(t, 0, leases, "the service takes no lease")
+			case "holder":
+				require.True(t, errors.Is(err, errors.ErrConfiguration), "got %v", err)
+				require.Contains(t, err.Error(), "holder refuses")
+				require.Equal(t, []int{1, 1}, []int{leases, cleans}, "the holder releases the lease it refused")
+			}
+
+			for _, side := range sides {
+				for _, reason := range reasons {
+					want := before[count{side, reason}]
+					if slices.Contains(tt.counted, count{side, reason}) {
+						want++
+					}
+
+					require.Equal(t, want, testutil.ToFloat64(prometheusBlockchainLaneLeaseTimingMismatches.WithLabelValues(side, reason)), "%s %s", side, reason)
+				}
+			}
+		})
+	}
 }
 
 // TestStartedServiceSweepsASilentLease checks that Start runs the sweep: a lease that nobody

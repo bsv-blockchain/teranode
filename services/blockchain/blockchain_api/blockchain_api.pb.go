@@ -8495,10 +8495,11 @@ func (x *LegacyPeerInfo) GetTimeConnected() *timestamppb.Timestamp {
 
 // OpenLaneLeaseRequest asks for a lease on a free lane.
 type OpenLaneLeaseRequest struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Holder        string                 `protobuf:"bytes,1,opt,name=holder,proto3" json:"holder,omitempty"` // Names the process asking; recorded with the lease and its grants
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	Holder         string                 `protobuf:"bytes,1,opt,name=holder,proto3" json:"holder,omitempty"`                                          // Names the process asking; recorded with the lease and its grants
+	StopAfterNanos int64                  `protobuf:"varint,2,opt,name=stop_after_nanos,json=stopAfterNanos,proto3" json:"stop_after_nanos,omitempty"` // The holder's blockchain_laneLeaseStopAfter in nanoseconds; 0 from an older build. At rows and lanes the service refuses 0 or a stop not below its close
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
 }
 
 func (x *OpenLaneLeaseRequest) Reset() {
@@ -8538,15 +8539,23 @@ func (x *OpenLaneLeaseRequest) GetHolder() string {
 	return ""
 }
 
+func (x *OpenLaneLeaseRequest) GetStopAfterNanos() int64 {
+	if x != nil {
+		return x.StopAfterNanos
+	}
+	return 0
+}
+
 // LaneLeaseGrant is a new lease and its first grant.
 type LaneLeaseGrant struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	LeaseId       []byte                 `protobuf:"bytes,1,opt,name=lease_id,json=leaseId,proto3" json:"lease_id,omitempty"` // 16 random bytes naming the lease
-	Lane          uint32                 `protobuf:"varint,2,opt,name=lane,proto3" json:"lane,omitempty"`
-	First         uint64                 `protobuf:"varint,3,opt,name=first,proto3" json:"first,omitempty"` // First position, inclusive
-	Last          uint64                 `protobuf:"varint,4,opt,name=last,proto3" json:"last,omitempty"`   // Last position, inclusive
-	unknownFields protoimpl.UnknownFields
-	sizeCache     protoimpl.SizeCache
+	state           protoimpl.MessageState `protogen:"open.v1"`
+	LeaseId         []byte                 `protobuf:"bytes,1,opt,name=lease_id,json=leaseId,proto3" json:"lease_id,omitempty"` // 16 random bytes naming the lease
+	Lane            uint32                 `protobuf:"varint,2,opt,name=lane,proto3" json:"lane,omitempty"`
+	First           uint64                 `protobuf:"varint,3,opt,name=first,proto3" json:"first,omitempty"`                                              // First position, inclusive
+	Last            uint64                 `protobuf:"varint,4,opt,name=last,proto3" json:"last,omitempty"`                                                // Last position, inclusive
+	CloseAfterNanos int64                  `protobuf:"varint,5,opt,name=close_after_nanos,json=closeAfterNanos,proto3" json:"close_after_nanos,omitempty"` // The service's blockchain_laneLeaseCloseAfter in nanoseconds; 0 from an older build. At rows and lanes the holder refuses 0 or a close not above its stop
+	unknownFields   protoimpl.UnknownFields
+	sizeCache       protoimpl.SizeCache
 }
 
 func (x *LaneLeaseGrant) Reset() {
@@ -8603,6 +8612,13 @@ func (x *LaneLeaseGrant) GetFirst() uint64 {
 func (x *LaneLeaseGrant) GetLast() uint64 {
 	if x != nil {
 		return x.Last
+	}
+	return 0
+}
+
+func (x *LaneLeaseGrant) GetCloseAfterNanos() int64 {
+	if x != nil {
+		return x.CloseAfterNanos
 	}
 	return 0
 }
@@ -9561,14 +9577,16 @@ const file_services_blockchain_blockchain_api_blockchain_api_proto_rawDesc = "" 
 	"\x0fstarting_height\x18\x06 \x01(\x05R\x0estartingHeight\x12 \n" +
 	"\fis_sync_peer\x18\a \x01(\bR\n" +
 	"isSyncPeer\x12A\n" +
-	"\x0etime_connected\x18\b \x01(\v2\x1a.google.protobuf.TimestampR\rtimeConnected\".\n" +
+	"\x0etime_connected\x18\b \x01(\v2\x1a.google.protobuf.TimestampR\rtimeConnected\"X\n" +
 	"\x14OpenLaneLeaseRequest\x12\x16\n" +
-	"\x06holder\x18\x01 \x01(\tR\x06holder\"i\n" +
+	"\x06holder\x18\x01 \x01(\tR\x06holder\x12(\n" +
+	"\x10stop_after_nanos\x18\x02 \x01(\x03R\x0estopAfterNanos\"\x95\x01\n" +
 	"\x0eLaneLeaseGrant\x12\x19\n" +
 	"\blease_id\x18\x01 \x01(\fR\aleaseId\x12\x12\n" +
 	"\x04lane\x18\x02 \x01(\rR\x04lane\x12\x14\n" +
 	"\x05first\x18\x03 \x01(\x04R\x05first\x12\x12\n" +
-	"\x04last\x18\x04 \x01(\x04R\x04last\"\xcb\x01\n" +
+	"\x04last\x18\x04 \x01(\x04R\x04last\x12*\n" +
+	"\x11close_after_nanos\x18\x05 \x01(\x03R\x0fcloseAfterNanos\"\xcb\x01\n" +
 	"\x15RenewLaneLeaseRequest\x12\x19\n" +
 	"\blease_id\x18\x01 \x01(\fR\aleaseId\x12\x12\n" +
 	"\x04lane\x18\x02 \x01(\rR\x04lane\x12\x12\n" +

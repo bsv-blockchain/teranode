@@ -493,9 +493,14 @@ func (c *Client) AssignBlockID(ctx context.Context, blockHash *chainhash.Hash) (
 	return resp.BlockId, nil
 }
 
-// OpenLaneLease asks the blockchain service for a lease on a free lane, with its first grant.
+// OpenLaneLease asks the blockchain service for a lease on a free lane, with its first grant. It
+// sends this process's blockchain_laneLeaseStopAfter and checks it against the close time the
+// service sends back (checkLaneLeaseTimings). A lease it refuses is released at once, with nothing
+// taken and no handover, so the lane is free again without waiting for the close.
 func (c *Client) OpenLaneLease(ctx context.Context, holder string) (lane.LeaseID, lane.Grant, error) {
-	resp, err := c.client.OpenLaneLease(ctx, &blockchain_api.OpenLaneLeaseRequest{Holder: holder})
+	stop := c.settings.BlockChain.LaneLeaseStopAfter
+
+	resp, err := c.client.OpenLaneLease(ctx, &blockchain_api.OpenLaneLeaseRequest{Holder: holder, StopAfterNanos: int64(stop)})
 	if err != nil {
 		return lane.LeaseID{}, lane.Grant{}, errors.UnwrapGRPC(err)
 	}
@@ -503,6 +508,16 @@ func (c *Client) OpenLaneLease(ctx context.Context, holder string) (lane.LeaseID
 	id, l, err := leaseFromRequest(resp.GetLeaseId(), resp.GetLane())
 	if err != nil {
 		return lane.LeaseID{}, lane.Grant{}, errors.NewServiceError("blockchain service returned a bad lane lease", err)
+	}
+
+	initPrometheusMetrics()
+
+	if err = checkLaneLeaseTimings(c.logger, c.settings.UtxoStore.LaneMigration, "holder", holder, stop, time.Duration(resp.GetCloseAfterNanos())); err != nil {
+		if _, releaseErr := c.ReleaseLaneLease(ctx, lane.Release{Lease: id, Lane: l}); releaseErr != nil {
+			c.logger.Warnf("[lane] could not release the lease on lane %d that %s refused: %v", l, holder, releaseErr)
+		}
+
+		return lane.LeaseID{}, lane.Grant{}, err
 	}
 
 	return id, lane.Grant{Lane: l, First: resp.GetFirst(), Last: resp.GetLast()}, nil
