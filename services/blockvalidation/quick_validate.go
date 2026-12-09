@@ -3135,36 +3135,7 @@ var groupedSpendChunkSpends = 1 << 18
 // of the grouped calls, which check no parent, and returned with the failed ones, so its own
 // spend-only call refuses it.
 func spendGroupedFirst(ctx context.Context, logger ulogger.Logger, store any, bound time.Duration, multi utxo.MultiSpender, height uint32, items []txApply, opts []utxo.CreateOption) []txApply {
-	all := make([]*bt.Tx, len(items))
-	for i, item := range items {
-		all[i] = item.tx
-	}
-
-	readCtx, cancelRead := context.WithTimeout(context.WithoutCancel(ctx), bound)
-	refused := utxo.StrictSpendRefusals(readCtx, store, all)
-
-	cancelRead()
-
-	// A failed read refuses every transaction it covered; each then reads its own parents.
-	for _, err := range refused {
-		if !utxo.IsLaneParentMissing(err) {
-			logger.Warnf("[spendGroupedFirst] reading the parents' lane positions of %d transactions failed, spending them one at a time: %v", len(refused), err)
-
-			break
-		}
-	}
-
-	failed := items[:0:0]
-	grouped := items[:0:0]
-
-	for i, item := range items {
-		if refused[i] != nil {
-			failed = append(failed, item)
-			continue
-		}
-
-		grouped = append(grouped, item)
-	}
+	failed, grouped := strictGroupedSplit(ctx, logger, store, bound, items)
 
 	for start := 0; start < len(grouped); {
 		end, count := start, 0
@@ -3197,6 +3168,51 @@ func spendGroupedFirst(ctx context.Context, logger ulogger.Logger, store any, bo
 	}
 
 	return failed
+}
+
+// strictGroupedSplit returns the items whose spends under strict lane input read a parent without a
+// lane position, or whose read failed, and the rest. When the store reads no parent positions
+// before spending, every item is in the rest and nothing is copied.
+func strictGroupedSplit(ctx context.Context, logger ulogger.Logger, store any, bound time.Duration, items []txApply) (failed, grouped []txApply) {
+	if !utxo.StrictSpendReads(store) {
+		return nil, items
+	}
+
+	all := make([]*bt.Tx, len(items))
+	for i, item := range items {
+		all[i] = item.tx
+	}
+
+	readCtx, cancelRead := context.WithTimeout(context.WithoutCancel(ctx), bound)
+	refused := utxo.StrictSpendRefusals(readCtx, store, all)
+
+	cancelRead()
+
+	if len(refused) == 0 {
+		return nil, items
+	}
+
+	// A failed read refuses every transaction it covered; each then reads its own parents.
+	for _, err := range refused {
+		if !utxo.IsLaneParentMissing(err) {
+			logger.Warnf("[spendGroupedFirst] reading the parents' lane positions of %d transactions failed, spending them one at a time: %v", len(refused), err)
+
+			break
+		}
+	}
+
+	grouped = make([]txApply, 0, len(items)-len(refused))
+
+	for i, item := range items {
+		if refused[i] != nil {
+			failed = append(failed, item)
+			continue
+		}
+
+		grouped = append(grouped, item)
+	}
+
+	return failed, grouped
 }
 
 // applyList writes a batch's list through SpendAndCreateMulti. A store fault on the whole call

@@ -364,23 +364,36 @@ func TestSpendBatchWithRetry(t *testing.T) {
 	}
 
 	t.Run("grouped store: under strict lane input a spend of a parent without a position goes on its own", func(t *testing.T) {
-		spy := &groupedSpendSpyStore{spendRetrySpyStore: &spendRetrySpyStore{failuresLeft: map[chainhash.Hash]int{}, failErr: map[chainhash.Hash]error{}}}
-		u, block, txs := newSpendRetryHarness(t, spy.spendRetrySpyStore)
+		for _, missing := range []bool{true, false} {
+			spy := &groupedSpendSpyStore{spendRetrySpyStore: &spendRetrySpyStore{failuresLeft: map[chainhash.Hash]int{}, failErr: map[chainhash.Hash]error{}}}
+			u, block, txs := newSpendRetryHarness(t, spy.spendRetrySpyStore)
 
-		for i, tx := range txs {
-			in := &bt.Input{PreviousTxOutIndex: 0, SequenceNumber: bt.DefaultSequenceNumber}
-			require.NoError(t, in.PreviousTxIDAdd(&chainhash.Hash{byte(i + 1)}))
-			tx.Inputs = append(tx.Inputs, in)
+			for i, tx := range txs {
+				in := &bt.Input{PreviousTxOutIndex: 0, SequenceNumber: bt.DefaultSequenceNumber}
+				require.NoError(t, in.PreviousTxIDAdd(&chainhash.Hash{byte(i + 1)}))
+				tx.Inputs = append(tx.Inputs, in)
+			}
+
+			second := lane.Pack(3, 2)
+			if missing {
+				second = lane.None
+			}
+
+			strict := &strictGroupedSpendSpyStore{groupedSpendSpyStore: spy, positions: map[chainhash.Hash]uint64{
+				{1}: lane.Pack(3, 1), {2}: second, {3}: lane.Pack(3, 3),
+			}}
+			u.utxoStore = strict
+
+			require.NoError(t, u.spendBatchWithRetry(context.Background(), block, txs, false))
+
+			if !missing {
+				require.Equal(t, [][]*bt.Tx{txs}, spy.multiCalls, "every parent holds a position: one grouped call")
+				continue
+			}
+
+			require.Equal(t, [][]*bt.Tx{{txs[0], txs[2]}}, spy.multiCalls, "the grouped call leaves the refused spend out")
+			require.Equal(t, int64(3), spy.spendCalls.Load(), "and it is spent on its own, where its own call checks it")
 		}
-
-		strict := &strictGroupedSpendSpyStore{groupedSpendSpyStore: spy, positions: map[chainhash.Hash]uint64{
-			{1}: lane.Pack(3, 1), {2}: lane.None, {3}: lane.Pack(3, 3),
-		}}
-		u.utxoStore = strict
-
-		require.NoError(t, u.spendBatchWithRetry(context.Background(), block, txs, false))
-		require.Equal(t, [][]*bt.Tx{{txs[0], txs[2]}}, spy.multiCalls, "the grouped call leaves the refused spend out")
-		require.Equal(t, int64(3), spy.spendCalls.Load(), "and it is spent on its own, where its own call checks it")
 	})
 
 	// A cancel stops later grouped calls, as it stops per-transaction calls that have not started;

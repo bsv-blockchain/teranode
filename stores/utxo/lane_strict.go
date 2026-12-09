@@ -381,6 +381,10 @@ func checkWaveParentLanes(ctx context.Context, s any, txs []*bt.Tx, toSpend []in
 // call would refuse it (checkParentLanes). A failed read refuses every one of them. Off and lenient
 // it is nil. Quick validation uses it before a grouped spend, which runs no check of its own.
 func StrictSpendRefusals(ctx context.Context, s any, txs []*bt.Tx) map[int]error {
+	if !StrictSpendReads(s) {
+		return nil
+	}
+
 	all := make([]int, len(txs))
 	for i := range txs {
 		all[i] = i
@@ -389,6 +393,19 @@ func StrictSpendRefusals(ctx context.Context, s any, txs []*bt.Tx) map[int]error
 	refused, _ := checkWaveParentLanes(ctx, s, txs, all, nil, nil)
 
 	return refused
+}
+
+// StrictSpendReads reports whether s reads a spend's parent lane positions before spending: lane
+// input is strict and s can read positions. When it does not, StrictSpendRefusals refuses nothing.
+func StrictSpendReads(s any) bool {
+	strict, ok := findIn[LaneStrictStore](s)
+	if !ok || !strict.LaneStrict() {
+		return false
+	}
+
+	_, ok = findIn[LanePositionReader](s)
+
+	return ok
 }
 
 // fillSpendLanes answers, from the parent positions checkParentLanes read, each spend that did not
