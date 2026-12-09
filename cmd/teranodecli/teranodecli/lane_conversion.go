@@ -55,7 +55,8 @@ and before it records completion, and fails if it moved. It does not detect a pr
 records without storing a block.
 
 --dry-run runs the scan and the checks and prints the segment it would record, but writes no
-manifest and records no segment.
+manifest and records no segment. When the newest segment is already complete at the best block it
+stops before the scan, as a run without it does.
 
 Like audit-lane-coverage, it opens the blockchain store with its normal startup, which can write
 to the blockchain database (its schema steps, the genesis block, background maintenance) even on a
@@ -71,7 +72,7 @@ type laneConversionFlags struct {
 func registerLaneConversionFlags(fs *flag.FlagSet) *laneConversionFlags {
 	return &laneConversionFlags{
 		manifest: fs.String("manifest", "", "Path of the assignment manifest to write, or to continue after a failed run"),
-		dryRun:   fs.Bool("dry-run", false, "Scan and check only: print the segment it would record and write nothing"),
+		dryRun:   fs.Bool("dry-run", false, "Scan and check, and print the segment it would record; write no manifest and record no segment (the blockchain store's startup still runs, see --help)"),
 		workers:  fs.Int("workers", 8, "Aerospike: partitions scanned at once"),
 		samples:  fs.Int("samples", 20, "Findings to list by block and position"),
 	}
