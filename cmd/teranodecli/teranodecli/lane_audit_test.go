@@ -4,8 +4,12 @@ import (
 	"bytes"
 	"context"
 	"flag"
+	"fmt"
 	"net/url"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -162,7 +166,7 @@ func TestLaneAuditScanForUtxoset(t *testing.T) {
 	tSettings.UtxoStore.UtxoStore = u
 
 	fs := flag.NewFlagSet(laneAuditCommand, flag.ContinueOnError)
-	scan, err := laneAuditScanFor(ulogger.TestLogger{}, tSettings, registerLaneAuditFlags(fs), &bytes.Buffer{})
+	scan, err := laneAuditScanFor(ulogger.TestLogger{}, tSettings, registerLaneAuditFlags(fs), func(string) {})
 	require.NoError(t, err)
 
 	_, err = scan(context.Background(), audit.NewChain(nil, 0))
@@ -208,8 +212,8 @@ func TestLaneAuditProgressNeverBlocksTheScan(t *testing.T) {
 	out := &stalledWriter{release: make(chan struct{})}
 	say, stop := laneAuditProgress(out)
 
-	for range laneAuditProgressQueue * 4 {
-		say("line\n")
+	for i := range laneAuditProgressQueue * 4 {
+		say(fmt.Sprintf("line %d\n", i))
 	}
 
 	close(out.release)
@@ -217,17 +221,70 @@ func TestLaneAuditProgressNeverBlocksTheScan(t *testing.T) {
 	stop()
 
 	require.LessOrEqual(t, out.lines, laneAuditProgressQueue+1)
-	require.Positive(t, out.lines)
+	require.True(t, strings.HasPrefix(out.got.String(), "line 0\nline 1\n"), out.got.String())
 }
 
+// The command's scan never waits on a stalled reader of its progress lines.
+func TestLaneAuditExecuteScanNeverWaitsOnOutput(t *testing.T) {
+	chain := newLaneAuditFakeChain()
+	rows, err := lane.BuildMapRows(3, roaringOf(5))
+	require.NoError(t, err)
+	chain.rows = rows
+
+	restoreChain, restoreScan := openLaneAuditChain, pickLaneAuditScan
+	t.Cleanup(func() { openLaneAuditChain, pickLaneAuditScan = restoreChain, restoreScan })
+
+	openLaneAuditChain = func(ulogger.Logger, *settings.Settings) (laneAuditChain, error) { return chain, nil }
+	scanned := make(chan struct{})
+	pickLaneAuditScan = func(_ ulogger.Logger, _ *settings.Settings, _ *laneAuditFlags, say func(string)) (laneAuditScan, error) {
+		return func(ctx context.Context, c *audit.Chain) (*audit.Tally, error) {
+			for range laneAuditProgressQueue * 4 {
+				say("progress\n")
+			}
+
+			close(scanned)
+
+			return scanOf(5)(ctx, c)
+		}, nil
+	}
+
+	out := &stalledWriter{release: make(chan struct{}), only: "progress"}
+	f := registerLaneAuditFlags(flag.NewFlagSet(laneAuditCommand, flag.ContinueOnError))
+	done := make(chan error, 1)
+
+	go func() { done <- laneAuditExecute(ulogger.TestLogger{}, test.CreateBaseTestSettings(t), f, out)(nil) }()
+
+	select {
+	case <-scanned:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the scan waited on a stalled output")
+	}
+
+	close(out.release)
+	require.NoError(t, <-done)
+	require.Contains(t, out.got.String(), string(audit.CoverCovered))
+}
+
+// stalledWriter holds every write until release is closed; with only set, only writes that start
+// with that text wait.
 type stalledWriter struct {
 	release chan struct{}
+	only    string
+	mu      sync.Mutex
 	lines   int
+	got     bytes.Buffer
 }
 
 func (w *stalledWriter) Write(p []byte) (int, error) {
-	<-w.release
+	if w.only == "" || bytes.HasPrefix(p, []byte(w.only)) {
+		<-w.release
+	}
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
 	w.lines++
+	w.got.Write(p)
 
 	return len(p), nil
 }

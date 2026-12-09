@@ -136,9 +136,18 @@ func laneAuditExecute(logger ulogger.Logger, tSettings *settings.Settings, f *la
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 
-		scan, err := laneAuditScanFor(logger, tSettings, f, out)
+		say, stopProgress := laneAuditProgress(out)
+		defer stopProgress()
+
+		scan, err := pickLaneAuditScan(logger, tSettings, f, say)
 		if err != nil {
 			return err
+		}
+
+		// The progress lines are all out before the report starts.
+		scanThenFlush := func(ctx context.Context, chain *audit.Chain) (*audit.Tally, error) {
+			defer stopProgress()
+			return scan(ctx, chain)
 		}
 
 		chain, err := openLaneAuditChain(logger, tSettings)
@@ -146,12 +155,16 @@ func laneAuditExecute(logger ulogger.Logger, tSettings *settings.Settings, f *la
 			return errors.NewStorageError("could not open the blockchain store", err)
 		}
 
-		return runLaneAudit(ctx, chain, scan, uint32(*f.fromHeight), *f.samples, out) //nolint:gosec // checked above
+		return runLaneAudit(ctx, chain, scanThenFlush, uint32(*f.fromHeight), *f.samples, out) //nolint:gosec // checked above
 	}
 }
 
+// pickLaneAuditScan is laneAuditScanFor; a test replaces it to drive the command with its own scan.
+var pickLaneAuditScan = laneAuditScanFor
+
 // laneAuditScanFor picks the scan for the configured UTXO store, which must be Aerospike or utxoset.
-func laneAuditScanFor(logger ulogger.Logger, tSettings *settings.Settings, f *laneAuditFlags, out io.Writer) (laneAuditScan, error) {
+// say takes its progress lines.
+func laneAuditScanFor(logger ulogger.Logger, tSettings *settings.Settings, f *laneAuditFlags, say func(string)) (laneAuditScan, error) {
 	storeURL := tSettings.UtxoStore.UtxoStore
 	if storeURL == nil {
 		return nil, errors.NewConfigurationError("%s needs a utxostore setting", laneAuditCommand)
@@ -175,9 +188,6 @@ func laneAuditScanFor(logger ulogger.Logger, tSettings *settings.Settings, f *la
 			var done atomic.Int64
 
 			started := time.Now()
-
-			say, stop := laneAuditProgress(out)
-			defer stop()
 
 			tally, err := aerospike.AuditLaneCoverage(ctx, client, namespace, set, chain, aerospike.LaneAuditOptions{
 				Partitions: partitions,
@@ -208,9 +218,6 @@ func laneAuditScanFor(logger ulogger.Logger, tSettings *settings.Settings, f *la
 			defer pool.Close()
 
 			started := time.Now()
-
-			say, stop := laneAuditProgress(out)
-			defer stop()
 
 			tally, err := utxoset.AuditLaneCoverage(ctx, pool, chain, tables, func(table string, rows int64) {
 				say(fmt.Sprintf("read %d rows of %s, %.0f rows a second\n", rows, table, float64(rows)/time.Since(started).Seconds()))
