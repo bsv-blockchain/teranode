@@ -1891,7 +1891,8 @@ func TestRewind_ClearsBlockIDReservationsBeforeAFailure(t *testing.T) {
 }
 
 // At shadow, a proof file the subtree store fails to delete stops the rewind before it changes
-// anything of the block's, so a rerun reads the block again; with lanes off no proof file is touched.
+// anything of the block's, so a rerun reads the block again; with lanes off the rewind still tries
+// to delete it, and goes on when that fails.
 func TestRewind_KeepsTheBlockWhenItsProofFileCannotBeDeleted(t *testing.T) {
 	for _, migration := range []settings.LaneMigration{settings.LaneMigrationOff, settings.LaneMigrationShadow} {
 		t.Run(string(migration), func(t *testing.T) { rewindWithProofDeleteFailing(t, migration) })
@@ -1926,16 +1927,18 @@ func rewindWithProofDeleteFailing(t *testing.T, migration settings.LaneMigration
 	}
 
 	if !migration.Stamps() {
-		stats, err := run(proofDelFailsStore{Store: subtreeStore})
-		require.NoError(t, err, "with lanes off the rewind makes no proof file call")
+		failing := proofDelFailsStore{Store: subtreeStore, dels: new(int)}
+		stats, err := run(failing)
+		require.NoError(t, err, "with lanes off a failed proof file delete does not stop the rewind")
 		require.Equal(t, 2, stats.BlocksDeleted)
+		require.Equal(t, 2, *failing.dels, "each rewound block's proof file delete is tried")
 
 		return
 	}
 
 	// A rerun while the delete still fails is refused the same way.
 	for range 2 {
-		_, err = run(proofDelFailsStore{Store: subtreeStore})
+		_, err = run(proofDelFailsStore{Store: subtreeStore, dels: new(int)})
 		require.ErrorContains(t, err, "deleting the proof file")
 
 		_, tipAfter, err := bcStore.GetBestBlockHeader(ctx)
@@ -1952,11 +1955,17 @@ func rewindWithProofDeleteFailing(t *testing.T, migration settings.LaneMigration
 	require.Equal(t, 2, stats.BlocksDeleted, "the rerun deletes the blocks, with no proof file to find")
 }
 
-// proofDelFailsStore fails every delete of a proof file.
-type proofDelFailsStore struct{ blob.Store }
+// proofDelFailsStore fails every delete of a proof file, and counts them in dels.
+type proofDelFailsStore struct {
+	blob.Store
+
+	dels *int
+}
 
 func (s proofDelFailsStore) Del(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...options.FileOption) error {
 	if fileType == fileformat.FileTypeLaneProof {
+		*s.dels++
+
 		return errors.NewStorageError("the subtree store is read-only")
 	}
 
