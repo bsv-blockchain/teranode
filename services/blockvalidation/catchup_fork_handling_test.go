@@ -1028,14 +1028,12 @@ func TestCatchup_NoMinedSetChurnOnRejectedFork(t *testing.T) {
 			server.settings.BlockValidation.QuickValidateBelowCheckpoint = true
 			server.settings.BlockValidation.SecretMiningThreshold = 50
 
-			// Record how many blocks were fetched when mined_set is cleared: the clear must come first.
+			// Record the most blocks fetched at any mined_set clear: every clear must come first.
 			fetchesAtClear := -1
 			for _, call := range mockBlockchainClient.ExpectedCalls {
 				if call.Method == "ClearBlockMinedSet" {
 					call.Run(func(mock.Arguments) {
-						if fetchesAtClear < 0 {
-							fetchesAtClear = blockFetches()
-						}
+						fetchesAtClear = max(fetchesAtClear, blockFetches())
 					})
 				}
 			}
