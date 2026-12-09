@@ -297,6 +297,37 @@ func TestLaneFloorRunNeverHoldsBackTheDeletes(t *testing.T) {
 	require.Equal(t, int32(2), client.runs.Load())
 }
 
+// Start starts the floor worker, so the service's first cycle stores its floors.
+func TestLaneFloorWorkerStartsWithTheService(t *testing.T) {
+	c := newFloorChain(t, 150)
+	s := newFloorServer(c.client, settings.LaneMigrationShadow)
+	s.settings.Pruner.GRPCListenAddress = "localhost:0"
+
+	ctx, cancel := context.WithCancel(context.Background())
+	s.ctx = ctx
+	ready := make(chan struct{})
+	done := make(chan error, 1)
+
+	go func() { done <- s.Start(ctx, ready) }()
+
+	t.Cleanup(func() {
+		cancel()
+		require.NoError(t, <-done)
+	})
+
+	select {
+	case <-ready:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the service did not start")
+	}
+
+	s.pruneNotify <- c.sig(150)
+	require.Eventually(t, func() bool {
+		got, err := c.store.LaneFloorAnchors(context.Background(), 0)
+		return err == nil && len(got) > 0 && got[0].AnchorHeight == 50
+	}, 10*time.Second, 10*time.Millisecond)
+}
+
 func waitForPrune(t *testing.T, pruneSvc *recordingPruner, height uint32) {
 	t.Helper()
 
@@ -519,7 +550,7 @@ func (stallingClient) InsertLaneFloors(ctx context.Context, _ *chainhash.Hash, _
 }
 
 // Every call the floor run makes gives up after laneFloorCallTimeout, so a stalled blockchain service
-// returns the cycle to its deletes whichever call it stalls.
+// frees the floor worker for the next signal whichever call it stalls.
 func TestLaneFloorRunCallsGiveUpOnAStalledService(t *testing.T) {
 	laneFloorCallTimeout = 50 * time.Millisecond
 
