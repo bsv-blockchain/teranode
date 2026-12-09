@@ -769,8 +769,14 @@ func TestLaneLeaseOpenChecksTheHolderStopAgainstTheServiceClose(t *testing.T) {
 
 			defer func() { require.NoError(t, client.(*Client).Close()) }()
 
-			c := client.(*Client)
-			c.client = &oldBuildAPI{BlockchainAPIClient: c.client, dropStop: tt.dropStop, dropClose: tt.dropClose}
+			// A Client of its own over the same connection, since the client's subscription already
+			// reads the field the wrapper would replace.
+			dialled := client.(*Client)
+			c := &Client{
+				client:   &oldBuildAPI{BlockchainAPIClient: dialled.client, dropStop: tt.dropStop, dropClose: tt.dropClose},
+				logger:   dialled.logger,
+				settings: &holderSettings,
+			}
 
 			sides := []string{"service", "holder"}
 			reasons := []string{laneLeaseTimingMissing, laneLeaseTimingStopNotBelow}
