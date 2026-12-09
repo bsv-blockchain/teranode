@@ -35,8 +35,8 @@ For each transaction record it counts whether the record holds its own position 
 lane, and whether a record that has parents holds its copy of their positions, with one entry
 for each distinct parent its inputs name. On Aerospike the inputs come from the inputs bin, or
 from the stored transaction of an external one; on utxoset from tx_inpoints. A record whose
-store keeps no inputs (a body skipped below the checkpoint, a utxoset row written by the block
-path) is counted apart, its copy not counted. The first --parent-samples records with a counted
+store keeps no inputs (an Aerospike record stored without its body) is counted apart, its copy
+not counted; utxoset writes a copy only beside tx_inpoints. The first --parent-samples records with a counted
 copy also have each entry checked against the position its parent's records hold. On Aerospike it
 also counts the spender position in the slot of every spent output (a position, the checkpoint
 marker a record-less spender leaves, the conversion's marker for a spender pruned before it, empty,

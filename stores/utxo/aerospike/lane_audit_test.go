@@ -101,10 +101,47 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 		s.UtxoStore.TrimExternalBelowCheckpoint = true
 	})
 
-	child(store, fixtures.tx, 3, []uint64{parent})                  // present, sampled match
+	second := child(store, fixtures.tx, 3, []uint64{parent})        // present, sampled match; position 3:78
 	child(store, fixtures.tx, 3, []uint64{parent, parent})          // two entries for one parent
 	child(store, fixtures.tx, 3, []uint64{lane.Pack(3, 99)})        // present, sampled wrong
 	child(store, fixtures.coinbaseTx, 3, []uint64{lane.Pack(1, 1)}) // its parent has no record
+
+	// Children of two inputs, with copies in the order the store's writers build them
+	// (utxo.ParentLanePositions): one entry short of two parents, one parent spent twice, two parents
+	// in order, and two parents swapped.
+	type outpoint struct {
+		tx   *bt.Tx
+		vout uint32
+	}
+
+	family := func(inputLanes []uint64, swap bool, short []uint64, ins ...outpoint) {
+		made++
+
+		tx := bt.NewTx()
+		for _, in := range ins {
+			require.NoError(t, tx.From(in.tx.TxIDChainHash().String(), in.vout, in.tx.Outputs[in.vout].LockingScript.String(), in.tx.Outputs[in.vout].Satoshis))
+		}
+
+		tx.AddOutput(&bt.Output{Satoshis: made, LockingScript: fixtures.tx.Outputs[0].LockingScript})
+
+		copied := utxo.ParentLanePositions(tx, inputLanes)
+		if swap {
+			copied[0], copied[1] = copied[1], copied[0]
+		}
+
+		if short != nil {
+			copied = short
+		}
+
+		_, err := store.Create(ctx, tx, 100, mined, utxo.WithLanePosition(lane.Pack(3, 78)), utxo.WithParentLanePositions(copied))
+		require.NoError(t, err)
+	}
+
+	secondPosition := lane.Pack(3, 78)
+	family(nil, false, []uint64{parent}, outpoint{fixtures.tx, 4}, outpoint{second, 0})                 // one entry short
+	family([]uint64{parent, parent}, false, nil, outpoint{fixtures.tx, 3}, outpoint{fixtures.tx, 4})    // one parent twice
+	family([]uint64{secondPosition, parent}, false, nil, outpoint{second, 1}, outpoint{fixtures.tx, 2}) // in order
+	family([]uint64{secondPosition, parent}, true, nil, outpoint{second, 2}, outpoint{fixtures.tx, 3})  // swapped
 
 	// A parent stored before lane positions: its record holds none, so its child's copy is unchecked.
 	unpositioned := bt.NewTx()
@@ -237,19 +274,19 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 	require.Equal(t, 4096, progressed)
 
 	require.Equal(t, map[audit.Count]int64{
-		audit.OwnLane:                13, // A, D, E and the created records with a position
+		audit.OwnLane:                17, // A, D, E and the created records with a position
 		audit.OwnNone:                2,  // B and the unpositioned parent
 		audit.OwnCoinbaseLane:        1,  // C
-		audit.CoverQueued:            12, // A, C and the created records with a position
+		audit.CoverQueued:            16, // A, C and the created records with a position
 		audit.CoverNoOwn:             2,  // B and the unpositioned parent
 		audit.CoverOffMain:           2,  // D and E
-		audit.ParentsPresent:         5,  // the children with one entry for their one parent, inline and external
+		audit.ParentsPresent:         8,  // the children with one entry for each distinct parent, inline and external
 		audit.ParentsUncounted:       3,  // A, whose record keeps no inputs, the child whose stored copy is gone, and the body-less child
 		audit.ParentsMissing:         3,  // B and the two parents
 		audit.ParentsNotApplicable:   1,  // C
-		audit.ParentsMalformed:       4,  // D, E, and the inline and trimmed children with two entries for one parent
-		audit.ParentsSampleMatch:     2,
-		audit.ParentsSampleWrong:     1,
+		audit.ParentsMalformed:       5,  // D, E, the inline and trimmed children with two entries for one parent, and the one short of a parent
+		audit.ParentsSampleMatch:     4,
+		audit.ParentsSampleWrong:     2,
 		audit.ParentsSampleUnchecked: 2, // the children of a coinbase the store never held and of the unpositioned parent
 		audit.SlotPosition:           2, // A and its page
 		audit.SlotCheckpoint:         1,
@@ -265,9 +302,9 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 		audit.PageInvalidOwn:         1,
 		audit.Unrecognised:           1,
 	}, tally.Counts)
-	require.Equal(t, map[string]int64{"aerospike master record": 16}, tally.Kinds)
-	require.Equal(t, map[uint8]int64{3: 13, lane.CoinbaseLane: 1}, tally.Lanes)
-	require.Equal(t, int64(10), tally.Faults())
+	require.Equal(t, map[string]int64{"aerospike master record": 20}, tally.Kinds)
+	require.Equal(t, map[uint8]int64{3: 17, lane.CoinbaseLane: 1}, tally.Lanes)
+	require.Equal(t, int64(12), tally.Faults())
 
 	// An external transaction the audit cannot read stops it: with no store to read from, and with
 	// a read that fails other than by finding nothing.
