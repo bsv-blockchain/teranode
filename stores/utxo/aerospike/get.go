@@ -1971,8 +1971,8 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 			// A 2.0 file is read by position, only the outputs these items ask for. Its items are
 			// answered after the loop, once the utxo hashes of every such parent in the batch are
 			// read in one go to check those outputs against.
-			// Both reads run under one context, which stops once every caller waiting for this parent
-			// has cancelled.
+			// Both reads open the file under one context, cancelled once every caller waiting for this
+			// parent has cancelled. A file already open is read to its end: its reader ignores the context.
 			var (
 				indexedOutputs      indexedOutputs
 				handled             bool
