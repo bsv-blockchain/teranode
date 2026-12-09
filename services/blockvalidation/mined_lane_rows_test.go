@@ -1503,16 +1503,24 @@ func (minedNotSetFailsChain) GetBlocksMinedNotSet(context.Context) ([]*model.Blo
 }
 
 // extendFailsChain answers ExtendBlobDeletion with an error from its failFrom'th call on, counting
-// from 1, and passes the calls before it through.
+// from 1, and passes the calls before it through. With hang, a failing call waits for its context
+// to end first, as a blockchain service that stopped answering.
 type extendFailsChain struct {
 	blockchain.ClientI
 	calls    *int
 	failFrom int
+	hang     bool
 }
 
 func (c extendFailsChain) ExtendBlobDeletion(ctx context.Context, key []byte, fileType string, storeType storetypes.BlobStoreType, dah uint32) (bool, error) {
 	*c.calls++
 	if *c.calls >= c.failFrom {
+		if c.hang {
+			<-ctx.Done()
+
+			return false, ctx.Err()
+		}
+
 		return false, errors.NewServiceUnavailableError("blockchain service down")
 	}
 
@@ -1531,8 +1539,10 @@ func TestRewrittenLaneBitmapsFileLivesAsLongAsItsSubtreeFile(t *testing.T) {
 		// scheduled gives the subtree file a scheduled deletion; toCheck stores it as not yet validated.
 		// promoted: the persister makes the subtree file permanent while the file is being lowered.
 		scheduled, toCheck, promoted bool
-		// checkFailsFrom fails the subtree file checks from that call on (1 is the first check).
+		// checkFailsFrom fails the subtree file checks from that call on (1 is the first check);
+		// checkHangs makes them wait until their bound ends instead.
 		checkFailsFrom int
+		checkHangs     bool
 		// earlierDAH is a deletion an earlier writer scheduled for the lane bitmaps file.
 		earlierDAH uint32
 		// fileStore runs on the file store and the SQL deletion scheduler, with earlierDAH's row in it.
@@ -1551,6 +1561,7 @@ func TestRewrittenLaneBitmapsFileLivesAsLongAsItsSubtreeFile(t *testing.T) {
 		{name: "the check fails, with an earlier writer's deletion", checkFailsFrom: 1, earlierDAH: 7, permanent: true},
 		{name: "the check fails, with an earlier writer's deletion, on the file store", checkFailsFrom: 1, earlierDAH: 7, fileStore: true, permanent: true},
 		{name: "the check after the lowering fails", scheduled: true, checkFailsFrom: 2, permanent: true},
+		{name: "the check after the lowering hangs", scheduled: true, checkFailsFrom: 2, checkHangs: true, permanent: true},
 		{name: "the subtree file is promoted alongside", scheduled: true, promoted: true, permanent: true},
 		{name: "a stop after the lowering, the subtree file promoted before it", scheduled: true, promoted: true, stopAfterLower: true, permanent: true},
 		{name: "a stop after the lowering, and the restart's first pass fails", scheduled: true, promoted: true, stopAfterLower: true, restartPassFails: true, permanent: true},
@@ -1586,7 +1597,14 @@ func TestRewrittenLaneBitmapsFileLivesAsLongAsItsSubtreeFile(t *testing.T) {
 			}
 
 			if tc.checkFailsFrom > 0 {
-				f.bv.blockchainClient = extendFailsChain{ClientI: f.bv.blockchainClient, calls: new(int), failFrom: tc.checkFailsFrom}
+				f.bv.blockchainClient = extendFailsChain{ClientI: f.bv.blockchainClient, calls: new(int), failFrom: tc.checkFailsFrom, hang: tc.checkHangs}
+
+				if tc.checkHangs {
+					bound := keepLaneBitmapsCheckTimeout
+					keepLaneBitmapsCheckTimeout = 50 * time.Millisecond
+
+					t.Cleanup(func() { keepLaneBitmapsCheckTimeout = bound })
+				}
 			}
 
 			// The mined step finds the file absent and writes it again, through its own caller.

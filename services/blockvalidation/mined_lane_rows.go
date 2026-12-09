@@ -197,8 +197,11 @@ func (u *BlockValidation) rewriteSubtreeLaneBitmaps(ctx context.Context, block *
 // lowered to dah. The persister makes the subtree file permanent before it promotes this file, so
 // the subtree file is checked again after the lowering, and a promotion that ran alongside is not
 // undone. When the lowering or the second check fails, the file is made permanent again, as a failed
-// first check leaves it.
+// first check leaves it. The calls are bounded by keepLaneBitmapsCheckTimeout.
 func (u *BlockValidation) keepLaneBitmapsWithTheirSubtree(ctx context.Context, hash *chainhash.Hash, dah uint32) error {
+	ctx, cancel := context.WithTimeout(ctx, keepLaneBitmapsCheckTimeout)
+	defer cancel()
+
 	permanent, err := u.subtreeFilePermanent(ctx, hash)
 	if err != nil {
 		return err
@@ -265,6 +268,11 @@ func (u *BlockValidation) reconcileLaneBitmapsAfterStop(ctx context.Context, blo
 
 // keepLaneBitmapsTimeout bounds keepLaneBitmapsForGood.
 const keepLaneBitmapsTimeout = 10 * time.Second
+
+// keepLaneBitmapsCheckTimeout bounds keepLaneBitmapsWithTheirSubtree, which runs on the one setMined
+// worker: a blockchain service that stops answering fails the attempt, which is retried, rather than
+// holding every queued block. A var so a test can shorten it.
+var keepLaneBitmapsCheckTimeout = 30 * time.Second
 
 // keepLaneBitmapsForGood makes the subtree's lane bitmaps file permanent again after its lowering
 // or the check after it failed, which may have left it lowered under a subtree file the block
