@@ -1,13 +1,15 @@
 diff --git a/services/blockassembly/subtreeprocessor/prepare_fork_block.go b/services/blockassembly/subtreeprocessor/prepare_fork_block.go
-index e4b39d5d8..fbc2b1232 100644
+index e4b39d5d8..fded2d9d6 100644
 --- a/services/blockassembly/subtreeprocessor/prepare_fork_block.go
 +++ b/services/blockassembly/subtreeprocessor/prepare_fork_block.go
-@@ -509,6 +509,9 @@ func (stp *SubtreeProcessor) takePreparedForkSet(blocks []*model.Block) (*Sorted
+@@ -509,6 +509,11 @@ func (stp *SubtreeProcessor) takePreparedForkSet(blocks []*model.Block) (*Sorted
  	stp.preparedMu.Lock()
  	entries := stp.preparedFork
  	stp.preparedFork = nil
 +	stp.preparedMu.Unlock()
-+	runtime.Gosched()
++	for i := 0; i < 1000; i++ {
++		runtime.Gosched()
++	}
 +	stp.preparedMu.Lock()
  
  	var taken *forkPrepared

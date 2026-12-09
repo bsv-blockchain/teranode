@@ -22,7 +22,7 @@ cd "$repo_root"
 
 pkg=./services/blockassembly/subtreeprocessor
 mutant_dir=services/blockassembly/subtreeprocessor/testdata/mutants
-tests=${1:-${REORG_MUTANT_TESTS:-^(TestReorgScenario|TestReorgDifferential|TestOrderOracle|TestPrepareForkBlock_(LetGoSets|UnfinishedSet)|TestForkAndReorgGates|TestPrepareBlock_LastSubtreeBodyBoundToItsKey|TestResetSupersedes)}}
+tests=${1:-${REORG_MUTANT_TESTS:-^(TestReorgScenario|TestReorgDifferential|TestOrderOracle|TestPrepareForkBlock_(LetGoSets|UnfinishedSet|UnmatchedSet)|TestForkAndReorgGates|TestPrepareBlock_LastSubtreeBodyBoundToItsKey|TestResetSupersedes)}}
 
 # run_tests returns 0 when the tests pass, 1 when a test failed by assertion and 2 when the run
 # broke (timeout, any panic, build error): only 1 is a kill. A test that panics also prints
