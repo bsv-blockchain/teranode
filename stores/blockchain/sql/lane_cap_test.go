@@ -178,14 +178,22 @@ func TestLaneCap(t *testing.T) {
 
 		// A seed's grant, at height 0 under the seeder's holder, is left out: lane 12 holds only
 		// one, and in lane 14 only the later grant is read. Lane 13's height-0 grant, a
-		// genesis-started node's, is read.
+		// genesis-started node's, is read. In lane 15 the cap passes the seed's positions.
 		seedHolder := lane.SeedHolderPrefix + "host"
 		recordTestGrantBy(t, s, 12, 1, 1_000, 0, seedHolder)
 		recordTestGrantBy(t, s, 13, 1, 1_000, 0, "teranode@host")
 		recordTestGrantBy(t, s, 14, 1, 1_000, 0, seedHolder)
 		recordTestGrantBy(t, s, 14, 1_001, 2_000, 4, "teranode@host")
+		recordTestGrantBy(t, s, 15, 1, 1_000, 0, seedHolder)
+		recordTestGrantAt(t, s, 15, 1_001, 2_000, 4, capAt(-20))
+		recordTestGrantAt(t, s, 15, 2_001, 3_000, 4, capAt(-10))
+		recordTestGrantAt(t, s, 15, 3_001, 4_000, 4, capAt(5))
 
-		notSeeds := map[uint8]lane.CapGrant{13: {Lane: 13, First: lane.FirstPosition, Height: 0}, 14: {Lane: 14, First: lane.FirstPosition, Height: 4}}
+		notSeeds := map[uint8]lane.CapGrant{
+			13: {Lane: 13, First: lane.FirstPosition, Height: 0},
+			14: {Lane: 14, First: lane.FirstPosition, Height: 4},
+			15: {Lane: 15, First: 1_001, Height: 4},
+		}
 
 		got, err := s.LaneCap(context.Background(), chain[5].Hash(), capHeight)
 		require.NoError(t, err)
@@ -199,6 +207,7 @@ func TestLaneCap(t *testing.T) {
 			if want, isNotSeed := notSeeds[g.Lane]; isNotSeed {
 				require.Equal(t, want.First, g.First, "lane %d", g.Lane)
 				require.Equal(t, want.Height, g.Height, "lane %d", g.Lane)
+				require.Equal(t, g.Lane == 15, g.Below(1_000), "lane %d: only lane 15's cap is above the seed's last position", g.Lane)
 
 				continue
 			}
