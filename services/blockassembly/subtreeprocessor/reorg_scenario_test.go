@@ -13,6 +13,8 @@ import (
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/pkg/fileformat"
+	blockchainoptions "github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/stretchr/testify/require"
 )
@@ -472,28 +474,41 @@ func countHash(hashes []chainhash.Hash, h chainhash.Hash) int {
 	return n
 }
 
-// An empty first and last forward block create the coinbase and return before resetSubtreeState,
-// so with an empty last block the reorg ends on one 1,048,576-leaf open subtree. Pinned as today.
+// An empty forward block returns before resetSubtreeState, so the last forward block with subtrees
+// resizes, or the last move-back when none has any; every earlier step stays at 1M leaves.
 func TestReorgScenario_SlowPathWithEmptyForwardBlocks(t *testing.T) {
-	const moveBackSize = 1024 * 1024
-
 	for _, tc := range []struct {
 		name          string
 		first, last   bool
 		forwardBlocks int
 		wantSize      int
+		noWinners     bool
+		extraBack     bool
 	}{
-		{"empty first", true, false, 2, 64},
-		{"empty first, one block with winners", true, false, 1, 64},
-		{"empty last", false, true, 2, moveBackSize},
-		{"empty last, one block with winners", false, true, 1, moveBackSize},
-		{"empty first and last", true, true, 2, moveBackSize},
+		{"empty first", true, false, 2, 64, false, false},
+		{"empty first, one block with winners", true, false, 1, 64, false, false},
+		{"empty last", false, true, 2, 64, false, false},
+		{"empty last, one block with winners", false, true, 1, 64, false, false},
+		{"empty first and last", true, true, 2, 64, false, false},
+		{"every forward block empty", true, true, 0, 64, true, false},
+		{"every forward block empty, two blocks back", true, true, 0, 64, true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := smallScenarioConfig()
 			cfg.forwardBlocks = tc.forwardBlocks
 			cfg.emptyForwardFirst, cfg.emptyForwardLast = tc.first, tc.last
+
+			var (
+				scPtr    atomic.Pointer[reorgScenario]
+				storeErr *atomic.Pointer[error]
+			)
+
+			if tc.noWinners {
+				cfg.noWinnerBlocks, cfg.lostInWinners, cfg.pendingInWinners, cfg.winnerOnly = true, 0, 0, 0
+				cfg.storeConsumer, storeErr = storingConsumer(&scPtr)
+			}
 			sc := newReorgScenario(t, cfg)
+			scPtr.Store(sc)
 
 			require.Len(t, sc.forward, tc.forwardBlocks+btoi(tc.first)+btoi(tc.last))
 
@@ -505,7 +520,61 @@ func TestReorgScenario_SlowPathWithEmptyForwardBlocks(t *testing.T) {
 				require.Empty(t, sc.forward[len(sc.forward)-1].Subtrees)
 			}
 
-			require.NoError(t, sc.run(t))
+			// The open subtree's size at each progress beat: the beat after a step shows what that
+			// step left behind.
+			sizeAfter := map[chainhash.Hash]int{}
+			sizesAtTip := []int{}
+			tip := *sc.stp.currentBlockHeader.Load().Hash()
+
+			sc.stp.SetProgressHook(func() {
+				h := *sc.stp.currentBlockHeader.Load().Hash()
+				if _, ok := sizeAfter[h]; !ok {
+					sizeAfter[h] = sc.stp.GetCurrentSubtree().Size()
+				}
+
+				if h == tip {
+					sizesAtTip = append(sizesAtTip, sc.stp.GetCurrentSubtree().Size())
+				}
+			})
+
+			back := []*model.Block{sc.lost}
+
+			if tc.extraBack {
+				// An empty block on top of the lost one, moved back first.
+				top := &model.Block{
+					Height:           sc.lost.Height + 1,
+					Header:           childHeader(sc.lost.Header, 777),
+					CoinbaseTx:       scenarioCoinbase(t, sc.lost.Height+1, 777, 1),
+					TransactionCount: 1,
+					SizeInBytes:      200,
+					Subtrees:         []*chainhash.Hash{},
+				}
+				require.NoError(t, sc.client.AddBlock(t.Context(), top, "", blockchainoptions.WithMinedSet(true)))
+				sc.stp.InitCurrentBlockHeader(top.Header)
+				tip = *top.Header.Hash()
+
+				back = []*model.Block{top, sc.lost}
+			}
+
+			require.NoError(t, sc.stp.reorgBlocks(t.Context(), back, sc.forward))
+
+			lastWithSubtrees := -1
+
+			for i, block := range sc.forward {
+				if len(block.Subtrees) > 0 {
+					lastWithSubtrees = i
+				}
+			}
+
+			// The steps before the resizing one leave 1M-leaf subtrees.
+			for i, block := range sc.forward[:max(lastWithSubtrees, 0)] {
+				require.Equal(t, 1<<20, sizeAfter[*block.Header.Hash()], "forward step %d is not the resizing one", i)
+			}
+
+			if tc.extraBack {
+				// The header moves back only after the last move-back, so these beats are all before it.
+				require.Contains(t, sizesAtTip, 1<<20, "a move-back that is not the last one is rebuilt")
+			}
 
 			require.Equal(t, sc.forward[len(sc.forward)-1].Header.Hash(), sc.stp.GetCurrentBlockHeader().Hash())
 			requireAssemblyValid(t, sc.stp, sc.onChainAfter)
@@ -520,11 +589,63 @@ func TestReorgScenario_SlowPathWithEmptyForwardBlocks(t *testing.T) {
 				require.NoError(t, err, "every forward block's coinbase is created, an empty block's too")
 			}
 
-			// Fixing the empty-last-block finding makes the forward_steps_always_properly_sized mutant
-			// survive: this size is the only thing that kills it, so drop or rewrite that patch then.
+			// Only this size kills the forward_resize_on_last_block_only mutant.
 			require.Equal(t, tc.wantSize, sc.stp.GetCurrentSubtree().Size(), "the subtree size the reorg leaves behind")
+
+			if tc.noWinners {
+				// The move-back's subtrees are the first write the reorg's store wait sees: each must
+				// be readable, with its meta, and hold its leaves. release() drains the consumer.
+				type chainedSubtree struct {
+					root   chainhash.Hash
+					length int
+				}
+
+				var chained []chainedSubtree
+
+				for _, st := range sc.stp.GetChainedSubtrees() {
+					chained = append(chained, chainedSubtree{*st.RootHash(), st.Length()})
+				}
+
+				require.NotEmpty(t, chained)
+				sc.release()
+				require.Nil(t, storeErr.Load(), "the store consumer failed a write")
+
+				for i, st := range chained {
+					root := st.root[:]
+
+					subtreeBytes, err := sc.blobStore.Get(t.Context(), root, fileformat.FileTypeSubtree)
+					require.NoError(t, err, "chained subtree %d is not in the store", i)
+
+					stored, err := subtreepkg.NewSubtreeFromBytes(subtreeBytes)
+					require.NoError(t, err)
+					require.Equal(t, tc.wantSize, stored.Length(), "chained subtree %d leaf count", i)
+					require.Equal(t, st.length, stored.Length())
+
+					metaBytes, err := sc.blobStore.Get(t.Context(), root, fileformat.FileTypeSubtreeMeta)
+					require.NoError(t, err, "chained subtree %d has no meta in the store", i)
+
+					_, err = subtreepkg.NewSubtreeMetaFromBytes(stored, metaBytes)
+					require.NoError(t, err)
+				}
+			}
 		})
 	}
+}
+
+// A nil forward block is rejected before the move-back changes anything: an error, not a panic,
+// and the lost block's coinbase is still in the UTXO store.
+func TestReorgScenario_SlowPathRejectsNilForwardBlock(t *testing.T) {
+	sc := newReorgScenario(t, smallScenarioConfig())
+
+	require.NotPanics(t, func() {
+		err := sc.stp.reorgBlocks(t.Context(), []*model.Block{sc.lost}, []*model.Block{sc.forward[0], nil})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "moveForward block 1 is nil")
+		require.NotContains(t, err.Error(), "moveBackBlock")
+	})
+
+	_, err := sc.utxo.Get(t.Context(), sc.lost.CoinbaseTx.TxIDChainHash())
+	require.NoError(t, err, "nothing was moved back, so the lost block's coinbase is not deleted")
 }
 
 func btoi(b bool) int {

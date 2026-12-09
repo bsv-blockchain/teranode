@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
@@ -138,6 +140,11 @@ type reorgScenarioConfig struct {
 	// size as they were.
 	emptyForwardFirst bool
 	emptyForwardLast  bool
+
+	// noWinnerBlocks leaves out the forwardBlocks blocks that hold the winners; with both empty
+	// flags set, every forward block is empty. The winners are then mined by no block, so the
+	// expectations built from them do not hold.
+	noWinnerBlocks bool
 
 	// conflictsInLost is how many lost-block transactions W won a conflict when B was applied: B's
 	// subtree lists W as a conflicting node, W owns the output it shares with a loser L that is in no
@@ -862,6 +869,10 @@ func (sc *reorgScenario) buildChain(t testing.TB) {
 
 	parent := sc.genesis
 	total := sc.cfg.forwardBlocks
+	if sc.cfg.noWinnerBlocks {
+		total = 0
+	}
+
 	sc.forward = make([]*model.Block, 0, total+2)
 
 	if sc.cfg.emptyForwardFirst {
@@ -1214,6 +1225,59 @@ func answerStored(req NewSubtreeRequest) {
 	if req.ErrChan != nil {
 		req.ErrChan <- nil
 	}
+}
+
+// storingConsumer answers a store request as production does for the part a reader sees: it
+// writes the subtree and its meta to the scenario's blob store, then answers as stored. The first
+// write error is kept in the returned pointer; requests before sc is set are only answered; a blob that already exists is not an error.
+func storingConsumer(sc *atomic.Pointer[reorgScenario]) (func(req NewSubtreeRequest), *atomic.Pointer[error]) {
+	var firstErr atomic.Pointer[error]
+
+	fail := func(err error) {
+		if err != nil && !errors.Is(err, errors.ErrBlobAlreadyExists) {
+			firstErr.CompareAndSwap(nil, &err)
+		}
+	}
+
+	return func(req NewSubtreeRequest) {
+		defer answerStored(req)
+
+		// A request sent while the scenario is built, before it is published, is answered only.
+		owner := sc.Load()
+		if owner == nil {
+			return
+		}
+
+		st := req.Subtree
+		meta := subtreepkg.NewSubtreeMeta(st)
+
+		for i, node := range st.Nodes {
+			if node.Hash.Equal(subtreepkg.CoinbasePlaceholderHashValue) {
+				fail(meta.SetTxInpoints(i, subtreepkg.NewTxInpoints()))
+
+				continue
+			}
+
+			inpoints, ok := req.ParentTxMap.Get(node.Hash)
+			if !ok {
+				fail(errors.NewProcessingError("no inpoints for node %d of subtree %s", i, st.RootHash()))
+
+				continue
+			}
+
+			fail(meta.SetTxInpoints(i, *inpoints))
+		}
+
+		subtreeBytes, err := st.Serialize()
+		fail(err)
+
+		metaBytes, err := meta.Serialize()
+		fail(err)
+
+		store := owner.blobStore
+		fail(store.Set(context.Background(), st.RootHash()[:], fileformat.FileTypeSubtree, subtreeBytes))
+		fail(store.Set(context.Background(), st.RootHash()[:], fileformat.FileTypeSubtreeMeta, metaBytes))
+	}, &firstErr
 }
 
 // run moves B back and the winning blocks forward through reorgBlocks.

@@ -2,124 +2,66 @@ package subtreevalidation
 
 import (
 	"context"
+	"fmt"
+	"slices"
 	"sync"
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
-	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
-	"github.com/bsv-blockchain/teranode/settings"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
-	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
-	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/stretchr/testify/require"
 )
 
-// recordingParentStore embeds MockUtxostore and records every key passed to
-// BatchDecorate so a test can assert how many distinct parents were actually
-// read from the store.
-type recordingParentStore struct {
+// recordingOutputsStore embeds MockUtxostore and answers ParentOutputsForValidation
+// from answer, recording every call so a test can assert what the store was asked.
+type recordingOutputsStore struct {
 	*utxostore.MockUtxostore
 
-	mu        sync.Mutex
-	requested []chainhash.Hash
-	fields    []fields.FieldName
-	resolve   map[chainhash.Hash]*meta.Data
-	// itemErrs models the Aerospike contract: BatchDecorate returns a nil
-	// function error but records per-record failures on item.Err.
-	itemErrs map[chainhash.Hash]error
+	mu      sync.Mutex
+	calls   [][]utxostore.Outpoint
+	answer  func(utxostore.Outpoint) utxostore.ParentOutput
+	callErr error
+	short   bool // answer one outpoint fewer than asked
 }
 
-func (s *recordingParentStore) BatchDecorate(_ context.Context, items []*utxostore.UnresolvedMetaData, f ...fields.FieldName) error {
+func (s *recordingOutputsStore) ParentOutputsForValidation(_ context.Context, outpoints []utxostore.Outpoint, _ ...utxostore.ParentOutputOption) ([]utxostore.ParentOutput, error) {
+	s.mu.Lock()
+	s.calls = append(s.calls, slices.Clone(outpoints))
+	s.mu.Unlock()
+
+	if s.callErr != nil {
+		return nil, s.callErr
+	}
+
+	answers := make([]utxostore.ParentOutput, len(outpoints))
+	for i, op := range outpoints {
+		answers[i] = s.answer(op)
+	}
+
+	if s.short {
+		answers = answers[:len(answers)-1]
+	}
+
+	return answers, nil
+}
+
+// asked is every outpoint the store was asked for, across all calls.
+func (s *recordingOutputsStore) asked() []utxostore.Outpoint {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.fields = f
-
-	for _, it := range items {
-		s.requested = append(s.requested, it.Hash)
-		if err, ok := s.itemErrs[it.Hash]; ok {
-			it.Err = err
-			continue
-		}
-		if d, ok := s.resolve[it.Hash]; ok {
-			it.Data = d
-		}
+	var all []utxostore.Outpoint
+	for _, call := range s.calls {
+		all = append(all, call...)
 	}
 
-	return nil
+	return all
 }
 
-func (s *recordingParentStore) hasField(want fields.FieldName) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	for _, f := range s.fields {
-		if f == want {
-			return true
-		}
-	}
-
-	return false
-}
-
-// Test_prefetchLevelParents_DedupsSharedParent proves the Phase-1 win: when a
-// level has many transactions spending the same parent (the fan-out pattern that
-// dominates the scaling test — one funding tx, many children), the bulk reader
-// asks the store for that parent ONCE, not once per child. Without dedup the
-// store sees N reads of the same record; with it, one.
-func Test_prefetchLevelParents_DedupsSharedParent(t *testing.T) {
-	ctx := context.Background()
-
-	server, cleanup := setupTestServer(t)
-	defer cleanup()
-
-	lockingScript := "76a914000000000000000000000000000000000000000088ac"
-	sharedParentHex := "0000000000000000000000000000000000000000000000000000000000000001"
-	otherParentHex := "0000000000000000000000000000000000000000000000000000000000000002"
-
-	mkTx := func(parentHex string, vout uint32) *bt.Tx {
-		tx := bt.NewTx()
-		require.NoError(t, tx.From(parentHex, vout, lockingScript, 1000))
-		return tx
-	}
-
-	// 5 children of the shared parent + 1 tx spending a different parent.
-	levelTxs := make([]missingTx, 0, 6)
-	for i := 0; i < 5; i++ {
-		levelTxs = append(levelTxs, missingTx{tx: mkTx(sharedParentHex, uint32(i)), idx: i})
-	}
-	levelTxs = append(levelTxs, missingTx{tx: mkTx(otherParentHex, 0), idx: 5})
-
-	sharedParent := *levelTxs[0].tx.Inputs[0].PreviousTxIDChainHash()
-	otherParent := *levelTxs[5].tx.Inputs[0].PreviousTxIDChainHash()
-
-	store := &recordingParentStore{
-		MockUtxostore: &utxostore.MockUtxostore{},
-		resolve: map[chainhash.Hash]*meta.Data{
-			sharedParent: {BlockHeights: []uint32{}},         // in-block / unconfirmed
-			otherParent:  {BlockHeights: []uint32{100, 101}}, // earlier block
-		},
-	}
-	server.utxoStore = store
-
-	prefetched, err := server.prefetchLevelParents(ctx, levelTxs)
-	require.NoError(t, err)
-
-	// Both distinct parents resolved.
-	require.Len(t, prefetched, 2)
-	require.NotNil(t, prefetched[sharedParent])
-	require.NotNil(t, prefetched[otherParent])
-
-	// The dedup contract: each distinct parent read exactly once (2 total),
-	// not once per child (which would be 6).
-	require.Len(t, store.requested, 2,
-		"shared parent must be read once per level, not once per child")
-}
-
-// mkExtendedTx builds a fully-extended single-input tx (From sets the input's
-// PreviousTxScript, which is what IsExtended checks).
+// mkExtendedTx builds a fully-extended single-input tx spending parentHex:vout.
 func mkExtendedTx(t *testing.T, parentHex string, vout uint32) *bt.Tx {
 	t.Helper()
 
@@ -131,211 +73,233 @@ func mkExtendedTx(t *testing.T, parentHex string, vout uint32) *bt.Tx {
 	return tx
 }
 
-// mkNonExtendedTx builds the same tx but clears the input's PreviousTxScript so
-// IsExtended reports false — the validator would then need fields.Tx to extend it.
-func mkNonExtendedTx(t *testing.T, parentHex string, vout uint32) *bt.Tx {
-	t.Helper()
-
-	tx := mkExtendedTx(t, parentHex, vout)
-	tx.Inputs[0].PreviousTxScript = nil
-	require.False(t, tx.IsExtended())
-
-	return tx
+func parentHex(n int) string {
+	return fmt.Sprintf("%064x", n)
 }
 
-// Test_prefetchLevelParents_FetchesOutputsWhenAllExtended proves the projection
-// does not depend on the level already being extended: the validator re-extends
-// every transaction from the store (GHSA-v76m-6vc7-g7c7), so parent outputs are
-// fetched even when every tx in the level arrives extended.
-//
-// fields.Tx is never requested. That is a narrowing rather than a saved round
-// trip — fields.Outputs is itself in the needsFullExternalTx trigger, so a large
-// parent still costs an external read — but it avoids fetching the parent's
-// inputs, which the extend path never reads.
-func Test_prefetchLevelParents_FetchesOutputsWhenAllExtended(t *testing.T) {
-	ctx := context.Background()
-
-	server, cleanup := setupTestServer(t)
-	defer cleanup()
-
-	parentHex := "0000000000000000000000000000000000000000000000000000000000000001"
-
-	levelTxs := []missingTx{
-		{tx: mkExtendedTx(t, parentHex, 0), idx: 0},
-		{tx: mkExtendedTx(t, parentHex, 1), idx: 1},
-	}
-
-	parent := *levelTxs[0].tx.Inputs[0].PreviousTxIDChainHash()
-
-	store := &recordingParentStore{
-		MockUtxostore: &utxostore.MockUtxostore{},
-		resolve:       map[chainhash.Hash]*meta.Data{parent: {BlockHeights: []uint32{100}}},
-	}
-	server.utxoStore = store
-
-	_, err := server.prefetchLevelParents(ctx, levelTxs)
-	require.NoError(t, err)
-
-	require.True(t, store.hasField(fields.BlockIDs), "BlockIDs is always needed")
-	require.True(t, store.hasField(fields.BlockHeights), "BlockHeights is always needed")
-	require.True(t, store.hasField(fields.Outputs),
-		"parent outputs are needed even for a fully extended level: the validator re-extends every tx")
-	require.False(t, store.hasField(fields.Tx),
-		"fields.Tx is never needed — the extend path reads only Outputs[vout]")
+func outpointOf(tx *bt.Tx, input int) utxostore.Outpoint {
+	return utxostore.Outpoint{TxID: *tx.Inputs[input].PreviousTxIDChainHash(), Vout: tx.Inputs[input].PreviousTxOutIndex}
 }
 
-// Test_prefetchLevelParents_FetchesOutputsWhenAnyNonExtended proves the other side
-// side: the projection does not depend on whether the level happens to be
-// extended. The validator re-extends every transaction from the store
-// (GHSA-v76m-6vc7-g7c7), so parent outputs are fetched either way.
-//
-// The gate these two tests originally pinned — fields.Tx only when the level
-// held a non-extended tx — mirrored the validator's old
-// `extend := !tx.IsExtended()` decision and is gone with it. Keeping the pair
-// preserves the level-shape polarity coverage they gave.
-func Test_prefetchLevelParents_FetchesOutputsWhenAnyNonExtended(t *testing.T) {
-	ctx := context.Background()
+func minedAnswer(op utxostore.Outpoint) utxostore.ParentOutput {
+	script := bscript.Script{byte(op.Vout)}
 
-	server, cleanup := setupTestServer(t)
-	defer cleanup()
+	return utxostore.ParentOutput{Status: utxostore.ParentOutputMined, Satoshis: uint64(op.Vout) + 1, LockingScript: &script, Height: 100, LanePosition: 77}
+}
 
-	parentHex := "0000000000000000000000000000000000000000000000000000000000000001"
+// prefetchLevelParents reads each distinct outpoint of a level once, through
+// ParentOutputsForValidation, and hands the validator the store's answers as they
+// are. Not found is left out for the validator's own read; any fault aborts.
+func Test_prefetchLevelParents(t *testing.T) {
+	shared, other, missing, failing := parentHex(1), parentHex(2), parentHex(3), parentHex(4)
 
-	// One extended, one non-extended: the projection must not depend on which.
-	levelTxs := []missingTx{
-		{tx: mkExtendedTx(t, parentHex, 0), idx: 0},
-		{tx: mkNonExtendedTx(t, parentHex, 1), idx: 1},
-	}
+	tests := []struct {
+		name     string
+		level    func(t *testing.T) []*bt.Tx
+		answer   func(utxostore.Outpoint) utxostore.ParentOutput
+		callErr  error
+		short    bool
+		wantErr  bool
+		wantKeys func(level []*bt.Tx) []utxostore.Outpoint
+	}{
+		{
+			// A fan-out level (one funding tx, many children) asks for the shared parent's
+			// outpoints once each, not the parent once per child; a twice-spent outpoint once.
+			name: "each distinct outpoint asked once",
+			level: func(t *testing.T) []*bt.Tx {
+				var txs []*bt.Tx
+				for vout := uint32(0); vout < 5; vout++ {
+					txs = append(txs, mkExtendedTx(t, shared, vout))
+				}
 
-	parent := *levelTxs[0].tx.Inputs[0].PreviousTxIDChainHash()
-
-	// The resolved parent carries outputs, as a real store asked for
-	// fields.Outputs does. Without them the prefetched entry fails the
-	// validator's Data.Tx guard and every parent falls back to a per-parent Get,
-	// which is the regression the assertions below exist to catch.
-	store := &recordingParentStore{
-		MockUtxostore: &utxostore.MockUtxostore{},
-		resolve: map[chainhash.Hash]*meta.Data{parent: {
-			BlockHeights: []uint32{100},
-			Tx: &bt.Tx{
-				Outputs: []*bt.Output{
-					{Satoshis: 1000, LockingScript: &bscript.Script{}},
-					{Satoshis: 2000, LockingScript: &bscript.Script{}},
-				},
+				return append(txs, mkExtendedTx(t, shared, 0), mkExtendedTx(t, other, 0))
 			},
-		}},
+			answer: minedAnswer,
+			wantKeys: func(level []*bt.Tx) []utxostore.Outpoint {
+				keys := make([]utxostore.Outpoint, 0, 6)
+				for i := 0; i < 5; i++ {
+					keys = append(keys, outpointOf(level[i], 0))
+				}
+
+				return append(keys, outpointOf(level[6], 0))
+			},
+		},
+		{
+			// The parent may live in a later batch (cross-subtree): the validator reads it
+			// itself and defers it as a missing parent.
+			name:  "a parent the store does not hold is left out",
+			level: func(t *testing.T) []*bt.Tx { return []*bt.Tx{mkExtendedTx(t, shared, 0), mkExtendedTx(t, missing, 0)} },
+			answer: func(op utxostore.Outpoint) utxostore.ParentOutput {
+				if op.TxID.String() == mkExtendedTx(t, missing, 0).Inputs[0].PreviousTxIDStr() {
+					return utxostore.ParentOutput{Status: utxostore.ParentOutputTxNotFound}
+				}
+
+				return minedAnswer(op)
+			},
+			wantKeys: func(level []*bt.Tx) []utxostore.Outpoint { return []utxostore.Outpoint{outpointOf(level[0], 0)} },
+		},
+		{
+			// The validator gives the spend its invalid verdict from the answer.
+			name:  "an output the parent does not have is kept",
+			level: func(t *testing.T) []*bt.Tx { return []*bt.Tx{mkExtendedTx(t, shared, 9)} },
+			answer: func(utxostore.Outpoint) utxostore.ParentOutput {
+				return utxostore.ParentOutput{Status: utxostore.ParentOutputNoSuchIndex}
+			},
+			wantKeys: func(level []*bt.Tx) []utxostore.Outpoint { return []utxostore.Outpoint{outpointOf(level[0], 0)} },
+		},
+		{
+			name: "a coinbase placeholder input is not asked for",
+			level: func(t *testing.T) []*bt.Tx {
+				tx := mkExtendedTx(t, shared, 0)
+				placeholder := mkExtendedTx(t, subtreepkg.CoinbasePlaceholderHash.String(), 0)
+				tx.Inputs = append(tx.Inputs, placeholder.Inputs[0])
+
+				return []*bt.Tx{tx}
+			},
+			answer:   minedAnswer,
+			wantKeys: func(level []*bt.Tx) []utxostore.Outpoint { return []utxostore.Outpoint{outpointOf(level[0], 0)} },
+		},
+		{
+			// A store fault on one outpoint must halt the level, never become a fallback
+			// read that masks it.
+			name:  "a fault on one outpoint aborts",
+			level: func(t *testing.T) []*bt.Tx { return []*bt.Tx{mkExtendedTx(t, shared, 0), mkExtendedTx(t, failing, 0)} },
+			answer: func(op utxostore.Outpoint) utxostore.ParentOutput {
+				if op.TxID.String() == mkExtendedTx(t, failing, 0).Inputs[0].PreviousTxIDStr() {
+					return utxostore.ParentOutput{Err: errors.NewStorageError("aerospike timeout")}
+				}
+
+				return minedAnswer(op)
+			},
+			wantErr: true,
+		},
+		{
+			name:    "a failed call aborts",
+			level:   func(t *testing.T) []*bt.Tx { return []*bt.Tx{mkExtendedTx(t, shared, 0)} },
+			callErr: errors.NewServiceUnavailableError("aerospike outpoint batch did not complete"),
+			wantErr: true,
+		},
+		{
+			// A short answer list must not pair answers with the wrong outpoints.
+			name:    "a call that answers fewer outpoints than asked aborts",
+			level:   func(t *testing.T) []*bt.Tx { return []*bt.Tx{mkExtendedTx(t, shared, 0), mkExtendedTx(t, other, 0)} },
+			answer:  minedAnswer,
+			short:   true,
+			wantErr: true,
+		},
 	}
-	server.utxoStore = store
 
-	prefetched, err := server.prefetchLevelParents(ctx, levelTxs)
-	require.NoError(t, err)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server, cleanup := setupTestServer(t)
+			defer cleanup()
 
-	require.True(t, store.hasField(fields.BlockIDs), "BlockIDs is always needed")
-	require.True(t, store.hasField(fields.BlockHeights), "BlockHeights is always needed")
-	require.True(t, store.hasField(fields.Outputs),
-		"parent outputs are needed for a level containing a non-extended tx")
-	require.False(t, store.hasField(fields.Tx),
-		"fields.Tx is never needed — the extend path reads only Outputs[vout]")
+			level := tt.level(t)
+			levelTxs := make([]missingTx, len(level))
 
-	// The prefetch is only useful if the validator's guard accepts it, and that
-	// guard requires a non-nil Data.Tx, not merely a map entry. A prefetched
-	// parent without one falls back to an individual per-parent Get.
-	require.NotNil(t, prefetched[parent], "parent must be prefetched")
-	require.NotNil(t, prefetched[parent].Tx,
-		"prefetched parent must carry Data.Tx, or the validator's guard rejects it and re-reads per parent")
+			for i, tx := range level {
+				levelTxs[i] = missingTx{tx: tx, idx: i}
+			}
+
+			store := &recordingOutputsStore{MockUtxostore: &utxostore.MockUtxostore{}, answer: tt.answer, callErr: tt.callErr, short: tt.short}
+			server.utxoStore = store
+
+			got, err := server.prefetchLevelParents(context.Background(), levelTxs)
+			if tt.wantErr {
+				require.Error(t, err)
+				require.True(t, errors.Is(err, errors.ErrStorageError), "abort must surface as a storage error")
+
+				return
+			}
+
+			require.NoError(t, err)
+
+			asked := store.asked()
+			require.Len(t, asked, len(distinctOutpoints(level)), "each distinct outpoint is asked once")
+			require.ElementsMatch(t, distinctOutpoints(level), asked)
+
+			want := tt.wantKeys(level)
+			require.Len(t, got, len(want))
+
+			for _, op := range want {
+				require.Equal(t, tt.answer(op), got[op], "the store's answer is handed on as it is")
+			}
+		})
+	}
 }
 
-// Test_prefetchLevelParents_OmitsNotFoundParent proves a genuine not-found
-// parent (the cross-subtree parent that lives in a later batch) is omitted from
-// the result map, NOT treated as an error — the validator falls back to a
-// per-parent Get and the existing missing-parent deferral handles it.
-func Test_prefetchLevelParents_OmitsNotFoundParent(t *testing.T) {
-	ctx := context.Background()
+// distinctOutpoints is every outpoint level spends, once each, without the coinbase placeholder.
+func distinctOutpoints(level []*bt.Tx) []utxostore.Outpoint {
+	var ops []utxostore.Outpoint
 
-	server, cleanup := setupTestServer(t)
-	defer cleanup()
+	for _, tx := range level {
+		for i := range tx.Inputs {
+			op := outpointOf(tx, i)
+			if op.TxID.Equal(*subtreepkg.CoinbasePlaceholderHash) || slices.Contains(ops, op) {
+				continue
+			}
 
-	foundHex := "0000000000000000000000000000000000000000000000000000000000000001"
-	missingHex := "0000000000000000000000000000000000000000000000000000000000000002"
-
-	levelTxs := []missingTx{
-		{tx: mkExtendedTx(t, foundHex, 0), idx: 0},
-		{tx: mkExtendedTx(t, missingHex, 0), idx: 1},
-	}
-
-	found := *levelTxs[0].tx.Inputs[0].PreviousTxIDChainHash()
-	missing := *levelTxs[1].tx.Inputs[0].PreviousTxIDChainHash()
-
-	store := &recordingParentStore{
-		MockUtxostore: &utxostore.MockUtxostore{},
-		resolve:       map[chainhash.Hash]*meta.Data{found: {BlockHeights: []uint32{100}}},
-		itemErrs:      map[chainhash.Hash]error{missing: errors.NewTxNotFoundError("%v not found", missing)},
-	}
-	server.utxoStore = store
-
-	prefetched, err := server.prefetchLevelParents(ctx, levelTxs)
-	require.NoError(t, err, "a not-found parent must not abort the bulk read")
-	require.NotNil(t, prefetched[found])
-	require.Nil(t, prefetched[missing], "not-found parent must be omitted so the validator falls back to Get")
-}
-
-// Test_prefetchLevelParents_AbortsOnRealItemError proves the halt-on-DB-error
-// contract: a per-item error that is NOT a not-found (a store timeout,
-// external-store read failure, decode error — all reported on item.Err while
-// BatchDecorate returns nil) must abort the level, never be silently downgraded
-// to a fallback Get that masks the partial DB failure.
-func Test_prefetchLevelParents_AbortsOnRealItemError(t *testing.T) {
-	ctx := context.Background()
-
-	server, cleanup := setupTestServer(t)
-	defer cleanup()
-
-	failingHex := "0000000000000000000000000000000000000000000000000000000000000003"
-
-	levelTxs := []missingTx{
-		{tx: mkExtendedTx(t, failingHex, 0), idx: 0},
-	}
-
-	failing := *levelTxs[0].tx.Inputs[0].PreviousTxIDChainHash()
-
-	store := &recordingParentStore{
-		MockUtxostore: &utxostore.MockUtxostore{},
-		itemErrs:      map[chainhash.Hash]error{failing: errors.NewStorageError("aerospike timeout")},
-	}
-	server.utxoStore = store
-
-	_, err := server.prefetchLevelParents(ctx, levelTxs)
-	require.Error(t, err, "a real per-item store error must abort the level, not be swallowed")
-	require.True(t, errors.Is(err, errors.ErrStorageError), "abort must surface as a storage error")
-}
-
-// At utxostore_laneMigration shadow the prefetch also asks for each parent's lane position, which
-// the validator copies onto the child, and its coinbase flag, from the same read; off, neither.
-func Test_prefetchLevelParents_AsksForLanePositionsOnlyAtShadow(t *testing.T) {
-	for _, shadow := range []bool{false, true} {
-		ctx := context.Background()
-
-		server, cleanup := setupTestServer(t)
-
-		levelTxs := []missingTx{{tx: mkExtendedTx(t, "0000000000000000000000000000000000000000000000000000000000000002", 0), idx: 0}}
-		parent := *levelTxs[0].tx.Inputs[0].PreviousTxIDChainHash()
-
-		store := &recordingParentStore{
-			MockUtxostore: &utxostore.MockUtxostore{},
-			resolve:       map[chainhash.Hash]*meta.Data{parent: {BlockHeights: []uint32{100}, LanePosition: 77}},
+			ops = append(ops, op)
 		}
-		server.utxoStore = store
-
-		if shadow {
-			server.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
-		}
-
-		got, err := server.prefetchLevelParents(ctx, levelTxs)
-		require.NoError(t, err)
-		require.Equal(t, shadow, store.hasField(fields.LanePosition), "shadow=%v", shadow)
-		require.Equal(t, shadow, store.hasField(fields.IsCoinbase), "shadow=%v", shadow)
-		require.Equal(t, uint64(77), got[parent].LanePosition, "the prefetch hands the read's position on")
-
-		cleanup()
 	}
+
+	return ops
+}
+
+// A level wider than one chunk is read in sorted calls of at most parentOutputsChunkSize
+// outpoints, fewer when the batch size setting is positive and lower, each outpoint asked once.
+func Test_prefetchLevelParents_ReadsInSortedChunks(t *testing.T) {
+	tests := []struct {
+		name      string
+		batchSize int
+		wantCall  int
+	}{
+		{name: "a smaller setting bounds the call", batchSize: 512, wantCall: 512},
+		{name: "a larger setting is capped", batchSize: 4 * parentOutputsChunkSize, wantCall: parentOutputsChunkSize},
+		{name: "an unset setting falls back to the cap", batchSize: 0, wantCall: parentOutputsChunkSize},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server, cleanup := setupTestServer(t)
+			defer cleanup()
+
+			server.settings.BlockValidation.ProcessTxMetaUsingStoreBatchSize = tt.batchSize
+
+			children := 2*tt.wantCall + 7
+
+			levelTxs := make([]missingTx, 0, children)
+			for i := 0; i < children; i++ {
+				levelTxs = append(levelTxs, missingTx{tx: mkExtendedTx(t, parentHex(1+i%3), uint32(i)), idx: i}) //nolint:gosec // test sizes
+			}
+
+			store := &recordingOutputsStore{MockUtxostore: &utxostore.MockUtxostore{}, answer: minedAnswer}
+			server.utxoStore = store
+
+			got, err := server.prefetchLevelParents(context.Background(), levelTxs)
+			require.NoError(t, err)
+			require.Len(t, got, children)
+			require.Len(t, store.calls, 3)
+
+			var all []utxostore.Outpoint
+
+			for _, call := range store.calls {
+				require.LessOrEqual(t, len(call), tt.wantCall)
+				require.True(t, slices.IsSortedFunc(call, compareOutpoints), "each chunk is sorted by parent, then output")
+
+				all = append(all, call...)
+			}
+
+			slices.SortFunc(all, compareOutpoints)
+			require.Len(t, slices.CompactFunc(all, func(a, b utxostore.Outpoint) bool { return a == b }), children, "every outpoint is asked once")
+		})
+	}
+}
+
+func compareOutpoints(a, b utxostore.Outpoint) int {
+	if c := slices.Compare(a.TxID[:], b.TxID[:]); c != 0 {
+		return c
+	}
+
+	return int(a.Vout) - int(b.Vout)
 }

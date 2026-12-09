@@ -41,6 +41,21 @@ func TestSpendAndCreateMulti(t *testing.T) {
 
 func TestParentOutputsForValidation(t *testing.T) {
 	tests.ParentOutputsForValidation(t, newTestStore(t))
+
+	// The answer carries the parent's coinbase flag, which the lanes shadow counts apart.
+	store := newTestStore(t)
+	coinbase := newExtendedTx(t, 1, 44_000)
+	ordinary := newExtendedTx(t, 1, 45_000)
+	mustCreate(t, store, coinbase, 100, utxostore.WithSetCoinbase(true))
+	mustCreate(t, store, ordinary, 100)
+
+	answers, err := store.ParentOutputsForValidation(context.Background(), []utxostore.Outpoint{
+		{TxID: *coinbase.TxIDChainHash()},
+		{TxID: *ordinary.TxIDChainHash()},
+	})
+	require.NoError(t, err)
+	require.True(t, answers[0].IsCoinbase)
+	require.False(t, answers[1].IsCoinbase)
 }
 
 func TestParentOutputsReadsOutputsNotInputs(t *testing.T) {
