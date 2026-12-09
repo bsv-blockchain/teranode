@@ -807,10 +807,33 @@ type rollbackInTheWay struct {
 	// carried holds the spends of an earlier round that may still be in effect: the round ended
 	// with the record out of the way, and the call went around to spend and create again.
 	carried []*Spend
-	// txidSupplied says the caller named the txid (WithTXID). The transaction then may not hash to
-	// it, or hash at all, so the call finishes no rollback from it and leaves that to the sweep,
-	// which reads the transaction of the record.
+	// txidSupplied says the caller named the txid. With WithTXID the transaction may not hash to
+	// it, or hash at all, as the seeder's does not; the call then finishes no rollback from it and
+	// leaves that to the sweep, which reads the transaction of the record. A call of a
+	// SpendAndCreateMulti list names the hash of its own transaction (hashesTo), and finishes it.
 	txidSupplied bool
+}
+
+// hashesTo reports whether tx hashes to hash. A transaction with an empty input or output slot
+// cannot be hashed, and does not.
+func hashesTo(tx *bt.Tx, hash *chainhash.Hash) bool {
+	if tx == nil || hash == nil {
+		return false
+	}
+
+	for _, input := range tx.Inputs {
+		if input == nil {
+			return false
+		}
+	}
+
+	for _, output := range tx.Outputs {
+		if output == nil {
+			return false
+		}
+	}
+
+	return tx.TxIDChainHash().IsEqual(hash)
 }
 
 // besideRollback is what a spend-first call found, or did, at the record of a rollback.
@@ -894,7 +917,7 @@ func (r *rollbackInTheWay) resolve(ctx context.Context, logger ulogger.Logger, s
 	expired := !time.Now().Before(r.deadline)
 
 	if createOnly {
-		if blockContext && !existing.Hold && !expired && len(existing.Attempt) > 0 && !r.txidSupplied {
+		if blockContext && !existing.Hold && !expired && len(existing.Attempt) > 0 && (!r.txidSupplied || hashesTo(tx, hash)) {
 			// A rollback that its owner left open would otherwise wait for the pruner sweep, and the
 			// sweep waits for the chain to advance. A block that contains the transaction must not
 			// depend on that, so the call finishes the rollback when it can, as the create-first

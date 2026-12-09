@@ -1495,6 +1495,22 @@ func TestSequentialSpendAndCreate(t *testing.T) {
 			require.Nil(t, spends, name)
 			require.Equal(t, tc.seq, f.callSeq, "%s: the rollback is finished under its hold, the hold it leaves is cleared, and the create runs again", name)
 			require.Equal(t, []bool{true}, f.clearAdopt, "%s: a block clears the hold at once", name)
+
+			// A list's call names the hash of its own transaction, which is no supplied txid.
+			list := &SpendAndCreateMultiList{
+				Options: &CreateOptions{MinedBlockInfos: []MinedBlockInfo{{BlockID: 1, BlockHeight: 99}}},
+				TxIDs:   []chainhash.Hash{*rolledBack.TxIDChainHash()},
+			}
+			inList := &fakeSequentialStore{
+				createErrs:  []error{errors.NewTxExistsError("rolling back")},
+				createMeta:  &meta.Data{},
+				existing:    tc.existing,
+				clearResult: true,
+			}
+
+			_, _, err = SequentialSpendAndCreate(ctx, logger, inList, rolledBack, 100, false, newListItems(list).option(0), WithCreateOnly())
+			require.NoError(t, err, "%s, as a list's call", name)
+			require.Equal(t, tc.seq, inList.callSeq, "%s: a list's create-only call finishes the rollback too", name)
 		}
 	})
 
