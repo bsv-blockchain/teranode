@@ -19,6 +19,7 @@ import (
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/utxopersister"
 	"github.com/bsv-blockchain/teranode/services/utxopersister/filestorer"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	blobfile "github.com/bsv-blockchain/teranode/stores/blob/file"
 	"github.com/bsv-blockchain/teranode/stores/blob/memory"
@@ -1430,4 +1431,53 @@ func TestPersistBlock_FailsWhenAFileDoesNotFinalise(t *testing.T) {
 			require.False(t, exists, "block file written although %s did not finalise", fileType)
 		})
 	}
+}
+
+// The block persister makes a subtree's lane bitmaps file permanent with its .subtree file, on both
+// routes that promote it, so a strict mined step run again on the block still finds the file.
+func TestCreateSubtreeDataFileStreaming_PromotesTheLaneBitmapsFile(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		lanes    settings.LaneMigration
+		existing bool
+		promoted []uint32
+	}{
+		{"written, lanes off", settings.LaneMigrationOff, false, nil},
+		{"written, lanes at shadow", settings.LaneMigrationShadow, false, []uint32{0}},
+		{"existing file kept, lanes off", settings.LaneMigrationOff, true, nil},
+		{"existing file kept, lanes at shadow", settings.LaneMigrationShadow, true, []uint32{0}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			block, _, _, mockUTXOStore, subtreeStore, blockStore, blockchainClient, tSettings := setup(t)
+			tSettings.UtxoStore.LaneMigration = c.lanes
+
+			key := block.Subtrees[0][:]
+			if !c.existing {
+				require.NoError(t, subtreeStore.Del(t.Context(), key, fileformat.FileTypeSubtreeData))
+			}
+
+			require.NoError(t, subtreeStore.Set(t.Context(), key, fileformat.FileTypeSubtreeLaneBitmaps, []byte("bitmaps")))
+
+			recording := &laneBitmapsDAHStore{Store: subtreeStore}
+			persister := New(t.Context(), ulogger.TestLogger{}, tSettings, blockStore, recording, mockUTXOStore, blockchainClient)
+
+			require.NoError(t, persister.CreateSubtreeDataFileStreaming(t.Context(), *block.Subtrees[0], block, 0))
+			require.Equal(t, c.promoted, recording.dahs)
+		})
+	}
+}
+
+// laneBitmapsDAHStore records each delete-at height given to a lane bitmaps file.
+type laneBitmapsDAHStore struct {
+	blob.Store
+
+	dahs []uint32
+}
+
+func (s *laneBitmapsDAHStore) SetDAH(ctx context.Context, key []byte, fileType fileformat.FileType, dah uint32, opts ...options.FileOption) error {
+	if fileType == fileformat.FileTypeSubtreeLaneBitmaps {
+		s.dahs = append(s.dahs, dah)
+	}
+
+	return s.Store.SetDAH(ctx, key, fileType, dah, opts...)
 }
