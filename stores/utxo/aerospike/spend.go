@@ -1014,8 +1014,25 @@ func (s *Store) rollbackPartialSpends(tx *bt.Tx, result *spendCompletionResult, 
 		rbCtx, cancel := s.spendRollbackContext()
 		defer cancel()
 
+		// The netted list write spends this way under its own unfinished record, which another writer
+		// can finish on this call's spends unless the refusal holds for every writer.
+		decision := rollbackFire
+
+		if unfinishedDecision, unfinished, err := s.unfinishedRollback(rbCtx, tx, result); unfinished || err != nil {
+			decision = unfinishedDecision
+
+			if err != nil {
+				s.logger.Errorf("[SPEND][%s] cannot determine whether a writer can still finish the record, skipping rollback of %d partial spend(s) (%s): %v",
+					tx.TxID(), len(rollback), phase, err)
+			}
+		}
+
 		if prometheusUtxoPartialSpendRollbacks != nil {
-			prometheusUtxoPartialSpendRollbacks.WithLabelValues(rollbackFire.String()).Inc()
+			prometheusUtxoPartialSpendRollbacks.WithLabelValues(decision.String()).Inc()
+		}
+
+		if decision != rollbackFire {
+			return
 		}
 
 		s.unspendRollback(rbCtx, tx, rollback, phase)
@@ -1103,21 +1120,15 @@ func (s *Store) rollbackPartialSpends(tx *bt.Tx, result *spendCompletionResult, 
 
 	decision := decideRollback(getErr)
 
-	// An unfinished record (utxo.UnfinishedListWriter) is no live spender once one of this call's
-	// inputs is refused for good (utxo.RefusedForGood): no writer of the transaction gets past that
-	// refusal, so none can finish the record on a spend reversed here. Only the spends this call wrote
-	// are reversed: a match was spent by an earlier write of the record, which its fallback relies on.
-	// Any other refusal can clear, and a writer may finish the record on this call's spends.
+	// An unfinished record (utxo.UnfinishedListWriter) is no live spender once the refusal holds for
+	// every writer (unfinishedRollback). Only the spends this call wrote are reversed then: a match
+	// was spent by an earlier write of the record, which its fallback relies on.
 	if decision == rollbackSkipSpenderExists {
-		_, unfinished, readErr := s.readUnfinished(rbCtx, tx.TxIDChainHash())
+		if unfinishedDecision, unfinished, err := s.unfinishedRollback(rbCtx, tx, result); unfinished || err != nil {
+			decision = unfinishedDecision
+			getErr = err
 
-		switch {
-		case readErr != nil:
-			decision = rollbackSkipIndeterminate
-			getErr = readErr
-		case unfinished:
-			if good, _ := utxo.RefusedForGood(rbCtx, s, result.refused); good {
-				decision = rollbackFire
+			if decision == rollbackFire {
 				rollback = result.spentSpends
 			}
 		}
@@ -1149,6 +1160,34 @@ func (s *Store) rollbackPartialSpends(tx *bt.Tx, result *spendCompletionResult, 
 	// parents — tracked in #1291; the outcome metrics here make the residual
 	// window measurable in the meantime.
 	s.unspendRollback(rbCtx, tx, rollback, phase)
+}
+
+// unfinishedRollback decides a rollback of a failed call under tx's record when that record is one
+// CreateUnfinished left (utxo.UnfinishedListWriter). It fires only when an input of the call was
+// refused for good (utxo.RefusedForGood): no writer of the transaction gets past that refusal, so none
+// can finish the record on a spend reversed here. Any other refusal can clear, and another writer may
+// finish the record on this call's spends, so they stay. unfinished is false for any other record. A
+// failed read is indeterminate and returned.
+func (s *Store) unfinishedRollback(ctx context.Context, tx *bt.Tx, result *spendCompletionResult) (decision rollbackDecision, unfinished bool, err error) {
+	_, unfinished, err = s.readUnfinished(ctx, tx.TxIDChainHash())
+	if err != nil {
+		return rollbackSkipIndeterminate, false, err
+	}
+
+	if !unfinished {
+		return rollbackFire, false, nil
+	}
+
+	good, err := utxo.RefusedForGood(ctx, s, result.refused)
+
+	switch {
+	case good:
+		return rollbackFire, true, nil
+	case err != nil:
+		return rollbackSkipIndeterminate, true, err
+	default:
+		return rollbackSkipSpenderExists, true, nil
+	}
 }
 
 // spendRollbackContext is the context a rollback runs under; see
