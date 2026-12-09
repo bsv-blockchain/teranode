@@ -186,8 +186,9 @@ func (o *Overflow) row(r *indexRow, spilledOf func(blockID uint32) []*indexRow, 
 		o.lru.MoveToFront(e)
 		o.hits.Add(1)
 
+		// An older call's hit leaves a newer call's tag, so it cannot take the newest call's rows away.
 		c := e.Value.(*cachedRow)
-		c.question = question
+		c.question = max(c.question, question)
 
 		return c.row, nil
 	}
@@ -441,10 +442,8 @@ func (o *Overflow) admit(key rowKey, row *indexRow, question uint64) {
 		delete(o.cached, key)
 		o.bytes -= old.bytes
 
-		// A row read again that no lookup asked for keeps the question its copy was kept for.
-		if question == 0 {
-			question = old.question
-		}
+		// A row read again keeps the newer of its copy's question and this one.
+		question = max(question, old.question)
 	}
 
 	n := row.holeBytes()
