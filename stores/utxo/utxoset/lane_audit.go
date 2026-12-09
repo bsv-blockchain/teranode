@@ -108,7 +108,8 @@ func auditRecordTable(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tall
 
 		// otherBlocks holds coinbase records whose position names none of the row's blocks. A
 		// duplicate coinbase has one row per block, each with the first block's position, so each is
-		// judged against all the blocks the table lists for its txid once the scan is done.
+		// judged against every block tx_mined and preserved_parent list for its txid once the scan
+		// is done. A position naming none of those is still a fault.
 		otherBlocks []pendingCoinbase
 	)
 
@@ -156,7 +157,7 @@ func auditRecordTable(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tall
 	for _, p := range otherBlocks {
 		var blockIDs []int32
 
-		if err = pool.QueryRow(ctx, `SELECT array_agg(block_id) FROM `+table+` WHERE txid = $1`, p.txid).Scan(&blockIDs); err != nil {
+		if err = pool.QueryRow(ctx, laneAuditTxBlocksSQL, p.txid).Scan(&blockIDs); err != nil {
 			return n, errors.NewStorageError("[utxoset] read the blocks of a coinbase in %s", table, err)
 		}
 
@@ -169,6 +170,12 @@ func auditRecordTable(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tall
 
 	return n, nil
 }
+
+// laneAuditTxBlocksSQL lists every block a txid has a containment row for.
+const laneAuditTxBlocksSQL = `SELECT array_agg(DISTINCT block_id) FROM (
+    SELECT block_id FROM tx_mined WHERE txid = $1
+    UNION ALL
+    SELECT block_id FROM preserved_parent WHERE txid = $1) blocks`
 
 // pendingCoinbase is a coinbase record waiting for the other blocks its txid is listed in.
 type pendingCoinbase struct {
