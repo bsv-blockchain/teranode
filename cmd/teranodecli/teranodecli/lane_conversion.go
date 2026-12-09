@@ -1,0 +1,372 @@
+package teranodecli
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/signal"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/stores/utxo/utxoset"
+	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lane/audit"
+	"github.com/bsv-blockchain/teranode/util/lane/backfill"
+)
+
+const laneConversionCommand = "convert-lane-history"
+
+const laneConversionLongHelp = `Records the historical lane conversion of a stopped node as complete, which makes lane input
+strict at utxostore_laneMigration shadow from the next start of every process, and lets a node
+start at rows once a build allows that step.
+
+This build converts only a store that needs nothing numbered or filled: one synced at shadow,
+where every record already holds its lane position. It records an empty conversion segment, which
+assigns no position, at the frozen best block. Numbering records without a position, and filling
+empty spent slots and missing parent copies, come in later builds.
+
+It runs the same scan as audit-lane-coverage over the whole store, walking the main chain from
+genesis. The store is complete when the audit finds no fault and every count is one an empty
+segment accepts: own positions in lanes 0 to 253, coinbases in lane 254 at one of their blocks,
+parent copies present, spent slots holding a
+spender position, the checkpoint marker or a frozen output, pages with or without their own
+position, unmined or off-chain records, records whose block's rows list them, and one main-chain
+block without rows below the first with rows (genesis). Records in lane 255 are accepted only when
+an earlier segment that assigned positions is complete. Anything else is listed as a gap and the
+command exits 1 having written nothing.
+
+When the store is complete it writes the assignment manifest at --manifest, records the segment
+in the blockchain database, reads the best block again, and records the segment complete with a
+digest of the audit's counts. Each step can be repeated: run again after a failure at any point
+and it continues. A segment already complete at the same best block is left as it is. If the best
+block moved after a segment was recorded but before it completed, the run records a new segment
+above it, and needs a new --manifest path.
+
+Stop every teranode process first. The command reads the best block at the start, after the scan
+and before it records completion, and fails if it moved. It does not detect a process that writes
+records without storing a block.
+
+--dry-run runs the scan and the checks, prints the segment it would record and writes nothing.`
+
+type laneConversionFlags struct {
+	manifest *string
+	dryRun   *bool
+	workers  *int
+	samples  *int
+}
+
+func registerLaneConversionFlags(fs *flag.FlagSet) *laneConversionFlags {
+	return &laneConversionFlags{
+		manifest: fs.String("manifest", "", "Path of the assignment manifest to write, or to continue after a failed run"),
+		dryRun:   fs.Bool("dry-run", false, "Scan and check only: print the segment it would record and write nothing"),
+		workers:  fs.Int("workers", 8, "Aerospike: partitions scanned at once"),
+		samples:  fs.Int("samples", 20, "Findings to list by block and position"),
+	}
+}
+
+// laneConversionChain is what the command reads and writes of the blockchain store.
+type laneConversionChain interface {
+	laneAuditChain
+	LaneConversionSegments(ctx context.Context) ([]lane.ConversionSegment, error)
+	LaneConversionComplete(ctx context.Context, segment uint32) (bool, error)
+	InsertLaneConversionSegment(ctx context.Context, seg lane.ConversionSegment) error
+	CompleteLaneConversionSegment(ctx context.Context, segment uint32, auditDigest chainhash.Hash) error
+}
+
+var openLaneConversionChain = func(logger ulogger.Logger, tSettings *settings.Settings) (laneConversionChain, error) {
+	return newLaneAuditBlockchainStore(logger, laneAuditStoreURL(tSettings.BlockChain.StoreURL), tSettings)
+}
+
+type laneConversionOptions struct {
+	manifest string
+	dryRun   bool
+	samples  int
+}
+
+func laneConversionExecute(logger ulogger.Logger, tSettings *settings.Settings, f *laneConversionFlags, out io.Writer) func(args []string) error {
+	return func(args []string) error {
+		if len(args) > 0 {
+			return errors.NewInvalidArgumentError("%s takes no arguments, got %q", laneConversionCommand, args)
+		}
+
+		if *f.manifest == "" && !*f.dryRun {
+			return errors.NewInvalidArgumentError("%s needs --manifest", laneConversionCommand)
+		}
+
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+
+		say, stopProgress := laneAuditProgress(out)
+		defer stopProgress()
+
+		scan, err := pickLaneAuditScan(logger, tSettings, wholeStoreAuditFlags(*f.workers, *f.samples), say)
+		if err != nil {
+			return err
+		}
+
+		scanThenFlush := func(ctx context.Context, chain *audit.Chain) (*audit.Tally, error) {
+			defer stopProgress()
+			return scan(ctx, chain)
+		}
+
+		chain, err := openLaneConversionChain(logger, tSettings)
+		if err != nil {
+			return errors.NewStorageError("could not open the blockchain store", err)
+		}
+
+		return runLaneConversion(ctx, chain, scanThenFlush, laneConversionOptions{manifest: *f.manifest, dryRun: *f.dryRun, samples: *f.samples}, out)
+	}
+}
+
+// wholeStoreAuditFlags are the audit's flags for a scan of every Aerospike partition and every
+// utxoset table: completion vouches for the whole store, so no part of it may be left unread.
+func wholeStoreAuditFlags(workers, samples int) *laneAuditFlags {
+	var (
+		fromHeight    uint
+		fromPartition int
+		partitions    int
+		tables        = strings.Join(utxoset.LaneAuditTables, ",")
+	)
+
+	return &laneAuditFlags{fromHeight: &fromHeight, fromPartition: &fromPartition, partitions: &partitions, workers: &workers, tables: &tables, samples: &samples}
+}
+
+// emptySegmentPlan is what a run records: the manifest header of the segment, whether an earlier
+// segment that assigned positions is complete, or that the newest segment is already complete at
+// this best block, so there is nothing to do.
+type emptySegmentPlan struct {
+	header          backfill.Header
+	earlierComplete bool
+	done            *lane.ConversionSegment
+}
+
+// planEmptySegment chooses the segment a run at this best block records. A newest segment that is
+// complete at the same best block means the run has nothing to do. A newest segment that assigns
+// nothing and is not complete is continued when it was recorded at the same best block; otherwise
+// a new segment goes above it. A newest segment that assigned positions and is not complete is
+// refused: only the run that numbered it can finish it.
+func planEmptySegment(ctx context.Context, src laneConversionChain, tipID uint32, tipHash chainhash.Hash) (emptySegmentPlan, error) {
+	segments, err := src.LaneConversionSegments(ctx)
+	if err != nil {
+		return emptySegmentPlan{}, err
+	}
+
+	plan := emptySegmentPlan{header: backfill.Header{Segment: 1, First: lane.BackfillFirstPosition, SourceTipBlockID: tipID, SourceTipHash: tipHash}}
+	continued := false
+
+	if len(segments) == 0 {
+		return plan, nil
+	}
+
+	newest := segments[0]
+
+	for _, seg := range segments {
+		if seg.ID > newest.ID {
+			newest = seg
+		}
+
+		if seg.Last+1 > plan.header.First {
+			plan.header.First = seg.Last + 1
+		}
+	}
+
+	for _, seg := range segments {
+		complete, err := src.LaneConversionComplete(ctx, seg.ID)
+		if err != nil {
+			return emptySegmentPlan{}, err
+		}
+
+		sameTip := seg.SourceTipBlockID == tipID && seg.SourceTipHash == tipHash
+
+		switch {
+		case seg.ID != newest.ID:
+			plan.earlierComplete = plan.earlierComplete || (complete && seg.Last >= seg.First)
+		case complete && sameTip:
+			plan.done = &seg
+		case complete:
+			plan.earlierComplete = plan.earlierComplete || seg.Last >= seg.First
+		case seg.Last >= seg.First:
+			return emptySegmentPlan{}, errors.NewProcessingError("conversion segment %d assigned positions %d to %d and is not complete; this build records only a segment that assigns nothing, and cannot finish it", seg.ID, seg.First, seg.Last)
+		case sameTip:
+			// Recorded by a run that stopped before completing it: continue it.
+			plan.header.Segment, plan.header.First = seg.ID, seg.First
+			continued = true
+		}
+	}
+
+	if !continued {
+		if newest.ID == ^uint32(0) {
+			return emptySegmentPlan{}, errors.NewProcessingError("conversion segment %d is the last ID; no segment can follow it", newest.ID)
+		}
+
+		plan.header.Segment = newest.ID + 1
+	}
+
+	return plan, nil
+}
+
+// finishEmptyManifest writes, or continues, the manifest of a segment that assigns nothing and
+// returns its segment. A manifest already at path must have the same header, so a run never
+// records a manifest written for another segment or best block.
+func finishEmptyManifest(path string, h backfill.Header) (lane.ConversionSegment, error) {
+	var (
+		m   *backfill.Manifest
+		err error
+	)
+
+	_, statErr := os.Stat(path)
+
+	switch {
+	case statErr == nil:
+		m, err = backfill.ResumeManifest(path)
+	case os.IsNotExist(statErr):
+		m, err = backfill.CreateManifest(path, h)
+	default:
+		err = errors.NewStorageError("could not read manifest %s", path, statErr)
+	}
+
+	if err != nil {
+		return lane.ConversionSegment{}, err
+	}
+
+	defer func() { _ = m.Close() }()
+
+	if got := m.Header(); got != h {
+		return lane.ConversionSegment{}, errors.NewProcessingError("manifest %s is for segment %d from position %d at block %s; this run records segment %d from position %d at block %s, so give a new --manifest path",
+			path, got.Segment, got.First, got.SourceTipHash, h.Segment, h.First, h.SourceTipHash)
+	}
+
+	if len(m.Blocks()) > 0 || m.HasSuffix() {
+		return lane.ConversionSegment{}, errors.NewProcessingError("manifest %s assigns positions; this build records only a segment that assigns nothing", path)
+	}
+
+	return m.Finish()
+}
+
+// runLaneConversion audits the whole store against the main chain and, when it needs nothing
+// numbered or filled, records an empty conversion segment at the best block and completes it.
+func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAuditScan, opts laneConversionOptions, out io.Writer) error {
+	started := time.Now()
+
+	chain, tip, err := audit.WalkMainChain(ctx, src, 0)
+	if err != nil {
+		return err
+	}
+
+	tipID := chain.Blocks[len(chain.Blocks)-1].ID
+
+	plan, err := planEmptySegment(ctx, src, tipID, tip.Hash)
+	if err != nil {
+		return err
+	}
+
+	if plan.done != nil {
+		_, _ = fmt.Fprintf(out, "conversion segment %d is already complete at best block %s at height %d; nothing to do\n", plan.done.ID, tip.Hash, tip.Height)
+		return nil
+	}
+
+	_, _ = fmt.Fprintf(out, "best block %s at height %d; %d main-chain blocks\n", tip.Hash, tip.Height, len(chain.Blocks))
+
+	tally, err := scan(ctx, chain)
+	if err != nil {
+		return err
+	}
+
+	found, err := audit.Compare(ctx, src, tally, opts.samples)
+	if err != nil {
+		return err
+	}
+
+	if err = sameBestBlock(ctx, src, tip, "the scan"); err != nil {
+		return err
+	}
+
+	if err = tally.Report(out, found); err != nil {
+		return err
+	}
+
+	if n := tally.Faults(); n > 0 {
+		return errors.NewProcessingError("%s found %d faults; nothing was recorded", laneConversionCommand, n)
+	}
+
+	gaps, err := tally.EmptySegmentGaps(plan.earlierComplete)
+	if err != nil {
+		return err
+	}
+
+	for _, g := range gaps {
+		_, _ = fmt.Fprintf(out, "gap: %s: %d\n", g.What, g.N)
+
+		if hint, ok := laneConversionGapHints[g.What]; ok {
+			_, _ = fmt.Fprintf(out, "  what to do: %s\n", hint)
+		}
+	}
+
+	if len(gaps) > 0 {
+		return errors.NewProcessingError("the store needs %d kinds of record numbered or filled, which this build cannot do; nothing was recorded", len(gaps))
+	}
+
+	if opts.dryRun {
+		_, _ = fmt.Fprintf(out, "dry run: would record conversion segment %d, empty, from position %d at best block %s at height %d; nothing was written\n",
+			plan.header.Segment, plan.header.First, tip.Hash, tip.Height)
+
+		return nil
+	}
+
+	seg, err := finishEmptyManifest(opts.manifest, plan.header)
+	if err != nil {
+		return err
+	}
+
+	if err = src.InsertLaneConversionSegment(ctx, seg); err != nil {
+		return err
+	}
+
+	if err = sameBestBlock(ctx, src, tip, "recording the segment"); err != nil {
+		return err
+	}
+
+	digest := tally.Digest(seg)
+
+	if err = src.CompleteLaneConversionSegment(ctx, seg.ID, digest); err != nil {
+		return err
+	}
+
+	_, _ = fmt.Fprintf(out, "recorded conversion segment %d complete: empty, from position %d, best block %s at height %d, manifest %s, audit digest %s; took %s\n",
+		seg.ID, seg.First, tip.Hash, tip.Height, seg.ManifestDigest, digest, time.Since(started).Round(time.Second))
+	_, _ = fmt.Fprintln(out, "restart every teranode process: each decides at start whether lane input is strict")
+
+	return nil
+}
+
+// laneConversionGapHints says what an operator can do about a gap this build cannot fill. A gap
+// with no hint needs a later build's conversion, which numbers records or fills slots and copies.
+var laneConversionGapHints = map[audit.Count]string{
+	audit.BlocksGap:            "a main-chain block's mined step has not run, so it has no rows yet; start teranode so the mined step writes the block's rows, stop it, and run again",
+	audit.CoverBlockZero:       "seeded records name block ID 0, which the audit cannot check against a block's rows; this build cannot complete a seeded store",
+	audit.CoverCoinbase:        "a coinbase stored before coinbases took lane 254 is listed by no row; this build cannot complete the store",
+	audit.OwnCoinbaseElsewhere: "a coinbase stored before coinbases took lane 254 is listed by no row; this build cannot complete the store",
+	audit.OwnConversionLane:    "records hold conversion lane 255 positions that no complete segment assigned; this build cannot complete the store",
+	audit.BlocksBefore:         "more than genesis has no rows below the first block with rows, so the store holds blocks from before shadow; it needs the numbering conversion of a later build",
+}
+
+// sameBestBlock fails when the best block is no longer tip, which means teranode is running.
+func sameBestBlock(ctx context.Context, src audit.HeaderSource, tip audit.Tip, during string) error {
+	after, err := audit.BestTip(ctx, src)
+	if err != nil {
+		return err
+	}
+
+	if after != tip {
+		return errors.NewProcessingError("the best block moved from %s at %d to %s at %d during %s, so teranode is running; stop it and run again", tip.Hash, tip.Height, after.Hash, after.Height, during)
+	}
+
+	return nil
+}

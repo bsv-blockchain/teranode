@@ -169,3 +169,70 @@ func (r laneAuditRows) LaneMapRows(_ context.Context, blockID uint32) ([]lane.Ma
 
 	return rows, nil
 }
+
+// A store written at shadow by its own creates, spends and mined step needs nothing numbered, so
+// an empty segment may complete it. A record created mined below the checkpoint stores no copy of
+// its parents' positions, and one created without a position, as at off, holds none: both block it.
+func TestAuditLaneCoverageOfAStoreSyncedAtShadowUtxoset(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newLaneCopyStore(t)
+
+	mined := utxo.MinedBlockInfo{BlockID: 11, BlockHeight: 100, OnLongestChain: true}
+	parent := mkTx(t, 2, 5_000)
+	_, err := s.Create(ctx, parent, 100, utxo.WithLanePosition(lane.Pack(3, 5)), utxo.WithParentLanePositions([]uint64{lane.Pack(2, 1)}))
+	require.NoError(t, err)
+
+	child := childOf(t, parent, 0)
+	_, _, err = s.SpendAndCreate(ctx, child, 101, utxo.WithLanePosition(lane.Pack(3, 6)), utxo.WithParentLanePositions([]uint64{lane.Pack(3, 5)}))
+	require.NoError(t, err)
+	_, err = s.SetMinedMulti(ctx, append(hashes(parent), hashes(child)...), mined)
+	require.NoError(t, err)
+
+	dsn, ok := storeDSNs.Load(s)
+	require.True(t, ok)
+	storeURL, err := url.Parse(dsn.(string))
+	require.NoError(t, err)
+
+	pool, err := OpenLaneAuditPool(ctx, storeURL)
+	require.NoError(t, err)
+	t.Cleanup(pool.Close)
+
+	gaps := func() (*audit.Tally, []audit.Gap) {
+		tally, err := AuditLaneCoverage(ctx, pool, audit.NewChain([]audit.Block{{ID: 1, Height: 0}, {ID: 11, Height: 100, MinedSet: true}}, 0), LaneAuditTables, nil)
+		require.NoError(t, err)
+
+		_, err = audit.Compare(ctx, laneAuditRows{11: {3: {5, 6, 7}}}, tally, 0)
+		require.NoError(t, err)
+
+		found, err := tally.EmptySegmentGaps(false)
+		require.NoError(t, err)
+
+		return tally, found
+	}
+
+	tally, found := gaps()
+	require.Empty(t, found, "counts %v", tally.Counts)
+	require.Positive(t, tally.Counts[audit.JournalWithPosition], "the spend's journal row was read")
+	require.Positive(t, tally.Counts[audit.CoverCovered])
+
+	belowCheckpoint := mkTx(t, 1, 6_000)
+	_, err = s.Create(ctx, belowCheckpoint, 100, utxo.WithLanePosition(lane.Pack(3, 7)),
+		utxo.WithParentLanePositions([]uint64{lane.Pack(2, 2)}), utxo.WithMinedBlockInfo(mined))
+	require.NoError(t, err)
+
+	tally, found = gaps()
+	require.Equal(t, []audit.Gap{{What: audit.ParentsMissing, N: 1}}, found, "counts %v", tally.Counts)
+
+	unpositioned := mkTx(t, 1, 7_000)
+	_, err = s.Create(ctx, unpositioned, 102)
+	require.NoError(t, err)
+
+	tally, found = gaps()
+	require.Equal(t, []audit.Gap{
+		{What: audit.OwnNone, N: 1},
+		{What: audit.ParentsMissing, N: 2},
+		{What: audit.CoverNoOwn, N: 1},
+		{What: audit.CoinWithoutPosition, N: 1},
+	}, found, "counts %v", tally.Counts)
+}

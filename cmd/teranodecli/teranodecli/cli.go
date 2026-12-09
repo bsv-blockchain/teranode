@@ -72,6 +72,7 @@ var commandHelp = map[string]string{
 	"audit-mined-set":         "List blocks stored with mined_set true whose transactions lack the block id or are still locked (read-only; remedy is a resync)",
 	"prepare-lane-schema":     "Install the UTXO store's lane columns, empty, at lane migration step off (node must be stopped)",
 	laneAuditCommand:          "Count the UTXO store's lane positions and check the main chain's lane map rows list them (read-only, node must be stopped; see --help)",
+	laneConversionCommand:     "Record the historical lane conversion complete for a store synced at shadow, after a full audit (node must be stopped; see --help)",
 	"free-spent-output":       "Free one output still spent by a transaction the UTXO store has no record of (the error 78 stall; see --help)",
 	"trim-external-txs":       "Convert the aerospike store's large-transaction files below the checkpoint to outputs-only files, dropping data outputs nothing can spend (node must be stopped; see --help)",
 	"rewrite-body-records":    "Rewrite the aerospike store's records below the checkpoint without their transaction body, as a create there writes now (node must be stopped; see --help)",
@@ -85,6 +86,7 @@ var commandLongHelp = map[string]string{
 	"audit-mined-set":      minedSetAuditLongHelp,
 	"prepare-lane-schema":  laneSchemaLongHelp,
 	laneAuditCommand:       laneAuditLongHelp,
+	laneConversionCommand:  laneConversionLongHelp,
 	"free-spent-output":    freeSpentOutputLongHelp,
 	"trim-external-txs":    trimExternalTxsLongHelp,
 	"rewrite-body-records": rewriteBodyRecordsLongHelp,
@@ -526,6 +528,8 @@ func Start(args []string, version, commit string) {
 		cmd.Execute = laneSchemaExecute(logger, tSettings, os.Stdout)
 	case laneAuditCommand:
 		cmd.Execute = laneAuditExecute(logger, tSettings, registerLaneAuditFlags(cmd.FlagSet), os.Stdout)
+	case laneConversionCommand:
+		cmd.Execute = laneConversionExecute(logger, tSettings, registerLaneConversionFlags(cmd.FlagSet), os.Stdout)
 	case "free-spent-output":
 		cmd.Execute = freeSpentOutputExecute(logger, tSettings, registerFreeSpentOutputFlags(cmd.FlagSet), os.Stdout)
 	case "trim-external-txs":

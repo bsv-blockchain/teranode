@@ -1,0 +1,344 @@
+package teranodecli
+
+import (
+	"bytes"
+	"context"
+	"flag"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/services/blockchain"
+	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
+	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lane/audit"
+	"github.com/stretchr/testify/require"
+)
+
+// laneConversionHarness is a real blockchain store holding genesis and two blocks whose rows list
+// lane 3 positions 5 and 6, and a scan that finds one record in each, as a store synced at shadow.
+type laneConversionHarness struct {
+	*minedSetAuditHarness
+	first, second uint32
+	dir           string
+}
+
+// laneConversionStores numbers the harness's databases, so no two share one.
+var laneConversionStores atomic.Int64
+
+func newLaneConversionHarness(t *testing.T) *laneConversionHarness {
+	t.Helper()
+
+	h := newMinedSetAuditHarness(t)
+
+	// A database of its own, so tests do not share one in-memory store.
+	name := fmt.Sprintf("/conversion-%s-%d", strings.ReplaceAll(t.Name(), "/", "-"), laneConversionStores.Add(1))
+	chainStore, err := blockchainsql.New(ulogger.TestLogger{}, &url.URL{Scheme: "sqlitememory", Path: name}, h.settings)
+	require.NoError(t, err)
+
+	h.chain = chainStore
+
+	c := &laneConversionHarness{minedSetAuditHarness: h, dir: t.TempDir()}
+	_, c.first = h.storeBlock(true, true)
+	_, c.second = h.storeBlock(true, true)
+	c.addRows(c.first, 5)
+	c.addRows(c.second, 6)
+
+	return c
+}
+
+func (c *laneConversionHarness) addRows(blockID uint32, position uint64) {
+	rows, err := lane.BuildMapRows(3, roaringOf(position))
+	require.NoError(c.t, err)
+	require.NoError(c.t, c.chain.InsertLaneMapRows(c.ctx, blockID, rows))
+}
+
+// scan finds the covered records, then each extra record.
+func (c *laneConversionHarness) scan(extra ...audit.Record) laneAuditScan {
+	return func(_ context.Context, chain *audit.Chain) (*audit.Tally, error) {
+		tally := audit.NewTally(chain)
+		tally.Scope = []string{"test store"}
+		tally.Add(audit.Record{Kind: "test", Own: lane.Pack(3, 5), BlockIDs: []uint32{c.first}, Parents: audit.ParentsPresent})
+		tally.Add(audit.Record{Kind: "test", Own: lane.Pack(3, 6), BlockIDs: []uint32{c.second}, Parents: audit.ParentsPresent})
+
+		for _, r := range extra {
+			tally.Add(r)
+		}
+
+		return tally, nil
+	}
+}
+
+func (c *laneConversionHarness) run(src laneConversionChain, scan laneAuditScan, manifest string, dryRun bool) (string, error) {
+	var out bytes.Buffer
+	err := runLaneConversion(c.ctx, src, scan, laneConversionOptions{manifest: filepath.Join(c.dir, manifest), dryRun: dryRun, samples: 5}, &out)
+
+	return out.String(), err
+}
+
+func (c *laneConversionHarness) segments() []lane.ConversionSegment {
+	segs, err := c.chain.LaneConversionSegments(c.ctx)
+	require.NoError(c.t, err)
+
+	return segs
+}
+
+// finished is what every process reads at its next start.
+func (c *laneConversionHarness) finished() bool {
+	client, err := blockchain.NewLocalClient(ulogger.TestLogger{}, c.settings, c.chain, nil, nil)
+	require.NoError(c.t, err)
+
+	done, err := client.LaneConversionFinished(c.ctx)
+	require.NoError(c.t, err)
+
+	return done
+}
+
+// A store synced at shadow with nothing to fill gets one empty segment at its best block, recorded
+// complete, so the next start is strict. A second run finds it complete and records nothing.
+func TestRunLaneConversionCompletesACoveredStore(t *testing.T) {
+	c := newLaneConversionHarness(t)
+	require.False(t, c.finished())
+
+	out, err := c.run(c.chain, c.scan(), "m1", false)
+	require.NoError(t, err, out)
+	require.Contains(t, out, "recorded conversion segment 1 complete: empty, from position 2")
+
+	segs := c.segments()
+	require.Len(t, segs, 1)
+	require.Equal(t, lane.BackfillFirstPosition, segs[0].First)
+	require.Equal(t, lane.BackfillFirstPosition-1, segs[0].Last)
+	require.Equal(t, c.second, segs[0].SourceTipBlockID)
+	require.True(t, c.finished(), "the next start reads the conversion finished")
+
+	out, err = c.run(c.chain, c.scan(), "m2", false)
+	require.NoError(t, err, out)
+	require.Contains(t, out, "already complete")
+	require.Len(t, c.segments(), 1, "nothing more recorded")
+
+	_, err = os.Stat(filepath.Join(c.dir, "m2"))
+	require.True(t, os.IsNotExist(err), "and no manifest written")
+}
+
+// A dry run, a fault and every kind of gap write nothing: no manifest, no segment. A gap the
+// operator can clear says how.
+func TestRunLaneConversionRefusesWithoutWriting(t *testing.T) {
+	cases := []struct {
+		name    string
+		extra   func(first uint32) []audit.Record
+		dryRun  bool
+		wantErr string
+		wantOut string
+	}{
+		{name: "dry run", dryRun: true, wantOut: "dry run: would record conversion segment 1"},
+		{name: "a record without a position", extra: func(first uint32) []audit.Record {
+			return []audit.Record{{Kind: "test", Own: lane.None, BlockIDs: []uint32{first}, Parents: audit.ParentsPresent}}
+		},
+			wantErr: "numbered or filled", wantOut: "gap: " + string(audit.OwnNone)},
+		{name: "a missing parent copy", extra: func(uint32) []audit.Record {
+			return []audit.Record{{Kind: "test", Own: lane.Pack(3, 7), Parents: audit.ParentsMissing}}
+		},
+			wantErr: "numbered or filled", wantOut: "gap: " + string(audit.ParentsMissing)},
+		{name: "a seeded record", extra: func(uint32) []audit.Record {
+			return []audit.Record{{Kind: "test", Own: lane.Pack(3, 8), BlockIDs: []uint32{0}, Parents: audit.ParentsPresent}}
+		},
+			wantErr: "numbered or filled", wantOut: "this build cannot complete a seeded store"},
+		// Position 9 is in no row of the first block, so the record is a fault.
+		{name: "a fault", extra: func(first uint32) []audit.Record {
+			return []audit.Record{{Kind: "test", Own: lane.Pack(3, 9), BlockIDs: []uint32{first}, Parents: audit.ParentsPresent}}
+		},
+			wantErr: "found 1 faults"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newLaneConversionHarness(t)
+
+			var extra []audit.Record
+			if tc.extra != nil {
+				extra = tc.extra(c.first)
+			}
+
+			out, err := c.run(c.chain, c.scan(extra...), "m", tc.dryRun)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr, out)
+			} else {
+				require.NoError(t, err, out)
+			}
+
+			require.Contains(t, out, tc.wantOut)
+			require.Empty(t, c.segments())
+			require.False(t, c.finished())
+
+			_, err = os.Stat(filepath.Join(c.dir, "m"))
+			require.True(t, os.IsNotExist(err), "no manifest written")
+		})
+	}
+}
+
+// A main-chain block stored but not yet through its mined step has no rows; completion waits for
+// it and says how to clear it.
+func TestRunLaneConversionRefusesABlockWithoutRows(t *testing.T) {
+	c := newLaneConversionHarness(t)
+	c.storeBlock(false, true)
+
+	out, err := c.run(c.chain, c.scan(), "m", false)
+	require.ErrorContains(t, err, "numbered or filled", out)
+	require.Contains(t, out, "gap: "+string(audit.BlocksGap))
+	require.Contains(t, out, "start teranode so the mined step writes the block's rows, stop it, and run again")
+	require.Empty(t, c.segments())
+}
+
+// failingChain fails one write, as a run killed at that point leaves the store.
+type failingChain struct {
+	*blockchainsql.SQL
+	failInsert, failComplete bool
+	afterInsert              func()
+}
+
+func (f *failingChain) InsertLaneConversionSegment(ctx context.Context, seg lane.ConversionSegment) error {
+	if f.failInsert {
+		return errors.NewStorageError("killed before the segment was recorded")
+	}
+
+	err := f.SQL.InsertLaneConversionSegment(ctx, seg)
+	if f.afterInsert != nil {
+		f.afterInsert()
+	}
+
+	return err
+}
+
+func (f *failingChain) CompleteLaneConversionSegment(ctx context.Context, segment uint32, digest chainhash.Hash) error {
+	if f.failComplete {
+		return errors.NewStorageError("killed before the segment was completed")
+	}
+
+	return f.SQL.CompleteLaneConversionSegment(ctx, segment, digest)
+}
+
+// A run stopped after its manifest, or after recording its segment, is finished by the next run
+// with the same manifest: the same segment, completed once. A new manifest path at the same best
+// block records the same segment too, since an empty manifest's digest depends only on its header.
+func TestRunLaneConversionResumesAfterAKill(t *testing.T) {
+	for _, kill := range []string{"after the manifest", "after the segment"} {
+		t.Run(kill, func(t *testing.T) {
+			c := newLaneConversionHarness(t)
+			chain := c.chain
+			failing := &failingChain{SQL: chain, failInsert: kill == "after the manifest", failComplete: kill == "after the segment"}
+
+			out, err := c.run(failing, c.scan(), "m", false)
+			require.ErrorContains(t, err, "killed", out)
+			require.False(t, c.finished())
+
+			out, err = c.run(chain, c.scan(), "m", false)
+			require.NoError(t, err, out)
+			require.Contains(t, out, "recorded conversion segment 1 complete")
+			require.Len(t, c.segments(), 1)
+			require.True(t, c.finished())
+		})
+	}
+
+	c := newLaneConversionHarness(t)
+	chain := c.chain
+
+	_, err := c.run(&failingChain{SQL: chain, failComplete: true}, c.scan(), "lost", false)
+	require.Error(t, err)
+
+	out, err := c.run(chain, c.scan(), "new", false)
+	require.NoError(t, err, out)
+	require.Len(t, c.segments(), 1, "the same segment, recorded from a new manifest")
+}
+
+// When the best block moved after a run recorded its segment but before it completed it, the
+// stale segment stays incomplete: the old manifest is refused, and a new one records a second
+// empty segment at the same first position, which completes.
+func TestRunLaneConversionAppendsAfterTheTipMoved(t *testing.T) {
+	c := newLaneConversionHarness(t)
+	chain := c.chain
+
+	_, err := c.run(&failingChain{SQL: chain, failComplete: true}, c.scan(), "m1", false)
+	require.Error(t, err)
+
+	_, third := c.storeBlock(true, true)
+	c.addRows(third, 10)
+
+	out, err := c.run(chain, c.scan(), "m1", false)
+	require.ErrorContains(t, err, "give a new --manifest path", out)
+
+	out, err = c.run(chain, c.scan(), "m2", false)
+	require.NoError(t, err, out)
+
+	segs := c.segments()
+	require.Len(t, segs, 2)
+	require.Equal(t, uint32(2), segs[1].ID)
+	require.Equal(t, segs[0].First, segs[1].First, "an empty segment uses no position")
+	require.Equal(t, third, segs[1].SourceTipBlockID)
+	require.True(t, c.finished())
+}
+
+// A newest segment that assigned positions and is not complete belongs to a numbering run this
+// build cannot finish, so the run refuses before it scans.
+func TestRunLaneConversionRefusesAnUnfinishedNumbering(t *testing.T) {
+	c := newLaneConversionHarness(t)
+	require.NoError(t, c.chain.InsertLaneConversionSegment(c.ctx, lane.ConversionSegment{ID: 1, First: 2, PrefixLast: 4, Last: 4}))
+
+	scanned := false
+	out, err := c.run(c.chain, func(context.Context, *audit.Chain) (*audit.Tally, error) {
+		scanned = true
+		return nil, nil
+	}, "m", false)
+	require.ErrorContains(t, err, "assigned positions 2 to 4 and is not complete", out)
+	require.False(t, scanned)
+	require.Len(t, c.segments(), 1)
+}
+
+// A block stored during the scan means teranode is running: nothing is recorded.
+func TestRunLaneConversionRefusesWhenTheTipMoves(t *testing.T) {
+	c := newLaneConversionHarness(t)
+	scan := c.scan()
+
+	out, err := c.run(c.chain, func(ctx context.Context, chain *audit.Chain) (*audit.Tally, error) {
+		c.storeBlock(true, true)
+		return scan(ctx, chain)
+	}, "m", false)
+	require.ErrorContains(t, err, "the best block moved", out)
+	require.Empty(t, c.segments())
+
+	// A block stored while the segment is recorded: the segment stays, not complete.
+	c = newLaneConversionHarness(t)
+	out, err = c.run(&failingChain{SQL: c.chain, afterInsert: func() { c.storeBlock(true, true) }}, c.scan(), "m", false)
+	require.ErrorContains(t, err, "the best block moved", out)
+	require.Len(t, c.segments(), 1)
+	require.False(t, c.finished())
+}
+
+// The command scans the whole store: every partition, every utxoset table, from genesis.
+func TestWholeStoreAuditFlags(t *testing.T) {
+	f := wholeStoreAuditFlags(3, 7)
+	require.Zero(t, *f.fromHeight)
+	require.Zero(t, *f.fromPartition)
+	require.Zero(t, *f.partitions)
+	require.Equal(t, 3, *f.workers)
+	require.Equal(t, 7, *f.samples)
+
+	defaults := registerLaneAuditFlags(flag.NewFlagSet("audit", flag.ContinueOnError))
+	require.Equal(t, *defaults.tables, *f.tables)
+}
+
+// The command needs a manifest unless it only counts, and takes no arguments.
+func TestLaneConversionExecuteChecksItsFlags(t *testing.T) {
+	fs := flag.NewFlagSet(laneConversionCommand, flag.ContinueOnError)
+	f := registerLaneConversionFlags(fs)
+	execute := laneConversionExecute(ulogger.TestLogger{}, nil, f, &bytes.Buffer{})
+
+	require.ErrorContains(t, execute([]string{"x"}), "takes no arguments")
+	require.ErrorContains(t, execute(nil), "needs --manifest")
+}

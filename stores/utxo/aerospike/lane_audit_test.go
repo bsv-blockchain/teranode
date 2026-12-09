@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/stores/blob/memory"
@@ -170,4 +171,92 @@ func TestAuditLaneCoverageRefusesBadPartitions(t *testing.T) {
 		_, err := teranode_aerospike.AuditLaneCoverage(context.Background(), nil, "test", "txmeta", chain, teranode_aerospike.LaneAuditOptions{Partitions: partitions})
 		require.ErrorContains(t, err, "out of range or listed twice", "partitions %v", partitions)
 	}
+}
+
+// A store written at shadow by its own creates, spends and mined step needs nothing numbered, so an
+// empty segment may complete it. A conflict restore unspends and spends again without the
+// spender's position, which leaves the slot empty and blocks completion.
+func TestAuditLaneCoverageOfAStoreSyncedAtShadow(t *testing.T) {
+	tSettings := test.CreateBaseTestSettings(t)
+	client, _, ctx, cleanup, sharedURL := initAerospikeWithURL(t, tSettings, ulogger.TestLogger{}, nil)
+	t.Cleanup(cleanup)
+
+	set := fmt.Sprintf("lanecomplete%d", time.Now().UnixNano()%1_000_000_000)
+
+	storeURL := *sharedURL
+	query := storeURL.Query()
+	query.Set("set", set)
+	storeURL.RawQuery = query.Encode()
+
+	store, err := teranode_aerospike.New(ctx, ulogger.TestLogger{}, tSettings, &storeURL)
+	require.NoError(t, err)
+	store.SetExternalStore(memory.New())
+	store.LeaveSharedClientOpenOnClose()
+
+	parent := laneParent(t, 61, 2)
+	_, err = store.Create(ctx, parent, 100, utxo.WithLanePosition(lane.Pack(3, 5)), utxo.WithParentLanePositions([]uint64{lane.Pack(2, 1)}))
+	require.NoError(t, err)
+
+	child := laneChild(t, parent, 0, 1)
+	_, err = store.Create(ctx, child, 101, utxo.WithLanePosition(lane.Pack(3, 6)), utxo.WithParentLanePositions([]uint64{lane.Pack(3, 5)}))
+	require.NoError(t, err)
+
+	spends, err := store.SpendWithLanePosition(ctx, child, 101, lane.Pack(3, 6), utxo.IgnoreFlags{})
+	require.NoError(t, err)
+
+	_, err = store.SetMinedMulti(ctx, []*chainhash.Hash{parent.TxIDChainHash(), child.TxIDChainHash()}, utxo.MinedBlockInfo{BlockID: 11, BlockHeight: 100, OnLongestChain: true})
+	require.NoError(t, err)
+
+	partitions := make([]int, 4096)
+	for i := range partitions {
+		partitions[i] = i
+	}
+
+	namespace, _ := teranode_aerospike.LaneAuditTarget(&storeURL)
+
+	gaps := func() (*audit.Tally, []audit.Gap) {
+		tally, err := teranode_aerospike.AuditLaneCoverage(ctx, client, namespace, set,
+			audit.NewChain([]audit.Block{{ID: 1, Height: 0}, {ID: 11, Height: 100, MinedSet: true}}, 0),
+			teranode_aerospike.LaneAuditOptions{Partitions: partitions, Workers: 8})
+		require.NoError(t, err)
+
+		_, err = audit.Compare(ctx, laneAuditRowSource{11: {3: {5, 6}}}, tally, 0)
+		require.NoError(t, err)
+
+		found, err := tally.EmptySegmentGaps(false)
+		require.NoError(t, err)
+
+		return tally, found
+	}
+
+	tally, found := gaps()
+	require.Empty(t, found, "counts %v", tally.Counts)
+	require.Equal(t, int64(2), tally.Counts[audit.SlotPosition], "both spent slots hold the spender's position")
+	require.Equal(t, int64(2), tally.Counts[audit.CoverCovered])
+
+	// The conflict restore: unspend, then spend again without the spender's position.
+	require.NoError(t, store.Unspend(ctx, spends))
+	_, err = store.Spend(ctx, child, 101)
+	require.NoError(t, err)
+
+	tally, found = gaps()
+	require.Equal(t, []audit.Gap{{What: audit.SlotEmpty, N: 2}}, found, "counts %v", tally.Counts)
+}
+
+// laneAuditRowSource lists, per block ID, the positions in each lane that the block's map rows hold.
+type laneAuditRowSource map[uint32]map[uint8][]uint64
+
+func (r laneAuditRowSource) LaneMapRows(_ context.Context, blockID uint32) ([]lane.MapRow, error) {
+	var rows []lane.MapRow
+
+	for l, positions := range r[blockID] {
+		built, err := lane.BuildMapRows(l, roaring64.BitmapOf(positions...))
+		if err != nil {
+			return nil, err
+		}
+
+		rows = append(rows, built...)
+	}
+
+	return rows, nil
 }

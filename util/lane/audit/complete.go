@@ -1,0 +1,116 @@
+package audit
+
+import (
+	"crypto/sha256"
+	"fmt"
+	"io"
+	"sort"
+
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/util/lane"
+)
+
+// emptySegmentAccepts are the counts a store may hold and still complete a conversion segment that
+// assigns nothing: every record already carries what readers at rows need. Every other count must
+// be zero, so a count added later blocks completion until someone decides it is safe.
+var emptySegmentAccepts = map[Count]bool{
+	OwnLane: true, OwnCoinbaseLane: true,
+	ParentsNotApplicable: true, ParentsPresent: true,
+	SlotPosition: true, SlotCheckpoint: true, SlotFrozen: true,
+	// Readers take a page's position from its master, which the audit checks.
+	PageWithOwn: true, PageWithoutOwn: true,
+	CoinWithPosition: true, JournalWithPosition: true,
+	CoverUnmined: true, CoverOffMain: true, CoverQueued: true, CoverCovered: true,
+	BlocksWithRows: true,
+}
+
+// Gap is a count that keeps a store from completing an empty conversion segment, and how many.
+type Gap struct {
+	What Count
+	N    int64
+}
+
+// EmptySegmentGaps returns every count that keeps the store from completing a conversion segment
+// that assigns no position, by name. None means the store is complete as it stands. Two counts
+// are accepted only in part: one main-chain block below the first with rows, which is genesis,
+// since its coinbase has no position, and records in conversion lane 255 when an earlier segment
+// is complete, since that segment's audit covered them. It fails for a walk that did not start at
+// genesis, because blocks below it were never checked.
+func (t *Tally) EmptySegmentGaps(earlierSegmentComplete bool) ([]Gap, error) {
+	if t.chain == nil || t.chain.FromHeight != 0 {
+		return nil, errors.NewProcessingError("an empty conversion segment needs the whole main chain walked from height 0")
+	}
+
+	var gaps []Gap
+
+	for c, n := range t.Counts {
+		if n == 0 || emptySegmentAccepts[c] {
+			continue
+		}
+
+		if c == BlocksBefore && n == 1 {
+			continue
+		}
+
+		if c == OwnConversionLane && earlierSegmentComplete {
+			continue
+		}
+
+		gaps = append(gaps, Gap{What: c, N: n})
+	}
+
+	sort.Slice(gaps, func(i, j int) bool { return gaps[i].What < gaps[j].What })
+
+	return gaps, nil
+}
+
+// digestVersion starts every audit digest, so a later change to what it covers changes every
+// digest rather than colliding with an old one.
+const digestVersion = "teranode lane conversion audit 1\n"
+
+// Digest identifies this audit of a conversion segment: SHA-256 over the segment's bounds, source
+// tip and manifest digest, then the tally's counts, record kinds, lanes and scope, each sorted. It
+// leaves out timings and samples, so auditing the same frozen store again gives the same digest.
+func (t *Tally) Digest(seg lane.ConversionSegment) chainhash.Hash {
+	h := sha256.New()
+
+	_, _ = io.WriteString(h, digestVersion)
+	_, _ = fmt.Fprintf(h, "segment %d first %d prefix_last %d last %d tip %d %s manifest %s\n",
+		seg.ID, seg.First, seg.PrefixLast, seg.Last, seg.SourceTipBlockID, seg.SourceTipHash, seg.ManifestDigest)
+
+	counts := make([]string, 0, len(t.Counts))
+	for c, n := range t.Counts {
+		if n != 0 {
+			counts = append(counts, fmt.Sprintf("count %s %d\n", c, n))
+		}
+	}
+
+	kinds := make([]string, 0, len(t.Kinds))
+	for k, n := range t.Kinds {
+		kinds = append(kinds, fmt.Sprintf("kind %s %d\n", k, n))
+	}
+
+	lanes := make([]string, 0, len(t.Lanes))
+	for l, n := range t.Lanes {
+		lanes = append(lanes, fmt.Sprintf("lane %03d %d\n", l, n))
+	}
+
+	scope := make([]string, 0, len(t.Scope))
+	for _, s := range t.Scope {
+		scope = append(scope, fmt.Sprintf("scope %s\n", s))
+	}
+
+	for _, lines := range [][]string{counts, kinds, lanes, scope} {
+		sort.Strings(lines)
+
+		for _, l := range lines {
+			_, _ = io.WriteString(h, l)
+		}
+	}
+
+	var out chainhash.Hash
+	copy(out[:], h.Sum(nil))
+
+	return out
+}
