@@ -359,20 +359,23 @@ func TestOverflowJoinerWaitsItsOwnTime(t *testing.T) {
 	require.NoError(t, err)
 }
 
-// TestOverflowShortOfTimeIsNotAFailedRead checks that a read a lookup started with little of its time
-// left, which runs out, does not mark the row failed, while one given half a lookup's time does.
-func TestOverflowShortOfTimeIsNotAFailedRead(t *testing.T) {
+// TestOverflowTimedOutReadIsNotAFailedRead checks that a read that runs out of time, short or long,
+// does not mark the row failed, so the next lookup tries it again, while a store's refusal does.
+func TestOverflowTimedOutReadIsNotAFailedRead(t *testing.T) {
 	rows := holed(t, 3, 1, 100)
 
-	var slow atomic.Bool
+	var slow, refuse atomic.Bool
 
 	slow.Store(true)
 
 	o := NewOverflow(0, func(ctx context.Context, _ uint32) ([]MapRow, error) {
-		if slow.Load() {
+		switch {
+		case slow.Load():
 			<-ctx.Done()
 
 			return nil, ctx.Err()
+		case refuse.Load():
+			return nil, errors.NewServiceError("the blockchain service is down")
 		}
 
 		return rows, nil
@@ -381,8 +384,11 @@ func TestOverflowShortOfTimeIsNotAFailedRead(t *testing.T) {
 	full, err := loadRow(1, rows[0])
 	require.NoError(t, err)
 
-	_, err = o.row(full.spilledCopy(), 20*time.Millisecond)
-	require.Error(t, err)
+	for _, wait := range []time.Duration{20 * time.Millisecond, 200 * time.Millisecond} {
+		_, err = o.row(full.spilledCopy(), wait)
+		require.Error(t, err)
+	}
+
 	require.Zero(t, o.Stats().Failures)
 
 	slow.Store(false)
@@ -393,11 +399,11 @@ func TestOverflowShortOfTimeIsNotAFailedRead(t *testing.T) {
 	other, err := loadRow(2, rows[0])
 	require.NoError(t, err)
 
-	slow.Store(true)
+	refuse.Store(true)
 
-	_, err = o.row(other.spilledCopy(), overflowLookupTimeout/2)
+	_, err = o.row(other.spilledCopy(), time.Second)
 	require.Error(t, err)
-	require.Equal(t, uint64(1), o.Stats().Failures, "a store that cannot answer in half a lookup's time failed the read")
+	require.Equal(t, uint64(1), o.Stats().Failures, "the store refused the read")
 }
 
 // TestOverflowRemembersFailuresPastItsBound checks that a full table of failed rows still holds a new

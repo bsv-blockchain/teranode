@@ -21,9 +21,10 @@ import (
 // tests the cached bitmap until the cache drops it for rows read since. Rows are insert-only, so a
 // cached bitmap never goes stale.
 //
-// A read that fails answers "cannot judge" (ViaUnread): never settled, never taken. The row is not
-// read again for up to overflowRetryAfter while the bounded table of failures holds it, so a
-// blockchain service that is down costs about one failed read per row, not one per parent.
+// A read that fails answers "cannot judge" (ViaUnread): never settled, never taken. A row the store
+// refused, or whose rows do not match its entry, is not read again for up to overflowRetryAfter while
+// the bounded table of failures holds it, so a blockchain service that refuses costs about one failed
+// read per row, not one per parent. A read that times out is tried again by the next lookup.
 
 // OverflowRead reads every map row of a block, as the blockchain client's LaneMapRows does.
 type OverflowRead func(ctx context.Context, blockID uint32) ([]MapRow, error)
@@ -203,9 +204,9 @@ func (o *Overflow) row(r *indexRow, wait time.Duration) (*indexRow, error) {
 }
 
 // load reads r's block's rows and parses r's, holding a read permit until the block's rows can go.
-// failed is whether the store failed the read: not when the wait for a permit ran out, nor when a
-// read given less than half a lookup's time ran out of it, since a caller short of time says nothing
-// of the store. A lookup's first read gets nearly all of overflowLookupTimeout.
+// failed is whether the row should be taken as failed: the store answered with an error before the
+// deadline, or its rows do not match r. A read that ran out of time is never failed, since whose time
+// ran out, the caller's or the store's, cannot be told.
 func (o *Overflow) load(r *indexRow, wait time.Duration) (row *indexRow, failed bool, err error) {
 	ctx, cancel := context.WithTimeout(context.Background(), wait)
 	defer cancel()
@@ -218,21 +219,18 @@ func (o *Overflow) load(r *indexRow, wait time.Duration) (row *indexRow, failed 
 
 	defer func() { <-o.reads }()
 
-	row, err = o.parse(ctx, r)
-	if err != nil && ctx.Err() != nil && wait < overflowLookupTimeout/2 {
-		return nil, false, err
+	rows, err := o.read(ctx, r.blockID)
+	if err != nil {
+		return nil, ctx.Err() == nil, errors.NewProcessingError("lane index: reading block %d's rows for its lane %d row %d", r.blockID, r.lane, r.first, err)
 	}
+
+	row, err = pick(r, rows)
 
 	return row, err != nil, err
 }
 
-// parse reads r's block's rows and parses r's.
-func (o *Overflow) parse(ctx context.Context, r *indexRow) (*indexRow, error) {
-	rows, err := o.read(ctx, r.blockID)
-	if err != nil {
-		return nil, errors.NewProcessingError("lane index: reading block %d's rows for its lane %d row %d", r.blockID, r.lane, r.first, err)
-	}
-
+// pick parses r's row from its block's rows.
+func pick(r *indexRow, rows []MapRow) (*indexRow, error) {
 	for _, mr := range rows {
 		if mr.Lane != r.lane || mr.First != r.first {
 			continue
