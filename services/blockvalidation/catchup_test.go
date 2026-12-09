@@ -159,7 +159,6 @@ func TestCatchupGetBlockHeaders(t *testing.T) {
 			Return([]*model.BlockHeader{bestBlockHeader}, []*model.BlockHeaderMeta{{Height: 0, ID: 0}}, nil).Maybe()
 
 		// Mock GetBlockExists for any header to return false
-		suite.MockBlockchain.On("GetBlockExists", mock.Anything, mock.Anything).Return(false, nil).Maybe()
 
 		httpmock.ActivateNonDefault(util.HTTPClient())
 		defer httpmock.DeactivateAndReset()
@@ -3592,13 +3591,12 @@ func AssertCircuitBreakerState(t *testing.T, server *Server, peerID string, expe
 // Checkpoint Validation and Common Ancestor Tests
 // ============================================================================
 
-// A header window from our locator ends on checkpoint 15, which catch-up then verifies; a window
-// that reaches checkpoint 15's height on another block is refused. A peer that starts elsewhere, as
-// on a fork, gets at least the setting's window, so it is not cut short of the checkpoint on every retry.
+// A header window from our locator at 12 ends on checkpoint 15, which catch-up then verifies. A peer
+// that starts elsewhere, as on a fork, gets at least the setting's window, so it is not cut short of
+// the checkpoint on every retry.
 func TestCatchupHeaderWindow_EndsAtTheCheckpointFromOurLocator(t *testing.T) {
 	blocks := testhelpers.CreateTestBlockChain(t, 20)
-	fork := testhelpers.CreateTestBlocksWithPrev(t, 2, blocks[10].Header.Hash())  // our 11' and 12'
-	other := testhelpers.CreateTestBlocksWithPrev(t, 9, blocks[10].Header.Hash()) // a peer's 11" to 19", without checkpoint 15
+	fork := testhelpers.CreateTestBlocksWithPrev(t, 2, blocks[10].Header.Hash()) // our 11' and 12'
 	checkpoint15Hash := blocks[15].Header.Hash()
 
 	headersOf := func(chain ...[]*model.Block) []*model.BlockHeader {
@@ -3614,7 +3612,6 @@ func TestCatchupHeaderWindow_EndsAtTheCheckpointFromOurLocator(t *testing.T) {
 
 	type window struct {
 		tip        *model.BlockHeader // our tip, at height 12
-		utxoHeight uint32             // where the locator starts: 12, or lower when the UTXO store lags
 		locator    []*chainhash.Hash
 		served     []*model.BlockHeader // what the peer serves, oldest first; its last is the target
 		maxHeaders int                  // the setting, when not 0
@@ -3629,7 +3626,10 @@ func TestCatchupHeaderWindow_EndsAtTheCheckpointFromOurLocator(t *testing.T) {
 			CatchupOperationTimeout: 30,
 		})
 		t.Cleanup(suite.Cleanup)
-		t.Cleanup(func() { suite.MockBlockchain.AssertExpectations(t) })
+		t.Cleanup(func() {
+			suite.MockBlockchain.AssertExpectations(t)
+			suite.MockUTXOStore.AssertExpectations(t)
+		})
 
 		if w.maxHeaders > 0 {
 			suite.Server.settings.BlockValidation.CatchupMaxAccumulatedHeaders = w.maxHeaders
@@ -3644,29 +3644,11 @@ func TestCatchupHeaderWindow_EndsAtTheCheckpointFromOurLocator(t *testing.T) {
 		}
 
 		target := &model.Block{Header: w.served[len(w.served)-1], Height: 19}
-		locatorStart := w.tip
-
-		if w.utxoHeight < 12 {
-			locatorStart = blocks[w.utxoHeight].Header
-
-			// Replace the suite's "not mocked" default, which would otherwise answer first.
-			calls := suite.MockBlockchain.ExpectedCalls[:0]
-			for _, call := range suite.MockBlockchain.ExpectedCalls {
-				if call.Method != "GetBlockByHeight" {
-					calls = append(calls, call)
-				}
-			}
-
-			suite.MockBlockchain.ExpectedCalls = calls
-			suite.MockBlockchain.On("GetBlockByHeight", mock.Anything, w.utxoHeight).Return(blocks[w.utxoHeight], nil)
-		}
-
 		suite.MockBlockchain.On("GetBestBlockHeader", mock.Anything).Return(w.tip, &model.BlockHeaderMeta{Height: 12, ID: 12}, nil)
-		suite.MockBlockchain.On("GetBlockLocator", mock.Anything, locatorStart.Hash(), w.utxoHeight).Return(w.locator, nil)
+		suite.MockBlockchain.On("GetBlockLocator", mock.Anything, w.tip.Hash(), uint32(12)).Return(w.locator, nil)
 		suite.MockBlockchain.On("GetBlockExists", mock.Anything, target.Header.Hash()).Return(false, nil)
 		suite.MockBlockchain.On("GetBlockExists", mock.Anything, mock.Anything).Return(false, nil).Maybe()
-		suite.MockBlockchain.On("GetBlockHeader", mock.Anything, mock.Anything).Return(nil, nil, errors.NewNotFoundError("not found")).Maybe()
-		suite.MockUTXOStore.On("GetBlockHeight").Return(w.utxoHeight).Maybe()
+		suite.MockUTXOStore.On("GetBlockHeight").Return(uint32(12))
 
 		var headerBytes []byte
 		for _, header := range w.served {
@@ -3684,10 +3666,9 @@ func TestCatchupHeaderWindow_EndsAtTheCheckpointFromOurLocator(t *testing.T) {
 
 	tipLocator := []*chainhash.Hash{blocks[12].Header.Hash(), blocks[11].Header.Hash(), blocks[10].Header.Hash(), blocks[8].Header.Hash(), blocks[4].Header.Hash(), blocks[0].Header.Hash()}
 	forkLocator := []*chainhash.Hash{fork[1].Header.Hash(), fork[0].Header.Hash(), blocks[10].Header.Hash(), blocks[8].Header.Hash(), blocks[4].Header.Hash(), blocks[0].Header.Hash()}
-	utxoLocator := []*chainhash.Hash{blocks[9].Header.Hash(), blocks[8].Header.Hash(), blocks[7].Header.Hash(), blocks[5].Header.Hash(), blocks[1].Header.Hash(), blocks[0].Header.Hash()}
 
 	t.Run("peer serves from our tip", func(t *testing.T) {
-		result, server, err := run(t, window{tip: blocks[12].Header, utxoHeight: 12, locator: tipLocator, served: headersOf(blocks[12:])})
+		result, server, err := run(t, window{tip: blocks[12].Header, locator: tipLocator, served: headersOf(blocks[12:])})
 		require.NoError(t, err)
 
 		require.True(t, result.PartialSuccess, "the window stops short of the target")
@@ -3705,7 +3686,7 @@ func TestCatchupHeaderWindow_EndsAtTheCheckpointFromOurLocator(t *testing.T) {
 	})
 
 	t.Run("our tip is on a fork off the peer's heavier chain", func(t *testing.T) {
-		result, _, err := run(t, window{tip: fork[1].Header, utxoHeight: 12, locator: forkLocator, served: headersOf(blocks[10:])})
+		result, _, err := run(t, window{tip: fork[1].Header, locator: forkLocator, served: headersOf(blocks[10:])})
 		require.NoError(t, err)
 
 		require.True(t, result.ReachedTarget, "the window reaches the peer's tip past checkpoint 15")
@@ -3713,34 +3694,11 @@ func TestCatchupHeaderWindow_EndsAtTheCheckpointFromOurLocator(t *testing.T) {
 	})
 
 	t.Run("on a fork with a setting below the checkpoint window", func(t *testing.T) {
-		result, _, err := run(t, window{tip: fork[1].Header, utxoHeight: 12, locator: forkLocator, served: headersOf(blocks[10:]), maxHeaders: 3})
+		result, _, err := run(t, window{tip: fork[1].Header, locator: forkLocator, served: headersOf(blocks[10:]), maxHeaders: 3})
 		require.NoError(t, err)
 
 		require.Len(t, result.Headers, 4, "the window is the larger checkpoint window, blocks 10 to 13")
 		require.Equal(t, "Memory limit reached (4 headers)", result.StopReason, "a window short of checkpoint 15 does not claim to reach it")
-	})
-
-	// With the UTXO store at 9 the locator starts below our tip at 12' and the peer serves from it.
-	t.Run("from a lagging UTXO height, the window ends on checkpoint 15", func(t *testing.T) {
-		result, _, err := run(t, window{tip: fork[1].Header, utxoHeight: 9, locator: utxoLocator, served: headersOf(blocks[9:])})
-		require.NoError(t, err)
-
-		require.Len(t, result.Headers, 7, "blocks 9 to checkpoint 15")
-		require.Equal(t, checkpoint15Hash, result.Headers[len(result.Headers)-1].Hash())
-	})
-
-	t.Run("a fork from between the UTXO height and our tip, without checkpoint 15, is refused at its height", func(t *testing.T) {
-		result, server, err := run(t, window{tip: fork[1].Header, utxoHeight: 9, locator: utxoLocator, served: headersOf(blocks[9:11], other)})
-
-		require.Error(t, err)
-		require.True(t, errors.Is(err, errors.ErrNetworkInvalidResponse), "the peer is charged with an invalid response: %v", err)
-		require.Equal(t, "Checkpoint violation", result.StopReason)
-
-		// Catch-up's own call, the route production takes, charges the peer too.
-		err = server.fetchHeaders(t.Context(), &CatchupContext{blockUpTo: &model.Block{Header: other[8].Header, Height: 19}, peerID: "test-peer-id", baseURL: "http://test-peer"})
-		require.True(t, errors.Is(err, errors.ErrNetworkInvalidResponse), "%v", err)
-		require.False(t, isLocalProcessingFault(err), "catch-up's wrapper does not make it a local fault")
-		require.False(t, isLocalCatchupFault(err), "catch-up charges it to the peer")
 	})
 }
 
@@ -4548,6 +4506,38 @@ func TestSecretMiningSurvivesATipThatMovesDown(t *testing.T) {
 	// Re-reading here would see 95, find the ancestor at 99 above it, and abort.
 	require.NoError(t, server.checkSecretMining(context.Background(), catchupCtx),
 		"a tip that moved down after the ancestor was chosen must not discard the catchup")
+}
+
+// A deep fork whose offered prefix is no heavier than our chain is reported as secret mining, unless
+// the header window ended on the next hardcoded checkpoint: that prefix is the chain consensus requires.
+func TestSecretMining_WindowThatEndsOnACheckpointIsNotSecretMining(t *testing.T) {
+	blocks := testhelpers.CreateTestBlockChain(t, 3)
+
+	for _, endsOnCheckpoint := range []bool{false, true} {
+		server, _, _, cleanup := setupTestCatchupServer(t)
+		server.settings.BlockValidation.SecretMiningThreshold = 100
+
+		err := server.checkSecretMining(t.Context(), &CatchupContext{
+			blockUpTo:           blocks[2],
+			commonAncestorHash:  blocks[0].Header.Hash(),
+			commonAncestorMeta:  &model.BlockHeaderMeta{Height: 800, ChainWork: big.NewInt(800).Bytes()},
+			commonAncestorIndex: 0,
+			bestBlockMeta:       &model.BlockHeaderMeta{Height: 1000, ChainWork: big.NewInt(1_000_000).Bytes()},
+			headersFetchResult: &catchup.Result{
+				Headers:          []*model.BlockHeader{blocks[0].Header, blocks[1].Header, blocks[2].Header},
+				EndsOnCheckpoint: endsOnCheckpoint,
+			},
+		})
+
+		cleanup()
+
+		if endsOnCheckpoint {
+			require.NoError(t, err, "a window that ends on its checkpoint is not secret mining")
+			continue
+		}
+
+		require.Error(t, err, "a deep fork no heavier than ours is secret mining")
+	}
 }
 
 type validatedProgressReport struct {

@@ -417,6 +417,10 @@ func TestCatchup_MultiIterationWindowEndsAtTheCheckpoint(t *testing.T) {
 func catchUpInTwoBatches(t *testing.T, numHeaders int, prepare func(*Server, []*model.BlockHeader)) (*Server, []*model.BlockHeader, *catchup.Result, int) {
 	server, mockBlockchainClient, mockUTXOStore, cleanup := setupTestCatchupServer(t)
 	t.Cleanup(cleanup)
+	t.Cleanup(func() {
+		mockBlockchainClient.AssertExpectations(t)
+		mockUTXOStore.AssertExpectations(t)
+	})
 
 	allHeaders := testhelpers.CreateTestHeaders(t, numHeaders)
 	if prepare != nil {
@@ -429,9 +433,6 @@ func catchUpInTwoBatches(t *testing.T, numHeaders int, prepare func(*Server, []*
 	mockBlockchainClient.On("GetBlockExists", mock.Anything, targetBlock.Header.Hash()).Return(false, nil).Once()
 	mockBlockchainClient.On("GetBestBlockHeader", mock.Anything).Return(allHeaders[0], &model.BlockHeaderMeta{Height: 0}, nil)
 	mockBlockchainClient.On("GetBlockLocator", mock.Anything, allHeaders[0].Hash(), uint32(0)).Return([]*chainhash.Hash{allHeaders[0].Hash()}, nil)
-	mockBlockchainClient.On("GetBlockExists", mock.Anything, mock.Anything).Return(false, nil).Maybe()
-	mockBlockchainClient.On("GetBlockHeader", mock.Anything, allHeaders[0].Hash()).Return(allHeaders[0], &model.BlockHeaderMeta{Height: 0}, nil).Maybe()
-	mockBlockchainClient.On("GetBlockHeader", mock.Anything, mock.Anything).Return(nil, nil, errors.NewNotFoundError("block not found")).Maybe()
 
 	httpmock.ActivateNonDefault(util.HTTPClient())
 	t.Cleanup(httpmock.DeactivateAndReset)

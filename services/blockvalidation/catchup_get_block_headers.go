@@ -218,6 +218,7 @@ func (u *Server) catchupGetBlockHeaders(ctx context.Context, blockUpTo *model.Bl
 	reachedTarget := false
 	stoppedOnCap := false
 	stoppedOnCheckpoint := false
+	startsAtLocator := false
 	stopReason := ""
 
 	// Iterate until we reach the target or chain tip
@@ -408,11 +409,16 @@ func (u *Server) catchupGetBlockHeaders(ctx context.Context, blockUpTo *model.Bl
 
 		// A window that ends at a checkpoint is counted from our locator height, so it reaches the
 		// checkpoint only when the peer starts at our locator's first entry. A peer that starts
-		// anywhere else, as on a fork, would stop short of it on every retry, so it gets at least
-		// the setting's window.
-		if iteration == 1 && windowEndsAtCheckpoint && !blockHeaders[0].Hash().IsEqual(locatorHashes[0]) {
-			windowEndsAtCheckpoint = false
-			maxAccumulatedHeaders = max(maxAccumulatedHeaders, u.settings.BlockValidation.CatchupMaxAccumulatedHeaders)
+		// anywhere else (on a fork, or below or above that entry on our own chain) could stop short
+		// of it on every retry, so it gets at least the setting's window. The netted route keeps
+		// the checkpoint window, as before: it refuses a window without a verified checkpoint.
+		if iteration == 1 && windowEndsAtCheckpoint {
+			startsAtLocator = blockHeaders[0].Hash().IsEqual(locatorHashes[0])
+
+			if !startsAtLocator && !model.NettedRouteAt(u.settings, u.utxoStore, bestBlockMeta.Height+1) {
+				windowEndsAtCheckpoint = false
+				maxAccumulatedHeaders = max(maxAccumulatedHeaders, u.settings.BlockValidation.CatchupMaxAccumulatedHeaders)
+			}
 		}
 
 		// Validate headers batch (checkpoint validation) and proof of work
@@ -538,10 +544,11 @@ func (u *Server) catchupGetBlockHeaders(ctx context.Context, blockUpTo *model.Bl
 		u.logger.Warnf("[catchup][%s] stopped after %d iterations without reaching target", chainTipHash.String(), iteration)
 	}
 
-	// A window that stopped on its checkpoint starts at our locator's first entry (the fork check
-	// above), so its last header is at that checkpoint's height and must be the checkpoint. A peer
-	// that serves another block there is refused, at any fork depth.
-	if stoppedOnCheckpoint {
+	// A window that stopped on its checkpoint and starts at our locator's first entry has its last
+	// header at that checkpoint's height, so it must be the checkpoint. A peer that serves another
+	// block there is refused, at any fork depth.
+	endsOnCheckpoint := stoppedOnCheckpoint && startsAtLocator
+	if endsOnCheckpoint {
 		if err := checkWindowEndsOnCheckpoint(u.settings.ChainCfgParams.Checkpoints, locatorHeight, allCatchupHeaders); err != nil {
 			if circuitBreaker != nil {
 				circuitBreaker.RecordFailure()
@@ -580,6 +587,7 @@ func (u *Server) catchupGetBlockHeaders(ctx context.Context, blockUpTo *model.Bl
 
 	result := catchup.CreateCatchupResultWithLocator(allCatchupHeaders, blockUpTo.Hash(), startHash, startHeight, startTime, baseURL, iteration, failedIterations, reachedTarget, stopReason, locatorHashes)
 	result.StoppedOnCap = stoppedOnCap
+	result.EndsOnCheckpoint = endsOnCheckpoint
 
 	return result, bestBlockHeader, nil
 }

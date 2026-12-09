@@ -115,6 +115,8 @@ func TestCatchupWindow_IsTheDistanceToTheNextCheckpoint(t *testing.T) {
 		{"aerospike, only the override hash set, which catch-up ignores", aerospike, 400, false, chainhash.Hash{}.String(), 0, false},
 		{"aerospike, only the override height set, which catch-up ignores", aerospike, 400, false, "", 700, false},
 		{"netting, quick validation off", netting, 400, true, "", 0, false},
+		{"netting, catch-up checkpoint overridden: the netted route ignores the override", netting, 400, false, chainhash.Hash{}.String(), 700, false},
+		{"a netting store off the netted route, quick validation off", nettingOffRoute{netting}, 400, true, "", 0, false},
 	} {
 		s.BlockValidation.QuickValidateBelowCheckpoint = !tc.quickOff
 		s.BlockValidation.CatchupCheckpointHash, s.BlockValidation.CatchupCheckpointHeight = tc.overrideHash, tc.overrideHeight

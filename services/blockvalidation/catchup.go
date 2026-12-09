@@ -1594,6 +1594,12 @@ func (u *Server) validateStoredTargetBelowCheckpoint(ctx context.Context, catchu
 func (u *Server) checkSecretMining(ctx context.Context, catchupCtx *CatchupContext) error {
 	u.logger.Debugf("[catchup][%s] Step 4: Checking for secret mining", catchupCtx.blockUpTo.Hash().String())
 
+	// A window that ends on the next hardcoded checkpoint offers the chain consensus requires up to
+	// that height, so a prefix of it no heavier than ours is not a withheld chain.
+	if catchupCtx.headersFetchResult != nil && catchupCtx.headersFetchResult.EndsOnCheckpoint {
+		return nil
+	}
+
 	// The headers the peer offers beyond the common ancestor form the candidate chain
 	// whose cumulative work we weigh against our local chain. Not yet filtered at this
 	// point, so slice directly after the common ancestor index.
@@ -2770,7 +2776,7 @@ func (u *Server) tryQuickValidation(ctx context.Context, block *model.Block, cat
 
 // quickValidates reports whether catch-up quick validates the block at height in this window: this
 // run verified a checkpoint at or above it. model.CatchupWindow sizes a window below the hardcoded
-// checkpoint to end at the next one; a peer chain short of it, or a fork, can leave none verified.
+// checkpoint to end at the next one; a peer chain short of it, or a peer that does not start at our locator, can leave none verified.
 func (c *CatchupContext) quickValidates(height uint32) bool {
 	return c.useQuickValidation && height <= c.highestCheckpointHeight
 }
