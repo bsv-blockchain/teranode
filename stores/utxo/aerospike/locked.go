@@ -60,10 +60,12 @@ func (s *Store) SetLocked(ctx context.Context, txHashes []chainhash.Hash, setVal
 // the longest chain removes the bin and unlocks the master in one write, so whichever lands second
 // sees the other. A record filtered out or not stored is skipped. Its pagination records are not
 // locked.
-func (s *Store) LockUnmined(ctx context.Context, txHashes []chainhash.Hash) ([]chainhash.Hash, error) {
+//
+// It reports which locked ones a fork block contains (forkMinedOf), from a second read.
+func (s *Store) LockUnmined(ctx context.Context, txHashes []chainhash.Hash) ([]chainhash.Hash, []chainhash.Hash, error) {
 	items, err := s.setLockedItems(ctx, txHashes, true, true)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	locked := make([]chainhash.Hash, 0, len(items))
@@ -74,7 +76,71 @@ func (s *Store) LockUnmined(ctx context.Context, txHashes []chainhash.Hash) ([]c
 		}
 	}
 
-	return locked, nil
+	forkMined, err := s.forkMinedOf(ctx, locked)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	return locked, forkMined, nil
+}
+
+// forkMinedReadKeys is how many masters one batch read of forkMinedOf asks for, under the server's
+// 5,000-key batch limit.
+const forkMinedReadKeys = 4_096
+
+// forkMinedOf reads, after their lock, which of the locked masters a block contains while they still
+// carry unminedSince: a block off the longest chain. It reads after the lock, so a fork block's mine
+// that landed before the lock is seen. A mine on the longest chain between the two clears
+// unminedSince, so that transaction is not reported.
+func (s *Store) forkMinedOf(ctx context.Context, locked []chainhash.Hash) ([]chainhash.Hash, error) {
+	var forkMined []chainhash.Hash
+
+	readPolicy := aerospike.NewBatchReadPolicy()
+	bins := []string{fields.BlockIDs.String(), fields.UnminedSince.String()}
+
+	for start := 0; start < len(locked); start += forkMinedReadKeys {
+		chunk := locked[start:min(start+forkMinedReadKeys, len(locked))]
+		records := make([]aerospike.BatchRecordIfc, len(chunk))
+
+		for i := range chunk {
+			key, err := aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySourceInternal(&chunk[i], 0))
+			if err != nil {
+				return nil, errors.NewProcessingError("[LockUnmined] key for %s", chunk[i], err)
+			}
+
+			records[i] = aerospike.NewBatchRead(readPolicy, key, bins)
+		}
+
+		policy, err := s.deadlineBatchPolicy(ctx)
+		if err != nil {
+			return nil, errors.NewContextCanceledError("[LockUnmined] no time left to read %d locked records", len(chunk), err)
+		}
+
+		if err := s.batchOperate(policy, records); err != nil {
+			return nil, errors.NewStorageError("[LockUnmined] reading the blocks of %d locked records", len(chunk), err)
+		}
+
+		for i, r := range records {
+			rec := r.BatchRec()
+			if rec.Err != nil {
+				if isKeyNotFound(rec.Err) {
+					continue
+				}
+
+				return nil, errors.NewStorageError("[LockUnmined] reading the blocks of %s", chunk[i], rec.Err)
+			}
+
+			if rec.Record == nil || rec.Record.Bins[fields.UnminedSince.String()] == nil {
+				continue
+			}
+
+			if ids, ok := rec.Record.Bins[fields.BlockIDs.String()].([]interface{}); ok && len(ids) > 0 {
+				forkMined = append(forkMined, chunk[i])
+			}
+		}
+	}
+
+	return forkMined, nil
 }
 
 // setLockedItems sends one batch item per hash through the locked batcher and waits for them.

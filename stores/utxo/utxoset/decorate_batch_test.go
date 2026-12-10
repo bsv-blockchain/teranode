@@ -196,11 +196,19 @@ func TestLockUnmined(t *testing.T) {
 		return got.Locked
 	}
 
+	lockUnminedBoth := func(t *testing.T, tx *bt.Tx) ([]chainhash.Hash, []chainhash.Hash) {
+		t.Helper()
+
+		got, forkMined, err := s.LockUnmined(ctx, []chainhash.Hash{*tx.TxIDChainHash()})
+		require.NoError(t, err)
+
+		return got, forkMined
+	}
+
 	lockUnmined := func(t *testing.T, tx *bt.Tx) []chainhash.Hash {
 		t.Helper()
 
-		got, err := s.LockUnmined(ctx, []chainhash.Hash{*tx.TxIDChainHash()})
-		require.NoError(t, err)
+		got, _ := lockUnminedBoth(t, tx)
 
 		return got
 	}
@@ -208,7 +216,9 @@ func TestLockUnmined(t *testing.T) {
 	t.Run("unmined is locked, then a mine releases it", func(t *testing.T) {
 		tx := create(t)
 
-		require.Equal(t, []chainhash.Hash{*tx.TxIDChainHash()}, lockUnmined(t, tx))
+		got, forkMined := lockUnminedBoth(t, tx)
+		require.Equal(t, []chainhash.Hash{*tx.TxIDChainHash()}, got)
+		require.Empty(t, forkMined, "no block contains it")
 		require.True(t, locked(t, tx))
 
 		mine(t, tx, true)
@@ -224,17 +234,21 @@ func TestLockUnmined(t *testing.T) {
 	})
 
 	t.Run("mined on a fork only is locked", func(t *testing.T) {
-		tx := create(t)
+		tx, sibling := create(t), create(t)
 		mine(t, tx, false)
 
-		require.Len(t, lockUnmined(t, tx), 1)
+		got, forkMined, err := s.LockUnmined(ctx, []chainhash.Hash{*tx.TxIDChainHash(), *sibling.TxIDChainHash()})
+		require.NoError(t, err)
+		require.Len(t, got, 2)
+		require.Equal(t, []chainhash.Hash{*tx.TxIDChainHash()}, forkMined, "a fork block contains it, not its unmined sibling")
 		require.True(t, locked(t, tx))
 	})
 
 	t.Run("not stored is skipped", func(t *testing.T) {
-		got, err := s.LockUnmined(ctx, []chainhash.Hash{chainhash.HashH([]byte("absent"))})
+		got, forkMined, err := s.LockUnmined(ctx, []chainhash.Hash{chainhash.HashH([]byte("absent"))})
 		require.NoError(t, err)
 		require.Empty(t, got)
+		require.Empty(t, forkMined)
 	})
 
 	// lanesOn runs the running cap (lane positions kept) until the subtest ends.
@@ -298,7 +312,7 @@ func TestLockUnmined(t *testing.T) {
 
 			*c.hook = func() {
 				go func() {
-					got, err := s.LockUnmined(ctx, []chainhash.Hash{*tx.TxIDChainHash()})
+					got, _, err := s.LockUnmined(ctx, []chainhash.Hash{*tx.TxIDChainHash()})
 					if err != nil {
 						got = []chainhash.Hash{{}}
 					}
@@ -366,7 +380,7 @@ func BenchmarkLockUnmined(b *testing.B) {
 
 	b.Run("lock unmined", func(b *testing.B) {
 		for b.Loop() {
-			_, err := s.LockUnmined(ctx, hashes)
+			_, _, err := s.LockUnmined(ctx, hashes)
 			require.NoError(b, err)
 		}
 	})

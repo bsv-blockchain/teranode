@@ -334,7 +334,7 @@ func (stp *SubtreeProcessor) dropOverCap(ctx context.Context, roots []chainhash.
 
 	// The store locks only what the longest chain has not mined (LockUnmined), so a root a block
 	// mined meanwhile stays in the pool for that block's move to take, and its descendants with it.
-	lockedRoots, err := stp.utxoStore.LockUnmined(ctx, roots)
+	lockedRoots, _, err := stp.utxoStore.LockUnmined(ctx, roots)
 	if err != nil {
 		// What locked stays locked, as below.
 		prometheusRunningCapLockFailures.Inc()
@@ -348,47 +348,71 @@ func (stp *SubtreeProcessor) dropOverCap(ctx context.Context, roots []chainhash.
 		return
 	}
 
-	// A descendant the store skipped was mined on the longest chain, so its block also mined the
-	// root; that block's move takes both, so it leaves the pool here but is not kept as dropped.
-	descendants := stp.inAssemblyDescendantsOf(roots, nil)
-
-	lockedDescendants, err := stp.utxoStore.LockUnmined(ctx, descendants)
-	if err != nil {
-		// What locked stays locked: every one of them is unmined, and over the cap or spending one
-		// that is. They stay in the pool, and the next block's walk finds them again. A block that mines
-		// one unlocks it: setMined on the longest chain, or the longest-chain mark of a fork block a
-		// reorg makes best (the stores clear the lock with the marker while the cap runs).
-		prometheusRunningCapLockFailures.Inc()
-		stp.logger.Warnf("[runningCap] locking the %d pooled descendants of %d transactions over the cap failed, so they stay in the pool and the next block retries: %v", len(descendants), len(roots), err)
-
+	descendants, ok := stp.dropPooledDescendants(ctx, roots, roots, height)
+	if !ok {
 		return
 	}
 
-	all := make([]chainhash.Hash, 0, len(roots)+len(descendants))
-	all = append(all, roots...)
-	all = append(all, descendants...)
-
-	kept := make([]chainhash.Hash, 0, len(roots)+len(lockedDescendants))
-	kept = append(kept, roots...)
-	kept = append(kept, lockedDescendants...)
-
-	if err := stp.removeTxsFromSubtrees(ctx, all); err != nil {
-		// They are locked, and kept as dropped below, so no child joins them; the reset rebuilds the
-		// pool from the store, which skips them.
-		stp.logger.Errorf("[runningCap] taking %d locked transactions over the cap out of the pool failed, requesting a reset: %v", len(all), err)
-		stp.requestReset("runningCap")
-	}
-
 	stp.droppedMu.Lock()
-	for _, hash := range kept {
+	for _, hash := range roots {
 		stp.recordCapDropLocked(hash, height, true)
 	}
 	stp.droppedMu.Unlock()
 
 	prometheusRunningCapDropped.WithLabelValues(capDropOverCap).Add(float64(len(roots)))
+
+	stp.logger.Infof("[runningCap] locked and dropped %d transactions over the cap at height %d and %d pooled descendants, the first %s", len(roots), height, descendants, roots[0])
+}
+
+// dropPooledDescendants locks the pooled descendants of roots, takes them and pooledRoots out of
+// the pool, and keeps the locked descendants as dropped at height. It returns how many descendants
+// it found, or false when their lock failed: then they all stay in the pool, and the caller retries.
+// It walks every pooled transaction (inAssemblyDescendantsOf), on the processor goroutine.
+func (stp *SubtreeProcessor) dropPooledDescendants(ctx context.Context, roots, pooledRoots []chainhash.Hash, height uint32) (int, bool) {
+	// A descendant the store skipped was mined on the longest chain, so its block also mined the
+	// root; that block's move takes both, so it leaves the pool here but is not kept as dropped.
+	descendants := stp.inAssemblyDescendantsOf(roots, nil)
+
+	var lockedDescendants []chainhash.Hash
+
+	if len(descendants) != 0 {
+		var err error
+
+		lockedDescendants, _, err = stp.utxoStore.LockUnmined(ctx, descendants)
+		if err != nil {
+			// What locked stays locked: every one of them is unmined, and over the cap or spending one
+			// that is. They stay in the pool, and the caller retries. A block that mines one unlocks it:
+			// setMined on the longest chain, or the longest-chain mark of a fork block a reorg makes
+			// best (the stores clear the lock with the marker while the cap runs).
+			prometheusRunningCapLockFailures.Inc()
+			stp.logger.Warnf("[runningCap] locking the %d pooled descendants of %d dropped transactions failed, so they stay in the pool and are retried: %v", len(descendants), len(roots), err)
+
+			return 0, false
+		}
+	}
+
+	all := make([]chainhash.Hash, 0, len(pooledRoots)+len(descendants))
+	all = append(all, pooledRoots...)
+	all = append(all, descendants...)
+
+	if len(all) != 0 {
+		if err := stp.removeTxsFromSubtrees(ctx, all); err != nil {
+			// They are locked, and kept as dropped, so no child joins them; the reset rebuilds the
+			// pool from the store, which skips them.
+			stp.logger.Errorf("[runningCap] taking %d locked transactions out of the pool failed, requesting a reset: %v", len(all), err)
+			stp.requestReset("runningCap")
+		}
+	}
+
+	stp.droppedMu.Lock()
+	for _, hash := range lockedDescendants {
+		stp.recordCapDropLocked(hash, height, true)
+	}
+	stp.droppedMu.Unlock()
+
 	prometheusRunningCapDropped.WithLabelValues(capDropDescendant).Add(float64(len(descendants)))
 
-	stp.logger.Infof("[runningCap] locked and dropped %d transactions over the cap at height %d and %d pooled descendants, the first %s", len(roots), height, len(descendants), roots[0])
+	return len(descendants), true
 }
 
 // recordCapDropLocked keeps hash as dropped at height. The caller holds droppedMu.
@@ -518,10 +542,12 @@ func (stp *SubtreeProcessor) lockPendingCapDrops(ctx context.Context) {
 	}
 
 	pending := make([]chainhash.Hash, 0, stp.capPendingLock)
+	heights := make(map[chainhash.Hash]uint32, stp.capPendingLock)
 
 	for hash, d := range stp.capDropped {
 		if !d.locked {
 			pending = append(pending, hash)
+			heights[hash] = d.height
 		}
 	}
 	stp.droppedMu.Unlock()
@@ -530,12 +556,35 @@ func (stp *SubtreeProcessor) lockPendingCapDrops(ctx context.Context) {
 		return
 	}
 
-	locked, err := stp.utxoStore.LockUnmined(ctx, pending)
+	locked, forkMined, err := stp.utxoStore.LockUnmined(ctx, pending)
 	if err != nil {
 		prometheusRunningCapLockFailures.Inc()
 		stp.logger.Warnf("[runningCap] locking %d transactions kept out on arrival failed, the next dequeue or block retries: %v", len(pending), err)
 
 		return
+	}
+
+	// The validator creates a transaction locked on every output until block assembly takes its
+	// handoff, so a child of one kept out on arrival cannot be pooled ahead of it. A fork block's mine
+	// releases that lock early, so only for those is the pool walked for descendants to drop. One
+	// whose walk failed stays pending, and the next dequeue or block locks and walks again.
+	var walkAgain map[chainhash.Hash]struct{}
+
+	if len(forkMined) != 0 {
+		var height uint32
+		for _, hash := range forkMined {
+			height = max(height, heights[hash])
+		}
+
+		descendants, ok := stp.dropPooledDescendants(ctx, forkMined, nil, height)
+		if !ok {
+			walkAgain = make(map[chainhash.Hash]struct{}, len(forkMined))
+			for _, hash := range forkMined {
+				walkAgain[hash] = struct{}{}
+			}
+		} else if descendants != 0 {
+			stp.logger.Infof("[runningCap] %d transactions kept out on arrival were mined in a fork block; locked and dropped %d pooled descendants, the first parent %s", len(forkMined), descendants, forkMined[0])
+		}
 	}
 
 	stp.droppedMu.Lock()
@@ -563,6 +612,10 @@ func (stp *SubtreeProcessor) lockPendingCapDrops(ctx context.Context) {
 	}
 
 	for _, hash := range pending {
+		if _, again := walkAgain[hash]; again {
+			continue
+		}
+
 		if d, ok := stp.capDropped[hash]; ok && !d.locked {
 			stp.capDropped[hash] = capDrop{height: d.height, locked: true}
 			stp.capPendingLock--
@@ -597,7 +650,7 @@ func (stp *SubtreeProcessor) expireCapDrops(ctx context.Context, tip uint32) {
 		return
 	}
 
-	if _, err := stp.utxoStore.LockUnmined(ctx, expired); err != nil {
+	if _, _, err := stp.utxoStore.LockUnmined(ctx, expired); err != nil {
 		prometheusRunningCapLockFailures.Inc()
 		stp.logger.Warnf("[runningCap] locking %d expiring dropped transactions failed, so they are kept and the next block retries: %v", len(expired), err)
 

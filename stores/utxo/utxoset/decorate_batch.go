@@ -251,29 +251,47 @@ SELECT i.txid
    AND i.off_chain_since IS NOT NULL
    FOR UPDATE`
 
+// forkMinedSQL returns which of the listed transactions have a containment row at or above the
+// lookup floor ($2). It runs after lockUnminedIdentSQL in the same transaction, on transactions
+// that still carry the unmined marker, so a row it finds is a block off the longest chain. A
+// fork mine that releases the lock writes the identity row, so it either committed before the
+// row lock and is seen here, or waits for this transaction. The probe is the fenced LATERAL every
+// by-txid probe of tx_mined takes.
+const forkMinedSQL = `
+SELECT k.txid
+  FROM unnest($1::bytea[]) AS k(txid)
+ CROSS JOIN LATERAL (
+   SELECT 1
+     FROM tx_mined m
+    WHERE m.txid = k.txid
+      AND m.mined_height >= $2::int
+    LIMIT 1
+   OFFSET 0
+ ) AS c`
+
 // LockUnmined locks the listed transactions whose identity row carries the unmined marker, and
-// returns them. One with no identity row (mined and stamped, or not stored) or a clear marker is
-// skipped.
-func (s *Store) LockUnmined(ctx context.Context, txHashes []chainhash.Hash) ([]chainhash.Hash, error) {
+// returns them, with those a fork block contains. One with no identity row (mined and stamped, or
+// not stored) or a clear marker is skipped.
+func (s *Store) LockUnmined(ctx context.Context, txHashes []chainhash.Hash) ([]chainhash.Hash, []chainhash.Hash, error) {
 	if len(txHashes) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 
-	var locked []chainhash.Hash
+	var locked, forkMined []chainhash.Hash
 
 	err := withDeadlockRetry(ctx, "lock_unmined", func() error {
 		var err error
 
-		locked, err = s.lockUnminedOnce(ctx, txHashes)
+		locked, forkMined, err = s.lockUnminedOnce(ctx, txHashes)
 
 		return err
 	})
 
-	return locked, err
+	return locked, forkMined, err
 }
 
 // lockUnminedOnce is one attempt of LockUnmined, in one database transaction.
-func (s *Store) lockUnminedOnce(ctx context.Context, txHashes []chainhash.Hash) ([]chainhash.Hash, error) {
+func (s *Store) lockUnminedOnce(ctx context.Context, txHashes []chainhash.Hash) ([]chainhash.Hash, []chainhash.Hash, error) {
 	txids := make([][]byte, len(txHashes))
 	for i := range txHashes {
 		txids[i] = txHashes[i][:]
@@ -281,7 +299,7 @@ func (s *Store) lockUnminedOnce(ctx context.Context, txHashes []chainhash.Hash) 
 
 	dbTx, err := s.pool.Begin(ctx)
 	if err != nil {
-		return nil, errors.NewStorageError("[utxoset][LockUnmined] begin", err)
+		return nil, nil, errors.NewStorageError("[utxoset][LockUnmined] begin", err)
 	}
 
 	defer func() { _ = dbTx.Rollback(ctx) }()
@@ -291,25 +309,35 @@ func (s *Store) lockUnminedOnce(ctx context.Context, txHashes []chainhash.Hash) 
 	for _, g := range leafGroups(txids) {
 		hashes, err := queryTxids(ctx, dbTx, lockUnminedIdentSQL, g.leaf, g.txids)
 		if err != nil {
-			return nil, errors.NewStorageError("[utxoset][LockUnmined] ident", err)
+			return nil, nil, errors.NewStorageError("[utxoset][LockUnmined] ident", err)
 		}
 
 		unmined = append(unmined, hashes...)
 	}
 
 	if len(unmined) == 0 {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	if err := s.setLockedIn(ctx, dbTx, unmined, true); err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+
+	unminedIDs := make([][]byte, len(unmined))
+	for i := range unmined {
+		unminedIDs[i] = unmined[i][:]
+	}
+
+	forkMined, err := queryTxids(ctx, dbTx, forkMinedSQL, unminedIDs, s.lookupFloor())
+	if err != nil {
+		return nil, nil, errors.NewStorageError("[utxoset][LockUnmined] fork mined", err)
 	}
 
 	if err := dbTx.Commit(ctx); err != nil {
-		return nil, errors.NewStorageError("[utxoset][LockUnmined] commit", err)
+		return nil, nil, errors.NewStorageError("[utxoset][LockUnmined] commit", err)
 	}
 
-	return unmined, nil
+	return unmined, forkMined, nil
 }
 
 // setLockedDirect issues the update, and is what both the direct and the batched path end at.

@@ -1120,8 +1120,8 @@ func (m *MockUTXOStore) SetConflicting(ctx context.Context, txHashes []chainhash
 func (m *MockUTXOStore) SetLocked(ctx context.Context, txHashes []chainhash.Hash, setValue bool) error {
 	return nil
 }
-func (m *MockUTXOStore) LockUnmined(ctx context.Context, txHashes []chainhash.Hash) ([]chainhash.Hash, error) {
-	return txHashes, nil
+func (m *MockUTXOStore) LockUnmined(ctx context.Context, txHashes []chainhash.Hash) ([]chainhash.Hash, []chainhash.Hash, error) {
+	return txHashes, nil, nil
 }
 func (m *MockUTXOStore) BeginConflictIntent(ctx context.Context, intent utxo.ConflictIntent) error {
 	return nil

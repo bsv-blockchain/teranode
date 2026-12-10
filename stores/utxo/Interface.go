@@ -1038,8 +1038,10 @@ type Store interface {
 	// LockUnmined locks the transactions that are not mined on the longest chain, deciding per
 	// transaction in the same write, so a mine that lands first leaves the transaction unlocked.
 	// It returns the hashes it locked; one mined on the longest chain or not stored is skipped. A
-	// store that cannot decide it in the write returns an error and locks nothing.
-	LockUnmined(ctx context.Context, txHashes []chainhash.Hash) ([]chainhash.Hash, error)
+	// store that cannot decide it in the write returns an error and locks nothing. forkMined lists
+	// those of locked that a block off the longest chain contains: that block's mine released any
+	// lock the transaction had, so a child may have spent it before this call.
+	LockUnmined(ctx context.Context, txHashes []chainhash.Hash) (locked, forkMined []chainhash.Hash, err error)
 
 	// conflict-resolution write-ahead log (crash safety for ProcessConflicting /
 	// ReverseProcessConflicting — see #861)

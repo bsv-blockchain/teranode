@@ -1960,7 +1960,8 @@ func TestTxMetaCache_ForwardsLockUnmined(t *testing.T) {
 	c := newPerHashCache(t, Unallocated)
 	hashes := []chainhash.Hash{{1}, {2}}
 
-	locked, err := c.LockUnmined(t.Context(), hashes)
+	locked, forkMined, err := c.LockUnmined(t.Context(), hashes)
 	require.NoError(t, err)
 	require.Equal(t, hashes, locked)
+	require.Empty(t, forkMined)
 }

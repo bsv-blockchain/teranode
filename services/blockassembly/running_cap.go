@@ -265,7 +265,7 @@ func (b *BlockAssembler) finishReloadCap(ctx context.Context, r *reloadCap) erro
 	if len(r.toLock) > 0 {
 		// the store locks only what the longest chain has not mined; one mined since the read is not
 		// kept as dropped
-		locked, err := b.utxoStore.LockUnmined(ctx, r.toLock)
+		locked, _, err := b.utxoStore.LockUnmined(ctx, r.toLock)
 		if err != nil {
 			return errors.NewProcessingError("[loadUnminedTransactions] locking %d records the running cap skips", len(r.toLock), err)
 		}

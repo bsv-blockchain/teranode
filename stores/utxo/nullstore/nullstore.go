@@ -325,8 +325,8 @@ func (m *NullStore) SetLocked(ctx context.Context, txHashes []chainhash.Hash, se
 	return nil
 }
 
-func (m *NullStore) LockUnmined(ctx context.Context, txHashes []chainhash.Hash) ([]chainhash.Hash, error) {
-	return txHashes, nil
+func (m *NullStore) LockUnmined(ctx context.Context, txHashes []chainhash.Hash) ([]chainhash.Hash, []chainhash.Hash, error) {
+	return txHashes, nil, nil
 }
 
 func (m *NullStore) BeginConflictIntent(ctx context.Context, intent utxo.ConflictIntent) error {

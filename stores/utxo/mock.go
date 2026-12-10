@@ -378,12 +378,13 @@ func (m *MockUtxostore) SetLocked(ctx context.Context, txHashes []chainhash.Hash
 }
 
 // LockUnmined mocks locking the transactions not mined on the longest chain.
-func (m *MockUtxostore) LockUnmined(ctx context.Context, txHashes []chainhash.Hash) ([]chainhash.Hash, error) {
+func (m *MockUtxostore) LockUnmined(ctx context.Context, txHashes []chainhash.Hash) ([]chainhash.Hash, []chainhash.Hash, error) {
 	args := m.Called(ctx, txHashes)
 
 	locked, _ := args.Get(0).([]chainhash.Hash)
+	forkMined, _ := args.Get(1).([]chainhash.Hash)
 
-	return locked, args.Error(1)
+	return locked, forkMined, args.Error(2)
 }
 
 // BeginConflictIntent records the intent in memory: the conflict-resolution WAL is

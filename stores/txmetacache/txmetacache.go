@@ -1712,7 +1712,7 @@ func (t *TxMetaCache) SetLocked(ctx context.Context, txHashes []chainhash.Hash, 
 }
 
 // LockUnmined delegates to the wrapped store.
-func (t *TxMetaCache) LockUnmined(ctx context.Context, txHashes []chainhash.Hash) ([]chainhash.Hash, error) {
+func (t *TxMetaCache) LockUnmined(ctx context.Context, txHashes []chainhash.Hash) ([]chainhash.Hash, []chainhash.Hash, error) {
 	return t.utxoStore.LockUnmined(ctx, txHashes)
 }
 

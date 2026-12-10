@@ -48,9 +48,9 @@ type capPositionStore struct {
 }
 
 // LockUnmined locks through the SQL store's SetLocked, which has no conditional lock.
-func (s *capPositionStore) LockUnmined(ctx context.Context, hashes []chainhash.Hash) ([]chainhash.Hash, error) {
+func (s *capPositionStore) LockUnmined(ctx context.Context, hashes []chainhash.Hash) ([]chainhash.Hash, []chainhash.Hash, error) {
 	if s.lockFail != nil {
-		return nil, s.lockFail
+		return nil, nil, s.lockFail
 	}
 
 	var unmined []chainhash.Hash
@@ -62,10 +62,10 @@ func (s *capPositionStore) LockUnmined(ctx context.Context, hashes []chainhash.H
 	}
 
 	if err := s.Store.SetLocked(ctx, unmined, true); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	return unmined, nil
+	return unmined, nil, nil
 }
 
 func (s *capPositionStore) GetUnminedTxIterator() (utxo.UnminedTxIterator, error) {

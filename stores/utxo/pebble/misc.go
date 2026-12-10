@@ -190,8 +190,8 @@ func (s *Store) RemoveFromConflictingChildren(ctx context.Context, removals []ut
 }
 
 // LockUnmined is not supported and locks nothing.
-func (s *Store) LockUnmined(_ context.Context, _ []chainhash.Hash) ([]chainhash.Hash, error) {
-	return nil, errors.NewProcessingError("[LockUnmined] the pebble utxo store does not lock conditionally on the mined state")
+func (s *Store) LockUnmined(_ context.Context, _ []chainhash.Hash) ([]chainhash.Hash, []chainhash.Hash, error) {
+	return nil, nil, errors.NewProcessingError("[LockUnmined] the pebble utxo store does not lock conditionally on the mined state")
 }
 
 func (s *Store) SetLocked(ctx context.Context, txHashes []chainhash.Hash, value bool) error {

@@ -2,6 +2,7 @@ package subtreeprocessor
 
 import (
 	"context"
+	"encoding/binary"
 	"fmt"
 	"net/url"
 	"slices"
@@ -58,13 +59,15 @@ type capLockStore struct {
 	lockFirst int
 	// mined are mined on the longest chain, so LockUnmined skips them
 	mined map[chainhash.Hash]bool
+	// forkMined are contained in a fork block, so LockUnmined reports them when it locks them
+	forkMined map[chainhash.Hash]bool
 }
 
 func (s *capLockStore) failing() bool {
 	return s.fail != nil && (s.failAt == 0 || s.failAt == s.calls)
 }
 
-func (s *capLockStore) LockUnmined(_ context.Context, hashes []chainhash.Hash) ([]chainhash.Hash, error) {
+func (s *capLockStore) LockUnmined(_ context.Context, hashes []chainhash.Hash) ([]chainhash.Hash, []chainhash.Hash, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -75,10 +78,10 @@ func (s *capLockStore) LockUnmined(_ context.Context, hashes []chainhash.Hash) (
 			s.locked[hash] = true
 		}
 
-		return nil, s.fail
+		return nil, nil, s.fail
 	}
 
-	var locked []chainhash.Hash
+	var locked, forkMined []chainhash.Hash
 
 	for _, hash := range hashes {
 		if s.mined[hash] {
@@ -87,9 +90,13 @@ func (s *capLockStore) LockUnmined(_ context.Context, hashes []chainhash.Hash) (
 
 		s.locked[hash] = true
 		locked = append(locked, hash)
+
+		if s.forkMined[hash] {
+			forkMined = append(forkMined, hash)
+		}
 	}
 
-	return locked, nil
+	return locked, forkMined, nil
 }
 
 func (s *capLockStore) setMined(hash chainhash.Hash) {
@@ -570,6 +577,52 @@ func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) 
 		require.Empty(t, f.filter(capTx{grandchild, child, capFreshPosition + 5}), "a child of a held child is kept out too")
 	})
 
+	// A fork block's mine releases the validator's creation lock early, so a child can be pooled
+	// before its parent is kept out; only then is the pool walked for its descendants.
+	t.Run("strict, a fork-mined arrival's pooled descendants are dropped", func(t *testing.T) {
+		f := newCapFixture(t, true)
+		f.stp.RecordReloadCap(capTestTip, f.testCap(), nil)
+
+		forked, plain := capTxHash("fork-mined"), capTxHash("not-mined")
+		child, grandchild := capTxHash("child-of-fork-mined"), capTxHash("grandchild-of-fork-mined")
+		plainChild, other := capTxHash("child-of-not-mined"), capTxHash("unrelated")
+
+		f.pool(t,
+			capTx{child, forked, capFreshPosition},
+			capTx{grandchild, child, capFreshPosition + 1},
+			capTx{plainChild, plain, capFreshPosition + 2},
+			capTx{other, capTxHash("unrelated-parent"), capFreshPosition + 3},
+		)
+
+		require.Empty(t, f.filter(
+			capTx{forked, capTxHash("fork-mined-parent"), capOverPosition},
+			capTx{plain, capTxHash("not-mined-parent"), capOverPosition},
+		))
+
+		f.store.forkMined = map[chainhash.Hash]bool{forked: true}
+		dropped := promtestutil.ToFloat64(prometheusRunningCapDropped.WithLabelValues(capDropDescendant))
+
+		// the descendants' lock is the second call; it fails, so all stay and the arrival stays pending
+		f.store.failNextWith(errors.NewStorageError("lock refused"), 2, 0)
+		f.stp.lockPendingCapDrops(t.Context())
+		f.requireInPool(t, true, child, grandchild)
+		require.Equal(t, 1, f.stp.capPendingLock, "the fork-mined arrival is walked again")
+
+		f.store.failWith(nil)
+		f.stp.lockPendingCapDrops(t.Context())
+		require.Zero(t, f.stp.capPendingLock)
+		f.requireInPool(t, false, child, grandchild)
+		f.requireInPool(t, true, plainChild, other)
+		require.InDelta(t, 2, promtestutil.ToFloat64(prometheusRunningCapDropped.WithLabelValues(capDropDescendant))-dropped, 0)
+
+		for _, hash := range []chainhash.Hash{forked, plain, child, grandchild} {
+			require.True(t, f.store.isLocked(hash), "locked: %s", hash)
+			require.Contains(t, f.stp.capDropped, hash, "kept as dropped: %s", hash)
+		}
+
+		require.False(t, f.store.isLocked(plainChild), "a not-mined arrival's pool is not walked")
+	})
+
 	t.Run("shadow, count only", func(t *testing.T) {
 		f := newCapFixture(t, false)
 		f.stp.RecordReloadCap(capTestTip, f.testCap(), nil)
@@ -848,6 +901,39 @@ func BenchmarkRunningCapDrop(b *testing.B) {
 				b.StartTimer()
 
 				f.stp.dropOverCap(b.Context(), roots, capTestTip)
+			}
+		})
+	}
+}
+
+// BenchmarkRunningCapForkMinedWalk times the walk a fork-mined arrival triggers on the processor
+// goroutine: every pooled transaction is checked against the dropped parent.
+func BenchmarkRunningCapForkMinedWalk(b *testing.B) {
+	for _, size := range []int{1_000_000, 10_000_000} {
+		b.Run(fmt.Sprintf("pool %d", size), func(b *testing.B) {
+			f := newCapFixture(b, true)
+
+			const chunk = 100_000
+
+			for start := 0; start < size; start += chunk {
+				batch := make([]*utxo.UnminedTransaction, 0, chunk)
+
+				for i := start; i < min(start+chunk, size); i++ {
+					var hash, parent chainhash.Hash
+
+					binary.LittleEndian.PutUint64(hash[:], uint64(i)+1)    //nolint:gosec // a small index
+					binary.LittleEndian.PutUint64(parent[8:], uint64(i)+1) //nolint:gosec // a small index
+
+					batch = append(batch, &utxo.UnminedTransaction{Node: &subtreepkg.Node{Hash: hash, Fee: 1, SizeInBytes: 1}, TxInpoints: capInpoints(parent)})
+				}
+
+				require.NoError(b, f.stp.AddNodesDirectly(batch, true))
+			}
+
+			roots := []chainhash.Hash{capTxHash("fork-mined")}
+
+			for b.Loop() {
+				require.Empty(b, f.stp.inAssemblyDescendantsOf(roots, nil))
 			}
 		})
 	}

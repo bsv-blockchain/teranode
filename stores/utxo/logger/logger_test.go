@@ -299,11 +299,12 @@ func (m *MockStore) SetLocked(ctx context.Context, txHashes []chainhash.Hash, se
 	return args.Error(0)
 }
 
-func (m *MockStore) LockUnmined(ctx context.Context, txHashes []chainhash.Hash) ([]chainhash.Hash, error) {
+func (m *MockStore) LockUnmined(ctx context.Context, txHashes []chainhash.Hash) ([]chainhash.Hash, []chainhash.Hash, error) {
 	args := m.Called(ctx, txHashes)
 	locked, _ := args.Get(0).([]chainhash.Hash)
+	forkMined, _ := args.Get(1).([]chainhash.Hash)
 
-	return locked, args.Error(1)
+	return locked, forkMined, args.Error(2)
 }
 
 func (m *MockStore) BeginConflictIntent(ctx context.Context, intent utxo.ConflictIntent) error {
@@ -863,15 +864,16 @@ func TestSetLocked(t *testing.T) {
 	expectedErr := errors.NewError("set locked error")
 
 	mockStore.On("SetLocked", ctx, txHashes, setValue).Return(expectedErr)
-	mockStore.On("LockUnmined", ctx, txHashes).Return(txHashes[:1], expectedErr)
+	mockStore.On("LockUnmined", ctx, txHashes).Return(txHashes[:1], txHashes[1:], expectedErr)
 
 	err := store.SetLocked(ctx, txHashes, setValue)
 
 	assert.Equal(t, expectedErr, err)
 
-	locked, err := store.LockUnmined(ctx, txHashes)
+	locked, forkMined, err := store.LockUnmined(ctx, txHashes)
 
 	assert.Equal(t, txHashes[:1], locked)
+	assert.Equal(t, txHashes[1:], forkMined)
 	assert.Equal(t, expectedErr, err)
 	mockStore.AssertExpectations(t)
 }

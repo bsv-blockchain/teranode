@@ -157,11 +157,19 @@ func TestStore_LockUnmined(t *testing.T) {
 		require.NoError(t, err)
 	}
 
+	lockUnminedBoth := func(t *testing.T, hash *chainhash.Hash) ([]chainhash.Hash, []chainhash.Hash) {
+		t.Helper()
+
+		got, forkMined, err := store.LockUnmined(ctx, []chainhash.Hash{*hash})
+		require.NoError(t, err)
+
+		return got, forkMined
+	}
+
 	lockUnmined := func(t *testing.T, hash *chainhash.Hash) []chainhash.Hash {
 		t.Helper()
 
-		got, err := store.LockUnmined(ctx, []chainhash.Hash{*hash})
-		require.NoError(t, err)
+		got, _ := lockUnminedBoth(t, hash)
 
 		return got
 	}
@@ -178,7 +186,9 @@ func TestStore_LockUnmined(t *testing.T) {
 		tx := createTx(t)
 		hash := tx.TxIDChainHash()
 
-		require.Equal(t, []chainhash.Hash{*hash}, lockUnmined(t, hash))
+		got, forkMined := lockUnminedBoth(t, hash)
+		require.Equal(t, []chainhash.Hash{*hash}, got)
+		require.Empty(t, forkMined, "no block contains it")
 		require.True(t, recordLocked(t, client, store, hash, 0))
 		pagesUnlocked(t, hash)
 
@@ -218,7 +228,9 @@ func TestStore_LockUnmined(t *testing.T) {
 		hash := create(t)
 		mine(t, hash, false)
 
-		require.Len(t, lockUnmined(t, hash), 1)
+		got, forkMined := lockUnminedBoth(t, hash)
+		require.Len(t, got, 1)
+		require.Equal(t, []chainhash.Hash{*hash}, forkMined, "a fork block contains it")
 		require.True(t, recordLocked(t, client, store, hash, 0))
 		pagesUnlocked(t, hash)
 	})
@@ -293,7 +305,7 @@ func TestStore_LockUnmined(t *testing.T) {
 				go func() {
 					defer wg.Done()
 
-					_, err := store.LockUnmined(ctx, hashes[i:i+1])
+					_, _, err := store.LockUnmined(ctx, hashes[i:i+1])
 					require.NoError(t, err)
 				}()
 
@@ -366,7 +378,7 @@ func BenchmarkStore_LockUnmined(b *testing.B) {
 
 	b.Run("lock unmined", func(b *testing.B) {
 		for b.Loop() {
-			_, err := store.LockUnmined(ctx, hashes)
+			_, _, err := store.LockUnmined(ctx, hashes)
 			require.NoError(b, err)
 		}
 	})
