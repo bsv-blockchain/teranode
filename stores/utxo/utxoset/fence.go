@@ -61,6 +61,62 @@ func (s *Store) takeFenceShared(ctx context.Context, dbTx pgx.Tx) (fenceState, e
 	return fenceState{droppedFloor: floors.DroppedFloor, fence: floors.StampFence}, nil
 }
 
+// fenceFor is the fence a containment write runs under: the one the caller holds, when it
+// holds one, and otherwise the fence this transaction takes shared.
+func (s *Store) fenceFor(ctx context.Context, dbTx pgx.Tx, held *fenceState) (fenceState, error) {
+	if held != nil {
+		return *held, nil
+	}
+
+	return s.takeFenceShared(ctx, dbTx)
+}
+
+// holdFence takes the fence lock shared in a transaction of its own and returns the fence it
+// read and the release that ends that transaction. Its connection is held while the caller's
+// other transactions run on other connections, so at most a quarter of the pool may be held this
+// way at once (fenceHolderSlots): the rest serves those transactions, which never wait for a
+// second connection, so a full pool cannot stall them.
+func (s *Store) holdFence(ctx context.Context) (fenceState, func(), error) {
+	slots := s.fenceHolderSlots()
+
+	select {
+	case slots <- struct{}{}:
+	case <-ctx.Done():
+		return fenceState{}, nil, errors.NewStorageError("[utxoset][fence] wait to hold shared", ctx.Err())
+	}
+
+	dbTx, err := s.pool.Begin(ctx)
+	if err != nil {
+		<-slots
+
+		return fenceState{}, nil, errors.NewStorageError("[utxoset][fence] begin hold", err)
+	}
+
+	fence, err := s.takeFenceShared(ctx, dbTx)
+	if err != nil {
+		_ = dbTx.Rollback(context.WithoutCancel(ctx))
+		<-slots
+
+		return fenceState{}, nil, err
+	}
+
+	release := func() {
+		_ = dbTx.Rollback(context.WithoutCancel(ctx))
+		<-slots
+	}
+
+	return fence, release, nil
+}
+
+// fenceHolderSlots is the semaphore holdFence takes a slot of: a quarter of the pool, at least one.
+func (s *Store) fenceHolderSlots() chan struct{} {
+	s.fenceHoldersOnce.Do(func() {
+		s.fenceHolders = make(chan struct{}, max(1, int(s.pool.Config().MaxConns)/4))
+	})
+
+	return s.fenceHolders
+}
+
 // fencedRowsSQL counts the caller's transaction ids that have a row for one block. The height
 // is a scalar, so the planner reads one partition: a point read reached only by a replay or a
 // deep fork block.

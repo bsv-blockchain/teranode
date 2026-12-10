@@ -473,6 +473,22 @@ func (s *Store) recordMinedByLeaf(ctx context.Context, txids [][]byte, info utxo
 	groups := leafGroups(txids)
 	results := make([]leafResult, len(groups))
 
+	// With more than one leaf, the call holds the fence lock shared until every leaf has
+	// committed, so the pruner cannot raise the fence between two leaves' commits and leave a
+	// main-chain block half recorded below it, which no retry could finish.
+	var held *fenceState
+
+	if len(groups) > 1 {
+		fence, release, err := s.holdFence(ctx)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+
+		defer release()
+
+		held = &fence
+	}
+
 	g, gCtx := errgroup.WithContext(ctx)
 
 	for i, grp := range groups {
@@ -483,7 +499,7 @@ func (s *Store) recordMinedByLeaf(ctx context.Context, txids [][]byte, info utxo
 			if err := withDeadlockRetry(gCtx, "record_mined", func() error {
 				var rerr error
 
-				quiet, rerr = s.recordMined(gCtx, grp.txids, info)
+				quiet, rerr = s.recordMined(gCtx, grp.txids, info, held)
 
 				return rerr
 			}); err != nil {
@@ -561,7 +577,7 @@ func (s *Store) recordMinedByLeaf(ctx context.Context, txids [][]byte, info utxo
 // containment present, marker still set -- is a state the store already tolerates, because a
 // fork block followed by a main-chain block produces it, and block assembly's load fix-up
 // repairs it.
-func (s *Store) recordMined(ctx context.Context, txids [][]byte, info utxo.MinedBlockInfo) (quiet bool, err error) {
+func (s *Store) recordMined(ctx context.Context, txids [][]byte, info utxo.MinedBlockInfo, held *fenceState) (quiet bool, err error) {
 	if err := s.ensureTxMinedPartition(ctx, info.BlockHeight); err != nil {
 		if info.OnLongestChain {
 			return false, err
@@ -589,7 +605,9 @@ func (s *Store) recordMined(ctx context.Context, txids [][]byte, info utxo.Mined
 
 	defer func() { _ = dbTx.Rollback(ctx) }()
 
-	fence, err := s.takeFenceShared(ctx, dbTx)
+	// A call of several leaves holds the fence for all of them (holdFence); otherwise this
+	// transaction takes it.
+	fence, err := s.fenceFor(ctx, dbTx, held)
 	if err != nil {
 		return false, err
 	}

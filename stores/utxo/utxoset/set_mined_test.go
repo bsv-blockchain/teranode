@@ -10,6 +10,8 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 )
 
@@ -573,4 +575,85 @@ func TestSetMinedRecordsEachLeafWithoutWaitingForTheOthers(t *testing.T) {
 	require.Equal(t, 1, committed(other), "the retry adds no second containment row")
 	require.Nil(t, markerOf(t, s, ctx, held))
 	require.Nil(t, markerOf(t, s, ctx, other))
+}
+
+// TestSetMinedHoldsTheFenceAcrossItsLeaves pins that a call of several leaves keeps the pruner from
+// raising the fence until every leaf has committed, even while no leaf transaction is open: a fence
+// raised between two leaves' commits would leave a main-chain block half recorded below it.
+func TestSetMinedHoldsTheFenceAcrossItsLeaves(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newSmallPoolStore(t, 3)
+
+	first := mkTx(t, 1, 1_000)
+
+	var second *bt.Tx
+
+	for sats := uint64(1_001); second == nil; sats++ {
+		if tx := mkTx(t, 1, sats); LeafFor(hashBytes(tx)) != LeafFor(hashBytes(first)) {
+			second = tx
+		}
+	}
+
+	for _, tx := range []*bt.Tx{first, second} {
+		_, err := s.Create(ctx, tx, 700_000)
+		require.NoError(t, err)
+	}
+
+	// Two of the pool's three connections are taken, so the call's leaves wait for one.
+	taken := make([]*pgxpool.Conn, 0, 2)
+
+	for range 2 {
+		conn, err := s.pool.Acquire(ctx)
+		require.NoError(t, err)
+
+		taken = append(taken, conn)
+	}
+
+	done := make(chan error, 1)
+
+	go func() {
+		_, err := s.SetMinedMulti(ctx, []*chainhash.Hash{first.TxIDChainHash(), second.TxIDChainHash()},
+			utxo.MinedBlockInfo{BlockID: 77, BlockHeight: 700_005, OnLongestChain: true})
+		done <- err
+	}()
+
+	pruner, err := pgx.Connect(ctx, testDSN(t))
+	require.NoError(t, err)
+
+	defer func() { _ = pruner.Close(ctx) }()
+
+	raise := func() error {
+		dbTx, err := pruner.Begin(ctx)
+		if err != nil {
+			return err
+		}
+
+		defer func() { _ = dbTx.Rollback(ctx) }()
+
+		if _, err := dbTx.Exec(ctx, `SET LOCAL lock_timeout = '100ms'`); err != nil {
+			return err
+		}
+
+		_, err = dbTx.Exec(ctx, `SELECT pg_advisory_xact_lock($1, $2)`, int32(fenceLockKey1), int32(fenceLockKey2))
+
+		return err
+	}
+
+	require.Eventually(t, func() bool { return isLockTimeout(raise()) }, 10*time.Second, 20*time.Millisecond,
+		"the pruner took the fence lock while the call's leaves had not written")
+
+	for _, conn := range taken {
+		conn.Release()
+	}
+
+	require.NoError(t, <-done)
+	require.NoError(t, raise(), "the call let the fence go once it returned")
+
+	again, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	_, err = s.SetMinedMulti(again, []*chainhash.Hash{first.TxIDChainHash(), second.TxIDChainHash()},
+		utxo.MinedBlockInfo{BlockID: 77, BlockHeight: 700_005, OnLongestChain: true})
+	require.NoError(t, err, "a second call holds the fence again")
 }

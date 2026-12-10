@@ -63,6 +63,11 @@ type Store struct {
 	settings *settings.Settings
 	pool     *pgxpool.Pool
 
+	// fenceHolders bounds how many connections hold the fence for a multi-leaf mine at once
+	// (holdFence); fenceHoldersOnce sizes it from the pool on first use.
+	fenceHolders     chan struct{}
+	fenceHoldersOnce sync.Once
+
 	// seeding is set by seeding=true on the store URL, for a seed from a UTXO snapshot only.
 	// See seedingCreate.
 	seeding bool
