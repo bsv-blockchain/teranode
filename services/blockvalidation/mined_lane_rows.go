@@ -105,9 +105,10 @@ func (u *BlockValidation) markMinedIfLaneRowsStored(ctx context.Context, block *
 
 // markMinedAfterIncompleteWrite is the stored-rows shortcut at the mined write. It runs only when the
 // only records the write left unmarked are ones that do not exist, and it found nothing else
-// (model.MinedWriteIncompleteKey): every other record was marked in full, its extra records unlocked,
-// the batches that succeeded hold no transaction already on our chain, and the check against older
-// blocks ran. It sets mined_set when all of these hold, and reports whether it did:
+// (model.MinedWriteIncompleteKey): every other record the write sent was marked in full, its extra
+// records unlocked, the batches that succeeded hold no transaction already on our chain, and the check
+// against older blocks ran. The write sends no transaction the lane bitmaps files list as stored
+// without a record; the record read below checks those too. It sets mined_set when all of these hold, and reports whether it did:
 //   - the block's lane map rows are stored at mined_set generation 0;
 //   - every record of the block carries the block's id (ids[0]), the failed batches' included;
 //   - no record names a block id that no stored block holds, which is a heal cut part way;
