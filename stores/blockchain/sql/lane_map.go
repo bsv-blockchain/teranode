@@ -217,6 +217,12 @@ func (s *SQL) lockLaneSegmentTx(ctx context.Context, tx *sql.Tx) (bool, error) {
 		return false, nil
 	}
 
+	// A store opened with a shorter lock_timeout (convert-lane-history sets 10 seconds) would end the
+	// wait early, without the holder lookup; for this transaction the deadline below ends it instead.
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf("SET LOCAL lock_timeout = '%dms'", (laneSegmentLockWait+time.Second).Milliseconds())); err != nil {
+		return false, storageTxError(err, "set the lane conversion lock timeout")
+	}
+
 	waitCtx, cancel := context.WithTimeout(ctx, laneSegmentLockWait)
 	defer cancel()
 

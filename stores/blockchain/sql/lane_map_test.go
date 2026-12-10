@@ -440,7 +440,7 @@ func TestLaneSegmentWritesGiveUpOnAHeldLock(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 		defer cancel()
 		seg := testSegment(1, 1_000_001, 1_000_003, 1_000_003)
-		block := lane.ConversionBlock{Seq: 0, BlockID: 700_000, Height: 700_000, First: 1_000_001, Count: 3}
+		block := lane.ConversionBlock{Seq: 0, BlockID: 7, Height: 700_000, First: 1_000_001, Count: 3}
 
 		holder := "another lane write in this process"
 		if s.engine == util.Postgres {
@@ -467,7 +467,51 @@ func TestLaneSegmentWritesGiveUpOnAHeldLock(t *testing.T) {
 		complete, err := s.LaneConversionComplete(ctx, 1)
 		require.NoError(t, err)
 		require.True(t, complete)
+
+		blocks, err := s.LaneConversionBlocks(ctx, 1)
+		require.NoError(t, err)
+		require.Equal(t, []lane.ConversionBlock{block}, blocks)
 	})
+}
+
+// A store opened with a lock_timeout shorter than the segment lock wait, as convert-lane-history
+// opens one, still waits the whole wait: it takes a lock freed after the lock_timeout, and names a
+// holder that keeps it.
+func TestLaneSegmentLockWaitOutlastsLockTimeout(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping postgres-backed test in -short mode")
+	}
+
+	orig := laneSegmentLockWait
+	laneSegmentLockWait = 600 * time.Millisecond
+
+	t.Cleanup(func() { laneSegmentLockWait = orig })
+
+	connStr, teardown, err := postgres.SetupTestPostgresContainer()
+	if err != nil {
+		t.Skipf("PostgreSQL container not available: %v", err)
+	}
+
+	t.Cleanup(func() { _ = teardown() })
+
+	storeURL, err := url.Parse(connStr)
+	require.NoError(t, err)
+
+	query := storeURL.Query()
+	query.Set("lock_timeout", "50ms")
+	storeURL.RawQuery = query.Encode()
+
+	s, err := New(ulogger.TestLogger{}, storeURL, test.CreateBaseTestSettings(t))
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+
+	release := holdLaneSegmentLock(t, s)
+	require.ErrorContains(t, s.InsertLaneConversionSegment(ctx, testSegment(1, 1_000_001, 1_000_000, 1_000_000)), "Postgres backend pid")
+
+	time.AfterFunc(200*time.Millisecond, release)
+	require.NoError(t, s.InsertLaneConversionSegment(ctx, testSegment(1, 1_000_001, 1_000_000, 1_000_000)), "the lock freed after the lock_timeout, inside the wait, is taken")
 }
 
 // The prefix ends at 4 and the suffix runs to 10, so a block reaching 5 stays inside the segment and
