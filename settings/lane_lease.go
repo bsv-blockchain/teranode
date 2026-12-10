@@ -82,9 +82,7 @@ func CheckLaneMigration(m LaneMigration) error {
 }
 
 // CheckLaneCap refuses, at rows and lanes, a running cap (utxostore_unminedTxRetention) not below the
-// retention (global_blockHeightRetention). Block assembly drops a transaction whose lane
-// position is older than the cap, and its restart reads only records written within the cap, so a
-// cap at or past the retention would make the restart read the whole store. At off and shadow it
+// retention (global_blockHeightRetention), which the lane design requires. At off and shadow it
 // refuses nothing. It runs before the conversion record is read, so it does not cover shadow once the
 // historical conversion has finished, where the cap also acts.
 func (s *Settings) CheckLaneCap() error {
