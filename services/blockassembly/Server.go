@@ -1193,6 +1193,7 @@ type announceLagGate struct {
 	checkedAt  time.Time
 	quiet      bool
 	readFailed bool
+	noTip      bool
 }
 
 // lagsPeers reports whether block assembly's tip is more than subtreeAnnounceMaxLag blocks below
@@ -1216,8 +1217,20 @@ func (ba *BlockAssembly) lagsPeers(ctx context.Context) bool {
 
 	header, tip := ba.blockAssembler.CurrentBlock()
 	if header == nil || tip > math.MaxUint32-subtreeAnnounceMaxLag {
+		if !gate.noTip {
+			ba.logger.Warnf("[BlockAssembly:sendSubtreeNotification] announcing subtrees without the lag check until block assembly has a usable tip (height %d)", tip)
+		}
+
+		gate.noTip = true
+
 		return false
 	}
+
+	if gate.noTip {
+		ba.logger.Infof("[BlockAssembly:sendSubtreeNotification] block assembly has a tip at height %d, the subtree announcement lag check is back on", tip)
+	}
+
+	gate.noTip = false
 
 	readCtx, cancel := context.WithTimeout(ctx, subtreeAnnounceLagCheckTimeout)
 	defer cancel()
