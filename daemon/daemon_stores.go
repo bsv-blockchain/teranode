@@ -270,7 +270,7 @@ func (d *Stores) decideLaneStrict(ctx context.Context, logger ulogger.Logger, ap
 		}
 
 		if finished {
-			return errors.NewConfigurationError("[lane] utxostore_laneMigration=off would create records without lane positions, and the historical lane conversion is complete, so a later start at shadow would trust it over them; stop every process and run teranode-cli convert-lane-history --reopen --manifest <path>, then start at off")
+			return blockchain.OffAfterLaneConversionError("this process")
 		}
 
 		return nil
