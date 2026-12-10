@@ -49,12 +49,14 @@ func TestCreatePostgresSchema_ErrorAtStep(t *testing.T) {
 		{"PreserveUntilColumnAdd", 11, "could not add preserve_until column to transactions table"},
 		{"LanePositionColumnAdd", 12, "could not add lane_position column to transactions table"},
 		{"SpendingHeightColumnAdd", 13, "could not add spending_height column to outputs table"},
-		{"BlockIDsConstraintEnsure", 14, "could not ensure CASCADE foreign key on block_ids table"},
-		{"ConflictingChildrenTable", 15, "could not create conflicting_children table"},
-		{"UnspentByParentIndex", 16, "could not create px_outputs_unspent_by_parent index"},
-		{"ConflictIntentsTable", 17, "could not create conflict_intents table"},
-		{"ConflictOwnerColumnAdd", 18, "could not add conflict_owner column to transactions table"},
-		{"ConflictRecoveryColumnAdd", 19, "could not add recovery column to conflict_intents table"},
+		{"UnspendableColumnAdd", 14, "could not add unspendable column to outputs table"},
+		{"PreserveUntilIndex", 15, "could not create px_transactions_preserve_until index"},
+		{"BlockIDsConstraintEnsure", 16, "could not ensure CASCADE foreign key on block_ids table"},
+		{"ConflictingChildrenTable", 17, "could not create conflicting_children table"},
+		{"UnspentByParentIndex", 18, "could not create px_outputs_unspent_by_parent index"},
+		{"ConflictIntentsTable", 19, "could not create conflict_intents table"},
+		{"ConflictOwnerColumnAdd", 20, "could not add conflict_owner column to transactions table"},
+		{"ConflictRecoveryColumnAdd", 21, "could not add recovery column to conflict_intents table"},
 	}
 
 	for _, tt := range tests {

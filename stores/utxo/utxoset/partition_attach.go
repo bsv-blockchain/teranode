@@ -3,10 +3,13 @@ package utxoset
 import (
 	"context"
 	"fmt"
+	"hash/fnv"
 	"strings"
 
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/util/usql"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
 
 // partitionSpec describes one range partition the block path may need to add to a
@@ -55,10 +58,18 @@ SELECT c.relispartition,
 // the pruner leaves that state, between detaching a partition and dropping it, and its rows are
 // a partition the pruner has already retired. Adopting them would resurrect a dropped partition.
 //
-// Callers hold their own per-table mutex, so within a process two ensures for the same
-// partition never run at once. Across processes a race ends in a duplicate-table error from
-// CREATE, which the caller sees and which the next call clears, because the cache is set
-// only on success.
+// Two stores on one database race here: block assembly and block validation each open their
+// own, and their per-table mutexes only keep apart ensures within one store. So the transaction
+// first takes an advisory lock on the partition's name, as its own statement, and only then reads
+// the state. A second caller waits for the first to commit, and its state read, a new statement
+// under read committed, then sees the attached partition and returns nil.
+//
+// A peer that does not take the lock, an older binary during a rolling upgrade, can still create
+// the table between this state read and the CREATE. PostgreSQL reports that as a unique violation
+// on a catalog index (23505), as duplicate_table (42P07), or as duplicate_object (42710) when the
+// table's row type is found before the table. Each is treated as "maybe already created": the
+// transaction is rolled back, the state is read again, and an attached partition is success.
+// Anything else, a standalone table of the name included, returns the original error.
 func (s *Store) ensureAttachedPartition(ctx context.Context, spec partitionSpec) error {
 	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
 	if err != nil {
@@ -66,6 +77,10 @@ func (s *Store) ensureAttachedPartition(ctx context.Context, spec partitionSpec)
 	}
 
 	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock($1, $2)`, int32(partitionLockKey1), partitionLockKey2(spec.child)); err != nil {
+		return errors.NewStorageError("[utxoset] lock partition attach of %s", spec.child, err)
+	}
 
 	var (
 		isPartition   bool
@@ -107,6 +122,16 @@ func (s *Store) ensureAttachedPartition(ctx context.Context, spec partitionSpec)
 	)
 
 	if _, err := tx.Exec(ctx, strings.Join(statements, ";\n")); err != nil {
+		if isConcurrentCreate(err) {
+			// Roll back before reading again: the re-read takes a pool connection of its own,
+			// and holding this one while it waits for that is a nested acquire.
+			_ = tx.Rollback(ctx)
+
+			if s.partitionAttached(ctx, spec) {
+				return nil
+			}
+		}
+
 		return errors.NewStorageError("[utxoset] create and attach partition %s of %s", spec.child, spec.parent, err)
 	}
 
@@ -115,4 +140,43 @@ func (s *Store) ensureAttachedPartition(ctx context.Context, spec partitionSpec)
 	}
 
 	return nil
+}
+
+// partitionLockKey2 is the second key of the advisory lock that serialises creating the named
+// partition: the name's 32-bit FNV-1a hash. Computed here rather than with hashtext, whose
+// output PostgreSQL does not promise to keep across versions. Two names that hash alike only
+// make their creations wait for each other.
+func partitionLockKey2(child string) int32 {
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(child))
+
+	return int32(h.Sum32()) //nolint:gosec // the lock key is the hash's bits, reinterpreted
+}
+
+// isConcurrentCreate reports whether err is what a CREATE reports when another transaction
+// created a relation or type of the same name first: a unique violation on a catalog index,
+// duplicate_table, or duplicate_object.
+func isConcurrentCreate(err error) bool {
+	var pgErr *pgconn.PgError
+	if !errors.As(err, &pgErr) {
+		return false
+	}
+
+	switch pgErr.Code {
+	case usql.PgErrUniqueViolation, usql.PgErrDuplicateTable, usql.PgErrDuplicateObject:
+		return true
+	default:
+		return false
+	}
+}
+
+// partitionAttached reports whether spec's partition is attached to its parent with no detach
+// pending. A failed read reports false, so the caller returns the error it already has.
+func (s *Store) partitionAttached(ctx context.Context, spec partitionSpec) bool {
+	var isPartition, detachPending bool
+	if err := s.pool.QueryRow(ctx, partitionStateSQL, spec.parent, spec.child).Scan(&isPartition, &detachPending); err != nil {
+		return false
+	}
+
+	return isPartition && !detachPending
 }
