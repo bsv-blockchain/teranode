@@ -188,7 +188,8 @@ type Service struct {
 	laneJudgeDeadline atomic.Pointer[time.Time]
 	laneBudgetLogged  atomic.Bool
 	// laneGate is set at utxostore_laneMigration rows and lanes, where a record today deletes goes
-	// only when the lane rule deletes it too (lane_gate.go). laneIndexWaitUntil ends the current
+	// only when the lane rule deletes it too or it is a conflict loser (lane_gate.go).
+	// laneIndexWaitUntil ends the current
 	// pass's wait for the lane index's tip (waitLaneIndex).
 	laneGate           bool
 	laneIndexWaitUntil atomic.Pointer[time.Time]
@@ -856,8 +857,8 @@ func (s *Service) processRecordChunk(ctx context.Context, blockHeight uint32, ch
 
 // processRecordChunkWith is processRecordChunk handing the lane rule's judging to judger, inline when
 // judger is nil. At utxostore_laneMigration rows and lanes the lane rule judges the chunk before its
-// delete batch instead, and a record today deletes goes only when the lane rule allows it too
-// (lane_gate.go).
+// delete batch instead, and a record today deletes goes only when the lane rule allows it too or it
+// is a conflict loser (lane_gate.go).
 func (s *Service) processRecordChunkWith(ctx context.Context, blockHeight uint32, chunk []*aerospike.Result, judger *laneJudger) (int, int, error) {
 	if len(chunk) == 0 {
 		return 0, 0, nil

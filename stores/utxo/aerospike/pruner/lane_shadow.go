@@ -83,7 +83,8 @@ type laneShadow struct {
 	// slots are the slot checks the judging queued (addSlotCheck), run once the chunk is judged.
 	slots []laneSlotCheck
 	// gated is set at rows and lanes, where the lane rule judges the chunk before its delete batch
-	// and a record today deletes goes only when the lane rule deletes it too (lane_gate.go); judged
+	// and a record today deletes goes only when the lane rule deletes it too or it is a conflict loser
+	// (lane_gate.go); judged
 	// is set once gate has judged it, and pushes are the parents it keeps whose delete height moves.
 	gated  bool
 	judged bool

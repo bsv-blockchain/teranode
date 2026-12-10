@@ -53,8 +53,8 @@ var (
 	laneIndexPoll = 50 * time.Millisecond
 )
 
-// gatesOnLaneRule reports whether the pruner deletes only what the lane rule allows too: at rows and
-// lanes.
+// gatesOnLaneRule reports whether the pruner deletes, conflict losers aside, only what the lane rule
+// allows too: at rows and lanes.
 func gatesOnLaneRule(m settings.LaneMigration) bool {
 	return m == settings.LaneMigrationRows || m == settings.LaneMigrationLanes
 }
