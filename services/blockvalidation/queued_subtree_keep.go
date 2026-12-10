@@ -29,7 +29,7 @@ var queuedSubtreeFileTypes = []fileformat.FileType{
 }
 
 // queuedSubtreeKeep is a queued block's delete-at height, 0 until the best height could be read,
-// its subtrees still to keep, and the generation of the entry it was read from.
+// its subtrees still to keep, and the queue insertion number of the queueing it belongs to.
 type queuedSubtreeKeep struct {
 	dah      uint32
 	subtrees []chainhash.Hash
@@ -39,30 +39,31 @@ type queuedSubtreeKeep struct {
 // queuedSubtreeKeeps holds, by block hash, the queued blocks with subtrees still to keep, and the
 // state of the background pass that retries them. Its zero value is ready to use.
 type queuedSubtreeKeeps struct {
-	mu      sync.Mutex
-	blocks  map[chainhash.Hash]queuedSubtreeKeep
-	lastGen uint64
+	mu     sync.Mutex
+	blocks map[chainhash.Hash]queuedSubtreeKeep
 
 	// running is set while a background pass runs; dirty asks it for one more pass.
 	running bool
 	dirty   bool
 }
 
-// record stores a newly queued block's subtrees still to keep as a new generation, replacing any
-// entry an earlier queueing of the block left, and returns the entry as stored.
-func (k *queuedSubtreeKeeps) record(blockHash chainhash.Hash, keep queuedSubtreeKeep) queuedSubtreeKeep {
+// record stores a newly queued block's subtrees still to keep, replacing the entry of an earlier
+// queueing of the block. It reports false, storing nothing, when a later queueing's entry is there.
+func (k *queuedSubtreeKeeps) record(blockHash chainhash.Hash, keep queuedSubtreeKeep) bool {
 	k.mu.Lock()
 	defer k.mu.Unlock()
+
+	if current, ok := k.blocks[blockHash]; ok && current.gen > keep.gen {
+		return false
+	}
 
 	if k.blocks == nil {
 		k.blocks = make(map[chainhash.Hash]queuedSubtreeKeep)
 	}
 
-	k.lastGen++
-	keep.gen = k.lastGen
 	k.blocks[blockHash] = keep
 
-	return keep
+	return true
 }
 
 // pending reports whether the block has subtrees still to keep.
@@ -76,7 +77,7 @@ func (k *queuedSubtreeKeeps) pending(blockHash chainhash.Hash) bool {
 }
 
 // update replaces the entry keep was read from, or forgets it when keep has no subtrees left. An
-// entry recorded since, by the block being queued again, is left alone.
+// entry of another queueing of the block is left alone.
 func (k *queuedSubtreeKeeps) update(blockHash chainhash.Hash, keep queuedSubtreeKeep) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
@@ -148,11 +149,12 @@ func (k *queuedSubtreeKeeps) idle() bool {
 	return !k.running
 }
 
-// keepQueuedBlockSubtrees runs once a block is queued. It moves the deletion of the block's subtree
+// keepQueuedBlockSubtrees runs once a block is queued as insertion, the number the queue gave the
+// new entry. It moves the deletion of the block's subtree
 // files to the height the queue can reach plus retention, never earlier, and remembers the
 // subtrees whose validated file is not there yet. A failure is logged: the block is queued either
 // way, and what is left is tried again when a block's validation ends.
-func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block) {
+func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block, insertion uint64) {
 	if u.subtreeStore == nil || len(block.Subtrees) == 0 {
 		return
 	}
@@ -168,9 +170,13 @@ func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block
 		}
 	}
 
-	// Recorded before the store calls, so a pass that starts meanwhile already sees the block, and
-	// an older keep of the same block, queued earlier, cannot replace this one.
-	keep := u.queuedKeeps.record(*block.Hash(), queuedSubtreeKeep{subtrees: subtrees})
+	// Recorded before the store calls, so a pass that starts meanwhile already sees the block. A
+	// later queueing of the block has a higher insertion number, so whichever order the two record
+	// in, the later one's entry stands and the earlier one keeps nothing more.
+	keep := queuedSubtreeKeep{subtrees: subtrees, gen: insertion}
+	if !u.queuedKeeps.record(*block.Hash(), keep) {
+		return
+	}
 
 	u.keepQueuedSubtrees(ctx, block.Hash(), keep)
 
@@ -242,7 +248,7 @@ func (u *Server) retryQueuedSubtreeKeeps(ctx context.Context) {
 }
 
 // retryQueuedKeep retries one block's entry as a pass read it, and forgets it if the block is no
-// longer in flight. An entry recorded since, by the block being queued again, is left alone.
+// longer in flight. An entry of another queueing of the block is left alone.
 func (u *Server) retryQueuedKeep(ctx context.Context, blockHash chainhash.Hash, keep queuedSubtreeKeep) {
 	if !u.isBlockInFlight(&blockHash) {
 		u.queuedKeeps.update(blockHash, queuedSubtreeKeep{gen: keep.gen})

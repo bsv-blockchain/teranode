@@ -12,6 +12,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/blob/memory"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
+	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/stretchr/testify/require"
 )
 
@@ -154,26 +155,45 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 	}
 }
 
-// TestQueuedSubtreeKeepsBookkeeping pins the two orders the background pass races with: a block
-// queued again while a pass holds its old entry, and a pass asked for while one is running.
+// TestQueuedSubtreeKeepsBookkeeping pins the orders the keeps race with: a block queued again
+// while a pass or an older keep holds its old entry, and a pass asked for while one is running.
 func TestQueuedSubtreeKeepsBookkeeping(t *testing.T) {
 	blockHash := chainhash.HashH([]byte("a queued block"))
 	subtreeHash := chainhash.HashH([]byte("its subtree"))
+	older := queuedSubtreeKeep{dah: 431, subtrees: []chainhash.Hash{subtreeHash}, gen: 1}
+	newer := queuedSubtreeKeep{subtrees: []chainhash.Hash{subtreeHash}, gen: 2}
+
+	t.Run("the queue numbers each new entry and only new entries", func(t *testing.T) {
+		queue := NewBlockPriorityQueue(ulogger.TestLogger{})
+
+		first := queue.Add(processBlockFound{hash: &blockHash, baseURL: waitTestPeer}, PriorityChainExtending, 417)
+		require.NotZero(t, first)
+		require.Zero(t, queue.Add(processBlockFound{hash: &blockHash, baseURL: waitTestPeer}, PriorityChainExtending, 417), "another announcer only adds a source")
+
+		_, taken := queue.takeIfPresent(&blockHash)
+		require.True(t, taken)
+		require.Greater(t, queue.Add(processBlockFound{hash: &blockHash, baseURL: waitTestPeer}, PriorityChainExtending, 417), first, "queued again after a take is a new, later entry")
+	})
+
+	t.Run("an older queueing that records late leaves the newer entry alone", func(t *testing.T) {
+		var keeps queuedSubtreeKeeps
+
+		require.True(t, keeps.record(blockHash, newer))
+		require.False(t, keeps.record(blockHash, older))
+		require.Equal(t, newer, keeps.snapshot()[blockHash])
+	})
 
 	t.Run("a pass that read an old entry leaves a newer one alone", func(t *testing.T) {
 		var keeps queuedSubtreeKeeps
 
-		keeps.record(blockHash, queuedSubtreeKeep{dah: 431, subtrees: []chainhash.Hash{subtreeHash}})
-		old := keeps.snapshot()[blockHash]
+		require.True(t, keeps.record(blockHash, older))
+		require.True(t, keeps.record(blockHash, newer))
 
-		// The block leaves the queue and is queued again before the pass writes back.
-		keeps.record(blockHash, queuedSubtreeKeep{subtrees: []chainhash.Hash{subtreeHash}})
-
-		keeps.update(blockHash, queuedSubtreeKeep{gen: old.gen})
+		keeps.update(blockHash, queuedSubtreeKeep{gen: older.gen})
 		require.Contains(t, keeps.snapshot(), blockHash, "forgetting the old entry must not drop the new one")
 
-		keeps.update(blockHash, queuedSubtreeKeep{dah: 999, subtrees: []chainhash.Hash{subtreeHash}, gen: old.gen})
-		require.Zero(t, keeps.snapshot()[blockHash].dah, "updating the old entry must not overwrite the new one")
+		keeps.update(blockHash, older)
+		require.Equal(t, newer, keeps.snapshot()[blockHash], "updating the old entry must not overwrite the new one")
 	})
 
 	t.Run("a pass that finds the block gone leaves its newer entry alone", func(t *testing.T) {
@@ -182,15 +202,12 @@ func TestQueuedSubtreeKeepsBookkeeping(t *testing.T) {
 
 		s, _, _ := newProcessBlockFoundHarness(ctx, t)
 
-		s.queuedKeeps.record(blockHash, queuedSubtreeKeep{dah: 431, subtrees: []chainhash.Hash{subtreeHash}})
-		old := s.queuedKeeps.snapshot()[blockHash]
-
-		// The block is queued again, recording a new entry, after the pass took its snapshot.
-		s.queuedKeeps.record(blockHash, queuedSubtreeKeep{subtrees: []chainhash.Hash{subtreeHash}})
+		require.True(t, s.queuedKeeps.record(blockHash, older))
+		require.True(t, s.queuedKeeps.record(blockHash, newer))
 
 		require.False(t, s.isBlockInFlight(&blockHash), "setup: the pass must see the block as gone")
-		s.retryQueuedKeep(ctx, blockHash, old)
-		require.Contains(t, s.queuedKeeps.snapshot(), blockHash)
+		s.retryQueuedKeep(ctx, blockHash, older)
+		require.Equal(t, newer, s.queuedKeeps.snapshot()[blockHash])
 	})
 
 	t.Run("an older queue-time keep leaves a newer entry alone", func(t *testing.T) {
@@ -200,12 +217,9 @@ func TestQueuedSubtreeKeepsBookkeeping(t *testing.T) {
 		s, _, _ := newProcessBlockFoundHarness(ctx, t)
 		s.subtreeStore = memory.New()
 
-		older := s.queuedKeeps.record(blockHash, queuedSubtreeKeep{subtrees: []chainhash.Hash{subtreeHash}})
+		require.True(t, s.queuedKeeps.record(blockHash, older))
+		require.True(t, s.queuedKeeps.record(blockHash, newer))
 
-		// The block leaves the queue and is queued again while the first keep still runs.
-		newer := s.queuedKeeps.record(blockHash, queuedSubtreeKeep{subtrees: []chainhash.Hash{subtreeHash}})
-
-		older.dah = 431
 		s.keepQueuedSubtrees(ctx, &blockHash, older)
 		require.Equal(t, newer, s.queuedKeeps.snapshot()[blockHash], "the older keep must not replace the newer entry")
 	})

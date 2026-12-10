@@ -3933,16 +3933,14 @@ func (u *Server) queueFetchedBlock(ctx context.Context, blockFound processBlockF
 		}
 	}
 
-	// Another announcer's copy of a queued block only adds a source, and its files are already kept.
-	alreadyQueued := u.blockPriorityQueue.Contains(*blockFound.hash)
-
-	// Add to priority queue
-	u.blockPriorityQueue.Add(blockFound, priority, block.Height)
+	// Add to priority queue. Another announcer's copy of a queued block only adds a source (insertion
+	// 0), and that entry's files are already kept.
+	insertion := u.blockPriorityQueue.Add(blockFound, priority, block.Height)
 
 	u.logger.Infof("[queueFetchedBlock] Added block %s with priority %d at height %d", blockFound.hash.String(), priority, block.Height)
 
-	if !alreadyQueued {
-		u.keepQueuedBlockSubtrees(ctx, block)
+	if insertion != 0 {
+		u.keepQueuedBlockSubtrees(ctx, block, insertion)
 	}
 
 	// A waiting caller is not answered here: its reply is on the queued item, and the worker
