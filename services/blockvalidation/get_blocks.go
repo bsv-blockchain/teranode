@@ -225,9 +225,9 @@ func (u *Server) batchFetchAndDistribute(ctx context.Context, blockHeaders []*mo
 
 		// Immediately distribute blocks to workers
 		for _, block := range blocks {
-			// A block past one whose data is gone from every peer cannot be validated in this run.
+			// A block past one whose data the peers asked answered 404 for cannot be validated in this run.
 			if cutoff.passed(currentIndex) {
-				u.logger.Infof("[catchup:batchFetchAndDistribute][%s] stopping at index %d, past a block whose data is gone from every peer", blockUpTo.Hash().String(), currentIndex)
+				u.logger.Infof("[catchup:batchFetchAndDistribute][%s] stopping at index %d, past a block whose data the peers asked answered 404 for", blockUpTo.Hash().String(), currentIndex)
 				return nil
 			}
 
@@ -414,7 +414,7 @@ func (u *Server) orderedDelivery(gCtx context.Context, resultQueue <-chan result
 	nextIndex := 0
 	receivedCount := 0
 
-	// A block whose data is gone from every peer ends the run, but the blocks before it can still be
+	// A block whose data every peer asked answered 404 for ends the run, but the blocks before it can still be
 	// validated, so its error is held until they are delivered, and the distributor stops handing
 	// out blocks past it. Any other error received before then ends the run at once; as before, an
 	// error still queued when the run ends is not read.
@@ -437,7 +437,7 @@ func (u *Server) orderedDelivery(gCtx context.Context, resultQueue <-chan result
 				}
 
 				if goneIndex < 0 || result.index < goneIndex {
-					u.logger.Infof("[catchup:orderedDelivery][%s] block %s at index %d has no data on any peer; delivering the %d blocks before it first", blockUpTo.Hash().String(), result.block.Hash().String(), result.index, result.index-nextIndex)
+					u.logger.Infof("[catchup:orderedDelivery][%s] block %s at index %d has no data on the peers asked; delivering the %d blocks before it first", blockUpTo.Hash().String(), result.block.Hash().String(), result.index, result.index-nextIndex)
 
 					goneErr, goneIndex = err, result.index
 					cutoff.set(goneIndex)
@@ -1402,7 +1402,7 @@ func (u *Server) fetchAndStoreSubtreeAndSubtreeData(ctx context.Context, block *
 	attempts = append(attempts, subtreeFetchAttempt{peerID: peerID, baseURL: baseURL, role: "primary", err: err})
 
 	// tryPeerForSubtree leaves a 404 uncharged. Charge it here unless every peer asked answered
-	// one, which means the data is gone from the network, not that a peer failed.
+	// one, which points at data gone from the network rather than at a failing peer.
 	chargeNotFound := func() {
 		for _, attempt := range attempts {
 			if isPeerNotFound(attempt.err) {
@@ -1411,7 +1411,7 @@ func (u *Server) fetchAndStoreSubtreeAndSubtreeData(ctx context.Context, block *
 		}
 	}
 
-	// peersAsked is set once the peer lookup succeeded, so every peer catch-up would use was asked.
+	// peersAsked is set once the peer lookup succeeded, so every peer that lookup returned was asked.
 	peersAsked := false
 
 	if u.p2pClient != nil {

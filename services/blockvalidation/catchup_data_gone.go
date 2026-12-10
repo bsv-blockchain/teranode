@@ -198,6 +198,16 @@ func (u *Server) skipCatchupWhileDataGone(ctx context.Context, target *chainhash
 	return true
 }
 
+// peerAnsweredDataGone reports whether peerID answered 404 for the gone block and the recheck is
+// not yet due, so catch-up does not ask it again as a source.
+func (u *Server) peerAnsweredDataGone(peerID string) bool {
+	u.blockDataGoneMu.Lock()
+	gone := u.blockDataGone
+	u.blockDataGoneMu.Unlock()
+
+	return gone != nil && time.Now().Before(gone.recheckAt) && slices.Contains(gone.askedPeers, peerID)
+}
+
 // unionPeerIDs returns the peer IDs in either list, each once.
 func unionPeerIDs(previous, current []string) []string {
 	union := slices.Clone(previous)

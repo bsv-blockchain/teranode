@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -553,7 +554,7 @@ func TestProcessCatchupChItem(t *testing.T) {
 	for _, route := range []string{"a P2P-selected peer", "a cached alternative"} {
 		t.Run("data gone found by "+route+" stops catchup", func(t *testing.T) {
 			tip := namedBlock("stuck-tip-" + route)
-			gone := &blockDataGone{blockHash: chainhash.HashH([]byte("gone-" + route)), parentHash: *tip.Hash(), height: 417, peers: 2}
+			gone := &blockDataGone{blockHash: chainhash.HashH([]byte("gone-" + route)), parentHash: *tip.Hash(), height: 417, peers: 2, askedPeers: []string{"selected-peer", "cached-peer"}}
 
 			u, _ := newServer(3, nil)
 			mockBC := u.blockchainClient.(*blockchain.Mock)
@@ -647,6 +648,92 @@ func TestProcessCatchupChItem(t *testing.T) {
 		require.Nil(t, u.blockDataGone)
 		require.InDelta(t, 0, testutil.ToFloat64(prometheusCatchupBlockDataGone), 0)
 	})
+
+	// A peer that was never asked may have announced the same block while the item from a peer
+	// that answered 404 was queued, or before the primary found the data gone. Its cached
+	// announcement must be tried, not dropped with the item.
+	for _, route := range []string{"a skipped announcement", "a gone verdict from the primary"} {
+		t.Run(route+" tries a cached peer that never answered 404", func(t *testing.T) {
+			tip := namedBlock("tip-cached-" + route)
+			gone := &blockDataGone{blockHash: chainhash.HashH([]byte("gone-cached")), parentHash: *tip.Hash(), height: 417, peers: 2, askedPeers: []string{"liar-1", "liar-2"}}
+
+			u, _ := newServer(3, nil)
+			mockBC := u.blockchainClient.(*blockchain.Mock)
+			mockBC.On("GetBestBlockHeader", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 416}, nil)
+
+			if route == "a skipped announcement" {
+				stopped := *gone
+				stopped.recheckAt = time.Now().Add(time.Hour)
+				u.blockDataGone = &stopped
+			}
+
+			var asked []string
+			u.catchupFunc = func(_ context.Context, _ *model.Block, peerID, _ string) error {
+				asked = append(asked, peerID)
+				if strings.HasPrefix(peerID, "liar") {
+					found := *gone
+					found.askedPeers = []string{peerID}
+
+					return dataGoneChain(&found)
+				}
+
+				return nil
+			}
+
+			b := namedBlock("target-cached-" + route)
+			u.catchupAlternatives.Set(*b.Hash(), []processBlockCatchup{
+				{block: b, peerID: "liar-2", baseURL: "http://liar-2"},
+				{block: b, peerID: "honest", baseURL: "http://honest"},
+			}, ttlcache.DefaultTTL)
+
+			u.processCatchupChItem(ctx, processBlockCatchup{block: b, peerID: "liar-1", baseURL: "http://liar-1"})
+
+			if route == "a skipped announcement" {
+				require.Equal(t, []string{"honest"}, asked)
+			} else {
+				require.Equal(t, []string{"liar-1", "liar-2", "honest"}, asked, "a second gone verdict moves on to the next source")
+			}
+
+			require.Nil(t, u.blockDataGone, "the honest peer's success ends the stop")
+		})
+	}
+
+	for _, due := range []bool{false, true} {
+		t.Run(fmt.Sprintf("a fallback catchup asks a peer that answered 404 only once the recheck is due (due=%v)", due), func(t *testing.T) {
+			tip := namedBlock("tip-fallback")
+			u, _ := newServer(3, nil)
+			recheckAt := time.Now().Add(time.Hour)
+			if due {
+				recheckAt = time.Now().Add(-time.Second)
+			}
+
+			u.blockDataGone = &blockDataGone{parentHash: *tip.Hash(), height: 417, askedPeers: []string{peer.ID("selected-peer").String()}, recheckAt: recheckAt}
+
+			mockBC := u.blockchainClient.(*blockchain.Mock)
+			mockBC.On("GetBestBlockHeader", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 416}, nil)
+
+			u.p2pClient = &subtreeAttributionP2PClient{peers: []*p2p.PeerInfo{{
+				ID:              peer.ID("selected-peer"),
+				DataHubURL:      "http://selected:8000",
+				Height:          1000,
+				ReputationScore: 50,
+			}}}
+
+			var asked []string
+			u.catchupFunc = func(_ context.Context, _ *model.Block, peerID, _ string) error {
+				asked = append(asked, peerID)
+				return errors.ErrBlockIncomplete
+			}
+
+			u.processCatchupChItem(ctx, processBlockCatchup{block: namedBlock("target-fallback"), peerID: "honest", baseURL: "http://honest"})
+
+			if due {
+				require.Equal(t, []string{"honest", peer.ID("selected-peer").String()}, asked)
+			} else {
+				require.Equal(t, []string{"honest"}, asked, "the P2P fallback skips the peer that answered 404")
+			}
+		})
+	}
 
 	t.Run("a repeat stop for the same block keeps every peer that answered 404", func(t *testing.T) {
 		tip := namedBlock("tip-repeat")

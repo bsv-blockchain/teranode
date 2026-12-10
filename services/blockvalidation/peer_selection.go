@@ -134,6 +134,10 @@ func (u *Server) tryAlternativePeersForCatchup(ctx context.Context, block *model
 			continue
 		}
 
+		if u.peerAnsweredDataGone(bestPeer.ID) {
+			continue
+		}
+
 		u.logger.Debugf("[catchup] Trying peer %s (score: %.2f) for block %s", bestPeer.ID, bestPeer.CatchupReputationScore, blockHash.String())
 
 		altErr := runCatchup(ctx, block, bestPeer.ID, bestPeer.DataHubURL)
@@ -152,11 +156,10 @@ func (u *Server) tryAlternativePeersForCatchup(ctx context.Context, block *model
 		}
 
 		// Every peer this run asked answered 404 for a block's data. Stop here and add no
-		// charge; the fetch charged a lone peer's 404. Dropping the cached alternatives keeps
-		// the caller from running them; one not asked is tried when it next announces.
+		// charge; the fetch charged a lone peer's 404. The caller then tries the cached
+		// alternatives that were not asked.
 		if gone := blockDataGoneFrom(altErr); gone != nil {
 			u.stopCatchupForGoneData(ctx, gone)
-			u.catchupAlternatives.Delete(*blockHash)
 
 			return false, false
 		}
@@ -166,4 +169,71 @@ func (u *Server) tryAlternativePeersForCatchup(ctx context.Context, block *model
 	}
 
 	return false, false
+}
+
+// tryCachedCatchupAlternatives runs catchup for blockHash with each cached alternative source in
+// turn, skipping excludePeerID, peers marked malicious, and peers that answered 404 for a block
+// whose data is gone. A gone verdict records the stop and moves on to the next source. It returns
+// true when a source succeeds; a local panic ends the walk.
+func (u *Server) tryCachedCatchupAlternatives(ctx context.Context, blockHash *chainhash.Hash, excludePeerID string) bool {
+	alternatives := u.catchupAlternatives.Get(*blockHash)
+	if alternatives == nil || alternatives.Value() == nil {
+		u.logger.Infof("[catchup] No cached alternative sources available for block %s", blockHash.String())
+		return false
+	}
+
+	altList := alternatives.Value()
+	u.logger.Infof("[catchup] Trying %d cached alternative sources for block %s", len(altList), blockHash.String())
+
+	for _, alt := range altList {
+		// Skip the same peer that just failed
+		if alt.peerID == excludePeerID {
+			continue
+		}
+
+		// Check if peer is truly malicious (serving invalid blocks)
+		// Don't filter by isPeerBad - low reputation peers might still work for catchup
+		if u.isPeerMalicious(ctx, alt.peerID) {
+			u.logger.Warnf("[catchup] Skipping alternative peer %s - marked as malicious", alt.peerID)
+			continue
+		}
+
+		if u.peerAnsweredDataGone(alt.peerID) {
+			continue
+		}
+
+		u.logger.Infof("[catchup] Trying cached alternative peer %s for block %s", alt.peerID, blockHash.String())
+
+		altErr := u.catchupFunc(ctx, alt.block, alt.peerID, alt.baseURL)
+		if altErr == nil {
+			u.logger.Infof("[catchup] Successfully processed block %s from alternative peer %s", blockHash.String(), alt.peerID)
+			// Clear processing marker, alternatives, and the attempt counter.
+			u.processBlockNotify.Delete(*blockHash)
+			u.catchupAlternatives.Delete(*blockHash)
+			u.clearCatchupAttempts(blockHash)
+			u.clearBlockDataGone()
+
+			return true
+		}
+
+		if gone := blockDataGoneFrom(altErr); gone != nil {
+			// Every peer this run asked answered 404. Record the stop, which adds those peers to
+			// the skipped list, add no charge, and try the next alternative.
+			u.stopCatchupForGoneData(ctx, gone)
+			continue
+		}
+
+		if isLocalPanic(altErr) {
+			// A goroutine panicked in this node, a bug that is the same for every peer. Try no
+			// further alternative and charge none. The caller then counts the attempt unless the
+			// cycle made progress and clears the markers, as the primary path does for this error.
+			u.logger.Warnf("[catchup] Alternative peer %s: a goroutine panicked in this node validating block %s; trying no further alternatives: %v", alt.peerID, blockHash.String(), altErr)
+			return false
+		}
+
+		u.logger.Warnf("[catchup] Alternative peer %s also failed for block %s: %v", alt.peerID, blockHash.String(), altErr)
+		u.reportCatchupFailureForError(ctx, alt.peerID, altErr)
+	}
+
+	return false
 }

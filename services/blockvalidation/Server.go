@@ -246,7 +246,7 @@ type Server struct {
 	// block can be retried again later if better peers appear.
 	blockCatchupAttempts *ttlcache.Cache[chainhash.Hash, int]
 
-	// blockDataGone, when set, is a block whose subtree data every peer answered 404 for.
+	// blockDataGone, when set, is a block whose subtree data every peer asked answered 404 for.
 	// Catch-up stays stopped while the tip is the block's parent, except for a periodic recheck.
 	blockDataGoneMu sync.Mutex
 	blockDataGone   *blockDataGone
@@ -2992,6 +2992,9 @@ func (u *Server) processCatchupChItem(ctx context.Context, c processBlockCatchup
 	// new target hash, so the per-hash cap above never holds here; this stop is keyed on the tip and
 	// skips only the peers that answered 404.
 	if u.skipCatchupWhileDataGone(ctx, c.block.Hash(), c.peerID) {
+		// A peer that never answered 404 may have announced the same block while this item was
+		// queued; its announcement is in the cached alternatives.
+		u.tryCachedCatchupAlternatives(ctx, c.block.Hash(), c.peerID)
 		u.processBlockNotify.Delete(*c.block.Hash())
 		u.catchupAlternatives.Delete(*c.block.Hash())
 		return
@@ -3068,11 +3071,12 @@ func (u *Server) processCatchupChItem(ctx context.Context, c processBlockCatchup
 
 		// Every peer asked answered 404 for a block's subtree data. Record the stop, which skips
 		// those peers, and add no charge or rotation here. The fetch charged a lone peer's 404.
-		// Cached alternatives are not tried now; one not asked is tried when it next announces.
+		// Cached alternatives that were not asked are tried before the cycle ends.
 		// Must run before the ErrExternal branch, which this error also matches.
 		if gone := blockDataGoneFrom(err); gone != nil {
 			attemptRecorded = true
 			u.stopCatchupForGoneData(ctx, gone)
+			u.tryCachedCatchupAlternatives(ctx, c.block.Hash(), c.peerID)
 			u.processBlockNotify.Delete(*c.block.Hash())
 			u.catchupAlternatives.Delete(*c.block.Hash())
 
@@ -3262,61 +3266,7 @@ func (u *Server) processCatchupChItem(ctx context.Context, c processBlockCatchup
 		}
 
 		// If P2P service peers didn't work, fall back to cached alternatives
-		catchupSucceeded := false
-		alternatives := u.catchupAlternatives.Get(*blockHash)
-		if alternatives != nil && alternatives.Value() != nil {
-			altList := alternatives.Value()
-			u.logger.Infof("[catchup] Trying %d cached alternative sources for block %s", len(altList), blockHash.String())
-
-			// Try each alternative
-			for _, alt := range altList {
-				// Skip the same peer that just failed
-				if alt.peerID == c.peerID {
-					continue
-				}
-
-				// Check if peer is truly malicious (serving invalid blocks)
-				// Don't filter by isPeerBad - low reputation peers might still work for catchup
-				if u.isPeerMalicious(ctx, alt.peerID) {
-					u.logger.Warnf("[catchup] Skipping alternative peer %s - marked as malicious", alt.peerID)
-					continue
-				}
-
-				u.logger.Infof("[catchup] Trying cached alternative peer %s for block %s", alt.peerID, blockHash.String())
-
-				// Try catchup with alternative peer
-				if altErr := u.catchupFunc(ctx, alt.block, alt.peerID, alt.baseURL); altErr == nil {
-					u.logger.Infof("[catchup] Successfully processed block %s from alternative peer %s", blockHash.String(), alt.peerID)
-					// Clear processing marker, alternatives, and the attempt counter.
-					u.processBlockNotify.Delete(*blockHash)
-					u.catchupAlternatives.Delete(*blockHash)
-					u.clearCatchupAttempts(blockHash)
-					u.clearBlockDataGone()
-					catchupSucceeded = true
-					break
-				} else if gone := blockDataGoneFrom(altErr); gone != nil {
-					// Every peer this run asked answered 404 for a block's data. End the cycle
-					// here and add no charge. A cached alternative not among those peers is
-					// not tried now; it is tried when it next announces a block.
-					u.stopCatchupForGoneData(ctx, gone)
-
-					break
-				} else if isLocalPanic(altErr) {
-					// A goroutine panicked in this node, a bug that is the same for
-					// every peer. Try no further alternative and charge none. The block below
-					// then counts the attempt unless the cycle made progress and clears the
-					// markers, as the primary path does for this error.
-					u.logger.Warnf("[catchup] Alternative peer %s: a goroutine panicked in this node validating block %s; trying no further alternatives: %v", alt.peerID, blockHash.String(), altErr)
-
-					break
-				} else {
-					u.logger.Warnf("[catchup] Alternative peer %s also failed for block %s: %v", alt.peerID, blockHash.String(), altErr)
-					u.reportCatchupFailureForError(ctx, alt.peerID, altErr)
-				}
-			}
-		} else {
-			u.logger.Infof("[catchup] No cached alternative sources available for block %s", blockHash.String())
-		}
+		catchupSucceeded := u.tryCachedCatchupAlternatives(ctx, blockHash, c.peerID)
 
 		if !catchupSucceeded {
 			// #1057: every peer source (P2P-selected and cached alternatives) failed
