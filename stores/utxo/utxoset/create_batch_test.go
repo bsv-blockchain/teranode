@@ -211,6 +211,40 @@ func TestCreateClaimFallsBackWhenItsCopyCollides(t *testing.T) {
 	}
 }
 
+// TestCreateClaimReleasesItsSavepoint checks the claim releases its savepoint on both of its paths,
+// so a database transaction carries no open subtransaction past the claim.
+func TestCreateClaimReleasesItsSavepoint(t *testing.T) {
+	for _, path := range []string{"copy", "fallback"} {
+		t.Run(path, func(t *testing.T) {
+			s, ctx := newTestStore(t)
+
+			tx := mkTx(t, 1, 7_000)
+			if path == "fallback" {
+				s.beforeClaimCopy = func() { plantIdentity(t, s, ctx, tx) }
+			}
+
+			require.NoError(t, s.ensureTxBodyPartition(ctx, 200))
+
+			plan := s.planCreates([]*createItem{{tx: tx, blockHeight: 200, options: &utxo.CreateOptions{}}})
+
+			dbTx, err := s.pool.Begin(ctx)
+			require.NoError(t, err)
+
+			defer func() { _ = dbTx.Rollback(ctx) }()
+
+			require.NoError(t, s.lockTxids(ctx, dbTx, plan.txids))
+			require.NoError(t, s.runCreatePlan(ctx, dbTx, plan))
+
+			_, err = dbTx.Exec(ctx, "ROLLBACK TO SAVEPOINT "+claimSavepoint)
+			require.ErrorContains(t, err, "3B001", "the claim must have released its savepoint")
+
+			if path == "fallback" {
+				require.Equal(t, int64(1), s.claimCopyFallbacks.Swap(0), "the collision must take the fallback")
+			}
+		})
+	}
+}
+
 // TestConcurrentCreateBatchesClaimEachTransactionOnce races eight batches of the same transactions.
 // The advisory lock makes the claim's probe exact, so each transaction is stored once, every other
 // offer answers ErrTxExists, and no COPY collides (the store's cleanup checks the fallback count).

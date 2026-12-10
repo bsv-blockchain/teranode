@@ -415,6 +415,12 @@ func tpRunValidator(t *testing.T, s *Store, numWorkers int, cfg tpCfg, statPool 
 		prunePasses             tpPassTimes
 	)
 
+	// A failed check stops the drivers before the test ends, not only the normal path below.
+	defer func() {
+		cancel()
+		driverWG.Wait()
+	}()
+
 	// Decorate batcher: coalesce the concurrent per-worker decorate requests into
 	// block-wide BatchPreviousOutputsDecorate calls, at the same 500/5ms as the ported
 	// harness and as this store's own spend and create batchers.
@@ -722,7 +728,9 @@ func tpRunValidator(t *testing.T, s *Store, numWorkers int, cfg tpCfg, statPool 
 
 	samples := make([]float64, 0, cfg.reps)
 
-	walBefore := tpReadWAL(ctx, statPool)
+	walBefore, err := tpReadWAL(ctx, statPool)
+	require.NoError(t, err, "read pg_stat_wal before the measured phase")
+
 	passesBefore := prunePasses.snapshot()
 
 	var measuredOps int64
@@ -748,7 +756,9 @@ func tpRunValidator(t *testing.T, s *Store, numWorkers int, cfg tpCfg, statPool 
 		}
 	}
 
-	walAfter := tpReadWAL(ctx, statPool)
+	walAfter, err := tpReadWAL(ctx, statPool)
+	require.NoError(t, err, "read pg_stat_wal after the measured phase")
+
 	passes := prunePasses.snapshot().since(passesBefore)
 
 	if measuredOps > 0 {
@@ -817,12 +827,12 @@ type tpWAL struct {
 	bytes        float64
 }
 
-func tpReadWAL(ctx context.Context, pool *pgxpool.Pool) tpWAL {
+func tpReadWAL(ctx context.Context, pool *pgxpool.Pool) (tpWAL, error) {
 	var w tpWAL
 
-	_ = pool.QueryRow(ctx, `SELECT wal_records, wal_fpi, wal_bytes::float8 FROM pg_stat_wal`).Scan(&w.records, &w.fpi, &w.bytes)
+	err := pool.QueryRow(ctx, `SELECT wal_records, wal_fpi, wal_bytes::float8 FROM pg_stat_wal`).Scan(&w.records, &w.fpi, &w.bytes)
 
-	return w
+	return w, err
 }
 
 // tpPassStats is the pruner's pass durations, so a change to the write path can show the pruner

@@ -55,13 +55,15 @@ const MaxSpendJournalRetentionBlocks = 1440
 // stop with the UTXO set half rewound.
 const MinSpendJournalRetentionBlocks = 100
 
-// spendJournalSQL deletes the UTXO row AND captures its payload in one statement.
+// spendJournalSQL is the spend statement's template: the UTXO DELETE and, in its journal arm, the
+// journal row that records how to put the UTXO back.
 //
-// One statement, not merely one transaction. A data-modifying CTE guarantees the delete
-// and the journal insert see the same rows and commit together -- there is no ordering,
-// no second round trip, and no window in which a UTXO is gone with nothing recording how
-// to put it back. The outer SELECT still returns satoshis and script, so the spend
-// remains its own decorate fetch.
+// The spend path does not run it as written. spendDeleteSQL is derived from it without the
+// journal arm and returns each deleted row whole, and runSpendPlan writes the journal rows by
+// COPY. The DELETE and the COPY are two statements in one database transaction, so they commit
+// or roll back together, and the COPY runs before anything in that transaction reads the
+// journal. The DELETE still returns satoshis and script, so the spend remains its own decorate
+// fetch.
 //
 // Every parameter is an ARRAY, including the height and the spending transaction, so one
 // statement serves one transaction or a thousand. That is what lets the spend path batch
