@@ -78,10 +78,6 @@ type BlockPriorityQueue struct {
 	// wakeups is bumped under mu by every Signal and Broadcast. WaitForBlock compares it with
 	// the value it saw before Get, so a wake-up sent while it was not parked is not lost.
 	wakeups uint64
-
-	// lastInsertion numbers each new entry Add makes, under mu, so a later queueing of a hash
-	// always has the higher number.
-	lastInsertion uint64
 }
 
 // NewBlockPriorityQueue creates a new priority queue for blocks
@@ -149,9 +145,9 @@ func (pq *BlockPriorityQueue) Len() int {
 	return len(pq.items)
 }
 
-// Add adds a block to the priority queue. It returns the new entry's insertion number, or 0 when
-// the hash was already queued and blockFound only added a source to that entry.
-func (pq *BlockPriorityQueue) Add(blockFound processBlockFound, priority BlockPriority, height uint32) uint64 {
+// Add adds a block to the priority queue. It reports whether it made a new entry: false when the
+// hash was already queued and blockFound only added a source to that entry.
+func (pq *BlockPriorityQueue) Add(blockFound processBlockFound, priority BlockPriority, height uint32) bool {
 	pq.mu.Lock()
 	defer pq.mu.Unlock()
 
@@ -162,7 +158,7 @@ func (pq *BlockPriorityQueue) Add(blockFound processBlockFound, priority BlockPr
 		blockFound.reply = nil
 		existingItem.additionalSources = append(existingItem.additionalSources, blockFound)
 
-		return 0
+		return false
 	}
 
 	item := &PrioritizedBlock{
@@ -190,9 +186,7 @@ func (pq *BlockPriorityQueue) Add(blockFound processBlockFound, priority BlockPr
 	}
 	updateQueueSizeMetrics(pq.items)
 
-	pq.lastInsertion++
-
-	return pq.lastInsertion
+	return true
 }
 
 // JoinReply makes reply get the outcome of the queued entry for hash, reporting whether an entry

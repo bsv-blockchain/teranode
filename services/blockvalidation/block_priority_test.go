@@ -129,8 +129,8 @@ func TestBlockPriorityQueue(t *testing.T) {
 		block1 := processBlockFound{hash: hash1, baseURL: "test1", peerID: "peer1"}
 
 		// Add same block twice
-		pq.Add(block1, PriorityChainExtending, 100)
-		pq.Add(block1, PriorityDeepFork, 100) // Should be ignored
+		require.True(t, pq.Add(block1, PriorityChainExtending, 100))
+		require.False(t, pq.Add(block1, PriorityDeepFork, 100), "a second announcement only adds a source")
 
 		assert.Equal(t, 1, pq.Size())
 	})
