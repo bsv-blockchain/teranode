@@ -440,7 +440,7 @@ func (u *Server) catchup(ctx context.Context, blockUpTo *model.Block, peerID, ba
 // clearMinedSetOnForkedBlocks clears mined_set on the local blocks above the common ancestor and
 // sends a BlockMinedUnset notification for each, ahead of a possible reorg in
 // fetchAndValidateBlocks. It does nothing when the offered chain does not fork our own or a
-// checkpoint-truncated prefix has less work than our tip. Failures are logged, not returned,
+// checkpoint-truncated prefix has no more work than our tip. Failures are logged, not returned,
 // as they were when this ran inline as step 5.5.
 func (u *Server) clearMinedSetOnForkedBlocks(ctx context.Context, catchupCtx *CatchupContext) {
 	if catchupCtx.forkDepth == 0 {
@@ -448,12 +448,13 @@ func (u *Server) clearMinedSetOnForkedBlocks(ctx context.Context, catchupCtx *Ca
 	}
 
 	// A checkpoint-ended window can stop before the announced target. Its genuine
-	// checkpoint does not prove that this prefix can replace our heavier tip, so
-	// leave the selected chain's mined status intact while fetching the side chain.
+	// checkpoint does not prove that this prefix can replace a tip with at least as much
+	// work (the store keeps the block stored first on a tie), so leave the selected
+	// chain's mined status intact while fetching the side chain.
 	if catchupCtx.headersFetchResult != nil && catchupCtx.headersFetchResult.EndsOnCheckpoint &&
 		catchupCtx.bestBlockMeta != nil && catchupCtx.commonAncestorMeta != nil &&
 		offeredChainWork(catchupCtx.commonAncestorMeta, offeredHeadersAfterAncestor(catchupCtx)).Cmp(
-			new(big.Int).SetBytes(catchupCtx.bestBlockMeta.ChainWork)) < 0 {
+			new(big.Int).SetBytes(catchupCtx.bestBlockMeta.ChainWork)) <= 0 {
 		return
 	}
 
