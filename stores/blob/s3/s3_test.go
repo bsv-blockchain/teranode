@@ -112,7 +112,7 @@ func TestS3_SetAndGet(t *testing.T) {
 
 			// Verify raw data in mock includes headers and footers
 			rawData := mock.store[objectKey]
-			assert.True(t, bytes.HasPrefix(rawData, []byte(wantMagic)), "Raw data should start with header")
+			require.True(t, bytes.HasPrefix(rawData, []byte(wantMagic)), "Raw data should start with header")
 
 			// Test Get - should return data without headers/footers
 			got, err := s3Store.Get(ctx, tt.key, fileType, opts...)
@@ -219,7 +219,7 @@ func TestS3_SetFromReader(t *testing.T) {
 
 			// Verify raw data in mock includes headers and footers
 			rawData := mock.store[objectKey]
-			assert.True(t, bytes.HasPrefix(rawData, []byte(wantMagic)), "Raw data should start with header")
+			require.True(t, bytes.HasPrefix(rawData, []byte(wantMagic)), "Raw data should start with header")
 
 			// Verify content - should return data without headers/footers
 			got, err := s3Store.Get(ctx, tt.key, fileType, opts...)

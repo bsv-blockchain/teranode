@@ -159,7 +159,9 @@ func TestMemory_SetAndGet(t *testing.T) {
 	// Format version 2 gives the stored file the 2.0 magic.
 	v2Key := []byte("2.0")
 	require.NoError(t, store.Set(context.Background(), v2Key, fileformat.FileTypeTx, value, options.WithFormatVersion(fileformat.FormatVersion2)))
-	require.Equal(t, "T-2.0   ", string(store.blobs[hashKey(v2Key, fileformat.FileTypeTx, options.MergeOptions(store.options, nil))].data[:8]))
+	v2Hash := hashKey(v2Key, fileformat.FileTypeTx, options.MergeOptions(store.options, nil))
+	require.Contains(t, store.blobs, v2Hash)
+	require.True(t, bytes.HasPrefix(store.blobs[v2Hash].data, []byte("T-2.0   ")))
 
 	// A Set refused for its format version records neither the key nor a set.
 	sets := store.Counters["set"]

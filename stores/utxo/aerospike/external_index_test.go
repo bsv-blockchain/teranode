@@ -702,6 +702,7 @@ func TestCheckIndexedOutputs(t *testing.T) {
 		wantOutputs map[uint32]bool
 		wantWhole   bool
 		wantLog     string // what checkIndexedParent logs when the parent is read whole
+		wantDebug   bool   // wantLog is a debug line, not a warning
 	}{
 		{name: "kept output with its hash", height: postGenesisHeight, outputs: indexedOutputs{0: tx.Outputs[0]},
 			slots: map[uint32]slot{0: {value: hashOf(0)}}, wantOutputs: map[uint32]bool{0: true}},
@@ -726,7 +727,7 @@ func TestCheckIndexedOutputs(t *testing.T) {
 		{name: "page record missing", height: postGenesisHeight, outputs: indexedOutputs{0: tx.Outputs[0]},
 			slots: map[uint32]slot{0: {missing: true}}, wantWhole: true, wantLog: "page record 0 or its utxos bin is missing"},
 		{name: "page record missing where the file has no output", height: postGenesisHeight, outputs: indexedOutputs{99: nil},
-			slots: map[uint32]slot{99: {missing: true}}, wantWhole: true, wantLog: "page record 0 or its utxos bin is missing"},
+			slots: map[uint32]slot{99: {missing: true}}, wantWhole: true, wantLog: "page record 0 or its utxos bin is missing", wantDebug: true},
 	}
 
 	for _, tc := range cases {
@@ -759,7 +760,8 @@ func TestCheckIndexedOutputs(t *testing.T) {
 				_, whole := (&Store{logger: logs}).checkIndexedParent(&indexedParent{txid: txid, outputs: tc.outputs, creationHeight: tc.height},
 					pages, batchSize, chaincfg.RegressionNetParams.GenesisActivationHeight)
 				require.True(t, whole)
-				require.True(t, logs.saw(tc.wantLog) || logs.sawDebug(tc.wantLog), "got %v and %v", logs.warnings, logs.debugs)
+				require.Equal(t, [2]bool{!tc.wantDebug, tc.wantDebug}, [2]bool{logs.saw(tc.wantLog), logs.sawDebug(tc.wantLog)},
+					"warning and debug: got %v and %v", logs.warnings, logs.debugs)
 
 				return
 			}
