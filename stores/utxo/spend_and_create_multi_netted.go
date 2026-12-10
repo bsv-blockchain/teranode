@@ -35,8 +35,8 @@ type PrefilledSpend struct {
 type UnfinishedListWriter interface {
 	// NetsAboveCheckpoint reports whether lists above the checkpoint are written this way.
 	NetsAboveCheckpoint() bool
-	// UnfinishedRecordFits reports whether tx's record is a single record, the only kind an
-	// unfinished create writes.
+	// UnfinishedRecordFits reports whether the store can write tx's record unfinished. An
+	// unfinished create writes only a single record with the body inline.
 	UnfinishedRecordFits(tx *bt.Tx) bool
 	// CreateUnfinished creates tx's record unfinished. It spends nothing. ErrTxExists means a
 	// record was already there.
@@ -85,9 +85,9 @@ const (
 	// (UnfinishedRecordFits): created unfinished in the first wave, its other inputs spent in the
 	// second, finished in the third.
 	nettedChained
-	// nettedTail has a parent in the list but a record the store cannot write unfinished (stored
-	// externally or needing more than one record), or descends from one: written level by level
-	// after the third wave, as the default order writes it.
+	// nettedTail has a parent in the list but a record the store cannot write unfinished
+	// (UnfinishedRecordFits), or descends from one: written level by level after the third wave, as
+	// the default order writes it.
 	nettedTail
 )
 
@@ -111,8 +111,8 @@ const (
 // chained create that finds a record already there (a repeat of a list that stopped part-way, or a
 // record another path wrote) makes the chained part of the list go level by level instead, with
 // every input spent: a parent is finished at its level before its children spend it. A transaction
-// whose record cannot be written unfinished (stored externally or needing more than one record), and
-// its descendants, are written level by level after the third wave.
+// whose record cannot be written unfinished (UnfinishedRecordFits), and its descendants, are written
+// level by level after the third wave.
 func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedListWriter, widths SpendAndCreateMultiWidths, txs []*bt.Tx,
 	list *SpendAndCreateMultiList, blockHeight uint32, items *listItems) ([]SpendAndCreateMultiResult, error) {
 	txids, parentsInList := list.TxIDs, list.ParentsInList

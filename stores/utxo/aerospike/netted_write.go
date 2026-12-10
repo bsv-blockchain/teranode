@@ -52,7 +52,8 @@ func (s *Store) NetsAboveCheckpoint() bool {
 	return s.settings != nil && s.settings.UtxoStore.NettedListWrite
 }
 
-// UnfinishedRecordFits implements utxo.UnfinishedListWriter: every output fits the master record.
+// UnfinishedRecordFits implements utxo.UnfinishedListWriter: tx has at least one output, every
+// output fits the master record, and its body is stored inline (storesExternally).
 // A transaction this large in bytes can still come back from the server as too big for one record,
 // and its unfinished create then fails.
 func (s *Store) UnfinishedRecordFits(tx *bt.Tx) bool {
@@ -67,7 +68,7 @@ func (s *Store) storesExternally(tx *bt.Tx) bool {
 // CreateUnfinished implements utxo.UnfinishedListWriter.
 func (s *Store) CreateUnfinished(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts ...utxo.CreateOption) (*meta.Data, error) {
 	if !s.UnfinishedRecordFits(tx) {
-		return nil, errors.NewProcessingError("[CreateUnfinished] %s cannot be written unfinished: it is stored externally or needs more than one record", tx.TxIDChainHash())
+		return nil, errors.NewProcessingError("[CreateUnfinished] %s cannot be written unfinished (UnfinishedRecordFits)", tx.TxIDChainHash())
 	}
 
 	return s.create(ctx, tx, blockHeight, &unfinishedCreate{}, opts...)
@@ -192,7 +193,7 @@ func (s *Store) claimOps(parent *bt.Tx, claims []utxo.PrefilledSpend, blockHeigh
 	txid := parent.TxIDChainHash()
 
 	if !s.UnfinishedRecordFits(parent) {
-		return nil, nil, nil, errors.NewProcessingError("[WriteClaims] %s cannot be written unfinished: it is stored externally or needs more than one record", txid)
+		return nil, nil, nil, errors.NewProcessingError("[WriteClaims] %s cannot be written unfinished (UnfinishedRecordFits)", txid)
 	}
 
 	key, err := aerospike.NewKey(s.namespace, s.setName, txid[:])

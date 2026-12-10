@@ -285,8 +285,7 @@ type IgnoreFlags struct {
 	// ListSpend, on the netted list write's spends of the roots and the transactions it creates
 	// unfinished, where a spender's unfinished record may already exist. The transactions that
 	// list writes level by level after its three rounds (one whose record it cannot write
-	// unfinished, such as one stored externally or needing more than one record, and their
-	// descendants) are spent without either.
+	// unfinished, UnfinishedRecordFits, and their descendants) are spent without either.
 	RequireParentOutputs bool
 	// ListSpend marks a spend of the netted list write (UnfinishedListWriter), whose spender's
 	// record the list leaves unfinished, where another writer can finish it on this call's spends.
