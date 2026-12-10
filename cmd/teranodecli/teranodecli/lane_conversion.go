@@ -48,8 +48,9 @@ It runs the same scan as audit-lane-coverage over the whole store, walking the m
 genesis. The store is complete when the audit finds no fault and every count is one an empty
 segment accepts: own positions in lanes 0 to 253, coinbases in lane 254 at one of their blocks,
 parent copies holding one entry per distinct parent (or present, where the store keeps no inputs
-to count them by), spent slots holding a spender position, the checkpoint marker or a frozen
-output, pages holding no position or their master's, pages whose master record is gone, unmined
+to count them by), spent slots holding a spender position, the checkpoint marker, a frozen
+output or lane 255 position 1 (the fill's placeholder, accepted only while the genesis block
+holds the row for it), pages holding no position or their master's, pages whose master record is gone, unmined
 or off-chain records, records whose block's rows list them, utxoset coins the rows check queued
 or skipped, and one main-chain block without rows below the first with rows (genesis). A
 transaction record whose own position is in lane 255, which only a numbering conversion assigns,
@@ -295,6 +296,32 @@ func conversionScanThen(scan laneConversionScan, chain laneMapRowInserter, src *
 	}
 }
 
+// slotMarkerWithoutRow is the gap of spent slots holding lane 255 position 1 while the genesis
+// block holds no row for that position.
+const slotMarkerWithoutRow audit.Count = "spent slot: conversion marker, with no genesis row for it"
+
+// holdsSentinelRow reports that the genesis block's map rows are exactly the lane 255 position 1 row.
+func holdsSentinelRow(ctx context.Context, src audit.RowSource, genesisID uint32) (bool, error) {
+	stored, err := src.LaneMapRows(ctx, genesisID)
+	if err != nil {
+		return false, err
+	}
+
+	want, err := sentinelMapRows()
+	if err != nil {
+		return false, err
+	}
+
+	same := len(stored) == len(want)
+	for i := 0; same && i < len(want); i++ {
+		if same, err = lane.SameRow(stored[i], want[i]); err != nil {
+			return false, err
+		}
+	}
+
+	return same, nil
+}
+
 // sentinelRowFits fails when the genesis block already holds map rows other than the lane 255
 // position 1 row, since a run's insert-only write of that row would then be refused.
 func sentinelRowFits(ctx context.Context, src audit.RowSource, genesisID uint32) error {
@@ -303,16 +330,9 @@ func sentinelRowFits(ctx context.Context, src audit.RowSource, genesisID uint32)
 		return err
 	}
 
-	want, err := sentinelMapRows()
+	same, err := holdsSentinelRow(ctx, src, genesisID)
 	if err != nil {
 		return err
-	}
-
-	same := len(stored) == len(want)
-	for i := 0; same && i < len(want); i++ {
-		if same, err = lane.SameRow(stored[i], want[i]); err != nil {
-			return err
-		}
 	}
 
 	if !same {
@@ -527,6 +547,17 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 	gaps, err := tally.EmptySegmentGaps()
 	if err != nil {
 		return err
+	}
+
+	if n := tally.Counts[audit.SlotConversionMarker]; n > 0 {
+		held, err := holdsSentinelRow(ctx, src, chain.Blocks[0].ID)
+		if err != nil {
+			return err
+		}
+
+		if !held {
+			gaps = append(gaps, audit.Gap{What: slotMarkerWithoutRow, N: n})
+		}
 	}
 
 	for _, g := range gaps {

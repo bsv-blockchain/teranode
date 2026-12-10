@@ -64,6 +64,18 @@ func (c *laneConversionHarness) addRows(blockID uint32, position uint64) {
 	require.NoError(c.t, c.chain.InsertLaneMapRows(c.ctx, blockID, rows))
 }
 
+// withMarkers counts n spent slots holding the conversion marker on top of what scan counts.
+func withMarkers(scan laneAuditScan, n int64) laneAuditScan {
+	return func(ctx context.Context, chain *audit.Chain) (*audit.Tally, error) {
+		tally, err := scan(ctx, chain)
+		if err == nil && n > 0 {
+			tally.Inc(audit.SlotConversionMarker, n)
+		}
+
+		return tally, err
+	}
+}
+
 // scan finds the covered records, then each extra record.
 func (c *laneConversionHarness) scan(extra ...audit.Record) laneAuditScan {
 	return func(_ context.Context, chain *audit.Chain) (*audit.Tally, error) {
@@ -145,6 +157,7 @@ func TestRunLaneConversionRefusesWithoutWriting(t *testing.T) {
 	cases := []struct {
 		name    string
 		extra   func(first uint32) []audit.Record
+		markers int64
 		dryRun  bool
 		wantErr string
 		wantOut string
@@ -166,6 +179,8 @@ func TestRunLaneConversionRefusesWithoutWriting(t *testing.T) {
 			return []audit.Record{{Kind: "test", Own: lane.Pack(lane.BackfillLane, 2), Parents: audit.ParentsPresent}}
 		},
 			wantErr: "numbered or filled", wantOut: "only a numbering conversion assigns"},
+		{name: "a conversion marker with no genesis row", markers: 2,
+			wantErr: "numbered or filled", wantOut: "gap: " + string(slotMarkerWithoutRow) + ": 2"},
 		// Position 9 is in no row of the first block, so the record is a fault.
 		{name: "a fault", extra: func(first uint32) []audit.Record {
 			return []audit.Record{{Kind: "test", Own: lane.Pack(3, 9), BlockIDs: []uint32{first}, Parents: audit.ParentsPresent}}
@@ -182,7 +197,7 @@ func TestRunLaneConversionRefusesWithoutWriting(t *testing.T) {
 				extra = tc.extra(c.first)
 			}
 
-			out, err := c.run(c.chain, c.scan(extra...), "m", tc.dryRun)
+			out, err := c.run(c.chain, withMarkers(c.scan(extra...), tc.markers), "m", tc.dryRun)
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr, out)
 			} else {
@@ -445,7 +460,8 @@ func TestBackfillSentinelRow(t *testing.T) {
 	require.Equal(t, lane.BackfillSlotSentinel, rows[0].First)
 	require.Equal(t, lane.BackfillSlotSentinel, rows[0].Last)
 
-	out, err := c.run(c.chain, c.scan(), "manifest", false)
+	// Slots holding the marker the row covers complete.
+	out, err := c.run(c.chain, withMarkers(c.scan(), 2), "manifest", false)
 	require.NoError(t, err, out)
 	require.True(t, c.finished())
 

@@ -272,6 +272,7 @@ func TestFillLaneCoverage(t *testing.T) {
 
 		// The tally counts each record as the run would leave it.
 		require.Equal(t, int64(1), tally.Counts[audit.SlotEmpty])
+		require.Equal(t, int64(1), tally.Counts[audit.SlotConversionMarker], "the placeholder the fill writes")
 		require.Equal(t, int64(5), tally.Counts[audit.ParentsMissing])
 		require.Zero(t, tally.Counts[audit.OwedMoves])
 	})
@@ -301,6 +302,7 @@ func TestFillLaneCoverage(t *testing.T) {
 
 		require.GreaterOrEqual(t, sentinelRows, 1, "the genesis row is written before its slot")
 		require.Equal(t, int64(1), tally.Counts[audit.SlotEmpty])
+		require.Equal(t, int64(1), tally.Counts[audit.SlotConversionMarker], "the placeholder the fill writes")
 		require.Equal(t, int64(5), tally.Counts[audit.ParentsMissing])
 		require.Zero(t, tally.Counts[audit.OwedMoves])
 
@@ -557,7 +559,7 @@ func TestFillLaneCoverage(t *testing.T) {
 
 	t.Run("a transaction naming more keys than one batch takes is read and moved in chunks", func(t *testing.T) {
 		t.Cleanup(teranode_aerospike.SetMaxParentLanePositions(10))
-		t.Cleanup(teranode_aerospike.SetFillBatchKeys(2))
+		t.Cleanup(teranode_aerospike.SetMaxBatchKeys(2))
 
 		// A child of three positioned parents with no copy, and a spender owing three slot moves.
 		parents, owedParents := make([]*bt.Tx, 0, 3), make([]*bt.Tx, 0, 3)

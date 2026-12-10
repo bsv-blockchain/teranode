@@ -261,7 +261,8 @@ func (s *Store) RestoreConflictSpends(ctx context.Context, spends []*utxo.Spend,
 }
 
 // restoredSpenderPositions reads, at shadow, the own lane position of each spender a batch of
-// restored spends names, from its master record, in one batch read under ctx's deadline. The
+// restored spends names, from its master record, in batch reads of at most maxBatchKeys keys, each
+// under ctx's deadline. The
 // unspend before a restore zeroed each output's slot, so the restore writes the spender's position
 // back, as its first spend did. A spender whose record is missing, or holds no position, is left
 // out, and its spend is restored without one, as before. A read that fails fails the restore, which
@@ -293,13 +294,15 @@ func (s *Store) restoredSpenderPositions(ctx context.Context, spends []*utxo.Spe
 		records[i] = as.NewBatchRead(readPolicy, key, []string{fields.LanePosition.String()})
 	}
 
-	policy, err := s.deadlineBatchPolicy(ctx)
-	if err != nil {
-		return nil, errors.NewContextCanceledError("[RestoreConflictSpends] no time left to read %d spenders' lane positions", len(spenders), err)
-	}
+	for start := 0; start < len(records); start += maxBatchKeys {
+		policy, err := s.deadlineBatchPolicy(ctx)
+		if err != nil {
+			return nil, errors.NewContextCanceledError("[RestoreConflictSpends] no time left to read %d spenders' lane positions", len(spenders), err)
+		}
 
-	if err = s.batchOperate(policy, records); err != nil {
-		return nil, errors.NewStorageError("[RestoreConflictSpends] reading %d spenders' lane positions", len(spenders), err)
+		if aErr := s.batchOperate(policy, records[start:min(start+maxBatchKeys, len(records))]); aErr != nil {
+			return nil, errors.NewStorageError("[RestoreConflictSpends] reading %d spenders' lane positions", len(spenders), aErr)
+		}
 	}
 
 	positions := make(map[chainhash.Hash]uint64, len(spenders))

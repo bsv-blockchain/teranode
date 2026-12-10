@@ -31,7 +31,7 @@ func TestEmptySegmentGaps(t *testing.T) {
 	refused := []Count{
 		OwnNone, OwnInvalid, OwnCoinbaseLaneWrong, OwnCoinbaseLaneNotCB, OwnCoinbaseElsewhere,
 		OwnConversionLane, ParentsMissing, ParentsMalformed, ParentsSampleWrong,
-		SlotConversionMarker, SlotEmpty, SlotInvalid, SlotUnreadable, PageOwnWrong, PageInvalidOwn, OwedMoves, Unrecognised,
+		SlotEmpty, SlotInvalid, SlotUnreadable, PageOwnWrong, PageInvalidOwn, OwedMoves, Unrecognised,
 		CoverCoinNotCB, CoverCoinCoinbaseWrong, CoverBadRow, BlocksBadRows,
 		ParentsSampleUnread, PageMasterUnread, BlockIDsUnreadable,
 		CoinWithoutPosition, CoinInvalid, JournalWithoutPosition, JournalInvalid,
@@ -50,6 +50,7 @@ func TestEmptySegmentGaps(t *testing.T) {
 
 	accepted := []Count{
 		ParentsUncounted, ParentsSampleMatch, ParentsSampleUnchecked, PageNoMaster, CoverCoinQueued, CoverCoinSkipped,
+		SlotConversionMarker,
 	}
 
 	for _, c := range accepted {

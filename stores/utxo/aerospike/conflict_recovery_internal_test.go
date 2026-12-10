@@ -252,6 +252,50 @@ func TestConflictRecovery_DamagedRecords(t *testing.T) {
 // At shadow every spend RestoreConflictSpends writes counts once, here as not carrying a lane
 // position, since the spender holds none; with lane positions off nothing is counted, and a batch
 // that fails counts nothing.
+// A restore reads its spenders' positions in batches Aerospike accepts, however many spenders a
+// batch of spends names, and restores every spend.
+func TestRestoreConflictSpendsReadsSpendersInChunks(t *testing.T) {
+	s, _ := setupStoreForLockTest(t)
+	ctx := t.Context()
+
+	_, child := restoreTestTxs(t, s, 3)
+
+	spends, err := utxo.GetSpends(child)
+	require.NoError(t, err)
+	require.NoError(t, s.Unspend(ctx, spends))
+
+	// Each output is restored as spent by a spender of its own, three spenders in one batch.
+	for i, sp := range spends {
+		data := *sp.SpendingData
+		data.TxID = &chainhash.Hash{0xc7, byte(i)}
+		spends[i].SpendingData = &data
+	}
+
+	s.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+	s.settings.UtxoStore.SpendBatcherSize = 10
+
+	was := maxBatchKeys
+	maxBatchKeys = 1
+	t.Cleanup(func() { maxBatchKeys = was })
+
+	widest := 0
+	s.batchOperateFn = func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+		widest = max(widest, len(records))
+		return s.client.BatchOperate(policy, records)
+	}
+	t.Cleanup(func() { s.batchOperateFn = nil })
+
+	require.NoError(t, s.RestoreConflictSpends(ctx, spends, 2))
+	require.Equal(t, 1, widest, "no batch may carry more keys than maxBatchKeys")
+
+	for i, sp := range spends {
+		res, err := s.GetSpend(ctx, sp)
+		require.NoError(t, err)
+		require.NotNil(t, res.SpendingData)
+		require.Equal(t, chainhash.Hash{0xc7, byte(i)}, *res.SpendingData.TxID)
+	}
+}
+
 func TestRestoreConflictSpendsCountsEachRestoredSpend(t *testing.T) {
 	// Not parallel: it reads the process-wide lane spend counts, which other tests' spends add to.
 	s, _ := setupStoreForLockTest(t)

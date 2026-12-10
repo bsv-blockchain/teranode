@@ -219,12 +219,12 @@ func SetSentinelRowTimeout(d time.Duration) (restore func()) {
 	return func() { sentinelRowTimeout = was }
 }
 
-// SetFillBatchKeys lowers the most keys one batch of the fill sends, and returns the restore.
-func SetFillBatchKeys(n int) (restore func()) {
-	old := fillBatchKeys
-	fillBatchKeys = n
+// SetMaxBatchKeys lowers the most keys one batch of the fill sends, and returns the restore.
+func SetMaxBatchKeys(n int) (restore func()) {
+	old := maxBatchKeys
+	maxBatchKeys = n
 
-	return func() { fillBatchKeys = old }
+	return func() { maxBatchKeys = old }
 }
 
 // WrapBatchOperateForTest has every batch the store sends pass through wrap after the server

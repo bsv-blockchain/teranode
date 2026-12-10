@@ -215,19 +215,20 @@ func goneSinceScan(rec *aerospike.Record, aErr aerospike.Error) bool {
 	return (aErr != nil && aErr.Matches(types.KEY_NOT_FOUND_ERROR)) || (aErr == nil && rec == nil)
 }
 
-// fillBatchKeys is the most keys one batch of the fill sends. Aerospike refuses a batch over its
-// batch-max-requests, 5,000 keys by default, and one transaction can name more parents or owed moves.
-var fillBatchKeys = 1_000
+// maxBatchKeys is the most keys one batch of the fill or of a conflict restore's spender read
+// sends. Aerospike refuses a batch over its batch-max-requests, 5,000 keys by default, and one
+// transaction can name more parents or owed moves.
+var maxBatchKeys = 1_000
 
-// batchInChunks sends records in batches of at most fillBatchKeys, each under ctx's deadline.
+// batchInChunks sends records in batches of at most maxBatchKeys, each under ctx's deadline.
 func (f *laneFill) batchInChunks(ctx context.Context, records []aerospike.BatchRecordIfc) error {
-	for start := 0; start < len(records); start += fillBatchKeys {
+	for start := 0; start < len(records); start += maxBatchKeys {
 		policy, err := f.s.deadlineBatchPolicy(ctx)
 		if err != nil {
 			return err
 		}
 
-		if aErr := f.s.batchOperate(policy, records[start:min(start+fillBatchKeys, len(records))]); aErr != nil {
+		if aErr := f.s.batchOperate(policy, records[start:min(start+maxBatchKeys, len(records))]); aErr != nil {
 			return aErr
 		}
 	}
@@ -820,8 +821,8 @@ func (f *laneFill) planOwedMoves(ctx context.Context, key *aerospike.Key, txid c
 				landed[i] = true
 			}
 		} else {
-			for start := 0; start < len(moves); start += fillBatchKeys {
-				end := min(start+fillBatchKeys, len(moves))
+			for start := 0; start < len(moves); start += maxBatchKeys {
+				end := min(start+maxBatchKeys, len(moves))
 
 				chunk, mErr := f.s.moveSlots(ctx, moves[start:end])
 				if mErr != nil {
