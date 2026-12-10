@@ -2002,6 +2002,13 @@ func TestRollForwardCreating(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, f.lastOpts.SpendOnly, "must still be spend-only")
 		require.True(t, f.lastOpts.IgnoreFlags.IgnoreLocked, "the caller's IgnoreLocked must reach the spend, so a locked parent does not defeat recovery")
+		require.True(t, f.lastOpts.IgnoreFlags.SkipUTXOHashCheck, "a tx that carries no parent outputs was stored by outpoint and is completed by outpoint")
+
+		extended := &fakeRollForwarder{spends: []*Spend{{}, {}}}
+
+		_, _, err = RollForwardCreating(ctx, ulogger.TestLogger{}, extended, scriptedTwoInputTx(t), nil, 100)
+		require.NoError(t, err)
+		require.False(t, extended.lastOpts.IgnoreFlags.SkipUTXOHashCheck, "an extended tx keeps the hash check")
 	})
 
 	t.Run("fails closed and releases the lease when the re-spend covers fewer inputs than the tx has", func(t *testing.T) {
@@ -3472,24 +3479,29 @@ func TestRollBackCreating(t *testing.T) {
 	tx := scriptedTwoInputTx(t)
 	noInputs := bt.NewTx()
 
-	t.Run("marks, checks the leases, unspends every input of the tx, then deletes", func(t *testing.T) {
-		f := &fakeSequentialStore{}
+	// A transaction without its parents' outputs, as an outpoint-only create stores it, is reversed
+	// by outpoint: a rollback that could not build its spends would leave the record rolling back.
+	for name, tx := range map[string]*bt.Tx{"": tx, ", by outpoint for a tx without parent outputs": childOf(t, []chainhash.Hash{{1}, {2}}, []uint32{0, 1})} {
+		t.Run("marks, checks the leases, unspends every input of the tx, then deletes"+name, func(t *testing.T) {
+			f := &fakeSequentialStore{}
 
-		err := RollBackCreating(ctx, logger, f, tx, nil)
-		require.NoError(t, err)
-		require.Equal(t, []string{"begin", "unspend", "release", "delete"}, f.callSeq)
-		require.Len(t, f.unspentWith, 2)
+			err := RollBackCreating(ctx, logger, f, tx, nil)
+			require.NoError(t, err)
+			require.Equal(t, []string{"begin", "unspend", "release", "delete"}, f.callSeq)
+			require.Len(t, f.unspentWith, 2)
 
-		for i, sp := range f.unspentWith {
-			require.Equal(t, tx.Inputs[i].PreviousTxIDChainHash().String(), sp.TxID.String())
-			require.Equal(t, tx.Inputs[i].PreviousTxOutIndex, sp.Vout)
-			require.Equal(t, tx.TxIDChainHash().String(), sp.SpendingData.TxID.String())
-			require.Equal(t, i, sp.SpendingData.Vin)
-		}
+			for i, sp := range f.unspentWith {
+				require.Equal(t, tx.Inputs[i].PreviousTxIDChainHash().String(), sp.TxID.String())
+				require.Equal(t, tx.Inputs[i].PreviousTxOutIndex, sp.Vout)
+				require.Equal(t, tx.TxIDChainHash().String(), sp.SpendingData.TxID.String())
+				require.Equal(t, i, sp.SpendingData.Vin)
+				require.Equal(t, !tx.IsExtended(), sp.OutpointOnly)
+			}
 
-		require.Len(t, f.deletedHashes, 1)
-		require.Equal(t, tx.TxIDChainHash().String(), f.deletedHashes[0].String())
-	})
+			require.Len(t, f.deletedHashes, 1)
+			require.Equal(t, tx.TxIDChainHash().String(), f.deletedHashes[0].String())
+		})
+	}
 
 	t.Run("claims and ends the rollback of the attempt it names", func(t *testing.T) {
 		f := &fakeSequentialStore{}
@@ -3657,18 +3669,24 @@ func TestFinishRollBackCreating(t *testing.T) {
 	tx := scriptedTwoInputTx(t)
 	attempt := []byte{9}
 
-	t.Run("takes the hold, reads the leases, unspends every input, releases and ends", func(t *testing.T) {
-		f := &fakeSequentialStore{}
+	for name, tx := range map[string]*bt.Tx{"": tx, ", by outpoint for a tx without parent outputs": childOf(t, []chainhash.Hash{{1}, {2}}, []uint32{0, 1})} {
+		t.Run("takes the hold, reads the leases, unspends every input, releases and ends"+name, func(t *testing.T) {
+			f := &fakeSequentialStore{}
 
-		finished, err := FinishRollBackCreating(ctx, logger, f, tx, attempt, false)
-		require.NoError(t, err)
-		require.True(t, finished)
-		require.Equal(t, []string{"take", "leases", "unspend", "release", "delete"}, f.callSeq)
-		require.Equal(t, [][]byte{attempt}, f.takeTokens)
-		require.Equal(t, [][]byte{attempt}, f.leasesTokens)
-		require.Equal(t, [][]byte{attempt}, f.endTokens)
-		require.Len(t, f.unspentWith, 2, "every input of the tx, not a subset")
-	})
+			finished, err := FinishRollBackCreating(ctx, logger, f, tx, attempt, false)
+			require.NoError(t, err)
+			require.True(t, finished)
+			require.Equal(t, []string{"take", "leases", "unspend", "release", "delete"}, f.callSeq)
+			require.Equal(t, [][]byte{attempt}, f.takeTokens)
+			require.Equal(t, [][]byte{attempt}, f.leasesTokens)
+			require.Equal(t, [][]byte{attempt}, f.endTokens)
+			require.Len(t, f.unspentWith, 2, "every input of the tx, not a subset")
+
+			for _, sp := range f.unspentWith {
+				require.Equal(t, !tx.IsExtended(), sp.OutpointOnly)
+			}
+		})
+	}
 
 	t.Run("a reversed record is only ended", func(t *testing.T) {
 		f := &fakeSequentialStore{takeDeclined: true, leasesLive: -1}

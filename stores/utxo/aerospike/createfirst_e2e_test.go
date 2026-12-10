@@ -3,6 +3,7 @@ package aerospike_test
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"sync"
 	"testing"
 	"time"
@@ -93,40 +94,57 @@ func TestSpendAndCreate_CreateFirst_DoubleSpendLeavesNoRecord(t *testing.T) {
 
 	client, store, ctx, deferFn := initAerospike(t, tSettings, logger)
 	t.Cleanup(deferFn)
-	cleanDB(t, client)
 
-	_, err := store.Create(ctx, tests.ParentTx, 100)
-	require.NoError(t, err)
+	// The outpoint-only loser carries no parent outputs, as below a checkpoint: its rollback
+	// reverses by outpoint, or the record would stay rolling back with the free input spent.
+	for _, outpointOnly := range []bool{false, true} {
+		t.Run(fmt.Sprintf("outpoint only %v", outpointOnly), func(t *testing.T) {
+			cleanDB(t, client)
 
-	winner := spendableChildTx(t, tests.ParentTx, 1)
-	_, err = store.Spend(ctx, winner, 101, utxo.IgnoreFlags{SkipUTXOHashCheck: true})
-	require.NoError(t, err)
+			_, err := store.Create(ctx, tests.ParentTx, 100)
+			require.NoError(t, err)
 
-	loser := spendableChildTx(t, tests.ParentTx, 1)
-	require.NoError(t, loser.From(
-		tests.ParentTx.TxIDChainHash().String(), 2,
-		tests.ParentTx.Outputs[2].LockingScript.String(),
-		tests.ParentTx.Outputs[2].Satoshis,
-	))
-	loser.Version = 8
+			winner := spendableChildTx(t, tests.ParentTx, 1)
+			_, err = store.Spend(ctx, winner, 101, utxo.IgnoreFlags{SkipUTXOHashCheck: true})
+			require.NoError(t, err)
 
-	_, _, err = store.SpendAndCreate(ctx, loser, 101)
-	require.Error(t, err, "the create-first double-spend loser must fail")
+			loser := spendableChildTx(t, tests.ParentTx, 1)
+			require.NoError(t, loser.From(
+				tests.ParentTx.TxIDChainHash().String(), 2,
+				tests.ParentTx.Outputs[2].LockingScript.String(),
+				tests.ParentTx.Outputs[2].Satoshis,
+			))
+			loser.Version = 8
 
-	requireHeld(t, ctx, store, loser.TxIDChainHash(), "the loser's tentative record is replaced by a hold, never left spendable")
+			var opts []utxo.CreateOption
 
-	competitor := spendableChildTx(t, tests.ParentTx, 1)
-	competitor.Version = 9
+			if outpointOnly {
+				loser, err = bt.NewTxFromBytes(loser.Bytes())
+				require.NoError(t, err)
+				require.False(t, loser.IsExtended())
 
-	_, err = store.Spend(ctx, competitor, 102, utxo.IgnoreFlags{SkipUTXOHashCheck: true})
-	require.Error(t, err)
-	require.True(t, errors.Is(err, errors.ErrSpent), "the winner's spend must be intact, got: %v", err)
+				opts = []utxo.CreateOption{utxo.WithSkipUTXOHashCheck(true), utxo.WithSkipExtendedInputs(true)}
+			}
 
-	freeInput := spendableChildTx(t, tests.ParentTx, 2)
-	freeInput.Version = 10
+			_, _, err = store.SpendAndCreate(ctx, loser, 101, opts...)
+			require.Error(t, err, "the create-first double-spend loser must fail")
 
-	_, err = store.Spend(ctx, freeInput, 102, utxo.IgnoreFlags{SkipUTXOHashCheck: true})
-	require.NoError(t, err, "a free input the loser took must be unspent again")
+			requireHeld(t, ctx, store, loser.TxIDChainHash(), "the loser's tentative record is replaced by a hold, never left spendable")
+
+			competitor := spendableChildTx(t, tests.ParentTx, 1)
+			competitor.Version = 9
+
+			_, err = store.Spend(ctx, competitor, 102, utxo.IgnoreFlags{SkipUTXOHashCheck: true})
+			require.Error(t, err)
+			require.True(t, errors.Is(err, errors.ErrSpent), "the winner's spend must be intact, got: %v", err)
+
+			freeInput := spendableChildTx(t, tests.ParentTx, 2)
+			freeInput.Version = 10
+
+			_, err = store.Spend(ctx, freeInput, 102, utxo.IgnoreFlags{SkipUTXOHashCheck: true})
+			require.NoError(t, err, "a free input the loser took must be unspent again")
+		})
+	}
 }
 
 // TestSpendAndCreate_CreateFirst_MissingParentLeavesNoRecord pins that the fresh create-first
@@ -297,6 +315,28 @@ func TestSetMined_CreatingRecord_RollsForwardWithFlagOff(t *testing.T) {
 			_, err = store.Spend(ctx, competitor, 102, utxo.IgnoreFlags{SkipUTXOHashCheck: true})
 			require.Error(t, err, "the rolled-forward tx must have spent its input; a competitor must be rejected")
 			require.True(t, errors.Is(err, errors.ErrSpent), "expected ErrSpent, got: %v", err)
+
+			// A creating record stored by outpoint, as below a checkpoint, reads back without its
+			// parents' outputs; the pre-flight completes it by outpoint.
+			plain, err := bt.NewTxFromBytes(spendableChildTx(t, tests.ParentTx, 1).Bytes())
+			require.NoError(t, err)
+
+			_, err = store.Create(ctx, plain, 101, utxo.WithCreating(true), utxo.WithSkipExtendedInputs(true))
+			require.NoError(t, err)
+
+			_, err = store.SetMinedMulti(ctx, []*chainhash.Hash{plain.TxIDChainHash()}, utxo.MinedBlockInfo{
+				BlockID: 1, BlockHeight: 101, SubtreeIdx: 0, OnLongestChain: true,
+			})
+			require.NoError(t, err)
+
+			require.NoError(t, store.GetMeta(ctx, plain.TxIDChainHash(), got))
+			require.False(t, got.Creating, "setMined must finalize a creating record that was stored by outpoint")
+
+			competitor = spendableChildTx(t, tests.ParentTx, 1)
+			competitor.Version = 43
+
+			_, err = store.Spend(ctx, competitor, 102, utxo.IgnoreFlags{SkipUTXOHashCheck: true})
+			require.ErrorIs(t, err, errors.ErrSpent, "the record stored by outpoint must have spent its input")
 		})
 	}
 }

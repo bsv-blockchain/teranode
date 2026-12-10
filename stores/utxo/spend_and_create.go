@@ -1362,7 +1362,7 @@ func rollBackCreating(ctx context.Context, logger ulogger.Logger, s CreatingRoll
 		return false, nil
 	}
 
-	inputs, err := GetSpends(tx)
+	inputs, err := inputSpends(tx)
 	if err != nil {
 		logger.Errorf("SpendAndCreate create-first: building the input spends failed for %s, tx left rolling back for the sweep: %v", hash.String(), err)
 		releaseRollbackHold(ctx, logger, s, hash, attempt)
@@ -1432,7 +1432,7 @@ func FinishRollBackCreating(ctx context.Context, logger ulogger.Logger, s Creati
 			return false, err
 		}
 
-		inputs, err := GetSpends(tx)
+		inputs, err := inputSpends(tx)
 		if err == nil && len(inputs) > 0 {
 			rbCtx, cancel := rollbackContext(ctx, s)
 			err = UnspendTolerantOfMissingParents(WithReversedRecord(rbCtx, hash), s, inputs)
@@ -2011,7 +2011,15 @@ type CreatingRollForwarder interface {
 // barrier, and the roll-forward then fails with ErrTxLocked, which is a retry. The re-spend
 // does not set RequireParentOutputs, because the record it finds exists by design and a
 // parent is pruned only once every output is spent.
+//
+// A transaction that carries no parent outputs, as the record of a below-checkpoint outpoint-only
+// create returns it, is spent again by outpoint: no UTXO hash can be built from it, and the create
+// it completes was made the same way.
 func RollForwardCreating(ctx context.Context, logger ulogger.Logger, s CreatingRollForwarder, tx *bt.Tx, attempt []byte, blockHeight uint32, opts ...CreateOption) (spends []*Spend, completed bool, err error) {
+	if !tx.IsExtended() && !tx.IsCoinbase() {
+		opts = append(opts[:len(opts):len(opts)], WithSkipUTXOHashCheck(true))
+	}
+
 	return rollForwardCreating(ctx, logger, s, tx, attempt, func(rfCtx context.Context) ([]*Spend, error) {
 		_, spends, err := s.SpendAndCreate(rfCtx, tx, blockHeight, append([]CreateOption{WithSpendOnly()}, opts...)...)
 
@@ -2186,7 +2194,7 @@ func rollForwardCreating(ctx context.Context, logger ulogger.Logger, s creatingF
 		// does not undo the spend.
 		logger.Warnf("RollForwardCreating: the re-spend of %s was refused, and its finalize had already begun, so the finalize is completed: %v", hash.String(), err)
 
-		spends, _ = GetSpends(tx)
+		spends, _ = inputSpends(tx)
 	}
 
 	// The spends are done, so the finalize runs to its end whatever happens to the caller's
@@ -2364,7 +2372,7 @@ func leaseRefused(ctx context.Context, s creatingFinisher, tx *bt.Tx, attempt []
 	// The inputs of a final record are spent. Their spends are returned for the caller's hand-off;
 	// a transaction they cannot be built from returns none, which is not a failure of a record
 	// that is already complete.
-	spends, _ := GetSpends(tx)
+	spends, _ := inputSpends(tx)
 
 	return spends, false, nil
 }
