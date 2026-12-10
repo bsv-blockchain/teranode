@@ -110,6 +110,10 @@ func (d *Stores) GetUtxoStore(ctx context.Context, logger ulogger.Logger,
 		return nil, err
 	}
 
+	if err := appSettings.CheckLaneCap(); err != nil {
+		return nil, err
+	}
+
 	store, err := newMainUtxoStore(ctx, logger, appSettings)
 	if err != nil {
 		return nil, err

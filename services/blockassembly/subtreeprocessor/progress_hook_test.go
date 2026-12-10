@@ -51,7 +51,8 @@ func (r *progressRecorder) seen() []chainhash.Hash {
 
 // newProgressTestProcessor builds a started processor on a sqlitememory UTXO
 // store, with a blockchain mock the caller configures.
-func newProgressTestProcessor(t *testing.T, blockchainClient *blockchain.Mock) (*SubtreeProcessor, *sql.Store) {
+// configure, if given, changes the settings before the processor starts, since its goroutine reads them.
+func newProgressTestProcessor(t *testing.T, blockchainClient *blockchain.Mock, configure ...func(*settings.Settings)) (*SubtreeProcessor, *sql.Store) {
 	t.Helper()
 
 	ctx := t.Context()
@@ -71,7 +72,12 @@ func newProgressTestProcessor(t *testing.T, blockchainClient *blockchain.Mock) (
 		}
 	}()
 
-	stp, err := NewSubtreeProcessor(ctx, ulogger.TestLogger{}, test.CreateBaseTestSettings(t), blob_memory.New(), blockchainClient, utxoStore, newSubtreeChan)
+	tSettings := test.CreateBaseTestSettings(t)
+	for _, c := range configure {
+		c(tSettings)
+	}
+
+	stp, err := NewSubtreeProcessor(ctx, ulogger.TestLogger{}, tSettings, blob_memory.New(), blockchainClient, utxoStore, newSubtreeChan)
 	require.NoError(t, err)
 
 	stp.Start(ctx)
@@ -333,8 +339,9 @@ func TestProgressHookBeatsThroughAReset(t *testing.T) {
 // It must still beat once per block in each loop, and at shadow give each coinbase its block's ID
 // in the coinbase lane.
 func TestProgressHookBeatsThroughAFastForwardReset(t *testing.T) {
-	stp, utxoStore := newProgressTestProcessor(t, resetBlockchainMock())
-	stp.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+	stp, utxoStore := newProgressTestProcessor(t, resetBlockchainMock(), func(s *settings.Settings) {
+		s.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+	})
 
 	counter := &countingHook{}
 	stp.SetProgressHook(counter.hook)

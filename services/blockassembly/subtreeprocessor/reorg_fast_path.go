@@ -611,6 +611,15 @@ func (stp *SubtreeProcessor) applyFastReorg(ctx context.Context, plan *fastReorg
 		}()
 	}
 
+	// The running cap's drops do not decline the fast path; the winners' mined ones are forgotten.
+	if forgotten := stp.forgetMinedCapDrops(plan.winners); len(forgotten) != 0 {
+		defer func() {
+			if err != nil {
+				stp.restoreForgottenCapDrops(forgotten)
+			}
+		}()
+	}
+
 	stp.flushDiskTxMapWriters()
 	stp.drainAndLogDiskTxMapErr("reorgBlocks_inplace_commit")
 

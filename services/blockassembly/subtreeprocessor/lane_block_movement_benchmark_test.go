@@ -115,6 +115,38 @@ func laneMoveBenchProcessor(b *testing.B, disk, shadow bool) *SubtreeProcessor {
 	return stp
 }
 
+// laneMoveBenchVariant is a benchmark's lane step: off, shadow, or shadow with a running cap that
+// a tenth of each lane's positions are below, the count-only cap of a node before the conversion.
+type laneMoveBenchVariant struct {
+	shadow, capped bool
+}
+
+var laneMoveBenchVariants = []laneMoveBenchVariant{{false, false}, {true, false}, {true, true}}
+
+func (v laneMoveBenchVariant) suffix() string {
+	if v.capped {
+		return "/cap=tenth-over"
+	}
+
+	return ""
+}
+
+// capPool gives stp the variant's running cap. laneMoveBenchSource numbers each of its 17 lanes from
+// 1 to about 61,700.
+func (v laneMoveBenchVariant) capPool(stp *SubtreeProcessor) {
+	if !v.capped {
+		return
+	}
+
+	c := &lane.Cap{}
+	for l := uint8(0); l < 17; l++ {
+		c.Grants = append(c.Grants, lane.CapGrant{Lane: l, First: laneMoveBenchTxs / 17 / 10})
+	}
+
+	stp.laneCap.Store(newLaneCapView(1_000, c))
+	stp.startCapWalk()
+}
+
 // heapPeak samples the live heap until stop is called, and returns the highest reading above the
 // one taken when it started.
 func heapPeak() (stop func() uint64) {
@@ -199,8 +231,10 @@ func BenchmarkLaneRemainderRebuild(b *testing.B) {
 	require.NoError(b, mined.Freeze(runtime.GOMAXPROCS(0)))
 
 	for _, disk := range []bool{false, true} {
-		for _, shadow := range []bool{false, true} {
-			b.Run(fmt.Sprintf("disk=%t/shadow=%t", disk, shadow), func(b *testing.B) {
+		for _, v := range laneMoveBenchVariants {
+			shadow := v.shadow
+
+			b.Run(fmt.Sprintf("disk=%t/shadow=%t%s", disk, shadow, v.suffix()), func(b *testing.B) {
 				src := laneMoveBenchSource(b, disk, hashes)
 
 				var peakMB float64
@@ -209,6 +243,7 @@ func BenchmarkLaneRemainderRebuild(b *testing.B) {
 					b.StopTimer()
 
 					stp := laneMoveBenchProcessor(b, disk, shadow)
+					v.capPool(stp)
 
 					runtime.GC()
 
@@ -251,14 +286,17 @@ func BenchmarkLaneOwnBlockSubtreeNodes(b *testing.B) {
 	block := &model.Block{Header: &model.BlockHeader{Version: 1, HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{}}}
 
 	for _, disk := range []bool{false, true} {
-		for _, shadow := range []bool{false, true} {
-			b.Run(fmt.Sprintf("disk=%t/shadow=%t", disk, shadow), func(b *testing.B) {
+		for _, v := range laneMoveBenchVariants {
+			shadow := v.shadow
+
+			b.Run(fmt.Sprintf("disk=%t/shadow=%t%s", disk, shadow, v.suffix()), func(b *testing.B) {
 				src := laneMoveBenchSource(b, disk, hashes)
 
 				for i := 0; i < b.N; i++ {
 					b.StopTimer()
 
 					stp := laneMoveBenchProcessor(b, disk, shadow)
+					v.capPool(stp)
 
 					b.StartTimer()
 

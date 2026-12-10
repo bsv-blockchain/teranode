@@ -1,0 +1,543 @@
+package subtreeprocessor
+
+import (
+	"context"
+	"net/url"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	subtreepkg "github.com/bsv-blockchain/go-subtree"
+	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/settings"
+	blob_memory "github.com/bsv-blockchain/teranode/stores/blob/memory"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
+	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/test"
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
+)
+
+// The cap the fixture's reader returns: lane 3's cap grant starts at position 100, and lane 4 is
+// quiet (its cap grant does not exist, so it caps nothing).
+const (
+	capTestLane      = 3
+	capTestFirst     = 100
+	capTestQuietLane = 4
+	capTestRetention = 10
+	capTestKeep      = 20
+	capTestTip       = 100
+)
+
+var (
+	capOverPosition  = lane.Pack(capTestLane, 5)
+	capFreshPosition = lane.Pack(capTestLane, 150)
+	capQuietPosition = lane.Pack(capTestQuietLane, 5)
+)
+
+// capLockStore records the store's lock calls on a UTXO store, and fails them while fail is set.
+type capLockStore struct {
+	utxo.Store
+
+	mu     sync.Mutex
+	locked map[chainhash.Hash]bool
+	calls  int
+	fail   error
+}
+
+func (s *capLockStore) SetLocked(_ context.Context, hashes []chainhash.Hash, value bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.calls++
+
+	if s.fail != nil {
+		return s.fail
+	}
+
+	for _, hash := range hashes {
+		s.locked[hash] = value
+	}
+
+	return nil
+}
+
+func (s *capLockStore) isLocked(hash chainhash.Hash) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.locked[hash]
+}
+
+func (s *capLockStore) lockCalls() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.calls
+}
+
+func (s *capLockStore) failWith(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.fail = err
+}
+
+// capFixture is a subtree processor at shadow, strict (the conversion finished) or count-only, on an
+// in-memory SQLite UTXO store whose lock calls are recorded, with retention 10 and a 20-block
+// dropped set. Start is not called unless a test does.
+type capFixture struct {
+	stp   *SubtreeProcessor
+	store *capLockStore
+	sql   *sql.Store
+	blob  *blob_memory.Memory
+	tip   *model.BlockHeader
+	reads atomic.Int32
+}
+
+func newCapFixture(t *testing.T, strict bool) *capFixture {
+	t.Helper()
+
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+	tSettings.UtxoStore.SetLaneConversionFinished(strict)
+	tSettings.UtxoStore.UnminedTxRetention = capTestRetention
+	tSettings.GlobalBlockHeightRetention = capTestKeep
+
+	utxoStoreURL, err := url.Parse("sqlitememory:///runningcap")
+	require.NoError(t, err)
+
+	sqlStore, err := sql.New(t.Context(), ulogger.TestLogger{}, tSettings, utxoStoreURL)
+	require.NoError(t, err)
+
+	f := &capFixture{
+		store: &capLockStore{Store: sqlStore, locked: map[chainhash.Hash]bool{}},
+		sql:   sqlStore,
+		blob:  blob_memory.New(),
+		tip:   prevBlockHeader,
+	}
+
+	bc := &blockchain.Mock{}
+	bc.On("GetBlocksMinedNotSet", mock.Anything).Return([]*model.Block{}, nil)
+	bc.On("SetBlockProcessedAt", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+	bc.On("GetBlockHeader", mock.Anything, mock.Anything).Return(prevBlockHeader, &model.BlockHeaderMeta{}, nil)
+	bc.On("GetBlockIsMined", mock.Anything, mock.Anything).Return(true, nil)
+
+	newSubtreeChan := make(chan NewSubtreeRequest, 64)
+
+	go func() {
+		for req := range newSubtreeChan {
+			if req.ErrChan != nil {
+				req.ErrChan <- nil
+			}
+		}
+	}()
+
+	t.Cleanup(func() { close(newSubtreeChan) })
+
+	f.stp, err = NewSubtreeProcessor(t.Context(), ulogger.TestLogger{}, tSettings, f.blob, bc, f.store, newSubtreeChan, WithLaneCapReader(f.readCap))
+	require.NoError(t, err)
+
+	f.stp.InitCurrentBlockHeader(prevBlockHeader)
+
+	return f
+}
+
+func (f *capFixture) testCap() *lane.Cap {
+	return &lane.Cap{Grants: []lane.CapGrant{
+		{Lane: capTestLane, First: capTestFirst},
+		{Lane: capTestQuietLane, First: lane.FirstPosition},
+	}}
+}
+
+func (f *capFixture) readCap(_ context.Context, _ *chainhash.Hash, height uint32) (*lane.Cap, error) {
+	f.reads.Add(1)
+
+	c := f.testCap()
+	c.Height = height
+
+	return c, nil
+}
+
+func capTxHash(name string) chainhash.Hash {
+	return chainhash.HashH([]byte("running-cap-" + name))
+}
+
+// capInpoints is one input spending output 0 of parent.
+func capInpoints(parent chainhash.Hash) *subtreepkg.TxInpoints {
+	p := subtreepkg.NewTxInpointsFromPacked([]chainhash.Hash{parent}, []uint32{1, 0})
+
+	return &p
+}
+
+// pool adds each tx (hash, parent, position) to the pool as a reload does.
+func (f *capFixture) pool(t *testing.T, txs ...capTx) {
+	t.Helper()
+
+	batch := make([]*utxo.UnminedTransaction, len(txs))
+	for i, tx := range txs {
+		batch[i] = &utxo.UnminedTransaction{Node: &subtreepkg.Node{Hash: tx.hash, Fee: 1, SizeInBytes: 1}, TxInpoints: capInpoints(tx.parent), LanePosition: tx.position}
+	}
+
+	require.NoError(t, f.stp.AddNodesDirectly(batch, true))
+}
+
+type capTx struct {
+	hash, parent chainhash.Hash
+	position     uint64
+}
+
+// block builds the next block at height, mining txs, through a subtree in the blob store; none for an
+// empty block.
+func (f *capFixture) block(t *testing.T, height uint32, coinbase int, txs ...chainhash.Hash) *model.Block {
+	t.Helper()
+
+	var subtrees []*chainhash.Hash
+
+	if len(txs) > 0 {
+		nodes := make([]subtreepkg.Node, len(txs))
+		for i, hash := range txs {
+			nodes[i] = subtreepkg.Node{Hash: hash, Fee: 1, SizeInBytes: 1}
+		}
+
+		subtrees = []*chainhash.Hash{storeReorgSubtree(t, t.Context(), f.blob, nodes)}
+	}
+
+	header := childHeader(f.tip, height)
+	f.tip = header
+
+	cb := coinbaseTx2
+	if coinbase == 3 {
+		cb = coinbaseTx3
+	}
+
+	return &model.Block{Height: height, CoinbaseTx: cb, Subtrees: subtrees, Header: header}
+}
+
+// moveForward moves the processor onto block as its goroutine does, the running cap included.
+func (f *capFixture) moveForward(t *testing.T, block *model.Block) {
+	t.Helper()
+
+	errCh := make(chan error, 1)
+	f.stp.handleMoveForwardRequest(t.Context(), moveBlockRequest{block: block, errChan: errCh})
+	require.NoError(t, <-errCh)
+}
+
+func (f *capFixture) requireInPool(t *testing.T, in bool, hashes ...chainhash.Hash) {
+	t.Helper()
+
+	for _, hash := range hashes {
+		require.Equal(t, in, f.stp.currentTxMap.Exists(hash), "tx %s in the pool", hash)
+	}
+}
+
+// filter runs one arriving batch through the dequeue filter and returns the hashes it kept.
+func (f *capFixture) filter(txs ...capTx) []chainhash.Hash {
+	batch := &TxBatch{}
+
+	for _, tx := range txs {
+		batch.nodes = append(batch.nodes, subtreepkg.Node{Hash: tx.hash, Fee: 1, SizeInBytes: 1})
+		batch.txInpoints = append(batch.txInpoints, capInpoints(tx.parent))
+		batch.positions = append(batch.positions, tx.position)
+	}
+
+	f.stp.filterTxEra([]*TxBatch{batch})
+
+	kept := make([]chainhash.Hash, len(batch.nodes))
+	for i, node := range batch.nodes {
+		kept[i] = node.Hash
+	}
+
+	return kept
+}
+
+// Each block's copy of the pool tests every tx it copies, on our own block's path and a peer block's
+// remainder path, one at a time and in parallel. Only a position below its lane's cap grant is over:
+// a quiet lane's old tx and a tx with no position are kept.
+func TestRunningCapWalkFindsTheTxsOverTheCap(t *testing.T) {
+	for _, parallel := range []bool{false, true} {
+		for _, path := range []string{"own block", "peer block remainder"} {
+			t.Run(path+map[bool]string{false: ", sequential", true: ", parallel"}[parallel], func(t *testing.T) {
+				f := newCapFixture(t, true)
+
+				if parallel {
+					f.stp.settings.BlockAssembly.ParallelSetIfNotExistsThreshold = 1
+				}
+
+				st, err := subtreepkg.NewTreeByLeafCount(8)
+				require.NoError(t, err)
+
+				var old TxInpointsMap = NewSplitTxInpointsMap(16)
+
+				over, fresh, quiet, none := capTxHash("over"), capTxHash("fresh"), capTxHash("quiet"), capTxHash("none")
+				for i, tx := range []capTx{{over, capTxHash("p1"), capOverPosition}, {fresh, capTxHash("p2"), capFreshPosition}, {quiet, capTxHash("p3"), capQuietPosition}, {none, capTxHash("p4"), 0}} {
+					require.NoError(t, st.AddNode(tx.hash, 1, 1))
+					old.SetAt(tx.hash, lanePoolInpoints(i), tx.position)
+				}
+
+				f.stp.laneCap.Store(newLaneCapView(capTestTip, f.testCap()))
+				f.stp.startCapWalk()
+
+				block := &model.Block{Header: prevBlockHeader}
+
+				if path == "own block" {
+					require.NoError(t, f.stp.processOwnBlockSubtreeNodes(block, st.Nodes, old, 0, nil, true))
+				} else {
+					require.NoError(t, f.stp.processRemainderTxHashes(t.Context(), []*subtreepkg.Subtree{st}, frozenEmptyHashSet(), nil, nil, old, true))
+				}
+
+				require.Equal(t, []chainhash.Hash{over}, f.stp.capRoots, "only the tx below its lane's cap grant is over; the quiet lane's is kept")
+			})
+		}
+	}
+}
+
+// After a block, under strict lane input, the pooled tx over the cap and its pooled descendants at
+// any depth are locked and then dropped; the rest stay. At shadow before the conversion the block only
+// counts what is over and locks nothing.
+func TestRunningCapBlockLocksThenDropsTheTxsOverTheCap(t *testing.T) {
+	for _, strict := range []bool{true, false} {
+		t.Run(map[bool]string{true: "strict", false: "shadow, count only"}[strict], func(t *testing.T) {
+			f := newCapFixture(t, strict)
+
+			stuck, child, grandchild := capTxHash("stuck"), capTxHash("child"), capTxHash("grandchild")
+			fresh, quiet, none := capTxHash("fresh"), capTxHash("quiet"), capTxHash("none")
+
+			f.pool(t,
+				capTx{stuck, capTxHash("stuck-parent"), capOverPosition},
+				capTx{child, stuck, capFreshPosition},
+				capTx{grandchild, child, capFreshPosition + 1},
+				capTx{fresh, capTxHash("fresh-parent"), capFreshPosition + 2},
+				capTx{quiet, capTxHash("quiet-parent"), capQuietPosition},
+				capTx{none, capTxHash("none-parent"), 0},
+			)
+
+			overBefore := promtestutil.ToFloat64(prometheusRunningCapDropped.WithLabelValues(capDropOverCap))
+			descBefore := promtestutil.ToFloat64(prometheusRunningCapDropped.WithLabelValues(capDropDescendant))
+
+			f.moveForward(t, f.block(t, capTestTip, 2, capTxHash("mined")))
+
+			require.Equal(t, int32(1), f.reads.Load(), "one cap read per block")
+			require.InDelta(t, 1, promtestutil.ToFloat64(prometheusRunningCapOver), 0, "one pooled tx over the cap")
+			f.requireInPool(t, true, fresh, quiet, none)
+
+			if !strict {
+				f.requireInPool(t, true, stuck, child, grandchild)
+				require.Zero(t, f.store.lockCalls(), "count only locks nothing")
+
+				return
+			}
+
+			f.requireInPool(t, false, stuck, child, grandchild)
+
+			for _, hash := range []chainhash.Hash{stuck, child, grandchild} {
+				require.True(t, f.store.isLocked(hash), "locked before it was dropped: %s", hash)
+			}
+
+			require.False(t, f.store.isLocked(quiet), "a quiet lane's tx is kept, not locked")
+			require.InDelta(t, 1, promtestutil.ToFloat64(prometheusRunningCapDropped.WithLabelValues(capDropOverCap))-overBefore, 0)
+			require.InDelta(t, 2, promtestutil.ToFloat64(prometheusRunningCapDropped.WithLabelValues(capDropDescendant))-descBefore, 0)
+			require.Equal(t, int64(3), f.stp.capDroppedCount.Load())
+		})
+	}
+}
+
+// A block with no transactions copies nothing, so the test waits for the next block that has some.
+func TestRunningCapEmptyBlockWaitsForTheNextBlock(t *testing.T) {
+	f := newCapFixture(t, true)
+
+	stuck := capTxHash("stuck")
+	f.pool(t, capTx{stuck, capTxHash("stuck-parent"), capOverPosition})
+
+	f.moveForward(t, f.block(t, capTestTip, 2))
+	f.requireInPool(t, true, stuck)
+	require.Zero(t, f.store.lockCalls())
+
+	f.moveForward(t, f.block(t, capTestTip+1, 3, capTxHash("mined")))
+	f.requireInPool(t, false, stuck)
+	require.True(t, f.store.isLocked(stuck))
+}
+
+// A lock that fails leaves the txs in the pool, and the next block's walk finds and drops them.
+func TestRunningCapFailedLockKeepsTheTxsForTheNextBlock(t *testing.T) {
+	f := newCapFixture(t, true)
+
+	stuck, child := capTxHash("stuck"), capTxHash("child")
+	f.pool(t, capTx{stuck, capTxHash("stuck-parent"), capOverPosition}, capTx{child, stuck, capFreshPosition})
+
+	failuresBefore := promtestutil.ToFloat64(prometheusRunningCapLockFailures)
+
+	f.store.failWith(errors.NewStorageError("lock refused"))
+	f.moveForward(t, f.block(t, capTestTip, 2, capTxHash("mined-1")))
+
+	f.requireInPool(t, true, stuck, child)
+	require.Zero(t, f.stp.capDroppedCount.Load(), "nothing is dropped before its lock commits")
+	require.InDelta(t, 1, promtestutil.ToFloat64(prometheusRunningCapLockFailures)-failuresBefore, 0)
+
+	f.store.failWith(nil)
+	f.moveForward(t, f.block(t, capTestTip+1, 3, capTxHash("mined-2")))
+
+	f.requireInPool(t, false, stuck, child)
+	require.True(t, f.store.isLocked(stuck))
+	require.True(t, f.store.isLocked(child))
+}
+
+// An arrival over the cap (a lost handoff retried late) is kept out, and so is any later arrival
+// spending a dropped hash, at any depth. Their locks come after: at once on the dequeue path, retried
+// while they fail. At shadow before the conversion an arrival over the cap is only counted.
+func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) {
+	t.Run("strict", func(t *testing.T) {
+		f := newCapFixture(t, true)
+
+		dropped := capTxHash("dropped-at-reload")
+		f.stp.RecordReloadCap(capTestTip, f.testCap(), []chainhash.Hash{dropped})
+
+		late, lateChild, grandchild := capTxHash("late"), capTxHash("late-child"), capTxHash("late-grandchild")
+		orphan, fresh, quiet := capTxHash("child-of-dropped"), capTxHash("fresh"), capTxHash("quiet")
+
+		require.Equal(t, []chainhash.Hash{fresh, quiet}, f.filter(
+			capTx{late, capTxHash("late-parent"), capOverPosition},
+			capTx{fresh, capTxHash("fresh-parent"), capFreshPosition},
+			capTx{lateChild, late, capFreshPosition + 1},
+			capTx{quiet, capTxHash("quiet-parent"), capQuietPosition},
+		))
+		require.Empty(t, f.filter(
+			capTx{grandchild, lateChild, capFreshPosition + 2},
+			capTx{orphan, dropped, capFreshPosition + 3},
+		), "a later batch's descendants of a dropped hash are kept out too")
+
+		f.store.failWith(errors.NewStorageError("lock refused"))
+		f.stp.lockPendingCapDrops(t.Context())
+		require.Equal(t, 4, f.stp.capPendingLock, "a failed lock stays pending")
+
+		f.store.failWith(nil)
+		f.stp.lockPendingCapDrops(t.Context())
+		require.Zero(t, f.stp.capPendingLock)
+
+		for _, hash := range []chainhash.Hash{late, lateChild, grandchild, orphan} {
+			require.True(t, f.store.isLocked(hash), "kept out and locked: %s", hash)
+		}
+	})
+
+	t.Run("shadow, count only", func(t *testing.T) {
+		f := newCapFixture(t, false)
+		f.stp.RecordReloadCap(capTestTip, f.testCap(), nil)
+
+		counted := promtestutil.ToFloat64(prometheusRunningCapArrivals.WithLabelValues(capArrivalOverCap, capArrivalCounted))
+		late := capTxHash("late")
+
+		require.Equal(t, []chainhash.Hash{late}, f.filter(capTx{late, capTxHash("late-parent"), capOverPosition}))
+		require.InDelta(t, 1, promtestutil.ToFloat64(prometheusRunningCapArrivals.WithLabelValues(capArrivalOverCap, capArrivalCounted))-counted, 0)
+		require.Zero(t, f.stp.capDroppedCount.Load())
+	})
+
+	t.Run("dequeue locks at once", func(t *testing.T) {
+		f := newCapFixture(t, true)
+		f.stp.RecordReloadCap(capTestTip, f.testCap(), nil)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		t.Cleanup(cancel)
+
+		late := capTxHash("late")
+		require.Equal(t, Admitted, f.stp.AddPositionedBatchBounded(
+			[]subtreepkg.Node{{Hash: late, Fee: 1, SizeInBytes: 1}}, []*subtreepkg.TxInpoints{capInpoints(capTxHash("late-parent"))}, false, nil, []uint64{capOverPosition}))
+
+		f.stp.Start(ctx)
+		t.Cleanup(func() { f.stp.Stop(context.Background()) })
+
+		require.Eventually(t, func() bool { return f.store.isLocked(late) }, 2*time.Second, 5*time.Millisecond)
+		require.False(t, f.stp.GetCurrentTxMap().Exists(late))
+	})
+}
+
+// A block that mines a dropped hash takes it out of the set, so a later child is admitted.
+func TestRunningCapMinedDroppedParentReleasesItsChildren(t *testing.T) {
+	f := newCapFixture(t, true)
+
+	dropped := capTxHash("dropped")
+	f.stp.RecordReloadCap(capTestTip, f.testCap(), []chainhash.Hash{dropped})
+
+	require.Empty(t, f.filter(capTx{capTxHash("early-child"), dropped, capFreshPosition}))
+
+	f.moveForward(t, f.block(t, capTestTip, 2, dropped))
+
+	child := capTxHash("child")
+	require.Equal(t, []chainhash.Hash{child}, f.filter(capTx{child, dropped, capFreshPosition + 1}),
+		"a child of a dropped tx another miner has since mined is admitted")
+}
+
+// A dropped hash whose lock committed is kept for global_blockHeightRetention blocks; one whose lock
+// has not committed is kept until it does.
+func TestRunningCapDroppedSetExpires(t *testing.T) {
+	f := newCapFixture(t, true)
+
+	locked, pending := capTxHash("locked"), capTxHash("pending")
+	f.stp.RecordReloadCap(capTestTip, f.testCap(), []chainhash.Hash{locked})
+
+	f.stp.droppedMu.Lock()
+	f.stp.recordCapDropLocked(pending, capTestTip, false)
+	f.stp.droppedMu.Unlock()
+
+	f.stp.expireCapDrops(capTestTip + capTestKeep - 1)
+	require.Equal(t, int64(2), f.stp.capDroppedCount.Load())
+
+	f.stp.expireCapDrops(capTestTip + capTestKeep)
+	require.Equal(t, int64(1), f.stp.capDroppedCount.Load())
+	require.Contains(t, f.stp.capDropped, pending)
+}
+
+// A reorg's move-back returns an old tx to the pool, and the walk of the reorg's forward block finds
+// it over the cap.
+func TestRunningCapReorgMovesBackATxPastTheCap(t *testing.T) {
+	f := newCapFixture(t, true)
+	ctx := t.Context()
+
+	stuck := createWithLanePosition(t, f.store.Store, 0x51, capOverPosition)
+
+	movedBack := &model.Block{Height: capTestTip - 1, CoinbaseTx: coinbaseTx2, Header: childHeader(prevBlockHeader, 7001),
+		Subtrees: []*chainhash.Hash{storeReorgSubtree(t, ctx, f.blob, []subtreepkg.Node{{Hash: stuck, Fee: 1, SizeInBytes: 1}})}}
+	forward := &model.Block{Height: capTestTip - 1, CoinbaseTx: coinbaseTx3, Header: childHeader(prevBlockHeader, 7002),
+		Subtrees: []*chainhash.Hash{storeReorgSubtree(t, ctx, f.blob, []subtreepkg.Node{{Hash: capTxHash("forward-mined"), Fee: 1, SizeInBytes: 1}})}}
+
+	_, err := f.sql.Create(ctx, coinbaseTx2, capTestTip-1)
+	require.NoError(t, err)
+	_, err = f.sql.Create(ctx, coinbaseTx3, capTestTip-1)
+	require.NoError(t, err)
+
+	f.stp.InitCurrentBlockHeader(movedBack.Header)
+	f.stp.Start(ctx)
+	t.Cleanup(func() { f.stp.Stop(context.Background()) })
+
+	require.NoError(t, f.stp.Reorg([]*model.Block{movedBack}, []*model.Block{forward}))
+
+	require.Eventually(t, func() bool { return f.store.isLocked(stuck) }, 2*time.Second, 5*time.Millisecond)
+	require.Eventually(t, func() bool { return !f.stp.GetCurrentTxMap().Exists(stuck) }, 2*time.Second, 5*time.Millisecond)
+}
+
+// A reload starts its own dropped set from the store; a failed reload restores the one it replaced.
+func TestRunningCapRestartDroppedTxs(t *testing.T) {
+	for _, reloaded := range []bool{true, false} {
+		f := newCapFixture(t, true)
+
+		dropped := capTxHash("dropped")
+		f.stp.RecordReloadCap(capTestTip, f.testCap(), []chainhash.Hash{dropped})
+
+		finish := f.stp.RestartDroppedTxs()
+		require.Zero(t, f.stp.capDroppedCount.Load())
+
+		finish(reloaded)
+
+		if reloaded {
+			require.Zero(t, f.stp.capDroppedCount.Load(), "a reload that did not skip the tx again forgets it")
+		} else {
+			require.Contains(t, f.stp.capDropped, dropped, "a failed reload keeps the set it was replacing")
+		}
+	}
+}
