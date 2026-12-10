@@ -38,14 +38,19 @@ const (
 func newExternalOutputsStore(t testing.TB) *Store {
 	t.Helper()
 
+	mem := memory.New()
+	t.Cleanup(func() { require.NoError(t, mem.Close(context.Background())) })
+
+	return externalOutputsTestStore(sizedReads{Store: mem})
+}
+
+// externalOutputsTestStore is a store on the regression network with only externalStore set up.
+func externalOutputsTestStore(externalStore blob.Store) *Store {
 	chainParams := chaincfg.RegressionNetParams
 	tSettings := &settings.Settings{}
 	tSettings.ChainCfgParams = &chainParams
 
-	mem := memory.New()
-	t.Cleanup(func() { require.NoError(t, mem.Close(context.Background())) })
-
-	return &Store{ctx: context.Background(), logger: ulogger.TestLogger{}, settings: tSettings, externalStore: sizedReads{Store: mem}}
+	return &Store{ctx: context.Background(), logger: ulogger.TestLogger{}, settings: tSettings, externalStore: externalStore}
 }
 
 // sizedReads hands out readers that can say how much is left, as the file blob store's can; the
@@ -626,6 +631,62 @@ type allocObject struct {
 
 // allocSink and noiseSink keep the objects on the heap; each has one writer.
 var allocSink, noiseSink *allocObject
+
+// A lookup that waits for another's read of the same parent closes the file it opened first, so
+// its file permit is free for that read, which may reopen the file.
+func TestExternalParentOutputs_AWaiterClosesItsFileFirst(t *testing.T) {
+	s := newExternalOutputsStore(t)
+	s.externalOutputsCache = util.NewExpiringConcurrentCache[outpointsCacheKey, *externalOutputs](time.Minute)
+	t.Cleanup(s.externalOutputsCache.Stop)
+
+	parentHash := *fanOutParent(t, 2).TxIDChainHash()
+	key := outpointsCacheKey{txid: parentHash}
+	started, release := make(chan struct{}), make(chan struct{})
+	leader := make(chan error, 1)
+
+	go func() {
+		_, err := s.externalOutputsCache.GetOrSet(key, func() (*externalOutputs, bool, error) {
+			close(started)
+			<-release
+
+			return &externalOutputs{}, false, nil
+		})
+		leader <- err
+	}()
+
+	<-started
+
+	file := &closeSignal{closed: make(chan struct{})}
+	waiter := make(chan error, 1)
+
+	go func() {
+		_, err := s.externalParentOutputsFrom(context.Background(), parentHash, postGenesisHeight,
+			&openedExternal{reader: file, fileType: fileformat.FileTypeTx})
+		waiter <- err
+	}()
+
+	select {
+	case <-file.closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the waiting lookup kept its file open while the other read was in flight")
+	}
+
+	close(release)
+	require.NoError(t, <-leader)
+	require.NoError(t, <-waiter)
+}
+
+// closeSignal is an open file that reports its Close.
+type closeSignal struct {
+	io.Reader
+	closed chan struct{}
+}
+
+func (c *closeSignal) Close() error {
+	close(c.closed)
+
+	return nil
+}
 
 // TestExternalParentOutputs_Caches pins the cache rules: a parent with two or more live outputs is
 // served from the cache and a refused blob never is, a parent larger than the byte budget is not

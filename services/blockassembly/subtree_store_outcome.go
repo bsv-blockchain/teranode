@@ -8,6 +8,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/services/blockassembly/subtreeprocessor"
+	"github.com/bsv-blockchain/teranode/ulogger"
 )
 
 // Production values; tests shorten them. Package level so that no field on BlockAssembly or
@@ -16,6 +17,7 @@ var (
 	subtreeRetryBackoffUnit = time.Second // unit of BackoffAndSleep, (2*retries+1) units
 	subtreeRetryLimit       = 10          // retries after which a retry entry is exhausted
 	metaBuildBackoff        = 100 * time.Millisecond
+	lateAnnounceGiveUp      = time.Minute // wait for the notification sender before a late announcement is dropped
 )
 
 // metaBuildRetries is how many times a failed meta build is tried again.
@@ -42,6 +44,13 @@ type subtreeStoreOutcome struct {
 	// settled is the request's Settled: the store queue's charge for it ends with its store.
 	settled func(res subtreeprocessor.StoreResult) bool
 
+	// failing is the request's Failing: it records the announcement a failed request loses before
+	// the failure is published to the stored set, which a watch resends on.
+	failing func()
+
+	// logger reports a dropped late announcement; nil logs nothing.
+	logger ulogger.Logger
+
 	// set is the stored set the settled request reports to, with the request's root, when
 	// blockassembly_storedPrefixTemplate is on; nil otherwise.
 	set      *subtreeprocessor.StoredSet
@@ -50,7 +59,7 @@ type subtreeStoreOutcome struct {
 }
 
 func newSubtreeStoreOutcome(request subtreeprocessor.NewSubtreeRequest, metaApplicable bool, late chan<- chainhash.Hash) *subtreeStoreOutcome {
-	o := &subtreeStoreOutcome{result: request.Result, skip: request.SkipNotification, late: late, pending: 1, settled: request.SettledFunc()}
+	o := &subtreeStoreOutcome{result: request.Result, skip: request.SkipNotification, late: late, pending: 1, settled: request.SettledFunc(), failing: request.Failing}
 	if metaApplicable {
 		o.pending++
 	} else {
@@ -79,6 +88,10 @@ func (o *subtreeStoreOutcome) settle(apply func(r *subtreeprocessor.StoreResult)
 	o.pending--
 	if o.pending == 0 {
 		// before the result is posted, so a waiter that sees the result finds the root in the set
+		if !o.res.OK() && o.failing != nil {
+			o.failing()
+		}
+
 		if o.set != nil {
 			o.set.Finish(o.root, o.res, o.retrying)
 		}
@@ -94,12 +107,20 @@ func (o *subtreeStoreOutcome) settle(apply func(r *subtreeprocessor.StoreResult)
 		// a silent request a fork reorg asked to announce is announced here, when it is stored,
 		// whichever path stored it: the retry paths of a meta or of a subtree found stored are silent
 		if o.settled != nil && o.settled(o.res) && o.skip && o.late != nil {
-			go func(root chainhash.Hash, late chan<- chainhash.Hash) {
+			// read here, under the lock, not in the goroutine
+			giveUp := lateAnnounceGiveUp
+
+			go func(root chainhash.Hash, late chan<- chainhash.Hash, logger ulogger.Logger) {
 				select {
 				case late <- root:
-				case <-time.After(time.Minute):
+				case <-time.After(giveUp):
+					prometheusBlockAssemblyLateAnnouncementDropped.Inc()
+
+					if logger != nil {
+						logger.Warnf("[BlockAssembly:subtreeStoreOutcome][%s] the notification sender did not take the announcement within %s; the subtree is not announced", root.String(), giveUp)
+					}
 				}
-			}(o.root, o.late)
+			}(o.root, o.late, o.logger)
 		}
 	}
 }

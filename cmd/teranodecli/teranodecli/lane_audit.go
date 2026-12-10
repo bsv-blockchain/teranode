@@ -28,6 +28,8 @@ import (
 
 const laneAuditCommand = "audit-lane-coverage"
 
+const laneAuditMaxWorkers = 64
+
 const laneAuditLongHelp = `Counts how far the UTXO store's records carry lane positions, and checks that the lane map
 rows of the main chain list every position a record mined there holds. It reads an Aerospike or
 utxoset UTXO store and writes none of its records.
@@ -43,7 +45,12 @@ also counts the spender position in the slot of every spent output (a position, 
 marker a record-less spender leaves, the conversion's marker for a spender pruned before it, empty,
 or a frozen output), page records with a position, without one, or with
 a value that is not a position, and slot moves still owed. A page's position is compared with
-its master's, and a page whose master holds another is a fault. On utxoset it also counts the unspent outputs and spend
+its master's. A page whose master holds another position, or holds none, is a fault; a page whose
+master is gone is counted apart and is not a fault. A page's master that cannot be read is counted
+as INCOMPLETE and the scan goes on; so is a sampled parent that cannot be read, on either store. On
+utxoset, sampling stops after the first parent read that fails, since a timed-out lookup may be
+waiting on the scan's own table lock. A record whose inputs cannot
+be read has its copy counted as malformed, a fault, and the scan goes on. On utxoset it also counts the unspent outputs and spend
 journal rows that hold their creator's position, and checks each valid one that names its
 creator's block against that block, or for a coinbase in lane 254 against the block its position
 names. A coinbase coin mined in a walked main-chain block is a fault when its position names a
@@ -63,9 +70,10 @@ row in tx_ident names no block, so it is checked against the blocks its tx_mined
 --from-height set, blocks without rows below the first walked block with rows are counted apart, since a block below the
 walk may have rows.
 
-Counts marked FAULT mean a store or the rows are wrong. The others count what is not yet filled,
-which is expected on a store that was synced before lane positions. The command exits 1 when any
-fault is found.
+Counts marked FAULT mean a store or the rows are wrong. Counts marked INCOMPLETE are reads that
+failed, so what they would have checked was not checked; the report names one of the errors. The
+others count what is not yet filled, which is expected on a store that was synced before lane
+positions. The command exits 1 when any fault is found or any read failed.
 
 Stop teranode first. The command reads the best block before and after and fails if it moved. A
 node writing unmined transactions without a new block is not caught by that check.
@@ -87,12 +95,14 @@ The Aerospike scan reads every record in the chosen partitions with its inputs b
 stored transaction of each external record with a parent copy, the master of each page holding a
 position, and one record per parent for each sampled copy. The utxoset utxo and spend_journal
 tables are read row by row, a full scan of each table; the record tables are read with their
-tx_inpoints, and each sampled copy costs five key lookups per parent. A run limited with --partitions or
+tx_inpoints, and each sampled copy costs five lookups per parent: three by key, and the tx_mined
+and spend_journal ones probe every height partition of their table. A run limited with --partitions or
 --tables counts only what it read; the report prints its scope.
 
 The positions queued for the rows check stay in memory until it runs. Measured on synthetic
-positions, that is about 470 bytes for each block and lane plus 3 to 14 bytes a position: about
-3.4 GiB for 900 million positions over 900,000 blocks. --from-height bounds it, since nothing
+positions, that is about 470 bytes for each block and lane plus 3 to 14 bytes a position, by how
+densely they pack: 900 million synthetic positions over 900,000 blocks took 2.7 to 3.4 GiB, and at
+14 bytes a position they would take about 12 GiB. --from-height bounds it, since nothing
 mined only below it is queued.`
 
 type laneAuditFlags struct {
@@ -110,7 +120,7 @@ func registerLaneAuditFlags(fs *flag.FlagSet) *laneAuditFlags {
 		fromHeight:    fs.Uint("from-height", 0, "Lowest main-chain height to walk and check; records mined below it are counted but not checked"),
 		fromPartition: fs.Int("from-partition", 0, "Aerospike: first of the 4,096 partitions to scan"),
 		partitions:    fs.Int("partitions", 0, "Aerospike: how many partitions to scan from --from-partition (0 = to the last)"),
-		workers:       fs.Int("workers", 8, "Aerospike: partitions scanned at once"),
+		workers:       fs.Int("workers", 8, "Aerospike: partitions scanned at once, at most 64"),
 		tables:        fs.String("tables", strings.Join(utxoset.LaneAuditTables, ","), "utxoset: the tables to read"),
 		samples:       fs.Int("samples", 20, "Findings to list by block and position"),
 		parentSamples: fs.Int("parent-samples", 1000, "Records whose parent copy has each entry checked against its parent's own position, one read per parent"),
@@ -207,6 +217,17 @@ func laneAuditExecute(logger ulogger.Logger, tSettings *settings.Settings, f *la
 	}
 }
 
+// laneAuditAerospikeOptions is how the command runs the Aerospike scan, less its progress lines.
+func laneAuditAerospikeOptions(tSettings *settings.Settings, f *laneAuditFlags, partitions []int, external aerospike.LaneAuditBlobs) aerospike.LaneAuditOptions {
+	return aerospike.LaneAuditOptions{
+		Partitions:    partitions,
+		Workers:       *f.workers,
+		External:      external,
+		ParentSamples: *f.parentSamples,
+		ReadPolicy:    util.GetAerospikeReadPolicy(tSettings),
+	}
+}
+
 // pickLaneAuditScan is laneAuditScanFor; a test replaces it to drive the command with its own scan.
 var pickLaneAuditScan = laneAuditScanFor
 
@@ -227,47 +248,52 @@ func laneAuditScanFor(ctx context.Context, logger ulogger.Logger, tSettings *set
 		if err != nil {
 			return nil, release, err
 		}
+		if *f.workers > laneAuditMaxWorkers {
+			return nil, release, errors.NewInvalidArgumentError("--workers %d exceeds the maximum of %d", *f.workers, laneAuditMaxWorkers)
+		}
 
 		namespace, set, err := aerospike.LaneAuditTarget(storeURL)
 		if err != nil {
 			return nil, release, err
 		}
 
+		// Both open here, before the blockchain store, so a cluster that cannot be reached or an
+		// external store that cannot open fails the command before that store's startup writes.
+		client, err := util.GetAerospikeClient(logger, storeURL, tSettings)
+		if err != nil {
+			return nil, release, errors.NewStorageError("could not connect to aerospike", err)
+		}
+
+		external, err := aerospike.LaneAuditExternalStore(logger, storeURL, tSettings)
+		if err != nil {
+			util.CloseAerospikeClient(storeURL.Host)
+			return nil, release, errors.NewStorageError("could not open the external transaction store", err)
+		}
+
+		release = func() {
+			closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), laneAuditCloseTimeout)
+			defer cancel()
+
+			_ = external.Close(closeCtx)
+
+			util.CloseAerospikeClient(storeURL.Host)
+		}
+
 		return func(ctx context.Context, chain *audit.Chain, numbering *backfill.SourceIndex) (*audit.Tally, error) {
-			client, err := util.GetAerospikeClient(logger, storeURL, tSettings)
-			if err != nil {
-				return nil, errors.NewStorageError("could not connect to aerospike", err)
-			}
-
-			external, err := aerospike.LaneAuditExternalStore(logger, storeURL, tSettings)
-			if err != nil {
-				return nil, errors.NewStorageError("could not open the external transaction store", err)
-			}
-
-			defer func() {
-				closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), laneAuditCloseTimeout)
-				defer cancel()
-
-				_ = external.Close(closeCtx)
-			}()
-
 			var done atomic.Int64
 
 			started := time.Now()
 
-			tally, err := aerospike.AuditLaneCoverage(ctx, client, namespace, set, chain, aerospike.LaneAuditOptions{
-				Partitions:    partitions,
-				Workers:       *f.workers,
-				External:      external,
-				ParentSamples: *f.parentSamples,
-				Numbering:     numbering,
-				Progress: func(_ int, scanned int64) {
-					if n := done.Add(1); n%256 == 0 || int(n) == len(partitions) {
-						say(fmt.Sprintf("scanned %d of %d partitions, %d records, %.0f records a second\n",
-							n, len(partitions), scanned, float64(scanned)/time.Since(started).Seconds()))
-					}
-				},
-			})
+			opts := laneAuditAerospikeOptions(tSettings, f, partitions, external)
+			opts.Numbering = numbering
+			opts.Progress = func(_ int, scanned int64) {
+				if n := done.Add(1); n%256 == 0 || int(n) == len(partitions) {
+					say(fmt.Sprintf("scanned %d of %d partitions, %d records, %.0f records a second\n",
+						n, len(partitions), scanned, float64(scanned)/time.Since(started).Seconds()))
+				}
+			}
+
+			tally, err := aerospike.AuditLaneCoverage(ctx, client, namespace, set, chain, opts)
 			if tally != nil {
 				tally.Scope = append(tally.Scope, fmt.Sprintf("aerospike %s.%s partitions %d to %d", namespace, set, partitions[0], partitions[len(partitions)-1]))
 			}
@@ -314,7 +340,8 @@ const laneAuditProgressQueue = 16
 
 // laneAuditProgress returns say, which hands a progress line to a goroutine writing to out and
 // never waits for it, and stop, which waits for the queued lines. A line that finds the queue full
-// is dropped, so a stalled reader of out cannot hold up a scan that has a table or partition open.
+// is dropped, so a stalled reader of out cannot hold up the scan while it reads. It still holds up
+// the command after the scan: stop waits for the queued lines, and the report goes to out directly.
 func laneAuditProgress(out io.Writer) (say func(string), stop func()) {
 	lines := make(chan string, laneAuditProgressQueue)
 	written := make(chan struct{})
@@ -378,8 +405,13 @@ func runLaneAudit(ctx context.Context, chainSrc laneAuditChain, scan laneAuditSc
 
 	_, _ = fmt.Fprintf(out, "took %s\n", time.Since(started).Round(time.Second))
 
-	if n := tally.Faults(); n > 0 {
-		return errors.NewProcessingError("%s found %d faults", laneAuditCommand, n)
+	switch faults, incomplete := tally.Faults(), tally.Incomplete(); {
+	case faults > 0 && incomplete > 0:
+		return errors.NewProcessingError("%s found %d faults, and %d reads failed so the audit is incomplete", laneAuditCommand, faults, incomplete)
+	case faults > 0:
+		return errors.NewProcessingError("%s found %d faults", laneAuditCommand, faults)
+	case incomplete > 0:
+		return errors.NewProcessingError("%s is incomplete: %d reads failed, one of them: %s", laneAuditCommand, incomplete, tally.ReadFailure)
 	}
 
 	return nil

@@ -66,8 +66,8 @@ const (
 // continued by the lane's next lease right after that position, and its rows above it, grants it
 // never took from, are deleted in the same transaction (handover). Either way a lane's rows rise in
 // order of first by time, and a row's positions from its first to one below the next row's first
-// (its effective range) are given out, if at all, under that row's lease, which LaneCapGrants relies
-// on.
+// (its effective range) are given out, if at all, under that row's lease, which LaneCap's choice of
+// cap grant relies on (lane.CapGrant).
 //
 // A grant request names the last position of the holder's current grant. When the lane's newest
 // hand-out is the requesting lease's own and starts right after that position, the request is a

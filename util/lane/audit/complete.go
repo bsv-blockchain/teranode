@@ -78,7 +78,7 @@ const digestVersion = "teranode lane conversion audit 1\n"
 // leaves out timings, samples and the parent-copy sample counts, which depend on which records the
 // scan reached first, so auditing the same frozen store again gives the same digest.
 // digestSkips are the counts Digest leaves out.
-var digestSkips = map[Count]bool{ParentsSampleMatch: true, ParentsSampleWrong: true, ParentsSampleUnchecked: true}
+var digestSkips = map[Count]bool{ParentsSampleMatch: true, ParentsSampleWrong: true, ParentsSampleUnchecked: true, ParentsSampleUnread: true}
 
 func (t *Tally) Digest(seg lane.ConversionSegment) chainhash.Hash {
 	h := sha256.New()

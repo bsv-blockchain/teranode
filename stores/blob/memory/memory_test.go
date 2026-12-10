@@ -155,6 +155,12 @@ func TestMemory_SetAndGet(t *testing.T) {
 	if err == nil || !errors.Is(err, errors.ErrNotFound) {
 		t.Errorf("expected ErrNotFound, got %v", err)
 	}
+
+	// A Set refused for its format version records neither the key nor a set.
+	sets := store.Counters["set"]
+	require.Error(t, store.Set(context.Background(), []byte("no-2.0"), fileformat.FileTypeTesting, value, options.WithFormatVersion(fileformat.FormatVersion2)))
+	require.Equal(t, sets, store.Counters["set"])
+	require.NotContains(t, store.keys, hashKey([]byte("no-2.0"), fileformat.FileTypeTesting, options.MergeOptions(store.options, nil)))
 }
 
 func TestMemory_SetFromReader(t *testing.T) {

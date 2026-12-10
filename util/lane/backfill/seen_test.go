@@ -13,11 +13,6 @@ import (
 )
 
 func TestDiskSeen(t *testing.T) {
-	if mib, _ := strconv.Atoi(os.Getenv("TERANODE_LANE_SEEN_CACHE_MIB")); mib > 0 {
-		defer func(was int64) { diskCacheBytes = was }(diskCacheBytes)
-		diskCacheBytes = int64(mib) << 20
-	}
-
 	dir := filepath.Join(t.TempDir(), "seen")
 
 	s, err := OpenDiskSeen(dir)
@@ -52,6 +47,11 @@ func TestDiskSeenCost(t *testing.T) {
 	n, _ := strconv.Atoi(os.Getenv("TERANODE_LANE_SEEN_COST"))
 	if n <= 0 {
 		t.Skip("set TERANODE_LANE_SEEN_COST to a number of txids to measure")
+	}
+
+	if mib, _ := strconv.Atoi(os.Getenv("TERANODE_LANE_SEEN_CACHE_MIB")); mib > 0 {
+		defer func(was int64) { diskCacheBytes = was }(diskCacheBytes)
+		diskCacheBytes = int64(mib) << 20
 	}
 
 	dir := filepath.Join(t.TempDir(), "seen")

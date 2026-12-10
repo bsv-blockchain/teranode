@@ -14,13 +14,17 @@ import (
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/settings"
 	blockchainstore "github.com/bsv-blockchain/teranode/stores/blockchain"
+	tpostgres "github.com/bsv-blockchain/teranode/test/utils/postgres"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lane/audit"
 	"github.com/bsv-blockchain/teranode/util/lane/backfill"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 )
 
@@ -50,6 +54,8 @@ func TestRunLaneAudit(t *testing.T) {
 		name       string
 		gaps       bool // store a block with no rows and one with a row running from 9 down to 1
 		moved      bool
+		switched   bool // the best block changes to another block at the same height
+		failed     int  // reads the scan counts as failed
 		records    []record
 		wantErr    string
 		wantHeight string
@@ -60,10 +66,14 @@ func TestRunLaneAudit(t *testing.T) {
 		{name: "the rows miss the position", records: []record{{0, 9}}, wantErr: "found 1 faults", wantHeight: "at height 1; 2 main-chain blocks from height 0",
 			wantOut: []string{"lane 3 position 9"}},
 		{name: "the best block moved", records: []record{{0, 5}}, moved: true, wantErr: "teranode is running", wantHeight: "at height 1; 2 main-chain blocks from height 0"},
+		{name: "the best block switched at the same height", records: []record{{0, 5}}, switched: true, wantErr: "teranode is running", wantHeight: "at height 1; 2 main-chain blocks from height 0"},
 		{name: "a block without rows and a block whose rows the store refuses", gaps: true, records: []record{{0, 5}, {0, 9}, {2, 4}},
 			wantErr: "found 4 faults", wantHeight: "at height 3; 4 main-chain blocks from height 0",
 			wantOut: []string{"lane 3 position 9", string(audit.CoverCovered), string(audit.BlocksGapMined), string(audit.BlocksBadRows) + ": ",
 				"lane 3 map row"}},
+		{name: "a read failed", records: []record{{0, 5}}, failed: 2, wantErr: "is incomplete: 2 reads failed, one of them: ", wantHeight: "at height 1; 2 main-chain blocks from height 0",
+			wantOut: []string{"incomplete: 2 reads failed"}},
+		{name: "a fault and a failed read", records: []record{{0, 9}}, failed: 1, wantErr: "found 1 faults, and 1 reads failed", wantHeight: "at height 1; 2 main-chain blocks from height 0"},
 	}
 
 	for _, tc := range cases {
@@ -97,6 +107,10 @@ func TestRunLaneAudit(t *testing.T) {
 					tally.Add(audit.Record{Kind: "test", Own: lane.Pack(3, r.own), BlockIDs: []uint32{blocks[r.block]}, Parents: audit.ParentsPresent})
 				}
 
+				for range tc.failed {
+					tally.ReadFailed(audit.PageMasterUnread, errors.NewStorageError("timed out"))
+				}
+
 				return tally, nil
 			}
 
@@ -109,8 +123,13 @@ func TestRunLaneAudit(t *testing.T) {
 				}
 			}
 
+			var chainSrc laneAuditChain = h.chain
+			if tc.switched {
+				chainSrc = &switchedTipChain{laneAuditChain: h.chain}
+			}
+
 			var out bytes.Buffer
-			err = runLaneAudit(h.ctx, h.chain, scan, 0, 5, &out)
+			err = runLaneAudit(h.ctx, chainSrc, scan, 0, 5, &out)
 
 			if tc.wantErr == "" {
 				require.NoError(t, err)
@@ -135,6 +154,25 @@ func TestRunLaneAudit(t *testing.T) {
 	}
 }
 
+// switchedTipChain answers every read of the best block after the first with another block at the
+// same height, as a reorg to a sibling block would.
+type switchedTipChain struct {
+	laneAuditChain
+	reads int
+}
+
+func (c *switchedTipChain) GetBestBlockHeaderUncached(ctx context.Context) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
+	header, meta, err := c.laneAuditChain.GetBestBlockHeaderUncached(ctx)
+	if c.reads++; err != nil || c.reads == 1 {
+		return header, meta, err
+	}
+
+	sibling := *header
+	sibling.Nonce++
+
+	return &sibling, meta, nil
+}
+
 // teranode-cli dispatches audit-lane-coverage to this command: its --help prints the long help.
 func TestLaneAuditIsDispatched(t *testing.T) {
 	if startCLIChild() {
@@ -147,37 +185,71 @@ func TestLaneAuditIsDispatched(t *testing.T) {
 	require.Contains(t, out, "writes none of its records")
 }
 
+// The Aerospike scan reads with the store's configured read policy.
+func TestLaneAuditAerospikeOptions(t *testing.T) {
+	tSettings := test.CreateBaseTestSettings(t)
+	f := registerLaneAuditFlags(flag.NewFlagSet("x", flag.ContinueOnError))
+
+	opts := laneAuditAerospikeOptions(tSettings, f, []int{0, 1}, nil)
+	require.Equal(t, util.GetAerospikeReadPolicy(tSettings), opts.ReadPolicy)
+	require.Equal(t, []int{0, 1}, opts.Partitions)
+}
+
 // The command reads only an Aerospike or utxoset store, and checks its flags before it opens anything.
 func TestLaneAuditRefusesBeforeOpening(t *testing.T) {
 	restore := newLaneAuditBlockchainStore
 	t.Cleanup(func() { newLaneAuditBlockchainStore = restore })
+	opened := false
 	newLaneAuditBlockchainStore = func(ulogger.Logger, *url.URL, *settings.Settings) (blockchainstore.Store, error) {
-		t.Error("the blockchain store was opened before the flags were checked")
+		opened = true
 		return nil, errors.NewProcessingError("not opened")
 	}
 
 	cases := []struct {
-		name    string
-		store   string
-		args    []string
-		flags   []string
-		wantErr string
+		name      string
+		store     string
+		args      []string
+		flags     []string
+		wantErr   string
+		oldSchema bool
 	}{
 		{name: "no store", wantErr: "needs a utxostore setting"},
 		{name: "another store", store: "sqlite:///utxo", wantErr: "not sqlite"},
 		{name: "partitions past the last", store: "aerospike://localhost:3000/test", flags: []string{"--from-partition", "4095", "--partitions", "2"}, wantErr: "not within 0 to 4095"},
 		{name: "no aerospike namespace", store: "aerospike://localhost:3000", wantErr: "names no namespace"},
+		{name: "workers above limit", store: "aerospike://localhost:3000/test", flags: []string{"--workers", "65"}, wantErr: "--workers"},
+		{name: "64 workers pass the limit", store: "aerospike://localhost:3000", flags: []string{"--workers", "64"}, wantErr: "names no namespace"},
+		{name: "an unreachable aerospike cluster", store: "aerospike://127.0.0.1:1/test", wantErr: "could not connect to aerospike"},
 		{name: "an argument", store: "utxoset://localhost/x", args: []string{"extra"}, wantErr: "takes no arguments"},
 		{name: "a height past uint32", store: "utxoset://localhost/x", flags: []string{"--from-height", "4294967296"}, wantErr: "not a block height"},
 		{name: "an unknown table", store: "utxoset://localhost/x", flags: []string{"--tables", "tx_mined,utxos"}, wantErr: "\"utxos\" is not one of"},
 		{name: "a table listed twice", store: "utxoset://localhost/x", flags: []string{"--tables", "utxo,utxo"}, wantErr: "listed twice"},
 		{name: "an unreachable utxoset database", store: "utxoset://nobody:none@127.0.0.1:1/missing?connect_timeout=1", wantErr: "reach the database"},
+		{name: "old utxoset schema", oldSchema: true, flags: []string{"--tables", "tx_mined"}, wantErr: "has no lane_position column"},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
+			opened = false
 			tSettings := test.CreateBaseTestSettings(t)
 			tSettings.UtxoStore.UtxoStore = nil
+			if tc.oldSchema {
+				dsn, cleanup, err := tpostgres.SetupTestPostgresContainer()
+				if err != nil {
+					test.SkipIfContainerUnavailable(t, err)
+					require.NoError(t, err)
+				}
+				t.Cleanup(func() { require.NoError(t, cleanup()) })
+				conn, err := pgx.Connect(context.Background(), dsn)
+				require.NoError(t, err)
+				_, err = conn.Exec(context.Background(), "CREATE TABLE tx_mined (txid bytea)")
+				require.NoError(t, err)
+				require.NoError(t, conn.Close(context.Background()))
+				u, err := url.Parse(dsn)
+				require.NoError(t, err)
+				u.Scheme = "utxoset"
+				tSettings.UtxoStore.UtxoStore = u
+			}
 
 			if tc.store != "" {
 				u, err := url.Parse(tc.store)
@@ -190,6 +262,7 @@ func TestLaneAuditRefusesBeforeOpening(t *testing.T) {
 			require.NoError(t, fs.Parse(tc.flags))
 
 			err := laneAuditExecute(ulogger.TestLogger{}, tSettings, f, &bytes.Buffer{})(tc.args)
+			require.False(t, opened, "the blockchain store opened before the flags and schema were checked")
 			require.ErrorContains(t, err, tc.wantErr)
 		})
 	}

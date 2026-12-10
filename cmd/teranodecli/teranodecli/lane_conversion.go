@@ -81,6 +81,16 @@ records without storing a block.
 manifest and records no segment. When the newest segment is already complete at the best block it
 stops before the scan, as a run without it does.
 
+At utxostore_laneMigration=off, a teranode process that creates records, and the seeder and
+seedimport, refuse to start when they read the newest segment as complete, since they would create
+records without lane positions. A teranode process that cannot read it warns and starts; the
+seeder and seedimport stop. --reopen records an empty segment above a
+complete newest one and leaves it unfinished, with no scan; it needs --manifest unless --dry-run.
+Every process then reads the conversion as not finished: off may start, and shadow is not strict
+until a run without --reopen completes a segment again. Do not run an older build on a store whose
+conversion is complete: at off it does not read the conversion record, and at shadow it rejects
+the empty segment and fails to start.
+
 Like audit-lane-coverage, it opens the blockchain store with its normal startup, which can write
 to the blockchain database (its schema steps, the genesis block, background maintenance) even on a
 dry run or a run that finds a gap.`
@@ -93,6 +103,7 @@ type laneConversionFlags struct {
 	workers       *int
 	samples       *int
 	parentSamples *int
+	reopen        *bool
 }
 
 func registerLaneConversionFlags(fs *flag.FlagSet) *laneConversionFlags {
@@ -104,6 +115,7 @@ func registerLaneConversionFlags(fs *flag.FlagSet) *laneConversionFlags {
 		workers:       fs.Int("workers", 8, "Aerospike: partitions scanned at once"),
 		samples:       fs.Int("samples", 20, "Findings to list by block and position"),
 		parentSamples: fs.Int("parent-samples", 1000, "Records whose parent copy has each entry checked against its parent's own position, one read per parent"),
+		reopen:        fs.Bool("reopen", false, "Record an empty, unfinished segment above a complete one, with no audit, so a process may start at off; see --help"),
 	}
 }
 
@@ -114,7 +126,7 @@ type laneConversionChain interface {
 	LaneConversionComplete(ctx context.Context, segment uint32) (bool, error)
 	InsertLaneConversionSegment(ctx context.Context, seg lane.ConversionSegment) error
 	CompleteLaneConversionSegment(ctx context.Context, segment uint32, auditDigest chainhash.Hash) error
-	LaneCapGrants(ctx context.Context, height uint32) ([]lane.CapGrant, error)
+	LaneCap(ctx context.Context, target *chainhash.Hash, height uint32) (*lane.Cap, error)
 }
 
 var openLaneConversionChain = func(logger ulogger.Logger, tSettings *settings.Settings) (laneConversionChain, error) {
@@ -147,6 +159,17 @@ func laneConversionExecute(logger ulogger.Logger, tSettings *settings.Settings, 
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 		defer stop()
 
+		if *f.reopen {
+			chain, err := openLaneConversionChain(logger, tSettings)
+			if err != nil {
+				return errors.NewStorageError("could not open the blockchain store", err)
+			}
+
+			defer closeLaneConversionChain(logger, chain, stop)
+
+			return runLaneReopen(ctx, chain, laneConversionOptions{manifest: *f.manifest, dryRun: *f.dryRun}, out)
+		}
+
 		say, stopProgress := laneAuditProgress(out)
 		defer stopProgress()
 
@@ -167,21 +190,24 @@ func laneConversionExecute(logger ulogger.Logger, tSettings *settings.Settings, 
 			return errors.NewStorageError("could not open the blockchain store", err)
 		}
 
-		defer func() {
-			// A Ctrl-C while the store closes ends the command at once, not after the close.
-			stop()
-
-			closeCtx, cancel := context.WithTimeout(context.Background(), laneAuditCloseTimeout)
-			defer cancel()
-
-			if err := chain.Close(closeCtx); err != nil {
-				logger.Warnf("[%s] could not close the blockchain store: %v", laneConversionCommand, err)
-			}
-		}()
+		defer closeLaneConversionChain(logger, chain, stop)
 
 		return runLaneConversion(ctx, chain, scanThenFlush, laneConversionOptions{
 			manifest: *f.manifest, dryRun: *f.dryRun, countOnly: *f.countOnly, workDir: workDir, samples: *f.samples,
 		}, out)
+	}
+}
+
+// closeLaneConversionChain closes the blockchain store when the command ends. stop ends the signal
+// context first, so a Ctrl-C while the store closes ends the command at once, not after the close.
+func closeLaneConversionChain(logger ulogger.Logger, chain laneConversionChain, stop func()) {
+	stop()
+
+	closeCtx, cancel := context.WithTimeout(context.Background(), laneAuditCloseTimeout)
+	defer cancel()
+
+	if err := chain.Close(closeCtx); err != nil {
+		logger.Warnf("[%s] could not close the blockchain store: %v", laneConversionCommand, err)
 	}
 }
 
@@ -272,12 +298,10 @@ func planSegment(ctx context.Context, src laneConversionChain, tipID uint32, tip
 	return plan, nil
 }
 
-// numberManifest writes, or continues, the manifest of the segment from the numbering index, and
-// returns its segment and how many blocks it numbers in. A manifest already at path must have the
-// same header, so a run never continues a manifest written for another segment or best block, and
-// NumberStream refuses one the frozen source no longer gives. The set of placed transactions is
-// built afresh under work on every run, a continued one included.
-func numberManifest(ctx context.Context, path string, h backfill.Header, index *backfill.SourceIndex, chain *audit.Chain, work string) (lane.ConversionSegment, int, error) {
+// openSegmentManifest creates the manifest of a segment at path, or opens the one already there to
+// continue it. A manifest already at path must have the same header, so a run never continues a
+// manifest written for another segment or best block.
+func openSegmentManifest(path string, h backfill.Header) (*backfill.Manifest, error) {
 	var (
 		m   *backfill.Manifest
 		err error
@@ -295,15 +319,30 @@ func numberManifest(ctx context.Context, path string, h backfill.Header, index *
 	}
 
 	if err != nil {
+		return nil, err
+	}
+
+	if got := m.Header(); got != h {
+		_ = m.Close()
+
+		return nil, errors.NewProcessingError("manifest %s is for segment %d from position %d at block %s; this run records segment %d from position %d at block %s, so give a new --manifest path",
+			path, got.Segment, got.First, got.SourceTipHash, h.Segment, h.First, h.SourceTipHash)
+	}
+
+	return m, nil
+}
+
+// numberManifest writes, or continues, the manifest of the segment from the numbering index, and
+// returns its segment and how many blocks it numbers in. NumberStream refuses a continued manifest
+// the frozen source no longer gives. The set of placed transactions is built afresh under work on
+// every run, a continued one included.
+func numberManifest(ctx context.Context, path string, h backfill.Header, index *backfill.SourceIndex, chain *audit.Chain, work string) (lane.ConversionSegment, int, error) {
+	m, err := openSegmentManifest(path, h)
+	if err != nil {
 		return lane.ConversionSegment{}, 0, err
 	}
 
 	defer func() { _ = m.Close() }()
-
-	if got := m.Header(); got != h {
-		return lane.ConversionSegment{}, 0, errors.NewProcessingError("manifest %s is for segment %d from position %d at block %s; this run numbers segment %d from position %d at block %s, so give a new --manifest path",
-			path, got.Segment, got.First, got.SourceTipHash, h.Segment, h.First, h.SourceTipHash)
-	}
 
 	seen, err := backfill.OpenDiskSeen(filepath.Join(work, "seen"))
 	if err != nil {
@@ -317,18 +356,42 @@ func numberManifest(ctx context.Context, path string, h backfill.Header, index *
 	return seg, len(m.Blocks()), err
 }
 
-// refuseReservedGrants fails when the lease service ever handed out a grant in the coinbase lane or
-// the conversion lane. It never grants either, so a hand-out there means positions the coinbases or
-// the conversion take could collide with ones a process took.
+// finishEmptyManifest writes, or continues, the manifest of a segment that assigns nothing, with
+// no scan, and returns its segment.
+func finishEmptyManifest(path string, h backfill.Header) (lane.ConversionSegment, error) {
+	m, err := openSegmentManifest(path, h)
+	if err != nil {
+		return lane.ConversionSegment{}, err
+	}
+
+	defer func() { _ = m.Close() }()
+
+	if len(m.Blocks()) > 0 || m.HasSuffix() {
+		return lane.ConversionSegment{}, errors.NewProcessingError("manifest %s assigns positions; this build records only a segment that assigns nothing", path)
+	}
+
+	return m.Finish()
+}
+
+// refuseReservedGrants fails when the lease service handed out a grant in the coinbase lane or the
+// conversion lane, or when either lane's hand-outs could not be read. It never grants either, so a
+// hand-out there means positions the coinbases or the conversion take could collide with ones a
+// process took. LaneCap lists a grant for every lane with a hand-out other than a seed's.
 func refuseReservedGrants(ctx context.Context, src laneConversionChain, height uint32) error {
-	grants, err := src.LaneCapGrants(ctx, height)
+	c, err := src.LaneCap(ctx, nil, height)
 	if err != nil {
 		return err
 	}
 
-	for _, g := range grants {
+	for _, l := range c.Unknown {
+		if l == lane.CoinbaseLane || l == lane.BackfillLane {
+			return errors.NewProcessingError("lane %d's lease hand-outs could not be read, so the run cannot show the lease service never granted in it", l)
+		}
+	}
+
+	for _, g := range c.Grants {
 		if g.Lane == lane.CoinbaseLane || g.Lane == lane.BackfillLane {
-			return errors.NewProcessingError("lane %d holds a lease hand-out, at position %d, which the lease service never grants in a reserved lane; reconcile it or reset the node", g.Lane, g.First)
+			return errors.NewProcessingError("lane %d holds a lease hand-out, which the lease service never grants in a reserved lane; reconcile it or reset the node", g.Lane)
 		}
 	}
 
@@ -479,6 +542,77 @@ func countLaneConversion(ctx context.Context, tally *audit.Tally, plan segmentPl
 
 	_, _ = fmt.Fprintf(out, "count only: manifest %s numbers segment %d: %d positions in %d main-chain blocks (%d to %d) and %d in the suffix (to %d), manifest digest %s; nothing recorded in any store\n",
 		opts.manifest, seg.ID, seg.PrefixLast+1-seg.First, blocks, seg.First, seg.PrefixLast, seg.Last-seg.PrefixLast, seg.Last, seg.ManifestDigest)
+
+	return nil
+}
+
+// runLaneReopen records an empty segment above a complete newest one and leaves it unfinished, so
+// every process reads the conversion as not finished: a process may start at off, and shadow is
+// lenient until a later run of the command audits the store and completes a segment. It reads no
+// UTXO store record.
+func runLaneReopen(ctx context.Context, src laneConversionChain, opts laneConversionOptions, out io.Writer) error {
+	header, meta, err := src.GetBestBlockHeaderUncached(ctx)
+	if err != nil {
+		return errors.NewStorageError("could not read the best block", err)
+	}
+
+	segments, err := src.LaneConversionSegments(ctx)
+	if err != nil {
+		return err
+	}
+
+	if len(segments) == 0 {
+		_, _ = fmt.Fprintln(out, "no conversion segment is recorded, so the conversion is not finished; nothing to reopen")
+		return nil
+	}
+
+	newest, first := segments[0], lane.BackfillFirstPosition
+
+	for _, seg := range segments {
+		if seg.ID > newest.ID {
+			newest = seg
+		}
+
+		if seg.Last+1 > first {
+			first = seg.Last + 1
+		}
+	}
+
+	complete, err := src.LaneConversionComplete(ctx, newest.ID)
+	if err != nil {
+		return err
+	}
+
+	if !complete {
+		_, _ = fmt.Fprintf(out, "conversion segment %d is not complete, so the conversion is not finished; nothing to reopen\n", newest.ID)
+		return nil
+	}
+
+	if newest.ID == ^uint32(0) {
+		return errors.NewProcessingError("conversion segment %d is the last ID; no segment can follow it", newest.ID)
+	}
+
+	h := backfill.Header{Segment: newest.ID + 1, First: first, SourceTipBlockID: meta.ID, SourceTipHash: *header.Hash()}
+
+	if opts.dryRun {
+		_, _ = fmt.Fprintf(out, "dry run: would record conversion segment %d, empty and unfinished, from position %d at best block %s at height %d; no manifest written and no segment recorded\n",
+			h.Segment, h.First, h.SourceTipHash, meta.Height)
+
+		return nil
+	}
+
+	seg, err := finishEmptyManifest(opts.manifest, h)
+	if err != nil {
+		return err
+	}
+
+	if err = src.InsertLaneConversionSegment(ctx, seg); err != nil {
+		return err
+	}
+
+	_, _ = fmt.Fprintf(out, "recorded conversion segment %d, empty and unfinished, from position %d at best block %s at height %d, manifest %s\n",
+		seg.ID, seg.First, h.SourceTipHash, meta.Height, seg.ManifestDigest)
+	_, _ = fmt.Fprintln(out, "the conversion now reads as not finished: processes may start at off, and shadow is not strict until this command completes a segment again")
 
 	return nil
 }

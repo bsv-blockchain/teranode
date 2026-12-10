@@ -3,6 +3,7 @@ package audit
 import (
 	"bytes"
 	"cmp"
+	"strings"
 	"testing"
 
 	"github.com/bsv-blockchain/teranode/errors"
@@ -124,27 +125,35 @@ func TestTallyQueuesACoinAtTheBlockItsRowsMustListItIn(t *testing.T) {
 		own      uint64
 		queuedAt uint32 // 0 when not queued
 		skipped  Count  // the count a coin that is not queued lands in
+		from     uint32 // --from-height of the walk
 	}{
-		{"mined on the main chain", 11, true, false, lane.Pack(3, 7), 11, ""},
-		{"names no block yet", 11, false, false, lane.Pack(3, 7), 0, ""},
-		{"block ID 0", 0, true, false, lane.Pack(3, 7), 0, ""},
-		{"off the main chain", 99, true, false, lane.Pack(3, 7), 0, ""},
-		{"conversion lane", 11, true, false, lane.Pack(lane.BackfillLane, 2), 11, ""},
-		{"no position", 11, true, false, lane.None, 0, "none"},
-		{"zero position part", 11, true, false, lane.Pack(3, 0), 0, "none"},
-		{"coinbase naming its block", 11, true, true, lane.CoinbasePosition(11), 11, ""},
-		{"duplicate coinbase naming the other block", 12, true, true, lane.CoinbasePosition(10), 10, ""},
-		{"coinbase naming a block off the main chain", 11, true, true, lane.CoinbasePosition(99), 0, CoverCoinCoinbaseWrong},
-		{"coinbase naming a later block", 10, true, true, lane.CoinbasePosition(11), 0, CoverCoinCoinbaseWrong},
-		{"coinbase off the main chain naming a main-chain block", 99, true, true, lane.CoinbasePosition(11), 11, ""},
-		{"coinbase in another lane", 11, true, true, lane.Pack(3, 7), 0, ""},
-		{"coinbase lane past any block ID", 11, true, true, lane.Pack(lane.CoinbaseLane, 1<<40), 0, CoverCoinCoinbaseWrong},
-		{"coinbase lane on a non-coinbase", 11, true, false, lane.CoinbasePosition(11), 0, CoverCoinNotCB},
+		{"mined on the main chain", 11, true, false, lane.Pack(3, 7), 11, "", 0},
+		{"names no block yet", 11, false, false, lane.Pack(3, 7), 0, "", 0},
+		{"block ID 0", 0, true, false, lane.Pack(3, 7), 0, "", 0},
+		{"off the main chain", 99, true, false, lane.Pack(3, 7), 0, "", 0},
+		{"conversion lane", 11, true, false, lane.Pack(lane.BackfillLane, 2), 11, "", 0},
+		{"no position", 11, true, false, lane.None, 0, "none", 0},
+		{"zero position part", 11, true, false, lane.Pack(3, 0), 0, "none", 0},
+		{"coinbase naming its block", 11, true, true, lane.CoinbasePosition(11), 11, "", 0},
+		{"duplicate coinbase naming the other block", 12, true, true, lane.CoinbasePosition(10), 10, "", 0},
+		{"coinbase naming a block off the main chain", 11, true, true, lane.CoinbasePosition(99), 0, CoverCoinCoinbaseWrong, 0},
+		{"coinbase naming a later block", 10, true, true, lane.CoinbasePosition(11), 0, CoverCoinCoinbaseWrong, 0},
+		{"coinbase off the main chain naming a main-chain block", 99, true, true, lane.CoinbasePosition(11), 11, "", 0},
+		{"coinbase in another lane", 11, true, true, lane.Pack(3, 7), 0, "", 0},
+		{"coinbase lane past any block ID", 11, true, true, lane.Pack(lane.CoinbaseLane, 1<<40), 0, CoverCoinCoinbaseWrong, 0},
+		{"coinbase lane on a non-coinbase", 11, true, false, lane.CoinbasePosition(11), 0, CoverCoinNotCB, 0},
+		{"coinbase naming a block below a cut walk", 12, true, true, lane.CoinbasePosition(5), 0, "", 101},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			tally := NewTally(NewChain(append([]Block{{ID: 0, Height: 0}}, testChain(0).Blocks...), 0))
+			chain := NewChain(append([]Block{{ID: 0, Height: 0}}, testChain(0).Blocks...), 0)
+			if tc.from > 0 {
+				// A walk cut by --from-height cannot judge a named block it did not reach.
+				chain = testChain(tc.from)
+			}
+
+			tally := NewTally(chain)
 			tally.AddCoin(tc.blockID, tc.mined, tc.coinbase, tc.own)
 
 			if tc.skipped == "none" {
@@ -170,15 +179,6 @@ func TestTallyQueuesACoinAtTheBlockItsRowsMustListItIn(t *testing.T) {
 			require.True(t, tally.want[tc.queuedAt][l].Contains(position))
 		})
 	}
-}
-
-// A coinbase coin naming a block the walk did not reach is not judged on a walk cut by
-// --from-height, since that block may be below the walk.
-func TestTallyDoesNotJudgeACoinbaseCoinNamingABlockBelowTheWalk(t *testing.T) {
-	tally := NewTally(testChain(101))
-	tally.AddCoin(12, true, true, lane.CoinbasePosition(5))
-
-	require.Equal(t, map[Count]int64{CoverCoinSkipped: 1}, tally.Counts)
 }
 
 // A block the walk did not reach may be a main-chain block below --from-height, so a record mined
@@ -228,11 +228,18 @@ func TestReportListsCountsFaultsAndSamples(t *testing.T) {
 	tally.Inc(SlotCheckpoint, 4)
 	tally.AddCoin(11, true, true, lane.Pack(lane.CoinbaseLane, 1<<40)) // a position past any block ID
 
+	// Two failed reads: the report counts both and names one, which a merge keeps.
+	failed := NewTally(testChain(0))
+	failed.ReadFailed(PageMasterUnread, errors.NewStorageError("first\ntimeout"))
+	failed.ReadFailed(ParentsSampleUnread, errors.NewStorageError("second timeout"))
+	tally.Merge(failed)
+
 	var out bytes.Buffer
 	require.NoError(t, tally.Report(&out, []Sample{
 		{Height: 101, BlockID: 11, Lane: 3, Position: 9, What: CoverMissed},
 		{Height: 101, BlockID: 11, Lane: 5, What: CoverBadRow},
 		{Height: 102, BlockID: 12, What: BlocksGapMined},
+		{Height: 103, BlockID: 13, What: BlocksBadRows, Detail: "lane 3 map row\nruns backwards"},
 	}))
 
 	text := out.String()
@@ -241,9 +248,12 @@ func TestReportListsCountsFaultsAndSamples(t *testing.T) {
 	require.Contains(t, text, "height 101 (block ID 11) lane 3 position 9")
 	require.Contains(t, text, "height 101 (block ID 11) lane 5: "+string(CoverBadRow))
 	require.Contains(t, text, "height 102 (block ID 12): "+string(BlocksGapMined))
+	require.Contains(t, text, "height 103 (block ID 13): "+string(BlocksBadRows)+": lane 3 map row runs backwards\n", "the store's reason is one line")
 	require.Contains(t, text, "coinbase coin whose lane 254 position names no block ID")
 	require.Contains(t, text, "faults: 3")
 	require.Equal(t, int64(3), tally.Faults())
+	require.Regexp(t, "incomplete: 2 reads failed, one of them: [^\n]*first timeout", text)
+	require.Equal(t, int64(2), tally.Incomplete())
 }
 
 // A chain's blocks are in rising height whatever order they are given in.
@@ -258,7 +268,7 @@ func TestNewChainOrdersBlocksByHeight(t *testing.T) {
 // A sampled copy is wrong on the first entry its parent does not hold, unchecked when a parent has
 // no position left, and a failed read stops the judgement. Only a sampler's turns are sampled.
 func TestJudgeParentSample(t *testing.T) {
-	held := map[int][]uint64{0: {lane.Pack(3, 5), lane.Pack(3, 6)}, 1: nil}
+	held := map[int][]uint64{0: {lane.Pack(3, 5), lane.Pack(3, 6)}, 1: nil, 2: {lane.Pack(3, 9)}}
 	positions := func(i int) ([]uint64, error) { return held[i], nil }
 
 	for _, c := range []struct {
@@ -268,14 +278,44 @@ func TestJudgeParentSample(t *testing.T) {
 		{[]uint64{lane.Pack(3, 6)}, ParentsSampleMatch},
 		{[]uint64{lane.Pack(3, 6), lane.Pack(1, 1)}, ParentsSampleUnchecked},
 		{[]uint64{lane.Pack(3, 7), lane.Pack(1, 1)}, ParentsSampleWrong},
+		{[]uint64{lane.Pack(3, 6), lane.Pack(1, 1), lane.Pack(3, 8)}, ParentsSampleWrong}, // an unchecked parent before a wrong entry
 	} {
-		got, err := JudgeParentSample(c.entries, positions)
+		got, err := JudgeParentSample(NewTally(testChain(0)), c.entries, positions)
 		require.NoError(t, err)
 		require.Equal(t, c.want, got, "%v", c.entries)
 	}
 
-	_, err := JudgeParentSample([]uint64{lane.Pack(3, 6)}, func(int) ([]uint64, error) { return nil, errors.NewStorageError("gone") })
+	_, err := JudgeParentSample(NewTally(testChain(0)), []uint64{lane.Pack(3, 6)}, func(int) ([]uint64, error) { return nil, errors.NewStorageError("gone") })
 	require.ErrorContains(t, err, "gone")
+
+	// A read that fails ends the sample unread and keeps its error, so no later parent is read,
+	// unless an entry before it was already wrong.
+	for _, c := range []struct {
+		entries []uint64
+		want    Count
+		reads   int
+	}{
+		{[]uint64{lane.Pack(3, 6), lane.Pack(1, 1), lane.Pack(3, 9)}, ParentsSampleUnread, 2},
+		{[]uint64{lane.Pack(3, 7), lane.Pack(1, 1)}, ParentsSampleWrong, 1},
+	} {
+		reads := 0
+		failing := func(i int) ([]uint64, error) {
+			reads++
+			if i == 1 {
+				return nil, &ReadError{Err: errors.NewStorageError("timed out")}
+			}
+
+			return held[i], nil
+		}
+
+		tally := NewTally(testChain(0))
+		got, err := JudgeParentSample(tally, c.entries, failing)
+		require.NoError(t, err)
+		require.Equal(t, c.want, got, "%v", c.entries)
+		require.Equal(t, c.reads, reads, "%v", c.entries)
+		require.Equal(t, c.want == ParentsSampleUnread, strings.Contains(tally.ReadFailure, "timed out"), "%v", c.entries)
+		require.Empty(t, tally.Counts, "the caller counts the sample")
+	}
 
 	require.Equal(t, ParentsUncounted, ParentCopy(1, 2, false))
 	require.Equal(t, ParentsMalformed, ParentCopy(1, 2, true))
@@ -285,4 +325,8 @@ func TestJudgeParentSample(t *testing.T) {
 	require.Equal(t, []bool{true, true, false}, []bool{sampler.Take(), sampler.Take(), sampler.Take()})
 	require.False(t, NewSampler(-1).Take())
 	require.False(t, (*Sampler)(nil).Take())
+
+	stopped := NewSampler(2)
+	stopped.Stop()
+	require.False(t, stopped.Take())
 }

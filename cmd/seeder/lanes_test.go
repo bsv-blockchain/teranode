@@ -541,11 +541,12 @@ func seedStampsPositionsAndRows(t *testing.T, heights []uint32, postgres, compre
 	require.NoError(t, err)
 	require.False(t, ok)
 
-	// Block assembly's restart leaves the seed's grant out of its cap grants, so the seed's records
-	// count as capped and never date its window.
-	grants, err := bc.LaneCapGrants(ctx, 0)
+	// Block assembly's restart leaves the seed's grant out of its cap grants: every record it
+	// numbers is mined.
+	capped, err := bc.LaneCap(ctx, nil, 0)
 	require.NoError(t, err)
-	require.Empty(t, grants)
+	require.Empty(t, capped.Grants)
+	require.Empty(t, capped.Unknown)
 	require.Equal(t, 1, handoutCount(t, bc))
 
 	exists, err := blockAssemblerStateExists(ctx, bc)
@@ -1406,6 +1407,29 @@ func utxosetURL(t *testing.T, seeding bool) *url.URL {
 	return u
 }
 
+// At off the seeder refuses a store whose lane conversion is complete, before it imports anything.
+func TestSeederAtOffRefusesAfterTheLaneConversion(t *testing.T) {
+	f := newSeedFixture(t, settings.LaneMigrationOff, 8, fixtureHeights)
+
+	bc, err := blockchain_store.NewStore(ulogger.TestLogger{}, f.settings.BlockChain.StoreURL, f.settings)
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	require.NoError(t, bc.InsertLaneConversionSegment(ctx, lane.ConversionSegment{
+		ID: 1, First: lane.BackfillFirstPosition, PrefixLast: lane.BackfillFirstPosition - 1, Last: lane.BackfillFirstPosition - 1,
+		SourceTipBlockID: 1, SourceTipHash: chainhash.Hash{1}, ManifestDigest: chainhash.Hash{1},
+	}))
+	require.NoError(t, bc.CompleteLaneConversionSegment(ctx, 1, chainhash.Hash{2}))
+	require.NoError(t, bc.Close(ctx))
+
+	err = f.seed(false)
+	require.ErrorIs(t, err, errors.ErrConfiguration)
+	require.ErrorContains(t, err, "convert-lane-history --reopen")
+
+	_, err = f.utxoStore().Get(ctx, &f.records[0].TxID, fields.LanePosition)
+	require.Error(t, err, "nothing was imported")
+}
+
 // At off the seeder takes no lease, gives no position and writes no row.
 func TestSeederAtOffStampsNothing(t *testing.T) {
 	f := newSeedFixture(t, settings.LaneMigrationOff, 8, fixtureHeights)
@@ -1432,9 +1456,9 @@ func TestSeederAtOffStampsNothing(t *testing.T) {
 		require.True(t, isNoState(err), "no %s record", prefix)
 	}
 
-	grants, err := bc.LaneCapGrants(ctx, 0)
+	capped, err := bc.LaneCap(ctx, nil, 0)
 	require.NoError(t, err)
-	require.Empty(t, grants)
+	require.Empty(t, capped.Grants)
 
 	_, metas, err := bc.GetBlockHeadersByHeight(ctx, 0, f.tipH)
 	require.NoError(t, err)
@@ -1581,8 +1605,8 @@ func TestSeederAtShadowRefusesAnImportMadeAtOff(t *testing.T) {
 }
 
 // The lane reader, loading the rows a seed wrote the way a process does at start, answers a
-// seeded parent mined once its block is deep enough, and the pruner's lane rule settles it then;
-// a parent older than the blocks the reader loads, and a coinbase, cannot be judged.
+// seeded parent mined once its block is deep enough, and the pruner's lane rule settles it then,
+// also one far below the tip, which a start with no stored floor folds; a coinbase cannot be judged.
 func TestSeededParentsThroughTheLaneReaderAndPruner(t *testing.T) {
 	const tipHeight = 400
 
@@ -1648,9 +1672,9 @@ func TestSeededParentsThroughTheLaneReaderAndPruner(t *testing.T) {
 		verdict(lanereader.PruneCandidate{ParentPos: pos(of(200, false)), Spenders: []lanereader.PruneSpender{{Pos: pos(of(390, false))}}}),
 		"a spender ten blocks deep is not settled yet")
 
-	require.Equal(t, lanereader.PruneVerdict{Lanes: lanereader.PruneCannotJudge, Reason: lanereader.ReasonNotLoaded},
+	require.Equal(t, lanereader.PruneVerdict{Lanes: lanereader.PruneDelete, Reason: lanereader.ReasonSettled},
 		verdict(lanereader.PruneCandidate{ParentPos: pos(of(50, false))}),
-		"block 50 is below the 288 blocks the reader loads")
+		"block 50 is folded by the walk from genesis")
 
 	require.Equal(t, lanereader.PruneVerdict{Lanes: lanereader.PruneCannotJudge, Reason: lanereader.ReasonCoinbase},
 		verdict(lanereader.PruneCandidate{ParentPos: pos(of(50, true)), Coinbase: true}),

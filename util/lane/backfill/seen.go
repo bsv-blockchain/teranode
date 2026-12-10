@@ -18,6 +18,9 @@ const diskSeenBatch = 1 << 16
 // numbering's memory does not grow with the store. A variable only so the cost test can compare.
 var diskCacheBytes int64 = 64 << 20
 
+// scratchCompactions is how many compactions a scratch database may run at once.
+const scratchCompactions = 4
+
 // DiskSeen is a Seen kept in a pebble database of its own, for a numbering whose transactions do
 // not fit in memory. It keeps no log: a crash loses it, and each Number needs an empty one anyway.
 type DiskSeen struct {
@@ -83,6 +86,9 @@ func openScratchDB(dir string, merger *pebble.Merger) (*pebble.DB, error) {
 	defer cache.Unref()
 
 	opts := &pebble.Options{Cache: cache, DisableWAL: true, MemTableSize: 64 << 20, Merger: merger, Logger: quietLogger{}}
+	// Up to four compactions at once, against pebble's default of one: a lookup checks every
+	// level 0 table, so a backlog there slows every Add.
+	opts.CompactionConcurrencyRange = func() (int, int) { return 1, scratchCompactions }
 	for i := range opts.Levels {
 		opts.Levels[i].FilterPolicy = bloom.FilterPolicy(10)
 	}

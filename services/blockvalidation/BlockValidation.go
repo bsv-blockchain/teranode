@@ -273,6 +273,16 @@ type BlockValidation struct {
 	// has written in this process, so it writes them at most once.
 	quickValidationHealed sync.Map
 
+	// minedNotSetAtStart holds the blocks this process's first mined-not-set pass found without
+	// mined_set: a stop may have cut an earlier run of their mined step part way, so the step
+	// brings their lane bitmaps files into line with their subtree files once (see
+	// reconcileLaneBitmapsAfterStop). minedNotSetAtStartRecorded is set by that first pass.
+	minedNotSetAtStart         sync.Map
+	minedNotSetAtStartRecorded atomic.Bool
+	// minedNotSetUnrecorded is set when a pass failed before any pass recorded: until one records,
+	// every block's mined step reconciles, since a block a stop cut part way may be among them.
+	minedNotSetUnrecorded atomic.Bool
+
 	// settings contains operational parameters and feature flags
 	settings *settings.Settings
 
@@ -1282,9 +1292,20 @@ func (u *BlockValidation) processBlockMinedNotSet(ctx context.Context) {
 	blocksMinedNotSet, err := u.blockchainClient.GetBlocksMinedNotSet(ctx)
 	if err != nil {
 		u.minedNotSetFeederActive.Store(false)
+		u.minedNotSetUnrecorded.Store(true)
 		u.logger.Errorf("[BlockValidation:start] failed to get blocks mined not set: %s", err)
 
 		return
+	}
+
+	// The blocks are stored before the flag, so a mined step never sees it set without its block.
+	// Passes are single-flight (minedNotSetFeederActive).
+	if !u.minedNotSetAtStartRecorded.Load() {
+		for _, block := range blocksMinedNotSet {
+			u.minedNotSetAtStart.Store(*block.Hash(), struct{}{})
+		}
+
+		u.minedNotSetAtStartRecorded.Store(true)
 	}
 
 	if len(blocksMinedNotSet) == 0 {
@@ -2053,6 +2074,23 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 	members := u.minedLanePositions(blockHeaderMeta, len(unsetMined) > 0 && unsetMined[0])
 	minedCtx := model.ContextWithMinedLanePositions(ctx, members)
 
+	// The block's lane bitmaps files are read before the mined write, which passes over the
+	// transactions they list as stored without a record; the mined step's rows come from them too.
+	var laneFiles *minedLaneFiles
+
+	if members != nil {
+		if laneFiles, err = u.readMinedLaneFiles(ctx, block); err != nil {
+			// A block refused at strict lane input is tried again, loading its subtrees each time.
+			if releaseErr := block.ReleaseSubtreeNodes(nil); releaseErr != nil {
+				u.logger.Warnf("[setTxMined][%s] failed closing subtrees after the lane bitmaps read failed: %v", blockHash.String(), releaseErr)
+			}
+
+			return err
+		}
+
+		minedCtx = model.ContextWithTxsWithoutRecord(minedCtx, laneFiles.noRecordBySubtree())
+	}
+
 	// add the transactions in this block to the block IDs in the utxo store
 	if err = shadowLaneDuplicates(ctx, block, ids[0], unsetMined, model.UpdateTxMinedStatus(
 		minedCtx,
@@ -2095,8 +2133,15 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 	// Unmarking runs only for an invalid block, which the heal refuses as off the main chain, so
 	// skipping it here saves only the lookups.
 	if len(unsetMined) == 0 || !unsetMined[0] {
-		if err = u.healIfRecordsNameAnUnstoredBlock(ctx, blockHash, queried.ids()); err != nil {
-			return err
+		healed, healErr := u.healIfRecordsNameAnUnstoredBlock(ctx, blockHash, queried.ids())
+		if healErr != nil {
+			return healErr
+		}
+
+		// The heal can write records the mined write above passed over, and at shadow it deletes the
+		// lane bitmaps files this run read, so the step runs again, as retrySetMinedAfterHeal runs it.
+		if healed {
+			return u.setTxMinedStatus(ctx, blockHash, false)
 		}
 	}
 
@@ -2108,7 +2153,7 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 	// longer holds.
 	// At shadow the block's lane map rows go in before mined_set goes true, as the last step before
 	// it, so records an earlier step finished are in them.
-	if err = u.storeMinedLaneRows(ctx, block, blockHeaderMeta, len(unsetMined) > 0 && unsetMined[0], 0, members); err != nil {
+	if err = u.storeMinedLaneRows(ctx, block, blockHeaderMeta, len(unsetMined) > 0 && unsetMined[0], laneFiles, members); err != nil {
 		return err
 	}
 
@@ -4598,8 +4643,8 @@ func (u *BlockValidation) enqueueRevalidation(data revalidateBlockData) {
 func (u *BlockValidation) checkpointConfirmedAncestor(ctx context.Context, b *model.Block, headerProven bool) bool {
 	// The below-checkpoint no-inflation skip requires store fast-path support too, so the
 	// ancestry predicate cannot change the outcome on a store that never produces fee=0
-	// blocks. Short-circuit before any blockchain lookup on such stores (Aerospike, the
-	// unconfigured default, and most unit-test mocks).
+	// blocks. Short-circuit before any blockchain lookup on such stores (the unconfigured
+	// default and most unit-test mocks).
 	if u.utxoStore == nil || !u.utxoStore.SupportsOutpointOnlySpend() {
 		return false
 	}
@@ -4900,14 +4945,10 @@ func (u *BlockValidation) quickValidateSkipsUtxoLock(block *model.Block) bool {
 
 // quickValidateOutpointOnly reports whether this block may use the below-checkpoint
 // outpoint-only fast path: skip decorate, zero fees, minimal create, and spend with
-// the UTXO-hash checksum disabled. Gated by the BlockValidation.OutpointOnlyBelowCheckpoint
-// setting (default off), restricted to stores that honour the fast path (u.utxoStore
-// .SupportsOutpointOnlySpend() — SQL today; Aerospike deferred to Stage B), and restricted
-// to blocks at or below the highest HARDCODED checkpoint. Uses the standard chain-config
-// checkpoints (not the catchup override) so it fails safe — never engaging above the real
-// checkpoint (spec §2.2, invariant I2).
-//
-// Nil chain params and missing checkpoints now fail closed, and height 0 is excluded — via the shared model.BelowCheckpoint boundary.
+// the UTXO-hash checksum disabled. model.OutpointOnlyEligible decides, from the setting,
+// the store's readiness (utxo.OutpointOnlySpendReady) and the block's height against the
+// standard chain-config checkpoints (not the catchup override), so it never engages above
+// the real checkpoint.
 func (u *BlockValidation) quickValidateOutpointOnly(block *model.Block) bool {
 	return model.OutpointOnlyEligible(u.settings, u.utxoStore, u.settings.ChainCfgParams, block.Height)
 }
