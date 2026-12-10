@@ -1167,17 +1167,17 @@ func Test_updateTxMinedStatus_Internal(t *testing.T) {
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			freshSettings := test.CreateBaseTestSettings(t)
-			freshSettings.UtxoStore = settings.UtxoStoreSettings{SpendBatcherSize: 1, MaxMinedBatchSize: 1, MaxMinedRoutines: 1}
+			freshSettings.UtxoStore = settings.UtxoStoreSettings{SpendBatcherSize: 1, MaxMinedBatchSize: 2, MaxMinedRoutines: 1}
 			setWorkerSettings(freshSettings)
 
 			mockStore := &utxo.MockUtxostore{}
 
-			tx1, tx2, tx3 := newTx(451), newTx(452), newTx(453)
+			tx1, tx2, tx3, tx4 := newTx(451), newTx(452), newTx(453), newTx(454)
 			block := &Block{}
 			block.Height = 100
 			block.Subtrees = []*chainhash.Hash{tx1.TxIDChainHash()}
 			block.SubtreeSlices = []*subtree.Subtree{{Nodes: []subtree.Node{
-				{Hash: *tx1.TxIDChainHash()}, {Hash: *tx2.TxIDChainHash()}, {Hash: *tx3.TxIDChainHash()},
+				{Hash: *tx1.TxIDChainHash()}, {Hash: *tx2.TxIDChainHash()}, {Hash: *tx3.TxIDChainHash()}, {Hash: *tx4.TxIDChainHash()},
 			}}}
 
 			missing := utxo.MarkSetMinedOnlyMissing(errors.NewTxNotFoundError("transaction not found"))
@@ -1187,10 +1187,13 @@ func Test_updateTxMinedStatus_Internal(t *testing.T) {
 				firstErr = missing
 			}
 
-			// The batch flushed inside the loop ([tx1, tx2]), then the remainder ([tx3]).
-			mockStore.On("SetMinedMulti", mock.Anything, mock.Anything, mock.Anything).
+			// With a batch size of 2 the loop flushes [tx1, tx2, tx3] at idx 2 and leaves [tx4] for the remainder.
+			batchOf := func(n int) interface{} {
+				return mock.MatchedBy(func(hashes []*chainhash.Hash) bool { return len(hashes) == n })
+			}
+			mockStore.On("SetMinedMulti", mock.Anything, batchOf(3), mock.Anything).
 				Return(map[chainhash.Hash][]uint32(nil), firstErr).Once()
-			mockStore.On("SetMinedMulti", mock.Anything, mock.Anything, mock.Anything).
+			mockStore.On("SetMinedMulti", mock.Anything, batchOf(1), mock.Anything).
 				Return(map[chainhash.Hash][]uint32(nil), missing).Once()
 
 			err := updateTxMinedStatus(ctx, logger, freshSettings, mockStore, block, 15, map[uint32]bool{9: true}, true, nil, false)
