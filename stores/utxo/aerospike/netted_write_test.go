@@ -2566,6 +2566,8 @@ func TestNettedListWriteGivesBackAReleasedTransaction(t *testing.T) {
 					rec.before = map[string]func(){callSpend: func() { <-released0 }}
 				}
 
+				indeterminate := teranode_aerospike.IndeterminateRollbacksForTest()
+
 				if tc.outOfTime {
 					var first sync.Once
 
@@ -2607,9 +2609,16 @@ func TestNettedListWriteGivesBackAReleasedTransaction(t *testing.T) {
 
 				if tc.outOfTime {
 					require.ErrorContains(t, results[3].Err, "no time left to check")
-					require.Equal(t, []chainhash.Hash{*tx.TxIDChainHash()}, rec.unchecked, "the unchecked transaction was not reported")
+					// Q's probe runs out of time part way and T's never starts: both are reported and counted.
+					require.ElementsMatch(t, []chainhash.Hash{*q.TxIDChainHash(), *tx.TxIDChainHash()}, rec.unchecked)
+					require.InDelta(t, 2, teranode_aerospike.IndeterminateRollbacksForTest()-indeterminate, 0)
+				} else if tc.stop {
+					// The give-back stopped after its probe is a give-back that did not complete.
+					require.Equal(t, []chainhash.Hash{*tx.TxIDChainHash()}, rec.unchecked)
+					require.InDelta(t, 1, teranode_aerospike.IndeterminateRollbacksForTest()-indeterminate, 0)
 				} else {
 					require.Empty(t, rec.unchecked)
+					require.InDelta(t, 0, teranode_aerospike.IndeterminateRollbacksForTest()-indeterminate, 0)
 				}
 
 				if tc.stop || tc.outOfTime {

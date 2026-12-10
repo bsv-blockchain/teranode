@@ -423,7 +423,7 @@ func (s *Store) FinishFoundUnfinished(ctx context.Context, _ *bt.Tx, txid chainh
 }
 
 // ReportUncheckedReleases implements utxo.UnfinishedListWriter. It counts txids as indeterminate
-// rollbacks, the outcome of a rollback whose existence probe did not run, and logs them, as
+// rollbacks, the outcome of a rollback whose existence probe did not complete, and logs them, as
 // unspendRollback logs spends left dangling.
 func (s *Store) ReportUncheckedReleases(txids []chainhash.Hash) {
 	if len(txids) == 0 {
@@ -434,7 +434,7 @@ func (s *Store) ReportUncheckedReleases(txids []chainhash.Hash) {
 		prometheusUtxoPartialSpendRollbacks.WithLabelValues(utxo.RollbackOutcomeIndeterminate).Add(float64(len(txids)))
 	}
 
-	s.logger.Errorf("[SpendAndCreateMulti] %d transaction(s) left unchecked for a release when the list's bound ran out, a write the list made for one a release deleted is left dangling: %v", len(txids), txids)
+	s.logger.Errorf("[SpendAndCreateMulti] %d transaction(s) the list could not check or clear for a release, a write the list made for one a release deleted is left dangling: %v", len(txids), txids)
 }
 
 // ReverseMissing implements utxo.UnfinishedListWriter. Like the rollback of a failed spend, it probes for

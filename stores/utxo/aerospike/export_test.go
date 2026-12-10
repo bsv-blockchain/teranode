@@ -10,7 +10,13 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 )
+
+// IndeterminateRollbacksForTest reads the indeterminate outcome of the partial-spend rollback counter.
+func IndeterminateRollbacksForTest() float64 {
+	return testutil.ToFloat64(prometheusUtxoPartialSpendRollbacks.WithLabelValues(utxo.RollbackOutcomeIndeterminate))
+}
 
 // ConflictingIndexVerdict reports whether the conflicting index self-test has
 // finished and, if it has, whether it trusted the index.

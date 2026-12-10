@@ -55,9 +55,10 @@ type UnfinishedListWriter interface {
 	// transaction a release deleted after the list wrote its claims and spends. reversed is false when
 	// a record exists.
 	ReverseMissing(ctx context.Context, tx *bt.Tx, txid chainhash.Hash, blockHeight uint32) (reversed bool, err error)
-	// ReportUncheckedReleases logs and counts txids, which a list never probed for a release because
-	// its bound ran out, as a rollback that skips its probe is logged and counted: a write the list
-	// made for one a release deleted is left naming no record.
+	// ReportUncheckedReleases logs and counts txids, which a list could not check or clear for a
+	// release (its bound ran out before the probe, or the probe or give-back failed), as a rollback
+	// that skips its probe is logged and counted: a write the list made for one a release deleted is
+	// left naming no record.
 	ReportUncheckedReleases(txids []chainhash.Hash)
 	// FinishFoundUnfinished finishes tx's record when it is one CreateUnfinished left unfinished and
 	// was not written by the caller, keeping every claim it holds. Any other record is left as it is.
@@ -779,6 +780,9 @@ func levelResult(md *meta.Data, spends []*Spend, err error) SpendAndCreateMultiR
 // and then nothing else would reach them. It returns nil when a record exists or the give-back is done.
 func reverseMissing(ctx context.Context, w UnfinishedListWriter, tx *bt.Tx, txid chainhash.Hash, blockHeight uint32) *errors.Error {
 	if _, err := w.ReverseMissing(ctx, tx, txid, blockHeight); err != nil {
+		// A probe or give-back that did not complete may leave a late write naming no record.
+		w.ReportUncheckedReleases([]chainhash.Hash{txid})
+
 		return errors.NewProcessingError("SpendAndCreateMulti: giving back the spends of %s, whose record is gone, failed", txid, err)
 	}
 
