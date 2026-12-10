@@ -5551,6 +5551,7 @@ func floaterPersistedInvalidWhenCaughtUp(t *testing.T, minedIn string, wantReaso
 	err = blockValidation.ValidateBlock(context.Background(), block, "http://localhost")
 	require.Error(t, err)
 	require.True(t, errors.Is(err, errors.ErrBlockInvalid), "caught-up floater must surface BLOCK_INVALID, got: %v", err)
+	require.ErrorIs(t, err, errors.ErrBlockIncomplete, "the verdict keeps block.Valid's cause")
 
 	for _, want := range wantReason {
 		require.ErrorContains(t, err, want)

@@ -3320,7 +3320,7 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 						// txs are durably stamped before waitForPreviousBlocksToBeProcessed returns).
 						// Consensus-invalid -> roll back the optimistically-added block. In sync states
 						// isCaughtUp is false, so this stays the #1031 retry path below.
-						u.logger.Errorf("[ValidateBlock][%s] invalidating block, %s", block.String(), u.floaterReason(decoupledCtx, block, err))
+						u.logger.Errorf("[ValidateBlock][%s] invalidating block, %s: %v", block.String(), u.floaterReason(decoupledCtx, block, err), err)
 
 						reason := p2pconstants.ReasonInvalidBlock.String()
 						if mErr := u.markBlockAsInvalid(decoupledCtx, block, reason, opts.PeerID, baseURL); mErr != nil {
@@ -3490,12 +3490,12 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 						verdict := u.floaterReason(ctx, block, err)
 
 						if !opts.IsRevalidation {
-							if refused := u.storeInvalidBlock(ctx, block, opts.PeerID, baseURL, verdict); refused != nil {
+							if refused := u.storeInvalidBlock(ctx, block, opts.PeerID, baseURL, verdict+": "+err.Error()); refused != nil {
 								return refused
 							}
 						}
 
-						return errors.NewBlockInvalidError("[ValidateBlock][%s] block is invalid, %s", block.Hash().String(), verdict)
+						return errors.NewBlockInvalidError("[ValidateBlock][%s] block is invalid, %s", block.Hash().String(), verdict, err)
 					}
 
 					// Transient LOCAL catchup-ordering gap (unabsorbed parent, issue 1031), not
@@ -3907,8 +3907,8 @@ func (u *BlockValidation) markBlockAsInvalid(ctx context.Context, block *model.B
 	return nil
 }
 
-// floaterReason labels a caught-up floater verdict by what the UTXO store shows. The verdict is the
-// same whatever the label; the label tells the operator where to look.
+// floaterReason labels a caught-up floater verdict, whose cause is err, by what the UTXO store
+// shows. The verdict is the same whatever the label; the label tells the operator where to look.
 //
 //   - repeat: the transaction is already mined in an ancestor of the block, so the block mines it a
 //     second time. Its parent is usually gone because it was spent on chain and pruned.
@@ -3917,22 +3917,24 @@ func (u *BlockValidation) markBlockAsInvalid(ctx context.Context, block *model.B
 //
 // Reading the store is best effort: a failed read gives the label the parent's state alone gives.
 func (u *BlockValidation) floaterReason(ctx context.Context, block *model.Block, err error) string {
+	const floater = "floater: parent not in block and not on chain"
+
 	missing, ok := model.MissingParentFrom(err)
 	if !ok {
-		return "floater: parent not in block and not on chain: " + err.Error()
+		return floater
 	}
 
 	if earlier, ok := u.minedInAncestor(ctx, block, &missing.TxHash); ok {
-		return fmt.Sprintf("repeat: transaction %s is already mined in %s on this block's chain, so the block mines it again: %s",
-			missing.TxHash.String(), earlier, err.Error())
+		return fmt.Sprintf("repeat: transaction %s is already mined in %s on this block's chain, so the block mines it again",
+			missing.TxHash.String(), earlier)
 	}
 
 	if missing.ParentUnmined {
-		return "floater: parent not in block and not on chain: " + err.Error()
+		return floater
 	}
 
-	return fmt.Sprintf("missing parent: parent %s of transaction %s is not in the block and not in the UTXO store: %s",
-		missing.ParentTxHash.String(), missing.TxHash.String(), err.Error())
+	return fmt.Sprintf("missing parent: parent %s of transaction %s is not in the block and not in the UTXO store",
+		missing.ParentTxHash.String(), missing.TxHash.String())
 }
 
 // minedInAncestor reports whether the UTXO store lists txHash as mined in an ancestor of block, and
@@ -4965,7 +4967,7 @@ func (u *BlockValidation) reValidateBlock(ctx context.Context, blockData revalid
 		floater := caughtUpIncomplete && (blockData.floaterVerdictForced || u.missingParentIsTheBlocks(ctx, blockData.block, blockAssemblyBefore))
 		if errors.Is(err, errors.ErrBlockInvalid) || floater || invalidateCorruptOnChain {
 			if floater {
-				u.logger.Errorf("[ReValidateBlock][%s] invalidating block, %s", blockData.block.String(), u.floaterReason(ctx, blockData.block, err))
+				u.logger.Errorf("[ReValidateBlock][%s] invalidating block, %s: %v", blockData.block.String(), u.floaterReason(ctx, blockData.block, err), err)
 			}
 
 			if _, invalidateBlockErr := u.blockchainClient.InvalidateBlock(ctx, blockData.block.Header.Hash()); invalidateBlockErr != nil {
