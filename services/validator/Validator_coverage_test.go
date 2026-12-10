@@ -495,19 +495,6 @@ func (s *unfinishedListStore) FinishFoundUnfinished(context.Context, *bt.Tx, cha
 	return nil
 }
 
-func (s *unfinishedListStore) UnwindUnfinished(ctx context.Context, txs []*bt.Tx, txids []chainhash.Hash) ([]bool, error) {
-	args := s.Called(ctx, txs, txids)
-	gone, _ := args.Get(0).([]bool)
-
-	return gone, args.Error(1)
-}
-
-func (s *unfinishedListStore) RecordFinished(ctx context.Context, txid chainhash.Hash) (bool, error) {
-	args := s.Called(ctx, txid)
-
-	return args.Bool(0), args.Error(1)
-}
-
 func (s *unfinishedListStore) SettleUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash.Hash) (bool, error) {
 	args := s.Called(ctx, tx, txid)
 

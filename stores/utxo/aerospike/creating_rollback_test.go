@@ -115,10 +115,9 @@ func TestPartialSpendRollbackSuppressedByCreatingParent(t *testing.T) {
 	require.Equal(t, child.TxIDChainHash().String(), resp.SpendingData.TxID.String())
 }
 
-// A spend refused for good under the spender's unfinished record (utxo.UnfinishedListWriter) reverses
-// the outputs it spent fresh and keeps one the record already held; a refusal that can clear keeps
-// every spend, since a writer may still finish the record. A RequireParentOutputs call reverses as on
-// main, and a list spend whatever the record's state by then.
+// A failed spend under the spender's record, unfinished or not, keeps every spend: a writer may finish
+// the record, or a settle gives them back. A RequireParentOutputs call reverses the outputs it spent
+// fresh and keeps one the record already held, as on main.
 func TestPartialSpendRollbackUnderAnUnfinishedRecordReversesOnlyFreshSpends(t *testing.T) {
 	t.Parallel()
 
@@ -141,9 +140,9 @@ func TestPartialSpendRollbackUnderAnUnfinishedRecordReversesOnlyFreshSpends(t *t
 			// released reports whether the call's fresh spend is reversed.
 			released bool
 		}{
-			{name: "plain", released: tc.unfinished && tc.winnerFinished},
+			{name: "plain"},
 			{name: "parent outputs required", flags: utxo.IgnoreFlags{RequireParentOutputs: true}, released: true},
-			{name: "list spend", flags: utxo.IgnoreFlags{RequireParentOutputs: true, ListSpend: true}, released: tc.winnerFinished},
+			{name: "list spend", flags: utxo.IgnoreFlags{RequireParentOutputs: true, ListSpend: true}},
 		} {
 			unfinished := tc.unfinished
 

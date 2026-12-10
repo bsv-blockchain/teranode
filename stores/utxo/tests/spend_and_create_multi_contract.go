@@ -106,6 +106,40 @@ func requireNotStored(t testing.TB, db utxostore.Store, txs ...*bt.Tx) {
 	}
 }
 
+// leftUnfinished reports whether tx has an unfinished record (utxostore.UnfinishedListWriter): a netted
+// list leaves a failed transaction's record so, for the caller's fallback to finish or settle.
+func leftUnfinished(t testing.TB, db utxostore.Store, tx *bt.Tx) bool {
+	t.Helper()
+
+	if w, ok := utxostore.As[utxostore.UnfinishedListWriter](db); !ok || !w.NetsAboveCheckpoint() {
+		return false
+	}
+
+	md, err := db.Get(context.Background(), tx.TxIDChainHash(), fields.Creating)
+	if errors.Is(err, errors.ErrTxNotFound) {
+		return false
+	}
+
+	require.NoError(t, err)
+
+	return md.Creating
+}
+
+// requireNoFinishedRecord checks that no finished record exists for any of txs: a store that nets
+// lists may leave one unfinished (leftUnfinished).
+func requireNoFinishedRecord(t testing.TB, db utxostore.Store, txs ...*bt.Tx) {
+	t.Helper()
+
+	for i, tx := range txs {
+		if !leftUnfinished(t, db, tx) {
+			requireNotStored(t, db, tx)
+			continue
+		}
+
+		require.NotNil(t, tx, "tx %d", i)
+	}
+}
+
 // requireSpentBy checks that output vout of parent is spent by input vin of child.
 func requireSpentBy(t testing.TB, db utxostore.Store, parent *bt.Tx, vout uint32, child *bt.Tx, vin int) {
 	t.Helper()
@@ -351,7 +385,8 @@ func SpendAndCreateMultiResultMapping(t *testing.T, db utxostore.Store) {
 	require.Equal(t, utxostore.MultiTxCreated, results[4].Status, "%v", results[4].Err)
 	require.Equal(t, utxostore.MultiTxCreated, results[5].Status, "%v", results[5].Err)
 
-	requireNotStored(t, db, a, b, c)
+	requireNotStored(t, db, a)
+	requireNoFinishedRecord(t, db, b, c)
 	requireSpentBy(t, db, w.Roots[0], 0, thief, 0)
 	requireSpentBy(t, db, d, 0, e, 0)
 	requireSpentBy(t, db, w.Roots[2], 0, f, 0)

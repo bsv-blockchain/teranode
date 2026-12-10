@@ -337,8 +337,8 @@ func SpendAndCreateMultiMatchesLoop(t *testing.T, db utxostore.Store) {
 
 // SpendAndCreateMultiSpendFailsPartway is design test 3. An outside parent spent
 // beforehand by an unmined transaction fails its spender with ErrSpent, every
-// descendant in the list is ParentFailed with nothing of it in the store, and
-// every other transaction is written.
+// descendant in the list is ParentFailed with no finished record in the store,
+// and every other transaction is written.
 func SpendAndCreateMultiSpendFailsPartway(t *testing.T, db utxostore.Store) {
 	ctx := context.Background()
 
@@ -379,7 +379,7 @@ func SpendAndCreateMultiSpendFailsPartway(t *testing.T, db utxostore.Store) {
 			require.ErrorIs(t, r.Err, errors.ErrSpent)
 		case failed[i]:
 			require.Equal(t, utxostore.MultiTxParentFailed, r.Status, "tx %d", i)
-			require.False(t, records[i].ExistsInStore, "tx %d must not be written", i)
+			requireNoFinishedRecord(t, db, w.Txs[i])
 		default:
 			require.Equal(t, utxostore.MultiTxCreated, r.Status, "tx %d: %v", i, r.Err)
 			require.True(t, records[i].ExistsInStore, "tx %d", i)
@@ -387,10 +387,11 @@ func SpendAndCreateMultiSpendFailsPartway(t *testing.T, db utxostore.Store) {
 	}
 
 	// No spend of a failed or parent-failed transaction is left anywhere: its
-	// parents' outputs are either unspent or spent by someone else.
+	// parents' outputs are either unspent or spent by someone else. An unfinished
+	// record a netted list left keeps its spends for the caller's fallback.
 	labels := w.labels()
 	for i := range w.Txs {
-		if !failed[i] {
+		if !failed[i] || leftUnfinished(t, db, w.Txs[i]) {
 			continue
 		}
 
