@@ -190,6 +190,13 @@ func ShouldStoreOutputAsUTXO(output *bt.Output, blockHeight uint32, genesisActiv
 	if output.LockingScript != nil {
 		b = *output.LockingScript
 	}
+
+	return ShouldStoreScriptAsUTXO(b, blockHeight, genesisActivationHeight)
+}
+
+// ShouldStoreScriptAsUTXO is ShouldStoreOutputAsUTXO for an output's locking script bytes, for a
+// caller that holds the script without an Output to put it in.
+func ShouldStoreScriptAsUTXO(b []byte, blockHeight uint32, genesisActivationHeight uint32) bool {
 	// a nil/empty locking script matches no unspendable form, so it is stored
 
 	// OP_FALSE OP_RETURN is provably unspendable in every era.
@@ -275,7 +282,8 @@ func GetSpends(tx *bt.Tx) (spends []*Spend, err error) {
 // without computing the per-input UTXO hash. Used by the below-checkpoint outpoint-only fast path
 // where the integrity checksum is intentionally skipped (spec §3.2 Seam 1). UTXOHash is set to a
 // non-nil pointer to the zero hash so existing store dereferences (spend.UTXOHash[:]) never panic;
-// the store must skip the hash comparison via IgnoreFlags.SkipUTXOHashCheck, never on the zero hash alone.
+// the store must skip the hash comparison via IgnoreFlags.SkipUTXOHashCheck or Spend.OutpointOnly,
+// which every spend built here carries, never on the zero hash alone.
 func GetSpendsOutpointOnly(tx *bt.Tx) ([]*Spend, error) {
 	txIDChainHash := tx.TxIDChainHash()
 	spends := make([]*Spend, 0, len(tx.Inputs))
@@ -286,6 +294,7 @@ func GetSpendsOutpointOnly(tx *bt.Tx) ([]*Spend, error) {
 			Vout:         input.PreviousTxOutIndex,
 			UTXOHash:     &chainhash.Hash{},
 			SpendingData: spend.NewSpendingData(txIDChainHash, i),
+			OutpointOnly: true,
 		})
 	}
 

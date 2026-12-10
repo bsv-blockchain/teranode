@@ -11,6 +11,8 @@ var (
 	prunerDuration *prometheus.HistogramVec
 	prunerSkipped  *prometheus.CounterVec
 	prunerErrors   *prometheus.CounterVec
+	// prunerLaneFloors counts lanes by what the lane floor writer did with their floor
+	prunerLaneFloors *prometheus.CounterVec
 
 	// Pruner operation metrics
 	prunerUpdatingParents  prometheus.Counter
@@ -89,6 +91,16 @@ func _initPrometheusMetrics() {
 			Help:      "Total number of pruner errors",
 		},
 		[]string{"operation"}, // "preserve_parents", "expire_preservations", "dah_pruner"
+	)
+
+	prunerLaneFloors = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "pruner",
+			Name:      "lane_floors_total",
+			Help:      "Lanes the lane floor writer computed a floor for, by outcome: moved, unchanged (stored again at the new anchor), or refused (no floor could be made)",
+		},
+		[]string{"outcome"},
 	)
 
 	prunerUpdatingParents = promauto.NewCounter(
@@ -170,8 +182,8 @@ func _initPrometheusMetrics() {
 		prometheus.CounterOpts{
 			Namespace: "teranode",
 			Subsystem: "pruner",
-			Name:      "blob_deletion_not_found_total",
-			Help:      "Total blob deletions where the file was already absent from disk (idempotent success). A sustained high rate may indicate a volume mount misconfiguration.",
+			Name:      "blob_deletion_not_found_best_effort_total",
+			Help:      "Best-effort count of missing-file deletions whose batch completion response reached the pruner. A committed deletion may be missed if its response is lost. A sustained high rate may indicate a volume mount misconfiguration.",
 		},
 		[]string{"store_id"},
 	)

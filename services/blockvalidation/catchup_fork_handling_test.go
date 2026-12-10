@@ -78,6 +78,8 @@ func TestCatchup_DeepReorgDuringCatchup(t *testing.T) {
 
 		mockBlockchainClient.On("GetBestBlockHeader", mock.Anything).
 			Return(bestBlock.Header, &model.BlockHeaderMeta{Height: 1000}, nil)
+		mockBlockchainClient.On("GetBestBlockHeaderUncached", mock.Anything).
+			Return(bestBlock.Header, &model.BlockHeaderMeta{Height: 1000}, nil)
 
 		mockBlockchainClient.On("GetBlockLocator", mock.Anything, mock.Anything, mock.Anything).
 			Return([]*chainhash.Hash{bestBlock.Hash()}, nil)
@@ -705,6 +707,8 @@ func TestCatchup_NoMinedSetChurnOnRejectedFork(t *testing.T) {
 
 		// Header-fetch plumbing.
 		mockBlockchainClient.On("GetBestBlockHeader", mock.Anything).
+			Return(ancestorHeader, &model.BlockHeaderMeta{Height: currentHeight, ChainWork: localChainWork.Bytes()}, nil).Maybe()
+		mockBlockchainClient.On("GetBestBlockHeaderUncached", mock.Anything).
 			Return(ancestorHeader, &model.BlockHeaderMeta{Height: currentHeight, ChainWork: localChainWork.Bytes()}, nil).Maybe()
 		mockBlockchainClient.On("GetBlockLocator", mock.Anything, mock.Anything, mock.Anything).
 			Return([]*chainhash.Hash{ancestorHeader.Hash()}, nil).Maybe()

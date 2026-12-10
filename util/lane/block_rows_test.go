@@ -108,13 +108,22 @@ func TestBuildBlockRowsRefusesAPositionNoLaneHolds(t *testing.T) {
 func TestObserveBlockRowsRecordsBytesAndHoles(t *testing.T) {
 	initRowsMetrics()
 
-	bytesBefore := histogramCount(t, prometheusLaneRowBytes.WithLabelValues("9"))
-	holesBefore := histogramCount(t, prometheusLaneRowHoles)
+	for _, block := range []string{BlockPeer, BlockOwn} {
+		other := BlockOwn
+		if block == BlockOwn {
+			other = BlockPeer
+		}
 
-	ObserveBlockRows(BlockRows{Lanes: []LaneRowStats{{Lane: 9, Bytes: 100, Holes: []uint64{0, 3}}}})
+		bytesBefore := histogramCount(t, prometheusLaneRowBytes.WithLabelValues(block, "9"))
+		holesBefore := histogramCount(t, prometheusLaneRowHoles.WithLabelValues(block))
+		otherBefore := histogramCount(t, prometheusLaneRowHoles.WithLabelValues(other))
 
-	require.Equal(t, bytesBefore+1, histogramCount(t, prometheusLaneRowBytes.WithLabelValues("9")))
-	require.Equal(t, holesBefore+2, histogramCount(t, prometheusLaneRowHoles))
+		ObserveBlockRows(block, BlockRows{Lanes: []LaneRowStats{{Lane: 9, Bytes: 100, Holes: []uint64{0, 3}}}})
+
+		require.Equal(t, bytesBefore+1, histogramCount(t, prometheusLaneRowBytes.WithLabelValues(block, "9")))
+		require.Equal(t, holesBefore+2, histogramCount(t, prometheusLaneRowHoles.WithLabelValues(block)))
+		require.Equal(t, otherBefore, histogramCount(t, prometheusLaneRowHoles.WithLabelValues(other)), "a block is counted under its own label only")
+	}
 }
 
 func histogramCount(t *testing.T, o prometheus.Observer) uint64 {
@@ -213,8 +222,8 @@ func TestLaneGateBlockShape(t *testing.T) {
 }
 
 // BenchmarkLaneGateBuild is the build stage of the gate: decoding each subtree's lane bitmaps
-// file, as block validation reads it, then merging and building the rows. The insert stage is
-// BenchmarkStoreBlockLaneMapRows in stores/blockchain/sql.
+// file, as block validation's mined step reads it, then merging and building the rows. The insert
+// that follows is not part of it.
 func BenchmarkLaneGateBuild(b *testing.B) {
 	shapes := []struct {
 		name                    string

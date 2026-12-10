@@ -46,12 +46,12 @@ func streamBuilderWithParentAndChild(t *testing.T) (b *blockStreamBuilder, paren
 }
 
 // streamBuilderForBounds returns a builder whose remembered-outputs window is
-// set to limit, small enough to exercise eviction within a short loop. The
-// window cannot be handed in through newBlockStreamBuilder's own parameters —
-// it is not part of that constructor's contract — so the test reaches past it
-// and sets the unexported field directly, which is available to it because
-// this file is in the same package.
-func streamBuilderForBounds(t *testing.T, limit int) *blockStreamBuilder {
+// set to limit transactions and outputLimit outputs, small enough to exercise
+// eviction within a short loop. The window cannot be handed in through
+// newBlockStreamBuilder's own parameters — it is not part of that constructor's
+// contract — so the test reaches past it and sets the unexported fields
+// directly, which is available to it because this file is in the same package.
+func streamBuilderForBounds(t *testing.T, limit, outputLimit int) *blockStreamBuilder {
 	t.Helper()
 
 	const txCount = 64
@@ -61,6 +61,7 @@ func streamBuilderForBounds(t *testing.T, limit int) *blockStreamBuilder {
 	require.NoError(t, err)
 
 	b.recentLimit = limit
+	b.recentOutputLimit = outputLimit
 
 	return b
 }
@@ -148,17 +149,64 @@ func TestStreamBuilder_DoesNotExtendFromItself(t *testing.T) {
 		"a transaction must not extend from its own outputs; they are not remembered until after it is processed")
 }
 
-// TestStreamBuilder_BoundsWhatItRemembers is the memory guard. Remembering every
-// output of every transaction is the thing streaming exists to avoid: at target
-// scale that is the whole block's output data back in the heap.
+// TestStreamBuilder_BoundsWhatItRemembers is the memory guard: the window is bounded
+// in outputs as well as transactions, because a transaction bound alone let fan-out
+// transactions hold gigabytes of outputs.
 func TestStreamBuilder_BoundsWhatItRemembers(t *testing.T) {
-	b := streamBuilderForBounds(t, 4)
-
-	for i := 0; i < 50; i++ {
-		tx := simpleFundingTx(t, uint64(1000+i))
-		require.NoError(t, b.AddTx(tx, tx.TxIDChainHash()))
+	tests := []struct {
+		name           string
+		limit          int
+		outputLimit    int
+		outputsPerTx   int
+		wantTxs        int
+		wantMaxOutputs int
+		thenOversized  bool
+	}{
+		{"by transactions", 4, 1000, 1, 4, 4, false},
+		{"by outputs", 100, 25, 10, 2, 25, false},
+		{"a transaction over the output bound is not remembered and evicts nothing", 100, 25, 10, 2, 25, true},
 	}
 
-	require.LessOrEqual(t, len(b.recentOutputs), 4,
-		"the map must be bounded; an unbounded one puts the whole block's outputs back in the heap")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := streamBuilderForBounds(t, tt.limit, tt.outputLimit)
+
+			var added []chainhash.Hash
+
+			for i := 0; i < 50; i++ {
+				tx := simpleFundingTx(t, uint64(1000+i))
+				for extra := 1; extra < tt.outputsPerTx; extra++ {
+					require.NoError(t, tx.PayToAddress("1BitcoinEaterAddressDontSendf59kuE", uint64(extra)))
+				}
+
+				require.NoError(t, b.AddTx(tx, tx.TxIDChainHash()))
+				added = append(added, *tx.TxIDChainHash())
+			}
+
+			if tt.thenOversized {
+				oversized := simpleFundingTx(t, 999)
+				for extra := 0; extra < tt.outputLimit; extra++ {
+					require.NoError(t, oversized.PayToAddress("1BitcoinEaterAddressDontSendf59kuE", uint64(extra+1)))
+				}
+
+				require.NoError(t, b.AddTx(oversized, oversized.TxIDChainHash()))
+				require.NotContains(t, b.recentOutputs, *oversized.TxIDChainHash())
+			}
+
+			remembered := 0
+			for _, outputs := range b.recentOutputs {
+				remembered += len(outputs)
+			}
+
+			require.Len(t, b.recentOutputs, tt.wantTxs,
+				"the map must be bounded; an unbounded one puts the whole block's outputs back in the heap")
+			require.LessOrEqual(t, remembered, tt.wantMaxOutputs, "the outputs remembered must be bounded too")
+			require.Equal(t, remembered, b.recentOutputCount, "the running count must match what is held")
+			require.Positive(t, remembered)
+
+			for _, hash := range added[len(added)-tt.wantTxs:] {
+				require.Contains(t, b.recentOutputs, hash, "eviction takes the oldest, so the newest parents stay")
+			}
+		})
+	}
 }

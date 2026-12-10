@@ -5,8 +5,8 @@ This file holds the guard that keeps validation options off the validator's HTTP
 transport. The HTTP /tx endpoint is unauthenticated (no auth middleware is installed
 in startHTTPServer), so a flag set there is a caller assertion from an arbitrary
 peer, not a trust basis. Consensus-affecting options — SkipScriptValidation,
-OutpointOnlySpend, SkipPolicyChecks, InBlock, the candidate times, an asserted block
-height — are only expressible over the validator's gRPC API. That listener is not
+OutpointOnlySpend, SkipPolicyChecks, InBlock, IgnoreLocked, the candidate times, an
+asserted block height — are only expressible over the validator's gRPC API. That listener is not
 itself authenticated on the shipped profile (security_level_grpc defaults to 0 and
 no auth interceptor is installed), so this guard removes the HTTP route rather than
 removing the capability from unauthenticated callers.
@@ -88,6 +88,22 @@ func nonDefaultValidationOptions(req *validator_api.ValidateTransactionRequest) 
 
 	if req.OutpointOnlySpend != nil && *req.OutpointOnlySpend {
 		return "outpointOnlySpend"
+	}
+
+	if req.IgnoreLocked != nil && *req.IgnoreLocked {
+		return "ignoreLocked"
+	}
+
+	if req.CandidateForkStartHeight != nil && *req.CandidateForkStartHeight != 0 {
+		return "candidateForkStartHeight"
+	}
+
+	if len(req.CandidateForkMtps) > 0 {
+		return "candidateForkMtps"
+	}
+
+	if req.CandidateBaseId != nil {
+		return "candidateBaseId"
 	}
 
 	return ""

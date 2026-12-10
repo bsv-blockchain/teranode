@@ -16,6 +16,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/util/lane"
 )
 
 const (
@@ -42,6 +43,8 @@ var (
 	rawBinIsCoinbase   = fields.IsCoinbase.String()
 	rawBinExternal     = fields.External.String()
 	rawBinInputs       = fields.Inputs.String()
+	rawBinLanePosition = fields.LanePosition.String()
+	rawBinBodySkipped  = binBodySkipped
 )
 
 // rawUnminedRecord holds the decoded bins of the record being delivered.
@@ -51,12 +54,18 @@ type rawUnminedRecord struct {
 	size         uint64
 	createdAt    int
 	unminedSince int
+	// lanePosition is the record's own lane position, read only at utxostore_laneMigration
+	// shadow, when the query names the bin; 0 for none.
+	lanePosition uint64
 
 	// hasCreatedAt is set whenever the bin is present, whatever its type:
 	// its absence is what marks a split record.
 	hasTxID, hasFee, hasSize, hasCreatedAt bool
 
 	conflicting, locked, coinbase, external bool
+
+	// bodySkipped is the marker of a record stored without its inputs (binBodySkipped).
+	bodySkipped bool
 
 	// fastInputs is set when the inputs bin was read straight into the
 	// handler's inpoints buffer. Otherwise inputs holds it decoded by the
@@ -159,6 +168,14 @@ func (h *rawUnminedHandler) Bin(name []byte, particleType int, value []byte) err
 		r.coinbase = rawBool(particleType, value)
 	case rawBinExternal:
 		r.external = rawBool(particleType, value)
+	case rawBinBodySkipped:
+		r.bodySkipped = rawBool(particleType, value)
+	case rawBinLanePosition:
+		// A position that does not decode is none: at shadow a lane read never fails the reload,
+		// and the tx is counted as without position when its subtree is sealed.
+		if particleType == particle_type.INTEGER && len(value) == 8 {
+			r.lanePosition = lane.FromSigned(int64(binary.BigEndian.Uint64(value))) //nolint:gosec // wire int64
+		}
 	case rawBinBlockIDs:
 		r.blockIDs, r.blockIDsErr = as.DecodeParticle(particleType, value)
 	case rawBinInputs:
@@ -272,6 +289,26 @@ func (h *rawUnminedHandler) buildTx() (*utxo.UnminedTransaction, error) {
 	var err error
 
 	switch {
+	case r.external && r.inputs != nil:
+		// A record trimmed below the checkpoint keeps its parents in the inputs bin; .outputs has none.
+		*txInpoints, err = trimmedTxInpoints(as.BinMap{rawBinInputs: r.inputs})
+	case r.bodySkipped && !r.fastInputs && r.inputs == nil && r.inputsErr == nil && h.it.skipMissingExternal:
+		// No inputs bin, and the marker: a record created without its body below the checkpoint
+		// (utxostore_skipTxBodyBelowCheckpoint), or an external one trimmed with more inputs than
+		// it keeps references for, that has since been un-mined. Its parents
+		// are unknown, so block assembly's load leaves it out, as it does such a record
+		// on the utxoset store, and drops its children as for a missing external file.
+		h.it.bodylessSkipped.Add(1)
+		h.it.store.logger.Warnf("[unminedTxIterator][%s] skipping unmined transaction: its record holds no inputs, so its parents cannot be resolved", r.txid.String())
+
+		return &utxo.UnminedTransaction{
+			Node:         &subtree.Node{Hash: r.txid},
+			Skip:         true,
+			UnminedSince: r.unminedSince,
+			BlockIDs:     blockIDs,
+		}, nil
+	case r.external && r.bodySkipped && !r.fastInputs && r.inputs == nil && r.inputsErr == nil:
+		err = errors.NewProcessingError("[unminedTxIterator][%s] the record holds no inputs, so its parents cannot be resolved", r.txid.String())
 	case r.external:
 		h.busy.Store(true)
 		*txInpoints, err = h.it.processExternalTransactionInpoints(h.ctx, &r.txid)
@@ -325,6 +362,7 @@ func (h *rawUnminedHandler) buildTx() (*utxo.UnminedTransaction, error) {
 		CreatedAt:    r.createdAt,
 		Locked:       r.locked,
 		BlockIDs:     blockIDs,
+		LanePosition: r.lanePosition,
 	}
 
 	return &rec.tx, nil

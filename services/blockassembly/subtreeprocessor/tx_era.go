@@ -3,6 +3,7 @@ package subtreeprocessor
 import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
+	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/txrules"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
 )
@@ -121,6 +122,11 @@ func (stp *SubtreeProcessor) filterTxEra(batches []*TxBatch) {
 				b.validatedHeights[kept] = b.validatedHeights[i]
 			}
 
+			// at utxostore_laneMigration shadow each kept tx keeps its own lane position
+			if b.positions != nil {
+				b.positions[kept] = b.positions[i]
+			}
+
 			kept++
 		}
 
@@ -129,6 +135,10 @@ func (stp *SubtreeProcessor) filterTxEra(batches []*TxBatch) {
 
 		if b.validatedHeights != nil {
 			b.validatedHeights = b.validatedHeights[:kept]
+		}
+
+		if b.positions != nil {
+			b.positions = b.positions[:kept]
 		}
 	}
 }
@@ -304,4 +314,48 @@ func (stp *SubtreeProcessor) keepPreviousNodeFunc(droppedFromBlock bool) func(ha
 
 		return true
 	}
+}
+
+// dropStrandedHeld keeps out of the template the held-back transactions whose parent the move-back
+// did not emit: recorded as dropped, so their descendants follow, and taken out of the tx map.
+func (stp *SubtreeProcessor) dropStrandedHeld(block *model.Block, hashes []chainhash.Hash) {
+	if len(hashes) == 0 {
+		return
+	}
+
+	stp.droppedMu.Lock()
+	defer stp.droppedMu.Unlock()
+
+	for _, hash := range hashes {
+		stp.recordDroppedLocked(hash)
+		stp.currentTxMap.Delete(hash)
+	}
+
+	stp.strandedHeld = append(stp.strandedHeld, hashes...)
+
+	stp.logger.Warnf("[moveBackBlock:BulkBuild][%s] dropped %d held-back transactions whose parent is not in the template", block.String(), len(hashes))
+}
+
+func (stp *SubtreeProcessor) clearStrandedHeld() {
+	stp.droppedMu.Lock()
+	stp.strandedHeld = nil
+	stp.droppedMu.Unlock()
+}
+
+// strandedHeldNotMined returns the held-back transactions dropped by the reorg's move-backs that no
+// moveForward block mined, so the reorg marks them not on the longest chain like the rest of the
+// moved-back transactions it keeps out of the template.
+func (stp *SubtreeProcessor) strandedHeldNotMined(movedBack map[chainhash.Hash]bool) []chainhash.Hash {
+	stp.droppedMu.Lock()
+	defer stp.droppedMu.Unlock()
+
+	var out []chainhash.Hash
+
+	for _, hash := range stp.strandedHeld {
+		if minedForward, ok := movedBack[hash]; ok && !minedForward {
+			out = append(out, hash)
+		}
+	}
+
+	return out
 }

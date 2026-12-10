@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -1129,6 +1130,45 @@ func Test_updateTxMinedStatus_Internal(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "failed to set mined status for 1 batches and 1 coverage gap(s) detected")
 		mockStore.AssertExpectations(t)
+	})
+
+	// The mined write passes over the transactions the lane bitmaps files list as stored without a
+	// record, sends no batch they fill whole, and still submits them all when unsetting.
+	t.Run("transactions listed without a record are passed over", func(t *testing.T) {
+		freshSettings := test.CreateBaseTestSettings(t)
+		freshSettings.UtxoStore = settings.UtxoStoreSettings{SpendBatcherSize: 1, MaxMinedBatchSize: 1, MaxMinedRoutines: 1}
+		setWorkerSettings(freshSettings)
+
+		txs := []*bt.Tx{newTx(501), newTx(502), newTx(503)}
+		block := &Block{}
+		block.Height = 100
+		block.Subtrees = []*chainhash.Hash{txs[0].TxIDChainHash()}
+		block.SubtreeSlices = []*subtree.Subtree{{Nodes: []subtree.Node{{Hash: *txs[0].TxIDChainHash()}, {Hash: *txs[1].TxIDChainHash()}, {Hash: *txs[2].TxIDChainHash()}}}}
+
+		listed := ContextWithTxsWithoutRecord(ctx, map[int]*roaring64.Bitmap{0: roaring64.BitmapOf(0, 1)})
+
+		for _, unset := range []bool{false, true} {
+			var batches [][]chainhash.Hash
+
+			mockStore := &utxo.MockUtxostore{}
+			mockStore.On("SetMinedMulti", mock.Anything, mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+				batch := make([]chainhash.Hash, 0, 2)
+				for _, hash := range args.Get(1).([]*chainhash.Hash) {
+					batch = append(batch, *hash)
+				}
+
+				batches = append(batches, batch)
+			}).Return(map[chainhash.Hash][]uint32{*txs[2].TxIDChainHash(): {15}}, nil)
+
+			err := updateTxMinedStatus(listed, logger, freshSettings, mockStore, block, 15, map[uint32]bool{}, true, nil, unset)
+			require.NoError(t, err)
+
+			if unset {
+				require.Equal(t, [][]chainhash.Hash{{*txs[0].TxIDChainHash(), *txs[1].TxIDChainHash()}, {*txs[2].TxIDChainHash()}}, batches)
+			} else {
+				require.Equal(t, [][]chainhash.Hash{{*txs[2].TxIDChainHash()}}, batches)
+			}
+		}
 	})
 }
 

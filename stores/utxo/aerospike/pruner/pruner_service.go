@@ -26,6 +26,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/txparse"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
 	"github.com/ordishs/gocore"
 	"github.com/prometheus/client_golang/prometheus"
@@ -114,6 +115,11 @@ type Options struct {
 	// keeps a record whose references could not be cleared.
 	ClearParentRefs func(ctx context.Context, txHash *chainhash.Hash) error
 
+	// MoveOwedSlots moves each slot to its spender's own lane position and removes it from the slot
+	// moves the spender's record owes. The lane rule's slot check calls it for a parent it keeps for
+	// a slot the spender's record lists as owed (checkUnminedSlots). nil moves nothing.
+	MoveOwedSlots func(ctx context.Context, owed []OwedSlot) error
+
 	// Observers is a list of observers to notify when pruning completes
 	Observers []pruner.Observer
 }
@@ -136,10 +142,14 @@ type Service struct {
 	notifier    *PrunerEventNotifier
 
 	// Configuration values extracted from settings for performance
-	utxoBatchSize                  int
-	blockHeightRetention           uint32
+	utxoBatchSize        int
+	blockHeightRetention uint32
+	// laneRetention is global_blockHeightRetention, which the lane rule's depth min(100, retention)
+	// takes at utxostore_laneMigration shadow.
+	laneRetention                  uint32
 	defensiveEnabled               bool
 	clearParentRefs                func(ctx context.Context, txHash *chainhash.Hash) error
+	moveOwedSlots                  func(ctx context.Context, owed []OwedSlot) error
 	defensiveBatchReadSize         int
 	chunkSize                      int
 	chunkGroupLimit                int
@@ -153,6 +163,7 @@ type Service struct {
 	removalCommitLevel aerospike.CommitLevel
 
 	partitionWorkerFn func(ctx context.Context, blockHeight uint32, partitionStart int, partitionCount int) (int64, int64, error)
+	beforeRawQueryFn  func() // tests only: runs after the node precheck
 
 	// Cached field names (avoid repeated String() allocations in hot paths)
 	fieldTxID, fieldUtxos, fieldInputs, fieldExternal                              string
@@ -169,6 +180,13 @@ type Service struct {
 	queryPolicy *aerospike.QueryPolicy
 	writePolicy *aerospike.WritePolicy
 	batchPolicy *aerospike.BatchPolicy
+	// lanePageReadsStale counts the lane rule's page reads that outlived lanePageReadTimeout and are
+	// still running in the Aerospike client; while any is, no new page read starts.
+	lanePageReadsStale atomic.Int32
+	// laneJudgeDeadline ends the current pass's lane judging, nil for no limit
+	// (startLanePass); laneBudgetLogged is whether the pass logged that it spent its budget.
+	laneJudgeDeadline atomic.Pointer[time.Time]
+	laneBudgetLogged  atomic.Bool
 }
 
 // externalFileInfo holds information about external files to delete
@@ -277,8 +295,10 @@ func NewService(settings *settings.Settings, opts Options) (*Service, error) {
 		batchPolicy:                    batchPolicy,
 		utxoBatchSize:                  settings.UtxoStore.UtxoBatchSize,
 		blockHeightRetention:           settings.GetUtxoStoreBlockHeightRetention(),
+		laneRetention:                  settings.GlobalBlockHeightRetention,
 		defensiveEnabled:               settings.Pruner.UTXODefensiveEnabled,
 		clearParentRefs:                opts.ClearParentRefs,
+		moveOwedSlots:                  opts.MoveOwedSlots,
 		defensiveBatchReadSize:         settings.Pruner.UTXODefensiveBatchReadSize,
 		chunkSize:                      settings.Pruner.UTXOChunkSize,
 		chunkGroupLimit:                settings.Pruner.UTXOChunkGroupLimit,
@@ -464,7 +484,6 @@ func (s *Service) partitionWorker(
 
 	// Each worker creates its own policy for complete independence (no shared state)
 	policy := *s.queryPolicy
-	policy.RecordQueueSize = s.chunkSize // Optimal: buffer = 1x chunk size for good pipelining
 
 	// Create statement with delete_at_height filter
 	stmt := aerospike.NewStatement(s.namespace, s.set)
@@ -479,90 +498,37 @@ func (s *Service) partitionWorker(
 	// UnminedSince and Conflicting are needed to protect currently-unmined records (see dropUnminedRecords).
 	// The inputs bin is not scanned: nothing reads a record's inputs to update its parents any more, and
 	// an external record reads them from its blob.
-	binNames := []string{s.fieldTxID, s.fieldExternal, s.fieldTotalExtraRecs, s.fieldUnminedSince, s.fieldConflicting}
-	if s.defensiveEnabled {
-		binNames = append(binNames, s.fieldUtxos)
-	}
-	stmt.BinNames = binNames
+	stmt.BinNames = s.queryBinNames()
 
 	// Create partition filter for this worker's range
 	partitionFilter := aerospike.NewPartitionFilterByRange(partitionStart, partitionCount)
 
-	// Query this partition range
-	recordset, err := s.client.QueryPartitions(&policy, stmt, partitionFilter)
-	if err != nil {
+	// An empty cluster fails the prune, as QueryPartitions' own check did. A partition that
+	// becomes unowned while the cluster remains available is counted instead.
+	if len(s.client.GetNodes()) == 0 {
 		s.logger.Errorf("[partitionWorker] Aerospike partition query failed (partitions %d-%d): %v",
-			partitionStart, partitionStart+partitionCount-1, err)
-		return 0, 0, err
+			partitionStart, partitionStart+partitionCount-1, aerospike.ErrClusterIsEmpty)
+
+		return 0, 0, aerospike.ErrClusterIsEmpty
 	}
-	defer recordset.Close()
-
-	// Two-stage pipeline: reader registers TXIDs in shared set before processor handles them
-	// Derive read-ahead buffer size from chunkSize with a conservative cap so memory scales predictably.
-	readAheadBase := s.chunkSize
-	if readAheadBase <= 0 {
-		readAheadBase = 1000 // fall back to default chunk size if unset
+	if s.beforeRawQueryFn != nil {
+		s.beforeRawQueryFn()
 	}
-	// Allow modest read-ahead, but cap to avoid excessive buffered records.
-	readAheadBuffer := min(readAheadBase*2, 10000)
-	if readAheadBuffer < 1 {
-		readAheadBuffer = 1
-	}
-	pipeline := make(chan *aerospike.Result, readAheadBuffer)
 
-	// Stage 1: Reader — streams from Aerospike, registers TXIDs, forwards to pipeline
-	var readerErr error
-	var readerDone sync.WaitGroup
-	readerDone.Add(1)
-	go func() {
-		defer readerDone.Done()
-		defer close(pipeline)
-		for {
-			// Read from Aerospike with cancellation support to avoid blocking on stalled recordsets
-			var rec *aerospike.Result
-			select {
-			case <-ctx.Done():
-				return
-			case r, ok := <-recordset.Results():
-				if !ok || r == nil {
-					return
-				}
-				rec = r
-			}
-
-			// Check for timeout/network errors
-			if rec.Err != nil {
-				var asErr aerospike.Error
-				if errors.As(rec.Err, &asErr) {
-					if asErr.Matches(types.TIMEOUT, types.NETWORK_ERROR, types.NO_RESPONSE, types.SERVER_NOT_AVAILABLE) {
-						s.logger.Infof("Partition range [%d-%d] hit timeout/network error, stopping reader: %v",
-							partitionStart, partitionStart+partitionCount-1, rec.Err)
-						readerErr = &TimeoutError{cause: rec.Err}
-						return
-					}
-				}
-			}
-
-			// Send to pipeline with cancellation support to avoid deadlock on shutdown
-			select {
-			case pipeline <- rec:
-			case <-ctx.Done():
-				return
-			}
-		}
-	}()
-
-	// Stage 2: Processor — reads from pipeline, chunks, and processes
-	chunk := make([]*aerospike.Result, 0, s.chunkSize)
 	var totalProcessed, totalSkipped int64
 	var mu sync.Mutex
 
 	chunkGroup := &errgroup.Group{}
 	util.SafeSetLimit(s.logger, chunkGroup, s.chunkGroupLimit)
 
+	// At shadow the lane rule judges this worker's chunks on a goroutine of its own, so no delete
+	// batch waits on it; the pass ends once it has judged them.
+	judger := s.newLaneJudger()
+	defer judger.close()
+
 	submitChunk := func(chunkToProcess []*aerospike.Result) {
 		chunkGroup.Go(func() error {
-			processed, skipped, err := s.processRecordChunk(ctx, blockHeight, chunkToProcess)
+			processed, skipped, err := s.processRecordChunkWith(ctx, blockHeight, chunkToProcess, judger)
 			if err != nil {
 				return err
 			}
@@ -581,39 +547,97 @@ func (s *Service) partitionWorker(
 		})
 	}
 
-	for rec := range pipeline {
-		select {
-		case <-ctx.Done():
-			// Close recordset to unblock the reader from recordset.Results()
-			recordset.Close()
-			readerDone.Wait()
-			return 0, 0, ctx.Err()
-		default:
-		}
+	// The query hands each record to a handler in the goroutine of the node command that read it, and
+	// the handler submits full chunks there, so there is no per-record channel. A full chunk group
+	// blocks that goroutine, which slows the wire read.
+	handlers := newRawRecordHandlerSet(ctx, s.namespace, s.set, stmt.BinNames, s.chunkSize, submitChunk)
 
-		chunk = append(chunk, rec)
-		if len(chunk) >= s.chunkSize {
-			submitChunk(chunk)
-			chunk = make([]*aerospike.Result, 0, s.chunkSize)
-		}
+	queryDone := make(chan error, 1)
+
+	go func() {
+		queryDone <- s.client.QueryPartitionsRawContext(ctx, &policy, stmt, partitionFilter, handlers.newHandler)
+	}()
+
+	var queryErr error
+
+	select {
+	case queryErr = <-queryDone:
+	case <-ctx.Done():
+		// The query sees the cancellation at its next record, or only at SocketTimeout when a node
+		// has stopped sending, and in-flight chunks may hold a delete batch. Neither is waited for.
+		// A handler checks ctx before each submit, but not atomically with it, so a chunk can still
+		// be handed over just after the cancellation.
 	}
 
-	if len(chunk) > 0 {
-		submitChunk(chunk)
-	}
-
-	if err := chunkGroup.Wait(); err != nil {
-		readerDone.Wait()
+	// A query the cancellation stopped can return before the select sees ctx done, so ctx decides.
+	if err := ctx.Err(); err != nil {
 		return 0, 0, err
 	}
 
-	// Check if reader hit a timeout
-	readerDone.Wait()
-	if readerErr != nil {
-		return totalProcessed, totalSkipped, readerErr
+	// The records read before a query error are pruned, as they were when the record stream stopped.
+	// From here the worker waits for the chunks it has started, as it did once the record stream
+	// ended, and a cancellation does not cut that wait short. A flush the cancellation stopped leaves
+	// records unsubmitted, so the worker then fails rather than report the range pruned.
+	if err := handlers.finish(chunkGroup.Wait); err != nil {
+		return 0, 0, err
+	}
+
+	// The raw query can see an empty cluster after the precheck and before assigning any
+	// partitions. Compare the exact client error here: errors.Is also matches other
+	// INVALID_NODE_ERRORs, including a partition that becomes unowned mid-query.
+	if queryErr != nil && queryErr.Error() == aerospike.ErrClusterIsEmpty.Error() {
+		return totalProcessed, totalSkipped, queryErr
+	}
+
+	if err := s.queryErrorOutcome(queryErr, partitionStart, partitionCount); err != nil {
+		return totalProcessed, totalSkipped, err
 	}
 
 	return totalProcessed, totalSkipped, nil
+}
+
+// queryErrorOutcome is what a partition worker returns for the error its query returned. A timeout or
+// network error becomes a TimeoutError, so PruneWithPartitions retries the range. The client has
+// already retried it itself, so it means the client's own retries ran out. Any other error counts as
+// a record error and the range is not retried, as when the record stream delivered it; the records it
+// missed keep their deleteAtHeight for the next pass.
+func (s *Service) queryErrorOutcome(queryErr error, partitionStart, partitionCount int) error {
+	if queryErr == nil {
+		return nil
+	}
+
+	var asErr aerospike.Error
+	if errors.As(queryErr, &asErr) {
+		if asErr.Matches(types.TIMEOUT, types.NETWORK_ERROR, types.NO_RESPONSE, types.SERVER_NOT_AVAILABLE) {
+			s.logger.Infof("Partition range [%d-%d] hit timeout/network error, stopping reader: %v",
+				partitionStart, partitionStart+partitionCount-1, queryErr)
+
+			return &TimeoutError{cause: queryErr}
+		}
+	}
+
+	prometheusUtxoRecordErrors.Inc()
+	s.logger.Errorf("Aerospike record errors in partition range [%d-%d]: query failed: %v",
+		partitionStart, partitionStart+partitionCount-1, queryErr)
+
+	return nil
+}
+
+// queryBinNames is the bins the delete-at-height query reads; when the process has a lane reader, at
+// utxostore_laneMigration shadow, also those the lane rule needs (laneQueryBins).
+func (s *Service) queryBinNames() []string {
+	laneShadow := lanereader.Current() != nil
+
+	binNames := []string{s.fieldTxID, s.fieldExternal, s.fieldTotalExtraRecs, s.fieldUnminedSince, s.fieldConflicting}
+	if s.defensiveEnabled {
+		binNames = append(binNames, s.fieldUtxos)
+	}
+
+	if laneShadow {
+		binNames = s.laneQueryBins(binNames)
+	}
+
+	return binNames
 }
 
 // partitionRange represents a contiguous range of Aerospike partitions assigned to a worker
@@ -642,6 +666,8 @@ type workerResult struct {
 func (s *Service) PruneWithPartitions(ctx context.Context, blockHeight uint32, blockHashStr string, numPartitionQueries int) (int64, error) {
 	startTime := time.Now()
 	maxRetries := 10 // Reasonable limit to prevent infinite loop
+
+	s.startLanePass()
 	var lastErr error
 
 	// Build initial partition ranges from the distribution logic
@@ -816,12 +842,22 @@ func (s *Service) Prune(ctx context.Context, blockHeight uint32, blockHashStr st
 	return s.PruneWithPartitions(ctx, blockHeight, blockHashStr, numWorkers)
 }
 
-// processRecordChunk processes a chunk of parent records with batched child verification
-// Returns: (processedCount, skippedCount, error)
+// processRecordChunk processes a chunk of parent records with batched child verification, judging
+// the lane rule inline. Returns: (processedCount, skippedCount, error)
 func (s *Service) processRecordChunk(ctx context.Context, blockHeight uint32, chunk []*aerospike.Result) (int, int, error) {
+	return s.processRecordChunkWith(ctx, blockHeight, chunk, nil)
+}
+
+// processRecordChunkWith is processRecordChunk handing the lane rule's judging to judger, inline when
+// judger is nil.
+func (s *Service) processRecordChunkWith(ctx context.Context, blockHeight uint32, chunk []*aerospike.Result, judger *laneJudger) (int, int, error) {
 	if len(chunk) == 0 {
 		return 0, 0, nil
 	}
+
+	// At utxostore_laneMigration shadow, the lane rule judges every record of the chunk beside
+	// today's decision, after the delete batch (lane_shadow.go); nil at off.
+	lanes := s.newLaneShadow(chunk)
 
 	// Do not delete a record that is currently unmined, unless it is conflicting. Counted separately
 	// from the defensive skip count.
@@ -829,6 +865,8 @@ func (s *Service) processRecordChunk(ctx context.Context, blockHeight uint32, ch
 	s.clearUnminedDAH(ctx, clears)
 
 	if len(chunk) == 0 {
+		judger.judge(lanes)
+
 		return 0, 0, nil
 	}
 
@@ -991,6 +1029,8 @@ func (s *Service) processRecordChunk(ctx context.Context, blockHeight uint32, ch
 		if isExternal && external {
 			inputs, err := s.getTxInputsFromBins(ctx, blockHeight, rec.Record.Bins, txHash)
 			if err != nil {
+				lanes.abandon()
+
 				return 0, 0, err
 			}
 
@@ -1008,6 +1048,7 @@ func (s *Service) processRecordChunk(ctx context.Context, blockHeight uint32, ch
 
 		// Accumulate deletions (master + child records)
 		allDeletions = append(allDeletions, rec.Record.Key)
+		lanes.markDeleted(rec)
 
 		if totalExtraRecs, hasExtraRecs := rec.Record.Bins[s.fieldTotalExtraRecs].(int); hasExtraRecs && totalExtraRecs > 0 {
 			for i := 1; i <= totalExtraRecs; i++ {
@@ -1022,11 +1063,18 @@ func (s *Service) processRecordChunk(ctx context.Context, blockHeight uint32, ch
 		processedCount++
 	}
 
+	// The lane rule needs a paged parent's pages, which the batch deletes with their master.
+	lanes.readPagesBeforeDelete()
+
 	// Flush all accumulated operations in one batch per chunk. Blocks on
 	// Aerospike network I/O.
 	if err := s.flushCleanupBatches(ctx, allDeletions, allExternalFiles); err != nil {
+		lanes.abandon()
+
 		return 0, 0, err
 	}
+
+	judger.judge(lanes)
 
 	// Report record-level errors once per chunk (avoid log flooding)
 	if recordErrorCount > 0 {
@@ -1284,11 +1332,15 @@ func bytesBin(v interface{}) []byte {
 
 // batchOperate runs a batch; batchOperateFn overrides it in tests.
 func (s *Service) batchOperate(records []aerospike.BatchRecordIfc) error {
+	return s.batchOperateWithPolicy(s.batchPolicy, records)
+}
+
+func (s *Service) batchOperateWithPolicy(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) error {
 	if s.batchOperateFn != nil {
-		return s.batchOperateFn(s.batchPolicy, records)
+		return s.batchOperateFn(policy, records)
 	}
 
-	return s.client.BatchOperate(s.batchPolicy, records)
+	return s.client.BatchOperate(policy, records)
 }
 
 // hadDAH reports whether a clear write found a deleteAtHeight to clear. The write reads the bin
@@ -1962,20 +2014,37 @@ func (s *Service) executeBatchExternalFileDeletions(ctx context.Context, files [
 		default:
 		}
 
-		// Delete the external file
-		err := s.external.Del(ctx, fileInfo.txHash.CloneBytes(), fileInfo.fileType)
-		if err != nil {
-			if errors.Is(err, errors.ErrNotFound) {
+		// A repeated create can leave both types under one record. Once the record is
+		// gone, neither blob has another cleanup path.
+		otherType := fileformat.FileTypeTx
+		if fileInfo.fileType == fileformat.FileTypeTx {
+			otherType = fileformat.FileTypeOutputs
+		}
+		// Only the expected type is counted: the other is normally absent, and the file store
+		// reports deleting an absent file as success. A record that really had both files (a
+		// repeated create after trimming was turned on) is counted as one; an exact count would need
+		// an existence check per record, another round trip on a remote store.
+		for _, fileType := range []fileformat.FileType{fileInfo.fileType, otherType} {
+			expected := fileType == fileInfo.fileType
+
+			err := s.external.Del(ctx, fileInfo.txHash.CloneBytes(), fileType)
+
+			switch {
+			case err == nil:
+				if expected {
+					successCount++
+				}
+			case errors.Is(err, errors.ErrNotFound):
 				// Idempotent: File already deleted by LocalDAH cleanup, concurrent pruning, or previous run
 				// This operation is safely re-runnable - treat as success
-				alreadyDeletedCount++
-				s.logger.Debugf("External file for tx %s (type %s) already deleted", fileInfo.txHash.String(), fileInfo.fileType)
-			} else {
-				s.logger.Errorf("Failed to delete external file for tx %s (type %s): %v", fileInfo.txHash.String(), fileInfo.fileType, err)
+				if expected {
+					alreadyDeletedCount++
+					s.logger.Debugf("External file for tx %s (type %s) already deleted", fileInfo.txHash.String(), fileType)
+				}
+			default:
+				s.logger.Errorf("Failed to delete external file for tx %s (type %s): %v", fileInfo.txHash.String(), fileType, err)
 				errorCount++
 			}
-		} else {
-			successCount++
 		}
 	}
 

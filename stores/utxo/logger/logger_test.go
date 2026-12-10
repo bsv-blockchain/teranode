@@ -114,8 +114,24 @@ func TestSupportsOutpointOnlySpend_Delegates(t *testing.T) {
 		inner := &MockStore{SupportsOutpointOnlySpendResult: want}
 		s := New(context.Background(), ulogger.TestLogger{}, inner)
 		require.Equal(t, want, s.SupportsOutpointOnlySpend(), "logger must delegate SupportsOutpointOnlySpend to the wrapped store")
+		require.Equal(t, want, utxo.OutpointOnlySpendReady(s))
+	}
+
+	// An Aerospike server that did not prove the skip keeps the gates closed through the logger.
+	for _, ready := range []bool{true, false} {
+		s := New(context.Background(), ulogger.TestLogger{}, &readinessMockStore{MockStore: MockStore{SupportsOutpointOnlySpendResult: true}, ready: ready})
+		require.True(t, s.SupportsOutpointOnlySpend())
+		require.Equal(t, ready, utxo.OutpointOnlySpendReady(s))
 	}
 }
+
+// readinessMockStore is a store whose server answers the outpoint-only probe with ready.
+type readinessMockStore struct {
+	MockStore
+	ready bool
+}
+
+func (s *readinessMockStore) OutpointOnlySpendReady() bool { return s.ready }
 
 func (m *MockStore) GetMeta(ctx context.Context, hash *chainhash.Hash, data *meta.Data) error {
 	args := m.Called(ctx, hash, data)
