@@ -860,7 +860,8 @@ func (s *Store) runSeedPlan(ctx context.Context, q querier, p *createPlan) error
 //
 // It derives all five forms of the claim (createIdentPlanSQL and the four lane forms) from the
 // statements that already carry the claim's guards, so an edit to a guard reaches the claim the
-// store runs. A shape it does not recognise panics at package init, so no build can ship with it.
+// store runs. A shape it does not recognise panics when the package initialises, so any test run of
+// the package fails on it.
 func identClaimOnly(stmt string) string {
 	const cutFrom, cutTo = ",\nbody AS (", "\nSELECT t.k\n"
 

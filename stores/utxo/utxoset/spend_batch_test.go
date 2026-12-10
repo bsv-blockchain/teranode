@@ -141,10 +141,9 @@ func TestSpendWritesItsJournalByCopy(t *testing.T) {
 	}
 }
 
-// TestSpendJournalFailureLeavesTheUTXOsLive fails the journal write after the DELETE has taken the
-// UTXOs, on every attempt. The two are no longer one statement, so the database transaction is what
-// keeps them together: every UTXO must still be live, with no journal row and no child, however
-// often the spend is retried, and the spend must go through once the fault is gone.
+// TestSpendJournalFailureLeavesTheUTXOsLive fails the journal write after the DELETE, on every
+// attempt. The rollback must leave every UTXO live with no journal row and no child, and the spend
+// must go through once the fault is gone.
 func TestSpendJournalFailureLeavesTheUTXOsLive(t *testing.T) {
 	s, ctx := newTestStore(t)
 	require.NoError(t, s.SetBlockHeight(100))

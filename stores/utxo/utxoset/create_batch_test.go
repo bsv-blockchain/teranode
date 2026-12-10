@@ -154,9 +154,8 @@ func plantIdentity(t *testing.T, s *Store, ctx context.Context, tx *bt.Tx) {
 }
 
 // TestCreateClaimFallsBackWhenItsCopyCollides plants an identity row between the claim's probe and
-// its COPY, as a writer that skips the advisory lock would. The COPY must not take the batch, or
-// the spends in the same database transaction, down: the claim reruns on ON CONFLICT DO NOTHING
-// with the planted row still there, which answers ErrTxExists for that transaction alone.
+// its COPY. The claim must rerun on ON CONFLICT DO NOTHING and answer ErrTxExists for that
+// transaction alone, keeping the rest of the batch and the spends in its database transaction.
 func TestCreateClaimFallsBackWhenItsCopyCollides(t *testing.T) {
 	for _, path := range []string{"create batch", "spend and create"} {
 		t.Run(path, func(t *testing.T) {
