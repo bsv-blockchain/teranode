@@ -8689,6 +8689,11 @@
 <td>Counter</td>
 <td>Number of transactions found invalid by the propagation service</td>
 </tr>
+<tr>
+<td><code>teranode_propagation_rejected_transactions_total</code></td>
+<td>CounterVec</td>
+<td>Transactions the validator rejected on a path where propagation waits for the verdict: in-process validation (no Kafka validator), or the HTTP fallback for a transaction too large for Kafka. One count per transaction. Label <code>reason</code>: <code>missing_parent</code>, <code>invalid</code>, <code>conflict</code>, <code>frozen</code>, <code>unavailable</code> or <code>error</code>, the status that transaction alone would be answered with (422, 400, 409, 403, 503, 500). A <code>/txs</code> batch answers with one aggregate status, which can differ: a server fault elsewhere in the batch makes it 500, and a batch over its limits is answered 400. A transaction published to Kafka is answered before validation and is counted by the validator instead (<code>teranode_validator_missing_parent_transactions</code> for a missing parent). Every series exists from start-up at zero</td>
+</tr>
 </tbody>
 </table>
 <h2 id="rpc-service-metrics">RPC Service Metrics<a class="headerlink" href="#rpc-service-metrics" title="Permanent link">&para;</a></h2>
