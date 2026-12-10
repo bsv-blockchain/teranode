@@ -199,6 +199,7 @@ func TestPrunePassReportsWhatItReclaimed(t *testing.T) {
 	}{
 		{"tx_body", "^tx_body_w[0-9]+$", TxBodyPartitionBlocks},
 		{"spend_journal", "^spend_journal_[0-9]+$", SpendJournalPartitionBlocks},
+		{"conflict_children", "^conflict_children_[0-9]+$", SpendJournalPartitionBlocks},
 		{"tx_mined", "^tx_mined_w[0-9]+$", TxMinedPartitionBlocks},
 	} {
 		require.Equal(t, float64(oldestPartition(t, s, ctx, c.pattern)*c.width),
@@ -207,10 +208,9 @@ func TestPrunePassReportsWhatItReclaimed(t *testing.T) {
 	}
 }
 
-// The horizon gauges are set at the end of every pass from one catalog read, whatever failed before
-// it. A pass whose steps all fail leaves a due body partition in place and reports it overdue; a
-// pass whose catalog read fails counts that and leaves the gauges as they were. Sequential: it
-// reads process-wide metrics.
+// The horizon gauges come from one catalog read at the end of every pass, whatever failed before it,
+// so a failing step shows as a backlog. A failed read is counted and leaves them as they were.
+// Sequential: it reads process-wide metrics.
 func TestPrunePassReportsTheHorizonsWhateverFails(t *testing.T) {
 	s, ctx := newTestStore(t)
 
@@ -378,13 +378,22 @@ func TestReclaimStanding(t *testing.T) {
 	}
 }
 
+// The prune step series as the package's init left them, before any test has run a pass. This
+// file's init runs after metrics.go's, which sorts first.
+var stepErrorSeriesAtStart, stepSecondsSeriesAtStart int
+
+func init() {
+	stepErrorSeriesAtStart = testutil.CollectAndCount(pruneStepErrors)
+	stepSecondsSeriesAtStart = testutil.CollectAndCount(pruneStepSeconds)
+}
+
 // Each labelled reclaim counter exports every label value at zero before its first event, so the
 // dashboard's increase() sees that event once a scrape has seen the zero; a series born at one hides it.
 func TestReclaimCountersExportEveryLabelFromTheStart(t *testing.T) {
 	require.GreaterOrEqual(t, testutil.CollectAndCount(partitionsDropped), 4)
 	require.GreaterOrEqual(t, testutil.CollectAndCount(bodiesCarried), 2)
-	require.GreaterOrEqual(t, testutil.CollectAndCount(pruneStepErrors), 4)
-	require.GreaterOrEqual(t, testutil.CollectAndCount(pruneStepSeconds), 4)
+	require.Equal(t, 5, stepErrorSeriesAtStart, "the four reclaim steps and the horizon read")
+	require.Equal(t, 5, stepSecondsSeriesAtStart, "the four reclaim steps and the horizon read")
 	require.GreaterOrEqual(t, testutil.CollectAndCount(stampNoWinner), 2)
 	require.GreaterOrEqual(t, testutil.CollectAndCount(noIdentityReached), 2)
 }

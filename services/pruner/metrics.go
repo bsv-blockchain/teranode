@@ -281,7 +281,7 @@ func _initPrometheusMetrics() {
 	stampCompleteFloor = promauto.NewGauge(
 		prometheus.GaugeOpts{
 			Name: "pruner_stamp_complete_floor_height",
-			Help: "First height the stamp has not completed, read as the last drain exited; the tip less this is how far the stamp trails",
+			Help: "First height the stamp has not completed, from the last successful read as a drain exited (0 until the first); the tip less this is how far the stamp trails",
 		},
 	)
 
