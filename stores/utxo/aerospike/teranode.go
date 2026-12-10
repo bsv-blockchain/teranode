@@ -56,9 +56,14 @@
 package aerospike
 
 import (
+	"bytes"
+	"crypto/sha1" //nolint:gosec // identifies a UDF body in log output only
 	_ "embed"
+	"encoding/base64"
+	"encoding/hex"
 	"math"
 	"reflect"
+	"strings"
 	"sync"
 	"time"
 
@@ -67,16 +72,31 @@ import (
 	"github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
 )
+
+// responseLanePos is the spendMulti and setMined reply key carrying the record's own lane
+// position, an Aerospike integer holding the record's lanePos bin bit for bit (lane.ToSigned), or 0
+// when the record has no such bin.
+const responseLanePos = "lanePos"
+
+// responseIdempotentLanePos is the spendMulti reply key mapping each idempotent index whose item
+// carried a lanePos to the spender position its slot holds.
+const responseIdempotentLanePos = "idempotentLanePos"
 
 //go:embed teranode.lua
 var teranodeLUA []byte
 
 var (
-	LuaPackage      = "teranode_v65" // N.B. Do not have any "." in this string
+	LuaPackage      = "teranode_v76" // N.B. Do not have any "." in this string
 	LuaPackageMined = LuaPackage + "_mined"
 )
+
+// spendHeightSize is the width of one output's slot in the spendHeights bin: the block height of
+// the output's spend as a little-endian uint32, at offset*4. Zero means none was recorded. See
+// setSpendHeight in teranode.lua for why the height lives in its own bin and not in the utxos entry.
+const spendHeightSize = 4
 
 // frozenUTXOBytes which is FF...FF, which is equivalent to a coinbase placeholder
 var frozenUTXOBytes = subtree.FrozenBytes[:]
@@ -138,8 +158,97 @@ const (
 	LuaPreserve LuaReturnValue = "PRESERVE"
 )
 
+const (
+	// udfPropagationTimeout is the polling deadline for a registered UDF body to reach every node.
+	// A round of node reads already in progress when it passes can overrun it.
+	udfPropagationTimeout = 10 * time.Second
+	udfPropagationPoll    = 100 * time.Millisecond
+)
+
+// registeredUDFContent returns the body the first cluster node holds for a registered UDF file.
+// The udf-list hash is not a plain digest of the file bytes, so content is compared
+// directly rather than by hash.
+func registeredUDFContent(client *uaerospike.Client, filename string) ([]byte, error) {
+	nodes := client.GetNodes()
+	if len(nodes) == 0 {
+		return nil, errors.NewProcessingError("no aerospike nodes available to read UDF %s", filename)
+	}
+
+	return udfContentOnNode(nodes[0], filename)
+}
+
+// udfContentOnNode returns the body one node holds for a registered UDF file.
+func udfContentOnNode(node *aerospike.Node, filename string) ([]byte, error) {
+	command := "udf-get:filename=" + filename + ";"
+
+	response, err := node.RequestInfo(aerospike.NewInfoPolicy(), command)
+	if err != nil {
+		return nil, errors.NewProcessingError("failed to read UDF %s", filename, err)
+	}
+
+	for _, field := range strings.Split(response[command], ";") {
+		if encoded, found := strings.CutPrefix(field, "content="); found {
+			content, decodeErr := base64.StdEncoding.DecodeString(encoded)
+			if decodeErr != nil {
+				return nil, errors.NewProcessingError("failed to decode UDF %s content", filename, decodeErr)
+			}
+
+			return content, nil
+		}
+	}
+
+	return nil, errors.NewProcessingError("UDF %s response carries no content", filename)
+}
+
+// udfOnEveryNode reports whether every node holds want, returning the first differing body
+// or read error otherwise. No nodes is not a match.
+func udfOnEveryNode[N any](nodes []N, want []byte, read func(N) ([]byte, error)) (bool, []byte, error) {
+	if len(nodes) == 0 {
+		return false, nil, errors.NewProcessingError("no aerospike nodes available to read UDF")
+	}
+
+	for _, node := range nodes {
+		body, err := read(node)
+		if err != nil {
+			return false, nil, err
+		}
+
+		if !bytes.Equal(body, want) {
+			return false, body, nil
+		}
+	}
+
+	return true, nil, nil
+}
+
+// waitForUDFOnEveryNode polls until every node holds want. RegisterTask.OnComplete only checks
+// that each node lists the filename, which an old body under the same name already satisfies.
+func waitForUDFOnEveryNode[N any](nodes func() []N, want []byte, read func(N) ([]byte, error), timeout, poll time.Duration) error {
+	deadline := time.Now().Add(timeout)
+
+	for {
+		ok, _, err := udfOnEveryNode(nodes(), want, read)
+		if ok {
+			return nil
+		}
+
+		if time.Until(deadline) < poll {
+			return errors.NewProcessingError("UDF body did not reach every aerospike node within %v", timeout, err)
+		}
+
+		time.Sleep(poll)
+	}
+}
+
+func luaDigest(body []byte) string {
+	sum := sha1.Sum(body) //nolint:gosec // identifies a UDF body in log output only
+
+	return hex.EncodeToString(sum[:])
+}
+
 // registerLuaIfNecessary ensures required Lua scripts are registered with Aerospike.
-// It checks for existing scripts and registers new ones if needed.
+// It registers a script that is missing and re-registers one whose registered content
+// differs from funcBytes, so a changed script ships even when its package name is unchanged.
 //
 // Parameters:
 //   - logger: For operation logging
@@ -184,33 +293,74 @@ func registerLuaIfNecessary(logger ulogger.Logger, client *uaerospike.Client, fu
 		return listErr
 	}
 
-	foundScript := false
+	listed, listedHash := false, ""
 
 	for _, udf := range udfs {
 		if udf.Filename == funcName+".lua" {
-			logger.Infof("LUA script %s already registered", funcName)
-
-			foundScript = true
+			listed, listedHash = true, udf.Hash
 
 			break
 		}
 	}
 
-	if !foundScript {
-		logger.Infof("LUA script %s not registered - registering", funcName)
+	cluster := udfCluster[*aerospike.Node]{
+		nodes: client.GetNodes,
+		read:  func(node *aerospike.Node) ([]byte, error) { return udfContentOnNode(node, funcName+".lua") },
+		register: func() error {
+			registerLua, err := client.RegisterUDF(nil, funcBytes, funcName+".lua", aerospike.LUA)
+			if err != nil {
+				return err
+			}
 
-		registerLua, err := client.RegisterUDF(nil, funcBytes, funcName+".lua", aerospike.LUA)
-		if err != nil {
-			return err
-		}
+			if err = <-registerLua.OnComplete(); err != nil {
+				return err
+			}
 
-		err = <-registerLua.OnComplete()
-		if err != nil {
-			return err
-		}
-
-		logger.Infof("LUA script %s registered successfully", funcName)
+			return nil
+		},
+		timeout: udfPropagationTimeout,
+		poll:    udfPropagationPoll,
 	}
+
+	return ensureUDFBody(logger, listed, listedHash, funcName, funcBytes, cluster)
+}
+
+// udfCluster is what ensureUDFBody needs from a cluster: its nodes, a per-node body read and a
+// register call that returns once every node lists the file.
+type udfCluster[N any] struct {
+	nodes    func() []N
+	read     func(N) ([]byte, error)
+	register func() error
+	timeout  time.Duration
+	poll     time.Duration
+}
+
+// ensureUDFBody registers funcBytes unless every node already holds it, then waits for every
+// node to hold it. Nodes are read one after another, so two processes embedding different bodies
+// under one package name still overwrite each other: bump LuaPackage whenever the Lua changes.
+func ensureUDFBody[N any](logger ulogger.Logger, listed bool, listedHash, funcName string, funcBytes []byte, cluster udfCluster[N]) error {
+	if listed {
+		matches, registered, readErr := udfOnEveryNode(cluster.nodes(), funcBytes, cluster.read)
+		if matches {
+			logger.Infof("LUA script %s already registered", funcName)
+
+			return nil
+		}
+
+		logger.Warnf("LUA script %s is registered with different content (registered sha1 %s, embedded sha1 %s, listed hash %s, read error %v) - re-registering", funcName, luaDigest(registered), luaDigest(funcBytes), listedHash, readErr)
+	}
+
+	logger.Infof("LUA script %s not registered - registering", funcName)
+
+	if err := cluster.register(); err != nil {
+		return err
+	}
+
+	if err := waitForUDFOnEveryNode(cluster.nodes, funcBytes, cluster.read, cluster.timeout, cluster.poll); err != nil {
+		return err
+	}
+
+	logger.Infof("LUA script %s registered successfully", funcName)
 
 	return nil
 }
@@ -275,6 +425,31 @@ type LuaMapResponse struct {
 	BlockIDs   []int                `json:"blockIDs,omitempty"`
 	Errors     map[int]LuaErrorInfo `json:"errors,omitempty"`
 	ChildCount int                  `json:"childCount,omitempty"`
+	// Idempotent lists the spend indexes whose utxo already recorded exactly this
+	// spend, so the Lua wrote nothing for them. They succeed, and a rollback
+	// reverses them only as utxo.RollbackSet allows, since the spend they matched
+	// may be a confirmed, historical one. A native-op server that does not
+	// report it fails probeNativeReplayProtection, and spend and spendMulti then
+	// run on the UDF path.
+	Idempotent []int `json:"idempotent,omitempty"`
+	// IdempotentHeights holds, for each idempotent index whose entry recorded one, the block height
+	// of the spend it matched. An index with no entry here matched a spend written without a height,
+	// which never counts as historical (utxo.IsHistoricalSpend). A native-op server that does not
+	// report it fails probeNativeReplayProtection.
+	IdempotentHeights map[int]uint32 `json:"-"`
+	// IdempotentLanePositions holds, for each idempotent index whose spend item carried the
+	// spender's lane position, the spender position the output's slot holds, 0 for none. A server
+	// that predates it sends none; laneSlotReplies says whether this one does.
+	IdempotentLanePositions map[int]uint64 `json:"-"`
+	// LanePosition is the record's own lane position (util/lane), set (HasLanePosition) when the
+	// reply carries one: a spendMulti reply when a spend item of the call carried the spender's lane
+	// position, or a setMined reply when its laneReply argument asked. A value that is not a valid
+	// position is dropped, so the caller gets no position rather than a wrong one.
+	LanePosition    uint64 `json:"lanePos,omitempty"`
+	HasLanePosition bool   `json:"-"`
+	// NoLanePosition is set when the reply carries lanePos 0: the server reports positions and the
+	// record has none. A server that does not report them sends no lanePos at all.
+	NoLanePosition bool `json:"-"`
 	// DeleteAtHeight is the master record's stamped delete-at-height, present only with a DAHSET signal from a Lua package that reports it.
 	DeleteAtHeight    int  `json:"deleteAtHeight,omitempty"`
 	HasDeleteAtHeight bool `json:"-"`
@@ -311,6 +486,12 @@ type LuaMapResponse struct {
 // scalar fields rather than relying on r.Errors == nil semantics.
 func (r *LuaMapResponse) Reset() {
 	r.Status = ""
+	r.Idempotent = nil
+	r.IdempotentHeights = nil
+	r.IdempotentLanePositions = nil
+	r.LanePosition = 0
+	r.HasLanePosition = false
+	r.NoLanePosition = false
 	r.ErrorCode = ""
 	r.Message = ""
 	r.Signal = ""
@@ -410,7 +591,7 @@ func (s *Store) parseLuaMapResponseInto(response interface{}, result *LuaMapResp
 	// — yields a non-nil result.BlockIDs (the helper returns make([]int, 0)
 	// for an empty input), matching the existing observable contract.
 	if blockIDs, ok := respMap["blockIDs"]; ok {
-		ids, err := luaResponseIntSlice(blockIDs)
+		ids, err := luaResponseIntSlice("blockIDs", blockIDs)
 		if err != nil {
 			return err
 		}
@@ -459,6 +640,81 @@ func (s *Store) parseLuaMapResponseInto(response interface{}, result *LuaMapResp
 			}
 
 			result.Errors[offset] = errorInfo
+		}
+	}
+
+	// Parse idempotent list for spendMulti
+	// Parsed like blockIDs, through luaResponseIntSlice, because the native
+	// dispatcher may encode it as a typed integer slice such as []int64. A bare
+	// []interface{} assertion failed that shape. A parse failure completes every
+	// spend in the record with a processing error. It does not demote the native
+	// path, so every later spend on that dispatcher fails the same way.
+	if idempotentField, ok := respMap["idempotent"]; ok {
+		offsets, err := luaResponseIntSlice("idempotent", idempotentField)
+		if err != nil {
+			return errors.NewProcessingError("invalid idempotent list (%T)", idempotentField, err)
+		}
+
+		result.Idempotent = append(result.Idempotent[:0], offsets...)
+	}
+
+	// Parse the heights recorded with the idempotent matches, keyed by index.
+	if heightsField, ok := respMap["idempotentHeights"]; ok {
+		heightsMap, ok := luaResponseMap(heightsField)
+		if !ok {
+			return errors.NewProcessingError("invalid idempotentHeights (%T)", heightsField)
+		}
+
+		result.IdempotentHeights = make(map[int]uint32, len(heightsMap))
+
+		for k, v := range heightsMap {
+			idx, ok := luaResponseInt(k)
+			if !ok {
+				return errors.NewProcessingError("invalid idempotentHeights index type: %T", k)
+			}
+
+			height, ok := luaResponseInt(v)
+			if !ok || height < 0 || height > math.MaxUint32 {
+				return errors.NewProcessingError("invalid idempotentHeights height for index %d: %v (%T)", idx, v, v)
+			}
+
+			result.IdempotentHeights[idx] = uint32(height)
+		}
+	}
+
+	// Parse the slot positions of the idempotent matches, keyed by index. Each travels as a signed
+	// integer holding the 64 bits (lane.ToSigned); 0 means the slot holds none.
+	if lanesField, ok := respMap[responseIdempotentLanePos]; ok {
+		lanesMap, ok := luaResponseMap(lanesField)
+		if !ok {
+			return errors.NewProcessingError("invalid %s (%T)", responseIdempotentLanePos, lanesField)
+		}
+
+		result.IdempotentLanePositions = make(map[int]uint64, len(lanesMap))
+
+		for k, v := range lanesMap {
+			idx, ok := luaResponseInt(k)
+			if !ok {
+				return errors.NewProcessingError("invalid %s index type: %T", responseIdempotentLanePos, k)
+			}
+
+			p, ok := luaResponseInt64(v)
+			if !ok {
+				return errors.NewProcessingError("invalid %s position for index %d: %v (%T)", responseIdempotentLanePos, idx, v, v)
+			}
+
+			result.IdempotentLanePositions[idx] = lane.FromSigned(p)
+		}
+	}
+
+	if v, ok := respMap[responseLanePos]; ok {
+		if p, ok := luaResponseInt(v); ok && p == 0 {
+			result.NoLanePosition = true
+		} else if ok {
+			if position := lane.FromSigned(int64(p)); lane.CheckPosition(position) == nil {
+				result.LanePosition = position
+				result.HasLanePosition = true
+			}
 		}
 	}
 
@@ -528,24 +784,27 @@ func luaResponseMap(v interface{}) (map[interface{}]interface{}, bool) {
 	}
 }
 
-func luaResponseIntSlice(v interface{}) ([]int, error) {
-	// Reject byte slices explicitly: a msgpack `bin`-encoded blockIDs would
-	// otherwise decode byte-by-byte into garbage block IDs and return success.
-	// blockIDs must arrive as a list of integers on both transports.
+// luaResponseIntSlice parses one integer-list field of a Lua or native
+// response. field is the response key being parsed, so a malformed payload
+// names the field that is actually wrong.
+func luaResponseIntSlice(field string, v interface{}) ([]int, error) {
+	// Reject byte slices explicitly: a msgpack `bin`-encoded list would
+	// otherwise decode byte-by-byte into garbage integers and return success.
+	// These fields must arrive as a list of integers on both transports.
 	if _, isBytes := v.([]byte); isBytes {
-		return nil, errors.NewProcessingError("invalid blockIDs type: %T", v)
+		return nil, errors.NewProcessingError("invalid %s type: %T", field, v)
 	}
 
 	rv := reflect.ValueOf(v)
 	if !rv.IsValid() || (rv.Kind() != reflect.Slice && rv.Kind() != reflect.Array) {
-		return nil, errors.NewProcessingError("invalid blockIDs type: %T", v)
+		return nil, errors.NewProcessingError("invalid %s type: %T", field, v)
 	}
 
 	result := make([]int, rv.Len())
 	for i := 0; i < rv.Len(); i++ {
 		idInt, ok := luaResponseInt(rv.Index(i).Interface())
 		if !ok {
-			return nil, errors.NewProcessingError("invalid blockID at index %d", i)
+			return nil, errors.NewProcessingError("invalid %s entry at index %d", field, i)
 		}
 		result[i] = idInt
 	}
@@ -590,4 +849,17 @@ func luaResponseInt(v interface{}) (int, bool) {
 	default:
 		return 0, false
 	}
+}
+
+// luaResponseInt64 is a 64-bit pattern from a response, such as a lane position: a signed integer
+// as it is, and an unsigned one bit for bit, so a value with the top bit set survives either
+// encoding.
+func luaResponseInt64(v interface{}) (int64, bool) {
+	if n, ok := v.(uint64); ok {
+		return int64(n), true //nolint:gosec // a bit pattern, not a quantity
+	}
+
+	n, ok := luaResponseInt(v)
+
+	return int64(n), ok
 }

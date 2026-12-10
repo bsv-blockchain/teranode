@@ -14,6 +14,7 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-chaincfg"
 	gosubtree "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
@@ -28,6 +29,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	utxofields "github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	storelogger "github.com/bsv-blockchain/teranode/stores/utxo/logger"
+	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/pruner"
 	utxosql "github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -482,6 +484,8 @@ func TestRewindBlockchain_Integration(t *testing.T) {
 	// inside Phase 4 reflects the new tip without any manual cache flush.
 	// A deleted block's subtree can also have kept-aside conflicting txs next to it.
 	require.NoError(t, subtreeStore.Set(ctx, subtree3Root[:], fileformat.FileTypeSubtreeConflicting, []byte{0x01}))
+	// And lane bitmaps, at utxostore_laneMigration shadow.
+	require.NoError(t, subtreeStore.Set(ctx, subtree3Root[:], fileformat.FileTypeSubtreeLaneBitmaps, []byte{0x01}))
 
 	opts := Options{
 		TargetHeight: 2,
@@ -569,6 +573,10 @@ func TestRewindBlockchain_Integration(t *testing.T) {
 	exists, err := subtreeStore.Exists(ctx, subtree3Root[:], fileformat.FileTypeSubtreeConflicting)
 	require.NoError(t, err)
 	require.False(t, exists, "kept-aside conflicting txs of subtree3 should be deleted from blob store")
+
+	exists, err = subtreeStore.Exists(ctx, subtree3Root[:], fileformat.FileTypeSubtreeLaneBitmaps)
+	require.NoError(t, err)
+	require.False(t, exists, "lane bitmaps of subtree3 should be deleted from blob store")
 
 	// Surviving subtree blobs remain.
 	for name, h := range map[string]*chainhash.Hash{
@@ -1954,4 +1962,124 @@ func countBlockIDReservations(t *testing.T, ctx context.Context, store blockchai
 	require.NoError(t, store.GetDB().QueryRowContext(ctx, `SELECT COUNT(*) FROM block_id_reservations`).Scan(&count))
 
 	return count
+}
+
+// inputsNotRecorded answers Get for one transaction without its inputs, as the aerospike store does
+// for a record trimmed or stored without its body below the checkpoint.
+type inputsNotRecorded struct {
+	utxo.Store
+	target chainhash.Hash
+}
+
+func (s inputsNotRecorded) Get(ctx context.Context, hash *chainhash.Hash, fields ...utxofields.FieldName) (*meta.Data, error) {
+	data, err := s.Store.Get(ctx, hash, fields...)
+	if err == nil && data != nil && data.Tx != nil && *hash == s.target {
+		stripped := data.Tx.Clone()
+		stripped.Inputs = nil
+		data.Tx = stripped
+	}
+
+	return data, err
+}
+
+// Below the checkpoint, a transaction whose parents' spends cannot be undone, or a block whose
+// transactions cannot be listed, must stop the rewind before it writes anything, in a dry run too.
+func TestRewind_RefusesATransactionWithoutRecordedInputsBeforeAnyChange(t *testing.T) {
+	for _, tc := range []struct {
+		dryRun, subtreeMissing bool
+	}{{false, false}, {true, false}, {false, true}} {
+		t.Run(fmt.Sprintf("dryRun=%v subtreeMissing=%v", tc.dryRun, tc.subtreeMissing), func(t *testing.T) {
+			ctx := context.Background()
+			bcStore, utxoStore, subtreeStore, tSettings := newTestStores(t, ctx)
+
+			params := *tSettings.ChainCfgParams
+			params.Checkpoints = []chaincfg.Checkpoint{{Height: 10, Hash: &chainhash.Hash{1}}}
+			tSettings.ChainCfgParams = &params
+
+			bits, err := model.NewNBitFromString("207fffff")
+			require.NoError(t, err)
+
+			kept := makeRegularTx(t, 0x31)
+			stripped := makeRegularTx(t, 0x32)
+
+			// The rewind deletes in reverse, so without the check it would delete kept and
+			// then stop at stripped.
+			adapter := blobStoreSet{store: subtreeStore}
+			root1 := makeSubtreeAndStore(t, ctx, adapter, nil)
+			root2 := makeSubtreeAndStore(t, ctx, adapter, []subtreeNode{
+				{hash: *stripped.TxIDChainHash(), fee: 1, size: uint64(stripped.Size())},
+				{hash: *kept.TxIDChainHash(), fee: 1, size: uint64(kept.Size())},
+			})
+
+			block1 := &model.Block{
+				Header:           &model.BlockHeader{Version: 1, Timestamp: 1700000001, Nonce: 1, HashPrevBlock: tSettings.ChainCfgParams.GenesisHash, HashMerkleRoot: root1, Bits: *bits},
+				CoinbaseTx:       makeCoinbaseTx(t, 0x01, 0x41),
+				TransactionCount: 1,
+				Subtrees:         []*chainhash.Hash{root1},
+			}
+			block2 := &model.Block{
+				Header:           &model.BlockHeader{Version: 1, Timestamp: 1700000002, Nonce: 2, HashPrevBlock: block1.Hash(), HashMerkleRoot: root2, Bits: *bits},
+				CoinbaseTx:       makeCoinbaseTx(t, 0x02, 0x42),
+				TransactionCount: 3,
+				Subtrees:         []*chainhash.Hash{root2},
+			}
+
+			_, _, err = bcStore.StoreBlock(ctx, block1, "peer", blockchainoptions.WithMinedSet(true))
+			require.NoError(t, err)
+			block2ID, _, err := bcStore.StoreBlock(ctx, block2, "peer", blockchainoptions.WithMinedSet(true))
+			require.NoError(t, err)
+			require.NoError(t, bcStore.SetFSMState(ctx, "IDLE"))
+
+			for _, tx := range []*bt.Tx{kept, stripped} {
+				_, _, err = utxoStore.SpendAndCreate(ctx, tx, 0, utxo.WithCreateOnly(), utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: uint32(block2ID), BlockHeight: 2, SubtreeIdx: 0})) //nolint:gosec // test block id
+				require.NoError(t, err)
+			}
+
+			if tc.subtreeMissing {
+				require.NoError(t, subtreeStore.Del(ctx, root2[:], fileformat.FileTypeSubtree))
+			}
+
+			preHeight := utxoStore.GetBlockHeight()
+
+			_, err = Rewind(ctx, logger(), tSettings, Options{
+				TargetHeight: 1,
+				DryRun:       tc.dryRun,
+				AssumeYes:    true,
+				Stores:       &Stores{Blockchain: bcStore, UTXO: inputsNotRecorded{Store: utxoStore, target: *stripped.TxIDChainHash()}, Subtree: subtreeStore},
+			})
+			require.ErrorContains(t, err, "nothing was changed")
+
+			if !tc.subtreeMissing {
+				require.ErrorIs(t, err, errors.ErrProcessing)
+				require.Contains(t, err.Error(), stripped.TxIDChainHash().String())
+			}
+
+			_, err = utxoStore.Get(ctx, kept.TxIDChainHash())
+			require.NoError(t, err, "the other transaction of the block must not be deleted")
+			require.Equal(t, preHeight, utxoStore.GetBlockHeight(), "the UTXO store's height must not move")
+
+			_, _, err = bcStore.GetBlock(ctx, block2.Hash())
+			require.NoError(t, err, "the block must not be deleted")
+		})
+	}
+}
+
+// A record without recorded inputs that the preflight check does not read, such as one seeded from a
+// UTXO snapshot, is still refused before its parents or its record are touched.
+func TestDeleteTxWithParents_RefusesATransactionWithoutRecordedInputs(t *testing.T) {
+	ctx := context.Background()
+	_, utxoStore, _, tSettings := newTestStores(t, ctx)
+
+	tx := makeRegularTx(t, 0x33)
+	_, _, err := utxoStore.SpendAndCreate(ctx, tx, 0, utxo.WithCreateOnly(), utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 2}))
+	require.NoError(t, err)
+
+	e := &env{logger: logger(), settings: tSettings, utxoStore: inputsNotRecorded{Store: utxoStore, target: *tx.TxIDChainHash()}, stats: &Stats{}}
+	pf := &preflightResult{deleteByID: map[uint32]struct{}{7: {}}}
+
+	_, err = e.deleteTxWithParents(ctx, tx.TxIDChainHash(), pf, newRemovalCollector())
+	require.ErrorIs(t, err, errors.ErrProcessing)
+
+	_, err = utxoStore.Get(ctx, tx.TxIDChainHash())
+	require.NoError(t, err, "the record must not be deleted")
 }

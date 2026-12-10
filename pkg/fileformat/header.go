@@ -43,6 +43,11 @@ const (
 	// spend the coinbase of a block it moved back, keyed by that block's hash, until the block is
 	// moved forward again or the file expires.
 	FileTypeReorgDeletedTxs FileType = "reorgDeletedTxs"
+
+	// FileTypeSubtreeLaneBitmaps holds the lane positions a subtree's transactions took, one
+	// Roaring bitmap per lane (util/lane EncodeSubtreeBitmaps), keyed by the subtree's hash and
+	// written before the subtree file with the same expiry.
+	FileTypeSubtreeLaneBitmaps FileType = "subtreeLaneBitmaps"
 )
 
 func (f FileType) String() string {
@@ -68,6 +73,8 @@ var (
 	magicSubtreeMeta    = [8]byte{'S', 'M', '-', '1', '.', '0', ' ', ' '} // SM-1.0
 	magicTx             = [8]byte{'T', '-', '1', '.', '0', ' ', ' ', ' '} // T-1.0
 	magicOutputs        = [8]byte{'O', '-', '1', '.', '0', ' ', ' ', ' '} // O-1.0
+	magicTxV2           = [8]byte{'T', '-', '2', '.', '0', ' ', ' ', ' '} // T-2.0 (output index footer)
+	magicOutputsV2      = [8]byte{'O', '-', '2', '.', '0', ' ', ' ', ' '} // O-2.0 (output index footer)
 	magicBloomFilter    = [8]byte{'B', 'F', '-', '1', '.', '0', ' ', ' '} // BF-1.0
 	magicMsgBlock       = [8]byte{'M', 'B', '-', '1', '.', '0', ' ', ' '} // MB-1.0
 	magicDat            = [8]byte{'D', 'A', 'T', '-', '1', '.', '0', ' '} // DAT-1.0
@@ -82,6 +89,7 @@ var (
 
 	magicSubtreeConflicting = [8]byte{'S', 'C', 'F', '-', '1', '.', '0', ' '} // SCF-1.0
 	magicReorgDeletedTxs    = [8]byte{'R', 'D', 'T', '-', '1', '.', '0', ' '} // RDT-1.0
+	magicSubtreeLaneBitmaps = [8]byte{'S', 'L', 'B', '-', '1', '.', '0', ' '} // SLB-1.0
 )
 
 var fileTypeToMagic = map[FileType][8]byte{
@@ -111,6 +119,7 @@ var fileTypeToMagic = map[FileType][8]byte{
 
 	FileTypeSubtreeConflicting: magicSubtreeConflicting,
 	FileTypeReorgDeletedTxs:    magicReorgDeletedTxs,
+	FileTypeSubtreeLaneBitmaps: magicSubtreeLaneBitmaps,
 }
 
 var magicToFileType = map[[8]byte]FileType{
@@ -127,6 +136,8 @@ var magicToFileType = map[[8]byte]FileType{
 	magicSubtreeMeta:    FileTypeSubtreeMeta,
 	magicTx:             FileTypeTx,
 	magicOutputs:        FileTypeOutputs,
+	magicTxV2:           FileTypeTx,      // V2 adds an output index after the body
+	magicOutputsV2:      FileTypeOutputs, // V2 adds an output index after the body
 	magicBloomFilter:    FileTypeBloomFilter,
 	magicMsgBlock:       FileTypeMsgBlock,
 	magicDat:            FileTypeDat,
@@ -141,7 +152,23 @@ var magicToFileType = map[[8]byte]FileType{
 
 	magicSubtreeConflicting: FileTypeSubtreeConflicting,
 	magicReorgDeletedTxs:    FileTypeReorgDeletedTxs,
+	magicSubtreeLaneBitmaps: FileTypeSubtreeLaneBitmaps,
 }
+
+// fileTypeToMagicV2 holds the file types that have a version 2.0. A tx or outputs file at 2.0 has
+// the same body as at 1.0, followed by an index of where its outputs start, so a reader that wants
+// one output need not read the whole file. A reader of the whole body reads it as before.
+var fileTypeToMagicV2 = map[FileType][8]byte{
+	FileTypeTx:      magicTxV2,
+	FileTypeOutputs: magicOutputsV2,
+}
+
+// Format versions a writer can ask for (options.WithFormatVersion). FormatVersionDefault is the
+// magic NewHeader gives each file type.
+const (
+	FormatVersionDefault = 0
+	FormatVersion2       = 2
+)
 
 type Header struct {
 	magic [8]byte
@@ -160,6 +187,38 @@ func NewHeader(fileType FileType) Header {
 	return Header{
 		magic: magic,
 	}
+}
+
+// NewHeaderVersion returns the header for fileType at format version: FormatVersionDefault gives
+// NewHeader's magic, and FormatVersion2 the 2.0 magic of a file type that has one. Any other
+// version, or a file type with no such version, is an error.
+func NewHeaderVersion(fileType FileType, version int) (Header, error) {
+	switch version {
+	case FormatVersionDefault:
+		if _, found := fileTypeToMagic[fileType]; !found {
+			// nolint: forbidigo
+			return Header{}, fmt.Errorf("unknown file type %q", fileType)
+		}
+
+		return NewHeader(fileType), nil
+	case FormatVersion2:
+		magic, found := fileTypeToMagicV2[fileType]
+		if !found {
+			// nolint: forbidigo
+			return Header{}, fmt.Errorf("file type %q has no format version 2", fileType)
+		}
+
+		return Header{magic: magic}, nil
+	default:
+		// nolint: forbidigo
+		return Header{}, fmt.Errorf("unknown format version %d for file type %q", version, fileType)
+	}
+}
+
+// HasOutputIndex reports whether this is a 2.0 tx or outputs file, whose body is followed by an
+// output index.
+func (h Header) HasOutputIndex() bool {
+	return h.magic == magicTxV2 || h.magic == magicOutputsV2
 }
 
 func (h Header) Size() int {
@@ -214,6 +273,10 @@ func normalizeMagic(magic *[8]byte) {
 	}
 }
 
+// ErrUnknownMagic is wrapped by Read and ReadHeaderFromBytes when the first eight bytes are no
+// known file type's magic, so a caller can tell a malformed header from a failed read.
+var ErrUnknownMagic = fmt.Errorf("unknown magic")
+
 func (h *Header) Read(r io.Reader) error {
 	// Use io.ReadFull, not a single r.Read: io.Reader.Read may return fewer
 	// than 8 bytes with a nil error (sockets, TLS, io.Pipe, bufio over a slow
@@ -227,8 +290,7 @@ func (h *Header) Read(r io.Reader) error {
 	normalizeMagic(&h.magic)
 
 	if _, ok := magicToFileType[h.magic]; !ok {
-		// nolint: forbidigo
-		return fmt.Errorf("unknown magic: %v", h.magic)
+		return fmt.Errorf("%w: %v", ErrUnknownMagic, h.magic)
 	}
 
 	return nil
@@ -259,8 +321,7 @@ func ReadHeaderFromBytes(b []byte) (Header, error) {
 	normalizeMagic(&header.magic)
 
 	if _, ok := magicToFileType[header.magic]; !ok {
-		// nolint: forbidigo
-		return Header{}, fmt.Errorf("unknown magic: %v", header.magic)
+		return Header{}, fmt.Errorf("%w: %v", ErrUnknownMagic, header.magic)
 	}
 
 	return header, nil

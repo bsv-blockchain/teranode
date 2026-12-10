@@ -589,6 +589,7 @@ func Test_checkSecretMining(t *testing.T) {
 
 		utxoStore, err := sql.New(ctx, logger, tSettings, utxoStoreURL)
 		require.NoError(t, err)
+		t.Cleanup(func() { _ = utxoStore.Close(context.Background()) })
 
 		_ = utxoStore.SetBlockHeight(110)
 
@@ -631,6 +632,7 @@ func Test_checkSecretMining(t *testing.T) {
 
 		utxoStore, err := sql.New(ctx, logger, tSettings, utxoStoreURL)
 		require.NoError(t, err)
+		t.Cleanup(func() { _ = utxoStore.Close(context.Background()) })
 
 		_ = utxoStore.SetBlockHeight(0)
 
@@ -669,6 +671,7 @@ func Test_checkSecretMining_blockchainClientError(t *testing.T) {
 
 		utxoStore, err := sql.New(ctx, logger, tSettings, utxoStoreURL)
 		require.NoError(t, err)
+		t.Cleanup(func() { _ = utxoStore.Close(context.Background()) })
 
 		_ = utxoStore.SetBlockHeight(100)
 
@@ -1641,11 +1644,16 @@ func TestCatchupIntegrationScenarios(t *testing.T) {
 		)
 
 		// Make multiple calls to trigger the circuit breaker (threshold is 3)
+		start := time.Now()
+
 		for i := 0; i < 3; i++ {
 			result, _, err := server.catchupGetBlockHeaders(ctx, targetBlock, "peer-test-001", "http://test-peer")
 			assert.Error(t, err)
 			assert.NotNil(t, result)
 		}
+
+		// at the 1s default backoff each call waits 1+2+4s; the test context sets 1ms
+		require.Less(t, time.Since(start), 6*time.Second, "blockvalidation_catchup_retry_backoff must reach the header fetch")
 
 		// Check circuit breaker state - should be open after 3 failures
 		cbState := server.peerCircuitBreakers.GetPeerState("peer-test-001")
@@ -1684,6 +1692,11 @@ func TestCatchupIntegrationScenarios(t *testing.T) {
 		// Mock all the required methods
 		mockBlockchainClient.On("GetBlockExists", mock.Anything, targetBlock.Header.Hash()).Return(false, nil)
 		mockBlockchainClient.On("GetBestBlockHeader", mock.Anything).Return(
+			blocks[17].Header,
+			&model.BlockHeaderMeta{Height: blocks[17].Height, ID: 17},
+			nil,
+		)
+		mockBlockchainClient.On("GetBestBlockHeaderUncached", mock.Anything).Return(
 			blocks[17].Header,
 			&model.BlockHeaderMeta{Height: blocks[17].Height, ID: 17},
 			nil,
@@ -1772,9 +1785,8 @@ func TestCatchupIntegrationScenarios(t *testing.T) {
 
 		// Mock block assembly client methods
 		mockBAClient.On("GetBlockAssemblyState", mock.Anything).Return(&blockassembly_api.StateMessage{
-			BlockAssemblyState:    "IDLE",
-			SubtreeProcessorState: "IDLE",
-			CurrentHeight:         uint32(1017),
+			BlockAssemblyState: "IDLE",
+			CurrentHeight:      uint32(1017),
 		}, nil).Maybe()
 
 		// Mock block validation methods - use mock.Anything for hash to handle any other headers
@@ -3719,7 +3731,7 @@ func TestCheckpointValidationHeightCalculation(t *testing.T) {
 	}
 
 	// Enable quick validation for this test
-	suite.Server.settings.BlockValidation.CatchupAllowQuickValidation = true
+	suite.Server.settings.BlockValidation.QuickValidateBelowCheckpoint = true
 
 	// Create catchup context simulating the scenario
 	catchupCtx := &CatchupContext{
@@ -3780,7 +3792,7 @@ func TestQuickValidationBoundToActuallyVerifiedCheckpoint(t *testing.T) {
 			{Height: 50, Hash: blocks[50].Header.Hash()},
 		},
 	}
-	suite.Server.settings.BlockValidation.CatchupAllowQuickValidation = true
+	suite.Server.settings.BlockValidation.QuickValidateBelowCheckpoint = true
 
 	catchupCtx := &CatchupContext{
 		blockUpTo: &model.Block{

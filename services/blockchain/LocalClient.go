@@ -20,6 +20,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/health"
+	"github.com/bsv-blockchain/teranode/util/lane"
 )
 
 const errNotImplemented = "not implemented"
@@ -174,6 +175,35 @@ func (c *LocalClient) GetNextBlockID(ctx context.Context) (uint64, error) {
 
 func (c *LocalClient) AssignBlockID(ctx context.Context, blockHash *chainhash.Hash) (uint64, error) {
 	return c.store.AssignBlockID(ctx, blockHash)
+}
+
+func (c *LocalClient) OpenLaneLease(ctx context.Context, holder string) (lane.LeaseID, lane.Grant, error) {
+	// The holder runs in this process, on these settings, so the service's check covers its pair.
+	return openLaneLease(ctx, c.logger, c.store, c.settings, holder, c.settings.BlockChain.LaneLeaseStopAfter)
+}
+
+func (c *LocalClient) RenewLaneLease(ctx context.Context, r lane.Renewal) (lane.RenewResult, error) {
+	return renewLaneLease(ctx, c.store, c.settings, r)
+}
+
+func (c *LocalClient) ReleaseLaneLease(ctx context.Context, r lane.Release) (bool, error) {
+	return releaseLaneLease(ctx, c.store, r)
+}
+
+func (c *LocalClient) LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, error) {
+	return c.store.LaneMapRows(ctx, blockID)
+}
+
+func (c *LocalClient) InsertLaneMapRows(ctx context.Context, blockHash *chainhash.Hash, rows []lane.MapRow) error {
+	return insertStoredBlockLaneMapRows(ctx, c.store, blockHash, rows)
+}
+
+func (c *LocalClient) LaneCap(ctx context.Context, target *chainhash.Hash, height uint32) (*lane.Cap, error) {
+	return c.store.LaneCap(ctx, target, height)
+}
+
+func (c *LocalClient) LaneConversionFinished(ctx context.Context) (bool, error) {
+	return laneConversionFinished(ctx, c.store)
 }
 
 func (c *LocalClient) GetBlockStats(ctx context.Context) (*model.BlockStats, error) {
@@ -390,8 +420,8 @@ func (c *LocalClient) GetBlockIsMined(ctx context.Context, blockHash *chainhash.
 	return c.store.GetBlockIsMined(ctx, blockHash)
 }
 
-func (c *LocalClient) SetBlockMinedSet(ctx context.Context, blockHash *chainhash.Hash) error {
-	return c.store.SetBlockMinedSet(ctx, blockHash)
+func (c *LocalClient) SetBlockMinedSet(ctx context.Context, blockHash *chainhash.Hash, minedSetGeneration uint64) error {
+	return c.store.SetBlockMinedSet(ctx, blockHash, &minedSetGeneration)
 }
 
 func (c *LocalClient) ClearBlockMinedSet(ctx context.Context, blockHash *chainhash.Hash) error {
@@ -560,6 +590,19 @@ func (c *LocalClient) ScheduleBlobDeletion(ctx context.Context, blobKey []byte, 
 // CancelBlobDeletion cancels a previously scheduled blob deletion.
 func (c *LocalClient) CancelBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType) (bool, error) {
 	return false, errors.NewProcessingError(errNotImplemented)
+}
+
+// ExtendBlobDeletion moves a blob's scheduled deletion later. It never schedules one, and reports
+// whether the blob had one.
+func (c *LocalClient) ExtendBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType, deleteAtHeight uint32) (bool, error) {
+	store, ok := c.store.(interface {
+		ExtendBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType int32, deleteAtHeight uint32) (bool, error)
+	})
+	if !ok {
+		return false, errors.NewProcessingError(errNotImplemented)
+	}
+
+	return store.ExtendBlobDeletion(ctx, blobKey, fileType, int32(storeType), deleteAtHeight)
 }
 
 // ListScheduledDeletions lists scheduled blob deletions with optional filtering.

@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -34,6 +35,7 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/urlutil"
 	"github.com/bsv-blockchain/teranode/services/blockchain/blockchain_api"
+	"github.com/bsv-blockchain/teranode/services/p2p/peerregistry"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	blobstoreoptions "github.com/bsv-blockchain/teranode/stores/blob/options"
@@ -46,6 +48,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util/health"
 	"github.com/bsv-blockchain/teranode/util/kafka"
 	kafkamessage "github.com/bsv-blockchain/teranode/util/kafka/kafka_message"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 	"github.com/labstack/echo/v4"
 	"github.com/labstack/echo/v4/middleware"
@@ -407,6 +410,10 @@ func (b *Blockchain) HealthGRPC(ctx context.Context, _ *emptypb.Empty) (*blockch
 // Returns:
 // - Error if initialization fails, nil on success
 func (b *Blockchain) Init(ctx context.Context) error {
+	if err := b.settings.BlockChain.CheckLaneLease(); err != nil {
+		return err
+	}
+
 	b.finiteStateMachine = b.NewFiniteStateMachine()
 
 	// check if we are in local testing mode with a defined target state for the FSM
@@ -737,7 +744,8 @@ func (b *Blockchain) Start(ctx context.Context, readyCh chan<- struct{}) error {
 
 	// Start TTL+LRU cleanup so the registry can't grow unboundedly under
 	// peer churn. The driver loop is owned by the registry; we just feed it
-	// the operator-configured cadence and bounds. A zero interval disables.
+	// the operator-configured cadence and bounds. A zero interval disables the
+	// loop only: Register still enforces maxSize at insert.
 	b.peerRegistry.StartCleanup(ctx, cleanupInterval, registryTTL, maxSize)
 
 	go b.startSubscriptions()
@@ -747,6 +755,9 @@ func (b *Blockchain) Start(ctx context.Context, readyCh chan<- struct{}) error {
 
 	// Start batch token cleanup
 	go b.cleanupExpiredBatchTokens()
+
+	// Close lane leases whose holders went silent.
+	go b.startLaneLeaseSweep(ctx)
 
 	if err := b.startHTTP(ctx); err != nil {
 		return errors.WrapGRPC(err)
@@ -1087,19 +1098,16 @@ func (b *Blockchain) startSubscriptions() {
 const sendDeadline = 5 * time.Second
 
 // minPeerRegistryTTL is the floor applied to an operator-configured
-// p2p_peer_registry_ttl. A connected peer republishes node_status every
-// nodeStatusPublishInterval (10s, see services/p2p/Server.go), which refreshes
-// LastSeen via Register (services/blockchain/peer_registry.go), and the
-// gossip-handler batcher coalesces those refreshes for up to one minute
-// (registryReassertTTL, services/p2p/peer_registry_batcher.go) before
-// re-asserting. A TTL below this floor risks the cleanup loop expiring an
-// actively-connected peer between its own batched refreshes — the peer then
-// fails IsPeerUnhealthy (services/p2p/handle_catchup_metrics.go), which gates
-// it out of catchup, and drops any not-yet-flushed validated-header progress
-// (RecordValidatedPeerProgress, services/blockchain/peer_registry.go). Five
-// minutes is 5x the batcher's reassert window and 30x the publish interval,
-// comfortably covering a missed beat or two of either.
-const minPeerRegistryTTL = 5 * time.Minute
+// p2p_peer_registry_ttl. It is not restated arithmetic: the number is derived
+// in one place - services/p2p/peerregistry - from the two P2P cadences it
+// exists to cover (node-status publishes every NodeStatusPublishInterval
+// refreshing LastSeen via Register, coalesced by the gossip batcher for up to
+// RegistryReassertTTL). A TTL below the floor risks the cleanup loop expiring
+// an actively-connected peer between its own batched refreshes - the peer
+// then fails IsPeerUnhealthy (services/p2p/handle_catchup_metrics.go), which
+// gates it out of catchup, and drops any not-yet-flushed validated-header
+// progress (RecordValidatedPeerProgress, services/blockchain/peer_registry.go).
+const minPeerRegistryTTL = peerregistry.MinTTL
 
 // resolvePeerRegistryTTL applies the same coercion Server.go has always
 // applied for ttl<=0 (select the 24h default) and adds a floor for a
@@ -1334,6 +1342,12 @@ func (b *Blockchain) AddBlock(ctx context.Context, request *blockchain_api.AddBl
 	if request.OptionID != 0 {
 		storeBlockOptions = append(storeBlockOptions, blockchainoptions.WithID(request.OptionID))
 	}
+
+	// Lane map rows a request carries, which an older block assembly or block validation sends, are
+	// not stored: block validation's mined step writes a block's rows from its lane bitmaps files,
+	// and other rows stored first would make that insert-only write fail on every retry. That holds
+	// only when block validation runs this build: a block an older block validation stores gets no
+	// rows, since its mined step writes none.
 
 	ID, height, err := b.store.StoreBlock(ctx, block, request.PeerId, storeBlockOptions...)
 	if err != nil {
@@ -1627,6 +1641,452 @@ func (b *Blockchain) AssignBlockID(ctx context.Context, req *blockchain_api.Assi
 	}
 
 	return &blockchain_api.AssignBlockIDResponse{BlockId: id}, nil
+}
+
+// maxLaneHolderBytes is the longest holder name a hand-out accepts. A hand-out keeps its holder in
+// lane_handout unless a handover replaces it untaken, so the length has to be bounded.
+const maxLaneHolderBytes = 256
+
+// OpenLaneLease opens a lease on a free lane for a record-creating process, with its first grant.
+func (b *Blockchain) OpenLaneLease(ctx context.Context, req *blockchain_api.OpenLaneLeaseRequest) (*blockchain_api.LaneLeaseGrant, error) {
+	ctx, _, deferFn := tracing.Tracer("blockchain").Start(ctx, "OpenLaneLease",
+		tracing.WithParentStat(b.stats),
+		tracing.WithDebugLogMessage(b.logger, "[OpenLaneLease] called by %s", req.GetHolder()),
+	)
+	defer deferFn()
+
+	id, g, err := openLaneLease(ctx, b.logger, b.store, b.settings, req.GetHolder(), time.Duration(req.GetStopAfterNanos()))
+	if err != nil {
+		return nil, errors.WrapGRPC(err)
+	}
+
+	return &blockchain_api.LaneLeaseGrant{
+		LeaseId:         id[:],
+		Lane:            uint32(g.Lane),
+		First:           g.First,
+		Last:            g.Last,
+		CloseAfterNanos: int64(b.settings.BlockChain.LaneLeaseCloseAfter),
+	}, nil
+}
+
+// RenewLaneLease renews a lane lease and, if asked, grants the next stretch of positions.
+func (b *Blockchain) RenewLaneLease(ctx context.Context, req *blockchain_api.RenewLaneLeaseRequest) (*blockchain_api.RenewLaneLeaseResponse, error) {
+	ctx, _, deferFn := tracing.Tracer("blockchain").Start(ctx, "RenewLaneLease",
+		tracing.WithParentStat(b.stats),
+	)
+	defer deferFn()
+
+	id, l, err := leaseFromRequest(req.GetLeaseId(), req.GetLane())
+	if err != nil {
+		return nil, errors.WrapGRPC(err)
+	}
+
+	res, err := renewLaneLease(ctx, b.store, b.settings, lane.Renewal{
+		Lease:       id,
+		Lane:        l,
+		Rate:        req.GetRate(),
+		WantGrant:   req.GetWantGrant(),
+		CurrentLast: req.GetCurrentLast(),
+	})
+	if err != nil {
+		return nil, errors.WrapGRPC(err)
+	}
+
+	return &blockchain_api.RenewLaneLeaseResponse{Closed: res.Closed, Granted: res.Granted, First: res.Grant.First, Last: res.Grant.Last}, nil
+}
+
+// ReleaseLaneLease closes a lane lease cleanly.
+func (b *Blockchain) ReleaseLaneLease(ctx context.Context, req *blockchain_api.ReleaseLaneLeaseRequest) (*blockchain_api.ReleaseLaneLeaseResponse, error) {
+	ctx, _, deferFn := tracing.Tracer("blockchain").Start(ctx, "ReleaseLaneLease",
+		tracing.WithParentStat(b.stats),
+	)
+	defer deferFn()
+
+	id, l, err := leaseFromRequest(req.GetLeaseId(), req.GetLane())
+	if err != nil {
+		return nil, errors.WrapGRPC(err)
+	}
+
+	already, err := releaseLaneLease(ctx, b.store, lane.Release{
+		Lease:     id,
+		Lane:      l,
+		LastTaken: req.GetLastTaken(),
+		Handover:  req.GetHandover(),
+	})
+	if err != nil {
+		return nil, errors.WrapGRPC(err)
+	}
+
+	return &blockchain_api.ReleaseLaneLeaseResponse{AlreadyClosed: already}, nil
+}
+
+// GetLaneMapRows returns one block's lane map rows, for a reader's index.
+func (b *Blockchain) GetLaneMapRows(ctx context.Context, req *blockchain_api.GetLaneMapRowsRequest) (*blockchain_api.GetLaneMapRowsResponse, error) {
+	ctx, _, deferFn := tracing.Tracer("blockchain").Start(ctx, "GetLaneMapRows",
+		tracing.WithParentStat(b.stats),
+	)
+	defer deferFn()
+
+	rows, err := b.store.LaneMapRows(ctx, req.GetBlockId())
+	if err != nil {
+		return nil, errors.WrapGRPC(err)
+	}
+
+	return &blockchain_api.GetLaneMapRowsResponse{Rows: laneMapRowsToProto(rows)}, nil
+}
+
+// GetLaneMapRowsInParts returns one block's lane map rows as parts on a stream, each within
+// laneMapRowsPartBytes, so a reader can load a block's rows whatever their size. A block with no
+// rows sends no part.
+func (b *Blockchain) GetLaneMapRowsInParts(req *blockchain_api.GetLaneMapRowsRequest, stream grpc.ServerStreamingServer[blockchain_api.GetLaneMapRowsResponse]) error {
+	ctx, _, deferFn := tracing.Tracer("blockchain").Start(stream.Context(), "GetLaneMapRowsInParts",
+		tracing.WithParentStat(b.stats),
+	)
+	defer deferFn()
+
+	rows, err := b.store.LaneMapRows(ctx, req.GetBlockId())
+	if err != nil {
+		return errors.WrapGRPC(err)
+	}
+
+	for _, part := range splitLaneMapRows(laneMapRowsToProto(rows), laneMapRowsPartBytes) {
+		if err = stream.Send(&blockchain_api.GetLaneMapRowsResponse{Rows: part}); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// InsertLaneMapRows stores the lane map rows of a block already stored, insert-only.
+func (b *Blockchain) InsertLaneMapRows(ctx context.Context, req *blockchain_api.InsertLaneMapRowsRequest) (*emptypb.Empty, error) {
+	ctx, _, deferFn := tracing.Tracer("blockchain").Start(ctx, "InsertLaneMapRows",
+		tracing.WithParentStat(b.stats),
+	)
+	defer deferFn()
+
+	hash, err := chainhash.NewHash(req.GetBlockHash())
+	if err != nil {
+		return nil, errors.WrapGRPC(errors.NewInvalidArgumentError("lane map rows block hash", err))
+	}
+
+	rows, err := laneMapRowsFromProto(req.GetRows())
+	if err != nil {
+		return nil, errors.WrapGRPC(err)
+	}
+
+	if err = insertStoredBlockLaneMapRows(ctx, b.store, hash, rows); err != nil {
+		return nil, errors.WrapGRPC(err)
+	}
+
+	return &emptypb.Empty{}, nil
+}
+
+// InsertLaneMapRowsInParts is InsertLaneMapRows for rows sent as parts on one stream, for a block
+// whose rows pass the message size limit. It inserts them in one call to the store, so in one
+// transaction, and only once the client has ended the stream after its last part
+// (receiveLaneMapRowsParts): a stream that breaks first inserts nothing.
+func (b *Blockchain) InsertLaneMapRowsInParts(stream grpc.ClientStreamingServer[blockchain_api.InsertLaneMapRowsPart, emptypb.Empty]) error {
+	ctx, _, deferFn := tracing.Tracer("blockchain").Start(stream.Context(), "InsertLaneMapRowsInParts",
+		tracing.WithParentStat(b.stats),
+	)
+	defer deferFn()
+
+	hash, rows, err := receiveLaneMapRowsParts(stream)
+	if err != nil {
+		return errors.WrapGRPC(err)
+	}
+
+	if err = insertStoredBlockLaneMapRows(ctx, b.store, hash, rows); err != nil {
+		return errors.WrapGRPC(err)
+	}
+
+	return stream.SendAndClose(&emptypb.Empty{})
+}
+
+// GetLaneCapGrants returns where block assembly's restart window starts for a reload against a
+// target with the cap at a height (lane.Cap), for its restart dry run. A request without a target,
+// from an older client, gets the cap height as its scan height.
+func (b *Blockchain) GetLaneCapGrants(ctx context.Context, req *blockchain_api.GetLaneCapGrantsRequest) (*blockchain_api.GetLaneCapGrantsResponse, error) {
+	ctx, _, deferFn := tracing.Tracer("blockchain").Start(ctx, "GetLaneCapGrants",
+		tracing.WithParentStat(b.stats),
+	)
+	defer deferFn()
+
+	var target *chainhash.Hash
+
+	if t := req.GetTarget(); len(t) > 0 {
+		h, err := chainhash.NewHash(t)
+		if err != nil {
+			return nil, errors.WrapGRPC(errors.NewInvalidArgumentError("the restart target is not a block hash", err))
+		}
+
+		target = h
+	}
+
+	c, err := b.store.LaneCap(ctx, target, req.GetHeight())
+	if err != nil {
+		return nil, errors.WrapGRPC(err)
+	}
+
+	resp := &blockchain_api.GetLaneCapGrantsResponse{
+		Grants:       make([]*blockchain_api.LaneCapGrant, 0, len(c.Grants)),
+		CapTimeNanos: c.Time.UnixNano(),
+		ScanHeight:   c.ScanHeight,
+		UnknownLanes: make([]uint32, 0, len(c.Unknown)),
+	}
+
+	for _, l := range c.Unknown {
+		resp.UnknownLanes = append(resp.UnknownLanes, uint32(l))
+	}
+
+	for _, g := range c.Grants {
+		resp.Grants = append(resp.Grants, &blockchain_api.LaneCapGrant{
+			Lane:          uint32(g.Lane),
+			First:         g.First,
+			Height:        g.Height,
+			HandedAtNanos: g.HandedAt.UnixNano(),
+		})
+	}
+
+	return resp, nil
+}
+
+// GetLaneConversionFinished reports whether the newest recorded historical lane conversion segment
+// is complete, which makes lane input strict at utxostore_laneMigration shadow.
+func (b *Blockchain) GetLaneConversionFinished(ctx context.Context, _ *emptypb.Empty) (*blockchain_api.GetLaneConversionFinishedResponse, error) {
+	ctx, _, deferFn := tracing.Tracer("blockchain").Start(ctx, "GetLaneConversionFinished",
+		tracing.WithParentStat(b.stats),
+	)
+	defer deferFn()
+
+	finished, err := laneConversionFinished(ctx, b.store)
+	if err != nil {
+		return nil, errors.WrapGRPC(err)
+	}
+
+	return &blockchain_api.GetLaneConversionFinishedResponse{Finished: finished}, nil
+}
+
+// laneConversionFinished reports whether the newest recorded conversion segment is complete. A
+// later segment converts what was written after an earlier one, so only the newest decides; with
+// none recorded, no conversion has run.
+func laneConversionFinished(ctx context.Context, store blockchain_store.Store) (bool, error) {
+	segments, err := store.LaneConversionSegments(ctx)
+	if err != nil {
+		return false, err
+	}
+
+	if len(segments) == 0 {
+		return false, nil
+	}
+
+	newest := segments[0].ID
+	for _, seg := range segments[1:] {
+		if seg.ID > newest {
+			newest = seg.ID
+		}
+	}
+
+	return store.LaneConversionComplete(ctx, newest)
+}
+
+// leaseFromRequest checks the lease ID and lane a request names.
+func leaseFromRequest(leaseID []byte, l uint32) (lane.LeaseID, uint8, error) {
+	var id lane.LeaseID
+
+	if len(leaseID) != len(id) {
+		return id, 0, errors.NewInvalidArgumentError("lane lease id is %d bytes, not %d", len(leaseID), len(id))
+	}
+
+	if l > lane.MaxLane {
+		return id, 0, errors.NewInvalidArgumentError("lane %d is above %d", l, lane.MaxLane)
+	}
+
+	copy(id[:], leaseID)
+
+	return id, uint8(l), nil
+}
+
+// Why a lease open's timings failed the check, the reason label of
+// teranode_blockchain_lane_lease_timing_mismatches_total.
+const (
+	laneLeaseTimingMissing      = "missing"
+	laneLeaseTimingStopNotBelow = "stop_not_below_close"
+)
+
+// checkLaneLeaseTimings compares a holder's stop with the blockchain service's close at a lease
+// open. The holder stops giving out positions stop after it sent its last good renewal, and the
+// service may give the lane to another holder close after it received that renewal, so stop must
+// be below close or two holders can give out positions in one lane at once. Each side runs the
+// check with the other's value from the open: side is "service" or "holder", the process running
+// it. A value of zero or below counts as missing; a build that does not send it sends zero. The
+// comparison is CheckLaneLease's, so a local open passes whenever the start check did. At rows and
+// lanes a missing value or a stop not below the close is refused; at off and shadow it is only
+// counted and logged. It runs at the open only, so a close changed by a restart of the service
+// alone is not checked against leases already open.
+func checkLaneLeaseTimings(logger ulogger.Logger, step settings.LaneMigration, side, holder string, stop, closeAfter time.Duration) error {
+	var reason string
+
+	switch {
+	case stop <= 0 || closeAfter <= 0:
+		reason = laneLeaseTimingMissing
+	case stop >= closeAfter:
+		reason = laneLeaseTimingStopNotBelow
+	default:
+		return nil
+	}
+
+	prometheusBlockchainLaneLeaseTimingMismatches.WithLabelValues(side, reason).Inc()
+
+	if step == settings.LaneMigrationRows || step == settings.LaneMigrationLanes {
+		return errors.NewConfigurationError("[lane] %s refuses the lane lease of %s at utxostore_laneMigration=%s: holder stop %s, service close %s (%s); every process must run the same blockchain_laneLeaseStopAfter and blockchain_laneLeaseCloseAfter, stop shorter than close", side, holder, step, stop, closeAfter, reason)
+	}
+
+	logger.Warnf("[lane] %s found the lane lease of %s with holder stop %s and service close %s (%s); refused at rows and lanes", side, holder, stop, closeAfter, reason)
+
+	return nil
+}
+
+// openLaneLease fills the grant size and close time from settings and the height from the best
+// block, then asks the store. The Server and the LocalClient share it and the two below. stop is
+// the holder's blockchain_laneLeaseStopAfter, zero when the holder runs a build that does not send
+// it; at rows and lanes a stop the check refuses fails the open before any lease is taken.
+func openLaneLease(ctx context.Context, logger ulogger.Logger, store blockchain_store.Store, tSettings *settings.Settings, holder string, stop time.Duration) (lane.LeaseID, lane.Grant, error) {
+	// A LocalClient reaches this with no Server or gRPC Client built, and neither of those
+	// registers the metrics for it.
+	initPrometheusMetrics()
+
+	if len(holder) > maxLaneHolderBytes {
+		return lane.LeaseID{}, lane.Grant{}, errors.NewInvalidArgumentError("lane lease holder is %d bytes, above %d", len(holder), maxLaneHolderBytes)
+	}
+
+	// The restart's cap grants leave out a height-0 hand-out with this holder as the seeder's.
+	if strings.HasPrefix(holder, lane.SeedHolderPrefix) {
+		return lane.LeaseID{}, lane.Grant{}, errors.NewInvalidArgumentError("lane lease holder %q starts with %q, which marks the seeder's grant: set clientName to another name", holder, lane.SeedHolderPrefix)
+	}
+
+	if err := checkLaneLeaseTimings(logger, tSettings.UtxoStore.LaneMigration, "service", holder, stop, tSettings.BlockChain.LaneLeaseCloseAfter); err != nil {
+		return lane.LeaseID{}, lane.Grant{}, err
+	}
+
+	_, meta, err := store.GetBestBlockHeader(ctx)
+	if err != nil {
+		return lane.LeaseID{}, lane.Grant{}, err
+	}
+
+	id, g, lapsed, err := store.OpenLaneLease(ctx, blockchainoptions.LaneLeaseOpen{
+		Holder:     holder,
+		Height:     meta.Height,
+		GrantMin:   tSettings.BlockChain.LaneGrantMin,
+		CloseAfter: tSettings.BlockChain.LaneLeaseCloseAfter,
+	})
+	if err != nil {
+		return lane.LeaseID{}, lane.Grant{}, err
+	}
+
+	prometheusBlockchainLaneLeaseOpens.Inc()
+	// An open closes stale leases before it chooses a lane; after an outage most lapses happen here
+	// rather than in the sweep, so they feed the sweep's counter.
+	prometheusBlockchainLaneLeaseCloses.WithLabelValues("lapsed").Add(float64(lapsed))
+	prometheusBlockchainLaneLeaseGrants.WithLabelValues(strconv.Itoa(int(g.Lane))).Inc()
+
+	return id, g, nil
+}
+
+func renewLaneLease(ctx context.Context, store blockchain_store.Store, tSettings *settings.Settings, r lane.Renewal) (lane.RenewResult, error) {
+	initPrometheusMetrics()
+
+	req := blockchainoptions.LaneLeaseRenew{
+		Lease:         r.Lease,
+		Lane:          r.Lane,
+		Rate:          r.Rate,
+		WantGrant:     r.WantGrant,
+		CurrentLast:   r.CurrentLast,
+		GrantMin:      tSettings.BlockChain.LaneGrantMin,
+		GrantDuration: tSettings.BlockChain.LaneGrantDuration,
+	}
+
+	if r.WantGrant {
+		_, meta, err := store.GetBestBlockHeader(ctx)
+		if err != nil {
+			return lane.RenewResult{}, err
+		}
+
+		req.Height = meta.Height
+	}
+
+	g, granted, recorded, closed, err := store.RenewLaneLease(ctx, req)
+	if err != nil {
+		return lane.RenewResult{}, err
+	}
+
+	// A grant repeated after a lost reply writes no row, so it is not counted again.
+	if recorded {
+		prometheusBlockchainLaneLeaseGrants.WithLabelValues(strconv.Itoa(int(g.Lane))).Inc()
+	}
+
+	return lane.RenewResult{Closed: closed, Granted: granted, Grant: g}, nil
+}
+
+func releaseLaneLease(ctx context.Context, store blockchain_store.Store, r lane.Release) (bool, error) {
+	initPrometheusMetrics()
+
+	already, err := store.ReleaseLaneLease(ctx, blockchainoptions.LaneLeaseRelease{Lease: r.Lease, Lane: r.Lane, LastTaken: r.LastTaken, Handover: r.Handover})
+	if err != nil {
+		return false, err
+	}
+
+	if !already {
+		prometheusBlockchainLaneLeaseCloses.WithLabelValues("clean").Inc()
+	}
+
+	return already, nil
+}
+
+// startLaneLeaseSweep closes silent leases every renewal interval until ctx ends. Several
+// blockchain pods may sweep at once; each lease still closes once.
+func (b *Blockchain) startLaneLeaseSweep(ctx context.Context) {
+	ticker := time.NewTicker(b.settings.BlockChain.LaneLeaseRenewInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			b.sweepLaneLeases(ctx)
+		}
+	}
+}
+
+// laneSweepMinTimeout is the least time one sweep gets, however short the renewal interval is.
+const laneSweepMinTimeout = 10 * time.Second
+
+// sweepLaneLeases runs one sweep. It holds row locks that every lease open needs, so it gets a
+// deadline and a stalled sweep lets go of them.
+func (b *Blockchain) sweepLaneLeases(ctx context.Context) {
+	timeout := b.settings.BlockChain.LaneLeaseRenewInterval
+	if timeout < laneSweepMinTimeout {
+		timeout = laneSweepMinTimeout
+	}
+
+	sweepCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	n, err := b.store.CloseStaleLaneLeases(sweepCtx, b.settings.BlockChain.LaneLeaseCloseAfter)
+	if err != nil {
+		if ctx.Err() == nil {
+			b.logger.Warnf("[Blockchain] could not close stale lane leases: %v", err)
+		}
+
+		return
+	}
+
+	if n > 0 {
+		b.logger.Infof("[Blockchain] closed %d lane leases with no renewal in %s", n, b.settings.BlockChain.LaneLeaseCloseAfter)
+		prometheusBlockchainLaneLeaseCloses.WithLabelValues("lapsed").Add(float64(n))
+	}
 }
 
 // GetBlockStats retrieves statistical information about the blockchain.
@@ -1961,6 +2421,8 @@ func (b *Blockchain) GetBlockHeader(ctx context.Context, req *blockchain_api.Get
 		Invalid:        meta.Invalid,
 		ProcessedAt:    processedAt,
 		MedianTimePast: meta.MedianTimePast,
+
+		MinedSetGeneration: meta.MinedSetGeneration,
 	}, nil
 }
 
@@ -2129,7 +2591,7 @@ func (b *Blockchain) BlocksBetterThan(ctx context.Context, req *blockchain_api.B
 		return nil, errors.WrapGRPC(errors.NewInvalidArgumentError("[Blockchain][BlocksBetterThan] invalid limit %d, must be 1 to %d", req.Limit, b.maxBlockHeadersPerRequest()))
 	}
 
-	after, err := model.NewBestTipKeyFromBytes(req.After)
+	after, err := model.NewCurrentBestTipKeyFromBytes(req.After)
 	if err != nil {
 		return nil, errors.WrapGRPC(errors.NewInvalidArgumentError("[Blockchain][BlocksBetterThan] invalid after key", err))
 	}
@@ -2137,7 +2599,7 @@ func (b *Blockchain) BlocksBetterThan(ctx context.Context, req *blockchain_api.B
 	var from *model.BestTipKey
 
 	if len(req.From) > 0 {
-		key, keyErr := model.NewBestTipKeyFromBytes(req.From)
+		key, keyErr := model.NewCurrentBestTipKeyFromBytes(req.From)
 		if keyErr != nil {
 			return nil, errors.WrapGRPC(errors.NewInvalidArgumentError("[Blockchain][BlocksBetterThan] invalid from key", keyErr))
 		}
@@ -3014,7 +3476,9 @@ func (b *Blockchain) SetBlockMinedSet(ctx context.Context, req *blockchain_api.S
 		return nil, errors.WrapGRPC(errors.NewInvalidArgumentError("[Blockchain][SetBlockMinedSet] hash must be %d bytes, got %d", chainhash.HashSize, len(req.BlockHash)))
 	}
 
-	err = b.store.SetBlockMinedSet(ctx, blockHash)
+	// An absent generation comes from a blockvalidation that predates it; keep the
+	// unconditional write it relied on rather than refuse every call during a rolling upgrade.
+	err = b.store.SetBlockMinedSet(ctx, blockHash, req.MinedSetGeneration)
 	if err != nil {
 		return nil, errors.WrapGRPC(err)
 	}
@@ -3989,6 +4453,16 @@ func (b *Blockchain) ScheduleBlobDeletion(ctx context.Context, req *blockchain_a
 		FileType:       req.FileType,
 		StoreType:      int32(req.StoreType),
 		DeleteAtHeight: req.DeleteAtHeight,
+		KeepLater:      req.KeepLater,
+	}
+
+	// The keep-later mode is bounded as ExtendBlobDeletion is, so a caller with no deadline cannot
+	// wait on a row lock for ever.
+	if req.KeepLater {
+		var cancel context.CancelFunc
+
+		ctx, cancel = context.WithTimeout(ctx, extendBlobDeletionTimeout)
+		defer cancel()
 	}
 
 	id, err := storeWithBlobDeletion.ScheduleBlobDeletion(ctx, schedReq)
@@ -4035,6 +4509,30 @@ func (b *Blockchain) CancelBlobDeletion(ctx context.Context, req *blockchain_api
 		Cancelled: true,
 		Message:   "Deletion cancelled",
 	}, nil
+}
+
+// extendBlobDeletionTimeout bounds one ExtendBlobDeletion in the store.
+const extendBlobDeletionTimeout = 30 * time.Second
+
+// ExtendBlobDeletion moves a blob's scheduled deletion later. It never schedules one.
+func (b *Blockchain) ExtendBlobDeletion(ctx context.Context, req *blockchain_api.ExtendBlobDeletionRequest) (*blockchain_api.ExtendBlobDeletionResponse, error) {
+	storeWithBlobDeletion, ok := b.store.(interface {
+		ExtendBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType int32, deleteAtHeight uint32) (bool, error)
+	})
+	if !ok {
+		return nil, errors.NewStorageError(errStoreNoBlobDeletion)
+	}
+
+	// Bounded here too, so a caller with no deadline cannot wait on a row lock for ever.
+	ctx, cancel := context.WithTimeout(ctx, extendBlobDeletionTimeout)
+	defer cancel()
+
+	extended, err := storeWithBlobDeletion.ExtendBlobDeletion(ctx, req.BlobKey, req.FileType, req.StoreType, req.DeleteAtHeight)
+	if err != nil {
+		return nil, err
+	}
+
+	return &blockchain_api.ExtendBlobDeletionResponse{Extended: extended}, nil
 }
 
 // ListScheduledDeletions lists all scheduled blob deletions with optional filtering.

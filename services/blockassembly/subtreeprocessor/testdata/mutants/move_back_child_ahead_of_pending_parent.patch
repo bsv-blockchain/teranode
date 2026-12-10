@@ -1,0 +1,18 @@
+diff --git a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
+--- a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
++++ b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
+@@ -7112,13 +7112,13 @@ func (stp *SubtreeProcessor) moveBackBlockBulkBuild(ctx context.Context, block *
+ 
+ 				held.keep(flatHashes[i])
+ 
+ 				continue
+ 			}
+ 
+-			if held != nil && held.hold(flatNodes[i], flatInpoints[i].ParentTxHashes) {
++			if false && held != nil && held.hold(flatNodes[i], flatInpoints[i].ParentTxHashes) {
+ 				continue
+ 			}
+ 
+ 			allNodes = append(allNodes, flatNodes[i])
+ 		}
+ 	}

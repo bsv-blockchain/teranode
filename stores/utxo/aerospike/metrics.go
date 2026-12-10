@@ -73,6 +73,11 @@ var (
 	prometheusUtxoSpendRollbackFailed   prometheus.Counter
 	prometheusUtxoSpendAbortInFlight    prometheus.Counter
 
+	// prometheusAerospikeNativeRouting says, per route, whether the store sends the operation as a
+	// native mod-teranode op (1) or on the UDF or filtered-expression path (0). A native-ops
+	// deployment on a server build that fails a probe falls back silently otherwise.
+	prometheusAerospikeNativeRouting *prometheus.GaugeVec
+
 	prometheusUtxoCreateBatch              prometheus.Histogram
 	prometheusUtxoCreateBatchSize          prometheus.Histogram
 	prometheusUtxoSpendBatch               prometheus.Histogram
@@ -99,9 +104,17 @@ var (
 	// longest-chain DAH updates whose master could not be restored after a failed page write
 	prometheusTxMetaAerospikeLongestChainRestoreFailed prometheus.Counter
 
+	// unmined transactions the block assembly scan left out because their external file is missing
+	prometheusUnminedMissingExternalSkipped prometheus.Counter
+
 	// metrics for external transactions
 	prometheusTxMetaAerospikeMapGetExternal prometheus.Histogram
 	prometheusTxMetaAerospikeMapSetExternal prometheus.Histogram
+
+	// external parents the outpoint lookup read, by path: whole (a file read and parsed whole),
+	// indexed (a 2.0 file read by position) and indexed_reread_whole (a 2.0 file read whole after
+	// the check against the record could not settle it)
+	prometheusExternalOutputReads *prometheus.CounterVec
 
 	prometheusMetricsInitOnce sync.Once
 )
@@ -117,6 +130,14 @@ func InitPrometheusMetrics() {
 // _initPrometheusMetrics performs the actual initialization of all Prometheus metrics.
 // This is called only once via sync.Once from InitPrometheusMetrics.
 func _initPrometheusMetrics() {
+	prometheusUnminedMissingExternalSkipped = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "aerospike",
+			Name:      "unmined_missing_external_skipped",
+			Help:      "Unmined transactions the block assembly scan left out because the external store has no file for them",
+		},
+	)
 	prometheusConflictWALFallbackScans = promauto.NewCounter(
 		prometheus.CounterOpts{
 			Namespace: "teranode",
@@ -322,6 +343,16 @@ func _initPrometheusMetrics() {
 		},
 	)
 
+	prometheusAerospikeNativeRouting = promauto.NewGaugeVec(
+		prometheus.GaugeOpts{
+			Namespace: "teranode",
+			Subsystem: "aerospike",
+			Name:      "native_routing",
+			Help:      "For replay_protection (spendMulti, spend and addDeletedChildren) and outpoint_only (outpoint-only spends): 1 when sent as a native mod-teranode op, 0 on the UDF or filtered-expression path. For outpoint_only_mode: 1 when the server proved on the UDF that it skips the utxo hash for outpoint-only spends",
+		},
+		[]string{"route"},
+	)
+
 	prometheusUtxoSpendAbortInFlight = promauto.NewCounter(
 		prometheus.CounterOpts{
 			Namespace: "teranode",
@@ -387,6 +418,16 @@ func _initPrometheusMetrics() {
 			Name:      "utxo_spend_expression_lua_retry_records",
 			Help:      "Number of individual records re-dispatched through Lua after being FILTERED_OUT by the expression path.",
 		},
+	)
+
+	prometheusExternalOutputReads = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "aerospike",
+			Name:      "external_output_reads",
+			Help:      "External parents the outpoint lookup read from the blob store, by path: whole (every whole read, the fallbacks below included), indexed (read by position), indexed_reread_whole (read whole after the record could not confirm the outputs read by position) and indexed_fault_whole (read whole after the 2.0 file could not be read by position).",
+		},
+		[]string{"path"},
 	)
 
 	prometheusTxMetaAerospikeMapGetExternal = promauto.NewHistogram(

@@ -1,0 +1,20 @@
+diff --git a/services/blockassembly/subtreeprocessor/store_queue.go b/services/blockassembly/subtreeprocessor/store_queue.go
+--- a/services/blockassembly/subtreeprocessor/store_queue.go
++++ b/services/blockassembly/subtreeprocessor/store_queue.go
+@@ -201,12 +201,16 @@ func (q *StoreQueue) Take(ctx context.Context) (NewSubtreeRequest, uint64, bool)
+ 
+ 		q.mu.Unlock()
+ 
+ 		if len(cancelled) > 0 {
+ 			finishDropped(cancelled)
+ 
++			for _, cleanup := range q.takeCleanups() { // mutant: the cleanup runs on the worker
++				cleanup()
++			}
++
+ 			continue
+ 		}
+ 
+ 		select {
+ 		case <-wake:
+ 		case <-ctx.Done():

@@ -374,6 +374,25 @@ func RegisterPrometheusMetrics() {
 	})
 }
 
+// RetryTransient runs call as the retry interceptor GetGRPCClient installs runs a one-message call:
+// up to maxAttempts times (at least once, if ctx has not ended) while it fails with codes.Unavailable or
+// codes.DeadlineExceeded, retryBackoff apart (100 ms when zero, as GetGRPCClient defaults it),
+// counted in grpc_client_retries_total under callerName. It is for a streaming call, which the
+// interceptor does not cover.
+func RetryTransient(ctx context.Context, maxAttempts int, retryBackoff time.Duration, callerName string, call func(context.Context) error) error {
+	maxAttempts = max(maxAttempts, 1)
+
+	if retryBackoff == 0 {
+		retryBackoff = defaultRetryBackoff
+	}
+
+	invoker := func(ctx context.Context, _ string, _, _ interface{}, _ *grpc.ClientConn, _ ...grpc.CallOption) error {
+		return call(ctx)
+	}
+
+	return retryInterceptor(maxAttempts, retryBackoff, callerName)(ctx, "", nil, nil, nil, invoker)
+}
+
 // retryInterceptor creates a gRPC unary client interceptor that implements retry logic
 // for transient errors. It retries requests that fail with codes.Unavailable or
 // codes.DeadlineExceeded, with a fixed backoff delay between attempts.
@@ -587,9 +606,18 @@ func loadTLSCredentials(connectionData *ConnectionOptions, isServer bool) (crede
 
 // InitGRPCResolver configures the gRPC resolver based on the environment.
 // It supports different resolver configurations:
-//   - k8s: Kubernetes resolver using default scheme
-//   - kubernetes: In-cluster Kubernetes resolver
+//   - k8s: the in-repo pkg/k8sresolver, as default scheme
+//   - kubernetes: the upstream in-cluster resolver, registered under scheme k8s
 //   - default: Standard gRPC resolver
+//
+// The two Kubernetes cases run DIFFERENT implementations under the same
+// scheme name: the registry is a map keyed by scheme, so registering twice
+// (which this function used to do in the kubernetes case) silently keeps
+// only the last builder. Production contexts select kubernetes, so the
+// in-repo resolver runs today only where the k8s case is configured -
+// nothing in settings.conf or deploy/ does. Wiring the in-repo resolver
+// into production, or retiring the package, is open question 57; until
+// then this function must not pretend otherwise.
 //
 // Parameters:
 //   - logger: Logger for resolver configuration messages
@@ -597,15 +625,18 @@ func loadTLSCredentials(connectionData *ConnectionOptions, isServer bool) (crede
 func InitGRPCResolver(logger ulogger.Logger, grpcResolver string) {
 	switch grpcResolver {
 	case "k8s":
-		logger.Infof("[VALIDATOR] Using k8s resolver for clients")
+		logger.Infof("Using in-repo k8s resolver for clients")
 		resolver.Register(k8sresolver.NewBuilder(logger))
 		resolver.SetDefaultScheme("k8s")
 	case "kubernetes":
-		logger.Infof("[VALIDATOR] Using kubernetes resolver for clients")
-		resolver.Register(k8sresolver.NewBuilder(logger))
+		logger.Infof("Using upstream kubernetes in-cluster resolver for clients")
+		// Registers builder(s) for scheme "k8s" itself. Registering the
+		// in-repo builder here first was a silent overwrite: same scheme
+		// key, map assignment, the in-repo resolver was constructed and
+		// discarded on every start.
 		kuberesolver.RegisterInClusterWithSchema("k8s")
 	default:
-		logger.Infof("[VALIDATOR] Using default resolver for clients")
+		logger.Infof("Using default resolver for clients")
 	}
 }
 

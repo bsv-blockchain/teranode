@@ -12,6 +12,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	spendpkg "github.com/bsv-blockchain/teranode/stores/utxo/spend"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/jackc/pgx/v5"
 )
 
@@ -446,7 +447,12 @@ func (s *Store) runSpendPlan(ctx context.Context, q pgx.Tx, p *spendPlan) error 
 		return nil
 	}
 
-	rows, err := q.Query(ctx, spendJournalSQL, p.leaves, p.ukeys, p.txids, p.idx,
+	stmt := spendJournalSQL
+	if s.laneCoinColumn {
+		stmt = spendJournalLaneSQL
+	}
+
+	rows, err := q.Query(ctx, stmt, p.leaves, p.ukeys, p.txids, p.idx,
 		p.heights, p.spenders, p.masks, p.vins)
 	if err != nil {
 		return errors.NewStorageError("[utxoset][Spend] delete", err)
@@ -454,25 +460,50 @@ func (s *Store) runSpendPlan(ctx context.Context, q pgx.Tx, p *spendPlan) error 
 
 	done := make(map[int32]struct{}, len(p.owner))
 
+	// The spends whose journal row carries the output's lane position, and those whose does not.
+	var lanesCarried, lanesMissing int
+
+	strict := s.laneStrict()
+
 	for rows.Next() {
 		var (
 			k            int32
 			satoshis     int64
 			script       []byte
 			hashOverride []byte
+			lanePosition *int64
 		)
 
-		if err := rows.Scan(&k, &satoshis, &script, &hashOverride); err != nil {
+		var err error
+		if s.laneCoinColumn {
+			err = rows.Scan(&k, &satoshis, &script, &hashOverride, &lanePosition)
+		} else {
+			err = rows.Scan(&k, &satoshis, &script, &hashOverride)
+		}
+
+		if err != nil {
 			rows.Close()
 			return errors.NewStorageError("[utxoset][Spend] scan", err)
 		}
 
 		done[k] = struct{}{}
 
+		if lanePosition != nil {
+			lanesCarried++
+		} else {
+			lanesMissing++
+		}
+
 		// The decorate fetch, free: the input now carries what script validation needs, so
 		// nothing has to read the parent transaction for it.
 		item := p.owner[k]
 		vin := p.ownerVin[k]
+
+		// At shadow the spend answers its parent's lane position, the coin row's copy of it, so a
+		// child spending a parent it never read still gets its copy (utxo.SpendLanePositions).
+		if s.laneShadow && lanePosition != nil {
+			p.perItem[item][vin].ParentLanePosition = lane.FromSigned(*lanePosition)
+		}
 
 		// Before the overwrite, and it has to be: the overwrite is what destroys the claim this
 		// is checking. A recorded spend with no input is checked by its UTXO hash instead
@@ -481,6 +512,15 @@ func (s *Store) runSpendPlan(ctx context.Context, q pgx.Tx, p *spendPlan) error 
 		if err := p.claimMismatch(in, p.perItem[item][vin], satoshis, script, hashOverride,
 			p.skipClaim[item]); err != nil {
 			p.perItem[item][vin].Err = err
+		}
+
+		// Under strict lane input a parent without a lane position is a fault, so the spend is
+		// refused like any other failed input, and its caller rolls the transaction back. A
+		// conflict resolution's own records (recorded) are not: utxo.ProcessConflicting refused
+		// its winners before unspending anything, and a rollback must put the owners back.
+		if strict && !p.recorded && !validLanePosition(lanePosition) && p.perItem[item][vin].Err == nil {
+			sp := p.perItem[item][vin]
+			sp.Err = utxo.NewLaneParentMissingError(sp.TxID, sp.Vout)
 		}
 
 		if in != nil {
@@ -492,6 +532,10 @@ func (s *Store) runSpendPlan(ctx context.Context, q pgx.Tx, p *spendPlan) error 
 
 	if err := rows.Err(); err != nil {
 		return errors.NewStorageError("[utxoset][Spend] rows", err)
+	}
+
+	if s.laneShadow {
+		utxo.CountLaneSpends(laneStoreName, lanesCarried, lanesMissing)
 	}
 
 	if len(done) == len(p.owner) {
@@ -655,7 +699,12 @@ func (s *Store) classifyPlanMisses(ctx context.Context, q pgx.Tx, p *spendPlan, 
 // that old cannot be recognised either, which is a stated limit of delete-on-spend rather than
 // a gap to paper over.
 func (s *Store) namePlanSpenders(ctx context.Context, q pgx.Tx, p *spendPlan, done map[int32]struct{}) error {
-	rows, err := q.Query(ctx, spenderSQL, p.leaves, p.ukeys, p.txids, p.idx)
+	stmt := spenderSQL
+	if s.laneCoinColumn {
+		stmt = spenderLaneSQL
+	}
+
+	rows, err := q.Query(ctx, stmt, p.leaves, p.ukeys, p.txids, p.idx)
 	if err != nil {
 		return errors.NewStorageError("[utxoset][Spend] find spender", err)
 	}
@@ -674,9 +723,17 @@ func (s *Store) namePlanSpenders(ctx context.Context, q pgx.Tx, p *spendPlan, do
 			satoshis     int64
 			script       []byte
 			hashOverride []byte
+			lanePosition *int64
 		)
 
-		if err := rows.Scan(&k, &spender, &satoshis, &script, &hashOverride); err != nil {
+		var err error
+		if s.laneCoinColumn {
+			err = rows.Scan(&k, &spender, &satoshis, &script, &hashOverride, &lanePosition)
+		} else {
+			err = rows.Scan(&k, &spender, &satoshis, &script, &hashOverride)
+		}
+
+		if err != nil {
 			return errors.NewStorageError("[utxoset][Spend] spender scan", err)
 		}
 
@@ -711,6 +768,17 @@ func (s *Store) namePlanSpenders(ctx context.Context, q pgx.Tx, p *spendPlan, do
 			sp.ConflictingTxID = nil
 
 			sp.Err = p.claimMismatch(in, sp, satoshis, script, hashOverride, p.skipClaim[p.owner[k]])
+
+			// A replay answers its parent's lane position from the journal row, as the first
+			// spend answered it from the coin row, and under strict lane input is refused without
+			// one, as the first spend was.
+			if s.laneShadow && lanePosition != nil {
+				sp.ParentLanePosition = lane.FromSigned(*lanePosition)
+			}
+
+			if sp.Err == nil && s.laneStrict() && !p.recorded && !validLanePosition(lanePosition) {
+				sp.Err = utxo.NewLaneParentMissingError(sp.TxID, sp.Vout)
+			}
 
 			if in != nil {
 				decorateInput(in, satoshis, script, hashOverride)

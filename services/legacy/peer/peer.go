@@ -644,12 +644,27 @@ type Peer struct {
 
 	// teranode specific fields
 	logger   ulogger.Logger
-	settings *settings.Settings
+	settings *peerSettings
 
 	// multistream fields (protected by flagsMtx)
 	associationID []byte
 	association   *Association
 	streamType    wire.StreamType
+}
+
+// peerSettings is the part of settings.Settings a Peer reads. A Peer is passed
+// to log calls, so it holds only the legacy section, never the full settings
+// with their credentials such as grpc_admin_api_key.
+type peerSettings struct {
+	Legacy *settings.LegacySettings
+}
+
+func newPeerSettings(s *settings.Settings) *peerSettings {
+	if s == nil {
+		return nil
+	}
+
+	return &peerSettings{Legacy: &s.Legacy}
 }
 
 // String returns the peer's address and directionality as a human-readable
@@ -1432,7 +1447,11 @@ func ReadHandshakeMessage(r io.Reader, from *Peer, pver uint32, bsvnet wire.Bitc
 // bytes. It serves only the handshake, so the message is bounded by
 // ReadHandshakeMessage.
 func (p *Peer) readMessage(encoding wire.MessageEncoding) (wire.Message, []byte, error) {
-	n, msg, buf, err := ReadHandshakeMessage(p.conn, p, p.ProtocolVersion(), p.cfg.ChainParams.Net, encoding)
+	// reader records what the connection itself returns, the header read included, so
+	// classifyReadError can tell a decode that ran off a complete payload from a hang-up.
+	reader := &deliveryReader{r: p.conn, from: p}
+	n, msg, buf, err := ReadHandshakeMessage(reader, p, p.ProtocolVersion(), p.cfg.ChainParams.Net, encoding)
+	err = reader.classifyReadError(err)
 	atomic.AddUint64(&p.bytesReceived, uint64(n))
 
 	if p.cfg.Listeners.OnRead != nil {
@@ -1504,8 +1523,11 @@ func (p *Peer) readWireMessageStreaming(encoding wire.MessageEncoding) (n int, m
 		}
 	}()
 
-	return wire.ReadMessageStreamingN(&deliveryReader{r: p.conn, from: p},
+	reader := &deliveryReader{r: p.conn, from: p}
+	n, msg, err = wire.ReadMessageStreamingN(reader,
 		p.ProtocolVersion(), p.cfg.ChainParams.Net, encoding)
+
+	return n, msg, reader.classifyReadError(err)
 }
 
 // logReadMessage emits the debug logging that readMessage / readMessageStreaming
@@ -1886,7 +1908,7 @@ func (p *Peer) blockDownloadBudget() time.Duration {
 
 	budget := scaledBlockDownloadBudget(interval, base, p.settings.Legacy.BlockDownloadTimeoutPerPeerPercent, int64(others))
 
-	return min(budget, MaxBlockDownloadBudget(p.settings, interval))
+	return min(budget, maxBlockDownloadBudget(p.settings.Legacy, interval))
 }
 
 // maxPeersWithBlockDownloads is the number of peers the node's own configuration
@@ -1907,14 +1929,14 @@ func (p *Peer) blockDownloadBudget() time.Duration {
 // from the same figure (TestBlockDownloadBudgetNeverExceedsItsDerivedMaximum).
 // It is a configuration figure, not a runtime measurement, so both clocks get
 // the same answer at any moment.
-func maxPeersWithBlockDownloads(s *settings.Settings) int {
-	if s == nil {
+func maxPeersWithBlockDownloads(l *settings.LegacySettings) int {
+	if l == nil {
 		return 1
 	}
 
-	window := max(1, s.Legacy.BlockDownloadWindow)
+	window := max(1, l.BlockDownloadWindow)
 
-	perPeer := max(1, s.Legacy.MaxBlocksInTransitPerPeer)
+	perPeer := max(1, l.MaxBlocksInTransitPerPeer)
 
 	// Written as a division and a remainder rather than (window+perPeer-1)/perPeer,
 	// which overflows on a window set near MaxInt.
@@ -1948,7 +1970,15 @@ func maxPeersWithBlockDownloads(s *settings.Settings) int {
 // blockDownloadBudget into a narrowing. Clamping instead returns the largest
 // ceiling the arithmetic can express, which no live budget can exceed.
 func MaxBlockDownloadBudget(s *settings.Settings, interval time.Duration) time.Duration {
-	if s == nil || interval <= 0 {
+	if s == nil {
+		return maxBlockDownloadBudget(nil, interval)
+	}
+
+	return maxBlockDownloadBudget(&s.Legacy, interval)
+}
+
+func maxBlockDownloadBudget(l *settings.LegacySettings, interval time.Duration) time.Duration {
+	if l == nil || interval <= 0 {
 		return MaxBlockDownloadTime
 	}
 
@@ -1956,9 +1986,9 @@ func MaxBlockDownloadBudget(s *settings.Settings, interval time.Duration) time.D
 	// scaledBlockDownloadBudget applies to the product.
 	maxTotal := int64(math.MaxInt64) / int64(interval)
 
-	base := min(maxTotal, max(s.Legacy.BlockDownloadTimeoutBasePercent, s.Legacy.BlockDownloadTimeoutBaseIBDPercent))
-	perPeer := max(int64(0), s.Legacy.BlockDownloadTimeoutPerPeerPercent)
-	others := int64(maxPeersWithBlockDownloads(s) - 1)
+	base := min(maxTotal, max(l.BlockDownloadTimeoutBasePercent, l.BlockDownloadTimeoutBaseIBDPercent))
+	perPeer := max(int64(0), l.BlockDownloadTimeoutPerPeerPercent)
+	others := int64(maxPeersWithBlockDownloads(l) - 1)
 
 	if perPeer > 0 {
 		if room := (maxTotal - base) / perPeer; others > room {
@@ -3678,7 +3708,7 @@ func newPeerBase(logger ulogger.Logger, tSettings *settings.Settings, origCfg *C
 		protocolVersion: cfg.ProtocolVersion,
 		syncPeer:        false,
 		logger:          logger,
-		settings:        tSettings,
+		settings:        newPeerSettings(tSettings),
 	}
 
 	return &p
