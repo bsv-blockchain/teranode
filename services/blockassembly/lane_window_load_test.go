@@ -279,6 +279,24 @@ func TestLaneWindowReloadLoadsByRows(t *testing.T) {
 	}
 }
 
+// A first restart on an index that has never folded, so it has no floor: rows alone judge the
+// window, and a position no row takes is unmined.
+func TestLaneWindowReloadWithNoFloor(t *testing.T) {
+	idx := laneWindowIndex(t, 990, map[uint32]map[uint8][]uint64{1003: {1: {20}}})
+	ba, store := setupLaneWindowReload(t, false, idx, 1005, laneWindowIDs(990, 1005))
+	p := chainhash.HashH([]byte("window-parent"))
+
+	unmined := store.add(t, p, 1, lane.Pack(1, 30), false, nil)
+	mined := store.add(t, p, 2, lane.Pack(1, 20), false, nil)
+
+	require.NoError(t, ba.loadUnminedTransactions(t.Context(), false))
+
+	pool := ba.subtreeProcessor.GetCurrentTxMap()
+	require.True(t, pool.Exists(unmined))
+	require.False(t, pool.Exists(mined))
+	require.Zero(t, laneWindowUnminedSince(t, store, mined), "repaired")
+}
+
 // A reload that cannot judge what it reads fails, to be retried, rather than load a mined record
 // or lose an unmined one.
 func TestLaneWindowReloadFails(t *testing.T) {
