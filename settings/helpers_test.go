@@ -1,7 +1,9 @@
 package settings
 
 import (
+	"bytes"
 	"net/url"
+	"os"
 	"testing"
 	"time"
 
@@ -336,4 +338,93 @@ func TestGetPostgresPoolSettings_CircuitBreaker(t *testing.T) {
 		require.NotNil(t, poolSettings, "setting only retryEnabled must not be treated as unconfigured")
 		require.True(t, poolSettings.RetryEnabled)
 	})
+}
+
+// TestGetBoolRenamed pins the rename of blockvalidation_catchup_allow_quick_validation: the new key
+// wins, the old key still applies when the new one is unset, with its old reading of an invalid
+// value as false, and setting the old key always warns.
+func TestGetBoolRenamed(t *testing.T) {
+	const newKey, oldKey = "blockvalidation_quick_validate_below_checkpoint", "blockvalidation_catchup_allow_quick_validation"
+
+	const removedKey = "blockvalidation_legacy_unified_below_checkpoint"
+
+	// Compared by descriptor: some CI harnesses point os.Stderr at stdout before the tests run.
+	stderr, isFile := warnOutput.(*os.File)
+	require.True(t, isFile, "the deprecation warning goes to a file unless a test redirects it")
+	require.Equal(t, uintptr(2), stderr.Fd(), "the deprecation warning goes to stderr")
+
+	tests := []struct {
+		name         string
+		newValue     string
+		oldValue     string
+		removedValue string
+		inContext    bool
+		want         bool
+		wantWarning  bool
+	}{
+		{name: "neither set: default", want: true},
+		{name: "new key only", newValue: "false", want: false},
+		{name: "old key only: still read, with a warning", oldValue: "false", want: false, wantWarning: true},
+		{name: "both set: new key wins, still a warning", newValue: "true", oldValue: "false", want: true, wantWarning: true},
+		{name: "old key invalid: false, as before the rename", oldValue: "maybe", want: false, wantWarning: true},
+		{name: "new key invalid: false, the old key not consulted", newValue: "maybe", oldValue: "true", want: false, wantWarning: true},
+		{name: "new key under a context only", newValue: "false", inContext: true, want: false},
+		{name: "old key under a context only: still read, with a warning", oldValue: "false", inContext: true, want: false, wantWarning: true},
+		{name: "removed legacy route key: ignored, with a warning", removedValue: "false", want: true},
+		{name: "removed legacy route key under a context only: ignored, with a warning", removedValue: "false", inContext: true, want: true},
+	}
+
+	const altContext = "renamedkeytest"
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var contexts []string
+
+			if tt.inContext {
+				// gocore caches a configuration per context, so a context value is set on that context's own copy.
+				contexts = []string{altContext}
+
+				for key, value := range map[string]string{newKey: tt.newValue, oldKey: tt.oldValue, removedKey: tt.removedValue} {
+					if value != "" {
+						ctxKey := key + "." + altContext
+						gocore.Config(altContext).Set(ctxKey, value)
+						t.Cleanup(func() { gocore.Config(altContext).Unset(ctxKey) })
+					}
+				}
+			} else {
+				gocore.Config().Set(newKey, tt.newValue)
+				gocore.Config().Set(oldKey, tt.oldValue)
+				gocore.Config().Set(removedKey, tt.removedValue)
+				t.Cleanup(func() {
+					gocore.Config().Set(newKey, "")
+					gocore.Config().Set(oldKey, "")
+					gocore.Config().Set(removedKey, "")
+				})
+			}
+
+			var warnings bytes.Buffer
+
+			previous := warnOutput
+			warnOutput = &warnings
+			t.Cleanup(func() { warnOutput = previous })
+
+			require.Equal(t, tt.want, NewSettings(contexts...).BlockValidation.QuickValidateBelowCheckpoint)
+
+			if tt.wantWarning {
+				require.Contains(t, warnings.String(), "WARN: setting "+oldKey+" is deprecated")
+				require.Contains(t, warnings.String(), "rename it to "+newKey)
+			} else {
+				require.NotContains(t, warnings.String(), oldKey)
+			}
+
+			if tt.removedValue != "" {
+				require.Contains(t, warnings.String(), "WARN: setting "+removedKey+" was removed and is ignored")
+				require.Contains(t, warnings.String(), newKey+" now decides")
+				require.Contains(t, warnings.String(), "it defaults to true, and setting it to false keeps full validation of those blocks")
+				require.Contains(t, warnings.String(), "except one that nets below the checkpoint")
+			} else {
+				require.NotContains(t, warnings.String(), removedKey)
+			}
+		})
+	}
 }

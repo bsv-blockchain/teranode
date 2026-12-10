@@ -4,7 +4,12 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"io/fs"
 	"net"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"testing/iotest"
@@ -13,6 +18,9 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/pkg/fileformat"
+	blobfile "github.com/bsv-blockchain/teranode/stores/blob/file"
+	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/jellydator/ttlcache/v3"
@@ -192,6 +200,140 @@ func TestBlockRetryDelay_BrokenDownloadIsRetried(t *testing.T) {
 			delay, ok := server.blockRetryDelay(hash, err)
 			require.True(t, ok)
 			require.Equal(t, tt.delay, delay)
+		})
+	}
+}
+
+// localCorruptSubtreeError returns the error a block-validation read of a corrupt subtree file in
+// this node's own store produces, wrapped as readSubtreeBoundToKey and the block path wrap it.
+func localCorruptSubtreeError(t *testing.T, contents func() []byte) error {
+	t.Helper()
+
+	ctx := context.Background()
+	dir := t.TempDir()
+
+	storeURL, err := url.Parse("file://" + dir)
+	require.NoError(t, err)
+
+	store, err := blobfile.New(ulogger.TestLogger{}, storeURL, options.WithBlobDeletionScheduler(noopBlobDeletionScheduler{}))
+	require.NoError(t, err)
+
+	key := chainhash.HashH([]byte("subtree"))
+	require.NoError(t, store.Set(ctx, key[:], fileformat.FileTypeSubtree, []byte("subtree-bytes")))
+
+	var subtreeFile string
+
+	require.NoError(t, filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && strings.HasSuffix(path, "."+string(fileformat.FileTypeSubtree)) {
+			subtreeFile = path
+		}
+
+		return err
+	}))
+	require.NotEmpty(t, subtreeFile)
+	require.NoError(t, os.WriteFile(subtreeFile, contents(), 0o600))
+
+	_, readErr := store.GetIoReader(ctx, key[:], fileformat.FileTypeSubtree)
+	require.Error(t, readErr)
+
+	return errors.NewServiceError("failed block validation BlockFound",
+		errors.NewStorageError("failed to get subtree %s", key.String(), readErr))
+}
+
+// corruptSubtreeContents are the ways a stored subtree file can be permanently unreadable.
+var corruptSubtreeContents = []struct {
+	name     string
+	contents func() []byte
+}{
+	{"truncated header", func() []byte { return []byte("abc") }},
+	{"unknown magic", func() []byte { return bytes.Repeat([]byte{0xff}, 64) }},
+	{"another file type's header", func() []byte {
+		header := fileformat.NewHeader(fileformat.FileTypeSubtreeMeta)
+
+		var buf bytes.Buffer
+		if err := header.Write(&buf); err != nil {
+			panic(err)
+		}
+
+		return append(buf.Bytes(), []byte("meta-bytes")...)
+	}},
+}
+
+// TestBlockRetryDelay_LocalCorruptBlobIsNotRetried pins that a block which failed on a corrupt
+// subtree file in this node's own store is not requeued. The file exists, so a retry skips the
+// fetch and reads the same bytes. Without the guard, the error's text matches the
+// network/malicious pair and its EOF cause matches isTransportFailure, so it was retried.
+func TestBlockRetryDelay_LocalCorruptBlobIsNotRetried(t *testing.T) {
+	for _, tt := range corruptSubtreeContents {
+		t.Run(tt.name, func(t *testing.T) {
+			server := newRetryTestServer(t, 3)
+
+			err := localCorruptSubtreeError(t, tt.contents)
+			require.True(t, errors.IsBlobCorrupt(err), "precondition: the store marks the file corrupt, got: %v", err)
+			require.True(t, errors.IsNetworkError(err) || errors.IsMaliciousResponseError(err),
+				"precondition: without the guard the text classifiers would retry it, got: %v", err)
+
+			_, ok := server.blockRetryDelay(&chainhash.Hash{1}, err)
+			require.False(t, ok)
+		})
+	}
+}
+
+// TestIsPeerFetchFailure_LocalCorruptBlobIsNotAPeerFailure pins the decision processBlockWithPriority
+// uses to walk alternative sources: a corrupt local blob is not a peer failure, because every
+// source would read the same file. The controls show a real fetch failure still is one. The call
+// site itself is pinned by TestProcessBlockWithPriority_LocalCorruptBlob_DoesNotWalkAlternatives.
+func TestIsPeerFetchFailure_LocalCorruptBlobIsNotAPeerFailure(t *testing.T) {
+	for _, tt := range corruptSubtreeContents {
+		t.Run(tt.name, func(t *testing.T) {
+			require.False(t, isPeerFetchFailure(localCorruptSubtreeError(t, tt.contents)))
+		})
+	}
+
+	require.True(t, isPeerFetchFailure(errors.NewNetworkError("eof")))
+	require.True(t, isPeerFetchFailure(errors.NewProcessingError("peer sent a malformed subtree")))
+	require.False(t, isPeerFetchFailure(errors.NewBlockInvalidError("bad block")))
+}
+
+// TestFinishProcessedBlock_RequeuesOnlyRetryableFailures pins the worker end of the retry
+// decision: a corrupt local blob is dropped, a network failure or a withheld (transient
+// incomplete) verdict is requeued after the fetch delay, and none is requeued past MaxRetries.
+func TestFinishProcessedBlock_RequeuesOnlyRetryableFailures(t *testing.T) {
+	initPrometheusMetrics()
+
+	transient := errors.NewServiceError("failed block validation BlockFound", errors.NewBlockIncompleteTransientError("block assembly may have removed the parent"))
+	require.True(t, errors.IsTransientBlockIncomplete(transient), "precondition: the worker receives the wrapped transient result")
+
+	tests := []struct {
+		name          string
+		err           error
+		priorAttempts int
+		wantQueued    bool
+	}{
+		{name: "corrupt local blob", err: localCorruptSubtreeError(t, corruptSubtreeContents[0].contents)},
+		{name: "network failure", err: errors.NewNetworkError("connection reset"), wantQueued: true},
+		{name: "withheld verdict", err: transient, wantQueued: true},
+		{name: "withheld verdict past MaxRetries", err: transient, priorAttempts: 1},
+	}
+
+	for i, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			server := newRetryTestServer(t, 1)
+			server.forkManager = NewForkManager(ulogger.TestLogger{}, server.settings)
+			server.processBlockNotify = ttlcache.New[chainhash.Hash, bool]()
+
+			hash := &chainhash.Hash{0xc1 + byte(i)}
+			if tc.priorAttempts > 0 {
+				server.blockRetryAttempts.Set(*hash, tc.priorAttempts, ttlcache.DefaultTTL)
+			}
+
+			server.finishProcessedBlock(0, processBlockFound{hash: hash, baseURL: "http://peer", priority: PriorityNearFork}, tc.err)
+			require.Equal(t, tc.wantQueued, server.blockPriorityQueue.Contains(*hash))
+
+			if tc.wantQueued {
+				item := server.blockPriorityQueue.hashIndex[*hash]
+				require.WithinDuration(t, item.lastRetryTime.Add(blockFetchRetryDelay), item.notBefore, time.Second)
+			}
 		})
 	}
 }

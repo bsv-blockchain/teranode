@@ -980,21 +980,6 @@ func TestCheckBlockIsInCurrentChain_GuardRaisedAfterTheCallersCheckIsSeen(t *tes
 	require.Equal(t, answeredBySQL, route)
 }
 
-// guardRecordingLogger records mainChainRebuilding at each Warnf, so a test can read the
-// guard from inside StoreBlock at a point after the INSERT.
-type guardRecordingLogger struct {
-	ulogger.TestLogger
-
-	s      *SQL
-	warned atomic.Bool
-	guard  atomic.Int32
-}
-
-func (l *guardRecordingLogger) Warnf(format string, args ...interface{}) {
-	l.guard.Store(l.s.mainChainRebuilding.Load())
-	l.warned.Store(true)
-}
-
 // TestStoreBlock_ExtendHoldsTheGuardOnlyOnForkedSetNodes pins the scope of the guard a
 // common extend raises. On a forked-set node it has to be held from before the INSERT,
 // because a row written true can still be classified onto a fork, and absence from the
@@ -1002,8 +987,8 @@ func (l *guardRecordingLogger) Warnf(format string, args ...interface{}) {
 // and the other on_main_chain readers take their flag-free walk while it is held, and those
 // nodes gain nothing from paying that on every block.
 //
-// The durable reservation DELETE runs after the INSERT and warns when it fails, so dropping
-// that table gives a deterministic look at the guard mid-call.
+// storedHook runs after the INSERT has committed, which gives a deterministic look at the guard
+// mid-call.
 func TestStoreBlock_ExtendHoldsTheGuardOnlyOnForkedSetNodes(t *testing.T) {
 	for _, useInMemory := range []bool{false, true} {
 		t.Run(fmt.Sprintf("useInMemoryChainCheck=%v", useInMemory), func(t *testing.T) {
@@ -1012,21 +997,25 @@ func TestStoreBlock_ExtendHoldsTheGuardOnlyOnForkedSetNodes(t *testing.T) {
 				st.BlockChain.ChainCheckShadowCompare = false
 			})
 
-			_, err := s.db.Exec(`DROP TABLE block_id_reservations`)
-			require.NoError(t, err)
+			var (
+				ran   atomic.Bool
+				guard atomic.Int32
+			)
 
-			logger := &guardRecordingLogger{s: s}
-			s.logger = logger
+			s.storedHook = func() {
+				guard.Store(s.mainChainRebuilding.Load())
+				ran.Store(true)
+			}
 
-			_, _, err = s.StoreBlock(context.Background(), block1, "")
+			_, _, err := s.StoreBlock(context.Background(), block1, "")
 			require.NoError(t, err)
-			require.True(t, logger.warned.Load(), "precondition: the failed reservation DELETE must warn mid-call")
+			require.True(t, ran.Load(), "precondition: the hook must run mid-call")
 			require.True(t, getOnMainChain(t, s, block1.Hash()[:]), "precondition: block1 is a common extend")
 
 			if useInMemory {
-				require.Equal(t, int32(1), logger.guard.Load(), "a forked-set node must hold the guard across an extend")
+				require.Equal(t, int32(1), guard.Load(), "a forked-set node must hold the guard across an extend")
 			} else {
-				require.Zero(t, logger.guard.Load(), "an extend must not send SQL-route readers to the flag-free walk")
+				require.Zero(t, guard.Load(), "an extend must not send SQL-route readers to the flag-free walk")
 			}
 		})
 	}

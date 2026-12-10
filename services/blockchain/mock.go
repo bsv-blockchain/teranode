@@ -11,6 +11,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/blob/storetypes"
 	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
 	"github.com/bsv-blockchain/teranode/stores/blockchain/options"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/stretchr/testify/mock"
 	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/emptypb"
@@ -416,8 +417,8 @@ func (m *Mock) SetState(ctx context.Context, key string, data []byte) error {
 }
 
 // SetBlockMinedSet mocks the SetBlockMinedSet method
-func (m *Mock) SetBlockMinedSet(ctx context.Context, blockHash *chainhash.Hash) error {
-	args := m.Called(ctx, blockHash)
+func (m *Mock) SetBlockMinedSet(ctx context.Context, blockHash *chainhash.Hash, minedSetGeneration uint64) error {
+	args := m.Called(ctx, blockHash, minedSetGeneration)
 	return args.Error(0)
 }
 
@@ -664,6 +665,128 @@ func (s *errorStoreGetBlockHeader) GetBlockHeader(ctx context.Context, h *chainh
 	return args.Get(0).(*model.BlockHeader), args.Get(1).(*model.BlockHeaderMeta), args.Error(2)
 }
 
+// OpenLaneLease mocks the OpenLaneLease method
+func (m *Mock) OpenLaneLease(ctx context.Context, holder string) (lane.LeaseID, lane.Grant, error) {
+	args := m.Called(ctx, holder)
+	if args.Error(2) != nil {
+		return lane.LeaseID{}, lane.Grant{}, args.Error(2)
+	}
+	return args.Get(0).(lane.LeaseID), args.Get(1).(lane.Grant), nil
+}
+
+// RenewLaneLease mocks the RenewLaneLease method
+func (m *Mock) RenewLaneLease(ctx context.Context, r lane.Renewal) (lane.RenewResult, error) {
+	args := m.Called(ctx, r)
+	if args.Error(1) != nil {
+		return lane.RenewResult{}, args.Error(1)
+	}
+	return args.Get(0).(lane.RenewResult), nil
+}
+
+// ReleaseLaneLease mocks the ReleaseLaneLease method
+func (m *Mock) ReleaseLaneLease(ctx context.Context, r lane.Release) (bool, error) {
+	args := m.Called(ctx, r)
+	return args.Bool(0), args.Error(1)
+}
+
+// LaneMapRows mocks the LaneMapRows method
+func (m *Mock) LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, error) {
+	args := m.Called(ctx, blockID)
+
+	rows, _ := args.Get(0).([]lane.MapRow)
+
+	return rows, args.Error(1)
+}
+
+// InsertLaneMapRows mocks the InsertLaneMapRows method
+func (m *Mock) InsertLaneMapRows(ctx context.Context, blockHash *chainhash.Hash, rows []lane.MapRow) error {
+	args := m.Called(ctx, blockHash, rows)
+
+	return args.Error(0)
+}
+
+// LaneMapRowsEndingAbove mocks the LaneMapRowsEndingAbove method
+func (m *Mock) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64, maxHeight uint32) ([]lane.BlockMapRow, error) {
+	args := m.Called(ctx, laneNum, above, maxHeight)
+
+	rows, _ := args.Get(0).([]lane.BlockMapRow)
+
+	return rows, args.Error(1)
+}
+
+// LaneHasRowsAtOrBelow mocks the LaneHasRowsAtOrBelow method
+func (m *Mock) LaneHasRowsAtOrBelow(ctx context.Context, laneNum uint8, maxHeight uint32) (bool, error) {
+	args := m.Called(ctx, laneNum, maxHeight)
+
+	return args.Bool(0), args.Error(1)
+}
+
+// InsertLaneFloors mocks the InsertLaneFloors method
+func (m *Mock) InsertLaneFloors(ctx context.Context, anchorHash *chainhash.Hash, lateRows uint64, floors []lane.Floor) error {
+	args := m.Called(ctx, anchorHash, lateRows, floors)
+
+	return args.Error(0)
+}
+
+// LaneLateRows mocks the LaneLateRows method
+func (m *Mock) LaneLateRows(ctx context.Context) (uint64, error) {
+	args := m.Called(ctx)
+
+	return args.Get(0).(uint64), args.Error(1)
+}
+
+// LaneFloorAnchors mocks the LaneFloorAnchors method
+func (m *Mock) LaneFloorAnchors(ctx context.Context, minAnchorHeight uint32) ([]lane.FloorAnchor, error) {
+	args := m.Called(ctx, minAnchorHeight)
+
+	anchors, _ := args.Get(0).([]lane.FloorAnchor)
+
+	return anchors, args.Error(1)
+}
+
+// LaneFloor mocks the LaneFloor method
+func (m *Mock) LaneFloor(ctx context.Context, laneNum uint8, anchorBlockID uint32) (*lane.StoredFloor, error) {
+	args := m.Called(ctx, laneNum, anchorBlockID)
+
+	floor, _ := args.Get(0).(*lane.StoredFloor)
+
+	return floor, args.Error(1)
+}
+
+// NewestLaneFloors mocks the NewestLaneFloors method
+func (m *Mock) NewestLaneFloors(ctx context.Context, belowHeight uint32) ([]lane.StoredFloor, error) {
+	args := m.Called(ctx, belowHeight)
+
+	floors, _ := args.Get(0).([]lane.StoredFloor)
+
+	return floors, args.Error(1)
+}
+
+// LaneMapRowsEndingAboveFloors mocks the LaneMapRowsEndingAboveFloors method
+func (m *Mock) LaneMapRowsEndingAboveFloors(ctx context.Context, bounds []lane.RowsAbove) ([]lane.BlockMapRow, error) {
+	args := m.Called(ctx, bounds)
+
+	rows, _ := args.Get(0).([]lane.BlockMapRow)
+
+	return rows, args.Error(1)
+}
+
+// LaneConversionFinished mocks the LaneConversionFinished method
+func (m *Mock) LaneConversionFinished(ctx context.Context) (bool, error) {
+	args := m.Called(ctx)
+
+	return args.Bool(0), args.Error(1)
+}
+
+// LaneCap mocks the LaneCap method
+func (m *Mock) LaneCap(ctx context.Context, target *chainhash.Hash, height uint32) (*lane.Cap, error) {
+	args := m.Called(ctx, target, height)
+
+	c, _ := args.Get(0).(*lane.Cap)
+
+	return c, args.Error(1)
+}
+
 type emptyStoreGetBlockHeader struct {
 	blockchain_store.MockStore
 }
@@ -789,8 +912,8 @@ func (m *mockStoreGetSetBlockIsMined) GetBlockIsMined(ctx context.Context, hash 
 	return args.Bool(0), nil
 }
 
-func (m *mockStoreGetSetBlockIsMined) SetBlockMinedSet(ctx context.Context, hash *chainhash.Hash) error {
-	args := m.Called(ctx, hash)
+func (m *mockStoreGetSetBlockIsMined) SetBlockMinedSet(ctx context.Context, hash *chainhash.Hash, expectedGeneration *uint64) error {
+	args := m.Called(ctx, hash, expectedGeneration)
 	return args.Error(0)
 }
 
@@ -1342,6 +1465,12 @@ func (m *Mock) ScheduleBlobDeletion(ctx context.Context, blobKey []byte, fileTyp
 // CancelBlobDeletion mocks the CancelBlobDeletion method
 func (m *Mock) CancelBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType) (bool, error) {
 	args := m.Called(ctx, blobKey, fileType, storeType)
+	return args.Bool(0), args.Error(1)
+}
+
+// ExtendBlobDeletion mocks the ExtendBlobDeletion method
+func (m *Mock) ExtendBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType, deleteAtHeight uint32) (bool, error) {
+	args := m.Called(ctx, blobKey, fileType, storeType, deleteAtHeight)
 	return args.Bool(0), args.Error(1)
 }
 

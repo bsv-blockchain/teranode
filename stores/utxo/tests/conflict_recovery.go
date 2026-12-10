@@ -447,7 +447,7 @@ func currentChainGuardFor(onChain ...uint32) utxo.CurrentChainGuard {
 // Conflicting but already owns its input, so the counter-conflicting walk returns the winner's own
 // descendants. Those descendants are mined later on the current chain. The forward operation must
 // leave them out, and still resolve the rest: the second winner takes its input from a mempool loser.
-func ConflictRecoveryConfirmedLoserNotDemoted(t *testing.T, db utxo.Store) {
+func ConflictRecoveryConfirmedLoserNotDemoted(t *testing.T, db utxo.Store, noParents bool) {
 	ctx := t.Context()
 	const winnerBlockID, descendantBlockID = uint32(601), uint32(602)
 
@@ -462,7 +462,11 @@ func ConflictRecoveryConfirmedLoserNotDemoted(t *testing.T, db utxo.Store) {
 	d := crashSpendTx(t, w1, 80000)
 	e := crashSpendTx(t, d, 70000)
 	for _, tx := range []*bt.Tx{w1, d, e} {
-		_, _, err := db.SpendAndCreate(ctx, tx, 2)
+		var options []utxo.CreateOption
+		if noParents && tx == w1 {
+			options = append(options, utxo.WithSkipExtendedInputs(true))
+		}
+		_, _, err := db.SpendAndCreate(ctx, tx, 2, options...)
 		require.NoError(t, err)
 	}
 	_, _, err := db.SetConflicting(ctx, []chainhash.Hash{*w1.TxIDChainHash()}, true)
@@ -654,7 +658,8 @@ func ConflictRecoveryForeignLock(t *testing.T, db utxo.Store) {
 	_, _, err = db.SpendAndCreate(ctx, winner, 2, utxo.WithCreateOnly(), utxo.WithConflicting(true))
 	require.NoError(t, err)
 	require.NoError(t, db.SetLocked(ctx, []chainhash.Hash{*other.TxIDChainHash()}, true))
-	t.Cleanup(func() { _ = db.SetLocked(ctx, []chainhash.Hash{*other.TxIDChainHash()}, false) })
+	// t.Context() is cancelled before Cleanup runs, so the unlock needs its own context.
+	t.Cleanup(func() { _ = db.SetLocked(context.Background(), []chainhash.Hash{*other.TxIDChainHash()}, false) })
 
 	winners := []chainhash.Hash{*winner.TxIDChainHash()}
 	losers, _, err := utxo.ProcessConflicting(ctx, db, 3, chainhash.Hash{}, winners, nil, utxo.NoAncestryGuard)
@@ -1393,6 +1398,7 @@ func ConflictRecoveryReverseThenReadd(t *testing.T, db utxo.Store) {
 		require.NoError(t, err, "move back %d", round+1)
 		require.Equal(t, loser.TxIDChainHash(), crashSpender(t, ctx, db, parent))
 		require.True(t, crashConflicting(t, ctx, db, winner.TxIDChainHash()))
+		require.False(t, crashLocked(t, ctx, db, parent.TxIDChainHash()), "add and move back must leave no lock on the parent %d", round+1)
 
 		r, err := db.LoadConflictRecovery(ctx, forward.IntentID())
 		require.NoError(t, err)
@@ -1413,6 +1419,38 @@ func ConflictRecoveryReverseThenReadd(t *testing.T, db utxo.Store) {
 	_, _, err = utxo.ProcessConflicting(ctx, db, 3, block, winners, nil, utxo.NoAncestryGuard)
 	require.NoError(t, err, "final add")
 	require.Equal(t, winner.TxIDChainHash(), crashSpender(t, ctx, db, parent))
+}
+
+// ConflictRecoveryReverseKeepsForeignLock checks that moving a block back leaves alone a lock on
+// the demoted transaction's parent that the move did not take. Block validation locks a record
+// it creates until the block is mined, and a reorg can move back a block whose winner spends
+// that record. The move must swap the spender and leave the lock to the holder that set it.
+func ConflictRecoveryReverseKeepsForeignLock(t *testing.T, db utxo.Store) {
+	ctx := t.Context()
+	parent := crashParentTx(0xd4)
+	_, _, err := db.SpendAndCreate(ctx, parent, 1, utxo.WithCreateOnly())
+	require.NoError(t, err)
+	loser := crashSpendTx(t, parent, 80000)
+	_, _, err = db.SpendAndCreate(ctx, loser, 2)
+	require.NoError(t, err)
+	winner := crashSpendTx(t, parent, 70000)
+	_, _, err = db.SpendAndCreate(ctx, winner, 2, utxo.WithCreateOnly(), utxo.WithConflicting(true))
+	require.NoError(t, err)
+
+	block := chainhash.HashH([]byte("reverse-keeps-foreign-lock-block"))
+	winners := []chainhash.Hash{*winner.TxIDChainHash()}
+	_, _, err = utxo.ProcessConflicting(ctx, db, 3, block, winners, nil, utxo.NoAncestryGuard)
+	require.NoError(t, err)
+	require.Equal(t, winner.TxIDChainHash(), crashSpender(t, ctx, db, parent))
+
+	require.NoError(t, db.SetLocked(ctx, []chainhash.Hash{*parent.TxIDChainHash()}, true))
+	// t.Context() is cancelled before Cleanup runs, so the unlock needs its own context.
+	t.Cleanup(func() { _ = db.SetLocked(context.Background(), []chainhash.Hash{*parent.TxIDChainHash()}, false) })
+
+	_, _, err = utxo.ReverseProcessConflicting(ctx, db, 3, block, winners)
+	require.NoError(t, err)
+	require.Equal(t, loser.TxIDChainHash(), crashSpender(t, ctx, db, parent))
+	require.True(t, crashLocked(t, ctx, db, parent.TxIDChainHash()), "the move back must not release a lock it did not take")
 }
 
 // countPendingScans wraps a real store and counts the scans of the whole WAL.

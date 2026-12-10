@@ -58,6 +58,8 @@ All metrics are CounterVec type with labels: `function` (handler function name),
 | `teranode_blockassembly_block_assembler_get_mining_candidate` | Counter   | Number of calls to GetMiningCandidate in the block assembler                     |
 | `teranode_blockassembly_block_assembler_candidate_time_clock_skew` | Counter | Mining-candidate polls refused because the parent's median-time-past floor is above the two-hour future bound, so no valid block timestamp exists; a non-zero rate means the local clock is far behind the network and block production has stopped |
 | `teranode_blockassembly_subtree_stored`                       | Histogram | Histogram of subtree stored duration in block assembler                          |
+| `teranode_blockassembly_subtree_store_failed_total`           | Counter   | Subtree stores reported failed, whatever the cause; a request counts once         |
+| `teranode_blockassembly_late_announcement_dropped_total`      | Counter   | Announcements of a stored subtree given up because the notification sender did not take them within a minute; nothing records them, so the subtree is not announced |
 | `teranode_blockassembly_transactions`                         | Gauge     | Number of transactions currently in the block assembler subtree processor        |
 | `teranode_blockassembly_queued_transactions`                  | Gauge     | Number of transactions currently queued in the block assembler subtree processor |
 | `teranode_blockassembly_subtrees`                             | Gauge     | Number of subtrees currently in the block assembler subtree processor            |
@@ -100,6 +102,8 @@ All metrics are CounterVec type with labels: `function` (handler function name),
 | `teranode_blockassembly_coinbase_divergence_total`                        | CounterVec   | Coinbase-divergence events by outcome (label: `outcome`); every detection records exactly one follow-up outcome, so `detected == repaired + no_gap + escalated + aborted` |
 | `teranode_blockassembly_conflict_intents_pending`                         | Gauge        | Number of pending conflict-resolution WAL intents found at startup (interrupted ProcessConflicting/ReverseProcessConflicting operations awaiting replay) |
 | `teranode_blockassembly_conflict_intent_replay_total`                     | CounterVec   | Total conflict-resolution WAL intent replays at startup, by result (label: `result`) |
+| `teranode_blockassembly_subtree_store_step_seconds` | HistogramVec | Wall time of each step of storing a subtree: meta_build, meta_write, subtree_write (label: `step`) |
+| `teranode_blockassembly_last_mining_candidate_timestamp_seconds` | Gauge | Unix time at which block assembly last served a mining candidate |
 
 ## Blockchain Service Metrics
 
@@ -206,6 +210,7 @@ CounterVec and HistogramVec metrics use labels: `peer_id`, `success`, `error_typ
 | `teranode_blockvalidation_fork_average_lifetime_seconds`     | Gauge        | Average lifetime of active forks in seconds                      |
 | `teranode_blockvalidation_queue_skip_count`                  | Histogram    | Number of times blocks were skipped before processing            |
 | `teranode_blockvalidation_queue_wait_seconds`                | Histogram    | Time blocks spend in queue before processing                     |
+| `teranode_blockvalidation_revert_subtree_corrupt_total` | Counter | Times the invalid-block revert skipped a subtree with no usable copy, at least one corrupt; counted again on each revert attempt; non-zero needs manual repair (see the block validation service docs) |
 | `teranode_blockvalidation_outpoint_only_blocks_total` | Counter | Blocks that entered the below-checkpoint outpoint-only fast path, counted once on entry; a block that later falls back to normal validation is still counted |
 | `teranode_blockvalidation_quick_commit_add_block_seconds` | Histogram | AddBlock duration in the quick-validation commit tail |
 | `teranode_blockvalidation_quick_commit_unlock_seconds` | Histogram | Unlock pass duration in the quick-validation commit tail |
@@ -217,6 +222,7 @@ CounterVec and HistogramVec metrics use labels: `peer_id`, `success`, `error_typ
 |-----------------------------------------|---------|-------------------------------|------------------------------------------------------------------------------------------------------------------------------------------|
 | `teranode_p2p_publish_blocked_total`     | Counter | `topic`, `fsm_state`, `stage` | Outbound P2P messages suppressed by the per-FSM-state allow-list; `stage="precheck"` is an expected skip, `stage="chokepoint"` is a publish that leaked past the pre-checks |
 | `teranode_p2p_websocket_notifications_dropped_total` | Counter | `type` | WebSocket notifications dropped because the shared notification channel was full, by notification type (`block`, `subtree`, `node_status`) |
+| `teranode_p2p_blockchain_notifications_dropped_total` | Counter | `queue`, `type`, `reason` | Blockchain notifications the p2p subscription listener lost; `queue` is `peer-failure` or `announcement`, `type` is the notification type, `reason` is `queue_full` (the worker queue was full) or `timeout` (an announcement failed after its 30 s bound passed) |
 | `teranode_p2p_websocket_clients_evicted_total` | Counter | | WebSocket clients evicted from the broadcast fan-out because their send buffer was full when a broadcast reached them |
 | `teranode_p2p_connected_peers`           | Gauge   | -                             | Number of peers currently connected to this node over the p2p network (directly connected only, matching `node_status.connected_peers_count`) |
 | `teranode_p2p_ban_events_total`          | Counter | `reason`                      | Total number of peer ban events; `reason` is one of `protocol_violation`, `invalid_subtree`, `invalid_block`, `spam`, `operator_ban` (BanPeer RPC), or `unknown` |
@@ -275,7 +281,7 @@ The download gauges and the `download_*_total` counters are published from the 3
 | `teranode_legacy_netsync_blocks_owed` | Gauge | Blocks asked of peers and not yet delivered, every peer together, including blocks arriving now |
 | `teranode_legacy_netsync_header_cache_heights` | Gauge | Heights the headers-first header cache names, the header run the download pass picks blocks from below the last checkpoint |
 | `teranode_legacy_netsync_bytes_ahead` | Gauge | Block bytes held ahead of the chain, parked plus arriving, which the download measures against `park_backstop_bytes` |
-| `teranode_legacy_netsync_park_backstop_bytes` | Gauge | The `bytes_ahead` figure at which no block further ahead is asked for until the chain catches up; a constant (100 GiB) |
+| `teranode_legacy_netsync_park_backstop_bytes` | Gauge | The `bytes_ahead` figure at which the download pass asks for no block further ahead until the chain catches up (blocks announced above the last checkpoint bypass it): `legacy_parkBackstopBytes`, 100 GiB by default. Set when the download loop starts and on each report tick |
 | `teranode_legacy_netsync_download_received_bytes_total` | Counter | Block body bytes read off the wire |
 | `teranode_legacy_netsync_download_duplicate_copies_drained_total` | Counter | Block copies drained unwritten because another copy of the same block was converting |
 | `teranode_legacy_netsync_download_duplicate_copies_converted_total` | Counter | Block copies converted in full for a block already parked |
@@ -357,6 +363,14 @@ The download gauges and the `download_*_total` counters are published from the 3
 | `teranode_subtreevalidation_cached_subtree_conflict_probes_total` | Counter | Transactions of already-cached subtrees whose conflicting flag was read from the UTXO store during block blessing. Scales with transactions per block |
 | `teranode_subtreevalidation_peer_subtree_admission_wait` | Histogram | Seconds a peer subtree waited for a `subtreevalidation_peerSubtreeConcurrency` slot |
 | `teranode_subtreevalidation_peer_subtree_admission_waiting` | Gauge | Peer subtrees waiting for a `subtreevalidation_peerSubtreeConcurrency` slot |
+| `teranode_subtreevalidation_block_missing_subtrees_total` | Counter | Number of subtrees that a block listed and the node did not hold |
+| `teranode_subtreevalidation_block_missing_subtrees_outstanding` | Gauge | Number of missing block subtrees still being fetched and validated |
+
+## UTXO Persister Service Metrics
+
+| Metric                                                  | Type  | Description |
+|---------------------------------------------------------|-------|-------------|
+| `teranode_utxopersister_liveness_heartbeat_age_seconds` | Gauge | Seconds since the main loop last beat its liveness heartbeat (0 before the loop's first beat and once the service is stopping); until the service starts stopping, the value `utxoPersister_livenessStallTimeout` is compared against |
 
 ## Validator Service Metrics
 
@@ -394,12 +408,16 @@ The download gauges and the `download_*_total` counters are published from the 3
 | `teranode_validator_held_limit_shed_transactions` | Counter   | Number of Kafka transactions refused because block assembly holds `blockassembly_maxTransactionsInMemory` transactions, shed by the validator before the UTXO store or refused by block assembly. They are valid and are not counted as invalid; see `teranode_validator_shed_dropped_total` for the drops |
 | `teranode_validator_handoff_deadline_total`        | Counter   | Number of block assembly handoffs that hit the validator's own handoff deadline, so the shed was neither classified nor unwound. Recurring values suggest `blockassembly_queueFullWaitTimeout` differs between this process and block assembly |
 | `teranode_validator_existing_tx_locked_unmined_total` | Counter | Number of resubmits that found an existing transaction record locked, unmined and not conflicting. Causes include a conflict resolution in flight, an interrupted submission and a block-context transaction left outside the template by a queue shed |
+| `teranode_validator_dah_grace_blessed_total` | Counter | Number of transactions accepted without re-validation because their parent record was gone and they are mined on the current chain |
+| `teranode_validator_dah_grace_fault_total` | Counter | Number of DAH-evicted-parent grace decisions aborted by a store or blockchain fault, by `stage` (`meta_read`, `chain_check`). The validator still returns missing-parent, with the node fault (STORAGE_ERROR or SERVICE_UNAVAILABLE) wrapped inside it. A non-zero value means the UTXO store or the blockchain service failed, so check them |
 | `teranode_validator_kafka_backpressure_paused`     | Gauge     | 1 while the backpressure controller has the tx Kafka consumer paused, 0 otherwise |
+| `teranode_validator_kafka_checkpoint_paused` | Gauge | 1 while the unmined transaction gate has the tx Kafka consumer paused because the best height cannot be read, 0 otherwise |
 | `teranode_validator_kafka_backpressure_pause_total`  | Counter | Number of pause transitions made by the backpressure controller               |
 | `teranode_validator_kafka_backpressure_resume_total` | Counter | Number of resume transitions, including fail-open and max-pause resumes       |
 | `teranode_validator_kafka_backpressure_paused_seconds_total` | Counter | Total seconds the tx consumer has spent paused by the controller      |
 | `teranode_validator_kafka_backpressure_pause_seconds` | Gauge   | Seconds the current backpressure pause has run, with a `cause` label of `age`, `fill` or `held`, and 0 once the consumer resumes. A pause caused only by the held transaction count is exempt from `validator_kafkaBackpressureMaxPause` and ends at the retention of the validator transaction topic, so alert on a long `held` value well before that |
 | `teranode_validator_kafka_backpressure_read_errors` | Gauge    | Current consecutive queue-stats read-error streak (resets to 0 on a good read) |
+| `teranode_validator_existing_tx_total` | Counter | Number of transactions skipped because the UTXO store already holds them |
 
 ## TxMetaCache Service Metrics
 
@@ -418,7 +436,23 @@ The download gauges and the `download_*_total` counters are published from the 3
 | `teranode_tx_meta_cache_current_gen_entries`  | Gauge | Number of entries in the current generation of the tx meta cache |
 | `teranode_tx_meta_cache_previous_gen_entries` | Gauge | Number of valid entries from the previous generation in the tx meta cache |
 | `teranode_tx_meta_cache_lane_waits`           | Gauge | Number of times a `lockfree` cache writer found every lane busy; should stay 0 |
+| `teranode_tx_meta_cache_bytes`                | Gauge | Bytes of the cache capacity that hold entries: the ring position (the full ring after the first wrap) on the ring backends, entries x 320 on `pointer`, bytes written since reset (capped at the ring size) on `lockfree`. Updated every 5 s |
+| `teranode_tx_meta_cache_capacity_bytes`       | Gauge | Usable capacity that `teranode_tx_meta_cache_bytes` is measured against: chunk ring size on the ring backends, ring slots x 320 on `pointer`, lane ring size on `lockfree`. Fill = bytes / capacity_bytes |
 | `teranode_tx_meta_cache_tombstoned_writes_evicted_total` | Counter | Writes of a tx demoted to conflicting that were dropped, or evicted right after landing when the demotion arrived during the write: a txmeta ADD consumed after the demotion's DELETE (they travel on different partitions), or a read-through write whose store read raced the demotion. Non-zero means the race happened and was absorbed |
+
+## Blob Store Metrics
+
+The metered blob store wrapper records these metrics for each store. The `store` label names the store: `tx`, `subtree`, `temp`, `block` or `block_persister`.
+
+| Metric Name | Type | Description |
+|-------------|------|-------------|
+| `teranode_blob_reads_total` | CounterVec | Number of read calls to a blob store (`Exists`, `Get` and `GetIoReader`), by `store` |
+| `teranode_blob_writes_total` | CounterVec | Number of write calls to a blob store (`Set`, `SetFromReader`, `SetDAH` and `Del`), by `store`. A committed pending file counts as one write |
+| `teranode_blob_errors_total` | CounterVec | Number of blob store calls that failed, by `store`. Not-found results, cancelled calls and blobs that already exist are not counted |
+| `teranode_blob_read_duration_seconds` | HistogramVec | Duration of blob store read calls in seconds, by `store`. `GetIoReader` measures the time to open the reader |
+| `teranode_blob_write_duration_seconds` | HistogramVec | Duration of blob store write calls in seconds, by `store`. `SetFromReader` includes the time to read the source |
+| `teranode_blob_file_stale_temp_files_removed_total` | Counter | Temp files older than an hour removed by the file blob store's sweep at open |
+| `teranode_blob_file_stale_temp_bytes_removed_total` | Counter | Bytes of temp files older than an hour removed by the file blob store's sweep at open |
 
 ## Aerospike Service Metrics
 
@@ -435,6 +469,7 @@ CounterVec metrics use labels: `function` (function name), `error` (error type).
 | `teranode_aerospike_txmeta_set_mined_batch_n`     | Counter    | Number of txmeta set_mined_batch txs done to aerospike map      |
 | `teranode_aerospike_txmeta_set_mined_batch_err_n` | Counter    | Number of txmeta set_mined_batch txs errors to aerospike map    |
 | `teranode_aerospike_expired_preservation_restore_failed` | Counter | Expired preservations whose master could not be restored after a failed child DAH follow-up |
+| `teranode_aerospike_external_output_reads` | CounterVec | External parents the outpoint lookup read from the blob store, by label `path`: `whole` (every whole read, the fallbacks below included), `indexed` (a 2.0 file read by position), `indexed_reread_whole` (read whole after the record could not confirm what was read by position) and `indexed_fault_whole` (read whole after the 2.0 file could not be read by position). The labels overlap, so they do not add up to the reads made. |
 | `teranode_aerospike_longest_chain_restore_failed` | Counter | Longest-chain DAH updates whose master could not be restored after a failed pagination-record write |
 | `teranode_aerospike_utxo_get`                     | Counter    | Number of utxo get calls done to aerospike                      |
 | `teranode_aerospike_utxo_spend`                   | Counter    | Number of utxo spend calls done to aerospike                    |
@@ -447,6 +482,7 @@ CounterVec metrics use labels: `function` (function name), `error` (error type).
 | `teranode_aerospike_utxo_spend_batch_size`        | Histogram  | Size of utxo spend batch                                        |
 | `teranode_aerospike_get_external`                 | Histogram  | Duration of getting an external transaction from the blob store |
 | `teranode_aerospike_set_external`                 | Histogram  | Duration of setting an external transaction to the blob store   |
+| `teranode_aerospike_unmined_missing_external_skipped` | Counter | Unmined transactions left out of block assembly's unmined load (start, reload, reset) because their record is external and the blob store has no file for it. Only with `blockassembly_onRestartValidateParentChain` and `blockassembly_onRestartRemoveInvalidParentChainTxs` on; otherwise the load fails on the record |
 | `teranode_aerospike_txmeta_get_counter_conflicting` | Histogram  | Duration of getting counter conflicting transactions from the blob store |
 | `teranode_aerospike_txmeta_get_conflicting`        | Histogram  | Duration of getting conflicting transactions from the blob store |
 
@@ -479,8 +515,13 @@ CounterVec metrics use labels: `function` (function name), `error` (error type).
 | `teranode_subtreeprocessor_transaction_map_duration`     | Histogram | Duration of creating transaction map in subtree processor         |
 | `teranode_subtreeprocessor_remove_tx`                    | Histogram | Duration of removing tx in subtree processor                      |
 | `teranode_subtreeprocessor_reset`                        | Histogram | Duration of resetting subtree processor                           |
+| `teranode_subtreeprocessor_reorg_tip_to_start_seconds`    | Histogram | Time from the start of the block-announcement pass behind a fork reorg to the processor starting it, the processor's queue wait included. One pass can run several moves, so a fork reorg after an earlier catch-up or reset in the same pass also counts that earlier work. Not a phase of `reorg_phase_seconds`: those add up to the reorg's own total, and this wait comes before it |
 | `teranode_subtreeprocessor_dynamic_subtree_size`         | Gauge     | Size of the dynamic subtree in the subtree processor              |
 | `teranode_subtreeprocessor_blockmaxsize_resizes`         | Counter   | Number of times the queued subtrees were re-chunked because the first one exceeded `blockmaxsize`. A resize lasts for one block, so a count that rises every block means the queue is rebuilt and stored again each block |
 | `teranode_subtreeprocessor_current_state`                | Gauge     | Current state of the subtree processor                           |
 | `teranode_subtreeprocessor_oversize_batch_admitted_total` | Counter  | Number of client batches that exceeded the normalized `blockassembly_maxQueueItems` and were admitted alone onto an empty queue, so the ceiling is transiently exceeded by one batch rather than that client wedging forever. **Any** non-zero value means a client's batch size is above this pod's normalized cap and the cross-pod sizing guidance in the `blockassembly_maxQueueItems` longdesc has not been applied |
 | `teranode_subtreeprocessor_txmeta_delete_dropped_total` | Counter | Txmeta cache DELETEs for txs demoted to conflicting that block assembly dropped because the txmeta producer buffer was full or stopped. Each one can leave subtree validation caching that tx as non-conflicting until the cache rotates it out, so alert on any increase |
+| `teranode_subtreeprocessor_late_mined_dropped_total` | Counter | Handed-off transactions dropped, on arrival or when placed, because a block applied within `blockassembly_minedTxSetRetention`, plus any double-spend window, already mined them. Each one would otherwise have gone back into block assembly |
+| `teranode_subtreeprocessor_reorg_phase_seconds` | HistogramVec | Wall time of each phase of a fork reorg (op=reorgBlocks), reset (op=reset) or the fast path's drain after a reorg (op=reorgDrain, phase `fast_drain`) (labels: `op`, `phase`). `after_last_phase` is recorded only when the operation failed, and is the time spent in the phase that failed |
+| `teranode_subtreeprocessor_reorg_fast_path_declined_total` | CounterVec | Fork reorgs the in-place fast path (`blockassembly_reorgFastPath`) declined before changing anything; the reorg then runs on the slow path. `reason` is one of `back_blocks`, `empty_forward_block`, `tx_era`, `dropped_txs`, `read_failed`, `invalid_block`, `conflicting_back`, `tx_map_length`, `memory`, `journal`, `coinbase_children`, `conflicting_forward`, `remove_map_overlap`, `suppressed_not_pending`, `hits_exceed_survivors`, `d1_spends_pending`. Watch it before turning the fast path on |
+| `teranode_subtreeprocessor_reorg_fast_path_applied_total` | Counter | Fork reorgs the in-place fast path applied |

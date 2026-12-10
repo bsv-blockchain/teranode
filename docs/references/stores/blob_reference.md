@@ -150,8 +150,8 @@ The service exposes the following HTTP endpoints:
 - `GET /health`: Check the health status of the service.
 - `HEAD /blob/{key}.{fileType}`: Check if a blob exists.
 - `GET /blob/{key}.{fileType}`: Retrieve a blob (supports Range headers for partial content).
-- `POST /blob/{key}.{fileType}`: Store a blob; replaces an existing one only for an authenticated request that sets `allowOverwrite=true`.
-- `PATCH /blob/{key}.{fileType}`: Set the delete-at-height (DAH) value for a blob via `dah` query parameter.
+- `POST /blob/{key}.{fileType}`: Store a blob; replaces an existing one only for an authenticated request that sets `allowOverwrite=true`. `formatVersion=2` writes the 2.0 header, which only `tx` and `outputs` files have; any other version, or a file type without a 2.0 header, is refused with 400.
+- `PATCH /blob/{key}.{fileType}`: Set the delete-at-height (DAH) value for a blob via `dah` query parameter. With `extendDah` instead, the request only moves a scheduled deletion later and never schedules one; it wins over `dah` if both are sent.
 - `DELETE /blob/{key}.{fileType}`: Delete a blob.
 
 Note: `{key}` is a base64-encoded blob identifier and `{fileType}` is the file extension corresponding to the blob type.
@@ -220,6 +220,8 @@ The service can be configured with various options through the `options.StoreOpt
 - Shutdown timeout: 5 seconds
 
 Query parameters are automatically converted to `options.FileOption` using `options.QueryToFileOptions()` for per-request configuration.
+
+The `filename` query parameter is untrusted input and is validated by `options.ValidateFilename()` before any backend sees it. It must be a single portable basename: non-empty, at most 255 bytes, not `.` or `..`, and free of slashes, backslashes, NUL bytes, colons and percent-encoded separators. Requests that fail this check receive `400 Bad Request`; for `POST`, `PATCH` and `DELETE` the check runs after the token check, so an unauthenticated mutation is refused with `401` first. The file and S3 backends apply the same rule to `WithFilename` internally, and the S3 backend additionally verifies that the final object key stays under the configured `subDirectory`.
 
 ## Streaming Write Safety (SetFromReader)
 

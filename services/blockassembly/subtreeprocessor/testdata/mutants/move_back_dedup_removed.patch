@@ -1,0 +1,18 @@
+diff --git a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
+--- a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
++++ b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
+@@ -7101,13 +7101,13 @@ func (stp *SubtreeProcessor) moveBackBlockBulkBuild(ctx context.Context, block *
+ 				}
+ 
+ 				_, wasSet[i] = stp.currentTxMap.SetIfNotExistsAt(hash, flatInpoints[i], position)
+ 			}
+ 		}
+ 		for i, set := range wasSet {
+-			if !set {
++			if !set && false { // mutant: keep every lost-block node, also the ones already pending
+ 				// Already pending: it keeps its pending position, and a child of it waits there.
+ 				if held == nil {
+ 					held = newHeldChildren()
+ 				}
+ 
+ 				held.keep(flatHashes[i])

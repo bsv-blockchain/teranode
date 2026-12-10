@@ -8,6 +8,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/util/lane"
 )
 
 // recordMinedSQL records that one block contains each listed transaction: one containment row
@@ -61,6 +62,32 @@ SELECT k.txid, $3::int, $4::int, $5::int, p.created_height, p.size_in_bytes, p.f
    ORDER BY pri LIMIT 1 OFFSET 0
  ) AS p
 ON CONFLICT (txid, mined_height, block_id) DO NOTHING`
+
+// recordMinedLaneSQL is recordMinedSQL carrying lane_position, for a database that has the column.
+var recordMinedLaneSQL = laneStatement(recordMinedSQL,
+	"created_at, flags)\nSELECT k.txid", "created_at, flags, lane_position)\nSELECT k.txid",
+	"p.tx_inpoints, p.locktime, p.created_at, p.flags\n", "p.tx_inpoints, p.locktime, p.created_at, p.flags, p.lane_position\n",
+	"i.created_at, i.flags\n", "i.created_at, i.flags, i.lane_position\n",
+	"m.created_at, m.flags\n", "m.created_at, m.flags, m.lane_position\n",
+)
+
+// recordMinedLaneParentSQL is recordMinedLaneSQL also copying parent_lane_positions beside the
+// inpoints, for a database with that column (Store.laneParentColumn).
+var recordMinedLaneParentSQL = laneStatement(recordMinedLaneSQL,
+	"created_at, flags, lane_position)\nSELECT k.txid", "created_at, flags, lane_position, parent_lane_positions)\nSELECT k.txid",
+	"p.tx_inpoints, p.locktime, p.created_at, p.flags, p.lane_position\n", "p.tx_inpoints, p.locktime, p.created_at, p.flags, p.lane_position, p.parent_lane_positions\n",
+	"i.created_at, i.flags, i.lane_position\n", "i.created_at, i.flags, i.lane_position, i.parent_lane_positions\n",
+	"m.created_at, m.flags, m.lane_position\n", "m.created_at, m.flags, m.lane_position, m.parent_lane_positions\n",
+)
+
+// recordMinedForm is the recordMined statement for this database's lane columns.
+func (s *Store) recordMinedForm() string {
+	if s.laneParentColumn {
+		return recordMinedLaneParentSQL
+	}
+
+	return s.laneForm(recordMinedSQL, recordMinedLaneSQL)
+}
 
 // clearMarkerSQL clears the unmined marker of every listed identity row, because the caller
 // has said a block on the longest chain contains the transaction. A transaction with no
@@ -162,9 +189,10 @@ func releaseLocksOnMine(ctx context.Context, q querier, txids [][]byte, floor in
 }
 
 // releaseUTXOLocks clears the locked bit on the UTXOs of the transactions releaseLocksOnMine
-// released, through setLockedSQL, which also covers every containment row they have at or above
-// the floor, including the one this mine inserted. Nothing is run when nothing was locked, so a
-// block whose transactions were all released by the two-phase commit pays no UTXO probe.
+// released, through setLockedSQL, after setLockedMinedSQL, which covers every containment row
+// they have at or above the floor, including the one this mine inserted. Nothing is run when
+// nothing was locked, so a block whose transactions were all released by the two-phase commit
+// pays no UTXO probe.
 func releaseUTXOLocks(ctx context.Context, q querier, txids [][]byte, floor int32) error {
 	if len(txids) == 0 {
 		return nil
@@ -180,7 +208,11 @@ func releaseUTXOLocks(ctx context.Context, q querier, txids [][]byte, floor int3
 		his = append(his, Pack(txid, ^uint32(0)))
 	}
 
-	if _, err := q.Exec(ctx, setLockedSQL, leaves, txids, los, his, false, FlagLocked, floor); err != nil {
+	if _, err := q.Exec(ctx, setLockedMinedSQL, txids, false, FlagLocked, floor); err != nil {
+		return errors.NewStorageError("[utxoset][SetMinedMulti] release containment lock", err)
+	}
+
+	if _, err := q.Exec(ctx, setLockedSQL, leaves, txids, los, his, false, FlagLocked); err != nil {
 		return errors.NewStorageError("[utxoset][SetMinedMulti] release UTXO lock", err)
 	}
 
@@ -299,10 +331,19 @@ func (s *Store) SetMinedMulti(ctx context.Context, hashes []*chainhash.Hash,
 		return nil, err
 	}
 
-	out, err := s.minedIDsByTxid(ctx, txids, floor)
+	// At shadow the read-back also reads each record's own lane position, for block validation's
+	// lanes membership check.
+	var lanes map[chainhash.Hash]uint64
+	if info.LanePositions != nil && s.laneColumn {
+		lanes = make(map[chainhash.Hash]uint64, len(txids))
+	}
+
+	out, err := s.readMinedIDs(ctx, txids, floor, lanes)
 	if err != nil {
 		return nil, err
 	}
+
+	defer answerMinedLanes(info.LanePositions.Batch(utxo.MinedLaneRouteUtxoset), hashes, lanes)
 
 	// A success below the fence that inserted nothing reports the submitted block id for every
 	// hash, or the caller's coverage check (model/update-tx-mined.go) would count a gap and the
@@ -352,6 +393,35 @@ func (s *Store) SetMinedMulti(ctx context.Context, hashes []*chainhash.Hash,
 	}
 
 	return out, nil
+}
+
+// answerMinedLanes records into b, at shadow, what the read-back found for each asked transaction's
+// own lane position: a position, none (lane.None), or nothing for a transaction the read-back did
+// not find, one answerMinedLongAgo or the quiet outcome answers, and for every transaction on a
+// database without the lane column (lanes nil).
+func answerMinedLanes(b *utxo.MinedLaneBatch, hashes []*chainhash.Hash, lanes map[chainhash.Hash]uint64) {
+	if b == nil {
+		return
+	}
+
+	defer b.Flush()
+
+	for _, h := range hashes {
+		if h == nil {
+			continue
+		}
+
+		position, read := lanes[*h]
+
+		switch {
+		case !read:
+			b.Unanswered()
+		case position == lane.None:
+			b.NoPosition()
+		default:
+			b.Position(position)
+		}
+	}
 }
 
 // answerMinedLongAgo answers for transactions SetMinedMulti found neither an identity row nor a
@@ -500,7 +570,7 @@ func (s *Store) recordMined(ctx context.Context, txids [][]byte, info utxo.Mined
 
 	for _, g := range leafGroups(txids) {
 		if insert {
-			if _, err := dbTx.Exec(ctx, recordMinedSQL, g.leaf, g.txids,
+			if _, err := dbTx.Exec(ctx, s.recordMinedForm(), g.leaf, g.txids,
 				int32(info.BlockHeight), int32(info.BlockID), int32(info.SubtreeIdx), floor); err != nil { //nolint:gosec // heights and ids fit
 				return false, errors.NewStorageError("[utxoset][SetMinedMulti] record mined", err)
 			}
@@ -829,7 +899,27 @@ SELECT k.txid, m.block_id
 //
 // A transaction with no containment row at or above the floor is absent from the answer.
 func (s *Store) minedIDsByTxid(ctx context.Context, txids [][]byte, floor int32) (map[chainhash.Hash][]uint32, error) {
-	rows, err := s.pool.Query(ctx, minedIDsByTxidSQL, txids, floor)
+	return s.readMinedIDs(ctx, txids, floor, nil)
+}
+
+// minedIDsByTxidLaneSQL is minedIDsByTxidSQL also reading each containment row's lane_position,
+// for block validation's lanes membership check at shadow. lane_position is not in the primary
+// key, so each row costs a heap fetch, of a row the insert has usually just written.
+var minedIDsByTxidLaneSQL = laneStatement(minedIDsByTxidSQL,
+	"SELECT k.txid, m.block_id\n", "SELECT k.txid, m.block_id, m.lane_position\n",
+	"   SELECT m.mined_height, m.block_id\n", "   SELECT m.mined_height, m.block_id, m.lane_position\n")
+
+// readMinedIDs is minedIDsByTxid; with lanes non-nil it also reads each transaction's own lane
+// position into it, lane.None for one whose rows hold none. The rows of one transaction carry the
+// same position, since each copies it from the identity row, where it is written once, so the
+// first row read gives it. A transaction the read-back does not find is absent from lanes.
+func (s *Store) readMinedIDs(ctx context.Context, txids [][]byte, floor int32, lanes map[chainhash.Hash]uint64) (map[chainhash.Hash][]uint32, error) {
+	query := minedIDsByTxidSQL
+	if lanes != nil {
+		query = minedIDsByTxidLaneSQL
+	}
+
+	rows, err := s.pool.Query(ctx, query, txids, floor)
 	if err != nil {
 		return nil, errors.NewStorageError("[utxoset][SetMinedMulti] read back block ids", err)
 	}
@@ -838,13 +928,19 @@ func (s *Store) minedIDsByTxid(ctx context.Context, txids [][]byte, floor int32)
 
 	out := make(map[chainhash.Hash][]uint32, len(txids))
 
-	for rows.Next() {
-		var (
-			txid    []byte
-			blockID int32
-		)
+	var (
+		txid     []byte
+		blockID  int32
+		position *int64
+	)
 
-		if err := rows.Scan(&txid, &blockID); err != nil {
+	dest := []any{&txid, &blockID}
+	if lanes != nil {
+		dest = append(dest, &position)
+	}
+
+	for rows.Next() {
+		if err := rows.Scan(dest...); err != nil {
 			return nil, errors.NewStorageError("[utxoset][SetMinedMulti] read back block ids scan", err)
 		}
 
@@ -853,6 +949,13 @@ func (s *Store) minedIDsByTxid(ctx context.Context, txids [][]byte, floor int32)
 		copy(h[:], txid)
 
 		out[h] = append(out[h], uint32(blockID)) //nolint:gosec // a block id is never negative
+
+		if _, seen := lanes[h]; lanes != nil && !seen {
+			lanes[h] = lane.None
+			if position != nil {
+				lanes[h] = lane.FromSigned(*position)
+			}
+		}
 	}
 
 	if err := rows.Err(); err != nil {

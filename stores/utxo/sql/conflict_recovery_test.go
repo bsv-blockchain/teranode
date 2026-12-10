@@ -32,7 +32,7 @@ func TestConflictRecoveryForwardOwnBlock(t *testing.T) {
 
 func TestConflictRecoveryConfirmedLoserNotDemoted(t *testing.T) {
 	store, _ := newTestStore(t)
-	tests.ConflictRecoveryConfirmedLoserNotDemoted(t, store)
+	tests.ConflictRecoveryConfirmedLoserNotDemoted(t, store, false)
 }
 
 func TestConflictRecoveryConfirmedLoserOwnsWinningInput(t *testing.T) {
@@ -259,6 +259,11 @@ func TestConflictRecoveryReverseThenReadd(t *testing.T) {
 	tests.ConflictRecoveryReverseThenReadd(t, store)
 }
 
+func TestConflictRecoveryReverseKeepsForeignLock(t *testing.T) {
+	store, _ := newTestStore(t)
+	tests.ConflictRecoveryReverseKeepsForeignLock(t, store)
+}
+
 // lockAfterPrepare wraps the store. Once the checklist is prepared, another holder locks the parent,
 // so the operation cannot take its locks.
 type lockAfterPrepare struct {
@@ -342,6 +347,8 @@ func TestConflictRecoveryBlockKeyedIntent(t *testing.T) {
 // row lock of the output, so the restore statement waits. It must return when ctx ends, and its
 // transaction must roll back, so no write lands after the restore returns.
 func TestRestoreConflictSpendsHonoursDeadline_Postgres(t *testing.T) {
+	parallelPostgres(t)
+
 	if testing.Short() {
 		t.Skip("skipping Postgres integration test in short mode")
 	}

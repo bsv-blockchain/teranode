@@ -203,6 +203,27 @@ func safeBatcherPutBatchCtx[T any](b batcherIfc[T], ctx context.Context, items [
 // Store implements the UTXO store interface using Aerospike.
 // It is thread-safe for concurrent access.
 type Store struct {
+	utxo.LanePositions
+
+	// laneSlotWrites is whether the server records a spend's lane position in the parent's slot,
+	// which the start-up probe checks with lane positions on. It only decides how spends are
+	// counted; a spend carries its position either way.
+	laneSlotWrites atomic.Bool
+
+	// laneParentReplies is whether the server reports the spent record's own lane position in a
+	// spend reply, which the same start-up probe checks. It only decides how a spend without one is
+	// counted (countLaneParentPositions).
+	laneParentReplies atomic.Bool
+
+	// laneSlotReplies is whether the server reports, in the reply to a repeated spend by the same
+	// spender, the position the slot holds, which the same start-up probe checks. Without it two
+	// validators racing on one transaction cannot converge on one position (utxo.AdoptedLanePosition).
+	laneSlotReplies atomic.Bool
+
+	// conflictWALScans counts this store's WAL reads that scanned the set, as the process-wide
+	// metric does for every store.
+	conflictWALScans atomic.Int64
+
 	ctx                 context.Context // store the global context for things that run in the background
 	url                 *url.URL
 	client              *uaerospike.Client
@@ -221,7 +242,13 @@ type Store struct {
 
 	lockedBatcher batcherIfc[batchLocked]
 	externalStore blob.Store
-	utxoBatchSize int
+	// trimOutputBoundForTest, when set, replaces the reader bound TrimExternalTx and the trim at
+	// create check kept output indexes against (trimOutputBound).
+	trimOutputBoundForTest uint64
+	// trimInputLimitForTest, when set, replaces the input count above which nothing is trimmed
+	// (trimInputLimit).
+	trimInputLimitForTest int
+	utxoBatchSize         int
 
 	// externalTxCache caches whatever GetTxFromExternalStore returned for a txid:
 	// the full externally-stored transaction when a .tx blob exists, otherwise the
@@ -232,12 +259,20 @@ type Store struct {
 	// them with meta.Data.TxIsSerializable, not by which cache they read.
 	externalTxCache *util.ExpiringConcurrentCache[chainhash.Hash, *bt.Tx]
 
-	// externalOutpointsCache caches the outpoint-resolution reconstruction, as
-	// returned by GetOutpointsFromExternalStore. It MUST stay separate from
-	// externalTxCache: that reconstruction has its inputs stripped and its
-	// era-unspendable outputs nil'd, so sharing one cache under the txid key lets
-	// whichever reader arrives first hand the other the wrong shape.
-	externalOutpointsCache *util.ExpiringConcurrentCache[chainhash.Hash, *bt.Tx]
+	// externalOutputsCache caches the outpoint lookups' form of an external parent
+	// (externalParentOutputs): its outputs as a pointer-free table and script slab,
+	// keyed by txid and era, because the same parent read for each era keeps
+	// different outputs. It is separate from externalTxCache, whose value is the
+	// whole transaction. It is bounded by the bytes it holds
+	// (utxostore_externalOutputsCacheMaxBytes), not by entry count: 1,024 entries of
+	// 238 KB parents were too few for a block spending 2,125 of them, and 1,024 of
+	// 5 MB parents would be 5 GB.
+	externalOutputsCache *util.ExpiringConcurrentCache[outpointsCacheKey, *externalOutputs]
+
+	// externalIndexCache caches the output index of 2.0 external files (outputIndex), so a
+	// lookup of one output reads the trailer and footer of a parent once a minute rather than
+	// once per batch. An index is about 0.2% of its file: 11 KB for a parent of 182,701 outputs.
+	externalIndexCache *util.ExpiringConcurrentCache[externalIndexKey, *outputIndex]
 
 	externalStoreSem chan struct{} // Semaphore to limit concurrent external storage operations
 	indexMutex       sync.Mutex    // Mutex for index creation operations
@@ -252,6 +287,17 @@ type Store struct {
 	// runtime PARAMETER_ERROR demotes it back to false while batch goroutines
 	// read it concurrently (see demoteNativeOnUnsupported in native_op.go).
 	useNativeTeranodeOps atomic.Bool
+	// nativeReplayProtection records whether the native dispatcher proved the
+	// replay-protection semantics (probeNativeReplayProtection). When false the
+	// sub-ops that carry them stay on the UDF path; see useNativeForSubOp.
+	nativeReplayProtection atomic.Bool
+	// nativeOutpointOnly records whether the native dispatcher proved it honours an outpoint-only
+	// spend item (probeNativeOutpointOnly). When false those spends run on the UDF path; see
+	// createBatchRecords.
+	nativeOutpointOnly atomic.Bool
+	// outpointOnly records whether the server proved it skips the utxo hash for an outpoint-only
+	// spend and its undo on the UDF route (probeOutpointOnly). OutpointOnlySpendReady reports it.
+	outpointOnly atomic.Bool
 
 	// useNativeMarkLongestChain is whether the server also serves native sub-op 14, markLongestChain,
 	// which MarkTransactionsOnLongestChain uses in place of its expression write. Set by its own
@@ -290,8 +336,30 @@ type Store struct {
 	// namespace/setName never crosses Store instances.
 	batchKeysPool sync.Pool
 
+	// nativeProbes is a test-only override for the start-up probes initNativeTeranodeOps runs; nil
+	// means the store's own.
+	nativeProbes *nativeSupportProbes
+
 	// batchOperateFn is a test-only override for s.client.BatchOperate; nil means use the real client.
 	batchOperateFn func(*aerospike.BatchPolicy, []aerospike.BatchRecordIfc) aerospike.Error
+
+	// rollbackBeforeProbe is a test-only hook that rollbackPartialSpends runs right before its
+	// spender-existence probe; nil outside tests. A test uses it to prune the spender in that gap.
+	rollbackBeforeProbe func()
+
+	// lockPutFn is a test-only override for the creation lock's s.client.PutBins; nil means use the real client.
+	lockPutFn func(*aerospike.WritePolicy, *aerospike.Key, ...*aerospike.Bin) aerospike.Error
+
+	// lockDeleteFn is a test-only override for the creation lock's s.client.Delete; nil means use the real client.
+	lockDeleteFn func(*aerospike.WritePolicy, *aerospike.Key) (bool, aerospike.Error)
+
+	// stuckFlagOperateFn is a test-only override for the stuck-flag clear's s.client.Operate; nil means
+	// use the real client.
+	stuckFlagOperateFn func(*aerospike.WritePolicy, *aerospike.Key, ...*aerospike.Operation) (*aerospike.Record, aerospike.Error)
+
+	// stuckFlagRecheckFn is a test-only override for the stuck-flag clear's master recheck read
+	// (s.client.Get); nil means use the real client.
+	stuckFlagRecheckFn func(*aerospike.BasePolicy, *aerospike.Key, ...string) (*aerospike.Record, aerospike.Error)
 
 	// batcherWait bounds how long a submitter waits for a batcher to deliver a
 	// result before giving up, so a wedged dispatch fn can never park a caller
@@ -332,6 +400,10 @@ func resolveBatcherMaxConcurrent(perBatcher, shared int) int {
 func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Settings, aerospikeURL *url.URL) (*Store, error) {
 	InitPrometheusMetrics()
 
+	if tSettings.UtxoStore.ExternalOutputsCacheMaxBytes < 0 {
+		return nil, errors.NewInvalidArgumentError("utxostore_externalOutputsCacheMaxBytes must be 0 (no byte bound) or more, got %d", tSettings.UtxoStore.ExternalOutputsCacheMaxBytes)
+	}
+
 	if tSettings.Aerospike.Debug {
 		asl.Logger.SetLevel(asl.DEBUG)
 	}
@@ -343,7 +415,10 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 		return nil, err
 	}
 
-	placeholderKey, err = aerospike.NewKey(namespace, "placeholderKey", "placeHolderKey")
+	// Set once: every New used to rewrite it while other stores' batchers read it.
+	placeholderKeyOnce.Do(func() {
+		placeholderKey, err = aerospike.NewKey(namespace, "placeholderKey", "placeHolderKey")
+	})
 	if err != nil {
 		log.Fatal("Failed to init placeholder key")
 	}
@@ -377,20 +452,26 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	// the store. Transactions with lots of outputs, being spent at the same time, benefit greatly from this cache,
 	// since external cache takes care of concurrent reads to the same transaction.
 	//
-	// Two separate instances, keyed the same way but never shared: the full
-	// transaction and the outpoint-resolution reconstruction are different shapes
-	// for the same txid, and one cache would let either reader receive the other's
-	// value. See the field comments on Store.
-	var externalTxCache, externalOutpointsCache *util.ExpiringConcurrentCache[chainhash.Hash, *bt.Tx]
+	// Two separate instances, never shared: the full transaction and the outpoint
+	// lookups' outputs are different shapes for the same txid. See the field
+	// comments on Store.
+	var (
+		externalTxCache      *util.ExpiringConcurrentCache[chainhash.Hash, *bt.Tx]
+		externalOutputsCache *util.ExpiringConcurrentCache[outpointsCacheKey, *externalOutputs]
+	)
 
-	// Bounded: these hold whole transactions, external storage is the path taken by
-	// the largest ones, and the two instances hold separate copies of the same
-	// output vector. An eviction costs a refetch, not correctness.
+	// Bounded: external storage is the path taken by the largest transactions. The
+	// full-transaction cache is bounded by entry count, the outputs cache by bytes.
+	// An eviction costs a refetch, not correctness.
 	if tSettings.UtxoStore.UseExternalTxCache {
 		maxItems := tSettings.UtxoStore.ExternalTxCacheMaxItems
 		externalTxCache = util.NewExpiringConcurrentCacheWithMaxSize[chainhash.Hash, *bt.Tx](10*time.Second, maxItems)
-		externalOutpointsCache = util.NewExpiringConcurrentCacheWithMaxSize[chainhash.Hash, *bt.Tx](10*time.Second, maxItems)
+		externalOutputsCache = util.NewExpiringConcurrentCacheWithMaxWeight[outpointsCacheKey, *externalOutputs](10*time.Second,
+			tSettings.UtxoStore.ExternalOutputsCacheMaxBytes, (*externalOutputs).heldBytes)
 	}
+
+	externalIndexCache := util.NewExpiringConcurrentCacheWithMaxWeight[externalIndexKey, *outputIndex](externalIndexCacheTTL,
+		externalIndexCacheMaxBytes, (*outputIndex).heldBytes)
 
 	// Initialize external store semaphore if concurrency limit is set
 	var externalStoreSem chan struct{}
@@ -406,14 +487,18 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 		setName:   setName,
 		logger:    logger,
 
-		settings:               tSettings,
-		externalStore:          externalStore,
-		utxoBatchSize:          utxoBatchSize,
-		externalTxCache:        externalTxCache,
-		externalOutpointsCache: externalOutpointsCache,
-		externalStoreSem:       externalStoreSem,
-		batcherWait:            batcherWaitTimeout(tSettings),
+		settings:             tSettings,
+		externalStore:        externalStore,
+		utxoBatchSize:        utxoBatchSize,
+		externalTxCache:      externalTxCache,
+		externalOutputsCache: externalOutputsCache,
+		externalIndexCache:   externalIndexCache,
+		externalStoreSem:     externalStoreSem,
+		batcherWait:          batcherWaitTimeout(tSettings),
 	}
+
+	s.NameLaneBurns(laneStoreName)
+	s.NameLaneReturns(laneStoreName)
 
 	// Initialize spendLuaPackages array with configurable count
 	if s.settings.Aerospike.SeparateSpendUDFModuleCount > 0 {
@@ -427,6 +512,13 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	// invocations. Falls back to UDF transparently if the setting is off
 	// or the cluster doesn't support the new opcode. See native_op.go.
 	s.initNativeTeranodeOps(ctx)
+
+	// Record utxostore_utxoBatchSize in the namespace on first open and
+	// refuse any later open that disagrees - the value is part of every
+	// coin's stored address. See layout_marker.go.
+	if err := s.enforceLayoutMarker(ctx); err != nil {
+		return nil, err
+	}
 
 	// Ensure index creation/wait is only done once per process
 	if pruner.IndexName != "" {
@@ -479,8 +571,8 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 					}
 				}
 
-				// Read by ConflictingTxHashes. A server that cannot hold an
-				// expression index (before 8.1) leaves block validation on its
+				// Read by ConflictingTxHashes. Without it (no right to create
+				// indexes, or a failed create) block validation stays on its
 				// per-transaction fallback, which is correct but slow.
 				exists, err = s.indexExists(conflictingIndexName)
 				if err != nil {
@@ -490,7 +582,7 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 
 				if !exists {
 					if err := s.createExpressionIndexIfNotExists(conflictingIndexName, conflictingIndexExpression()); err != nil {
-						s.logger.Warnf("Failed to create %s (expression indexes need Aerospike 8.1 or later); block validation will read every transaction of an already-validated subtree: %v", conflictingIndexName, err)
+						s.logger.Warnf("Failed to create %s (expression indexes need Aerospike 8.1, the minimum Teranode supports); block validation will read every transaction of an already-validated subtree: %v", conflictingIndexName, err)
 					}
 				}
 			}
@@ -554,6 +646,19 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	// update the version of the lua script when a new version is launched, do not re-use the old one
 	if err = registerLuaIfNecessary(logger, client, LuaPackageMined, teranodeLUA); err != nil {
 		return nil, errors.NewStorageError("Failed to register udfLUA mined", err)
+	}
+
+	// Spend by outpoint below the checkpoint only on a server that proves it skips the utxo hash
+	// for those spends and their undos, on the UDF registered above. Any other server keeps
+	// today's validation.
+	s.outpointOnly.Store(s.probeOutpointOnly(ctx))
+	s.publishNativeRouting()
+
+	// With lane positions on, check that the server records a spender's lane position in the
+	// parent's slot, on the route spends take. It only decides how spends are counted; with lane
+	// positions off it does not run.
+	if s.laneShadow() {
+		s.laneSlotWrites.Store(s.probeLaneSlotWrites(ctx))
 	}
 
 	spendBatchSize := s.settings.UtxoStore.SpendBatcherSize
@@ -750,7 +855,7 @@ func (s *Store) effectiveBlockHeight(blockHeight uint32) uint32 {
 // setDeleteAtHeight UDF compute the same blockHeight + retention and MUST be kept
 // in sync with this function.
 func (s *Store) deleteAtHeightFor(blockHeight uint32) (uint32, bool) {
-	retention := s.settings.GetUtxoStoreBlockHeightRetention()
+	retention := s.settings.GetUtxoStoreSpentDeleteRetention()
 	if retention == 0 {
 		return 0, false
 	}
@@ -914,6 +1019,15 @@ func (s *Store) Close(ctx context.Context) error {
 			s.lockedBatcher.Close()
 		}
 
+		// The outpoint batcher has drained, so nothing reads this cache any more.
+		if s.externalOutputsCache != nil {
+			s.externalOutputsCache.Stop()
+		}
+
+		if s.externalIndexCache != nil {
+			s.externalIndexCache.Stop()
+		}
+
 		// Drains complete; close the external blob store (created in
 		// Store.New) so its handles/connections are not leaked.
 		if s.externalStore != nil {
@@ -943,11 +1057,20 @@ func (s *Store) Close(ctx context.Context) error {
 	}
 }
 
-// SupportsOutpointOnlySpend reports false: the Aerospike store does not yet honour the
-// below-checkpoint outpoint-only fast path (it ignores SkipExtendedInputs /
-// SkipUTXOHashCheck and would hard-error on un-decorated inputs). Deferred to Stage B;
-// until then callers keep the fast path OFF on Aerospike.
-func (s *Store) SupportsOutpointOnlySpend() bool { return false }
+// SupportsOutpointOnlySpend reports true: the store can hold the records the below-checkpoint
+// outpoint-only fast path writes. A create with SkipExtendedInputs writes fee 0 and zeroed parent
+// data for each input, and a spend with SkipUTXOHashCheck addresses each output by outpoint alone:
+// the server skips the utxo-hash comparison for it and keeps the hash the record holds. Whether
+// this process may spend that way is OutpointOnlySpendReady.
+func (s *Store) SupportsOutpointOnlySpend() bool { return true }
+
+// OutpointOnlySpendReady reports whether the server proved, at start-up, that it skips the utxo
+// hash for an outpoint-only spend and its undo (probeOutpointOnly). On the BSV fork every
+// teranode UDF runs the mod-teranode C module, so a server whose module predates the skip reports
+// false, and block validation reads parent outputs and spends with their hashes as before. Such
+// spends go through the UDF unless the native dispatcher proved the skip too
+// (probeNativeOutpointOnly).
+func (s *Store) OutpointOnlySpendReady() bool { return s.outpointOnly.Load() }
 
 func (s *Store) Health(ctx context.Context, checkLiveness bool) (int, string, error) {
 	/* As written by one of the Aerospike developers, Go contexts are not supported:
@@ -1278,7 +1401,6 @@ func (s *Store) PreserveTransactions(ctx context.Context, txIDs []chainhash.Hash
 		return s.PreserveTransactionsWithExpressions(ctx, txIDs, preserveUntilHeight)
 	}
 
-	// Use batch operations for efficiency
 	batchPolicy := util.GetAerospikeBatchPolicy(s.settings)
 	batchUDFPolicy := aerospike.NewBatchUDFPolicy()
 
@@ -1293,6 +1415,74 @@ func (s *Store) PreserveTransactions(ctx context.Context, txIDs []chainhash.Hash
 		aerospike.ExpBinExists(fields.PreserveUntil.String()),
 	)
 
+	var (
+		tally    luaPreserveTally
+		pagesErr error
+	)
+
+	err := forEachPreserveChunk(ctx, txIDs, utxo.PreserveChunkSize(s.settings), func(chunk []chainhash.Hash) error {
+		chunkPagesErr, chunkErr := s.preserveChunkLua(ctx, chunk, preserveUntilHeight, batchPolicy, batchUDFPolicy, &tally)
+		pagesErr = errors.JoinCapped(10, pagesErr, chunkPagesErr)
+
+		return chunkErr
+	})
+
+	tally.log(s.logger, len(txIDs))
+
+	if err != nil {
+		return err
+	}
+
+	if pagesErr != nil {
+		return errors.NewStorageError("[PreserveTransactions] failed to clear the deleteAtHeight of the pagination records of preserved txs", pagesErr)
+	}
+
+	return nil
+}
+
+// forEachPreserveChunk calls fn on consecutive sub-slices of txIDs of at most chunkSize, in order.
+// It stops at the first chunk that fails: the pruner skips its deletion phase on any error and
+// re-runs every preservation next cycle, so later chunks would protect nothing extra, and on a
+// cluster that is failing they would only add a timeout each. It also stops when ctx is done,
+// since BatchOperate does not watch the context.
+func forEachPreserveChunk(ctx context.Context, txIDs []chainhash.Hash, chunkSize int, fn func(chunk []chainhash.Hash) error) error {
+	for start := 0; start < len(txIDs); start += chunkSize {
+		if err := ctx.Err(); err != nil {
+			return errors.NewStorageError("[PreserveTransactions] stopped after %d of %d transactions", start, len(txIDs), err)
+		}
+
+		end := min(start+chunkSize, len(txIDs))
+
+		if err := fn(txIDs[start:end]); err != nil {
+			return errors.NewStorageError("[PreserveTransactions] failed to preserve transactions %d-%d of %d", start, end-1, len(txIDs), err)
+		}
+	}
+
+	return nil
+}
+
+// luaPreserveTally adds up the Lua path's per-record outcomes across chunks, so the summary lines
+// describe the whole call.
+type luaPreserveTally struct {
+	preserved, skipped, keyErrors, parseErrors, luaErrors, noResponse int
+}
+
+func (t *luaPreserveTally) log(logger ulogger.Logger, total int) {
+	if t.keyErrors > 0 {
+		logger.Errorf("[PreserveTransactions] Failed to create keys for %d/%d transactions", t.keyErrors, total)
+	}
+
+	if t.parseErrors > 0 || t.luaErrors > 0 || t.noResponse > 0 {
+		logger.Errorf("[PreserveTransactions] Errors processing %d transactions: %d parse failures, %d lua errors, %d missing responses", total, t.parseErrors, t.luaErrors, t.noResponse)
+	}
+
+	logger.Debugf("[PreserveTransactions] Successfully preserved %d out of %d transactions (%d skipped: not prune-eligible)", t.preserved, total, t.skipped)
+}
+
+// preserveChunkLua preserves one chunk on the Lua path. err is the chunk's BatchOperate failure;
+// pagesErr is a failed page follow-up for masters the chunk did preserve.
+func (s *Store) preserveChunkLua(ctx context.Context, txIDs []chainhash.Hash, preserveUntilHeight uint32,
+	batchPolicy *aerospike.BatchPolicy, batchUDFPolicy *aerospike.BatchUDFPolicy, tally *luaPreserveTally) (pagesErr, err error) {
 	// Build batchRecords via append so a failed NewKey doesn't leave a nil
 	// entry in the slice — client.BatchOperate can nil-deref on nil entries.
 	// recordTxIDs tracks the original txID for each surviving batch record so
@@ -1300,11 +1490,10 @@ func (s *Store) PreserveTransactions(ctx context.Context, txIDs []chainhash.Hash
 	batchRecords := make([]aerospike.BatchRecordIfc, 0, len(txIDs))
 	recordTxIDs := make([]chainhash.Hash, 0, len(txIDs))
 
-	var keyErrors int
 	for _, txID := range txIDs {
-		key, err := aerospike.NewKey(s.namespace, s.setName, txID[:])
-		if err != nil {
-			keyErrors++
+		key, keyErr := aerospike.NewKey(s.namespace, s.setName, txID[:])
+		if keyErr != nil {
+			tally.keyErrors++
 			continue
 		}
 
@@ -1315,39 +1504,27 @@ func (s *Store) PreserveTransactions(ctx context.Context, txIDs []chainhash.Hash
 		recordTxIDs = append(recordTxIDs, txID)
 	}
 
-	if keyErrors > 0 {
-		s.logger.Errorf("[PreserveTransactions] Failed to create keys for %d/%d transactions", keyErrors, len(txIDs))
-	}
-
 	if len(batchRecords) == 0 {
-		return nil
+		return nil, nil
 	}
 
-	// Execute batch operation
-	err := s.client.BatchOperate(batchPolicy, batchRecords)
-	if err != nil {
-		return errors.NewStorageError("failed to preserve %d transactions: %s", len(txIDs), err.Error(), err)
+	if batchErr := s.batchOperate(batchPolicy, batchRecords); batchErr != nil {
+		return nil, errors.NewStorageError("failed to preserve %d transactions: %s", len(txIDs), batchErr.Error(), batchErr)
 	}
-
-	// Check results and handle external transactions
-	preservedCount := 0
-	var parseErrors, luaErrors, noResponseErrors int
-
-	var skippedCount int
 
 	// external masters that were preserved: their pagination records need their DAH cleared too
 	var preservedExternal []preservedMaster
 
 	for i, record := range batchRecords {
 		if record == nil {
-			noResponseErrors++
+			tally.noResponse++
 			s.logger.Warnf("[PreserveTransactions][%s] missing batch record; %s", recordTxIDs[i].String(), describeAerospikeBatchRecord(record))
 			continue
 		}
 
 		batchRecord := record.BatchRec()
 		if batchRecord == nil {
-			noResponseErrors++
+			tally.noResponse++
 			s.logger.Warnf("[PreserveTransactions][%s] missing batch record; %s", recordTxIDs[i].String(), describeAerospikeBatchRecord(record))
 			continue
 		}
@@ -1368,7 +1545,7 @@ func (s *Store) PreserveTransactions(ctx context.Context, txIDs []chainhash.Hash
 			// a deliberate skip by the eligibility gate, not an error.
 			var aErr *aerospike.AerospikeError
 			if errors.As(batchRecord.Err, &aErr) && aErr.ResultCode == types.FILTERED_OUT {
-				skippedCount++
+				tally.skipped++
 				continue
 			}
 
@@ -1379,45 +1556,33 @@ func (s *Store) PreserveTransactions(ctx context.Context, txIDs []chainhash.Hash
 		response := batchRecord.Record
 		if response != nil && response.Bins != nil && response.Bins[LuaSuccess.String()] != nil {
 			rawResponse := response.Bins[LuaSuccess.String()]
-			res, err := s.ParseLuaMapResponse(rawResponse)
-			if err != nil {
-				parseErrors++
-				s.logger.Warnf("[PreserveTransactions][%s] failed to parse response bin %q (value %s); %s: %v", recordTxIDs[i].String(), LuaSuccess.String(), describeAerospikeValue(rawResponse), describeAerospikeBatchRecord(record), err)
+			res, parseErr := s.ParseLuaMapResponse(rawResponse)
+			if parseErr != nil {
+				tally.parseErrors++
+				s.logger.Warnf("[PreserveTransactions][%s] failed to parse response bin %q (value %s); %s: %v", recordTxIDs[i].String(), LuaSuccess.String(), describeAerospikeValue(rawResponse), describeAerospikeBatchRecord(record), parseErr)
 				continue
 			}
 
 			switch res.Status {
 			case LuaStatusOK:
-				preservedCount++
+				tally.preserved++
 
 				// Not gated on LuaSignalPreserve: the follow-up reads External itself, so this does
 				// not depend on the native op emitting the same signal as the UDF.
 				preservedExternal = append(preservedExternal, preservedMaster{txID: recordTxIDs[i], version: reportedDAHVersion(res)})
 			case LuaStatusError:
 				if res.ErrorCode != LuaErrorCodeTxNotFound {
-					luaErrors++
+					tally.luaErrors++
 					s.logger.Warnf("[PreserveTransactions][%s] preserveUntil returned error: %s", recordTxIDs[i].String(), res.Message)
 				}
 			}
 		} else {
-			noResponseErrors++
+			tally.noResponse++
 			s.logger.Warnf("[PreserveTransactions][%s] missing expected response bin %q; %s", recordTxIDs[i].String(), LuaSuccess.String(), describeAerospikeBatchRecord(record))
 		}
 	}
 
-	pagesErr := s.clearPreservedPagesDAH(ctx, preservedExternal)
-
-	if parseErrors > 0 || luaErrors > 0 || noResponseErrors > 0 {
-		s.logger.Errorf("[PreserveTransactions] Errors processing %d transactions: %d parse failures, %d lua errors, %d missing responses", len(txIDs), parseErrors, luaErrors, noResponseErrors)
-	}
-
-	s.logger.Debugf("[PreserveTransactions] Successfully preserved %d out of %d transactions (%d skipped: not prune-eligible)", preservedCount, len(txIDs), skippedCount)
-
-	if pagesErr != nil {
-		return errors.NewStorageError("[PreserveTransactions] failed to clear the deleteAtHeight of the pagination records of preserved txs", pagesErr)
-	}
-
-	return nil
+	return s.clearPreservedPagesDAH(ctx, preservedExternal), nil
 }
 
 // preservedMaster is a master PreserveTransactions preserved on the Lua path, with the dahVer its
@@ -1593,7 +1758,7 @@ func (s *Store) ProcessExpiredPreservations(ctx context.Context, currentHeight u
 		// follow the master (see processBatchExpiredPreservations).
 		ops := []*aerospike.Operation{}
 
-		blockHeightRetention := s.settings.GetUtxoStoreBlockHeightRetention()
+		blockHeightRetention := s.settings.GetUtxoStoreSpentDeleteRetention()
 		if blockHeightRetention > 0 {
 			ops = append(ops,
 				aerospike.GetBinOp(fields.DeleteAtHeight.String()),

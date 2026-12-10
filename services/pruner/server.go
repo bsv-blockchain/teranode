@@ -72,6 +72,12 @@ type Server struct {
 	pruneNotify         chan pruneSignal
 	stats               *gocore.Stat
 
+	// Catchup-guard visibility: name of the last non-RUNNING FSM state the
+	// skipDuringCatchup guard saw and when it was last warned about. Read and
+	// written only by the processing loop.
+	lastGuardStateName string
+	lastGuardWarnedAt  time.Time
+
 	// Blob deletion
 	blobStores           map[storetypes.BlobStoreType]blob.Store
 	blobNotify           chan pruneSignal
@@ -83,6 +89,16 @@ type Server struct {
 	stamper     pruner.Stamper
 	stampNotify chan pruneSignal
 	stampRetry  time.Duration
+
+	// The lane floor worker. laneFloorNotify holds one signal, the latest. laneFloorsAnchor is the
+	// anchor height it last wrote floors at, read and written only by the worker.
+	laneFloorNotify   chan pruneSignal
+	laneFloorsWritten bool
+	laneFloorsAnchor  uint32
+	// laneFloorsAsked says a run asked about every lane with no floor and no run has failed since;
+	// laneFloorsAskedAt is the late-rows count the last run read. Worker-owned.
+	laneFloorsAsked   bool
+	laneFloorsAskedAt uint64
 }
 
 // New creates a new Pruner server instance with the provided dependencies.
@@ -107,6 +123,7 @@ func New(
 		pruneNotify:         make(chan pruneSignal, 1),
 		blobNotify:          make(chan pruneSignal, 1),
 		stampNotify:         make(chan pruneSignal, 1),
+		laneFloorNotify:     make(chan pruneSignal, 1),
 		stampRetry:          stampRetryInterval,
 		stats:               gocore.NewStat("pruner"),
 	}
@@ -152,6 +169,20 @@ func (s *Server) Init(ctx context.Context) error {
 	}
 
 	// Blob deletion is now managed by blockchain service - no local DB needed
+
+	// Announce the trigger mode the service will act on. The service subscribes
+	// and reports healthy in either mode, and in OnBlockPersisted mode with no
+	// Block Persister deployed it then waits forever for a notification that no
+	// process will send - "pruning never happened" used to be discovered as disk
+	// growth. Named here - Init runs before any FSM wait - the silent
+	// configuration is visible early in every start-up. Prune passes themselves
+	// are already countable via the prunerDuration histogram, so an operator can
+	// alarm on a pass count that never leaves zero.
+	if blockTrigger == settings.PrunerBlockTriggerOnBlockPersisted {
+		s.logger.Infof("[pruner] trigger mode OnBlockPersisted: pruning waits for BlockPersisted notifications - if the Block Persister is not deployed nothing will ever prune; see pruner_block_trigger's recommendation for the persister-less mode")
+	} else {
+		s.logger.Infof("[pruner] trigger mode OnBlockMined: pruning triggers on mined blocks, no Block Persister required")
+	}
 
 	// Subscribe to blockchain notifications for event-driven pruning.
 	// The pruner_block_trigger setting controls which notification type is used:
@@ -311,6 +342,9 @@ func (s *Server) Start(ctx context.Context, readyCh chan<- struct{}) error {
 	if s.stamper != nil {
 		go s.stampWorker(ctx)
 	}
+
+	// And the lane floor worker, the same way
+	s.startLaneFloorWorker(ctx)
 
 	// Start blob deletion metrics updater
 	go s.updateBlobDeletionMetrics()

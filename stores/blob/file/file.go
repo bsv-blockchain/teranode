@@ -632,6 +632,16 @@ func newStore(logger ulogger.Logger, storeURL *url.URL, opts ...options.StoreOpt
 		checksum:              parsedChecksum,
 	}
 
+	// Say out loud what the default retention state is. With BlockHeightRetention
+	// unset (the default) a Put without an explicit delete-at-height is permanent:
+	// the global retention setting does not reach files written through this store,
+	// and only writers that pass their own DAH get scheduled deletion. Permanent-
+	// by-default may be exactly what an archive wants, but it should be a state an
+	// operator can read at start-up, not infer from disk usage later.
+	if !storeOpts.DisableDAH && storeOpts.BlockHeightRetention == 0 {
+		logger.Infof("[File] store %s: no default retention is in force - writes without an explicit delete-at-height are kept forever", path)
+	}
+
 	// Check if longterm storage options are provided
 	if storeOpts.PersistSubDir != "" {
 		// Validate PersistSubDir doesn't contain path traversal sequences
@@ -669,6 +679,8 @@ func newStore(logger ulogger.Logger, storeURL *url.URL, opts ...options.StoreOpt
 			}
 		}()
 	}
+
+	fileStore.sweepStaleTempFilesOnce()
 
 	return fileStore, nil
 }
@@ -917,7 +929,10 @@ func (s *File) SetFromReader(ctx context.Context, key []byte, fileType fileforma
 
 	// Write header unless SkipHeader option is set. Write it to both the file and the hasher.
 	if !merged.SkipHeader {
-		header := fileformat.NewHeader(fileType)
+		header, err := fileformat.NewHeaderVersion(fileType, merged.FormatVersion)
+		if err != nil {
+			return errors.NewStorageError("[File][SetFromReader] [%s] no header for this format version", filename, err)
+		}
 
 		headerDst := io.Writer(file)
 		if hasher != nil {
@@ -939,7 +954,7 @@ func (s *File) SetFromReader(ctx context.Context, key []byte, fileType fileforma
 		return errors.NewStorageError("[File][SetFromReader] [%s] reader provided zero bytes of data", filename)
 	}
 
-	if err = s.syncAndCloseTempFile(file, tmpFilename); err != nil {
+	if err = s.syncAndCloseTempFile(file, tmpFilename, merged.RequireDurable); err != nil {
 		file = nil
 		return err
 	}
@@ -962,6 +977,13 @@ func (s *File) SetFromReader(ctx context.Context, key []byte, fileType fileforma
 func (s *File) publishTempFile(tmpFilename, filename string, merged *options.Options, hasher hash.Hash) error {
 	if err := s.renameTempFile(tmpFilename, filename, merged.AllowOverwrite, merged.ExclusivePublish); err != nil {
 		return err
+	}
+
+	// The blob is published; a durable write still fails if its directory entry cannot be synced.
+	if merged.RequireDurable {
+		if err := s.syncDirsUpToRoot(filename); err != nil {
+			return errors.NewStorageError("[File][%s] published, but its directory could not be synced", filename, err)
+		}
 	}
 
 	if !s.checksum {
@@ -1104,8 +1126,9 @@ func (s *File) constructFilename(key []byte, fileType fileformat.FileType, opts 
 	}
 
 	// Use background context since SetFromReader might be cancelled but we still want the
-	// deletion to be scheduled. No lock is held here.
-	if err := s.scheduleDAH(context.Background(), key, fileType, merged); err != nil {
+	// deletion to be scheduled. No lock is held here. A subtree file keeps a deletion already due
+	// later, such as a failed setMined attempt's extension, in the same scheduler call.
+	if err := s.scheduleDAH(context.Background(), key, fileType, merged, preserveSubtreeDAH(fileType, merged)); err != nil {
 		return "", err
 	}
 
@@ -1125,8 +1148,9 @@ func (s *File) filenameFor(key []byte, fileType fileformat.FileType, merged *opt
 }
 
 // scheduleDAH schedules the blob's deletion at its delete-at-height, when merged gives one, with
-// ctx on the scheduler call.
-func (s *File) scheduleDAH(ctx context.Context, key []byte, fileType fileformat.FileType, merged *options.Options) error {
+// ctx on the scheduler call. With preserveLater, a scheduler that can keeps a deletion already due
+// later, in the same call; one that cannot replaces it, as before.
+func (s *File) scheduleDAH(ctx context.Context, key []byte, fileType fileformat.FileType, merged *options.Options, preserveLater bool) error {
 	// Skip DAH functionality entirely if disabled for this store
 	// Lifecycle is managed externally (e.g., by Aerospike pruner)
 	if merged.DisableDAH {
@@ -1146,6 +1170,15 @@ func (s *File) scheduleDAH(ctx context.Context, key []byte, fileType fileformat.
 		if s.blobDeletionScheduler == nil {
 			return errors.NewConfigurationError("cannot schedule blob deletion: blob deletion scheduler not configured")
 		}
+		if preserveLater {
+			if keeper, ok := s.blobDeletionScheduler.(options.BlobDeletionLaterKeeper); ok {
+				if _, _, err := keeper.ScheduleBlobDeletionKeepingLater(ctx, key, string(fileType), s.storeType, dah); err != nil {
+					return errors.NewStorageError("failed to schedule blob deletion", err)
+				}
+
+				return nil
+			}
+		}
 
 		if _, _, err := s.blobDeletionScheduler.ScheduleBlobDeletion(ctx, key, string(fileType), s.storeType, dah); err != nil {
 			return errors.NewStorageError("failed to schedule blob deletion", err)
@@ -1153,6 +1186,21 @@ func (s *File) scheduleDAH(ctx context.Context, key []byte, fileType fileformat.
 	}
 
 	return nil
+}
+
+// preserveSubtreeDAH reports whether a write of this subtree file with a finite delete-at-height
+// must keep a deletion already due later: the files a failed setMined attempt extends.
+func preserveSubtreeDAH(fileType fileformat.FileType, merged *options.Options) bool {
+	if merged.DAH == 0 && merged.BlockHeightRetention == 0 {
+		return false
+	}
+
+	switch fileType {
+	case fileformat.FileTypeSubtree, fileformat.FileTypeSubtreeToCheck, fileformat.FileTypeSubtreeData, fileformat.FileTypeSubtreeLaneBitmaps:
+		return true
+	default:
+		return false
+	}
 }
 
 // publishFilename is the name a streamed write publishes under. A plain write schedules its
@@ -1213,7 +1261,7 @@ func (s *File) publish(ctx context.Context, key []byte, fileType fileformat.File
 	scheduleCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), keyLockedSchedulerTimeout)
 	defer cancel()
 
-	if err := s.scheduleDAH(scheduleCtx, key, fileType, merged); err != nil {
+	if err := s.scheduleDAH(scheduleCtx, key, fileType, merged, preserveSubtreeDAH(fileType, merged)); err != nil {
 		return err
 	}
 
@@ -1253,6 +1301,11 @@ func (s *File) SetDAH(ctx context.Context, key []byte, fileType fileformat.FileT
 	s.debugf("[File] SetDAH start key=%s type=%s newDAH=%d", keyHex, fileType, newDAH)
 
 	merged := options.MergeOptions(s.options, opts)
+
+	// An extension to height 0 would make the blob permanent, which extending never does.
+	if merged.ExtendOnly && newDAH == 0 {
+		return nil
+	}
 
 	fileName, err := merged.ConstructFilename(s.path, key, fileType)
 	if err != nil {
@@ -1297,6 +1350,21 @@ func (s *File) SetDAH(ctx context.Context, key []byte, fileType fileformat.FileT
 		return errors.NewStorageError("[File][%s] failed to get file info", fileName, err)
 	}
 
+	// Under the key lock, so a SetDAH(0) that made the blob permanent has already cancelled its
+	// deletion, and the extension finds none to move.
+	if merged.ExtendOnly {
+		extender, ok := s.blobDeletionScheduler.(options.BlobDeletionExtender)
+		if !ok {
+			return errors.NewConfigurationError("cannot extend DAH: the blob deletion scheduler cannot extend a deletion")
+		}
+
+		if _, err := extender.ExtendBlobDeletion(ctx, key, string(fileType), s.storeType, newDAH); err != nil {
+			return errors.NewStorageError("failed to extend blob deletion", err)
+		}
+
+		return nil
+	}
+
 	// Schedule deletion via blockchain service
 	if _, _, err := s.blobDeletionScheduler.ScheduleBlobDeletion(ctx, key, string(fileType), s.storeType, newDAH); err != nil {
 		return errors.NewStorageError("failed to schedule blob deletion", err)
@@ -1337,16 +1405,21 @@ func (s *File) GetIoReader(ctx context.Context, key []byte, fileType fileformat.
 		return nil, err
 	}
 
-	f, err := s.openFileWithFallback(ctx, merged, fileName, key, fileType, opts...)
+	f, fromLongterm, err := s.openFileWithFallback(ctx, merged, fileName, key, fileType, opts...)
 	if err != nil {
 		return nil, err
 	}
 
-	if err := s.validateFileHeader(f, fileName, fileType); err != nil {
-		if closeErr := f.Close(); closeErr != nil {
-			s.logger.Warnf("[File][GetIoReader] failed to close file after header validation error: %v", closeErr)
+	// A reader from the longterm client has already had its header read and checked by that
+	// store, so only a file opened from local disk still starts with one. Reading again would take
+	// body bytes as a header and report a healthy longterm blob as corrupt.
+	if !fromLongterm {
+		if err := s.validateFileHeader(f, fileName, fileType); err != nil {
+			if closeErr := f.Close(); closeErr != nil {
+				s.logger.Warnf("[File][GetIoReader] failed to close file after header validation error: %v", closeErr)
+			}
+			return nil, err
 		}
-		return nil, err
 	}
 
 	s.debugf("[File] GetIoReader result key=%s type=%s filename=%s", keyHex, fileType, fileName)
@@ -1357,34 +1430,48 @@ func (s *File) GetReader(ctx context.Context, key []byte, fileType fileformat.Fi
 	return s.GetIoReader(ctx, key, fileType)
 }
 
-// validateFileHeader reads and validates the file header.
+// validateFileHeader reads and validates the header of a file opened from local disk.
+//
+// A header that is short, has unknown magic or names another file type is a corrupt file, and
+// the error carries a BlobCorrupt cause beside the StorageError. Writes go to a temp file that is
+// renamed into place, so a reader never sees a half-written file and a retry would read the same
+// bytes. Any other read failure (an I/O error from the disk) is left as a plain StorageError,
+// because the file itself may be fine.
 func (s *File) validateFileHeader(f io.Reader, fileName string, fileType fileformat.FileType) error {
 	header := &fileformat.Header{}
 	if err := header.Read(f); err != nil {
-		return errors.NewStorageError("[File][GetIoReader] [%s] missing or invalid header: %v", fileName, err)
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, fileformat.ErrUnknownMagic) {
+			return errors.NewStorageError("[File][GetIoReader] [%s] missing or invalid header", fileName,
+				errors.NewBlobCorruptError("header unreadable", err))
+		}
+
+		return errors.NewStorageError("[File][GetIoReader] [%s] missing or invalid header", fileName, err)
 	}
 
 	if header.FileType() != fileType {
-		return errors.NewStorageError("[File][GetIoReader] [%s] header filetype mismatch: got %s, want %s", fileName, header.FileType(), fileType)
+		return errors.NewStorageError("[File][GetIoReader] [%s] header filetype mismatch", fileName,
+			errors.NewBlobCorruptError("got %s, want %s", header.FileType(), fileType))
 	}
 
 	return nil
 }
 
 // openFileWithFallback tries to open the primary file, then persistSubDir, then longtermClient if available.
-func (s *File) openFileWithFallback(ctx context.Context, merged *options.Options, fileName string, key []byte, fileType fileformat.FileType, opts ...options.FileOption) (io.ReadCloser, error) {
+// fromLongterm reports that the reader came from longtermClient, whose GetIoReader has already
+// read and checked the header.
+func (s *File) openFileWithFallback(ctx context.Context, merged *options.Options, fileName string, key []byte, fileType fileformat.FileType, opts ...options.FileOption) (_ io.ReadCloser, fromLongterm bool, _ error) {
 	if err := acquireReadPermit(ctx); err != nil {
-		return nil, errors.NewStorageError("[File][openFileWithFallback] failed to acquire read permit", err)
+		return nil, false, errors.NewStorageError("[File][openFileWithFallback] failed to acquire read permit", err)
 	}
 
 	f, err := os.Open(fileName)
 	if err == nil {
-		return &semaphoreReadCloser{ReadCloser: f}, nil
+		return &semaphoreReadCloser{ReadCloser: f}, false, nil
 	}
 
 	if !errors.Is(err, os.ErrNotExist) {
 		releaseReadPermit()
-		return nil, errors.NewStorageError("[File][openFileWithFallback] [%s] failed to open file", fileName, err)
+		return nil, false, errors.NewStorageError("[File][openFileWithFallback] [%s] failed to open file", fileName, err)
 	}
 
 	// Try persistSubDir if set
@@ -1392,17 +1479,17 @@ func (s *File) openFileWithFallback(ctx context.Context, merged *options.Options
 		persistedFilename, err := merged.ConstructFilename(filepath.Join(s.path, s.persistSubDir), key, fileType)
 		if err != nil {
 			releaseReadPermit()
-			return nil, err
+			return nil, false, err
 		}
 
 		persistFile, err := os.Open(persistedFilename)
 		if err == nil {
-			return &semaphoreReadCloser{ReadCloser: persistFile}, nil
+			return &semaphoreReadCloser{ReadCloser: persistFile}, false, nil
 		}
 
 		if !errors.Is(err, os.ErrNotExist) {
 			releaseReadPermit()
-			return nil, errors.NewStorageError("[File][openFileWithFallback] [%s] failed to open file in persist directory", persistedFilename, err)
+			return nil, false, errors.NewStorageError("[File][openFileWithFallback] [%s] failed to open file in persist directory", persistedFilename, err)
 		}
 	}
 
@@ -1420,17 +1507,17 @@ func (s *File) openFileWithFallback(ctx context.Context, merged *options.Options
 			// aerospike UTXO store, for one — would then treat a routine miss as
 			// this node's disk being broken.
 			if errors.Is(err, os.ErrNotExist) || errors.Is(err, errors.ErrNotFound) {
-				return nil, errors.ErrNotFound
+				return nil, false, errors.ErrNotFound
 			}
 
-			return nil, errors.NewStorageError("[File][openFileWithFallback] [%s] unable to open longterm storage file", fileName, err)
+			return nil, false, errors.NewStorageError("[File][openFileWithFallback] [%s] unable to open longterm storage file", fileName, err)
 		}
 
-		return fileReader, nil
+		return fileReader, true, nil
 	}
 
 	releaseReadPermit()
-	return nil, errors.ErrNotFound
+	return nil, false, errors.ErrNotFound
 }
 
 // Get retrieves a blob from the file store.
@@ -1671,13 +1758,15 @@ func (s *File) createTempSibling(filename string, perm os.FileMode) (*os.File, s
 // operation fully crash-proof by itself: the directory entry created by the later rename
 // has its own durability boundary, handled best-effort by syncParentDirBestEffort.
 //
+// durable (options.WithRequireDurable) syncs the file whatever the fsyncMode.
+//
 // Close errors are treated as write failures. Some filesystems report delayed write
 // errors on close, so a caller must not publish the temp file if this function returns
 // an error. If Sync fails, this function still attempts to close the descriptor and logs
 // a close failure without replacing the original sync error.
-func (s *File) syncAndCloseTempFile(file *os.File, tmpFilename string) error {
-	if s.fsyncMode != fsyncModeNone {
-		if err := file.Sync(); err != nil {
+func (s *File) syncAndCloseTempFile(file *os.File, tmpFilename string, durable bool) error {
+	if s.fsyncMode != fsyncModeNone || durable {
+		if err := syncToDisk(file); err != nil {
 			if closeErr := file.Close(); closeErr != nil {
 				s.logger.Warnf("[File][%s] failed to close temporary file after sync error: %v", tmpFilename, closeErr)
 			}
@@ -1715,28 +1804,72 @@ func (s *File) syncParentDirBestEffort(filename string) {
 		return
 	}
 
+	if err := s.syncParentDir(filename); err != nil {
+		s.debugf("[File][%s] %v", filename, err)
+	}
+}
+
+// syncToDisk syncs a temporary file, or a directory for a write with options.WithRequireDurable.
+// A test replaces it to see the syncs and make one fail.
+var syncToDisk = func(f *os.File) error { return f.Sync() }
+
+// syncParentDir syncs the directory holding filename and returns any failure.
+
+func (s *File) syncParentDir(filename string) error {
 	rel, err := s.storeRelPath(filename)
 	if err != nil {
-		s.debugf("[File][%s] failed to calculate parent directory for sync: %v", filename, err)
-		return
+		return errors.NewStorageError("failed to calculate parent directory for sync", err)
 	}
 
 	root, err := s.openStoreRoot()
 	if err != nil {
-		s.debugf("[File][%s] failed to open store root for parent sync: %v", filename, err)
-		return
+		return errors.NewStorageError("failed to open store root for parent sync", err)
 	}
 	defer root.Close()
 
 	dir, err := root.Open(filepath.Dir(rel))
 	if err != nil {
-		s.debugf("[File][%s] failed to open parent directory for sync: %v", filename, err)
-		return
+		return errors.NewStorageError("failed to open parent directory for sync", err)
 	}
 	defer dir.Close()
 
-	if err := dir.Sync(); err != nil {
-		s.debugf("[File][%s] failed to sync parent directory: %v", filename, err)
+	if err := syncToDisk(dir); err != nil {
+		return errors.NewStorageError("failed to sync parent directory", err)
+	}
+
+	return nil
+}
+
+// syncDirsUpToRoot syncs the directory holding filename and each directory above it up to and
+// including the store root, so a directory the write created is itself on disk.
+func (s *File) syncDirsUpToRoot(filename string) error {
+	rel, err := s.storeRelPath(filename)
+	if err != nil {
+		return errors.NewStorageError("failed to calculate parent directory for sync", err)
+	}
+
+	root, err := s.openStoreRoot()
+	if err != nil {
+		return errors.NewStorageError("failed to open store root for parent sync", err)
+	}
+	defer root.Close()
+
+	for dirRel := filepath.Dir(rel); ; dirRel = filepath.Dir(dirRel) {
+		dir, err := root.Open(dirRel)
+		if err != nil {
+			return errors.NewStorageError("failed to open directory %s for sync", dirRel, err)
+		}
+
+		syncErr := syncToDisk(dir)
+		_ = dir.Close()
+
+		if syncErr != nil {
+			return errors.NewStorageError("failed to sync directory %s", dirRel, syncErr)
+		}
+
+		if dirRel == "." {
+			return nil
+		}
 	}
 }
 
@@ -1913,7 +2046,7 @@ func (s *File) writeFileAtomically(filename string, data []byte, perm os.FileMod
 		return errors.NewStorageError("[File][%s] failed to write temporary file", filename, err)
 	}
 
-	if err = s.syncAndCloseTempFile(file, tmpFilename); err != nil {
+	if err = s.syncAndCloseTempFile(file, tmpFilename, false); err != nil {
 		file = nil
 		return err
 	}

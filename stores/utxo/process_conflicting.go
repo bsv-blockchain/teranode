@@ -1,9 +1,7 @@
-// //go:build aerospike
-
 // Package utxo provides UTXO (Unspent Transaction Output) management for the BSV Blockchain Teranode implementation.
 //
 // This file implements conflicting transaction processing functionality for handling double-spend scenarios
-// and transaction conflicts in the UTXO store. It requires the aerospike build tag.
+// and transaction conflicts in the UTXO store.
 package utxo
 
 import (
@@ -361,6 +359,11 @@ func ProcessConflicting(ctx context.Context, s Store, blockHeight uint32, blockH
 		// so the descendant check below aborts and rolls back rather than erase its edge.
 		affected = affected.without(confirmed)
 	}
+	// Under strict lane input a winner spending a parent without a lane position is refused here,
+	// before the forward step below unspends the original owners.
+	if err = checkConflictLanes(ctx, s, winningSpends); err != nil {
+		return nil, nil, err
+	}
 	recovery, err = prepareConflictRecovery(ctx, s, affected.order, winningSpends)
 	if err != nil {
 		return nil, nil, err
@@ -518,6 +521,10 @@ func ProcessConflicting(ctx context.Context, s Store, blockHeight uint32, blockH
 //     moveForwardBlock pass skips ProcessConflicting on these hashes —
 //     re-running it would double-apply the UTXO swap and fail.
 func ReverseProcessConflicting(ctx context.Context, s Store, blockHeight uint32, blockHash chainhash.Hash, demotedTxHashes []chainhash.Hash, guards ...CurrentChainGuard) (cascadedToConflicting []chainhash.Hash, allTouched []chainhash.Hash, err error) {
+	// The strict lane check only reads, so it takes the store as given: the chain guard's wrapper
+	// does not pass on whether lane input is strict.
+	unguarded := s
+
 	for _, guard := range guards {
 		s = guard.protect(s)
 	}
@@ -669,6 +676,12 @@ func ReverseProcessConflicting(ctx context.Context, s Store, blockHeight uint32,
 			continue
 		}
 
+		// Under strict lane input a counter spending a parent without a lane position is refused
+		// here, before D is marked or unspent: refused after the unspend, the output would have no owner.
+		if laneErr := checkConflictLanes(ctx, unguarded, counterInputSpends(counterTxs)); laneErr != nil {
+			return nil, nil, laneErr
+		}
+
 		// Step 2: re-mark D + descendants Conflicting=true.
 		_, markedOrder, markErr := MarkConflictingRecursively(ctx, s, []chainhash.Hash{demotedHash})
 
@@ -697,7 +710,12 @@ func ReverseProcessConflicting(ctx context.Context, s Store, blockHeight uint32,
 			return nil, nil, errors.NewProcessingError("[ReverseProcessConflicting][%s] error building unspend records", demotedHash.String(), buildErr)
 		}
 
-		if unspendErr := s.Unspend(ctx, demotedSpends, false); unspendErr != nil {
+		// No lock flag: this move takes no lock on D's parents, so it has none to release. A
+		// parent can be locked by another holder, such as block validation waiting for its
+		// block to be mined, and passing false would clear that holder's lock on the SQL and
+		// Pebble stores. ProcessConflicting releases its own parent locks through
+		// SetConflictLocks.
+		if unspendErr := s.Unspend(ctx, demotedSpends); unspendErr != nil {
 			return nil, nil, errors.NewProcessingError("[ReverseProcessConflicting][%s] error unspending demoted tx inputs", demotedHash.String(), unspendErr)
 		}
 
@@ -734,6 +752,20 @@ func ReverseProcessConflicting(ctx context.Context, s Store, blockHeight uint32,
 	}
 
 	return cascadedToConflicting, allTouched, nil
+}
+
+// counterInputSpends names the outputs the counters spend, for the strict lane check
+// (checkConflictLanes), which reads only each spend's parent and output index.
+func counterInputSpends(counterTxs []*bt.Tx) []*Spend {
+	var spends []*Spend
+
+	for _, tx := range counterTxs {
+		for _, in := range tx.Inputs {
+			spends = append(spends, &Spend{TxID: in.PreviousTxIDChainHash(), Vout: in.PreviousTxOutIndex})
+		}
+	}
+
+	return spends
 }
 
 // isReverseFullyApplied returns true iff every input of the demoted tx D has
@@ -1203,7 +1235,10 @@ func refuseConfirmedWinningInputOwner(ctx context.Context, s Store, winningSpend
 	refused.add(confirmed...)
 
 	for _, sp := range winningSpends {
-		response, err := s.GetSpend(ctx, sp)
+		// Only the recorded spender matters here; an outpoint-only spend carries a zero hash marker.
+		query := *sp
+		query.UTXOHash = nil
+		response, err := s.GetSpend(ctx, &query)
 		if err != nil {
 			return errors.NewProcessingError("[ProcessConflicting] cannot read the spender of winning input %s:%d", sp.TxID.String(), sp.Vout, err)
 		}

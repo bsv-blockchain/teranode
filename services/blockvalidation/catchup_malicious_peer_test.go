@@ -907,6 +907,8 @@ func TestCatchup_SecretMiningDetection(t *testing.T) {
 			Return(false, nil)
 		mockBlockchainClient.On("GetBestBlockHeader", mock.Anything).
 			Return(bestBlockHeader, &model.BlockHeaderMeta{Height: 1000}, nil)
+		mockBlockchainClient.On("GetBestBlockHeaderUncached", mock.Anything).
+			Return(bestBlockHeader, &model.BlockHeaderMeta{Height: 1000}, nil)
 
 		mockBlockchainClient.On("GetBlockLocator", mock.Anything, mock.Anything, mock.Anything).
 			Return([]*chainhash.Hash{bestBlockHeader.Hash()}, nil)

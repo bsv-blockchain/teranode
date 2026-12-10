@@ -13,8 +13,13 @@
 | GRPCMaxRetries                       | int           | 3                | blockassembly_grpcMaxRetries                       | gRPC client retry attempts                                                           |
 | GRPCRetryBackoff                     | time.Duration | 2s               | blockassembly_grpcRetryBackoff                     | Retry delay timing                                                                   |
 | LivenessStallTimeout                 | time.Duration | 0s               | blockassembly_livenessStallTimeout                 | Liveness reports 503 if the main select stops being serviced for this long; 0 = off  |
+| ReorgStoreDeadline                   | time.Duration | 0s               | blockassembly_reorgStoreDeadline                   | Fail a fork reorg whose rebuilt subtrees are not stored within this time, before any longest-chain mark; 0 = wait with no time limit for the subtrees the reorg waits for (every one, or the first K0 with blockassembly_reorgAwaitedSubtrees); a subtree write that fails and is retried does not fail the reorg |
+| StoredPrefixTemplate                 | bool          | false            | blockassembly_storedPrefixTemplate                 | Cut the mining template at the first subtree not yet stored; startup only; false = build from every completed subtree |
+| StoreQueueMaxMB                      | int           | 4096             | blockassembly_storeQueueMaxMB                      | Most megabytes of subtree store requests held at once; only with blockassembly_storedPrefixTemplate on |
+| ReorgFastPath                        | bool          | false            | blockassembly_reorgFastPath                        | Apply a fork reorg that passes every gate to the pending set in place; startup only; false = every fork reorg rebuilds it. When true, validating a block that competes with the tip, and then its child, also builds their set in the background: up to a quarter of the cores and a set of the winning blocks' size in memory, not started past three quarters of GOMEMLIMIT |
+| ReorgAwaitedSubtrees                 | int           | 0                | blockassembly_reorgAwaitedSubtrees                 | Subtrees a fork reorg waits to have stored before its marks, with the stored-prefix template on; 0 = wait for every subtree |
 | LocalDAHCache                        | string        | ""               | blockassembly_localDAHCache                        | **UNUSED** - Reserved for future DAH caching                                         |
-| MaxBlockReorgRollback                | int           | 100              | blockassembly_maxBlockReorgRollback                | **UNUSED** - Defined but not referenced in code                                      |
+| MaxBlockReorgRollback                | int           | 100              | blockassembly_maxBlockReorgRollback                | **UNUSED** - Not read by any code; does not limit reorg depth                        |
 | MoveBackBlockConcurrency             | int           | 375              | blockassembly_moveBackBlockConcurrency             | Concurrency limit for reorg processing (SubtreeProcessor)                            |
 | ProcessRemainderTxHashesConcurrency  | int           | 375              | blockassembly_processRemainderTxHashesConcurrency  | Concurrency limit for remainder tx hash processing                                   |
 | ReconcileInterval                    | time.Duration | 30s              | blockassembly_reconcileInterval                    | Idle polling interval, and how often a pass re-reads the low-water mark without a BlockMinedUnset; 0 disables both (a lost BlockMinedUnset then leaves block assembly on an invalidated tip until the next invalidation or a restart), unfinished reset recovery still retries, at most three passes before the history is given up |
@@ -28,8 +33,8 @@
 | InitialMerkleItemsPerSubtree         | int           | 1048576          | initial_merkle_items_per_subtree                   | Initial subtree size                                                                 |
 | MinimumMerkleItemsPerSubtree         | int           | 1024             | minimum_merkle_items_per_subtree                   | Minimum subtree size                                                                 |
 | MaximumMerkleItemsPerSubtree         | int           | 1048576          | maximum_merkle_items_per_subtree                   | Maximum subtree size                                                                 |
-| DoubleSpendWindow                    | time.Duration | 0                | double_spend_window_millis | Double-spend detection window; 0 disables it                                         |
-| MaxGetReorgHashes                    | int           | 10000            | blockassembly_maxGetReorgHashes                    | **CRITICAL** - Reorganization hash limit                                             |
+| DoubleSpendWindow                    | time.Duration | 0                | blockassembly_doubleSpendWindowMillis | Double-spend detection window; 0 disables it                                         |
+| MaxGetReorgHashes                    | int           | 10000            | blockassembly_maxGetReorgHashes                    | **CRITICAL** - Hard reorg depth limit: a reorg that moves back more blocks than this is refused |
 | MinerWalletPrivateKeys               | []string      | []               | miner_wallet_private_keys                          | Mining wallet keys                                                                   |
 | EmergencyDifficultyDelay             | time.Duration | 0s               | blockassembly_emergencyDifficultyDelay             | Extra wait before a minimum-difficulty candidate; staggers miners (testnets only)    |
 | DifficultyCache                      | bool          | true             | blockassembly_difficultyCache                      | Enables difficulty calculation caching (Blockchain service)                          |
@@ -39,6 +44,8 @@
 | ParentValidationBatchSize            | int           | 1000             | blockassembly_parentValidationBatchSize            | Parent validation batch size                                                         |
 | OnRestartRemoveInvalidParentChainTxs | bool          | true             | blockassembly_onRestartRemoveInvalidParentChainTxs | Filters transactions with invalid parent chains                                      |
 | SubtreeStorageWorkers                | int           | 4                | blockassembly_subtreeStorageWorkers                | Workers for subtree storage operations                                               |
+| SubtreeStorageMetaWorkers            | int           | 0                | blockassembly_subtreeStorageMetaWorkers            | Subtree meta builds that run at once; 0 means GOMAXPROCS; only with blockassembly_storedPrefixTemplate on |
+| SubtreeStorageWriters                | int           | 0                | blockassembly_subtreeStorageWriters                | Subtree and meta blob writes that run at once; 0 means twice blockassembly_subtreeStorageWorkers; only with blockassembly_storedPrefixTemplate on |
 | SubtreeAnnouncementInterval          | time.Duration | 10s              | blockassembly_subtreeAnnouncementInterval          | Subtree announcement frequency                                                       |
 | UseColumnarBatch                     | bool          | false            | blockassembly_useColumnarBatch                     | Use columnar batch format for data layout                                            |
 | UnminedTxDiskSortPaths               | []string      | []               | blockassembly_unminedTxDiskSortPath                | Pipe-separated directories for disk-sorted unmined reload runs (OS temp dir if empty) |
@@ -49,6 +56,7 @@
 | StoreTxInpointsForSubtreeMeta        | bool          | true             | blockassembly_storeTxInpointsForSubtreeMeta        | Store transaction input points in subtree metadata (required for checkblocktemplate) |
 | IdleSleepDuration                    | time.Duration | 10ms             | blockassembly_idle_sleep_duration                  | Sleep duration when subtree processor queue is empty                                 |
 | MaxTransactionsInMemory              | uint64        | 0                | blockassembly_maxTransactionsInMemory              | Refuse ingest while this many transactions are held in memory (subtrees plus queue); block transactions are not refused; 0 = off |
+| MinedTxSetRetention                  | time.Duration | 10s              | blockassembly_minedTxSetRetention                  | How long an applied block's transaction set is kept, plus blockassembly_doubleSpendWindowMillis when retention is above 0, so a late hand-off, or a queued transaction the window held back, of a transaction it mined stays out of assembly; holds about 33 bytes per transaction of each block applied in that time; a fast-path reorg's winners stay until the batches queued at the reorg are checked; 0 = off |
 | CoinbaseRecoveryMaxGapBlocks         | int           | 200              | blockassembly_coinbaseRecoveryMaxGapBlocks         | Startup scan window below the tip, and the largest coinbase gap auto-repair will fix |
 | CoinbaseRecoveryConsecutiveGood      | int           | 6                | blockassembly_coinbaseRecoveryConsecutiveGood      | Consecutive present coinbases proving the gap floor during walk-back                 |
 | CoinbaseRecoveryMaxAttempts          | int           | 3                | blockassembly_coinbaseRecoveryMaxAttempts          | Automatic coinbase-recovery attempts before raising an operator alert                |
@@ -229,8 +237,9 @@ operator that the UTXO state needs manual intervention.
 
 ### Reorganization Handling
 
-- `MaxGetReorgHashes` prevents excessive memory usage during large reorganizations
-- Works with `MaxBlockReorgRollback`, `MoveBackBlockConcurrency`
+- `MaxGetReorgHashes` is the one reorg depth limit. A reorg that moves back more blocks than this value is refused: Block Assembly logs "reorg is too big", stays on the old tip, and does not reset
+- `MoveBackBlockConcurrency` bounds the concurrency of subtree processing during a reorg
+- `MaxBlockReorgRollback` does not limit reorg depth
 
 ### Dynamic Subtree Sizing
 
@@ -244,6 +253,7 @@ operator that the UTXO state needs manual intervention.
 - `ParentValidationBatchSize`: Controls batch processing size (default: 1000)
 - `OnRestartRemoveInvalidParentChainTxs = true` (default): Filters out transactions with invalid parent chains
 - `OnRestartRemoveInvalidParentChainTxs = false`: Keeps transactions despite invalid parents
+- With `OnRestartValidateParentChain = true`, a transaction that sorts before its unmined parent (CreatedAt order) is dropped on reload, and so are all its descendants. With `OnRestartRemoveInvalidParentChainTxs = false`, a failing parent listed before the unmined parent skips the direct check, so that transaction is kept
 
 ## Service Dependencies
 
@@ -259,7 +269,7 @@ operator that the UTXO state needs manual intervention.
 | Setting | Validation | Impact | When Checked |
 |---------|------------|--------|-------------|
 | GRPCListenAddress | Must not be empty | Service skipped if empty | During daemon startup |
-| MaxGetReorgHashes | Limits reorganization processing | Memory protection during reorgs | During reorg processing |
+| MaxGetReorgHashes | Limits reorganization depth | Refuses a reorg that moves back too many blocks | During reorg processing |
 | Channel Buffers | Must accommodate processing loads | Pipeline performance and backpressure | During Init() |
 
 ## Configuration Examples
