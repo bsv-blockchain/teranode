@@ -19,7 +19,7 @@ const peerNotFoundKey = "catchup_peer_not_found"
 const blockDataGoneKey = "catchup_block_data_gone"
 
 // blockDataGoneRecheckInterval is how long catch-up stays stopped at a block whose data is gone
-// from every peer before one catch-up checks whether a peer serves it again.
+// from the peers asked before one catch-up checks whether a peer serves it again.
 const blockDataGoneRecheckInterval = 10 * time.Minute
 
 // blockDataGone records a block whose subtree data no peer can serve any more. Catch-up cannot get
@@ -112,7 +112,7 @@ func (u *Server) readTipHash(ctx context.Context) (*chainhash.Hash, error) {
 	return tip.Hash(), nil
 }
 
-// stopCatchupForGoneData records that every peer answered 404 for a block's data. It logs the
+// stopCatchupForGoneData records that every peer asked answered 404 for a block's data. It logs the
 // error once per block, and a shorter line on each recheck that finds the data still gone.
 //
 // Catch-up validates the blocks before the gone one first, so the tip is normally its parent. If
@@ -124,9 +124,9 @@ func (u *Server) stopCatchupForGoneData(ctx context.Context, found *blockDataGon
 
 		switch {
 		case err != nil:
-			u.logger.Warnf("[catchup] Could not read the tip after block %s was found gone from every peer; recording the stop, which the next catchup request checks against the tip: %v", found.blockHash.String(), err)
+			u.logger.Warnf("[catchup] Could not read the tip after block %s was found gone from the peers asked; recording the stop, which the next catchup request checks against the tip: %v", found.blockHash.String(), err)
 		case *tip != found.parentHash:
-			u.logger.Infof("[catchup] Block %s at height %d has no data on any peer, but the tip %s is not its parent; no stop recorded", found.blockHash.String(), found.height, tip.String())
+			u.logger.Infof("[catchup] Block %s at height %d has no data on the peers asked, but the tip %s is not its parent; no stop recorded", found.blockHash.String(), found.height, tip.String())
 			return
 		}
 	}
@@ -145,7 +145,7 @@ func (u *Server) stopCatchupForGoneData(ctx context.Context, found *blockDataGon
 	prometheusCatchupBlockDataGone.Set(1)
 
 	if previous != nil && previous.blockHash == gone.blockHash {
-		u.logger.Infof("[catchup] Block %s at height %d: its data is still gone from every peer; checking again in %s", gone.blockHash.String(), gone.height, blockDataGoneRecheckInterval)
+		u.logger.Infof("[catchup] Block %s at height %d: its data is still gone from the peers asked; checking again in %s", gone.blockHash.String(), gone.height, blockDataGoneRecheckInterval)
 		return
 	}
 
@@ -154,7 +154,7 @@ func (u *Server) stopCatchupForGoneData(ctx context.Context, found *blockDataGon
 		return
 	}
 
-	u.logger.Errorf("[catchup] Block %s at height %d cannot be validated: all %d peers asked answered 404 for its subtree %s, so its data is gone from every peer. This node stays at height %d and needs a reseed. Catchup stops, charges no peer, and checks again on the first request after %s", gone.blockHash.String(), gone.height, gone.peers, gone.subtreeHash.String(), gone.height-1, blockDataGoneRecheckInterval)
+	u.logger.Errorf("[catchup] Block %s at height %d cannot be validated: all %d peers asked answered 404 for its subtree %s, so its data looks gone from the network. This node stays at height %d and needs a reseed. Catchup stops, charges no peer, and checks again on the first request after %s", gone.blockHash.String(), gone.height, gone.peers, gone.subtreeHash.String(), gone.height-1, blockDataGoneRecheckInterval)
 }
 
 // skipCatchupWhileDataGone reports whether a catch-up should be skipped because the node is still
@@ -173,12 +173,12 @@ func (u *Server) skipCatchupWhileDataGone(ctx context.Context, target *chainhash
 
 	tip, err := u.readTipHash(ctx)
 	if err != nil {
-		u.logger.Warnf("[catchup] Could not read the tip to check the stop for block %s, whose data was gone from every peer; running catchup towards %s: %v", gone.blockHash.String(), target.String(), err)
+		u.logger.Warnf("[catchup] Could not read the tip to check the stop for block %s, whose data was gone from the peers asked; running catchup towards %s: %v", gone.blockHash.String(), target.String(), err)
 		return false
 	}
 
 	if *tip != gone.parentHash {
-		u.logger.Infof("[catchup] The tip moved from %s, the parent of block %s, whose data was gone from every peer, so the stop has ended", gone.parentHash.String(), gone.blockHash.String())
+		u.logger.Infof("[catchup] The tip moved from %s, the parent of block %s, whose data was gone from the peers asked, so the stop has ended", gone.parentHash.String(), gone.blockHash.String())
 		u.clearBlockDataGone()
 
 		return false
@@ -193,7 +193,7 @@ func (u *Server) skipCatchupWhileDataGone(ctx context.Context, target *chainhash
 		return false
 	}
 
-	u.logger.Debugf("[catchup] Skipping catchup towards %s: block %s at height %d has no data on any peer; next check at %s", target.String(), gone.blockHash.String(), gone.height, gone.recheckAt.Format(time.RFC3339))
+	u.logger.Debugf("[catchup] Skipping catchup towards %s: block %s at height %d has no data on the peers that answered 404; next check at %s", target.String(), gone.blockHash.String(), gone.height, gone.recheckAt.Format(time.RFC3339))
 
 	return true
 }
