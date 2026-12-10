@@ -22,8 +22,9 @@ const blockDataGoneKey = "catchup_block_data_gone"
 // from the peers asked before one catch-up checks whether a peer serves it again.
 const blockDataGoneRecheckInterval = 10 * time.Minute
 
-// blockDataGone records a block whose subtree data no peer can serve any more. Catch-up cannot get
-// past it, so the node stays at the block's parent until a peer serves the data or it is reseeded.
+// blockDataGone records a block whose subtree data every peer asked answered 404 for. Catch-up
+// cannot get past it until a peer serves the data, so the node stays at the block's parent; if no
+// peer serves it, it needs a reseed.
 type blockDataGone struct {
 	blockHash   chainhash.Hash
 	parentHash  chainhash.Hash
@@ -154,7 +155,7 @@ func (u *Server) stopCatchupForGoneData(ctx context.Context, found *blockDataGon
 		return
 	}
 
-	u.logger.Errorf("[catchup] Block %s at height %d cannot be validated: all %d peers asked answered 404 for its subtree %s, so its data looks gone from the network. This node stays at height %d and needs a reseed. Catchup stops, charges no peer, and checks again on the first request after %s", gone.blockHash.String(), gone.height, gone.peers, gone.subtreeHash.String(), gone.height-1, blockDataGoneRecheckInterval)
+	u.logger.Errorf("[catchup] Block %s at height %d cannot be validated: all %d peers asked answered 404 for its subtree %s, so its data looks gone from the network. This node stays at height %d and needs a reseed unless another peer serves it. Catchup stops, charges no peer, and checks again on the first request after %s", gone.blockHash.String(), gone.height, gone.peers, gone.subtreeHash.String(), gone.height-1, blockDataGoneRecheckInterval)
 }
 
 // skipCatchupWhileDataGone reports whether a catch-up should be skipped because the node is still

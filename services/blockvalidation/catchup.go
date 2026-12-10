@@ -851,8 +851,8 @@ func (u *Server) releaseCatchupLock(ctx *CatchupContext, err *error) {
 			errorType = "local_block_wait_timeout"
 			isPeerError = false
 		case blockDataGoneFrom(*err) != nil:
-			// Every peer asked answered 404 for a block's subtree data: it is gone from the
-			// network. No peer did anything wrong. Must precede the ErrExternal case.
+			// Every peer asked answered 404 for a block's subtree data, which points at pruned
+			// data rather than a failing peer. Must precede the ErrExternal case.
 			errorType = "peer_data_gone"
 			isPeerError = false
 		case errors.Is(*err, errors.ErrExternal):
