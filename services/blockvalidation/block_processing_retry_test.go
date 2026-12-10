@@ -465,7 +465,8 @@ func TestProcessCatchupChItem(t *testing.T) {
 	}
 
 	// Each new announcement is a new target hash, so the per-hash cap never held and the node
-	// retried every minute. The stop is keyed on the stuck tip instead, and rechecks on a timer.
+	// retried every minute. The stop is keyed on the stuck tip instead. The first catch-up request
+	// after the recheck interval runs one recheck.
 	t.Run("data gone from every peer stops catchup at the stuck tip and blames no one", func(t *testing.T) {
 		tip := namedBlock("stuck-tip")
 		gone := &blockDataGone{blockHash: chainhash.HashH([]byte("gone")), parentHash: *tip.Hash(), height: 417, subtreeHash: chainhash.HashH([]byte("subtree")), peers: 2}
