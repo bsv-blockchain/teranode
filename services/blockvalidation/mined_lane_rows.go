@@ -23,7 +23,8 @@ import (
 // lane at the block's ID (meta.ID), so a block of only its coinbase takes one row. The insert is
 // insert-only and takes the same rows twice, so a retry after a kill changes nothing. An invalid
 // block and a run that unmarks a block take no rows, and neither holds mined_set back. A failure
-// returns an error, which leaves mined_set false for the retry.
+// returns an error. The caller then leaves mined_set false for the retry, unless lane input is not
+// strict and the block's rows are already stored at generation 0 (markMinedIfLaneRowsStored).
 // files are the block's lane bitmaps files the setMined worker read before its mined write, or nil
 // to read them here (laneBlockRows). members is what the block's mined write returned
 // for its members' own lane positions, nil when the run made no mined write (quick validation's
@@ -79,6 +80,138 @@ func (u *BlockValidation) storeMinedLaneRows(ctx context.Context, block *model.B
 	u.checkLaneMembership(block, meta.ID, taken, members)
 
 	return nil
+}
+
+// markMinedIfLaneRowsStored is the stored-rows shortcut at the mined step's row step: when the step
+// failed (rows that cannot be built, or the insert) and the
+// block's lane map rows are already stored at mined_set generation 0, it sets mined_set and reports
+// that it did. The mined write before the row step succeeded, so every record it wrote carries the
+// block's id; it passed over the transactions the lane bitmaps files list as stored without a record,
+// a record of which, if one exists, keeps what it held before, as after a normal run. A failed
+// read of the lane bitmaps files returns before the mined write, so it never reaches this shortcut.
+// The membership check does not run for a block marked this way. The caller does not call it at
+// strict lane input.
+func (u *BlockValidation) markMinedIfLaneRowsStored(ctx context.Context, block *model.Block, meta *model.BlockHeaderMeta) (bool, error) {
+	stored, err := u.laneRowsStoredAtGenerationZero(ctx, block, meta)
+	if err != nil || !stored {
+		return false, err
+	}
+
+	if err = u.setMinedOnStoredRows(ctx, block, meta); err != nil {
+		return false, err
+	}
+
+	return true, nil
+}
+
+// markMinedAfterIncompleteWrite is the stored-rows shortcut at the mined write. It runs only when the
+// only records the write left unmarked are ones that do not exist, and it found nothing else
+// (model.MinedWriteIncompleteKey): every other record the write sent was marked in full, its extra
+// records unlocked, the batches that succeeded hold no transaction already on our chain, and the check
+// against older blocks ran. The write sends no transaction the lane bitmaps files list as stored
+// without a record; the record read below checks those too. It sets mined_set when all of these hold, and reports whether it did:
+//   - the block's lane map rows are stored at mined_set generation 0;
+//   - every record of the block carries the block's id (ids[0]), the failed batches' included;
+//   - no record names a block id that no stored block holds, which is a heal cut part way;
+//   - no record names a block on our chain other than the block itself.
+//
+// A record the store does not have is allowed: quick validation stores a transaction with only
+// unspendable outputs without one, and the pruner deletes spent ones. That holds for every record
+// too: a block of only such transactions, or one whose records were all pruned, is marked on its
+// rows. queried is the ids the mined write's check against older blocks asked about. An error from
+// its own reads is returned for the caller to log; the block is then left to the failure path, as
+// when a condition does not hold. The mined_set write's own failures, setMinedRequeueError and
+// storedRowsMarkError, are the run's result. The caller does not call it at strict lane input.
+func (u *BlockValidation) markMinedAfterIncompleteWrite(ctx context.Context, block *model.Block, meta *model.BlockHeaderMeta, ids, queried []uint32) (bool, error) {
+	stored, err := u.laneRowsStoredAtGenerationZero(ctx, block, meta)
+	if err != nil || !stored {
+		return false, err
+	}
+
+	existing, carried, _, _, err := u.countMissingRecords(ctx, block, nil)
+	if err != nil {
+		return false, errors.NewServiceError("[setTxMined][%s] reading the block ids the block's records carry", block.Hash().String(), err)
+	}
+
+	// A record without the block's id keeps the shortcut off. It may be unfinished, untagged since, or
+	// an existing record quick validation listed as stored without a record; the failure path judges it.
+	if countHashes(carried[ids[0]]) != countHashes(existing) {
+		return false, nil
+	}
+
+	allIDs := queried
+	for id := range carried {
+		allIDs = append(allIDs, id)
+	}
+
+	if unstored, idsErr := u.recordsNameAnUnstoredBlock(ctx, allIDs); idsErr != nil || unstored {
+		return false, idsErr
+	}
+
+	// A record of a failed batch that names a block on our chain only keeps the shortcut off. The
+	// verdict is held on purpose: the mined write gives it once that batch goes through, as it does
+	// for every batch, and the block stays unmarked until then.
+	if onChain, chainErr := u.recordsNameABlockOnOurChain(ctx, block.Hash(), ids, carried); chainErr != nil || onChain {
+		return false, chainErr
+	}
+
+	if err = u.setMinedOnStoredRows(ctx, block, meta); err != nil {
+		return false, err
+	}
+
+	return true, nil
+}
+
+// laneRowsStoredAtGenerationZero reports whether block's lane map rows are stored and its mined_set
+// generation is still 0, on a valid block with lanes stamping: the state both stored-rows shortcuts
+// need. Two kinds of rows can be stored then. Rows block validation wrote go in after quick
+// validation's creates, which mark mined every record they write, or after the mined step's mined
+// write; both are the last write before mined_set, and only a write that bumps the generation clears
+// mined_set or untags a record. Rows the seeder wrote stand for snapshot records that carry block id 0, not the
+// block's, so at the mined write the record check leaves such a block to the failure path. A block
+// with no rows yet, at a later generation, or invalid (as every unmarking run's block is) is left
+// failed: a full run would fail at the mined write on a transaction stored without a record, or on
+// a record the pruner has since deleted, and the heal would add records the stored rows do not hold.
+func (u *BlockValidation) laneRowsStoredAtGenerationZero(ctx context.Context, block *model.Block, meta *model.BlockHeaderMeta) (bool, error) {
+	// meta.Invalid repeats what callers already ensure (every unmarking run's block is invalid, and
+	// neither shortcut runs for one); it is kept so the gate reads whole on its own.
+	if meta.Invalid || meta.MinedSetGeneration != 0 || u.settings == nil || !u.settings.UtxoStore.LaneMigration.Stamps() {
+		return false, nil
+	}
+
+	rows, err := u.blockchainClient.LaneMapRows(ctx, meta.ID)
+	if err != nil {
+		return false, errors.NewServiceError("[setTxMined][%s] reading the block's lane map rows", block.Hash().String(), err)
+	}
+
+	return len(rows) > 0, nil
+}
+
+// setMinedOnStoredRows sets mined_set at generation 0 on block, whose lane map rows are stored. A
+// generation that moved since is returned as setMinedRequeueError, and any other failure as
+// storedRowsMarkError, which keeps the block from the heal.
+func (u *BlockValidation) setMinedOnStoredRows(ctx context.Context, block *model.Block, meta *model.BlockHeaderMeta) error {
+	if err := u.blockchainClient.SetBlockMinedSet(ctx, block.Hash(), 0); err != nil {
+		if errors.Is(err, errors.ErrStateError) {
+			return &setMinedRequeueError{reason: "mined_set generation moved before the block's stored rows were marked: " + err.Error()}
+		}
+
+		return &storedRowsMarkError{err: errors.NewServiceError("[setTxMined][%s] failed to set block mined", block.Hash().String(), err)}
+	}
+
+	u.logger.Infof("[setTxMined][%s] block %d already has its lane map rows at mined_set generation 0, so only mined_set was set", block.Hash().String(), meta.ID)
+
+	return nil
+}
+
+// countHashes is the number of hashes across bySubtree's lists.
+func countHashes(bySubtree map[int][]*chainhash.Hash) int {
+	n := 0
+	for _, hashes := range bySubtree {
+		n += len(hashes)
+	}
+
+	return n
 }
 
 // rowsStoredBeforeCoinbaseLane reports whether block already has rows that are rows without its
@@ -189,6 +322,38 @@ func (u *BlockValidation) rewriteSubtreeLaneBitmaps(ctx context.Context, block *
 	}
 
 	return lanes, nil
+}
+
+// recordsNameABlockOnOurChain reports whether a record of the block names a block on its own chain
+// other than itself, which means a transaction already on our chain. It judges carried ids, every
+// block id the block's records hold, the way the mined write judges the ids of the batches that
+// succeeded. ids is the block's own id followed by its recent ancestors' ids, and older ids are
+// asked of the blockchain. The batches that failed are judged only here.
+func (u *BlockValidation) recordsNameABlockOnOurChain(ctx context.Context, blockHash *chainhash.Hash, ids []uint32, carried map[uint32]map[int][]*chainhash.Hash) (bool, error) {
+	recent := make(map[uint32]struct{}, len(ids))
+	for _, id := range ids[1:] {
+		recent[id] = struct{}{}
+	}
+
+	var older []uint32
+
+	for id := range carried {
+		if id == ids[0] {
+			continue
+		}
+
+		if _, ok := recent[id]; ok {
+			return true, nil
+		}
+
+		older = append(older, id)
+	}
+
+	if len(older) == 0 {
+		return false, nil
+	}
+
+	return u.blockchainClient.CheckBlockIsAncestorOfBlock(ctx, older, blockHash)
 }
 
 // keepLaneBitmapsWithTheirSubtree gives the subtree's lane bitmaps file, just written with no

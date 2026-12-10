@@ -44,7 +44,9 @@ import (
 const (
 	// outputIndexStride is how many outputs one index entry covers. A lookup parses forward at
 	// most this many outputs from an entry. 64 outputs of a P2PKH fan-out are about 2.2 KB, inside
-	// the one 16 KB record a read from mainnet-aero's external store costs at least.
+	// the one 16 KB record a read from mainnet-aero's external store costs at least. Each footer
+	// records its stride and a reader refuses any other (parseOutputIndex), so a change here needs a
+	// new format version: every 2.0 file already written would otherwise fault to a whole read.
 	outputIndexStride = 64
 
 	outputIndexTrailerBytes = 8
@@ -304,9 +306,11 @@ func (ix *outputIndex) span(vout uint32) (start, end uint32, ok bool) {
 
 // parseOutputIndex parses the trailer of a payload of payloadSize bytes, then the footer it
 // points at, read through readAt. Any inconsistency is a storage error: the file is corrupt. An
-// index of more than maxCount outputs (maxExternalOutputCount, which the whole read applies too) is
-// refused: a footer longer than such an index before it is read, and a larger count after. A stride
-// other than outputIndexStride is refused once the footer is read.
+// index of more than maxCount outputs is refused: a footer longer than such an index before it is
+// read, and a larger count after. maxCount is maxExternalOutputCount, the bound the whole read of an
+// outputs file applies (outputsBlobOutputs). The whole read of a tx file (txBlobOutputs) has no such
+// bound, so a tx file of more outputs, which the whole read accepts, is refused here.
+// A stride other than outputIndexStride is refused once the footer is read.
 func parseOutputIndex(readAt func(pos int64, n int) ([]byte, error), payloadSize int64, maxCount uint64) (*outputIndex, error) {
 	if payloadSize < outputIndexFixedBytes+outputIndexTrailerBytes {
 		return nil, errors.NewStorageError("output index: payload of %d bytes is too short for an index", payloadSize)
@@ -891,6 +895,9 @@ func (s *Store) readUtxoSlotResults(pages map[utxoPage]*utxoPageRead, order []ut
 			read.missing = true
 		case result.Err != nil:
 			read.err = errors.NewStorageError("error reading utxo page %d of %s", order[i].page, order[i].txid.String(), result.Err)
+		case result.Record == nil:
+			// No error and no record: the page was not answered, which says nothing about whether it exists.
+			read.err = errors.NewStorageError("utxo page %d of %s gave neither a record nor an error", order[i].page, order[i].txid.String())
 		default:
 			slots, ok := result.Record.Bins[fields.Utxos.String()].([]interface{})
 			if !ok {
@@ -981,15 +988,30 @@ func (s *Store) checkIndexedParent(parent *indexedParent, pages map[utxoPage]*ut
 		return verified, false
 	}
 
-	// A stop at a missing page is logged by logMissingPages; any other stop is the record and the
-	// file disagreeing on this output.
+	// A stop at a missing page is logged by logMissingPages; any other stop is a slot that does not
+	// hold a utxo hash, or the record and the file disagreeing on this output.
 	if read := pages[utxoPage{txid: parent.txid, page: unsettled / batchSize}]; read != nil && !read.missing {
-		s.logger.Warnf("[completeIndexedParents][%s] output %d of the 2.0 file and its utxo slot disagree, so the parent is read whole", parent.txid.String(), unsettled)
+		if slot, _ := slotOf(unsettled); malformedUtxoSlot(slot) {
+			s.logger.Warnf("[completeIndexedParents][%s] the utxo slot of output %d is malformed, so the parent is read whole", parent.txid.String(), unsettled)
+		} else {
+			s.logger.Warnf("[completeIndexedParents][%s] output %d of the 2.0 file and its utxo slot disagree, so the parent is read whole", parent.txid.String(), unsettled)
+		}
 	}
 
 	s.logMissingPages(parent, pages, batchSize)
 
 	return nil, true
+}
+
+// malformedUtxoSlot reports whether slot is set but does not start with a utxo hash.
+func malformedUtxoSlot(slot interface{}) bool {
+	if slot == nil {
+		return false
+	}
+
+	stored, ok := slot.([]byte)
+
+	return !ok || len(stored) < chainhash.HashSize
 }
 
 // rereadWhole reads parent whole after its indexed read could not be settled, under a context
