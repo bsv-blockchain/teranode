@@ -151,9 +151,9 @@ func (u *Server) tryAlternativePeersForCatchup(ctx context.Context, block *model
 			return false, true
 		}
 
-		// Every peer catch-up can ask answered 404 for a block's data. Another peer cannot
-		// serve it, so stop here and add no charge. Only a lone peer's 404 was charged, by the fetch. Dropping the cached alternatives keeps the
-		// caller from running them.
+		// Every peer this run asked answered 404 for a block's data. Stop here and add no
+		// charge; the fetch charged a lone peer's 404. Dropping the cached alternatives keeps
+		// the caller from running them; one not asked is tried when it next announces.
 		if gone := blockDataGoneFrom(altErr); gone != nil {
 			u.stopCatchupForGoneData(ctx, gone)
 			u.catchupAlternatives.Delete(*blockHash)
