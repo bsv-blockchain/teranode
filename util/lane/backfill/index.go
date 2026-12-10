@@ -351,6 +351,18 @@ func (x *SourceIndex) Source(tipBlockID uint32, tipHash chainhash.Hash, chain Ma
 	return StreamSource{SourceTipBlockID: tipBlockID, SourceTipHash: tipHash, Suffix: suffix, Blocks: x.blocks(chain)}, nil
 }
 
+// Number numbers the index into m, whose header names the best block the index was built at.
+func (x *SourceIndex) Number(ctx context.Context, m *Manifest, chain MainChain, seen Seen) (lane.ConversionSegment, error) {
+	h := m.Header()
+
+	src, err := x.Source(h.SourceTipBlockID, h.SourceTipHash, chain)
+	if err != nil {
+		return lane.ConversionSegment{}, err
+	}
+
+	return NumberStream(ctx, m, src, IndexFacts{}, seen)
+}
+
 func (x *SourceIndex) suffix() ([]chainhash.Hash, error) {
 	it, err := x.db.NewIter(&pebble.IterOptions{LowerBound: []byte{suffixKeyPrefix}, UpperBound: []byte{suffixKeyPrefix + 1}})
 	if err != nil {

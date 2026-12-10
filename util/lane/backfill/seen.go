@@ -9,12 +9,14 @@ import (
 	"github.com/cockroachdb/pebble/v2/bloom"
 )
 
-// diskSeenBatch is how many additions a DiskSeen holds in its batch before writing them on.
-const diskSeenBatch = 1 << 20
+// diskSeenBatch is how many additions a DiskSeen holds in its batch before writing them on. It
+// keeps a batch well under half the memtable, so pebble applies it to the memtable rather than
+// flushing it as a table of its own.
+const diskSeenBatch = 1 << 16
 
 // diskCacheBytes bounds the block cache of each pebble database the conversion opens, so a
-// numbering's memory does not grow with the store.
-const diskCacheBytes = 64 << 20
+// numbering's memory does not grow with the store. A variable only so the cost test can compare.
+var diskCacheBytes int64 = 64 << 20
 
 // DiskSeen is a Seen kept in a pebble database of its own, for a numbering whose transactions do
 // not fit in memory. It keeps no log: a crash loses it, and each Number needs an empty one anyway.

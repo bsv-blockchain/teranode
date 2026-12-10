@@ -305,11 +305,6 @@ func numberManifest(ctx context.Context, path string, h backfill.Header, index *
 			path, got.Segment, got.First, got.SourceTipHash, h.Segment, h.First, h.SourceTipHash)
 	}
 
-	src, err := index.Source(h.SourceTipBlockID, h.SourceTipHash, chain)
-	if err != nil {
-		return lane.ConversionSegment{}, 0, err
-	}
-
 	seen, err := backfill.OpenDiskSeen(filepath.Join(work, "seen"))
 	if err != nil {
 		return lane.ConversionSegment{}, 0, err
@@ -317,7 +312,7 @@ func numberManifest(ctx context.Context, path string, h backfill.Header, index *
 
 	defer func() { _ = seen.Close() }()
 
-	seg, err := backfill.NumberStream(ctx, m, src, backfill.IndexFacts{}, seen)
+	seg, err := index.Number(ctx, m, chain, seen)
 
 	return seg, len(m.Blocks()), err
 }

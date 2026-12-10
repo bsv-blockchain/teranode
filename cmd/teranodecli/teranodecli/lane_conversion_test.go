@@ -460,14 +460,17 @@ func TestRunLaneConversionCountOnly(t *testing.T) {
 	whole, err := os.ReadFile(path)
 	require.NoError(t, err)
 
-	// A crash in the middle of writing the end record leaves it cut short.
-	require.NoError(t, os.Truncate(path, int64(len(whole)-5)))
+	// A crash leaves the last record cut short: the end record, or a block record, which the rerun
+	// checks the written blocks before against the source.
+	for _, cut := range []int{len(whole) - 5, len(whole) / 2} {
+		require.NoError(t, os.Truncate(path, int64(cut)))
 
-	countOnly(scan, "numbered")
+		countOnly(scan, "numbered")
 
-	again, err := os.ReadFile(path)
-	require.NoError(t, err)
-	require.Equal(t, whole, again, "the rerun continues the cut manifest to the same file")
+		again, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.Equal(t, whole, again, "the rerun continues the manifest cut at byte %d to the same file", cut)
+	}
 
 	// A run that would record refuses: this build writes no positions.
 	out, err = c.run(c.chain, scan, "record", false)
@@ -487,31 +490,46 @@ func TestRunLaneConversionCountOnly(t *testing.T) {
 }
 
 // A lease hand-out in the coinbase or the conversion lane, which the lease service never grants,
-// stops the run before the scan.
+// stops the run before the scan. A seed's grant there is not a hand-out the run refuses.
 func TestRunLaneConversionRefusesAGrantInAReservedLane(t *testing.T) {
-	for _, l := range []uint8{lane.CoinbaseLane, lane.BackfillLane} {
-		c := newLaneConversionHarness(t)
-		scanned := false
-
-		out, err := c.runWith(&grantingChain{SQL: c.chain, grant: lane.CapGrant{Lane: l, First: 7}}, func(context.Context, *audit.Chain, *backfill.SourceIndex) (*audit.Tally, error) {
-			scanned = true
-			return nil, errors.NewProcessingError("scanned")
-		}, laneConversionOptions{manifest: filepath.Join(c.dir, "m"), countOnly: true})
-		require.ErrorContains(t, err, fmt.Sprintf("lane %d holds a lease hand-out", l), out)
-		require.False(t, scanned)
+	cases := []struct {
+		lane    uint8
+		holder  string
+		height  int
+		wantErr string
+	}{
+		{lane: lane.CoinbaseLane, holder: "node", height: 1, wantErr: "lane 254 holds a lease hand-out"},
+		{lane: lane.BackfillLane, holder: "node", height: 1, wantErr: "lane 255 holds a lease hand-out"},
+		{lane: lane.BackfillLane, holder: lane.SeedHolderPrefix + "x", height: 0},
+		{lane: 3, holder: "node", height: 1},
 	}
-}
 
-// grantingChain reports one more lane hand-out than the store holds.
-type grantingChain struct {
-	*blockchainsql.SQL
-	grant lane.CapGrant
-}
+	for _, tc := range cases {
+		t.Run(fmt.Sprintf("lane %d %s", tc.lane, tc.holder), func(t *testing.T) {
+			c := newLaneConversionHarness(t)
 
-func (g *grantingChain) LaneCapGrants(ctx context.Context, height uint32) ([]lane.CapGrant, error) {
-	grants, err := g.SQL.LaneCapGrants(ctx, height)
+			_, err := c.chain.GetDB().ExecContext(c.ctx, `INSERT INTO lane_handout (lane, first, last, holder, height, handed_at) VALUES ($1, 1, 10, $2, $3, CURRENT_TIMESTAMP)`, int(tc.lane), tc.holder, tc.height)
+			require.NoError(t, err)
 
-	return append(grants, g.grant), err
+			scanned := false
+			scan := c.scan()
+
+			out, err := c.runWith(c.chain, func(ctx context.Context, chain *audit.Chain, numbering *backfill.SourceIndex) (*audit.Tally, error) {
+				scanned = true
+				return scan(ctx, chain, numbering)
+			}, laneConversionOptions{manifest: filepath.Join(c.dir, "m"), countOnly: true})
+
+			if tc.wantErr == "" {
+				require.NoError(t, err, out)
+				require.True(t, scanned)
+
+				return
+			}
+
+			require.ErrorContains(t, err, tc.wantErr, out)
+			require.False(t, scanned)
+		})
+	}
 }
 
 // A block stored during the scan means teranode is running: nothing is recorded.

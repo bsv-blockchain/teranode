@@ -13,6 +13,11 @@ import (
 )
 
 func TestDiskSeen(t *testing.T) {
+	if mib, _ := strconv.Atoi(os.Getenv("TERANODE_LANE_SEEN_CACHE_MIB")); mib > 0 {
+		defer func(was int64) { diskCacheBytes = was }(diskCacheBytes)
+		diskCacheBytes = int64(mib) << 20
+	}
+
 	dir := filepath.Join(t.TempDir(), "seen")
 
 	s, err := OpenDiskSeen(dir)
@@ -79,6 +84,11 @@ func TestDiskSeenCost(t *testing.T) {
 
 	elapsed := time.Since(started)
 	bytes := dirBytes(t, dir)
+	metrics := s.db.Metrics()
+
+	t.Logf("cache %d MiB: hit rate %.1f%%; filter utility %.1f%%; %d L0 tables", diskCacheBytes>>20,
+		100*float64(metrics.BlockCache.Hits)/float64(max(metrics.BlockCache.Hits+metrics.BlockCache.Misses, 1)),
+		100*float64(metrics.Filter.Hits)/float64(max(metrics.Filter.Hits+metrics.Filter.Misses, 1)), metrics.Levels[0].TablesCount)
 
 	t.Logf("%d txids in %s, %.0f a second; %d MiB on disk, %.1f bytes a txid; per billion: %.1f h, %.0f GiB",
 		n, elapsed.Round(time.Second), float64(n)/elapsed.Seconds(), bytes>>20, float64(bytes)/float64(n),
