@@ -624,11 +624,12 @@ CREATE TABLE IF NOT EXISTS tx_body_carry_floor (
 //
 // fillfactor is 90, not 100. The routine UPDATEs are the stamp's block pair and the
 // SetLocked release of a coin that carries the lock (a block-path create's, or one a later
-// SetLocked(true) wrote; a mempool create keeps its lock on the identity row). At fillfactor
-// 100 those become non-HOT updates which must write into the UTXO index. The tuple never changes size (flags and spendable_from are fixed
-// width), so page slack keeps it HOT with zero index writes. This costs disk, not index
+// SetLocked(true) wrote; a mempool create keeps its lock on the identity row). The tuple never
+// changes size (flags and spendable_from are fixed width), so the page slack gives the new row
+// version room on its own page, and the update can be HOT, with no write to the UTXO index, while
+// that room lasts. At fillfactor 100 a full page leaves no such room. This costs disk, not index
 // budget. The box has never run block assembly with a mempool, so there is no local
-// evidence either way — this is measurement M4.
+// evidence either way: this is measurement M4.
 const partitionSQL = `
 CREATE TABLE IF NOT EXISTS utxo_p%[1]d PARTITION OF utxo FOR VALUES IN (%[1]d)
   WITH (fillfactor = 90,

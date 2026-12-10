@@ -53,7 +53,7 @@ func TestIdentityPartitionsCarryTheReclaimerSizedAutovacuum(t *testing.T) {
 	require.Contains(t, opts, "autovacuum_vacuum_threshold=1000000")
 	require.Contains(t, opts, "autovacuum_vacuum_scale_factor=0")
 	require.Contains(t, opts, "autovacuum_vacuum_cost_delay=0")
-	require.Contains(t, opts, "fillfactor=90", "the lock release must stay a HOT update")
+	require.Contains(t, opts, "fillfactor=90", "fillfactor 90 leaves the lock release room for a HOT update")
 
 	_, err := s.pool.Exec(ctx, `ALTER TABLE tx_ident_l0 RESET (fillfactor)`)
 	require.NoError(t, err)
