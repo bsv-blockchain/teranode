@@ -1396,11 +1396,10 @@ func (stp *SubtreeProcessor) Start(ctx context.Context) {
 					// the count above, which settles what the queue handed out, kept or not.
 					stp.filterTxEra(dequeueBatches)
 
-					// The running cap's arrivals kept out above are locked at once. A block's deferred
-					// drain locks its own in applyRunningCap, right after it.
-					stp.lockPendingCapDrops(processorCtx)
-
 					if len(dequeueBatches) == 0 {
+						// the running cap's arrivals kept out by an intake hold
+						stp.lockPendingCapDrops(processorCtx)
+
 						stp.setCurrentRunningState(StateRunning)
 						// Sleep briefly to avoid busy-wait when queue is empty.
 						// This prevents excessive CPU usage from goroutine scheduling overhead.
@@ -1551,6 +1550,12 @@ func (stp *SubtreeProcessor) Start(ctx context.Context) {
 					}
 
 					stp.queue.settle(dequeuedItems)
+
+					// The running cap's arrivals kept out above are locked at once. After this round's
+					// transactions joined the pool, so the walk for a fork-mined arrival sees a child the
+					// filter admitted ahead of it. A block's deferred drain locks its own in
+					// applyRunningCap, right after it.
+					stp.lockPendingCapDrops(processorCtx)
 
 					// only after subtrees grew; the idle loop must stay free of subtree access.
 					// Before the drain below, which also reports a resize's tx map errors.

@@ -532,7 +532,8 @@ func (stp *SubtreeProcessor) spendsCapDroppedLocked(inpoints *subtreepkg.TxInpoi
 // unlock can land after this lock, leaving the record unlocked in the store. The dropped set keeps it
 // and its children out of the pool, and the next reload, which judges every unmined record against
 // the cap, locks it again. A failure leaves them pending for the next dequeue or block. They stay out
-// of the pool either way.
+// of the pool either way. The dequeue loop calls it once a round's admitted transactions are in the
+// pool, so a fork-mined arrival's walk sees a child admitted before it in the same round.
 func (stp *SubtreeProcessor) lockPendingCapDrops(ctx context.Context) {
 	stp.droppedMu.Lock()
 	if stp.capPendingLock == 0 {

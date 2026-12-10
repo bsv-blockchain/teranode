@@ -655,6 +655,31 @@ func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) 
 		require.Eventually(t, func() bool { return f.store.isLocked(late) }, 2*time.Second, 5*time.Millisecond)
 		require.False(t, f.stp.GetCurrentTxMap().Exists(late))
 	})
+
+	// A child the filter admits ahead of its fork-mined parent in the same round is in the pool
+	// before the walk, so the walk drops it.
+	t.Run("dequeue walks after the round joins the pool", func(t *testing.T) {
+		f := newCapFixture(t, true)
+		f.stp.RecordReloadCap(capTestTip, f.testCap(), nil)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		t.Cleanup(cancel)
+
+		forked, child := capTxHash("fork-mined"), capTxHash("child-of-fork-mined")
+		f.store.forkMined = map[chainhash.Hash]bool{forked: true}
+
+		require.Equal(t, Admitted, f.stp.AddPositionedBatchBounded(
+			[]subtreepkg.Node{{Hash: child, Fee: 1, SizeInBytes: 1}, {Hash: forked, Fee: 1, SizeInBytes: 1}},
+			[]*subtreepkg.TxInpoints{capInpoints(forked), capInpoints(capTxHash("fork-mined-parent"))},
+			false, nil, []uint64{capFreshPosition, capOverPosition}))
+
+		f.stp.Start(ctx)
+		t.Cleanup(func() { f.stp.Stop(context.Background()) })
+
+		require.Eventually(t, func() bool { return f.store.isLocked(child) }, 2*time.Second, 5*time.Millisecond)
+		require.Eventually(t, func() bool { return !f.stp.GetCurrentTxMap().Exists(child) }, 2*time.Second, 5*time.Millisecond)
+		require.True(t, f.store.isLocked(forked))
+	})
 }
 
 // A block that mines a dropped hash takes it out of the set and unlocks it, so a later child is
