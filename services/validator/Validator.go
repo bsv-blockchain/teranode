@@ -1025,10 +1025,22 @@ func spendConflicts(err error) bool {
 	return spendErr.Code() == errors.ERR_UTXO_SPENT || spendErr.Code() == errors.ERR_TX_CONFLICTING
 }
 
-// refusedSpend reports whether a rule refused any of spends, rather than the store failing it.
+// refusedSpend reports whether one of spends was refused by a rule that refuses every writer of the
+// transaction alike: an immature coinbase output, a frozen output or a hash mismatch. A double spend
+// is left out, because the spender it met may be provisional.
 func refusedSpend(spends []*utxo.Spend) bool {
 	for _, spend := range spends {
-		if spend != nil && spend.Err != nil && (utxo.IsSpendRollbackError(spend.Err, false) || spendsImmatureCoinbase(spend.Err)) {
+		if spend == nil || spend.Err == nil {
+			continue
+		}
+
+		var spendErr *errors.Error
+		if !errors.As(spend.Err, &spendErr) {
+			continue
+		}
+
+		switch spendErr.Code() {
+		case errors.ERR_TX_COINBASE_IMMATURE, errors.ERR_UTXO_FROZEN, errors.ERR_UTXO_MISMATCH:
 			return true
 		}
 	}
@@ -1625,9 +1637,10 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 				return txMetaData, err
 			}
 
-			// A transaction refused for anything but a double spend has no record on main. An
+			// A transaction refused by a rule that refuses every writer alike has no record on main. An
 			// unfinished record a list left for it (utxo.UnfinishedListWriter) is released, with its
-			// spends and its unfinished descendants, so the verdict below leaves the same state.
+			// spends and its unfinished descendants, so the verdict below leaves the same state. After a
+			// double spend the record is left to its list, which settles it.
 			if refusedSpend(spentUtxos) {
 				if _, releaseErr := utxo.ReleaseRefusedUnfinished(decoupledCtx, v.utxoStore, tx); releaseErr != nil && !errors.Is(releaseErr, errors.ErrTxCreating) {
 					err = errors.NewProcessingError("[Validate][%s] releasing the tx's unfinished record failed", txID, releaseErr)
