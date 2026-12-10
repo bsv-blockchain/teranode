@@ -208,11 +208,17 @@ func TestProcessCatchupChItem(t *testing.T) {
 		b := testBlock()
 		u.processBlockNotify.Set(*b.Hash(), true, ttlcache.DefaultTTL)
 
+		// A due recheck of data that was gone from every peer: success must end the stop.
+		stuckTip := testBlock()
+		u.blockDataGone = &blockDataGone{parentHash: *stuckTip.Hash(), height: 417, recheckAt: time.Now().Add(-time.Second)}
+		u.blockchainClient.(*blockchain.Mock).On("GetBestBlockHeader", mock.Anything).Return(stuckTip.Header, &model.BlockHeaderMeta{Height: 416}, nil)
+
 		u.processCatchupChItem(ctx, item(b))
 
 		require.Equal(t, 1, *calls)
 		require.Nil(t, u.processBlockNotify.Get(*b.Hash()))
 		require.Nil(t, u.blockCatchupAttempts.Get(*b.Hash()))
+		require.Nil(t, u.blockDataGone, "a successful catchup ends the stop")
 	})
 
 	t.Run("service error with no progress counts toward cap", func(t *testing.T) {
