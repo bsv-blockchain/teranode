@@ -1,6 +1,7 @@
 package utxoset
 
 import (
+	"context"
 	"testing"
 	"time"
 
@@ -495,8 +496,8 @@ func TestUnMineOfABlockTheTransactionDoesNotNameDeletesNothing(t *testing.T) {
 }
 
 // TestSetMinedRecordsEachLeafWithoutWaitingForTheOthers pins that a call writes each leaf in its own
-// database transaction, side by side: a row lock on one leaf's identity row holds back only that
-// leaf. One serial transaction per call made a million-transaction subtree take minutes under load.
+// transaction, side by side: a lock on one leaf's identity row holds back only that leaf, a call whose
+// held leaf fails keeps the other leaf's write, and the caller's retry records each transaction once.
 func TestSetMinedRecordsEachLeafWithoutWaitingForTheOthers(t *testing.T) {
 	parallelOnOwnDatabase(t)
 
@@ -526,11 +527,16 @@ func TestSetMinedRecordsEachLeafWithoutWaitingForTheOthers(t *testing.T) {
 		LeafFor(hashBytes(held)), hashBytes(held))
 	require.NoError(t, err)
 
+	hashes := []*chainhash.Hash{held.TxIDChainHash(), other.TxIDChainHash()}
+	info := utxo.MinedBlockInfo{BlockID: 77, BlockHeight: 700_005, OnLongestChain: true}
+
+	callCtx, cancelCall := context.WithCancel(ctx)
+	defer cancelCall()
+
 	done := make(chan error, 1)
 
 	go func() {
-		_, err := s.SetMinedMulti(ctx, []*chainhash.Hash{held.TxIDChainHash(), other.TxIDChainHash()},
-			utxo.MinedBlockInfo{BlockID: 77, BlockHeight: 700_005, OnLongestChain: true})
+		_, err := s.SetMinedMulti(callCtx, hashes, info)
 		done <- err
 	}()
 
@@ -553,9 +559,18 @@ func TestSetMinedRecordsEachLeafWithoutWaitingForTheOthers(t *testing.T) {
 	default:
 	}
 
+	cancelCall()
+	require.Error(t, <-done, "the held leaf fails the call")
+	require.Equal(t, 1, committed(other), "the other leaf's write stays")
+	require.Zero(t, committed(held))
+	require.NotNil(t, markerOf(t, s, ctx, held), "the held leaf's marker is untouched")
+
 	require.NoError(t, blocker.Rollback(ctx))
-	require.NoError(t, <-done)
+
+	_, err = s.SetMinedMulti(ctx, hashes, info)
+	require.NoError(t, err, "the caller's retry of the whole call")
 	require.Equal(t, 1, committed(held))
+	require.Equal(t, 1, committed(other), "the retry adds no second containment row")
 	require.Nil(t, markerOf(t, s, ctx, held))
 	require.Nil(t, markerOf(t, s, ctx, other))
 }
