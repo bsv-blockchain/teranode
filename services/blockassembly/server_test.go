@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -1348,6 +1349,7 @@ func TestSendSubtreeNotification(t *testing.T) {
 			name      string
 			registry  func(*testing.T) blockchain.PeerRegistryClientI
 			noTip     bool
+			tipHeight uint32 // the tip when not zero
 			announces bool
 		}{
 			{name: "only peer 40 blocks ahead", registry: registryWith(ahead), announces: false},
@@ -1362,15 +1364,21 @@ func TestSendSubtreeNotification(t *testing.T) {
 			{name: "no registry", registry: func(*testing.T) blockchain.PeerRegistryClientI { return nil }, announces: true},
 			{name: "registry read fails", registry: func(*testing.T) blockchain.PeerRegistryClientI { return &failingPeerRegistry{} }, announces: true},
 			{name: "no tip yet", registry: registryWith(ahead), noTip: true, announces: true},
+			{name: "tip at the top of the height range", registry: registryWith(testPeer{height: 5, connected: true}), tipHeight: math.MaxUint32 - 1, announces: true},
 		}
 
 		for _, tt := range tests {
 			t.Run(tt.name, func(t *testing.T) {
 				server, _, subtree, _ := setup(t)
+				height := tip
+				if tt.tipHeight != 0 {
+					height = tt.tipHeight
+				}
+
 				if tt.noTip {
 					server.blockAssembler.bestBlock.Store(nil)
 				} else {
-					server.blockAssembler.setBestBlockHeader(&model.BlockHeader{HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{}}, tip)
+					server.blockAssembler.setBestBlockHeader(&model.BlockHeader{HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{}}, height)
 				}
 
 				WithPeerRegistry(tt.registry(t))(server)
