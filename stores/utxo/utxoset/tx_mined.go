@@ -161,6 +161,7 @@ WITH parts AS (
 	  FROM pg_class c
 	 WHERE c.relnamespace = (SELECT relnamespace FROM pg_class WHERE oid = 'tx_mined'::regclass)
 	   AND c.relkind = 'r'
+	   AND c.relname ~ '^(tx_body_w|spend_journal_|conflict_children_|tx_mined_w)[0-9]+$'
 ), oldest AS (
 	SELECT tbl, min(n) AS n FROM parts WHERE tbl IS NOT NULL GROUP BY tbl
 )

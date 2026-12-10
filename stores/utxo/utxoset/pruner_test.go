@@ -210,6 +210,12 @@ func TestPrunePassReportsWhatItReclaimed(t *testing.T) {
 	carriedBefore := testutil.ToFloat64(bodiesCarried.WithLabelValues("unmined"))
 	spendsBefore := testutil.ToFloat64(spendsCarriedForward)
 
+	// Another table whose name ends in digits past bigint's range must not break the catalog read.
+	_, err = s.pool.Exec(ctx, "CREATE TABLE unrelated_123456789012345678901 (id integer)")
+	require.NoError(t, err)
+
+	horizonErrorsBefore := testutil.ToFloat64(pruneStepErrors.WithLabelValues("horizon"))
+
 	steps := []string{"bodies", "undo", "containment", "reindex", "horizon"}
 	timedBefore := map[string]uint64{}
 
@@ -219,6 +225,7 @@ func TestPrunePassReportsWhatItReclaimed(t *testing.T) {
 
 	pruneAt(t, s, ctx, height, height)
 
+	require.Equal(t, horizonErrorsBefore, testutil.ToFloat64(pruneStepErrors.WithLabelValues("horizon")))
 	require.Equal(t, float64(len(gone(bodyBefore, partitionNames(t, s, ctx, "^tx_body_w[0-9]+$")))),
 		testutil.ToFloat64(partitionsDropped.WithLabelValues("tx_body"))-droppedBefore["tx_body"])
 	require.Equal(t, float64(len(gone(journalBefore, partitionNames(t, s, ctx, "^spend_journal_[0-9]+$")))),
