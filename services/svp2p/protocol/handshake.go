@@ -220,7 +220,7 @@ func (h *Handshake) OnMessage(msg wire.Message) ([]wire.Message, error) {
 	// before anything else" → Misbehaving(1, "missing-version").
 	// createstream/streamack arrive in Phase 4 (associations).
 	if !h.versionRecvd {
-		h.addMisbehavior(scoreMissingVersion)
+		h.AddMisbehavior(scoreMissingVersion)
 		return nil, nil
 	}
 
@@ -246,7 +246,7 @@ func (h *Handshake) onVersion(m *wire.MsgVersion) ([]wire.Message, error) {
 	// net_processing.cpp ProcessVersionMessage: "Each connection can only
 	// send one version message" → REJECT + Misbehaving(1, "multiple-version").
 	if h.versionRecvd {
-		h.addMisbehavior(scoreMultipleVersion)
+		h.AddMisbehavior(scoreMultipleVersion)
 		return nil, nil
 	}
 
@@ -387,13 +387,6 @@ func (h *Handshake) MisbehaviorScore() int { return h.misbehavior }
 // counter per peer stays one counter here too. The owning Peer serializes it
 // with the rest of the handshake state.
 func (h *Handshake) AddMisbehavior(delta int) {
-	h.addMisbehavior(delta)
-}
-
-// addMisbehavior is the one place the counter moves, so the operator's
-// no-banning switch covers the handshake's own offences as well as the
-// machines that report through AddMisbehavior.
-func (h *Handshake) addMisbehavior(delta int) {
 	if delta > 0 && !h.cfg.DisableBanning {
 		h.misbehavior += delta
 	}

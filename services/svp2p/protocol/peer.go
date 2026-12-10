@@ -523,9 +523,12 @@ type ingestReport struct {
 const ingestReportQueue = 4
 
 func NewPeer(cfg PeerConfig) *Peer {
+	handshake := cfg.Handshake
+	handshake.DisableBanning = cfg.DisableBanning
+
 	return &Peer{
 		cfg:         cfg,
-		hs:          NewHandshake(withBanning(cfg.Handshake, cfg.DisableBanning)),
+		hs:          NewHandshake(handshake),
 		established: make(chan struct{}),
 		connectedAt: time.Now(),
 		gone:        make(chan struct{}),
@@ -672,20 +675,23 @@ func (p *Peer) Run(ctx context.Context) error {
 			// waiting on us, unable to send anything else.
 			resetIdle()
 
-			if p.cfg.Sync == nil && report.outcome.AfterReport != nil {
-				go report.outcome.AfterReport()
-			}
+			var (
+				delta int
+				err   error
+			)
 
 			if p.cfg.Sync != nil {
 				// A block the pipeline rejected is the peer's fault, and the
 				// dispatcher says so by returning an error. It also returns
 				// the misbehavior delta the reject earned.
-				delta, err := p.cfg.Sync.BlockDone(p.cfg.SyncPeer, report.hash, report.outcome)
+				delta, err = p.cfg.Sync.BlockDone(p.cfg.SyncPeer, report.hash, report.outcome)
+			}
 
-				if report.outcome.AfterReport != nil {
-					go report.outcome.AfterReport()
-				}
+			if report.outcome.AfterReport != nil {
+				go report.outcome.AfterReport()
+			}
 
+			if p.cfg.Sync != nil {
 				// Scored BEFORE the error is acted on, matching SVNode's own
 				// order and dispatchAddr's: BlockDownloadTracker::BlockChecked
 				// calls Misbehaving(node, nDoS, ...) for the sourcing node and
@@ -1399,7 +1405,7 @@ func (p *Peer) startIngestRequest(ctx context.Context, hash chainhash.Hash, req 
 func (p *Peer) queueTx(msg *wire.MsgTx, hash chainhash.Hash) {
 	size := int64(msg.SerializeSize())
 
-	if p.cfg.TxBudget != nil && !p.cfg.TxBudget.tryCharge(size) {
+	if !p.cfg.TxBudget.tryCharge(size) {
 		p.dropTx(hash, "byte budget exhausted")
 
 		return
@@ -1408,10 +1414,7 @@ func (p *Peer) queueTx(msg *wire.MsgTx, hash chainhash.Hash) {
 	select {
 	case p.txMsgCh <- msg:
 	default:
-		if p.cfg.TxBudget != nil {
-			p.cfg.TxBudget.release(size)
-		}
-
+		p.cfg.TxBudget.release(size)
 		p.dropTx(hash, "queue full")
 	}
 }
@@ -1453,9 +1456,7 @@ func (p *Peer) txIngestLoop(ctx context.Context) {
 
 // releaseTx returns a queued transaction's bytes to the node-wide budget.
 func (p *Peer) releaseTx(msg *wire.MsgTx) {
-	if p.cfg.TxBudget != nil {
-		p.cfg.TxBudget.release(int64(msg.SerializeSize()))
-	}
+	p.cfg.TxBudget.release(int64(msg.SerializeSize()))
 }
 
 // drainTxQueue releases the budget held by transactions still queued when the
@@ -1708,11 +1709,4 @@ func randNonce() uint64 {
 	_, _ = rand.Read(b[:])
 
 	return binary.LittleEndian.Uint64(b[:])
-}
-
-// withBanning carries the peer's no-banning switch into its handshake config.
-func withBanning(cfg HandshakeConfig, disabled bool) HandshakeConfig {
-	cfg.DisableBanning = disabled
-
-	return cfg
 }
