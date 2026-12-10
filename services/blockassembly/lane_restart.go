@@ -102,10 +102,9 @@ const (
 	// laneRecNotLoaded: a row of the target's chain that may take the position was spilled past the
 	// lane index's budget and was not in memory (its read queued or failed), so the index cannot judge the record.
 	laneRecNotLoaded = "not_loaded"
-	// laneRecCappedParent: unmined, from a grant inside the cap, and spending a parent whose position
-	// it carries that reads unmined and is below its lane's cap grant, so the reload at rows locks it
-	// and leaves it out. A child whose parent the window read is not counted here: the reload skips
-	// it as it does under strict lane input today, by the parent's hash.
+	// laneRecCappedParent: unmined, from a grant inside the cap, and carrying a parent position that
+	// reads unmined and is below its lane's cap grant, whether or not the window also read that
+	// parent, so the reload at rows locks it and leaves it out.
 	laneRecCappedParent = "capped_parent"
 	// laneRecNoParentPosition: kept, but read without a valid lane position for each of its parents,
 	// which fails the reload at rows.

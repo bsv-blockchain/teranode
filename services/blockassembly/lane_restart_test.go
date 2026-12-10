@@ -50,6 +50,20 @@ func laneShadowSettings(t *testing.T) *settings.Settings {
 func newLaneUtxosetStore(t *testing.T) laneTestStore {
 	t.Helper()
 
+	return openLaneUtxosetStore(t, false)
+}
+
+// newLaneUtxosetCopyStore is newLaneUtxosetStore with every lane column, as after
+// prepare-lane-schema and a restart, so a child keeps its parents' positions.
+func newLaneUtxosetCopyStore(t *testing.T) laneTestStore {
+	t.Helper()
+
+	return openLaneUtxosetStore(t, true)
+}
+
+func openLaneUtxosetStore(t *testing.T, prepare bool) laneTestStore {
+	t.Helper()
+
 	dsn, cleanup, err := postgres.SetupTestPostgresContainer()
 	test.SkipIfContainerUnavailable(t, err)
 	require.NoError(t, err)
@@ -60,6 +74,14 @@ func newLaneUtxosetStore(t *testing.T) laneTestStore {
 
 	s, err := utxoset.New(context.Background(), ulogger.TestLogger{}, laneShadowSettings(t), u)
 	require.NoError(t, err)
+
+	if prepare {
+		require.NoError(t, s.PrepareLaneSchema(context.Background()))
+		require.NoError(t, s.Close(context.Background()))
+
+		s, err = utxoset.New(context.Background(), ulogger.TestLogger{}, laneShadowSettings(t), u)
+		require.NoError(t, err)
+	}
 
 	t.Cleanup(func() { _ = s.Close(context.Background()) })
 
@@ -203,13 +225,17 @@ func TestLaneRestartDryRunCounts(t *testing.T) {
 			i := create(8, nil, 1000, lane.Pack(2, 500)) // an idle grant older than the cap: capped
 			create(9, nil, 1000, lane.Pack(9, 5))        // a lane with no readable grant caps nothing: keep
 			c := create(10, nil, 1000, lane.Pack(1, 40)) // a double-spend's loser: conflicting
-			z := create(11, nil, 1000, lane.None)        // no_position, and in today's pool
+
+			// Stored without its parent's lane position: no_parent_position.
+			_, _, err := store.SpendAndCreate(ctx, laneTestTx(t, 15), 1000, utxo.WithCreateOnly(), utxo.WithLanePosition(lane.Pack(1, 50)))
+			require.NoError(t, err)
+			z := create(11, nil, 1000, lane.None) // no_position, and in today's pool
 
 			// The child spends P inside the window, which moves P's last-update time: Aerospike
 			// reads P and drops it as mined, utxoset does not read it. The child is kept.
 			createLaneTestTx(t, store, laneTestChild(t, p), 1000, lane.Pack(1, 45), false)
 
-			_, _, err := store.SetConflicting(ctx, []chainhash.Hash{*c.TxIDChainHash()}, true)
+			_, _, err = store.SetConflicting(ctx, []chainhash.Hash{*c.TxIDChainHash()}, true)
 			require.NoError(t, err)
 
 			started := time.Now()
@@ -260,7 +286,7 @@ func TestLaneRestartDryRunCounts(t *testing.T) {
 			require.Equal(t, laneRunDone, res.outcome)
 
 			minedRow := uint64(1)
-			read := uint64(11)
+			read := uint64(12)
 
 			if tc.readsOldParent {
 				minedRow++
@@ -268,13 +294,14 @@ func TestLaneRestartDryRunCounts(t *testing.T) {
 			}
 
 			require.Equal(t, map[string]uint64{
-				laneRecKeep:        5,
-				laneRecMinedRow:    minedRow,
-				laneRecMinedFloor:  1,
-				laneRecCapped:      1,
-				laneRecConflicting: 1,
-				laneRecNoPosition:  1,
-				laneRecAfterReload: 1,
+				laneRecKeep:             5,
+				laneRecMinedRow:         minedRow,
+				laneRecMinedFloor:       1,
+				laneRecCapped:           1,
+				laneRecConflicting:      1,
+				laneRecNoPosition:       1,
+				laneRecAfterReload:      1,
+				laneRecNoParentPosition: 1,
 			}, res.records)
 			require.Equal(t, read, res.stats.Records)
 

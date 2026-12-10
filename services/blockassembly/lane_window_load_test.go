@@ -2,7 +2,6 @@ package blockassembly
 
 import (
 	"context"
-	"net/url"
 	"testing"
 	"time"
 
@@ -16,11 +15,7 @@ import (
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
-	"github.com/bsv-blockchain/teranode/stores/utxo/utxoset"
-	"github.com/bsv-blockchain/teranode/test/utils/postgres"
-	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
-	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/require"
 )
 
@@ -43,9 +38,9 @@ func (c laneWindowClient) GetBlockHeaderIDs(context.Context, *chainhash.Hash, ui
 	return c.ids, nil
 }
 
-// GetBlockByID gives a block's height for the era filter: block ID equal to height.
+// GetBlockByID gives a main-chain block's height for the era filter, from laneWindowBlockID.
 func (c laneWindowClient) GetBlockByID(_ context.Context, id uint64) (*model.Block, error) {
-	return &model.Block{Height: uint32(id)}, nil //nolint:gosec // a test block ID
+	return &model.Block{Height: uint32(id) - 10_000}, nil //nolint:gosec // a test block ID
 }
 
 // laneWindowStore is the SQL store with a lane window of the records a test adds, read as a store
@@ -115,7 +110,11 @@ func (s *laneWindowStore) add(t *testing.T, parent chainhash.Hash, seed uint64, 
 // laneWindowParentPos is the parent position add gives a record: unmined, and above every cap grant.
 var laneWindowParentPos = lane.Pack(1, 1_000_000)
 
-// laneWindowIndex is a lane index of main-chain blocks 900 to 1010, block ID equal to height, each
+// laneWindowBlockID is the block ID of main-chain block height, distinct from its height so a height
+// used for an ID shows.
+func laneWindowBlockID(height uint32) uint32 { return height + 10_000 }
+
+// laneWindowIndex is a lane index of main-chain blocks 900 to 1010, IDs from laneWindowBlockID, each
 // with its coinbase's row in the coinbase lane, and the rows takes adds by height. With from above
 // 900 it holds only the blocks from there, so it folds nothing. extra adds blocks off the main chain.
 func laneWindowIndex(t *testing.T, from uint32, takes map[uint32]map[uint8][]uint64, extra ...lane.IndexBlock) *lane.Index {
@@ -138,9 +137,10 @@ func laneWindowIndex(t *testing.T, from uint32, takes map[uint32]map[uint8][]uin
 	}
 
 	for h := from; h <= 1010; h++ {
-		require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: h, Height: h, Hash: laneTestHash(h), Parent: laneTestHash(h - 1)}, rowsOf(h)))
+		require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: laneWindowBlockID(h), Height: h, Hash: laneTestHash(h), Parent: laneTestHash(h - 1)}, rowsOf(h)))
 	}
 
+	// An extra block's rows are takes' at its ID.
 	for _, b := range extra {
 		require.NoError(t, idx.AddBlock(b, rowsOf(b.ID)))
 	}
@@ -154,7 +154,7 @@ func laneWindowIndex(t *testing.T, from uint32, takes map[uint32]map[uint8][]uin
 func laneWindowIDs(from, height uint32) []uint32 {
 	ids := make([]uint32, 0, height-from+1)
 	for h := from; h <= height; h++ {
-		ids = append(ids, h)
+		ids = append(ids, laneWindowBlockID(h))
 	}
 
 	return ids
@@ -229,7 +229,7 @@ func TestLaneWindowReloadLoadsByRows(t *testing.T) {
 
 			// A lost handoff: created locked, never handed to block assembly, inside the cap. Its
 			// block IDs name a block of the chain that rows do not: rows decide.
-			lost := store.add(t, p, 1, lane.Pack(1, 30), true, func(r *utxo.LaneWindowRecord) { r.Tx.BlockIDs = []uint32{1003} })
+			lost := store.add(t, p, 1, lane.Pack(1, 30), true, func(r *utxo.LaneWindowRecord) { r.Tx.BlockIDs = []uint32{laneWindowBlockID(1003)} })
 			// Taken by block 1008, above the target: unmined as far as the target is concerned.
 			above := store.add(t, p, 2, lane.Pack(1, 60), false, nil)
 			// A quiet lane's old position: lane 4 caps nothing.
@@ -368,7 +368,7 @@ func TestLaneWindowReloadFails(t *testing.T) {
 						require.NoError(t, err)
 					}
 
-					require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: h, Height: h, Hash: laneTestHash(h), Parent: laneTestHash(h - 1)}, rows))
+					require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: laneWindowBlockID(h), Height: h, Hash: laneTestHash(h), Parent: laneTestHash(h - 1)}, rows))
 				}
 
 				require.NoError(t, idx.SetTip(laneTestHash(1010)))
@@ -428,32 +428,6 @@ func TestLaneWindowReloadNeedsAWindowStore(t *testing.T) {
 	ba.utxoStore = sqlStore
 
 	require.ErrorContains(t, ba.loadUnminedTransactions(t.Context(), false), "cannot read")
-}
-
-// newLaneUtxosetCopyStore is a utxoset store at shadow with every lane column, as after
-// prepare-lane-schema and a restart, so a child keeps its parents' positions.
-func newLaneUtxosetCopyStore(t *testing.T) laneTestStore {
-	t.Helper()
-
-	dsn, cleanup, err := postgres.SetupTestPostgresContainer()
-	test.SkipIfContainerUnavailable(t, err)
-	require.NoError(t, err)
-	t.Cleanup(func() { _ = cleanup() })
-
-	u, err := url.Parse(dsn)
-	require.NoError(t, err)
-
-	s, err := utxoset.New(t.Context(), ulogger.TestLogger{}, laneShadowSettings(t), u)
-	require.NoError(t, err)
-	require.NoError(t, s.PrepareLaneSchema(t.Context()))
-	require.NoError(t, s.Close(t.Context()))
-
-	s, err = utxoset.New(t.Context(), ulogger.TestLogger{}, laneShadowSettings(t), u)
-	require.NoError(t, err)
-
-	t.Cleanup(func() { _ = s.Close(context.Background()) })
-
-	return s
 }
 
 // The reload at rows from each store's own window read: what the window holds is judged as above,
@@ -542,6 +516,11 @@ func TestLaneWindowReloadFromTheStores(t *testing.T) {
 			} else {
 				require.NotZero(t, laneWindowUnminedSince(t, store, *p.TxIDChainHash()), "utxoset does not read the old parent")
 			}
+
+			// A record stored without its parent's lane position fails the next reload.
+			_, _, err = store.SpendAndCreate(t.Context(), laneTestTx(t, 7), 1000, utxo.WithCreateOnly(), utxo.WithLanePosition(lane.Pack(1, 50)))
+			require.NoError(t, err)
+			require.ErrorContains(t, ba.loadUnminedTransactions(t.Context(), false), "carries 0 lane positions for its 1 parents")
 		})
 	}
 }
