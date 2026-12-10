@@ -1204,6 +1204,8 @@ func TestMinedStepStrictRefusals(t *testing.T) {
 		exception string
 		// check, when set, checks more of an accepted block.
 		check func(t *testing.T, g *gate)
+		// migration, when set, is the step the node runs at; otherwise shadow after the conversion.
+		migration settings.LaneMigration
 	}
 
 	cases := []strictCase{
@@ -1398,6 +1400,15 @@ func TestMinedStepStrictRefusals(t *testing.T) {
 			}},
 	}
 
+	// rows refuses as shadow after the conversion does: strict lane input is on at rows itself.
+	for _, c := range slices.Clone(cases) {
+		if c.reason == lane.StrictReasonMembershipMismatch || c.reason == lane.StrictReasonMembershipUnread {
+			c.name += " at rows"
+			c.migration = settings.LaneMigrationRows
+			cases = append(cases, c)
+		}
+	}
+
 	for _, kind := range quickLaneStores()[:2] {
 		for _, c := range cases {
 			t.Run(kind.name+"/"+c.name, func(t *testing.T) {
@@ -1414,7 +1425,11 @@ func TestMinedStepStrictRefusals(t *testing.T) {
 				good := quickLanePositionsFrom(attempt).subtreeBitmaps(len(f.block.Subtrees))
 				require.NoError(t, f.bv.storeQuickLaneBitmaps(ctx, f.block, good))
 
-				f.bv.settings.UtxoStore.SetLaneConversionFinished(true)
+				if c.migration != "" {
+					f.bv.settings.UtxoStore.LaneMigration = c.migration
+				}
+
+				f.bv.settings.UtxoStore.SetLaneConversionFinished(c.migration == "")
 				require.True(t, f.bv.settings.UtxoStore.LaneStrict())
 
 				stores := &strictGateStores{}

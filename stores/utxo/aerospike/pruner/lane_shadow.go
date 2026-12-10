@@ -19,7 +19,9 @@ import (
 )
 
 // The pruner's lane rule on Aerospike, at every utxostore_laneMigration step that stamps lane
-// positions: shadow, and rows and lanes, which this build refuses at start (lanes Phase 1, task P4).
+// positions. This file is shadow's count, judged after the delete batch; at rows and lanes the same
+// judging gates the delete batch instead (lane_gate.go). The daemon still refuses rows and lanes at
+// start (settings.CheckLaneMigration).
 //
 // Aerospike's pruner decides in Go: the delete-at-height query streams each candidate record to
 // processRecordChunk, which keeps an unmined record, keeps a parent whose child is unstable in
@@ -27,8 +29,9 @@ import (
 // records after that delete batch, on the partition worker's judger goroutine (laneJudger), so no
 // delete batch waits on the judging. A batch that may delete a page (markDeleted) waits only for
 // readPages: its scan of the chunk for paged parents, their page keys, and the page read within
-// lanePageReadTimeout. Any other batch does not wait; run reads the pages after it. Nothing acts on the lane rule's
-// answer; it is counted beside today's decision. The one write it makes is the slot check's repair of
+// lanePageReadTimeout. Any other batch does not wait; run reads the pages after it. At shadow nothing
+// acts on the lane rule's answer; it is counted beside today's decision, with the parents rows would
+// push back counted would_push (teranode_lane_pruner_pushbacks_total). The one write it makes is the slot check's repair of
 // a slot move its spender's record lists as owed (checkUnminedSlots), which deletes nothing.
 //
 // One verdict per transaction. A master record is judged with every page's slots: its own lanePos
@@ -74,6 +77,16 @@ type laneShadow struct {
 	// deletesPages is whether the delete batch may take a page: it deletes a paged master, or a record
 	// with no totalExtraRecs, which may be a page of a master the chunk keeps (in defensive mode).
 	deletesPages bool
+	// height is the height the pass prunes at.
+	height uint32
+	// slots are the slot checks the judging queued (addSlotCheck), run once the chunk is judged.
+	slots []laneSlotCheck
+	// gated is set at rows and lanes, where the lane rule judges the chunk before its delete batch
+	// and a record today deletes goes only when the lane rule deletes it too (lane_gate.go); judged
+	// is set once gate has judged it, and pushes are the parents it keeps whose delete height moves.
+	gated  bool
+	judged bool
+	pushes []lanePush
 }
 
 // lanePaged is one paged master's pages as readPages left them.
@@ -85,14 +98,15 @@ type lanePaged struct {
 	unread bool
 }
 
-// newLaneShadow returns the chunk's judge, nil at off.
-func (s *Service) newLaneShadow(chunk []*aerospike.Result) *laneShadow {
+// newLaneShadow returns the judge of a chunk the pass prunes at height, nil when the process has no
+// lane reader (at off).
+func (s *Service) newLaneShadow(chunk []*aerospike.Result, height uint32) *laneShadow {
 	j := lanereader.Current().PruneJudge(lanereader.PruneStoreAerospike, s.laneRetention)
 	if j == nil {
 		return nil
 	}
 
-	return &laneShadow{s: s, judge: j, records: chunk, deleted: make([]*aerospike.Result, 0, len(chunk))}
+	return &laneShadow{s: s, judge: j, records: chunk, deleted: make([]*aerospike.Result, 0, len(chunk)), height: height, gated: s.laneGate}
 }
 
 // laneQueryBins are the bins the lane rule needs beside today's: the parent's position and coinbase
@@ -102,16 +116,26 @@ func (s *Service) laneQueryBins(binNames []string) []string {
 		binSpentUtxos)
 }
 
-// startLanePass starts a pruner pass's judging budget.
+// startLanePass starts a pruner pass's judging budget, and at rows and lanes its wait for the lane
+// index (waitLaneIndex).
 func (s *Service) startLanePass() {
-	deadline := time.Now().Add(laneJudgePassBudget)
+	now := time.Now()
+	deadline := now.Add(laneJudgePassBudget)
 	s.laneJudgeDeadline.Store(&deadline)
 	s.laneBudgetLogged.Store(false)
+
+	waitUntil := now.Add(laneIndexWait)
+	s.laneIndexWaitUntil.Store(&waitUntil)
 }
 
 // overBudget reports whether the pass's judging budget is spent, logging it once a pass. A chunk
 // processed before the service's first pass has no budget; after that, the last pass's deadline holds.
+// At rows and lanes judging is the gate on every delete, so it has no budget.
 func (l *laneShadow) overBudget() bool {
+	if l.gated {
+		return false
+	}
+
 	deadline := l.s.laneJudgeDeadline.Load()
 	if deadline == nil || time.Now().Before(*deadline) {
 		return false
@@ -137,9 +161,10 @@ type laneJudger struct {
 	done   chan struct{}
 }
 
-// newLaneJudger starts a partition worker's judger, nil at off.
+// newLaneJudger starts a partition worker's judger, nil at off, and at rows and lanes, where each
+// chunk is judged before its delete batch.
 func (s *Service) newLaneJudger() *laneJudger {
-	if lanereader.Current() == nil {
+	if lanereader.Current() == nil || s.laneGate {
 		return nil
 	}
 
@@ -207,13 +232,16 @@ func (l *laneShadow) abandon() {
 		return
 	}
 
-	l.judge.Unjudged("chunk_error", len(l.records))
+	if !l.judged {
+		l.judge.Unjudged("chunk_error", len(l.records))
+	}
+
 	l.judge.Done()
 }
 
-// markDeleted records that today deletes rec.
+// markDeleted records that today deletes rec, at shadow; at rows and lanes gate has already.
 func (l *laneShadow) markDeleted(rec *aerospike.Result) {
-	if l != nil {
+	if l != nil && !l.gated {
 		l.deleted = append(l.deleted, rec)
 
 		if extra, isMaster := rec.Record.Bins[l.s.fieldTotalExtraRecs].(int); !isMaster || extra > 0 {
@@ -444,7 +472,9 @@ func markPagedUnread(paged []*lanePaged) {
 
 // run judges every master record and counts deleted pages without a master as unjudged. It runs
 // after the chunk's delete batch, with the pages readPages read before it when the batch may have
-// deleted a page; otherwise it reads them itself.
+// deleted a page; otherwise it reads them itself. Each parent today deletes that rows would keep is
+// counted as a would-be push-back (lanereader.PushbackWould), or as index_behind when the snapshot's
+// tip is below the pruner's height, since rows would not push that one back.
 func (l *laneShadow) run() {
 	if l == nil {
 		return
@@ -462,6 +492,39 @@ func (l *laneShadow) run() {
 
 	start := time.Now()
 
+	// Judged after the delete batch, so against the index's newest tip rather than the one it had
+	// when the chunk arrived.
+	l.judge.Refresh()
+
+	behind := l.judge.Behind(l.height)
+	masters := l.decode()
+
+	for i := range masters {
+		m := &masters[i]
+
+		v, s := l.judge.JudgeSpender(m.today, &m.c)
+
+		if m.today == lanereader.TodayDelete && v.Fate(m.c.Conflicting) == lanereader.FatePushBack {
+			outcome := lanereader.PushbackWould
+			if behind {
+				outcome = lanereader.PushbackIndexBehind
+			}
+
+			l.judge.Pushbacks(v.Reason, outcome, 1)
+		}
+
+		l.addSlotCheck(m, s, m.today == lanereader.TodayKeep)
+	}
+
+	l.judge.Time(start)
+
+	l.checkUnminedSlots(l.slots)
+}
+
+// decode builds a candidate for every master record of the chunk, with today's decision from
+// l.deleted, the slots of its pages when it has any, and counts the records it cannot judge and the
+// pages today deletes without their master as unjudged.
+func (l *laneShadow) decode() []laneMaster {
 	masters := make([]laneMaster, 0, len(l.records))
 
 	var pagesDeleted []chainhash.Hash
@@ -559,27 +622,26 @@ func (l *laneShadow) run() {
 		}
 	}
 
-	var unmined []laneSlotCheck
+	return masters
+}
 
-	for i := range masters {
-		_, s := l.judge.JudgeSpender(masters[i].today, &masters[i].c)
-
-		if s != nil && s.Output != lanereader.UnknownOutput && lane.Valid(s.Pos) {
-			c := laneSlotCheck{parent: masters[i].c.Parent, output: s.Output, pos: s.Pos}
-			c.entry = l.entryFromBins(masters[i].rec, s.Output)
-
-			switch c.spender = spenderOfEntry(c.entry); {
-			case c.spender != nil, masters[i].today == lanereader.TodayKeep:
-				unmined = append(unmined, c)
-			default:
-				l.judge.SlotChecks(lanereader.SlotCheckParentDeleted, 1)
-			}
-		}
+// addSlotCheck queues the check of the slot whose spender s kept m as spender_unmined, when the
+// parent is still there to repair: kept is whether nothing deletes it in this chunk. A parent that
+// is deleted is counted parent_deleted and not read.
+func (l *laneShadow) addSlotCheck(m *laneMaster, s *lanereader.PruneSpender, kept bool) {
+	if s == nil || s.Output == lanereader.UnknownOutput || !lane.Valid(s.Pos) {
+		return
 	}
 
-	l.judge.Time(start)
+	c := laneSlotCheck{parent: m.c.Parent, output: s.Output, pos: s.Pos}
+	c.entry = l.entryFromBins(m.rec, s.Output)
 
-	l.checkUnminedSlots(unmined)
+	switch c.spender = spenderOfEntry(c.entry); {
+	case c.spender != nil, kept:
+		l.slots = append(l.slots, c)
+	default:
+		l.judge.SlotChecks(lanereader.SlotCheckParentDeleted, 1)
+	}
 }
 
 // entryFromBins is output's spent utxos entry, from the master's utxos bin when the query carried

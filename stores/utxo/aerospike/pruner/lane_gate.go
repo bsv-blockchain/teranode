@@ -1,0 +1,319 @@
+package pruner
+
+import (
+	"context"
+	"sync/atomic"
+	"time"
+
+	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
+	"github.com/bsv-blockchain/teranode/util/uaerospike"
+)
+
+// The lane rule as a gate on today's delete, at utxostore_laneMigration rows and lanes. At shadow
+// the rule is judged after the delete batch and only counted (lane_shadow.go). At rows and lanes
+// processRecordChunk hands gate the records today deletes, before it reads an external blob or
+// clears a parent's references, and deletes only what gate lets through:
+//
+//   - Both rules delete it: deleted.
+//   - A conflict loser: today's rule alone decides, so it is deleted.
+//   - The lane rule keeps it (an unmined, fork-only or shallow parent or spender), or cannot judge it
+//     for a reason that does not pass (no_position, coinbase): kept, and its delete height moved to
+//     the pass's height plus retention (pushBack).
+//   - The lane rule cannot judge it for a reason that passes (not_ready, not_loaded, no_rows,
+//     spender_unread): kept with no write. Its delete height is still due, so the next pass judges it
+//     again.
+//
+// The lane index reads the best block once a second, and on a syncing node it can trail the pruner
+// by a few blocks. Each chunk first waits for the index's tip to reach the pass's height, until
+// laneIndexWait after the pass started (waitLaneIndex). A keep judged against a tip still below that
+// height may be the lag, so it is kept with no write. A settled verdict stands: a block at least the
+// rule's depth below the index's tip is at least that deep below any later tip of the same chain. So
+// a lagging index holds back only the parents it would keep, never every delete.
+//
+// A page record the query returns goes with its master, whose delete takes its pages by key, never
+// on its own delete height: a master the lane rule keeps would otherwise lose the outputs on its
+// pages. dropUnminedRecords already reads the master of every page in the chunk; at rows and lanes a
+// page whose master exists is kept with no write, and an orphan page, whose master the read finds
+// missing, is deleted.
+//
+// The pass's two-minute judging budget does not apply, since a chunk not judged keeps every record.
+// A process with no lane reader keeps every chunk whole; the daemon starts one at every step that
+// stamps lane positions.
+
+// laneIndexWait is how long after a pass starts its chunks wait for the lane index's tip to reach
+// the pass's height; laneIndexPoll is how often a waiting chunk looks again.
+var (
+	laneIndexWait = 2 * time.Second
+	laneIndexPoll = 50 * time.Millisecond
+)
+
+// gatesOnLaneRule reports whether the pruner deletes only what the lane rule allows too: at rows and
+// lanes.
+func gatesOnLaneRule(m settings.LaneMigration) bool {
+	return m == settings.LaneMigrationRows || m == settings.LaneMigrationLanes
+}
+
+// waitLaneIndex waits until the process's lane index has a tip at or above height, the pass's wait
+// ends (startLanePass), or ctx ends.
+func (s *Service) waitLaneIndex(ctx context.Context, height uint32) {
+	r := lanereader.Current()
+	if r == nil {
+		return
+	}
+
+	for {
+		if snap := r.Snapshot(); snap != nil && snap.TipHeight() >= height {
+			return
+		}
+
+		until := s.laneIndexWaitUntil.Load()
+		if until == nil || ctx.Err() != nil {
+			return
+		}
+
+		left := time.Until(*until)
+		if left <= 0 {
+			return
+		}
+
+		t := time.NewTimer(min(left, laneIndexPoll))
+
+		select {
+		case <-ctx.Done():
+		case <-t.C:
+		}
+
+		t.Stop()
+	}
+}
+
+// lastNoLaneReaderWarn is when a chunk kept for want of a lane reader last logged, in Unix
+// nanoseconds, so the warning comes once a minute.
+var lastNoLaneReaderWarn atomic.Int64
+
+// warnNoLaneReader logs, once a minute, that a chunk was kept whole because the process has no lane
+// reader at rows or lanes.
+func (s *Service) warnNoLaneReader(n int) {
+	if now, last := time.Now().UnixNano(), lastNoLaneReaderWarn.Load(); now-last >= int64(time.Minute) && lastNoLaneReaderWarn.CompareAndSwap(last, now) {
+		s.logger.Warnf("[pruner] lane rule: no lane reader at utxostore_laneMigration=%s, so a chunk of %d records is kept whole", s.settings.UtxoStore.LaneMigration, n)
+	}
+}
+
+// lanePush is one parent the lane rule keeps whose delete height pushBack moves back: its master
+// key, the keys of its pages, whether it carries totalExtraRecs (a master whose writes count its
+// delete height's version) and the lane rule's reason.
+type lanePush struct {
+	key    *aerospike.Key
+	pages  []*aerospike.Key
+	master bool
+	reason string
+}
+
+// gate judges every record of the chunk, today being the records today's rule deletes in chunk
+// order, and returns the records of today it keeps, nil when it keeps none. It queues the push-backs
+// and slot checks finish makes after the delete batch.
+func (l *laneShadow) gate(today []*aerospike.Result) map[*aerospike.Result]struct{} {
+	l.deleted = today
+	l.judged = true
+
+	l.readPages()
+
+	start := time.Now()
+	behind := l.judge.Behind(l.height)
+	masters := l.decode()
+
+	var kept map[*aerospike.Result]struct{}
+
+	for i := range masters {
+		m := &masters[i]
+
+		v, s := l.judge.JudgeSpender(m.today, &m.c)
+
+		keep := m.today == lanereader.TodayKeep
+
+		if !keep {
+			switch v.Fate(m.c.Conflicting) {
+			case lanereader.FateDelete:
+			case lanereader.FatePushBack:
+				keep = true
+
+				if behind {
+					l.judge.Pushbacks(v.Reason, lanereader.PushbackIndexBehind, 1)
+				} else {
+					l.pushes = append(l.pushes, l.newPush(m.rec, v.Reason))
+				}
+			default:
+				keep = true
+			}
+
+			if keep {
+				if kept == nil {
+					kept = make(map[*aerospike.Result]struct{})
+				}
+
+				kept[m.rec] = struct{}{}
+			}
+		}
+
+		l.addSlotCheck(m, s, keep)
+	}
+
+	l.judge.Time(start)
+
+	return kept
+}
+
+// newPush is the push-back of the master record rec, with its pages' keys.
+func (l *laneShadow) newPush(rec *aerospike.Result, reason string) lanePush {
+	p := lanePush{key: rec.Record.Key, reason: reason}
+
+	extra, isMaster := rec.Record.Bins[l.s.fieldTotalExtraRecs].(int)
+	p.master = isMaster
+
+	if txID := bytesBin(rec.Record.Bins[l.s.fieldTxID]); extra > 0 && len(txID) == chainhash.HashSize {
+		p.pages = make([]*aerospike.Key, 0, extra)
+
+		for num := 1; num <= extra; num++ {
+			key, err := aerospike.NewKey(l.s.namespace, l.s.set, uaerospike.CalculateKeySourceInternal((*chainhash.Hash)(txID), uint32(num))) //nolint:gosec // a page number is small
+			if err == nil {
+				p.pages = append(p.pages, key)
+			}
+		}
+	}
+
+	return p
+}
+
+// finish makes the gated chunk's push-backs and slot checks once its delete batch is done, and adds
+// its counts to the metrics.
+func (l *laneShadow) finish(ctx context.Context) {
+	if l == nil {
+		return
+	}
+
+	defer l.judge.Done()
+
+	l.pushBack(ctx)
+	l.checkUnminedSlots(l.slots)
+}
+
+// pushBack moves the delete height of every parent gate kept for the lane rule to the pass's height
+// plus retention, one batch for the masters and then one for their pages, and counts each master's
+// outcome. A master's write applies only while its delete height is still set and due, at or below
+// the pass's height: an unspend that cleared it, or a spend that set a later one since the query read
+// it, wins, and the write is counted changed. A master's write bumps dahVer, as every writer of its
+// delete height does, and its pages' write carries the version it read back, so an older page write
+// cannot undo it. A page that misses the write keeps its due delete height, and a page is never
+// deleted on its own at rows and lanes, so it waits for its master. Nothing is written on a dry run
+// (pruner_skipDeletions), which counts the parents would_push.
+func (l *laneShadow) pushBack(ctx context.Context) {
+	if len(l.pushes) == 0 {
+		return
+	}
+
+	s := l.s
+
+	if s.settings.Pruner.SkipDeletions || ctx.Err() != nil {
+		for _, p := range l.pushes {
+			l.judge.Pushbacks(p.reason, lanereader.PushbackWould, 1)
+		}
+
+		return
+	}
+
+	dahBin, versionBin := s.fieldDeleteAtHeight, fields.DAHVersion.String()
+	// A retention of 0 would leave the height due, and write it again every pass.
+	put := aerospike.PutOp(aerospike.NewBin(dahBin, int64(l.height)+int64(max(s.blockHeightRetention, 1))))
+
+	policy := aerospike.NewBatchWritePolicy()
+	policy.RecordExistsAction = aerospike.UPDATE_ONLY
+	policy.FilterExpression = aerospike.ExpAnd(
+		aerospike.ExpBinExists(dahBin),
+		aerospike.ExpLessEq(aerospike.ExpIntBin(dahBin), aerospike.ExpIntVal(int64(l.height))),
+	)
+
+	masterOps := []*aerospike.Operation{put, aerospike.AddOp(aerospike.NewBin(versionBin, 1)), aerospike.GetBinOp(versionBin)}
+
+	batch := make([]aerospike.BatchRecordIfc, len(l.pushes))
+
+	for i, p := range l.pushes {
+		if p.master {
+			batch[i] = aerospike.NewBatchWrite(policy, p.key, masterOps...)
+		} else {
+			batch[i] = aerospike.NewBatchWrite(policy, p.key, put)
+		}
+	}
+
+	// A record's own answer counts, even when the call reports an error for others.
+	if err := s.batchOperate(batch); err != nil {
+		s.logger.Errorf("[pruner] lane rule: pushing back the delete height of %d kept parents failed, judged again next pass: %v", len(batch), err)
+	}
+
+	var pageBatch []aerospike.BatchRecordIfc
+
+	for i, p := range l.pushes {
+		br := batch[i].BatchRec()
+
+		var aErr aerospike.Error
+
+		switch {
+		case br.Err == nil && br.ResultCode == types.OK:
+			l.judge.Pushbacks(p.reason, lanereader.PushbackPushed, 1)
+		case br.Err != nil && errors.As(br.Err, &aErr) && aErr.Matches(types.FILTERED_OUT):
+			l.judge.Pushbacks(p.reason, lanereader.PushbackChanged, 1)
+
+			continue
+		case br.Err != nil && errors.As(br.Err, &aErr) && aErr.Matches(types.KEY_NOT_FOUND_ERROR):
+			l.judge.Pushbacks(p.reason, lanereader.PushbackGone, 1)
+
+			continue
+		default:
+			l.judge.Pushbacks(p.reason, lanereader.PushbackFailed, 1)
+
+			continue
+		}
+
+		if len(p.pages) == 0 {
+			continue
+		}
+
+		pagePolicy, pageOps := aerospike.NewBatchWritePolicy(), []*aerospike.Operation{put}
+		pagePolicy.RecordExistsAction = aerospike.UPDATE_ONLY
+
+		if version, ok := s.masterDAHVersion(br); ok {
+			pagePolicy = versionedPageWritePolicy(version)
+			pageOps = []*aerospike.Operation{put, aerospike.PutOp(aerospike.NewBin(versionBin, version))}
+		}
+
+		for _, key := range p.pages {
+			pageBatch = append(pageBatch, aerospike.NewBatchWrite(pagePolicy, key, pageOps...))
+		}
+	}
+
+	failed := 0
+
+	for start := 0; start < len(pageBatch) && ctx.Err() == nil; start += maxPageClearBatch {
+		chunk := pageBatch[start:min(start+maxPageClearBatch, len(pageBatch))]
+
+		if err := s.batchOperate(chunk); err != nil {
+			s.logger.Errorf("[pruner] lane rule: pushing back the delete height of %d pagination records failed: %v", len(chunk), err)
+		}
+
+		for _, r := range chunk {
+			// A page that already carries this master version or a later one needs nothing.
+			if br := r.BatchRec(); br.Err != nil && !isFilteredOutErr(br.Err) {
+				failed++
+			}
+		}
+	}
+
+	if failed > 0 {
+		s.logger.Warnf("[pruner] lane rule: %d pagination records of kept parents keep their due delete height; they are deleted only with their master", failed)
+	}
+}
