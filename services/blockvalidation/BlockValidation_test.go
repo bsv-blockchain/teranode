@@ -5419,6 +5419,7 @@ func TestBlockValidation_FloaterPersistedInvalidWhenCaughtUp(t *testing.T) {
 		wantReason []string
 		// hangLabelRead holds the label's read of the child's record past the label's deadline. Its
 		// configured timeout is longer than the caller's deadline, so it gets half the caller's time.
+		// The row must already be stored invalid when that read starts.
 		hangLabelRead bool
 	}{
 		{name: "parent gone, child never mined", wantReason: []string{"missing parent", "not in the UTXO store"}},
@@ -5554,11 +5555,16 @@ func floaterPersistedInvalidWhenCaughtUp(t *testing.T, minedIn string, wantReaso
 
 	validateCtx := context.Background()
 
+	storedBeforeLabel := false
+
 	if hangLabelRead {
 		release := make(chan struct{})
 		t.Cleanup(func() { close(release) })
 
-		validationStore = hangingBlockIDsStore{Store: utxoStore, hash: *childTx.TxIDChainHash(), release: release}
+		validationStore = hangingBlockIDsStore{Store: utxoStore, hash: *childTx.TxIDChainHash(), release: release, onHang: func() {
+			_, hangMeta, hangErr := blockchainClient.GetBlockHeader(context.Background(), block.Header.Hash())
+			storedBeforeLabel = hangErr == nil && hangMeta.Invalid
+		}}
 
 		var cancelValidate context.CancelFunc
 		validateCtx, cancelValidate = context.WithTimeout(context.Background(), 4*time.Second)
@@ -5591,6 +5597,10 @@ func floaterPersistedInvalidWhenCaughtUp(t *testing.T, minedIn string, wantReaso
 	_, storedMeta, metaErr := blockchainClient.GetBlockHeader(context.Background(), block.Header.Hash())
 	require.NoError(t, metaErr)
 	require.True(t, storedMeta.Invalid, "the stored block must be marked invalid")
+
+	if hangLabelRead {
+		require.True(t, storedBeforeLabel, "the verdict must be stored before the label's reads start")
+	}
 }
 
 // failingGetUtxoStore fails every Get, as a store that cannot be read does.
@@ -5612,15 +5622,20 @@ func (failingAncestryClient) CheckBlockIsAncestorOfBlock(context.Context, []uint
 }
 
 // hangingBlockIDsStore holds a read of hash's block ids until the caller's context ends or release
-// closes, then fails it.
+// closes, then fails it. onHang, when set, runs as the read starts to hang.
 type hangingBlockIDsStore struct {
 	utxostore.Store
 	hash    chainhash.Hash
 	release chan struct{}
+	onHang  func()
 }
 
 func (s hangingBlockIDsStore) Get(ctx context.Context, hash *chainhash.Hash, f ...fields.FieldName) (*meta.Data, error) {
 	if *hash == s.hash && len(f) == 1 && f[0] == fields.BlockIDs {
+		if s.onHang != nil {
+			s.onHang()
+		}
+
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()

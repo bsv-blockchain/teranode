@@ -3492,12 +3492,21 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 				//     parent can be a coinbase block assembly deleted, so retry likewise.
 				if errors.Is(err, errors.ErrBlockIncomplete) {
 					if u.isCaughtUp(ctx) && u.missingParentIsTheBlocks(ctx, block, blockAssemblyBefore) {
+						// The invalid row is written before the label is read, so the label's reads
+						// cannot keep the verdict from being stored. The label goes to the log, the
+						// invalid-block notification and the returned error.
+						if !opts.IsRevalidation {
+							if refused := u.addInvalidBlock(ctx, block, opts.PeerID); refused != nil {
+								return refused
+							}
+						}
+
 						verdict := u.floaterReason(ctx, block, err)
 
 						if !opts.IsRevalidation {
-							if refused := u.storeInvalidBlock(ctx, block, opts.PeerID, baseURL, verdict+": "+err.Error()); refused != nil {
-								return refused
-							}
+							reason := verdict + ": " + err.Error()
+							u.logger.Warnf("[ValidateBlock][%s] stored block as invalid: %s", block.Hash().String(), reason)
+							u.kafkaNotifyBlockInvalid(block, reason, opts.PeerID, baseURL)
 						}
 
 						return errors.NewBlockInvalidError("[ValidateBlock][%s] block is invalid, %s", block.Hash().String(), verdict, err)
@@ -3912,7 +3921,7 @@ func (u *BlockValidation) markBlockAsInvalid(ctx context.Context, block *model.B
 	return nil
 }
 
-// defaultFloaterLabelTimeout bounds the reads floaterReason makes, which run before the verdict is acted on.
+// defaultFloaterLabelTimeout bounds the reads floaterReason makes.
 const defaultFloaterLabelTimeout = 5 * time.Second
 
 // floaterReason labels a caught-up floater verdict, whose cause is err, by what the UTXO store
@@ -3920,12 +3929,13 @@ const defaultFloaterLabelTimeout = 5 * time.Second
 //
 //   - repeat: the transaction is already mined in an ancestor of the block, so the block mines it a
 //     second time. Its parent is usually gone because it was spent on chain and pruned.
-//   - missing parent: the parent has no record, and the transaction is not mined on this chain.
+//   - missing parent: the parent has no record, and the lookup did not find the transaction mined in
+//     an ancestor. That includes a failed or timed-out lookup, so the transaction may still be mined.
 //   - floater: the parent's record exists but lists no block, or the error does not say which.
 //
 // Reading the store is best effort: a failed or timed-out read gives the label the parent's state
 // alone gives. The reads get their own deadline, at most half the caller's remaining time, so a
-// store that honours its context cannot use the time needed to act on the verdict.
+// store that honours its context cannot use up the caller's deadline.
 func (u *BlockValidation) floaterReason(ctx context.Context, block *model.Block, err error) string {
 	const floater = "floater: parent not in block and not on chain"
 
@@ -4016,6 +4026,18 @@ func (u *BlockValidation) minedInAncestor(ctx context.Context, block *model.Bloc
 func (u *BlockValidation) storeInvalidBlock(ctx context.Context, block *model.Block, peerID string, peerURL string, reason string) error {
 	u.logger.Warnf("[ValidateBlock][%s] storing block as invalid: %s", block.Hash().String(), reason)
 
+	if err := u.addInvalidBlock(ctx, block, peerID); err != nil {
+		return err
+	}
+
+	u.kafkaNotifyBlockInvalid(block, reason, peerID, peerURL)
+
+	return nil
+}
+
+// addInvalidBlock is storeInvalidBlock without the log line and the invalid-block notification, for
+// a caller that works out the reason after the row is written.
+func (u *BlockValidation) addInvalidBlock(ctx context.Context, block *model.Block, peerID string) error {
 	// Store the block marked as invalid so we have a record of it. A block that
 	// already had an id reserved (quick validation, or legacy sync handing one
 	// over) may have transactions stamped with that id in the UTXO store, so the
@@ -4041,8 +4063,6 @@ func (u *BlockValidation) storeInvalidBlock(ctx context.Context, block *model.Bl
 			u.logger.Errorf(logValidateBlockSetExistsCacheFailed, block.Header.Hash().String(), cacheErr)
 		}
 	}
-
-	u.kafkaNotifyBlockInvalid(block, reason, peerID, peerURL)
 
 	return nil
 }
