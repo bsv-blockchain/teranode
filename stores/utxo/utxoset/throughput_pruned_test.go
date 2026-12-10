@@ -369,7 +369,7 @@ func tpNewStore(t *testing.T, dsn string) (*Store, func()) {
 	tSettings.GlobalBlockHeightRetention = tpRetention
 	tSettings.UtxoStore.BlockHeightRetentionAdjustment = 0
 
-	s, err := New(ctx, ulogger.TestLogger{}, tSettings, storeURL)
+	s, err := New(ctx, tpDropLogger{dropped: &tpDropped}, tSettings, storeURL)
 	require.NoError(t, err)
 
 	return s, func() { _ = s.Close(ctx) }
@@ -534,9 +534,9 @@ func tpRunValidator(t *testing.T, s *Store, numWorkers int, cfg tpCfg, statPool 
 				return
 			}
 
-			passStart := time.Now()
+			passStart, droppedBefore := time.Now(), tpDropped.Load()
 			d, pErr := svc.Prune(driverCtx, uint32(curH.Load()), "bench") //nolint:gosec // bounded
-			prunePasses.add(time.Since(passStart), d)
+			prunePasses.add(time.Since(passStart), d, tpDropped.Load()-droppedBefore)
 			if pErr == nil {
 				totalPruned.Add(d)
 			} else if driverCtx.Err() == nil {
@@ -758,8 +758,8 @@ func tpRunValidator(t *testing.T, s *Store, numWorkers int, cfg tpCfg, statPool 
 			float64(walAfter.fpi-walBefore.fpi)/n, (walAfter.bytes-walBefore.bytes)/n)
 	}
 
-	t.Logf("[prune] passes=%d working=%d reported=%d pass_mean=%s working_mean=%s pass_max=%s",
-		passes.n, passes.working, passes.reported, passes.mean(), passes.workingMean(), passes.max)
+	t.Logf("[prune] passes=%d working=%d reported=%d dropped=%d pass_mean=%s working_mean=%s pass_max=%s",
+		passes.n, passes.working, passes.reported, passes.dropped, passes.mean(), passes.workingMean(), passes.max)
 
 	cancel()
 	driverWG.Wait()
@@ -828,15 +828,15 @@ func tpReadWAL(ctx context.Context, pool *pgxpool.Pool) tpWAL {
 // tpPassStats is the pruner's pass durations, so a change to the write path can show the pruner
 // keeps its pace. A working pass is one that reported something reclaimed.
 type tpPassStats struct {
-	n, working, reported int64
-	total, workingTime   time.Duration
-	max                  time.Duration
+	n, working, reported, dropped int64
+	total, workingTime            time.Duration
+	max                           time.Duration
 }
 
 // since is the passes between an earlier reading and this one; max stays the whole run's.
 func (p tpPassStats) since(before tpPassStats) tpPassStats {
 	return tpPassStats{n: p.n - before.n, working: p.working - before.working,
-		reported: p.reported - before.reported, total: p.total - before.total,
+		reported: p.reported - before.reported, dropped: p.dropped - before.dropped, total: p.total - before.total,
 		workingTime: p.workingTime - before.workingTime, max: p.max}
 }
 
@@ -862,16 +862,19 @@ type tpPassTimes struct {
 	stats tpPassStats
 }
 
-func (p *tpPassTimes) add(d time.Duration, reported int64) {
+// add records one pass: its duration, the records it reported and the partitions it dropped. A
+// working pass is one that did either.
+func (p *tpPassTimes) add(d time.Duration, reported, dropped int64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
 	p.stats.n++
 	p.stats.total += d
 	p.stats.reported += reported
+	p.stats.dropped += dropped
 	p.stats.max = max(p.stats.max, d)
 
-	if reported > 0 {
+	if reported > 0 || dropped > 0 {
 		p.stats.working++
 		p.stats.workingTime += d
 	}
@@ -883,3 +886,25 @@ func (p *tpPassTimes) snapshot() tpPassStats {
 
 	return p.stats
 }
+
+// tpDropped is the partitions the pruner has dropped, across every store the bench opens.
+var tpDropped atomic.Int64
+
+// tpDropLogger counts the partitions the pruner reports dropping. The pruner returns zero records
+// processed whatever it drops and logs each drop instead, so its log is where a pass's drops show.
+type tpDropLogger struct {
+	ulogger.TestLogger
+	dropped *atomic.Int64
+}
+
+func (l tpDropLogger) Infof(format string, args ...interface{}) {
+	if strings.HasPrefix(format, "[utxoset] pruner dropped %d") && len(args) > 0 {
+		if n, ok := args[0].(int); ok {
+			l.dropped.Add(int64(n))
+		}
+	}
+}
+
+func (l tpDropLogger) New(string, ...ulogger.Option) ulogger.Logger { return l }
+
+func (l tpDropLogger) Duplicate(...ulogger.Option) ulogger.Logger { return l }
