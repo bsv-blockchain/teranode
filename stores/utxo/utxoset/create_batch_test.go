@@ -181,6 +181,10 @@ func TestCreateClaimFallsBackWhenItsCopyCollides(t *testing.T) {
 				var outputs int
 				require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM utxo WHERE txid = $1`, hashBytes(other)).Scan(&outputs))
 				require.Equal(t, 2, outputs, "the other transaction's outputs must be stored")
+
+				var bodies int
+				require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM tx_body WHERE txid = $1`, hashBytes(other)).Scan(&bodies))
+				require.Equal(t, 1, bodies, "the other transaction's body must be stored")
 			} else {
 				var spends []*utxo.Spend
 

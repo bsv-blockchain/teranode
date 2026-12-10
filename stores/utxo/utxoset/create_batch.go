@@ -22,8 +22,11 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-// createIdentPlanSQL stores a whole BATCH of transactions that take the identity claim in ONE
-// statement.
+// createIdentPlanSQL is the identity create for a whole BATCH of transactions: the claim, the
+// containment row, the body and the UTXOs. The store does not run it as written. identClaimOnly
+// derives the claim and containment statement from it, and runIdentPlan runs that, then writes the
+// claimed transactions' bodies and UTXOs by COPY in the same database transaction. The body and UTXO
+// arms below are the definition of those rows.
 //
 // It is the claim for a create that carries no mined-block information, a transaction seen
 // before any block contains it, and, since the store applies the checkpoint test itself, for a
@@ -41,9 +44,8 @@ import (
 // serialized bytes, which is indistinguishable from a transaction whose bytes have aged out
 // of their partition, so it read as normal forever. Worse, the retry was refused, because the
 // identity claim reported the transaction as already present, so the bytes were never
-// written. Folding them into one statement fixes both at once: data-modifying common table
-// expressions run in a single snapshot, so either all land or none do, and both the body and
-// the UTXO inserts are gated on the claim having actually inserted that transaction's row.
+// written. One database transaction fixes both: the claim and the COPYs commit together or not at
+// all, and the bodies and UTXOs are written only for the transactions the claim actually inserted.
 //
 // The gate is a JOIN against claim rather than an EXISTS. EXISTS asks "did anything in this
 // statement claim", which is the right question only when the statement carries one
