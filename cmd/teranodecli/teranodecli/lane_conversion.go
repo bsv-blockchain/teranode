@@ -71,7 +71,8 @@ store no longer gives. A store synced at shadow gets the manifest of an empty se
 
 The scan builds its numbering index and the set of placed transactions in a new directory under
 --work-dir (default: the directory of --manifest) and removes it at the end. They take disk in
-proportion to the transactions numbered: see the PR that added them for measured figures.
+proportion to the transactions numbered. A run that is killed leaves its directory, named
+convert-lane-history- and a random suffix, behind: remove it once no run is going.
 
 Stop every teranode process first. The command reads the best block at the start, after the scan
 and before it records completion, and fails if it moved. It does not detect a process that writes
