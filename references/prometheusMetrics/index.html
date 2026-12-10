@@ -9638,7 +9638,17 @@
 <tr>
 <td><code>teranode_subtreeprocessor_reorg_phase_seconds</code></td>
 <td>HistogramVec</td>
-<td>Wall time of each phase of a fork reorg (op=reorgBlocks) or reset (op=reset) (labels: <code>op</code>, <code>phase</code>). <code>after_last_phase</code> is recorded only when the operation failed, and is the time spent in the phase that failed</td>
+<td>Wall time of each phase of a fork reorg (op=reorgBlocks), reset (op=reset) or the fast path's drain after a reorg (op=reorgDrain, phase <code>fast_drain</code>) (labels: <code>op</code>, <code>phase</code>). <code>after_last_phase</code> is recorded only when the operation failed, and is the time spent in the phase that failed</td>
+</tr>
+<tr>
+<td><code>teranode_subtreeprocessor_reorg_fast_path_declined_total</code></td>
+<td>CounterVec</td>
+<td>Fork reorgs the in-place fast path (<code>blockassembly_reorgFastPath</code>) declined before changing anything; the reorg then runs on the slow path. <code>reason</code> is one of <code>back_blocks</code>, <code>empty_forward_block</code>, <code>tx_era</code>, <code>dropped_txs</code>, <code>read_failed</code>, <code>invalid_block</code>, <code>conflicting_back</code>, <code>tx_map_length</code>, <code>memory</code>, <code>journal</code>, <code>coinbase_children</code>, <code>conflicting_forward</code>, <code>remove_map_overlap</code>, <code>suppressed_not_pending</code>, <code>hits_exceed_survivors</code>, <code>d1_spends_pending</code>. Watch it before turning the fast path on</td>
+</tr>
+<tr>
+<td><code>teranode_subtreeprocessor_reorg_fast_path_applied_total</code></td>
+<td>Counter</td>
+<td>Fork reorgs the in-place fast path applied</td>
 </tr>
 </tbody>
 </table>
