@@ -2,6 +2,7 @@ package subtreeprocessor
 
 import (
 	"context"
+	"fmt"
 	"net/url"
 	"sync"
 	"sync/atomic"
@@ -100,9 +101,11 @@ type capFixture struct {
 	blob  *blob_memory.Memory
 	tip   *model.BlockHeader
 	reads atomic.Int32
+	// readErr fails the cap reads while set
+	readErr atomic.Pointer[error]
 }
 
-func newCapFixture(t *testing.T, strict bool) *capFixture {
+func newCapFixture(t testing.TB, strict bool) *capFixture {
 	t.Helper()
 
 	tSettings := test.CreateBaseTestSettings(t)
@@ -147,6 +150,9 @@ func newCapFixture(t *testing.T, strict bool) *capFixture {
 
 	f.stp.InitCurrentBlockHeader(prevBlockHeader)
 
+	// the cap a reload publishes, read for the block below the first one a test moves onto
+	f.stp.RecordReloadCap(capTestTip-1, f.testCap(), nil)
+
 	return f
 }
 
@@ -159,6 +165,10 @@ func (f *capFixture) testCap() *lane.Cap {
 
 func (f *capFixture) readCap(_ context.Context, _ *chainhash.Hash, height uint32) (*lane.Cap, error) {
 	f.reads.Add(1)
+
+	if err := f.readErr.Load(); err != nil {
+		return nil, *err
+	}
 
 	c := f.testCap()
 	c.Height = height
@@ -178,7 +188,7 @@ func capInpoints(parent chainhash.Hash) *subtreepkg.TxInpoints {
 }
 
 // pool adds each tx (hash, parent, position) to the pool as a reload does.
-func (f *capFixture) pool(t *testing.T, txs ...capTx) {
+func (f *capFixture) pool(t testing.TB, txs ...capTx) {
 	t.Helper()
 
 	batch := make([]*utxo.UnminedTransaction, len(txs))
@@ -228,6 +238,9 @@ func (f *capFixture) moveForward(t *testing.T, block *model.Block) {
 	errCh := make(chan error, 1)
 	f.stp.handleMoveForwardRequest(t.Context(), moveBlockRequest{block: block, errChan: errCh})
 	require.NoError(t, <-errCh)
+
+	// the block's cap read, in the background
+	f.stp.capReadWG.Wait()
 }
 
 func (f *capFixture) requireInPool(t *testing.T, in bool, hashes ...chainhash.Hash) {
@@ -325,6 +338,7 @@ func TestRunningCapBlockLocksThenDropsTheTxsOverTheCap(t *testing.T) {
 			f.moveForward(t, f.block(t, capTestTip, 2, capTxHash("mined")))
 
 			require.Equal(t, int32(1), f.reads.Load(), "one cap read per block")
+			require.Equal(t, uint32(capTestTip), f.stp.laneCap.Load().tip, "the block's cap is read after it")
 			require.InDelta(t, 1, promtestutil.ToFloat64(prometheusRunningCapOver), 0, "one pooled tx over the cap")
 			f.requireInPool(t, true, fresh, quiet, none)
 
@@ -359,6 +373,7 @@ func TestRunningCapEmptyBlockWaitsForTheNextBlock(t *testing.T) {
 	f.moveForward(t, f.block(t, capTestTip, 2))
 	f.requireInPool(t, true, stuck)
 	require.Zero(t, f.store.lockCalls())
+	require.Equal(t, uint32(capTestTip), f.stp.laneCap.Load().tip, "the empty block's cap is read for the next walk")
 
 	f.moveForward(t, f.block(t, capTestTip+1, 3, capTxHash("mined")))
 	f.requireInPool(t, false, stuck)
@@ -539,5 +554,144 @@ func TestRunningCapRestartDroppedTxs(t *testing.T) {
 		} else {
 			require.Contains(t, f.stp.capDropped, dropped, "a failed reload keeps the set it was replacing")
 		}
+	}
+}
+
+// The cap is read in the background after each block. A failed read leaves the previous cap; a read
+// a reorg or reset overtook, or one for a lower block than the published cap, is discarded.
+func TestRunningCapReadsTheCapInTheBackground(t *testing.T) {
+	f := newCapFixture(t, true)
+
+	failures := promtestutil.ToFloat64(prometheusRunningCapReadFailures)
+	var readErr error = errors.NewServiceError("blockchain unavailable")
+	f.readErr.Store(&readErr)
+
+	f.moveForward(t, f.block(t, capTestTip, 2, capTxHash("mined-1")))
+	require.Equal(t, uint32(capTestTip-1), f.stp.laneCap.Load().tip, "a failed read leaves the previous cap")
+	require.InDelta(t, 1, promtestutil.ToFloat64(prometheusRunningCapReadFailures)-failures, 0)
+
+	f.readErr.Store(nil)
+	f.moveForward(t, f.block(t, capTestTip+1, 3, capTxHash("mined-2")))
+	require.Equal(t, uint32(capTestTip+1), f.stp.laneCap.Load().tip)
+
+	gen := f.stp.capGen.Load()
+	f.stp.publishLaneCap(gen, &laneCapView{tip: capTestTip})
+	require.Equal(t, uint32(capTestTip+1), f.stp.laneCap.Load().tip, "a cap for a lower block is not published")
+
+	f.stp.publishLaneCap(gen-1, &laneCapView{tip: capTestTip + 5})
+	require.Equal(t, uint32(capTestTip+1), f.stp.laneCap.Load().tip, "a read a reorg or reset overtook is discarded")
+}
+
+// A reorg keeps the cap only when it was read for a block no higher than its last forward block; a
+// reset always drops it, and its reload publishes its own.
+func TestRunningCapClearedByReorgAndReset(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		keepUpTo uint32
+		kept     bool
+	}{
+		{"reorg onto a higher block", capTestTip, true},
+		{"reorg onto the same height", capTestTip - 1, true},
+		{"reorg onto a lower block", capTestTip - 2, false},
+		{"reset, or a reorg with no known height", 0, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newCapFixture(t, true)
+			f.stp.capRoots = []chainhash.Hash{capTxHash("stale")}
+			f.stp.capRootsReady = true
+			gen := f.stp.capGen.Load()
+
+			f.stp.clearLaneCap(c.keepUpTo)
+
+			require.Equal(t, c.kept, f.stp.laneCap.Load() != nil)
+			require.False(t, f.stp.capRootsReady, "the last walk's findings are dropped")
+			require.Equal(t, gen+1, f.stp.capGen.Load(), "a read in flight is discarded")
+		})
+	}
+}
+
+// A move that fails after forgetting the drops its block mines puts them back.
+func TestRunningCapFailedMoveRestoresForgottenDrops(t *testing.T) {
+	f := newCapFixture(t, true)
+
+	mined, kept := capTxHash("mined"), capTxHash("kept")
+	f.stp.RecordReloadCap(capTestTip, f.testCap(), []chainhash.Hash{mined, kept})
+
+	set := NewSortedHashSet(1)
+	require.NoError(t, set.Put(mined))
+	require.NoError(t, set.Freeze(1))
+
+	forgotten := f.stp.forgetMinedCapDrops(set)
+	require.Contains(t, forgotten, mined)
+	require.NotContains(t, f.stp.capDropped, mined)
+	require.Contains(t, f.stp.capDropped, kept)
+
+	f.stp.restoreForgottenCapDrops(forgotten)
+	require.Contains(t, f.stp.capDropped, mined)
+	require.Equal(t, int64(2), f.stp.capDroppedCount.Load())
+}
+
+// A tx the walk found over the cap that has left the pool since, by a conflict removal for one, is
+// neither locked nor dropped.
+func TestRunningCapSkipsARootThatLeftThePool(t *testing.T) {
+	f := newCapFixture(t, true)
+
+	f.stp.dropOverCap(t.Context(), []chainhash.Hash{capTxHash("gone")}, capTestTip)
+
+	require.Zero(t, f.store.lockCalls())
+	require.Zero(t, f.stp.capDroppedCount.Load())
+}
+
+// At off the pool keeps no positions, and the cap is neither published nor read.
+func TestRunningCapOffPublishesNothing(t *testing.T) {
+	stp, _ := lanePoolProcessor(t, false, false)
+
+	stp.RecordReloadCap(capTestTip, &lane.Cap{}, nil)
+	require.Nil(t, stp.laneCap.Load())
+
+	stp.noteCapRead(&model.Block{Header: prevBlockHeader, Height: capTestTip})
+	require.Nil(t, stp.capNextRead)
+}
+
+// BenchmarkRunningCapDrop is one drop under strict lane input: some pooled transactions over the cap,
+// each with one pooled child, found, locked (a store that does nothing) and taken out of a pool of
+// 1M, whose subtrees are rebuilt.
+func BenchmarkRunningCapDrop(b *testing.B) {
+	const size = 1 << 20
+
+	for _, over := range []int{1, 10, 100} {
+		b.Run(fmt.Sprintf("pool=%d/over=%d", size, over), func(b *testing.B) {
+			txs := make([]capTx, size)
+			roots := make([]chainhash.Hash, 0, over)
+
+			for i := range txs {
+				hash := chainhash.HashH([]byte(fmt.Sprintf("cap-bench-%d", i)))
+				parent := chainhash.HashH([]byte(fmt.Sprintf("cap-bench-parent-%d", i)))
+				position := lane.Pack(capTestLane, capTestFirst+uint64(i)) //nolint:gosec // i < 2^20
+
+				switch {
+				case i < over:
+					position = lane.Pack(capTestLane, 1)
+					roots = append(roots, hash)
+				case i < 2*over:
+					parent = txs[i-over].hash
+				}
+
+				txs[i] = capTx{hash, parent, position}
+			}
+
+			b.ReportAllocs()
+
+			for i := 0; i < b.N; i++ {
+				b.StopTimer()
+
+				f := newCapFixture(b, true)
+				f.pool(b, txs...)
+
+				b.StartTimer()
+
+				f.stp.dropOverCap(b.Context(), roots, capTestTip)
+			}
+		})
 	}
 }

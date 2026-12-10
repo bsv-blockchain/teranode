@@ -241,13 +241,19 @@ type SubtreeProcessor struct {
 	// emitted, kept for the reorg that marks them. Guarded by droppedMu.
 	strandedHeld []chainhash.Hash
 
-	// The running cap (running_cap.go). laneCap is the cap for the block the pool sits on, nil at
-	// off and before the first block; laneCapRead reads it from the blockchain service. capRoots is
-	// what the last block walk found over the cap, ready once its move committed, processor goroutine
-	// only. capDropped holds the hashes the cap dropped, and capPendingLock how many of them are not
+	// The running cap (running_cap.go). laneCap is the newest cap read for a block the pool has sat
+	// on, nil at off and before the first read; laneCapRead reads it from the blockchain service, in
+	// the background (capReading, capReadWG), for capNextRead, and capGen discards a read that a
+	// reorg or reset has overtaken. capRoots is what the last block walk found over the cap, ready
+	// once its move committed. capNextRead, capRoots and capRootsReady are processor goroutine only.
+	// capDropped holds the hashes the cap dropped, and capPendingLock how many of them are not
 	// locked yet, both guarded by droppedMu.
 	laneCap         atomic.Pointer[laneCapView]
 	laneCapRead     func(ctx context.Context, target *chainhash.Hash, height uint32) (*lane.Cap, error)
+	capNextRead     *capReadRequest
+	capReading      atomic.Bool
+	capReadWG       sync.WaitGroup
+	capGen          atomic.Uint64
 	capRoots        []chainhash.Hash
 	capRootsReady   bool
 	capDropped      map[chainhash.Hash]capDrop
@@ -1949,7 +1955,7 @@ func (stp *SubtreeProcessor) reset(blockHeader *model.BlockHeader, moveBackBlock
 	defer stp.SetUnminedLoading(false)
 
 	// the cap read for the old tip; the reload publishes the new one
-	stp.clearLaneCap()
+	stp.clearLaneCap(0)
 
 	// reset has no rollback: it commits to a new state (clearing currentTxMap
 	// below, then reloading) unconditionally, unlike moveForwardBlock/
@@ -6086,8 +6092,13 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 		return err
 	}
 
-	// the cap read for the old tip; each forward block's walk reads its own
-	stp.clearLaneCap()
+	// a cap read for a block above the new tip would cap too much
+	var newTip uint32
+	if len(moveForwardBlocks) > 0 && moveForwardBlocks[len(moveForwardBlocks)-1] != nil {
+		newTip = moveForwardBlocks[len(moveForwardBlocks)-1].Height
+	}
+
+	stp.clearLaneCap(newTip)
 
 	// A failed step puts back the map it captured, and a failed catch-up the
 	// map from before it, so a captured map must stay unchanged after the next
@@ -8763,16 +8774,8 @@ func (stp *SubtreeProcessor) moveForwardBlockDeferringDrain(ctx context.Context,
 		return nil, nil, nil, errors.NewProcessingError("the block passed in does not match the current block header: [%s] - [%s]", block.Header.StringDump(), currentBlockHeader.StringDump())
 	}
 
-	// The walk below tests the pool against this block's running cap (running_cap.go); a move that
-	// fails keeps the previous block's.
-	prevLaneCap := stp.refreshLaneCap(ctx, block)
+	// The walk below tests the pool against the newest running cap read (running_cap.go).
 	stp.startCapWalk()
-
-	defer func() {
-		if err != nil {
-			stp.laneCap.Store(prevLaneCap)
-		}
-	}()
 
 	if len(block.Subtrees) == 0 {
 		// empty block, nothing to do
@@ -8786,6 +8789,9 @@ func (stp *SubtreeProcessor) moveForwardBlockDeferringDrain(ctx context.Context,
 		// keeps nothing, but drops the expired kept sets, which a catch-up's dequeue loop cannot
 		stp.keepMinedSet(block, nil)
 		stp.phases.skipRemainderCounts()
+
+		// walks nothing, but the next block's walk tests against this block's cap
+		stp.noteCapRead(block)
 
 		stp.phases.done("forward_empty_block")
 
@@ -8934,7 +8940,7 @@ func (stp *SubtreeProcessor) moveForwardBlockDeferringDrain(ctx context.Context,
 	// clean slate - or, when deferring, hand that and the queue drain to the
 	// caller, which runs them after it has answered (see deferredBlockDrain).
 	stepCommitted = true
-	stp.finishCapWalk()
+	stp.finishCapWalk(block)
 
 	stp.phases.done("forward_commit")
 

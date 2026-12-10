@@ -6137,10 +6137,11 @@ func (b *BlockAssembler) loadUnminedSorted(ctx context.Context, it utxo.UnminedT
 		// parents-first tiebreak sees every member of a group.
 		orderEqualCreatedAtRunsParentsFirstWithHeights(batch, validatedHeights)
 
-		batch = b.subtreeProcessor.FilterUnminedTxEra(batch, validatedHeights)
+		// a record spending one the running cap skipped, before the era filter, as the in-memory
+		// path does, so one the era filter would also keep out is still locked
+		batch, validatedHeights = reloadCap.filterDescendants(batch, validatedHeights)
 
-		// a record spending one the running cap skipped; its lock state did not go through the sort
-		batch = reloadCap.filterDescendants(batch)
+		batch = b.subtreeProcessor.FilterUnminedTxEra(batch, validatedHeights)
 
 		// Checked after the era filter, as the in-memory path is, so a record the template keeps
 		// out cannot fail the reload. A failed reload is retried from an empty pool.

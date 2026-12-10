@@ -180,28 +180,39 @@ func (r *reloadCap) filter(txs []*utxo.UnminedTransaction) []*utxo.UnminedTransa
 	}
 }
 
-// filterDescendants returns batch, in load order, without the records that spend one the cap
-// skipped. Their lock state is not known, so each is locked.
-func (r *reloadCap) filterDescendants(batch []*utxo.UnminedTransaction) []*utxo.UnminedTransaction {
+// filterDescendants returns batch and its validated heights, in load order, without the records
+// that spend one the cap skipped. Their lock state did not go through the sort, so each is locked.
+func (r *reloadCap) filterDescendants(batch []*utxo.UnminedTransaction, heights []uint32) ([]*utxo.UnminedTransaction, []uint32) {
 	if r == nil || len(r.skipped) == 0 {
-		return batch
+		return batch, heights
+	}
+
+	if len(heights) != len(batch) {
+		heights = nil
 	}
 
 	kept := batch[:0]
+	keptHeights := heights[:0]
 
-	for _, tx := range batch {
+	for i, tx := range batch {
 		var parents []chainhash.Hash
 		if tx.TxInpoints != nil {
 			parents = tx.TxInpoints.ParentTxHashes
 		}
 
 		// its own position was judged as it was read
-		if r.keep(tx.Hash, 0, parents, false) {
-			kept = append(kept, tx)
+		if !r.keep(tx.Hash, 0, parents, false) {
+			continue
+		}
+
+		kept = append(kept, tx)
+
+		if heights != nil {
+			keptHeights = append(keptHeights, heights[i])
 		}
 	}
 
-	return kept
+	return kept, keptHeights
 }
 
 // unlockable returns locked without the records the cap skipped, which stay locked.

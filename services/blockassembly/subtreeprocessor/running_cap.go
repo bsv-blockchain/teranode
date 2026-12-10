@@ -21,9 +21,10 @@ import (
 // Each block that holds transactions already copies every pooled transaction, with its lane
 // position, into a fresh tx map (processRemainderTxHashes, processOwnBlockSubtreeNodes). The test is
 // one comparison in that copy, and the over-cap transactions it finds are acted on once the block
-// has been answered (applyRunningCap). A block with no transactions copies nothing, so the test
-// waits for the next block that has some. A reorg's move-back puts a transaction back as today, and
-// the walk of the reorg's forward blocks finds it.
+// has been answered (applyRunningCap). The cap the walk tests against was read in the background
+// after an earlier block (startLaneCapRead), so it trails the pool by at least one block. A block
+// with no transactions copies nothing, so the test waits for the next block that has some. A reorg's
+// move-back puts a transaction back as today, and the walk of the reorg's forward blocks finds it.
 //
 // Under strict lane input (settings.UtxoStoreSettings.LaneStrict) the cap acts. It locks an
 // over-cap transaction and every pooled descendant with the store's lock call, and only once the
@@ -138,65 +139,103 @@ type capDrop struct {
 	locked bool
 }
 
-// refreshLaneCap reads the cap for block, the block the pool is moving onto, and publishes it for
-// the walk and for arrivals. A read that fails publishes a cap that caps nothing, so the walk and
-// arrivals keep everything until a later block's read succeeds. It returns the view it replaced.
-func (stp *SubtreeProcessor) refreshLaneCap(ctx context.Context, block *model.Block) *laneCapView {
-	prev := stp.laneCap.Load()
+// capReadRequest names the block a background cap read is for.
+type capReadRequest struct {
+	hash   *chainhash.Hash
+	height uint32
+}
 
+// noteCapRead asks for the running cap of block, just applied, to be read once the block has been
+// answered (startLaneCapRead).
+func (stp *SubtreeProcessor) noteCapRead(block *model.Block) {
 	if stp.runningCapMode() == capOff || stp.laneCapRead == nil {
-		stp.laneCap.Store(nil)
-
-		return prev
+		return
 	}
 
-	height, err := stp.blockHeight(ctx, block)
-	if err != nil {
-		prometheusRunningCapReadFailures.Inc()
-		stp.logger.Warnf("[runningCap][%s] reading the block's height: %v; this block caps nothing", block.String(), err)
-		stp.laneCap.Store(&laneCapView{})
+	stp.capNextRead = &capReadRequest{hash: block.Hash(), height: block.Height}
+}
 
-		return prev
+// startLaneCapRead reads, in the background, the running cap of the last block noteCapRead named,
+// and publishes it for the next block's walk and for arrivals. A read costs one query per lane on
+// the blockchain database, so it stays off the block move. Until it lands the previous cap stands:
+// a cap read for a lower block caps fewer transactions, never one that is not over. One read runs at
+// a time; a block applied meanwhile is read once that read ends, at the next block or dequeue.
+func (stp *SubtreeProcessor) startLaneCapRead(ctx context.Context) {
+	req := stp.capNextRead
+	if req == nil || !stp.capReading.CompareAndSwap(false, true) {
+		return
+	}
+
+	stp.capNextRead = nil
+	gen := stp.capGen.Load()
+
+	stp.capReadWG.Add(1)
+
+	go func() {
+		defer stp.capReadWG.Done()
+		defer stp.capReading.Store(false)
+
+		view, err := stp.readLaneCap(ctx, req)
+		if err != nil {
+			prometheusRunningCapReadFailures.Inc()
+			stp.logger.Warnf("[runningCap][%s] reading the running cap failed, the previous cap stands: %v", req.hash, err)
+
+			return
+		}
+
+		stp.publishLaneCap(gen, view)
+	}()
+}
+
+// readLaneCap reads the cap of the block req names: its height less utxostore_unminedTxRetention.
+func (stp *SubtreeProcessor) readLaneCap(ctx context.Context, req *capReadRequest) (*laneCapView, error) {
+	height := req.height
+
+	if height == 0 && stp.blockchainClient != nil {
+		_, meta, err := stp.blockchainClient.GetBlockHeader(ctx, req.hash)
+		if err != nil {
+			return nil, err
+		}
+
+		if meta == nil {
+			return nil, errors.NewProcessingError("no meta for block %s", req.hash)
+		}
+
+		height = meta.Height
 	}
 
 	retention := stp.settings.UtxoStore.UnminedTxRetention
 	if height <= retention {
 		// every position was taken at or above height 0, so nothing is over the cap
-		stp.laneCap.Store(&laneCapView{tip: height})
-
-		return prev
+		return &laneCapView{tip: height}, nil
 	}
 
-	c, err := stp.laneCapRead(ctx, block.Hash(), height-retention)
+	// no target: the running cap needs only the cap grants, not utxoset's scan bound
+	c, err := stp.laneCapRead(ctx, nil, height-retention)
 	if err != nil {
-		prometheusRunningCapReadFailures.Inc()
-		stp.logger.Warnf("[runningCap][%s] reading the lane cap for height %d: %v; this block caps nothing", block.String(), height-retention, err)
-		stp.laneCap.Store(&laneCapView{tip: height})
-
-		return prev
+		return nil, err
 	}
 
-	stp.laneCap.Store(newLaneCapView(height, c))
+	if c == nil {
+		return nil, errors.NewProcessingError("no lane cap returned for height %d", height-retention)
+	}
 
-	return prev
+	return newLaneCapView(height, c), nil
 }
 
-// blockHeight returns block's height, from the blockchain service when the block does not carry it.
-func (stp *SubtreeProcessor) blockHeight(ctx context.Context, block *model.Block) (uint32, error) {
-	if block.Height != 0 || stp.blockchainClient == nil {
-		return block.Height, nil
-	}
+// publishLaneCap publishes view unless a reorg or reset has overtaken the read (gen) or a cap for a
+// higher block is already published.
+func (stp *SubtreeProcessor) publishLaneCap(gen uint64, view *laneCapView) {
+	for {
+		cur := stp.laneCap.Load()
+		if stp.capGen.Load() != gen || cur != nil && cur.tip > view.tip {
+			return
+		}
 
-	_, meta, err := stp.blockchainClient.GetBlockHeader(ctx, block.Hash())
-	if err != nil {
-		return 0, err
+		if stp.laneCap.CompareAndSwap(cur, view) {
+			return
+		}
 	}
-
-	if meta == nil {
-		return 0, errors.NewProcessingError("no meta for block %s", block.Hash())
-	}
-
-	return meta.Height, nil
 }
 
 // startCapWalk starts a block's walk: it forgets the over-cap transactions an earlier walk found
@@ -225,9 +264,11 @@ func (stp *SubtreeProcessor) walkPosition(positions []uint64, idx int, m TxInpoi
 	return stp.lanePositionIn(m, hash)
 }
 
-// finishCapWalk marks the walk's findings as the pool's once the block move has committed.
-func (stp *SubtreeProcessor) finishCapWalk() {
+// finishCapWalk marks the walk's findings as the pool's once the move onto block has committed, and
+// asks for block's cap.
+func (stp *SubtreeProcessor) finishCapWalk(block *model.Block) {
 	stp.capRootsReady = true
+	stp.noteCapRead(block)
 }
 
 // applyRunningCap acts on what the last committed block walk found, once the block has been
@@ -246,6 +287,8 @@ func (stp *SubtreeProcessor) applyRunningCap(ctx context.Context) {
 	}
 
 	if mode != capAct {
+		stp.startLaneCapRead(ctx)
+
 		return
 	}
 
@@ -256,16 +299,30 @@ func (stp *SubtreeProcessor) applyRunningCap(ctx context.Context) {
 
 	stp.lockPendingCapDrops(ctx)
 
-	if !ready || len(roots) == 0 || view == nil {
-		return
+	if ready && len(roots) != 0 && view != nil {
+		stp.dropOverCap(ctx, roots, view.tip)
 	}
 
-	stp.dropOverCap(ctx, roots, view.tip)
+	stp.startLaneCapRead(ctx)
 }
 
 // dropOverCap locks roots and their pooled descendants, then takes them out of the pool and keeps
 // them as dropped at height. A failed lock leaves them all in the pool.
 func (stp *SubtreeProcessor) dropOverCap(ctx context.Context, roots []chainhash.Hash, height uint32) {
+	// a root may have left the pool since the walk, by a conflict removal for one
+	inPool := roots[:0]
+
+	for _, hash := range roots {
+		if stp.currentTxMap.Exists(hash) {
+			inPool = append(inPool, hash)
+		}
+	}
+
+	roots = inPool
+	if len(roots) == 0 {
+		return
+	}
+
 	descendants := stp.inAssemblyDescendantsOf(roots, nil)
 
 	all := make([]chainhash.Hash, 0, len(roots)+len(descendants))
@@ -506,13 +563,19 @@ func (stp *SubtreeProcessor) RecordReloadCap(tip uint32, c *lane.Cap, hashes []c
 	prometheusRunningCapDroppedSet.Set(float64(len(stp.capDropped)))
 }
 
-// clearLaneCap forgets the cap and the last walk's findings when the pool leaves the block they were
-// read for other than by a block walk: a reorg (whose forward walks read their own) and a reset
-// (whose reload publishes its own, RecordReloadCap).
-func (stp *SubtreeProcessor) clearLaneCap() {
-	stp.laneCap.Store(nil)
+// clearLaneCap starts a reorg or reset: it discards any cap read in flight and the last walk's
+// findings, and keeps the published cap only when it was read for a block no higher than keepUpTo,
+// the reorg's last forward block (0 when unknown, and for a reset, whose reload publishes its own
+// cap, RecordReloadCap).
+func (stp *SubtreeProcessor) clearLaneCap(keepUpTo uint32) {
+	stp.capGen.Add(1)
+	stp.capNextRead = nil
 	stp.capRoots = stp.capRoots[:0]
 	stp.capRootsReady = false
+
+	if cur := stp.laneCap.Load(); cur != nil && (keepUpTo == 0 || cur.tip > keepUpTo) {
+		stp.laneCap.Store(nil)
+	}
 }
 
 // Running cap metric labels.
