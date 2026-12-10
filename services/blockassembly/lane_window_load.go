@@ -87,8 +87,8 @@ func (j laneWindowJudge) verdict(rec *utxo.LaneWindowRecord) string {
 }
 
 // wants reports whether a record at pos may be loaded, so the store reads its parents: it reads
-// unmined on the target's chain. A capped record is wanted too, since the reload checks the inputs
-// of what it read before the cap skips it, as it does today.
+// unmined on the target's chain. A capped record is wanted too, so the reload hands it to the cap
+// whole, as it does any record it read.
 func (j laneWindowJudge) wants(pos uint64) bool {
 	if !lane.Valid(pos) {
 		return false
