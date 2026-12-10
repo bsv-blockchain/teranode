@@ -887,3 +887,58 @@ func TestInitStatsBasic(t *testing.T) {
 		time.Sleep(10 * time.Millisecond) // Brief wait
 	})
 }
+
+// TestGetAerospikeClient_ReuseDoesNotWriteMaxBufferSize pins that reusing a cached client leaves
+// the aerospike package's global MaxBufferSize alone. A second daemon starting in the same process
+// calls GetAerospikeClient while the first daemon's in-flight batch reads load that global, so an
+// unconditional write on every call is a data race (run with -race).
+func TestGetAerospikeClient_ReuseDoesNotWriteMaxBufferSize(t *testing.T) {
+	logger := ulogger.New("test")
+	testSettings := &settings.Settings{}
+
+	u, err := url.Parse("aerospike://race-host:3000/test")
+	require.NoError(t, err)
+
+	const want = 1024 * 1024 * 512
+
+	original := aerospike.MaxBufferSize
+	aerospike.MaxBufferSize = want
+
+	t.Cleanup(func() {
+		aerospikeConnectionMutex.Lock()
+		delete(aerospikeConnections, u.Host)
+		aerospikeConnectionMutex.Unlock()
+
+		aerospike.MaxBufferSize = original
+	})
+
+	aerospikeConnectionMutex.Lock()
+	aerospikeConnections[u.Host] = &uaerospike.Client{}
+	aerospikeConnectionMutex.Unlock()
+
+	done := make(chan struct{})
+	reads := make(chan struct{})
+
+	go func() {
+		defer close(reads)
+
+		for {
+			select {
+			case <-done:
+				return
+			default:
+				_ = aerospike.MaxBufferSize // what Aerospike's header validation does per batch response
+			}
+		}
+	}()
+
+	for i := 0; i < 200; i++ {
+		_, err = GetAerospikeClient(logger, u, testSettings)
+		require.NoError(t, err)
+	}
+
+	close(done)
+	<-reads
+
+	require.Equal(t, want, aerospike.MaxBufferSize)
+}
