@@ -353,10 +353,10 @@ func (t *Tally) own(r Record) Count {
 		}
 
 		return OwnCoinbaseLaneWrong
-	case r.Coinbase:
-		return OwnCoinbaseElsewhere
 	case l == lane.BackfillLane && t.namespace() != nil && !t.namespace().holds(r.Own):
 		return OwnConversionUnknown
+	case r.Coinbase:
+		return OwnCoinbaseElsewhere
 	case l == lane.BackfillLane:
 		return OwnConversionLane
 	default:

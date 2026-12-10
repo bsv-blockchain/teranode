@@ -410,8 +410,8 @@ func TestNumberRefusesAManifestLongerThanTheSource(t *testing.T) {
 	require.Error(t, err)
 }
 
-// A finished manifest refuses a source with more blocks before it appends anything, and an error
-// the stream yields ends the numbering with that error.
+// A finished manifest refuses a source with more blocks before it appends anything. A stream error,
+// or a cancel while the suffix is placed, ends the numbering before the suffix is written.
 func TestNumberStreamRefusesALongerSourceAndPassesStreamErrors(t *testing.T) {
 	src, facts := exampleSource()
 	path := filepath.Join(t.TempDir(), "m")
@@ -453,6 +453,22 @@ func TestNumberStreamRefusesALongerSourceAndPassesStreamErrors(t *testing.T) {
 	_, err = NumberStream(context.Background(), fresh, broken, facts, MemorySeen{})
 	require.ErrorContains(t, err, "the index is unreadable")
 	require.Empty(t, fresh.Blocks())
+
+	onlySuffix := src.Stream()
+	onlySuffix.Blocks = func(func(SourceBlock, error) bool) {}
+
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	pending, err := CreateManifest(filepath.Join(t.TempDir(), "pending"), testHeader())
+	require.NoError(t, err)
+
+	defer func() { require.NoError(t, pending.Close()) }()
+
+	_, err = NumberStream(cancelled, pending, onlySuffix, facts, MemorySeen{})
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, pending.HasSuffix())
+	require.False(t, pending.Finished())
 
 	// A manifest finished with an empty suffix, which writes no suffix record, refuses a source
 	// that now has one.

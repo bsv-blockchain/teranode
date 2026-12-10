@@ -231,7 +231,7 @@ func NumberStream(ctx context.Context, m *Manifest, src StreamSource, facts Fact
 			return lane.ConversionSegment{}, err
 		}
 
-		if err = placeOnce(seen, order); err != nil {
+		if err = placeOnce(ctx, seen, order); err != nil {
 			return lane.ConversionSegment{}, err
 		}
 
@@ -257,7 +257,7 @@ func NumberStream(ctx context.Context, m *Manifest, src StreamSource, facts Fact
 		return lane.ConversionSegment{}, err
 	}
 
-	if err = placeOnce(seen, suffix); err != nil {
+	if err = placeOnce(ctx, seen, suffix); err != nil {
 		return lane.ConversionSegment{}, err
 	}
 
@@ -285,8 +285,13 @@ func NumberStream(ctx context.Context, m *Manifest, src StreamSource, facts Fact
 	return m.Finish()
 }
 
-func placeOnce(seen Seen, txids []chainhash.Hash) error {
+func placeOnce(ctx context.Context, seen Seen, txids []chainhash.Hash) error {
 	for _, txid := range txids {
+		// A large suffix can take hours to place on disk, so a cancel is checked per transaction.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
 		dup, err := seen.Add(txid)
 		if err != nil {
 			return err

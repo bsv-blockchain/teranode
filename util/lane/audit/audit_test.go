@@ -85,6 +85,10 @@ func TestTallyChecksTheReservedLanesAgainstTheSegments(t *testing.T) {
 			require.Equal(t, int64(1), tally.Counts[OwnCoinbaseLane], "a duplicated coinbase naming its first block")
 			require.Equal(t, map[bool]int64{true: 1, false: 0}[on], tally.Counts[CoinConversionOut])
 
+			coinbase := NewTally(chain)
+			coinbase.Add(Record{Kind: "test", Coinbase: true, Own: outside, BlockIDs: []uint32{11}, Parents: ParentsNotApplicable})
+			require.Equal(t, int64(1), coinbase.Counts[want(OwnConversionUnknown, OwnCoinbaseElsewhere)], "a coinbase in lane 255 outside every segment")
+
 			require.Equal(t, SlotPosition, tally.SpenderCount(lane.Pack(3, 7)))
 			require.Equal(t, SlotPosition, tally.SpenderCount(inSegment))
 			require.Equal(t, SlotPosition, tally.SpenderCount(lane.Pack(lane.BackfillLane, 2)), "the segment's first position")

@@ -452,10 +452,9 @@ func TestRunLaneConversionRefusesAManifestThatAssignsPositions(t *testing.T) {
 	require.Empty(t, c.segments())
 }
 
-// --count-only writes the numbering's manifest and records nothing. On a store synced at shadow it
-// is the manifest the completing run writes; on one with transactions to number it assigns their
-// positions block by block in txid order, then the suffix, and a rerun after a cut record continues
-// it to the same file.
+// --count-only writes the numbering's manifest and records nothing: on a shadow store the one the
+// completing run writes, otherwise block by block in txid order, then the suffix. A rerun after a
+// cut record continues it to the same file.
 func TestRunLaneConversionCountOnly(t *testing.T) {
 	c := newLaneConversionHarness(t)
 	countOnly := func(scan laneAuditScan, manifest string) string {
