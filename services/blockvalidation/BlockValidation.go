@@ -3923,7 +3923,8 @@ const defaultFloaterLabelTimeout = 5 * time.Second
 //   - floater: the parent's record exists but lists no block, or the error does not say which.
 //
 // Reading the store is best effort: a failed or timed-out read gives the label the parent's state
-// alone gives. The reads get their own deadline, so a stalled store cannot hold up the verdict.
+// alone gives. The reads get their own deadline, at most half the caller's remaining time, so a
+// stalled store cannot hold up the verdict or use the time needed to act on it.
 func (u *BlockValidation) floaterReason(ctx context.Context, block *model.Block, err error) string {
 	const floater = "floater: parent not in block and not on chain"
 
@@ -3935,6 +3936,11 @@ func (u *BlockValidation) floaterReason(ctx context.Context, block *model.Block,
 	timeout := u.floaterLabelTimeout
 	if timeout <= 0 {
 		timeout = defaultFloaterLabelTimeout
+	}
+
+	// Leave the caller at least half its remaining time to store or invalidate the block.
+	if deadline, ok := ctx.Deadline(); ok {
+		timeout = min(timeout, time.Until(deadline)/2)
 	}
 
 	labelCtx, cancel := context.WithTimeout(ctx, timeout)
