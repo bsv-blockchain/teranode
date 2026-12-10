@@ -1816,6 +1816,25 @@ func TestTwoValidatorsConvergeOnOneLanePosition(t *testing.T) {
 		})
 	}
 
+	// A create-first retry writes its record before its spends, so the record's position wins and
+	// the slots the spend-first attempt wrote follow it.
+	t.Run("a create-first retry after a spend-first attempt that died before its create", func(t *testing.T) {
+		p1, p2, child := laneRaceParents(t, ctx, store, 308, batch)
+
+		_, _, err := utxo.SequentialSpendAndCreate(ctx, logger, &timedOutCreateStore{Store: store}, child, 101, false,
+			utxo.WithProposedLanePosition(pod3))
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Equal(t, [2]uint64{pod3, pod3}, slots(t, p1, p2))
+
+		_, _, err = utxo.SequentialSpendAndCreate(ctx, logger, store, child, 101, true, utxo.WithProposedLanePosition(pod9))
+		require.NoError(t, err)
+
+		md, err := store.Get(ctx, child.TxIDChainHash(), fields.LanePosition)
+		require.NoError(t, err)
+		require.Equal(t, pod9, md.LanePosition)
+		require.Equal(t, [2]uint64{pod9, pod9}, slots(t, p1, p2), "every slot names the record's position")
+	})
+
 	t.Run("one waits before its rewrite while a third validation repairs", func(t *testing.T) {
 		p1, p2, child := laneRaceParents(t, ctx, store, 302, batch)
 

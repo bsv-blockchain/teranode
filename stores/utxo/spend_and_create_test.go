@@ -4602,6 +4602,29 @@ func TestSequentialSpendAndCreateAdoptsTheFirstInputsLanePosition(t *testing.T) 
 		require.Equal(t, []SlotLaneRewrite{{Spend: repeat, From: other, To: recordOwn}}, a.rewrites[0])
 	})
 
+	// Create-first writes the record before its spends, so the record's position wins: a slot that a
+	// spend-first attempt of the transaction spent first follows it, and nothing is adopted.
+	t.Run("a create-first call moves a repeat's slot to the position of the record it wrote", func(t *testing.T) {
+		repeat := held(other)
+		a := newStore(t, repeat, fresh())
+		a.createMeta = &meta.Data{Creating: true}
+		burned := burnCount("adopttest", LaneBurnAdopted, CallerUnknown)
+
+		_, _, err := SequentialSpendAndCreate(context.Background(), ulogger.TestLogger{}, a, tx, 100, true)
+		require.NoError(t, err)
+		require.Equal(t, proposed, a.createOptions.LanePosition, "the record is written first, with this call's position")
+		require.Equal(t, []string{"create", "rewrite"}, a.calls)
+		require.Equal(t, []SlotLaneRewrite{{Spend: repeat, From: other, To: proposed}}, a.rewrites[0])
+		require.Equal(t, burned, burnCount("adopttest", LaneBurnAdopted, CallerUnknown), "the record carries the proposal, so it does not burn")
+
+		b := newStore(t, fresh(), fresh())
+		b.createMeta = &meta.Data{Creating: true}
+
+		_, _, err = SequentialSpendAndCreate(context.Background(), ulogger.TestLogger{}, b, tx, 100, true)
+		require.NoError(t, err)
+		require.Empty(t, b.rewrites, "with no repeat nothing is sent")
+	})
+
 	t.Run("a spend-only call with fresh spends or the checkpoint marker rewrites nothing", func(t *testing.T) {
 		a := newStore(t, fresh(), fresh())
 

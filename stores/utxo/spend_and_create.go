@@ -1799,6 +1799,15 @@ func sequentialCreateFirst(ctx context.Context, logger ulogger.Logger, s Sequent
 
 	md.Creating = false
 
+	// The record was written before its spends, so it keeps its position and the slots follow it. A
+	// slot that a spend-first attempt of this transaction, or another validator, spent first holds
+	// that attempt's proposal. It runs after the finalize, so it never holds the lease.
+	if laneSpend {
+		if followErr := FollowRecordLanePosition(ctx, s, spends, spender); followErr != nil {
+			logger.Warnf("[SpendAndCreate][%s] create-first: slot lane positions not moved to the record's: %v", hash.String(), followErr)
+		}
+	}
+
 	return md, spends, nil
 }
 
