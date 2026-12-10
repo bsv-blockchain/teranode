@@ -56,31 +56,43 @@ func TestMiningReleasesTheLockSoChildrenCanSpend(t *testing.T) {
 }
 
 // Below the checkpoint quick validation creates a block's transactions locked and with their
-// block, so they have no identity row, and a retry of the block reaches the existing ones
-// through SetMinedMulti. The lock lives on the containment row and the UTXOs only, and the mine
-// releases it there too, as the aerospike UDF does for a record left locked by quick validation.
+// block, so they have no identity row. A retry of that block inserts nothing, and a later block
+// copies the locked containment row; either way the mine releases the lock everywhere.
 func TestMiningReleasesTheLockOfABlockPathCreateWithNoIdentityRow(t *testing.T) {
 	parallelOnOwnDatabase(t)
 
-	s, ctx := newTestStore(t)
-
 	const height = 700_100
 
-	info := utxo.MinedBlockInfo{BlockID: 42, BlockHeight: height, OnLongestChain: true}
+	created := utxo.MinedBlockInfo{BlockID: 42, BlockHeight: height, OnLongestChain: true}
 
-	parent := mkTx(t, 2, 5_000)
-	_, err := s.Create(ctx, parent, height, utxo.WithMinedBlockInfo(info), utxo.WithLocked(true))
-	require.NoError(t, err)
-	require.False(t, identExists(t, s, ctx, parent), "a block-path create below the checkpoint has no identity row")
+	for name, mined := range map[string]utxo.MinedBlockInfo{
+		"a retry of its block": created,
+		"a later block":        {BlockID: 43, BlockHeight: height + 1, OnLongestChain: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, ctx := newTestStore(t)
 
-	_, err = s.SetMinedMulti(ctx, []*chainhash.Hash{parent.TxIDChainHash()}, info)
-	require.NoError(t, err)
+			parent := mkTx(t, 2, 5_000)
+			_, err := s.Create(ctx, parent, height, utxo.WithMinedBlockInfo(created), utxo.WithLocked(true))
+			require.NoError(t, err)
+			require.False(t, identExists(t, s, ctx, parent), "a block-path create below the checkpoint has no identity row")
 
-	child := payFrom(t, 2, []*bt.Tx{parent}, []uint32{0})
-	_, _, err = s.SpendAndCreate(ctx, child, height+1)
-	require.NoError(t, err, "a child of a mined transaction was refused")
+			_, err = s.SetMinedMulti(ctx, []*chainhash.Hash{parent.TxIDChainHash()}, mined)
+			require.NoError(t, err)
 
-	got, err := s.Get(ctx, parent.TxIDChainHash(), fields.Locked)
-	require.NoError(t, err)
-	require.False(t, got.Locked, "a mined transaction still reports itself locked")
+			var lockedRows int
+			require.NoError(t, s.pool.QueryRow(ctx,
+				`SELECT count(*) FROM tx_mined WHERE txid = $1 AND (flags & $2::smallint) <> 0`,
+				parent.TxIDChainHash()[:], FlagLocked).Scan(&lockedRows))
+			require.Zero(t, lockedRows, "a containment row of a mined transaction is still locked")
+
+			child := payFrom(t, 2, []*bt.Tx{parent}, []uint32{0})
+			_, _, err = s.SpendAndCreate(ctx, child, height+2)
+			require.NoError(t, err, "a child of a mined transaction was refused")
+
+			got, err := s.Get(ctx, parent.TxIDChainHash(), fields.Locked)
+			require.NoError(t, err)
+			require.False(t, got.Locked, "a mined transaction still reports itself locked")
+		})
+	}
 }

@@ -41,6 +41,10 @@ import (
 // OFFSET 0 fence, which is the shape every other by-txid probe of tx_mined in this store takes,
 // and for the same reason: written as a join the planner is free to hash the keys against a
 // whole partition.
+//
+// It returns each row it wrote with whether the payload it copied carried the locked bit ($7).
+// A transaction a block contains must not stay locked, so the mine releases that lock next, and
+// only for the transactions this says were locked or that the insert wrote no row for.
 const recordMinedSQL = `
 INSERT INTO tx_mined (txid, mined_height, block_id, subtree_idx, created_height,
                       size_in_bytes, fee, tx_inpoints, locktime, created_at, flags)
@@ -62,7 +66,8 @@ SELECT k.txid, $3::int, $4::int, $5::int, p.created_height, p.size_in_bytes, p.f
      LIMIT 1)
    ORDER BY pri LIMIT 1 OFFSET 0
  ) AS p
-ON CONFLICT (txid, mined_height, block_id) DO NOTHING`
+ON CONFLICT (txid, mined_height, block_id) DO NOTHING
+RETURNING txid, (flags & $7::smallint) <> 0`
 
 // recordMinedLaneSQL is recordMinedSQL carrying lane_position, for a database that has the column.
 var recordMinedLaneSQL = laneStatement(recordMinedSQL,
@@ -155,6 +160,10 @@ RETURNING m.txid`
 // mine's own transaction, so a reader never sees a transaction contained in a block and still
 // locked. The UTXO rows follow in releaseUTXOLocks.
 func releaseLocksOnMine(ctx context.Context, q querier, txids [][]byte, floor int32) ([][]byte, error) {
+	if len(txids) == 0 {
+		return nil, nil
+	}
+
 	seen := make(map[chainhash.Hash]struct{})
 
 	var released [][]byte
@@ -187,6 +196,45 @@ func releaseLocksOnMine(ctx context.Context, q querier, txids [][]byte, floor in
 	add(hs)
 
 	return released, nil
+}
+
+// minedCopy is one containment row the insert wrote, and whether the payload it copied was locked.
+type minedCopy struct {
+	txid   chainhash.Hash
+	locked bool
+}
+
+// insertMined runs the insert for one leaf group and returns the rows it wrote. Each row says
+// whether the payload it copied, from the identity row or an earlier containment row, carried
+// the locked bit, so the mine can skip the release for transactions that were not locked.
+func (s *Store) insertMined(ctx context.Context, q querier, g leafBatch, info utxo.MinedBlockInfo, floor int32) ([]minedCopy, error) {
+	rows, err := q.Query(ctx, s.recordMinedForm(), g.leaf, g.txids,
+		int32(info.BlockHeight), int32(info.BlockID), int32(info.SubtreeIdx), floor, FlagLocked) //nolint:gosec // heights and ids fit
+	if err != nil {
+		return nil, errors.NewStorageError("[utxoset][SetMinedMulti] record mined", err)
+	}
+	defer rows.Close()
+
+	copied := make([]minedCopy, 0, len(g.txids))
+
+	for rows.Next() {
+		var (
+			txid   []byte
+			locked bool
+		)
+
+		if err := rows.Scan(&txid, &locked); err != nil {
+			return nil, errors.NewStorageError("[utxoset][SetMinedMulti] record mined", err)
+		}
+
+		copied = append(copied, minedCopy{txid: chainhash.Hash(txid), locked: locked})
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, errors.NewStorageError("[utxoset][SetMinedMulti] record mined", err)
+	}
+
+	return copied, nil
 }
 
 // releaseUTXOLocks clears the locked bit on the UTXOs of the transactions releaseLocksOnMine
@@ -652,17 +700,28 @@ func (s *Store) recordMined(ctx context.Context, txids [][]byte, info utxo.Mined
 
 	floor := s.lookupFloor()
 
-	// The lock goes first, so the containment rows inserted below copy an unlocked payload.
-	released, err := releaseLocksOnMine(ctx, dbTx, txids, floor)
-	if err != nil {
-		return false, err
+	// unread lists the transactions whose lock the insert did not read: all of them when the
+	// insert is skipped, and otherwise those it wrote no row for.
+	unread := make(map[chainhash.Hash]struct{}, len(txids))
+	for _, txid := range txids {
+		unread[chainhash.Hash(txid)] = struct{}{}
 	}
+
+	var locked [][]byte
 
 	for _, g := range leafGroups(txids) {
 		if insert {
-			if _, err := dbTx.Exec(ctx, s.recordMinedForm(), g.leaf, g.txids,
-				int32(info.BlockHeight), int32(info.BlockID), int32(info.SubtreeIdx), floor); err != nil { //nolint:gosec // heights and ids fit
-				return false, errors.NewStorageError("[utxoset][SetMinedMulti] record mined", err)
+			copied, err := s.insertMined(ctx, dbTx, g, info, floor)
+			if err != nil {
+				return false, err
+			}
+
+			for _, row := range copied {
+				delete(unread, row.txid)
+
+				if row.locked {
+					locked = append(locked, row.txid[:])
+				}
 			}
 		}
 
@@ -673,6 +732,19 @@ func (s *Store) recordMined(ctx context.Context, txids [][]byte, info utxo.Mined
 		if _, err := dbTx.Exec(ctx, clearMarkerSQL, g.leaf, g.txids); err != nil {
 			return false, errors.NewStorageError("[utxoset][SetMinedMulti] clear marker", err)
 		}
+	}
+
+	// The release runs only for a transaction whose copied payload was locked, or whose lock the
+	// insert did not read. It runs after the insert, so it also clears the bit the insert copied.
+	for _, txid := range txids {
+		if _, ok := unread[chainhash.Hash(txid)]; ok {
+			locked = append(locked, txid)
+		}
+	}
+
+	released, err := releaseLocksOnMine(ctx, dbTx, locked, floor)
+	if err != nil {
+		return false, err
 	}
 
 	if err := releaseUTXOLocks(ctx, dbTx, released, floor); err != nil {
