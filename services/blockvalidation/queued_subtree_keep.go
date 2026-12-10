@@ -2,16 +2,21 @@ package blockvalidation
 
 import (
 	"context"
+	"sync"
 
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
+	"golang.org/x/sync/errgroup"
 )
 
 // A subtree's files are stamped, when they arrive, with the node's own tip plus retention, and the
 // pruner deletes them a safety window after that. A node further behind than the two together
 // deletes a subtree before it reaches the block that holds it. So queueing a block moves its
 // subtree files' deletion to the highest height the queue can reach plus retention.
+
+// queuedSubtreeKeepConcurrency is how many of a queued block's subtrees are kept at once.
+const queuedSubtreeKeepConcurrency = 32
 
 // queuedSubtreeFileTypes are the subtree store files, written with a delete-at height, that a
 // block's validation and its mined marking can read.
@@ -46,22 +51,35 @@ func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block
 	dah := u.queueReach(bestHeight) + u.settings.GetSubtreeValidationBlockHeightRetention()
 
 	var (
+		mu      sync.Mutex
 		failed  int
 		lastErr error
+		group   errgroup.Group
 	)
+
+	// Subtrees are kept side by side, so a block with many subtrees fits in the deadline.
+	group.SetLimit(queuedSubtreeKeepConcurrency)
 
 	for _, subtreeHash := range block.Subtrees {
 		if subtreeHash == nil {
 			continue
 		}
 
-		for _, fileType := range queuedSubtreeFileTypes {
-			if setErr := u.subtreeStore.SetDAH(ctx, subtreeHash[:], fileType, dah, options.WithExtendOnly()); setErr != nil && !subtreeAbsent(setErr) {
-				failed++
-				lastErr = setErr
+		group.Go(func() error {
+			for _, fileType := range queuedSubtreeFileTypes {
+				if setErr := u.subtreeStore.SetDAH(ctx, subtreeHash[:], fileType, dah, options.WithExtendOnly()); setErr != nil && !subtreeAbsent(setErr) {
+					mu.Lock()
+					failed++
+					lastErr = setErr
+					mu.Unlock()
+				}
 			}
-		}
+
+			return nil
+		})
 	}
+
+	_ = group.Wait()
 
 	if failed > 0 {
 		u.logger.Warnf("[keepQueuedBlockSubtrees][%s] failed %d times to keep the queued block's subtree files until height %d, the last with: %v", block.Hash().String(), failed, dah, lastErr)
