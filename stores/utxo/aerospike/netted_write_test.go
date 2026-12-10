@@ -66,6 +66,8 @@ type nettedRecorder struct {
 	before map[string]func()
 	// beforeCombined runs before every combined SpendAndCreate call, with its transaction.
 	beforeCombined func(tx *bt.Tx)
+	// combinedErr, when it answers an error for a transaction, fails its combined call with it.
+	combinedErr func(tx *bt.Tx) error
 	// beforeClaims runs before the claim call, with its arguments.
 	beforeClaims func(ctx context.Context, parents []*bt.Tx, claims [][]utxostore.PrefilledSpend, h uint32, ignoreLocked bool)
 	// beforeReverse runs before each ReverseMissing call, with its context and transaction.
@@ -153,6 +155,12 @@ func (r *nettedRecorder) SpendAndCreate(ctx context.Context, tx *bt.Tx, h uint32
 
 	if r.beforeCombined != nil {
 		r.beforeCombined(tx)
+	}
+
+	if r.combinedErr != nil {
+		if err := r.combinedErr(tx); err != nil {
+			return nil, nil, err
+		}
 	}
 
 	options := &utxostore.CreateOptions{}
@@ -2488,20 +2496,22 @@ func TestNettedListWriteGivesBackAReleasedTransaction(t *testing.T) {
 		cancel    bool // the caller cancels during the claims, so the list returns stopped
 		outOfTime bool // the first probe uses up the call's bound, so the next one never starts
 		prestored bool // R and P are stored first, so the list runs level by level and nothing releases Q early
+		passing   bool // with prestored: Q's write fails for a reason another writer may not meet
 	}{
 		{name: "the list gives back the claim that landed after the release"},
 		{name: "a list its caller cancels still gives back the claim that landed after the release", cancel: true},
 		{name: "stopped between the probe and the give-back, a level-path repeat clears it", stop: true},
 		{name: "a give-back out of time fails the transaction, and a level-path repeat clears it", outOfTime: true},
 		{name: "on the level path a child whose parent failed is released, not left", prestored: true},
+		{name: "on the level path a child whose parent failed for a passing reason is left for the fallback", prestored: true, passing: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, store := newNettedStore(t)
+			client, store := newNettedStore(t)
 			ctx := context.Background()
 
 			const height = 1700
 
-			lock := uint32(0x7d000600) + uint32(k)*0x10 //nolint:gosec // five rows
+			lock := uint32(0x7d000600) + uint32(k)*0x10 //nolint:gosec // six rows
 
 			a, f, g := nettedOutside(t, lock), nettedOutside(t, lock+1), nettedOutside(t, lock+6)
 			for _, outside := range []*bt.Tx{a, f, g} {
@@ -2542,9 +2552,29 @@ func TestNettedListWriteGivesBackAReleasedTransaction(t *testing.T) {
 					require.NoError(t, err)
 				}
 
-				results, multiErr := store.SpendAndCreateMulti(ctx, list, height, utxostore.WithIgnoreLocked(true))
+				var writer utxostore.SpendAndCreateMultiStore = store
+
+				if tc.passing {
+					rec := newNettedRecorder(store)
+					rec.combinedErr = func(combined *bt.Tx) error {
+						if combined.TxIDChainHash().IsEqual(q.TxIDChainHash()) {
+							return errors.NewProcessingError("injected failure another writer may not meet")
+						}
+
+						return nil
+					}
+					writer = rec
+				}
+
+				results, multiErr := utxostore.DefaultSpendAndCreateMulti(ctx, writer, utxostore.UniformSpendAndCreateMultiWidths(64), list, height, utxostore.WithIgnoreLocked(true))
 				require.NoError(t, multiErr)
 				require.Equal(t, utxostore.MultiTxParentFailed, results[3].Status, "%v", results[3].Err)
+
+				if tc.passing {
+					require.True(t, readRaw(t, client, store, tx.TxIDChainHash()).Creating, "T's record was released though another writer may finish it")
+
+					return
+				}
 
 				_, err = store.Get(ctx, tx.TxIDChainHash(), fields.Fee)
 				require.True(t, errors.Is(err, errors.ErrTxNotFound), "T's record was left: %v", err)

@@ -2,6 +2,7 @@ package utxo
 
 import (
 	"context"
+	"slices"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -167,6 +168,10 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 	// finished[i]: chained transaction i's record holds its spends and is finished.
 	finished := make([]bool, len(txs))
 
+	// probed[i]: the level path already checked chained transaction i for a release, so the check
+	// before the call returns (giveBackReleased) does not repeat it or report it twice.
+	probed := make([]bool, len(txs))
+
 	// giveBackReleased probes each chained transaction this call created and did not finish. One whose
 	// record a release deleted after this call wrote claims or spends for it has those given back
 	// (reverseMissing). It runs on every return after the first wave, a stopped one included, under a
@@ -184,7 +189,7 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 		}()
 
 		for i := range txs {
-			if role[i] != nettedChained || !createdUnfinished[i] || finished[i] {
+			if role[i] != nettedChained || !createdUnfinished[i] || finished[i] || probed[i] {
 				continue
 			}
 
@@ -271,6 +276,8 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 				if finishErr := w.FinishUnfinished(callCtx, []chainhash.Hash{txids[i]})[0]; finishErr != nil {
 					err := errors.NewProcessingError("SpendAndCreateMulti: finishing %s failed", txids[i], finishErr)
 					if errors.Is(finishErr, errors.ErrTxNotFound) {
+						probed[i] = true
+
 						if reverseErr := reverseMissing(callCtx, w, txs[i], txids[i], blockHeight); reverseErr != nil {
 							err = reverseErr
 						}
@@ -513,13 +520,23 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 
 	// On the level path a chained transaction whose parent in the list failed is never written, as on
 	// main, but this call created its record unfinished. Nothing claims an output of the failed parent
-	// for it, so that parent's release would not find it: the record is released here, with anything an
-	// earlier stopped run left it holding.
+	// for it, so that parent's release would not find it. When an ancestor in the list was refused at an
+	// input that refuses every writer (RefusedForEveryWriter), no writer can finish the record, so it is
+	// released here, with anything an earlier stopped run left it holding. After any other failure
+	// another list may still finish it, so it is left for the fallback.
 	if levelMode {
 		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bound)
+		doomed := make([]bool, len(txs))
 
 		for i := range txs {
-			if role[i] != nettedChained || !createdUnfinished[i] || results[i].Status != MultiTxParentFailed {
+			switch results[i].Status {
+			case MultiTxFailed:
+				doomed[i] = RefusedForEveryWriter(results[i].Spends)
+			case MultiTxParentFailed:
+				doomed[i] = slices.ContainsFunc(parentsInList[i], func(p int) bool { return doomed[p] })
+			}
+
+			if role[i] != nettedChained || !createdUnfinished[i] || results[i].Status != MultiTxParentFailed || !doomed[i] {
 				continue
 			}
 
@@ -773,6 +790,30 @@ func levelResult(md *meta.Data, spends []*Spend, err error) SpendAndCreateMultiR
 	default:
 		return SpendAndCreateMultiResult{Status: MultiTxFailed, Spends: spends, Err: err}
 	}
+}
+
+// RefusedForEveryWriter reports whether one of spends was refused at an immature coinbase output, a
+// frozen output or a hash mismatch. None depends on which writer spends, for writers that take each
+// input's previous output from the store. A double spend is left out, because the spender it met may
+// be provisional.
+func RefusedForEveryWriter(spends []*Spend) bool {
+	for _, spend := range spends {
+		if spend == nil || spend.Err == nil {
+			continue
+		}
+
+		var spendErr *errors.Error
+		if !errors.As(spend.Err, &spendErr) {
+			continue
+		}
+
+		switch spendErr.Code() {
+		case errors.ERR_TX_COINBASE_IMMATURE, errors.ERR_UTXO_FROZEN, errors.ERR_UTXO_MISMATCH:
+			return true
+		}
+	}
+
+	return false
 }
 
 // reverseMissing gives back the claims and spends this list made for tx when a release deleted its

@@ -434,7 +434,9 @@ func (s *Store) ReportUncheckedReleases(txids []chainhash.Hash) {
 		prometheusUtxoPartialSpendRollbacks.WithLabelValues(utxo.RollbackOutcomeIndeterminate).Add(float64(len(txids)))
 	}
 
-	s.logger.Errorf("[SpendAndCreateMulti] %d transaction(s) the list could not check or clear for a release, so a write the list made for any of them a release deleted may be left dangling: %v", len(txids), txids)
+	shown := txids[:min(len(txids), 10)]
+
+	s.logger.Errorf("[SpendAndCreateMulti] %d transaction(s) the list could not check or clear for a release, so a write the list made for any of them a release deleted may be left dangling, the first %d: %v", len(txids), len(shown), shown)
 }
 
 // ReverseMissing implements utxo.UnfinishedListWriter. Like the rollback of a failed spend, it probes for

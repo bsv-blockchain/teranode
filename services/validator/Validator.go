@@ -1025,31 +1025,6 @@ func spendConflicts(err error) bool {
 	return spendErr.Code() == errors.ERR_UTXO_SPENT || spendErr.Code() == errors.ERR_TX_CONFLICTING
 }
 
-// refusedSpend reports whether one of spends was refused by an immature coinbase output, a frozen
-// output or a hash mismatch. The validator takes each input's previous output from the store before
-// it spends (resolveParentOutputs), so a mismatch here means the stored output disagrees with the hash
-// stored for it, which a writer that takes its outputs from the store meets too. A double spend is
-// left out, because the spender it met may be provisional.
-func refusedSpend(spends []*utxo.Spend) bool {
-	for _, spend := range spends {
-		if spend == nil || spend.Err == nil {
-			continue
-		}
-
-		var spendErr *errors.Error
-		if !errors.As(spend.Err, &spendErr) {
-			continue
-		}
-
-		switch spendErr.Code() {
-		case errors.ERR_TX_COINBASE_IMMATURE, errors.ERR_UTXO_FROZEN, errors.ERR_UTXO_MISMATCH:
-			return true
-		}
-	}
-
-	return false
-}
-
 // spendsImmatureCoinbase reports whether a spend failed because its output is a coinbase output not
 // yet mature at the spending height. Like spendConflicts, it reads the spend's own top-level code.
 func spendsImmatureCoinbase(err error) bool {
@@ -1639,11 +1614,11 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 				return txMetaData, err
 			}
 
-			// A transaction refused this way (refusedSpend) has no record on main. An
+			// A transaction refused this way (utxo.RefusedForEveryWriter) has no record on main. An
 			// unfinished record a list left for it (utxo.UnfinishedListWriter) is released, with its
 			// spends and its unfinished descendants, so the verdict below leaves the same state. After a
 			// double spend the record is left to its list, which settles it.
-			if refusedSpend(spentUtxos) {
+			if utxo.RefusedForEveryWriter(spentUtxos) {
 				if _, releaseErr := utxo.ReleaseRefusedUnfinished(decoupledCtx, v.utxoStore, tx, blockHeight); releaseErr != nil && !errors.Is(releaseErr, errors.ErrTxCreating) {
 					err = errors.NewProcessingError("[Validate][%s] releasing the tx's unfinished record failed", txID, releaseErr)
 					span.RecordError(err)
