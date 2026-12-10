@@ -104,6 +104,55 @@ func (c *laneConversionHarness) finished() bool {
 	return done
 }
 
+func (c *laneConversionHarness) reopen(manifest string, dryRun bool) (string, error) {
+	var out bytes.Buffer
+	err := runLaneReopen(c.ctx, c.chain, laneConversionOptions{manifest: filepath.Join(c.dir, manifest), dryRun: dryRun}, &out)
+
+	return out.String(), err
+}
+
+// --reopen leaves a complete conversion unfinished with an empty segment above it, once; a later
+// run audits the store and completes a segment, so the conversion is finished again.
+func TestRunLaneReopen(t *testing.T) {
+	c := newLaneConversionHarness(t)
+
+	out, err := c.reopen("none.manifest", false)
+	require.NoError(t, err)
+	require.Contains(t, out, "nothing to reopen")
+	require.Empty(t, c.segments())
+
+	_, err = c.run(c.chain, c.scan(), "first.manifest", false)
+	require.NoError(t, err)
+	require.True(t, c.finished())
+
+	out, err = c.reopen("reopen.manifest", true)
+	require.NoError(t, err)
+	require.Contains(t, out, "dry run")
+	require.Len(t, c.segments(), 1)
+
+	out, err = c.reopen("reopen.manifest", false)
+	require.NoError(t, err)
+	require.Contains(t, out, "recorded conversion segment 2, empty and unfinished")
+	require.False(t, c.finished())
+
+	segs := c.segments()
+	require.Len(t, segs, 2)
+
+	for _, s := range segs {
+		require.Equal(t, s.First-1, s.Last, "segment %d assigns nothing", s.ID)
+	}
+
+	out, err = c.reopen("again.manifest", false)
+	require.NoError(t, err)
+	require.Contains(t, out, "segment 2 is not complete")
+	require.Len(t, c.segments(), 2)
+
+	_, err = c.run(c.chain, c.scan(), "reopen.manifest", false)
+	require.NoError(t, err)
+	require.True(t, c.finished())
+	require.Len(t, c.segments(), 2, "the run completes the reopened segment, recorded at the same best block")
+}
+
 // A store synced at shadow with nothing to fill gets one empty segment at its best block, recorded
 // complete, so the next start is strict. A second run finds it complete and records nothing.
 func TestRunLaneConversionCompletesACoveredStore(t *testing.T) {

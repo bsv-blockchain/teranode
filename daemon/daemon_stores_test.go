@@ -440,7 +440,9 @@ func TestGetUtxoStoreDecidesStrictLaneInput(t *testing.T) {
 		{name: "shadow, in process, no blockchain store", shadow: true, noChainStore: true, wantErr: true},
 		{name: "shadow, no lane lease, conversion finished", shadow: true, noLease: true, finished: true, wantAsked: 1, wantStrict: true},
 		{name: "shadow, no lane input", shadow: true, noLease: true, noInput: true, finished: true},
-		{name: "off", finished: true},
+		{name: "off, conversion finished", finished: true, wantAsked: 1, wantErr: true},
+		{name: "off, conversion not finished", wantAsked: 1},
+		{name: "off, no lane lease, conversion finished", noLease: true, finished: true},
 	}
 
 	for _, tt := range tests {
@@ -531,7 +533,13 @@ func TestGetUtxoStoreDecidesStrictLaneInput(t *testing.T) {
 			}
 
 			if tt.wantErr {
-				require.ErrorIs(t, err, errors.ErrServiceUnavailable)
+				// At shadow the record could not be read; at off it says the conversion is complete.
+				want := errors.ErrServiceUnavailable
+				if !tt.shadow {
+					want = errors.ErrConfiguration
+				}
+
+				require.ErrorIs(t, err, want)
 				require.Nil(t, store)
 				require.Nil(t, d.mainUtxoStore, "a failure leaves the singleton unset")
 				require.Equal(t, int64(1), opened.closes.Load(), "the store just opened is closed")
@@ -928,7 +936,8 @@ func emptyConversionBlockchainStore(t *testing.T) blockchainstore.Store {
 }
 
 // At rows and lanes a process starts only once the newest conversion segment is complete, read
-// the same way shadow reads it; shadow starts either way and is strict only after completion.
+// the same way shadow reads it; shadow starts either way and is strict only after completion; off
+// starts only before completion, or when the record cannot be read.
 func TestDecideLaneStrictRefusesRowsBeforeTheConversion(t *testing.T) {
 	orig := laneConversionFinished
 	t.Cleanup(func() { laneConversionFinished = orig })
@@ -949,6 +958,10 @@ func TestDecideLaneStrictRefusesRowsBeforeTheConversion(t *testing.T) {
 		{name: "rows, empty segment complete in the store", step: settings.LaneMigrationRows, emptyStore: true, wantStrict: true},
 		{name: "shadow, empty segment complete in the store", step: settings.LaneMigrationShadow, emptyStore: true, wantStrict: true},
 		{name: "shadow, conversion not complete", step: settings.LaneMigrationShadow},
+		{name: "off, conversion complete", step: settings.LaneMigrationOff, finished: true, wantErr: errors.ErrConfiguration},
+		{name: "off, empty segment complete in the store", step: settings.LaneMigrationOff, emptyStore: true, wantErr: errors.ErrConfiguration},
+		{name: "off, conversion not complete", step: settings.LaneMigrationOff},
+		{name: "off, record unreadable", step: settings.LaneMigrationOff, readErr: errors.NewServiceError("no blockchain")},
 	}
 
 	for _, tt := range tests {
@@ -984,6 +997,53 @@ func TestDecideLaneStrictRefusesRowsBeforeTheConversion(t *testing.T) {
 			require.Equal(t, tt.wantStrict, appSettings.UtxoStore.LaneStrict())
 		})
 	}
+}
+
+// A complete conversion stops off from starting; a reopened segment lets off start and leaves shadow
+// lenient; completing a segment again makes shadow strict and stops off again.
+func TestDecideLaneStrictAcrossAReopen(t *testing.T) {
+	orig := laneConversionFinished
+	t.Cleanup(func() { laneConversionFinished = orig })
+
+	laneConversionFinished = realLaneConversionFinished
+
+	ctx := context.Background()
+	store := emptyConversionBlockchainStore(t)
+	d := &Stores{blockchainInProcess: true, mainBlockchainStore: store}
+
+	decide := func(step settings.LaneMigration) (bool, error) {
+		appSettings := test.CreateBaseTestSettings(t)
+		appSettings.UtxoStore.LaneMigration = step
+		err := d.decideLaneStrict(ctx, ulogger.TestLogger{}, appSettings)
+
+		return appSettings.UtxoStore.LaneStrict(), err
+	}
+
+	_, err := decide(settings.LaneMigrationOff)
+	require.ErrorIs(t, err, errors.ErrConfiguration)
+	require.ErrorContains(t, err, "teranode-cli convert-lane-history --reopen --manifest")
+
+	reopened := lane.ConversionSegment{
+		ID: 2, First: lane.BackfillFirstPosition, PrefixLast: lane.BackfillFirstPosition - 1, Last: lane.BackfillFirstPosition - 1,
+		SourceTipBlockID: 900_001, SourceTipHash: chainhash.Hash{0xEF}, ManifestDigest: chainhash.Hash{2},
+	}
+	require.NoError(t, store.InsertLaneConversionSegment(ctx, reopened))
+
+	_, err = decide(settings.LaneMigrationOff)
+	require.NoError(t, err)
+
+	strict, err := decide(settings.LaneMigrationShadow)
+	require.NoError(t, err)
+	require.False(t, strict)
+
+	require.NoError(t, store.CompleteLaneConversionSegment(ctx, 2, chainhash.Hash{3}))
+
+	strict, err = decide(settings.LaneMigrationShadow)
+	require.NoError(t, err)
+	require.True(t, strict)
+
+	_, err = decide(settings.LaneMigrationOff)
+	require.ErrorIs(t, err, errors.ErrConfiguration)
 }
 
 // closeCountingClient wraps a real blockchain client, counts its closes and closes the client. Right
