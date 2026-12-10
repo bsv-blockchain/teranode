@@ -585,6 +585,24 @@ func (s *SQL) Close(ctx context.Context) error {
 	return s.db.Close()
 }
 
+// WaitForMainChainRebuild waits until no on_main_chain rebuild runs, the one New starts included, or
+// ctx ends. A caller that writes right after New, such as a test on a SQLite file, uses it so its
+// write does not meet the rebuild's write lock.
+func (s *SQL) WaitForMainChainRebuild(ctx context.Context) error {
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+
+	for s.mainChainRebuilding.Load() > 0 {
+		select {
+		case <-ctx.Done():
+			return errors.NewStorageError("wait for the on_main_chain rebuild", ctx.Err())
+		case <-ticker.C:
+		}
+	}
+
+	return nil
+}
+
 // waitForBackground waits for the goroutines New started, until ctx's deadline if it has one. It
 // reports whether they all finished.
 func (s *SQL) waitForBackground(ctx context.Context) bool {

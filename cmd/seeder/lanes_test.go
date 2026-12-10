@@ -1426,7 +1426,10 @@ func TestSeederRefusesAnImportAtOffAfterTheLaneConversion(t *testing.T) {
 			bc, err := blockchain_store.NewStore(ulogger.TestLogger{}, f.settings.BlockChain.StoreURL, f.settings)
 			require.NoError(t, err)
 
+			// The store's startup on_main_chain rebuild writes in the background; on a SQLite file it
+			// would hold the write lock against the inserts below.
 			ctx := context.Background()
+			require.NoError(t, bc.(interface{ WaitForMainChainRebuild(context.Context) error }).WaitForMainChainRebuild(ctx))
 			require.NoError(t, bc.InsertLaneConversionSegment(ctx, lane.ConversionSegment{
 				ID: 1, First: lane.BackfillFirstPosition, PrefixLast: lane.BackfillFirstPosition - 1, Last: lane.BackfillFirstPosition - 1,
 				SourceTipBlockID: 1, SourceTipHash: chainhash.Hash{1}, ManifestDigest: chainhash.Hash{1},
@@ -1437,8 +1440,21 @@ func TestSeederRefusesAnImportAtOffAfterTheLaneConversion(t *testing.T) {
 			err = Seeder(ulogger.TestLogger{}, f.settings, f.dir, f.name, false, tt.skipUTXOs, false, false, true)
 
 			if !tt.wantRefused {
-				if err != nil {
-					require.NotContains(t, err.Error(), "convert-lane-history --reopen")
+				require.NoError(t, err)
+
+				bc, err = blockchain_store.NewStore(ulogger.TestLogger{}, f.settings.BlockChain.StoreURL, f.settings)
+				require.NoError(t, err)
+
+				best, _, err := bc.GetBestBlockHeader(ctx)
+				require.NoError(t, err)
+				require.Equal(t, f.tip, *best.Hash(), "the headers are stored")
+				require.NoError(t, bc.Close(ctx))
+
+				_, err = f.utxoStore().Get(ctx, &f.records[0].TxID, fields.LanePosition)
+				if tt.skipUTXOs {
+					require.Error(t, err, "a headers-only run imports no record")
+				} else {
+					require.NoError(t, err, "the import ran")
 				}
 
 				return
