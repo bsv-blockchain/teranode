@@ -2,6 +2,7 @@ package txparse
 
 import (
 	"bytes"
+	"runtime"
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2"
@@ -55,8 +56,14 @@ func TestParseInputReferencesFromExtendedTx(t *testing.T) {
 	t.Run("input count too large", func(t *testing.T) {
 		header := []byte{1, 0, 0, 0, 0, 0, 0, 0, 0, 0xEF}
 		for _, count := range [][]byte{{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}, {0xFE, 0xFF, 0xFF, 0xFF, 0x7F}} {
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+
 			_, err := ParseInputReferencesFromExtendedTx(bytes.NewReader(append(append([]byte{}, header...), count...)))
 			require.Error(t, err, "%x", count)
+
+			runtime.ReadMemStats(&after)
+			require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(1<<20), "%x", count)
 		}
 	})
 
