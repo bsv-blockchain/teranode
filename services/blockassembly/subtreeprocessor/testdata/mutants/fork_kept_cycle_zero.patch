@@ -1,13 +1,12 @@
 diff --git a/services/blockassembly/subtreeprocessor/prepare_fork_block.go b/services/blockassembly/subtreeprocessor/prepare_fork_block.go
-index 086ef0d3d..4a8ad3116 100644
 --- a/services/blockassembly/subtreeprocessor/prepare_fork_block.go
 +++ b/services/blockassembly/subtreeprocessor/prepare_fork_block.go
-@@ -104,7 +104,7 @@ func (stp *SubtreeProcessor) endForkReservation(e *forkPrepared) {
- 
+@@ -121,7 +121,7 @@
  	if e.err == nil && slices.Contains(stp.preparedFork, e) {
- 		// the set itself, not the room a competitor reserved for its child's
--		e.kept, e.keptCycle = e.txCount*fastPathSetBytesPerHash, reorgGCCycles()
-+		e.kept, e.keptCycle = e.txCount*fastPathSetBytesPerHash, 0 // mutant: the kept charge records cycle 0
+ 		// the set and its first-winner mask, not the room a competitor reserved for its child's
+ 		e.kept = e.txCount*fastPathSetBytesPerHash + uint64(len(e.firstMask))*8
+-		e.keptCycle = reorgGCCycles()
++		e.keptCycle = 0 // mutant: the kept charge records cycle 0
  	}
  
  	e.reserved = 0

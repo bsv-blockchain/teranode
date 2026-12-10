@@ -848,6 +848,34 @@ func (sc *reorgScenario) prepareForwardSet(t testing.TB, n int) {
 	sc.stp.preparedMu.Unlock()
 }
 
+// prepareForwardSetWithLostDelta is prepareForwardSet as the slot holds it for a competitor and its
+// child: the first winner's set, with the lost block probed against it, and for n = 2 the set over both
+// with the first winner's hashes marked in it. The first winner's own entry is let go as the child's
+// build lets it go.
+func (sc *reorgScenario) prepareForwardSetWithLostDelta(t testing.TB, n int) {
+	t.Helper()
+
+	sc.prepareForwardSet(t, 1)
+
+	first := forkEntries(sc.stp)[0]
+	first.lost = newForkLostDelta()
+
+	require.NoError(t, sc.stp.probeLostAgainstFirst(context.Background(), first, sc.lost))
+	close(first.lost.done)
+
+	if n == 1 {
+		return
+	}
+
+	// as the child's build does: it holds the probe before its competitor leaves the slot
+	sc.prepareForwardSet(t, n)
+
+	child := forkEntries(sc.stp)[1]
+	child.lost = first.lost
+	child.firstMask, _ = markFirstSet(context.Background(), first.txMap, child.txMap, forkPrepareWorkers())
+	sc.stp.removeFork(first)
+}
+
 // With the winning blocks' set prepared, the fast path uses it: the winners' subtrees are not read
 // again, and the reorg ends as it does without the set.
 func TestReorgFastPath_UsesTheSetPreparedForTheWinners(t *testing.T) {
@@ -1014,6 +1042,61 @@ func TestReorgFastPath_MemoryGateChargesCancelledPrepare(t *testing.T) {
 			require.NoError(t, recordingFastPath(&rec)(t, sc))
 			require.Equal(t, []string{"memory"}, rec.reasons)
 			require.Empty(t, forkEntries(sc.stp))
+		})
+	}
+}
+
+// The gate charges the probe result a prepared fork keeps, the lost block's delta and the first-winner
+// mask: it is alive through the reorg, and need not be in the live figure. Three quarters of the limit
+// rounds down to a multiple of 3, so one row's gate sits 1 to 3 bytes under the full charge, the other at it.
+func TestReorgFastPath_MemoryGateChargesTheKeptLostDelta(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		target   func(need uint64) uint64 // what three quarters of the limit is rounded down from
+		admitted bool
+	}{
+		{"just under the delta and the mask", func(need uint64) uint64 { return need - 1 }, false},
+		{"room for the delta and the mask", func(need uint64) uint64 { return need + 2 }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// no GC between the preparation and the reorg: the first winner's retired set stays charged
+			oldCycles := reorgGCCycles
+			reorgGCCycles = func() uint64 { return 1 }
+
+			defer func() { reorgGCCycles = oldCycles }()
+
+			sc := newReorgScenario(t, smallScenarioConfig())
+			sc.prepareForwardSetWithLostDelta(t, len(sc.forward))
+
+			// each part is more than the slack, so leaving one out admits the reorg
+			e := forkEntries(sc.stp)[0]
+			require.NotZero(t, cap(e.lost.delta.D1))
+			require.NotZero(t, cap(e.lost.delta.D2))
+			require.NotEmpty(t, e.firstMask)
+
+			kept := uint64(cap(e.lost.delta.D1))*forkLostNodeBytes + uint64(cap(e.lost.delta.D2))*chainhash.HashSize +
+				uint64(len(e.firstMask))*8
+
+			live := uint64(1 << 20)
+			nodeCount := uint64(installedNodeCount(sc.stp.installedSubtrees()))
+			retired := sc.forward[0].TransactionCount * fastPathSetBytesPerHash
+			need := live + sc.lost.TransactionCount*fastPathSetBytesPerHash + 2*nodeCount*fastPathBytesPerPending + kept + retired
+
+			for _, block := range sc.forward {
+				need += block.TransactionCount * fastPathSetBytesPerHash
+			}
+
+			limit := int64(tc.target(need) / 3 * 4) //nolint:gosec // a test figure
+
+			old := reorgMemoryStats
+			reorgMemoryStats = func() (uint64, int64) { return live, limit }
+
+			defer func() { reorgMemoryStats = old }()
+
+			var rec fastPathRun
+
+			require.NoError(t, recordingFastPath(&rec)(t, sc))
+			require.Equal(t, tc.admitted, !slices.Contains(rec.reasons, "memory"), "reasons: %v", rec.reasons)
 		})
 	}
 }

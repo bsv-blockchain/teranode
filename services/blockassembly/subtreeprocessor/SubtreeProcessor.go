@@ -447,6 +447,16 @@ type SubtreeProcessor struct {
 	// preparedFork holds the sets of the blocks that would win a one-back fork reorg (a
 	// competitor of the tip, and the competitor with its child), guarded by preparedMu
 	preparedFork []*forkPrepared
+	// forkBinding has an entry for each block hash with a bind of another subtree list running: the
+	// candidate to bind next, or nil. Guarded by preparedMu.
+	forkBinding map[chainhash.Hash]*forkHint
+	// forkGen counts the competitors that started in the slot, so a bind that ends after another
+	// competitor replaced it does not take it back. Guarded by preparedMu.
+	forkGen uint64
+	// forkBindCancel ends the binds running for the slot as it is: called when another competitor
+	// replaces the slot or the slot is let go, nil when no bind holds a context. Guarded by preparedMu.
+	forkBindCtx    context.Context
+	forkBindCancel context.CancelFunc
 
 	// retiredFork holds discarded sets until a later GC sample includes their allocation.
 	retiredFork []*retiredForkSet

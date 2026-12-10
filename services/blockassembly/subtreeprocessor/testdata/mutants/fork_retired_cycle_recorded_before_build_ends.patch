@@ -1,8 +1,7 @@
 diff --git a/services/blockassembly/subtreeprocessor/prepare_fork_block.go b/services/blockassembly/subtreeprocessor/prepare_fork_block.go
-index 65f52845af..8d4030b7df 100644
 --- a/services/blockassembly/subtreeprocessor/prepare_fork_block.go
 +++ b/services/blockassembly/subtreeprocessor/prepare_fork_block.go
-@@ -146,12 +146,8 @@ func (stp *SubtreeProcessor) reserveReorgMemory(bytes, retiredSince uint64) bool
+@@ -161,12 +161,8 @@
  		// forkReserved charges a build until its reservation ends, and this set's count from then until
  		// done closes; its sample cycle is recorded only after done, so a GC during the build does not
  		// release the set the build finishes after that GC
@@ -16,4 +15,4 @@ index 65f52845af..8d4030b7df 100644
 +			retired.gcCycle, retired.recorded = reorgGCCycles(), true
  		}
  		if !retired.recorded || gcCycle <= retired.gcCycle {
- 			charged += retired.charge.txCount * fastPathSetBytesPerHash
+ 			charged += retired.charge.txCount*fastPathSetBytesPerHash + retired.charge.maskBytes + retired.lostBytes
