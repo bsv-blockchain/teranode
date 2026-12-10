@@ -550,3 +550,25 @@ func TestSetMinedRecordsEachLeafWithoutWaitingForTheOthers(t *testing.T) {
 	require.Nil(t, markerOf(t, s, ctx, held))
 	require.Nil(t, markerOf(t, s, ctx, other))
 }
+
+// TestSetMinedAnswersATransactionWhosePayloadWillNotDecode pins that the answer comes from the
+// read-back of block ids alone: a record whose inpoints will not decode still reports its block,
+// and the read path is where that fault surfaces.
+func TestSetMinedAnswersATransactionWhosePayloadWillNotDecode(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newTestStore(t)
+
+	tx := mkTx(t, 1, 1_000)
+	_, err := s.Create(ctx, tx, 700_000)
+	require.NoError(t, err)
+
+	_, err = s.pool.Exec(ctx, `UPDATE tx_ident SET tx_inpoints = '\xff'::bytea WHERE txid = $1`, hashBytes(tx))
+	require.NoError(t, err)
+
+	h := tx.TxIDChainHash()
+
+	got, err := s.SetMinedMulti(ctx, []*chainhash.Hash{h}, utxo.MinedBlockInfo{BlockID: 77, BlockHeight: 700_005, OnLongestChain: true})
+	require.NoError(t, err)
+	require.Equal(t, []uint32{77}, got[*h])
+}
