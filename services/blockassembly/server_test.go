@@ -4136,10 +4136,12 @@ func TestStoreSubtreeData_TimesEachStoreStep(t *testing.T) {
 				before[step] = storeStep(t, step)
 			}
 
+			retryChan := make(chan *subtreeRetrySend, 10)
+
 			subtreeDone, allDone, err := server.storeSubtreeData(t.Context(), subtreeprocessor.NewSubtreeRequest{
 				Subtree:     subtree,
 				ParentTxMap: txMap,
-			}, make(chan *subtreeRetrySend, 10))
+			}, retryChan)
 			require.NoError(t, err)
 
 			<-entered
@@ -4149,6 +4151,9 @@ func TestStoreSubtreeData_TimesEachStoreStep(t *testing.T) {
 
 			require.Equal(t, tt.failTimes == 0, <-subtreeDone)
 			<-allDone
+
+			// each failed write (subtree, meta) is handed to the retry path, a good one is not
+			require.Len(t, retryChan, 2*tt.failTimes)
 
 			for _, step := range steps {
 				// At least: the histogram is process-global, so a late store of another test may add one.
