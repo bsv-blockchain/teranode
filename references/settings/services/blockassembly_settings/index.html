@@ -7511,7 +7511,7 @@
 <td>bool</td>
 <td>false</td>
 <td>blockassembly_reorgFastPath</td>
-<td>Apply a fork reorg that passes every gate to the pending set in place; startup only; false = every fork reorg rebuilds it</td>
+<td>Apply a fork reorg that passes every gate to the pending set in place; startup only; false = every fork reorg rebuilds it. When true, validating a block that competes with the tip, and then its child, also builds their set in the background: up to a quarter of the cores and a set of the winning blocks' size in memory, not started past three quarters of GOMEMLIMIT</td>
 </tr>
 <tr>
 <td>ReorgAwaitedSubtrees</td>
