@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/binary"
 	"io"
+	"math"
 	"net/url"
 	"strings"
 	"sync"
@@ -24,6 +25,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lane/audit"
+	"github.com/bsv-blockchain/teranode/util/lane/backfill"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
 )
 
@@ -43,6 +45,10 @@ type LaneAuditOptions struct {
 	// ParentSamples is how many records with a counted parent copy have each entry checked against
 	// its parent's own position, one record read per parent.
 	ParentSamples int
+
+	// Numbering, when set, gets every master record that takes a backfill position, judged from the
+	// record's own position and its block, height and subtree-index bins, in the same scan.
+	Numbering *backfill.SourceIndex
 }
 
 // LaneAuditBlobs is the part of a blob store the audit reads.
@@ -56,6 +62,7 @@ var laneAuditBins = []string{
 	fields.TxID.String(), fields.IsCoinbase.String(), fields.BlockIDs.String(), fields.Utxos.String(),
 	fields.LanePosition.String(), fields.ParentLanePositions.String(), fields.SpendingLanePositions.String(),
 	fields.SlotMovesOwed.String(), fields.Inputs.String(), fields.External.String(),
+	fields.BlockHeights.String(), fields.SubtreeIdxs.String(),
 }
 
 // spentUtxoSize is a spent slot in the utxos bin: the 32-byte utxo hash and 36 bytes of spending
@@ -138,7 +145,7 @@ func AuditLaneCoverage(ctx context.Context, client *uaerospike.Client, namespace
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	reader := &laneAuditReader{ctx: ctx, client: client, namespace: namespace, set: set, external: opts.External, samples: audit.NewSampler(opts.ParentSamples)}
+	reader := &laneAuditReader{ctx: ctx, client: client, namespace: namespace, set: set, external: opts.External, samples: audit.NewSampler(opts.ParentSamples), numbering: opts.Numbering}
 
 	jobs := make(chan int)
 
@@ -196,15 +203,27 @@ type laneAuditReader struct {
 	set       string
 	external  LaneAuditBlobs
 	samples   *audit.Sampler
+	numbering *backfill.SourceIndex
 }
 
-// auditPartition tallies the records of one partition.
-func auditPartition(r *laneAuditReader, chain *audit.Chain, partition int) (*audit.Tally, int64, error) {
+// auditPartition tallies the records of one partition, and writes those that take a backfill
+// position to the numbering index when the run builds one.
+func auditPartition(r *laneAuditReader, chain *audit.Chain, partition int) (_ *audit.Tally, scanned int64, err error) {
 	ctx, client, namespace, set := r.ctx, r.client, r.namespace, r.set
 
 	tally := audit.NewTally(chain)
 
-	var scanned int64
+	var number *backfill.IndexWriter
+
+	if r.numbering != nil {
+		number = r.numbering.Writer()
+
+		defer func() {
+			if closeErr := number.Close(); closeErr != nil && err == nil {
+				err = closeErr
+			}
+		}()
+	}
 
 	stmt := aerospike.NewStatement(namespace, set, laneAuditBins...)
 
@@ -232,16 +251,18 @@ func auditPartition(r *laneAuditReader, chain *audit.Chain, partition int) (*aud
 
 			scanned++
 
-			if err := auditLaneRecord(r, result.Record, tally); err != nil {
+			if err := auditLaneRecord(r, result.Record, tally, chain, number); err != nil {
 				return tally, scanned, errors.NewProcessingError("partition %d", partition, err)
 			}
 		}
 	}
 }
 
-// auditLaneRecord tallies one record. A record without a 32-byte txid bin is not a transaction
-// record; one holding none of laneAuditBins never reaches it, since the scan names its bins. A master record is the one whose key is its txid; any other with a txid is a page.
-func auditLaneRecord(r *laneAuditReader, rec *aerospike.Record, tally *audit.Tally) error {
+// auditLaneRecord tallies one record, and hands a master record to number when it is set. A record
+// without a 32-byte txid bin is not a transaction record; one holding none of laneAuditBins never
+// reaches it, since the scan names its bins. A master record is the one whose key is its txid; any
+// other with a txid is a page, which numbering leaves to its master.
+func auditLaneRecord(r *laneAuditReader, rec *aerospike.Record, tally *audit.Tally, chain *audit.Chain, number *backfill.IndexWriter) error {
 	bins := rec.Bins
 	namespace, set := r.namespace, r.set
 
@@ -283,6 +304,10 @@ func auditLaneRecord(r *laneAuditReader, rec *aerospike.Record, tally *audit.Tal
 	parents, entries := parentCopy(coinbase, bins[fields.ParentLanePositions.String()])
 
 	if parents == audit.ParentsPresent {
+		parents = tally.ParentCopyCount(entries)
+	}
+
+	if parents == audit.ParentsPresent {
 		hashes, counted, err := r.recordParents(txid, bins)
 		if err != nil {
 			return err
@@ -306,7 +331,87 @@ func auditLaneRecord(r *laneAuditReader, rec *aerospike.Record, tally *audit.Tal
 		Parents:  parents,
 	})
 
+	if number == nil {
+		return nil
+	}
+
+	copies, ok := numberingCopies(coinbase, own, bins)
+	if !ok {
+		tally.Inc(audit.NumberBinsUnreadable, 1)
+		return nil
+	}
+
+	outcome, recordErr := number.Record(chainhash.Hash(txid), copies, chain)
+	if recordErr != nil {
+		return recordErr
+	}
+
+	tally.CountNumbering(outcome)
+
 	return nil
+}
+
+// numberingCopies is a master record as numbering reads it: the record itself, unmined, or once
+// for each block its block, height and subtree-index bins name, which line up entry for entry. It
+// returns false when they do not.
+func numberingCopies(coinbase bool, own uint64, bins aerospike.BinMap) ([]backfill.Copy, bool) {
+	ids, idsOK := binUint32s(bins[fields.BlockIDs.String()])
+	heights, heightsOK := binUint32s(bins[fields.BlockHeights.String()])
+	subtrees, subtreesOK := binUint32s(bins[fields.SubtreeIdxs.String()])
+
+	if !idsOK || !heightsOK || !subtreesOK || len(heights) != len(ids) || len(subtrees) != len(ids) {
+		return nil, false
+	}
+
+	record := backfill.Copy{Identity: true, Coinbase: coinbase, Own: own}
+
+	if len(ids) == 0 {
+		return []backfill.Copy{record}, true
+	}
+
+	copies := make([]backfill.Copy, len(ids))
+
+	for i, id := range ids {
+		copies[i] = record
+		copies[i].Mined, copies[i].BlockID, copies[i].Height, copies[i].Subtree = true, id, heights[i], subtrees[i]
+	}
+
+	return copies, true
+}
+
+// binUint32s reads a list bin of non-negative integers that fit 32 bits; an absent bin is empty.
+func binUint32s(v interface{}) ([]uint32, bool) {
+	if v == nil {
+		return nil, true
+	}
+
+	list, ok := v.([]interface{})
+	if !ok {
+		return nil, false
+	}
+
+	out := make([]uint32, len(list))
+
+	for i, e := range list {
+		var n int64
+
+		switch t := e.(type) {
+		case int:
+			n = int64(t)
+		case int64:
+			n = t
+		default:
+			return nil, false
+		}
+
+		if n < 0 || n > math.MaxUint32 {
+			return nil, false
+		}
+
+		out[i] = uint32(n)
+	}
+
+	return out, true
 }
 
 // comparePageWithMaster reads the own position of a page's master record, which may sit in a
@@ -529,7 +634,7 @@ func auditSlots(bins aerospike.BinMap, tally *audit.Tally) {
 		case v == conversionSlotMarker:
 			tally.Inc(audit.SlotConversionMarker, 1)
 		case lane.Valid(v):
-			tally.Inc(audit.SlotPosition, 1)
+			tally.Inc(tally.SpenderCount(v), 1)
 		default:
 			tally.Inc(audit.SlotInvalid, 1)
 		}

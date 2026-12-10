@@ -75,7 +75,7 @@ func WalkMainChain(ctx context.Context, src HeaderSource, fromHeight uint32) (*C
 				return nil, tip, errors.NewProcessingError("header %s at height %d is not the parent %s the block above names", h.Hash(), metas[i].Height, expect)
 			}
 
-			down = append(down, Block{ID: metas[i].ID, Height: metas[i].Height, MinedSet: metas[i].MinedSet})
+			down = append(down, Block{ID: metas[i].ID, Height: metas[i].Height, Hash: *h.Hash(), MinedSet: metas[i].MinedSet})
 
 			if metas[i].Height <= fromHeight {
 				blocks := make([]Block, len(down))

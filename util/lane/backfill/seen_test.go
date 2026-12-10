@@ -41,12 +41,12 @@ func TestDiskSeen(t *testing.T) {
 	require.True(t, os.IsNotExist(err), "Close removes the directory")
 }
 
-// TestDiskSeenCost measures DiskSeen at LANE_SEEN_COST random txids, to size a mainnet numbering:
-// LANE_SEEN_COST=200000000 go test -run TestDiskSeenCost -timeout 2h ./util/lane/backfill
+// TestDiskSeenCost measures DiskSeen at TERANODE_LANE_SEEN_COST random txids, to size a mainnet numbering:
+// TERANODE_LANE_SEEN_COST=200000000 go test -run TestDiskSeenCost -timeout 2h ./util/lane/backfill
 func TestDiskSeenCost(t *testing.T) {
-	n, _ := strconv.Atoi(os.Getenv("LANE_SEEN_COST"))
+	n, _ := strconv.Atoi(os.Getenv("TERANODE_LANE_SEEN_COST"))
 	if n <= 0 {
-		t.Skip("set LANE_SEEN_COST to a number of txids to measure")
+		t.Skip("set TERANODE_LANE_SEEN_COST to a number of txids to measure")
 	}
 
 	dir := filepath.Join(t.TempDir(), "seen")

@@ -246,7 +246,7 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 	var progressed []string
 
 	tally, err := AuditLaneCoverage(ctx, pool, audit.NewChain([]audit.Block{{ID: 11, Height: 100, MinedSet: true}, {ID: 12, Height: 101}}, 0),
-		LaneAuditTables, 100, func(table string, _ int64) { progressed = append(progressed, table) })
+		LaneAuditTables, 100, nil, func(table string, _ int64) { progressed = append(progressed, table) })
 	require.NoError(t, err)
 	require.Equal(t, LaneAuditTables, progressed)
 
@@ -297,13 +297,13 @@ func TestAuditLaneCoverageRefusesUtxoset(t *testing.T) {
 	s, ctx := newLaneStore(t)
 	chain := audit.NewChain(nil, 0)
 
-	_, err := AuditLaneCoverage(ctx, s.pool, chain, []string{"utxo"}, 0, nil)
+	_, err := AuditLaneCoverage(ctx, s.pool, chain, []string{"utxo"}, 0, nil, nil)
 	require.ErrorContains(t, err, "lane columns are not installed")
 
-	_, err = AuditLaneCoverage(ctx, s.pool, chain, []string{"tx_body"}, 0, nil)
+	_, err = AuditLaneCoverage(ctx, s.pool, chain, []string{"tx_body"}, 0, nil, nil)
 	require.ErrorContains(t, err, "is not one of")
 
-	_, err = AuditLaneCoverage(ctx, s.pool, chain, []string{"utxo", "utxo"}, 0, nil)
+	_, err = AuditLaneCoverage(ctx, s.pool, chain, []string{"utxo", "utxo"}, 0, nil, nil)
 	require.ErrorContains(t, err, "listed twice")
 
 	// A record table without its parent copy column is refused before any table is read.
@@ -313,7 +313,7 @@ func TestAuditLaneCoverageRefusesUtxoset(t *testing.T) {
 
 	var progressed []string
 
-	_, err = AuditLaneCoverage(ctx, s.pool, chain, LaneAuditTables, 0, func(table string, _ int64) { progressed = append(progressed, table) })
+	_, err = AuditLaneCoverage(ctx, s.pool, chain, LaneAuditTables, 0, nil, func(table string, _ int64) { progressed = append(progressed, table) })
 	require.ErrorContains(t, err, "preserved_parent has no parent_lane_positions column")
 	require.Empty(t, progressed)
 }
@@ -372,7 +372,7 @@ func TestAuditLaneCoverageOfAStoreSyncedAtShadowUtxoset(t *testing.T) {
 	t.Cleanup(pool.Close)
 
 	gaps := func() (*audit.Tally, []audit.Gap) {
-		tally, err := AuditLaneCoverage(ctx, pool, audit.NewChain([]audit.Block{{ID: 1, Height: 0}, {ID: 11, Height: 100, MinedSet: true}}, 0), LaneAuditTables, 20, nil)
+		tally, err := AuditLaneCoverage(ctx, pool, audit.NewChain([]audit.Block{{ID: 1, Height: 0}, {ID: 11, Height: 100, MinedSet: true}}, 0), LaneAuditTables, 20, nil, nil)
 		require.NoError(t, err)
 
 		_, err = audit.Compare(ctx, laneAuditRowStore(t, map[uint32]map[uint8][]uint64{11: {3: {5, 6, 7}}}), tally, 0)
