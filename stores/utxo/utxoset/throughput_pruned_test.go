@@ -152,6 +152,14 @@ func tpCleanDB(t *testing.T, dsn string) {
 
 	require.NoError(t, pool.Ping(ctx))
 
+	// The drops below would wipe a live store, so refuse any database not named as a test or bench one.
+	var dbName string
+	require.NoError(t, pool.QueryRow(ctx, `SELECT current_database()`).Scan(&dbName))
+
+	if !strings.Contains(dbName, "test") && !strings.Contains(dbName, "bench") {
+		t.Fatalf("tpCleanDB: refusing to drop the store's tables in database %q, whose name has neither test nor bench in it", dbName)
+	}
+
 	_, _ = pool.Exec(ctx, `SELECT pg_terminate_backend(pid) FROM pg_stat_activity
 	                       WHERE datname = current_database() AND pid != pg_backend_pid()`)
 
@@ -191,6 +199,10 @@ func tpP2PKHScript() *bscript.Script {
 // pays a realistic parse cost.
 var tpTxOutputs = tpEnvInt("THROUGHPUT_TX_OUTPUTS", 1)
 
+// tpPadSpendable is THROUGHPUT_PAD_SPENDABLE: padding outputs become spendable P2PKH outputs, so
+// each one is a UTXO row; the default OP_RETURN padding is never stored as a UTXO.
+var tpPadSpendable = os.Getenv("THROUGHPUT_PAD_SPENDABLE") != ""
+
 // tpSeed gives every padding output distinct bytes, so the serialized body does not
 // compress away and hide its own size.
 var tpSeed atomic.Uint64
@@ -199,6 +211,11 @@ var tpSeed atomic.Uint64
 func tpPadOutputs(tx *bt.Tx) {
 	for i := 1; i < tpTxOutputs; i++ {
 		const n = 30 // about a P2PKH-sized output payload
+
+		if tpPadSpendable {
+			tx.Outputs = append(tx.Outputs, &bt.Output{Satoshis: 1, LockingScript: tpP2PKHScript()})
+			continue
+		}
 
 		b := make([]byte, 0, 3+n)
 		b = append(b, bscript.OpFALSE, bscript.OpRETURN, byte(n))
@@ -342,8 +359,13 @@ func tpNewStore(t *testing.T, dsn string) (*Store, func()) {
 	tSettings.UtxoStore.DBTimeout = 60 * time.Second
 	tSettings.UtxoStore.SpendBatcherDurationMillis = 5
 	tSettings.UtxoStore.StoreBatcherDurationMillis = 5
-	tSettings.UtxoStore.SpendBatcherSize = 500
-	tSettings.UtxoStore.StoreBatcherSize = 500
+	tSettings.UtxoStore.SpendBatcherSize = tpEnvInt("THROUGHPUT_BATCH_SIZE", 500)
+	tSettings.UtxoStore.StoreBatcherSize = tpEnvInt("THROUGHPUT_BATCH_SIZE", 500)
+
+	// THROUGHPUT_MAX_CONCURRENT bounds the batches in flight at once (utxostore_batcherMaxConcurrent).
+	if n := tpEnvInt("THROUGHPUT_MAX_CONCURRENT", 0); n > 0 {
+		tSettings.UtxoStore.BatcherMaxConcurrent = n
+	}
 	tSettings.GlobalBlockHeightRetention = tpRetention
 	tSettings.UtxoStore.BlockHeightRetentionAdjustment = 0
 
@@ -390,6 +412,7 @@ func tpRunValidator(t *testing.T, s *Store, numWorkers int, cfg tpCfg, statPool 
 	var (
 		driverWG                sync.WaitGroup
 		totalMined, totalPruned atomic.Int64
+		prunePasses             tpPassTimes
 	)
 
 	// Decorate batcher: coalesce the concurrent per-worker decorate requests into
@@ -511,7 +534,9 @@ func tpRunValidator(t *testing.T, s *Store, numWorkers int, cfg tpCfg, statPool 
 				return
 			}
 
+			passStart := time.Now()
 			d, pErr := svc.Prune(driverCtx, uint32(curH.Load()), "bench") //nolint:gosec // bounded
+			prunePasses.add(time.Since(passStart), d)
 			if pErr == nil {
 				totalPruned.Add(d)
 			} else if driverCtx.Err() == nil {
@@ -697,9 +722,15 @@ func tpRunValidator(t *testing.T, s *Store, numWorkers int, cfg tpCfg, statPool 
 
 	samples := make([]float64, 0, cfg.reps)
 
+	walBefore := tpReadWAL(ctx, statPool)
+	passesBefore := prunePasses.snapshot()
+
+	var measuredOps int64
+
 	for r := 0; r < cfg.reps; r++ {
 		start := time.Now()
 		ops := runPhase(cfg.measure)
+		measuredOps += ops
 		elapsed := time.Since(start)
 
 		if elapsed <= 0 {
@@ -716,6 +747,19 @@ func tpRunValidator(t *testing.T, s *Store, numWorkers int, cfg tpCfg, statPool 
 				curH.Load(), totalMined.Load(), len(mineCh), cap(mineCh), gatedPauses.Load())
 		}
 	}
+
+	walAfter := tpReadWAL(ctx, statPool)
+	passes := prunePasses.snapshot().since(passesBefore)
+
+	if measuredOps > 0 {
+		n := float64(measuredOps)
+		t.Logf("[wal] workers=%d tx=%d records/tx=%.2f fpi/tx=%.3f bytes/tx=%.0f",
+			numWorkers, measuredOps, float64(walAfter.records-walBefore.records)/n,
+			float64(walAfter.fpi-walBefore.fpi)/n, (walAfter.bytes-walBefore.bytes)/n)
+	}
+
+	t.Logf("[prune] passes=%d working=%d reported=%d pass_mean=%s working_mean=%s pass_max=%s",
+		passes.n, passes.working, passes.reported, passes.mean(), passes.workingMean(), passes.max)
 
 	cancel()
 	driverWG.Wait()
@@ -764,4 +808,78 @@ func TestThroughput_UtxosetPruned(t *testing.T) {
 	for _, line := range results {
 		t.Log(line)
 	}
+}
+
+// tpWAL is a reading of pg_stat_wal. It is server-wide, so the bench's database should be the
+// only one writing while it runs.
+type tpWAL struct {
+	records, fpi int64
+	bytes        float64
+}
+
+func tpReadWAL(ctx context.Context, pool *pgxpool.Pool) tpWAL {
+	var w tpWAL
+
+	_ = pool.QueryRow(ctx, `SELECT wal_records, wal_fpi, wal_bytes::float8 FROM pg_stat_wal`).Scan(&w.records, &w.fpi, &w.bytes)
+
+	return w
+}
+
+// tpPassStats is the pruner's pass durations, so a change to the write path can show the pruner
+// keeps its pace. A working pass is one that reported something reclaimed.
+type tpPassStats struct {
+	n, working, reported int64
+	total, workingTime   time.Duration
+	max                  time.Duration
+}
+
+// since is the passes between an earlier reading and this one; max stays the whole run's.
+func (p tpPassStats) since(before tpPassStats) tpPassStats {
+	return tpPassStats{n: p.n - before.n, working: p.working - before.working,
+		reported: p.reported - before.reported, total: p.total - before.total,
+		workingTime: p.workingTime - before.workingTime, max: p.max}
+}
+
+func (p tpPassStats) mean() time.Duration {
+	if p.n == 0 {
+		return 0
+	}
+
+	return p.total / time.Duration(p.n)
+}
+
+func (p tpPassStats) workingMean() time.Duration {
+	if p.working == 0 {
+		return 0
+	}
+
+	return p.workingTime / time.Duration(p.working)
+}
+
+// tpPassTimes is tpPassStats shared by the pruner goroutine and the reader.
+type tpPassTimes struct {
+	mu    sync.Mutex
+	stats tpPassStats
+}
+
+func (p *tpPassTimes) add(d time.Duration, reported int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.stats.n++
+	p.stats.total += d
+	p.stats.reported += reported
+	p.stats.max = max(p.stats.max, d)
+
+	if reported > 0 {
+		p.stats.working++
+		p.stats.workingTime += d
+	}
+}
+
+func (p *tpPassTimes) snapshot() tpPassStats {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	return p.stats
 }
