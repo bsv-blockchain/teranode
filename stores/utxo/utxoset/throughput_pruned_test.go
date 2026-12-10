@@ -936,15 +936,9 @@ func tpServerWAL(ctx context.Context, pool *pgxpool.Pool) (records, fpi, bytes i
 	return records, fpi, bytes
 }
 
-// TestThroughput_MineBlockUnderLoad times marking one block's transactions mined the way block
-// validation does it (model/update-tx-mined.go): one goroutine per subtree, each calling
-// SetMinedMulti serially with THROUGHPUT_MINE_BATCH transactions, on a pool of its own, while the validator's
-// create and spend path runs at each THROUGHPUT_MINE_LOAD_WORKERS level (0 is no load). It reports the time
-// per call, the database's waits split between the mine and the load, the mine's statements, and
-// the WAL the mine window wrote.
-//
-//	UTXOSET_TEST_DSN='postgres://.../db' THROUGHPUT_MINE_LOAD_WORKERS=0,5000 THROUGHPUT_MINE_SUBTREES=1 \
-//	  go test ./stores/utxo/utxoset/ -run TestThroughput_MineBlockUnderLoad -count=1 -v -timeout 60m
+// TestThroughput_MineBlockUnderLoad times marking one block mined in block validation's shape
+// (one goroutine per subtree, serial SetMinedMulti calls) while the validator's create and spend
+// path runs beside it. Skipped without UTXOSET_TEST_DSN; the knobs are the THROUGHPUT_MINE_* reads below.
 func TestThroughput_MineBlockUnderLoad(t *testing.T) {
 	if os.Getenv("UTXOSET_TEST_DSN") == "" {
 		t.Skip("throughput harness needs a real PostgreSQL: set UTXOSET_TEST_DSN")

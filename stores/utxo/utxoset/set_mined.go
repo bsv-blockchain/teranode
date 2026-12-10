@@ -446,7 +446,8 @@ func (s *Store) answerMinedLongAgo(ctx context.Context, missing []chainhash.Hash
 // each call waits behind the WAL, and a test network's mined step took five to seventeen
 // minutes a block against a block every four. Eight transactions side by side wait in parallel.
 //
-// Splitting the call does not change what any reader can see or what a failure leaves behind:
+// A reader can now see some leaves of a call recorded before the others, as it already sees
+// some calls of a block recorded before the others. For each transaction nothing changes:
 //
 //   - Nothing in a write spans two leaves. A transaction's identity row, its UTXO rows and the
 //     lookups recordMined makes all route by the same leaf, so each leaf's write locks rows of
