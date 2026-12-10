@@ -115,6 +115,20 @@ func captureReorgOutcome(sc *reorgScenario, runErr error) reorgOutcome {
 		}
 	}
 
+	// The map has no key iteration, so probe every hash the scenario knows: a key held outside
+	// the assembly (a stale entry) is part of the outcome too, not only its count.
+	for _, ids := range [][]scenarioID{sc.winnerIDs, sc.lostIDs, sc.pendingIDs, sc.removeIDs, sc.dupIDs, sc.loserIDs, sc.droppedIDs} {
+		for _, h := range sc.hashes(ids) {
+			if _, seen := o.inpoints[h]; seen {
+				continue
+			}
+
+			if p, ok := txMap.Get(h); ok && p != nil {
+				o.inpoints[h] = fmt.Sprint(p.GetTxInpoints())
+			}
+		}
+	}
+
 	if sc.laneKeeper != nil {
 		o.positions = make(map[chainhash.Hash]uint64, len(o.order))
 
@@ -216,7 +230,7 @@ func compareReorgOutcomes(a, b reorgOutcome, divergences []reorgDivergence) []st
 	}
 
 	if !maps.Equal(a.inpoints, b.inpoints) {
-		diffs = append(diffs, "inpoints of the transactions in assembly differ")
+		diffs = append(diffs, "inpoints differ, in assembly or among the keys the scenario knows")
 	}
 
 	if a.txMapLen != b.txMapLen {
