@@ -558,8 +558,16 @@ func TestPrepareForkBlock_DroppedWhenTheTipMoves(t *testing.T) {
 
 	// the hint has read the tip and waits for the slot: its goroutine is blocked on the mutex
 	require.Eventually(t, func() bool {
+		// every goroutine's stack, grown until it fits: a package run leaves more than 1 MiB of them
 		buf := make([]byte, 1<<20)
-		buf = buf[:runtime.Stack(buf, true)]
+		for n := runtime.Stack(buf, true); ; n = runtime.Stack(buf, true) {
+			if n < len(buf) {
+				buf = buf[:n]
+				break
+			}
+
+			buf = make([]byte, 2*len(buf))
+		}
 
 		for _, g := range bytes.Split(buf, []byte("\n\n")) {
 			if bytes.Contains(g, []byte("prepareForkBlock")) && bytes.Contains(g, []byte("sync.(*Mutex).Lock")) &&
