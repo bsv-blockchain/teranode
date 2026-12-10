@@ -743,9 +743,16 @@ func TestProcessCatchupChItem(t *testing.T) {
 
 		goneHash := chainhash.HashH([]byte("gone-repeat"))
 		u.stopCatchupForGoneData(ctx, &blockDataGone{blockHash: goneHash, parentHash: *tip.Hash(), height: 417, peers: 1, askedPeers: []string{"first"}})
+		firstRecheck := u.blockDataGone.recheckAt
 		u.stopCatchupForGoneData(ctx, &blockDataGone{blockHash: goneHash, parentHash: *tip.Hash(), height: 417, peers: 1, askedPeers: []string{"second"}})
 
 		require.Equal(t, []string{"first", "second"}, u.blockDataGone.askedPeers)
+		require.Equal(t, firstRecheck, u.blockDataGone.recheckAt, "a repeat verdict before the recheck must not postpone it")
+
+		// Once the recheck is due, the verdict it brings sets the next deadline.
+		u.blockDataGone.recheckAt = time.Now().Add(-time.Second)
+		u.stopCatchupForGoneData(ctx, &blockDataGone{blockHash: goneHash, parentHash: *tip.Hash(), height: 417, peers: 1, askedPeers: []string{"third"}})
+		require.True(t, u.blockDataGone.recheckAt.After(time.Now()), "a due recheck's verdict sets a new deadline")
 	})
 
 	t.Run("data gone ends when the tip moves", func(t *testing.T) {

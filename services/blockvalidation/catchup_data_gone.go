@@ -139,6 +139,12 @@ func (u *Server) stopCatchupForGoneData(ctx context.Context, found *blockDataGon
 	previous := u.blockDataGone
 	if previous != nil && previous.blockHash == gone.blockHash {
 		gone.askedPeers = unionPeerIDs(previous.askedPeers, gone.askedPeers)
+
+		// A repeat verdict before the recheck is due keeps the deadline, so new peers that answer
+		// 404 cannot postpone the recheck of the peers already skipped.
+		if time.Now().Before(previous.recheckAt) {
+			gone.recheckAt = previous.recheckAt
+		}
 	}
 	u.blockDataGone = &gone
 	u.blockDataGoneMu.Unlock()
@@ -146,7 +152,7 @@ func (u *Server) stopCatchupForGoneData(ctx context.Context, found *blockDataGon
 	prometheusCatchupBlockDataGone.Set(1)
 
 	if previous != nil && previous.blockHash == gone.blockHash {
-		u.logger.Infof("[catchup] Block %s at height %d: its data is still gone from the peers asked; checking again in %s", gone.blockHash.String(), gone.height, blockDataGoneRecheckInterval)
+		u.logger.Infof("[catchup] Block %s at height %d: its data is still gone from the peers asked; checking again in %s", gone.blockHash.String(), gone.height, time.Until(gone.recheckAt).Round(time.Second))
 		return
 	}
 
@@ -155,7 +161,7 @@ func (u *Server) stopCatchupForGoneData(ctx context.Context, found *blockDataGon
 		return
 	}
 
-	u.logger.Errorf("[catchup] Block %s at height %d cannot be validated: all %d peers asked answered 404 for its subtree %s, so its data looks gone from the network. This node stays at height %d and needs a reseed unless another peer serves it. Catchup stops, charges no peer, and checks again on the first request after %s", gone.blockHash.String(), gone.height, gone.peers, gone.subtreeHash.String(), gone.height-1, blockDataGoneRecheckInterval)
+	u.logger.Errorf("[catchup] Block %s at height %d cannot be validated: all %d peers asked answered 404 for its subtree %s, so its data looks gone from the network. This node stays at height %d and needs a reseed unless another peer serves it. Catchup stops, adds no charge for these 404s, and checks again on the first request after %s", gone.blockHash.String(), gone.height, gone.peers, gone.subtreeHash.String(), gone.height-1, blockDataGoneRecheckInterval)
 }
 
 // skipCatchupWhileDataGone reports whether a catch-up should be skipped because the node is still
