@@ -963,7 +963,7 @@ func (ba *BlockAssembly) subtreeNotificationSender(ctx context.Context, resultCh
 
 			// Send notification if needed
 			if !r.skipNotification && r.storedOK {
-				ba.logger.Infof("[BlockAssembly:Init][%s] sending subtree notification", r.request.Subtree.RootHash().String())
+				ba.logger.Infof("[BlockAssembly:Init][%s] subtree stored, announcing it unless the FSM is not RUNNING or block assembly lags its peers", r.request.Subtree.RootHash().String())
 				ba.sendSubtreeNotification(ctx, *r.request.Subtree.RootHash())
 			} else {
 				ba.logger.Infof("[BlockAssembly:Init][%s] skipping subtree notification (skip=%v, stored=%v)", r.request.Subtree.RootHash().String(), r.skipNotification, r.storedOK)
@@ -1158,6 +1158,7 @@ func (ba *BlockAssembly) sendSubtreeNotification(ctx context.Context, subtreeHas
 	}
 
 	if ba.lagsPeers(ctx) {
+		ba.logger.Debugf("[BlockAssembly:sendSubtreeNotification][%s] not announcing the subtree: block assembly lags its peers", subtreeHash.String())
 		return
 	}
 
