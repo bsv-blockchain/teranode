@@ -16,6 +16,7 @@ package subtreeprocessor
 
 import (
 	"bufio"
+	"bytes"
 	"container/ring"
 	"context"
 	"encoding/binary"
@@ -461,6 +462,20 @@ type SubtreeProcessor struct {
 	// validated (PrepareBlock), for moveForwardBlock to take once the block is added.
 	preparedMu sync.Mutex
 	prepared   *preparedTxMap
+
+	// preparedFork holds the sets of the blocks that would win a one-back fork reorg (a
+	// competitor of the tip, and the competitor with its child), guarded by preparedMu
+	preparedFork []*forkPrepared
+
+	// retiredFork holds discarded sets until a later GC sample includes their allocation.
+	retiredFork []*retiredForkSet
+	// retiredForkSeq orders retirements across the reorg's take and admission; guarded by preparedMu.
+	retiredForkSeq uint64
+	// forkReserved is what the fork builds past their memory gate are about to allocate, and
+	// reorgReserved what the reorg past its gate is: each gate charges the other's, as both sample the
+	// same heap. Guarded by preparedMu.
+	forkReserved  uint64
+	reorgReserved uint64
 
 	// subtreeStore provides persistent storage for subtrees
 	subtreeStore blob.Store
@@ -10576,11 +10591,29 @@ func (stp *SubtreeProcessor) legacyParallelGetAndSetIfNotExists(
 //   - util.TxMap: Created transaction map
 //   - error: Any error encountered during map creation
 func (stp *SubtreeProcessor) CreateTransactionMap(ctx context.Context, blockSubtreesMap map[chainhash.Hash]int, totalSubtreesInBlock int, estimatedTxCount uint64) (*SortedHashSet, []chainhash.Hash, error) {
+	return stp.createTransactionMap(ctx, blockSubtreesMap, totalSubtreesInBlock, estimatedTxCount, txMapBuild{})
+}
+
+// txMapBuild changes how createTransactionMap builds. The zero value is CreateTransactionMap.
+type txMapBuild struct {
+	// workers bounds the readers, the inserters and the freeze, when it is above zero
+	workers int
+	// verifyToCheck recomputes the root of every subtree read from the to-check state
+	verifyToCheck bool
+}
+
+func (stp *SubtreeProcessor) createTransactionMap(ctx context.Context, blockSubtreesMap map[chainhash.Hash]int, totalSubtreesInBlock int, estimatedTxCount uint64, build txMapBuild) (*SortedHashSet, []chainhash.Hash, error) {
 	startTime := time.Now()
 
 	prometheusSubtreeProcessorCreateTransactionMap.Inc()
 
 	concurrentSubtreeReads := stp.settings.BlockAssembly.SubtreeProcessorConcurrentReads
+	workers := runtime.GOMAXPROCS(0)
+
+	if build.workers > 0 {
+		concurrentSubtreeReads = min(concurrentSubtreeReads, build.workers)
+		workers = build.workers
+	}
 
 	// Log memory stats before allocation if debug logging is enabled
 	var memStatsBefore runtime.MemStats
@@ -10622,7 +10655,7 @@ func (stp *SubtreeProcessor) CreateTransactionMap(ctx context.Context, blockSubt
 	// the pool to runnable parallelism. Under a cgroup CPU quota (the normal
 	// container/k8s deployment) NumCPU() reports host cores and would
 	// oversubscribe. Matches map.go and the errgroup limit at line ~2292.
-	inserter := newBucketInserter(transactionMap, runtime.GOMAXPROCS(0))
+	inserter := newBucketInserter(transactionMap, workers)
 
 	g, ctx := errgroup.WithContext(ctx)
 	util.SafeSetLimit(stp.logger, g, concurrentSubtreeReads)
@@ -10639,6 +10672,14 @@ func (stp *SubtreeProcessor) CreateTransactionMap(ctx context.Context, blockSubt
 				subtreeReader, err = stp.subtreeStore.GetIoReader(ctx, st[:], fileformat.FileTypeSubtreeToCheck)
 				if err != nil {
 					return errors.NewServiceError("error getting subtree: %s", st.String(), err)
+				}
+
+				// A subtree in the subtree store was root-checked before subtree validation wrote it
+				// there. One still to check was not, and its leaves are what the set is built from.
+				if build.verifyToCheck {
+					if subtreeReader, err = verifyToCheckSubtree(subtreeReader, st, stp.settings.SubtreeValidation.MaxIncomingSubtreeBytes); err != nil {
+						return err
+					}
 				}
 			}
 
@@ -10714,7 +10755,7 @@ func (stp *SubtreeProcessor) CreateTransactionMap(ctx context.Context, blockSubt
 	// The set is fully built and has no further writers: freeze it, which lays
 	// the hashes out sorted for the ~hundreds of millions of Exists probes in
 	// processRemainderTxHashes and dequeueDuringBlockMovement.
-	if err = transactionMap.Freeze(runtime.GOMAXPROCS(0)); err != nil {
+	if err = transactionMap.Freeze(workers); err != nil {
 		return nil, nil, errors.NewProcessingError("error freezing transaction map", err)
 	}
 
@@ -10746,6 +10787,33 @@ func (stp *SubtreeProcessor) CreateTransactionMap(ctx context.Context, blockSubt
 	prometheusSubtreeProcessorCreateTransactionMapDuration.Observe(float64(time.Since(startTime).Microseconds()) / 1_000_000)
 
 	return transactionMap, conflictingNodes, nil
+}
+
+// verifyToCheckSubtree reads a subtree body, recomputes its merkle root from the leaves and returns the
+// body again if the root is the key's and the root at the head of the file is too. The head alone is
+// not enough: it is the claim, and a changed leaf would leave it as it is. It closes reader.
+func verifyToCheckSubtree(reader io.ReadCloser, key chainhash.Hash, maxBytes int64) (io.ReadCloser, error) {
+	defer func() { _ = reader.Close() }()
+
+	data, err := io.ReadAll(io.LimitReader(reader, maxBytes+1))
+	if err != nil {
+		return nil, errors.NewProcessingError("error reading subtree %s", key.String(), err)
+	}
+
+	if int64(len(data)) > maxBytes {
+		return nil, errors.NewProcessingError("subtree %s is larger than %d bytes", key.String(), maxBytes)
+	}
+
+	subtree := &subtreepkg.Subtree{}
+	if err = subtree.DeserializeFromReader(bytes.NewReader(data)); err != nil {
+		return nil, errors.NewProcessingError("error deserializing subtree %s", key.String(), err)
+	}
+
+	if err = model.ValidateSubtreeNodesMatchKeySerial(subtree, &key); err != nil {
+		return nil, err
+	}
+
+	return io.NopCloser(bytes.NewReader(data)), nil
 }
 
 // keepLaneBitmapsWithSubtree extends subtree subtreeHash's lane bitmaps file to delete-at height dah,

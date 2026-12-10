@@ -30,6 +30,9 @@ package subtreeprocessor
 //	REORG_SCALE_INTAKE_TPS  live intake during the timed run, tx/s (default 0)
 //	REORG_SCALE_FAST        1 to run the reorg case with blockassembly_reorgFastPath on (default off);
 //	                        the report says whether the fast path applied or declined, and why
+//	REORG_SCALE_PREPARED    1 to prepare the set of the winning blocks before the timed run, as PrepareBlock
+//	                        does while they are validated (issue 2269, PR 8); needs REORG_SCALE_FAST=1.
+//	                        The set is built before the timer starts and its time is in prepare_seconds
 //	REORG_SCALE_K0          set (0 = every subtree) to run the reorg case with blockassembly_storedPrefixTemplate on
 //	                        and blockassembly_reorgAwaitedSubtrees = n, and to report the template over time:
 //	                        tip change to the first non-empty template and to 50, 90 and 100% of the template's
@@ -81,6 +84,8 @@ type reorgScaleReport struct {
 	FastPath       bool    `json:"fast_path"`
 	FastApplied    bool    `json:"fast_applied"`
 	FastDeclined   string  `json:"fast_declined,omitempty"`
+	Prepared       bool    `json:"prepared,omitempty"`
+	PrepareSeconds float64 `json:"prepare_seconds,omitempty"`
 	GOMAXPROCS     int     `json:"gomaxprocs"`
 	BuildSeconds   float64 `json:"build_seconds"`
 	RunSeconds     float64 `json:"run_seconds"`
@@ -248,6 +253,15 @@ func TestReorgScale(t *testing.T) {
 
 	sc := newReorgScenario(t, cfg)
 	report.BuildSeconds = time.Since(start).Seconds()
+
+	if os.Getenv("REORG_SCALE_PREPARED") == "1" {
+		require.True(t, report.FastPath && report.Case == "reorg", "REORG_SCALE_PREPARED needs REORG_SCALE_FAST=1 and the reorg case")
+
+		start = time.Now()
+		sc.stp.settings.BlockAssembly.ReorgFastPath = true
+		sc.prepareForwardSet(t, len(sc.forward))
+		report.Prepared, report.PrepareSeconds = true, time.Since(start).Seconds()
+	}
 
 	runtime.GC()
 

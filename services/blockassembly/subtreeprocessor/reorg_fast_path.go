@@ -40,6 +40,14 @@ var reorgMemoryStats = func() (liveHeap uint64, limit int64) {
 	return liveHeap, debug.SetMemoryLimit(-1)
 }
 
+// reorgGCCycles identifies a later completed GC sample that includes a retired fork set.
+var reorgGCCycles = func() uint64 {
+	sample := []metrics.Sample{{Name: "/gc/cycles/total:gc-cycles"}}
+	metrics.Read(sample)
+
+	return sample[0].Value.Uint64()
+}
+
 const (
 	// per hash of the frozen winners set, and per pending transaction (design section 4.3)
 	fastPathSetBytesPerHash = 33
@@ -84,8 +92,14 @@ type fastReorgPlan struct {
 // before changing anything, and reorgBlocks then runs the slow path. An error means the coinbase of the
 // lost block is gone and only a reset can follow.
 func (stp *SubtreeProcessor) reorgInPlace(ctx context.Context, moveBackBlocks, moveForwardBlocks []*model.Block, moveBackConflicting [][]chainhash.Hash) (*reorgFastResult, error) {
+	defer stp.endReorgReservation()
+
 	plan, reason := stp.planFastReorg(ctx, moveBackBlocks, moveForwardBlocks, moveBackConflicting)
 	if plan == nil {
+		// the sets prepared for the winners are no use to the slow path, which allocates next: their
+		// builds are cancelled and ended first, as the take does, for a decline before the take too
+		stp.releaseForkPrepared()
+		_, _ = stp.retiredForkBytes(context.Background(), reorgGCCycles(), nil)
 		stp.declineFastPath(reason)
 
 		return nil, nil
@@ -170,16 +184,23 @@ func (stp *SubtreeProcessor) planFastReorg(ctx context.Context, moveBackBlocks, 
 		return nil, "tx_map_length"
 	}
 
+	// A set prepared while the winners were validated is not read again below. The gate charges it all
+	// the same: the live figure is the heap the last GC found, which need not include a set built since.
+	preparedWinners, preparedConflicting, usePrepared, cancelledSetBytes, retiredSnapshot := stp.takePreparedForkSet(moveForwardBlocks)
+
 	// The lost block is charged like a winner: D1 and its subtrees' nodes and inpoints grow with it.
 	setBytes := lost.TransactionCount * fastPathSetBytesPerHash
+
 	for _, block := range moveForwardBlocks {
 		setBytes += block.TransactionCount * fastPathSetBytesPerHash
 	}
+	// A canceled prepare can remain allocated until GC, even after its builder has ended.
+	setBytes += cancelledSetBytes
 
 	// The pending set is charged twice: the flat copy of the survivors (copySurvivors) is alive while the
-	// build copies it into the new subtrees, and the old subtrees are alive until the install.
-	if live, limit := reorgMemoryStats(); limit > 0 && limit < 1<<62 &&
-		live+setBytes+2*uint64(nodeCount)*fastPathBytesPerPending > uint64(limit)/4*3 { //nolint:gosec // limit is positive
+	// build copies it into the new subtrees, and the old subtrees are alive until the install. A fork
+	// build past its gate is charged too, and this reorg's allocation is reserved against the next one.
+	if !stp.reserveReorgMemory(setBytes+2*uint64(nodeCount)*fastPathBytesPerPending, retiredSnapshot) {
 		return nil, "memory"
 	}
 
@@ -206,7 +227,9 @@ func (stp *SubtreeProcessor) planFastReorg(ctx context.Context, moveBackBlocks, 
 		err         error
 	)
 
-	if plan.winners, conflicting, err = stp.buildUnionSet(ctx, moveForwardBlocks); err != nil {
+	if usePrepared {
+		plan.winners, conflicting = preparedWinners, preparedConflicting
+	} else if plan.winners, conflicting, err = stp.buildUnionSet(ctx, moveForwardBlocks); err != nil {
 		stp.logger.Warnf("[reorgInPlace] cannot build the set of the winning blocks, declining: %v", err)
 
 		return nil, "read_failed"
