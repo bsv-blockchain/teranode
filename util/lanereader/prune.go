@@ -176,8 +176,8 @@ func (v PruneVerdict) Fate(conflicting bool) PruneFate {
 
 // What became of a push-back, the outcome label of teranode_lane_pruner_pushbacks_total.
 const (
-	// PushbackWould: at shadow, a parent today deletes that rows would keep and push back; nothing
-	// is written.
+	// PushbackWould: a parent today deletes that the lane rule keeps, at shadow or on a dry run
+	// (pruner_skipDeletions) at rows and lanes, so nothing is written.
 	PushbackWould = "would_push"
 	// PushbackIndexBehind: a parent the lane rule keeps, judged against an index whose tip is below
 	// the height the pruner prunes at. Its keep may be the lag, so nothing is written and the next

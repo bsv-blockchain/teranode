@@ -180,6 +180,7 @@ func TestLaneGateDecidesEachRecordTodayDeletes(t *testing.T) {
 		fatePush   = "push"
 		fateBehind = "behind"
 		fateFailed = "push failed"
+		fateWould  = "would push"
 	)
 
 	backfillSentinel := lane.Pack(lane.BackfillLane, lane.BackfillSlotSentinel)
@@ -195,9 +196,11 @@ func TestLaneGateDecidesEachRecordTodayDeletes(t *testing.T) {
 		failPages bool
 		// failPageWrite fails the page's push-back write.
 		failPageWrite bool
-		lanes         string
-		reason        string
-		fate          string
+		// dryRun sets pruner_skipDeletions; cancel cancels the pass's context before the push-back.
+		dryRun, cancel bool
+		lanes          string
+		reason         string
+		fate           string
 	}{
 		{name: "settled", bins: spentBy(laneSettled), lanes: lanereader.PruneDelete, reason: lanereader.ReasonSettled, fate: fateDelete},
 		{name: "zero-output parent mined deep", bins: aerospike.BinMap{totalExtra: 0, lanePos: signed(laneSettledParent), spent: 0},
@@ -222,6 +225,10 @@ func TestLaneGateDecidesEachRecordTodayDeletes(t *testing.T) {
 		{name: "paged parent, its page's push-back fails", bins: aerospike.BinMap{totalExtra: 1, lanePos: signed(laneSettledParent), spent: 1, slots: slotPositions(laneSettled)},
 			page: aerospike.BinMap{spent: 1, slots: slotPositions(laneUnmined)}, failPageWrite: true,
 			lanes: lanereader.PruneKeep, reason: lanereader.ReasonSpenderUnmined, fate: fateFailed},
+		{name: "shallow spender on a dry run", bins: spentBy(laneShallow), dryRun: true,
+			lanes: lanereader.PruneKeep, reason: lanereader.ReasonSpenderShallow, fate: fateWould},
+		{name: "shallow spender, pass cancelled", bins: spentBy(laneShallow), cancel: true,
+			lanes: lanereader.PruneKeep, reason: lanereader.ReasonSpenderShallow, fate: fateFailed},
 		{name: "paged parent, page unread", bins: aerospike.BinMap{totalExtra: 1, lanePos: signed(laneSettledParent), spent: 1, slots: slotPositions(laneSettled)},
 			page: aerospike.BinMap{spent: 1, slots: slotPositions(laneSettled)}, failPages: true,
 			lanes: lanereader.PruneCannotJudge, reason: lanereader.ReasonSpenderUnread, fate: fateRetry},
@@ -280,8 +287,19 @@ func TestLaneGateDecidesEachRecordTodayDeletes(t *testing.T) {
 			pushed := lanePushbacks(t, c.reason, lanereader.PushbackPushed)
 			failed := lanePushbacks(t, c.reason, lanereader.PushbackFailed)
 			behind := lanePushbacks(t, c.reason, lanereader.PushbackIndexBehind)
+			would := lanePushbacks(t, c.reason, lanereader.PushbackWould)
 
-			processed, skipped, err := svc.processRecordChunk(context.Background(), height, []*aerospike.Result{parent})
+			svc.settings.Pruner.SkipDeletions = c.dryRun
+
+			ctx := context.Background()
+			if c.cancel {
+				cancelled, cancel := context.WithCancel(ctx)
+				cancel()
+
+				ctx = cancelled
+			}
+
+			processed, skipped, err := svc.processRecordChunk(ctx, height, []*aerospike.Result{parent})
 			require.NoError(t, err)
 			require.Equal(t, verdicts+1, laneVerdicts(t, lanereader.PruneDelete, c.lanes, c.reason), "the verdict")
 
@@ -312,6 +330,10 @@ func TestLaneGateDecidesEachRecordTodayDeletes(t *testing.T) {
 				require.False(t, deleted)
 				require.False(t, written, "a master whose page missed the push-back stays due")
 				require.Equal(t, failed+1, lanePushbacks(t, c.reason, lanereader.PushbackFailed))
+			case fateWould:
+				require.False(t, deleted)
+				require.Empty(t, rec.written, "a dry run writes nothing")
+				require.Equal(t, would+1, lanePushbacks(t, c.reason, lanereader.PushbackWould))
 			case fateRetry, fateBehind:
 				require.False(t, deleted)
 				require.Empty(t, rec.written, "nothing is written; the next pass judges it again")
