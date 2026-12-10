@@ -10,6 +10,8 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/stretchr/testify/require"
 )
 
@@ -271,9 +273,10 @@ func TestConcurrentCreateBatchesClaimEachTransactionOnce(t *testing.T) {
 	require.Equal(t, 64, countRows(t, s, ctx, "utxo"))
 }
 
-// TestUTXOCopySourceAllocatesNothingPerOutput pins that the UTXO COPY reads the plan's arrays in
-// place: walking a source over many outputs must not allocate per output once it exists.
-func TestUTXOCopySourceAllocatesNothingPerOutput(t *testing.T) {
+// TestUTXOCopySourceEncodesLikeTheArraysItReplaced pins that the UTXO COPY's rows are the plan's
+// outputs field for field, and that pgx encodes them with no more allocations than binding the
+// plan's arrays to the INSERT did.
+func TestUTXOCopySourceEncodesLikeTheArraysItReplaced(t *testing.T) {
 	const outputs = 256
 
 	p := &createPlan{}
@@ -283,33 +286,56 @@ func TestUTXOCopySourceAllocatesNothingPerOutput(t *testing.T) {
 		id := []byte{byte(c), byte(c >> 8)}
 		lanes[string(id)] = int64(c + 1)
 		p.utxoTxids = append(p.utxoTxids, id)
-		p.utxoSats = append(p.utxoSats, int64(c))
-		p.utxoHeights = append(p.utxoHeights, int32(c))     //nolint:gosec // a small test index
-		p.utxoSpendable = append(p.utxoSpendable, int32(c)) //nolint:gosec // a small test index
-		p.utxoLeaves = append(p.utxoLeaves, int16(c%64))    //nolint:gosec // a small test index
-		p.utxoFlags = append(p.utxoFlags, 0)
-		p.utxoUkeys = append(p.utxoUkeys, [16]byte{byte(c)})
-		p.utxoScripts = append(p.utxoScripts, []byte{0x51})
+		p.utxoSats = append(p.utxoSats, int64(100_000+c))
+		p.utxoHeights = append(p.utxoHeights, int32(900_000+c))     //nolint:gosec // a small test index
+		p.utxoSpendable = append(p.utxoSpendable, int32(900_100+c)) //nolint:gosec // a small test index
+		p.utxoLeaves = append(p.utxoLeaves, int16(c%64))            //nolint:gosec // a small test index
+		p.utxoFlags = append(p.utxoFlags, int16(c%2))               //nolint:gosec // a small test index
+		p.utxoUkeys = append(p.utxoUkeys, [16]byte{byte(c), 1})
+		p.utxoScripts = append(p.utxoScripts, []byte{0x51, byte(c)})
 	}
+
+	oids := []uint32{pgtype.Int8OID, pgtype.Int4OID, pgtype.Int4OID, pgtype.Int4OID, pgtype.Int4OID,
+		pgtype.Int2OID, pgtype.Int2OID, pgtype.UUIDOID, pgtype.ByteaOID, pgtype.ByteaOID, pgtype.Int8OID}
+	m := pgtype.NewMap()
+	buf := make([]byte, 0, 1<<20)
+
+	arrayAllocs := testing.AllocsPerRun(4, func() {
+		buf = buf[:0]
+		for i, arr := range []any{p.utxoSats, p.utxoHeights, p.utxoSpendable, p.utxoLeaves, p.utxoFlags,
+			p.utxoUkeys, p.utxoTxids, p.utxoScripts} {
+			buf, _ = m.Encode([]uint32{pgtype.Int8ArrayOID, pgtype.Int4ArrayOID, pgtype.Int4ArrayOID,
+				pgtype.Int2ArrayOID, pgtype.Int2ArrayOID, pgtype.UUIDArrayOID, pgtype.ByteaArrayOID, pgtype.ByteaArrayOID}[i],
+				pgx.BinaryFormatCode, arr, buf)
+		}
+	})
 
 	for _, withLane := range []bool{false, true} {
 		src := newUTXOCopySource(p, lanes, withLane)
-		rows, wrongRow := 0, 0
 
-		allocs := testing.AllocsPerRun(4, func() {
+		for c := 0; src.Next(); c++ {
+			vals, err := src.Values()
+			require.NoError(t, err)
+			want := []any{p.utxoSats[c], p.utxoHeights[c], p.utxoSpendable[c], int32(0), int32(0),
+				p.utxoLeaves[c], p.utxoFlags[c], p.utxoUkeys[c], p.utxoTxids[c], p.utxoScripts[c]}
+			if withLane {
+				want = append(want, int64(c+1))
+			}
+			require.Equal(t, want, vals, "lane=%v: output %d", withLane, c)
+		}
+
+		copyAllocs := testing.AllocsPerRun(4, func() {
+			buf = buf[:0]
 			src.next = 0
 			for src.Next() {
 				vals, _ := src.Values()
-				if vals[0] != any(&p.utxoSats[rows%outputs]) {
-					wrongRow++
+				for j, v := range vals {
+					buf, _ = m.Encode(oids[j], pgx.BinaryFormatCode, v, buf)
 				}
-				rows++
 			}
 		})
 
-		// A per-output allocation would be at least 256 a walk; the race detector adds a few of its own.
-		require.Less(t, allocs, float64(outputs)/4, "lane=%v: walking the source allocated per output", withLane)
-		require.Equal(t, 5*outputs, rows, "lane=%v: every claimed output must be a row", withLane)
-		require.Zero(t, wrongRow, "lane=%v: a row must point into the plan's arrays", withLane)
+		require.LessOrEqual(t, copyAllocs, arrayAllocs*1.1+16,
+			"lane=%v: encoding the COPY rows allocated more than binding the arrays", withLane)
 	}
 }

@@ -1185,8 +1185,8 @@ func (s *Store) copyBodiesAndUTXOs(ctx context.Context, dbTx pgx.Tx, p *createPl
 var copyZero any = int32(0)
 
 // utxoCopySource feeds the COPY of a plan's UTXOs straight from the plan's arrays, skipping the
-// outputs of transactions the claim did not take. Each row holds pointers into the arrays in one
-// reused slice, so an output costs no allocation; pgx encodes a row before it asks for the next.
+// outputs of transactions the claim did not take, in one reused row slice that pgx encodes before
+// it asks for the next. Encoding the values costs the same allocations as binding the arrays did.
 type utxoCopySource struct {
 	p        *createPlan
 	lanes    map[string]any
@@ -1215,10 +1215,10 @@ func (u *utxoCopySource) Next() bool {
 		}
 
 		p := u.p
-		u.row[0], u.row[1], u.row[2] = &p.utxoSats[c], &p.utxoHeights[c], &p.utxoSpendable[c]
+		u.row[0], u.row[1], u.row[2] = p.utxoSats[c], p.utxoHeights[c], p.utxoSpendable[c]
 		u.row[3], u.row[4] = copyZero, copyZero
-		u.row[5], u.row[6], u.row[7] = &p.utxoLeaves[c], &p.utxoFlags[c], &p.utxoUkeys[c]
-		u.row[8], u.row[9] = &p.utxoTxids[c], &p.utxoScripts[c]
+		u.row[5], u.row[6], u.row[7] = p.utxoLeaves[c], p.utxoFlags[c], p.utxoUkeys[c]
+		u.row[8], u.row[9] = p.utxoTxids[c], p.utxoScripts[c]
 
 		if u.withLane {
 			u.row[10] = lanePos
