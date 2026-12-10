@@ -2,11 +2,54 @@ package utxoset
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo/pruner"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 )
+
+// dropStandalonePartition reports whether this call removed the table. The optional
+// follow-up runs atomically with a successful drop, and still runs if a peer dropped
+// the table first.
+func (s *Store) dropStandalonePartition(ctx context.Context, name, followUp string) (bool, error) {
+	ddl := fmt.Sprintf("DROP TABLE %s", name)
+	if followUp == "" {
+		_, err := s.pool.Exec(ctx, ddl)
+		return err == nil, ignoreUndefinedTable(err)
+	}
+
+	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
+	if err != nil {
+		return false, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if _, err := tx.Exec(ctx, ddl); err != nil {
+		if ignoreUndefinedTable(err) != nil {
+			return false, err
+		}
+		_ = tx.Rollback(ctx)
+		_, err = s.pool.Exec(ctx, followUp)
+		return false, err
+	}
+
+	if _, err := tx.Exec(ctx, followUp); err != nil {
+		return false, err
+	}
+
+	return true, tx.Commit(ctx)
+}
+
+func ignoreUndefinedTable(err error) error {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "42P01" {
+		return nil
+	}
+	return err
+}
 
 // journalPruner drops what has aged out, and reads nothing to decide it.
 //

@@ -231,8 +231,12 @@ func (s *Store) dropTxBodyWindowsBelow(ctx context.Context, height uint32) (int,
 			// DROP. Nothing to detach, just finish the job.
 		}
 
-		if _, err := s.pool.Exec(ctx, fmt.Sprintf(`DROP TABLE IF EXISTS %s`, w.name)); err != nil {
+		removed, err := s.dropStandalonePartition(ctx, w.name, "")
+		if err != nil {
 			return dropped, errors.NewStorageError("[utxoset] drop tx_body partition %s", w.name, err)
+		}
+		if !removed {
+			continue
 		}
 
 		dropped++

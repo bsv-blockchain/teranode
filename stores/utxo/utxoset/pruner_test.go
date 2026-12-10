@@ -11,6 +11,46 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestStandalonePartitionDropReportsOnlyRemoval(t *testing.T) {
+	s, ctx := newTestStore(t)
+
+	for _, name := range []string{"tx_body_w999999", "spend_journal_999999"} {
+		t.Run(name, func(t *testing.T) {
+			_, err := s.pool.Exec(ctx, "CREATE TABLE "+name+" (id integer)")
+			require.NoError(t, err)
+
+			type result struct {
+				removed bool
+				err     error
+			}
+			start := make(chan struct{})
+			results := make(chan result, 2)
+			for i := 0; i < 2; i++ {
+				go func() {
+					<-start
+					removed, err := s.dropStandalonePartition(ctx, name, "")
+					results <- result{removed, err}
+				}()
+			}
+			close(start)
+
+			removedCount := 0
+			for i := 0; i < 2; i++ {
+				got := <-results
+				require.NoError(t, got.err)
+				if got.removed {
+					removedCount++
+				}
+			}
+			require.Equal(t, 1, removedCount)
+
+			removed, err := s.dropStandalonePartition(ctx, name, "")
+			require.NoError(t, err)
+			require.False(t, removed)
+		})
+	}
+}
+
 // TestPrunerServiceContract covers what the pruner service must satisfy for the daemon to
 // boot at all, separately from what it reclaims.
 //

@@ -485,8 +485,12 @@ func (s *Store) dropSpendJournalPartitionsBelow(ctx context.Context, height uint
 			// and its DROP. Nothing to detach, just finish the job.
 		}
 
-		if _, err := s.pool.Exec(ctx, fmt.Sprintf(`DROP TABLE IF EXISTS %s`, l.name)); err != nil {
+		removed, err := s.dropStandalonePartition(ctx, l.name, "")
+		if err != nil {
 			return dropped, errors.NewStorageError("[utxoset] drop leaf %s", l.name, err)
+		}
+		if !removed {
+			continue
 		}
 
 		dropped++
