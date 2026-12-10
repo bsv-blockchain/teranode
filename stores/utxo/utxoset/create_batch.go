@@ -1173,33 +1173,66 @@ func (s *Store) copyBodiesAndUTXOs(ctx context.Context, dbTx pgx.Tx, p *createPl
 		cols = utxoCopyLaneColumns
 	}
 
-	utxos := make([][]any, 0, len(p.utxoTxids))
-
-	for c, id := range p.utxoTxids {
-		lanePos, ok := lanes[string(id)]
-		if !ok {
-			continue
-		}
-
-		row := []any{p.utxoSats[c], p.utxoHeights[c], p.utxoSpendable[c], int32(0), int32(0),
-			p.utxoLeaves[c], p.utxoFlags[c], p.utxoUkeys[c], id, p.utxoScripts[c]}
-		if s.laneCoinColumn {
-			row = append(row, lanePos)
-		}
-
-		utxos = append(utxos, row)
-	}
-
-	if len(utxos) == 0 {
-		return nil
-	}
-
-	if _, err := dbTx.CopyFrom(ctx, pgx.Identifier{"utxo"}, cols, pgx.CopyFromRows(utxos)); err != nil {
+	src := newUTXOCopySource(p, lanes, s.laneCoinColumn)
+	if _, err := dbTx.CopyFrom(ctx, pgx.Identifier{"utxo"}, cols, src); err != nil {
 		return errors.NewStorageError("[utxoset][Create] copy utxos", err)
 	}
 
 	return nil
 }
+
+// copyZero is the unconfirmed sentinel a new UTXO's mined_height and block_id carry, boxed once.
+var copyZero any = int32(0)
+
+// utxoCopySource feeds the COPY of a plan's UTXOs straight from the plan's arrays, skipping the
+// outputs of transactions the claim did not take. Each row holds pointers into the arrays in one
+// reused slice, so an output costs no allocation; pgx encodes a row before it asks for the next.
+type utxoCopySource struct {
+	p        *createPlan
+	lanes    map[string]any
+	withLane bool
+	next     int
+	row      []any
+}
+
+func newUTXOCopySource(p *createPlan, lanes map[string]any, withLane bool) *utxoCopySource {
+	n := len(utxoCopyColumns)
+	if withLane {
+		n = len(utxoCopyLaneColumns)
+	}
+
+	return &utxoCopySource{p: p, lanes: lanes, withLane: withLane, row: make([]any, n)}
+}
+
+func (u *utxoCopySource) Next() bool {
+	for u.next < len(u.p.utxoTxids) {
+		c := u.next
+		u.next++
+
+		lanePos, ok := u.lanes[string(u.p.utxoTxids[c])]
+		if !ok {
+			continue
+		}
+
+		p := u.p
+		u.row[0], u.row[1], u.row[2] = &p.utxoSats[c], &p.utxoHeights[c], &p.utxoSpendable[c]
+		u.row[3], u.row[4] = copyZero, copyZero
+		u.row[5], u.row[6], u.row[7] = &p.utxoLeaves[c], &p.utxoFlags[c], &p.utxoUkeys[c]
+		u.row[8], u.row[9] = &p.utxoTxids[c], &p.utxoScripts[c]
+
+		if u.withLane {
+			u.row[10] = lanePos
+		}
+
+		return true
+	}
+
+	return false
+}
+
+func (u *utxoCopySource) Values() ([]any, error) { return u.row, nil }
+
+func (u *utxoCopySource) Err() error { return nil }
 
 // runMinedPlan claims the block-path half of a plan on the containment table.
 //

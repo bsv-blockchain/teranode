@@ -270,3 +270,46 @@ func TestConcurrentCreateBatchesClaimEachTransactionOnce(t *testing.T) {
 	require.Equal(t, 32, countRows(t, s, ctx, "tx_body"))
 	require.Equal(t, 64, countRows(t, s, ctx, "utxo"))
 }
+
+// TestUTXOCopySourceAllocatesNothingPerOutput pins that the UTXO COPY reads the plan's arrays in
+// place: walking a source over many outputs must not allocate per output once it exists.
+func TestUTXOCopySourceAllocatesNothingPerOutput(t *testing.T) {
+	const outputs = 256
+
+	p := &createPlan{}
+	lanes := map[string]any{}
+
+	for c := range outputs {
+		id := []byte{byte(c), byte(c >> 8)}
+		lanes[string(id)] = int64(c + 1)
+		p.utxoTxids = append(p.utxoTxids, id)
+		p.utxoSats = append(p.utxoSats, int64(c))
+		p.utxoHeights = append(p.utxoHeights, int32(c))     //nolint:gosec // a small test index
+		p.utxoSpendable = append(p.utxoSpendable, int32(c)) //nolint:gosec // a small test index
+		p.utxoLeaves = append(p.utxoLeaves, int16(c%64))    //nolint:gosec // a small test index
+		p.utxoFlags = append(p.utxoFlags, 0)
+		p.utxoUkeys = append(p.utxoUkeys, [16]byte{byte(c)})
+		p.utxoScripts = append(p.utxoScripts, []byte{0x51})
+	}
+
+	for _, withLane := range []bool{false, true} {
+		src := newUTXOCopySource(p, lanes, withLane)
+		rows, wrongRow := 0, 0
+
+		allocs := testing.AllocsPerRun(4, func() {
+			src.next = 0
+			for src.Next() {
+				vals, _ := src.Values()
+				if vals[0] != any(&p.utxoSats[rows%outputs]) {
+					wrongRow++
+				}
+				rows++
+			}
+		})
+
+		// A per-output allocation would be at least 256 a walk; the race detector adds a few of its own.
+		require.Less(t, allocs, float64(outputs)/4, "lane=%v: walking the source allocated per output", withLane)
+		require.Equal(t, 5*outputs, rows, "lane=%v: every claimed output must be a row", withLane)
+		require.Zero(t, wrongRow, "lane=%v: a row must point into the plan's arrays", withLane)
+	}
+}

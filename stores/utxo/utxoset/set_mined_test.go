@@ -526,8 +526,7 @@ func TestSetMinedMultiWritesContainmentRowsByCopy(t *testing.T) {
 }
 
 // TestMinedCopyFallsBackWhenTheCopyCollides plants the block's containment row between the mine's
-// probe and its COPY, as a racing mine of the same block or a block-path create can. The row is
-// still there on the rerun, which must absorb it and still clear the marker. A hash listed twice
+// probe and its COPY: the rerun must absorb it and still clear the marker. A hash listed twice
 // must reach the COPY once, with no fallback.
 func TestMinedCopyFallsBackWhenTheCopyCollides(t *testing.T) {
 	for _, collide := range []bool{true, false} {
