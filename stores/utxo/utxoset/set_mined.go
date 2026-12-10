@@ -455,13 +455,13 @@ func (s *Store) answerMinedLongAgo(ctx context.Context, missing []chainhash.Hash
 //     still orders the locks within each.
 //   - The containment row and the cleared marker of one transaction still commit together, in
 //     that transaction's leaf.
-//   - A call was never all-or-nothing for a block. Every caller splits its transactions into
-//     calls of a configured size, several at once: block validation's setTxMined, quick validation
-//     and its heal through SetMinedMultiChunked, and repair_unmined. A leaf that commits while
-//     another fails leaves the state one call committing while another fails already left, which
-//     each caller already recovers from, and a retry inserts no containment row twice. Each leaf
-//     takes the fence lock and reads the fence itself, so a leaf below a raised fence is judged by
-//     the same rules as a call.
+//   - A call was never all-or-nothing for a block. Every caller splits a large set of
+//     transactions into calls of a configured size, each its own transaction: block validation's
+//     setTxMined, quick validation and its heal through SetMinedMultiChunked, and repair_unmined.
+//     A leaf that commits while another fails leaves the state one call committing while a later
+//     one fails already left, which each caller already recovers from, and a retry inserts no
+//     containment row twice. Each leaf takes the fence lock and reads the fence itself, so a leaf
+//     below a raised fence is judged by the same rules as a call.
 func (s *Store) recordMinedByLeaf(ctx context.Context, txids [][]byte, info utxo.MinedBlockInfo, floor int32,
 	wantLanes bool) (map[chainhash.Hash][]uint32, map[chainhash.Hash]uint64, map[chainhash.Hash]struct{}, error) {
 	type leafResult struct {
