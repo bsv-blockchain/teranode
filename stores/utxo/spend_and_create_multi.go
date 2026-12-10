@@ -727,14 +727,6 @@ func (l *listLanes) created(i int, ok bool) {
 	}
 }
 
-// unwritten records that transaction i's record, written by the first wave, was removed since, so
-// settle counts its position as burned.
-func (l *listLanes) unwritten(i int) {
-	if l != nil {
-		l.wrote[i] = false
-	}
-}
-
 // position is the lane position the list took for transaction i, lane.None without list lanes.
 func (l *listLanes) position(i int) uint64 {
 	if l == nil {

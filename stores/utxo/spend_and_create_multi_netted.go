@@ -105,8 +105,9 @@ const (
 //
 // A chained transaction that fails, and its chained descendants, keep their records unfinished, as a
 // crash leaves them, with the spends that landed. The caller's fallback spends the same inputs again,
-// which finishes a record whose spends all land; one refused by a double spend is settled as
-// conflicting (SettleRefusedUnfinished), which gives its spends back. A
+// which finishes a record whose spends all land. One refused by a double spend is settled as
+// conflicting (SettleRefusedUnfinished), and one refused for any other reason is released
+// (ReleaseRefusedUnfinished); both give its spends back. A
 // chained create that finds a record already there (a repeat of a list that stopped part-way, or a
 // record another path wrote) makes the chained part of the list go level by level instead, with
 // every input spent: a parent is finished at its level before its children spend it. A transaction

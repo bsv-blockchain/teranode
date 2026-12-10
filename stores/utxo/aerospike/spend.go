@@ -1130,7 +1130,7 @@ func (s *Store) rollbackPartialSpends(tx *bt.Tx, result *spendCompletionResult, 
 	_, getErr := s.Get(rbCtx, tx.TxIDChainHash(), fields.Fee)
 
 	// A record in any state is a spender, an unfinished one (utxo.UnfinishedListWriter) included: a
-	// refused one is settled as conflicting, which gives its spends back.
+	// refused one gives its spends back, settled as conflicting or released.
 	decision := decideRollback(getErr)
 
 	if prometheusUtxoPartialSpendRollbacks != nil {

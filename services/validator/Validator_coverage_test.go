@@ -1510,10 +1510,9 @@ func hasV2HeaderSignature(value []byte) bool {
 	return buckets == 0 || buckets&(buckets-1) == 0
 }
 
-// The validator's conflicting create settles an unfinished record as conflicting against a real
-// Aerospike store, through the logger wrapper the factory adds, whoever refused it: a finished double
-// spend, an unfinished one that nothing will finish, or a conflicting parent. The settle gives back
-// any spend the record holds.
+// The validator's conflicting create settles an unfinished record on a real Aerospike store, through
+// the factory's logger wrapper, whoever refused it (a finished double spend, an unfinished one, a
+// conflicting parent), and gives back every spend the record holds.
 func TestValidator_CreateConflicting_UnfinishedRecordOnAerospike(t *testing.T) {
 	server := startAerospikeTestServer(t)
 

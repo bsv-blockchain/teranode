@@ -119,8 +119,6 @@ func TestPartialSpendRollbackSuppressedByCreatingParent(t *testing.T) {
 // the record, or a settle gives them back. A RequireParentOutputs call reverses the outputs it spent
 // fresh and keeps one the record already held, as on main.
 func TestPartialSpendRollbackUnderAnUnfinishedRecordReversesOnlyFreshSpends(t *testing.T) {
-	t.Parallel()
-
 	for _, tc := range []struct {
 		name string
 		// unfinished: CreateUnfinished wrote the record, else an external create still runs on it;
@@ -147,8 +145,6 @@ func TestPartialSpendRollbackUnderAnUnfinishedRecordReversesOnlyFreshSpends(t *t
 			unfinished := tc.unfinished
 
 			t.Run(fmt.Sprintf("%s, %s", tc.name, mode.name), func(t *testing.T) {
-				t.Parallel()
-
 				logger := ulogger.NewErrorTestLogger(t)
 				tSettings := test.CreateBaseTestSettings(t)
 
