@@ -72,9 +72,8 @@ until a run without --reopen completes a segment again. Do not run an older buil
 conversion is complete: at off it does not read the conversion record, and at shadow it rejects
 the empty segment and fails to start.
 
-Each write to the conversion record waits about 30 seconds for the segment lock (a try already
-running then may still take it), then stops within a few more seconds, naming the holder when it
-can read it and saying so when it cannot. Run the command again once the holder has finished: it resumes from what it
+Each write to the conversion record waits at most 30 seconds for the segment lock, then up to 5
+seconds to name the holder. Run the command again once the holder has finished: it resumes from what it
 recorded. --reopen fails with a conflict if another conversion run or reopen recorded the segment
 it was about to record.
 

@@ -436,7 +436,9 @@ func TestLaneSegmentWritesGiveUpOnAHeldLock(t *testing.T) {
 	t.Cleanup(func() { laneSegmentLockWait = orig })
 
 	runLaneHandoutTests(t, "segment lock", func(t *testing.T, s *SQL) {
-		ctx := t.Context()
+		// Bounded, so a write that ignored laneSegmentLockWait fails here instead of hanging.
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+		defer cancel()
 		seg := testSegment(1, 1_000_001, 1_000_003, 1_000_003)
 		block := lane.ConversionBlock{Seq: 0, BlockID: 700_000, Height: 700_000, First: 1_000_001, Count: 3}
 
@@ -465,21 +467,6 @@ func TestLaneSegmentWritesGiveUpOnAHeldLock(t *testing.T) {
 		complete, err := s.LaneConversionComplete(ctx, 1)
 		require.NoError(t, err)
 		require.True(t, complete)
-
-		if s.engine != util.Postgres {
-			return
-		}
-
-		// A lock try that stalls is cut off after the wait and its grace, not left to the caller.
-		origTry, origGrace := laneSegmentTryLockSQL, laneSegmentLockGrace
-		laneSegmentTryLockSQL = `SELECT pg_try_advisory_xact_lock($1, $2) FROM pg_sleep(10)`
-		laneSegmentLockGrace = 200 * time.Millisecond
-
-		defer func() { laneSegmentTryLockSQL, laneSegmentLockGrace = origTry, origGrace }()
-
-		start := time.Now()
-		require.ErrorContains(t, s.InsertLaneConversionSegment(ctx, testSegment(2, 1_000_004, 1_000_004, 1_000_004)), "could not be identified")
-		require.Less(t, time.Since(start), 5*time.Second)
 	})
 }
 

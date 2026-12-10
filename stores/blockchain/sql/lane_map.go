@@ -188,16 +188,6 @@ func (s *SQL) lockLaneWrite(ctx context.Context, tx *sql.Tx, class int32, key ui
 // var so a test can shorten it.
 var laneSegmentLockWait = 30 * time.Second
 
-// laneSegmentLockPoll is how often a waiting segment write tries the lock again.
-const laneSegmentLockPoll = 20 * time.Millisecond
-
-// laneSegmentLockGrace is how long past the wait a lock try already running may take. A var so a
-// test can shorten it.
-var laneSegmentLockGrace = 5 * time.Second
-
-// laneSegmentTryLockSQL tries the segment advisory lock once. A var so a test can make it stall.
-var laneSegmentTryLockSQL = `SELECT pg_try_advisory_xact_lock($1, $2)`
-
 // lockLaneSegmentProcess takes laneWriteMu for a conversion segment write on SQLite, before its
 // transaction begins, waiting at most laneSegmentLockWait; on Postgres it does nothing, and
 // lockLaneSegmentTx takes the lock inside the transaction.
@@ -219,54 +209,26 @@ func (s *SQL) lockLaneSegmentProcess(ctx context.Context) (func(), error) {
 	return release, nil
 }
 
-// lockLaneSegmentTx takes the conversion segment advisory lock for the rest of tx on Postgres. It
-// starts no try after laneSegmentLockWait; a try already running then may still take the lock
-// within laneSegmentLockGrace. When the wait runs out it tries to name the holder within 5 seconds,
-// and reports an unidentified holder when it cannot. On SQLite the
-// caller holds laneWriteMu instead (lockLaneSegmentProcess).
-func (s *SQL) lockLaneSegmentTx(ctx context.Context, tx *sql.Tx) error {
+// lockLaneSegmentTx takes the conversion segment advisory lock for the rest of tx on Postgres, waiting
+// at most laneSegmentLockWait, and reports whether that wait ran out. On SQLite the caller holds
+// laneWriteMu instead (lockLaneSegmentProcess).
+func (s *SQL) lockLaneSegmentTx(ctx context.Context, tx *sql.Tx) (bool, error) {
 	if s.engine != util.Postgres {
-		return nil
+		return false, nil
 	}
 
-	deadline := time.Now().Add(laneSegmentLockWait)
-
-	waitCtx, cancel := context.WithDeadline(ctx, deadline)
+	waitCtx, cancel := context.WithTimeout(ctx, laneSegmentLockWait)
 	defer cancel()
 
-	// Each try returns at once, so a try still running at the wait's deadline gets
-	// laneSegmentLockGrace more: cut off, it would break the transaction the holder lookup reads in.
-	// A try that stalls past that ends the wait too.
-	tryCtx, cancelTry := context.WithDeadline(ctx, deadline.Add(laneSegmentLockGrace))
-	defer cancelTry()
-
-	ticker := time.NewTicker(laneSegmentLockPoll)
-	defer ticker.Stop()
-
-	for {
-		if waitCtx.Err() != nil {
-			return laneSegmentLockError(ctx, laneSegmentLockHolder(ctx, tx), waitCtx.Err())
+	if _, err := tx.ExecContext(waitCtx, `SELECT pg_advisory_xact_lock($1, $2)`, laneSegmentLockClass, int32(0)); err != nil {
+		if ctx.Err() == nil && waitCtx.Err() != nil {
+			return true, waitCtx.Err()
 		}
 
-		var got bool
-		if err := tx.QueryRowContext(tryCtx, laneSegmentTryLockSQL, laneSegmentLockClass, int32(0)).Scan(&got); err != nil {
-			if ctx.Err() == nil && tryCtx.Err() != nil {
-				return laneSegmentLockError(ctx, "a holder that could not be identified, since the lock query itself did not return", tryCtx.Err())
-			}
-
-			return storageTxError(err, "take the lane conversion lock")
-		}
-
-		if got {
-			return nil
-		}
-
-		select {
-		case <-waitCtx.Done():
-			return laneSegmentLockError(ctx, laneSegmentLockHolder(ctx, tx), waitCtx.Err())
-		case <-ticker.C:
-		}
+		return false, storageTxError(err, "take the lane conversion lock")
 	}
+
+	return false, nil
 }
 
 // laneSegmentLockError is the error of a segment write that gave up waiting for the lock. A caller
@@ -280,9 +242,9 @@ func laneSegmentLockError(ctx context.Context, holder string, err error) error {
 }
 
 // laneSegmentLockHolder describes the Postgres session holding the segment advisory lock, from
-// pg_locks and pg_stat_activity, read in the waiting write's own transaction so it needs no second
-// connection. It never fails: a holder it cannot read in 5 seconds is named as unidentified.
-func laneSegmentLockHolder(ctx context.Context, tx *sql.Tx) string {
+// pg_locks and pg_stat_activity on a connection of its own, within 5 seconds. It never fails: a
+// holder it cannot read in that time, an exhausted pool included, is named as unidentified.
+func (s *SQL) laneSegmentLockHolder(ctx context.Context) string {
 	readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
@@ -291,7 +253,7 @@ func laneSegmentLockHolder(ctx context.Context, tx *sql.Tx) string {
 		app, addr, state, from string
 	)
 
-	err := tx.QueryRowContext(readCtx, `
+	err := s.db.QueryRowContext(readCtx, `
 		SELECT a.pid, coalesce(a.application_name, ''), coalesce(host(a.client_addr), 'local'), coalesce(a.state, ''), coalesce(to_char(a.xact_start, 'YYYY-MM-DD HH24:MI:SS TZ'), '')
 		FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
 		WHERE l.locktype = 'advisory' AND l.granted AND l.classid = $1 AND l.objid = $2 AND l.objsubid = 2
@@ -1297,7 +1259,15 @@ func (s *SQL) inSegmentTx(ctx context.Context, what string, fn func(tx *sql.Tx) 
 
 	defer func() { _ = tx.Rollback() }()
 
-	if err = s.lockLaneSegmentTx(ctx, tx); err != nil {
+	timedOut, err := s.lockLaneSegmentTx(ctx, tx)
+	if timedOut {
+		// Roll back first, so the holder lookup can have this transaction's connection.
+		_ = tx.Rollback()
+
+		return laneSegmentLockError(ctx, s.laneSegmentLockHolder(ctx), err)
+	}
+
+	if err != nil {
 		return err
 	}
 
