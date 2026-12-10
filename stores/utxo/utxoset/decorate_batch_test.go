@@ -3,10 +3,13 @@ package utxoset
 import (
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/stretchr/testify/require"
 )
 
@@ -152,6 +155,157 @@ func TestSetLockedContainmentStatementNeverScansItsTable(t *testing.T) {
 		if strings.HasPrefix(n.RelationName, "tx_mined") {
 			require.NotEqual(t, "Seq Scan", n.NodeType, "seq scan of %s", n.RelationName)
 			require.NotEqual(t, "Parallel Seq Scan", n.NodeType, "seq scan of %s", n.RelationName)
+		}
+	})
+}
+
+// LockUnmined locks a transaction only while its identity row carries the unmined marker. A mine
+// clears the marker before it releases locks, so a lock racing it never leaves a mined transaction
+// locked, whichever commits first.
+func TestLockUnmined(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newTestStore(t)
+
+	create := func(t *testing.T) *bt.Tx {
+		t.Helper()
+
+		tx := mkTx(t, 2, 5_000+uint64(time.Now().UnixNano()%1_000)) //nolint:gosec // a distinct amount
+		_, err := s.Create(ctx, tx, 700_100)
+		require.NoError(t, err)
+
+		return tx
+	}
+
+	mine := func(t *testing.T, tx *bt.Tx, longest bool) {
+		t.Helper()
+
+		_, err := s.SetMinedMulti(ctx, []*chainhash.Hash{tx.TxIDChainHash()},
+			utxo.MinedBlockInfo{BlockID: 42, BlockHeight: 700_101, OnLongestChain: longest})
+		require.NoError(t, err)
+	}
+
+	locked := func(t *testing.T, tx *bt.Tx) bool {
+		t.Helper()
+
+		got, err := s.Get(ctx, tx.TxIDChainHash(), fields.Locked)
+		require.NoError(t, err)
+
+		return got.Locked
+	}
+
+	lockUnmined := func(t *testing.T, tx *bt.Tx) []chainhash.Hash {
+		t.Helper()
+
+		got, err := s.LockUnmined(ctx, []chainhash.Hash{*tx.TxIDChainHash()})
+		require.NoError(t, err)
+
+		return got
+	}
+
+	t.Run("unmined is locked, then a mine releases it", func(t *testing.T) {
+		tx := create(t)
+
+		require.Equal(t, []chainhash.Hash{*tx.TxIDChainHash()}, lockUnmined(t, tx))
+		require.True(t, locked(t, tx))
+
+		mine(t, tx, true)
+		require.False(t, locked(t, tx))
+	})
+
+	t.Run("mined on the longest chain is skipped", func(t *testing.T) {
+		tx := create(t)
+		mine(t, tx, true)
+
+		require.Empty(t, lockUnmined(t, tx))
+		require.False(t, locked(t, tx))
+	})
+
+	t.Run("mined on a fork only is locked", func(t *testing.T) {
+		tx := create(t)
+		mine(t, tx, false)
+
+		require.Len(t, lockUnmined(t, tx), 1)
+		require.True(t, locked(t, tx))
+	})
+
+	t.Run("not stored is skipped", func(t *testing.T) {
+		got, err := s.LockUnmined(ctx, []chainhash.Hash{chainhash.HashH([]byte("absent"))})
+		require.NoError(t, err)
+		require.Empty(t, got)
+	})
+
+	t.Run("a lock during a mine waits for it and skips", func(t *testing.T) {
+		tx := create(t)
+
+		done := make(chan []chainhash.Hash, 1)
+
+		s.minedReleaseHook = func() {
+			go func() {
+				got, err := s.LockUnmined(ctx, []chainhash.Hash{*tx.TxIDChainHash()})
+				if err != nil {
+					got = []chainhash.Hash{{}}
+				}
+
+				done <- got
+			}()
+
+			// the lock either waits on the row the mine holds, or finishes before the mine commits
+			require.Eventually(t, func() bool {
+				if len(done) != 0 {
+					return true
+				}
+
+				var waiting int
+				require.NoError(t, s.pool.QueryRow(ctx,
+					`SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%off_chain_since IS NOT NULL%FOR UPDATE%'`).Scan(&waiting))
+
+				return waiting != 0
+			}, 5*time.Second, 5*time.Millisecond)
+		}
+
+		t.Cleanup(func() { s.minedReleaseHook = nil })
+
+		mine(t, tx, true)
+		s.minedReleaseHook = nil
+
+		require.Empty(t, <-done, "the lock skips the transaction the mine cleared")
+		require.False(t, locked(t, tx), "a mined transaction is not left locked")
+	})
+}
+
+// BenchmarkLockUnmined compares the conditional lock with what it replaced: a lock, then a read of
+// every record's mined state.
+func BenchmarkLockUnmined(b *testing.B) {
+	s, ctx := benchStore(b)
+
+	hashes := make([]chainhash.Hash, 100)
+
+	for i := range hashes {
+		tx := benchTx(2)
+		_, err := s.Create(ctx, tx, 700_100)
+		require.NoError(b, err)
+
+		hashes[i] = *tx.TxIDChainHash()
+	}
+
+	b.Run("lock then read", func(b *testing.B) {
+		for b.Loop() {
+			require.NoError(b, s.SetLocked(ctx, hashes, true))
+
+			items := make([]*utxo.UnresolvedMetaData, len(hashes))
+			for i := range hashes {
+				items[i] = &utxo.UnresolvedMetaData{Hash: hashes[i], Idx: i}
+			}
+
+			require.NoError(b, s.BatchDecorate(ctx, items, fields.BlockIDs, fields.UnminedSince))
+		}
+	})
+
+	b.Run("lock unmined", func(b *testing.B) {
+		for b.Loop() {
+			_, err := s.LockUnmined(ctx, hashes)
+			require.NoError(b, err)
 		}
 	})
 }

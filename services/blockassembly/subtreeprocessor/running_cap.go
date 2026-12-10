@@ -7,8 +7,6 @@ import (
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
-	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
-	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util/lane"
 )
 
@@ -334,30 +332,41 @@ func (stp *SubtreeProcessor) dropOverCap(ctx context.Context, roots []chainhash.
 		return
 	}
 
+	// The store locks only what the longest chain has not mined (LockUnmined), so a root a block
+	// mined meanwhile stays in the pool for that block's move to take, and its descendants with it.
+	roots, err := stp.utxoStore.LockUnmined(ctx, roots)
+	if err == nil && len(roots) == 0 {
+		return
+	}
+
+	if err != nil {
+		prometheusRunningCapLockFailures.Inc()
+		stp.logger.Warnf("[runningCap] locking the transactions over the cap failed, so they stay in the pool and the next block retries: %v", err)
+
+		return
+	}
+
+	// A descendant the store skipped was mined on the longest chain, so its block also mined the
+	// root; that block's move takes both, so it leaves the pool here but is not kept as dropped.
 	descendants := stp.inAssemblyDescendantsOf(roots, nil)
+
+	lockedDescendants, err := stp.utxoStore.LockUnmined(ctx, descendants)
+	if err != nil {
+		// What locked stays locked: every one of them is unmined, and over the cap or spending one
+		// that is. They stay in the pool, and the next block's walk finds them again.
+		prometheusRunningCapLockFailures.Inc()
+		stp.logger.Warnf("[runningCap] locking the %d pooled descendants of %d transactions over the cap failed, so they stay in the pool and the next block retries: %v", len(descendants), len(roots), err)
+
+		return
+	}
 
 	all := make([]chainhash.Hash, 0, len(roots)+len(descendants))
 	all = append(all, roots...)
 	all = append(all, descendants...)
 
-	mined, err := LockUnlessMined(ctx, stp.utxoStore, all)
-	if err == nil && len(mined) != 0 {
-		err = errors.NewProcessingError("%d of them were mined on the longest chain as the lock landed, the first %s", len(mined), mined[0])
-	}
-
-	if err != nil {
-		// The attempt is undone, so a mined record is not left locked and the rest stay in the pool
-		// as they were. The next block's walk finds the ones still over the cap.
-		prometheusRunningCapLockFailures.Inc()
-
-		if unlockErr := stp.utxoStore.SetLocked(ctx, all, false); unlockErr != nil {
-			stp.logger.Errorf("[runningCap] undoing the lock of %d transactions over the cap and %d pooled descendants failed: %v", len(roots), len(descendants), unlockErr)
-		}
-
-		stp.logger.Warnf("[runningCap] locking %d transactions over the cap and %d pooled descendants did not commit, so they stay in the pool and the next block retries: %v", len(roots), len(descendants), err)
-
-		return
-	}
+	kept := make([]chainhash.Hash, 0, len(roots)+len(lockedDescendants))
+	kept = append(kept, roots...)
+	kept = append(kept, lockedDescendants...)
 
 	if err := stp.removeTxsFromSubtrees(ctx, all); err != nil {
 		// They are locked, and kept as dropped below, so no child joins them; the reset rebuilds the
@@ -367,7 +376,7 @@ func (stp *SubtreeProcessor) dropOverCap(ctx context.Context, roots []chainhash.
 	}
 
 	stp.droppedMu.Lock()
-	for _, hash := range all {
+	for _, hash := range kept {
 		stp.recordCapDropLocked(hash, height, true)
 	}
 	stp.droppedMu.Unlock()
@@ -472,11 +481,7 @@ func (stp *SubtreeProcessor) lockPendingCapDrops(ctx context.Context) {
 		return
 	}
 
-	mined, err := LockUnlessMined(ctx, stp.utxoStore, pending)
-	if err == nil && len(mined) != 0 {
-		err = stp.utxoStore.SetLocked(ctx, mined, false)
-	}
-
+	locked, err := stp.utxoStore.LockUnmined(ctx, pending)
 	if err != nil {
 		prometheusRunningCapLockFailures.Inc()
 		stp.logger.Warnf("[runningCap] locking %d transactions kept out on arrival failed, the next dequeue or block retries: %v", len(pending), err)
@@ -487,8 +492,17 @@ func (stp *SubtreeProcessor) lockPendingCapDrops(ctx context.Context) {
 	stp.droppedMu.Lock()
 	defer stp.droppedMu.Unlock()
 
-	// one the longest chain has mined is unlocked and forgotten, as the block's move would forget it
-	for _, hash := range mined {
+	// one the store skipped, mined on the longest chain, is forgotten, as the block's move would
+	isLocked := make(map[chainhash.Hash]struct{}, len(locked))
+	for _, hash := range locked {
+		isLocked[hash] = struct{}{}
+	}
+
+	for _, hash := range pending {
+		if _, ok := isLocked[hash]; ok {
+			continue
+		}
+
 		if d, ok := stp.capDropped[hash]; ok {
 			delete(stp.capDropped, hash)
 			stp.capDroppedCount.Add(-1)
@@ -505,38 +519,6 @@ func (stp *SubtreeProcessor) lockPendingCapDrops(ctx context.Context) {
 			stp.capPendingLock--
 		}
 	}
-}
-
-// LockUnlessMined locks hashes, then reads them back and returns those a block on the longest chain
-// has mined. Block validation unlocks a record as it mines it, so a lock that lands just after would
-// hold a mined record's outputs; the caller unlocks those. A record the store does not have is not
-// mined. A read error returns with the locks in place.
-func LockUnlessMined(ctx context.Context, store utxostore.Store, hashes []chainhash.Hash) ([]chainhash.Hash, error) {
-	if err := store.SetLocked(ctx, hashes, true); err != nil {
-		return nil, err
-	}
-
-	items := make([]*utxostore.UnresolvedMetaData, len(hashes))
-	for i, hash := range hashes {
-		items[i] = &utxostore.UnresolvedMetaData{Hash: hash, Idx: i}
-	}
-
-	if err := store.BatchDecorate(ctx, items, fields.BlockIDs, fields.UnminedSince); err != nil {
-		return nil, err
-	}
-
-	var mined []chainhash.Hash
-
-	for _, item := range items {
-		switch {
-		case item.Err != nil && !errors.Is(item.Err, errors.ErrTxNotFound):
-			return nil, item.Err
-		case item.Err == nil && item.Data != nil && len(item.Data.BlockIDs) != 0 && item.Data.UnminedSince == 0:
-			mined = append(mined, item.Hash)
-		}
-	}
-
-	return mined, nil
 }
 
 // expireCapDrops forgets the dropped hashes kept for global_blockHeightRetention blocks by tip. One
@@ -593,6 +575,29 @@ func (stp *SubtreeProcessor) forgetMinedCapDrops(mined *SortedHashSet) map[chain
 	}
 
 	return forgotten
+}
+
+// releaseMinedCapDrops forgets the dropped hashes a block mines (forgetMinedCapDrops) and unlocks
+// them. A mine on the longest chain unlocks its records itself; this covers a fork block that a
+// reorg now puts on the longest chain, whose mark removes the unmined state without unlocking. It
+// runs before that mark, so a crash between the two leaves the record unlocked with its block on
+// the best chain, which the next reload marks.
+func (stp *SubtreeProcessor) releaseMinedCapDrops(ctx context.Context, mined *SortedHashSet) (map[chainhash.Hash]capDrop, error) {
+	forgotten := stp.forgetMinedCapDrops(mined)
+	if len(forgotten) == 0 {
+		return nil, nil
+	}
+
+	hashes := make([]chainhash.Hash, 0, len(forgotten))
+	for hash := range forgotten {
+		hashes = append(hashes, hash)
+	}
+
+	if err := stp.utxoStore.SetLocked(ctx, hashes, false); err != nil {
+		return forgotten, errors.NewProcessingError("[runningCap] unlocking %d dropped transactions the block mines", len(hashes), err)
+	}
+
+	return forgotten, nil
 }
 
 // restoreForgottenCapDrops puts back the dropped hashes a failed move forgot.

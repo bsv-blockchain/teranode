@@ -14,6 +14,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -40,22 +41,30 @@ func (c capReloadClient) LaneCap(_ context.Context, _ *chainhash.Hash, height ui
 type capPositionStore struct {
 	utxo.Store
 	positions map[chainhash.Hash]uint64
-	// mined are reported mined on the longest chain by the read after a lock
-	mined map[chainhash.Hash]bool
+	// mined are mined on the longest chain, so LockUnmined skips them; lockFail fails it
+	mined    map[chainhash.Hash]bool
+	lockFail error
 }
 
-func (s *capPositionStore) BatchDecorate(ctx context.Context, items []*utxo.UnresolvedMetaData, fieldNames ...fields.FieldName) error {
-	if err := s.Store.BatchDecorate(ctx, items, fieldNames...); err != nil {
-		return err
+// LockUnmined locks through the SQL store's SetLocked, which has no conditional lock.
+func (s *capPositionStore) LockUnmined(ctx context.Context, hashes []chainhash.Hash) ([]chainhash.Hash, error) {
+	if s.lockFail != nil {
+		return nil, s.lockFail
 	}
 
-	for _, item := range items {
-		if s.mined[item.Hash] && item.Data != nil {
-			item.Data.BlockIDs, item.Data.UnminedSince = []uint32{1}, 0
+	var unmined []chainhash.Hash
+
+	for _, hash := range hashes {
+		if !s.mined[hash] {
+			unmined = append(unmined, hash)
 		}
 	}
 
-	return nil
+	if err := s.Store.SetLocked(ctx, unmined, true); err != nil {
+		return nil, err
+	}
+
+	return unmined, nil
 }
 
 func (s *capPositionStore) GetUnminedTxIterator() (utxo.UnminedTxIterator, error) {
@@ -99,6 +108,24 @@ func createCapRecord(t *testing.T, store *capPositionStore, parent chainhash.Has
 	store.positions[*tx.TxIDChainHash()] = position
 
 	return *tx.TxIDChainHash()
+}
+
+// capDroppedSet reads the gauge of hashes the running cap keeps as dropped.
+func capDroppedSet(t *testing.T) float64 {
+	t.Helper()
+
+	families, err := prometheus.DefaultGatherer.Gather()
+	require.NoError(t, err)
+
+	for _, family := range families {
+		if family.GetName() == "teranode_subtreeprocessor_running_cap_dropped_set" {
+			return family.GetMetric()[0].GetGauge().GetValue()
+		}
+	}
+
+	require.Fail(t, "the dropped-set gauge is not registered")
+
+	return 0
 }
 
 func capRecordLocked(t *testing.T, store utxo.Store, hash chainhash.Hash) bool {
@@ -188,16 +215,44 @@ func TestRunningCapReloadCapReadFailure(t *testing.T) {
 
 // A record the reload would lock that the longest chain mines as the lock lands is unlocked again
 // and not kept as dropped.
-func TestRunningCapReloadUnlocksARecordMinedAsTheLockLands(t *testing.T) {
-	ba, utxoStore := newCapReloadTest(t, true, false, capReloadClient{})
+// The reload's lock skips a record a block mined as it landed, and a failed lock fails the load, which
+// the retry locks.
+func TestRunningCapReloadLock(t *testing.T) {
+	t.Run("a record mined as the lock lands is not locked or kept", func(t *testing.T) {
+		ba, utxoStore := newCapReloadTest(t, true, false, capReloadClient{})
 
-	stuck := createCapRecord(t, utxoStore, chainhash.HashH([]byte("stuck-parent")), 1, lane.Pack(3, 5), false)
-	utxoStore.mined = map[chainhash.Hash]bool{stuck: true}
+		stuck := createCapRecord(t, utxoStore, chainhash.HashH([]byte("stuck-parent")), 1, lane.Pack(3, 5), false)
+		other := createCapRecord(t, utxoStore, chainhash.HashH([]byte("other-parent")), 2, lane.Pack(3, 6), false)
+		utxoStore.mined = map[chainhash.Hash]bool{stuck: true}
+		locked := testutil.ToFloat64(prometheusReloadCap.WithLabelValues(reloadCapLocked, reloadCapSkipped))
 
-	require.NoError(t, ba.loadUnminedTransactions(t.Context(), false))
+		require.NoError(t, ba.loadUnminedTransactions(t.Context(), false))
 
-	require.False(t, capRecordLocked(t, utxoStore, stuck))
-	require.False(t, ba.subtreeProcessor.GetCurrentTxMap().Exists(stuck))
+		require.False(t, capRecordLocked(t, utxoStore, stuck))
+		require.True(t, capRecordLocked(t, utxoStore, other))
+		require.False(t, ba.subtreeProcessor.GetCurrentTxMap().Exists(stuck))
+		require.InDelta(t, 1, testutil.ToFloat64(prometheusReloadCap.WithLabelValues(reloadCapLocked, reloadCapSkipped))-locked, 0)
+		require.InDelta(t, 1, capDroppedSet(t), 0, "only the unmined record is kept as dropped")
+	})
+
+	t.Run("a failed lock fails the load, and the retry locks", func(t *testing.T) {
+		ba, utxoStore := newCapReloadTest(t, true, false, capReloadClient{})
+
+		stuck := createCapRecord(t, utxoStore, chainhash.HashH([]byte("stuck-parent")), 1, lane.Pack(3, 5), false)
+		utxoStore.lockFail = errors.NewStorageError("lock refused")
+
+		require.Error(t, ba.loadUnminedTransactions(t.Context(), false))
+		require.False(t, capRecordLocked(t, utxoStore, stuck))
+
+		utxoStore.lockFail = nil
+
+		locked := testutil.ToFloat64(prometheusReloadCap.WithLabelValues(reloadCapLocked, reloadCapSkipped))
+
+		require.NoError(t, ba.loadUnminedTransactions(t.Context(), false))
+		require.True(t, capRecordLocked(t, utxoStore, stuck))
+		require.False(t, ba.subtreeProcessor.GetCurrentTxMap().Exists(stuck))
+		require.InDelta(t, 1, testutil.ToFloat64(prometheusReloadCap.WithLabelValues(reloadCapLocked, reloadCapSkipped))-locked, 0)
+	})
 }
 
 // newCapReloadTest is a block assembler at shadow, strict or count-only, 100 blocks up, retention 10,

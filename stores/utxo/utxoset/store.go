@@ -192,6 +192,10 @@ type Store struct {
 	// Tests only.
 	stuckFlagReadHook func()
 
+	// minedReleaseHook, when set, runs in recordMined after its lock release, inside its
+	// transaction. Tests only.
+	minedReleaseHook func()
+
 	// utxoIndexDecider decides whether a utxo_pN_ukey index has bloated past the point
 	// worth a REINDEX CONCURRENTLY. New sets it to utxoIndexNeedsRebuild; it exists as a
 	// field, rather than the pruner calling that function directly, so a test can swap in a

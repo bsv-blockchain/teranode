@@ -1031,6 +1031,12 @@ type Store interface {
 	// SetLocked marks transactions as locked for spending.
 	SetLocked(ctx context.Context, txHashes []chainhash.Hash, value bool) error
 
+	// LockUnmined locks the transactions that are not mined on the longest chain, deciding per
+	// transaction in the same write, so a mine that lands first leaves the transaction unlocked.
+	// It returns the hashes it locked; one mined on the longest chain or not stored is skipped. A
+	// store that cannot decide it in the write returns an error and locks nothing.
+	LockUnmined(ctx context.Context, txHashes []chainhash.Hash) ([]chainhash.Hash, error)
+
 	// conflict-resolution write-ahead log (crash safety for ProcessConflicting /
 	// ReverseProcessConflicting — see #861)
 

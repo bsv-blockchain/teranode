@@ -119,6 +119,7 @@ var methodErrors = map[string]map[string]bool{
 	"ListScheduledDeletions":               {StoreBlockchain: true},
 	"LoadConflictRecovery":                 {StoreUTXO: true},
 	"LocateBlockHeaders":                   {StoreBlockchain: true, StoreBlockchainStore: true},
+	"LockUnmined":                          {StoreUTXO: true},
 	"MainChainBlockHashesByHeights":        {StoreBlockchainStore: true},
 	"MarkTransactionsOnLongestChain":       {StoreUTXO: true},
 	"NewestLaneFloors":                     {StoreBlockchain: true, StoreBlockchainStore: true},

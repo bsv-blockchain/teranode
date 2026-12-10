@@ -5,7 +5,6 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
-	"github.com/bsv-blockchain/teranode/services/blockassembly/subtreeprocessor"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/util/lane"
 )
@@ -264,21 +263,25 @@ func (b *BlockAssembler) finishReloadCap(ctx context.Context, r *reloadCap) erro
 	}
 
 	if len(r.toLock) > 0 {
-		// one the longest chain mined as the lock landed is unlocked and not kept as dropped
-		mined, err := subtreeprocessor.LockUnlessMined(ctx, b.utxoStore, r.toLock)
-		if err == nil && len(mined) != 0 {
-			err = b.utxoStore.SetLocked(ctx, mined, false)
-		}
-
+		// the store locks only what the longest chain has not mined; one mined since the read is not
+		// kept as dropped
+		locked, err := b.utxoStore.LockUnmined(ctx, r.toLock)
 		if err != nil {
 			return errors.NewProcessingError("[loadUnminedTransactions] locking %d records the running cap skips", len(r.toLock), err)
 		}
 
-		for _, hash := range mined {
-			delete(r.skipped, hash)
+		isLocked := make(map[chainhash.Hash]struct{}, len(locked))
+		for _, hash := range locked {
+			isLocked[hash] = struct{}{}
 		}
 
-		prometheusReloadCap.WithLabelValues(reloadCapLocked, reloadCapSkipped).Add(float64(len(r.toLock) - len(mined)))
+		for _, hash := range r.toLock {
+			if _, ok := isLocked[hash]; !ok {
+				delete(r.skipped, hash)
+			}
+		}
+
+		prometheusReloadCap.WithLabelValues(reloadCapLocked, reloadCapSkipped).Add(float64(len(locked)))
 	}
 
 	hashes := make([]chainhash.Hash, 0, len(r.skipped))
@@ -291,6 +294,21 @@ func (b *BlockAssembler) finishReloadCap(ctx context.Context, r *reloadCap) erro
 	b.logger.Infof("[loadUnminedTransactions] skipped %d records over the running cap at height %d and %d that spend one, locking %d of them", r.overCap, r.height, r.descendants, len(r.toLock))
 
 	return nil
+}
+
+// markMinedOnLongestChain marks records a block on the best chain contains as mined on the longest
+// chain. Under strict lane input it unlocks them first: the running cap may have locked one mined
+// only on a fork, and a reorg that then put that block on the best chain and stopped before its own
+// unlock (subtreeprocessor.releaseMinedCapDrops) left it locked with its unmined state set. The
+// mark removes that state without unlocking, so the unlock goes first.
+func (b *BlockAssembler) markMinedOnLongestChain(ctx context.Context, hashes []chainhash.Hash) error {
+	if b.settings != nil && b.settings.UtxoStore.LaneStrict() {
+		if err := b.utxoStore.SetLocked(ctx, hashes, false); err != nil {
+			return err
+		}
+	}
+
+	return b.utxoStore.MarkTransactionsOnLongestChain(ctx, hashes, true)
 }
 
 // UnminedAgeHeight is the height the running cap dates an unmined record from when only its legacy

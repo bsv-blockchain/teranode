@@ -562,26 +562,35 @@ func (s *Store) recordMined(ctx context.Context, txids [][]byte, info utxo.Mined
 
 	floor := s.lookupFloor()
 
-	// The lock goes first, so the containment rows inserted below copy an unlocked payload.
+	groups := leafGroups(txids)
+
+	// The marker is cleared before the lock is released. Clearing it takes the identity row's lock,
+	// so a LockUnmined that reads the marker either waits for this transaction and finds it clear,
+	// or wrote its lock first and has it released below.
+	if info.OnLongestChain {
+		for _, g := range groups {
+			if _, err := dbTx.Exec(ctx, clearMarkerSQL, g.leaf, g.txids); err != nil {
+				return false, errors.NewStorageError("[utxoset][SetMinedMulti] clear marker", err)
+			}
+		}
+	}
+
+	// The lock goes before the insert, so the containment rows inserted below copy an unlocked payload.
 	released, err := releaseLocksOnMine(ctx, dbTx, txids, floor)
 	if err != nil {
 		return false, err
 	}
 
-	for _, g := range leafGroups(txids) {
-		if insert {
+	if s.minedReleaseHook != nil {
+		s.minedReleaseHook()
+	}
+
+	if insert {
+		for _, g := range groups {
 			if _, err := dbTx.Exec(ctx, s.recordMinedForm(), g.leaf, g.txids,
 				int32(info.BlockHeight), int32(info.BlockID), int32(info.SubtreeIdx), floor); err != nil { //nolint:gosec // heights and ids fit
 				return false, errors.NewStorageError("[utxoset][SetMinedMulti] record mined", err)
 			}
-		}
-
-		if !info.OnLongestChain {
-			continue
-		}
-
-		if _, err := dbTx.Exec(ctx, clearMarkerSQL, g.leaf, g.txids); err != nil {
-			return false, errors.NewStorageError("[utxoset][SetMinedMulti] clear marker", err)
 		}
 	}
 

@@ -239,6 +239,79 @@ func (s *Store) SetLocked(ctx context.Context, txHashes []chainhash.Hash, value 
 	return s.setLockedDirect(ctx, txHashes, value)
 }
 
+// lockUnminedIdentSQL takes the row lock of each listed identity row that still carries the
+// unmined marker, and returns their transactions. A mine clears the marker before it releases the
+// lock, in one transaction (recordMined), so the two orders are: this waits for the mine and then
+// finds the marker clear, or the mine waits for this and then releases the lock this writes.
+const lockUnminedIdentSQL = `
+SELECT i.txid
+  FROM tx_ident i
+ WHERE i.leaf = $1::smallint
+   AND i.txid = ANY($2::bytea[])
+   AND i.off_chain_since IS NOT NULL
+   FOR UPDATE`
+
+// LockUnmined locks the listed transactions whose identity row carries the unmined marker, and
+// returns them. One with no identity row (mined and stamped, or not stored) or a clear marker is
+// skipped.
+func (s *Store) LockUnmined(ctx context.Context, txHashes []chainhash.Hash) ([]chainhash.Hash, error) {
+	if len(txHashes) == 0 {
+		return nil, nil
+	}
+
+	var locked []chainhash.Hash
+
+	err := withDeadlockRetry(ctx, "lock_unmined", func() error {
+		var err error
+
+		locked, err = s.lockUnminedOnce(ctx, txHashes)
+
+		return err
+	})
+
+	return locked, err
+}
+
+// lockUnminedOnce is one attempt of LockUnmined, in one database transaction.
+func (s *Store) lockUnminedOnce(ctx context.Context, txHashes []chainhash.Hash) ([]chainhash.Hash, error) {
+	txids := make([][]byte, len(txHashes))
+	for i := range txHashes {
+		txids[i] = txHashes[i][:]
+	}
+
+	dbTx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, errors.NewStorageError("[utxoset][LockUnmined] begin", err)
+	}
+
+	defer func() { _ = dbTx.Rollback(ctx) }()
+
+	var unmined []chainhash.Hash
+
+	for _, g := range leafGroups(txids) {
+		hashes, err := queryTxids(ctx, dbTx, lockUnminedIdentSQL, g.leaf, g.txids)
+		if err != nil {
+			return nil, errors.NewStorageError("[utxoset][LockUnmined] ident", err)
+		}
+
+		unmined = append(unmined, hashes...)
+	}
+
+	if len(unmined) == 0 {
+		return nil, nil
+	}
+
+	if err := s.setLockedIn(ctx, dbTx, unmined, true); err != nil {
+		return nil, err
+	}
+
+	if err := dbTx.Commit(ctx); err != nil {
+		return nil, errors.NewStorageError("[utxoset][LockUnmined] commit", err)
+	}
+
+	return unmined, nil
+}
+
 // setLockedDirect issues the update, and is what both the direct and the batched path end at.
 //
 // Two calls naming the same transactions, from concurrent lock batches, a direct caller or a

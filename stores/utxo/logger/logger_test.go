@@ -299,6 +299,13 @@ func (m *MockStore) SetLocked(ctx context.Context, txHashes []chainhash.Hash, se
 	return args.Error(0)
 }
 
+func (m *MockStore) LockUnmined(ctx context.Context, txHashes []chainhash.Hash) ([]chainhash.Hash, error) {
+	args := m.Called(ctx, txHashes)
+	locked, _ := args.Get(0).([]chainhash.Hash)
+
+	return locked, args.Error(1)
+}
+
 func (m *MockStore) BeginConflictIntent(ctx context.Context, intent utxo.ConflictIntent) error {
 	args := m.Called(ctx, intent)
 	return args.Error(0)

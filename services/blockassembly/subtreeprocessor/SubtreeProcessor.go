@@ -8840,13 +8840,18 @@ func (stp *SubtreeProcessor) moveForwardBlockDeferringDrain(ctx context.Context,
 		}()
 	}
 
-	// so are the running cap's: a mined drop's children may join the pool
-	if forgotten := stp.forgetMinedCapDrops(transactionMap); len(forgotten) != 0 {
+	// so are the running cap's, unlocked: a mined drop's children may join the pool
+	forgottenCap, capErr := stp.releaseMinedCapDrops(ctx, transactionMap)
+	if len(forgottenCap) != 0 {
 		defer func() {
 			if err != nil {
-				stp.restoreForgottenCapDrops(forgotten)
+				stp.restoreForgottenCapDrops(forgottenCap)
 			}
 		}()
+	}
+
+	if capErr != nil {
+		return nil, nil, nil, capErr
 	}
 
 	if stp.reorgForwardTxMapSubtrees != nil {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -17,8 +18,6 @@ import (
 	"github.com/bsv-blockchain/teranode/settings"
 	blob_memory "github.com/bsv-blockchain/teranode/stores/blob/memory"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
-	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
-	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
@@ -53,36 +52,44 @@ type capLockStore struct {
 	locked map[chainhash.Hash]bool
 	calls  int
 	fail   error
-	// mined are reported mined on the longest chain by the read after a lock; readFail fails it
-	mined    map[chainhash.Hash]bool
-	readFail error
-	itemFail error
+	// failAt fails only that call (counted from 1) while fail is set; 0 fails every call
+	failAt int
+	// lockFirst is how many hashes a failing LockUnmined locks before it fails, as a partial batch
+	lockFirst int
+	// mined are mined on the longest chain, so LockUnmined skips them
+	mined map[chainhash.Hash]bool
 }
 
-func (s *capLockStore) BatchDecorate(ctx context.Context, items []*utxo.UnresolvedMetaData, fieldNames ...fields.FieldName) error {
+func (s *capLockStore) failing() bool {
+	return s.fail != nil && (s.failAt == 0 || s.failAt == s.calls)
+}
+
+func (s *capLockStore) LockUnmined(_ context.Context, hashes []chainhash.Hash) ([]chainhash.Hash, error) {
 	s.mu.Lock()
-	readFail, itemFail, mined := s.readFail, s.itemFail, s.mined
-	s.mu.Unlock()
+	defer s.mu.Unlock()
 
-	if readFail != nil {
-		return readFail
-	}
+	s.calls++
 
-	if err := s.Store.BatchDecorate(ctx, items, fieldNames...); err != nil {
-		return err
-	}
-
-	for _, item := range items {
-		if mined[item.Hash] {
-			item.Data, item.Err = &meta.Data{BlockIDs: []uint32{1}}, nil
+	if s.failing() {
+		for _, hash := range hashes[:min(s.lockFirst, len(hashes))] {
+			s.locked[hash] = true
 		}
 
-		if itemFail != nil {
-			item.Err = itemFail
-		}
+		return nil, s.fail
 	}
 
-	return nil
+	var locked []chainhash.Hash
+
+	for _, hash := range hashes {
+		if s.mined[hash] {
+			continue
+		}
+
+		s.locked[hash] = true
+		locked = append(locked, hash)
+	}
+
+	return locked, nil
 }
 
 func (s *capLockStore) setMined(hash chainhash.Hash) {
@@ -103,27 +110,13 @@ func (s *capLockStore) clearMined() {
 	s.mined = nil
 }
 
-func (s *capLockStore) failReadWith(err error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	s.readFail = err
-}
-
-func (s *capLockStore) failRecordsWith(err error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	s.itemFail = err
-}
-
 func (s *capLockStore) SetLocked(_ context.Context, hashes []chainhash.Hash, value bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
 	s.calls++
 
-	if s.fail != nil {
+	if s.failing() {
 		return s.fail
 	}
 
@@ -152,7 +145,15 @@ func (s *capLockStore) failWith(err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	s.fail = err
+	s.fail, s.failAt, s.lockFirst = err, 0, 0
+}
+
+// failNextWith fails the nth lock call from now, after it locks lockFirst of its hashes.
+func (s *capLockStore) failNextWith(err error, nth, lockFirst int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.fail, s.failAt, s.lockFirst = err, s.calls+nth, lockFirst
 }
 
 // capFixture is a subtree processor at shadow, strict (the conversion finished) or count-only, on an
@@ -449,20 +450,23 @@ func TestRunningCapEmptyBlockWaitsForTheNextBlock(t *testing.T) {
 	require.True(t, f.store.isLocked(stuck))
 }
 
-// A lock that does not commit leaves the txs in the pool, unlocked, and the next block's walk finds and
-// drops them: the lock fails, the read after it fails, or a block mined one of them as the lock landed.
+// A lock that fails leaves the txs in the pool, what it locked still locked, and the next block's walk
+// drops them. A root a block mined as the lock landed is skipped by the store and stays in the pool.
 func TestRunningCapFailedLockKeepsTheTxsForTheNextBlock(t *testing.T) {
 	stuck, child := capTxHash("stuck"), capTxHash("child")
+	refused := errors.NewStorageError("lock refused")
 
 	for _, c := range []struct {
-		name string
-		fail func(f *capFixture)
-		mend func(f *capFixture)
+		name     string
+		fail     func(f *capFixture)
+		mend     func(f *capFixture)
+		failures float64
+		locked   []chainhash.Hash
 	}{
-		{"lock fails", func(f *capFixture) { f.store.failWith(errors.NewStorageError("lock refused")) }, func(f *capFixture) { f.store.failWith(nil) }},
-		{"read after the lock fails", func(f *capFixture) { f.store.failReadWith(errors.NewStorageError("read refused")) }, func(f *capFixture) { f.store.failReadWith(nil) }},
-		{"read after the lock fails for each record", func(f *capFixture) { f.store.failRecordsWith(errors.NewStorageError("record read refused")) }, func(f *capFixture) { f.store.failRecordsWith(nil) }},
-		{"mined as the lock landed", func(f *capFixture) { f.store.setMined(child) }, func(f *capFixture) { f.store.clearMined() }},
+		{"lock fails", func(f *capFixture) { f.store.failWith(refused) }, func(f *capFixture) { f.store.failWith(nil) }, 1, nil},
+		{"lock fails part way", func(f *capFixture) { f.store.failNextWith(refused, 1, 1) }, func(f *capFixture) { f.store.failWith(nil) }, 1, []chainhash.Hash{stuck}},
+		{"descendants' lock fails", func(f *capFixture) { f.store.failNextWith(refused, 2, 0) }, func(f *capFixture) { f.store.failWith(nil) }, 1, []chainhash.Hash{stuck}},
+		{"root mined as the lock landed", func(f *capFixture) { f.store.setMined(stuck) }, func(f *capFixture) { f.store.clearMined() }, 0, nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newCapFixture(t, true)
@@ -475,11 +479,10 @@ func TestRunningCapFailedLockKeepsTheTxsForTheNextBlock(t *testing.T) {
 
 			f.requireInPool(t, true, stuck, child)
 			require.Zero(t, f.stp.capDroppedCount.Load(), "nothing is dropped before its lock commits")
-			require.InDelta(t, 1, promtestutil.ToFloat64(prometheusRunningCapLockFailures)-failuresBefore, 0)
+			require.InDelta(t, c.failures, promtestutil.ToFloat64(prometheusRunningCapLockFailures)-failuresBefore, 0)
 
-			if c.name != "lock fails" {
-				require.False(t, f.store.isLocked(stuck), "the attempt is undone")
-				require.False(t, f.store.isLocked(child), "a mined record is not left locked")
+			for _, hash := range []chainhash.Hash{stuck, child} {
+				require.Equal(t, slices.Contains(c.locked, hash), f.store.isLocked(hash), "locked: %s", hash)
 			}
 
 			c.mend(f)
@@ -490,6 +493,22 @@ func TestRunningCapFailedLockKeepsTheTxsForTheNextBlock(t *testing.T) {
 			require.True(t, f.store.isLocked(child))
 		})
 	}
+}
+
+// A descendant the store skips, mined on the longest chain with its root, leaves the pool with the root
+// but is not kept as dropped.
+func TestRunningCapMinedDescendantIsNotKept(t *testing.T) {
+	f := newCapFixture(t, true)
+
+	stuck, child := capTxHash("stuck"), capTxHash("child")
+	f.pool(t, capTx{stuck, capTxHash("stuck-parent"), capOverPosition}, capTx{child, stuck, capFreshPosition})
+	f.store.setMined(child)
+
+	f.moveForward(t, f.block(t, capTestTip, 2, capTxHash("mined-1")))
+
+	f.requireInPool(t, false, stuck, child)
+	require.Contains(t, f.stp.capDropped, stuck)
+	require.NotContains(t, f.stp.capDropped, child)
 }
 
 // An arrival over the cap (a lost handoff retried late) is kept out, and so is any later arrival
@@ -524,7 +543,7 @@ func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) 
 		f.store.setMined(lateChild)
 		f.stp.lockPendingCapDrops(t.Context())
 		require.Zero(t, f.stp.capPendingLock)
-		require.False(t, f.store.isLocked(lateChild), "one mined as the lock landed is unlocked")
+		require.False(t, f.store.isLocked(lateChild), "one mined as the lock landed is not locked")
 		require.NotContains(t, f.stp.capDropped, lateChild, "and forgotten")
 
 		for _, hash := range []chainhash.Hash{late, grandchild, orphan} {
@@ -563,7 +582,8 @@ func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) 
 	})
 }
 
-// A block that mines a dropped hash takes it out of the set, so a later child is admitted.
+// A block that mines a dropped hash takes it out of the set and unlocks it, so a later child is
+// admitted.
 func TestRunningCapMinedDroppedParentReleasesItsChildren(t *testing.T) {
 	f := newCapFixture(t, true)
 
@@ -571,8 +591,10 @@ func TestRunningCapMinedDroppedParentReleasesItsChildren(t *testing.T) {
 	f.stp.RecordReloadCap(capTestTip, f.testCap(), []chainhash.Hash{dropped})
 
 	require.Empty(t, f.filter(capTx{capTxHash("early-child"), dropped, capFreshPosition}))
+	require.NoError(t, f.store.SetLocked(t.Context(), []chainhash.Hash{dropped}, true))
 
 	f.moveForward(t, f.block(t, capTestTip, 2, dropped))
+	require.False(t, f.store.isLocked(dropped), "the block's move unlocks it")
 
 	child := capTxHash("child")
 	require.Equal(t, []chainhash.Hash{child}, f.filter(capTx{child, dropped, capFreshPosition + 1}),
@@ -714,25 +736,39 @@ func TestRunningCapClearedByReorgAndReset(t *testing.T) {
 	}
 }
 
-// A move that fails after forgetting the drops its block mines puts them back.
+// A block that mines a dropped hash forgets and unlocks it. A failed unlock fails the move, which
+// puts the forgotten hashes back.
 func TestRunningCapFailedMoveRestoresForgottenDrops(t *testing.T) {
 	f := newCapFixture(t, true)
 
 	mined, kept := capTxHash("mined"), capTxHash("kept")
 	f.stp.RecordReloadCap(capTestTip, f.testCap(), []chainhash.Hash{mined, kept})
+	require.NoError(t, f.store.SetLocked(t.Context(), []chainhash.Hash{mined, kept}, true))
 
 	set := NewSortedHashSet(1)
 	require.NoError(t, set.Put(mined))
 	require.NoError(t, set.Freeze(1))
 
-	forgotten := f.stp.forgetMinedCapDrops(set)
+	f.store.failWith(errors.NewStorageError("unlock refused"))
+
+	forgotten, err := f.stp.releaseMinedCapDrops(t.Context(), set)
+	require.Error(t, err, "a failed unlock fails the move")
 	require.Contains(t, forgotten, mined)
 	require.NotContains(t, f.stp.capDropped, mined)
-	require.Contains(t, f.stp.capDropped, kept)
 
 	f.stp.restoreForgottenCapDrops(forgotten)
 	require.Contains(t, f.stp.capDropped, mined)
 	require.Equal(t, int64(2), f.stp.capDroppedCount.Load())
+
+	f.store.failWith(nil)
+
+	forgotten, err = f.stp.releaseMinedCapDrops(t.Context(), set)
+	require.NoError(t, err)
+	require.Contains(t, forgotten, mined)
+	require.NotContains(t, f.stp.capDropped, mined)
+	require.Contains(t, f.stp.capDropped, kept)
+	require.False(t, f.store.isLocked(mined), "a block that mines a dropped hash unlocks it")
+	require.True(t, f.store.isLocked(kept))
 }
 
 // A tx the walk found over the cap that has left the pool since, by a conflict removal for one, is

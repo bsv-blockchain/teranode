@@ -4714,7 +4714,7 @@ func (b *BlockAssembler) fixUnminedSinceInconsistencies(ctx context.Context) err
 
 	if len(markAsMinedOnLongestChain) > 0 {
 		markStart := time.Now()
-		if err = b.utxoStore.MarkTransactionsOnLongestChain(ctx, markAsMinedOnLongestChain, true); err != nil {
+		if err = b.markMinedOnLongestChain(ctx, markAsMinedOnLongestChain); err != nil {
 			return errors.NewProcessingError(errMarkingTxsMined, err)
 		}
 		b.logger.Infof("[fixUnminedSinceInconsistencies] fixed %d inconsistent transactions in %s",
@@ -5121,7 +5121,7 @@ func (b *BlockAssembler) loadUnminedTransactions(ctx context.Context, isReload b
 	// The performance impact is minimal since the list is usually empty when data is correct
 	if len(markAsMinedOnLongestChain) > 0 {
 		markStart := time.Now()
-		if err = b.utxoStore.MarkTransactionsOnLongestChain(ctx, markAsMinedOnLongestChain, true); err != nil {
+		if err = b.markMinedOnLongestChain(ctx, markAsMinedOnLongestChain); err != nil {
 			return errors.NewProcessingError(errMarkingTxsMined, err)
 		}
 		prometheusBlockAssemblerMarkTransactionsTime.Observe(time.Since(markStart).Seconds())
@@ -6109,7 +6109,7 @@ func (b *BlockAssembler) loadUnminedSorted(ctx context.Context, it utxo.UnminedT
 	// Fix data inconsistencies
 	if len(markAsMinedOnLongestChain) > 0 {
 		markStart := time.Now()
-		if err = b.utxoStore.MarkTransactionsOnLongestChain(ctx, markAsMinedOnLongestChain, true); err != nil {
+		if err = b.markMinedOnLongestChain(ctx, markAsMinedOnLongestChain); err != nil {
 			return errors.NewProcessingError(errMarkingTxsMined, err)
 		}
 		prometheusBlockAssemblerMarkTransactionsTime.Observe(time.Since(markStart).Seconds())

@@ -391,6 +391,13 @@ func (s *Store) SetLocked(ctx context.Context, txHashes []chainhash.Hash, setVal
 	return err
 }
 
+func (s *Store) LockUnmined(ctx context.Context, txHashes []chainhash.Hash) ([]chainhash.Hash, error) {
+	locked, err := s.store.LockUnmined(ctx, txHashes)
+	s.logger.Debugf("[UTXOStore][logger][LockUnmined] txHashes %v locked %d err %v : %s", txHashes, len(locked), err, caller())
+
+	return locked, err
+}
+
 func (s *Store) BeginConflictIntent(ctx context.Context, intent utxo.ConflictIntent) error {
 	err := s.store.BeginConflictIntent(ctx, intent)
 	s.logger.Debugf("[UTXOStore][logger][BeginConflictIntent] kind %s height %d hashes %v err %v : %s", intent.Kind, intent.BlockHeight, intent.TxHashes, err, caller())
