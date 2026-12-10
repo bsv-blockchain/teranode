@@ -128,10 +128,10 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 		return results, err
 	}
 
-	// Every spend of the list refuses a missing parent output: an unfinished record of the spender
-	// may already exist, and must not be read as proof of an earlier spend.
-	// Each is marked a list spend, so a failed call's rollback leaves spends another writer may
-	// finish the record on.
+	// Every spend of the three rounds refuses a missing parent output: an unfinished record of the
+	// spender may already exist, and must not be read as proof of an earlier spend. Each is marked a
+	// list spend, so a failed call's rollback leaves spends another writer may finish the record on.
+	// The tail written level by level afterwards (nettedTail) is spent without either.
 	requireParentOutputs := withListSpend()
 	spendFlags := list.Options.IgnoreFlags
 	spendFlags.RequireParentOutputs = true
