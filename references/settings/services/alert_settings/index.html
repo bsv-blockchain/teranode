@@ -5921,6 +5921,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#startup-requirement" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Startup Requirement
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#network-specific-behavior" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -6936,6 +6947,17 @@
 </li>
       
         <li class="md-nav__item">
+  <a href="#startup-requirement" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Startup Requirement
+      
+    </span>
+  </a>
+  
+</li>
+      
+        <li class="md-nav__item">
   <a href="#network-specific-behavior" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -7250,8 +7272,41 @@
 <td>alert_p2p_dht_mode</td>
 <td>Kademlia DHT mode: <code>client</code> or <code>server</code></td>
 </tr>
+<tr>
+<td>HealthAddress</td>
+<td>string</td>
+<td>""</td>
+<td>alert_healthAddress</td>
+<td>Health listener URL (<code>http://host:port</code>) of a separately run alert service; the blockchain service polls <code>/health/alert</code> there before it starts</td>
+</tr>
+<tr>
+<td>StartupTimeout</td>
+<td>time.Duration</td>
+<td>5m</td>
+<td>alert_startupTimeout</td>
+<td>How long the blockchain service waits for <code>alert_healthAddress</code> before it fails to start</td>
+</tr>
 </tbody>
 </table>
+<h2 id="startup-requirement">Startup Requirement<a class="headerlink" href="#startup-requirement" title="Permanent link">&para;</a></h2>
+<p>With <code>blockchain_requireAlertSystem = true</code> (the default), the daemon checks the alert system before it
+starts the blockchain service:</p>
+<ul>
+<li>If the alert service runs in the same process (<code>-alert=1</code> or <code>startAlert</code>), the check passes.</li>
+<li>Otherwise <code>alert_healthAddress</code> must be set, to the alert process's health listener with no path. The
+  daemon polls <code>/health/alert</code> on it every 2s until it answers 200. If the address is unset or invalid, or
+  the alert system does not answer within <code>alert_startupTimeout</code>, the blockchain service and the process
+  fail to start.</li>
+</ul>
+<p><code>/health/alert</code> answers 200 only in a process that runs the alert service, once that service has loaded
+its network config and genesis keys and opened and migrated <code>alert_store</code>. It does this before it
+connects to the blockchain service, so a separate alert process can answer while the blockchain service
+waits for it. Every other Teranode process answers 503 there. The check does not wait for the alert
+service's readiness, which depends on the blockchain service. It proves the alert service started, not
+that it is synced with the alert network.</p>
+<p><code>/health/liveness</code> and <code>/health/readiness</code> answer 503 while a process's services are starting. A
+blockchain process waits there for up to <code>alert_startupTimeout</code>, so its liveness probe must allow for that
+wait (a startupProbe, or <code>failureThreshold × periodSeconds</code> above it), or the orchestrator restarts it.</p>
 <h2 id="network-specific-behavior">Network-Specific Behavior<a class="headerlink" href="#network-specific-behavior" title="Permanent link">&para;</a></h2>
 <p><strong>Alert Network Defaults:</strong></p>
 <p><code>GenesisKeys</code>, <code>ProtocolID</code> and <code>TopicName</code> are empty in <code>settings.conf</code>. Each empty setting is

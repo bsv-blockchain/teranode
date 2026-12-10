@@ -7303,6 +7303,13 @@
 <td>— (group)</td>
 <td>PostgreSQL connection pool settings, configured with the <code>blockchain_postgres_*</code> keys below</td>
 </tr>
+<tr>
+<td>RequireAlertSystem</td>
+<td>bool</td>
+<td>true (<code>false</code> for <code>docker</code>/<code>dev.system.test</code>/<code>operator</code>)</td>
+<td>blockchain_requireAlertSystem</td>
+<td>The blockchain service does not start unless the alert service runs in the same process or answers on <code>alert_healthAddress</code> (see <a href="../alert_settings/#startup-requirement">Alert settings</a>)</td>
+</tr>
 </tbody>
 </table>
 <p><strong>Configured RUNNING:</strong> on a checkpointed network, use only with a pre-seeded
