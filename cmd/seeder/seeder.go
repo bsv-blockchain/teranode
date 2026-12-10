@@ -47,6 +47,7 @@ import (
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/pkg/urlutil"
 	"github.com/bsv-blockchain/teranode/services/blockassembly"
+	blockchainsvc "github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/utxopersister"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
@@ -288,6 +289,14 @@ func Seeder(logger ulogger.Logger, appSettings *settings.Settings, inputDir stri
 		defer func() {
 			_ = blockchainStore.Close(context.Background())
 		}()
+
+		// At off the import writes records without lane positions, which a completed conversion
+		// would vouch for at the next start at shadow.
+		if !skipUTXOs && appSettings.UtxoStore.LaneMigration == settings.LaneMigrationOff {
+			if err = blockchainsvc.RefuseOffAfterLaneConversion(ctx, blockchainStore, "the seeder"); err != nil {
+				return err
+			}
+		}
 	}
 
 	// At shadow the UTXO pass writes lane state to the blockchain store, and at off it clears the

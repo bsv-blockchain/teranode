@@ -116,8 +116,10 @@ func (d *Stores) GetUtxoStore(ctx context.Context, logger ulogger.Logger,
 	}
 
 	// A process that reads lane input decides whether it is strict, including one that creates no
-	// records and so takes no lane lease, such as legacy with a remote validator.
-	if appSettings.UtxoStore.LaneMigration.Stamps() && !d.skipLaneStrict {
+	// records and so takes no lane lease, such as legacy with a remote validator. At off, a process
+	// that creates records checks the conversion is not complete.
+	if (appSettings.UtxoStore.LaneMigration.Stamps() && !d.skipLaneStrict) ||
+		(appSettings.UtxoStore.LaneMigration == settings.LaneMigrationOff && !d.skipLaneLease) {
 		if err := d.decideLaneStrict(ctx, logger, appSettings); err != nil {
 			if closeErr := store.Close(ctx); closeErr != nil {
 				logger.Warnf("[lane] could not close the UTXO store after failing to decide strict lane input: %v", closeErr)
@@ -252,10 +254,27 @@ func closeLaneStrictClient(logger ulogger.Logger, client blockchain.ClientI) {
 // conversion segment is complete, since their readers judge mined state from lane positions that
 // only a completed conversion vouches for. A process that cannot read the record does not start,
 // because guessing lenient would let input without positions through after conversion.
+//
+// At off a process refuses to start while the newest segment is complete: it would create records
+// without lane positions, and a later start at shadow would trust the completion over them. One that
+// cannot read the record starts, so a node at off does not depend on the blockchain service's answer.
 func (d *Stores) decideLaneStrict(ctx context.Context, logger ulogger.Logger, appSettings *settings.Settings) error {
 	step := appSettings.UtxoStore.LaneMigration
 
 	switch step {
+	case settings.LaneMigrationOff:
+		finished, err := laneConversionFinished(ctx, d, logger, appSettings)
+		if err != nil {
+			logger.Warnf("[lane] could not read whether the historical lane conversion has finished; starting at off: %v", err)
+			return nil
+		}
+
+		if finished {
+			return blockchain.OffAfterLaneConversionError("this process")
+		}
+
+		return nil
+
 	case settings.LaneMigrationShadow, settings.LaneMigrationRows, settings.LaneMigrationLanes:
 		finished, err := laneConversionFinished(ctx, d, logger, appSettings)
 		if err != nil {
