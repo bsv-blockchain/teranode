@@ -3917,8 +3917,8 @@ func (u *BlockValidation) markBlockAsInvalid(ctx context.Context, block *model.B
 //
 // Reading the store is best effort: a failed read gives the label the parent's state alone gives.
 func (u *BlockValidation) floaterReason(ctx context.Context, block *model.Block, err error) string {
-	var missing *model.MissingParentError
-	if !errors.As(err, &missing) {
+	missing, ok := model.MissingParentFrom(err)
+	if !ok {
 		return "floater: parent not in block and not on chain: " + err.Error()
 	}
 

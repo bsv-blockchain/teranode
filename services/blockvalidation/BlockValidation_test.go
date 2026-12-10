@@ -5608,10 +5608,7 @@ func TestFloaterReasonFallsBackToTheParentsState(t *testing.T) {
 	block := &model.Block{Header: &model.BlockHeader{HashPrevBlock: tSettings.ChainCfgParams.GenesisHash, HashMerkleRoot: &chainhash.Hash{}}}
 
 	missingErr := func(unmined bool) error {
-		err := errors.NewBlockIncompleteError("parent missing")
-		err.SetWrappedErr(&model.MissingParentError{TxHash: *childTx.TxIDChainHash(), ParentTxHash: *parentTx.TxIDChainHash(), ParentUnmined: unmined})
-
-		return err
+		return model.NewMissingParentIncompleteError(*childTx.TxIDChainHash(), *parentTx.TxIDChainHash(), unmined, "parent %s of %s missing")
 	}
 
 	for _, tc := range []struct {
