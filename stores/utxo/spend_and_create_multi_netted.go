@@ -121,7 +121,8 @@ const (
 // conflicting (SettleRefusedUnfinished), and one refused at an immature, frozen or hash-mismatched
 // input is released (ReleaseRefusedUnfinished); both give its spends back. A chained transaction a
 // release deleted while this call wrote for it has those writes given back (ReverseMissing), and on
-// the level path one whose parent failed is released. A
+// the level path one whose ancestor in the list was refused at such an input is released; after
+// any other failure of its parent it stays unfinished for the fallback. A
 // chained create that finds a record already there (a repeat of a list that stopped part-way, or a
 // record another path wrote) makes the chained part of the list go level by level instead, with
 // every input spent: a parent is finished at its level before its children spend it. A transaction
@@ -521,9 +522,10 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 	// On the level path a chained transaction whose parent in the list failed is never written, as on
 	// main, but this call created its record unfinished. Nothing claims an output of the failed parent
 	// for it, so that parent's release would not find it. When an ancestor in the list was refused at an
-	// input that refuses every writer (RefusedForEveryWriter), no writer can finish the record, so it is
-	// released here, with anything an earlier stopped run left it holding. After any other failure
-	// another list may still finish it, so it is left for the fallback.
+	// immature, frozen or hash-mismatched input (RefusedForEveryWriter), it is released here, with
+	// anything an earlier stopped run left it holding. A writer at a height where that coinbase has
+	// matured can race the release, as a writer can race main's rollback of a refused transaction.
+	// After any other failure another list may still finish it, so it is left for the fallback.
 	if levelMode {
 		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bound)
 		doomed := make([]bool, len(txs))
@@ -794,8 +796,8 @@ func levelResult(md *meta.Data, spends []*Spend, err error) SpendAndCreateMultiR
 
 // RefusedForEveryWriter reports whether one of spends was refused at an immature coinbase output, a
 // frozen output or a hash mismatch. None depends on which writer spends, for writers that take each
-// input's previous output from the store. A double spend is left out, because the spender it met may
-// be provisional.
+// input's previous output from the store, though an immature refusal depends on the height and a
+// frozen one on the time. A double spend is left out, because the spender it met may be provisional.
 func RefusedForEveryWriter(spends []*Spend) bool {
 	for _, spend := range spends {
 		if spend == nil || spend.Err == nil {
