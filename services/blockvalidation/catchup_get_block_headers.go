@@ -491,7 +491,7 @@ func (u *Server) catchupGetBlockHeaders(ctx context.Context, blockUpTo *model.Bl
 				}
 				stoppedOnCap = true
 				stopReason = fmt.Sprintf("Memory limit reached (%d headers)", maxAccumulatedHeaders)
-				if windowEndsAtCheckpoint {
+				if windowEndsAtCheckpoint && startsAtLocator {
 					stopReason = fmt.Sprintf("Reached the next checkpoint (%d headers)", maxAccumulatedHeaders)
 				}
 				break

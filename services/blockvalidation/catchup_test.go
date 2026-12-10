@@ -158,8 +158,6 @@ func TestCatchupGetBlockHeaders(t *testing.T) {
 		suite.MockBlockchain.On("GetBlockHeaders", mock.Anything, mock.Anything, mock.Anything).
 			Return([]*model.BlockHeader{bestBlockHeader}, []*model.BlockHeaderMeta{{Height: 0, ID: 0}}, nil).Maybe()
 
-		// Mock GetBlockExists for any header to return false
-
 		httpmock.ActivateNonDefault(util.HTTPClient())
 		defer httpmock.DeactivateAndReset()
 
@@ -3647,7 +3645,6 @@ func TestCatchupHeaderWindow_EndsAtTheCheckpointFromOurLocator(t *testing.T) {
 		suite.MockBlockchain.On("GetBestBlockHeader", mock.Anything).Return(w.tip, &model.BlockHeaderMeta{Height: 12, ID: 12}, nil)
 		suite.MockBlockchain.On("GetBlockLocator", mock.Anything, w.tip.Hash(), uint32(12)).Return(w.locator, nil)
 		suite.MockBlockchain.On("GetBlockExists", mock.Anything, target.Header.Hash()).Return(false, nil)
-		suite.MockBlockchain.On("GetBlockExists", mock.Anything, mock.Anything).Return(false, nil).Maybe()
 		suite.MockUTXOStore.On("GetBlockHeight").Return(uint32(12))
 
 		var headerBytes []byte

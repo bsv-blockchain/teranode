@@ -11,6 +11,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/services/blockvalidation/catchup"
 	"github.com/bsv-blockchain/teranode/services/blockvalidation/testhelpers"
 	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
@@ -223,10 +224,9 @@ func TestNettedRoute_ReleaseCatchupLockScoresTheRefusals(t *testing.T) {
 	})
 }
 
-// Below the checkpoint, on a netting store and on Aerospike alike, the header window ends at the
-// next checkpoint (10, then 30), and with our tip on the peer's chain catch-up quick validates every
-// block in it. A peer whose tip stops short of 30 still sends its blocks to full validation on
-// Aerospike, not to a refusal.
+// Below the checkpoint, on a netting store and on Aerospike, the header window ends at the next
+// checkpoint (10, then 30), which a peer must serve. A peer whose tip stops short of 30 still
+// sends its blocks to full validation on Aerospike, not to a refusal.
 func TestCatchupWindow_HeaderWindowEndsAtTheNextCheckpoint(t *testing.T) {
 	bv, recorder, cleanup := newNetRangeHarness(t, "netted_route_header_window", 65536)
 	defer cleanup()
@@ -429,10 +429,13 @@ func TestCatchupWindow_HeaderWindowEndsAtTheNextCheckpoint(t *testing.T) {
 		bv.utxoStore, u.utxoStore = store, store
 		require.NoError(t, store.SetBlockHeight(9))
 
+		u.peerCircuitBreakers = catchup.NewPeerCircuitBreakers(catchup.DefaultCircuitBreakerConfig())
 		result, _, err := u.catchupGetBlockHeaders(t.Context(), target, "other-peer-id", "http://other-peer")
 		require.True(t, errors.Is(err, errors.ErrNetworkInvalidResponse), "%T: %v", store, err)
 		require.Equal(t, "Checkpoint violation", result.StopReason)
 		require.Len(t, result.Headers, 22, "%T: blocks 9 and 10, then 11\" to 30\"", store)
+		_, failures, _, _ := u.peerCircuitBreakers.GetBreaker("other-peer-id").GetStats()
+		require.Equal(t, 1, failures, "%T: the refusal counts against the peer's circuit breaker", store)
 
 		result, _, err = u.catchupGetBlockHeaders(t.Context(), &model.Block{Header: other[19].Header, Height: 30}, "short-peer-id", "http://short-peer")
 		require.True(t, errors.Is(err, errors.ErrNetworkInvalidResponse), "%T: a list that ends on the checkpoint's height without the cap: %v", store, err)

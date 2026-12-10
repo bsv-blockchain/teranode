@@ -996,15 +996,19 @@ func TestCatchup_NoMinedSetChurnOnRejectedFork(t *testing.T) {
 		require.NotZero(t, blockFetches(), "an equal-work fork must reach the block fetch")
 	})
 
-	// Each offered header adds 2 work: the checkpoint prefix has 208, the
-	// announced target has 210, and the local tip has either 212 or 206.
+	// Each offered header adds 2 work: the prefix through 104 has 208, the announced target has
+	// 210, and the local tip has 212, 208 or 206. A prefix cut by the header setting, not by
+	// the checkpoint, still clears as before.
 	for _, tc := range []struct {
 		name           string
 		extraLocalWork int64
+		settingCap     bool
 		wantClear      bool
 	}{
 		{name: "GenuineCheckpointPrefixWithLessWorkDoesNotClearMinedSet", extraLocalWork: 6},
+		{name: "GenuineCheckpointPrefixWithEqualWorkClearsMinedSet", extraLocalWork: 2, wantClear: true},
 		{name: "GenuineCheckpointPrefixWithMoreWorkClearsMinedSet", extraLocalWork: 0, wantClear: true},
+		{name: "SettingCappedPrefixWithLessWorkClearsMinedSet", extraLocalWork: 6, settingCap: true, wantClear: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server, mockBlockchainClient, targetBlock, cleanup, ancestorHeader, forkHeaders := buildForkScenarioWithHeaders(t, 100, 103, tc.extraLocalWork)
@@ -1025,7 +1029,10 @@ func TestCatchup_NoMinedSetChurnOnRejectedFork(t *testing.T) {
 			params := *server.settings.ChainCfgParams
 			params.Checkpoints = []chaincfg.Checkpoint{{Height: 104, Hash: forkHeaders[3].Hash()}}
 			server.settings.ChainCfgParams = &params
-			server.settings.BlockValidation.QuickValidateBelowCheckpoint = true
+			server.settings.BlockValidation.QuickValidateBelowCheckpoint = !tc.settingCap
+			if tc.settingCap {
+				server.settings.BlockValidation.CatchupMaxAccumulatedHeaders = 5
+			}
 			server.settings.BlockValidation.SecretMiningThreshold = 50
 
 			// Record the most blocks fetched at any mined_set clear: every clear must come first.
