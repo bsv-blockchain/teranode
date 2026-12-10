@@ -7,6 +7,7 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
@@ -46,8 +47,10 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		// queueDrainsDuringRead has the workers take the blocks ahead while the tip is read, before
 		// the tip has moved.
 		queueDrainsDuringRead bool
-		permanent             bool
-		wantDAH               uint32
+		// headerMissesTarget serves a header whose hash misses its own target.
+		headerMissesTarget bool
+		permanent          bool
+		wantDAH            uint32
 	}{
 		{name: "files stored before the block is queued", claimedHeight: blockHeight, wantDAH: reachDAH},
 		{name: "a failed best-height read keeps the arrival height", claimedHeight: blockHeight, bestHeightFails: true, wantDAH: arrivalDAH},
@@ -57,6 +60,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		{name: "a claimed height of 0 is not trusted", claimedHeight: 0, wantDAH: reachDAH},
 		{name: "a claimed height below the true one is not trusted", claimedHeight: 1, wantDAH: reachDAH},
 		{name: "a claimed height past what the queue can hold is not trusted", claimedHeight: 1_000_000, wantDAH: reachDAH},
+		{name: "a header that misses its target keeps the arrival height", claimedHeight: blockHeight, headerMissesTarget: true, wantDAH: arrivalDAH},
 		{name: "a permanent file stays permanent", claimedHeight: blockHeight, permanent: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -94,6 +98,17 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 
 			if tt.storeFails {
 				s.subtreeStore = failingSetDAHStore{Store: fileStore, calls: &setDAHCalls}
+			}
+
+			if tt.headerMissesTarget {
+				header := *block.Header
+				for met, _, _ := header.HasMetTargetDifficulty(); met; met, _, _ = header.HasMetTargetDifficulty() {
+					header.Nonce++
+				}
+
+				var err error
+				block, err = model.NewBlock(&header, block.CoinbaseTx, nil, block.TransactionCount, block.SizeInBytes, 0, 0)
+				require.NoError(t, err)
 			}
 
 			subtreeHash := chainhash.HashH([]byte("block 417's subtree"))
@@ -150,12 +165,18 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		})
 	}
 
-	t.Run("the queue's reach stops at the highest height", func(t *testing.T) {
+	t.Run("the keep height stops at the highest height", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
 		s, _, _ := newProcessBlockFoundHarness(ctx, t)
-		require.Equal(t, ^uint32(0), s.queueReach(^uint32(0)-1, 0))
+		s.settings.GlobalBlockHeightRetention = retention
+		s.settings.SubtreeValidation.BlockHeightRetentionAdjustment = 0
+		s.settings.BlockValidation.MaxParallelForks = workers
+
+		require.Equal(t, ^uint32(0)-6, s.queuedKeepHeight(^uint32(0)-20, 0))
+		require.Equal(t, ^uint32(0), s.queuedKeepHeight(^uint32(0)-10, 0), "retention past the cap must not wrap")
+		require.Equal(t, ^uint32(0), s.queuedKeepHeight(^uint32(0)-1, 0))
 	})
 }
 

@@ -7,6 +7,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
+	"github.com/bsv-blockchain/teranode/services/blockvalidation/catchup"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	"golang.org/x/sync/errgroup"
 )
@@ -39,6 +40,14 @@ func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block
 		return
 	}
 
+	// The announcement path checks only the header's hash, so a header that misses the network's
+	// proof-of-work limit or its own target gets no keep. One that passes costs difficulty 1.
+	if err := catchup.ValidateHeaderProofOfWork(block.Header, u.settings.ChainCfgParams); err != nil {
+		u.logger.Warnf("[keepQueuedBlockSubtrees][%s] did not keep the queued block's subtree files: %v", block.Hash().String(), err)
+
+		return
+	}
+
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), keepSubtreeFilesTimeout)
 	defer cancel()
 
@@ -53,7 +62,7 @@ func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block
 		return
 	}
 
-	dah := u.queueReach(bestHeight, queued) + u.settings.GetSubtreeValidationBlockHeightRetention()
+	dah := u.queuedKeepHeight(bestHeight, queued)
 
 	var (
 		mu      sync.Mutex
@@ -112,19 +121,21 @@ func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block
 	}
 }
 
-// queueReach is the highest height a queued block can have: the best height plus the queued
-// blocks and every block a worker is validating. A queued block's own height is the peer's claim,
-// unchecked until validation, so its files are kept until the queue's reach instead.
-func (u *Server) queueReach(bestHeight uint32, queued int) uint32 {
+// queuedKeepHeight is the delete-at height for a queued block's subtree files: the highest height
+// a queued block can have (the best height plus the queued blocks and every block a worker is
+// validating) plus retention, capped at the largest height. A queued block's own height is the
+// peer's claim, unchecked until validation, so its files are kept until the queue's reach instead.
+func (u *Server) queuedKeepHeight(bestHeight uint32, queued int) uint32 {
 	workers := u.settings.BlockValidation.MaxParallelForks
 	if workers <= 0 {
 		workers = 4
 	}
 
-	reach := uint64(bestHeight) + uint64(queued) + uint64(workers) // #nosec G115 -- a queue length is never negative
-	if reach > uint64(^uint32(0)) {
-		reach = uint64(^uint32(0))
+	height := uint64(bestHeight) + uint64(queued) + uint64(workers) + // #nosec G115 -- a queue length is never negative
+		uint64(u.settings.GetSubtreeValidationBlockHeightRetention())
+	if height > uint64(^uint32(0)) {
+		height = uint64(^uint32(0))
 	}
 
-	return uint32(reach) // #nosec G115 -- capped to the uint32 range above
+	return uint32(height) // #nosec G115 -- capped to the uint32 range above
 }
