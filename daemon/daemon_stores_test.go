@@ -937,7 +937,8 @@ func emptyConversionBlockchainStore(t *testing.T) blockchainstore.Store {
 
 // At rows and lanes a process starts only once the newest conversion segment is complete, read
 // the same way shadow reads it; shadow starts either way and is strict only after completion; off
-// starts only before completion, or when the record cannot be read.
+// starts only before completion, reading the record again until a read succeeds, or when the
+// service predates the conversion.
 func TestDecideLaneStrictRefusesRowsBeforeTheConversion(t *testing.T) {
 	orig, origRetry := laneConversionFinished, laneConversionReadRetry
 	t.Cleanup(func() { laneConversionFinished, laneConversionReadRetry = orig, origRetry })

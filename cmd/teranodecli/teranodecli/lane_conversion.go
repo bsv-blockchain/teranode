@@ -63,9 +63,9 @@ stops before the scan, as a run without it does.
 
 At utxostore_laneMigration=off, a teranode process that creates records, and the seeder and
 seedimport, refuse to start when they read the newest segment as complete, since they would create
-records without lane positions. A teranode process that cannot read it tries again until the
-blockchain service answers, and counts a service too old to have the call as not converted; the
-seeder and seedimport stop. --reopen records an empty segment above a
+records without lane positions. A teranode process that cannot read it tries again every 2 seconds,
+whatever the error, until a read succeeds, and counts a service too old to have the call as not
+converted; the seeder and seedimport stop. --reopen records an empty segment above a
 complete newest one and leaves it unfinished, with no scan; it needs --manifest unless --dry-run.
 Every process then reads the conversion as not finished: off may start, and shadow is not strict
 until a run without --reopen completes a segment again. Do not run an older build on a store whose

@@ -297,9 +297,9 @@ func (d *Stores) decideLaneStrict(ctx context.Context, logger ulogger.Logger, ap
 var laneConversionReadRetry = 2 * time.Second
 
 // readLaneConversionAtOff reads whether the historical lane conversion has finished for a process at
-// off, again every laneConversionReadRetry until the blockchain service answers or ctx ends: the
-// process needs that service to start anyway. A service too old to have the call answers that the
-// conversion has not finished, since it predates it.
+// off, again every laneConversionReadRetry after any error until a read succeeds or ctx ends: the
+// process needs that service to start anyway, and a store error may pass. A service too old to have
+// the call answers that the conversion has not finished, since it predates it.
 func (d *Stores) readLaneConversionAtOff(ctx context.Context, logger ulogger.Logger, appSettings *settings.Settings) (bool, error) {
 	for attempt := 1; ; attempt++ {
 		finished, err := laneConversionFinished(ctx, d, logger, appSettings)
