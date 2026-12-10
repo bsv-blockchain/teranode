@@ -9,6 +9,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
+	"github.com/bsv-blockchain/teranode/stores/blob/memory"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
 	"github.com/stretchr/testify/require"
@@ -43,7 +44,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		storedAfterQueue bool
 		// leftQueue takes the block off the queue before the files land.
 		leftQueue bool
-		// bestHeightFails fails the first best-height read, and another block's validation ends.
+		// bestHeightFails fails the first best-height read; no other block's validation ends.
 		bestHeightFails bool
 		permanent       bool
 		wantDAH         uint32
@@ -102,18 +103,21 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 			s.queueFetchedBlock(ctx, processBlockFound{hash: block.Hash(), baseURL: waitTestPeer}, block)
 			require.True(t, s.blockPriorityQueue.Contains(*block.Hash()), "setup: the block must be queued")
 
-			if tt.storedAfterQueue || tt.bestHeightFails {
+			if tt.storedAfterQueue {
 				if tt.leftQueue {
 					s.blockPriorityQueue.Clear()
 				}
 
-				if tt.storedAfterQueue {
-					storeFiles()
-				}
+				// The queue-time keep's own pass may still run; let it end before the files land.
+				require.Eventually(t, s.queuedKeeps.idle, 10*time.Second, 10*time.Millisecond)
+
+				storeFiles()
 
 				otherBlock := chainhash.HashH([]byte("a block validated meanwhile"))
 				s.settleValidatedBlock(s.blockchainClient, &otherBlock, nil)
+			}
 
+			if tt.storedAfterQueue || tt.bestHeightFails {
 				// The retry runs in the background; it is done once it has nothing left to keep.
 				require.Eventually(t, func() bool {
 					return len(s.queuedKeeps.snapshot()) == 0 && s.queuedKeeps.idle()
@@ -187,6 +191,23 @@ func TestQueuedSubtreeKeepsBookkeeping(t *testing.T) {
 		require.False(t, s.isBlockInFlight(&blockHash), "setup: the pass must see the block as gone")
 		s.retryQueuedKeep(ctx, blockHash, old)
 		require.Contains(t, s.queuedKeeps.snapshot(), blockHash)
+	})
+
+	t.Run("an older queue-time keep leaves a newer entry alone", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		s, _, _ := newProcessBlockFoundHarness(ctx, t)
+		s.subtreeStore = memory.New()
+
+		older := s.queuedKeeps.record(blockHash, queuedSubtreeKeep{subtrees: []chainhash.Hash{subtreeHash}})
+
+		// The block leaves the queue and is queued again while the first keep still runs.
+		newer := s.queuedKeeps.record(blockHash, queuedSubtreeKeep{subtrees: []chainhash.Hash{subtreeHash}})
+
+		older.dah = 431
+		s.keepQueuedSubtrees(ctx, &blockHash, older)
+		require.Equal(t, newer, s.queuedKeeps.snapshot()[blockHash], "the older keep must not replace the newer entry")
 	})
 
 	t.Run("a pass asked for while one runs runs once more", func(t *testing.T) {

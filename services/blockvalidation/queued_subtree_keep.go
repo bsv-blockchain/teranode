@@ -29,7 +29,7 @@ var queuedSubtreeFileTypes = []fileformat.FileType{
 }
 
 // queuedSubtreeKeep is a queued block's delete-at height, 0 until the best height could be read,
-// its subtrees still to keep, and the generation of the entry it was read from (0 for none).
+// its subtrees still to keep, and the generation of the entry it was read from.
 type queuedSubtreeKeep struct {
 	dah      uint32
 	subtrees []chainhash.Hash
@@ -48,17 +48,11 @@ type queuedSubtreeKeeps struct {
 	dirty   bool
 }
 
-// record stores a newly queued block's subtrees still to keep, as a new generation, and forgets
-// the block when there are none.
-func (k *queuedSubtreeKeeps) record(blockHash chainhash.Hash, keep queuedSubtreeKeep) {
+// record stores a newly queued block's subtrees still to keep as a new generation, replacing any
+// entry an earlier queueing of the block left, and returns the entry as stored.
+func (k *queuedSubtreeKeeps) record(blockHash chainhash.Hash, keep queuedSubtreeKeep) queuedSubtreeKeep {
 	k.mu.Lock()
 	defer k.mu.Unlock()
-
-	if len(keep.subtrees) == 0 {
-		delete(k.blocks, blockHash)
-
-		return
-	}
 
 	if k.blocks == nil {
 		k.blocks = make(map[chainhash.Hash]queuedSubtreeKeep)
@@ -67,6 +61,18 @@ func (k *queuedSubtreeKeeps) record(blockHash chainhash.Hash, keep queuedSubtree
 	k.lastGen++
 	keep.gen = k.lastGen
 	k.blocks[blockHash] = keep
+
+	return keep
+}
+
+// pending reports whether the block has subtrees still to keep.
+func (k *queuedSubtreeKeeps) pending(blockHash chainhash.Hash) bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+
+	_, ok := k.blocks[blockHash]
+
+	return ok
 }
 
 // update replaces the entry keep was read from, or forgets it when keep has no subtrees left. An
@@ -162,17 +168,26 @@ func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block
 		}
 	}
 
-	u.keepQueuedSubtrees(ctx, block.Hash(), queuedSubtreeKeep{subtrees: subtrees})
+	// Recorded before the store calls, so a pass that starts meanwhile already sees the block, and
+	// an older keep of the same block, queued earlier, cannot replace this one.
+	keep := u.queuedKeeps.record(*block.Hash(), queuedSubtreeKeep{subtrees: subtrees})
+
+	u.keepQueuedSubtrees(ctx, block.Hash(), keep)
+
+	// A pass that ended while this keep ran did not see what it left; ask for one that does.
+	if u.queuedKeeps.pending(*block.Hash()) {
+		u.retryQueuedSubtreeKeepsInBackground()
+	}
 }
 
 // keepQueuedSubtrees keeps a queued block's subtrees, first fixing its delete-at height if it has
-// none yet, and records what is left to keep.
+// none yet, and updates the entry keep was read from with what is left to keep.
 func (u *Server) keepQueuedSubtrees(ctx context.Context, blockHash *chainhash.Hash, keep queuedSubtreeKeep) {
 	if keep.dah == 0 {
 		bestHeight, _, err := u.blockchainClient.GetBestHeightAndTime(ctx)
 		if err != nil {
 			u.logger.Warnf("[keepQueuedBlockSubtrees][%s] could not keep the queued block's subtree files yet: failed to get the best height: %v", blockHash.String(), err)
-			u.saveQueuedKeep(*blockHash, keep)
+			u.queuedKeeps.update(*blockHash, keep)
 
 			return
 		}
@@ -181,18 +196,7 @@ func (u *Server) keepQueuedSubtrees(ctx context.Context, blockHash *chainhash.Ha
 	}
 
 	keep.subtrees = u.keepSubtreeFilesUntil(ctx, blockHash, keep.subtrees, keep.dah)
-	u.saveQueuedKeep(*blockHash, keep)
-}
-
-// saveQueuedKeep records a newly queued block's keep, or updates the entry a retry read it from.
-func (u *Server) saveQueuedKeep(blockHash chainhash.Hash, keep queuedSubtreeKeep) {
-	if keep.gen == 0 {
-		u.queuedKeeps.record(blockHash, keep)
-
-		return
-	}
-
-	u.queuedKeeps.update(blockHash, keep)
+	u.queuedKeeps.update(*blockHash, keep)
 }
 
 // queueReach is the highest height a queued block can have: the best height plus every queued
