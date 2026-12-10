@@ -9,6 +9,7 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"golang.org/x/sync/errgroup"
 )
 
 // recordMinedSQL records that one block contains each listed transaction: one containment row
@@ -317,67 +318,32 @@ func (s *Store) SetMinedMulti(ctx context.Context, hashes []*chainhash.Hash,
 		return s.minedIDsByTxid(ctx, txids, floor)
 	}
 
-	// A deadlock with a concurrent release or mine is run again; see withDeadlockRetry.
-	var quiet bool
-
-	err := withDeadlockRetry(ctx, "record_mined", func() error {
-		var rerr error
-
-		quiet, rerr = s.recordMined(ctx, txids, info)
-
-		return rerr
-	})
-	if err != nil {
-		return nil, err
-	}
-
 	// At shadow the read-back also reads each record's own lane position, for block validation's
 	// lanes membership check.
-	var lanes map[chainhash.Hash]uint64
-	if info.LanePositions != nil && s.laneColumn {
-		lanes = make(map[chainhash.Hash]uint64, len(txids))
-	}
+	wantLanes := info.LanePositions != nil && s.laneColumn
 
-	out, err := s.readMinedIDs(ctx, txids, floor, lanes)
+	out, lanes, quiet, err := s.recordMinedByLeaf(ctx, txids, info, floor, wantLanes)
 	if err != nil {
 		return nil, err
 	}
 
 	defer answerMinedLanes(info.LanePositions.Batch(utxo.MinedLaneRouteUtxoset), hashes, lanes)
 
-	// A success below the fence that inserted nothing reports the submitted block id for every
-	// hash, or the caller's coverage check (model/update-tx-mined.go) would count a gap and the
-	// retry loop the quiet outcome exists to end would run anyway.
-	if quiet {
-		for _, h := range hashes {
-			if h == nil {
-				continue
-			}
-
-			ids := out[*h]
-
-			found := false
-
-			for _, id := range ids {
-				if id == info.BlockID {
-					found = true
-
-					break
-				}
-			}
-
-			if !found {
-				out[*h] = append(ids, info.BlockID)
-			}
-		}
-
-		return out, nil
-	}
-
 	var missing []chainhash.Hash
 
 	for _, h := range hashes {
 		if h == nil {
+			continue
+		}
+
+		// A success below the fence that inserted nothing reports the submitted block id for
+		// every hash of that leaf, or the caller's coverage check (model/update-tx-mined.go)
+		// would count a gap and the retry loop the quiet outcome exists to end would run anyway.
+		if _, ok := quiet[*h]; ok {
+			if !slices.Contains(out[*h], info.BlockID) {
+				out[*h] = append(out[*h], info.BlockID)
+			}
+
 			continue
 		}
 
@@ -467,6 +433,105 @@ func (s *Store) answerMinedLongAgo(ctx context.Context, missing []chainhash.Hash
 	}
 
 	return nil
+}
+
+// recordMinedByLeaf records the block against each leaf group of txids in its own database
+// transaction, all of them side by side, and reads each group's block ids back. It returns the
+// merged block ids, the merged lane positions (nil unless wantLanes), and the transactions of
+// every leaf whose write was the quiet outcome below the fence.
+//
+// One database transaction per call made the mined step serial. Block validation marks a block
+// with one goroutine per subtree, each calling SetMinedMulti in turn, so a subtree of a million
+// transactions is about a thousand calls one after another. Under the validator's write load
+// each call waits behind the WAL, and a test network's mined step took five to seventeen
+// minutes a block against a block every four. Eight transactions side by side wait in parallel.
+//
+// Splitting the call does not change what any reader can see or what a failure leaves behind:
+//
+//   - Nothing in a write spans two leaves. A transaction's identity row, its UTXO rows and the
+//     lookups recordMined makes all route by the same leaf, so each leaf's write locks rows of
+//     that leaf only and no two of them can deadlock. The ascending leaf order leafGroups gives
+//     still orders the locks within each.
+//   - The containment row and the cleared marker of one transaction still commit together, in
+//     that transaction's leaf.
+//   - A call was never all-or-nothing for the block: the caller splits a block into calls of a
+//     configured size, each its own transaction, and retries the block when any call fails. A
+//     leaf that commits while another fails is the same state as one call committing while the
+//     next fails, and the retry inserts nothing twice. Each leaf takes the fence lock and reads
+//     the fence itself, so a leaf below a raised fence is judged by the same rules as a call.
+func (s *Store) recordMinedByLeaf(ctx context.Context, txids [][]byte, info utxo.MinedBlockInfo, floor int32,
+	wantLanes bool) (map[chainhash.Hash][]uint32, map[chainhash.Hash]uint64, map[chainhash.Hash]struct{}, error) {
+	type leafResult struct {
+		ids   map[chainhash.Hash][]uint32
+		lanes map[chainhash.Hash]uint64
+		quiet bool
+	}
+
+	groups := leafGroups(txids)
+	results := make([]leafResult, len(groups))
+
+	g, gCtx := errgroup.WithContext(ctx)
+
+	for i, grp := range groups {
+		g.Go(func() error {
+			var quiet bool
+
+			// A deadlock with a concurrent release or mine is run again; see withDeadlockRetry.
+			if err := withDeadlockRetry(gCtx, "record_mined", func() error {
+				var rerr error
+
+				quiet, rerr = s.recordMined(gCtx, grp.txids, info)
+
+				return rerr
+			}); err != nil {
+				return err
+			}
+
+			var lanes map[chainhash.Hash]uint64
+			if wantLanes {
+				lanes = make(map[chainhash.Hash]uint64, len(grp.txids))
+			}
+
+			ids, err := s.readMinedIDs(gCtx, grp.txids, floor, lanes)
+			if err != nil {
+				return err
+			}
+
+			results[i] = leafResult{ids: ids, lanes: lanes, quiet: quiet}
+
+			return nil
+		})
+	}
+
+	if err := g.Wait(); err != nil {
+		return nil, nil, nil, err
+	}
+
+	out := make(map[chainhash.Hash][]uint32, len(txids))
+	quiet := make(map[chainhash.Hash]struct{})
+
+	var lanes map[chainhash.Hash]uint64
+	if wantLanes {
+		lanes = make(map[chainhash.Hash]uint64, len(txids))
+	}
+
+	for i, r := range results {
+		for h, ids := range r.ids {
+			out[h] = ids
+		}
+
+		for h, position := range r.lanes {
+			lanes[h] = position
+		}
+
+		if r.quiet {
+			for _, txid := range groups[i].txids {
+				quiet[chainhash.Hash(txid)] = struct{}{}
+			}
+		}
+	}
+
+	return out, lanes, quiet, nil
 }
 
 // recordMined inserts the containment rows and, on the longest chain, clears the markers. It

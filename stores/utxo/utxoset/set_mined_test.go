@@ -2,7 +2,9 @@ package utxoset
 
 import (
 	"testing"
+	"time"
 
+	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
@@ -481,4 +483,70 @@ func TestUnMineOfABlockTheTransactionDoesNotNameDeletesNothing(t *testing.T) {
 	got, err := s.Get(ctx, tx.TxIDChainHash())
 	require.NoError(t, err)
 	require.Equal(t, []uint32{42}, got.BlockIDs, "block 42 still contains it")
+}
+
+// TestSetMinedRecordsEachLeafWithoutWaitingForTheOthers pins that a call writes each leaf in its own
+// database transaction, side by side: a row lock on one leaf's identity row holds back only that
+// leaf. One serial transaction per call made a million-transaction subtree take minutes under load.
+func TestSetMinedRecordsEachLeafWithoutWaitingForTheOthers(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newTestStore(t)
+
+	held := mkTx(t, 1, 1_000)
+
+	var other *bt.Tx
+
+	for sats := uint64(1_001); other == nil; sats++ {
+		if tx := mkTx(t, 1, sats); LeafFor(hashBytes(tx)) != LeafFor(hashBytes(held)) {
+			other = tx
+		}
+	}
+
+	for _, tx := range []*bt.Tx{held, other} {
+		_, err := s.Create(ctx, tx, 700_000)
+		require.NoError(t, err)
+	}
+
+	blocker, err := s.pool.Begin(ctx)
+	require.NoError(t, err)
+
+	defer func() { _ = blocker.Rollback(ctx) }()
+
+	_, err = blocker.Exec(ctx, `SELECT 1 FROM tx_ident WHERE leaf = $1 AND txid = $2 FOR UPDATE`,
+		LeafFor(hashBytes(held)), hashBytes(held))
+	require.NoError(t, err)
+
+	done := make(chan error, 1)
+
+	go func() {
+		_, err := s.SetMinedMulti(ctx, []*chainhash.Hash{held.TxIDChainHash(), other.TxIDChainHash()},
+			utxo.MinedBlockInfo{BlockID: 77, BlockHeight: 700_005, OnLongestChain: true})
+		done <- err
+	}()
+
+	committed := func(tx *bt.Tx) int {
+		var n int
+		if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM tx_mined WHERE txid = $1`, hashBytes(tx)).Scan(&n); err != nil {
+			return -1
+		}
+
+		return n
+	}
+
+	require.Eventually(t, func() bool { return committed(other) == 1 }, 10*time.Second, 20*time.Millisecond,
+		"the other leaf's containment row commits while the held leaf waits")
+	require.Zero(t, committed(held), "the held leaf has not committed")
+
+	select {
+	case err := <-done:
+		t.Fatalf("the call returned while one leaf was held: %v", err)
+	default:
+	}
+
+	require.NoError(t, blocker.Rollback(ctx))
+	require.NoError(t, <-done)
+	require.Equal(t, 1, committed(held))
+	require.Nil(t, markerOf(t, s, ctx, held))
+	require.Nil(t, markerOf(t, s, ctx, other))
 }
