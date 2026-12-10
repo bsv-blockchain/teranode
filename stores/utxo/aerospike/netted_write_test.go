@@ -70,6 +70,8 @@ type nettedRecorder struct {
 	beforeClaims func(ctx context.Context, parents []*bt.Tx, claims [][]utxostore.PrefilledSpend, h uint32, ignoreLocked bool)
 	// beforeReverse runs before each ReverseMissing call, with its context and transaction.
 	beforeReverse func(ctx context.Context, txid chainhash.Hash)
+	// unchecked collects what the list reported as left unchecked for a release.
+	unchecked []chainhash.Hash
 
 	mu         sync.Mutex
 	calls      []nettedCall
@@ -208,6 +210,14 @@ func refusedByFinished(parent, winner *bt.Tx) []*utxostore.Spend {
 		TxID: parent.TxIDChainHash(), Vout: 0, ConflictingTxID: winner.TxIDChainHash(),
 		Err: errors.NewUtxoSpentError(*parent.TxIDChainHash(), 0, chainhash.Hash{}, spend.NewSpendingData(winner.TxIDChainHash(), 0)),
 	}}
+}
+
+func (r *nettedRecorder) ReportUncheckedReleases(txids []chainhash.Hash) {
+	r.mu.Lock()
+	r.unchecked = append(r.unchecked, txids...)
+	r.mu.Unlock()
+
+	r.Store.ReportUncheckedReleases(txids)
 }
 
 func (r *nettedRecorder) ReverseMissing(ctx context.Context, tx *bt.Tx, txid chainhash.Hash, h uint32) (bool, error) {
@@ -2575,6 +2585,9 @@ func TestNettedListWriteGivesBackAReleasedTransaction(t *testing.T) {
 
 				if tc.outOfTime {
 					require.ErrorContains(t, results[3].Err, "no time left to check")
+					require.Equal(t, []chainhash.Hash{*tx.TxIDChainHash()}, rec.unchecked, "the unchecked transaction was not reported")
+				} else {
+					require.Empty(t, rec.unchecked)
 				}
 
 				if tc.stop || tc.outOfTime {

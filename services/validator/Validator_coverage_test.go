@@ -510,6 +510,10 @@ func (s *unfinishedListStore) ReleaseUnfinished(ctx context.Context, tx *bt.Tx, 
 	return args.Bool(0), args.Error(1)
 }
 
+func (s *unfinishedListStore) ReportUncheckedReleases(txids []chainhash.Hash) {
+	s.Called(txids)
+}
+
 func (s *unfinishedListStore) ReverseMissing(ctx context.Context, tx *bt.Tx, txid chainhash.Hash, blockHeight uint32) (bool, error) {
 	args := s.Called(ctx, tx, txid, blockHeight)
 

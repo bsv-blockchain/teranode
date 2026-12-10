@@ -55,6 +55,10 @@ type UnfinishedListWriter interface {
 	// transaction a release deleted after the list wrote its claims and spends. reversed is false when
 	// a record exists.
 	ReverseMissing(ctx context.Context, tx *bt.Tx, txid chainhash.Hash, blockHeight uint32) (reversed bool, err error)
+	// ReportUncheckedReleases logs and counts txids, which a list never probed for a release because
+	// its bound ran out, as a rollback that skips its probe is logged and counted: a write the list
+	// made for one a release deleted is left naming no record.
+	ReportUncheckedReleases(txids []chainhash.Hash)
 	// FinishFoundUnfinished finishes tx's record when it is one CreateUnfinished left unfinished and
 	// was not written by the caller, keeping every claim it holds. Any other record is left as it is.
 	FinishFoundUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash.Hash) error
@@ -170,6 +174,14 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 		reverseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bound)
 		defer cancel()
 
+		var unchecked []chainhash.Hash
+
+		defer func() {
+			if len(unchecked) > 0 {
+				w.ReportUncheckedReleases(unchecked)
+			}
+		}()
+
 		for i := range txs {
 			if role[i] != nettedChained || !createdUnfinished[i] || finished[i] {
 				continue
@@ -177,6 +189,7 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 
 			// Past the bound no probe starts; the transaction fails with the reason, as a stop does.
 			if ctxErr := reverseCtx.Err(); ctxErr != nil {
+				unchecked = append(unchecked, txids[i])
 				results[i] = SpendAndCreateMultiResult{Status: MultiTxFailed, Meta: results[i].Meta, Spends: results[i].Spends,
 					Err: errors.NewProcessingError("SpendAndCreateMulti: no time left to check whether a release deleted %s", txids[i], ctxErr)}
 
