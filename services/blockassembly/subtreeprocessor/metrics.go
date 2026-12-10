@@ -30,13 +30,20 @@ var (
 	prometheusSubtreeProcessorReset                        prometheus.Histogram
 
 	// prometheusSubtreeProcessorReorgPhase is the wall time of each phase of a fork reorg
-	// (op="reorgBlocks") and of a reset (op="reset"); see phaseTimer.
+	// (op="reorgBlocks"), of a reset (op="reset") and, with the fast path on, of the drain that runs
+	// after the reorg has answered (op="reorgDrain", phase fast_drain); see phaseTimer.
 	prometheusSubtreeProcessorReorgPhase *prometheus.HistogramVec
 
 	// prometheusSubtreeProcessorReorgTipToStart is the time from the start of the block-announcement
 	// pass behind a fork reorg to the processor starting it, the processor's queue wait included. It is not a phase of reorg_phase_seconds: those add up to the reorg's total, and
 	// this wait comes before it.
 	prometheusSubtreeProcessorReorgTipToStart prometheus.Histogram
+
+	// prometheusSubtreeProcessorReorgFastPathDeclined counts the fork reorgs the in-place fast path
+	// (blockassembly_reorgFastPath) declined before it changed anything, by the first check that failed.
+	// prometheusSubtreeProcessorReorgFastPathApplied counts the ones it applied.
+	prometheusSubtreeProcessorReorgFastPathDeclined *prometheus.CounterVec
+	prometheusSubtreeProcessorReorgFastPathApplied  prometheus.Counter
 
 	prometheusSubtreeProcessorDynamicSubtreeSize prometheus.Gauge
 
@@ -238,7 +245,7 @@ func _initPrometheusMetrics() {
 			Namespace: "teranode",
 			Subsystem: "subtreeprocessor",
 			Name:      "reorg_phase_seconds",
-			Help:      "Wall time of each phase of a fork reorg (op=reorgBlocks) or reset (op=reset)",
+			Help:      "Wall time of each phase of a fork reorg (op=reorgBlocks), reset (op=reset) or the fast path's drain after a reorg (op=reorgDrain)",
 			Buckets:   prometheus.ExponentialBuckets(0.0001, 2, 25),
 		},
 		[]string{"op", "phase"},
@@ -251,6 +258,25 @@ func _initPrometheusMetrics() {
 			Name:      "reorg_tip_to_start_seconds",
 			Help:      "Time from the start of the block-announcement pass that leads to a fork reorg (a tip change or a best-tip replay) to the processor starting that reorg",
 			Buckets:   prometheus.ExponentialBuckets(0.01, 2, 19),
+		},
+	)
+
+	prometheusSubtreeProcessorReorgFastPathDeclined = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "subtreeprocessor",
+			Name:      "reorg_fast_path_declined_total",
+			Help:      "Fork reorgs the in-place fast path declined before changing anything, by reason",
+		},
+		[]string{"reason"},
+	)
+
+	prometheusSubtreeProcessorReorgFastPathApplied = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "subtreeprocessor",
+			Name:      "reorg_fast_path_applied_total",
+			Help:      "Fork reorgs applied in place by the fast path",
 		},
 	)
 

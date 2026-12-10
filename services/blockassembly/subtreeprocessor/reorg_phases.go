@@ -21,6 +21,13 @@ import (
 // mark_true and mark_false. A step without a remainder pass records -1 for remainder, hits, and
 // last_hit_position, so every d2 has a preceding count group in the same order.
 //
+// The fast path's final drain runs after the reorg has answered and has its own timer, op
+// "reorgDrain", with one phase and one count, fast_drain_queue (the queue length when the drain
+// starts). The phase is fast_drain, or after_last_phase when the drain itself returns an error; a
+// disk tx map write failure seen by the flush after it still records fast_drain. A fork reorg the
+// fast path applied has no drain_queue in its own summary line: the fast path does not run the
+// forward steps that record it.
+//
 // While such an operation runs, the processor holds its timer in stp.phases, so the steps it calls
 // (moveForwardBlock, the remainder pass) report their sub-phases without new parameters. Outside one
 // stp.phases is nil, and every method of a nil timer does nothing. Only the processor goroutine

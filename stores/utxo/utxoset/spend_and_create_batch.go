@@ -523,7 +523,7 @@ func (s *Store) runSpendAndCreateBatch(ctx context.Context, batch []*spendAndCre
 			// input's specific cause stays on its own record for conflict detection. This is
 			// the single path's wording, and it must stay identical: callers read it.
 			results[i] = spendAndCreateResult{spends: spends,
-				err: errors.NewUtxoError("[utxoset][SpendAndCreate] %d of %d inputs could not be spent", failures, len(spends), first)}
+				err: spendsFailed(spends, failures, len(spends), first)}
 		}
 
 		if len(survivors) == len(active) {

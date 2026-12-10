@@ -76,7 +76,6 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
-	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/aerospike/pruner"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
@@ -269,6 +268,11 @@ type Store struct {
 	// 5 MB parents would be 5 GB.
 	externalOutputsCache *util.ExpiringConcurrentCache[outpointsCacheKey, *externalOutputs]
 
+	// externalIndexCache caches the output index of 2.0 external files (outputIndex), so a
+	// lookup of one output reads the trailer and footer of a parent once a minute rather than
+	// once per batch. An index is about 0.2% of its file: 11 KB for a parent of 182,701 outputs.
+	externalIndexCache *util.ExpiringConcurrentCache[externalIndexKey, *outputIndex]
+
 	externalStoreSem chan struct{} // Semaphore to limit concurrent external storage operations
 	indexMutex       sync.Mutex    // Mutex for index creation operations
 	indexOnce        sync.Once     // Ensures index creation/wait is only done once per process
@@ -286,6 +290,13 @@ type Store struct {
 	// replay-protection semantics (probeNativeReplayProtection). When false the
 	// sub-ops that carry them stay on the UDF path; see useNativeForSubOp.
 	nativeReplayProtection atomic.Bool
+	// nativeOutpointOnly records whether the native dispatcher proved it honours an outpoint-only
+	// spend item (probeNativeOutpointOnly). When false those spends run on the UDF path; see
+	// createBatchRecords.
+	nativeOutpointOnly atomic.Bool
+	// outpointOnly records whether the server proved it skips the utxo hash for an outpoint-only
+	// spend and its undo on the UDF route (probeOutpointOnly). OutpointOnlySpendReady reports it.
+	outpointOnly atomic.Bool
 
 	// useNativeMarkLongestChain is whether the server also serves native sub-op 14, markLongestChain,
 	// which MarkTransactionsOnLongestChain uses in place of its expression write. Set by its own
@@ -396,7 +407,10 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 		asl.Logger.SetLevel(asl.DEBUG)
 	}
 
-	namespace := aerospikeURL.Path[1:]
+	namespace, setName, err := namespaceAndSet(aerospikeURL)
+	if err != nil {
+		return nil, err
+	}
 
 	client, err := util.GetAerospikeClient(logger, aerospikeURL, tSettings)
 	if err != nil {
@@ -411,20 +425,7 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 		log.Fatal("Failed to init placeholder key")
 	}
 
-	setName := aerospikeURL.Query().Get("set")
-	if setName == "" {
-		setName = "txmeta"
-	}
-
-	externalStoreURL, err := parseExternalStoreURL(aerospikeURL.Query().Get("externalStore"))
-	if err != nil {
-		return nil, err
-	}
-
-	// Create external store with DAH explicitly disabled
-	// External file lifecycle is managed by the Aerospike pruner service, not by DAH files
-	externalStore, err := blob.NewStore(logger, externalStoreURL, options.WithDisableDAH(true),
-		options.WithHTTPAuthToken(tSettings.BlobHTTPAuthToken))
+	externalStore, err := openExternalStore(logger, aerospikeURL, tSettings)
 	if err != nil {
 		return nil, err
 	}
@@ -458,6 +459,9 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 			tSettings.UtxoStore.ExternalOutputsCacheMaxBytes, (*externalOutputs).heldBytes)
 	}
 
+	externalIndexCache := util.NewExpiringConcurrentCacheWithMaxWeight[externalIndexKey, *outputIndex](externalIndexCacheTTL,
+		externalIndexCacheMaxBytes, (*outputIndex).heldBytes)
+
 	// Initialize external store semaphore if concurrency limit is set
 	var externalStoreSem chan struct{}
 	if tSettings.UtxoStore.ExternalStoreConcurrency > 0 {
@@ -477,6 +481,7 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 		utxoBatchSize:        utxoBatchSize,
 		externalTxCache:      externalTxCache,
 		externalOutputsCache: externalOutputsCache,
+		externalIndexCache:   externalIndexCache,
 		externalStoreSem:     externalStoreSem,
 		batcherWait:          batcherWaitTimeout(tSettings),
 	}
@@ -631,6 +636,12 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	if err = registerLuaIfNecessary(logger, client, LuaPackageMined, teranodeLUA); err != nil {
 		return nil, errors.NewStorageError("Failed to register udfLUA mined", err)
 	}
+
+	// Spend by outpoint below the checkpoint only on a server that proves it skips the utxo hash
+	// for those spends and their undos, on the UDF registered above. Any other server keeps
+	// today's validation.
+	s.outpointOnly.Store(s.probeOutpointOnly(ctx))
+	s.publishNativeRouting()
 
 	// With lane positions on, check that the server records a spender's lane position in the
 	// parent's slot, on the route spends take. It only decides how spends are counted; with lane
@@ -1002,6 +1013,10 @@ func (s *Store) Close(ctx context.Context) error {
 			s.externalOutputsCache.Stop()
 		}
 
+		if s.externalIndexCache != nil {
+			s.externalIndexCache.Stop()
+		}
+
 		// Drains complete; close the external blob store (created in
 		// Store.New) so its handles/connections are not leaked.
 		if s.externalStore != nil {
@@ -1031,11 +1046,20 @@ func (s *Store) Close(ctx context.Context) error {
 	}
 }
 
-// SupportsOutpointOnlySpend reports false: the Aerospike store does not yet honour the
-// below-checkpoint outpoint-only fast path (it ignores SkipExtendedInputs /
-// SkipUTXOHashCheck and would hard-error on un-decorated inputs). Deferred to Stage B;
-// until then callers keep the fast path OFF on Aerospike.
-func (s *Store) SupportsOutpointOnlySpend() bool { return false }
+// SupportsOutpointOnlySpend reports true: the store can hold the records the below-checkpoint
+// outpoint-only fast path writes. A create with SkipExtendedInputs writes fee 0 and zeroed parent
+// data for each input, and a spend with SkipUTXOHashCheck addresses each output by outpoint alone:
+// the server skips the utxo-hash comparison for it and keeps the hash the record holds. Whether
+// this process may spend that way is OutpointOnlySpendReady.
+func (s *Store) SupportsOutpointOnlySpend() bool { return true }
+
+// OutpointOnlySpendReady reports whether the server proved, at start-up, that it skips the utxo
+// hash for an outpoint-only spend and its undo (probeOutpointOnly). On the BSV fork every
+// teranode UDF runs the mod-teranode C module, so a server whose module predates the skip reports
+// false, and block validation reads parent outputs and spends with their hashes as before. Such
+// spends go through the UDF unless the native dispatcher proved the skip too
+// (probeNativeOutpointOnly).
+func (s *Store) OutpointOnlySpendReady() bool { return s.outpointOnly.Load() }
 
 func (s *Store) Health(ctx context.Context, checkLiveness bool) (int, string, error) {
 	/* As written by one of the Aerospike developers, Go contexts are not supported:

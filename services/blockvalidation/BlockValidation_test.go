@@ -5650,16 +5650,16 @@ type crashFixture struct {
 	txs    [][]*bt.Tx // each block's transactions, without the coinbase
 }
 
-func newCrashFixture(t *testing.T) *crashFixture {
+func newCrashFixture(t *testing.T, opts ...testhelpers.StackOption) *crashFixture {
 	t.Helper()
 
 	initPrometheusMetrics()
 
-	stack := testhelpers.NewStack(t, testhelpers.WithSettings(func(s *settings.Settings) {
+	stack := testhelpers.NewStack(t, append([]testhelpers.StackOption{testhelpers.WithSettings(func(s *settings.Settings) {
 		s.BlockValidation.PeriodicProcessingInterval = crashInterval
 		s.BlockValidation.OptimisticMining = false
 		s.UtxoStore.MaxMinedBatchSize = 2
-	}))
+	})}, opts...)...)
 
 	ctx := stack.Ctx
 	f := &crashFixture{stack: stack}
@@ -6335,6 +6335,185 @@ func TestSetMinedSubscriptionResubscribes(t *testing.T) {
 			requireReading()
 			require.Never(t, func() bool { return len(client.subscribed()) > 2 }, 1500*time.Millisecond, 20*time.Millisecond, "the second subscription did not hold")
 			requireReading()
+		})
+	}
+}
+
+// An outage case fails one call of one hard dependency while block 1 of the crash fixture
+// validates, on the full or the optimistic path (BV-STARTUP-009).
+type outageCase struct {
+	optimistic bool
+	store      string // a fault.Store* constant, or outageSubtreeValidation
+	method     string
+	nth        int
+}
+
+const outageSubtreeValidation = "subtreevalidation.Interface"
+
+func (c outageCase) name() string {
+	path := "full"
+	if c.optimistic {
+		path = "optimistic"
+	}
+
+	return fmt.Sprintf("%s/%s.%s_%d", path, c.store, c.method, c.nth)
+}
+
+// outageRun validates block 1 once with plan on every store and the client, and returns the
+// first attempt's error. Without a fault it is the dry run that lists the calls.
+type outageRun struct {
+	fixture *crashFixture
+	inst    *crashInstance
+	strikes *corruptStrikeP2PClient
+	block   *model.Block
+}
+
+func newOutageRun(t *testing.T, optimistic bool, plan *fault.Plan, subtreeValidationErr error, dry bool) *outageRun {
+	t.Helper()
+
+	f := newCrashFixture(t, testhelpers.WithInvalidBlocksTopic())
+	f.stack.Settings.BlockValidation.OptimisticMining = optimistic
+	f.stack.Settings.BlockValidation.OptimisticMiningPeerBlocks = optimistic
+	if dry {
+		// Discover validation calls before a periodic sweep can use the same methods.
+		f.stack.Settings.BlockValidation.PeriodicProcessingInterval = time.Hour
+	}
+
+	ctx, cancel := context.WithCancel(f.stack.Ctx)
+	t.Cleanup(cancel)
+
+	local, err := blockchain.NewLocalClient(ulogger.TestLogger{}, f.stack.Settings, f.stack.InnerBlockchainStore, nil, nil)
+	require.NoError(t, err)
+
+	chain := testhelpers.NotifyingClient{ClientI: fault.NewBlockchainClient(local, plan)}
+
+	// The service fails its first call only; a retry reaches it.
+	subtreeValidation := &subtreevalidation.MockSubtreeValidation{}
+	if subtreeValidationErr != nil {
+		subtreeValidation.On("CheckBlockSubtrees", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(subtreeValidationErr).Once()
+	}
+
+	subtreeValidation.On("CheckBlockSubtrees", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
+
+	strikes := &corruptStrikeP2PClient{}
+
+	bv := NewBlockValidation(ctx, ulogger.TestLogger{}, f.stack.Settings, chain,
+		fault.NewBlobStore(f.stack.InnerSubtreeStore, plan), fault.NewBlobStore(f.stack.InnerTxStore, plan),
+		fault.NewUTXOStore(f.stack.InnerUTXOStore, plan), nil, subtreeValidation, strikes)
+
+	inst := &crashInstance{ctx: ctx, cancel: cancel, plan: plan, bv: bv}
+	t.Cleanup(inst.stop)
+	require.Eventually(t, func() bool {
+		return plan.Count("GetBlocksSubtreesNotSet") > 0 && plan.Count("GetBlocksMinedNotSet") > 0
+	}, 5*time.Second, time.Millisecond, "the startup sweeps did not run")
+
+	block, err := model.NewBlockFromBytes(mustBytes(f.blocks[0]))
+	require.NoError(t, err)
+
+	return &outageRun{fixture: f, inst: inst, strikes: strikes, block: block}
+}
+
+func (r *outageRun) validate() error {
+	return r.inst.bv.ValidateBlockWithOptions(r.inst.ctx, r.block, "http://peer", &ValidateBlockOptions{PeerID: "peer-1"})
+}
+
+// settle waits for the block to be stored valid and tagged, and fails as soon as it is seen
+// stored invalid.
+func (r *outageRun) settle(t *testing.T) {
+	t.Helper()
+
+	deadline := time.Now().Add(crashSettleLimit)
+
+	for {
+		st, err := r.fixture.state(r.inst.ctx, 0)
+		require.NoError(t, err)
+
+		if st.meta != nil {
+			require.False(t, st.meta.Invalid, "the block was stored invalid")
+
+			if st.meta.MinedSet {
+				return
+			}
+		}
+
+		require.True(t, time.Now().Before(deadline), "the block was not stored valid and tagged within %s", crashSettleLimit)
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// BV-STARTUP-009, BV-VERDICT-008: a failed call to any hard dependency while a block validates
+// is LOCAL. The block is never stored invalid, no peer is struck, nothing is published as
+// invalid, and validating it again succeeds.
+func TestDependencyOutageNeverMarksABlockInvalid(t *testing.T) {
+	var cases []outageCase
+
+	for _, optimistic := range []bool{false, true} {
+		dry := fault.NewPlan()
+		run := newOutageRun(t, optimistic, dry, nil, true)
+		require.NoError(t, run.validate())
+		run.settle(t)
+
+		seen := map[outageCase]int{}
+
+		for _, call := range dry.Calls() {
+			if !fault.ReturnsError(call.Store, call.Method) ||
+				call.Method == "Subscribe" || call.Method == "GetBlocksSubtreesNotSet" || call.Method == "GetBlocksMinedNotSet" {
+				continue
+			}
+
+			key := outageCase{optimistic: optimistic, store: call.Store, method: call.Method}
+			seen[key]++
+			key.nth = seen[key]
+			cases = append(cases, key)
+		}
+
+		cases = append(cases, outageCase{optimistic: optimistic, store: outageSubtreeValidation, method: "CheckBlockSubtrees", nth: 1})
+	}
+
+	for _, c := range cases {
+		t.Run(c.name(), func(t *testing.T) {
+			require.NotContains(t, []string{"Subscribe", "GetBlocksSubtreesNotSet", "GetBlocksMinedNotSet"}, c.method,
+				"startup or sweep calls are not validation outage cases")
+
+			plan := fault.NewPlan()
+
+			var subtreeValidationErr error
+			if c.store == outageSubtreeValidation {
+				subtreeValidationErr = errors.NewServiceError("subtree validation unavailable")
+			} else {
+				plan.On(c.method).In(c.store).Nth(c.nth).Fail(errors.NewStorageError("%s unavailable", c.store))
+			}
+
+			run := newOutageRun(t, c.optimistic, plan, subtreeValidationErr, false)
+
+			err := run.validate()
+			for _, verdict := range []error{errors.ErrBlockInvalid, errors.ErrBlockCorrupt, errors.ErrBlockIncomplete, errors.ErrBlockHeaderContext, errors.ErrBlockPolicyDeclined} {
+				require.False(t, errors.Is(err, verdict), "a local failure came back as a verdict on the block: %v", err)
+			}
+
+			if err != nil {
+				// Until the grace window drops the entry, the failed attempt's result is replayed (GAP-BV-066).
+				require.Eventually(t, func() bool { return !run.inst.bv.blocksCurrentlyValidating.Exists(*run.block.Hash()) },
+					5*time.Second, 5*time.Millisecond, "the failed validation was never dropped")
+				require.NoError(t, run.validate(), "validating the block again after the outage")
+			}
+
+			run.settle(t)
+
+			if c.store != outageSubtreeValidation {
+				injected := 0
+
+				for _, call := range plan.Calls() {
+					if call.Injected {
+						injected++
+					}
+				}
+
+				require.Equal(t, 1, injected, "the fault never fired")
+			}
+
+			require.Empty(t, run.strikes.recorded(), "a peer was struck")
+			require.Empty(t, run.fixture.stack.InvalidBlocks.Messages(), "the block was published as invalid")
 		})
 	}
 }

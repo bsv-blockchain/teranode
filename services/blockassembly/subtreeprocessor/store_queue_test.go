@@ -733,7 +733,9 @@ func TestStoreQueue_AReorgWaitingForADroppedRequestSendsItAgain(t *testing.T) {
 
 			done := make(chan error, 1)
 
-			go func() { done <- stp.awaitQueuedStores(context.Background(), "test", deadline) }()
+			go func() {
+				done <- stp.awaitQueuedStores(context.Background(), "test", len(stp.chainedSubtrees), deadline)
+			}()
 
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
@@ -887,7 +889,7 @@ func TestStoreQueue_ADroppedRequestDoesNotReleaseTheSiblingAWorkerTook(t *testin
 func TestStoreQueue_ReorgAndRestoreSendsPinTheirSubtrees(t *testing.T) {
 	paths := map[string]func(stp *SubtreeProcessor, ctx context.Context){
 		"awaitQueuedStores": func(stp *SubtreeProcessor, ctx context.Context) {
-			require.Error(t, stp.awaitQueuedStores(ctx, "test", 0))
+			require.Error(t, stp.awaitQueuedStores(ctx, "test", len(stp.chainedSubtrees), 0))
 		},
 		"announceChainedSubtrees": func(stp *SubtreeProcessor, ctx context.Context) {
 			require.NoError(t, stp.announceChainedSubtrees(ctx, "test"))
@@ -988,7 +990,9 @@ func TestStoreQueue_AReorgWaitingForARequestDroppedTwiceFailsWithADeadline(t *te
 
 	done := make(chan error, 1)
 
-	go func() { done <- stp.awaitQueuedStores(context.Background(), "test", 10*time.Second) }()
+	go func() {
+		done <- stp.awaitQueuedStores(context.Background(), "test", len(stp.chainedSubtrees), 10*time.Second)
+	}()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -1636,6 +1640,169 @@ func TestStoreQueue_ALostAnnouncementSurvivesAnyNumberOfOthers(t *testing.T) {
 	require.True(t, q.announceWasLost(st))
 }
 
+func TestStoreQueue_AFailedRequestRecordsTheAnnouncementItWouldHaveMade(t *testing.T) {
+	stored := StoreResult{SubtreeStored: true, MetaNotApplicable: true}
+	failed := StoreResult{Err: context.DeadlineExceeded}
+
+	for name, tc := range map[string]struct {
+		silent, ann, sibling, siblingStored, early bool
+		lost                                       bool
+		retained                                   bool // the root keeps the duty for its next request
+	}{
+		"announcing request":                  {lost: true},
+		"silent request":                      {silent: true},
+		"silent request told to announce":     {silent: true, ann: true, retained: true},
+		"a sibling still holds the duty":      {silent: true, ann: true, sibling: true},
+		"sibling already announced":           {silent: true, ann: true, sibling: true, siblingStored: true},
+		"recorded before the failure is seen": {silent: true, ann: true, early: true, retained: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			q := NewStoreQueue(1 << 40)
+			req := chainRequest(t, 1)
+			req.SkipNotification = tc.silent
+			q.Push(req)
+
+			var sibling NewSubtreeRequest
+
+			if tc.sibling {
+				sibling = NewSubtreeRequest{Subtree: req.Subtree, SkipNotification: true, ErrChan: make(chan error, 1)}
+				q.Push(sibling)
+			}
+
+			if tc.ann {
+				require.True(t, q.AnnounceOnSuccess(req.Subtree))
+			}
+
+			first, _, ok := q.Take(takeCtx(t, 5*time.Second))
+			require.True(t, ok)
+
+			if tc.siblingStored {
+				second, _, ok := q.Take(takeCtx(t, 5*time.Second))
+				require.True(t, ok)
+				require.True(t, second.SettledFunc()(stored))
+			}
+
+			if tc.early {
+				first.Failing()
+				require.False(t, q.announceWasLost(req.Subtree), "the root keeps the duty, nothing is recorded lost")
+
+				q.mu.Lock()
+				held := q.announces[*req.Subtree.RootHash()] != nil
+				q.mu.Unlock()
+				require.True(t, held, "held by the root while the request is still registered")
+
+				return
+			}
+
+			require.False(t, first.SettledFunc()(failed))
+			require.Equal(t, tc.lost, q.announceWasLost(req.Subtree))
+
+			if tc.retained {
+				q.Push(NewSubtreeRequest{Subtree: req.Subtree, SkipNotification: true, ErrChan: make(chan error, 1)})
+
+				next, _, ok := q.Take(takeCtx(t, 5*time.Second))
+				require.True(t, ok)
+				require.True(t, next.SettledFunc()(stored), "the next request for the root announces")
+			}
+		})
+	}
+}
+
+func TestStoreQueue_ASiblingThatAnnouncesClearsTheLostAnnouncement(t *testing.T) {
+	q := NewStoreQueue(1 << 40)
+	failing := chainRequest(t, 1)
+	failing.SkipNotification = true
+	sibling := NewSubtreeRequest{Subtree: failing.Subtree, SkipNotification: true, ErrChan: make(chan error, 1)}
+	q.Push(failing)
+	q.Push(sibling)
+	require.True(t, q.AnnounceOnSuccess(failing.Subtree))
+
+	first, _, ok := q.Take(takeCtx(t, 5*time.Second))
+	require.True(t, ok)
+	second, _, ok := q.Take(takeCtx(t, 5*time.Second))
+	require.True(t, ok)
+
+	q.mu.Lock()
+	q.noteAnnounceFailed(*failing.Subtree.RootHash())
+	q.mu.Unlock()
+
+	require.False(t, first.SettledFunc()(StoreResult{Err: context.DeadlineExceeded}))
+	require.True(t, second.SettledFunc()(StoreResult{SubtreeStored: true, MetaNotApplicable: true}), "the sibling announces")
+	require.False(t, q.announceWasLost(failing.Subtree), "so the watch's re-send stays silent")
+}
+
+func TestStoreQueue_AFailedAnnouncementOutlivesAMovementAndLeavesWithItsSubtree(t *testing.T) {
+	q := NewStoreQueue(1 << 40)
+	kept, left := testQueueSubtree(t, 1), testQueueSubtree(t, 2)
+
+	q.mu.Lock()
+	q.noteAnnounceFailed(*kept.RootHash())
+	q.noteAnnounceFailed(*left.RootHash())
+	q.mu.Unlock()
+
+	q.forgetAnnounceLost()
+	q.retainAnnounceFailed(map[chainhash.Hash]struct{}{*kept.RootHash(): {}})
+
+	require.True(t, q.announceWasLost(kept))
+	require.False(t, q.announceWasLost(left))
+}
+
+func TestReorgScenario_StoreQueue_WithTheFastPathStoresOnceAndAnnouncesAfterTheMarks(t *testing.T) {
+	for _, fast := range []bool{false, true} {
+		t.Run(map[bool]string{false: "slow", true: "fast"}[fast], func(t *testing.T) {
+			q := NewStoreQueue(1 << 40)
+			set := NewStoredSet()
+			cfg := smallScenarioConfig()
+			cfg.storeQueue, cfg.storedSet = q, set
+			sc := newReorgScenario(t, cfg)
+
+			workers := startQueueWorkers(t, q, set, 4, nil, func() int { return sc.utxo.markCount(true) + sc.utxo.markCount(false) })
+
+			var rec fastPathRun
+
+			path := reorgPath(slowReorgPath)
+			if fast {
+				path = recordingFastPath(&rec)
+			}
+
+			require.NoError(t, path(t, sc))
+
+			if fast {
+				require.True(t, rec.applied, "the fast path applied: %v", rec.reasons)
+			}
+
+			roots := chainRoots(sc.stp)
+			require.NotEmpty(t, roots)
+
+			for root := range roots {
+				require.Equal(t, 1, workers.stores(root), "a subtree is stored once")
+			}
+
+			require.Eventually(t, func() bool {
+				announces := 0
+
+				for _, tk := range workers.bySeq() {
+					if tk.announceOnly {
+						announces++
+					}
+				}
+
+				return announces == len(roots)
+			}, 10*time.Second, 5*time.Millisecond, "every subtree is announced after the reorg")
+
+			for _, tk := range workers.bySeq() {
+				if tk.announces {
+					require.Positive(t, tk.marks, "an announcement was taken before the marks")
+				}
+			}
+
+			data := sc.stp.GetPrecomputedMiningData()
+			require.NotNil(t, data)
+			require.Len(t, data.Subtrees, len(sc.stp.chainedSubtrees), "everything is stored, so the template is the whole chain")
+		})
+	}
+}
+
 func TestStoreQueue_AFailedStoreRecoveredByTheWatchAnnouncesOnce(t *testing.T) {
 	q := NewStoreQueue(1 << 20)
 	set := NewStoredSet()
@@ -1679,7 +1846,7 @@ func TestStoreQueue_AZeroDeadlineFailsOnFirstAttemptError(t *testing.T) {
 	require.True(t, ok)
 	req.Answered(errors.NewStorageError("retention update failed"))
 
-	err := stp.awaitQueuedStores(t.Context(), "test", 0)
+	err := stp.awaitQueuedStores(t.Context(), "test", len(stp.chainedSubtrees), 0)
 	require.ErrorContains(t, err, "retention update failed")
 }
 
