@@ -437,10 +437,6 @@ func (v *peerAuthVerifier) verifySignedRequest(c echo.Context) (peer.ID, string,
 		return "", peerAuthResultBadSig, true
 	}
 
-	if legacy && prometheusAssetHTTPPeerAuthLegacyPayload != nil {
-		prometheusAssetHTTPPeerAuthLegacyPayload.WithLabelValues(peerID.String()).Inc()
-	}
-
 	actualDigest, err := v.digestRequestBody(req)
 	if err != nil {
 		//nolint:errorlint // identity: digestRequestBody returns this sentinel unwrapped; errors.Is
@@ -458,6 +454,12 @@ func (v *peerAuthVerifier) verifySignedRequest(c echo.Context) (peer.ID, string,
 	}
 
 	authenticated = true
+
+	// Count a legacy signature only once the request has authenticated, so a
+	// request that fails the body check is not counted.
+	if legacy && prometheusAssetHTTPPeerAuthLegacyPayload != nil {
+		prometheusAssetHTTPPeerAuthLegacyPayload.WithLabelValues(peerID.String()).Inc()
+	}
 
 	return peerID, peerAuthResultOK, true
 }

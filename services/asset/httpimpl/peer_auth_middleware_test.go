@@ -268,6 +268,13 @@ func TestPeerAuthMiddleware_AcceptsLegacyV2Payload(t *testing.T) {
 	require.Equal(t, tierMiner, *captured)
 	require.Zero(t, legacyCount(), "a domain-tagged signature must not be counted as legacy")
 
+	swapped := httptest.NewRequest(http.MethodPost, "/test", bytes.NewReader([]byte(`{"x":1}`)))
+	signTestRequestWithPayload(t, swapped, privKey, util.PeerAuthLegacyV2Payload)
+	swapped.Body = io.NopCloser(bytes.NewReader([]byte(`{"x":2}`)))
+	e.ServeHTTP(httptest.NewRecorder(), swapped)
+	require.Equal(t, tierUnverified, *captured)
+	require.Zero(t, legacyCount(), "a legacy signature on a request that fails the body check must not be counted")
+
 	req := httptest.NewRequest(http.MethodPost, "/test?from=1", bytes.NewReader([]byte(`{"x":1}`)))
 	signTestRequestWithPayload(t, req, privKey, util.PeerAuthLegacyV2Payload)
 	rec := httptest.NewRecorder()

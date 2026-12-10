@@ -874,7 +874,7 @@ Heavy endpoints (`/subtree*`, `/blocks/:hash`, `/block/:hash`, `/block_legacy/:h
 
 ##### Peer authentication protocol
 
-Clients sign each outbound request to a peer's DataHub with their libp2p Ed25519 private key. Requests to the node's own services are not signed. The signature covers:
+Clients sign each outbound request to a peer's DataHub with their libp2p Ed25519 private key. Requests to the node's own services are not signed. The signing key is installed by the P2P service, so only a process that runs P2P signs: when block or subtree validation runs in a separate process, its requests to peers carry no signature and the peer treats them as unverified. The signature covers:
 
 ```text
 teranode-http-peer-auth/v3:<unix_ts>:<host>:<method>:<request_uri>:<sha256_body_hex>
