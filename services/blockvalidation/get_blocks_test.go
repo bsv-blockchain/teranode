@@ -6506,14 +6506,17 @@ func TestFetchAndStoreSubtreeAndSubtreeData_EveryPeerAnswersNotFound(t *testing.
 	subtreeHash := chainhash.HashH([]byte("data-gone-subtree"))
 
 	for _, tc := range []struct {
-		name          string
-		altStatus     int
-		lookupFails   bool
-		wantGone      bool
-		wantCharged   []string
-		wantUncharged []string
+		name           string
+		altStatus      int
+		lookupFails    bool
+		noAlternatives bool
+		wantGone       bool
+		wantPeers      int
+		wantCharged    []string
+		wantUncharged  []string
 	}{
-		{name: "every peer answers 404", altStatus: http.StatusNotFound, wantGone: true, wantUncharged: []string{primaryID, altID.String()}},
+		{name: "every peer answers 404", altStatus: http.StatusNotFound, wantGone: true, wantPeers: 2, wantUncharged: []string{primaryID, altID.String()}},
+		{name: "the only peer answers 404", noAlternatives: true, wantGone: true, wantPeers: 1, wantCharged: []string{primaryID}},
 		{name: "one peer fails another way", altStatus: http.StatusInternalServerError, wantCharged: []string{primaryID, altID.String()}},
 		{name: "the peer lookup fails", lookupFails: true, wantCharged: []string{primaryID}},
 	} {
@@ -6524,6 +6527,10 @@ func TestFetchAndStoreSubtreeAndSubtreeData_EveryPeerAnswersNotFound(t *testing.
 				Height:          1000,
 				ReputationScore: 50,
 			}}}
+
+			if tc.noAlternatives {
+				recorder.peers = nil
+			}
 
 			var p2pClient P2PClientI = recorder
 			if tc.lookupFails {
@@ -6557,7 +6564,7 @@ func TestFetchAndStoreSubtreeAndSubtreeData_EveryPeerAnswersNotFound(t *testing.
 				require.Equal(t, parent, gone.parentHash)
 				require.Equal(t, uint32(417), gone.height)
 				require.Equal(t, subtreeHash, gone.subtreeHash)
-				require.Equal(t, 2, gone.peers)
+				require.Equal(t, tc.wantPeers, gone.peers)
 			}
 
 			failed := server.activeCatchupCtx.failedPeers

@@ -1487,7 +1487,11 @@ func (u *Server) fetchAndStoreSubtreeAndSubtreeData(ctx context.Context, block *
 
 	if allNotFound {
 		allPeersErr = withBlockDataGone(allPeersErr, block, subtreeHash, len(attempts))
-	} else {
+	}
+
+	// A lone 404 is weaker evidence: the only peer at the top height may be lagging or lying, so
+	// it is charged even though catch-up still stops on it.
+	if !allNotFound || len(attempts) == 1 {
 		chargeNotFound()
 	}
 
