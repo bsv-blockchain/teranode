@@ -749,7 +749,7 @@ func (m *MockStore) LaneMapRowsEndingAboveFloors(ctx context.Context, bounds []l
 	panic(implementMe)
 }
 
-func (m *MockStore) LaneCapGrants(ctx context.Context, height uint32) ([]lane.CapGrant, error) {
+func (m *MockStore) LaneCap(ctx context.Context, target *chainhash.Hash, height uint32) (*lane.Cap, error) {
 	panic(implementMe)
 }
 

@@ -54,6 +54,9 @@ const (
 	StuckFlagNoPosition = "no_position"
 	// StuckFlagNotReady: the rows judge, and the process's lane index has not loaded the chain yet.
 	StuckFlagNotReady = "not_ready"
+	// StuckFlagNotLoaded: the rows judge, and a row the lane index spilled past its budget is not in
+	// memory (its read queued or failed), so the index cannot judge the transaction.
+	StuckFlagNotLoaded = "not_loaded"
 	// StuckFlagNotFound: the transaction's master record does not exist.
 	StuckFlagNotFound = "not_found"
 	// StuckFlagChanged: every attempt's store reported a record changed since its read (StuckFlagsChangedError).
@@ -221,7 +224,8 @@ type StuckFlagClearer interface {
 // StuckFlagJudge decides whether a transaction is mined on the main chain.
 type StuckFlagJudge interface {
 	// MinedOnMainChain reports whether the transaction state describes is mined on the main chain;
-	// when it is not, reason names why (StuckFlagNotMined, StuckFlagNoPosition, StuckFlagNotReady).
+	// when it is not, reason names why (StuckFlagNotMined, StuckFlagNoPosition, StuckFlagNotReady,
+	// StuckFlagNotLoaded).
 	MinedOnMainChain(ctx context.Context, state *StuckFlagState) (mined bool, reason string, err error)
 	// Basis names what the judge decides on (StuckFlagBasisBlockIDs or StuckFlagBasisRows).
 	Basis() string
@@ -885,7 +889,7 @@ func initStuckFlagMetrics() {
 				Namespace: "teranode",
 				Subsystem: "utxo",
 				Name:      "stuck_flags_total",
-				Help:      "Stuck locked and creating flags the check-and-clear met, one per flag per record, by outcome (cleared; refused; would_clear, a check-only run that would have cleared), flag (locked, creating), record (master, page), caller (cli, validator, legacy, block_validation, subtree_validation) and reason: for cleared, what judged the transaction mined on the main chain (block_ids, rows); otherwise why it was not cleared (not_mined, creation_lock_held, conflict_lock_held, no_position, not_ready, changed, check_only). A transaction whose master record is missing counts once under flag none, record master, reason not_found. A refused spend's check the validator skipped counts once as outcome skipped, flag none, record master, with reason check_running or checked_recently",
+				Help:      "Stuck locked and creating flags the check-and-clear met, one per flag per record, by outcome (cleared; refused; would_clear, a check-only run that would have cleared), flag (locked, creating), record (master, page), caller (cli, validator, legacy, block_validation, subtree_validation) and reason: for cleared, what judged the transaction mined on the main chain (block_ids, rows); otherwise why it was not cleared (not_mined, creation_lock_held, conflict_lock_held, no_position, not_ready, not_loaded, changed, check_only). A transaction whose master record is missing counts once under flag none, record master, reason not_found. A refused spend's check the validator skipped counts once as outcome skipped, flag none, record master, with reason check_running or checked_recently",
 			},
 			[]string{"outcome", "flag", "record", "caller", "reason"},
 		)
