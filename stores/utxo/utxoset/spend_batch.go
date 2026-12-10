@@ -447,9 +447,11 @@ func (s *Store) runSpendPlan(ctx context.Context, q pgx.Tx, p *spendPlan) error 
 		return nil
 	}
 
-	stmt := spendJournalSQL
+	// The DELETE returns each spent row whole; its journal rows go in by COPY below, in this
+	// database transaction, before anything in it reads the journal (classifyPlanMisses).
+	stmt := spendDeleteSQL
 	if s.laneCoinColumn {
-		stmt = spendJournalLaneSQL
+		stmt = spendDeleteLaneSQL
 	}
 
 	rows, err := q.Query(ctx, stmt, p.leaves, p.ukeys, p.txids, p.idx,
@@ -465,6 +467,8 @@ func (s *Store) runSpendPlan(ctx context.Context, q pgx.Tx, p *spendPlan) error 
 
 	strict := s.laneStrict()
 
+	journal := make([][]any, 0, len(p.owner))
+
 	for rows.Next() {
 		var (
 			k            int32
@@ -472,13 +476,17 @@ func (s *Store) runSpendPlan(ctx context.Context, q pgx.Tx, p *spendPlan) error 
 			script       []byte
 			hashOverride []byte
 			lanePosition *int64
+			jrow         spendJournalRow
 		)
 
-		var err error
+		dest := []any{&k, &satoshis, &script, &hashOverride}
 		if s.laneCoinColumn {
-			err = rows.Scan(&k, &satoshis, &script, &hashOverride, &lanePosition)
-		} else {
-			err = rows.Scan(&k, &satoshis, &script, &hashOverride)
+			dest = append(dest, &lanePosition)
+		}
+
+		err := rows.Scan(append(dest, jrow.dest()...)...)
+		if err == nil {
+			journal = append(journal, jrow.copyRow(satoshis, script, hashOverride, lanePosition, s.laneCoinColumn))
 		}
 
 		if err != nil {
@@ -534,6 +542,10 @@ func (s *Store) runSpendPlan(ctx context.Context, q pgx.Tx, p *spendPlan) error 
 		return errors.NewStorageError("[utxoset][Spend] rows", err)
 	}
 
+	if err := s.copyJournal(ctx, q, journal); err != nil {
+		return err
+	}
+
 	if s.laneShadow {
 		utxo.CountLaneSpends(laneStoreName, lanesCarried, lanesMissing)
 	}
@@ -543,6 +555,32 @@ func (s *Store) runSpendPlan(ctx context.Context, q pgx.Tx, p *spendPlan) error 
 	}
 
 	return s.classifyPlanMisses(ctx, q, p, done)
+}
+
+// copyJournal writes the journal rows of the outputs a spend DELETE took, by COPY. It runs in the
+// DELETE's database transaction, which every caller rolls back on an error, so the outputs and
+// their journal rows still commit together or not at all.
+func (s *Store) copyJournal(ctx context.Context, q pgx.Tx, journal [][]any) error {
+	if len(journal) == 0 {
+		return nil
+	}
+
+	if s.beforeJournalCopy != nil {
+		if err := s.beforeJournalCopy(); err != nil {
+			return err
+		}
+	}
+
+	cols := spendJournalCopyColumns
+	if s.laneCoinColumn {
+		cols = spendJournalCopyLaneColumns
+	}
+
+	if _, err := q.CopyFrom(ctx, pgx.Identifier{"spend_journal"}, cols, pgx.CopyFromRows(journal)); err != nil {
+		return errors.NewStorageError("[utxoset][Spend] journal copy", err)
+	}
+
+	return nil
 }
 
 // classifyPlanMisses turns "the DELETE did not take this row" into a specific error, per

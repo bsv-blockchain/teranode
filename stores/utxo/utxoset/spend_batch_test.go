@@ -1,6 +1,7 @@
 package utxoset
 
 import (
+	"context"
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2"
@@ -103,4 +104,73 @@ func TestSpendGivesAConflictingAndALockedInputEachAnErrorOfItsOwn(t *testing.T) 
 	require.Error(t, err)
 	require.True(t, errors.Is(spends[0].Err, errors.ErrTxConflicting), "got %v", spends[0].Err)
 	require.False(t, errors.Is(spends[0].Err, errors.ErrTxLocked), "a later conflicting spend reads as locked: %v", spends[0].Err)
+}
+
+// TestSpendWritesItsJournalByCopy pins that a spend writes its journal rows by COPY, one WAL record
+// per page instead of one heap insert per spent output, with and without the journal's lane column.
+func TestSpendWritesItsJournalByCopy(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		open func(t *testing.T) (*Store, context.Context)
+	}{
+		{"no lane columns", newTestStore},
+		{"every lane column", newLaneCopyStore},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ctx := tc.open(t)
+			require.NoError(t, s.SetBlockHeight(100))
+
+			parent := mkTx(t, 64, 8_000)
+			_, err := s.Create(ctx, parent, 100)
+			require.NoError(t, err)
+
+			vouts := make([]uint32, 64)
+			for i := range vouts {
+				vouts[i] = uint32(i) //nolint:gosec // a small test index
+			}
+
+			got := heapInserts(t, s, ctx, func() {
+				_, _, err = s.SpendAndCreate(ctx, spendParentTx(t, parent, nil, 1_000, vouts...), 100)
+				require.NoError(t, err)
+			}, "spend_journal")
+
+			require.Zero(t, got["spend_journal"].row, "journal rows were written one record per row")
+			require.Positive(t, got["spend_journal"].multi, "journal rows were not written by multi-insert")
+			require.Equal(t, 64, countRows(t, s, ctx, "spend_journal"))
+		})
+	}
+}
+
+// TestSpendJournalFailureLeavesTheUTXOsLive fails the journal write after the DELETE has taken the
+// UTXOs, on every attempt. The two are no longer one statement, so the database transaction is what
+// keeps them together: every UTXO must still be live, with no journal row and no child, however
+// often the spend is retried, and the spend must go through once the fault is gone.
+func TestSpendJournalFailureLeavesTheUTXOsLive(t *testing.T) {
+	s, ctx := newTestStore(t)
+	require.NoError(t, s.SetBlockHeight(100))
+
+	parent := mkTx(t, 3, 8_000)
+	_, err := s.Create(ctx, parent, 100)
+	require.NoError(t, err)
+
+	child := spendParentTx(t, parent, nil, 1_000, 0, 1, 2)
+
+	s.beforeJournalCopy = func() error { return errors.NewProcessingError("injected journal failure") }
+
+	for attempt := range 2 {
+		_, _, err = s.SpendAndCreate(ctx, child, 100)
+		require.Error(t, err, "attempt %d", attempt)
+
+		var live int
+		require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM utxo WHERE txid = $1`, hashBytes(parent)).Scan(&live))
+		require.Equal(t, 3, live, "attempt %d: the UTXOs the DELETE took must be back", attempt)
+		require.Zero(t, countRows(t, s, ctx, "spend_journal"), "attempt %d", attempt)
+		require.False(t, identExists(t, s, ctx, child), "attempt %d: no child without its spends", attempt)
+	}
+
+	s.beforeJournalCopy = nil
+
+	_, _, err = s.SpendAndCreate(ctx, child, 100)
+	require.NoError(t, err)
+	require.Equal(t, 3, countRows(t, s, ctx, "spend_journal"))
 }

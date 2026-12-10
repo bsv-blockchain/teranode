@@ -67,6 +67,10 @@ type Store struct {
 	beforeClaimCopy func()
 	beforeMinedCopy func()
 
+	// beforeJournalCopy is a test seam, run between a spend's DELETE and its journal COPY; an error
+	// from it fails the spend. Nil in production.
+	beforeJournalCopy func() error
+
 	// laneJudgedLeaves holds the journal partitions the pruner's lane rule judged, so a pass that
 	// retries a failed drop does not count them twice (lane_prune.go).
 	laneJudgedLeaves sync.Map

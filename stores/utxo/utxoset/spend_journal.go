@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strings"
 
 	subtree "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
@@ -154,6 +155,64 @@ var spendJournalLaneSQL = laneStatement(spendJournalSQL,
 	"d.hash_override\n      FROM del d\n)", "d.hash_override, d.lane_position\n      FROM del d\n)",
 	"SELECT d.vin, d.satoshis, d.script, d.hash_override FROM del d", "SELECT d.vin, d.satoshis, d.script, d.hash_override, d.lane_position FROM del d",
 )
+
+// spendDeleteForm is a spend statement without its journal arm: the DELETE alone, returning the
+// caller's columns first and then the journal row's, which runSpendPlan writes by COPY in the same
+// database transaction. The journal's INSERT ... SELECT wrote one heap WAL record per spent output;
+// COPY writes one per page of rows. The rows, and their columns, are the ones the arm inserted.
+func spendDeleteForm(stmt string, lanes bool) string {
+	const arm = ",\njournal AS ("
+
+	cut := strings.Index(stmt, arm)
+	if cut < 0 || strings.Count(stmt, arm) != 1 {
+		panic("utxoset: the spend statement has no journal arm to cut")
+	}
+
+	out := stmt[:cut] + "\nSELECT d.vin, d.satoshis, d.script, d.hash_override"
+	if lanes {
+		out += ", d.lane_position"
+	}
+
+	return out + ",\n       d.spent_height, d.spending_vin, d.created_height, d.spendable_from, d.flags,\n" +
+		"       d.mined_height, d.block_id, d.ukey, d.txid, d.spending_txid\n  FROM del d"
+}
+
+// The DELETE-only forms of spendJournalSQL and spendJournalLaneSQL.
+var (
+	spendDeleteSQL     = spendDeleteForm(spendJournalSQL, false)
+	spendDeleteLaneSQL = spendDeleteForm(spendJournalLaneSQL, true)
+)
+
+var (
+	spendJournalCopyColumns = []string{"spent_height", "spending_vin", "satoshis", "created_height", "spendable_from",
+		"flags", "mined_height", "block_id", "ukey", "txid", "spending_txid", "script", "hash_override"}
+	spendJournalCopyLaneColumns = append(append([]string(nil), spendJournalCopyColumns...), "lane_position")
+)
+
+// spendJournalRow is the part of a journal row the DELETE returns after the caller's columns.
+type spendJournalRow struct {
+	spentHeight, spendingVin, createdHeight, spendableFrom int32
+	flags                                                  int16
+	minedHeight, blockID                                   *int32
+	ukey                                                   [16]byte
+	txid, spendingTxid                                     []byte
+}
+
+func (r *spendJournalRow) dest() []any {
+	return []any{&r.spentHeight, &r.spendingVin, &r.createdHeight, &r.spendableFrom, &r.flags,
+		&r.minedHeight, &r.blockID, &r.ukey, &r.txid, &r.spendingTxid}
+}
+
+// copyRow is the journal row in spendJournalCopyColumns order, with the lane column when lanes.
+func (r *spendJournalRow) copyRow(satoshis int64, script, hashOverride []byte, lanePosition *int64, lanes bool) []any {
+	row := []any{r.spentHeight, r.spendingVin, satoshis, r.createdHeight, r.spendableFrom, r.flags,
+		r.minedHeight, r.blockID, r.ukey, r.txid, r.spendingTxid, script, hashOverride}
+	if lanes {
+		row = append(row, lanePosition)
+	}
+
+	return row
+}
 
 // ensureSpendJournalPartition creates the spend-journal leaf covering height, if absent.
 //
