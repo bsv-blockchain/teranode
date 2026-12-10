@@ -522,6 +522,11 @@ type SubtreeProcessor struct {
 	// MoveForwardBlock response fails; see TakeDrainResetRequested.
 	drainResetRequested atomic.Bool
 
+	// pendingReorgDrain is the queue drain a fork reorg that took the in-place fast path left for after
+	// its response (reorg_deferred_drain.go). reorgBlocks sets it when the reorg succeeded; the dispatcher
+	// runs and clears it. Only the processor goroutine touches it.
+	pendingReorgDrain *deferredBlockDrain
+
 	// mmapDir, when non-empty, enables mmap-backed subtree Nodes.
 	mmapDir string
 
@@ -1160,6 +1165,8 @@ func (stp *SubtreeProcessor) Start(ctx context.Context) {
 					stp.setCurrentRunningState(StateRunning)
 
 				case reorgReq := <-stp.reorgBlockChan:
+					reorgSucceeded := false
+
 					reorgReq.errChan <- stp.runHandlerWithRecover("reorgBlocks", func() error {
 						stp.setCurrentRunningState(StateReorg)
 						logger.Infof("[SubtreeProcessor] reorgReq subtree processor: %d, %d", len(reorgReq.moveBackBlocks), len(reorgReq.moveForwardBlocks))
@@ -1170,11 +1177,20 @@ func (stp *SubtreeProcessor) Start(ctx context.Context) {
 						if reorgErr == nil {
 							// run on the next loop iteration so the caller is not held up by a resize
 							stp.blockMaxSizeCheckPending.Store(true)
+
+							// set before the response goes out, as for a block's deferred drain
+							stp.announceDeferredReorgDrain()
+
+							reorgSucceeded = true
 						}
 
 						logger.Infof("[SubtreeProcessor] reorgReq subtree processor DONE: %d, %d", len(reorgReq.moveBackBlocks), len(reorgReq.moveForwardBlocks))
 						return reorgErr
 					})
+
+					if reorgSucceeded {
+						stp.runDeferredReorgDrain(processorCtx)
+					}
 
 					stp.setCurrentRunningState(StateRunning)
 
@@ -6370,7 +6386,10 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 	// leaves everything as it found it and falls through to the loops below.
 	slowBackBlocks, slowForwardBlocks := moveBackBlocks, moveForwardBlocks
 
-	var fastMarkOnLongestChain []chainhash.Hash
+	var (
+		fastMarkOnLongestChain []chainhash.Hash
+		fastDrain              *deferredBlockDrain
+	)
 
 	if stp.settings.BlockAssembly.ReorgFastPath {
 		fast, fastErr := stp.reorgInPlace(ctx, moveBackBlocks, moveForwardBlocks, moveBackConflicting)
@@ -6382,6 +6401,7 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 			slowBackBlocks, slowForwardBlocks = nil, nil
 			movedBackBlockTxMap = fast.movedBack
 			fastMarkOnLongestChain = fast.markOnLongestChain
+			fastDrain = fast.drain
 		}
 	}
 
@@ -6850,6 +6870,9 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
 	stp.drainAndLogDiskTxMapErr("reorgBlocks_commit")
 
 	stp.phases.done("finalize")
+
+	// Left for the dispatcher, which runs it after the response; only a reorg that succeeded leaves one.
+	stp.pendingReorgDrain = fastDrain
 
 	forkReorgSucceeded = true
 
