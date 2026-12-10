@@ -168,8 +168,9 @@ var (
 // Every label value these counters and histograms can take is exported at zero from the start.
 // A labelled series is otherwise born at its first event, already at one, and increase() over it
 // never shows that event: the first prune step error, drop or stamp alarm after a restart would be
-// invisible on the dashboard. The two gauge families are left out on purpose: a table appears in
-// them only once a prune pass has listed it.
+// invisible on the dashboard. With the zero exported, an event after the first scrape shows; one
+// before it still cannot. The two gauge families are left out on purpose: a table appears in them
+// only once a prune pass has listed it.
 func init() {
 	for _, step := range []string{"bodies", "undo", "containment", "reindex"} {
 		pruneStepSeconds.WithLabelValues(step)

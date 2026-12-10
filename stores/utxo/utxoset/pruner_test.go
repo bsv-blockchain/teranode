@@ -85,10 +85,14 @@ func TestPrunerDropsAContainmentWindowOnlyOnceStamped(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, minedRows(t, s, ctx, old), "one block short")
 
+	// Other tests share the counter and only raise it, so the drop shows as at least one.
+	droppedBefore := testutil.ToFloat64(partitionsDropped.WithLabelValues("tx_mined"))
+
 	require.NoError(t, s.SetBlockHeight(1_439))
 	_, err = svc.Prune(ctx, 1_439, "deadbeef")
 	require.NoError(t, err)
 	require.Equal(t, 0, minedRows(t, s, ctx, old), "partition 0 dropped at stamped_at + 576")
+	require.GreaterOrEqual(t, testutil.ToFloat64(partitionsDropped.WithLabelValues("tx_mined"))-droppedBefore, float64(1))
 	require.Equal(t, 1, minedRows(t, s, ctx, young), "partition 3 has no completion record")
 
 	floor, err := s.txMinedFloor(ctx)
@@ -282,6 +286,38 @@ func TestObserveRetention(t *testing.T) {
 			require.Equal(t, c.wantFrom, testutil.ToFloat64(retainedFromHeight.WithLabelValues(table)))
 			require.Equal(t, c.wantOverdue, testutil.ToFloat64(reclaimOverdue.WithLabelValues(table)))
 		})
+	}
+}
+
+// The journal parents' horizons come from the pass's own listing less what it dropped, each parent
+// on its own, so a pass that stopped partway reports the leaf it stopped at, and one that dropped
+// every listed leaf of a parent reports the cutoff.
+func TestOldestJournalLeafLeftAfterADropPass(t *testing.T) {
+	leaves := []leafState{
+		{parent: "spend_journal", name: "spend_journal_4", leaf: 4},
+		{parent: "conflict_children", name: "conflict_children_4", leaf: 4},
+		{parent: "spend_journal", name: "spend_journal_5", leaf: 5},
+		{parent: "conflict_children", name: "conflict_children_6", leaf: 6},
+	}
+
+	for _, c := range []struct {
+		name   string
+		parent string
+		gone   []string
+		want   uint32
+	}{
+		{"nothing dropped", "spend_journal", nil, 4},
+		{"stopped after the oldest", "spend_journal", []string{"spend_journal_4"}, 5},
+		{"the other parent's drop does not count", "conflict_children", []string{"spend_journal_4"}, 4},
+		{"conflict leaves are judged on their own", "conflict_children", []string{"conflict_children_4"}, 6},
+		{"every listed leaf dropped", "spend_journal", []string{"spend_journal_4", "spend_journal_5"}, 7},
+	} {
+		gone := map[string]bool{}
+		for _, name := range c.gone {
+			gone[name] = true
+		}
+
+		require.Equal(t, c.want, oldestJournalLeafLeft(leaves, c.parent, gone, 7), c.name)
 	}
 }
 

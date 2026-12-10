@@ -176,3 +176,33 @@ func TestADeepForkBlockInADroppedPartitionSettles(t *testing.T) {
 	_, err = s.SetMinedMulti(ctx, hashes(tx), main)
 	require.Error(t, err, "a block on the longest chain in a dropped partition is still refused")
 }
+
+// After a drop pass, tx_mined's horizon is its oldest partition left, overdue only once stamped
+// and past the undo lifetime. A pass that drops everything it listed leaves the history starting
+// above the last partition with nothing overdue; one that listed nothing has no height to report.
+func TestTxMinedLeftAfterADropPass(t *testing.T) {
+	windows := []windowState{{window: 3}, {window: 4}}
+	stamped := map[uint32]uint32{864: 1_200}
+	undoMaxLife := uint32(576)
+
+	for _, c := range []struct {
+		name          string
+		windows       []windowState
+		dropped       int
+		height        uint32
+		from, overdue uint32
+		listed        bool
+	}{
+		{"nothing listed", nil, 0, 5_000, 0, 0, false},
+		{"oldest stamped, not yet due", windows, 0, 1_775, 864, 0, true},
+		{"oldest stamped and due", windows, 0, 1_776, 864, 1, true},
+		{"oldest stamped, ten blocks late", windows, 0, 1_785, 864, 10, true},
+		{"oldest left is unstamped", windows, 1, 5_000, 1_152, 0, true},
+		{"every listed partition dropped", windows, 2, 5_000, 1_440, 0, true},
+	} {
+		from, overdue, listed := txMinedLeft(c.windows, c.dropped, stamped, c.height, undoMaxLife)
+		require.Equal(t, c.from, from, c.name)
+		require.Equal(t, c.overdue, overdue, c.name)
+		require.Equal(t, c.listed, listed, c.name)
+	}
+}

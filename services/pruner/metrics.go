@@ -302,7 +302,7 @@ func _initPrometheusMetrics() {
 	)
 
 	// Every outcome and skip reason is exported at zero from the start, so the first one after a
-	// restart shows in increase() rather than being born at one.
+	// restart shows in increase() rather than being born at one, provided a scrape saw the zero.
 	for _, outcome := range []string{"completed", "nothing_stampable", "abandoned", "ancestry_rejected", "error"} {
 		stampDrains.WithLabelValues(outcome)
 	}

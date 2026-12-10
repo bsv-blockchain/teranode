@@ -260,19 +260,11 @@ func (s *Store) dropStampedTxMinedWindows(ctx context.Context, height uint32) (i
 	dropped := 0
 
 	// Oldest first and stopping at the first partition that cannot go, so windows[dropped] is the
-	// oldest left whichever way the pass ends. Its drop is due at stamped_at plus the undo
-	// lifetime; an unstamped partition is not due yet, and the stamp's own lag reports it.
+	// oldest left whichever way the pass ends.
 	defer func() {
-		if dropped >= len(windows) {
-			return
-		}
-
-		oldest := windows[dropped]
-		retainedFromHeight.WithLabelValues("tx_mined").Set(float64(oldest.window * TxMinedPartitionBlocks))
-
-		var overdue uint32
-		if stampedAt, ok := records[oldest.window*TxMinedPartitionBlocks]; ok {
-			overdue = overdueBlocks(height, stampedAt+s.undoMaxLife())
+		from, overdue, listed := txMinedLeft(windows, dropped, records, height, s.undoMaxLife())
+		if listed {
+			retainedFromHeight.WithLabelValues("tx_mined").Set(float64(from))
 		}
 
 		reclaimOverdue.WithLabelValues("tx_mined").Set(float64(overdue))
@@ -377,6 +369,30 @@ UPDATE tx_mined_floor SET floor = GREATEST(floor, %[3]d) WHERE id = 0;`, w.name,
 	}
 
 	return dropped, nil
+}
+
+// txMinedLeft is where tx_mined stands after a drop pass over windows, oldest first, that dropped
+// the first dropped of them: the first height it still holds and how many blocks that partition is
+// past due. Its drop is due at stamped_at plus the undo lifetime; an unstamped partition is not due
+// yet, and the stamp's own lag reports it. With every listed partition gone, the history starts
+// above the last of them at the earliest and nothing is overdue. listed is false when the pass
+// listed no partition, so there is no height to report.
+func txMinedLeft(windows []windowState, dropped int, records map[uint32]uint32, height, undoMaxLife uint32) (from, overdue uint32, listed bool) {
+	if len(windows) == 0 {
+		return 0, 0, false
+	}
+
+	if dropped >= len(windows) {
+		return (windows[len(windows)-1].window + 1) * TxMinedPartitionBlocks, 0, true
+	}
+
+	from = windows[dropped].window * TxMinedPartitionBlocks
+
+	if stampedAt, ok := records[from]; ok {
+		overdue = overdueBlocks(height, stampedAt+undoMaxLife)
+	}
+
+	return from, overdue, true
 }
 
 // preDropCheck reports whether any identity row is still joined to a containment row of the
