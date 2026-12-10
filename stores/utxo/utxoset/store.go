@@ -269,21 +269,9 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 		}
 	}
 
-	dsn := *storeURL
-	if dsn.Scheme == utxo.NettingStoreScheme {
-		dsn.Scheme = "postgres"
-	}
-
-	// seeding is this store's own argument, not the driver's: left on the URL, the driver would
-	// send it to the server as a runtime parameter, which the server refuses.
-	q := dsn.Query()
-	seeding := q.Get("seeding") == "true"
-	q.Del("seeding")
-	dsn.RawQuery = q.Encode()
-
-	cfg, err := pgxpool.ParseConfig(dsn.String())
+	cfg, seeding, err := poolConfig(storeURL)
 	if err != nil {
-		return nil, errors.NewStorageError("[utxoset] parse dsn", err)
+		return nil, err
 	}
 
 	// Postgres must not JIT-compile this store's queries, and the reason is the row estimates
@@ -590,4 +578,27 @@ func spendJournalRetention(logger ulogger.Logger, configured uint32) uint32 {
 	default:
 		return configured
 	}
+}
+
+// poolConfig is the driver configuration a store URL names, with the utxoset scheme read as
+// postgres. seeding is this store's own argument, not the driver's: left on the URL, the driver
+// would send it to the server as a runtime parameter, which the server refuses. So it is taken off
+// and returned.
+func poolConfig(storeURL *url.URL) (*pgxpool.Config, bool, error) {
+	dsn := *storeURL
+	if dsn.Scheme == utxo.NettingStoreScheme {
+		dsn.Scheme = "postgres"
+	}
+
+	q := dsn.Query()
+	seeding := q.Get("seeding") == "true"
+	q.Del("seeding")
+	dsn.RawQuery = q.Encode()
+
+	cfg, err := pgxpool.ParseConfig(dsn.String())
+	if err != nil {
+		return nil, false, errors.NewStorageError("[utxoset] parse dsn", err)
+	}
+
+	return cfg, seeding, nil
 }

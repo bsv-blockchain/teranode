@@ -60,6 +60,24 @@ type recordingReadStore struct {
 	failWith     error
 }
 
+type cancelAwareReadStore struct {
+	blob.Store
+	started chan struct{}
+	stopped chan struct{}
+	release chan struct{}
+}
+
+func (r *cancelAwareReadStore) GetIoReader(ctx context.Context, _ []byte, _ fileformat.FileType, _ ...options.FileOption) (io.ReadCloser, error) {
+	close(r.started)
+	select {
+	case <-ctx.Done():
+		close(r.stopped)
+		return nil, ctx.Err()
+	case <-r.release:
+		return nil, errors.NewStorageError("test reader released")
+	}
+}
+
 func (r *recordingReadStore) GetIoReader(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...options.FileOption) (io.ReadCloser, error) {
 	r.mu.Lock()
 	if r.counts == nil {
@@ -312,6 +330,47 @@ func newExternalBatchStore(t testing.TB, batchSize int) *Store {
 	s.outpointBatcher = outpoints
 
 	return s
+}
+
+func TestParentOutputsForValidationCancelsExternalRead(t *testing.T) {
+	s := newExternalBatchStore(t, 1)
+	reader := &cancelAwareReadStore{
+		Store:   s.externalStore,
+		started: make(chan struct{}),
+		stopped: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	defer close(reader.release)
+	s.externalStore = reader
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	parentHash := *fanOutParent(t, 2).TxIDChainHash()
+
+	finished := make(chan error, 1)
+	go func() {
+		_, err := s.ParentOutputsForValidation(ctx, []utxo.Outpoint{{TxID: parentHash, Vout: 0}})
+		finished <- err
+	}()
+
+	select {
+	case <-reader.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("external read did not start")
+	}
+	cancel()
+
+	select {
+	case err := <-finished:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancelled call did not return")
+	}
+	select {
+	case <-reader.stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("external read continued after its caller was cancelled")
+	}
 }
 
 // consolidation spends every output of parent, as the wave blocks from 823,236 do.

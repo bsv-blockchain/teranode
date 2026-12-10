@@ -3,6 +3,7 @@ package blockvalidation
 import (
 	"context"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"sync"
@@ -933,7 +934,7 @@ func TestSetMined_InterruptedHealPastTheRetention_LeavesTheBlockUnmarked(t *test
 			stored, err := h.chain.GetBlock(h.ctx, f.block.Hash())
 			require.NoError(t, err)
 
-			existing, _, _, _, err := h.bv.countMissingRecords(h.ctx, stored)
+			existing, _, _, _, err := h.bv.countMissingRecords(h.ctx, stored, nil)
 			require.NoError(t, err)
 
 			markerID, err := h.bv.healMarkerID(h.ctx, f.block.Hash())
@@ -1229,6 +1230,26 @@ func (s *killBlobStore) Set(ctx context.Context, key []byte, fileType fileformat
 	}
 
 	callErr := s.Store.Set(ctx, key, fileType, value, opts...)
+	if err == nil {
+		return callErr
+	}
+
+	s.k.die()
+
+	return err
+}
+
+// SetFromReader is a kill point of its own: the UTXO store streams an external transaction's
+// file through it.
+func (s *killBlobStore) SetFromReader(ctx context.Context, key []byte, fileType fileformat.FileType, reader io.ReadCloser, opts ...options.FileOption) error {
+	run, err := s.k.gate("blob.SetFromReader " + fileType.String())
+	if !run {
+		_ = reader.Close()
+
+		return err
+	}
+
+	callErr := s.Store.SetFromReader(ctx, key, fileType, reader, opts...)
 	if err == nil {
 		return callErr
 	}
@@ -1807,7 +1828,7 @@ func TestSetMined_HealIfRecordsNameAnUnstoredBlock(t *testing.T) {
 				h.bv.blockchainClient = tc.chain(h.bv.blockchainClient)
 			}
 
-			err = h.bv.healIfRecordsNameAnUnstoredBlock(h.ctx, f.block.Hash(), ids)
+			healed, err := h.bv.healIfRecordsNameAnUnstoredBlock(h.ctx, f.block.Hash(), ids)
 			if tc.wantErr {
 				require.Error(t, err)
 
@@ -1819,6 +1840,7 @@ func TestSetMined_HealIfRecordsNameAnUnstoredBlock(t *testing.T) {
 			}
 
 			require.NoError(t, err)
+			require.Equal(t, tc.wantHealed, healed)
 
 			// A block is healed once per process, so a second heal runs only if the first did not.
 			again, err := h.bv.healIncompleteQuickValidation(h.ctx, f.block.Hash(), true)
@@ -1944,7 +1966,7 @@ func TestQuickValidate_KillInsideAWideTransactionsCreate_CatchupRecovers(t *test
 
 					var inner []string
 					for _, name := range names {
-						if strings.HasPrefix(name, "aerospike ") || name == "blob.Set "+fileformat.FileTypeTx.String() {
+						if strings.HasPrefix(name, "aerospike ") || name == "blob.SetFromReader "+fileformat.FileTypeTx.String() {
 							inner = append(inner, name)
 						}
 					}
@@ -2344,7 +2366,7 @@ func TestDropUnstoredIDs_FailedLookupKeepsTheID(t *testing.T) {
 	_, meta, err := h.chain.GetBlockHeader(h.ctx, f.block.Hash())
 	require.NoError(t, err)
 
-	existing, _, _, _, err := h.bv.countMissingRecords(h.ctx, stored)
+	existing, _, _, _, err := h.bv.countMissingRecords(h.ctx, stored, nil)
 	require.NoError(t, err)
 
 	otherID := meta.ID + 1000

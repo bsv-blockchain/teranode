@@ -22,6 +22,7 @@ import (
 	"github.com/bsv-blockchain/go-wire"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/services/blockassembly/blockassembly_api"
 	"github.com/bsv-blockchain/teranode/services/blockassembly/mining"
 	"github.com/bsv-blockchain/teranode/services/blockassembly/subtreeprocessor"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
@@ -359,9 +360,17 @@ func TestBlockAssembly_Start(t *testing.T) {
 		// mock carries no real chain data, so return not-found and exercise the
 		// documented non-fatal path (check-error is logged and swallowed, Start
 		// still succeeds).
-		blockchainClient.On("GetBlockByHeight", mock.Anything, uint32(1)).Return(nil, errors.ErrNotFound)
+		// The readiness wait must not see the tip while that check runs.
+		var blockAssembler *BlockAssembler
 
-		blockAssembler, err := NewBlockAssembler(t.Context(), ulogger.TestLogger{}, tSettings, stats, utxoStore, nil, blockchainClient, nil)
+		probed := false
+		blockchainClient.On("GetBlockByHeight", mock.Anything, uint32(1)).Return(nil, errors.ErrNotFound).Run(func(mock.Arguments) {
+			probed = true
+			_, published := blockAssembler.ProcessedBlock()
+			assert.False(t, published, "the processed block is published only after the startup coinbase check")
+		})
+
+		blockAssembler, err = NewBlockAssembler(t.Context(), ulogger.TestLogger{}, tSettings, stats, utxoStore, nil, blockchainClient, nil)
 		require.NoError(t, err)
 		require.NotNil(t, blockAssembler)
 
@@ -372,6 +381,13 @@ func TestBlockAssembly_Start(t *testing.T) {
 
 		assert.Equal(t, uint32(1), height)
 		assert.Equal(t, bestBlockHeader.Hash(), header.Hash())
+
+		require.True(t, probed, "precondition: Start ran the coinbase check")
+
+		processed, published := blockAssembler.ProcessedBlock()
+		require.True(t, published, "Start publishes the processed block")
+		assert.Equal(t, uint32(1), processed.Height)
+		assert.Equal(t, *bestBlockHeader.Hash(), processed.Hash)
 	})
 
 	t.Run("Start with cleanup service enabled", func(t *testing.T) {
@@ -3668,4 +3684,255 @@ func TestLoadUnminedTransactionsUsesTheSkippingScan(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestProcessedBlock_StaysAtWhatTheCoinbasesCoverUntilAMoveSucceeds: block validation's readiness
+// wait reads this height without queueing on the subtree processor loop, so while a move holds
+// that loop it must answer at once with a block whose coinbases exist, and only a success raises it.
+func TestProcessedBlock_StaysAtWhatTheCoinbasesCoverUntilAMoveSucceeds(t *testing.T) {
+	resetHold := func(err error) func(*subtreeprocessor.MockSubtreeProcessor, func(mock.Arguments)) {
+		return func(stp *subtreeprocessor.MockSubtreeProcessor, hold func(mock.Arguments)) {
+			stp.On("WaitForPendingBlocks", mock.Anything).Return(nil)
+			stp.On("Reset", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+				Return(subtreeprocessor.ResetResponse{Err: err, Rotated: err != nil}).Run(hold).Once()
+		}
+	}
+
+	announce := func(ctx context.Context, items *baTestItems, _ *model.BlockHeader, _ uint32) {
+		items.blockAssembler.processNewBlockAnnouncement(ctx)
+	}
+
+	reset := func(ctx context.Context, items *baTestItems, target *model.BlockHeader, height uint32) {
+		_, _ = items.blockAssembler.resetToBlockWithResponse(ctx, target, height)
+	}
+
+	for _, tc := range []struct {
+		name string
+		// fork puts block assembly on a[2] and the best chain on b[2], which forks from a[0], so
+		// two blocks leave the chain. Without it block assembly is on a[0] and the best chain on a[1].
+		fork  bool
+		hold  func(stp *subtreeprocessor.MockSubtreeProcessor, hold func(mock.Arguments))
+		start func(ctx context.Context, items *baTestItems, target *model.BlockHeader, height uint32)
+		// currentInside is CurrentBlock's height while the move runs; 0 skips the check.
+		currentInside uint32
+		// failed means the move fails, so the processed block must stay where it was lowered.
+		failed bool
+	}{
+		{
+			name: "move forward",
+			hold: func(stp *subtreeprocessor.MockSubtreeProcessor, hold func(mock.Arguments)) {
+				stp.On("MoveForwardBlock", mock.Anything).Return(nil).Run(hold).Once()
+			},
+			start:         announce,
+			currentInside: 1,
+		},
+		{
+			name:          "reset forward, which reports its target as the current block first",
+			hold:          resetHold(nil),
+			start:         reset,
+			currentInside: 2,
+		},
+		{
+			name: "reorg onto a fork",
+			fork: true,
+			hold: func(stp *subtreeprocessor.MockSubtreeProcessor, hold func(mock.Arguments)) {
+				once := &sync.Once{}
+				holdOnce := func(args mock.Arguments) { once.Do(func() { hold(args) }) }
+
+				stp.On("WaitForPendingBlocks", mock.Anything).Return(nil).Maybe()
+				stp.On("Reorg", mock.Anything, mock.Anything).Return(nil).Run(holdOnce).Maybe()
+				stp.On("Reset", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).
+					Return(subtreeprocessor.ResetResponse{}).Run(holdOnce).Maybe()
+			},
+			start: announce,
+		},
+		{
+			name:          "reset onto a fork",
+			fork:          true,
+			hold:          resetHold(nil),
+			start:         reset,
+			currentInside: 4,
+		},
+		{
+			name:          "failed reset onto a fork",
+			fork:          true,
+			hold:          resetHold(errors.NewProcessingError("reset failed after removing coinbases")),
+			start:         reset,
+			currentInside: 4,
+			failed:        true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			initPrometheusMetrics()
+			ctx := t.Context()
+
+			items := setupBlockAssemblyTest(t)
+			genesis := genesisHeader(t, items)
+			a := buildChain(genesis, 2, 41000)
+			addChain(t, items, a)
+
+			// Before the move the coinbases cover block assembly's own tip. During it they cover
+			// the last block both chains share, and after a success the target.
+			from, fromHeight, target, targetHeight, covered := a[0], uint32(1), a[1], uint32(2), a[0]
+			if tc.fork {
+				a = append(a, buildChain(a[1], 1, 43000)...)
+				addChain(t, items, a[2:])
+				b := buildChain(a[0], 3, 42000)
+				addChain(t, items, b)
+				from, fromHeight, target, targetHeight = a[2], 3, b[2], 4
+			}
+
+			items.blockAssembler.setBestBlockHeader(from, fromHeight)
+			items.blockAssembler.setProcessedBlock(from, fromHeight)
+			startProcessed, _ := items.blockAssembler.ProcessedBlock()
+
+			entered := make(chan struct{})
+			release := make(chan struct{})
+
+			var currentInside uint32
+
+			stp := &subtreeprocessor.MockSubtreeProcessor{}
+			tc.hold(stp, func(mock.Arguments) {
+				_, currentInside = items.blockAssembler.CurrentBlock()
+				close(entered)
+				<-release
+			})
+			stp.On("GetCurrentBlockHeader").Return(target).Maybe()
+			// GetBlockAssemblyState's atomic reads; a read through the held loop would block.
+			stp.On("SubtreeCount").Return(0)
+			stp.On("TxCount").Return(uint64(0))
+			stp.On("QueueLength").Return(int64(0))
+			// The loop is busy, so a read that queued on it would wait for the release.
+			stp.On("GetSubtreeHashes", mock.Anything).Run(func(mock.Arguments) { <-release }).Return([]chainhash.Hash{}).Maybe()
+			injectMockStp(t, items, stp)
+
+			server := &BlockAssembly{blockAssembler: items.blockAssembler, logger: items.blockAssembler.logger}
+
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				tc.start(ctx, items, target, targetHeight)
+			}()
+
+			select {
+			case <-entered:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the subtree processor was never asked to move")
+			}
+
+			// A move that takes blocks off the chain changes the generation, before it removes any
+			// coinbase; a raise keeps it.
+			generation := startProcessed.Generation
+			if tc.fork {
+				generation++
+			}
+
+			requireProcessedHeight(t, server, 1, covered, generation)
+			stp.AssertNotCalled(t, "GetSubtreeHashes", mock.Anything)
+
+			if tc.currentInside != 0 {
+				require.Equal(t, tc.currentInside, currentInside, "CurrentBlock while the move runs")
+			}
+
+			close(release)
+			<-done
+
+			if tc.failed {
+				requireProcessedHeight(t, server, 1, covered, generation)
+				return
+			}
+
+			requireProcessedHeight(t, server, targetHeight, target, generation)
+		})
+	}
+}
+
+// requireProcessedHeight calls GetBlockAssemblyState and fails if it does not answer within
+// half a second, which a read queued behind the held subtree processor loop would not do.
+func requireProcessedHeight(t *testing.T, server *BlockAssembly, height uint32, header *model.BlockHeader, generation uint64) {
+	t.Helper()
+
+	type answer struct {
+		resp *blockassembly_api.StateMessage
+		err  error
+	}
+
+	answerCh := make(chan answer, 1)
+
+	go func() {
+		resp, err := server.GetBlockAssemblyState(t.Context(), &blockassembly_api.EmptyMessage{})
+		answerCh <- answer{resp: resp, err: err}
+	}()
+
+	select {
+	case got := <-answerCh:
+		require.NoError(t, got.err)
+		require.NotNil(t, got.resp.ProcessedBlock)
+		require.Equal(t, height, got.resp.ProcessedBlock.Height)
+		require.Equal(t, header.Hash().CloneBytes(), got.resp.ProcessedBlock.Hash)
+		require.Equal(t, generation, got.resp.ProcessedBlock.Generation, "generation")
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("GetBlockAssemblyState waited on the subtree processor loop")
+	}
+}
+
+// TestLowerProcessedBlockBelow pins that every move taking blocks off the chain changes the
+// generation, lowering the block only when it is above their common ancestor, and that each
+// block assembly starts at its own random generation.
+func TestLowerProcessedBlockBelow(t *testing.T) {
+	parent := &model.BlockHeader{Version: 1, Nonce: 1, HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{}, Bits: model.NBit{}}
+	child := &model.BlockHeader{Version: 1, Nonce: 2, HashPrevBlock: parent.Hash(), HashMerkleRoot: &chainhash.Hash{}, Bits: model.NBit{}}
+	moveBack := []blockWithMeta{{block: &model.Block{Header: child}, meta: &model.BlockHeaderMeta{Height: 3}}}
+
+	for _, tc := range []struct {
+		name          string
+		publishedAt   uint32 // 0: nothing published
+		moveBack      []blockWithMeta
+		wantHeight    uint32
+		wantHash      *chainhash.Hash
+		wantBumped    bool
+		wantPublished bool
+	}{
+		{name: "nothing published stays unpublished", moveBack: moveBack},
+		{name: "above the ancestor is lowered to it", publishedAt: 5, moveBack: moveBack, wantHeight: 2, wantHash: parent.Hash(), wantBumped: true, wantPublished: true},
+		{name: "at the lowest moved-back block is lowered to the ancestor", publishedAt: 3, moveBack: moveBack, wantHeight: 2, wantHash: parent.Hash(), wantBumped: true, wantPublished: true},
+		{name: "at the ancestor keeps its block", publishedAt: 2, moveBack: moveBack, wantHeight: 2, wantHash: child.Hash(), wantBumped: true, wantPublished: true},
+		{name: "nothing moved back changes nothing", publishedAt: 5, wantHeight: 5, wantHash: child.Hash(), wantPublished: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			blockAssembler := &BlockAssembler{}
+			if tc.publishedAt > 0 {
+				blockAssembler.setProcessedBlock(child, tc.publishedAt)
+			}
+
+			before, _ := blockAssembler.ProcessedBlock()
+
+			blockAssembler.lowerProcessedBlockBelow(tc.moveBack)
+
+			after, published := blockAssembler.ProcessedBlock()
+			require.Equal(t, tc.wantPublished, published)
+
+			if !published {
+				return
+			}
+
+			require.Equal(t, tc.wantHeight, after.Height)
+			require.Equal(t, *tc.wantHash, after.Hash)
+
+			wantGeneration := before.Generation
+			if tc.wantBumped {
+				wantGeneration++
+			}
+
+			require.Equal(t, wantGeneration, after.Generation)
+		})
+	}
+
+	first, second := &BlockAssembler{}, &BlockAssembler{}
+	first.setProcessedBlock(child, 1)
+	second.setProcessedBlock(child, 1)
+
+	firstProcessed, _ := first.ProcessedBlock()
+	secondProcessed, _ := second.ProcessedBlock()
+	require.NotEqual(t, firstProcessed.Generation, secondProcessed.Generation, "two starts drew the same generation")
 }

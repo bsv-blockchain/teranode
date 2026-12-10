@@ -463,6 +463,8 @@ func (s *Store) runSpendPlan(ctx context.Context, q pgx.Tx, p *spendPlan) error 
 	// The spends whose journal row carries the output's lane position, and those whose does not.
 	var lanesCarried, lanesMissing int
 
+	strict := s.laneStrict()
+
 	for rows.Next() {
 		var (
 			k            int32
@@ -510,6 +512,15 @@ func (s *Store) runSpendPlan(ctx context.Context, q pgx.Tx, p *spendPlan) error 
 		if err := p.claimMismatch(in, p.perItem[item][vin], satoshis, script, hashOverride,
 			p.skipClaim[item]); err != nil {
 			p.perItem[item][vin].Err = err
+		}
+
+		// Under strict lane input a parent without a lane position is a fault, so the spend is
+		// refused like any other failed input, and its caller rolls the transaction back. A
+		// conflict resolution's own records (recorded) are not: utxo.ProcessConflicting refused
+		// its winners before unspending anything, and a rollback must put the owners back.
+		if strict && !p.recorded && !validLanePosition(lanePosition) && p.perItem[item][vin].Err == nil {
+			sp := p.perItem[item][vin]
+			sp.Err = utxo.NewLaneParentMissingError(sp.TxID, sp.Vout)
 		}
 
 		if in != nil {
@@ -759,9 +770,14 @@ func (s *Store) namePlanSpenders(ctx context.Context, q pgx.Tx, p *spendPlan, do
 			sp.Err = p.claimMismatch(in, sp, satoshis, script, hashOverride, p.skipClaim[p.owner[k]])
 
 			// A replay answers its parent's lane position from the journal row, as the first
-			// spend answered it from the coin row.
+			// spend answered it from the coin row, and under strict lane input is refused without
+			// one, as the first spend was.
 			if s.laneShadow && lanePosition != nil {
 				sp.ParentLanePosition = lane.FromSigned(*lanePosition)
+			}
+
+			if sp.Err == nil && s.laneStrict() && !p.recorded && !validLanePosition(lanePosition) {
+				sp.Err = utxo.NewLaneParentMissingError(sp.TxID, sp.Vout)
 			}
 
 			if in != nil {

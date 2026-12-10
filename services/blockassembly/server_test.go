@@ -790,6 +790,10 @@ func TestGetBlockAssemblyStateCoverage(t *testing.T) {
 			assert.GreaterOrEqual(t, resp.TxCount, uint64(0))
 			assert.GreaterOrEqual(t, resp.SubtreeCount, uint32(0))
 			assert.NotEmpty(t, resp.BlockAssemblyState)
+			// Start has published the block it resumed from.
+			require.True(t, resp.ReportsProcessedBlock)
+			require.NotNil(t, resp.ProcessedBlock)
+			require.Equal(t, resp.CurrentHeight, resp.ProcessedBlock.Height)
 		} else {
 			// Error case also provides coverage
 			assert.NotNil(t, err)

@@ -3,13 +3,16 @@ package utxoset
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"os"
 	"sync"
 	"testing"
 
 	tpostgres "github.com/bsv-blockchain/teranode/test/utils/postgres"
+	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // externalDSNEnv names the variable that points the suite at an existing PostgreSQL
@@ -149,6 +152,31 @@ func storeDSN(t testing.TB, s *Store) string {
 	}
 
 	return dsn.(string)
+}
+
+// openPeerStore opens a second store on base's database, as a second service of the same node
+// does: its own pool and per-table mutexes, sharing the schema. tweak, if set, adjusts the URL's
+// query first.
+func openPeerStore(t *testing.T, base *Store, tweak func(q url.Values)) *Store {
+	t.Helper()
+
+	dsn := storeDSN(t, base)
+	u, err := url.Parse(dsn)
+	require.NoError(t, err)
+
+	if tweak != nil {
+		q := u.Query()
+		tweak(q)
+		u.RawQuery = q.Encode()
+	}
+
+	s, err := New(context.Background(), ulogger.TestLogger{}, base.settings, u)
+	require.NoError(t, err, "opening a second store on the test database")
+
+	closeOnCleanup(t, s)
+	rememberDSN(t, s, dsn)
+
+	return s
 }
 
 // TestMain stops the shared container once the suite is done. CI turns off the
