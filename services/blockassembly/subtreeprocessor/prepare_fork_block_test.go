@@ -634,6 +634,11 @@ func TestPrepareForkBlock_NotBuiltWhenTheMemoryGateFails(t *testing.T) {
 
 			require.Eventually(t, func() bool { return len(forkEntries(f.stp)) == 0 }, 10*time.Second, 5*time.Millisecond)
 			require.Equal(t, int32(2), f.gated.reads.Load()-reads, "only the bind read the subtrees, no set was built")
+
+			// a set that was never built is charged nothing once its build has ended
+			retired, err := f.stp.retiredForkBytes(context.Background(), 0, nil)
+			require.NoError(t, err)
+			require.Zero(t, retired)
 		})
 	}
 }

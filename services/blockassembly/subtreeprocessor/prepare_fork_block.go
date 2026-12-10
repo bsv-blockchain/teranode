@@ -33,6 +33,7 @@ type forkPrepared struct {
 	conflicting []chainhash.Hash
 	err         error
 	reserved    uint64 // what its gate reserved, until its build ends; guarded by preparedMu
+	allocating  bool   // set when the set's build starts; only the build's goroutine reads and writes it
 
 	// lost is the lost block's delta against the competitor's set, started when the competitor's set
 	// is built and shared with its child. firstMask is the competitor's hashes in the child's set,
@@ -50,7 +51,7 @@ type forkPrepared struct {
 // retired set can be collected once its build ends while its charge stays.
 type forkCharge struct {
 	done      chan struct{}
-	txCount   uint64 // set before done is closed
+	txCount   uint64 // set before done is closed, and only if the build of the set started
 	maskBytes uint64 // the first-winner mask's, set before done is closed
 }
 
@@ -122,7 +123,11 @@ func (stp *SubtreeProcessor) endForkReservation(e *forkPrepared) {
 	stp.preparedMu.Lock()
 	stp.forkReserved -= e.reserved
 	if e.charge != nil {
-		e.charge.txCount = e.txCount
+		// a build that failed before it started allocated no set, whatever count it had sized it by
+		if e.allocating {
+			e.charge.txCount = e.txCount
+		}
+
 		e.charge.maskBytes = uint64(len(e.firstMask)) * 8
 	}
 
@@ -657,6 +662,8 @@ func (stp *SubtreeProcessor) markFirstWinner(ctx context.Context, e *forkPrepare
 // buildForkTxMap builds the set of every subtree of e's blocks, bounded to a quarter of the cores,
 // with the subtrees that are still to be checked verified.
 func (stp *SubtreeProcessor) buildForkTxMap(ctx context.Context, e *forkPrepared) (err error) {
+	e.allocating = true
+
 	subtrees := make(map[chainhash.Hash]int)
 
 	for _, list := range e.subtrees {
