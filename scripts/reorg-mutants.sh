@@ -13,7 +13,7 @@
 #
 # Usage: scripts/reorg-mutants.sh [test regex]
 #   REORG_MUTANT_TESTS  test regex (default: the reorg scenario, oracle and
-#                       differential tests, and the supersede-before-clear pin)
+#                       differential tests, the supersede-before-clear pin and the fork and reorg gates)
 set -euo pipefail
 shopt -s nullglob
 
@@ -22,7 +22,7 @@ cd "$repo_root"
 
 pkg=./services/blockassembly/subtreeprocessor
 mutant_dir=services/blockassembly/subtreeprocessor/testdata/mutants
-tests=${1:-${REORG_MUTANT_TESTS:-^(TestReorgScenario|TestReorgDifferential|TestOrderOracle|TestResetSupersedes)}}
+tests=${1:-${REORG_MUTANT_TESTS:-^(TestReorgScenario|TestReorgDifferential|TestOrderOracle|TestPrepareForkBlock_(LetGoSets|UnfinishedSet|UnmatchedSet)|TestForkAndReorgGates|TestPrepareBlock_LastSubtreeBodyBoundToItsKey|TestResetSupersedes)}}
 
 # run_tests returns 0 when the tests pass, 1 when a test failed by assertion and 2 when the run
 # broke (timeout, any panic, build error): only 1 is a kill. A test that panics also prints

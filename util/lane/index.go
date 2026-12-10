@@ -2,6 +2,7 @@ package lane
 
 import (
 	"bytes"
+	"cmp"
 	"math/bits"
 	"slices"
 	"sync"
@@ -69,6 +70,9 @@ const (
 	// ViaFloor is the floor: the position is below its lane's floor and not listed, so a settled
 	// main-chain block took it.
 	ViaFloor
+	// ViaUnread is no answer because a row the lookup needed was spilled past the index's budget and
+	// its hole data was not in memory (its read queued or failed): the index cannot judge the position.
+	ViaUnread
 )
 
 // String is the metric label for v.
@@ -78,6 +82,8 @@ func (v Via) String() string {
 		return "row"
 	case ViaFloor:
 		return "floor"
+	case ViaUnread:
+		return "unread"
 	default:
 		return "none"
 	}
@@ -118,8 +124,14 @@ type IndexBlock struct {
 // positions and many rows overlap: Roaring stores such a row as sorted arrays, and a lookup tests
 // every overlapping row, each test a binary search that misses the cache. A bitset test is one
 // read.
+//
+// A spilled row is one whose hole data the index dropped past its byte budget (Overflow): it keeps
+// its entry, and a lookup at or above its first hole reads the bitmap back through the overflow's
+// cache. It has neither bits nor taken, like a range row, and spilled tells the two apart.
 type indexRow struct {
 	blockID   uint32
+	lane      uint8
+	spilled   bool
 	first     uint64
 	last      uint64
 	firstHole uint64
@@ -138,28 +150,56 @@ const (
 	plainBitsetMaxTaken  = 1 << 22
 )
 
-// takes reports whether the row's block took p, which lies within first to last.
-func (r *indexRow) takes(p uint64) bool {
-	if p < r.firstHole || (r.bits == nil && r.taken == nil) {
-		return true
+// takes reports whether the row's block took p, which lies within first to last. known is false
+// for a spilled row at or above its first hole: its hole data must be read back first.
+func (r *indexRow) takes(p uint64) (taken, known bool) {
+	if p < r.firstHole {
+		return true, true
 	}
 
 	if r.bits != nil {
 		off := p - r.first
 
-		return r.bits[off>>6]&(1<<(off&63)) != 0
+		return r.bits[off>>6]&(1<<(off&63)) != 0, true
 	}
 
-	return r.taken.Contains(p)
+	if r.taken != nil {
+		return r.taken.Contains(p), true
+	}
+
+	return true, !r.spilled
 }
 
-// bitmap is the positions the row took, built for a range row or a plain bitset.
+// holeBytes is the memory the row's hole data holds: its bitset or loaded bitmap, 0 for a range or
+// spilled row.
+func (r *indexRow) holeBytes() uint64 {
+	switch {
+	case r.bits != nil:
+		return uint64(len(r.bits)) * 8
+	case r.taken != nil:
+		return r.taken.GetSizeInBytes()
+	default:
+		return 0
+	}
+}
+
+// spilledCopy is the row without its hole data.
+func (r *indexRow) spilledCopy() *indexRow {
+	return &indexRow{blockID: r.blockID, lane: r.lane, spilled: true, first: r.first, last: r.last, firstHole: r.firstHole, seeded: r.seeded}
+}
+
+// bitmap is the positions the row took, built for a range row or a plain bitset. A spilled row must
+// be read back first (IndexSnapshot.resident).
 func (r *indexRow) bitmap() *roaring64.Bitmap {
 	if r.taken != nil {
 		return r.taken
 	}
 
 	bm := roaring64.New()
+
+	if r.spilled {
+		panic("lane index: bitmap of a spilled row")
+	}
 
 	if r.bits == nil {
 		bm.AddRange(r.first, r.last+1)
@@ -338,8 +378,39 @@ type IndexSnapshot struct {
 	mainNoRows int
 	// fromGenesis is the index's: a lane with no floor and no row has no row on the chain.
 	fromGenesis bool
-	stats       IndexStats
-	mainView    *ChainView
+	// over reads spilled rows back; nil for an index without a budget, which spills nothing.
+	over     *Overflow
+	stats    IndexStats
+	mainView *ChainView
+}
+
+// resident returns r with its hole data: r itself, or, for a spilled row, the row from the overflow's
+// cache. A spilled row not in the cache answers an error at once, and its block is queued for a read.
+// question names the index call that asks (Overflow.question), so the rows it needs stay cached together.
+func (s *IndexSnapshot) resident(r *indexRow, question uint64) (*indexRow, error) {
+	if !r.spilled {
+		return r, nil
+	}
+
+	return s.over.row(r, s.spilledOf, question)
+}
+
+// spilledOf is block id's spilled rows, for the overflow to read back together.
+func (s *IndexSnapshot) spilledOf(id uint32) []*indexRow {
+	b, ok := s.blocks[id]
+	if !ok {
+		return nil
+	}
+
+	var spilled []*indexRow
+
+	for _, r := range b.rows {
+		if r.spilled {
+			spilled = append(spilled, r)
+		}
+	}
+
+	return spilled
 }
 
 // IndexStats is the index's size, for the metrics.
@@ -353,6 +424,10 @@ type IndexStats struct {
 	Blocks int
 	// Listed is how many positions below the floors are listed, over every lane.
 	Listed uint64
+	// HoleBytes is the hole data the held rows keep in memory, at most the overflow's budget, and
+	// Spilled how many held rows dropped theirs past it.
+	HoleBytes uint64
+	Spilled   int
 }
 
 // Stats is the snapshot's size.
@@ -520,7 +595,8 @@ func (s *IndexSnapshot) ViewOfIDs(ids map[uint32]bool) *ChainView {
 }
 
 // Lookup answers whether the chain holds a block that took the packed lane position pos, and
-// which. A pos that is not a valid lane position is not mined.
+// which. A pos that is not a valid lane position is not mined. It never waits for a read: a spilled
+// row it needs that is not in the overflow's cache makes it answer ViaUnread (Overflow.row).
 func (v *ChainView) Lookup(pos uint64) Answer {
 	if !Valid(pos) {
 		return Answer{}
@@ -537,12 +613,17 @@ func (v *ChainView) Lookup(pos uint64) Answer {
 		return Answer{Mined: true, Via: ViaFloor}
 	}
 
-	var a Answer
+	var (
+		a Answer
+		// spilled is a spilled row on the chain whose hole data would decide p.
+		spilled bool
+	)
 
 	ls.covering(p, func(r *indexRow) bool {
 		// The bitmap first: of the rows covering p usually only one took it, so the chain test
 		// runs about once.
-		if !r.takes(p) {
+		taken, known := r.takes(p)
+		if !taken {
 			return true
 		}
 
@@ -551,10 +632,63 @@ func (v *ChainView) Lookup(pos uint64) Answer {
 			return true
 		}
 
+		if !known {
+			spilled = true
+
+			return true
+		}
+
 		a = Answer{Mined: true, Via: ViaRow, BlockID: r.blockID, Height: h, Seeded: r.seeded}
 
 		return false
 	})
+
+	// One row on a chain takes a position, so a held row's answer needs no spilled row read.
+	if a.Mined || !spilled {
+		return a
+	}
+
+	return v.lookupSpilled(ls, p)
+}
+
+// lookupSpilled answers p from the spilled rows of the chain that cover it, once no held row took p.
+// It answers ViaUnread when a row was not in the overflow's cache and no other row took p.
+func (v *ChainView) lookupSpilled(ls *laneState, p uint64) Answer {
+	var (
+		a        Answer
+		unread   bool
+		question = v.snap.over.question()
+	)
+
+	ls.covering(p, func(r *indexRow) bool {
+		if _, known := r.takes(p); known {
+			return true
+		}
+
+		h, onChain := v.Height(r.blockID)
+		if !onChain {
+			return true
+		}
+
+		full, err := v.snap.resident(r, question)
+		if err != nil {
+			unread = true
+
+			return true
+		}
+
+		if taken, _ := full.takes(p); !taken {
+			return true
+		}
+
+		a = Answer{Mined: true, Via: ViaRow, BlockID: r.blockID, Height: h, Seeded: r.seeded}
+
+		return false
+	})
+
+	if !a.Mined && unread {
+		return Answer{Via: ViaUnread}
+	}
 
 	return a
 }
@@ -564,12 +698,15 @@ func (v *ChainView) Lookup(pos uint64) Answer {
 // byFloor those below the floor. hasRows is false when the index does not hold the block's rows
 // complete: not loaded, folded, or loaded with no rows while they can still come. A block of only its
 // coinbase loaded without RowsPending has complete rows: none from before the coinbase lane, or its
-// coinbase's row since.
-func (v *ChainView) TakenBefore(id uint32) (byRow, byFloor uint64, hasRows bool) {
+// coinbase's row since. judged is false when a spilled row the count needs was not in the overflow's
+// cache; the counts are then zero. It still asks for every such row, so a later call can count.
+func (v *ChainView) TakenBefore(id uint32) (byRow, byFloor uint64, hasRows, judged bool) {
 	b, ok := v.snap.blocks[id]
 	if !ok || !b.hasRows || b.folded {
-		return 0, 0, false
+		return 0, 0, false, true
 	}
+
+	unread, question := false, v.snap.over.question()
 
 	for i, own := range b.rows {
 		ls := v.snap.lanes[b.lanes[i]]
@@ -578,9 +715,18 @@ func (v *ChainView) TakenBefore(id uint32) (byRow, byFloor uint64, hasRows bool)
 			continue
 		}
 
-		ownBits := own.bitmap()
+		ownRow, err := v.snap.resident(own, question)
+		if err != nil {
+			unread = true
+		}
 
-		if v.floorValid && ls.fl != nil && ls.fl.floor > own.first {
+		// The own row's bitmap is built once, not once per ancestor row.
+		var ownBits *roaring64.Bitmap
+		if !unread {
+			ownBits = ownRow.bitmap()
+		}
+
+		if !unread && v.floorValid && ls.fl != nil && ls.fl.floor > own.first {
 			byFloor += ls.fl.settledIn(ownBits).GetCardinality()
 		}
 
@@ -594,38 +740,54 @@ func (v *ChainView) TakenBefore(id uint32) (byRow, byFloor uint64, hasRows bool)
 				continue
 			}
 
-			byRow += ownBits.AndCardinality(r.bitmap())
+			full, err := v.snap.resident(r, question)
+			if err != nil {
+				unread = true
+			}
+
+			if !unread {
+				byRow += ownBits.AndCardinality(full.bitmap())
+			}
 		}
 	}
 
-	return byRow, byFloor, true
+	if unread {
+		return 0, 0, true, false
+	}
+
+	return byRow, byFloor, true, true
 }
 
 // TakenOffMain reports whether a loaded block at height that is not on the main chain took the
 // packed lane position pos: a fork block, such as one a reorg replaced. A height above the tip is
 // never one: a block there is a new tip block validation loaded before the follower moved, or a
-// fork about to become the main chain.
-func (s *IndexSnapshot) TakenOffMain(pos uint64, height uint32) bool {
+// fork about to become the main chain. judged is false when no such block was found and a spilled
+// row of one was not in memory (its read queued or failed).
+func (s *IndexSnapshot) TakenOffMain(pos uint64, height uint32) (taken, judged bool) {
 	if height > s.tipHeight {
-		return false
+		return false, true
 	}
 
 	laneNum, p := Unpack(pos)
 
 	ls := s.lanes[laneNum]
 	if ls == nil {
-		return false
+		return false, true
 	}
 
-	found := false
+	found, unread, question := false, false, s.over.question()
 
 	ls.covering(p, func(r *indexRow) bool {
 		b, ok := s.blocks[r.blockID]
-		if !ok || b.height != height || !r.takes(p) {
+		if !ok || b.height != height {
 			return true
 		}
 
 		if _, onMain := s.main[r.blockID]; onMain {
+			return true
+		}
+
+		if !s.rowTakes(r, p, question, &unread) {
 			return true
 		}
 
@@ -634,7 +796,27 @@ func (s *IndexSnapshot) TakenOffMain(pos uint64, height uint32) bool {
 		return false
 	})
 
-	return found
+	return found, found || !unread
+}
+
+// rowTakes reports whether row r took p, taking a spilled row from the overflow's cache for question;
+// one not there sets *unread and reports false.
+func (s *IndexSnapshot) rowTakes(r *indexRow, p uint64, question uint64, unread *bool) bool {
+	taken, known := r.takes(p)
+	if known {
+		return taken
+	}
+
+	full, err := s.resident(r, question)
+	if err != nil {
+		*unread = true
+
+		return false
+	}
+
+	taken, _ = full.takes(p)
+
+	return taken
 }
 
 // ForkAt reports whether the index has, at height, a block off the main chain it cannot judge: one
@@ -648,26 +830,29 @@ func (s *IndexSnapshot) ForkAt(height uint32) bool {
 
 // OffMainTaker returns a loaded block off the main chain whose row takes the packed lane position
 // pos, with its height: a fork block, such as one a reorg replaced. The pruner's lane rule uses it to
-// tell a spender only a fork block took from one no block took.
-func (s *IndexSnapshot) OffMainTaker(pos uint64) (id, height uint32, ok bool) {
+// tell a spender only a fork block took from one no block took. judged is false when none was found
+// and a spilled row of a loaded block off the main chain was not in memory (its read queued or failed).
+func (s *IndexSnapshot) OffMainTaker(pos uint64) (id, height uint32, ok, judged bool) {
 	if !Valid(pos) {
-		return 0, 0, false
+		return 0, 0, false, true
 	}
 
 	laneNum, p := Unpack(pos)
 
 	ls := s.lanes[laneNum]
 	if ls == nil {
-		return 0, 0, false
+		return 0, 0, false, true
 	}
 
+	unread, question := false, s.over.question()
+
 	ls.covering(p, func(r *indexRow) bool {
-		if _, onMain := s.main[r.blockID]; onMain || !r.takes(p) {
+		if _, onMain := s.main[r.blockID]; onMain {
 			return true
 		}
 
 		b, loaded := s.blocks[r.blockID]
-		if !loaded {
+		if !loaded || !s.rowTakes(r, p, question, &unread) {
 			return true
 		}
 
@@ -676,7 +861,7 @@ func (s *IndexSnapshot) OffMainTaker(pos uint64) (id, height uint32, ok bool) {
 		return false
 	})
 
-	return id, height, ok
+	return id, height, ok, ok || !unread
 }
 
 // BeforeStart reports whether the packed lane position pos lies below everything the index saw of
@@ -757,6 +942,12 @@ type Index struct {
 	// a lane with no floor then has no row at or below the anchor, so its floor starts at position 1
 	// rather than at the first row it folds.
 	fromGenesis bool
+	// over is the byte budget for held rows' hole data and the cache that reads spilled rows back;
+	// nil holds every row's hole data.
+	over *Overflow
+	// heldHoleBytes is the hole data of the blocks' rows, kept as rows come and go so a load under the
+	// budget does not walk them.
+	heldHoleBytes uint64
 }
 
 type indexBlockState struct {
@@ -765,6 +956,15 @@ type indexBlockState struct {
 	folded  bool
 	rows    []*indexRow
 	lanes   []uint8 // rows[i] is in lanes[i]
+}
+
+// NewIndexWithOverflow returns an empty index like NewIndex that keeps at most over's budget of hole
+// data in memory: past it, the oldest held rows drop theirs and are read back through over.
+func NewIndexWithOverflow(settleDepth uint32, over *Overflow) *Index {
+	x := NewIndex(settleDepth)
+	x.over = over
+
+	return x
 }
 
 // NewIndex returns an empty index whose blocks fold settleDepth blocks below the tip.
@@ -821,6 +1021,7 @@ func (x *Index) AddBlock(b IndexBlock, rows []MapRow) error {
 	// complete. Since then it has its coinbase's row, which can land after the load.
 	st := &indexBlockState{IndexBlock: b, hasRows: len(rows) > 0 || (b.TxCount == 1 && !b.RowsPending), rows: loaded, lanes: lanes}
 	x.blocks[b.ID] = st
+	x.heldHoleBytes += rowsHoleBytes(loaded)
 	x.byHash[b.Hash] = b.ID
 
 	byLane := map[uint8][]*indexRow{}
@@ -832,7 +1033,104 @@ func (x *Index) AddBlock(b IndexBlock, rows []MapRow) error {
 		x.replaceLane(l, add, nil)
 	}
 
+	x.spill()
+
 	return nil
+}
+
+// spill drops the hole data of the oldest held rows, lowest height first and the larger of a height
+// first, until the held rows' hole data fits the overflow's budget. Each keeps its entry. A spilled row
+// replaces its row in the block and the lane, so a published snapshot never changes. The caller holds
+// the mutex.
+func (x *Index) spill() {
+	if x.over == nil || x.heldHoleBytes <= x.over.budget {
+		return
+	}
+
+	type heldRow struct {
+		b     *indexBlockState
+		i     int
+		bytes uint64
+	}
+
+	var (
+		held  []heldRow
+		total uint64
+	)
+
+	for _, b := range x.blocks {
+		for i, r := range b.rows {
+			if n := r.holeBytes(); n > 0 {
+				held = append(held, heldRow{b: b, i: i, bytes: n})
+				total += n
+			}
+		}
+	}
+
+	x.heldHoleBytes = total
+
+	if total <= x.over.budget {
+		return
+	}
+
+	slices.SortFunc(held, func(a, b heldRow) int {
+		switch {
+		case a.b.Height != b.b.Height:
+			return cmp.Compare(a.b.Height, b.b.Height)
+		case a.bytes != b.bytes:
+			return cmp.Compare(b.bytes, a.bytes)
+		case a.b.ID != b.b.ID:
+			return cmp.Compare(a.b.ID, b.b.ID)
+		default:
+			return cmp.Compare(a.i, b.i)
+		}
+	})
+
+	var (
+		drops  = map[uint8]map[*indexRow]bool{}
+		adds   = map[uint8][]*indexRow{}
+		copied = map[*indexBlockState]bool{}
+	)
+
+	for _, h := range held {
+		if total <= x.over.budget {
+			break
+		}
+
+		// A snapshot shares the block's slice, so the block gets its own before a row is replaced.
+		if !copied[h.b] {
+			h.b.rows, copied[h.b] = slices.Clone(h.b.rows), true
+		}
+
+		r, l := h.b.rows[h.i], h.b.lanes[h.i]
+		sp := r.spilledCopy()
+		h.b.rows[h.i] = sp
+
+		if drops[l] == nil {
+			drops[l] = map[*indexRow]bool{}
+		}
+
+		drops[l][r] = true
+		adds[l] = append(adds[l], sp)
+		total -= h.bytes
+	}
+
+	x.heldHoleBytes = total
+
+	for l, d := range drops {
+		x.replaceLane(l, adds[l], d)
+	}
+}
+
+// rowsHoleBytes is the hole data rows hold in memory.
+func rowsHoleBytes(rows []*indexRow) uint64 {
+	var n uint64
+
+	for _, r := range rows {
+		n += r.holeBytes()
+	}
+
+	return n
 }
 
 // FillRows gives rows to block id, loaded with none, for rows its store inserted after the index
@@ -875,6 +1173,7 @@ func (x *Index) FillRows(id uint32, rows []MapRow) (bool, error) {
 	}
 
 	b.rows, b.lanes = loaded, lanes
+	x.heldHoleBytes += rowsHoleBytes(loaded)
 
 	byLane := map[uint8][]*indexRow{}
 	for i, r := range loaded {
@@ -884,6 +1183,8 @@ func (x *Index) FillRows(id uint32, rows []MapRow) (bool, error) {
 	for l, add := range byLane {
 		x.replaceLane(l, add, nil)
 	}
+
+	x.spill()
 
 	return true, nil
 }
@@ -895,7 +1196,7 @@ func loadRow(blockID uint32, r MapRow) (*indexRow, error) {
 		return nil, errors.NewProcessingError("lane index: block %d lane %d row %d to %d is not a range", blockID, r.Lane, r.First, r.Last)
 	}
 
-	ir := &indexRow{blockID: blockID, first: r.First, last: r.Last, firstHole: r.FirstHole, seeded: r.Tag == RowTagSeededRange}
+	ir := &indexRow{blockID: blockID, lane: r.Lane, first: r.First, last: r.Last, firstHole: r.FirstHole, seeded: r.Tag == RowTagSeededRange}
 
 	if r.Tag.IsRange() {
 		return ir, nil
@@ -1168,6 +1469,15 @@ func (x *Index) replaceLane(l uint8, add []*indexRow, drop map[*indexRow]bool) {
 // loaded. It returns ErrDeepReorg if the new chain does not hold the anchor; the index is then
 // unchanged and must be rebuilt.
 func (x *Index) SetTip(hash chainhash.Hash) error {
+	// A fold's rows read back different are reported once the index's lock is released.
+	var mismatches []error
+
+	defer func() {
+		for _, e := range mismatches {
+			x.over.reportMismatch(e)
+		}
+	}()
+
 	x.mu.Lock()
 	defer x.mu.Unlock()
 
@@ -1201,60 +1511,117 @@ func (x *Index) SetTip(hash chainhash.Hash) error {
 		}
 	}
 
+	due := x.due(main, x.blocks[tipID].Height)
+
+	// The floors fold into copies before anything changes, so a spilled row that cannot be read back
+	// leaves the index as it was and the caller tries again.
+	folds, err := x.foldDue(due, &mismatches)
+	if err != nil {
+		return err
+	}
+
 	x.main, x.tipID, x.tipHeight = main, tipID, x.blocks[tipID].Height
 
-	x.fold()
+	x.commitFold(due, folds)
 	x.forget()
 	x.publish()
 
 	return nil
 }
 
-// fold folds every unfolded main-chain block at least the settle depth below the tip into the
-// floors, lowest first.
-func (x *Index) fold() {
-	if x.tipHeight < x.settleDepth {
-		return
+// due is every unfolded block of main at least the settle depth below tipHeight, lowest first.
+func (x *Index) due(main map[uint32]uint32, tipHeight uint32) []*indexBlockState {
+	if tipHeight < x.settleDepth {
+		return nil
 	}
 
-	limit := x.tipHeight - x.settleDepth
+	limit := tipHeight - x.settleDepth
 
 	var due []*indexBlockState
 
-	for id, h := range x.main {
+	for id, h := range main {
 		if b := x.blocks[id]; h <= limit && !b.folded {
 			due = append(due, b)
 		}
 	}
 
-	if len(due) == 0 {
-		return
-	}
-
 	slices.SortFunc(due, func(a, b *indexBlockState) int { return int(a.Height) - int(b.Height) })
 
-	// Fold every due block into fresh floors, then rebuild each lane it touched once.
-	type laneFold struct {
-		fl   *laneFloor
-		drop map[*indexRow]bool
-	}
+	return due
+}
 
+// laneFold is one lane's floor with due blocks folded in, and the rows those blocks leave the tree.
+type laneFold struct {
+	fl   *laneFloor
+	drop map[*indexRow]bool
+}
+
+// foldDue folds the due blocks' rows into copies of their lanes' floors, lowest first. A block with
+// spilled rows is read once, past the cache, and its rows let go once folded, so one block's read
+// rows are held at a time. It changes nothing in x.
+func (x *Index) foldDue(due []*indexBlockState, mismatches *[]error) (map[uint8]*laneFold, error) {
 	folds := map[uint8]*laneFold{}
 
 	for _, b := range due {
-		for i, r := range b.rows {
-			l := b.lanes[i]
+		if err := x.foldBlock(b, folds, mismatches); err != nil {
+			return nil, errors.NewProcessingError("lane index: folding block %d", b.ID, err)
+		}
+	}
 
-			f, ok := folds[l]
-			if !ok {
-				f = &laneFold{fl: x.floorToFold(l), drop: map[*indexRow]bool{}}
-				folds[l] = f
-			}
+	return folds, nil
+}
 
-			f.fl.fold(r)
-			f.drop[r] = true
+// foldBlock folds block b's rows into folds, reading the block's rows once if any of b's are spilled.
+func (x *Index) foldBlock(b *indexBlockState, folds map[uint8]*laneFold, mismatches *[]error) error {
+	var read []MapRow
+
+	if slices.ContainsFunc(b.rows, func(r *indexRow) bool { return r.spilled }) {
+		rows, release, err := x.over.foldRows(b.ID)
+		if err != nil {
+			return err
 		}
 
+		defer release()
+
+		read = rows
+	}
+
+	for i, r := range b.rows {
+		l := b.lanes[i]
+
+		f, ok := folds[l]
+		if !ok {
+			f = &laneFold{fl: x.floorToFold(l), drop: map[*indexRow]bool{}}
+			folds[l] = f
+		}
+
+		full := r
+
+		if r.spilled {
+			var err error
+			if full, err = pick(r, read); err != nil {
+				// Every spilled row of the read is checked, so each mismatch is reported.
+				*mismatches = append(*mismatches, err)
+
+				continue
+			}
+		}
+
+		f.fl.fold(full)
+		f.drop[r] = true
+	}
+
+	if len(*mismatches) > 0 {
+		return (*mismatches)[0]
+	}
+
+	return nil
+}
+
+// commitFold marks the due blocks folded and gives each lane its folded floor and the rows left.
+func (x *Index) commitFold(due []*indexBlockState, folds map[uint8]*laneFold) {
+	for _, b := range due {
+		x.heldHoleBytes -= rowsHoleBytes(b.rows)
 		b.folded = true
 		b.rows, b.lanes = nil, nil
 
@@ -1298,6 +1665,7 @@ func (x *Index) forget() {
 				drops[b.lanes[i]][r] = true
 			}
 
+			x.heldHoleBytes -= rowsHoleBytes(b.rows)
 			delete(x.blocks, id)
 			delete(x.byHash, b.Hash)
 
@@ -1348,6 +1716,7 @@ func (x *Index) publish() {
 		anchorID:     x.anchorID,
 		startHeight:  x.tipHeight,
 		fromGenesis:  x.fromGenesis,
+		over:         x.over,
 	}
 
 	for h, id := range x.byHash {
@@ -1399,6 +1768,11 @@ func (x *Index) publish() {
 
 		for _, r := range ls.rows {
 			s.stats.Bytes += r.bytes()
+			s.stats.HoleBytes += r.holeBytes()
+
+			if r.spilled {
+				s.stats.Spilled++
+			}
 		}
 
 		if ls.fl != nil {

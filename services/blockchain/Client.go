@@ -705,11 +705,35 @@ func (c *Client) LaneConversionFinished(ctx context.Context) (bool, error) {
 	return resp.GetFinished(), nil
 }
 
-// LaneCapGrants returns, for each lane with a hand-out other than a seed's grant, the grant below whose first position the lane's positions are older than height while the chain tip does not fall (lane.CapGrant).
-func (c *Client) LaneCapGrants(ctx context.Context, height uint32) ([]lane.CapGrant, error) {
-	resp, err := c.client.GetLaneCapGrants(ctx, &blockchain_api.GetLaneCapGrantsRequest{Height: height})
+// LaneCap returns where block assembly's restart window starts for a reload against target with the
+// cap at height (lane.Cap). A service too old to date the cap returns no cap time, which is an error.
+func (c *Client) LaneCap(ctx context.Context, target *chainhash.Hash, height uint32) (*lane.Cap, error) {
+	req := &blockchain_api.GetLaneCapGrantsRequest{Height: height}
+	if target != nil {
+		req.Target = target.CloneBytes()
+	}
+
+	resp, err := c.client.GetLaneCapGrants(ctx, req)
 	if err != nil {
 		return nil, errors.UnwrapGRPC(err)
+	}
+
+	if resp.GetCapTimeNanos() == 0 {
+		return nil, errors.NewProcessingError("the blockchain service returned no lane cap time: it runs a build older than the cap by time")
+	}
+
+	if resp.GetScanHeight() > height {
+		return nil, errors.NewProcessingError("the blockchain service returned scan height %d above the cap height %d", resp.GetScanHeight(), height)
+	}
+
+	out := &lane.Cap{Height: height, Time: time.Unix(0, resp.GetCapTimeNanos()), ScanHeight: resp.GetScanHeight()}
+
+	for _, l := range resp.GetUnknownLanes() {
+		if l > lane.MaxLane {
+			return nil, errors.NewProcessingError("unknown lane %d is out of range", l)
+		}
+
+		out.Unknown = append(out.Unknown, uint8(l))
 	}
 
 	grants := make([]lane.CapGrant, 0, len(resp.GetGrants()))
@@ -727,7 +751,9 @@ func (c *Client) LaneCapGrants(ctx context.Context, height uint32) ([]lane.CapGr
 		})
 	}
 
-	return grants, nil
+	out.Grants = grants
+
+	return out, nil
 }
 
 // blockFromResponse converts a gRPC GetBlockResponse into a model.Block.
