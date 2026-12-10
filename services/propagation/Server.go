@@ -585,7 +585,7 @@ func (ps *PropagationServer) StartUDP6Listeners(ctx context.Context, ipv6Address
 							defer func() { <-ps.udpWorkerPool }()
 							if _, err := ps.ProcessTransaction(ctx, &propagation_api.ProcessTransactionRequest{
 								Tx: txb,
-							}); err != nil && !errors.Is(err, errors.ErrServiceUnavailable) && !errors.Is(err, errors.ErrTxMissingParent) {
+							}); err != nil && !errors.Is(err, errors.ErrServiceUnavailable) && !isPlainMissingParent(err) {
 								// ProcessTransaction has already logged every failure except a
 								// syncing refusal, which the gate logs once per interval, and a
 								// missing parent, which recordRejection logs at a bounded rate.
@@ -1256,9 +1256,9 @@ func (ps *PropagationServer) ProcessTransaction(ctx context.Context, req *propag
 	ctxLogger.Debugf("[ProcessTransaction] processing transaction request")
 
 	if _, err := ps.processTransaction(ctx, req); err != nil {
-		// The gate logs syncing refusals itself, and recordRejection missing
-		// parents, each at a bounded rate.
-		if !isSyncRefusal(err) && !errors.Is(err, errors.ErrTxMissingParent) {
+		// The gate logs syncing refusals itself, and recordRejection plain
+		// missing parents, each at a bounded rate.
+		if !isSyncRefusal(err) && !isPlainMissingParent(err) {
 			ctxLogger.Errorf("[ProcessTransaction] failed to process transaction: %v", err)
 		}
 
@@ -1351,9 +1351,9 @@ func (ps *PropagationServer) ProcessTransactionBatch(ctx context.Context, req *p
 				Tx: tx,
 			}); err != nil {
 				// The gate logs syncing refusals itself, and recordRejection
-				// missing parents, each at a bounded rate. Use context-aware
-				// logger for trace correlation.
-				if !isSyncRefusal(err) && !errors.Is(err, errors.ErrTxMissingParent) {
+				// plain missing parents, each at a bounded rate. Use
+				// context-aware logger for trace correlation.
+				if !isSyncRefusal(err) && !isPlainMissingParent(err) {
 					ps.logger.WithTraceContext(txCtx).Errorf("[ProcessTransactionBatch] failed to process transaction %d: %v", idx, err)
 				}
 

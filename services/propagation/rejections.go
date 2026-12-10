@@ -66,6 +66,15 @@ func rejectionReason(err error) string {
 	}
 }
 
+// isPlainMissingParent reports a missing-parent rejection that wraps no node
+// fault, which recordRejection logs at a bounded rate. A DAH-grace fault is a
+// missing parent over SERVICE_UNAVAILABLE or STORAGE_ERROR and keeps its ERROR line.
+func isPlainMissingParent(err error) bool {
+	return errors.Is(err, errors.ErrTxMissingParent) &&
+		!errors.Is(err, errors.ErrServiceUnavailable) &&
+		!errors.Is(err, errors.ErrStorageError)
+}
+
 // recordRejection counts a validator verdict propagation waited for and, for a
 // missing parent, writes a bounded log line naming the transaction and the
 // parent. Only the two synchronous paths call it: a transaction published to

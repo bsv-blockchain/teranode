@@ -154,10 +154,9 @@ func TestLargeTransactionFallback(t *testing.T) {
 	})
 }
 
-// On a Kafka-wired node propagation counts only the verdicts it waits for: a
-// transaction published to Kafka is answered before validation and counted by
-// the validator, while the large-transaction HTTP fallback's verdict is counted
-// here.
+// On a Kafka-wired node propagation counts only the verdicts it waits for: the
+// large-transaction HTTP fallback's, not a Kafka-published transaction's, which
+// is answered before validation and counted by the validator.
 func TestLargeTransactionFallback_CountsOnlySynchronousVerdicts(t *testing.T) {
 	initPrometheusMetrics()
 

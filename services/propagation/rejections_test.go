@@ -4,18 +4,14 @@ import (
 	"bytes"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"strings"
 	"testing"
 	"time"
 
 	bec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/teranode/errors"
-	"github.com/bsv-blockchain/teranode/services/validator"
-	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/test/utils/transactions"
 	"github.com/bsv-blockchain/teranode/ulogger"
-	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 	"github.com/labstack/echo/v4"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -118,25 +114,9 @@ func TestHandleMultipleTx_MissingParentCountedAndLogBounded(t *testing.T) {
 	tracing.SetupMockTracer()
 	initPrometheusMetrics()
 
-	tSettings := test.CreateBaseTestSettings(t)
-	tSettings.Propagation.GRPCListenAddress = ""
-	tSettings.Propagation.HTTPListenAddress = ""
-	tSettings.BlockAssembly.Disabled = true
-
-	storeURL, err := url.Parse("sqlitememory:///missing_parent")
-	require.NoError(t, err)
-
-	utxoStore, err := sql.New(t.Context(), ulogger.TestLogger{}, tSettings, storeURL)
-	require.NoError(t, err)
-
-	require.NoError(t, utxoStore.SetBlockHeight(101))
-	require.NoError(t, utxoStore.SetMedianBlockTime(1700000000))
-
-	v, err := validator.New(t.Context(), ulogger.TestLogger{}, tSettings, utxoStore, nil, nil, nil, nil, nil)
-	require.NoError(t, err)
-
+	ps, _ := newLocallyValidatingServer(t, ulogger.TestLogger{}, "missing_parent")
 	logger := &lineLogger{}
-	ps := &PropagationServer{logger: logger, validator: v, settings: tSettings}
+	ps.logger = logger
 
 	const children = 3 * missingParentLogBurst
 
