@@ -416,8 +416,8 @@ func (u *Server) catchup(ctx context.Context, blockUpTo *model.Block, peerID, ba
 		return err
 	}
 
-	// Step 9.6: If a fork was detected, reset mined_set on the local blocks it replaces, for
-	// transaction state consistency. This runs only once every check on the offered chain has
+	// Step 9.6: If a fork can replace our tip, reset mined_set on the local blocks it replaces,
+	// for transaction state consistency. This runs only once every check on the offered chain has
 	// passed (fork depth, secret mining, linkage, checkpoints, difficulty), immediately before the
 	// blocks are fetched. Run any earlier, and a peer offering a fork that a later check rejects
 	// would un-stamp this node's own still-canonical txs for no reorg (issue #1145).
@@ -438,11 +438,22 @@ func (u *Server) catchup(ctx context.Context, blockUpTo *model.Block, peerID, ba
 }
 
 // clearMinedSetOnForkedBlocks clears mined_set on the local blocks above the common ancestor and
-// sends a BlockMinedUnset notification for each, ahead of the reorg that fetchAndValidateBlocks
-// applies. It does nothing when the offered chain does not fork our own. Failures are logged, not
-// returned, as they were when this ran inline as step 5.5.
+// sends a BlockMinedUnset notification for each, ahead of a possible reorg in
+// fetchAndValidateBlocks. It does nothing when the offered chain does not fork our own or a
+// checkpoint-truncated prefix has less work than our tip. Failures are logged, not returned,
+// as they were when this ran inline as step 5.5.
 func (u *Server) clearMinedSetOnForkedBlocks(ctx context.Context, catchupCtx *CatchupContext) {
 	if catchupCtx.forkDepth == 0 {
+		return
+	}
+
+	// A checkpoint-ended window can stop before the announced target. Its genuine
+	// checkpoint does not prove that this prefix can replace our heavier tip, so
+	// leave the selected chain's mined status intact while fetching the side chain.
+	if catchupCtx.headersFetchResult != nil && catchupCtx.headersFetchResult.EndsOnCheckpoint &&
+		catchupCtx.bestBlockMeta != nil && catchupCtx.commonAncestorMeta != nil &&
+		offeredChainWork(catchupCtx.commonAncestorMeta, offeredHeadersAfterAncestor(catchupCtx)).Cmp(
+			new(big.Int).SetBytes(catchupCtx.bestBlockMeta.ChainWork)) < 0 {
 		return
 	}
 
@@ -1593,6 +1604,12 @@ func (u *Server) validateStoredTargetBelowCheckpoint(ctx context.Context, catchu
 //   - error: If secret mining is detected
 func (u *Server) checkSecretMining(ctx context.Context, catchupCtx *CatchupContext) error {
 	u.logger.Debugf("[catchup][%s] Step 4: Checking for secret mining", catchupCtx.blockUpTo.Hash().String())
+
+	// A window that ends on the next hardcoded checkpoint offers the chain consensus requires up to
+	// that height, so a prefix of it no heavier than ours is not a withheld chain.
+	if catchupCtx.headersFetchResult != nil && catchupCtx.headersFetchResult.EndsOnCheckpoint {
+		return nil
+	}
 
 	// The headers the peer offers beyond the common ancestor form the candidate chain
 	// whose cumulative work we weigh against our local chain. Not yet filtered at this
@@ -2751,10 +2768,8 @@ func (u *Server) validateBlocksOnChannel(validateBlocksChan chan blockForValidat
 func (u *Server) tryQuickValidation(ctx context.Context, block *model.Block, catchupCtx *CatchupContext, peerID, baseURL string, writeJobsChan chan<- *SubtreeWriteJob, fetchFreshlyWritten map[chainhash.Hash]map[fileformat.FileType]struct{}) (bool, error) {
 	// Determine if this specific block can use quick validation
 	// A block can use quick validation if it's at or below the highest verified checkpoint height
-	canUseQuickValidation := catchupCtx.useQuickValidation && block.Height <= catchupCtx.highestCheckpointHeight
-
 	// If block is not eligible for quick validation, use normal validation
-	if !canUseQuickValidation {
+	if !catchupCtx.quickValidates(block.Height) {
 		// A ServiceError, not a ProcessingError: the window holds no verified checkpoint above this
 		// block, which an honest peer that is still syncing, or a blockUpTo below the next
 		// checkpoint, also produces. The terminal handler scores a ServiceError as a local fault
@@ -2768,6 +2783,13 @@ func (u *Server) tryQuickValidation(ctx context.Context, block *model.Block, cat
 	}
 
 	return u.runQuickValidation(ctx, block, catchupCtx, peerID, baseURL, writeJobsChan, fetchFreshlyWritten)
+}
+
+// quickValidates reports whether catch-up quick validates the block at height in this window: this
+// run verified a checkpoint at or above it. model.CatchupWindow sizes a window below the hardcoded
+// checkpoint to end at the next one; a peer chain short of it, or a peer that does not start at our locator, can leave none verified.
+func (c *CatchupContext) quickValidates(height uint32) bool {
+	return c.useQuickValidation && height <= c.highestCheckpointHeight
 }
 
 // canFinishStartedQuickValidation reports whether the store refused block's full validation because

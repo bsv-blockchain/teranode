@@ -508,3 +508,9 @@ func (c *call) snapshot() Call {
 
 	return c.plan.calls[c.idx]
 }
+
+// ReturnsError reports whether method returns an error on store, so a test can tell which
+// logged calls a Fail rule can target.
+func ReturnsError(store, method string) bool {
+	return methodErrors[method][store]
+}

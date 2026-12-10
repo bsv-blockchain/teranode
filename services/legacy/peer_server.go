@@ -186,11 +186,6 @@ type updatePeerHeightsMsg struct {
 	originPeer *peer.Peer
 }
 
-type banPeerForDurationMsg struct {
-	peer  *serverPeer
-	until int64
-}
-
 // a custom type for banned peer addresses
 type bannedPeerAddr string
 
@@ -445,7 +440,6 @@ type server struct {
 	newPeers             chan *serverPeer
 	donePeers            chan *serverPeer
 	banPeers             chan *serverPeer
-	banPeerForDuration   chan *banPeerForDurationMsg
 	unbanPeer            chan unbanPeerReq
 	query                chan interface{}
 	relayInv             chan relayMsg
@@ -2059,7 +2053,7 @@ func (s *server) handleAddPeerMsg(state *peerState, sp *serverPeer) bool {
 		return false
 	}
 
-	if banEnd, ok := state.banned.Get(host); ok {
+	if banEnd, ok := state.banned.Get(bannedHostKey(host)); ok {
 		if time.Now().Before(banEnd) {
 			reason := fmt.Sprintf("Peer %s is banned for another %v", host, time.Until(banEnd))
 			sp.DisconnectWithWarning(reason)
@@ -2068,7 +2062,7 @@ func (s *server) handleAddPeerMsg(state *peerState, sp *serverPeer) bool {
 		}
 
 		s.logger.Infof("Peer %s is no longer banned", host)
-		state.banned.Delete(host)
+		state.banned.Delete(bannedHostKey(host))
 	}
 
 	// check whether we are already connected to this peer
@@ -2247,7 +2241,7 @@ func (s *server) handleBanPeerMsg(state *peerState, sp *serverPeer) {
 
 	s.logger.Infof("Banned peer %s (%s) for %v", host, direction, cfg.BanDuration)
 
-	state.banned.Set(host, time.Now().Add(cfg.BanDuration))
+	state.banned.Set(bannedHostKey(host), time.Now().Add(cfg.BanDuration))
 
 	// banList.Add publishes the ban event itself, without blocking. Never send
 	// one from here as well: this runs on the peer loop, and a blocking send on
@@ -2258,48 +2252,30 @@ func (s *server) handleBanPeerMsg(state *peerState, sp *serverPeer) {
 	}
 }
 
-// handleBanPeerForDurationMsg deals with banning peers for a specific duration.  It is invoked from the
-// peerHandler goroutine.
-func (s *server) handleBanPeerForDurationMsg(state *peerState, sp *serverPeer, banUntil int64) {
-	host, _, err := net.SplitHostPort(sp.Addr())
-	if err != nil {
-		sp.server.logger.Debugf(cantSplitBanPeerMsg, sp.Addr(), err)
-		return
-	}
-
-	direction := directionString(sp.Inbound())
-
-	s.logger.Infof("Banned peer %s (%s) for %v", host, direction, banUntil)
-
-	// convert int64 to time.Time
-	banUntilTime := time.Unix(banUntil, 0)
-
-	state.banned.Set(host, banUntilTime)
-
-	// banList.Add publishes the ban event; see handleBanPeerMsg.
-	err = s.banList.Add(sp.ctx, host, banUntilTime)
-	if err != nil {
-		s.logger.Errorf("Failed to add ban for peer %s: %v", host, err)
-	}
-}
-
-// handleUnbanPeerMsg deals with un-banning peers.  It is invoked from the
-// peerHandler goroutine.
+// handleUnbanPeerMsg lifts a host from the peer loop's own ban list. It is invoked from the
+// peerHandler goroutine. UnbanPeer has already removed the address from the shared ban list.
 func (s *server) handleUnbanPeerMsg(state *peerState, spAddr bannedPeerAddr) {
-	host, _, err := net.SplitHostPort(string(spAddr))
-	if err != nil {
-		s.logger.Errorf(cantSplitBanPeerMsg, spAddr, err)
-		return
+	// setban sends an IP or a subnet, an IP:port is also accepted; only a bare host has an entry in
+	// state.banned, so deleting a subnet's key does nothing
+	host := string(spAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
 	}
 
 	s.logger.Infof("Un-banned peer %s ", host)
 
-	state.banned.Delete(host)
+	state.banned.Delete(bannedHostKey(host))
+}
 
-	err = s.banList.Remove(s.ctx, host)
-	if err != nil {
-		s.logger.Errorf("Failed to remove ban for peer %s: %v", host, err)
+// bannedHostKey is the key state.banned holds a host under: the IP's canonical text, so every
+// spelling of one IP (case, zero compression, an IPv4-mapped IPv6 form) finds the same entry.
+// Anything that is not an IP is used as given.
+func bannedHostKey(host string) string {
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.String()
 	}
+
+	return host
 }
 
 // handleRelayInvMsg deals with relaying inventory to peers that are not already
@@ -2602,9 +2578,15 @@ func (s *server) handleQuery(state *peerState, querymsg interface{}) {
 	case disconnectNodeMsg:
 		// Check inbound peers. We pass a nil callback since we don't
 		// require any additional actions on disconnect for inbound peers.
+		// Every match goes: a subnet ban covers more than one connection.
 		found := disconnectPeer(state.inboundPeers, msg.cmp, nil)
 		if found {
+			for found {
+				found = disconnectPeer(state.inboundPeers, msg.cmp, nil)
+			}
+
 			msg.reply <- nil
+
 			return
 		}
 
@@ -2617,6 +2599,23 @@ func (s *server) handleQuery(state *peerState, querymsg interface{}) {
 			for found {
 				found = disconnectPeer(state.outboundPeers, msg.cmp, nil)
 			}
+			msg.reply <- nil
+
+			return
+		}
+
+		// Check persistent (addnode) peers: a ban covers them too. The connection
+		// manager redials a permanent request after its retry delay; the first
+		// redial that connects is refused by outboundPeerConnected, which removes
+		// the request. The peer is not redialled when the ban expires or is
+		// lifted: permanent requests come only from config at startup, so a
+		// banned addnode peer stays dropped until the node restarts.
+		found = disconnectPeer(state.persistentPeers, msg.cmp, nil)
+		if found {
+			for found {
+				found = disconnectPeer(state.persistentPeers, msg.cmp, nil)
+			}
+
 			msg.reply <- nil
 
 			return
@@ -2966,9 +2965,6 @@ out:
 		// Peer to ban.
 		case p := <-s.banPeers:
 			s.handleBanPeerMsg(state, p)
-		// Peer to ban for duration.
-		case p := <-s.banPeerForDuration:
-			s.handleBanPeerForDurationMsg(state, p.peer, p.until)
 
 		// Peer to unban.
 		case p := <-s.unbanPeer:
@@ -3572,7 +3568,6 @@ func newServer(ctx context.Context, logger ulogger.Logger, tSettings *settings.S
 		newPeers:             make(chan *serverPeer, cfg.MaxPeers),
 		donePeers:            make(chan *serverPeer, cfg.MaxPeers),
 		banPeers:             make(chan *serverPeer, cfg.MaxPeers),
-		banPeerForDuration:   make(chan *banPeerForDurationMsg, cfg.MaxPeers),
 		unbanPeer:            make(chan unbanPeerReq, cfg.MaxPeers),
 		query:                make(chan interface{}),
 		relayInv:             make(chan relayMsg, cfg.MaxPeers),
@@ -4181,9 +4176,10 @@ func (s *server) handleBanEvent(ctx context.Context, event p2p.BanEvent) {
 		return s.banList.IsBanned(sp.Addr())
 	}
 
-	// One request disconnects one inbound peer, or every matching outbound
-	// peer, and answers "peer not found" once nothing matches. A subnet ban can
-	// cover several peers, so ask until nothing is left. Most bans cover no
+	// One request disconnects every matching peer in the first of the inbound,
+	// outbound and persistent (addnode) lists that has one, and answers "peer
+	// not found" once nothing matches. A ban can cover peers in more than one
+	// list, so ask until nothing is left. Most bans cover no
 	// connected peer at all (the feeler bans hosts it only probed), so running
 	// out of matches is the normal outcome, not an error. Each round that
 	// matches removes its peers from the lists, so the loop ends.
