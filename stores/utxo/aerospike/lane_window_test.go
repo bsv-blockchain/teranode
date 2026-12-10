@@ -6,6 +6,8 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	teranodeaerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
@@ -146,4 +148,77 @@ func TestReadLaneWindowReturnsOnCancel(t *testing.T) {
 	})
 	require.ErrorIs(t, err, context.Canceled)
 	require.Equal(t, 1, calls, "no batch after the cancel")
+}
+
+// A record the reload may load comes with what it loads, its parents read from its external file as
+// the unmined scan reads them. One it may not is not fetched. A missing file fails the read, or with
+// SkipMissingExternal makes a Skip record, as the scan does.
+func TestReadLaneWindowReadsWhatTheReloadLoads(t *testing.T) {
+	ctx := context.Background()
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+	tSettings.UtxoStore.ExternalizeAllTransactions = true
+
+	// A server of its own: the window read scans the whole set.
+	_, store, _, deferFn := initAerospikeOwnServer(t, tSettings, ulogger.NewErrorTestLogger(t))
+	t.Cleanup(deferFn)
+
+	from := time.Now().Add(-time.Second)
+
+	parent := laneParent(t, 21, 2)
+	_, err := store.Create(ctx, parent, 101, utxo.WithLanePosition(lane.Pack(3, 1)), utxo.WithLocked(true))
+	require.NoError(t, err)
+
+	child := laneChild(t, parent, 0)
+	_, err = store.Create(ctx, child, 101, utxo.WithLanePosition(lane.Pack(3, 2)), utxo.WithParentLanePositions([]uint64{lane.Pack(3, 1)}))
+	require.NoError(t, err)
+
+	broken := laneParent(t, 22, 2)
+	_, err = store.Create(ctx, broken, 101, utxo.WithLanePosition(lane.Pack(3, 3)))
+	require.NoError(t, err)
+	require.NoError(t, store.GetExternalStore().Del(ctx, broken.TxIDChainHash()[:], fileformat.FileTypeTx))
+
+	read := func(w utxo.LaneWindow) (map[chainhash.Hash]utxo.LaneWindowRecord, utxo.LaneWindowStats, error) {
+		got := map[chainhash.Hash]utxo.LaneWindowRecord{}
+
+		st, err := store.ReadLaneWindow(ctx, w, func(batch []utxo.LaneWindowRecord) error {
+			for _, r := range batch {
+				got[r.Hash] = r
+			}
+
+			return nil
+		})
+
+		return got, st, err
+	}
+
+	_, _, err = read(utxo.LaneWindow{From: from})
+	require.ErrorIs(t, err, errors.ErrNotFound, "a wanted record whose file is missing fails the read")
+
+	got, st, err := read(utxo.LaneWindow{From: from, SkipMissingExternal: true})
+	require.NoError(t, err)
+
+	p := got[*parent.TxIDChainHash()].Tx
+	require.True(t, p.Locked)
+	require.Positive(t, p.UnminedSince)
+	require.Equal(t, lane.Pack(3, 1), p.LanePosition)
+	require.NotNil(t, p.TxInpoints)
+
+	c := got[*child.TxIDChainHash()]
+	require.Equal(t, []chainhash.Hash{*parent.TxIDChainHash()}, c.Tx.TxInpoints.ParentTxHashes)
+	require.Equal(t, []uint64{lane.Pack(3, 1)}, c.ParentLanePositions)
+
+	b := got[*broken.TxIDChainHash()].Tx
+	require.True(t, b.Skip)
+	require.Equal(t, lane.Pack(3, 3), b.LanePosition)
+	require.Equal(t, uint64(3), st.External)
+	require.Equal(t, uint64(2), st.ExternalRead, "the skipped record's parents are not read")
+
+	// Only the parent is wanted: neither other file is fetched, so the missing one fails nothing.
+	got, st, err = read(utxo.LaneWindow{From: from, Wants: func(pos uint64) bool { return pos == lane.Pack(3, 1) }})
+	require.NoError(t, err)
+	require.Nil(t, got[*child.TxIDChainHash()].Tx.TxInpoints)
+	require.Equal(t, []uint64{lane.Pack(3, 1)}, got[*child.TxIDChainHash()].ParentLanePositions)
+	require.False(t, got[*broken.TxIDChainHash()].Tx.Skip)
+	require.Equal(t, uint64(1), st.ExternalRead)
 }

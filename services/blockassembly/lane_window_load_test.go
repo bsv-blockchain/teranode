@@ -1,0 +1,479 @@
+package blockassembly
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
+	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/bscript"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-subtree"
+	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/stretchr/testify/require"
+)
+
+// laneWindowClient answers the reload's cap read with cap, at the height asked, and its target's
+// chain with ids.
+type laneWindowClient struct {
+	blockchain.ClientI
+	cap *lane.Cap
+	ids []uint32
+}
+
+func (c laneWindowClient) LaneCap(_ context.Context, _ *chainhash.Hash, height uint32) (*lane.Cap, error) {
+	capped := *c.cap
+	capped.Height = height
+
+	return &capped, nil
+}
+
+func (c laneWindowClient) GetBlockHeaderIDs(context.Context, *chainhash.Hash, uint64) ([]uint32, error) {
+	return c.ids, nil
+}
+
+// GetBlockByID gives a block's height for the era filter: block ID equal to height.
+func (c laneWindowClient) GetBlockByID(_ context.Context, id uint64) (*model.Block, error) {
+	return &model.Block{Height: uint32(id)}, nil //nolint:gosec // a test block ID
+}
+
+// laneWindowStore is the SQL store with a lane window of the records a test adds, read as a store
+// reads one: a record the window does not want comes without its parents.
+type laneWindowStore struct {
+	utxo.Store
+	records []utxo.LaneWindowRecord
+	// window is the last read's.
+	window utxo.LaneWindow
+}
+
+func (s *laneWindowStore) ReadLaneWindow(_ context.Context, w utxo.LaneWindow, fn func([]utxo.LaneWindowRecord) error) (utxo.LaneWindowStats, error) {
+	s.window = w
+	batch := make([]utxo.LaneWindowRecord, len(s.records))
+
+	for i, rec := range s.records {
+		tx := *rec.Tx
+		node := *tx.Node
+		tx.Node = &node
+
+		if rec.Conflicting || rec.Coinbase || (w.Wants != nil && !w.Wants(rec.LanePosition)) {
+			tx.TxInpoints = nil
+		}
+
+		rec.Tx = &tx
+		batch[i] = rec
+	}
+
+	return utxo.LaneWindowStats{Records: uint64(len(batch))}, fn(batch)
+}
+
+// add creates a record spending parent at the lane position in the SQL store, locked or not, and
+// adds it to the window, changed by edit when given. Records are created in seed order.
+func (s *laneWindowStore) add(t *testing.T, parent chainhash.Hash, seed uint64, pos uint64, locked bool, edit func(*utxo.LaneWindowRecord)) chainhash.Hash {
+	t.Helper()
+
+	tx := bt.NewTx()
+	tx.Inputs = []*bt.Input{{PreviousTxOutIndex: 0, PreviousTxSatoshis: 5000, UnlockingScript: bscript.NewFromBytes([]byte{})}}
+	require.NoError(t, tx.Inputs[0].PreviousTxIDAdd(&parent))
+	require.NoError(t, tx.AddP2PKHOutputFromAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1000+seed))
+
+	_, _, err := s.SpendAndCreate(t.Context(), tx, 1, utxo.WithCreateOnly(), utxo.WithLanePosition(pos), utxo.WithLocked(locked))
+	require.NoError(t, err)
+
+	inpoints, err := subtree.NewTxInpointsFromTx(tx)
+	require.NoError(t, err)
+
+	hash := *tx.TxIDChainHash()
+	rec := utxo.LaneWindowRecord{Hash: hash, LanePosition: pos, CreatedAt: int64(seed), Tx: &utxo.UnminedTransaction{ //nolint:gosec // a test seed
+		Node:         &subtree.Node{Hash: hash, Fee: 1, SizeInBytes: 100},
+		TxInpoints:   &inpoints,
+		CreatedAt:    int(seed), //nolint:gosec // a test seed
+		Locked:       locked,
+		UnminedSince: 1,
+		LanePosition: pos,
+	}}
+
+	if edit != nil {
+		edit(&rec)
+	}
+
+	s.records = append(s.records, rec)
+
+	return hash
+}
+
+// laneWindowIndex is a lane index of main-chain blocks 900 to 1010, block ID equal to height, each
+// with its coinbase's row in the coinbase lane, and the rows takes adds by height. With from above
+// 900 it holds only the blocks from there, so it folds nothing. extra adds blocks off the main chain.
+func laneWindowIndex(t *testing.T, from uint32, takes map[uint32]map[uint8][]uint64, extra ...lane.IndexBlock) *lane.Index {
+	t.Helper()
+
+	idx := lane.NewIndex(lane.DefaultSettleDepth)
+
+	rowsOf := func(h uint32) []lane.MapRow {
+		rows, err := lane.BuildMapRows(lane.CoinbaseLane, roaring64.BitmapOf(uint64(h)))
+		require.NoError(t, err)
+
+		for l, ps := range takes[h] {
+			more, err := lane.BuildMapRows(l, roaring64.BitmapOf(ps...))
+			require.NoError(t, err)
+
+			rows = append(rows, more...)
+		}
+
+		return rows
+	}
+
+	for h := from; h <= 1010; h++ {
+		require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: h, Height: h, Hash: laneTestHash(h), Parent: laneTestHash(h - 1)}, rowsOf(h)))
+	}
+
+	for _, b := range extra {
+		require.NoError(t, idx.AddBlock(b, rowsOf(b.ID)))
+	}
+
+	require.NoError(t, idx.SetTip(laneTestHash(1010)))
+
+	return idx
+}
+
+// laneWindowIDs is the target's chain as block IDs, from to height.
+func laneWindowIDs(from, height uint32) []uint32 {
+	ids := make([]uint32, 0, height-from+1)
+	for h := from; h <= height; h++ {
+		ids = append(ids, h)
+	}
+
+	return ids
+}
+
+// setupLaneWindowReload is a block assembler at utxostore_laneMigration rows, cap 10, reloading
+// against block height (cap height height-10) on the chain ids, with idx as its lane index. Lane 1's
+// cap grant starts at 15 and lane 2's at 1,000; lane 4 has too few grants to cap anything.
+func setupLaneWindowReload(t *testing.T, diskSort bool, idx *lane.Index, height uint32, ids []uint32) (*BlockAssembler, *laneWindowStore) {
+	t.Helper()
+
+	ba, sqlStore, cleanup := setupDiskSortTest(t)
+	t.Cleanup(cleanup)
+
+	store := &laneWindowStore{Store: sqlStore}
+	ba.utxoStore = store
+
+	ba.settings.BlockAssembly.UnminedTxDiskSortEnabled = diskSort
+	ba.settings.BlockAssembly.OnRestartValidateParentChain = false
+	ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationRows
+	ba.settings.UtxoStore.UnminedTxRetention = 10
+
+	ba.blockchainClient = laneWindowClient{ClientI: ba.blockchainClient, ids: ids, cap: &lane.Cap{ScanHeight: height - 10, Grants: []lane.CapGrant{
+		{Lane: 1, First: 15}, {Lane: 2, First: 1_000}, {Lane: 4, First: lane.FirstPosition},
+	}}}
+
+	header, _ := ba.CurrentBlock()
+	ba.setBestBlockHeader(header, height)
+
+	view := laneReloadIndexView
+	wait, poll := laneRestartViewWait, laneReloadPoll
+
+	laneReloadIndexView = func(_ uint32, ids map[uint32]bool) *lane.ChainView { return idx.Snapshot().ViewOfIDs(ids) }
+	laneRestartViewWait, laneReloadPoll = 50*time.Millisecond, 10*time.Millisecond
+
+	t.Cleanup(func() { laneReloadIndexView, laneRestartViewWait, laneReloadPoll = view, wait, poll })
+
+	return ba, store
+}
+
+func laneWindowLocked(t *testing.T, store utxo.Store, hash chainhash.Hash) bool {
+	t.Helper()
+
+	meta, err := store.Get(t.Context(), &hash, fields.Locked)
+	require.NoError(t, err)
+
+	return meta.Locked
+}
+
+func laneWindowUnminedSince(t *testing.T, store utxo.Store, hash chainhash.Hash) uint32 {
+	t.Helper()
+
+	meta, err := store.Get(t.Context(), &hash, fields.UnminedSince)
+	require.NoError(t, err)
+
+	return meta.UnminedSince
+}
+
+// At rows the reload loads the pool from the lane window, judged by the rows of the target's chain
+// (block 1005, cap height 995): what reads unmined and is inside the cap is loaded and unlocked; what
+// a row of the chain takes, or is capped, or spends a capped parent by the position it carries, or is
+// a conflict loser or a coinbase, is not.
+func TestLaneWindowReloadLoadsByRows(t *testing.T) {
+	for _, diskSort := range []bool{false, true} {
+		t.Run(map[bool]string{false: "in memory", true: "disk sort"}[diskSort], func(t *testing.T) {
+			// Lane 1: 1 to 10 in block 905, folded into the floor; 20 in 1003; 61 in 1004; 60 in 1008,
+			// above the target. Lane 2: 300 in block 2004, a fork off 1003 the reorg left.
+			idx := laneWindowIndex(t, 900, map[uint32]map[uint8][]uint64{
+				905: {1: {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}}, 1003: {1: {20}}, 1004: {1: {61}}, 1008: {1: {60}}, 2004: {2: {300}},
+			}, lane.IndexBlock{ID: 2004, Height: 1004, Hash: laneTestHash(2004), Parent: laneTestHash(1003)})
+
+			ba, store := setupLaneWindowReload(t, diskSort, idx, 1005, laneWindowIDs(900, 1005))
+			p := chainhash.HashH([]byte("window-parent"))
+
+			// A lost handoff: created locked, never handed to block assembly, inside the cap. Its
+			// block IDs name a block of the chain that rows do not: rows decide.
+			lost := store.add(t, p, 1, lane.Pack(1, 30), true, func(r *utxo.LaneWindowRecord) { r.Tx.BlockIDs = []uint32{1003} })
+			// Taken by block 1008, above the target: unmined as far as the target is concerned.
+			above := store.add(t, p, 2, lane.Pack(1, 60), false, nil)
+			// A quiet lane's old position: lane 4 caps nothing.
+			quiet := store.add(t, p, 3, lane.Pack(4, 5), false, nil)
+			// Taken by block 1004, unmined_since already cleared: neither loaded nor repaired.
+			mined := store.add(t, p, 4, lane.Pack(1, 61), false, func(r *utxo.LaneWindowRecord) { r.Tx.UnminedSince = 0 })
+			// An old parent a spend inside the window touched, below the floor, unmined_since still
+			// set: not loaded, and repaired.
+			oldParent := store.add(t, p, 5, lane.Pack(1, 5), false, nil)
+			// A grant idle for days: lane 2's position 500 is below its cap grant, so it is capped.
+			idle := store.add(t, p, 6, lane.Pack(2, 500), false, nil)
+			// A reorg past the cap: block 2004 took it and left the chain; below lane 2's cap grant.
+			reorged := store.add(t, p, 7, lane.Pack(2, 300), true, nil)
+			// A child whose parent is capped and outside the window, judged by the position it carries.
+			child := store.add(t, chainhash.HashH([]byte("capped-parent")), 8, lane.Pack(1, 40), false, func(r *utxo.LaneWindowRecord) {
+				r.ParentLanePositions = []uint64{lane.Pack(2, 400)}
+			})
+			// A child whose carried parent is mined: loaded.
+			minedParentChild := store.add(t, chainhash.HashH([]byte("mined-parent")), 9, lane.Pack(1, 41), false, func(r *utxo.LaneWindowRecord) {
+				r.ParentLanePositions = []uint64{lane.Pack(1, 20)}
+			})
+			loser := store.add(t, p, 10, lane.Pack(1, 42), false, func(r *utxo.LaneWindowRecord) { r.Conflicting = true })
+			coinbase := store.add(t, p, 11, lane.Pack(1, 43), false, func(r *utxo.LaneWindowRecord) { r.Coinbase = true })
+
+			require.NoError(t, ba.loadUnminedTransactions(t.Context(), false))
+
+			ba.laneRestart.mu.Lock()
+			require.Nil(t, ba.laneRestart.cancel, "no dry run at rows: the reload is the window's")
+			ba.laneRestart.mu.Unlock()
+
+			require.Equal(t, uint32(995), store.window.FromHeight, "the window starts at the cap's scan height")
+			require.NotNil(t, store.window.Wants)
+
+			pool := ba.subtreeProcessor.GetCurrentTxMap()
+
+			for _, h := range []chainhash.Hash{lost, above, quiet, minedParentChild} {
+				require.True(t, pool.Exists(h), "%s is loaded", h)
+			}
+
+			for _, h := range []chainhash.Hash{mined, oldParent, idle, reorged, child, loser, coinbase} {
+				require.False(t, pool.Exists(h), "%s is not loaded", h)
+			}
+
+			require.False(t, laneWindowLocked(t, store, lost), "a lost handoff is unlocked")
+			require.True(t, laneWindowLocked(t, store, idle), "a capped record is locked")
+			require.True(t, laneWindowLocked(t, store, reorged), "a record a reorg moved back past the cap stays locked")
+			require.True(t, laneWindowLocked(t, store, child), "a child of a capped parent is locked")
+			require.False(t, laneWindowLocked(t, store, minedParentChild))
+
+			require.Zero(t, laneWindowUnminedSince(t, store, oldParent), "a record rows call mined goes to the repair")
+			require.NotZero(t, laneWindowUnminedSince(t, store, lost))
+		})
+	}
+}
+
+// A reload that cannot judge what it reads fails, to be retried, rather than load a mined record
+// or lose an unmined one.
+func TestLaneWindowReloadFails(t *testing.T) {
+	full := map[uint32]map[uint8][]uint64{1003: {1: {20}}}
+
+	for _, tc := range []struct {
+		name string
+		// index builds the lane index; height and ids are the target's.
+		index  func(t *testing.T) *lane.Index
+		height uint32
+		ids    []uint32
+		add    func(t *testing.T, s *laneWindowStore)
+		noView bool
+		noRead bool
+		want   string
+	}{
+		{
+			name:   "a record with no lane position",
+			index:  func(t *testing.T) *lane.Index { return laneWindowIndex(t, 900, full) },
+			height: 1005,
+			add: func(t *testing.T, s *laneWindowStore) {
+				s.add(t, chainhash.HashH([]byte("p")), 1, lane.Pack(1, 30), false, func(r *utxo.LaneWindowRecord) { r.LanePosition = lane.None })
+			},
+			want: "no valid lane position",
+		},
+		{
+			// A reset to block 905, below the index's floor anchor at 910: the blocks the floor folded
+			// have no rows the reload may use on that chain, so it does not read.
+			name:   "a reset older than the floor anchor",
+			index:  func(t *testing.T) *lane.Index { return laneWindowIndex(t, 880, full) },
+			height: 905,
+			ids:    laneWindowIDs(880, 905),
+			noRead: true,
+			want:   "holds no rows",
+		},
+		{
+			name: "a cap block without rows",
+			index: func(t *testing.T) *lane.Index {
+				idx := lane.NewIndex(lane.DefaultSettleDepth)
+				for h := uint32(900); h <= 1010; h++ {
+					var rows []lane.MapRow
+					if h != 1000 {
+						var err error
+						rows, err = lane.BuildMapRows(lane.CoinbaseLane, roaring64.BitmapOf(uint64(h)))
+						require.NoError(t, err)
+					}
+
+					require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: h, Height: h, Hash: laneTestHash(h), Parent: laneTestHash(h - 1)}, rows))
+				}
+
+				require.NoError(t, idx.SetTip(laneTestHash(1010)))
+
+				return idx
+			},
+			height: 1005,
+			noRead: true,
+			want:   "holds no rows of 1 of the 11 blocks",
+		},
+		{
+			name:   "an index that does not hold the target",
+			index:  func(t *testing.T) *lane.Index { return laneWindowIndex(t, 900, full) },
+			height: 1005,
+			noView: true,
+			noRead: true,
+			want:   "did not reach the reload target",
+		},
+	} {
+		for _, diskSort := range []bool{false, true} {
+			t.Run(tc.name+map[bool]string{false: "/in memory", true: "/disk sort"}[diskSort], func(t *testing.T) {
+				idx := tc.index(t)
+
+				ids := tc.ids
+				if ids == nil {
+					ids = laneWindowIDs(900, tc.height)
+				}
+
+				ba, store := setupLaneWindowReload(t, diskSort, idx, tc.height, ids)
+				if tc.noView {
+					laneReloadIndexView = func(uint32, map[uint32]bool) *lane.ChainView { return nil }
+				}
+
+				if tc.add != nil {
+					tc.add(t, store)
+				}
+
+				err := ba.loadUnminedTransactions(t.Context(), false)
+				require.ErrorContains(t, err, tc.want)
+
+				if tc.noRead {
+					require.Nil(t, store.window.Wants, "the window is not read")
+				}
+			})
+		}
+	}
+}
+
+// A store that cannot read the lane window fails the reload at rows; it never falls back to the
+// unmined_since scan.
+func TestLaneWindowReloadNeedsAWindowStore(t *testing.T) {
+	ba, sqlStore, cleanup := setupDiskSortTest(t)
+	defer cleanup()
+
+	ba.settings.BlockAssembly.UnminedTxDiskSortEnabled = false
+	ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationRows
+	ba.utxoStore = sqlStore
+
+	require.ErrorContains(t, ba.loadUnminedTransactions(t.Context(), false), "cannot read")
+}
+
+// The reload at rows from each store's own window read, against block 1005 (cap height 995): an
+// unmined record inside the window is loaded and unlocked; one a row takes, one capped, a conflict
+// loser and, on Aerospike, an old parent a spend inside the window touched are not. That parent is
+// mined by its row with unmined_since still set, so the reload repairs it.
+func TestLaneWindowReloadFromTheStores(t *testing.T) {
+	if testing.Short() {
+		t.Skip("needs Postgres and Aerospike containers")
+	}
+
+	for _, tc := range []struct {
+		name  string
+		store func(t *testing.T) laneTestStore
+		// readsOldParent: the store reads P, whose last-update time the spend moved.
+		readsOldParent bool
+	}{
+		{"utxoset", newLaneUtxosetStore, false},
+		{"aerospike", newLaneAerospikeStore, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := tc.store(t)
+
+			create := func(seed uint32, height uint32, pos uint64, opts ...utxo.CreateOption) *bt.Tx {
+				tx := laneTestTx(t, seed)
+				opts = append(opts, utxo.WithCreateOnly(), utxo.WithLanePosition(pos))
+
+				_, _, err := store.SpendAndCreate(t.Context(), tx, height, opts...)
+				require.NoError(t, err)
+
+				return tx
+			}
+
+			// Before the window: an old parent block 1003 took.
+			p := create(1, 900, lane.Pack(1, 20))
+
+			capTime := time.Now().Add(time.Second)
+
+			time.Sleep(2 * time.Second)
+
+			lost := create(3, 1000, lane.Pack(1, 30), utxo.WithLocked(true)) // a lost handoff: loaded, unlocked
+			mined := create(4, 1000, lane.Pack(1, 61))                       // block 1004 took it
+			idle := create(5, 1000, lane.Pack(2, 500))                       // an idle grant older than the cap
+			loser := create(6, 1000, lane.Pack(1, 40))                       // a double-spend's loser
+			child := createLaneTestTx(t, store, laneTestChild(t, p), 1000, lane.Pack(1, 45), false)
+
+			_, _, err := store.SetConflicting(t.Context(), []chainhash.Hash{*loser.TxIDChainHash()}, true)
+			require.NoError(t, err)
+
+			idx := laneWindowIndex(t, 900, map[uint32]map[uint8][]uint64{1003: {1: {20}}, 1004: {1: {61}}})
+
+			ba, _, cleanup := setupDiskSortTest(t)
+			t.Cleanup(cleanup)
+
+			ba.utxoStore = store
+			ba.settings.BlockAssembly.UnminedTxDiskSortEnabled = false
+			ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationRows
+			ba.settings.UtxoStore.UnminedTxRetention = 10
+			ba.blockchainClient = laneWindowClient{ClientI: ba.blockchainClient, ids: laneWindowIDs(900, 1005), cap: &lane.Cap{
+				Time: capTime, ScanHeight: 995, Grants: []lane.CapGrant{{Lane: 1, First: 15, HandedAt: capTime.Add(-time.Hour)}, {Lane: 2, First: 1_000, HandedAt: capTime.Add(-time.Hour)}},
+			}}
+
+			header, _ := ba.CurrentBlock()
+			ba.setBestBlockHeader(header, 1005)
+
+			view := laneReloadIndexView
+			laneReloadIndexView = func(_ uint32, ids map[uint32]bool) *lane.ChainView { return idx.Snapshot().ViewOfIDs(ids) }
+
+			t.Cleanup(func() { laneReloadIndexView = view })
+
+			require.NoError(t, ba.loadUnminedTransactions(t.Context(), false))
+
+			pool := ba.subtreeProcessor.GetCurrentTxMap()
+			require.True(t, pool.Exists(*lost.TxIDChainHash()))
+			require.True(t, pool.Exists(*child.TxIDChainHash()))
+
+			for _, tx := range []*bt.Tx{p, mined, idle, loser} {
+				require.False(t, pool.Exists(*tx.TxIDChainHash()), "%s is not loaded", tx.TxIDChainHash())
+			}
+
+			require.False(t, laneWindowLocked(t, store, *lost.TxIDChainHash()), "a lost handoff is unlocked")
+			require.True(t, laneWindowLocked(t, store, *idle.TxIDChainHash()), "a capped record is locked")
+
+			if tc.readsOldParent {
+				require.Zero(t, laneWindowUnminedSince(t, store, *p.TxIDChainHash()), "the old parent rows call mined is repaired")
+			} else {
+				require.NotZero(t, laneWindowUnminedSince(t, store, *p.TxIDChainHash()), "utxoset does not read the old parent")
+			}
+		})
+	}
+}

@@ -146,3 +146,66 @@ func TestReadLaneWindowStopsOnTheCallersError(t *testing.T) {
 	_, err := s.ReadLaneWindow(ctx, utxo.LaneWindow{FromHeight: 500}, func([]utxo.LaneWindowRecord) error { return stop })
 	require.ErrorIs(t, err, stop)
 }
+
+// A record the reload may load comes with what it loads: fee, size, lock, unmined marker, parents,
+// the blocks it is mined in, and its copy of its parents' positions. One it may not comes without its
+// parents and blocks, so the read costs what the reload needs.
+func TestReadLaneWindowReadsWhatTheReloadLoads(t *testing.T) {
+	s, ctx := newLaneCopyStore(t)
+
+	parent := createAt(t, s, ctx, 6_001, 400, lane.Pack(3, 1))
+	_, err := s.pool.Exec(ctx, `UPDATE tx_ident SET flags = flags | $2 WHERE txid = $1`, hashBytes(parent), FlagLocked)
+	require.NoError(t, err)
+
+	child := spendOneOutputTx(t, parent, 0)
+	_, err = s.Create(ctx, child, 401, utxo.WithLanePosition(lane.Pack(3, 2)), utxo.WithParentLanePositions([]uint64{lane.Pack(3, 1)}))
+	require.NoError(t, err)
+
+	mined := createAt(t, s, ctx, 6_002, 402, lane.Pack(3, 3))
+	_, err = s.SetMinedMulti(ctx, []*chainhash.Hash{mined.TxIDChainHash()}, utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 402, OnLongestChain: true})
+	require.NoError(t, err)
+
+	read := func(w utxo.LaneWindow) map[chainhash.Hash]utxo.LaneWindowRecord {
+		got := map[chainhash.Hash]utxo.LaneWindowRecord{}
+
+		_, err := s.ReadLaneWindow(ctx, w, func(batch []utxo.LaneWindowRecord) error {
+			for _, r := range batch {
+				got[r.Hash] = r
+			}
+
+			return nil
+		})
+		require.NoError(t, err)
+
+		return got
+	}
+
+	got := read(utxo.LaneWindow{FromHeight: 400})
+
+	p := got[*parent.TxIDChainHash()].Tx
+	require.NotNil(t, p)
+	require.True(t, p.Locked)
+	require.Positive(t, p.UnminedSince, "unmined")
+	require.Positive(t, p.Node.SizeInBytes)
+	require.Equal(t, lane.Pack(3, 1), p.LanePosition)
+	require.NotNil(t, p.TxInpoints)
+
+	c := got[*child.TxIDChainHash()]
+	require.NotNil(t, c.Tx.TxInpoints)
+	require.Equal(t, []chainhash.Hash{*parent.TxIDChainHash()}, c.Tx.TxInpoints.ParentTxHashes)
+	require.Equal(t, []uint64{lane.Pack(3, 1)}, c.ParentLanePositions)
+	require.False(t, c.Tx.Locked)
+
+	m := got[*mined.TxIDChainHash()].Tx
+	require.Equal(t, []uint32{7}, m.BlockIDs)
+	require.Zero(t, m.UnminedSince, "mined on the main chain")
+
+	// The child is not wanted: no parents and no blocks, but its copy of its parents' positions.
+	got = read(utxo.LaneWindow{FromHeight: 400, Wants: func(pos uint64) bool { return pos != lane.Pack(3, 2) && pos != lane.Pack(3, 3) }})
+
+	c = got[*child.TxIDChainHash()]
+	require.Nil(t, c.Tx.TxInpoints)
+	require.Equal(t, []uint64{lane.Pack(3, 1)}, c.ParentLanePositions)
+	require.Nil(t, got[*mined.TxIDChainHash()].Tx.BlockIDs)
+	require.NotNil(t, got[*parent.TxIDChainHash()].Tx.TxInpoints)
+}

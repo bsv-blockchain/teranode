@@ -343,10 +343,13 @@ type fakeLaneWindow struct {
 	records []utxo.LaneWindowRecord
 	called  bool
 	block   bool
+	// window is the window the read was asked for.
+	window utxo.LaneWindow
 }
 
-func (f *fakeLaneWindow) ReadLaneWindow(ctx context.Context, _ utxo.LaneWindow, fn func([]utxo.LaneWindowRecord) error) (utxo.LaneWindowStats, error) {
+func (f *fakeLaneWindow) ReadLaneWindow(ctx context.Context, w utxo.LaneWindow, fn func([]utxo.LaneWindowRecord) error) (utxo.LaneWindowStats, error) {
 	f.called = true
+	f.window = w
 
 	if f.block {
 		<-ctx.Done()
@@ -544,6 +547,20 @@ func TestLaneRestartDryRunOutcomes(t *testing.T) {
 			sample:  map[string]uint64{},
 		},
 		{
+			// A record whose carried parent position reads unmined and is below its lane's cap grant
+			// would be locked and left out at rows; one whose parent a row took is kept.
+			name: "a child of a capped parent",
+			window: &fakeLaneWindow{records: []utxo.LaneWindowRecord{
+				{Hash: laneTestHash(2), LanePosition: lane.Pack(1, 30), CreatedAt: 1, ParentLanePositions: []uint64{lane.Pack(1, 12)}},
+				{Hash: laneTestHash(4), LanePosition: lane.Pack(1, 31), CreatedAt: 1, ParentLanePositions: []uint64{lane.Pack(1, 5), lane.Pack(1, 20)}},
+			}},
+			grants:  grants,
+			view:    view,
+			outcome: laneRunDone,
+			records: map[string]uint64{laneRecCappedParent: 1, laneRecKeep: 1},
+			sample:  map[string]uint64{laneSampleLanesOnly: 1},
+		},
+		{
 			// Past the sample's limit a transaction only the window keeps is counted, not held.
 			name: "the lanes-only sample is full",
 			window: &fakeLaneWindow{records: []utxo.LaneWindowRecord{
@@ -639,6 +656,17 @@ func TestLaneRestartDryRunOutcomes(t *testing.T) {
 
 			if tc.outcome == laneRunNotReady || tc.outcome == laneRunError || tc.outcome == laneRunNoGrant {
 				require.False(t, tc.window.called, "no window is read")
+			}
+
+			if tc.outcome == laneRunDone {
+				// The read is the reload's at rows: what would be loaded comes with its parents.
+				require.NotNil(t, tc.window.window.Wants)
+			}
+
+			if tc.name == "a child of a capped parent" {
+				require.True(t, tc.window.window.Wants(lane.Pack(1, 30)))
+				require.True(t, tc.window.window.Wants(lane.Pack(1, 12)), "capped, but read as the reload reads it")
+				require.False(t, tc.window.window.Wants(lane.Pack(1, 20)), "mined by block 1003's row")
 			}
 
 			// Only a run that ends done or no_qualifying_grant sets the last-run gauges and adds to the
