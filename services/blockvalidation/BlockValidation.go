@@ -270,6 +270,10 @@ type BlockValidation struct {
 	// logger provides structured logging capabilities
 	logger ulogger.Logger
 
+	// floaterLabelTimeout bounds the reads that label a floater verdict; zero means
+	// defaultFloaterLabelTimeout
+	floaterLabelTimeout time.Duration
+
 	// quickValidationHealed holds the blocks whose missing records healIncompleteQuickValidation
 	// has written in this process, so it writes them at most once.
 	quickValidationHealed sync.Map
@@ -3907,6 +3911,9 @@ func (u *BlockValidation) markBlockAsInvalid(ctx context.Context, block *model.B
 	return nil
 }
 
+// defaultFloaterLabelTimeout bounds the reads floaterReason makes, which run before the verdict is acted on.
+const defaultFloaterLabelTimeout = 5 * time.Second
+
 // floaterReason labels a caught-up floater verdict, whose cause is err, by what the UTXO store
 // shows. The verdict is the same whatever the label; the label tells the operator where to look.
 //
@@ -3915,7 +3922,8 @@ func (u *BlockValidation) markBlockAsInvalid(ctx context.Context, block *model.B
 //   - missing parent: the parent has no record, and the transaction is not mined on this chain.
 //   - floater: the parent's record exists but lists no block, or the error does not say which.
 //
-// Reading the store is best effort: a failed read gives the label the parent's state alone gives.
+// Reading the store is best effort: a failed or timed-out read gives the label the parent's state
+// alone gives. The reads get their own deadline, so a stalled store cannot hold up the verdict.
 func (u *BlockValidation) floaterReason(ctx context.Context, block *model.Block, err error) string {
 	const floater = "floater: parent not in block and not on chain"
 
@@ -3924,7 +3932,15 @@ func (u *BlockValidation) floaterReason(ctx context.Context, block *model.Block,
 		return floater
 	}
 
-	if earlier, ok := u.minedInAncestor(ctx, block, &missing.TxHash); ok {
+	timeout := u.floaterLabelTimeout
+	if timeout <= 0 {
+		timeout = defaultFloaterLabelTimeout
+	}
+
+	labelCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	if earlier, ok := u.minedInAncestor(labelCtx, block, &missing.TxHash); ok {
 		return fmt.Sprintf("repeat: transaction %s is already mined in %s on this block's chain, so the block mines it again",
 			missing.TxHash.String(), earlier)
 	}
@@ -3969,6 +3985,8 @@ func (u *BlockValidation) minedInAncestor(ctx context.Context, block *model.Bloc
 		// Block ids are this node's store keys, so the label names the block by hash and height.
 		earlier, err := u.blockchainClient.GetBlockByID(ctx, uint64(blockID))
 		if err != nil || earlier == nil || earlier.Header == nil {
+			u.logger.Warnf("[ValidateBlock][%s] could not read the block that already mined transaction %s, to name it in the verdict: %v", block.Hash().String(), txHash.String(), err)
+
 			return "an earlier block", true
 		}
 

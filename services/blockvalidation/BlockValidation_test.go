@@ -5586,6 +5586,26 @@ func (failingAncestryClient) CheckBlockIsAncestorOfBlock(context.Context, []uint
 	return false, errors.NewServiceError("blockchain unavailable")
 }
 
+// hangingAncestryClient answers no ancestry check until the caller's context ends.
+type hangingAncestryClient struct {
+	blockchain.ClientI
+}
+
+func (hangingAncestryClient) CheckBlockIsAncestorOfBlock(ctx context.Context, _ []uint32, _ *chainhash.Hash) (bool, error) {
+	<-ctx.Done()
+
+	return false, ctx.Err()
+}
+
+// failingBlockByIDClient fails every block lookup by id.
+type failingBlockByIDClient struct {
+	blockchain.ClientI
+}
+
+func (failingBlockByIDClient) GetBlockByID(context.Context, uint64) (*model.Block, error) {
+	return nil, errors.NewServiceError("blockchain unavailable")
+}
+
 // The label falls back to what the parent's state alone says whenever the store cannot show a
 // repeat, so a failed read never changes the verdict or invents one.
 func TestFloaterReasonFallsBackToTheParentsState(t *testing.T) {
@@ -5624,11 +5644,17 @@ func TestFloaterReasonFallsBackToTheParentsState(t *testing.T) {
 		{name: "the transaction cannot be read, parent gone", utxoStore: failingGetUtxoStore{utxoStore}, client: blockchainClient, err: missingErr(false), want: "missing parent: "},
 		{name: "the transaction cannot be read, parent unmined", utxoStore: failingGetUtxoStore{utxoStore}, client: blockchainClient, err: missingErr(true), want: "floater: "},
 		{name: "the chain cannot be checked", utxoStore: utxoStore, client: failingAncestryClient{blockchainClient}, err: missingErr(false), want: "missing parent: "},
+		{name: "the chain check hangs past the label's deadline", utxoStore: utxoStore, client: hangingAncestryClient{blockchainClient}, err: missingErr(false), want: "missing parent: "},
+		{name: "the earlier block cannot be read", utxoStore: utxoStore, client: failingBlockByIDClient{blockchainClient}, err: missingErr(false), want: "repeat: transaction " + childTx.TxIDChainHash().String() + " is already mined in an earlier block"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			u := &BlockValidation{logger: ulogger.TestLogger{}, utxoStore: tc.utxoStore, blockchainClient: tc.client}
+			u := &BlockValidation{logger: ulogger.TestLogger{}, utxoStore: tc.utxoStore, blockchainClient: tc.client, floaterLabelTimeout: 100 * time.Millisecond}
 
-			require.True(t, strings.HasPrefix(u.floaterReason(ctx, block, tc.err), tc.want), "got %q", u.floaterReason(ctx, block, tc.err))
+			// The request context has no deadline, as on the optimistic path; the label's own bounds the reads.
+			start := time.Now()
+			got := u.floaterReason(ctx, block, tc.err)
+			require.Less(t, time.Since(start), 5*time.Second)
+			require.True(t, strings.HasPrefix(got, tc.want), "got %q", got)
 		})
 	}
 }
