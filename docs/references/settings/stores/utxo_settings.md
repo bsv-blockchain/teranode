@@ -36,7 +36,7 @@
 | OutpointBatcherMaxConcurrent | int | 0 | utxostore_outpointBatcherMaxConcurrent | Per-batcher outpoint/decorate concurrency override, the #1187 read fan-out throttle (0 = inherit utxostore_batcherMaxConcurrent) |
 | DBTimeout | time.Duration | 5s | utxostore_dbTimeoutDuration | **CRITICAL** - Database operation timeout |
 | UseExternalTxCache | bool | true | utxostore_useExternalTxCache | External transaction cache usage |
-| ExternalTxCacheMaxItems | int | 1024 | utxostore_externalTxCacheMaxItems | Max entries in each of the two decoded external transaction caches (0 = unbounded) |
+| ExternalTxCacheMaxItems | int | 1024 | utxostore_externalTxCacheMaxItems | Max entries in the full external transaction cache (0 = unbounded) |
 | ExternalOutputsCacheMaxBytes | int64 | 268435456 | utxostore_externalOutputsCacheMaxBytes | Byte budget of the Aerospike cache of external parents' outputs for outpoint lookups (0 = no byte bound) |
 | ExternalizeAllTransactions | bool | false | utxostore_externalizeAllTransactions | Transaction externalization control |
 | ExternalStoreConcurrency | int | 16 | utxostore_externalStoreConcurrency | Maximum concurrent external storage operations |

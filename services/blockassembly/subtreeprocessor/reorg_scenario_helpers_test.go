@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,9 +16,11 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/settings"
 	blob_memory "github.com/bsv-blockchain/teranode/stores/blob/memory"
 	blockchainstore "github.com/bsv-blockchain/teranode/stores/blockchain"
 	blockchainoptions "github.com/bsv-blockchain/teranode/stores/blockchain/options"
@@ -65,6 +68,11 @@ type reorgScenarioConfig struct {
 	pendingSpendsLost int
 	subtreeSize       int
 	diskTxMap         bool
+
+	// lanePositions runs the processor at utxostore_laneMigration shadow: each pending tx is loaded
+	// with scenarioLanePosition(hash), the UTXO store answers a lane position read with the same
+	// for every hash, and sc.laneKeeper records the lane bitmaps of the subtrees the processor builds.
+	lanePositions bool
 
 	// parallelThreshold is blockassembly_parallelSetIfNotExistsThreshold. Zero keeps the default of
 	// 10_000, below which the remainder pass adds node by node and never reaches the wasInserted
@@ -133,6 +141,11 @@ type reorgScenarioConfig struct {
 	emptyForwardFirst bool
 	emptyForwardLast  bool
 
+	// noWinnerBlocks leaves out the forwardBlocks blocks that hold the winners; with both empty
+	// flags set, every forward block is empty. The winners are then mined by no block, so the
+	// expectations built from them do not hold.
+	noWinnerBlocks bool
+
 	// conflictsInLost is how many lost-block transactions W won a conflict when B was applied: B's
 	// subtree lists W as a conflicting node, W owns the output it shares with a loser L that is in no
 	// set, and L is conflicting in the store. W is in B only, so it is in raw D1. Moving B back
@@ -153,6 +166,9 @@ type reorgScenarioConfig struct {
 
 	// reorgStoreDeadline sets blockassembly_reorgStoreDeadline.
 	reorgStoreDeadline time.Duration
+
+	// reorgAwaitedSubtrees sets blockassembly_reorgAwaitedSubtrees.
+	reorgAwaitedSubtrees int
 
 	// mmapDir, when set, makes the processor's subtrees mmap-backed (blockassembly_subtreeMmapDir).
 	mmapDir string
@@ -190,6 +206,9 @@ type reorgScenario struct {
 	pendingIDs []scenarioID
 	winnerIDs  []scenarioID
 	rawD1Txs   []*bt.Tx
+
+	// laneKeeper is set with cfg.lanePositions.
+	laneKeeper *recordingLaneKeeper
 
 	// cbChildTxs are the pending transactions that spend the lost block's coinbase, and
 	// lostCoinbase is that coinbase.
@@ -564,6 +583,48 @@ func pickSpread(ids []scenarioID, n int) []scenarioID {
 	return out
 }
 
+// parentsFirst keeps ids in their order, except that a transaction whose scenario parent is also in
+// ids follows that parent directly. The winning blocks are consecutive slices of the result, so a
+// child is never in an earlier block than its parent, nor before it in the same block.
+func (sc *reorgScenario) parentsFirst(ids []scenarioID) []scenarioID {
+	inIDs := make(map[scenarioID]struct{}, len(ids))
+	for _, id := range ids {
+		inIDs[id] = struct{}{}
+	}
+
+	waiting := make(map[scenarioID][]scenarioID)
+	out := make([]scenarioID, 0, len(ids))
+	for _, id := range ids {
+		if extra, ok := sc.extraParent[id]; ok {
+			if _, parentInIDs := inIDs[extra.parent]; parentInIDs {
+				waiting[extra.parent] = append(waiting[extra.parent], id)
+			}
+		}
+	}
+
+	var emit func(id scenarioID)
+
+	emit = func(id scenarioID) {
+		out = append(out, id)
+
+		for _, child := range waiting[id] {
+			emit(child)
+		}
+	}
+
+	for _, id := range ids {
+		if extra, ok := sc.extraParent[id]; ok {
+			if _, parentInIDs := inIDs[extra.parent]; parentInIDs {
+				continue
+			}
+		}
+
+		emit(id)
+	}
+
+	return out
+}
+
 // placeCoinbaseChildren replaces spread-out pending transactions that have no parent or child in the
 // scenario with the coinbase children. They are never hits, which only take kindPending ones.
 func (sc *reorgScenario) placeCoinbaseChildren(t testing.TB) {
@@ -728,48 +789,6 @@ func (sc *reorgScenario) planRemoveMap(t testing.TB, hitPositions []uint32) {
 	}
 }
 
-// parentsFirst keeps ids in their order, except that a transaction whose scenario parent is also in
-// ids follows that parent directly. The winning blocks are consecutive slices of the result, so a
-// child is never in an earlier block than its parent, nor before it in the same block.
-func (sc *reorgScenario) parentsFirst(ids []scenarioID) []scenarioID {
-	inIDs := make(map[scenarioID]struct{}, len(ids))
-	for _, id := range ids {
-		inIDs[id] = struct{}{}
-	}
-
-	waiting := make(map[scenarioID][]scenarioID)
-	out := make([]scenarioID, 0, len(ids))
-	for _, id := range ids {
-		if extra, ok := sc.extraParent[id]; ok {
-			if _, parentInIDs := inIDs[extra.parent]; parentInIDs {
-				waiting[extra.parent] = append(waiting[extra.parent], id)
-			}
-		}
-	}
-
-	var emit func(id scenarioID)
-
-	emit = func(id scenarioID) {
-		out = append(out, id)
-
-		for _, child := range waiting[id] {
-			emit(child)
-		}
-	}
-
-	for _, id := range ids {
-		if extra, ok := sc.extraParent[id]; ok {
-			if _, parentInIDs := inIDs[extra.parent]; parentInIDs {
-				continue
-			}
-		}
-
-		emit(id)
-	}
-
-	return out
-}
-
 // addParentEdges picks the pending transactions that spend another scenario transaction: first the
 // children of raw D1 transactions that are not pending, then the chain children, each spending the
 // synthetic pending transaction before it. A transaction gets at most one extra parent, and a chain
@@ -853,6 +872,10 @@ func (sc *reorgScenario) buildChain(t testing.TB) {
 
 	parent := sc.genesis
 	total := sc.cfg.forwardBlocks
+	if sc.cfg.noWinnerBlocks {
+		total = 0
+	}
+
 	sc.forward = make([]*model.Block, 0, total+2)
 
 	if sc.cfg.emptyForwardFirst {
@@ -1058,12 +1081,21 @@ func (sc *reorgScenario) buildProcessor(t testing.TB) {
 	tSettings.BlockAssembly.InitialMerkleItemsPerSubtree = sc.cfg.subtreeSize
 	tSettings.BlockAssembly.UseDynamicSubtreeSize = false
 	tSettings.BlockAssembly.ReorgStoreDeadline = sc.cfg.reorgStoreDeadline
+	tSettings.BlockAssembly.ReorgAwaitedSubtrees = sc.cfg.reorgAwaitedSubtrees
 
 	if sc.cfg.parallelThreshold > 0 {
 		tSettings.BlockAssembly.ParallelSetIfNotExistsThreshold = sc.cfg.parallelThreshold
 	}
 
 	var opts []Options
+
+	if sc.cfg.lanePositions {
+		tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+		sc.utxo.Store = &scenarioLaneStore{Store: sc.utxo.Store}
+		sc.laneKeeper = newRecordingLaneKeeper()
+		opts = append(opts, WithLaneBitmapsKeeper(sc.laneKeeper))
+	}
+
 	if sc.cfg.diskTxMap {
 		opts = append(opts, WithTxMapDirs([]string{t.TempDir()}))
 	}
@@ -1120,6 +1152,10 @@ func (sc *reorgScenario) buildProcessor(t testing.TB) {
 		for i, id := range ids {
 			txs[i] = sc.tx(t, id)
 			batch[i] = &utxo.UnminedTransaction{Node: &txs[i].node, TxInpoints: &txs[i].inpoints, CreatedAt: start + i}
+
+			if sc.cfg.lanePositions {
+				batch[i].LanePosition = scenarioLanePosition(txs[i].node.Hash)
+			}
 		}
 
 		require.NoError(t, stp.AddNodesDirectly(batch, true))
@@ -1187,7 +1223,7 @@ func (sc *reorgScenario) startIntake(tps int) (stop func() int) {
 // answerStored answers a store request as a store that stored it.
 func answerStored(req NewSubtreeRequest) {
 	if req.Result != nil {
-		req.Result <- StoreResult{SubtreeStored: true, MetaNotApplicable: true}
+		req.Result <- StoreResult{SubtreeStored: true, MetaNotApplicable: true, CompletedAt: time.Now()}
 	}
 
 	if req.ErrChan != nil {
@@ -1195,8 +1231,76 @@ func answerStored(req NewSubtreeRequest) {
 	}
 }
 
-// run moves B back and the winning blocks forward through reorgBlocks.
+// storingConsumer answers a store request as production does for the part a reader sees: it
+// writes the subtree and its meta to the scenario's blob store, then answers as stored. The first
+// write error is kept in the returned pointer; requests before sc is set are only answered; a blob that already exists is not an error.
+func storingConsumer(sc *atomic.Pointer[reorgScenario]) (func(req NewSubtreeRequest), *atomic.Pointer[error]) {
+	var firstErr atomic.Pointer[error]
+
+	fail := func(err error) {
+		if err != nil && !errors.Is(err, errors.ErrBlobAlreadyExists) {
+			firstErr.CompareAndSwap(nil, &err)
+		}
+	}
+
+	return func(req NewSubtreeRequest) {
+		defer answerStored(req)
+
+		// A request sent while the scenario is built, before it is published, is answered only.
+		owner := sc.Load()
+		if owner == nil {
+			return
+		}
+
+		st := req.Subtree
+		meta := subtreepkg.NewSubtreeMeta(st)
+
+		for i, node := range st.Nodes {
+			if node.Hash.Equal(subtreepkg.CoinbasePlaceholderHashValue) {
+				fail(meta.SetTxInpoints(i, subtreepkg.NewTxInpoints()))
+
+				continue
+			}
+
+			inpoints, ok := req.ParentTxMap.Get(node.Hash)
+			if !ok {
+				fail(errors.NewProcessingError("no inpoints for node %d of subtree %s", i, st.RootHash()))
+
+				continue
+			}
+
+			fail(meta.SetTxInpoints(i, *inpoints))
+		}
+
+		subtreeBytes, err := st.Serialize()
+		fail(err)
+
+		metaBytes, err := meta.Serialize()
+		fail(err)
+
+		store := owner.blobStore
+		fail(store.Set(context.Background(), st.RootHash()[:], fileformat.FileTypeSubtree, subtreeBytes))
+		fail(store.Set(context.Background(), st.RootHash()[:], fileformat.FileTypeSubtreeMeta, metaBytes))
+	}, &firstErr
+}
+
+// run moves B back and the winning blocks forward through reorgBlocks, then runs the queue drain the
+// fast path leaves for after the reorg's response, as the dispatcher does.
 func (sc *reorgScenario) run(t testing.TB) error {
+	t.Helper()
+
+	if err := sc.runWithoutDrain(t); err != nil {
+		return err
+	}
+
+	sc.stp.runDeferredReorgDrain(context.Background())
+
+	return nil
+}
+
+// runWithoutDrain is run up to the reorg's response: what block assembly sees when it publishes the
+// first template.
+func (sc *reorgScenario) runWithoutDrain(t testing.TB) error {
 	t.Helper()
 
 	return sc.stp.reorgBlocks(context.Background(), []*model.Block{sc.lost}, sc.forward)

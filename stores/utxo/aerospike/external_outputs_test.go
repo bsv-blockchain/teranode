@@ -24,6 +24,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
 )
 
 // Regtest activates Genesis at 10,000.
@@ -37,14 +38,19 @@ const (
 func newExternalOutputsStore(t testing.TB) *Store {
 	t.Helper()
 
+	mem := memory.New()
+	t.Cleanup(func() { require.NoError(t, mem.Close(context.Background())) })
+
+	return externalOutputsTestStore(sizedReads{Store: mem})
+}
+
+// externalOutputsTestStore is a store on the regression network with only externalStore set up.
+func externalOutputsTestStore(externalStore blob.Store) *Store {
 	chainParams := chaincfg.RegressionNetParams
 	tSettings := &settings.Settings{}
 	tSettings.ChainCfgParams = &chainParams
 
-	mem := memory.New()
-	t.Cleanup(func() { require.NoError(t, mem.Close(context.Background())) })
-
-	return &Store{ctx: context.Background(), logger: ulogger.TestLogger{}, settings: tSettings, externalStore: sizedReads{Store: mem}}
+	return &Store{ctx: context.Background(), logger: ulogger.TestLogger{}, settings: tSettings, externalStore: externalStore}
 }
 
 // sizedReads hands out readers that can say how much is left, as the file blob store's can; the
@@ -63,6 +69,77 @@ func (s sizedReads) GetIoReader(ctx context.Context, key []byte, fileType filefo
 type sizedReader struct{ *bytes.Reader }
 
 func (sizedReader) Close() error { return nil }
+
+type cancelledLeaderReads struct {
+	blob.Store
+	reads   atomic.Int32
+	started chan struct{}
+}
+
+func (s *cancelledLeaderReads) GetIoReader(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...options.FileOption) (io.ReadCloser, error) {
+	if s.reads.Add(1) == 1 {
+		close(s.started)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+
+	return s.Store.GetIoReader(ctx, key, fileType, opts...)
+}
+
+// heldTimeoutReads holds its first read until release closes, then fails it with a wrapped
+// context.DeadlineExceeded, as an HTTP blob store's client timeout does with the caller live.
+type heldTimeoutReads struct {
+	blob.Store
+	reads   atomic.Int32
+	started chan struct{}
+	release chan struct{}
+}
+
+func (s *heldTimeoutReads) GetIoReader(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...options.FileOption) (io.ReadCloser, error) {
+	if s.reads.Add(1) == 1 {
+		close(s.started)
+		<-s.release
+
+		return nil, errors.NewServiceError("client timeout", context.DeadlineExceeded)
+	}
+
+	return s.Store.GetIoReader(ctx, key, fileType, opts...)
+}
+
+// waitForCacheWaiter waits until a goroutine is blocked in the outputs cache on another
+// caller's read.
+func waitForCacheWaiter(t *testing.T) {
+	t.Helper()
+
+	require.Eventually(t, func() bool {
+		buf := make([]byte, 1<<20)
+		buf = buf[:runtime.Stack(buf, true)]
+
+		for _, goroutine := range bytes.Split(buf, []byte("\n\n")) {
+			if bytes.Contains(goroutine, []byte("sync.(*WaitGroup).Wait")) && bytes.Contains(goroutine, []byte("ExpiringConcurrentCache")) {
+				return true
+			}
+		}
+
+		return false
+	}, 2*time.Second, time.Millisecond, "no caller joined the cache leader's read")
+}
+
+// timedOutReads fails its first timeouts reads with a wrapped context.DeadlineExceeded, as an HTTP
+// blob store's client timeout does, whatever the caller's context.
+type timedOutReads struct {
+	blob.Store
+	reads    atomic.Int32
+	timeouts int32
+}
+
+func (s *timedOutReads) GetIoReader(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...options.FileOption) (io.ReadCloser, error) {
+	if s.reads.Add(1) <= s.timeouts {
+		return nil, errors.NewServiceError("client timeout", context.DeadlineExceeded)
+	}
+
+	return s.Store.GetIoReader(ctx, key, fileType, opts...)
+}
 
 // fanOutParent is a parent with outputs P2PKH-like outputs, each script and value distinct.
 // Every spendable output is cheap to build, so a test can make one as large as a mainnet
@@ -130,10 +207,10 @@ func repeatedIndexBlob(parent *bt.Tx) []byte {
 	return wrapper.Bytes()
 }
 
-// TestReadExternalOutputs_MatchesDecodedReconstruction pins that the outputs-only read gives,
-// for every index, exactly the output the decoded reconstruction (GetOutpointsFromExternalStore)
-// gives, in both eras and for each blob the store writes.
-func TestReadExternalOutputs_MatchesDecodedReconstruction(t *testing.T) {
+// TestReadExternalOutputs_MatchesDecodingReader pins that the outputs-only read gives, for every
+// index, exactly the output go-bt's decoding reader (decodedExternalOutputs) gives, in both eras,
+// for each blob the store writes and whichever way the read takes.
+func TestReadExternalOutputs_MatchesDecodingReader(t *testing.T) {
 	ctx := context.Background()
 	parent := mixedParent(t)
 	parentHash := *parent.TxIDChainHash()
@@ -173,7 +250,7 @@ func TestReadExternalOutputs_MatchesDecodedReconstruction(t *testing.T) {
 					}
 					require.NoError(t, s.externalStore.Set(ctx, parentHash[:], b.fileType, b.blob))
 
-					decoded, err := s.GetOutpointsFromExternalStore(ctx, parentHash, height)
+					decoded, decodedLive, err := s.decodedExternalOutputs(ctx, parentHash, height)
 					require.NoError(t, err)
 
 					outputs, live, err := s.readExternalOutputs(ctx, parentHash, height)
@@ -181,12 +258,8 @@ func TestReadExternalOutputs_MatchesDecodedReconstruction(t *testing.T) {
 
 					wantLive := 0
 
-					for vout := 0; vout < len(decoded.Outputs)+2; vout++ {
-						var want *bt.Output
-						if vout < len(decoded.Outputs) {
-							want = decoded.Outputs[vout]
-						}
-
+					for vout := 0; vout < len(parent.Outputs)+2; vout++ {
+						want := decoded.output(uint32(vout))
 						got := outputs.output(uint32(vout))
 						if want == nil {
 							require.Nil(t, got, "output %d", vout)
@@ -200,11 +273,8 @@ func TestReadExternalOutputs_MatchesDecodedReconstruction(t *testing.T) {
 						require.Equal(t, []byte(*want.LockingScript), []byte(*got.LockingScript), "output %d", vout)
 					}
 
-					if outputs.decoded != nil {
-						require.Zero(t, live, "a decoded parent is never cached, so its outputs are not counted")
-					} else {
-						require.Equal(t, wantLive, live)
-					}
+					require.Equal(t, wantLive, live)
+					require.Equal(t, wantLive, decodedLive)
 				})
 			}
 		}
@@ -260,7 +330,12 @@ func TestExternalOutputs_SharesOnlyLargeScripts(t *testing.T) {
 		{satoshis: 1, length: sharedScriptBytes + 1}, {satoshis: 2, length: 1}, {satoshis: 3, length: 1}, {satoshis: 4, length: sharedScriptBytes},
 		{satoshis: 5, length: onceScriptBytes},
 	}
-	parent := packSlots(slots, func(i int) []byte { return sources[i] })
+	parent := packSlots(slots, func(i int) []byte { return sources[i] }, false)
+	require.NotSame(t, &sources[0][0], &parent.large[0][0], "a large script read from a blob is copied out of it")
+
+	owned := packSlots(slots, func(i int) []byte { return sources[i] }, true)
+	require.Same(t, &sources[0][0], &owned.large[0][0], "an owned large script is kept, not copied")
+	require.Equal(t, len(sources[0]), cap(*owned.output(0).LockingScript), "an append to an output cannot write past its script")
 
 	require.Len(t, parent.scripts, 2+onceScriptBytes, "only the small scripts are in the slab")
 
@@ -367,7 +442,7 @@ func TestReadExternalOutputs_RefusesBadBlobs(t *testing.T) {
 
 			// The decoding reader, which takes blobs too large or unsized for this parse, must
 			// refuse each of these blobs too.
-			_, err := s.GetOutpointsFromExternalStore(ctx, parentHash, postGenesisHeight)
+			_, _, err := s.decodedExternalOutputs(ctx, parentHash, postGenesisHeight)
 			require.Error(t, err, "the decoding reader accepts this blob")
 
 			_, _, err = s.readExternalOutputs(ctx, parentHash, postGenesisHeight)
@@ -557,30 +632,99 @@ type allocObject struct {
 // allocSink and noiseSink keep the objects on the heap; each has one writer.
 var allocSink, noiseSink *allocObject
 
-// TestExternalParentOutputs_CachesAsTheDecodedReconstructionDid pins the cache rules carried
-// over from GetOutpointsFromExternalStore, a parent with two or more live outputs is served from
-// the cache and a refused blob never is, plus the byte budget's: a parent larger than it is not kept.
-func TestExternalParentOutputs_CachesAsTheDecodedReconstructionDid(t *testing.T) {
+// A lookup that waits for another's read of the same parent closes the file it opened first, so
+// its file permit is free for that read, which may reopen the file.
+func TestExternalParentOutputs_AWaiterClosesItsFileFirst(t *testing.T) {
+	s := newExternalOutputsStore(t)
+	s.externalOutputsCache = util.NewExpiringConcurrentCache[outpointsCacheKey, *externalOutputs](time.Minute)
+	t.Cleanup(s.externalOutputsCache.Stop)
+
+	parentHash := *fanOutParent(t, 2).TxIDChainHash()
+	key := outpointsCacheKey{txid: parentHash}
+	started, release := make(chan struct{}), make(chan struct{})
+	leader := make(chan error, 1)
+
+	go func() {
+		_, err := s.externalOutputsCache.GetOrSet(key, func() (*externalOutputs, bool, error) {
+			close(started)
+			<-release
+
+			return &externalOutputs{}, false, nil
+		})
+		leader <- err
+	}()
+
+	<-started
+
+	file := &closeSignal{closed: make(chan struct{})}
+	waiter := make(chan error, 1)
+
+	go func() {
+		_, err := s.externalParentOutputsFrom(context.Background(), parentHash, postGenesisHeight,
+			&openedExternal{reader: file, fileType: fileformat.FileTypeTx})
+		waiter <- err
+	}()
+
+	select {
+	case <-file.closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the waiting lookup kept its file open while the other read was in flight")
+	}
+
+	close(release)
+	require.NoError(t, <-leader)
+	require.NoError(t, <-waiter)
+}
+
+// closeSignal is an open file that reports its Close.
+type closeSignal struct {
+	io.Reader
+	closed chan struct{}
+}
+
+func (c *closeSignal) Close() error {
+	close(c.closed)
+
+	return nil
+}
+
+// TestExternalParentOutputs_Caches pins the cache rules: a parent with two or more live outputs is
+// served from the cache and a refused blob never is, a parent larger than the byte budget is not
+// kept, and a parent read through a reader that cannot report its size is kept like any other.
+func TestExternalParentOutputs_Caches(t *testing.T) {
 	ctx := context.Background()
 
 	tests := []struct {
-		name       string
-		outputs    int
-		budget     int64
-		wantCached bool
+		name        string
+		outputs     int
+		budget      int64
+		unsized     bool
+		largeScript bool
+		wantCached  bool
 	}{
-		{"two live outputs are kept", 2, 1 << 20, true},
-		{"one live output is not kept", 1, 1 << 20, false},
-		{"a parent larger than the byte budget is not kept", 2, 64, false},
+		{"two live outputs are kept", 2, 1 << 20, false, false, true},
+		{"one live output is not kept", 1, 1 << 20, false, false, false},
+		{"a parent larger than the byte budget is not kept", 2, 64, false, false, false},
+		{"a decoded parent with two live outputs is kept", 2, 1 << 20, true, false, true},
+		{"a decoded parent larger than the byte budget is not kept", 2, 64, true, false, false},
+		{"a decoded script's backing allocation counts against the byte budget", 2, 205000, true, true, false},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			s := newExternalOutputsStore(t)
+			if tt.unsized {
+				s.externalStore = s.externalStore.(sizedReads).Store
+			}
+
 			s.externalOutputsCache = util.NewExpiringConcurrentCacheWithMaxWeight[outpointsCacheKey, *externalOutputs](10*time.Second, tt.budget, (*externalOutputs).heldBytes)
 			t.Cleanup(s.externalOutputsCache.Stop)
 
 			parent := fanOutParent(t, tt.outputs)
+			if tt.largeScript {
+				script := bscript.Script(bytes.Repeat([]byte{0x51}, 200000))
+				parent.Outputs[0].LockingScript = &script
+			}
 			parentHash := *parent.TxIDChainHash()
 
 			// A refused read first: it must not be kept, or the repaired blob below is never read.
@@ -609,10 +753,150 @@ func TestExternalParentOutputs_CachesAsTheDecodedReconstructionDid(t *testing.T)
 			require.Error(t, err)
 		})
 	}
+
+	t.Run("a caller's own context-shaped read failure comes back after one read", func(t *testing.T) {
+		s := newExternalOutputsStore(t)
+		reader := &timedOutReads{Store: s.externalStore, timeouts: 1}
+		s.externalStore = reader
+		s.externalOutputsCache = util.NewExpiringConcurrentCacheWithMaxWeight[outpointsCacheKey, *externalOutputs](10*time.Second, 1<<20, (*externalOutputs).heldBytes)
+		t.Cleanup(s.externalOutputsCache.Stop)
+
+		parent := fanOutParent(t, 2)
+		parentHash := *parent.TxIDChainHash()
+		require.NoError(t, s.externalStore.Set(ctx, parentHash[:], fileformat.FileTypeTx, parent.ExtendedBytes()))
+
+		// As an HTTP client timeout reads, while this caller's own context is live.
+		_, err := s.externalParentOutputs(ctx, parentHash, postGenesisHeight)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.Equal(t, int32(1), reader.reads.Load(), "a read this caller led is not retried")
+	})
+
+	t.Run("a caller waiting on a read that times out with its leader live gets the error without reading", func(t *testing.T) {
+		s := newExternalOutputsStore(t)
+		reader := &heldTimeoutReads{Store: s.externalStore, started: make(chan struct{}), release: make(chan struct{})}
+		s.externalStore = reader
+		s.externalOutputsCache = util.NewExpiringConcurrentCacheWithMaxWeight[outpointsCacheKey, *externalOutputs](10*time.Second, 1<<20, (*externalOutputs).heldBytes)
+		t.Cleanup(s.externalOutputsCache.Stop)
+
+		parent := fanOutParent(t, 2)
+		parentHash := *parent.TxIDChainHash()
+		require.NoError(t, s.externalStore.Set(ctx, parentHash[:], fileformat.FileTypeTx, parent.ExtendedBytes()))
+
+		leaderDone := make(chan error, 1)
+		go func() {
+			_, err := s.externalParentOutputs(ctx, parentHash, postGenesisHeight)
+			leaderDone <- err
+		}()
+		<-reader.started
+
+		waiterDone := make(chan error, 1)
+		go func() {
+			_, err := s.externalParentOutputs(ctx, parentHash, postGenesisHeight)
+			waiterDone <- err
+		}()
+		waitForCacheWaiter(t)
+		close(reader.release)
+
+		for name, done := range map[string]chan error{"leader": leaderDone, "waiter": waiterDone} {
+			select {
+			case err := <-done:
+				require.ErrorIs(t, err, context.DeadlineExceeded, name)
+			case <-time.After(2 * time.Second):
+				t.Fatalf("%s did not return", name)
+			}
+		}
+
+		require.Equal(t, int32(1), reader.reads.Load(), "a waiter does not read again after a blob store timeout")
+	})
+
+	t.Run("an active caller retries after the cache leader is cancelled", func(t *testing.T) {
+		s := newExternalOutputsStore(t)
+		reader := &cancelledLeaderReads{Store: s.externalStore, started: make(chan struct{})}
+		s.externalStore = reader
+		s.externalOutputsCache = util.NewExpiringConcurrentCacheWithMaxWeight[outpointsCacheKey, *externalOutputs](10*time.Second, 1<<20, (*externalOutputs).heldBytes)
+		t.Cleanup(s.externalOutputsCache.Stop)
+
+		parent := fanOutParent(t, 2)
+		parentHash := *parent.TxIDChainHash()
+		require.NoError(t, s.externalStore.Set(ctx, parentHash[:], fileformat.FileTypeTx, parent.ExtendedBytes()))
+
+		leaderCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		leaderDone := make(chan error, 1)
+		go func() {
+			_, err := s.externalParentOutputs(leaderCtx, parentHash, postGenesisHeight)
+			leaderDone <- err
+		}()
+
+		select {
+		case <-reader.started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("cache leader did not start reading")
+		}
+
+		waiterDone := make(chan error, 1)
+		go func() {
+			outputs, err := s.externalParentOutputs(ctx, parentHash, postGenesisHeight)
+			if err == nil && outputs.output(0) == nil {
+				err = errors.NewProcessingError("active caller lost the parent output")
+			}
+			waiterDone <- err
+		}()
+		waitForCacheWaiter(t)
+		cancel()
+
+		select {
+		case err := <-leaderDone:
+			require.ErrorIs(t, err, context.Canceled)
+		case <-time.After(2 * time.Second):
+			t.Fatal("cancelled cache leader did not return")
+		}
+		select {
+		case err := <-waiterDone:
+			require.NoError(t, err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("active cache waiter did not return")
+		}
+	})
 }
 
-// BenchmarkExternalParentLookup compares the decoded reconstruction with the outputs-only read,
-// for one hot parent that every lookup hits in the cache and for parents read once each.
+// A hundred concurrent lookups of one parent open its blob as often as one lookup does: the
+// first read is shared with the lookups waiting on it and kept for the ones after. An unsized
+// reader is opened twice, once to find it cannot be sized and once to decode.
+func TestExternalParentOutputs_ConcurrentLookupsReadOnce(t *testing.T) {
+	for _, tt := range []struct {
+		unsized   bool
+		wantOpens int
+	}{{false, 1}, {true, 2}} {
+		t.Run(fmt.Sprintf("unsized=%v", tt.unsized), func(t *testing.T) {
+			s := newExternalOutputsStore(t)
+			mem := s.externalStore.(sizedReads).Store.(*memory.Memory)
+
+			if tt.unsized {
+				s.externalStore = mem
+			}
+
+			s.externalOutputsCache = util.NewExpiringConcurrentCache[outpointsCacheKey, *externalOutputs](10 * time.Second)
+			t.Cleanup(s.externalOutputsCache.Stop)
+
+			parentHash := storeTx(t, s, fanOutParent(t, 3))
+
+			var g errgroup.Group
+			for range 100 {
+				g.Go(func() error {
+					_, err := s.externalParentOutputs(context.Background(), parentHash, postGenesisHeight)
+					return err
+				})
+			}
+
+			require.NoError(t, g.Wait())
+			require.Equal(t, tt.wantOpens, mem.Counters["get"])
+		})
+	}
+}
+
+// BenchmarkExternalParentLookup times the outputs-only read of one 180,000-output parent, for a
+// hot parent every lookup finds in the cache and for one read again on every lookup.
 func BenchmarkExternalParentLookup(b *testing.B) {
 	ctx := context.Background()
 
@@ -623,12 +907,6 @@ func BenchmarkExternalParentLookup(b *testing.B) {
 	blob := parent.ExtendedBytes()
 
 	lookups := map[string]func(s *Store, vout uint32) *bt.Output{
-		"decoded": func(s *Store, vout uint32) *bt.Output {
-			tx, err := s.GetOutpointsFromExternalStore(ctx, parentHash, postGenesisHeight)
-			require.NoError(b, err)
-
-			return tx.Outputs[vout]
-		},
 		"outputs only": func(s *Store, vout uint32) *bt.Output {
 			parentOutputs, err := s.externalParentOutputs(ctx, parentHash, postGenesisHeight)
 			require.NoError(b, err)
@@ -644,7 +922,6 @@ func BenchmarkExternalParentLookup(b *testing.B) {
 				require.NoError(b, s.externalStore.Set(ctx, parentHash[:], fileformat.FileTypeTx, blob))
 
 				if cached {
-					s.SetExternalOutpointsCache(time.Hour)
 					s.externalOutputsCache = util.NewExpiringConcurrentCache[outpointsCacheKey, *externalOutputs](time.Hour)
 				}
 

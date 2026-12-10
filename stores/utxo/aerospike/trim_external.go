@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"slices"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/go-bt/v2"
@@ -267,7 +268,7 @@ func (s *Store) TrimExternalTx(ctx context.Context, txHash *chainhash.Hash, prov
 
 	// Overwrite rather than trust an .outputs file left by an earlier run, which may not be on disk.
 	durable := []options.FileOption{options.WithDeleteAt(0), options.WithAllowOverwrite(true), options.WithRequireDurable()}
-	if err = s.externalStore.Set(ctx, txHash[:], fileformat.FileTypeOutputs, blob, durable...); err != nil {
+	if err = s.writeExternalFile(ctx, txHash, fileformat.FileTypeOutputs, blob, durable...); err != nil {
 		return "", errors.NewStorageError("[TrimExternalTx][%s] could not write the .outputs file", txHash.String(), err)
 	}
 
@@ -276,7 +277,13 @@ func (s *Store) TrimExternalTx(ctx context.Context, txHash *chainhash.Hash, prov
 		return "", errors.NewStorageError("[TrimExternalTx][%s] could not read the .outputs file back", txHash.String(), err)
 	}
 
-	if !bytes.Equal(written, blob) {
+	// A 2.0 file holds its output index after the outputs.
+	want := blob
+	if index, indexed := outputIndexFor(fileformat.FileTypeOutputs, blob); indexed {
+		want = append(slices.Clip(blob), index...)
+	}
+
+	if !bytes.Equal(written, want) {
 		return "", errors.NewStorageError("[TrimExternalTx][%s] the .outputs file holds other bytes than the outputs built from .tx; .tx kept", txHash.String())
 	}
 
