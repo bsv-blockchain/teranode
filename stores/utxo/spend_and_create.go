@@ -1755,6 +1755,28 @@ func sequentialCreateFirst(ctx context.Context, logger ulogger.Logger, s Sequent
 
 	cancelSpend()
 
+	// The record was written before its spends, so it keeps its position and the slots follow it. A
+	// slot that a spend-first attempt of this transaction, or another validator, spent first holds
+	// that attempt's proposal, and only this call holds the spends that answered it. On an exit
+	// where the record may no longer be this call's, the slots follow the position it holds now.
+	// It runs after the finalize or the release of the lease, so it never holds the lease.
+	followRecord := func(own bool) {
+		if !laneSpend {
+			return
+		}
+
+		var followErr error
+		if own {
+			followErr = FollowRecordLanePosition(ctx, s, spends, spender)
+		} else {
+			followErr = followRecordLanePositionAsRead(ctx, s, hash, spends, spender)
+		}
+
+		if followErr != nil {
+			logger.Warnf("[SpendAndCreate][%s] create-first: slot lane positions not moved to the record's: %v", hash.String(), followErr)
+		}
+	}
+
 	if err != nil {
 		if spendOutcomeUnknown(spends, err) {
 			return nil, spends, err
@@ -1770,6 +1792,8 @@ func sequentialCreateFirst(ctx context.Context, logger ulogger.Logger, s Sequent
 			// The record stays creating instead, as the journal of the spends that landed. A repeat
 			// of this call finds it, spends the inputs again and finalizes, and the sweep does the
 			// same, or rolls it back once an input can no longer be spent.
+			followRecord(false)
+
 			return nil, spends, err
 		}
 
@@ -1802,10 +1826,14 @@ func sequentialCreateFirst(ctx context.Context, logger ulogger.Logger, s Sequent
 			// still on the record, because a finalize removes only the lease of its caller.
 			releaseSpendLease(ctx, logger, s, hash, md.Attempt, md.Attempt)
 
+			followRecord(false)
+
 			return nil, spends, errors.NewTxExistsError("SpendAndCreate create-first: tx %s was completed by a roll-forward of this attempt", hash.String(), finErr)
 		}
 
 		releaseSpendLease(ctx, logger, s, hash, md.Attempt, md.Attempt)
+
+		followRecord(false)
 
 		logger.Errorf("SpendAndCreate create-first: FinalizeTransaction failed for %s, tx left creating for recovery: %v", hash.String(), finErr)
 		prometheusCreateFirstFinalizeFailed.Inc()
@@ -1815,14 +1843,7 @@ func sequentialCreateFirst(ctx context.Context, logger ulogger.Logger, s Sequent
 
 	md.Creating = false
 
-	// The record was written before its spends, so it keeps its position and the slots follow it. A
-	// slot that a spend-first attempt of this transaction, or another validator, spent first holds
-	// that attempt's proposal. It runs after the finalize, so it never holds the lease.
-	if laneSpend {
-		if followErr := FollowRecordLanePosition(ctx, s, spends, spender); followErr != nil {
-			logger.Warnf("[SpendAndCreate][%s] create-first: slot lane positions not moved to the record's: %v", hash.String(), followErr)
-		}
-	}
+	followRecord(true)
 
 	return md, spends, nil
 }

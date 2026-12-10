@@ -4623,6 +4623,53 @@ func TestSequentialSpendAndCreateAdoptsTheFirstInputsLanePosition(t *testing.T) 
 		_, _, err = SequentialSpendAndCreate(context.Background(), ulogger.TestLogger{}, b, tx, 100, true)
 		require.NoError(t, err)
 		require.Empty(t, b.rewrites, "with no repeat nothing is sent")
+
+		// Only this call holds the spend that answered the slot, so it moves the slot too on an exit
+		// that leaves the record unfinished or finished by another actor. The record may have changed
+		// hands by then, so every slot follows the position the record holds now.
+		locked := errors.NewTxLockedError("parent locked")
+
+		for name, tc := range map[string]struct {
+			finalizeErr error
+			spendErr    error
+			record      uint64
+			want        func(lost, wrote *Spend) [][]SlotLaneRewrite
+		}{
+			"another actor finalized": {finalizeErr: MarkAlreadyFinal(errors.NewTxExistsError("already final")), record: proposed,
+				want: func(lost, _ *Spend) [][]SlotLaneRewrite {
+					return [][]SlotLaneRewrite{{{Spend: lost, From: other, To: proposed}}}
+				}},
+			"the finalize failed": {finalizeErr: errors.NewStorageError("down"), record: proposed,
+				want: func(lost, _ *Spend) [][]SlotLaneRewrite {
+					return [][]SlotLaneRewrite{{{Spend: lost, From: other, To: proposed}}}
+				}},
+			"an input waits for its parent": {spendErr: locked, record: proposed,
+				want: func(lost, _ *Spend) [][]SlotLaneRewrite {
+					return [][]SlotLaneRewrite{{{Spend: lost, From: other, To: proposed}}}
+				}},
+			"the record was written again at another position": {finalizeErr: MarkAlreadyFinal(errors.NewTxExistsError("already final")), record: record,
+				want: func(lost, wrote *Spend) [][]SlotLaneRewrite {
+					return [][]SlotLaneRewrite{{{Spend: lost, From: other, To: record}, {Spend: wrote, From: proposed, To: record}}}
+				}},
+			"the record holds no position": {finalizeErr: errors.NewTxNotFoundError("rolling back"), record: lane.None,
+				want: func(_, _ *Spend) [][]SlotLaneRewrite { return nil }},
+		} {
+			lost, wrote := held(other), fresh()
+			c := newStore(t, lost, wrote)
+			c.createMeta = &meta.Data{Creating: true}
+			c.finalizeErr = tc.finalizeErr
+			c.recordPosition = tc.record
+
+			if tc.spendErr != nil {
+				wrote.Err = tc.spendErr
+				c.spendErr = tc.spendErr
+			}
+
+			_, _, err = SequentialSpendAndCreate(context.Background(), ulogger.TestLogger{}, c, tx, 100, true)
+			require.Error(t, err, name)
+			require.Equal(t, 1, c.reads, name)
+			require.Equal(t, tc.want(lost, wrote), c.rewrites, name)
+		}
 	})
 
 	t.Run("a spend-only call with fresh spends or the checkpoint marker rewrites nothing", func(t *testing.T) {

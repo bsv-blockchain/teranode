@@ -39,7 +39,13 @@ func (s *Store) RewriteSlotLanePositions(ctx context.Context, rewrites []utxo.Sl
 		}
 
 		spent := make([]byte, 0, chainhash.HashSize+36)
-		spent = append(spent, sp.UTXOHash[:]...)
+
+		// A spend addressed by outpoint alone carries no output hash, so its entry is matched by the
+		// spender.
+		if !sp.OutpointOnly {
+			spent = append(spent, sp.UTXOHash[:]...)
+		}
+
 		spent = append(spent, sp.SpendingData.Bytes()...)
 
 		moves[i] = slotMove{parent: sp.TxID, vout: sp.Vout, spent: spent, from: r.From, to: r.To}
@@ -50,9 +56,10 @@ func (s *Store) RewriteSlotLanePositions(ctx context.Context, rewrites []utxo.Sl
 	return err
 }
 
-// slotMove is one parent output's slot to move: the output (parent, vout), its utxos entry while
-// spent by the spender (spent: the output's hash, the spender's txid and input index), and the
-// positions the slot may hold (from) and is moved to (to).
+// slotMove is one parent output's slot to move: the output (parent, vout), what names its spender in
+// its utxos entry (spent: the output's hash, the spender's txid and input index, or the last two
+// alone for a spend addressed by outpoint), and the positions the slot may hold (from) and is moved
+// to (to).
 type slotMove struct {
 	parent *chainhash.Hash
 	vout   uint32
@@ -69,7 +76,7 @@ func (s *Store) moveSlots(ctx context.Context, moves []slotMove) (landed []bool,
 	records := make([]aerospike.BatchRecordIfc, 0, len(moves))
 
 	for _, m := range moves {
-		if m.parent == nil || len(m.spent) != 2*chainhash.HashSize+4 || !lane.Valid(m.from) || !lane.Valid(m.to) {
+		if m.parent == nil || (len(m.spent) != spentEntrySize && len(m.spent) != spentEntrySize-chainhash.HashSize) || !lane.Valid(m.from) || !lane.Valid(m.to) {
 			return nil, errors.NewInvalidArgumentError("[RewriteSlotLanePositions] a rewrite without its spend or positions")
 		}
 
@@ -135,19 +142,28 @@ func (s *Store) moveSlots(ctx context.Context, moves []slotMove) (landed []bool,
 	return landed, nil
 }
 
-// slotNamesSpender passes a record while the utxos entry at offset is spent (the output's hash and
-// the spender's spending data) and the output's slot holds from or to.
+// spentEntrySize is the size of a spent output's utxos entry: the output's hash, the spender's txid
+// and its input index.
+const spentEntrySize = 2*chainhash.HashSize + 4
+
+// slotNamesSpender passes a record while the utxos entry at offset is spent by the spender and the
+// output's slot holds from or to. spent is the whole entry (the output's hash and the spender's
+// spending data), or the spending data alone for a spend that carries no output hash, which is then
+// compared with the entry's bytes after the hash.
 func slotNamesSpender(offset int, spent []byte, from, to uint64) *aerospike.Expression {
 	slot := aerospike.ExpBitGet(aerospike.ExpIntVal(int64(offset*slotLanePositionSize*8)), aerospike.ExpIntVal(slotLanePositionSize*8),
 		aerospike.ExpBlobBin(fields.SpendingLanePositions.String()))
 
+	entry := aerospike.ExpListGetByIndex(aerospike.ListReturnTypeValue, aerospike.ExpTypeBLOB, aerospike.ExpIntVal(int64(offset)),
+		aerospike.ExpListBin(fields.Utxos.String()))
+
+	if len(spent) != spentEntrySize {
+		entry = aerospike.ExpBitGet(aerospike.ExpIntVal(chainhash.HashSize*8), aerospike.ExpIntVal(int64(len(spent)*8)), entry)
+	}
+
 	return aerospike.ExpAnd(
 		aerospike.ExpBinExists(fields.SpendingLanePositions.String()),
-		aerospike.ExpEq(
-			aerospike.ExpListGetByIndex(aerospike.ListReturnTypeValue, aerospike.ExpTypeBLOB, aerospike.ExpIntVal(int64(offset)),
-				aerospike.ExpListBin(fields.Utxos.String())),
-			aerospike.ExpBlobVal(spent),
-		),
+		aerospike.ExpEq(entry, aerospike.ExpBlobVal(spent)),
 		aerospike.ExpOr(
 			aerospike.ExpEq(slot, aerospike.ExpBlobVal(slotLaneBytes(from))),
 			aerospike.ExpEq(slot, aerospike.ExpBlobVal(slotLaneBytes(to))),
@@ -301,6 +317,11 @@ func (s *Store) MoveOwedSlots(ctx context.Context, owed []aeropruner.OwedSlot) e
 
 	moves := make([]slotMove, len(owed))
 	for i := range owed {
+		// The settle below reads the spender from the whole entry.
+		if len(owed[i].Entry) != spentEntrySize {
+			return errors.NewInvalidArgumentError("[MoveOwedSlots][%s:%d] an owed slot without its whole entry", owed[i].Parent, owed[i].Output)
+		}
+
 		moves[i] = slotMove{parent: &owed[i].Parent, vout: owed[i].Output, spent: owed[i].Entry, from: owed[i].From, to: owed[i].To}
 	}
 

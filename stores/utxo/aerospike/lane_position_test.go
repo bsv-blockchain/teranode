@@ -1709,6 +1709,36 @@ func TestTwoValidatorsConvergeOnOneLanePosition(t *testing.T) {
 			{Spend: spends[1], From: pod9, To: second},
 		}))
 		require.Equal(t, [2]uint64{first, second}, slots(t, p1, p2))
+
+		// A spend addressed by outpoint alone carries no output hash, so its rewrite is matched by
+		// the spender. Another spender's rewrite of the same slot still writes nothing.
+		byOutpoint, err := utxo.GetSpendsOutpointOnly(child)
+		require.NoError(t, err)
+
+		strangers, err := utxo.GetSpendsOutpointOnly(laneChild(t, p2, uint32(batch+1))) //nolint:gosec // a small test batch size
+		require.NoError(t, err)
+
+		strangers[0].TxID, strangers[0].Vout = byOutpoint[0].TxID, byOutpoint[0].Vout
+
+		require.NoError(t, store.RewriteSlotLanePositions(ctx, []utxo.SlotLaneRewrite{
+			{Spend: byOutpoint[1], From: second, To: first},
+			{Spend: strangers[0], From: first, To: pod9},
+		}))
+		require.Equal(t, [2]uint64{first, first}, slots(t, p1, p2))
+
+		// An output nobody spent holds a shorter entry, and another input of the same spender is
+		// another entry: each rewrite is skipped, not failed, and writes nothing.
+		unspent, err := utxo.GetSpendsOutpointOnly(laneChild(t, p2, uint32(batch))) //nolint:gosec // a small test batch size
+		require.NoError(t, err)
+
+		otherInput := *byOutpoint[1]
+		otherInput.TxID, otherInput.Vout = byOutpoint[0].TxID, byOutpoint[0].Vout
+
+		require.NoError(t, store.RewriteSlotLanePositions(ctx, []utxo.SlotLaneRewrite{
+			{Spend: unspent[0], From: second, To: first},
+			{Spend: &otherInput, From: first, To: pod9},
+		}))
+		require.Equal(t, [2]uint64{first, first}, slots(t, p1, p2))
 	})
 
 	// Two validators running at once, with their own positions, leave every slot at the record's
@@ -1817,23 +1847,35 @@ func TestTwoValidatorsConvergeOnOneLanePosition(t *testing.T) {
 	}
 
 	// A create-first retry writes its record before its spends, so the record's position wins and
-	// the slots the spend-first attempt wrote follow it.
-	t.Run("a create-first retry after a spend-first attempt that died before its create", func(t *testing.T) {
-		p1, p2, child := laneRaceParents(t, ctx, store, 308, batch)
+	// the slots the spend-first attempt wrote follow it, also when the retry spends by outpoint alone.
+	for i, outpointOnly := range []bool{false, true} {
+		t.Run(fmt.Sprintf("a create-first retry after a spend-first attempt that died before its create, by outpoint %v", outpointOnly), func(t *testing.T) {
+			p1, p2, child := laneRaceParents(t, ctx, store, uint32(308+2*i), batch) //nolint:gosec // a small index
 
-		_, _, err := utxo.SequentialSpendAndCreate(ctx, logger, &timedOutCreateStore{Store: store}, child, 101, false,
-			utxo.WithProposedLanePosition(pod3))
-		require.ErrorIs(t, err, context.DeadlineExceeded)
-		require.Equal(t, [2]uint64{pod3, pod3}, slots(t, p1, p2))
+			_, _, err := utxo.SequentialSpendAndCreate(ctx, logger, &timedOutCreateStore{Store: store}, child, 101, false,
+				utxo.WithProposedLanePosition(pod3))
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.Equal(t, [2]uint64{pod3, pod3}, slots(t, p1, p2))
 
-		_, _, err = utxo.SequentialSpendAndCreate(ctx, logger, store, child, 101, true, utxo.WithProposedLanePosition(pod9))
-		require.NoError(t, err)
+			opts := []utxo.CreateOption{utxo.WithProposedLanePosition(pod9)}
 
-		md, err := store.Get(ctx, child.TxIDChainHash(), fields.LanePosition)
-		require.NoError(t, err)
-		require.Equal(t, pod9, md.LanePosition)
-		require.Equal(t, [2]uint64{pod9, pod9}, slots(t, p1, p2), "every slot names the record's position")
-	})
+			if outpointOnly {
+				child, err = bt.NewTxFromBytes(child.Bytes())
+				require.NoError(t, err)
+				require.False(t, child.IsExtended())
+
+				opts = append(opts, utxo.WithSkipUTXOHashCheck(true), utxo.WithSkipExtendedInputs(true))
+			}
+
+			_, _, err = utxo.SequentialSpendAndCreate(ctx, logger, store, child, 101, true, opts...)
+			require.NoError(t, err)
+
+			md, err := store.Get(ctx, child.TxIDChainHash(), fields.LanePosition)
+			require.NoError(t, err)
+			require.Equal(t, pod9, md.LanePosition)
+			require.Equal(t, [2]uint64{pod9, pod9}, slots(t, p1, p2), "every slot names the record's position")
+		})
+	}
 
 	t.Run("one waits before its rewrite while a third validation repairs", func(t *testing.T) {
 		p1, p2, child := laneRaceParents(t, ctx, store, 302, batch)

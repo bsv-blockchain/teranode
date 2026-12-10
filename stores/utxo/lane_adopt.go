@@ -308,6 +308,28 @@ func FollowRecordLanePosition(ctx context.Context, store any, spends []*Spend, p
 	return moveSlotLanePositions(ctx, store, spends, position, position)
 }
 
+// followRecordLanePositionAsRead moves the slots of spends, which carried proposed, to the position
+// txid's record holds now. A call that lost its record to another actor uses it: the record may
+// have been rolled back and written again at another position, and the record's position wins. It
+// sends nothing for a record that is gone or holds no position, or on a store that cannot read one.
+func followRecordLanePositionAsRead(ctx context.Context, store any, txid *chainhash.Hash, spends []*Spend, proposed uint64) error {
+	reader, ok := store.(RecordLaneReader)
+	if !ok {
+		return nil
+	}
+
+	position, _, err := reader.ReadRecordLanes(ctx, txid)
+	if err != nil {
+		if errors.Is(err, errors.ErrTxNotFound) {
+			return nil
+		}
+
+		return errors.NewStorageError("[followRecordLanePositionAsRead] reading %s's lane position", txid, err)
+	}
+
+	return moveSlotLanePositions(ctx, store, spends, proposed, position)
+}
+
 // What a same-spender repeat's reply said about its slot (CountLaneSlotRepeats).
 const (
 	// LaneSlotRepeatSame: the slot holds the position the repeat carried.
