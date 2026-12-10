@@ -256,17 +256,16 @@ func closeLaneStrictClient(logger ulogger.Logger, client blockchain.ClientI) {
 // because guessing lenient would let input without positions through after conversion.
 //
 // At off a process refuses to start while the newest segment is complete: it would create records
-// without lane positions, and a later start at shadow would trust the completion over them. One that
-// cannot read the record starts, so a node at off does not depend on the blockchain service's answer.
+// without lane positions, and a later start at shadow would trust the completion over them. It waits
+// for the record rather than start without it (readLaneConversionAtOff).
 func (d *Stores) decideLaneStrict(ctx context.Context, logger ulogger.Logger, appSettings *settings.Settings) error {
 	step := appSettings.UtxoStore.LaneMigration
 
 	switch step {
 	case settings.LaneMigrationOff:
-		finished, err := laneConversionFinished(ctx, d, logger, appSettings)
+		finished, err := d.readLaneConversionAtOff(ctx, logger, appSettings)
 		if err != nil {
-			logger.Warnf("[lane] could not read whether the historical lane conversion has finished; starting at off: %v", err)
-			return nil
+			return err
 		}
 
 		if finished {
@@ -291,6 +290,37 @@ func (d *Stores) decideLaneStrict(ctx context.Context, logger ulogger.Logger, ap
 	logger.Infof("[lane] lane migration at %s: strict lane input %t", appSettings.UtxoStore.LaneMigration, appSettings.UtxoStore.LaneStrict())
 
 	return nil
+}
+
+// laneConversionReadRetry is how long a process at off waits before reading the conversion record
+// again. A var so a test can shorten it.
+var laneConversionReadRetry = 2 * time.Second
+
+// readLaneConversionAtOff reads whether the historical lane conversion has finished for a process at
+// off, again every laneConversionReadRetry after any error until a read succeeds or ctx ends: the
+// process needs that service to start anyway, and a store error may pass. A service too old to have
+// the call answers that the conversion has not finished, since it predates it.
+func (d *Stores) readLaneConversionAtOff(ctx context.Context, logger ulogger.Logger, appSettings *settings.Settings) (bool, error) {
+	for attempt := 1; ; attempt++ {
+		finished, err := laneConversionFinished(ctx, d, logger, appSettings)
+		if err == nil {
+			return finished, nil
+		}
+
+		var unsupported *blockchain.LaneConversionUnsupportedError
+		if errors.As(err, &unsupported) {
+			logger.Warnf("[lane] the blockchain service predates the historical lane conversion, so it has not run; starting at off: %v", err)
+			return false, nil
+		}
+
+		logger.Warnf("[lane] could not read whether the historical lane conversion has finished (attempt %d); trying again in %s: %v", attempt, laneConversionReadRetry, err)
+
+		select {
+		case <-ctx.Done():
+			return false, errors.NewServiceUnavailableError("[lane] stopped waiting to read whether the historical lane conversion has finished", err)
+		case <-time.After(laneConversionReadRetry):
+		}
+	}
 }
 
 // giveLanePositions hands the process's one UTXO store its lane position source. Every service in

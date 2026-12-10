@@ -698,6 +698,10 @@ func (c *Client) insertLaneMapRowsInParts(ctx context.Context, blockHash *chainh
 // complete, false when none is recorded.
 func (c *Client) LaneConversionFinished(ctx context.Context) (bool, error) {
 	resp, err := c.client.GetLaneConversionFinished(ctx, &emptypb.Empty{})
+	if status.Code(err) == codes.Unimplemented {
+		return false, &LaneConversionUnsupportedError{err: errors.UnwrapGRPC(err)}
+	}
+
 	if err != nil {
 		return false, errors.UnwrapGRPC(err)
 	}

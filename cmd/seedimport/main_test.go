@@ -43,6 +43,10 @@ func TestRunRefusesAStoreWhoseLaneConversionIsComplete(t *testing.T) {
 
 	bc, err := blockchain.NewStore(ulogger.TestLogger{}, s.BlockChain.StoreURL, s)
 	require.NoError(t, err)
+
+	// The store's startup on_main_chain rebuild writes in the background; on a SQLite file it would
+	// hold the write lock against the inserts below.
+	require.NoError(t, bc.(interface{ WaitForMainChainRebuild(context.Context) error }).WaitForMainChainRebuild(ctx))
 	require.NoError(t, bc.InsertLaneConversionSegment(ctx, lane.ConversionSegment{
 		ID: 1, First: lane.BackfillFirstPosition, PrefixLast: lane.BackfillFirstPosition - 1, Last: lane.BackfillFirstPosition - 1,
 		SourceTipBlockID: 1, SourceTipHash: chainhash.Hash{1}, ManifestDigest: chainhash.Hash{1},

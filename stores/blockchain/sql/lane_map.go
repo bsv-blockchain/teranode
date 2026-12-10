@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/binary"
+	"fmt"
 	"slices"
 	"sync"
 	"time"
@@ -181,6 +182,103 @@ func (s *SQL) lockLaneWrite(ctx context.Context, tx *sql.Tx, class int32, key ui
 	}
 
 	return nil
+}
+
+// laneSegmentLockWait bounds how long a conversion segment write waits for the segment lock. A
+// var so a test can shorten it.
+var laneSegmentLockWait = 30 * time.Second
+
+// laneSegmentLockPoll is how often a waiting segment write tries the lock again.
+const laneSegmentLockPoll = 20 * time.Millisecond
+
+// lockLaneSegmentProcess takes laneWriteMu for a conversion segment write on SQLite, before its
+// transaction begins, waiting at most laneSegmentLockWait; on Postgres it does nothing, and
+// lockLaneSegmentTx takes the lock inside the transaction.
+func (s *SQL) lockLaneSegmentProcess(ctx context.Context) (func(), error) {
+	if s.engine == util.Postgres {
+		return func() {
+			// Nothing to release: on Postgres lockLaneSegmentTx takes the lock inside the transaction.
+		}, nil
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, laneSegmentLockWait)
+	defer cancel()
+
+	release, err := s.lockLaneProcessUntil(waitCtx)
+	if err != nil {
+		return nil, laneSegmentLockError(ctx, "another lane write in this process", err)
+	}
+
+	return release, nil
+}
+
+// lockLaneSegmentTx takes the conversion segment advisory lock for the rest of tx on Postgres,
+// waiting at most laneSegmentLockWait, and names the holder when the wait runs out. On SQLite the
+// caller holds laneWriteMu instead (lockLaneSegmentProcess).
+func (s *SQL) lockLaneSegmentTx(ctx context.Context, tx *sql.Tx) error {
+	if s.engine != util.Postgres {
+		return nil
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, laneSegmentLockWait)
+	defer cancel()
+
+	ticker := time.NewTicker(laneSegmentLockPoll)
+	defer ticker.Stop()
+
+	for {
+		var got bool
+		if err := tx.QueryRowContext(waitCtx, `SELECT pg_try_advisory_xact_lock($1, $2)`, laneSegmentLockClass, int32(0)).Scan(&got); err != nil {
+			if waitCtx.Err() != nil {
+				return laneSegmentLockError(ctx, s.laneSegmentLockHolder(ctx), waitCtx.Err())
+			}
+
+			return storageTxError(err, "take the lane conversion lock")
+		}
+
+		if got {
+			return nil
+		}
+
+		select {
+		case <-waitCtx.Done():
+			return laneSegmentLockError(ctx, s.laneSegmentLockHolder(ctx), waitCtx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+
+// laneSegmentLockError is the error of a segment write that gave up waiting for the lock. A caller
+// whose own context ended gets that error instead.
+func laneSegmentLockError(ctx context.Context, holder string, err error) error {
+	if ctx.Err() != nil {
+		return errors.NewStorageError("wait for the lane conversion lock", ctx.Err())
+	}
+
+	return errors.NewStorageError("the lane conversion lock is held by %s; gave up after %s. Stop that holder or let it finish, then run the command again: a run resumes from what it recorded", holder, laneSegmentLockWait, err)
+}
+
+// laneSegmentLockHolder describes the Postgres session holding the segment advisory lock, from
+// pg_locks and pg_stat_activity. It never fails: a holder it cannot read is named as unknown.
+func (s *SQL) laneSegmentLockHolder(ctx context.Context) string {
+	readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	var (
+		pid                    int64
+		app, addr, state, from string
+	)
+
+	err := s.db.QueryRowContext(readCtx, `
+		SELECT a.pid, coalesce(a.application_name, ''), coalesce(host(a.client_addr), 'local'), coalesce(a.state, ''), coalesce(to_char(a.xact_start, 'YYYY-MM-DD HH24:MI:SS TZ'), '')
+		FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+		WHERE l.locktype = 'advisory' AND l.granted AND l.classid = $1 AND l.objid = $2 AND l.objsubid = 2
+		LIMIT 1`, laneSegmentLockClass, 0).Scan(&pid, &app, &addr, &state, &from)
+	if err != nil {
+		return "a Postgres session that could not be identified (" + err.Error() + ")"
+	}
+
+	return fmt.Sprintf("Postgres backend pid %d (application %q, client %s, state %q, transaction started %s)", pid, app, addr, state, from)
 }
 
 // laneMapSqliteDDL is the same schema for SQLite.
@@ -1169,7 +1267,12 @@ func (s *SQL) InsertLaneConversionSegment(ctx context.Context, seg lane.Conversi
 		return err
 	}
 
-	defer s.lockLaneProcess()()
+	release, err := s.lockLaneSegmentProcess(ctx)
+	if err != nil {
+		return err
+	}
+
+	defer release()
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -1178,8 +1281,8 @@ func (s *SQL) InsertLaneConversionSegment(ctx context.Context, seg lane.Conversi
 
 	defer func() { _ = tx.Rollback() }()
 
-	if err = s.lockLaneWrite(ctx, tx, laneSegmentLockClass, 0); err != nil {
-		return asStorageError(err, "take the lane conversion lock")
+	if err = s.lockLaneSegmentTx(ctx, tx); err != nil {
+		return err
 	}
 
 	segments, err := querySegments(ctx, tx)
@@ -1203,6 +1306,89 @@ func (s *SQL) InsertLaneConversionSegment(ctx context.Context, seg lane.Conversi
 			return errors.NewProcessingError("conversion segment %d is below the recorded segment %d; a new segment appends above", seg.ID, other.ID)
 		}
 
+		if seg.First <= other.Last {
+			return errors.NewProcessingError("conversion segment %d starts at %d, not above segment %d's last position %d", seg.ID, seg.First, other.ID, other.Last)
+		}
+	}
+
+	args := []any{int64(seg.ID), positionArg(seg.First), positionArg(seg.PrefixLast), positionArg(seg.Last), int64(seg.SourceTipBlockID), seg.SourceTipHash[:], seg.ManifestDigest[:]}
+
+	if s.engine == util.Postgres {
+		_, err = tx.ExecContext(ctx, insertConversionSegmentPostgres, args...)
+	} else {
+		_, err = tx.ExecContext(ctx, insertConversionSegmentSQLite, args...)
+	}
+
+	if err != nil {
+		return errors.NewStorageError("insert conversion segment %d", seg.ID, err)
+	}
+
+	if err = tx.Commit(); err != nil {
+		return errors.NewStorageError("commit conversion segment %d", seg.ID, err)
+	}
+
+	return nil
+}
+
+// ReopenLaneConversion records seg, an empty segment, unfinished, directly above the newest
+// recorded segment, only if that segment is complete. It reads and writes under the segment lock,
+// so a segment recorded after the caller read them, by a conversion run or another reopen, turns
+// the reopen into a conflict error, even when it equals seg: an empty segment's manifest depends
+// only on its header, so the two cannot be told apart. A reopen run again after a crash reads the
+// newest segment as unfinished and stops before this call.
+func (s *SQL) ReopenLaneConversion(ctx context.Context, seg lane.ConversionSegment) error {
+	if err := seg.Check(); err != nil {
+		return err
+	}
+
+	if seg.Last+1 != seg.First || seg.PrefixLast != seg.Last {
+		return errors.NewProcessingError("conversion segment %d is not empty; a reopen records an empty segment", seg.ID)
+	}
+
+	release, err := s.lockLaneSegmentProcess(ctx)
+	if err != nil {
+		return err
+	}
+
+	defer release()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return errors.NewStorageError("begin reopening the conversion with segment %d", seg.ID, err)
+	}
+
+	defer func() { _ = tx.Rollback() }()
+
+	if err = s.lockLaneSegmentTx(ctx, tx); err != nil {
+		return err
+	}
+
+	segments, err := querySegments(ctx, tx)
+	if err != nil {
+		return err
+	}
+
+	if len(segments) == 0 {
+		return errors.NewProcessingError("conflict: no conversion segment is recorded, so there is nothing to reopen")
+	}
+
+	newest := segments[len(segments)-1] // querySegments orders by ID
+
+	_, complete, err := segmentState(ctx, tx, newest.ID)
+	if err != nil {
+		return err
+	}
+
+	switch {
+	case newest.ID >= seg.ID:
+		return errors.NewProcessingError("conflict: a conversion run recorded segment %d after the reopen read the segments (complete: %t); run convert-lane-history --reopen again if the conversion must be reopened", newest.ID, complete)
+	case newest.ID+1 != seg.ID:
+		return errors.NewProcessingError("conversion segment %d does not follow the newest recorded segment %d", seg.ID, newest.ID)
+	case !complete:
+		return errors.NewProcessingError("conflict: conversion segment %d is not complete, so the conversion is not finished and there is nothing to reopen", newest.ID)
+	}
+
+	for _, other := range segments {
 		if seg.First <= other.Last {
 			return errors.NewProcessingError("conversion segment %d starts at %d, not above segment %d's last position %d", seg.ID, seg.First, other.ID, other.Last)
 		}
@@ -1290,7 +1476,12 @@ func querySegments(ctx context.Context, q queryer) ([]lane.ConversionSegment, er
 // that a block ID is not listed twice anywhere else, within a call or across calls, is checked
 // once, over the whole list, by CompleteLaneConversionSegment.
 func (s *SQL) InsertLaneConversionBlocks(ctx context.Context, segment uint32, blocks []lane.ConversionBlock) error {
-	defer s.lockLaneProcess()()
+	release, err := s.lockLaneSegmentProcess(ctx)
+	if err != nil {
+		return err
+	}
+
+	defer release()
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -1299,8 +1490,8 @@ func (s *SQL) InsertLaneConversionBlocks(ctx context.Context, segment uint32, bl
 
 	defer func() { _ = tx.Rollback() }()
 
-	if err = s.lockLaneWrite(ctx, tx, laneSegmentLockClass, 0); err != nil {
-		return asStorageError(err, "take the lane conversion lock")
+	if err = s.lockLaneSegmentTx(ctx, tx); err != nil {
+		return err
 	}
 
 	seg, complete, err := segmentState(ctx, tx, segment)
@@ -1542,7 +1733,12 @@ func segmentState(ctx context.Context, q queryer, segment uint32) (lane.Conversi
 // segment's complete block list, tiling its prefix exactly; completing it again with the same
 // digest is a no-op, with another digest an error. The conversion publishes this last.
 func (s *SQL) CompleteLaneConversionSegment(ctx context.Context, segment uint32, auditDigest chainhash.Hash) error {
-	defer s.lockLaneProcess()()
+	release, err := s.lockLaneSegmentProcess(ctx)
+	if err != nil {
+		return err
+	}
+
+	defer release()
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -1551,8 +1747,8 @@ func (s *SQL) CompleteLaneConversionSegment(ctx context.Context, segment uint32,
 
 	defer func() { _ = tx.Rollback() }()
 
-	if err = s.lockLaneWrite(ctx, tx, laneSegmentLockClass, 0); err != nil {
-		return asStorageError(err, "take the lane conversion lock")
+	if err = s.lockLaneSegmentTx(ctx, tx); err != nil {
+		return err
 	}
 
 	seg, complete, err := segmentState(ctx, tx, segment)
