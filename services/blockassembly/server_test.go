@@ -1467,6 +1467,8 @@ func TestSendSubtreeNotification(t *testing.T) {
 			timeout := subtreeAnnounceLagCheckTimeout
 			t.Cleanup(func() { subtreeAnnounceLagCheckTimeout = timeout })
 
+			require.Equal(t, 2*time.Second, timeout, "BA-SUBTREE-027 bounds the registry read at two seconds")
+
 			subtreeAnnounceLagCheckTimeout = 10 * time.Millisecond
 
 			server, _, subtree, _ := setup(t)
@@ -1487,8 +1489,8 @@ func TestSendSubtreeNotification(t *testing.T) {
 
 			select {
 			case <-done:
-			case <-time.After(5 * time.Second):
-				require.FailNow(t, "the registry read was not cut off")
+			case <-time.After(time.Second):
+				require.FailNow(t, "the registry read was not cut off at the timeout")
 			}
 
 			mockClient.AssertNumberOfCalls(t, "SendNotification", 1)
