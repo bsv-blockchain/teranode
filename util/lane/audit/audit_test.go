@@ -168,7 +168,7 @@ func TestReportListsCountsFaultsAndSamples(t *testing.T) {
 	tally.Inc(SlotCheckpoint, 4)
 	tally.AddCoin(11, true, true, lane.Pack(lane.CoinbaseLane, 1<<40)) // a position past any block ID
 
-	// Two failed reads: the report counts both and names the first, which a merge keeps.
+	// Two failed reads: the report counts both and names one, which a merge keeps.
 	failed := NewTally(testChain(0))
 	failed.ReadFailed(PageMasterUnread, errors.NewStorageError("first\ntimeout"))
 	failed.ReadFailed(ParentsSampleUnread, errors.NewStorageError("second timeout"))
@@ -192,7 +192,7 @@ func TestReportListsCountsFaultsAndSamples(t *testing.T) {
 	require.Contains(t, text, "coinbase coin whose lane 254 position names no block ID")
 	require.Contains(t, text, "faults: 3")
 	require.Equal(t, int64(3), tally.Faults())
-	require.Regexp(t, "incomplete: 2 reads failed, the first: [^\n]*first timeout", text)
+	require.Regexp(t, "incomplete: 2 reads failed, one of them: [^\n]*first timeout", text)
 	require.Equal(t, int64(2), tally.Incomplete())
 }
 
@@ -253,7 +253,7 @@ func TestJudgeParentSample(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, c.want, got, "%v", c.entries)
 		require.Equal(t, c.reads, reads, "%v", c.entries)
-		require.Equal(t, c.want == ParentsSampleUnread, strings.Contains(tally.FirstReadFailure, "timed out"), "%v", c.entries)
+		require.Equal(t, c.want == ParentsSampleUnread, strings.Contains(tally.ReadFailure, "timed out"), "%v", c.entries)
 		require.Empty(t, tally.Counts, "the caller counts the sample")
 	}
 
@@ -265,4 +265,8 @@ func TestJudgeParentSample(t *testing.T) {
 	require.Equal(t, []bool{true, true, false}, []bool{sampler.Take(), sampler.Take(), sampler.Take()})
 	require.False(t, NewSampler(-1).Take())
 	require.False(t, (*Sampler)(nil).Take())
+
+	stopped := NewSampler(2)
+	stopped.Stop()
+	require.False(t, stopped.Take())
 }

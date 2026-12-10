@@ -70,7 +70,7 @@ func TestRunLaneAudit(t *testing.T) {
 			wantErr: "found 4 faults", wantHeight: "at height 3; 4 main-chain blocks from height 0",
 			wantOut: []string{"lane 3 position 9", string(audit.CoverCovered), string(audit.BlocksGapMined), string(audit.BlocksBadRows) + ": ",
 				"lane 3 map row"}},
-		{name: "a read failed", records: []record{{0, 5}}, failed: 2, wantErr: "is incomplete: 2 reads failed, the first: ", wantHeight: "at height 1; 2 main-chain blocks from height 0",
+		{name: "a read failed", records: []record{{0, 5}}, failed: 2, wantErr: "is incomplete: 2 reads failed, one of them: ", wantHeight: "at height 1; 2 main-chain blocks from height 0",
 			wantOut: []string{"incomplete: 2 reads failed"}},
 		{name: "a fault and a failed read", records: []record{{0, 9}}, failed: 1, wantErr: "found 1 faults, and 1 reads failed", wantHeight: "at height 1; 2 main-chain blocks from height 0"},
 	}

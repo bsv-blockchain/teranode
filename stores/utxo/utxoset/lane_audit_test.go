@@ -310,11 +310,13 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 	require.NoError(t, err)
 
 	unread := audit.NewTally(audit.NewChain(nil, 0))
-	got, err := countParents(ctx, closed, unread, audit.NewSampler(1), child.TxIDChainHash()[:], []uint64{lane.Pack(3, 7)}, raw)
+	sampler := audit.NewSampler(5)
+	got, err := countParents(ctx, closed, unread, sampler, child.TxIDChainHash()[:], []uint64{lane.Pack(3, 7)}, raw)
 	require.NoError(t, err)
 	require.Equal(t, audit.ParentsPresent, got)
 	require.Equal(t, int64(1), unread.Incomplete())
-	require.Contains(t, unread.FirstReadFailure, "read the position of parent")
+	require.False(t, sampler.Take(), "no record is sampled after a failed read")
+	require.Contains(t, unread.ReadFailure, "read the position of parent")
 }
 
 func TestAuditLaneCoverageRefusesUtxoset(t *testing.T) {

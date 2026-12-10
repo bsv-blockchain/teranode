@@ -68,7 +68,7 @@ row in tx_ident names no block, so it is checked against the blocks its tx_mined
 walk may have rows.
 
 Counts marked FAULT mean a store or the rows are wrong. Counts marked INCOMPLETE are reads that
-failed, so what they would have checked was not checked; the report names the first error. The
+failed, so what they would have checked was not checked; the report names one of the errors. The
 others count what is not yet filled, which is expected on a store that was synced before lane
 positions. The command exits 1 when any fault is found or any read failed.
 
@@ -406,7 +406,7 @@ func runLaneAudit(ctx context.Context, chainSrc laneAuditChain, scan laneAuditSc
 	case faults > 0:
 		return errors.NewProcessingError("%s found %d faults", laneAuditCommand, faults)
 	case incomplete > 0:
-		return errors.NewProcessingError("%s is incomplete: %d reads failed, the first: %s", laneAuditCommand, incomplete, tally.FirstReadFailure)
+		return errors.NewProcessingError("%s is incomplete: %d reads failed, one of them: %s", laneAuditCommand, incomplete, tally.ReadFailure)
 	}
 
 	return nil

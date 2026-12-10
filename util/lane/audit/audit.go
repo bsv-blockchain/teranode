@@ -170,13 +170,13 @@ type Record struct {
 // Tally adds up what an audit read. A Tally is not safe for concurrent use: give each worker its
 // own and Merge them.
 type Tally struct {
-	FirstReadFailure string // the error of the first read counted as INCOMPLETE, for the report
-	Counts           map[Count]int64
-	Kinds            map[string]int64
-	Lanes            map[uint8]int64 // valid own positions by lane
-	chain            *Chain
-	want             map[uint32]lane.LaneBitmaps // main-chain block ID to the positions its records hold
-	Scope            []string                    // what the run read, for the report
+	ReadFailure string // the error of one read counted as INCOMPLETE, for the report
+	Counts      map[Count]int64
+	Kinds       map[string]int64
+	Lanes       map[uint8]int64 // valid own positions by lane
+	chain       *Chain
+	want        map[uint32]lane.LaneBitmaps // main-chain block ID to the positions its records hold
+	Scope       []string                    // what the run read, for the report
 }
 
 // NewTally starts a Tally that checks records against chain.
@@ -408,7 +408,7 @@ func (t *Tally) Merge(other *Tally) {
 	}
 
 	t.Scope = append(t.Scope, other.Scope...)
-	t.FirstReadFailure = cmp.Or(t.FirstReadFailure, other.FirstReadFailure)
+	t.ReadFailure = cmp.Or(t.ReadFailure, other.ReadFailure) // workers merge as they finish, so not the earliest
 }
 
 // ReadError is a read of the store that failed. A store returns it for a read the audit counts as
@@ -419,15 +419,15 @@ type ReadError struct{ Err error }
 // first wrapped teranode error it finds, so a ReadError that unwrapped to one would not match.
 func (e *ReadError) Error() string { return e.Err.Error() }
 
-// ReadFailed counts a failed read as c and keeps its error when it is the first.
+// ReadFailed counts a failed read as c and keeps its error when the tally holds none yet.
 func (t *Tally) ReadFailed(c Count, err error) {
 	t.Counts[c]++
 	t.noteReadFailure(err)
 }
 
 func (t *Tally) noteReadFailure(err error) {
-	if t.FirstReadFailure == "" {
-		t.FirstReadFailure = strings.ReplaceAll(err.Error(), "\n", " ")
+	if t.ReadFailure == "" {
+		t.ReadFailure = strings.ReplaceAll(err.Error(), "\n", " ")
 	}
 }
 
@@ -511,7 +511,7 @@ func (t *Tally) Report(w io.Writer, samples []Sample) error {
 	lines = append(lines, fmt.Sprintf("faults: %d", t.Faults()))
 
 	if n := t.Incomplete(); n > 0 {
-		lines = append(lines, fmt.Sprintf("incomplete: %d reads failed, the first: %s", n, t.FirstReadFailure))
+		lines = append(lines, fmt.Sprintf("incomplete: %d reads failed, one of them: %s", n, t.ReadFailure))
 	}
 
 	for _, l := range lines {
@@ -569,6 +569,13 @@ func NewSampler(n int) *Sampler {
 	s.left.Store(int64(max(n, 0)))
 
 	return s
+}
+
+// Stop ends the turns.
+func (s *Sampler) Stop() {
+	if s != nil {
+		s.left.Store(0)
+	}
 }
 
 // Take reports whether the caller has a turn.

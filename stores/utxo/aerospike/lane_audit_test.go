@@ -368,7 +368,7 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 		}
 
 		require.Equal(t, int64(12), unread.Incomplete(), policyFrom.name)
-		require.Contains(t, unread.FirstReadFailure, "could not read the record", policyFrom.name)
+		require.Contains(t, unread.ReadFailure, "could not read the record", policyFrom.name)
 	}
 
 	// An external transaction the audit cannot read stops it: with no store to read from, and with
@@ -383,11 +383,14 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 		{"failing part way", failingBlobs{partWay: true}, "could not read external transaction"},
 		{"corrupt", failingBlobs{corrupt: true}, ""},
 	} {
-		_, err = teranode_aerospike.AuditLaneCoverage(ctx, client, namespace, set, audit.NewChain(nil, 0),
+		got, err := teranode_aerospike.AuditLaneCoverage(ctx, client, namespace, set, audit.NewChain(nil, 0),
 			teranode_aerospike.LaneAuditOptions{Partitions: partitions, Workers: 8, External: blobsFor.blobs})
 		if blobsFor.want == "" {
-			// A stored copy the store reports as corrupt is counted as malformed, not a failed read.
+			// A stored copy the store reports as corrupt is counted as malformed, not a failed read:
+			// every external copy without input references, so more than the run above.
 			require.NoError(t, err, blobsFor.name)
+			require.Greater(t, got.Counts[audit.ParentsMalformed], tally.Counts[audit.ParentsMalformed], blobsFor.name)
+
 			continue
 		}
 

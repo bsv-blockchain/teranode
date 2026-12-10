@@ -334,6 +334,12 @@ func countParents(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tally, s
 		return "", err
 	}
 
+	if sample == audit.ParentsSampleUnread {
+		// A lookup that timed out may be queued behind a lock request that waits on this scan's own
+		// table lock, so no later record is sampled: each would wait out the same 10 seconds.
+		samples.Stop()
+	}
+
 	tally.Inc(sample, 1)
 
 	return result, nil
