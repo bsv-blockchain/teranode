@@ -125,11 +125,12 @@ func (s *Store) SetSettleAfterStepForTest(f func(step int) bool) {
 }
 
 // RollbackRequiredParentSpendsForTest runs the rollback of a failed
-// RequireParentOutputs call (the second wave of DefaultSpendAndCreateMulti)
-// that wrote the given spends. rollbackNeeded says whether its failure was a
-// validation error (utxo.IsSpendRollbackError) rather than an infrastructure one.
-func (s *Store) RollbackRequiredParentSpendsForTest(tx *bt.Tx, written []*utxo.Spend, rollbackNeeded bool) {
-	s.rollbackPartialSpends(tx, &spendCompletionResult{spentSpends: written, requireParentOutput: true, rollbackNeeded: rollbackNeeded}, "test")
+// RequireParentOutputs call (the second wave of DefaultSpendAndCreateMulti, or a
+// netted list spend when listSpend is set) that wrote the given spends. rollbackNeeded
+// says whether its failure was a validation error (utxo.IsSpendRollbackError)
+// rather than an infrastructure one.
+func (s *Store) RollbackRequiredParentSpendsForTest(tx *bt.Tx, written []*utxo.Spend, rollbackNeeded, listSpend bool) {
+	s.rollbackPartialSpends(tx, &spendCompletionResult{spentSpends: written, requireParentOutput: true, rollbackNeeded: rollbackNeeded, listSpend: listSpend}, "test")
 }
 
 // ResolveSpendCompletionsForTest resolves the answered spends of a call by tx,

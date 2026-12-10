@@ -1010,7 +1010,11 @@ func (s *Store) rollbackPartialSpends(tx *bt.Tx, result *spendCompletionResult, 
 	// failure, either pruned-replay answer included, reverses what the call
 	// wrote, while an infrastructure error leaves it for the retry to match
 	// idempotently.
-	if result.requireParentOutput {
+	//
+	// A list spend (utxo.IgnoreFlags.ListSpend) that failed without a refusal takes the ordinary path
+	// below instead: a list root has no record until its spends land, so what it wrote is reversed
+	// when the probe finds none, as for a plain SpendAndCreate.
+	if result.requireParentOutput && (result.rollbackNeeded || !result.listSpend) {
 		if !result.rollbackNeeded {
 			return
 		}
