@@ -463,9 +463,10 @@ func TestLaneGateKeepsEverythingWithoutAReader(t *testing.T) {
 
 	parent := gateRecord(t, svc, "no reader", 0, aerospike.BinMap{fields.TotalExtraRecs.String(): 0})
 
-	processed, _, err := svc.processRecordChunk(context.Background(), 300, []*aerospike.Result{parent})
+	processed, skipped, err := svc.processRecordChunk(context.Background(), 300, []*aerospike.Result{parent})
 	require.NoError(t, err)
 	require.Zero(t, processed)
+	require.Equal(t, 1, skipped, "a kept record counts skipped")
 	require.Empty(t, rec.deleted)
 	require.Empty(t, rec.written)
 }

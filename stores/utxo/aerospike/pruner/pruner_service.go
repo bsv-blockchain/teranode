@@ -875,7 +875,7 @@ func (s *Service) processRecordChunkWith(ctx context.Context, blockHeight uint32
 	if s.laneGate && lanes == nil {
 		s.warnNoLaneReader(len(chunk))
 
-		return 0, 0, nil
+		return 0, len(chunk), nil
 	}
 
 	// Do not delete a record that is currently unmined, unless it is conflicting. Counted separately

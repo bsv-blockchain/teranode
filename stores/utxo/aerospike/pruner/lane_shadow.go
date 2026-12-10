@@ -509,6 +509,13 @@ func (l *laneShadow) run() {
 
 	defer l.judge.Done()
 
+	// Judged after the delete batch, so against the index's newest tip rather than the one it had
+	// when the chunk arrived; but a chunk whose pages were skipped for want of the index's first
+	// snapshot keeps that state, so its paged masters count not_ready, not judged without their pages.
+	if !l.pagesRead || l.judge.Ready() {
+		l.judge.Refresh()
+	}
+
 	l.readPages()
 
 	if l.overBudget() {
@@ -518,10 +525,6 @@ func (l *laneShadow) run() {
 	}
 
 	start := time.Now()
-
-	// Judged after the delete batch, so against the index's newest tip rather than the one it had
-	// when the chunk arrived.
-	l.judge.Refresh()
 
 	behind := l.judge.Behind(l.height)
 	masters := l.decode()

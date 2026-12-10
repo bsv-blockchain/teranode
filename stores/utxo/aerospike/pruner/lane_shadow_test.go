@@ -1480,9 +1480,11 @@ func TestLaneShadowCountsAFailedDeleteBatchUnjudged(t *testing.T) {
 }
 
 // TestLaneShadowReadsNoPageBeforeTheIndexIsReady: before the index's first snapshot every verdict is
-// not_ready, so a paged master's pages are not read for it.
+// not_ready, so a paged master's pages are not read for it, even when the index is ready by the time
+// the chunk is judged.
 func TestLaneShadowReadsNoPageBeforeTheIndexIsReady(t *testing.T) {
-	installLaneIndex(t, lane.NewIndex(100))
+	idx := lane.NewIndex(100)
+	installLaneIndex(t, idx)
 
 	svc := newTestService(t)
 	svc.fieldConflicting = fields.Conflicting.String()
@@ -1496,14 +1498,24 @@ func TestLaneShadowReadsNoPageBeforeTheIndexIsReady(t *testing.T) {
 
 	pages := laneMetric(t, "teranode_lane_pruner_extra_reads_total", map[string]string{"store": lanereader.PruneStoreAerospike, "kind": "page"})
 	notReady := laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneCannotJudge, lanereader.ReasonNotReady)
+	unread := laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneCannotJudge, lanereader.ReasonSpenderUnread)
 
 	chunk := pagedMasterChunk(t, svc)
 	shadow := svc.newLaneShadow(chunk, 1000)
 	shadow.markDeleted(chunk[0])
 	shadow.readPages()
+
+	// The index's first snapshot arrives before the chunk is judged.
+	rows, err := lane.BuildMapRows(250, roaring64.BitmapOf(1))
+	require.NoError(t, err)
+	require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 1, Height: 1, Hash: laneTestHash(1), Parent: laneTestHash(0)}, rows))
+	require.NoError(t, idx.SetTip(laneTestHash(1)))
+	require.NotNil(t, lanereader.Current().Snapshot(), "the index is ready")
+
 	shadow.run()
 
 	require.Equal(t, notReady+1, laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneCannotJudge, lanereader.ReasonNotReady))
+	require.Equal(t, unread, laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneCannotJudge, lanereader.ReasonSpenderUnread), "not judged without its pages")
 	require.Equal(t, pages, laneMetric(t, "teranode_lane_pruner_extra_reads_total", map[string]string{"store": lanereader.PruneStoreAerospike, "kind": "page"}))
 }
 
