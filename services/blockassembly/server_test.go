@@ -1351,21 +1351,23 @@ func TestSendSubtreeNotification(t *testing.T) {
 			noTip     bool
 			tipHeight uint32 // the tip when not zero
 			announces bool
+			unchecked bool // announces without comparing any peer height
 		}{
 			{name: "only peer 40 blocks ahead", registry: registryWith(ahead), announces: false},
 			{name: "peer 3 blocks ahead", registry: registryWith(testPeer{height: tip + 3, connected: true}), announces: true},
 			{name: "peer 4 blocks ahead", registry: registryWith(testPeer{height: tip + 4, connected: true}), announces: false},
 			{name: "two of three peers ahead", registry: registryWith(ahead, ahead, level), announces: false},
 			{name: "one of two peers ahead", registry: registryWith(ahead, level), announces: true},
-			{name: "peer ahead but not connected", registry: registryWith(testPeer{height: tip + 40}), announces: true},
-			{name: "peer ahead but banned", registry: registryWith(testPeer{height: tip + 40, connected: true, banned: true}), announces: true},
-			{name: "legacy peer ahead", registry: registryWith(testPeer{height: tip + 40, connected: true, legacy: true}), announces: true},
-			{name: "no peers", registry: registryWith(), announces: true},
+			{name: "peer ahead but not connected", registry: registryWith(testPeer{height: tip + 40}), announces: true, unchecked: true},
+			{name: "peer ahead but banned", registry: registryWith(testPeer{height: tip + 40, connected: true, banned: true}), announces: true, unchecked: true},
+			{name: "legacy peer ahead", registry: registryWith(testPeer{height: tip + 40, connected: true, legacy: true}), announces: true, unchecked: true},
+			{name: "no peers", registry: registryWith(), announces: true, unchecked: true},
 			{name: "no registry", registry: func(*testing.T) blockchain.PeerRegistryClientI { return nil }, announces: true},
-			{name: "registry read fails", registry: func(*testing.T) blockchain.PeerRegistryClientI { return &failingPeerRegistry{} }, announces: true},
-			{name: "no tip yet", registry: registryWith(ahead), noTip: true, announces: true},
+			{name: "registry read fails", registry: func(*testing.T) blockchain.PeerRegistryClientI { return &failingPeerRegistry{} }, announces: true, unchecked: true},
+			{name: "no tip yet", registry: registryWith(ahead), noTip: true, announces: true, unchecked: true},
 			{name: "peer with no known height left out", registry: registryWith(ahead, testPeer{connected: true}), announces: false},
-			{name: "tip at the top of the height range", registry: registryWith(testPeer{height: 5, connected: true}), tipHeight: math.MaxUint32 - 1, announces: true},
+			{name: "only peers with no known height", registry: registryWith(testPeer{connected: true}), announces: true, unchecked: true},
+			{name: "tip at the top of the height range", registry: registryWith(testPeer{height: 5, connected: true}), tipHeight: math.MaxUint32 - 1, announces: true, unchecked: true},
 		}
 
 		for _, tt := range tests {
@@ -1400,6 +1402,8 @@ func TestSendSubtreeNotification(t *testing.T) {
 				if !tt.announces {
 					mockClient.AssertNotCalled(t, "SendNotification", mock.Anything, mock.Anything)
 				}
+
+				require.Equal(t, tt.unchecked, server.announceLag.unchecked != "", "lag check recorded as unchecked")
 			})
 		}
 

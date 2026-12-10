@@ -1247,12 +1247,6 @@ func (ba *BlockAssembly) lagsPeers(ctx context.Context) bool {
 		return ba.announceUnchecked(gate, "reading peer heights failed", err)
 	}
 
-	if gate.unchecked != "" {
-		ba.logger.Infof("[BlockAssembly:sendSubtreeNotification] the subtree announcement lag check is back on at block assembly tip %d", tip)
-	}
-
-	gate.unchecked = ""
-
 	connected, ahead := 0, 0
 
 	var highest *blockchain.PeerInfo
@@ -1272,6 +1266,16 @@ func (ba *BlockAssembly) lagsPeers(ctx context.Context) bool {
 			highest = peer
 		}
 	}
+
+	if connected == 0 {
+		return ba.announceUnchecked(gate, "no connected teranode peer has reported a height", errors.NewProcessingError("%d peers listed", len(peers)))
+	}
+
+	if gate.unchecked != "" {
+		ba.logger.Infof("[BlockAssembly:sendSubtreeNotification] the subtree announcement lag check is back on at block assembly tip %d", tip)
+	}
+
+	gate.unchecked = ""
 
 	quiet := ahead*2 > connected
 
