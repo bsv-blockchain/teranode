@@ -57,6 +57,7 @@ import (
 	blockchainoptions "github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/test/utils/transactions"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -5407,7 +5408,28 @@ func TestCheckParentInvalid_CascadeIsIntentional(t *testing.T) {
 	require.False(t, bv.checkParentInvalid(nil))
 }
 
+// The verdict is the same in every row; the stored reason names what the store showed, so a block that
+// mines a transaction its chain already holds is not reported as a floater.
 func TestBlockValidation_FloaterPersistedInvalidWhenCaughtUp(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// minedIn is where the child is already mined: "" for nowhere, "parent" for the block's
+		// parent, "fork" for a block on a competing branch.
+		minedIn    string
+		wantReason []string
+	}{
+		{name: "parent gone, child never mined", wantReason: []string{"missing parent", "not in the UTXO store"}},
+		{name: "child already mined in the block's parent", minedIn: "parent", wantReason: []string{"repeat", "already mined in block", "height 1"}},
+		{name: "child mined only on a fork", minedIn: "fork", wantReason: []string{"missing parent"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			floaterPersistedInvalidWhenCaughtUp(t, tc.minedIn, tc.wantReason)
+		})
+	}
+}
+
+func floaterPersistedInvalidWhenCaughtUp(t *testing.T, minedIn string, wantReason []string) {
+	t.Helper()
 	initPrometheusMetrics()
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -5438,10 +5460,34 @@ func TestBlockValidation_FloaterPersistedInvalidWhenCaughtUp(t *testing.T) {
 	_, _, err = utxoStore.SpendAndCreate(context.Background(), coinbaseTx, 0, utxostore.WithCreateOnly())
 	require.NoError(t, err)
 
+	// The block's parent B1, and a fork block F1 beside it, both on genesis.
+	baseTime := uint32(time.Now().Add(-time.Hour).Unix()) //nolint:gosec
+	blockB1 := ancestorVerdictCoinbaseOnlyBlockAt(t, tSettings.ChainCfgParams.GenesisHash, 1, baseTime)
+	require.NoError(t, blockchainClient.AddBlock(ctx, blockB1, "test"))
+	blockF1 := ancestorVerdictCoinbaseOnlyBlockAt(t, tSettings.ChainCfgParams.GenesisHash, 1, baseTime+1)
+	require.NoError(t, blockchainClient.AddBlock(ctx, blockF1, "test"))
+
+	_, b1Meta, err := blockchainClient.GetBlockHeader(ctx, blockB1.Hash())
+	require.NoError(t, err)
+	require.NoError(t, blockchainClient.SetBlockMinedSet(ctx, blockB1.Hash(), b1Meta.MinedSetGeneration))
+
+	createOpts := []utxostore.CreateOption{utxostore.WithCreateOnly()}
+	switch minedIn {
+	case "parent", "fork":
+		minedBlock := blockB1
+		if minedIn == "fork" {
+			minedBlock = blockF1
+		}
+
+		_, minedMeta, err := blockchainClient.GetBlockHeader(ctx, minedBlock.Hash())
+		require.NoError(t, err)
+		createOpts = append(createOpts, utxostore.WithMinedBlockInfo(utxostore.MinedBlockInfo{BlockID: minedMeta.ID, BlockHeight: 1}))
+	}
+
 	// Child tx that spends the EXTERNAL parentTx fixture. parentTx is deliberately NOT placed
 	// in the block and NOT in the utxo store, so block.Valid's parent lookup will miss it.
 	childTx := newTx(7, parentTx.TxIDChainHash())
-	_, _, err = utxoStore.SpendAndCreate(context.Background(), childTx, 0, utxostore.WithCreateOnly())
+	_, _, err = utxoStore.SpendAndCreate(context.Background(), childTx, 0, createOpts...)
 	require.NoError(t, err)
 
 	// Subtree: coinbase + childTx.
@@ -5477,7 +5523,7 @@ func TestBlockValidation_FloaterPersistedInvalidWhenCaughtUp(t *testing.T) {
 	nBits, _ := model.NewNBitFromString("207fffff")
 	blockHeader := &model.BlockHeader{
 		Version:        1,
-		HashPrevBlock:  tSettings.ChainCfgParams.GenesisHash,
+		HashPrevBlock:  blockB1.Hash(),
 		HashMerkleRoot: calculatedMerkleRootHash,
 		Timestamp:      uint32(time.Now().Unix()), //nolint:gosec
 		Bits:           *nBits,
@@ -5496,7 +5542,7 @@ func TestBlockValidation_FloaterPersistedInvalidWhenCaughtUp(t *testing.T) {
 		subtreeHashes,
 		uint64(subtree.Length()), //nolint:gosec
 		uint64(coinbaseTx.Size()+childTx.Size()), //nolint:gosec
-		100, 0,
+		2, 0,
 	)
 	require.NoError(t, err)
 
@@ -5506,9 +5552,87 @@ func TestBlockValidation_FloaterPersistedInvalidWhenCaughtUp(t *testing.T) {
 	require.Error(t, err)
 	require.True(t, errors.Is(err, errors.ErrBlockInvalid), "caught-up floater must surface BLOCK_INVALID, got: %v", err)
 
+	for _, want := range wantReason {
+		require.ErrorContains(t, err, want)
+	}
+
+	if minedIn == "parent" {
+		require.ErrorContains(t, err, blockB1.Hash().String())
+	} else {
+		require.NotContains(t, err.Error(), "repeat")
+	}
+
 	exists, existsErr := blockchainClient.GetBlockExists(context.Background(), block.Header.Hash())
 	require.NoError(t, existsErr)
 	require.True(t, exists, "caught-up floater must be persisted as invalid (storeInvalidBlock)")
+}
+
+// failingGetUtxoStore fails every Get, as a store that cannot be read does.
+type failingGetUtxoStore struct {
+	utxostore.Store
+}
+
+func (failingGetUtxoStore) Get(context.Context, *chainhash.Hash, ...fields.FieldName) (*meta.Data, error) {
+	return nil, errors.NewStorageError("store unavailable")
+}
+
+// failingAncestryClient fails every ancestry check.
+type failingAncestryClient struct {
+	blockchain.ClientI
+}
+
+func (failingAncestryClient) CheckBlockIsAncestorOfBlock(context.Context, []uint32, *chainhash.Hash) (bool, error) {
+	return false, errors.NewServiceError("blockchain unavailable")
+}
+
+// The label falls back to what the parent's state alone says whenever the store cannot show a
+// repeat, so a failed read never changes the verdict or invents one.
+func TestFloaterReasonFallsBackToTheParentsState(t *testing.T) {
+	ctx := context.Background()
+
+	utxoStore, _, _, _, _, deferFunc := setup(t)
+	defer deferFunc()
+
+	tSettings := test.CreateBaseTestSettings(t)
+	blockChainStore, err := blockchain_store.NewStore(ulogger.TestLogger{}, &url.URL{Scheme: "sqlitememory"}, tSettings)
+	require.NoError(t, err)
+	blockchainClient, err := blockchain.NewLocalClient(ulogger.TestLogger{}, tSettings, blockChainStore, nil, nil)
+	require.NoError(t, err)
+
+	// The child is mined in genesis, an ancestor of the block, so only a failed read hides the repeat.
+	childTx := newTx(8, parentTx.TxIDChainHash())
+	_, _, err = utxoStore.SpendAndCreate(ctx, childTx, 0, utxostore.WithCreateOnly(),
+		utxostore.WithMinedBlockInfo(utxostore.MinedBlockInfo{BlockID: model.GenesisBlockID}))
+	require.NoError(t, err)
+
+	block := &model.Block{Header: &model.BlockHeader{HashPrevBlock: tSettings.ChainCfgParams.GenesisHash, HashMerkleRoot: &chainhash.Hash{}}}
+
+	missingErr := func(unmined bool) error {
+		err := errors.NewBlockIncompleteError("parent missing")
+		err.SetWrappedErr(&model.MissingParentError{TxHash: *childTx.TxIDChainHash(), ParentTxHash: *parentTx.TxIDChainHash(), ParentUnmined: unmined})
+
+		return err
+	}
+
+	for _, tc := range []struct {
+		name      string
+		utxoStore utxostore.Store
+		client    blockchain.ClientI
+		err       error
+		want      string
+	}{
+		{name: "the store shows the repeat", utxoStore: utxoStore, client: blockchainClient, err: missingErr(false), want: "repeat: transaction " + childTx.TxIDChainHash().String() + " is already mined in block " + tSettings.ChainCfgParams.GenesisHash.String() + " at height 0"},
+		{name: "the error names no transaction", utxoStore: utxoStore, client: blockchainClient, err: errors.NewBlockIncompleteError("parent missing"), want: "floater: "},
+		{name: "the transaction cannot be read, parent gone", utxoStore: failingGetUtxoStore{utxoStore}, client: blockchainClient, err: missingErr(false), want: "missing parent: "},
+		{name: "the transaction cannot be read, parent unmined", utxoStore: failingGetUtxoStore{utxoStore}, client: blockchainClient, err: missingErr(true), want: "floater: "},
+		{name: "the chain cannot be checked", utxoStore: utxoStore, client: failingAncestryClient{blockchainClient}, err: missingErr(false), want: "missing parent: "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u := &BlockValidation{logger: ulogger.TestLogger{}, utxoStore: tc.utxoStore, blockchainClient: tc.client}
+
+			require.True(t, strings.HasPrefix(u.floaterReason(ctx, block, tc.err), tc.want), "got %q", u.floaterReason(ctx, block, tc.err))
+		})
+	}
 }
 
 func TestQuickValidateOutpointOnly_GateBounds(t *testing.T) {
