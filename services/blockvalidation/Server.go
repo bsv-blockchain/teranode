@@ -207,6 +207,10 @@ type Server struct {
 	// forkManager manages parallel processing of fork branches
 	forkManager *ForkManager
 
+	// queuedKeeps holds the queued blocks whose subtree files are still to be kept until the node
+	// reaches them (see keepQueuedBlockSubtrees).
+	queuedKeeps queuedSubtreeKeeps
+
 	// catchupCh handles blocks that need processing during chain catchup operations.
 	// This channel is used when the node falls behind the chain tip.
 	catchupCh chan processBlockCatchup
@@ -2870,6 +2874,9 @@ func (u *Server) settleValidatedBlock(blockchainClient blockchain.ClientI, hash 
 	}
 
 	u.promoteChildrenOfNewTip(blockchainClient, hash, err)
+
+	// The tip may have moved, and with it the pruner: keep the subtree files that landed since.
+	u.retryQueuedSubtreeKeeps(context.Background())
 }
 
 // promoteChildrenOfNewTip runs when any validation of a block ends, while its children are still
@@ -3926,10 +3933,17 @@ func (u *Server) queueFetchedBlock(ctx context.Context, blockFound processBlockF
 		}
 	}
 
+	// Another announcer's copy of a queued block only adds a source, and its files are already kept.
+	alreadyQueued := u.blockPriorityQueue.Contains(*blockFound.hash)
+
 	// Add to priority queue
 	u.blockPriorityQueue.Add(blockFound, priority, block.Height)
 
 	u.logger.Infof("[queueFetchedBlock] Added block %s with priority %d at height %d", blockFound.hash.String(), priority, block.Height)
+
+	if !alreadyQueued {
+		u.keepQueuedBlockSubtrees(ctx, block)
+	}
 
 	// A waiting caller is not answered here: its reply is on the queued item, and the worker
 	// answers it once the block is settled (answerQueuedBlock).

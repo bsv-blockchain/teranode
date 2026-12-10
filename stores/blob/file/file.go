@@ -1189,14 +1189,16 @@ func (s *File) scheduleDAH(ctx context.Context, key []byte, fileType fileformat.
 }
 
 // preserveSubtreeDAH reports whether a write of this subtree file with a finite delete-at-height
-// must keep a deletion already due later: the files a failed setMined attempt extends.
+// must keep a deletion already due later: the files a failed setMined attempt or a queued block
+// extends.
 func preserveSubtreeDAH(fileType fileformat.FileType, merged *options.Options) bool {
 	if merged.DAH == 0 && merged.BlockHeightRetention == 0 {
 		return false
 	}
 
 	switch fileType {
-	case fileformat.FileTypeSubtree, fileformat.FileTypeSubtreeToCheck, fileformat.FileTypeSubtreeData, fileformat.FileTypeSubtreeLaneBitmaps:
+	case fileformat.FileTypeSubtree, fileformat.FileTypeSubtreeToCheck, fileformat.FileTypeSubtreeData, fileformat.FileTypeSubtreeLaneBitmaps,
+		fileformat.FileTypeSubtreeMeta, fileformat.FileTypeSubtreeConflicting:
 		return true
 	default:
 		return false
