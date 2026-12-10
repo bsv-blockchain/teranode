@@ -824,7 +824,7 @@ func reverseMissing(ctx context.Context, w UnfinishedListWriter, tx *bt.Tx, txid
 		// A probe or give-back that did not complete may leave a late write naming no record.
 		w.ReportUncheckedReleases([]chainhash.Hash{txid})
 
-		return errors.NewProcessingError("SpendAndCreateMulti: giving back the spends of %s, whose record is gone, failed", txid, err)
+		return errors.NewProcessingError("SpendAndCreateMulti: checking %s for a release, or giving back its spends, failed", txid, err)
 	}
 
 	return nil
