@@ -465,6 +465,21 @@ func TestLaneSegmentWritesGiveUpOnAHeldLock(t *testing.T) {
 		complete, err := s.LaneConversionComplete(ctx, 1)
 		require.NoError(t, err)
 		require.True(t, complete)
+
+		if s.engine != util.Postgres {
+			return
+		}
+
+		// A lock try that stalls is cut off after the wait and its grace, not left to the caller.
+		origTry, origGrace := laneSegmentTryLockSQL, laneSegmentLockGrace
+		laneSegmentTryLockSQL = `SELECT pg_try_advisory_xact_lock($1, $2) FROM pg_sleep(10)`
+		laneSegmentLockGrace = 200 * time.Millisecond
+
+		defer func() { laneSegmentTryLockSQL, laneSegmentLockGrace = origTry, origGrace }()
+
+		start := time.Now()
+		require.ErrorContains(t, s.InsertLaneConversionSegment(ctx, testSegment(2, 1_000_004, 1_000_004, 1_000_004)), "could not be identified")
+		require.Less(t, time.Since(start), 5*time.Second)
 	})
 }
 

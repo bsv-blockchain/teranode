@@ -191,8 +191,12 @@ var laneSegmentLockWait = 30 * time.Second
 // laneSegmentLockPoll is how often a waiting segment write tries the lock again.
 const laneSegmentLockPoll = 20 * time.Millisecond
 
-// laneSegmentLockGrace is how long past the wait a lock try already running may take.
-const laneSegmentLockGrace = 5 * time.Second
+// laneSegmentLockGrace is how long past the wait a lock try already running may take. A var so a
+// test can shorten it.
+var laneSegmentLockGrace = 5 * time.Second
+
+// laneSegmentTryLockSQL tries the segment advisory lock once. A var so a test can make it stall.
+var laneSegmentTryLockSQL = `SELECT pg_try_advisory_xact_lock($1, $2)`
 
 // lockLaneSegmentProcess takes laneWriteMu for a conversion segment write on SQLite, before its
 // transaction begins, waiting at most laneSegmentLockWait; on Postgres it does nothing, and
@@ -215,9 +219,10 @@ func (s *SQL) lockLaneSegmentProcess(ctx context.Context) (func(), error) {
 	return release, nil
 }
 
-// lockLaneSegmentTx takes the conversion segment advisory lock for the rest of tx on Postgres,
-// waiting at most laneSegmentLockWait. When the wait runs out it tries to name the holder within 5
-// seconds, and reports an unidentified holder when it cannot. On SQLite the
+// lockLaneSegmentTx takes the conversion segment advisory lock for the rest of tx on Postgres. It
+// starts no try after laneSegmentLockWait; a try already running then may still take the lock
+// within laneSegmentLockGrace. When the wait runs out it tries to name the holder within 5 seconds,
+// and reports an unidentified holder when it cannot. On SQLite the
 // caller holds laneWriteMu instead (lockLaneSegmentProcess).
 func (s *SQL) lockLaneSegmentTx(ctx context.Context, tx *sql.Tx) error {
 	if s.engine != util.Postgres {
@@ -239,8 +244,12 @@ func (s *SQL) lockLaneSegmentTx(ctx context.Context, tx *sql.Tx) error {
 	defer ticker.Stop()
 
 	for {
+		if waitCtx.Err() != nil {
+			return laneSegmentLockError(ctx, laneSegmentLockHolder(ctx, tx), waitCtx.Err())
+		}
+
 		var got bool
-		if err := tx.QueryRowContext(tryCtx, `SELECT pg_try_advisory_xact_lock($1, $2)`, laneSegmentLockClass, int32(0)).Scan(&got); err != nil {
+		if err := tx.QueryRowContext(tryCtx, laneSegmentTryLockSQL, laneSegmentLockClass, int32(0)).Scan(&got); err != nil {
 			if ctx.Err() == nil && tryCtx.Err() != nil {
 				return laneSegmentLockError(ctx, "a holder that could not be identified, since the lock query itself did not return", tryCtx.Err())
 			}
