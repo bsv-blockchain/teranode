@@ -131,8 +131,8 @@ func (u *BlockValidation) markMinedAfterIncompleteWrite(ctx context.Context, blo
 		return false, errors.NewServiceError("[setTxMined][%s] reading the block ids the block's records carry", block.Hash().String(), err)
 	}
 
-	// Rows at generation 0 mean an earlier step marked every record with the block's id. A record
-	// without it was never finished, or was untagged since, and the full run must finish it.
+	// A record without the block's id keeps the shortcut off. It may be unfinished, untagged since, or
+	// an existing record quick validation listed as stored without a record; the failure path judges it.
 	if countHashes(carried[ids[0]]) != countHashes(existing) {
 		return false, nil
 	}
@@ -163,9 +163,9 @@ func (u *BlockValidation) markMinedAfterIncompleteWrite(ctx context.Context, blo
 // laneRowsStoredAtGenerationZero reports whether block's lane map rows are stored and its mined_set
 // generation is still 0, on a valid block with lanes stamping: the state both stored-rows shortcuts
 // need. Two kinds of rows can be stored then. Rows block validation wrote go in after quick
-// validation's creates, which mark every record mined, or after the mined step's mined write; both are
-// the last write before mined_set, and only a write that bumps the generation clears mined_set or
-// untags a record. Rows the seeder wrote stand for snapshot records that carry block id 0, not the
+// validation's creates, which mark mined every record they write, or after the mined step's mined
+// write; both are the last write before mined_set, and only a write that bumps the generation clears
+// mined_set or untags a record. Rows the seeder wrote stand for snapshot records that carry block id 0, not the
 // block's, so at the mined write the record check leaves such a block to the failure path. A block
 // with no rows yet, at a later generation, or invalid (as every unmarking run's block is) is left
 // failed: a full run would fail at the mined write on a transaction stored without a record, or on
