@@ -627,6 +627,39 @@ func TestProcessCatchupChItem(t *testing.T) {
 		})
 	}
 
+	// Peers can claim a higher height than honest peers and so be the only ones asked. The stop
+	// must not silence a peer that never answered 404: it is tried, and its success ends the stop.
+	t.Run("data gone skips only the peers that answered 404", func(t *testing.T) {
+		tip := namedBlock("tip-held-by-liars")
+		u, calls := newServer(3, nil)
+		u.blockDataGone = &blockDataGone{parentHash: *tip.Hash(), height: 417, askedPeers: []string{"liar-1", "liar-2"}, recheckAt: time.Now().Add(time.Hour)}
+		prometheusCatchupBlockDataGone.Set(1)
+
+		mockBC := u.blockchainClient.(*blockchain.Mock)
+		mockBC.On("GetBestBlockHeader", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 416}, nil)
+
+		u.processCatchupChItem(ctx, processBlockCatchup{block: namedBlock("from-liar"), peerID: "liar-2", baseURL: "http://liar-2"})
+		require.Equal(t, 0, *calls, "a peer that answered 404 is skipped")
+
+		u.processCatchupChItem(ctx, processBlockCatchup{block: namedBlock("from-honest"), peerID: "honest", baseURL: "http://honest"})
+		require.Equal(t, 1, *calls, "a peer that was never asked is tried")
+		require.Nil(t, u.blockDataGone)
+		require.InDelta(t, 0, testutil.ToFloat64(prometheusCatchupBlockDataGone), 0)
+	})
+
+	t.Run("a repeat stop for the same block keeps every peer that answered 404", func(t *testing.T) {
+		tip := namedBlock("tip-repeat")
+		u, _ := newServer(3, nil)
+		mockBC := u.blockchainClient.(*blockchain.Mock)
+		mockBC.On("GetBestBlockHeader", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 416}, nil)
+
+		goneHash := chainhash.HashH([]byte("gone-repeat"))
+		u.stopCatchupForGoneData(ctx, &blockDataGone{blockHash: goneHash, parentHash: *tip.Hash(), height: 417, peers: 1, askedPeers: []string{"first"}})
+		u.stopCatchupForGoneData(ctx, &blockDataGone{blockHash: goneHash, parentHash: *tip.Hash(), height: 417, peers: 1, askedPeers: []string{"second"}})
+
+		require.Equal(t, []string{"first", "second"}, u.blockDataGone.askedPeers)
+	})
+
 	t.Run("data gone ends when the tip moves", func(t *testing.T) {
 		u, calls := newServer(3, errors.ErrBlockIncomplete)
 		u.blockDataGone = &blockDataGone{parentHash: chainhash.HashH([]byte("old-tip")), height: 417, recheckAt: time.Now().Add(time.Hour)}

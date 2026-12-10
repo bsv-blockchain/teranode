@@ -2988,9 +2988,10 @@ func (u *Server) processCatchupChItem(ctx context.Context, c processBlockCatchup
 		return
 	}
 
-	// Every peer answered 404 for the data of the block after our tip. A new announcement is a new
-	// target hash, so the per-hash cap above never holds here; this stop is keyed on the tip.
-	if u.skipCatchupWhileDataGone(ctx, c.block.Hash()) {
+	// Every peer asked answered 404 for the data of the block after our tip. A new announcement is a
+	// new target hash, so the per-hash cap above never holds here; this stop is keyed on the tip and
+	// skips only the peers that answered 404.
+	if u.skipCatchupWhileDataGone(ctx, c.block.Hash(), c.peerID) {
 		u.processBlockNotify.Delete(*c.block.Hash())
 		u.catchupAlternatives.Delete(*c.block.Hash())
 		return

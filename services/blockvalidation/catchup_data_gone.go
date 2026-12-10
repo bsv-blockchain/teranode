@@ -2,6 +2,7 @@ package blockvalidation
 
 import (
 	"context"
+	"slices"
 	"sync/atomic"
 	"time"
 
@@ -29,7 +30,10 @@ type blockDataGone struct {
 	height      uint32
 	subtreeHash chainhash.Hash
 	peers       int
-	recheckAt   time.Time
+	// askedPeers holds every peer that answered 404 for the block. Only they are skipped while the
+	// stop holds, so a peer that claims a higher height than honest peers cannot silence them.
+	askedPeers []string
+	recheckAt  time.Time
 }
 
 // markPeerNotFound marks wrapped when the HTTP error under it is the peer's 404. util.buildHTTPError
@@ -48,13 +52,14 @@ func isPeerNotFound(err error) bool {
 }
 
 // withBlockDataGone attaches the gone record for block's subtree to the all-peers-failed error.
-func withBlockDataGone(err *errors.Error, block *model.Block, subtreeHash *chainhash.Hash, peers int) *errors.Error {
+func withBlockDataGone(err *errors.Error, block *model.Block, subtreeHash *chainhash.Hash, askedPeers []string) *errors.Error {
 	gone := &blockDataGone{
 		blockHash:   *block.Hash(),
 		parentHash:  *block.Header.HashPrevBlock,
 		height:      block.Height,
 		subtreeHash: *subtreeHash,
-		peers:       peers,
+		peers:       len(askedPeers),
+		askedPeers:  askedPeers,
 	}
 	err.SetData(blockDataGoneKey, gone)
 
@@ -131,6 +136,9 @@ func (u *Server) stopCatchupForGoneData(ctx context.Context, found *blockDataGon
 
 	u.blockDataGoneMu.Lock()
 	previous := u.blockDataGone
+	if previous != nil && previous.blockHash == gone.blockHash {
+		gone.askedPeers = unionPeerIDs(previous.askedPeers, gone.askedPeers)
+	}
 	u.blockDataGone = &gone
 	u.blockDataGoneMu.Unlock()
 
@@ -150,12 +158,11 @@ func (u *Server) stopCatchupForGoneData(ctx context.Context, found *blockDataGon
 }
 
 // skipCatchupWhileDataGone reports whether a catch-up should be skipped because the node is still
-// at the parent of a block whose data is gone and the next recheck is not due. Every target is
-// skipped, including one on a competing chain from the same tip that does not need the gone
-// block; the target's ancestry is not known here. The stop ends when this
-// check finds the tip moved. It fails open, and logs, when the tip cannot be read. The recheck
-// runs on the first item after recheckAt; nothing schedules one on its own.
-func (u *Server) skipCatchupWhileDataGone(ctx context.Context, target *chainhash.Hash) bool {
+// at the parent of a block whose data is gone and the next recheck is not due. It skips only a
+// target announced by a peer that already answered 404, or by no named peer; any other peer is
+// tried. The stop ends when this check finds the tip moved. It fails open, and logs, when the tip
+// cannot be read. The recheck runs on the first item after recheckAt; nothing schedules one.
+func (u *Server) skipCatchupWhileDataGone(ctx context.Context, target *chainhash.Hash, peerID string) bool {
 	u.blockDataGoneMu.Lock()
 	gone := u.blockDataGone
 	u.blockDataGoneMu.Unlock()
@@ -181,9 +188,26 @@ func (u *Server) skipCatchupWhileDataGone(ctx context.Context, target *chainhash
 		return false
 	}
 
+	if peerID != "" && !slices.Contains(gone.askedPeers, peerID) {
+		u.logger.Infof("[catchup] Peer %s did not answer 404 for block %s, whose data was gone from the peers asked; trying it", peerID, gone.blockHash.String())
+		return false
+	}
+
 	u.logger.Debugf("[catchup] Skipping catchup towards %s: block %s at height %d has no data on any peer; next check at %s", target.String(), gone.blockHash.String(), gone.height, gone.recheckAt.Format(time.RFC3339))
 
 	return true
+}
+
+// unionPeerIDs returns the peer IDs in either list, each once.
+func unionPeerIDs(previous, current []string) []string {
+	union := slices.Clone(previous)
+	for _, id := range current {
+		if !slices.Contains(union, id) {
+			union = append(union, id)
+		}
+	}
+
+	return union
 }
 
 // clearBlockDataGone ends the stop.

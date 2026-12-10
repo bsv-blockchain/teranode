@@ -1486,11 +1486,16 @@ func (u *Server) fetchAndStoreSubtreeAndSubtreeData(ctx context.Context, block *
 	}
 
 	if allNotFound {
-		allPeersErr = withBlockDataGone(allPeersErr, block, subtreeHash, len(attempts))
+		askedPeers := make([]string, 0, len(attempts))
+		for _, attempt := range attempts {
+			askedPeers = append(askedPeers, attempt.peerID)
+		}
+
+		allPeersErr = withBlockDataGone(allPeersErr, block, subtreeHash, askedPeers)
 	}
 
-	// A lone 404 is weaker evidence: the only peer at the top height may be lagging or lying, so
-	// it is charged even though catch-up still stops on it.
+	// A lone 404 is weaker evidence: the only peer asked may be lagging or lying, so it is charged
+	// even though catch-up still stops on it.
 	if !allNotFound || len(attempts) == 1 {
 		chargeNotFound()
 	}

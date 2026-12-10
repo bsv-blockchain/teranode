@@ -6565,6 +6565,8 @@ func TestFetchAndStoreSubtreeAndSubtreeData_EveryPeerAnswersNotFound(t *testing.
 				require.Equal(t, uint32(417), gone.height)
 				require.Equal(t, subtreeHash, gone.subtreeHash)
 				require.Equal(t, tc.wantPeers, gone.peers)
+				require.Len(t, gone.askedPeers, tc.wantPeers)
+				require.Equal(t, primaryID, gone.askedPeers[0])
 			}
 
 			failed := server.activeCatchupCtx.failedPeers
