@@ -745,7 +745,6 @@ func TestRunningCapClearedByReorgAndReset(t *testing.T) {
 	}
 }
 
-// A block that mines a dropped hash forgets and unlocks it. A failed unlock fails the move, which
 // A move that fails after forgetting the drops its block mines puts them back.
 func TestRunningCapFailedMoveRestoresForgottenDrops(t *testing.T) {
 	f := newCapFixture(t, true)

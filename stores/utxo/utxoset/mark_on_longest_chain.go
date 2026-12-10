@@ -56,10 +56,11 @@ SELECT k.txid, p.flags
 // not start at all once one such transaction was in the store, which is exactly the state an
 // ordinary sync produces.
 //
-// It writes ONE nullable integer on the identity row and nothing else. It used to move rows
-// between the identity table and the containment table in both directions and reset UTXOs on
-// the way back; none of that exists any more, because containment has one home and the
-// identity row stays put through mining until the deep stamp of build step 5 deletes it.
+// It writes ONE nullable integer on the identity row, and, while lane positions are kept, mark-on
+// also releases the transactions' locks (markOnUnlockingOnce). It used to move rows between the
+// identity table and the containment table in both directions and reset UTXOs on the way back;
+// none of that exists any more, because containment has one home and the identity row stays put
+// through mining until the deep stamp of build step 5 deletes it.
 //
 // onLongestChain true clears the marker. False sets it to the CURRENT tip rather than to the
 // transaction's creation height, which is the same rule the un-mine path follows: a
