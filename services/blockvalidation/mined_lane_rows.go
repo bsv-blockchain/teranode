@@ -84,7 +84,9 @@ func (u *BlockValidation) storeMinedLaneRows(ctx context.Context, block *model.B
 // markMinedIfLaneRowsStored is the stored-rows shortcut at the mined step's row step: when the step
 // failed (rows that cannot be built, or the insert) and the
 // block's lane map rows are already stored at mined_set generation 0, it sets mined_set and reports
-// that it did. The mined write before the row step succeeded, so every record is marked. A failed
+// that it did. The mined write before the row step succeeded, so every record it wrote carries the
+// block's id; it passed over the transactions the lane bitmaps files list as stored without a record,
+// a record of which, if one exists, keeps what it held before, as after a normal run. A failed
 // read of the lane bitmaps files returns before the mined write, so it never reaches this shortcut.
 // The membership check does not run for a block marked this way. The caller does not call it at
 // strict lane input.
