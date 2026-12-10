@@ -285,6 +285,17 @@ func notificationAt(c *testChain, height uint32) *pruneSignal {
 	return &pruneSignal{blockHeight: height, blockHash: c.hashes[height]}
 }
 
+// The stamp series as metric registration left them, before any test has run a drain, so the
+// outcomes and skip reasons exported at zero are checked on their own.
+var stampDrainSeriesAtStart, stampSkipSeriesAtStart int
+
+func init() {
+	initPrometheusMetrics()
+
+	stampDrainSeriesAtStart = testutil.CollectAndCount(stampDrains)
+	stampSkipSeriesAtStart = testutil.CollectAndCount(stampWakesSkipped)
+}
+
 // A tip at 1151 makes partitions 0, 1 and 2 stampable and leaves partition 3 short. One wake drains
 // all three, lowest first, completes each with the tip it read just before, and exits with
 // nothing left to stamp.
@@ -311,7 +322,8 @@ func TestStampDrainStampsEveryStampableWindowAndExitsWithZeroLag(t *testing.T) {
 	require.Equal(t, 1, closed, "the drain is closed on exit")
 	require.Equal(t, float64(0), testutil.ToFloat64(stampResidualLag))
 	require.Equal(t, float64(864), testutil.ToFloat64(stampCompleteFloor), "every block below 864 is stamped")
-	require.Equal(t, 5, testutil.CollectAndCount(stampDrains), "every outcome is exported from the start")
+	require.Equal(t, 5, stampDrainSeriesAtStart, "every outcome is exported from the start")
+	require.Equal(t, 6, stampSkipSeriesAtStart, "every skip reason is exported from the start")
 }
 
 // ST-13: one ancestry per drain, however many partitions it covers. Every store call of the drain
