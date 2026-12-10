@@ -234,8 +234,8 @@ func (j *laneJudger) close() {
 	<-j.done
 }
 
-// abandon counts the chunk's records unjudged, for a chunk whose processing failed before or in its
-// delete batch, and adds the counts to the metrics.
+// abandon, for a chunk whose processing failed before or in its delete batch, counts its records
+// unjudged if they were not judged, and at rows and lanes the parents kept for a push-back failed.
 func (l *laneShadow) abandon() {
 	if l == nil {
 		return
@@ -243,6 +243,11 @@ func (l *laneShadow) abandon() {
 
 	if !l.judged {
 		l.judge.Unjudged("chunk_error", len(l.records))
+	}
+
+	// At rows and lanes, the parents kept for a push-back the chunk now never makes.
+	for _, p := range l.pushes {
+		l.judge.Pushbacks(p.reason, lanereader.PushbackFailed, 1)
 	}
 
 	l.judge.Done()

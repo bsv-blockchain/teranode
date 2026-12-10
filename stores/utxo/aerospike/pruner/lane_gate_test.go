@@ -352,6 +352,33 @@ func TestLaneGateDecidesEachRecordTodayDeletes(t *testing.T) {
 	}
 }
 
+// A chunk whose delete batch fails after judging never makes its push-backs: they count failed, so
+// a kept parent is never left uncounted.
+func TestLaneGateCountsThePushBacksOfAnAbandonedChunk(t *testing.T) {
+	installLaneIndex(t, laneIndexForTests(t))
+
+	svc, rec := gateTestService(t)
+
+	signed := func(p uint64) int { return int(lane.ToSigned(p)) }
+	spentBy := func(p uint64) aerospike.BinMap {
+		return aerospike.BinMap{fields.TotalExtraRecs.String(): 0, fields.LanePosition.String(): signed(laneSettledParent),
+			fields.SpentUtxos.String(): 1, fields.SpendingLanePositions.String(): slotPositions(p)}
+	}
+
+	settled := gateRecord(t, svc, "abandoned settled", 0, spentBy(laneSettled))
+	kept := gateRecord(t, svc, "abandoned kept", 0, spentBy(laneShallow))
+
+	failed := lanePushbacks(t, lanereader.ReasonSpenderShallow, lanereader.PushbackFailed)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, _, err := svc.processRecordChunk(ctx, 300, []*aerospike.Result{settled, kept})
+	require.Error(t, err, "the delete batch of a cancelled pass fails")
+	require.Empty(t, rec.written, "nothing is pushed back")
+	require.Equal(t, failed+1, lanePushbacks(t, lanereader.ReasonSpenderShallow, lanereader.PushbackFailed))
+}
+
 // Page reads go in batches under Aerospike's limit on one batch's keys, so a chunk whose masters have
 // more pages than that between them is still judged.
 func TestLaneGateReadsPagesInBoundedBatches(t *testing.T) {

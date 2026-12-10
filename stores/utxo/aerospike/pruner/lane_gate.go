@@ -228,8 +228,8 @@ func (l *laneShadow) finish(ctx context.Context) {
 //     which only makes the delete later. The write bumps dahVer.
 //
 // A parent whose step 1 failed keeps its master due and is judged again next pass. Nothing is
-// written on a dry run (pruner_skipDeletions), which counts the parents would_push, nor on a
-// cancelled pass, which counts them failed.
+// written on a dry run (pruner_skipDeletions), which counts the parents would_push, nor on a pass
+// already cancelled when the push-back starts, which counts them failed.
 func (l *laneShadow) pushBack(ctx context.Context) {
 	if len(l.pushes) == 0 {
 		return
