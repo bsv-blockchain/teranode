@@ -13,7 +13,10 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/pkg/txrules"
+	"github.com/bsv-blockchain/teranode/services/subtreevalidation/subtreevalidation_api"
 	"github.com/bsv-blockchain/teranode/services/validator"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
@@ -273,6 +276,73 @@ func TestCheckBlockSubtreesChecksAStoredTxOnce(t *testing.T) {
 	require.NoError(t, blockEntryPoints()["CheckBlockSubtrees"](t, f, f.winner))
 	require.Equal(t, before+1, testutil.ToFloat64(prometheusSubtreeValidationStoredVerdictRechecks),
 		"checked again in the level pass, and not again in the pass over the same subtrees")
+}
+
+// TestCheckBlockSubtreesChecksADeferredBatchAgain pins the exception: a subtree whose batch deferred a
+// tx for a missing parent has its stored txs checked again in the pass over it, since another writer
+// may store the deferred tx in between.
+func TestCheckBlockSubtreesChecksADeferredBatchAgain(t *testing.T) {
+	f := newConflictingFixture(t)
+	f.settings.SubtreeValidation.TxBatchSize = 1 // one subtree per batch
+	f.settings.AdaptiveFetch.BootstrapMode = "pessimistic"
+
+	server, subtreeStore := f.newServer(t)
+	server.adaptiveFetch.Arm()
+
+	// unmined_since moved back by a reorg: the tx is checked again in full, which counts
+	_, err := f.store.RawDB().ExecContext(t.Context(), "UPDATE transactions SET unmined_since = 1 WHERE hash = $1", f.winner.TxIDChainHash()[:])
+	require.NoError(t, err)
+
+	// the child is in the first subtree and its parent in the second, so the first batch defers it
+	parent := opTrueSpend(t, f, []byte{bscript.Op1}, 0, 0xffffffff)
+	child := bt.NewTx()
+	input := &bt.Input{PreviousTxOutIndex: 0, SequenceNumber: 0xffffffff, UnlockingScript: bscript.NewFromBytes([]byte{bscript.Op1})}
+	require.NoError(t, input.PreviousTxIDAdd(parent.TxIDChainHash()))
+	child.Inputs = append(child.Inputs, input)
+	child.AddOutput(&bt.Output{Satoshis: 80_000, LockingScript: bscript.NewFromBytes([]byte{bscript.OpTRUE})})
+
+	localSubtree := func(txs ...*bt.Tx) *chainhash.Hash {
+		subtree, err := subtreepkg.NewIncompleteTreeByLeafCount(len(txs))
+		require.NoError(t, err)
+
+		var data []byte
+
+		for _, tx := range txs {
+			require.NoError(t, subtree.AddNode(*tx.TxIDChainHash(), 0, 0))
+			data = append(data, tx.ExtendedBytes()...)
+		}
+
+		subtreeBytes, err := subtree.Serialize()
+		require.NoError(t, err)
+
+		root := *subtree.RootHash()
+		require.NoError(t, subtreeStore.Set(t.Context(), root[:], fileformat.FileTypeSubtreeToCheck, subtreeBytes))
+		require.NoError(t, subtreeStore.Set(t.Context(), root[:], fileformat.FileTypeSubtreeData, data))
+
+		return &root
+	}
+
+	header := &model.BlockHeader{
+		Version:        1,
+		HashPrevBlock:  f.settings.ChainCfgParams.GenesisHash,
+		HashMerkleRoot: &chainhash.Hash{},
+		Timestamp:      uint32(time.Now().Unix()), //nolint:gosec
+		Bits:           model.NBit{},
+	}
+
+	block, err := model.NewBlock(header, &bt.Tx{Version: 1}, []*chainhash.Hash{localSubtree(f.winner, child), localSubtree(parent)}, 3, 1000, 101, 0)
+	require.NoError(t, err)
+
+	blockBytes, err := block.Bytes()
+	require.NoError(t, err)
+
+	before := testutil.ToFloat64(prometheusSubtreeValidationStoredVerdictRechecks)
+
+	resp, err := server.CheckBlockSubtrees(t.Context(), &subtreevalidation_api.CheckBlockSubtreesRequest{Block: blockBytes, BaseUrl: "legacy"})
+	require.NoError(t, err)
+	require.True(t, resp.Blessed)
+	require.Equal(t, before+2, testutil.ToFloat64(prometheusSubtreeValidationStoredVerdictRechecks),
+		"checked in the level pass, and again in the pass over the subtree whose batch deferred the child")
 }
 
 // TestBlockPathReportsDeferredTxs pins that the level and batched passes report a tx they
