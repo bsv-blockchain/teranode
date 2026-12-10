@@ -23,7 +23,8 @@ import (
 // lane at the block's ID (meta.ID), so a block of only its coinbase takes one row. The insert is
 // insert-only and takes the same rows twice, so a retry after a kill changes nothing. An invalid
 // block and a run that unmarks a block take no rows, and neither holds mined_set back. A failure
-// returns an error, which leaves mined_set false for the retry.
+// returns an error. The caller then leaves mined_set false for the retry, unless lane input is not
+// strict and the block's rows are already stored at generation 0 (markMinedIfLaneRowsStored).
 // files are the block's lane bitmaps files the setMined worker read before its mined write, or nil
 // to read them here (laneBlockRows). members is what the block's mined write returned
 // for its members' own lane positions, nil when the run made no mined write (quick validation's
