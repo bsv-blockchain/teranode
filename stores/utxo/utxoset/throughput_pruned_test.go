@@ -929,8 +929,8 @@ func (w *tpMineWaits) report(t *testing.T) {
 	}
 }
 
-// tpWAL reads the server's WAL counters.
-func tpWAL(ctx context.Context, pool *pgxpool.Pool) (records, fpi, bytes int64) {
+// tpServerWAL reads the server's WAL counters.
+func tpServerWAL(ctx context.Context, pool *pgxpool.Pool) (records, fpi, bytes int64) {
 	_ = pool.QueryRow(ctx, `SELECT wal_records, wal_fpi, wal_bytes::bigint FROM pg_stat_wal`).Scan(&records, &fpi, &bytes)
 
 	return records, fpi, bytes
@@ -1038,7 +1038,7 @@ func TestThroughput_MineBlockUnderLoad(t *testing.T) {
 		require.NoError(t, mineStore.SetBlockHeight(height))
 
 		_, _ = statPool.Exec(ctx, `SELECT pg_stat_statements_reset()`)
-		r0, f0, b0 := tpWAL(ctx, statPool)
+		r0, f0, b0 := tpServerWAL(ctx, statPool)
 
 		waits := &tpMineWaits{counts: map[string]int{}}
 		sampCtx, sampStop := context.WithCancel(ctx)
@@ -1125,7 +1125,7 @@ func TestThroughput_MineBlockUnderLoad(t *testing.T) {
 		sampStop()
 		sampWG.Wait()
 
-		r1, f1, b1 := tpWAL(ctx, statPool)
+		r1, f1, b1 := tpServerWAL(ctx, statPool)
 
 		close(done)
 		loadWG.Wait()
