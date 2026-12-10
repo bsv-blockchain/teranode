@@ -439,6 +439,11 @@ func TestNettedListWrite(t *testing.T) {
 			require.Zero(t, rec.count(callUnwind))
 			require.Zero(t, rec.unmarked, "a spend of the list went out unmarked, so its rollback could reverse a finished record's spend")
 
+			noOutputs := w.Txs[len(w.Txs)-1].Clone()
+			noOutputs.Outputs = nil
+			require.True(t, store.UnfinishedRecordFits(w.Txs[len(w.Txs)-1]))
+			require.False(t, store.UnfinishedRecordFits(noOutputs), "a transaction with no outputs is written unfinished")
+
 			requireWavesInOrder(t, rec.calls)
 
 			for _, i := range []int{0, len(w.Txs) / 2, len(w.Txs) - 1} {
