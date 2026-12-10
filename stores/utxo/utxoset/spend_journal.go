@@ -61,8 +61,10 @@ const MinSpendJournalRetentionBlocks = 100
 // primary-key probe of tx_ident per input, short-circuited when the caller ignores locks.
 //
 // It reads the identity row without a row lock, and that is safe because the bit there only goes
-// from set to clear after the create: a release racing a spend at worst refuses it as locked, which
-// callers retry. A lock taken later, the conflict re-lock in utxo.ProcessConflicting, goes through
+// from set to clear after the create, so a stale read can only refuse a spend the release has just
+// allowed. If the release commits before the miss classifier's later snapshot, the classifier finds
+// an eligible coin and returns its "appeared after the spend's snapshot" storage error, as the same
+// race with the coin's own lock bit did before. A lock taken later, the conflict re-lock in utxo.ProcessConflicting, goes through
 // SetLocked(true), which still marks the coins (setLockedSQL), and the delete meets that under the
 // coin's row lock: the spend waits for the lock and is refused, or the lock waits for the spend.
 //
