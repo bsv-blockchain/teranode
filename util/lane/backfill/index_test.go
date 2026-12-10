@@ -99,7 +99,7 @@ func numberIndex(t *testing.T, x *SourceIndex, chain MainChain, path string) (*M
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, m.Close()) })
 
-	seen, err := OpenDiskSeen(path + ".seen")
+	seen, err := OpenDiskSeen(path+".seen", ScratchCacheMiB)
 	require.NoError(t, err)
 
 	defer func() { require.NoError(t, seen.Close()) }()

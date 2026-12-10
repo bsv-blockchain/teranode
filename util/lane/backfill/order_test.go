@@ -509,7 +509,7 @@ func TestNumberRefusesATransactionPlacedTwice(t *testing.T) {
 	for name, seen := range map[string]func(t *testing.T) Seen{
 		"memory": func(*testing.T) Seen { return MemorySeen{} },
 		"disk": func(t *testing.T) Seen {
-			s, err := OpenDiskSeen(filepath.Join(t.TempDir(), "seen"))
+			s, err := OpenDiskSeen(filepath.Join(t.TempDir(), "seen"), ScratchCacheMiB)
 			require.NoError(t, err)
 			t.Cleanup(func() { require.NoError(t, s.Close()) })
 

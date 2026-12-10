@@ -74,8 +74,10 @@ store no longer gives. A store synced at shadow gets the manifest of an empty se
 The scan builds its numbering index and the set of placed transactions in a new directory under
 --work-dir (default: the directory of --manifest) and removes it at the end. The index takes disk
 in proportion to the records the scan reads (on utxoset, every row of every table), the set in
-proportion to the transactions numbered. A run that is killed leaves its directory, named
-convert-lane-history- and a random suffix, behind: remove it once no run is going.
+proportion to the transactions numbered. --seen-cache-mib sets the set's block cache in MiB
+(default 64): a larger cache spends memory to read the disk less often for each transaction
+placed. A run that is killed leaves its directory, named convert-lane-history- and a random
+suffix, behind: remove it once no run is going.
 
 Stop every teranode process first. The command reads the best block at the start, after the scan
 and before it records completion, and fails if it moved. It does not detect a process that writes
@@ -110,6 +112,7 @@ type laneConversionFlags struct {
 	dryRun        *bool
 	countOnly     *bool
 	workDir       *string
+	seenCacheMiB  *int
 	workers       *int
 	samples       *int
 	parentSamples *int
@@ -122,6 +125,7 @@ func registerLaneConversionFlags(fs *flag.FlagSet) *laneConversionFlags {
 		dryRun:        fs.Bool("dry-run", false, "Write no manifest and record no segment; see --help for what it still does"),
 		countOnly:     fs.Bool("count-only", false, "Write the numbering's manifest and record nothing in any store"),
 		workDir:       fs.String("work-dir", "", "Directory for the numbering's scratch data, removed at the end (default: the directory of --manifest)"),
+		seenCacheMiB:  fs.Int("seen-cache-mib", backfill.ScratchCacheMiB, "Block cache, in MiB, of the set of placed transactions"),
 		workers:       fs.Int("workers", 8, "Aerospike: partitions scanned at once"),
 		samples:       fs.Int("samples", 20, "Findings to list by block and position"),
 		parentSamples: fs.Int("parent-samples", 1000, "Records whose parent copy has each entry checked against its parent's own position, one read per parent"),
@@ -140,16 +144,20 @@ type laneConversionChain interface {
 	LaneCap(ctx context.Context, target *chainhash.Hash, height uint32) (*lane.Cap, error)
 }
 
+// openLaneConversionSeen opens the set of placed transactions; a test replaces it to see the cache.
+var openLaneConversionSeen = backfill.OpenDiskSeen
+
 var openLaneConversionChain = func(logger ulogger.Logger, tSettings *settings.Settings) (laneConversionChain, error) {
 	return newLaneAuditBlockchainStore(logger, laneAuditStoreURL(tSettings.BlockChain.StoreURL), tSettings)
 }
 
 type laneConversionOptions struct {
-	manifest  string
-	dryRun    bool
-	countOnly bool
-	workDir   string
-	samples   int
+	manifest     string
+	dryRun       bool
+	countOnly    bool
+	workDir      string
+	seenCacheMiB int
+	samples      int
 }
 
 func laneConversionExecute(logger ulogger.Logger, tSettings *settings.Settings, f *laneConversionFlags, out io.Writer) func(args []string) error {
@@ -160,6 +168,10 @@ func laneConversionExecute(logger ulogger.Logger, tSettings *settings.Settings, 
 
 		if *f.manifest == "" && !*f.dryRun {
 			return errors.NewInvalidArgumentError("%s needs --manifest", laneConversionCommand)
+		}
+
+		if *f.seenCacheMiB < 1 {
+			return errors.NewInvalidArgumentError("--seen-cache-mib must be at least 1, got %d", *f.seenCacheMiB)
 		}
 
 		workDir := *f.workDir
@@ -204,7 +216,7 @@ func laneConversionExecute(logger ulogger.Logger, tSettings *settings.Settings, 
 		defer closeLaneConversionChain(logger, chain, stop)
 
 		return runLaneConversion(ctx, chain, scanThenFlush, laneConversionOptions{
-			manifest: *f.manifest, dryRun: *f.dryRun, countOnly: *f.countOnly, workDir: workDir, samples: *f.samples,
+			manifest: *f.manifest, dryRun: *f.dryRun, countOnly: *f.countOnly, workDir: workDir, seenCacheMiB: *f.seenCacheMiB, samples: *f.samples,
 		}, out)
 	}
 }
@@ -347,7 +359,7 @@ func openSegmentManifest(path string, h backfill.Header) (*backfill.Manifest, er
 // returns its segment and how many blocks it numbers in. NumberStream refuses a continued manifest
 // the frozen source no longer gives. The set of placed transactions is built afresh under work on
 // every run, a continued one included.
-func numberManifest(ctx context.Context, path string, h backfill.Header, index *backfill.SourceIndex, chain *audit.Chain, work string) (lane.ConversionSegment, int, error) {
+func numberManifest(ctx context.Context, path string, h backfill.Header, index *backfill.SourceIndex, chain *audit.Chain, work string, seenCacheMiB int) (lane.ConversionSegment, int, error) {
 	m, err := openSegmentManifest(path, h)
 	if err != nil {
 		return lane.ConversionSegment{}, 0, err
@@ -355,7 +367,7 @@ func numberManifest(ctx context.Context, path string, h backfill.Header, index *
 
 	defer func() { _ = m.Close() }()
 
-	seen, err := backfill.OpenDiskSeen(filepath.Join(work, "seen"))
+	seen, err := openLaneConversionSeen(filepath.Join(work, "seen"), seenCacheMiB)
 	if err != nil {
 		return lane.ConversionSegment{}, 0, err
 	}
@@ -504,7 +516,7 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 		return nil
 	}
 
-	seg, _, err := numberManifest(ctx, opts.manifest, plan.header, index, chain, work)
+	seg, _, err := numberManifest(ctx, opts.manifest, plan.header, index, chain, work, opts.seenCacheMiB)
 	if err != nil {
 		return err
 	}
@@ -546,7 +558,7 @@ func countLaneConversion(ctx context.Context, tally *audit.Tally, plan segmentPl
 		return nil
 	}
 
-	seg, blocks, err := numberManifest(ctx, opts.manifest, plan.header, index, chain, work)
+	seg, blocks, err := numberManifest(ctx, opts.manifest, plan.header, index, chain, work, opts.seenCacheMiB)
 	if err != nil {
 		return err
 	}

@@ -87,6 +87,10 @@ func (c *laneConversionHarness) runWith(src laneConversionChain, scan laneAuditS
 	var out bytes.Buffer
 
 	opts.samples = 5
+	if opts.seenCacheMiB == 0 {
+		opts.seenCacheMiB = backfill.ScratchCacheMiB
+	}
+
 	if opts.workDir == "" {
 		opts.workDir = c.dir
 	}
@@ -498,9 +502,19 @@ func TestRunLaneConversionRefusesAManifestThatAssignsPositions(t *testing.T) {
 // completing run writes, otherwise block by block in txid order, then the suffix. A rerun after a
 // cut record continues it to the same file.
 func TestRunLaneConversionCountOnly(t *testing.T) {
+	restoreSeen := openLaneConversionSeen
+	t.Cleanup(func() { openLaneConversionSeen = restoreSeen })
+
+	var cacheMiB []int
+
+	openLaneConversionSeen = func(dir string, mib int) (*backfill.DiskSeen, error) {
+		cacheMiB = append(cacheMiB, mib)
+		return restoreSeen(dir, mib)
+	}
+
 	c := newLaneConversionHarness(t)
 	countOnly := func(scan laneAuditScan, manifest string) string {
-		out, err := c.runWith(c.chain, scan, laneConversionOptions{manifest: filepath.Join(c.dir, manifest), countOnly: true})
+		out, err := c.runWith(c.chain, scan, laneConversionOptions{manifest: filepath.Join(c.dir, manifest), countOnly: true, seenCacheMiB: 3})
 		require.NoError(t, err, out)
 		require.Empty(t, c.segments(), "nothing recorded")
 		require.False(t, c.finished())
@@ -510,6 +524,7 @@ func TestRunLaneConversionCountOnly(t *testing.T) {
 
 	out := countOnly(c.numberingScan(nil), "shadow")
 	require.Contains(t, out, "numbers segment 1: 0 positions in 0 main-chain blocks")
+	require.Equal(t, []int{3}, cacheMiB, "the placed set gets the cache asked for")
 
 	shadow, err := backfill.OpenManifest(filepath.Join(c.dir, "shadow"))
 	require.NoError(t, err)
@@ -670,6 +685,10 @@ func TestLaneConversionExecuteChecksItsFlags(t *testing.T) {
 
 	require.ErrorContains(t, execute([]string{"x"}), "takes no arguments")
 	require.ErrorContains(t, execute(nil), "needs --manifest")
+
+	require.NoError(t, fs.Parse([]string{"--dry-run", "--seen-cache-mib", "0"}))
+	require.ErrorContains(t, execute(nil), "--seen-cache-mib must be at least 1")
+	require.NoError(t, fs.Parse([]string{"--seen-cache-mib", "64"}))
 
 	restoreScan := pickLaneAuditScan
 	t.Cleanup(func() { pickLaneAuditScan = restoreScan })

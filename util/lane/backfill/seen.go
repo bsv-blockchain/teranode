@@ -14,9 +14,9 @@ import (
 // flushing it as a table of its own.
 const diskSeenBatch = 1 << 16
 
-// diskCacheBytes bounds the block cache of each pebble database the conversion opens, so a
-// numbering's memory does not grow with the store. A variable only so the cost test can compare.
-var diskCacheBytes int64 = 64 << 20
+// ScratchCacheMiB is the block cache, in MiB, of each pebble database the conversion opens unless
+// told otherwise, so a numbering's memory does not grow with the store.
+const ScratchCacheMiB = 64
 
 // scratchCompactions is how many compactions a scratch database may run at once.
 const scratchCompactions = 4
@@ -30,9 +30,14 @@ type DiskSeen struct {
 	dir     string
 }
 
-// OpenDiskSeen creates an empty DiskSeen in dir, which must not exist. Close removes dir.
-func OpenDiskSeen(dir string) (*DiskSeen, error) {
-	db, err := openScratchDB(dir, nil)
+// OpenDiskSeen creates an empty DiskSeen in dir, which must not exist, with a block cache of
+// cacheMiB MiB. Close removes dir.
+func OpenDiskSeen(dir string, cacheMiB int) (*DiskSeen, error) {
+	if cacheMiB < 1 {
+		return nil, errors.NewInvalidArgumentError("the placed transactions' cache must be at least 1 MiB, got %d", cacheMiB)
+	}
+
+	db, err := openScratchDB(dir, nil, int64(cacheMiB)<<20)
 	if err != nil {
 		return nil, err
 	}
@@ -77,12 +82,12 @@ func (s *DiskSeen) Close() error {
 // openScratchDB creates a pebble database in dir, which must not exist, for data the conversion
 // rebuilds on every run: it keeps no write-ahead log, its block cache is bounded, and every level
 // has a Bloom filter, so a lookup of a missing key rarely reads a block.
-func openScratchDB(dir string, merger *pebble.Merger) (*pebble.DB, error) {
+func openScratchDB(dir string, merger *pebble.Merger, cacheBytes int64) (*pebble.DB, error) {
 	if _, err := os.Stat(dir); !os.IsNotExist(err) {
 		return nil, errors.NewProcessingError("%s already exists; the conversion builds its scratch data in a new directory", dir)
 	}
 
-	cache := pebble.NewCache(diskCacheBytes)
+	cache := pebble.NewCache(cacheBytes)
 	defer cache.Unref()
 
 	opts := &pebble.Options{Cache: cache, DisableWAL: true, MemTableSize: 64 << 20, Merger: merger, Logger: quietLogger{}}

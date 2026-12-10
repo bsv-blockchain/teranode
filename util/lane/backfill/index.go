@@ -201,7 +201,7 @@ type SourceIndex struct {
 
 // OpenSourceIndex creates an empty index in dir, which must not exist. Close removes dir.
 func OpenSourceIndex(dir string) (*SourceIndex, error) {
-	db, err := openScratchDB(dir, &pebble.Merger{Name: "teranode.lane.numbering.copies.v1", Merge: mergeCopies})
+	db, err := openScratchDB(dir, &pebble.Merger{Name: "teranode.lane.numbering.copies.v1", Merge: mergeCopies}, ScratchCacheMiB<<20)
 	if err != nil {
 		return nil, err
 	}

@@ -15,10 +15,13 @@ import (
 func TestDiskSeen(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "seen")
 
-	s, err := OpenDiskSeen(dir)
+	_, err := OpenDiskSeen(dir, 0)
+	require.ErrorContains(t, err, "at least 1 MiB")
+
+	s, err := OpenDiskSeen(dir, ScratchCacheMiB)
 	require.NoError(t, err)
 
-	_, err = OpenDiskSeen(dir)
+	_, err = OpenDiskSeen(dir, ScratchCacheMiB)
 	require.Error(t, err, "a directory that exists is refused")
 
 	// Past one batch, so the earlier additions are read back from the database, not the batch.
@@ -49,14 +52,14 @@ func TestDiskSeenCost(t *testing.T) {
 		t.Skip("set TERANODE_LANE_SEEN_COST to a number of txids to measure")
 	}
 
+	cacheMiB := ScratchCacheMiB
 	if mib, _ := strconv.Atoi(os.Getenv("TERANODE_LANE_SEEN_CACHE_MIB")); mib > 0 {
-		defer func(was int64) { diskCacheBytes = was }(diskCacheBytes)
-		diskCacheBytes = int64(mib) << 20
+		cacheMiB = mib
 	}
 
 	dir := filepath.Join(t.TempDir(), "seen")
 
-	s, err := OpenDiskSeen(dir)
+	s, err := OpenDiskSeen(dir, cacheMiB)
 	require.NoError(t, err)
 
 	defer func() { require.NoError(t, s.Close()) }()
@@ -86,7 +89,7 @@ func TestDiskSeenCost(t *testing.T) {
 	bytes := dirBytes(t, dir)
 	metrics := s.db.Metrics()
 
-	t.Logf("cache %d MiB: hit rate %.1f%%; filter utility %.1f%%; %d L0 tables", diskCacheBytes>>20,
+	t.Logf("cache %d MiB: hit rate %.1f%%; filter utility %.1f%%; %d L0 tables", cacheMiB,
 		100*float64(metrics.BlockCache.Hits)/float64(max(metrics.BlockCache.Hits+metrics.BlockCache.Misses, 1)),
 		100*float64(metrics.Filter.Hits)/float64(max(metrics.Filter.Hits+metrics.Filter.Misses, 1)), metrics.Levels[0].TablesCount)
 
