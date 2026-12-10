@@ -67,8 +67,9 @@ records without lane positions. A teranode process that cannot read it warns and
 seeder and seedimport stop. --reopen records an empty segment above a
 complete newest one and leaves it unfinished, with no scan; it needs --manifest unless --dry-run.
 Every process then reads the conversion as not finished: off may start, and shadow is not strict
-until a run without --reopen completes a segment again. An older build ignores the conversion
-record, so do not run one on a store whose conversion is complete.
+until a run without --reopen completes a segment again. Do not run an older build on a store whose
+conversion is complete: at off it does not read the conversion record, and at shadow it rejects
+the empty segment and fails to start.
 
 Like audit-lane-coverage, it opens the blockchain store with its normal startup, which can write
 to the blockchain database (its schema steps, the genesis block, background maintenance) even on a
