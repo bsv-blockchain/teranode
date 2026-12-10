@@ -450,9 +450,11 @@ func (u *Server) clearMinedSetOnForkedBlocks(ctx context.Context, catchupCtx *Ca
 	// A checkpoint-ended window can stop before the announced target. Its genuine
 	// checkpoint does not prove that this prefix can replace a tip with at least as much
 	// work (the store keeps the block stored first on a tie), so leave the selected
-	// chain's mined status intact while fetching the side chain.
+	// chain's mined status intact while fetching the side chain. An ancestor without
+	// stored chain work would understate the prefix's work, so it clears as before.
 	if catchupCtx.headersFetchResult != nil && catchupCtx.headersFetchResult.EndsOnCheckpoint &&
 		catchupCtx.bestBlockMeta != nil && catchupCtx.commonAncestorMeta != nil &&
+		len(catchupCtx.commonAncestorMeta.ChainWork) > 0 &&
 		offeredChainWork(catchupCtx.commonAncestorMeta, offeredHeadersAfterAncestor(catchupCtx)).Cmp(
 			new(big.Int).SetBytes(catchupCtx.bestBlockMeta.ChainWork)) <= 0 {
 		return

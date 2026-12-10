@@ -1008,7 +1008,8 @@ func TestCatchup_NoMinedSetChurnOnRejectedFork(t *testing.T) {
 
 	// Each offered header adds 2 work: the prefix through 104 has 208, the announced target has
 	// 210, and the local tip has 212, 208 or 206. A tie keeps mined_set: the store keeps the
-	// block stored first. A prefix cut by the header setting still clears as before.
+	// block stored first. A prefix cut by the header setting, or an ancestor without stored
+	// chain work, still clears as before.
 	for _, tc := range []struct {
 		name                   string
 		extraLocalWork         int64
@@ -1020,6 +1021,7 @@ func TestCatchup_NoMinedSetChurnOnRejectedFork(t *testing.T) {
 		{name: "GenuineCheckpointPrefixWithEqualWorkKeepsMinedSet", extraLocalWork: 2},
 		{name: "GenuineCheckpointPrefixWithMoreWorkClearsMinedSet", extraLocalWork: 0, wantClear: true},
 		{name: "SettingCappedPrefixWithLessWorkClearsMinedSet", extraLocalWork: 6, settingCap: true, wantClear: true},
+		{name: "GenuineCheckpointPrefixWithEmptyAncestorChainWorkClearsMinedSet", extraLocalWork: 6, emptyAncestorChainWork: true, wantClear: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server, mockBlockchainClient, targetBlock, cleanup, ancestorHeader, forkHeaders := buildForkScenarioWithHeaders(t, 100, 103,
