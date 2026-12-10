@@ -359,6 +359,11 @@ func ProcessConflicting(ctx context.Context, s Store, blockHeight uint32, blockH
 		// so the descendant check below aborts and rolls back rather than erase its edge.
 		affected = affected.without(confirmed)
 	}
+	// Under strict lane input a winner spending a parent without a lane position is refused here,
+	// before the forward step below unspends the original owners.
+	if err = checkConflictLanes(ctx, s, winningSpends); err != nil {
+		return nil, nil, err
+	}
 	recovery, err = prepareConflictRecovery(ctx, s, affected.order, winningSpends)
 	if err != nil {
 		return nil, nil, err
@@ -516,6 +521,10 @@ func ProcessConflicting(ctx context.Context, s Store, blockHeight uint32, blockH
 //     moveForwardBlock pass skips ProcessConflicting on these hashes —
 //     re-running it would double-apply the UTXO swap and fail.
 func ReverseProcessConflicting(ctx context.Context, s Store, blockHeight uint32, blockHash chainhash.Hash, demotedTxHashes []chainhash.Hash, guards ...CurrentChainGuard) (cascadedToConflicting []chainhash.Hash, allTouched []chainhash.Hash, err error) {
+	// The strict lane check only reads, so it takes the store as given: the chain guard's wrapper
+	// does not pass on whether lane input is strict.
+	unguarded := s
+
 	for _, guard := range guards {
 		s = guard.protect(s)
 	}
@@ -667,6 +676,12 @@ func ReverseProcessConflicting(ctx context.Context, s Store, blockHeight uint32,
 			continue
 		}
 
+		// Under strict lane input a counter spending a parent without a lane position is refused
+		// here, before D is marked or unspent: refused after the unspend, the output would have no owner.
+		if laneErr := checkConflictLanes(ctx, unguarded, counterInputSpends(counterTxs)); laneErr != nil {
+			return nil, nil, laneErr
+		}
+
 		// Step 2: re-mark D + descendants Conflicting=true.
 		_, markedOrder, markErr := MarkConflictingRecursively(ctx, s, []chainhash.Hash{demotedHash})
 
@@ -737,6 +752,20 @@ func ReverseProcessConflicting(ctx context.Context, s Store, blockHeight uint32,
 	}
 
 	return cascadedToConflicting, allTouched, nil
+}
+
+// counterInputSpends names the outputs the counters spend, for the strict lane check
+// (checkConflictLanes), which reads only each spend's parent and output index.
+func counterInputSpends(counterTxs []*bt.Tx) []*Spend {
+	var spends []*Spend
+
+	for _, tx := range counterTxs {
+		for _, in := range tx.Inputs {
+			spends = append(spends, &Spend{TxID: in.PreviousTxIDChainHash(), Vout: in.PreviousTxOutIndex})
+		}
+	}
+
+	return spends
 }
 
 // isReverseFullyApplied returns true iff every input of the demoted tx D has
