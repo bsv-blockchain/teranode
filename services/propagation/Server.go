@@ -430,6 +430,21 @@ func isIPAllowed(ip net.IP, allowedNets []*net.IPNet) bool {
 	return false
 }
 
+// processUDPTransaction processes one transaction a UDP worker received.
+func (ps *PropagationServer) processUDPTransaction(ctx context.Context, txb []byte) {
+	if _, err := ps.ProcessTransaction(ctx, &propagation_api.ProcessTransactionRequest{
+		Tx: txb,
+	}); err != nil && !errors.Is(err, errors.ErrServiceUnavailable) && !isPlainMissingParent(err) {
+		// ProcessTransaction has already logged every failure except a
+		// syncing refusal, which the gate logs once per interval, and a
+		// plain missing parent, which recordRejection logs at a bounded rate.
+		// Its gRPC wrapping drops the refusal's marker but keeps the
+		// code, so skipping ERR_SERVICE_UNAVAILABLE here only drops a
+		// repeat of a line already written.
+		ps.logger.Errorf("error processing transaction: %v", err)
+	}
+}
+
 // parseDatagram decodes the one wire message a UDP datagram carries. A panic in
 // go-wire's decoding is logged and returned as an error, so a malformed datagram
 // costs only itself.
@@ -583,17 +598,7 @@ func (ps *PropagationServer) StartUDP6Listeners(ctx context.Context, ipv6Address
 						go func(txb []byte) {
 							defer ps.udpWg.Done()
 							defer func() { <-ps.udpWorkerPool }()
-							if _, err := ps.ProcessTransaction(ctx, &propagation_api.ProcessTransactionRequest{
-								Tx: txb,
-							}); err != nil && !errors.Is(err, errors.ErrServiceUnavailable) && !isPlainMissingParent(err) {
-								// ProcessTransaction has already logged every failure except a
-								// syncing refusal, which the gate logs once per interval, and a
-								// missing parent, which recordRejection logs at a bounded rate.
-								// Its gRPC wrapping drops the refusal's marker but keeps the
-								// code, so skipping ERR_SERVICE_UNAVAILABLE here only drops a
-								// repeat of a line already written.
-								ps.logger.Errorf("error processing transaction: %v", err)
-							}
+							ps.processUDPTransaction(ctx, txb)
 						}(txBytes.Bytes())
 					default:
 						ps.logger.Warnf("UDP worker pool full, dropping transaction from %s", src.String())
@@ -1687,7 +1692,12 @@ func (ps *PropagationServer) validatorRejection(ctx context.Context, btTx *bt.Tx
 	ps.logger.WithTraceContext(ctx).Warnf("[ProcessTransaction][%s] validator /tx endpoint rejected transaction: status=%d body=%s",
 		btTx.TxID(), resp.StatusCode, string(body))
 
-	return errors.New(verdict.Code(), "[ProcessTransaction][%s] %s", btTx.TxID(), verdict.Message())
+	rebuilt := errors.New(verdict.Code(), "[ProcessTransaction][%s] %s", btTx.TxID(), verdict.Message())
+	if verdict.Code() == errors.ERR_TX_MISSING_PARENT {
+		rebuilt.SetData(remoteMissingParentDataKey, true)
+	}
+
+	return rebuilt
 }
 
 // validateTransactionViaKafka sends a transaction to the validator through Kafka.

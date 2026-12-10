@@ -10,11 +10,13 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/services/propagation/propagation_api"
 	"github.com/bsv-blockchain/teranode/services/validator"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob/null"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/kafka"
+	"github.com/bsv-blockchain/teranode/util/tracing"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -154,10 +156,11 @@ func TestLargeTransactionFallback(t *testing.T) {
 	})
 }
 
-// On a Kafka-wired node propagation counts only the verdicts it waits for: the
-// large-transaction HTTP fallback's, not a Kafka-published transaction's, which
-// is answered before validation and counted by the validator.
+// On a Kafka-wired node only the fallback's verdict is counted; Kafka's is the
+// validator's. The fallback's missing parent keeps its ERROR line: the verdict
+// header cannot say whether a node fault was under it.
 func TestLargeTransactionFallback_CountsOnlySynchronousVerdicts(t *testing.T) {
+	tracing.SetupMockTracer()
 	initPrometheusMetrics()
 
 	validatorServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -174,8 +177,10 @@ func TestLargeTransactionFallback_CountsOnlySynchronousVerdicts(t *testing.T) {
 
 	const maxKafkaMessageBytes = 500
 
+	logger := &errorCountingLogger{}
+
 	ps := &PropagationServer{
-		logger:                       ulogger.TestLogger{},
+		logger:                       logger,
 		validator:                    &validator.MockValidator{},
 		txStore:                      txStore,
 		settings:                     &settings.Settings{Validator: settings.ValidatorSettings{KafkaMaxMessageBytes: maxKafkaMessageBytes}},
@@ -188,9 +193,10 @@ func TestLargeTransactionFallback_CountsOnlySynchronousVerdicts(t *testing.T) {
 		opReturnSize int
 		wantErr      bool
 		wantCounted  float64
+		wantErrors   int32
 	}{
-		{"published to Kafka", 0, false, 0},
-		{"validated through the HTTP fallback", 2 * maxKafkaMessageBytes, true, 1},
+		{"published to Kafka", 0, false, 0, 0},
+		{"validated through the HTTP fallback", 2 * maxKafkaMessageBytes, true, 1, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tx := bt.NewTx()
@@ -203,15 +209,17 @@ func TestLargeTransactionFallback_CountsOnlySynchronousVerdicts(t *testing.T) {
 			}
 
 			before := rejectionCounts(t)
+			logger.errorLines.Store(0)
 
-			err := ps.processTransactionInternal(t.Context(), tx)
+			_, err := ps.ProcessTransaction(t.Context(), &propagation_api.ProcessTransactionRequest{Tx: tx.ExtendedBytes()})
 			if tc.wantErr {
-				require.ErrorIs(t, err, errors.ErrTxMissingParent)
+				require.True(t, errors.Is(err, errors.ErrTxMissingParent), "got: %v", err)
 			} else {
 				require.NoError(t, err)
 			}
 
 			requireRejectionDelta(t, before, rejectionReasonMissingParent, tc.wantCounted)
+			require.Equal(t, tc.wantErrors, logger.errorLines.Load())
 		})
 	}
 }

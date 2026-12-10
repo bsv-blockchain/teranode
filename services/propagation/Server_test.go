@@ -2142,10 +2142,9 @@ func TestHandleMultipleTx_RefusedWhileSyncing(t *testing.T) {
 	}
 }
 
-// TestProcessTransactionGRPC_SyncRefusalNotLoggedPerTx pins that the gRPC
-// intakes write no ERROR line for a transaction the gate refuses; the gate's
-// own throttled line covers it. The RUNNING case proves the counting logger
-// does see the ERROR lines a real failure still writes.
+// The gRPC and UDP intakes write no ERROR line for a syncing refusal or a plain
+// missing parent, which have their own bounded lines; real failures, a node
+// fault under a missing parent included, still write theirs.
 func TestProcessTransactionGRPC_SyncRefusalNotLoggedPerTx(t *testing.T) {
 	tracing.SetupMockTracer()
 	initPrometheusMetrics()
@@ -2163,14 +2162,18 @@ func TestProcessTransactionGRPC_SyncRefusalNotLoggedPerTx(t *testing.T) {
 		validator  validator.Interface // nil keeps the gated server's invalid-tx validator
 		wantCode   errors.ERR
 		wantErrors int32
+		// wantUDPErrors counts ProcessTransaction's line and the UDP worker's own,
+		// which skips a repeat of a line ProcessTransaction already wrote.
+		wantUDPErrors int32
 	}{
-		{"syncing", blockchain.FSMStateCATCHINGBLOCKS, nil, errors.ERR_SERVICE_UNAVAILABLE, 0},
+		{"syncing", blockchain.FSMStateCATCHINGBLOCKS, nil, errors.ERR_SERVICE_UNAVAILABLE, 0, 0},
 		// One line from ProcessTransaction plus one per batch item.
-		{"invalid", blockchain.FSMStateRUNNING, nil, errors.ERR_TX_INVALID, int32(1 + len(items))},
+		{"invalid", blockchain.FSMStateRUNNING, nil, errors.ERR_TX_INVALID, int32(1 + len(items)), 2},
 		// Missing parents go to the bounded line instead.
-		{"missing parent", blockchain.FSMStateRUNNING, NewMockValidatorForTxTest(errors.NewTxMissingParentError("parent not in utxo store")), errors.ERR_TX_MISSING_PARENT, 0},
+		{"missing parent", blockchain.FSMStateRUNNING, NewMockValidatorForTxTest(errors.NewTxMissingParentError("parent not in utxo store")), errors.ERR_TX_MISSING_PARENT, 0, 0},
 		// Unless a DAH-grace fault rides under it: that is the node's, and keeps its ERROR line.
-		{"missing parent over a grace fault", blockchain.FSMStateRUNNING, NewMockValidatorForTxTest(errors.NewTxMissingParentError("DAH grace undecided", errors.NewStorageError("meta read failed"))), errors.ERR_TX_MISSING_PARENT, int32(1 + len(items))},
+		{"missing parent over a storage fault", blockchain.FSMStateRUNNING, NewMockValidatorForTxTest(errors.NewTxMissingParentError("DAH grace undecided", errors.NewStorageError("meta read failed"))), errors.ERR_TX_MISSING_PARENT, int32(1 + len(items)), 1},
+		{"missing parent over a service fault", blockchain.FSMStateRUNNING, NewMockValidatorForTxTest(errors.NewTxMissingParentError("DAH grace undecided", errors.NewServiceUnavailableError("blockchain unavailable"))), errors.ERR_TX_MISSING_PARENT, int32(1 + len(items)), 1},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			logger := &errorCountingLogger{}
@@ -2195,6 +2198,10 @@ func TestProcessTransactionGRPC_SyncRefusalNotLoggedPerTx(t *testing.T) {
 			}
 
 			require.Equal(t, tt.wantErrors, logger.errorLines.Load())
+
+			logger.errorLines.Store(0)
+			ps.processUDPTransaction(t.Context(), txs[1].ExtendedBytes())
+			require.Equal(t, tt.wantUDPErrors, logger.errorLines.Load(), "UDP worker")
 		})
 	}
 }

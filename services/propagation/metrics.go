@@ -140,18 +140,26 @@ func _initPrometheusMetrics() {
 			Help:      "Number of batch/tx requests rejected due to server at capacity (BatchHandlerLimit reached)",
 		},
 	)
-	prometheusRejectedTransactions = promauto.NewCounterVec(
+	prometheusRejectedTransactions = newRejectedTransactionsCounter(prometheus.DefaultRegisterer)
+}
+
+// newRejectedTransactionsCounter registers the rejected-transactions counter
+// with reg and creates every reason's series, so each reads 0 from start-up
+// rather than being absent until its first rejection.
+func newRejectedTransactionsCounter(reg prometheus.Registerer) *prometheus.CounterVec {
+	counter := promauto.With(reg).NewCounterVec(
 		prometheus.CounterOpts{
 			Namespace: "teranode",
 			Subsystem: "propagation",
 			Name:      "rejected_transactions_total",
-			Help:      "Number of transactions the validator rejected on a path where propagation waits for the verdict (in-process validation, or the large-transaction HTTP fallback), by reason",
+			Help:      "Number of transactions the validator rejected on a path where propagation waits for the verdict (in-process validation, or the large-transaction HTTP fallback), by the reason that transaction alone would be answered with",
 		},
 		[]string{"reason"},
 	)
 
-	// Create every series up front, so each reason reads 0 rather than absent.
 	for _, reason := range rejectionReasons {
-		prometheusRejectedTransactions.WithLabelValues(reason)
+		counter.WithLabelValues(reason)
 	}
+
+	return counter
 }
