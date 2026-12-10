@@ -22,10 +22,11 @@ const ScratchCacheMiB = 64
 const scratchCompactions = 4
 
 // scratchMemTable is the size of a scratch database's memtable, and scratchMemTables how many it
-// may hold at once: pebble's limit before it stalls writes, plus one it keeps for reuse. Pebble
-// reserves each live memtable's size from the block cache, so openScratchDB adds the most they can
-// take to the cache it is asked for: blocks get at least that size, and more while fewer memtables
-// are live. Without it a 64 MiB cache holds no block at all.
+// holds at once while no iterator is open: pebble's limit before it stalls writes, plus one it keeps
+// for reuse. Pebble reserves each memtable's size from the block cache, so openScratchDB adds that
+// much to the cache it is asked for; without it a 64 MiB cache holds no block at all. An open
+// iterator keeps the memtables it started with reserved after they flush, so while one runs beside
+// writes (the index's Resolve) blocks can get less than the size asked for.
 const (
 	scratchMemTable  = 64 << 20
 	scratchMemTables = 3

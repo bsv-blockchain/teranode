@@ -42,9 +42,11 @@ type Gap struct {
 // accepted in part: one main-chain block below the first with rows, which is genesis, since its
 // coinbase has no position. A transaction record whose own position is in conversion lane 255 is
 // refused even inside a recorded segment, since only a conversion that writes positions assigns one,
-// and an empty segment cannot complete a store such a conversion left. Positions held elsewhere (on Aerospike pages, utxoset coin and journal rows) are counted
-// without their lane, so they are not refused by lane. It fails for a walk that did not start at
-// genesis, because blocks below it were never checked.
+// and an empty segment cannot complete a store such a conversion left. A utxoset coin or journal row
+// holding a lane 255 position outside every recorded segment is refused too. Positions on Aerospike
+// pages whose master record is gone are counted without their lane, so they are not refused by
+// lane. It fails for a walk that did not start at genesis, because blocks below it were never
+// checked.
 func (t *Tally) EmptySegmentGaps() ([]Gap, error) {
 	if t.chain == nil || t.chain.FromHeight != 0 {
 		return nil, errors.NewProcessingError("an empty conversion segment needs the whole main chain walked from height 0")
