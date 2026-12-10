@@ -133,6 +133,8 @@ func (u *Server) fetchBlocksConcurrently(ctx context.Context, catchupCtx *Catchu
 	// Create local error group for better error handling and cancellation
 	g, gCtx := errgroup.WithContext(ctx)
 
+	cutoff := newGoneCutoff()
+
 	// Start worker pool for parallel subtree data fetching
 	for i := 0; i < numWorkers; i++ {
 		workerID := i
@@ -147,7 +149,7 @@ func (u *Server) fetchBlocksConcurrently(ctx context.Context, catchupCtx *Catchu
 
 	g.Go(func() (err error) {
 		defer recoverChildPanic(u.logger, recoveredPanicPathCatchupFetch, &err, nil, "[catchup][%s] orderedDelivery", blockUpTo.Hash().String())
-		return u.orderedDelivery(gCtx, resultQueue, validateBlocksChan, len(blockHeaders), blockUpTo, size)
+		return u.orderedDelivery(gCtx, resultQueue, validateBlocksChan, len(blockHeaders), blockUpTo, size, cutoff)
 	})
 
 	// Start batch fetching and work distribution
@@ -164,7 +166,7 @@ func (u *Server) fetchBlocksConcurrently(ctx context.Context, catchupCtx *Catchu
 		// from the front of the list
 		startingHeight := catchupFirstBlockHeight(catchupCtx)
 
-		return u.batchFetchAndDistribute(gCtx, blockHeaders, workQueue, peerID, baseURL, blockUpTo, largeBatchSize, startingHeight)
+		return u.batchFetchAndDistribute(gCtx, blockHeaders, workQueue, peerID, baseURL, blockUpTo, largeBatchSize, startingHeight, cutoff)
 	})
 
 	// Wait for all goroutines to complete
@@ -177,7 +179,7 @@ func (u *Server) fetchBlocksConcurrently(ctx context.Context, catchupCtx *Catchu
 }
 
 // batchFetchAndDistribute fetches blocks in large batches and immediately distributes them to workers
-func (u *Server) batchFetchAndDistribute(ctx context.Context, blockHeaders []*model.BlockHeader, workQueue chan<- workItem, peerID string, baseURL string, blockUpTo *model.Block, batchSize int, startingHeight uint32) error {
+func (u *Server) batchFetchAndDistribute(ctx context.Context, blockHeaders []*model.BlockHeader, workQueue chan<- workItem, peerID string, baseURL string, blockUpTo *model.Block, batchSize int, startingHeight uint32, cutoff *goneCutoff) error {
 	ctx, _, deferFn := tracing.Tracer("blockvalidation").Start(ctx, "batchFetchAndDistribute",
 		tracing.WithParentStat(u.stats),
 	)
@@ -187,6 +189,10 @@ func (u *Server) batchFetchAndDistribute(ctx context.Context, blockHeaders []*mo
 
 	currentIndex := 0
 	for i := 0; i < len(blockHeaders); i += batchSize {
+		if cutoff.passed(currentIndex) {
+			return nil
+		}
+
 		end := i + batchSize
 		if end > len(blockHeaders) {
 			end = len(blockHeaders)
@@ -219,6 +225,12 @@ func (u *Server) batchFetchAndDistribute(ctx context.Context, blockHeaders []*mo
 
 		// Immediately distribute blocks to workers
 		for _, block := range blocks {
+			// A block past one whose data is gone from every peer cannot be validated in this run.
+			if cutoff.passed(currentIndex) {
+				u.logger.Infof("[catchup:batchFetchAndDistribute][%s] stopping at index %d, past a block whose data is gone from every peer", blockUpTo.Hash().String(), currentIndex)
+				return nil
+			}
+
 			// Set block height based on its position in the chain
 			block.Height = startingHeight + uint32(currentIndex)
 
@@ -387,7 +399,7 @@ func (u *Server) blockStoredSinceHeaders(ctx context.Context, block *model.Block
 }
 
 // orderedDelivery ensures blocks are delivered to validateBlocksChan in strict order
-func (u *Server) orderedDelivery(gCtx context.Context, resultQueue <-chan resultItem, validateBlocksChan chan<- blockForValidation, totalBlocks int, blockUpTo *model.Block, size *atomic.Int64) error {
+func (u *Server) orderedDelivery(gCtx context.Context, resultQueue <-chan resultItem, validateBlocksChan chan<- blockForValidation, totalBlocks int, blockUpTo *model.Block, size *atomic.Int64, cutoff *goneCutoff) error {
 	ctx, _, deferFn := tracing.Tracer("blockvalidation").Start(gCtx, "orderedDelivery",
 		tracing.WithParentStat(u.stats),
 		tracing.WithDebugLogMessage(u.logger, "[catchup:orderedDelivery][%s] starting ordered delivery for %d blocks", blockUpTo.Hash().String(), totalBlocks),
@@ -403,7 +415,8 @@ func (u *Server) orderedDelivery(gCtx context.Context, resultQueue <-chan result
 	receivedCount := 0
 
 	// A block whose data is gone from every peer ends the run, but the blocks before it can still be
-	// validated, so its error is held until they are delivered. Any other error ends the run at once.
+	// validated, so its error is held until they are delivered, and no block past it is handed out.
+	// Any other error ends the run at once.
 	var goneErr error
 	goneIndex := -1
 
@@ -416,27 +429,30 @@ func (u *Server) orderedDelivery(gCtx context.Context, resultQueue <-chan result
 
 			receivedCount++
 
-			if goneIndex >= 0 && result.index > goneIndex {
-				// Past the gone block: it can never be validated in this run.
-				continue
-			}
-
 			if result.err != nil {
 				err := errors.NewProcessingError("[catchup:orderedDelivery][%s] worker failed for block %s", blockUpTo.Hash().String(), result.block.Hash().String(), result.err)
 				if blockDataGoneFrom(result.err) == nil || result.index <= nextIndex {
 					return err
 				}
 
-				u.logger.Infof("[catchup:orderedDelivery][%s] block %s at index %d has no data on any peer; delivering the %d blocks before it first", blockUpTo.Hash().String(), result.block.Hash().String(), result.index, result.index-nextIndex)
+				if goneIndex < 0 || result.index < goneIndex {
+					u.logger.Infof("[catchup:orderedDelivery][%s] block %s at index %d has no data on any peer; delivering the %d blocks before it first", blockUpTo.Hash().String(), result.block.Hash().String(), result.index, result.index-nextIndex)
 
-				goneErr, goneIndex = err, result.index
+					goneErr, goneIndex = err, result.index
+					cutoff.set(goneIndex)
 
-				for index := range results {
-					if index > goneIndex {
-						delete(results, index)
+					for index := range results {
+						if index > goneIndex {
+							delete(results, index)
+						}
 					}
 				}
 
+				continue
+			}
+
+			if goneIndex >= 0 && result.index > goneIndex {
+				// Past the gone block: it can never be validated in this run.
 				continue
 			}
 

@@ -2,6 +2,7 @@ package blockvalidation
 
 import (
 	"context"
+	"sync/atomic"
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -186,4 +187,34 @@ func (u *Server) clearBlockDataGone() {
 	u.blockDataGoneMu.Unlock()
 
 	prometheusCatchupBlockDataGone.Set(0)
+}
+
+// goneCutoff is the index, in one catchup run, of the earliest block whose data is gone from every
+// peer, or -1. orderedDelivery sets it, and batchFetchAndDistribute hands out no block past it.
+type goneCutoff struct {
+	index atomic.Int64
+}
+
+func newGoneCutoff() *goneCutoff {
+	cutoff := &goneCutoff{}
+	cutoff.index.Store(-1)
+
+	return cutoff
+}
+
+func (c *goneCutoff) set(index int) {
+	if c != nil {
+		c.index.Store(int64(index))
+	}
+}
+
+// passed reports whether index is past the gone block. A nil cutoff is never passed.
+func (c *goneCutoff) passed(index int) bool {
+	if c == nil {
+		return false
+	}
+
+	gone := c.index.Load()
+
+	return gone >= 0 && int64(index) > gone
 }

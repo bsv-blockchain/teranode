@@ -965,7 +965,7 @@ func TestBatchFetchAndDistribute_BoundsPeerFetchDeadline(t *testing.T) {
 
 	workQueue := make(chan workItem, 1)
 
-	err := suite.Server.batchFetchAndDistribute(context.Background(), blockHeaders, workQueue, "peerA", "http://test-peer", targetBlock, 1, 0)
+	err := suite.Server.batchFetchAndDistribute(context.Background(), blockHeaders, workQueue, "peerA", "http://test-peer", targetBlock, 1, 0, nil)
 	require.NoError(t, err)
 
 	require.True(t, sawDeadline, "peer block-batch fetch must run under a bounded context deadline, not an unbounded one")
@@ -6573,19 +6573,23 @@ func TestFetchAndStoreSubtreeAndSubtreeData_EveryPeerAnswersNotFound(t *testing.
 }
 
 // A block whose data is gone from every peer must not cost the blocks before it: they are delivered
-// to validation first. Any other worker error still ends delivery at once.
+// to validation first, and nothing past it is handed out. Any other worker error still ends
+// delivery at once, past the gone block too.
 func TestOrderedDelivery_GoneBlockWaitsForTheBlocksBeforeIt(t *testing.T) {
 	goneErr := errors.NewExternalError("all 2 peer attempts failed to fetch subtree aa")
 	goneErr.SetData(blockDataGoneKey, &blockDataGone{blockHash: chainhash.HashH([]byte("gone")), height: 3, peers: 2})
+	localErr := errors.NewStorageError("subtree store unavailable")
 
 	tests := []struct {
 		name          string
-		err           error
+		third, fourth error
 		wantDelivered int
 		wantGone      bool
+		wantCutoff    int64
 	}{
-		{name: "data gone from every peer", err: goneErr, wantDelivered: 2, wantGone: true},
-		{name: "any other failure", err: errors.NewServiceError("peer failed"), wantDelivered: 0, wantGone: false},
+		{name: "data gone from every peer", third: goneErr, wantDelivered: 2, wantGone: true, wantCutoff: 2},
+		{name: "any other failure", third: errors.NewServiceError("peer failed"), wantDelivered: 0, wantCutoff: -1},
+		{name: "a local failure past the gone block", third: goneErr, fourth: localErr, wantDelivered: 0, wantCutoff: 2},
 	}
 
 	for _, tc := range tests {
@@ -6597,18 +6601,22 @@ func TestOrderedDelivery_GoneBlockWaitsForTheBlocksBeforeIt(t *testing.T) {
 			resultQueue := make(chan resultItem, 4)
 			validateBlocksChan := make(chan blockForValidation, 4)
 
-			// The failing third block arrives first, then the two before it and one after it.
-			resultQueue <- resultItem{block: blocks[3], index: 2, err: tc.err}
+			// The third and fourth blocks arrive first, then the two before them.
+			resultQueue <- resultItem{block: blocks[3], index: 2, err: tc.third}
+			resultQueue <- resultItem{block: blocks[4], index: 3, err: tc.fourth}
 			resultQueue <- resultItem{block: blocks[1], index: 0}
 			resultQueue <- resultItem{block: blocks[2], index: 1}
-			resultQueue <- resultItem{block: blocks[4], index: 3}
 
 			var size atomic.Int64
 			size.Store(4)
 
-			err := server.orderedDelivery(context.Background(), resultQueue, validateBlocksChan, 4, blocks[4], &size)
+			cutoff := newGoneCutoff()
+
+			err := server.orderedDelivery(context.Background(), resultQueue, validateBlocksChan, 4, blocks[4], &size, cutoff)
 			require.Error(t, err)
 			require.Equal(t, tc.wantGone, blockDataGoneFrom(err) != nil)
+			require.Equal(t, tc.fourth != nil, errors.Is(err, errors.ErrStorageError), "a local failure must not be hidden by a gone verdict")
+			require.Equal(t, tc.wantCutoff, cutoff.index.Load())
 
 			var delivered []*model.Block
 			for item := range validateBlocksChan {
@@ -6621,4 +6629,39 @@ func TestOrderedDelivery_GoneBlockWaitsForTheBlocksBeforeIt(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Once a block's data is gone from every peer, blocks past it are not handed to the workers, so a
+// run waiting on the blocks before it does not download the rest of the range.
+func TestBatchFetchAndDistribute_StopsPastAGoneBlock(t *testing.T) {
+	suite := NewCatchupTestSuite(t)
+	defer suite.Cleanup()
+
+	blocks := testhelpers.CreateTestBlockChain(t, 5)
+	blockHeaders := []*model.BlockHeader{blocks[1].Header, blocks[2].Header, blocks[3].Header, blocks[4].Header}
+
+	httpmock.ActivateNonDefault(util.HTTPClient())
+	defer httpmock.DeactivateAndReset()
+
+	var body []byte
+	for _, block := range []*model.Block{blocks[4], blocks[3], blocks[2], blocks[1]} {
+		blockBytes, err := block.Bytes()
+		require.NoError(t, err)
+		body = append(body, blockBytes...)
+	}
+	httpmock.RegisterNoResponder(httpmock.NewBytesResponder(200, body))
+
+	cutoff := newGoneCutoff()
+	cutoff.set(1)
+
+	workQueue := make(chan workItem, 4)
+	require.NoError(t, suite.Server.batchFetchAndDistribute(context.Background(), blockHeaders, workQueue, "peerA", "http://test-peer", blocks[4], 4, 1, cutoff))
+	close(workQueue)
+
+	var indexes []int
+	for work := range workQueue {
+		indexes = append(indexes, work.index)
+	}
+
+	require.Equal(t, []int{0, 1}, indexes)
 }
