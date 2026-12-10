@@ -1627,3 +1627,42 @@ func TestValidator_CreateConflicting_UnfinishedRecordOnAerospike(t *testing.T) {
 		})
 	}
 }
+
+// A block transaction spending an output of an unfinished record a stopped list left is refused as
+// a missing parent before any spend, as one whose parent the store does not hold, and writes nothing.
+func TestValidator_ChildOfAnUnfinishedRecordIsAMissingParent(t *testing.T) {
+	server := startAerospikeTestServer(t)
+	ctx := context.Background()
+
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.NettedListWrite = true
+
+	db := server.store(t, tSettings, "unfinishedparent")
+
+	const height = 1000
+
+	require.NoError(t, db.SetBlockState(height, 1_000_000_000))
+
+	privateKey, publicKey := bec.PrivateKeyFromBytes([]byte("THIS_IS_A_DETERMINISTIC_PRIVATE_KEY"))
+	coinbaseTx := transactions.Create(t, transactions.WithCoinbaseData(100, "/Test miner/"), transactions.WithP2PKHOutputs(1, 50e8, publicKey))
+	grand := transactions.Create(t, transactions.WithPrivateKey(privateKey), transactions.WithInput(coinbaseTx, 0), transactions.WithP2PKHOutputs(1, 10e8, publicKey), transactions.WithChangeOutput())
+	parent := transactions.Create(t, transactions.WithPrivateKey(privateKey), transactions.WithInput(grand, 0), transactions.WithP2PKHOutputs(1, 5e8, publicKey), transactions.WithChangeOutput())
+	child := transactions.Create(t, transactions.WithPrivateKey(privateKey), transactions.WithInput(parent, 0), transactions.WithP2PKHOutputs(1, 1000, publicKey), transactions.WithChangeOutput())
+
+	_, err := db.Create(ctx, grand, height-1)
+	require.NoError(t, err)
+	_, err = db.CreateUnfinished(ctx, parent, height)
+	require.NoError(t, err)
+	_, err = db.SpendInputs(ctx, parent, height, lane.None, []bool{true}, utxo.IgnoreFlags{})
+	require.NoError(t, err)
+
+	v, err := New(ctx, ulogger.TestLogger{}, tSettings, storelogger.New(ctx, ulogger.TestLogger{}, db), nil, nil, nil, nil, nil)
+	require.NoError(t, err)
+
+	_, err = v.(*Validator).ValidateWithOptions(ctx, child, height, ProcessOptions(WithCreateConflicting(true), WithInBlock(true), WithIgnoreLocked(true)))
+	require.True(t, errors.Is(err, errors.ErrTxMissingParent), "got %v", err)
+	require.False(t, errors.Is(err, errors.ErrTxCreating), "got %v", err)
+
+	_, err = db.Get(ctx, child.TxIDChainHash(), fields.Fee)
+	require.True(t, errors.Is(err, errors.ErrTxNotFound), "got %v", err)
+}
