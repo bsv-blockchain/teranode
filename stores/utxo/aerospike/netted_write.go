@@ -351,8 +351,10 @@ func (s *Store) FinishUnfinished(ctx context.Context, txids []chainhash.Hash) []
 			switch recErr := record.BatchRec().Err; {
 			case recErr == nil && batchErr == nil:
 			case recErr != nil && recErr.Matches(types.FILTERED_OUT):
-				// Already finished, or conflicting and being settled.
-				if state, readErr := s.readSettleState(ctx, txids[k]); readErr != nil {
+				// Already finished, or conflicting and being settled. Past the deadline no read starts.
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					errs[k] = errors.NewStorageError("[FinishUnfinished] no time left to read %s", txids[k], ctxErr)
+				} else if state, readErr := s.readSettleState(ctx, txids[k]); readErr != nil {
 					errs[k] = readErr
 				} else if state.conflicting {
 					errs[k] = errors.NewTxConflictingError("[FinishUnfinished] %s is conflicting", txids[k])

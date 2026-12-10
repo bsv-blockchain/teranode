@@ -1966,6 +1966,28 @@ func TestNettedListWriteDeadlines(t *testing.T) {
 		})
 	}
 
+	t.Run("a filtered record met after the deadline starts no read", func(t *testing.T) {
+		client, store := newNettedStore(t)
+
+		finished := nettedOutside(t, 0x7c000700)
+		_, _, err := store.SpendAndCreate(context.Background(), finished, 1900, utxostore.WithCreateOnly())
+		require.NoError(t, err)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+			batchErr := client.BatchOperate(policy, records)
+			cancel()
+
+			return batchErr
+		})
+		t.Cleanup(func() { store.SetBatchOperateFn(nil) })
+
+		errs := store.FinishUnfinished(ctx, []chainhash.Hash{*finished.TxIDChainHash()})
+		require.ErrorContains(t, errs[0], "no time left to read")
+	})
+
 	t.Run("a chunk still queued at the deadline is reported as not run", func(t *testing.T) {
 		_, store := newNettedStore(t)
 
