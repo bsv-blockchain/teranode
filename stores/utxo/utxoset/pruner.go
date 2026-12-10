@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo/pruner"
 )
 
@@ -88,6 +89,21 @@ func (p journalPruner) Prune(ctx context.Context, height uint32, _ string) (int6
 	timed := func(step string, started time.Time) {
 		pruneStepSeconds.WithLabelValues(step).Observe(time.Since(started).Seconds())
 	}
+
+	// Last, whatever failed above: where each table's reclaim stands, from one catalog read. Set
+	// here and nowhere else, so no step's failure can leave a gauge stale. A failed read is counted
+	// under its own step and leaves the gauges as they were; it reclaims nothing, so it is not
+	// returned.
+	defer func() {
+		started := time.Now()
+		err := p.store.observeReclaimHorizons(ctx, height)
+		timed("horizon", started)
+
+		if err != nil {
+			pruneStepErrors.WithLabelValues("horizon").Inc()
+			p.store.logger.Errorf("[utxoset] pruner step horizon at height %d: %v", height, err)
+		}
+	}()
 
 	// The body horizon and the journal horizon are DIFFERENT numbers, 288 against 1440, so
 	// the two reclaims must not be gated behind one another. Doing so left the bodies
@@ -175,14 +191,119 @@ func (s *Store) GetPrunerService() (pruner.Service, error) {
 	return journalPruner{store: s}, nil
 }
 
-// observeRetention records where a table's reclaim stands after a drop pass. oldest is the first
-// partition left and width its size in blocks. reclaimAt is the height the drop rule compares
-// with, the pruner height less the table's retention: partition p goes once reclaimAt reaches
-// (p+1)*width, so a partition still there at that point is overdue by one block, and by one more
-// for every block after.
-func observeRetention(table string, oldest, width, reclaimAt uint32) {
-	retainedFromHeight.WithLabelValues(table).Set(float64(oldest * width))
-	reclaimOverdue.WithLabelValues(table).Set(float64(overdueBlocks(reclaimAt, (oldest+1)*width)))
+// horizonReadTimeout bounds the catalog read at the end of a prune pass. The read runs even when
+// the pass's own context has ended, so a pass that failed on its deadline still reports where
+// reclaim stands.
+const horizonReadTimeout = 10 * time.Second
+
+// reclaimTables are the tables the prune pass reclaims by dropping partitions.
+var reclaimTables = []string{"tx_body", "spend_journal", "conflict_children", "tx_mined"}
+
+// tableHorizon is the oldest partition a table holds, and for tx_mined whether the stamp finished
+// it and at which height.
+type tableHorizon struct {
+	oldest    uint32
+	stamped   bool
+	stampedAt uint32
+}
+
+// observeReclaimHorizons sets utxoset_prune_retained_from_height and utxoset_prune_overdue_blocks
+// for every reclaimed table from one catalog read. The gauges change only once the whole read is
+// in hand, so a failed read leaves all of them as they were. A table with no partition has
+// nothing overdue and no first height to report.
+func (s *Store) observeReclaimHorizons(ctx context.Context, height uint32) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), horizonReadTimeout)
+	defer cancel()
+
+	rows, err := s.pool.Query(ctx, reclaimHorizonSQL, int64(TxMinedPartitionBlocks))
+	if err != nil {
+		return errors.NewStorageError("[utxoset] read reclaim horizons", err)
+	}
+
+	held := map[string]tableHorizon{}
+
+	for rows.Next() {
+		var (
+			table     string
+			oldest    int64
+			stampedAt *int32
+		)
+
+		if err := rows.Scan(&table, &oldest, &stampedAt); err != nil {
+			rows.Close()
+			return errors.NewStorageError("[utxoset] scan reclaim horizon", err)
+		}
+
+		h := tableHorizon{oldest: uint32(oldest)} //nolint:gosec // a partition number fits a height
+		if stampedAt != nil {
+			h.stamped, h.stampedAt = true, uint32(*stampedAt) //nolint:gosec // heights are never negative
+		}
+
+		held[table] = h
+	}
+
+	rows.Close()
+
+	if err := rows.Err(); err != nil {
+		return errors.NewStorageError("[utxoset] read reclaim horizons", err)
+	}
+
+	for _, table := range reclaimTables {
+		h, ok := held[table]
+		if !ok {
+			retainedFromHeight.DeleteLabelValues(table)
+			reclaimOverdue.WithLabelValues(table).Set(0)
+
+			continue
+		}
+
+		from, overdue := s.reclaimStanding(table, h, height)
+		retainedFromHeight.WithLabelValues(table).Set(float64(from))
+		reclaimOverdue.WithLabelValues(table).Set(float64(overdue))
+	}
+
+	return nil
+}
+
+// reclaimStanding is where one table's reclaim stands at the pruner's height: the first height its
+// oldest partition covers, and how many blocks that partition is past the height its drop rule
+// makes it due. The rules are the drop functions'. A tx_body partition is due once the height less
+// the body retention reaches the partition's end, and a spend_journal or conflict_children
+// partition the same with the journal retention. A tx_mined partition is due at stamped_at plus
+// the undo lifetime; an unstamped one is not due yet, and the stamp's own lag reports it. The
+// tables the retain-indefinitely setting keeps are never overdue.
+func (s *Store) reclaimStanding(table string, h tableHorizon, height uint32) (from, overdue uint32) {
+	switch table {
+	case "tx_body":
+		from = h.oldest * TxBodyPartitionBlocks
+
+		return from, overdueBlocks(heightLess(height, s.bodyRetention), from+TxBodyPartitionBlocks)
+
+	case "tx_mined":
+		from = h.oldest * TxMinedPartitionBlocks
+		if s.retainIndefinitely || !h.stamped {
+			return from, 0
+		}
+
+		return from, overdueBlocks(height, h.stampedAt+s.undoMaxLife())
+
+	default:
+		from = h.oldest * SpendJournalPartitionBlocks
+		if s.retainIndefinitely {
+			return from, 0
+		}
+
+		return from, overdueBlocks(heightLess(height, s.journalRetention), from+SpendJournalPartitionBlocks)
+	}
+}
+
+// heightLess is height less retention, or zero below it.
+func heightLess(height, retention uint32) uint32 {
+	if height < retention {
+		return 0
+	}
+
+	return height - retention
 }
 
 // overdueBlocks is how many blocks height is past due, counting the due height itself as one.

@@ -421,17 +421,6 @@ func (s *Store) dropSpendJournalPartitionsBelow(ctx context.Context, height uint
 	cutoff := height / SpendJournalPartitionBlocks
 	dropped := 0
 
-	// Each parent's horizon gauges, from the listing less what this pass dropped, so a pass that
-	// fails partway still reports the leaf it stopped at.
-	goneLeaves := map[string]bool{}
-
-	defer func() {
-		for _, parent := range journalLeafParents {
-			observeRetention(parent, oldestJournalLeafLeft(leaves, parent, goneLeaves, cutoff),
-				SpendJournalPartitionBlocks, height)
-		}
-	}()
-
 	// The spenders to carry are read once for the pass, when the first journal leaf retires,
 	// and not again for each leaf: on a backlog the pass retires many leaves, and each read is
 	// every waiting and recently mined transaction with its inputs. Reading once is safe. A
@@ -501,7 +490,6 @@ func (s *Store) dropSpendJournalPartitionsBelow(ctx context.Context, height uint
 		}
 
 		dropped++
-		goneLeaves[l.name] = true
 
 		partitionsDropped.WithLabelValues(l.parent).Inc()
 	}
@@ -525,25 +513,6 @@ func (s *Store) dropSpendJournalPartitionsBelow(ctx context.Context, height uint
 	s.oldestUndoLeaf.Store(oldest)
 
 	return dropped, nil
-}
-
-// oldestJournalLeafLeft is the lowest leaf of parent in the pass's listing that the pass did not
-// drop. With none left, every listed leaf went, so the cutoff is where the retained history starts
-// at the earliest.
-func oldestJournalLeafLeft(leaves []leafState, parent string, gone map[string]bool, cutoff uint32) uint32 {
-	oldest, found := cutoff, false
-
-	for _, l := range leaves {
-		if l.parent != parent || gone[l.name] {
-			continue
-		}
-
-		if !found || l.leaf < oldest {
-			oldest, found = l.leaf, true
-		}
-	}
-
-	return oldest
 }
 
 // loadOldestUndoLeaf seeds oldestUndoLeaf from the catalog when the store opens. It is the one

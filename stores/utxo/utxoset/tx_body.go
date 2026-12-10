@@ -183,21 +183,6 @@ func (s *Store) dropTxBodyWindowsBelow(ctx context.Context, height uint32) (int,
 	// progress measure at all.
 	sort.Slice(windows, func(i, j int) bool { return windows[i].window < windows[j].window })
 
-	dropped := 0
-
-	// Oldest first and stopping at the first failure, so the partitions left are windows[dropped:]
-	// whichever way the pass ends, a failed carry below included.
-	// With none left, every one was below the cutoff, so the cutoff is where the bodies start at the
-	// earliest.
-	defer func() {
-		oldest := cutoff
-		if dropped < len(windows) {
-			oldest = windows[dropped].window
-		}
-
-		observeRetention("tx_body", oldest, TxBodyPartitionBlocks, height-s.bodyRetention)
-	}()
-
 	if len(windows) > 0 && windows[0].window < cutoff {
 		// A drop is due, so carry the waiting set again unless this pass already did: a
 		// transaction un-mined by a reorg since the partition entered the carry band is waiting
@@ -215,6 +200,8 @@ func (s *Store) dropTxBodyWindowsBelow(ctx context.Context, height uint32) (int,
 			return 0, err
 		}
 	}
+
+	dropped := 0
 
 	for _, w := range windows {
 		if w.window >= cutoff {

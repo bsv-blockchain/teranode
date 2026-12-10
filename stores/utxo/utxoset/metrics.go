@@ -127,9 +127,9 @@ var (
 	})
 
 	// The prune pass's reclaim, in the units it works in: partitions, carried rows and index
-	// rebuilds, never "records deleted", which this store does not do. Every value comes from
-	// what the pass already holds (a returned count, RowsAffected, the sorted partition listing),
-	// so reporting it costs no query.
+	// rebuilds, never "records deleted", which this store does not do. The counters come from
+	// what the pass already holds (a returned count, RowsAffected), so they cost no query; the two
+	// horizon gauges come from one catalog read at the end of each pass.
 	pruneStepSeconds = promauto.NewHistogramVec(prometheus.HistogramOpts{
 		Name:    "utxoset_prune_step_seconds",
 		Help:    "Wall time of one step of the prune pass, failed runs included, labelled like utxoset_prune_step_errors_total",
@@ -157,7 +157,7 @@ var (
 	})
 	retainedFromHeight = promauto.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "utxoset_prune_retained_from_height",
-		Help: "First block height of the oldest partition the table still holds, as the last prune pass to list it left it; when that pass left none of the partitions it listed, the height retained history starts at the earliest",
+		Help: "First block height of the oldest partition the table still holds, read from the catalog at the end of each prune pass",
 	}, []string{"table"})
 	reclaimOverdue = promauto.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "utxoset_prune_overdue_blocks",
@@ -169,10 +169,10 @@ var (
 // A labelled series is otherwise born at its first event, already at one, and increase() over it
 // never shows that event: the first prune step error, drop or stamp alarm after a restart would be
 // invisible on the dashboard. With the zero exported, an event after the first scrape shows; one
-// before it still cannot. The two gauge families are left out on purpose: a table appears in them
-// only once a prune pass has listed it.
+// before it still cannot. The two gauge families are left out on purpose: the first prune pass's
+// catalog read sets them.
 func init() {
-	for _, step := range []string{"bodies", "undo", "containment", "reindex"} {
+	for _, step := range []string{"bodies", "undo", "containment", "reindex", "horizon"} {
 		pruneStepSeconds.WithLabelValues(step)
 		pruneStepErrors.WithLabelValues(step)
 	}

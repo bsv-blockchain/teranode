@@ -144,6 +144,30 @@ SELECT c.relname,
    AND c.relkind  = 'r'
    AND c.relname ~ '^tx_mined_w[0-9]+$'`
 
+// reclaimHorizonSQL reads, in one statement, the oldest partition each of reclaimTables still
+// holds, attached or detached, and the completion record of tx_mined's oldest partition: the
+// drop's own due rule, read for the keeping-up gauges (observeReclaimHorizons). It lives here
+// because only the schema, the stamp and the drop may name the completion table. $1 is
+// the tx_mined partition width, which turns a partition number into its start height.
+const reclaimHorizonSQL = `
+WITH parts AS (
+	SELECT CASE
+	         WHEN c.relname ~ '^tx_body_w[0-9]+$'         THEN 'tx_body'
+	         WHEN c.relname ~ '^spend_journal_[0-9]+$'     THEN 'spend_journal'
+	         WHEN c.relname ~ '^conflict_children_[0-9]+$' THEN 'conflict_children'
+	         WHEN c.relname ~ '^tx_mined_w[0-9]+$'         THEN 'tx_mined'
+	       END AS tbl,
+	       substring(c.relname from '[0-9]+$')::bigint AS n
+	  FROM pg_class c
+	 WHERE c.relnamespace = (SELECT relnamespace FROM pg_class WHERE oid = 'tx_mined'::regclass)
+	   AND c.relkind = 'r'
+), oldest AS (
+	SELECT tbl, min(n) AS n FROM parts WHERE tbl IS NOT NULL GROUP BY tbl
+)
+SELECT o.tbl, o.n, s.stamped_at
+  FROM oldest o
+  LEFT JOIN tx_mined_stamped s ON o.tbl = 'tx_mined' AND s.window_start = o.n * $1`
+
 // windowState is one tx_mined partition's table and which crash state it is in.
 type windowState struct {
 	name          string
@@ -252,23 +276,12 @@ func (s *Store) dropStampedTxMinedWindows(ctx context.Context, height uint32) (i
 		return 0, err
 	}
 
-	dropped := 0
-
-	// Oldest first and stopping at the first partition that cannot go, so windows[dropped] is the
-	// oldest left whichever way the pass ends, a failed undo-floor read below included.
-	defer func() {
-		from, overdue, listed := txMinedLeft(windows, dropped, records, height, s.undoMaxLife())
-		if listed {
-			retainedFromHeight.WithLabelValues("tx_mined").Set(float64(from))
-		}
-
-		reclaimOverdue.WithLabelValues("tx_mined").Set(float64(overdue))
-	}()
-
 	undoFloor, err := s.oldestUndoPartitionStart(ctx)
 	if err != nil {
 		return 0, err
 	}
+
+	dropped := 0
 
 	for _, w := range windows {
 		wLo := w.window * TxMinedPartitionBlocks
@@ -369,30 +382,6 @@ UPDATE tx_mined_floor SET floor = GREATEST(floor, %[3]d) WHERE id = 0;`, w.name,
 	}
 
 	return dropped, nil
-}
-
-// txMinedLeft is where tx_mined stands after a drop pass over windows, oldest first, that dropped
-// the first dropped of them: the first height it still holds and how many blocks that partition is
-// past due. Its drop is due at stamped_at plus the undo lifetime; an unstamped partition is not due
-// yet, and the stamp's own lag reports it. With every listed partition gone, the history starts
-// above the last of them at the earliest and nothing is overdue. listed is false when the pass
-// listed no partition, so there is no height to report.
-func txMinedLeft(windows []windowState, dropped int, records map[uint32]uint32, height, undoMaxLife uint32) (from, overdue uint32, listed bool) {
-	if len(windows) == 0 {
-		return 0, 0, false
-	}
-
-	if dropped >= len(windows) {
-		return (windows[len(windows)-1].window + 1) * TxMinedPartitionBlocks, 0, true
-	}
-
-	from = windows[dropped].window * TxMinedPartitionBlocks
-
-	if stampedAt, ok := records[from]; ok {
-		overdue = overdueBlocks(height, stampedAt+undoMaxLife)
-	}
-
-	return from, overdue, true
 }
 
 // preDropCheck reports whether any identity row is still joined to a containment row of the

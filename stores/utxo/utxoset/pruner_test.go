@@ -170,7 +170,7 @@ func TestPrunePassReportsWhatItReclaimed(t *testing.T) {
 	carriedBefore := testutil.ToFloat64(bodiesCarried.WithLabelValues("unmined"))
 	spendsBefore := testutil.ToFloat64(spendsCarriedForward)
 
-	steps := []string{"bodies", "undo", "containment", "reindex"}
+	steps := []string{"bodies", "undo", "containment", "reindex", "horizon"}
 	timedBefore := map[string]uint64{}
 
 	for _, step := range steps {
@@ -205,6 +205,83 @@ func TestPrunePassReportsWhatItReclaimed(t *testing.T) {
 			testutil.ToFloat64(retainedFromHeight.WithLabelValues(c.table)), "%s: the oldest partition left", c.table)
 		require.Zero(t, testutil.ToFloat64(reclaimOverdue.WithLabelValues(c.table)), "%s: the pass kept up", c.table)
 	}
+}
+
+// The horizon gauges are set at the end of every pass from one catalog read, whatever failed before
+// it. A pass whose steps all fail leaves a due body partition in place and reports it overdue; a
+// pass whose catalog read fails counts that and leaves the gauges as they were. Sequential: it
+// reads process-wide metrics.
+func TestPrunePassReportsTheHorizonsWhateverFails(t *testing.T) {
+	s, ctx := newTestStore(t)
+
+	tx := mkTx(t, 1, 5_000)
+	_, err := s.Create(ctx, tx, carryTestHeight)
+	require.NoError(t, err)
+
+	// A stamped tx_mined partition 0, long past due at the pass height.
+	mined := mkTx(t, 1, 5_001)
+	_, err = s.Create(ctx, mined, 100, utxo.WithMinedBlockInfo(
+		utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 100, OnLongestChain: true}))
+	require.NoError(t, err)
+	stampThrough(t, s, ctx, 0, map[uint32]uint32{100: 1})
+
+	var stampedAt int32
+	require.NoError(t, s.pool.QueryRow(ctx, `SELECT stamped_at FROM tx_mined_stamped WHERE window_start = 0`).Scan(&stampedAt))
+
+	// Ten blocks past the height at which the body partition holding tx is due to drop.
+	window := uint32(carryTestHeight / TxBodyPartitionBlocks)
+	height := (window+1)*TxBodyPartitionBlocks + s.bodyRetention + 9
+
+	oldest := oldestPartition(t, s, ctx, "^tx_body_w[0-9]+$") * TxBodyPartitionBlocks
+	wantOverdue := overdueBlocks(height-s.bodyRetention, oldest+TxBodyPartitionBlocks)
+	require.GreaterOrEqual(t, wantOverdue, uint32(10))
+
+	errorsOf := func(step string) float64 { return testutil.ToFloat64(pruneStepErrors.WithLabelValues(step)) }
+	bodiesBefore, containmentBefore, horizonBefore := errorsOf("bodies"), errorsOf("containment"), errorsOf("horizon")
+
+	retainedFromHeight.WithLabelValues("tx_body").Set(1)
+	reclaimOverdue.WithLabelValues("tx_body").Set(0)
+	reclaimOverdue.WithLabelValues("tx_mined").Set(0)
+
+	// This store holds no conflict_children partition, so that table reports nothing overdue and
+	// no first height.
+	require.Empty(t, partitionNames(t, s, ctx, "^conflict_children_[0-9]+$"))
+	retainedFromHeight.WithLabelValues("conflict_children").Set(7)
+	reclaimOverdue.WithLabelValues("conflict_children").Set(5)
+
+	svc, err := s.GetPrunerService()
+	require.NoError(t, err)
+
+	// A cancelled pass: every step fails at its first statement, the body carry and the tx_mined
+	// listing included.
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+
+	_, err = svc.Prune(cancelled, height, "deadbeef")
+	require.Error(t, err)
+	require.Equal(t, bodiesBefore+1, errorsOf("bodies"))
+	require.Equal(t, containmentBefore+1, errorsOf("containment"))
+	require.Equal(t, horizonBefore, errorsOf("horizon"), "the catalog read ran on its own context")
+	require.True(t, bodyWindowExists(t, s, ctx, carryTestHeight), "nothing was dropped")
+	require.Equal(t, float64(oldest), testutil.ToFloat64(retainedFromHeight.WithLabelValues("tx_body")))
+	require.Equal(t, float64(wantOverdue), testutil.ToFloat64(reclaimOverdue.WithLabelValues("tx_body")),
+		"the backlog shows while the steps keep failing")
+	require.Equal(t, float64(overdueBlocks(height, uint32(stampedAt)+s.undoMaxLife())), //nolint:gosec // a height
+		testutil.ToFloat64(reclaimOverdue.WithLabelValues("tx_mined")))
+	require.Zero(t, testutil.ToFloat64(reclaimOverdue.WithLabelValues("conflict_children")))
+	require.False(t, retainedFromHeight.DeleteLabelValues("conflict_children"), "no partition, no first height")
+
+	// A pass whose catalog read fails too: counted under its own step, the gauges left as they were.
+	s.pool.Close()
+
+	retainedFromHeight.WithLabelValues("tx_body").Set(1)
+	reclaimOverdue.WithLabelValues("tx_body").Set(2)
+
+	_, err = svc.Prune(ctx, height+1, "deadbeef")
+	require.Error(t, err)
+	require.Equal(t, horizonBefore+1, errorsOf("horizon"))
+	require.Equal(t, float64(1), testutil.ToFloat64(retainedFromHeight.WithLabelValues("tx_body")))
+	require.Equal(t, float64(2), testutil.ToFloat64(reclaimOverdue.WithLabelValues("tx_body")))
 }
 
 // partitionNames lists the tables whose name matches pattern.
@@ -265,59 +342,39 @@ func histogramCount(t *testing.T, o prometheus.Observer) uint64 {
 	return m.GetHistogram().GetSampleCount()
 }
 
-// A partition is overdue from its due height on, by one block at that height and one more for
-// every block after; before it, zero. The table's horizon gauge is the partition's first height.
-func TestObserveRetention(t *testing.T) {
-	const table = "test_table"
+// A table's oldest partition is overdue from the height its drop rule makes it due, by one block at
+// that height and one more for every block after; before it, zero. The rules are the drop
+// functions', and the tables retain-indefinitely keeps are never overdue.
+func TestReclaimStanding(t *testing.T) {
+	s := &Store{bodyRetention: 288, journalRetention: 288}
+	keeping := &Store{bodyRetention: 288, journalRetention: 288, retainIndefinitely: true}
+	stamped := tableHorizon{oldest: 3, stamped: true, stampedAt: 1_200} // due at 1,200 + 576
 
 	for _, c := range []struct {
-		name                     string
-		oldest, width, reclaimAt uint32
-		wantFrom, wantOverdue    float64
+		name          string
+		store         *Store
+		table         string
+		h             tableHorizon
+		height        uint32
+		from, overdue uint32
 	}{
-		{"not yet due", 2, 48, 143, 96, 0},
-		{"due this block and still there", 2, 48, 144, 96, 1},
-		{"left behind for 56 more blocks", 2, 48, 200, 96, 57},
-		{"journal partition, retention already taken off", 3474, 288, 1_000_224, 1_000_512, 0},
+		{"body below its retention", s, "tx_body", tableHorizon{oldest: 0}, 100, 0, 0},
+		{"body not yet due", s, "tx_body", tableHorizon{oldest: 2}, 431, 96, 0},
+		{"body due this block", s, "tx_body", tableHorizon{oldest: 2}, 432, 96, 1},
+		{"body 56 blocks late", s, "tx_body", tableHorizon{oldest: 2}, 488, 96, 57},
+		{"journal not yet due", s, "spend_journal", tableHorizon{oldest: 3474}, 1_001_087, 1_000_512, 0},
+		{"journal due this block", s, "spend_journal", tableHorizon{oldest: 3474}, 1_001_088, 1_000_512, 1},
+		{"conflict leaves follow the journal", s, "conflict_children", tableHorizon{oldest: 3474}, 1_001_097, 1_000_512, 10},
+		{"journal kept on request", keeping, "spend_journal", tableHorizon{oldest: 3474}, 2_000_000, 1_000_512, 0},
+		{"containment unstamped", s, "tx_mined", tableHorizon{oldest: 3}, 5_000, 864, 0},
+		{"containment stamped, not yet due", s, "tx_mined", stamped, 1_775, 864, 0},
+		{"containment due this block", s, "tx_mined", stamped, 1_776, 864, 1},
+		{"containment ten blocks late", s, "tx_mined", stamped, 1_785, 864, 10},
+		{"containment kept on request", keeping, "tx_mined", stamped, 5_000, 864, 0},
 	} {
-		t.Run(c.name, func(t *testing.T) {
-			observeRetention(table, c.oldest, c.width, c.reclaimAt)
-
-			require.Equal(t, c.wantFrom, testutil.ToFloat64(retainedFromHeight.WithLabelValues(table)))
-			require.Equal(t, c.wantOverdue, testutil.ToFloat64(reclaimOverdue.WithLabelValues(table)))
-		})
-	}
-}
-
-// The journal parents' horizons come from the pass's own listing less what it dropped, each parent
-// on its own, so a pass that stopped partway reports the leaf it stopped at, and one that dropped
-// every listed leaf of a parent reports the cutoff.
-func TestOldestJournalLeafLeftAfterADropPass(t *testing.T) {
-	leaves := []leafState{
-		{parent: "spend_journal", name: "spend_journal_4", leaf: 4},
-		{parent: "conflict_children", name: "conflict_children_4", leaf: 4},
-		{parent: "spend_journal", name: "spend_journal_5", leaf: 5},
-		{parent: "conflict_children", name: "conflict_children_6", leaf: 6},
-	}
-
-	for _, c := range []struct {
-		name   string
-		parent string
-		gone   []string
-		want   uint32
-	}{
-		{"nothing dropped", "spend_journal", nil, 4},
-		{"stopped after the oldest", "spend_journal", []string{"spend_journal_4"}, 5},
-		{"the other parent's drop does not count", "conflict_children", []string{"spend_journal_4"}, 4},
-		{"conflict leaves are judged on their own", "conflict_children", []string{"conflict_children_4"}, 6},
-		{"every listed leaf dropped", "spend_journal", []string{"spend_journal_4", "spend_journal_5"}, 7},
-	} {
-		gone := map[string]bool{}
-		for _, name := range c.gone {
-			gone[name] = true
-		}
-
-		require.Equal(t, c.want, oldestJournalLeafLeft(leaves, c.parent, gone, 7), c.name)
+		from, overdue := c.store.reclaimStanding(c.table, c.h, c.height)
+		require.Equal(t, c.from, from, c.name)
+		require.Equal(t, c.overdue, overdue, c.name)
 	}
 }
 
