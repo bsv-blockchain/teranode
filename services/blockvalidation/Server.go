@@ -2876,7 +2876,7 @@ func (u *Server) settleValidatedBlock(blockchainClient blockchain.ClientI, hash 
 	u.promoteChildrenOfNewTip(blockchainClient, hash, err)
 
 	// The tip may have moved, and with it the pruner: keep the subtree files that landed since.
-	u.retryQueuedSubtreeKeeps(context.Background())
+	u.retryQueuedSubtreeKeepsInBackground()
 }
 
 // promoteChildrenOfNewTip runs when any validation of a block ends, while its children are still

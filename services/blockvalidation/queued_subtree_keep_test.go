@@ -2,9 +2,12 @@ package blockvalidation
 
 import (
 	"context"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
@@ -13,7 +16,7 @@ import (
 
 // TestQueuedBlockKeepsItsSubtreeFiles pins that a node far behind keeps a queued block's subtree
 // files until it validates that block, whether they landed before or after the block was queued,
-// and that a peer's claimed height cannot keep them past what the queue can hold.
+// and whatever height the peer claimed for the block.
 func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 	const (
 		// The incident: the node's tip was 396 when block 417's subtree arrived, so the subtree
@@ -23,7 +26,6 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		retention    = uint32(10)
 		safetyWindow = uint32(10)
 		arrivalDAH   = tip + retention
-		keptDAH      = blockHeight + retention
 		workers      = 4
 		// Blocks 397 to 416 wait in the queue ahead of block 417, as they did on the lagging node.
 		queuedAhead = blockHeight - tip - 1
@@ -41,14 +43,18 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		storedAfterQueue bool
 		// leftQueue takes the block off the queue before the files land.
 		leftQueue bool
-		permanent bool
-		wantDAH   uint32
+		// bestHeightFails fails the first best-height read, and another block's validation ends.
+		bestHeightFails bool
+		permanent       bool
+		wantDAH         uint32
 	}{
-		{name: "files stored before the block is queued", claimedHeight: blockHeight, wantDAH: keptDAH},
-		{name: "files stored after the block is queued", claimedHeight: blockHeight, storedAfterQueue: true, wantDAH: keptDAH},
+		{name: "files stored before the block is queued", claimedHeight: blockHeight, wantDAH: reachDAH},
+		{name: "files stored after the block is queued", claimedHeight: blockHeight, storedAfterQueue: true, wantDAH: reachDAH},
+		{name: "a failed best-height read is tried again", claimedHeight: blockHeight, bestHeightFails: true, wantDAH: reachDAH},
 		{name: "a block that left the queue keeps nothing more", claimedHeight: blockHeight, storedAfterQueue: true, leftQueue: true, wantDAH: arrivalDAH},
-		{name: "a claimed height of 0 counts from what the queue can hold", claimedHeight: 0, wantDAH: reachDAH},
-		{name: "a claimed height past what the queue can hold is held to it", claimedHeight: 1_000_000, wantDAH: reachDAH},
+		{name: "a claimed height of 0 is not trusted", claimedHeight: 0, wantDAH: reachDAH},
+		{name: "a claimed height below the true one is not trusted", claimedHeight: 1, wantDAH: reachDAH},
+		{name: "a claimed height past what the queue can hold is not trusted", claimedHeight: 1_000_000, wantDAH: reachDAH},
 		{name: "a permanent file stays permanent", claimedHeight: blockHeight, permanent: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -59,7 +65,13 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 			s.settings.GlobalBlockHeightRetention = retention
 			s.settings.SubtreeValidation.BlockHeightRetentionAdjustment = 0
 			s.settings.BlockValidation.MaxParallelForks = workers
-			s.blockchainClient = bestHeightClient{ClientI: s.blockchainClient, height: tip}
+
+			chain := &failingBestHeightClient{bestHeightClient: bestHeightClient{ClientI: s.blockchainClient, height: tip}}
+			if tt.bestHeightFails {
+				chain.failures.Store(1)
+			}
+
+			s.blockchainClient = chain
 
 			fileStore, deletions := realSubtreeStore(t, s.logger, s.settings)
 			s.subtreeStore = fileStore
@@ -90,15 +102,22 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 			s.queueFetchedBlock(ctx, processBlockFound{hash: block.Hash(), baseURL: waitTestPeer}, block)
 			require.True(t, s.blockPriorityQueue.Contains(*block.Hash()), "setup: the block must be queued")
 
-			if tt.storedAfterQueue {
+			if tt.storedAfterQueue || tt.bestHeightFails {
 				if tt.leftQueue {
 					s.blockPriorityQueue.Clear()
 				}
 
-				storeFiles()
+				if tt.storedAfterQueue {
+					storeFiles()
+				}
 
 				otherBlock := chainhash.HashH([]byte("a block validated meanwhile"))
 				s.settleValidatedBlock(s.blockchainClient, &otherBlock, nil)
+
+				// The retry runs in the background; it is done once it has nothing left to keep.
+				require.Eventually(t, func() bool {
+					return len(s.queuedKeeps.snapshot()) == 0 && !s.queuedKeeps.retrying.Load()
+				}, 10*time.Second, 10*time.Millisecond)
 			}
 
 			scheduled, _, err := deletions.ListScheduledBlobDeletions(ctx, &blockchainsql.ListFilters{Limit: 10})
@@ -129,4 +148,18 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 			require.Empty(t, due, "the pruner must not delete a queued block's subtree files before the node reaches it")
 		})
 	}
+}
+
+// failingBestHeightClient fails as many best-height reads as failures holds, then answers.
+type failingBestHeightClient struct {
+	bestHeightClient
+	failures atomic.Int32
+}
+
+func (c *failingBestHeightClient) GetBestHeightAndTime(ctx context.Context) (uint32, uint32, error) {
+	if c.failures.Add(-1) >= 0 {
+		return 0, 0, errors.NewServiceError("best height unavailable")
+	}
+
+	return c.bestHeightClient.GetBestHeightAndTime(ctx)
 }

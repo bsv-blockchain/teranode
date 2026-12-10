@@ -14,9 +14,9 @@ import (
 // A subtree's files are stamped, when they arrive, with the node's own tip plus retention, and the
 // pruner deletes them a safety window after that. A node further behind than the two together
 // deletes a subtree before it reaches the block that holds it. So queueing a block moves its
-// subtree files' deletion to the block's height plus retention. A subtree whose validated file
-// lands after its block was queued is moved each time a block's validation ends
-// (settleValidatedBlock), until the block leaves the queue.
+// subtree files' deletion to the highest height the queue can reach plus retention. A subtree
+// whose validated file lands after its block was queued is moved in the background each time a
+// block's validation ends (settleValidatedBlock), until the block leaves the queue.
 
 // queuedSubtreeFileTypes are the subtree store files, written with a delete-at height, that a
 // block's validation and its mined marking can read.
@@ -29,8 +29,8 @@ var queuedSubtreeFileTypes = []fileformat.FileType{
 	fileformat.FileTypeSubtreeConflicting,
 }
 
-// queuedSubtreeKeep is a queued block's delete-at height and its subtrees still without a
-// validated subtree file.
+// queuedSubtreeKeep is a queued block's delete-at height, 0 until the best height could be read,
+// and its subtrees still to keep.
 type queuedSubtreeKeep struct {
 	dah      uint32
 	subtrees []chainhash.Hash
@@ -45,11 +45,11 @@ type queuedSubtreeKeeps struct {
 }
 
 // set records the block's subtrees still to keep, and forgets the block when there are none.
-func (k *queuedSubtreeKeeps) set(blockHash chainhash.Hash, dah uint32, subtrees []chainhash.Hash) {
+func (k *queuedSubtreeKeeps) set(blockHash chainhash.Hash, keep queuedSubtreeKeep) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 
-	if len(subtrees) == 0 {
+	if len(keep.subtrees) == 0 {
 		delete(k.blocks, blockHash)
 
 		return
@@ -59,7 +59,7 @@ func (k *queuedSubtreeKeeps) set(blockHash chainhash.Hash, dah uint32, subtrees 
 		k.blocks = make(map[chainhash.Hash]queuedSubtreeKeep)
 	}
 
-	k.blocks[blockHash] = queuedSubtreeKeep{dah: dah, subtrees: subtrees}
+	k.blocks[blockHash] = keep
 }
 
 func (k *queuedSubtreeKeeps) snapshot() map[chainhash.Hash]queuedSubtreeKeep {
@@ -75,8 +75,9 @@ func (k *queuedSubtreeKeeps) snapshot() map[chainhash.Hash]queuedSubtreeKeep {
 }
 
 // keepQueuedBlockSubtrees runs once a block is queued. It moves the deletion of the block's subtree
-// files to the block's height plus retention, never earlier, and remembers the subtrees whose
-// validated file is not there yet. A failure is logged: the block is queued either way.
+// files to the height the queue can reach plus retention, never earlier, and remembers the
+// subtrees whose validated file is not there yet. A failure is logged: the block is queued either
+// way, and what is left is tried again when a block's validation ends.
 func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block) {
 	if u.subtreeStore == nil || len(block.Subtrees) == 0 {
 		return
@@ -84,15 +85,6 @@ func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block
 
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), keepSubtreeFilesTimeout)
 	defer cancel()
-
-	bestHeight, _, err := u.blockchainClient.GetBestHeightAndTime(ctx)
-	if err != nil {
-		u.logger.Warnf("[keepQueuedBlockSubtrees][%s] could not keep the queued block's subtree files: failed to get the best height: %v", block.Hash().String(), err)
-
-		return
-	}
-
-	dah := u.queuedBlockHeight(block.Height, bestHeight) + u.settings.GetSubtreeValidationBlockHeightRetention()
 
 	subtrees := make([]chainhash.Hash, 0, len(block.Subtrees))
 
@@ -102,58 +94,74 @@ func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block
 		}
 	}
 
-	u.queuedKeeps.set(*block.Hash(), dah, u.keepSubtreeFilesUntil(ctx, block.Hash(), subtrees, dah))
+	u.keepQueuedSubtrees(ctx, block.Hash(), queuedSubtreeKeep{subtrees: subtrees})
 }
 
-// queuedBlockHeight is the height a queued block's subtree files are kept for. The height in a
-// fetched block is the peer's claim, unchecked until validation, and may be 0. It is held to the
-// highest height the queue can reach: the best height plus every queued block and every block a
-// worker is validating. So a false claim keeps files no longer than the furthest block the queue
-// could hold.
-func (u *Server) queuedBlockHeight(claimed, bestHeight uint32) uint32 {
+// keepQueuedSubtrees keeps a queued block's subtrees, first fixing its delete-at height if it has
+// none yet, and records what is left to keep.
+func (u *Server) keepQueuedSubtrees(ctx context.Context, blockHash *chainhash.Hash, keep queuedSubtreeKeep) {
+	if keep.dah == 0 {
+		bestHeight, _, err := u.blockchainClient.GetBestHeightAndTime(ctx)
+		if err != nil {
+			u.logger.Warnf("[keepQueuedBlockSubtrees][%s] could not keep the queued block's subtree files yet: failed to get the best height: %v", blockHash.String(), err)
+			u.queuedKeeps.set(*blockHash, keep)
+
+			return
+		}
+
+		keep.dah = u.queueReach(bestHeight) + u.settings.GetSubtreeValidationBlockHeightRetention()
+	}
+
+	keep.subtrees = u.keepSubtreeFilesUntil(ctx, blockHash, keep.subtrees, keep.dah)
+	u.queuedKeeps.set(*blockHash, keep)
+}
+
+// queueReach is the highest height a queued block can have: the best height plus every queued
+// block and every block a worker is validating. A queued block's own height is the peer's claim,
+// unchecked until validation, so its files are kept until the queue's reach instead.
+func (u *Server) queueReach(bestHeight uint32) uint32 {
 	workers := u.settings.BlockValidation.MaxParallelForks
 	if workers <= 0 {
 		workers = 4
 	}
 
-	inFlight := u.blockPriorityQueue.Size() + workers
-	if inFlight < 0 {
-		inFlight = 0
-	}
-
-	reach := uint64(bestHeight) + uint64(inFlight)
+	reach := uint64(bestHeight) + uint64(u.blockPriorityQueue.Size()) + uint64(workers)
 	if reach > uint64(^uint32(0)) {
 		reach = uint64(^uint32(0))
 	}
 
-	if claimed == 0 || uint64(claimed) > reach {
-		return uint32(reach) // #nosec G115 -- capped to the uint32 range above
-	}
-
-	return claimed
+	return uint32(reach) // #nosec G115 -- capped to the uint32 range above
 }
 
-// retryQueuedSubtreeKeeps runs each time a validation ends. For every queued block with subtrees
-// still to keep, it moves the deletion of those whose validated file has landed since, and forgets
-// a block that is no longer queued or being validated. Only one runs at a time; a skipped run is
-// made up by the next validation.
-func (u *Server) retryQueuedSubtreeKeeps(ctx context.Context) {
+// retryQueuedSubtreeKeepsInBackground starts retryQueuedSubtreeKeeps unless one is already
+// running, so a block's validation never waits on it. A skipped run is made up by the next one.
+func (u *Server) retryQueuedSubtreeKeepsInBackground() {
 	if u.subtreeStore == nil || !u.queuedKeeps.retrying.CompareAndSwap(false, true) {
 		return
 	}
-	defer u.queuedKeeps.retrying.Store(false)
 
-	ctx, cancel := context.WithTimeout(ctx, keepSubtreeFilesTimeout)
-	defer cancel()
+	go func() {
+		defer u.queuedKeeps.retrying.Store(false)
 
+		ctx, cancel := context.WithTimeout(context.Background(), keepSubtreeFilesTimeout)
+		defer cancel()
+
+		u.retryQueuedSubtreeKeeps(ctx)
+	}()
+}
+
+// retryQueuedSubtreeKeeps keeps, for every queued block with subtrees still to keep, those whose
+// validated file has landed since, and forgets a block that is no longer queued, fetching or being
+// validated.
+func (u *Server) retryQueuedSubtreeKeeps(ctx context.Context) {
 	for blockHash, keep := range u.queuedKeeps.snapshot() {
 		if !u.isBlockInFlight(&blockHash) {
-			u.queuedKeeps.set(blockHash, keep.dah, nil)
+			u.queuedKeeps.set(blockHash, queuedSubtreeKeep{})
 
 			continue
 		}
 
-		u.queuedKeeps.set(blockHash, keep.dah, u.keepSubtreeFilesUntil(ctx, &blockHash, keep.subtrees, keep.dah))
+		u.keepQueuedSubtrees(ctx, &blockHash, keep)
 	}
 }
 
