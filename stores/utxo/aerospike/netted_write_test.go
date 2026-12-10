@@ -2125,6 +2125,7 @@ func TestNettedListWriteRefusedByAnAbandonedRecord(t *testing.T) {
 			wRec, aErr := client.Get(nil, wKey, fields.DeleteAtHeight.String())
 			require.NoError(t, aErr)
 			require.NotNil(t, wRec.Bins[fields.DeleteAtHeight.String()], "a conflicting W gets a delete height, so the pruner removes it")
+
 		})
 	}
 }
@@ -2156,6 +2157,12 @@ func TestSettleUnfinishedKillPoints(t *testing.T) {
 
 			if stop == 1 {
 				requireSpender(t, store, s.q, 0, s.t, 0)
+
+				qKey, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), s.q.TxIDChainHash()[:])
+				require.NoError(t, err)
+				qRec, aErr := client.Get(nil, qKey, fields.ConflictingChildren.String())
+				require.NoError(t, aErr)
+				require.Nil(t, qRec.Bins[fields.ConflictingChildren.String()], "the parents are updated after the mark")
 			} else {
 				requireUnspent(t, store, s.q, 0)
 			}
@@ -2188,13 +2195,19 @@ func TestSettleUnfinishedKillPoints(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, md.Conflicting)
 		requireSpender(t, store, s.q, 0, s.t, 0)
+
+		qKey, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), s.q.TxIDChainHash()[:])
+		require.NoError(t, err)
+		qRec, aErr := client.Get(nil, qKey, fields.ConflictingChildren.String())
+		require.NoError(t, aErr)
+		require.Nil(t, qRec.Bins[fields.ConflictingChildren.String()], "a parent of a finished T lists no conflicting child")
 	})
 }
 
 // abandoned is the case abandonedRecordScenario builds: W of a block that stopped part way holds
 // x:0, and T of a later block, refused at x:0, has its own record unfinished.
 type abandoned struct {
-	x, p, w, q, t *bt.Tx
+	x, r, p, w, q, t *bt.Tx
 }
 
 // abandonedRecordScenario writes block F's list R, P, W (W spends P:0 and x:0) through a write that
@@ -2244,7 +2257,7 @@ func abandonedRecordScenario(t *testing.T, client *uaerospike.Client, store *ter
 	require.True(t, errors.Is(spends[1].Err, errors.ErrSpent), "x:0 is refused as spent by W: %v", spends[1].Err)
 	requireSpender(t, store, q, 0, tx, 0)
 
-	return abandoned{x: x, p: p, w: w, q: q, t: tx}
+	return abandoned{x: x, r: r, p: p, w: w, q: q, t: tx}
 }
 
 // requireSettled checks that T is conflicting, finished, and owns no output, and that W still holds x:0.
@@ -2258,6 +2271,18 @@ func requireSettled(t *testing.T, client *uaerospike.Client, store *teranode_aer
 	require.True(t, md.Conflicting)
 	requireUnspent(t, store, s.q, 0)
 	requireSpender(t, store, s.x, 0, s.w, 1)
+
+	key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), s.t.TxIDChainHash()[:])
+	require.NoError(t, err)
+	rec, aErr := client.Get(nil, key, fields.DeleteAtHeight.String(), fields.ConflictingChildren.String())
+	require.NoError(t, aErr)
+	require.NotNil(t, rec.Bins[fields.DeleteAtHeight.String()], "a settled T gets a delete height, so the pruner removes it if M is never mined")
+
+	qKey, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), s.q.TxIDChainHash()[:])
+	require.NoError(t, err)
+	qRec, aErr := client.Get(nil, qKey, fields.ConflictingChildren.String())
+	require.NoError(t, aErr)
+	require.Contains(t, qRec.Bins[fields.ConflictingChildren.String()], s.t.TxIDChainHash().CloneBytes(), "the parent lists T as a conflicting child")
 }
 
 // nettedOutside is an outside parent with one output, made distinct by lock.

@@ -673,7 +673,8 @@ func (s *Store) FinishFoundUnfinished(ctx context.Context, _ *bt.Tx, txid chainh
 // call carries on from:
 //  1. the setConflicting script, filtered to apply only while the record is still unfinished. It
 //     also stamps the delete height. A finish refuses a conflicting record, so from here the record
-//     is never finished as valid;
+//     is never finished as valid. The parents then list tx as a conflicting child, as SetConflicting
+//     does; a settle carried on repeats that;
 //  2. the reversal of every spend tx owns, under the unspend's ownership check, so the conflicting
 //     record owns no output, as on main;
 //  3. the clear of the creating bin, filtered on the conflicting flag.
@@ -691,7 +692,7 @@ func (s *Store) SettleUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash.
 	}
 
 	if !conflicting {
-		marked, err := s.markUnfinishedConflicting(ctx, tx, txid)
+		marked, err := s.markUnfinishedConflicting(ctx, txid)
 		if err != nil {
 			return false, err
 		}
@@ -712,6 +713,11 @@ func (s *Store) SettleUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash.
 	}
 
 	if err := s.settleStep(txid, 1); err != nil {
+		return false, err
+	}
+
+	// A settle carried on after a stop repeats the parents' update, which adds T only once.
+	if err := s.updateParentConflictingChildren(tx); err != nil {
 		return false, err
 	}
 
@@ -752,13 +758,9 @@ func (s *Store) readSettleState(txid chainhash.Hash) (creating, conflicting bool
 	return creating, conflicting, nil
 }
 
-// markUnfinishedConflicting is step 1 of SettleUnfinished: SetConflicting's writes for one record,
-// the script filtered on the record still being unfinished. marked is false when the filter left it.
-func (s *Store) markUnfinishedConflicting(ctx context.Context, tx *bt.Tx, txid chainhash.Hash) (marked bool, err error) {
-	if err := s.updateParentConflictingChildren(tx); err != nil {
-		return false, err
-	}
-
+// markUnfinishedConflicting is step 1 of SettleUnfinished: SetConflicting's script for one record,
+// filtered on the record still being unfinished. marked is false when the filter left it.
+func (s *Store) markUnfinishedConflicting(ctx context.Context, txid chainhash.Hash) (marked bool, err error) {
 	key, aErr := aerospike.NewKey(s.namespace, s.setName, txid[:])
 	if aErr != nil {
 		return false, errors.NewProcessingError("[SettleUnfinished] key for %s", txid, aErr)
@@ -790,6 +792,10 @@ func (s *Store) markUnfinishedConflicting(ctx context.Context, tx *bt.Tx, txid c
 
 	if batchErr != nil {
 		return false, errors.NewStorageError("[SettleUnfinished] marking %s conflicting failed", txid, batchErr)
+	}
+
+	if err := s.propagateConflictingDAHSignals([]aerospike.BatchRecordIfc{record}, []*chainhash.Hash{&txid}, s.GetBlockHeight()); err != nil {
+		return false, err
 	}
 
 	return true, nil

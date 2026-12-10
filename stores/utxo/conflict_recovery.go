@@ -609,7 +609,7 @@ func conflictGetSpend(ctx context.Context, s Store, sp *Spend) (*SpendResponse, 
 	}
 
 	parent, err := s.Get(ctx, sp.TxID, fields.Creating)
-	if err != nil || !parent.Creating {
+	if err != nil || parent == nil || !parent.Creating {
 		return response, nil //nolint:nilerr // a parent that cannot be read stays not found
 	}
 

@@ -1529,11 +1529,16 @@ func TestValidator_CreateConflicting_UnfinishedRecordOnAerospike(t *testing.T) {
 		conflictingParent bool
 		// unfinishedWinner: the double spend is itself an unfinished record, of a list that stopped.
 		unfinishedWinner bool
+		// marked: a settle stopped after its mark, and nothing else spends the input. outsideBlock:
+		// the transaction is submitted outside a block.
+		marked, outsideBlock bool
 	}{
 		{name: "a finished double spend holds the input"},
 		{name: "an unfinished double spend holds the input", unfinishedWinner: true},
 		{name: "the record holds its input and its parent turned conflicting", holds: true},
 		{name: "the record holds nothing and its parent is conflicting", conflictingParent: true},
+		{name: "a settle stopped after its mark, carried on in a block", marked: true},
+		{name: "a settle stopped after its mark, carried on outside a block", marked: true, outsideBlock: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -1593,6 +1598,9 @@ func TestValidator_CreateConflicting_UnfinishedRecordOnAerospike(t *testing.T) {
 			case tc.conflictingParent:
 				_, _, err = db.SetConflicting(ctx, []chainhash.Hash{*parent.TxIDChainHash()}, true)
 				require.NoError(t, err)
+			case tc.marked:
+				_, _, err = db.SetConflicting(ctx, []chainhash.Hash{*tx.TxIDChainHash()}, true)
+				require.NoError(t, err)
 			case tc.unfinishedWinner:
 				_, err = db.CreateUnfinished(ctx, other, height)
 				require.NoError(t, err)
@@ -1607,7 +1615,7 @@ func TestValidator_CreateConflicting_UnfinishedRecordOnAerospike(t *testing.T) {
 			v, err := New(ctx, ulogger.TestLogger{}, tSettings, store, nil, nil, nil, nil, nil)
 			require.NoError(t, err)
 
-			_, err = v.(*Validator).validateInternal(ctx, tx, height, &Options{CreateConflicting: true})
+			_, err = v.(*Validator).validateInternal(ctx, tx, height, &Options{CreateConflicting: !tc.outsideBlock})
 			require.True(t, errors.Is(err, errors.ErrTxConflicting), "got %v", err)
 
 			md, err := db.Get(ctx, tx.TxIDChainHash(), fields.Creating, fields.Conflicting)
@@ -1621,7 +1629,7 @@ func TestValidator_CreateConflicting_UnfinishedRecordOnAerospike(t *testing.T) {
 			resp, err := db.GetSpend(ctx, txSpends[0])
 			require.NoError(t, err)
 
-			if tc.conflictingParent || tc.holds {
+			if tc.conflictingParent || tc.holds || tc.marked {
 				require.Nil(t, resp.SpendingData, "the settle gives the parent output back")
 
 				return

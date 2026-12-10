@@ -1370,6 +1370,24 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 				return nil, errors.NewProcessingError("[Validate][%s] tx already exists in store and cannot be answered", txID, err)
 			}
 
+			// A record marked conflicting while still unfinished is being settled
+			// (utxo.SettleRefusedUnfinished), and this call's spends landed for it. The settle is
+			// carried on, which gives every spend back, so a conflicting record owns no output.
+			if txMetaData.Creating && txMetaData.Conflicting {
+				ok, settleErr := utxo.SettleRefusedUnfinished(decoupledCtx, v.utxoStore, tx)
+				if settleErr != nil {
+					return nil, errors.NewProcessingError("[Validate][%s] carrying on the settle of the tx's unfinished record failed", txID, settleErr)
+				}
+
+				if !ok {
+					return nil, errors.NewProcessingError("[Validate][%s] the tx's unfinished record was not settled", txID)
+				}
+
+				txMetaData.Creating = false
+
+				return txMetaData, errors.NewTxConflictingError("[Validate][%s] tx is conflicting (already exists)", txID)
+			}
+
 			// The transaction is already durably present; a resubmit is an
 			// idempotent success and must not mutate lock state. It does not
 			// re-drive the block-assembly handoff.
@@ -1394,27 +1412,6 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 			// the next block-assembly start restores the LOCK STATE for all of them
 			// (the record itself is intact on every cause listed above) — so the
 			// state is counted and logged rather than answered differently.
-			// A settle that stopped part way (utxo.SettleRefusedUnfinished): the record is marked
-			// conflicting and still unfinished, so this call's spends landed for a conflicting
-			// transaction. In a block the settle is carried on, which gives them back; elsewhere the
-			// transaction is refused, as any double spend is.
-			if txMetaData.Creating && txMetaData.Conflicting {
-				if validationOptions.CreateConflicting {
-					ok, settleErr := utxo.SettleRefusedUnfinished(decoupledCtx, v.utxoStore, tx)
-					if settleErr != nil {
-						return nil, errors.NewProcessingError("[Validate][%s] carrying on the settle of the tx's unfinished record failed", txID, settleErr)
-					}
-
-					if !ok {
-						return nil, errors.NewProcessingError("[Validate][%s] the tx's unfinished record was not settled", txID)
-					}
-
-					txMetaData.Creating = false
-				}
-
-				return txMetaData, errors.NewTxConflictingError("[Validate][%s] tx is conflicting (already exists)", txID)
-			}
-
 			if txMetaData.Locked && len(txMetaData.BlockIDs) == 0 && !txMetaData.Conflicting {
 				prometheusValidatorExistingTxLockedUnmined.Inc()
 
