@@ -401,6 +401,44 @@ func TestRetainChargesItsBudgetBeforeSpooling(t *testing.T) {
 		require.Equal(t, 1, retained.Len())
 	})
 
+	t.Run("a second copy of a block still spooling is refused", func(t *testing.T) {
+		retained := newOrphanBlocks(ulogger.TestLogger{}, memory.New(), 1024)
+
+		child, _ := newChild(0x13)
+
+		gate := make(chan struct{})
+		firstReq := testIngestRequest(child, &gatedStream{Reader: bytes.NewReader(make([]byte, 300)), gate: gate})
+		firstReq.SizeBytes = 300
+
+		done := make(chan error, 1)
+
+		go func() {
+			_, err := retained.Retain(context.Background(), firstReq)
+			done <- err
+		}()
+
+		require.Eventually(t, func() bool {
+			retained.mu.Lock()
+			defer retained.mu.Unlock()
+
+			return retained.reserved == 300
+		}, 5*time.Second, time.Millisecond)
+
+		secondReq := testIngestRequest(child, &countingStream{Reader: bytes.NewReader(make([]byte, 300))})
+		secondReq.SizeBytes = 300
+
+		kept, err := retained.Retain(context.Background(), secondReq)
+		require.NoError(t, err)
+		require.False(t, kept, "the same block must not be spooled twice at once")
+
+		close(gate)
+		require.NoError(t, <-done)
+		require.Equal(t, int64(300), retained.Bytes())
+
+		require.Len(t, retained.take(child.PrevBlock), 1)
+		require.Zero(t, retained.Bytes(), "the one retained copy must release every charged byte")
+	})
+
 	t.Run("an undeclared size cannot overrun the budget", func(t *testing.T) {
 		store := memory.New()
 		retained := newOrphanBlocks(ulogger.TestLogger{}, store, 1024)

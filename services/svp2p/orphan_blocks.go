@@ -51,6 +51,7 @@ type orphanBlocks struct {
 	// counted with bytes, so concurrent children cannot each pass a check that
 	// only one of them fits.
 	reserved int64
+	spooling map[chainhash.Hash]struct{}
 	byHash   map[chainhash.Hash]retainedBlock
 	byParent map[chainhash.Hash][]chainhash.Hash
 
@@ -70,6 +71,7 @@ func newOrphanBlocks(logger ulogger.Logger, store blob.Store, budget int64) *orp
 		logger:   logger,
 		store:    store,
 		budget:   budget,
+		spooling: make(map[chainhash.Hash]struct{}),
 		byHash:   make(map[chainhash.Hash]retainedBlock),
 		byParent: make(map[chainhash.Hash][]chainhash.Hash),
 	}
@@ -108,6 +110,10 @@ func (o *orphanBlocks) reserve(hash chainhash.Hash, declared uint64) (int64, boo
 		return 0, false
 	}
 
+	if _, dup := o.spooling[hash]; dup {
+		return 0, false
+	}
+
 	remaining := o.budget - o.bytes - o.reserved
 	if remaining <= 0 {
 		return 0, false
@@ -124,6 +130,7 @@ func (o *orphanBlocks) reserve(hash chainhash.Hash, declared uint64) (int64, boo
 	}
 
 	o.reserved += grant
+	o.spooling[hash] = struct{}{}
 
 	return grant, true
 }
@@ -149,13 +156,14 @@ func (o *orphanBlocks) Retain(ctx context.Context, req protocol.BlockIngestReque
 	// block is refused instead of retained.
 	if err := o.store.SetFromReader(ctx, hash[:], fileformat.FileTypeBlock, counted,
 		options.WithAllowOverwrite(true)); err != nil {
-		o.mu.Lock()
-		o.reserved -= grant
-		o.mu.Unlock()
-
 		if delErr := o.store.Del(ctx, hash[:], fileformat.FileTypeBlock); delErr != nil {
 			o.logger.Debugf("[svp2p] partial spool entry %s not removed: %v", hash, delErr)
 		}
+
+		o.mu.Lock()
+		o.reserved -= grant
+		delete(o.spooling, hash)
+		o.mu.Unlock()
 
 		return false, errors.NewStorageError("[svp2p] failed to spool orphan block %s", hash, err)
 	}
@@ -164,6 +172,7 @@ func (o *orphanBlocks) Retain(ctx context.Context, req protocol.BlockIngestReque
 	defer o.mu.Unlock()
 
 	o.reserved -= grant
+	delete(o.spooling, hash)
 	o.byHash[hash] = retainedBlock{
 		header:    req.Header,
 		txCount:   req.TxCount,
