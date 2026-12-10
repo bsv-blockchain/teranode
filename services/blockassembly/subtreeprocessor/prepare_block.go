@@ -44,9 +44,11 @@ func (p *preparedTxMap) failed() bool {
 // first bound to the header's merkle root, and the map is sized from the bound body, never
 // from the claimed transaction count. moveForwardBlock only takes the map for a block with
 // the same hash and subtree list, once that block has been validated and added. A block that
-// is not on the current tip, or that has no subtrees, is ignored. One block is prepared at a
-// time; a new one replaces it. A prepare that failed is replaced by the next hint for the
-// block, so block validation's retry gets another attempt.
+// has no subtrees is ignored. A block that is not on the current tip goes to prepareForkBlock
+// when the reorg fast path is on, which prepares a set for a fork reorg and ignores a block that
+// is not a competitor of the tip or a child of one; with the fast path off it is ignored. One
+// block is prepared at a time; a new one replaces it. A prepare that failed is replaced by the
+// next hint for the block, so block validation's retry gets another attempt.
 //
 // The same block hash with another subtree list does not replace a prepare until its list is
 // bound to the header: a peer can relay the honest header with a list of its own valid

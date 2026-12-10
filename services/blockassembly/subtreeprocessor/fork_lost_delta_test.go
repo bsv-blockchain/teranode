@@ -277,7 +277,7 @@ func TestForkLostDelta_CompetitorAndChildCarryTheProbe(t *testing.T) {
 	require.Same(t, competitor.lost, child.lost)
 	require.NotNil(t, child.firstMask)
 
-	taken, _ := f.stp.takePreparedFork([]*model.Block{f.block, childBlock})
+	taken, _, _ := f.stp.takePreparedFork([]*model.Block{f.block, childBlock})
 	require.Same(t, child, taken)
 
 	got := taken.lostDelta(lost, taken.txMap, 2)
@@ -354,7 +354,7 @@ func TestForkLostDelta_ARunningProbeIsChargedItsBound(t *testing.T) {
 		charged func(f *forkFixture) uint64
 	}{
 		{"taken by the reorg", func(f *forkFixture) uint64 {
-			taken, _ := f.stp.takePreparedFork([]*model.Block{f.block})
+			taken, _, _ := f.stp.takePreparedFork([]*model.Block{f.block})
 			return taken.keptLostBytes()
 		}},
 		{"let go with the slot", func(f *forkFixture) uint64 {
@@ -463,6 +463,61 @@ func TestForkLostDelta_ARunningProbeIsChargedItsBound(t *testing.T) {
 		}
 
 		require.ErrorContains(t, child.Load().err, "not enough memory")
+	})
+
+	t.Run("the child's first gate went first, the probe refuses at its own", func(t *testing.T) {
+		f := newForkFixture(t)
+		lost := f.child(t, model.GenesisBlockHeader.Hash())
+		childBlock := f.child(t, f.block.Hash())
+
+		// the probe is held after it read the tip, before it stores its bound
+		probeGate := make(chan struct{})
+		client := &blockchain.Mock{}
+		client.On("GetBlock", mock.Anything, mock.Anything).Run(func(mock.Arguments) { <-probeGate }).Return(lost, nil)
+		f.stp.blockchainClient = client
+
+		// the child is held in its first gate, after it read the probe's bound and before it cancels the probe
+		inGate := make(chan struct{})
+		childGate := make(chan struct{})
+
+		var held atomic.Bool
+
+		old := reorgMemoryStats
+		reorgMemoryStats = func() (uint64, int64) {
+			for _, e := range forkEntries(f.stp) {
+				if len(e.blocks) == 2 && held.CompareAndSwap(false, true) {
+					close(inGate)
+					<-childGate
+				}
+			}
+
+			return 0, 1 << 40
+		}
+		t.Cleanup(func() { reorgMemoryStats = old })
+
+		var closeProbe, closeChild sync.Once
+
+		defer closeProbe.Do(func() { close(probeGate) })
+		defer closeChild.Do(func() { close(childGate) })
+
+		f.stp.PrepareBlock(f.block)
+		competitor := waitForkDone(t, f.stp, 1)[0]
+		require.Zero(t, competitor.lost.gateBytes.Load(), "the probe has stored no bound yet")
+
+		f.stp.PrepareBlock(childBlock)
+		select {
+		case <-inGate:
+		case <-time.After(10 * time.Second):
+			require.FailNow(t, "the child did not reach its gate")
+		}
+
+		closeProbe.Do(func() { close(probeGate) })
+		waitLostDelta(t, competitor.lost)
+		require.ErrorContains(t, competitor.lost.err, "child's gate went before")
+		require.Zero(t, competitor.lost.gateBytes.Load(), "the refused probe holds no bound")
+
+		closeChild.Do(func() { close(childGate) })
+		require.NoError(t, waitForkDone(t, f.stp, 1)[0].err)
 	})
 
 	t.Run("let go before its gate, it stops there", func(t *testing.T) {

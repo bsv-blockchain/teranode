@@ -69,6 +69,8 @@ type reorgFastResult struct {
 	movedBack map[chainhash.Hash]bool
 	// markOnLongestChain is D2, the winners' transactions the lost block lacks.
 	markOnLongestChain []chainhash.Hash
+	// drain is the queue drain to run once the reorg has answered, against the winners.
+	drain *deferredBlockDrain
 }
 
 // fastReorgPlan is everything list A decided, read-only until the plan is applied.
@@ -94,8 +96,10 @@ func (stp *SubtreeProcessor) reorgInPlace(ctx context.Context, moveBackBlocks, m
 
 	plan, reason := stp.planFastReorg(ctx, moveBackBlocks, moveForwardBlocks, moveBackConflicting)
 	if plan == nil {
-		// the sets prepared for the winners are no use to the slow path, which allocates next
+		// the sets prepared for the winners are no use to the slow path, which allocates next: their
+		// builds are cancelled and ended first, as the take does, for a decline before the take too
 		stp.releaseForkPrepared()
+		_, _ = stp.retiredForkBytes(context.Background(), reorgGCCycles(), nil)
 		stp.declineFastPath(reason)
 
 		return nil, nil
@@ -182,7 +186,7 @@ func (stp *SubtreeProcessor) planFastReorg(ctx context.Context, moveBackBlocks, 
 
 	// A set prepared while the winners were validated is not read again below. The gate charges it all
 	// the same: the live figure is the heap the last GC found, which need not include a set built since.
-	prepared, cancelledSetBytes := stp.takePreparedFork(moveForwardBlocks)
+	prepared, cancelledSetBytes, retiredSnapshot := stp.takePreparedFork(moveForwardBlocks)
 
 	// The lost block is charged like a winner: D1 and its subtrees' nodes and inpoints grow with it.
 	setBytes := lost.TransactionCount * fastPathSetBytesPerHash
@@ -199,7 +203,7 @@ func (stp *SubtreeProcessor) planFastReorg(ctx context.Context, moveBackBlocks, 
 	// The pending set is charged twice: the flat copy of the survivors (copySurvivors) is alive while the
 	// build copies it into the new subtrees, and the old subtrees are alive until the install. A fork
 	// build past its gate is charged too, and this reorg's allocation is reserved against the next one.
-	if !stp.reserveReorgMemory(setBytes + 2*uint64(nodeCount)*fastPathBytesPerPending) {
+	if !stp.reserveReorgMemory(setBytes+2*uint64(nodeCount)*fastPathBytesPerPending, retiredSnapshot) {
 		return nil, "memory"
 	}
 
@@ -636,26 +640,19 @@ func (stp *SubtreeProcessor) applyFastReorg(ctx context.Context, plan *fastReorg
 		}()
 	}
 
-	// One drain against both blocks. The slow path drains after each step against that step's block.
-	stp.phases.count("fast_drain_queue", int(stp.QueueLength()))
-
-	if err = stp.dequeueDuringBlockMovement(plan.winners, nil, nil, true); err != nil {
-		return nil, errors.NewProcessingError("[reorgInPlace][%s] error dequeueing transactions", lost.String(), err)
-	}
-
-	stp.phases.done("fast_drain")
-
 	stp.flushDiskTxMapWriters()
 	stp.drainAndLogDiskTxMapErr("reorgBlocks_inplace_commit")
 
-	// Kept for late hand-offs of what the winners mined (recent_mined_sets.go), after the drain
-	// like the end of a slow-path step, so a failed drain leaves no set. The fast path has one set,
+	// Kept for late hand-offs of what the winners mined (recent_mined_sets.go), before the deferred
+	// drain runs. A failed post-commit drain requests a reset, and reset() clears the kept sets
+	// (clearMinedSets). The fast path has one set,
 	// the winners' union, kept once under the tip: a later reorg that moves back any forward block
 	// moves back the tip too, so the union is forgotten whenever it must be. A reorg that moves back
 	// only the tip forgets the earlier blocks' protection with it, which only falls back to the
 	// behaviour without kept sets and never drops a transaction wrongly. The earlier blocks get no
 	// entry: this call also prunes the expired sets, as each step's does.
 	stp.keepMinedSet(moveForwardBlocks[len(moveForwardBlocks)-1], plan.winners)
+	stp.protectQueuedReorgWinners(plan.winners)
 
 	stp.currentBlockHeader.Store(moveForwardBlocks[len(moveForwardBlocks)-1].Header)
 	stp.updatePrecomputedMiningData()
@@ -671,7 +668,11 @@ func (stp *SubtreeProcessor) applyFastReorg(ctx context.Context, plan *fastReorg
 	stp.phases.count("remainder", plan.survivors)
 	prometheusSubtreeProcessorReorgFastPathApplied.Inc()
 
-	return &reorgFastResult{movedBack: movedBack, markOnLongestChain: plan.delta.D2}, nil
+	// One drain against both blocks, after the reorg has answered (reorg_deferred_drain.go). The slow path
+	// drains after each step against that step's block.
+	drain := &deferredBlockDrain{drainQueue: true, transactionMap: plan.winners}
+
+	return &reorgFastResult{movedBack: movedBack, markOnLongestChain: plan.delta.D2, drain: drain}, nil
 }
 
 // copySurvivors returns effective D1, then every node that stays, in pending order, in one slice sized

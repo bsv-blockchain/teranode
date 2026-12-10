@@ -9,21 +9,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// queueIntake queues n transactions of the scenario's intake kind, ids from first, which no set holds.
-func queueIntake(sc *reorgScenario, first, n int) {
-	nodes := make([]subtreepkg.Node, n)
-	inpoints := make([]*subtreepkg.TxInpoints, n)
-
-	for i := range nodes {
-		id := kindIntake | scenarioID(first+i)
-		p := voutZeroInpoints(sc.confirmedParent(id))
-		nodes[i] = subtreepkg.Node{Hash: sc.hash(id), Fee: 200, SizeInBytes: 250}
-		inpoints[i] = &p
-	}
-
-	sc.stp.AddBatch(nodes, inpoints)
-}
-
 // queuedDuringReorg is a reorg path that has 350 transactions queued before the reorg and 100 more each
 // time a drain starts, so every drain finds something. Fifty of the first are queued twice in the same
 // drain, and each later batch repeats the last ten of the one before, which the drain before it placed;
@@ -37,13 +22,13 @@ func queuedDuringReorg(t testing.TB, parallel bool, modes *[]bool, shape *[]chai
 		reorgParallelDrain = parallel
 		queued := 350
 
-		queueIntake(sc, 0, 300)
-		queueIntake(sc, 250, 100)
+		queueIntake(t, sc, 0, 300)
+		queueIntake(t, sc, 250, 100)
 
 		reorgDrainHook = func(p bool) {
 			*modes = append(*modes, p)
 
-			queueIntake(sc, queued-10, 110)
+			queueIntake(t, sc, queued-10, 110)
 			queued += 100
 		}
 
@@ -133,7 +118,7 @@ func BenchmarkReorgDrain(b *testing.B) {
 
 				reorgParallelDrain = parallel
 
-				queueIntake(sc, 0, queued)
+				queueIntake(t, sc, 0, queued)
 
 				return sc.run(t)
 			})
@@ -141,40 +126,59 @@ func BenchmarkReorgDrain(b *testing.B) {
 	}
 }
 
-// The parallel build continues the open subtree and needs one. A drain that finds none places what
-// is queued one node at a time, as it did before the parallel drain, instead of failing the reorg.
-func TestReorgParallelDrain_StaysSequentialWithoutAnOpenSubtree(t *testing.T) {
-	sc, modes := drainWithOpenSubtree(t, func(sc *reorgScenario) { sc.stp.currentSubtree.Store(nil) })
-
-	require.NoError(t, sc.stp.dequeueDuringReorg(t.Context(), nil, nil, nil, false))
-	require.Equal(t, []bool{false}, *modes)
-	require.Zero(t, sc.stp.queue.length())
-
-	// placed, not only taken off the queue: the sequential drain logs a node it fails to add
-	placed := make(map[chainhash.Hash]struct{})
-	for _, n := range assemblyNodes(sc.stp) {
-		placed[n.Hash] = struct{}{}
+// A drain places everything queued whatever the open subtree is. Without one the parallel build cannot
+// continue it, so the drain stays sequential; a full one is chained first (rotateFullOpenSubtree).
+func TestReorgParallelDrain_PlacesWhatIsQueued(t *testing.T) {
+	tests := []struct {
+		name        string
+		prepare     func(t *testing.T, sc *reorgScenario)
+		parallel    bool
+		chainedMore int
+	}{
+		{
+			name:    "no open subtree stays sequential",
+			prepare: func(_ *testing.T, sc *reorgScenario) { sc.stp.currentSubtree.Store(nil) },
+		},
+		{
+			name: "a full open subtree is chained first",
+			prepare: func(t *testing.T, sc *reorgScenario) {
+				open := sc.stp.currentSubtree.Load()
+				for i := 0; !isFullSubtree(open); i++ {
+					require.NoError(t, open.AddSubtreeNode(subtreepkg.Node{Hash: chainhash.HashH([]byte(fmt.Sprintf("fill-%d", i))), Fee: 1, SizeInBytes: 250}))
+				}
+			},
+			parallel:    true,
+			chainedMore: 1,
+		},
 	}
 
-	for i := range 10 {
-		h := sc.hash(kindIntake | scenarioID(i))
-		require.Contains(t, placed, h, "queued tx %d is in a subtree", i)
-		require.True(t, sc.stp.GetCurrentTxMap().Exists(h), "queued tx %d is in the tx map", i)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var chainedBefore int
+
+			sc, modes := drainWithOpenSubtree(t, func(sc *reorgScenario) {
+				tt.prepare(t, sc)
+				chainedBefore = len(sc.stp.chainedSubtrees)
+			})
+
+			require.NoError(t, sc.stp.dequeueDuringReorg(t.Context(), nil, nil, nil, false))
+			require.Equal(t, []bool{tt.parallel}, *modes)
+			require.Zero(t, sc.stp.queue.length())
+			require.Len(t, sc.stp.chainedSubtrees, chainedBefore+tt.chainedMore)
+
+			// placed, not only taken off the queue: a drain logs a node it fails to add
+			placed := make(map[chainhash.Hash]struct{})
+			for _, n := range assemblyNodes(sc.stp) {
+				placed[n.Hash] = struct{}{}
+			}
+
+			for i := range 10 {
+				h := sc.hash(kindIntake | scenarioID(i))
+				require.Contains(t, placed, h, "queued tx %d is in a subtree", i)
+				require.True(t, sc.stp.GetCurrentTxMap().Exists(h), "queued tx %d is in the tx map", i)
+			}
+		})
 	}
-}
-
-// A full open subtree fails the reorg. The sequential drain would log every queued node as not added
-// and return no error, losing them without a reset.
-func TestReorgParallelDrain_FailsOnAFullOpenSubtree(t *testing.T) {
-	sc, modes := drainWithOpenSubtree(t, func(sc *reorgScenario) {
-		open := sc.stp.currentSubtree.Load()
-		for i := 0; !open.IsComplete(); i++ {
-			require.NoError(t, open.AddSubtreeNode(subtreepkg.Node{Hash: chainhash.HashH([]byte(fmt.Sprintf("fill-%d", i))), Fee: 1, SizeInBytes: 250}))
-		}
-	})
-
-	require.Error(t, sc.stp.dequeueDuringReorg(t.Context(), nil, nil, nil, false))
-	require.Equal(t, []bool{true}, *modes)
 }
 
 // drainWithOpenSubtree is a scenario inside a fork reorg's drain, with ten transactions queued and its
@@ -191,7 +195,7 @@ func drainWithOpenSubtree(t *testing.T, prepare func(sc *reorgScenario)) (*reorg
 	reorgDrainHook = func(p bool) { *modes = append(*modes, p) }
 
 	prepare(sc)
-	queueIntake(sc, 0, 10)
+	queueIntake(t, sc, 0, 10)
 
 	sc.stp.parallelReorgDrain = true
 	t.Cleanup(func() { sc.stp.parallelReorgDrain = false })

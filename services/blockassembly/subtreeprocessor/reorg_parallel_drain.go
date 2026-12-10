@@ -34,10 +34,8 @@ func (stp *SubtreeProcessor) dequeueDuringReorg(ctx context.Context, transaction
 		return stp.dequeueDuringBlockMovement(transactionMap, losingTxHashesMap, conflictingHashes, skipNotification)
 	}
 
-	// the parallel build continues the open subtree and fails without one; placeNode creates it. A full
-	// open subtree still takes the parallel path, which fails the reorg when a chunk has a node to place:
-	// placeNode would drop every node into it with only a log line. A chunk holding a transaction without
-	// inpoints still drains one node at a time (addDrainedBatches), so a full open subtree drops it as before.
+	// the parallel build continues the open subtree and fails without one; placeNode creates it. Both
+	// drains chain a full open subtree before adding behind it (rotateFullOpenSubtree).
 	hasOpen := stp.currentSubtree.Load() != nil
 
 	parallel := reorgParallelDrain && hasOpen && len(conflictingHashes) == 0 && (losingTxHashesMap == nil || losingTxHashesMap.Length() == 0)
