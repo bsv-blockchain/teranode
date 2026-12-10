@@ -165,23 +165,34 @@ var (
 	}, []string{"table"})
 )
 
-// observeRetention records where a table's reclaim stands after a drop pass. oldest is the first
-// partition left and width its size in blocks. reclaimAt is the height the drop rule compares
-// with, the pruner height less the table's retention: partition p goes once reclaimAt reaches
-// (p+1)*width, so a partition still there at that point is overdue by one block, and by one more
-// for every block after.
-func observeRetention(table string, oldest, width, reclaimAt uint32) {
-	retainedFromHeight.WithLabelValues(table).Set(float64(oldest * width))
-	reclaimOverdue.WithLabelValues(table).Set(float64(overdueBlocks(reclaimAt, (oldest+1)*width)))
-}
-
-// overdueBlocks is how many blocks height is past due, counting the due height itself as one.
-func overdueBlocks(height, due uint32) uint32 {
-	if height < due {
-		return 0
+// Every label value these counters and histograms can take is exported at zero from the start.
+// A labelled series is otherwise born at its first event, already at one, and increase() over it
+// never shows that event: the first prune step error, drop or stamp alarm after a restart would be
+// invisible on the dashboard. The two gauge families are left out on purpose: a table appears in
+// them only once a prune pass has listed it.
+func init() {
+	for _, step := range []string{"bodies", "undo", "containment", "reindex"} {
+		pruneStepSeconds.WithLabelValues(step)
+		pruneStepErrors.WithLabelValues(step)
 	}
 
-	return height - due + 1
+	for _, table := range []string{"tx_body", "spend_journal", "conflict_children", "tx_mined"} {
+		partitionsDropped.WithLabelValues(table)
+	}
+
+	for _, reason := range []string{"unmined", "recently_mined"} {
+		bodiesCarried.WithLabelValues(reason)
+	}
+
+	for _, marker := range []string{"set", "null"} {
+		stampNoWinner.WithLabelValues(marker)
+	}
+
+	for _, op := range []string{"un_mine", "mark_off"} {
+		noIdentityReached.WithLabelValues(op)
+	}
+
+	stampDrainsSkipped.WithLabelValues("lock_held")
 }
 
 // laneStoreName labels this store's lane position counters.

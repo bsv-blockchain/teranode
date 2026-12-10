@@ -174,3 +174,22 @@ func (s *Store) Stamper() pruner.Stamper {
 func (s *Store) GetPrunerService() (pruner.Service, error) {
 	return journalPruner{store: s}, nil
 }
+
+// observeRetention records where a table's reclaim stands after a drop pass. oldest is the first
+// partition left and width its size in blocks. reclaimAt is the height the drop rule compares
+// with, the pruner height less the table's retention: partition p goes once reclaimAt reaches
+// (p+1)*width, so a partition still there at that point is overdue by one block, and by one more
+// for every block after.
+func observeRetention(table string, oldest, width, reclaimAt uint32) {
+	retainedFromHeight.WithLabelValues(table).Set(float64(oldest * width))
+	reclaimOverdue.WithLabelValues(table).Set(float64(overdueBlocks(reclaimAt, (oldest+1)*width)))
+}
+
+// overdueBlocks is how many blocks height is past due, counting the due height itself as one.
+func overdueBlocks(height, due uint32) uint32 {
+	if height < due {
+		return 0
+	}
+
+	return height - due + 1
+}

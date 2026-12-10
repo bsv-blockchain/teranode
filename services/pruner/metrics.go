@@ -301,6 +301,16 @@ func _initPrometheusMetrics() {
 		},
 	)
 
+	// Every outcome and skip reason is exported at zero from the start, so the first one after a
+	// restart shows in increase() rather than being born at one.
+	for _, outcome := range []string{"completed", "nothing_stampable", "abandoned", "ancestry_rejected", "error"} {
+		stampDrains.WithLabelValues(outcome)
+	}
+
+	for _, reason := range []string{"no_chain_client", "lock_held", "below_min_height", "catchup_mode", "fsm_error", "block_assembly_timeout"} {
+		stampWakesSkipped.WithLabelValues(reason)
+	}
+
 	stampDrainDuration = promauto.NewHistogram(
 		prometheus.HistogramOpts{
 			Name:    "pruner_stamp_drain_seconds",
