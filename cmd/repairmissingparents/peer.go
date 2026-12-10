@@ -12,6 +12,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/stores/utxo/spend"
 )
 
@@ -24,6 +25,9 @@ type Peer interface {
 	GetTxMeta(ctx context.Context, hash *chainhash.Hash) (*peerTxMeta, error)
 	// GetUTXOs returns one entry per output of hash with its spent state, or errors.ErrNotFound.
 	GetUTXOs(ctx context.Context, hash *chainhash.Hash) ([]peerUTXO, error)
+	// GetBlockHashAtHeight returns the hash of the block at height on the peer's main
+	// chain, or errors.ErrNotFound when the peer has no block at that height.
+	GetBlockHashAtHeight(ctx context.Context, height uint32) (*chainhash.Hash, error)
 }
 
 // peerTxMeta is the subset of GET /api/v1/txmeta/:hash/json the repair reads.
@@ -209,4 +213,24 @@ func (p *HTTPPeer) GetUTXOs(ctx context.Context, hash *chainhash.Hash) ([]peerUT
 	}
 
 	return items, nil
+}
+
+// GetBlockHashAtHeight reads the block at height from the peer's main chain and hashes
+// its header, the first 80 bytes of the block.
+func (p *HTTPPeer) GetBlockHashAtHeight(ctx context.Context, height uint32) (*chainhash.Hash, error) {
+	body, err := p.get(ctx, fmt.Sprintf("/api/v1/block/height/%d", height))
+	if err != nil {
+		return nil, err
+	}
+
+	if len(body) < model.BlockHeaderSize {
+		return nil, errors.NewProcessingError("peer returned a %d byte block at height %d", len(body), height)
+	}
+
+	header, err := model.NewBlockHeaderFromBytes(body[:model.BlockHeaderSize])
+	if err != nil {
+		return nil, errors.NewProcessingError("peer returned an unparsable block at height %d", height, err)
+	}
+
+	return header.Hash(), nil
 }

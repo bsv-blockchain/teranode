@@ -376,6 +376,8 @@ Preconditions:
 1. The blockchain service must be running. The tool reads the FSM state and resolves block hashes through it.
 2. Put the FSM in IDLE with `teranode-cli setfsmstate --fsmstate idle`. The tool refuses to run in any other state. The command moves a node from RUNNING or CATCHINGBLOCKS to IDLE. Check that the FSM reads IDLE before you pass `--dry-run=false`.
 3. Stop the other services that write to the UTXO store (propagation, validator, block validation, subtree validation, block assembly). The validator does not pause in IDLE.
+4. Use a peer that holds this node's best block on its main chain. Before it plans anything, the tool reads the peer's block at our tip height and refuses the run when the peer has no block there (it is behind this node) or holds another block (it follows another chain). A peer in that state can report as unspent an output that a block on our chain has already spent.
+5. Set `utxostore_laneMigration` to `off`. The tool takes no lane lease, so at `shadow` or later the store cannot give a rebuilt record a lane position, and the tool refuses to start.
 
 Options:
 
@@ -395,10 +397,10 @@ Pass `--txids`, `--scan`, or both. The tool plans every parent first and prints 
 - `peer output state unusable`: the peer reports an output as `FROZEN`, `CONFLICTING`, `LOCKED`, `NOT_FOUND`, or `SPENT` without a spender. The asset service also reports `NOT_FOUND` when its own lookup fails.
 - `peer block not on our chain`: the peer's main-chain block for the transaction is unknown, invalid, or not on our current chain
 - `spender touches outputs outside the repair`: replaying a spender would also change another record, because one of its other inputs is not already recorded locally as spent by it
-- `contradicts a local unmined spend`: a local unmined child spends an output that the peer reports as unspent or as spent by another transaction
+- `contradicts a local unmined spend`: a local unmined child spends an output that the peer reports as unspent or as spent by another transaction, or the peer's spender is held here as conflicting because another spender won on our chain
 - `spender pruned here; cannot replay`: a spender is mined on our chain but was pruned here, and it has inputs outside the parent
 - `store records a different spender`: the replay found an output already spent by another transaction. The rebuilt record is deleted again.
-- `failed`: planning or the write failed; see the detail column. If the write failed after the record was created, the record is deleted again. If the create returned with an unknown outcome (a cancelled context or a timeout), the tool waits up to the store batcher wait for the queued write to land, deletes the record, and checks that it is gone. A `ROLLBACK FAILED` or `ROLLBACK UNCONFIRMED` detail means the record may still be present.
+- `failed`: planning or the write failed; see the detail column. If the write failed after the record was created, the record is deleted again. If the create returned with an unknown outcome (a timeout), the tool waits up to the store batcher wait for the queued write to finish. A paginated create is finished when the master record exists and its creating flag is clear. The tool then deletes the record and checks that it is gone. If the create is not seen to finish in that time, the tool deletes nothing and reports `CREATE STILL IN FLIGHT`: the store may still write the record with every output unspent, so do not start the node, wait for the store to go quiet and run the parent again with `--txids`. A `ROLLBACK FAILED` or `ROLLBACK UNCONFIRMED` detail means the record may still be present.
 
 The command exits non-zero when any parent is not `repaired`, `planned` or `already present`.
 
@@ -407,6 +409,8 @@ The scan cannot see a hole whose only child is already mined; that hole surfaces
 An interrupt (Ctrl-C) stops the run between parents. A parent that is being written is rolled back. If a rollback fails, the detail column says `ROLLBACK FAILED`. A record left like that is not found by `--scan`, because the parent is present. Run the parent again with `--txids`: the tool compares it with the peer and reports `present but differs from peer`. The tool never changes a record that is already present, so such a record needs an operator decision before the parent can be repaired.
 
 A parent that has local unmined children is kept from pruning after the rebuild, for `utxostore_parentPreservationBlocks` blocks, so it does not go back into the race with the pruner.
+
+A run that is killed (not interrupted) after the last spend is replayed, but before the deleted-child marker or the preservation is written, leaves a record whose blocks and spenders match the peer. A rerun with `--txids` reports it as `already present`, and the marker or the preservation is missing. The tool checks neither on a present record. After a kill during a write, check the parent by hand before you start the node.
 
 ⚠️ **Warning**: This command writes to the UTXO store. Run it with the default `--dry-run` first and read the plan before you pass `--dry-run=false`.
 

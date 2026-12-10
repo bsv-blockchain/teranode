@@ -8,6 +8,9 @@
 // recorded spend with the real spending transaction so the store's UTXO-hash check runs
 // against the actual locking script and value.
 //
+// The run is refused unless our tip is on the peer's main chain, so the peer is never
+// behind this node or on another fork.
+//
 // A record is written only when every stored output has an unambiguous peer state (OK,
 // IMMATURE, or SPENT with spending data), the plan agrees with every local unmined child
 // of the parent, and every spender's other inputs are already recorded locally, so the
@@ -180,9 +183,9 @@ type Repairer struct {
 	// localSpends maps each absent parent to the local unmined children that spend
 	// its outputs: parent -> vout -> children. A rebuild must agree with them.
 	localSpends map[chainhash.Hash]map[uint32][]chainhash.Hash
-	// settleWait bounds how long a create whose outcome is unknown is given to land
-	// before it is rolled back. It matches the store's own batcher wait, the longest
-	// the store can hold a queued write before committing it.
+	// settleWait bounds how long a create whose outcome is unknown is given to finish
+	// before the tool gives up and deletes nothing. It matches the store's own batcher
+	// wait, the longest the store can hold a queued write before committing it.
 	settleWait time.Duration
 	// settlePoll is the interval between existence checks while a create settles.
 	settlePoll time.Duration
@@ -233,6 +236,10 @@ func Run(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 		return nil, errors.NewConfigurationError("a peer asset URL is required (--peer)")
 	}
 
+	if err := requireLaneMigrationOff(tSettings); err != nil {
+		return nil, err
+	}
+
 	chain, err := blockchain.NewClient(ctx, logger, tSettings, "repair-missing-parents")
 	if err != nil {
 		return nil, errors.NewServiceError("failed to reach the blockchain service; it must be running with the FSM in IDLE", err)
@@ -248,6 +255,18 @@ func Run(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	}
 
 	return NewRepairer(logger, tSettings, store, chain, NewHTTPPeer(opts.PeerURL, nil), opts).Run(ctx)
+}
+
+// requireLaneMigrationOff refuses a run at any lane migration step but off. From
+// shadow on, the store installs a lane position source that only a process holding a
+// lane lease can feed, and this tool takes none, so every create would fail and every
+// parent would be rolled back.
+func requireLaneMigrationOff(tSettings *settings.Settings) error {
+	if tSettings.UtxoStore.LaneMigration == settings.LaneMigrationOff {
+		return nil
+	}
+
+	return errors.NewConfigurationError("repair-missing-parents requires utxostore_laneMigration=off, but it is %s: the tool takes no lane lease, so the store cannot give a rebuilt record a lane position", tSettings.UtxoStore.LaneMigration)
 }
 
 // plan is everything needed to write one parent, computed before any write.
@@ -273,6 +292,10 @@ func (r *Repairer) Run(ctx context.Context) (*Report, error) {
 	currentHeight, _, err := r.chain.GetBestHeightAndTime(ctx)
 	if err != nil {
 		return nil, errors.NewServiceError("failed to read best height", err)
+	}
+
+	if err := r.requirePeerOnOurChain(ctx); err != nil {
+		return nil, err
 	}
 
 	if err := r.store.SetBlockHeight(currentHeight); err != nil {
@@ -429,6 +452,40 @@ func (r *Repairer) gate(ctx context.Context) error {
 	}
 
 	return errors.NewProcessingError("FSM state is %s, expected IDLE; run 'teranode-cli setfsmstate --fsmstate idle' first or pass --force-live", state.String())
+}
+
+// requirePeerOnOurChain refuses the run unless our tip is on the peer's main chain. A
+// pruned parent has every output spent, so an output the peer reports as unspent is one
+// where the peer and this node disagree. When the peer is behind our tip, or follows
+// another fork, it can report unspent an output that a block on our chain spends, and
+// the rebuilt record would let that output be spent again. With the FSM IDLE our tip
+// does not move during the run, so one check before planning covers every parent.
+func (r *Repairer) requirePeerOnOurChain(ctx context.Context) error {
+	header, tipMeta, err := r.chain.GetBestBlockHeader(ctx)
+	if err != nil {
+		return errors.NewServiceError("failed to read our best block header", err)
+	}
+
+	if header == nil || tipMeta == nil {
+		return errors.NewServiceError("blockchain service returned no best block header")
+	}
+
+	ours := header.Hash()
+
+	theirs, err := r.peer.GetBlockHashAtHeight(ctx, tipMeta.Height)
+	if err != nil {
+		if errors.Is(err, errors.ErrNotFound) {
+			return errors.NewProcessingError("the peer has no block at our tip height %d (%s): it is behind this node, so it cannot be trusted for the outputs this node already records as spent; use a peer at or past our tip", tipMeta.Height, ours.String(), err)
+		}
+
+		return errors.NewServiceError("failed to read the peer's block at our tip height %d", tipMeta.Height, err)
+	}
+
+	if !theirs.IsEqual(ours) {
+		return errors.NewProcessingError("the peer's block at height %d is %s, but our tip is %s: the peer follows another chain; use a peer on this node's chain", tipMeta.Height, theirs.String(), ours.String())
+	}
+
+	return nil
 }
 
 // scanUnmined returns the parents of unmined transactions that are absent from the
@@ -709,7 +766,10 @@ func (r *Repairer) write(ctx context.Context, p *plan, currentHeight uint32) Res
 		return r.rollback(ctx, res, len(p.tx.Outputs))
 	}
 
-	if _, _, err := r.store.SpendAndCreate(ctx, p.tx, p.createHeight, createOpts...); err != nil {
+	// The create runs detached from the caller's cancellation: an interrupt stops the run
+	// between parents, and a create cut short would leave a write queued in the store
+	// that the tool cannot see finish.
+	if _, _, err := r.store.SpendAndCreate(context.WithoutCancel(ctx), p.tx, p.createHeight, createOpts...); err != nil {
 		// The record was absent when planned, so ErrTxExists means something else wrote
 		// it since; it is not ours to delete. Any other error may still have landed the
 		// write (a batcher-wait timeout or a cancelled context completes it later, and a
@@ -756,7 +816,7 @@ func (r *Repairer) write(ctx context.Context, p *plan, currentHeight uint32) Res
 	// A parent with local unmined children is all spent and mined after the rebuild, so
 	// it gets a delete-at-height and would re-enter the race with the pruner that
 	// removed it. Preserve it the way the pruner preserves the parents of old unmined
-	// transactions.
+	// transactions. This runs after the replays, because a spend clears the bin.
 	if len(r.localSpends[parent]) > 0 {
 		until := currentHeight + r.preserveBlocks
 
@@ -806,10 +866,14 @@ func (r *Repairer) rollback(ctx context.Context, res Result, outputs int) Result
 	return res
 }
 
-// settleCreate waits until the record for parent exists or settleWait has passed. A
-// create that returns an unknown outcome (a cancelled context, a batcher-wait
-// timeout) leaves its write queued in the store, which commits it later. It returns
-// whether the record was seen and the last lookup error, if the last lookup failed.
+// settleCreate waits until the create for parent has finished or settleWait has
+// passed. A create that returns an unknown outcome (a cancelled context, a
+// batcher-wait timeout) leaves its write queued in the store, which commits it later.
+// A paginated create writes its child records first and clears the master's creating
+// flag last, so the create is finished only when the master exists and the flag is
+// clear. A master that exists with the flag set is a create still in flight. It
+// returns whether the create finished and the last lookup error, if the last lookup
+// failed.
 func (r *Repairer) settleCreate(ctx context.Context, parent chainhash.Hash) (bool, error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.settleWait)
 	defer cancel()
@@ -818,8 +882,8 @@ func (r *Repairer) settleCreate(ctx context.Context, parent chainhash.Hash) (boo
 	defer ticker.Stop()
 
 	for {
-		found, err := r.exists(ctx, parent)
-		if err == nil && found {
+		md, err := r.lookup(ctx, parent, fields.BlockIDs, fields.Creating)
+		if err == nil && md != nil && !md.Creating {
 			return true, nil
 		}
 
@@ -832,13 +896,27 @@ func (r *Repairer) settleCreate(ctx context.Context, parent chainhash.Hash) (boo
 }
 
 // rollbackUnknownCreate rolls back a parent whose create returned with an unknown
-// outcome. The rollback waits for the queued write to land first, because a delete
-// that runs before the write finds nothing, and the record then appears afterwards
-// with every output unspent. It confirms the record is gone before reporting success.
+// outcome. It deletes nothing until the queued create has finished. A delete that runs
+// before the write lands finds nothing, and the record then appears afterwards with
+// every output unspent. A delete that runs while a paginated create is still writing
+// its child records leaves child records that land after it, with their creating flag
+// cleared and every output unspent. When the create is not seen to finish inside
+// settleWait, the tool does not guess: it reports the create as in flight and leaves
+// the store alone. It confirms the record is gone before it reports a rollback.
 func (r *Repairer) rollbackUnknownCreate(ctx context.Context, res Result, outputs int) Result {
-	fmt.Fprintf(r.opts.Stdout, "create of %s has an unknown outcome; waiting up to %s for the write to settle\n", res.Parent.String(), r.settleWait)
+	fmt.Fprintf(r.opts.Stdout, "create of %s has an unknown outcome; waiting up to %s for the write to finish\n", res.Parent.String(), r.settleWait)
 
-	landed, lookupErr := r.settleCreate(ctx, res.Parent)
+	finished, lookupErr := r.settleCreate(ctx, res.Parent)
+	if !finished {
+		detail := "CREATE STILL IN FLIGHT, nothing deleted: the store may still write this record, with every output unspent; do not start the node, wait for the store to go quiet and rerun with --txids to check"
+		if lookupErr != nil {
+			detail = fmt.Sprintf("%s (last lookup failed: %v)", detail, lookupErr)
+		}
+
+		res.Detail = joinDetail(res.Detail, detail)
+
+		return res
+	}
 
 	res = r.rollback(ctx, res, outputs)
 	if strings.Contains(res.Detail, "ROLLBACK FAILED") {
@@ -857,8 +935,6 @@ func (r *Repairer) rollbackUnknownCreate(ctx context.Context, res Result, output
 	case found:
 		res.Detail = strings.Replace(res.Detail, "record rolled back", "rollback incomplete", 1)
 		res.Detail = joinDetail(res.Detail, "ROLLBACK FAILED, record present after the delete; rerun with --txids to check")
-	case !landed && lookupErr != nil:
-		res.Detail = joinDetail(res.Detail, fmt.Sprintf("the create was not seen to land and lookups failed (%v); rerun with --txids to confirm no record is left", lookupErr))
 	}
 
 	return res
