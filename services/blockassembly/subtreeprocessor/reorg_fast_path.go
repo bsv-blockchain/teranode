@@ -186,7 +186,7 @@ func (stp *SubtreeProcessor) planFastReorg(ctx context.Context, moveBackBlocks, 
 
 	// A set prepared while the winners were validated is not read again below. The gate charges it all
 	// the same: the live figure is the heap the last GC found, which need not include a set built since.
-	preparedWinners, preparedConflicting, usePrepared, cancelledSetBytes, retiredSnapshot := stp.takePreparedForkSet(moveForwardBlocks)
+	prepared, cancelledSetBytes, retiredSnapshot := stp.takePreparedFork(moveForwardBlocks)
 
 	// The lost block is charged like a winner: D1 and its subtrees' nodes and inpoints grow with it.
 	setBytes := lost.TransactionCount * fastPathSetBytesPerHash
@@ -196,6 +196,9 @@ func (stp *SubtreeProcessor) planFastReorg(ctx context.Context, moveBackBlocks, 
 	}
 	// A canceled prepare can remain allocated until GC, even after its builder has ended.
 	setBytes += cancelledSetBytes
+	// The prepared fork's probe result stays alive through the reorg, and one made since the last GC is
+	// not in the live figure. With one winner it is the delta the lost block's charge stands for.
+	setBytes += prepared.keptLostBytes()
 
 	// The pending set is charged twice: the flat copy of the survivors (copySurvivors) is alive while the
 	// build copies it into the new subtrees, and the old subtrees are alive until the install. A fork
@@ -227,8 +230,8 @@ func (stp *SubtreeProcessor) planFastReorg(ctx context.Context, moveBackBlocks, 
 		err         error
 	)
 
-	if usePrepared {
-		plan.winners, conflicting = preparedWinners, preparedConflicting
+	if prepared != nil {
+		plan.winners, conflicting = prepared.txMap, prepared.conflicting
 	} else if plan.winners, conflicting, err = stp.buildUnionSet(ctx, moveForwardBlocks); err != nil {
 		stp.logger.Warnf("[reorgInPlace] cannot build the set of the winning blocks, declining: %v", err)
 
@@ -241,10 +244,13 @@ func (stp *SubtreeProcessor) planFastReorg(ctx context.Context, moveBackBlocks, 
 
 	workers := remainderWorkers(stp.settings.BlockAssembly.ProcessRemainderTxHashesConcurrency)
 
-	if plan.delta, err = stp.computeReorgDelta(ctx, moveBackBlocks, plan.winners, workers); err != nil {
-		stp.logger.Warnf("[reorgInPlace] cannot read the lost block, declining: %v", err)
+	// the lost block was probed against the first winner's set while it was the tip, if it still is
+	if plan.delta = prepared.lostDelta(lost, plan.winners, workers); plan.delta == nil {
+		if plan.delta, err = stp.computeReorgDelta(ctx, moveBackBlocks, plan.winners, workers); err != nil {
+			stp.logger.Warnf("[reorgInPlace] cannot read the lost block, declining: %v", err)
 
-		return nil, "read_failed"
+			return nil, "read_failed"
+		}
 	}
 
 	rawD1 := make(map[chainhash.Hash]struct{}, len(plan.delta.D1))

@@ -1,0 +1,13 @@
+diff --git a/services/blockassembly/subtreeprocessor/fork_lost_delta.go b/services/blockassembly/subtreeprocessor/fork_lost_delta.go
+index 99f4a4941..88898e43b 100644
+--- a/services/blockassembly/subtreeprocessor/fork_lost_delta.go
++++ b/services/blockassembly/subtreeprocessor/fork_lost_delta.go
+@@ -141,7 +141,7 @@ func (stp *SubtreeProcessor) probeLostAgainstFirst(ctx context.Context, e *forkP
+ 	// appends can hold nearly twice their length alongside the exact-sized flat copy. The D2
+ 	// partition appends and their flat copy can each hold nearly twice their length. The competitor's
+ 	// set is charged too: the probe holds it, and a set built since the last GC is not in its live figure.
+-	alloc := 3*lost.TransactionCount*forkLostNodeBytes + 4*e.txCount*32
++	alloc := lost.TransactionCount*forkLostNodeBytes + e.txCount*32
+ 
+ 	// Under the lock that lets the probe go: a let-go either charges this bound or stops the probe here.
+ 	stp.preparedMu.Lock()
