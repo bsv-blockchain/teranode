@@ -798,7 +798,7 @@ func levelResult(md *meta.Data, spends []*Spend, err error) SpendAndCreateMultiR
 // RefusedForEveryWriter reports whether one of spends was refused at an immature coinbase output, a
 // frozen output or a hash mismatch. None depends on which writer spends, for writers that take each
 // input's previous output from the store, though an immature refusal depends on the height and a
-// frozen one on the time. A double spend is left out, because the spender it met may be provisional.
+// frozen one on a later unfreeze or the end of a reassignment hold. A double spend is left out, because the spender it met may be provisional.
 func RefusedForEveryWriter(spends []*Spend) bool {
 	for _, spend := range spends {
 		if spend == nil || spend.Err == nil {
