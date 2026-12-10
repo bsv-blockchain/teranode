@@ -863,9 +863,15 @@ func TestSetLocked(t *testing.T) {
 	expectedErr := errors.NewError("set locked error")
 
 	mockStore.On("SetLocked", ctx, txHashes, setValue).Return(expectedErr)
+	mockStore.On("LockUnmined", ctx, txHashes).Return(txHashes[:1], expectedErr)
 
 	err := store.SetLocked(ctx, txHashes, setValue)
 
+	assert.Equal(t, expectedErr, err)
+
+	locked, err := store.LockUnmined(ctx, txHashes)
+
+	assert.Equal(t, txHashes[:1], locked)
 	assert.Equal(t, expectedErr, err)
 	mockStore.AssertExpectations(t)
 }

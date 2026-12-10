@@ -241,7 +241,7 @@ func (stp *SubtreeProcessor) RestartDroppedTxs() (finish func(reloaded bool)) {
 	stp.droppedCount.Store(0)
 
 	// The running cap's drops too: the reload skips every capped record and records it again
-	// (RecordReloadCapDrops).
+	// (RecordReloadCap).
 	prevCap := stp.capDropped
 	stp.capDropped = nil
 	stp.capDroppedCount.Store(0)
