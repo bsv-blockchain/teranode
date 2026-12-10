@@ -306,8 +306,8 @@ func TestLaneWindowReloadWithNoFloor(t *testing.T) {
 	require.Zero(t, laneWindowUnminedSince(t, store, mined), "repaired")
 }
 
-// A reset that validates inputs locks a capped record whose parents could not be read: the cap
-// runs before validation, which would otherwise leave it out unlocked.
+// A reset that validates inputs locks a capped record whose parents could not be read: the cap's
+// position check runs before validation, which would otherwise leave it out unlocked.
 func TestLaneWindowReloadLocksCappedBeforeValidating(t *testing.T) {
 	idx := laneWindowIndex(t, 900, nil)
 	ba, store := setupLaneWindowReload(t, false, idx, 1005, laneWindowIDs(900, 1005))

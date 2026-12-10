@@ -151,6 +151,32 @@ func (r *reloadCap) spendsSkipped(parents []chainhash.Hash) bool {
 	return false
 }
 
+// filterByPosition returns txs without the records the cap skips by their own lane position or a
+// parent position they carry, in one pass and in any order. It skips only under strict lane input:
+// below it, filter counts every record once.
+func (r *reloadCap) filterByPosition(txs []*utxo.UnminedTransaction) []*utxo.UnminedTransaction {
+	if r == nil || !r.strict {
+		return txs
+	}
+
+	kept := txs[:0]
+
+	for _, tx := range txs {
+		if (r.over(tx.LanePosition) || tx.ParentOverCap) && !r.keep(tx.Hash, tx.LanePosition, nil, tx.ParentOverCap, tx.Locked) {
+			continue
+		}
+
+		kept = append(kept, tx)
+	}
+
+	// clear the tail so the dropped records can be collected
+	for i := len(kept); i < len(txs); i++ {
+		txs[i] = nil
+	}
+
+	return kept
+}
+
 // filter returns txs without the records the cap skips. txs is in load order, parents first; a
 // child sorted before its parent is found by a further pass.
 func (r *reloadCap) filter(txs []*utxo.UnminedTransaction) []*utxo.UnminedTransaction {

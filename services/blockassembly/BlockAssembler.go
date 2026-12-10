@@ -5132,10 +5132,10 @@ func (b *BlockAssembler) loadUnminedTransactions(ctx context.Context, isReload b
 
 	iteratorClosed = true
 
-	// The running cap, before input validation, so a capped record is locked even when validation
-	// would leave it out. filter repeats its pass until no new record is skipped, so it needs no
-	// load order.
-	unminedTransactions = reloadCap.filter(unminedTransactions)
+	// Before input validation, which would leave a record it cannot check out unlocked, the cap
+	// locks and skips the records its own positions decide (filterByPosition); filter, after the
+	// sort, finds their descendants by hash.
+	unminedTransactions = reloadCap.filterByPosition(unminedTransactions)
 
 	if shouldValidateInputs {
 		unminedTransactions, lockedTransactions, err = b.validateLoadedUnminedTxs(ctx, unminedTransactions, lockedTransactions,
@@ -5195,6 +5195,8 @@ func (b *BlockAssembler) loadUnminedTransactions(ctx context.Context, isReload b
 
 	prometheusBlockAssemblerSortTransactionsTime.WithLabelValues(countBucket).Observe(time.Since(sortStart).Seconds())
 
+	// The running cap, in load order, so a parent is judged before its children.
+	unminedTransactions = reloadCap.filter(unminedTransactions)
 	lockedTransactions = reloadCap.unlockable(lockedTransactions)
 
 	if err = b.finishReloadCap(ctx, reloadCap); err != nil {
