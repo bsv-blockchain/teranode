@@ -129,7 +129,7 @@ func TestPartialSpendRollbackUnderAnUnfinishedRecordReversesOnlyFreshSpends(t *t
 		// and another writer finishes the record just before the rollback reads it.
 		unfinished, winnerFinished, mismatch bool
 	}{
-		{name: "refused for good", unfinished: true, winnerFinished: true},
+		{name: "refused by a finished spender", unfinished: true, winnerFinished: true},
 		{name: "refused by a spender still being validated", unfinished: true},
 		{name: "another kind of create running", winnerFinished: true},
 		{name: "refused by a hash mismatch, then finished by another writer", unfinished: true, mismatch: true},

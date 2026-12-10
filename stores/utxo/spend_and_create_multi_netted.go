@@ -280,8 +280,8 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 
 		// A claim answered ErrTxExists (the parent finished by another writer, conflicting, locked
 		// while the list does not ignore locks, or holding an output that is no longer bare) becomes an ordinary spend of that output (late). A parent
-		// that is still unfinished refuses it as creating, which is not a refusal that unwinds, so the
-		// child stays unfinished for the caller's fallback. Any other claim not written fails its
+		// that is still unfinished refuses it as creating, so the child stays unfinished, with its
+		// spends, for the caller's fallback. Any other claim not written fails its
 		// spender: its parent's output is not spent by it.
 		late := make([][]bool, len(txs))
 

@@ -410,7 +410,7 @@ func (s *Store) readUnfinished(ctx context.Context, txid *chainhash.Hash) (exist
 
 // FinishFoundUnfinished implements utxo.UnfinishedListWriter. A spend refuses an unfinished record,
 // so every output it holds spent is a claim WriteClaims wrote after its spender's record was created.
-// Only an unwind deletes that spender, and it reverses the claim first, so every claim is kept.
+// A settle of that spender gives the claim back itself, so every claim is kept.
 func (s *Store) FinishFoundUnfinished(ctx context.Context, _ *bt.Tx, txid chainhash.Hash) error {
 	// A conflicting record is left for the caller to read: it is settled, or being settled.
 	if errs := s.FinishUnfinished(ctx, []chainhash.Hash{txid}); errs[0] != nil && !errors.Is(errs[0], errors.ErrTxConflicting) {

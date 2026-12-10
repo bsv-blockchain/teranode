@@ -1788,9 +1788,9 @@ func (c ctxEndsWhen) Err() error {
 	return c.Context.Err()
 }
 
-// TestNettedListWriteDeadlines pins where an unfinished write stops when its context ends: an unwind
-// starts no reversal or deletion after the deadline and leaves the rest to a repeat, and a chunk still
-// queued is reported as not run.
+// TestNettedListWriteDeadlines pins where an unfinished write stops when its context ends: a settle
+// gives back no spend and clears no bin after the deadline, leaving the rest to a repeat, and a chunk
+// still queued is reported as not run.
 func TestNettedListWriteDeadlines(t *testing.T) {
 	cases := []struct {
 		name            string
