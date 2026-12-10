@@ -61,8 +61,10 @@ records without storing a block.
 manifest and records no segment. When the newest segment is already complete at the best block it
 stops before the scan, as a run without it does.
 
-A process at utxostore_laneMigration=off refuses to start while the newest segment is complete,
-since it would create records without lane positions. --reopen records an empty segment above a
+At utxostore_laneMigration=off, a teranode process that creates records, and the seeder and
+seedimport, refuse to start when they read the newest segment as complete, since they would create
+records without lane positions. A teranode process that cannot read it warns and starts; the
+seeder and seedimport stop. --reopen records an empty segment above a
 complete newest one and leaves it unfinished, with no scan; it needs --manifest unless --dry-run.
 Every process then reads the conversion as not finished: off may start, and shadow is not strict
 until a run without --reopen completes a segment again. An older build ignores the conversion
