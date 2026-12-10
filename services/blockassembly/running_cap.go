@@ -105,7 +105,7 @@ func (r *reloadCap) over(pos uint64) bool {
 // keep judges one record, parents before children: it reports whether the reload loads it. A
 // record over the cap, or spending one already judged so, is skipped under strict lane input, and
 // below it only counted and loaded.
-func (r *reloadCap) keep(hash chainhash.Hash, pos uint64, parents []chainhash.Hash, locked bool) bool {
+func (r *reloadCap) keep(hash chainhash.Hash, pos uint64, parents []chainhash.Hash) bool {
 	if r == nil {
 		return true
 	}
@@ -129,9 +129,9 @@ func (r *reloadCap) keep(hash chainhash.Hash, pos uint64, parents []chainhash.Ha
 		return true
 	}
 
-	if !locked {
-		r.toLock = append(r.toLock, hash)
-	}
+	// One read locked is locked again: a block may have mined it since the read, and LockUnmined
+	// reports that, so it is not kept as dropped.
+	r.toLock = append(r.toLock, hash)
 
 	return false
 }
@@ -167,7 +167,7 @@ func (r *reloadCap) filter(txs []*utxo.UnminedTransaction) []*utxo.UnminedTransa
 				parents = tx.TxInpoints.ParentTxHashes
 			}
 
-			if r.keep(tx.Hash, tx.LanePosition, parents, tx.Locked) {
+			if r.keep(tx.Hash, tx.LanePosition, parents) {
 				kept = append(kept, tx)
 			}
 		}
@@ -207,7 +207,7 @@ func (r *reloadCap) filterDescendants(batch []*utxo.UnminedTransaction, heights 
 		}
 
 		// its own position was judged as it was read
-		if !r.keep(tx.Hash, 0, parents, false) {
+		if !r.keep(tx.Hash, 0, parents) {
 			continue
 		}
 
@@ -238,7 +238,7 @@ func (r *reloadCap) unlockable(locked []chainhash.Hash) []chainhash.Hash {
 	return kept
 }
 
-// finishReloadCap counts the reload's judgement, locks the skipped records not yet locked, keeps
+// finishReloadCap counts the reload's judgement, locks the skipped records, keeps
 // every skipped record as dropped and publishes the cap for arrivals. A failed lock fails the reload.
 func (b *BlockAssembler) finishReloadCap(ctx context.Context, r *reloadCap) error {
 	if r == nil {

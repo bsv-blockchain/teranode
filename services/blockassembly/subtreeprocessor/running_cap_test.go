@@ -462,11 +462,16 @@ func TestRunningCapFailedLockKeepsTheTxsForTheNextBlock(t *testing.T) {
 		mend     func(f *capFixture)
 		failures float64
 		locked   []chainhash.Hash
+		// minedNext has the next block mine both, as a fork block a reorg makes best can: its move
+		// unlocks what the failed lock locked, since the best-chain mark does not.
+		minedNext bool
 	}{
-		{"lock fails", func(f *capFixture) { f.store.failWith(refused) }, func(f *capFixture) { f.store.failWith(nil) }, 1, nil},
-		{"lock fails part way", func(f *capFixture) { f.store.failNextWith(refused, 1, 1) }, func(f *capFixture) { f.store.failWith(nil) }, 1, []chainhash.Hash{stuck}},
-		{"descendants' lock fails", func(f *capFixture) { f.store.failNextWith(refused, 2, 0) }, func(f *capFixture) { f.store.failWith(nil) }, 1, []chainhash.Hash{stuck}},
-		{"root mined as the lock landed", func(f *capFixture) { f.store.setMined(stuck) }, func(f *capFixture) { f.store.clearMined() }, 0, nil},
+		{"lock fails", func(f *capFixture) { f.store.failWith(refused) }, func(f *capFixture) { f.store.failWith(nil) }, 1, nil, false},
+		{"lock fails part way", func(f *capFixture) { f.store.failNextWith(refused, 1, 1) }, func(f *capFixture) { f.store.failWith(nil) }, 1, []chainhash.Hash{stuck}, false},
+		{"descendants' lock fails", func(f *capFixture) { f.store.failNextWith(refused, 2, 0) }, func(f *capFixture) { f.store.failWith(nil) }, 1, []chainhash.Hash{stuck}, false},
+		{"root mined as the lock landed", func(f *capFixture) { f.store.setMined(stuck) }, func(f *capFixture) { f.store.clearMined() }, 0, nil, false},
+		{"lock fails part way, then a block mines them", func(f *capFixture) { f.store.failNextWith(refused, 1, 1) }, func(f *capFixture) { f.store.failWith(nil) }, 1, []chainhash.Hash{stuck}, true},
+		{"descendants' lock fails, then a block mines them", func(f *capFixture) { f.store.failNextWith(refused, 2, 0) }, func(f *capFixture) { f.store.failWith(nil) }, 1, []chainhash.Hash{stuck}, true},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newCapFixture(t, true)
@@ -486,11 +491,25 @@ func TestRunningCapFailedLockKeepsTheTxsForTheNextBlock(t *testing.T) {
 			}
 
 			c.mend(f)
+
+			if c.minedNext {
+				f.moveForward(t, f.block(t, capTestTip+1, 3, stuck, child))
+
+				f.requireInPool(t, false, stuck, child)
+				require.False(t, f.store.isLocked(stuck), "the move unlocks what the failed lock locked")
+				require.False(t, f.store.isLocked(child))
+				require.Empty(t, f.stp.capUnsure)
+				require.Zero(t, f.stp.capDroppedCount.Load())
+
+				return
+			}
+
 			f.moveForward(t, f.block(t, capTestTip+1, 3, capTxHash("mined-2")))
 
 			f.requireInPool(t, false, stuck, child)
 			require.True(t, f.store.isLocked(stuck))
 			require.True(t, f.store.isLocked(child))
+			require.Empty(t, f.stp.capUnsure, "a drop that succeeds forgets the earlier failure")
 		})
 	}
 }
@@ -613,12 +632,17 @@ func TestRunningCapDroppedSetExpires(t *testing.T) {
 	f.stp.recordCapDropLocked(pending, capTestTip, false)
 	f.stp.droppedMu.Unlock()
 
+	unsure := capTxHash("unsure")
+	f.stp.noteCapUnsure([]chainhash.Hash{unsure}, capTestTip)
+
 	f.stp.expireCapDrops(capTestTip + capTestKeep - 1)
 	require.Equal(t, int64(2), f.stp.capDroppedCount.Load())
+	require.Contains(t, f.stp.capUnsure, unsure)
 
 	f.stp.expireCapDrops(capTestTip + capTestKeep)
 	require.Equal(t, int64(1), f.stp.capDroppedCount.Load())
 	require.Contains(t, f.stp.capDropped, pending)
+	require.NotContains(t, f.stp.capUnsure, unsure, "a possible lock is remembered as long as a drop")
 }
 
 // A reorg's move-back returns an old tx to the pool, and the walk of the reorg's forward block finds

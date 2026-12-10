@@ -2,6 +2,7 @@ package blockassembly
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2"
@@ -218,22 +219,25 @@ func TestRunningCapReloadCapReadFailure(t *testing.T) {
 // The reload's lock skips a record a block mined as it landed, and a failed lock fails the load, which
 // the retry locks.
 func TestRunningCapReloadLock(t *testing.T) {
-	t.Run("a record mined as the lock lands is not locked or kept", func(t *testing.T) {
-		ba, utxoStore := newCapReloadTest(t, true, false, capReloadClient{})
+	// A record read locked may be mined before the lock too, so it goes through the lock as well.
+	for _, readLocked := range []bool{false, true} {
+		t.Run(fmt.Sprintf("a record mined as the lock lands is not locked or kept, read locked %t", readLocked), func(t *testing.T) {
+			ba, utxoStore := newCapReloadTest(t, true, false, capReloadClient{})
 
-		stuck := createCapRecord(t, utxoStore, chainhash.HashH([]byte("stuck-parent")), 1, lane.Pack(3, 5), false)
-		other := createCapRecord(t, utxoStore, chainhash.HashH([]byte("other-parent")), 2, lane.Pack(3, 6), false)
-		utxoStore.mined = map[chainhash.Hash]bool{stuck: true}
-		locked := testutil.ToFloat64(prometheusReloadCap.WithLabelValues(reloadCapLocked, reloadCapSkipped))
+			stuck := createCapRecord(t, utxoStore, chainhash.HashH([]byte("stuck-parent")), 1, lane.Pack(3, 5), readLocked)
+			other := createCapRecord(t, utxoStore, chainhash.HashH([]byte("other-parent")), 2, lane.Pack(3, 6), false)
+			utxoStore.mined = map[chainhash.Hash]bool{stuck: true}
+			locked := testutil.ToFloat64(prometheusReloadCap.WithLabelValues(reloadCapLocked, reloadCapSkipped))
 
-		require.NoError(t, ba.loadUnminedTransactions(t.Context(), false))
+			require.NoError(t, ba.loadUnminedTransactions(t.Context(), false))
 
-		require.False(t, capRecordLocked(t, utxoStore, stuck))
-		require.True(t, capRecordLocked(t, utxoStore, other))
-		require.False(t, ba.subtreeProcessor.GetCurrentTxMap().Exists(stuck))
-		require.InDelta(t, 1, testutil.ToFloat64(prometheusReloadCap.WithLabelValues(reloadCapLocked, reloadCapSkipped))-locked, 0)
-		require.InDelta(t, 1, capDroppedSet(t), 0, "only the unmined record is kept as dropped")
-	})
+			require.Equal(t, readLocked, capRecordLocked(t, utxoStore, stuck), "the lock leaves a mined record as it is")
+			require.True(t, capRecordLocked(t, utxoStore, other))
+			require.False(t, ba.subtreeProcessor.GetCurrentTxMap().Exists(stuck))
+			require.InDelta(t, 1, testutil.ToFloat64(prometheusReloadCap.WithLabelValues(reloadCapLocked, reloadCapSkipped))-locked, 0)
+			require.InDelta(t, 1, capDroppedSet(t), 0, "only the unmined record is kept as dropped")
+		})
+	}
 
 	t.Run("a failed lock fails the load, and the retry locks", func(t *testing.T) {
 		ba, utxoStore := newCapReloadTest(t, true, false, capReloadClient{})

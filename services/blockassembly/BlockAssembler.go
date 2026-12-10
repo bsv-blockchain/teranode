@@ -6066,7 +6066,7 @@ func (b *BlockAssembler) loadUnminedSorted(ctx context.Context, it utxo.UnminedT
 				}
 			}
 
-			if !reloadCap.keep(unminedTx.Node.Hash, unminedTx.LanePosition, nil, unminedTx.Locked) {
+			if !reloadCap.keep(unminedTx.Node.Hash, unminedTx.LanePosition, nil) {
 				continue
 			}
 

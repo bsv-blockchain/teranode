@@ -180,8 +180,8 @@ children, and block assembly keeps them out of the template and locks them too.
 A crash between a reorg moving a block back and block assembly locking the
 transactions it returned leaves those records unlocked and unmined. Nothing
 needs doing by hand: on restart, block assembly's reload judges every unmined
-record by its lane position, locks any over the cap that is not yet locked, and
-leaves them out of the template
+record by its lane position, locks each one over the cap that the longest chain
+has not mined, and leaves them out of the template
 (`teranode_blockassembly_reload_running_cap_total{kind="locked"}` counts them).
 If that lock fails, block assembly does not start and retries the reload.
 
