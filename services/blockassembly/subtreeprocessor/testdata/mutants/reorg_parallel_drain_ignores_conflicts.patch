@@ -1,0 +1,13 @@
+diff --git a/services/blockassembly/subtreeprocessor/reorg_parallel_drain.go b/services/blockassembly/subtreeprocessor/reorg_parallel_drain.go
+index 7538b7406..96d93d49e 100644
+--- a/services/blockassembly/subtreeprocessor/reorg_parallel_drain.go
++++ b/services/blockassembly/subtreeprocessor/reorg_parallel_drain.go
+@@ -38,7 +38,7 @@ func (stp *SubtreeProcessor) dequeueDuringReorg(ctx context.Context, transaction
+ 	// drains chain a full open subtree before adding behind it (rotateFullOpenSubtree).
+ 	hasOpen := stp.currentSubtree.Load() != nil
+ 
+-	parallel := reorgParallelDrain && hasOpen && len(conflictingHashes) == 0 && (losingTxHashesMap == nil || losingTxHashesMap.Length() == 0)
++	parallel := reorgParallelDrain && hasOpen // mutant: a step with conflicts drains in parallel too
+ 
+ 	if reorgDrainHook != nil {
+ 		reorgDrainHook(parallel)
