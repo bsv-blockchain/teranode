@@ -3324,13 +3324,14 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 						// txs are durably stamped before waitForPreviousBlocksToBeProcessed returns).
 						// Consensus-invalid -> roll back the optimistically-added block. In sync states
 						// isCaughtUp is false, so this stays the #1031 retry path below.
-						u.logger.Errorf("[ValidateBlock][%s] invalidating block, %s: %v", block.String(), u.floaterReason(decoupledCtx, block, err), err)
-
 						reason := p2pconstants.ReasonInvalidBlock.String()
 						if mErr := u.markBlockAsInvalid(decoupledCtx, block, reason, opts.PeerID, baseURL); mErr != nil {
 							u.logger.Errorf("[ValidateBlock][%s][InvalidateBlock] failed to invalidate floater block: %v", block.String(), mErr)
 							u.reValidateOptimisticallyAddedBlock(block, baseURL)
 						}
+
+						// The label only goes to the log, so it is read after the block is acted on.
+						u.logger.Errorf("[ValidateBlock][%s] floater verdict, %s: %v", block.String(), u.floaterReason(decoupledCtx, block, err), err)
 					} else {
 						// storage or processing error, or transient incomplete state during catchup;
 						// block is not really invalid, but we need to re-validate.
@@ -3924,7 +3925,7 @@ const defaultFloaterLabelTimeout = 5 * time.Second
 //
 // Reading the store is best effort: a failed or timed-out read gives the label the parent's state
 // alone gives. The reads get their own deadline, at most half the caller's remaining time, so a
-// stalled store cannot hold up the verdict or use the time needed to act on it.
+// store that honours its context cannot use the time needed to act on the verdict.
 func (u *BlockValidation) floaterReason(ctx context.Context, block *model.Block, err error) string {
 	const floater = "floater: parent not in block and not on chain"
 
@@ -3946,29 +3947,7 @@ func (u *BlockValidation) floaterReason(ctx context.Context, block *model.Block,
 	labelCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	// Not every store's read honours its context, so the verdict waits for the lookup only until the
-	// deadline. A lookup still running then finishes on its own and is discarded.
-	type lookup struct {
-		earlier string
-		ok      bool
-	}
-
-	found := make(chan lookup, 1)
-
-	go func() {
-		earlier, ok := u.minedInAncestor(labelCtx, block, &missing.TxHash)
-		found <- lookup{earlier: earlier, ok: ok}
-	}()
-
-	var repeat lookup
-
-	select {
-	case repeat = <-found:
-	case <-labelCtx.Done():
-		u.logger.Warnf("[ValidateBlock][%s] gave up after %s looking for an earlier block that mined transaction %s, to label the verdict", block.Hash().String(), timeout, missing.TxHash.String())
-	}
-
-	if earlier, ok := repeat.earlier, repeat.ok; ok {
+	if earlier, ok := u.minedInAncestor(labelCtx, block, &missing.TxHash); ok {
 		return fmt.Sprintf("repeat: transaction %s is already mined in %s on this block's chain, so the block mines it again",
 			missing.TxHash.String(), earlier)
 	}
@@ -5012,12 +4991,13 @@ func (u *BlockValidation) reValidateBlock(ctx context.Context, blockData revalid
 		caughtUpIncomplete := errors.Is(err, errors.ErrBlockIncomplete) && u.isCaughtUp(ctx)
 		floater := caughtUpIncomplete && (blockData.floaterVerdictForced || u.missingParentIsTheBlocks(ctx, blockData.block, blockAssemblyBefore))
 		if errors.Is(err, errors.ErrBlockInvalid) || floater || invalidateCorruptOnChain {
-			if floater {
-				u.logger.Errorf("[ReValidateBlock][%s] invalidating block, %s: %v", blockData.block.String(), u.floaterReason(ctx, blockData.block, err), err)
-			}
-
 			if _, invalidateBlockErr := u.blockchainClient.InvalidateBlock(ctx, blockData.block.Header.Hash()); invalidateBlockErr != nil {
 				u.logger.Errorf("[ReValidateBlock][%s][InvalidateBlock] failed to invalidate block: %s", blockData.block.String(), invalidateBlockErr)
+			}
+
+			// The label only goes to the log, so it is read after the block is acted on.
+			if floater {
+				u.logger.Errorf("[ReValidateBlock][%s] floater verdict, %s: %v", blockData.block.String(), u.floaterReason(ctx, blockData.block, err), err)
 			}
 
 			return err

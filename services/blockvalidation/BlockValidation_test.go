@@ -5611,8 +5611,8 @@ func (failingAncestryClient) CheckBlockIsAncestorOfBlock(context.Context, []uint
 	return false, errors.NewServiceError("blockchain unavailable")
 }
 
-// hangingBlockIDsStore holds a read of hash's block ids until release closes, ignoring the context as
-// a store whose reads do not honour it would; once released, the read fails.
+// hangingBlockIDsStore holds a read of hash's block ids until the caller's context ends or release
+// closes, then fails it.
 type hangingBlockIDsStore struct {
 	utxostore.Store
 	hash    chainhash.Hash
@@ -5621,10 +5621,12 @@ type hangingBlockIDsStore struct {
 
 func (s hangingBlockIDsStore) Get(ctx context.Context, hash *chainhash.Hash, f ...fields.FieldName) (*meta.Data, error) {
 	if *hash == s.hash && len(f) == 1 && f[0] == fields.BlockIDs {
-		<-s.release
-
-		// The test is over and its store may be closing, so the abandoned read touches nothing.
-		return nil, errors.NewServiceError("released after the test")
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-s.release:
+			return nil, errors.NewServiceError("released after the test")
+		}
 	}
 
 	return s.Store.Get(ctx, hash, f...)
