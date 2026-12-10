@@ -929,6 +929,8 @@ func quickCommitKillRun(t *testing.T, kind quickLaneStore, k *minedKill, recordG
 	attempt := quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
 	// The commit stores the block under the ID quick validation reserved, so its coinbase's row names it.
 	want := rowsOf(t, append(distinctPositions(t, f), lane.CoinbasePosition(f.block.ID)))
+	// Read now: a record deleted below no longer gives its position.
+	positions := subtreePositions(t, f)
 
 	utxoStore, subtreeStore, chain := f.bv.utxoStore, f.bv.subtreeStore, f.bv.blockchainClient
 	f.bv.subtreeStore = &minedKillBlobStore{Store: subtreeStore, k: k}
@@ -986,6 +988,10 @@ func quickCommitKillRun(t *testing.T, kind quickLaneStore, k *minedKill, recordG
 
 	if got := storedRows(t, f); !reflect.DeepEqual(got, want) {
 		return minedKillResult{names: names, failure: fmt.Sprintf("rows %v, want %v", got, want), firstErr: firstErr, died: died}
+	}
+
+	if fault := proofFileFaultFor(t, f, subtreeStore, positions); fault != "" {
+		return minedKillResult{names: names, failure: "after the restart the block is mined with " + fault, firstErr: firstErr, died: died}
 	}
 
 	if deleted {

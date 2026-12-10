@@ -282,6 +282,25 @@ func TestMinedStepRewritesAProofFileAPrunerDeleted(t *testing.T) {
 func proofFileFault(t *testing.T, f quickLaneCommitFixture, store blob.Store) string {
 	t.Helper()
 
+	return proofFileFaultFor(t, f, store, subtreePositions(t, f))
+}
+
+// subtreePositions is the stored lane positions of f's records, by subtree in layout order.
+func subtreePositions(t *testing.T, f quickLaneCommitFixture) [][]uint64 {
+	t.Helper()
+
+	positions := make([][]uint64, len(f.layout))
+	for i, txs := range f.layout {
+		positions[i] = storedLanePositions(t, f.store, txs)
+	}
+
+	return positions
+}
+
+// proofFileFaultFor is proofFileFault with the records' positions read before, for a record since deleted.
+func proofFileFaultFor(t *testing.T, f quickLaneCommitFixture, store blob.Store, positions [][]uint64) string {
+	t.Helper()
+
 	ctx := context.Background()
 
 	data, err := store.Get(ctx, f.block.Hash()[:], fileformat.FileTypeLaneProof)
@@ -313,8 +332,8 @@ func proofFileFault(t *testing.T, f quickLaneCommitFixture, store blob.Store) st
 
 	members := uint64(1)
 
-	for i, txs := range f.layout {
-		for j, position := range storedLanePositions(t, f.store, txs) {
+	for i, subtree := range positions {
+		for j, position := range subtree {
 			if got := p.SubtreeOf(position); got != i {
 				return fmt.Sprintf("transaction %d of subtree %d in subtree %d of the proof file", j, i, got)
 			}
@@ -323,13 +342,13 @@ func proofFileFault(t *testing.T, f quickLaneCommitFixture, store blob.Store) st
 		}
 	}
 
-	var positions uint64
+	var inFile uint64
 	for _, bm := range p.LaneUnion() {
-		positions += bm.GetCardinality()
+		inFile += bm.GetCardinality()
 	}
 
-	if positions != members {
-		return fmt.Sprintf("%d positions in the proof file, %d members", positions, members)
+	if inFile != members {
+		return fmt.Sprintf("%d positions in the proof file, %d members", inFile, members)
 	}
 
 	return ""
