@@ -156,8 +156,9 @@ func (u *Server) tryAlternativePeersForCatchup(ctx context.Context, block *model
 		}
 
 		// Every peer this run asked answered 404 for a block's data. Stop here and add no
-		// charge; the fetch charged a lone peer's 404. The caller then tries the cached
-		// alternatives that were not asked.
+		// charge; the fetch charged a lone peer's 404. The fallback after a failed primary in
+		// processCatchupChItem then walks the cached alternatives; the refused-primary branches
+		// never walk them, on this verdict or any other.
 		if gone := blockDataGoneFrom(altErr); gone != nil {
 			u.stopCatchupForGoneData(ctx, gone)
 
