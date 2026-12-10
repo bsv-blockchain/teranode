@@ -2140,9 +2140,10 @@ func (u *BlockValidation) setTxMinedStatus(ctx context.Context, blockHash *chain
 		}
 
 		// The stored-rows shortcut, only after a write that left records unmarked and found nothing
-		// else (markMinedAfterIncompleteWrite). Its gates run before its reads, so a block the gates
-		// refuse costs no more than before; one they pass pays the shortcut's reads on every retry. A
-		// failed read leaves the block to the failure path. A failed mined_set write returns without
+		// else (markMinedAfterIncompleteWrite). Unless the block's header meta refuses it, it reads the
+		// block's lane map rows, and only a block with stored rows goes on to read every record's block
+		// ids. A block refused after those reads pays them again on every retry. A failed read leaves
+		// the block to the failure path. A failed mined_set write returns without
 		// the heal marker, since the write may have committed.
 		// At strict lane input the stored rows must be proven, and this shortcut never compares them
 		// with the block, so the block takes the failure path.
