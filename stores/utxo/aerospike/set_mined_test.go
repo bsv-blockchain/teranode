@@ -817,6 +817,8 @@ func TestSetMinedMultiKeepsTheStorageCodeOfAFailedCleanup(t *testing.T) {
 		{name: "expressions: the count read fails beside a failed sibling", expressions: true, sibling: true, cleanup: "readExtraRecordCounts"},
 		{name: "lua: each record of the clear fails on its own", cleanup: "clearLockedOnRecordsMulti", fail: failClearRecords, records: " records 1-2 (ResultCode: TIMEOUT)"},
 		{name: "expressions: only the unlock of a FILTERED_OUT tx fails", expressions: true, cleanup: "applyLockClearWork", fail: failAfterReadAndClear},
+		{name: "expressions: only the page clear fails beside a failed sibling", expressions: true, sibling: true, cleanup: "clearLockedOnRecordsMulti", fail: failPageClear},
+		{name: "expressions: only the stored block id read fails beside a failed sibling", expressions: true, sibling: true, cleanup: "readStoredBlockIDs", fail: failStoredBlockIDRead},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -890,6 +892,34 @@ func failClearRecords(client *uaerospike.Client) func(*aerospike.BatchPolicy, []
 		}
 
 		return nil
+	}
+}
+
+// failPageClear fails every batch made only of record writes, which is the clear of the extra
+// records, and runs the reads and the unlock for real.
+func failPageClear(client *uaerospike.Client) func(*aerospike.BatchPolicy, []aerospike.BatchRecordIfc) aerospike.Error {
+	return func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+		for _, r := range records {
+			if _, isWrite := r.(*aerospike.BatchWrite); !isWrite {
+				return client.BatchOperate(policy, records)
+			}
+		}
+
+		return &aerospike.AerospikeError{ResultCode: types.TIMEOUT}
+	}
+}
+
+// failStoredBlockIDRead fails the read of the stored block ids and runs every other batch for real.
+func failStoredBlockIDRead(client *uaerospike.Client) func(*aerospike.BatchPolicy, []aerospike.BatchRecordIfc) aerospike.Error {
+	return func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+		for _, r := range records {
+			read, isRead := r.(*aerospike.BatchRead)
+			if !isRead || len(read.BinNames) != 1 || read.BinNames[0] != fields.BlockIDs.String() {
+				return client.BatchOperate(policy, records)
+			}
+		}
+
+		return &aerospike.AerospikeError{ResultCode: types.TIMEOUT}
 	}
 }
 

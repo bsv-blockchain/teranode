@@ -308,8 +308,8 @@ func TestStore_SetMinedMultiChunk_NoExistingTransactions(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "transaction not found")
 	assert.True(t, errors.Is(err, errors.ErrTxNotFound), "must wrap ErrTxNotFound so callers can branch on it")
-	assert.True(t, utxo.SetMinedOnlyMissing(err), "the only failures are missing records")
-	assert.Empty(t, result)
+	require.True(t, utxo.SetMinedOnlyMissing(err), "the only failures are missing records")
+	require.Empty(t, result)
 	assert.NoError(t, mock.ExpectationsWereMet())
 }
 
@@ -361,8 +361,8 @@ func TestStore_SetMinedMultiChunk_PartiallyMissing(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "transaction not found")
 	assert.True(t, errors.Is(err, errors.ErrTxNotFound))
-	assert.True(t, utxo.SetMinedOnlyMissing(err), "the only failures are missing records")
-	assert.Equal(t, map[chainhash.Hash][]uint32{*hashes[0]: {minedInfo.BlockID}}, result)
+	require.True(t, utxo.SetMinedOnlyMissing(err), "the only failures are missing records")
+	require.Equal(t, map[chainhash.Hash][]uint32{*hashes[0]: {minedInfo.BlockID}}, result)
 	assert.NoError(t, mock.ExpectationsWereMet())
 }
 

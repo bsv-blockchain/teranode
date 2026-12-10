@@ -1156,6 +1156,51 @@ func Test_updateTxMinedStatus_Internal(t *testing.T) {
 		mockStore.AssertExpectations(t)
 	})
 
+	// A batch flushed before the subtree's last is judged like the last: an unmarked failure there
+	// leaves the block unmarked even when the last batch failed only on missing records.
+	for _, c := range []struct {
+		name        string
+		firstMarked bool
+	}{
+		{name: "an unmarked failure in a batch before the last leaves the block unmarked"},
+		{name: "marked failures in every batch mark the block", firstMarked: true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			freshSettings := test.CreateBaseTestSettings(t)
+			freshSettings.UtxoStore = settings.UtxoStoreSettings{SpendBatcherSize: 1, MaxMinedBatchSize: 1, MaxMinedRoutines: 1}
+			setWorkerSettings(freshSettings)
+
+			mockStore := &utxo.MockUtxostore{}
+
+			tx1, tx2, tx3 := newTx(451), newTx(452), newTx(453)
+			block := &Block{}
+			block.Height = 100
+			block.Subtrees = []*chainhash.Hash{tx1.TxIDChainHash()}
+			block.SubtreeSlices = []*subtree.Subtree{{Nodes: []subtree.Node{
+				{Hash: *tx1.TxIDChainHash()}, {Hash: *tx2.TxIDChainHash()}, {Hash: *tx3.TxIDChainHash()},
+			}}}
+
+			missing := utxo.MarkSetMinedOnlyMissing(errors.NewTxNotFoundError("transaction not found"))
+
+			var firstErr error = errors.NewNetworkTimeoutError("simulated timeout")
+			if c.firstMarked {
+				firstErr = missing
+			}
+
+			// The batch flushed inside the loop ([tx1, tx2]), then the remainder ([tx3]).
+			mockStore.On("SetMinedMulti", mock.Anything, mock.Anything, mock.Anything).
+				Return(map[chainhash.Hash][]uint32(nil), firstErr).Once()
+			mockStore.On("SetMinedMulti", mock.Anything, mock.Anything, mock.Anything).
+				Return(map[chainhash.Hash][]uint32(nil), missing).Once()
+
+			err := updateTxMinedStatus(ctx, logger, freshSettings, mockStore, block, 15, map[uint32]bool{9: true}, true, nil, false)
+
+			require.ErrorContains(t, err, "failed to set mined status for 2 batches")
+			require.Equal(t, c.firstMarked, minedWriteIncomplete(err))
+			mockStore.AssertExpectations(t)
+		})
+	}
+
 	// The error for unmarked records hides a verdict the write also reached, so it must not say the
 	// write found nothing else.
 	for _, c := range []struct {
