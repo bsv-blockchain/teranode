@@ -306,6 +306,21 @@ func TestLaneWindowReloadWithNoFloor(t *testing.T) {
 	require.Zero(t, laneWindowUnminedSince(t, store, mined), "repaired")
 }
 
+// A reset that validates inputs locks a capped record whose parents could not be read: the cap
+// runs before validation, which would otherwise leave it out unlocked.
+func TestLaneWindowReloadLocksCappedBeforeValidating(t *testing.T) {
+	idx := laneWindowIndex(t, 900, nil)
+	ba, store := setupLaneWindowReload(t, false, idx, 1005, laneWindowIDs(900, 1005))
+
+	capSkip := store.add(t, chainhash.HashH([]byte("window-parent")), 1, lane.Pack(2, 600), false, func(r *utxo.LaneWindowRecord) {
+		r.Tx.Skip, r.Tx.TxInpoints = true, nil
+	})
+
+	require.NoError(t, ba.loadUnminedTransactions(t.Context(), true, true))
+	require.False(t, ba.subtreeProcessor.GetCurrentTxMap().Exists(capSkip))
+	require.True(t, laneWindowLocked(t, store, capSkip))
+}
+
 // A reload that cannot judge what it reads fails, to be retried, rather than load a mined record
 // or lose an unmined one.
 func TestLaneWindowReloadFails(t *testing.T) {
