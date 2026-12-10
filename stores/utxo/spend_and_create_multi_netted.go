@@ -523,8 +523,9 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 	// main, but this call created its record unfinished. Nothing claims an output of the failed parent
 	// for it, so that parent's release would not find it. When an ancestor in the list was refused at an
 	// immature, frozen or hash-mismatched input (RefusedForEveryWriter), it is released here, with
-	// anything an earlier stopped run left it holding. A writer at a height where that coinbase has
-	// matured can race the release, as a writer can race main's rollback of a refused transaction.
+	// anything an earlier stopped run left it holding. A writer that no longer meets the refusal (a
+	// coinbase matured at its height, a freeze lifted or a reassignment hold expired) can race the
+	// release, as a writer can race main's rollback of a refused transaction.
 	// After any other failure another list may still finish it, so it is left for the fallback.
 	if levelMode {
 		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bound)
