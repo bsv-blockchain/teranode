@@ -301,6 +301,19 @@ func NewBlockIDOrderError(message string, params ...interface{}) *Error {
 	return New(ERR_BLOCK_ID_ORDER, message, params...)
 }
 
+// ErrBlockQuickValidationUnfinished is the code StoreBlock refuses a block stored without an id
+// with, while an id reservation for its hash is visible, the block is not stored, and its height is
+// at or below the highest checkpoint. Declared on its own so the aligned block above is left as it is.
+var ErrBlockQuickValidationUnfinished = New(ERR_BLOCK_QUICK_VALIDATION_UNFINISHED, "the block's id is reserved and the block is not stored")
+
+// NewBlockQuickValidationUnfinishedError creates a new error for a block stored without an id
+// while an id reservation for its hash is visible and the block is not stored. Quick validation
+// takes one before it writes the block's records, and the AssignBlockID RPC can take one for any
+// hash. Callers match it with Is(err, ErrBlockQuickValidationUnfinished).
+func NewBlockQuickValidationUnfinishedError(message string, params ...interface{}) *Error {
+	return New(ERR_BLOCK_QUICK_VALIDATION_UNFINISHED, message, params...)
+}
+
 // IsBlockBodyMismatch reports whether err carries ERR_BLOCK_BODY_MISMATCH anywhere
 // in its chain: a block body that was read to its declared end and cannot be the
 // block its header names (wrong merkle root, duplicate transaction, no coinbase).

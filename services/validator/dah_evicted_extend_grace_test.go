@@ -27,12 +27,15 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/settings"
 	blockchainstore "github.com/bsv-blockchain/teranode/stores/blockchain"
 	bcsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/test/utils/transactions"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/mock"
@@ -317,6 +320,39 @@ func TestValidate_ExtendStepDAHEvictedParentGrace(t *testing.T) {
 			require.True(t, errors.Is(err, errors.ErrTxMissingParent), "missing-parent error must surface, got: %v", err)
 			// The flags are checked before the blockchain round-trip.
 			require.Empty(t, chainClient.asked)
+			mockStore.AssertExpectations(t)
+		})
+	}
+
+	// Under strict lane input the blessed record is answered with its stored lane position, and
+	// refused when it has none.
+	for _, tc := range []struct {
+		name     string
+		position uint64
+		wantErr  bool
+	}{
+		{name: "strict lane input, child stored with a position", position: lane.Pack(4, 9)},
+		{name: "strict lane input, child stored without a position", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tx := makeExtendGraceTx(t)
+			v, mockStore, _ := setupExtendGraceValidator(t, tx, chain, extendGraceSetup{childMeta: minedRecord(t, tx, chain.mainIDs[1])})
+
+			v.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+			v.settings.UtxoStore.SetLaneConversionFinished(true)
+
+			mockStore.On("Get", mock.Anything, tx.TxIDChainHash(), []fields.FieldName{fields.LanePosition}).Return(&meta.Data{LanePosition: tc.position}, nil)
+
+			got, err := v.validateInternal(context.Background(), tx, 100, &Options{})
+			if tc.wantErr {
+				require.ErrorIs(t, err, errors.ErrProcessing)
+				require.Nil(t, got)
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, tc.position, got.LanePosition)
 			mockStore.AssertExpectations(t)
 		})
 	}
@@ -627,7 +663,7 @@ func TestExtendGraceRequiresEveryParentAbsent(t *testing.T) {
 		tx, parentA := makeTwoParentGraceTx(t)
 		v, mockStore, chainClient := setupExtendGraceValidator(t, tx, chain, extendGraceSetup{childMeta: minedRecord(t, tx, chain.mainIDs[0]), parentResult: []utxo.ParentOutput{notFound}})
 
-		opts := &Options{PrefetchedParents: map[chainhash.Hash]*meta.Data{*parentA.TxIDChainHash(): {Tx: parentA, BlockHeights: []uint32{50}}}}
+		opts := &Options{PrefetchedOutputs: prefetchedOutputs(tx, map[chainhash.Hash]*meta.Data{*parentA.TxIDChainHash(): {Tx: parentA, BlockHeights: []uint32{50}}})}
 
 		txMetaData, err := v.validateInternal(context.Background(), tx, 100, opts)
 

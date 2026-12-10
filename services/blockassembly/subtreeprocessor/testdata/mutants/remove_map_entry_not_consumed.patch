@@ -1,0 +1,18 @@
+diff --git a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
+--- a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
++++ b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
+@@ -9398,13 +9398,13 @@ func (stp *SubtreeProcessor) processRemainderTxHashes(ctx context.Context, chain
+ 					pos++
+ 
+ 					continue
+ 				}
+ 
+ 				if f&flagIsRemoveMap != 0 {
+-					_ = stp.removeMap.Delete(node.Hash)
++					// mutant: the removeMap entry is never consumed
+ 				}
+ 			}
+ 
+ 			if pos != len(view) {
+ 				return errors.NewProcessingError("[processRemainderTxHashes] subtree %d kept %d nodes, counted %d", idx, pos, len(view))
+ 			}

@@ -12,11 +12,13 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/services/blockassembly/subtreeprocessor"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob/memory"
 	blockchainstore "github.com/bsv-blockchain/teranode/stores/blockchain"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	utxostoresql "github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/ordishs/gocore"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -379,4 +381,178 @@ func generateTestTransactionsForDiskSort(tb testing.TB, count int) []*bt.Tx {
 	}
 
 	return transactions
+}
+
+// lanePositionIteratorStore hands each unmined tx the lane position the test gives it, as the
+// utxoset and Aerospike iterators do at utxostore_laneMigration shadow (the SQL store reads none).
+type lanePositionIteratorStore struct {
+	utxo.Store
+	positions map[chainhash.Hash]uint64
+}
+
+func (s *lanePositionIteratorStore) GetUnminedTxIterator() (utxo.UnminedTxIterator, error) {
+	it, err := s.Store.GetUnminedTxIterator()
+	if err != nil {
+		return nil, err
+	}
+
+	return &lanePositionIterator{UnminedTxIterator: it, positions: s.positions}, nil
+}
+
+type lanePositionIterator struct {
+	utxo.UnminedTxIterator
+	positions map[chainhash.Hash]uint64
+}
+
+func (it *lanePositionIterator) Next(ctx context.Context) ([]*utxo.UnminedTransaction, error) {
+	batch, err := it.UnminedTxIterator.Next(ctx)
+
+	for _, tx := range batch {
+		if tx.Node != nil {
+			tx.LanePosition = it.positions[tx.Hash]
+		}
+	}
+
+	return batch, err
+}
+
+// reloadLaneCases are the lane settings a reload runs at: whether one of its records has no lane
+// position, and whether strict lane input then fails the reload, naming that record.
+var reloadLaneCases = []struct {
+	name                    string
+	shadow, strict, missing bool
+}{
+	{name: "off"},
+	{name: "shadow", shadow: true},
+	{name: "shadow, a record without a position", shadow: true, missing: true},
+	{name: "strict", shadow: true, strict: true},
+	{name: "strict, a record without a position", shadow: true, strict: true, missing: true},
+}
+
+// reloadLaneRecords creates five unmined records, the third without a lane position when missing,
+// and sets the iterator to hand each its position.
+func reloadLaneRecords(t *testing.T, ba *BlockAssembler, utxoStore utxo.Store, laneNumber uint8, missing bool) (map[chainhash.Hash]uint64, chainhash.Hash) {
+	t.Helper()
+
+	positions := make(map[chainhash.Hash]uint64)
+
+	var unpositioned chainhash.Hash
+
+	for i, tx := range generateTestTransactionsForDiskSort(t, 5) {
+		_, _, err := utxoStore.SpendAndCreate(context.Background(), tx, 1, utxo.WithCreateOnly())
+		require.NoError(t, err)
+
+		position := lane.Pack(laneNumber, uint64(i+1))
+		if missing && i == 2 {
+			position = lane.None
+			unpositioned = *tx.TxIDChainHash()
+		}
+
+		positions[*tx.TxIDChainHash()] = position
+	}
+
+	ba.utxoStore = &lanePositionIteratorStore{Store: utxoStore, positions: positions}
+
+	return positions, unpositioned
+}
+
+// requireReloadLanePositions checks a reload's outcome for one of reloadLaneCases: under strict
+// lane input a record without a position fails it before any tx of its batch (here all five)
+// enters the pool; otherwise every tx is in the pool with its position, none at off.
+func requireReloadLanePositions(t *testing.T, ba *BlockAssembler, err error, strict, shadow bool, positions map[chainhash.Hash]uint64, unpositioned chainhash.Hash) {
+	t.Helper()
+
+	txMap := ba.subtreeProcessor.GetCurrentTxMap()
+
+	if strict && unpositioned != (chainhash.Hash{}) {
+		require.ErrorContains(t, err, unpositioned.String())
+
+		for hash := range positions {
+			require.False(t, txMap.Exists(hash), "tx %s", hash)
+		}
+
+		return
+	}
+
+	require.NoError(t, err)
+
+	for hash, position := range positions {
+		require.True(t, txMap.Exists(hash))
+
+		want := position
+		if !shadow {
+			want = 0
+		}
+
+		require.Equal(t, want, txMap.Position(hash))
+	}
+}
+
+// TestLoadUnminedTransactionsWithDiskSortKeepsLanePositions: at shadow the reload's disk sort
+// carries each tx's lane position into the pool; at off the pool keeps none. Under strict lane
+// input a record without a position fails the reload.
+func TestLoadUnminedTransactionsWithDiskSortKeepsLanePositions(t *testing.T) {
+	initPrometheusMetrics()
+
+	for _, c := range reloadLaneCases {
+		t.Run(c.name, func(t *testing.T) {
+			ba, utxoStore, cleanup := setupDiskSortTest(t)
+			defer cleanup()
+
+			if c.shadow {
+				ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+				ba.settings.UtxoStore.SetLaneConversionFinished(c.strict)
+			}
+
+			positions, unpositioned := reloadLaneRecords(t, ba, utxoStore, 6, c.missing)
+
+			refusedBefore := lane.StrictRefusals(laneService, lane.StrictStoreRead, lane.StrictReasonOwnMissing)
+			err := ba.loadUnminedTransactionsWithDiskSort(context.Background(), false)
+
+			wantRefusals := 0.0
+			if c.strict && c.missing {
+				wantRefusals = 1
+			}
+
+			require.Equal(t, wantRefusals, lane.StrictRefusals(laneService, lane.StrictStoreRead, lane.StrictReasonOwnMissing)-refusedBefore)
+			requireReloadLanePositions(t, ba, err, c.strict, c.shadow, positions, unpositioned)
+		})
+	}
+}
+
+// TestLoadUnminedTransactionsSequentiallyKeepsLanePositions: at shadow a reload without the disk
+// sort, adding each tx on its own (UnminedLoadingBatchSize 0) or in batches, carries each tx's lane
+// position into the pool, on a startup load and a reset's reload. Strict refuses as the sort does.
+func TestLoadUnminedTransactionsSequentiallyKeepsLanePositions(t *testing.T) {
+	initPrometheusMetrics()
+
+	for _, isReload := range []bool{false, true} {
+		for _, batchSize := range []int{0, 2} {
+			for _, c := range reloadLaneCases {
+				if !c.shadow {
+					continue // the in-memory reload is tested at off elsewhere
+				}
+
+				name := map[bool]string{false: "startup", true: "reset reload"}[isReload] + map[int]string{0: ", one by one", 2: ", in batches"}[batchSize] + "/" + c.name
+
+				t.Run(name, func(t *testing.T) {
+					ba, utxoStore, cleanup := setupDiskSortTest(t)
+					defer cleanup()
+
+					if c.shadow {
+						ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+						ba.settings.UtxoStore.SetLaneConversionFinished(c.strict)
+					}
+
+					ba.settings.BlockAssembly.UnminedTxDiskSortEnabled = false
+					ba.settings.BlockAssembly.UnminedLoadingBatchSize = batchSize
+
+					positions, unpositioned := reloadLaneRecords(t, ba, utxoStore, 7, c.missing)
+
+					err := ba.loadUnminedTransactions(context.Background(), isReload)
+					requireReloadLanePositions(t, ba, err, c.strict, c.shadow, positions, unpositioned)
+				})
+			}
+		}
+	}
 }

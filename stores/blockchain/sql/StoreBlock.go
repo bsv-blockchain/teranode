@@ -23,7 +23,6 @@ import (
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/util"
-	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 	"github.com/bsv-blockchain/teranode/util/usql"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -317,46 +316,20 @@ func (s *SQL) storeBlockAttempt(ctx context.Context, block *model.Block, peerID 
 	// transaction grows with the fork's depth but not with the size of the blocks: it
 	// touches block rows only, never transactions or coins.
 	//
-	// The common extend without lane map rows keeps its single auto-committed INSERT,
-	// which already writes the correct flag and needs no repair. With rows, at
-	// utxostore_laneMigration shadow, it is one transaction holding the INSERT and the rows.
+	// The common extend keeps its single auto-committed INSERT, which already writes the
+	// correct flag and needs no repair. A block's lane map rows are not written here: block
+	// validation's mined step inserts them after the block is stored.
 	var (
 		newBlockID    uint64
+		parentID      uint64
 		height        uint32
 		storedInvalid bool
 		reconcileErr  error
 		err           error
 	)
 
-	// The block's lane map rows, at utxostore_laneMigration shadow, go in the block's own
-	// transaction (insertLaneMapRowsWithBlock). An invalid block gets none.
-	laneRows, laneRowsRefused := s.checkedLaneMapRows(block, storeBlockOptions)
-
-	if laneRows != nil {
-		// On SQLite the lane write lock is a process mutex only the holder of the whole
-		// transaction can take, before it begins: see insertLaneMapRowsTx.
-		unlockLanes := s.lockLaneProcess()
-		defer unlockLanes()
-	}
-
-	if onMainChain && laneRows != nil {
-		// The common extend, with its rows: one transaction holding the INSERT and the rows,
-		// instead of the auto-committed INSERT below.
-		err = s.db.RetryTx(ctx, nil, func(tx *sql.Tx) error {
-			var storeErr error
-
-			newBlockID, height, _, storedInvalid, storeErr = s.storeBlock(ctx, tx, block, peerID, storeBlockOptions, onMainChain)
-			if storeErr != nil || storedInvalid {
-				return storeErr
-			}
-
-			return s.insertLaneMapRowsWithBlock(ctx, tx, block, newBlockID, laneRows)
-		})
-		if err != nil {
-			return 0, height, s.typedStoreBlockError(err, block)
-		}
-	} else if onMainChain {
-		newBlockID, height, _, storedInvalid, err = s.storeBlock(ctx, s.db, block, peerID, storeBlockOptions, onMainChain)
+	if onMainChain {
+		newBlockID, height, _, storedInvalid, parentID, err = s.storeBlock(ctx, s.db, block, peerID, storeBlockOptions, onMainChain)
 		if err != nil {
 			return 0, height, s.typedStoreBlockError(err, block)
 		}
@@ -419,7 +392,7 @@ func (s *SQL) storeBlockAttempt(ctx context.Context, block *model.Block, peerID 
 				}
 			}
 
-			newBlockID, height, _, storedInvalid, storeErr = s.storeBlock(ctx, tx, block, peerID, storeBlockOptions, onMainChain)
+			newBlockID, height, _, storedInvalid, parentID, storeErr = s.storeBlock(ctx, tx, block, peerID, storeBlockOptions, onMainChain)
 			if storeErr != nil {
 				return storeErr
 			}
@@ -439,12 +412,6 @@ func (s *SQL) storeBlockAttempt(ctx context.Context, block *model.Block, peerID 
 			// still seen.
 			if forkErr := s.rejectForkBelowPassedCheckpoint(block.Hash(), height, bestHeight); forkErr != nil {
 				return forkErr
-			}
-
-			if laneRows != nil {
-				if storeErr = s.insertLaneMapRowsWithBlock(ctx, tx, block, newBlockID, laneRows); storeErr != nil {
-					return storeErr
-				}
 			}
 
 			reconcile := func() (bool, int64, error) {
@@ -526,28 +493,19 @@ func (s *SQL) storeBlockAttempt(ctx context.Context, block *model.Block, peerID 
 		}
 	}
 
-	// The block is stored: count what this attempt did with its rows, once. A block stored as
-	// invalid, asked for or inherited from an invalid parent, takes no rows, so it counts nothing,
-	// whatever an earlier attempt of the same store did with them.
-	if !storedInvalid {
-		if laneRowsRefused {
-			lane.CountRowInsertFailure()
-		}
-
-		if laneRows != nil {
-			laneRows.observe()
-		}
-	}
-
 	// Cache the timestamp only once the row is committed. Doing it inside storeBlock
 	// let a rolled-back fork attempt leave an entry with no row behind it, which the
 	// next block's median-time-past would then read.
 	if !storedInvalid {
-		s.blockTimestampCache.Add(height, block.Header.Timestamp)
+		s.blockTimestampCache.Add(newBlockID, parentID, block.Header.Timestamp)
 	}
 
 	// Reset response cache to invalidate cached best block ID and headers
 	s.ResetResponseCache()
+
+	if s.storedHook != nil {
+		s.storedHook()
+	}
 
 	// The block is now committed under newBlockID; drop any reservation so the
 	// in-memory map does not grow and future AssignBlockID calls resolve via the
@@ -559,8 +517,15 @@ func (s *SQL) storeBlockAttempt(ctx context.Context, block *model.Block, peerID 
 	// priority over the reservations table regardless. A failure here is harmless —
 	// the row is redundant and the age-based sweep will reclaim it — so log and do
 	// not fail the (already-committed) StoreBlock.
-	if _, err := s.db.ExecContext(ctx, `DELETE FROM block_id_reservations WHERE hash = $1`, block.Hash()[:]); err != nil {
-		s.logger.Warnf("[StoreBlock][%s] failed to delete durable block-id reservation (harmless, sweep will reclaim): %v", block.Hash().String(), err)
+	//
+	// A block stored without an id has no reservation to drop: storeBlock refused it if one
+	// existed (refuseUnfinishedQuickValidation), so that read takes this statement's place
+	// and the path makes as many statements as before. A reservation taken between that read
+	// and the commit lapses with the age-based sweep.
+	if storeBlockOptions.ID != 0 || height == 0 {
+		if _, err := s.db.ExecContext(ctx, `DELETE FROM block_id_reservations WHERE hash = $1`, block.Hash()[:]); err != nil {
+			s.logger.Warnf("[StoreBlock][%s] failed to delete durable block-id reservation (harmless, sweep will reclaim): %v", block.Hash().String(), err)
+		}
 	}
 
 	// Fast path: the block was inserted with onMainChain=true (its parent is the
@@ -635,7 +600,6 @@ func (s *SQL) storeBlockAttempt(ctx context.Context, block *model.Block, peerID 
 		s.updateMaxBlockID(newBlockID)
 
 		if s.useInMemoryChainCheck {
-			s.blockTimestampCache.Clear()
 			s.resetChainWalkCache()
 
 			rebuildCtx, rebuildCancel := context.WithTimeout(context.Background(), rebuildOffChainSetTimeout)
@@ -696,7 +660,6 @@ func (s *SQL) storeBlockAttempt(ctx context.Context, block *model.Block, peerID 
 			}
 		}
 		if s.useInMemoryChainCheck {
-			s.blockTimestampCache.Clear()
 			s.updateMaxBlockID(newBlockID)
 			rebuildCtx, rebuildCancel := context.WithTimeout(context.Background(), rebuildOffChainSetTimeout)
 			defer rebuildCancel()
@@ -714,7 +677,6 @@ func (s *SQL) storeBlockAttempt(ctx context.Context, block *model.Block, peerID 
 		rebuildCtx, rebuildCancel := context.WithTimeout(context.Background(), rebuildOffChainSetTimeout)
 		defer rebuildCancel()
 		if s.useInMemoryChainCheck {
-			s.blockTimestampCache.Clear()
 			s.updateMaxBlockID(newBlockID)
 			s.resetChainWalkCache()
 		}
@@ -878,9 +840,11 @@ type execQuerier interface {
 //   - uint32: The height of the block in the blockchain
 //   - []byte: The calculated cumulative chain work for this block as a byte array
 //   - bool: Whether the row was written invalid, by request or inherited from an invalid parent
+//   - uint64: The parent block's database ID, which StoreBlock records with the new block in the
+//     median-time cache once the row is committed
 //   - error: Any error encountered during the operation, including validation failures. A
 //     failed INSERT returns the driver's error unwrapped; StoreBlock types it
-func (s *SQL) storeBlock(ctx context.Context, exec execQuerier, block *model.Block, peerID string, storeBlockOptions options.StoreBlockOptions, onMainChain bool) (uint64, uint32, []byte, bool, error) {
+func (s *SQL) storeBlock(ctx context.Context, exec execQuerier, block *model.Block, peerID string, storeBlockOptions options.StoreBlockOptions, onMainChain bool) (uint64, uint32, []byte, bool, uint64, error) {
 	var (
 		coinbaseTxID string
 		q            string
@@ -893,7 +857,7 @@ func (s *SQL) storeBlock(ctx context.Context, exec execQuerier, block *model.Blo
 	genesis, height, previousBlockID, previousChainWork, previousBlockInvalid, err := s.getPreviousBlockData(ctx, coinbaseTxID, block)
 	if err != nil {
 		s.logger.Errorf("[StoreBlock] Failed to get previous block data for block %s: %v", block.Hash().String(), err)
-		return 0, 0, nil, false, err
+		return 0, 0, nil, false, 0, err
 	}
 
 	storeAsInvalid := previousBlockInvalid || storeBlockOptions.Invalid
@@ -912,7 +876,7 @@ func (s *SQL) storeBlock(ctx context.Context, exec execQuerier, block *model.Blo
 	// branch of getPreviousBlockData does not start enforcing anything on genesis.
 	if !storeAsInvalid {
 		if err := s.validateCoinbaseHeight(block, height); err != nil {
-			return 0, 0, nil, false, err
+			return 0, 0, nil, false, 0, err
 		}
 	}
 
@@ -928,7 +892,7 @@ func (s *SQL) storeBlock(ctx context.Context, exec execQuerier, block *model.Blo
 
 	// Genesis blocks cannot have custom IDs (except during initialization with ID=0)
 	if genesis && storeBlockOptions.ID > 0 {
-		return 0, 0, nil, false, errors.NewInvalidArgumentError("genesis block cannot have custom ID")
+		return 0, 0, nil, false, 0, errors.NewInvalidArgumentError("genesis block cannot have custom ID")
 	}
 
 	// A caller-chosen id must be the one reserved for this hash, because the
@@ -937,7 +901,7 @@ func (s *SQL) storeBlock(ctx context.Context, exec execQuerier, block *model.Blo
 	if useCustomID && !genesis {
 		alreadyStored, err := s.checkCallerSuppliedBlockID(ctx, block.Hash(), storeBlockOptions.ID)
 		if err != nil {
-			return 0, 0, nil, false, err
+			return 0, 0, nil, false, 0, err
 		}
 
 		// A hash that is already stored goes on to the INSERT, which returns
@@ -945,21 +909,29 @@ func (s *SQL) storeBlock(ctx context.Context, exec execQuerier, block *model.Blo
 		// attempt landed treat that as success, so a late caller still holding a
 		// refused id must not get the id-order refusal, nor drop a reservation.
 		//
-		// Checked before the INSERT, because the extend path without lane map rows
-		// auto-commits it. This runs for a block stored invalid too, unlike the BIP34
+		// Checked before the INSERT, because the extend path auto-commits it. This runs for a block stored invalid too, unlike the BIP34
 		// guard above: the rule is about the row's place in the parent_id graph, which
 		// the ancestry walks follow whatever the invalid flag says, not about the
 		// block's validity.
 		if err := checkBlockIDAboveParent(block, storeBlockOptions.ID, previousBlockID); err != nil && !alreadyStored {
 			// The reservation is stale. Drop it so the caller's next AssignBlockID
 			// takes a fresh id above the parent, rather than being refused with the
-			// same id until the age-based sweep removes it. A fallback that reuses
+			// same id for good: the sweep keeps a reservation of a block not stored. A fallback that reuses
 			// the same *model.Block keeps its block.ID and is refused again; the
 			// fresh id comes on an attempt that decodes the block anew, such as the
 			// legacy park's retry.
 			s.dropBlockIDReservation(ctx, block.Hash(), storeBlockOptions.ID)
 
-			return 0, 0, nil, false, err
+			return 0, 0, nil, false, 0, err
+		}
+	}
+
+	// A block stored without an id while a reservation for its hash is visible and the block is not
+	// stored is refused, valid or invalid, at a height quick validation runs at. Above it no quick
+	// validation took the reservation. See refuseUnfinishedQuickValidation.
+	if !useCustomID && !genesis && height <= s.quickValidationTopHeight() {
+		if err := s.refuseUnfinishedQuickValidation(ctx, block.Hash()); err != nil {
+			return 0, 0, nil, false, 0, err
 		}
 	}
 
@@ -1095,19 +1067,19 @@ RETURNING id
 
 	cumulativeChainWorkBytes, err := calculateAndPrepareChainWork(previousChainWork, block)
 	if err != nil {
-		return 0, 0, nil, false, err // Return error from calculation
+		return 0, 0, nil, false, 0, err // Return error from calculation
 	}
 
 	// Calculate Median Time Past (MTP) for this block
 	medianTimePast, err := s.calculateMedianTimePastForHeight(ctx, height, previousBlockID)
 	if err != nil {
 		s.logger.Errorf("[StoreBlock] Failed to calculate MTP for height %d (CSVHeight=%d): %v", height, s.chainParams.CSVHeight, err)
-		return 0, 0, nil, false, err
+		return 0, 0, nil, false, 0, err
 	}
 
 	subtreeBytes, err := block.SubTreeBytes()
 	if err != nil {
-		return 0, 0, nil, false, errors.NewStorageError("failed to get subtree bytes", err)
+		return 0, 0, nil, false, 0, errors.NewStorageError("failed to get subtree bytes", err)
 	}
 
 	coinbaseBytes := []byte{}
@@ -1197,26 +1169,87 @@ RETURNING id
 		// Returned raw: the fork path runs this inside RetryTx, which classifies a
 		// driver error by its concrete type. StoreBlock types it afterwards through
 		// typedStoreBlockError.
-		return 0, 0, nil, false, err
+		return 0, 0, nil, false, 0, err
 	}
 
 	defer rows.Close()
 
 	rowFound := rows.Next()
 	if !rowFound {
-		return 0, 0, nil, false, errors.NewBlockExistsError("block already exists: %s", block.Hash())
+		return 0, 0, nil, false, 0, errors.NewBlockExistsError("block already exists: %s", block.Hash())
 	}
 
 	var newBlockID uint64
 	if err = rows.Scan(&newBlockID); err != nil {
-		return 0, 0, nil, false, errors.NewStorageError("failed to scan new block id", err)
+		return 0, 0, nil, false, 0, errors.NewStorageError("failed to scan new block id", err)
 	}
 
 	// The MTP timestamp cache is updated by StoreBlock once the row has committed,
 	// never here: on the fork path this runs inside a transaction that may still
 	// roll back.
 
-	return newBlockID, height, cumulativeChainWorkBytes, storeAsInvalid, nil
+	return newBlockID, height, cumulativeChainWorkBytes, storeAsInvalid, previousBlockID, nil
+}
+
+// reservationCheckLockWait bounds refuseUnfinishedQuickValidation's wait on a reservation row
+// another session holds locked, as laneMapRowsLockTimeout bounds the lane rows' insert.
+const reservationCheckLockWait = 2 * time.Second
+
+// refuseUnfinishedQuickValidation refuses a block stored without an id while a reservation for its
+// hash is visible and the block is not stored. The reservation may be one quick validation took, or
+// one the blockchain AssignBlockID RPC took for any hash it was sent. Quick validation writes every
+// record of the block, tagged with the reserved id, before it stores the block
+// under that id, which drops the reservation. So a reservation taken by quick validation means a
+// quick validation of this block started and has not committed, and it may have stopped part way, as a shutdown or a crash
+// leaves it. Its records then look like any other existing record: full validation skips the
+// transactions it finds and never spends the inputs a cut run left unspent, and it trusts a
+// .subtree file the run wrote before its creates finished. Storing the block that way left
+// mainnet records that were never created and inputs that were never spent. Quick validation
+// spends again and skips what exists, so it alone can finish the block, and this refusal leaves
+// the block to it. An invalid verdict is refused too: when quick validation took the reservation, the
+// block's headers were proved to a checkpoint, so the verdict comes from what the cut run left,
+// such as a .subtree file whose fees it wrote as 0.
+//
+// Free in normal running: the in-memory reservation is checked first, then the durable one, and
+// that statement replaces the reservation delete this path used to make after the insert.
+func (s *SQL) refuseUnfinishedQuickValidation(ctx context.Context, blockHash *chainhash.Hash) error {
+	reserved := s.blockIDReservations.Get(*blockHash) != nil
+
+	if !reserved {
+		// An UPDATE that changes nothing, so the check costs what the delete it replaces cost: one
+		// statement that reads no row back. It counts the durable reservation, which outlives the
+		// in-memory one across a restart. StoreBlock holds slowPathMu here, so a wait on a row
+		// another session holds locked is bounded: the store fails and is retried instead.
+		checkCtx, cancel := context.WithTimeout(ctx, reservationCheckLockWait)
+		res, err := s.db.ExecContext(checkCtx, `UPDATE block_id_reservations SET block_id = block_id WHERE hash = $1`, blockHash[:])
+
+		cancel()
+		if err != nil {
+			return errors.NewStorageError("[StoreBlock][%s] failed to look up durable block-id reservation", blockHash.String(), err)
+		}
+
+		n, err := res.RowsAffected()
+		if err != nil {
+			return errors.NewStorageError("[StoreBlock][%s] failed to look up durable block-id reservation", blockHash.String(), err)
+		}
+
+		reserved = n > 0
+	}
+
+	if !reserved {
+		return nil
+	}
+
+	// A reservation left beside a stored block, by a race between AssignBlockID and a store of
+	// the same hash, says nothing about this attempt: the insert answers "block already exists" as
+	// it always has. Read only on this path, so the normal path pays nothing for it.
+	if _, stored, err := s.blockIDByHash(ctx, blockHash); err != nil {
+		return err
+	} else if stored {
+		return nil
+	}
+
+	return errors.NewBlockQuickValidationUnfinishedError("[StoreBlock][%s] an id reservation for this block is held and the block is not stored", blockHash.String())
 }
 
 // checkBlockIDAboveParent refuses a block whose id is not above its parent's id.
@@ -1542,18 +1575,14 @@ func (s *SQL) calculateMedianTimePastForHeight(ctx context.Context, height uint3
 		return 0, nil
 	}
 
-	// Calculate the range: [height-11, height-1] (previous 11 blocks)
-	startHeight := height - medianTimeBlocks
-	endHeight := height - 1
-
-	// Fast path: check in-memory cache before hitting the database.
-	if cached := s.blockTimestampCache.GetRange(startHeight, endHeight); cached != nil {
+	// Fast path: follow the parent block's own parent links through the in-memory cache.
+	if cached := s.blockTimestampCache.Ancestors(parentBlockID, medianTimeBlocks); cached != nil {
 		return calculateMTPFromTimestamps(cached)
 	}
 
-	// Slow path: walk back through the parent chain from the parent block.
-	// This ensures we only get timestamps from the actual chain being extended,
-	// not from fork blocks that happen to share the same height range.
+	// Slow path: walk back through the parent chain from the parent block in SQL, which also
+	// fills the cache. Like the fast path, it only reads the chain being extended, never fork
+	// blocks that happen to share the same heights.
 	timestamps, err := s.fetchBlockTimestampsByParentChain(ctx, parentBlockID, medianTimeBlocks)
 	if err != nil {
 		return 0, err
@@ -1569,16 +1598,18 @@ func (s *SQL) calculateMedianTimePastForHeight(ctx context.Context, height uint3
 func (s *SQL) fetchBlockTimestampsByParentChain(ctx context.Context, startBlockID uint64, count int) ([]uint32, error) {
 	q := `
 		WITH RECURSIVE chain AS (
-			SELECT block_time, parent_id, 1 AS depth
+			SELECT id, block_time, parent_id, 1 AS depth
 			FROM blocks WHERE id = $1
 			UNION ALL
-			SELECT b.block_time, b.parent_id, c.depth + 1
+			SELECT b.id, b.block_time, b.parent_id, c.depth + 1
 			FROM blocks b
 			JOIN chain c ON b.id = c.parent_id
 			WHERE c.depth < $2
 		)
-		SELECT block_time FROM chain ORDER BY depth DESC
+		SELECT id, COALESCE(parent_id, 0), block_time FROM chain ORDER BY depth DESC
 	`
+	s.parentWalkQueries.Add(1)
+
 	rows, err := s.db.QueryContext(ctx, q, startBlockID, count)
 	if err != nil {
 		return nil, errors.NewStorageError("failed to walk parent chain from block ID %d for %d blocks", startBlockID, count, err)
@@ -1587,10 +1618,18 @@ func (s *SQL) fetchBlockTimestampsByParentChain(ctx context.Context, startBlockI
 
 	timestamps := make([]uint32, 0, count)
 	for rows.Next() {
-		var blockTime uint32
-		if err := rows.Scan(&blockTime); err != nil {
+		var (
+			id, parentID uint64
+			blockTime    uint32
+		)
+
+		if err := rows.Scan(&id, &parentID, &blockTime); err != nil {
 			return nil, errors.NewStorageError("failed to scan block timestamp", err)
 		}
+
+		// These rows are committed ancestors of the block being stored, so caching them is safe
+		// whether or not that block's own write commits.
+		s.blockTimestampCache.Add(id, parentID, blockTime)
 		timestamps = append(timestamps, blockTime)
 	}
 

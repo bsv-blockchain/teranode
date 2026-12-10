@@ -144,7 +144,8 @@ func RecheckStoredTxWithParents(ctx context.Context, utxoStore utxo.Store, txVal
 
 	extended := tx.Clone()
 
-	utxoHeights, _, err := resolveParentOutputsFrom(ctx, utxoStore, extended, extended.TxIDChainHash().String(), nil, nil)
+	// without inputLanes the resolution reads nothing but the store
+	utxoHeights, _, err := (&Validator{utxoStore: utxoStore}).resolveParentOutputs(ctx, extended, extended.TxIDChainHash().String(), nil, nil)
 	if err != nil {
 		return err
 	}

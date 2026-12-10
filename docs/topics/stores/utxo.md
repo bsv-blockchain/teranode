@@ -527,7 +527,7 @@ The following datastores are supported (either in development / experimental or 
 3. **Sql**:
 
     - A SQL database, currently Postgresql and SqlLite are in scope, can be used to store UTXOs.
-    - Provides a balance of performance and persistence, suitable for medium to large-scale applications.
+    - `postgres://` is for development and testing, not for mainnet. The other PostgreSQL store is Utxoset (`utxoset://`), below.
     - Offers the ability to query and analyze UTXO data using SQL.
 
 4. **Utxoset**:
@@ -743,6 +743,7 @@ The current writers, re-derived directly from the code (not from the settings/de
 | **`seeder`** | `cmd/seeder/seeder.go` | `SpendAndCreate` | Bulk-loads a UTXO set from an external source (e.g. a snapshot) directly into the store to bootstrap a node. |
 | **`seedimport`** | `cmd/seedimport/seedimport/seedimport.go` | `SpendAndCreate` (`WithCreateOnly` — creates only, never spends), `Delete` (rollback of the current run only, `rollback()`) | Imports a UTXO set dump; on failure it rolls back by deleting only the records it created during that run. |
 | **`rewindblockchain`** | `cmd/rewindblockchain/rewindblockchain/rewind.go`, `phase2_blocks.go`, `tx_delete.go`, `phase1_unmined.go` | `SetBlockHeight`, `Delete`, `Unspend`, `RemoveBlockIDs`, `RemoveFromConflictingChildren` | Rewinds a node's chain state to an earlier block height for recovery/operational purposes: unwinds block-height/state, deletes transactions that no longer exist at the target height, un-spends UTXOs consumed by rewound transactions, and trims block-ID/conflicting-children bookkeeping that referenced rewound blocks. |
+| **`teranode-cli clear-stuck-flags`** | `cmd/teranodecli/teranodecli/stuck_flags.go`, `stores/utxo/stuck_flags.go` | The `locked` and `creating` flags only, through each store's `ClearStuckFlags` (on the SQL store, its unlock, which also recomputes the delete-at height) | Clears the flags a failed create or unlock left on a transaction mined on the main chain, for one transaction or every transaction of a block. It never finishes a create. |
 
 **Note on `teranodecli loadunminedbench`:** `cmd/teranodecli/teranodecli/loadunminedbench.go` also calls `SpendAndCreate`, but it is a benchmarking subcommand that by default spins up its own ephemeral Aerospike TestContainer; it only writes to a real, shared UTXO store if explicitly pointed at one via its `-aerospike-url` flag. It is listed here for completeness but is not part of the normal production write path.
 

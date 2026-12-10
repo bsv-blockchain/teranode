@@ -12,6 +12,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 )
 
@@ -35,6 +36,9 @@ type SpendState struct {
 	SpentExtraRecs *int
 	// DAHVersion is the master's deleteAtHeight version after the write
 	DAHVersion dahVersion
+	// LanePosition is the record's own lane position (util/lane), read at shadow; 0 when the record
+	// has none, or the value is not a valid position.
+	LanePosition uint64
 }
 
 // parseSpendState extracts the SpendState from Aerospike bins.
@@ -48,6 +52,12 @@ func (s *Store) parseSpendState(bins aerospike.BinMap) (SpendState, error) {
 			state.BlockIDs = s.parseBlockIDsFromSlice(v)
 		case []uint32:
 			state.BlockIDs = v
+		}
+	}
+
+	if p, ok := bins[fields.LanePosition.String()].(int); ok {
+		if position := lane.FromSigned(int64(p)); lane.CheckPosition(position) == nil {
+			state.LanePosition = position
 		}
 	}
 
@@ -253,6 +263,12 @@ func (s *Store) buildSpendOperations(
 		aerospike.GetBinOp(fields.BlockIDs.String()),
 	}
 
+	// At shadow the spend reads the record's own lane position, so the spender gets it without a read
+	// of its own, as the Lua and native spends report it.
+	if s.laneShadow() {
+		ops = append(ops, aerospike.GetBinOp(fields.LanePosition.String()))
+	}
+
 	// Create new UTXO bytes (32-byte hash + 36-byte spending data = 68 bytes)
 	newUtxo := make([]byte, 68)
 	copy(newUtxo[0:32], utxoHash)
@@ -353,7 +369,7 @@ func (s *Store) SpendMultiWithExpressions(ctx context.Context, batch []*batchSpe
 		batchWritePolicy.RecordExistsAction = aerospike.UPDATE_ONLY
 
 		// Build operations
-		blockHeightRetention := s.settings.GetUtxoStoreBlockHeightRetention()
+		blockHeightRetention := s.settings.GetUtxoStoreSpentDeleteRetention()
 		ops := s.buildSpendOperations(
 			offset,
 			bItem.spend.UTXOHash[:],
@@ -494,6 +510,11 @@ func (s *Store) processSpendBatchResultsExpressions(
 
 			continue
 		}
+
+		bItem.spend.ParentLanePosition = state.LanePosition
+		// At shadow the operate reads the record's bin itself, so on a master record no position is
+		// an answer; with lane positions off it does not read it.
+		bItem.spend.ParentHasNoLanePosition = s.laneShadow() && state.LanePosition == lane.None && s.onMasterRecord(bItem.spend.Vout)
 
 		// Check if all UTXOs are now spent (pagination record check)
 		if state.TotalExtraRecs == nil {

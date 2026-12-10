@@ -163,6 +163,9 @@ type Store struct {
 	// before the Spend call that hands the batch to the batcher goroutine, so
 	// that hand-off orders it before the read.
 	afterSpendSelect func()
+	// stuckFlagReadHook, when set, runs after the clear's read under the row lock. It is nil outside
+	// tests, which use it to write between that read and the decision.
+	stuckFlagReadHook func()
 	// conflictingIndexCancel and conflictingIndexDone stop and await the
 	// background px_transactions_conflicting build (Postgres only).
 	conflictingIndexCancel context.CancelFunc
@@ -481,6 +484,14 @@ func (s *Store) Create(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts 
 
 	options.LanePosition = position
 
+	// The record is written with position as its lane_position, and the caller reads it back from
+	// the metadata returned, as from the other stores.
+	defer func() {
+		if err == nil && txMeta != nil && lane.Valid(position) {
+			txMeta.LanePosition = position
+		}
+	}()
+
 	ctx, _, deferFn := tracing.Tracer("utxo").Start(ctx, "sql:Create")
 	defer deferFn()
 
@@ -788,7 +799,7 @@ func (s *Store) unspendableMinedTxDAH(tx *bt.Tx, blockHeight uint32, options *ut
 		return nil
 	}
 
-	retention := s.settings.GetUtxoStoreBlockHeightRetention()
+	retention := s.settings.GetUtxoStoreSpentDeleteRetention()
 	if retention == 0 {
 		return nil
 	}
@@ -800,6 +811,55 @@ func (s *Store) unspendableMinedTxDAH(tx *bt.Tx, blockHeight uint32, options *ut
 	}
 
 	return int64(blockHeight) + int64(retention)
+}
+
+// outputUnspendable is the outputs.unspendable value for output. ShouldStoreOutputAsUTXO
+// decides by the height of the block that mines the output's transaction, which an unmined
+// transaction does not have yet, so the column records the answer for both eras:
+//   - NULL: the output is in the UTXO set whichever era mines it.
+//   - true: it never is (OP_FALSE OP_RETURN).
+//   - false: it is only when mined from Genesis on (a bare OP_RETURN, or a locking script
+//     over the pre-Genesis size cap).
+//
+// inUTXOSetSQL resolves false from the transaction's block heights when a DAH check runs.
+func outputUnspendable(output *bt.Output, genesisActivationHeight uint32) *bool {
+	var unspendable bool
+
+	if !utxo.ShouldStoreOutputAsUTXO(output, genesisActivationHeight, genesisActivationHeight) {
+		unspendable = true
+		return &unspendable
+	}
+
+	if genesisActivationHeight > 0 && !utxo.ShouldStoreOutputAsUTXO(output, genesisActivationHeight-1, genesisActivationHeight) {
+		return &unspendable
+	}
+
+	return nil
+}
+
+// unspendableColumnValue is outputUnspendable as a statement argument.
+func (s *Store) unspendableColumnValue(output *bt.Output) interface{} {
+	if v := outputUnspendable(output, s.settings.ChainCfgParams.GenesisActivationHeight); v != nil {
+		return *v
+	}
+
+	return nil
+}
+
+// inUTXOSetSQL is the condition, on an outputs row aliased o, that ShouldStoreOutputAsUTXO
+// keeps the output at the height of the highest block that mined its transaction. The DAH
+// checks count only unspent outputs that meet it, so an output left out of the UTXO set does
+// not keep its transaction from being pruned. With no block, or blocks on both sides of
+// Genesis, an output that depends on the era counts as kept: the transaction is then not
+// pruned on its account, which is safe, where a wrong guess the other way deletes a UTXO.
+// The Genesis height is read on every call, so a false output is judged against the current
+// setting. The column itself is set at create and never recomputed: an era-dependent output (a bare
+// OP_RETURN) created while the Genesis height was 0 stays NULL, kept in every era, whatever
+// the setting says later.
+func (s *Store) inUTXOSetSQL() string {
+	return fmt.Sprintf(`(o.unspendable IS NULL OR (NOT o.unspendable AND COALESCE(
+		(SELECT MAX(gb.block_height) FROM block_ids gb WHERE gb.transaction_id = o.transaction_id) >= %d, TRUE)))`,
+		s.settings.ChainCfgParams.GenesisActivationHeight)
 }
 
 // createInputsBatched inserts all transaction inputs in chunked multi-value INSERTs.
@@ -872,9 +932,9 @@ func (s *Store) createOutputsBatched(ctx context.Context, txn *sql.Tx, transacti
 		coinbaseSpendingHeight = blockHeight + uint32(s.settings.ChainCfgParams.CoinbaseMaturity)
 	}
 
-	const colsPerRow = 7
+	const colsPerRow = 8
 	const maxRowsPerChunk = maxPostgresParams / colsPerRow
-	baseSQL := `INSERT INTO outputs (transaction_id,idx,locking_script,satoshis,coinbase_spending_height,utxo_hash,spending_data) VALUES `
+	baseSQL := `INSERT INTO outputs (transaction_id,idx,locking_script,satoshis,coinbase_spending_height,utxo_hash,spending_data,unspendable) VALUES `
 
 	for chunkStart := 0; chunkStart < len(outputs); chunkStart += maxRowsPerChunk {
 		chunkEnd := chunkStart + maxRowsPerChunk
@@ -904,6 +964,7 @@ func (s *Store) createOutputsBatched(ctx context.Context, txn *sql.Tx, transacti
 				coinbaseSpendingHeight,
 				utxoHash[:],
 				nil,
+				s.unspendableColumnValue(entry.output),
 			)
 		}
 
@@ -944,7 +1005,7 @@ func (s *Store) createBlockIDsBatched(ctx context.Context, txn *sql.Tx, transact
 // outputs, and block_ids in one round-trip. UNNEST with array parameters means the SQL
 // string is always identical regardless of transaction size — perfect for statement caching.
 // Parameters: $1-$10 = transaction scalars, $11-$17 = input arrays, $18-$22 = output arrays,
-// $23-$25 = block_id arrays, $26 = delete_at_height.
+// $23-$25 = block_id arrays, $26 = delete_at_height, $27 = the outputs' unspendable flags.
 const createCTESQL = `
 WITH new_tx AS (
 	INSERT INTO transactions (hash,version,lock_time,fee,size_in_bytes,coinbase,frozen,conflicting,locked,unmined_since,delete_at_height)
@@ -957,20 +1018,20 @@ WITH new_tx AS (
 	FROM new_tx, UNNEST($11::int[],$12::bytea[],$13::int[],$14::bigint[],$15::bytea[],$16::bytea[],$17::bigint[])
 		AS u(idx, prev_hash, prev_idx, prev_satoshis, prev_script, unlock_script, seq_num)
 ), ins_outputs AS (
-	INSERT INTO outputs (transaction_id,idx,locking_script,satoshis,coinbase_spending_height,utxo_hash,spending_data)
-	SELECT new_tx.id, u.idx, u.locking_script, u.satoshis, u.csh, u.utxo_hash, NULL
-	FROM new_tx, UNNEST($18::int[],$19::bytea[],$20::bigint[],$21::int[],$22::bytea[])
-		AS u(idx, locking_script, satoshis, csh, utxo_hash)
+	INSERT INTO outputs (transaction_id,idx,locking_script,satoshis,coinbase_spending_height,utxo_hash,spending_data,unspendable)
+	SELECT new_tx.id, u.idx, u.locking_script, u.satoshis, u.csh, u.utxo_hash, NULL, u.unspendable
+	FROM new_tx, UNNEST($18::int[],$19::bytea[],$20::bigint[],$21::int[],$22::bytea[],$27::boolean[])
+		AS u(idx, locking_script, satoshis, csh, utxo_hash, unspendable)
 ), ins_block_ids AS (
 	INSERT INTO block_ids (transaction_id,block_id,block_height,subtree_idx)
 	SELECT new_tx.id, u.block_id, u.block_height, u.subtree_idx
-	FROM new_tx, UNNEST($23::int[],$24::int[],$25::int[])
+	FROM new_tx, UNNEST($23::bigint[],$24::int[],$25::int[])
 		AS u(block_id, block_height, subtree_idx)
 )
 SELECT id FROM new_tx
 `
 
-// createCTEWithLanePositionSQL is createCTESQL with lane_position as $27. It is
+// createCTEWithLanePositionSQL is createCTESQL with lane_position as $28. It is
 // used only for a record that carries a lane position; every other record runs
 // createCTESQL unchanged, so the common statement and its argument list do not
 // grow for callers that do not use lane positions.
@@ -978,23 +1039,23 @@ var createCTEWithLanePositionSQL = withLanePositionColumn(createCTESQL)
 
 func withLanePositionColumn(stmt string) string {
 	out := strings.Replace(stmt, "unmined_since,delete_at_height)", "unmined_since,delete_at_height,lane_position)", 1)
-	out = strings.Replace(out, "$10,$26)", "$10,$26,$27)", 1)
+	out = strings.Replace(out, "$10,$26)", "$10,$26,$28)", 1)
 
-	if strings.Count(out, "lane_position") != 1 || strings.Count(out, "$27") != 1 {
+	if strings.Count(out, "lane_position") != 1 || strings.Count(out, "$28") != 1 {
 		panic("createCTESQL changed shape: cannot add lane_position")
 	}
 
 	return out
 }
 
-// createCTEStatement returns the CTE statement for a record and how many arguments it takes: 26
-// without a lane position, 27 with one, so the arguments are sized once for what the record needs.
+// createCTEStatement returns the CTE statement for a record and how many arguments it takes: 27
+// without a lane position, 28 with one, so the arguments are sized once for what the record needs.
 func createCTEStatement(position uint64) (string, int) {
 	if position == lane.None {
-		return createCTESQL, 26
+		return createCTESQL, 27
 	}
 
-	return createCTEWithLanePositionSQL, 27
+	return createCTEWithLanePositionSQL, 28
 }
 
 // createCTE executes a single CTE statement with UNNEST arrays to insert a transaction
@@ -1035,6 +1096,8 @@ func (s *Store) createCTE(ctx context.Context, btTx *bt.Tx, blockHeight uint32, 
 			blkArrs.blockID, blkArrs.blockHeight, blkArrs.subtreeIdx,
 			// $26: delete_at_height for a mined tx with no spendable outputs
 			s.unspendableMinedTxDAH(btTx, blockHeight, options),
+			// $27: the outputs' unspendable flags
+			outArrs.unspendable,
 		)
 		if options.LanePosition != lane.None {
 			args = append(args, lane.ToSigned(options.LanePosition))
@@ -1147,6 +1210,7 @@ type outputArrayParams struct {
 	satoshis               []int64
 	coinbaseSpendingHeight []int32
 	utxoHash               [][]byte
+	unspendable            []*bool
 }
 
 // buildOutputArrays packs transaction outputs into parallel arrays for UNNEST.
@@ -1173,6 +1237,7 @@ func buildOutputArrays(s *settings.Settings, txHash *chainhash.Hash, btTx *bt.Tx
 		satoshis:               make([]int64, 0, count),
 		coinbaseSpendingHeight: make([]int32, 0, count),
 		utxoHash:               make([][]byte, 0, count),
+		unspendable:            make([]*bool, 0, count),
 	}
 	for i, output := range btTx.Outputs {
 		if output == nil {
@@ -1195,13 +1260,14 @@ func buildOutputArrays(s *settings.Settings, txHash *chainhash.Hash, btTx *bt.Tx
 		p.satoshis = append(p.satoshis, int64(output.Satoshis))
 		p.coinbaseSpendingHeight = append(p.coinbaseSpendingHeight, int32(coinbaseSpendingHeight))
 		p.utxoHash = append(p.utxoHash, utxoHash[:])
+		p.unspendable = append(p.unspendable, outputUnspendable(output, s.ChainCfgParams.GenesisActivationHeight))
 	}
 	return p, nil
 }
 
 // blockIDArrayParams holds parallel arrays for UNNEST block_id insertion.
 type blockIDArrayParams struct {
-	blockID     []int32
+	blockID     []int64
 	blockHeight []int32
 	subtreeIdx  []int32
 }
@@ -1213,12 +1279,12 @@ func buildBlockIDArrays(blockInfos []utxo.MinedBlockInfo) blockIDArrayParams {
 		return blockIDArrayParams{}
 	}
 	p := blockIDArrayParams{
-		blockID:     make([]int32, n),
+		blockID:     make([]int64, n),
 		blockHeight: make([]int32, n),
 		subtreeIdx:  make([]int32, n),
 	}
 	for i, info := range blockInfos {
-		p.blockID[i] = int32(info.BlockID)
+		p.blockID[i] = int64(info.BlockID)
 		p.blockHeight[i] = int32(info.BlockHeight)
 		p.subtreeIdx[i] = int32(info.SubtreeIdx)
 	}
@@ -1382,6 +1448,8 @@ func (s *Store) sendCreateBatch(batch []*batchCreateItem) {
 				p.blkArrs.subtreeIdx,
 				// $26: delete_at_height for a mined tx with no spendable outputs
 				s.unspendableMinedTxDAH(item.tx, item.blockHeight, item.options),
+				// $27: the outputs' unspendable flags
+				p.outArrs.unspendable,
 			)
 			if item.options.LanePosition != lane.None {
 				args = append(args, lane.ToSigned(item.options.LanePosition))
@@ -1542,6 +1610,7 @@ func (s *Store) createOutputsPerRow(ctx context.Context, txn *sql.Tx, transactio
 		,coinbase_spending_height
 		,utxo_hash
 		,spending_data
+		,unspendable
 		) VALUES (
 		 $1
 		,$2
@@ -1550,6 +1619,7 @@ func (s *Store) createOutputsPerRow(ctx context.Context, txn *sql.Tx, transactio
 		,$5
 		,$6
 		,$7
+		,$8
 		)
 	`
 
@@ -1581,6 +1651,7 @@ func (s *Store) createOutputsPerRow(ctx context.Context, txn *sql.Tx, transactio
 			coinbaseSpendingHeight,
 			utxoHash[:],
 			nil,
+			s.unspendableColumnValue(output),
 		)
 		if err != nil {
 			return classifyInsertError(err, tx.IsCoinbase(), "output")
@@ -2429,10 +2500,7 @@ func (s *Store) Spend(ctx context.Context, tx *bt.Tx, blockHeight uint32, ignore
 				handleSpendPanic(recover(), &spends[idx].Err, s.logger)
 			}()
 
-			spendTimeout := s.settings.UtxoStore.SpendWaitTimeout
-			if spendTimeout <= 0 {
-				spendTimeout = 30 * time.Second
-			}
+			spendTimeout := s.settings.UtxoStore.EffectiveSpendWaitTimeout()
 			errCh := make(chan error, 1)
 			item := &batchSpend{
 				call:              call,
@@ -2738,12 +2806,7 @@ func (s *Store) rollbackPartialSpends(tx *bt.Tx, rollback []*utxo.Spend) {
 // spendRollbackContext is the bounded, detached context a rollback runs under;
 // see probeAndRollbackPartialSpends for why.
 func (s *Store) spendRollbackContext() (context.Context, context.CancelFunc) {
-	rbTimeout := s.settings.UtxoStore.SpendRollbackTimeout
-	if rbTimeout <= 0 {
-		rbTimeout = 120 * time.Second
-	}
-
-	return context.WithTimeout(context.Background(), rbTimeout)
+	return context.WithTimeout(context.Background(), s.settings.UtxoStore.EffectiveSpendRollbackTimeout())
 }
 
 // unspendRollback reverses rollback in chunks and reports the outcome.
@@ -3005,21 +3068,6 @@ func (s *Store) sendSpendBatch(batch []*batchSpend) {
 			}
 		}
 	}()
-	batch = utxo.FilterConflictingDuplicateSpendClaims(batch,
-		func(item *batchSpend) *utxo.Spend {
-			if item == nil {
-				return nil
-			}
-			return item.spend
-		},
-		func(item *batchSpend, err error) {
-			item.errCh <- err
-		},
-	)
-	if len(batch) == 0 {
-		return
-	}
-
 	s.retrySpendBatchContext(ctx, batch, func(batch []*batchSpend) bool {
 		return s.trySendSpendBatch(ctx, batch)
 	})
@@ -3231,7 +3279,7 @@ func (s *Store) trySendSpendBatchBulk(ctx context.Context, batch []*batchSpend) 
 		if i > 0 {
 			sb.WriteByte(',')
 		}
-		sb.WriteString(fmt.Sprintf("($%d::bytea,$%d::int,$%d::int)", paramIdx, paramIdx+1, paramIdx+2))
+		sb.WriteString(fmt.Sprintf("($%d::bytea,$%d::bigint,$%d::int)", paramIdx, paramIdx+1, paramIdx+2))
 
 		args = append(args, item.spend.TxID[:], item.spend.Vout, i)
 		paramIdx += 3
@@ -3393,6 +3441,9 @@ func (s *Store) trySendSpendBatchBulk(ctx context.Context, batch []*batchSpend) 
 		spendingData []byte
 	}
 	seenKeys := make(map[utxoKey]seenEntry, len(toUpdate)) // key -> first entry
+	// These conflicts name a winner from this transaction, so they cannot
+	// survive any failure after the UPDATE that rolls its writes back.
+	uncommittedConflicts := make(map[int]struct{})
 	var dedupedUpdate []spendUpdateRow
 	for _, u := range toUpdate {
 		key := utxoKey{u.transactionID, u.vout}
@@ -3406,6 +3457,7 @@ func (s *Store) trySendSpendBatchBulk(ctx context.Context, batch []*batchSpend) 
 					validationErrors[u.batchIdx] = errors.NewProcessingError(errFailedCreateSpendingData, parseErr)
 				} else {
 					validationErrors[u.batchIdx] = errors.NewUtxoSpentError(*spend.TxID, spend.Vout, *spend.UTXOHash, existingSpendData)
+					uncommittedConflicts[u.batchIdx] = struct{}{}
 				}
 			}
 			// else: same spending data — idempotent re-spend, will be marked successful after UPDATE
@@ -3465,7 +3517,7 @@ func (s *Store) trySendSpendBatchBulk(ctx context.Context, batch []*batchSpend) 
 		item.historical = historical
 	}
 	if len(dedupedUpdate) > 0 {
-		retention := s.settings.GetUtxoStoreBlockHeightRetention()
+		retention := s.settings.GetUtxoStoreSpentDeleteRetention()
 		wrapDAH := retention > 0
 
 		var ub strings.Builder
@@ -3483,7 +3535,7 @@ func (s *Store) trySendSpendBatchBulk(ctx context.Context, batch []*batchSpend) 
 			if j > 0 {
 				ub.WriteByte(',')
 			}
-			ub.WriteString(fmt.Sprintf("($%d::int,$%d::int,$%d::bytea,$%d::int,$%d::int)", pidx, pidx+1, pidx+2, pidx+3, pidx+4))
+			ub.WriteString(fmt.Sprintf("($%d::bigint,$%d::bigint,$%d::bytea,$%d::int,$%d::int)", pidx, pidx+1, pidx+2, pidx+3, pidx+4))
 			updateArgs = append(updateArgs, u.transactionID, u.vout, u.spendingData, u.batchIdx, u.blockHeight)
 			pidx += 5
 		}
@@ -3541,6 +3593,7 @@ func (s *Store) trySendSpendBatchBulk(ctx context.Context, batch []*batchSpend) 
 				FROM outputs o
 				JOIN parents p ON p.transaction_id = o.transaction_id
 				WHERE o.spending_data IS NULL
+				  AND `+s.inUTXOSetSQL()+`
 				GROUP BY o.transaction_id
 			),
 			parent_dah AS (
@@ -3604,7 +3657,7 @@ func (s *Store) trySendSpendBatchBulk(ctx context.Context, batch []*batchSpend) 
 			if isDeadlock(err) {
 				return true
 			}
-			failSpendBatch(batch, validationErrors, "[Spend] failed: bulk UPDATE outputs", err)
+			failSpendBatch(batch, validationErrors, uncommittedConflicts, "[Spend] failed: bulk UPDATE outputs", err)
 			return false
 		}
 
@@ -3621,7 +3674,7 @@ func (s *Store) trySendSpendBatchBulk(ctx context.Context, batch []*batchSpend) 
 				if isDeadlock(err) {
 					return true
 				}
-				failSpendBatch(batch, validationErrors, "[Spend] failed: scanning bulk UPDATE results", err)
+				failSpendBatch(batch, validationErrors, uncommittedConflicts, "[Spend] failed: scanning bulk UPDATE results", err)
 				return false
 			}
 			if wasIdem && bIdx >= 0 && bIdx < len(batch) && batch[bIdx] != nil {
@@ -3635,7 +3688,7 @@ func (s *Store) trySendSpendBatchBulk(ctx context.Context, batch []*batchSpend) 
 			if isDeadlock(err) {
 				return true
 			}
-			failSpendBatch(batch, validationErrors, "[Spend] failed: closing bulk UPDATE results", err)
+			failSpendBatch(batch, validationErrors, uncommittedConflicts, "[Spend] failed: closing bulk UPDATE results", err)
 			return false
 		}
 
@@ -3690,7 +3743,7 @@ func (s *Store) trySendSpendBatchBulk(ctx context.Context, batch []*batchSpend) 
 				if i > 0 {
 					sb.WriteByte(',')
 				}
-				sb.WriteString(fmt.Sprintf("($%d::int,$%d::int,$%d::bytea,$%d::int)", pidx, pidx+1, pidx+2, pidx+3))
+				sb.WriteString(fmt.Sprintf("($%d::bigint,$%d::bigint,$%d::bytea,$%d::int)", pidx, pidx+1, pidx+2, pidx+3))
 				spend := batch[bIdx].spend
 				r := resultMap[bIdx]
 				args = append(args, r.transactionID, spend.Vout, spend.SpendingData.Bytes(), bIdx)
@@ -3706,7 +3759,7 @@ func (s *Store) trySendSpendBatchBulk(ctx context.Context, batch []*batchSpend) 
 				if isDeadlock(err) {
 					return true
 				}
-				failSpendBatch(batch, validationErrors, "[Spend] failed: concurrent-idempotent re-check", err)
+				failSpendBatch(batch, validationErrors, uncommittedConflicts, "[Spend] failed: concurrent-idempotent re-check", err)
 				return false
 			}
 			for iRows.Next() {
@@ -3722,7 +3775,7 @@ func (s *Store) trySendSpendBatchBulk(ctx context.Context, batch []*batchSpend) 
 					if isDeadlock(err) {
 						return true
 					}
-					failSpendBatch(batch, validationErrors, "[Spend] failed: scanning concurrent-idempotent re-check", err)
+					failSpendBatch(batch, validationErrors, uncommittedConflicts, "[Spend] failed: scanning concurrent-idempotent re-check", err)
 					return false
 				}
 				if !idem.Valid { // spending_data IS NULL: unspent now
@@ -3745,7 +3798,7 @@ func (s *Store) trySendSpendBatchBulk(ctx context.Context, batch []*batchSpend) 
 				if isDeadlock(err) {
 					return true
 				}
-				failSpendBatch(batch, validationErrors, "[Spend] failed: closing concurrent-idempotent re-check", err)
+				failSpendBatch(batch, validationErrors, uncommittedConflicts, "[Spend] failed: closing concurrent-idempotent re-check", err)
 				return false
 			}
 		}
@@ -3836,7 +3889,7 @@ func (s *Store) trySendSpendBatchBulk(ctx context.Context, batch []*batchSpend) 
 	for p := range idempotentParentIDs {
 		touchedParents[p] = struct{}{}
 	}
-	if s.settings.GetUtxoStoreBlockHeightRetention() > 0 && len(touchedParents) > 0 {
+	if s.settings.GetUtxoStoreSpentDeleteRetention() > 0 && len(touchedParents) > 0 {
 		// Sort parent IDs before calling setDAH so concurrent bulk batches
 		// acquire row locks on `transactions` in a deterministic order. Map
 		// iteration is randomised per-run, which under contention would
@@ -3852,7 +3905,7 @@ func (s *Store) trySendSpendBatchBulk(ctx context.Context, batch []*batchSpend) 
 				if isDeadlock(err) {
 					return true
 				}
-				failSpendBatch(batch, validationErrors, "[Spend] failed to recompute DAH for bulk spend fallback", err)
+				failSpendBatch(batch, validationErrors, uncommittedConflicts, "[Spend] failed to recompute DAH for bulk spend fallback", err)
 				return false
 			}
 
@@ -3880,7 +3933,7 @@ func (s *Store) trySendSpendBatchBulk(ctx context.Context, batch []*batchSpend) 
 		if isDeadlock(err) {
 			return true
 		}
-		failSpendBatch(batch, validationErrors, "[Spend] failed to commit transaction", err)
+		failSpendBatch(batch, validationErrors, uncommittedConflicts, "[Spend] failed to commit transaction", err)
 		return false
 	}
 
@@ -3897,13 +3950,19 @@ func (s *Store) trySendSpendBatchBulk(ctx context.Context, batch []*batchSpend) 
 
 // failSpendBatch answers every item of a bulk spend batch after a statement of
 // the batch failed. An item the batch has already refused keeps its refusal,
-// and every other item gets a storage error built from msg and err. Every
+// except a conflict in uncommittedConflicts: it names a winner whose write the
+// rollback undoes, so it gets the storage error. Every other item gets a
+// storage error built from msg and err. Every
 // failure arm of the bulk path that runs once validationErrors exists goes
 // through here. Overwriting a refusal with a storage error turned a final
 // rejection into one the caller retries, and it hid a pruned-replay answer from
 // utxo.AnyPrunedReplay, so the rollback reversed idempotent matches that are
 // confirmed historical spends (utxo.RollbackSet).
-func failSpendBatch(batch []*batchSpend, validationErrors map[int]error, msg string, err error) {
+func failSpendBatch(batch []*batchSpend, validationErrors map[int]error, uncommittedConflicts map[int]struct{}, msg string, err error) {
+	for i := range uncommittedConflicts {
+		delete(validationErrors, i)
+	}
+
 	for i, item := range batch {
 		if valErr, ok := validationErrors[i]; ok {
 			item.errCh <- valErr
@@ -3984,6 +4043,20 @@ func (s *Store) trySendSpendBatchPerRow(ctx context.Context, batch []*batchSpend
 	validationErrors := make(map[int]error)               // index -> validation error (non-retryable)
 	aborted := false
 
+	// q1 reads this transaction's own uncommitted writes, so a later claim on an
+	// output written earlier in the batch gets a conflict naming that winner. Such
+	// a conflict cannot survive a rollback of the winner's write.
+	type writtenOutput struct{ transactionID, vout int }
+	writtenOutputs := make(map[writtenOutput]struct{}, len(batch))
+	uncommittedConflicts := make(map[int]struct{})
+	// A rollback replaces each such conflict with a storage error, answered once.
+	dropUncommittedConflicts := func(batchItems []*batchSpend, message string, cause error) {
+		for i := range uncommittedConflicts {
+			delete(validationErrors, i)
+			batchItems[i].errCh <- errors.NewStorageError(message, cause)
+		}
+	}
+
 	// Phase 1: SELECT + validate + UPDATE outputs
 	for i, item := range batch {
 		if aborted {
@@ -4059,6 +4132,9 @@ func (s *Store) trySendSpendBatchPerRow(ctx context.Context, batch []*batchSpend
 				continue
 			}
 			validationErrors[i] = errors.NewUtxoSpentError(*spend.TxID, spend.Vout, *spend.UTXOHash, existingSpendData)
+			if _, written := writtenOutputs[writtenOutput{transactionID, int(spend.Vout)}]; written {
+				uncommittedConflicts[i] = struct{}{}
+			}
 			continue
 		}
 
@@ -4184,6 +4260,7 @@ func (s *Store) trySendSpendBatchPerRow(ctx context.Context, batch []*batchSpend
 			continue
 		}
 
+		writtenOutputs[writtenOutput{transactionID, int(spend.Vout)}] = struct{}{}
 		successItems = append(successItems, item)
 		parentOfItem[item] = transactionID
 		spentParentIDs[transactionID] = struct{}{}
@@ -4191,6 +4268,7 @@ func (s *Store) trySendSpendBatchPerRow(ctx context.Context, batch []*batchSpend
 
 	// If aborted, roll back — send errors for items not yet notified
 	if aborted {
+		dropUncommittedConflicts(batch, "[Spend] batch rolled back due to DB error", nil)
 		for i, item := range batch {
 			if valErr, ok := validationErrors[i]; ok {
 				item.errCh <- valErr
@@ -4223,6 +4301,7 @@ func (s *Store) trySendSpendBatchPerRow(ctx context.Context, batch []*batchSpend
 			if isDeadlock(err) {
 				return true
 			}
+			dropUncommittedConflicts(batch, "[Spend] failed to recompute DAH", err)
 			for i, item := range batch {
 				if valErr, ok := validationErrors[i]; ok {
 					item.errCh <- valErr
@@ -4253,6 +4332,7 @@ func (s *Store) trySendSpendBatchPerRow(ctx context.Context, batch []*batchSpend
 		if isDeadlock(err) {
 			return true // retryable
 		}
+		dropUncommittedConflicts(batch, "[Spend] failed to commit transaction", err)
 		for i, item := range batch {
 			if valErr, ok := validationErrors[i]; ok {
 				item.errCh <- valErr
@@ -4344,7 +4424,7 @@ func (s *Store) setDAH(ctx context.Context, txn *sql.Tx, transactionID int) erro
 // storage error for a parent that only one of them touched, so the caller decides what the
 // spends on that parent get.
 func (s *Store) setDAHIfPresent(ctx context.Context, txn *sql.Tx, transactionID int) (present bool, err error) {
-	if s.settings.GetUtxoStoreBlockHeightRetention() == 0 {
+	if s.settings.GetUtxoStoreSpentDeleteRetention() == 0 {
 		return true, nil
 	}
 
@@ -4380,6 +4460,7 @@ func (s *Store) setDAHIfPresent(ctx context.Context, txn *sql.Tx, transactionID 
 		FROM transactions t
 		LEFT JOIN outputs o ON t.id = o.transaction_id
 		   AND o.spending_data IS NULL
+		   AND ` + s.inUTXOSetSQL() + `
 		WHERE t.id = $1
 		GROUP BY t.id
 	`
@@ -4412,7 +4493,7 @@ func (s *Store) setDAHIfPresent(ctx context.Context, txn *sql.Tx, transactionID 
 		return true, nil
 	}
 
-	retention := s.settings.GetUtxoStoreBlockHeightRetention()
+	retention := s.settings.GetUtxoStoreSpentDeleteRetention()
 	// +1 because blockHeight is updated asynchronously via blockchain notifications
 	// and lags behind during block processing (mirrors aerospike set_mined.go:162)
 	newDAH := int64(s.GetBlockHeight() + 1 + retention)
@@ -4920,7 +5001,7 @@ func (s *Store) setMinedMultiChunk(ctx context.Context, hashes []*chainhash.Hash
 	// Mirrors aerospike's setMined->setDeleteAtHeight behavior
 	var retention uint32
 	if s.settings != nil {
-		retention = s.settings.GetUtxoStoreBlockHeightRetention()
+		retention = s.settings.GetUtxoStoreSpentDeleteRetention()
 	}
 	// Stamp the DAH relative to the height of the block the tx is mined into
 	// (minedBlockInfo.BlockHeight), NOT the store's cached chain tip. The cached
@@ -4937,6 +5018,9 @@ func (s *Store) setMinedMultiChunk(ctx context.Context, hashes []*chainhash.Hash
 			// 2. If DAH already exists and is less than new value -> bump it forward
 			// 3. If DAH is NULL and all UTXOs are spent -> set DAH for the first time
 			// 4. Otherwise -> leave DAH unchanged
+			// Before 2, a non-conflicting tx loses its DAH when this block puts an unspent output
+			// of it in the UTXO set that its earlier blocks left out (a reorg across Genesis):
+			// the stamp was made without that output.
 			inClause3, inArgs3 := buildINClause(existingHashBytes, 2)
 			flooredDAH := flooredDAHSQL("transactions.id", "$1", retention)
 			qUpdate := fmt.Sprintf(`
@@ -4945,11 +5029,18 @@ func (s *Store) setMinedMultiChunk(ctx context.Context, hashes []*chainhash.Hash
 				   ,unmined_since = NULL
 				   ,delete_at_height = CASE
 				        WHEN preserve_until IS NOT NULL THEN delete_at_height
+				        WHEN delete_at_height IS NOT NULL AND NOT conflicting
+				             AND EXISTS (
+				                 SELECT 1 FROM outputs o
+				                 WHERE o.transaction_id = transactions.id AND o.spending_data IS NULL
+				                   AND NOT o.unspendable AND `+s.inUTXOSetSQL()+`
+				             )
+				             THEN NULL
 				        WHEN delete_at_height IS NOT NULL AND delete_at_height < %[1]s THEN %[1]s
 				        WHEN delete_at_height IS NULL
 				             AND NOT EXISTS (
 				                 SELECT 1 FROM outputs o
-				                 WHERE o.transaction_id = transactions.id AND o.spending_data IS NULL
+				                 WHERE o.transaction_id = transactions.id AND o.spending_data IS NULL AND `+s.inUTXOSetSQL()+`
 				             )
 				             THEN %[1]s
 				        ELSE delete_at_height
@@ -5058,7 +5149,7 @@ func (s *Store) setMinedMultiChunk(ctx context.Context, hashes []*chainhash.Hash
 				        WHEN unmined_since IS NULL
 				             AND NOT EXISTS (
 				                 SELECT 1 FROM outputs o
-				                 WHERE o.transaction_id = transactions.id AND o.spending_data IS NULL
+				                 WHERE o.transaction_id = transactions.id AND o.spending_data IS NULL AND `+s.inUTXOSetSQL()+`
 				             )
 				             THEN CASE
 				                 WHEN delete_at_height IS NULL OR delete_at_height < %[3]s THEN %[3]s
@@ -5983,9 +6074,9 @@ func (s *Store) GetConflictingChildren(ctx context.Context, hash chainhash.Hash)
 func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, setValue bool) ([]*utxo.Spend, []chainhash.Hash, error) {
 	var deleteAtHeight sql.NullInt64
 
-	if s.settings.GetUtxoStoreBlockHeightRetention() > 0 && setValue {
+	if s.settings.GetUtxoStoreSpentDeleteRetention() > 0 && setValue {
 		// +1 because blockHeight lags during block processing (mirrors aerospike set_mined.go:162)
-		if err := deleteAtHeight.Scan(int64(s.GetBlockHeight() + 1 + s.settings.GetUtxoStoreBlockHeightRetention())); err != nil {
+		if err := deleteAtHeight.Scan(int64(s.GetBlockHeight() + 1 + s.settings.GetUtxoStoreSpentDeleteRetention())); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -6000,7 +6091,7 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, s
 	// When clearing conflicting: clear DAH (conditions for deletion no longer met).
 	var qUpdate string
 	if setValue {
-		if retention := s.settings.GetUtxoStoreBlockHeightRetention(); retention > 0 {
+		if retention := s.settings.GetUtxoStoreSpentDeleteRetention(); retention > 0 {
 			// the stamp is never below the row's highest block height + retention, and a
 			// stamp written earlier from a lagging tip is raised once the record is mined
 			qUpdate = fmt.Sprintf(`
@@ -6253,7 +6344,7 @@ func (s *Store) SetLocked(ctx context.Context, txHashes []chainhash.Hash, setVal
 // Replaces 3N sequential queries (unlock + setDAH SELECT + setDAH UPDATE per tx)
 // with 1 UPDATE per chunk of maxINClauseSize hashes.
 func (s *Store) setUnlockedBulk(ctx context.Context, txHashes []chainhash.Hash) error {
-	retention := s.settings.GetUtxoStoreBlockHeightRetention()
+	retention := s.settings.GetUtxoStoreSpentDeleteRetention()
 
 	for i := 0; i < len(txHashes); i += maxINClauseSize {
 		end := i + maxINClauseSize
@@ -6300,7 +6391,7 @@ func (s *Store) setUnlockedBulk(ctx context.Context, txHashes []chainhash.Hash) 
 					       t.unmined_since IS NULL AS on_longest_chain,
 					       t.delete_at_height,
 					       (SELECT count(*) FROM outputs o
-					        WHERE o.transaction_id = t.id AND o.spending_data IS NULL) AS unspent,
+					        WHERE o.transaction_id = t.id AND o.spending_data IS NULL AND `+s.inUTXOSetSQL()+`) AS unspent,
 					       EXISTS(SELECT 1 FROM block_ids bi
 					        WHERE bi.transaction_id = t.id) AS has_blocks
 					FROM transactions t
@@ -6449,7 +6540,7 @@ func (s *Store) MarkTransactionsOnLongestChain(ctx context.Context, txHashes []c
 			// hashes start at $1
 			var retention uint32
 			if s.settings != nil {
-				retention = s.settings.GetUtxoStoreBlockHeightRetention()
+				retention = s.settings.GetUtxoStoreSpentDeleteRetention()
 			}
 
 			if retention > 0 {
@@ -6474,7 +6565,7 @@ func (s *Store) MarkTransactionsOnLongestChain(ctx context.Context, txHashes []c
 				newDAH := flooredDAHSQL("transactions.id", "CAST($1 AS BIGINT) + CAST($2 AS BIGINT)", retention)
 				minedFloor := minedFloorSQL("transactions.id", retention)
 				eligible := `(EXISTS (SELECT 1 FROM block_ids b WHERE b.transaction_id = transactions.id)
-				              AND NOT EXISTS (SELECT 1 FROM outputs o WHERE o.transaction_id = transactions.id AND o.spending_data IS NULL))`
+				              AND NOT EXISTS (SELECT 1 FROM outputs o WHERE o.transaction_id = transactions.id AND o.spending_data IS NULL AND ` + s.inUTXOSetSQL() + `))`
 				q = fmt.Sprintf(`
 					UPDATE transactions
 					SET unmined_since = NULL
@@ -6672,6 +6763,19 @@ var sqlLaneColumns = []sqlLaneColumn{
 // recorded in spending_data, which the replay check reads.
 var spendingHeightColumn = sqlLaneColumn{"outputs", "spending_height", "INTEGER", "INTEGER"}
 
+// unspendableColumn is outputs.unspendable, which says in which eras ShouldStoreOutputAsUTXO
+// leaves an output out of the UTXO set (see outputUnspendable). A row written before the
+// column existed reads NULL and is counted as a UTXO, as every row was before.
+var unspendableColumn = sqlLaneColumn{"outputs", "unspendable", "BOOLEAN", "BOOLEAN"}
+
+// conflictOwnerColumn is transactions.conflict_owner and conflictRecoveryColumn is
+// conflict_intents.recovery. They are added like the lane columns, so an open on a current schema
+// takes no lock on either table.
+var (
+	conflictOwnerColumn    = sqlLaneColumn{"transactions", "conflict_owner", "BYTEA", "BLOB"}
+	conflictRecoveryColumn = sqlLaneColumn{"conflict_intents", "recovery", "BYTEA", "BLOB"}
+)
+
 // addLaneColumnSQL adds one lane column when it is missing. The catalog check skips the lock on a
 // current schema; IF NOT EXISTS makes a second process that passed the check at the same moment a
 // no-op instead of a duplicate-column error. lock_timeout bounds the wait for the
@@ -6690,12 +6794,11 @@ func addLaneColumnSQL(c sqlLaneColumn) string {
 	`
 }
 
-// laneColumnMigrationLimit is how long addLanePositionColumn retries, across all the lane
-// columns together, before the store refuses to open. At open, outputs.spending_height shares the
-// same deadline. It only matters on the first start of a
-// build against a database from before the columns, beside a process that keeps a transaction open
-// on transactions or outputs for all of this time. Other processes opening the store wait on the
-// schema lock for at most this long too, plus one last attempt.
+// laneColumnMigrationLimit is how long an open keeps retrying a refused table lock: once across
+// the lane columns and spending_height together, once across the two conflict columns, and once
+// for each missing index. It bounds the retries of the lock request, not the time an index build
+// takes once its lock is granted. It only matters when a column or index is missing, beside a
+// process that keeps a transaction open on its table for all of this time.
 var laneColumnMigrationLimit = 5 * time.Minute
 
 // addLanePositionColumn adds every lane column, under one deadline limit from now. For each, when
@@ -6716,6 +6819,10 @@ func addLanePositionColumn(db DBExecutor, limit time.Duration) error {
 }
 
 func addLaneColumn(db DBExecutor, c sqlLaneColumn, deadline time.Time) error {
+	return execWithLockRetry(db, addLaneColumnSQL(c), deadline)
+}
+
+func execWithLockRetry(db DBExecutor, stmt string, deadline time.Time) error {
 	ctx := context.Background()
 
 	switch e := db.(type) {
@@ -6726,7 +6833,6 @@ func addLaneColumn(db DBExecutor, c sqlLaneColumn, deadline time.Time) error {
 	}
 
 	backoff := 50 * time.Millisecond
-	stmt := addLaneColumnSQL(c)
 
 	for {
 		_, err := db.Exec(stmt)
@@ -6742,6 +6848,24 @@ func addLaneColumn(db DBExecutor, c sqlLaneColumn, deadline time.Time) error {
 
 		backoff = min(2*backoff, 2*time.Second)
 	}
+}
+
+// createPostgresIndex skips an existing index without taking a lock on its table. A missing
+// index retries its lock request for up to laneColumnMigrationLimit, each attempt under a 200ms
+// lock_timeout, so later writers on the table queue behind an attempt for at most that long. Once
+// the lock is granted they wait for the whole build.
+func createPostgresIndex(db DBExecutor, name, statement string) error {
+	deadline := time.Now().Add(laneColumnMigrationLimit)
+
+	return execWithLockRetry(db, `
+		DO $$
+		BEGIN
+			IF to_regclass('`+name+`') IS NULL THEN
+				PERFORM set_config('lock_timeout', '200ms', true);
+				`+statement+`
+			END IF;
+		END $$;
+	`, deadline)
 }
 
 // addSqliteLaneColumns is addLanePositionColumn for SQLite, which has no lock to wait for.
@@ -6827,17 +6951,17 @@ func createPostgresSchemaImpl(db DBExecutor, logger ulogger.Logger) error {
 		return errors.NewStorageError("could not create transactions table - [%+v]", err)
 	}
 
-	if _, err := db.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS ux_transactions_hash ON transactions (hash);`); err != nil {
+	if err := createPostgresIndex(db, "ux_transactions_hash", `CREATE UNIQUE INDEX IF NOT EXISTS ux_transactions_hash ON transactions (hash);`); err != nil {
 		_ = db.Close()
 		return errors.NewStorageError("could not create ux_transactions_hash index - [%+v]", err)
 	}
 
-	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS px_unmined_since_transactions ON transactions (unmined_since) WHERE unmined_since IS NOT NULL;`); err != nil {
+	if err := createPostgresIndex(db, "px_unmined_since_transactions", `CREATE INDEX IF NOT EXISTS px_unmined_since_transactions ON transactions (unmined_since) WHERE unmined_since IS NOT NULL;`); err != nil {
 		_ = db.Close()
 		return errors.NewStorageError("could not create px_unmined_since_transactions index - [%+v]", err)
 	}
 
-	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS ux_transactions_delete_at_height ON transactions (delete_at_height) WHERE delete_at_height IS NOT NULL;`); err != nil {
+	if err := createPostgresIndex(db, "ux_transactions_delete_at_height", `CREATE INDEX IF NOT EXISTS ux_transactions_delete_at_height ON transactions (delete_at_height) WHERE delete_at_height IS NOT NULL;`); err != nil {
 		_ = db.Close()
 		return errors.NewStorageError("could not create ux_transactions_delete_at_height index - [%+v]", err)
 	}
@@ -6891,6 +7015,7 @@ func createPostgresSchemaImpl(db DBExecutor, logger ulogger.Logger) error {
         ,frozen                   BOOLEAN DEFAULT FALSE
         ,spendableIn              INT
         ,spending_height          INTEGER
+        ,unspendable              BOOLEAN
         ,PRIMARY KEY (transaction_id, idx)
 	  );
 	`); err != nil {
@@ -6970,8 +7095,7 @@ func createPostgresSchemaImpl(db DBExecutor, logger ulogger.Logger) error {
 		return errors.NewStorageError("could not add preserve_until column to transactions table - [%+v]", err)
 	}
 
-	// One deadline bounds every column migration of this open, the lane columns
-	// and spending_height together.
+	// One deadline bounds the lane columns and spending_height together.
 	migrationDeadline := time.Now().Add(laneColumnMigrationLimit)
 
 	if err := addLanePositionColumn(db, time.Until(migrationDeadline)); err != nil {
@@ -6985,6 +7109,20 @@ func createPostgresSchemaImpl(db DBExecutor, logger ulogger.Logger) error {
 	if err := addLaneColumn(db, spendingHeightColumn, migrationDeadline); err != nil {
 		_ = db.Close()
 		return errors.NewStorageError("could not add spending_height column to outputs table - [%+v]", err)
+	}
+
+	// Added the same way, under the same deadline.
+	if err := addLaneColumn(db, unspendableColumn, migrationDeadline); err != nil {
+		_ = db.Close()
+		return errors.NewStorageError("could not add unspendable column to outputs table - [%+v]", err)
+	}
+
+	// ProcessExpiredPreservations finds the expired preservations on every pruner cycle. Without
+	// this index that is a scan of the whole transactions table. It is created after the
+	// preserve_until column is added above, for a database created before the column existed.
+	if err := createPostgresIndex(db, "px_transactions_preserve_until", `CREATE INDEX IF NOT EXISTS px_transactions_preserve_until ON transactions (preserve_until) WHERE preserve_until IS NOT NULL;`); err != nil {
+		_ = db.Close()
+		return errors.NewStorageError("could not create px_transactions_preserve_until index - [%+v]", err)
 	}
 
 	// Ensure block_ids FK has ON DELETE CASCADE — only drop+recreate if it exists without CASCADE
@@ -7024,9 +7162,10 @@ func createPostgresSchemaImpl(db DBExecutor, logger ulogger.Logger) error {
 	// For data-carrier / large-fan-out parents that's thousands of rows per
 	// parent per batch and was surfacing as multi-second IO:DataFileRead
 	// waits inside sendSpendBatch on mainnet. With this partial index the
-	// count becomes an index-only scan over just the unspent rows, which on
-	// a healthy chain is a small minority of the outputs table.
-	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS px_outputs_unspent_by_parent ON outputs (transaction_id) WHERE spending_data IS NULL;`); err != nil {
+	// count reads just the unspent rows, which on a healthy chain is a small
+	// minority of the outputs table, and their heap rows for the unspendable
+	// flag.
+	if err := createPostgresIndex(db, "px_outputs_unspent_by_parent", `CREATE INDEX IF NOT EXISTS px_outputs_unspent_by_parent ON outputs (transaction_id) WHERE spending_data IS NULL;`); err != nil {
 		_ = db.Close()
 		return errors.NewStorageError("could not create px_outputs_unspent_by_parent index - [%+v]", err)
 	}
@@ -7051,11 +7190,18 @@ func createPostgresSchemaImpl(db DBExecutor, logger ulogger.Logger) error {
 		return errors.NewStorageError("could not create conflict_intents table - [%+v]", err)
 	}
 
-	if _, err := db.Exec(`ALTER TABLE transactions ADD COLUMN IF NOT EXISTS conflict_owner BYTEA`); err != nil {
-		return err
+	// The conflict columns get their own deadline: the index build above can take longer than the
+	// whole limit once its lock is granted.
+	conflictColumnDeadline := time.Now().Add(laneColumnMigrationLimit)
+
+	if err := addLaneColumn(db, conflictOwnerColumn, conflictColumnDeadline); err != nil {
+		_ = db.Close()
+		return errors.NewStorageError("could not add conflict_owner column to transactions table", err)
 	}
-	if _, err := db.Exec(`ALTER TABLE conflict_intents ADD COLUMN IF NOT EXISTS recovery BYTEA`); err != nil {
-		return errors.NewStorageError("could not add conflict recovery column", err)
+
+	if err := addLaneColumn(db, conflictRecoveryColumn, conflictColumnDeadline); err != nil {
+		_ = db.Close()
+		return errors.NewStorageError("could not add recovery column to conflict_intents table", err)
 	}
 
 	// px_transactions_conflicting is not created here: New builds it in the
@@ -7132,6 +7278,7 @@ func createSqliteSchema(db *usql.DB) error {
         ,frozen                   BOOLEAN DEFAULT FALSE
         ,spendableIn              INT
         ,spending_height          INTEGER
+        ,unspendable              BOOLEAN
         ,PRIMARY KEY (transaction_id, idx)
 	  );
 	`); err != nil {
@@ -7384,6 +7531,32 @@ func createSqliteSchema(db *usql.DB) error {
 		}
 	}
 
+	// The same for unspendable. NULL reads as an output the UTXO set keeps.
+	var unspendableColumns int
+	if err := db.QueryRow(`SELECT count(*) FROM pragma_table_info('outputs') WHERE name = 'unspendable'`).Scan(&unspendableColumns); err != nil {
+		_ = db.Close()
+		return errors.NewStorageError("could not check outputs table for unspendable column - [%+v]", err)
+	}
+
+	if unspendableColumns == 0 {
+		if _, err := db.Exec(`ALTER TABLE outputs ADD COLUMN unspendable BOOLEAN`); err != nil {
+			_ = db.Close()
+			return errors.NewStorageError("could not add unspendable column to outputs table - [%+v]", err)
+		}
+	}
+
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS px_transactions_preserve_until ON transactions (preserve_until) WHERE preserve_until IS NOT NULL;`); err != nil {
+		_ = db.Close()
+		return errors.NewStorageError("could not create px_transactions_preserve_until index - [%+v]", err)
+	}
+
+	// The pruner's DELETE and its check for candidates left select by delete_at_height; without
+	// this index each is a full scan of transactions. PostgreSQL has had it since the column.
+	if _, err := db.Exec(`CREATE INDEX IF NOT EXISTS ux_transactions_delete_at_height ON transactions (delete_at_height) WHERE delete_at_height IS NOT NULL;`); err != nil {
+		_ = db.Close()
+		return errors.NewStorageError("could not create ux_transactions_delete_at_height index - [%+v]", err)
+	}
+
 	// conflict_intents — conflict-resolution write-ahead log (#861). See the
 	// postgres schema for the rationale; SQLite mirror with BLOB columns.
 	if _, err := db.Exec(`
@@ -7571,7 +7744,7 @@ func (s *Store) PreserveTransactions(ctx context.Context, txIDs []chainhash.Hash
 func (s *Store) ProcessExpiredPreservations(ctx context.Context, currentHeight uint32) error {
 	// Retention 0 disables pruning: no DAH is ever stamped (mirrors setDAH's early return), so
 	// clearing preserve_until is all that remains to do here.
-	retention := s.settings.GetUtxoStoreBlockHeightRetention()
+	retention := s.settings.GetUtxoStoreSpentDeleteRetention()
 	if retention == 0 {
 		query := `UPDATE transactions SET preserve_until = NULL WHERE preserve_until IS NOT NULL AND preserve_until <= $1`
 		if _, err := s.db.ExecContext(ctx, query, currentHeight); err != nil {
@@ -7595,7 +7768,7 @@ func (s *Store) ProcessExpiredPreservations(ctx context.Context, currentHeight u
 			WHEN conflicting THEN %[1]s
 			WHEN unmined_since IS NULL
 			     AND EXISTS(SELECT 1 FROM block_ids b WHERE b.transaction_id = transactions.id)
-			     AND NOT EXISTS(SELECT 1 FROM outputs o WHERE o.transaction_id = transactions.id AND o.spending_data IS NULL)
+			     AND NOT EXISTS(SELECT 1 FROM outputs o WHERE o.transaction_id = transactions.id AND o.spending_data IS NULL AND ` + s.inUTXOSetSQL() + `)
 			THEN %[1]s
 			ELSE NULL
 		END,

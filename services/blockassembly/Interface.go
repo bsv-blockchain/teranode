@@ -67,6 +67,25 @@ type QueueStats struct {
 	DoubleSpendWindow time.Duration
 }
 
+// ProcessedBlock is the block block assembly last finished moving to, read from
+// GetBlockAssemblyState by ReadProcessedBlock. With GenerationKnown false it is block
+// assembly's current block instead, from a block assembly that does not report one.
+type ProcessedBlock struct {
+	// Hash is the hash of the block. It is zero when GenerationKnown is false.
+	Hash chainhash.Hash
+
+	// Height is the height of the block.
+	Height uint32
+
+	// Generation changes whenever a reorg or reset takes blocks off block assembly's
+	// chain, and starts at a random value each time block assembly starts.
+	Generation uint64
+
+	// GenerationKnown is false when the answer came from a block assembly that does not
+	// report a processed block, which has no generation.
+	GenerationKnown bool
+}
+
 // ClientI defines the interface for block assembly client operations.
 // This interface provides methods for external components to interact with the block assembly service,
 // including transaction submission, mining operations, and service management functions.
@@ -95,11 +114,13 @@ type ClientI interface {
 	//   - size: Transaction size in bytes
 	//   - validatedHeight: Block height the transaction was validated at, or 0 when unknown;
 	//     block assembly drops a transaction validated under other rules than its next block's
+	//   - lanePosition: The transaction's own lane position (util/lane), or 0 for none; non-zero
+	//     only at utxostore_laneMigration shadow
 	//
 	// Returns:
 	//   - bool: True if storage was successful
 	//   - error: Any error encountered during storage
-	Store(ctx context.Context, hash *chainhash.Hash, fee, size uint64, txInpoints subtree.TxInpoints, validatedHeight uint32) (bool, error)
+	Store(ctx context.Context, hash *chainhash.Hash, fee, size uint64, txInpoints subtree.TxInpoints, validatedHeight uint32, lanePosition uint64) (bool, error)
 
 	// RemoveTx removes a transaction from block assembly.
 	//
@@ -190,8 +211,8 @@ type ClientI interface {
 	// GetBlockAssemblyQueueStats retrieves a slim, atomic-only view of the ingest
 	// queue (depth, head-batch age, and the drain floor the age is measured
 	// against) for high-frequency control reads. It never blocks on the
-	// subtree-processor main loop the way GetBlockAssemblyState can. Native Go
-	// return types keep the protobuf inside the client.
+	// subtree-processor main loop. Native Go return types keep the protobuf
+	// inside the client.
 	//
 	// Parameters:
 	//   - ctx: Context for cancellation
@@ -256,11 +277,13 @@ type Store interface {
 	//   - size: Transaction size in bytes
 	//   - validatedHeight: Block height the transaction was validated at, or 0 when unknown;
 	//     block assembly drops a transaction validated under other rules than its next block's
+	//   - lanePosition: The transaction's own lane position (util/lane), or 0 for none; non-zero
+	//     only at utxostore_laneMigration shadow
 	//
 	// Returns:
 	//   - bool: True if storage was successful
 	//   - error: Any error encountered during storage
-	Store(ctx context.Context, hash *chainhash.Hash, fee, size uint64, txInpoints subtree.TxInpoints, validatedHeight uint32) (bool, error)
+	Store(ctx context.Context, hash *chainhash.Hash, fee, size uint64, txInpoints subtree.TxInpoints, validatedHeight uint32, lanePosition uint64) (bool, error)
 
 	// RemoveTx removes a transaction from storage.
 	//

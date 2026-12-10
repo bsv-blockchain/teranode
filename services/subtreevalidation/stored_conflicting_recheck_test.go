@@ -165,7 +165,7 @@ func blockEntryPoints() map[string]storedTxEntryPoint {
 
 		server, _ := f.newServer(t)
 
-		return server.processTransactionsBatched(t.Context(), checker, []*bt.Tx{tx.Clone(), f.other.Clone()}, chainhash.Hash{}, 101, 0, 0, map[uint32]bool{}, false, nil)
+		return server.processTransactionsBatched(t.Context(), checker, []*bt.Tx{tx.Clone(), f.other.Clone()}, chainhash.Hash{}, 101, 0, 0, candidateForkMTPs{}, map[uint32]bool{}, false, nil)
 	}
 
 	// the level path runs before CheckBlockSubtrees validates each subtree, and on its own for the
@@ -173,7 +173,7 @@ func blockEntryPoints() map[string]storedTxEntryPoint {
 	viaLevels := func(t *testing.T, f *conflictingFixture, tx *bt.Tx) error {
 		server, _ := f.newServer(t)
 
-		return server.processTransactionsInLevels(t.Context(), []*bt.Tx{tx.Clone(), f.other.Clone()}, chainhash.Hash{}, chainhash.Hash{}, 101, 0, 0, map[uint32]bool{}, false, false, nil)
+		return server.processTransactionsInLevels(t.Context(), []*bt.Tx{tx.Clone(), f.other.Clone()}, chainhash.Hash{}, chainhash.Hash{}, 101, 0, 0, candidateForkMTPs{}, map[uint32]bool{}, false, false, nil)
 	}
 
 	return map[string]storedTxEntryPoint{

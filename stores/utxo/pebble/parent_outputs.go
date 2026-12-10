@@ -95,6 +95,7 @@ func (s *Store) ParentOutputsForValidation(ctx context.Context, outpoints []utxo
 			answers[i] = utxo.ParentOutput{
 				Status: status, Height: height,
 				Satoshis: output.Satoshis, LockingScript: output.LockingScript,
+				IsCoinbase: m.flags&flagCoinbase != 0,
 			}
 		}
 	}

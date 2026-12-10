@@ -83,62 +83,58 @@ func (c *countingBlockchainClient) assignCount() int {
 	return c.assigns
 }
 
+// preBindUtxoStore is the UTXO store a preBindHarness works on: the store interface plus the
+// one-transaction Create and Spend that the SQL and Aerospike stores both have.
+type preBindUtxoStore interface {
+	utxo.Store
+	Create(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts ...utxo.CreateOption) (*meta.Data, error)
+	Spend(ctx context.Context, tx *bt.Tx, blockHeight uint32, ignoreFlags ...utxo.IgnoreFlags) ([]*utxo.Spend, error)
+}
+
 // preBindHarness is a BlockValidation over real stores.
 type preBindHarness struct {
 	t            *testing.T
 	ctx          context.Context
 	bv           *BlockValidation
-	utxoStore    *sql.Store
+	utxoStore    preBindUtxoStore
 	subtreeStore blob.Store
 	chain        *countingBlockchainClient
 	genesisHash  *chainhash.Hash
+	fileChain    blockchainstore.Store // the store openFileChain opened last, closed by the next or at test end
 }
 
-// newPreBindHarness builds the harness. subtreeStore may be nil, in which case a
-// plain in-memory blob store is used; the two doubles below are passed in by the
-// tests that need them, wrapping their own blobmemory instance.
+// newPreBindHarness builds the harness over a SQLite UTXO store and a blockchain store in memory.
+// subtreeStore may be nil, in which case a plain in-memory blob store is used; the two doubles
+// below are passed in by the tests that need them, wrapping their own blobmemory instance.
 func newPreBindHarness(t *testing.T, subtreeStore blob.Store) *preBindHarness {
+	t.Helper()
+
+	h := newPreBindHarnessWithoutStores(t, subtreeStore)
+	h.useUtxoStore(h.openSQLUtxoStore())
+	h.openMemoryChain()
+
+	return h
+}
+
+// newPreBindHarnessWithoutStores is newPreBindHarness with no UTXO or blockchain store, for a
+// caller that opens its own: each store opened costs its schema, and the kill tests open hundreds.
+func newPreBindHarnessWithoutStores(t *testing.T, subtreeStore blob.Store) *preBindHarness {
 	t.Helper()
 
 	initPrometheusMetrics()
 
-	ctx := context.Background()
-	logger := ulogger.NewErrorTestLogger(t)
 	tSettings := testutil.CreateBaseTestSettings(t)
-
-	dbName := strings.NewReplacer("/", "_", " ", "_").Replace(t.Name())
-
-	utxoURL, err := url.Parse("sqlitememory:///" + dbName)
-	require.NoError(t, err)
-
-	utxoStore, err := sql.New(ctx, logger, tSettings, utxoURL)
-	require.NoError(t, err)
-	require.NoError(t, utxoStore.SetBlockHeight(preBindHeight))
-
-	t.Cleanup(func() { require.NoError(t, utxoStore.Close(ctx)) })
-
-	blockChainStore, err := blockchainstore.NewStore(logger, &url.URL{Scheme: "sqlitememory"}, tSettings)
-	require.NoError(t, err)
-	// The store's background loops hold logger, which holds t and so every
-	// cleanup closure; left running they keep this harness reachable.
-	t.Cleanup(func() { _ = blockChainStore.Close(context.Background()) })
-
-	localClient, err := blockchain.NewLocalClient(logger, tSettings, blockChainStore, nil, nil)
-	require.NoError(t, err)
 
 	if subtreeStore == nil {
 		subtreeStore = blobmemory.New()
 	}
 
-	chain := &countingBlockchainClient{ClientI: localClient}
-
 	bv := &BlockValidation{
-		logger:                        logger,
+		logger:                        ulogger.NewErrorTestLogger(t),
 		settings:                      tSettings,
-		blockchainClient:              chain,
-		utxoStore:                     utxoStore,
 		subtreeStore:                  subtreeStore,
 		blockHashesCurrentlyValidated: txmap.NewSwissMap(0),
+		setMinedOverflow:              map[chainhash.Hash]struct{}{},
 		blockExistsCache:              expiringmap.New[chainhash.Hash, bool](2 * time.Minute),
 		lastValidatedBlocks:           expiringmap.New[chainhash.Hash, *model.Block](2 * time.Minute),
 		blocksCurrentlyValidating:     txmap.NewSyncedMap[chainhash.Hash, *validationResult](),
@@ -147,13 +143,50 @@ func newPreBindHarness(t *testing.T, subtreeStore blob.Store) *preBindHarness {
 
 	return &preBindHarness{
 		t:            t,
-		ctx:          ctx,
+		ctx:          context.Background(),
 		bv:           bv,
-		utxoStore:    utxoStore,
 		subtreeStore: subtreeStore,
-		chain:        chain,
 		genesisHash:  tSettings.ChainCfgParams.GenesisHash,
 	}
+}
+
+// openSQLUtxoStore opens a SQLite UTXO store in memory at preBindHeight, closed when the test ends.
+func (h *preBindHarness) openSQLUtxoStore() *sql.Store {
+	h.t.Helper()
+
+	utxoURL, err := url.Parse("sqlitememory:///" + strings.NewReplacer("/", "_", " ", "_").Replace(h.t.Name()))
+	require.NoError(h.t, err)
+
+	utxoStore, err := sql.New(h.ctx, h.bv.logger, h.bv.settings, utxoURL)
+	require.NoError(h.t, err)
+	require.NoError(h.t, utxoStore.SetBlockHeight(preBindHeight))
+
+	h.t.Cleanup(func() { require.NoError(h.t, utxoStore.Close(h.ctx)) })
+
+	return utxoStore
+}
+
+// useUtxoStore points the harness and its block validation at store.
+func (h *preBindHarness) useUtxoStore(store preBindUtxoStore) {
+	h.utxoStore = store
+	h.bv.utxoStore = store
+}
+
+// openMemoryChain points the harness at a new blockchain store in memory.
+func (h *preBindHarness) openMemoryChain() {
+	h.t.Helper()
+
+	blockChainStore, err := blockchainstore.NewStore(h.bv.logger, &url.URL{Scheme: "sqlitememory"}, h.bv.settings)
+	require.NoError(h.t, err)
+	// The store's background loops hold logger, which holds t and so every
+	// cleanup closure; left running they keep this harness reachable.
+	h.t.Cleanup(func() { _ = blockChainStore.Close(context.Background()) })
+
+	localClient, err := blockchain.NewLocalClient(h.bv.logger, h.bv.settings, blockChainStore, nil, nil)
+	require.NoError(h.t, err)
+
+	h.chain = &countingBlockchainClient{ClientI: localClient}
+	h.bv.blockchainClient = h.chain
 }
 
 // enableOutpointOnlyFastPath switches the harness onto the below-checkpoint
@@ -2936,10 +2969,11 @@ func TestTryQuickValidation_LaterBatchFailure_SweepsOwnSubtreeFiles(t *testing.T
 
 	tryNormal, err := h.runCatchupSweep(fixture.block)
 
-	// The branch taken is asserted through its observable contract: the local-fault
-	// branch is the only one that returns (true, nil).
-	require.NoError(t, err, "a local UTXO fault is neither corrupt nor unquarantined, so nothing is returned")
-	require.True(t, tryNormal, "the run must fall through to normal validation, which is what makes deleting only quick validation's own output correct")
+	// The local-fault branch sweeps quick validation's own output and, since the block holds its
+	// reserved id, returns a local error so quick validation retries it.
+	require.Error(t, err)
+	require.True(t, isLocalCatchupFault(err), "a local UTXO fault charges no peer, got %v", err)
+	require.False(t, tryNormal, "a block quick validation started is retried by quick validation, not validated another way")
 
 	// THE COVERAGE THAT WAS LOST: batch 0's own build product is gone.
 	for _, root := range batch0 {

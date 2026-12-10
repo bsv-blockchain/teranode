@@ -285,12 +285,12 @@ func TestBlockPathReportsDeferredTxs(t *testing.T) {
 
 		var deferred int
 
-		err := f.server.processTransactionsInLevels(t.Context(), []*bt.Tx{f.child.Clone(), f.other.Clone()}, chainhash.Hash{}, chainhash.Hash{}, 101, 0, 0, map[uint32]bool{}, false, false, &deferred)
+		err := f.server.processTransactionsInLevels(t.Context(), []*bt.Tx{f.child.Clone(), f.other.Clone()}, chainhash.Hash{}, chainhash.Hash{}, 101, 0, 0, candidateForkMTPs{}, map[uint32]bool{}, false, false, &deferred)
 		require.NoError(t, err, "a missing parent is deferred, not an error")
 		require.Equal(t, 1, deferred, "the child of the unstored loser")
 
 		deferred = 0
-		err = f.server.processTransactionsInLevels(t.Context(), []*bt.Tx{f.other.Clone()}, chainhash.Hash{}, chainhash.Hash{}, 101, 0, 0, map[uint32]bool{}, false, false, &deferred)
+		err = f.server.processTransactionsInLevels(t.Context(), []*bt.Tx{f.other.Clone()}, chainhash.Hash{}, chainhash.Hash{}, 101, 0, 0, candidateForkMTPs{}, map[uint32]bool{}, false, false, &deferred)
 		require.NoError(t, err)
 		require.Zero(t, deferred)
 	})
@@ -303,7 +303,7 @@ func TestBlockPathReportsDeferredTxs(t *testing.T) {
 
 		var deferred int
 
-		err := f.server.processTransactionsBatched(t.Context(), checker, []*bt.Tx{f.child.Clone(), f.other.Clone()}, chainhash.Hash{}, 101, 0, 0, map[uint32]bool{}, false, &deferred)
+		err := f.server.processTransactionsBatched(t.Context(), checker, []*bt.Tx{f.child.Clone(), f.other.Clone()}, chainhash.Hash{}, 101, 0, 0, candidateForkMTPs{}, map[uint32]bool{}, false, &deferred)
 		require.NoError(t, err)
 		require.Equal(t, 1, deferred)
 	})
@@ -538,7 +538,7 @@ func TestBlockPathRejectsAStoredTxAlreadyMinedOnItsChain(t *testing.T) {
 	t.Run("level path", func(t *testing.T) {
 		f := minedAndPruned(t)
 
-		err := f.server.processTransactionsInLevels(t.Context(), []*bt.Tx{f.winner.Clone()}, chainhash.Hash{}, chainhash.Hash{}, 102, 0, 0, onChain, false, false, nil)
+		err := f.server.processTransactionsInLevels(t.Context(), []*bt.Tx{f.winner.Clone()}, chainhash.Hash{}, chainhash.Hash{}, 102, 0, 0, candidateForkMTPs{}, onChain, false, false, nil)
 		require.True(t, errors.Is(err, errors.ErrTxInvalid), "%v", err)
 		require.ErrorContains(t, err, "already mined on our chain")
 	})
@@ -568,13 +568,13 @@ func TestBlockPathRejectsAStoredTxAlreadyMinedOnItsChain(t *testing.T) {
 	// the block's, and an earlier block's coinbase there is already mined.
 	coinbasePaths := map[string]func(t *testing.T, f *conflictingFixture, txs []*bt.Tx, coinbaseSlot bool) error{
 		"level path": func(t *testing.T, f *conflictingFixture, txs []*bt.Tx, coinbaseSlot bool) error {
-			return f.server.processTransactionsInLevels(t.Context(), txs, chainhash.Hash{}, chainhash.Hash{}, 102, 0, 0, map[uint32]bool{1: true}, false, coinbaseSlot, nil)
+			return f.server.processTransactionsInLevels(t.Context(), txs, chainhash.Hash{}, chainhash.Hash{}, 102, 0, 0, candidateForkMTPs{}, map[uint32]bool{1: true}, false, coinbaseSlot, nil)
 		},
 		"batched path": func(t *testing.T, f *conflictingFixture, txs []*bt.Tx, coinbaseSlot bool) error {
 			checker, ok := f.recorder.Interface.(validator.BlockBatchChecker)
 			require.True(t, ok)
 
-			return f.server.processTransactionsBatched(t.Context(), checker, txs, chainhash.Hash{}, 102, 0, 0, map[uint32]bool{1: true}, coinbaseSlot, nil)
+			return f.server.processTransactionsBatched(t.Context(), checker, txs, chainhash.Hash{}, 102, 0, 0, candidateForkMTPs{}, map[uint32]bool{1: true}, coinbaseSlot, nil)
 		},
 	}
 
@@ -611,7 +611,7 @@ func TestBlockPathRejectsAStoredTxAlreadyMinedOnItsChain(t *testing.T) {
 			utxostore.MinedBlockInfo{BlockID: minedBlockID, BlockHeight: 101, SubtreeIdx: 0, OnLongestChain: false})
 		require.NoError(t, err)
 
-		err = f.server.processTransactionsInLevels(t.Context(), []*bt.Tx{f.winner.Clone()}, chainhash.Hash{}, chainhash.Hash{}, 102, 0, 0, map[uint32]bool{1: true}, false, false, nil)
+		err = f.server.processTransactionsInLevels(t.Context(), []*bt.Tx{f.winner.Clone()}, chainhash.Hash{}, chainhash.Hash{}, 102, 0, 0, candidateForkMTPs{}, map[uint32]bool{1: true}, false, false, nil)
 		require.NoError(t, err)
 	})
 }

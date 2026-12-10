@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/hex"
 	"io"
+	"net/url"
 	"testing"
 	"testing/iotest"
 
@@ -18,7 +19,9 @@ import (
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/utxopersister"
 	"github.com/bsv-blockchain/teranode/services/utxopersister/filestorer"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
+	blobfile "github.com/bsv-blockchain/teranode/stores/blob/file"
 	"github.com/bsv-blockchain/teranode/stores/blob/memory"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -249,6 +252,48 @@ func TestCreateSubtreeDataFileStreaming_Success(t *testing.T) {
 		require.NotNil(t, tx, "transaction at index %d should not be nil", i)
 		require.Equal(t, extendedTxs[i].TxIDChainHash().String(), tx.TxIDChainHash().String())
 	}
+}
+
+// The pruner keeps a missing subtreeData file's deletion queued for a few passes, and a write with
+// no delete-at-height leaves it there. A rebuild cancels it before the file is on disk, so no pass
+// can delete the permanent file.
+func TestCreateSubtreeDataFileStreaming_CancelsTheQueuedDeletionBeforeItWrites(t *testing.T) {
+	block, _, _, mockUTXOStore, seeded, blockStore, blockchainClient, tSettings := setup(t)
+	ctx := context.Background()
+	root := block.Subtrees[0]
+
+	subtreeBytes, err := seeded.Get(ctx, root[:], fileformat.FileTypeSubtree)
+	require.NoError(t, err)
+
+	storeURL, err := url.Parse("file://" + t.TempDir())
+	require.NoError(t, err)
+
+	scheduler := &cancellingScheduler{}
+
+	store, err := blobfile.New(ulogger.TestLogger{}, storeURL, options.WithBlobDeletionScheduler(scheduler))
+	require.NoError(t, err)
+
+	scheduler.exists = func(fileType string) bool {
+		exists, err := store.Exists(ctx, root[:], fileformat.FileType(fileType))
+		require.NoError(t, err)
+
+		return exists
+	}
+
+	require.NoError(t, store.Set(ctx, root[:], fileformat.FileTypeSubtree, subtreeBytes))
+
+	persister := New(ctx, ulogger.TestLogger{}, tSettings, blockStore, store, mockUTXOStore, blockchainClient)
+	require.NoError(t, persister.CreateSubtreeDataFileStreaming(ctx, *root, block, 1))
+
+	scheduler.mu.Lock()
+	defer scheduler.mu.Unlock()
+
+	require.Equal(t, []string{string(fileformat.FileTypeSubtreeData), string(fileformat.FileTypeSubtree)}, scheduler.cancelled)
+	require.Equal(t, []bool{false, true}, scheduler.existedOnCancel, "the data file's deletion is cancelled before the file is written")
+
+	exists, err := store.Exists(ctx, root[:], fileformat.FileTypeSubtreeData)
+	require.NoError(t, err)
+	require.True(t, exists)
 }
 
 func TestCreateSubtreeDataFileStreaming_AlreadyExists(t *testing.T) {
@@ -1386,4 +1431,53 @@ func TestPersistBlock_FailsWhenAFileDoesNotFinalise(t *testing.T) {
 			require.False(t, exists, "block file written although %s did not finalise", fileType)
 		})
 	}
+}
+
+// The block persister makes a subtree's lane bitmaps file permanent with its .subtree file, on both
+// routes that promote it, so a strict mined step run again on the block still finds the file.
+func TestCreateSubtreeDataFileStreaming_PromotesTheLaneBitmapsFile(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		lanes    settings.LaneMigration
+		existing bool
+		promoted []uint32
+	}{
+		{"written, lanes off", settings.LaneMigrationOff, false, nil},
+		{"written, lanes at shadow", settings.LaneMigrationShadow, false, []uint32{0}},
+		{"existing file kept, lanes off", settings.LaneMigrationOff, true, nil},
+		{"existing file kept, lanes at shadow", settings.LaneMigrationShadow, true, []uint32{0}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			block, _, _, mockUTXOStore, subtreeStore, blockStore, blockchainClient, tSettings := setup(t)
+			tSettings.UtxoStore.LaneMigration = c.lanes
+
+			key := block.Subtrees[0][:]
+			if !c.existing {
+				require.NoError(t, subtreeStore.Del(t.Context(), key, fileformat.FileTypeSubtreeData))
+			}
+
+			require.NoError(t, subtreeStore.Set(t.Context(), key, fileformat.FileTypeSubtreeLaneBitmaps, []byte("bitmaps")))
+
+			recording := &laneBitmapsDAHStore{Store: subtreeStore}
+			persister := New(t.Context(), ulogger.TestLogger{}, tSettings, blockStore, recording, mockUTXOStore, blockchainClient)
+
+			require.NoError(t, persister.CreateSubtreeDataFileStreaming(t.Context(), *block.Subtrees[0], block, 0))
+			require.Equal(t, c.promoted, recording.dahs)
+		})
+	}
+}
+
+// laneBitmapsDAHStore records each delete-at height given to a lane bitmaps file.
+type laneBitmapsDAHStore struct {
+	blob.Store
+
+	dahs []uint32
+}
+
+func (s *laneBitmapsDAHStore) SetDAH(ctx context.Context, key []byte, fileType fileformat.FileType, dah uint32, opts ...options.FileOption) error {
+	if fileType == fileformat.FileTypeSubtreeLaneBitmaps {
+		s.dahs = append(s.dahs, dah)
+	}
+
+	return s.Store.SetDAH(ctx, key, fileType, dah, opts...)
 }

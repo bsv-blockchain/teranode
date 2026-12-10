@@ -1,6 +1,7 @@
 package subtreevalidation
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"os"
@@ -20,7 +21,9 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/kafka"
+	"github.com/bsv-blockchain/teranode/util/kafka/kafkatest"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
@@ -31,6 +34,8 @@ import (
 func TestMain(m *testing.M) {
 	InitPrometheusMetrics()
 	exitCode := m.Run()
+	// CI turns off the testcontainers reaper, so stop the shared Redpanda container here.
+	kafkatest.TerminateSharedEnv()
 	os.Exit(exitCode)
 }
 
@@ -699,6 +704,118 @@ func TestServer_txmetaHandler_LaneEntries(t *testing.T) {
 
 		require.NoError(t, server.txmetaHandler(context.Background(), v1LaneMessage(chainhash.Hash{1}, legacy)))
 		mCache.AssertNotCalled(t, "SetCacheMultiSequential", mock.Anything, mock.Anything)
+	})
+
+	// Under strict lane input a message with a plain, an own-only, a valid lane, a lane listing one
+	// parent twice and a malformed lane entry caches only the valid lane entry. The cache itself is
+	// not strict here, so what it holds is what the handler let through.
+	t.Run("strict lane input", func(t *testing.T) {
+		laned := &meta.Data{TxInpoints: inpoints, Fee: 1, SizeInBytes: 2, LanePosition: lane.Pack(3, 77)}
+
+		laneContent, err := laned.LaneMetaBytesInto(nil, []uint64{lane.Pack(9, 2)})
+		require.NoError(t, err)
+
+		ownCached, err := d.CacheBytes()
+		require.NoError(t, err)
+
+		// The encoder refuses a parent listed twice, so the entry is built with two parents and
+		// the second hash overwritten by the first.
+		first, second := chainhash.Hash{6}, chainhash.Hash{7}
+		dup := &meta.Data{TxInpoints: subtreepkg.NewTxInpointsFromPacked([]chainhash.Hash{first, second}, []uint32{1, 0, 1, 1}), Fee: 5, SizeInBytes: 6, LanePosition: lane.Pack(3, 78)}
+
+		dupContent, err := dup.LaneMetaBytesInto(nil, []uint64{lane.Pack(9, 2), lane.Pack(9, 3)})
+		require.NoError(t, err)
+
+		copy(dupContent[bytes.Index(dupContent, second[:]):], first[:])
+
+		shadow := &settings.Settings{UtxoStore: settings.UtxoStoreSettings{LaneMigration: settings.LaneMigrationShadow}}
+
+		strict := &settings.Settings{UtxoStore: settings.UtxoStoreSettings{LaneMigration: settings.LaneMigrationShadow}}
+		strict.UtxoStore.SetLaneConversionFinished(true)
+
+		plainKey, ownKey, laneKey, badKey, dupKey := chainhash.Hash{1}, chainhash.Hash{2}, chainhash.Hash{3}, chainhash.Hash{4}, chainhash.Hash{5}
+
+		// cached is the fee and own position the cache should hold per key; a key not listed is absent.
+		type cached struct {
+			fee      uint64
+			position uint64
+		}
+
+		for _, tc := range []struct {
+			name     string
+			settings *settings.Settings
+			want     map[chainhash.Hash]cached
+			logs     string
+		}{
+			{name: "off", settings: &settings.Settings{}, logs: "Debugf", want: map[chainhash.Hash]cached{plainKey: {fee: 423}, ownKey: {fee: 423}, laneKey: {fee: 1}, dupKey: {fee: 5}}},
+			{name: "shadow", settings: shadow, logs: "Debugf", want: map[chainhash.Hash]cached{plainKey: {fee: 423}, ownKey: {fee: 423, position: lane.Pack(9, 1)}, laneKey: {fee: 1, position: lane.Pack(3, 77)}, dupKey: {fee: 5, position: lane.Pack(3, 78)}}},
+			{name: "strict", settings: strict, logs: "Errorf", want: map[chainhash.Hash]cached{laneKey: {fee: 1, position: lane.Pack(3, 77)}}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				cacheSettings := test.CreateBaseTestSettings(t)
+				cacheSettings.UtxoStore.LaneMigration = tc.settings.UtxoStore.LaneMigration
+
+				store, err := txmetacache.NewTxMetaCache(t.Context(), cacheSettings, ulogger.TestLogger{}, &utxo.MockUtxostore{}, txmetacache.Unallocated, 64)
+				require.NoError(t, err)
+
+				cache := store.(*txmetacache.TxMetaCache)
+
+				mLogger := &mockLogger{}
+				mLogger.On(tc.logs, mock.Anything, mock.Anything).Return()
+
+				server := &Server{logger: mLogger, utxoStore: cache, settings: tc.settings}
+
+				reasons := []string{lane.StrictReasonPlain, lane.StrictReasonOwnOnly, lane.StrictReasonMalformed}
+				before := map[string]float64{}
+
+				for _, reason := range reasons {
+					before[reason] = lane.StrictRefusals("subtreevalidation", lane.StrictTxMetaReceived, reason)
+				}
+
+				plainReceived := laneTxMetaReceivedCount(t, "legacy")
+
+				msg := txmetaMessage(false,
+					txmetaEntry{hash: plainKey, action: txmetacache.WireActionADD, content: legacy},
+					txmetaEntry{hash: ownKey, action: txmetacache.WireActionADDOwn, content: ownCached},
+					txmetaEntry{hash: laneKey, action: txmetacache.WireActionADDLane, content: laneContent},
+					txmetaEntry{hash: dupKey, action: txmetacache.WireActionADDLane, content: dupContent},
+					txmetaEntry{hash: badKey, action: txmetacache.WireActionADDLane, content: legacy},
+				)
+
+				require.NoError(t, server.txmetaHandler(t.Context(), msg))
+				mLogger.AssertExpectations(t)
+
+				// Under strict input the plain, the own-only and the two malformed lane entries are
+				// counted by reason.
+				wantRefused := map[string]float64{}
+				if tc.settings.UtxoStore.LaneStrict() {
+					wantRefused = map[string]float64{lane.StrictReasonPlain: 1, lane.StrictReasonOwnOnly: 1, lane.StrictReasonMalformed: 2}
+				}
+
+				for _, reason := range reasons {
+					require.InDelta(t, before[reason]+wantRefused[reason], lane.StrictRefusals("subtreevalidation", lane.StrictTxMetaReceived, reason), 0, reason)
+				}
+
+				wantPlain := 0.0
+				if tc.settings.UtxoStore.LaneMigration.Stamps() {
+					wantPlain = 1
+				}
+
+				require.InDelta(t, plainReceived+wantPlain, laneTxMetaReceivedCount(t, "legacy"), 0, "a refused plain entry is still counted as received")
+
+				for _, key := range []chainhash.Hash{plainKey, ownKey, laneKey, dupKey, badKey} {
+					got, found := cache.GetMetaCached(t.Context(), key)
+
+					want, ok := tc.want[key]
+					require.Equal(t, ok, found, "key %s", key)
+
+					if ok {
+						require.Equal(t, want.fee, got.Fee, "key %s", key)
+						require.Equal(t, want.position, got.LanePosition, "key %s", key)
+					}
+				}
+			})
+		}
 	})
 }
 

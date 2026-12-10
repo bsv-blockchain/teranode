@@ -123,7 +123,7 @@ func TestTxSeenBeforeIsRecheckedForFinalityInALowerBlock(t *testing.T) {
 	// (the one CheckBlockSubtrees uses), and returns its verdict: nil means accepted.
 	checkBlock := func(tx *bt.Tx, blockHeight uint32) error {
 		return server.processTransactionsInLevels(ctx, []*bt.Tx{tx.Clone()}, chainhash.Hash{}, chainhash.Hash{},
-			blockHeight, now, 0, map[uint32]bool{}, false, false, nil)
+			blockHeight, now, 0, candidateForkMTPs{}, map[uint32]bool{}, false, false, nil)
 	}
 
 	t.Run("control: a tx the node has not seen is rejected in block 101", func(t *testing.T) {
@@ -472,7 +472,7 @@ func (node *realSubtreeValidationNode) validateViaProcessTransactionsInLevels(t 
 	)
 
 	return node.server.processTransactionsInLevels(t.Context(), []*bt.Tx{tx.Clone(), node.other.Clone()}, chainhash.Hash{}, chainhash.Hash{},
-		blockHeight, node.candidateBlockHeader().Timestamp, noParentMedianTime, map[uint32]bool{}, addTxToBlockAssembly, false, nil)
+		blockHeight, node.candidateBlockHeader().Timestamp, noParentMedianTime, candidateForkMTPs{}, map[uint32]bool{}, addTxToBlockAssembly, false, nil)
 }
 
 // validateViaProcessTransactionsBatched is processTransactionsBatched, the catch-up path, with the
@@ -484,7 +484,7 @@ func (node *realSubtreeValidationNode) validateViaProcessTransactionsBatched(t *
 	require.True(t, ok)
 
 	return node.server.processTransactionsBatched(t.Context(), checker, []*bt.Tx{tx.Clone(), node.other.Clone()}, chainhash.Hash{},
-		blockHeight, node.candidateBlockHeader().Timestamp, noParentMedianTime, map[uint32]bool{}, false, nil)
+		blockHeight, node.candidateBlockHeader().Timestamp, noParentMedianTime, candidateForkMTPs{}, map[uint32]bool{}, false, nil)
 }
 
 // validateViaCheckBlockSubtrees is the entry block validation calls for a block whose subtree this

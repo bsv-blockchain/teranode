@@ -25,7 +25,7 @@ Settings are organized under the `Pruner` struct in `settings.Settings`.
 | SkipBlobDeletion | bool | false | pruner_skipBlobDeletion | Skip scheduled blob-store deletions |
 | BlobDeletionSafetyWindow | uint32 | 10 | pruner_blobDeletionSafetyWindow | Blocks behind the triggering height before a blob may be deleted |
 | BlobDeletionBatchSize | int | 1000 | pruner_blobDeletionBatchSize | Maximum blob deletions per pruning trigger |
-| BlobDeletionMaxRetries | int | 3 | pruner_blobDeletionMaxRetries | Retry attempts for a failed blob deletion |
+| BlobDeletionMaxRetries | int | 3 | pruner_blobDeletionMaxRetries | Retry attempts for a failed blob deletion. A deletion whose file is not on disk stays queued, and each pass that finds it missing uses one attempt; at 0 or 1 it is dropped at once |
 | SkipPreserveParents | bool | false | pruner_skipPreserveParents | Skip Phase 1 - parent preservation for unmined transactions |
 | SkipProcessExpiredPreservations | bool | false | pruner_skipProcessExpiredPreservations | Skip Phase 1b - expiry of old parent preservations |
 | MinBlockHeight | uint32 | 0 | pruner_min_block_height | Skip all pruning until block height exceeds this value |
@@ -186,6 +186,16 @@ Tuning both: increasing retains transactions and parents longer, which is safer 
 but prunes more slowly; decreasing prunes sooner at higher risk. Setting `UnminedTxRetention` too
 low may cause valid resubmitted transactions to fail because their parent UTXOs were already pruned.
 
+A fully spent record is stamped for deletion at its stamp height plus the UTXO retention plus
+`UnminedTxRetention`, not the UTXO retention alone. A child that spent its parent while unmined and
+was mined within `UnminedTxRetention` blocks therefore keeps the parent for a full retention after
+its own block; a child unmined for longer has its parents preserved instead. So a reorg up to the
+UTXO retention minus one never needs a parent the pruner deleted, whatever `UnminedTxRetention` is,
+and raising `UnminedTxRetention` keeps spent records that many blocks longer. This holds only while
+the pruner runs at every height with parent preservation on (`pruner_skipPreserveParents` off and
+`utxostore_parentPreservationBlocks` above 0): a height it skips can leave a child mined during the
+skip without either protection, and with preservation off a child unmined for longer has none.
+
 When `SkipProcessExpiredPreservations` is off (the default), each pruner cycle clears expired
 `PreserveUntil` markers and re-stamps `DeleteAtHeight` on preserved parents that have become safe to
 prune (mined, on the longest chain, and fully spent, or conflicting). When on, preserved parents
@@ -237,6 +247,10 @@ Records scanned for deletion are accumulated into chunks of `UTXOChunkSize` and 
 parallel, at most `UTXOChunkGroupLimit` chunks at a time. Higher chunk sizes mean fewer chunks, less
 parallelism overhead and more memory per chunk; higher group limits mean more parallelism, faster
 pruning and higher resource usage.
+
+On the SQL UTXO store (`postgres://`, `sqlite://`), `UTXOChunkSize` is the number of transactions
+one pruner `DELETE` statement removes. Each statement commits on its own, and a value below 1 means
+1000.
 
 `UTXOChunkGroupLimit` is bounded by the Aerospike connection pool. On startup the pruner validates
 `(workers × chunkGroupLimit) + workers` against `ConnectionQueueSize × ConnectionPoolWarningThreshold`

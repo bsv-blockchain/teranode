@@ -6,10 +6,14 @@ import (
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/bscript"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
+	"github.com/bsv-blockchain/teranode/stores/utxo/spend"
+	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
@@ -30,7 +34,7 @@ import (
 // route, because it does not set the options that reach utxoset's netted write.
 // That write has its own test in stores/utxo/utxoset.
 //
-// Each workload here uses its own seed (0xd0 to 0xdf, 0xf0 to 0xf3) so the records do not
+// Each workload here uses its own seed (0xd0 to 0xdf, 0xf0 to 0xf4) so the records do not
 // collide with the other contract tests on a store shared between subtests.
 
 // widest is lane 255 at the highest position: every bit set, so a store that
@@ -294,6 +298,37 @@ func LanePositionFromSource(t *testing.T, db utxostore.Store) {
 		require.Equal(t, 1, source.Remaining(), "the source is not asked")
 	})
 
+	t.Run("a coinbase takes its block's coinbase-lane position, and keeps it", func(t *testing.T) {
+		coinbase := bt.NewTx()
+		require.NoError(t, coinbase.From("0000000000000000000000000000000000000000000000000000000000000000", 0xffffffff, "", 0))
+		coinbase.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte("lanes coinbase lane contract"))
+		require.NoError(t, coinbase.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 5000))
+		require.True(t, coinbase.IsCoinbase())
+
+		source := NewScriptedLanePositions(lanePositionsFrom(13, 1)...)
+		useLanePositionSource(t, db, source)
+
+		create := func(blockID uint32) error {
+			_, _, err := db.SpendAndCreate(ctx, coinbase, 930, utxostore.WithCreateOnly(),
+				utxostore.WithMinedBlockInfo(utxostore.MinedBlockInfo{BlockID: blockID, BlockHeight: 930, SubtreeIdx: 0}),
+				utxostore.WithLanePosition(lane.CoinbasePosition(blockID)), utxostore.WithCaller(utxostore.CallerBlockAssembly))
+
+			return err
+		}
+
+		require.NoError(t, create(77))
+		requireLanePosition(t, db, coinbase, lane.CoinbasePosition(77))
+
+		md, err := db.Get(ctx, coinbase.TxIDChainHash(), fields.IsCoinbase)
+		require.NoError(t, err)
+		require.True(t, md.IsCoinbase)
+
+		// A duplicate coinbase in a later block exists already: the record keeps its first position.
+		require.ErrorIs(t, create(78), errors.ErrTxExists)
+		requireLanePosition(t, db, coinbase, lane.CoinbasePosition(77))
+		require.Equal(t, 1, source.Remaining(), "the source is not asked")
+	})
+
 	t.Run("a create with no position fails and writes nothing", func(t *testing.T) {
 		w := BuildMultiWorkload(t, 0xf3, 1, 1)
 		useLanePositionSource(t, db, NewScriptedLanePositions())
@@ -438,6 +473,58 @@ func LanePositionAbsentWithoutOption(t *testing.T, db utxostore.Store) {
 	for i, tx := range append(w.Roots, w.Txs...) {
 		requireLanePosition(t, db, tx, lane.None, "record %d", i)
 	}
+}
+
+// LanePositionReturnedByMinedWrite: at shadow the mined write returns each record's own position
+// through route, or none, also on a repeat of the block as a retry makes it; unmarking returns nothing.
+func LanePositionReturnedByMinedWrite(t *testing.T, db utxostore.Store, route string) {
+	ctx := context.Background()
+
+	w := BuildMultiWorkload(t, 0xe0, 1, 3)
+
+	positions := []uint64{lane.Pack(5, 61_000), widest, lane.None}
+	hashes := make([]*chainhash.Hash, len(w.Roots))
+
+	for i, root := range w.Roots {
+		opts := []utxostore.CreateOption{utxostore.WithCreateOnly()}
+		if positions[i] != lane.None {
+			opts = append(opts, utxostore.WithLanePosition(positions[i]))
+		}
+
+		_, _, err := db.SpendAndCreate(ctx, root, 930, opts...)
+		require.NoError(t, err, "root %d", i)
+
+		hashes[i] = root.TxIDChainHash()
+	}
+
+	info := utxostore.MinedBlockInfo{BlockID: 41, BlockHeight: 931, OnLongestChain: true}
+
+	for _, attempt := range []string{"first write", "repeat of the block"} {
+		collected := utxostore.NewMinedLanePositions()
+		info.LanePositions = collected
+
+		_, err := db.SetMinedMulti(ctx, hashes, info)
+		require.NoError(t, err, attempt)
+
+		answers := collected.Routes()
+		require.Len(t, answers, 1, "%s: one route answered", attempt)
+
+		a, ok := answers[route]
+		require.True(t, ok, "%s: answered through %s, got %v", attempt, route, answers)
+		require.Equal(t, uint64(2), a.Positions, attempt)
+		require.Equal(t, uint64(1), a.NoPosition, "%s: the record created without a position", attempt)
+		require.Zero(t, a.Unanswered, attempt)
+
+		for _, p := range positions[:2] {
+			l, within := lane.Unpack(p)
+			require.True(t, a.Lanes[l] != nil && a.Lanes[l].Contains(within), "%s: position %#x returned", attempt, p)
+		}
+	}
+
+	collected := utxostore.NewMinedLanePositions()
+	_, err := db.SetMinedMulti(ctx, hashes, utxostore.MinedBlockInfo{BlockID: 41, BlockHeight: 931, UnsetMined: true, LanePositions: collected})
+	require.NoError(t, err)
+	require.Empty(t, collected.Routes(), "unmarking asks for no position")
 }
 
 // LanePositionContract runs every lane position contract test against db.
@@ -1062,5 +1149,307 @@ func LanePositionReturns(t *testing.T, db utxostore.Store, store string, rules L
 		require.Zero(t, source.Remaining())
 
 		requireReturned(t, db, count, source, store, before, "", nil, w.Txs[0])
+	})
+}
+
+// LanePositionInUnminedIterator: the unmined iterator block assembly reloads its pool from gives
+// each transaction its own lane position when the store runs at utxostore_laneMigration shadow,
+// and none at off, so block assembly's subtrees rebuilt after a restart keep complete lane bitmaps
+// (lanes Phase 1, P2b). shadow says which the store runs at. Phase 1 covers utxoset and Aerospike.
+func LanePositionInUnminedIterator(t *testing.T, db utxostore.Store, shadow bool) {
+	ctx := context.Background()
+
+	w := BuildMultiWorkload(t, 0xf4, 1, 3)
+
+	positions := []uint64{lane.Pack(7, 61_000), widest, lane.None}
+
+	for i, root := range w.Roots {
+		opts := []utxostore.CreateOption{utxostore.WithCreateOnly()}
+		if positions[i] != lane.None {
+			opts = append(opts, utxostore.WithLanePosition(positions[i]))
+		}
+
+		_, _, err := db.SpendAndCreate(ctx, root, 900, opts...)
+		require.NoError(t, err, "root %d", i)
+	}
+
+	it, err := db.GetUnminedTxIterator()
+	require.NoError(t, err)
+
+	defer func() { _ = it.Close() }()
+
+	got := make(map[[32]byte]uint64)
+
+	for {
+		batch, err := it.Next(ctx)
+		require.NoError(t, err)
+
+		if batch == nil {
+			break
+		}
+
+		for _, u := range batch {
+			if u.Node != nil {
+				got[u.Hash] = u.LanePosition
+			}
+		}
+	}
+
+	for i, root := range w.Roots {
+		position, ok := got[*root.TxIDChainHash()]
+		require.True(t, ok, "root %d is unmined", i)
+
+		want := positions[i]
+		if !shadow {
+			want = lane.None
+		}
+
+		require.Equal(t, want, position, "root %d", i)
+	}
+}
+
+// LaneStrictRefusesAParentWithoutAPosition: under strict lane input (setStrict) a spend of a parent
+// without a lane position is refused on every call shape, writes nothing, and is refused again on a
+// repeat. A child stored before lane input was strict keeps its spends.
+func LaneStrictRefusesAParentWithoutAPosition(t *testing.T, db utxostore.Store, setStrict func(bool)) {
+	ctx := context.Background()
+
+	w := BuildMultiWorkload(t, 0xf8, 1, 3)
+
+	// root0 and root2 hold no position, root1 holds one.
+	positioned := lane.Pack(5, 61_000)
+
+	for i, root := range w.Roots {
+		opts := []utxostore.CreateOption{utxostore.WithCreateOnly()}
+		if i == 1 {
+			opts = append(opts, utxostore.WithLanePosition(positioned))
+		}
+
+		_, _, err := db.SpendAndCreate(ctx, root, 900, opts...)
+		require.NoError(t, err, "root %d", i)
+	}
+
+	root0, root1, root2 := w.Roots[0], w.Roots[1], w.Roots[2]
+
+	// Stored while lane input was lenient.
+	stored := multiSpend(t, 1, []*bt.Tx{root2}, []uint32{0}, 1)
+	_, _, err := db.SpendAndCreate(ctx, stored, 901, utxostore.WithLanePosition(lane.Pack(5, 61_001)))
+	require.NoError(t, err)
+
+	setStrict(true)
+	t.Cleanup(func() { setStrict(false) })
+
+	// The refusal comes back as itself, not inside a UtxoError, which callers read as a bad spend.
+	requireLaneRefusal := func(t *testing.T, err error, msgAndArgs ...interface{}) {
+		t.Helper()
+
+		require.True(t, utxostore.IsLaneParentMissing(err), append([]interface{}{"%v", err}, msgAndArgs...)...)
+		require.False(t, errors.Is(err, errors.ErrUtxoError), "%v", err)
+	}
+
+	requireRefused := func(t *testing.T, tx *bt.Tx, opts ...utxostore.CreateOption) {
+		t.Helper()
+
+		for attempt := 0; attempt < 2; attempt++ {
+			_, _, err := db.SpendAndCreate(ctx, tx, 901, opts...)
+			requireLaneRefusal(t, err, "attempt %d", attempt)
+		}
+	}
+
+	t.Run("spend and create", func(t *testing.T) {
+		child := multiSpend(t, 2, []*bt.Tx{root0}, []uint32{0}, 1)
+		requireRefused(t, child, utxostore.WithLanePosition(lane.Pack(5, 61_002)))
+		requireNotStored(t, db, child)
+		requireUnspent(t, db, root0, 0)
+	})
+
+	t.Run("spend only", func(t *testing.T) {
+		child := multiSpend(t, 3, []*bt.Tx{root0}, []uint32{0}, 1)
+		requireRefused(t, child, utxostore.WithSpendOnly(), utxostore.WithLanePosition(lane.CheckpointSpender))
+		requireRefused(t, child, utxostore.WithSpendOnly())
+		requireUnspent(t, db, root0, 0)
+	})
+
+	t.Run("one parent of two holds none", func(t *testing.T) {
+		child := multiSpend(t, 4, []*bt.Tx{root1, root0}, []uint32{0, 1}, 1)
+		requireRefused(t, child, utxostore.WithLanePosition(lane.Pack(5, 61_003)))
+		// A caller's copy that leaves a parent out is no proof the parents were checked.
+		requireRefused(t, child, utxostore.WithLanePosition(lane.Pack(5, 61_003)), utxostore.WithParentLanePositions([]uint64{positioned}))
+		// Nor is one with an entry that is not a valid position.
+		requireRefused(t, child, utxostore.WithLanePosition(lane.Pack(5, 61_003)), utxostore.WithParentLanePositions([]uint64{positioned, lane.None}))
+		requireNotStored(t, db, child)
+		requireUnspent(t, db, root1, 0)
+		requireUnspent(t, db, root0, 1)
+	})
+
+	t.Run("a list", func(t *testing.T) {
+		child := multiSpend(t, 6, []*bt.Tx{root0}, []uint32{0}, 1)
+
+		for attempt := 0; attempt < 2; attempt++ {
+			results, err := db.SpendAndCreateMulti(ctx, []*bt.Tx{child}, 901)
+			if err == nil {
+				require.Len(t, results, 1)
+				require.Equal(t, utxostore.MultiTxFailed, results[0].Status, "attempt %d", attempt)
+				err = results[0].Err
+			}
+
+			requireLaneRefusal(t, err, "attempt %d", attempt)
+		}
+
+		requireNotStored(t, db, child)
+		requireUnspent(t, db, root0, 0)
+	})
+
+	t.Run("a list whose refused transaction has a child in it", func(t *testing.T) {
+		child := multiSpend(t, 8, []*bt.Tx{root0}, []uint32{0}, 1)
+		grandchild := multiSpend(t, 9, []*bt.Tx{child}, []uint32{0}, 1)
+
+		results, err := db.SpendAndCreateMulti(ctx, []*bt.Tx{child, grandchild}, 901)
+		if err == nil {
+			require.Len(t, results, 2)
+			require.NotEqual(t, utxostore.MultiTxCreated, results[1].Status)
+			err = results[0].Err
+		}
+
+		requireLaneRefusal(t, err)
+		requireNotStored(t, db, child, grandchild)
+		requireUnspent(t, db, root0, 0)
+	})
+
+	// A stored child whose stored parent comes in the same list is refused, as its repeat alone is,
+	// whichever way the list is written.
+	t.Run("a repeat of a stored parent and child in one list", func(t *testing.T) {
+		setStrict(false)
+
+		grand := multiSpend(t, 11, []*bt.Tx{root1}, []uint32{0}, 1)
+		_, _, err := db.SpendAndCreate(ctx, grand, 901, utxostore.WithCreateOnly(), utxostore.WithLanePosition(lane.Pack(5, 61_020)))
+		require.NoError(t, err)
+
+		// The parent keeps an unspent output, so the create claim finds both stored at once.
+		parent := multiSpend(t, 12, []*bt.Tx{grand}, []uint32{0}, 2)
+		_, _, err = db.SpendAndCreate(ctx, parent, 901)
+		require.NoError(t, err)
+
+		child := multiSpend(t, 13, []*bt.Tx{parent}, []uint32{0}, 1)
+		_, _, err = db.SpendAndCreate(ctx, child, 901, utxostore.WithLanePosition(lane.Pack(5, 61_021)))
+		require.NoError(t, err)
+
+		setStrict(true)
+
+		// A second stored pair whose parent holds a position, in the same list, is not refused.
+		setStrict(false)
+
+		grand2 := multiSpend(t, 14, []*bt.Tx{root1}, []uint32{0}, 1)
+		_, _, err = db.SpendAndCreate(ctx, grand2, 901, utxostore.WithCreateOnly(), utxostore.WithLanePosition(lane.Pack(5, 61_022)))
+		require.NoError(t, err)
+
+		parent2 := multiSpend(t, 15, []*bt.Tx{grand2}, []uint32{0}, 2)
+		_, _, err = db.SpendAndCreate(ctx, parent2, 901, utxostore.WithLanePosition(lane.Pack(5, 61_023)))
+		require.NoError(t, err)
+
+		child2 := multiSpend(t, 16, []*bt.Tx{parent2}, []uint32{0}, 1)
+		_, _, err = db.SpendAndCreate(ctx, child2, 901, utxostore.WithLanePosition(lane.Pack(5, 61_024)))
+		require.NoError(t, err)
+
+		setStrict(true)
+
+		requireRefused(t, child, utxostore.WithLanePosition(lane.Pack(5, 61_021)))
+
+		// The refused child comes after the accepted one, so a refusal is pinned to its own input.
+		for attempt := 0; attempt < 2; attempt++ {
+			results, err := db.SpendAndCreateMulti(ctx, []*bt.Tx{parent2, child2, parent, child}, 901)
+			require.NoError(t, err, "attempt %d", attempt)
+			require.Len(t, results, 4)
+			require.Equal(t, utxostore.MultiTxExisted, results[1].Status, "attempt %d: %v", attempt, results[1].Err)
+			require.Equal(t, utxostore.MultiTxFailed, results[3].Status, "attempt %d", attempt)
+			requireLaneRefusal(t, results[3].Err, "attempt %d", attempt)
+		}
+
+		requireSpentBy(t, db, parent2, 0, child2, 0)
+
+		requireSpentBy(t, db, parent, 0, child, 0)
+	})
+
+	t.Run("a conflict restoration", func(t *testing.T) {
+		child := multiSpend(t, 7, []*bt.Tx{root0}, []uint32{1}, 1)
+
+		utxoHash, err := util.UTXOHashFromOutput(root0.TxIDChainHash(), root0.Outputs[1], 1)
+		require.NoError(t, err)
+
+		// A rollback puts back the spends conflict processing recorded, so the restore is not refused.
+		restored := []*utxostore.Spend{{TxID: root0.TxIDChainHash(), Vout: 1, UTXOHash: utxoHash, SpendingData: spend.NewSpendingData(child.TxIDChainHash(), 0)}}
+		require.NoError(t, db.RestoreConflictSpends(ctx, restored, 901))
+		requireSpentBy(t, db, root0, 1, child, 0)
+
+		require.NoError(t, db.Unspend(ctx, restored))
+		requireUnspent(t, db, root0, 1)
+	})
+
+	t.Run("a repeat of a child stored before", func(t *testing.T) {
+		requireRefused(t, stored, utxostore.WithLanePosition(lane.Pack(5, 61_001)))
+		requireSpentBy(t, db, root2, 0, stored, 0)
+
+		// The same repeat in a list is refused too, not answered as already stored.
+		for attempt := 0; attempt < 2; attempt++ {
+			results, err := db.SpendAndCreateMulti(ctx, []*bt.Tx{stored}, 901)
+			if err == nil {
+				require.Len(t, results, 1)
+				require.Equal(t, utxostore.MultiTxFailed, results[0].Status, "attempt %d", attempt)
+				err = results[0].Err
+			}
+
+			requireLaneRefusal(t, err, "attempt %d", attempt)
+		}
+
+		requireSpentBy(t, db, root2, 0, stored, 0)
+	})
+
+	t.Run("a parent with a position", func(t *testing.T) {
+		child := multiSpend(t, 5, []*bt.Tx{root1}, []uint32{1}, 1)
+		_, spends, err := db.SpendAndCreate(ctx, child, 901, utxostore.WithLanePosition(lane.Pack(5, 61_004)))
+		require.NoError(t, err)
+		require.Len(t, spends, 1)
+		require.Equal(t, positioned, spends[0].ParentLanePosition)
+
+		// A caller that brings the parent's valid position is let through too.
+		withCopy := multiSpend(t, 10, []*bt.Tx{root1}, []uint32{0}, 1)
+		_, _, err = db.SpendAndCreate(ctx, withCopy, 901, utxostore.WithLanePosition(lane.Pack(5, 61_005)), utxostore.WithParentLanePositions([]uint64{positioned}))
+		require.NoError(t, err)
+	})
+
+	// Last: it leaves root0's output 0 spent.
+	t.Run("conflict processing whose winner spends a parent without a position", func(t *testing.T) {
+		setStrict(false)
+
+		loser, winner := crashSpendTx(t, root0, 80_000), crashSpendTx(t, root0, 70_000)
+		_, _, err := db.SpendAndCreate(ctx, loser, 901, utxostore.WithLanePosition(lane.Pack(5, 61_010)))
+		require.NoError(t, err)
+		_, _, err = db.SpendAndCreate(ctx, winner, 901, utxostore.WithCreateOnly(), utxostore.WithConflicting(true), utxostore.WithLanePosition(lane.Pack(5, 61_011)))
+		require.NoError(t, err)
+
+		setStrict(true)
+
+		// Both directions run with the chain guard every production caller passes.
+		offChain := utxostore.NewCurrentChainGuard(func(context.Context, []uint32) (bool, error) { return false, nil })
+
+		// Refused before the loser is unspent, so the loser keeps the output and the winner stays
+		// conflicting.
+		for attempt := 0; attempt < 2; attempt++ {
+			_, _, err = utxostore.ProcessConflicting(ctx, db, 902, chainhash.Hash{}, []chainhash.Hash{*winner.TxIDChainHash()}, nil, utxostore.NoAncestryGuard,
+				utxostore.WithDeferredConflictCompletion(), utxostore.WithRecoveryChainGuard(offChain))
+			requireLaneRefusal(t, err, "attempt %d", attempt)
+			require.Equal(t, loser.TxIDChainHash(), crashSpender(t, ctx, db, root0), "attempt %d", attempt)
+			require.True(t, crashConflicting(t, ctx, db, winner.TxIDChainHash()), "attempt %d", attempt)
+		}
+
+		// The reverse, demoting the loser to restore the conflicting winner, is refused before the
+		// loser is marked or unspent, so the output keeps its owner.
+		for attempt := 0; attempt < 2; attempt++ {
+			_, _, err = utxostore.ReverseProcessConflicting(ctx, db, 902, chainhash.Hash{}, []chainhash.Hash{*loser.TxIDChainHash()}, offChain)
+			requireLaneRefusal(t, err, "attempt %d", attempt)
+			require.Equal(t, loser.TxIDChainHash(), crashSpender(t, ctx, db, root0), "attempt %d", attempt)
+			require.False(t, crashConflicting(t, ctx, db, loser.TxIDChainHash()), "attempt %d", attempt)
+			require.True(t, crashConflicting(t, ctx, db, winner.TxIDChainHash()), "attempt %d", attempt)
+		}
 	})
 }

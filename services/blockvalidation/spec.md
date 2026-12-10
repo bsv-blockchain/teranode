@@ -82,7 +82,7 @@ The service sits between block announcement (P2P, legacy netsync, Block Assembly
 
 **BV-INGRESS-017.** A synchronous caller — `ProcessBlock`, or `BlockFound` with `wait_to_complete = true` — MUST NOT receive success for a block that was not committed. When the parent is missing, the call MUST return a retryable `ERR_SERVICE_ERROR`, whether or not the block was also handed to catchup.
 
-**BV-INGRESS-018.** Before validating a block at height H, the service SHALL wait until Block Assembly's height is within `blockvalidation_maxBlocksBehindBlockAssembly` (default 20) blocks of H.
+**BV-INGRESS-018.** Before validating a block at height H, the service SHALL wait until Block Assembly's height is within `blockvalidation_maxBlocksBehindBlockAssembly` (default 20) blocks of H. When the wait gives up on a block from Legacy (`base_url` = `legacy`), the service SHALL return `ERR_SERVICE_ERROR` on every route, because a Block Assembly that is behind says nothing about the block. Other callers get the wait's own error.
 
 **BV-INGRESS-019.** If the parent block is itself still being validated or committed, the service SHALL wait for that to finish before validating the child. The wait MUST honour the caller's context.
 
@@ -178,7 +178,7 @@ A failure MUST be classified `ERR_BLOCK_CORRUPT`. Separately, after every consen
 
 - the body is bound;
 - the UTXO store supports outpoint-only spends;
-- the block is already stored, and it is the stored block with the highest hardcoded checkpoint's hash or one of that block's ancestors: following parent links down from the checkpoint block reaches it at its own height (`checkpointConfirmedAncestor`). A block above such an ancestor, or on a fork beside it, does not qualify;
+- the block is tied to a hardcoded checkpoint hash (`checkpointConfirmedAncestor`), in one of two ways. Either it is already stored, and it is the stored block with the highest hardcoded checkpoint's hash or one of that block's ancestors: following parent links down from the checkpoint block reaches it at its own height. Or legacy sync supplied the header proof, which the unified route also rests on: the block's hash sits in a header run that a matched hardcoded checkpoint commits. A block above such an ancestor, or on a fork beside it, does not qualify;
 - the height is ≤ the highest hardcoded checkpoint.
 
 **BV-BODY-011.** A violation of BV-BODY-006 through BV-BODY-010 SHALL be classified `ERR_BLOCK_INVALID` when the body is bound and `ERR_BLOCK_CORRUPT` when it is not.
@@ -189,8 +189,10 @@ A failure MUST be classified `ERR_BLOCK_CORRUPT`. Separately, after every consen
 
 **BV-BODY-014.** When a parent outside the block has no UTXO-store record, or no recorded block IDs (a floater):
 
-- while the Blockchain FSM is `RUNNING`, the block SHALL be classified `ERR_BLOCK_INVALID` and persisted under BV-VERDICT-004;
+- while the Blockchain FSM is `RUNNING`, the block SHALL be classified `ERR_BLOCK_INVALID` and persisted under BV-VERDICT-004, unless block assembly may have deleted the parent (BV-BODY-014a);
 - in any other FSM state, it SHALL be classified as a transient `ERR_BLOCK_INCOMPLETE` and not persisted.
+
+**BV-BODY-014a.** Block assembly creates coinbase outputs and a reorg deletes them, and a block can spend only coinbases at or below its height minus the coinbase maturity (the bottom of its coinbase window). So with a Block Assembly client a `RUNNING` floater verdict SHALL stand only when block assembly's generation is unchanged between a read before the block's parents are checked and a read at the verdict, and the first read's block is at or above the bottom of the window and on the block's chain there. A block too low for any coinbase to be spendable needs only the unchanged generation. Otherwise, or when either read fails, the block SHALL be handled as in a non-`RUNNING` state. A block already added optimistically is queued for revalidation; the revalidation worker checks it again every `revalidateParentNotMinedDelay` (5 s) up to `revalidateParentNotMinedMaxRetries` (32) times, then applies the floater verdict without asking block assembly. Without a Block Assembly client, or when block assembly is too old to report a generation, the verdict stands.
 
 **BV-BODY-015.** Transaction-level validation of a block's non-coinbase transactions SHALL be delegated to the Subtree Validation service (and through it to the Validator). A block with no subtrees skips this step. The delegated rules are:
 
@@ -270,7 +272,7 @@ One exception to the INVALID row: the `legacy` transaction-invalid outcome of BV
 
 **BV-OPTIMISTIC-004.** In optimistic mode, before adding the block, the service MUST synchronously evaluate BV-HEADER-001 through BV-HEADER-008, bind the body (the coinbase-only binding of BV-BODY-001, or, for a body with subtrees, the first and last subtrees against the header), and apply BV-BODY-006 through BV-BODY-009 and BV-BODY-019 to the coinbase (`model.Block.CheckIntegrityFloor`). If any of these cannot be shown to pass, the block SHALL NOT be added optimistically; it SHALL be validated non-optimistically first.
 
-**BV-OPTIMISTIC-005.** In optimistic mode, when background validation reaches an INVALID outcome, or a floater outcome while `RUNNING`, the block MUST be invalidated in the Blockchain service and the invalid-block notification published.
+**BV-OPTIMISTIC-005.** In optimistic mode, when background validation reaches an INVALID outcome, or a floater outcome while `RUNNING` that BV-BODY-014a lets stand, the block MUST be invalidated in the Blockchain service and the invalid-block notification published.
 
 **BV-OPTIMISTIC-006.** In optimistic mode, when background validation reaches a CORRUPT outcome, the block MUST be invalidated. This is the single permitted exception to BV-VERDICT-002: no primitive exists to remove an added block without poisoning it.
 
@@ -372,7 +374,7 @@ On success it returns `ok = true` with a message of the form `Block <summary> is
 
 **BV-CATCHUP-013.** When fork depth > 0, the service SHALL clear `mined_set` on the local blocks above the common ancestor and emit `BlockMinedUnset` for each. This clearing MUST NOT happen until every header-chain check in BV-CATCHUP-007 through BV-CATCHUP-012, BV-CATCHUP-014 and the passed-checkpoint fork check in BV-CATCHUP-030 has passed. If reading the fork-side headers or clearing `mined_set` on any of them fails, the catchup MUST abort before any catchup block is validated, without charging the peer (the fault is local); it MUST NOT proceed with the reorg. (Today it logs and proceeds: GAP-BV-061.)
 
-**BV-CATCHUP-014.** When quick validation is allowed (`blockvalidation_catchup_allow_quick_validation`, or the netted route, BV-QUICK-032) and fork depth is 0, every checkpoint whose height falls within the fetched header range MUST match the fetched header's hash. A mismatch MUST abort the catchup.
+**BV-CATCHUP-014.** When quick validation is allowed (`blockvalidation_quick_validate_below_checkpoint`, or the netted route, BV-QUICK-032) and fork depth is 0, every checkpoint whose height falls within the fetched header range MUST match the fetched header's hash. A mismatch MUST abort the catchup.
 
 **BV-CATCHUP-015.** Before fetching or validating any catchup block, the service MUST request the `CATCHUPBLOCKS` transition from the Blockchain service. A refusal (`ERR_STATE`, including refusal from `IDLE`) MUST end the catchup without charging any peer and without counting an attempt against the block.
 
@@ -415,27 +417,29 @@ A breaker MUST always be able to return to closed.
 
 ### Quick Validation Contract (`BV-QUICK-NNN`)
 
-**BV-QUICK-001.** In catchup, a block SHALL be quick-validated only when all of the following hold (on the netted route, BV-QUICK-032 overrides the setting condition):
+**BV-QUICK-001.** In catchup, a block SHALL be quick-validated only when all of the following hold (on the netted route, BV-QUICK-032 overrides the setting condition, and the unfinished case below does not need it):
 
-- `blockvalidation_catchup_allow_quick_validation` is `true`;
+- `blockvalidation_quick_validate_below_checkpoint` is `true`, except in the unfinished case below;
 - fork depth is 0;
 - at least one checkpoint was hash-matched against the fetched header run in this catchup;
 - the block's height is ≤ the highest checkpoint height matched in this catchup.
 
-**BV-QUICK-002.** If Block Assembly is not ready for a catchup block (BV-INGRESS-018), the block SHALL fall back to full validation. The catchup MUST NOT fail on that account. On the netted route the catchup SHALL instead end with a LOCAL `ERR_SERVICE_ERROR` and no peer charge (BV-QUICK-032).
+The unfinished case: with the setting `false`, catchup still matches the checkpoints, and a block whose full validation the store refused with `ERR_BLOCK_QUICK_VALIDATION_UNFINISHED` SHALL then be finished by quick validation when the other three conditions hold. If Block Assembly is not ready for it, the refusal SHALL be returned and the block retried; it MUST NOT fall back to full validation as BV-QUICK-002 allows for other blocks.
 
-**BV-QUICK-003.** On the legacy route, a block SHALL be quick-validated only when all of the following hold (on the netted route, BV-QUICK-032 overrides the setting conditions):
+**BV-QUICK-002.** If Block Assembly is not ready for a catchup block (BV-INGRESS-018), the block SHALL fall back to full validation. The catchup MUST NOT fail on that account, except when the block's ID reservation is held: the store then refuses full validation, and the catchup SHALL end with that refusal as a LOCAL error and retry the block. On the netted route the catchup SHALL instead end with a LOCAL `ERR_SERVICE_ERROR` and no peer charge (BV-QUICK-032).
 
-- `blockvalidation_legacy_unified_below_checkpoint` is `true`;
-- `blockvalidation_outpoint_only_below_checkpoint` is `true`;
-- the UTXO store reports support for outpoint-only spends;
+**BV-QUICK-003.** On the legacy route, a block SHALL be quick-validated only when all of the following hold, on every UTXO store (on the netted route, BV-QUICK-032 overrides the setting condition; BV-QUICK-004a is the one other exception):
+
+- `blockvalidation_quick_validate_below_checkpoint` is `true`;
 - the base URL is `legacy`;
 - 0 < height ≤ the highest hardcoded checkpoint;
 - `header_proven` is `true`.
 
 **BV-QUICK-004.** A legacy block that meets every condition of BV-QUICK-003 except `header_proven` MUST take full validation, except on the netted route, where it MUST be refused with a LOCAL `ERR_SERVICE_ERROR` (retry once the header proof arrives) and never fully validated (BV-QUICK-032).
 
-**BV-QUICK-005.** A legacy block meeting the setting, store and height conditions of BV-QUICK-003 whose parent is not stored MUST fail with `ERR_SERVICE_ERROR` (retry later). It MUST NOT be diverted to catchup.
+**BV-QUICK-004a.** A legacy block with `header_proven` `true` whose full validation the store refused with `ERR_BLOCK_QUICK_VALIDATION_UNFINISHED` SHALL be finished by quick validation, whatever the setting condition of BV-QUICK-003 says. Without the header proof the refusal SHALL be returned to legacy, which keeps the block.
+
+**BV-QUICK-005.** A legacy block meeting the setting, source and height conditions of BV-QUICK-003 whose parent is not stored MUST fail with `ERR_SERVICE_ERROR` (retry later). It MUST NOT be diverted to catchup.
 
 **BV-QUICK-006.** Outpoint-only spending, skipping the UTXO lock, and skipping unspendable transactions MUST each be confined to heights ≤ the highest hardcoded checkpoint. The operator catchup-checkpoint override (`blockvalidation_catchup_checkpoint_hash` / `_height`) MUST NOT widen any of them.
 
@@ -453,9 +457,9 @@ A breaker MUST always be able to return to closed.
 
 **BV-QUICK-013.** In outpoint-only mode, quick validation SHALL skip parent-output reads and fee computation, and SHALL record subtree fees as 0. Outpoint-only creates and spends MUST be refused above the highest hardcoded checkpoint.
 
-**BV-QUICK-014.** Unless the UTXO-lock skip applies, outputs created by quick validation MUST be created locked and unlocked only after the block has been added to the Blockchain store. The lock skip applies only when `blockvalidation_quick_validate_skip_utxo_lock` is `true` and 0 < height ≤ the highest hardcoded checkpoint.
+**BV-QUICK-014.** Unless the UTXO-lock skip applies, outputs created by quick validation MUST be created locked, and unlocked after every record of the block is written and before the block is added to the Blockchain store. The lock skip applies only when `blockvalidation_quick_validate_skip_utxo_lock` is `true` and 0 < height ≤ the highest hardcoded checkpoint.
 
-**BV-QUICK-015.** Outputs of a quick-validated block MUST end up unlocked even if the process stops between adding the block and unlocking its outputs.
+**BV-QUICK-015.** Outputs of a quick-validated block MUST end up unlocked, and the block stored, even if the process stops between unlocking its outputs and adding the block.
 
 **BV-QUICK-016.** A transaction's spends MUST NOT be issued before the creation of every in-block parent has been committed.
 
@@ -463,7 +467,7 @@ A breaker MUST always be able to return to closed.
 
 **BV-QUICK-018.** A UTXO-store call already started MUST NOT be abandoned mid-call because of a sibling failure or shutdown. No new store call may start after cancellation.
 
-**BV-QUICK-019.** Re-applying a partially applied block MUST be idempotent: transactions already created SHALL be restamped with this block's ID and height, and nothing is created twice. A retry SHALL use the same block ID while the block's ID reservation exists. A retry MAY get a new ID when the reservation is gone: swept after an hour without a commit (`sweepStaleReservations`), or cleared on a rewind and then refused because the ID is not above the parent's (`ERR_BLOCK_ID_ORDER`, bsv-blockchain/teranode#2184). The retry then restamps every existing transaction with the new ID. Those transactions keep the old ID as well, which no stored block holds; it MUST NOT be read as a block on any chain.
+**BV-QUICK-019.** Re-applying a partially applied block MUST be idempotent: transactions already created SHALL be restamped with this block's ID and height as on the longest chain, which clears an unmined mark full validation left on them, and nothing is created twice. A skipped record with no spendable outputs (BV-QUICK-023) is restamped only in a batch that found a listed record already written. A retry SHALL use the same block ID while the block's ID reservation exists. A retry MAY get a new ID when the reservation is gone: cleared on a rewind, dropped after StoreBlock refused the ID as not above the parent's (`ERR_BLOCK_ID_ORDER`, bsv-blockchain/teranode#2184), or deleted by an older build's age sweep. The sweep now deletes only a reservation whose block is stored. The retry then restamps the existing transactions with the new ID, as above. Those transactions keep the old ID as well, which no stored block holds; it MUST NOT be read as a block on any chain.
 
 **BV-QUICK-020.** A quick-validated block SHALL be added to the Blockchain store with `subtrees_set` and `mined_set` true and its assigned ID in a single insert. It MUST NOT emit a separate `BlockSubtreesSet` notification.
 
@@ -471,7 +475,7 @@ A breaker MUST always be able to return to closed.
 
 **BV-QUICK-022.** Quick validation SHALL write each subtree file with delete-at-height = block height + the subtree retention, and MUST NOT write subtree-meta files.
 
-**BV-QUICK-023.** Creating a UTXO record for a transaction with no spendable outputs MAY be skipped only when the UTXO-lock skip applies (BV-QUICK-014) AND `blockvalidation_skipUnspendableTxStorageDuringCatchup` is `true`. The skipped transaction's inputs MUST still be spent.
+**BV-QUICK-023.** Creating a UTXO record for a transaction with no spendable outputs MAY be skipped only when the UTXO-lock skip applies (BV-QUICK-014) AND `blockvalidation_skipUnspendableTxStorageDuringCatchup` is `true`. The skipped transaction's inputs MUST still be spent. When a batch finds records already written, a skipped transaction that has a record, which full validation writes, SHALL be restamped as BV-QUICK-019 says.
 
 **BV-QUICK-024.** The service MUST refuse to start when `blockvalidation_skipUnspendableTxStorageDuringCatchup` is `true` and the node runs the Block Persister, because the Block Persister reads transactions back from the UTXO store.
 
@@ -485,7 +489,11 @@ A breaker MUST always be able to return to closed.
 - CORRUPT: SHALL abort the catchup for re-download;
 - INCOMPLETE: SHALL abort the catchup and keep the files.
 
-**BV-QUICK-028.** `blockvalidation_legacy_unified_below_checkpoint`, `blockvalidation_outpoint_only_below_checkpoint` and the UTXO store type MUST be configured identically for the Legacy and Block Validation services on a UTXO store that does not net below the checkpoint. Any disagreement MUST degrade to full validation, never to an unproven quick route. On a netting store both services reach the same route whatever these settings say (BV-QUICK-032).
+**BV-QUICK-028.** `blockvalidation_quick_validate_below_checkpoint` and the UTXO store type MUST be configured identically for the Legacy and Block Validation services on a UTXO store that does not net below the checkpoint. Block Validation SHALL decide the route from its own copy of the setting, so a proven legacy block MAY be quick-validated when only Block Validation has it on. Whatever the copies say, a block without `header_proven` MUST NOT be quick-validated. On a netting store both services reach the same route whatever these settings say (BV-QUICK-032).
+When the copies differ on a store that does not net, a proven legacy block below the checkpoint is still committed, and the parent-mined check costs retries only:
+
+- *Legacy on, Block Validation off.* Legacy skips its wait for the parent's `mined_set`, and Block Validation fully validates the block, unless it is finishing an interrupted quick validation, which goes through the quick route. If the parent is not mined yet, Block Validation asks its own setMined worker for the parent and waits again. If the parent is still not mined, it returns `ERR_SERVICE_ERROR`, which Legacy reads as retry-later; it never returns an invalid verdict. A give-up on Block Validation's block-assembly wait is `ERR_SERVICE_ERROR` too (BV-INGRESS-018), so Legacy keeps the block whichever service's wait gave up.
+- *Legacy off, Block Validation on.* Legacy polls `GetBlockIsMined` until the parent's `mined_set` is true or its retry budget runs out, and Legacy no longer holds an unproven record for the header walk. Block Validation still quick-validates a proven block and fully validates an unproven one.
 
 **BV-QUICK-029.** Every below-checkpoint decision in this service SHALL derive its boundary from the single shared definition of the highest hardcoded checkpoint.
 
@@ -495,11 +503,13 @@ A breaker MUST always be able to return to closed.
 
 **BV-QUICK-032.** The netted route is the below-checkpoint write of a UTXO store that nets below the checkpoint (`utxoset`): a block at or below the highest hardcoded checkpoint on such a store may only be written through quick validation, because the store keeps no spend-journal rows that full validation would read (`model.NettedRouteAt`). On it:
 
-- the settings conditions of BV-QUICK-001 and BV-QUICK-003 (`blockvalidation_catchup_allow_quick_validation`, `blockvalidation_legacy_unified_below_checkpoint`, `blockvalidation_outpoint_only_below_checkpoint`) SHALL be treated as satisfied;
+- the setting condition of BV-QUICK-001 and BV-QUICK-003 (`blockvalidation_quick_validate_below_checkpoint`) SHALL be treated as satisfied, and `blockvalidation_outpoint_only_below_checkpoint` as `true`;
 - a block MUST NOT fall back to full validation for any reason. Block Assembly not ready, a missing header proof, a block above the verified checkpoint in catchup, or a failed quick validation SHALL end the attempt as a LOCAL `ERR_SERVICE_ERROR`, charge no peer, and be retried through quick validation only;
 - a catchup fork whose first block is on the route MUST be refused (BV-CATCHUP-029), and a header window on the route that holds no verified checkpoint MUST be refused as LOCAL;
 - the catchup header window SHALL run to the next hardcoded checkpoint (BV-CATCHUP-006);
 - `Init` MUST fail with `ERR_CONFIGURATION` when both catchup-checkpoint override settings are set, or when `blockvalidation_quick_validate_net_range` is not a positive power of two (`model.CheckNettedRouteCatchupSettings`).
+
+**BV-QUICK-033.** At `utxostore_laneMigration` shadow, quick validation SHALL write each of the block's subtrees' lane bitmaps files (one Roaring bitmap per lane, as subtree validation writes them) before it stores the block, and SHALL store the block with `mined_set` false. Its mined step SHALL then build the block's lane map rows from those files, the mined step every block takes, insert them, and only then set `mined_set`; rows whose members do not match the block's transactions, less the coinbase and those stored without a record, SHALL be counted and logged and SHALL still be inserted; a failure SHALL leave `mined_set` false for the setMined worker, which marks the records mined again and runs the same step before it sets `mined_set`. Block assembly's own blocks SHALL take the same mined step, from the lane bitmaps files block assembly writes when it stores each subtree. When `AddBlock` finds the block already stored, quick validation SHALL leave its mined step to that worker. The positions SHALL be those of the records the block's transactions are stored with, the coinbase excluded: the position each create returns, and, for a record that already existed (an earlier attempt of the block, or a transaction stored unmined before it), the position read back from that record. A transaction skipped as unspendable SHALL be looked up only in a batch whose listed transactions found records already written, as the restamp with the block's ID looks it up; one not looked up SHALL count as stored without a record, whether or not a record exists. A record whose create returns no position (the SQL stores) or whose read-back gives no valid one SHALL be left out and counted. On utxoset and Aerospike a block redone after a crash SHALL therefore get the same rows, except that a redo can add a skipped transaction stored before the block, and on every store no record SHALL take a second position. A transaction stored without a record (`blockvalidation_skipUnspendableTxStorageDuringCatchup`) SHALL be left out of the rows, and of the member count when quick validation runs the mined step itself; the setMined worker counts it as a mismatch. If the read of existing records' positions fails or a file cannot be written, quick validation SHALL NOT store the block. At `off` no position is collected, no file is written and the block is stored mined.
 
 ### Peer Accountability Contract (`BV-PEER-NNN`)
 
@@ -575,6 +585,8 @@ In catchup, a peer past its decline budget SHALL be skipped and alternative peer
 **BV-CONFIG-006.** Every setting documented under the `BlockValidation` category MUST have the effect its documentation describes. A setting with no effect MUST be removed or have its documentation corrected.
 
 **BV-CONFIG-007.** `blockvalidation_max_corrupt_attempts_per_block` and `blockvalidation_catchup_max_attempts_per_block` set to 0 SHALL disable their respective caps.
+
+**BV-CONFIG-008.** `blockvalidation_quick_validate_below_checkpoint` SHALL default to `true`. When it is not set, the value of `blockvalidation_catchup_allow_quick_validation`, the key it replaced, SHALL apply. Whenever the old key is set, the settings loader MUST print a startup warning naming the new key.
 
 ### Observability Contract (`BV-OBSERVABILITY-NNN`)
 
@@ -764,7 +776,7 @@ stateDiagram-v2
 | `ValidateBlock` | accept | accept | accept |
 | `RevalidateBlock` | accept | accept | accept |
 | Automatic catchup entry | refused (`ERR_STATE`), no peer charge | enter CATCHINGBLOCKS | proceeds when the catchup slot is free — `CATCHUPBLOCKS` is an idempotent no-op in this state — otherwise waits for the slot (BV-CATCHUP-002) |
-| Floater (BV-BODY-014) | `ERR_BLOCK_INCOMPLETE`, not persisted | `ERR_BLOCK_INVALID`, persisted | `ERR_BLOCK_INCOMPLETE`, not persisted |
+| Floater (BV-BODY-014) | `ERR_BLOCK_INCOMPLETE`, not persisted | `ERR_BLOCK_INVALID`, persisted (BV-BODY-014a can make it `ERR_BLOCK_INCOMPLETE`) | `ERR_BLOCK_INCOMPLETE`, not persisted |
 | Adaptive fetch mode (BV-STARTUP-004) | pessimistic until first RUNNING | optimistic from first RUNNING | as last set |
 
 **BV-STATE-001.** The service SHALL conform to the matrix above. An implementation MUST NOT add or remove cells without amending this spec.
@@ -814,7 +826,7 @@ stateDiagram-v2
 
 **AC-BV-INGRESS-015.1.** Given parent P at height 100, when a peer claims height 150 for P's child, then validation MUST fail with `ERR_BLOCK_INVALID` containing `peer-inconsistent height`.
 
-**AC-BV-INGRESS-017.1.** Given `blockvalidation_legacy_unified_below_checkpoint = false`, when `ProcessBlock` is called from `legacy` for a block whose parent is not stored, then the call MUST return `ERR_SERVICE_ERROR`, not success.
+**AC-BV-INGRESS-017.1.** Given `blockvalidation_quick_validate_below_checkpoint = false`, when `ProcessBlock` is called from `legacy` for a block whose parent is not stored, then the call MUST return `ERR_SERVICE_ERROR`, not success.
 
 **AC-BV-QUEUE-002.1.** Given `CoinbaseMaturity = 100`, `blockvalidation_near_fork_threshold = 0` and best height 10, when a block whose stored parent is at height 5 is announced, then its priority MUST be NearFork.
 
@@ -948,7 +960,7 @@ stateDiagram-v2
 
 **AC-BV-QUICK-009.1.** Given a quick-route body whose merkle root does not match, then no block ID MUST be assigned and no UTXO record MUST be created or spent.
 
-**AC-BV-QUICK-015.1.** Given the process stops after AddBlock and before unlock for a quick-validated block, then after restart every output the block created MUST be unlocked.
+**AC-BV-QUICK-015.1.** Given the process stops after the unlock and before AddBlock for a quick-validated block, then after restart quick validation MUST store the block and every output it created MUST be unlocked.
 
 **AC-BV-QUICK-017.1.** Given the UTXO store returns a retryable error on the chained create wave, then the create MUST be retried before the block fails.
 
@@ -1157,8 +1169,11 @@ flowchart TD
 - `unified_route_server_test.go`, `Server_unified_route_test.go`, `checkpoint_boundary_test.go` (`TestOperatorOverrideFence`): BV-QUICK-003 through BV-QUICK-006
 - `quick_validate_prebind_test.go`, `quick_validate_list_test.go` (`TestBatchList_ReplayStampsAndCreatesNothingTwice`, `TestBatchList_CancelStopsTheBackoff`, `TestBatchList_CallBoundExpiryIsARetryNotAVerdict`): BV-QUICK-009, BV-QUICK-019, BV-QUICK-018
 - `TestCheckSecretMiningWorkGating`, `TestQuickValidationBoundToActuallyVerifiedCheckpoint`: BV-CATCHUP-012, BV-QUICK-001
+- `TestValidateBlocksOnChannel_FinishesAStartedQuickValidationWithTheSettingOff`, `TestQuickValidate_CutShort_OnlyQuickValidationFinishesTheBlock`: BV-QUICK-001 with the setting off
 - `TestRestoreFSMState_ExhaustedPersistenceRetriesRemainCatching`: BV-STATE-003 (pins the current, non-conforming behaviour)
+- `TestStateMatrix` (`Server_test.go`, on the blockchain service's FSM through `testhelpers.WithFSM`): BV-STATE-001 for every row but Kafka consumption and adaptive fetch mode, which need `Start`; BV-STATE-002 outside a catchup. The IDLE refusal's "no peer charge" is `TestProcessCatchupChItem_OperatorIdleIsNotPeerFailure`
 - `TestIsPeerBad_UnknownPeerFailsOpen`, `TestReleaseCatchupLock_ExternalErrorChargesOnlyTheFailingPeers`: BV-PEER-003, BV-PEER-007
+- `TestReadinessFailsWhenAnyWiredDependencyFails`, `TestHealthGRPCDoesNotCallItself`: BV-OBSERVABILITY-001, BV-OBSERVABILITY-002 and BV-OBSERVABILITY-004, on the blockchain service's FSM through `testhelpers.WithFSM`. BV-OBSERVABILITY-003 is `TestStateMatrix`'s readiness row
 
 ---
 
@@ -1326,6 +1341,7 @@ After 3 failed `RUN` attempts the node stays in `CATCHINGBLOCKS` (`catchup.go` ~
 *Affects:* BV-QUICK-015.
 A crash between AddBlock and unlock leaves the block's outputs locked, and the block is then known, so the unlock is never re-run. Block Assembly's startup unlock covers only unmined transactions. Not verified end-to-end.
 *Work required:* unlock in a sweep, or make the unlock part of the block's commit record.
+*Resolved:* by bsv-blockchain/teranode#2372, which unlocks before AddBlock; the block's id reservation then holds it for quick validation's retry (`TestQuickValidate_KillAtEveryWrite_CatchupRecovers`). The text above describes the behaviour before the fix.
 
 **GAP-BV-031.** Chained create wave has no retry. **Resolved** by bsv-blockchain/teranode#1909.
 *Affects:* BV-QUICK-017.
@@ -1341,10 +1357,10 @@ Nothing prevents `blockvalidation_skipUnspendableTxStorageDuringCatchup` with th
 `blockvalidation_validation_retry_sleep`, `blockvalidation_check_subtree_from_block_timeout` and `blockvalidation_skipCheckParentMined` are read into settings but never used. (`blockValidationMaxRetries` was on this list; since bsv-blockchain/teranode#1997 it bounds block requeues, see GAP-BV-007.) `blockvalidation_catchupConcurrency` is likewise unused, and so are ten more keys read into `settings.BlockValidation` that no production code reads (Subtree Validation reads its own `SubtreeValidation.*` copies): `blockvalidation_localSetTxMinedConcurrency`, `blockvalidation_missingTransactionsBatchSize`, `blockvalidation_processTxMetaUsingCache_BatchSize`, `blockvalidation_processTxMetaUsingCache_Concurrency`, `blockvalidation_processTxMetaUsingCache_MissingTxThreshold`, `blockvalidation_subtreeFoundChConcurrency`, `blockvalidation_validateBlockSubtreesConcurrency`, `blockvalidation_batch_missing_transactions`, `blockvalidation_extend_transaction_timeout` and `blockvalidation_get_block_transactions_concurrency`. See also GAP-BV-024. Verified by grep against main.
 *Work required:* implement or remove each, and correct the `longdesc` text.
 
-**GAP-BV-034.** Invalid-block producer failure: process exit in the common case, silent in a corner case.
-*Affects:* BV-STARTUP-006.
-When the producer cannot be created after its retries (e.g. unreachable broker), the shared Kafka helper calls `Fatalf` and the process exits (`util/kafka/kafka_producer_async.go` ~248). That is stricter than BV-STARTUP-006, not weaker. Only errors returned before the retry loop, such as out-of-range `partitions` / `replication` URL parameters, leave the service running without a producer and without a readiness signal (`BlockValidation.go` ~413).
-*Work required:* fail readiness, or fail startup, on the early-error path too. Decide whether process exit is the intended contract and amend BV-STARTUP-006 accordingly.
+**GAP-BV-034.** Invalid-block producer failure: process exit in the common case, a panic on the first invalid verdict in a corner case.
+*Affects:* BV-STARTUP-006, BV-VERDICT-009.
+When the producer cannot be created after its retries (e.g. unreachable broker), the shared Kafka helper calls `Fatalf` and the process exits (`util/kafka/kafka_producer_async.go` ~248). That is stricter than BV-STARTUP-006, not weaker. Only errors returned before the retry loop, such as out-of-range `partitions` / `replication` URL parameters, leave the service running, and readiness still passes. Nor is it left without a producer: `initialiseInvalidBlockKafkaProducer` returns a nil `*KafkaAsyncProducer`, which `NewBlockValidation` stores in the producer interface, so every `!= nil` guard passes. The first invalid verdict then panics in `Publish` on the nil pointer (`BlockValidation.go` `kafkaNotifyBlockInvalid`). `markBlockAsInvalid` publishes before it calls `InvalidateBlock`, so a block found invalid after it was stored valid stays stored valid. Proof: `TestKnownDefect_ReadinessFailsWithoutTheInvalidBlockProducer` and `TestKnownDefect_InvalidVerdictLandsWithoutTheInvalidBlockProducer` (`Server_bvgaps_test.go`, `bvgaps`).
+*Work required:* keep a failed producer as a nil interface, and fail readiness, or fail startup, on the early-error path too. Decide whether process exit is the intended contract and amend BV-STARTUP-006 accordingly.
 
 **GAP-BV-035.** `GetCatchupStatus` field defects.
 *Affects:* BV-OBSERVABILITY-005.
@@ -1430,7 +1446,7 @@ Both full and quick validation return `ERR_BLOCK_INCOMPLETE` for a coinbase with
 
 **GAP-BV-047.** Height- and time-dependent rules are not re-evaluated for reused validations. **Partly resolved** by bsv-blockchain/teranode#2232.
 *Affects:* BV-BODY-020, BV-BODY-015.
-Finality, coinbase maturity, BIP68 and era script flags are evaluated once, in the context where a transaction was first validated. Transactions found in the txmeta cache are not re-validated (`services/subtreevalidation/SubtreeValidation.go` ~832-856), and cached subtrees are re-checked only for double-spend ancestry (`check_block_subtrees.go` ~777-806, whose comment assumes context-free validity does not change between blocks). A sibling or fork block at a lower height or median-time-past can therefore include a transaction that is non-final, or spends an immature coinbase, at that block's height. The BIP68 median-time store is also height-indexed rather than branch-aware (`Validator.go` ~2927-2948; pre-Genesis only), and the block-subtree path does not pass a candidate block time, so pre-`CSVHeight` finality is skipped there (`services/subtreevalidation/Server.go` ~968). Medium confidence; not reproduced.
+Finality, coinbase maturity, BIP68 and era script flags are evaluated once, in the context where a transaction was first validated. Transactions found in the txmeta cache are not re-validated (`services/subtreevalidation/SubtreeValidation.go` ~832-856), and cached subtrees are re-checked only for double-spend ancestry (`check_block_subtrees.go` ~777-806, whose comment assumes context-free validity does not change between blocks). A sibling or fork block at a lower height or median-time-past can therefore include a transaction that is non-final, or spends an immature coinbase, at that block's height. The block-subtree path does not pass a candidate block time, so pre-`CSVHeight` finality is skipped there (`services/subtreevalidation/Server.go` ~968). Medium confidence; not reproduced.
 *Work required:* re-evaluate the context-dependent rules per candidate block, or key the cached result by the context it was validated in.
 *Proof:* `TestKnownDefect_CachedSubtreeUnderOlderParent_RejectsTimeLockedTx` (`services/subtreevalidation/cached_subtree_time_lock_gap_test.go`), for the part still open. Tracked as bitcoin-sv/teranode#5000.
 *Resolved (partly):* bsv-blockchain/teranode#2232 checks every stored transaction a block's level, batched and from-a-block subtree paths would reuse at the block's own height: in full, scripts included, where no height its record proves was under the block's script rules; finality where it has a time lock, or a height lock and was validated only above the block; coinbase maturity where it was validated only above the block. A stored transaction already mined on the candidate's chain is rejected before any of these checks. The cached-subtree path does the same only within a UTXO retention window of an activation height (`cachedVerdictsNeedReading`). Regression tests: `TestTxSeenBeforeIsRecheckedForFinalityInALowerBlock`, `TestSiblingBlockAtLockHeight_RejectsTxAcceptedForNextHeight` and `TestForkBlockAtCoinbaseHeight_RejectsAcceptedSpendOfImmatureCoinbase` (`stored_tx_block_context_recheck_test.go`). Still open: a cached subtree reused outside that window (the proof above), BIP68 for stored transactions, and the height-indexed median-time store. The text above describes the behaviour before the fix.
@@ -1533,6 +1549,17 @@ A limit between 1 and 999,999 bytes is accepted and applied: nothing checks it a
 `processBlockFound` hands the block to catchup and returns nil (`Server.go` `processBlockFound`, the missing-parent branch); only `base_url = legacy` gets `ERR_SERVICE_ERROR`. A synchronous `ProcessBlock` caller with an http(s) `base_url` therefore sees success for a block that was not stored. `BlockFound` with `wait_to_complete` is not affected, because its answer is read from the store. No in-tree caller sends a non-legacy URL, but the gRPC API accepts one. Verified against main.
 *Work required:* return the not-committed catchup error for every synchronous caller.
 
+**GAP-BV-065.** A give-up on the block-assembly wait drops a legacy block that is not on the quick route. **Resolved** by bsv-blockchain/teranode#2454.
+*Affects:* BV-QUICK-028.
+Legacy and Block Validation each wait for block assembly before validating (`WaitForBlockAssemblyReady`, 100 tries over about 6.6 minutes). Each wraps the give-up as `ERR_SERVICE_ERROR` only for a legacy block below the checkpoint, and only when its own copy of `blockvalidation_quick_validate_below_checkpoint` is on or the UTXO store nets below the checkpoint (`HandleConvertedBlock`, `processBlockFound`). Otherwise the bare `ERR_PROCESSING` reaches Legacy's park, which reads it as a rejected block: it deletes its only copy, blames the peer and refuses the block for ten minutes. On a store that does not net, this hits every legacy block above the checkpoint, every one below it with the setting off, and Block Validation's wait when only Legacy has the setting on. Verified by passing those error shapes to `parkCommitFailure`. Tracked as bsv-blockchain/teranode#2445.
+*Work required:* wrap the give-up as `ERR_SERVICE_ERROR` for every legacy block on both services.
+*Resolved:* fixed by bsv-blockchain/teranode#2454; regression tests: `TestProcessBlock_ABlockAssemblyGateFailureIsALocalFaultForEveryLegacyBlock`, and on Legacy's side `TestHandleConvertedBlock_ABlockAssemblyGateFailureIsALocalFault` and `TestParkCommitFailure_ALocalRefusalFromBlockValidationKeepsTheBlock`. The text above describes the behaviour before the fix.
+
+**GAP-BV-066.** `RevalidateBlock` soon after a validation of the same block replays that validation's result.
+*Affects:* BV-REVALIDATE-001, BV-REVALIDATE-002, BV-REVALIDATE-003.
+`runOncePerBlock` keeps a finished attempt's result published for `validationResultGrace` (100 ms) and answers any validation of the same hash in that window from it, revalidations included (`BlockValidation.go` `runOncePerBlock`). A `RevalidateBlock` that arrives within 100 ms of the block's last validation therefore returns that attempt's result without validating. After a successful `ProcessBlock` and an `InvalidateBlock`, it returns success and the block stays invalid. For a block stored valid, it returns success instead of `cannot revalidate block that is not marked as invalid`. An operator script that invalidates and reconsiders a block it has just submitted hits this. Proof: `TestKnownDefect_RevalidateBlockSoonAfterValidationValidatesAfresh` (`revalidate_block_replay_test.go`, `bvgaps`).
+*Work required:* never answer a revalidation from a finished attempt; wait for an attempt in flight, then validate.
+
 ---
 
 ## Open Questions
@@ -1567,7 +1594,7 @@ These are unresolved design questions, distinct from Conformance Gaps.
     | BV-INGRESS-017 | Synchronous callers get `ERR_SERVICE_ERROR` when the parent is missing | Mirrors the unified-route behaviour |
     | BV-BODY-018 (second half) | Re-check the size recomputed from the loaded body against `excessiveblocksize` | Comment says the authoritative size is recomputed; nothing re-checks it |
     | BV-OPTIMISTIC-008 | Revalidate an optimistically added block after restart, before `subtrees_set` | Code documents the crash case as a known limitation only |
-    | BV-QUICK-015 | Outputs must end up unlocked after a crash between AddBlock and unlock | No recovery path found |
+    | BV-QUICK-015 | Outputs must end up unlocked after a crash between the unlock and AddBlock | Resolved by bsv-blockchain/teranode#2372 |
     | BV-QUICK-024 | Refuse to start with unspendable-skip plus Block Persister | Setting doc warns but does not require enforcement |
     | BV-CATCHUP-024 | Peer-switch numbers (30 s warm-up, 3 switches, 60 s apart) | Defaults of a monitor that production never calls |
     | BV-STARTUP-006 | Readiness fails if the invalid-block producer cannot be created | Setting doc: "must not be disabled in production" |

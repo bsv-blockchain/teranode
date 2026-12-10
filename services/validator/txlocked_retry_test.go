@@ -2,13 +2,26 @@ package validator
 
 import (
 	"context"
+	"net/url"
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/settings"
+	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
+	"github.com/bsv-blockchain/teranode/stores/utxo/nullstore"
+	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
+	tpostgres "github.com/bsv-blockchain/teranode/test/utils/postgres"
 	"github.com/bsv-blockchain/teranode/test/utils/transactions"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 	"github.com/ordishs/gocore"
@@ -126,40 +139,10 @@ func TestValidateWithOptions_RetryPredicateByErrorType(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
 
-			txs := transactions.CreateTestTransactionChainWithCount(t, 3)
-			childTx := txs[1]
-			require.True(t, childTx.IsExtended(), "test fixture arrives extended, as a submitter's would")
-
-			mockStore := &utxo.MockUtxostore{}
-			mockStore.On("GetBlockState").Return(utxo.BlockState{Height: 1, MedianTime: 1700000000})
-			// One parent per input; validateInternal always fetches the parent's
-			// height and outputs in one call, extended or not, and re-extends from the
-			// parent's outputs rather than trusting the supplied ones
-			// (GHSA-v76m-6vc7-g7c7), so the parent must carry them.
-			parentOutput := txs[0].Outputs[childTx.Inputs[0].PreviousTxOutIndex]
-			mockStore.On("ParentOutputsForValidation", mock.Anything, mock.Anything).
-				Return([]utxo.ParentOutput{{
-					Status:        utxo.ParentOutputMined,
-					Height:        100,
-					Satoshis:      parentOutput.Satoshis,
-					LockingScript: parentOutput.LockingScript,
-				}}, nil)
+			v, mockStore, childTx := newRetryHarness(t, &utxo.MockUtxostore{})
+			tSettings := v.settings
 			mockStore.On("SpendAndCreate", mock.Anything, mock.Anything, mock.Anything, mock.Anything).
 				Return(nil, tc.returnSpends, tc.returnErr)
-
-			tSettings := test.CreateBaseTestSettings(t)
-			// Keep the budget small so the backoff (10ms, 20ms, ...) stays cheap
-			// while still proving the loop is bounded rather than unbounded or
-			// single-shot for the retried cases.
-			tSettings.Validator.TxLockedMaxRetries = 2
-
-			v := &Validator{
-				logger:      ulogger.TestLogger{},
-				utxoStore:   mockStore,
-				settings:    tSettings,
-				txValidator: NewTxValidator(ulogger.TestLogger{}, tSettings),
-				stats:       gocore.NewStat("validator"),
-			}
 
 			opts := &Options{}
 
@@ -220,5 +203,389 @@ func TestValidateWithOptions_RetryPredicateByErrorType(t *testing.T) {
 					"parent_commit_exhausted{condition=%q} delta", c)
 			}
 		})
+	}
+}
+
+// newRetryHarness is a validator over store, with a retry budget of 2, and the child transaction
+// whose parent store reads as mined with its outputs. store is the mock the caller sets
+// SpendAndCreate on.
+func newRetryHarness(t *testing.T, store utxo.Store) (*Validator, *utxo.MockUtxostore, *bt.Tx) {
+	t.Helper()
+
+	txs := transactions.CreateTestTransactionChainWithCount(t, 3)
+	childTx := txs[1]
+	require.True(t, childTx.IsExtended(), "test fixture arrives extended, as a submitter's would")
+
+	mockStore, ok := utxo.As[*utxo.MockUtxostore](store)
+	require.True(t, ok)
+
+	mockStore.On("GetBlockState").Return(utxo.BlockState{Height: 1, MedianTime: 1700000000})
+	t.Cleanup(func() { mockStore.AssertExpectations(t) })
+	// One parent per input; validateInternal always fetches the parent's height and outputs in one
+	// call, extended or not, and re-extends from the parent's outputs rather than trusting the
+	// supplied ones (GHSA-v76m-6vc7-g7c7), so the parent must carry them.
+	parentOutput := txs[0].Outputs[childTx.Inputs[0].PreviousTxOutIndex]
+	mockStore.On("ParentOutputsForValidation", mock.Anything, mock.Anything).
+		Return([]utxo.ParentOutput{{
+			Status:        utxo.ParentOutputMined,
+			Height:        100,
+			Satoshis:      parentOutput.Satoshis,
+			LockingScript: parentOutput.LockingScript,
+			// Strict lane input at rows and lanes refuses a parent without a valid lane position.
+			LanePosition: lane.Pack(9, 1),
+		}}, nil)
+
+	tSettings := test.CreateBaseTestSettings(t)
+	// Keep the budget small so the backoff (10ms, 20ms, ...) stays cheap while still proving the
+	// loop is bounded rather than unbounded or single-shot for the retried cases.
+	tSettings.Validator.TxLockedMaxRetries = 2
+
+	v := &Validator{
+		logger:      ulogger.TestLogger{},
+		utxoStore:   store,
+		settings:    tSettings,
+		txValidator: NewTxValidator(ulogger.TestLogger{}, tSettings),
+		stats:       gocore.NewStat("validator"),
+	}
+
+	return v, mockStore, childTx
+}
+
+// stuckMockStore is the mock store with a stuck-flag clear over one parent's state, counting what
+// the validator's check does to it. Its spend is refused while the parent has a flag and returns
+// afterClear once the clear has taken it off, so a retry succeeds only after a real clear.
+type stuckMockStore struct {
+	*utxo.MockUtxostore
+	state      *utxo.StuckFlagState
+	refusal    error
+	afterClear error
+	// hidden puts a storage error in place of the refusal in the returned error, as the stores'
+	// ten-input cap does when other inputs failed first; the refused spend is still returned.
+	hidden     bool
+	reads      int
+	clears     int
+	spendCalls int
+}
+
+func (s *stuckMockStore) SpendAndCreate(context.Context, *bt.Tx, uint32, ...utxo.CreateOption) (*meta.Data, []*utxo.Spend, error) {
+	s.spendCalls++
+
+	if s.state.Stuck() {
+		spends := []*utxo.Spend{{TxID: &s.state.TxHash, Err: s.refusal}}
+		if s.hidden {
+			return nil, spends, errors.NewStorageError("ten other inputs failed first")
+		}
+
+		return nil, spends, errors.NewUtxoError("failed to spend utxos", s.refusal)
+	}
+
+	return nil, nil, s.afterClear
+}
+
+func (s *stuckMockStore) ReadStuckFlags(context.Context, chainhash.Hash) (*utxo.StuckFlagState, error) {
+	s.reads++
+
+	return s.state, nil
+}
+
+func (s *stuckMockStore) ClearStuckFlags(ctx context.Context, _ chainhash.Hash, decide utxo.StuckFlagDecision) (*utxo.StuckFlagState, []utxo.StuckFlagRecord, error) {
+	if err := decide(ctx, s.state); err != nil {
+		return s.state, nil, err
+	}
+
+	s.clears++
+
+	cleared := s.state.StuckRecords()
+	for i := range s.state.Records {
+		s.state.Records[i].Locked, s.state.Records[i].Creating = false, false
+	}
+
+	return s.state, cleared, nil
+}
+
+func (s *stuckMockStore) Unwrap() utxo.Store { return s.MockUtxostore }
+
+// minedJudge answers every stuck-flag judgement with mined.
+type minedJudge bool
+
+func (j minedJudge) MinedOnMainChain(context.Context, *utxo.StuckFlagState) (bool, string, error) {
+	if j {
+		return true, "", nil
+	}
+
+	return false, utxo.StuckFlagNotMined, nil
+}
+
+func (j minedJudge) Basis() string { return utxo.StuckFlagBasisRows }
+
+// TestValidateWithOptions_StuckFlagCheckOnGiveUp pins the stuck-flag check when the TX_LOCKED and
+// TX_CREATING retries are spent: nothing at off, a check that writes nothing at shadow and rows,
+// and at lanes a clear of a mined parent and one more attempt, whose answer is returned.
+func TestValidateWithOptions_StuckFlagCheckOnGiveUp(t *testing.T) {
+	initPrometheusMetrics()
+	tracing.SetupMockTracer()
+
+	// A code no refusal carries, so errors.Is, which matches teranode errors by code, tells them apart.
+	retriedErr := errors.NewInvalidArgumentError("the attempt after the clear")
+
+	cases := []struct {
+		name       string
+		step       settings.LaneMigration
+		refusal    error
+		mined      bool
+		wantReads  int
+		wantClears int
+		wantRetry  bool
+		hidden     bool
+		// noRetries sets validator_txlocked_maxRetries to 0: one attempt, then the check.
+		noRetries bool
+	}{
+		{name: "off: no check", step: settings.LaneMigrationOff, refusal: errors.NewTxCreatingError("creating"), mined: true},
+		{name: "shadow: check only", step: settings.LaneMigrationShadow, refusal: errors.NewTxCreatingError("creating"), mined: true, wantReads: 1},
+		{name: "rows: check only", step: settings.LaneMigrationRows, refusal: errors.NewTxLockedError("locked"), mined: true, wantReads: 1},
+		{name: "lanes: creating cleared and retried", step: settings.LaneMigrationLanes, refusal: errors.NewTxCreatingError("creating"), mined: true, wantClears: 1, wantRetry: true},
+		{name: "lanes: locked cleared and retried", step: settings.LaneMigrationLanes, refusal: errors.NewTxLockedError("locked"), mined: true, wantClears: 1, wantRetry: true},
+		{name: "lanes: not mined, not retried", step: settings.LaneMigrationLanes, refusal: errors.NewTxCreatingError("creating")},
+		{name: "lanes: no retries, still checked, cleared and retried", step: settings.LaneMigrationLanes, refusal: errors.NewTxCreatingError("creating"), mined: true, noRetries: true, wantClears: 1, wantRetry: true},
+		{name: "shadow: no retries, still checked", step: settings.LaneMigrationShadow, refusal: errors.NewTxLockedError("locked"), mined: true, noRetries: true, wantReads: 1},
+		{name: "off: a refusal hidden by the error cap, no check", step: settings.LaneMigrationOff, refusal: errors.NewTxCreatingError("creating"), mined: true, hidden: true},
+		{name: "shadow: a refusal hidden by the error cap, check only", step: settings.LaneMigrationShadow, refusal: errors.NewTxCreatingError("creating"), mined: true, hidden: true, wantReads: 1},
+		{name: "lanes: a refusal hidden by the error cap, cleared and retried", step: settings.LaneMigrationLanes, refusal: errors.NewTxLockedError("locked"), mined: true, hidden: true, wantClears: 1, wantRetry: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			store := &stuckMockStore{MockUtxostore: &utxo.MockUtxostore{}, refusal: tc.refusal, afterClear: retriedErr, hidden: tc.hidden}
+			v, _, childTx := newRetryHarness(t, store)
+			v.settings.UtxoStore.LaneMigration = tc.step
+			v.stuckFlagJudge = minedJudge(tc.mined)
+
+			if tc.noRetries {
+				v.settings.Validator.TxLockedMaxRetries = 0
+			}
+
+			parent := childTx.Inputs[0].PreviousTxIDChainHash()
+			store.state = &utxo.StuckFlagState{TxHash: *parent, Records: []utxo.StuckFlagRecord{{Index: 0, Locked: true, Creating: true}}}
+
+			// A hidden refusal is not retried as a parent still committing: the first attempt is the last.
+			budget, wantExhausted := v.settings.Validator.TxLockedMaxRetries+1, 1.0
+			if tc.hidden {
+				budget, wantExhausted = 1, 0
+			}
+
+			condition := "TX_CREATING"
+			if errors.Is(tc.refusal, errors.ErrTxLocked) {
+				condition = "TX_LOCKED"
+			}
+
+			exhausted := prometheusValidatorParentCommitExhausted.WithLabelValues(condition)
+			before := prometheustestutil.ToFloat64(exhausted)
+
+			_, err := v.ValidateWithOptions(context.Background(), childTx, 2, &Options{})
+			require.Error(t, err)
+
+			wantCalls := budget
+			if tc.wantRetry {
+				wantCalls++
+
+				require.ErrorIs(t, err, retriedErr, "the retried attempt's answer is returned")
+			} else {
+				wantErr := tc.refusal
+				if tc.hidden {
+					wantErr = errors.ErrStorageError
+				}
+
+				require.ErrorIs(t, err, wantErr)
+				require.NotErrorIs(t, err, retriedErr)
+			}
+
+			require.Equal(t, wantCalls, store.spendCalls, "spend calls")
+			require.Equal(t, tc.wantReads, store.reads, "check-only reads")
+			require.Equal(t, tc.wantClears, store.clears, "clears")
+			require.InDelta(t, wantExhausted, prometheustestutil.ToFloat64(exhausted)-before, 0, "a spent budget is counted before the check")
+		})
+	}
+}
+
+// TestRefusedSpendCheckJudge pins the judge the validator's check gets: none without settings or at
+// off, the block-ID judge over the blockchain client at shadow (none without one), the rows judge at
+// rows and lanes, and the test's judge only where a judge is used at all.
+func TestRefusedSpendCheckJudge(t *testing.T) {
+	tSettings := test.CreateBaseTestSettings(t)
+	chainStore, err := blockchain_store.NewStore(ulogger.TestLogger{}, &url.URL{Scheme: "sqlitememory"}, tSettings)
+	require.NoError(t, err)
+	chain, err := blockchain.NewLocalClient(ulogger.TestLogger{}, tSettings, chainStore, nil, nil)
+	require.NoError(t, err)
+
+	// The rows judge must read the process's lane reader.
+	reader := lanereader.InstallIndex(ulogger.TestLogger{}, lane.NewIndex(100), 100)
+	t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
+
+	cases := []struct {
+		name       string
+		noSettings bool
+		step       settings.LaneMigration
+		chain      blockchain.ClientI
+		override   utxo.StuckFlagJudge
+		wantJudge  string
+		// blockWindow: a block's transactions get the window too, where a check clears nothing.
+		blockWindow bool
+	}{
+		{name: "no settings", noSettings: true, chain: chain},
+		{name: "off", step: settings.LaneMigrationOff, chain: chain, override: minedJudge(true), blockWindow: true},
+		{name: "shadow", step: settings.LaneMigrationShadow, chain: chain, wantJudge: "block_ids", blockWindow: true},
+		{name: "shadow without a blockchain client", step: settings.LaneMigrationShadow, blockWindow: true},
+		{name: "rows", step: settings.LaneMigrationRows, wantJudge: "rows", blockWindow: true},
+		{name: "lanes, the test's judge", step: settings.LaneMigrationLanes, override: minedJudge(true), wantJudge: "override"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			v := &Validator{blockchainClient: tc.chain, stuckFlagJudge: tc.override, stuckFlagChecks: utxo.NewRecentStuckFlagChecks(time.Minute)}
+			if !tc.noSettings {
+				v.settings = test.CreateBaseTestSettings(t)
+				v.settings.UtxoStore.LaneMigration = tc.step
+			}
+
+			check := v.refusedSpendCheck(&Options{InBlock: true})
+
+			switch tc.wantJudge {
+			case "":
+				require.Nil(t, check.Judge)
+			case "override":
+				require.Equal(t, tc.override, check.Judge)
+			default:
+				require.NotNil(t, check.Judge)
+				require.Equal(t, tc.wantJudge, check.Judge.Basis())
+
+				if rowJudge, ok := check.Judge.(utxo.RowJudge); ok {
+					require.Same(t, reader, rowJudge.Rows, "the rows judge reads the process's lane reader")
+				}
+			}
+
+			if !tc.noSettings {
+				require.Equal(t, utxo.CallerSubtreeValidation.String(), check.Caller)
+				if tc.blockWindow {
+					require.Same(t, v.stuckFlagChecks, check.Recent, "where a check clears nothing, a block's transactions are checked once a window")
+				} else {
+					require.Nil(t, check.Recent, "at lanes a block's transactions are checked every time")
+				}
+				require.Same(t, v.stuckFlagChecks, v.refusedSpendCheck(&Options{}).Recent, "other parents are checked once a window")
+			}
+		})
+	}
+
+	t.Run("New gives the validator its window", func(t *testing.T) {
+		store, err := nullstore.NewNullStore()
+		require.NoError(t, err)
+
+		built, err := New(context.Background(), ulogger.TestLogger{}, test.CreateBaseTestSettings(t), store, nil, nil, nil, nil, nil)
+		require.NoError(t, err)
+
+		v, ok := built.(*Validator)
+		require.True(t, ok)
+		require.NotNil(t, v.stuckFlagChecks)
+		require.Equal(t, 30*time.Second, v.stuckFlagChecks.Window(), "the documented 30 second window")
+	})
+}
+
+// TestValidateWithOptions_ClearsStuckLockedOnSQL validates, on a real SQLite store, a child of a
+// parent mined on the main chain but left locked. Only at lanes, with the parent mined, is the lock
+// cleared and the child's spend stored; otherwise the lock stays and the child is refused.
+func TestValidateWithOptions_ClearsStuckLockedOnSQL(t *testing.T) {
+	initPrometheusMetrics()
+	tracing.SetupMockTracer()
+
+	cases := []struct {
+		name    string
+		step    settings.LaneMigration
+		mined   bool
+		wantErr bool
+	}{
+		{name: "lanes, mined: cleared and spent", step: settings.LaneMigrationLanes, mined: true},
+		{name: "lanes, not mined: refused, lock kept", step: settings.LaneMigrationLanes, wantErr: true},
+		{name: "shadow: refused, lock kept", step: settings.LaneMigrationShadow, mined: true, wantErr: true},
+		{name: "off: refused, lock kept", step: settings.LaneMigrationOff, mined: true, wantErr: true},
+	}
+
+	// storeURL gives each case a fresh store: SQLite in memory, or a new PostgreSQL database.
+	backends := []struct {
+		name     string
+		storeURL func(t *testing.T) string
+	}{
+		{name: "sqlite", storeURL: func(*testing.T) string { return "sqlitememory:///stuck" }},
+		{name: "postgres", storeURL: func(t *testing.T) string {
+			dsn, cleanup, err := tpostgres.SetupTestPostgresContainer()
+			if err != nil {
+				test.SkipIfContainerUnavailable(t, err)
+				t.Fatalf("postgres container unavailable: %v", err)
+			}
+
+			t.Cleanup(func() { _ = cleanup() })
+
+			return dsn
+		}},
+	}
+
+	for _, backend := range backends {
+		for _, tc := range cases {
+			t.Run(backend.name+"/"+tc.name, func(t *testing.T) {
+				// A hung lock wait fails this case by name instead of the whole package.
+				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+				defer cancel()
+
+				tSettings := test.CreateBaseTestSettings(t)
+				tSettings.Validator.TxLockedMaxRetries = 1
+				tSettings.UtxoStore.LaneMigration = tc.step
+
+				storeURL, err := url.Parse(backend.storeURL(t))
+				require.NoError(t, err)
+
+				store, err := sql.New(ctx, ulogger.TestLogger{}, tSettings, storeURL)
+				require.NoError(t, err)
+				require.NoError(t, store.SetBlockHeight(2))
+				require.NoError(t, store.SetMedianBlockTime(1700000000))
+
+				txs := transactions.CreateTestTransactionChainWithCount(t, 3)
+				parent, child := txs[0], txs[1]
+				parentHash := *parent.TxIDChainHash()
+
+				_, err = store.Create(ctx, parent, 1, utxo.WithLocked(true), utxo.WithLanePosition(lane.Pack(1, 1)),
+					utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 1, OnLongestChain: true}))
+				require.NoError(t, err)
+
+				before, err := store.ReadStuckFlags(ctx, parentHash)
+				require.NoError(t, err)
+				require.True(t, before.Stuck(), "the parent starts locked")
+
+				v := &Validator{
+					logger:         ulogger.TestLogger{},
+					utxoStore:      store,
+					settings:       tSettings,
+					txValidator:    NewTxValidator(ulogger.TestLogger{}, tSettings),
+					stats:          gocore.NewStat("validator"),
+					stuckFlagJudge: minedJudge(tc.mined),
+				}
+
+				_, err = v.ValidateWithOptions(ctx, child, 2, &Options{})
+				if tc.wantErr {
+					require.ErrorIs(t, err, errors.ErrTxLocked)
+				} else {
+					require.NoError(t, err)
+				}
+
+				after, err := store.ReadStuckFlags(ctx, parentHash)
+				require.NoError(t, err)
+				require.Equal(t, tc.wantErr, after.Stuck(), "the parent's lock")
+
+				input := child.Inputs[0]
+				utxoHash, err := util.UTXOHashFromInput(input)
+				require.NoError(t, err)
+
+				res, err := store.GetSpend(ctx, &utxo.Spend{TxID: &parentHash, Vout: input.PreviousTxOutIndex, UTXOHash: utxoHash})
+				require.NoError(t, err)
+				require.Equal(t, !tc.wantErr, res.SpendingData != nil, "the child's spend of the parent's output")
+			})
+		}
 	}
 }
