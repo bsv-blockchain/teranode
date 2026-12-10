@@ -601,15 +601,16 @@ func verifyConflictSpends(ctx context.Context, s Store, spends []*Spend) error {
 
 // conflictGetSpend reads the spend of sp's outpoint for the conflict checklist. An unspent output of
 // an unfinished record reads as not found, since nothing may spend it yet; a loser written unfinished
-// may not have claimed it. The checklist reads that output as unspent.
+// may not have claimed it. The checklist reads that output as unspent, and an outpoint past the
+// parent's outputs as not found.
 func conflictGetSpend(ctx context.Context, s Store, sp *Spend) (*SpendResponse, error) {
 	response, err := s.GetSpend(ctx, sp)
 	if err != nil || response == nil || response.Status != int(Status_NOT_FOUND) {
 		return response, err
 	}
 
-	parent, err := s.Get(ctx, sp.TxID, fields.Creating)
-	if err != nil || parent == nil || !parent.Creating {
+	parent, err := s.Get(ctx, sp.TxID, fields.Creating, fields.Tx)
+	if err != nil || parent == nil || !parent.Creating || parent.Tx == nil || int(sp.Vout) >= len(parent.Tx.Outputs) {
 		return response, nil //nolint:nilerr // a parent that cannot be read stays not found
 	}
 
