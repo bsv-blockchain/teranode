@@ -6490,7 +6490,7 @@ func (c *lookupFailingP2PClient) GetPeersForCatchup(_ context.Context) ([]*p2p.P
 }
 
 // TestFetchAndStoreSubtreeAndSubtreeData_EveryPeerAnswersNotFound pins when a block's data counts
-// as gone: every peer catch-up asked answered 404. Then no peer is charged for it. Any other mix
+// as gone: every peer catch-up asked answered 404. No peer is charged for it unless it was the only one asked. Any other mix
 // keeps today's charges and is not called gone.
 func TestFetchAndStoreSubtreeAndSubtreeData_EveryPeerAnswersNotFound(t *testing.T) {
 	const (

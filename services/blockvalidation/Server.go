@@ -3066,7 +3066,7 @@ func (u *Server) processCatchupChItem(ctx context.Context, c processBlockCatchup
 		}
 
 		// Every peer asked answered 404 for a block's subtree data: the data is gone from the
-		// network, not withheld. Stop retrying, and neither charge nor rotate any peer for it.
+		// network, not withheld. Stop retrying, and add no charge or rotation here. The fetch charged a lone peer's 404.
 		// Must run before the ErrExternal branch, which this error also matches.
 		if gone := blockDataGoneFrom(err); gone != nil {
 			attemptRecorded = true
@@ -3294,7 +3294,7 @@ func (u *Server) processCatchupChItem(ctx context.Context, c processBlockCatchup
 					break
 				} else if gone := blockDataGoneFrom(altErr); gone != nil {
 					// Every peer catch-up can ask answered 404 for a block's data, so no
-					// further alternative can serve it either. Charge none.
+					// further alternative can serve it either. Add no charge here.
 					u.stopCatchupForGoneData(ctx, gone)
 
 					break

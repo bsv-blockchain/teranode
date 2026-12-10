@@ -142,7 +142,7 @@ func (u *Server) stopCatchupForGoneData(ctx context.Context, found *blockDataGon
 	}
 
 	if gone.peers == 1 {
-		u.logger.Errorf("[catchup] Block %s at height %d cannot be validated: the only peer at the top height answered 404 for its subtree %s, so its data looks gone. This node stays at height %d and needs a reseed unless another peer serves it. Catchup stops, charges that peer in case it is lagging, and checks again on the first request after %s", gone.blockHash.String(), gone.height, gone.subtreeHash.String(), gone.height-1, blockDataGoneRecheckInterval)
+		u.logger.Errorf("[catchup] Block %s at height %d cannot be validated: the only peer asked answered 404 for its subtree %s, so its data looks gone. This node stays at height %d and needs a reseed unless another peer serves it. Catchup stops, charges that peer in case it is lagging, and checks again on the first request after %s", gone.blockHash.String(), gone.height, gone.subtreeHash.String(), gone.height-1, blockDataGoneRecheckInterval)
 		return
 	}
 
