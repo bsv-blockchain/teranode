@@ -30,11 +30,32 @@ type gateRecorder struct {
 	written   map[string]bool
 	pages     map[string]aerospike.BinMap
 	failPages bool
+	// writes is every write in order; failWrites the keys whose writes fail.
+	writes     []string
+	failWrites map[string]bool
+	readSizes  []int
 }
 
 func (g *gateRecorder) batchOperate(_ *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
+
+	reads := 0
+
+	for _, r := range records {
+		if _, ok := r.(*aerospike.BatchRead); ok {
+			reads++
+		}
+	}
+
+	if reads > 0 {
+		g.readSizes = append(g.readSizes, reads)
+
+		// As the server refuses a batch over batch-max-requests.
+		if reads > 5000 {
+			return errors.NewStorageError("batch of %d keys over the server's limit", reads)
+		}
+	}
 
 	for _, r := range records {
 		switch op := r.(type) {
@@ -42,7 +63,17 @@ func (g *gateRecorder) batchOperate(_ *aerospike.BatchPolicy, records []aerospik
 			g.deleted[string(op.Key.Digest())] = true
 			op.ResultCode = types.OK
 		case *aerospike.BatchWrite:
-			g.written[string(op.Key.Digest())] = true
+			digest := string(op.Key.Digest())
+			g.writes = append(g.writes, digest)
+
+			if g.failWrites[digest] {
+				op.ResultCode = types.TIMEOUT
+				op.Err = aerospike.ErrTimeout
+
+				continue
+			}
+
+			g.written[digest] = true
 			op.ResultCode = types.OK
 		case *aerospike.BatchRead:
 			if g.failPages {
@@ -148,6 +179,7 @@ func TestLaneGateDecidesEachRecordTodayDeletes(t *testing.T) {
 		fateRetry  = "retry"
 		fatePush   = "push"
 		fateBehind = "behind"
+		fateFailed = "push failed"
 	)
 
 	backfillSentinel := lane.Pack(lane.BackfillLane, lane.BackfillSlotSentinel)
@@ -161,9 +193,11 @@ func TestLaneGateDecidesEachRecordTodayDeletes(t *testing.T) {
 		bins      aerospike.BinMap
 		page      aerospike.BinMap
 		failPages bool
-		lanes     string
-		reason    string
-		fate      string
+		// failPageWrite fails the page's push-back write.
+		failPageWrite bool
+		lanes         string
+		reason        string
+		fate          string
 	}{
 		{name: "settled", bins: spentBy(laneSettled), lanes: lanereader.PruneDelete, reason: lanereader.ReasonSettled, fate: fateDelete},
 		{name: "zero-output parent mined deep", bins: aerospike.BinMap{totalExtra: 0, lanePos: signed(laneSettledParent), spent: 0},
@@ -185,6 +219,9 @@ func TestLaneGateDecidesEachRecordTodayDeletes(t *testing.T) {
 			page: aerospike.BinMap{spent: 1, slots: slotPositions(laneSettled)}, lanes: lanereader.PruneDelete, reason: lanereader.ReasonSettled, fate: fateDelete},
 		{name: "paged parent, page spender unmined", bins: aerospike.BinMap{totalExtra: 1, lanePos: signed(laneSettledParent), spent: 1, slots: slotPositions(laneSettled)},
 			page: aerospike.BinMap{spent: 1, slots: slotPositions(laneUnmined)}, lanes: lanereader.PruneKeep, reason: lanereader.ReasonSpenderUnmined, fate: fatePush},
+		{name: "paged parent, its page's push-back fails", bins: aerospike.BinMap{totalExtra: 1, lanePos: signed(laneSettledParent), spent: 1, slots: slotPositions(laneSettled)},
+			page: aerospike.BinMap{spent: 1, slots: slotPositions(laneUnmined)}, failPageWrite: true,
+			lanes: lanereader.PruneKeep, reason: lanereader.ReasonSpenderUnmined, fate: fateFailed},
 		{name: "paged parent, page unread", bins: aerospike.BinMap{totalExtra: 1, lanePos: signed(laneSettledParent), spent: 1, slots: slotPositions(laneSettled)},
 			page: aerospike.BinMap{spent: 1, slots: slotPositions(laneSettled)}, failPages: true,
 			lanes: lanereader.PruneCannotJudge, reason: lanereader.ReasonSpenderUnread, fate: fateRetry},
@@ -233,10 +270,15 @@ func TestLaneGateDecidesEachRecordTodayDeletes(t *testing.T) {
 			if c.page != nil {
 				page = gateRecord(t, svc, c.name, 1, aerospike.BinMap{}).Record.Key
 				rec.pages[string(page.Digest())] = c.page
+
+				if c.failPageWrite {
+					rec.failWrites = map[string]bool{string(page.Digest()): true}
+				}
 			}
 
 			verdicts := laneVerdicts(t, lanereader.PruneDelete, c.lanes, c.reason)
 			pushed := lanePushbacks(t, c.reason, lanereader.PushbackPushed)
+			failed := lanePushbacks(t, c.reason, lanereader.PushbackFailed)
 			behind := lanePushbacks(t, c.reason, lanereader.PushbackIndexBehind)
 
 			processed, skipped, err := svc.processRecordChunk(context.Background(), height, []*aerospike.Result{parent})
@@ -262,8 +304,14 @@ func TestLaneGateDecidesEachRecordTodayDeletes(t *testing.T) {
 
 				if page != nil {
 					require.False(t, rec.deleted[string(page.Digest())])
-					require.True(t, rec.written[string(page.Digest())], "and the page's with it")
+					// The page is raised before its master, and not versioned after it, since the
+					// recorder's master write returns no version.
+					require.Equal(t, []string{string(page.Digest()), string(parent.Record.Key.Digest())}, rec.writes, "the page first")
 				}
+			case fateFailed:
+				require.False(t, deleted)
+				require.False(t, written, "a master whose page missed the push-back stays due")
+				require.Equal(t, failed+1, lanePushbacks(t, c.reason, lanereader.PushbackFailed))
 			case fateRetry, fateBehind:
 				require.False(t, deleted)
 				require.Empty(t, rec.written, "nothing is written; the next pass judges it again")
@@ -280,6 +328,33 @@ func TestLaneGateDecidesEachRecordTodayDeletes(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Page reads go in batches under Aerospike's limit on one batch's keys, so a chunk whose masters have
+// more pages than that between them is still judged.
+func TestLaneGateReadsPagesInBoundedBatches(t *testing.T) {
+	installLaneIndex(t, laneIndexForTests(t))
+
+	svc, rec := gateTestService(t)
+
+	settledPage := aerospike.BinMap{fields.SpentUtxos.String(): 1, fields.SpendingLanePositions.String(): slotPositions(laneSettled)}
+
+	chunk := make([]*aerospike.Result, 0, 2)
+
+	for name, pages := range map[string]int{"big": 4_999, "small": 2} {
+		parent := gateRecord(t, svc, name, 0, aerospike.BinMap{fields.TotalExtraRecs.String(): pages, fields.LanePosition.String(): int(lane.ToSigned(laneSettledParent)),
+			fields.SpentUtxos.String(): 1, fields.SpendingLanePositions.String(): slotPositions(laneSettled)})
+		chunk = append(chunk, parent)
+
+		for num := 1; num <= pages; num++ {
+			rec.pages[string(gateRecord(t, svc, name, uint32(num), aerospike.BinMap{}).Record.Key.Digest())] = settledPage //nolint:gosec // a small page number
+		}
+	}
+
+	processed, _, err := svc.processRecordChunk(context.Background(), 300, chunk)
+	require.NoError(t, err)
+	require.Equal(t, 2, processed, "both masters judged settled")
+	require.Equal(t, []int{maxPageClearBatch, 5_001 - maxPageClearBatch}, rec.readSizes)
 }
 
 // At rows a chunk waits for the lane index's tip to reach the pass's height, within the pass's
@@ -500,41 +575,45 @@ func TestLaneGatePrunesOnAerospike(t *testing.T) {
 }
 
 // A push-back applies only while the delete height the query read is still due: an unspend that
-// cleared it, or a spend that set a later one, between the query and the push-back wins; an unspend
-// after the push-back clears the pushed height.
+// cleared it, or a spend that set a later one, between the query and the push-back wins, on the
+// master and its page; an unspend after the push-back clears the pushed height.
 func TestLaneGatePushBackRacesAnUnspend(t *testing.T) {
 	service, client, put := gateOnAerospike(t)
 
 	dahBin, versionBin := fields.DeleteAtHeight.String(), fields.DAHVersion.String()
 
-	// As the store's writers do: each write of a master's delete height bumps its version.
-	setDAH := func(key *aerospike.Key, dah interface{}) {
-		_, err := client.Operate(nil, key, aerospike.PutOp(aerospike.NewBin(dahBin, dah)), aerospike.AddOp(aerospike.NewBin(versionBin, 1)))
+	// As the store's writers do: each write of a master's delete height bumps its version, and its
+	// page takes the same height.
+	setDAH := func(master, page *aerospike.Key, dah interface{}) {
+		_, err := client.Operate(nil, master, aerospike.PutOp(aerospike.NewBin(dahBin, dah)), aerospike.AddOp(aerospike.NewBin(versionBin, 1)))
+		require.NoError(t, err)
+		_, err = client.Operate(nil, page, aerospike.PutOp(aerospike.NewBin(dahBin, dah)))
 		require.NoError(t, err)
 	}
 
 	for _, c := range []struct {
 		name string
 		// before runs between the query's read and the pruner, after once the pruner is done.
-		before, after func(key *aerospike.Key)
+		before, after func(master, page *aerospike.Key)
 		dah, version  int
 		outcome       string
 	}{
-		{name: "unspend before the push-back", before: func(key *aerospike.Key) { setDAH(key, nil) }, dah: -1, version: 1, outcome: lanereader.PushbackChanged},
-		{name: "new spend before the push-back", before: func(key *aerospike.Key) { setDAH(key, 400) }, dah: 400, version: 1, outcome: lanereader.PushbackChanged},
-		{name: "unspend after the push-back", after: func(key *aerospike.Key) { setDAH(key, nil) }, dah: -1, version: 2, outcome: lanereader.PushbackPushed},
+		{name: "unspend before the push-back", before: func(m, p *aerospike.Key) { setDAH(m, p, nil) }, dah: -1, version: 1, outcome: lanereader.PushbackChanged},
+		{name: "new spend before the push-back", before: func(m, p *aerospike.Key) { setDAH(m, p, 400) }, dah: 400, version: 1, outcome: lanereader.PushbackChanged},
+		{name: "unspend after the push-back", after: func(m, p *aerospike.Key) { setDAH(m, p, nil) }, dah: -1, version: 2, outcome: lanereader.PushbackPushed},
 		{name: "no race", dah: 5 + 288, version: 1, outcome: lanereader.PushbackPushed},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			key := put(c.name, 0, aerospike.BinMap{fields.TotalExtraRecs.String(): 0, fields.LanePosition.String(): int(lane.ToSigned(laneSettledParent)),
+			key := put(c.name, 0, aerospike.BinMap{fields.TotalExtraRecs.String(): 1, fields.LanePosition.String(): int(lane.ToSigned(laneSettledParent)),
 				fields.SpentUtxos.String(): 1, fields.SpendingLanePositions.String(): slotPositions(laneShallow)})
+			page := put(c.name, 1, aerospike.BinMap{fields.SpentUtxos.String(): 0})
 
 			// The record as the delete-at-height query hands it over.
 			rec, getErr := client.Get(nil, key, service.queryBinNames()...)
 			require.NoError(t, getErr)
 
 			if c.before != nil {
-				c.before(key)
+				c.before(key, page)
 			}
 
 			outcomes := lanePushbacks(t, lanereader.ReasonSpenderShallow, c.outcome)
@@ -544,12 +623,15 @@ func TestLaneGatePushBackRacesAnUnspend(t *testing.T) {
 			require.Zero(t, processed, "the lane rule keeps it")
 
 			if c.after != nil {
-				c.after(key)
+				c.after(key, page)
 			}
 
 			dah, version := dahOf(t, client, key)
 			require.Equal(t, c.dah, dah)
 			require.Equal(t, c.version, version)
+
+			pageDAH, _ := dahOf(t, client, page)
+			require.Equal(t, c.dah, pageDAH, "the page keeps its master's delete height")
 			require.Equal(t, outcomes+1, lanePushbacks(t, lanereader.ReasonSpenderShallow, c.outcome))
 		})
 	}

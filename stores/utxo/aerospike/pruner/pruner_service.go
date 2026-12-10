@@ -979,8 +979,9 @@ func (s *Service) processRecordChunkWith(ctx context.Context, blockHeight uint32
 	processedCount := 0
 	skippedCount := 0
 
-	// The records today's rule deletes, in chunk order.
+	// The records today's rule deletes, in chunk order, and their txids.
 	todayDeletes := make([]*aerospike.Result, 0, len(chunk))
+	todayHashes := make([]*chainhash.Hash, 0, len(chunk))
 
 	for _, rec := range chunk {
 		if rec.Err != nil {
@@ -1038,6 +1039,7 @@ func (s *Service) processRecordChunkWith(ctx context.Context, blockHeight uint32
 		}
 
 		todayDeletes = append(todayDeletes, rec)
+		todayHashes = append(todayHashes, txHash)
 	}
 
 	// At rows and lanes the lane rule keeps some of them, before any blob is read or reference
@@ -1049,14 +1051,12 @@ func (s *Service) processRecordChunkWith(ctx context.Context, blockHeight uint32
 		skippedCount += len(keptByLanes)
 	}
 
-	for _, rec := range todayDeletes {
+	for i, rec := range todayDeletes {
 		if _, kept := keptByLanes[rec]; kept {
 			continue
 		}
 
-		// The first loop checked the txid.
-		txHash := new(chainhash.Hash)
-		copy(txHash[:], rec.Record.Bins[s.fieldTxID].([]byte))
+		txHash := todayHashes[i]
 
 		var err error
 

@@ -204,14 +204,21 @@ func (l *laneShadow) finish(ctx context.Context) {
 }
 
 // pushBack moves the delete height of every parent gate kept for the lane rule to the pass's height
-// plus retention, one batch for the masters and then one for their pages, and counts each master's
-// outcome. A master's write applies only while its delete height is still set and due, at or below
-// the pass's height: an unspend that cleared it, or a spend that set a later one since the query read
-// it, wins, and the write is counted changed. A master's write bumps dahVer, as every writer of its
-// delete height does, and its pages' write carries the version it read back, so an older page write
-// cannot undo it. A page that misses the write keeps its due delete height, and a page is never
-// deleted on its own at rows and lanes, so it waits for its master. Nothing is written on a dry run
-// (pruner_skipDeletions), which counts the parents would_push.
+// plus retention, and counts each parent's outcome. It writes in three steps, so that wherever the
+// process stops a page is never due while its master is not, which the pruner at shadow and off,
+// deleting each page on its own delete height, relies on after a rollback from rows:
+//
+//  1. The pages: a page's delete height is raised to the new one while it has one below it.
+//  2. The master, only once every one of its pages took step 1 (a page with no delete height, one
+//     already at or past the new height and one gone count as taken). Its write applies only while its
+//     delete height is still set and due, at or below the pass's height: an unspend that cleared it, or
+//     a spend that set a later one, since the query read it wins, and the write is counted changed. It
+//     bumps dahVer, as every writer of a master's delete height does, and reads the version back.
+//  3. The pages again, with that version, so a page write of an older version still on its way cannot
+//     lower them after it; skipped when the master's write returned no version.
+//
+// A parent whose step 1 failed keeps its master due and is judged again next pass. Nothing is
+// written on a dry run (pruner_skipDeletions), which counts the parents would_push.
 func (l *laneShadow) pushBack(ctx context.Context) {
 	if len(l.pushes) == 0 {
 		return
@@ -229,7 +236,10 @@ func (l *laneShadow) pushBack(ctx context.Context) {
 
 	dahBin, versionBin := s.fieldDeleteAtHeight, fields.DAHVersion.String()
 	// A retention of 0 would leave the height due, and write it again every pass.
-	put := aerospike.PutOp(aerospike.NewBin(dahBin, int64(l.height)+int64(max(s.blockHeightRetention, 1))))
+	newDAH := int64(l.height) + int64(max(s.blockHeightRetention, 1))
+	put := aerospike.PutOp(aerospike.NewBin(dahBin, newDAH))
+
+	pagesTaken := l.raisePages(put, dahBin, newDAH)
 
 	policy := aerospike.NewBatchWritePolicy()
 	policy.RecordExistsAction = aerospike.UPDATE_ONLY
@@ -240,14 +250,29 @@ func (l *laneShadow) pushBack(ctx context.Context) {
 
 	masterOps := []*aerospike.Operation{put, aerospike.AddOp(aerospike.NewBin(versionBin, 1)), aerospike.GetBinOp(versionBin)}
 
-	batch := make([]aerospike.BatchRecordIfc, len(l.pushes))
+	var (
+		batch   []aerospike.BatchRecordIfc
+		written []lanePush
+	)
 
 	for i, p := range l.pushes {
-		if p.master {
-			batch[i] = aerospike.NewBatchWrite(policy, p.key, masterOps...)
-		} else {
-			batch[i] = aerospike.NewBatchWrite(policy, p.key, put)
+		if !pagesTaken[i] {
+			l.judge.Pushbacks(p.reason, lanereader.PushbackFailed, 1)
+
+			continue
 		}
+
+		if p.master {
+			batch = append(batch, aerospike.NewBatchWrite(policy, p.key, masterOps...))
+		} else {
+			batch = append(batch, aerospike.NewBatchWrite(policy, p.key, put))
+		}
+
+		written = append(written, p)
+	}
+
+	if len(batch) == 0 {
+		return
 	}
 
 	// A record's own answer counts, even when the call reports an error for others.
@@ -255,9 +280,12 @@ func (l *laneShadow) pushBack(ctx context.Context) {
 		s.logger.Errorf("[pruner] lane rule: pushing back the delete height of %d kept parents failed, judged again next pass: %v", len(batch), err)
 	}
 
-	var pageBatch []aerospike.BatchRecordIfc
+	var (
+		pageBatch []aerospike.BatchRecordIfc
+		unordered int
+	)
 
-	for i, p := range l.pushes {
+	for i, p := range written {
 		br := batch[i].BatchRec()
 
 		var aErr aerospike.Error
@@ -283,17 +311,23 @@ func (l *laneShadow) pushBack(ctx context.Context) {
 			continue
 		}
 
-		pagePolicy, pageOps := aerospike.NewBatchWritePolicy(), []*aerospike.Operation{put}
-		pagePolicy.RecordExistsAction = aerospike.UPDATE_ONLY
+		version, ok := s.masterDAHVersion(br)
+		if !ok {
+			unordered += len(p.pages)
 
-		if version, ok := s.masterDAHVersion(br); ok {
-			pagePolicy = versionedPageWritePolicy(version)
-			pageOps = []*aerospike.Operation{put, aerospike.PutOp(aerospike.NewBin(versionBin, version))}
+			continue
 		}
+
+		pagePolicy := versionedPageWritePolicy(version)
+		pageOps := []*aerospike.Operation{put, aerospike.PutOp(aerospike.NewBin(versionBin, version))}
 
 		for _, key := range p.pages {
 			pageBatch = append(pageBatch, aerospike.NewBatchWrite(pagePolicy, key, pageOps...))
 		}
+	}
+
+	if unordered > 0 {
+		s.logger.Warnf("[pruner] lane rule: %d pagination records of pushed-back parents carry no version, since their master's write returned none; their delete height was raised before it", unordered)
 	}
 
 	failed := 0
@@ -302,7 +336,7 @@ func (l *laneShadow) pushBack(ctx context.Context) {
 		chunk := pageBatch[start:min(start+maxPageClearBatch, len(pageBatch))]
 
 		if err := s.batchOperate(chunk); err != nil {
-			s.logger.Errorf("[pruner] lane rule: pushing back the delete height of %d pagination records failed: %v", len(chunk), err)
+			s.logger.Errorf("[pruner] lane rule: versioning the delete height of %d pagination records failed: %v", len(chunk), err)
 		}
 
 		for _, r := range chunk {
@@ -314,6 +348,57 @@ func (l *laneShadow) pushBack(ctx context.Context) {
 	}
 
 	if failed > 0 {
-		s.logger.Warnf("[pruner] lane rule: %d pagination records of kept parents keep their due delete height; they are deleted only with their master", failed)
+		s.logger.Warnf("[pruner] lane rule: %d pagination records of pushed-back parents were not versioned; their delete height was raised before their master's", failed)
 	}
+}
+
+// raisePages is pushBack's first step: it raises the delete height of every page of every parent
+// in l.pushes to newDAH, where the page has a delete height below it, and reports for each parent
+// whether every one of its pages took it.
+func (l *laneShadow) raisePages(put *aerospike.Operation, dahBin string, newDAH int64) []bool {
+	taken := make([]bool, len(l.pushes))
+
+	policy := aerospike.NewBatchWritePolicy()
+	policy.RecordExistsAction = aerospike.UPDATE_ONLY
+	policy.FilterExpression = aerospike.ExpAnd(
+		aerospike.ExpBinExists(dahBin),
+		aerospike.ExpLess(aerospike.ExpIntBin(dahBin), aerospike.ExpIntVal(newDAH)),
+	)
+
+	var (
+		pageBatch []aerospike.BatchRecordIfc
+		owner     []int
+	)
+
+	for i, p := range l.pushes {
+		taken[i] = true
+
+		for _, key := range p.pages {
+			pageBatch = append(pageBatch, aerospike.NewBatchWrite(policy, key, put))
+			owner = append(owner, i)
+		}
+	}
+
+	for start := 0; start < len(pageBatch); start += maxPageClearBatch {
+		end := min(start+maxPageClearBatch, len(pageBatch))
+
+		if err := l.s.batchOperate(pageBatch[start:end]); err != nil {
+			l.s.logger.Errorf("[pruner] lane rule: raising the delete height of %d pagination records failed, their masters judged again next pass: %v", end-start, err)
+		}
+
+		for k := start; k < end; k++ {
+			br := pageBatch[k].BatchRec()
+
+			var aErr aerospike.Error
+
+			switch {
+			case br.Err == nil && br.ResultCode == types.OK:
+			case br.Err != nil && errors.As(br.Err, &aErr) && (aErr.Matches(types.FILTERED_OUT) || aErr.Matches(types.KEY_NOT_FOUND_ERROR)):
+			default:
+				taken[owner[k]] = false
+			}
+		}
+	}
+
+	return taken
 }
