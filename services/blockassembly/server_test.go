@@ -21,6 +21,7 @@ import (
 	"github.com/bsv-blockchain/teranode/services/blockassembly/mining"
 	"github.com/bsv-blockchain/teranode/services/blockassembly/subtreeprocessor"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/services/blockchain/blockchain_api"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	"github.com/bsv-blockchain/teranode/stores/blob/memory"
@@ -1303,6 +1304,113 @@ func TestSendSubtreeNotification(t *testing.T) {
 
 		mockClient.AssertExpectations(t)
 	})
+	// A node far behind its peers must not announce subtrees: they hold transactions the peers
+	// have already mined, and a peer that has pruned their records takes them back in as unmined.
+	t.Run("lag gate", func(t *testing.T) {
+		const tip = uint32(411)
+
+		registryWithPeer := func(height uint32, connected, banned bool) func(*testing.T) blockchain.PeerRegistryClientI {
+			return func(t *testing.T) blockchain.PeerRegistryClientI {
+				registry := blockchain.NewLocalPeerRegistryClient(blockchain.NewCentralizedPeerRegistry(blockchain.DefaultBanConfig()))
+				require.NoError(t, registry.RegisterPeer(context.Background(), &blockchain.PeerInfo{ID: "peer-ahead", Height: height, IsConnected: connected}))
+
+				if banned {
+					_, isBanned, err := registry.AddBanScore(context.Background(), "peer-ahead", "test", 1000)
+					require.NoError(t, err)
+					require.True(t, isBanned)
+				}
+
+				return registry
+			}
+		}
+
+		tests := []struct {
+			name      string
+			registry  func(*testing.T) blockchain.PeerRegistryClientI
+			noTip     bool
+			announces bool
+		}{
+			{name: "peer 40 blocks ahead", registry: registryWithPeer(tip+40, true, false), announces: false},
+			{name: "peer at the lag limit", registry: registryWithPeer(tip+subtreeAnnounceMaxLag, true, false), announces: true},
+			{name: "peer one past the lag limit", registry: registryWithPeer(tip+subtreeAnnounceMaxLag+1, true, false), announces: false},
+			{name: "peer ahead but not connected", registry: registryWithPeer(tip+40, false, false), announces: true},
+			{name: "peer ahead but banned", registry: registryWithPeer(tip+40, true, true), announces: true},
+			{name: "no peers", registry: func(*testing.T) blockchain.PeerRegistryClientI {
+				return blockchain.NewLocalPeerRegistryClient(blockchain.NewCentralizedPeerRegistry(blockchain.DefaultBanConfig()))
+			}, announces: true},
+			{name: "no registry", registry: func(*testing.T) blockchain.PeerRegistryClientI { return nil }, announces: true},
+			{name: "registry read fails", registry: func(*testing.T) blockchain.PeerRegistryClientI { return failingPeerRegistry{} }, announces: true},
+			{name: "no tip yet", registry: registryWithPeer(tip+40, true, false), noTip: true, announces: true},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				server, _, subtree, _ := setup(t)
+				if tt.noTip {
+					server.blockAssembler.bestBlock.Store(nil)
+				} else {
+					server.blockAssembler.setBestBlockHeader(&model.BlockHeader{HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{}}, tip)
+				}
+
+				server.peerRegistry = tt.registry(t)
+
+				mockClient := &blockchain.Mock{}
+				mockClient.On("IsFSMCurrentState", mock.Anything, mock.Anything).Return(true, nil)
+
+				if tt.announces {
+					mockClient.On("SendNotification", mock.Anything, mock.Anything).Return(nil)
+				}
+
+				server.blockchainClient = mockClient
+
+				server.sendSubtreeNotification(context.Background(), *subtree.RootHash())
+
+				mockClient.AssertExpectations(t)
+
+				if !tt.announces {
+					mockClient.AssertNotCalled(t, "SendNotification", mock.Anything, mock.Anything)
+				}
+			})
+		}
+
+		// The gate holds its decision for the check interval, then reopens once the tip has caught up.
+		t.Run("reopens once caught up", func(t *testing.T) {
+			interval := subtreeAnnounceLagCheckInterval
+			t.Cleanup(func() { subtreeAnnounceLagCheckInterval = interval })
+
+			subtreeAnnounceLagCheckInterval = time.Hour
+
+			server, _, subtree, _ := setup(t)
+			header := &model.BlockHeader{HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{}}
+			server.blockAssembler.setBestBlockHeader(header, tip)
+			server.peerRegistry = registryWithPeer(tip+40, true, false)(t)
+
+			mockClient := &blockchain.Mock{}
+			mockClient.On("IsFSMCurrentState", mock.Anything, mock.Anything).Return(true, nil)
+			mockClient.On("SendNotification", mock.Anything, mock.Anything).Return(nil)
+			server.blockchainClient = mockClient
+
+			server.sendSubtreeNotification(context.Background(), *subtree.RootHash())
+			mockClient.AssertNumberOfCalls(t, "SendNotification", 0)
+
+			server.blockAssembler.setBestBlockHeader(header, tip+40)
+			server.sendSubtreeNotification(context.Background(), *subtree.RootHash())
+			mockClient.AssertNumberOfCalls(t, "SendNotification", 0)
+
+			subtreeAnnounceLagCheckInterval = 0
+			server.sendSubtreeNotification(context.Background(), *subtree.RootHash())
+			mockClient.AssertNumberOfCalls(t, "SendNotification", 1)
+		})
+	})
+}
+
+// failingPeerRegistry is a peer registry whose peer list cannot be read.
+type failingPeerRegistry struct {
+	blockchain.PeerRegistryClientI
+}
+
+func (failingPeerRegistry) ListPeers(context.Context, *blockchain_api.TransportType, float64, uint32, bool, bool) ([]*blockchain.PeerInfo, error) {
+	return nil, errors.NewServiceError("peer registry unreachable")
 }
 
 // TestStoreSubtree_RaceConditionFix tests that the deletedTxs backup map prevents

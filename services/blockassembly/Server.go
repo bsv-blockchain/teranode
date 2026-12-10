@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math"
 	"net/http"
 	"runtime"
 	"strings"
@@ -189,6 +190,13 @@ type BlockAssembly struct {
 	// subtree validation evicts them from its txmeta cache. Nil when the txmeta
 	// topic is not configured. Started in Start, stopped in Stop.
 	txMetaProducer kafka.KafkaAsyncProducerI
+
+	// peerRegistry is the centralized peer registry, read for the heights connected peers report.
+	// Nil when none is wired in, and then subtrees are announced however far behind the node is.
+	peerRegistry blockchain.PeerRegistryClientI
+
+	// announceLag holds the last decision of the subtree announcement lag gate (laggingBestPeer).
+	announceLag announceLagGate
 }
 
 // Option configures optional dependencies of the BlockAssembly service.
@@ -204,6 +212,14 @@ func WithTxMetaProducer(p kafka.KafkaAsyncProducerI) Option {
 		}
 
 		ba.txMetaProducer = p
+	}
+}
+
+// WithPeerRegistry sets the peer registry that the subtree announcement gate reads peer heights
+// from. Without one, subtrees are announced however far block assembly is behind its peers.
+func WithPeerRegistry(registry blockchain.PeerRegistryClientI) Option {
+	return func(ba *BlockAssembly) {
+		ba.peerRegistry = registry
 	}
 }
 
@@ -1140,6 +1156,10 @@ func (ba *BlockAssembly) sendSubtreeNotification(ctx context.Context, subtreeHas
 		return
 	}
 
+	if ba.laggingBestPeer(ctx) {
+		return
+	}
+
 	if err = ba.blockchainClient.SendNotification(ctx, &blockchain.Notification{
 		Type:     model.NotificationType_Subtree,
 		Hash:     (&subtreeHash)[:],
@@ -1150,6 +1170,85 @@ func (ba *BlockAssembly) sendSubtreeNotification(ctx context.Context, subtreeHas
 	}); err != nil {
 		ba.logger.Errorf("[BlockAssembly:sendSubtreeNotification][%s] failed to send subtree notification: %s", subtreeHash.String(), err)
 	}
+}
+
+// subtreeAnnounceMaxLag is how many blocks block assembly's tip may sit below the highest
+// connected peer and still announce subtrees. Further behind, its subtrees hold transactions
+// the network has already mined, and a peer that has pruned their records takes them back in
+// as unmined. Such a node cannot mine a block on the network's tip anyway.
+const subtreeAnnounceMaxLag = 3
+
+// subtreeAnnounceLagCheckInterval is how long one read of the peer registry decides the gate,
+// so a burst of announcements costs one registry read a second. A var so tests can change it.
+var subtreeAnnounceLagCheckInterval = time.Second
+
+// subtreeAnnounceLagCheckTimeout bounds the registry read, so a slow blockchain service holds
+// up an announcement by at most this long.
+const subtreeAnnounceLagCheckTimeout = 2 * time.Second
+
+// announceLagGate holds the last decision of laggingBestPeer and when it was taken.
+type announceLagGate struct {
+	mu        sync.Mutex
+	checkedAt time.Time
+	quiet     bool
+}
+
+// laggingBestPeer reports whether block assembly's tip is more than subtreeAnnounceMaxLag blocks
+// below the height a connected, unbanned peer reports. It fails open: with no peer registry, no
+// tip yet, or a failed registry read it reports false, and the node announces as before.
+func (ba *BlockAssembly) laggingBestPeer(ctx context.Context) bool {
+	if ba.peerRegistry == nil || ba.blockAssembler == nil {
+		return false
+	}
+
+	gate := &ba.announceLag
+
+	gate.mu.Lock()
+	defer gate.mu.Unlock()
+
+	if !gate.checkedAt.IsZero() && time.Since(gate.checkedAt) < subtreeAnnounceLagCheckInterval {
+		return gate.quiet
+	}
+
+	header, tip := ba.blockAssembler.CurrentBlock()
+	if header == nil || tip > math.MaxUint32-subtreeAnnounceMaxLag-1 {
+		return false
+	}
+
+	readCtx, cancel := context.WithTimeout(ctx, subtreeAnnounceLagCheckTimeout)
+	defer cancel()
+
+	peers, err := ba.peerRegistry.ListPeers(readCtx, nil, 0, tip+subtreeAnnounceMaxLag+1, true, false)
+	if err != nil {
+		ba.logger.Warnf("[BlockAssembly:sendSubtreeNotification] announcing subtrees without the lag check for %s, reading peer heights failed: %v", subtreeAnnounceLagCheckInterval, err)
+
+		gate.checkedAt = time.Now()
+		gate.quiet = false
+
+		return false
+	}
+
+	var best *blockchain.PeerInfo
+
+	for _, peer := range peers {
+		if peer.IsConnected && (best == nil || peer.Height > best.Height) {
+			best = peer
+		}
+	}
+
+	quiet := best != nil
+
+	switch {
+	case quiet && !gate.quiet:
+		ba.logger.Warnf("[BlockAssembly:sendSubtreeNotification] stopping subtree announcements: block assembly tip %d is %d blocks below peer %s at height %d, more than the %d allowed", tip, best.Height-tip, best.ID, best.Height, subtreeAnnounceMaxLag)
+	case !quiet && gate.quiet:
+		ba.logger.Infof("[BlockAssembly:sendSubtreeNotification] resuming subtree announcements: block assembly tip %d is within %d blocks of every connected peer", tip, subtreeAnnounceMaxLag)
+	}
+
+	gate.checkedAt = time.Now()
+	gate.quiet = quiet
+
+	return quiet
 }
 
 // buildSubtreeMeta returns the serialized subtree meta of the subtree in the

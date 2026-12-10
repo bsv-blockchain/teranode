@@ -102,6 +102,8 @@ The implementation MAY apply additional usage-derived ceilings; such ceilings ar
 
 **BA-SUBTREE-026.** Under prolonged low traffic, the size SHALL converge to `MinimumMerkleItemsPerSubtree`. At that floor, subtrees fire either on fill or on the periodic-announcement timer (BA-SUBTREE-008), whichever first.
 
+**BA-SUBTREE-027.** The service SHALL NOT announce a subtree (BA-SUBTREE-005, BA-SUBTREE-008) while its tip is more than 3 blocks below the height a connected, unbanned peer reports in the peer registry. Such a subtree holds transactions the network has already mined, and a peer that has pruned their records would take them back in as unmined. The subtree is still stored. With no peer registry, or when the registry cannot be read, the service announces as before.
+
 ### Mining Candidate Contract (`BA-CANDIDATE-NNN`)
 
 **BA-CANDIDATE-001.** The service SHALL produce a mining candidate on demand via `GetMiningCandidate`. The candidate represents a complete block (minus the proof-of-work nonce) built on the local node's current best chain tip.

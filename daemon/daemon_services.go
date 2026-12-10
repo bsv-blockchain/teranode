@@ -783,6 +783,16 @@ func (d *Daemon) startBlockAssemblyService(ctx context.Context, appSettings *set
 		return err
 	}
 
+	// The peer registry gives the heights connected peers report, so block assembly stops
+	// announcing subtrees while it is far behind them.
+	peerRegistryClient, err := d.daemonStores.GetPeerRegistryClient(ctx, createLogger(loggerBlockchainClient), appSettings, serviceBlockAssembly)
+	if err != nil {
+		// Non-fatal: without the registry subtrees are announced however far behind the node is.
+		createLogger(serviceBlockAssembly).Warnf("[BlockAssembly] peer registry client unavailable, subtree announcements will not stop while the node lags its peers: %v", err)
+
+		peerRegistryClient = nil
+	}
+
 	// Add the BlockAssembly service to the ServiceManager
 	return d.ServiceManager.AddService(serviceBlockAssemblyFormal, blockassembly.New(
 		createLogger(serviceBlockAssembly),
@@ -792,6 +802,7 @@ func (d *Daemon) startBlockAssemblyService(ctx context.Context, appSettings *set
 		subtreeStore,
 		blockchainClient,
 		blockassembly.WithTxMetaProducer(txMetaProducer),
+		blockassembly.WithPeerRegistry(peerRegistryClient),
 	))
 }
 
