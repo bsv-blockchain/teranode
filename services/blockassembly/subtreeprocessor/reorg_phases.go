@@ -17,8 +17,8 @@ import (
 // The counts of a fork reorg's summary line come in the order they are recorded: tip_to_start_ms
 // (only when the request carries when the announcement pass started), pending, tx_map, queue;
 // then for each forward step: remainder, hits, last_hit_position (the index of the last node the
-// block mined in the remainder pass's input, the subtrees minus the ones the block shares; -1 when
-// there is none) and drain_queue (unless the step skips the drain), then d2; then
+// block mined in the remainder pass's input: the chained subtrees minus the ones the block shares,
+// then the current subtree; -1 when there is none) and drain_queue (unless the step skips the drain), then d2; then
 // mark_true and mark_false. A step without a remainder pass records -1 for remainder, hits, and
 // last_hit_position, so every d2 has a preceding count group in the same order.
 //
@@ -94,9 +94,10 @@ func (p *phaseTimer) done(phase string) {
 }
 
 // fail records the time since the last phase as after_last_phase, once. A failed operation calls
-// it before the reorg-level cleanup (disk_map_cleanup), which does not count as the phase that
-// failed. A failing forward step's own deferred rollback (moveForwardBlockDeferringDrain) runs
-// before fail is reached, so after_last_phase includes it.
+// it before the cleanup that follows a failure (disk_map_cleanup in a reorg, the drain's bookkeeping
+// in reorgDrain), which does not count as the phase that failed. A failing forward step's own
+// deferred rollback (moveForwardBlockDeferringDrain) runs before fail is reached, so
+// after_last_phase includes it.
 func (p *phaseTimer) fail() {
 	if p == nil || p.failed {
 		return

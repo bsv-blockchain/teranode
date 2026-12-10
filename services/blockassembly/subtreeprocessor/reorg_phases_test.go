@@ -437,9 +437,9 @@ func TestReorgBlocks_HitsSumToWhatTheWinnersMined(t *testing.T) {
 	require.Equal(t, len(sc.hits())+lostInWinners, sum(hits))
 }
 
-// last_hit_position is the largest index, in the remainder pass's input (block assembly's subtrees
-// minus the ones the block shares; the coinbase placeholder is 0), of a node the block mined. Hits
-// at the front of the pending set put it well before the end; scattered hits put it near the end.
+// last_hit_position is the largest index, in the remainder pass's input (the chained subtrees minus
+// the ones the block shares, then the current subtree), of a node the block mined. Hits at the
+// front of the pending set put it well before the end; scattered hits put it near the end.
 func TestReorgBlocks_LastHitPositionTracksWhereTheHitsAre(t *testing.T) {
 	// positions returns each step's last hit position and the nodes it held (kept plus flagged).
 	positions := func(front bool) (last, held []int) {
@@ -758,7 +758,7 @@ func countsNamed(summary, name string) []int {
 	return out
 }
 
-func tipToStartSampleCount(t *testing.T) uint64 {
+func tipToStartSamples(t *testing.T) (count uint64, sum float64) {
 	t.Helper()
 
 	initPrometheusMetrics()
@@ -766,18 +766,7 @@ func tipToStartSampleCount(t *testing.T) uint64 {
 	m := &dto.Metric{}
 	require.NoError(t, prometheusSubtreeProcessorReorgTipToStart.(prometheus.Histogram).Write(m))
 
-	return m.GetHistogram().GetSampleCount()
-}
-
-func tipToStartSampleSum(t *testing.T) float64 {
-	t.Helper()
-
-	initPrometheusMetrics()
-
-	m := &dto.Metric{}
-	require.NoError(t, prometheusSubtreeProcessorReorgTipToStart.(prometheus.Histogram).Write(m))
-
-	return m.GetHistogram().GetSampleSum()
+	return m.GetHistogram().GetSampleCount(), m.GetHistogram().GetSampleSum()
 }
 
 func TestReorgBlocks_ReportsTipToStartWhenTheRequestCarriesIt(t *testing.T) {
@@ -786,8 +775,7 @@ func TestReorgBlocks_ReportsTipToStartWhenTheRequestCarriesIt(t *testing.T) {
 	logger := &phaseLogger{}
 	sc.stp.logger = logger
 	sc.stp.Start(t.Context())
-	before := tipToStartSampleCount(t)
-	sumBefore := tipToStartSampleSum(t)
+	before, sumBefore := tipToStartSamples(t)
 
 	require.NoError(t, sc.stp.Reorg([]*model.Block{sc.lost}, sc.forward, WithTipSeenAt(time.Now().Add(-5*time.Second))))
 
@@ -796,9 +784,11 @@ func TestReorgBlocks_ReportsTipToStartWhenTheRequestCarriesIt(t *testing.T) {
 	require.GreaterOrEqual(t, got[0], 5000)
 	require.Less(t, got[0], 15000)
 	require.Equal(t, "tip_to_start_ms", summaryCounts(logger.summary("reorgBlocks"))[0].name, "the first count of the summary")
-	require.Equal(t, before+1, tipToStartSampleCount(t))
 
-	observed := tipToStartSampleSum(t) - sumBefore
+	after, sumAfter := tipToStartSamples(t)
+	require.Equal(t, before+1, after)
+
+	observed := sumAfter - sumBefore
 	require.GreaterOrEqual(t, observed, 5.0, "the histogram observed the injected wait, in seconds")
 	require.Less(t, observed, 15.0)
 }
@@ -835,13 +825,14 @@ func TestReorgBlocks_ReportsNoTipToStartWithoutATipTime(t *testing.T) {
 
 	logger := &phaseLogger{}
 	sc.stp.logger = logger
-	before := tipToStartSampleCount(t)
+	before, _ := tipToStartSamples(t)
 
 	require.NoError(t, sc.run(t))
 
 	require.NotEmpty(t, logger.summary("reorgBlocks"))
 	require.Empty(t, countsNamed(logger.summary("reorgBlocks"), "tip_to_start_ms"))
-	require.Equal(t, before, tipToStartSampleCount(t))
+	after, _ := tipToStartSamples(t)
+	require.Equal(t, before, after)
 }
 
 // A request's tip time belongs to that request only: the processor drops it when the request is

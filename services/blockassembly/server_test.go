@@ -3603,7 +3603,8 @@ type queuedRequest struct {
 // startQueueListener is a server whose Init, with blockassembly_storedPrefixTemplate on, made the
 // store queue and started its listener. The queue limit is 0 MB: one request is admitted at a time
 // (a request larger than the limit is admitted when nothing is held), so Held is at most one
-// request's bytes. A test that needs other settings passes them as tune, which runs after these.
+// request's bytes. A test that passes tune, which runs after these settings, owns what its changes
+// (a higher StoreQueueMaxMB, say) do to that.
 func startQueueListener(t *testing.T, tune ...func(*settings.Settings)) (*BlockAssembly, *subtreeprocessor.StoreQueue, *storePipeline) {
 	t.Helper()
 
