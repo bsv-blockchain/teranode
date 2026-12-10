@@ -349,6 +349,10 @@ type Store struct {
 	// steps; nil outside tests. The settle stops there when it answers true.
 	settleAfterStep func(step int) bool
 
+	// reverseAfterProbe is a test-only hook that ReverseMissing runs after its probe found no record;
+	// nil outside tests. ReverseMissing stops there when it answers true.
+	reverseAfterProbe func(txid chainhash.Hash) bool
+
 	// lockPutFn is a test-only override for the creation lock's s.client.PutBins; nil means use the real client.
 	lockPutFn func(*aerospike.WritePolicy, *aerospike.Key, ...*aerospike.Bin) aerospike.Error
 

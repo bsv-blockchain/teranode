@@ -420,6 +420,34 @@ func (s *Store) FinishFoundUnfinished(ctx context.Context, _ *bt.Tx, txid chainh
 	return nil
 }
 
+// ReverseMissing implements utxo.UnfinishedListWriter. Like the rollback of a failed spend, it probes for
+// tx's record and, when there is none, gives back every spend tx owns under the unspend's ownership
+// check and the age rule (giveBackSpends). A second attempt of tx that spends between the probe and the
+// give-back, then creates tx, keeps tx with those inputs unspent: the window the rollback of a failed
+// spend has on main.
+func (s *Store) ReverseMissing(ctx context.Context, tx *bt.Tx, txid chainhash.Hash) (bool, error) {
+	if _, err := s.readSettleState(txid); err == nil {
+		return false, nil
+	} else if !errors.Is(err, errors.ErrTxNotFound) {
+		return false, err
+	}
+
+	spends, err := s.settleSpends(tx)
+	if err != nil {
+		return false, err
+	}
+
+	if s.reverseAfterProbe != nil && s.reverseAfterProbe(txid) {
+		return false, errors.NewProcessingError("[ReverseMissing] stopped after the probe for %s", txid)
+	}
+
+	if err := s.giveBackSpends(ctx, spends, txid); err != nil {
+		return false, err
+	}
+
+	return true, nil
+}
+
 // SettleUnfinished implements utxo.UnfinishedListWriter. It settles tx's unfinished record as
 // conflicting, as main creates a block's double spend, in three writes. Each leaves a state the next
 // call carries on from:
@@ -787,12 +815,23 @@ func (s *Store) settleSpends(tx *bt.Tx) ([]*utxo.Spend, error) {
 }
 
 // giveBackSpends is step 2 of SettleUnfinished: it reverses every spend the record owns. The unspend
-// leaves an output another transaction spent as it is, and skips a parent that has no record.
+// leaves an output another transaction spent as it is, and skips a parent that has no record. A spend
+// recorded long ago (utxo.IsHistoricalSpend) is left too, as the rollback of a failed spend never
+// reverses a historical match: it may be the confirmed spend of a transaction the pruner removed.
 func (s *Store) giveBackSpends(ctx context.Context, spends []*utxo.Spend, txid chainhash.Hash) error {
 	for _, sp := range spends {
 		// An Aerospike write takes no context, so the loop checks it.
 		if err := ctx.Err(); err != nil {
 			return errors.NewStorageError("[SettleUnfinished] giving back %s's spends stopped", txid, err)
+		}
+
+		historical, err := s.historicalSpend(sp)
+		if err != nil {
+			return errors.NewStorageError("[SettleUnfinished] reading the spend height of %s:%d failed", sp.TxID, sp.Vout, err)
+		}
+
+		if historical {
+			continue
 		}
 
 		if err := s.unspendLua(ctx, sp); err != nil && !errors.Is(err, errors.ErrNotFound) && !errors.Is(err, errors.ErrTxNotFound) {
@@ -801,6 +840,35 @@ func (s *Store) giveBackSpends(ctx context.Context, spends []*utxo.Spend, txid c
 	}
 
 	return nil
+}
+
+// historicalSpend reports whether sp's output records a spend at least utxo.HistoricalSpendAge blocks
+// older than the store's block height. An output with no record or no recorded height is not.
+func (s *Store) historicalSpend(sp *utxo.Spend) (bool, error) {
+	key, err := aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySource(sp.TxID, sp.Vout, s.utxoBatchSize))
+	if err != nil {
+		return false, errors.NewProcessingError("[SettleUnfinished] key for %s:%d", sp.TxID, sp.Vout, err)
+	}
+
+	rec, aErr := s.client.Get(util.GetAerospikeReadPolicy(s.settings), key, fields.SpendHeights.String())
+	if aErr != nil {
+		if aErr.Matches(types.KEY_NOT_FOUND_ERROR) {
+			return false, nil
+		}
+
+		return false, aErr
+	}
+
+	heights, _ := rec.Bins[fields.SpendHeights.String()].([]byte)
+	offset := int(s.calculateOffsetForOutput(sp.Vout)) * spendHeightSize
+
+	if len(heights) < offset+spendHeightSize {
+		return false, nil
+	}
+
+	recorded := binary.LittleEndian.Uint32(heights[offset : offset+spendHeightSize])
+
+	return utxo.IsHistoricalSpend(recorded, recorded != 0, s.GetBlockHeight(), s.settings.GetUtxoStoreBlockHeightRetention()), nil
 }
 
 // clearSettledCreating is step 3 of SettleUnfinished: it clears the creating bin of a conflicting

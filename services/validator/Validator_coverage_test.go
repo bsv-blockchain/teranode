@@ -510,6 +510,12 @@ func (s *unfinishedListStore) ReleaseUnfinished(ctx context.Context, tx *bt.Tx, 
 	return args.Bool(0), args.Error(1)
 }
 
+func (s *unfinishedListStore) ReverseMissing(ctx context.Context, tx *bt.Tx, txid chainhash.Hash) (bool, error) {
+	args := s.Called(ctx, tx, txid)
+
+	return args.Bool(0), args.Error(1)
+}
+
 func TestValidator_ValidateInternal_CreateConflicting_TxAlreadyExists(t *testing.T) {
 	// The existing record is marked conflicting whatever its lane position, so this path reads none.
 	// An unfinished record is settled as conflicting in place, and its descendants marked; one another
@@ -1786,9 +1792,9 @@ func (s *hookedListStore) SpendInputs(ctx context.Context, tx *bt.Tx, blockHeigh
 	return s.Store.SpendInputs(ctx, tx, blockHeight, lanePos, inputs, flags)
 }
 
-// A release that deletes T before its list's outside spends land leaves them naming a missing record;
-// the list's finish of T then fails, and the fallback creates T or reverses them. While P is
-// unfinished the validator refuses T as a missing parent, so no release races a claim on P.
+// A release that deletes T before its list's outside spends land leaves them naming a missing record
+// until the list finds T gone and gives them back; the fallback then creates T or is refused again.
+// While P is unfinished the validator refuses T as a missing parent and releases nothing.
 func TestValidator_ReleaseBeforeTheListsLateWrites(t *testing.T) {
 	server := startAerospikeTestServer(t)
 	ctx := context.Background()
@@ -1878,11 +1884,10 @@ func TestValidator_ReleaseBeforeTheListsLateWrites(t *testing.T) {
 				require.Equal(t, utxo.MultiTxFailed, results[len(results)-1].Status, "%v", results[len(results)-1].Err)
 			}
 
-			if !tc.chain && !tc.frozen {
+			if !tc.chain {
 				resp, spendErr := db.GetSpend(ctx, &utxo.Spend{TxID: coins[1].TxIDChainHash(), Vout: 0})
 				require.NoError(t, spendErr)
-				require.NotNil(t, resp.SpendingData, "the late outside spend did not land")
-				require.True(t, resp.SpendingData.TxID.IsEqual(tx.TxIDChainHash()))
+				require.Nil(t, resp.SpendingData, "the list left its late spend naming the released T")
 			}
 
 			require.NoError(t, db.SetBlockState(maturedHeight, 1_000_000_000))

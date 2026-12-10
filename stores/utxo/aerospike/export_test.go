@@ -124,6 +124,12 @@ func (s *Store) SetSettleAfterStepForTest(f func(step int) bool) {
 	s.settleAfterStep = f
 }
 
+// SetReverseAfterProbeForTest installs the hook ReverseMissing runs after its probe found no record,
+// which stops it there when it answers true, and clears it when given nil.
+func (s *Store) SetReverseAfterProbeForTest(f func(txid chainhash.Hash) bool) {
+	s.reverseAfterProbe = f
+}
+
 // RollbackRequiredParentSpendsForTest runs the rollback of a failed
 // RequireParentOutputs call (the second wave of DefaultSpendAndCreateMulti, or a
 // netted list spend when listSpend is set) that wrote the given spends. rollbackNeeded

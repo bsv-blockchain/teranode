@@ -291,7 +291,7 @@ type IgnoreFlags struct {
 	// record the list leaves unfinished, where another writer can finish it on this call's spends.
 	// A failed call then reverses its spends only when the spender has no record: a refused record
 	// gives them back, settled as conflicting after a double spend (SettleRefusedUnfinished) and
-	// released after any other refusal (ReleaseRefusedUnfinished). It takes effect
+	// released after an immature, frozen or hash-mismatched input (ReleaseRefusedUnfinished). It takes effect
 	// only with RequireParentOutputs, which the netted list sets with it wherever it sets ListSpend.
 	// Stores without that write ignore it.
 	ListSpend bool
