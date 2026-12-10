@@ -67,7 +67,7 @@ func (s *Store) storesExternally(tx *bt.Tx) bool {
 // CreateUnfinished implements utxo.UnfinishedListWriter.
 func (s *Store) CreateUnfinished(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts ...utxo.CreateOption) (*meta.Data, error) {
 	if !s.UnfinishedRecordFits(tx) {
-		return nil, errors.NewProcessingError("[CreateUnfinished] %s needs more than one record", tx.TxIDChainHash())
+		return nil, errors.NewProcessingError("[CreateUnfinished] %s cannot be written unfinished: it is stored externally or needs more than one record", tx.TxIDChainHash())
 	}
 
 	return s.create(ctx, tx, blockHeight, &unfinishedCreate{}, opts...)
@@ -192,7 +192,7 @@ func (s *Store) claimOps(parent *bt.Tx, claims []utxo.PrefilledSpend, blockHeigh
 	txid := parent.TxIDChainHash()
 
 	if !s.UnfinishedRecordFits(parent) {
-		return nil, nil, nil, errors.NewProcessingError("[WriteClaims] %s needs more than one record", txid)
+		return nil, nil, nil, errors.NewProcessingError("[WriteClaims] %s cannot be written unfinished: it is stored externally or needs more than one record", txid)
 	}
 
 	key, err := aerospike.NewKey(s.namespace, s.setName, txid[:])

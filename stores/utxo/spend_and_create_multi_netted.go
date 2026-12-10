@@ -81,11 +81,13 @@ func asUnfinishedListWriter(s SpendAndCreateMultiStore) (UnfinishedListWriter, b
 const (
 	// nettedRoot has no parent in the list: one combined spend and create in the first wave.
 	nettedRoot uint8 = iota
-	// nettedChained has a parent in the list and a single record: created unfinished in the first
-	// wave, its other inputs spent in the second, finished in the third.
+	// nettedChained has a parent in the list and a record the store can write unfinished
+	// (UnfinishedRecordFits): created unfinished in the first wave, its other inputs spent in the
+	// second, finished in the third.
 	nettedChained
-	// nettedTail has a parent in the list but needs more than one record, or descends from one
-	// that does: written level by level after the third wave, as the default order writes it.
+	// nettedTail has a parent in the list but a record the store cannot write unfinished (stored
+	// externally or needing more than one record), or descends from one: written level by level
+	// after the third wave, as the default order writes it.
 	nettedTail
 )
 
@@ -109,8 +111,8 @@ const (
 // chained create that finds a record already there (a repeat of a list that stopped part-way, or a
 // record another path wrote) makes the chained part of the list go level by level instead, with
 // every input spent: a parent is finished at its level before its children spend it. A transaction
-// that needs more than one record, and its descendants, are written level by level after the third
-// wave.
+// whose record cannot be written unfinished (stored externally or needing more than one record), and
+// its descendants, are written level by level after the third wave.
 func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedListWriter, widths SpendAndCreateMultiWidths, txs []*bt.Tx,
 	list *SpendAndCreateMultiList, blockHeight uint32, items *listItems) ([]SpendAndCreateMultiResult, error) {
 	txids, parentsInList := list.TxIDs, list.ParentsInList
