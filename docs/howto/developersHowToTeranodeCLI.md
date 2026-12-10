@@ -374,7 +374,8 @@ SETTINGS_CONTEXT=dev.[YOUR_CONTEXT] ./teranode-cli trim-external-txs [--workers 
 Aerospike UTXO store only. It converts the full transaction files (`.tx`) in the external blob
 store into outputs-only files (`.outputs`), for transactions mined only on blocks at or below the
 highest hardcoded checkpoint the stored best chain holds. `utxostore_trimExternalBelowCheckpoint`
-affects new creates only; this command is the backfill. A transaction with more than 1,024 inputs
+affects new creates only, and not a create that runs create-first (`utxostore_useCreateFirstOrder`),
+which keeps `.tx`; this command is the backfill for both. A transaction with more than 1,024 inputs
 keeps no parent references: its record gets the marker `utxostore_skipTxBodyBelowCheckpoint` writes.
 `--help` lists the records it skips.
 
