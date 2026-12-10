@@ -1351,8 +1351,8 @@ func TestSendSubtreeNotification(t *testing.T) {
 			announces bool
 		}{
 			{name: "only peer 40 blocks ahead", registry: registryWith(ahead), announces: false},
-			{name: "peer at the lag limit", registry: registryWith(testPeer{height: tip + subtreeAnnounceMaxLag, connected: true}), announces: true},
-			{name: "peer one past the lag limit", registry: registryWith(testPeer{height: tip + subtreeAnnounceMaxLag + 1, connected: true}), announces: false},
+			{name: "peer 3 blocks ahead", registry: registryWith(testPeer{height: tip + 3, connected: true}), announces: true},
+			{name: "peer 4 blocks ahead", registry: registryWith(testPeer{height: tip + 4, connected: true}), announces: false},
 			{name: "two of three peers ahead", registry: registryWith(ahead, ahead, level), announces: false},
 			{name: "one of two peers ahead", registry: registryWith(ahead, level), announces: true},
 			{name: "peer ahead but not connected", registry: registryWith(testPeer{height: tip + 40}), announces: true},
