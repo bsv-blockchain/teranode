@@ -45,8 +45,10 @@ marker a record-less spender leaves, the conversion's marker for a spender prune
 or a frozen output), page records with a position, without one, or with
 a value that is not a position, and slot moves still owed. A page's position is compared with
 its master's. A page whose master holds another position, or holds none, is a fault; a page whose
-master is gone is counted apart and is not a fault. On both stores, a master or a sampled parent
-that cannot be read is counted as INCOMPLETE and the scan goes on. A record whose inputs cannot
+master is gone is counted apart and is not a fault. A page's master that cannot be read is counted
+as INCOMPLETE and the scan goes on; so is a sampled parent that cannot be read, on either store. On
+utxoset, sampling stops after the first parent read that fails, since a timed-out lookup may be
+waiting on the scan's own table lock. A record whose inputs cannot
 be read has its copy counted as malformed, a fault, and the scan goes on. On utxoset it also counts the unspent outputs and spend
 journal rows that hold their creator's position, and checks each valid one that names its
 creator's block against that block, or for a coinbase in lane 254 against the block its position

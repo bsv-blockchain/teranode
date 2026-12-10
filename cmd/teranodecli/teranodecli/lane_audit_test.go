@@ -184,7 +184,6 @@ func TestLaneAuditIsDispatched(t *testing.T) {
 	require.Contains(t, out, "writes none of its records")
 }
 
-// The command reads only an Aerospike or utxoset store, and checks its flags before it opens anything.
 // The Aerospike scan reads with the store's configured read policy.
 func TestLaneAuditAerospikeOptions(t *testing.T) {
 	tSettings := test.CreateBaseTestSettings(t)
@@ -195,6 +194,7 @@ func TestLaneAuditAerospikeOptions(t *testing.T) {
 	require.Equal(t, []int{0, 1}, opts.Partitions)
 }
 
+// The command reads only an Aerospike or utxoset store, and checks its flags before it opens anything.
 func TestLaneAuditRefusesBeforeOpening(t *testing.T) {
 	restore := newLaneAuditBlockchainStore
 	t.Cleanup(func() { newLaneAuditBlockchainStore = restore })

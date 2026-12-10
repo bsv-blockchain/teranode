@@ -76,6 +76,10 @@ func ParseInputReferencesFromExtendedTx(reader io.Reader) ([]*bt.Input, error) {
 		if _, err := scriptLenVarInt.ReadFrom(reader); err != nil {
 			return nil, errors.NewProcessingError("failed to read script length for input %d/%d", i, inputCount, err)
 		}
+		if scriptLenVarInt > math.MaxInt64 {
+			return nil, errors.NewProcessingError("script length %d of input %d/%d is too large", uint64(scriptLenVarInt), i, inputCount)
+		}
+
 		if _, err := io.CopyN(io.Discard, reader, int64(scriptLenVarInt)); err != nil {
 			return nil, errors.NewProcessingError("failed to skip script for input %d/%d", i, inputCount, err)
 		}
@@ -95,6 +99,10 @@ func ParseInputReferencesFromExtendedTx(reader io.Reader) ([]*bt.Input, error) {
 		if _, err := prevScriptLenVarInt.ReadFrom(reader); err != nil {
 			return nil, errors.NewProcessingError("failed to read previous script length for input %d/%d", i, inputCount, err)
 		}
+		if prevScriptLenVarInt > math.MaxInt64 {
+			return nil, errors.NewProcessingError("previous script length %d of input %d/%d is too large", uint64(prevScriptLenVarInt), i, inputCount)
+		}
+
 		if _, err := io.CopyN(io.Discard, reader, int64(prevScriptLenVarInt)); err != nil {
 			return nil, errors.NewProcessingError("failed to skip previous script for input %d/%d", i, inputCount, err)
 		}

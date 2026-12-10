@@ -67,6 +67,19 @@ func TestParseInputReferencesFromExtendedTx(t *testing.T) {
 		}
 	})
 
+	// A script length past int64 would skip nothing and leave the parser misaligned, so it is refused.
+	t.Run("script length too large", func(t *testing.T) {
+		tooLong := []byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}
+		input := append([]byte{1}, make([]byte, 36)...)
+		for name, tx := range map[string][]byte{
+			"unlocking": append(append([]byte{}, input...), tooLong...),
+			"previous":  append(append(append([]byte{}, input...), 0, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0), tooLong...),
+		} {
+			_, err := ParseInputReferencesFromExtendedTx(bytes.NewReader(append([]byte{1, 0, 0, 0, 0, 0, 0, 0, 0, 0xEF}, tx...)))
+			require.ErrorContains(t, err, "too large", name)
+		}
+	})
+
 	t.Run("empty reader", func(t *testing.T) {
 		_, err := ParseInputReferencesFromExtendedTx(bytes.NewReader(nil))
 		require.Error(t, err)
