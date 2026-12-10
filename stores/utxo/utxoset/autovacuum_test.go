@@ -37,15 +37,9 @@ func TestAutovacuumThresholdIsSizedToTheIndex(t *testing.T) {
 		"dead rows scale with block production, not with table size")
 }
 
-// TestIdentityPartitionsCarryTheReclaimerSizedAutovacuum. The identity table shipped with no
-// storage parameters at all, so it vacuumed at the default 20 percent dead-tuple threshold with
-// default throttling. With the reclaimer deleting several hundred thousand rows a minute that
-// is a pass every twenty minutes or so per partition, each a full scan of its primary key, and
-// between passes the key drifts toward the measured 2x bloat plateau. The UTXO table's block
-// applies here for the same reason it applies there.
-//
-// fillfactor 90 leaves room on each page for the two-phase-commit release's new row version, so
-// the release stays a HOT update with no index entry. The ALTER brings an existing database to it.
+// TestIdentityPartitionsCarryTheReclaimerSizedAutovacuum: the identity partitions get the UTXO
+// table's autovacuum block and fillfactor 90, and the ALTER at every open restores them, because
+// the reclaimer's deletes and the release's rewrites would otherwise bloat the primary key.
 func TestIdentityPartitionsCarryTheReclaimerSizedAutovacuum(t *testing.T) {
 	parallelOnOwnDatabase(t)
 

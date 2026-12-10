@@ -664,8 +664,9 @@ CREATE INDEX IF NOT EXISTS utxo_p%[1]d_ukey ON utxo_p%[1]d (ukey);
 -- database converge; SET is catalog-only.
 --
 -- fillfactor is 90 for the UTXO partitions' reason: the two-phase-commit release rewrites each
--- mempool row's flags once, and the page slack keeps that a HOT update, with no entry in the
--- primary key or the off-chain index. It governs only where new rows go, so an existing database
+-- mempool row's flags once, and the page slack gives the new row version room on its own page,
+-- so the update can be HOT, with no new entry in the primary key or the off-chain index, while
+-- that room lasts. It governs only where new rows go, so an existing database
 -- reaches it as its rows turn over: the stamp deletes each mined row, and inserts refill the
 -- freed space only to 90 percent. Pages full of older rows stay full until those rows go.
 CREATE TABLE IF NOT EXISTS tx_ident_l%[1]d PARTITION OF tx_ident FOR VALUES IN (%[1]d)

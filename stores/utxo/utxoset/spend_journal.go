@@ -60,13 +60,15 @@ const MinSpendJournalRetentionBlocks = 100
 // spend when the caller's mask honours the lock and the parent's identity row carries it: one
 // primary-key probe of tx_ident per input, short-circuited when the caller ignores locks.
 //
-// It reads the identity row without a row lock, and that is safe because the bit there only goes
-// from set to clear after the create, so a stale read can only refuse a spend the release has just
-// allowed. If the release commits before the miss classifier's later snapshot, the classifier finds
-// an eligible coin and returns its "appeared after the spend's snapshot" storage error, as the same
-// race with the coin's own lock bit did before. A lock taken later, the conflict re-lock in utxo.ProcessConflicting, goes through
-// SetLocked(true), which still marks the coins (setLockedSQL), and the delete meets that under the
-// coin's row lock: the spend waits for the lock and is refused, or the lock waits for the spend.
+// It reads the identity row without a row lock. The create sets the bit in the statement that
+// inserts the coins, so no spend sees the coins without it. A release clears it, and a stale read
+// of a release can only refuse a spend the release has just allowed. If the release commits before
+// the miss classifier's later snapshot, the classifier finds an eligible coin and returns its
+// "appeared after the spend's snapshot" storage error, as the same race with the coin's own lock
+// bit did before. A lock taken later, such as the conflict re-lock in utxo.ProcessConflicting,
+// goes through SetLocked(true), which sets the identity bit again and also marks the coins
+// (setLockedSQL). The delete meets that mark under the coin's row lock: the spend waits for the
+// lock and is refused, or the lock waits for the spend.
 //
 // The mask test is written < 1 rather than = 0 for the reason spendJournalSQL gives.
 var identLockedClause = "       AND ((k.mask & " + strconv.Itoa(int(FlagLocked)) + "::smallint) < 1 OR NOT EXISTS (\n" +
