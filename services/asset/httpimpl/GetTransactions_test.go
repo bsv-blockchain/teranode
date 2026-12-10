@@ -201,7 +201,7 @@ func setSubtreeRoute(c echo.Context, hash *chainhash.Hash) {
 }
 
 // mockSubtreeWithoutData models a subtree whose .subtreeData is not stored yet,
-// which is what peer catchup meets on a live subtree: GetSubtreeTransactions
+// which is what peer catchup typically meets on a live subtree: GetSubtreeTransactions
 // fails, so every hash falls through to the GetTransaction store lookup, and
 // members are the node hashes the membership check streams from the subtree.
 func mockSubtreeWithoutData(mockRepo *repository.Mock, members ...chainhash.Hash) {
@@ -504,11 +504,8 @@ func TestGetTransactionsResponseByteBudgetFloor(t *testing.T) {
 	require.Equal(t, http.StatusOK, responseRecorder.Code)
 }
 
-// TestGetTransactionsRejectsDuplicateTxids covers one txid repeated up to the
-// record cap. Each repeat used to expand into its own copy of the transaction,
-// so a 32-byte record bought a full transaction of response, held in memory.
-// Honest catchup never sends a txid twice in a batch: checkSubtreeDuplicates
-// rejects such a subtree before its missing transactions are fetched.
+// TestGetTransactionsRejectsDuplicateTxids pins that a txid repeated in a batch,
+// up to the record cap, is refused with 400 before any permit or lookup.
 func TestGetTransactionsRejectsDuplicateTxids(t *testing.T) {
 	initPrometheusMetrics()
 
@@ -549,10 +546,9 @@ func TestGetTransactionsRejectsDuplicateTxids(t *testing.T) {
 	}
 }
 
-// TestGetTransactionsServesOnlySubtreeMembers covers txids that are not in the
-// subtree the path names. The route used to answer any transaction the node
-// stores, so a batch of distinct large transactions from anywhere bought the
-// same response as one repeated txid.
+// TestGetTransactionsServesOnlySubtreeMembers pins that a txid outside the named
+// subtree is refused with 404 before the store lookup, and that the node-hash
+// scan fails closed (503, 404, 500) and stops early.
 func TestGetTransactionsServesOnlySubtreeMembers(t *testing.T) {
 	initPrometheusMetrics()
 
@@ -1037,10 +1033,9 @@ func TestTxSizeMatchesResponseBytes(t *testing.T) {
 	require.Equal(t, len(tx.Bytes()), tx.Size())
 }
 
-// TestGetTransactionsSubtreeMembershipRealRepository runs the membership check
-// against a real repository: a validated subtree with no .subtreeData (a live
-// subtree), and a UTXO store holding tx1 and tx2, of which only tx1 is in the
-// subtree.
+// TestGetTransactionsSubtreeMembershipRealRepository pins the membership check
+// against a real repository: with no .subtreeData, tx1 (in the subtree) is
+// served and tx2 (stored, not in the subtree) is refused.
 func TestGetTransactionsSubtreeMembershipRealRepository(t *testing.T) {
 	initPrometheusMetrics()
 

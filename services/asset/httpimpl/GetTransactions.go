@@ -70,6 +70,10 @@ import (
 //
 //   - Repository errors
 //
+//   - 503 Service Unavailable, with Retry-After:
+//
+//   - asset_subtreeStreamConcurrency is exhausted for the membership check
+//
 // Performance:
 //   - Concurrent transaction retrieval (up to 1024 goroutines)
 //   - The response buffer is sized from the serialized transactions, not from
@@ -409,12 +413,14 @@ func uniqueBatchHashes(hashes []chainhash.Hash) (map[chainhash.Hash]struct{}, er
 // has been seen, deleting from pending as it goes; memory stays at the size of
 // the request, not of the subtree. An empty pending reads nothing.
 //
-// It runs whenever the subtree data does not answer a requested hash, which on a
-// live subtree is every hash: .subtreeData is only written once the subtree is
-// in a block. GetSubtreeNodeHashesReader takes an asset_subtreeStreamConcurrency
-// permit (unlimited by default) for the read; the read is paced by the subtree
-// store, not by the client. A permit that cannot be had is a 503 with
-// Retry-After, which the catchup client retries instead of blaming the peer.
+// It runs whenever the subtree data does not answer a requested hash. A live
+// subtree usually has no .subtreeData until it is mined or a peer has fetched
+// /subtree_data for it, so there it is usually every hash.
+// GetSubtreeNodeHashesReader takes an asset_subtreeStreamConcurrency permit
+// (unlimited by default) for the read; the read is paced by the subtree store,
+// not by the client. A permit that cannot be had is a 503 with Retry-After. The
+// catchup client retries it up to 6 times and reports this peer through
+// publishInvalidSubtree if it is still exhausted.
 func (h *HTTP) requireSubtreeMembers(ctx context.Context, c echo.Context, subtreeHash *chainhash.Hash, pending map[chainhash.Hash]struct{}) error {
 	if len(pending) == 0 {
 		return nil

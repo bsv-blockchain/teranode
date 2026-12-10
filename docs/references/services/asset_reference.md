@@ -554,7 +554,7 @@ Error responses include a JSON object with an error message:
     - Purpose: Batch retrieve multiple transactions for a subtree
     - Request Body: Concatenated 32-byte transaction hashes, each a transaction of the subtree, none repeated
     - Returns: Concatenated transactions (binary), in request order
-    - Errors: 400 for a repeated hash, 404 for a hash not in the subtree
+    - Errors: 400 for a repeated hash, 404 for a hash not in the subtree, 503 with Retry-After when `asset_subtreeStreamConcurrency` is exhausted
 
 - **GET `/api/v1/txmeta/:hash/json`**
     - Purpose: Get transaction metadata
