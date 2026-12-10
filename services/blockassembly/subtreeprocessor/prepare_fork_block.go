@@ -5,6 +5,7 @@ import (
 	"runtime"
 	"slices"
 	"sync/atomic"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
@@ -62,6 +63,13 @@ type retiredForkSet struct {
 	gcCycle   uint64
 	recorded  bool
 }
+
+// retiredBuildWait is how long a reorg waits for the builders of discarded sets to end. A cancelled
+// builder ends after the read it is in, which takes well under a second from a healthy store; one stuck
+// in a read that ignores its context must not stall the reorg, which declines the fast path instead.
+// The slow path it runs costs seconds on a large block, so five seconds more is the most a stuck
+// builder adds. A variable so a test can shorten it.
+var retiredBuildWait = 5 * time.Second
 
 // forkPrepareWorkers is how many workers a prepare for a fork builds with: a quarter of the cores,
 // so intake keeps the rest while a set of up to a billion hashes is built. Go has no priorities, so
@@ -776,15 +784,15 @@ func (stp *SubtreeProcessor) releaseForkPrepared() {
 // takePreparedForkSet returns the set prepared for exactly these blocks, in this order, with these
 // subtree lists, if it is built and the tip is still the one it was prepared against. A set that
 // is still being built is not used: it runs on a quarter of the cores and the reorg's own build
-// runs on all of them, so its build is cancelled, and ended, instead. The wait for that end has no
-// limit. A cancel stops only the work that checks the context: a subtree already opened is still
+// runs on all of them, so its build is cancelled, and ended, instead. The wait for that end is bounded
+// by retiredBuildWait. A cancel stops only the work that checks the context: a subtree already opened is still
 // read, checked and inserted, depending on the store, and the set can still be frozen. Every
 // prepared set is let go, taken or not, and a set for other blocks is ended the same way, so the
 // reorg can also wait on the build of a set it does not need. The fourth return value
 // bounds a discarded set's allocation, which can remain in the heap until GC after cancellation.
 // The fifth return value identifies the retirements admission must charge after this take.
 func (stp *SubtreeProcessor) takePreparedForkSet(blocks []*model.Block) (*SortedHashSet, []chainhash.Hash, bool, uint64, uint64) {
-	taken, discarded, retiredSnapshot := stp.takePreparedFork(blocks)
+	taken, discarded, retiredSnapshot, _ := stp.takePreparedFork(blocks)
 	if taken == nil {
 		return nil, nil, false, discarded, retiredSnapshot
 	}
@@ -792,8 +800,10 @@ func (stp *SubtreeProcessor) takePreparedForkSet(blocks []*model.Block) (*Sorted
 	return taken.txMap, taken.conflicting, true, discarded, retiredSnapshot
 }
 
-// takePreparedFork is takePreparedForkSet that returns the entry, nil when there is none to use.
-func (stp *SubtreeProcessor) takePreparedFork(blocks []*model.Block) (*forkPrepared, uint64, uint64) {
+// takePreparedFork is takePreparedForkSet that returns the entry, nil when there is none to use. The wait
+// for the retired builders ends after retiredBuildWait: the error is then set, nothing is returned for
+// use, and the retired sets stay charged.
+func (stp *SubtreeProcessor) takePreparedFork(blocks []*model.Block) (*forkPrepared, uint64, uint64, error) {
 	gcCycle := reorgGCCycles()
 
 	// Every entry leaves the slot for the retired list under one lock, so the gate of a fork hint that
@@ -858,14 +868,25 @@ func (stp *SubtreeProcessor) takePreparedFork(blocks []*model.Block) (*forkPrepa
 		skip = taken.charge
 	}
 
-	// the processor waits with no limit: every retired builder is cancelled, so its own gate wait ends
-	retiredBytes, _ := stp.retiredForkBytes(context.Background(), gcCycle, skip)
-
-	if !usable {
-		return nil, retiredBytes, retiredSnapshot
+	// every retired builder is cancelled, so its own gate wait ends; one stuck in a read is not waited for
+	retiredBytes, err := stp.retiredForkBytesWithin(gcCycle, skip)
+	if err != nil {
+		return nil, 0, retiredSnapshot, err
 	}
 
-	return taken, retiredBytes, retiredSnapshot
+	if !usable {
+		return nil, retiredBytes, retiredSnapshot, nil
+	}
+
+	return taken, retiredBytes, retiredSnapshot, nil
+}
+
+// retiredForkBytesWithin is retiredForkBytes that gives up after retiredBuildWait.
+func (stp *SubtreeProcessor) retiredForkBytesWithin(sampleCycle uint64, skip *forkCharge) (uint64, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), retiredBuildWait)
+	defer cancel()
+
+	return stp.retiredForkBytes(ctx, sampleCycle, skip)
 }
 
 // matches reports whether e was prepared for exactly these blocks and subtree lists.

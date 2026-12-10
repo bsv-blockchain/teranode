@@ -958,6 +958,79 @@ func TestReorgFastPath_LetsGoOfThePreparedSetsWhenItDeclines(t *testing.T) {
 	}
 }
 
+// A retired builder that does not end within retiredBuildWait makes the reorg decline the fast path, not
+// wait for it; its charge stays for the gates after. One that ends within the bound costs no decline.
+func TestReorgFastPath_RetiredBuilderBoundsTheWait(t *testing.T) {
+	old := retiredBuildWait
+	defer func() { retiredBuildWait = old }()
+
+	// a builder is released well after the bound, so a reorg that waits for it fails by assertion, not by hanging
+	const release = 2 * time.Second
+
+	retire := func(sc *reorgScenario, after time.Duration) chan struct{} {
+		done := make(chan struct{})
+		timer := time.AfterFunc(after, func() { close(done) })
+
+		t.Cleanup(func() { timer.Stop() })
+
+		sc.stp.preparedMu.Lock()
+		sc.stp.retireForkLocked(&forkPrepared{charge: &forkCharge{done: done, txCount: 8}})
+		sc.stp.preparedMu.Unlock()
+
+		return done
+	}
+
+	t.Run("a builder that does not end", func(t *testing.T) {
+		retiredBuildWait = 50 * time.Millisecond
+
+		var scenarios []*reorgScenario
+
+		requireDeclinedLikeSlow(t, smallScenarioConfig(), func(sc *reorgScenario) {
+			retire(sc, release)
+
+			scenarios = append(scenarios, sc)
+		}, "retired_build_running")
+
+		// the decline kept the charge, which the gates after it still see
+		require.Len(t, scenarios[1].stp.retiredFork, 1)
+		require.Equal(t, uint64(8), scenarios[1].stp.retiredFork[0].charge.txCount)
+	})
+
+	t.Run("a decline before the take does not wait for it either", func(t *testing.T) {
+		retiredBuildWait = 50 * time.Millisecond
+
+		cfg := smallScenarioConfig()
+		cfg.duplicateInPending = 4
+
+		sc := newReorgScenario(t, cfg)
+		done := retire(sc, release)
+
+		before := readFastPathCounts()
+		result, err := sc.stp.reorgInPlace(t.Context(), []*model.Block{sc.lost}, sc.forward, nil)
+		require.NoError(t, err)
+		require.Nil(t, result)
+		require.Equal(t, []string{"tx_map_length"}, readFastPathCounts().declinedSince(before))
+
+		select {
+		case <-done:
+			require.FailNow(t, "the decline waited for the builder")
+		default:
+		}
+	})
+
+	t.Run("a builder that ends within the bound", func(t *testing.T) {
+		retiredBuildWait = time.Minute
+
+		sc := newReorgScenario(t, smallScenarioConfig())
+		retire(sc, 50*time.Millisecond)
+
+		var rec fastPathRun
+
+		require.NoError(t, recordingFastPath(&rec)(t, sc))
+		require.True(t, rec.applied, "declined: %v", rec.reasons)
+	})
+}
+
 // The memory gate charges the winners' set whether the fast path builds it or takes a prepared one: the
 // live figure is the heap the last GC found, which need not include a set built since.
 func TestReorgFastPath_MemoryGateChargesAPreparedSetToo(t *testing.T) {
