@@ -3,7 +3,6 @@ package blockvalidation
 import (
 	"context"
 	"sync"
-	"sync/atomic"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/model"
@@ -30,22 +29,28 @@ var queuedSubtreeFileTypes = []fileformat.FileType{
 }
 
 // queuedSubtreeKeep is a queued block's delete-at height, 0 until the best height could be read,
-// and its subtrees still to keep.
+// its subtrees still to keep, and the generation of the entry it was read from (0 for none).
 type queuedSubtreeKeep struct {
 	dah      uint32
 	subtrees []chainhash.Hash
+	gen      uint64
 }
 
-// queuedSubtreeKeeps holds, by block hash, the queued blocks with subtrees still to keep. Its zero
-// value is ready to use.
+// queuedSubtreeKeeps holds, by block hash, the queued blocks with subtrees still to keep, and the
+// state of the background pass that retries them. Its zero value is ready to use.
 type queuedSubtreeKeeps struct {
-	mu       sync.Mutex
-	blocks   map[chainhash.Hash]queuedSubtreeKeep
-	retrying atomic.Bool
+	mu      sync.Mutex
+	blocks  map[chainhash.Hash]queuedSubtreeKeep
+	lastGen uint64
+
+	// running is set while a background pass runs; dirty asks it for one more pass.
+	running bool
+	dirty   bool
 }
 
-// set records the block's subtrees still to keep, and forgets the block when there are none.
-func (k *queuedSubtreeKeeps) set(blockHash chainhash.Hash, keep queuedSubtreeKeep) {
+// record stores a newly queued block's subtrees still to keep, as a new generation, and forgets
+// the block when there are none.
+func (k *queuedSubtreeKeeps) record(blockHash chainhash.Hash, keep queuedSubtreeKeep) {
 	k.mu.Lock()
 	defer k.mu.Unlock()
 
@@ -57,6 +62,28 @@ func (k *queuedSubtreeKeeps) set(blockHash chainhash.Hash, keep queuedSubtreeKee
 
 	if k.blocks == nil {
 		k.blocks = make(map[chainhash.Hash]queuedSubtreeKeep)
+	}
+
+	k.lastGen++
+	keep.gen = k.lastGen
+	k.blocks[blockHash] = keep
+}
+
+// update replaces the entry keep was read from, or forgets it when keep has no subtrees left. An
+// entry recorded since, by the block being queued again, is left alone.
+func (k *queuedSubtreeKeeps) update(blockHash chainhash.Hash, keep queuedSubtreeKeep) {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+
+	current, ok := k.blocks[blockHash]
+	if !ok || current.gen != keep.gen {
+		return
+	}
+
+	if len(keep.subtrees) == 0 {
+		delete(k.blocks, blockHash)
+
+		return
 	}
 
 	k.blocks[blockHash] = keep
@@ -72,6 +99,47 @@ func (k *queuedSubtreeKeeps) snapshot() map[chainhash.Hash]queuedSubtreeKeep {
 	}
 
 	return blocks
+}
+
+// requestPass asks for a background pass. It reports whether the caller must start one: false when
+// a pass is running, which then runs once more.
+func (k *queuedSubtreeKeeps) requestPass() bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+
+	k.dirty = true
+
+	if k.running {
+		return false
+	}
+
+	k.running = true
+
+	return true
+}
+
+// nextPass reports whether the running pass must go round again, and ends it when not.
+func (k *queuedSubtreeKeeps) nextPass() bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+
+	if !k.dirty {
+		k.running = false
+
+		return false
+	}
+
+	k.dirty = false
+
+	return true
+}
+
+// idle reports whether no background pass is running.
+func (k *queuedSubtreeKeeps) idle() bool {
+	k.mu.Lock()
+	defer k.mu.Unlock()
+
+	return !k.running
 }
 
 // keepQueuedBlockSubtrees runs once a block is queued. It moves the deletion of the block's subtree
@@ -104,7 +172,7 @@ func (u *Server) keepQueuedSubtrees(ctx context.Context, blockHash *chainhash.Ha
 		bestHeight, _, err := u.blockchainClient.GetBestHeightAndTime(ctx)
 		if err != nil {
 			u.logger.Warnf("[keepQueuedBlockSubtrees][%s] could not keep the queued block's subtree files yet: failed to get the best height: %v", blockHash.String(), err)
-			u.queuedKeeps.set(*blockHash, keep)
+			u.saveQueuedKeep(*blockHash, keep)
 
 			return
 		}
@@ -113,7 +181,18 @@ func (u *Server) keepQueuedSubtrees(ctx context.Context, blockHash *chainhash.Ha
 	}
 
 	keep.subtrees = u.keepSubtreeFilesUntil(ctx, blockHash, keep.subtrees, keep.dah)
-	u.queuedKeeps.set(*blockHash, keep)
+	u.saveQueuedKeep(*blockHash, keep)
+}
+
+// saveQueuedKeep records a newly queued block's keep, or updates the entry a retry read it from.
+func (u *Server) saveQueuedKeep(blockHash chainhash.Hash, keep queuedSubtreeKeep) {
+	if keep.gen == 0 {
+		u.queuedKeeps.record(blockHash, keep)
+
+		return
+	}
+
+	u.queuedKeeps.update(blockHash, keep)
 }
 
 // queueReach is the highest height a queued block can have: the best height plus every queued
@@ -133,20 +212,19 @@ func (u *Server) queueReach(bestHeight uint32) uint32 {
 	return uint32(reach) // #nosec G115 -- capped to the uint32 range above
 }
 
-// retryQueuedSubtreeKeepsInBackground starts retryQueuedSubtreeKeeps unless one is already
-// running, so a block's validation never waits on it. A skipped run is made up by the next one.
+// retryQueuedSubtreeKeepsInBackground asks for a background pass of retryQueuedSubtreeKeeps, so a
+// block's validation never waits on it. A request made while a pass runs makes it run once more.
 func (u *Server) retryQueuedSubtreeKeepsInBackground() {
-	if u.subtreeStore == nil || !u.queuedKeeps.retrying.CompareAndSwap(false, true) {
+	if u.subtreeStore == nil || !u.queuedKeeps.requestPass() {
 		return
 	}
 
 	go func() {
-		defer u.queuedKeeps.retrying.Store(false)
-
-		ctx, cancel := context.WithTimeout(context.Background(), keepSubtreeFilesTimeout)
-		defer cancel()
-
-		u.retryQueuedSubtreeKeeps(ctx)
+		for u.queuedKeeps.nextPass() {
+			ctx, cancel := context.WithTimeout(context.Background(), keepSubtreeFilesTimeout)
+			u.retryQueuedSubtreeKeeps(ctx)
+			cancel()
+		}
 	}()
 }
 
@@ -155,14 +233,20 @@ func (u *Server) retryQueuedSubtreeKeepsInBackground() {
 // validated.
 func (u *Server) retryQueuedSubtreeKeeps(ctx context.Context) {
 	for blockHash, keep := range u.queuedKeeps.snapshot() {
-		if !u.isBlockInFlight(&blockHash) {
-			u.queuedKeeps.set(blockHash, queuedSubtreeKeep{})
-
-			continue
-		}
-
-		u.keepQueuedSubtrees(ctx, &blockHash, keep)
+		u.retryQueuedKeep(ctx, blockHash, keep)
 	}
+}
+
+// retryQueuedKeep retries one block's entry as a pass read it, and forgets it if the block is no
+// longer in flight. An entry recorded since, by the block being queued again, is left alone.
+func (u *Server) retryQueuedKeep(ctx context.Context, blockHash chainhash.Hash, keep queuedSubtreeKeep) {
+	if !u.isBlockInFlight(&blockHash) {
+		u.queuedKeeps.update(blockHash, queuedSubtreeKeep{gen: keep.gen})
+
+		return
+	}
+
+	u.keepQueuedSubtrees(ctx, &blockHash, keep)
 }
 
 // keepSubtreeFilesUntil moves the deletion of each subtree's files to dah, extend-only, so a later

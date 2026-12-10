@@ -116,7 +116,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 
 				// The retry runs in the background; it is done once it has nothing left to keep.
 				require.Eventually(t, func() bool {
-					return len(s.queuedKeeps.snapshot()) == 0 && !s.queuedKeeps.retrying.Load()
+					return len(s.queuedKeeps.snapshot()) == 0 && s.queuedKeeps.idle()
 				}, 10*time.Second, 10*time.Millisecond)
 			}
 
@@ -148,6 +148,57 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 			require.Empty(t, due, "the pruner must not delete a queued block's subtree files before the node reaches it")
 		})
 	}
+}
+
+// TestQueuedSubtreeKeepsBookkeeping pins the two orders the background pass races with: a block
+// queued again while a pass holds its old entry, and a pass asked for while one is running.
+func TestQueuedSubtreeKeepsBookkeeping(t *testing.T) {
+	blockHash := chainhash.HashH([]byte("a queued block"))
+	subtreeHash := chainhash.HashH([]byte("its subtree"))
+
+	t.Run("a pass that read an old entry leaves a newer one alone", func(t *testing.T) {
+		var keeps queuedSubtreeKeeps
+
+		keeps.record(blockHash, queuedSubtreeKeep{dah: 431, subtrees: []chainhash.Hash{subtreeHash}})
+		old := keeps.snapshot()[blockHash]
+
+		// The block leaves the queue and is queued again before the pass writes back.
+		keeps.record(blockHash, queuedSubtreeKeep{subtrees: []chainhash.Hash{subtreeHash}})
+
+		keeps.update(blockHash, queuedSubtreeKeep{gen: old.gen})
+		require.Contains(t, keeps.snapshot(), blockHash, "forgetting the old entry must not drop the new one")
+
+		keeps.update(blockHash, queuedSubtreeKeep{dah: 999, subtrees: []chainhash.Hash{subtreeHash}, gen: old.gen})
+		require.Zero(t, keeps.snapshot()[blockHash].dah, "updating the old entry must not overwrite the new one")
+	})
+
+	t.Run("a pass that finds the block gone leaves its newer entry alone", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		s, _, _ := newProcessBlockFoundHarness(ctx, t)
+
+		s.queuedKeeps.record(blockHash, queuedSubtreeKeep{dah: 431, subtrees: []chainhash.Hash{subtreeHash}})
+		old := s.queuedKeeps.snapshot()[blockHash]
+
+		// The block is queued again, recording a new entry, after the pass took its snapshot.
+		s.queuedKeeps.record(blockHash, queuedSubtreeKeep{subtrees: []chainhash.Hash{subtreeHash}})
+
+		require.False(t, s.isBlockInFlight(&blockHash), "setup: the pass must see the block as gone")
+		s.retryQueuedKeep(ctx, blockHash, old)
+		require.Contains(t, s.queuedKeeps.snapshot(), blockHash)
+	})
+
+	t.Run("a pass asked for while one runs runs once more", func(t *testing.T) {
+		var keeps queuedSubtreeKeeps
+
+		require.True(t, keeps.requestPass(), "the first request starts a pass")
+		require.True(t, keeps.nextPass())
+		require.False(t, keeps.requestPass(), "a request while it runs starts nothing new")
+		require.True(t, keeps.nextPass(), "the running pass goes round again for it")
+		require.False(t, keeps.nextPass())
+		require.True(t, keeps.idle())
+	})
 }
 
 // failingBestHeightClient fails as many best-height reads as failures holds, then answers.
