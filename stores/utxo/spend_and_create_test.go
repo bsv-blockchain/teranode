@@ -4632,6 +4632,7 @@ func TestSequentialSpendAndCreateAdoptsTheFirstInputsLanePosition(t *testing.T) 
 		for name, tc := range map[string]struct {
 			finalizeErr error
 			spendErr    error
+			declined    bool
 			record      uint64
 			want        func(lost, wrote *Spend) [][]SlotLaneRewrite
 		}{
@@ -4644,6 +4645,10 @@ func TestSequentialSpendAndCreateAdoptsTheFirstInputsLanePosition(t *testing.T) 
 					return [][]SlotLaneRewrite{{{Spend: lost, From: other, To: proposed}}}
 				}},
 			"an input waits for its parent": {spendErr: locked, record: proposed,
+				want: func(lost, _ *Spend) [][]SlotLaneRewrite {
+					return [][]SlotLaneRewrite{{{Spend: lost, From: other, To: proposed}}}
+				}},
+			"a rollback that does not begin": {spendErr: errors.NewUtxoSpentError(chainhash.Hash{1}, 0, chainhash.Hash{2}, nil), declined: true, record: proposed,
 				want: func(lost, _ *Spend) [][]SlotLaneRewrite {
 					return [][]SlotLaneRewrite{{{Spend: lost, From: other, To: proposed}}}
 				}},
@@ -4663,6 +4668,7 @@ func TestSequentialSpendAndCreateAdoptsTheFirstInputsLanePosition(t *testing.T) 
 			if tc.spendErr != nil {
 				wrote.Err = tc.spendErr
 				c.spendErr = tc.spendErr
+				c.beginDeclined = tc.declined
 			}
 
 			_, _, err = SequentialSpendAndCreate(context.Background(), ulogger.TestLogger{}, c, tx, 100, true)

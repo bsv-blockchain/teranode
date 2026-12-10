@@ -1805,6 +1805,8 @@ func sequentialCreateFirst(ctx context.Context, logger ulogger.Logger, s Sequent
 		if !ended {
 			// The rollback did not begin: a roll-forward of this attempt may have finalized the
 			// record, which then carries the position.
+			followRecord(false)
+
 			return nil, spends, err
 		}
 
