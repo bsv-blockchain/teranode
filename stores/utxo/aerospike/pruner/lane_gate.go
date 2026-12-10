@@ -221,9 +221,11 @@ func (l *laneShadow) finish(ctx context.Context) {
 //     one of a later version comes from a master write step 2 then refuses.
 //  2. The master, only once every one of its pages took step 1 (a page refused by the filter and one
 //     gone count as taken). Its write applies only while its delete height is still set and due, at or
-//     below the pass's height, and its dahVer is still the push's version: any write of its delete
-//     height since the query read it wins, and the push is counted changed. It bumps dahVer, as every
-//     writer of a master's delete height does.
+//     below the pass's height, and its dahVer is still the push's version, and is counted changed
+//     otherwise. So an unspend that cleared the height or a spend that set a later one wins, and so does
+//     any write that bumped dahVer, as the Lua and expression writers of a master's delete height do. A
+//     write that bumps no version (the native-ops dispatcher) and leaves the height due is overwritten,
+//     which only makes the delete later. The write bumps dahVer.
 //
 // A parent whose step 1 failed keeps its master due and is judged again next pass. Nothing is
 // written on a dry run (pruner_skipDeletions), which counts the parents would_push.
