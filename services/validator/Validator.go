@@ -2374,8 +2374,10 @@ func (v *Validator) twoPhaseCommitTransaction(ctx context.Context, tx *bt.Tx, tx
 //   - either the record lists exactly this tx's outpoints (see
 //     recordSpendsTxInputs), or it lists none and names a block at the height it
 //     gives that block (see recordNamesBlockAtItsHeight). UTXO-set snapshot
-//     records from cmd/seeder and cmd/seedimport list no outpoints, and their
-//     block is not at the height they give (cmd/seeder's is id 0).
+//     records from cmd/seeder and cmd/seedimport list no outpoints. cmd/seeder's
+//     block is id 0. A cmd/seedimport record passes only for a tx mined in the
+//     seed block itself, where the record is true; below it, the seed block is
+//     not at the height the record gives.
 //
 // A bless returns the stored record and writes nothing. The txid commits to the
 // whole transaction, so the record is for these exact bytes. Scripts are not
