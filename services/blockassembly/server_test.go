@@ -3603,13 +3603,17 @@ type queuedRequest struct {
 // startQueueListener is a server whose Init, with blockassembly_storedPrefixTemplate on, made the
 // store queue and started its listener. The queue limit is 0 MB: one request is admitted at a time
 // (a request larger than the limit is admitted when nothing is held), so Held is at most one
-// request's bytes.
-func startQueueListener(t *testing.T) (*BlockAssembly, *subtreeprocessor.StoreQueue, *storePipeline) {
+// request's bytes. A test that needs other settings passes them as tune, which runs after these.
+func startQueueListener(t *testing.T, tune ...func(*settings.Settings)) (*BlockAssembly, *subtreeprocessor.StoreQueue, *storePipeline) {
 	t.Helper()
 
 	server, _ := setupServerWithSettings(t, func(s *settings.Settings) {
 		s.BlockAssembly.StoredPrefixTemplate = true
 		s.BlockAssembly.StoreQueueMaxMB = 0
+
+		for _, f := range tune {
+			f(s)
+		}
 	})
 	require.NotNil(t, server.storeQueue, "Init makes the queue when the flag is on")
 
@@ -3809,28 +3813,12 @@ func TestStoreQueueListener_ADroppedRequestLeavesNoGapInTheNotifications(t *test
 // a worker comes to it: the worker cancels it, never writes it, and the in-order sender announces the
 // request after it.
 func TestStoreQueueListener_AStaleRequestIsCancelledAtTakeAndTheNextOneIsAnnounced(t *testing.T) {
-	server, _ := setupServerWithSettings(t, func(s *settings.Settings) {
-		s.BlockAssembly.StoredPrefixTemplate = true
+	server, q, p := startQueueListener(t, func(s *settings.Settings) {
 		s.BlockAssembly.StoreQueueMaxMB = 1024
 		// 2 workers (meta stage plus writer stage), both held by the requests below
 		s.BlockAssembly.SubtreeStorageMetaWorkers = 1
 		s.BlockAssembly.SubtreeStorageWriters = 1
 	})
-	q := server.storeQueue
-	require.NotNil(t, q)
-
-	p := &storePipeline{announced: make(chan chainhash.Hash, 64)}
-	client := &blockchain.Mock{}
-	client.On("IsFSMCurrentState", mock.Anything, mock.Anything).Return(true, nil)
-	client.On("SendNotification", mock.Anything, mock.Anything).
-		Run(func(args mock.Arguments) {
-			n, _ := args.Get(1).(*blockchain.Notification)
-			p.announced <- chainhash.Hash(n.Hash)
-		}).
-		Return(nil)
-	server.blockchainClient = client
-	setForTest(t, &subtreeRetryBackoffUnit, time.Millisecond)
-	setForTest(t, &metaBuildBackoff, time.Millisecond)
 
 	fault := blobfault.New(server.subtreeStore)
 	release := make(chan struct{})
