@@ -163,7 +163,7 @@ WITH parts AS (
 	   AND c.relkind = 'r'
 	   AND c.relname ~ '^(tx_body_w|spend_journal_|conflict_children_|tx_mined_w)[0-9]+$'
 ), oldest AS (
-	SELECT tbl, min(n) AS n FROM parts WHERE tbl IS NOT NULL GROUP BY tbl
+	SELECT tbl, min(n) AS n FROM parts GROUP BY tbl
 )
 SELECT o.tbl, o.n, s.stamped_at
   FROM oldest o
