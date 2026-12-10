@@ -3,11 +3,13 @@ package subtreeprocessor
 import (
 	"context"
 	"fmt"
+	"io"
 	"maps"
 	"math"
 	"math/rand/v2"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -16,6 +18,8 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
+	"github.com/bsv-blockchain/teranode/stores/blob"
+	bloboptions "github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/prometheus/client_golang/prometheus"
@@ -753,6 +757,409 @@ func requireUnionFilteredFinalDrain(t *testing.T, retention time.Duration, diver
 	}
 }
 
+// keyLogStore notes how many bytes are read from each key of the subtree store. Opening a file is not
+// reading it: checkMoveForwardSubtreesOpen opens every winning subtree up front and closes it.
+type keyLogStore struct {
+	blob.Store
+	mu   sync.Mutex
+	read map[chainhash.Hash]int
+}
+
+type loggedReader struct {
+	io.ReadCloser
+	store *keyLogStore
+	key   chainhash.Hash
+}
+
+func (r *loggedReader) Read(p []byte) (int, error) {
+	n, err := r.ReadCloser.Read(p)
+
+	r.store.mu.Lock()
+	r.store.read[r.key] += n
+	r.store.mu.Unlock()
+
+	return n, err
+}
+
+func (s *keyLogStore) GetIoReader(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...bloboptions.FileOption) (io.ReadCloser, error) {
+	reader, err := s.Store.GetIoReader(ctx, key, fileType, opts...)
+	if err != nil {
+		return nil, err
+	}
+
+	return &loggedReader{ReadCloser: reader, store: s, key: chainhash.Hash(key)}, nil
+}
+
+// forwardBytesRead is how many bytes have been read from the winning blocks' subtrees.
+func (s *keyLogStore) forwardBytesRead(sc *reorgScenario) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	n := 0
+
+	for _, block := range sc.forward {
+		for _, st := range block.Subtrees {
+			n += s.read[*st]
+		}
+	}
+
+	return n
+}
+
+// logSubtreeReads starts noting the subtree reads of the scenario's processor.
+func logSubtreeReads(sc *reorgScenario) *keyLogStore {
+	log := &keyLogStore{Store: sc.stp.subtreeStore, read: make(map[chainhash.Hash]int)}
+	sc.stp.subtreeStore = log
+
+	return log
+}
+
+// prepareForwardSet puts into the processor's fork slot the set that PrepareBlock builds for the
+// scenario's winning blocks, from blocks[0] to blocks[n-1], built as it builds them. The scenario's
+// headers do not commit to their subtrees, so the bind in PrepareBlock and the memory gate are left out.
+func (sc *reorgScenario) prepareForwardSet(t testing.TB, n int) {
+	t.Helper()
+
+	blocks := sc.forward[:n]
+	e := &forkPrepared{tip: *sc.lost.Hash(), done: make(chan struct{}), cancel: func() {}}
+	e.charge = &forkCharge{done: e.done}
+
+	for _, block := range blocks {
+		list := make([]chainhash.Hash, len(block.Subtrees))
+		for i, st := range block.Subtrees {
+			list[i] = *st
+		}
+
+		e.blocks = append(e.blocks, *block.Hash())
+		e.subtrees = append(e.subtrees, list)
+	}
+
+	for _, block := range blocks {
+		e.txCount += block.TransactionCount
+	}
+
+	// built as PrepareBlock builds it: on the bounded workers, verifying what is still to be checked
+	require.NoError(t, sc.stp.buildForkTxMap(context.Background(), e))
+	e.charge.txCount = e.txCount
+	close(e.done)
+
+	sc.stp.preparedMu.Lock()
+	sc.stp.preparedFork = append(sc.stp.preparedFork, e)
+	sc.stp.preparedMu.Unlock()
+}
+
+// prepareForwardSetWithLostDelta is prepareForwardSet as the slot holds it for a competitor and its
+// child: the first winner's set, with the lost block probed against it, and for n = 2 the set over both
+// with the first winner's hashes marked in it. The first winner's own entry is let go as the child's
+// build lets it go.
+func (sc *reorgScenario) prepareForwardSetWithLostDelta(t testing.TB, n int) {
+	t.Helper()
+
+	sc.prepareForwardSet(t, 1)
+
+	first := forkEntries(sc.stp)[0]
+	first.lost = newForkLostDelta()
+
+	require.NoError(t, sc.stp.probeLostAgainstFirst(context.Background(), first, sc.lost))
+	close(first.lost.done)
+
+	if n == 1 {
+		return
+	}
+
+	// as the child's build does: it holds the probe before its competitor leaves the slot
+	sc.prepareForwardSet(t, n)
+
+	child := forkEntries(sc.stp)[1]
+	child.lost = first.lost
+	child.firstMask, _ = markFirstSet(context.Background(), first.txMap, child.txMap, forkPrepareWorkers())
+	sc.stp.removeFork(first)
+}
+
+// With the winning blocks' set prepared, the fast path uses it: the winners' subtrees are not read
+// again, and the reorg ends as it does without the set.
+func TestReorgFastPath_UsesTheSetPreparedForTheWinners(t *testing.T) {
+	cfg := smallScenarioConfig()
+
+	var (
+		reads    int
+		slotLeft int
+	)
+
+	prepared := func(t testing.TB, sc *reorgScenario) error {
+		sc.prepareForwardSet(t, len(sc.forward))
+
+		log := logSubtreeReads(sc)
+		err := fastReorgPath(t, sc)
+		reads, slotLeft = log.forwardBytesRead(sc), len(forkEntries(sc.stp))
+
+		return err
+	}
+
+	requireReorgEquivalent(t, cfg, slowReference, prepared)
+	require.Zero(t, reads, "the winners' subtrees are in the prepared set")
+	require.Zero(t, slotLeft, "the slot is let go")
+
+	// the control: the same reorg without the set reads them
+	requireReorgEquivalent(t, cfg, slowReference, func(t testing.TB, sc *reorgScenario) error {
+		log := logSubtreeReads(sc)
+		err := fastReorgPath(t, sc)
+		reads = log.forwardBytesRead(sc)
+
+		return err
+	})
+	require.Positive(t, reads)
+}
+
+// A set prepared for other blocks than the ones the reorg moves onto is not used.
+func TestReorgFastPath_IgnoresASetPreparedForOtherBlocks(t *testing.T) {
+	reads := 0
+
+	requireReorgEquivalent(t, smallScenarioConfig(), slowReference, func(t testing.TB, sc *reorgScenario) error {
+		sc.prepareForwardSet(t, 1)
+
+		log := logSubtreeReads(sc)
+		err := fastReorgPath(t, sc)
+		reads = log.forwardBytesRead(sc)
+
+		return err
+	})
+	require.Positive(t, reads, "the set is of the first winner only, so the winners are read")
+}
+
+// The sets are let go whenever the fast path declines, before the slow path allocates: at a gate before
+// the set is taken, and at one after. reorgInPlace is called on its own, because the slow path that runs
+// after a decline lets go of the slot too, once it moves a block forward.
+func TestReorgFastPath_LetsGoOfThePreparedSetsWhenItDeclines(t *testing.T) {
+	for name, c := range map[string]struct {
+		reason string
+		tweak  func(cfg *reorgScenarioConfig)
+	}{
+		"before the set is taken": {"tx_map_length", func(cfg *reorgScenarioConfig) { cfg.duplicateInPending = 4 }},
+		"after the set is taken":  {"hits_exceed_survivors", func(cfg *reorgScenarioConfig) { cfg.pendingInWinners = 0.9 }},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := smallScenarioConfig()
+			c.tweak(&cfg)
+
+			sc := newReorgScenario(t, cfg)
+			sc.prepareForwardSet(t, 1)
+			sc.prepareForwardSet(t, 2)
+			require.Len(t, forkEntries(sc.stp), 2)
+
+			before := readFastPathCounts()
+
+			result, err := sc.stp.reorgInPlace(t.Context(), []*model.Block{sc.lost}, sc.forward, nil)
+			require.NoError(t, err)
+			require.Nil(t, result, "declined")
+			require.Equal(t, []string{c.reason}, readFastPathCounts().declinedSince(before))
+			require.Empty(t, forkEntries(sc.stp))
+		})
+	}
+}
+
+// The memory gate charges the winners' set whether the fast path builds it or takes a prepared one: the
+// live figure is the heap the last GC found, which need not include a set built since.
+func TestReorgFastPath_MemoryGateChargesAPreparedSetToo(t *testing.T) {
+	sc := newReorgScenario(t, smallScenarioConfig())
+
+	var setBytes uint64
+	for _, block := range sc.forward {
+		setBytes += block.TransactionCount * fastPathSetBytesPerHash
+	}
+
+	pending := uint64(sc.stp.currentTxMap.Length())
+	live := uint64(1 << 20)
+	// three quarters of the limit sit between the two sums
+	limit := int64((live + 2*pending*fastPathBytesPerPending + setBytes/2) / 3 * 4)
+
+	old := reorgMemoryStats
+	reorgMemoryStats = func() (uint64, int64) { return live, limit }
+
+	defer func() { reorgMemoryStats = old }()
+
+	var rec fastPathRun
+
+	require.NoError(t, recordingFastPath(&rec)(t, sc))
+	require.Equal(t, []string{"memory"}, rec.reasons, "built from the store, the set is charged")
+
+	prepared := newReorgScenario(t, smallScenarioConfig())
+	prepared.prepareForwardSet(t, len(prepared.forward))
+
+	rec = fastPathRun{}
+
+	require.NoError(t, recordingFastPath(&rec)(t, prepared))
+	require.Equal(t, []string{"memory"}, rec.reasons, "prepared, the set is charged all the same")
+
+	// a reorg that passed the gate ends its reservation with the reorg
+	reorgMemoryStats = func() (uint64, int64) { return live, 1 << 40 }
+	applied := newReorgScenario(t, smallScenarioConfig())
+	rec = fastPathRun{}
+
+	require.NoError(t, recordingFastPath(&rec)(t, applied))
+	require.True(t, rec.applied, "declined: %v", rec.reasons)
+	require.Zero(t, applied.stp.reorgReserved, "the reorg's reservation ended with it")
+}
+
+// A canceled build can leave its partial set allocated until GC, so a replacement build must
+// reserve room for that set as well as the new winners set.
+func TestReorgFastPath_MemoryGateChargesCancelledPrepare(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		unfinished bool
+	}{
+		{"canceled while unfinished", true},
+		{"cancellation finished just before taking", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sc := newReorgScenario(t, smallScenarioConfig())
+			sc.prepareForwardSet(t, len(sc.forward))
+			e := forkEntries(sc.stp)[0]
+
+			if tc.unfinished {
+				// Hold the entry unfinished until the reorg cancels it. Its set remains allocated.
+				e.done = make(chan struct{})
+				var once sync.Once
+				e.cancel = func() { once.Do(func() { close(e.done) }) }
+			} else {
+				e.err = errors.NewProcessingError("canceled build")
+			}
+
+			live := uint64(1 << 20)
+			nodeCount := uint64(installedNodeCount(sc.stp.installedSubtrees()))
+			base := live + sc.lost.TransactionCount*fastPathSetBytesPerHash +
+				2*nodeCount*fastPathBytesPerPending
+			for _, block := range sc.forward {
+				base += block.TransactionCount * fastPathSetBytesPerHash
+			}
+			limit := int64((base + e.txCount*fastPathSetBytesPerHash/2) / 3 * 4)
+
+			old := reorgMemoryStats
+			reorgMemoryStats = func() (uint64, int64) { return live, limit }
+			defer func() { reorgMemoryStats = old }()
+
+			var rec fastPathRun
+			require.NoError(t, recordingFastPath(&rec)(t, sc))
+			require.Equal(t, []string{"memory"}, rec.reasons)
+			require.Empty(t, forkEntries(sc.stp))
+		})
+	}
+}
+
+// The gate charges the probe result a prepared fork keeps, the lost block's delta and the first-winner
+// mask: it is alive through the reorg, and need not be in the live figure. Three quarters of the limit
+// rounds down to a multiple of 3, so one row's gate sits 1 to 3 bytes under the full charge, the other at it.
+func TestReorgFastPath_MemoryGateChargesTheKeptLostDelta(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		target   func(need uint64) uint64 // what three quarters of the limit is rounded down from
+		admitted bool
+	}{
+		{"just under the delta and the mask", func(need uint64) uint64 { return need - 1 }, false},
+		{"room for the delta and the mask", func(need uint64) uint64 { return need + 2 }, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// no GC between the preparation and the reorg: the first winner's retired set stays charged
+			oldCycles := reorgGCCycles
+			reorgGCCycles = func() uint64 { return 1 }
+
+			defer func() { reorgGCCycles = oldCycles }()
+
+			sc := newReorgScenario(t, smallScenarioConfig())
+			sc.prepareForwardSetWithLostDelta(t, len(sc.forward))
+
+			// each part is more than the slack, so leaving one out admits the reorg
+			e := forkEntries(sc.stp)[0]
+			require.NotZero(t, cap(e.lost.delta.D1))
+			require.NotZero(t, cap(e.lost.delta.D2))
+			require.NotEmpty(t, e.firstMask)
+
+			kept := uint64(cap(e.lost.delta.D1))*forkLostNodeBytes + uint64(cap(e.lost.delta.D2))*chainhash.HashSize +
+				uint64(len(e.firstMask))*8
+
+			live := uint64(1 << 20)
+			nodeCount := uint64(installedNodeCount(sc.stp.installedSubtrees()))
+			retired := sc.forward[0].TransactionCount * fastPathSetBytesPerHash
+			need := live + sc.lost.TransactionCount*fastPathSetBytesPerHash + 2*nodeCount*fastPathBytesPerPending + kept + retired
+
+			for _, block := range sc.forward {
+				need += block.TransactionCount * fastPathSetBytesPerHash
+			}
+
+			limit := int64(tc.target(need) / 3 * 4) //nolint:gosec // a test figure
+
+			old := reorgMemoryStats
+			reorgMemoryStats = func() (uint64, int64) { return live, limit }
+
+			defer func() { reorgMemoryStats = old }()
+
+			var rec fastPathRun
+
+			require.NoError(t, recordingFastPath(&rec)(t, sc))
+			require.Equal(t, tc.admitted, !slices.Contains(rec.reasons, "memory"), "reasons: %v", rec.reasons)
+		})
+	}
+}
+
+// A child's preparation retires its competitor's set. The reorg must still charge that set when
+// the last GC sample predates both preparations.
+func TestReorgFastPath_MemoryGateChargesRetiredCompetitor(t *testing.T) {
+	oldCycles := reorgGCCycles
+	reorgGCCycles = func() uint64 { return 1 }
+	defer func() { reorgGCCycles = oldCycles }()
+
+	sc := newReorgScenario(t, smallScenarioConfig())
+	sc.prepareForwardSet(t, 1)
+	competitor := forkEntries(sc.stp)[0]
+	sc.prepareForwardSet(t, len(sc.forward))
+	sc.stp.removeFork(competitor)
+	require.Len(t, forkEntries(sc.stp), 1)
+
+	live := uint64(1 << 20)
+	nodeCount := uint64(installedNodeCount(sc.stp.installedSubtrees()))
+	base := live + sc.lost.TransactionCount*fastPathSetBytesPerHash +
+		2*nodeCount*fastPathBytesPerPending
+	for _, block := range sc.forward {
+		base += block.TransactionCount * fastPathSetBytesPerHash
+	}
+	limit := int64((base + competitor.txCount*fastPathSetBytesPerHash/2) / 3 * 4)
+
+	old := reorgMemoryStats
+	reorgMemoryStats = func() (uint64, int64) { return live, limit }
+	defer func() { reorgMemoryStats = old }()
+
+	var rec fastPathRun
+	require.NoError(t, recordingFastPath(&rec)(t, sc))
+	require.Equal(t, []string{"memory"}, rec.reasons)
+}
+
+// The differential harness still matches the slow path on prepared sets, over what the fast path's own
+// differential cases run.
+func TestReorgDifferential_FastPathWithPreparedSetsMatchesSlow(t *testing.T) {
+	configs := map[string]func(cfg *reorgScenarioConfig){
+		"small":         func(cfg *reorgScenarioConfig) {},
+		"one winner":    func(cfg *reorgScenarioConfig) { cfg.forwardBlocks = 1 },
+		"hits at front": func(cfg *reorgScenarioConfig) { cfg.hitsAtFront = true },
+		"disk map":      func(cfg *reorgScenarioConfig) { cfg.diskTxMap = true },
+	}
+
+	for name, tweak := range configs {
+		t.Run(name, func(t *testing.T) {
+			cfg := smallScenarioConfig()
+			tweak(&cfg)
+
+			var rec fastPathRun
+
+			requireReorgEquivalent(t, cfg, slowReference, func(t testing.TB, sc *reorgScenario) error {
+				sc.prepareForwardSet(t, len(sc.forward))
+
+				return recordingFastPath(&rec)(t, sc)
+			})
+			require.True(t, rec.applied, "declined: %v", rec.reasons)
+		})
+	}
+}
+
 // handOff queues one transaction through AddBatch, which checks it against the kept mined sets, and
 // reports whether it was queued.
 func handOff(sc *reorgScenario, hash chainhash.Hash) bool {
@@ -841,9 +1248,10 @@ func TestReorgDifferential_FastPathDeclineKeepsPerBlockSets(t *testing.T) {
 	cfg.emptyForwardLast = true
 
 	keptBlocks := func(sc *reorgScenario) []chainhash.Hash {
-		var hashes []chainhash.Hash
+		sets := sc.stp.recentMined.load()
+		hashes := make([]chainhash.Hash, 0, len(sets))
 
-		for _, set := range sc.stp.recentMined.load() {
+		for _, set := range sets {
 			hashes = append(hashes, set.blockHash)
 		}
 
@@ -887,6 +1295,15 @@ func TestReorgDifferential_FastPathDeclinesWhenTheTxEraRefusesTheLostBlock(t *te
 	requireReorgEquivalent(t, cfg, withSetup(slowReference, setEra), withSetup(recordingFastPath(&rec), setEra))
 	require.False(t, rec.applied, "the fast path must decline")
 	require.Equal(t, []string{"tx_era"}, rec.reasons)
+
+	// a lost block with no height is not held to the era
+	sc := newReorgScenario(t, cfg)
+	setEra(sc)
+	sc.lost.Height = 0
+	rec = fastPathRun{}
+
+	require.NoError(t, recordingFastPath(&rec)(t, sc))
+	require.NotContains(t, rec.reasons, "tx_era")
 }
 
 func TestReorgDifferential_FastPathDeclinesWhenADroppedTxExists(t *testing.T) {
@@ -1077,6 +1494,36 @@ func TestReorgScenario_FastPathFailureBeforeTheBuildEndsInAResetThatSweepsEffect
 			require.Empty(t, sc.utxo.marked(true))
 
 			requireResetRecoversEveryUnminedTx(t, sc)
+		})
+	}
+}
+
+// A disk map write that fails inside a fast-path step fails the reorg at that step's check, before the
+// next step builds on the map.
+func TestReorgScenario_FastPathDiskTxMapErrorFailsTheStepItHappenedIn(t *testing.T) {
+	cfg := smallScenarioConfig()
+	cfg.diskTxMap = true
+	first := fastPathFirstBeat(t, cfg)
+
+	for _, c := range []struct {
+		name string
+		beat int
+		want string
+	}{{"during the D1 insert", first, "after inserting D1"}, {"during the build", first + 1, "after the build"}} {
+		t.Run(c.name, func(t *testing.T) {
+			sc := newReorgScenario(t, cfg)
+			sc.stp.settings.BlockAssembly.ReorgFastPath = true
+
+			beats := 0
+
+			sc.stp.SetProgressHook(func() {
+				if beats++; beats == c.beat {
+					sc.stp.diskTxMap.recordErr(errors.NewStorageError("badger write failed"))
+				}
+			})
+
+			err := sc.stp.reorgBlocks(t.Context(), []*model.Block{sc.lost}, sc.forward)
+			require.ErrorContains(t, err, c.want)
 		})
 	}
 }
