@@ -8,6 +8,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
+	"github.com/bsv-blockchain/teranode/stores/blob"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
 	"github.com/stretchr/testify/require"
@@ -38,11 +39,17 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		claimedHeight uint32
 		// bestHeightFails fails the best-height read at queue time.
 		bestHeightFails bool
+		// storeFails fails every extension with a store error.
+		storeFails bool
+		// noWorkerSetting leaves the worker count unset, which counts as 4.
+		noWorkerSetting bool
 		permanent       bool
 		wantDAH         uint32
 	}{
 		{name: "files stored before the block is queued", claimedHeight: blockHeight, wantDAH: reachDAH},
 		{name: "a failed best-height read keeps the arrival height", claimedHeight: blockHeight, bestHeightFails: true, wantDAH: arrivalDAH},
+		{name: "a failed extension keeps the arrival height", claimedHeight: blockHeight, storeFails: true, wantDAH: arrivalDAH},
+		{name: "no worker setting counts 4 workers", claimedHeight: blockHeight, noWorkerSetting: true, wantDAH: reachDAH},
 		{name: "a claimed height of 0 is not trusted", claimedHeight: 0, wantDAH: reachDAH},
 		{name: "a claimed height below the true one is not trusted", claimedHeight: 1, wantDAH: reachDAH},
 		{name: "a claimed height past what the queue can hold is not trusted", claimedHeight: 1_000_000, wantDAH: reachDAH},
@@ -56,6 +63,9 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 			s.settings.GlobalBlockHeightRetention = retention
 			s.settings.SubtreeValidation.BlockHeightRetentionAdjustment = 0
 			s.settings.BlockValidation.MaxParallelForks = workers
+			if tt.noWorkerSetting {
+				s.settings.BlockValidation.MaxParallelForks = 0
+			}
 
 			chain := &failingBestHeightClient{bestHeightClient: bestHeightClient{ClientI: s.blockchainClient, height: tip}}
 			if tt.bestHeightFails {
@@ -66,9 +76,12 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 
 			fileStore, deletions := realSubtreeStore(t, s.logger, s.settings)
 			s.subtreeStore = fileStore
+			if tt.storeFails {
+				s.subtreeStore = failingSetDAHStore{Store: fileStore}
+			}
 
 			subtreeHash := chainhash.HashH([]byte("block 417's subtree"))
-			block.Subtrees = []*chainhash.Hash{&subtreeHash}
+			block.Subtrees = []*chainhash.Hash{nil, &subtreeHash}
 			block.Height = tt.claimedHeight
 
 			for _, fileType := range []fileformat.FileType{fileformat.FileTypeSubtreeMeta, fileformat.FileTypeSubtree} {
@@ -115,6 +128,23 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 			require.Empty(t, due, "the pruner must not delete a queued block's subtree files before the node reaches it")
 		})
 	}
+
+	t.Run("the queue's reach stops at the highest height", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		s, _, _ := newProcessBlockFoundHarness(ctx, t)
+		require.Equal(t, ^uint32(0), s.queueReach(^uint32(0)-1))
+	})
+}
+
+// failingSetDAHStore fails every delete-at height change with a store error.
+type failingSetDAHStore struct {
+	blob.Store
+}
+
+func (failingSetDAHStore) SetDAH(context.Context, []byte, fileformat.FileType, uint32, ...options.FileOption) error {
+	return errors.NewStorageError("disk unavailable")
 }
 
 // failingBestHeightClient fails as many best-height reads as failures holds, then answers.
