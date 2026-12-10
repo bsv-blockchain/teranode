@@ -2101,10 +2101,22 @@ func (u *Server) fetchAndValidateBlocks(ctx context.Context, catchupCtx *Catchup
 		}
 	}
 
+	// A block whose data is gone from every peer ends the fetch after the blocks before it are
+	// delivered. Its error is kept out of the group, so the group does not cancel their validation,
+	// and returned once validation has finished.
+	var dataGoneErr error
+
 	// Start fetching blocks
 	errorGroup.Go(func() (err error) {
 		defer recoverChildPanic(u.logger, recoveredPanicPathCatchupFetch, &err, nil, "[catchup][%s] fetchBlocksConcurrently", catchupCtx.blockUpTo.Hash().String())
-		return u.fetchBlocksConcurrently(gCtx, catchupCtx, validateBlocksChan, &size)
+
+		err = u.fetchBlocksConcurrently(gCtx, catchupCtx, validateBlocksChan, &size)
+		if err != nil && blockDataGoneFrom(err) != nil {
+			dataGoneErr = err
+			return nil
+		}
+
+		return err
 	})
 
 	// Start validation in parallel
@@ -2131,6 +2143,10 @@ func (u *Server) fetchAndValidateBlocks(ctx context.Context, catchupCtx *Catchup
 	// This terminates: close(writeJobsChan) is deferred inside the goroutine the errgroup waits on
 	// above, so the channel is always already closed by the time Wait returns.
 	drainWriteJobs(writeJobsChan)
+
+	if err == nil {
+		err = dataGoneErr
+	}
 
 	if err != nil {
 		catchupCtx.catchupError = err

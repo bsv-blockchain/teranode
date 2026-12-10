@@ -6571,3 +6571,54 @@ func TestFetchAndStoreSubtreeAndSubtreeData_EveryPeerAnswersNotFound(t *testing.
 		})
 	}
 }
+
+// A block whose data is gone from every peer must not cost the blocks before it: they are delivered
+// to validation first. Any other worker error still ends delivery at once.
+func TestOrderedDelivery_GoneBlockWaitsForTheBlocksBeforeIt(t *testing.T) {
+	goneErr := errors.NewExternalError("all 2 peer attempts failed to fetch subtree aa")
+	goneErr.SetData(blockDataGoneKey, &blockDataGone{blockHash: chainhash.HashH([]byte("gone")), height: 3, peers: 2})
+
+	tests := []struct {
+		name          string
+		err           error
+		wantDelivered int
+		wantGone      bool
+	}{
+		{name: "data gone from every peer", err: goneErr, wantDelivered: 2, wantGone: true},
+		{name: "any other failure", err: errors.NewServiceError("peer failed"), wantDelivered: 0, wantGone: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			server, _, _, cleanup := setupTestCatchupServer(t)
+			defer cleanup()
+
+			blocks := testhelpers.CreateTestBlockChain(t, 5)
+			resultQueue := make(chan resultItem, 4)
+			validateBlocksChan := make(chan blockForValidation, 4)
+
+			// The failing third block arrives first, then the two before it and one after it.
+			resultQueue <- resultItem{block: blocks[3], index: 2, err: tc.err}
+			resultQueue <- resultItem{block: blocks[1], index: 0}
+			resultQueue <- resultItem{block: blocks[2], index: 1}
+			resultQueue <- resultItem{block: blocks[4], index: 3}
+
+			var size atomic.Int64
+			size.Store(4)
+
+			err := server.orderedDelivery(context.Background(), resultQueue, validateBlocksChan, 4, blocks[4], &size)
+			require.Error(t, err)
+			require.Equal(t, tc.wantGone, blockDataGoneFrom(err) != nil)
+
+			var delivered []*model.Block
+			for item := range validateBlocksChan {
+				delivered = append(delivered, item.block)
+			}
+
+			require.Len(t, delivered, tc.wantDelivered)
+			for i, block := range delivered {
+				require.Equal(t, blocks[i+1].Hash(), block.Hash(), "delivered in order")
+			}
+		})
+	}
+}

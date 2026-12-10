@@ -402,6 +402,11 @@ func (u *Server) orderedDelivery(gCtx context.Context, resultQueue <-chan result
 	nextIndex := 0
 	receivedCount := 0
 
+	// A block whose data is gone from every peer ends the run, but the blocks before it can still be
+	// validated, so its error is held until they are delivered. Any other error ends the run at once.
+	var goneErr error
+	goneIndex := -1
+
 	for receivedCount < totalBlocks {
 		select {
 		case result, ok := <-resultQueue:
@@ -411,8 +416,28 @@ func (u *Server) orderedDelivery(gCtx context.Context, resultQueue <-chan result
 
 			receivedCount++
 
+			if goneIndex >= 0 && result.index > goneIndex {
+				// Past the gone block: it can never be validated in this run.
+				continue
+			}
+
 			if result.err != nil {
-				return errors.NewProcessingError("[catchup:orderedDelivery][%s] worker failed for block %s", blockUpTo.Hash().String(), result.block.Hash().String(), result.err)
+				err := errors.NewProcessingError("[catchup:orderedDelivery][%s] worker failed for block %s", blockUpTo.Hash().String(), result.block.Hash().String(), result.err)
+				if blockDataGoneFrom(result.err) == nil || result.index <= nextIndex {
+					return err
+				}
+
+				u.logger.Infof("[catchup:orderedDelivery][%s] block %s at index %d has no data on any peer; delivering the %d blocks before it first", blockUpTo.Hash().String(), result.block.Hash().String(), result.index, result.index-nextIndex)
+
+				goneErr, goneIndex = err, result.index
+
+				for index := range results {
+					if index > goneIndex {
+						delete(results, index)
+					}
+				}
+
+				continue
 			}
 
 			// Store result for ordered delivery
@@ -436,6 +461,10 @@ func (u *Server) orderedDelivery(gCtx context.Context, resultQueue <-chan result
 
 					break
 				}
+			}
+
+			if goneIndex >= 0 && nextIndex == goneIndex {
+				return goneErr
 			}
 
 			// Check if we've delivered all blocks (not just received)
