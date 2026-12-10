@@ -2157,20 +2157,30 @@ func TestProcessTransactionGRPC_SyncRefusalNotLoggedPerTx(t *testing.T) {
 	}
 
 	for _, tt := range []struct {
+		name       string
 		state      blockchain.FSMStateType
+		validator  validator.Interface // nil keeps the gated server's invalid-tx validator
 		wantCode   errors.ERR
 		wantErrors int32
 	}{
-		{blockchain.FSMStateCATCHINGBLOCKS, errors.ERR_SERVICE_UNAVAILABLE, 0},
+		{"syncing", blockchain.FSMStateCATCHINGBLOCKS, nil, errors.ERR_SERVICE_UNAVAILABLE, 0},
 		// One line from ProcessTransaction plus one per batch item.
-		{blockchain.FSMStateRUNNING, errors.ERR_TX_INVALID, int32(1 + len(items))},
+		{"invalid", blockchain.FSMStateRUNNING, nil, errors.ERR_TX_INVALID, int32(1 + len(items))},
+		// Missing parents go to the bounded line instead.
+		{"missing parent", blockchain.FSMStateRUNNING, NewMockValidatorForTxTest(errors.NewTxMissingParentError("parent not in utxo store")), errors.ERR_TX_MISSING_PARENT, 0},
 	} {
-		t.Run(tt.state.String(), func(t *testing.T) {
+		t.Run(tt.name, func(t *testing.T) {
 			logger := &errorCountingLogger{}
 			ps := newGatedPropagationServer(t, tt.state, logger)
 
+			if tt.validator != nil {
+				ps.validator = tt.validator
+			}
+
 			_, err := ps.ProcessTransaction(t.Context(), &propagation_api.ProcessTransactionRequest{Tx: txs[1].ExtendedBytes()})
 			require.Error(t, err)
+			// The UDP listener keys its own skip on this, through the gRPC wrapping.
+			require.True(t, errors.Is(err, errors.New(tt.wantCode, "")), "gRPC error must keep code %s: %v", tt.wantCode, err)
 
 			resp, err := ps.ProcessTransactionBatch(t.Context(), &propagation_api.ProcessTransactionBatchRequest{Items: items})
 			require.NoError(t, err)

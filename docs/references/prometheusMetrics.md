@@ -304,6 +304,7 @@ The download gauges and the `download_*_total` counters are published from the 3
 | `teranode_propagation_handle_multiple_tx`        | Histogram | Histogram of multiple transaction processing by the propagation service using HTTP       |
 | `teranode_propagation_transactions_size`         | Histogram | Size of transactions processed by the propagation service                                |
 | `teranode_propagation_invalid_transactions`      | Counter   | Number of transactions found invalid by the propagation service                          |
+| `teranode_propagation_rejected_transactions_total` | CounterVec | Transactions the validator rejected on a path where propagation waits for the verdict: in-process validation (no Kafka validator), or the HTTP fallback for a transaction too large for Kafka. Label `reason`: `missing_parent`, `invalid`, `conflict`, `frozen`, `unavailable` or `error`, matching the HTTP status the client got (422, 400, 409, 403, 503, 500). A transaction published to Kafka is answered before validation and is counted by the validator instead (`teranode_validator_missing_parent_transactions` for a missing parent). Every series exists from start-up at zero |
 
 ## RPC Service Metrics
 

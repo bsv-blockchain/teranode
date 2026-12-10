@@ -9,6 +9,7 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/services/validator"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob/null"
@@ -151,4 +152,67 @@ func TestLargeTransactionFallback(t *testing.T) {
 		assert.Equal(t, 0, len(mockKafkaProducer.PublishedMessages), "No messages should be published to Kafka")
 		assert.Equal(t, 1, validatorCallCount, "Validator HTTP endpoint should be called exactly once")
 	})
+}
+
+// On a Kafka-wired node propagation counts only the verdicts it waits for: a
+// transaction published to Kafka is answered before validation and counted by
+// the validator, while the large-transaction HTTP fallback's verdict is counted
+// here.
+func TestLargeTransactionFallback_CountsOnlySynchronousVerdicts(t *testing.T) {
+	initPrometheusMetrics()
+
+	validatorServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		errors.AttachHTTPError(w.Header(), errors.NewTxMissingParentError("parent not in utxo store"))
+		w.WriteHeader(http.StatusUnprocessableEntity)
+	}))
+	defer validatorServer.Close()
+
+	validatorHTTPURL, err := url.Parse(validatorServer.URL)
+	require.NoError(t, err)
+
+	txStore, err := null.New(ulogger.TestLogger{})
+	require.NoError(t, err)
+
+	const maxKafkaMessageBytes = 500
+
+	ps := &PropagationServer{
+		logger:                       ulogger.TestLogger{},
+		validator:                    &validator.MockValidator{},
+		txStore:                      txStore,
+		settings:                     &settings.Settings{Validator: settings.ValidatorSettings{KafkaMaxMessageBytes: maxKafkaMessageBytes}},
+		validatorKafkaProducerClient: &MockKafkaProducer{},
+		validatorHTTPAddr:            validatorHTTPURL,
+	}
+
+	for _, tc := range []struct {
+		name         string
+		opReturnSize int
+		wantErr      bool
+		wantCounted  float64
+	}{
+		{"published to Kafka", 0, false, 0},
+		{"validated through the HTTP fallback", 2 * maxKafkaMessageBytes, true, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tx := bt.NewTx()
+			tx.Inputs = []*bt.Input{{PreviousTxSatoshis: 1000, PreviousTxOutIndex: 1, SequenceNumber: 1}}
+			require.NoError(t, tx.Inputs[0].PreviousTxIDAdd(&chainhash.Hash{}))
+			require.NoError(t, tx.AddP2PKHOutputFromAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1000))
+
+			if tc.opReturnSize > 0 {
+				require.NoError(t, tx.AddOpReturnOutput(make([]byte, tc.opReturnSize)))
+			}
+
+			before := rejectionCounts(t)
+
+			err := ps.processTransactionInternal(t.Context(), tx)
+			if tc.wantErr {
+				require.ErrorIs(t, err, errors.ErrTxMissingParent)
+			} else {
+				require.NoError(t, err)
+			}
+
+			requireRejectionDelta(t, before, rejectionReasonMissingParent, tc.wantCounted)
+		})
+	}
 }

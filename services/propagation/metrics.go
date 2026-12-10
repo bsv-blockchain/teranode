@@ -44,6 +44,7 @@ var (
 	prometheusTransactionSize           prometheus.Histogram
 	prometheusInvalidTransactions       prometheus.Counter
 	prometheusBatchHandlerRejections    prometheus.Counter
+	prometheusRejectedTransactions      *prometheus.CounterVec
 )
 
 // Synchronization primitive for ensuring metrics are initialized exactly once.
@@ -139,4 +140,18 @@ func _initPrometheusMetrics() {
 			Help:      "Number of batch/tx requests rejected due to server at capacity (BatchHandlerLimit reached)",
 		},
 	)
+	prometheusRejectedTransactions = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "propagation",
+			Name:      "rejected_transactions_total",
+			Help:      "Number of transactions the validator rejected on a path where propagation waits for the verdict (in-process validation, or the large-transaction HTTP fallback), by reason",
+		},
+		[]string{"reason"},
+	)
+
+	// Create every series up front, so each reason reads 0 rather than absent.
+	for _, reason := range rejectionReasons {
+		prometheusRejectedTransactions.WithLabelValues(reason)
+	}
 }
