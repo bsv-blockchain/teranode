@@ -56,6 +56,10 @@ func TestRunRefusesAStoreWhoseLaneConversionIsComplete(t *testing.T) {
 		seedURL, "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
 	require.ErrorIs(t, err, errors.ErrConfiguration)
 	require.ErrorContains(t, err, "convert-lane-history --reopen")
+
+	opened, err := filepath.Glob(filepath.Join(dbs, "utxo*"))
+	require.NoError(t, err)
+	require.Empty(t, opened, "the UTXO store is not opened")
 }
 
 // TestRunRejectsUnparseableSeedURLWithoutEchoingIt covers the credential half

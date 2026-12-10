@@ -114,11 +114,6 @@ func run(ctx context.Context, logger ulogger.Logger, s *settings.Settings, block
 		return errors.NewStorageError("failed to create seed store", err)
 	}
 
-	utxoStore, err := utxofactory.NewStore(ctx, logger, s, "seedimport", false)
-	if err != nil {
-		return errors.NewStorageError("failed to create utxo store", err)
-	}
-
 	bcStoreURL := s.BlockChain.StoreURL
 	if bcStoreURL == nil {
 		return errors.NewConfigurationError("blockchain store URL not found in config")
@@ -130,9 +125,14 @@ func run(ctx context.Context, logger ulogger.Logger, s *settings.Settings, block
 	}
 
 	// The import writes records without lane positions, which a completed conversion would vouch
-	// for at the next start at shadow.
+	// for at the next start at shadow. Checked before the UTXO store opens.
 	if err = blockchainsvc.RefuseOffAfterLaneConversion(ctx, bcStore, "seedimport"); err != nil {
 		return err
+	}
+
+	utxoStore, err := utxofactory.NewStore(ctx, logger, s, "seedimport", false)
+	if err != nil {
+		return errors.NewStorageError("failed to create utxo store", err)
 	}
 
 	if s.ChainCfgParams == nil {
