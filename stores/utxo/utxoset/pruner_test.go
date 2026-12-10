@@ -322,7 +322,7 @@ func TestOldestJournalLeafLeftAfterADropPass(t *testing.T) {
 }
 
 // Each labelled reclaim counter exports every label value at zero before its first event, so the
-// dashboard's increase() sees that first event; a series born at one would hide it.
+// dashboard's increase() sees that event once a scrape has seen the zero; a series born at one hides it.
 func TestReclaimCountersExportEveryLabelFromTheStart(t *testing.T) {
 	require.GreaterOrEqual(t, testutil.CollectAndCount(partitionsDropped), 4)
 	require.GreaterOrEqual(t, testutil.CollectAndCount(bodiesCarried), 2)

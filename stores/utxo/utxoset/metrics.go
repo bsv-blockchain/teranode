@@ -157,7 +157,7 @@ var (
 	})
 	retainedFromHeight = promauto.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "utxoset_prune_retained_from_height",
-		Help: "First block height of the oldest partition the table still holds, as the last prune pass to list it left it",
+		Help: "First block height of the oldest partition the table still holds, as the last prune pass to list it left it; when that pass left none of the partitions it listed, the height retained history starts at the earliest",
 	}, []string{"table"})
 	reclaimOverdue = promauto.NewGaugeVec(prometheus.GaugeOpts{
 		Name: "utxoset_prune_overdue_blocks",

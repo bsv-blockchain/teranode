@@ -252,15 +252,10 @@ func (s *Store) dropStampedTxMinedWindows(ctx context.Context, height uint32) (i
 		return 0, err
 	}
 
-	undoFloor, err := s.oldestUndoPartitionStart(ctx)
-	if err != nil {
-		return 0, err
-	}
-
 	dropped := 0
 
 	// Oldest first and stopping at the first partition that cannot go, so windows[dropped] is the
-	// oldest left whichever way the pass ends.
+	// oldest left whichever way the pass ends, a failed undo-floor read below included.
 	defer func() {
 		from, overdue, listed := txMinedLeft(windows, dropped, records, height, s.undoMaxLife())
 		if listed {
@@ -269,6 +264,11 @@ func (s *Store) dropStampedTxMinedWindows(ctx context.Context, height uint32) (i
 
 		reclaimOverdue.WithLabelValues("tx_mined").Set(float64(overdue))
 	}()
+
+	undoFloor, err := s.oldestUndoPartitionStart(ctx)
+	if err != nil {
+		return 0, err
+	}
 
 	for _, w := range windows {
 		wLo := w.window * TxMinedPartitionBlocks
