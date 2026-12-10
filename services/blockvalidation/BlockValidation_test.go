@@ -5417,18 +5417,21 @@ func TestBlockValidation_FloaterPersistedInvalidWhenCaughtUp(t *testing.T) {
 		// parent, "fork" for a block on a competing branch.
 		minedIn    string
 		wantReason []string
+		// hangLabelRead holds the label's read of the child's record past the caller's deadline.
+		hangLabelRead bool
 	}{
 		{name: "parent gone, child never mined", wantReason: []string{"missing parent", "not in the UTXO store"}},
 		{name: "child already mined in the block's parent", minedIn: "parent", wantReason: []string{"repeat", "already mined in block", "height 1"}},
 		{name: "child mined only on a fork", minedIn: "fork", wantReason: []string{"missing parent"}},
+		{name: "the label's read hangs, the verdict is still stored", minedIn: "parent", hangLabelRead: true, wantReason: []string{"missing parent"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			floaterPersistedInvalidWhenCaughtUp(t, tc.minedIn, tc.wantReason)
+			floaterPersistedInvalidWhenCaughtUp(t, tc.minedIn, tc.wantReason, tc.hangLabelRead)
 		})
 	}
 }
 
-func floaterPersistedInvalidWhenCaughtUp(t *testing.T, minedIn string, wantReason []string) {
+func floaterPersistedInvalidWhenCaughtUp(t *testing.T, minedIn string, wantReason []string, hangLabelRead bool) {
 	t.Helper()
 	initPrometheusMetrics()
 
@@ -5546,10 +5549,27 @@ func floaterPersistedInvalidWhenCaughtUp(t *testing.T, minedIn string, wantReaso
 	)
 	require.NoError(t, err)
 
-	blockValidation := NewBlockValidation(ctx, ulogger.TestLogger{}, tSettings, blockchainClient, subtreeStore, txStore, utxoStore, nil, subtreeValidationClient)
+	var validationStore utxostore.Store = utxoStore
 
-	err = blockValidation.ValidateBlock(context.Background(), block, "http://localhost")
+	validateCtx := context.Background()
+
+	if hangLabelRead {
+		release := make(chan struct{})
+		t.Cleanup(func() { close(release) })
+
+		validationStore = hangingBlockIDsStore{Store: utxoStore, hash: *childTx.TxIDChainHash(), release: release}
+
+		var cancelValidate context.CancelFunc
+		validateCtx, cancelValidate = context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancelValidate()
+	}
+
+	blockValidation := NewBlockValidation(ctx, ulogger.TestLogger{}, tSettings, blockchainClient, subtreeStore, txStore, validationStore, nil, subtreeValidationClient)
+	blockValidation.floaterLabelTimeout = time.Second
+
+	err = blockValidation.ValidateBlock(validateCtx, block, "http://localhost")
 	require.Error(t, err)
+	require.NoError(t, validateCtx.Err(), "the label must leave the caller time to store the verdict")
 	require.True(t, errors.Is(err, errors.ErrBlockInvalid), "caught-up floater must surface BLOCK_INVALID, got: %v", err)
 	require.ErrorIs(t, err, errors.ErrBlockIncomplete, "the verdict keeps block.Valid's cause")
 
@@ -5557,7 +5577,7 @@ func floaterPersistedInvalidWhenCaughtUp(t *testing.T, minedIn string, wantReaso
 		require.ErrorContains(t, err, want)
 	}
 
-	if minedIn == "parent" {
+	if minedIn == "parent" && !hangLabelRead {
 		require.ErrorContains(t, err, blockB1.Hash().String())
 	} else {
 		require.NotContains(t, err.Error(), "repeat")
@@ -5584,6 +5604,25 @@ type failingAncestryClient struct {
 
 func (failingAncestryClient) CheckBlockIsAncestorOfBlock(context.Context, []uint32, *chainhash.Hash) (bool, error) {
 	return false, errors.NewServiceError("blockchain unavailable")
+}
+
+// hangingBlockIDsStore holds a read of hash's block ids until release closes, ignoring the context as
+// a store whose reads do not honour it would; once released, the read fails.
+type hangingBlockIDsStore struct {
+	utxostore.Store
+	hash    chainhash.Hash
+	release chan struct{}
+}
+
+func (s hangingBlockIDsStore) Get(ctx context.Context, hash *chainhash.Hash, f ...fields.FieldName) (*meta.Data, error) {
+	if *hash == s.hash && len(f) == 1 && f[0] == fields.BlockIDs {
+		<-s.release
+
+		// The test is over and its store may be closing, so the abandoned read touches nothing.
+		return nil, errors.NewServiceError("released after the test")
+	}
+
+	return s.Store.Get(ctx, hash, f...)
 }
 
 // hangingAncestryClient answers no ancestry check until the caller's context ends.

@@ -3946,7 +3946,29 @@ func (u *BlockValidation) floaterReason(ctx context.Context, block *model.Block,
 	labelCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	if earlier, ok := u.minedInAncestor(labelCtx, block, &missing.TxHash); ok {
+	// Not every store's read honours its context, so the verdict waits for the lookup only until the
+	// deadline. A lookup still running then finishes on its own and is discarded.
+	type lookup struct {
+		earlier string
+		ok      bool
+	}
+
+	found := make(chan lookup, 1)
+
+	go func() {
+		earlier, ok := u.minedInAncestor(labelCtx, block, &missing.TxHash)
+		found <- lookup{earlier: earlier, ok: ok}
+	}()
+
+	var repeat lookup
+
+	select {
+	case repeat = <-found:
+	case <-labelCtx.Done():
+		u.logger.Warnf("[ValidateBlock][%s] gave up after %s looking for an earlier block that mined transaction %s, to label the verdict", block.Hash().String(), timeout, missing.TxHash.String())
+	}
+
+	if earlier, ok := repeat.earlier, repeat.ok; ok {
 		return fmt.Sprintf("repeat: transaction %s is already mined in %s on this block's chain, so the block mines it again",
 			missing.TxHash.String(), earlier)
 	}
