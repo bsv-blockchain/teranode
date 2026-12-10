@@ -188,8 +188,9 @@ const indexBatchOps = 1 << 16
 
 // SourceIndex is the frozen source of one numbering, built on disk by the scan of a stopped store
 // and read back by NumberStream: each transaction that takes a backfill position, under its
-// main-chain block and subtree or in the suffix. A transaction that keeps a position is not
-// written, so a store synced at shadow leaves the index empty.
+// main-chain block and subtree or in the suffix. A transaction that keeps a position gets no block
+// or suffix entry, so a store synced at shadow numbers nothing; copies added with AddCopy stay in
+// the index as they were added.
 //
 // The order within a subtree is txid order: the store keeps which block and subtree a transaction
 // is in, not where in the subtree.

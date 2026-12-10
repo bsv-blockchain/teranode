@@ -87,6 +87,8 @@ func TestTallyChecksTheReservedLanesAgainstTheSegments(t *testing.T) {
 
 			require.Equal(t, SlotPosition, tally.SpenderCount(lane.Pack(3, 7)))
 			require.Equal(t, SlotPosition, tally.SpenderCount(inSegment))
+			require.Equal(t, SlotPosition, tally.SpenderCount(lane.Pack(lane.BackfillLane, 2)), "the segment's first position")
+			require.Equal(t, SlotPosition, tally.SpenderCount(lane.Pack(lane.BackfillLane, 10)), "the segment's last position")
 			require.Equal(t, want(SlotConversionOut, SlotPosition), tally.SpenderCount(outside))
 			require.Equal(t, want(SlotCoinbaseLane, SlotPosition), tally.SpenderCount(lane.CoinbasePosition(10)))
 
