@@ -12,6 +12,7 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/stores/blob"
+	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/blob/storetypes"
 	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
 	"github.com/bsv-blockchain/teranode/util/lane"
@@ -167,6 +168,109 @@ func TestMinedStepWritesTheBlocksProofFile(t *testing.T) {
 	}
 }
 
+// pruneAfterProofWrite deletes the block's proof file at the first lowering or cancel after each
+// write, as a pruner that took the file's deletion row before the write cancelled it deletes from
+// its copy of the row. times is how many writes it deletes, -1 for every one.
+type pruneAfterProofWrite struct {
+	blob.Store
+	times, deleted int
+	written        bool
+}
+
+func (s *pruneAfterProofWrite) Set(ctx context.Context, key []byte, fileType fileformat.FileType, value []byte, opts ...options.FileOption) error {
+	if fileType == fileformat.FileTypeLaneProof {
+		s.written = true
+	}
+
+	return s.Store.Set(ctx, key, fileType, value, opts...)
+}
+
+func (s *pruneAfterProofWrite) SetDAH(ctx context.Context, key []byte, fileType fileformat.FileType, dah uint32, opts ...options.FileOption) error {
+	if err := s.Store.SetDAH(ctx, key, fileType, dah, opts...); err != nil {
+		return err
+	}
+
+	if fileType == fileformat.FileTypeLaneProof && s.written && (s.times < 0 || s.deleted < s.times) {
+		s.written = false
+		s.deleted++
+
+		return s.Store.Del(ctx, key, fileType)
+	}
+
+	return nil
+}
+
+// A pruner delete of the proof file that lands after the mined step's write and keep is caught
+// before mined_set: the file is written again, and if it is gone again strict refuses the block.
+func TestMinedStepRewritesAProofFileAPrunerDeleted(t *testing.T) {
+	cases := []struct {
+		name   string
+		strict bool
+		// times is how many of the step's writes the pruner deletes, -1 for every one.
+		times int
+	}{
+		{name: "deleted once, at strict", strict: true, times: 1},
+		{name: "deleted every time, at strict", strict: true, times: -1},
+		{name: "deleted once, before strict", times: 1},
+		{name: "deleted every time, before strict", times: -1},
+	}
+
+	for i, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			ctx := context.Background()
+			f := newQuickLaneCommitFixture(t, fmt.Sprintf("PROOF_PRUNED_%d", i))
+			withSubtreeFiles(t, f)
+
+			attempt := quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
+			require.NoError(t, f.bv.storeQuickLaneBitmaps(ctx, f.block, quickLanePositionsFrom(attempt).subtreeBitmaps(len(f.block.Subtrees))))
+			f.bv.settings.UtxoStore.SetLaneConversionFinished(c.strict)
+			require.Equal(t, c.strict, f.bv.settings.UtxoStore.LaneStrict())
+			storeUnderReservedID(t, f)
+
+			pruner := &pruneAfterProofWrite{Store: f.bv.subtreeStore, times: c.times}
+			f.bv.subtreeStore = pruner
+			failures := lane.ProofFileFailures(lane.BlockPeer)
+			refusals := lane.StrictRefusals(laneBlockValidationService, lane.StrictMinedStep, lane.StrictReasonProofFile)
+
+			cachedWithSubtrees(t, f)
+			err := f.bv.setTxMinedStatus(ctx, f.block.Hash())
+
+			if c.times > 0 {
+				// Written again before mined_set.
+				require.NoError(t, err)
+				require.True(t, blockMined(t, f))
+				require.Equal(t, 1, pruner.deleted)
+				require.Equal(t, failures, lane.ProofFileFailures(lane.BlockPeer))
+				require.Empty(t, proofFileFault(t, f, pruner.Store))
+
+				return
+			}
+
+			require.Equal(t, failures+1, lane.ProofFileFailures(lane.BlockPeer))
+
+			if !c.strict {
+				// Before strict the step goes on without the file, as after a failed write.
+				require.NoError(t, err)
+				require.True(t, blockMined(t, f))
+
+				return
+			}
+
+			require.Error(t, err)
+			require.Equal(t, refusals+1, lane.StrictRefusals(laneBlockValidationService, lane.StrictMinedStep, lane.StrictReasonProofFile))
+			require.False(t, blockMined(t, f), "mined_set stays false for the retry")
+
+			// The retry, once the pruner is done, writes the file and marks the block mined.
+			pruner.times = 0
+
+			cachedWithSubtrees(t, f)
+			require.NoError(t, f.bv.setTxMinedStatus(ctx, f.block.Hash()))
+			require.True(t, blockMined(t, f))
+			require.Empty(t, proofFileFault(t, f, pruner.Store))
+		})
+	}
+}
+
 // proofFileFault is what is wrong with the proof file of f's block in store, "" when it lists the
 // block's subtrees in order, each record's position in the subtree holding the record, the
 // coinbase at the block's stored ID in subtree 0, and nothing else.
@@ -304,6 +408,8 @@ func TestMinedProofFileLivesAsLongAsItsSubtreeFiles(t *testing.T) {
 		scheduled, toCheck, promoted bool
 		// checkFailsFrom fails the subtree file checks from that call on (1 is the first check).
 		checkFailsFrom int
+		// lowered: an earlier attempt left the proof file lowered.
+		lowered bool
 		// permanent: the file ends with no deletion height; otherwise it ends at the tip plus retention.
 		permanent bool
 	}{
@@ -311,6 +417,7 @@ func TestMinedProofFileLivesAsLongAsItsSubtreeFiles(t *testing.T) {
 		{name: "subtree file due for deletion", scheduled: true},
 		{name: "subtree file not yet validated", toCheck: true},
 		{name: "the check fails", checkFailsFrom: 1, permanent: true},
+		{name: "the check fails after an earlier attempt lowered the file", checkFailsFrom: 1, lowered: true, permanent: true},
 		{name: "the check after the lowering fails", scheduled: true, checkFailsFrom: 2, permanent: true},
 		{name: "the subtree file is promoted alongside", scheduled: true, promoted: true, permanent: true},
 	}
@@ -342,6 +449,12 @@ func TestMinedProofFileLivesAsLongAsItsSubtreeFiles(t *testing.T) {
 				require.NoError(t, err)
 				require.NoError(t, f.subtreeStore.Set(ctx, hash[:], fileformat.FileTypeSubtreeToCheck, data))
 				require.NoError(t, f.subtreeStore.Del(ctx, hash[:], fileformat.FileTypeSubtree))
+			}
+
+			if tc.lowered {
+				require.NoError(t, store.Set(ctx, f.block.Hash()[:], fileformat.FileTypeLaneProof, []byte("earlier")))
+				require.NoError(t, store.SetDAH(ctx, f.block.Hash()[:], fileformat.FileTypeLaneProof, scheduledAt))
+				require.Equal(t, scheduledAt, store.dah)
 			}
 
 			if tc.checkFailsFrom > 0 {

@@ -15,12 +15,15 @@ import (
 // block's subtrees in block order, each with the positions it took by lane, so a merkle proof finds
 // the subtree holding a transaction from its lane position. The mined step writes it, for every
 // block, this node's own included, from the lane bitmaps files it reads for the rows, after the
-// strict checks and before the rows insert. So at strict lane input a block this step marks mined
-// has its file, holding the positions its rows hold. Before strict a block can be marked mined with
+// strict checks and before the rows insert, and checks it is still there after the insert
+// (confirmMinedProofFile). So at strict lane input a block this step marks mined has its file,
+// holding the positions its rows hold, unless a pruner delete already under way lands after that
+// check. Before strict a block can be marked mined with
 // no file (marked before this step wrote files, or its write failed), with one as incomplete as its
 // lane bitmaps files (a count mismatch the step logs and lets through), or with one due for deletion
-// before its subtree files (a keep that failed), until a backfill or a later run of this step writes
-// it again. Otherwise it lives as the block's subtree files do: written permanent and lowered to the
+// before its subtree files (a keep that failed and could not make it permanent again). This step
+// does not run again for a block marked mined, so only the backfill repairs such a file, and it has
+// to overwrite a proof file that is there rather than pass over it. Otherwise it lives as the block's subtree files do: written permanent and lowered to the
 // longer of the two subtree retentions unless they are permanent already, made permanent by the
 // block persister with them, extended with them after a failed attempt or a conflicting rewrite,
 // and deleted with them by the rewind tool. A block with no subtrees has no proof file: its
@@ -63,22 +66,54 @@ func minedProofFile(block *model.Block, blockID uint32, files *minedLaneFiles) (
 	return p, nil
 }
 
-// storeMinedProofFile writes block's proof file for the mined step. Before strict lane input a
-// failure is counted and logged and the step goes on; at strict it refuses the block
-// (refuseMinedStep), which stays not yet mined for the retry.
-func (u *BlockValidation) storeMinedProofFile(ctx context.Context, block *model.Block, blockID uint32, files *minedLaneFiles) error {
+// storeMinedProofFile writes block's proof file for the mined step, and reports whether it wrote
+// one. A failure goes to proofFileFailed.
+func (u *BlockValidation) storeMinedProofFile(ctx context.Context, block *model.Block, blockID uint32, files *minedLaneFiles) (bool, error) {
 	err := u.writeMinedProofFile(ctx, block, blockID, files)
 	if err == nil {
-		return nil
+		return len(block.Subtrees) > 0, nil
 	}
 
+	return false, u.proofFileFailed(block, err)
+}
+
+// confirmMinedProofFile runs after the rows insert, the last step before mined_set, and checks that
+// the proof file this attempt wrote is still there. A pruner that took the file's deletion row
+// before this attempt cancelled it deletes the rewritten file from its copy of the row, so a file
+// found missing is written and kept again, and one still missing fails as a failed write does. A
+// delete that lands after this check is not caught.
+func (u *BlockValidation) confirmMinedProofFile(ctx context.Context, block *model.Block, blockID uint32, files *minedLaneFiles) error {
+	hash := block.Hash()
+
+	exists, err := u.subtreeStore.Exists(ctx, hash[:], fileformat.FileTypeLaneProof)
+	if err == nil && !exists {
+		u.logger.Warnf("[setTxMined][%s] the block's proof file was deleted after this attempt wrote it, and is written again", hash.String())
+
+		if err = u.writeMinedProofFile(ctx, block, blockID, files); err == nil {
+			if exists, err = u.subtreeStore.Exists(ctx, hash[:], fileformat.FileTypeLaneProof); err == nil && !exists {
+				err = errors.NewStorageError("[setTxMined][%s] the block's proof file was deleted again after it was written", hash.String())
+			}
+		}
+	}
+
+	if err != nil {
+		return u.proofFileFailed(block, err)
+	}
+
+	return nil
+}
+
+// proofFileFailed counts a failed proof file. At strict lane input it refuses the block
+// (refuseMinedStep), which stays not yet mined for the retry; before strict it logs, and the step
+// goes on without the file.
+func (u *BlockValidation) proofFileFailed(block *model.Block, err error) error {
 	lane.CountProofFileFailure(lane.BlockPeer)
 
 	if u.settings.UtxoStore.LaneStrict() {
 		return refuseMinedStep(block, lane.StrictReasonProofFile, 1, err)
 	}
 
-	u.logger.Warnf("[setTxMined][%s] the block's proof file could not be built, written or kept with its subtree files, and the step goes on to its rows: %v", block.Hash().String(), err)
+	u.logger.Warnf("[setTxMined][%s] the block's proof file could not be built, written or kept with its subtree files, and the step goes on without it: %v", block.Hash().String(), err)
 
 	return nil
 }
@@ -102,11 +137,15 @@ func (u *BlockValidation) writeMinedProofFile(ctx context.Context, block *model.
 
 	hash := block.Hash()
 
-	// As a rewritten lane bitmaps file, written with no deletion height, which schedules nothing and
-	// cancels nothing. A failed first check, or a stop before it, leaves the file with no deletion
-	// height or with the one an earlier attempt gave it. An attempt stopped between its lowering and
-	// its second check can leave it lowered under subtree files the block persister promoted in
-	// between; the next attempt whose check succeeds cancels that.
+	// As a rewritten lane bitmaps file: a deletion an earlier attempt scheduled is cancelled first,
+	// since a write with no deletion height does not cancel it, and the file is then written with
+	// none. A failed first check, or a stop before it, leaves the file kept for good. An attempt
+	// stopped between its lowering and its second check can leave it lowered under subtree files the
+	// block persister promoted in between; the next attempt cancels that.
+	if err = u.subtreeStore.SetDAH(ctx, hash[:], fileformat.FileTypeLaneProof, 0); err != nil && !errors.Is(err, errors.ErrNotFound) {
+		return errors.NewStorageError("[setTxMined][%s] cancelling an earlier deletion of the block's proof file", hash.String(), err)
+	}
+
 	if err = u.subtreeStore.Set(ctx, hash[:], fileformat.FileTypeLaneProof, data, bloboptions.WithAllowOverwrite(true)); err != nil {
 		return errors.NewStorageError("[setTxMined][%s] storing the block's proof file", hash.String(), err)
 	}

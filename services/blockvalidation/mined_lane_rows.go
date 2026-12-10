@@ -24,7 +24,8 @@ import (
 // insert-only and takes the same rows twice, so a retry after a kill changes nothing. An invalid
 // block and a run that unmarks a block take no rows, and neither holds mined_set back. A failure
 // returns an error, which leaves mined_set false for the retry.
-// Before the insert it writes the block's proof file from the same files (storeMinedProofFile).
+// Before the insert it writes the block's proof file from the same files (storeMinedProofFile), and
+// after it checks the file is still there (confirmMinedProofFile).
 // files are the block's lane bitmaps files the setMined worker read before its mined write, or nil
 // to read them here (readMinedLaneFiles). members is what the block's mined write returned
 // for its members' own lane positions, nil when the run made no mined write (quick validation's
@@ -70,8 +71,10 @@ func (u *BlockValidation) storeMinedLaneRows(ctx context.Context, block *model.B
 
 	// The proof file goes in after the checks and before the rows. An attempt the checks refuse
 	// neither writes one nor removes one an earlier attempt wrote.
+	proofWritten := false
+
 	if files != nil {
-		if err = u.storeMinedProofFile(ctx, block, meta.ID, files); err != nil {
+		if proofWritten, err = u.storeMinedProofFile(ctx, block, meta.ID, files); err != nil {
 			return err
 		}
 	}
@@ -94,6 +97,10 @@ func (u *BlockValidation) storeMinedLaneRows(ctx context.Context, block *model.B
 	}
 
 	u.checkLaneMembership(block, meta.ID, taken, members)
+
+	if proofWritten {
+		return u.confirmMinedProofFile(ctx, block, meta.ID, files)
+	}
 
 	return nil
 }
