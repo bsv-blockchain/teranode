@@ -1,0 +1,14 @@
+diff --git a/services/blockassembly/subtreeprocessor/prepare_fork_block.go b/services/blockassembly/subtreeprocessor/prepare_fork_block.go
+index 4a1f0c77c..d273660b8 100644
+--- a/services/blockassembly/subtreeprocessor/prepare_fork_block.go
++++ b/services/blockassembly/subtreeprocessor/prepare_fork_block.go
+@@ -449,7 +449,8 @@ func (stp *SubtreeProcessor) takePreparedForkSet(blocks []*model.Block) (*Sorted
+ 	}
+ 
+ 	// the processor waits with no limit: every retired builder is cancelled, so its own gate wait ends
+-	retiredBytes, _ := stp.retiredForkBytes(context.Background(), gcCycle, skip)
++	retiredBytes := uint64(0) // mutant: the cancelled builds are neither waited for nor charged
++	_, _ = gcCycle, skip
+ 
+ 	if !usable {
+ 		return nil, nil, false, retiredBytes, retiredSnapshot
