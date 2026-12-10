@@ -115,6 +115,32 @@ func TestSpendMultiNativePayloadRoundTrip(t *testing.T) {
 	if got, _ := m["spendingData"].([]byte); !bytes.Equal(got, sd.Bytes()) {
 		t.Fatalf("spendingData = %x, want %x", got, sd.Bytes())
 	}
+
+	// An outpoint-only spend adds exactly one key, the skip, and still carries a 32-byte hash, so
+	// a module that predates the key compares it and refuses the spend.
+	bItem.spend.OutpointOnly = true
+	bItem.spend.UTXOHash = &chainhash.Hash{}
+
+	payload, err = encodeNativeOpPayload(subOpSpendMulti, []any{[]aerospike.MapValue{s.createSpendMapValue(idx, bItem)}})
+	if err != nil {
+		t.Fatalf("encode outpoint-only payload: %v", err)
+	}
+
+	var outpointOnly []any
+	if err := msgpack.Unmarshal(payload, &outpointOnly); err != nil {
+		t.Fatalf("decode outpoint-only payload: %v", err)
+	}
+
+	m, _ = outpointOnly[1].([]any)[0].([]any)[0].(map[string]any)
+	if len(m) != 6 {
+		t.Fatalf("outpoint-only spend map has %d keys, want 6: %#v", len(m), m)
+	}
+	if skip, ok := m[spendItemSkipUtxoHash].(bool); !ok || !skip {
+		t.Fatalf("%s = %#v, want true", spendItemSkipUtxoHash, m[spendItemSkipUtxoHash])
+	}
+	if got, _ := m["utxoHash"].([]byte); len(got) != chainhash.HashSize {
+		t.Fatalf("outpoint-only utxoHash has %d bytes, want %d", len(got), chainhash.HashSize)
+	}
 }
 
 // toInt64 coerces a msgpack-decoded numeric (which may be any int/uint width)

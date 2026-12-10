@@ -3,6 +3,7 @@ package packedsql
 import (
 	"context"
 
+	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
@@ -80,6 +81,10 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, v
 			return nil, nil, err
 		}
 
+		if err = s.decorateMissingParents(ctx, md.Tx); err != nil {
+			return nil, nil, err
+		}
+
 		if value {
 			_, err = dbTx.Exec(ctx,
 				`UPDATE packed_txs SET flags = flags | 4,
@@ -144,22 +149,28 @@ func (s *Store) SpendsMadeBy(ctx context.Context, txHash chainhash.Hash) ([]*utx
 		return nil, errors.NewTxNotFoundError("packedsql: no transaction %s", txHash)
 	}
 
+	if err = s.decorateMissingParents(ctx, md.Tx); err != nil {
+		return nil, err
+	}
+
+	return utxo.SpendsForTx(md.Tx)
+}
+
+func (s *Store) decorateMissingParents(ctx context.Context, tx *bt.Tx) error {
 	stripped := false
 
-	for _, input := range md.Tx.Inputs {
+	for _, input := range tx.Inputs {
 		if input.PreviousTxScript == nil || len(*input.PreviousTxScript) == 0 {
 			input.PreviousTxScript = nil
 			stripped = true
 		}
 	}
 
-	if stripped {
-		if err = s.PreviousOutputsDecorate(ctx, md.Tx); err != nil {
-			return nil, err
-		}
+	if !stripped {
+		return nil
 	}
 
-	return utxo.SpendsForTx(md.Tx)
+	return s.PreviousOutputsDecorate(ctx, tx)
 }
 
 func (s *Store) RemoveFromConflictingChildren(ctx context.Context, removals []utxo.ConflictingChildRemoval) error {

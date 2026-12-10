@@ -32,10 +32,12 @@ import (
 	tpostgres "github.com/bsv-blockchain/teranode/test/utils/postgres"
 	"github.com/bsv-blockchain/teranode/test/utils/transactions"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
 	testutil "github.com/bsv-blockchain/teranode/util/test"
 	"github.com/prometheus/client_golang/prometheus"
+	promtestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -51,7 +53,7 @@ func (s *quickLaneSource) Next(context.Context) (uint64, error) {
 
 // quickLaneStore is a UTXO store the quick-validation lane tests run on. outpointOnly is the
 // block's below-checkpoint mode on that store: utxoset nets the block (BV-QUICK-032); Aerospike
-// does not support outpoint-only spends, so it takes the ordinary quick path.
+// spends by outpoint only there, and its other rows take the ordinary quick path.
 type quickLaneStore struct {
 	name         string
 	outpointOnly bool
@@ -62,6 +64,14 @@ func quickLaneStores() []quickLaneStore {
 	return []quickLaneStore{
 		{name: "utxoset", outpointOnly: true, open: openQuickLaneUtxoset},
 		{name: "aerospike udf", open: func(t *testing.T, s *settings.Settings) utxo.Store { return openQuickLaneAerospike(t, s, false) }},
+		{name: "aerospike outpoint only", outpointOnly: true, open: func(t *testing.T, s *settings.Settings) utxo.Store {
+			store := openQuickLaneAerospike(t, s, false)
+			if !utxo.OutpointOnlySpendReady(store) {
+				t.Skip("the server's mod-teranode does not skip the utxo hash, so the node never spends by outpoint")
+			}
+
+			return store
+		}},
 		{name: "aerospike native", open: func(t *testing.T, s *settings.Settings) utxo.Store { return openQuickLaneAerospike(t, s, true) }},
 		{name: "aerospike one at a time", open: func(t *testing.T, s *settings.Settings) utxo.Store {
 			return listRefusingStore{openQuickLaneAerospike(t, s, false)}
@@ -89,6 +99,20 @@ func (listRefusingStore) SpendAndCreateMulti(_ context.Context, txs []*bt.Tx, _ 
 func openQuickLaneUtxoset(t *testing.T, tSettings *settings.Settings) utxo.Store {
 	t.Helper()
 
+	return openQuickLaneUtxosetWith(t, tSettings, false)
+}
+
+// openQuickLaneUtxosetPrepared is openQuickLaneUtxoset on a database with every lane column, as
+// after prepare-lane-schema and a restart, so its coin rows carry their transactions' positions.
+func openQuickLaneUtxosetPrepared(t *testing.T, tSettings *settings.Settings) utxo.Store {
+	t.Helper()
+
+	return openQuickLaneUtxosetWith(t, tSettings, true)
+}
+
+func openQuickLaneUtxosetWith(t *testing.T, tSettings *settings.Settings, prepare bool) utxo.Store {
+	t.Helper()
+
 	dsn, cleanup, err := tpostgres.SetupTestPostgresContainer()
 	if err != nil {
 		testutil.SkipIfContainerUnavailable(t, err)
@@ -99,6 +123,13 @@ func openQuickLaneUtxoset(t *testing.T, tSettings *settings.Settings) utxo.Store
 
 	storeURL, err := url.Parse(dsn)
 	require.NoError(t, err)
+
+	if prepare {
+		first, err := utxoset.New(context.Background(), ulogger.TestLogger{}, tSettings, storeURL)
+		require.NoError(t, err)
+		require.NoError(t, first.PrepareLaneSchema(context.Background()))
+		require.NoError(t, first.Close(context.Background()))
+	}
 
 	store, err := utxoset.New(context.Background(), ulogger.TestLogger{}, tSettings, storeURL)
 	require.NoError(t, err)
@@ -324,59 +355,156 @@ func TestQuickValidationLaneRowsAreTheRecordsPositions(t *testing.T) {
 	}
 }
 
-// A transaction whose create is skipped as unspendable has no record and no position, so the rows
-// leave it out and the count does not expect it; one stored before the block keeps its position.
+// A skipped unspendable transaction is looked up only when its batch found records already written,
+// as the block-ID restamp does: a first attempt counts one stored before the block as without a
+// record; a redo of a batch whose listed record was written reads it and the restamp stamps it.
 func TestQuickValidationLaneRowsLeaveOutTransactionsStoredWithoutARecord(t *testing.T) {
-	kind := quickLaneStores()[1]
-	bv, store, _ := newQuickLaneHarness(t, kind)
+	stores := quickLaneStores()
+	// utxoset nets a block below the hardcoded checkpoint and so skips nothing; off the netting path
+	// it skips. It deletes a spent coin, so a redo there cannot offer the skipped spend again.
+	stores[0].outpointOnly = false
 
-	bv.settings.BlockValidation.QuickValidateSkipUtxoLock = true
-	bv.settings.BlockValidation.SkipUnspendableTxStorageDuringCatchup = true
+	for i, kind := range stores[:3] {
+		redo := i > 0
 
-	root, key := seedRoot(t, store, 3, "QUICK_LANE_UNSPENDABLE")
+		t.Run(kind.name, func(t *testing.T) {
+			var positionReads atomic.Int32
 
-	opReturnOf := func(vout uint32, data string) *bt.Tx {
-		tx := bt.NewTx()
-		require.NoError(t, tx.FromUTXOs(&bt.UTXO{
-			TxIDHash:      root.TxIDChainHash(),
-			Vout:          vout,
-			LockingScript: root.Outputs[vout].LockingScript,
-			Satoshis:      root.Outputs[vout].Satoshis,
-		}))
-		tx.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{0x00})
-		require.NoError(t, tx.AddOpReturnOutput([]byte(data)))
+			open := kind.open
+			kind.open = func(t *testing.T, s *settings.Settings) utxo.Store {
+				return laneReadCountingStore{Store: open(t, s), reads: &positionReads}
+			}
 
-		return tx
+			bv, store, _ := newQuickLaneHarness(t, kind)
+
+			bv.settings.BlockValidation.QuickValidateSkipUtxoLock = true
+			bv.settings.BlockValidation.SkipUnspendableTxStorageDuringCatchup = true
+
+			root, key := seedRoot(t, store, 3, "QUICK_LANE_UNSPENDABLE_"+kind.name)
+
+			opReturnOf := func(vout uint32, data string) *bt.Tx {
+				tx := bt.NewTx()
+				require.NoError(t, tx.FromUTXOs(&bt.UTXO{
+					TxIDHash:      root.TxIDChainHash(),
+					Vout:          vout,
+					LockingScript: root.Outputs[vout].LockingScript,
+					Satoshis:      root.Outputs[vout].Satoshis,
+				}))
+				tx.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{0x00})
+				require.NoError(t, tx.AddOpReturnOutput([]byte(data)))
+
+				return tx
+			}
+
+			opReturn := opReturnOf(0, "quick-lane-unspendable")
+			storedBefore := opReturnOf(2, "quick-lane-stored-before")
+			spendable := spendOf(t, key, root, 1, 90_000)
+
+			_, _, err := store.SpendAndCreate(context.Background(), storedBefore, 100, utxo.WithCreateOnly())
+			require.NoError(t, err)
+
+			layout := [][]*bt.Tx{{opReturn, spendable, storedBefore}}
+			block := netBlockFor(layout)
+
+			blockIDs := func(tx *bt.Tx) []uint32 {
+				md, err := store.Get(context.Background(), tx.TxIDChainHash(), fields.BlockIDs)
+				require.NoError(t, err)
+
+				return md.BlockIDs
+			}
+
+			initPrometheusMetrics()
+
+			readBack := promtestutil.ToFloat64(prometheusBlockValidationQuickLaneRecords.WithLabelValues(quickLaneReadBack))
+			counted := promtestutil.ToFloat64(prometheusBlockValidationQuickLaneRecords.WithLabelValues(quickLaneWithoutRecord))
+			mismatches := laneMetric(t, "teranode_lane_row_count_mismatches_total", "", "")
+
+			ctx := quickValidateAttempt(t, bv, block, layout, kind, 0, 1)
+
+			_, err = store.Get(context.Background(), opReturn.TxIDChainHash())
+			require.ErrorIs(t, err, errors.ErrTxNotFound, "the unspendable transaction is stored without a record")
+			require.Zero(t, positionReads.Load(), "a first attempt reads no position back")
+			require.Equal(t, readBack, promtestutil.ToFloat64(prometheusBlockValidationQuickLaneRecords.WithLabelValues(quickLaneReadBack)))
+			require.Equal(t, counted+2, promtestutil.ToFloat64(prometheusBlockValidationQuickLaneRecords.WithLabelValues(quickLaneWithoutRecord)))
+			require.NotContains(t, blockIDs(storedBefore), block.ID, "the restamp leaves out the record stored before the block")
+
+			withoutRecord, complete := bv.writeQuickLaneBitmaps(ctx, block)
+			require.True(t, complete)
+			require.Equal(t, uint64(2), withoutRecord)
+			require.Equal(t, rowsOf(t, storedLanePositions(t, store, []*bt.Tx{spendable})), quickRows(t, bv, ctx, block),
+				"the rows leave out the record the restamp leaves out")
+
+			// The count the mined step checks leaves the transactions counted without a record out.
+			require.NoError(t, bv.checkLaneRowCount(block, 1, withoutRecord, 0))
+			require.Equal(t, mismatches, laneMetric(t, "teranode_lane_row_count_mismatches_total", "", ""))
+			require.Error(t, bv.checkLaneRowCount(block, 1, 0, 0))
+
+			// The subtree's file lists both by their node indexes after the coinbase, the one stored
+			// before the block too.
+			noRecord, total := quickLanePositionsFrom(ctx).noRecordOf(1)
+			require.Equal(t, uint64(2), total)
+			require.Equal(t, []uint64{1, 3}, noRecord[0].ToArray())
+
+			if !redo {
+				// At strict lane input the mined step accepts the rows only when the files list them.
+				bv.subtreeStore = blobmemory.New()
+				block.Subtrees = []*chainhash.Hash{{1}}
+				bitmaps := quickLanePositionsFrom(ctx).subtreeBitmaps(1)
+
+				bv.settings.UtxoStore.SetLaneConversionFinished(true)
+				require.True(t, bv.settings.UtxoStore.LaneStrict())
+
+				require.NoError(t, bv.storeQuickLaneFiles(context.Background(), block, bitmaps, noRecord))
+
+				_, err = bv.laneBlockRows(context.Background(), block, 0, nil)
+				require.NoError(t, err)
+
+				refused := lane.StrictRefusals(laneBlockValidationService, lane.StrictMinedStep, lane.StrictReasonCountMismatch)
+
+				require.NoError(t, bv.storeQuickLaneBitmaps(context.Background(), block, bitmaps))
+
+				_, err = bv.laneBlockRows(context.Background(), block, 0, nil)
+				require.Error(t, err)
+				require.Equal(t, refused+1, lane.StrictRefusals(laneBlockValidationService, lane.StrictMinedStep, lane.StrictReasonCountMismatch))
+
+				return
+			}
+
+			// A redo finds spendable written, so it looks the unspendable ones up.
+			again := quickValidateAttempt(t, bv, block, layout, kind, 0, 1)
+
+			require.Positive(t, positionReads.Load(), "a redo reads positions back")
+			require.Greater(t, promtestutil.ToFloat64(prometheusBlockValidationQuickLaneRecords.WithLabelValues(quickLaneReadBack)), readBack,
+				"the positions a redo reads back are counted")
+			require.Contains(t, blockIDs(storedBefore), block.ID, "the restamp reaches the record stored before the block")
+
+			withoutRecord, complete = bv.writeQuickLaneBitmaps(again, block)
+			require.True(t, complete)
+			require.Equal(t, uint64(1), withoutRecord)
+			require.Equal(t, rowsOf(t, storedLanePositions(t, store, []*bt.Tx{spendable, storedBefore})), quickRows(t, bv, again, block),
+				"a record found on a redo keeps its position in the rows")
+			require.NoError(t, bv.checkLaneRowCount(block, 2, withoutRecord, 0))
+
+			noRecord, _ = quickLanePositionsFrom(again).noRecordOf(1)
+			require.Equal(t, []uint64{1}, noRecord[0].ToArray(), "a redo lists only the transaction with no record")
+		})
+	}
+}
+
+// laneReadCountingStore counts the reads that ask for lane positions.
+type laneReadCountingStore struct {
+	utxo.Store
+	reads *atomic.Int32
+}
+
+func (s laneReadCountingStore) Unwrap() utxo.Store { return s.Store }
+
+func (s laneReadCountingStore) BatchDecorate(ctx context.Context, items []*utxo.UnresolvedMetaData, fieldNames ...fields.FieldName) error {
+	if slices.Contains(fieldNames, fields.LanePosition) {
+		s.reads.Add(1)
 	}
 
-	opReturn := opReturnOf(0, "quick-lane-unspendable")
-	storedBefore := opReturnOf(2, "quick-lane-stored-before")
-	spendable := spendOf(t, key, root, 1, 90_000)
-
-	_, _, err := store.SpendAndCreate(context.Background(), storedBefore, 100, utxo.WithCreateOnly())
-	require.NoError(t, err)
-
-	layout := [][]*bt.Tx{{opReturn, spendable, storedBefore}}
-	block := netBlockFor(layout)
-
-	mismatches := laneMetric(t, "teranode_lane_row_count_mismatches_total", "", "")
-
-	ctx := quickValidateAttempt(t, bv, block, layout, kind, 0, 1)
-
-	_, err = store.Get(context.Background(), opReturn.TxIDChainHash())
-	require.ErrorIs(t, err, errors.ErrTxNotFound, "the unspendable transaction is stored without a record")
-
-	withoutRecord, complete := bv.writeQuickLaneBitmaps(ctx, block)
-	require.True(t, complete)
-	require.Equal(t, uint64(1), withoutRecord)
-
-	rows := quickRows(t, bv, ctx, block)
-	require.Equal(t, rowsOf(t, storedLanePositions(t, store, []*bt.Tx{spendable, storedBefore})), rows)
-
-	// The count the mined step checks leaves the transaction without a record out, and only that one.
-	require.NoError(t, bv.checkLaneRowCount(block, 2, withoutRecord, 0))
-	require.Equal(t, mismatches, laneMetric(t, "teranode_lane_row_count_mismatches_total", "", ""))
-	require.Error(t, bv.checkLaneRowCount(block, 2, 0, 0))
+	return s.Store.BatchDecorate(ctx, items, fieldNames...)
 }
 
 // At off an attempt collects nothing and the block gets no rows.
@@ -567,11 +695,23 @@ func TestQuickLanePositionsCollect(t *testing.T) {
 
 	require.Nil(t, quickRows(t, bv, ctx, block))
 
+	initPrometheusMetrics()
+	readBackBeforeLate := promtestutil.ToFloat64(prometheusBlockValidationQuickLaneRecords.WithLabelValues(quickLaneReadBack))
+
+	// Mined-row bitmap repair reads through the same helper without a quick-validation attempt.
+	bv = &BlockValidation{logger: ulogger.TestLogger{}, settings: tSettings, utxoStore: decorateFailingStore{}}
+	bv.readExistingLanePositions(context.Background(), newQuickLanePositions(), 0, []*chainhash.Hash{{0x01}})
+	require.Equal(t, readBackBeforeLate, promtestutil.ToFloat64(prometheusBlockValidationQuickLaneRecords.WithLabelValues(quickLaneReadBack)),
+		"a mined-row repair read is not counted as quick validation")
+
 	bv = &BlockValidation{logger: ulogger.TestLogger{}, settings: tSettings, utxoStore: decorateFailingStore{stall: true, late: true}}
 	ctx = bv.withQuickLanePositions(context.Background())
 	quickLanePositionsFrom(ctx).add(0, lane.Pack(7, 1))
 	bv.readExistingLanePositions(ctx, quickLanePositionsFrom(ctx), 0, []*chainhash.Hash{{0x01}})
 	require.Nil(t, quickRows(t, bv, ctx, block), "an answer after the bound does not count")
+	require.Eventually(t, func() bool { return len(bv.quickLaneReadSlots()) == 0 }, time.Second, time.Millisecond)
+	require.Equal(t, readBackBeforeLate, promtestutil.ToFloat64(prometheusBlockValidationQuickLaneRecords.WithLabelValues(quickLaneReadBack)),
+		"a read discarded after the deadline is not counted")
 
 	// A store that ignores its context does not hold the block past the bound.
 	hold := make(chan struct{})
@@ -662,7 +802,7 @@ func TestQuickLanePositionsCollect(t *testing.T) {
 	dispatched := make(chan struct{})
 
 	go func() {
-		bv.dispatchLaneReads(context.Background(), hashes, false, make(chan laneChunkRead, 40))
+		bv.dispatchLaneReads(context.Background(), hashes, make(chan laneChunkRead, 40))
 		close(dispatched)
 	}()
 
@@ -689,12 +829,17 @@ func TestQuickLanePositionsCollect(t *testing.T) {
 	bv = &BlockValidation{logger: ulogger.TestLogger{}, settings: tSettings, utxoStore: decorateFailingStore{item: errors.NewTxNotFoundError("gone")}}
 	unpositioned = laneTxsWithoutPosition(t)
 
+	initPrometheusMetrics()
+	readBack := promtestutil.ToFloat64(prometheusBlockValidationQuickLaneRecords.WithLabelValues(quickLaneReadBack))
+
 	ctx = bv.withQuickLanePositions(context.Background())
 	quickLanePositionsFrom(ctx).add(0, lane.Pack(7, 1))
 	bv.readExistingLanePositions(ctx, quickLanePositionsFrom(ctx), 0, []*chainhash.Hash{{0x01}})
 
 	require.Equal(t, rowsOf(t, []uint64{lane.Pack(7, 1)}), quickRows(t, bv, ctx, block))
 	require.Equal(t, unpositioned+1, laneTxsWithoutPosition(t))
+	require.Equal(t, readBack+1, promtestutil.ToFloat64(prometheusBlockValidationQuickLaneRecords.WithLabelValues(quickLaneReadBack)),
+		"a record not found in a read that returned counts as read back")
 }
 
 // firstFailsStore fails its first BatchDecorate and holds every later one until release is closed.
@@ -767,6 +912,81 @@ func laneServiceMetric(t *testing.T, metric, service string) float64 {
 	}
 
 	return sum
+}
+
+// Under strict lane input the store refuses a block's spend of a parent without a lane position on
+// every route, and quick validation fails the batch as a local fault, at once and again on a repeat.
+func TestQuickValidationRefusesAParentWithoutALanePosition(t *testing.T) {
+	kinds := append([]quickLaneStore{
+		{name: "utxoset", outpointOnly: true, open: openQuickLaneUtxosetPrepared},
+	}, quickLaneStores()[1:]...)
+
+	for _, kind := range kinds {
+		t.Run(kind.name, func(t *testing.T) {
+			bv, store, source := newQuickLaneHarness(t, kind)
+
+			root, key := seedRoot(t, store, 2, "STRICT_POS_"+kind.name)
+
+			taker, ok := utxo.As[utxo.LanePositionTaker](store)
+			require.True(t, ok)
+			taker.SetLanePositionSource(nil)
+			rootNone, keyNone := seedRoot(t, store, 2, "STRICT_NONE_"+kind.name)
+			taker.SetLanePositionSource(source)
+
+			bv.settings.UtxoStore.SetLaneConversionFinished(true)
+
+			a0 := spendOf(t, key, root, 0, 90_000)
+			a1 := spendOf(t, keyNone, rootNone, 0, 90_000)
+			// c spends a0, earlier in the list, and rootNone: on Aerospike a child of a parent in the
+			// list is created before its spends, so the refusal must come before that create.
+			outKey, _ := bec.PrivateKeyFromBytes([]byte("netted-out"))
+			c := transactions.Create(t,
+				transactions.WithPrivateKey(outKey),
+				transactions.WithInput(a0, 0),
+				transactions.WithInput(rootNone, 1),
+				transactions.WithP2PKHOutputs(1, 150_000, outKey.PubKey()),
+			)
+			layout := [][]*bt.Tx{{a0, a1, c}}
+			block := netBlockFor(layout)
+
+			refusals := func() float64 {
+				return laneServiceMetric(t, "teranode_lane_strict_refusals_total", laneQuickValidationService)
+			}
+			before := refusals()
+
+			for attempt := 0; attempt < 2; attempt++ {
+				err := bv.createAndSpendUTXOsForBatch(context.Background(), block, quickLaneBatch(t, bv, block, layout, 0, 1, kind.outpointOnly))
+				require.ErrorIs(t, err, errors.ErrServiceError, "attempt %d", attempt)
+				require.True(t, utxo.IsLaneParentMissing(err), "attempt %d: %v", attempt, err)
+			}
+
+			require.Equal(t, before+2, refusals())
+
+			for _, refused := range []*bt.Tx{a1, c} {
+				_, err := store.Get(context.Background(), refused.TxIDChainHash(), fields.Fee)
+				require.ErrorIs(t, err, errors.ErrTxNotFound, "the refused transaction is not written")
+			}
+
+			requireUnspentOutput(t, store, rootNone, 0)
+			requireUnspentOutput(t, store, rootNone, 1)
+
+			// Lenient again, the same block applies: the refusals left nothing in its way.
+			bv.settings.UtxoStore.SetLaneConversionFinished(false)
+			require.NoError(t, bv.createAndSpendUTXOsForBatch(context.Background(), block, quickLaneBatch(t, bv, block, layout, 0, 1, kind.outpointOnly)))
+		})
+	}
+}
+
+// requireUnspentOutput checks that output vout of parent has no spender.
+func requireUnspentOutput(t *testing.T, store utxo.Store, parent *bt.Tx, vout uint32) {
+	t.Helper()
+
+	utxoHash, err := util.UTXOHashFromOutput(parent.TxIDChainHash(), parent.Outputs[vout], vout)
+	require.NoError(t, err)
+
+	resp, err := store.GetSpend(context.Background(), &utxo.Spend{TxID: parent.TxIDChainHash(), Vout: vout, UTXOHash: utxoHash})
+	require.NoError(t, err)
+	require.Nil(t, resp.SpendingData, "%s:%d is spent", parent.TxIDChainHash(), vout)
 }
 
 // commitBlock stores a quick-validated block and its mined step gives it its rows, which the lane
@@ -982,8 +1202,9 @@ func newQuickLaneCommitFixture(t *testing.T, seed string) quickLaneCommitFixture
 	return newQuickLaneCommitFixtureOn(t, quickLaneStores()[0], seed)
 }
 
-// newQuickLaneCommitFixtureOn is newQuickLaneCommitFixture over kind.
-func newQuickLaneCommitFixtureOn(t *testing.T, kind quickLaneStore, seed string) quickLaneCommitFixture {
+// newQuickLaneCommitFixtureOn is newQuickLaneCommitFixture over kind. Each of extra builds a
+// transaction over the block's root, appended to its last subtree.
+func newQuickLaneCommitFixtureOn(t *testing.T, kind quickLaneStore, seed string, extra ...func(t *testing.T, root *bt.Tx) *bt.Tx) quickLaneCommitFixture {
 	t.Helper()
 
 	initPrometheusMetrics()
@@ -997,6 +1218,18 @@ func newQuickLaneCommitFixtureOn(t *testing.T, kind quickLaneStore, seed string)
 	var fixture *model.Block
 
 	f.layout, f.txs, fixture = quickLaneBlock(t, key, root)
+
+	if len(extra) > 0 {
+		last := len(f.layout) - 1
+
+		for _, build := range extra {
+			tx := build(t, root)
+			f.layout[last] = append(f.layout[last], tx)
+			f.txs = append(f.txs, tx)
+		}
+
+		fixture = netBlockFor(f.layout)
+	}
 
 	// Block 1 on genesis, its header committing to its coinbase and transactions, with the ID
 	// quick validation reserves for it.

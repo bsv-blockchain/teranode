@@ -121,10 +121,49 @@ type ClientI interface {
 	// is insert-only: rows that say what is stored write nothing, and rows that differ fail.
 	InsertLaneMapRows(ctx context.Context, blockHash *chainhash.Hash, rows []lane.MapRow) error
 
-	// LaneCapGrants returns, for each lane with a hand-out other than a seed's grant, the grant below whose first position the
-	// lane's positions are older than height while the chain tip does not fall (lane.CapGrant), by lane. Block assembly's restart dry run
-	// at utxostore_laneMigration shadow starts its window there.
-	LaneCapGrants(ctx context.Context, height uint32) ([]lane.CapGrant, error)
+	// LaneMapRowsEndingAbove returns every lane map row of a lane whose last position is above the
+	// position above, from every stored block at maxHeight or below, by block and first position,
+	// each checked. A reader passes a lane floor's position minus one, so the rows covering the floor
+	// itself come back. above is at most lane.MaxPosition+1; a larger one is refused.
+	LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64, maxHeight uint32) ([]lane.BlockMapRow, error)
+
+	// LaneHasRowsAtOrBelow reports whether a lane has any lane map row of a stored block at maxHeight
+	// or below.
+	LaneHasRowsAtOrBelow(ctx context.Context, laneNum uint8, maxHeight uint32) (bool, error)
+
+	// InsertLaneFloors stores the lane floors computed at an anchor block already stored. It refuses
+	// an anchor it does not find stored, or finds stored as invalid. The insert is insert-only by
+	// lane and anchor: a floor that says what is stored writes nothing, and one that differs fails.
+	// lateRows is LaneLateRows as read before the floors were computed; a different count now
+	// refuses them, since a late row insert may have changed what they fold.
+	InsertLaneFloors(ctx context.Context, anchorHash *chainhash.Hash, lateRows uint64, floors []lane.Floor) error
+
+	// LaneLateRows returns how many lane map row inserts so far were for a block at least 100 below
+	// the highest stored block. A floor writer reads it before it computes floors.
+	LaneLateRows(ctx context.Context) (uint64, error)
+
+	// LaneFloorAnchors returns the lane and anchor of every lane floor whose anchor block is stored
+	// at minAnchorHeight or above, without the floors, by lane and newest anchor first. A reader
+	// picks each lane's floor from these and reads it with LaneFloor.
+	LaneFloorAnchors(ctx context.Context, minAnchorHeight uint32) ([]lane.FloorAnchor, error)
+
+	// LaneFloor returns a lane's floor at an anchor block, with its anchor, checked; nil when none is
+	// stored or its anchor block is not stored.
+	LaneFloor(ctx context.Context, laneNum uint8, anchorBlockID uint32) (*lane.StoredFloor, error)
+
+	// NewestLaneFloors returns each lane's newest floor anchored below belowHeight, with its anchor,
+	// checked, in one call: where a floor calculation starts when each is on its anchor's chain.
+	NewestLaneFloors(ctx context.Context, belowHeight uint32) ([]lane.StoredFloor, error)
+
+	// LaneMapRowsEndingAboveFloors returns what LaneMapRowsEndingAbove returns for each of several
+	// lanes, in one call, by lane, then block and first position.
+	LaneMapRowsEndingAboveFloors(ctx context.Context, bounds []lane.RowsAbove) ([]lane.BlockMapRow, error)
+
+	// LaneCap returns where block assembly's restart window starts for a reload against target with
+	// the cap at height (lane.Cap): the cap time, each lane's cap grant chosen by it, the lanes whose
+	// hand-outs could not be read, and where utxoset's scan starts. Block assembly's restart dry run at
+	// utxostore_laneMigration shadow reads its window from there.
+	LaneCap(ctx context.Context, target *chainhash.Hash, height uint32) (*lane.Cap, error)
 
 	// LaneConversionFinished reports whether the newest recorded historical lane conversion segment
 	// is complete, false when none is recorded. At utxostore_laneMigration shadow it makes a

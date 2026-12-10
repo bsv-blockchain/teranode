@@ -78,6 +78,8 @@ func TestCatchup_DeepReorgDuringCatchup(t *testing.T) {
 
 		mockBlockchainClient.On("GetBestBlockHeader", mock.Anything).
 			Return(bestBlock.Header, &model.BlockHeaderMeta{Height: 1000}, nil)
+		mockBlockchainClient.On("GetBestBlockHeaderUncached", mock.Anything).
+			Return(bestBlock.Header, &model.BlockHeaderMeta{Height: 1000}, nil)
 
 		mockBlockchainClient.On("GetBlockLocator", mock.Anything, mock.Anything, mock.Anything).
 			Return([]*chainhash.Hash{bestBlock.Hash()}, nil)
@@ -651,10 +653,14 @@ func TestCatchup_NoMinedSetChurnOnRejectedFork(t *testing.T) {
 	// announces a short fork off that ancestor. mined_set/notification mocks are
 	// registered permissively so the (buggy) early-clear path would execute without
 	// panicking, letting AssertNotCalled catch the regression rather than a panic.
-	buildForkScenarioWithHeaders := func(t *testing.T, ancestorHeight, currentHeight uint32) (*Server, *blockchain.Mock, *model.Block, func(), *model.BlockHeader, []*model.BlockHeader) {
+	buildForkScenarioWithHeaders := func(t *testing.T, ancestorHeight, currentHeight uint32, extraLocalWork ...int64) (*Server, *blockchain.Mock, *model.Block, func(), *model.BlockHeader, []*model.BlockHeader) {
 		server, mockBlockchainClient, mockUTXOStore, cleanup := setupTestCatchupServer(t)
 
-		mockUTXOStore.On("GetBlockHeight").Return(currentHeight)
+		utxoHeight := currentHeight
+		if len(extraLocalWork) > 0 {
+			utxoHeight = ancestorHeight
+		}
+		mockUTXOStore.On("GetBlockHeight").Return(utxoHeight)
 
 		// Common ancestor header that exists in our chain at ancestorHeight.
 		ancestorHeader := &model.BlockHeader{
@@ -676,6 +682,9 @@ func TestCatchup_NoMinedSetChurnOnRejectedFork(t *testing.T) {
 		perBlockWork := work.CalcBlockWork(binary.LittleEndian.Uint32(nBits.CloneBytes()))
 		ancestorChainWork := new(big.Int).Mul(perBlockWork, big.NewInt(int64(ancestorHeight)))
 		localChainWork := new(big.Int).Mul(perBlockWork, big.NewInt(int64(currentHeight)))
+		if len(extraLocalWork) > 0 {
+			localChainWork.Add(localChainWork, big.NewInt(extraLocalWork[0]))
+		}
 
 		// Peer's fork: a few blocks built on top of the common ancestor.
 		forkHeaders := testhelpers.CreateSyntheticChainFrom(ancestorHeader, 5)
@@ -706,10 +715,17 @@ func TestCatchup_NoMinedSetChurnOnRejectedFork(t *testing.T) {
 		// Header-fetch plumbing.
 		mockBlockchainClient.On("GetBestBlockHeader", mock.Anything).
 			Return(ancestorHeader, &model.BlockHeaderMeta{Height: currentHeight, ChainWork: localChainWork.Bytes()}, nil).Maybe()
+		mockBlockchainClient.On("GetBestBlockHeaderUncached", mock.Anything).
+			Return(ancestorHeader, &model.BlockHeaderMeta{Height: currentHeight, ChainWork: localChainWork.Bytes()}, nil).Maybe()
 		mockBlockchainClient.On("GetBlockLocator", mock.Anything, mock.Anything, mock.Anything).
 			Return([]*chainhash.Hash{ancestorHeader.Hash()}, nil).Maybe()
 		mockBlockchainClient.On("GetBlockHeaders", mock.Anything, mock.Anything, mock.Anything).
 			Return([]*model.BlockHeader{ancestorHeader}, []*model.BlockHeaderMeta{{Height: ancestorHeight, ID: 1}}, nil).Maybe()
+		if len(extraLocalWork) > 0 {
+			mockBlockchainClient.On("GetBlockByHeight", mock.Anything, mock.Anything).Unset()
+			mockBlockchainClient.On("GetBlockByHeight", mock.Anything, ancestorHeight).
+				Return(&model.Block{Header: ancestorHeader, Height: ancestorHeight}, nil)
+		}
 		currentState := blockchain.FSMStateRUNNING
 		mockBlockchainClient.On("GetFSMCurrentState", mock.Anything).Return(&currentState, nil).Maybe()
 
@@ -979,6 +995,75 @@ func TestCatchup_NoMinedSetChurnOnRejectedFork(t *testing.T) {
 		mockBlockchainClient.AssertCalled(t, "ClearBlockMinedSet", mock.Anything, mock.Anything)
 		require.NotZero(t, blockFetches(), "an equal-work fork must reach the block fetch")
 	})
+
+	// Each offered header adds 2 work: the prefix through 104 has 208, the announced target has
+	// 210, and the local tip has 212, 208 or 206. A prefix cut by the header setting, not by
+	// the checkpoint, still clears as before.
+	for _, tc := range []struct {
+		name           string
+		extraLocalWork int64
+		settingCap     bool
+		wantClear      bool
+	}{
+		{name: "GenuineCheckpointPrefixWithLessWorkDoesNotClearMinedSet", extraLocalWork: 6},
+		{name: "GenuineCheckpointPrefixWithEqualWorkClearsMinedSet", extraLocalWork: 2, wantClear: true},
+		{name: "GenuineCheckpointPrefixWithMoreWorkClearsMinedSet", extraLocalWork: 0, wantClear: true},
+		{name: "SettingCappedPrefixWithLessWorkClearsMinedSet", extraLocalWork: 6, settingCap: true, wantClear: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, mockBlockchainClient, targetBlock, cleanup, ancestorHeader, forkHeaders := buildForkScenarioWithHeaders(t, 100, 103, tc.extraLocalWork)
+			defer cleanup()
+			t.Cleanup(func() { mockBlockchainClient.AssertExpectations(t) })
+
+			// Our own blocks 101 to 103 differ from the peer's fork blocks.
+			localBlocks := make([]*model.BlockHeader, 3)
+			for i := range localBlocks {
+				local := *forkHeaders[i]
+				local.Nonce += 1000
+				localBlocks[i] = &local
+			}
+			mockBlockchainClient.On("GetBlockHeadersByHeight", mock.Anything, mock.Anything, mock.Anything).Unset()
+			mockBlockchainClient.On("GetBlockHeadersByHeight", mock.Anything, uint32(101), uint32(103)).
+				Return(localBlocks, []*model.BlockHeaderMeta{{Height: 101}, {Height: 102}, {Height: 103}}, nil).Maybe()
+
+			params := *server.settings.ChainCfgParams
+			params.Checkpoints = []chaincfg.Checkpoint{{Height: 104, Hash: forkHeaders[3].Hash()}}
+			server.settings.ChainCfgParams = &params
+			server.settings.BlockValidation.QuickValidateBelowCheckpoint = !tc.settingCap
+			if tc.settingCap {
+				server.settings.BlockValidation.CatchupMaxAccumulatedHeaders = 5
+			}
+			server.settings.BlockValidation.SecretMiningThreshold = 50
+
+			// Record the most blocks fetched at any mined_set clear: every clear must come first.
+			fetchesAtClear := -1
+			for _, call := range mockBlockchainClient.ExpectedCalls {
+				if call.Method == "ClearBlockMinedSet" {
+					call.Run(func(mock.Arguments) {
+						fetchesAtClear = max(fetchesAtClear, blockFetches())
+					})
+				}
+			}
+
+			_ = server.catchup(context.Background(), targetBlock, "peer-checkpoint", "http://peer")
+
+			require.NotZero(t, blockFetches(), "the genuine checkpoint prefix must reach block fetching")
+			if tc.wantClear {
+				mockBlockchainClient.AssertCalled(t, "ClearBlockMinedSet", mock.Anything, mock.Anything)
+				require.Zero(t, fetchesAtClear, "mined_set is cleared before any block is fetched")
+				for _, local := range localBlocks {
+					mockBlockchainClient.AssertCalled(t, "ClearBlockMinedSet", mock.Anything, local.Hash())
+				}
+				mockBlockchainClient.AssertNotCalled(t, "ClearBlockMinedSet", mock.Anything, ancestorHeader.Hash())
+				return
+			}
+
+			// The announced block at 105 is outside this window. A prefix with less
+			// work than our selected tip at 103 cannot displace it yet.
+			mockBlockchainClient.AssertNotCalled(t, "ClearBlockMinedSet", mock.Anything, mock.Anything)
+			mockBlockchainClient.AssertNotCalled(t, "SendNotification", mock.Anything, mock.Anything)
+		})
+	}
 }
 
 // blockFetchPattern matches the single-block and batched block endpoints a catchup fetches from.

@@ -38,14 +38,14 @@ func (s *Store) skipsTxBodyAtCreate(tx *bt.Tx, blockHeight uint32, blockIDs, blo
 	return true
 }
 
-// binBodySkipped marks a record skipsTxBodyAtCreate wrote without its inputs bin. A missing inputs
+// binBodySkipped marks a record stored without its inputs bin: an inline one skipsTxBodyAtCreate
+// wrote, or an external one trimmed with more inputs than trimInputLimit. A missing inputs
 // bin without it reads as before: an inpoints read fails, and fields.Tx returns a transaction with
 // no inputs.
 const binBodySkipped = "noBody"
 
-// bodyNotRetained reports whether the bins of an inline record, read with the inputs bin and
-// binBodySkipped, are those skipsTxBodyAtCreate wrote: no inputs bin, and the marker. An external
-// record has neither, so the caller handles external records first. The marker alone decides, so the
+// bodyNotRetained reports whether the bins of a record, read with the inputs bin and binBodySkipped,
+// hold no inputs bin and the marker. The marker alone decides, so the
 // answer does not change when the setting is turned off or blocks are added to or removed from the
 // record.
 func bodyNotRetained(bins aerospike.BinMap) bool {
@@ -54,13 +54,44 @@ func bodyNotRetained(bins aerospike.BinMap) bool {
 	return skipped && bins[fields.Inputs.String()] == nil
 }
 
-// withBodySkippedBin adds binBodySkipped to a read of the inputs bin, which bodyNotRetained needs.
+// binNoParentOutputs marks a record created without parent outputs (utxo.WithSkipExtendedInputs).
+// Its stored inputs carry an empty script and 0 satoshis in place of the outputs they spend, and
+// withoutParentOutputs reads them back without either, as the SQL store does.
+const binNoParentOutputs = "noParents"
+
+// withBodySkippedBin adds binBodySkipped, which bodyNotRetained needs, and binNoParentOutputs to a
+// read of the inputs bin.
 func withBodySkippedBin(names []string) []string {
 	if !slices.Contains(names, fields.Inputs.String()) || slices.Contains(names, binBodySkipped) {
 		return names
 	}
 
-	return append(slices.Clip(names), binBodySkipped)
+	return append(slices.Clip(names), binBodySkipped, binNoParentOutputs)
+}
+
+// withoutParentOutputs returns tx unchanged unless bins mark a record created without parent
+// outputs. Then it returns a copy whose inputs carry no parent output, so PreviousOutputsDecorate
+// fetches the real one. tx itself, which can be a cached external transaction, is not changed.
+func withoutParentOutputs(bins aerospike.BinMap, tx *bt.Tx) *bt.Tx {
+	if marked, _ := bins[binNoParentOutputs].(bool); !marked || tx == nil {
+		return tx
+	}
+
+	undecorated := &bt.Tx{
+		Inputs:   make([]*bt.Input, len(tx.Inputs)),
+		Outputs:  tx.Outputs,
+		Version:  tx.Version,
+		LockTime: tx.LockTime,
+	}
+
+	for i, input := range tx.Inputs {
+		copied := *input
+		copied.PreviousTxScript = nil
+		copied.PreviousTxSatoshis = 0
+		undecorated.Inputs[i] = &copied
+	}
+
+	return undecorated
 }
 
 // keptOutputs is the outputs bin of a body-less record: each output that has a utxo hash, and an

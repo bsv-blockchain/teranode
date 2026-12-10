@@ -809,11 +809,29 @@ func TestStoreSubtreeFiles_ADatabaseRestartMidSubtreeFailsItUntilTheNextValidati
 }
 
 // At shadow ValidateSubtreeInternal puts each member's own lane position, from the txmeta cache,
-// into the subtree's lane bitmaps, and leaves out and counts a member whose position is unknown,
-// here one read from a store that keeps no positions. At off it writes no lane bitmaps.
+// into the subtree's lane bitmaps, in any order, and leaves out and counts a member whose position
+// is unknown, here one read from a store that keeps no positions. At off it writes no lane bitmaps.
 func TestValidateSubtreeInternal_BuildsLaneBitmapsAtShadow(t *testing.T) {
-	for _, mode := range []settings.LaneMigration{settings.LaneMigrationOff, settings.LaneMigrationShadow} {
-		t.Run(string(mode), func(t *testing.T) {
+	cases := []struct {
+		name string
+		mode settings.LaneMigration
+		// positions are the cached members' positions; a member not listed is read from the store.
+		positions map[*bt.Tx]uint64
+		want      map[uint8][]uint64
+		// holes is the rows' holes per lane.
+		holes        map[uint8]uint64
+		unpositioned float64
+	}{
+		{name: "off", mode: settings.LaneMigrationOff, positions: map[*bt.Tx]uint64{tx1: lane.Pack(7, 10), tx2: lane.Pack(7, 12), tx3: lane.Pack(3, 1)}},
+		{name: "shadow", mode: settings.LaneMigrationShadow, positions: map[*bt.Tx]uint64{tx1: lane.Pack(7, 10), tx2: lane.Pack(7, 12), tx3: lane.Pack(3, 1)},
+			want: map[uint8][]uint64{7: {10, 12}, 3: {1}}, holes: map[uint8]uint64{3: 0, 7: 1}, unpositioned: 1},
+		{name: "shadow, positions that interleave lanes and run backwards", mode: settings.LaneMigrationShadow,
+			positions: map[*bt.Tx]uint64{tx1: lane.Pack(9, 40), tx2: lane.Pack(3, 20), tx3: lane.Pack(7, 12), tx4: lane.Pack(9, 37)},
+			want:      map[uint8][]uint64{9: {37, 40}, 3: {20}, 7: {12}}, holes: map[uint8]uint64{3: 0, 7: 0, 9: 2}},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
 			InitPrometheusMetrics()
 
 			utxoStore, validatorClient, txStore, subtreeStore, blockchainClient, deferFunc := setup(t)
@@ -826,7 +844,7 @@ func TestValidateSubtreeInternal_BuildsLaneBitmapsAtShadow(t *testing.T) {
 
 			tSettings := test.CreateBaseTestSettings(t)
 			tSettings.SubtreeValidation.TxMetaCacheEnabled = true
-			tSettings.UtxoStore.LaneMigration = mode
+			tSettings.UtxoStore.LaneMigration = c.mode
 
 			nilConsumer := &kafka.KafkaConsumerGroup{}
 
@@ -836,9 +854,7 @@ func TestValidateSubtreeInternal_BuildsLaneBitmapsAtShadow(t *testing.T) {
 			cache, ok := server.utxoStore.(*txmetacache.TxMetaCache)
 			require.True(t, ok)
 
-			// Three members cached with their positions; tx4 is read from the store.
-			positions := map[*bt.Tx]uint64{tx1: lane.Pack(7, 10), tx2: lane.Pack(7, 12), tx3: lane.Pack(3, 1)}
-			for tx, position := range positions {
+			for tx, position := range c.positions {
 				inpoints, err := subtreepkg.NewTxInpointsFromTx(tx)
 				require.NoError(t, err)
 
@@ -867,7 +883,7 @@ func TestValidateSubtreeInternal_BuildsLaneBitmapsAtShadow(t *testing.T) {
 
 			data, err := subtreeStore.Get(context.Background(), st.RootHash()[:], fileformat.FileTypeSubtreeLaneBitmaps)
 
-			if mode == settings.LaneMigrationOff {
+			if c.mode == settings.LaneMigrationOff {
 				require.ErrorIs(t, err, errors.ErrNotFound, "nothing is written at off")
 				require.Equal(t, unpositioned, laneTxsWithoutPosition(t), "nothing is counted at off")
 
@@ -879,10 +895,26 @@ func TestValidateSubtreeInternal_BuildsLaneBitmapsAtShadow(t *testing.T) {
 			got, err := lane.DecodeSubtreeBitmaps(data)
 			require.NoError(t, err)
 			require.Equal(t, *st.RootHash(), got.SubtreeHash, "the file names its own subtree")
-			require.Len(t, got.Lanes, 2)
-			require.Equal(t, []uint64{10, 12}, got.Lanes[7].ToArray())
-			require.Equal(t, []uint64{1}, got.Lanes[3].ToArray())
-			require.Equal(t, unpositioned+1, laneTxsWithoutPosition(t), "tx4 has no position")
+
+			lanes := map[uint8][]uint64{}
+			for l, bm := range got.Lanes {
+				lanes[l] = bm.ToArray()
+			}
+
+			require.Equal(t, c.want, lanes)
+			require.Equal(t, unpositioned+c.unpositioned, laneTxsWithoutPosition(t))
+
+			rows, err := lane.BuildBlockRows([]lane.LaneBitmaps{got.Lanes})
+			require.NoError(t, err)
+
+			holes := map[uint8]uint64{}
+			for _, s := range rows.Lanes {
+				for _, h := range s.Holes {
+					holes[s.Lane] += h
+				}
+			}
+
+			require.Equal(t, c.holes, holes, "the rows count the holes between the members")
 		})
 	}
 }

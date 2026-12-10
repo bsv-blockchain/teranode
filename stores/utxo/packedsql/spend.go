@@ -153,13 +153,29 @@ func (s *Store) Spend(ctx context.Context, tx *bt.Tx, blockHeight uint32, ignore
 }
 
 func (s *Store) spendOnQuerier(ctx context.Context, q pgxQuerier, spends []*utxo.Spend, blockHeight uint32, ig utxo.IgnoreFlags) error {
-	groups := groupSpendsByParentPage(spends, s.pageSize)
+	var hashed, outpointOnly []*utxo.Spend
+
+	for _, sp := range spends {
+		if sp.OutpointOnly {
+			outpointOnly = append(outpointOnly, sp)
+		} else {
+			hashed = append(hashed, sp)
+		}
+	}
+
+	skipIg := ig
+	skipIg.SkipUTXOHashCheck = true
 
 	var firstErr error
 
-	for _, g := range groups {
-		if err := s.spendGroup(ctx, q, g, blockHeight, ig); err != nil && firstErr == nil {
-			firstErr = err
+	for _, part := range []struct {
+		spends []*utxo.Spend
+		ig     utxo.IgnoreFlags
+	}{{hashed, ig}, {outpointOnly, skipIg}} {
+		for _, g := range groupSpendsByParentPage(part.spends, s.pageSize) {
+			if err := s.spendGroup(ctx, q, g, blockHeight, part.ig); err != nil && firstErr == nil {
+				firstErr = err
+			}
 		}
 	}
 

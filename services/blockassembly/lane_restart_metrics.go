@@ -33,6 +33,8 @@ const (
 	laneLastCapBlocks            = "cap_blocks"
 	laneLastCapBlocksWithoutRows = "cap_blocks_without_rows"
 	laneLastSampleRate           = "sample_rate"
+	laneLastUnknownLanes         = "unknown_lanes"
+	laneLastKeptWithoutCapGrant  = "would_keep_without_cap_grant"
 )
 
 func initLaneRestartMetrics() {
@@ -114,6 +116,8 @@ func publishLaneRestart(res laneRestartResult) {
 		laneLastCapBlocks:            float64(res.capBlocks),
 		laneLastCapBlocksWithoutRows: float64(res.capBlocksWithoutRows),
 		laneLastSampleRate:           float64(res.sampleRate),
+		laneLastUnknownLanes:         float64(res.unknownLanes),
+		laneLastKeptWithoutCapGrant:  float64(res.keptWithoutCapGrant),
 	}
 
 	// With nothing read by today's reload there is no ratio; the raw counts above stand.

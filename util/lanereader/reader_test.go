@@ -160,6 +160,25 @@ func (c *chain) addBlock(parent *stored, txCount uint64, rows ...[]lane.MapRow) 
 	return &stored{hash: *blk.Hash(), id: uint32(id), height: h} //nolint:gosec // test block IDs are small
 }
 
+// mined stores a block on parent with rows and finishes its mined step.
+func (c *chain) mined(parent *stored, rows ...[]lane.MapRow) *stored {
+	c.t.Helper()
+
+	b := c.add(parent, rows...)
+	require.NoError(c.t, c.store.SetBlockMinedSet(context.Background(), &b.hash, nil))
+
+	return b
+}
+
+// minedLine stores n mined blocks without rows on parent and returns the last.
+func (c *chain) minedLine(parent *stored, n int) *stored {
+	for range n {
+		parent = c.mined(parent)
+	}
+
+	return parent
+}
+
 // line stores n blocks on parent without rows and returns the last.
 func (c *chain) line(parent *stored, n int) *stored {
 	for range n {
@@ -179,6 +198,14 @@ func takes(t *testing.T, laneNum uint8, positions ...uint64) []lane.MapRow {
 	require.NoError(t, err)
 
 	return rows
+}
+
+// seedFloor stores at anchor a floor of lane 0 that settles nothing, so a reader built on that
+// chain starts from a stored floor and walks down only to it, not to genesis.
+func seedFloor(t *testing.T, store blockchainstore.Store, anchor *stored) {
+	t.Helper()
+
+	require.NoError(t, store.InsertLaneFloors(context.Background(), anchor.id, 0, []lane.Floor{{Lane: 0, Position: 1}}))
 }
 
 // follow runs one follower step and requires it to reach the best block.
@@ -209,7 +236,7 @@ func requireCounted(t *testing.T, reader, kind string, via lane.Via, fn func()) 
 		var sum float64
 
 		for _, k := range kinds {
-			for _, v := range []lane.Via{lane.ViaNone, lane.ViaRow, lane.ViaFloor} {
+			for _, v := range []lane.Via{lane.ViaNone, lane.ViaRow, lane.ViaFloor, lane.ViaUnread} {
 				sum += answers(reader, k, v)
 			}
 		}
@@ -252,6 +279,54 @@ func (f failingSource) LaneMapRows(context.Context, uint32) ([]lane.MapRow, erro
 	return nil, nil
 }
 
+func (f failingSource) GetBlockByID(context.Context, uint64) (*model.Block, error) {
+	f.t.Error("GetBlockByID called at off")
+
+	return nil, nil
+}
+
+func (f failingSource) CheckBlockIsAncestorOfBlock(context.Context, []uint32, *chainhash.Hash) (bool, error) {
+	f.t.Error("CheckBlockIsAncestorOfBlock called at off")
+
+	return false, nil
+}
+
+func (f failingSource) LaneMapRowsEndingAbove(context.Context, uint8, uint64, uint32) ([]lane.BlockMapRow, error) {
+	f.t.Error("LaneMapRowsEndingAbove called at off")
+
+	return nil, nil
+}
+
+func (f failingSource) LaneHasRowsAtOrBelow(context.Context, uint8, uint32) (bool, error) {
+	f.t.Error("LaneHasRowsAtOrBelow called at off")
+
+	return false, nil
+}
+
+func (f failingSource) LaneFloorAnchors(context.Context, uint32) ([]lane.FloorAnchor, error) {
+	f.t.Error("LaneFloorAnchors called at off")
+
+	return nil, nil
+}
+
+func (f failingSource) LaneMapRowsEndingAboveFloors(context.Context, []lane.RowsAbove) ([]lane.BlockMapRow, error) {
+	f.t.Error("LaneMapRowsEndingAboveFloors called at off")
+
+	return nil, nil
+}
+
+func (f failingSource) NewestLaneFloors(context.Context, uint32) ([]lane.StoredFloor, error) {
+	f.t.Error("NewestLaneFloors called at off")
+
+	return nil, nil
+}
+
+func (f failingSource) LaneFloor(context.Context, uint8, uint32) (*lane.StoredFloor, error) {
+	f.t.Error("LaneFloor called at off")
+
+	return nil, nil
+}
+
 // At off there is no Reader: nothing is read, no goroutine runs, and every method does nothing.
 func TestReaderAtOffDoesNothing(t *testing.T) {
 	tSettings := test.CreateBaseTestSettings(t)
@@ -280,7 +355,7 @@ func TestReaderAtOffDoesNothing(t *testing.T) {
 
 		for _, reader := range readers {
 			for _, k := range kinds {
-				for _, v := range []lane.Via{lane.ViaNone, lane.ViaRow, lane.ViaFloor} {
+				for _, v := range []lane.Via{lane.ViaNone, lane.ViaRow, lane.ViaFloor, lane.ViaUnread} {
 					sum += answers(reader, k, v)
 				}
 			}
@@ -449,24 +524,36 @@ func TestReaderReadsALateBlocksRowsOnceTheBestBlockIsMined(t *testing.T) {
 			r.CompareHeight(ReaderValidator, h, lane.Pack(3, 30), true, early.height)
 		})
 
-		// An empty read just inside a minute after the load keeps the block; one at the minute drops it.
-		r.now = func() time.Time { return loaded.Add(time.Minute - time.Nanosecond) }
+		// A block whose rows have not come is read again however long it takes, until a read finds its
+		// mined step finished without rows.
+		r.now = func() time.Time { return loaded.Add(time.Hour) }
 		r.rereadRows(ctx)
-		require.Equal(t, 4, source.of(empty.id))
+		require.Equal(t, 4, source.of(empty.id), "no time limit")
 
-		expired := testutil.ToFloat64(prometheusLaneReaderLoads.WithLabelValues("expired"))
+		// A read during which the block's mined_set is cleared keeps it, also when the mined step
+		// has run again by the second metadata read: it may have inserted rows after the row read.
+		for i, remine := range []bool{false, true} {
+			require.NoError(t, store.SetBlockMinedSet(ctx, &empty.hash, nil))
+
+			r.source = &clearOnRowRead{Store: source, clear: empty, remine: remine}
+			r.rereadRows(ctx)
+			r.source = source
+			require.Equal(t, 5+i, source.of(empty.id), "mined again during the read: %t", remine)
+		}
+
+		finished := testutil.ToFloat64(prometheusLaneReaderLoads.WithLabelValues("mined_without_rows"))
 		ok := testutil.ToFloat64(prometheusLaneReaderLoads.WithLabelValues("ok"))
-		r.now = func() time.Time { return loaded.Add(time.Minute) }
 
+		require.NoError(t, store.SetBlockMinedSet(ctx, &empty.hash, nil))
 		r.rereadRows(ctx)
 		r.rereadRows(ctx)
-		require.Equal(t, 5, source.of(empty.id), "dropped at the deadline")
-		require.InDelta(t, expired+1, testutil.ToFloat64(prometheusLaneReaderLoads.WithLabelValues("expired")), 0)
-		require.InDelta(t, ok+1, testutil.ToFloat64(prometheusLaneReaderLoads.WithLabelValues("ok")), 0, "the read that expires the block also counts ok")
+		require.Equal(t, 7, source.of(empty.id), "dropped once its mined step finished without rows")
+		require.InDelta(t, finished+1, testutil.ToFloat64(prometheusLaneReaderLoads.WithLabelValues("mined_without_rows")), 0)
+		require.InDelta(t, ok+1, testutil.ToFloat64(prometheusLaneReaderLoads.WithLabelValues("ok")), 0, "the read that drops the block also counts ok")
 		require.Equal(t, 3, source.of(early.id), "a block that took its rows is not read again")
 		require.Equal(t, 2, source.of(late.id))
 		require.Equal(t, 1, source.of(b1.id), "a block with rows is not read again")
-		require.Equal(t, 1, source.of(minedEmpty.id), "a block loaded mined is not read again")
+		require.Equal(t, 2, source.of(minedEmpty.id), "a block loaded mined with no rows is read once more, then dropped")
 		require.Equal(t, 2, source.of(coinbaseOnly.id))
 		requireCounted(t, ReaderValidator, KindNoRows, lane.ViaNone, func() {
 			r.CompareHeight(ReaderValidator, h, lane.Pack(3, 99), true, empty.height)
@@ -474,43 +561,69 @@ func TestReaderReadsALateBlocksRowsOnceTheBestBlockIsMined(t *testing.T) {
 	})
 }
 
-// A block of only its coinbase loaded as mined, whose mined_set is cleared while the reader reads its
-// rows, is mined again and gets its coinbase's row: the reader waits for that row and takes it,
-// also when the block is mined again before the reader's second read of its mined_set.
-func TestReaderWaitsForTheRowOfACoinbaseOnlyBlockMinedAgainDuringItsLoad(t *testing.T) {
-	for _, mineAgain := range []bool{false, true} {
-		t.Run(fmt.Sprintf("mined again during the load=%t", mineAgain), func(t *testing.T) {
-			engines(t, func(t *testing.T, store blockchainstore.Store) {
-				ctx := t.Context()
-				old := coinbaseOnlyBelowAMinedTip(t, store)
-
-				row := takes(t, lane.CoinbaseLane, uint64(old.id))
-				source := &clearOnRowRead{Store: store, clear: old}
-
-				if mineAgain {
-					source.mine = row
-				}
-
-				r := newReader(ulogger.TestLogger{}, source, 100)
-				h := chainhash.Hash{1}
-
-				follow(t, r)
-
-				state, _ := r.Snapshot().Block(old.id)
-				require.Equal(t, lane.BlockNoRows, state, "its mined_set was cleared during the load")
-
-				if !mineAgain {
-					require.NoError(t, store.InsertLaneMapRows(ctx, old.id, row))
-					require.NoError(t, store.SetBlockMinedSet(ctx, &old.hash, nil))
-				}
-
-				r.rereadRows(ctx)
-				requireCounted(t, ReaderValidator, KindAgree, lane.ViaRow, func() {
-					r.CompareHeight(ReaderValidator, h, lane.CoinbasePosition(old.id), true, old.height)
+// A block loaded as mined, whose mined_set is cleared while the reader reads its rows, is mined
+// again and gets its rows: the reader waits for them and takes them, also when the block is mined
+// again before the reader's second read of its mined_set, for a block of only its coinbase or more.
+func TestReaderWaitsForTheRowOfABlockMinedAgainDuringItsLoad(t *testing.T) {
+	for _, txCount := range []uint64{1, 2} {
+		for _, mineAgain := range []bool{false, true} {
+			t.Run(fmt.Sprintf("transactions=%d/mined again during the load=%t", txCount, mineAgain), func(t *testing.T) {
+				engines(t, func(t *testing.T, store blockchainstore.Store) {
+					waitsForTheRowOfABlockMinedAgain(t, store, txCount, mineAgain)
 				})
 			})
-		})
+		}
 	}
+}
+
+func waitsForTheRowOfABlockMinedAgain(t *testing.T, store blockchainstore.Store, txCount uint64, mineAgain bool) {
+	ctx := t.Context()
+	old := minedBelowAMinedTip(t, store, txCount)
+
+	pos := lane.CoinbasePosition(old.id)
+	row := takes(t, lane.CoinbaseLane, uint64(old.id))
+
+	if txCount > 1 {
+		pos, row = lane.Pack(3, 50), takes(t, 3, 50)
+	}
+
+	source := &clearOnRowRead{Store: store, clear: old}
+
+	if mineAgain {
+		source.mine = row
+	}
+
+	r := newReader(ulogger.TestLogger{}, source, 100)
+	h := chainhash.Hash{1}
+
+	follow(t, r)
+
+	state, _ := r.Snapshot().Block(old.id)
+	require.Equal(t, lane.BlockNoRows, state, "its mined_set was cleared during the load")
+
+	if !mineAgain {
+		require.NoError(t, store.InsertLaneMapRows(ctx, old.id, row))
+		require.NoError(t, store.SetBlockMinedSet(ctx, &old.hash, nil))
+	}
+
+	r.rereadRows(ctx)
+	requireCounted(t, ReaderValidator, KindAgree, lane.ViaRow, func() {
+		r.CompareHeight(ReaderValidator, h, pos, true, old.height)
+	})
+}
+
+// minedBelowAMinedTip stores a mined block of txCount transactions with no rows, below a mined tip.
+func minedBelowAMinedTip(t *testing.T, store blockchainstore.Store, txCount uint64) *stored {
+	t.Helper()
+
+	c := newChain(t, store)
+	old := c.addBlock(c.add(nil, takes(t, 3, 1)), txCount)
+	require.NoError(t, store.SetBlockMinedSet(t.Context(), &old.hash, nil))
+
+	tip := c.add(old, takes(t, 3, 2))
+	require.NoError(t, store.SetBlockMinedSet(t.Context(), &tip.hash, nil))
+
+	return old
 }
 
 // A load that cannot read a coinbase-only block's mined_set before or after its rows fails, so the
@@ -544,12 +657,7 @@ func TestReaderFailsALoadThatCannotReadACoinbaseOnlyBlocksMinedSet(t *testing.T)
 func coinbaseOnlyBelowAMinedTip(t *testing.T, store blockchainstore.Store) *stored {
 	t.Helper()
 
-	c := newChain(t, store)
-	old := c.addCoinbaseOnly(c.add(nil, takes(t, 3, 1)))
-	tip := c.add(old, takes(t, 3, 2))
-	require.NoError(t, store.SetBlockMinedSet(t.Context(), &tip.hash, nil))
-
-	return old
+	return minedBelowAMinedTip(t, store, 1)
 }
 
 // failMetaRead fails the failOn-th GetBlockHeader of block hash, or answers it with no metadata.
@@ -576,11 +684,13 @@ func (f *failMetaRead) GetBlockHeader(ctx context.Context, hash *chainhash.Hash)
 }
 
 // clearOnRowRead clears the mined_set of block clear when the reader reads its rows, after taking
-// the rows; with mine set it then stores those rows and sets mined_set again, as a mined step would.
+// the rows; with mine set it then stores those rows and sets mined_set again, as a mined step would,
+// and with remine set it sets mined_set again with no rows.
 type clearOnRowRead struct {
 	blockchainstore.Store
-	clear *stored
-	mine  []lane.MapRow
+	clear  *stored
+	mine   []lane.MapRow
+	remine bool
 }
 
 func (c *clearOnRowRead) LaneMapRows(ctx context.Context, id uint32) ([]lane.MapRow, error) {
@@ -597,7 +707,9 @@ func (c *clearOnRowRead) LaneMapRows(ctx context.Context, id uint32) ([]lane.Map
 		if err = c.Store.InsertLaneMapRows(ctx, id, c.mine); err != nil {
 			return nil, err
 		}
+	}
 
+	if c.mine != nil || c.remine {
 		if err = c.Store.SetBlockMinedSet(ctx, &c.clear.hash, nil); err != nil {
 			return nil, err
 		}
@@ -1043,10 +1155,10 @@ func TestReaderRebuildsOnAReorgPastTheAnchor(t *testing.T) {
 	})
 }
 
-// A fork that leaves the main chain below the anchor cannot use the floors, and a parent mined in
-// a folded block on it is counted not_loaded, not as a disagreement: its rows are no longer in
-// memory.
-func TestReaderCountsAFoldedAncestorOnAForkBelowTheAnchorNotLoaded(t *testing.T) {
+// A fork that leaves the main chain below the anchor cannot use the main index's floors: it is
+// judged on a side index built from the floors valid on its own chain, here none, so from genesis,
+// and a parent mined in a block the main index folded agrees, from the side index's row of it.
+func TestReaderJudgesAForkBelowTheAnchorOnASideIndex(t *testing.T) {
 	engines(t, func(t *testing.T, store blockchainstore.Store) {
 		c := newChain(t, store)
 
@@ -1059,13 +1171,21 @@ func TestReaderCountsAFoldedAncestorOnAForkBelowTheAnchorNotLoaded(t *testing.T)
 
 		fork := c.add(b1)
 
+		fallbacks := testutil.ToFloat64(prometheusLaneReaderRebuilds.WithLabelValues("fork_fallback"))
+
 		v, ok := prepareView(r, context.Background(), fork.hash)
 		require.True(t, ok)
-		require.False(t, v.FloorValid())
+		require.True(t, v.FloorValid())
+		require.NotSame(t, r.Snapshot(), v.Snapshot(), "the side index's view")
 
-		requireCounted(t, ReaderBlockParent, KindNotLoaded, lane.ViaNone, func() {
+		requireCounted(t, ReaderBlockParent, KindAgree, lane.ViaRow, func() {
 			r.CompareBlocks(ReaderBlockParent, v, chainhash.Hash{}, lane.Pack(2, 50), []uint32{b1.id})
 		})
+
+		// A second check of the same chain reuses the side index.
+		_, ok = prepareView(r, context.Background(), fork.hash)
+		require.True(t, ok)
+		require.InDelta(t, fallbacks+1, testutil.ToFloat64(prometheusLaneReaderRebuilds.WithLabelValues("fork_fallback")), 0)
 	})
 }
 
@@ -1177,14 +1297,20 @@ func TestReaderCountsMissesOnADisconnectedForkNotLoaded(t *testing.T) {
 		c.add(b5)
 		follow(t, r) // anchor 4
 
+		s, ok := r.Snapshot().ViewFrom(f5.hash)
+		require.True(t, ok)
+		require.True(t, s.Disconnected(), "the main index has lost the fork's older blocks")
+
+		// So the fork is judged on a side index built for its chain, which holds them.
 		v, ok := prepareView(r, context.Background(), f5.hash)
 		require.True(t, ok)
-		require.True(t, v.Disconnected())
+		require.False(t, v.Disconnected())
+		require.True(t, v.FloorValid())
 
-		requireCounted(t, ReaderBlockParent, KindNotLoaded, lane.ViaNone, func() {
+		requireCounted(t, ReaderBlockParent, KindAgree, lane.ViaFloor, func() {
 			r.CompareBlocks(ReaderBlockParent, v, chainhash.Hash{}, lane.Pack(2, 60), []uint32{b1.id})
 		})
-		requireCounted(t, ReaderBlockDuplicate, KindNotLoaded, lane.ViaNone, func() {
+		requireCounted(t, ReaderBlockDuplicate, KindAgree, lane.ViaFloor, func() {
 			r.compareDuplicates(v, KindNotReady, f5.hash, f5.id, true)
 		})
 	})
@@ -1198,10 +1324,12 @@ func TestReaderCountsABlockBelowItsStartNotLoadedWithoutAWalk(t *testing.T) {
 
 	b1 := c.add(nil)
 	b2 := c.add(b1, takes(t, 3, 1))
-	c.line(b2, 8)
+	anchor := c.line(b2, 6)
+	require.NoError(t, store.InsertLaneFloors(t.Context(), anchor.id, 0, []lane.Floor{{Lane: 0, Position: 1}, {Lane: 3, Position: 2}}))
+	c.line(anchor, 2)
 
 	source := &countingSource{Source: store}
-	r := newReader(ulogger.TestLogger{}, source, 100)
+	r := newReader(ulogger.TestLogger{}, source, 2)
 	r.startBlocks = 3
 	follow(t, r)
 	require.Greater(t, r.Snapshot().StartHeight(), b2.height)
@@ -1396,12 +1524,14 @@ func TestReaderRemembersABlockWithNoHeldAncestor(t *testing.T) {
 
 	b1 := c.add(nil)
 	c.add(nil) // a side block, so block IDs and heights differ
-	parent := c.line(b1, 7)
+	anchor := c.line(b1, 6)
+	seedFloor(t, store, anchor)
+	parent := c.add(anchor)
 	tip := c.add(parent)
 	require.NotEqual(t, tip.id, tip.height)
 
 	source := &countingSource{Source: store}
-	r := newReader(ulogger.TestLogger{}, source, 100)
+	r := newReader(ulogger.TestLogger{}, source, 2)
 	r.startBlocks, r.maxWalk, r.walkBatch = 3, 2, 2
 	follow(t, r)
 	require.Equal(t, tip.height-2, r.Snapshot().StartHeight())
@@ -1604,6 +1734,361 @@ func TestReaderRebuildsWhenTheNewTipIsOutOfReach(t *testing.T) {
 	require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaRow, BlockID: b2.id, Height: b2.height}, r.MainView().Lookup(lane.Pack(6, 3)))
 }
 
+// noStoredFloors is the store with no floor stored, so a reader over it folds every row from genesis.
+type noStoredFloors struct{ blockchainstore.Store }
+
+func (noStoredFloors) LaneFloorAnchors(context.Context, uint32) ([]lane.FloorAnchor, error) {
+	return nil, nil
+}
+
+// A reader starts from the stored floor valid at its tip and reads no block below its anchor. A
+// transaction mined late below the floor keeps its row, kept by block, until that block folds, and
+// every answer equals that of a reader that folded every row from genesis.
+func TestReaderStartsFromTheStoredFloors(t *testing.T) {
+	engines(t, func(t *testing.T, store blockchainstore.Store) {
+		c := newChain(t, store)
+
+		// Lane 7: 600 is a stuck transaction when the floor is written.
+		b1 := c.mined(nil, takes(t, 7, append(span(1, 599), span(601, 1_000)...)...))
+		a1 := c.minedLine(b1, 3)
+		writeFloors(t, store, a1, computeFloors(t, store, a1))
+
+		late := c.mined(a1, takes(t, 7, append([]uint64{600}, span(1_001, 1_100)...)...))
+		tip := c.minedLine(late, 1)
+
+		source := &countingRows{Store: store, reads: map[uint32]int{}}
+		r := newReader(ulogger.TestLogger{}, source, 2)
+		r.startBlocks = 0
+		follow(t, r)
+
+		require.Zero(t, source.of(b1.id), "a block below the floor's anchor is not read")
+		require.Equal(t, a1.height, r.Snapshot().AnchorHeight())
+
+		v := r.MainView()
+		require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaFloor}, v.Lookup(lane.Pack(7, 5)))
+		require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaRow, BlockID: late.id, Height: late.height}, v.Lookup(lane.Pack(7, 600)), "mined late below the floor")
+		require.Equal(t, lane.Answer{}, v.Lookup(lane.Pack(7, 1_101)))
+		require.False(t, r.Snapshot().BeforeStart(lane.Pack(7, 1)))
+
+		full := newReader(ulogger.TestLogger{}, noStoredFloors{store}, 2)
+		follow(t, full)
+
+		for p := uint64(1); p <= 1_102; p++ {
+			require.Equal(t, full.MainView().Lookup(lane.Pack(7, p)), v.Lookup(lane.Pack(7, p)), "position %d", p)
+		}
+
+		// Once the late block folds, 600 leaves the floor's list.
+		c.minedLine(tip, 1)
+		follow(t, r)
+		require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaFloor}, r.MainView().Lookup(lane.Pack(7, 600)))
+	})
+}
+
+// A floor whose anchor a reorg orphaned is not used: the reader starts from the older floor on its
+// chain, and the orphaned chain's positions read unmined.
+func TestReaderSkipsAFloorWhoseAnchorIsOrphaned(t *testing.T) {
+	engines(t, func(t *testing.T, store blockchainstore.Store) {
+		c := newChain(t, store)
+
+		a1 := c.minedLine(c.mined(nil, takes(t, 7, 1, 2, 3)), 2)
+		writeFloors(t, store, a1, computeFloors(t, store, a1))
+
+		// A fork takes 4 to 6 and gets a floor, then loses to a longer chain that took 4 only.
+		forkAnchor := c.minedLine(c.mined(a1, takes(t, 7, 4, 5, 6)), 2)
+		writeFloors(t, store, forkAnchor, computeFloors(t, store, forkAnchor))
+
+		m4 := c.mined(a1, takes(t, 7, 4))
+		c.minedLine(m4, 4)
+
+		r := newReader(ulogger.TestLogger{}, store, 2)
+		follow(t, r)
+
+		v := r.MainView()
+		require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaFloor}, v.Lookup(lane.Pack(7, 2)))
+		require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaFloor}, v.Lookup(lane.Pack(7, 4)))
+		require.Equal(t, lane.Answer{}, v.Lookup(lane.Pack(7, 5)), "the orphaned floor settled it")
+	})
+}
+
+// A reset of the chain below the newest floor's anchor builds the index again from the older
+// floor still on the chain, and a block above the reset reads unmined.
+func TestReaderBuildsFromAnOlderFloorAfterAHistoricalReset(t *testing.T) {
+	engines(t, func(t *testing.T, store blockchainstore.Store) {
+		c := newChain(t, store)
+
+		a1 := c.minedLine(c.mined(nil, takes(t, 7, 1, 2, 3)), 2) // height 3
+		writeFloors(t, store, a1, computeFloors(t, store, a1))
+
+		b4 := c.mined(a1, takes(t, 7, 4, 5)) // height 4
+		h5 := c.mined(b4)
+		a2 := c.mined(h5, takes(t, 7, 6)) // height 6
+		writeFloors(t, store, a2, computeFloors(t, store, a2))
+		c.minedLine(a2, 3)
+
+		r := newReader(ulogger.TestLogger{}, store, 2)
+		follow(t, r)
+		require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaFloor}, r.MainView().Lookup(lane.Pack(7, 6)))
+
+		rebuilds := testutil.ToFloat64(prometheusLaneReaderRebuilds.WithLabelValues("deep_reorg"))
+
+		// The reset: the best block goes back to height 5, so the floor anchored at 6 is off the chain.
+		_, err := store.InvalidateBlock(context.Background(), &a2.hash)
+		require.NoError(t, err)
+		follow(t, r)
+		require.Equal(t, h5.id, r.Snapshot().TipID())
+		require.InDelta(t, rebuilds+1, testutil.ToFloat64(prometheusLaneReaderRebuilds.WithLabelValues("deep_reorg")), 0)
+
+		v := r.MainView()
+		require.Equal(t, a1.height, r.Snapshot().AnchorHeight())
+		require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaFloor}, v.Lookup(lane.Pack(7, 3)))
+		require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaRow, BlockID: b4.id, Height: b4.height}, v.Lookup(lane.Pack(7, 5)))
+		require.Equal(t, lane.Answer{}, v.Lookup(lane.Pack(7, 6)), "taken above the reset")
+	})
+}
+
+// slowHistory holds a read of every row of one lane until its deadline, as reading a long history
+// can take longer than one read's deadline.
+type slowHistory struct {
+	Source
+	lane uint8
+}
+
+func (s *slowHistory) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64, maxHeight uint32) ([]lane.BlockMapRow, error) {
+	if laneNum == s.lane {
+		<-ctx.Done()
+
+		return nil, ctx.Err()
+	}
+
+	return s.Source.LaneMapRowsEndingAbove(ctx, laneNum, above, maxHeight)
+}
+
+// A lane with a long history and no floor, all of it below every stored anchor, is found at start
+// by a read of at most one row, so the start finishes even when reading the lane's whole history
+// would pass its deadline.
+func TestReaderFindsALongHistoryLaneWithNoFloorWithinTheDeadline(t *testing.T) {
+	saved := readTimeout
+	readTimeout = time.Second
+
+	t.Cleanup(func() { readTimeout = saved })
+
+	engines(t, func(t *testing.T, store blockchainstore.Store) {
+		c := newChain(t, store)
+
+		b1 := c.mined(nil)
+		rows := make([]lane.MapRow, 20_000)
+
+		for i := range rows {
+			// One row a 65,536-position chunk, as the map holds them.
+			rows[i] = lane.MapRow{Lane: 3, First: uint64(i)<<16 + 1, Last: uint64(i)<<16 + 2, Tag: lane.RowTagRange} //nolint:gosec // i is small
+		}
+
+		require.NoError(t, store.InsertLaneMapRows(t.Context(), b1.id, rows))
+
+		anchor := c.minedLine(b1, 3)
+		seedFloor(t, store, anchor) // lane 0's floor only
+		c.minedLine(anchor, 2)
+
+		r := newReader(ulogger.TestLogger{}, &slowHistory{Source: store, lane: 3}, 2)
+		r.startBlocks = 0
+
+		_, err := r.step(context.Background(), chainhash.Hash{})
+		require.NoError(t, err)
+		last := uint64(len(rows)-1)<<16 + 2
+		require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaFloor}, r.MainView().Lookup(lane.Pack(3, last)), "the lane's last row, folded from genesis")
+		require.Equal(t, lane.Answer{}, r.MainView().Lookup(lane.Pack(3, last+1)))
+	})
+}
+
+// A lane with no valid floor sends the walk to genesis, so every row of the lane on the chain is
+// folded and the lane's floor holds it from position 1: found by a row the walk reads, or by the
+// start's check of each lane with no floor when all its rows sit below every stored anchor.
+func TestReaderWalksToGenesisForALaneWithNoFloor(t *testing.T) {
+	for _, rowAbove := range []bool{true, false} {
+		t.Run(fmt.Sprintf("a row above the anchor=%t", rowAbove), func(t *testing.T) {
+			engines(t, func(t *testing.T, store blockchainstore.Store) {
+				walksToGenesisForALaneWithNoFloor(t, store, rowAbove)
+			})
+		})
+	}
+}
+
+func walksToGenesisForALaneWithNoFloor(t *testing.T, store blockchainstore.Store, rowAbove bool) {
+	t.Helper()
+
+	c := newChain(t, store)
+
+	b1 := c.mined(nil, takes(t, 3, 5, 6))
+	anchor := c.minedLine(b1, 3)
+	seedFloor(t, store, anchor) // lane 0's floor only
+
+	var above []lane.MapRow
+	if rowAbove {
+		above = takes(t, 3, 7)
+	}
+
+	top := c.minedLine(c.mined(anchor, above), 2)
+	if rowAbove {
+		c.mined(top, takes(t, 5, 50)) // a lane with only a held row
+	}
+
+	source := &countingRows{Store: store, reads: map[uint32]int{}}
+	r := newReader(ulogger.TestLogger{}, source, 2)
+	r.startBlocks = 0
+	follow(t, r)
+
+	require.Equal(t, 1, source.of(b1.id), "the walk reached the lane's first row")
+
+	v := r.MainView()
+	require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaFloor}, v.Lookup(lane.Pack(3, 5)))
+	took7 := lane.Answer{}
+	if rowAbove {
+		took7 = lane.Answer{Mined: true, Via: lane.ViaFloor}
+	}
+
+	require.Equal(t, took7, v.Lookup(lane.Pack(3, 7)))
+	require.Equal(t, lane.Answer{}, v.Lookup(lane.Pack(3, 1)))
+	require.False(t, r.Snapshot().BeforeStart(lane.Pack(3, 1)), "listed from position 1, not before the start")
+	require.False(t, r.Snapshot().BeforeStart(lane.Pack(9, 1)), "a lane with no row on the chain")
+	require.False(t, r.Snapshot().BeforeStart(lane.Pack(5, 1)), "a lane with only a held row, or none")
+
+	if rowAbove {
+		require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaRow, BlockID: r.Snapshot().TipID(), Height: r.Snapshot().TipHeight()}, v.Lookup(lane.Pack(5, 50)))
+	}
+}
+
+// An older row of the chain ending above a stored floor, such as one the seeder wrote, sends the walk
+// down to its block, which folds it; a fork's row ending above it does not.
+func TestReaderFoldsOlderRowsEndingAboveTheFloor(t *testing.T) {
+	engines(t, func(t *testing.T, store blockchainstore.Store) {
+		c := newChain(t, store)
+
+		b1 := c.mined(nil)
+		fork := c.mined(nil)
+		anchor := c.minedLine(b1, 2)
+		require.NoError(t, store.InsertLaneFloors(context.Background(), anchor.id, 0, []lane.Floor{{Lane: 7, Position: 1}}))
+		require.NoError(t, store.InsertLaneMapRows(context.Background(), b1.id, takes(t, 7, 1)))
+		require.NoError(t, store.InsertLaneMapRows(context.Background(), fork.id, takes(t, 7, 2)))
+		c.minedLine(anchor, 3)
+
+		r := newReader(ulogger.TestLogger{}, store, 2)
+		r.startBlocks = 0
+		follow(t, r)
+
+		v := r.MainView()
+		require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaFloor}, v.Lookup(lane.Pack(7, 1)))
+		require.Equal(t, lane.Answer{}, v.Lookup(lane.Pack(7, 2)))
+	})
+}
+
+// A new tip beyond the walk's reach whose chain holds the index's anchor carries on from the
+// index's own floors: no block at or below that anchor is read again.
+func TestReaderCarriesOnFromItsFloorsPastAGap(t *testing.T) {
+	engines(t, func(t *testing.T, store blockchainstore.Store) {
+		c := newChain(t, store)
+
+		b1 := c.mined(nil, takes(t, 6, 1))
+		pending := c.add(b1)
+		old := c.minedLine(c.mined(pending, takes(t, 6, 9)), 3) // a block with rows between pending and the anchor
+
+		source := &countingRows{Store: store, reads: map[uint32]int{}}
+		r := newReader(ulogger.TestLogger{}, source, 2)
+		r.startBlocks, r.maxWalk, r.walkBatch = 0, 2, 2
+		follow(t, r)
+		require.Equal(t, 1, source.of(b1.id))
+
+		b5 := c.mined(old, takes(t, 6, 2))
+		c.minedLine(b5, 4)
+
+		rebuilds := testutil.ToFloat64(prometheusLaneReaderRebuilds.WithLabelValues("gap"))
+
+		follow(t, r)
+
+		require.InDelta(t, rebuilds+1, testutil.ToFloat64(prometheusLaneReaderRebuilds.WithLabelValues("gap")), 0)
+		require.Equal(t, 1, source.of(b1.id), "below the old anchor: not read again")
+		require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaFloor}, r.MainView().Lookup(lane.Pack(6, 1)))
+		require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaFloor}, r.MainView().Lookup(lane.Pack(6, 2)))
+
+		// A block below the old anchor still waiting for its rows takes them after the gap.
+		require.NoError(t, store.InsertLaneMapRows(t.Context(), pending.id, takes(t, 6, 3)))
+		require.NoError(t, store.SetBlockMinedSet(t.Context(), &pending.hash, nil))
+		r.rereadRows(t.Context())
+		require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaFloor}, r.MainView().Lookup(lane.Pack(6, 3)))
+	})
+}
+
+// A block loaded before its mined step and folded with no rows takes them when they land, however
+// late: its positions leave the floor's list.
+func TestReaderFoldsTheLateRowsOfAFoldedBlock(t *testing.T) {
+	engines(t, func(t *testing.T, store blockchainstore.Store) {
+		ctx := t.Context()
+		c := newChain(t, store)
+
+		b1 := c.mined(nil, takes(t, 4, 1))
+		pending := c.add(b1)
+		top := c.mined(pending)
+
+		r := newReader(ulogger.TestLogger{}, store, 2)
+		follow(t, r)
+
+		c.minedLine(top, 3)
+		follow(t, r)
+		require.True(t, r.Snapshot().Folded(pending.id))
+		require.Equal(t, lane.Answer{}, r.MainView().Lookup(lane.Pack(4, 2)))
+
+		require.NoError(t, store.InsertLaneMapRows(ctx, pending.id, takes(t, 4, 2)))
+		require.NoError(t, store.SetBlockMinedSet(ctx, &pending.hash, nil))
+		r.rereadRows(ctx)
+
+		require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaFloor}, r.MainView().Lookup(lane.Pack(4, 2)))
+		require.Empty(t, r.rowsDue)
+	})
+}
+
+// A fork that joins the main chain below the newest stored floor's anchor is judged on a side index
+// that starts from the older floor on its chain: the main chain's rows up to the fork point count,
+// the rows above it do not.
+func TestReaderJudgesADeepForkFromAnOlderFloor(t *testing.T) {
+	engines(t, func(t *testing.T, store blockchainstore.Store) {
+		c := newChain(t, store)
+
+		a1 := c.minedLine(c.mined(nil, takes(t, 7, 1, 2)), 1) // height 2
+		writeFloors(t, store, a1, computeFloors(t, store, a1))
+
+		m3 := c.mined(a1, takes(t, 7, 3))
+		m4 := c.mined(m3, takes(t, 7, 4))
+		a2 := c.minedLine(m4, 1) // height 5
+		writeFloors(t, store, a2, computeFloors(t, store, a2))
+		c.minedLine(a2, 4)
+
+		r := newReader(ulogger.TestLogger{}, store, 2)
+		follow(t, r)
+
+		f4 := c.add(m3, takes(t, 7, 6))
+		f5 := c.add(f4)
+
+		v, ok := prepareView(r, context.Background(), f5.hash)
+		require.True(t, ok)
+		require.True(t, v.FloorValid())
+		require.Equal(t, m3.height, v.Snapshot().AnchorHeight())
+
+		require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaFloor}, v.Lookup(lane.Pack(7, 1)))
+		require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaFloor}, v.Lookup(lane.Pack(7, 3)))
+		require.Equal(t, lane.Answer{}, v.Lookup(lane.Pack(7, 4)), "the main chain took it above the fork point")
+		require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaRow, BlockID: f4.id, Height: f4.height}, v.Lookup(lane.Pack(7, 6)))
+		require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaFloor}, r.MainView().Lookup(lane.Pack(7, 4)), "the main index is unchanged")
+
+		// f5's rows land after the side index was built.
+		require.NoError(t, store.InsertLaneMapRows(context.Background(), f5.id, takes(t, 7, 8)))
+		require.NoError(t, store.SetBlockMinedSet(context.Background(), &f5.hash, nil))
+		r.rereadRows(context.Background())
+
+		v, ok = prepareView(r, context.Background(), f5.hash)
+		require.True(t, ok)
+		require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaRow, BlockID: f5.id, Height: f5.height}, v.Lookup(lane.Pack(7, 8)))
+	})
+}
+
 // prepareView is prepare reporting whether a view came back, for the tests.
 func prepareView(r *Reader, ctx context.Context, hash chainhash.Hash) (*lane.ChainView, bool) {
 	v, _ := r.prepare(ctx, hash)
@@ -1691,18 +2176,21 @@ func TestBlockParentsHoldsUpToItsCapWhileTheChainLoads(t *testing.T) {
 	require.Equal(t, agree+held, answers(ReaderBlockParent, KindAgree, lane.ViaRow), "each held parent answered once")
 }
 
-// A load for block validation publishes the index's size, though the tip has not moved.
+// A load for block validation publishes the index's size, though the tip has not moved. Under a
+// budget of zero the follower's index spills the side block's row.
 func TestPrepareUpdatesTheSizeGauges(t *testing.T) {
 	store := newStore(t, "sqlite")
 	c := newChain(t, store)
 
 	b1 := c.add(nil)
 
-	r := newReader(ulogger.TestLogger{}, store, 100)
+	src := &emptiedRows{Source: store}
+	r := newReader(ulogger.TestLogger{}, src, 100)
+	r.over = r.newOverflow(0, time.Second)
 	follow(t, r)
 
 	c.add(b1)
-	fork := c.add(b1, takes(t, 3, 4)) // a side block; the best tip stays the first block at its height
+	fork := c.add(b1, takes(t, 3, 4, 9)) // a side block; the best tip stays the first block at its height
 
 	_, ok := prepareView(r, context.Background(), fork.hash)
 	require.True(t, ok)
@@ -1711,6 +2199,47 @@ func TestPrepareUpdatesTheSizeGauges(t *testing.T) {
 	require.Equal(t, float64(st.Blocks), testutil.ToFloat64(prometheusLaneReaderIndexBlocks))
 	require.Equal(t, float64(st.Rows), testutil.ToFloat64(prometheusLaneReaderIndexRows))
 	require.Equal(t, float64(st.Bytes), testutil.ToFloat64(prometheusLaneReaderIndexBytes))
+	require.Equal(t, 1, st.Spilled)
+	require.Equal(t, float64(1), testutil.ToFloat64(prometheusLaneReaderSpilledRows))
+
+	// 9 is above the spilled row's first hole, 5: the row is read back from the blockchain store.
+	readsOK := testutil.ToFloat64(prometheusLaneReaderOverflowReads.WithLabelValues("ok"))
+	v, ok := prepareView(r, context.Background(), fork.hash)
+	require.True(t, ok)
+	require.Equal(t, lane.ViaUnread, v.Lookup(lane.Pack(3, 9)).Via, "not in memory yet: the read is queued")
+	require.Eventually(t, func() bool { return v.Lookup(lane.Pack(3, 9)).Mined }, 5*time.Second, time.Millisecond)
+	require.False(t, v.Lookup(lane.Pack(3, 7)).Mined)
+
+	current.Store(r)
+	t.Cleanup(func() { current.Store(nil) })
+	require.NotZero(t, r.over.Stats().CachedBytes)
+	require.Equal(t, float64(r.over.Stats().CachedBytes), testutil.ToFloat64(prometheusLaneReaderOverflowCacheBytes), "read when scraped")
+	require.Equal(t, readsOK+1, testutil.ToFloat64(prometheusLaneReaderOverflowReads.WithLabelValues("ok")))
+
+	// A second side block's row reads back missing: it cannot be judged, and it is counted.
+	fork2 := c.add(b1, takes(t, 4, 4, 9))
+	v2, ok := prepareView(r, context.Background(), fork2.hash)
+	require.True(t, ok)
+
+	mismatches := testutil.ToFloat64(prometheusLaneReaderMismatches)
+	src.emptied.Store(true)
+	require.Equal(t, lane.ViaUnread, v2.Lookup(lane.Pack(4, 9)).Via)
+	require.Eventually(t, func() bool { return testutil.ToFloat64(prometheusLaneReaderMismatches) == mismatches+1 }, 5*time.Second, time.Millisecond)
+	require.Equal(t, lane.ViaUnread, v2.Lookup(lane.Pack(4, 9)).Via)
+}
+
+// emptiedRows is a source whose LaneMapRows returns no rows once emptied is set.
+type emptiedRows struct {
+	Source
+	emptied atomic.Bool
+}
+
+func (s *emptiedRows) LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, error) {
+	if s.emptied.Load() {
+		return nil, nil
+	}
+
+	return s.Source.LaneMapRows(ctx, blockID)
 }
 
 // The parent check's shadow gives up on its own deadline while another load holds the token, and
@@ -1745,15 +2274,23 @@ func TestBlockParentsGivesUpOnItsOwnDeadline(t *testing.T) {
 	}, 3*time.Second, 10*time.Millisecond)
 }
 
-// hangingSource holds the named read until its context ends.
+// hangingSource holds the named read until its context ends, and records how long its context had
+// left when the read began.
 type hangingSource struct {
 	Source
 	hang atomic.Value // the method name to hold, or ""
+	left atomic.Int64 // the held read's time left, in nanoseconds; -1 for no deadline
 }
 
 func (h *hangingSource) hold(ctx context.Context, method string) error {
 	if name, _ := h.hang.Load().(string); name != method {
 		return nil
+	}
+
+	h.left.Store(-1)
+
+	if deadline, ok := ctx.Deadline(); ok {
+		h.left.Store(int64(time.Until(deadline)))
 	}
 
 	<-ctx.Done()
@@ -1785,7 +2322,32 @@ func (h *hangingSource) LaneMapRows(ctx context.Context, id uint32) ([]lane.MapR
 	return h.Source.LaneMapRows(ctx, id)
 }
 
-// within runs fn and fails the test if it has not returned within five seconds.
+func (h *hangingSource) LaneHasRowsAtOrBelow(ctx context.Context, laneNum uint8, maxHeight uint32) (bool, error) {
+	if err := h.hold(ctx, "unfloored"); err != nil {
+		return false, err
+	}
+
+	return h.Source.LaneHasRowsAtOrBelow(ctx, laneNum, maxHeight)
+}
+
+func (h *hangingSource) LaneFloorAnchors(ctx context.Context, minAnchorHeight uint32) ([]lane.FloorAnchor, error) {
+	if err := h.hold(ctx, "anchors"); err != nil {
+		return nil, err
+	}
+
+	return h.Source.LaneFloorAnchors(ctx, minAnchorHeight)
+}
+
+func (h *hangingSource) LaneFloor(ctx context.Context, laneNum uint8, anchorBlockID uint32) (*lane.StoredFloor, error) {
+	if err := h.hold(ctx, "floor"); err != nil {
+		return nil, err
+	}
+
+	return h.Source.LaneFloor(ctx, laneNum, anchorBlockID)
+}
+
+// within runs fn and fails the test if it has not returned within 40 read deadlines, two seconds at
+// the test's 50 ms.
 func within(t *testing.T, fn func()) {
 	t.Helper()
 
@@ -1799,8 +2361,8 @@ func within(t *testing.T, fn func()) {
 
 	select {
 	case <-done:
-	case <-time.After(5 * time.Second):
-		t.Fatal("a hung read was not given up")
+	case <-time.After(40 * readTimeout):
+		t.Fatal("a hung read was not given up at its deadline")
 	}
 }
 
@@ -1823,22 +2385,28 @@ func TestReaderGivesUpAHungRead(t *testing.T) {
 		r.unlockLoad()
 	}
 
-	for _, method := range []string{"best", "headers", "rows"} {
+	for _, method := range []string{"best", "headers", "rows", "anchors", "floor", "unfloored"} {
 		t.Run("follower "+method, func(t *testing.T) {
 			store := newStore(t, "sqlite")
 			c := newChain(t, store)
-			c.line(c.add(nil, takes(t, 2, 7)), 3)
+			anchor := c.line(c.add(nil, takes(t, 2, 7)), 1)
+			seedFloor(t, store, anchor)
+			c.line(anchor, 2)
 
 			source := &hangingSource{Source: store}
 			source.hang.Store(method)
 
-			r := newReader(ulogger.TestLogger{}, source, 100)
+			r := newReader(ulogger.TestLogger{}, source, 2)
 
 			within(t, func() {
 				_, err := r.step(context.Background(), chainhash.Hash{})
 				require.Error(t, err)
 			})
 			tokenFree(t, r)
+
+			left := time.Duration(source.left.Load())
+			require.Positive(t, left, "the held read had a deadline")
+			require.LessOrEqual(t, left, readTimeout, "the held read had its own read deadline")
 
 			source.hang.Store("")
 			follow(t, r)
@@ -1880,9 +2448,11 @@ func TestReaderWalkEndsAtGenesisInAFullBatch(t *testing.T) {
 	store := newStore(t, "sqlite")
 	c := newChain(t, store)
 
-	c.line(c.add(nil), 11) // the main chain, 12 blocks
+	anchor := c.line(c.add(nil), 9) // the main chain, 12 blocks, with a floor at height 10
+	seedFloor(t, store, anchor)
+	c.line(anchor, 2)
 
-	r := newReader(ulogger.TestLogger{}, store, 100)
+	r := newReader(ulogger.TestLogger{}, store, 2)
 	r.startBlocks = 3
 	follow(t, r)
 	require.Equal(t, uint32(10), r.Snapshot().StartHeight())
@@ -1905,18 +2475,21 @@ func TestReaderWalkEndsAtGenesisInAFullBatch(t *testing.T) {
 func TestReaderCountsNotReadyWhileItConnects(t *testing.T) {
 	store := newStore(t, "sqlite")
 	c := newChain(t, store)
-	b1 := c.add(nil, takes(t, 2, 7))
+	b1 := c.add(nil, takes(t, 2, 7, 9))
 
 	tSettings := test.CreateBaseTestSettings(t)
 	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+	tSettings.UtxoStore.LaneReaderHoleBudget = 0
 
 	t.Cleanup(func() { Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
+
+	ctx, cancel := context.WithCancel(t.Context())
 
 	var attempts atomic.Int32
 
 	release := make(chan struct{})
 
-	r := StartConnecting(t.Context(), ulogger.TestLogger{}, tSettings, func(ctx context.Context) (Source, error) {
+	r := StartConnecting(ctx, ulogger.TestLogger{}, tSettings, func(ctx context.Context) (Source, error) {
 		if attempts.Add(1) == 1 {
 			return nil, errors.NewServiceError("not yet")
 		}
@@ -1944,6 +2517,19 @@ func TestReaderCountsNotReadyWhileItConnects(t *testing.T) {
 	requireCounted(t, ReaderValidator, KindAgree, lane.ViaRow, func() {
 		Current().CompareHeight(ReaderValidator, chainhash.Hash{}, lane.Pack(2, 7), true, b1.height)
 	})
+
+	// Ending the Reader's context closes its overflow, which cancels the reads' context: this
+	// store's read honours it, so a spilled row's read fails.
+	cancel()
+
+	select {
+	case <-r.over.Done():
+	case <-time.After(5 * time.Second):
+		require.Fail(t, "the overflow did not close when the Reader's context ended")
+	}
+
+	require.Equal(t, lane.ViaUnread, r.MainView().Lookup(lane.Pack(2, 9)).Via)
+	require.Eventually(t, func() bool { return r.over.Stats().Failures == 1 }, 5*time.Second, time.Millisecond)
 }
 
 // MinedOnMainChain is the stuck-flag clear's judge at rows and lanes: a position in a row of a block on
@@ -1982,4 +2568,107 @@ func TestReaderMinedOnMainChain(t *testing.T) {
 	mined, reason = r.MinedOnMainChain(lane.None)
 	require.False(t, mined)
 	require.Equal(t, "no_position", reason)
+}
+
+// TestUnreadRowCannotJudge: a spilled row whose hole data is not in memory, because the store refuses
+// or its read has not landed yet, makes the pruner, the shadow comparisons and the stuck-flag check
+// answer "cannot judge", never mined or unmined.
+func TestUnreadRowCannotJudge(t *testing.T) {
+	t.Cleanup(func() { current.Store(nil) })
+
+	for _, tc := range []struct {
+		name    string
+		refuses bool
+	}{
+		{name: "the store refuses the read", refuses: true},
+		{name: "the read has not landed yet"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			release := make(chan struct{})
+
+			p := newPruneIndex(t, 100).at(150, laneRows(t, 7, 500)).at(250, laneRows(t, 9, 39, 41, 42)).fork(5000, 249, 250, laneRows(t, 11, 60, 62))
+
+			// More fork blocks at 250 than the overflow's queue holds take lane 11 too.
+			for id := uint32(5001); id <= 5070; id++ {
+				p = p.fork(id, 249, 250, laneRows(t, 11, 60, 62))
+			}
+			p.over = lane.NewOverflow(0, func(_ context.Context, id uint32) ([]lane.MapRow, error) {
+				if tc.refuses {
+					return nil, errors.NewServiceError("the blockchain service is down")
+				}
+
+				<-release
+
+				return p.rowsOf(id), nil
+			}, time.Minute)
+
+			r := p.build(300)
+			current.Store(r)
+
+			dropped := testutil.ToFloat64(prometheusLaneReaderOverflowDropped)
+
+			// 41 is above the row's first hole, 40, so the lookup needs the spilled hole data.
+			require.Equal(t, lane.Answer{Via: lane.ViaUnread}, r.MainView().Lookup(lane.Pack(9, 41)))
+
+			requireCounted(t, ReaderValidator, KindNotLoaded, lane.ViaUnread, func() {
+				r.CompareHeight(ReaderValidator, spenderHash, lane.Pack(9, 41), false, 0)
+			})
+
+			// Today says mined at 250; the main chain has no row, and the fork block at 250 cannot be read.
+			requireCounted(t, ReaderValidator, KindNotLoaded, lane.ViaUnread, func() {
+				r.CompareHeight(ReaderValidator, spenderHash, lane.Pack(11, 62), true, 250)
+			})
+
+			requireCounted(t, ReaderBlockParent, KindNotLoaded, lane.ViaUnread, func() {
+				r.CompareBlocks(ReaderBlockParent, r.MainView(), spenderHash, lane.Pack(9, 41), []uint32{250})
+			})
+
+			requireCounted(t, ReaderBlockDuplicate, KindNotLoaded, lane.ViaUnread, func() {
+				r.compareDuplicates(r.MainView(), KindNotReady, spenderHash, 250, false)
+			})
+
+			// Below the first hole the entry answers without a read.
+			require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaRow, BlockID: 250, Height: 250}, r.MainView().Lookup(lane.Pack(9, 39)))
+
+			j := r.PruneJudge(PruneStoreUtxoset, 288)
+			unread := testutil.ToFloat64(prometheusLanePrunerLookups.WithLabelValues(PruneStoreUtxoset, lane.ViaUnread.String()))
+			require.Equal(t, PruneVerdict{PruneCannotJudge, ReasonNotLoaded}, j.Judge(TodayDelete, candidate(lane.Pack(7, 500), lane.Pack(9, 41))))
+			require.Equal(t, PruneVerdict{PruneCannotJudge, ReasonNotLoaded}, j.Judge(TodayDelete, candidate(lane.Pack(7, 500), lane.Pack(11, 62))), "only a fork block took it, and its row cannot be read")
+
+			reason2, a := j.position(true, lane.Pack(11, 62), false)
+			require.Equal(t, reasonNotLoaded, reason2)
+			require.Equal(t, lane.ViaUnread, a.Via, "the answer the pruner logs says why")
+			j.Done()
+			require.Equal(t, unread+3, testutil.ToFloat64(prometheusLanePrunerLookups.WithLabelValues(PruneStoreUtxoset, lane.ViaUnread.String())))
+
+			mined, reason := r.MinedOnMainChain(lane.Pack(9, 41))
+			require.False(t, mined)
+			require.Equal(t, "not_loaded", reason)
+
+			if tc.refuses {
+				mined, reason = r.MinedOnMainChainWait(t.Context(), lane.Pack(9, 41))
+				require.Equal(t, []any{false, "not_loaded"}, []any{mined, reason}, "a caller that waits still cannot judge a row the store refuses")
+
+				return
+			}
+
+			require.Zero(t, p.over.Stats().Failures, "a read still running marks nothing")
+
+			// Block 250's read is still running, so the fork blocks past the queue's 64 were dropped.
+			first := p.over.Stats().Dropped
+			require.NotZero(t, first)
+			require.Equal(t, float64(first), testutil.ToFloat64(prometheusLaneReaderOverflowDropped)-dropped)
+
+			// Asking again drops the same blocks again, and the counter counts each drop.
+			_, _, _, judged := r.Snapshot().OffMainTaker(lane.Pack(11, 62))
+			require.False(t, judged)
+			require.Greater(t, p.over.Stats().Dropped, first)
+			require.Equal(t, float64(p.over.Stats().Dropped), testutil.ToFloat64(prometheusLaneReaderOverflowDropped)-dropped)
+
+			time.AfterFunc(10*time.Millisecond, func() { close(release) })
+
+			mined, reason = r.MinedOnMainChainWait(t.Context(), lane.Pack(9, 41))
+			require.Equal(t, []any{true, ""}, []any{mined, reason}, "a caller that waits gets the answer once the read lands")
+		})
+	}
 }

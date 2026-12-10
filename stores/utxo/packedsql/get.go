@@ -169,6 +169,10 @@ func (s *Store) rowToMeta(ctx context.Context, r *packedRow, bins []fields.Field
 			if _, err = tx.Inputs[i].ReadFromExtended(bytes.NewReader(item)); err != nil {
 				return nil, errors.NewTxInvalidError("packedsql: could not read input %d", i, err)
 			}
+
+			if in := tx.Inputs[i]; in.PreviousTxSatoshis == 0 && in.PreviousTxScript != nil && len(*in.PreviousTxScript) == 0 {
+				in.PreviousTxScript = nil
+			}
 		}
 	}
 
@@ -394,7 +398,7 @@ func (s *Store) GetSpend(ctx context.Context, sp *utxo.Spend) (*utxo.SpendRespon
 		}
 	}
 
-	if sp.UTXOHash != nil && !bytes.Equal(effectiveHash, sp.UTXOHash[:]) {
+	if sp.UTXOHash != nil && !sp.OutpointOnly && !bytes.Equal(effectiveHash, sp.UTXOHash[:]) {
 		return nil, errors.NewUtxoHashMismatchError("packedsql: utxo hash mismatch for %s:%d", sp.TxID, sp.Vout)
 	}
 

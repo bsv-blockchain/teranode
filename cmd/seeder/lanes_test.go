@@ -541,11 +541,12 @@ func seedStampsPositionsAndRows(t *testing.T, heights []uint32, postgres, compre
 	require.NoError(t, err)
 	require.False(t, ok)
 
-	// Block assembly's restart leaves the seed's grant out of its cap grants, so the seed's records
-	// count as capped and never date its window.
-	grants, err := bc.LaneCapGrants(ctx, 0)
+	// Block assembly's restart leaves the seed's grant out of its cap grants: every record it
+	// numbers is mined.
+	capped, err := bc.LaneCap(ctx, nil, 0)
 	require.NoError(t, err)
-	require.Empty(t, grants)
+	require.Empty(t, capped.Grants)
+	require.Empty(t, capped.Unknown)
 	require.Equal(t, 1, handoutCount(t, bc))
 
 	exists, err := blockAssemblerStateExists(ctx, bc)
@@ -1432,9 +1433,9 @@ func TestSeederAtOffStampsNothing(t *testing.T) {
 		require.True(t, isNoState(err), "no %s record", prefix)
 	}
 
-	grants, err := bc.LaneCapGrants(ctx, 0)
+	capped, err := bc.LaneCap(ctx, nil, 0)
 	require.NoError(t, err)
-	require.Empty(t, grants)
+	require.Empty(t, capped.Grants)
 
 	_, metas, err := bc.GetBlockHeadersByHeight(ctx, 0, f.tipH)
 	require.NoError(t, err)
@@ -1581,8 +1582,8 @@ func TestSeederAtShadowRefusesAnImportMadeAtOff(t *testing.T) {
 }
 
 // The lane reader, loading the rows a seed wrote the way a process does at start, answers a
-// seeded parent mined once its block is deep enough, and the pruner's lane rule settles it then;
-// a parent older than the blocks the reader loads, and a coinbase, cannot be judged.
+// seeded parent mined once its block is deep enough, and the pruner's lane rule settles it then,
+// also one far below the tip, which a start with no stored floor folds; a coinbase cannot be judged.
 func TestSeededParentsThroughTheLaneReaderAndPruner(t *testing.T) {
 	const tipHeight = 400
 
@@ -1648,9 +1649,9 @@ func TestSeededParentsThroughTheLaneReaderAndPruner(t *testing.T) {
 		verdict(lanereader.PruneCandidate{ParentPos: pos(of(200, false)), Spenders: []lanereader.PruneSpender{{Pos: pos(of(390, false))}}}),
 		"a spender ten blocks deep is not settled yet")
 
-	require.Equal(t, lanereader.PruneVerdict{Lanes: lanereader.PruneCannotJudge, Reason: lanereader.ReasonNotLoaded},
+	require.Equal(t, lanereader.PruneVerdict{Lanes: lanereader.PruneDelete, Reason: lanereader.ReasonSettled},
 		verdict(lanereader.PruneCandidate{ParentPos: pos(of(50, false))}),
-		"block 50 is below the 288 blocks the reader loads")
+		"block 50 is folded by the walk from genesis")
 
 	require.Equal(t, lanereader.PruneVerdict{Lanes: lanereader.PruneCannotJudge, Reason: lanereader.ReasonCoinbase},
 		verdict(lanereader.PruneCandidate{ParentPos: pos(of(50, true)), Coinbase: true}),
