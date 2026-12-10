@@ -5417,8 +5417,8 @@ func TestBlockValidation_FloaterPersistedInvalidWhenCaughtUp(t *testing.T) {
 		// parent, "fork" for a block on a competing branch.
 		minedIn    string
 		wantReason []string
-		// hangLabelRead holds the label's read of the child's record past the label's deadline, which is
-		// longer than the caller's, so the label gets half the caller's time.
+		// hangLabelRead holds the label's read of the child's record past the label's deadline. Its
+		// configured timeout is longer than the caller's deadline, so it gets half the caller's time.
 		hangLabelRead bool
 	}{
 		{name: "parent gone, child never mined", wantReason: []string{"missing parent", "not in the UTXO store"}},
