@@ -227,6 +227,8 @@ func TestLaneGateDecidesEachRecordTodayDeletes(t *testing.T) {
 			lanes: lanereader.PruneKeep, reason: lanereader.ReasonSpenderUnmined, fate: fateFailed},
 		{name: "shallow spender on a dry run", bins: spentBy(laneShallow), dryRun: true,
 			lanes: lanereader.PruneKeep, reason: lanereader.ReasonSpenderShallow, fate: fateWould},
+		{name: "shallow spender on a cancelled dry run", bins: spentBy(laneShallow), dryRun: true, cancel: true,
+			lanes: lanereader.PruneKeep, reason: lanereader.ReasonSpenderShallow, fate: fateWould},
 		{name: "shallow spender, pass cancelled", bins: spentBy(laneShallow), cancel: true,
 			lanes: lanereader.PruneKeep, reason: lanereader.ReasonSpenderShallow, fate: fateFailed},
 		{name: "paged parent, page unread", bins: aerospike.BinMap{totalExtra: 1, lanePos: signed(laneSettledParent), spent: 1, slots: slotPositions(laneSettled)},
