@@ -5417,7 +5417,8 @@ func TestBlockValidation_FloaterPersistedInvalidWhenCaughtUp(t *testing.T) {
 		// parent, "fork" for a block on a competing branch.
 		minedIn    string
 		wantReason []string
-		// hangLabelRead holds the label's read of the child's record past the caller's deadline.
+		// hangLabelRead holds the label's read of the child's record past the label's deadline, which is
+		// longer than the caller's, so the label gets half the caller's time.
 		hangLabelRead bool
 	}{
 		{name: "parent gone, child never mined", wantReason: []string{"missing parent", "not in the UTXO store"}},
@@ -5560,12 +5561,12 @@ func floaterPersistedInvalidWhenCaughtUp(t *testing.T, minedIn string, wantReaso
 		validationStore = hangingBlockIDsStore{Store: utxoStore, hash: *childTx.TxIDChainHash(), release: release}
 
 		var cancelValidate context.CancelFunc
-		validateCtx, cancelValidate = context.WithTimeout(context.Background(), 10*time.Second)
+		validateCtx, cancelValidate = context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancelValidate()
 	}
 
 	blockValidation := NewBlockValidation(ctx, ulogger.TestLogger{}, tSettings, blockchainClient, subtreeStore, txStore, validationStore, nil, subtreeValidationClient)
-	blockValidation.floaterLabelTimeout = time.Second
+	blockValidation.floaterLabelTimeout = time.Minute
 
 	err = blockValidation.ValidateBlock(validateCtx, block, "http://localhost")
 	require.Error(t, err)
