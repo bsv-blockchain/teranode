@@ -1335,6 +1335,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#audit-lane-coverage" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Audit Lane Coverage
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#free-spent-output" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -7690,6 +7701,17 @@
 </li>
         
           <li class="md-nav__item">
+  <a href="#audit-lane-coverage" class="md-nav__link">
+    <span class="md-ellipsis">
+      
+        Audit Lane Coverage
+      
+    </span>
+  </a>
+  
+</li>
+        
+          <li class="md-nav__item">
   <a href="#free-spent-output" class="md-nav__link">
     <span class="md-ellipsis">
       
@@ -8166,9 +8188,23 @@ Each audited block costs two blockchain gRPC calls, at most two subtree file rea
 <div class="language-bash highlight"><pre><span></span><code><span id="__span-24-1"><a id="__codelineno-24-1" name="__codelineno-24-1" href="#__codelineno-24-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>prepare-lane-schema
 </span></code></pre></div>
 <p>Run it at <code>utxostore_laneMigration=off</code>, with every teranode process of the node stopped, as a database role that owns the tables. It takes no arguments and is safe to run again. It adds nullable, empty lane columns and fills no existing row. It opens the store the way the node does first, and on a new database that normal startup can create the store's base schema and its metadata rows. Start the node's processes afterwards so each sees the same schema. On utxoset it adds the eight lane columns that opening the store at <code>off</code> never adds. The SQL store already adds its columns at every open, and Aerospike has no schema to install. The blockchain store's lane tables are not this command's: every start of the blockchain service creates them when its role may <code>CREATE</code>.</p>
+<h4 id="audit-lane-coverage">Audit Lane Coverage<a class="headerlink" href="#audit-lane-coverage" title="Permanent link">&para;</a></h4>
+<p>Count how far the UTXO store's records carry lane positions, and check that the lane map rows of the main chain list every position a record mined there holds:</p>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-25-1"><a id="__codelineno-25-1" name="__codelineno-25-1" href="#__codelineno-25-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>audit-lane-coverage<span class="w"> </span><span class="o">[</span>options<span class="o">]</span>
+</span></code></pre></div>
+<p>It reads an Aerospike or utxoset UTXO store and writes none of its records. It counts each record's copy of its parents' positions against the distinct parents its inputs name, and checks the first <code>--parent-samples</code> copies entry by entry against the parents' own positions. On Aerospike it compares each page record's position with its master's, and reads an external transaction from the external store, which opens as the node opens it. Stop teranode first: the command reads the best block before and after the scan and fails if it moved. The blockchain store opens with its normal startup, which on Postgres runs its create-if-missing schema steps; <code>--help</code> lists them. Counts marked FAULT mean a store or the rows are wrong, and the command exits 1 when it finds one. Counts marked INCOMPLETE are reads that failed, so what they cover was not checked; the command also exits 1 when any read failed. A run limited with <code>--partitions</code> or <code>--tables</code> counts only what it read, and the report prints its scope.</p>
+<p>Options:</p>
+<ul>
+<li><code>--from-height</code> - Lowest main-chain height to walk and check (default: 0)</li>
+<li><code>--from-partition</code>, <code>--partitions</code> - Aerospike: the range of the 4,096 partitions to scan (default: all)</li>
+<li><code>--workers</code> - Aerospike: partitions scanned at once (default: 8, at most 64)</li>
+<li><code>--tables</code> - utxoset: the tables to read (default: tx_mined, tx_ident, preserved_parent, utxo, spend_journal)</li>
+<li><code>--samples</code> - Findings to list by block and position (default: 20)</li>
+<li><code>--parent-samples</code> - Records whose parent copy is checked entry by entry, one read per parent (default: 1000)</li>
+</ul>
 <h4 id="free-spent-output">Free Spent Output<a class="headerlink" href="#free-spent-output" title="Permanent link">&para;</a></h4>
 <p>Free one output of the UTXO store that is still spent by a transaction the store has no record of:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-25-1"><a id="__codelineno-25-1" name="__codelineno-25-1" href="#__codelineno-25-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>free-spent-output<span class="w"> </span>--parent<span class="w"> </span>&lt;txid&gt;<span class="w"> </span>--vout<span class="w"> </span>&lt;n&gt;<span class="w"> </span>--spender<span class="w"> </span>&lt;txid&gt;
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-26-1"><a id="__codelineno-26-1" name="__codelineno-26-1" href="#__codelineno-26-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>free-spent-output<span class="w"> </span>--parent<span class="w"> </span>&lt;txid&gt;<span class="w"> </span>--vout<span class="w"> </span>&lt;n&gt;<span class="w"> </span>--spender<span class="w"> </span>&lt;txid&gt;
 </span></code></pre></div>
 <p>This clears the stall a left-behind spend causes: a block that mines the spender is refused with error 78 (<code>ERR_UTXO_SPENDING_TX_PRUNED</code>) on every retry. First tell that stall apart from a real replay, which must stay refused, as "When a spend is refused with error 78" in <code>docs/topics/stores/utxo.md</code> describes. The command refuses when the spender has a record, frees the output only while it still names the spender, and reads it back afterwards. It works on SQL and Aerospike. Stop every service that writes to the UTXO store before running it, because a running node could create the spender between the command's check and its unspend.</p>
 <p>Options:</p>
@@ -8179,8 +8215,8 @@ Each audited block costs two blockchain gRPC calls, at most two subtree file rea
 </ul>
 <h4 id="clear-stuck-flags">Clear Stuck Flags<a class="headerlink" href="#clear-stuck-flags" title="Permanent link">&para;</a></h4>
 <p>Clear the <code>locked</code> and <code>creating</code> flags left on the UTXO records of a transaction that is already mined on the main chain:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-26-1"><a id="__codelineno-26-1" name="__codelineno-26-1" href="#__codelineno-26-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>clear-stuck-flags<span class="w"> </span>--tx<span class="w"> </span>&lt;txid&gt;<span class="w"> </span><span class="o">[</span>--check-only<span class="o">]</span>
-</span><span id="__span-26-2"><a id="__codelineno-26-2" name="__codelineno-26-2" href="#__codelineno-26-2"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>clear-stuck-flags<span class="w"> </span>--block<span class="w"> </span>&lt;block<span class="w"> </span>hash&gt;<span class="w"> </span><span class="o">[</span>--check-only<span class="o">]</span>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-27-1"><a id="__codelineno-27-1" name="__codelineno-27-1" href="#__codelineno-27-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>clear-stuck-flags<span class="w"> </span>--tx<span class="w"> </span>&lt;txid&gt;<span class="w"> </span><span class="o">[</span>--check-only<span class="o">]</span>
+</span><span id="__span-27-2"><a id="__codelineno-27-2" name="__codelineno-27-2" href="#__codelineno-27-2"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>clear-stuck-flags<span class="w"> </span>--block<span class="w"> </span>&lt;block<span class="w"> </span>hash&gt;<span class="w"> </span><span class="o">[</span>--check-only<span class="o">]</span>
 </span></code></pre></div>
 <p>The two flags are normally cleared by the path that set them: the unlock after block assembly takes a transaction, and the last step of a multi-record create. When that step fails (a full disk, a process killed at the wrong moment), the flag stays. A record left <code>creating</code> refuses every spend of its outputs with <code>TX_CREATING</code> (error 41), block validation's included. A record left <code>locked</code> refuses this node's own mempool and legacy-relay spends with <code>TX_LOCKED</code> (error 37). Before this command, the next block that mined the transaction again was the only repair.</p>
 <p>For each transaction the command clears both flags on every record that has one, pages first and the master last, only when the transaction is mined on the main chain, no process holds its creation lock and, on SQL, no conflict resolution owns the lock. It judges "mined on the main chain" by the <code>utxostore_laneMigration</code> step: from the record's mined block list at <code>off</code> and <code>shadow</code>, from the lane rows at <code>rows</code> and <code>lanes</code>, which this build refuses at start, for the node and for this command alike. At <code>rows</code> and <code>lanes</code> the command's lane index loads the last 288 blocks and no older history, so a transaction mined before them is refused <code>not_mined</code>. On Aerospike each record's write expects the generation the check read, the master's write expects the block list and lane position it judged, and each page write follows a read of the master that checks them, and on SQL and utxoset the check and the clear run in one database transaction. On SQL and utxoset the clear of a stuck transaction holds its rows' write locks from its locked read to its write, so a lock written then (a coinbase move-back, conflict resolution) lands after the clear. On Aerospike a flagged record's write fails when its generation differs from the check's read, and the clear reads and judges the transaction again, so a new lock on it is cleared if the transaction is still judged mined. An Aerospike transaction of one record, deleted and created again locked with the same block list and lane position, looks unchanged to the write, because its generation starts again and its bins match. It can run beside a running node. On SQLite the check of a locked transaction holds the database's write lock while it asks the blockchain service about the transaction's blocks, for at most 4 s: a node write waits for it, within SQLite's 5 s busy timeout, and a check that takes longer fails.</p>
@@ -8197,8 +8233,8 @@ Each audited block costs two blockchain gRPC calls, at most two subtree file rea
 <p>Give exactly one of <code>--tx</code> and <code>--block</code>.</p>
 <h4 id="rewrite-body-records">Rewrite Body Records<a class="headerlink" href="#rewrite-body-records" title="Permanent link">&para;</a></h4>
 <p>Rewrite the Aerospike records written before <code>utxostore_skipTxBodyBelowCheckpoint</code> was on into the body-less shape it writes at create:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-27-1"><a id="__codelineno-27-1" name="__codelineno-27-1" href="#__codelineno-27-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>rewrite-body-records<span class="w"> </span>--dry-run
-</span><span id="__span-27-2"><a id="__codelineno-27-2" name="__codelineno-27-2" href="#__codelineno-27-2"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>rewrite-body-records<span class="w"> </span><span class="o">[</span>--from-partition<span class="w"> </span>&lt;n&gt;<span class="w"> </span>--partitions<span class="w"> </span>&lt;n&gt;<span class="o">]</span>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-28-1"><a id="__codelineno-28-1" name="__codelineno-28-1" href="#__codelineno-28-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>rewrite-body-records<span class="w"> </span>--dry-run
+</span><span id="__span-28-2"><a id="__codelineno-28-2" name="__codelineno-28-2" href="#__codelineno-28-2"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>rewrite-body-records<span class="w"> </span><span class="o">[</span>--from-partition<span class="w"> </span>&lt;n&gt;<span class="w"> </span>--partitions<span class="w"> </span>&lt;n&gt;<span class="o">]</span>
 </span></code></pre></div>
 <p>The setting affects new creates only; this command is the backfill. It rewrites a record mined only on blocks at or below the highest hardcoded checkpoint the stored best chain holds, and on at least one block of that chain: the inputs bin goes and the outputs bin keeps only the outputs that have a utxo hash. <code>--help</code> lists the records it skips. Stop teranode first, and do not run it on a node that ever synced with the catch-up checkpoint override (<code>blockvalidation_catchup_checkpoint_hash</code> and <code>_height</code>).</p>
 <p>Options:</p>
@@ -8211,8 +8247,8 @@ Each audited block costs two blockchain gRPC calls, at most two subtree file rea
 <li><code>--pause-timeout</code> - Stop after writes have paused this long (default: 10m)</li>
 </ul>
 <h4 id="trim-external-transactions">Trim External Transactions<a class="headerlink" href="#trim-external-transactions" title="Permanent link">&para;</a></h4>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-28-1"><a id="__codelineno-28-1" name="__codelineno-28-1" href="#__codelineno-28-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>trim-external-txs<span class="w"> </span>--dry-run
-</span><span id="__span-28-2"><a id="__codelineno-28-2" name="__codelineno-28-2" href="#__codelineno-28-2"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>trim-external-txs<span class="w"> </span><span class="o">[</span>--workers<span class="w"> </span>&lt;n&gt;<span class="o">]</span><span class="w"> </span><span class="o">[</span>--limit<span class="w"> </span>&lt;n&gt;<span class="o">]</span>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-29-1"><a id="__codelineno-29-1" name="__codelineno-29-1" href="#__codelineno-29-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>trim-external-txs<span class="w"> </span>--dry-run
+</span><span id="__span-29-2"><a id="__codelineno-29-2" name="__codelineno-29-2" href="#__codelineno-29-2"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>trim-external-txs<span class="w"> </span><span class="o">[</span>--workers<span class="w"> </span>&lt;n&gt;<span class="o">]</span><span class="w"> </span><span class="o">[</span>--limit<span class="w"> </span>&lt;n&gt;<span class="o">]</span>
 </span></code></pre></div>
 <p>Aerospike UTXO store only. It converts the full transaction files (<code>.tx</code>) in the external blob
 store into outputs-only files (<code>.outputs</code>), for transactions mined only on blocks at or below the
@@ -8233,7 +8269,7 @@ ever synced with the catch-up checkpoint override (<code>blockvalidation_catchup
 <h3 id="benchmarking-tools">Benchmarking Tools<a class="headerlink" href="#benchmarking-tools" title="Permanent link">&para;</a></h3>
 <p>Four profiling commands for measuring block assembly performance. Each writes CPU and memory profiles to disk.</p>
 <h4 id="subtree-benchmark">Subtree Benchmark<a class="headerlink" href="#subtree-benchmark" title="Permanent link">&para;</a></h4>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-29-1"><a id="__codelineno-29-1" name="__codelineno-29-1" href="#__codelineno-29-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>subtreebench<span class="w"> </span><span class="o">[</span>options<span class="o">]</span>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-30-1"><a id="__codelineno-30-1" name="__codelineno-30-1" href="#__codelineno-30-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>subtreebench<span class="w"> </span><span class="o">[</span>options<span class="o">]</span>
 </span></code></pre></div>
 <p>Options:</p>
 <ul>
@@ -8245,7 +8281,7 @@ ever synced with the catch-up checkpoint override (<code>blockvalidation_catchup
 <li><code>--mem-profile</code> - Memory profile output file (default: <code>mem.prof</code>)</li>
 </ul>
 <h4 id="load-unmined-benchmark">Load Unmined Benchmark<a class="headerlink" href="#load-unmined-benchmark" title="Permanent link">&para;</a></h4>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-30-1"><a id="__codelineno-30-1" name="__codelineno-30-1" href="#__codelineno-30-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>loadunminedbench<span class="w"> </span><span class="o">[</span>options<span class="o">]</span>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-31-1"><a id="__codelineno-31-1" name="__codelineno-31-1" href="#__codelineno-31-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>loadunminedbench<span class="w"> </span><span class="o">[</span>options<span class="o">]</span>
 </span></code></pre></div>
 <p>Options:</p>
 <ul>
@@ -8256,7 +8292,7 @@ ever synced with the catch-up checkpoint override (<code>blockvalidation_catchup
 <li><code>--mem-profile</code> - Memory profile output file (default: <code>loadunmined_mem.prof</code>)</li>
 </ul>
 <h4 id="transaction-map-benchmark">Transaction Map Benchmark<a class="headerlink" href="#transaction-map-benchmark" title="Permanent link">&para;</a></h4>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-31-1"><a id="__codelineno-31-1" name="__codelineno-31-1" href="#__codelineno-31-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>txmapbench<span class="w"> </span><span class="o">[</span>options<span class="o">]</span>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-32-1"><a id="__codelineno-32-1" name="__codelineno-32-1" href="#__codelineno-32-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>txmapbench<span class="w"> </span><span class="o">[</span>options<span class="o">]</span>
 </span></code></pre></div>
 <p>Options:</p>
 <ul>
@@ -8266,7 +8302,7 @@ ever synced with the catch-up checkpoint override (<code>blockvalidation_catchup
 <li><code>--mem-profile</code> - Memory profile output file (default: <code>createtransactionmap_mem.prof</code>)</li>
 </ul>
 <h4 id="remainder-benchmark">Remainder Benchmark<a class="headerlink" href="#remainder-benchmark" title="Permanent link">&para;</a></h4>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-32-1"><a id="__codelineno-32-1" name="__codelineno-32-1" href="#__codelineno-32-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>remainderbench<span class="w"> </span><span class="o">[</span>options<span class="o">]</span>
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-33-1"><a id="__codelineno-33-1" name="__codelineno-33-1" href="#__codelineno-33-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>remainderbench<span class="w"> </span><span class="o">[</span>options<span class="o">]</span>
 </span></code></pre></div>
 <p>Options:</p>
 <ul>
@@ -8279,7 +8315,7 @@ ever synced with the catch-up checkpoint override (<code>blockvalidation_catchup
 <p>The CLI includes two TUI (Terminal User Interface) tools for real-time monitoring and debugging.</p>
 <h4 id="log-viewer">Log Viewer<a class="headerlink" href="#log-viewer" title="Permanent link">&para;</a></h4>
 <p>View and filter logs in real-time with the interactive log viewer:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-33-1"><a id="__codelineno-33-1" name="__codelineno-33-1" href="#__codelineno-33-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>logs
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-34-1"><a id="__codelineno-34-1" name="__codelineno-34-1" href="#__codelineno-34-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>logs
 </span></code></pre></div>
 <p>Options:</p>
 <ul>
@@ -8298,7 +8334,7 @@ ever synced with the catch-up checkpoint override (<code>blockvalidation_catchup
 <p>Press <code>?</code> for full keyboard shortcuts or <code>q</code> to quit.</p>
 <h4 id="node-monitor">Node Monitor<a class="headerlink" href="#node-monitor" title="Permanent link">&para;</a></h4>
 <p>Monitor node status with a live dashboard:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-34-1"><a id="__codelineno-34-1" name="__codelineno-34-1" href="#__codelineno-34-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>monitor
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-35-1"><a id="__codelineno-35-1" name="__codelineno-35-1" href="#__codelineno-35-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>monitor
 </span></code></pre></div>
 <p>The monitor displays:</p>
 <ul>
@@ -8321,22 +8357,22 @@ ever synced with the catch-up checkpoint override (<code>blockvalidation_catchup
 <ol>
 <li>
 <p>Start your Teranode node:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-35-1"><a id="__codelineno-35-1" name="__codelineno-35-1" href="#__codelineno-35-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>go<span class="w"> </span>run<span class="w"> </span>.
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-36-1"><a id="__codelineno-36-1" name="__codelineno-36-1" href="#__codelineno-36-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>go<span class="w"> </span>run<span class="w"> </span>.
 </span></code></pre></div>
 </li>
 <li>
 <p>Check the initial FSM state:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-36-1"><a id="__codelineno-36-1" name="__codelineno-36-1" href="#__codelineno-36-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>getfsmstate
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-37-1"><a id="__codelineno-37-1" name="__codelineno-37-1" href="#__codelineno-37-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>getfsmstate
 </span></code></pre></div>
 </li>
 <li>
 <p>Transition to RUNNING state:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-37-1"><a id="__codelineno-37-1" name="__codelineno-37-1" href="#__codelineno-37-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>setfsmstate<span class="w"> </span>--fsmstate<span class="w"> </span>running
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-38-1"><a id="__codelineno-38-1" name="__codelineno-38-1" href="#__codelineno-38-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>setfsmstate<span class="w"> </span>--fsmstate<span class="w"> </span>running
 </span></code></pre></div>
 </li>
 <li>
 <p>Verify the FSM state change:</p>
-<div class="language-bash highlight"><pre><span></span><code><span id="__span-38-1"><a id="__codelineno-38-1" name="__codelineno-38-1" href="#__codelineno-38-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>getfsmstate
+<div class="language-bash highlight"><pre><span></span><code><span id="__span-39-1"><a id="__codelineno-39-1" name="__codelineno-39-1" href="#__codelineno-39-1"></a><span class="nv">SETTINGS_CONTEXT</span><span class="o">=</span>dev.<span class="o">[</span>YOUR_CONTEXT<span class="o">]</span><span class="w"> </span>./teranode-cli<span class="w"> </span>getfsmstate
 </span></code></pre></div>
 </li>
 </ol>
