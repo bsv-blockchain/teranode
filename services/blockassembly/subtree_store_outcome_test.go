@@ -658,6 +658,102 @@ func TestSubtreeStoreResult_ExistingSubtreeWhoseDAHCannotBeUpdated_FailsInsteadO
 	require.False(t, result.OK())
 }
 
+// metaDAHFault fails the first failTimes SetDAH calls on a meta file (blobfault.Always for every one)
+// and counts the ones that reached the inner store.
+type metaDAHFault struct {
+	*blobfault.Store
+
+	failTimes int
+	mu        sync.Mutex
+	applied   int
+}
+
+func (s *metaDAHFault) SetDAH(ctx context.Context, key []byte, fileType fileformat.FileType, dah uint32, opts ...options.FileOption) error {
+	if fileType == fileformat.FileTypeSubtreeMeta {
+		s.mu.Lock()
+		if s.failTimes == blobfault.Always || s.failTimes > 0 {
+			if s.failTimes > 0 {
+				s.failTimes--
+			}
+
+			s.mu.Unlock()
+
+			return errors.NewStorageError("set meta DAH failed")
+		}
+
+		s.applied++
+		s.mu.Unlock()
+	}
+
+	return s.Store.SetDAH(ctx, key, fileType, dah, opts...)
+}
+
+func (s *metaDAHFault) appliedCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.applied
+}
+
+// A meta that already exists keeps its old delete-at height unless its SetDAH lands: a failed SetDAH is retried
+// or reported, never vouched for as stored.
+func TestSubtreeStoreResult_ExistingMetaWhoseDAHFails_RetriedOrReportedNotStored(t *testing.T) {
+	tests := []struct {
+		name string
+		// subtreeExists puts the subtree file in the store, which takes the existing-subtree path
+		subtreeExists bool
+		// firstSetFails fails the first-try meta Set once, so the retry meets the pre-existing meta
+		firstSetFails bool
+		dahFailTimes  int
+		wantStored    bool
+	}{
+		{name: "first try, DAH lands at once", wantStored: true},
+		{name: "first try, DAH fails once then lands", dahFailTimes: 1, wantStored: true},
+		{name: "first try, DAH always fails", dahFailTimes: blobfault.Always},
+		{name: "retry, DAH fails once then lands", firstSetFails: true, dahFailTimes: 1, wantStored: true},
+		{name: "retry, DAH always fails", firstSetFails: true, dahFailTimes: blobfault.Always},
+		{name: "existing subtree, DAH fails", subtreeExists: true, dahFailTimes: blobfault.Always},
+	}
+
+	for i, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			server, store, _, _ := setup(t)
+			subtree, txMap := makeSubtree(t, 200+i)
+			setForTest(t, &subtreeRetryLimit, 2)
+
+			if tc.subtreeExists {
+				subtreeBytes, err := subtree.Serialize()
+				require.NoError(t, err)
+				require.NoError(t, store.Set(t.Context(), subtree.RootHash()[:], fileformat.FileTypeSubtree, subtreeBytes))
+			}
+
+			// the meta is there before the store runs
+			require.NoError(t, store.Set(t.Context(), subtree.RootHash()[:], fileformat.FileTypeSubtreeMeta, []byte("meta")))
+
+			inner := blobfault.New(store)
+			if tc.firstSetFails {
+				inner.OnSet(subtree.RootHash()[:], fileformat.FileTypeSubtreeMeta, blobfault.Rule{FailTimes: 1})
+			}
+
+			fault := &metaDAHFault{Store: inner, failTimes: tc.dahFailTimes}
+			server.subtreeStore = fault
+
+			p := startStorePipeline(t, server)
+			result := awaitResult(t, p.store(subtree, txMap, false))
+
+			require.Equal(t, tc.wantStored, result.MetaStored, "%+v", result)
+			require.Equal(t, tc.wantStored, result.OK(), "%+v", result)
+
+			if tc.wantStored {
+				require.Positive(t, fault.appliedCount(), "the meta's delete-at height was updated")
+			} else {
+				require.Zero(t, fault.appliedCount())
+				require.Error(t, result.Err)
+			}
+		})
+	}
+}
+
 func TestSubtreeStoreResult_ParentNotFound_FailsAtOnceWithoutARetry(t *testing.T) {
 	server, store, _, _ := setup(t)
 	subtree, txMap := makeSubtree(t, 15)
@@ -738,6 +834,17 @@ func outcomeWithResult() (*subtreeStoreOutcome, chan subtreeprocessor.StoreResul
 	result := make(chan subtreeprocessor.StoreResult, 4)
 
 	return newSubtreeStoreOutcome(subtreeprocessor.NewSubtreeRequest{Result: result}, true, nil), result
+}
+
+// A Result channel without capacity would lose the outcome to the non-blocking post, so it is refused.
+func TestSubtreeStoreOutcome_UnbufferedResultChannel_Refused(t *testing.T) {
+	require.Panics(t, func() {
+		newSubtreeStoreOutcome(subtreeprocessor.NewSubtreeRequest{Result: make(chan subtreeprocessor.StoreResult)}, true, nil)
+	})
+	require.NotPanics(t, func() {
+		newSubtreeStoreOutcome(subtreeprocessor.NewSubtreeRequest{Result: make(chan subtreeprocessor.StoreResult, 1)}, true, nil)
+		newSubtreeStoreOutcome(subtreeprocessor.NewSubtreeRequest{}, true, nil)
+	})
 }
 
 // A request is counted failed once however many parts fail, and a part settled after the result was
