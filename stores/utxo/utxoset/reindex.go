@@ -158,6 +158,8 @@ func (s *Store) rebuildOneBloatedUTXOIndex(ctx context.Context, decide func(inde
 	s.logger.Infof("[utxoset] pruner reindexed %s: %d bytes -> %d bytes (%d rows)",
 		indexName, best.indexBytes, afterBytes, best.rows)
 
+	indexRebuilds.Inc()
+
 	return 1, nil
 }
 

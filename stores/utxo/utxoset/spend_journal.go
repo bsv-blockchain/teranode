@@ -490,6 +490,8 @@ func (s *Store) dropSpendJournalPartitionsBelow(ctx context.Context, height uint
 		}
 
 		dropped++
+
+		partitionsDropped.WithLabelValues(l.parent).Inc()
 	}
 
 	// The oldest surviving journal leaf, for the create claims' floor. Recomputed from the
@@ -509,6 +511,14 @@ func (s *Store) dropSpendJournalPartitionsBelow(ctx context.Context, height uint
 	}
 
 	s.oldestUndoLeaf.Store(oldest)
+
+	// With no listed leaf left, every leaf this pass saw was below the cutoff and went, so the
+	// cutoff is where the retained history starts at the earliest.
+	if oldest > 0 {
+		observeRetention("spend_journal", oldest-1, SpendJournalPartitionBlocks, height)
+	} else {
+		observeRetention("spend_journal", cutoff, SpendJournalPartitionBlocks, height)
+	}
 
 	return dropped, nil
 }
@@ -793,7 +803,9 @@ func (s *Store) copyForwardFrom(ctx context.Context, leaf, keepFrom uint32, c *c
 			return copied, errors.NewStorageError("[utxoset] copy forward unmined spends from journal leaf %d", leaf, err)
 		}
 
+		// Each statement commits on its own, so rows moved before a later failure are counted.
 		copied += tag.RowsAffected()
+		spendsCarriedForward.Add(float64(tag.RowsAffected()))
 	}
 
 	if copied > 0 {

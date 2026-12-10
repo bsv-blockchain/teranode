@@ -203,6 +203,19 @@ func (s *Store) dropTxBodyWindowsBelow(ctx context.Context, height uint32) (int,
 
 	dropped := 0
 
+	// Oldest first and stopping at the first failure, so the partitions left are windows[dropped:]
+	// whichever way the pass ends.
+	// With none left, every one was below the cutoff, so the cutoff is where the bodies start at the
+	// earliest.
+	defer func() {
+		oldest := cutoff
+		if dropped < len(windows) {
+			oldest = windows[dropped].window
+		}
+
+		observeRetention("tx_body", oldest, TxBodyPartitionBlocks, height-s.bodyRetention)
+	}()
+
 	for _, w := range windows {
 		if w.window >= cutoff {
 			continue
@@ -236,6 +249,8 @@ func (s *Store) dropTxBodyWindowsBelow(ctx context.Context, height uint32) (int,
 		}
 
 		dropped++
+
+		partitionsDropped.WithLabelValues("tx_body").Inc()
 	}
 
 	if err := s.reclaimCarriedBodies(ctx, height); err != nil {
@@ -320,6 +335,8 @@ func (s *Store) carryUnminedBodies(ctx context.Context, bound uint32) (int64, er
 		return 0, errors.NewStorageError("[utxoset] carry bodies of unmined transactions below height %d", bound, err)
 	}
 
+	bodiesCarried.WithLabelValues("unmined").Add(float64(tag.RowsAffected()))
+
 	if n := tag.RowsAffected(); n > 0 {
 		s.logger.Infof("[utxoset] carried the bodies of %d unmined transactions created below height %d past their partition", n, bound)
 	}
@@ -393,6 +410,8 @@ func (s *Store) carryRecentlyMinedBodies(ctx context.Context, bound, floor uint3
 		return 0, errors.NewStorageError("[utxoset] carry bodies of transactions created below height %d and mined above height %d", bound, floor, err)
 	}
 
+	bodiesCarried.WithLabelValues("recently_mined").Add(float64(tag.RowsAffected()))
+
 	if n := tag.RowsAffected(); n > 0 {
 		s.logger.Infof("[utxoset] carried the bodies of %d transactions created below height %d and mined above height %d past their partition", n, bound, floor)
 	}
@@ -446,6 +465,8 @@ func (s *Store) reclaimCarriedBodies(ctx context.Context, height uint32) error {
 	if err := s.pool.QueryRow(ctx, reclaimCarriedBodySQL, int32(height-s.bodyRetention)).Scan(&n); err != nil { //nolint:gosec // a height fits int32
 		return errors.NewStorageError("[utxoset] reclaim carried bodies at height %d", height, err)
 	}
+
+	carriedBodiesReclaimed.Add(float64(n))
 
 	if n > 0 {
 		s.logger.Infof("[utxoset] dropped %d carried bodies of transactions mined %d or more blocks ago", n, s.bodyRetention)

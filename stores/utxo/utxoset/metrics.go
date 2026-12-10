@@ -125,7 +125,64 @@ var (
 		Name: "utxoset_retain_indefinitely",
 		Help: "1 while the operator has asked for every tx_mined partition and undo partition to be kept; the stamp still runs",
 	})
+
+	// The prune pass's reclaim, in the units it works in: partitions, carried rows and index
+	// rebuilds, never "records deleted", which this store does not do. Every value comes from
+	// what the pass already holds (a returned count, RowsAffected, the sorted partition listing),
+	// so reporting it costs no query.
+	pruneStepSeconds = promauto.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "utxoset_prune_step_seconds",
+		Help:    "Wall time of one step of the prune pass, failed runs included, labelled like utxoset_prune_step_errors_total",
+		Buckets: prometheus.ExponentialBuckets(0.001, 4, 11), // 1 ms to ~17 minutes
+	}, []string{"step"})
+	partitionsDropped = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "utxoset_prune_partitions_dropped_total",
+		Help: "Partitions the prune pass dropped, by parent table",
+	}, []string{"table"})
+	bodiesCarried = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "utxoset_prune_bodies_carried_total",
+		Help: "Transaction bodies copied into tx_body_carry ahead of their partition's drop, by why they are still needed",
+	}, []string{"reason"})
+	carriedBodiesReclaimed = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "utxoset_prune_carried_bodies_reclaimed_total",
+		Help: "Bodies deleted from tx_body_carry once their transaction was mined past the body horizon",
+	})
+	spendsCarriedForward = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "utxoset_prune_spends_carried_forward_total",
+		Help: "Spend journal rows moved out of a retiring partition into a live one, for spenders still waiting or recently mined",
+	})
+	indexRebuilds = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "utxoset_prune_index_rebuilds_total",
+		Help: "Bloated UTXO indexes the prune pass rebuilt with REINDEX CONCURRENTLY",
+	})
+	retainedFromHeight = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "utxoset_prune_retained_from_height",
+		Help: "First block height of the oldest partition the table still holds, as the last prune pass to list it left it",
+	}, []string{"table"})
+	reclaimOverdue = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "utxoset_prune_overdue_blocks",
+		Help: "Blocks since the table's oldest partition became due to drop; zero while the prune pass keeps up",
+	}, []string{"table"})
 )
+
+// observeRetention records where a table's reclaim stands after a drop pass. oldest is the first
+// partition left and width its size in blocks. reclaimAt is the height the drop rule compares
+// with, the pruner height less the table's retention: partition p goes once reclaimAt reaches
+// (p+1)*width, so a partition still there at that point is overdue by one block, and by one more
+// for every block after.
+func observeRetention(table string, oldest, width, reclaimAt uint32) {
+	retainedFromHeight.WithLabelValues(table).Set(float64(oldest * width))
+	reclaimOverdue.WithLabelValues(table).Set(float64(overdueBlocks(reclaimAt, (oldest+1)*width)))
+}
+
+// overdueBlocks is how many blocks height is past due, counting the due height itself as one.
+func overdueBlocks(height, due uint32) uint32 {
+	if height < due {
+		return 0
+	}
+
+	return height - due + 1
+}
 
 // laneStoreName labels this store's lane position counters.
 const laneStoreName = "utxoset"

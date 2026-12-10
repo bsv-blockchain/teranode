@@ -2,6 +2,7 @@ package utxoset
 
 import (
 	"context"
+	"time"
 
 	"github.com/bsv-blockchain/teranode/stores/utxo/pruner"
 )
@@ -69,7 +70,7 @@ func (journalPruner) Start(_ context.Context) {
 // the return value to a counter of child transaction records deleted by a delete-at-height
 // sweep, which this store does not have: nothing here deletes a row at all, it drops
 // partitions. Reporting dropped partitions in that counter would put two different units in
-// one metric, so they are logged instead.
+// one metric, so they are logged and counted in utxoset_prune_partitions_dropped_total instead.
 func (p journalPruner) Prune(ctx context.Context, height uint32, _ string) (int64, error) {
 	var first error
 
@@ -82,10 +83,19 @@ func (p journalPruner) Prune(ctx context.Context, height uint32, _ string) (int6
 		}
 	}
 
+	// timed observes how long a step took, a failed one included: a slow step that then fails is
+	// still time the pass spent, and the pass time per block is what says whether reclaim keeps up.
+	timed := func(step string, started time.Time) {
+		pruneStepSeconds.WithLabelValues(step).Observe(time.Since(started).Seconds())
+	}
+
 	// The body horizon and the journal horizon are DIFFERENT numbers, 288 against 1440, so
 	// the two reclaims must not be gated behind one another. Doing so left the bodies
 	// unreclaimed for the whole of early sync, which is exactly when the disk is tightest.
+	started := time.Now()
 	bodies, err := p.store.dropTxBodyWindowsBelow(ctx, height)
+	timed("bodies", started)
+
 	if err != nil {
 		fail("bodies", err)
 	} else if bodies > 0 {
@@ -99,7 +109,10 @@ func (p journalPruner) Prune(ctx context.Context, height uint32, _ string) (int6
 	// deep, and every dev/test net and every from-scratch sync spends most of its life below
 	// the journal retention.
 	if !p.store.retainIndefinitely && height > p.store.journalRetention {
+		started = time.Now()
 		leaves, err := p.store.dropSpendJournalPartitionsBelow(ctx, height-p.store.journalRetention)
+		timed("undo", started)
+
 		if err != nil {
 			fail("undo", err)
 		} else if leaves > 0 {
@@ -108,7 +121,10 @@ func (p journalPruner) Prune(ctx context.Context, height uint32, _ string) (int6
 		}
 	}
 
+	started = time.Now()
 	windows, err := p.store.dropStampedTxMinedWindows(ctx, height)
+	timed("containment", started)
+
 	if err != nil {
 		fail("containment", err)
 	} else if windows > 0 {
@@ -122,7 +138,11 @@ func (p journalPruner) Prune(ctx context.Context, height uint32, _ string) (int6
 	// block's pruner call runs this again and finds whichever partition is now worst --
 	// including the one just finished, back near the 31.5-byte floor -- so the schedule
 	// catches up over a run of blocks rather than blocking this one.
-	if _, err := p.store.rebuildOneBloatedUTXOIndex(ctx, p.store.utxoIndexDecider); err != nil {
+	started = time.Now()
+	_, err = p.store.rebuildOneBloatedUTXOIndex(ctx, p.store.utxoIndexDecider)
+	timed("reindex", started)
+
+	if err != nil {
 		fail("reindex", err)
 	}
 

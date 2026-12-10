@@ -1,9 +1,13 @@
 package utxoset
 
 import (
+	"context"
 	"testing"
 
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/require"
 )
 
@@ -124,4 +128,135 @@ func TestPrunerRebuildsUTXOIndexBelowJournalRetention(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, 1, calls,
 		"the UTXO-index rebuild must run on every pruner session, not only past journal retention")
+}
+
+// TestPrunePassReportsWhatItReclaimed pins the prune pass's metrics against one real pass: what it
+// dropped and carried, that every step is timed, and where each table's reclaim stands. It reads
+// process-wide metrics, so it stays sequential.
+func TestPrunePassReportsWhatItReclaimed(t *testing.T) {
+	s, ctx := newTestStore(t)
+
+	parent := mkTx(t, 2, 5_000)
+	_, err := s.Create(ctx, parent, carryTestHeight, utxo.WithMinedBlockInfo(
+		utxo.MinedBlockInfo{BlockID: 1, BlockHeight: carryTestHeight, OnLongestChain: true}))
+	require.NoError(t, err)
+
+	// A spender still waiting, so its body is carried past its partition and its spend forward
+	// past its journal partition.
+	spendOneOutput(t, s, ctx, parent, 0, carryTestHeight+10)
+
+	// The first height at which the journal partition holding that spend retires. The body
+	// partition, 48 blocks wide, is due earlier still.
+	leaf := uint32(carryTestHeight+10) / SpendJournalPartitionBlocks
+	height := (leaf+1)*SpendJournalPartitionBlocks + s.journalRetention
+
+	// A body and a spend inside both horizons, so a partition of each outlives the pass, as one at
+	// the tip always does on a live node.
+	recent := mkTx(t, 1, 6_000)
+	_, err = s.Create(ctx, recent, height-10)
+	require.NoError(t, err)
+	spendOneOutput(t, s, ctx, recent, 0, height-5)
+
+	bodyBefore := partitionNames(t, s, ctx, "^tx_body_w[0-9]+$")
+	journalBefore := partitionNames(t, s, ctx, "^spend_journal_[0-9]+$")
+	droppedBefore := map[string]float64{
+		"tx_body":       testutil.ToFloat64(partitionsDropped.WithLabelValues("tx_body")),
+		"spend_journal": testutil.ToFloat64(partitionsDropped.WithLabelValues("spend_journal")),
+	}
+	carriedBefore := testutil.ToFloat64(bodiesCarried.WithLabelValues("unmined"))
+	spendsBefore := testutil.ToFloat64(spendsCarriedForward)
+
+	steps := []string{"bodies", "undo", "containment", "reindex"}
+	timedBefore := map[string]uint64{}
+
+	for _, step := range steps {
+		timedBefore[step] = histogramCount(t, pruneStepSeconds.WithLabelValues(step))
+	}
+
+	pruneAt(t, s, ctx, height, height)
+
+	require.Equal(t, float64(len(gone(bodyBefore, partitionNames(t, s, ctx, "^tx_body_w[0-9]+$")))),
+		testutil.ToFloat64(partitionsDropped.WithLabelValues("tx_body"))-droppedBefore["tx_body"])
+	require.Equal(t, float64(len(gone(journalBefore, partitionNames(t, s, ctx, "^spend_journal_[0-9]+$")))),
+		testutil.ToFloat64(partitionsDropped.WithLabelValues("spend_journal"))-droppedBefore["spend_journal"])
+	require.Positive(t, testutil.ToFloat64(partitionsDropped.WithLabelValues("spend_journal"))-droppedBefore["spend_journal"])
+
+	require.Equal(t, float64(1), testutil.ToFloat64(bodiesCarried.WithLabelValues("unmined"))-carriedBefore,
+		"the waiting spender's body, and not the recent one still inside the horizon")
+	require.Equal(t, float64(1), testutil.ToFloat64(spendsCarriedForward)-spendsBefore, "the waiting spender's one spend")
+
+	for _, step := range steps {
+		require.Equal(t, timedBefore[step]+1, histogramCount(t, pruneStepSeconds.WithLabelValues(step)), "step %s is timed once per pass", step)
+	}
+
+	for _, c := range []struct {
+		table, pattern string
+		width          uint32
+	}{
+		{"tx_body", "^tx_body_w[0-9]+$", TxBodyPartitionBlocks},
+		{"spend_journal", "^spend_journal_[0-9]+$", SpendJournalPartitionBlocks},
+		{"tx_mined", "^tx_mined_w[0-9]+$", TxMinedPartitionBlocks},
+	} {
+		require.Equal(t, float64(oldestPartition(t, s, ctx, c.pattern)*c.width),
+			testutil.ToFloat64(retainedFromHeight.WithLabelValues(c.table)), "%s: the oldest partition left", c.table)
+		require.Zero(t, testutil.ToFloat64(reclaimOverdue.WithLabelValues(c.table)), "%s: the pass kept up", c.table)
+	}
+}
+
+// partitionNames lists the tables whose name matches pattern.
+func partitionNames(t *testing.T, s *Store, ctx context.Context, pattern string) map[string]bool {
+	t.Helper()
+
+	rows, err := s.pool.Query(ctx, `SELECT relname FROM pg_class WHERE relkind = 'r' AND relname ~ $1`, pattern)
+	require.NoError(t, err)
+
+	defer rows.Close()
+
+	out := map[string]bool{}
+
+	for rows.Next() {
+		var name string
+		require.NoError(t, rows.Scan(&name))
+		out[name] = true
+	}
+
+	require.NoError(t, rows.Err())
+
+	return out
+}
+
+// gone lists the names in before that are not in after.
+func gone(before, after map[string]bool) []string {
+	var out []string
+
+	for name := range before {
+		if !after[name] {
+			out = append(out, name)
+		}
+	}
+
+	return out
+}
+
+// oldestPartition is the lowest partition number among the tables matching pattern, whose names
+// end in that number.
+func oldestPartition(t *testing.T, s *Store, ctx context.Context, pattern string) uint32 {
+	t.Helper()
+
+	var oldest int32
+	require.NoError(t, s.pool.QueryRow(ctx,
+		`SELECT min(substring(relname from '[0-9]+$')::int) FROM pg_class WHERE relkind = 'r' AND relname ~ $1`,
+		pattern).Scan(&oldest))
+
+	return uint32(oldest) //nolint:gosec // a partition number is never negative
+}
+
+// histogramCount is how many observations one histogram series holds.
+func histogramCount(t *testing.T, o prometheus.Observer) uint64 {
+	t.Helper()
+
+	m := &dto.Metric{}
+	require.NoError(t, o.(prometheus.Metric).Write(m))
+
+	return m.GetHistogram().GetSampleCount()
 }

@@ -310,6 +310,7 @@ func TestStampDrainStampsEveryStampableWindowAndExitsWithZeroLag(t *testing.T) {
 	require.Equal(t, 1, opened)
 	require.Equal(t, 1, closed, "the drain is closed on exit")
 	require.Equal(t, float64(0), testutil.ToFloat64(stampResidualLag))
+	require.Equal(t, float64(864), testutil.ToFloat64(stampCompleteFloor), "every block below 864 is stamped")
 }
 
 // ST-13: one ancestry per drain, however many partitions it covers. Every store call of the drain

@@ -41,6 +41,7 @@ var (
 	stampTimerDrains      prometheus.Counter
 	stampResidualLag      prometheus.Gauge
 	stampDrainStarted     prometheus.Gauge
+	stampCompleteFloor    prometheus.Gauge
 	stampWindowsPerDrain  prometheus.Histogram
 	stampPagesPerDrain    prometheus.Histogram
 	stampDrainDuration    prometheus.Histogram
@@ -274,6 +275,13 @@ func _initPrometheusMetrics() {
 		prometheus.GaugeOpts{
 			Name: "pruner_stamp_drain_started_seconds",
 			Help: "Unix time the drain in progress started, or zero when no drain is open",
+		},
+	)
+
+	stampCompleteFloor = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Name: "pruner_stamp_complete_floor_height",
+			Help: "First height the stamp has not completed, read as the last drain exited; the tip less this is how far the stamp trails",
 		},
 	)
 
