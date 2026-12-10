@@ -415,8 +415,9 @@ func (u *Server) orderedDelivery(gCtx context.Context, resultQueue <-chan result
 	receivedCount := 0
 
 	// A block whose data is gone from every peer ends the run, but the blocks before it can still be
-	// validated, so its error is held until they are delivered, and no block past it is handed out.
-	// Any other error ends the run at once.
+	// validated, so its error is held until they are delivered, and the distributor stops handing
+	// out blocks past it. Any other error received before then ends the run at once; as before, an
+	// error still queued when the run ends is not read.
 	var goneErr error
 	goneIndex := -1
 

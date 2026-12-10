@@ -145,8 +145,9 @@ func (u *Server) stopCatchupForGoneData(ctx context.Context, found *blockDataGon
 }
 
 // skipCatchupWhileDataGone reports whether a catch-up should be skipped because the node is still
-// at the parent of a block whose data is gone and the next recheck is not due. Any target is
-// skipped: a catch-up from that tip must fetch the gone block first. The stop ends when this
+// at the parent of a block whose data is gone and the next recheck is not due. Every target is
+// skipped, including one on a competing chain from the same tip that does not need the gone
+// block; the target's ancestry is not known here. The stop ends when this
 // check finds the tip moved. It fails open, and logs, when the tip cannot be read. The recheck
 // runs on the first item after recheckAt; nothing schedules one on its own.
 func (u *Server) skipCatchupWhileDataGone(ctx context.Context, target *chainhash.Hash) bool {
@@ -190,7 +191,8 @@ func (u *Server) clearBlockDataGone() {
 }
 
 // goneCutoff is the index, in one catchup run, of the earliest block whose data is gone from every
-// peer, or -1. orderedDelivery sets it, and batchFetchAndDistribute hands out no block past it.
+// peer, or -1. orderedDelivery sets it, and batchFetchAndDistribute stops handing out blocks past
+// it. A block the distributor was already waiting to hand out still goes.
 type goneCutoff struct {
 	index atomic.Int64
 }
