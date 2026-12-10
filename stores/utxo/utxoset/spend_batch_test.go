@@ -1,6 +1,7 @@
 package utxoset
 
 import (
+	"context"
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2"
@@ -9,6 +10,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/util"
 	"github.com/stretchr/testify/require"
 )
 
@@ -103,4 +105,47 @@ func TestSpendGivesAConflictingAndALockedInputEachAnErrorOfItsOwn(t *testing.T) 
 	require.Error(t, err)
 	require.True(t, errors.Is(spends[0].Err, errors.ErrTxConflicting), "got %v", spends[0].Err)
 	require.False(t, errors.Is(spends[0].Err, errors.ErrTxLocked), "a later conflicting spend reads as locked: %v", spends[0].Err)
+}
+
+// TestCreateLockedParentIsRefusedAsLockedUntilReleased: a mempool create keeps its lock on the
+// identity row and writes its coins without it. A spend must still be refused, every time while
+// the lock holds, with ErrTxLocked, which callers retry; GetSpend must say LOCKED; the release frees it.
+func TestCreateLockedParentIsRefusedAsLockedUntilReleased(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	for name, open := range map[string]func(*testing.T) (*Store, context.Context){
+		"lane positions off": newTestStore,
+		"lane positions on":  newLaneStore,
+	} {
+		t.Run(name, func(t *testing.T) { refusedAsLockedUntilReleased(t, open) })
+	}
+}
+
+func refusedAsLockedUntilReleased(t *testing.T, open func(*testing.T) (*Store, context.Context)) {
+	s, ctx := open(t)
+	require.NoError(t, s.SetBlockHeight(100))
+
+	parent := mkTx(t, 2, 31_000)
+	_, err := s.Create(ctx, parent, 100, utxo.WithLocked(true))
+	require.NoError(t, err)
+	require.Zero(t, utxoFlagsOf(t, s, ctx, parent, 0)&FlagLocked, "the coin must not carry the create-time lock")
+
+	child := spendParentTx(t, parent, nil, 1_000, 0)
+
+	for attempt := 0; attempt < 2; attempt++ {
+		_, err = spendOnly(ctx, s, child, 101)
+		require.ErrorIs(t, err, errors.ErrTxLocked, "attempt %d", attempt)
+	}
+
+	utxoHash, err := util.UTXOHashFromOutput(parent.TxIDChainHash(), parent.Outputs[0], 0)
+	require.NoError(t, err)
+
+	resp, err := s.GetSpend(ctx, &utxo.Spend{TxID: parent.TxIDChainHash(), Vout: 0, UTXOHash: utxoHash})
+	require.NoError(t, err)
+	require.Equal(t, int(utxo.Status_LOCKED), resp.Status)
+
+	require.NoError(t, s.SetLocked(ctx, []chainhash.Hash{*parent.TxIDChainHash()}, false))
+
+	_, err = spendOnly(ctx, s, child, 101)
+	require.NoError(t, err)
 }

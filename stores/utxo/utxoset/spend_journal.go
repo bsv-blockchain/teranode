@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strconv"
 
 	subtree "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
@@ -53,6 +54,32 @@ const MaxSpendJournalRetentionBlocks = 1440
 // mainnet. Below that, a reorg the node accepted would find part of its undo rows dropped and
 // stop with the UTXO set half rewound.
 const MinSpendJournalRetentionBlocks = 100
+
+// identLockedClause is the spend's test of the create-time lock, which a transaction that took
+// the identity route keeps on its identity row and not on its coins (appendCreate). It refuses the
+// spend when the caller's mask honours the lock and the parent's identity row carries it: one
+// primary-key probe of tx_ident per input, short-circuited when the caller ignores locks.
+//
+// It reads the identity row without a row lock, and that is safe because the bit there only goes
+// from set to clear after the create: a release racing a spend at worst refuses it as locked, which
+// callers retry. A lock taken later, the conflict re-lock in utxo.ProcessConflicting, goes through
+// SetLocked(true), which still marks the coins (setLockedSQL), and the delete meets that under the
+// coin's row lock: the spend waits for the lock and is refused, or the lock waits for the spend.
+//
+// The mask test is written < 1 rather than = 0 for the reason spendJournalSQL gives.
+var identLockedClause = "       AND ((k.mask & " + strconv.Itoa(int(FlagLocked)) + "::smallint) < 1 OR NOT EXISTS (\n" +
+	"             SELECT 1 FROM tx_ident i\n" +
+	"              WHERE i.leaf = k.leaf AND i.txid = k.txid\n" +
+	"                AND (i.flags & " + strconv.Itoa(int(FlagLocked)) + "::smallint) <> 0))\n"
+
+// identLockedFlag is the SQL expression for the create-time lock on the identity row of the
+// transaction (leaf, txid), as a flag bit or 0, for a reader that ORs it onto a coin's flags.
+func identLockedFlag(leaf, txid string) string {
+	locked := strconv.Itoa(int(FlagLocked))
+
+	return "COALESCE((SELECT i.flags & " + locked + "::smallint FROM tx_ident i WHERE i.leaf = " + leaf +
+		" AND i.txid = " + txid + "), 0::smallint)"
+}
 
 // spendJournalSQL deletes the UTXO row AND captures its payload in one statement.
 //
@@ -114,7 +141,7 @@ const MinSpendJournalRetentionBlocks = 100
 // $7 is the per-key flag mask. $8 is the spending input index, which is NOT k.vin: k.vin is the
 // row's position in the batch, used to map RETURNING back to the caller, while $8 is which input
 // of spending_txid took the UTXO, stored so GetSpend can name it.
-const spendJournalSQL = `
+var spendJournalSQL = `
 WITH k AS (
     SELECT * FROM unnest($1::smallint[], $2::uuid[], $3::bytea[], $4::int[],
                          $5::int[], $6::bytea[], $7::smallint[], $8::int[])
@@ -127,7 +154,7 @@ del AS (
        AND u.txid           = k.txid
        AND (u.flags & k.mask) < 1
        AND u.spendable_from <= k.spent_height
-    RETURNING k.vin, k.spent_height, k.spending_txid, k.spending_vin, u.satoshis, u.created_height,
+` + identLockedClause + `    RETURNING k.vin, k.spent_height, k.spending_txid, k.spending_vin, u.satoshis, u.created_height,
               u.spendable_from, u.flags, u.mined_height, u.block_id, u.ukey, u.txid,
               u.script, u.hash_override
 ),

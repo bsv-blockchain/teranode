@@ -622,9 +622,10 @@ CREATE TABLE IF NOT EXISTS tx_body_carry_floor (
 
 // partitionSQL is applied per leaf.
 //
-// fillfactor is 90, not 100. The only routine UPDATE is the two-phase-commit SetLocked
-// release; at fillfactor 100 that becomes a non-HOT update which must write into the
-// UTXO index. The tuple never changes size (flags and spendable_from are fixed
+// fillfactor is 90, not 100. The routine UPDATEs are the stamp's block pair and the
+// SetLocked release of a coin that carries the lock (a block-path create's, or one a later
+// SetLocked(true) wrote; a mempool create keeps its lock on the identity row). At fillfactor
+// 100 those become non-HOT updates which must write into the UTXO index. The tuple never changes size (flags and spendable_from are fixed
 // width), so page slack keeps it HOT with zero index writes. This costs disk, not index
 // budget. The box has never run block assembly with a mempool, so there is no local
 // evidence either way — this is measurement M4.
@@ -661,14 +662,22 @@ CREATE INDEX IF NOT EXISTS utxo_p%[1]d_ukey ON utxo_p%[1]d (ukey);
 -- default throttling) meant a pass every twenty minutes or so per partition with the primary
 -- key drifting toward its 2x bloat plateau between passes. The ALTER makes an existing
 -- database converge; SET is catalog-only.
+--
+-- fillfactor is 90 for the UTXO partitions' reason: the two-phase-commit release rewrites each
+-- mempool row's flags once, and the page slack keeps that a HOT update, with no entry in the
+-- primary key or the off-chain index. It governs only where new rows go, so an existing database
+-- reaches it as its rows turn over: the stamp deletes each mined row, and inserts refill the
+-- freed space only to 90 percent. Pages full of older rows stay full until those rows go.
 CREATE TABLE IF NOT EXISTS tx_ident_l%[1]d PARTITION OF tx_ident FOR VALUES IN (%[1]d)
-  WITH (autovacuum_vacuum_scale_factor  = 0,
+  WITH (fillfactor = 90,
+        autovacuum_vacuum_scale_factor  = 0,
         autovacuum_vacuum_threshold     = 1000000,
         autovacuum_vacuum_cost_delay    = 0,
         autovacuum_vacuum_cost_limit    = 10000,
         autovacuum_analyze_scale_factor = 0.02);
 ALTER TABLE tx_ident_l%[1]d
-  SET (autovacuum_vacuum_scale_factor  = 0,
+  SET (fillfactor = 90,
+       autovacuum_vacuum_scale_factor  = 0,
        autovacuum_vacuum_threshold     = 1000000,
        autovacuum_vacuum_cost_delay    = 0,
        autovacuum_vacuum_cost_limit    = 10000,

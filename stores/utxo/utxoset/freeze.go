@@ -109,8 +109,11 @@ func (s *Store) setFlags(ctx context.Context, spends []*utxo.Spend, orMask, andM
 // refused rather than shown the UTXO. spendable_from is what the reassignment delay is written
 // into, and the same column carries coinbase maturity, so reading it here is what makes this
 // report IMMATURE for both without a second rule.
-const getSpendSQL = `
-SELECT 'live'::text, u.flags, NULL::bytea, 0::int, u.hash_override, u.spendable_from
+//
+// A live coin reports its transaction's create-time lock from the identity row (identLockedFlag),
+// where a transaction that took the identity route keeps it.
+var getSpendSQL = `
+SELECT 'live'::text, u.flags | ` + identLockedFlag("$1", "$3") + `, NULL::bytea, 0::int, u.hash_override, u.spendable_from
   FROM utxo u
  WHERE u.leaf = $1 AND u.ukey = $2 AND u.txid = $3
 UNION ALL
@@ -241,9 +244,9 @@ func liveSpendResponse(flags int16, spendableFrom int32, height uint32) *utxo.Sp
 		resp.SpendingData = spendpkg.NewSpendingData(&subtree.FrozenBytesTxHash, 0)
 	}
 
-	// The UTXO bit, not the identity bit. The spend path reads this one and never looks at the
-	// identity row, so this is the flag that actually decides whether the UTXO moves, and
-	// reporting it is what lets a caller see the refusal coming.
+	// The UTXO bit, not the identity bit. The spend reads the conflicting bit off the coin, so
+	// this is the flag that actually decides whether the UTXO moves, and reporting it is what
+	// lets a caller see the refusal coming.
 	if flags&FlagConflicting != 0 {
 		resp.Status = int(utxo.Status_CONFLICTING)
 	}

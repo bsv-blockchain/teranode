@@ -60,8 +60,11 @@ var spenderLaneSQL = laneStatement(spenderSQL,
 // delay, and the two get different errors; reassignSQL is the only writer of an override on a
 // live UTXO and writes both columns together, so its presence is what says which hold this is.
 // The column costs nothing: the index probe already reads the whole row.
-const classifySQL = `
-SELECT k.vin, u.flags, u.spendable_from, u.hash_override
+//
+// The flags include the identity row's create-time lock (identLockedFlag), because the spend
+// refuses on it (identLockedClause) and the coin does not carry it.
+var classifySQL = `
+SELECT k.vin, u.flags | ` + identLockedFlag("k.leaf", "k.txid") + `, u.spendable_from, u.hash_override
   FROM unnest($1::smallint[], $2::uuid[], $3::bytea[], $4::int[]) AS k(leaf, ukey, txid, vin)
   JOIN utxo u ON u.leaf = k.leaf AND u.ukey = k.ukey AND u.txid = k.txid`
 

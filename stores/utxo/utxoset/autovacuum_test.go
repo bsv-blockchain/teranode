@@ -43,6 +43,9 @@ func TestAutovacuumThresholdIsSizedToTheIndex(t *testing.T) {
 // is a pass every twenty minutes or so per partition, each a full scan of its primary key, and
 // between passes the key drifts toward the measured 2x bloat plateau. The UTXO table's block
 // applies here for the same reason it applies there.
+//
+// fillfactor 90 leaves room on each page for the two-phase-commit release's new row version, so
+// the release stays a HOT update with no index entry. The ALTER brings an existing database to it.
 func TestIdentityPartitionsCarryTheReclaimerSizedAutovacuum(t *testing.T) {
 	parallelOnOwnDatabase(t)
 
@@ -56,4 +59,12 @@ func TestIdentityPartitionsCarryTheReclaimerSizedAutovacuum(t *testing.T) {
 	require.Contains(t, opts, "autovacuum_vacuum_threshold=1000000")
 	require.Contains(t, opts, "autovacuum_vacuum_scale_factor=0")
 	require.Contains(t, opts, "autovacuum_vacuum_cost_delay=0")
+	require.Contains(t, opts, "fillfactor=90", "the lock release must stay a HOT update")
+
+	_, err := s.pool.Exec(ctx, `ALTER TABLE tx_ident_l0 RESET (fillfactor)`)
+	require.NoError(t, err)
+	require.NoError(t, CreateSchema(ctx, s.pool))
+	require.NoError(t, s.pool.QueryRow(ctx,
+		`SELECT reloptions FROM pg_class WHERE oid = 'tx_ident_l0'::regclass`).Scan(&opts))
+	require.Contains(t, opts, "fillfactor=90", "an existing database must pick it up when the store opens")
 }

@@ -487,9 +487,10 @@ var nettedMinedLaneSQL = laneStatement(nettedMinedSQL,
 
 // nettedDeleteSQL deletes the coins the chunk's new transactions spend from outside the list. It
 // is spendJournalSQL's delete with the same predicates (the full txid recheck, the per-key flag
-// mask written as an inequality the planner can estimate, the maturity test) and without the
-// journal insert: below the checkpoint nothing reads the journal.
-const nettedDeleteSQL = `
+// mask written as an inequality the planner can estimate, the maturity test, the identity row's
+// create-time lock) and without the journal insert: below the checkpoint nothing reads the
+// journal.
+var nettedDeleteSQL = `
 WITH k AS (
     SELECT * FROM unnest($1::smallint[], $2::uuid[], $3::bytea[], $4::int[], $5::int[], $6::smallint[])
         AS t(leaf, ukey, txid, k, spent_height, mask)
@@ -500,7 +501,7 @@ DELETE FROM utxo u USING k
    AND u.txid           = k.txid
    AND (u.flags & k.mask) < 1
    AND u.spendable_from <= k.spent_height
-RETURNING k.k`
+` + identLockedClause + `RETURNING k.k`
 
 // nettedDeleteLaneSQL is nettedDeleteSQL also returning each deleted coin's lane position, its
 // creating transaction's, for the strict lane check (Store.laneStrict) on a database with

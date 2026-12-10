@@ -330,6 +330,32 @@ func TestNettedBelowLockedCreatesWriteLockedCoins(t *testing.T) {
 	require.ErrorIs(t, err, errors.ErrTxLocked, "a spend of a locked coin is refused")
 }
 
+// A caller that honours locks must be refused a coin whose transaction was stored unmined and
+// locked. That lock lives on the identity row, not on the coin, so the netted delete reads it there.
+func TestNettedBelowHonoursTheLockOfAParentStoredUnmined(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newTestStore(t)
+
+	const height = 845
+
+	parent := mkTx(t, 2, 32_000)
+	_, err := s.Create(ctx, parent, height-1, utxo.WithLocked(true))
+	require.NoError(t, err)
+
+	list := outpointOnly([]*bt.Tx{payFrom(t, 11, []*bt.Tx{parent}, []uint32{0})})
+	honoursLocks := []utxo.CreateOption{
+		utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 7, BlockHeight: height}),
+		utxo.WithSkipExtendedInputs(true),
+		utxo.WithSkipUTXOHashCheck(true),
+	}
+
+	_, err = s.SpendAndCreateMulti(ctx, list, height, honoursLocks...)
+	require.Error(t, err)
+	require.Equal(t, 1, readNetState(t, s, ctx, []*bt.Tx{parent}, nil, height).coins[coinLabel(parent.TxIDChainHash(), 0)],
+		"the locked parent's coin is still there")
+}
+
 // Quick validation unlocks a block's transactions, every one of them, with SetLocked once the
 // block has committed. That clears the coins the netted write made, and the transactions that
 // wrote no coin are no fault.

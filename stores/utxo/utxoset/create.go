@@ -476,13 +476,24 @@ func (s *Store) appendCreate(p *createPlan, item int, tx *bt.Tx, blockHeight uin
 		p.addParentLanes(encodeParentLanes(inpoints, options.ParentLanePositions, txInpoints.ParentTxHashes))
 	}
 	p.bodies = append(p.bodies, body)
+	seed := s.seedingCreate(options)
 	p.minedRows = append(p.minedRows, atBirth)
-	p.seedRows = append(p.seedRows, s.seedingCreate(options))
+	p.seedRows = append(p.seedRows, seed)
 	p.minedHeight = append(p.minedHeight, minedHeight)
 	p.blockID = append(p.blockID, blockID)
 	p.subtreeIdx = append(p.subtreeIdx, subtreeIdx)
 	p.lo = append(p.lo, Pack(txHash[:], 0))
 	p.hi = append(p.hi, Pack(txHash[:], ^uint32(0)))
+
+	// A create that takes the identity route (runCreatePlan) keeps its lock on the identity row
+	// only. The spend reads it there (identLockedClause), and the two-phase-commit release then
+	// rewrites one row instead of one per output. The block-path and seed routes write no identity
+	// row, so their coins carry the lock. A later SetLocked(true) still marks the coins, where a
+	// spend meets it under the coin's row lock.
+	utxoFlags := flags
+	if !atBirth && !seed {
+		utxoFlags &^= FlagLocked
+	}
 
 	for vout, out := range tx.Outputs {
 		if out == nil {
@@ -502,7 +513,7 @@ func (s *Store) appendCreate(p *createPlan, item int, tx *bt.Tx, blockHeight uin
 		p.utxoHeights = append(p.utxoHeights, int32(blockHeight))
 		p.utxoSpendable = append(p.utxoSpendable, spendableFrom)
 		p.utxoLeaves = append(p.utxoLeaves, leaf)
-		p.utxoFlags = append(p.utxoFlags, flags)
+		p.utxoFlags = append(p.utxoFlags, utxoFlags)
 		p.utxoUkeys = append(p.utxoUkeys, Pack(txHash[:], uint32(vout)))
 		p.utxoTxids = append(p.utxoTxids, txHash[:])
 		p.utxoScripts = append(p.utxoScripts, script)
