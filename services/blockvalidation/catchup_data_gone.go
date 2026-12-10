@@ -88,9 +88,39 @@ func blockDataGoneFrom(err error) *blockDataGone {
 	return nil
 }
 
+// readTipHash reads the best block hash, bounded by catchupTipReadTimeout so a blockchain service
+// that never answers cannot hold the catch-up consumer.
+func (u *Server) readTipHash(ctx context.Context) (*chainhash.Hash, error) {
+	readCtx, cancel := context.WithTimeout(ctx, catchupTipReadTimeout)
+	defer cancel()
+
+	tip, _, err := u.blockchainClient.GetBestBlockHeader(readCtx)
+	if err != nil {
+		return nil, err
+	}
+
+	if tip == nil {
+		return nil, errors.NewProcessingError("no best block header")
+	}
+
+	return tip.Hash(), nil
+}
+
 // stopCatchupForGoneData records that every peer answered 404 for a block's data. It logs the
 // error once per block, and a shorter line on each recheck that finds the data still gone.
-func (u *Server) stopCatchupForGoneData(found *blockDataGone) {
+//
+// Catch-up fetches several blocks at once, so the gone block can be further ahead than the block
+// after the tip. Then no stop is recorded: the blocks before it can still be validated, and the
+// next catch-up does that. If the tip cannot be read, the stop is recorded.
+func (u *Server) stopCatchupForGoneData(ctx context.Context, found *blockDataGone) {
+	if u.blockchainClient != nil {
+		tip, err := u.readTipHash(ctx)
+		if err == nil && *tip != found.parentHash {
+			u.logger.Infof("[catchup] Block %s at height %d has no data on any peer, but the tip %s is not its parent; catchup carries on towards it", found.blockHash.String(), found.height, tip.String())
+			return
+		}
+	}
+
 	gone := *found
 	gone.recheckAt = time.Now().Add(blockDataGoneRecheckInterval)
 
@@ -111,8 +141,9 @@ func (u *Server) stopCatchupForGoneData(found *blockDataGone) {
 
 // skipCatchupWhileDataGone reports whether a catch-up should be skipped because the node is still
 // at the parent of a block whose data is gone and the next recheck is not due. Any target is
-// skipped: a catch-up from that tip must fetch the gone block first. The stop ends when the tip
-// moves. It fails open when the tip cannot be read.
+// skipped: a catch-up from that tip must fetch the gone block first. The stop ends when this
+// check finds the tip moved. It fails open, and logs, when the tip cannot be read. The recheck
+// runs on the first item after recheckAt; nothing schedules one on its own.
 func (u *Server) skipCatchupWhileDataGone(ctx context.Context, target *chainhash.Hash) bool {
 	u.blockDataGoneMu.Lock()
 	gone := u.blockDataGone
@@ -122,12 +153,13 @@ func (u *Server) skipCatchupWhileDataGone(ctx context.Context, target *chainhash
 		return false
 	}
 
-	tip, _, err := u.blockchainClient.GetBestBlockHeader(ctx)
-	if err != nil || tip == nil {
+	tip, err := u.readTipHash(ctx)
+	if err != nil {
+		u.logger.Warnf("[catchup] Could not read the tip to check the stop for block %s, whose data was gone from every peer; running catchup towards %s: %v", gone.blockHash.String(), target.String(), err)
 		return false
 	}
 
-	if *tip.Hash() != gone.parentHash {
+	if *tip != gone.parentHash {
 		u.logger.Infof("[catchup] The tip moved past height %d, so the stop for block %s, whose data was gone from every peer, has ended", gone.height-1, gone.blockHash.String())
 		u.clearBlockDataGone()
 

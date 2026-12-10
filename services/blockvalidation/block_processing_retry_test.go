@@ -13,6 +13,7 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/blockvalidation/testhelpers"
+	"github.com/bsv-blockchain/teranode/services/p2p"
 	"github.com/bsv-blockchain/teranode/services/validator"
 	"github.com/bsv-blockchain/teranode/stores/blob/memory"
 	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
@@ -22,6 +23,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/jarcoal/httpmock"
 	"github.com/jellydator/ttlcache/v3"
+	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/ordishs/gocore"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
@@ -499,6 +501,77 @@ func TestProcessCatchupChItem(t *testing.T) {
 		require.True(t, u.blockDataGone.recheckAt.After(time.Now()), "the next recheck is scheduled")
 		mockBC.AssertNotCalled(t, "ReportPeerFailure", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 	})
+
+	t.Run("data gone further ahead than the next block records no stop", func(t *testing.T) {
+		gone := &blockDataGone{blockHash: chainhash.HashH([]byte("gone-ahead")), parentHash: chainhash.HashH([]byte("not-the-tip")), height: 103, peers: 2}
+
+		u, calls := newServer(3, dataGoneChain(gone))
+		tip := namedBlock("tip-100")
+		mockBC := u.blockchainClient.(*blockchain.Mock)
+		mockBC.On("GetBestBlockHeader", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 100}, nil)
+		prometheusCatchupBlockDataGone.Set(0)
+
+		u.processCatchupChItem(ctx, item(namedBlock("target-ahead")))
+
+		require.Equal(t, 1, *calls)
+		require.Nil(t, u.blockDataGone, "the blocks before the gone one can still be validated")
+		require.InDelta(t, 0, testutil.ToFloat64(prometheusCatchupBlockDataGone), 0)
+		mockBC.AssertNotCalled(t, "ReportPeerFailure", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+	})
+
+	t.Run("data gone stop fails open when the tip cannot be read", func(t *testing.T) {
+		u, calls := newServer(3, errors.ErrBlockIncomplete)
+		u.blockDataGone = &blockDataGone{parentHash: chainhash.HashH([]byte("stuck")), height: 417, recheckAt: time.Now().Add(time.Hour)}
+
+		mockBC := u.blockchainClient.(*blockchain.Mock)
+		mockBC.On("GetBestBlockHeader", mock.Anything).Return(nil, nil, errors.NewServiceUnavailableError("blockchain unavailable"))
+
+		u.processCatchupChItem(ctx, item(namedBlock("target-unreadable-tip")))
+
+		require.Equal(t, 1, *calls, "an unreadable tip must not keep catchup stopped")
+		require.NotNil(t, u.blockDataGone, "an unreadable tip does not end the stop either")
+	})
+
+	// A refused or failed primary hands the block to alternative peers, through two loops. Either
+	// one that meets gone data must stop catchup there, not walk on and retry.
+	for _, route := range []string{"a P2P-selected peer", "a cached alternative"} {
+		t.Run("data gone found by "+route+" stops catchup", func(t *testing.T) {
+			tip := namedBlock("stuck-tip-" + route)
+			gone := &blockDataGone{blockHash: chainhash.HashH([]byte("gone-" + route)), parentHash: *tip.Hash(), height: 417, peers: 2}
+
+			u, _ := newServer(3, nil)
+			mockBC := u.blockchainClient.(*blockchain.Mock)
+			mockBC.On("GetBestBlockHeader", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 416}, nil)
+
+			if route == "a P2P-selected peer" {
+				u.p2pClient = &subtreeAttributionP2PClient{peers: []*p2p.PeerInfo{{
+					ID:              peer.ID("selected-peer"),
+					DataHubURL:      "http://selected:8000",
+					Height:          1000,
+					ReputationScore: 50,
+				}}}
+			}
+
+			calls := 0
+			u.catchupFunc = func(_ context.Context, _ *model.Block, _, _ string) error {
+				calls++
+				if calls == 1 {
+					return errors.ErrBlockIncomplete
+				}
+
+				return dataGoneChain(gone)
+			}
+
+			b := namedBlock("target-" + route)
+			u.catchupAlternatives.Set(*b.Hash(), []processBlockCatchup{{block: b, peerID: "cached-peer", baseURL: "http://cached"}}, ttlcache.DefaultTTL)
+
+			u.processCatchupChItem(ctx, item(b))
+
+			require.Equal(t, 2, calls, "the primary, then the one alternative that found the data gone")
+			require.NotNil(t, u.blockDataGone)
+			require.Equal(t, gone.blockHash, u.blockDataGone.blockHash)
+		})
+	}
 
 	t.Run("data gone ends when the tip moves", func(t *testing.T) {
 		u, calls := newServer(3, errors.ErrBlockIncomplete)

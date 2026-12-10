@@ -3070,7 +3070,7 @@ func (u *Server) processCatchupChItem(ctx context.Context, c processBlockCatchup
 		// Must run before the ErrExternal branch, which this error also matches.
 		if gone := blockDataGoneFrom(err); gone != nil {
 			attemptRecorded = true
-			u.stopCatchupForGoneData(gone)
+			u.stopCatchupForGoneData(ctx, gone)
 			u.processBlockNotify.Delete(*c.block.Hash())
 			u.catchupAlternatives.Delete(*c.block.Hash())
 
@@ -3290,6 +3290,12 @@ func (u *Server) processCatchupChItem(ctx context.Context, c processBlockCatchup
 					u.catchupAlternatives.Delete(*blockHash)
 					u.clearCatchupAttempts(blockHash)
 					catchupSucceeded = true
+					break
+				} else if gone := blockDataGoneFrom(altErr); gone != nil {
+					// Every peer catch-up can ask answered 404 for a block's data, so no
+					// further alternative can serve it either. Charge none.
+					u.stopCatchupForGoneData(ctx, gone)
+
 					break
 				} else if isLocalPanic(altErr) {
 					// A goroutine panicked in this node, a bug that is the same for
