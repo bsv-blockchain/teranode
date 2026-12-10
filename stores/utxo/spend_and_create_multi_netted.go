@@ -214,6 +214,15 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 				finished[i] = true
 				results[i] = SpendAndCreateMultiResult{Status: MultiTxCreated, Meta: md, Spends: spends}
 			case errors.Is(err, errors.ErrTxExists) && createdUnfinished[i]:
+				// SpendAndCreate finished the record this call created, unless a settle marked it
+				// conflicting first. A finish of a finished record answers which, as in the third wave.
+				if finishErr := w.FinishUnfinished(callCtx, []chainhash.Hash{txids[i]})[0]; finishErr != nil {
+					results[i] = SpendAndCreateMultiResult{Status: MultiTxFailed, Meta: results[i].Meta, Spends: spends,
+						Err: errors.NewProcessingError("SpendAndCreateMulti: finishing %s failed", txids[i], finishErr)}
+
+					break
+				}
+
 				finished[i] = true
 				results[i] = SpendAndCreateMultiResult{Status: MultiTxCreated, Meta: results[i].Meta, Spends: spends}
 			case errors.Is(err, errors.ErrTxExists):
