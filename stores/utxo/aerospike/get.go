@@ -1974,6 +1974,9 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 		txCoinbases map[chainhash.Hash]bool
 	)
 
+	// External parents whose 2.0 files were read by position, answered after the loop.
+	var indexed []*indexedParent
+
 	// Process the batch records
 	for idx, batchRecordIfc := range batchRecords {
 		previousTxHash := batchRecordHashes[idx]
@@ -2036,16 +2039,53 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 			// (post-Genesis), which only ever over-retains — never over-excludes.
 			creationHeight := creationHeightFromBlockHeights(blockHeights, s.settings.ChainCfgParams.GenesisActivationHeight)
 
+			// A 2.0 file is read by position, only the outputs these items ask for. Its items are
+			// answered after the loop, once the utxo hashes of every such parent in the batch are
+			// read in one go to check those outputs against.
+			// Both reads open the file under one context, cancelled once every caller waiting for this
+			// parent has cancelled.
+			var (
+				indexedOutputs      indexedOutputs
+				handled             bool
+				indexedErr, readErr error
+				outputs             *externalOutputs
+			)
+
+			func() {
+				readCtx, stopRead := s.externalOutpointReadContext(itemsByParent[previousTxHash])
+				defer stopRead()
+
+				var opened *openedExternal
+
+				indexedOutputs, handled, opened, indexedErr = s.indexedParentOutputs(readCtx, previousTxHash, creationHeight, itemsByParent[previousTxHash])
+				if handled && indexedErr != nil && readCtx.Err() == nil {
+					// A fault in the 2.0 file's index or in reading by position: the whole read does
+					// not use the index.
+					s.logger.Warnf("[sendOutpointBatch][%s] the 2.0 file could not be read by position, so the parent is read whole: %v", previousTxHash.String(), indexedErr)
+					countExternalOutputRead("indexed_fault_whole")
+
+					handled, indexedErr = false, nil
+				}
+
+				if !handled {
+					outputs, readErr = s.externalParentOutputsFrom(readCtx, previousTxHash, creationHeight, opened)
+				}
+			}()
+
+			if handled {
+				indexed = append(indexed, &indexedParent{
+					txid: previousTxHash, items: itemsByParent[previousTxHash], outputs: indexedOutputs, readErr: indexedErr,
+					creationHeight: creationHeight, heights: blockHeights, heightsErr: heightsErr,
+					lane: txLanes[previousTxHash], coinbase: txCoinbases[previousTxHash],
+				})
+
+				continue
+			}
+
 			// The parent's kept outputs go into a table and one script slab rather than
 			// a decoded transaction: a fan-out parent of 180,000 outputs was about half a
 			// million objects per decode, which on a block spending from many of them
 			// kept the garbage collector running back to back.
-			outputs, readErr := func() (*externalOutputs, error) {
-				readCtx, stopRead := s.externalOutpointReadContext(itemsByParent[previousTxHash])
-				defer stopRead()
-
-				return s.externalParentOutputs(readCtx, previousTxHash, creationHeight)
-			}()
 
 			// Its items are answered now and the parent dropped, so a batch holds at most one
 			// parent the cache does not, beyond the scripts its answers hand to the inputs (a
@@ -2053,7 +2093,7 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 			// long as the input holding it). Held until the batch ended, every parent the cache had
 			// evicted stayed live once per batch that read it: about 12,000 copies of 250 KB
 			// parents on mainnet-aero at block 823,236.
-			completeExternalItems(itemsByParent[previousTxHash], previousTxHash, outputs, readErr,
+			completeExternalItems(itemsByParent[previousTxHash], previousTxHash, wholeParent(outputs), readErr,
 				blockHeights, heightsErr, txLanes[previousTxHash], txCoinbases[previousTxHash])
 
 			continue
@@ -2068,6 +2108,8 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 
 		txs[previousTxHash] = previousTx
 	}
+
+	s.completeIndexedParents(batchPolicy, indexed)
 
 	// Now we have all the txs, we can decorate the outpoints. An external parent's items were
 	// answered when it was read.
@@ -2135,11 +2177,14 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 // completeExternalItems answers every item of one external parent from its outputs, read once
 // for the whole batch. outputs is nil when the read failed with readErr. lane and coinbase are
 // the parent's own lane position and coinbase flag, for parent-output items.
-func completeExternalItems(items []*batchOutpoint, parentTxID chainhash.Hash, outputs *externalOutputs, readErr error,
+func completeExternalItems(items []*batchOutpoint, parentTxID chainhash.Hash, outputs externalOutputSource, readErr error,
 	heights []uint32, heightsErr error, lane uint64, coinbase bool) {
 	// Across every item, so the inputs of all the batch's transactions that spend one outpoint
 	// share one copy of its script (see oncePerIndex for which scripts).
-	outputAt := outputs.oncePerIndex()
+	var outputAt func(vout uint32) *bt.Output
+	if outputs != nil {
+		outputAt = outputs.oncePerIndex()
+	}
 
 	for _, item := range items {
 		if item.parent != nil {

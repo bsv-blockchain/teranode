@@ -391,6 +391,16 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 		return nil, nil, errors.NewInvalidArgumentError("SpendAndCreate: WithCreating is managed by the create-first path and must not be passed by callers")
 	}
 
+	// Under strict lane input a parent without a lane position is a fault. The parents are read
+	// before anything is taken or spent, so a refusal writes nothing and a repeat meets it again.
+	var parentLanes map[chainhash.Hash]uint64
+
+	if !options.CreateOnly {
+		if parentLanes, err = checkParentLanes(ctx, s, tx, options); err != nil {
+			return nil, nil, err
+		}
+	}
+
 	// The position is taken before the first spend, so a create that cannot get one fails having
 	// spent nothing, rather than spending, failing and rolling the spends back.
 	//
@@ -447,7 +457,11 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 	if createFirst && !options.CreateOnly && !options.SpendOnly {
 		blockContext := options.IgnoreFlags.IgnoreLocked || len(options.MinedBlockInfos) > 0
 
-		return sequentialCreateFirst(ctx, logger, s, tx, blockHeight, options.IgnoreFlags, blockContext, spender, takenPosition{taker: taker, position: taken, caller: options.Caller}, opts...)
+		md, spends, err := sequentialCreateFirst(ctx, logger, s, tx, blockHeight, options.IgnoreFlags, blockContext, spender, takenPosition{taker: taker, position: taken, caller: options.Caller}, opts...)
+
+		fillSpendLanes(spends, parentLanes)
+
+		return md, spends, err
 	}
 
 	blockContext := options.IgnoreFlags.IgnoreLocked || len(options.MinedBlockInfos) > 0
@@ -530,6 +544,8 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 
 				return nil, spends, err
 			}
+
+			fillSpendLanes(spends, parentLanes)
 
 			if options.SpendOnly {
 				// A spend-only call names the position of a record already written, which a slot another

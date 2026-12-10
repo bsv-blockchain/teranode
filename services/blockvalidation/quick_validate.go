@@ -24,6 +24,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
+	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
@@ -2696,6 +2697,15 @@ func (u *BlockValidation) createAndSpendUTXOsForBatch(ctx context.Context, block
 		block.Hash().String(), batch.batchStart, batch.batchEnd, len(txs), len(unspendableTxs), existingCount, listDuration, time.Since(start), applyErr)
 
 	if applyErr != nil {
+		// Under strict lane input a parent without a lane position is a fault of this node's data,
+		// not of the block: the store refused the spend and wrote nothing of it. A ServiceError
+		// makes catch-up retry the block as a local fault and legacy park it to retry later.
+		if utxo.IsLaneParentMissing(applyErr) {
+			lane.CountStrictRefusal(laneQuickValidationService, lane.StrictStoreRead, lane.StrictReasonParentMissing, 1)
+
+			return errors.NewServiceError("[createAndSpendUTXOsForBatch][%s] the store refused a spend of a parent without a lane position, which strict lane input requires", block.Hash().String(), applyErr)
+		}
+
 		if nets {
 			u.noteNetFailure(block, applyErr)
 		}
@@ -3117,7 +3127,7 @@ func (u *BlockValidation) spendBatchWithRetry(ctx context.Context, block *model.
 	// transaction that fails there goes through the per-transaction path below, as on any other
 	// store; a repeat of a spend it made is matched.
 	if multi, ok := utxo.As[utxo.MultiSpender](u.utxoStore); ok && ctx.Err() == nil {
-		items = spendGroupedFirst(ctx, u.detachedStoreCallBound(), multi, block.Height, items, opts)
+		items = spendGroupedFirst(ctx, u.logger, u.utxoStore, u.detachedStoreCallBound(), multi, block.Height, items, opts)
 
 		// The grouped call is detached, so a cancel during it is reported here rather than lost
 		// when every spend succeeded.
@@ -3170,24 +3180,26 @@ var groupedSpendChunkSpends = 1 << 18
 // Each call runs under a context detached from ctx with a deadline of bound, as each per-transaction
 // call does; a spend batcher enqueue that blocks does not see that deadline. ctx is checked right
 // before each call, as before each per-transaction call, so a cancel after that check does not stop
-// that call.
-func spendGroupedFirst(ctx context.Context, bound time.Duration, multi utxo.MultiSpender, height uint32, items []txApply, opts []utxo.CreateOption) []txApply {
-	failed := items[:0:0]
+// that call. Under strict lane input an item spending a parent without a lane position is left out
+// of the grouped calls, which check no parent, and returned with the failed ones, so its own
+// spend-only call refuses it.
+func spendGroupedFirst(ctx context.Context, logger ulogger.Logger, store any, bound time.Duration, multi utxo.MultiSpender, height uint32, items []txApply, opts []utxo.CreateOption) []txApply {
+	failed, grouped := strictGroupedSplit(ctx, logger, store, bound, items)
 
-	for start := 0; start < len(items); {
+	for start := 0; start < len(grouped); {
 		end, count := start, 0
-		for end < len(items) && (end == start || count < groupedSpendChunkSpends) {
-			count += len(items[end].tx.Inputs)
+		for end < len(grouped) && (end == start || count < groupedSpendChunkSpends) {
+			count += len(grouped[end].tx.Inputs)
 			end++
 		}
 
 		txs := make([]*bt.Tx, end-start)
-		for i, item := range items[start:end] {
+		for i, item := range grouped[start:end] {
 			txs[i] = item.tx
 		}
 
 		if ctx.Err() != nil {
-			return append(failed, items[start:]...)
+			return append(failed, grouped[start:]...)
 		}
 
 		callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bound)
@@ -3197,7 +3209,7 @@ func spendGroupedFirst(ctx context.Context, bound time.Duration, multi utxo.Mult
 
 		for i, result := range results {
 			if result.Err != nil {
-				failed = append(failed, items[start+i])
+				failed = append(failed, grouped[start+i])
 			}
 		}
 
@@ -3205,6 +3217,51 @@ func spendGroupedFirst(ctx context.Context, bound time.Duration, multi utxo.Mult
 	}
 
 	return failed
+}
+
+// strictGroupedSplit returns the items whose spends under strict lane input read a parent without a
+// lane position, or whose read failed, and the rest. When the store reads no parent positions
+// before spending, every item is in the rest and nothing is copied.
+func strictGroupedSplit(ctx context.Context, logger ulogger.Logger, store any, bound time.Duration, items []txApply) (failed, grouped []txApply) {
+	if !utxo.StrictSpendReads(store) {
+		return nil, items
+	}
+
+	all := make([]*bt.Tx, len(items))
+	for i, item := range items {
+		all[i] = item.tx
+	}
+
+	readCtx, cancelRead := context.WithTimeout(context.WithoutCancel(ctx), bound)
+	refused := utxo.StrictSpendRefusals(readCtx, store, all)
+
+	cancelRead()
+
+	if len(refused) == 0 {
+		return nil, items
+	}
+
+	// A failed read refuses every transaction it covered; each then reads its own parents.
+	for _, err := range refused {
+		if !utxo.IsLaneParentMissing(err) {
+			logger.Warnf("[spendGroupedFirst] reading the parents' lane positions of %d transactions failed, spending them one at a time: %v", len(refused), err)
+
+			break
+		}
+	}
+
+	grouped = make([]txApply, 0, len(items)-len(refused))
+
+	for i, item := range items {
+		if refused[i] != nil {
+			failed = append(failed, item)
+			continue
+		}
+
+		grouped = append(grouped, item)
+	}
+
+	return failed, grouped
 }
 
 // applyList writes a batch's list through SpendAndCreateMulti. A store fault on the whole call
@@ -3316,6 +3373,9 @@ func (u *BlockValidation) applyList(ctx context.Context, block *model.Block, txs
 			u.logger.Warnf("[applyList][%s] the store refused the list of %d transactions, applying them one at a time: %v", block.Hash().String(), len(txs), err)
 
 			return u.applyOneByOne(ctx, block, txs, subtreeIdxs, lockUTXOs, outpointOnly, collectExisting)
+		case utxo.IsLaneParentMissing(err):
+			// A strict lane refusal of the whole list: a repeat meets the same refusal.
+			return err
 		case err != nil:
 			lastErr = err
 			continue
@@ -3356,6 +3416,9 @@ func (u *BlockValidation) applyList(ctx context.Context, block *model.Block, txs
 				continue
 			case r.Status == utxo.MultiTxCreated:
 				continue
+			case utxo.IsLaneParentMissing(r.Err):
+				// A strict lane refusal: the store wrote nothing of it, and a repeat meets it again.
+				return errors.NewProcessingError("[applyList][%s] transaction %s could not be applied (status %d)", block.Hash().String(), txids[i].String(), r.Status, r.Err)
 			case r.Status == utxo.MultiTxFailed && u.retryAfterStuckFlagsOnce(passChecks, stuckChecked, stuckFree, txids[i], r.Spends):
 				// A parent's stuck flag was cleared, so the transaction gets one more pass. Checked
 				// before the retryable case, since a storage error on another input puts a retryable

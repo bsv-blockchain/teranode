@@ -271,6 +271,11 @@ type Store struct {
 	// 5 MB parents would be 5 GB.
 	externalOutputsCache *util.ExpiringConcurrentCache[outpointsCacheKey, *externalOutputs]
 
+	// externalIndexCache caches the output index of 2.0 external files (outputIndex), so a
+	// lookup of one output reads the trailer and footer of a parent once a minute rather than
+	// once per batch. An index is about 0.2% of its file: 11 KB for a parent of 182,701 outputs.
+	externalIndexCache *util.ExpiringConcurrentCache[externalIndexKey, *outputIndex]
+
 	externalStoreSem chan struct{} // Semaphore to limit concurrent external storage operations
 	indexMutex       sync.Mutex    // Mutex for index creation operations
 	indexOnce        sync.Once     // Ensures index creation/wait is only done once per process
@@ -496,6 +501,9 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 			tSettings.UtxoStore.ExternalOutputsCacheMaxBytes, (*externalOutputs).heldBytes)
 	}
 
+	externalIndexCache := util.NewExpiringConcurrentCacheWithMaxWeight[externalIndexKey, *outputIndex](externalIndexCacheTTL,
+		externalIndexCacheMaxBytes, (*outputIndex).heldBytes)
+
 	// Initialize external store semaphore if concurrency limit is set
 	var externalStoreSem chan struct{}
 	if tSettings.UtxoStore.ExternalStoreConcurrency > 0 {
@@ -515,6 +523,7 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 		utxoBatchSize:        utxoBatchSize,
 		externalTxCache:      externalTxCache,
 		externalOutputsCache: externalOutputsCache,
+		externalIndexCache:   externalIndexCache,
 		externalStoreSem:     externalStoreSem,
 		batcherWait:          batcherWaitTimeout(tSettings),
 	}
@@ -1057,6 +1066,10 @@ func (s *Store) Close(ctx context.Context) error {
 		// The outpoint batcher has drained, so nothing reads this cache any more.
 		if s.externalOutputsCache != nil {
 			s.externalOutputsCache.Stop()
+		}
+
+		if s.externalIndexCache != nil {
+			s.externalIndexCache.Stop()
 		}
 
 		// Drains complete; close the external blob store (created in
