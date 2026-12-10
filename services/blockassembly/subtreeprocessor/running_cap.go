@@ -442,6 +442,46 @@ func (stp *SubtreeProcessor) capAdmitLocked(mode capMode, view *laneCapView, has
 	return false
 }
 
+// HoldChildrenOfCappedParents keeps out of the pool, under strict lane input, each arriving
+// transaction with a parent still unmined on the longest chain whose lane position is over the cap.
+// unminedParents holds, per transaction, those parents' positions (zero for its other parents), or
+// nil for none. Such a parent is dropped at the next block, or was dropped and has left the dropped
+// set, which a fork block's mine can then have unlocked. Each one held joins the dropped set unlocked
+// until the dequeue loop locks it, as capAdmitLocked's arrivals do. It returns, per transaction,
+// whether it is held, or nil when none is.
+func (stp *SubtreeProcessor) HoldChildrenOfCappedParents(nodes []subtreepkg.Node, unminedParents [][]uint64) []bool {
+	if len(unminedParents) != len(nodes) || stp.runningCapMode() != capAct {
+		return nil
+	}
+
+	view := stp.laneCap.Load()
+	if view == nil {
+		return nil
+	}
+
+	var held []bool
+
+	stp.droppedMu.Lock()
+	defer stp.droppedMu.Unlock()
+
+	for i, parents := range unminedParents {
+		if !view.anyOver(parents) {
+			continue
+		}
+
+		if held == nil {
+			held = make([]bool, len(nodes))
+		}
+
+		held[i] = true
+
+		stp.recordCapDropLocked(nodes[i].Hash, view.tip, false)
+		prometheusRunningCapArrivals.WithLabelValues(capArrivalCappedParent, capArrivalRefused).Inc()
+	}
+
+	return held
+}
+
 // spendsCapDroppedLocked reports whether any parent in inpoints is a dropped hash. The caller holds
 // droppedMu.
 func (stp *SubtreeProcessor) spendsCapDroppedLocked(inpoints *subtreepkg.TxInpoints) bool {
@@ -674,6 +714,9 @@ const (
 
 	capArrivalOverCap   = "over_cap"
 	capArrivalLateChild = "late_child"
-	capArrivalCounted   = "counted"
-	capArrivalRefused   = "refused"
+	// capArrivalCappedParent is an arrival spending a parent still unmined on the longest chain
+	// whose lane position is over the cap.
+	capArrivalCappedParent = "capped_parent"
+	capArrivalCounted      = "counted"
+	capArrivalRefused      = "refused"
 )

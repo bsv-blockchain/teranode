@@ -2,6 +2,7 @@ package blockassembly
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2"
@@ -521,6 +522,74 @@ func TestAddTx_HandsTheValidatedHeightToTheSubtreeProcessor(t *testing.T) {
 	require.NoError(t, err)
 
 	require.Equal(t, [][]uint32{{101}, {102, 103}, {104, 105}}, recorder.heights)
+}
+
+// holdingSubtreeProcessor holds each transaction whose unmined parent list names holdPosition, and
+// records what each handler handed to the hold and to the queue.
+type holdingSubtreeProcessor struct {
+	*subtreeprocessor.MockSubtreeProcessor
+	lists    [][]uint64
+	enqueued []chainhash.Hash
+}
+
+const holdPosition = uint64(77)
+
+func (h *holdingSubtreeProcessor) HoldChildrenOfCappedParents(nodes []subtreepkg.Node, unminedParents [][]uint64) []bool {
+	h.lists = append(h.lists, unminedParents...)
+
+	held := make([]bool, len(nodes))
+	for i, list := range unminedParents {
+		held[i] = slices.Contains(list, holdPosition)
+	}
+
+	return held
+}
+
+func (h *holdingSubtreeProcessor) AddBatchBounded(nodes []subtreepkg.Node, _ []*subtreepkg.TxInpoints, _ bool, _ []uint32) subtreeprocessor.Admission {
+	for _, node := range nodes {
+		h.enqueued = append(h.enqueued, node.Hash)
+	}
+
+	return subtreeprocessor.Admitted
+}
+
+// Every ingest handler hands each transaction's unmined parent positions to the running cap's hold,
+// ignores a list that does not match the transaction's parents, and queues only what is not held.
+func TestIngestHandlersHoldChildrenOfCappedParents(t *testing.T) {
+	ba, _ := setupServer(t)
+
+	holder := &holdingSubtreeProcessor{MockSubtreeProcessor: &subtreeprocessor.MockSubtreeProcessor{}}
+	original := ba.blockAssembler.subtreeProcessor
+	ba.blockAssembler.subtreeProcessor = holder
+	t.Cleanup(func() { ba.blockAssembler.subtreeProcessor = original })
+
+	hash := func(b byte) chainhash.Hash { return chainhash.Hash{b} }
+	oneParent := inpointsForParents(t, []chainhash.Hash{{0xa1}}, [][]uint32{{0}})
+	req := func(b byte, list []uint64) *blockassembly_api.AddTxRequest {
+		h := hash(b)
+		return &blockassembly_api.AddTxRequest{Txid: h[:], Fee: 1, Size: 1, TxInpoints: oneParent, UnminedParentLanePositions: list}
+	}
+
+	_, err := ba.AddTx(context.Background(), req(1, []uint64{holdPosition}))
+	require.NoError(t, err)
+
+	_, err = ba.AddTx(context.Background(), req(2, nil))
+	require.NoError(t, err)
+
+	_, err = ba.AddTxBatch(context.Background(), &blockassembly_api.AddTxBatchRequest{TxRequests: []*blockassembly_api.AddTxRequest{
+		req(3, []uint64{holdPosition}), req(4, []uint64{1}), req(5, []uint64{holdPosition, holdPosition}),
+	}})
+	require.NoError(t, err)
+
+	columnar, err := (&Client{}).convertToColumnarFormat([]*batchItem{{req: req(6, nil)}, {req: req(7, []uint64{holdPosition})}})
+	require.NoError(t, err)
+
+	_, err = ba.AddTxBatchColumnar(context.Background(), columnar)
+	require.NoError(t, err)
+
+	require.Equal(t, []chainhash.Hash{hash(2), hash(4), hash(5), hash(6)}, holder.enqueued, "held transactions are not queued")
+	require.Equal(t, [][]uint64{{holdPosition}, {holdPosition}, {1}, nil, {0}, {holdPosition}}, holder.lists,
+		"no hold for a request without lists, a list not matching the parents is dropped, and the column gives zeros for the rest")
 }
 
 // TestAddTxBatchColumnar_ValidatesValidatedHeightsLength verifies that validated_heights is

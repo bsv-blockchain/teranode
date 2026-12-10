@@ -1188,6 +1188,10 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 		// parentLanes is the lane position of each distinct parent, in TxInpoints parent order,
 		// read with the parents at utxostore_laneMigration shadow; nil otherwise.
 		parentLanes []uint64
+		// unminedParentLanes is parentLanes for the parents still unmined on the longest chain, zero
+		// for the others, under strict lane input and when there is one; nil otherwise. Block
+		// assembly holds a child whose such parent is over the running cap.
+		unminedParentLanes []uint64
 	)
 
 	// OutpointOnlySpend: skip parent reads entirely. utxoHeights stays nil.
@@ -1206,7 +1210,7 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 		// gating nothing.
 		var allParentsMissing bool
 
-		if utxoHeights, parentLanes, allParentsMissing, err = v.getTransactionInputBlockHeightsAndExtendTx(ctx, tx, txID, validationOptions); err != nil {
+		if utxoHeights, parentLanes, unminedParentLanes, allParentsMissing, err = v.getTransactionInputBlockHeightsAndExtendTx(ctx, tx, txID, validationOptions); err != nil {
 			if allParentsMissing && !validationOptions.InBlock && ctx.Err() == nil {
 				// Ingest only: block drivers skip every tx whose record resolves before
 				// the validator runs, so a block-sourced tx never has a record to bless.
@@ -1656,6 +1660,8 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 		if v.laneShadow() {
 			blockAssemblyData.LanePosition = txMetaData.LanePosition
 		}
+
+		blockAssemblyData.UnminedParentLanePositions = unminedParentLanes
 
 		// On the Kafka ingest path a queue-full shed is worth waiting out rather
 		// than dropping: ErrThresholdExceeded is a queue-depth condition
@@ -2160,26 +2166,36 @@ func (v *Validator) unlockLockedTxOnExit(ctx context.Context, tx *bt.Tx, txID st
 // getTransactionInputBlockHeights returns the block heights for each input of the transaction and,
 // with lane positions on (utxostore_laneMigration shadow), the lane position of each distinct
 // parent in TxInpoints parent order, taken from the same parent reads. A parent the reads give no
-// position for is zero there.
-func (v *Validator) getTransactionInputBlockHeightsAndExtendTx(ctx context.Context, tx *bt.Tx, txID string, validationOptions *Options) ([]uint32, []uint64, bool, error) {
+// position for is zero there. Under strict lane input it also returns those positions for the
+// parents still unmined on the longest chain, zero for the others, or nil when there is none.
+func (v *Validator) getTransactionInputBlockHeightsAndExtendTx(ctx context.Context, tx *bt.Tx, txID string, validationOptions *Options) ([]uint32, []uint64, []uint64, bool, error) {
 	ctx, span, endSpan := tracing.Tracer("validator").Start(ctx, "getTransactionInputBlockHeightsAndExtendTx",
 		tracing.WithHistogram(getTransactionInputBlockHeights),
 	)
 	defer endSpan()
 
-	var inputLanes []uint64
+	var inputLanes, unminedLanes []uint64
 	if v.laneShadow() {
 		inputLanes = make([]uint64, len(tx.Inputs))
+
+		if v.laneStrict() {
+			unminedLanes = make([]uint64, len(tx.Inputs))
+		}
 	}
 
 	// get the utxo heights for each input
-	utxoHeights, allParentsMissing, err := v.resolveParentOutputs(ctx, tx, txID, validationOptions.PrefetchedOutputs, inputLanes)
+	utxoHeights, allParentsMissing, err := v.resolveParentOutputs(ctx, tx, txID, validationOptions.PrefetchedOutputs, inputLanes, unminedLanes)
 	if err != nil {
 		span.RecordError(err)
-		return nil, nil, allParentsMissing, err
+		return nil, nil, nil, allParentsMissing, err
 	}
 
-	return utxoHeights, utxo.ParentLanePositions(tx, inputLanes), false, nil
+	var unminedParentLanes []uint64
+	if slices.ContainsFunc(unminedLanes, func(position uint64) bool { return position != lane.None }) {
+		unminedParentLanes = utxo.ParentLanePositions(tx, unminedLanes)
+	}
+
+	return utxoHeights, utxo.ParentLanePositions(tx, inputLanes), unminedParentLanes, false, nil
 }
 
 // laneShadow reports whether lane positions are on (utxostore_laneMigration shadow or later): the
@@ -2510,7 +2526,7 @@ func nonGenesisBlockIDs(blockIDs []uint32) []uint32 {
 // genuinely unspendable output and mint coins (GHSA-v76m-6vc7-g7c7). Overwriting
 // every input from the store's own outputs closes that.
 func (v *Validator) getUtxoBlockHeightsAndExtendTx(ctx context.Context, tx *bt.Tx, txID string, prefetched map[utxo.Outpoint]utxo.ParentOutput) ([]uint32, error) {
-	utxoHeights, _, err := v.resolveParentOutputs(ctx, tx, txID, prefetched, nil)
+	utxoHeights, _, err := v.resolveParentOutputs(ctx, tx, txID, prefetched, nil, nil)
 
 	return utxoHeights, err
 }
@@ -2523,7 +2539,9 @@ func (v *Validator) getUtxoBlockHeightsAndExtendTx(ctx context.Context, tx *bt.T
 //
 // inputLanes, when not nil, has one entry per input and receives each input's
 // parent's lane position from the same answers. No read is added for it.
-func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID string, prefetched map[utxo.Outpoint]utxo.ParentOutput, inputLanes []uint64) ([]uint32, bool, error) {
+// unminedLanes, set only with inputLanes, receives the position of each input's
+// parent the store reports unmined on the longest chain (ParentOutput.Unmined).
+func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID string, prefetched map[utxo.Outpoint]utxo.ParentOutput, inputLanes, unminedLanes []uint64) ([]uint32, bool, error) {
 	utxoHeights := make([]uint32, len(tx.Inputs))
 	answers := make([]utxo.ParentOutput, len(tx.Inputs))
 
@@ -2610,6 +2628,11 @@ func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID st
 			}
 
 			inputLanes[inputIdx] = answer.LanePosition
+
+			if unminedLanes != nil && answer.Unmined {
+				unminedLanes[inputIdx] = answer.LanePosition
+			}
+
 			shadow.compare(reader, parentTxHash, answer.LanePosition, answer.IsCoinbase, answer.Status == utxo.ParentOutputMined, answer.Height)
 		}
 	}
@@ -3334,7 +3357,7 @@ func (v *Validator) sendToBlockAssembler(ctx context.Context, bData *blockassemb
 	v.logger.Debugf("[Validator] sending tx %s to block assembler", bData.TxIDChainHash.String())
 	// }
 
-	if _, err := v.blockAssembler.Store(ctx, &bData.TxIDChainHash, bData.Fee, bData.Size, bData.TxInpoints, bData.ValidatedHeight, bData.LanePosition); err != nil {
+	if _, err := v.blockAssembler.Store(ctx, &bData.TxIDChainHash, bData.Fee, bData.Size, bData.TxInpoints, bData.ValidatedHeight, bData.LanePosition, bData.UnminedParentLanePositions); err != nil {
 		// A queue-full shed must keep its resource-exhausted classification so it
 		// surfaces as ResourceExhausted (retry gate skips it) rather than being
 		// masked as a generic service fault (Internal). Every other failure is a

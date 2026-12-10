@@ -1894,11 +1894,22 @@ func (ba *BlockAssembly) AddTx(ctx context.Context, req *blockassembly_api.AddTx
 			return nil, err
 		}
 
+		inpointsList, heights := []*subtreepkg.TxInpoints{&txInpoints}, []uint32{req.ValidatedHeight}
+
+		var unminedParents [][]uint64
+		if list := req.GetUnminedParentLanePositions(); len(list) != 0 {
+			unminedParents = [][]uint64{list}
+		}
+
+		if nodes, inpointsList, heights, positions = ba.holdChildrenOfCappedParents(nodes, inpointsList, heights, positions, unminedParents); len(nodes) == 0 {
+			return &blockassembly_api.AddTxResponse{Ok: true}, nil
+		}
+
 		if err = ba.addTxBatchWithBackpressure(ctx,
 			nodes,
-			[]*subtreepkg.TxInpoints{&txInpoints},
+			inpointsList,
 			req.GetInBlock(),
-			[]uint32{req.ValidatedHeight},
+			heights,
 			positions,
 		); err != nil {
 			return nil, err
@@ -2172,11 +2183,22 @@ func (ba *BlockAssembly) AddTxBatch(ctx context.Context, batch *blockassembly_ap
 	// Allocated only when a transaction carries a lane position, at utxostore_laneMigration shadow.
 	var positions []uint64
 
+	// Allocated only when a transaction carries unmined parent positions, under strict lane input.
+	var unminedParents [][]uint64
+
 	keepPositions := ba.keepsLanePositions()
 
 	for i, req := range requests {
 		if len(req.Txid) != 32 {
 			return nil, errors.WrapGRPC(errors.NewInvalidArgumentError("invalid txid length at index %d: %d", i, len(req.Txid)))
+		}
+
+		if list := req.GetUnminedParentLanePositions(); len(list) != 0 {
+			if unminedParents == nil {
+				unminedParents = make([][]uint64, len(requests))
+			}
+
+			unminedParents[i] = list
 		}
 
 		if keepPositions && req.GetLanePosition() != 0 {
@@ -2209,6 +2231,10 @@ func (ba *BlockAssembly) AddTxBatch(ctx context.Context, batch *blockassembly_ap
 	if !ba.settings.BlockAssembly.Disabled {
 		if err := ba.refuseUnpositioned("AddTxBatch", nodes, positions); err != nil {
 			return nil, err
+		}
+
+		if nodes, txInpointsList, validatedHeights, positions = ba.holdChildrenOfCappedParents(nodes, txInpointsList, validatedHeights, positions, unminedParents); len(nodes) == 0 {
+			return &blockassembly_api.AddTxBatchResponse{Ok: true}, nil
 		}
 
 		if err := ba.addTxBatchWithBackpressure(ctx, nodes, txInpointsList, batch.GetInBlock(), validatedHeights, positions); err != nil {
@@ -2396,7 +2422,14 @@ func (ba *BlockAssembly) AddTxBatchColumnar(ctx context.Context, req *blockassem
 		return nil, err
 	}
 
-	if err := ba.addTxBatchWithBackpressure(ctx, nodes, txInpointsList, req.GetInBlock(), req.ValidatedHeights, ba.columnarLanePositions(req.GetLanePositions(), txCount)); err != nil {
+	validatedHeights, positions := req.ValidatedHeights, ba.columnarLanePositions(req.GetLanePositions(), txCount)
+
+	if nodes, txInpointsList, validatedHeights, positions = ba.holdChildrenOfCappedParents(nodes, txInpointsList, validatedHeights, positions,
+		columnarUnminedParents(req.GetUnminedParentLanePositions(), req.ParentTxOffsets, txCount)); len(nodes) == 0 {
+		return &blockassembly_api.AddTxBatchResponse{Ok: true}, nil
+	}
+
+	if err := ba.addTxBatchWithBackpressure(ctx, nodes, txInpointsList, req.GetInBlock(), validatedHeights, positions); err != nil {
 		return nil, err
 	}
 
@@ -2405,6 +2438,76 @@ func (ba *BlockAssembly) AddTxBatchColumnar(ctx context.Context, req *blockassem
 	prometheusBlockAssemblyAddTxCounter.Add(float64(len(nodes))) // gosec:nolint
 
 	return &blockassembly_api.AddTxBatchResponse{Ok: true}, nil
+}
+
+// columnarUnminedParents splits a columnar batch's unmined parent lane positions into one list per
+// transaction by its parent offsets, or returns nil when the batch carries none or a column whose
+// length is not the batch's parent count, which is then admitted as without the column.
+func columnarUnminedParents(column []uint64, parentTxOffsets []uint32, txCount int) [][]uint64 {
+	if len(column) == 0 || len(parentTxOffsets) != txCount+1 || uint32(len(column)) != parentTxOffsets[txCount] { //nolint:gosec // a parent count
+		return nil
+	}
+
+	lists := make([][]uint64, txCount)
+	for i := range lists {
+		lists[i] = column[parentTxOffsets[i]:parentTxOffsets[i+1]]
+	}
+
+	return lists
+}
+
+// holdChildrenOfCappedParents takes out of a batch the transactions the running cap holds because a
+// parent still unmined on the longest chain is over the cap (HoldChildrenOfCappedParents). A list
+// whose length is not its transaction's parent count is ignored. With no lists the batch is returned
+// as it is, which it is at every utxostore_laneMigration setting below strict lane input.
+func (ba *BlockAssembly) holdChildrenOfCappedParents(nodes []subtreepkg.Node, txInpoints []*subtreepkg.TxInpoints, validatedHeights []uint32,
+	positions []uint64, unminedParents [][]uint64) ([]subtreepkg.Node, []*subtreepkg.TxInpoints, []uint32, []uint64) {
+	if unminedParents == nil || len(unminedParents) != len(nodes) {
+		return nodes, txInpoints, validatedHeights, positions
+	}
+
+	for i, list := range unminedParents {
+		if len(list) != 0 && len(list) != len(txInpoints[i].ParentTxHashes) {
+			unminedParents[i] = nil
+		}
+	}
+
+	held := ba.blockAssembler.subtreeProcessor.HoldChildrenOfCappedParents(nodes, unminedParents)
+	if held == nil {
+		return nodes, txInpoints, validatedHeights, positions
+	}
+
+	keptNodes := make([]subtreepkg.Node, 0, len(nodes))
+	keptInpoints := make([]*subtreepkg.TxInpoints, 0, len(nodes))
+
+	var keptHeights []uint32
+	if len(validatedHeights) == len(nodes) {
+		keptHeights = make([]uint32, 0, len(nodes))
+	}
+
+	var keptPositions []uint64
+	if len(positions) == len(nodes) {
+		keptPositions = make([]uint64, 0, len(nodes))
+	}
+
+	for i := range nodes {
+		if held[i] {
+			continue
+		}
+
+		keptNodes = append(keptNodes, nodes[i])
+		keptInpoints = append(keptInpoints, txInpoints[i])
+
+		if keptHeights != nil {
+			keptHeights = append(keptHeights, validatedHeights[i])
+		}
+
+		if keptPositions != nil {
+			keptPositions = append(keptPositions, positions[i])
+		}
+	}
+
+	return keptNodes, keptInpoints, keptHeights, keptPositions
 }
 
 // keepsLanePositions reports whether block assembly keeps the lane positions (util/lane) the

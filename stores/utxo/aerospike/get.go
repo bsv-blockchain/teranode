@@ -1910,6 +1910,8 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 	var (
 		txLanes     map[chainhash.Hash]uint64
 		txCoinbases map[chainhash.Hash]bool
+		// the parents that still carry the unmined marker, read with lane positions on only
+		txUnmined map[chainhash.Hash]bool
 	)
 
 	// External parents whose 2.0 files were read by position, answered after the loop.
@@ -1956,6 +1958,14 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 			}
 
 			txCoinbases[previousTxHash] = true
+		}
+
+		if bins[fields.UnminedSince.String()] != nil {
+			if txUnmined == nil {
+				txUnmined = make(map[chainhash.Hash]bool)
+			}
+
+			txUnmined[previousTxHash] = true
 		}
 
 		external, ok := bins[fields.External.String()].(bool)
@@ -2005,7 +2015,7 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 				indexed = append(indexed, &indexedParent{
 					txid: previousTxHash, items: itemsByParent[previousTxHash], outputs: indexedOutputs, readErr: indexedErr,
 					creationHeight: creationHeight, heights: blockHeights, heightsErr: heightsErr,
-					lane: txLanes[previousTxHash], coinbase: txCoinbases[previousTxHash],
+					lane: txLanes[previousTxHash], coinbase: txCoinbases[previousTxHash], unmined: txUnmined[previousTxHash],
 				})
 
 				continue
@@ -2023,7 +2033,7 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 			// evicted stayed live once per batch that read it: about 12,000 copies of 250 KB
 			// parents on mainnet-aero at block 823,236.
 			completeExternalItems(itemsByParent[previousTxHash], previousTxHash, wholeParent(outputs), readErr,
-				blockHeights, heightsErr, txLanes[previousTxHash], txCoinbases[previousTxHash])
+				blockHeights, heightsErr, txLanes[previousTxHash], txCoinbases[previousTxHash], txUnmined[previousTxHash])
 
 			continue
 		} else {
@@ -2055,6 +2065,7 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 			if batchItem.answer.Err == nil {
 				batchItem.answer.LanePosition = txLanes[parentTxID]
 				batchItem.answer.IsCoinbase = txCoinbases[parentTxID]
+				batchItem.answer.Unmined = txUnmined[parentTxID]
 			}
 
 			batchItem.complete(nil)
@@ -2104,10 +2115,10 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 }
 
 // completeExternalItems answers every item of one external parent from its outputs, read once
-// for the whole batch. outputs is nil when the read failed with readErr. lane and coinbase are
-// the parent's own lane position and coinbase flag, for parent-output items.
+// for the whole batch. outputs is nil when the read failed with readErr. lane, coinbase and unmined
+// are the parent's own lane position, coinbase flag and unmined marker, for parent-output items.
 func completeExternalItems(items []*batchOutpoint, parentTxID chainhash.Hash, outputs externalOutputSource, readErr error,
-	heights []uint32, heightsErr error, lane uint64, coinbase bool) {
+	heights []uint32, heightsErr error, lane uint64, coinbase, unmined bool) {
 	// Across every item, so the inputs of all the batch's transactions that spend one outpoint
 	// share one copy of its script (see oncePerIndex for which scripts).
 	var outputAt func(vout uint32) *bt.Output
@@ -2121,6 +2132,7 @@ func completeExternalItems(items []*batchOutpoint, parentTxID chainhash.Hash, ou
 			if item.answer.Err == nil {
 				item.answer.LanePosition = lane
 				item.answer.IsCoinbase = coinbase
+				item.answer.Unmined = unmined
 			}
 
 			item.complete(nil)
@@ -2722,10 +2734,11 @@ func (s *Store) sendGetBatch(batch []*batchGetItem) {
 // BlockHeights is read so external parents can be reconstructed with the era-aware unspendable rule
 // keyed to their creation height, and so parent-output items can report it. With lane positions on
 // the parent's own lane position comes in the same read, for the validator to copy onto the child,
-// and its coinbase flag, for the lanes shadow (utxo.ParentOutput.IsCoinbase).
+// and its coinbase flag, for the lanes shadow (utxo.ParentOutput.IsCoinbase), and its unmined marker
+// (utxo.ParentOutput.Unmined).
 var (
 	outpointBins     = []fields.FieldName{fields.Outputs, fields.External, fields.BlockHeights}
-	outpointLaneBins = []fields.FieldName{fields.Outputs, fields.External, fields.BlockHeights, fields.LanePosition, fields.IsCoinbase}
+	outpointLaneBins = []fields.FieldName{fields.Outputs, fields.External, fields.BlockHeights, fields.LanePosition, fields.IsCoinbase, fields.UnminedSince}
 )
 
 // lanePositionFromBins is the record's own lane position, and whether it has a readable one. The

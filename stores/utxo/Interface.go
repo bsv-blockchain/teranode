@@ -690,6 +690,10 @@ type ParentOutput struct {
 	// only. The stores that give positions fill it: utxoset and Aerospike with lane positions on,
 	// SQL always. It is false otherwise, so it must not decide anything such as coinbase maturity.
 	IsCoinbase bool
+	// Unmined is whether the parent still carries its unmined marker: no block on the longest chain
+	// has mined it, though a fork block may have. utxoset and Aerospike fill it with lane positions
+	// on; it is false otherwise.
+	Unmined bool
 	// Err is set when this outpoint could not be answered; Status is then Unknown.
 	Err error
 }

@@ -551,9 +551,31 @@ func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) 
 		}
 	})
 
+	t.Run("strict, children of an unmined parent over the cap", func(t *testing.T) {
+		f := newCapFixture(t, true)
+		f.stp.RecordReloadCap(capTestTip, f.testCap(), nil)
+
+		child, fresh, none := capTxHash("child-of-capped"), capTxHash("child-of-fresh"), capTxHash("no-list")
+
+		require.Equal(t, []bool{true, false, false}, f.stp.HoldChildrenOfCappedParents(
+			[]subtreepkg.Node{{Hash: child}, {Hash: fresh}, {Hash: none}},
+			[][]uint64{{lane.None, capOverPosition}, {capFreshPosition}, nil}))
+		require.Nil(t, f.stp.HoldChildrenOfCappedParents([]subtreepkg.Node{{Hash: fresh}}, [][]uint64{{capFreshPosition}}), "none held")
+
+		f.stp.lockPendingCapDrops(t.Context())
+		require.True(t, f.store.isLocked(child), "held and locked")
+		require.False(t, f.store.isLocked(fresh))
+
+		grandchild := capTxHash("grandchild-of-capped")
+		require.Empty(t, f.filter(capTx{grandchild, child, capFreshPosition + 5}), "a child of a held child is kept out too")
+	})
+
 	t.Run("shadow, count only", func(t *testing.T) {
 		f := newCapFixture(t, false)
 		f.stp.RecordReloadCap(capTestTip, f.testCap(), nil)
+
+		require.Nil(t, f.stp.HoldChildrenOfCappedParents([]subtreepkg.Node{{Hash: capTxHash("child")}}, [][]uint64{{capOverPosition}}),
+			"nothing is held below strict lane input")
 
 		counted := promtestutil.ToFloat64(prometheusRunningCapArrivals.WithLabelValues(capArrivalOverCap, capArrivalCounted))
 		late := capTxHash("late")

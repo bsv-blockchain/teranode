@@ -118,6 +118,11 @@ type Interface interface {
 	// running_cap.go.
 	RecordReloadCap(tip uint32, c *lane.Cap, dropped []chainhash.Hash)
 
+	// HoldChildrenOfCappedParents keeps out of the pool, under strict lane input, each arriving
+	// transaction with a parent still unmined on the longest chain whose lane position is over the
+	// running cap, and returns which it held (nil for none). See running_cap.go.
+	HoldChildrenOfCappedParents(nodes []subtreepkg.Node, unminedParents [][]uint64) []bool
+
 	// Start starts the main processing goroutine for the SubtreeProcessor.
 	// This should be called after loading unmined transactions at startup to avoid race conditions.
 	// Uses sync.Once internally, so multiple calls are safe (only starts once).
