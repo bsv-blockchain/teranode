@@ -245,15 +245,17 @@ type SubtreeProcessor struct {
 	// The running cap (running_cap.go). laneCap is the newest cap read for a block the pool has sat
 	// on, nil at off and before the first read; laneCapRead reads it from the blockchain service, in
 	// the background (capReading, capReadWG), for capNextRead, and capGen discards a read that a
-	// reorg or reset has overtaken. capRoots is what the last block walk found over the cap, ready
-	// once its move committed. capNextRead, capRoots and capRootsReady are processor goroutine only.
+	// reorg or reset has overtaken; capMu orders a publish against a reorg's or reset's clear.
+	// capRoots is what the last block walk found over the cap, ready once its move committed;
+	// capRoots and capRootsReady are processor goroutine only.
 	// capDropped holds the hashes the cap dropped, and capPendingLock how many of them are not
 	// locked yet, both guarded by droppedMu.
 	laneCap         atomic.Pointer[laneCapView]
 	laneCapRead     func(ctx context.Context, target *chainhash.Hash, height uint32) (*lane.Cap, error)
-	capNextRead     *capReadRequest
+	capNextRead     atomic.Pointer[capReadRequest]
 	capReading      atomic.Bool
 	capReadWG       sync.WaitGroup
+	capMu           sync.Mutex
 	capGen          atomic.Uint64
 	capRoots        []chainhash.Hash
 	capRootsReady   bool

@@ -5,6 +5,7 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/services/blockassembly/subtreeprocessor"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/util/lane"
 )
@@ -17,7 +18,7 @@ import (
 // input the reload therefore judges each record by its lane position against the cap for its
 // target, block assembly's current block: a record below its lane's cap grant, and a record that
 // spends one the reload skipped, is skipped, left locked, locked when it is not, and kept as
-// dropped (subtreeprocessor.RecordReloadCapDrops). A failed lock or cap read fails the reload, which
+// dropped (subtreeprocessor.RecordReloadCap). A failed lock or cap read fails the reload, which
 // is retried. At utxostore_laneMigration shadow before the historical conversion the reload loads as
 // today and only counts what it would skip.
 
@@ -72,6 +73,11 @@ func (b *BlockAssembler) newReloadCap(ctx context.Context) (*reloadCap, error) {
 		b.logger.Warnf("[loadUnminedTransactions] reading the running cap for height %d: %v; the reload counts nothing over it", height-retention, err)
 
 		return nil, nil
+	}
+
+	// An unknown lane caps nothing, so its records over the cap would be loaded and unlocked.
+	if strict && len(c.Unknown) != 0 {
+		return nil, errors.NewProcessingError("[loadUnminedTransactions] the running cap for height %d has unknown lanes %v", height-retention, c.Unknown)
 	}
 
 	r := &reloadCap{strict: strict, height: height, laneCap: c}
@@ -259,11 +265,21 @@ func (b *BlockAssembler) finishReloadCap(ctx context.Context, r *reloadCap) erro
 	}
 
 	if len(r.toLock) > 0 {
-		if err := b.utxoStore.SetLocked(ctx, r.toLock, true); err != nil {
+		// one the longest chain mined as the lock landed is unlocked and not kept as dropped
+		mined, err := subtreeprocessor.LockUnlessMined(ctx, b.utxoStore, r.toLock)
+		if err == nil && len(mined) != 0 {
+			err = b.utxoStore.SetLocked(ctx, mined, false)
+		}
+
+		if err != nil {
 			return errors.NewProcessingError("[loadUnminedTransactions] locking %d records the running cap skips", len(r.toLock), err)
 		}
 
-		prometheusReloadCap.WithLabelValues(reloadCapLocked, reloadCapSkipped).Add(float64(len(r.toLock)))
+		for _, hash := range mined {
+			delete(r.skipped, hash)
+		}
+
+		prometheusReloadCap.WithLabelValues(reloadCapLocked, reloadCapSkipped).Add(float64(len(r.toLock) - len(mined)))
 	}
 
 	hashes := make([]chainhash.Hash, 0, len(r.skipped))
