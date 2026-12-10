@@ -15,8 +15,10 @@ import (
 func TestDiskSeen(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "seen")
 
-	_, err := OpenDiskSeen(dir, 0)
-	require.ErrorContains(t, err, "at least 1 MiB")
+	for _, bad := range []int{0, maxSeenCacheMiB + 1} {
+		_, err := OpenDiskSeen(dir, bad)
+		require.ErrorContains(t, err, "must be 1 to", "cache of %d MiB", bad)
+	}
 
 	s, err := OpenDiskSeen(dir, ScratchCacheMiB)
 	require.NoError(t, err)
@@ -42,6 +44,32 @@ func TestDiskSeen(t *testing.T) {
 
 	_, err = os.Stat(dir)
 	require.True(t, os.IsNotExist(err), "Close removes the directory")
+}
+
+// The default cache holds blocks beside the memtables pebble reserves from it: reading back flushed
+// additions leaves them in the cache, not read from disk again.
+func TestDiskSeenCachesBlocks(t *testing.T) {
+	s, err := OpenDiskSeen(filepath.Join(t.TempDir(), "seen"), ScratchCacheMiB)
+	require.NoError(t, err)
+
+	n := 2 * diskSeenBatch
+	for i := range n {
+		_, err = s.Add(chainhash.HashH([]byte(strconv.Itoa(i))))
+		require.NoError(t, err)
+	}
+
+	require.NoError(t, s.db.Flush())
+
+	for i := range n {
+		dup, err := s.Add(chainhash.HashH([]byte(strconv.Itoa(i))))
+		require.NoError(t, err)
+		require.True(t, dup)
+	}
+
+	cache := s.db.Metrics().BlockCache
+	require.Greater(t, cache.Size, int64(1<<20), "the cache holds the blocks read")
+	require.Greater(t, cache.Hits, cache.Misses, "most lookups find their block in the cache")
+	require.NoError(t, s.Close())
 }
 
 // TestDiskSeenCost measures DiskSeen at TERANODE_LANE_SEEN_COST random txids, to size a mainnet numbering:

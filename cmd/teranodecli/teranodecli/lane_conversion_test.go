@@ -686,8 +686,10 @@ func TestLaneConversionExecuteChecksItsFlags(t *testing.T) {
 	require.ErrorContains(t, execute([]string{"x"}), "takes no arguments")
 	require.ErrorContains(t, execute(nil), "needs --manifest")
 
-	require.NoError(t, fs.Parse([]string{"--dry-run", "--seen-cache-mib", "0"}))
-	require.ErrorContains(t, execute(nil), "--seen-cache-mib must be at least 1")
+	for _, bad := range []string{"0", "1048577"} {
+		require.NoError(t, fs.Parse([]string{"--dry-run", "--seen-cache-mib", bad}))
+		require.ErrorContains(t, execute(nil), "must be 1 to 1048576 MiB", bad)
+	}
 	require.NoError(t, fs.Parse([]string{"--seen-cache-mib", "64"}))
 
 	restoreScan := pickLaneAuditScan

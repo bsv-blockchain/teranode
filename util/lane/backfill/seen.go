@@ -21,6 +21,16 @@ const ScratchCacheMiB = 64
 // scratchCompactions is how many compactions a scratch database may run at once.
 const scratchCompactions = 4
 
+// scratchMemTable is the size of a scratch database's memtable, and scratchMemTables how many it
+// may hold at once: pebble's limit before it stalls writes, plus one it keeps for reuse. Pebble
+// reserves each live memtable's size from the block cache, so openScratchDB adds the most they can
+// take to the cache it is asked for: blocks get at least that size, and more while fewer memtables
+// are live. Without it a 64 MiB cache holds no block at all.
+const (
+	scratchMemTable  = 64 << 20
+	scratchMemTables = 3
+)
+
 // DiskSeen is a Seen kept in a pebble database of its own, for a numbering whose transactions do
 // not fit in memory. It keeps no log: a crash loses it, and each Number needs an empty one anyway.
 type DiskSeen struct {
@@ -30,11 +40,23 @@ type DiskSeen struct {
 	dir     string
 }
 
+// maxSeenCacheMiB is the largest block cache, 1 TiB, a DiskSeen accepts.
+const maxSeenCacheMiB = 1 << 20
+
+// CheckSeenCacheMiB refuses a DiskSeen block cache below 1 MiB or above 1 TiB.
+func CheckSeenCacheMiB(cacheMiB int) error {
+	if cacheMiB < 1 || cacheMiB > maxSeenCacheMiB {
+		return errors.NewInvalidArgumentError("the placed transactions' cache must be 1 to %d MiB, got %d", maxSeenCacheMiB, cacheMiB)
+	}
+
+	return nil
+}
+
 // OpenDiskSeen creates an empty DiskSeen in dir, which must not exist, with a block cache of
 // cacheMiB MiB. Close removes dir.
 func OpenDiskSeen(dir string, cacheMiB int) (*DiskSeen, error) {
-	if cacheMiB < 1 {
-		return nil, errors.NewInvalidArgumentError("the placed transactions' cache must be at least 1 MiB, got %d", cacheMiB)
+	if err := CheckSeenCacheMiB(cacheMiB); err != nil {
+		return nil, err
 	}
 
 	db, err := openScratchDB(dir, nil, int64(cacheMiB)<<20)
@@ -87,10 +109,13 @@ func openScratchDB(dir string, merger *pebble.Merger, cacheBytes int64) (*pebble
 		return nil, errors.NewProcessingError("%s already exists; the conversion builds its scratch data in a new directory", dir)
 	}
 
-	cache := pebble.NewCache(cacheBytes)
+	cache := pebble.NewCache(cacheBytes + scratchMemTables*scratchMemTable)
 	defer cache.Unref()
 
-	opts := &pebble.Options{Cache: cache, DisableWAL: true, MemTableSize: 64 << 20, Merger: merger, Logger: quietLogger{}}
+	opts := &pebble.Options{
+		Cache: cache, DisableWAL: true, MemTableSize: scratchMemTable, MemTableStopWritesThreshold: scratchMemTables - 1,
+		Merger: merger, Logger: quietLogger{},
+	}
 	// Up to four compactions at once, against pebble's default of one: a lookup checks every
 	// level 0 table, so a backlog there slows every Add.
 	opts.CompactionConcurrencyRange = func() (int, int) { return 1, scratchCompactions }
