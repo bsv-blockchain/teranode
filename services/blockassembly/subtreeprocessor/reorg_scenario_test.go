@@ -18,6 +18,7 @@ import (
 	"github.com/bsv-blockchain/teranode/settings"
 	blockchainoptions "github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/util/testutil/blobfault"
 	"github.com/stretchr/testify/require"
 )
 
@@ -1295,17 +1296,6 @@ func TestReorgScenario_AwaitedStore_StoresBeforeTheMarksAndAnnouncesAfter(t *tes
 
 	require.NoError(t, sc.run(t))
 
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	require.NotEmpty(t, r.awaited, "the reorg waits for the stores of the subtrees it built")
-
-	for _, marks := range r.awaited {
-		require.Zero(t, marks, "every awaited store is sent before the first longest-chain mark")
-	}
-
-	r.mu.Unlock()
-
 	// nothing waits for the announcing send, so the listener may take it after the reorg returns
 	require.Eventually(t, func() bool {
 		r.mu.Lock()
@@ -1314,9 +1304,19 @@ func TestReorgScenario_AwaitedStore_StoresBeforeTheMarksAndAnnouncesAfter(t *tes
 		return len(r.announced) > 0
 	}, 5*time.Second, 10*time.Millisecond, "the reorg announces its subtrees")
 
+	// Copy under the lock and assert outside it: a failed require must not leave r.mu held.
 	r.mu.Lock()
+	awaited := slices.Clone(r.awaited)
+	announced := slices.Clone(r.announced)
+	r.mu.Unlock()
 
-	for _, marks := range r.announced {
+	require.NotEmpty(t, awaited, "the reorg waits for the stores of the subtrees it built")
+
+	for _, marks := range awaited {
+		require.Zero(t, marks, "every awaited store is sent before the first longest-chain mark")
+	}
+
+	for _, marks := range announced {
 		require.Positive(t, marks, "nothing is announced before the marks")
 	}
 }
@@ -1360,17 +1360,68 @@ func TestReorgScenario_AwaitedStore_StoreThatDoesNotFinishInTimeFailsTheReorg(t 
 // At deadline 0 no request carries a Result, so a write that failed and went to the retry path is
 // invisible to the reorg, as on main: the wait is on ErrChan, which such a write answers with nil.
 func TestReorgScenario_AwaitedStore_NoDeadlineWaitsOnErrChanAsBefore(t *testing.T) {
-	sc, r, _ := newAwaitedStoreScenario(t, 0, failAwaited)
+	// Every subtree write really fails, in a blobfault store over the scenario's blob store. Like
+	// the store's retry path, the consumer answers a Result request with the failure and ErrChan with nil.
+	var (
+		failures atomic.Int32
+		once     sync.Once
+		fault    *blobfault.Store
+		built    atomic.Pointer[reorgScenario]
+	)
+
+	failingWrites := func(req NewSubtreeRequest) {
+		// a request sent while the scenario is built, before it is published, is only answered
+		owner := built.Load()
+		if owner == nil {
+			answerStored(req)
+
+			return
+		}
+
+		once.Do(func() {
+			fault = blobfault.New(owner.blobStore)
+			fault.OnSetAny(fileformat.FileTypeSubtree, blobfault.Rule{FailTimes: blobfault.Always})
+		})
+
+		serialized, err := req.Subtree.Serialize()
+		if err != nil {
+			t.Error(err) // not require: this is not the test goroutine
+			answerStored(req)
+
+			return
+		}
+
+		if err = fault.Set(t.Context(), req.Subtree.RootHash()[:], fileformat.FileTypeSubtree, serialized); err == nil {
+			answerStored(req)
+			return
+		}
+
+		failures.Add(1)
+
+		if req.Result != nil {
+			req.Result <- StoreResult{Err: err}
+		}
+
+		if req.ErrChan != nil {
+			req.ErrChan <- nil
+		}
+	}
+
+	sc, r, _ := newAwaitedStoreScenario(t, 0, failingWrites)
+	built.Store(sc)
 
 	require.NoError(t, sc.run(t))
+	require.Positive(t, failures.Load(), "the subtree writes failed")
 	require.Positive(t, sc.utxo.markCount(true)+sc.utxo.markCount(false))
 
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	awaited := slices.Clone(r.awaited)
+	announced := slices.Clone(r.announced)
+	r.mu.Unlock()
 
-	require.Empty(t, r.awaited, "with the deadline at 0 the reorg waits on ErrChan as before")
+	require.Empty(t, awaited, "with the deadline at 0 the reorg waits on ErrChan as before")
 
-	for _, marks := range r.announced {
+	for _, marks := range announced {
 		require.Positive(t, marks, "nothing is announced before the marks")
 	}
 }
