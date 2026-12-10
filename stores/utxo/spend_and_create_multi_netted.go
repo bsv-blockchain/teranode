@@ -62,8 +62,9 @@ type UnfinishedListWriter interface {
 	// ReleaseUnfinished deletes tx's unfinished record after reversing every spend it owns, as main
 	// leaves a transaction refused for anything but a double spend: with no record. It marks the
 	// record conflicting first, so no finish lands, and releases each unfinished record that spends
-	// one of its outputs. released is false when the record is finished. A record another kind of
-	// create holds answers ErrTxCreating.
+	// one of its outputs. A record with an unfinished parent is settled as conflicting instead, since
+	// that parent's list may still write a claim naming it. released is false when the record is
+	// finished. A record another kind of create holds answers ErrTxCreating.
 	ReleaseUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash.Hash) (released bool, err error)
 }
 

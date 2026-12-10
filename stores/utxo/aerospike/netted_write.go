@@ -493,8 +493,10 @@ func (s *Store) SettleUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash.
 //     added it;
 //  5. the delete, filtered on the record being unfinished and conflicting.
 //
-// released is false when the record is finished: another writer finished it first, or a settle
-// did. A record another kind of create holds answers ErrTxCreating and is left as it is.
+// A record with a parent that is itself unfinished is settled as conflicting instead (SettleUnfinished):
+// that parent's list may still write a claim naming it. released is false when the record is
+// finished: another writer finished it first, or a settle did. A record another kind of create
+// holds answers ErrTxCreating and is left as it is.
 func (s *Store) ReleaseUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash.Hash) (released bool, err error) {
 	return s.releaseUnfinished(ctx, tx, txid, nil)
 }
@@ -514,6 +516,17 @@ func (s *Store) releaseUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash
 		return false, nil
 	case !state.listShape:
 		return false, errNotListRecord(txid)
+	}
+
+	// A list whose parent of txid is still unfinished may yet write a claim naming txid, which must
+	// never name a deleted record: txid is settled as conflicting instead, as for a late claim.
+	pending, err := s.unfinishedParent(ctx, tx, parent)
+	if err != nil {
+		return false, err
+	}
+
+	if pending {
+		return s.SettleUnfinished(ctx, tx, txid)
 	}
 
 	spends, err := s.settleSpends(tx)
@@ -645,6 +658,51 @@ func (s *Store) releaseChildren(ctx context.Context, txid chainhash.Hash) error 
 	}
 
 	return nil
+}
+
+// unfinishedParent reports whether a parent of tx other than skip is an unfinished record.
+func (s *Store) unfinishedParent(ctx context.Context, tx *bt.Tx, skip *chainhash.Hash) (bool, error) {
+	seen := make(map[chainhash.Hash]struct{}, len(tx.Inputs))
+	records := make([]aerospike.BatchRecordIfc, 0, len(tx.Inputs))
+	bins := []string{fields.Creating.String(), fields.TotalExtraRecs.String(), fields.External.String()}
+
+	for _, input := range tx.Inputs {
+		parent := *input.PreviousTxIDChainHash()
+		if _, ok := seen[parent]; ok || (skip != nil && parent.IsEqual(skip)) {
+			continue
+		}
+
+		seen[parent] = struct{}{}
+
+		key, err := aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySource(&parent, 0, s.utxoBatchSize))
+		if err != nil {
+			return false, errors.NewProcessingError("[ReleaseUnfinished] key for %s", parent, err)
+		}
+
+		records = append(records, aerospike.NewBatchRead(nil, key, bins))
+	}
+
+	if len(records) == 0 {
+		return false, nil
+	}
+
+	batchErr := s.batchOperate(boundedBatchPolicy(ctx, util.GetAerospikeBatchPolicy(s.settings)), records)
+
+	for _, record := range records {
+		rec := record.BatchRec()
+
+		switch {
+		case rec.Err != nil && rec.Err.Matches(types.KEY_NOT_FOUND_ERROR):
+		case rec.Err != nil:
+			return false, errors.NewStorageError("[ReleaseUnfinished] reading a parent of %s failed", tx.TxIDChainHash(), rec.Err)
+		case rec.Record == nil:
+			return false, errors.NewStorageError("[ReleaseUnfinished] reading a parent of %s failed", tx.TxIDChainHash(), batchErr)
+		case unfinishedShape(rec.Record.Bins):
+			return true, nil
+		}
+	}
+
+	return false, nil
 }
 
 // parentRemovals lists txid's entry in the conflicting children of each of tx's parents.

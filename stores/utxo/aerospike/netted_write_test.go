@@ -2381,6 +2381,45 @@ func TestReleaseUnfinished(t *testing.T) {
 		requireReleased(t, client, store, s)
 	})
 
+	t.Run("a record whose parent is unfinished is settled, so a late claim names a record", func(t *testing.T) {
+		client, store := newNettedStore(t)
+		ctx := context.Background()
+
+		y := nettedOutside(t, 0x7c000500)
+		_, _, err := store.SpendAndCreate(ctx, y, height-1, utxostore.WithCreateOnly())
+		require.NoError(t, err)
+
+		w := tests.BuildMultiWorkload(t, 0x7c, 1, 1)
+		w.StoreRoots(t, store, height-1)
+
+		parent := w.Txs[0]
+		tx := nettedSpendOutput(t, parent, 0)
+		tx.LockTime = 0x7c000501
+		nettedAddInput(t, tx, y, 0)
+
+		// Another list's P and T, unfinished, before it writes T's claim on P.
+		for _, unfinished := range []*bt.Tx{parent, tx} {
+			_, err := store.CreateUnfinished(ctx, unfinished, height)
+			require.NoError(t, err)
+		}
+
+		_, err = store.SpendInputs(ctx, tx, height, lane.None, []bool{false, true}, utxostore.IgnoreFlags{IgnoreLocked: true})
+		require.NoError(t, err)
+
+		released, err := utxostore.ReleaseRefusedUnfinished(ctx, store, tx)
+		require.NoError(t, err)
+		require.True(t, released)
+		requireUnspent(t, store, y, 0)
+
+		raw := readRaw(t, client, store, tx.TxIDChainHash())
+		require.True(t, raw.Exists, "T is kept while its parent is unfinished")
+		require.False(t, raw.Creating)
+
+		md, err := store.Get(ctx, tx.TxIDChainHash(), fields.Conflicting)
+		require.NoError(t, err)
+		require.True(t, md.Conflicting)
+	})
+
 	t.Run("a record another writer finished before the mark is kept", func(t *testing.T) {
 		client, store := newNettedStore(t)
 		ctx := context.Background()
