@@ -1304,7 +1304,7 @@ func TestSendSubtreeNotification(t *testing.T) {
 
 		mockClient.AssertExpectations(t)
 	})
-	// A node far behind its peers must not announce subtrees: they hold transactions the peers
+	// A node far behind its peers must not announce subtrees: they can hold transactions the peers
 	// have already mined, and a peer that has pruned their records takes them back in as unmined.
 	t.Run("lag gate", func(t *testing.T) {
 		const tip = uint32(411)
@@ -1360,7 +1360,7 @@ func TestSendSubtreeNotification(t *testing.T) {
 			{name: "legacy peer ahead", registry: registryWith(testPeer{height: tip + 40, connected: true, legacy: true}), announces: true},
 			{name: "no peers", registry: registryWith(), announces: true},
 			{name: "no registry", registry: func(*testing.T) blockchain.PeerRegistryClientI { return nil }, announces: true},
-			{name: "registry read fails", registry: func(*testing.T) blockchain.PeerRegistryClientI { return failingPeerRegistry{} }, announces: true},
+			{name: "registry read fails", registry: func(*testing.T) blockchain.PeerRegistryClientI { return &failingPeerRegistry{} }, announces: true},
 			{name: "no tip yet", registry: registryWith(ahead), noTip: true, announces: true},
 		}
 
@@ -1422,15 +1422,45 @@ func TestSendSubtreeNotification(t *testing.T) {
 			server.sendSubtreeNotification(context.Background(), *subtree.RootHash())
 			mockClient.AssertNumberOfCalls(t, "SendNotification", 1)
 		})
+
+		// A failed registry read is held for the check interval too, so a broken registry is not
+		// read again on every announcement.
+		t.Run("holds a failed read for the interval", func(t *testing.T) {
+			interval := subtreeAnnounceLagCheckInterval
+			t.Cleanup(func() { subtreeAnnounceLagCheckInterval = interval })
+
+			subtreeAnnounceLagCheckInterval = time.Hour
+
+			server, _, subtree, _ := setup(t)
+			server.blockAssembler.setBestBlockHeader(&model.BlockHeader{HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{}}, tip)
+
+			registry := &failingPeerRegistry{}
+			WithPeerRegistry(registry)(server)
+
+			mockClient := &blockchain.Mock{}
+			mockClient.On("IsFSMCurrentState", mock.Anything, mock.Anything).Return(true, nil)
+			mockClient.On("SendNotification", mock.Anything, mock.Anything).Return(nil)
+			server.blockchainClient = mockClient
+
+			server.sendSubtreeNotification(context.Background(), *subtree.RootHash())
+			server.sendSubtreeNotification(context.Background(), *subtree.RootHash())
+
+			mockClient.AssertNumberOfCalls(t, "SendNotification", 2)
+			require.Equal(t, 1, registry.reads)
+		})
 	})
 }
 
-// failingPeerRegistry is a peer registry whose peer list cannot be read.
+// failingPeerRegistry is a peer registry whose peer list cannot be read. It counts the reads.
 type failingPeerRegistry struct {
 	blockchain.PeerRegistryClientI
+
+	reads int
 }
 
-func (failingPeerRegistry) ListPeers(context.Context, *blockchain_api.TransportType, float64, uint32, bool, bool) ([]*blockchain.PeerInfo, error) {
+func (r *failingPeerRegistry) ListPeers(context.Context, *blockchain_api.TransportType, float64, uint32, bool, bool) ([]*blockchain.PeerInfo, error) {
+	r.reads++
+
 	return nil, errors.NewServiceError("peer registry unreachable")
 }
 

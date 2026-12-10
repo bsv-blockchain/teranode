@@ -1174,7 +1174,7 @@ func (ba *BlockAssembly) sendSubtreeNotification(ctx context.Context, subtreeHas
 }
 
 // subtreeAnnounceMaxLag is how many blocks block assembly's tip may sit below its peers and
-// still announce subtrees. Further behind, its subtrees hold transactions the network has already
+// still announce subtrees. Further behind, its subtrees can hold transactions the network has already
 // mined, and a peer that has pruned their records takes them back in as unmined. Such a node
 // cannot mine a block on the network's tip anyway.
 const subtreeAnnounceMaxLag = 3
