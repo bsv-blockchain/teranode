@@ -174,16 +174,10 @@ func AuditLaneCoverage(ctx context.Context, pool *pgxpool.Pool, chain *audit.Cha
 // counted against the distinct parents its tx_inpoints lists; the first rows samples allows have
 // each entry checked against the parent's own position as well.
 func auditRecordTable(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tally, samples *audit.Sampler, number *backfill.IndexWriter, table, blocks string, progress func(string, int64)) (int64, error) {
-	// An identity row names no block of its own; a containment or preserved row names one, at the
-	// height it was mined at, which numbering reads for a seed's block ID 0.
+	// An identity row names no block of its own; a containment or preserved row names one.
 	identity := table == "tx_ident"
 
-	height := "r.mined_height"
-	if identity {
-		height = "0"
-	}
-
-	rows, err := pool.Query(ctx, `SELECT `+blocks+`, r.flags, r.lane_position, r.parent_lane_positions, r.txid, r.tx_inpoints, `+height+` FROM `+table+` r`)
+	rows, err := pool.Query(ctx, `SELECT `+blocks+`, r.flags, r.lane_position, r.parent_lane_positions, r.txid, r.tx_inpoints FROM `+table+` r`)
 	if err != nil {
 		return 0, errors.NewStorageError("[utxoset] read %s", table, err)
 	}
@@ -202,16 +196,15 @@ func auditRecordTable(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tall
 
 	for rows.Next() {
 		var (
-			blockIDs    []int32
-			flags       int16
-			own         *int64
-			parents     []byte
-			txid        []byte
-			inpoints    []byte
-			minedHeight int32
+			blockIDs []int32
+			flags    int16
+			own      *int64
+			parents  []byte
+			txid     []byte
+			inpoints []byte
 		)
 
-		if err = rows.Scan(&blockIDs, &flags, &own, &parents, &txid, &inpoints, &minedHeight); err != nil {
+		if err = rows.Scan(&blockIDs, &flags, &own, &parents, &txid, &inpoints); err != nil {
 			return n, errors.NewStorageError("[utxoset] read a %s row", table, err)
 		}
 
@@ -239,7 +232,7 @@ func auditRecordTable(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tall
 		if number != nil {
 			c := backfill.Copy{Identity: identity, Coinbase: coinbase, Own: record.Own}
 			if !identity && len(record.BlockIDs) == 1 {
-				c.Mined, c.BlockID, c.Height = true, record.BlockIDs[0], uint32(minedHeight) //nolint:gosec // heights are stored from uint32
+				c.Mined, c.BlockID = true, record.BlockIDs[0]
 			}
 
 			if err = addCopy(number, txid, c); err != nil {
