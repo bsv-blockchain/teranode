@@ -556,14 +556,14 @@ func TestLaneGatePrunesOnAerospike(t *testing.T) {
 		require.False(t, exists, name)
 	}
 
-	for name, key := range map[string]*aerospike.Key{"kept master": keptMaster, "its page": keptPage} {
-		exists, eerr := client.Exists(nil, key)
+	// The master's write bumps its version; its page takes the version the query read, none, so 0.
+	for name, want := range map[*aerospike.Key][2]int{keptMaster: {5 + 288, 1}, keptPage: {5 + 288, 0}} {
+		exists, eerr := client.Exists(nil, name)
 		require.NoError(t, eerr)
-		require.True(t, exists, name)
+		require.True(t, exists)
 
-		dah, version := dahOf(t, client, key)
-		require.Equal(t, 5+288, dah, name)
-		require.Equal(t, 1, version, name)
+		dah, version := dahOf(t, client, name)
+		require.Equal(t, want, [2]int{dah, version})
 	}
 
 	require.Equal(t, pushed+1, lanePushbacks(t, lanereader.ReasonSpenderUnmined, lanereader.PushbackPushed))
@@ -574,38 +574,69 @@ func TestLaneGatePrunesOnAerospike(t *testing.T) {
 	require.Zero(t, n)
 }
 
-// A push-back applies only while the delete height the query read is still due: an unspend that
-// cleared it, or a spend that set a later one, between the query and the push-back wins, on the
-// master and its page; an unspend after the push-back clears the pushed height.
+// A push-back applies only while the master's delete height and version are as the query read them,
+// and its page ends with its master's delete height: an unspend, a new spend or a re-stamp between the
+// query and the push-back wins, and a store's page write still on its way cannot lower a pushed page.
 func TestLaneGatePushBackRacesAnUnspend(t *testing.T) {
 	service, client, put := gateOnAerospike(t)
 
 	dahBin, versionBin := fields.DeleteAtHeight.String(), fields.DAHVersion.String()
 
-	// As the store's writers do: each write of a master's delete height bumps its version, and its
-	// page takes the same height.
-	setDAH := func(master, page *aerospike.Key, dah interface{}) {
-		_, err := client.Operate(nil, master, aerospike.PutOp(aerospike.NewBin(dahBin, dah)), aerospike.AddOp(aerospike.NewBin(versionBin, 1)))
+	// A store write of a master's delete height: the master, bumping its version, then its page with
+	// that version, refused by a page holding it or a later one.
+	masterWrite := func(master *aerospike.Key, dah interface{}) int {
+		rec, err := client.Operate(nil, master, aerospike.PutOp(aerospike.NewBin(dahBin, dah)), aerospike.AddOp(aerospike.NewBin(versionBin, 1)), aerospike.GetBinOp(versionBin))
 		require.NoError(t, err)
-		_, err = client.Operate(nil, page, aerospike.PutOp(aerospike.NewBin(dahBin, dah)))
-		require.NoError(t, err)
+
+		version, ok := readDAHVersion(rec.Bins[versionBin])
+		require.True(t, ok)
+
+		return int(version)
+	}
+	pageWrite := func(page *aerospike.Key, dah interface{}, version int) {
+		policy := aerospike.NewWritePolicy(0, 0)
+		policy.RecordExistsAction = aerospike.UPDATE_ONLY
+		policy.FilterExpression = versionedPageWritePolicy(int64(version)).FilterExpression
+
+		_, err := client.Operate(policy, page, aerospike.PutOp(aerospike.NewBin(dahBin, dah)), aerospike.PutOp(aerospike.NewBin(versionBin, version)))
+		require.True(t, err == nil || isFilteredOutErr(err), "%v", err)
+	}
+	storeWrite := func(master, page *aerospike.Key, dah interface{}) {
+		pageWrite(page, dah, masterWrite(master, dah))
 	}
 
 	for _, c := range []struct {
 		name string
-		// before runs between the query's read and the pruner, after once the pruner is done.
+		// version is the master's dahVer when the query reads it; before runs between the query's
+		// read and the pruner, after once the pruner is done.
+		version       int
 		before, after func(master, page *aerospike.Key)
-		dah, version  int
+		dah, pageDAH  int
+		masterVersion int
 		outcome       string
 	}{
-		{name: "unspend before the push-back", before: func(m, p *aerospike.Key) { setDAH(m, p, nil) }, dah: -1, version: 1, outcome: lanereader.PushbackChanged},
-		{name: "new spend before the push-back", before: func(m, p *aerospike.Key) { setDAH(m, p, 400) }, dah: 400, version: 1, outcome: lanereader.PushbackChanged},
-		{name: "unspend after the push-back", after: func(m, p *aerospike.Key) { setDAH(m, p, nil) }, dah: -1, version: 2, outcome: lanereader.PushbackPushed},
-		{name: "no race", dah: 5 + 288, version: 1, outcome: lanereader.PushbackPushed},
+		{name: "unspend before the push-back", before: func(m, p *aerospike.Key) { storeWrite(m, p, nil) },
+			dah: -1, pageDAH: -1, masterVersion: 1, outcome: lanereader.PushbackChanged},
+		{name: "new spend before the push-back", before: func(m, p *aerospike.Key) { storeWrite(m, p, 400) },
+			dah: 400, pageDAH: 400, masterVersion: 1, outcome: lanereader.PushbackChanged},
+		{name: "re-stamp and its page write before the push-back", before: func(m, p *aerospike.Key) { storeWrite(m, p, 5) },
+			dah: 5, pageDAH: 5, masterVersion: 1, outcome: lanereader.PushbackChanged},
+		{name: "re-stamp before the push-back, its page write after", before: func(m, _ *aerospike.Key) { masterWrite(m, 5) },
+			after: func(_, p *aerospike.Key) { pageWrite(p, 5, 1) }, dah: 5, pageDAH: 5, masterVersion: 1, outcome: lanereader.PushbackChanged},
+		{name: "a store page write of the version read lands after the push-back", version: 1,
+			after: func(_, p *aerospike.Key) { pageWrite(p, 5, 1) }, dah: 5 + 288, pageDAH: 5 + 288, masterVersion: 2, outcome: lanereader.PushbackPushed},
+		{name: "unspend after the push-back", after: func(m, p *aerospike.Key) { storeWrite(m, p, nil) },
+			dah: -1, pageDAH: -1, masterVersion: 2, outcome: lanereader.PushbackPushed},
+		{name: "no race", dah: 5 + 288, pageDAH: 5 + 288, masterVersion: 1, outcome: lanereader.PushbackPushed},
 	} {
 		t.Run(c.name, func(t *testing.T) {
-			key := put(c.name, 0, aerospike.BinMap{fields.TotalExtraRecs.String(): 1, fields.LanePosition.String(): int(lane.ToSigned(laneSettledParent)),
-				fields.SpentUtxos.String(): 1, fields.SpendingLanePositions.String(): slotPositions(laneShallow)})
+			bins := aerospike.BinMap{fields.TotalExtraRecs.String(): 1, fields.LanePosition.String(): int(lane.ToSigned(laneSettledParent)),
+				fields.SpentUtxos.String(): 1, fields.SpendingLanePositions.String(): slotPositions(laneShallow)}
+			if c.version > 0 {
+				bins[versionBin] = c.version
+			}
+
+			key := put(c.name, 0, bins)
 			page := put(c.name, 1, aerospike.BinMap{fields.SpentUtxos.String(): 0})
 
 			// The record as the delete-at-height query hands it over.
@@ -628,10 +659,10 @@ func TestLaneGatePushBackRacesAnUnspend(t *testing.T) {
 
 			dah, version := dahOf(t, client, key)
 			require.Equal(t, c.dah, dah)
-			require.Equal(t, c.version, version)
+			require.Equal(t, c.masterVersion, version)
 
 			pageDAH, _ := dahOf(t, client, page)
-			require.Equal(t, c.dah, pageDAH, "the page keeps its master's delete height")
+			require.Equal(t, c.pageDAH, pageDAH, "the page keeps its master's delete height")
 			require.Equal(t, outcomes+1, lanePushbacks(t, lanereader.ReasonSpenderShallow, c.outcome))
 		})
 	}

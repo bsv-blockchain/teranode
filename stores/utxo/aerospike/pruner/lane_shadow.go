@@ -28,8 +28,9 @@ import (
 // defensive mode, and deletes the rest in one batch per chunk. The lane rule is judged on the same
 // records after that delete batch, on the partition worker's judger goroutine (laneJudger), so no
 // delete batch waits on the judging. A batch that may delete a page (markDeleted) waits only for
-// readPages: its scan of the chunk for paged parents, their page keys, and the page read within
-// lanePageReadTimeout. Any other batch does not wait; run reads the pages after it. At shadow nothing
+// readPages: its scan of the chunk for paged parents, their page keys, and the page reads, each batch
+// of at most maxPageClearBatch keys within lanePageReadTimeout, so a chunk with more pages waits for
+// more than one. Any other batch does not wait; run reads the pages after it. At shadow nothing
 // acts on the lane rule's answer; it is counted beside today's decision, with the parents rows would
 // push back counted would_push (teranode_lane_pruner_pushbacks_total). The one write it makes is the slot check's repair of
 // a slot move its spender's record lists as owed (checkUnminedSlots), which deletes nothing.
@@ -38,7 +39,7 @@ import (
 // bin is the parent's position, and each spendLanePos entry, on the master or the page holding the
 // output, is its spender's (appendSlotPositions). The rule does not read the utxos bin: a record's
 // spentUtxos count says how many spenders its slots must name, so a shortfall is a spender with no
-// position. The pages a master names are read in one batch per chunk, only for the lane rule
+// position. The pages a master names are read in batches of at most maxPageClearBatch keys per chunk, only for the lane rule
 // (teranode_lane_pruner_extra_reads_total kind page). A page record returned with its master is not
 // judged again.
 //
@@ -112,8 +113,15 @@ func (s *Service) newLaneShadow(chunk []*aerospike.Result, height uint32) *laneS
 // laneQueryBins are the bins the lane rule needs beside today's: the parent's position and coinbase
 // flag, the slot positions and the spent output count.
 func (s *Service) laneQueryBins(binNames []string) []string {
-	return append(binNames, fields.LanePosition.String(), fields.SpendingLanePositions.String(), fields.IsCoinbase.String(),
+	binNames = append(binNames, fields.LanePosition.String(), fields.SpendingLanePositions.String(), fields.IsCoinbase.String(),
 		binSpentUtxos)
+
+	if s.laneGate {
+		// The version a push-back writes its pages with and checks its master against (pushBack).
+		binNames = append(binNames, fields.DAHVersion.String())
+	}
+
+	return binNames
 }
 
 // startLanePass starts a pruner pass's judging budget, and at rows and lanes its wait for the lane
