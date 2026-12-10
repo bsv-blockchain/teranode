@@ -351,8 +351,8 @@ func (x *SourceIndex) Resolve(ctx context.Context, chain MainChain, count func(O
 
 // Source returns the index as the source of a numbering at the given tip. It reads the suffix
 // into memory; the blocks are read as NumberStream asks for them.
-func (x *SourceIndex) Source(tipBlockID uint32, tipHash chainhash.Hash, chain MainChain) (StreamSource, error) {
-	suffix, err := x.suffix()
+func (x *SourceIndex) Source(ctx context.Context, tipBlockID uint32, tipHash chainhash.Hash, chain MainChain) (StreamSource, error) {
+	suffix, err := x.suffix(ctx)
 	if err != nil {
 		return StreamSource{}, err
 	}
@@ -364,7 +364,7 @@ func (x *SourceIndex) Source(tipBlockID uint32, tipHash chainhash.Hash, chain Ma
 func (x *SourceIndex) Number(ctx context.Context, m *Manifest, chain MainChain, seen Seen) (lane.ConversionSegment, error) {
 	h := m.Header()
 
-	src, err := x.Source(h.SourceTipBlockID, h.SourceTipHash, chain)
+	src, err := x.Source(ctx, h.SourceTipBlockID, h.SourceTipHash, chain)
 	if err != nil {
 		return lane.ConversionSegment{}, err
 	}
@@ -372,7 +372,7 @@ func (x *SourceIndex) Number(ctx context.Context, m *Manifest, chain MainChain, 
 	return NumberStream(ctx, m, src, IndexFacts{}, seen)
 }
 
-func (x *SourceIndex) suffix() ([]chainhash.Hash, error) {
+func (x *SourceIndex) suffix(ctx context.Context) ([]chainhash.Hash, error) {
 	it, err := x.db.NewIter(&pebble.IterOptions{LowerBound: []byte{suffixKeyPrefix}, UpperBound: []byte{suffixKeyPrefix + 1}})
 	if err != nil {
 		return nil, errors.NewStorageError("could not read the numbering index", err)
@@ -383,6 +383,10 @@ func (x *SourceIndex) suffix() ([]chainhash.Hash, error) {
 	var out []chainhash.Hash
 
 	for it.First(); it.Valid(); it.Next() {
+		if err = ctx.Err(); err != nil {
+			return nil, err
+		}
+
 		var txid chainhash.Hash
 
 		copy(txid[:], it.Key()[1:])

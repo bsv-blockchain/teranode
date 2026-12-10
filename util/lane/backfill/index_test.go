@@ -92,7 +92,7 @@ func openTestIndex(t *testing.T) *SourceIndex {
 func numberIndex(t *testing.T, x *SourceIndex, chain MainChain, path string) (*Manifest, error) {
 	t.Helper()
 
-	src, err := x.Source(testHeader().SourceTipBlockID, testHeader().SourceTipHash, chain)
+	src, err := x.Source(context.Background(), testHeader().SourceTipBlockID, testHeader().SourceTipHash, chain)
 	require.NoError(t, err)
 
 	m, err := CreateManifest(path, testHeader())
@@ -165,6 +165,12 @@ func TestSourceIndexOrdersBlocksSubtreesAndTxIDs(t *testing.T) {
 	suffix, _, err := m.SuffixTxIDs()
 	require.NoError(t, err)
 	require.Equal(t, []chainhash.Hash{h("unmined")}, suffix)
+
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err = x.Source(cancelled, testHeader().SourceTipBlockID, testHeader().SourceTipHash, judgeChain)
+	require.ErrorIs(t, err, context.Canceled, "reading the suffix stops at a cancel")
 }
 
 func compareHash(a, b chainhash.Hash) int {

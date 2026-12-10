@@ -252,6 +252,10 @@ func NumberStream(ctx context.Context, m *Manifest, src StreamSource, facts Fact
 		return lane.ConversionSegment{}, errors.NewProcessingError("manifest holds %d blocks, the source %d", len(written), count)
 	}
 
+	if err := ctx.Err(); err != nil {
+		return lane.ConversionSegment{}, err
+	}
+
 	suffix, err := SuffixOrder(src.Suffix, facts)
 	if err != nil {
 		return lane.ConversionSegment{}, err

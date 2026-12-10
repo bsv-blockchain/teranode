@@ -457,18 +457,35 @@ func TestNumberStreamRefusesALongerSourceAndPassesStreamErrors(t *testing.T) {
 	onlySuffix := src.Stream()
 	onlySuffix.Blocks = func(func(SourceBlock, error) bool) {}
 
-	cancelled, cancel := context.WithCancel(context.Background())
-	cancel()
+	for _, tc := range []struct {
+		name   string
+		suffix bool
+	}{{"cancelled while placing the suffix", true}, {"cancelled with nothing to number", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			stream := onlySuffix
+			stream.Suffix = []chainhash.Hash{h("F"), h("G"), h("H")}
+			if !tc.suffix {
+				stream.Suffix = nil
+			}
 
-	pending, err := CreateManifest(filepath.Join(t.TempDir(), "pending"), testHeader())
-	require.NoError(t, err)
+			ctx, cancel := context.WithCancel(context.Background())
+			seen := &cancellingSeen{cancel: cancel}
+			if !tc.suffix {
+				cancel()
+			}
 
-	defer func() { require.NoError(t, pending.Close()) }()
+			pending, err := CreateManifest(filepath.Join(t.TempDir(), "pending"), testHeader())
+			require.NoError(t, err)
 
-	_, err = NumberStream(cancelled, pending, onlySuffix, facts, MemorySeen{})
-	require.ErrorIs(t, err, context.Canceled)
-	require.False(t, pending.HasSuffix())
-	require.False(t, pending.Finished())
+			defer func() { require.NoError(t, pending.Close()) }()
+
+			_, err = NumberStream(ctx, pending, stream, facts, seen)
+			require.ErrorIs(t, err, context.Canceled)
+			require.Equal(t, map[bool]int{true: 1, false: 0}[tc.suffix], seen.adds, "placing stops at the cancel")
+			require.False(t, pending.HasSuffix())
+			require.False(t, pending.Finished())
+		})
+	}
 
 	// A manifest finished with an empty suffix, which writes no suffix record, refuses a source
 	// that now has one.
@@ -549,4 +566,22 @@ func TestBackfillImportsNothingLive(t *testing.T) {
 		// The UTXO store interface package itself, whose prefix the helper packages share.
 		require.NotEqual(t, "github.com/bsv-blockchain/teranode/stores/utxo", dep, "backfill depends on the UTXO store package")
 	}
+}
+
+// cancellingSeen cancels its context on the first Add and counts the Adds it receives.
+type cancellingSeen struct {
+	MemorySeen
+	cancel context.CancelFunc
+	adds   int
+}
+
+func (s *cancellingSeen) Add(txid chainhash.Hash) (bool, error) {
+	if s.MemorySeen == nil {
+		s.MemorySeen = MemorySeen{}
+	}
+
+	s.adds++
+	s.cancel()
+
+	return s.MemorySeen.Add(txid)
 }
