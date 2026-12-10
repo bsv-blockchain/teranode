@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/util/lane"
@@ -42,13 +43,31 @@ SELECT txid FROM tx_body_carry
  LIMIT $2`
 
 	// laneWindowIdentSQL reads the identity rows of one leaf's transactions: what a reload from the
-	// window reads for each one, its position, fee, size and parents. The leaf is a scalar and the
-	// txids an array, the shape identByTxidSQL measured.
+	// window reads for each one, its position, fee, size, parents and off_chain_since (the unmined
+	// marker). The leaf is a scalar and the txids an array, the shape identByTxidSQL measured.
 	laneWindowIdentSQL = `
-SELECT i.txid, i.lane_position, i.created_at, i.flags, i.fee, i.size_in_bytes, i.tx_inpoints
+SELECT i.txid, i.lane_position, i.created_at, i.flags, i.fee, i.size_in_bytes, i.tx_inpoints,
+       i.off_chain_since
   FROM tx_ident i
  WHERE i.leaf = $1::smallint
    AND i.txid = ANY($2::bytea[])`
+
+	// laneWindowIdentParentSQL is laneWindowIdentSQL also reading the child's copy of its parents'
+	// positions, on a database with that column (Store.laneParentColumn).
+	laneWindowIdentParentSQL = `
+SELECT i.txid, i.lane_position, i.created_at, i.flags, i.fee, i.size_in_bytes, i.tx_inpoints,
+       i.off_chain_since, i.parent_lane_positions
+  FROM tx_ident i
+ WHERE i.leaf = $1::smallint
+   AND i.txid = ANY($2::bytea[])`
+
+	// laneWindowBlockIDsSQL reads the blocks each of a page's wanted transactions is mined in, in the
+	// unmined scan's order (unminedSQL), for the reload's era filter. Through tx_mined's primary key.
+	laneWindowBlockIDsSQL = `
+SELECT m.txid, array_agg(m.block_id ORDER BY m.mined_height, m.block_id)
+  FROM tx_mined m
+ WHERE m.txid = ANY($1::bytea[])
+ GROUP BY m.txid`
 )
 
 // laneWindowRow is one tx_body or carry row of the window.
@@ -58,9 +77,10 @@ type laneWindowRow struct {
 
 var _ utxo.LaneWindowReader = (*Store)(nil)
 
-// ReadLaneWindow reads block assembly's restart window for its dry run at utxostore_laneMigration
-// shadow: every tx_body row created at or above w.FromHeight, then every tx_body_carry row, and
-// one tx_ident read per transaction. A row with no identity row is Missing. It needs lane_position on tx_ident.
+// ReadLaneWindow reads block assembly's restart window: every tx_body row created at or above
+// w.FromHeight, then every tx_body_carry row, and one tx_ident read per transaction. A row with no
+// identity row is Missing. A record w.Wants comes with its parents and the blocks it is mined in. It
+// needs lane_position on tx_ident.
 func (s *Store) ReadLaneWindow(ctx context.Context, w utxo.LaneWindow, fn func([]utxo.LaneWindowRecord) error) (utxo.LaneWindowStats, error) {
 	start := time.Now()
 
@@ -105,7 +125,7 @@ func (s *Store) ReadLaneWindow(ctx context.Context, w utxo.LaneWindow, fn func([
 
 		lastHeight, lastTxid = height, page[len(page)-1].txid[:]
 
-		if err = s.laneWindowJudge(ctx, page, &st, fn); err != nil {
+		if err = s.laneWindowJudge(ctx, page, w, &st, fn); err != nil {
 			return st, err
 		}
 
@@ -150,7 +170,7 @@ func (s *Store) ReadLaneWindow(ctx context.Context, w utxo.LaneWindow, fn func([
 
 		lastCarry = page[len(page)-1].txid[:]
 
-		if err = s.laneWindowJudge(ctx, page, &st, fn); err != nil {
+		if err = s.laneWindowJudge(ctx, page, w, &st, fn); err != nil {
 			return st, err
 		}
 
@@ -203,9 +223,9 @@ func (s *Store) laneWindowPage(ctx context.Context, page *[]laneWindowRow, st *u
 // laneWindowProbes bounds the identity reads of one page that run at once, one per leaf.
 const laneWindowProbes = 4
 
-// laneWindowJudge reads the identity rows of one page, one statement per leaf, and hands the page
-// to fn as records.
-func (s *Store) laneWindowJudge(ctx context.Context, page []laneWindowRow, st *utxo.LaneWindowStats, fn func([]utxo.LaneWindowRecord) error) error {
+// laneWindowJudge reads the identity rows of one page, one statement per leaf, then the blocks its
+// wanted transactions are mined in, and hands the page to fn as records.
+func (s *Store) laneWindowJudge(ctx context.Context, page []laneWindowRow, w utxo.LaneWindow, st *utxo.LaneWindowStats, fn func([]utxo.LaneWindowRecord) error) error {
 	var byLeaf [8][][]byte
 
 	for i := range page {
@@ -229,7 +249,7 @@ func (s *Store) laneWindowJudge(ctx context.Context, page []laneWindowRow, st *u
 		g.Go(func() error {
 			var err error
 
-			found[leaf], bytes[leaf], err = s.laneWindowIdent(gCtx, int16(leaf), txids) //nolint:gosec // a leaf is below 8
+			found[leaf], bytes[leaf], err = s.laneWindowIdent(gCtx, int16(leaf), txids, w) //nolint:gosec // a leaf is below 8
 
 			return err
 		})
@@ -245,13 +265,23 @@ func (s *Store) laneWindowJudge(ctx context.Context, page []laneWindowRow, st *u
 
 	batch := make([]utxo.LaneWindowRecord, 0, len(page))
 
+	var wanted [][]byte
+
 	for i := range page {
 		rec, ok := found[LeafFor(page[i].txid[:])][page[i].txid]
 		if !ok {
 			rec = utxo.LaneWindowRecord{Hash: page[i].txid, Missing: true}
 		}
 
+		if rec.Tx != nil && rec.Tx.TxInpoints != nil {
+			wanted = append(wanted, page[i].txid[:])
+		}
+
 		batch = append(batch, rec)
+	}
+
+	if err := s.laneWindowBlockIDs(ctx, wanted, batch, st); err != nil {
+		return err
 	}
 
 	st.Records += uint64(len(batch))
@@ -259,13 +289,69 @@ func (s *Store) laneWindowJudge(ctx context.Context, page []laneWindowRow, st *u
 	return fn(batch)
 }
 
-// laneWindowIdent reads the identity rows of one leaf's transactions, with the bytes read.
-func (s *Store) laneWindowIdent(ctx context.Context, leaf int16, txids [][]byte) (map[chainhash.Hash]utxo.LaneWindowRecord, uint64, error) {
+// laneWindowBlockIDs sets the block IDs of the page's wanted records, those whose parents were read.
+func (s *Store) laneWindowBlockIDs(ctx context.Context, wanted [][]byte, batch []utxo.LaneWindowRecord, st *utxo.LaneWindowStats) error {
+	if len(wanted) == 0 {
+		return nil
+	}
+
+	rows, err := s.pool.Query(ctx, laneWindowBlockIDsSQL, wanted)
+	if err != nil {
+		return errors.NewStorageError("[utxoset] read tx_mined for the restart window", err)
+	}
+
+	defer rows.Close()
+
+	ids := make(map[chainhash.Hash][]uint32)
+
+	for rows.Next() {
+		var (
+			txid     []byte
+			blockIDs []int32
+		)
+
+		if err = rows.Scan(&txid, &blockIDs); err != nil {
+			return errors.NewStorageError("[utxoset] scan tx_mined", err)
+		}
+
+		var hash chainhash.Hash
+		copy(hash[:], txid)
+
+		list := make([]uint32, len(blockIDs))
+		for i, id := range blockIDs {
+			list[i] = uint32(id) //nolint:gosec // a block id is never negative
+		}
+
+		ids[hash] = list
+		st.Bytes += uint64(len(txid)) + 4*uint64(len(blockIDs))
+	}
+
+	if err = rows.Err(); err != nil {
+		return errors.NewStorageError("[utxoset] read tx_mined for the restart window", err)
+	}
+
+	for i := range batch {
+		if tx := batch[i].Tx; tx != nil && tx.TxInpoints != nil {
+			tx.BlockIDs = ids[batch[i].Hash]
+		}
+	}
+
+	return nil
+}
+
+// laneWindowIdent reads the identity rows of one leaf's transactions, with the bytes read. A record
+// w wants, neither a conflict loser nor a coinbase, comes with its parents.
+func (s *Store) laneWindowIdent(ctx context.Context, leaf int16, txids [][]byte, w utxo.LaneWindow) (map[chainhash.Hash]utxo.LaneWindowRecord, uint64, error) {
 	found := make(map[chainhash.Hash]utxo.LaneWindowRecord, len(txids))
 
 	var n uint64
 
-	rows, err := s.pool.Query(ctx, laneWindowIdentSQL, leaf, txids)
+	query := laneWindowIdentSQL
+	if s.laneParentColumn {
+		query = laneWindowIdentParentSQL
+	}
+
+	rows, err := s.pool.Query(ctx, query, leaf, txids)
 	if err != nil {
 		return nil, 0, errors.NewStorageError("[utxoset] read tx_ident for the restart window", err)
 	}
@@ -274,16 +360,23 @@ func (s *Store) laneWindowIdent(ctx context.Context, leaf int16, txids [][]byte)
 
 	for rows.Next() {
 		var (
-			txid         []byte
-			lanePosition *int64
-			createdAt    *int64
-			flags        int16
-			fee          *int64
-			size         *int32
-			inpoints     []byte
+			txid          []byte
+			lanePosition  *int64
+			createdAt     *int64
+			flags         int16
+			fee           *int64
+			size          *int32
+			inpoints      []byte
+			offChainSince *int32
+			parentLanes   []byte
 		)
 
-		if err = rows.Scan(&txid, &lanePosition, &createdAt, &flags, &fee, &size, &inpoints); err != nil {
+		dest := []any{&txid, &lanePosition, &createdAt, &flags, &fee, &size, &inpoints, &offChainSince}
+		if s.laneParentColumn {
+			dest = append(dest, &parentLanes)
+		}
+
+		if err = rows.Scan(dest...); err != nil {
 			return nil, 0, errors.NewStorageError("[utxoset] scan tx_ident", err)
 		}
 
@@ -302,8 +395,12 @@ func (s *Store) laneWindowIdent(ctx context.Context, leaf int16, txids [][]byte)
 		rec.Conflicting = flags&FlagConflicting != 0
 		rec.Coinbase = flags&FlagCoinbase != 0
 
+		if rec.Tx, rec.ParentLanePositions, err = laneWindowTx(&rec, flags, fee, size, offChainSince, inpoints, parentLanes, w); err != nil {
+			return nil, 0, err
+		}
+
 		found[rec.Hash] = rec
-		n += uint64(len(txid)) + 8 + 8 + 2 + 8 + 4 + uint64(len(inpoints))
+		n += uint64(len(txid)) + 8 + 8 + 2 + 8 + 4 + 4 + uint64(len(inpoints)) + uint64(len(parentLanes))
 	}
 
 	if err = rows.Err(); err != nil {
@@ -311,4 +408,58 @@ func (s *Store) laneWindowIdent(ctx context.Context, leaf int16, txids [][]byte)
 	}
 
 	return found, n, nil
+}
+
+// laneWindowTx is what the unmined reload reads from one identity row, as the unmined scan builds it
+// (unminedIterator.Next), with the row's copy of its parents' positions. Its parents are parsed only
+// when w wants the record and it is neither a conflict loser nor a coinbase.
+func laneWindowTx(rec *utxo.LaneWindowRecord, flags int16, fee *int64, size *int32, offChainSince *int32, inpoints, parentLanes []byte,
+	w utxo.LaneWindow) (*utxo.UnminedTransaction, []uint64, error) {
+	tx := &utxo.UnminedTransaction{
+		Node:         &subtree.Node{Hash: rec.Hash},
+		Locked:       flags&FlagLocked != 0,
+		CreatedAt:    int(rec.CreatedAt),
+		LanePosition: rec.LanePosition,
+	}
+
+	if fee != nil {
+		tx.Node.Fee = uint64(*fee) //nolint:gosec // a fee is never negative
+	}
+
+	if size != nil {
+		tx.Node.SizeInBytes = uint64(*size) //nolint:gosec // a size is never negative
+	}
+
+	if offChainSince != nil {
+		tx.UnminedSince = int(*offChainSince)
+	}
+
+	var parents []uint64
+
+	if len(parentLanes) > 0 && len(parentLanes)%lane.PositionSize == 0 {
+		var err error
+		if parents, _, err = lane.ReadPositions(parentLanes, len(parentLanes)/lane.PositionSize); err != nil {
+			parents = nil
+		}
+	}
+
+	if rec.Conflicting || rec.Coinbase || (w.Wants != nil && !w.Wants(rec.LanePosition)) {
+		return tx, parents, nil
+	}
+
+	// An empty value is a coinbase's, as in unminedIterator.Next; never hand back nil.
+	ip := subtree.TxInpoints{}
+
+	if len(inpoints) > 0 {
+		parsed, err := subtree.NewTxInpointsFromBytes(inpoints)
+		if err != nil {
+			return nil, nil, errors.NewStorageError("[utxoset] inpoints of %s in the restart window", rec.Hash.String(), err)
+		}
+
+		ip = parsed
+	}
+
+	tx.TxInpoints = &ip
+
+	return tx, parents, nil
 }

@@ -31,6 +31,11 @@ func (m LaneMigration) Stamps() bool {
 	}
 }
 
+// ReadsRows reports whether readers judge mined state by the lane rows at this step: rows and lanes.
+func (m LaneMigration) ReadsRows() bool {
+	return m == LaneMigrationRows || m == LaneMigrationLanes
+}
+
 // LaneStrict reports whether this process refuses lane input that lacks a required lane position:
 // a txmeta message in the plain or own-only encoding, a cache entry without its own position, or an
 // authoritative read that comes back without one. It does at rows and lanes, and at shadow once the

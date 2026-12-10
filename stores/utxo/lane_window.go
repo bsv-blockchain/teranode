@@ -7,9 +7,11 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 )
 
-// LaneWindow is the stretch of records block assembly's restart dry run reads at
-// utxostore_laneMigration shadow: every record written since the window's start (the lanes design,
-// "Job two: block assembly's restart"). Each store reads it by what it can bound a read with.
+// LaneWindow is the stretch of records block assembly's restart reads: every record written since
+// the window's start (the lanes design, "Job two: block assembly's restart"). At
+// utxostore_laneMigration rows and lanes the reload loads the pool from it; at shadow the restart
+// dry run reads it beside today's reload and only counts. Each store reads it by what it can bound a
+// read with.
 type LaneWindow struct {
 	// From is the window's start: the cap time, when the blockchain database first stored a block at
 	// or above the cap height (lane.Cap.Time), or the cap grants' earliest hand-out when every one is
@@ -21,9 +23,21 @@ type LaneWindow struct {
 	// (lane.Cap.ScanHeight). utxoset reads every tx_body row created at or above FromHeight, and
 	// every row of tx_body_carry.
 	FromHeight uint32
+
+	// Wants reports, from a record's own lane position, whether the reload may load it, so the store
+	// reads what loading needs (its parents, and an external transaction's file) only for such a
+	// record. nil wants every record. It is not asked of a pagination record, a utxoset row with no
+	// identity row, a conflict loser or a coinbase, which no reload loads.
+	Wants func(position uint64) bool
+
+	// SkipMissingExternal returns an external record whose file the external store does not have as
+	// a Skip record carrying its hash, as utxo.MissingExternalSkipper's scan does, instead of failing
+	// the read. Only Aerospike has external records.
+	SkipMissingExternal bool
 }
 
-// LaneWindowRecord is one record a window read returned, with what the dry run judges it by.
+// LaneWindowRecord is one record a window read returned, with what the restart judges it by and,
+// in Tx, what a reload loads from it.
 type LaneWindowRecord struct {
 	Hash chainhash.Hash
 	// LanePosition is the record's own lane position, 0 for none.
@@ -42,6 +56,19 @@ type LaneWindowRecord struct {
 	Missing bool
 	// NotMaster is a record that is not a transaction's own: an Aerospike pagination record.
 	NotMaster bool
+
+	// Tx is the record as the unmined reload reads it, nil for a NotMaster or Missing record: its hash,
+	// fee and size, creation time, lock flag, unmined_since (utxoset's off_chain_since), block IDs and
+	// lane position. Its parents (TxInpoints) are read only when LaneWindow.Wants wants it and it is
+	// neither a conflict loser nor a coinbase; otherwise TxInpoints is nil. Its Skip is set, with only
+	// its hash, lane position, unmined_since and block IDs, for a record whose parents cannot be read
+	// (an external record whose file is missing, with LaneWindow.SkipMissingExternal, or a record
+	// stored without its inputs), as the unmined scan returns one.
+	Tx *UnminedTransaction
+
+	// ParentLanePositions is the record's copy of its parents' lane positions, one per distinct parent
+	// in Tx.TxInpoints parent order, nil when the record has none.
+	ParentLanePositions []uint64
 }
 
 // LaneWindowStats is what a window read cost.
@@ -50,9 +77,10 @@ type LaneWindowStats struct {
 	Records uint64
 	// Bytes is the bytes of the values the read returned, as the store decoded them.
 	Bytes uint64
-	// External is Aerospike records whose inputs are in the external store, which the read does
-	// not fetch; a reload would.
-	External uint64
+	// External is Aerospike records whose inputs are in the external store, and ExternalRead those
+	// of them whose file the read fetched: the ones LaneWindow.Wants wanted.
+	External     uint64
+	ExternalRead uint64
 	// Duration is how long the read took.
 	Duration time.Duration
 }

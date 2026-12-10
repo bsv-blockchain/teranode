@@ -4817,6 +4817,39 @@ func (b *BlockAssembler) unminedTxIteratorForLoad() (utxo.UnminedTxIterator, err
 	return b.utxoStore.GetUnminedTxIterator()
 }
 
+// unminedReloadIterator opens what the reload reads: at utxostore_laneMigration rows and lanes the
+// lane window against the running cap rc, for the target's chain ids (lane_window_load.go); otherwise
+// the unmined scan (unminedTxIteratorForLoad).
+func (b *BlockAssembler) unminedReloadIterator(ctx context.Context, rc *reloadCap, ids map[uint32]bool) (utxo.UnminedTxIterator, error) {
+	if !b.settings.UtxoStore.LaneMigration.ReadsRows() {
+		return b.unminedTxIteratorForLoad()
+	}
+
+	// As in unminedTxIteratorForLoad, a record whose parents cannot be read is left out only when
+	// the load drops the children of what it did not load.
+	dropsOrphanedChildren := b.settings.BlockAssembly.OnRestartValidateParentChain &&
+		b.settings.BlockAssembly.OnRestartRemoveInvalidParentChainTxs
+
+	return b.openLaneWindowLoad(ctx, rc, ids, dropsOrphanedChildren)
+}
+
+// minedOnReloadTarget reports whether the reload leaves tx out as already mined on its target's
+// chain: at rows by the lane rows, which the window read marks as Mined, otherwise when one of its
+// block IDs is on that chain (ids).
+func minedOnReloadTarget(tx *utxo.UnminedTransaction, ids map[uint32]bool, byRows bool) bool {
+	if byRows {
+		return tx.Mined
+	}
+
+	for _, blockID := range tx.BlockIDs {
+		if ids[blockID] {
+			return true
+		}
+	}
+
+	return false
+}
+
 func (b *BlockAssembler) loadUnminedTransactions(ctx context.Context, isReload bool, validateInputs ...bool) (err error) {
 	shouldValidateInputs := len(validateInputs) > 0 && validateInputs[0]
 
@@ -4862,10 +4895,13 @@ func (b *BlockAssembler) loadUnminedTransactions(ctx context.Context, isReload b
 		return b.loadUnminedTransactionsWithDiskSort(ctx, isReload)
 	}
 
+	// At rows the reload reads the lane window, not the unmined_since index.
+	byRows := b.settings.UtxoStore.LaneMigration.ReadsRows()
+
 	// Wait for the unmined_since index to be ready before attempting to get the iterator
 	if indexWaiter, ok := utxo.As[interface {
 		WaitForIndexReady(ctx context.Context, indexName string) error
-	}](b.utxoStore); ok {
+	}](b.utxoStore); ok && !byRows {
 		indexName := "unminedSinceIndex"
 		prometheusBlockAssemblerUtxoIndexReady.WithLabelValues(indexName).Set(0)
 
@@ -4908,9 +4944,17 @@ func (b *BlockAssembler) loadUnminedTransactions(ctx context.Context, isReload b
 	// restart dry run, which starts once the reload has succeeded; nil at off.
 	laneToday := b.newLaneRestartToday(bestBlockHeaderIDsMap, time.Now())
 
+	// The running cap: a record over it, or spending one, is neither loaded nor unlocked
+	// (running_cap.go). Read before the scan, since at rows the window the reload reads starts from
+	// it.
+	reloadCap, err := b.newReloadCap(ctx)
+	if err != nil {
+		return err
+	}
+
 	b.logger.Infof("[loadUnminedTransactions] requesting unmined tx iterator from UTXO store")
 	start := time.Now()
-	it, err := b.unminedTxIteratorForLoad()
+	it, err := b.unminedReloadIterator(ctx, reloadCap, bestBlockHeaderIDsMap)
 	duration := time.Since(start).Seconds()
 	if err != nil {
 		prometheusBlockAssemblerGetUnminedTxIteratorTime.WithLabelValues("false", "error").Observe(duration)
@@ -4989,26 +5033,14 @@ func (b *BlockAssembler) loadUnminedTransactions(ctx context.Context, isReload b
 					// missing) carries its block IDs, so it goes through the
 					// already-mined check first: one mined on the best chain is
 					// repaired, not dropped with its children.
-					if len(unminedTransaction.BlockIDs) > 0 {
-						// If the transaction is already included in a block that is in the best chain, skip it
-						skipAlreadyMined := false
-						for _, blockID := range unminedTransaction.BlockIDs {
-							if bestBlockHeaderIDsMap[blockID] {
-								skipAlreadyMined = true
-								break
-							}
+					if minedOnReloadTarget(unminedTransaction, bestBlockHeaderIDsMap, byRows) {
+						alreadyMinedCount.Add(1)
+
+						if unminedTransaction.UnminedSince > 0 {
+							localResult.markAsMinedOnLongestTxs = append(localResult.markAsMinedOnLongestTxs, unminedTransaction.Hash)
 						}
 
-						if skipAlreadyMined {
-							// b.logger.Debugf("[BlockAssembler] skipping unmined transaction %s already included in best chain", unminedTransaction.Hash)
-							alreadyMinedCount.Add(1)
-
-							if unminedTransaction.UnminedSince > 0 {
-								localResult.markAsMinedOnLongestTxs = append(localResult.markAsMinedOnLongestTxs, unminedTransaction.Hash)
-							}
-
-							continue
-						}
+						continue
 					}
 
 					if unminedTransaction.Skip {
@@ -5158,13 +5190,7 @@ func (b *BlockAssembler) loadUnminedTransactions(ctx context.Context, isReload b
 
 	prometheusBlockAssemblerSortTransactionsTime.WithLabelValues(countBucket).Observe(time.Since(sortStart).Seconds())
 
-	// The running cap: a record over it, or spending one, is neither loaded nor unlocked
-	// (running_cap.go). In load order, so a parent is judged before its children.
-	reloadCap, err := b.newReloadCap(ctx)
-	if err != nil {
-		return err
-	}
-
+	// The running cap, in load order, so a parent is judged before its children.
 	unminedTransactions = reloadCap.filter(unminedTransactions)
 	lockedTransactions = reloadCap.unlockable(lockedTransactions)
 
@@ -5904,10 +5930,14 @@ func (b *BlockAssembler) refuseUnpositionedReload(tx *utxo.UnminedTransaction) e
 // is reset's postProcess reload (report-only on a disk tx map error), false
 // for the startup load (fail on one).
 func (b *BlockAssembler) loadUnminedTransactionsWithDiskSort(ctx context.Context, isReload bool) error {
-	// Wait for the unmined_since index to be ready
+	byRows := b.settings.UtxoStore.LaneMigration.ReadsRows()
+
+	// Wait for the unmined_since index to be ready; at rows the reload reads the lane window instead
 	if indexWaiter, ok := utxo.As[interface {
 		WaitForIndexReady(ctx context.Context, indexName string) error
-	}](b.utxoStore); ok {
+	}](b.utxoStore); byRows {
+		prometheusBlockAssemblerUtxoIndexWaitDuration.WithLabelValues("unminedSinceIndex", "skipped").Observe(0)
+	} else if ok {
 		indexName := "unminedSinceIndex"
 		prometheusBlockAssemblerUtxoIndexReady.WithLabelValues(indexName).Set(0)
 
@@ -5942,9 +5972,15 @@ func (b *BlockAssembler) loadUnminedTransactionsWithDiskSort(ctx context.Context
 		bestBlockHeaderIDsMap[id] = true
 	}
 
+	// The running cap (running_cap.go), read before the scan: at rows the window starts from it.
+	reloadCap, err := b.newReloadCap(ctx)
+	if err != nil {
+		return err
+	}
+
 	b.logger.Infof("[loadUnminedTransactionsWithDiskSort] requesting unmined tx iterator from UTXO store")
 	start := time.Now()
-	it, err := b.unminedTxIteratorForLoad()
+	it, err := b.unminedReloadIterator(ctx, reloadCap, bestBlockHeaderIDsMap)
 	duration := time.Since(start).Seconds()
 	if err != nil {
 		prometheusBlockAssemblerGetUnminedTxIteratorTime.WithLabelValues("false", "error").Observe(duration)
@@ -5952,7 +5988,12 @@ func (b *BlockAssembler) loadUnminedTransactionsWithDiskSort(ctx context.Context
 	}
 	prometheusBlockAssemblerGetUnminedTxIteratorTime.WithLabelValues("false", "success").Observe(duration)
 
-	return b.loadUnminedSorted(ctx, it, bestBlockHeaderIDsMap, isReload)
+	// The window's read runs in the background, so a load that stops early stops it.
+	if byRows {
+		defer func() { _ = it.Close() }()
+	}
+
+	return b.loadUnminedSortedWithCap(ctx, it, bestBlockHeaderIDsMap, isReload, reloadCap)
 }
 
 // unminedSortDirs returns the configured sort directories, or the OS temp
@@ -5979,6 +6020,22 @@ func unminedSortDirs(paths []string) []string {
 // to the subtree processor in batches. isReload is as in
 // loadUnminedTransactionsWithDiskSort.
 func (b *BlockAssembler) loadUnminedSorted(ctx context.Context, it utxo.UnminedTxIterator, bestBlockHeaderIDsMap map[uint32]bool, isReload bool) error {
+	// The running cap (running_cap.go): a record over it is judged as it is read, and one spending a
+	// skipped record as the sorted records drain, parents first.
+	reloadCap, err := b.newReloadCap(ctx)
+	if err != nil {
+		return err
+	}
+
+	return b.loadUnminedSortedWithCap(ctx, it, bestBlockHeaderIDsMap, isReload, reloadCap)
+}
+
+// loadUnminedSortedWithCap is loadUnminedSorted with the running cap already read. At rows it is the
+// cap the window it reads (it) starts from.
+func (b *BlockAssembler) loadUnminedSortedWithCap(ctx context.Context, it utxo.UnminedTxIterator, bestBlockHeaderIDsMap map[uint32]bool, isReload bool,
+	reloadCap *reloadCap) error {
+	byRows := b.settings.UtxoStore.LaneMigration.ReadsRows()
+
 	// the inpoints go through the sort in every mode: block assembly keeps each tx's parent links
 	// whatever blockassembly_storeTxInpointsForSubtreeMeta says
 	sorter, err := unminedsort.New(unminedsort.Options{
@@ -6007,13 +6064,6 @@ func (b *BlockAssembler) loadUnminedSorted(ctx context.Context, it utxo.UnminedT
 
 	lockedTransactions := make([]chainhash.Hash, 0, 1024)
 	markAsMinedOnLongestChain := make([]chainhash.Hash, 0, 1024)
-
-	// The running cap (running_cap.go): a record over it is judged as it is read, and one spending a
-	// skipped record as the sorted records drain, parents first.
-	reloadCap, err := b.newReloadCap(ctx)
-	if err != nil {
-		return err
-	}
 
 	iteratorStart := time.Now()
 	lastLogTime := iteratorStart
@@ -6048,25 +6098,15 @@ func (b *BlockAssembler) loadUnminedSorted(ctx context.Context, it utxo.UnminedT
 				continue
 			}
 
-			if len(unminedTx.BlockIDs) > 0 {
-				skipAlreadyMined := false
-				for _, blockID := range unminedTx.BlockIDs {
-					if bestBlockHeaderIDsMap[blockID] {
-						skipAlreadyMined = true
-						break
-					}
+			if minedOnReloadTarget(unminedTx, bestBlockHeaderIDsMap, byRows) {
+				alreadyMinedCount++
+				if unminedTx.UnminedSince > 0 {
+					markAsMinedOnLongestChain = append(markAsMinedOnLongestChain, unminedTx.Node.Hash)
 				}
-
-				if skipAlreadyMined {
-					alreadyMinedCount++
-					if unminedTx.UnminedSince > 0 {
-						markAsMinedOnLongestChain = append(markAsMinedOnLongestChain, unminedTx.Node.Hash)
-					}
-					continue
-				}
+				continue
 			}
 
-			if !reloadCap.keep(unminedTx.Node.Hash, unminedTx.LanePosition, nil, unminedTx.Locked) {
+			if !reloadCap.keep(unminedTx.Node.Hash, unminedTx.LanePosition, nil, unminedTx.ParentOverCap, unminedTx.Locked) {
 				continue
 			}
 
