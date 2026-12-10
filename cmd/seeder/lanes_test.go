@@ -541,11 +541,12 @@ func seedStampsPositionsAndRows(t *testing.T, heights []uint32, postgres, compre
 	require.NoError(t, err)
 	require.False(t, ok)
 
-	// Block assembly's restart leaves the seed's grant out of its cap grants, so the seed's records
-	// count as capped and never date its window.
-	grants, err := bc.LaneCapGrants(ctx, 0)
+	// Block assembly's restart leaves the seed's grant out of its cap grants: every record it
+	// numbers is mined.
+	capped, err := bc.LaneCap(ctx, nil, 0)
 	require.NoError(t, err)
-	require.Empty(t, grants)
+	require.Empty(t, capped.Grants)
+	require.Empty(t, capped.Unknown)
 	require.Equal(t, 1, handoutCount(t, bc))
 
 	exists, err := blockAssemblerStateExists(ctx, bc)
@@ -1432,9 +1433,9 @@ func TestSeederAtOffStampsNothing(t *testing.T) {
 		require.True(t, isNoState(err), "no %s record", prefix)
 	}
 
-	grants, err := bc.LaneCapGrants(ctx, 0)
+	capped, err := bc.LaneCap(ctx, nil, 0)
 	require.NoError(t, err)
-	require.Empty(t, grants)
+	require.Empty(t, capped.Grants)
 
 	_, metas, err := bc.GetBlockHeadersByHeight(ctx, 0, f.tipH)
 	require.NoError(t, err)

@@ -43,9 +43,10 @@ one (pages first, the master last), or names what blocked the clear:
                       aerospike_useDefaultPolicies on, the lock has no TTL and does not expire
   conflict_lock_held  on SQL, conflict resolution has locked the transaction
   not_found           the store has no record of the transaction
-  no_position, not_ready
+  no_position, not_ready, not_loaded
                       at utxostore_laneMigration rows or lanes: the transaction has no lane
-                      position, or the lane index did not load
+                      position, the lane index did not load, or a lane row it needs could not be
+                      read back from the blockchain service
   changed             a record kept changing between the check and the clear
 
 "Mined on the main chain" is judged by the utxostore_laneMigration step: from the record's mined
@@ -253,7 +254,20 @@ func clearStuckFlagsJudge(ctx context.Context, logger ulogger.Logger, tSettings 
 		}
 	}
 
-	return utxostore.NewStuckFlagJudge(step, chain, reader), nil
+	return utxostore.NewStuckFlagJudge(step, chain, waitingLaneRows{ctx: ctx, reader: reader}), nil
+}
+
+// waitingLaneRows is the lane index of a one-shot run, which starts with nothing cached: a position in
+// a row spilled past the index's budget waits for that row's read rather than answering not_loaded,
+// which every run would otherwise answer again.
+type waitingLaneRows struct {
+	ctx    context.Context
+	reader *lanereader.Reader
+}
+
+// MinedOnMainChain implements utxostore.LaneRowLookup.
+func (w waitingLaneRows) MinedOnMainChain(pos uint64) (bool, string) {
+	return w.reader.MinedOnMainChainWait(w.ctx, pos)
 }
 
 // stuckFlagBatch is the most transactions --block reads from a subtree file before checking them.

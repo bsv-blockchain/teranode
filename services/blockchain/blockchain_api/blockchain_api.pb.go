@@ -1406,10 +1406,11 @@ func (x *GetLaneFloorResponse) GetFloor() *LaneFloor {
 	return nil
 }
 
-// GetLaneCapGrantsRequest names the cap height. Where a lane's cap grant exists, it is two before the lane's first hand-out at or above that height, or its second-newest when every hand-out is below it, so its height can be below the request's. A lane with hand-outs but no cap grant is returned with first 1, the lowest position, which caps nothing; a lane with no hand-out is left out. A seed's grant, a hand-out at height 0 whose holder starts with seeder@, is never read, so a lane holding only one is left out.
+// GetLaneCapGrantsRequest names the cap height and the reload's target. The cap time is when the blockchain database first stored a block at or above the cap height, on any chain. Where a lane's cap grant exists, it is two before the lane's first hand-out at or after the cap time, or its second-newest when every hand-out is before it. A lane with hand-outs but no cap grant is returned with first 1, the lowest position, which caps nothing; a lane with no hand-out is left out. A seed's grant, a hand-out at height 0 whose holder starts with seeder@, is never read, so a lane holding only one is left out.
 type GetLaneCapGrantsRequest struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Height        uint32                 `protobuf:"varint,1,opt,name=height,proto3" json:"height,omitempty"`
+	Target        []byte                 `protobuf:"bytes,2,opt,name=target,proto3" json:"target,omitempty"` // the reload target's hash; without it the scan height is the cap height
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1451,11 +1452,18 @@ func (x *GetLaneCapGrantsRequest) GetHeight() uint32 {
 	return 0
 }
 
-// LaneCapGrant is where one lane's positions older than the requested height end, while the chain tip does not fall (lane.CapGrant).
+func (x *GetLaneCapGrantsRequest) GetTarget() []byte {
+	if x != nil {
+		return x.Target
+	}
+	return nil
+}
+
+// LaneCapGrant is where one lane's positions taken below the requested height end (lane.CapGrant).
 type LaneCapGrant struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Lane          uint32                 `protobuf:"varint,1,opt,name=lane,proto3" json:"lane,omitempty"`
-	First         uint64                 `protobuf:"varint,2,opt,name=first,proto3" json:"first,omitempty"`                                        // positions below it, unpacked, are older than the height while the chain tip does not fall; 1, the lowest position, when the lane has no cap grant, which caps nothing
+	First         uint64                 `protobuf:"varint,2,opt,name=first,proto3" json:"first,omitempty"`                                        // positions below it, unpacked, were taken below the height; 1, the lowest position, when the lane has no cap grant, which caps nothing
 	Height        uint32                 `protobuf:"varint,3,opt,name=height,proto3" json:"height,omitempty"`                                      // the lowest chain tip recorded on the hand-outs the walk read: that grant and the lane's newer ones, or every hand-out other than a seed's when the lane has no cap grant
 	HandedAtNanos int64                  `protobuf:"varint,4,opt,name=handed_at_nanos,json=handedAtNanos,proto3" json:"handed_at_nanos,omitempty"` // the earliest time recorded on the same hand-outs, Unix nanoseconds on the database's clock
 	unknownFields protoimpl.UnknownFields
@@ -1520,10 +1528,13 @@ func (x *LaneCapGrant) GetHandedAtNanos() int64 {
 	return 0
 }
 
-// GetLaneCapGrantsResponse holds one entry per lane that has a grant other than a seed's, by lane.
+// GetLaneCapGrantsResponse holds one entry per lane that has a grant other than a seed's, by lane, and where the window starts.
 type GetLaneCapGrantsResponse struct {
 	state         protoimpl.MessageState `protogen:"open.v1"`
 	Grants        []*LaneCapGrant        `protobuf:"bytes,1,rep,name=grants,proto3" json:"grants,omitempty"`
+	CapTimeNanos  int64                  `protobuf:"varint,2,opt,name=cap_time_nanos,json=capTimeNanos,proto3" json:"cap_time_nanos,omitempty"`      // when the blockchain database first stored a block at or above the height, Unix nanoseconds on its clock; 0 from an older service
+	ScanHeight    uint32                 `protobuf:"varint,3,opt,name=scan_height,json=scanHeight,proto3" json:"scan_height,omitempty"`              // where utxoset's window starts: the lower of the height and one above the lowest fork point between the target's chain and any block at or above the height off it
+	UnknownLanes  []uint32               `protobuf:"varint,4,rep,packed,name=unknown_lanes,json=unknownLanes,proto3" json:"unknown_lanes,omitempty"` // lanes whose hand-outs could not be read, which cap nothing
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -1561,6 +1572,27 @@ func (*GetLaneCapGrantsResponse) Descriptor() ([]byte, []int) {
 func (x *GetLaneCapGrantsResponse) GetGrants() []*LaneCapGrant {
 	if x != nil {
 		return x.Grants
+	}
+	return nil
+}
+
+func (x *GetLaneCapGrantsResponse) GetCapTimeNanos() int64 {
+	if x != nil {
+		return x.CapTimeNanos
+	}
+	return 0
+}
+
+func (x *GetLaneCapGrantsResponse) GetScanHeight() uint32 {
+	if x != nil {
+		return x.ScanHeight
+	}
+	return 0
+}
+
+func (x *GetLaneCapGrantsResponse) GetUnknownLanes() []uint32 {
+	if x != nil {
+		return x.UnknownLanes
 	}
 	return nil
 }
@@ -9373,16 +9405,21 @@ const file_services_blockchain_blockchain_api_blockchain_api_proto_rawDesc = "" 
 	"\x04lane\x18\x01 \x01(\rR\x04lane\x12&\n" +
 	"\x0fanchor_block_id\x18\x02 \x01(\rR\ranchorBlockId\"G\n" +
 	"\x14GetLaneFloorResponse\x12/\n" +
-	"\x05floor\x18\x01 \x01(\v2\x19.blockchain_api.LaneFloorR\x05floor\"1\n" +
+	"\x05floor\x18\x01 \x01(\v2\x19.blockchain_api.LaneFloorR\x05floor\"I\n" +
 	"\x17GetLaneCapGrantsRequest\x12\x16\n" +
-	"\x06height\x18\x01 \x01(\rR\x06height\"x\n" +
+	"\x06height\x18\x01 \x01(\rR\x06height\x12\x16\n" +
+	"\x06target\x18\x02 \x01(\fR\x06target\"x\n" +
 	"\fLaneCapGrant\x12\x12\n" +
 	"\x04lane\x18\x01 \x01(\rR\x04lane\x12\x14\n" +
 	"\x05first\x18\x02 \x01(\x04R\x05first\x12\x16\n" +
 	"\x06height\x18\x03 \x01(\rR\x06height\x12&\n" +
-	"\x0fhanded_at_nanos\x18\x04 \x01(\x03R\rhandedAtNanos\"P\n" +
+	"\x0fhanded_at_nanos\x18\x04 \x01(\x03R\rhandedAtNanos\"\xbc\x01\n" +
 	"\x18GetLaneCapGrantsResponse\x124\n" +
-	"\x06grants\x18\x01 \x03(\v2\x1c.blockchain_api.LaneCapGrantR\x06grants\"?\n" +
+	"\x06grants\x18\x01 \x03(\v2\x1c.blockchain_api.LaneCapGrantR\x06grants\x12$\n" +
+	"\x0ecap_time_nanos\x18\x02 \x01(\x03R\fcapTimeNanos\x12\x1f\n" +
+	"\vscan_height\x18\x03 \x01(\rR\n" +
+	"scanHeight\x12#\n" +
+	"\runknown_lanes\x18\x04 \x03(\rR\funknownLanes\"?\n" +
 	"!GetLaneConversionFinishedResponse\x12\x1a\n" +
 	"\bfinished\x18\x01 \x01(\bR\bfinished\"%\n" +
 	"\x0fGetBlockRequest\x12\x12\n" +
