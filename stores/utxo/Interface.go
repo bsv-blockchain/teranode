@@ -890,6 +890,9 @@ type Store interface {
 	//   - Every returned slice MUST contain minedBlockInfo.BlockID.
 	// Implementations that cannot prove this MUST return a non-nil error.
 	//
+	// An implementation marks that error with MarkSetMinedOnlyMissing only when every hash it failed
+	// has no record, and it marked and unlocked every other hash in full.
+	//
 	// When minedBlockInfo.UnsetMined is true, missing or empty entries are tolerated:
 	// the call may no-op for transactions that no longer exist.
 	SetMinedMulti(ctx context.Context, hashes []*chainhash.Hash, minedBlockInfo MinedBlockInfo) (map[chainhash.Hash][]uint32, error)
