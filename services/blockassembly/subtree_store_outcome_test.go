@@ -803,13 +803,13 @@ func TestStoredSet_AMetaDAHRetryIsCountedWhileItIsHeld(t *testing.T) {
 
 	release, entered := make(chan struct{}), make(chan struct{}, 1)
 
-	var releaseOnce sync.Once
-	unblock := func() { releaseOnce.Do(func() { close(release) }) }
-	t.Cleanup(unblock)
-
 	server.subtreeStore = &metaDAHFault{Store: blobfault.New(server.subtreeStore), failTimes: 1, hold: release, entered: entered}
 
 	p := startStorePipeline(t, server)
+
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(unblock) // runs before the pipeline's stop: a failed assertion must not leave the update held
 	result := p.store(subtree, txMap, true)
 
 	select {
