@@ -115,16 +115,21 @@ func captureReorgOutcome(sc *reorgScenario, runErr error) reorgOutcome {
 		}
 	}
 
-	// The map has no key iteration, so probe every hash the scenario knows: a key held outside
-	// the assembly (a stale entry) is part of the outcome too, not only its count.
+	// The map has no key iteration, so probe the hashes of the scenario's id lists (not the intake
+	// ids, which arrive during a run): a key held outside the assembly, a stale entry, is part of
+	// the outcome too, not only its count.
 	for _, ids := range [][]scenarioID{sc.winnerIDs, sc.lostIDs, sc.pendingIDs, sc.removeIDs, sc.dupIDs, sc.loserIDs, sc.droppedIDs} {
 		for _, h := range sc.hashes(ids) {
 			if _, seen := o.inpoints[h]; seen {
 				continue
 			}
 
-			if p, ok := txMap.Get(h); ok && p != nil {
-				o.inpoints[h] = fmt.Sprint(p.GetTxInpoints())
+			if p, ok := txMap.Get(h); ok {
+				if p != nil {
+					o.inpoints[h] = fmt.Sprint(p.GetTxInpoints())
+				} else {
+					o.inpoints[h] = "nil"
+				}
 			}
 		}
 	}
