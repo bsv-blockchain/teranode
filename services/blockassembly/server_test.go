@@ -4109,47 +4109,60 @@ func storeStep(t *testing.T, step string) storeStepSample {
 }
 
 func TestStoreSubtreeData_TimesEachStoreStep(t *testing.T) {
-	server, store, subtree, txMap := setup(t)
-
-	fault := blobfault.New(store)
-	release := make(chan struct{})
-	entered := make(chan struct{}, 2)
-	fault.OnSet(subtree.RootHash()[:], fileformat.FileTypeSubtree, blobfault.Rule{Block: release, Entered: entered})
-	fault.OnSet(subtree.RootHash()[:], fileformat.FileTypeSubtreeMeta, blobfault.Rule{Block: release, Entered: entered})
-	server.subtreeStore = fault
-
-	steps := []string{"meta_build", "meta_write", "subtree_write"}
-	before := make(map[string]storeStepSample, len(steps))
-
-	for _, step := range steps {
-		before[step] = storeStep(t, step)
+	tests := []struct {
+		name      string
+		failTimes int
+	}{
+		{name: "writes that succeed"},
+		{name: "writes that fail go to the retry path and are still observed", failTimes: 1},
 	}
 
-	subtreeDone, allDone, err := server.storeSubtreeData(t.Context(), subtreeprocessor.NewSubtreeRequest{
-		Subtree:     subtree,
-		ParentTxMap: txMap,
-	}, make(chan *subtreeRetrySend, 10))
-	require.NoError(t, err)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server, store, subtree, txMap := setup(t)
 
-	<-entered
-	<-entered
-	time.Sleep(200 * time.Millisecond)
-	close(release)
+			fault := blobfault.New(store)
+			release := make(chan struct{})
+			entered := make(chan struct{}, 2)
+			rule := blobfault.Rule{FailTimes: tt.failTimes, Block: release, Entered: entered}
+			fault.OnSet(subtree.RootHash()[:], fileformat.FileTypeSubtree, rule)
+			fault.OnSet(subtree.RootHash()[:], fileformat.FileTypeSubtreeMeta, rule)
+			server.subtreeStore = fault
 
-	require.True(t, <-subtreeDone)
-	<-allDone
+			steps := []string{"meta_build", "meta_write", "subtree_write"}
+			before := make(map[string]storeStepSample, len(steps))
 
-	for _, step := range steps {
-		// At least: the histogram is process-global, so a late store of another test may add one.
-		require.GreaterOrEqual(t, storeStep(t, step).count, before[step].count+1, "%s is observed by the store", step)
+			for _, step := range steps {
+				before[step] = storeStep(t, step)
+			}
+
+			subtreeDone, allDone, err := server.storeSubtreeData(t.Context(), subtreeprocessor.NewSubtreeRequest{
+				Subtree:     subtree,
+				ParentTxMap: txMap,
+			}, make(chan *subtreeRetrySend, 10))
+			require.NoError(t, err)
+
+			<-entered
+			<-entered
+			time.Sleep(200 * time.Millisecond)
+			close(release)
+
+			require.Equal(t, tt.failTimes == 0, <-subtreeDone)
+			<-allDone
+
+			for _, step := range steps {
+				// At least: the histogram is process-global, so a late store of another test may add one.
+				require.GreaterOrEqual(t, storeStep(t, step).count, before[step].count+1, "%s is observed by the store", step)
+			}
+
+			require.GreaterOrEqual(t, storeStep(t, "subtree_write").sum-before["subtree_write"].sum, 0.2,
+				"the subtree write time includes the time the write was blocked")
+			require.GreaterOrEqual(t, storeStep(t, "meta_write").sum-before["meta_write"].sum, 0.2,
+				"the meta write time includes the time the write was blocked")
+			require.Greater(t, storeStep(t, "meta_build").sum-before["meta_build"].sum, 0.0,
+				"the meta build time is observed, not zero")
+		})
 	}
-
-	require.GreaterOrEqual(t, storeStep(t, "subtree_write").sum-before["subtree_write"].sum, 0.2,
-		"the subtree write time includes the time the write was blocked")
-	require.GreaterOrEqual(t, storeStep(t, "meta_write").sum-before["meta_write"].sum, 0.2,
-		"the meta write time includes the time the write was blocked")
-	require.Greater(t, storeStep(t, "meta_build").sum-before["meta_build"].sum, 0.0,
-		"the meta build time is observed, not zero")
 }
 
 // A meta build that fails stores no meta, so it adds no meta_build sample.
