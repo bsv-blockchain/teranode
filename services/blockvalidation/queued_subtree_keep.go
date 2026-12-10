@@ -65,12 +65,15 @@ func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block
 	// Subtrees are kept side by side, so a block with many subtrees fits in the deadline.
 	group.SetLimit(queuedSubtreeKeepConcurrency)
 
-	// The subtree list is the peer's until validation, so a hash it repeats is kept once, and no
-	// work starts once the deadline has passed.
-	seen := make(map[chainhash.Hash]struct{}, len(block.Subtrees))
+	// The subtree list is the peer's until validation, so a hash it repeats is kept once, and the
+	// loop stops at the deadline; a subtree waiting for a free slot then may still start.
+	seen := make(map[chainhash.Hash]struct{})
+	stoppedAt := -1
 
-	for _, subtreeHash := range block.Subtrees {
+	for i, subtreeHash := range block.Subtrees {
 		if ctx.Err() != nil {
+			stoppedAt = i
+
 			break
 		}
 
@@ -99,6 +102,10 @@ func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block
 	}
 
 	_ = group.Wait()
+
+	if stoppedAt >= 0 {
+		u.logger.Warnf("[keepQueuedBlockSubtrees][%s] stopped at its deadline with %d of %d subtree entries not kept until height %d", block.Hash().String(), len(block.Subtrees)-stoppedAt, len(block.Subtrees), dah)
+	}
 
 	if failed > 0 {
 		u.logger.Warnf("[keepQueuedBlockSubtrees][%s] failed %d times to keep the queued block's subtree files until height %d, the last with: %v", block.Hash().String(), failed, dah, lastErr)
