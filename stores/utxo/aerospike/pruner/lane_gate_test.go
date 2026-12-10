@@ -524,7 +524,8 @@ func dahOf(t *testing.T, client *uaerospike.Client, key *aerospike.Key) (dah, ve
 
 // A pass at rows over real records: both rules' deletes go, a conflict loser and an orphan page go,
 // and a kept paged parent keeps its page, which arrives in a chunk of its own, with both delete
-// heights moved to the pass's height plus retention under one version.
+// heights moved to the pass's height plus retention: the page carries the version the query read, and
+// the master the next one.
 func TestLaneGatePrunesOnAerospike(t *testing.T) {
 	service, client, put := gateOnAerospike(t)
 
@@ -604,6 +605,10 @@ func TestLaneGatePushBackRacesAnUnspend(t *testing.T) {
 	storeWrite := func(master, page *aerospike.Key, dah interface{}) {
 		pageWrite(page, dah, masterWrite(master, dah))
 	}
+	pageState := func(page *aerospike.Key, dah interface{}, version int) {
+		_, err := client.Operate(nil, page, aerospike.PutOp(aerospike.NewBin(dahBin, dah)), aerospike.PutOp(aerospike.NewBin(versionBin, version)))
+		require.NoError(t, err)
+	}
 
 	for _, c := range []struct {
 		name string
@@ -611,6 +616,8 @@ func TestLaneGatePushBackRacesAnUnspend(t *testing.T) {
 		// read and the pruner, after once the pruner is done.
 		version       int
 		before, after func(master, page *aerospike.Key)
+		// setupPage gives the page its state before the query, a delete height of 5 and no version when nil.
+		setupPage     func(page *aerospike.Key)
 		dah, pageDAH  int
 		masterVersion int
 		outcome       string
@@ -625,6 +632,12 @@ func TestLaneGatePushBackRacesAnUnspend(t *testing.T) {
 			after: func(_, p *aerospike.Key) { pageWrite(p, 5, 1) }, dah: 5, pageDAH: 5, masterVersion: 1, outcome: lanereader.PushbackChanged},
 		{name: "a store page write of the version read lands after the push-back", version: 1,
 			after: func(_, p *aerospike.Key) { pageWrite(p, 5, 1) }, dah: 5 + 288, pageDAH: 5 + 288, masterVersion: 2, outcome: lanereader.PushbackPushed},
+		{name: "a store page write lands after the push-back on a page with no delete height", version: 2,
+			setupPage: func(p *aerospike.Key) { pageState(p, nil, 1) }, after: func(_, p *aerospike.Key) { pageWrite(p, 5, 2) },
+			dah: 5 + 288, pageDAH: -1, masterVersion: 3, outcome: lanereader.PushbackPushed},
+		{name: "a store page write lands after the push-back on a page already past the new height", version: 2,
+			setupPage: func(p *aerospike.Key) { pageState(p, 400, 1) }, after: func(_, p *aerospike.Key) { pageWrite(p, 5, 2) },
+			dah: 5 + 288, pageDAH: 400, masterVersion: 3, outcome: lanereader.PushbackPushed},
 		{name: "unspend after the push-back", after: func(m, p *aerospike.Key) { storeWrite(m, p, nil) },
 			dah: -1, pageDAH: -1, masterVersion: 2, outcome: lanereader.PushbackPushed},
 		{name: "no race", dah: 5 + 288, pageDAH: 5 + 288, masterVersion: 1, outcome: lanereader.PushbackPushed},
@@ -638,6 +651,9 @@ func TestLaneGatePushBackRacesAnUnspend(t *testing.T) {
 
 			key := put(c.name, 0, bins)
 			page := put(c.name, 1, aerospike.BinMap{fields.SpentUtxos.String(): 0})
+			if c.setupPage != nil {
+				c.setupPage(page)
+			}
 
 			// The record as the delete-at-height query hands it over.
 			rec, getErr := client.Get(nil, key, service.queryBinNames()...)

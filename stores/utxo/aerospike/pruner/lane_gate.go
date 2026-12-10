@@ -213,9 +213,9 @@ func (l *laneShadow) finish(ctx context.Context) {
 // process stops a page is never due while its master is not, which the pruner at shadow and off,
 // deleting each page on its own delete height, relies on after a rollback from rows:
 //
-//  1. The pages: a page's delete height is raised to the new one while it has one below it and holds
-//     no version or one no later than the master's as the query read it (the push's version), and the
-//     page takes that version. A store write of the master's delete height writes the master first and
+//  1. The pages: a page holding no version or one no later than the master's as the query read it
+//     (the push's version) takes that version, and its delete height is raised to the new one where
+//     it has one below it. A store write of the master's delete height writes the master first and
 //     then its pages with the master's new version, refused by a page holding that version or a later
 //     one; so a page write of the push's version still on its way when the raise lands is refused, and
 //     one of a later version comes from a master write step 2 then refuses.
@@ -247,7 +247,7 @@ func (l *laneShadow) pushBack(ctx context.Context) {
 	newDAH := int64(l.height) + int64(max(s.blockHeightRetention, 1))
 	put := aerospike.PutOp(aerospike.NewBin(dahBin, newDAH))
 
-	pagesTaken := l.raisePages(put, dahBin, versionBin, newDAH)
+	pagesTaken := l.raisePages(dahBin, versionBin, newDAH)
 
 	var (
 		batch   []aerospike.BatchRecordIfc
@@ -308,12 +308,20 @@ func (l *laneShadow) pushBack(ctx context.Context) {
 	}
 }
 
-// raisePages is pushBack's first step: for every parent in l.pushes it raises the delete height of
-// each page to newDAH and gives it the parent's version, where the page has a delete height below
-// newDAH and no version or one no later than the parent's, and reports for each parent whether every
-// one of its pages took it.
-func (l *laneShadow) raisePages(put *aerospike.Operation, dahBin, versionBin string, newDAH int64) []bool {
+// raisePages is pushBack's first step: for every parent in l.pushes it gives each page the parent's
+// version, where the page holds no version or one no later than the parent's, and raises the page's
+// delete height to newDAH where it has one below that; a page with no delete height keeps none and
+// one at or past newDAH keeps its own. Every such page takes the version, so a store page write of that
+// version still on its way is refused whatever the page's height. It reports for each parent whether
+// every one of its pages took it.
+func (l *laneShadow) raisePages(dahBin, versionBin string, newDAH int64) []bool {
 	taken := make([]bool, len(l.pushes))
+
+	// Unknown on a page with no delete height, which the flag turns into no write.
+	raise := aerospike.ExpWriteOp(dahBin, aerospike.ExpCond(
+		aerospike.ExpLess(aerospike.ExpIntBin(dahBin), aerospike.ExpIntVal(newDAH)), aerospike.ExpIntVal(newDAH),
+		aerospike.ExpIntBin(dahBin),
+	), aerospike.ExpWriteFlagEvalNoFail)
 
 	var (
 		pageBatch []aerospike.BatchRecordIfc
@@ -329,16 +337,12 @@ func (l *laneShadow) raisePages(put *aerospike.Operation, dahBin, versionBin str
 
 		policy := aerospike.NewBatchWritePolicy()
 		policy.RecordExistsAction = aerospike.UPDATE_ONLY
-		policy.FilterExpression = aerospike.ExpAnd(
-			aerospike.ExpCond(
-				aerospike.ExpBinExists(versionBin), aerospike.ExpLessEq(aerospike.ExpIntBin(versionBin), aerospike.ExpIntVal(p.version)),
-				aerospike.ExpBoolVal(true),
-			),
-			// A page with no delete height fails the comparison.
-			aerospike.ExpLess(aerospike.ExpIntBin(dahBin), aerospike.ExpIntVal(newDAH)),
+		policy.FilterExpression = aerospike.ExpCond(
+			aerospike.ExpBinExists(versionBin), aerospike.ExpLessEq(aerospike.ExpIntBin(versionBin), aerospike.ExpIntVal(p.version)),
+			aerospike.ExpBoolVal(true),
 		)
 
-		ops := []*aerospike.Operation{put, aerospike.PutOp(aerospike.NewBin(versionBin, p.version))}
+		ops := []*aerospike.Operation{raise, aerospike.PutOp(aerospike.NewBin(versionBin, p.version))}
 
 		for _, key := range p.pages {
 			pageBatch = append(pageBatch, aerospike.NewBatchWrite(policy, key, ops...))

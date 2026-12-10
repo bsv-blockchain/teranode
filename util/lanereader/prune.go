@@ -12,7 +12,8 @@ import (
 // The pruner's lane rule. At utxostore_laneMigration shadow it is judged beside today's rule and
 // only counted (teranode_lane_pruner_verdicts_total): the store deletes or keeps what today's rule
 // says. At rows and lanes it is a second gate: a record today deletes goes only when the lane rule
-// deletes it too, and PruneVerdict.Fate says what the store does with the rest.
+// deletes it too, except a conflict loser, which today's rule alone decides; PruneVerdict.Fate says
+// what the store does with each.
 //
 // The rule: a parent may be deleted when its own lane position and every spender's position are
 // settled, meaning a row of a main-chain block at least min(100, retention) deep takes it, or it is
