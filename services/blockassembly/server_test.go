@@ -1473,7 +1473,8 @@ func TestSendSubtreeNotification(t *testing.T) {
 
 			server, _, subtree, _ := setup(t)
 			server.blockAssembler.setBestBlockHeader(&model.BlockHeader{HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{}}, tip)
-			WithPeerRegistry(hangingPeerRegistry{})(server)
+			registry := &hangingPeerRegistry{}
+			WithPeerRegistry(registry)(server)
 
 			mockClient := &blockchain.Mock{}
 			mockClient.On("IsFSMCurrentState", mock.Anything, mock.Anything).Return(true, nil)
@@ -1493,17 +1494,26 @@ func TestSendSubtreeNotification(t *testing.T) {
 				require.FailNow(t, "the registry read was not cut off at the timeout")
 			}
 
+			require.Positive(t, registry.allowed, "the registry read had no deadline")
+			require.LessOrEqual(t, registry.allowed, subtreeAnnounceLagCheckTimeout, "the registry read was given longer than the timeout")
 			mockClient.AssertNumberOfCalls(t, "SendNotification", 1)
 		})
 	})
 }
 
 // hangingPeerRegistry is a peer registry whose peer list read only returns when its context ends.
+// It records how long the read was given.
 type hangingPeerRegistry struct {
 	blockchain.PeerRegistryClientI
+
+	allowed time.Duration
 }
 
-func (hangingPeerRegistry) ListPeers(ctx context.Context, _ *blockchain_api.TransportType, _ float64, _ uint32, _ bool, _ bool) ([]*blockchain.PeerInfo, error) {
+func (r *hangingPeerRegistry) ListPeers(ctx context.Context, _ *blockchain_api.TransportType, _ float64, _ uint32, _ bool, _ bool) ([]*blockchain.PeerInfo, error) {
+	if deadline, ok := ctx.Deadline(); ok {
+		r.allowed = time.Until(deadline)
+	}
+
 	<-ctx.Done()
 
 	return nil, ctx.Err()
