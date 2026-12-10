@@ -778,13 +778,13 @@ func (m *Mock) LaneConversionFinished(ctx context.Context) (bool, error) {
 	return args.Bool(0), args.Error(1)
 }
 
-// LaneCapGrants mocks the LaneCapGrants method
-func (m *Mock) LaneCapGrants(ctx context.Context, height uint32) ([]lane.CapGrant, error) {
-	args := m.Called(ctx, height)
+// LaneCap mocks the LaneCap method
+func (m *Mock) LaneCap(ctx context.Context, target *chainhash.Hash, height uint32) (*lane.Cap, error) {
+	args := m.Called(ctx, target, height)
 
-	grants, _ := args.Get(0).([]lane.CapGrant)
+	c, _ := args.Get(0).(*lane.Cap)
 
-	return grants, args.Error(1)
+	return c, args.Error(1)
 }
 
 type emptyStoreGetBlockHeader struct {

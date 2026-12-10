@@ -102,7 +102,7 @@ var methodErrors = map[string]map[string]bool{
 	"InvalidateBlock":                      {StoreBlockchain: true, StoreBlockchainStore: true},
 	"IsFSMCurrentState":                    {StoreBlockchain: true},
 	"IsFullyReady":                         {StoreBlockchain: true},
-	"LaneCapGrants":                        {StoreBlockchain: true, StoreBlockchainStore: true},
+	"LaneCap":                              {StoreBlockchain: true, StoreBlockchainStore: true},
 	"LaneConversionBlocks":                 {StoreBlockchainStore: true},
 	"LaneConversionComplete":               {StoreBlockchainStore: true},
 	"LaneConversionFinished":               {StoreBlockchain: true},
