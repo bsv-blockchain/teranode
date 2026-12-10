@@ -11,8 +11,10 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/services/blockvalidation/catchup"
 	"github.com/bsv-blockchain/teranode/services/blockvalidation/testhelpers"
 	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/jarcoal/httpmock"
@@ -31,6 +33,22 @@ func nettedCatchupServer(t *testing.T, dbName string) (*Server, *BlockValidation
 
 	return &Server{logger: ulogger.TestLogger{}, settings: bv.settings, blockValidation: bv, utxoStore: bv.utxoStore}, bv
 }
+
+// aerospikeLikeRecorder is an applyRecorder whose store neither nets below the checkpoint nor
+// spends by outpoint, as Aerospike: neither model.NettedRouteAt nor model.OutpointOnlyEligible holds.
+type aerospikeLikeRecorder struct {
+	*applyRecorder
+}
+
+func (aerospikeLikeRecorder) SupportsOutpointOnlySpend() bool { return false }
+
+// nettingOffRoute nets below the checkpoint but does not spend by outpoint, so model.NettedRouteAt
+// does not hold for it.
+type nettingOffRoute struct {
+	nettingRecorder
+}
+
+func (nettingOffRoute) SupportsOutpointOnlySpend() bool { return false }
 
 // A fork whose first block is below the checkpoint on the netted route is refused at the header
 // stage as the peer's fault, at any depth. verifyCheckpointsInHeaderChain does not check a fork,
@@ -206,14 +224,11 @@ func TestNettedRoute_ReleaseCatchupLockScoresTheRefusals(t *testing.T) {
 	})
 }
 
-// On the netted route the header window that catchupGetBlockHeaders fetches ends exactly at the
-// next checkpoint above the tip, whatever blockvalidation_max_accumulated_headers says and however
-// far the UTXO store trails the tip. Checkpoints are at heights 10 and 30, and the tip is at
-// checkpoint 10. With the UTXO store at 10 the window is headers 10 to 30. With it at 5 the locator
-// starts at 5, and the window is headers 5 to 30. A setting of 1 used to stop the window short of
-// checkpoint 30, and a setting of 1,000 used to run it past checkpoint 30 to the peer's tip.
-func TestNettedRoute_HeaderWindowEndsAtTheNextCheckpoint(t *testing.T) {
-	bv, _, cleanup := newNetRangeHarness(t, "netted_route_header_window", 65536)
+// Below the checkpoint, on a netting store and on Aerospike, the header window ends at the next
+// checkpoint (10, then 30), which a peer must serve. A peer whose tip stops short of 30 still
+// sends its blocks to full validation on Aerospike, not to a refusal.
+func TestCatchupWindow_HeaderWindowEndsAtTheNextCheckpoint(t *testing.T) {
+	bv, recorder, cleanup := newNetRangeHarness(t, "netted_route_header_window", 65536)
 	defer cleanup()
 
 	s := bv.settings
@@ -246,7 +261,7 @@ func TestNettedRoute_HeaderWindowEndsAtTheNextCheckpoint(t *testing.T) {
 
 	bv.blockchainClient = client
 
-	u := &Server{logger: ulogger.TestLogger{}, settings: s, blockValidation: bv, utxoStore: bv.utxoStore, blockchainClient: client}
+	u := &Server{logger: ulogger.TestLogger{}, settings: s, blockValidation: bv, blockchainClient: client}
 
 	// The peer serves its chain from the first locator hash it holds, that header included.
 	byHash := make(map[string]int, len(blocks))
@@ -269,28 +284,168 @@ func TestNettedRoute_HeaderWindowEndsAtTheNextCheckpoint(t *testing.T) {
 				}
 			}
 
+			// It serves up to the target the request names, as a peer does.
+			end := len(blocks) - 1
+			if idx, ok := byHash[strings.ToLower(req.URL.Path[strings.LastIndex(req.URL.Path, "/")+1:])]; ok {
+				end = idx
+			}
+
 			var body []byte
-			for _, b := range blocks[start:] {
+			for _, b := range blocks[start : end+1] {
 				body = append(body, b.Header.Bytes()...)
 			}
 
 			return httpmock.NewBytesResponse(http.StatusOK, body), nil
 		})
 
-	for _, tc := range []struct {
-		setting    int
-		utxoHeight uint32
-	}{{1, 10}, {1000, 10}, {1, 5}, {1000, 5}} {
-		s.BlockValidation.CatchupMaxAccumulatedHeaders = tc.setting
-		require.NoError(t, bv.utxoStore.SetBlockHeight(tc.utxoHeight))
+	// verify runs catch-up's checkpoint verification over the window's headers above the tip at 10.
+	verify := func(headers []*model.BlockHeader) *CatchupContext {
+		catchupCtx := &CatchupContext{
+			blockUpTo:          blocks[40],
+			checkpoints:        s.ChainCfgParams.Checkpoints,
+			commonAncestorMeta: &model.BlockHeaderMeta{Height: 10},
+			blockHeaders:       headers,
+		}
+		require.NoError(t, u.verifyCheckpointsInHeaderChain(catchupCtx))
 
-		result, _, err := u.catchupGetBlockHeaders(t.Context(), blocks[40], "netted-peer-id", "http://netted-peer")
+		return catchupCtx
+	}
+
+	for _, store := range []struct {
+		name  string
+		utxo  utxo.Store
+		netts bool
+	}{{"netting", nettingRecorder{recorder}, true}, {"aerospike", aerospikeLikeRecorder{recorder}, false}} {
+		bv.utxoStore, u.utxoStore = store.utxo, store.utxo
+
+		for _, tc := range []struct {
+			setting    int
+			utxoHeight uint32
+		}{{1, 10}, {1000, 10}, {1, 5}, {1000, 5}} {
+			s.BlockValidation.CatchupMaxAccumulatedHeaders = tc.setting
+			require.NoError(t, store.utxo.SetBlockHeight(tc.utxoHeight))
+
+			result, _, err := u.catchupGetBlockHeaders(t.Context(), blocks[40], "netted-peer-id", "http://netted-peer")
+			require.NoError(t, err)
+			require.NotNil(t, result)
+
+			require.Equal(t, blocks[tc.utxoHeight].Header.Hash(), result.Headers[0].Hash(), "%s, setting %d, UTXO height %d: the window starts where the locator starts", store.name, tc.setting, tc.utxoHeight)
+			require.Equal(t, blocks[30].Header.Hash(), result.Headers[len(result.Headers)-1].Hash(), "%s, setting %d, UTXO height %d: the window ends at checkpoint 30", store.name, tc.setting, tc.utxoHeight)
+			require.Len(t, result.Headers, int(30-tc.utxoHeight)+1)
+			require.True(t, result.EndsOnCheckpoint, "%s, setting %d, UTXO height %d: the window ends on checkpoint 30", store.name, tc.setting, tc.utxoHeight)
+
+			catchupCtx := verify(result.Headers[10-tc.utxoHeight+1:])
+			for height := uint32(11); height <= 30; height++ {
+				require.True(t, catchupCtx.quickValidates(height), "%s, setting %d, UTXO height %d: block %d is quick validated", store.name, tc.setting, tc.utxoHeight, height)
+			}
+		}
+
+		// The peer's tip is at 25, short of checkpoint 30: the window has no checkpoint above the tip.
+		require.NoError(t, store.utxo.SetBlockHeight(10))
+
+		result, _, err := u.catchupGetBlockHeaders(t.Context(), blocks[25], "netted-peer-id", "http://netted-peer")
 		require.NoError(t, err)
-		require.NotNil(t, result)
+		require.True(t, result.ReachedTarget, "%s: the window ends at the peer's tip", store.name)
+		require.False(t, verify(result.Headers[1:]).quickValidates(25), store.name)
 
-		require.Equal(t, blocks[tc.utxoHeight].Header.Hash(), result.Headers[0].Hash(), "setting %d, UTXO height %d: the window starts where the locator starts", tc.setting, tc.utxoHeight)
-		require.Equal(t, blocks[30].Header.Hash(), result.Headers[len(result.Headers)-1].Hash(), "setting %d, UTXO height %d: the window ends at checkpoint 30", tc.setting, tc.utxoHeight)
-		require.Len(t, result.Headers, int(30-tc.utxoHeight)+1)
+		tryNormal, err := u.tryQuickValidation(t.Context(), &model.Block{Header: blocks[25].Header, Height: 25}, verify(result.Headers[1:]), "peer", "http://netted-peer", nil, nil)
+		if store.netts {
+			require.True(t, isNettedRouteRefusal(err), "netting: refused and retried, got %v", err)
+			continue
+		}
+
+		require.NoError(t, err, "aerospike: the block is not refused")
+		require.True(t, tryNormal, "aerospike: the block is fully validated")
+	}
+
+	// A peer that serves its chain from genesis, below our locator's first entry. Aerospike falls
+	// back to the setting's window; the netted route keeps the checkpoint window, as before.
+	httpmock.RegisterResponder("GET", `=~^http://low-peer/headers_from_common_ancestor/.*`,
+		func(*http.Request) (*http.Response, error) {
+			var body []byte
+			for _, b := range blocks {
+				body = append(body, b.Header.Bytes()...)
+			}
+
+			return httpmock.NewBytesResponse(http.StatusOK, body), nil
+		})
+
+	s.BlockValidation.CatchupMaxAccumulatedHeaders = 1000
+
+	for _, store := range []utxo.Store{nettingRecorder{recorder}, aerospikeLikeRecorder{recorder}} {
+		bv.utxoStore, u.utxoStore = store, store
+		require.NoError(t, store.SetBlockHeight(10))
+
+		result, _, err := u.catchupGetBlockHeaders(t.Context(), blocks[40], "low-peer-id", "http://low-peer")
+		require.NoError(t, err)
+		require.False(t, result.EndsOnCheckpoint, "%T: the list does not start at our locator", store)
+
+		if _, netts := store.(nettingRecorder); netts {
+			require.Len(t, result.Headers, 21, "netting: the checkpoint window, counted from our locator")
+			continue
+		}
+
+		require.True(t, result.ReachedTarget, "aerospike: the setting's window reaches the target")
+	}
+
+	// Our tip moves to 12' on a fork off block 10 while the UTXO store stays at 9, so the locator
+	// starts at block 9, below the fork. A peer that serves a chain leaving ours at block 10 and
+	// missing checkpoint 30 is refused at height 30 on both stores, and catch-up charges the peer.
+	fork := testhelpers.CreateTestBlocksWithPrev(t, 2, blocks[10].Header.Hash())
+	for i, b := range fork {
+		b.Height = uint32(11 + i) //nolint:gosec // test heights
+
+		_, _, err := chainStore.StoreBlock(t.Context(), b, "test")
+		require.NoError(t, err)
+	}
+
+	other := testhelpers.CreateTestBlocksWithPrev(t, 30, blocks[10].Header.Hash()) // 11" to 40"
+
+	httpmock.RegisterResponder("GET", `=~^http://other-peer/headers_from_common_ancestor/.*`,
+		func(*http.Request) (*http.Response, error) {
+			body := append(blocks[9].Header.Bytes(), blocks[10].Header.Bytes()...)
+			for _, b := range other {
+				body = append(body, b.Header.Bytes()...)
+			}
+
+			return httpmock.NewBytesResponse(http.StatusOK, body), nil
+		})
+
+	target := &model.Block{Header: other[29].Header, Height: 40}
+
+	// A peer whose chain ends at 30", on the checkpoint's height, fills the window exactly without
+	// reaching the cap. Its last header is still compared with checkpoint 30.
+	httpmock.RegisterResponder("GET", `=~^http://short-peer/headers_from_common_ancestor/.*`,
+		func(*http.Request) (*http.Response, error) {
+			body := append(blocks[9].Header.Bytes(), blocks[10].Header.Bytes()...)
+			for _, b := range other[:20] {
+				body = append(body, b.Header.Bytes()...)
+			}
+
+			return httpmock.NewBytesResponse(http.StatusOK, body), nil
+		})
+
+	for _, store := range []utxo.Store{nettingRecorder{recorder}, aerospikeLikeRecorder{recorder}} {
+		bv.utxoStore, u.utxoStore = store, store
+		require.NoError(t, store.SetBlockHeight(9))
+
+		u.peerCircuitBreakers = catchup.NewPeerCircuitBreakers(catchup.DefaultCircuitBreakerConfig())
+		result, _, err := u.catchupGetBlockHeaders(t.Context(), target, "other-peer-id", "http://other-peer")
+		require.True(t, errors.Is(err, errors.ErrNetworkInvalidResponse), "%T: %v", store, err)
+		require.Equal(t, "Checkpoint violation", result.StopReason)
+		require.Len(t, result.Headers, 22, "%T: blocks 9 and 10, then 11\" to 30\"", store)
+		_, failures, _, _ := u.peerCircuitBreakers.GetBreaker("other-peer-id").GetStats()
+		require.Equal(t, 1, failures, "%T: the refusal counts against the peer's circuit breaker", store)
+
+		result, _, err = u.catchupGetBlockHeaders(t.Context(), &model.Block{Header: other[19].Header, Height: 30}, "short-peer-id", "http://short-peer")
+		require.True(t, errors.Is(err, errors.ErrNetworkInvalidResponse), "%T: a list that ends on the checkpoint's height without the cap: %v", store, err)
+		require.Equal(t, "Checkpoint violation", result.StopReason)
+
+		// Catch-up's own call, the route production takes, keeps it the peer's fault.
+		err = u.fetchHeaders(t.Context(), &CatchupContext{blockUpTo: target, peerID: "other-peer-id", baseURL: "http://other-peer"})
+		require.True(t, errors.Is(err, errors.ErrNetworkInvalidResponse), "%T: %v", store, err)
+		require.False(t, isLocalProcessingFault(err), "%T", store)
+		require.False(t, isLocalCatchupFault(err), "%T", store)
 	}
 }
 
