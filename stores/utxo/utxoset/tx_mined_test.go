@@ -17,16 +17,18 @@ func TestOverlappingPrunerDoesNotCountAPeersPartitionDrop(t *testing.T) {
 	before := testutil.ToFloat64(partitionsDropped.WithLabelValues("tx_mined"))
 
 	s.dropHook = func(window string) {
-		// A peer listed the same window and completed its drop first.
-		_, err := s.pool.Exec(ctx, fmt.Sprintf(`DROP TABLE %s;
-DELETE FROM tx_mined_stamped WHERE window_start = 0;
-UPDATE tx_mined_floor SET floor = 1 WHERE id = 0;`, window))
+		// Someone else removed the table first and left its completion record and the floor behind.
+		_, err := s.pool.Exec(ctx, fmt.Sprintf(`DROP TABLE %s`, window))
 		require.NoError(t, err)
 		s.dropHook = nil
 	}
 
 	require.Zero(t, dropStamped(t, s, ctx, tip))
 	require.Equal(t, before, testutil.ToFloat64(partitionsDropped.WithLabelValues("tx_mined")))
+
+	var records int
+	require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM tx_mined_stamped WHERE window_start = 0`).Scan(&records))
+	require.Zero(t, records, "the completion record goes with the table")
 
 	floors, err := s.Floors(ctx)
 	require.NoError(t, err)
