@@ -1219,20 +1219,6 @@ func TestServerWaitForShutdown(t *testing.T) {
 	}, "WaitForShutdown method should exist")
 }
 
-// TestBanPeerForDurationMsgStruct tests the banPeerForDurationMsg structure
-func TestBanPeerForDurationMsgStruct(t *testing.T) {
-	sp := &serverPeer{}
-	banUntil := int64(1234567890)
-
-	msg := banPeerForDurationMsg{
-		peer:  sp,
-		until: banUntil,
-	}
-
-	assert.Equal(t, sp, msg.peer)
-	assert.Equal(t, banUntil, msg.until)
-}
-
 // TestServerTransactionConfirmed tests the TransactionConfirmed method
 func TestServerTransactionConfirmed(t *testing.T) {
 	s := &server{}
@@ -1604,6 +1590,147 @@ func TestAnnounceNewTransactionsReachesPeerInBatchOrder(t *testing.T) {
 	require.Equal(t, want, seen)
 }
 
+// A ban names an IP or a subnet while a peer's Addr() is "IP:port". handleBanEvent must still
+// disconnect every connected peer the ban covers, not only the first, and leave the rest.
+func TestHandleBanEvent_DisconnectsEveryPeerTheBanCovers(t *testing.T) {
+	srv := &server{logger: ulogger.TestLogger{}, query: make(chan interface{}), banList: emptyWritableBanList(t)}
+	state := newTestPeerState()
+
+	for i, addr := range []string{"10.0.0.5:8333", "10.0.0.9:51234", "192.168.1.1:8333"} {
+		state.inboundPeers.Set(int32(i), newTestOutboundPeer(t, srv, addr))
+	}
+
+	// handleBanEvent hands the disconnect to the peer handler; serve it here
+	go func() {
+		for msg := range srv.query {
+			srv.handleQuery(state, msg)
+		}
+	}()
+	t.Cleanup(func() { close(srv.query) })
+
+	_, subnet, err := net.ParseCIDR("10.0.0.0/24")
+	require.NoError(t, err)
+
+	// handleBanEvent asks the ban list which peers a ban covers, so the ban is recorded first, as
+	// banList.Add does before it publishes the event
+	require.NoError(t, srv.banList.Add(t.Context(), "10.0.0.0/24", time.Now().Add(time.Hour)))
+	srv.handleBanEvent(t.Context(), p2p.BanEvent{Action: "add", IP: "10.0.0.0/24", Subnet: subnet})
+
+	remaining := state.inboundPeers.Range()
+	require.Len(t, remaining, 1, "both peers in the subnet go, the other stays")
+
+	for _, sp := range remaining {
+		require.Equal(t, "192.168.1.1:8333", sp.Addr())
+	}
+
+	// a ban of one host, which is what a misbehaviour ban publishes (no subnet)
+	require.NoError(t, srv.banList.Add(t.Context(), "192.168.1.1", time.Now().Add(time.Hour)))
+	srv.handleBanEvent(t.Context(), p2p.BanEvent{Action: "add", IP: "192.168.1.1"})
+	require.Empty(t, state.inboundPeers.Range())
+}
+
+// The peer loop's own ban list finds a host however the reconnecting peer spells its IP. Lifted
+// from the shared list only (as a p2p-side unban does), the host is still refused by this one.
+func TestHandleAddPeerMsg_RefusesABannedHostInAnySpelling(t *testing.T) {
+	origCfg := cfg
+	cfg = &config{BanDuration: time.Hour, MaxPeers: 8, MaxPeersPerIP: 8}
+
+	t.Cleanup(func() { cfg = origCfg })
+
+	srv := &server{ctx: t.Context(), logger: ulogger.TestLogger{}, banList: emptyWritableBanList(t)}
+	state := newTestPeerState()
+
+	admitted := newTestOutboundPeer(t, srv, "10.0.0.6:8333")
+	admitted.ctx = t.Context()
+	require.True(t, srv.handleAddPeerMsg(state, admitted), "a host that is not banned is admitted")
+
+	banned := newTestOutboundPeer(t, srv, "10.0.0.5:8333")
+	banned.ctx = t.Context()
+	srv.handleBanPeerMsg(state, banned)
+	require.NoError(t, srv.banList.Remove(t.Context(), "10.0.0.5"))
+
+	reconnecting := newTestOutboundPeer(t, srv, "[::ffff:10.0.0.5]:8333")
+	reconnecting.ctx = t.Context()
+	require.False(t, srv.handleAddPeerMsg(state, reconnecting), "the IPv4-mapped spelling of a banned host is refused")
+}
+
+// The same with IPv6: a peer's Addr() is "[addr]:port" and a ban is an address or a CIDR prefix.
+func TestHandleBanEvent_DisconnectsIPv6PeersInTheBannedSubnet(t *testing.T) {
+	srv := &server{logger: ulogger.TestLogger{}, query: make(chan interface{}), banList: emptyWritableBanList(t)}
+	state := newTestPeerState()
+
+	for i, addr := range []string{"[2001:db8::7]:8333", "[2001:db8:0:1::9]:8333", "[2001:db9::1]:8333", "[::ffff:10.0.0.5]:8333"} {
+		state.inboundPeers.Set(int32(i), newTestOutboundPeer(t, srv, addr))
+	}
+
+	go func() {
+		for msg := range srv.query {
+			srv.handleQuery(state, msg)
+		}
+	}()
+	t.Cleanup(func() { close(srv.query) })
+
+	_, subnet, err := net.ParseCIDR("2001:db8::/32")
+	require.NoError(t, err)
+
+	require.NoError(t, srv.banList.Add(t.Context(), "2001:db8::/32", time.Now().Add(time.Hour)))
+	srv.handleBanEvent(t.Context(), p2p.BanEvent{Action: "add", IP: "2001:db8::/32", Subnet: subnet})
+
+	remaining := map[string]bool{}
+	for _, sp := range state.inboundPeers.Range() {
+		remaining[sp.Addr()] = true
+	}
+
+	require.Equal(t, map[string]bool{"[2001:db9::1]:8333": true, "[::ffff:10.0.0.5]:8333": true}, remaining)
+
+	// an IPv4 subnet covers an IPv4-mapped peer
+	_, v4, err := net.ParseCIDR("10.0.0.0/24")
+	require.NoError(t, err)
+
+	require.NoError(t, srv.banList.Add(t.Context(), "10.0.0.0/24", time.Now().Add(time.Hour)))
+	srv.handleBanEvent(t.Context(), p2p.BanEvent{Action: "add", IP: "10.0.0.0/24", Subnet: v4})
+	require.Len(t, state.inboundPeers.Range(), 1)
+}
+
+// One disconnect request removes every peer it matches in a list, not only the first, and answers
+// nil. handleBanEvent asks again until nothing matches, so this is only visible on a single request.
+func TestHandleQuery_DisconnectNodeRemovesEveryMatchingPeerInAList(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		list func(*peerState) *txmap.SyncedMap[int32, *serverPeer]
+	}{
+		{name: "inbound", list: func(ps *peerState) *txmap.SyncedMap[int32, *serverPeer] { return ps.inboundPeers }},
+		{name: "outbound", list: func(ps *peerState) *txmap.SyncedMap[int32, *serverPeer] { return ps.outboundPeers }},
+		{name: "persistent (addnode)", list: func(ps *peerState) *txmap.SyncedMap[int32, *serverPeer] { return ps.persistentPeers }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := &server{logger: ulogger.TestLogger{}}
+			state := newTestPeerState()
+			list := tc.list(state)
+
+			for i, addr := range []string{"10.0.0.5:8333", "10.0.0.9:51234", "192.168.1.1:8333"} {
+				list.Set(int32(i), newTestOutboundPeer(t, srv, addr))
+			}
+
+			msg := disconnectNodeMsg{
+				cmp:   func(sp *serverPeer) bool { return sp.Addr() != "192.168.1.1:8333" },
+				reply: make(chan error, 1),
+			}
+
+			srv.handleQuery(state, msg)
+
+			require.NoError(t, <-msg.reply)
+
+			remaining := list.Range()
+			require.Len(t, remaining, 1, "both matching peers go on one request")
+
+			for _, sp := range remaining {
+				require.Equal(t, "192.168.1.1:8333", sp.Addr())
+			}
+		})
+	}
+}
+
 // A ban recorded while the server is running reaches the peer loop, which is what disconnects a
 // connected peer at the banned address. Start used to run the peer loop in the foreground and only
 // launch the ban listener after it, so the listener started at shutdown: nothing drained the ban
@@ -1677,6 +1804,7 @@ func TestBanListEvent_DisconnectsTheBannedPeers(t *testing.T) {
 		ban           string
 		banned        []string // outbound peers
 		bannedInbound []string
+		bannedAddnode []string // persistent peers
 		spared        []string
 	}{
 		{
@@ -1698,14 +1826,20 @@ func TestBanListEvent_DisconnectsTheBannedPeers(t *testing.T) {
 			spared: []string{"[2001:db8::2]:8333"},
 		},
 		{
-			// The peer loop answers one request by disconnecting one inbound
-			// peer and stops there, so the outbound peer at the same host is
-			// only reached by asking again.
+			// The peer loop answers one request by disconnecting the matching
+			// inbound peers and stops there, so the outbound peer at the same
+			// host is only reached by asking again.
 			name:          "a host ban disconnects both the inbound and the outbound peer at that host",
 			ban:           "10.0.0.1",
 			banned:        []string{"10.0.0.1:8333"},
 			bannedInbound: []string{"10.0.0.1:50000"},
 			spared:        []string{"10.0.0.2:8333"},
+		},
+		{
+			name:          "a subnet ban disconnects an addnode peer inside it",
+			ban:           "10.0.3.0/24",
+			bannedAddnode: []string{"10.0.3.4:8333"},
+			spared:        []string{"10.0.4.4:8333"},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1732,6 +1866,10 @@ func TestBanListEvent_DisconnectsTheBannedPeers(t *testing.T) {
 
 			for i, addr := range tc.bannedInbound {
 				state.inboundPeers.Set(int32(i), newTestInboundPeer(t, s, addr))
+			}
+
+			for i, addr := range tc.bannedAddnode {
+				state.persistentPeers.Set(int32(i), newTestOutboundPeer(t, s, addr))
 			}
 
 			// Serve the peer loop's query channel, as peerHandler does.
@@ -1766,6 +1904,13 @@ func TestBanListEvent_DisconnectsTheBannedPeers(t *testing.T) {
 					_, still := state.inboundPeers.Get(int32(i))
 					return !still
 				}, 5*time.Second, 10*time.Millisecond, "the inbound peer at %s is banned and must be disconnected", addr)
+			}
+
+			for i, addr := range tc.bannedAddnode {
+				require.Eventually(t, func() bool {
+					_, still := state.persistentPeers.Get(int32(i))
+					return !still
+				}, 5*time.Second, 10*time.Millisecond, "the addnode peer at %s is banned and must be disconnected", addr)
 			}
 
 			for _, addr := range tc.spared {
@@ -1865,12 +2010,6 @@ func TestBanHandlers_DoNotBlockThePeerLoopWhenTheBanListenerIsBehind(t *testing.
 		{
 			name: "a misbehaving peer",
 			ban:  func(s *server, state *peerState, sp *serverPeer) { s.handleBanPeerMsg(state, sp) },
-		},
-		{
-			name: "a ban for a set duration",
-			ban: func(s *server, state *peerState, sp *serverPeer) {
-				s.handleBanPeerForDurationMsg(state, sp, time.Now().Add(time.Hour).Unix())
-			},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
