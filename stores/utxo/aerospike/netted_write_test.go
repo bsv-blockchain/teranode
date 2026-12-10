@@ -692,7 +692,7 @@ func TestNettedListWrite(t *testing.T) {
 
 			// A concurrent validator of A marks it conflicting and stops before its give-back.
 			store.SetSettleAfterStepForTest(func(int) bool { return true })
-			_, err := utxostore.SettleRefusedUnfinished(ctx, store, a)
+			_, err := utxostore.SettleRefusedUnfinished(ctx, store, a, height)
 			require.Error(t, err)
 			store.SetSettleAfterStepForTest(nil)
 		}
@@ -803,13 +803,13 @@ func TestNettedListWrite(t *testing.T) {
 				_, err := store.Spend(ctx, parent, height, utxostore.IgnoreFlags{IgnoreLocked: true})
 				require.Error(t, err)
 
-				requireSettles(t, client, store, parent)
+				requireSettles(t, client, store, parent, height)
 				requireSpender(t, store, root, 0, other, 0)
 
 				_, err = store.Spend(ctx, child, height, utxostore.IgnoreFlags{IgnoreLocked: true})
 				require.Error(t, err)
 
-				requireSettles(t, client, store, child)
+				requireSettles(t, client, store, child, height)
 				requireUnspent(t, store, parent, 0)
 
 				return
@@ -838,8 +838,8 @@ func TestNettedListWrite(t *testing.T) {
 			require.True(t, readRaw(t, client, store, parent.TxIDChainHash()).Creating)
 			require.True(t, readRaw(t, client, store, child.TxIDChainHash()).Creating)
 
-			requireSettles(t, client, store, parent)
-			requireSettles(t, client, store, child)
+			requireSettles(t, client, store, parent, height)
+			requireSettles(t, client, store, child, height)
 			requireSpender(t, store, root, 0, other, 0)
 			requireUnspent(t, store, parent, 0)
 		})
@@ -861,7 +861,7 @@ func TestNettedListWriteRaces(t *testing.T) {
 		// its parent. The finish refuses the child, but the claim stays: an open race (PR body, Limits).
 		rec := newNettedRecorder(store)
 		rec.before = map[string]func(){callClaims: func() {
-			settled, err := utxostore.SettleRefusedUnfinished(ctx, store, child)
+			settled, err := utxostore.SettleRefusedUnfinished(ctx, store, child, height)
 			require.NoError(t, err)
 			require.True(t, settled)
 		}}
@@ -900,7 +900,7 @@ func TestNettedListWriteRaces(t *testing.T) {
 
 		for i, tx := range w.Txs[1:] {
 			require.Equal(t, utxostore.MultiTxParentFailed, results[i+1].Status, "tx %d", i+1)
-			requireSettles(t, client, store, tx)
+			requireSettles(t, client, store, tx, height)
 		}
 	})
 
@@ -1102,7 +1102,7 @@ func TestNettedListWriteRaces(t *testing.T) {
 		// The validator's route carries other satoshis for input 0, and is refused on input 1.
 		both.Inputs[0].PreviousTxSatoshis++
 
-		settled, err := utxostore.SettleRefusedUnfinished(ctx, store, both)
+		settled, err := utxostore.SettleRefusedUnfinished(ctx, store, both, height)
 		if !store.OutpointOnlySpendReady() {
 			// A server without the hash skip cannot give it back: the record is marked, and its spend stays.
 			require.Error(t, err)
@@ -1147,7 +1147,7 @@ func TestNettedListWriteRaces(t *testing.T) {
 		require.NoError(t, store.FinishUnfinished(ctx, []chainhash.Hash{*child.TxIDChainHash()})[0])
 
 		// The parent gives back its own input; the claim its finished child holds stays with the child.
-		requireSettles(t, client, store, parent)
+		requireSettles(t, client, store, parent, height)
 		requireUnspent(t, store, root, 0)
 		requireSpender(t, store, parent, 0, child, 0)
 
@@ -1164,7 +1164,7 @@ func TestNettedListWriteRaces(t *testing.T) {
 		require.NoError(t, aErr)
 		require.NoError(t, client.PutBins(nil, key, aerospike.NewBin(fields.Creating.String(), true), aerospike.NewBin(fields.External.String(), true)))
 
-		settled, err := utxostore.SettleRefusedUnfinished(ctx, store, other.Txs[1])
+		settled, err := utxostore.SettleRefusedUnfinished(ctx, store, other.Txs[1], height)
 		require.True(t, errors.Is(err, errors.ErrTxCreating), "%v", err)
 		require.False(t, settled)
 		require.True(t, readRaw(t, client, store, other.Txs[1].TxIDChainHash()).Creating)
@@ -1174,7 +1174,7 @@ func TestNettedListWriteRaces(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, md.Conflicting, "another kind of create was marked conflicting")
 
-		released, err := utxostore.ReleaseRefusedUnfinished(ctx, store, other.Txs[1])
+		released, err := utxostore.ReleaseRefusedUnfinished(ctx, store, other.Txs[1], height)
 		require.True(t, errors.Is(err, errors.ErrTxCreating), "%v", err)
 		require.False(t, released)
 
@@ -1186,7 +1186,7 @@ func TestNettedListWriteRaces(t *testing.T) {
 		// Nor is one such create already marks conflicting: its creating bin is its own completion marker.
 		require.NoError(t, client.PutBins(nil, key, aerospike.NewBin(fields.Conflicting.String(), true)))
 
-		settled, err = utxostore.SettleRefusedUnfinished(ctx, store, other.Txs[1])
+		settled, err = utxostore.SettleRefusedUnfinished(ctx, store, other.Txs[1], height)
 		require.True(t, errors.Is(err, errors.ErrTxCreating), "%v", err)
 		require.False(t, settled)
 		require.True(t, readRaw(t, client, store, other.Txs[1].TxIDChainHash()).Creating)
@@ -1928,7 +1928,7 @@ func TestNettedListWriteDeadlines(t *testing.T) {
 			requireSpender(t, store, parent, 0, child, 0)
 
 			stopCtx, done := tc.stop(t, store, client, parent)
-			_, err := store.SettleUnfinished(stopCtx, child, *child.TxIDChainHash())
+			_, err := store.SettleUnfinished(stopCtx, child, *child.TxIDChainHash(), height)
 			done()
 
 			require.ErrorContains(t, err, tc.wantErr)
@@ -1941,7 +1941,7 @@ func TestNettedListWriteDeadlines(t *testing.T) {
 			}
 
 			// A repeat finds the record marked and unfinished, and completes the settle.
-			requireSettles(t, client, store, child)
+			requireSettles(t, client, store, child, height)
 			requireUnspent(t, store, parent, 0)
 		})
 	}
@@ -2004,7 +2004,7 @@ func TestNettedListWriteRefusedByAnAbandonedRecord(t *testing.T) {
 			lock := uint32(0x7a000000) + uint32(k)<<4 //nolint:gosec // test data
 			s := abandonedRecordScenario(t, client, store, height, lock, kill.kill)
 
-			settled, err := utxostore.SettleRefusedUnfinished(ctx, store, s.t)
+			settled, err := utxostore.SettleRefusedUnfinished(ctx, store, s.t, height)
 			require.NoError(t, err)
 			require.True(t, settled, "T settles as conflicting instead of waiting on W")
 			requireSettled(t, client, store, s)
@@ -2031,7 +2031,7 @@ func TestNettedListWriteRefusedByAnAbandonedRecord(t *testing.T) {
 			retry, err := store.SpendAndCreateMulti(ctx, []*bt.Tx{s.r, s.p, s.w}, height, utxostore.WithIgnoreLocked(true))
 			require.NoError(t, err)
 			require.Equal(t, utxostore.MultiTxFailed, retry[2].Status)
-			requireSettles(t, client, store, s.w)
+			requireSettles(t, client, store, s.w, height)
 			requireSpender(t, store, s.x, 0, s.t, 1)
 			requireUnspent(t, store, s.p, 0)
 		})
@@ -2052,7 +2052,7 @@ func TestSettleUnfinishedKillPoints(t *testing.T) {
 			s := abandonedRecordScenario(t, client, store, height, lock, map[string]int{callFinish: 0})
 
 			store.SetSettleAfterStepForTest(func(step int) bool { return step == stop })
-			_, err := utxostore.SettleRefusedUnfinished(ctx, store, s.t)
+			_, err := utxostore.SettleRefusedUnfinished(ctx, store, s.t, height)
 			require.Error(t, err)
 			store.SetSettleAfterStepForTest(nil)
 
@@ -2086,7 +2086,7 @@ func TestSettleUnfinishedKillPoints(t *testing.T) {
 			require.True(t, errors.Is(errs[0], errors.ErrTxExists), "a claim refuses a marked record: %v", errs[0])
 			require.Zero(t, readRaw(t, client, store, s.t.TxIDChainHash()).SpentUtxos)
 
-			settled, err := utxostore.SettleRefusedUnfinished(ctx, store, s.t)
+			settled, err := utxostore.SettleRefusedUnfinished(ctx, store, s.t, height)
 			require.NoError(t, err)
 			require.True(t, settled)
 			requireSettled(t, client, store, s)
@@ -2102,7 +2102,7 @@ func TestSettleUnfinishedKillPoints(t *testing.T) {
 		errs := store.FinishUnfinished(ctx, []chainhash.Hash{*s.t.TxIDChainHash()})
 		require.NoError(t, errs[0])
 
-		settled, err := utxostore.SettleRefusedUnfinished(ctx, store, s.t)
+		settled, err := utxostore.SettleRefusedUnfinished(ctx, store, s.t, height)
 		require.NoError(t, err)
 		require.False(t, settled, "a finished record is left for the retry")
 
@@ -2291,12 +2291,12 @@ func TestReleaseUnfinished(t *testing.T) {
 
 			s := refusedListScenario(t, client, store, height, 0x7c000000+uint32(k)<<4, refusal) //nolint:gosec // test data
 
-			released, err := utxostore.ReleaseRefusedUnfinished(ctx, store, s.t)
+			released, err := utxostore.ReleaseRefusedUnfinished(ctx, store, s.t, height)
 			require.NoError(t, err)
 			require.True(t, released)
 			requireReleased(t, client, store, s)
 
-			released, err = utxostore.ReleaseRefusedUnfinished(ctx, store, s.t)
+			released, err = utxostore.ReleaseRefusedUnfinished(ctx, store, s.t, height)
 			require.NoError(t, err)
 			require.True(t, released, "a second release finds nothing to do")
 
@@ -2326,14 +2326,14 @@ func TestReleaseUnfinished(t *testing.T) {
 
 			calls := 0
 			store.SetSettleAfterStepForTest(func(int) bool { calls++; return calls == stop })
-			_, err := utxostore.ReleaseRefusedUnfinished(ctx, store, s.t)
+			_, err := utxostore.ReleaseRefusedUnfinished(ctx, store, s.t, height)
 			require.Error(t, err)
 			store.SetSettleAfterStepForTest(nil)
 
 			errs := store.FinishUnfinished(ctx, []chainhash.Hash{*s.t.TxIDChainHash()})
 			require.True(t, errors.Is(errs[0], errors.ErrTxConflicting), "a finish refuses a record being released: %v", errs[0])
 
-			released, err := utxostore.ReleaseRefusedUnfinished(ctx, store, s.t)
+			released, err := utxostore.ReleaseRefusedUnfinished(ctx, store, s.t, height)
 			require.NoError(t, err)
 			require.True(t, released)
 			requireReleased(t, client, store, s)
@@ -2354,7 +2354,7 @@ func TestReleaseUnfinished(t *testing.T) {
 		})
 		t.Cleanup(func() { store.SetSettleAfterStepForTest(nil) })
 
-		released, err := utxostore.ReleaseRefusedUnfinished(ctx, store, s.t)
+		released, err := utxostore.ReleaseRefusedUnfinished(ctx, store, s.t, height)
 		require.NoError(t, err)
 		require.True(t, released)
 		require.Len(t, raced, 8)
@@ -2373,7 +2373,7 @@ func TestReleaseUnfinished(t *testing.T) {
 		s := refusedListScenario(t, client, store, height, 0x7c000400, "immature")
 
 		store.SetSettleAfterStepForTest(func(step int) bool { return step == 2 })
-		_, err := utxostore.SettleRefusedUnfinished(ctx, store, s.t)
+		_, err := utxostore.SettleRefusedUnfinished(ctx, store, s.t, height)
 		require.Error(t, err)
 		store.SetSettleAfterStepForTest(nil)
 
@@ -2381,7 +2381,7 @@ func TestReleaseUnfinished(t *testing.T) {
 		require.NoError(t, err)
 		require.Contains(t, children, *s.t.TxIDChainHash(), "the stopped settle listed T")
 
-		released, err := utxostore.ReleaseRefusedUnfinished(ctx, store, s.t)
+		released, err := utxostore.ReleaseRefusedUnfinished(ctx, store, s.t, height)
 		require.NoError(t, err)
 		require.True(t, released)
 		requireReleased(t, client, store, s)
@@ -2409,9 +2409,11 @@ func TestReleaseUnfinished(t *testing.T) {
 
 		_, err = store.CreateUnfinished(ctx, tx, height)
 		require.NoError(t, err)
-		require.NoError(t, store.SetBlockHeight(height))
 
-		released, err := store.ReleaseUnfinished(ctx, tx, *tx.TxIDChainHash())
+		// The store's own height is far ahead (a reset); the age is judged against the attempt's height.
+		require.NoError(t, store.SetBlockHeight(height+1000))
+
+		released, err := store.ReleaseUnfinished(ctx, tx, *tx.TxIDChainHash(), height)
 		require.NoError(t, err)
 		require.True(t, released)
 		requireUnspent(t, store, y, 0)
@@ -2429,7 +2431,7 @@ func TestReleaseUnfinished(t *testing.T) {
 		s := refusedListScenario(t, client, store, height, 0x7c000300, "immature")
 		require.NoError(t, store.FinishUnfinished(ctx, []chainhash.Hash{*s.t.TxIDChainHash()})[0])
 
-		released, err := utxostore.ReleaseRefusedUnfinished(ctx, store, s.t)
+		released, err := utxostore.ReleaseRefusedUnfinished(ctx, store, s.t, height)
 		require.NoError(t, err)
 		require.False(t, released)
 		require.True(t, readRaw(t, client, store, s.t.TxIDChainHash()).Exists)
@@ -2443,9 +2445,11 @@ func TestNettedListWriteGivesBackAReleasedTransaction(t *testing.T) {
 	for k, tc := range []struct {
 		name      string
 		stop      bool // the list stops between its probe for T and its give-back, then is repeated
+		cancel    bool // the caller cancels during the claims, so the list returns stopped
 		prestored bool // R and P are stored first, so the list runs level by level and nothing releases Q early
 	}{
 		{name: "the list gives back the claim that landed after the release"},
+		{name: "a list its caller cancels still gives back the claim that landed after the release", cancel: true},
 		{name: "stopped between the probe and the give-back, a level-path repeat clears it", stop: true},
 		{name: "on the level path a child whose parent failed is released, not left", prestored: true},
 	} {
@@ -2455,10 +2459,10 @@ func TestNettedListWriteGivesBackAReleasedTransaction(t *testing.T) {
 
 			const height = 1700
 
-			lock := uint32(0x7d000600) + uint32(k)*0x10 //nolint:gosec // three rows
+			lock := uint32(0x7d000600) + uint32(k)*0x10 //nolint:gosec // four rows
 
-			a, f := nettedOutside(t, lock), nettedOutside(t, lock+1)
-			for _, outside := range []*bt.Tx{a, f} {
+			a, f, g := nettedOutside(t, lock), nettedOutside(t, lock+1), nettedOutside(t, lock+6)
+			for _, outside := range []*bt.Tx{a, f, g} {
 				_, _, err := store.SpendAndCreate(ctx, outside, height-1, utxostore.WithCreateOnly())
 				require.NoError(t, err)
 			}
@@ -2478,6 +2482,11 @@ func TestNettedListWriteGivesBackAReleasedTransaction(t *testing.T) {
 
 			p := nettedSpendOutput(t, r, 1)
 			p.LockTime = lock + 4
+
+			if tc.cancel {
+				// A second outside spender, so with one spend at a time one is still queued at the cancel.
+				nettedAddInput(t, p, g, 0)
+			}
 
 			tx := nettedSpendOutput(t, q, 0)
 			tx.LockTime = lock + 5
@@ -2503,7 +2512,18 @@ func TestNettedListWriteGivesBackAReleasedTransaction(t *testing.T) {
 					released             bool
 				)
 
+				listCtx, cancelList := context.WithCancel(ctx)
+				defer cancelList()
+
+				widths := utxostore.UniformSpendAndCreateMultiWidths(64)
+				released0 := make(chan struct{})
+
 				rec := newNettedRecorder(store)
+				if tc.cancel {
+					widths.Spend = 1
+					rec.before = map[string]func(){callSpend: func() { <-released0 }}
+				}
+
 				rec.beforeClaims = func(ctx context.Context, parents []*bt.Tx, claims [][]utxostore.PrefilledSpend, h uint32, ignoreLocked bool) {
 					for n, parent := range parents {
 						if parent.TxIDChainHash().IsEqual(q.TxIDChainHash()) {
@@ -2511,19 +2531,30 @@ func TestNettedListWriteGivesBackAReleasedTransaction(t *testing.T) {
 						}
 					}
 
-					released, releaseErr = utxostore.ReleaseRefusedUnfinished(ctx, store, q)
+					released, releaseErr = utxostore.ReleaseRefusedUnfinished(ctx, store, q, height)
+
+					if tc.cancel {
+						cancelList()
+					}
+
+					close(released0)
 				}
 
 				if tc.stop {
 					store.SetReverseAfterProbeForTest(func(txid chainhash.Hash) bool { return txid.IsEqual(tx.TxIDChainHash()) })
 				}
 
-				results, multiErr := utxostore.DefaultSpendAndCreateMulti(ctx, rec, utxostore.UniformSpendAndCreateMultiWidths(64), list, height, utxostore.WithIgnoreLocked(true))
-				require.NoError(t, multiErr)
+				results, multiErr := utxostore.DefaultSpendAndCreateMulti(listCtx, rec, widths, list, height, utxostore.WithIgnoreLocked(true))
 				require.NoError(t, claimErr)
 				require.NoError(t, releaseErr)
 				require.True(t, released)
-				require.Equal(t, utxostore.MultiTxFailed, results[3].Status, "%v", results[3].Err)
+
+				if tc.cancel {
+					require.Error(t, multiErr, "the list was not stopped by the cancel")
+				} else {
+					require.NoError(t, multiErr)
+					require.Equal(t, utxostore.MultiTxFailed, results[3].Status, "%v", results[3].Err)
+				}
 
 				if tc.stop {
 					resp, spendErr := store.GetSpend(ctx, &utxostore.Spend{TxID: p.TxIDChainHash(), Vout: 0})
@@ -2540,7 +2571,7 @@ func TestNettedListWriteGivesBackAReleasedTransaction(t *testing.T) {
 			}
 
 			// The fallback refuses Q at its frozen input and releases it.
-			_, err = utxostore.ReleaseRefusedUnfinished(ctx, store, q)
+			_, err = utxostore.ReleaseRefusedUnfinished(ctx, store, q, height)
 			if err != nil {
 				require.True(t, errors.Is(err, errors.ErrTxNotFound), "%v", err)
 			}
@@ -2561,12 +2592,12 @@ func TestNettedListWriteGivesBackAReleasedTransaction(t *testing.T) {
 
 // requireSettles settles tx's record as conflicting and checks it is finished, conflicting and owns no
 // input.
-func requireSettles(t *testing.T, client *uaerospike.Client, store *teranode_aerospike.Store, tx *bt.Tx) {
+func requireSettles(t *testing.T, client *uaerospike.Client, store *teranode_aerospike.Store, tx *bt.Tx, height uint32) {
 	t.Helper()
 
 	ctx := context.Background()
 
-	settled, err := utxostore.SettleRefusedUnfinished(ctx, store, tx)
+	settled, err := utxostore.SettleRefusedUnfinished(ctx, store, tx, height)
 	require.NoError(t, err)
 	require.True(t, settled)
 	require.False(t, readRaw(t, client, store, tx.TxIDChainHash()).Creating)

@@ -54,7 +54,7 @@ type UnfinishedListWriter interface {
 	// spend does, and leaves a spend recorded long ago (IsHistoricalSpend). A list calls it for a
 	// transaction a release deleted after the list wrote its claims and spends. reversed is false when
 	// a record exists.
-	ReverseMissing(ctx context.Context, tx *bt.Tx, txid chainhash.Hash) (reversed bool, err error)
+	ReverseMissing(ctx context.Context, tx *bt.Tx, txid chainhash.Hash, blockHeight uint32) (reversed bool, err error)
 	// FinishFoundUnfinished finishes tx's record when it is one CreateUnfinished left unfinished and
 	// was not written by the caller, keeping every claim it holds. Any other record is left as it is.
 	FinishFoundUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash.Hash) error
@@ -63,14 +63,14 @@ type UnfinishedListWriter interface {
 	// spend tx owns, and clears the creating bin. A finish refuses a conflicting record. settled is
 	// false when the record is finished and not conflicting: another writer finished it first. A
 	// record another kind of create holds answers ErrTxCreating.
-	SettleUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash.Hash) (settled bool, err error)
+	SettleUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash.Hash, blockHeight uint32) (settled bool, err error)
 	// ReleaseUnfinished deletes tx's unfinished record after reversing every spend it owns, except one
 	// recorded long ago, as main leaves a transaction refused at an immature, frozen or hash-mismatched
 	// input: with no record. It marks the
 	// record conflicting first, so no finish lands, and releases each unfinished record that spends
 	// one of its outputs. released is false when the record is finished. A record another kind of
 	// create holds answers ErrTxCreating.
-	ReleaseUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash.Hash) (released bool, err error)
+	ReleaseUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash.Hash, blockHeight uint32) (released bool, err error)
 }
 
 // asUnfinishedListWriter returns s as an UnfinishedListWriter that nets lists above the checkpoint.
@@ -162,7 +162,28 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 	// finished[i]: chained transaction i's record holds its spends and is finished.
 	finished := make([]bool, len(txs))
 
+	// giveBackReleased probes each chained transaction this call created and did not finish. One whose
+	// record a release deleted after this call wrote claims or spends for it has those given back
+	// (reverseMissing). It runs on every return after the first wave, a stopped one included, under a
+	// bound detached from the caller's context.
+	giveBackReleased := func() {
+		reverseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bound)
+		defer cancel()
+
+		for i := range txs {
+			if role[i] != nettedChained || !createdUnfinished[i] || finished[i] {
+				continue
+			}
+
+			if err := reverseMissing(reverseCtx, w, txs[i], txids[i], blockHeight); err != nil {
+				results[i] = SpendAndCreateMultiResult{Status: MultiTxFailed, Meta: results[i].Meta, Spends: results[i].Spends, Err: err}
+			}
+		}
+	}
+
 	stopped := func() ([]SpendAndCreateMultiResult, error) {
+		giveBackReleased()
+
 		return nettedStopped(ctx, lanes, role, results, finished)
 	}
 
@@ -228,7 +249,7 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 				if finishErr := w.FinishUnfinished(callCtx, []chainhash.Hash{txids[i]})[0]; finishErr != nil {
 					err := errors.NewProcessingError("SpendAndCreateMulti: finishing %s failed", txids[i], finishErr)
 					if errors.Is(finishErr, errors.ErrTxNotFound) {
-						if reverseErr := reverseMissing(callCtx, w, txs[i], txids[i]); reverseErr != nil {
+						if reverseErr := reverseMissing(callCtx, w, txs[i], txids[i], blockHeight); reverseErr != nil {
 							err = reverseErr
 						}
 					}
@@ -450,21 +471,6 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 			cancel()
 		}
 
-		// A release can delete the record of a chained transaction this call created after the call
-		// made claims and spends for it, so the transaction ends failed. Those are given back.
-		reverseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bound)
-
-		for i := range txs {
-			if role[i] != nettedChained || !createdUnfinished[i] || results[i].Status == MultiTxCreated {
-				continue
-			}
-
-			if err := reverseMissing(reverseCtx, w, txs[i], txids[i]); err != nil {
-				results[i] = SpendAndCreateMultiResult{Status: MultiTxFailed, Meta: results[i].Meta, Spends: results[i].Spends, Err: err}
-			}
-		}
-
-		cancel()
 	}
 
 	tail := make([]int, 0)
@@ -481,6 +487,8 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 		results[i] = levelResult(md, spends, err)
 	})
 
+	giveBackReleased()
+
 	// On the level path a chained transaction whose parent in the list failed is never written, as on
 	// main, but this call created its record unfinished. Nothing claims an output of the failed parent
 	// for it, so that parent's release would not find it: the record is released here, with anything an
@@ -493,7 +501,7 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 				continue
 			}
 
-			if _, releaseErr := w.ReleaseUnfinished(releaseCtx, txs[i], txids[i]); releaseErr != nil &&
+			if _, releaseErr := w.ReleaseUnfinished(releaseCtx, txs[i], txids[i], blockHeight); releaseErr != nil &&
 				!errors.Is(releaseErr, errors.ErrTxNotFound) && !errors.Is(releaseErr, errors.ErrTxCreating) {
 				results[i].Err = errors.NewProcessingError("SpendAndCreateMulti: releasing %s, whose parent failed, failed", txids[i], releaseErr)
 			}
@@ -701,24 +709,24 @@ func nettedStopped(ctx context.Context, lanes *listLanes, role []uint8, results 
 // refused by a double spend, as the validator creates any block transaction whose spend is refused
 // that way. A half-written spender counts as a spender, as on main. A store that writes no
 // unfinished records answers ErrTxCreating, as for a record another kind of create holds.
-func SettleRefusedUnfinished(ctx context.Context, s Store, tx *bt.Tx) (bool, error) {
+func SettleRefusedUnfinished(ctx context.Context, s Store, tx *bt.Tx, blockHeight uint32) (bool, error) {
 	w, ok := As[UnfinishedListWriter](s)
 	if !ok {
 		return false, errors.NewTxCreatingError("%s holds a creating bin of a store that writes no unfinished record", tx.TxIDChainHash())
 	}
 
-	return w.SettleUnfinished(ctx, tx, *tx.TxIDChainHash())
+	return w.SettleUnfinished(ctx, tx, *tx.TxIDChainHash(), blockHeight)
 }
 
 // ReleaseRefusedUnfinished releases tx's unfinished record (UnfinishedListWriter.ReleaseUnfinished).
 // A store that writes no unfinished record has none to release.
-func ReleaseRefusedUnfinished(ctx context.Context, s Store, tx *bt.Tx) (bool, error) {
+func ReleaseRefusedUnfinished(ctx context.Context, s Store, tx *bt.Tx, blockHeight uint32) (bool, error) {
 	w, ok := As[UnfinishedListWriter](s)
 	if !ok {
 		return true, nil
 	}
 
-	return w.ReleaseUnfinished(ctx, tx, *tx.TxIDChainHash())
+	return w.ReleaseUnfinished(ctx, tx, *tx.TxIDChainHash(), blockHeight)
 }
 
 func anyInput(inputs []bool) bool {
@@ -748,8 +756,8 @@ func levelResult(md *meta.Data, spends []*Spend, err error) SpendAndCreateMultiR
 // reverseMissing gives back the claims and spends this list made for tx when a release deleted its
 // record (ReverseMissing): a fallback validation of tx may stop at a missing parent before it spends,
 // and then nothing else would reach them. It returns nil when a record exists or the give-back is done.
-func reverseMissing(ctx context.Context, w UnfinishedListWriter, tx *bt.Tx, txid chainhash.Hash) *errors.Error {
-	if _, err := w.ReverseMissing(ctx, tx, txid); err != nil {
+func reverseMissing(ctx context.Context, w UnfinishedListWriter, tx *bt.Tx, txid chainhash.Hash, blockHeight uint32) *errors.Error {
+	if _, err := w.ReverseMissing(ctx, tx, txid, blockHeight); err != nil {
 		return errors.NewProcessingError("SpendAndCreateMulti: giving back the spends of %s, whose record is gone, failed", txid, err)
 	}
 

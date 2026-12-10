@@ -498,20 +498,20 @@ func (s *unfinishedListStore) FinishFoundUnfinished(context.Context, *bt.Tx, cha
 	return nil
 }
 
-func (s *unfinishedListStore) SettleUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash.Hash) (bool, error) {
-	args := s.Called(ctx, tx, txid)
+func (s *unfinishedListStore) SettleUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash.Hash, blockHeight uint32) (bool, error) {
+	args := s.Called(ctx, tx, txid, blockHeight)
 
 	return args.Bool(0), args.Error(1)
 }
 
-func (s *unfinishedListStore) ReleaseUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash.Hash) (bool, error) {
-	args := s.Called(ctx, tx, txid)
+func (s *unfinishedListStore) ReleaseUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash.Hash, blockHeight uint32) (bool, error) {
+	args := s.Called(ctx, tx, txid, blockHeight)
 
 	return args.Bool(0), args.Error(1)
 }
 
-func (s *unfinishedListStore) ReverseMissing(ctx context.Context, tx *bt.Tx, txid chainhash.Hash) (bool, error) {
-	args := s.Called(ctx, tx, txid)
+func (s *unfinishedListStore) ReverseMissing(ctx context.Context, tx *bt.Tx, txid chainhash.Hash, blockHeight uint32) (bool, error) {
+	args := s.Called(ctx, tx, txid, blockHeight)
 
 	return args.Bool(0), args.Error(1)
 }
@@ -596,7 +596,7 @@ func TestValidator_ValidateInternal_CreateConflicting_TxAlreadyExists(t *testing
 			mockStore.On("SpendAndCreate", mock.Anything, tx, uint32(100), mock.Anything).Return(&meta.Data{}, nil, errors.NewTxExistsError("already exists")).Once()
 
 			if tc.writer {
-				mockStore.On("SettleUnfinished", mock.Anything, tx, *tx.TxIDChainHash()).Return(tc.settled, tc.settleErr)
+				mockStore.On("SettleUnfinished", mock.Anything, tx, *tx.TxIDChainHash(), mock.Anything).Return(tc.settled, tc.settleErr)
 			}
 
 			// GetMeta succeeds — tx exists in store (not yet marked conflicting)

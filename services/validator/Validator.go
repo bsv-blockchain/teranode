@@ -1025,9 +1025,11 @@ func spendConflicts(err error) bool {
 	return spendErr.Code() == errors.ERR_UTXO_SPENT || spendErr.Code() == errors.ERR_TX_CONFLICTING
 }
 
-// refusedSpend reports whether one of spends was refused by a rule that refuses every writer of the
-// transaction alike: an immature coinbase output, a frozen output or a hash mismatch. A double spend
-// is left out, because the spender it met may be provisional.
+// refusedSpend reports whether one of spends was refused by an immature coinbase output, a frozen
+// output or a hash mismatch. The validator takes each input's previous output from the store before
+// it spends (resolveParentOutputs), so a mismatch here means the stored output disagrees with the hash
+// stored for it, which a writer that takes its outputs from the store meets too. A double spend is
+// left out, because the spender it met may be provisional.
 func refusedSpend(spends []*utxo.Spend) bool {
 	for _, spend := range spends {
 		if spend == nil || spend.Err == nil {
@@ -1398,7 +1400,7 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 			// carried on, which gives every spend back, so a conflicting record owns no output.
 			// Another kind of create holding the bin (ErrTxCreating) is answered below, as on main.
 			if txMetaData.Creating && txMetaData.Conflicting {
-				ok, settleErr := utxo.SettleRefusedUnfinished(decoupledCtx, v.utxoStore, tx)
+				ok, settleErr := utxo.SettleRefusedUnfinished(decoupledCtx, v.utxoStore, tx, blockHeight)
 
 				switch {
 				case errors.Is(settleErr, errors.ErrTxCreating):
@@ -1569,7 +1571,7 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 
 						// A record another kind of create holds (ErrTxCreating) is marked below, as on main.
 						if txMetaData.Creating {
-							ok, settleErr := utxo.SettleRefusedUnfinished(decoupledCtx, v.utxoStore, tx)
+							ok, settleErr := utxo.SettleRefusedUnfinished(decoupledCtx, v.utxoStore, tx, blockHeight)
 
 							var settleFail error
 
@@ -1637,12 +1639,12 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 				return txMetaData, err
 			}
 
-			// A transaction refused by a rule that refuses every writer alike has no record on main. An
+			// A transaction refused this way (refusedSpend) has no record on main. An
 			// unfinished record a list left for it (utxo.UnfinishedListWriter) is released, with its
 			// spends and its unfinished descendants, so the verdict below leaves the same state. After a
 			// double spend the record is left to its list, which settles it.
 			if refusedSpend(spentUtxos) {
-				if _, releaseErr := utxo.ReleaseRefusedUnfinished(decoupledCtx, v.utxoStore, tx); releaseErr != nil && !errors.Is(releaseErr, errors.ErrTxCreating) {
+				if _, releaseErr := utxo.ReleaseRefusedUnfinished(decoupledCtx, v.utxoStore, tx, blockHeight); releaseErr != nil && !errors.Is(releaseErr, errors.ErrTxCreating) {
 					err = errors.NewProcessingError("[Validate][%s] releasing the tx's unfinished record failed", txID, releaseErr)
 					span.RecordError(err)
 
