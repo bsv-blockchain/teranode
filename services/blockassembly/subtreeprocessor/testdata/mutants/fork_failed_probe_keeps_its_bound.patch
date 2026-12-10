@@ -1,0 +1,17 @@
+diff --git a/services/blockassembly/subtreeprocessor/fork_lost_delta.go b/services/blockassembly/subtreeprocessor/fork_lost_delta.go
+index b8a037565..e0ffaceb2 100644
+--- a/services/blockassembly/subtreeprocessor/fork_lost_delta.go
++++ b/services/blockassembly/subtreeprocessor/fork_lost_delta.go
+@@ -167,12 +167,6 @@ func (stp *SubtreeProcessor) probeLostAgainstFirst(ctx context.Context, e *forkP
+ 	// A probe that fails from here on holds nothing: its partial delta is garbage, which a GC takes, so
+ 	// its bound is not charged any more. Garbage a GC has not sampled yet is the only thing this stops
+ 	// charging, as the live figure does for any allocation since the last GC.
+-	defer func() {
+-		if err != nil {
+-			l.gateBytes.Store(0)
+-		}
+-	}()
+-
+ 	fits, _, err := stp.forkSetFits(ctx, e.txCount*fastPathSetBytesPerHash+alloc, nil, nil)
+ 	if err != nil {
+ 		return err
