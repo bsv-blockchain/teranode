@@ -169,7 +169,10 @@ Under strict lane input (`utxostore_laneMigration` `rows` or `lanes`, or
 an unmined transaction whose lane position is older than the running cap
 (`utxostore_unminedTxRetention` blocks, default 144), along with every pooled
 transaction that spends it, and locks their records first. A spend of a dropped
-transaction is refused `TX_LOCKED`, which is correct: do not clear the flag. A
+transaction is refused `TX_LOCKED`, which is correct: do not clear the flag. On
+Aerospike the lock covers a transaction's first record only, so a spend of its
+output 128 or later (`utxostore_utxoBatchSize`) is accepted by the validator;
+block assembly keeps that spender out of the template and locks it. A
 transaction kept out when it reaches block assembly is locked at once, but the
 validator's own unlock of it can land after that lock and leave the record
 unlocked until the next reload. Until then this node's validator accepts its
