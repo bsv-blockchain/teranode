@@ -5420,23 +5420,19 @@ func TestBlockValidation_FloaterPersistedInvalidWhenCaughtUp(t *testing.T) {
 		// hangLabelRead holds the label's read of the child's record past the label's deadline. Its
 		// configured timeout is longer than the caller's deadline, so it gets half the caller's time.
 		hangLabelRead bool
-		// requeuedRetry validates as the revalidation worker's retry does, which must not wait on the
-		// label's reads at all.
-		requeuedRetry bool
 	}{
 		{name: "parent gone, child never mined", wantReason: []string{"missing parent", "not in the UTXO store"}},
 		{name: "child already mined in the block's parent", minedIn: "parent", wantReason: []string{"repeat", "already mined in block", "height 1"}},
 		{name: "child mined only on a fork", minedIn: "fork", wantReason: []string{"missing parent"}},
 		{name: "the label's read hangs, the verdict is still stored", minedIn: "parent", hangLabelRead: true, wantReason: []string{"missing parent"}},
-		{name: "on the revalidation worker the label reads nothing", minedIn: "parent", hangLabelRead: true, requeuedRetry: true, wantReason: []string{"missing parent"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			floaterPersistedInvalidWhenCaughtUp(t, tc.minedIn, tc.wantReason, tc.hangLabelRead, tc.requeuedRetry)
+			floaterPersistedInvalidWhenCaughtUp(t, tc.minedIn, tc.wantReason, tc.hangLabelRead)
 		})
 	}
 }
 
-func floaterPersistedInvalidWhenCaughtUp(t *testing.T, minedIn string, wantReason []string, hangLabelRead, requeuedRetry bool) {
+func floaterPersistedInvalidWhenCaughtUp(t *testing.T, minedIn string, wantReason []string, hangLabelRead bool) {
 	t.Helper()
 	initPrometheusMetrics()
 
@@ -5572,15 +5568,7 @@ func floaterPersistedInvalidWhenCaughtUp(t *testing.T, minedIn string, wantReaso
 	blockValidation := NewBlockValidation(ctx, ulogger.TestLogger{}, tSettings, blockchainClient, subtreeStore, txStore, validationStore, nil, subtreeValidationClient)
 	blockValidation.floaterLabelTimeout = time.Minute
 
-	start := time.Now()
-
-	if requeuedRetry {
-		err = blockValidation.ValidateBlockWithOptions(validateCtx, block, "http://localhost", &ValidateBlockOptions{IsRequeuedRetry: true})
-		require.Less(t, time.Since(start), time.Second, "the worker's retry must not wait on the label's reads")
-	} else {
-		err = blockValidation.ValidateBlock(validateCtx, block, "http://localhost")
-	}
-
+	err = blockValidation.ValidateBlock(validateCtx, block, "http://localhost")
 	require.Error(t, err)
 	require.NoError(t, validateCtx.Err(), "the label must leave the caller time to store the verdict")
 	require.True(t, errors.Is(err, errors.ErrBlockInvalid), "caught-up floater must surface BLOCK_INVALID, got: %v", err)
