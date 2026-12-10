@@ -1,0 +1,548 @@
+package backfill
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"encoding/binary"
+	"io"
+	"slices"
+
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/cockroachdb/pebble/v2"
+)
+
+// MainChain is the frozen main chain a source index places transactions on.
+type MainChain interface {
+	// MainHeight returns the height of the main-chain block with this ID.
+	MainHeight(blockID uint32) (uint32, bool)
+
+	// MainBlock returns the ID and hash of the main-chain block at height.
+	MainBlock(height uint32) (uint32, chainhash.Hash, bool)
+}
+
+// Copy is what one stored copy of a transaction says about it: a store's own record of it, or a
+// row or output that carries part of it.
+type Copy struct {
+	// Identity is set on the transaction's own record: an Aerospike master record, or a utxoset
+	// identity row. A transaction with one is readable even when no copy names a block.
+	Identity bool
+	Coinbase bool
+
+	// Own is the lane position the copy holds, lane.None for none.
+	Own uint64
+
+	// Mined is set when the copy names a block the transaction is mined in: BlockID, at Height,
+	// in its subtree Subtree. Height is read only for block ID 0, which a seed writes in place of
+	// a real block: the transaction goes to the main-chain block at that height.
+	Mined   bool
+	BlockID uint32
+	Height  uint32
+	Subtree uint32
+}
+
+// Outcome is what numbering does with a transaction, judged from all its copies.
+type Outcome uint8
+
+// The outcomes. The last four are faults: the conversion refuses a store holding one.
+const (
+	// Positioned: a copy holds a valid position, which the transaction keeps.
+	Positioned Outcome = iota
+
+	// CoinbaseUnpositioned: a coinbase with no position. It takes the coinbase lane's position of
+	// its block, not a backfill position, so numbering leaves it out.
+	CoinbaseUnpositioned
+
+	// NumberedInBlock: no position, mined in one main-chain block; it takes a backfill position in
+	// that block's stretch.
+	NumberedInBlock
+
+	// NumberedInSuffix: no position and in no main-chain block (unmined, mined only off the main
+	// chain, or a conflict loser); it takes a position in the segment's suffix.
+	NumberedInSuffix
+
+	// CopiesDisagree: two copies hold different valid positions.
+	CopiesDisagree
+
+	// TwoPlaces: not a coinbase, and mined in two main-chain places (two blocks, or two subtrees
+	// of one block).
+	TwoPlaces
+
+	// Unplaced: no copy names a block and no copy is the transaction's own record, so nothing says
+	// whether it is unmined or its block was lost.
+	Unplaced
+
+	// SeededPastTip: a seeded copy names a height the main chain has no block at.
+	SeededPastTip
+)
+
+// Fault reports whether the outcome means the store is wrong and the conversion must stop.
+func (o Outcome) Fault() bool { return o >= CopiesDisagree }
+
+// placement is one main-chain place a transaction is mined in.
+type placement struct {
+	height, subtree, blockID uint32
+}
+
+// judge decides from every copy of a transaction whether it takes a backfill position and where.
+// A copy holding a value that is not a valid position is read as holding none; the audit counts
+// that value as a fault on its own.
+func judge(copies []Copy, chain MainChain) (Outcome, []placement) {
+	var (
+		own                         uint64
+		coinbase, identity, offMain bool
+		seededPastTip               bool
+		placed                      []placement
+	)
+
+	for _, c := range copies {
+		coinbase = coinbase || c.Coinbase
+		identity = identity || c.Identity
+
+		if lane.Valid(c.Own) {
+			if own != lane.None && own != c.Own {
+				return CopiesDisagree, nil
+			}
+
+			own = c.Own
+		}
+
+		if !c.Mined {
+			continue
+		}
+
+		if c.BlockID == 0 {
+			id, _, ok := chain.MainBlock(c.Height)
+			if !ok {
+				seededPastTip = true
+				continue
+			}
+
+			placed = append(placed, placement{height: c.Height, subtree: c.Subtree, blockID: id})
+
+			continue
+		}
+
+		height, ok := chain.MainHeight(c.BlockID)
+		if !ok {
+			offMain = true
+			continue
+		}
+
+		placed = append(placed, placement{height: height, subtree: c.Subtree, blockID: c.BlockID})
+	}
+
+	switch {
+	case own != lane.None:
+		return Positioned, nil
+	case coinbase:
+		return CoinbaseUnpositioned, nil
+	}
+
+	slices.SortFunc(placed, func(a, b placement) int {
+		return cmp.Or(cmp.Compare(a.height, b.height), cmp.Compare(a.subtree, b.subtree))
+	})
+	placed = slices.Compact(placed)
+
+	switch {
+	case len(placed) > 1:
+		return TwoPlaces, nil
+	case len(placed) == 1:
+		return NumberedInBlock, placed
+	case seededPastTip:
+		return SeededPastTip, nil
+	case offMain || identity:
+		return NumberedInSuffix, nil
+	default:
+		return Unplaced, nil
+	}
+}
+
+// The source index's key spaces. A block key is the prefix, the height and the subtree index,
+// both big-endian, and the txid, so the index reads back in numbering order; its value is the
+// block ID. A suffix key is the prefix and the txid. A copy key is the prefix and the txid, and
+// its value the copies a merge gathered.
+const (
+	blockKeyPrefix  byte = 'b'
+	copyKeyPrefix   byte = 'm'
+	suffixKeyPrefix byte = 's'
+)
+
+const (
+	blockKeyLen = 1 + 4 + 4 + chainhash.HashSize
+	copyLen     = 1 + 8 + 4 + 4 + 4
+)
+
+// Copy flags in an encoded copy.
+const (
+	copyIdentity byte = 1 << iota
+	copyCoinbase
+	copyMined
+)
+
+// indexBatchOps is how many writes an index writer gathers before it commits them.
+const indexBatchOps = 1 << 16
+
+// SourceIndex is the frozen source of one numbering, built on disk by the scan of a stopped store
+// and read back by NumberStream: each transaction that takes a backfill position, under its
+// main-chain block and subtree or in the suffix. A transaction that keeps a position is not
+// written, so a store synced at shadow leaves the index empty.
+//
+// The order within a subtree is txid order: the store keeps which block and subtree a transaction
+// is in, not where in the subtree.
+type SourceIndex struct {
+	db  *pebble.DB
+	dir string
+}
+
+// OpenSourceIndex creates an empty index in dir, which must not exist. Close removes dir.
+func OpenSourceIndex(dir string) (*SourceIndex, error) {
+	db, err := openScratchDB(dir, &pebble.Merger{Name: "teranode.lane.numbering.copies.v1", Merge: mergeCopies})
+	if err != nil {
+		return nil, err
+	}
+
+	return &SourceIndex{db: db, dir: dir}, nil
+}
+
+// Close closes the index and removes its directory.
+func (x *SourceIndex) Close() error {
+	return closeScratchDB(x.db, x.dir)
+}
+
+// IndexWriter writes to a SourceIndex in batches. One goroutine uses each writer; several writers
+// may write to one index at once.
+type IndexWriter struct {
+	db    *pebble.DB
+	batch *pebble.Batch
+	ops   int
+}
+
+// Writer returns a writer. Flush it before the index is read.
+func (x *SourceIndex) Writer() *IndexWriter {
+	return &IndexWriter{db: x.db, batch: x.db.NewBatch()}
+}
+
+// Record judges a transaction whose copies are all given at once, such as an Aerospike master
+// record, and writes it where it takes its position, if it takes one.
+func (w *IndexWriter) Record(txid chainhash.Hash, copies []Copy, chain MainChain) (Outcome, error) {
+	outcome, placed := judge(copies, chain)
+
+	var err error
+
+	switch outcome {
+	case NumberedInBlock:
+		for _, p := range placed {
+			var id [4]byte
+
+			binary.BigEndian.PutUint32(id[:], p.blockID)
+
+			if err = w.batch.Set(blockKey(p.height, p.subtree, txid), id[:], nil); err != nil {
+				break
+			}
+		}
+	case NumberedInSuffix:
+		err = w.batch.Set(suffixKey(txid), nil, nil)
+	default:
+		return outcome, nil
+	}
+
+	if err != nil {
+		return outcome, errors.NewStorageError("could not write %s to the numbering index", txid.String(), err)
+	}
+
+	return outcome, w.count()
+}
+
+// AddCopy adds one copy of a transaction whose copies are read one at a time, such as utxoset's
+// rows. Resolve judges each transaction from every copy added.
+func (w *IndexWriter) AddCopy(txid chainhash.Hash, c Copy) error {
+	if err := w.batch.Merge(copyKey(txid), encodeCopy(c), nil); err != nil {
+		return errors.NewStorageError("could not add a copy of %s to the numbering index", txid.String(), err)
+	}
+
+	return w.count()
+}
+
+func (w *IndexWriter) count() error {
+	if w.ops++; w.ops < indexBatchOps {
+		return nil
+	}
+
+	return w.Flush()
+}
+
+// Flush commits what the writer holds.
+func (w *IndexWriter) Flush() error {
+	if w.ops == 0 {
+		return nil
+	}
+
+	if err := w.batch.Commit(pebble.NoSync); err != nil {
+		return errors.NewStorageError("could not write the numbering index", err)
+	}
+
+	w.batch.Reset()
+	w.ops = 0
+
+	return nil
+}
+
+// Close flushes the writer and frees its batch.
+func (w *IndexWriter) Close() error {
+	err := w.Flush()
+	_ = w.batch.Close()
+
+	return err
+}
+
+// Resolve judges every transaction whose copies AddCopy gathered, writes those that take a
+// position, and calls count with each outcome.
+func (x *SourceIndex) Resolve(ctx context.Context, chain MainChain, count func(Outcome)) error {
+	it, err := x.db.NewIter(&pebble.IterOptions{LowerBound: []byte{copyKeyPrefix}, UpperBound: []byte{copyKeyPrefix + 1}})
+	if err != nil {
+		return errors.NewStorageError("could not read the numbering index", err)
+	}
+
+	defer func() { _ = it.Close() }()
+
+	w := x.Writer()
+	defer func() { _ = w.Close() }()
+
+	for it.First(); it.Valid(); it.Next() {
+		if err = ctx.Err(); err != nil {
+			return err
+		}
+
+		var txid chainhash.Hash
+
+		copy(txid[:], it.Key()[1:])
+
+		copies, err := decodeCopies(it.Value())
+		if err != nil {
+			return errors.NewProcessingError("copies of %s in the numbering index", txid.String(), err)
+		}
+
+		outcome, err := w.Record(txid, copies, chain)
+		if err != nil {
+			return err
+		}
+
+		count(outcome)
+	}
+
+	if err = it.Error(); err != nil {
+		return errors.NewStorageError("could not read the numbering index", err)
+	}
+
+	return w.Close()
+}
+
+// Source returns the index as the source of a numbering at the given tip. It reads the suffix
+// into memory; the blocks are read as NumberStream asks for them.
+func (x *SourceIndex) Source(tipBlockID uint32, tipHash chainhash.Hash, chain MainChain) (StreamSource, error) {
+	suffix, err := x.suffix()
+	if err != nil {
+		return StreamSource{}, err
+	}
+
+	return StreamSource{SourceTipBlockID: tipBlockID, SourceTipHash: tipHash, Suffix: suffix, Blocks: x.blocks(chain)}, nil
+}
+
+func (x *SourceIndex) suffix() ([]chainhash.Hash, error) {
+	it, err := x.db.NewIter(&pebble.IterOptions{LowerBound: []byte{suffixKeyPrefix}, UpperBound: []byte{suffixKeyPrefix + 1}})
+	if err != nil {
+		return nil, errors.NewStorageError("could not read the numbering index", err)
+	}
+
+	defer func() { _ = it.Close() }()
+
+	var out []chainhash.Hash
+
+	for it.First(); it.Valid(); it.Next() {
+		var txid chainhash.Hash
+
+		copy(txid[:], it.Key()[1:])
+		out = append(out, txid)
+	}
+
+	if err = it.Error(); err != nil {
+		return nil, errors.NewStorageError("could not read the numbering index", err)
+	}
+
+	return out, nil
+}
+
+// blocks yields the index's main-chain blocks in rising height, each with its subtrees in rising
+// index and their transactions in txid order. A subtree the index holds nothing for is left out.
+func (x *SourceIndex) blocks(chain MainChain) func(yield func(SourceBlock, error) bool) {
+	return func(yield func(SourceBlock, error) bool) {
+		it, err := x.db.NewIter(&pebble.IterOptions{LowerBound: []byte{blockKeyPrefix}, UpperBound: []byte{blockKeyPrefix + 1}})
+		if err != nil {
+			yield(SourceBlock{}, errors.NewStorageError("could not read the numbering index", err))
+			return
+		}
+
+		defer func() { _ = it.Close() }()
+
+		var (
+			cur         SourceBlock
+			have        bool
+			lastSubtree uint32
+		)
+
+		for it.First(); it.Valid(); it.Next() {
+			key := it.Key()
+			height := binary.BigEndian.Uint32(key[1:5])
+			subtree := binary.BigEndian.Uint32(key[5:9])
+			blockID := binary.BigEndian.Uint32(it.Value())
+
+			if !have || height != cur.Height {
+				if have && !yield(cur, nil) {
+					return
+				}
+
+				id, hash, ok := chain.MainBlock(height)
+				if !ok || id != blockID {
+					yield(SourceBlock{}, errors.NewProcessingError("the numbering index places block ID %d at height %d, which the main chain does not hold", blockID, height))
+					return
+				}
+
+				cur, have = SourceBlock{BlockID: blockID, Height: height, Hash: hash}, true
+				cur.Subtrees = append(cur.Subtrees, SourceSubtree{})
+				lastSubtree = subtree
+			} else if subtree != lastSubtree {
+				cur.Subtrees = append(cur.Subtrees, SourceSubtree{})
+				lastSubtree = subtree
+			}
+
+			var txid chainhash.Hash
+
+			copy(txid[:], key[9:])
+
+			last := &cur.Subtrees[len(cur.Subtrees)-1]
+			last.TxIDs = append(last.TxIDs, txid)
+		}
+
+		if err = it.Error(); err != nil {
+			yield(SourceBlock{}, errors.NewStorageError("could not read the numbering index", err))
+			return
+		}
+
+		if have {
+			yield(cur, nil)
+		}
+	}
+}
+
+// IndexFacts are the facts of a source a SourceIndex built: the index holds only transactions the
+// scan judged readable and without a position, so each one it lists takes a position.
+type IndexFacts struct{}
+
+// Readable implements Facts.
+func (IndexFacts) Readable(chainhash.Hash) (bool, error) { return true, nil }
+
+// Existing implements Facts.
+func (IndexFacts) Existing(chainhash.Hash) (uint64, bool, error) { return lane.None, false, nil }
+
+func blockKey(height, subtree uint32, txid chainhash.Hash) []byte {
+	key := make([]byte, blockKeyLen)
+	key[0] = blockKeyPrefix
+	binary.BigEndian.PutUint32(key[1:], height)
+	binary.BigEndian.PutUint32(key[5:], subtree)
+	copy(key[9:], txid[:])
+
+	return key
+}
+
+func suffixKey(txid chainhash.Hash) []byte {
+	return append([]byte{suffixKeyPrefix}, txid[:]...)
+}
+
+func copyKey(txid chainhash.Hash) []byte {
+	return append([]byte{copyKeyPrefix}, txid[:]...)
+}
+
+func encodeCopy(c Copy) []byte {
+	b := make([]byte, copyLen)
+
+	if c.Identity {
+		b[0] |= copyIdentity
+	}
+
+	if c.Coinbase {
+		b[0] |= copyCoinbase
+	}
+
+	if c.Mined {
+		b[0] |= copyMined
+	}
+
+	binary.BigEndian.PutUint64(b[1:], c.Own)
+	binary.BigEndian.PutUint32(b[9:], c.BlockID)
+	binary.BigEndian.PutUint32(b[13:], c.Height)
+	binary.BigEndian.PutUint32(b[17:], c.Subtree)
+
+	return b
+}
+
+func decodeCopies(b []byte) ([]Copy, error) {
+	if len(b)%copyLen != 0 {
+		return nil, errors.NewProcessingError("%d bytes is not a whole number of copies", len(b))
+	}
+
+	out := make([]Copy, 0, len(b)/copyLen)
+
+	for ; len(b) > 0; b = b[copyLen:] {
+		out = append(out, Copy{
+			Identity: b[0]&copyIdentity != 0,
+			Coinbase: b[0]&copyCoinbase != 0,
+			Mined:    b[0]&copyMined != 0,
+			Own:      binary.BigEndian.Uint64(b[1:]),
+			BlockID:  binary.BigEndian.Uint32(b[9:]),
+			Height:   binary.BigEndian.Uint32(b[13:]),
+			Subtree:  binary.BigEndian.Uint32(b[17:]),
+		})
+	}
+
+	return out, nil
+}
+
+// mergeCopies gathers a transaction's copies into one value, keeping each distinct copy once: a
+// transaction with a thousand unspent outputs that say the same thing keeps one copy.
+func mergeCopies(_, value []byte) (pebble.ValueMerger, error) {
+	m := &copyMerger{}
+
+	return m, m.add(value)
+}
+
+type copyMerger struct {
+	copies [][]byte
+}
+
+func (m *copyMerger) add(value []byte) error {
+	if len(value)%copyLen != 0 {
+		return errors.NewProcessingError("%d bytes is not a whole number of copies", len(value))
+	}
+
+	for ; len(value) > 0; value = value[copyLen:] {
+		c := value[:copyLen]
+		if !slices.ContainsFunc(m.copies, func(have []byte) bool { return bytes.Equal(have, c) }) {
+			m.copies = append(m.copies, slices.Clone(c))
+		}
+	}
+
+	return nil
+}
+
+func (m *copyMerger) MergeNewer(value []byte) error { return m.add(value) }
+
+func (m *copyMerger) MergeOlder(value []byte) error { return m.add(value) }
+
+func (m *copyMerger) Finish(bool) ([]byte, io.Closer, error) {
+	slices.SortFunc(m.copies, bytes.Compare)
+
+	return bytes.Join(m.copies, nil), nil, nil
+}

@@ -1,0 +1,121 @@
+package backfill
+
+import (
+	"os"
+
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/cockroachdb/pebble/v2"
+	"github.com/cockroachdb/pebble/v2/bloom"
+)
+
+// diskSeenBatch is how many additions a DiskSeen holds in its batch before writing them on.
+const diskSeenBatch = 1 << 20
+
+// diskCacheBytes bounds the block cache of each pebble database the conversion opens, so a
+// numbering's memory does not grow with the store.
+const diskCacheBytes = 64 << 20
+
+// DiskSeen is a Seen kept in a pebble database of its own, for a numbering whose transactions do
+// not fit in memory. It keeps no log: a crash loses it, and each Number needs an empty one anyway.
+type DiskSeen struct {
+	db      *pebble.DB
+	batch   *pebble.Batch
+	pending int
+	dir     string
+}
+
+// OpenDiskSeen creates an empty DiskSeen in dir, which must not exist. Close removes dir.
+func OpenDiskSeen(dir string) (*DiskSeen, error) {
+	db, err := openScratchDB(dir, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return &DiskSeen{db: db, batch: db.NewIndexedBatch(), dir: dir}, nil
+}
+
+// Add implements Seen.
+func (s *DiskSeen) Add(txid chainhash.Hash) (bool, error) {
+	_, closer, err := s.batch.Get(txid[:])
+
+	switch {
+	case err == nil:
+		_ = closer.Close()
+		return true, nil
+	case !errors.Is(err, pebble.ErrNotFound):
+		return false, errors.NewStorageError("could not read the placed transactions", err)
+	}
+
+	if err = s.batch.Set(txid[:], nil, nil); err != nil {
+		return false, errors.NewStorageError("could not record a placed transaction", err)
+	}
+
+	if s.pending++; s.pending >= diskSeenBatch {
+		if err = s.batch.Commit(pebble.NoSync); err != nil {
+			return false, errors.NewStorageError("could not record the placed transactions", err)
+		}
+
+		s.batch, s.pending = s.db.NewIndexedBatch(), 0
+	}
+
+	return false, nil
+}
+
+// Close closes the database and removes its directory.
+func (s *DiskSeen) Close() error {
+	_ = s.batch.Close()
+
+	return closeScratchDB(s.db, s.dir)
+}
+
+// openScratchDB creates a pebble database in dir, which must not exist, for data the conversion
+// rebuilds on every run: it keeps no write-ahead log, its block cache is bounded, and every level
+// has a Bloom filter, so a lookup of a missing key rarely reads a block.
+func openScratchDB(dir string, merger *pebble.Merger) (*pebble.DB, error) {
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		return nil, errors.NewProcessingError("%s already exists; the conversion builds its scratch data in a new directory", dir)
+	}
+
+	cache := pebble.NewCache(diskCacheBytes)
+	defer cache.Unref()
+
+	opts := &pebble.Options{Cache: cache, DisableWAL: true, MemTableSize: 64 << 20, Merger: merger, Logger: quietLogger{}}
+	for i := range opts.Levels {
+		opts.Levels[i].FilterPolicy = bloom.FilterPolicy(10)
+	}
+
+	db, err := pebble.Open(dir, opts)
+	if err != nil {
+		return nil, errors.NewStorageError("could not create the scratch database %s", dir, err)
+	}
+
+	return db, nil
+}
+
+// quietLogger drops pebble's routine lines, such as one per database opened, and passes on its
+// errors.
+type quietLogger struct{}
+
+func (quietLogger) Infof(string, ...interface{}) {}
+
+func (quietLogger) Errorf(format string, args ...interface{}) {
+	pebble.DefaultLogger.Errorf(format, args...)
+}
+
+func (quietLogger) Fatalf(format string, args ...interface{}) {
+	pebble.DefaultLogger.Fatalf(format, args...)
+}
+
+// closeScratchDB closes a database openScratchDB created and removes its directory.
+func closeScratchDB(db *pebble.DB, dir string) error {
+	if err := db.Close(); err != nil {
+		return errors.NewStorageError("could not close the scratch database %s", dir, err)
+	}
+
+	if err := os.RemoveAll(dir); err != nil {
+		return errors.NewStorageError("could not remove the scratch database %s", dir, err)
+	}
+
+	return nil
+}

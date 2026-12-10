@@ -1,0 +1,100 @@
+package backfill
+
+import (
+	"crypto/rand"
+	"os"
+	"path/filepath"
+	"strconv"
+	"testing"
+	"time"
+
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/stretchr/testify/require"
+)
+
+func TestDiskSeen(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "seen")
+
+	s, err := OpenDiskSeen(dir)
+	require.NoError(t, err)
+
+	_, err = OpenDiskSeen(dir)
+	require.Error(t, err, "a directory that exists is refused")
+
+	// Past one batch, so the earlier additions are read back from the database, not the batch.
+	n := diskSeenBatch + 10
+	for i := range n {
+		dup, err := s.Add(chainhash.HashH([]byte(strconv.Itoa(i))))
+		require.NoError(t, err)
+		require.False(t, dup)
+	}
+
+	for _, i := range []int{0, 1, n - 1} {
+		dup, err := s.Add(chainhash.HashH([]byte(strconv.Itoa(i))))
+		require.NoError(t, err)
+		require.True(t, dup, "addition %d is recorded", i)
+	}
+
+	require.NoError(t, s.Close())
+
+	_, err = os.Stat(dir)
+	require.True(t, os.IsNotExist(err), "Close removes the directory")
+}
+
+// TestDiskSeenCost measures DiskSeen at LANE_SEEN_COST random txids, to size a mainnet numbering:
+// LANE_SEEN_COST=200000000 go test -run TestDiskSeenCost -timeout 2h ./util/lane/backfill
+func TestDiskSeenCost(t *testing.T) {
+	n, _ := strconv.Atoi(os.Getenv("LANE_SEEN_COST"))
+	if n <= 0 {
+		t.Skip("set LANE_SEEN_COST to a number of txids to measure")
+	}
+
+	dir := filepath.Join(t.TempDir(), "seen")
+
+	s, err := OpenDiskSeen(dir)
+	require.NoError(t, err)
+
+	defer func() { require.NoError(t, s.Close()) }()
+
+	var (
+		txid    chainhash.Hash
+		started = time.Now()
+		lap     = started
+		step    = max(n/10, 1)
+	)
+
+	for i := range n {
+		_, _ = rand.Read(txid[:])
+
+		dup, err := s.Add(txid)
+		require.NoError(t, err)
+		require.False(t, dup)
+
+		if (i+1)%step == 0 {
+			t.Logf("%d txids: %.0f a second over the last %d, %s so far, %d MiB on disk", i+1,
+				float64(step)/time.Since(lap).Seconds(), step, time.Since(started).Round(time.Second), dirBytes(t, dir)>>20)
+			lap = time.Now()
+		}
+	}
+
+	elapsed := time.Since(started)
+	bytes := dirBytes(t, dir)
+
+	t.Logf("%d txids in %s, %.0f a second; %d MiB on disk, %.1f bytes a txid; per billion: %.1f h, %.0f GiB",
+		n, elapsed.Round(time.Second), float64(n)/elapsed.Seconds(), bytes>>20, float64(bytes)/float64(n),
+		elapsed.Hours()*1e9/float64(n), float64(bytes)/float64(n)*1e9/(1<<30))
+}
+
+func dirBytes(t *testing.T, dir string) int64 {
+	var total int64
+
+	require.NoError(t, filepath.Walk(dir, func(_ string, info os.FileInfo, err error) error {
+		if err == nil && !info.IsDir() {
+			total += info.Size()
+		}
+
+		return err
+	}))
+
+	return total
+}

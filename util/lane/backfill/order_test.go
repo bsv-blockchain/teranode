@@ -10,6 +10,7 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/stretchr/testify/require"
 )
@@ -392,19 +393,94 @@ func TestNumberRefusesAManifestLongerThanTheSource(t *testing.T) {
 	require.Error(t, err)
 }
 
-func TestNumberRefusesATransactionPlacedTwice(t *testing.T) {
+// A finished manifest refuses a source with more blocks before it appends anything, and an error
+// the stream yields ends the numbering with that error.
+func TestNumberStreamRefusesALongerSourceAndPassesStreamErrors(t *testing.T) {
 	src, facts := exampleSource()
-	src.Suffix = append(src.Suffix, h("A"))
+	path := filepath.Join(t.TempDir(), "m")
 
-	m, err := CreateManifest(filepath.Join(t.TempDir(), "m"), testHeader())
+	m, err := CreateManifest(path, testHeader())
+	require.NoError(t, err)
+	_, err = Number(context.Background(), m, src, facts, MemorySeen{})
+	require.NoError(t, err)
+	require.NoError(t, m.Close())
+
+	before, err := os.ReadFile(path)
+	require.NoError(t, err)
+
+	longer := src
+	longer.Blocks = append(append([]SourceBlock(nil), src.Blocks...), SourceBlock{BlockID: 9, Height: 700_002, Subtrees: []SourceSubtree{{TxIDs: []chainhash.Hash{h("G")}}}})
+
+	m, err = ResumeManifest(path)
 	require.NoError(t, err)
 
 	defer func() { require.NoError(t, m.Close()) }()
 
-	_, err = Number(context.Background(), m, src, facts, MemorySeen{})
-	require.Error(t, err)
+	_, err = Number(context.Background(), m, longer, facts, MemorySeen{})
+	require.ErrorContains(t, err, "the source more")
 
-	src, _ = exampleSource()
+	after, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, before, after, "nothing is appended")
+
+	broken := src.Stream()
+	broken.Blocks = func(yield func(SourceBlock, error) bool) {
+		yield(SourceBlock{}, errors.NewStorageError("the index is unreadable"))
+	}
+
+	fresh, err := CreateManifest(filepath.Join(t.TempDir(), "fresh"), testHeader())
+	require.NoError(t, err)
+
+	defer func() { require.NoError(t, fresh.Close()) }()
+
+	_, err = NumberStream(context.Background(), fresh, broken, facts, MemorySeen{})
+	require.ErrorContains(t, err, "the index is unreadable")
+	require.Empty(t, fresh.Blocks())
+
+	// A manifest finished with an empty suffix, which writes no suffix record, refuses a source
+	// that now has one.
+	noSuffix := src
+	noSuffix.Suffix = nil
+
+	finished, err := CreateManifest(filepath.Join(t.TempDir(), "finished"), testHeader())
+	require.NoError(t, err)
+
+	defer func() { require.NoError(t, finished.Close()) }()
+
+	_, err = Number(context.Background(), finished, noSuffix, facts, MemorySeen{})
+	require.NoError(t, err)
+	require.False(t, finished.HasSuffix())
+
+	_, err = Number(context.Background(), finished, src, facts, MemorySeen{})
+	require.ErrorContains(t, err, "the source changed")
+}
+
+func TestNumberRefusesATransactionPlacedTwice(t *testing.T) {
+	for name, seen := range map[string]func(t *testing.T) Seen{
+		"memory": func(*testing.T) Seen { return MemorySeen{} },
+		"disk": func(t *testing.T) Seen {
+			s, err := OpenDiskSeen(filepath.Join(t.TempDir(), "seen"))
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, s.Close()) })
+
+			return s
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			src, facts := exampleSource()
+			src.Suffix = append(src.Suffix, h("A"))
+
+			m, err := CreateManifest(filepath.Join(t.TempDir(), "m"), testHeader())
+			require.NoError(t, err)
+
+			defer func() { require.NoError(t, m.Close()) }()
+
+			_, err = Number(context.Background(), m, src, facts, seen(t))
+			require.ErrorContains(t, err, "placed twice")
+		})
+	}
+
+	src, facts := exampleSource()
 	src.Blocks[1].Height = src.Blocks[0].Height
 
 	m2, err := CreateManifest(filepath.Join(t.TempDir(), "m2"), testHeader())
