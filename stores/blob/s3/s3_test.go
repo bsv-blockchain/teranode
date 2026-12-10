@@ -102,8 +102,8 @@ func TestS3_SetAndGet(t *testing.T) {
 			// Test Set
 			err = s3Store.Set(ctx, tt.key, fileType, tt.value, opts...)
 			if tt.wantErr {
-				assert.Error(t, err)
-				assert.NotContains(t, mock.store, objectKey, "nothing is uploaded")
+				require.Error(t, err)
+				require.NotContains(t, mock.store, objectKey, "nothing is uploaded")
 
 				return
 			}
@@ -209,8 +209,8 @@ func TestS3_SetFromReader(t *testing.T) {
 
 			err = s3Store.SetFromReader(ctx, tt.key, fileType, reader, opts...)
 			if tt.wantErr {
-				assert.Error(t, err)
-				assert.NotContains(t, mock.store, objectKey, "nothing is uploaded")
+				require.Error(t, err)
+				require.NotContains(t, mock.store, objectKey, "nothing is uploaded")
 
 				return
 			}
