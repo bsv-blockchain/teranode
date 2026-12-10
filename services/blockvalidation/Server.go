@@ -3289,6 +3289,7 @@ func (u *Server) processCatchupChItem(ctx context.Context, c processBlockCatchup
 					u.processBlockNotify.Delete(*blockHash)
 					u.catchupAlternatives.Delete(*blockHash)
 					u.clearCatchupAttempts(blockHash)
+					u.clearBlockDataGone()
 					catchupSucceeded = true
 					break
 				} else if gone := blockDataGoneFrom(altErr); gone != nil {

@@ -21,14 +21,19 @@ const blockDataGoneKey = "catchup_block_data_gone"
 const blockDataGoneRecheckInterval = 10 * time.Minute
 
 // blockDataGone records a block whose subtree data no peer can serve any more. Catch-up cannot get
-// past it, so the node stays at the block's parent until a peer serves the data or it is reseeded.
+// past it, so the node stays at or below the block's parent until a peer serves the data or it is
+// reseeded.
 type blockDataGone struct {
 	blockHash   chainhash.Hash
 	parentHash  chainhash.Hash
 	height      uint32
 	subtreeHash chainhash.Hash
 	peers       int
-	recheckAt   time.Time
+
+	// stuckTip is the tip when the stop was recorded. Catch-up stays stopped while the tip is
+	// still this block.
+	stuckTip  chainhash.Hash
+	recheckAt time.Time
 }
 
 // markPeerNotFound marks wrapped when the HTTP error under it is the peer's 404. util.buildHTTPError
@@ -109,19 +114,20 @@ func (u *Server) readTipHash(ctx context.Context) (*chainhash.Hash, error) {
 // stopCatchupForGoneData records that every peer answered 404 for a block's data. It logs the
 // error once per block, and a shorter line on each recheck that finds the data still gone.
 //
-// Catch-up fetches several blocks at once, so the gone block can be further ahead than the block
-// after the tip. Then no stop is recorded: the blocks before it can still be validated, and the
-// next catch-up does that. If the tip cannot be read, the stop is recorded.
+// The stop is keyed on the tip when it is recorded. Catch-up fetches several blocks at once and
+// ends a cycle on the first failure, so the gone block can be further ahead than the block after
+// the tip. The node cannot get past it either way. A recheck can still validate the blocks before
+// it when their fetches finish first. If the tip cannot be read, the gone block's parent is used.
 func (u *Server) stopCatchupForGoneData(ctx context.Context, found *blockDataGone) {
+	gone := *found
+	gone.stuckTip = found.parentHash
+
 	if u.blockchainClient != nil {
-		tip, err := u.readTipHash(ctx)
-		if err == nil && *tip != found.parentHash {
-			u.logger.Infof("[catchup] Block %s at height %d has no data on any peer, but the tip %s is not its parent; catchup carries on towards it", found.blockHash.String(), found.height, tip.String())
-			return
+		if tip, err := u.readTipHash(ctx); err == nil {
+			gone.stuckTip = *tip
 		}
 	}
 
-	gone := *found
 	gone.recheckAt = time.Now().Add(blockDataGoneRecheckInterval)
 
 	u.blockDataGoneMu.Lock()
@@ -136,11 +142,11 @@ func (u *Server) stopCatchupForGoneData(ctx context.Context, found *blockDataGon
 		return
 	}
 
-	u.logger.Errorf("[catchup] Block %s at height %d cannot be validated: all %d peers asked answered 404 for its subtree %s, so its data is gone from every peer. This node stays at height %d and needs a reseed. Catchup stops retrying, charges no peer, and checks again every %s in case a peer serves the data", gone.blockHash.String(), gone.height, gone.peers, gone.subtreeHash.String(), gone.height-1, blockDataGoneRecheckInterval)
+	u.logger.Errorf("[catchup] Block %s at height %d cannot be validated: all %d peers asked answered 404 for its subtree %s, so its data is gone from every peer. This node cannot get past height %d and needs a reseed. Catchup stops at tip %s, charges no peer, and checks again on the first request after %s", gone.blockHash.String(), gone.height, gone.peers, gone.subtreeHash.String(), gone.height-1, gone.stuckTip.String(), blockDataGoneRecheckInterval)
 }
 
-// skipCatchupWhileDataGone reports whether a catch-up should be skipped because the node is still
-// at the parent of a block whose data is gone and the next recheck is not due. Any target is
+// skipCatchupWhileDataGone reports whether a catch-up should be skipped because the tip is still
+// the one the stop was recorded at and the next recheck is not due. Any target is
 // skipped: a catch-up from that tip must fetch the gone block first. The stop ends when this
 // check finds the tip moved. It fails open, and logs, when the tip cannot be read. The recheck
 // runs on the first item after recheckAt; nothing schedules one on its own.
@@ -159,8 +165,8 @@ func (u *Server) skipCatchupWhileDataGone(ctx context.Context, target *chainhash
 		return false
 	}
 
-	if *tip != gone.parentHash {
-		u.logger.Infof("[catchup] The tip moved past height %d, so the stop for block %s, whose data was gone from every peer, has ended", gone.height-1, gone.blockHash.String())
+	if *tip != gone.stuckTip {
+		u.logger.Infof("[catchup] The tip moved from %s, so the stop for block %s, whose data was gone from every peer, has ended", gone.stuckTip.String(), gone.blockHash.String())
 		u.clearBlockDataGone()
 
 		return false
