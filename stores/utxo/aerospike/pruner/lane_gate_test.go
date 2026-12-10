@@ -34,6 +34,8 @@ type gateRecorder struct {
 	writes     []string
 	failWrites map[string]bool
 	readSizes  []int
+	// onWrite, when set, runs as each batch that writes arrives.
+	onWrite func()
 }
 
 func (g *gateRecorder) batchOperate(_ *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) error {
@@ -46,6 +48,10 @@ func (g *gateRecorder) batchOperate(_ *aerospike.BatchPolicy, records []aerospik
 		if _, ok := r.(*aerospike.BatchRead); ok {
 			reads++
 		}
+	}
+
+	if g.onWrite != nil && len(records) > reads {
+		g.onWrite()
 	}
 
 	if reads > 0 {
@@ -381,6 +387,47 @@ func TestLaneGateCountsThePushBacksOfAnAbandonedChunk(t *testing.T) {
 	require.Equal(t, failed+1, lanePushbacks(t, lanereader.ReasonSpenderShallow, lanereader.PushbackFailed))
 }
 
+// A pass cancelled while a kept parent's pages are raised sends no further page batch and no master
+// write: the parent counts failed and its master stays due for the next pass.
+func TestLaneGateStopsPushingBackOnceCancelled(t *testing.T) {
+	// pages is the kept parent's page count; sent the page writes the cancelled pass still sends.
+	for _, c := range []struct {
+		name        string
+		pages, sent int
+	}{
+		{name: "cancelled between page batches", pages: maxPageClearBatch + 1, sent: maxPageClearBatch},
+		{name: "cancelled in the last page batch", pages: 1, sent: 1},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			installLaneIndex(t, laneIndexForTests(t))
+
+			svc, rec := gateTestService(t)
+
+			parent := gateRecord(t, svc, c.name, 0, aerospike.BinMap{fields.TotalExtraRecs.String(): c.pages, fields.LanePosition.String(): int(lane.ToSigned(laneSettledParent)),
+				fields.SpentUtxos.String(): 1, fields.SpendingLanePositions.String(): slotPositions(laneSettled)})
+
+			unminedPage := aerospike.BinMap{fields.SpentUtxos.String(): 1, fields.SpendingLanePositions.String(): slotPositions(laneUnmined)}
+			for num := 1; num <= c.pages; num++ {
+				rec.pages[string(gateRecord(t, svc, c.name, uint32(num), aerospike.BinMap{}).Record.Key.Digest())] = unminedPage //nolint:gosec // a small page number
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			rec.onWrite = cancel
+
+			failed := lanePushbacks(t, lanereader.ReasonSpenderUnmined, lanereader.PushbackFailed)
+
+			_, skipped, err := svc.processRecordChunk(ctx, 300, []*aerospike.Result{parent})
+			require.NoError(t, err)
+			require.Equal(t, 1, skipped)
+			require.Len(t, rec.writes, c.sent, "only the page batches already sent")
+			require.False(t, rec.written[string(parent.Record.Key.Digest())], "the master stays due")
+			require.Equal(t, failed+1, lanePushbacks(t, lanereader.ReasonSpenderUnmined, lanereader.PushbackFailed))
+		})
+	}
+}
+
 // Page reads go in batches under Aerospike's limit on one batch's keys, so a chunk whose masters have
 // more pages than that between them is still judged.
 func TestLaneGateReadsPagesInBoundedBatches(t *testing.T) {
@@ -470,7 +517,7 @@ func TestLaneGateWaitIsBounded(t *testing.T) {
 
 	start := time.Now()
 	svc.waitLaneIndex(context.Background(), 1000)
-	require.Less(t, time.Since(start), 2*time.Second)
+	require.Less(t, time.Since(start), laneIndexWait+300*time.Millisecond, "the wait, with room for the scheduler")
 	require.GreaterOrEqual(t, time.Since(start), 150*time.Millisecond)
 
 	// A later chunk of the same pass does not wait again.
@@ -575,9 +622,8 @@ func dahOf(t *testing.T, client *uaerospike.Client, key *aerospike.Key) (dah, ve
 }
 
 // A pass at rows over real records: both rules' deletes go, a conflict loser and an orphan page go,
-// and a kept paged parent keeps its page, which arrives in a chunk of its own, with both delete
-// heights moved to the pass's height plus retention: the page carries the version the query read, and
-// the master the next one.
+// and a kept paged parent and its page (in a chunk of its own) move to the pass's height plus
+// retention, the page with the version the query read and the master with the next.
 func TestLaneGatePrunesOnAerospike(t *testing.T) {
 	service, client, put := gateOnAerospike(t)
 

@@ -11,9 +11,9 @@ import (
 
 // The pruner's lane rule. At utxostore_laneMigration shadow it is judged beside today's rule and
 // only counted (teranode_lane_pruner_verdicts_total): the store deletes or keeps what today's rule
-// says. At rows and lanes it is a second gate: a record today deletes goes only when the lane rule
-// deletes it too, except a conflict loser, which today's rule alone decides; PruneVerdict.Fate says
-// what the store does with each.
+// says. At rows and lanes the Aerospike store makes it a second gate: a record today deletes goes
+// only when the lane rule deletes it too, except a conflict loser, which today's rule alone decides;
+// PruneVerdict.Fate says what it does with each. The utxoset store still only counts it there.
 //
 // The rule: a parent may be deleted when its own lane position and every spender's position are
 // settled, meaning a row of a main-chain block at least min(100, retention) deep takes it, or it is
@@ -143,8 +143,8 @@ type PruneVerdict struct {
 	Reason string
 }
 
-// PruneFate is what a store does, at utxostore_laneMigration rows and lanes, with a parent today's
-// rule deletes, once the lane rule has judged it (PruneVerdict.Fate).
+// PruneFate is what a store that gates on the lane rule (Aerospike) does, at utxostore_laneMigration
+// rows and lanes, with a parent today's rule deletes, once the lane rule has judged it (PruneVerdict.Fate).
 type PruneFate uint8
 
 const (
@@ -348,8 +348,8 @@ func (j *PruneJudge) Behind(height uint32) bool {
 }
 
 // Judge answers c by the lane rule, counts the answer beside today's decision, and logs the first
-// disagreements of each direction. today is today's decision; a store at rows or lanes acts on the
-// answer too, as a second gate on today's delete (PruneVerdict.Fate). It reads
+// disagreements of each direction. today is today's decision; the Aerospike store at rows or lanes
+// acts on the answer too, as a second gate on today's delete (PruneVerdict.Fate). It reads
 // no clock except to rate-limit a disagreement's log line: the store times each batch it judges, the
 // decoding of the candidates included (Time).
 func (j *PruneJudge) Judge(today PruneToday, c *PruneCandidate) PruneVerdict {
