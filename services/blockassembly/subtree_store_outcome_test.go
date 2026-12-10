@@ -659,11 +659,17 @@ func TestSubtreeStoreResult_ExistingSubtreeWhoseDAHCannotBeUpdated_FailsInsteadO
 }
 
 // metaDAHFault fails the first failTimes SetDAH calls on a meta file (blobfault.Always for every one)
-// and counts the ones that reached the inner store.
+// with err (a storage error when nil), and counts the ones that reached the inner store. landsMeta
+// writes the meta first, as a concurrent request's Set does while the DAH update finds no file. hold,
+// when not nil, parks the calls that would reach the inner store, after signalling entered.
 type metaDAHFault struct {
 	*blobfault.Store
 
 	failTimes int
+	err       error
+	landsMeta bool
+	hold      <-chan struct{}
+	entered   chan<- struct{}
 	mu        sync.Mutex
 	applied   int
 }
@@ -678,9 +684,28 @@ func (s *metaDAHFault) SetDAH(ctx context.Context, key []byte, fileType fileform
 
 			s.mu.Unlock()
 
+			if s.landsMeta {
+				_ = s.Store.Store.Set(ctx, key, fileType, []byte("meta"), options.WithDeleteAt(dah))
+			}
+
+			if s.err != nil {
+				return s.err
+			}
+
 			return errors.NewStorageError("set meta DAH failed")
 		}
+		s.mu.Unlock()
 
+		if s.hold != nil {
+			select {
+			case s.entered <- struct{}{}:
+			default:
+			}
+
+			<-s.hold
+		}
+
+		s.mu.Lock()
 		s.applied++
 		s.mu.Unlock()
 	}
@@ -696,23 +721,31 @@ func (s *metaDAHFault) appliedCount() int {
 }
 
 // A meta that already exists keeps its old delete-at height unless its SetDAH lands: a failed SetDAH is retried
-// or reported, never vouched for as stored.
+// or reported, never vouched for as stored. A meta that is absent is reported absent, not failed.
 func TestSubtreeStoreResult_ExistingMetaWhoseDAHFails_RetriedOrReportedNotStored(t *testing.T) {
 	tests := []struct {
 		name string
 		// subtreeExists puts the subtree file in the store, which takes the existing-subtree path
 		subtreeExists bool
+		// noMeta leaves the meta out of the store before the request
+		noMeta bool
 		// firstSetFails fails the first-try meta Set once, so the retry meets the pre-existing meta
 		firstSetFails bool
 		dahFailTimes  int
+		dahErr        error
+		landsMeta     bool
 		wantStored    bool
+		wantAbsent    bool
 	}{
 		{name: "first try, DAH lands at once", wantStored: true},
 		{name: "first try, DAH fails once then lands", dahFailTimes: 1, wantStored: true},
 		{name: "first try, DAH always fails", dahFailTimes: blobfault.Always},
 		{name: "retry, DAH fails once then lands", firstSetFails: true, dahFailTimes: 1, wantStored: true},
 		{name: "retry, DAH always fails", firstSetFails: true, dahFailTimes: blobfault.Always},
-		{name: "existing subtree, DAH fails", subtreeExists: true, dahFailTimes: blobfault.Always},
+		{name: "existing subtree, DAH fails once then lands", subtreeExists: true, dahFailTimes: 1, wantStored: true},
+		{name: "existing subtree, DAH always fails", subtreeExists: true, dahFailTimes: blobfault.Always},
+		{name: "existing subtree, a concurrent Set lands the meta while the DAH finds none", subtreeExists: true, noMeta: true, dahFailTimes: 1, dahErr: errors.ErrNotFound, landsMeta: true, wantStored: true},
+		{name: "existing subtree, the meta is absent and its DAH finds none", subtreeExists: true, noMeta: true, dahFailTimes: blobfault.Always, dahErr: errors.ErrNotFound, wantAbsent: true},
 	}
 
 	for i, tc := range tests {
@@ -727,15 +760,16 @@ func TestSubtreeStoreResult_ExistingMetaWhoseDAHFails_RetriedOrReportedNotStored
 				require.NoError(t, store.Set(t.Context(), subtree.RootHash()[:], fileformat.FileTypeSubtree, subtreeBytes))
 			}
 
-			// the meta is there before the store runs
-			require.NoError(t, store.Set(t.Context(), subtree.RootHash()[:], fileformat.FileTypeSubtreeMeta, []byte("meta")))
+			if !tc.noMeta {
+				require.NoError(t, store.Set(t.Context(), subtree.RootHash()[:], fileformat.FileTypeSubtreeMeta, []byte("meta")))
+			}
 
 			inner := blobfault.New(store)
 			if tc.firstSetFails {
 				inner.OnSet(subtree.RootHash()[:], fileformat.FileTypeSubtreeMeta, blobfault.Rule{FailTimes: 1})
 			}
 
-			fault := &metaDAHFault{Store: inner, failTimes: tc.dahFailTimes}
+			fault := &metaDAHFault{Store: inner, failTimes: tc.dahFailTimes, err: tc.dahErr, landsMeta: tc.landsMeta}
 			server.subtreeStore = fault
 
 			p := startStorePipeline(t, server)
@@ -744,14 +778,52 @@ func TestSubtreeStoreResult_ExistingMetaWhoseDAHFails_RetriedOrReportedNotStored
 			require.Equal(t, tc.wantStored, result.MetaStored, "%+v", result)
 			require.Equal(t, tc.wantStored, result.OK(), "%+v", result)
 
-			if tc.wantStored {
+			switch {
+			case tc.wantStored:
 				require.Positive(t, fault.appliedCount(), "the meta's delete-at height was updated")
-			} else {
+			case tc.wantAbsent:
+				require.NoError(t, result.Err, "an absent meta is not a failure")
+				require.False(t, result.MetaStored)
+			default:
 				require.Zero(t, fault.appliedCount())
 				require.Error(t, result.Err)
 			}
 		})
 	}
+}
+
+// While a meta's DAH update waits in the retry processor the stored set counts the root as retrying,
+// so the processor's stall rule leaves it alone.
+func TestStoredSet_AMetaDAHRetryIsCountedWhileItIsHeld(t *testing.T) {
+	server, set := storedSetServer(t)
+	subtree, txMap := makeSubtree(t, 300)
+	root := *subtree.RootHash()
+
+	require.NoError(t, server.subtreeStore.Set(t.Context(), root[:], fileformat.FileTypeSubtreeMeta, []byte("meta")))
+
+	release, entered := make(chan struct{}), make(chan struct{}, 1)
+
+	var releaseOnce sync.Once
+	unblock := func() { releaseOnce.Do(func() { close(release) }) }
+	t.Cleanup(unblock)
+
+	server.subtreeStore = &metaDAHFault{Store: blobfault.New(server.subtreeStore), failTimes: 1, hold: release, entered: entered}
+
+	p := startStorePipeline(t, server)
+	result := p.store(subtree, txMap, true)
+
+	select {
+	case <-entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the DAH retry never reached the store")
+	}
+
+	require.True(t, set.Retrying(root), "the meta's DAH update is in the retry processor")
+
+	unblock()
+
+	require.True(t, awaitResult(t, result).OK())
+	require.False(t, set.Retrying(root), "the retry settled")
 }
 
 func TestSubtreeStoreResult_ParentNotFound_FailsAtOnceWithoutARetry(t *testing.T) {

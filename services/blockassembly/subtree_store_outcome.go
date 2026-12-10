@@ -63,7 +63,7 @@ type subtreeStoreOutcome struct {
 // request, is better than a silent loss; replacing the channel would leave the caller on its own.
 func newSubtreeStoreOutcome(request subtreeprocessor.NewSubtreeRequest, metaApplicable bool, late chan<- chainhash.Hash) *subtreeStoreOutcome {
 	if request.Result != nil && cap(request.Result) == 0 {
-		panic("blockassembly: NewSubtreeRequest.Result must be buffered (capacity 1)")
+		panic("blockassembly: NewSubtreeRequest.Result must be buffered")
 	}
 
 	o := &subtreeStoreOutcome{result: request.Result, skip: request.SkipNotification, late: late, pending: 1, settled: request.SettledFunc(), failing: request.Failing}
