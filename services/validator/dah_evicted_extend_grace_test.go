@@ -189,10 +189,17 @@ type graceChainClient struct {
 	stall        bool
 	askedHeights []uint32
 	heightErr    error
+	heightStall  bool
 }
 
 func (c *graceChainClient) GetBlockHeadersByHeight(ctx context.Context, startHeight, endHeight uint32) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error) {
 	c.askedHeights = append(c.askedHeights, startHeight)
+
+	if c.heightStall {
+		stallUntilDone(ctx)
+
+		return nil, nil, errors.NewServiceError("height lookup interrupted", context.DeadlineExceeded)
+	}
 
 	if c.heightErr != nil {
 		return nil, nil, c.heightErr
@@ -226,6 +233,7 @@ type extendGraceSetup struct {
 	chainErr     error
 	chainStall   bool
 	heightErr    error
+	heightStall  bool
 }
 
 const extendGraceStallLimit = 5 * time.Second
@@ -243,7 +251,7 @@ func setupExtendGraceValidator(t *testing.T, tx *bt.Tx, chain *graceChain, cfg e
 	mockStore := &utxo.MockUtxostore{}
 	settings := test.CreateBaseTestSettings(t)
 
-	chainClient := &graceChainClient{ClientI: chain.client, err: cfg.chainErr, stall: cfg.chainStall, heightErr: cfg.heightErr}
+	chainClient := &graceChainClient{ClientI: chain.client, err: cfg.chainErr, stall: cfg.chainStall, heightErr: cfg.heightErr, heightStall: cfg.heightStall}
 
 	validator, err := New(ctx, logger, settings, mockStore, nil, nil, nil, nil, chainClient)
 	require.NoError(t, err)
@@ -624,6 +632,9 @@ func TestExtendGraceHonoursCallerContext(t *testing.T) {
 			return extendGraceSetup{childMeta: minedRecord(t, tx, chain.mainIDs[1]), chainStall: true}
 		}},
 		{"stalled meta read", func(*bt.Tx) extendGraceSetup { return extendGraceSetup{metaStall: true} }},
+		{"stalled height check", func(*bt.Tx) extendGraceSetup {
+			return extendGraceSetup{childMeta: thinRecord([]uint32{chain.mainIDs[1]}, []uint32{2}), heightStall: true}
+		}},
 	} {
 		t.Run(tc.name+" stops at the caller deadline", func(t *testing.T) {
 			tx := makeExtendGraceTx(t)
@@ -633,7 +644,8 @@ func TestExtendGraceHonoursCallerContext(t *testing.T) {
 			defer cancel()
 
 			faultsBefore := testutil.ToFloat64(prometheusValidatorDAHGraceFault.WithLabelValues("meta_read")) +
-				testutil.ToFloat64(prometheusValidatorDAHGraceFault.WithLabelValues("chain_check"))
+				testutil.ToFloat64(prometheusValidatorDAHGraceFault.WithLabelValues("chain_check")) +
+				testutil.ToFloat64(prometheusValidatorDAHGraceFault.WithLabelValues("height_check"))
 
 			start := time.Now()
 			txMetaData, err := v.validateInternal(ctx, tx, 100, &Options{})
@@ -646,7 +658,8 @@ func TestExtendGraceHonoursCallerContext(t *testing.T) {
 			require.False(t, errors.Is(err, errors.ErrServiceUnavailable), "a caller deadline is not a blockchain fault, got: %v", err)
 
 			faultsAfter := testutil.ToFloat64(prometheusValidatorDAHGraceFault.WithLabelValues("meta_read")) +
-				testutil.ToFloat64(prometheusValidatorDAHGraceFault.WithLabelValues("chain_check"))
+				testutil.ToFloat64(prometheusValidatorDAHGraceFault.WithLabelValues("chain_check")) +
+				testutil.ToFloat64(prometheusValidatorDAHGraceFault.WithLabelValues("height_check"))
 			require.Equal(t, faultsBefore, faultsAfter, "a caller deadline must not count as a grace fault")
 		})
 	}
@@ -754,6 +767,14 @@ func TestExtendGraceDeniesSnapshotRecords(t *testing.T) {
 		{
 			name:         "seedimport record",
 			record:       func(*bt.Tx) *meta.Data { return thinRecord([]uint32{chain.mainIDs[1]}, []uint32{1}) },
+			asked:        [][]uint32{{chain.mainIDs[1]}},
+			askedHeights: []uint32{1},
+		},
+		// A record without inputs that pairs genesis at height 0 with a main-chain
+		// block at a height it is not at: genesis is no evidence of a block.
+		{
+			name:         "record without inputs on genesis and a block at the wrong height",
+			record:       func(*bt.Tx) *meta.Data { return thinRecord([]uint32{0, chain.mainIDs[1]}, []uint32{0, 1}) },
 			asked:        [][]uint32{{chain.mainIDs[1]}},
 			askedHeights: []uint32{1},
 		},
