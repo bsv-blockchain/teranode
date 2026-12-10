@@ -175,6 +175,14 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 				continue
 			}
 
+			// Past the bound no probe starts; the transaction fails with the reason, as a stop does.
+			if ctxErr := reverseCtx.Err(); ctxErr != nil {
+				results[i] = SpendAndCreateMultiResult{Status: MultiTxFailed, Meta: results[i].Meta, Spends: results[i].Spends,
+					Err: errors.NewProcessingError("SpendAndCreateMulti: no time left to check whether a release deleted %s", txids[i], ctxErr)}
+
+				continue
+			}
+
 			if err := reverseMissing(reverseCtx, w, txs[i], txids[i], blockHeight); err != nil {
 				results[i] = SpendAndCreateMultiResult{Status: MultiTxFailed, Meta: results[i].Meta, Spends: results[i].Spends, Err: err}
 			}

@@ -68,6 +68,8 @@ type nettedRecorder struct {
 	beforeCombined func(tx *bt.Tx)
 	// beforeClaims runs before the claim call, with its arguments.
 	beforeClaims func(ctx context.Context, parents []*bt.Tx, claims [][]utxostore.PrefilledSpend, h uint32, ignoreLocked bool)
+	// beforeReverse runs before each ReverseMissing call, with its context and transaction.
+	beforeReverse func(ctx context.Context, txid chainhash.Hash)
 
 	mu         sync.Mutex
 	calls      []nettedCall
@@ -206,6 +208,14 @@ func refusedByFinished(parent, winner *bt.Tx) []*utxostore.Spend {
 		TxID: parent.TxIDChainHash(), Vout: 0, ConflictingTxID: winner.TxIDChainHash(),
 		Err: errors.NewUtxoSpentError(*parent.TxIDChainHash(), 0, chainhash.Hash{}, spend.NewSpendingData(winner.TxIDChainHash(), 0)),
 	}}
+}
+
+func (r *nettedRecorder) ReverseMissing(ctx context.Context, tx *bt.Tx, txid chainhash.Hash, h uint32) (bool, error) {
+	if r.beforeReverse != nil {
+		r.beforeReverse(ctx, txid)
+	}
+
+	return r.Store.ReverseMissing(ctx, tx, txid, h)
 }
 
 func (r *nettedRecorder) SpendInputs(ctx context.Context, tx *bt.Tx, h uint32, lanePos uint64, inputs []bool, flags utxostore.IgnoreFlags) ([]*utxostore.Spend, error) {
@@ -2387,7 +2397,7 @@ func TestReleaseUnfinished(t *testing.T) {
 		requireReleased(t, client, store, s)
 	})
 
-	t.Run("a spend recorded long ago is left, a young one given back", func(t *testing.T) {
+	t.Run("a spend recorded long before the record is left, one made for it given back however late the release", func(t *testing.T) {
 		_, store := newNettedStore(t)
 		ctx := context.Background()
 
@@ -2410,10 +2420,8 @@ func TestReleaseUnfinished(t *testing.T) {
 		_, err = store.CreateUnfinished(ctx, tx, height)
 		require.NoError(t, err)
 
-		// The store's own height is far ahead (a reset); the age is judged against the attempt's height.
-		require.NoError(t, store.SetBlockHeight(height+1000))
-
-		released, err := store.ReleaseUnfinished(ctx, tx, *tx.TxIDChainHash(), height)
+		// The release runs 1,000 blocks after the list; the age is judged against the record's own height.
+		released, err := store.ReleaseUnfinished(ctx, tx, *tx.TxIDChainHash(), height+1000)
 		require.NoError(t, err)
 		require.True(t, released)
 		requireUnspent(t, store, y, 0)
@@ -2446,11 +2454,13 @@ func TestNettedListWriteGivesBackAReleasedTransaction(t *testing.T) {
 		name      string
 		stop      bool // the list stops between its probe for T and its give-back, then is repeated
 		cancel    bool // the caller cancels during the claims, so the list returns stopped
+		outOfTime bool // the first probe uses up the call's bound, so the next one never starts
 		prestored bool // R and P are stored first, so the list runs level by level and nothing releases Q early
 	}{
 		{name: "the list gives back the claim that landed after the release"},
 		{name: "a list its caller cancels still gives back the claim that landed after the release", cancel: true},
 		{name: "stopped between the probe and the give-back, a level-path repeat clears it", stop: true},
+		{name: "a give-back out of time fails the transaction, and a level-path repeat clears it", outOfTime: true},
 		{name: "on the level path a child whose parent failed is released, not left", prestored: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2459,7 +2469,7 @@ func TestNettedListWriteGivesBackAReleasedTransaction(t *testing.T) {
 
 			const height = 1700
 
-			lock := uint32(0x7d000600) + uint32(k)*0x10 //nolint:gosec // four rows
+			lock := uint32(0x7d000600) + uint32(k)*0x10 //nolint:gosec // five rows
 
 			a, f, g := nettedOutside(t, lock), nettedOutside(t, lock+1), nettedOutside(t, lock+6)
 			for _, outside := range []*bt.Tx{a, f, g} {
@@ -2524,6 +2534,13 @@ func TestNettedListWriteGivesBackAReleasedTransaction(t *testing.T) {
 					rec.before = map[string]func(){callSpend: func() { <-released0 }}
 				}
 
+				if tc.outOfTime {
+					var first sync.Once
+
+					widths.CallBound = 2 * time.Second
+					rec.beforeReverse = func(ctx context.Context, _ chainhash.Hash) { first.Do(func() { <-ctx.Done() }) }
+				}
+
 				rec.beforeClaims = func(ctx context.Context, parents []*bt.Tx, claims [][]utxostore.PrefilledSpend, h uint32, ignoreLocked bool) {
 					for n, parent := range parents {
 						if parent.TxIDChainHash().IsEqual(q.TxIDChainHash()) {
@@ -2556,7 +2573,11 @@ func TestNettedListWriteGivesBackAReleasedTransaction(t *testing.T) {
 					require.Equal(t, utxostore.MultiTxFailed, results[3].Status, "%v", results[3].Err)
 				}
 
-				if tc.stop {
+				if tc.outOfTime {
+					require.ErrorContains(t, results[3].Err, "no time left to check")
+				}
+
+				if tc.stop || tc.outOfTime {
 					resp, spendErr := store.GetSpend(ctx, &utxostore.Spend{TxID: p.TxIDChainHash(), Vout: 0})
 					require.NoError(t, spendErr)
 					require.NotNil(t, resp.SpendingData, "the claim on P:0 did not land after the release")
