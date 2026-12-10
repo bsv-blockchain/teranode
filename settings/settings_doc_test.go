@@ -910,7 +910,7 @@ var checkedRowsPerDoc = map[string]int{
 	"policy_settings.md":            26,
 	"alert_settings.md":             10,
 	"asset_settings.md":             38,
-	"blockassembly_settings.md":     50,
+	"blockassembly_settings.md":     54,
 	"blockchain_settings.md":        10,
 	"blockpersister_settings.md":    9,
 	"blockvalidation_settings.md":   74,
@@ -927,7 +927,7 @@ var checkedRowsPerDoc = map[string]int{
 	"validator_settings.md":         20,
 	"aerospike_settings.md":         13,
 	"blob_settings.md":              1,
-	"utxo_settings.md":              44,
+	"utxo_settings.md":              45,
 }
 
 // exampleKeyRe matches a `key = value` or `key=value` assignment inside the

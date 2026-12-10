@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"sync"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
@@ -100,6 +101,11 @@ type StoreQueue struct {
 	// the request a rollback sends again must announce too.
 	announceLost map[chainhash.Hash]struct{}
 
+	// announceFailed holds the roots of requests that would have announced their subtree and failed
+	// for good, until the stored-prefix watch sends the subtree again (announceWasLost) or it leaves
+	// the chain (retainAnnounceFailed). A movement's end does not clear it.
+	announceFailed map[chainhash.Hash]struct{}
+
 	dropPasses int // dropLocked calls, for tests that pin how often the lists are scanned
 }
 
@@ -152,6 +158,7 @@ func (q *StoreQueue) Push(req NewSubtreeRequest) *storeItem {
 	it.result = req.Result
 	req.answered = func(err error) { q.answered(it, err) }
 	req.settled = func(res StoreResult) bool { return q.settled(it, res) }
+	req.failing = func() { q.failing(it) }
 	it.req = req
 
 	q.mu.Lock()
@@ -291,13 +298,48 @@ func (q *StoreQueue) noteAnnounceLost(root chainhash.Hash) {
 	q.announceLost[root] = struct{}{}
 }
 
-// forgetAnnounceLost drops every record. The processor calls it when a block movement ends: a
-// rollback of that movement has run by then, and no later one restores these subtrees.
+// forgetAnnounceLost drops the records of dropped requests. The processor calls it when a block
+// movement ends: a rollback of that movement has run by then, and no later one restores these
+// subtrees. The records of requests that failed for good stay (announceFailed): the stored-prefix
+// watch resends those on its own schedule, whenever a movement ends.
 func (q *StoreQueue) forgetAnnounceLost() {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
 	q.announceLost = nil
+}
+
+// failing records the announcement a request that failed for good would have made, before the
+// failure is published, so that a watch that sees it finds the loss.
+func (q *StoreQueue) failing(it *storeItem) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	if !it.done && q.announceDutyLostLocked(it) {
+		q.noteAnnounceFailed(*it.req.Subtree.RootHash())
+	}
+}
+
+// noteAnnounceFailed records that a request that would have announced root failed for good. q.mu is held.
+func (q *StoreQueue) noteAnnounceFailed(root chainhash.Hash) {
+	if q.announceFailed == nil {
+		q.announceFailed = make(map[chainhash.Hash]struct{})
+	}
+
+	q.announceFailed[root] = struct{}{}
+}
+
+// retainAnnounceFailed forgets the failed announcements of subtrees not in keep, the roots of the
+// chain: a subtree that left it is not sent again, so nothing would ever consume its record.
+func (q *StoreQueue) retainAnnounceFailed(keep map[chainhash.Hash]struct{}) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	for root := range q.announceFailed {
+		if _, ok := keep[root]; !ok {
+			delete(q.announceFailed, root)
+		}
+	}
 }
 
 // announceWasLost reports, once, whether a request that would have announced st was dropped.
@@ -307,7 +349,10 @@ func (q *StoreQueue) announceWasLost(st *subtreepkg.Subtree) bool {
 
 	root := *st.RootHash()
 	_, lost := q.announceLost[root]
+	_, failed := q.announceFailed[root]
 	delete(q.announceLost, root)
+	delete(q.announceFailed, root)
+	lost = lost || failed
 
 	return lost
 }
@@ -504,7 +549,7 @@ func (q *StoreQueue) announceDutyLostLocked(it *storeItem) bool {
 	}
 
 	for _, other := range q.byTree[it.req.Subtree] {
-		if other.ann == it.ann {
+		if other != it && other.ann == it.ann {
 			return false
 		}
 	}
@@ -549,8 +594,9 @@ func (q *StoreQueue) queued(st *subtreepkg.Subtree) bool {
 // whatever its SkipNotification says, and reports whether there was one. A fork reorg's forward steps
 // send silently and the reorg announces after its marks, which a subtree still being written, or
 // retried, would otherwise miss. When it reports false the request has settled, and the caller
-// announces a stored subtree itself. The duty stays with the root if all outstanding requests fail,
-// so a later silent resend by the stored-prefix watcher announces on success.
+// announces a stored subtree itself. Only the requests outstanding at this call are tagged. The duty
+// stays with the root (announces) if they all fail, so the next request for the root, such as the
+// stored-prefix watch's re-send, announces it when it stores.
 func (q *StoreQueue) AnnounceOnSuccess(st *subtreepkg.Subtree) bool {
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -622,7 +668,8 @@ func (q *StoreQueue) answered(it *storeItem, err error) {
 // settled ends the request's charge, and admits what now fits. It reports whether the request was
 // stored (res.OK()) and was told to announce its subtree (AnnounceOnSuccess): the caller announces it, and
 // since the flag is claimed and the request unregistered under one lock, a request is announced either
-// here or by the announce-only request of a reorg that found it stored, never both or neither.
+// here or by the announce-only request of a reorg that found it stored, not by both.
+// The caller's announcement can still be given up when the notification sender stalls (a counted drop).
 func (q *StoreQueue) settled(it *storeItem, res StoreResult) (announce bool) {
 	q.mu.Lock()
 
@@ -633,6 +680,9 @@ func (q *StoreQueue) settled(it *storeItem, res StoreResult) (announce bool) {
 	}
 
 	it.done = true
+	if res.CompletedAt.IsZero() {
+		res.CompletedAt = time.Now()
+	}
 	it.final = res
 	close(it.finished)
 
@@ -643,6 +693,17 @@ func (q *StoreQueue) settled(it *storeItem, res StoreResult) (announce bool) {
 			delete(q.announces, root)
 		}
 		announce = true
+	}
+
+	// a request that would have announced and failed for good takes the announcement with it: the
+	// subtree is sent again by the stored-prefix watch, which asks announceWasLost. One that stored
+	// announces it, which a sibling's earlier failure must not have the watch do again.
+	switch root := *it.req.Subtree.RootHash(); {
+	case !res.OK() && q.announceDutyLostLocked(it):
+		q.noteAnnounceFailed(root)
+	case res.OK() && (announce || (!it.req.AnnounceOnly && !it.req.SkipNotification)):
+		delete(q.announceFailed, root)
+		delete(q.announceLost, root)
 	}
 
 	if it.charged {
@@ -704,6 +765,15 @@ func (r NewSubtreeRequest) Answered(err error) {
 // SettledFunc is the request's settle hook, or nil without a queue, so a request that has none costs a
 // holder of it nothing. It takes the request's final result and reports whether to announce.
 func (r NewSubtreeRequest) SettledFunc() func(res StoreResult) bool { return r.settled }
+
+// Failing is called when the request's store has ended failed for good, before the failure is
+// published to the stored set and before Settled: a watch that sees the failure must find the lost
+// announcement recorded. Without a queue it does nothing.
+func (r NewSubtreeRequest) Failing() {
+	if r.failing != nil {
+		r.failing()
+	}
+}
 
 // Settled is called when the request's store is settled without success (tests, aborted paths): the
 // queue stops counting its bytes. Without a queue it does nothing.

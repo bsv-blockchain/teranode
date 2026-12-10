@@ -305,5 +305,23 @@ func TestTxMetaCache_SupportsOutpointOnlySpend_Delegates(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, want, c.SupportsOutpointOnlySpend(),
 			"TxMetaCache must delegate SupportsOutpointOnlySpend to the wrapped store")
+		require.Equal(t, want, utxo.OutpointOnlySpendReady(c))
+	}
+
+	// An Aerospike server that did not prove the skip keeps the gates closed through the cache.
+	for _, ready := range []bool{true, false} {
+		inner := &unprovenOutpointOnlyStore{MockUtxostore: utxo.MockUtxostore{SupportsOutpointOnlySpendResult: true}, ready: ready}
+		c, err := NewTxMetaCache(context.Background(), test.CreateBaseTestSettings(t), ulogger.TestLogger{}, inner, Unallocated)
+		require.NoError(t, err)
+		require.True(t, c.SupportsOutpointOnlySpend())
+		require.Equal(t, ready, utxo.OutpointOnlySpendReady(c))
 	}
 }
+
+// unprovenOutpointOnlyStore is a store whose server answers the outpoint-only probe with ready.
+type unprovenOutpointOnlyStore struct {
+	utxo.MockUtxostore
+	ready bool
+}
+
+func (s *unprovenOutpointOnlyStore) OutpointOnlySpendReady() bool { return s.ready }

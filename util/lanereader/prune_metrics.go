@@ -18,6 +18,8 @@ var (
 	prometheusLanePrunerUnjudged *prometheus.CounterVec
 	prometheusLanePrunerSeconds  *prometheus.CounterVec
 
+	prometheusLanePrunerSlotChecks *prometheus.CounterVec
+
 	pruneMetricsInitOnce sync.Once
 )
 
@@ -33,13 +35,13 @@ func initPruneMetrics() {
 			Namespace: "teranode",
 			Subsystem: "lane_pruner",
 			Name:      "lookups_total",
-			Help:      "Positions the pruner's lane rule looked up in the lane index, by store and what answered (row, floor, none; checkpoint, a spender quick validation stored no record for in a checkpointed block, settled with no lookup)",
+			Help:      "Positions the pruner's lane rule looked up in the lane index, by store and what answered (row, floor, none; unread, a row spilled past the index's budget whose hole data was not in memory (its read queued or failed), judged not_loaded; checkpoint, a spender quick validation stored no record for in a checkpointed block, settled with no lookup)",
 		}, []string{"store", "via"})
 		prometheusLanePrunerReads = promauto.NewCounterVec(prometheus.CounterOpts{
 			Namespace: "teranode",
 			Subsystem: "lane_pruner",
 			Name:      "extra_reads_total",
-			Help:      "Records or rows the pruner read only for the lane rule, beyond what today's pruner reads, by store and kind (aerospike: page, a page record read for its slots; page_error, a page whose batch read failed, its master counted spender_unread; and page_skipped, a page not read because an earlier page read outlived its bound and still runs, its master counted spender_unread; utxoset: journal_row, position)",
+			Help:      "Records or rows the pruner read only for the lane rule, beyond what today's pruner reads, by store and kind (aerospike: page, a page record read for its slots; page_error, a page whose batch read failed, its master counted spender_unread; and page_skipped, a page not read because an earlier page read outlived its bound and still runs, its master counted spender_unread; slot_spender, the utxos entry of an output whose spender kept its parent as spender_unmined; spender_record, that spender's own position; utxoset: journal_row, position)",
 		}, []string{"store", "kind"})
 		prometheusLanePrunerUnjudged = promauto.NewCounterVec(prometheus.CounterOpts{
 			Namespace: "teranode",
@@ -53,5 +55,11 @@ func initPruneMetrics() {
 			Name:      "judge_seconds_total",
 			Help:      "Wall time the pruner spent in the lane rule, by store, not counting the extra reads; that work does no I/O, so its rate approximates the cores the rule adds",
 		}, []string{"store"})
+		prometheusLanePrunerSlotChecks = promauto.NewCounterVec(prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "lane_pruner",
+			Name:      "slot_checks_total",
+			Help:      "Slots of a spender that kept its parent as spender_unmined, checked against the spender's own record, by store and outcome (match; mismatch, a slot naming a position its spender burned when two validators raced, which keeps the parent for good and is counted, never repaired; owed, such a slot whose spender's record lists its move as owed, which the pruner moves to the record's position; no_position, a spender record written before lane positions; no_record; unread; parent_deleted, a parent today's rule deleted before the check, whose spender is not read). Only spender_unmined verdicts are checked, so a settled parent costs no read",
+		}, []string{"store", "outcome"})
 	})
 }

@@ -299,6 +299,25 @@ SETTINGS_CONTEXT=dev.[YOUR_CONTEXT] ./teranode-cli prepare-lane-schema
 
 Run it at `utxostore_laneMigration=off`, with every teranode process of the node stopped, as a database role that owns the tables. It takes no arguments and is safe to run again. It adds nullable, empty lane columns and fills no existing row. It opens the store the way the node does first, and on a new database that normal startup can create the store's base schema and its metadata rows. Start the node's processes afterwards so each sees the same schema. On utxoset it adds the eight lane columns that opening the store at `off` never adds. The SQL store already adds its columns at every open, and Aerospike has no schema to install. The blockchain store's lane tables are not this command's: every start of the blockchain service creates them when its role may `CREATE`.
 
+#### Audit Lane Coverage
+
+Count how far the UTXO store's records carry lane positions, and check that the lane map rows of the main chain list every position a record mined there holds:
+
+```bash
+SETTINGS_CONTEXT=dev.[YOUR_CONTEXT] ./teranode-cli audit-lane-coverage [options]
+```
+
+It reads an Aerospike or utxoset UTXO store and writes none of its records. It counts each record's copy of its parents' positions against the distinct parents its inputs name, and checks the first `--parent-samples` copies entry by entry against the parents' own positions. On Aerospike it compares each page record's position with its master's, and reads an external transaction from the external store, which opens as the node opens it. Stop teranode first: the command reads the best block before and after the scan and fails if it moved. The blockchain store opens with its normal startup, which on Postgres runs its create-if-missing schema steps; `--help` lists them. Counts marked FAULT mean a store or the rows are wrong, and the command exits 1 when it finds one. Counts marked INCOMPLETE are reads that failed, so what they cover was not checked; the command also exits 1 when any read failed. A run limited with `--partitions` or `--tables` counts only what it read, and the report prints its scope.
+
+Options:
+
+- `--from-height` - Lowest main-chain height to walk and check (default: 0)
+- `--from-partition`, `--partitions` - Aerospike: the range of the 4,096 partitions to scan (default: all)
+- `--workers` - Aerospike: partitions scanned at once (default: 8, at most 64)
+- `--tables` - utxoset: the tables to read (default: tx_mined, tx_ident, preserved_parent, utxo, spend_journal)
+- `--samples` - Findings to list by block and position (default: 20)
+- `--parent-samples` - Records whose parent copy is checked entry by entry, one read per parent (default: 1000)
+
 #### Free Spent Output
 
 Free one output of the UTXO store that is still spent by a transaction the store has no record of:
@@ -332,7 +351,7 @@ It warns, without refusing the clear, about a page record the master counts that
 
 The node runs the same check on its own when a spend is refused for a parent's flag: the validator (mempool, legacy relay and the transactions subtree validation sends it) once its `TX_LOCKED` and `TX_CREATING` retries (`validator_txlocked_maxRetries`) are spent, or at once when other failed inputs hide the refusal from the error it returns, and block validation's quick path on a `TX_CREATING` refusal. What it does follows `utxostore_laneMigration`: at `off` nothing; at `shadow` and `rows` a check that clears nothing and counts `would_clear` in `teranode_utxo_stuck_flags_total` for a flag the clear would take off; at `lanes` a clear, then the spend once more. The check runs only on a store that can clear flags (Aerospike, SQL and utxoset), has a 10 second deadline (the spend stops waiting at it; a PostgreSQL call stops there too, while an Aerospike call, or a SQLite one waiting on another connection's lock, runs on until it ends), and in the validator checks a given parent at most once every 30 seconds, except that at `lanes` a transaction from a block is checked every time; a check skipped for that counts as `outcome="skipped"`. Until `lanes`, the command stays the repair.
 
-Each transaction prints one line: `CLEARED`, `WOULD` (with `--check-only`), `REFUSED` with its reason, or `ERROR`, and a transaction with no flag prints nothing. A `WARNING` line comes first when the check reports a warning, even for a transaction with no flag. A summary line follows. The reasons are `not_mined`, `creation_lock_held` (try again once the lock's TTL, at most 300 s, has passed; with `aerospike_useDefaultPolicies` on, the lock has no TTL and does not expire), `conflict_lock_held` (on SQL, conflict resolution has locked the transaction), `not_found`, `no_position` and `not_ready` (at `rows` and `lanes`), and `changed` (a record kept changing between the check and the clear). Exit code 1 when any transaction was refused, not found or failed.
+Each transaction prints one line: `CLEARED`, `WOULD` (with `--check-only`), `REFUSED` with its reason, or `ERROR`, and a transaction with no flag prints nothing. A `WARNING` line comes first when the check reports a warning, even for a transaction with no flag. A summary line follows. The reasons are `not_mined`, `creation_lock_held` (try again once the lock's TTL, at most 300 s, has passed; with `aerospike_useDefaultPolicies` on, the lock has no TTL and does not expire), `conflict_lock_held` (on SQL, conflict resolution has locked the transaction), `not_found`, `no_position`, `not_ready` and `not_loaded` (at `rows` and `lanes`; `not_loaded`: a lane row the check needs could not be read back from the blockchain service), and `changed` (a record kept changing between the check and the clear). Exit code 1 when any transaction was refused, not found or failed.
 
 The printed lines are the command's record. Its process also counts each flag in `teranode_utxo_stuck_flags_total` and each warning in `teranode_utxo_stuck_flag_warnings_total`, but exits before anything scrapes them.
 
@@ -363,6 +382,31 @@ Options:
 - `--start-avail-pct` - Refuse to start below this `data_avail_pct` (default: 14)
 - `--min-avail-pct` - Pause writes below this `data_avail_pct` (default: 8)
 - `--pause-timeout` - Stop after writes have paused this long (default: 10m)
+
+#### Trim External Transactions
+
+```bash
+SETTINGS_CONTEXT=dev.[YOUR_CONTEXT] ./teranode-cli trim-external-txs --dry-run
+SETTINGS_CONTEXT=dev.[YOUR_CONTEXT] ./teranode-cli trim-external-txs [--workers <n>] [--limit <n>]
+```
+
+Aerospike UTXO store only. It converts the full transaction files (`.tx`) in the external blob
+store into outputs-only files (`.outputs`), for transactions mined only on blocks at or below the
+highest hardcoded checkpoint the stored best chain holds. `utxostore_trimExternalBelowCheckpoint`
+affects new creates only; this command is the backfill. A transaction with more than 1,024 inputs
+keeps no parent references: its record gets the marker `utxostore_skipTxBodyBelowCheckpoint` writes.
+`--help` lists the records it skips.
+
+Stop teranode first. The command opens the blockchain store (`blockchain_store`) to find the
+checkpoint, and stops with an error when the stored chain holds none. Do not run it on a node that
+ever synced with the catch-up checkpoint override (`blockvalidation_catchup_checkpoint_hash` and
+`_height`); while the override is set it trims nothing. Files are taken largest first.
+
+Options:
+
+- `--dry-run` - Check every file and report what would be converted; it converts no file and changes no transaction record. Opening the blockchain and Aerospike stores still makes their normal startup writes (in Aerospike: the Lua module, any missing indexes, probe records and the layout marker)
+- `--workers` - Files converted at once (default: 8)
+- `--limit` - Stop after this many files (default: 0, all)
 
 ### Benchmarking Tools
 

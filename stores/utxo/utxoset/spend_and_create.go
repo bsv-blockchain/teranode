@@ -252,7 +252,7 @@ func (s *Store) spendAndCreateOne(ctx context.Context, tx *bt.Tx, blockHeight ui
 		}
 
 		if len(spendErrors) > 0 {
-			return nil, spends, errors.NewUtxoError("[utxoset][SpendAndCreate] %d of %d inputs could not be spent", len(spendErrors), len(spends), spendErrors[0])
+			return nil, spends, spendsFailed(spends, len(spendErrors), len(spends), spendErrors[0])
 		}
 
 		if options.SpendOnly {

@@ -43,6 +43,7 @@ Usage: teranode-cli <command> [options]
     setfsmstate          Set the FSM State
     settings             Settings
     subtreebench         Benchmark SubtreeProcessor throughput with CPU and memory profiling
+    trim-external-txs    Convert Aerospike's external .tx files below the checkpoint to outputs-only files (node must be stopped)
     txmapbench           Benchmark CreateTransactionMap with CPU and memory profiling
     utxopersister        Utxo Persister
     validate-utxo-set    Validate UTXO set file
@@ -111,6 +112,10 @@ Usage: teranode-cli <command> [options]
 |                      |                                                | `--batch-size` - Updates per transaction (default: 1000)        |
 |                      |                                                | `--start-height` - Starting block height (default: 650286)      |
 |                      |                                                | `--end-height` - Ending block height (default: 0 for tip)       |
+| `audit-lane-coverage`| Count the UTXO store's lane positions and      | `--from-height` - Lowest height to walk and check (default: 0)  |
+|                      | check the main chain's lane map rows list      | `--tables` - utxoset: the tables to read (default: all five)    |
+|                      | them (writes no UTXO store record; node        | `--partitions` - Aerospike: partitions to scan (default: all)   |
+|                      | must be stopped; Aerospike or utxoset)         |                                                                 |
 | `audit-mined-set`    | List blocks stored with mined_set true whose   | `--start-height` - First height to audit (default: 0)           |
 |                      | sampled transactions lack the block ID or are  | `--end-height` - Last height to audit (required)                |
 |                      | still locked (read-only; remedy is a resync)   | `--max-blocks` - Refuse a wider range (default: 10000)          |
@@ -133,6 +138,9 @@ Usage: teranode-cli <command> [options]
 | `rewrite-body-records`| Rewrite Aerospike records mined below the     | `--dry-run` - Print the saving, write nothing                    |
 |                      | checkpoint without their transaction body      | `--min-avail-pct` - Pause writes below this (default: 8)        |
 |                      | (node must be stopped; Aerospike only)         | `--start-avail-pct` - Refuse to start below this (default: 14)  |
+| `trim-external-txs`  | Convert external .tx files below the           | `--dry-run` - Check every file, convert nothing                  |
+|                      | checkpoint to outputs-only files               | `--workers` - Files converted at once (default: 8)              |
+|                      | (node must be stopped; Aerospike only)         | `--limit` - Stop after this many files (default: 0 = all)       |
 
 ### Interactive Tools
 
@@ -412,6 +420,57 @@ Options:
 The run writes each record's new copy before Aerospike's defrag frees the old one, so set the two
 free-space options with the namespace's `stop-writes-avail-pct` in mind; with it at 0 they are the
 only guard.
+
+### Trim External Transactions
+
+```bash
+teranode-cli trim-external-txs [options]
+```
+
+Aerospike UTXO store only. It converts the full transaction files (`.tx`) in the external blob
+store into outputs-only files (`.outputs`), for transactions mined only on blocks at or below the
+highest hardcoded checkpoint the stored best chain holds. `utxostore_trimExternalBelowCheckpoint`
+affects new creates only; this command is the backfill. A transaction with more than 1,024 inputs
+keeps no parent references: its record gets the marker `utxostore_skipTxBodyBelowCheckpoint` writes.
+`--help` lists the records it skips.
+
+Stop teranode first. The command opens the blockchain store (`blockchain_store`) to find the
+checkpoint, and stops with an error when the stored chain holds none. Do not run it on a node that
+ever synced with the catch-up checkpoint override (`blockvalidation_catchup_checkpoint_hash` and
+`_height`); while the override is set it trims nothing. Files are taken largest first.
+
+Options:
+
+- `--dry-run`: Check every file and report what would be converted; it converts no file and changes no transaction record. Opening the blockchain and Aerospike stores still makes their normal startup writes (in Aerospike: the Lua module, any missing indexes, probe records and the layout marker)
+- `--workers`: Files converted at once (default: 8)
+- `--limit`: Stop after this many files (default: 0, all)
+
+### Audit Lane Coverage
+
+```bash
+teranode-cli audit-lane-coverage [options]
+```
+
+Aerospike or utxoset UTXO store. It counts how far the store's records carry lane positions, and
+checks that the lane map rows of the main chain list every position a record mined there holds. It
+writes none of the UTXO store's records. Counts marked FAULT mean a store or the rows are wrong, and the
+command exits 1 when it finds one. Counts marked INCOMPLETE are reads that failed, so what they cover
+was not checked; the command also exits 1 when any read failed.
+
+Stop teranode first: the command reads the best block before and after the scan and fails if it
+moved. The blockchain store opens with its normal startup, which on Postgres runs its
+create-if-missing schema steps.
+
+Options:
+
+- `--from-height`: Lowest main-chain height to walk and check (default: 0)
+- `--from-partition`, `--partitions`: Aerospike: the range of the 4,096 partitions to scan (default: all)
+- `--workers`: Aerospike: partitions scanned at once (default: 8, at most 64)
+- `--tables`: utxoset: the tables to read (default: tx_mined, tx_ident, preserved_parent, utxo, spend_journal)
+- `--samples`: Findings to list by block and position (default: 20)
+- `--parent-samples`: Records whose parent copy is checked entry by entry, one read per parent (default: 1000)
+
+A run limited with `--partitions` or `--tables` counts only what it read; the report prints its scope.
 
 ### Logs (Interactive Log Viewer)
 

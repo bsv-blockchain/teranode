@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -17,11 +18,13 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/settings"
 	bloboptions "github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
+	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
@@ -801,7 +804,7 @@ func (u *BlockValidation) commitBlock(ctx context.Context, block *model.Block, p
 	// legacy park keeps the block for a retry rather than rejecting it (parkCommitFailure).
 	lanes := u.settings != nil && u.settings.UtxoStore.LaneMigration.Stamps()
 
-	withoutRecord, filesComplete := u.writeQuickLaneBitmaps(ctx, block)
+	_, filesComplete := u.writeQuickLaneBitmaps(ctx, block)
 	if !filesComplete {
 		return errors.NewServiceError("[%s][%s] the block's lane positions or lane bitmaps files are incomplete, not storing it", caller, block.Hash().String())
 	}
@@ -859,7 +862,7 @@ func (u *BlockValidation) commitBlock(ctx context.Context, block *model.Block, p
 	prometheusBlockValidationQuickCommitAddBlock.Observe(time.Since(start).Seconds())
 
 	if lanes {
-		u.commitMinedLaneRows(ctx, block, withoutRecord, storedHere, caller)
+		u.commitMinedLaneRows(ctx, block, storedHere, caller)
 	}
 
 	start = time.Now()
@@ -2579,12 +2582,13 @@ func (u *BlockValidation) createAndSpendUTXOsForBatch(ctx context.Context, block
 	}
 
 	var (
-		txs            []*bt.Tx
-		txids          []chainhash.Hash
-		subtreeIdxs    []int
-		rangeOf        []int
-		unspendableTxs []*bt.Tx
-		unspendableIdx []int
+		txs             []*bt.Tx
+		txids           []chainhash.Hash
+		subtreeIdxs     []int
+		rangeOf         []int
+		unspendableTxs  []*bt.Tx
+		unspendableIdx  []int
+		unspendableNode []uint64
 	)
 
 	batchSize := batch.batchEnd - batch.batchStart
@@ -2609,9 +2613,21 @@ func (u *BlockValidation) createAndSpendUTXOsForBatch(ctx context.Context, block
 		for txIdx := txRange[0]; txIdx < txRange[1]; txIdx++ {
 			tx := batch.batchTxs[txIdx]
 
-			if !nets && !isHealPass(ctx) && shouldSkipUnspendableCreate(lockUTXOs, u.settings, tx, block.Height) {
+			// The batch leaves out the coinbase, node 0 of subtree 0 (extendBatch).
+			node := txIdx - txRange[0]
+			if globalSubtreeIdx == 0 {
+				node++
+			}
+
+			skipCreate := !isHealPass(ctx) && shouldSkipUnspendableCreate(lockUTXOs, u.settings, tx, block.Height)
+			if isHealPass(ctx) {
+				skipCreate = healPassSkipsCreate(ctx, globalSubtreeIdx, uint64(node)) //nolint:gosec // a node index is never negative
+			}
+
+			if !nets && skipCreate {
 				unspendableTxs = append(unspendableTxs, tx)
 				unspendableIdx = append(unspendableIdx, globalSubtreeIdx)
+				unspendableNode = append(unspendableNode, uint64(node)) //nolint:gosec // a node index is never negative
 
 				continue
 			}
@@ -2681,6 +2697,15 @@ func (u *BlockValidation) createAndSpendUTXOsForBatch(ctx context.Context, block
 		block.Hash().String(), batch.batchStart, batch.batchEnd, len(txs), len(unspendableTxs), existingCount, listDuration, time.Since(start), applyErr)
 
 	if applyErr != nil {
+		// Under strict lane input a parent without a lane position is a fault of this node's data,
+		// not of the block: the store refused the spend and wrote nothing of it. A ServiceError
+		// makes catch-up retry the block as a local fault and legacy park it to retry later.
+		if utxo.IsLaneParentMissing(applyErr) {
+			lane.CountStrictRefusal(laneQuickValidationService, lane.StrictStoreRead, lane.StrictReasonParentMissing, 1)
+
+			return errors.NewServiceError("[createAndSpendUTXOsForBatch][%s] the store refused a spend of a parent without a lane position, which strict lane input requires", block.Hash().String(), applyErr)
+		}
+
 		if nets {
 			u.noteNetFailure(block, applyErr)
 		}
@@ -2697,15 +2722,24 @@ func (u *BlockValidation) createAndSpendUTXOsForBatch(ctx context.Context, block
 	// Full validation also writes the unspendable transactions this list skips, so those that have
 	// a record are restamped too. With none found, the unspendable transactions are not looked up,
 	// and those count as stored without a record.
-	listedExisting := existingCount
+	found := make(map[*bt.Tx]struct{})
 
 	if existingCount > 0 && len(unspendableTxs) > 0 {
-		if err := u.collectWrittenUnspendables(ctx, unspendableTxs, unspendableIdx, collectExisting); err != nil {
+		if err := u.collectWrittenUnspendables(ctx, unspendableTxs, unspendableIdx, func(tx *bt.Tx, subtreeIdx int) {
+			found[tx] = struct{}{}
+			collectExisting(tx, subtreeIdx)
+		}); err != nil {
 			return errors.NewProcessingError("[createAndSpendUTXOsForBatch][%s] failed to look up the records of %d unspendable txs", block.Hash().String(), len(unspendableTxs), err)
 		}
 	}
 
-	unspendableWithoutRecord := len(unspendableTxs) - (existingCount - listedExisting)
+	unspendableWithoutRecord := make(map[int][]uint64)
+
+	for i, tx := range unspendableTxs {
+		if _, ok := found[tx]; !ok {
+			unspendableWithoutRecord[unspendableIdx[i]] = append(unspendableWithoutRecord[unspendableIdx[i]], unspendableNode[i])
+		}
+	}
 
 	// Update mined info for transactions that already existed. This handles the case where a
 	// previous attempt created UTXOs with a different block ID. Chunked via the shared helper
@@ -2735,17 +2769,37 @@ func (u *BlockValidation) createAndSpendUTXOsForBatch(ctx context.Context, block
 // healPassKey marks a context the heal runs its create-and-spend pass under (withHealPass).
 type healPassKey struct{}
 
+// healPass is what withHealPass puts on a context.
+type healPass struct {
+	withoutRecord map[int]*roaring64.Bitmap
+}
+
 // withHealPass makes the create-and-spend pass run under ctx apply its lists in parent order
-// (applyInParentOrder) and create every record, unspendable ones included: the heal's block is
-// already stored, and setMined, which follows the heal, needs a record for every transaction.
-func withHealPass(ctx context.Context) context.Context {
-	return context.WithValue(ctx, healPassKey{}, true)
+// (applyInParentOrder) and create every record, unspendable ones included, except the transactions
+// withoutRecord lists by subtree index and node index: their inputs are spent and no record is
+// created. setMined, which follows the heal, needs a record for every transaction its mined write
+// does not pass over.
+func withHealPass(ctx context.Context, withoutRecord map[int]*roaring64.Bitmap) context.Context {
+	return context.WithValue(ctx, healPassKey{}, &healPass{withoutRecord: withoutRecord})
 }
 
 func isHealPass(ctx context.Context) bool {
-	heal, _ := ctx.Value(healPassKey{}).(bool)
+	heal, _ := ctx.Value(healPassKey{}).(*healPass)
 
-	return heal
+	return heal != nil
+}
+
+// healPassSkipsCreate reports whether the heal pass on ctx creates no record for the transaction at
+// node of subtree subtreeIdx.
+func healPassSkipsCreate(ctx context.Context, subtreeIdx int, node uint64) bool {
+	heal, _ := ctx.Value(healPassKey{}).(*healPass)
+	if heal == nil {
+		return false
+	}
+
+	listed := heal.withoutRecord[subtreeIdx]
+
+	return listed != nil && listed.Contains(node)
 }
 
 // applyInParentOrder applies txs, which are in block order, as a run of lists that each hold no
@@ -2807,22 +2861,28 @@ func (u *BlockValidation) collectWrittenUnspendables(ctx context.Context, txs []
 }
 
 // readBatchLanePositions reads back, at shadow, the lane positions of a batch's records that the
-// store did not create on this attempt, under one deadline (quickLaneReadTimeout), and counts
-// withoutRecord transactions skipped as unspendable as stored without a record. The position the
-// store took for an existing transaction was burned, so its record's own is read. existing holds
-// the unspendable transactions the batch found a record for (collectWrittenUnspendables), so their
-// positions are read with the rest. The others are not read: the batch looks an unspendable
-// transaction up only when it found records already written, as the restamp with the block's ID
-// does, so the rows leave out exactly the records that restamp leaves out.
-func (u *BlockValidation) readBatchLanePositions(ctx context.Context, existing map[int][]*chainhash.Hash, withoutRecord int) {
+// store did not create on this attempt, under one deadline (quickLaneReadTimeout), and records
+// withoutRecord, the node indexes by subtree of the transactions skipped as unspendable that the
+// batch found no record for, as stored without a record. The position the store took for an
+// existing transaction was burned, so its record's own is read. existing holds the unspendable
+// transactions the batch found a record for (collectWrittenUnspendables), so their positions are
+// read with the rest. The others are not read: the batch looks an unspendable transaction up only
+// when it found records already written, as the restamp with the block's ID does, so the rows
+// leave out exactly the records that restamp leaves out.
+func (u *BlockValidation) readBatchLanePositions(ctx context.Context, existing map[int][]*chainhash.Hash, withoutRecord map[int][]uint64) {
 	lanes := quickLanePositionsFrom(ctx)
 	if lanes == nil {
 		return
 	}
 
-	lanes.addNoRecord(withoutRecord)
+	var n int
 
-	countQuickLaneRecords(quickLaneWithoutRecord, withoutRecord)
+	for subtreeIdx, nodes := range withoutRecord {
+		lanes.addNoRecord(subtreeIdx, nodes...)
+		n += len(nodes)
+	}
+
+	countQuickLaneRecords(quickLaneWithoutRecord, n)
 
 	if len(existing) == 0 {
 		return
@@ -2858,26 +2918,21 @@ type txApply struct {
 }
 
 // detachedStoreCallBoundDefault is detachedStoreCallBound when no settings are wired: the
-// settings defaults of utxostore_spendWaitTimeout (30s) and utxostore_spendRollbackTimeout
-// (120s).
-const detachedStoreCallBoundDefault = 150 * time.Second
+// defaults of utxostore_spendWaitTimeout and utxostore_spendRollbackTimeout added.
+const detachedStoreCallBoundDefault = settings.DefaultSpendWaitTimeout + settings.DefaultSpendRollbackTimeout
 
 // detachedStoreCallBound is how long one store call of applyTxsWithRetry may run once it no
 // longer follows its caller's cancellation. The call is a spend-only SpendAndCreate: a batched
 // spend and, when that spend fails part-way, the rollback of the spends that succeeded. So the
-// bound is the spend's own budget (SpendWaitTimeout) plus the rollback's (SpendRollbackTimeout),
-// whose documentation names it the longest a failed or cancelled spend can block its caller.
+// bound is the spend's own budget plus the rollback's, whose documentation names it the longest a
+// failed or cancelled spend can block its caller, each as the stores resolve it: a setting of zero
+// or less takes its default.
 func (u *BlockValidation) detachedStoreCallBound() time.Duration {
 	if u.settings == nil {
 		return detachedStoreCallBoundDefault
 	}
 
-	bound := u.settings.UtxoStore.SpendWaitTimeout + u.settings.UtxoStore.SpendRollbackTimeout
-	if bound <= 0 {
-		return detachedStoreCallBoundDefault
-	}
-
-	return bound
+	return u.settings.UtxoStore.EffectiveSpendWaitTimeout() + u.settings.UtxoStore.EffectiveSpendRollbackTimeout()
 }
 
 // spendRetryBackoffDefault is the pause between spend retry attempts. Matches the
@@ -3067,11 +3122,12 @@ func (u *BlockValidation) spendBatchWithRetry(ctx context.Context, block *model.
 		opts = append(opts, utxo.WithLanePosition(lane.CheckpointSpender))
 	}
 
-	// A store that spends many transactions in one call gets all of them first, so it can send the
-	// spends of one parent record together. A transaction that fails there goes through the
-	// per-transaction path below, as on any other store; a repeat of a spend it made is matched.
+	// A store that spends many transactions in one call gets them all first, in calls of about
+	// groupedSpendChunkSpends spends, so it can send the spends of one parent record together. A
+	// transaction that fails there goes through the per-transaction path below, as on any other
+	// store; a repeat of a spend it made is matched.
 	if multi, ok := utxo.As[utxo.MultiSpender](u.utxoStore); ok && ctx.Err() == nil {
-		items = spendGroupedFirst(ctx, multi, block.Height, items, opts)
+		items = spendGroupedFirst(ctx, u.logger, u.utxoStore, u.detachedStoreCallBound(), multi, block.Height, items, opts)
 
 		// The grouped call is detached, so a cancel during it is reported here rather than lost
 		// when every spend succeeded.
@@ -3115,26 +3171,97 @@ func (u *BlockValidation) spendBatchWithRetry(ctx context.Context, block *model.
 	})
 }
 
-// spendGroupedFirst spends every item's transaction in one SpendMulti and returns the items whose
-// transaction it failed. The call is detached from ctx, as each per-transaction call is, and
-// SpendMulti bounds its own waits.
-func spendGroupedFirst(ctx context.Context, multi utxo.MultiSpender, height uint32, items []txApply, opts []utxo.CreateOption) []txApply {
-	txs := make([]*bt.Tx, len(items))
-	for i, item := range items {
-		txs[i] = item.tx
-	}
+// groupedSpendChunkSpends is the spend count at which spendGroupedFirst closes a call, the same as
+// an Aerospike SpendMulti part. Whole transactions may carry a call over it.
+var groupedSpendChunkSpends = 1 << 18
 
-	results := multi.SpendMulti(context.WithoutCancel(ctx), txs, height, nil, opts...)
+// spendGroupedFirst spends the items' transactions through SpendMulti, in calls of about
+// groupedSpendChunkSpends spends, and returns the items whose transaction it failed or never sent.
+// Each call runs under a context detached from ctx with a deadline of bound, as each per-transaction
+// call does; a spend batcher enqueue that blocks does not see that deadline. ctx is checked right
+// before each call, as before each per-transaction call, so a cancel after that check does not stop
+// that call. Under strict lane input an item spending a parent without a lane position is left out
+// of the grouped calls, which check no parent, and returned with the failed ones, so its own
+// spend-only call refuses it.
+func spendGroupedFirst(ctx context.Context, logger ulogger.Logger, store any, bound time.Duration, multi utxo.MultiSpender, height uint32, items []txApply, opts []utxo.CreateOption) []txApply {
+	failed, grouped := strictGroupedSplit(ctx, logger, store, bound, items)
 
-	failed := items[:0:0]
-
-	for i, result := range results {
-		if result.Err != nil {
-			failed = append(failed, items[i])
+	for start := 0; start < len(grouped); {
+		end, count := start, 0
+		for end < len(grouped) && (end == start || count < groupedSpendChunkSpends) {
+			count += len(grouped[end].tx.Inputs)
+			end++
 		}
+
+		txs := make([]*bt.Tx, end-start)
+		for i, item := range grouped[start:end] {
+			txs[i] = item.tx
+		}
+
+		if ctx.Err() != nil {
+			return append(failed, grouped[start:]...)
+		}
+
+		callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bound)
+		results := multi.SpendMulti(callCtx, txs, height, nil, opts...)
+
+		cancel()
+
+		for i, result := range results {
+			if result.Err != nil {
+				failed = append(failed, grouped[start+i])
+			}
+		}
+
+		start = end
 	}
 
 	return failed
+}
+
+// strictGroupedSplit returns the items whose spends under strict lane input read a parent without a
+// lane position, or whose read failed, and the rest. When the store reads no parent positions
+// before spending, every item is in the rest and nothing is copied.
+func strictGroupedSplit(ctx context.Context, logger ulogger.Logger, store any, bound time.Duration, items []txApply) (failed, grouped []txApply) {
+	if !utxo.StrictSpendReads(store) {
+		return nil, items
+	}
+
+	all := make([]*bt.Tx, len(items))
+	for i, item := range items {
+		all[i] = item.tx
+	}
+
+	readCtx, cancelRead := context.WithTimeout(context.WithoutCancel(ctx), bound)
+	refused := utxo.StrictSpendRefusals(readCtx, store, all)
+
+	cancelRead()
+
+	if len(refused) == 0 {
+		return nil, items
+	}
+
+	// A failed read refuses every transaction it covered; each then reads its own parents.
+	for _, err := range refused {
+		if !utxo.IsLaneParentMissing(err) {
+			logger.Warnf("[spendGroupedFirst] reading the parents' lane positions of %d transactions failed, spending them one at a time: %v", len(refused), err)
+
+			break
+		}
+	}
+
+	grouped = make([]txApply, 0, len(items)-len(refused))
+
+	for i, item := range items {
+		if refused[i] != nil {
+			failed = append(failed, item)
+			continue
+		}
+
+		grouped = append(grouped, item)
+	}
+
+	return failed, grouped
 }
 
 // applyList writes a batch's list through SpendAndCreateMulti. A store fault on the whole call
@@ -3246,6 +3373,9 @@ func (u *BlockValidation) applyList(ctx context.Context, block *model.Block, txs
 			u.logger.Warnf("[applyList][%s] the store refused the list of %d transactions, applying them one at a time: %v", block.Hash().String(), len(txs), err)
 
 			return u.applyOneByOne(ctx, block, txs, subtreeIdxs, lockUTXOs, outpointOnly, collectExisting)
+		case utxo.IsLaneParentMissing(err):
+			// A strict lane refusal of the whole list: a repeat meets the same refusal.
+			return err
 		case err != nil:
 			lastErr = err
 			continue
@@ -3286,6 +3416,9 @@ func (u *BlockValidation) applyList(ctx context.Context, block *model.Block, txs
 				continue
 			case r.Status == utxo.MultiTxCreated:
 				continue
+			case utxo.IsLaneParentMissing(r.Err):
+				// A strict lane refusal: the store wrote nothing of it, and a repeat meets it again.
+				return errors.NewProcessingError("[applyList][%s] transaction %s could not be applied (status %d)", block.Hash().String(), txids[i].String(), r.Status, r.Err)
 			case r.Status == utxo.MultiTxFailed && u.retryAfterStuckFlagsOnce(passChecks, stuckChecked, stuckFree, txids[i], r.Spends):
 				// A parent's stuck flag was cleared, so the transaction gets one more pass. Checked
 				// before the retryable case, since a storage error on another input puts a retryable

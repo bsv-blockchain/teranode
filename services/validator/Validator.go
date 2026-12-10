@@ -1403,6 +1403,16 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 			return txMetaData, nil
 		}
 
+		// Under strict lane input the store refused a spend of a parent without a lane position and
+		// rolled the spends back. This is a fault of this node's data, not a verdict on the
+		// transaction, the same refusal a parent read gives before any spend.
+		if utxo.IsLaneParentMissing(err) {
+			lane.CountStrictRefusal("validator", lane.StrictStoreRead, lane.StrictReasonParentMissing, 1)
+			span.RecordError(err)
+
+			return nil, err
+		}
+
 		if known, ok := v.knownTxResubmission(decoupledCtx, tx, spentUtxos); ok {
 			if err = v.existingLanePosition(decoupledCtx, tx.TxIDChainHash(), known); err != nil {
 				return nil, errors.NewProcessingError("[Validate][%s] failed to read the resubmitted transaction's lane position", txID, err)
@@ -1641,8 +1651,8 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 
 		// At utxostore_laneMigration shadow block assembly builds its subtrees' lane bitmaps from
 		// the LanePosition on the meta the create returned, which each store sets to the position it
-		// wrote. A record created without one hands over 0, which block assembly counts, and the tx
-		// is still mined.
+		// wrote. A record created without one hands over 0: below strict lane input block assembly
+		// counts it and the tx is still mined; under strict it refuses the handoff.
 		if v.laneShadow() {
 			blockAssemblyData.LanePosition = txMetaData.LanePosition
 		}
@@ -1880,6 +1890,13 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 		// announce it as a fresh mempool tx.
 		txMetaData.InBlock = validationOptions.InBlock
 
+		// An outpoint-only spend read no parent, so its parents' positions are the ones its spends
+		// answered, which the store has checked under strict lane input. A store whose spends answer
+		// none, as SQL's do, gives no list, and the txmeta is skipped as parents_not_read.
+		if parentLanes == nil && validationOptions.OutpointOnlySpend && !validationOptions.SkipUtxoCreation && v.laneShadow() {
+			parentLanes = utxo.SpendLanePositions(tx, spentUtxos)
+		}
+
 		if txMetaErr := v.sendTxMetaToKafka(txMetaData, tx.TxIDChainHash(), parentLanes, validationOptions.SkipUtxoCreation); txMetaErr != nil {
 			v.logger.Errorf("[Validate][%s] failed to serialize/enqueue txmeta for kafka, continuing to 2PC: %v", txID, txMetaErr)
 		}
@@ -2030,7 +2047,7 @@ func (v *Validator) precheckTransaction(tx *bt.Tx, txID string, blockHeight uint
 	// un-decorated inputs, stalling IBD. Ask the store directly (the capability lives on
 	// the store, not a settings scheme guess) so a misconfigured caller cannot reach an
 	// unsupported store on the fast path.
-	if validationOptions.OutpointOnlySpend && !v.utxoStore.SupportsOutpointOnlySpend() {
+	if validationOptions.OutpointOnlySpend && !utxo.OutpointOnlySpendReady(v.utxoStore) {
 		return errors.NewProcessingError("[Validate][%s] OutpointOnlySpend requires a UTXO store that supports it", txID)
 	}
 
@@ -2156,7 +2173,7 @@ func (v *Validator) getTransactionInputBlockHeightsAndExtendTx(ctx context.Conte
 	}
 
 	// get the utxo heights for each input
-	utxoHeights, allParentsMissing, err := v.resolveParentOutputs(ctx, tx, txID, validationOptions.PrefetchedParents, inputLanes)
+	utxoHeights, allParentsMissing, err := v.resolveParentOutputs(ctx, tx, txID, validationOptions.PrefetchedOutputs, inputLanes)
 	if err != nil {
 		span.RecordError(err)
 		return nil, nil, allParentsMissing, err
@@ -2354,8 +2371,13 @@ func (v *Validator) twoPhaseCommitTransaction(ctx context.Context, tx *bt.Tx, tx
 //   - at least one of those blocks on the current chain (a block that lost a
 //     reorg keeps its stale ID; only invalidated blocks get BlockIDs cleared);
 //   - the record is not conflicting, not locked and not creating;
-//   - the record lists exactly this tx's outpoints (see recordSpendsTxInputs),
-//     which UTXO-set snapshot records from cmd/seeder and cmd/seedimport do not.
+//   - either the record lists exactly this tx's outpoints (see
+//     recordSpendsTxInputs), or it lists none and names a block at the height it
+//     gives that block (see recordNamesBlockAtItsHeight). UTXO-set snapshot
+//     records from cmd/seeder and cmd/seedimport list no outpoints. cmd/seeder's
+//     block is id 0. A cmd/seedimport record passes only for a tx mined in the
+//     seed block itself, where the record is true; below it, the seed block is
+//     not at the height the record gives.
 //
 // A bless returns the stored record and writes nothing. The txid commits to the
 // whole transaction, so the record is for these exact bytes. Scripts are not
@@ -2406,7 +2428,15 @@ func (v *Validator) dahEvictedParentGrace(ctx context.Context, tx *bt.Tx, txID s
 		return nil, nil
 	}
 
-	if !recordSpendsTxInputs(txMetaData, tx) {
+	// A record with no inpoints is checked against the chain below instead. A record
+	// with heights that do not pair up with its block ids cannot be.
+	listsInputs := len(txMetaData.TxInpoints.ParentTxHashes) > 0
+
+	if listsInputs && !recordSpendsTxInputs(txMetaData, tx) {
+		return nil, nil
+	}
+
+	if !listsInputs && len(txMetaData.BlockHeights) != len(txMetaData.BlockIDs) {
 		return nil, nil
 	}
 
@@ -2423,6 +2453,23 @@ func (v *Validator) dahEvictedParentGrace(ctx context.Context, tx *bt.Tx, txID s
 
 	if !onCurrentChain {
 		return nil, nil
+	}
+
+	if !listsInputs {
+		atItsHeight, heightErr := v.recordNamesBlockAtItsHeight(ctx, txMetaData)
+		if heightErr != nil {
+			if ctx.Err() != nil {
+				return nil, nil
+			}
+
+			prometheusValidatorDAHGraceFault.WithLabelValues("height_check").Inc()
+
+			return nil, errors.NewServiceUnavailableError("[Validate][%s] DAH-evicted-parent grace: block height check failed", txID, heightErr)
+		}
+
+		if !atItsHeight {
+			return nil, nil
+		}
 	}
 
 	prometheusValidatorDAHGraceBlessed.Inc()
@@ -2458,6 +2505,42 @@ func recordSpendsTxInputs(record *meta.Data, tx *bt.Tx) bool {
 	return true
 }
 
+// recordNamesBlockAtItsHeight reports whether one of the record's blocks is the
+// current chain's block at the height the record gives it. It is the check for a
+// record that lists no inpoints, which is one of two things:
+//   - a mined tx whose store no longer holds its inputs. utxoset answers a tx from
+//     its live UTXOs once its containment row is gone, with the block id and
+//     height the stamp wrote, and its block path never stores inputs at all;
+//   - a UTXO-set snapshot record. cmd/seeder files it under block id 0, which the
+//     caller has already dropped. cmd/seedimport files it under the seed block's
+//     id with the height the tx was mined at, so the pair only matches for a tx
+//     mined in the seed block itself, and that record is then true.
+//
+// The txid commits to the inputs, so a record found under this txid that names a
+// block at its own height describes these inputs.
+func (v *Validator) recordNamesBlockAtItsHeight(ctx context.Context, record *meta.Data) (bool, error) {
+	for i, id := range record.BlockIDs {
+		if id == 0 {
+			continue
+		}
+
+		height := record.BlockHeights[i]
+
+		_, metas, err := v.blockchainClient.GetBlockHeadersByHeight(ctx, height, height)
+		if err != nil {
+			return false, err
+		}
+
+		for _, m := range metas {
+			if m != nil && m.ID == id && m.Height == height {
+				return true, nil
+			}
+		}
+	}
+
+	return false, nil
+}
+
 // nonGenesisBlockIDs drops block id 0. Genesis holds id 0 and is on every chain,
 // and its only transaction has no inputs, so id 0 on a record with inputs is the
 // seeder's placeholder (cmd/seeder), not evidence of a block.
@@ -2475,9 +2558,9 @@ func nonGenesisBlockIDs(blockIDs []uint32) []uint32 {
 
 // getUtxoBlockHeightsAndExtendTx returns the block height of each input's parent
 // and extends every input from the parent's stored output. prefetched, when
-// non-nil, supplies parent metadata already read in bulk; those parents are not
-// read again (see Options.PrefetchedParents). Every other input is resolved with
-// one ParentOutputsForValidation call for the whole transaction.
+// non-nil, supplies answers already read in bulk; those outpoints are not read
+// again (see Options.PrefetchedOutputs). Every other input is resolved with one
+// ParentOutputsForValidation call for the whole transaction.
 //
 // Heights: a parent with recorded blocks gives the lowest recorded height; a
 // parent with none gives the unconfirmedParentHeight sentinel, which is later
@@ -2492,7 +2575,7 @@ func nonGenesisBlockIDs(blockIDs []uint32) []uint32 {
 // submitter's extended fields let a forged (OP_TRUE, inflated-value) pair spend a
 // genuinely unspendable output and mint coins (GHSA-v76m-6vc7-g7c7). Overwriting
 // every input from the store's own outputs closes that.
-func (v *Validator) getUtxoBlockHeightsAndExtendTx(ctx context.Context, tx *bt.Tx, txID string, prefetched map[chainhash.Hash]*meta.Data) ([]uint32, error) {
+func (v *Validator) getUtxoBlockHeightsAndExtendTx(ctx context.Context, tx *bt.Tx, txID string, prefetched map[utxo.Outpoint]utxo.ParentOutput) ([]uint32, error) {
 	utxoHeights, _, err := v.resolveParentOutputs(ctx, tx, txID, prefetched, nil)
 
 	return utxoHeights, err
@@ -2500,14 +2583,15 @@ func (v *Validator) getUtxoBlockHeightsAndExtendTx(ctx context.Context, tx *bt.T
 
 // resolveParentOutputs is getUtxoBlockHeightsAndExtendTx that also reports
 // whether the store found none of the parents. The flag is true only with an
-// ErrTxMissingParent error, when no parent came from prefetched and every
-// store answer is ParentOutputTxNotFound.
+// ErrTxMissingParent error, when every input's answer is ParentOutputTxNotFound.
+// A prefetched answer is used exactly as the store's own answer would be, so the
+// verdict does not depend on which inputs were prefetched.
 //
 // inputLanes, when not nil, has one entry per input and receives each input's
-// parent's lane position from the same reads: the store's answer, or the
-// prefetched parent's record. No read is added for it.
-func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID string, prefetched map[chainhash.Hash]*meta.Data, inputLanes []uint64) ([]uint32, bool, error) {
+// parent's lane position from the same answers. No read is added for it.
+func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID string, prefetched map[utxo.Outpoint]utxo.ParentOutput, inputLanes []uint64) ([]uint32, bool, error) {
 	utxoHeights := make([]uint32, len(tx.Inputs))
+	answers := make([]utxo.ParentOutput, len(tx.Inputs))
 
 	var (
 		storeIdxs []int
@@ -2521,69 +2605,55 @@ func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID st
 		laneRefusal error
 	)
 
-	if inputLanes != nil {
-		shadow.reader = lanereader.Current()
-		shadow.view = shadow.reader.MainView()
-	}
-
 	for inputIdx, input := range tx.Inputs {
-		parentTxHash := *input.PreviousTxIDChainHash()
+		outpoint := utxo.Outpoint{TxID: *input.PreviousTxIDChainHash(), Vout: input.PreviousTxOutIndex}
 
-		// Use a bulk-prefetched parent if the caller supplied one that carries
-		// its outputs. A missing parent or nil Data.Tx is read from the store.
-		if pf, ok := prefetched[parentTxHash]; ok && pf != nil && pf.Tx != nil {
-			if err := extendInputFromPrefetchedParent(tx, inputIdx, pf, utxoHeights); err != nil {
-				return nil, false, err
-			}
-
-			if inputLanes != nil {
-				if laneRefusal == nil {
-					laneRefusal = v.checkParentLanePosition(txID, parentTxHash, pf.LanePosition)
-				}
-
-				inputLanes[inputIdx] = pf.LanePosition
-				shadow.compareBlocks(lanereader.ReaderSubtreePrefetch, parentTxHash, pf.LanePosition, pf.IsCoinbase, pf.BlockIDs)
-			}
+		if answer, ok := prefetched[outpoint]; ok {
+			answers[inputIdx] = answer
 
 			continue
 		}
 
 		storeIdxs = append(storeIdxs, inputIdx)
-		outpoints = append(outpoints, utxo.Outpoint{TxID: parentTxHash, Vout: input.PreviousTxOutIndex})
+		outpoints = append(outpoints, outpoint)
 	}
 
-	if len(outpoints) == 0 {
-		return finishParentLanes(utxoHeights, laneRefusal)
-	}
+	if len(outpoints) > 0 {
+		stored, err := v.utxoStore.ParentOutputsForValidation(ctx, outpoints)
+		if err != nil {
+			return nil, false, errors.NewProcessingError("[Validate][%s] error getting parent outputs", txID, err)
+		}
 
-	answers, err := v.utxoStore.ParentOutputsForValidation(ctx, outpoints)
-	if err != nil {
-		return nil, false, errors.NewProcessingError("[Validate][%s] error getting parent outputs", txID, err)
-	}
+		if len(stored) != len(outpoints) {
+			return nil, false, errors.NewProcessingError("[Validate][%s] store returned %d parent outputs for %d outpoints", txID, len(stored), len(outpoints))
+		}
 
-	if len(answers) != len(outpoints) {
-		return nil, false, errors.NewProcessingError("[Validate][%s] store returned %d parent outputs for %d outpoints", txID, len(answers), len(outpoints))
+		for i, answer := range stored {
+			answers[storeIdxs[i]] = answer
+		}
 	}
 
 	// A read fault outranks every verdict below. Found in input order instead, it
 	// would surface as a missing parent whenever an earlier parent is absent.
-	for i, answer := range answers {
+	for inputIdx, answer := range answers {
 		if answer.Err != nil {
-			return nil, false, errors.NewProcessingError("[Validate][%s] error getting parent transaction %s", txID, outpoints[i].TxID, answer.Err)
+			return nil, false, errors.NewProcessingError("[Validate][%s] error getting parent transaction %s", txID, tx.Inputs[inputIdx].PreviousTxIDChainHash(), answer.Err)
 		}
 	}
 
-	for i, answer := range answers {
-		inputIdx := storeIdxs[i]
-		parentTxHash := outpoints[i].TxID
+	if inputLanes != nil {
+		shadow.reader = lanereader.Current()
+	}
+
+	for inputIdx, answer := range answers {
+		input := tx.Inputs[inputIdx]
+		parentTxHash := *input.PreviousTxIDChainHash()
 
 		switch answer.Status {
 		case utxo.ParentOutputTxNotFound:
-			allParentsMissing := len(storeIdxs) == len(tx.Inputs) && everyParentNotFound(answers)
-
-			return nil, allParentsMissing, errors.NewTxMissingParentError("[Validate][%s] error getting parent transaction %s", txID, parentTxHash)
+			return nil, everyParentNotFound(answers), errors.NewTxMissingParentError("[Validate][%s] "+missingParentMarker+"%s", txID, parentTxHash)
 		case utxo.ParentOutputNoSuchIndex:
-			return nil, false, errors.NewTxInvalidError("[Validate][%s] parent transaction %s has no output %d", txID, parentTxHash, outpoints[i].Vout)
+			return nil, false, errors.NewTxInvalidError("[Validate][%s] parent transaction %s has no output %d", txID, parentTxHash, input.PreviousTxOutIndex)
 		case utxo.ParentOutputMined:
 			utxoHeights[inputIdx] = answer.Height
 		case utxo.ParentOutputNotMined:
@@ -2592,16 +2662,21 @@ func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID st
 			return nil, false, errors.NewProcessingError("[Validate][%s] store gave no answer for parent transaction %s", txID, parentTxHash)
 		}
 
-		tx.Inputs[inputIdx].PreviousTxSatoshis = answer.Satoshis
-		tx.Inputs[inputIdx].PreviousTxScript = answer.LockingScript
+		input.PreviousTxSatoshis = answer.Satoshis
+		input.PreviousTxScript = answer.LockingScript
 
 		if inputLanes != nil {
 			if laneRefusal == nil {
 				laneRefusal = v.checkParentLanePosition(txID, parentTxHash, answer.LanePosition)
 			}
 
+			reader := lanereader.ReaderValidator
+			if _, ok := prefetched[utxo.Outpoint{TxID: parentTxHash, Vout: input.PreviousTxOutIndex}]; ok {
+				reader = lanereader.ReaderSubtreePrefetch
+			}
+
 			inputLanes[inputIdx] = answer.LanePosition
-			shadow.compare(lanereader.ReaderValidator, parentTxHash, answer.LanePosition, answer.IsCoinbase, answer.Status == utxo.ParentOutputMined, answer.Height)
+			shadow.compare(reader, parentTxHash, answer.LanePosition, answer.IsCoinbase, answer.Status == utxo.ParentOutputMined, answer.Height)
 		}
 	}
 
@@ -2633,6 +2708,42 @@ func (v *Validator) checkParentLanePosition(txID string, parent chainhash.Hash, 
 	return errors.NewProcessingError("[Validate][%s] parent transaction %s has no valid lane position (%d), which strict lane input requires", txID, parent, position)
 }
 
+// missingParentMarker precedes the parent's txid in a missing-parent
+// rejection's message. MissingParentTxID reads the txid back from there, so the
+// two change together.
+const missingParentMarker = "error getting parent transaction "
+
+// MissingParentTxID returns the txid of the first parent a missing-parent
+// rejection could not find, or "" when err names none. The DAH grace and the
+// callers wrap the error, so the whole chain is walked. It reads the message
+// rather than error data, because the message is what crosses the gRPC and
+// HTTP boundaries to a caller of a remote validator; error data does not, and
+// would also change how Error() renders the rejection.
+func MissingParentTxID(err error) string {
+	var txID string
+
+	errors.Walk(err, func(e *errors.Error) bool {
+		if e.Code() != errors.ERR_TX_MISSING_PARENT {
+			return true
+		}
+
+		_, after, found := strings.Cut(e.Message(), missingParentMarker)
+		if !found || len(after) < chainhash.MaxHashStringSize {
+			return true
+		}
+
+		if _, hashErr := chainhash.NewHashFromStr(after[:chainhash.MaxHashStringSize]); hashErr != nil {
+			return true
+		}
+
+		txID = after[:chainhash.MaxHashStringSize]
+
+		return false
+	})
+
+	return txID
+}
+
 func everyParentNotFound(answers []utxo.ParentOutput) bool {
 	for _, answer := range answers {
 		if answer.Err != nil || answer.Status != utxo.ParentOutputTxNotFound {
@@ -2641,39 +2752,6 @@ func everyParentNotFound(answers []utxo.ParentOutput) bool {
 	}
 
 	return true
-}
-
-// extendInputFromPrefetchedParent writes one input's height and previous output
-// from a prefetched parent. The parent's height is its lowest recorded height,
-// matching ParentOutputsForValidation.
-func extendInputFromPrefetchedParent(tx *bt.Tx, inputIdx int, parent *meta.Data, utxoHeights []uint32) error {
-	if len(parent.BlockHeights) == 0 {
-		utxoHeights[inputIdx] = unconfirmedParentHeight
-	} else {
-		lowest := parent.BlockHeights[0]
-		for _, h := range parent.BlockHeights[1:] {
-			lowest = min(lowest, h)
-		}
-
-		utxoHeights[inputIdx] = lowest
-	}
-
-	// PreviousTxOutIndex comes from the (untrusted) child transaction, so bound
-	// it against the parent's output count before indexing.
-	// A parent with no output at that index is the same verdict the store path
-	// gives for NoSuchIndex: the child is invalid, not the read. Reported as a
-	// processing error, a block spending a nonexistent output was retried for
-	// ever on the level path and its peer never penalised.
-	vout := tx.Inputs[inputIdx].PreviousTxOutIndex
-	if parent.Tx.Outputs == nil || int(vout) >= len(parent.Tx.Outputs) || parent.Tx.Outputs[vout] == nil {
-		return errors.NewTxInvalidError("[Validate][%s] parent transaction %s has no output %d",
-			tx.TxIDChainHash().String(), tx.Inputs[inputIdx].PreviousTxIDChainHash().String(), vout)
-	}
-
-	tx.Inputs[inputIdx].PreviousTxSatoshis = parent.Tx.Outputs[vout].Satoshis
-	tx.Inputs[inputIdx].PreviousTxScript = parent.Tx.Outputs[vout].LockingScript
-
-	return nil
 }
 
 func (v *Validator) TriggerBatcher() {
@@ -2850,7 +2928,8 @@ func (v *Validator) txMetaPayload(data *meta.Data, parentLanes []uint64, noRecor
 
 	// Under strict lane input only the lane encoding goes out. The entry is not sent, so a
 	// consumer that needs this transaction reads it from the store, which must answer with its
-	// position. A caller that read no parent positions (a below-checkpoint outpoint-only spend) or
+	// position. A caller that read no parent positions (a below-checkpoint outpoint-only spend on
+	// the SQL store, whose spends answer none) or
 	// created no record (SkipUtxoCreation) cannot send
 	// one by design: that entry is skipped and counted, with no payload and no error. Any other
 	// refusal, such as a created record with no own position or parent positions that do not

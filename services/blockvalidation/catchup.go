@@ -416,8 +416,8 @@ func (u *Server) catchup(ctx context.Context, blockUpTo *model.Block, peerID, ba
 		return err
 	}
 
-	// Step 9.6: If a fork was detected, reset mined_set on the local blocks it replaces, for
-	// transaction state consistency. This runs only once every check on the offered chain has
+	// Step 9.6: If a fork can replace our tip, reset mined_set on the local blocks it replaces,
+	// for transaction state consistency. This runs only once every check on the offered chain has
 	// passed (fork depth, secret mining, linkage, checkpoints, difficulty), immediately before the
 	// blocks are fetched. Run any earlier, and a peer offering a fork that a later check rejects
 	// would un-stamp this node's own still-canonical txs for no reorg (issue #1145).
@@ -438,11 +438,22 @@ func (u *Server) catchup(ctx context.Context, blockUpTo *model.Block, peerID, ba
 }
 
 // clearMinedSetOnForkedBlocks clears mined_set on the local blocks above the common ancestor and
-// sends a BlockMinedUnset notification for each, ahead of the reorg that fetchAndValidateBlocks
-// applies. It does nothing when the offered chain does not fork our own. Failures are logged, not
-// returned, as they were when this ran inline as step 5.5.
+// sends a BlockMinedUnset notification for each, ahead of a possible reorg in
+// fetchAndValidateBlocks. It does nothing when the offered chain does not fork our own or a
+// checkpoint-truncated prefix has less work than our tip. Failures are logged, not returned,
+// as they were when this ran inline as step 5.5.
 func (u *Server) clearMinedSetOnForkedBlocks(ctx context.Context, catchupCtx *CatchupContext) {
 	if catchupCtx.forkDepth == 0 {
+		return
+	}
+
+	// A checkpoint-ended window can stop before the announced target. Its genuine
+	// checkpoint does not prove that this prefix can replace our heavier tip, so
+	// leave the selected chain's mined status intact while fetching the side chain.
+	if catchupCtx.headersFetchResult != nil && catchupCtx.headersFetchResult.EndsOnCheckpoint &&
+		catchupCtx.bestBlockMeta != nil && catchupCtx.commonAncestorMeta != nil &&
+		offeredChainWork(catchupCtx.commonAncestorMeta, offeredHeadersAfterAncestor(catchupCtx)).Cmp(
+			new(big.Int).SetBytes(catchupCtx.bestBlockMeta.ChainWork)) < 0 {
 		return
 	}
 
@@ -1594,6 +1605,12 @@ func (u *Server) validateStoredTargetBelowCheckpoint(ctx context.Context, catchu
 func (u *Server) checkSecretMining(ctx context.Context, catchupCtx *CatchupContext) error {
 	u.logger.Debugf("[catchup][%s] Step 4: Checking for secret mining", catchupCtx.blockUpTo.Hash().String())
 
+	// A window that ends on the next hardcoded checkpoint offers the chain consensus requires up to
+	// that height, so a prefix of it no heavier than ours is not a withheld chain.
+	if catchupCtx.headersFetchResult != nil && catchupCtx.headersFetchResult.EndsOnCheckpoint {
+		return nil
+	}
+
 	// The headers the peer offers beyond the common ancestor form the candidate chain
 	// whose cumulative work we weigh against our local chain. Not yet filtered at this
 	// point, so slice directly after the common ancestor index.
@@ -2422,6 +2439,10 @@ func (u *Server) restoreFSMState(ctx context.Context, catchupCtx *CatchupContext
 	if ctx.Err() != nil {
 		return // Normal shutdown has no promotion to attempt.
 	}
+
+	if u.catchupFailedBehindTarget(ctx, catchupCtx) {
+		return
+	}
 	var err error
 	attempts := 0
 	for attempts < catchupPromotionAttempts {
@@ -2460,6 +2481,47 @@ func (u *Server) restoreFSMState(ctx context.Context, catchupCtx *CatchupContext
 		return
 	}
 	u.logger.Warnf("[catchup][%s] RUNNING not durably confirmed after %d attempts; inspect FSM state, mining readiness and store health before retrying RUN: %v", catchupCtx.blockUpTo.Hash().String(), attempts, err)
+}
+
+// catchupBehindAfterFailureBlocks is how far below a failed run's last header the tip may be and
+// still ask for RUN. It is legacy sync's threshold for moving to CATCHINGBLOCKS (startSync).
+const catchupBehindAfterFailureBlocks = 10
+
+// catchupTipReadTimeout bounds the tip read after a failed run, which happens while the run still
+// holds the catchup slot. When it expires the run asks for RUN, as it did before the read existed.
+const catchupTipReadTimeout = 10 * time.Second
+
+// catchupFailedBehindTarget reports whether a failed run's last fetched header is more than
+// catchupBehindAfterFailureBlocks above the tip. restoreFSMState then skips RUN, so a syncing node
+// keeps subtree validation's batch path instead of the per-transaction path that RUNNING selects.
+// It compares heights only: the headers passed their proof-of-work checks, but their bodies may be
+// invalid or unavailable, so a node at its valid tip offered a longer failing chain also skips RUN.
+// It returns false for a successful run and for a tip unreadable within catchupTipReadTimeout.
+func (u *Server) catchupFailedBehindTarget(ctx context.Context, catchupCtx *CatchupContext) bool {
+	if catchupCtx.catchupError == nil || len(catchupCtx.blockHeaders) == 0 ||
+		(catchupCtx.firstBlockHeight == 0 && catchupCtx.commonAncestorMeta == nil) {
+		return false
+	}
+
+	lastHeaderHeight := catchupFirstBlockHeight(catchupCtx) + uint32(len(catchupCtx.blockHeaders)) - 1 //nolint:gosec // a header run is far shorter than 2^32
+
+	readCtx, cancel := context.WithTimeout(ctx, catchupTipReadTimeout)
+	defer cancel()
+
+	_, tipMeta, err := u.blockchainClient.GetBestBlockHeaderUncached(readCtx)
+	if err != nil || tipMeta == nil {
+		u.logger.Warnf("[catchup][%s] could not read the tip after a failed catchup, asking for RUN as before: %v", catchupCtx.blockUpTo.Hash().String(), err)
+		return false
+	}
+
+	if uint64(tipMeta.Height)+catchupBehindAfterFailureBlocks >= uint64(lastHeaderHeight) {
+		return false
+	}
+
+	u.logger.Infof("[catchup][%s] catchup failed with the tip at %d, %d blocks below its last header at %d, so the node stays in CATCHINGBLOCKS: %v",
+		catchupCtx.blockUpTo.Hash().String(), tipMeta.Height, lastHeaderHeight-tipMeta.Height, lastHeaderHeight, catchupCtx.catchupError)
+
+	return true
 }
 
 func retryableFSMPromotionError(err error) bool {
@@ -2706,10 +2768,8 @@ func (u *Server) validateBlocksOnChannel(validateBlocksChan chan blockForValidat
 func (u *Server) tryQuickValidation(ctx context.Context, block *model.Block, catchupCtx *CatchupContext, peerID, baseURL string, writeJobsChan chan<- *SubtreeWriteJob, fetchFreshlyWritten map[chainhash.Hash]map[fileformat.FileType]struct{}) (bool, error) {
 	// Determine if this specific block can use quick validation
 	// A block can use quick validation if it's at or below the highest verified checkpoint height
-	canUseQuickValidation := catchupCtx.useQuickValidation && block.Height <= catchupCtx.highestCheckpointHeight
-
 	// If block is not eligible for quick validation, use normal validation
-	if !canUseQuickValidation {
+	if !catchupCtx.quickValidates(block.Height) {
 		// A ServiceError, not a ProcessingError: the window holds no verified checkpoint above this
 		// block, which an honest peer that is still syncing, or a blockUpTo below the next
 		// checkpoint, also produces. The terminal handler scores a ServiceError as a local fault
@@ -2723,6 +2783,13 @@ func (u *Server) tryQuickValidation(ctx context.Context, block *model.Block, cat
 	}
 
 	return u.runQuickValidation(ctx, block, catchupCtx, peerID, baseURL, writeJobsChan, fetchFreshlyWritten)
+}
+
+// quickValidates reports whether catch-up quick validates the block at height in this window: this
+// run verified a checkpoint at or above it. model.CatchupWindow sizes a window below the hardcoded
+// checkpoint to end at the next one; a peer chain short of it, or a peer that does not start at our locator, can leave none verified.
+func (c *CatchupContext) quickValidates(height uint32) bool {
+	return c.useQuickValidation && height <= c.highestCheckpointHeight
 }
 
 // canFinishStartedQuickValidation reports whether the store refused block's full validation because

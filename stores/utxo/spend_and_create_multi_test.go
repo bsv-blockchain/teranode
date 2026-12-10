@@ -277,6 +277,8 @@ type listLaneFakeStore struct {
 	repairs   map[chainhash.Hash][]uint64
 	held      map[chainhash.Hash][]uint64
 	own       map[chainhash.Hash]uint64
+	// adopt names the position a combined call's create adopts in place of the proposal.
+	adopt map[chainhash.Hash]uint64
 }
 
 func newListLaneFakeStore(take []uint64, real map[chainhash.Hash]uint64, existing ...*bt.Tx) *listLaneFakeStore {
@@ -331,6 +333,10 @@ func (s *listLaneFakeStore) SpendAndCreate(_ context.Context, tx *bt.Tx, _ uint3
 		return &meta.Data{LanePosition: o.LanePosition}, nil, nil
 	}
 
+	if adopted, ok := s.adopt[txid]; ok {
+		return &meta.Data{LanePosition: adopted}, s.answers(tx), nil
+	}
+
 	return &meta.Data{LanePosition: o.LanePosition}, s.answers(tx), nil
 }
 
@@ -382,9 +388,11 @@ func TestBelowCheckpointListCopiesItsParentsLanePositions(t *testing.T) {
 	repeat := multiTx(t, 8, 1, outOf(parent, 2)) // stored by an earlier attempt of this list
 	quietParent := multiTx(t, 9, 1, outsideOutpoint(5))
 	quietChild := multiTx(t, 10, 1, outOf(quietParent, 0)) // its spend answers no position, as on an older server
+	adoptedParent := multiTx(t, 11, 1, outsideOutpoint(6))
+	adoptedChild := multiTx(t, 12, 1, outOf(adoptedParent, 0)) // its spend answers no position
 
 	taken := []uint64{lane.Pack(4, 1), lane.Pack(4, 2), lane.Pack(4, 3), lane.Pack(4, 4), lane.Pack(4, 5), lane.Pack(4, 6), lane.Pack(4, 7), lane.Pack(4, 8),
-		lane.Pack(4, 9), lane.Pack(4, 10)}
+		lane.Pack(4, 9), lane.Pack(4, 10), lane.Pack(4, 11), lane.Pack(4, 12)}
 	real := map[chainhash.Hash]uint64{
 		*parent.TxIDChainHash(): taken[0],
 		outside.TxID:            lane.Pack(2, 77),
@@ -393,9 +401,10 @@ func TestBelowCheckpointListCopiesItsParentsLanePositions(t *testing.T) {
 	}
 
 	store := newListLaneFakeStore(taken, real, stored, unplaced, repeat)
+	store.adopt = map[chainhash.Hash]uint64{*adoptedParent.TxIDChainHash(): lane.Pack(6, 1)}
 
 	results, err := DefaultSpendAndCreateMulti(context.Background(), store, UniformSpendAndCreateMultiWidths(2),
-		[]*bt.Tx{parent, child, mixed, stored, orphan, unplaced, stray, repeat, quietParent, quietChild}, 100, WithBelowCheckpoint())
+		[]*bt.Tx{parent, child, mixed, stored, orphan, unplaced, stray, repeat, quietParent, quietChild, adoptedParent, adoptedChild}, 100, WithBelowCheckpoint())
 	require.NoError(t, err)
 	require.Equal(t, MultiTxExisted, results[3].Status)
 	require.Equal(t, MultiTxExisted, results[5].Status)
@@ -416,6 +425,8 @@ func TestBelowCheckpointListCopiesItsParentsLanePositions(t *testing.T) {
 		*mixed.TxIDChainHash():  {lane.Pack(2, 77), taken[0]},
 		*orphan.TxIDChainHash(): {lane.Pack(1, 9)},
 		*stray.TxIDChainHash():  nil,
+		// The parent adopted another position, so the copy names one it never held.
+		*adoptedChild.TxIDChainHash(): nil,
 	}, store.repairs, "only the children whose copy the spends contradict or cannot confirm are written again")
 	require.Equal(t, store.created[*stray.TxIDChainHash()].ParentLanePositions, store.held[*stray.TxIDChainHash()],
 		"a removal holds the copy the child was created with")
@@ -428,7 +439,34 @@ func TestBelowCheckpointListCopiesItsParentsLanePositions(t *testing.T) {
 	require.Equal(t, []uint64{taken[8]}, store.created[*quietChild.TxIDChainHash()].ParentLanePositions,
 		"a copy of a parent this list wrote stands without an answer to confirm it")
 
-	require.Equal(t, map[string]int{LaneBurnExists: 3}, store.burns, "the stored transactions' taken positions burn; every created one is on its record")
+	require.Equal(t, map[string]int{LaneBurnExists: 3, LaneBurnAdopted: 1}, store.burns,
+		"the stored transactions' taken positions burn, and so does the adopting parent's; every other created one is on its record")
+}
+
+// strictReadFailingStore is a strict store whose read of the list's parents' lane positions fails.
+type strictReadFailingStore struct {
+	*listLaneFakeStore
+}
+
+func (s *strictReadFailingStore) LaneStrict() bool { return true }
+
+func (s *strictReadFailingStore) ReadLanePositions(context.Context, []chainhash.Hash) (map[chainhash.Hash]uint64, error) {
+	return nil, errors.NewStorageError("read failed")
+}
+
+// Under strict lane input a below-checkpoint list whose read of its parents' positions fails returns
+// the error and writes nothing, since that read comes before the first wave.
+func TestBelowCheckpointListWritesNothingWhenItsStrictParentReadFails(t *testing.T) {
+	parent := multiTx(t, 1, 1, outsideOutpoint(1))
+	child := multiTx(t, 2, 1, outOf(parent, 0))
+
+	store := &strictReadFailingStore{newListLaneFakeStore([]uint64{lane.Pack(4, 1), lane.Pack(4, 2)}, map[chainhash.Hash]uint64{})}
+
+	_, err := DefaultSpendAndCreateMulti(context.Background(), store, UniformSpendAndCreateMultiWidths(2),
+		[]*bt.Tx{parent, child}, 100, WithBelowCheckpoint())
+	require.ErrorIs(t, err, errors.ErrStorageError)
+	require.Empty(t, store.created)
+	require.Empty(t, store.spendLane)
 }
 
 // Without a store that takes a list's positions, a list runs as before: no create names a position
@@ -584,6 +622,108 @@ func TestBelowCheckpointListReconcilesAStoredChildsCopy(t *testing.T) {
 			if tc.readErr == nil && !tc.unreadable {
 				require.Equal(t, lane.Pack(1, 5), store.spendLane[*child.TxIDChainHash()], "spent with its record's own position")
 			}
+		})
+	}
+}
+
+// strictGroupedMultiStore is groupedLaneRecordingMultiStore under strict lane input: each read of
+// lane positions answers the next of reads, the last one again once they run out.
+type strictGroupedMultiStore struct {
+	*groupedLaneRecordingMultiStore
+	strict    bool
+	reads     []map[chainhash.Hash]uint64
+	readCalls int
+}
+
+func (s *strictGroupedMultiStore) LaneStrict() bool { return s.strict }
+
+func (s *strictGroupedMultiStore) ReadLanePositions(context.Context, []chainhash.Hash) (map[chainhash.Hash]uint64, error) {
+	read := s.reads[min(s.readCalls, len(s.reads)-1)]
+	s.readCalls++
+
+	return read, nil
+}
+
+// Under strict lane input a grouped second wave reads again the parents of a child without a full
+// copy, as its own spend-only call would, and refuses it for one found without a position.
+// Lenient, nothing is read and the child spends.
+func TestBelowCheckpointGroupedWaveChecksParentLanes(t *testing.T) {
+	for _, strict := range []bool{true, false} {
+		t.Run(map[bool]string{true: "strict", false: "lenient"}[strict], func(t *testing.T) {
+			parent := multiTx(t, 1, 1, outsideOutpoint(1))
+			child := multiTx(t, 2, 1, outOf(parent, 0), outsideOutpoint(2))
+
+			recording := &laneRecordingMultiStore{
+				positions: map[chainhash.Hash]uint64{},
+				spendLane: map[chainhash.Hash]uint64{},
+			}
+			store := &strictGroupedMultiStore{
+				groupedLaneRecordingMultiStore: &groupedLaneRecordingMultiStore{laneRecordingMultiStore: recording, t: t},
+				strict:                         strict,
+				// The list's read finds no outside parent; by the second wave one holds no position.
+				reads: []map[chainhash.Hash]uint64{{}, {outsideOutpoint(2).TxID: lane.None}},
+			}
+
+			results, err := DefaultSpendAndCreateMulti(context.Background(), store, UniformSpendAndCreateMultiWidths(2),
+				[]*bt.Tx{parent, child}, 100, WithBelowCheckpoint())
+			require.NoError(t, err)
+			require.Equal(t, MultiTxCreated, results[0].Status)
+
+			_, spent := recording.spendLane[*child.TxIDChainHash()]
+
+			if !strict {
+				require.Zero(t, store.readCalls)
+				require.True(t, spent, "lenient, the child spends")
+				require.NotEqual(t, MultiTxFailed, results[1].Status)
+
+				return
+			}
+
+			require.Equal(t, 2, store.readCalls, "the list's read and the wave's")
+			require.Equal(t, MultiTxFailed, results[1].Status)
+			require.True(t, IsLaneParentMissing(results[1].Err), "%v", results[1].Err)
+			require.False(t, spent, "the refused child is not spent")
+		})
+	}
+}
+
+// readinessStore answers OutpointOnlySpendReady with ready.
+type readinessStore struct {
+	MockUtxostore
+	ready bool
+}
+
+func (s *readinessStore) OutpointOnlySpendReady() bool { return s.ready }
+
+// unwrappingStore wraps a store the way a decorator without its own forwarding method does.
+type unwrappingStore struct {
+	MockUtxostore
+	inner Store
+}
+
+func (s *unwrappingStore) Unwrap() Store { return s.inner }
+
+// The node spends by outpoint only on a store that supports it and, when its server must prove the
+// skip (Aerospike), proved it; the answer is found through decorators.
+func TestOutpointOnlySpendReady(t *testing.T) {
+	proven := &readinessStore{MockUtxostore: MockUtxostore{SupportsOutpointOnlySpendResult: true}, ready: true}
+	unproven := &readinessStore{MockUtxostore: MockUtxostore{SupportsOutpointOnlySpendResult: true}}
+
+	for _, tc := range []struct {
+		name  string
+		store Store
+		want  bool
+	}{
+		{name: "no store", store: nil, want: false},
+		{name: "store without the fast path", store: &MockUtxostore{}, want: false},
+		{name: "store that needs no proof", store: &MockUtxostore{SupportsOutpointOnlySpendResult: true}, want: true},
+		{name: "server proved the skip", store: proven, want: true},
+		{name: "server did not prove the skip", store: unproven, want: false},
+		{name: "decorator over an unproven server", store: &unwrappingStore{MockUtxostore: MockUtxostore{SupportsOutpointOnlySpendResult: true}, inner: unproven}, want: false},
+		{name: "decorator over a proven server", store: &unwrappingStore{MockUtxostore: MockUtxostore{SupportsOutpointOnlySpendResult: true}, inner: proven}, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, OutpointOnlySpendReady(tc.store))
 		})
 	}
 }
