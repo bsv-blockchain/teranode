@@ -22,15 +22,17 @@ func coveredTally(fromHeight uint32) *Tally {
 }
 
 // Completion accepts only the listed counts; any other count, a second block without rows below
-// the first with rows, or lane 255 records with no earlier complete segment blocks it.
+// the first with rows, or a transaction record whose own position is in lane 255 blocks it.
 func TestEmptySegmentGaps(t *testing.T) {
-	gaps, err := coveredTally(0).EmptySegmentGaps(false)
+	gaps, err := coveredTally(0).EmptySegmentGaps()
 	require.NoError(t, err)
 	require.Empty(t, gaps)
 
 	refused := []Count{
 		OwnNone, OwnInvalid, OwnCoinbaseLaneWrong, OwnCoinbaseLaneNotCB, OwnCoinbaseElsewhere,
-		ParentsMissing, ParentsMalformed, SlotEmpty, SlotInvalid, SlotUnreadable, PageInvalidOwn, OwedMoves, Unrecognised,
+		OwnConversionLane, ParentsMissing, ParentsMalformed, ParentsSampleWrong,
+		SlotConversionMarker, SlotEmpty, SlotInvalid, SlotUnreadable, PageOwnWrong, PageInvalidOwn, OwedMoves, Unrecognised,
+		CoverCoinNotCB, CoverCoinCoinbaseWrong, CoverBadRow, BlocksBadRows,
 		CoinWithoutPosition, CoinInvalid, JournalWithoutPosition, JournalInvalid,
 		CoverNoOwn, CoverBlockZero, CoverCoinbase, CoverBelowWalk, CoverNoRows, CoverMissed,
 		BlocksBeforeWalk, BlocksGap, BlocksGapMined,
@@ -40,39 +42,42 @@ func TestEmptySegmentGaps(t *testing.T) {
 		tally := coveredTally(0)
 		tally.Counts[c] = 2
 
-		gaps, err := tally.EmptySegmentGaps(true)
+		gaps, err := tally.EmptySegmentGaps()
 		require.NoError(t, err)
 		require.Equal(t, []Gap{{What: c, N: 2}}, gaps, string(c))
 	}
 
+	accepted := []Count{
+		ParentsUncounted, ParentsSampleMatch, ParentsSampleUnchecked, PageNoMaster, CoverCoinQueued, CoverCoinSkipped,
+	}
+
+	for _, c := range accepted {
+		tally := coveredTally(0)
+		tally.Counts[c] = 2
+
+		gaps, err := tally.EmptySegmentGaps()
+		require.NoError(t, err)
+		require.Empty(t, gaps, string(c))
+	}
+
 	tally := coveredTally(0)
 	tally.Counts[BlocksBefore] = 2
-	gaps, err = tally.EmptySegmentGaps(true)
+	gaps, err = tally.EmptySegmentGaps()
 	require.NoError(t, err)
 	require.Equal(t, []Gap{{What: BlocksBefore, N: 2}}, gaps, "a block other than genesis without rows")
 
 	tally = coveredTally(0)
-	tally.Counts[OwnConversionLane] = 4
-	gaps, err = tally.EmptySegmentGaps(false)
-	require.NoError(t, err)
-	require.Equal(t, []Gap{{What: OwnConversionLane, N: 4}}, gaps, "lane 255 with no earlier complete segment")
-
-	gaps, err = tally.EmptySegmentGaps(true)
-	require.NoError(t, err)
-	require.Empty(t, gaps, "lane 255 assigned by an earlier complete segment")
-
-	tally = coveredTally(0)
 	tally.Counts[OwnNone] = 0
-	gaps, err = tally.EmptySegmentGaps(false)
+	gaps, err = tally.EmptySegmentGaps()
 	require.NoError(t, err)
 	require.Empty(t, gaps, "a refused count at zero is no gap")
 
-	_, err = coveredTally(1).EmptySegmentGaps(false)
+	_, err = coveredTally(1).EmptySegmentGaps()
 	require.Error(t, err, "a walk that skipped blocks checked nothing below them")
 }
 
-// The digest covers the segment and every count, kind, lane and scope line, in a fixed order, so
-// the same frozen store gives the same digest however its workers' tallies merged.
+// The digest covers the segment and every count but the parent-copy sample's, kind, lane and scope
+// line, in a fixed order, so the same frozen store gives the same digest however its workers' tallies merged.
 func TestTallyDigest(t *testing.T) {
 	seg := lane.ConversionSegment{ID: 1, First: 2, PrefixLast: 1, Last: 1, SourceTipBlockID: 7, SourceTipHash: chainhash.Hash{7}, ManifestDigest: chainhash.Hash{9}}
 
@@ -93,6 +98,12 @@ func TestTallyDigest(t *testing.T) {
 	zero := build("partitions 0 to 2047", "partitions 2048 to 4095")
 	zero.Counts[OwnNone] = 0
 	require.Equal(t, base, zero.Digest(seg), "a zero count is no count")
+
+	sampled := build("partitions 0 to 2047", "partitions 2048 to 4095")
+	sampled.Counts[ParentsSampleMatch] = 3
+	sampled.Counts[ParentsSampleUnchecked] = 2
+	sampled.Counts[ParentsSampleWrong] = 1
+	require.Equal(t, base, sampled.Digest(seg), "which records the parent sample reached does not matter")
 
 	changes := map[string]func(*Tally, *lane.ConversionSegment){
 		"count":    func(t *Tally, _ *lane.ConversionSegment) { t.Counts[OwnLane]++ },

@@ -12,18 +12,22 @@ import (
 )
 
 // emptySegmentAccepts are the counts a store may hold and still complete a conversion segment that
-// assigns nothing. ParentsPresent counts a stored parent copy without reading it, so a copy missing
-// a parent or holding the wrong ones passes. Every other count must be zero, so a count added later
-// blocks completion until someone decides it is safe.
+// assigns nothing. Every other count must be zero, so a count added later blocks completion until
+// someone decides it is safe.
 var emptySegmentAccepts = map[Count]bool{
 	OwnLane: true, OwnCoinbaseLane: true,
 	ParentsNotApplicable: true, ParentsPresent: true,
+	// A copy on a record whose store keeps no inputs (an Aerospike record stored without its body)
+	// was written only by the process that created the record while it held the transaction; the
+	// fill and the converters never write one there (orchestrator, 2026-12-09).
+	ParentsUncounted:   true,
+	ParentsSampleMatch: true, ParentsSampleUnchecked: true,
 	SlotPosition: true, SlotCheckpoint: true, SlotFrozen: true,
-	// A page without its own position is answered with its master's. A page with one is accepted
-	// unchecked: the audit does not compare it with its master's.
 	PageWithOwn: true, PageWithoutOwn: true,
+	PageNoMaster:     true,
 	CoinWithPosition: true, JournalWithPosition: true,
 	CoverUnmined: true, CoverOffMain: true, CoverQueued: true, CoverCovered: true,
+	CoverCoinQueued: true, CoverCoinSkipped: true,
 	BlocksWithRows: true,
 }
 
@@ -34,12 +38,14 @@ type Gap struct {
 }
 
 // EmptySegmentGaps returns every count that keeps the store from completing a conversion segment
-// that assigns no position, by name. None means the store is complete as it stands. Two counts
-// are accepted only in part: one main-chain block below the first with rows, which is genesis,
-// since its coinbase has no position, and records in conversion lane 255 when an earlier segment
-// is complete. Those positions are trusted, not checked against that segment's bounds. It fails for
-// a walk that did not start at genesis, because blocks below it were never checked.
-func (t *Tally) EmptySegmentGaps(earlierSegmentComplete bool) ([]Gap, error) {
+// that assigns no position, by name. None means the store is complete as it stands. One count is
+// accepted in part: one main-chain block below the first with rows, which is genesis, since its
+// coinbase has no position. A transaction record whose own position is in conversion lane 255 is
+// refused, since only a numbering conversion assigns one and this audit cannot check it against its
+// bounds. Positions held elsewhere (on Aerospike pages, utxoset coin and journal rows) are counted
+// without their lane, so they are not refused by lane. It fails for a walk that did not start at
+// genesis, because blocks below it were never checked.
+func (t *Tally) EmptySegmentGaps() ([]Gap, error) {
 	if t.chain == nil || t.chain.FromHeight != 0 {
 		return nil, errors.NewProcessingError("an empty conversion segment needs the whole main chain walked from height 0")
 	}
@@ -52,10 +58,6 @@ func (t *Tally) EmptySegmentGaps(earlierSegmentComplete bool) ([]Gap, error) {
 		}
 
 		if c == BlocksBefore && n == 1 {
-			continue
-		}
-
-		if c == OwnConversionLane && earlierSegmentComplete {
 			continue
 		}
 
@@ -73,7 +75,11 @@ const digestVersion = "teranode lane conversion audit 1\n"
 
 // Digest identifies this audit of a conversion segment: SHA-256 over the segment's bounds, source
 // tip and manifest digest, then the tally's counts, record kinds, lanes and scope, each sorted. It
-// leaves out timings and samples, so auditing the same frozen store again gives the same digest.
+// leaves out timings, samples and the parent-copy sample counts, which depend on which records the
+// scan reached first, so auditing the same frozen store again gives the same digest.
+// digestSkips are the counts Digest leaves out.
+var digestSkips = map[Count]bool{ParentsSampleMatch: true, ParentsSampleWrong: true, ParentsSampleUnchecked: true}
+
 func (t *Tally) Digest(seg lane.ConversionSegment) chainhash.Hash {
 	h := sha256.New()
 
@@ -83,7 +89,7 @@ func (t *Tally) Digest(seg lane.ConversionSegment) chainhash.Hash {
 
 	counts := make([]string, 0, len(t.Counts))
 	for c, n := range t.Counts {
-		if n != 0 {
+		if n != 0 && !digestSkips[c] {
 			counts = append(counts, fmt.Sprintf("count %s %d\n", c, n))
 		}
 	}

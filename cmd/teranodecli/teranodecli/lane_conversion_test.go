@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -21,6 +22,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lane/audit"
+	"github.com/bsv-blockchain/teranode/util/lane/backfill"
 	"github.com/stretchr/testify/require"
 )
 
@@ -160,6 +162,10 @@ func TestRunLaneConversionRefusesWithoutWriting(t *testing.T) {
 			return []audit.Record{{Kind: "test", Own: lane.Pack(3, 8), BlockIDs: []uint32{0}, Parents: audit.ParentsPresent}}
 		},
 			wantErr: "numbered or filled", wantOut: "this build cannot complete a seeded store"},
+		{name: "a lane 255 record", extra: func(uint32) []audit.Record {
+			return []audit.Record{{Kind: "test", Own: lane.Pack(lane.BackfillLane, 2), Parents: audit.ParentsPresent}}
+		},
+			wantErr: "numbered or filled", wantOut: "only a numbering conversion assigns"},
 		// Position 9 is in no row of the first block, so the record is a fault.
 		{name: "a fault", extra: func(first uint32) []audit.Record {
 			return []audit.Record{{Kind: "test", Own: lane.Pack(3, 9), BlockIDs: []uint32{first}, Parents: audit.ParentsPresent}}
@@ -248,6 +254,15 @@ func TestRunLaneConversionResumesAfterAKill(t *testing.T) {
 			require.ErrorContains(t, err, "killed", out)
 			require.False(t, c.finished())
 
+			recorded := len(c.segments())
+
+			// With the failure still in place a rerun fails the same way and continues the same
+			// segment rather than recording another.
+			out, err = c.run(failing, c.scan(), "m", false)
+			require.ErrorContains(t, err, "killed", out)
+			require.False(t, c.finished())
+			require.Len(t, c.segments(), recorded)
+
 			out, err = c.run(chain, c.scan(), "m", false)
 			require.NoError(t, err, out)
 			require.Contains(t, out, "recorded conversion segment 1 complete")
@@ -310,6 +325,43 @@ func TestRunLaneConversionRefusesAnUnfinishedNumbering(t *testing.T) {
 	require.Len(t, c.segments(), 1)
 }
 
+// A newest segment complete at the best block means nothing to do, even when its ID is the last
+// one, so no later segment could be recorded.
+func TestRunLaneConversionFindsTheLastIDComplete(t *testing.T) {
+	c := newLaneConversionHarness(t)
+
+	chain, tip, err := audit.WalkMainChain(c.ctx, c.chain, 0)
+	require.NoError(t, err)
+
+	last := lane.ConversionSegment{ID: ^uint32(0), First: 2, PrefixLast: 1, Last: 1, SourceTipBlockID: chain.Blocks[len(chain.Blocks)-1].ID, SourceTipHash: tip.Hash}
+	require.NoError(t, c.chain.InsertLaneConversionSegment(c.ctx, last))
+	require.NoError(t, c.chain.CompleteLaneConversionSegment(c.ctx, last.ID, chainhash.Hash{1}))
+
+	out, err := c.run(c.chain, c.scan(), "m", false)
+	require.NoError(t, err, out)
+	require.Contains(t, out, "already complete")
+}
+
+// A manifest at --manifest that already assigns positions belongs to a numbering run, so this
+// build refuses to finish it as an empty segment and records nothing.
+func TestRunLaneConversionRefusesAManifestThatAssignsPositions(t *testing.T) {
+	c := newLaneConversionHarness(t)
+
+	chain, tip, err := audit.WalkMainChain(c.ctx, c.chain, 0)
+	require.NoError(t, err)
+
+	m, err := backfill.CreateManifest(filepath.Join(c.dir, "m"), backfill.Header{Segment: 1, First: lane.BackfillFirstPosition, SourceTipBlockID: chain.Blocks[len(chain.Blocks)-1].ID, SourceTipHash: tip.Hash})
+	require.NoError(t, err)
+
+	_, err = m.AppendBlock(c.first, 1, []chainhash.Hash{{7}})
+	require.NoError(t, err)
+	require.NoError(t, m.Close())
+
+	out, err := c.run(c.chain, c.scan(), "m", false)
+	require.ErrorContains(t, err, "assigns positions", out)
+	require.Empty(t, c.segments())
+}
+
 // A block stored during the scan means teranode is running: nothing is recorded.
 func TestRunLaneConversionRefusesWhenTheTipMoves(t *testing.T) {
 	c := newLaneConversionHarness(t)
@@ -332,7 +384,14 @@ func TestRunLaneConversionRefusesWhenTheTipMoves(t *testing.T) {
 
 // The command scans the whole store: every partition, every utxoset table, from genesis.
 func TestWholeStoreAuditFlags(t *testing.T) {
-	f := wholeStoreAuditFlags(3, 7)
+	f := wholeStoreAuditFlags(3, 7, 11)
+
+	fields := reflect.ValueOf(*f)
+	for i := range fields.NumField() {
+		require.False(t, fields.Field(i).IsNil(), "the scan reads every flag: %s", fields.Type().Field(i).Name)
+	}
+
+	require.Equal(t, 11, *f.parentSamples)
 	require.Zero(t, *f.fromHeight)
 	require.Zero(t, *f.fromPartition)
 	require.Zero(t, *f.partitions)
@@ -347,10 +406,24 @@ func TestWholeStoreAuditFlags(t *testing.T) {
 func TestLaneConversionExecuteChecksItsFlags(t *testing.T) {
 	fs := flag.NewFlagSet(laneConversionCommand, flag.ContinueOnError)
 	f := registerLaneConversionFlags(fs)
-	execute := laneConversionExecute(ulogger.TestLogger{}, nil, f, &bytes.Buffer{})
+	execute := laneConversionExecute(ulogger.TestLogger{}, &settings.Settings{}, f, &bytes.Buffer{})
 
 	require.ErrorContains(t, execute([]string{"x"}), "takes no arguments")
 	require.ErrorContains(t, execute(nil), "needs --manifest")
+
+	restoreScan := pickLaneAuditScan
+	t.Cleanup(func() { pickLaneAuditScan = restoreScan })
+
+	var scanned *laneAuditFlags
+
+	pickLaneAuditScan = func(_ context.Context, _ ulogger.Logger, _ *settings.Settings, af *laneAuditFlags, _ func(string)) (laneAuditScan, func(), error) {
+		scanned = af
+		return nil, nil, errors.NewProcessingError("no store")
+	}
+
+	require.NoError(t, fs.Parse([]string{"--dry-run", "--workers", "5", "--samples", "9", "--parent-samples", "13"}))
+	require.ErrorContains(t, execute(nil), "no store")
+	require.Equal(t, []int{5, 9, 13}, []int{*scanned.workers, *scanned.samples, *scanned.parentSamples})
 }
 
 // The genesis row for lane 255 position 1 is written once, a repeat writes nothing, and a store
@@ -421,15 +494,18 @@ func TestLaneConversionScanFor(t *testing.T) {
 
 	f := registerLaneConversionFlags(flag.NewFlagSet(laneConversionCommand, flag.ContinueOnError))
 	*f.dryRun = true
+	*f.workers, *f.parentSamples = 7, 13
 
-	scan, err := laneConversionScanFor(ulogger.TestLogger{}, &tSettings, f, func(string) {})
+	scan, release, err := laneConversionScanFor(c.ctx, ulogger.TestLogger{}, &tSettings, f, func(string) {})
 	require.NoError(t, err)
+	release()
 
 	tally, report, err := scan(c.ctx, walked, c.chain)
 	require.NoError(t, err)
 	require.NotNil(t, tally)
 	require.True(t, filler.opts.DryRun)
 	require.Len(t, filler.opts.Partitions, 4096)
+	require.Equal(t, []int{7, 13}, []int{filler.opts.Workers, filler.opts.ParentSamples})
 	require.True(t, filler.closed)
 
 	var out bytes.Buffer
@@ -441,7 +517,7 @@ func TestLaneConversionScanFor(t *testing.T) {
 	require.Len(t, rows, 1, "the row went to the blockchain store the scan was given")
 
 	tSettings.UtxoStore.UtxoStore = &url.URL{Scheme: "sqlite"}
-	_, err = laneConversionScanFor(ulogger.TestLogger{}, &tSettings, f, func(string) {})
+	_, _, err = laneConversionScanFor(c.ctx, ulogger.TestLogger{}, &tSettings, f, func(string) {})
 	require.ErrorContains(t, err, "not sqlite")
 }
 

@@ -159,6 +159,11 @@ type LaneFillOptions struct {
 func (s *Store) FillLaneCoverage(ctx context.Context, chain *audit.Chain, opts LaneFillOptions) (*audit.Tally, *LaneFillReport, error) {
 	f := &laneFill{s: s, opts: opts, report: &LaneFillReport{DryRun: opts.DryRun, Counts: map[LaneFillCount]int64{}}}
 
+	if opts.External == nil && s.externalStore != nil {
+		// The audit counts an external record's parents from the store's own external store.
+		opts.External = s.externalStore
+	}
+
 	tally, err := auditLaneCoverage(ctx, s.client, s.namespace, s.setName, chain, opts.LaneAuditOptions, f.record)
 
 	return tally, f.report, err
