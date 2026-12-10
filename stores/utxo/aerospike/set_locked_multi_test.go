@@ -126,7 +126,7 @@ func TestStore_LockUnmined(t *testing.T) {
 	t.Cleanup(deferFn)
 
 	// 10 outputs at batch 4: a master and two pagination records
-	createTx := func(t *testing.T) *bt.Tx {
+	createTx := func(t *testing.T, opts ...utxo.CreateOption) *bt.Tx {
 		t.Helper()
 
 		tx := bt.NewTx()
@@ -137,7 +137,7 @@ func TestStore_LockUnmined(t *testing.T) {
 		}
 
 		tx = uniqueTx(tx)
-		_, err := store.Create(ctx, tx, 101)
+		_, err := store.Create(ctx, tx, 101, opts...)
 		require.NoError(t, err)
 		require.Equal(t, 2, totalExtraRecs(t, client, store, tx.TxIDChainHash()))
 
@@ -190,6 +190,19 @@ func TestStore_LockUnmined(t *testing.T) {
 
 		mine(t, hash, true)
 		require.False(t, recordLocked(t, client, store, hash, 0))
+	})
+
+	// The validator's creation lock covers every record, unlike the cap's, so no child spends an
+	// output of a new transaction before block assembly has taken its handoff.
+	t.Run("a record created locked is locked on every page", func(t *testing.T) {
+		tx := createTx(t, utxo.WithLocked(true))
+
+		for page := uint32(0); page <= 2; page++ {
+			require.True(t, recordLocked(t, client, store, tx.TxIDChainHash(), page), "record %d", page)
+		}
+
+		locked, _, _ := spendChildOutputStatus(t, ctx, store, tx, 9)
+		require.True(t, locked, "an output on a pagination record is refused too")
 	})
 
 	t.Run("mined on the longest chain is skipped", func(t *testing.T) {

@@ -454,6 +454,11 @@ func (stp *SubtreeProcessor) HoldChildrenOfCappedParents(nodes []subtreepkg.Node
 		return nil
 	}
 
+	// capMu orders the decision against a reorg's clearLaneCap, as it orders a publish: a hold
+	// judged by a cap the reorg is discarding is recorded before the clear, or not made.
+	stp.capMu.Lock()
+	defer stp.capMu.Unlock()
+
 	view := stp.laneCap.Load()
 	if view == nil {
 		return nil
