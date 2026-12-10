@@ -22,6 +22,8 @@ import (
 var aerospikeConnectionMutex sync.Mutex
 var aerospikeConnections map[string]*uaerospike.Client
 
+const maxAerospikeBufferSize = 1024 * 1024 * 512
+
 var readMaxRetries int
 var readTimeout time.Duration
 var readSocketTimeout time.Duration
@@ -94,8 +96,13 @@ func GetAerospikeClient(logger ulogger.Logger, url *url.URL, tSettings *settings
 		logger.Infof("[AEROSPIKE] Reusing aerospike client: %v", url.Host)
 	}
 
-	// increase buffer size to 256MB for large records
-	aerospike.MaxBufferSize = 1024 * 1024 * 512 // 512MB
+	// Raise the buffer size to 512MB for large records. MaxBufferSize is a package global that every
+	// in-flight batch response reads, so write it only when it needs to change (before the first client
+	// exists), not on every call: a second node in the same process would otherwise race the first
+	// node's reads.
+	if aerospike.MaxBufferSize != maxAerospikeBufferSize {
+		aerospike.MaxBufferSize = maxAerospikeBufferSize
+	}
 
 	return client, nil
 }

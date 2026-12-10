@@ -123,6 +123,9 @@ func createNode(t *testing.T, _ context.Context, nodeNumber int) *daemon.TestDae
 				s.ChainCfgParams.CoinbaseMaturity = coinbaseMaturity
 				s.P2P.SyncCoordinatorPeriodicEvaluationInterval = 1 * time.Second
 				s.GlobalBlockHeightRetention = 100 // Keep blocks longer for integrity verification
+				// All three nodes share 127.0.0.1, so the default per-IP heavy-route limit (10 req/s)
+				// throttles catchup subtree fetches with 429s and stalls the sync past the wait timeout.
+				s.Asset.HTTPHeavyRateLimit = 0
 			},
 		),
 		FSMState: blockchain.FSMStateRUNNING,
