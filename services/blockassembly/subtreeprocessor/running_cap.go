@@ -303,7 +303,7 @@ func (stp *SubtreeProcessor) applyRunningCap(ctx context.Context) {
 
 	view := stp.laneCap.Load()
 	if view != nil {
-		stp.expireCapDrops(view.tip)
+		stp.expireCapDrops(ctx, view.tip)
 	}
 
 	stp.lockPendingCapDrops(ctx)
@@ -526,8 +526,10 @@ func (stp *SubtreeProcessor) lockPendingCapDrops(ctx context.Context) {
 }
 
 // expireCapDrops forgets the dropped hashes kept for global_blockHeightRetention blocks by tip. One
-// whose lock never committed is kept until it does.
-func (stp *SubtreeProcessor) expireCapDrops(tip uint32) {
+// whose lock never committed is kept until it does. Each is locked again first (LockUnmined): the
+// validator's own unlock can land after the cap's lock, and once forgotten nothing else keeps the
+// record's children out. A failed lock keeps them all for the next block.
+func (stp *SubtreeProcessor) expireCapDrops(ctx context.Context, tip uint32) {
 	if stp.capDroppedCount.Load() == 0 {
 		return
 	}
@@ -535,10 +537,33 @@ func (stp *SubtreeProcessor) expireCapDrops(tip uint32) {
 	keep := stp.settings.GlobalBlockHeightRetention
 
 	stp.droppedMu.Lock()
-	defer stp.droppedMu.Unlock()
+
+	var expired []chainhash.Hash
 
 	for hash, d := range stp.capDropped {
 		if d.locked && tip >= d.height && tip-d.height >= keep {
+			expired = append(expired, hash)
+		}
+	}
+
+	stp.droppedMu.Unlock()
+
+	if len(expired) == 0 {
+		return
+	}
+
+	if _, err := stp.utxoStore.LockUnmined(ctx, expired); err != nil {
+		prometheusRunningCapLockFailures.Inc()
+		stp.logger.Warnf("[runningCap] locking %d expiring dropped transactions failed, so they are kept and the next block retries: %v", len(expired), err)
+
+		return
+	}
+
+	stp.droppedMu.Lock()
+	defer stp.droppedMu.Unlock()
+
+	for _, hash := range expired {
+		if _, ok := stp.capDropped[hash]; ok {
 			delete(stp.capDropped, hash)
 			stp.capDroppedCount.Add(-1)
 		}

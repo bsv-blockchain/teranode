@@ -599,8 +599,9 @@ func TestRunningCapMinedDroppedParentReleasesItsChildren(t *testing.T) {
 		"a child of a dropped tx another miner has since mined is admitted")
 }
 
-// A dropped hash whose lock committed is kept for global_blockHeightRetention blocks; one whose lock
-// has not committed is kept until it does.
+// A dropped hash whose lock committed is kept for global_blockHeightRetention blocks, then locked
+// again and forgotten, since the validator's late unlock may have cleared it; a failed lock keeps it.
+// One whose lock has not committed is kept until it does.
 func TestRunningCapDroppedSetExpires(t *testing.T) {
 	f := newCapFixture(t, true)
 
@@ -611,12 +612,22 @@ func TestRunningCapDroppedSetExpires(t *testing.T) {
 	f.stp.recordCapDropLocked(pending, capTestTip, false)
 	f.stp.droppedMu.Unlock()
 
-	f.stp.expireCapDrops(capTestTip + capTestKeep - 1)
+	f.stp.expireCapDrops(t.Context(), capTestTip+capTestKeep-1)
 	require.Equal(t, int64(2), f.stp.capDroppedCount.Load())
+	require.Zero(t, f.store.lockCalls(), "nothing expires yet")
 
-	f.stp.expireCapDrops(capTestTip + capTestKeep)
+	// the record was unlocked after the cap's lock, as the validator's late unlock leaves it
+	require.False(t, f.store.isLocked(locked))
+
+	f.store.failWith(errors.NewStorageError("lock refused"))
+	f.stp.expireCapDrops(t.Context(), capTestTip+capTestKeep)
+	require.Equal(t, int64(2), f.stp.capDroppedCount.Load(), "a failed lock keeps it")
+
+	f.store.failWith(nil)
+	f.stp.expireCapDrops(t.Context(), capTestTip+capTestKeep)
 	require.Equal(t, int64(1), f.stp.capDroppedCount.Load())
 	require.Contains(t, f.stp.capDropped, pending)
+	require.True(t, f.store.isLocked(locked), "locked again before it is forgotten")
 }
 
 // A reorg's move-back returns an old tx to the pool, and the walk of the reorg's forward block finds
