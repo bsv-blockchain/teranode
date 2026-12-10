@@ -1189,11 +1189,26 @@ const subtreeAnnounceLagCheckTimeout = 2 * time.Second
 
 // announceLagGate holds the last decision of lagsPeers and when it was taken.
 type announceLagGate struct {
-	mu         sync.Mutex
-	checkedAt  time.Time
-	quiet      bool
-	readFailed bool
-	noTip      bool
+	mu        sync.Mutex
+	checkedAt time.Time
+	quiet     bool
+
+	// unchecked is why the last decision announced without comparing heights, empty when it compared them.
+	unchecked string
+}
+
+// announceUnchecked records that the gate announces without comparing heights, for the given reason,
+// and logs it, with err when there is one, when the reason changes. The caller holds gate.mu.
+func (ba *BlockAssembly) announceUnchecked(gate *announceLagGate, reason string, err error) bool {
+	if gate.unchecked != reason {
+		ba.logger.Warnf("[BlockAssembly:sendSubtreeNotification] announcing subtrees without the lag check: %s: %v", reason, err)
+	}
+
+	gate.unchecked = reason
+	gate.checkedAt = time.Now()
+	gate.quiet = false
+
+	return false
 }
 
 // lagsPeers reports whether block assembly's tip is more than subtreeAnnounceMaxLag blocks below
@@ -1217,20 +1232,8 @@ func (ba *BlockAssembly) lagsPeers(ctx context.Context) bool {
 
 	header, tip := ba.blockAssembler.CurrentBlock()
 	if header == nil || tip > math.MaxUint32-subtreeAnnounceMaxLag {
-		if !gate.noTip {
-			ba.logger.Warnf("[BlockAssembly:sendSubtreeNotification] announcing subtrees without the lag check until block assembly has a usable tip (height %d)", tip)
-		}
-
-		gate.noTip = true
-
-		return false
+		return ba.announceUnchecked(gate, "block assembly has no usable tip", errors.NewProcessingError("tip height %d", tip))
 	}
-
-	if gate.noTip {
-		ba.logger.Infof("[BlockAssembly:sendSubtreeNotification] block assembly has a tip at height %d, the subtree announcement lag check is back on", tip)
-	}
-
-	gate.noTip = false
 
 	readCtx, cancel := context.WithTimeout(ctx, subtreeAnnounceLagCheckTimeout)
 	defer cancel()
@@ -1239,22 +1242,14 @@ func (ba *BlockAssembly) lagsPeers(ctx context.Context) bool {
 
 	peers, err := ba.peerRegistry.ListPeers(readCtx, &teranodePeers, 0, 0, true, false)
 	if err != nil {
-		if !gate.readFailed {
-			ba.logger.Warnf("[BlockAssembly:sendSubtreeNotification] announcing subtrees without the lag check until peer heights can be read again: %v", err)
-		}
-
-		gate.checkedAt = time.Now()
-		gate.quiet = false
-		gate.readFailed = true
-
-		return false
+		return ba.announceUnchecked(gate, "reading peer heights failed", err)
 	}
 
-	if gate.readFailed {
-		ba.logger.Infof("[BlockAssembly:sendSubtreeNotification] peer heights can be read again, the subtree announcement lag check is back on")
+	if gate.unchecked != "" {
+		ba.logger.Infof("[BlockAssembly:sendSubtreeNotification] the subtree announcement lag check is back on at block assembly tip %d", tip)
 	}
 
-	gate.readFailed = false
+	gate.unchecked = ""
 
 	connected, ahead := 0, 0
 
