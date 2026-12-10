@@ -461,12 +461,16 @@ func (u *BlockValidation) writeQuickLaneBitmaps(ctx context.Context, block *mode
 	return withoutRecord, true
 }
 
-// commitMinedLaneRows is quick validation's mined step, at shadow: its creates already marked every
-// record mined, so it runs the mined step's lane part (storeMinedLaneRows), which builds the rows
+// commitMinedLaneRows is quick validation's mined step, at shadow: its creates marked mined every
+// record they wrote, so it runs the mined step's lane part (storeMinedLaneRows), which builds the rows
 // from the files writeQuickLaneBitmaps wrote, and sets mined_set. A failure leaves mined_set false,
 // and the block is queued for the setMined worker, whose full run is the retry the mined-not-set
-// sweep also reaches. A block AddBlock found stored, possibly by another route under another id,
-// is left to that worker too: only it marks the records with the stored block's id.
+// sweep also reaches. Before lane input is strict, when the rows had landed at mined_set generation 0,
+// a failed row step in the setMined worker (rows that cannot be built, or the insert) or a mined
+// write that only left records unmarked can still set mined_set through the stored-rows shortcut,
+// under the conditions markMinedIfLaneRowsStored and markMinedAfterIncompleteWrite check. A block AddBlock found stored,
+// possibly by another route under another id, is left to that worker too: only it marks the records
+// with the stored block's id.
 func (u *BlockValidation) commitMinedLaneRows(ctx context.Context, block *model.Block, storedHere bool, caller string) {
 	if !storedHere {
 		u.enqueueSetMined(block.Hash())
@@ -474,10 +478,17 @@ func (u *BlockValidation) commitMinedLaneRows(ctx context.Context, block *model.
 		return
 	}
 
+	// ctx is the catch-up errgroup's context, which any failing worker of the run cancels: a peer's
+	// missing subtree for another block cut this step after its rows had landed. So the step runs
+	// detached from ctx, as the unlock does, bounded by postCommitTimeout. A shutdown waits for it
+	// only as commitBlock's doc says: up to Server.Stop's deadline, and only once registered.
+	stepCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), postCommitTimeout)
+	defer cancel()
+
 	// The block was stored just above under block.ID, so its mined_set generation is still the first one.
-	err := u.storeMinedLaneRows(ctx, block, &model.BlockHeaderMeta{ID: block.ID}, false, nil, nil)
+	err := u.storeMinedLaneRows(stepCtx, block, &model.BlockHeaderMeta{ID: block.ID}, false, nil, nil)
 	if err == nil {
-		err = u.blockchainClient.SetBlockMinedSet(ctx, block.Hash(), 0)
+		err = u.blockchainClient.SetBlockMinedSet(stepCtx, block.Hash(), 0)
 	}
 
 	if err != nil {

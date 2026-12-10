@@ -3527,9 +3527,11 @@ func TestSetMinedBulkFunctionBoundaryConditions(t *testing.T) {
 			// The key is that we exercise different code paths based on batch size
 			if err != nil {
 				if tc.shouldHitBulk {
-					// Should hit bulk or batched functions with PostgreSQL-specific errors
+					// Should hit bulk or batched functions with PostgreSQL-specific errors, or report
+					// the hashes, none of which has a row, as not found
 					assert.True(t,
-						strings.Contains(err.Error(), "SQL") ||
+						errors.Is(err, errors.ErrTxNotFound) ||
+							strings.Contains(err.Error(), "SQL") ||
 							strings.Contains(err.Error(), "syntax") ||
 							strings.Contains(err.Error(), "pq:"),
 						"Should get PostgreSQL-specific error for bulk operations")

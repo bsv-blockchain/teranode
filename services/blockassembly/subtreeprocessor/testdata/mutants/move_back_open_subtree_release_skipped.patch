@@ -1,18 +1,19 @@
 diff --git a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
+index d2e775cb0..8e53ffa55 100644
 --- a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
 +++ b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
-@@ -7144,13 +7144,13 @@ func (stp *SubtreeProcessor) moveBackBlockBulkBuild(ctx context.Context, block *
- 	if previousCurrentSubtree != nil {
- 		for _, node := range previousCurrentSubtree.Nodes {
- 			if node.Hash.Equal(subtreepkg.CoinbasePlaceholderHashValue) || !keepPrevious(node.Hash) {
- 				continue
+@@ -7116,13 +7116,13 @@ func (stp *SubtreeProcessor) moveBackBlockBulkBuild(ctx context.Context, block *
+ 		if previousCurrentSubtree != nil {
+ 			for _, node := range previousCurrentSubtree.Nodes {
+ 				if node.Hash.Equal(subtreepkg.CoinbasePlaceholderHashValue) || !keepPrevious(node.Hash) {
+ 					continue
+ 				}
+ 				if held != nil {
+-					allNodes = held.appendPending(allNodes, node, stp.currentTxMap.Get)
++					allNodes = append(allNodes, node) // mutant: nothing is released in the open subtree
+ 					continue
+ 				}
+ 				allNodes = append(allNodes, node)
  			}
- 			if held != nil {
--				allNodes = held.appendPending(allNodes, node, stp.currentTxMap.Get)
-+				allNodes = append(allNodes, node) // mutant: nothing is released in the open subtree
- 				continue
- 			}
- 			allNodes = append(allNodes, node)
  		}
- 	}
- 	if held != nil {
+ 		if held != nil {

@@ -284,6 +284,9 @@ func TestNewHeaderVersion(t *testing.T) {
 
 	_, err = NewHeaderVersion(FileTypeTx, 3)
 	require.Error(t, err)
+
+	_, err = NewHeaderVersion(FileType("unknown"), FormatVersionDefault)
+	require.Error(t, err, "an unknown file type is an error, not NewHeader's panic")
 }
 
 // TestReadHeaderFromBytes_ShortData tests ReadHeaderFromBytes with insufficient data
