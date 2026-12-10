@@ -207,7 +207,7 @@ type BlockchainAPIClient interface {
 	InsertLaneMapRowsInParts(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[InsertLaneMapRowsPart, emptypb.Empty], error)
 	// GetLaneMapRowsInParts is GetLaneMapRows answered as parts on a stream, each within the message size limit, so a block's rows can be read whatever their size.
 	GetLaneMapRowsInParts(ctx context.Context, in *GetLaneMapRowsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[GetLaneMapRowsResponse], error)
-	// GetLaneCapGrants returns, for each lane with a hand-out other than a seed's grant, the grant below whose first position the lane's positions are older than a height while the chain tip does not fall (block assembly's restart window, utxostore_laneMigration shadow).
+	// GetLaneCapGrants returns where block assembly's restart window starts for a reload against a target with the cap at a height: the cap time, each lane's cap grant chosen by it, the lanes whose hand-outs could not be read, and where utxoset's scan starts (utxostore_laneMigration shadow).
 	GetLaneCapGrants(ctx context.Context, in *GetLaneCapGrantsRequest, opts ...grpc.CallOption) (*GetLaneCapGrantsResponse, error)
 	// GetLaneMapRowsEndingAbove returns, as parts on a stream, every lane map row of a lane whose last position is above a position, from every stored block at a height or below, by block and first position. A reader passes a lane floor minus one.
 	GetLaneMapRowsEndingAbove(ctx context.Context, in *GetLaneMapRowsEndingAboveRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[GetLaneMapRowsEndingAboveResponse], error)
@@ -1338,7 +1338,7 @@ type BlockchainAPIServer interface {
 	InsertLaneMapRowsInParts(grpc.ClientStreamingServer[InsertLaneMapRowsPart, emptypb.Empty]) error
 	// GetLaneMapRowsInParts is GetLaneMapRows answered as parts on a stream, each within the message size limit, so a block's rows can be read whatever their size.
 	GetLaneMapRowsInParts(*GetLaneMapRowsRequest, grpc.ServerStreamingServer[GetLaneMapRowsResponse]) error
-	// GetLaneCapGrants returns, for each lane with a hand-out other than a seed's grant, the grant below whose first position the lane's positions are older than a height while the chain tip does not fall (block assembly's restart window, utxostore_laneMigration shadow).
+	// GetLaneCapGrants returns where block assembly's restart window starts for a reload against a target with the cap at a height: the cap time, each lane's cap grant chosen by it, the lanes whose hand-outs could not be read, and where utxoset's scan starts (utxostore_laneMigration shadow).
 	GetLaneCapGrants(context.Context, *GetLaneCapGrantsRequest) (*GetLaneCapGrantsResponse, error)
 	// GetLaneMapRowsEndingAbove returns, as parts on a stream, every lane map row of a lane whose last position is above a position, from every stored block at a height or below, by block and first position. A reader passes a lane floor minus one.
 	GetLaneMapRowsEndingAbove(*GetLaneMapRowsEndingAboveRequest, grpc.ServerStreamingServer[GetLaneMapRowsEndingAboveResponse]) error

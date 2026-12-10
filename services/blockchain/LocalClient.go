@@ -198,8 +198,8 @@ func (c *LocalClient) InsertLaneMapRows(ctx context.Context, blockHash *chainhas
 	return insertStoredBlockLaneMapRows(ctx, c.store, blockHash, rows)
 }
 
-func (c *LocalClient) LaneCapGrants(ctx context.Context, height uint32) ([]lane.CapGrant, error) {
-	return c.store.LaneCapGrants(ctx, height)
+func (c *LocalClient) LaneCap(ctx context.Context, target *chainhash.Hash, height uint32) (*lane.Cap, error) {
+	return c.store.LaneCap(ctx, target, height)
 }
 
 func (c *LocalClient) LaneConversionFinished(ctx context.Context) (bool, error) {

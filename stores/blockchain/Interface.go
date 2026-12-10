@@ -525,10 +525,11 @@ type Store interface {
 	// lanes, in one read, by lane.
 	LaneMapRowsEndingAboveFloors(ctx context.Context, bounds []lane.RowsAbove) ([]lane.BlockMapRow, error)
 
-	// LaneCapGrants returns, for each lane with a hand-out other than a seed's grant (lane.SeedHolderPrefix), the grant below whose first position the
-	// lane's positions are older than height while the chain tip does not fall (lane.CapGrant), by lane: where block assembly's restart
-	// window starts.
-	LaneCapGrants(ctx context.Context, height uint32) ([]lane.CapGrant, error)
+	// LaneCap returns where block assembly's restart window starts for a reload against target with
+	// the cap at height (lane.Cap): the cap time, each lane's cap grant chosen by it (a seed's grant,
+	// lane.SeedHolderPrefix, is never read), the lanes whose hand-outs could not be read, and where
+	// utxoset's scan starts. A nil target leaves the scan at height.
+	LaneCap(ctx context.Context, target *chainhash.Hash, height uint32) (*lane.Cap, error)
 
 	// LaneGrantAtOrAbove returns one grant handed out at or above height, in any lane, or false
 	// when there is none. It returns at most one, but may read every hand-out to find none.

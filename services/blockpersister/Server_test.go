@@ -836,7 +836,7 @@ func (m *MockBlockchainClient) LaneConversionFinished(context.Context) (bool, er
 	return false, nil
 }
 
-func (m *MockBlockchainClient) LaneCapGrants(context.Context, uint32) ([]lane.CapGrant, error) {
+func (m *MockBlockchainClient) LaneCap(context.Context, *chainhash.Hash, uint32) (*lane.Cap, error) {
 	return nil, nil
 }
 func (m *MockBlockchainClient) LaneMapRowsEndingAbove(context.Context, uint8, uint64, uint32) ([]lane.BlockMapRow, error) {
