@@ -248,9 +248,10 @@ func (s *Store) SetLocked(ctx context.Context, txHashes []chainhash.Hash, value 
 // deadlock, and withDeadlockRetry runs it again.
 //
 // The ident arm runs first, once per leaf group (leafGroups), then the membership statement,
-// then the UTXO statement -- all inside ONE transaction, so a caller reading either row
-// mid-flight still sees them agree: never a transaction whose identity row is locked and whose UTXO or
-// membership row is not, or the reverse.
+// then the UTXO statement, all inside ONE transaction, so a reader sees all of this call's writes
+// or none of them. The rows need not agree otherwise: a mempool create keeps its create-time lock
+// on the identity row only (appendCreate), so its coins carry no lock bit unless a later
+// SetLocked(true) writes one.
 func (s *Store) setLockedDirect(ctx context.Context, txHashes []chainhash.Hash, value bool) error {
 	return withDeadlockRetry(ctx, "set_locked", func() error { return s.setLockedOnce(ctx, txHashes, value) })
 }

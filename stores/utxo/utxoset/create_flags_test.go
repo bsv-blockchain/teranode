@@ -8,23 +8,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestCreateHonoursStateFlags closes a SILENT wrong answer, which is a worse class of
-// bug than the unimplemented methods around it.
-//
-// createIn took its options as `_` and discarded them. CreateOptions carries Frozen,
-// Conflicting and Locked; schema.go defines FlagFrozen, FlagConflicting and FlagLocked;
-// and the spend checks all three when deciding whether a spend may proceed. Every
-// piece was present except the wire from the option to the row, so a transaction created
-// as conflicting got ordinary spendable outputs and every downstream guard passed
-// quietly, because the bits it inspects were zero.
-//
-// An unimplemented method stops the node and gets noticed. This answered wrongly and
-// carried on, which is how consensus bugs start. The store-agnostic conformance suite
-// caught it; nothing else did.
-//
-// Each row names the table the spend reads the bit from. A mempool create keeps its lock on
-// the identity row, and a block-path create, which has no identity row, keeps it on its coins.
-// Each row then spends the output and must be refused with the flag's own error.
+// TestCreateHonoursStateFlags: each create option sets its bit on the row the spend reads (the
+// identity row for a mempool create's lock, the coins otherwise), and the spend is refused with
+// that flag's own error. A dropped option once gave conflicting creates spendable outputs.
 func TestCreateHonoursStateFlags(t *testing.T) {
 	parallelOnOwnDatabase(t)
 
