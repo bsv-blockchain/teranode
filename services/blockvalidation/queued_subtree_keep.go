@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync"
 
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
@@ -64,10 +65,24 @@ func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block
 	// Subtrees are kept side by side, so a block with many subtrees fits in the deadline.
 	group.SetLimit(queuedSubtreeKeepConcurrency)
 
+	// The subtree list is the peer's until validation, so a hash it repeats is kept once, and no
+	// work starts once the deadline has passed.
+	seen := make(map[chainhash.Hash]struct{}, len(block.Subtrees))
+
 	for _, subtreeHash := range block.Subtrees {
+		if ctx.Err() != nil {
+			break
+		}
+
 		if subtreeHash == nil {
 			continue
 		}
+
+		if _, dup := seen[*subtreeHash]; dup {
+			continue
+		}
+
+		seen[*subtreeHash] = struct{}{}
 
 		group.Go(func() error {
 			for _, fileType := range queuedSubtreeFileTypes {

@@ -90,12 +90,14 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 
 			fileStore, deletions := realSubtreeStore(t, s.logger, s.settings)
 			s.subtreeStore = fileStore
+			var setDAHCalls atomic.Int32
+
 			if tt.storeFails {
-				s.subtreeStore = failingSetDAHStore{Store: fileStore}
+				s.subtreeStore = failingSetDAHStore{Store: fileStore, calls: &setDAHCalls}
 			}
 
 			subtreeHash := chainhash.HashH([]byte("block 417's subtree"))
-			block.Subtrees = []*chainhash.Hash{nil, &subtreeHash}
+			block.Subtrees = []*chainhash.Hash{nil, &subtreeHash, &subtreeHash}
 			block.Height = tt.claimedHeight
 
 			for _, fileType := range []fileformat.FileType{fileformat.FileTypeSubtreeMeta, fileformat.FileTypeSubtree} {
@@ -114,6 +116,10 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 
 			s.queueFetchedBlock(ctx, processBlockFound{hash: block.Hash(), baseURL: waitTestPeer}, block)
 			require.True(t, s.blockPriorityQueue.Contains(*block.Hash()), "setup: the block must be queued")
+
+			if tt.storeFails {
+				require.Equal(t, int32(len(queuedSubtreeFileTypes)), setDAHCalls.Load(), "a subtree the peer lists twice is kept once")
+			}
 
 			scheduled, _, err := deletions.ListScheduledBlobDeletions(ctx, &blockchainsql.ListFilters{Limit: 10})
 			require.NoError(t, err)
@@ -153,12 +159,15 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 	})
 }
 
-// failingSetDAHStore fails every delete-at height change with a store error.
+// failingSetDAHStore fails every delete-at height change with a store error, counting them.
 type failingSetDAHStore struct {
 	blob.Store
+	calls *atomic.Int32
 }
 
-func (failingSetDAHStore) SetDAH(context.Context, []byte, fileformat.FileType, uint32, ...options.FileOption) error {
+func (f failingSetDAHStore) SetDAH(context.Context, []byte, fileformat.FileType, uint32, ...options.FileOption) error {
+	f.calls.Add(1)
+
 	return errors.NewStorageError("disk unavailable")
 }
 
