@@ -170,7 +170,7 @@ func TestLaneRestartDryRunCounts(t *testing.T) {
 		// readsOldParent: the store reads P, whose last-update time the spend moved.
 		readsOldParent bool
 	}{
-		{"utxoset", newLaneUtxosetStore, false},
+		{"utxoset", newLaneUtxosetCopyStore, false},
 		{"aerospike", newLaneAerospikeStore, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -325,7 +325,8 @@ func createLaneTestTx(t *testing.T, store utxo.Store, tx *bt.Tx, height uint32, 
 
 	var opts []utxo.CreateOption
 	if pos != lane.None {
-		opts = append(opts, utxo.WithLanePosition(pos))
+		// Its one parent's position: lane 9's, which no grant caps.
+		opts = append(opts, utxo.WithLanePosition(pos), utxo.WithParentLanePositions([]uint64{lane.Pack(9, 1_000_000)}))
 	}
 
 	if createOnly {
@@ -559,6 +560,20 @@ func TestLaneRestartDryRunOutcomes(t *testing.T) {
 			outcome: laneRunDone,
 			records: map[string]uint64{laneRecCappedParent: 1, laneRecKeep: 1},
 			sample:  map[string]uint64{laneSampleLanesOnly: 1},
+		},
+		{
+			// A kept record read whole without a lane position for each of its parents is counted
+			// apart: the reload at rows fails on it.
+			name: "a record missing a parent's lane position",
+			window: &fakeLaneWindow{records: []utxo.LaneWindowRecord{{
+				Hash: laneTestHash(2), LanePosition: lane.Pack(1, 30), CreatedAt: 1,
+				Tx: &utxo.UnminedTransaction{TxInpoints: &subtree.TxInpoints{ParentTxHashes: []chainhash.Hash{laneTestHash(9)}}},
+			}}},
+			grants:  grants,
+			view:    view,
+			outcome: laneRunDone,
+			records: map[string]uint64{laneRecNoParentPosition: 1},
+			sample:  map[string]uint64{},
 		},
 		{
 			// Past the sample's limit a transaction only the window keeps is counted, not held.

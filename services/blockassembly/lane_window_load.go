@@ -120,6 +120,26 @@ func (j laneWindowJudge) parentOverCap(parents []uint64) (over, unread bool) {
 	return false, unread
 }
 
+// parentPositionsMissing reports whether a record read whole lacks a valid lane position for one of
+// its parents. Missing lane data is a fault: a parent without a position is never read as mined.
+func parentPositionsMissing(rec *utxo.LaneWindowRecord) bool {
+	if rec.Tx == nil || rec.Tx.TxInpoints == nil || rec.Tx.Skip {
+		return false
+	}
+
+	if len(rec.ParentLanePositions) != len(rec.Tx.TxInpoints.ParentTxHashes) {
+		return true
+	}
+
+	for _, pos := range rec.ParentLanePositions {
+		if !lane.Valid(pos) {
+			return true
+		}
+	}
+
+	return false
+}
+
 // laneCapGrants is c's cap grants by lane, empty for no cap.
 func laneCapGrants(c *lane.Cap) map[uint8]lane.CapGrant {
 	caps := map[uint8]lane.CapGrant{}
@@ -257,6 +277,12 @@ func (l *laneWindowLoad) judgeBatch(batch []utxo.LaneWindowRecord) ([]*utxo.Unmi
 				out = append(out, rec.Tx)
 			}
 		case laneRecKeep:
+			if parentPositionsMissing(rec) {
+				lane.CountStrictRefusal(laneService, lane.StrictStoreRead, lane.StrictReasonParentMissing, 1)
+
+				return nil, errors.NewProcessingError("[loadUnminedTransactions] the lane window's record %s carries %d lane positions for its %d parents, so the reload cannot judge them", rec.Hash.String(), len(rec.ParentLanePositions), len(rec.Tx.TxInpoints.ParentTxHashes))
+			}
+
 			over, unread := l.judge.parentOverCap(rec.ParentLanePositions)
 			if unread {
 				return nil, errors.NewProcessingError("[loadUnminedTransactions] the lane index cannot read a row that may take a parent of the lane window's record %s", rec.Hash.String())

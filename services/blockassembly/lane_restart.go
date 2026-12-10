@@ -107,10 +107,14 @@ const (
 	// and leaves it out. A child whose parent the window read is not counted here: the reload skips
 	// it as it does under strict lane input today, by the parent's hash.
 	laneRecCappedParent = "capped_parent"
+	// laneRecNoParentPosition: kept, but read without a valid lane position for each of its parents,
+	// which fails the reload at rows.
+	laneRecNoParentPosition = "no_parent_position"
 )
 
 var laneRecOutcomes = []string{laneRecKeep, laneRecMinedRow, laneRecMinedFloor, laneRecCapped, laneRecConflicting,
-	laneRecNoPosition, laneRecAfterReload, laneRecMissing, laneRecNotMaster, laneRecCoinbase, laneRecNotLoaded, laneRecCappedParent}
+	laneRecNoPosition, laneRecAfterReload, laneRecMissing, laneRecNotMaster, laneRecCoinbase, laneRecNotLoaded, laneRecCappedParent,
+	laneRecNoParentPosition}
 
 // Sample kinds: how a sampled transaction compares between today's pool and the window's.
 const (
@@ -641,6 +645,10 @@ func (j *laneJudge) outcome(rec *utxo.LaneWindowRecord) string {
 
 	if outcome := j.verdict(rec); outcome != laneRecKeep {
 		return outcome
+	}
+
+	if parentPositionsMissing(rec) {
+		return laneRecNoParentPosition
 	}
 
 	switch over, unread := j.parentOverCap(rec.ParentLanePositions); {
