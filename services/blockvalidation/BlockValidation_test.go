@@ -5586,6 +5586,10 @@ func floaterPersistedInvalidWhenCaughtUp(t *testing.T, minedIn string, wantReaso
 	exists, existsErr := blockchainClient.GetBlockExists(context.Background(), block.Header.Hash())
 	require.NoError(t, existsErr)
 	require.True(t, exists, "caught-up floater must be persisted as invalid (storeInvalidBlock)")
+
+	_, storedMeta, metaErr := blockchainClient.GetBlockHeader(context.Background(), block.Header.Hash())
+	require.NoError(t, metaErr)
+	require.True(t, storedMeta.Invalid, "the stored block must be marked invalid")
 }
 
 // failingGetUtxoStore fails every Get, as a store that cannot be read does.
