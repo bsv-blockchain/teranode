@@ -11,6 +11,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	spendpkg "github.com/bsv-blockchain/teranode/stores/utxo/spend"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -333,25 +334,31 @@ func TestInitNativeTeranodeOpsPublishesRouting(t *testing.T) {
 	no := func(context.Context) bool { return false }
 
 	for _, tc := range []struct {
-		name       string
-		ops        bool
-		replay     replayProbeVerdict
-		wantReplay float64
+		name         string
+		ops          bool
+		replay       replayProbeVerdict
+		outpointOnly bool
+		wantReplay   float64
+		wantOutpoint float64
 	}{
-		{name: "native ops and the probe proven", ops: true, replay: replayProbeProven, wantReplay: 1},
-		{name: "replay protection not proven", ops: true, replay: replayProbeMismatch, wantReplay: 0},
-		{name: "native ops off", ops: false, replay: replayProbeProven, wantReplay: 0},
+		{name: "native ops and the probe proven", ops: true, replay: replayProbeProven, outpointOnly: true, wantReplay: 1, wantOutpoint: 1},
+		{name: "outpoint-only spends not proven", ops: true, replay: replayProbeProven, wantReplay: 1},
+		{name: "replay protection not proven", ops: true, replay: replayProbeMismatch, outpointOnly: true, wantReplay: 0},
+		{name: "native ops off", ops: false, replay: replayProbeProven, outpointOnly: true, wantReplay: 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := &Store{logger: ulogger.TestLogger{}, settings: test.CreateBaseTestSettings(t)}
+			s.outpointOnly.Store(true) // the UDF route proved the skip, as New finds on a server that has it
 
 			// The opposite of what the run should publish, so a missing publish shows.
 			prometheusAerospikeNativeRouting.WithLabelValues(nativeRouteReplayProtection).Set(1 - tc.wantReplay)
+			prometheusAerospikeNativeRouting.WithLabelValues(nativeRouteOutpointOnly).Set(1 - tc.wantOutpoint)
 
 			opsProbe := no
 			if tc.ops {
 				opsProbe = func(context.Context) bool {
 					s.recordReplayProtection(tc.replay)
+					s.nativeOutpointOnly.Store(tc.outpointOnly)
 
 					return true
 				}
@@ -362,8 +369,75 @@ func TestInitNativeTeranodeOpsPublishesRouting(t *testing.T) {
 			s.initNativeTeranodeOps(context.Background())
 
 			require.Equal(t, tc.wantReplay, nativeRoutingGauge(nativeRouteReplayProtection))
+			require.Equal(t, tc.wantOutpoint, nativeRoutingGauge(nativeRouteOutpointOnly))
 		})
 	}
+}
+
+// TestCreateBatchRecordsRoutesOutpointOnlySpends: an outpoint-only spend goes native only once the
+// dispatcher proved it skips the hash for it, and every other spend keeps its route. A dispatcher
+// that predates the skip would refuse every such spend and stall a below-checkpoint sync.
+func TestCreateBatchRecordsRoutesOutpointOnlySpends(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		outpointOnly bool
+		proven       bool
+		wantNative   bool
+	}{
+		{name: "hashed spend", wantNative: true},
+		{name: "outpoint-only spend, dispatcher not proven", outpointOnly: true, wantNative: false},
+		{name: "outpoint-only spend, dispatcher proven", outpointOnly: true, proven: true, wantNative: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &Store{logger: ulogger.TestLogger{}, settings: test.CreateBaseTestSettings(t), utxoBatchSize: 128}
+			s.useNativeTeranodeOps.Store(true)
+			s.nativeReplayProtection.Store(true)
+			s.nativeOutpointOnly.Store(tc.proven)
+			s.nativeOpBatchWritePolicy = aerospike.NewBatchWritePolicy()
+			s.namespace, s.setName = "test", "utxos"
+
+			// The batch is grouped as a real spend batch is, so the mark travels from the spend.
+			batches, err := s.prepareSpendBatches([]*batchSpend{{spend: &utxo.Spend{
+				TxID:         &chainhash.Hash{0x01},
+				UTXOHash:     &chainhash.Hash{},
+				SpendingData: spendpkg.NewSpendingData(&chainhash.Hash{0x02}, 0),
+				OutpointOnly: tc.outpointOnly,
+			}}}, 0)
+			require.NoError(t, err)
+
+			records, _ := s.createBatchRecords(batches)
+			require.Len(t, records, 1)
+
+			_, native := records[0].(*aerospike.BatchWrite)
+			_, udf := records[0].(*aerospike.BatchUDF)
+			require.Equal(t, tc.wantNative, native)
+			require.Equal(t, !tc.wantNative, udf)
+		})
+	}
+}
+
+// TestSplitOutpointOnlySpends: the expression route gets only spends that carry a utxo hash, in
+// their order, and a batch without an outpoint-only spend is passed on as it is.
+func TestSplitOutpointOnlySpends(t *testing.T) {
+	item := func(outpointOnly bool) *batchSpend {
+		return &batchSpend{spend: &utxo.Spend{OutpointOnly: outpointOnly}}
+	}
+
+	hashedA, hashedB, outA, outB := item(false), item(false), item(true), item(true)
+
+	all := []*batchSpend{hashedA, hashedB}
+	hashed, outpointOnly := splitOutpointOnlySpends(all)
+	require.Equal(t, all, hashed)
+	require.Same(t, &all[0], &hashed[0], "a batch with no outpoint-only spend is not copied")
+	require.Empty(t, outpointOnly)
+
+	hashed, outpointOnly = splitOutpointOnlySpends([]*batchSpend{hashedA, outA, hashedB, outB})
+	require.Equal(t, []*batchSpend{hashedA, hashedB}, hashed)
+	require.Equal(t, []*batchSpend{outA, outB}, outpointOnly)
+
+	hashed, outpointOnly = splitOutpointOnlySpends([]*batchSpend{outA, outB})
+	require.Empty(t, hashed)
+	require.Equal(t, []*batchSpend{outA, outB}, outpointOnly)
 }
 
 // TestNativeRoutingGaugeFollowsDemotion: a runtime PARAMETER_ERROR turns native ops off and the

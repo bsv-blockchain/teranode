@@ -33,6 +33,7 @@ func TestEmptySegmentGaps(t *testing.T) {
 		OwnConversionLane, ParentsMissing, ParentsMalformed, ParentsSampleWrong,
 		SlotConversionMarker, SlotEmpty, SlotInvalid, SlotUnreadable, PageOwnWrong, PageInvalidOwn, OwedMoves, Unrecognised,
 		CoverCoinNotCB, CoverCoinCoinbaseWrong, CoverBadRow, BlocksBadRows,
+		ParentsSampleUnread, PageMasterUnread, BlockIDsUnreadable,
 		CoinWithoutPosition, CoinInvalid, JournalWithoutPosition, JournalInvalid,
 		CoverNoOwn, CoverBlockZero, CoverCoinbase, CoverBelowWalk, CoverNoRows, CoverMissed,
 		BlocksBeforeWalk, BlocksGap, BlocksGapMined,

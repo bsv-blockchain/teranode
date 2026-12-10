@@ -232,6 +232,10 @@ func laneConversionScanFor(ctx context.Context, logger ulogger.Logger, tSettings
 		return nil, release, err
 	}
 
+	if *auditFlags.workers > laneAuditMaxWorkers {
+		return nil, release, errors.NewInvalidArgumentError("--workers %d exceeds the maximum of %d", *auditFlags.workers, laneAuditMaxWorkers)
+	}
+
 	namespace, set, err := aerospike.LaneAuditTarget(storeURL)
 	if err != nil {
 		return nil, release, err
@@ -247,15 +251,14 @@ func laneConversionScanFor(ctx context.Context, logger ulogger.Logger, tSettings
 
 		defer func() { _ = store.Close(ctx) }()
 
+		// External stays nil: the fill reads external transactions from the store's own external store.
+		opts := laneAuditAerospikeOptions(tSettings, auditFlags, partitions, nil)
+		opts.Progress = partitionProgress(say, len(partitions))
+
 		tally, report, err := store.FillLaneCoverage(ctx, chain, aerospike.LaneFillOptions{
-			LaneAuditOptions: aerospike.LaneAuditOptions{
-				Partitions:    partitions,
-				Workers:       *auditFlags.workers,
-				ParentSamples: *auditFlags.parentSamples,
-				Progress:      partitionProgress(say, len(partitions)),
-			},
-			DryRun:      dryRun,
-			SentinelRow: backfillSentinelRow(rows, chain),
+			LaneAuditOptions: opts,
+			DryRun:           dryRun,
+			SentinelRow:      backfillSentinelRow(rows, chain),
 		})
 		if tally != nil {
 			tally.Scope = append(tally.Scope, fmt.Sprintf("aerospike %s.%s partitions %d to %d", namespace, set, partitions[0], partitions[len(partitions)-1]))

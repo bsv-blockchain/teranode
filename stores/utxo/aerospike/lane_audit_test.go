@@ -5,8 +5,10 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"net/url"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
@@ -186,7 +188,7 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 	put(txA[:], aerospike.BinMap{
 		fields.TxID.String():                  txA[:],
 		fields.IsCoinbase.String():            false,
-		fields.BlockIDs.String():              []interface{}{11},
+		fields.BlockIDs.String():              []interface{}{11, int64(math.MaxUint32)}, // the largest block ID is readable
 		fields.LanePosition.String():          signed(lane.Pack(3, 5)),
 		fields.ParentLanePositions.String():   []interface{}{signed(lane.Pack(2, 1))},
 		fields.Utxos.String():                 []interface{}{unspent, spent, spent, frozen},
@@ -199,10 +201,11 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 		fields.Utxos.String():                 []interface{}{spent, spent},
 		fields.SpendingLanePositions.String(): slots(lane.Pack(4, 10), lane.Pack(lane.BackfillLane, lane.BackfillSlotSentinel)),
 	})
+	// B's block IDs hold a value that is not an integer, and D's one past uint32.
 	put(txB[:], aerospike.BinMap{
 		fields.TxID.String():       txB[:],
 		fields.IsCoinbase.String(): false,
-		fields.BlockIDs.String():   []interface{}{11},
+		fields.BlockIDs.String():   []interface{}{11, "eleven"},
 		fields.Utxos.String():      []interface{}{spent},
 	})
 	put(uaerospike.CalculateKeySourceInternal(&txB, 1), aerospike.BinMap{
@@ -222,7 +225,7 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 	put(txD[:], aerospike.BinMap{
 		fields.TxID.String():                  txD[:],
 		fields.IsCoinbase.String():            false,
-		fields.BlockIDs.String():              []interface{}{99},
+		fields.BlockIDs.String():              []interface{}{99, int64(1) << 40},
 		fields.LanePosition.String():          signed(lane.Pack(3, 6)),
 		fields.ParentLanePositions.String():   []interface{}{0},
 		fields.Utxos.String():                 []interface{}{spent},
@@ -253,6 +256,36 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 		fields.TxID.String():         txF[:],
 		fields.LanePosition.String(): signed(lane.Pack(3, 9)),
 	})
+	// G, H, I and J hold a parent copy beside inputs that cannot be read: an input that is not bytes,
+	// one that does not parse, a trimmed reference of the wrong length, and an external copy that
+	// does not parse.
+	txG, txH, txI, txJ := chainhash.Hash{0x10}, chainhash.Hash{0x11}, chainhash.Hash{0x12}, chainhash.Hash{0x13}
+	for i, unreadable := range []struct {
+		txid     chainhash.Hash
+		external bool
+		inputs   interface{}
+	}{
+		{txG, false, []interface{}{"not bytes"}},
+		{txH, false, []interface{}{[]byte{1, 2, 3}}},
+		{txI, true, []interface{}{[]byte{1, 2, 3}}},
+		{txJ, true, nil},
+	} {
+		bins := aerospike.BinMap{
+			fields.TxID.String():                unreadable.txid[:],
+			fields.IsCoinbase.String():          false,
+			fields.BlockIDs.String():            []interface{}{11},
+			fields.LanePosition.String():        signed(lane.Pack(3, uint64(30+i))),
+			fields.ParentLanePositions.String(): []interface{}{signed(lane.Pack(3, 5))},
+			fields.External.String():            unreadable.external,
+		}
+		if unreadable.inputs != nil {
+			bins[fields.Inputs.String()] = unreadable.inputs
+		}
+
+		put(unreadable.txid[:], bins)
+	}
+	require.NoError(t, blobs.Set(ctx, txJ[:], fileformat.FileTypeTx, []byte{1, 2, 3}))
+
 	// The scan names its bins, so a record holding none of them never reaches the audit.
 	put([]byte("not a transaction"), aerospike.BinMap{"other": 1})
 	put([]byte("no txid"), aerospike.BinMap{"other": 1, fields.BlockIDs.String(): []interface{}{11}})
@@ -275,17 +308,17 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 	require.Equal(t, 4096, progressed)
 
 	require.Equal(t, map[audit.Count]int64{
-		audit.OwnLane:                17, // A, D, E and the created records with a position
+		audit.OwnLane:                21, // A, D, E, G to J and the created records with a position
 		audit.OwnNone:                2,  // B and the unpositioned parent
 		audit.OwnCoinbaseLane:        1,  // C
-		audit.CoverQueued:            16, // A, C and the created records with a position
+		audit.CoverQueued:            20, // A, C, G to J and the created records with a position
 		audit.CoverNoOwn:             2,  // B and the unpositioned parent
 		audit.CoverOffMain:           2,  // D and E
 		audit.ParentsPresent:         8,  // the children with one entry for each distinct parent, inline and external
 		audit.ParentsUncounted:       3,  // A, whose record keeps no inputs, the child whose stored copy is gone, and the body-less child
 		audit.ParentsMissing:         3,  // B and the two parents
 		audit.ParentsNotApplicable:   1,  // C
-		audit.ParentsMalformed:       5,  // D, E, the inline and trimmed children with two entries for one parent, and the one short of a parent
+		audit.ParentsMalformed:       9,  // D, E, G to J, the inline and trimmed children with two entries for one parent, and the one short of a parent
 		audit.ParentsSampleMatch:     4,
 		audit.ParentsSampleWrong:     2,
 		audit.ParentsSampleUnchecked: 2, // the children of a coinbase the store never held and of the unpositioned parent
@@ -302,10 +335,42 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 		audit.PageWithoutOwn:         2,
 		audit.PageInvalidOwn:         1,
 		audit.Unrecognised:           1,
+		audit.BlockIDsUnreadable:     2, // B and D
 	}, tally.Counts)
-	require.Equal(t, map[string]int64{"aerospike master record": 20}, tally.Kinds)
-	require.Equal(t, map[uint8]int64{3: 17, lane.CoinbaseLane: 1}, tally.Lanes)
-	require.Equal(t, int64(12), tally.Faults())
+	require.Equal(t, map[string]int64{"aerospike master record": 24}, tally.Kinds)
+	require.Equal(t, map[uint8]int64{3: 21, lane.CoinbaseLane: 1}, tally.Lanes)
+	require.Equal(t, int64(18), tally.Faults())
+
+	// A point read that fails is counted, and the scan goes on: with a read policy that times out
+	// at once, given or as the client's default for a nil one, no page is compared with its master
+	// and no sampled parent is checked.
+	failing := aerospike.NewPolicy()
+	failing.TotalTimeout = time.Nanosecond
+	failing.MaxRetries = 0
+
+	for _, policyFrom := range []struct {
+		name          string
+		given, client *aerospike.BasePolicy
+	}{{"given", failing, client.DefaultPolicy}, {"client default", nil, failing}} {
+		saved := client.DefaultPolicy
+		client.DefaultPolicy = policyFrom.client
+
+		unread, err := teranode_aerospike.AuditLaneCoverage(ctx, client, namespace, set,
+			audit.NewChain([]audit.Block{{ID: 11, Height: 100, MinedSet: true}}, 0),
+			teranode_aerospike.LaneAuditOptions{Partitions: partitions, Workers: 8, External: blobs, ParentSamples: 100, ReadPolicy: policyFrom.given})
+		client.DefaultPolicy = saved
+		require.NoError(t, err, policyFrom.name)
+
+		for count, want := range map[audit.Count]int64{
+			audit.PageMasterUnread: 4, audit.PageOwnWrong: 0, audit.PageNoMaster: 0,
+			audit.ParentsSampleUnread: 8, audit.ParentsSampleMatch: 0, audit.ParentsSampleWrong: 0, audit.ParentsSampleUnchecked: 0,
+		} {
+			require.Equal(t, want, unread.Counts[count], policyFrom.name+": "+string(count))
+		}
+
+		require.Equal(t, int64(12), unread.Incomplete(), policyFrom.name)
+		require.Contains(t, unread.ReadFailure, "could not read the record", policyFrom.name)
+	}
 
 	// An external transaction the audit cannot read stops it: with no store to read from, and with
 	// a read that fails other than by finding nothing.
@@ -313,9 +378,23 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 		name  string
 		blobs teranode_aerospike.LaneAuditBlobs
 		want  string
-	}{{"none", nil, "no external store"}, {"failing", failingBlobs{}, "could not read external transaction"}} {
-		_, err = teranode_aerospike.AuditLaneCoverage(ctx, client, namespace, set, audit.NewChain(nil, 0),
+	}{
+		{"none", nil, "no external store"},
+		{"failing", failingBlobs{}, "could not read external transaction"},
+		{"failing part way", failingBlobs{partWay: true}, "could not read external transaction"},
+		{"corrupt", failingBlobs{corrupt: true}, ""},
+	} {
+		got, err := teranode_aerospike.AuditLaneCoverage(ctx, client, namespace, set, audit.NewChain(nil, 0),
 			teranode_aerospike.LaneAuditOptions{Partitions: partitions, Workers: 8, External: blobsFor.blobs})
+		if blobsFor.want == "" {
+			// A stored copy the store reports as corrupt is counted as malformed, not a failed read:
+			// every external copy without input references, so more than the run above.
+			require.NoError(t, err, blobsFor.name)
+			require.Greater(t, got.Counts[audit.ParentsMalformed], tally.Counts[audit.ParentsMalformed], blobsFor.name)
+
+			continue
+		}
+
 		require.ErrorContains(t, err, blobsFor.want, blobsFor.name)
 	}
 
@@ -326,10 +405,19 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 	require.NotErrorIs(t, err, context.Canceled, "the worker's own error, not the cancel it caused")
 }
 
-// failingBlobs is an external store whose every read fails.
-type failingBlobs struct{}
+// failingBlobs is an external store whose every read fails: at the open, partWay through the
+// stream, or on a corrupt stored copy.
+type failingBlobs struct{ partWay, corrupt bool }
 
-func (failingBlobs) GetIoReader(context.Context, []byte, fileformat.FileType, ...options.FileOption) (io.ReadCloser, error) {
+func (f failingBlobs) GetIoReader(context.Context, []byte, fileformat.FileType, ...options.FileOption) (io.ReadCloser, error) {
+	if f.corrupt {
+		return nil, errors.NewStorageError("missing or invalid header", errors.NewBlobCorruptError("header unreadable"))
+	}
+
+	if f.partWay {
+		return io.NopCloser(io.MultiReader(bytes.NewReader([]byte{1, 0}), iotest.ErrReader(io.ErrClosedPipe))), nil
+	}
+
 	return nil, errors.NewStorageError("the disk is gone")
 }
 
@@ -450,4 +538,18 @@ func (r laneAuditRowSource) LaneMapRows(_ context.Context, blockID uint32) ([]la
 	}
 
 	return rows, nil
+}
+
+// A scan starts as many workers as it is given, at least one, and no more than its partitions: none
+// for an empty list.
+func TestLaneAuditWorkerCount(t *testing.T) {
+	for _, c := range []struct{ workers, partitions, want int }{
+		{workers: 8, partitions: 4096, want: 8},
+		{workers: 10_000, partitions: 1, want: 1},
+		{workers: 0, partitions: 3, want: 1},
+		{workers: -2, partitions: 3, want: 1},
+		{workers: 8, partitions: 0, want: 0},
+	} {
+		require.Equal(t, c.want, teranode_aerospike.LaneAuditWorkerCount(c.workers, c.partitions), "%+v", c)
+	}
 }

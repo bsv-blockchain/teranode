@@ -254,3 +254,6 @@ func (s *Store) FillLaneRecordForTest(ctx context.Context, rec *aerospike.Record
 
 	return f.report.Counts, nil
 }
+
+// LaneAuditWorkerCount exposes laneAuditWorkerCount, whose result no scan makes observable.
+var LaneAuditWorkerCount = laneAuditWorkerCount

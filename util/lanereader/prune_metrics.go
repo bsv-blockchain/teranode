@@ -39,7 +39,7 @@ func initPruneMetrics() {
 			Namespace: "teranode",
 			Subsystem: "lane_pruner",
 			Name:      "lookups_total",
-			Help:      "Positions the pruner's lane rule looked up in the lane index, by store and what answered (row, floor, none; checkpoint, a spender quick validation stored no record for in a checkpointed block, settled with no lookup)",
+			Help:      "Positions the pruner's lane rule looked up in the lane index, by store and what answered (row, floor, none; unread, a row spilled past the index's budget whose hole data was not in memory (its read queued or failed), judged not_loaded; checkpoint, a spender quick validation stored no record for in a checkpointed block, settled with no lookup)",
 		}, []string{"store", "via"})
 		prometheusLanePrunerReads = promauto.NewCounterVec(prometheus.CounterOpts{
 			Namespace: "teranode",

@@ -516,6 +516,10 @@ func TestLaneConversionScanFor(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, rows, 1, "the row went to the blockchain store the scan was given")
 
+	*f.workers = laneAuditMaxWorkers + 1
+	_, _, err = laneConversionScanFor(c.ctx, ulogger.TestLogger{}, &tSettings, f, func(string) {})
+	require.ErrorContains(t, err, "exceeds the maximum")
+
 	tSettings.UtxoStore.UtxoStore = &url.URL{Scheme: "sqlite"}
 	_, _, err = laneConversionScanFor(c.ctx, ulogger.TestLogger{}, &tSettings, f, func(string) {})
 	require.ErrorContains(t, err, "not sqlite")

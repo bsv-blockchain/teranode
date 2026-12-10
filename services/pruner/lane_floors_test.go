@@ -1,0 +1,745 @@
+package pruner
+
+import (
+	"context"
+	"net/url"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
+	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/settings"
+	blockchainstore "github.com/bsv-blockchain/teranode/stores/blockchain"
+	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
+	"github.com/bsv-blockchain/teranode/test/utils/postgres"
+	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/stretchr/testify/require"
+)
+
+// floorChain is a blockchain store holding a mined chain whose block at height h takes lane 7
+// positions 10h to 10h+9, all but 10h+5 for every h divisible by 50, which stay listed with 1 to 9.
+// Block 10 also takes lane 9 positions 1 to 3. Its retention is 10, so it keeps 200 blocks of floors.
+type floorChain struct {
+	store  blockchainstore.Store
+	client blockchain.ClientI
+	blocks []chainhash.Hash // by height, genesis at 0
+}
+
+func newFloorChain(t testing.TB, height uint32) *floorChain {
+	t.Helper()
+
+	return newFloorChainOn(t, "sqlitememory:///", height, 0)
+}
+
+// newFloorChainOn builds the chain in the store at storeURL, with extraLanes more lanes, 10 and up,
+// each taking what lane 7 takes.
+func newFloorChainOn(t testing.TB, storeURL string, height uint32, extraLanes uint8) *floorChain {
+	t.Helper()
+
+	ctx := context.Background()
+
+	u, err := url.Parse(storeURL)
+	require.NoError(t, err)
+
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.GlobalBlockHeightRetention = 10
+
+	store, err := blockchainsql.New(ulogger.TestLogger{}, u, tSettings)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = store.Close(ctx) })
+
+	client, err := blockchain.NewLocalClient(ulogger.TestLogger{}, tSettings, store, nil, nil)
+	require.NoError(t, err)
+
+	genesis, _, err := store.GetBestBlockHeader(ctx)
+	require.NoError(t, err)
+
+	coinbase, err := bt.NewTxFromString(model.CoinbaseHex)
+	require.NoError(t, err)
+
+	bits, err := model.NewNBitFromString("207fffff")
+	require.NoError(t, err)
+
+	c := &floorChain{store: store, client: client, blocks: []chainhash.Hash{*genesis.Hash()}}
+
+	for h := uint32(1); h <= height; h++ {
+		blk := &model.Block{
+			Header: &model.BlockHeader{
+				Version:        1,
+				Timestamp:      1_729_259_727 + h,
+				Nonce:          h,
+				HashPrevBlock:  &c.blocks[h-1],
+				HashMerkleRoot: &chainhash.Hash{},
+				Bits:           *bits,
+			},
+			Height:           h,
+			CoinbaseTx:       coinbase,
+			TransactionCount: 11,
+		}
+
+		id, _, err := store.StoreBlock(ctx, blk, "")
+		require.NoError(t, err)
+
+		taken := roaring64.New()
+		taken.AddRange(uint64(h)*10, uint64(h)*10+10)
+
+		if h%50 == 0 {
+			taken.Remove(uint64(h)*10 + 5)
+		}
+
+		rows, err := lane.BuildMapRows(7, taken)
+		require.NoError(t, err)
+
+		for l := uint8(10); l < 10+extraLanes; l++ {
+			more, err := lane.BuildMapRows(l, taken)
+			require.NoError(t, err)
+
+			rows = append(rows, more...)
+		}
+
+		if h == 10 {
+			lane9, err := lane.BuildMapRows(9, roaring64.BitmapOf(1, 2, 3))
+			require.NoError(t, err)
+
+			rows = append(rows, lane9...)
+		}
+
+		require.NoError(t, store.InsertLaneMapRows(ctx, uint32(id), rows)) //nolint:gosec // test block IDs are small
+		require.NoError(t, store.SetBlockMinedSet(ctx, blk.Hash(), nil))
+
+		c.blocks = append(c.blocks, *blk.Hash())
+	}
+
+	return c
+}
+
+// sig is the pruner's signal for the block at height.
+func (c *floorChain) sig(height uint32) pruneSignal {
+	return pruneSignal{blockHeight: height, blockHash: c.blocks[height]}
+}
+
+// anchors returns the heights of lane 7's stored floor anchors, newest first.
+func (c *floorChain) anchors(t *testing.T) []uint32 {
+	t.Helper()
+
+	got, err := c.store.LaneFloorAnchors(context.Background(), 0)
+	require.NoError(t, err)
+
+	var heights []uint32
+
+	for _, a := range got {
+		if a.Lane == 7 {
+			heights = append(heights, a.AnchorHeight)
+		}
+	}
+
+	return heights
+}
+
+// floorClient counts the writer's runs, one late-rows read each, and lets a test replace that read
+// and the insert.
+type floorClient struct {
+	blockchain.ClientI
+	runs     atomic.Int32
+	probes   atomic.Int32
+	lateRows func(ctx context.Context) (uint64, error)
+	// moreRows adds rows to what LaneMapRows reads for a block.
+	moreRows func(blockID uint32) []lane.MapRow
+	insert   func(ctx context.Context, anchor *chainhash.Hash, lateRows uint64, floors []lane.Floor) error
+}
+
+func (f *floorClient) LaneLateRows(ctx context.Context) (uint64, error) {
+	f.runs.Add(1)
+
+	if f.lateRows != nil {
+		return f.lateRows(ctx)
+	}
+
+	return f.ClientI.LaneLateRows(ctx)
+}
+
+func (f *floorClient) LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, error) {
+	rows, err := f.ClientI.LaneMapRows(ctx, blockID)
+	if err != nil || f.moreRows == nil {
+		return rows, err
+	}
+
+	return append(rows, f.moreRows(blockID)...), nil
+}
+
+func (f *floorClient) LaneHasRowsAtOrBelow(ctx context.Context, laneNum uint8, maxHeight uint32) (bool, error) {
+	f.probes.Add(1)
+
+	return f.ClientI.LaneHasRowsAtOrBelow(ctx, laneNum, maxHeight)
+}
+
+func (f *floorClient) InsertLaneFloors(ctx context.Context, anchor *chainhash.Hash, lateRows uint64, floors []lane.Floor) error {
+	if f.insert != nil {
+		return f.insert(ctx, anchor, lateRows, floors)
+	}
+
+	return f.ClientI.InsertLaneFloors(ctx, anchor, lateRows, floors)
+}
+
+func newFloorServer(client blockchain.ClientI, migration settings.LaneMigration) *Server {
+	initPrometheusMetrics()
+
+	return &Server{
+		logger:           ulogger.TestLogger{},
+		blockchainClient: client,
+		pruneNotify:      make(chan pruneSignal, 1),
+		blobNotify:       make(chan pruneSignal, 1),
+		laneFloorNotify:  make(chan pruneSignal, 1),
+		settings:         &settings.Settings{UtxoStore: settings.UtxoStoreSettings{LaneMigration: migration}},
+	}
+}
+
+// laneFloorAt reports whether lane has a stored floor anchored at the main-chain block at height.
+func (c *floorChain) laneFloorAt(t *testing.T, laneNum uint8, height uint32) bool {
+	t.Helper()
+
+	_, meta, err := c.store.GetBlockHeader(context.Background(), &c.blocks[height])
+	require.NoError(t, err)
+
+	f, err := c.store.LaneFloor(context.Background(), laneNum, meta.ID)
+	require.NoError(t, err)
+
+	return f != nil
+}
+
+// A run asks about lanes with no floor on the worker's first run and after a late insert, and so
+// rebuilds lane 9 when it has rows and no floor; in steady state it asks nothing.
+func TestLaneFloorWriterAsksAboutFloorlessLanesOnlyWhenOneMayExist(t *testing.T) {
+	ctx := t.Context()
+	c := newFloorChain(t, 300)
+	client := &floorClient{ClientI: c.client}
+
+	newFloorServer(client, settings.LaneMigrationShadow).writeLaneFloors(ctx, c.sig(250))
+	require.True(t, c.laneFloorAt(t, 9, 150))
+
+	// A restart finds lane 9, which has rows, with no floor.
+	_, err := c.store.(*blockchainsql.SQL).GetDB().ExecContext(ctx, "DELETE FROM lane_floor WHERE lane = 9")
+	require.NoError(t, err)
+
+	s := newFloorServer(client, settings.LaneMigrationShadow)
+
+	run := func(height uint32) int32 {
+		client.probes.Store(0)
+		s.writeLaneFloors(ctx, c.sig(height))
+		require.True(t, c.laneFloorAt(t, 9, height-lane.DefaultSettleDepth), "lane 9 stored at height %d", height)
+
+		return client.probes.Load()
+	}
+
+	require.Positive(t, run(251), "the first run asks")
+	require.Zero(t, run(252), "steady state asks nothing")
+
+	// A late insert for a fork block 100 below the top deletes every floor of lane 9 and moves the count.
+	fork := c.forkBlock(t, 100)
+	require.NoError(t, c.store.InsertLaneMapRows(ctx, fork, takesLane(t, 9, 4)))
+
+	floors, err := c.store.NewestLaneFloors(ctx, 300)
+	require.NoError(t, err)
+
+	for _, f := range floors {
+		require.NotEqual(t, uint8(9), f.Lane)
+	}
+
+	require.Positive(t, run(253), "a moved count asks")
+	require.Zero(t, run(254))
+
+	// A run that fails, and fails again, makes the next one ask.
+	client.insert = func(context.Context, *chainhash.Hash, uint64, []lane.Floor) error {
+		return errors.NewServiceError("insert refused")
+	}
+
+	s.writeLaneFloors(ctx, c.sig(255))
+	s.writeLaneFloors(ctx, c.sig(255))
+	require.False(t, s.laneFloorsAsked)
+
+	client.insert = nil
+
+	require.Positive(t, run(256), "a failed run asks next time")
+
+	// A refused lane, here lane 12 with a row too far above position 1, makes no look: its rows would
+	// refuse it again.
+	_, meta, err := c.store.GetBlockHeader(ctx, &c.blocks[157])
+	require.NoError(t, err)
+
+	client.moreRows = func(blockID uint32) []lane.MapRow {
+		if blockID != meta.ID {
+			return nil
+		}
+
+		return takesLane(t, 12, 1<<40)
+	}
+
+	require.Zero(t, run(257))
+
+	client.moreRows = nil
+
+	require.False(t, c.laneFloorAt(t, 12, 157), "lane 12 was refused")
+	require.Zero(t, run(258), "a run after a refused lane makes no look")
+}
+
+// forkBlock stores a block without rows on the main-chain block below height and returns its ID.
+func (c *floorChain) forkBlock(t *testing.T, height uint32) uint32 {
+	t.Helper()
+
+	coinbase, err := bt.NewTxFromString(model.CoinbaseHex)
+	require.NoError(t, err)
+
+	bits, err := model.NewNBitFromString("207fffff")
+	require.NoError(t, err)
+
+	blk := &model.Block{
+		Header: &model.BlockHeader{
+			Version:        1,
+			Timestamp:      1_729_259_727 + height,
+			Nonce:          1_000_000 + height,
+			HashPrevBlock:  &c.blocks[height-1],
+			HashMerkleRoot: &chainhash.Hash{},
+			Bits:           *bits,
+		},
+		Height:           height,
+		CoinbaseTx:       coinbase,
+		TransactionCount: 2,
+	}
+
+	id, _, err := c.store.StoreBlock(context.Background(), blk, "")
+	require.NoError(t, err)
+
+	return uint32(id) //nolint:gosec // test block IDs are small
+}
+
+func takesLane(t *testing.T, laneNum uint8, positions ...uint64) []lane.MapRow {
+	t.Helper()
+
+	rows, err := lane.BuildMapRows(laneNum, roaring64.BitmapOf(positions...))
+	require.NoError(t, err)
+
+	return rows
+}
+
+// A floor is computed on every block, 100 below the tip, for every lane, moved or not; a cycle
+// whose anchor is not above the last stored one computes nothing, a restart computes its block
+// again and stores nothing new, and at off nothing is computed. Floors 200 below a lane's newest go.
+func TestLaneFloorWriterWritesEveryBlock(t *testing.T) {
+	c := newFloorChain(t, 440)
+	client := &floorClient{ClientI: c.client}
+	s := newFloorServer(client, settings.LaneMigrationShadow)
+	ctx := t.Context()
+
+	for _, step := range []struct {
+		tip     uint32
+		runs    int32
+		anchors []uint32
+	}{
+		{tip: 100, runs: 0},
+		{tip: 101, runs: 1, anchors: []uint32{1}},
+		{tip: 101, runs: 1, anchors: []uint32{1}},
+		{tip: 150, runs: 2, anchors: []uint32{50, 1}},
+		{tip: 151, runs: 3, anchors: []uint32{51, 50, 1}},
+		{tip: 120, runs: 3, anchors: []uint32{51, 50, 1}},
+		// A cycle that skips blocks, as the latest-signal channel can, anchors at its own tip, and
+		// the floors more than 200 below it go.
+		{tip: 440, runs: 4, anchors: []uint32{340}},
+	} {
+		s.writeLaneFloors(ctx, c.sig(step.tip))
+		require.Equal(t, step.runs, client.runs.Load(), "runs at tip %d", step.tip)
+		require.Equal(t, step.anchors, c.anchors(t), "anchors at tip %d", step.tip)
+	}
+
+	floor, err := c.store.LaneFloor(ctx, 7, mustID(t, c, 340))
+	require.NoError(t, err)
+	require.Equal(t, uint64(3_410), floor.Position, "block 340 took up to 3,409")
+
+	listedPositions, err := floor.Check()
+	require.NoError(t, err)
+	require.Equal(t, []uint64{1, 2, 3, 4, 5, 6, 7, 8, 9, 505, 1_005, 1_505, 2_005, 2_505, 3_005}, listedPositions.ToArray())
+
+	idle, err := c.store.LaneFloor(ctx, 9, mustID(t, c, 340))
+	require.NoError(t, err)
+	require.NotNil(t, idle, "lane 9 took nothing since block 10 and still gets a floor at every anchor")
+	require.Equal(t, uint64(4), idle.Position)
+
+	// A restart computes its block again, and the store takes the same floors as nothing new.
+	restarted := newFloorServer(client, settings.LaneMigrationShadow)
+	restarted.writeLaneFloors(ctx, c.sig(440))
+	require.Equal(t, int32(5), client.runs.Load())
+	require.True(t, restarted.laneFloorsWritten)
+	require.Equal(t, []uint32{340}, c.anchors(t))
+
+	// At off the writer computes nothing.
+	off := newFloorServer(client, settings.LaneMigrationOff)
+	off.writeLaneFloors(ctx, c.sig(440))
+	require.Equal(t, int32(5), client.runs.Load())
+}
+
+func mustID(t *testing.T, c *floorChain, height uint32) uint32 {
+	t.Helper()
+
+	_, meta, err := c.store.GetBlockHeader(context.Background(), &c.blocks[height])
+	require.NoError(t, err)
+
+	return meta.ID
+}
+
+// A floor run never holds back the deletes: with the run stuck in its first read, three cycles delete.
+// Once it is free, only the newest signal that waited gets a run, so two anchors are stored.
+func TestLaneFloorRunNeverHoldsBackTheDeletes(t *testing.T) {
+	c := newFloorChain(t, 150)
+
+	release := make(chan struct{})
+	started := make(chan struct{}, 4)
+
+	client := &floorClient{ClientI: c.client}
+	client.lateRows = func(ctx context.Context) (uint64, error) {
+		started <- struct{}{}
+		<-release
+
+		return c.client.LaneLateRows(ctx)
+	}
+
+	pruneSvc := &recordingPruner{calls: make(chan uint32, 4)}
+	s := newFloorServer(client, settings.LaneMigrationShadow)
+	s.prunerService = pruneSvc
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	go s.prunerProcessor(ctx)
+	s.startLaneFloorWorker(ctx)
+
+	s.pruneNotify <- c.sig(145)
+	select {
+	case <-started:
+	case <-time.After(10 * time.Second):
+		t.Fatal("no floor run started")
+	}
+	waitForPrune(t, pruneSvc, 145)
+
+	s.pruneNotify <- c.sig(146)
+	waitForPrune(t, pruneSvc, 146)
+	s.pruneNotify <- c.sig(147)
+	waitForPrune(t, pruneSvc, 147)
+	require.Empty(t, c.anchors(t))
+
+	close(release)
+	require.Eventually(t, func() bool {
+		got, err := c.store.LaneFloorAnchors(context.Background(), 0)
+		return err == nil && len(got) > 0 && got[0].AnchorHeight == 47
+	}, 10*time.Second, 10*time.Millisecond)
+	require.Equal(t, []uint32{47, 45}, c.anchors(t))
+	require.Equal(t, int32(2), client.runs.Load())
+}
+
+// Start starts the floor worker, so the service's first cycle stores its floors.
+func TestLaneFloorWorkerStartsWithTheService(t *testing.T) {
+	c := newFloorChain(t, 150)
+	s := newFloorServer(c.client, settings.LaneMigrationShadow)
+	s.settings.Pruner.GRPCListenAddress = "localhost:0"
+
+	ctx, cancel := context.WithCancel(context.Background())
+	s.ctx = ctx
+	ready := make(chan struct{})
+	done := make(chan error, 1)
+
+	go func() { done <- s.Start(ctx, ready) }()
+
+	t.Cleanup(func() {
+		cancel()
+		require.NoError(t, <-done)
+	})
+
+	select {
+	case <-ready:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the service did not start")
+	}
+
+	s.pruneNotify <- c.sig(150)
+	require.Eventually(t, func() bool {
+		got, err := c.store.LaneFloorAnchors(context.Background(), 0)
+		return err == nil && len(got) > 0 && got[0].AnchorHeight == 50
+	}, 10*time.Second, 10*time.Millisecond)
+}
+
+func waitForPrune(t *testing.T, pruneSvc *recordingPruner, height uint32) {
+	t.Helper()
+
+	select {
+	case h := <-pruneSvc.calls:
+		require.Equal(t, height, h)
+	case <-time.After(10 * time.Second):
+		t.Fatalf("the cycle at %d did not delete", height)
+	}
+}
+
+// A write stopped part-way, after some floors of an anchor are stored, is finished by the next
+// run: the stored floors are taken again as nothing new and the rest go in.
+func TestLaneFloorWriterFinishesAWriteStoppedPartWay(t *testing.T) {
+	c := newFloorChain(t, 150)
+	ctx := t.Context()
+
+	client := &floorClient{ClientI: c.client}
+	client.insert = func(ctx context.Context, anchor *chainhash.Hash, lateRows uint64, floors []lane.Floor) error {
+		require.Len(t, floors, 2)
+		require.NoError(t, c.client.InsertLaneFloors(ctx, anchor, lateRows, floors[:1]))
+
+		return errors.NewServiceError("the writer stopped after its first part")
+	}
+
+	s := newFloorServer(client, settings.LaneMigrationShadow)
+	s.writeLaneFloors(ctx, c.sig(150))
+	require.False(t, s.laneFloorsWritten)
+
+	stored, err := c.store.LaneFloorAnchors(ctx, 0)
+	require.NoError(t, err)
+	require.Len(t, stored, 1, "one lane's floor went in before the stop")
+
+	restarted := newFloorServer(c.client, settings.LaneMigrationShadow)
+	restarted.writeLaneFloors(ctx, c.sig(150))
+	require.True(t, restarted.laneFloorsWritten)
+
+	stored, err = c.store.LaneFloorAnchors(ctx, 0)
+	require.NoError(t, err)
+	require.Len(t, stored, 2)
+
+	lane9, err := c.store.LaneFloor(ctx, 9, mustID(t, c, 50))
+	require.NoError(t, err)
+	require.Equal(t, uint64(4), lane9.Position)
+}
+
+// A walk that meets a block whose mined step has not finished stores nothing and is counted, and a
+// run whose context ends stores nothing and is not counted.
+func TestLaneFloorWriterStoresNothingFromAnUnfinishedWalk(t *testing.T) {
+	c := newFloorChain(t, 150)
+	ctx := t.Context()
+
+	require.NoError(t, c.store.ClearBlockMinedSet(ctx, &c.blocks[20]))
+
+	s := newFloorServer(c.client, settings.LaneMigrationShadow)
+	errsBefore := getCounterValue(t, prunerErrors, "lane_floors")
+
+	s.writeLaneFloors(ctx, c.sig(150))
+	require.False(t, s.laneFloorsWritten)
+	require.Empty(t, c.anchors(t))
+	require.Equal(t, errsBefore+1, getCounterValue(t, prunerErrors, "lane_floors"))
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+
+	s.writeLaneFloors(cancelled, c.sig(150))
+	require.False(t, s.laneFloorsWritten)
+	require.Equal(t, errsBefore+1, getCounterValue(t, prunerErrors, "lane_floors"), "a shutdown is not a failure")
+}
+
+// Two writers at one anchor store one set of floors, and neither fails.
+func TestTwoLaneFloorWritersAtOneAnchor(t *testing.T) {
+	c := newFloorChain(t, 150)
+	ctx := t.Context()
+
+	writers := []*Server{newFloorServer(c.client, settings.LaneMigrationShadow), newFloorServer(c.client, settings.LaneMigrationShadow)}
+	errsBefore := getCounterValue(t, prunerErrors, "lane_floors")
+
+	var wg sync.WaitGroup
+
+	for _, w := range writers {
+		wg.Add(1)
+
+		go func() {
+			defer wg.Done()
+
+			w.writeLaneFloors(ctx, c.sig(150))
+		}()
+	}
+
+	wg.Wait()
+
+	require.Equal(t, errsBefore, getCounterValue(t, prunerErrors, "lane_floors"))
+	require.True(t, writers[0].laneFloorsWritten)
+	require.True(t, writers[1].laneFloorsWritten)
+	require.Equal(t, []uint32{50}, c.anchors(t))
+}
+
+// BenchmarkLaneFloorWriter times one floor run with 26 lanes: a block's run from the floor one block
+// below it, and a first run, which walks 1,000 blocks to genesis with no floor stored. It runs on
+// SQLite in memory and on Postgres, through a local client.
+func BenchmarkLaneFloorWriter(b *testing.B) {
+	stores := map[string]func(b *testing.B) string{
+		"sqlite": func(*testing.B) string { return "sqlitememory:///" },
+		"postgres": func(b *testing.B) string {
+			connStr, teardown, err := postgres.SetupTestPostgresContainer()
+			if err != nil {
+				b.Skipf("PostgreSQL container not available: %v", err)
+			}
+
+			b.Cleanup(func() { _ = teardown() })
+
+			return connStr
+		},
+	}
+
+	for engine, storeURL := range stores {
+		b.Run(engine+"/per block, keep window full", func(b *testing.B) {
+			// Floors at every anchor from 1 to 300 keep the 200-block window full, as on a live node.
+			from := uint32(400)
+			c := newFloorChainOn(b, storeURL(b), from+uint32(b.N), 25) //nolint:gosec // b.N is small
+			s := newFloorServer(c.client, settings.LaneMigrationShadow)
+
+			for tip := uint32(101); tip <= from; tip++ {
+				s.writeLaneFloors(b.Context(), c.sig(tip))
+			}
+
+			b.ResetTimer()
+
+			for i := range b.N {
+				s.writeLaneFloors(b.Context(), c.sig(from+1+uint32(i))) //nolint:gosec // b.N is small
+
+				if !s.laneFloorsWritten || s.laneFloorsAnchor != from+1+uint32(i)-lane.DefaultSettleDepth { //nolint:gosec // b.N is small
+					b.Fatal("no floors written")
+				}
+			}
+		})
+
+		b.Run(engine+"/first run, 1,000 blocks", func(b *testing.B) {
+			c := newFloorChainOn(b, storeURL(b), 1_100, 25)
+
+			b.ResetTimer()
+
+			for range b.N {
+				b.StopTimer()
+				_, err := c.store.(*blockchainsql.SQL).GetDB().ExecContext(b.Context(), "DELETE FROM lane_floor")
+				require.NoError(b, err)
+				b.StartTimer()
+
+				s := newFloorServer(c.client, settings.LaneMigrationShadow)
+				s.writeLaneFloors(b.Context(), c.sig(1_100))
+
+				if !s.laneFloorsWritten {
+					b.Fatal("no floors written")
+				}
+			}
+		})
+	}
+}
+
+// stallingClient answers no call until its context ends.
+type stallingClient struct {
+	blockchain.ClientI
+}
+
+// stall waits for the context to end and returns its error with T's zero value.
+func stall[T any](ctx context.Context) (T, error) {
+	<-ctx.Done()
+
+	var zero T
+
+	return zero, ctx.Err()
+}
+
+func (stallingClient) GetBlockHeader(ctx context.Context, _ *chainhash.Hash) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
+	_, err := stall[struct{}](ctx)
+	return nil, nil, err
+}
+
+func (stallingClient) GetBlockHeaders(ctx context.Context, _ *chainhash.Hash, _ uint64) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error) {
+	_, err := stall[struct{}](ctx)
+	return nil, nil, err
+}
+
+func (stallingClient) GetBlockByID(ctx context.Context, _ uint64) (*model.Block, error) {
+	return stall[*model.Block](ctx)
+}
+
+func (stallingClient) CheckBlockIsAncestorOfBlock(ctx context.Context, _ []uint32, _ *chainhash.Hash) (bool, error) {
+	return stall[bool](ctx)
+}
+
+func (stallingClient) LaneMapRows(ctx context.Context, _ uint32) ([]lane.MapRow, error) {
+	return stall[[]lane.MapRow](ctx)
+}
+
+func (stallingClient) LaneMapRowsEndingAboveFloors(ctx context.Context, _ []lane.RowsAbove) ([]lane.BlockMapRow, error) {
+	return stall[[]lane.BlockMapRow](ctx)
+}
+
+func (stallingClient) NewestLaneFloors(ctx context.Context, _ uint32) ([]lane.StoredFloor, error) {
+	return stall[[]lane.StoredFloor](ctx)
+}
+
+func (stallingClient) LaneFloorAnchors(ctx context.Context, _ uint32) ([]lane.FloorAnchor, error) {
+	return stall[[]lane.FloorAnchor](ctx)
+}
+
+func (stallingClient) LaneFloor(ctx context.Context, _ uint8, _ uint32) (*lane.StoredFloor, error) {
+	return stall[*lane.StoredFloor](ctx)
+}
+
+func (stallingClient) LaneHasRowsAtOrBelow(ctx context.Context, _ uint8, _ uint32) (bool, error) {
+	return stall[bool](ctx)
+}
+
+func (stallingClient) LaneLateRows(ctx context.Context) (uint64, error) {
+	return stall[uint64](ctx)
+}
+
+func (stallingClient) InsertLaneFloors(ctx context.Context, _ *chainhash.Hash, _ uint64, _ []lane.Floor) error {
+	_, err := stall[struct{}](ctx)
+	return err
+}
+
+// Every call the floor run makes gives up after laneFloorCallTimeout, so a stalled blockchain service
+// frees the floor worker for the next signal whichever call it stalls.
+func TestLaneFloorRunCallsGiveUpOnAStalledService(t *testing.T) {
+	laneFloorCallTimeout = 50 * time.Millisecond
+
+	t.Cleanup(func() { laneFloorCallTimeout = time.Minute })
+
+	b := boundedFloorClient{stallingClient{}}
+	hash := &chainhash.Hash{}
+
+	for name, call := range map[string]func(ctx context.Context) error{
+		"GetBlockHeader":  func(ctx context.Context) error { _, _, err := b.GetBlockHeader(ctx, hash); return err },
+		"GetBlockHeaders": func(ctx context.Context) error { _, _, err := b.GetBlockHeaders(ctx, hash, 1); return err },
+		"GetBlockByID":    func(ctx context.Context) error { _, err := b.GetBlockByID(ctx, 1); return err },
+		"CheckBlockIsAncestorOfBlock": func(ctx context.Context) error {
+			_, err := b.CheckBlockIsAncestorOfBlock(ctx, []uint32{1}, hash)
+			return err
+		},
+		"LaneMapRows": func(ctx context.Context) error { _, err := b.LaneMapRows(ctx, 1); return err },
+		"LaneMapRowsEndingAboveFloors": func(ctx context.Context) error {
+			_, err := b.LaneMapRowsEndingAboveFloors(ctx, []lane.RowsAbove{{Lane: 7}})
+			return err
+		},
+		"NewestLaneFloors": func(ctx context.Context) error { _, err := b.NewestLaneFloors(ctx, 1); return err },
+		"LaneFloorAnchors": func(ctx context.Context) error { _, err := b.LaneFloorAnchors(ctx, 0); return err },
+		"LaneFloor":        func(ctx context.Context) error { _, err := b.LaneFloor(ctx, 7, 1); return err },
+		"LaneLateRows":     func(ctx context.Context) error { _, err := b.LaneLateRows(ctx); return err },
+		"LaneHasRowsAtOrBelow": func(ctx context.Context) error {
+			_, err := b.LaneHasRowsAtOrBelow(ctx, 7, 1)
+			return err
+		},
+		"InsertLaneFloors": func(ctx context.Context) error { return b.InsertLaneFloors(ctx, hash, 0, nil) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+
+			start := time.Now()
+
+			require.ErrorIs(t, call(ctx), context.DeadlineExceeded)
+			require.NoError(t, ctx.Err(), "the call's own deadline ended it, not the test's")
+			require.Less(t, time.Since(start), 2*time.Second, "the call waited past laneFloorCallTimeout")
+		})
+	}
+}

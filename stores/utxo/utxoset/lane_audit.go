@@ -299,7 +299,7 @@ func countParents(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tally, s
 
 	decoded, err := subtree.NewTxInpointsFromBytes(inpoints)
 	if err != nil {
-		return "", errors.NewStorageError("[utxoset] read the tx_inpoints of %x", txid, err)
+		return audit.ParentsMalformed, nil
 	}
 
 	parents := decoded.GetParentTxHashes()
@@ -309,12 +309,18 @@ func countParents(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tally, s
 		return result, nil
 	}
 
-	sample, err := audit.JudgeParentSample(entries, func(i int) ([]uint64, error) {
+	sample, err := audit.JudgeParentSample(tally, entries, func(i int) ([]uint64, error) {
 		var held []int64
 
 		txid := parents[i][:]
 		if err := pool.QueryRow(ctx, laneAuditOwnPositionsSQL, txid, LeafFor(txid), Pack(txid, 0), Pack(txid, ^uint32(0))).Scan(&held); err != nil {
-			return nil, errors.NewStorageError("[utxoset] read the position of parent %s", parents[i], err)
+			failed := errors.NewStorageError("[utxoset] read the position of parent %s", parents[i], err)
+			if ctx.Err() != nil {
+				return nil, failed
+			}
+
+			// Counted, as the Aerospike audit counts it, so one lock timeout does not end the run.
+			return nil, &audit.ReadError{Err: failed}
 		}
 
 		positions := make([]uint64, len(held))
@@ -326,6 +332,12 @@ func countParents(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tally, s
 	})
 	if err != nil {
 		return "", err
+	}
+
+	if sample == audit.ParentsSampleUnread {
+		// A lookup that timed out may be queued behind a lock request that waits on this scan's own
+		// table lock, so no later record is sampled: each would wait out the same 10 seconds.
+		samples.Stop()
 	}
 
 	tally.Inc(sample, 1)

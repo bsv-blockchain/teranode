@@ -36,6 +36,14 @@ type StoredFloor struct {
 	AnchorHash    chainhash.Hash
 }
 
+// RowsAbove asks for a lane's map rows whose range ends above Above, from blocks at MaxHeight or
+// below: a floor's position minus one and its anchor's height, as a floor calculation reads them.
+type RowsAbove struct {
+	Lane      uint8
+	Above     uint64
+	MaxHeight uint32
+}
+
 // FloorAnchor names a stored floor by its lane and anchor block, without the floor itself. A reader
 // picks each lane's floor from these, then reads that one floor with its listed positions.
 type FloorAnchor struct {
