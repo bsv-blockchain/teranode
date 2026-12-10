@@ -3,6 +3,7 @@ package aerospike
 import (
 	"context"
 	"encoding/binary"
+	"slices"
 	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
@@ -351,9 +352,9 @@ func (s *Store) FinishUnfinished(ctx context.Context, txids []chainhash.Hash) []
 			case recErr == nil && batchErr == nil:
 			case recErr != nil && recErr.Matches(types.FILTERED_OUT):
 				// Already finished, or conflicting and being settled.
-				if _, conflicting, readErr := s.readSettleState(txids[k]); readErr != nil {
+				if state, readErr := s.readSettleState(txids[k]); readErr != nil {
 					errs[k] = readErr
-				} else if conflicting {
+				} else if state.conflicting {
 					errs[k] = errors.NewTxConflictingError("[FinishUnfinished] %s is conflicting", txids[k])
 				}
 			case recErr != nil && recErr.Matches(types.KEY_NOT_FOUND_ERROR):
@@ -428,18 +429,22 @@ func (s *Store) FinishFoundUnfinished(ctx context.Context, _ *bt.Tx, txid chainh
 //     does; a settle carried on repeats that;
 //  2. the reversal of every spend tx owns, under the unspend's ownership check, so the conflicting
 //     record owns no output, as on main;
-//  3. the clear of the creating bin, filtered on the conflicting flag.
+//  3. the clear of the creating bin, filtered on the record being unfinished and conflicting.
 //
 // settled is false when the record is finished and not conflicting: another writer finished it
-// first. A record another kind of create holds (UnfinishedRecordFits) is not settled either.
+// first. A record another kind of create holds answers ErrTxCreating and is left as it is.
 func (s *Store) SettleUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash.Hash) (settled bool, err error) {
-	creating, conflicting, err := s.readSettleState(txid)
+	state, err := s.readSettleState(txid)
 	if err != nil {
 		return false, err
 	}
 
-	if !creating {
-		return conflicting, nil
+	if !state.creating {
+		return state.conflicting, nil
+	}
+
+	if !state.listShape {
+		return false, errNotListRecord(txid)
 	}
 
 	// The spends to give back are built first, so a transaction they cannot be built for is never marked.
@@ -448,25 +453,9 @@ func (s *Store) SettleUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash.
 		return false, err
 	}
 
-	if !conflicting {
-		marked, err := s.markUnfinishedConflicting(ctx, txid)
-		if err != nil {
-			return false, err
-		}
-
-		if !marked {
-			if creating, conflicting, err = s.readSettleState(txid); err != nil {
-				return false, err
-			}
-
-			if !creating {
-				return conflicting, nil
-			}
-
-			if !conflicting {
-				return false, errors.NewProcessingError("[SettleUnfinished] %s holds the creating bin of another kind of create", txid)
-			}
-		}
+	held, conflicting, err := s.fenceUnfinished(ctx, txid, state)
+	if err != nil || !held {
+		return conflicting, err
 	}
 
 	if err := s.settleStep(txid, 1); err != nil {
@@ -493,26 +482,254 @@ func (s *Store) SettleUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash.
 	return true, nil
 }
 
-// readSettleState reads whether txid's record holds the creating bin and the conflicting flag.
-func (s *Store) readSettleState(txid chainhash.Hash) (creating, conflicting bool, err error) {
-	key, aErr := aerospike.NewKey(s.namespace, s.setName, txid[:])
-	if aErr != nil {
-		return false, false, errors.NewProcessingError("[SettleUnfinished] key for %s", txid, aErr)
+// ReleaseUnfinished implements utxo.UnfinishedListWriter. It ends where main ends for a refused
+// transaction, with no record and no spends, in five writes. Each leaves a state the next call
+// carries on from:
+//  1. the conflicting mark, filtered on the record still being unfinished, as SettleUnfinished's
+//     first write. A finish refuses the record from here;
+//  2. the release of every unfinished record that spends one of its outputs (a claim);
+//  3. the reversal of every spend tx owns, under the unspend's ownership check;
+//  4. the removal of tx from its parents' conflicting children, where a settle carried on may have
+//     added it;
+//  5. the delete, filtered on the record being unfinished and conflicting.
+//
+// released is false when the record is finished: another writer finished it first, or a settle
+// did. A record another kind of create holds answers ErrTxCreating and is left as it is.
+func (s *Store) ReleaseUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash.Hash) (released bool, err error) {
+	return s.releaseUnfinished(ctx, tx, txid, nil)
+}
+
+// releaseUnfinished is ReleaseUnfinished for txid, a child of the record parent is releasing, when
+// parent is set. Its claims on parent are not given back: they go with parent's record, and until
+// then they are how a release carried on after a stop finds txid again.
+func (s *Store) releaseUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash.Hash, parent *chainhash.Hash) (released bool, err error) {
+	state, err := s.readSettleState(txid)
+
+	switch {
+	case errors.Is(err, errors.ErrTxNotFound):
+		return true, nil
+	case err != nil:
+		return false, err
+	case !state.creating:
+		return false, nil
+	case !state.listShape:
+		return false, errNotListRecord(txid)
 	}
 
-	rec, aErr := s.client.Get(util.GetAerospikeReadPolicy(s.settings), key, fields.Creating.String(), fields.Conflicting.String())
-	if aErr != nil {
-		if aErr.Matches(types.KEY_NOT_FOUND_ERROR) {
-			return false, false, errors.NewTxNotFoundError("[SettleUnfinished] %s has no record", txid)
+	spends, err := s.settleSpends(tx)
+	if err != nil {
+		return false, err
+	}
+
+	if parent != nil {
+		spends = slices.DeleteFunc(spends, func(sp *utxo.Spend) bool { return sp.TxID.IsEqual(parent) })
+	}
+
+	held, _, err := s.fenceUnfinished(ctx, txid, state)
+	if err != nil || !held {
+		return false, err
+	}
+
+	if err := s.settleStep(txid, 1); err != nil {
+		return false, err
+	}
+
+	if err := s.releaseChildren(ctx, txid); err != nil {
+		return false, err
+	}
+
+	if err := s.settleStep(txid, 2); err != nil {
+		return false, err
+	}
+
+	if err := s.giveBackSpends(ctx, spends, txid); err != nil {
+		return false, err
+	}
+
+	if err := s.settleStep(txid, 3); err != nil {
+		return false, err
+	}
+
+	if err := s.RemoveFromConflictingChildren(ctx, parentRemovals(tx, &txid)); err != nil {
+		return false, err
+	}
+
+	if err := s.settleStep(txid, 4); err != nil {
+		return false, err
+	}
+
+	if err := s.deleteReleased(ctx, txid); err != nil {
+		return false, err
+	}
+
+	return true, nil
+}
+
+// errNotListRecord is the answer for a record whose creating bin another kind of create holds: a
+// multi-record or external create, never written unfinished.
+func errNotListRecord(txid chainhash.Hash) error {
+	return errors.NewTxCreatingError("[SettleUnfinished] %s holds the creating bin of another kind of create", txid)
+}
+
+// fenceUnfinished marks txid's unfinished record conflicting unless it already is, so no finish
+// lands from here. held is false when another writer finished the record first; conflicting then
+// says whether it is conflicting.
+func (s *Store) fenceUnfinished(ctx context.Context, txid chainhash.Hash, state settleState) (held, conflicting bool, err error) {
+	if state.conflicting {
+		return true, true, nil
+	}
+
+	marked, err := s.markUnfinishedConflicting(ctx, txid)
+	if err != nil {
+		return false, false, err
+	}
+
+	if marked {
+		return true, true, nil
+	}
+
+	if state, err = s.readSettleState(txid); err != nil {
+		return false, false, err
+	}
+
+	if !state.creating {
+		return false, state.conflicting, nil
+	}
+
+	return false, false, errors.NewProcessingError("[SettleUnfinished] %s changed while it was settled", txid)
+}
+
+// releaseChildren is step 2 of ReleaseUnfinished: it releases each record that spends an output of
+// txid's record. A spend refuses an unfinished record, so each is a list child's claim, and the child
+// is unfinished too; a finished one stops the release.
+func (s *Store) releaseChildren(ctx context.Context, txid chainhash.Hash) error {
+	parent, err := s.Get(ctx, &txid, fields.Utxos)
+	if err != nil {
+		return errors.NewStorageError("[ReleaseUnfinished] reading the spenders of %s failed", txid, err)
+	}
+
+	seen := make(map[chainhash.Hash]struct{})
+
+	for _, sd := range parent.SpendingDatas {
+		if sd == nil || sd.TxID == nil {
+			continue
 		}
 
-		return false, false, errors.NewStorageError("[SettleUnfinished] reading %s failed", txid, aErr)
+		if _, ok := seen[*sd.TxID]; ok {
+			continue
+		}
+
+		seen[*sd.TxID] = struct{}{}
+
+		child, err := s.Get(ctx, sd.TxID, fields.Tx)
+		if errors.Is(err, errors.ErrTxNotFound) {
+			continue
+		}
+
+		if err != nil {
+			return errors.NewStorageError("[ReleaseUnfinished] reading %s, a spender of %s, failed", sd.TxID, txid, err)
+		}
+
+		if child.Tx == nil {
+			return errors.NewProcessingError("[ReleaseUnfinished] %s, a spender of %s, has no body", sd.TxID, txid)
+		}
+
+		released, err := s.releaseUnfinished(ctx, child.Tx, *sd.TxID, &txid)
+		if err != nil {
+			return err
+		}
+
+		if !released {
+			return errors.NewProcessingError("[ReleaseUnfinished] %s is spent by %s, which is finished", txid, sd.TxID)
+		}
 	}
 
-	creating, _ = rec.Bins[fields.Creating.String()].(bool)
-	conflicting, _ = rec.Bins[fields.Conflicting.String()].(bool)
+	return nil
+}
 
-	return creating, conflicting, nil
+// parentRemovals lists txid's entry in the conflicting children of each of tx's parents.
+func parentRemovals(tx *bt.Tx, txid *chainhash.Hash) []utxo.ConflictingChildRemoval {
+	seen := make(map[chainhash.Hash]struct{}, len(tx.Inputs))
+	removals := make([]utxo.ConflictingChildRemoval, 0, len(tx.Inputs))
+
+	for _, input := range tx.Inputs {
+		parent := *input.PreviousTxIDChainHash()
+		if _, ok := seen[parent]; ok {
+			continue
+		}
+
+		seen[parent] = struct{}{}
+		removals = append(removals, utxo.ConflictingChildRemoval{ParentHash: &parent, ChildHash: txid})
+	}
+
+	return removals
+}
+
+// deleteReleased is step 5 of ReleaseUnfinished: the delete of txid's record, filtered on it being
+// unfinished and conflicting. A record already gone is done.
+func (s *Store) deleteReleased(ctx context.Context, txid chainhash.Hash) error {
+	// An Aerospike write takes no context, so the deadline is checked here.
+	if err := ctx.Err(); err != nil {
+		return errors.NewStorageError("[ReleaseUnfinished] deleting %s stopped", txid, err)
+	}
+
+	key, aErr := aerospike.NewKey(s.namespace, s.setName, txid[:])
+	if aErr != nil {
+		return errors.NewProcessingError("[ReleaseUnfinished] key for %s", txid, aErr)
+	}
+
+	policy := util.GetAerospikeWritePolicy(s.settings, 0)
+	policy.FilterExpression = settledFilter()
+	boundTimeouts(ctx, &policy.BasePolicy)
+
+	_, aErr = s.client.Delete(policy, key)
+
+	switch {
+	case aErr == nil, aErr.Matches(types.KEY_NOT_FOUND_ERROR):
+		return nil
+	case aErr.Matches(types.FILTERED_OUT):
+		return errors.NewProcessingError("[ReleaseUnfinished] %s changed while it was released", txid)
+	default:
+		return errors.NewStorageError("[ReleaseUnfinished] deleting %s failed", txid, aErr)
+	}
+}
+
+// settledFilter matches an unfinished record (unfinishedFilter) marked conflicting.
+func settledFilter() *aerospike.Expression {
+	return aerospike.ExpAnd(unfinishedFilter(), aerospike.ExpEq(aerospike.ExpBoolBin(fields.Conflicting.String()), aerospike.ExpBoolVal(true)))
+}
+
+// settleState is what a settle reads of a record before it writes.
+type settleState struct {
+	creating, conflicting bool
+	// listShape: a single inline record, the only kind CreateUnfinished writes (unfinishedShape).
+	listShape bool
+}
+
+// readSettleState reads txid's creating bin, conflicting flag and record shape.
+func (s *Store) readSettleState(txid chainhash.Hash) (settleState, error) {
+	key, aErr := aerospike.NewKey(s.namespace, s.setName, txid[:])
+	if aErr != nil {
+		return settleState{}, errors.NewProcessingError("[SettleUnfinished] key for %s", txid, aErr)
+	}
+
+	rec, aErr := s.client.Get(util.GetAerospikeReadPolicy(s.settings), key, fields.Creating.String(), fields.Conflicting.String(),
+		fields.TotalExtraRecs.String(), fields.External.String())
+	if aErr != nil {
+		if aErr.Matches(types.KEY_NOT_FOUND_ERROR) {
+			return settleState{}, errors.NewTxNotFoundError("[SettleUnfinished] %s has no record", txid)
+		}
+
+		return settleState{}, errors.NewStorageError("[SettleUnfinished] reading %s failed", txid, aErr)
+	}
+
+	var state settleState
+
+	state.creating, _ = rec.Bins[fields.Creating.String()].(bool)
+	state.conflicting, _ = rec.Bins[fields.Conflicting.String()].(bool)
+	state.listShape = unfinishedShape(rec.Bins)
+
+	return state, nil
 }
 
 // markUnfinishedConflicting is step 1 of SettleUnfinished: SetConflicting's script for one record,
@@ -601,10 +818,7 @@ func (s *Store) clearSettledCreating(ctx context.Context, txid chainhash.Hash) e
 
 	policy := util.GetAerospikeWritePolicy(s.settings, 0)
 	policy.RecordExistsAction = aerospike.UPDATE_ONLY
-	policy.FilterExpression = aerospike.ExpAnd(
-		aerospike.ExpBinExists(fields.Creating.String()),
-		aerospike.ExpEq(aerospike.ExpBoolBin(fields.Conflicting.String()), aerospike.ExpBoolVal(true)),
-	)
+	policy.FilterExpression = settledFilter()
 	boundTimeouts(ctx, &policy.BasePolicy)
 
 	aErr = s.client.PutBins(policy, key, aerospike.NewBin(fields.Creating.String(), nil))
@@ -613,12 +827,12 @@ func (s *Store) clearSettledCreating(ctx context.Context, txid chainhash.Hash) e
 	case aErr == nil:
 		return nil
 	case aErr.Matches(types.FILTERED_OUT):
-		creating, conflicting, err := s.readSettleState(txid)
+		state, err := s.readSettleState(txid)
 		if err != nil {
 			return err
 		}
 
-		if creating || !conflicting {
+		if state.creating || !state.conflicting {
 			return errors.NewProcessingError("[SettleUnfinished] %s changed while it was settled", txid)
 		}
 

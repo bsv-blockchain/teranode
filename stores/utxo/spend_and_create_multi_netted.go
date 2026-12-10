@@ -56,8 +56,15 @@ type UnfinishedListWriter interface {
 	// SettleUnfinished settles tx's unfinished record as conflicting, as main creates a block's
 	// double spend: it marks the record conflicting while it is still unfinished, reverses every
 	// spend tx owns, and clears the creating bin. A finish refuses a conflicting record. settled is
-	// false when the record is finished and not conflicting: another writer finished it first.
+	// false when the record is finished and not conflicting: another writer finished it first. A
+	// record another kind of create holds answers ErrTxCreating.
 	SettleUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash.Hash) (settled bool, err error)
+	// ReleaseUnfinished deletes tx's unfinished record after reversing every spend it owns, as main
+	// leaves a transaction refused for anything but a double spend: with no record. It marks the
+	// record conflicting first, so no finish lands, and releases each unfinished record that spends
+	// one of its outputs. released is false when the record is finished. A record another kind of
+	// create holds answers ErrTxCreating.
+	ReleaseUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash.Hash) (released bool, err error)
 }
 
 // asUnfinishedListWriter returns s as an UnfinishedListWriter that nets lists above the checkpoint.
@@ -631,15 +638,26 @@ func nettedStopped(ctx context.Context, lanes *listLanes, role []uint8, results 
 
 // SettleRefusedUnfinished settles tx's unfinished record as conflicting after a spend of it was
 // refused by a double spend, as the validator creates any block transaction whose spend is refused
-// that way. A half-written spender counts as a spender, as on main. It reports false, with no error,
-// when the store writes no unfinished records.
+// that way. A half-written spender counts as a spender, as on main. A store that writes no
+// unfinished records answers ErrTxCreating, as for a record another kind of create holds.
 func SettleRefusedUnfinished(ctx context.Context, s Store, tx *bt.Tx) (bool, error) {
 	w, ok := As[UnfinishedListWriter](s)
 	if !ok {
-		return false, nil
+		return false, errors.NewTxCreatingError("%s holds a creating bin of a store that writes no unfinished record", tx.TxIDChainHash())
 	}
 
 	return w.SettleUnfinished(ctx, tx, *tx.TxIDChainHash())
+}
+
+// ReleaseRefusedUnfinished releases tx's unfinished record (UnfinishedListWriter.ReleaseUnfinished).
+// A store that writes no unfinished record has none to release.
+func ReleaseRefusedUnfinished(ctx context.Context, s Store, tx *bt.Tx) (bool, error) {
+	w, ok := As[UnfinishedListWriter](s)
+	if !ok {
+		return true, nil
+	}
+
+	return w.ReleaseUnfinished(ctx, tx, *tx.TxIDChainHash())
 }
 
 func anyInput(inputs []bool) bool {
