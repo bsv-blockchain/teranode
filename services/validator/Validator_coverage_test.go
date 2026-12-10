@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/txmetacache"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	teranode_aerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	storelogger "github.com/bsv-blockchain/teranode/stores/utxo/logger"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
@@ -26,6 +28,7 @@ import (
 	utxotests "github.com/bsv-blockchain/teranode/stores/utxo/tests"
 	"github.com/bsv-blockchain/teranode/test/utils/transactions"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/kafka"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
@@ -1730,5 +1733,159 @@ func TestValidator_ImmatureRefusalReleasesTheUnfinishedRecord(t *testing.T) {
 		resp, err := db.GetSpend(ctx, &utxo.Spend{TxID: parent.TxIDChainHash(), Vout: 0})
 		require.NoError(t, err)
 		require.Nil(t, resp.SpendingData, "%s:0 is spent", parent.TxIDChainHash())
+	}
+}
+
+// hookedListStore runs before once, ahead of a netted list's first claim or outside spend.
+type hookedListStore struct {
+	*teranode_aerospike.Store
+	once   sync.Once
+	before func()
+}
+
+func (s *hookedListStore) WriteClaims(ctx context.Context, parents []*bt.Tx, claims [][]utxo.PrefilledSpend, blockHeight uint32, ignoreLocked bool) []error {
+	s.once.Do(s.before)
+
+	return s.Store.WriteClaims(ctx, parents, claims, blockHeight, ignoreLocked)
+}
+
+func (s *hookedListStore) SpendInputs(ctx context.Context, tx *bt.Tx, blockHeight uint32, lanePos uint64, inputs []bool, flags utxo.IgnoreFlags) ([]*utxo.Spend, error) {
+	s.once.Do(s.before)
+
+	return s.Store.SpendInputs(ctx, tx, blockHeight, lanePos, inputs, flags)
+}
+
+// A release that deletes T before its list's outside spends land leaves them naming a missing record;
+// the list's finish of T then fails, and the fallback creates T or reverses them. While P is
+// unfinished the validator refuses T as a missing parent, so no release races a claim on P.
+func TestValidator_ReleaseBeforeTheListsLateWrites(t *testing.T) {
+	server := startAerospikeTestServer(t)
+	ctx := context.Background()
+
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.NettedListWrite = true
+	tSettings.BlockAssembly.Disabled = true
+
+	const immatureHeight, maturedHeight = 1000, 1400
+
+	for k, tc := range []struct {
+		name   string
+		frozen bool // T also spends a frozen output, so the fallback is refused again
+		chain  bool // P spends Q in the list, so P is unfinished when the validator meets T
+	}{
+		{name: "an outside spend, then T created at a matured height"},
+		{name: "an outside spend, then T refused again at a frozen input", frozen: true},
+		{name: "an unfinished parent refuses the release, then T created at a matured height", chain: true},
+		{name: "an unfinished parent refuses the release, then T refused again at a frozen input", frozen: true, chain: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := server.store(t, tSettings, fmt.Sprintf("laterelease%d", k))
+			require.NoError(t, db.SetBlockState(immatureHeight, 1_000_000_000))
+
+			privateKey, publicKey := bec.PrivateKeyFromBytes([]byte("THIS_IS_A_DETERMINISTIC_PRIVATE_KEY"))
+			coinbaseTx := transactions.Create(t, transactions.WithCoinbaseData(100, "/Test miner/"), transactions.WithP2PKHOutputs(3, 10e8, publicKey))
+			immature := transactions.Create(t, transactions.WithCoinbaseData(immatureHeight, "/immature/"), transactions.WithP2PKHOutputs(1, 50e8, publicKey))
+
+			coins := make([]*bt.Tx, 3)
+			for i := range coins {
+				coins[i] = transactions.Create(t, transactions.WithPrivateKey(privateKey), transactions.WithInput(coinbaseTx, uint32(i)), transactions.WithP2PKHOutputs(1, 5e8, publicKey)) //nolint:gosec // test data
+				_, err := db.Create(ctx, coins[i], immatureHeight-1)
+				require.NoError(t, err)
+			}
+
+			_, _, err := db.SpendAndCreate(ctx, immature, immatureHeight, utxo.WithSetCoinbase(true), utxo.WithCreateOnly())
+			require.NoError(t, err)
+
+			list := make([]*bt.Tx, 0, 3)
+			parentOfP := coins[0]
+
+			if tc.chain {
+				q := transactions.Create(t, transactions.WithPrivateKey(privateKey), transactions.WithInput(coins[0], 0), transactions.WithP2PKHOutputs(1, 4e8, publicKey))
+				list = append(list, q)
+				parentOfP = q
+			}
+
+			p := transactions.Create(t, transactions.WithPrivateKey(privateKey), transactions.WithInput(parentOfP, 0), transactions.WithP2PKHOutputs(1, 3e8, publicKey))
+			txOptions := []transactions.TxOption{transactions.WithPrivateKey(privateKey), transactions.WithInput(p, 0), transactions.WithInput(coins[1], 0),
+				transactions.WithInput(immature, 0)}
+			hookHeight := uint32(immatureHeight)
+
+			if tc.frozen {
+				hash, hashErr := util.UTXOHashFromOutput(coins[2].TxIDChainHash(), coins[2].Outputs[0], 0)
+				require.NoError(t, hashErr)
+				require.NoError(t, db.FreezeUTXOs(ctx, []*utxo.Spend{{TxID: coins[2].TxIDChainHash(), Vout: 0, UTXOHash: hash}}, tSettings))
+
+				txOptions = append(txOptions, transactions.WithInput(coins[2], 0))
+				hookHeight = maturedHeight
+			}
+
+			tx := transactions.Create(t, append(txOptions, transactions.WithP2PKHOutputs(1, 50e8, publicKey))...)
+			list = append(list, p, tx)
+
+			v, err := New(ctx, ulogger.TestLogger{}, tSettings, storelogger.New(ctx, ulogger.TestLogger{}, db), nil, nil, nil, nil, nil)
+			require.NoError(t, err)
+
+			options := ProcessOptions(WithCreateConflicting(true), WithInBlock(true), WithIgnoreLocked(true))
+
+			var hookErr, releasedErr error
+
+			hooked := &hookedListStore{Store: db}
+			hooked.before = func() {
+				_, hookErr = v.(*Validator).ValidateWithOptions(ctx, tx, hookHeight, options)
+				_, releasedErr = db.Get(ctx, tx.TxIDChainHash(), fields.Fee)
+			}
+
+			results, err := utxo.DefaultSpendAndCreateMulti(ctx, hooked, utxo.SpendAndCreateMultiWidthsFor(tSettings), list, maturedHeight, utxo.WithIgnoreLocked(true))
+			require.NoError(t, err)
+
+			if tc.chain {
+				require.True(t, errors.Is(hookErr, errors.ErrTxMissingParent), "%v", hookErr)
+				require.NoError(t, releasedErr, "T was released while its parent was unfinished")
+			} else {
+				require.Error(t, hookErr)
+				require.True(t, errors.Is(releasedErr, errors.ErrTxNotFound), "T was not released before the late writes: %v", releasedErr)
+				require.Equal(t, utxo.MultiTxFailed, results[len(results)-1].Status, "%v", results[len(results)-1].Err)
+			}
+
+			if !tc.chain && !tc.frozen {
+				resp, spendErr := db.GetSpend(ctx, &utxo.Spend{TxID: coins[1].TxIDChainHash(), Vout: 0})
+				require.NoError(t, spendErr)
+				require.NotNil(t, resp.SpendingData, "the late outside spend did not land")
+				require.True(t, resp.SpendingData.TxID.IsEqual(tx.TxIDChainHash()))
+			}
+
+			require.NoError(t, db.SetBlockState(maturedHeight, 1_000_000_000))
+
+			_, err = v.(*Validator).ValidateWithOptions(ctx, tx, maturedHeight, options)
+
+			spent := []*bt.Tx{p, coins[1]}
+			if !tc.frozen {
+				require.NoError(t, err)
+
+				md, getErr := db.Get(ctx, tx.TxIDChainHash(), fields.Conflicting)
+				require.NoError(t, getErr)
+				require.False(t, md.Conflicting)
+
+				for _, parent := range append(spent, immature) {
+					resp, spendErr := db.GetSpend(ctx, &utxo.Spend{TxID: parent.TxIDChainHash(), Vout: 0})
+					require.NoError(t, spendErr)
+					require.NotNil(t, resp.SpendingData, "%s:0 is unspent", parent.TxIDChainHash())
+					require.True(t, resp.SpendingData.TxID.IsEqual(tx.TxIDChainHash()), "%s:0 is spent by %s", parent.TxIDChainHash(), resp.SpendingData.TxID)
+				}
+
+				return
+			}
+
+			require.Error(t, err)
+
+			_, err = db.Get(ctx, tx.TxIDChainHash(), fields.Fee)
+			require.True(t, errors.Is(err, errors.ErrTxNotFound), "%v", err)
+
+			for _, parent := range spent {
+				resp, spendErr := db.GetSpend(ctx, &utxo.Spend{TxID: parent.TxIDChainHash(), Vout: 0})
+				require.NoError(t, spendErr)
+				require.Nil(t, resp.SpendingData, "%s:0 still names the released T", parent.TxIDChainHash())
+			}
+		})
 	}
 }
