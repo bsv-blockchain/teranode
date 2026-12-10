@@ -289,6 +289,23 @@ func TestTrimExternalAtCreate(t *testing.T) {
 		}
 	}
 
+	// A creating record's inputs are not spent yet, and the roll-forward that completes it reads its
+	// body back, so it keeps .tx. A data output before a spendable one would read back as a nil slot.
+	t.Run("keeps .tx for a creating record", func(t *testing.T) {
+		store := newTrimTestStore(t, true)
+		tx := largeTx(t, []trimOutput{dataOutput, payOutput})
+
+		_, err := store.Create(context.Background(), tx, 500, utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 500}), utxo.WithCheckpointProven(), utxo.WithCreating(true))
+		require.NoError(t, err)
+
+		requireExternalFiles(t, store, tx.TxIDChainHash(), true, false)
+
+		readBack, err := store.Get(context.Background(), tx.TxIDChainHash(), fields.Tx)
+		require.NoError(t, err)
+		require.Equal(t, tx.TxIDChainHash().String(), readBack.Tx.TxIDChainHash().String(), "the roll-forward finds the record by the hash of what it reads")
+		require.Len(t, readBack.Tx.Inputs, len(tx.Inputs))
+	})
+
 	// The real limit: 1,024 inputs keep their references, 1,025 get the marker.
 	for _, inputs := range []int{maxTrimmedInputReferences, maxTrimmedInputReferences + 1} {
 		t.Run(fmt.Sprintf("trims: %d inputs", inputs), func(t *testing.T) {
