@@ -52,8 +52,9 @@ by), spent slots holding a spender position, the checkpoint marker or a frozen o
 holding no position or their master's, pages whose master record is gone, unmined or off-chain
 records, records whose block's rows list them, utxoset coins the rows check queued or skipped, and
 one main-chain block without rows below the first with rows (genesis). A transaction record whose
-own position is in lane 255 is refused; positions in utxoset's coin and journal rows, and on pages
-whose master is gone, are not checked by lane. Anything else is listed as a gap and the command
+own position is in lane 255 is refused, and so is a utxoset coin or journal row holding a lane 255
+position outside every recorded segment; positions on pages whose master is gone are not checked
+by lane. Anything else is listed as a gap and the command
 exits 1 having recorded nothing.
 
 When the store is complete it writes the assignment manifest at --manifest, records the segment
