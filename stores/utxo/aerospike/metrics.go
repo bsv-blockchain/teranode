@@ -111,6 +111,11 @@ var (
 	prometheusTxMetaAerospikeMapGetExternal prometheus.Histogram
 	prometheusTxMetaAerospikeMapSetExternal prometheus.Histogram
 
+	// external parents the outpoint lookup read, by path: whole (a file read and parsed whole),
+	// indexed (a 2.0 file read by position) and indexed_reread_whole (a 2.0 file read whole after
+	// the check against the record could not settle it)
+	prometheusExternalOutputReads *prometheus.CounterVec
+
 	prometheusMetricsInitOnce sync.Once
 )
 
@@ -343,7 +348,7 @@ func _initPrometheusMetrics() {
 			Namespace: "teranode",
 			Subsystem: "aerospike",
 			Name:      "native_routing",
-			Help:      "1 when the route is sent as a native mod-teranode op, 0 when it runs on the UDF or filtered-expression path. replay_protection covers spendMulti, spend and addDeletedChildren",
+			Help:      "For replay_protection (spendMulti, spend and addDeletedChildren) and outpoint_only (outpoint-only spends): 1 when sent as a native mod-teranode op, 0 on the UDF or filtered-expression path. For outpoint_only_mode: 1 when the server proved on the UDF that it skips the utxo hash for outpoint-only spends",
 		},
 		[]string{"route"},
 	)
@@ -413,6 +418,16 @@ func _initPrometheusMetrics() {
 			Name:      "utxo_spend_expression_lua_retry_records",
 			Help:      "Number of individual records re-dispatched through Lua after being FILTERED_OUT by the expression path.",
 		},
+	)
+
+	prometheusExternalOutputReads = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "aerospike",
+			Name:      "external_output_reads",
+			Help:      "External parents the outpoint lookup read from the blob store, by path: whole (every whole read, the fallbacks below included), indexed (read by position), indexed_reread_whole (read whole after the record could not confirm the outputs read by position) and indexed_fault_whole (read whole after the 2.0 file could not be read by position).",
+		},
+		[]string{"path"},
 	)
 
 	prometheusTxMetaAerospikeMapGetExternal = promauto.NewHistogram(

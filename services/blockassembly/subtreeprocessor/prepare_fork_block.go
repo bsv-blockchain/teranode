@@ -57,6 +57,7 @@ type forkCharge struct {
 // lost block's probe result, charged with the last entry that held it.
 type retiredForkSet struct {
 	charge    *forkCharge
+	seq       uint64
 	lostBytes uint64
 	gcCycle   uint64
 	recorded  bool
@@ -112,6 +113,10 @@ func (stp *SubtreeProcessor) forkSetFits(ctx context.Context, setBytes uint64, p
 func (stp *SubtreeProcessor) endForkReservation(e *forkPrepared) {
 	stp.preparedMu.Lock()
 	stp.forkReserved -= e.reserved
+	if e.charge != nil {
+		e.charge.txCount = e.txCount
+		e.charge.maskBytes = uint64(len(e.firstMask)) * 8
+	}
 
 	if e.err == nil && slices.Contains(stp.preparedFork, e) {
 		// the set and its first-winner mask, not the room a competitor reserved for its child's
@@ -125,13 +130,15 @@ func (stp *SubtreeProcessor) endForkReservation(e *forkPrepared) {
 
 // reserveReorgMemory admits what the reorg is about to allocate on top of the live heap and of what
 // the fork builds past their gates have reserved and of the sets they built that no GC has sampled yet, and reserves it until endReorgReservation.
-func (stp *SubtreeProcessor) reserveReorgMemory(bytes uint64) bool {
+func (stp *SubtreeProcessor) reserveReorgMemory(bytes, retiredSince uint64) bool {
 	gcCycle := reorgGCCycles() // read before the live sample, so a GC between them can only overcharge
 	live, limit := reorgMemoryStats()
 	if limit <= 0 || limit >= 1<<62 {
 		return true
 	}
 
+	// Known window, as in forkSetFits: a GC and another gate's prune between the sample above and this
+	// lock can drop a retirement the sample need not include. It costs a transient overcount of headroom.
 	stp.preparedMu.Lock()
 	defer stp.preparedMu.Unlock()
 
@@ -143,6 +150,26 @@ func (stp *SubtreeProcessor) reserveReorgMemory(bytes uint64) bool {
 	for _, e := range stp.preparedFork {
 		if e.kept > 0 && gcCycle <= e.keptCycle {
 			charged += e.kept
+		}
+	}
+	// The take already charged older retired sets. Include sets retired between that snapshot
+	// and this admission, while holding the same lock as their retirement and reservation release.
+	for _, retired := range stp.retiredFork {
+		if retired.seq <= retiredSince {
+			continue
+		}
+		// forkReserved charges a build until its reservation ends, and this set's count from then until
+		// done closes; its sample cycle is recorded only after done, so a GC during the build does not
+		// release the set the build finishes after that GC
+		select {
+		case <-retired.charge.done:
+			if !retired.recorded {
+				retired.gcCycle, retired.recorded = reorgGCCycles(), true
+			}
+		default:
+		}
+		if !retired.recorded || gcCycle <= retired.gcCycle {
+			charged += retired.charge.txCount*fastPathSetBytesPerHash + retired.charge.maskBytes + retired.lostBytes
 		}
 	}
 
@@ -471,8 +498,6 @@ func (stp *SubtreeProcessor) endForkBindsLocked() {
 // the competitor too when parent is set. A failure takes e out of the slot.
 func (stp *SubtreeProcessor) runForkPrepare(ctx context.Context, e *forkPrepared, parent *forkPrepared, block *model.Block) {
 	defer func() {
-		e.charge.txCount = e.txCount
-		e.charge.maskBytes = uint64(len(e.firstMask)) * 8
 		stp.endForkReservation(e)
 		close(e.done)
 	}()
@@ -686,11 +711,12 @@ func (stp *SubtreeProcessor) dropStaleForkLocked(tip chainhash.Hash) {
 
 // retireForkLocked charges entries that left the slot until a GC after their builds end. The probe of
 // the lost block is charged with the last entry that held it: its result when it finished, its gate's
-// bound when it is still running. Entries leave the slot before they are retired here.
-// preparedMu is held.
+// bound when it is still running. Entries leave the slot before they are retired here. Each gets a
+// sequence number, so an admission can charge what was retired after a take. preparedMu is held.
 func (stp *SubtreeProcessor) retireForkLocked(entries ...*forkPrepared) {
 	for _, e := range entries {
-		stp.retiredFork = append(stp.retiredFork, &retiredForkSet{charge: e.charge, lostBytes: stp.releasedLostBytesLocked(e)})
+		stp.retiredForkSeq++
+		stp.retiredFork = append(stp.retiredFork, &retiredForkSet{charge: e.charge, seq: stp.retiredForkSeq, lostBytes: stp.releasedLostBytesLocked(e)})
 	}
 }
 
@@ -726,7 +752,6 @@ func (stp *SubtreeProcessor) removeFork(e *forkPrepared) {
 		if existing == e {
 			stp.preparedFork = append(stp.preparedFork[:i:i], stp.preparedFork[i+1:]...)
 			stp.retireForkLocked(e)
-
 			break
 		}
 	}
@@ -755,19 +780,20 @@ func (stp *SubtreeProcessor) releaseForkPrepared() {
 // limit. A cancel stops only the work that checks the context: a subtree already opened is still
 // read, checked and inserted, depending on the store, and the set can still be frozen. Every
 // prepared set is let go, taken or not, and a set for other blocks is ended the same way, so the
-// reorg can also wait on the build of a set it does not need. The final return value
+// reorg can also wait on the build of a set it does not need. The fourth return value
 // bounds a discarded set's allocation, which can remain in the heap until GC after cancellation.
-func (stp *SubtreeProcessor) takePreparedForkSet(blocks []*model.Block) (*SortedHashSet, []chainhash.Hash, bool, uint64) {
-	taken, discarded := stp.takePreparedFork(blocks)
+// The fifth return value identifies the retirements admission must charge after this take.
+func (stp *SubtreeProcessor) takePreparedForkSet(blocks []*model.Block) (*SortedHashSet, []chainhash.Hash, bool, uint64, uint64) {
+	taken, discarded, retiredSnapshot := stp.takePreparedFork(blocks)
 	if taken == nil {
-		return nil, nil, false, discarded
+		return nil, nil, false, discarded, retiredSnapshot
 	}
 
-	return taken.txMap, taken.conflicting, true, discarded
+	return taken.txMap, taken.conflicting, true, discarded, retiredSnapshot
 }
 
 // takePreparedFork is takePreparedForkSet that returns the entry, nil when there is none to use.
-func (stp *SubtreeProcessor) takePreparedFork(blocks []*model.Block) (*forkPrepared, uint64) {
+func (stp *SubtreeProcessor) takePreparedFork(blocks []*model.Block) (*forkPrepared, uint64, uint64) {
 	gcCycle := reorgGCCycles()
 
 	// Every entry leaves the slot for the retired list under one lock, so the gate of a fork hint that
@@ -797,6 +823,7 @@ func (stp *SubtreeProcessor) takePreparedFork(blocks []*model.Block) (*forkPrepa
 		}
 	}
 	stp.endForkBindsLocked()
+	retiredSnapshot := stp.retiredForkSeq
 	stp.preparedMu.Unlock()
 
 	usable := false
@@ -835,10 +862,10 @@ func (stp *SubtreeProcessor) takePreparedFork(blocks []*model.Block) (*forkPrepa
 	retiredBytes, _ := stp.retiredForkBytes(context.Background(), gcCycle, skip)
 
 	if !usable {
-		return nil, retiredBytes
+		return nil, retiredBytes, retiredSnapshot
 	}
 
-	return taken, retiredBytes
+	return taken, retiredBytes, retiredSnapshot
 }
 
 // matches reports whether e was prepared for exactly these blocks and subtree lists.

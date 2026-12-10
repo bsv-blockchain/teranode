@@ -39,6 +39,7 @@ import (
 type setMinedFixture struct {
 	bv               *BlockValidation
 	blockchainClient blockchain.ClientI
+	chainStore       blockchain_store.Store
 	utxoStore        *sql.Store
 	subtreeStore     blob.Store
 	block            *model.Block
@@ -141,7 +142,7 @@ func newSetMinedFixture(tb testing.TB, txs int, opts ...setMinedFixtureOption) *
 		return tx
 	}
 
-	f := &setMinedFixture{blockchainClient: blockchainClient, utxoStore: utxoStore, subtreeStore: subtreeStore}
+	f := &setMinedFixture{blockchainClient: blockchainClient, chainStore: blockChainStore, utxoStore: utxoStore, subtreeStore: subtreeStore}
 
 	for i := 0; i < txs; i++ {
 		tx := newTx(i)

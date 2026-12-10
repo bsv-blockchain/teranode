@@ -18,7 +18,11 @@ import (
 // the shared outpoint batcher, which reads each distinct parent's master record
 // once, fetching only the outputs, external and blockHeights bins and, with lane
 // positions on, the parent's lanePos and isCoinbase bins in that same read, the
-// second for the lanes shadow only. External parents are read through
+// second for the lanes shadow only. An external parent the whole-parent cache
+// holds is answered from it. One whose file is a 2.0 file this store can read
+// by position gives only the requested outputs, checked against the parent's
+// record (checkIndexedOutputs), and is not cached whole. Any other external
+// parent, and a 2.0 parent that check cannot settle, is read whole through
 // externalParentOutputs: a full-transaction blob is re-hashed against its key,
 // an outputs-only blob is checked against the txid it declares, and a result
 // with at least two live outputs is cached when the cache is configured.
@@ -48,7 +52,7 @@ func (s *Store) ParentOutputsForValidation(ctx context.Context, outpoints []utxo
 	for i := range outpoints {
 		op := outpoints[i]
 		if _, seen := slotsByOutpoint[op]; !seen {
-			items = append(items, &batchOutpoint{parent: &op})
+			items = append(items, &batchOutpoint{parent: &op, ctx: ctx})
 		}
 
 		slotsByOutpoint[op] = append(slotsByOutpoint[op], i)
@@ -120,7 +124,7 @@ func parentOutputAnswer(vout uint32, parent *bt.Tx, readErr error, external bool
 
 // externalParentOutputAnswer is parentOutputAnswer for an external parent, read as its outputs
 // only (externalParentOutputs). parent is nil when the read failed.
-func externalParentOutputAnswer(vout uint32, parent *externalOutputs, readErr error, heights []uint32, heightsErr error) utxo.ParentOutput {
+func externalParentOutputAnswer(vout uint32, parent externalOutputSource, readErr error, heights []uint32, heightsErr error) utxo.ParentOutput {
 	if parent == nil {
 		return missingParentAnswer(readErr, true)
 	}

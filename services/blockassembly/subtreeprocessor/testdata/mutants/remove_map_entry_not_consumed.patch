@@ -1,8 +1,7 @@
 diff --git a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
-index b5c52c03f..4b2f0771f 100644
 --- a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
 +++ b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
-@@ -9280,13 +9280,13 @@ func (stp *SubtreeProcessor) processRemainderTxHashes(ctx context.Context, chain
+@@ -9398,13 +9398,13 @@ func (stp *SubtreeProcessor) processRemainderTxHashes(ctx context.Context, chain
  					pos++
  
  					continue

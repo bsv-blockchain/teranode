@@ -1553,7 +1553,7 @@ func (b *Block) checkBlockRewardAndFees(params *chaincfg.Params, storeSupportsOu
 	//     as BLOCK_INVALID. The read side cannot distinguish a fast-path fee=0 block from a
 	//     default one, so the skip cannot depend on live config.
 	//  2. GATED on store support (storeSupportsOutpointOnly). On a store that cannot run the
-	//     fast path (Aerospike, or the unconfigured default) real fees are always written, no
+	//     fast path (the unconfigured default, for one) real fees are always written, no
 	//     fee=0 block can exist, and there is nothing to tolerate — so full no-inflation
 	//     enforcement is retained. Without this gate the skip would silently disable the check
 	//     on nodes where the feature is a documented no-op. Computed at the Block.Valid call

@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
@@ -139,6 +141,11 @@ type reorgScenarioConfig struct {
 	emptyForwardFirst bool
 	emptyForwardLast  bool
 
+	// noWinnerBlocks leaves out the forwardBlocks blocks that hold the winners; with both empty
+	// flags set, every forward block is empty. The winners are then mined by no block, so the
+	// expectations built from them do not hold.
+	noWinnerBlocks bool
+
 	// conflictsInLost is how many lost-block transactions W won a conflict when B was applied: B's
 	// subtree lists W as a conflicting node, W owns the output it shares with a loser L that is in no
 	// set, and L is conflicting in the store. W is in B only, so it is in raw D1. Moving B back
@@ -159,6 +166,9 @@ type reorgScenarioConfig struct {
 
 	// reorgStoreDeadline sets blockassembly_reorgStoreDeadline.
 	reorgStoreDeadline time.Duration
+
+	// reorgAwaitedSubtrees sets blockassembly_reorgAwaitedSubtrees.
+	reorgAwaitedSubtrees int
 
 	// mmapDir, when set, makes the processor's subtrees mmap-backed (blockassembly_subtreeMmapDir).
 	mmapDir string
@@ -862,6 +872,10 @@ func (sc *reorgScenario) buildChain(t testing.TB) {
 
 	parent := sc.genesis
 	total := sc.cfg.forwardBlocks
+	if sc.cfg.noWinnerBlocks {
+		total = 0
+	}
+
 	sc.forward = make([]*model.Block, 0, total+2)
 
 	if sc.cfg.emptyForwardFirst {
@@ -1067,6 +1081,7 @@ func (sc *reorgScenario) buildProcessor(t testing.TB) {
 	tSettings.BlockAssembly.InitialMerkleItemsPerSubtree = sc.cfg.subtreeSize
 	tSettings.BlockAssembly.UseDynamicSubtreeSize = false
 	tSettings.BlockAssembly.ReorgStoreDeadline = sc.cfg.reorgStoreDeadline
+	tSettings.BlockAssembly.ReorgAwaitedSubtrees = sc.cfg.reorgAwaitedSubtrees
 
 	if sc.cfg.parallelThreshold > 0 {
 		tSettings.BlockAssembly.ParallelSetIfNotExistsThreshold = sc.cfg.parallelThreshold
@@ -1216,8 +1231,76 @@ func answerStored(req NewSubtreeRequest) {
 	}
 }
 
-// run moves B back and the winning blocks forward through reorgBlocks.
+// storingConsumer answers a store request as production does for the part a reader sees: it
+// writes the subtree and its meta to the scenario's blob store, then answers as stored. The first
+// write error is kept in the returned pointer; requests before sc is set are only answered; a blob that already exists is not an error.
+func storingConsumer(sc *atomic.Pointer[reorgScenario]) (func(req NewSubtreeRequest), *atomic.Pointer[error]) {
+	var firstErr atomic.Pointer[error]
+
+	fail := func(err error) {
+		if err != nil && !errors.Is(err, errors.ErrBlobAlreadyExists) {
+			firstErr.CompareAndSwap(nil, &err)
+		}
+	}
+
+	return func(req NewSubtreeRequest) {
+		defer answerStored(req)
+
+		// A request sent while the scenario is built, before it is published, is answered only.
+		owner := sc.Load()
+		if owner == nil {
+			return
+		}
+
+		st := req.Subtree
+		meta := subtreepkg.NewSubtreeMeta(st)
+
+		for i, node := range st.Nodes {
+			if node.Hash.Equal(subtreepkg.CoinbasePlaceholderHashValue) {
+				fail(meta.SetTxInpoints(i, subtreepkg.NewTxInpoints()))
+
+				continue
+			}
+
+			inpoints, ok := req.ParentTxMap.Get(node.Hash)
+			if !ok {
+				fail(errors.NewProcessingError("no inpoints for node %d of subtree %s", i, st.RootHash()))
+
+				continue
+			}
+
+			fail(meta.SetTxInpoints(i, *inpoints))
+		}
+
+		subtreeBytes, err := st.Serialize()
+		fail(err)
+
+		metaBytes, err := meta.Serialize()
+		fail(err)
+
+		store := owner.blobStore
+		fail(store.Set(context.Background(), st.RootHash()[:], fileformat.FileTypeSubtree, subtreeBytes))
+		fail(store.Set(context.Background(), st.RootHash()[:], fileformat.FileTypeSubtreeMeta, metaBytes))
+	}, &firstErr
+}
+
+// run moves B back and the winning blocks forward through reorgBlocks, then runs the queue drain the
+// fast path leaves for after the reorg's response, as the dispatcher does.
 func (sc *reorgScenario) run(t testing.TB) error {
+	t.Helper()
+
+	if err := sc.runWithoutDrain(t); err != nil {
+		return err
+	}
+
+	sc.stp.runDeferredReorgDrain(context.Background())
+
+	return nil
+}
+
+// runWithoutDrain is run up to the reorg's response: what block assembly sees when it publishes the
+// first template.
+func (sc *reorgScenario) runWithoutDrain(t testing.TB) error {
 	t.Helper()
 
 	return sc.stp.reorgBlocks(context.Background(), []*model.Block{sc.lost}, sc.forward)

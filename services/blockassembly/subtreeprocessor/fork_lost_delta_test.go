@@ -277,7 +277,7 @@ func TestForkLostDelta_CompetitorAndChildCarryTheProbe(t *testing.T) {
 	require.Same(t, competitor.lost, child.lost)
 	require.NotNil(t, child.firstMask)
 
-	taken, _ := f.stp.takePreparedFork([]*model.Block{f.block, childBlock})
+	taken, _, _ := f.stp.takePreparedFork([]*model.Block{f.block, childBlock})
 	require.Same(t, child, taken)
 
 	got := taken.lostDelta(lost, taken.txMap, 2)
@@ -354,7 +354,7 @@ func TestForkLostDelta_ARunningProbeIsChargedItsBound(t *testing.T) {
 		charged func(f *forkFixture) uint64
 	}{
 		{"taken by the reorg", func(f *forkFixture) uint64 {
-			taken, _ := f.stp.takePreparedFork([]*model.Block{f.block})
+			taken, _, _ := f.stp.takePreparedFork([]*model.Block{f.block})
 			return taken.keptLostBytes()
 		}},
 		{"let go with the slot", func(f *forkFixture) uint64 {

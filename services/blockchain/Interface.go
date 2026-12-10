@@ -127,10 +127,20 @@ type ClientI interface {
 	// itself come back. above is at most lane.MaxPosition+1; a larger one is refused.
 	LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64, maxHeight uint32) ([]lane.BlockMapRow, error)
 
+	// LaneHasRowsAtOrBelow reports whether a lane has any lane map row of a stored block at maxHeight
+	// or below.
+	LaneHasRowsAtOrBelow(ctx context.Context, laneNum uint8, maxHeight uint32) (bool, error)
+
 	// InsertLaneFloors stores the lane floors computed at an anchor block already stored. It refuses
 	// an anchor it does not find stored, or finds stored as invalid. The insert is insert-only by
 	// lane and anchor: a floor that says what is stored writes nothing, and one that differs fails.
-	InsertLaneFloors(ctx context.Context, anchorHash *chainhash.Hash, floors []lane.Floor) error
+	// lateRows is LaneLateRows as read before the floors were computed; a different count now
+	// refuses them, since a late row insert may have changed what they fold.
+	InsertLaneFloors(ctx context.Context, anchorHash *chainhash.Hash, lateRows uint64, floors []lane.Floor) error
+
+	// LaneLateRows returns how many lane map row inserts so far were for a block at least 100 below
+	// the highest stored block. A floor writer reads it before it computes floors.
+	LaneLateRows(ctx context.Context) (uint64, error)
 
 	// LaneFloorAnchors returns the lane and anchor of every lane floor whose anchor block is stored
 	// at minAnchorHeight or above, without the floors, by lane and newest anchor first. A reader
@@ -140,6 +150,14 @@ type ClientI interface {
 	// LaneFloor returns a lane's floor at an anchor block, with its anchor, checked; nil when none is
 	// stored or its anchor block is not stored.
 	LaneFloor(ctx context.Context, laneNum uint8, anchorBlockID uint32) (*lane.StoredFloor, error)
+
+	// NewestLaneFloors returns each lane's newest floor anchored below belowHeight, with its anchor,
+	// checked, in one call: where a floor calculation starts when each is on its anchor's chain.
+	NewestLaneFloors(ctx context.Context, belowHeight uint32) ([]lane.StoredFloor, error)
+
+	// LaneMapRowsEndingAboveFloors returns what LaneMapRowsEndingAbove returns for each of several
+	// lanes, in one call, by lane, then block and first position.
+	LaneMapRowsEndingAboveFloors(ctx context.Context, bounds []lane.RowsAbove) ([]lane.BlockMapRow, error)
 
 	// LaneCapGrants returns, for each lane with a hand-out other than a seed's grant, the grant below whose first position the
 	// lane's positions are older than height while the chain tip does not fall (lane.CapGrant), by lane. Block assembly's restart dry run
