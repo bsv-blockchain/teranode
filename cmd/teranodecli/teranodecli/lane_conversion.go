@@ -64,13 +64,15 @@ with or without --dry-run or --count-only, stops before the scan. If the best bl
 segment was recorded but before it completed, the run records a new segment above it, and needs a
 new --manifest path.
 
---count-only writes the manifest of the numbering, gaps or not, prints how many positions it
-assigns in how many blocks and lists the gaps, and records nothing in any store. Run it again with
+--count-only writes the manifest of the numbering when the scan finds no fault, gaps or not,
+prints how many positions it assigns in how many blocks and lists the gaps, and records nothing in
+any store. A fault stops it before the manifest, as it stops a run without it. Run it again with
 the same --manifest after a failure: it continues the manifest, and refuses one that the frozen
 store no longer gives. A store synced at shadow gets the manifest of an empty segment.
 
 The scan builds its numbering index and the set of placed transactions in a new directory under
---work-dir (default: the directory of --manifest) and removes it at the end. They take disk in
+--work-dir (default: the directory of --manifest) and removes it at the end. The index takes disk
+in proportion to the records the scan reads (on utxoset, every row of every table), the set in
 proportion to the transactions numbered. A run that is killed leaves its directory, named
 convert-lane-history- and a random suffix, behind: remove it once no run is going.
 

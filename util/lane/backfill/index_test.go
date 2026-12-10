@@ -61,6 +61,8 @@ func TestJudge(t *testing.T) {
 		{"the same place from two copies", []Copy{identity(mined(7, 700_000, 0)), mined(7, 700_000, 0)}, NumberedInBlock, []placement{{700_000, 0, 7}}},
 		{"seeded: block ID 0 at its height", []Copy{identity(mined(0, 700_001, 0))}, NumberedInBlock, []placement{{700_001, 0, 8}}},
 		{"seeded at a height past the tip", []Copy{identity(mined(0, 800_000, 0))}, SeededPastTip, nil},
+		{"seeded past the tip beside a main-chain block", []Copy{identity(mined(7, 700_000, 0)), mined(0, 800_000, 0)}, SeededPastTip, nil},
+		{"seeded past the tip beside a position", []Copy{positioned, mined(0, 800_000, 0)}, SeededPastTip, nil},
 		{"two main-chain blocks", []Copy{mined(7, 700_000, 0), mined(8, 700_001, 0)}, TwoPlaces, nil},
 		{"two subtrees of one block", []Copy{mined(7, 700_000, 0), mined(7, 700_000, 1)}, TwoPlaces, nil},
 		{"mined only in a fork block", []Copy{mined(70, 700_000, 0)}, NumberedInSuffix, nil},
@@ -135,6 +137,8 @@ func TestSourceIndexOrdersBlocksSubtreesAndTxIDs(t *testing.T) {
 	require.NoError(t, w.AddCopy(h("E"), mined(8, 700_001, 0)))
 	require.NoError(t, w.AddCopy(h("E"), Copy{Mined: true, BlockID: 8, Own: lane.Pack(2, 4)}))
 	require.NoError(t, w.Close())
+	require.NoError(t, w.Close(), "a second Close does nothing")
+	require.Nil(t, w.batch, "the batch went back to pebble's pool once")
 
 	outcomes := map[Outcome]int{}
 	require.NoError(t, x.Resolve(context.Background(), judgeChain, func(o Outcome) { outcomes[o]++ }))

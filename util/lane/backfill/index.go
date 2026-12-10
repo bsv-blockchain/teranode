@@ -134,7 +134,10 @@ func judge(copies []Copy, chain MainChain) (Outcome, []placement) {
 		placed = append(placed, placement{height: height, subtree: c.Subtree, blockID: c.BlockID})
 	}
 
+	// A seeded copy above the frozen tip contradicts the chain whatever the other copies say.
 	switch {
+	case seededPastTip:
+		return SeededPastTip, nil
 	case own != lane.None:
 		return Positioned, nil
 	case coinbase:
@@ -151,8 +154,6 @@ func judge(copies []Copy, chain MainChain) (Outcome, []placement) {
 		return TwoPlaces, nil
 	case len(placed) == 1:
 		return NumberedInBlock, placed
-	case seededPastTip:
-		return SeededPastTip, nil
 	case offMain || identity:
 		return NumberedInSuffix, nil
 	default:
@@ -292,8 +293,15 @@ func (w *IndexWriter) Flush() error {
 
 // Close flushes the writer and frees its batch.
 func (w *IndexWriter) Close() error {
+	if w.batch == nil {
+		// Closed already: pebble pools a closed batch, so closing it again could release a batch
+		// another writer now holds.
+		return nil
+	}
+
 	err := w.Flush()
 	_ = w.batch.Close()
+	w.batch = nil
 
 	return err
 }
