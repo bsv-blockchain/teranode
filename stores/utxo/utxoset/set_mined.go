@@ -3,12 +3,14 @@ package utxoset
 import (
 	"context"
 	"slices"
+	"strings"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/jackc/pgx/v5"
 )
 
 // recordMinedSQL records that one block contains each listed transaction: one containment row
@@ -493,7 +495,29 @@ func (s *Store) answerMinedLongAgo(ctx context.Context, missing []chainhash.Hash
 // containment present, marker still set -- is a state the store already tolerates, because a
 // fork block followed by a main-chain block produces it, and block assembly's load fix-up
 // repairs it.
+//
+// The containment rows go in by COPY after a probe for the ones the block still needs
+// (copyMined), one WAL record per page instead of a heap insert and a speculative-insert confirm per
+// row. The mine takes no per-transaction lock, so a racing mine of the same block, or a create that
+// records the same block, can insert a row between the probe and the COPY. The COPY then fails with
+// a unique violation, which aborts the database transaction, and the whole call runs again in a
+// fresh one on ON CONFLICT DO NOTHING, which absorbs the row. Both attempts write the same rows:
+// the conflict target is the containment key, which the table enforces either way.
 func (s *Store) recordMined(ctx context.Context, txids [][]byte, info utxo.MinedBlockInfo) (quiet bool, err error) {
+	quiet, err = s.recordMinedOnce(ctx, txids, info, true)
+	if _, collided := err.(minedCopyCollision); !collided { //nolint:errorlint // returned unwrapped by copyMined
+		return quiet, err
+	}
+
+	s.minedCopyFallbacks.Add(1)
+	copyFallbacks.WithLabelValues("tx_mined").Inc()
+
+	return s.recordMinedOnce(ctx, txids, info, false)
+}
+
+// recordMinedOnce is one attempt of recordMined; byCopy writes the containment rows with copyMined
+// rather than the ON CONFLICT statement.
+func (s *Store) recordMinedOnce(ctx context.Context, txids [][]byte, info utxo.MinedBlockInfo, byCopy bool) (quiet bool, err error) {
 	if err := s.ensureTxMinedPartition(ctx, info.BlockHeight); err != nil {
 		if info.OnLongestChain {
 			return false, err
@@ -569,7 +593,11 @@ func (s *Store) recordMined(ctx context.Context, txids [][]byte, info utxo.Mined
 	}
 
 	for _, g := range leafGroups(txids) {
-		if insert {
+		if insert && byCopy {
+			if err := s.copyMined(ctx, dbTx, g.leaf, g.txids, info, floor); err != nil {
+				return false, err
+			}
+		} else if insert {
 			if _, err := dbTx.Exec(ctx, s.recordMinedForm(), g.leaf, g.txids,
 				int32(info.BlockHeight), int32(info.BlockID), int32(info.SubtreeIdx), floor); err != nil { //nolint:gosec // heights and ids fit
 				return false, errors.NewStorageError("[utxoset][SetMinedMulti] record mined", err)
@@ -963,4 +991,131 @@ func (s *Store) readMinedIDs(ctx context.Context, txids [][]byte, floor int32, l
 	}
 
 	return out, nil
+}
+
+// recordMinedProbe turns a recordMined statement into copyMined's probe: its SELECT, limited to the
+// transactions with no containment row for this block yet, and the INSERT's column list. The
+// probe's rows are exactly the rows the INSERT would add, in its column order.
+func recordMinedProbe(stmt string) (probe string, cols []string) {
+	const (
+		head     = "INSERT INTO tx_mined ("
+		selectAt = ")\nSELECT k.txid"
+		conflict = "ON CONFLICT (txid, mined_height, block_id) DO NOTHING"
+	)
+
+	start, end, onConflict := strings.Index(stmt, head), strings.Index(stmt, selectAt), strings.Index(stmt, conflict)
+	if start < 0 || end < start || onConflict < end {
+		panic("utxoset: recordMined statement has an unexpected shape")
+	}
+
+	cols = strings.Split(stmt[start+len(head):end], ",")
+	for i := range cols {
+		cols[i] = strings.TrimSpace(cols[i])
+	}
+
+	probe = stmt[end+2:onConflict] +
+		"WHERE NOT EXISTS (SELECT 1 FROM tx_mined x\n" +
+		"                   WHERE x.txid = k.txid AND x.mined_height = $3::int AND x.block_id = $4::int)"
+
+	return probe, cols
+}
+
+// minedProbe is one recordMined form's probe and column list, built once.
+type minedProbe struct {
+	stmt string
+	cols []string
+}
+
+func newMinedProbe(stmt string) minedProbe {
+	probe, cols := recordMinedProbe(stmt)
+
+	return minedProbe{stmt: probe, cols: cols}
+}
+
+// The probes of recordMinedSQL, recordMinedLaneSQL and recordMinedLaneParentSQL.
+var (
+	recordMinedProbeSQL           = newMinedProbe(recordMinedSQL)
+	recordMinedLaneProbeSQL       = newMinedProbe(recordMinedLaneSQL)
+	recordMinedLaneParentProbeSQL = newMinedProbe(recordMinedLaneParentSQL)
+)
+
+// recordMinedProbeForm is the probe of the statement recordMinedForm picks.
+func (s *Store) recordMinedProbeForm() minedProbe {
+	switch {
+	case s.laneParentColumn:
+		return recordMinedLaneParentProbeSQL
+	case s.laneColumn:
+		return recordMinedLaneProbeSQL
+	default:
+		return recordMinedProbeSQL
+	}
+}
+
+// copyMined writes one leaf group's containment rows for a block by COPY: a probe for the rows the
+// block still needs, with the values the ON CONFLICT statement would insert, then a COPY of them. A
+// hash listed twice is probed once, because the statement inserts it once and a COPY of two equal
+// keys would collide with itself.
+func (s *Store) copyMined(ctx context.Context, dbTx pgx.Tx, leaf int16, txids [][]byte, info utxo.MinedBlockInfo, floor int32) error {
+	seen := make(map[string]struct{}, len(txids))
+	unique := make([][]byte, 0, len(txids))
+
+	for _, id := range txids {
+		if _, ok := seen[string(id)]; !ok {
+			seen[string(id)] = struct{}{}
+			unique = append(unique, id)
+		}
+	}
+
+	probe := s.recordMinedProbeForm()
+
+	rows, err := dbTx.Query(ctx, probe.stmt, leaf, unique,
+		int32(info.BlockHeight), int32(info.BlockID), int32(info.SubtreeIdx), floor) //nolint:gosec // heights and ids fit
+	if err != nil {
+		return errors.NewStorageError("[utxoset][SetMinedMulti] record mined probe", err)
+	}
+
+	var out [][]any
+
+	for rows.Next() {
+		vals, err := rows.Values()
+		if err != nil {
+			rows.Close()
+			return errors.NewStorageError("[utxoset][SetMinedMulti] record mined probe scan", err)
+		}
+
+		out = append(out, vals)
+	}
+
+	rows.Close()
+
+	if err := rows.Err(); err != nil {
+		return errors.NewStorageError("[utxoset][SetMinedMulti] record mined probe rows", err)
+	}
+
+	if len(out) == 0 {
+		return nil
+	}
+
+	if s.beforeMinedCopy != nil {
+		s.beforeMinedCopy()
+	}
+
+	if _, err := dbTx.CopyFrom(ctx, pgx.Identifier{"tx_mined"}, probe.cols, pgx.CopyFromRows(out)); err != nil {
+		if isUniqueViolationOn(err, "tx_mined") {
+			return minedCopyCollision{err: err}
+		}
+
+		return errors.NewStorageError("[utxoset][SetMinedMulti] record mined copy", err)
+	}
+
+	return nil
+}
+
+// minedCopyCollision is copyMined's unique violation on tx_mined. It goes back to recordMined
+// unwrapped, because the storage-error wrapper drops the *pgconn.PgError that tells it apart from
+// every other failure.
+type minedCopyCollision struct{ err error }
+
+func (c minedCopyCollision) Error() string {
+	return "[utxoset][SetMinedMulti] record mined copy: " + c.err.Error()
 }

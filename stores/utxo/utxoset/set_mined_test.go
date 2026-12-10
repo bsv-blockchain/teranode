@@ -1,8 +1,11 @@
 package utxoset
 
 import (
+	"context"
+	"sync"
 	"testing"
 
+	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
@@ -481,4 +484,137 @@ func TestUnMineOfABlockTheTransactionDoesNotNameDeletesNothing(t *testing.T) {
 	got, err := s.Get(ctx, tx.TxIDChainHash())
 	require.NoError(t, err)
 	require.Equal(t, []uint32{42}, got.BlockIDs, "block 42 still contains it")
+}
+
+// TestSetMinedMultiWritesContainmentRowsByCopy pins that the mine writes a block's containment rows
+// by COPY, one WAL record per page instead of one heap insert and one speculative-insert confirm per
+// row, on each schema.
+func TestSetMinedMultiWritesContainmentRowsByCopy(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		open func(t *testing.T) (*Store, context.Context)
+	}{
+		{"no lane columns", newTestStore},
+		{"lane identity columns", newLaneStore},
+		{"every lane column", newLaneCopyStore},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ctx := tc.open(t)
+
+			hashes := make([]*chainhash.Hash, 0, 64)
+
+			for i := range 64 {
+				tx := mkTx(t, 1, uint64(30_000+i)) //nolint:gosec // a small test index
+				_, err := s.Create(ctx, tx, 1_000_000)
+				require.NoError(t, err)
+
+				hashes = append(hashes, tx.TxIDChainHash())
+			}
+
+			info := utxo.MinedBlockInfo{BlockID: 77, BlockHeight: 1_000_001, SubtreeIdx: 3, OnLongestChain: true}
+
+			got := heapInserts(t, s, ctx, func() {
+				_, err := s.SetMinedMulti(ctx, hashes, info)
+				require.NoError(t, err)
+			}, "tx_mined")
+
+			require.Zero(t, got["tx_mined"].row, "containment rows were written one record per row")
+			require.Positive(t, got["tx_mined"].multi, "containment rows were not written by multi-insert")
+			require.Equal(t, 64, countRows(t, s, ctx, "tx_mined"))
+		})
+	}
+}
+
+// TestMinedCopyFallsBackWhenTheCopyCollides plants the block's containment row between the mine's
+// probe and its COPY, as a racing mine of the same block or a block-path create can. The row is
+// still there on the rerun, which must absorb it and still clear the marker. A hash listed twice
+// must reach the COPY once, with no fallback.
+func TestMinedCopyFallsBackWhenTheCopyCollides(t *testing.T) {
+	for _, collide := range []bool{true, false} {
+		t.Run(map[bool]string{true: "a row planted before the copy", false: "a hash listed twice"}[collide], func(t *testing.T) {
+			s, ctx := newTestStore(t)
+
+			tx := mkTx(t, 1, 32_000)
+			_, err := s.Create(ctx, tx, 1_000_000)
+			require.NoError(t, err)
+
+			h := tx.TxIDChainHash()
+			info := utxo.MinedBlockInfo{BlockID: 77, BlockHeight: 1_000_001, SubtreeIdx: 3, OnLongestChain: true}
+
+			if collide {
+				s.beforeMinedCopy = func() {
+					plantMined(t, s, ctx, h[:], info.BlockID, info.BlockHeight, uint32(info.SubtreeIdx)) //nolint:gosec // a small test index
+				}
+			}
+
+			_, err = s.SetMinedMulti(ctx, []*chainhash.Hash{h, h}, info)
+			require.NoError(t, err)
+
+			wantFallbacks := int64(0)
+			if collide {
+				wantFallbacks = 1
+			}
+
+			require.Equal(t, wantFallbacks, s.minedCopyFallbacks.Swap(0))
+
+			var rows int
+
+			require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM tx_mined
+				 WHERE txid = $1 AND mined_height = $2 AND block_id = $3`,
+				h[:], int32(info.BlockHeight), int32(info.BlockID)).Scan(&rows))
+			require.Equal(t, 1, rows)
+			require.Nil(t, markerOf(t, s, ctx, tx), "the mine must still clear the unmined marker")
+		})
+	}
+}
+
+// TestRacingMinesOfOneBlockRecordEachTransactionOnce runs six SetMinedMulti calls for the same block
+// at once. The mine takes no per-transaction lock, so their COPYs can collide; each collision must
+// fall back and absorb the row, so every call succeeds and each transaction has one containment row.
+func TestRacingMinesOfOneBlockRecordEachTransactionOnce(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newTestStore(t)
+
+	txs := make([]*bt.Tx, 0, 64)
+	hashes := make([]*chainhash.Hash, 0, 64)
+
+	for i := range 64 {
+		tx := mkTx(t, 1, uint64(40_000+i)) //nolint:gosec // a small test index
+		_, err := s.Create(ctx, tx, 1_000_000)
+		require.NoError(t, err)
+
+		txs = append(txs, tx)
+		hashes = append(hashes, tx.TxIDChainHash())
+	}
+
+	info := utxo.MinedBlockInfo{BlockID: 77, BlockHeight: 1_000_001, SubtreeIdx: 3, OnLongestChain: true}
+
+	var wg sync.WaitGroup
+
+	errs := make([]error, 6)
+
+	for r := range errs {
+		wg.Add(1)
+
+		go func() {
+			defer wg.Done()
+
+			_, errs[r] = s.SetMinedMulti(ctx, hashes, info)
+		}()
+	}
+
+	wg.Wait()
+
+	for r, err := range errs {
+		require.NoError(t, err, "mine %d", r)
+	}
+
+	t.Logf("fallbacks: %d", s.minedCopyFallbacks.Swap(0))
+
+	require.Equal(t, 64, countRows(t, s, ctx, "tx_mined"))
+
+	for _, tx := range txs {
+		require.Nil(t, markerOf(t, s, ctx, tx))
+	}
 }
