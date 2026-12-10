@@ -77,7 +77,7 @@ func ValidateAdminAPIKey(logger ulogger.Logger, serviceName, apiKey, listenAddre
 	}
 
 	if IsPlaceholderAdminAPIKey(trimmed) {
-		logger.Errorf("[%s] grpc_admin_api_key is the well-known placeholder %q; this repository is public so it protects nothing. Ignoring it: a random key is used instead, so admin RPCs are unreachable until a strong secret is supplied via an environment variable or secret store", serviceName, trimmed)
+		logger.Errorf("[%s] grpc_admin_api_key is set to a well-known placeholder; this repository is public so it protects nothing. Ignoring it: a random key is used instead, so admin RPCs are unreachable until a strong secret is supplied via an environment variable or secret store", serviceName)
 		return true
 	}
 

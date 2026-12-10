@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -231,6 +232,106 @@ func TestSyncCoordinator_HandlePeerDisconnected_RemovesPeer(t *testing.T) {
 func TestSyncCoordinator_HandleCatchupFailure_NoSyncPeer(t *testing.T) {
 	sc, _ := newTestSyncCoordinator(t)
 	require.NotPanics(t, func() { sc.HandleCatchupFailure("test") })
+}
+
+// A catchup failure must not hand the slot straight back to the peer that just
+// failed: another eligible peer takes it, and a sole peer waits for the first monitor
+// tick after backoff. A forced peer, or one the registry fails to bench, is re-picked.
+func TestSyncCoordinator_HandleCatchupFailure_DoesNotRepickFailedPeer(t *testing.T) {
+	cases := []struct {
+		name                  string
+		forceSyncPeer         string
+		failRecordSyncAttempt bool
+		peers                 map[string][]byte // peer ID -> validated chainwork (local tip is 0x02)
+		wantAfterFail         string
+		wantAfterTick         string
+	}{
+		{
+			name:          "another eligible peer takes the slot",
+			peers:         map[string][]byte{"failed": {0x09}, "other": {0x03}},
+			wantAfterFail: "other",
+			wantAfterTick: "other",
+		},
+		{
+			name:          "sole peer is retried on the first monitor tick after backoff, not at once",
+			peers:         map[string][]byte{"failed": {0x09}},
+			wantAfterFail: "",
+			wantAfterTick: "failed",
+		},
+		{
+			name:                  "a registry error on the bench leaves the peer re-picked at once",
+			failRecordSyncAttempt: true,
+			peers:                 map[string][]byte{"failed": {0x09}, "other": {0x03}},
+			wantAfterFail:         "failed",
+			wantAfterTick:         "failed",
+		},
+		{
+			name:          "forced peer is re-picked at once",
+			forceSyncPeer: "failed",
+			peers:         map[string][]byte{"failed": {0x09}, "other": {0x03}},
+			wantAfterFail: "failed",
+			wantAfterTick: "failed",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tSettings := &settings.Settings{
+				P2P: settings.P2PSettings{
+					AllowPrunedNodeFallback:                   true,
+					MaxUnvalidatedAdvertisedHeightLead:        10_000,
+					MaxUnprovenSyncProbesPerBackoffWindow:     3,
+					FullDeliveryFreshnessWindow:               24 * time.Hour,
+					SyncCoordinatorPeriodicEvaluationInterval: 30 * time.Second,
+					ForceSyncPeer:                             tc.forceSyncPeer,
+				},
+			}
+			sc, reg := newTestSyncCoordinatorWithSettings(t, tSettings)
+			if tc.failRecordSyncAttempt {
+				sc.registry = &failingRecordSyncAttemptRegistry{PeerRegistryClientI: sc.registry}
+			}
+			client := setSyncCoordinatorLocalTip(t, sc, 100, []byte{0x02})
+			state := blockchain_api.FSMStateType_RUNNING
+			client.On("GetFSMCurrentState", mock.Anything).Return(&state, nil)
+
+			for id, chainWork := range tc.peers {
+				reg.Register(&blockchain.PeerInfo{
+					ID:                 id,
+					DataHubURL:         "http://" + id,
+					Height:             200,
+					ReputationScore:    50,
+					BlockHash:          syncCoordinatorTestHash(t),
+					Storage:            "full",
+					ValidatedHeight:    150,
+					ValidatedBlockHash: syncCoordinatorTestHash(t),
+					ValidatedChainWork: chainWork,
+				})
+				for range 5 {
+					reg.UpdateMetrics(id, 0, 0, 0, true, false, false, 100)
+				}
+			}
+
+			// LastSyncAttempt stays unset, which the cooldown treats like a start
+			// stamp older than one minute: a run that outlived its cooldown.
+			sc.mu.Lock()
+			sc.currentSyncPeer = "failed"
+			sc.mu.Unlock()
+
+			sc.HandleCatchupFailure("peer_data_unavailable")
+			require.Equal(t, tc.wantAfterFail, sc.GetCurrentSyncPeer())
+			sc.mu.RLock()
+			newClaim := !sc.syncStartTime.IsZero()
+			sc.mu.RUnlock()
+			require.Equal(t, tc.wantAfterFail != "", newClaim, "a held slot must come from a fresh claim, not the failed one left in place")
+
+			// Expire any backoff the failure entered, then run one monitor tick.
+			sc.mu.Lock()
+			sc.lastAllPeersAttemptTime = time.Now().Add(-time.Hour)
+			sc.mu.Unlock()
+			sc.checkFSMState()
+			require.Equal(t, tc.wantAfterTick, sc.GetCurrentSyncPeer())
+		})
+	}
 }
 
 func TestSyncCoordinator_GetPeer_ByLibp2pID(t *testing.T) {
@@ -1474,6 +1575,16 @@ func (f *failingGetPeerRegistry) GetPeer(ctx context.Context, peerID string) (*b
 	return f.PeerRegistryClientI.GetPeer(ctx, peerID)
 }
 
+// failingRecordSyncAttemptRegistry wraps a real registry client and fails every
+// RecordSyncAttempt, standing in for a registry outage.
+type failingRecordSyncAttemptRegistry struct {
+	blockchain.PeerRegistryClientI
+}
+
+func (f *failingRecordSyncAttemptRegistry) RecordSyncAttempt(context.Context, string) error {
+	return errors.NewServiceError("registry unavailable")
+}
+
 // A transient registry error during a retry must not end the deferral: the peer
 // still holds the slot and nothing else re-sends its trigger, so once the
 // registry and the producer recover the next retry has to deliver it, carrying
@@ -2499,4 +2610,102 @@ func TestSyncCoordinator_HandleFSMTransition_FallbackDoesNotReleasePenalizedAhea
 	running := blockchain_api.FSMStateType_RUNNING
 	require.False(t, sc.handleFSMTransition(&running), "penalized ahead peer must not be released as level")
 	require.Equal(t, "current", sc.GetCurrentSyncPeer())
+}
+
+// TestSyncCoordinator_HandlePeerDisconnected_ReselectIsTrackedAndCancellable
+// guards the sync-peer re-selection goroutine: it used to be an untracked
+// bare time.Sleep that survived Stop's drain and re-ran a full sync decision
+// on a stopped coordinator. It must now be wg-tracked, wake on stop, and not
+// run TriggerSync once Stop has begun.
+func TestSyncCoordinator_HandlePeerDisconnected_ReselectIsTrackedAndCancellable(t *testing.T) {
+	sc, _ := newTestSyncCoordinator(t)
+	pid := mustNewPeerID(t)
+
+	// TriggerSync always resolves the local height first, so the callback
+	// doubles as a "did a sync decision run" probe.
+	var localHeightCalls atomic.Int32
+	sc.SetGetLocalHeightCallback(func(context.Context) uint32 {
+		localHeightCalls.Add(1)
+		return 0
+	})
+
+	sc.mu.Lock()
+	sc.currentSyncPeer = pid.String()
+	sc.mu.Unlock()
+
+	sc.HandlePeerDisconnected(pid)
+	require.Empty(t, sc.GetCurrentSyncPeer(), "disconnected sync peer must be cleared")
+
+	// Stop well inside the re-select delay with an unbounded ctx: Stop only
+	// returns once the drain completes, so a sleeper that ignored stopCh
+	// would hold it for the full delay, and an untracked one would let the
+	// drain report clean and then fire TriggerSync afterwards.
+	start := time.Now()
+	sc.Stop(context.Background())
+	require.Less(t, time.Since(start), syncPeerReselectDelay, "drain must not wait out the re-select delay")
+
+	select {
+	case <-sc.drained:
+	default:
+		t.Fatal("Stop must wait for the re-select goroutine and it must exit on stop")
+	}
+
+	// Outlive the original sleep to prove nothing fires late.
+	time.Sleep(syncPeerReselectDelay + 200*time.Millisecond)
+	require.Zero(t, localHeightCalls.Load(), "no sync decision may run after Stop")
+}
+
+// The timer may already have fired while another decision holds decisionMu.
+// Stop must still prevent the delayed decision when that lock becomes free.
+func TestSyncCoordinator_HandlePeerDisconnected_ReselectBlockedAtStopBoundary(t *testing.T) {
+	sc, _ := newTestSyncCoordinator(t)
+	pid := mustNewPeerID(t)
+	var localHeightCalls atomic.Int32
+	sc.SetGetLocalHeightCallback(func(context.Context) uint32 {
+		localHeightCalls.Add(1)
+		return 0
+	})
+
+	sc.mu.Lock()
+	sc.currentSyncPeer = pid.String()
+	sc.mu.Unlock()
+	sc.HandlePeerDisconnected(pid)
+
+	sc.decisionMu.Lock()
+	time.Sleep(syncPeerReselectDelay + 100*time.Millisecond)
+	stopCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	sc.Stop(stopCtx)
+	cancel()
+	sc.decisionMu.Unlock()
+
+	select {
+	case <-sc.drained:
+	case <-time.After(time.Second):
+		t.Fatal("delayed reselect did not drain after Stop")
+	}
+	require.Zero(t, localHeightCalls.Load(), "timer-ready reselect must not start a decision after Stop")
+}
+
+// After Stop has begun, a late libp2p disconnect callback must not spawn a
+// tracked goroutine: wg.Add racing wg.Wait is a WaitGroup misuse panic.
+func TestSyncCoordinator_GoTracked_RefusedAfterStop(t *testing.T) {
+	sc, _ := newTestSyncCoordinator(t)
+
+	ran := make(chan struct{})
+	require.True(t, sc.goTracked(func() { close(ran) }), "goTracked must run work before Stop")
+	select {
+	case <-ran:
+	case <-time.After(5 * time.Second):
+		t.Fatal("tracked goroutine did not run")
+	}
+
+	sc.Stop(context.Background())
+
+	require.False(t, sc.goTracked(func() { t.Error("must not run after Stop") }), "goTracked must refuse work once Stop has begun")
+
+	pid := mustNewPeerID(t)
+	sc.mu.Lock()
+	sc.currentSyncPeer = pid.String()
+	sc.mu.Unlock()
+	require.NotPanics(t, func() { sc.HandlePeerDisconnected(pid) }, "late disconnect after Stop must be a no-op, not a WaitGroup misuse")
 }

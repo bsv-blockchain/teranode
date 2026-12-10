@@ -64,6 +64,12 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, s
 				return err
 			}
 
+			// A record without its body (below the checkpoint with utxostore_skipTxBodyBelowCheckpoint
+			// on) names no parents, so they cannot be updated; refuse it rather than mark half of it.
+			if txMeta.Tx == nil {
+				return errors.NewProcessingError("[SetConflicting][%s] the store holds no body for this transaction, so its parents cannot be updated", txHash.String())
+			}
+
 			txs[idx] = txMeta.Tx
 
 			return nil
@@ -72,6 +78,21 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, s
 
 	if err := g.Wait(); err != nil {
 		return nil, nil, err
+	}
+
+	// A trimmed record's transaction has no inputs: its txid cannot be recomputed and the parent
+	// spends to release are not known, so it is refused before anything is written. A record created
+	// without parent outputs gets them now, before anything is written, so its spends hash correctly.
+	for idx, tx := range txs {
+		if tx != nil {
+			if err := utxo.RequireRecordedInputs(tx, &txHashes[idx]); err != nil {
+				return nil, nil, err
+			}
+
+			if err := s.decorateMissingParents(ctx, tx); err != nil {
+				return nil, nil, err
+			}
+		}
 	}
 
 	affectedParentSpends := make([]*utxo.Spend, 0, len(txHashes))
@@ -96,7 +117,7 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, s
 			batchUDFPolicy, LuaPackage, key, subOpSetConflicting, "setConflicting",
 			setValue,
 			int(s.GetBlockHeight()),
-			s.settings.GetUtxoStoreBlockHeightRetention(),
+			s.settings.GetUtxoStoreSpentDeleteRetention(),
 		))
 
 		for i, input := range tx.Inputs {
@@ -224,8 +245,9 @@ func (s *Store) updateParentConflictingChildren(tx *bt.Tx) error {
 // SpendsMadeBy returns the coins this transaction consumed, as records Unspend can restore.
 //
 // This store keeps transactions in extended form, meaning each input carries the amount and
-// locking script of the output it spends, so the answer comes straight off the transaction
-// through the shared helper. That helper is the same loop SetConflicting above runs, and the
+// locking script of the output it spends, so the answer comes off the transaction through the
+// shared helper. A record created without parent outputs gets them first (decorateMissingParents).
+// That helper is the same loop SetConflicting above runs, and the
 // same one the conflict undo used to run inline, so the records are identical to what the undo
 // built for itself before it started asking the store.
 func (s *Store) SpendsMadeBy(ctx context.Context, txHash chainhash.Hash) ([]*utxo.Spend, error) {
@@ -234,9 +256,30 @@ func (s *Store) SpendsMadeBy(ctx context.Context, txHash chainhash.Hash) ([]*utx
 		return nil, err
 	}
 
-	if txMeta == nil || txMeta.Tx == nil {
+	if txMeta == nil {
 		return nil, errors.NewTxNotFoundError("[SpendsMadeBy][%s] no transaction", txHash.String())
 	}
 
+	if txMeta.Tx == nil {
+		// Present, but stored without its body (utxostore_skipTxBodyBelowCheckpoint): its spends
+		// are unknown, which is not the same answer as a transaction that is not there.
+		return nil, errors.NewProcessingError("[SpendsMadeBy][%s] the store holds no body for this transaction, so its spends cannot be listed", txHash.String())
+	}
+
+	if err := s.decorateMissingParents(ctx, txMeta.Tx); err != nil {
+		return nil, err
+	}
+
 	return utxo.SpendsForTx(txMeta.Tx)
+}
+
+// decorateMissingParents fills in the parent outputs of a transaction read back from a record
+// created without them (binNoParentOutputs), so its inputs can be hashed. Any other transaction
+// this store returns already carries them, and is left alone.
+func (s *Store) decorateMissingParents(ctx context.Context, tx *bt.Tx) error {
+	if tx.IsExtended() {
+		return nil
+	}
+
+	return s.PreviousOutputsDecorate(ctx, tx)
 }

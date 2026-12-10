@@ -48,7 +48,7 @@ func (s *benchLeaseSource) ReleaseLaneLease(context.Context, lane.Release) (bool
 // on: the store takes its positions from an allocator, as the daemon sets it up.
 func BenchmarkValidateNewTxLanePosition(b *testing.B) {
 	runValidateNewTxBench(b, func(s utxo.Store) utxo.Store {
-		a := lane.NewAllocator(&benchLeaseSource{}, "bench", lane.Timings{Renew: 30 * time.Second, Stop: 2 * time.Minute, GrantDuration: 2 * time.Minute}, nil)
+		a := lane.NewAllocator(&benchLeaseSource{}, "bench", lane.Timings{Renew: 30 * time.Second, Stop: 2 * time.Minute}, nil)
 		b.Cleanup(func() { require.NoError(b, a.Close()) })
 
 		taker, ok := utxo.As[utxo.LanePositionTaker](s)

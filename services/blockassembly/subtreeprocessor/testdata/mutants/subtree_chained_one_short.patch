@@ -1,0 +1,14 @@
+diff --git a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
+index b5604e9d8..e10ea2dbf 100644
+--- a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
++++ b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
+@@ -3385,7 +3385,8 @@ func (stp *SubtreeProcessor) placeNodeAt(node subtreepkg.Node, parents *subtreep
+ 		stp.recordLanePosition(stp.currentSubtree.Load(), position)
+ 	}
+ 
+-	if isFullSubtree(stp.currentSubtree.Load()) {
++	// mutant: a subtree is chained one node short
++	if stp.currentSubtree.Load().Length() >= subtreeLeafCount(stp.currentSubtree.Load())-1 {
+ 		if err = stp.processCompleteSubtree(skipNotification); err != nil {
+ 			return true, err
+ 		}

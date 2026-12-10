@@ -201,7 +201,7 @@ func _initPrometheusMetrics() {
 		Namespace: "teranode",
 		Subsystem: "legacy_netsync",
 		Name:      "park_backstop_bytes",
-		Help:      "The bytes_ahead figure at which no block further ahead is asked for until the chain catches up; a constant",
+		Help:      "The bytes_ahead figure at which the download pass asks for no block further ahead until the chain catches up (blocks announced above the last checkpoint bypass it): legacy_parkBackstopBytes",
 	})
 	prometheus.MustRegister(prometheusLegacyNetsyncParkBackstopBytes)
 
@@ -276,9 +276,6 @@ func _initPrometheusMetrics() {
 		Help:      "Blocks made askable of another peer because the peers owing them sent no block bytes for the retry window",
 	})
 	prometheus.MustRegister(prometheusLegacyNetsyncDownloadBlocksReasked)
-
-	// The backstop is a constant, published once so a dashboard can divide by it.
-	prometheusLegacyNetsyncParkBackstopBytes.Set(float64(parkBackstopBytes))
 
 	prometheusLegacyNetsyncParkDispositions = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: "teranode",

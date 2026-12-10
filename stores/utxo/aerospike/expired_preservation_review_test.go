@@ -176,6 +176,12 @@ func TestSetDAHForChildRecordsMulti_MissingPageWarnNamesMasters(t *testing.T) {
 		items[i] = childDAHItem{TxID: &ids[i], ChildCount: 2, DeleteAtHeight: 10}
 	}
 
+	missing := s.batchOperateFn
+	s.batchOperateFn = func(*aerospike.BatchPolicy, []aerospike.BatchRecordIfc) aerospike.Error { return nil }
+	require.NoError(t, s.setDAHForChildRecordsMultiAt(items))
+	require.Empty(t, logger.warns, "a write that finds every page warns nothing")
+
+	s.batchOperateFn = missing
 	require.NoError(t, s.setDAHForChildRecordsMultiAt(items), "a missing page is benign")
 	require.Len(t, logger.warns, 1)
 

@@ -1,6 +1,7 @@
 package p2p
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net"
@@ -42,21 +43,22 @@ func (s *Server) handleBlockTopic(ctx context.Context, m []byte, fromID string) 
 		return
 	}
 
+	// Drop messages from banned peers before decoding, so a banned peer
+	// cannot keep triggering uncached AddBanScore RPCs with malformed
+	// payloads, and before any registration, WebSocket forwarding, or further
+	// processing. Own messages are identified by the real sender, not the
+	// claimed PeerID, so a banned peer spoofing our ID cannot dodge the skip;
+	// genuine own messages return at the self check below.
+	isSelf := fromID == s.P2PClient.GetID()
+	if !isSelf && s.shouldSkipBannedPeer(fromID, "handleBlockTopic") {
+		return
+	}
+
 	// decode request
 	blockMessage = BlockMessage{}
 
 	if err = json.Unmarshal(m, &blockMessage); err != nil {
-		s.logger.Errorf("[handleBlockTopic] json unmarshal error: %v", err)
-		return
-	}
-
-	// Drop messages from banned peers before any registration, WebSocket
-	// forwarding, or further processing (and before field validation and the
-	// spoof check, so a banned peer cannot keep triggering uncached
-	// AddBanScore RPCs). Own messages are identified by the real sender, not
-	// the claimed PeerID, so a banned peer spoofing our ID cannot dodge the
-	// skip; genuine own messages return at the self check below.
-	if fromID != s.P2PClient.GetID() && s.shouldSkipBannedPeer(fromID, "handleBlockTopic") {
+		s.handleGossipDecodeError("handleBlockTopic", m, fromID, isSelf, err)
 		return
 	}
 
@@ -69,7 +71,7 @@ func (s *Server) handleBlockTopic(ctx context.Context, m []byte, fromID string) 
 
 	if err = blockMessage.validateFields(); err != nil {
 		s.logger.Errorf("[handleBlockTopic] invalid block message field from peer %s: %v", fromID, err)
-		if fromID != s.P2PClient.GetID() {
+		if !isSelf {
 			s.addProtocolViolation(fromID)
 		}
 		return
@@ -91,8 +93,6 @@ func (s *Server) handleBlockTopic(ctx context.Context, m []byte, fromID string) 
 
 	// The spoof check above proved fromID == blockMessage.PeerID, so the
 	// sender comparison alone decides self.
-	isSelf := fromID == s.P2PClient.GetID()
-
 	// heights is only ever produced by sanitizeAdvertisedTip: the isSelf branch
 	// returns before addPeer, so its zero value never reaches the registry.
 	if isSelf {
@@ -101,6 +101,17 @@ func (s *Server) handleBlockTopic(ctx context.Context, m []byte, fromID string) 
 			return
 		}
 	} else {
+		// validateFields proved the hash is bounded hex but not that it is
+		// full length, and a block announcement without a usable hash is a
+		// malformed protocol-format field: charge it here. Every other
+		// rejection comes from sanitizeAdvertisedTip, which charges an
+		// implausible height itself, so the caller must not score again.
+		if len(blockMessage.Hash) != chainhash.MaxHashStringSize {
+			s.logger.Warnf("[handleBlockTopic] rejecting block announcement from peer %s: block hash length %d, expected %d", fromID, len(blockMessage.Hash), chainhash.MaxHashStringSize)
+			s.addProtocolViolation(fromID)
+			return
+		}
+
 		var ok bool
 		heights, hash, ok = s.sanitizeAdvertisedTip(blockMessage.PeerID, blockMessage.Height, blockMessage.Hash, s.getLocalHeight(ctx))
 		if !ok {
@@ -230,21 +241,22 @@ func (s *Server) handleSubtreeTopic(_ context.Context, m []byte, fromID string) 
 		return
 	}
 
+	// Drop messages from banned peers before decoding, so a banned peer
+	// cannot keep triggering uncached AddBanScore RPCs with malformed
+	// payloads, and before any registration, WebSocket forwarding, or further
+	// processing. Own messages are identified by the real sender, not the
+	// claimed PeerID, so a banned peer spoofing our ID cannot dodge the skip;
+	// genuine own messages return at the self check below.
+	isSelf := fromID == s.P2PClient.GetID()
+	if !isSelf && s.shouldSkipBannedPeer(fromID, "handleSubtreeTopic") {
+		return
+	}
+
 	// decode request
 	subtreeMessage = SubtreeMessage{}
 
 	if err = json.Unmarshal(m, &subtreeMessage); err != nil {
-		s.logger.Errorf("[handleSubtreeTopic] json unmarshal error: %v", err)
-		return
-	}
-
-	// Drop messages from banned peers before any registration, WebSocket
-	// forwarding, or further processing (and before field validation and the
-	// spoof check, so a banned peer cannot keep triggering uncached
-	// AddBanScore RPCs). Own messages are identified by the real sender, not
-	// the claimed PeerID, so a banned peer spoofing our ID cannot dodge the
-	// skip; genuine own messages return at the self check below.
-	if fromID != s.P2PClient.GetID() && s.shouldSkipBannedPeer(fromID, "handleSubtreeTopic") {
+		s.handleGossipDecodeError("handleSubtreeTopic", m, fromID, isSelf, err)
 		return
 	}
 
@@ -255,7 +267,7 @@ func (s *Server) handleSubtreeTopic(_ context.Context, m []byte, fromID string) 
 
 	if err = subtreeMessage.validateFields(); err != nil {
 		s.logger.Errorf("[handleSubtreeTopic] invalid subtree message field from peer %s: %v", fromID, err)
-		if fromID != s.P2PClient.GetID() {
+		if !isSelf {
 			s.addProtocolViolation(fromID)
 		}
 		return
@@ -277,8 +289,13 @@ func (s *Server) handleSubtreeTopic(_ context.Context, m []byte, fromID string) 
 
 	// Parse the hash before any use, mirroring handleBlockTopic: a malformed
 	// hash must not reach WebSocket subscribers or count as peer activity.
+	// validateFields already proved it is bounded hex, so a failure here is a
+	// missing or short hash: a protocol-format violation, scored like the rest.
 	hash, err = s.parseHash(subtreeMessage.Hash, "handleSubtreeTopic")
 	if err != nil {
+		if !isSelf {
+			s.addProtocolViolation(fromID)
+		}
 		return
 	}
 
@@ -300,7 +317,7 @@ func (s *Server) handleSubtreeTopic(_ context.Context, m []byte, fromID string) 
 
 	// Ignore our own messages. The spoof check above proved fromID equals the
 	// claimed PeerID, so the sender comparison alone decides self.
-	if fromID == s.P2PClient.GetID() {
+	if isSelf {
 		s.logger.Debugf("[handleSubtreeTopic] ignoring own subtree message for %s", subtreeMessage.Hash)
 		return
 	}
@@ -371,6 +388,31 @@ func (s *Server) handleSubtreeTopic(_ context.Context, m []byte, fromID string) 
 // addProtocolViolation records a protocol violation against a peer.
 func (s *Server) addProtocolViolation(peerID string) {
 	_ = s.applyBanScore(peerID, ReasonProtocolViolation)
+}
+
+// handleGossipDecodeError logs and scores a failed json.Unmarshal of a gossip
+// payload. The message bus only scores a malformed outer envelope, so garbage
+// inside a valid envelope must be charged here or a flood of it is free.
+// Structurally invalid JSON is scored, and so is a valid document whose top
+// level is not an object, which no implementation sends by accident. Only a
+// field type mismatch inside an object (another implementation encoding an
+// ignored field differently) is dropped unscored, so a benign wire-format
+// divergence cannot ban a peer. Only the syntax-error line writes err: an
+// UnmarshalTypeError can echo the offending literal in full, up to the
+// topic's message cap.
+func (s *Server) handleGossipDecodeError(handlerName string, m []byte, fromID string, isSelf bool, err error) {
+	switch trimmed := bytes.TrimLeft(m, " \t\r\n"); {
+	case !json.Valid(m):
+		s.logger.Errorf("[%s] malformed JSON from peer %s: %v", handlerName, fromID, err)
+	case len(trimmed) == 0 || trimmed[0] != '{':
+		s.logger.Errorf("[%s] undecodable message from peer %s: top-level JSON value is not an object", handlerName, fromID)
+	default:
+		s.logger.Errorf("[%s] undecodable message from peer %s: field type mismatch, dropped unscored", handlerName, fromID)
+		return
+	}
+	if !isSelf {
+		s.addProtocolViolation(fromID)
+	}
 }
 
 // isBlacklistedBaseURL checks the given baseURL against the operator-configured
@@ -449,8 +491,78 @@ func extractHost(urlStr string) string {
 	return strings.ToLower(host)
 }
 
+// unsafeIPRange is a special-purpose address block that the net.IP
+// predicates in isUnsafeIP do not classify, paired with the reason reported
+// for it.
+type unsafeIPRange struct {
+	cidr   *net.IPNet
+	reason string
+}
+
+// unsafeIPRanges is the enumerated denylist of special-purpose blocks (IANA
+// registries, RFC 6890) that IsLoopback / IsPrivate / IsLinkLocal* /
+// IsUnspecified / IsGlobalUnicast do not classify. It is a list, not a rule:
+// a block added to the registries later passes until it is added here. The
+// load-bearing entry is RFC 6598 shared address space:
+// carrier NAT, and the overlay range Tailscale hands out, so an operator that
+// reaches internal services over such an overlay would otherwise have them
+// exposed to peer-advertised URLs. The IPv6 transition ranges embed an IPv4
+// address and are blocked wholesale rather than decoded.
+var unsafeIPRanges = mustParseUnsafeIPRanges(
+	unsafeIPRangeSpec{"0.0.0.0/8", "this-network address"},
+	unsafeIPRangeSpec{"100.64.0.0/10", "shared address space (RFC 6598)"},
+	unsafeIPRangeSpec{"192.0.0.0/24", "IETF protocol assignment address"},
+	unsafeIPRangeSpec{"192.0.2.0/24", "documentation address"},
+	unsafeIPRangeSpec{"198.51.100.0/24", "documentation address"},
+	unsafeIPRangeSpec{"203.0.113.0/24", "documentation address"},
+	unsafeIPRangeSpec{"198.18.0.0/15", "benchmarking address"},
+	unsafeIPRangeSpec{"192.88.99.0/24", "6to4 relay anycast address"},
+	unsafeIPRangeSpec{"240.0.0.0/4", "reserved address"},
+	unsafeIPRangeSpec{"::/96", "IPv4-compatible address"},
+	unsafeIPRangeSpec{"64:ff9b::/96", "NAT64 address"},
+	unsafeIPRangeSpec{"64:ff9b:1::/48", "local-use NAT64 address"},
+	unsafeIPRangeSpec{"100::/64", "discard-only address"},
+	unsafeIPRangeSpec{"::ffff:0:0:0/96", "IPv4-translated address"},
+	unsafeIPRangeSpec{"2001::/32", "Teredo address"},
+	unsafeIPRangeSpec{"2001:2::/48", "benchmarking address"},
+	unsafeIPRangeSpec{"2001:10::/28", "ORCHID address"},
+	unsafeIPRangeSpec{"2001:20::/28", "ORCHID address"},
+	unsafeIPRangeSpec{"2001:db8::/32", "documentation address"},
+	unsafeIPRangeSpec{"2002::/16", "6to4 address"},
+	unsafeIPRangeSpec{"3fff::/20", "documentation address"},
+	unsafeIPRangeSpec{"5f00::/16", "SRv6 SID address"},
+	unsafeIPRangeSpec{"fec0::/10", "site-local address"},
+)
+
+type unsafeIPRangeSpec struct {
+	cidr   string
+	reason string
+}
+
+func mustParseUnsafeIPRanges(specs ...unsafeIPRangeSpec) []unsafeIPRange {
+	out := make([]unsafeIPRange, 0, len(specs))
+	for _, sp := range specs {
+		_, cidr, err := net.ParseCIDR(sp.cidr)
+		if err != nil {
+			panic("p2p: invalid unsafe IP range " + sp.cidr + ": " + err.Error())
+		}
+		out = append(out, unsafeIPRange{cidr: cidr, reason: sp.reason})
+	}
+	return out
+}
+
 // isUnsafeIP checks if an IP address points to an internal/unsafe network.
 // Returns a non-empty reason string if unsafe, empty string if safe.
+//
+// Anything that is not a global unicast address is unsafe, and the
+// global-unicast space is further filtered by the enumerated denylist in
+// unsafeIPRanges, because IsGlobalUnicast() alone still admits RFC 1918,
+// RFC 6598, TEST-NET and reserved space. A special-purpose block missing from
+// that list is treated as global unicast and passes. This is the
+// static pre-filter's policy only, applied to literal IPs in announced URLs
+// (a hostname is never resolved here, see validateDataHubURL); the
+// connection-time policy is util.DefaultSSRFDialPolicy, which is deliberately
+// narrower because fetches legitimately traverse private networks.
 func isUnsafeIP(ip net.IP) string {
 	switch {
 	case ip.IsLoopback():
@@ -461,9 +573,27 @@ func isUnsafeIP(ip net.IP) string {
 		return "link-local address"
 	case ip.IsUnspecified():
 		return "unspecified address"
-	default:
-		return ""
+	case ip.IsMulticast():
+		return "multicast address"
+	case !ip.IsGlobalUnicast():
+		// Everything IsGlobalUnicast excludes is handled above except the
+		// IPv4 limited broadcast address.
+		return "broadcast address"
 	}
+
+	// Normalise IPv4-mapped IPv6 so "::ffff:100.64.0.1" matches the IPv4
+	// blocks like the plain form does.
+	if ip4 := ip.To4(); ip4 != nil {
+		ip = ip4
+	}
+
+	for _, r := range unsafeIPRanges {
+		if r.cidr.Contains(ip) {
+			return r.reason
+		}
+	}
+
+	return ""
 }
 
 // isLocalhostHostname checks if a hostname refers to localhost.
@@ -476,13 +606,18 @@ func isLocalhostHostname(hostname string) bool {
 // - Invalid schemes (only http/https allowed)
 // - Loopback addresses (127.x.x.x, ::1)
 // - Private network addresses (10.x.x.x, 172.16-31.x.x, 192.168.x.x, fc00::/7)
+// - Shared address space / carrier NAT (100.64.0.0/10)
 // - Link-local addresses (169.254.x.x, fe80::/10)
+// - Any other non-global-unicast address, or one in a special-purpose block isUnsafeIP lists
 //
 // This is a cheap static pre-filter only: it deliberately performs no DNS resolution, since
-// that would let a peer trigger a blocking lookup per announcement. A hostname that resolves
-// to an internal address therefore passes here and is stopped at connection time instead -
-// by the peer health check probe client and by the shared
-// block/subtree fetch client (util.NewSSRFSafeDialContext).
+// that would let a peer trigger a blocking lookup per announcement, so a hostname passes here
+// whatever it resolves to. At connection time the peer health check probe client and the
+// shared block/subtree fetch client (util.NewSSRFSafeDialContext with
+// util.DefaultSSRFDialPolicy) refuse loopback, link-local, unspecified and this-network
+// (0.0.0.0/8) addresses, and private ones (RFC1918, fc00::/7, 100.64.0.0/10) unless private
+// IPs are allowed. The other special-purpose ranges isUnsafeIP rejects are blocked here for
+// literal IPs only: a hostname that resolves into one of them is dialled.
 func (s *Server) validateDataHubURL(urlStr string) error {
 	if urlStr == "" {
 		return errors.NewInvalidArgumentError("DataHubURL is empty")
@@ -561,20 +696,21 @@ func (s *Server) handleRejectedTxTopic(_ context.Context, m []byte, fromID strin
 		return
 	}
 
+	// Drop messages from banned peers before decoding, so a banned peer
+	// cannot keep triggering uncached AddBanScore RPCs with malformed
+	// payloads, and before any registration or further processing. Own
+	// messages are identified by the real sender, not the claimed PeerID, so
+	// a banned peer spoofing our ID cannot dodge the skip.
+	isSelf := fromID == s.P2PClient.GetID()
+	if !isSelf && s.shouldSkipBannedPeer(fromID, "handleRejectedTxTopic") {
+		return
+	}
+
 	rejectedTxMessage = RejectedTxMessage{}
 
 	err = json.Unmarshal(m, &rejectedTxMessage)
 	if err != nil {
-		s.logger.Errorf("[handleRejectedTxTopic] json unmarshal error: %v", err)
-		return
-	}
-
-	// Drop messages from banned peers before any registration or further
-	// processing (and before field validation and the spoof check, so a
-	// banned peer cannot keep triggering uncached AddBanScore RPCs). Own
-	// messages are identified by the real sender, not the claimed PeerID, so
-	// a banned peer spoofing our ID cannot dodge the skip.
-	if fromID != s.P2PClient.GetID() && s.shouldSkipBannedPeer(fromID, "handleRejectedTxTopic") {
+		s.handleGossipDecodeError("handleRejectedTxTopic", m, fromID, isSelf, err)
 		return
 	}
 
@@ -585,7 +721,7 @@ func (s *Server) handleRejectedTxTopic(_ context.Context, m []byte, fromID strin
 
 	if err = rejectedTxMessage.validateFields(); err != nil {
 		s.logger.Errorf("[handleRejectedTxTopic] invalid rejected tx message field from peer %s: %v", fromID, err)
-		if fromID != s.P2PClient.GetID() {
+		if !isSelf {
 			s.addProtocolViolation(fromID)
 		}
 		return
@@ -719,6 +855,17 @@ type peerHeightClaim struct {
 // sanitizeAdvertisedTip validates a peer's advertised tip. On success it
 // returns the claim both capped for sync decisions and as advertised.
 func (s *Server) sanitizeAdvertisedTip(peerID string, advertisedHeight uint32, advertisedHash string, localHeight uint32) (peerHeightClaim, *chainhash.Hash, bool) {
+	// Require the full 64-character form before decoding: NewHashFromStr
+	// zero-pads a short or empty string instead of failing, which would let an
+	// omitted best_block_hash register the peer with the all-zero hash and
+	// satisfy the "tip is known" gates in the sync coordinator. Debug, not
+	// Warn: handleBlockTopic charges a short hash before calling here, so only
+	// node_status reaches this check, and node_status never scores a tip.
+	if len(advertisedHash) != chainhash.MaxHashStringSize {
+		s.logger.Debugf("[sanitizeAdvertisedTip] rejecting advertised tip from peer %s: block hash length %d, expected %d", peerID, len(advertisedHash), chainhash.MaxHashStringSize)
+		return peerHeightClaim{}, nil, false
+	}
+
 	hash, err := chainhash.NewHashFromStr(advertisedHash)
 	if err != nil {
 		// Log the length, never the value: node_status deliberately feeds the
@@ -1065,8 +1212,9 @@ func (s *Server) cleanupPeerMaps() {
 	// being announced.
 	seenBlockExpired := s.blockSeenHashes.DeleteExpired(now)
 	seenSubtreeExpired := s.subtreeSeenHashes.DeleteExpired(now)
-	if seenBlockExpired > 0 || seenSubtreeExpired > 0 {
-		s.logger.Infof("[cleanupPeerMaps] removed %d expired seen-block-hash entries, %d expired seen-subtree-hash entries", seenBlockExpired, seenSubtreeExpired)
+	rejectedTxExpired := s.rejectedTxEgress.deleteExpired(now)
+	if seenBlockExpired > 0 || seenSubtreeExpired > 0 || rejectedTxExpired > 0 {
+		s.logger.Infof("[cleanupPeerMaps] removed %d expired seen-block-hash entries, %d expired seen-subtree-hash entries, %d expired rejected-tx dedup entries", seenBlockExpired, seenSubtreeExpired, rejectedTxExpired)
 	}
 
 	// Evict expired reputationCache entries. shouldSkipUnhealthyPeer only ever
@@ -1152,8 +1300,8 @@ func (s *Server) cleanupPeerMaps() {
 	}
 
 	// Log current sizes
-	s.logger.Infof("[cleanupPeerMaps] current map sizes - blocks: %d, subtrees: %d, seen block hashes: %d, seen subtree hashes: %d",
-		s.blockPeerMap.Len(), s.subtreePeerMap.Len(), s.blockSeenHashes.Len(), s.subtreeSeenHashes.Len())
+	s.logger.Infof("[cleanupPeerMaps] current map sizes - blocks: %d, subtrees: %d, seen block hashes: %d, seen subtree hashes: %d, rejected-tx dedup: %d",
+		s.blockPeerMap.Len(), s.subtreePeerMap.Len(), s.blockSeenHashes.Len(), s.subtreeSeenHashes.Len(), s.rejectedTxEgress.size())
 }
 
 // startPeerMapCleanup starts the periodic cleanup goroutine
@@ -1347,11 +1495,21 @@ func (s *Server) getPeerFromMap(peerMap *cappedPeerMap, hash string, mapType str
 	return entry.peerID, nil
 }
 
-// parseHash converts a string hash to chainhash
+// parseHash converts a gossip hash string to a chainhash. It requires the
+// full 64-hex-character form: chainhash.NewHashFromStr zero-pads anything
+// shorter (an empty string decodes to the all-zero hash with a nil error), so
+// an omitted or truncated field would otherwise pass as a well-formed hash.
+// The value is only echoed to the log once its length is known to be bounded.
 func (s *Server) parseHash(hashStr string, context string) (*chainhash.Hash, error) {
+	if len(hashStr) != chainhash.MaxHashStringSize {
+		err := errors.NewInvalidArgumentError("hash length %d, expected %d hex characters", len(hashStr), chainhash.MaxHashStringSize)
+		s.logger.Errorf("[%s] rejecting hash: %v", context, err)
+		return nil, err
+	}
+
 	hash, err := chainhash.NewHashFromStr(hashStr)
 	if err != nil {
-		s.logger.Errorf("[%s] error getting chainhash from string %s: %v", context, hashStr, err)
+		s.logger.Errorf("[%s] error getting chainhash from string %q: %v", context, hashStr, err)
 		return nil, err
 	}
 

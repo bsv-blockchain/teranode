@@ -94,7 +94,8 @@ func (s *Service) AddObserver(observer pruner.Observer) {
 }
 
 // Prune removes transactions marked for deletion at or before the specified height.
-// Returns the number of records processed and any error encountered.
+// Returns the number of records processed and any error encountered. Each chunk commits on its
+// own, so on an error the count is what the committed chunks deleted.
 // This method is synchronous and blocks until pruning completes or context is cancelled.
 func (s *Service) Prune(ctx context.Context, blockHeight uint32, blockHashStr string) (int64, error) {
 	if blockHeight == 0 {
@@ -110,8 +111,9 @@ func (s *Service) Prune(ctx context.Context, blockHeight uint32, blockHashStr st
 	// Execute the cleanup
 	deletedCount, err := s.deleteTombstoned(ctx, blockHeight)
 	if err != nil {
-		s.logger.Errorf("[pruner][%s:%d] phase 2: cleanup failed: %v", blockHashStr, blockHeight, err)
-		return 0, err
+		s.logger.Errorf("[pruner][%s:%d] phase 2: cleanup failed after deleting %s records: %v",
+			blockHashStr, blockHeight, util.FormatComma(deletedCount), err)
+		return deletedCount, err
 	}
 
 	// Calculate throughput
@@ -174,66 +176,123 @@ func (s *Service) deleteTombstoned(ctx context.Context, blockHeight uint32) (int
 
 	s.clearUnminedDeleteAtHeight(ctx, blockHeight)
 
+	chunkSize := deleteChunkSize(s.settings)
+
 	// Defensive child verification is conditional on the UTXODefensiveEnabled setting
 	// When disabled, parents are deleted without verifying children are stable
-	var deleteQuery string
-	var result interface{ RowsAffected() (int64, error) }
-	var err error
-
 	if !s.defensiveEnabled {
-		// Defensive mode disabled - delete all transactions past their expiration
-		deleteQuery = `
-			DELETE FROM transactions
-			WHERE delete_at_height IS NOT NULL
-			  AND delete_at_height <= $1
-			  AND (unmined_since IS NULL OR conflicting)
-		`
-		result, err = s.db.ExecContext(ctx, deleteQuery, blockHeight)
-	} else {
-		// Defensive mode enabled - verify ALL spending children are stable before deletion
-		// This prevents orphaning any child transaction
-		conflictingClause := ""
-		if s.reapConflicting != nil {
-			conflictingClause = "AND NOT t.conflicting"
+		deleteQuery, remainingQuery := DeleteStatements(false, false)
+
+		return s.deleteInChunks(ctx, chunkSize, deleteQuery, remainingQuery, blockHeight)
+	}
+
+	// Defensive mode enabled - verify ALL spending children are stable before deletion.
+	// This prevents orphaning any child transaction. Conflicting records are left to the reaper.
+	deleteQuery, remainingQuery := DeleteStatements(true, s.reapConflicting != nil)
+
+	count, err := s.deleteInChunks(ctx, chunkSize, deleteQuery, remainingQuery, blockHeight, safetyWindow)
+	if err != nil {
+		return count, err
+	}
+
+	reaped, reapErr := s.reapExpiredConflicting(ctx, blockHeight, safetyWindow)
+	if reapErr != nil {
+		return count, reapErr
+	}
+
+	return count + reaped, nil
+}
+
+// defaultDeleteChunkSize is the chunk deleteTombstoned uses when pruner_utxoChunkSize is below 1.
+const defaultDeleteChunkSize = 1000
+
+// deleteChunkSize is how many transactions one DELETE statement of the pruner removes:
+// pruner_utxoChunkSize, defaulted below 1. Each row also removes its inputs, outputs and
+// block_ids by cascade.
+func deleteChunkSize(tSettings *settings.Settings) int {
+	if n := tSettings.Pruner.UTXOChunkSize; n >= 1 {
+		return n
+	}
+
+	return defaultDeleteChunkSize
+}
+
+// DeleteFilter selects the records the pruner may delete when defensive mode is off. It takes the
+// block height as $1 and expects the transactions table aliased as t.
+const DeleteFilter = `t.delete_at_height IS NOT NULL
+				  AND t.delete_at_height <= $1
+				  AND (t.unmined_since IS NULL OR t.conflicting)`
+
+// DeleteStatements returns the pruner's chunk DELETE and its check for candidates left, with
+// defensive mode on or off. Both take the block height as $1 and, in defensive mode, the safety
+// window as $2; the DELETE takes the chunk size after them. excludeConflicting leaves conflicting
+// records out of both, for the reaper.
+//
+// The DELETE repeats the DAH conditions outside the chunk, so a selected row whose DAH is cleared
+// while the statement waits for its lock is rechecked against its latest version and kept. That
+// makes a short chunk no proof that the backlog is done; the check runs the same candidate filter.
+func DeleteStatements(defensive, excludeConflicting bool) (deleteQuery, remainingQuery string) {
+	filter, nArgs := DeleteFilter, 1
+	if defensive {
+		filter, nArgs = DefensiveDeleteFilter, 2
+	}
+
+	candidates := `SELECT t.id FROM transactions t WHERE ` + filter
+	if excludeConflicting {
+		candidates += ` AND NOT t.conflicting`
+	}
+
+	deleteQuery = fmt.Sprintf(`
+		DELETE FROM transactions
+		WHERE id IN (%s LIMIT $%d)
+		  AND delete_at_height IS NOT NULL
+		  AND delete_at_height <= $1
+		  AND (unmined_since IS NULL OR conflicting)
+	`, candidates, nArgs+1)
+
+	return deleteQuery, `SELECT EXISTS (` + candidates + `)`
+}
+
+// deleteInChunks runs deleteQuery, chunkSize rows per statement, until a short chunk is followed
+// by a remainingQuery that finds no candidate left. Both statements come from DeleteStatements
+// and take args as $1 onwards. Each statement commits on its own, so a large backlog is never one
+// unbounded statement holding every row lock and every cascaded delete until it commits. The
+// count is what the statements deleted before any error.
+func (s *Service) deleteInChunks(ctx context.Context, chunkSize int, deleteQuery, remainingQuery string, args ...interface{}) (int64, error) {
+	deleteArgs := append(append(make([]interface{}, 0, len(args)+1), args...), chunkSize)
+
+	var total int64
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return total, errors.NewStorageError("pruning cancelled after deleting %d transactions", total, err)
 		}
 
-		deleteQuery = `
-			DELETE FROM transactions
-			WHERE id IN (
-				SELECT t.id
-				FROM transactions t
-				WHERE ` + DefensiveDeleteFilter + `
-				  ` + conflictingClause + `
-			)
-		`
-		result, err = s.db.ExecContext(ctx, deleteQuery, blockHeight, safetyWindow)
+		result, err := s.db.ExecContext(ctx, deleteQuery, deleteArgs...)
 		if err != nil {
-			return 0, errors.NewStorageError("failed to delete transactions", err)
+			return total, errors.NewStorageError("failed to delete transactions", err)
 		}
 
-		count, rowsErr := result.RowsAffected()
-		if rowsErr != nil {
-			return 0, errors.NewStorageError("failed to get rows affected", rowsErr)
+		count, err := result.RowsAffected()
+		if err != nil {
+			return total, errors.NewStorageError("failed to get rows affected", err)
 		}
 
-		reaped, reapErr := s.reapExpiredConflicting(ctx, blockHeight, safetyWindow)
-		if reapErr != nil {
-			return count, reapErr
+		total += count
+
+		if count == int64(chunkSize) {
+			continue
 		}
 
-		return count + reaped, nil
-	}
+		var remaining bool
+		if err = s.db.QueryRowContext(ctx, remainingQuery, args...).Scan(&remaining); err != nil {
+			return total, errors.NewStorageError("failed to check for transactions left to delete", err)
+		}
 
-	if err != nil {
-		return 0, errors.NewStorageError("failed to delete transactions", err)
+		if !remaining {
+			return total, nil
+		}
 	}
-
-	count, err := result.RowsAffected()
-	if err != nil {
-		return 0, errors.NewStorageError("failed to get rows affected", err)
-	}
-
-	return count, nil
 }
 
 // clearUnminedDeleteAtHeight clears delete_at_height on unmined, non-conflicting, non-preserved records
