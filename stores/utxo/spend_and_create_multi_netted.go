@@ -57,8 +57,8 @@ type UnfinishedListWriter interface {
 	ReverseMissing(ctx context.Context, tx *bt.Tx, txid chainhash.Hash, blockHeight uint32) (reversed bool, err error)
 	// ReportUncheckedReleases logs and counts txids, which a list could not check or clear for a
 	// release (its bound ran out before the probe, or the probe or give-back failed), as a rollback
-	// that skips its probe is logged and counted: a write the list made for one a release deleted is
-	// left naming no record.
+	// that skips its probe is logged and counted: a write the list made for one a release deleted may
+	// be left naming no record.
 	ReportUncheckedReleases(txids []chainhash.Hash)
 	// FinishFoundUnfinished finishes tx's record when it is one CreateUnfinished left unfinished and
 	// was not written by the caller, keeping every claim it holds. Any other record is left as it is.
