@@ -462,16 +462,11 @@ func TestRunningCapFailedLockKeepsTheTxsForTheNextBlock(t *testing.T) {
 		mend     func(f *capFixture)
 		failures float64
 		locked   []chainhash.Hash
-		// minedNext has the next block mine both, as a fork block a reorg makes best can: its move
-		// unlocks what the failed lock locked, since the best-chain mark does not.
-		minedNext bool
 	}{
-		{"lock fails", func(f *capFixture) { f.store.failWith(refused) }, func(f *capFixture) { f.store.failWith(nil) }, 1, nil, false},
-		{"lock fails part way", func(f *capFixture) { f.store.failNextWith(refused, 1, 1) }, func(f *capFixture) { f.store.failWith(nil) }, 1, []chainhash.Hash{stuck}, false},
-		{"descendants' lock fails", func(f *capFixture) { f.store.failNextWith(refused, 2, 0) }, func(f *capFixture) { f.store.failWith(nil) }, 1, []chainhash.Hash{stuck}, false},
-		{"root mined as the lock landed", func(f *capFixture) { f.store.setMined(stuck) }, func(f *capFixture) { f.store.clearMined() }, 0, nil, false},
-		{"lock fails part way, then a block mines them", func(f *capFixture) { f.store.failNextWith(refused, 1, 1) }, func(f *capFixture) { f.store.failWith(nil) }, 1, []chainhash.Hash{stuck}, true},
-		{"descendants' lock fails, then a block mines them", func(f *capFixture) { f.store.failNextWith(refused, 2, 0) }, func(f *capFixture) { f.store.failWith(nil) }, 1, []chainhash.Hash{stuck}, true},
+		{"lock fails", func(f *capFixture) { f.store.failWith(refused) }, func(f *capFixture) { f.store.failWith(nil) }, 1, nil},
+		{"lock fails part way", func(f *capFixture) { f.store.failNextWith(refused, 1, 1) }, func(f *capFixture) { f.store.failWith(nil) }, 1, []chainhash.Hash{stuck}},
+		{"descendants' lock fails", func(f *capFixture) { f.store.failNextWith(refused, 2, 0) }, func(f *capFixture) { f.store.failWith(nil) }, 1, []chainhash.Hash{stuck}},
+		{"root mined as the lock landed", func(f *capFixture) { f.store.setMined(stuck) }, func(f *capFixture) { f.store.clearMined() }, 0, nil},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newCapFixture(t, true)
@@ -491,25 +486,11 @@ func TestRunningCapFailedLockKeepsTheTxsForTheNextBlock(t *testing.T) {
 			}
 
 			c.mend(f)
-
-			if c.minedNext {
-				f.moveForward(t, f.block(t, capTestTip+1, 3, stuck, child))
-
-				f.requireInPool(t, false, stuck, child)
-				require.False(t, f.store.isLocked(stuck), "the move unlocks what the failed lock locked")
-				require.False(t, f.store.isLocked(child))
-				require.Empty(t, f.stp.capUnsure)
-				require.Zero(t, f.stp.capDroppedCount.Load())
-
-				return
-			}
-
 			f.moveForward(t, f.block(t, capTestTip+1, 3, capTxHash("mined-2")))
 
 			f.requireInPool(t, false, stuck, child)
 			require.True(t, f.store.isLocked(stuck))
 			require.True(t, f.store.isLocked(child))
-			require.Empty(t, f.stp.capUnsure, "a drop that succeeds forgets the earlier failure")
 		})
 	}
 }
@@ -610,10 +591,8 @@ func TestRunningCapMinedDroppedParentReleasesItsChildren(t *testing.T) {
 	f.stp.RecordReloadCap(capTestTip, f.testCap(), []chainhash.Hash{dropped})
 
 	require.Empty(t, f.filter(capTx{capTxHash("early-child"), dropped, capFreshPosition}))
-	require.NoError(t, f.store.SetLocked(t.Context(), []chainhash.Hash{dropped}, true))
 
 	f.moveForward(t, f.block(t, capTestTip, 2, dropped))
-	require.False(t, f.store.isLocked(dropped), "the block's move unlocks it")
 
 	child := capTxHash("child")
 	require.Equal(t, []chainhash.Hash{child}, f.filter(capTx{child, dropped, capFreshPosition + 1}),
@@ -632,17 +611,12 @@ func TestRunningCapDroppedSetExpires(t *testing.T) {
 	f.stp.recordCapDropLocked(pending, capTestTip, false)
 	f.stp.droppedMu.Unlock()
 
-	unsure := capTxHash("unsure")
-	f.stp.noteCapUnsure([]chainhash.Hash{unsure}, capTestTip)
-
 	f.stp.expireCapDrops(capTestTip + capTestKeep - 1)
 	require.Equal(t, int64(2), f.stp.capDroppedCount.Load())
-	require.Contains(t, f.stp.capUnsure, unsure)
 
 	f.stp.expireCapDrops(capTestTip + capTestKeep)
 	require.Equal(t, int64(1), f.stp.capDroppedCount.Load())
 	require.Contains(t, f.stp.capDropped, pending)
-	require.NotContains(t, f.stp.capUnsure, unsure, "a possible lock is remembered as long as a drop")
 }
 
 // A reorg's move-back returns an old tx to the pool, and the walk of the reorg's forward block finds
@@ -761,38 +735,25 @@ func TestRunningCapClearedByReorgAndReset(t *testing.T) {
 }
 
 // A block that mines a dropped hash forgets and unlocks it. A failed unlock fails the move, which
-// puts the forgotten hashes back.
+// A move that fails after forgetting the drops its block mines puts them back.
 func TestRunningCapFailedMoveRestoresForgottenDrops(t *testing.T) {
 	f := newCapFixture(t, true)
 
 	mined, kept := capTxHash("mined"), capTxHash("kept")
 	f.stp.RecordReloadCap(capTestTip, f.testCap(), []chainhash.Hash{mined, kept})
-	require.NoError(t, f.store.SetLocked(t.Context(), []chainhash.Hash{mined, kept}, true))
 
 	set := NewSortedHashSet(1)
 	require.NoError(t, set.Put(mined))
 	require.NoError(t, set.Freeze(1))
 
-	f.store.failWith(errors.NewStorageError("unlock refused"))
-
-	forgotten, err := f.stp.releaseMinedCapDrops(t.Context(), set)
-	require.Error(t, err, "a failed unlock fails the move")
+	forgotten := f.stp.forgetMinedCapDrops(set)
 	require.Contains(t, forgotten, mined)
 	require.NotContains(t, f.stp.capDropped, mined)
+	require.Contains(t, f.stp.capDropped, kept)
 
 	f.stp.restoreForgottenCapDrops(forgotten)
 	require.Contains(t, f.stp.capDropped, mined)
 	require.Equal(t, int64(2), f.stp.capDroppedCount.Load())
-
-	f.store.failWith(nil)
-
-	forgotten, err = f.stp.releaseMinedCapDrops(t.Context(), set)
-	require.NoError(t, err)
-	require.Contains(t, forgotten, mined)
-	require.NotContains(t, f.stp.capDropped, mined)
-	require.Contains(t, f.stp.capDropped, kept)
-	require.False(t, f.store.isLocked(mined), "a block that mines a dropped hash unlocks it")
-	require.True(t, f.store.isLocked(kept))
 }
 
 // A tx the walk found over the cap that has left the pool since, by a conflict removal for one, is

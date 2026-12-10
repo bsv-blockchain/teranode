@@ -1111,18 +1111,13 @@ func TestRestoreReorgDeletedTxsClearsAMarkerLeftByAnInterruptedRepair(t *testing
 
 	stp.utxoStore = realStore
 
-	// Under strict lane input the running cap may have locked the record; the repair unlocks it.
-	stp.settings.UtxoStore.LaneMigration = settings.LaneMigrationRows
-	require.NoError(t, realStore.SetLocked(ctx, []chainhash.Hash{*first.TxIDChainHash()}, true))
-
 	unmined, err := stp.restoreReorgDeletedTxs(ctx, block)
 	require.NoError(t, err)
 	require.False(t, containsTx(unmined, first), "a tx mined on the current chain is not put back in block assembly")
 
-	after, err := realStore.Get(ctx, first.TxIDChainHash(), fields.BlockIDs, fields.UnminedSince, fields.Locked)
+	after, err := realStore.Get(ctx, first.TxIDChainHash(), fields.BlockIDs, fields.UnminedSince)
 	require.NoError(t, err)
 	require.Zero(t, after.UnminedSince, "the retry clears the marker")
-	require.False(t, after.Locked, "the retry unlocks the record before it marks it")
 
 	exists, err = stp.subtreeStore.Exists(ctx, blockHash[:], fileformat.FileTypeReorgDeletedTxs)
 	require.NoError(t, err)

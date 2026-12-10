@@ -1158,46 +1158,6 @@ func TestReorgDifferential_DroppedTxsForgottenWhenTheWinnersMineThem(t *testing.
 	require.Equal(t, []chainhash.Hash{chainhash.HashH([]byte("dropped-and-never-mined"))}, dropped)
 }
 
-// The fast path forgets the running cap's drops the winners mine, and unlocks them, so the mark that
-// puts the winners on the longest chain does not leave one locked.
-func TestReorgFastPath_UnlocksTheCapDropsTheWinnersMine(t *testing.T) {
-	sc := newReorgScenario(t, smallScenarioConfig())
-
-	mined, kept := sc.hash(sc.winnerIDs[0]), chainhash.HashH([]byte("cap-dropped-never-mined"))
-
-	sc.stp.droppedMu.Lock()
-	sc.stp.recordCapDropLocked(mined, 1, true)
-	sc.stp.recordCapDropLocked(kept, 1, true)
-	sc.stp.droppedMu.Unlock()
-
-	unlocks := &capUnlockRecorder{Store: sc.stp.utxoStore}
-	sc.stp.utxoStore = unlocks
-
-	var rec fastPathRun
-
-	require.NoError(t, recordingFastPath(&rec)(t, sc))
-	require.True(t, rec.applied, "the fast path ran")
-
-	require.NotContains(t, sc.stp.capDropped, mined)
-	require.Contains(t, sc.stp.capDropped, kept)
-	require.Equal(t, []chainhash.Hash{mined}, unlocks.unlocked)
-}
-
-// capUnlockRecorder records the hashes a UTXO store is asked to unlock, and writes nothing: the
-// scenario stores no record for a winner.
-type capUnlockRecorder struct {
-	utxo.Store
-	unlocked []chainhash.Hash
-}
-
-func (s *capUnlockRecorder) SetLocked(_ context.Context, hashes []chainhash.Hash, value bool) error {
-	if !value {
-		s.unlocked = append(s.unlocked, hashes...)
-	}
-
-	return nil
-}
-
 // A declined fast path leaves the slow path to keep a set per forward block, exactly as with the fast
 // path off: one entry for each block that mined something, none for an empty one.
 func TestReorgDifferential_FastPathDeclineKeepsPerBlockSets(t *testing.T) {

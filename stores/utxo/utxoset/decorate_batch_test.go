@@ -1,6 +1,7 @@
 package utxoset
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -8,6 +9,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/stretchr/testify/require"
@@ -235,43 +237,103 @@ func TestLockUnmined(t *testing.T) {
 		require.Empty(t, got)
 	})
 
-	t.Run("a lock during a mine waits for it and skips", func(t *testing.T) {
-		tx := create(t)
+	// lanesOn runs the running cap (lane positions kept) until the subtest ends.
+	lanesOn := func(t *testing.T) {
+		t.Helper()
 
-		done := make(chan []chainhash.Hash, 1)
+		prev := s.settings.UtxoStore.LaneMigration
+		s.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+		t.Cleanup(func() { s.settings.UtxoStore.LaneMigration = prev })
+	}
 
-		s.minedReleaseHook = func() {
-			go func() {
-				got, err := s.LockUnmined(ctx, []chainhash.Hash{*tx.TxIDChainHash()})
-				if err != nil {
-					got = []chainhash.Hash{{}}
-				}
+	markOn := func(t *testing.T, tx *bt.Tx) {
+		t.Helper()
 
-				done <- got
-			}()
+		require.NoError(t, s.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*tx.TxIDChainHash()}, true))
+	}
 
-			// the lock either waits on the row the mine holds, or finishes before the mine commits
-			require.Eventually(t, func() bool {
-				if len(done) != 0 {
-					return true
-				}
+	// A fork block's mine leaves the marker, so the cap can lock after it; when that block becomes
+	// best, the mark unlocks while the cap runs, and is unchanged with lanes off.
+	for _, capRuns := range []bool{true, false} {
+		t.Run(fmt.Sprintf("a lock after a fork mine, then the longest-chain mark, cap runs %t", capRuns), func(t *testing.T) {
+			tx := create(t)
+			mine(t, tx, false)
+			require.Len(t, lockUnmined(t, tx), 1)
 
-				var waiting int
-				require.NoError(t, s.pool.QueryRow(ctx,
-					`SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%off_chain_since IS NOT NULL%FOR UPDATE%'`).Scan(&waiting))
+			child := mkSpender(t, tx, 0)
+			_, err := s.Create(ctx, child, 700_102)
+			require.NoError(t, err)
 
-				return waiting != 0
-			}, 5*time.Second, 5*time.Millisecond)
-		}
+			if capRuns {
+				lanesOn(t)
+			}
 
-		t.Cleanup(func() { s.minedReleaseHook = nil })
+			markOn(t, tx)
 
-		mine(t, tx, true)
-		s.minedReleaseHook = nil
+			require.Equal(t, !capRuns, locked(t, tx))
+			require.Empty(t, lockUnmined(t, tx), "the marked record is skipped")
 
-		require.Empty(t, <-done, "the lock skips the transaction the mine cleared")
-		require.False(t, locked(t, tx), "a mined transaction is not left locked")
-	})
+			_, err = spendOnly(ctx, s, child, 700_102)
+			require.Equal(t, capRuns, err == nil, "its outputs are spendable only once unlocked: %v", err)
+		})
+	}
+
+	for _, c := range []struct {
+		name    string
+		hook    *func()
+		prepare func(t *testing.T, tx *bt.Tx)
+		write   func(t *testing.T, tx *bt.Tx)
+	}{
+		{"a lock during a mine waits for it and skips", &s.minedReleaseHook, func(*testing.T, *bt.Tx) {}, func(t *testing.T, tx *bt.Tx) { mine(t, tx, true) }},
+		{"a lock during a longest-chain mark waits for it and skips", &s.markReleaseHook, func(t *testing.T, tx *bt.Tx) {
+			mine(t, tx, false)
+			lanesOn(t)
+		}, markOn},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			tx := create(t)
+			c.prepare(t, tx)
+
+			done := make(chan []chainhash.Hash, 1)
+
+			*c.hook = func() {
+				go func() {
+					got, err := s.LockUnmined(ctx, []chainhash.Hash{*tx.TxIDChainHash()})
+					if err != nil {
+						got = []chainhash.Hash{{}}
+					}
+
+					done <- got
+				}()
+
+				// the lock either waits on the row the mine holds, or finishes before the mine commits
+				require.Eventually(t, func() bool {
+					if len(done) != 0 {
+						return true
+					}
+
+					var waiting int
+					require.NoError(t, s.pool.QueryRow(ctx,
+						`SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE '%off_chain_since IS NOT NULL%FOR UPDATE%'`).Scan(&waiting))
+
+					return waiting != 0
+				}, 5*time.Second, 5*time.Millisecond)
+			}
+
+			t.Cleanup(func() { *c.hook = nil })
+
+			c.write(t, tx)
+			*c.hook = nil
+
+			select {
+			case got := <-done:
+				require.Empty(t, got, "the lock skips the transaction the write cleared")
+			case <-time.After(30 * time.Second):
+				require.FailNow(t, "the write never reached its lock release")
+			}
+			require.False(t, locked(t, tx), "a mined transaction is not left locked")
+		})
+	}
 }
 
 // BenchmarkLockUnmined compares the conditional lock with what it replaced: a lock, then a read of

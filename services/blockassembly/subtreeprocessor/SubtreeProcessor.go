@@ -249,8 +249,7 @@ type SubtreeProcessor struct {
 	// capRoots is what the last block walk found over the cap, ready once its move committed;
 	// capRoots and capRootsReady are processor goroutine only.
 	// capDropped holds the hashes the cap dropped, and capPendingLock how many of them are not
-	// locked yet, both guarded by droppedMu. capUnsure holds, with the height they were tried at, the
-	// pooled hashes a failed lock may have locked, also guarded by droppedMu.
+	// locked yet, both guarded by droppedMu.
 	laneCap         atomic.Pointer[laneCapView]
 	laneCapRead     func(ctx context.Context, target *chainhash.Hash, height uint32) (*lane.Cap, error)
 	capNextRead     atomic.Pointer[capReadRequest]
@@ -263,7 +262,6 @@ type SubtreeProcessor struct {
 	capDropped      map[chainhash.Hash]capDrop
 	capDroppedCount atomic.Int64
 	capPendingLock  int
-	capUnsure       map[chainhash.Hash]uint32
 
 	// recentMined holds the transaction sets of the blocks block assembly moved forward onto
 	// in the last blockassembly_minedTxSetRetention, so a late hand-off of a transaction one
@@ -8842,18 +8840,13 @@ func (stp *SubtreeProcessor) moveForwardBlockDeferringDrain(ctx context.Context,
 		}()
 	}
 
-	// so are the running cap's, unlocked: a mined drop's children may join the pool
-	forgottenCap, capErr := stp.releaseMinedCapDrops(ctx, transactionMap)
-	if len(forgottenCap) != 0 {
+	// so are the running cap's: a mined drop's children may join the pool
+	if forgotten := stp.forgetMinedCapDrops(transactionMap); len(forgotten) != 0 {
 		defer func() {
 			if err != nil {
-				stp.restoreForgottenCapDrops(forgottenCap)
+				stp.restoreForgottenCapDrops(forgotten)
 			}
 		}()
-	}
-
-	if capErr != nil {
-		return nil, nil, nil, capErr
 	}
 
 	if stp.reorgForwardTxMapSubtrees != nil {

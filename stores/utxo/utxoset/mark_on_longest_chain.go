@@ -177,16 +177,25 @@ func (s *Store) logMissingOnLongestChain(txHashes []chainhash.Hash, seen map[cha
 // startup repair would report every such transaction as one the store does not hold. The probe
 // runs only when something was missed, so the ordinary path costs one statement per leaf group.
 func (s *Store) markOn(ctx context.Context, txids [][]byte) ([]chainhash.Hash, error) {
-	var reached []chainhash.Hash
+	var (
+		reached []chainhash.Hash
+		err     error
+	)
 
-	for _, g := range leafGroups(txids) {
-		// NULL, because the chain contains these transactions.
-		marked, err := queryTxids(ctx, s.pool, markOnLongestChainSQL, g.leaf, g.txids, nil)
-		if err != nil {
-			return nil, errors.NewStorageError("[utxoset][MarkTransactionsOnLongestChain] update", err)
-		}
+	if s.unlocksOnMark() {
+		err = withDeadlockRetry(ctx, "mark_on_longest_chain", func() error {
+			var err error
 
-		reached = append(reached, marked...)
+			reached, err = s.markOnUnlockingOnce(ctx, txids)
+
+			return err
+		})
+	} else {
+		reached, err = s.markOnOnly(ctx, txids)
+	}
+
+	if err != nil {
+		return nil, err
 	}
 
 	if len(reached) == len(txids) {
@@ -202,6 +211,93 @@ func (s *Store) markOn(ctx context.Context, txids [][]byte) ([]chainhash.Hash, e
 
 	for i := range also {
 		reached = append(reached, also[i].txid)
+	}
+
+	return reached, nil
+}
+
+// unlocksOnMark reports whether mark-on also releases locks: whenever the running cap runs, which
+// is whenever lane positions are kept. The cap locks a transaction only while its marker is set
+// (LockUnmined), and a fork block that mined it can then become best; this mark is the write that
+// takes it onto the longest chain, as the mine is for a block already on it.
+func (s *Store) unlocksOnMark() bool {
+	return s.settings != nil && s.settings.UtxoStore.LaneMigration.Stamps()
+}
+
+// markOnOnly clears the markers, one statement per leaf group, and returns the rows it reached.
+func (s *Store) markOnOnly(ctx context.Context, txids [][]byte) ([]chainhash.Hash, error) {
+	var reached []chainhash.Hash
+
+	for _, g := range leafGroups(txids) {
+		// NULL, because the chain contains these transactions.
+		marked, err := queryTxids(ctx, s.pool, markOnLongestChainSQL, g.leaf, g.txids, nil)
+		if err != nil {
+			return nil, errors.NewStorageError("[utxoset][MarkTransactionsOnLongestChain] update", err)
+		}
+
+		reached = append(reached, marked...)
+	}
+
+	return reached, nil
+}
+
+// markOnUnlockingOnce clears the markers and then releases the locks, in one database transaction,
+// in the mine's order (recordMined): clearing a marker takes the identity row's lock, so a
+// LockUnmined either waits and finds the marker clear, or locked first and is released here. The
+// release is releaseLocksOnMine's and releaseUTXOLocks', narrowed to the identity rows it unlocked.
+func (s *Store) markOnUnlockingOnce(ctx context.Context, txids [][]byte) ([]chainhash.Hash, error) {
+	dbTx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, errors.NewStorageError("[utxoset][MarkTransactionsOnLongestChain] begin", err)
+	}
+
+	defer func() { _ = dbTx.Rollback(ctx) }()
+
+	var reached []chainhash.Hash
+
+	for _, g := range leafGroups(txids) {
+		marked, err := queryTxids(ctx, dbTx, markOnLongestChainSQL, g.leaf, g.txids, nil)
+		if err != nil {
+			return nil, errors.NewStorageError("[utxoset][MarkTransactionsOnLongestChain] update", err)
+		}
+
+		reached = append(reached, marked...)
+	}
+
+	// The cap's lock (LockUnmined) always sets the identity row's bit, so only a transaction whose
+	// identity row was locked has containment and UTXO rows to release; a mark with none locked,
+	// the usual case, pays one statement per leaf group.
+	var released [][]byte
+
+	for _, g := range leafGroups(txids) {
+		hs, err := queryTxids(ctx, dbTx, releaseIdentLockSQL, g.leaf, g.txids, FlagLocked)
+		if err != nil {
+			return nil, errors.NewStorageError("[utxoset][MarkTransactionsOnLongestChain] release identity lock", err)
+		}
+
+		for i := range hs {
+			released = append(released, hs[i][:])
+		}
+	}
+
+	if s.markReleaseHook != nil {
+		s.markReleaseHook()
+	}
+
+	if len(released) > 0 {
+		floor := s.lookupFloor()
+
+		if _, err := queryTxids(ctx, dbTx, releaseMinedLockSQL, released, FlagLocked, floor); err != nil {
+			return nil, errors.NewStorageError("[utxoset][MarkTransactionsOnLongestChain] release containment lock", err)
+		}
+
+		if err := releaseUTXOLocks(ctx, dbTx, released, floor); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := dbTx.Commit(ctx); err != nil {
+		return nil, errors.NewStorageError("[utxoset][MarkTransactionsOnLongestChain] commit", err)
 	}
 
 	return reached, nil

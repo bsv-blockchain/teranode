@@ -5,7 +5,6 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
-	"github.com/bsv-blockchain/teranode/services/blockassembly/subtreeprocessor"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/util/lane"
 )
@@ -31,8 +30,8 @@ type reloadCap struct {
 	height uint32
 	// firsts holds, by lane, the first position of the lane's cap grant; 0 caps nothing.
 	firsts [lane.MaxLane + 1]uint64
-	// skipped holds the records skipped, and toLock those of them to lock: each one not known to be
-	// locked.
+	// skipped holds the records skipped, and toLock those of them to lock under strict lane input:
+	// every one, including one read locked, since the lock also reports which a block has mined.
 	skipped     map[chainhash.Hash]struct{}
 	toLock      []chainhash.Hash
 	overCap     int
@@ -295,13 +294,6 @@ func (b *BlockAssembler) finishReloadCap(ctx context.Context, r *reloadCap) erro
 	b.logger.Infof("[loadUnminedTransactions] skipped %d records over the running cap at height %d and %d that spend one, locking %d of them", r.overCap, r.height, r.descendants, len(r.toLock))
 
 	return nil
-}
-
-// markMinedOnLongestChain is subtreeprocessor.MarkMinedOnLongestChain on this block assembler's
-// store and lane mode. A reorg that put a fork block on the best chain and stopped before its own
-// unlock (subtreeprocessor.releaseMinedCapDrops) can leave a cap-locked record for it to unlock.
-func (b *BlockAssembler) markMinedOnLongestChain(ctx context.Context, hashes []chainhash.Hash) error {
-	return subtreeprocessor.MarkMinedOnLongestChain(ctx, b.utxoStore, b.settings != nil && b.settings.UtxoStore.LaneStrict(), hashes)
 }
 
 // UnminedAgeHeight is the height the running cap dates an unmined record from when only its legacy

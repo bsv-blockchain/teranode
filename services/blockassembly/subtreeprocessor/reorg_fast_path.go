@@ -634,19 +634,13 @@ func (stp *SubtreeProcessor) applyFastReorg(ctx context.Context, plan *fastReorg
 		}()
 	}
 
-	// The running cap's drops do not decline the fast path; the winners' mined ones are forgotten
-	// and unlocked, before the winners are marked on the longest chain.
-	forgottenCap, capErr := stp.releaseMinedCapDrops(ctx, plan.winners)
-	if len(forgottenCap) != 0 {
+	// The running cap's drops do not decline the fast path; the winners' mined ones are forgotten.
+	if forgotten := stp.forgetMinedCapDrops(plan.winners); len(forgotten) != 0 {
 		defer func() {
 			if err != nil {
-				stp.restoreForgottenCapDrops(forgottenCap)
+				stp.restoreForgottenCapDrops(forgotten)
 			}
 		}()
-	}
-
-	if capErr != nil {
-		return nil, capErr
 	}
 
 	stp.flushDiskTxMapWriters()

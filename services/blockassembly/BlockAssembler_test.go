@@ -2861,46 +2861,6 @@ func TestFixUnminedSinceInconsistencies(t *testing.T) {
 		mockIterator.AssertExpectations(t)
 	})
 
-	t.Run("under strict lane input the fix unlocks before it marks", func(t *testing.T) {
-		mockStore := new(utxoStore.MockUtxostore)
-		blockchainClient := &blockchain.Mock{}
-		tSettings := test.CreateBaseTestSettings(t)
-		tSettings.UtxoStore.LaneMigration = settings.LaneMigrationRows
-
-		subtreeProcessor := &subtreeprocessor.MockSubtreeProcessor{}
-		subtreeProcessor.On("GetCurrentBlockHeader").Return(blockHeader1, nil)
-
-		ba := &BlockAssembler{
-			utxoStore:        mockStore,
-			blockchainClient: blockchainClient,
-			logger:           ulogger.TestLogger{},
-			settings:         tSettings,
-			bestBlock:        atomic.Pointer[BestBlockInfo]{},
-			subtreeProcessor: subtreeProcessor,
-		}
-
-		ba.setBestBlockHeader(blockHeader1, 10)
-
-		blockchainClient.On("GetBestBlockHeader", mock.Anything).Return(blockHeader1, &model.BlockHeaderMeta{Height: 10}, nil)
-		blockchainClient.On("GetBlockHeaderIDs", mock.Anything, mock.Anything, mock.Anything).Return([]uint32{1, 2, 3}, nil)
-
-		mockIterator := new(utxoStore.MockConsistencyScanIterator)
-		mockStore.On("ScanInconsistentUnminedTxs").Return(mockIterator, nil)
-
-		capLocked := chainhash.DoubleHashH([]byte("cap-locked"))
-		mockIterator.On("Next", mock.Anything).Return([]*utxoStore.InconsistentTxRecord{{Hash: capLocked, BlockIDs: []uint32{2}, UnminedSince: 5}}, nil).Once()
-		mockIterator.On("Next", mock.Anything).Return(nil, nil).Once()
-		mockIterator.On("TotalScanned").Return(int64(1))
-		mockIterator.On("Close").Return(nil)
-
-		unlock := mockStore.On("SetLocked", mock.Anything, []chainhash.Hash{capLocked}, false).Return(nil).Once()
-		mockStore.On("MarkTransactionsOnLongestChain", mock.Anything, []chainhash.Hash{capLocked}, true).Return(nil).Once().NotBefore(unlock)
-
-		require.NoError(t, ba.fixUnminedSinceInconsistencies(t.Context()))
-
-		mockStore.AssertExpectations(t)
-	})
-
 	t.Run("mixed batch: some need fixing, some do not", func(t *testing.T) {
 		ctx := context.Background()
 		mockStore := new(utxoStore.MockUtxostore)

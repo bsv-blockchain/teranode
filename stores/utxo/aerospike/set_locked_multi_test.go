@@ -1,12 +1,14 @@
 package aerospike_test
 
 import (
+	"fmt"
 	"sync"
 	"testing"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	teranode_aerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
@@ -212,40 +214,92 @@ func TestStore_LockUnmined(t *testing.T) {
 		require.Empty(t, lockUnmined(t, new(chainhash.Hash)))
 	})
 
-	t.Run("racing mines never leave a mined master locked", func(t *testing.T) {
-		hashes := make([]chainhash.Hash, 64)
-		for i := range hashes {
-			hashes[i] = *create(t)
-		}
+	// lanesOn runs the running cap (lane positions kept) until the subtest ends.
+	lanesOn := func(t *testing.T) {
+		t.Helper()
 
-		var wg sync.WaitGroup
+		prev := tSettings.UtxoStore.LaneMigration
+		tSettings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+		t.Cleanup(func() { tSettings.UtxoStore.LaneMigration = prev })
+	}
 
-		for i := range hashes {
-			wg.Add(2)
+	markOn := func(t *testing.T, hashes ...chainhash.Hash) {
+		t.Helper()
 
-			go func() {
-				defer wg.Done()
+		require.NoError(t, store.MarkTransactionsOnLongestChain(ctx, hashes, true))
+	}
 
-				_, err := store.LockUnmined(ctx, hashes[i:i+1])
-				require.NoError(t, err)
-			}()
+	// A fork block's mine leaves the marker, so the cap can lock after it; when that block becomes
+	// best, the mark unlocks while the cap runs, and is unchanged with lanes off.
+	for _, capRuns := range []bool{true, false} {
+		t.Run(fmt.Sprintf("a lock after a fork mine, then the longest-chain mark, cap runs %t", capRuns), func(t *testing.T) {
+			hash := create(t)
+			mine(t, hash, false)
+			require.Len(t, lockUnmined(t, hash), 1)
 
-			go func() {
-				defer wg.Done()
+			if capRuns {
+				lanesOn(t)
+			}
 
-				_, err := store.SetMinedMulti(ctx, []*chainhash.Hash{&hashes[i]}, utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 102, OnLongestChain: true})
-				require.NoError(t, err)
-			}()
-		}
+			markOn(t, *hash)
 
-		wg.Wait()
+			require.False(t, masterHasBin(t, client, store, hash, fields.UnminedSince), "marked")
+			require.Equal(t, !capRuns, recordLocked(t, client, store, hash, 0))
+			require.Empty(t, lockUnmined(t, hash), "the marked record is skipped")
+			pagesUnlocked(t, hash)
+		})
+	}
 
-		for i := range hashes {
-			require.False(t, masterHasBin(t, client, store, &hashes[i], fields.UnminedSince), "mined")
-			require.False(t, recordLocked(t, client, store, &hashes[i], 0), "a mined master is not left locked: %s", hashes[i])
-			pagesUnlocked(t, &hashes[i])
-		}
-	})
+	for _, c := range []struct {
+		name    string
+		prepare func(t *testing.T, hash *chainhash.Hash)
+		write   func(hash *chainhash.Hash) error
+	}{
+		{"racing mines never leave a mined master locked", func(*testing.T, *chainhash.Hash) {}, func(hash *chainhash.Hash) error {
+			_, err := store.SetMinedMulti(ctx, []*chainhash.Hash{hash}, utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 102, OnLongestChain: true})
+			return err
+		}},
+		{"racing longest-chain marks never leave a mined master locked", func(t *testing.T, hash *chainhash.Hash) { mine(t, hash, false) }, func(hash *chainhash.Hash) error {
+			return store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*hash}, true)
+		}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			hashes := make([]chainhash.Hash, 64)
+			for i := range hashes {
+				hashes[i] = *create(t)
+				c.prepare(t, &hashes[i])
+			}
+
+			lanesOn(t)
+
+			var wg sync.WaitGroup
+
+			for i := range hashes {
+				wg.Add(2)
+
+				go func() {
+					defer wg.Done()
+
+					_, err := store.LockUnmined(ctx, hashes[i:i+1])
+					require.NoError(t, err)
+				}()
+
+				go func() {
+					defer wg.Done()
+
+					require.NoError(t, c.write(&hashes[i]))
+				}()
+			}
+
+			wg.Wait()
+
+			for i := range hashes {
+				require.False(t, masterHasBin(t, client, store, &hashes[i], fields.UnminedSince), "mined")
+				require.False(t, recordLocked(t, client, store, &hashes[i], 0), "a mined master is not left locked: %s", hashes[i])
+				pagesUnlocked(t, &hashes[i])
+			}
+		})
+	}
 }
 
 // masterHasBin reports whether the master record of the transaction carries the bin.

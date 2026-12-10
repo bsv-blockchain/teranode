@@ -547,7 +547,7 @@ func (b *BlockAssembler) remarkOnBestChain(ctx context.Context, hashes []chainha
 	}
 
 	if len(onBest) > 0 {
-		if err = b.markMinedOnLongestChain(ctx, onBest); err != nil {
+		if err = b.utxoStore.MarkTransactionsOnLongestChain(ctx, onBest, true); err != nil {
 			return nil, errors.NewProcessingError("[remarkOnBestChain] error marking %d transactions of the best chain as mined", len(onBest), err)
 		}
 	}
