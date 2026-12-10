@@ -359,8 +359,13 @@ func TestLaneConversionSegmentLifecycle(t *testing.T) {
 
 		require.Error(t, s.InsertLaneConversionSegment(ctx, testSegment(4, 1_000_007, 1_000_007, 1_000_007)), "below the empty segment's first position")
 		require.NoError(t, s.InsertLaneConversionSegment(ctx, testSegment(4, 1_000_008, 1_000_008, 1_000_009)))
-		require.NoError(t, s.InsertLaneConversionBlocks(ctx, 4, []lane.ConversionBlock{{Seq: 0, BlockID: 660_000, Height: 660_000, First: 1_000_008, Count: 1}}))
+		after := lane.ConversionBlock{Seq: 0, BlockID: 66, Height: 660_000, First: 1_000_008, Count: 1}
+		require.NoError(t, s.InsertLaneConversionBlocks(ctx, 4, []lane.ConversionBlock{after}))
 		require.NoError(t, s.CompleteLaneConversionSegment(ctx, 4, chainhash.Hash{5}))
+
+		blocks, err = s.LaneConversionBlocks(ctx, 4)
+		require.NoError(t, err)
+		require.Equal(t, []lane.ConversionBlock{after}, blocks)
 
 		segs, err = s.LaneConversionSegments(ctx)
 		require.NoError(t, err)
