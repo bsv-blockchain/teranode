@@ -141,6 +141,20 @@ func closeOnCleanup(t testing.TB, s *Store) {
 	})
 }
 
+// requireNoCopyFallbacks fails the test if any of s's COPYs fell back to its ON CONFLICT statement.
+// A fallback answers correctly, so only a count shows a probe that has stopped finding the rows it
+// should; a test that collides on purpose takes its count to zero itself.
+func requireNoCopyFallbacks(t testing.TB, s *Store) {
+	t.Helper()
+
+	held := s
+	t.Cleanup(func() {
+		assert.Zero(t, held.claimCopyFallbacks.Load(), "identity-row COPYs fell back to ON CONFLICT")
+		assert.Zero(t, held.minedCopyFallbacks.Load(), "containment-row COPYs fell back to ON CONFLICT")
+		held = nil // see closeOnCleanup
+	})
+}
+
 // storeDSN returns the DSN a helper opened s on, so a test can open a second store
 // on the same database.
 func storeDSN(t testing.TB, s *Store) string {
@@ -174,6 +188,7 @@ func openPeerStore(t *testing.T, base *Store, tweak func(q url.Values)) *Store {
 	require.NoError(t, err, "opening a second store on the test database")
 
 	closeOnCleanup(t, s)
+	requireNoCopyFallbacks(t, s)
 	rememberDSN(t, s, dsn)
 
 	return s

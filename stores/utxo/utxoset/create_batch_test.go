@@ -2,6 +2,9 @@ package utxoset
 
 import (
 	"context"
+	"math/rand/v2"
+	"slices"
+	"sync"
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2"
@@ -95,4 +98,167 @@ func TestCreateBatchReportsATransactionTheStoreAlreadyHolds(t *testing.T) {
 	require.Equal(t, 2, countRows(t, s, ctx, "tx_ident"))
 	require.Equal(t, 2, countRows(t, s, ctx, "tx_body"))
 	require.Equal(t, 6, countRows(t, s, ctx, "utxo"), "2 outputs plus 4, each stored once")
+}
+
+// TestCreateBatchWritesItsNewRowsByCopy pins why the create path uses COPY: a heap insert record per
+// row is what capped the store's WAL, and COPY writes one per page. On each schema a batch's
+// identity, body and UTXO rows must reach the WAL as multi-inserts, with no row-by-row insert.
+func TestCreateBatchWritesItsNewRowsByCopy(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		open func(t *testing.T) (*Store, context.Context)
+	}{
+		{"no lane columns", newTestStore},
+		{"lane identity columns", newLaneStore},
+		{"every lane column", newLaneCopyStore},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ctx := tc.open(t)
+
+			txs := make([]*bt.Tx, 0, 64)
+			for i := range 64 {
+				txs = append(txs, mkTx(t, 2, uint64(10_000+i))) //nolint:gosec // a small test index
+			}
+
+			var res []createResult
+
+			got := heapInserts(t, s, ctx, func() { res = runCreateBatch(t, s, 100, txs...) },
+				"tx_ident", "tx_body", "utxo")
+
+			for _, r := range res {
+				require.NoError(t, r.err)
+			}
+
+			for table, n := range got {
+				require.Zero(t, n.row, "%s rows were written one record per row", table)
+				require.Positive(t, n.multi, "%s rows were not written by multi-insert", table)
+			}
+
+			require.Equal(t, 64, countRows(t, s, ctx, "tx_ident"))
+			require.Equal(t, 64, countRows(t, s, ctx, "tx_body"))
+			require.Equal(t, 128, countRows(t, s, ctx, "utxo"))
+		})
+	}
+}
+
+// plantIdentity writes tx's identity row straight from the pool, without the advisory lock every
+// create takes: the writer the claim's COPY fallback exists for.
+func plantIdentity(t *testing.T, s *Store, ctx context.Context, tx *bt.Tx) {
+	t.Helper()
+
+	txid := hashBytes(tx)
+
+	_, err := s.pool.Exec(ctx, `INSERT INTO tx_ident (leaf, txid, created_height, off_chain_since, size_in_bytes, flags)
+	                            VALUES ($1, $2, 7, 7, 1, 0)`, LeafFor(txid), txid)
+	require.NoError(t, err)
+}
+
+// TestCreateClaimFallsBackWhenItsCopyCollides plants an identity row between the claim's probe and
+// its COPY, as a writer that skips the advisory lock would. The COPY must not take the batch, or
+// the spends in the same database transaction, down: the claim reruns on ON CONFLICT DO NOTHING
+// with the planted row still there, which answers ErrTxExists for that transaction alone.
+func TestCreateClaimFallsBackWhenItsCopyCollides(t *testing.T) {
+	for _, path := range []string{"create batch", "spend and create"} {
+		t.Run(path, func(t *testing.T) {
+			s, ctx := newTestStore(t)
+
+			parent := mkTx(t, 1, 5_000)
+			_, err := s.Create(ctx, parent, 100)
+			require.NoError(t, err)
+
+			target := childOf(t, parent, 0)
+			other := mkTx(t, 2, 6_000)
+
+			s.beforeClaimCopy = func() { plantIdentity(t, s, ctx, target) }
+
+			var targetErr error
+
+			if path == "create batch" {
+				res := runCreateBatch(t, s, 200, target, other)
+				targetErr = res[0].err
+				require.NoError(t, res[1].err, "the other transaction in the batch must still store")
+			} else {
+				var spends []*utxo.Spend
+
+				_, spends, targetErr = s.SpendAndCreate(ctx, target, 200)
+				require.Len(t, spends, 1, "the spend stays in the transaction the claim rolled back inside")
+				var live int
+				require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM utxo WHERE txid = $1`, hashBytes(parent)).Scan(&live))
+				require.Zero(t, live, "the parent output must be spent")
+			}
+
+			require.True(t, errors.Is(targetErr, errors.ErrTxExists), "want ErrTxExists, got %v", targetErr)
+			require.Equal(t, int64(1), s.claimCopyFallbacks.Swap(0), "the collision must take the fallback once")
+
+			var size int32
+			require.NoError(t, s.pool.QueryRow(ctx, `SELECT size_in_bytes FROM tx_ident WHERE txid = $1`,
+				hashBytes(target)).Scan(&size))
+			require.Equal(t, int32(1), size, "the planted row must be the one left")
+			var bodies int
+			require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM tx_body WHERE txid = $1`, hashBytes(target)).Scan(&bodies))
+			require.Zero(t, bodies, "no body for a transaction the claim did not take")
+		})
+	}
+}
+
+// TestConcurrentCreateBatchesClaimEachTransactionOnce races eight batches of the same transactions.
+// The advisory lock makes the claim's probe exact, so each transaction is stored once, every other
+// offer answers ErrTxExists, and no COPY collides (the store's cleanup checks the fallback count).
+func TestConcurrentCreateBatchesClaimEachTransactionOnce(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newTestStore(t)
+
+	txs := make([]*bt.Tx, 0, 32)
+	for i := range 32 {
+		txs = append(txs, mkTx(t, 2, uint64(20_000+i))) //nolint:gosec // a small test index
+	}
+
+	const racers = 8
+
+	results := make([][]createResult, racers)
+
+	var wg sync.WaitGroup
+
+	for r := range racers {
+		wg.Add(1)
+
+		go func() {
+			defer wg.Done()
+
+			// Each racer offers the batch in its own order, so the batches meet in every order.
+			order := slices.Clone(txs)
+			rand.New(rand.NewPCG(uint64(r), 1)).Shuffle(len(order), func(i, j int) { order[i], order[j] = order[j], order[i] }) //nolint:gosec // test ordering
+
+			res := runCreateBatch(t, s, 100, order...)
+
+			byTx := make([]createResult, len(txs))
+			for i, tx := range order {
+				byTx[slices.Index(txs, tx)] = res[i]
+			}
+
+			results[r] = byTx
+		}()
+	}
+
+	wg.Wait()
+
+	for i := range txs {
+		stored := 0
+
+		for r := range racers {
+			switch err := results[r][i].err; {
+			case err == nil:
+				stored++
+			default:
+				require.True(t, errors.Is(err, errors.ErrTxExists), "racer %d, tx %d: %v", r, i, err)
+			}
+		}
+
+		require.Equal(t, 1, stored, "tx %d must be stored by exactly one racer", i)
+	}
+
+	require.Equal(t, 32, countRows(t, s, ctx, "tx_ident"))
+	require.Equal(t, 32, countRows(t, s, ctx, "tx_body"))
+	require.Equal(t, 64, countRows(t, s, ctx, "utxo"))
 }

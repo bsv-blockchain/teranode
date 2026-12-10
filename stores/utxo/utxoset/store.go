@@ -55,6 +55,18 @@ type Store struct {
 	// count lane position coverage.
 	laneShadow bool
 
+	// claimCopyFallbacks and minedCopyFallbacks count the COPYs of identity and containment rows
+	// that hit a unique violation and were rerun on the ON CONFLICT statement. The identity claim
+	// probes under the per-transaction advisory lock every identity writer takes, so its count
+	// should stay at zero; see copyFallbacks.
+	claimCopyFallbacks atomic.Int64
+	minedCopyFallbacks atomic.Int64
+
+	// beforeClaimCopy and beforeMinedCopy are test seams, run between a probe and its COPY. Nil in
+	// production.
+	beforeClaimCopy func()
+	beforeMinedCopy func()
+
 	// laneJudgedLeaves holds the journal partitions the pruner's lane rule judged, so a pass that
 	// retries a failed drop does not count them twice (lane_prune.go).
 	laneJudgedLeaves sync.Map
