@@ -934,7 +934,7 @@ stateDiagram-v2
 
 **AC-BV-CATCHUP-013.1.** Given a fork with depth 3 whose offered headers fail the DAA check, then no local block MUST have `mined_set` cleared.
 
-**AC-BV-CATCHUP-013.2.** Given a fork whose header window ends on its hardcoded checkpoint with less or equal cumulative work than the local tip, then no local block MUST have `mined_set` cleared; with more work, the local blocks above the common ancestor MUST have it cleared.
+**AC-BV-CATCHUP-013.2.** Given a fork whose header window ends on its hardcoded checkpoint with less or equal cumulative work than the local tip, weighed from the common ancestor's stored chain work, then no local block MUST have `mined_set` cleared; with more work, or with no stored chain work on the common ancestor, the local blocks above the common ancestor MUST have it cleared.
 
 **AC-BV-CATCHUP-015.1.** Given the FSM is `IDLE`, when catchup reaches its block phase, then the catchup MUST end, no peer MUST be charged, and no attempt MUST be counted against the block.
 
