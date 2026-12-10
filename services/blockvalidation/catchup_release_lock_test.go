@@ -1113,10 +1113,8 @@ func TestIsLocalCatchupFault(t *testing.T) {
 	}
 }
 
-// TestReleaseCatchupLock_InheritedInvalidIsNotChargedToPeer pins the inherited-invalid exemption in
-// the catch-up release classifier. A peer that serves an honest descendant of a block this node
-// holds invalid is not malicious, and must not open a peer-error window either. The control case
-// shows a plain consensus failure from the same peer is still reported malicious.
+// An inherited-invalid verdict is not reported malicious and opens no peer-error window.
+// A plain consensus failure from the same peer is still reported.
 func TestReleaseCatchupLock_InheritedInvalidIsNotChargedToPeer(t *testing.T) {
 	header := testhelpers.CreateTestHeaders(t, 1)[0]
 

@@ -775,10 +775,21 @@ func TestRejectInvalidStoredHeader(t *testing.T) {
 		descendantCtx := &CatchupContext{blockUpTo: &model.Block{Header: descendant}}
 		server := &Server{logger: logger, blockchainClient: client}
 
-		err := server.rejectInvalidStoredHeader(ctx, descendantCtx, []*model.BlockHeader{s1, s2}, ancestorHash)
+		err := server.rejectInvalidStoredHeader(ctx, descendantCtx, []*model.BlockHeader{s1, s2, descendant}, ancestorHash)
 		require.Error(t, err)
 		require.True(t, errors.Is(err, errors.ErrBlockInvalid), "got %v", err)
 		require.True(t, isInheritedInvalidError(err), "an invalid stored ancestor of the announced block is an inherited verdict: %v", err)
+	})
+
+	t.Run("short_reply_is_not_inherited", func(t *testing.T) {
+		descendant := forkHeadersFrom(t, s2, 1, 1, 701)[0]
+		descendantCtx := &CatchupContext{blockUpTo: &model.Block{Header: descendant}}
+		server := &Server{logger: logger, blockchainClient: client}
+
+		err := server.rejectInvalidStoredHeader(ctx, descendantCtx, []*model.BlockHeader{s1, s2}, ancestorHash)
+		require.Error(t, err)
+		require.True(t, errors.Is(err, errors.ErrBlockInvalid), "got %v", err)
+		require.False(t, isInheritedInvalidError(err), "a reply that stops before the announced block does not prove it descends from s2: %v", err)
 	})
 
 	t.Run("all_stored_valid", func(t *testing.T) {
@@ -1087,4 +1098,32 @@ func (c *failingChainCheckClient) CheckBlockIsInCurrentChain(ctx context.Context
 	}
 
 	return c.ClientI.CheckBlockIsInCurrentChain(ctx, blockIDs)
+}
+
+func TestHeadersReachBlock(t *testing.T) {
+	genesis := &model.BlockHeader{Version: 1, HashMerkleRoot: &chainhash.Hash{}, HashPrevBlock: &chainhash.Hash{}}
+	chain := forkHeadersFrom(t, genesis, 4, 1, 800)
+	other := forkHeadersFrom(t, genesis, 1, 1, 900)[0]
+
+	tests := []struct {
+		name    string
+		headers []*model.BlockHeader
+		target  *model.BlockHeader
+		want    bool
+	}{
+		{"target after the first, linked", chain[0:4], chain[3], true},
+		{"target in the middle, tail beyond it", chain[0:4], chain[2], true},
+		{"target is the first header", chain[0:4], chain[0], false},
+		{"reply stops before the target", chain[0:2], chain[3], false},
+		{"link broken before the target", []*model.BlockHeader{chain[0], chain[2], chain[3]}, chain[3], false},
+		{"target on another branch", chain[0:4], other, false},
+		{"single header", chain[0:1], chain[0], false},
+		{"no headers", nil, chain[0], false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, headersReachBlock(tc.headers, tc.target.Hash()))
+		})
+	}
 }

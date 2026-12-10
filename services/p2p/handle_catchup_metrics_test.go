@@ -654,32 +654,17 @@ func TestIsPeerMalicious_RecordedMaliciousPeer(t *testing.T) {
 }
 
 func TestIsPeerMalicious_ReconsideredPeerRecovers(t *testing.T) {
-	cfg := blockchain.DefaultBanConfig()
-	cfg.DecayInterval = 5 * time.Millisecond
-	cfg.DecayAmount = cfg.ReasonPoints[ReasonCatchupMalicious]
-
-	s, reg, pid := freshTestServerWithBanConfig(t, cfg)
+	s, reg, pid := freshTestServer(t)
 	reg.Register(&blockchain.PeerInfo{ID: pid.String()})
 
 	_, err := s.RecordCatchupMalicious(context.Background(), &p2p_api.RecordCatchupMaliciousRequest{PeerId: pid.String()})
 	require.NoError(t, err)
 
-	// The report leaves catchup_malicious ban points outstanding. A peer with
-	// outstanding ban score is excluded from reputation recovery, so a zero
-	// cooldown recovers nobody and the peer still reports as malicious.
-	require.Equal(t, 0, reg.ReconsiderBadPeers(0))
+	// ReconsiderBadPeers with a zero cooldown clears the malicious record; the
+	// peer must stop reporting as malicious (it is not banned after one report).
+	require.Equal(t, 1, reg.ReconsiderBadPeers(0))
 
 	resp, err := s.IsPeerMalicious(context.Background(), &p2p_api.IsPeerMaliciousRequest{PeerId: pid.String()})
-	require.NoError(t, err)
-	require.True(t, resp.IsMalicious)
-
-	// Once the ban score has decayed to zero, recovery clears the malicious record.
-	reg.StartBanDecay(t.Context())
-	defer reg.Close()
-
-	require.Eventually(t, func() bool { return reg.ReconsiderBadPeers(0) == 1 }, 5*time.Second, 10*time.Millisecond)
-
-	resp, err = s.IsPeerMalicious(context.Background(), &p2p_api.IsPeerMaliciousRequest{PeerId: pid.String()})
 	require.NoError(t, err)
 	require.False(t, resp.IsMalicious)
 }
