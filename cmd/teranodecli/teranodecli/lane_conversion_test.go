@@ -472,4 +472,18 @@ func TestLaneConversionExecuteChecksItsFlags(t *testing.T) {
 	require.NoError(t, fs.Parse([]string{"--dry-run", "--workers", "5", "--samples", "9", "--parent-samples", "13"}))
 	require.ErrorContains(t, execute(nil), "no store")
 	require.Equal(t, []int{5, 9, 13}, []int{*scanned.workers, *scanned.samples, *scanned.parentSamples})
+
+	// --reopen opens the blockchain store and picks no scan.
+	restoreChain := openLaneConversionChain
+	t.Cleanup(func() { openLaneConversionChain = restoreChain })
+
+	openLaneConversionChain = func(ulogger.Logger, *settings.Settings) (laneConversionChain, error) {
+		return nil, errors.NewStorageError("no chain")
+	}
+
+	scanned = nil
+
+	require.NoError(t, fs.Parse([]string{"--reopen"}))
+	require.ErrorContains(t, execute(nil), "could not open the blockchain store")
+	require.Nil(t, scanned, "a reopen scans nothing")
 }
