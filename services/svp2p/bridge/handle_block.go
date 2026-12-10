@@ -515,7 +515,12 @@ func (sm *svp2pBridge) prepareSubtreesFromSource(ctx context.Context, sb sourceB
 			// the existing UTXO mined-info. Otherwise fall back to the idempotent per-hash
 			// AssignBlockID. Both paths converging on one id is what prevents orphaned
 			// (phantom) block ids that wedge sync in checkOldBlockIDs.
-			if reused, ok := sm.reuseBlockIDFromUTXO(ctx, bi, txOrder); ok {
+			reused, ok, reuseErr := sm.reuseBlockIDFromUTXO(ctx, bi, txOrder)
+			if reuseErr != nil {
+				return nil, nil, 0, reuseErr
+			}
+
+			if ok {
 				blockID = reused
 			} else {
 				id, idErr := sm.blockchainClient.AssignBlockID(ctx, &bi.hash)
@@ -1202,9 +1207,9 @@ func (sm *svp2pBridge) createUtxos(ctx context.Context, txMap *txmap.SyncedMap[c
 // in-memory reservation is gone) or when another ingestion path created the
 // UTXOs first, keeping the committed block id consistent with the UTXO
 // mined-info. Returns ok=false when nothing is recorded yet.
-func (sm *svp2pBridge) reuseBlockIDFromUTXO(ctx context.Context, bi blockIdent, txOrder []chainhash.Hash) (uint32, bool) {
+func (sm *svp2pBridge) reuseBlockIDFromUTXO(ctx context.Context, bi blockIdent, txOrder []chainhash.Hash) (uint32, bool, error) {
 	if len(txOrder) < 2 { // index 0 is the coinbase; need a real tx
-		return 0, false
+		return 0, false, nil
 	}
 	// Use the same tx-hash key shape the UTXO store is keyed by. createUtxos
 	// creates entries from bt.Tx via its TxIDChainHash; the txOrder hashes and
@@ -1213,7 +1218,7 @@ func (sm *svp2pBridge) reuseBlockIDFromUTXO(ctx context.Context, bi blockIdent, 
 	// — the type utxoStore.Get expects.
 	meta, err := sm.utxoStore.Get(ctx, &txOrder[1], fields.BlockIDs)
 	if err != nil || meta == nil || len(meta.BlockIDs) == 0 {
-		return 0, false
+		return 0, false, nil
 	}
 
 	for _, id := range meta.BlockIDs {
@@ -1222,17 +1227,19 @@ func (sm *svp2pBridge) reuseBlockIDFromUTXO(ctx context.Context, bi blockIdent, 
 		switch {
 		case getErr == nil && stored != nil && stored.Header != nil:
 			if *stored.Header.Hash() == bi.hash {
-				return id, true
+				return id, true, nil
 			}
 		case errors.Is(getErr, errors.ErrBlockNotFound):
-			return id, true
+			return id, true, nil
+		case getErr != nil:
+			return 0, false, errors.NewProcessingError("[reuseBlockIDFromUTXO] failed to look up block id %d for block %s", id, bi.hash.String(), getErr)
 		}
 	}
 
 	sm.logger.Warnf("[reuseBlockIDFromUTXO] tx %s carries block ids %v that belong to other blocks; assigning a fresh id for block %s",
 		txOrder[1].String(), meta.BlockIDs, bi.hash.String())
 
-	return 0, false
+	return 0, false, nil
 }
 
 // PreValidateTransactions pre-validates all the transactions in the block before

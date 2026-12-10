@@ -1664,10 +1664,12 @@ func TestReuseBlockIDFromUTXO_OnlyAcceptsAnIDThatBelongsToThisBlock(t *testing.T
 		stored    map[uint64]*model.Block
 		wantID    uint32
 		wantFound bool
+		lookupErr error
 	}{
 		{name: "the id belongs to this block", blockIDs: []uint32{7}, stored: map[uint64]*model.Block{7: oursBlock}, wantID: 7, wantFound: true},
 		{name: "no block is stored under the id", blockIDs: []uint32{7}, stored: map[uint64]*model.Block{}, wantID: 7, wantFound: true},
 		{name: "the id belongs to another block", blockIDs: []uint32{7}, stored: map[uint64]*model.Block{7: otherBlock}},
+		{name: "a failed lookup fails the block", blockIDs: []uint32{7}, lookupErr: errors.NewServiceError("down")},
 		{name: "the second id is the one that fits", blockIDs: []uint32{7, 9}, stored: map[uint64]*model.Block{7: otherBlock, 9: oursBlock}, wantID: 9, wantFound: true},
 	}
 
@@ -1678,7 +1680,9 @@ func TestReuseBlockIDFromUTXO_OnlyAcceptsAnIDThatBelongsToThisBlock(t *testing.T
 
 			bc := &blockchain.Mock{}
 			for _, id := range tt.blockIDs {
-				if b, ok := tt.stored[uint64(id)]; ok {
+				if tt.lookupErr != nil {
+					bc.On("GetBlockByID", mock.Anything, uint64(id)).Return((*model.Block)(nil), tt.lookupErr)
+				} else if b, ok := tt.stored[uint64(id)]; ok {
 					bc.On("GetBlockByID", mock.Anything, uint64(id)).Return(b, nil)
 				} else {
 					bc.On("GetBlockByID", mock.Anything, uint64(id)).Return((*model.Block)(nil), errors.NewBlockNotFoundError("no block"))
@@ -1687,7 +1691,13 @@ func TestReuseBlockIDFromUTXO_OnlyAcceptsAnIDThatBelongsToThisBlock(t *testing.T
 
 			sm := &svp2pBridge{logger: ulogger.TestLogger{}, utxoStore: utxoStore, blockchainClient: bc}
 
-			id, found := sm.reuseBlockIDFromUTXO(ctx, blockIdent{hash: ours}, txOrder)
+			id, found, err := sm.reuseBlockIDFromUTXO(ctx, blockIdent{hash: ours}, txOrder)
+			if tt.lookupErr != nil {
+				require.ErrorIs(t, err, tt.lookupErr)
+				return
+			}
+
+			require.NoError(t, err)
 			require.Equal(t, tt.wantFound, found)
 			require.Equal(t, tt.wantID, id)
 		})
