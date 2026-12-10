@@ -174,7 +174,7 @@ func TestReadLaneWindowReadsWhatTheReloadLoads(t *testing.T) {
 	require.NoError(t, err)
 
 	broken := laneParent(t, 22, 2)
-	_, err = store.Create(ctx, broken, 101, utxo.WithLanePosition(lane.Pack(3, 3)))
+	_, err = store.Create(ctx, broken, 101, utxo.WithLanePosition(lane.Pack(3, 3)), utxo.WithLocked(true))
 	require.NoError(t, err)
 	require.NoError(t, store.GetExternalStore().Del(ctx, broken.TxIDChainHash()[:], fileformat.FileTypeTx))
 
@@ -210,6 +210,7 @@ func TestReadLaneWindowReadsWhatTheReloadLoads(t *testing.T) {
 
 	b := got[*broken.TxIDChainHash()].Tx
 	require.True(t, b.Skip)
+	require.True(t, b.Locked, "a skipped record keeps its lock state for the cap")
 	require.Equal(t, lane.Pack(3, 3), b.LanePosition)
 	require.Equal(t, uint64(3), st.External)
 	require.Equal(t, uint64(2), st.ExternalRead, "the skipped record's parents are not read")

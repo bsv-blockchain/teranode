@@ -99,8 +99,10 @@ func (j laneWindowJudge) wants(pos uint64) bool {
 	return a.Via != lane.ViaUnread && !a.Mined
 }
 
-// parentOverCap reports whether a parent position a record carries reads unmined on the target's
-// chain and is below its lane's cap grant, and unread when the index cannot say for one of them.
+// parentOverCap reports whether a parent position a record carries is below its lane's cap grant
+// and reads unmined on the target's chain. unread is set when the index cannot judge such a
+// below-grant position and no parent has yet been found over the cap; a position at or above its
+// grant is never looked up.
 func (j laneWindowJudge) parentOverCap(parents []uint64) (over, unread bool) {
 	for _, pos := range parents {
 		if !lane.Valid(pos) || !j.capped(pos) {
@@ -295,6 +297,9 @@ func (l *laneWindowLoad) judgeBatch(batch []utxo.LaneWindowRecord) ([]*utxo.Unmi
 			rec.Tx.ParentOverCap = over
 			out = append(out, rec.Tx)
 		case laneRecCapped:
+			// The cap skips and locks it without its parents, so a record whose parents could not be
+			// read (a Skip record) goes to the cap too, rather than being dropped unlocked.
+			rec.Tx.Skip = false
 			out = append(out, rec.Tx)
 		}
 

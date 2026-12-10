@@ -343,6 +343,7 @@ func (s *Store) laneWindowTx(ctx context.Context, rec *utxo.LaneWindowRecord, bi
 		return &utxo.UnminedTransaction{
 			Node:         &subtree.Node{Hash: rec.Hash},
 			Skip:         true,
+			Locked:       locked,
 			UnminedSince: unminedSince,
 			BlockIDs:     blockIDs,
 			LanePosition: rec.LanePosition,
