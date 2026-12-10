@@ -45,7 +45,8 @@ const (
 	PruneKeepUndo = "keep_undo"
 )
 
-// PruneToday is today's decision on a candidate, the one acted on.
+// PruneToday is today's decision on a candidate: the only one acted on at shadow, and at rows and
+// lanes the first of the two gates on a delete (PruneVerdict.Fate).
 type PruneToday uint8
 
 // Today's decisions, named by todayNames.
@@ -347,7 +348,8 @@ func (j *PruneJudge) Behind(height uint32) bool {
 }
 
 // Judge answers c by the lane rule, counts the answer beside today's decision, and logs the first
-// disagreements of each direction. today is today's decision, the only one acted on. It reads
+// disagreements of each direction. today is today's decision; a store at rows or lanes acts on the
+// answer too, as a second gate on today's delete (PruneVerdict.Fate). It reads
 // no clock except to rate-limit a disagreement's log line: the store times each batch it judges, the
 // decoding of the candidates included (Time).
 func (j *PruneJudge) Judge(today PruneToday, c *PruneCandidate) PruneVerdict {
