@@ -22,8 +22,9 @@ import (
 // no file (marked before this step wrote files, or its write failed), with one as incomplete as its
 // lane bitmaps files (a count mismatch the step logs and lets through), or with one due for deletion
 // before its subtree files (a keep that failed and could not make it permanent again). This step
-// does not run again for a block marked mined, so only the backfill repairs such a file, and it has
-// to overwrite a proof file that is there rather than pass over it. Otherwise it lives as the block's subtree files do: written permanent and lowered to the
+// does not run again for a block while it stays marked mined, so the backfill repairs such a file,
+// and has to overwrite a proof file that is there rather than pass over it; a later run after
+// something clears mined_set, such as a revalidation, writes it again too. Otherwise it lives as the block's subtree files do: written permanent and lowered to the
 // longer of the two subtree retentions unless they are permanent already, made permanent by the
 // block persister with them, extended with them after a failed attempt or a conflicting rewrite,
 // and deleted with them by the rewind tool. A block with no subtrees has no proof file: its
@@ -105,7 +106,7 @@ func (u *BlockValidation) confirmMinedProofFile(ctx context.Context, block *mode
 
 // proofFileFailed counts a failed proof file. At strict lane input it refuses the block
 // (refuseMinedStep), which stays not yet mined for the retry; before strict it logs, and the step
-// goes on without the file.
+// goes on.
 func (u *BlockValidation) proofFileFailed(block *model.Block, err error) error {
 	lane.CountProofFileFailure(lane.BlockPeer)
 
@@ -113,7 +114,7 @@ func (u *BlockValidation) proofFileFailed(block *model.Block, err error) error {
 		return refuseMinedStep(block, lane.StrictReasonProofFile, 1, err)
 	}
 
-	u.logger.Warnf("[setTxMined][%s] the block's proof file could not be built, written or kept with its subtree files, and the step goes on without it: %v", block.Hash().String(), err)
+	u.logger.Warnf("[setTxMined][%s] the block's proof file could not be built, written, kept with its subtree files or confirmed, and the step goes on: %v", block.Hash().String(), err)
 
 	return nil
 }

@@ -110,19 +110,31 @@ func cloneLaneBitmaps(in []lane.LaneBitmaps) []lane.LaneBitmaps {
 	return out
 }
 
+// minedProofFixture is a quick-lane fixture whose block is stored under its reserved ID, not yet
+// mined, with its subtree and lane bitmaps files written, at strict lane input when strict is set.
+func minedProofFixture(t *testing.T, name string, strict bool) quickLaneCommitFixture {
+	t.Helper()
+
+	ctx := context.Background()
+	f := newQuickLaneCommitFixture(t, name)
+	withSubtreeFiles(t, f)
+
+	attempt := quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
+	require.NoError(t, f.bv.storeQuickLaneBitmaps(ctx, f.block, quickLanePositionsFrom(attempt).subtreeBitmaps(len(f.block.Subtrees))))
+	f.bv.settings.UtxoStore.SetLaneConversionFinished(strict)
+	require.Equal(t, strict, f.bv.settings.UtxoStore.LaneStrict())
+	storeUnderReservedID(t, f)
+
+	return f
+}
+
 // The mined step writes the block's proof file before its rows, and a rerun writes the same bytes.
 // Before strict lane input a proof file the store refuses is counted, and the rows still go in.
 func TestMinedStepWritesTheBlocksProofFile(t *testing.T) {
 	for _, refused := range []bool{false, true} {
 		t.Run(fmt.Sprintf("the store refuses the file=%t", refused), func(t *testing.T) {
 			ctx := context.Background()
-			f := newQuickLaneCommitFixture(t, fmt.Sprintf("PROOF_FILE_%t", refused))
-			withSubtreeFiles(t, f)
-
-			attempt := quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
-			require.NoError(t, f.bv.storeQuickLaneBitmaps(ctx, f.block, quickLanePositionsFrom(attempt).subtreeBitmaps(len(f.block.Subtrees))))
-			require.False(t, f.bv.settings.UtxoStore.LaneStrict())
-			storeUnderReservedID(t, f)
+			f := minedProofFixture(t, fmt.Sprintf("PROOF_FILE_%t", refused), false)
 
 			stores := &strictGateStores{}
 			stores.proofFails.Store(refused)
@@ -218,14 +230,7 @@ func TestMinedStepRewritesAProofFileAPrunerDeleted(t *testing.T) {
 	for i, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			ctx := context.Background()
-			f := newQuickLaneCommitFixture(t, fmt.Sprintf("PROOF_PRUNED_%d", i))
-			withSubtreeFiles(t, f)
-
-			attempt := quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
-			require.NoError(t, f.bv.storeQuickLaneBitmaps(ctx, f.block, quickLanePositionsFrom(attempt).subtreeBitmaps(len(f.block.Subtrees))))
-			f.bv.settings.UtxoStore.SetLaneConversionFinished(c.strict)
-			require.Equal(t, c.strict, f.bv.settings.UtxoStore.LaneStrict())
-			storeUnderReservedID(t, f)
+			f := minedProofFixture(t, fmt.Sprintf("PROOF_PRUNED_%d", i), c.strict)
 
 			pruner := &pruneAfterProofWrite{Store: f.bv.subtreeStore, times: c.times}
 			f.bv.subtreeStore = pruner
