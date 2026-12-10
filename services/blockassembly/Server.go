@@ -1184,8 +1184,8 @@ const subtreeAnnounceMaxLag = 3
 var subtreeAnnounceLagCheckInterval = time.Second
 
 // subtreeAnnounceLagCheckTimeout bounds the registry read, so a slow blockchain service holds
-// up an announcement by at most this long.
-const subtreeAnnounceLagCheckTimeout = 2 * time.Second
+// up an announcement by at most this long. A var so tests can shorten it.
+var subtreeAnnounceLagCheckTimeout = 2 * time.Second
 
 // announceLagGate holds the last decision of lagsPeers and when it was taken.
 type announceLagGate struct {
@@ -1212,10 +1212,12 @@ func (ba *BlockAssembly) announceUnchecked(gate *announceLagGate, reason string,
 }
 
 // lagsPeers reports whether block assembly's tip is more than subtreeAnnounceMaxLag blocks below
-// the height that more than half of the connected, unbanned teranode peers report. Those are the
-// peers subtree announcements go to. A majority, not the highest peer, so that one peer on a longer
-// invalid chain, or one that lies about its height, cannot silence the node. It fails open: with no
-// peer registry, no tip yet, no connected peers or a failed registry read it reports false.
+// the height that more than half of the connected, unbanned teranode peers with a known height
+// report. A peer registered before it sent a height reports zero and is left out of the vote. The
+// vote covers direct peers only: subtree gossip can also reach nodes beyond them through relays. A
+// majority, not the highest peer, so that one peer on a longer invalid chain, or one that lies about
+// its height, cannot silence the node. It fails open: with no peer registry, no tip yet, no
+// connected peer with a known height or a failed registry read it reports false.
 func (ba *BlockAssembly) lagsPeers(ctx context.Context) bool {
 	if ba.peerRegistry == nil || ba.blockAssembler == nil {
 		return false
@@ -1256,7 +1258,7 @@ func (ba *BlockAssembly) lagsPeers(ctx context.Context) bool {
 	var highest *blockchain.PeerInfo
 
 	for _, peer := range peers {
-		if !peer.IsConnected {
+		if !peer.IsConnected || peer.Height == 0 {
 			continue
 		}
 

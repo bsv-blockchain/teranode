@@ -1364,6 +1364,7 @@ func TestSendSubtreeNotification(t *testing.T) {
 			{name: "no registry", registry: func(*testing.T) blockchain.PeerRegistryClientI { return nil }, announces: true},
 			{name: "registry read fails", registry: func(*testing.T) blockchain.PeerRegistryClientI { return &failingPeerRegistry{} }, announces: true},
 			{name: "no tip yet", registry: registryWith(ahead), noTip: true, announces: true},
+			{name: "peer with no known height left out", registry: registryWith(ahead, testPeer{connected: true}), announces: false},
 			{name: "tip at the top of the height range", registry: registryWith(testPeer{height: 5, connected: true}), tipHeight: math.MaxUint32 - 1, announces: true},
 		}
 
@@ -1456,7 +1457,50 @@ func TestSendSubtreeNotification(t *testing.T) {
 			mockClient.AssertNumberOfCalls(t, "SendNotification", 2)
 			require.Equal(t, 1, registry.reads)
 		})
+
+		// A registry read that never answers is cut off by the timeout, and the subtree is announced.
+		t.Run("cuts off a read that hangs", func(t *testing.T) {
+			timeout := subtreeAnnounceLagCheckTimeout
+			t.Cleanup(func() { subtreeAnnounceLagCheckTimeout = timeout })
+
+			subtreeAnnounceLagCheckTimeout = 10 * time.Millisecond
+
+			server, _, subtree, _ := setup(t)
+			server.blockAssembler.setBestBlockHeader(&model.BlockHeader{HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{}}, tip)
+			WithPeerRegistry(hangingPeerRegistry{})(server)
+
+			mockClient := &blockchain.Mock{}
+			mockClient.On("IsFSMCurrentState", mock.Anything, mock.Anything).Return(true, nil)
+			mockClient.On("SendNotification", mock.Anything, mock.Anything).Return(nil)
+			server.blockchainClient = mockClient
+
+			done := make(chan struct{})
+
+			go func() {
+				server.sendSubtreeNotification(context.Background(), *subtree.RootHash())
+				close(done)
+			}()
+
+			select {
+			case <-done:
+			case <-time.After(5 * time.Second):
+				require.FailNow(t, "the registry read was not cut off")
+			}
+
+			mockClient.AssertNumberOfCalls(t, "SendNotification", 1)
+		})
 	})
+}
+
+// hangingPeerRegistry is a peer registry whose peer list read only returns when its context ends.
+type hangingPeerRegistry struct {
+	blockchain.PeerRegistryClientI
+}
+
+func (hangingPeerRegistry) ListPeers(ctx context.Context, _ *blockchain_api.TransportType, _ float64, _ uint32, _ bool, _ bool) ([]*blockchain.PeerInfo, error) {
+	<-ctx.Done()
+
+	return nil, ctx.Err()
 }
 
 // failingPeerRegistry is a peer registry whose peer list cannot be read. It counts the reads.
