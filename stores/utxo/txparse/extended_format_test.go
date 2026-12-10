@@ -50,6 +50,16 @@ func TestParseInputReferencesFromExtendedTx(t *testing.T) {
 		require.Error(t, err)
 	})
 
+	// An input count read off the stream is bounded: past int32 it is refused, and a count larger
+	// than the stream holds fails at the first missing input instead of allocating every input.
+	t.Run("input count too large", func(t *testing.T) {
+		header := []byte{1, 0, 0, 0, 0, 0, 0, 0, 0, 0xEF}
+		for _, count := range [][]byte{{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF}, {0xFE, 0xFF, 0xFF, 0xFF, 0x7F}} {
+			_, err := ParseInputReferencesFromExtendedTx(bytes.NewReader(append(append([]byte{}, header...), count...)))
+			require.Error(t, err, "%x", count)
+		}
+	})
+
 	t.Run("empty reader", func(t *testing.T) {
 		_, err := ParseInputReferencesFromExtendedTx(bytes.NewReader(nil))
 		require.Error(t, err)

@@ -366,6 +366,9 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 		} {
 			require.Equal(t, want, unread.Counts[count], policyFrom.name+": "+string(count))
 		}
+
+		require.Equal(t, int64(12), unread.Incomplete(), policyFrom.name)
+		require.Contains(t, unread.FirstReadFailure, "could not read the record", policyFrom.name)
 	}
 
 	// An external transaction the audit cannot read stops it: with no store to read from, and with
@@ -378,9 +381,16 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 		{"none", nil, "no external store"},
 		{"failing", failingBlobs{}, "could not read external transaction"},
 		{"failing part way", failingBlobs{partWay: true}, "could not read external transaction"},
+		{"corrupt", failingBlobs{corrupt: true}, ""},
 	} {
 		_, err = teranode_aerospike.AuditLaneCoverage(ctx, client, namespace, set, audit.NewChain(nil, 0),
 			teranode_aerospike.LaneAuditOptions{Partitions: partitions, Workers: 8, External: blobsFor.blobs})
+		if blobsFor.want == "" {
+			// A stored copy the store reports as corrupt is counted as malformed, not a failed read.
+			require.NoError(t, err, blobsFor.name)
+			continue
+		}
+
 		require.ErrorContains(t, err, blobsFor.want, blobsFor.name)
 	}
 
@@ -391,11 +401,15 @@ func TestAuditLaneCoverageCountsEveryKind(t *testing.T) {
 	require.NotErrorIs(t, err, context.Canceled, "the worker's own error, not the cancel it caused")
 }
 
-// failingBlobs is an external store whose every read fails, at the open or partWay through the
-// stream.
-type failingBlobs struct{ partWay bool }
+// failingBlobs is an external store whose every read fails: at the open, partWay through the
+// stream, or on a corrupt stored copy.
+type failingBlobs struct{ partWay, corrupt bool }
 
 func (f failingBlobs) GetIoReader(context.Context, []byte, fileformat.FileType, ...options.FileOption) (io.ReadCloser, error) {
+	if f.corrupt {
+		return nil, errors.NewStorageError("missing or invalid header", errors.NewBlobCorruptError("header unreadable"))
+	}
+
 	if f.partWay {
 		return io.NopCloser(io.MultiReader(bytes.NewReader([]byte{1, 0}), iotest.ErrReader(io.ErrClosedPipe))), nil
 	}

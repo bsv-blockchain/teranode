@@ -7,11 +7,15 @@ import (
 	"bytes"
 	"encoding/binary"
 	"io"
+	"math"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 )
+
+// maxPreallocatedInputs bounds the inputs slice sized from a count read off the stream.
+const maxPreallocatedInputs = 1024
 
 // ParseInputReferencesFromExtendedTx parses an Extended Format Bitcoin transaction from a reader
 // to extract only input references (prevTxID + prevOutIndex), skipping all scripts and Extended
@@ -44,9 +48,15 @@ func ParseInputReferencesFromExtendedTx(reader io.Reader) ([]*bt.Input, error) {
 	if _, err := inputCountVarInt.ReadFrom(reader); err != nil {
 		return nil, errors.NewProcessingError("failed to read input count", err)
 	}
+	if inputCountVarInt > math.MaxInt32 {
+		return nil, errors.NewProcessingError("input count %d is too large", uint64(inputCountVarInt))
+	}
+
 	inputCount := int(inputCountVarInt)
 
-	inputs := make([]*bt.Input, inputCount)
+	// The count is read from the stream, so it sizes the slice only up to a bound; a count larger
+	// than the stream holds fails at the first missing input instead of allocating it.
+	inputs := make([]*bt.Input, 0, min(inputCount, maxPreallocatedInputs))
 
 	for i := 0; i < inputCount; i++ {
 		// Read previous tx ID (32 bytes)
@@ -95,9 +105,9 @@ func ParseInputReferencesFromExtendedTx(reader io.Reader) ([]*bt.Input, error) {
 			return nil, errors.NewProcessingError("invalid previous tx id for input %d/%d", i, inputCount, err)
 		}
 
-		inputs[i] = &bt.Input{
+		inputs = append(inputs, &bt.Input{
 			PreviousTxOutIndex: prevOutIndex,
-		}
+		})
 		if err := inputs[i].PreviousTxIDAdd(prevHash); err != nil {
 			return nil, errors.NewProcessingError("failed to set previous tx id for input %d/%d", i, inputCount, err)
 		}

@@ -309,12 +309,18 @@ func countParents(ctx context.Context, pool *pgxpool.Pool, tally *audit.Tally, s
 		return result, nil
 	}
 
-	sample, err := audit.JudgeParentSample(entries, func(i int) ([]uint64, error) {
+	sample, err := audit.JudgeParentSample(tally, entries, func(i int) ([]uint64, error) {
 		var held []int64
 
 		txid := parents[i][:]
 		if err := pool.QueryRow(ctx, laneAuditOwnPositionsSQL, txid, LeafFor(txid), Pack(txid, 0), Pack(txid, ^uint32(0))).Scan(&held); err != nil {
-			return nil, errors.NewStorageError("[utxoset] read the position of parent %s", parents[i], err)
+			failed := errors.NewStorageError("[utxoset] read the position of parent %s", parents[i], err)
+			if ctx.Err() != nil {
+				return nil, failed
+			}
+
+			// Counted, as the Aerospike audit counts it, so one lock timeout does not end the run.
+			return nil, &audit.ReadError{Err: failed}
 		}
 
 		positions := make([]uint64, len(held))

@@ -44,8 +44,9 @@ also counts the spender position in the slot of every spent output (a position, 
 marker a record-less spender leaves, the conversion's marker for a spender pruned before it, empty,
 or a frozen output), page records with a position, without one, or with
 a value that is not a position, and slot moves still owed. A page's position is compared with
-its master's, and a page whose master holds another or none is a fault; a master that cannot be
-read is counted apart, and so is a sampled parent that cannot be read. A record whose inputs cannot
+its master's. A page whose master holds another position, or holds none, is a fault; a page whose
+master is gone is counted apart and is not a fault. On both stores, a master or a sampled parent
+that cannot be read is counted as INCOMPLETE and the scan goes on. A record whose inputs cannot
 be read has its copy counted as malformed, a fault, and the scan goes on. On utxoset it also counts the unspent outputs and spend
 journal rows that hold their creator's position, and checks each valid one that names its
 creator's block against that block, or for a coinbase in lane 254 against the block its position
@@ -66,9 +67,10 @@ row in tx_ident names no block, so it is checked against the blocks its tx_mined
 --from-height set, blocks without rows below the first walked block with rows are counted apart, since a block below the
 walk may have rows.
 
-Counts marked FAULT mean a store or the rows are wrong. The others count what is not yet filled,
-which is expected on a store that was synced before lane positions. The command exits 1 when any
-fault is found.
+Counts marked FAULT mean a store or the rows are wrong. Counts marked INCOMPLETE are reads that
+failed, so what they would have checked was not checked; the report names the first error. The
+others count what is not yet filled, which is expected on a store that was synced before lane
+positions. The command exits 1 when any fault is found or any read failed.
 
 Stop teranode first. The command reads the best block before and after and fails if it moved. A
 node writing unmined transactions without a new block is not caught by that check.
@@ -211,6 +213,17 @@ func laneAuditExecute(logger ulogger.Logger, tSettings *settings.Settings, f *la
 	}
 }
 
+// laneAuditAerospikeOptions is how the command runs the Aerospike scan, less its progress lines.
+func laneAuditAerospikeOptions(tSettings *settings.Settings, f *laneAuditFlags, partitions []int, external aerospike.LaneAuditBlobs) aerospike.LaneAuditOptions {
+	return aerospike.LaneAuditOptions{
+		Partitions:    partitions,
+		Workers:       *f.workers,
+		External:      external,
+		ParentSamples: *f.parentSamples,
+		ReadPolicy:    util.GetAerospikeReadPolicy(tSettings),
+	}
+}
+
 // pickLaneAuditScan is laneAuditScanFor; a test replaces it to drive the command with its own scan.
 var pickLaneAuditScan = laneAuditScanFor
 
@@ -249,6 +262,7 @@ func laneAuditScanFor(ctx context.Context, logger ulogger.Logger, tSettings *set
 
 		external, err := aerospike.LaneAuditExternalStore(logger, storeURL, tSettings)
 		if err != nil {
+			util.CloseAerospikeClient(storeURL.Host)
 			return nil, release, errors.NewStorageError("could not open the external transaction store", err)
 		}
 
@@ -257,6 +271,8 @@ func laneAuditScanFor(ctx context.Context, logger ulogger.Logger, tSettings *set
 			defer cancel()
 
 			_ = external.Close(closeCtx)
+
+			util.CloseAerospikeClient(storeURL.Host)
 		}
 
 		return func(ctx context.Context, chain *audit.Chain) (*audit.Tally, error) {
@@ -264,19 +280,15 @@ func laneAuditScanFor(ctx context.Context, logger ulogger.Logger, tSettings *set
 
 			started := time.Now()
 
-			tally, err := aerospike.AuditLaneCoverage(ctx, client, namespace, set, chain, aerospike.LaneAuditOptions{
-				Partitions:    partitions,
-				Workers:       *f.workers,
-				External:      external,
-				ParentSamples: *f.parentSamples,
-				ReadPolicy:    util.GetAerospikeReadPolicy(tSettings),
-				Progress: func(_ int, scanned int64) {
-					if n := done.Add(1); n%256 == 0 || int(n) == len(partitions) {
-						say(fmt.Sprintf("scanned %d of %d partitions, %d records, %.0f records a second\n",
-							n, len(partitions), scanned, float64(scanned)/time.Since(started).Seconds()))
-					}
-				},
-			})
+			opts := laneAuditAerospikeOptions(tSettings, f, partitions, external)
+			opts.Progress = func(_ int, scanned int64) {
+				if n := done.Add(1); n%256 == 0 || int(n) == len(partitions) {
+					say(fmt.Sprintf("scanned %d of %d partitions, %d records, %.0f records a second\n",
+						n, len(partitions), scanned, float64(scanned)/time.Since(started).Seconds()))
+				}
+			}
+
+			tally, err := aerospike.AuditLaneCoverage(ctx, client, namespace, set, chain, opts)
 			if tally != nil {
 				tally.Scope = append(tally.Scope, fmt.Sprintf("aerospike %s.%s partitions %d to %d", namespace, set, partitions[0], partitions[len(partitions)-1]))
 			}
@@ -388,8 +400,13 @@ func runLaneAudit(ctx context.Context, chainSrc laneAuditChain, scan laneAuditSc
 
 	_, _ = fmt.Fprintf(out, "took %s\n", time.Since(started).Round(time.Second))
 
-	if n := tally.Faults(); n > 0 {
-		return errors.NewProcessingError("%s found %d faults", laneAuditCommand, n)
+	switch faults, incomplete := tally.Faults(), tally.Incomplete(); {
+	case faults > 0 && incomplete > 0:
+		return errors.NewProcessingError("%s found %d faults, and %d reads failed so the audit is incomplete", laneAuditCommand, faults, incomplete)
+	case faults > 0:
+		return errors.NewProcessingError("%s found %d faults", laneAuditCommand, faults)
+	case incomplete > 0:
+		return errors.NewProcessingError("%s is incomplete: %d reads failed, the first: %s", laneAuditCommand, incomplete, tally.FirstReadFailure)
 	}
 
 	return nil

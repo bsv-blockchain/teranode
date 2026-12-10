@@ -19,6 +19,7 @@ import (
 	blockchainstore "github.com/bsv-blockchain/teranode/stores/blockchain"
 	tpostgres "github.com/bsv-blockchain/teranode/test/utils/postgres"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lane/audit"
 	"github.com/bsv-blockchain/teranode/util/test"
@@ -53,6 +54,7 @@ func TestRunLaneAudit(t *testing.T) {
 		gaps       bool // store a block with no rows and one with a row running from 9 down to 1
 		moved      bool
 		switched   bool // the best block changes to another block at the same height
+		failed     int  // reads the scan counts as failed
 		records    []record
 		wantErr    string
 		wantHeight string
@@ -68,6 +70,9 @@ func TestRunLaneAudit(t *testing.T) {
 			wantErr: "found 4 faults", wantHeight: "at height 3; 4 main-chain blocks from height 0",
 			wantOut: []string{"lane 3 position 9", string(audit.CoverCovered), string(audit.BlocksGapMined), string(audit.BlocksBadRows) + ": ",
 				"lane 3 map row"}},
+		{name: "a read failed", records: []record{{0, 5}}, failed: 2, wantErr: "is incomplete: 2 reads failed, the first: ", wantHeight: "at height 1; 2 main-chain blocks from height 0",
+			wantOut: []string{"incomplete: 2 reads failed"}},
+		{name: "a fault and a failed read", records: []record{{0, 9}}, failed: 1, wantErr: "found 1 faults, and 1 reads failed", wantHeight: "at height 1; 2 main-chain blocks from height 0"},
 	}
 
 	for _, tc := range cases {
@@ -99,6 +104,10 @@ func TestRunLaneAudit(t *testing.T) {
 
 				for _, r := range tc.records {
 					tally.Add(audit.Record{Kind: "test", Own: lane.Pack(3, r.own), BlockIDs: []uint32{blocks[r.block]}, Parents: audit.ParentsPresent})
+				}
+
+				for range tc.failed {
+					tally.ReadFailed(audit.PageMasterUnread, errors.NewStorageError("timed out"))
 				}
 
 				return tally, nil
@@ -176,6 +185,16 @@ func TestLaneAuditIsDispatched(t *testing.T) {
 }
 
 // The command reads only an Aerospike or utxoset store, and checks its flags before it opens anything.
+// The Aerospike scan reads with the store's configured read policy.
+func TestLaneAuditAerospikeOptions(t *testing.T) {
+	tSettings := test.CreateBaseTestSettings(t)
+	f := registerLaneAuditFlags(flag.NewFlagSet("x", flag.ContinueOnError))
+
+	opts := laneAuditAerospikeOptions(tSettings, f, []int{0, 1}, nil)
+	require.Equal(t, util.GetAerospikeReadPolicy(tSettings), opts.ReadPolicy)
+	require.Equal(t, []int{0, 1}, opts.Partitions)
+}
+
 func TestLaneAuditRefusesBeforeOpening(t *testing.T) {
 	restore := newLaneAuditBlockchainStore
 	t.Cleanup(func() { newLaneAuditBlockchainStore = restore })

@@ -15,6 +15,7 @@ import (
 
 	"github.com/RoaringBitmap/roaring/v2"
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/util/lane"
 )
 
@@ -48,7 +49,7 @@ const (
 	ParentsSampleMatch     Count = "parent copy, sampled: every entry is its parent's own position"
 	ParentsSampleWrong     Count = "parent copy, sampled: an entry is not its parent's own position (FAULT)"
 	ParentsSampleUnchecked Count = "parent copy, sampled: a parent has no record holding a position, so it is not checked"
-	ParentsSampleUnread    Count = "parent copy, sampled: a parent's record could not be read, so it is not checked"
+	ParentsSampleUnread    Count = "parent copy, sampled: a parent's record could not be read, so it is not checked (INCOMPLETE)"
 )
 
 // What the slot of a spent output holds: the spender's position.
@@ -67,7 +68,7 @@ const (
 	PageWithOwn      Count = "page record: holds a position"
 	PageOwnWrong     Count = "page record: holds a position its master record does not hold (FAULT)"
 	PageNoMaster     Count = "page record: holds a position, but its master record is gone"
-	PageMasterUnread Count = "page record: its master could not be read, so it is not compared"
+	PageMasterUnread Count = "page record: its master could not be read, so it is not compared (INCOMPLETE)"
 	PageWithoutOwn   Count = "page record: holds no position"
 	PageInvalidOwn   Count = "page record: holds a value that is not a valid position (FAULT)"
 	OwedMoves        Count = "master record: slot moves still owed"
@@ -169,12 +170,13 @@ type Record struct {
 // Tally adds up what an audit read. A Tally is not safe for concurrent use: give each worker its
 // own and Merge them.
 type Tally struct {
-	Counts map[Count]int64
-	Kinds  map[string]int64
-	Lanes  map[uint8]int64 // valid own positions by lane
-	chain  *Chain
-	want   map[uint32]lane.LaneBitmaps // main-chain block ID to the positions its records hold
-	Scope  []string                    // what the run read, for the report
+	FirstReadFailure string // the error of the first read counted as INCOMPLETE, for the report
+	Counts           map[Count]int64
+	Kinds            map[string]int64
+	Lanes            map[uint8]int64 // valid own positions by lane
+	chain            *Chain
+	want             map[uint32]lane.LaneBitmaps // main-chain block ID to the positions its records hold
+	Scope            []string                    // what the run read, for the report
 }
 
 // NewTally starts a Tally that checks records against chain.
@@ -406,6 +408,32 @@ func (t *Tally) Merge(other *Tally) {
 	}
 
 	t.Scope = append(t.Scope, other.Scope...)
+	t.FirstReadFailure = cmp.Or(t.FirstReadFailure, other.FirstReadFailure)
+}
+
+// ReadError is a read of the store that failed. A store returns it for a read the audit counts as
+// INCOMPLETE, and goes on, rather than stopping the run.
+type ReadError struct{ Err error }
+
+// Error is the failed read's error. ReadError has no Unwrap: teranode's errors.As stops at the
+// first wrapped teranode error it finds, so a ReadError that unwrapped to one would not match.
+func (e *ReadError) Error() string { return e.Err.Error() }
+
+// ReadFailed counts a failed read as c and keeps its error when it is the first.
+func (t *Tally) ReadFailed(c Count, err error) {
+	t.Counts[c]++
+	t.noteReadFailure(err)
+}
+
+func (t *Tally) noteReadFailure(err error) {
+	if t.FirstReadFailure == "" {
+		t.FirstReadFailure = strings.ReplaceAll(err.Error(), "\n", " ")
+	}
+}
+
+// Incomplete is how many reads failed, so how many pages and parent copies went unchecked.
+func (t *Tally) Incomplete() int64 {
+	return t.Counts[PageMasterUnread] + t.Counts[ParentsSampleUnread]
 }
 
 // Faults is the total of the fault counts.
@@ -482,6 +510,10 @@ func (t *Tally) Report(w io.Writer, samples []Sample) error {
 
 	lines = append(lines, fmt.Sprintf("faults: %d", t.Faults()))
 
+	if n := t.Incomplete(); n > 0 {
+		lines = append(lines, fmt.Sprintf("incomplete: %d reads failed, the first: %s", n, t.FirstReadFailure))
+	}
+
 	for _, l := range lines {
 		if _, err := fmt.Fprintln(w, l); err != nil {
 			return err
@@ -546,12 +578,21 @@ func (s *Sampler) Take() bool {
 
 // JudgeParentSample checks each entry of a parent copy against the own positions that parent's
 // records hold. positions reads them for parent i, with none when the parent has no record left.
-// One entry that is not among its parent's positions makes the copy wrong.
-func JudgeParentSample(entries []uint64, positions func(i int) ([]uint64, error)) (Count, error) {
+// One entry that is not among its parent's positions makes the copy wrong. A read that fails with a
+// ReadError ends the sample unread, its error kept in tally, unless an entry before it was already
+// wrong.
+func JudgeParentSample(tally *Tally, entries []uint64, positions func(i int) ([]uint64, error)) (Count, error) {
 	result := ParentsSampleMatch
 
 	for i, entry := range entries {
 		held, err := positions(i)
+
+		var failed *ReadError
+		if errors.As(err, &failed) {
+			tally.noteReadFailure(failed)
+			return ParentsSampleUnread, nil
+		}
+
 		if err != nil {
 			return "", err
 		}

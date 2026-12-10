@@ -296,20 +296,9 @@ func auditLaneRecord(r *laneAuditReader, rec *aerospike.Record, tally *audit.Tal
 		}
 
 		if parents = cmp.Or(verdict, audit.ParentCopy(len(entries), len(hashes), true)); parents == audit.ParentsPresent && r.samples.Take() {
-			unread := false
-
-			sample, err := audit.JudgeParentSample(entries, func(i int) ([]uint64, error) {
-				held, failed, err := r.ownPosition(hashes[i])
-				unread = unread || failed
-
-				return held, err
-			})
+			sample, err := audit.JudgeParentSample(tally, entries, func(i int) ([]uint64, error) { return r.ownPosition(hashes[i]) })
 			if err != nil {
 				return err
-			}
-
-			if unread && sample != audit.ParentsSampleWrong {
-				sample = audit.ParentsSampleUnread
 			}
 
 			tally.Inc(sample, 1)
@@ -335,14 +324,19 @@ func auditLaneRecord(r *laneAuditReader, rec *aerospike.Record, tally *audit.Tal
 // comparePageWithMaster reads the own position of a page's master record, which may sit in a
 // partition the run does not scan, and counts a page whose position the master does not hold.
 func (r *laneAuditReader) comparePageWithMaster(masterKey *aerospike.Key, own uint64, tally *audit.Tally) error {
-	master, unread, err := r.ownPositionAt(masterKey)
+	master, err := r.ownPositionAt(masterKey)
+
+	var failed *audit.ReadError
+	if errors.As(err, &failed) {
+		tally.ReadFailed(audit.PageMasterUnread, failed)
+		return nil
+	}
+
 	if err != nil {
 		return err
 	}
 
 	switch {
-	case unread:
-		tally.Inc(audit.PageMasterUnread, 1)
 	case master == nil:
 		tally.Inc(audit.PageNoMaster, 1)
 	case master[0] != own:
@@ -353,53 +347,52 @@ func (r *laneAuditReader) comparePageWithMaster(masterKey *aerospike.Key, own ui
 }
 
 // ownPosition reads the own position of the master record of txid: none when there is no record
-// or the record holds no position, so neither judges a parent copy. unread is true when the read
-// failed.
-func (r *laneAuditReader) ownPosition(txid chainhash.Hash) (held []uint64, unread bool, err error) {
+// or the record holds no position, so neither judges a parent copy.
+func (r *laneAuditReader) ownPosition(txid chainhash.Hash) ([]uint64, error) {
 	key, keyErr := aerospike.NewKey(r.namespace, r.set, txid[:])
 	if keyErr != nil {
-		return nil, false, keyErr
+		return nil, keyErr
 	}
 
-	held, unread, err = r.ownPositionAt(key)
-	if err != nil || unread || len(held) == 0 || held[0] == lane.None {
-		return nil, unread, err
+	held, err := r.ownPositionAt(key)
+	if err != nil || len(held) == 0 || held[0] == lane.None {
+		return nil, err
 	}
 
-	return held, false, nil
+	return held, nil
 }
 
 // ownPositionAt reads the own position bin of the record at key: nil when there is no record, and
-// lane.None when the record holds no position. A read that fails is unread, for the caller to
-// count, so one timeout does not end the scan. The client takes no context, so it is checked here,
-// and a cancelled scan still stops.
-func (r *laneAuditReader) ownPositionAt(key *aerospike.Key) (held []uint64, unread bool, err error) {
+// lane.None when the record holds no position. A read that fails is an audit.ReadError, for the
+// caller to count, so one timeout does not end the scan. The client takes no context, so it is
+// checked here, and a cancelled scan still stops.
+func (r *laneAuditReader) ownPositionAt(key *aerospike.Key) ([]uint64, error) {
 	if err := r.ctx.Err(); err != nil {
-		return nil, false, err
+		return nil, err
 	}
 
 	rec, aErr := r.client.Get(r.policy, key, fields.LanePosition.String())
 	if aErr != nil {
 		if aErr.Matches(types.KEY_NOT_FOUND_ERROR) {
-			return nil, false, nil
+			return nil, nil
 		}
 
 		if err := r.ctx.Err(); err != nil {
-			return nil, false, err
+			return nil, err
 		}
 
-		return nil, true, nil
+		return nil, &audit.ReadError{Err: errors.NewStorageError("could not read the record of a parent or a page's master", aErr)}
 	}
 
-	return []uint64{binLanePosition(rec.Bins[fields.LanePosition.String()])}, false, nil
+	return []uint64{binLanePosition(rec.Bins[fields.LanePosition.String()])}, nil
 }
 
 // recordParents returns a master record's distinct parents in the order its parent copy lists
 // them, with no verdict. The verdict is ParentsUncounted when the store keeps nothing to count them
 // by: a record with no inputs bin (one stored without its body), or an external one with no input
 // references and no full stored copy (gone, or trimmed to its outputs with more inputs than it
-// keeps references for). It is ParentsMalformed when the inputs it keeps cannot be read. Only a
-// failed read of the external store is an error.
+// keeps references for). It is ParentsMalformed when the inputs it keeps cannot be read, a stored
+// external copy included. Only a failed read of the external store is an error.
 func (r *laneAuditReader) recordParents(txid []byte, bins aerospike.BinMap) (parents []chainhash.Hash, verdict audit.Count, err error) {
 	var inpoints subtree.TxInpoints
 
@@ -416,6 +409,10 @@ func (r *laneAuditReader) recordParents(txid []byte, bins aerospike.BinMap) (par
 		reader, readErr := r.external.GetIoReader(r.ctx, txid, fileformat.FileTypeTx)
 		if errors.Is(readErr, errors.ErrNotFound) {
 			return nil, audit.ParentsUncounted, nil
+		}
+
+		if errors.Is(readErr, errors.ErrBlobCorrupt) {
+			return nil, audit.ParentsMalformed, nil
 		}
 
 		if readErr != nil {

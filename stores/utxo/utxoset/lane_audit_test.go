@@ -7,6 +7,7 @@ import (
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-subtree"
 	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -296,6 +297,24 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 	require.Equal(t, int64(3), tally.Counts[audit.CoverCovered], "the coinbase's two rows share one block and position")
 	require.Equal(t, int64(3), tally.Counts[audit.CoverMissed], "the identity row's own position, the stamped coins' and the journal row's are checked")
 	require.Equal(t, int64(11+len(offTx.Outputs)+len(wrongCoinbase.Outputs)+len(notCoinbase.Outputs)), tally.Faults())
+
+	// A parent read that fails is counted as INCOMPLETE, as on Aerospike, and the run goes on.
+	closed, err := OpenLaneAuditPool(ctx, storeURL)
+	require.NoError(t, err)
+	closed.Close()
+
+	child := copyChild(stamped, 0)
+	inpoints, err := subtree.NewTxInpointsFromTx(child)
+	require.NoError(t, err)
+	raw, err := inpoints.Serialize()
+	require.NoError(t, err)
+
+	unread := audit.NewTally(audit.NewChain(nil, 0))
+	got, err := countParents(ctx, closed, unread, audit.NewSampler(1), child.TxIDChainHash()[:], []uint64{lane.Pack(3, 7)}, raw)
+	require.NoError(t, err)
+	require.Equal(t, audit.ParentsPresent, got)
+	require.Equal(t, int64(1), unread.Incomplete())
+	require.Contains(t, unread.FirstReadFailure, "read the position of parent")
 }
 
 func TestAuditLaneCoverageRefusesUtxoset(t *testing.T) {
