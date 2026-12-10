@@ -502,6 +502,7 @@ func TestValidate_ExtendStepDAHEvictedParentGrace(t *testing.T) {
 			require.True(t, errors.Is(err, errors.ErrServiceUnavailable), "the fault must surface as a node-fault class, got: %v", err)
 			require.Contains(t, err.Error(), tx.Inputs[0].PreviousTxIDChainHash().String(), "the error must still name the missing parent")
 			require.Contains(t, errors.PublicError(err).Error(), tx.Inputs[0].PreviousTxIDChainHash().String(), "the submitter-facing error must name the missing parent")
+			require.Equal(t, tx.Inputs[0].PreviousTxIDChainHash().String(), MissingParentTxID(err), "the parent must be found under the grace's wrapper")
 			require.Equal(t, faultsBefore+1, testutil.ToFloat64(prometheusValidatorDAHGraceFault.WithLabelValues(tc.stage)), "a fault must count once")
 			mockStore.AssertExpectations(t)
 		})

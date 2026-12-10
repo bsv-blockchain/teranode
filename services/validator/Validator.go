@@ -2651,7 +2651,7 @@ func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID st
 
 		switch answer.Status {
 		case utxo.ParentOutputTxNotFound:
-			return nil, everyParentNotFound(answers), errors.NewTxMissingParentError("[Validate][%s] error getting parent transaction %s", txID, parentTxHash)
+			return nil, everyParentNotFound(answers), errors.NewTxMissingParentError("[Validate][%s] "+missingParentMarker+"%s", txID, parentTxHash)
 		case utxo.ParentOutputNoSuchIndex:
 			return nil, false, errors.NewTxInvalidError("[Validate][%s] parent transaction %s has no output %d", txID, parentTxHash, input.PreviousTxOutIndex)
 		case utxo.ParentOutputMined:
@@ -2706,6 +2706,42 @@ func (v *Validator) checkParentLanePosition(txID string, parent chainhash.Hash, 
 	}
 
 	return errors.NewProcessingError("[Validate][%s] parent transaction %s has no valid lane position (%d), which strict lane input requires", txID, parent, position)
+}
+
+// missingParentMarker precedes the parent's txid in a missing-parent
+// rejection's message. MissingParentTxID reads the txid back from there, so the
+// two change together.
+const missingParentMarker = "error getting parent transaction "
+
+// MissingParentTxID returns the txid of the first parent a missing-parent
+// rejection could not find, or "" when err names none. The DAH grace and the
+// callers wrap the error, so the whole chain is walked. It reads the message
+// rather than error data, because the message is what crosses the gRPC and
+// HTTP boundaries to a caller of a remote validator; error data does not, and
+// would also change how Error() renders the rejection.
+func MissingParentTxID(err error) string {
+	var txID string
+
+	errors.Walk(err, func(e *errors.Error) bool {
+		if e.Code() != errors.ERR_TX_MISSING_PARENT {
+			return true
+		}
+
+		_, after, found := strings.Cut(e.Message(), missingParentMarker)
+		if !found || len(after) < chainhash.MaxHashStringSize {
+			return true
+		}
+
+		if _, hashErr := chainhash.NewHashFromStr(after[:chainhash.MaxHashStringSize]); hashErr != nil {
+			return true
+		}
+
+		txID = after[:chainhash.MaxHashStringSize]
+
+		return false
+	})
+
+	return txID
 }
 
 func everyParentNotFound(answers []utxo.ParentOutput) bool {

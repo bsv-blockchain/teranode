@@ -26,6 +26,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log"
+	"net/http"
 	"net/url"
 	"os"
 	"reflect"
@@ -3027,6 +3028,39 @@ func TestParentLanePositionsComeFromTheParentRead(t *testing.T) {
 	}
 }
 
+// MissingParentTxID reads the parent from the rejection's message, so it finds
+// it under wrappers and across the gRPC and HTTP boundaries, which drop error data.
+func TestMissingParentTxID(t *testing.T) {
+	parent := chainhash.Hash{0xbe, 0xef}
+	rejection := errors.NewTxMissingParentError("[Validate][%s] "+missingParentMarker+"%s", "child", parent)
+
+	// The verdict header the validator's /tx sets, rebuilt the way propagation's
+	// large-transaction fallback rebuilds it.
+	header := http.Header{}
+	errors.AttachHTTPError(header, rejection)
+	verdict := errors.HTTPErrorFrom(header)
+	require.NotNil(t, verdict)
+
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"the rejection", rejection, parent.String()},
+		{"under a wrapper", errors.NewProcessingError("[ProcessTransaction][child] failed to validate transaction", rejection), parent.String()},
+		{"after the gRPC round trip", errors.UnwrapGRPC(errors.WrapGRPC(rejection)), parent.String()},
+		{"after the HTTP verdict header", errors.New(verdict.Code(), "[ProcessTransaction][child] %s", verdict.Message()), parent.String()},
+		{"another code with the same text", errors.NewProcessingError("[Validate][child] "+missingParentMarker+"%s", parent), ""},
+		{"no txid after the marker", errors.NewTxMissingParentError("[Validate][child] " + missingParentMarker + "unknown"), ""},
+		{"not hex after the marker", errors.NewTxMissingParentError("[Validate][child] " + missingParentMarker + strings.Repeat("z", chainhash.MaxHashStringSize)), ""},
+		{"no error", nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, MissingParentTxID(tc.err))
+		})
+	}
+}
+
 // Under strict lane input a parent without a lane position never hides a verdict that parent
 // resolution reaches: an input spending an output its parent lacks, or a missing parent, wins in
 // either input order, whether the store answered each parent or the caller prefetched it.
@@ -3123,6 +3157,11 @@ func TestStrictLaneRefusalNeverHidesAParentVerdict(t *testing.T) {
 			_, _, _, err := v.getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), opts)
 			require.ErrorIs(t, err, c.want)
 			require.InDelta(t, before, lane.StrictRefusals("validator", lane.StrictStoreRead, lane.StrictReasonParentMissing), 0, "a refusal the verdict outranks is not counted")
+
+			if c.want == errors.ErrTxMissingParent {
+				// The absent parent, wherever it sits among the inputs: propagation logs it.
+				require.Equal(t, absent.parent.String(), MissingParentTxID(err))
+			}
 		})
 	}
 
