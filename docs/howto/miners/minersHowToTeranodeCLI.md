@@ -454,7 +454,8 @@ teranode-cli audit-lane-coverage [options]
 Aerospike or utxoset UTXO store. It counts how far the store's records carry lane positions, and
 checks that the lane map rows of the main chain list every position a record mined there holds. It
 writes none of the UTXO store's records. Counts marked FAULT mean a store or the rows are wrong, and the
-command exits 1 when it finds one.
+command exits 1 when it finds one. Counts marked INCOMPLETE are reads that failed, so what they cover
+was not checked; the command also exits 1 when any read failed.
 
 Stop teranode first: the command reads the best block before and after the scan and fails if it
 moved. The blockchain store opens with its normal startup, which on Postgres runs its
@@ -464,7 +465,7 @@ Options:
 
 - `--from-height`: Lowest main-chain height to walk and check (default: 0)
 - `--from-partition`, `--partitions`: Aerospike: the range of the 4,096 partitions to scan (default: all)
-- `--workers`: Aerospike: partitions scanned at once (default: 8)
+- `--workers`: Aerospike: partitions scanned at once (default: 8, at most 64)
 - `--tables`: utxoset: the tables to read (default: tx_mined, tx_ident, preserved_parent, utxo, spend_journal)
 - `--samples`: Findings to list by block and position (default: 20)
 - `--parent-samples`: Records whose parent copy is checked entry by entry, one read per parent (default: 1000)

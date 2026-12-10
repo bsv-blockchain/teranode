@@ -1403,6 +1403,16 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 			return txMetaData, nil
 		}
 
+		// Under strict lane input the store refused a spend of a parent without a lane position and
+		// rolled the spends back. This is a fault of this node's data, not a verdict on the
+		// transaction, the same refusal a parent read gives before any spend.
+		if utxo.IsLaneParentMissing(err) {
+			lane.CountStrictRefusal("validator", lane.StrictStoreRead, lane.StrictReasonParentMissing, 1)
+			span.RecordError(err)
+
+			return nil, err
+		}
+
 		if known, ok := v.knownTxResubmission(decoupledCtx, tx, spentUtxos); ok {
 			if err = v.existingLanePosition(decoupledCtx, tx.TxIDChainHash(), known); err != nil {
 				return nil, errors.NewProcessingError("[Validate][%s] failed to read the resubmitted transaction's lane position", txID, err)
@@ -1880,6 +1890,13 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 		// announce it as a fresh mempool tx.
 		txMetaData.InBlock = validationOptions.InBlock
 
+		// An outpoint-only spend read no parent, so its parents' positions are the ones its spends
+		// answered, which the store has checked under strict lane input. A store whose spends answer
+		// none, as SQL's do, gives no list, and the txmeta is skipped as parents_not_read.
+		if parentLanes == nil && validationOptions.OutpointOnlySpend && !validationOptions.SkipUtxoCreation && v.laneShadow() {
+			parentLanes = utxo.SpendLanePositions(tx, spentUtxos)
+		}
+
 		if txMetaErr := v.sendTxMetaToKafka(txMetaData, tx.TxIDChainHash(), parentLanes, validationOptions.SkipUtxoCreation); txMetaErr != nil {
 			v.logger.Errorf("[Validate][%s] failed to serialize/enqueue txmeta for kafka, continuing to 2PC: %v", txID, txMetaErr)
 		}
@@ -2030,7 +2047,7 @@ func (v *Validator) precheckTransaction(tx *bt.Tx, txID string, blockHeight uint
 	// un-decorated inputs, stalling IBD. Ask the store directly (the capability lives on
 	// the store, not a settings scheme guess) so a misconfigured caller cannot reach an
 	// unsupported store on the fast path.
-	if validationOptions.OutpointOnlySpend && !v.utxoStore.SupportsOutpointOnlySpend() {
+	if validationOptions.OutpointOnlySpend && !utxo.OutpointOnlySpendReady(v.utxoStore) {
 		return errors.NewProcessingError("[Validate][%s] OutpointOnlySpend requires a UTXO store that supports it", txID)
 	}
 
@@ -2809,7 +2826,8 @@ func (v *Validator) txMetaPayload(data *meta.Data, parentLanes []uint64, noRecor
 
 	// Under strict lane input only the lane encoding goes out. The entry is not sent, so a
 	// consumer that needs this transaction reads it from the store, which must answer with its
-	// position. A caller that read no parent positions (a below-checkpoint outpoint-only spend) or
+	// position. A caller that read no parent positions (a below-checkpoint outpoint-only spend on
+	// the SQL store, whose spends answer none) or
 	// created no record (SkipUtxoCreation) cannot send
 	// one by design: that entry is skipped and counted, with no payload and no error. Any other
 	// refusal, such as a created record with no own position or parent positions that do not

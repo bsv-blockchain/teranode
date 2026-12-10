@@ -363,6 +363,39 @@ func TestSpendBatchWithRetry(t *testing.T) {
 		})
 	}
 
+	t.Run("grouped store: under strict lane input a spend of a parent without a position goes on its own", func(t *testing.T) {
+		for _, missing := range []bool{true, false} {
+			spy := &groupedSpendSpyStore{spendRetrySpyStore: &spendRetrySpyStore{failuresLeft: map[chainhash.Hash]int{}, failErr: map[chainhash.Hash]error{}}}
+			u, block, txs := newSpendRetryHarness(t, spy.spendRetrySpyStore)
+
+			for i, tx := range txs {
+				in := &bt.Input{PreviousTxOutIndex: 0, SequenceNumber: bt.DefaultSequenceNumber}
+				require.NoError(t, in.PreviousTxIDAdd(&chainhash.Hash{byte(i + 1)}))
+				tx.Inputs = append(tx.Inputs, in)
+			}
+
+			second := lane.Pack(3, 2)
+			if missing {
+				second = lane.None
+			}
+
+			strict := &strictGroupedSpendSpyStore{groupedSpendSpyStore: spy, positions: map[chainhash.Hash]uint64{
+				{1}: lane.Pack(3, 1), {2}: second, {3}: lane.Pack(3, 3),
+			}}
+			u.utxoStore = strict
+
+			require.NoError(t, u.spendBatchWithRetry(context.Background(), block, txs, false))
+
+			if !missing {
+				require.Equal(t, [][]*bt.Tx{txs}, spy.multiCalls, "every parent holds a position: one grouped call")
+				continue
+			}
+
+			require.Equal(t, [][]*bt.Tx{{txs[0], txs[2]}}, spy.multiCalls, "the grouped call leaves the refused spend out")
+			require.Equal(t, int64(3), spy.spendCalls.Load(), "and it is spent on its own, where its own call checks it")
+		}
+	})
+
 	// A cancel stops later grouped calls, as it stops per-transaction calls that have not started;
 	// each call runs detached under its own deadline.
 	t.Run("grouped store: a cancel during one grouped call starts no later call", func(t *testing.T) {
@@ -481,6 +514,26 @@ func (s *groupedSpendSpyStore) SpendMulti(ctx context.Context, txs []*bt.Tx, blo
 	}
 
 	return results
+}
+
+// strictGroupedSpendSpyStore is the grouped spy under strict lane input, whose parents hold positions.
+type strictGroupedSpendSpyStore struct {
+	*groupedSpendSpyStore
+	positions map[chainhash.Hash]uint64
+}
+
+func (s *strictGroupedSpendSpyStore) LaneStrict() bool { return true }
+
+func (s *strictGroupedSpendSpyStore) ReadLanePositions(_ context.Context, txids []chainhash.Hash) (map[chainhash.Hash]uint64, error) {
+	read := make(map[chainhash.Hash]uint64, len(txids))
+
+	for _, txid := range txids {
+		if position, ok := s.positions[txid]; ok {
+			read[txid] = position
+		}
+	}
+
+	return read, nil
 }
 
 // spyCallCtx is what a grouped spy call saw of its context.
@@ -1031,7 +1084,8 @@ func TestQuickValidateClearsStuckCreatingOnAerospike(t *testing.T) {
 					require.NoError(t, parent.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1000))
 				}
 
-				_, err := aero.Create(ctx, parent, createdAt)
+				// With a lane position, which strict lane input (lanes) requires of a spent parent.
+				_, err := aero.Create(ctx, parent, createdAt, utxo.WithLanePosition(lane.Pack(3, uint64(lockTime))))
 				require.NoError(t, err)
 
 				hash := *parent.TxIDChainHash()

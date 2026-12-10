@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -31,6 +32,7 @@ type gatedStore struct {
 	blob.Store
 	gate  atomic.Pointer[chan struct{}]
 	reads atomic.Int32
+	read  sync.Map // key -> *atomic.Int64, the bytes read through its readers
 }
 
 func (g *gatedStore) hold() {
@@ -55,7 +57,35 @@ func (g *gatedStore) GetIoReader(ctx context.Context, key []byte, fileType filef
 		}
 	}
 
-	return g.Store.GetIoReader(ctx, key, fileType, opts...)
+	r, err := g.Store.GetIoReader(ctx, key, fileType, opts...)
+	if err != nil {
+		return nil, err
+	}
+
+	counter, _ := g.read.LoadOrStore(string(key), new(atomic.Int64))
+
+	return &countingReader{ReadCloser: r, n: counter.(*atomic.Int64)}, nil
+}
+
+// bytesRead is how many bytes were read through readers opened for key.
+func (g *gatedStore) bytesRead(key []byte) int64 {
+	if n, ok := g.read.Load(string(key)); ok {
+		return n.(*atomic.Int64).Load()
+	}
+
+	return 0
+}
+
+type countingReader struct {
+	io.ReadCloser
+	n *atomic.Int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.ReadCloser.Read(p)
+	c.n.Add(int64(n))
+
+	return n, err
 }
 
 // prepareFixture is a subtree processor on the genesis block and, in its subtree store, the
@@ -294,6 +324,43 @@ func TestPrepareBlock_SubtreeNotMatchingItsKeyIsNotPrepared(t *testing.T) {
 	p := waitPrepared(t, f.stp, f.block.Hash())
 	require.NotNil(t, p)
 	require.ErrorContains(t, p.err, "does not hash to its key")
+}
+
+// The last subtree's nodes are hashed against its key: an honest header over other leaves is
+// refused, since the body's length sizes the map and its memory charge.
+func TestPrepareBlock_LastSubtreeBodyBoundToItsKey(t *testing.T) {
+	f := newPrepareFixture(t)
+	ctx := context.Background()
+
+	short, err := subtreepkg.NewTreeByLeafCount(4)
+	require.NoError(t, err)
+
+	for i := 0; i < 3; i++ {
+		require.NoError(t, short.AddNode(chainhash.HashH([]byte(fmt.Sprintf("short-%d", i))), 1, 1))
+	}
+
+	// a three-leaf last subtree has the first's height, so its root is not lifted
+	root0, err := f.subtrees[0].RootHashWithReplaceRootNode(f.block.CoinbaseTx.TxIDChainHash(), 0, uint64(f.block.CoinbaseTx.Size()))
+	require.NoError(t, err)
+
+	merkleRoot := chainhash.DoubleHashH(append(root0.CloneBytes(), short.RootHash().CloneBytes()...))
+	header := *f.block.Header
+	header.HashMerkleRoot = &merkleRoot
+
+	block, err := model.NewBlock(&header, f.block.CoinbaseTx, []*chainhash.Hash{f.subtrees[0].RootHash(), short.RootHash()}, 7, 1000, 1, 0)
+	require.NoError(t, err)
+
+	forged := f.spare // four leaves
+	b, err := forged.Serialize()
+	require.NoError(t, err)
+	copy(b, short.RootHash()[:]) // the header claims the honest root
+	require.NoError(t, f.store.Set(ctx, short.RootHash().CloneBytes(), fileformat.FileTypeSubtree, b))
+
+	f.stp.PrepareBlock(block)
+	p := waitPrepared(t, f.stp, block.Hash())
+	require.NotNil(t, p)
+	require.ErrorContains(t, p.err, "does not hash to its key")
+	require.Nil(t, p.txMap)
 }
 
 // Only a block on the current tip is prepared.

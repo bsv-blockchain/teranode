@@ -1,8 +1,11 @@
 package lane
 
 import (
+	"math/rand/v2"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -275,7 +278,7 @@ func TestIndexFloorDoesNotHoldOnAForkBelowTheAnchor(t *testing.T) {
 	require.False(t, v.Disconnected())
 	require.Equal(t, Answer{}, c.main().Lookup(0), "position 0 is no position, even below a floor")
 
-	byRow, byFloor, hasRows := v.TakenBefore(102)
+	byRow, byFloor, hasRows, _ := v.TakenBefore(102)
 	require.True(t, hasRows)
 	require.Equal(t, uint64(0), byRow)
 	require.Equal(t, uint64(0), byFloor, "the floor is not counted on this chain")
@@ -318,7 +321,7 @@ func TestIndexBlockWithoutRows(t *testing.T) {
 	require.Equal(t, BlockHasRows, state)
 	require.Equal(t, 2, c.idx.Snapshot().MainBlocksWithoutRows())
 
-	byRow, byFloor, hasRows := c.main().TakenBefore(3)
+	byRow, byFloor, hasRows, _ := c.main().TakenBefore(3)
 	require.True(t, hasRows)
 	require.Zero(t, byRow+byFloor)
 
@@ -352,19 +355,19 @@ func TestIndexTakenBefore(t *testing.T) {
 	c.add(5, 4, 5, rowsOf(t, 4, 50, 102, 103))
 	c.tip(5)
 
-	byRow, byFloor, hasRows := c.main().TakenBefore(5)
+	byRow, byFloor, hasRows, _ := c.main().TakenBefore(5)
 	require.True(t, hasRows)
 	require.Equal(t, uint64(1), byRow, "102, block 4's")
 	require.Equal(t, uint64(1), byFloor, "50, below the floor")
 
-	byRow, byFloor, hasRows = c.main().TakenBefore(4)
+	byRow, byFloor, hasRows, _ = c.main().TakenBefore(4)
 	require.True(t, hasRows)
 	require.Equal(t, uint64(0), byRow+byFloor)
 
 	c.add(6, 5, 6)
 	c.tip(6)
 
-	_, _, hasRows = c.main().TakenBefore(6)
+	_, _, hasRows, _ = c.main().TakenBefore(6)
 	require.False(t, hasRows)
 }
 
@@ -377,10 +380,17 @@ func TestIndexTakenOffMain(t *testing.T) {
 	c.tip(2)
 
 	s := c.idx.Snapshot()
-	require.True(t, s.TakenOffMain(Pack(3, 8), 2), "the fork block at height 2 took 8")
-	require.False(t, s.TakenOffMain(Pack(3, 7), 2), "the main block took 7")
-	require.False(t, s.TakenOffMain(Pack(3, 8), 3), "another height")
-	require.False(t, s.TakenOffMain(Pack(5, 8), 2), "another lane")
+	offMain := func(pos uint64, height uint32) bool {
+		taken, judged := s.TakenOffMain(pos, height)
+		require.True(t, judged)
+
+		return taken
+	}
+
+	require.True(t, offMain(Pack(3, 8), 2), "the fork block at height 2 took 8")
+	require.False(t, offMain(Pack(3, 7), 2), "the main block took 7")
+	require.False(t, offMain(Pack(3, 8), 3), "another height")
+	require.False(t, offMain(Pack(5, 8), 2), "another lane")
 }
 
 func TestIndexIntervalTreeFindsEveryCoveringRow(t *testing.T) {
@@ -481,10 +491,10 @@ func TestIndexAddBlockTwiceAddsItsRowsOnce(t *testing.T) {
 	require.Equal(t, Answer{}, c.main().Lookup(Pack(3, 8)), "the second load's rows are ignored")
 }
 
-// FillRows gives a loaded block that has no rows and is not folded the rows inserted after it was
-// loaded, and does nothing for a folded block, one with rows, one of only its coinbase, one not
-// loaded, or no rows. Rows that do not parse are refused.
-func TestIndexFillRowsGivesRowsOnlyToARowlessUnfoldedBlock(t *testing.T) {
+// FillRows gives a loaded block that has no rows the rows inserted after it was loaded, folding them
+// into the floors for a folded block, and does nothing for one with rows, one of only its coinbase,
+// one not loaded, or no rows. Rows that do not parse are refused.
+func TestIndexFillRowsGivesRowsOnlyToARowlessBlock(t *testing.T) {
 	c := newTestChain(t, 2)
 
 	c.add(1, 0, 1)
@@ -494,12 +504,13 @@ func TestIndexFillRowsGivesRowsOnlyToARowlessUnfoldedBlock(t *testing.T) {
 	c.add(5, 4, 5)
 	c.tip(5) // blocks 1 to 3 fold
 
+	require.Error(t, c.idx.FoldSettled([]IndexBlock{{ID: 9, Height: 1}}, nil, 0), "rows for every block")
+
 	for _, tc := range []struct {
 		name string
 		id   uint32
 		rows []MapRow
 	}{
-		{"folded", 1, rowsOf(t, 3, 1)},
 		{"has rows", 2, rowsOf(t, 3, 6)},
 		{"coinbase only", 3, rowsOf(t, 3, 7)},
 		{"not loaded", 9, rowsOf(t, 3, 8)},
@@ -538,6 +549,23 @@ func TestIndexFillRowsGivesRowsOnlyToARowlessUnfoldedBlock(t *testing.T) {
 	a = c.main().Lookup(Pack(3, 9))
 	require.True(t, a.Mined)
 	require.Equal(t, ViaFloor, a.Via, "folded into the floor")
+
+	// Block 1 folded with no rows, so the floor lists position 1, below block 2's row; its late row
+	// folds straight into the floor, once.
+	require.Equal(t, Answer{}, c.main().Lookup(Pack(3, 1)))
+
+	got, err = c.idx.FillRows(1, rowsOf(t, 3, 1))
+	require.NoError(t, err)
+	require.True(t, got, "a folded block's late rows")
+
+	got, err = c.idx.FillRows(1, rowsOf(t, 3, 2))
+	require.NoError(t, err)
+	require.False(t, got, "rows already given are never replaced")
+
+	c.idx.Publish()
+	require.Equal(t, Answer{Mined: true, Via: ViaFloor}, c.main().Lookup(Pack(3, 1)))
+	require.Equal(t, Answer{}, c.main().Lookup(Pack(3, 2)))
+	require.Equal(t, 0, c.idx.Snapshot().Stats().Rows, "the folded block's rows are not held")
 }
 
 // A row whose hole data does not parse is refused.
@@ -699,7 +727,7 @@ func TestIndexLateBlockSettlesAPositionBelowTheLanesFirstRow(t *testing.T) {
 	c.add(7, 6, 7, rowsOf(t, 4, 600))
 	c.tip(7)
 
-	_, byFloor, hasRows := c.main().TakenBefore(7)
+	_, byFloor, hasRows, _ := c.main().TakenBefore(7)
 	require.True(t, hasRows)
 	require.Equal(t, uint64(1), byFloor)
 }
@@ -761,7 +789,7 @@ func TestIndexBelowTheFirstRowCountsOnlyWhatFolded(t *testing.T) {
 	c.add(7, 6, 7, rowsOf(t, 4, 600, 700))
 	c.tip(7)
 
-	_, byFloor, hasRows := c.main().TakenBefore(7)
+	_, byFloor, hasRows, _ := c.main().TakenBefore(7)
 	require.True(t, hasRows)
 	require.Equal(t, uint64(1), byFloor)
 }
@@ -822,7 +850,7 @@ func TestIndexWideSparseRowKeepsItsHoles(t *testing.T) {
 	c.add(2, 1, 2, rowsOf(t, 5, 1_000_000, 500_000))
 	c.tip(2)
 
-	byRow, _, hasRows := c.main().TakenBefore(2)
+	byRow, _, hasRows, _ := c.main().TakenBefore(2)
 	require.True(t, hasRows)
 	require.Equal(t, uint64(1), byRow, "only 1,000,000 was taken before")
 
@@ -835,14 +863,14 @@ func TestIndexWideSparseRowKeepsItsHoles(t *testing.T) {
 	require.Equal(t, Answer{}, v.Lookup(Pack(5, 999_999)))
 }
 
-// Folded blocks' metadata is kept for keepFoldedBlocks below the tip, then dropped, while the
+// Folded blocks' metadata is kept for KeepFoldedBlocks below the tip, then dropped, while the
 // floor still answers for the positions they took.
 func TestIndexForgetsFoldedBlocksPastTheRetention(t *testing.T) {
 	c := newTestChain(t, 2)
 
 	c.add(1, 0, 1, rowsOf(t, 6, 9))
 
-	const top = keepFoldedBlocks + 10
+	const top = KeepFoldedBlocks + 10
 
 	for h := uint32(2); h <= top; h++ {
 		c.add(h, h-1, h)
@@ -857,7 +885,7 @@ func TestIndexForgetsFoldedBlocksPastTheRetention(t *testing.T) {
 	require.False(t, c.idx.Has(blockHash(1)))
 	require.False(t, s.OnMain(1))
 
-	boundary := uint32(top - keepFoldedBlocks)
+	boundary := uint32(top - KeepFoldedBlocks)
 	state, _ = s.Block(boundary)
 	require.NotEqual(t, BlockNotLoaded, state, "at the boundary the block is kept")
 	require.True(t, s.OnMain(boundary))
@@ -866,7 +894,7 @@ func TestIndexForgetsFoldedBlocksPastTheRetention(t *testing.T) {
 	require.Equal(t, BlockNotLoaded, state)
 
 	require.Equal(t, Answer{Mined: true, Via: ViaFloor}, s.Main().Lookup(Pack(6, 9)), "the floor still answers")
-	require.Less(t, s.Stats().Blocks, keepFoldedBlocks+20)
+	require.Less(t, s.Stats().Blocks, KeepFoldedBlocks+20)
 }
 
 // TestIndexOffMainTakerBeforeStartAndBlocksWithoutRows covers the three lookups the pruner's lane
@@ -885,21 +913,21 @@ func TestIndexOffMainTakerBeforeStartAndBlocksWithoutRows(t *testing.T) {
 
 	s := c.idx.Snapshot()
 
-	id, height, ok := s.OffMainTaker(Pack(7, 90))
+	id, height, ok, _ := s.OffMainTaker(Pack(7, 90))
 	require.True(t, ok)
 	require.Equal(t, uint32(40), id)
 	require.Equal(t, uint32(4), height)
 
-	_, _, ok = s.OffMainTaker(Pack(7, 52))
+	_, _, ok, _ = s.OffMainTaker(Pack(7, 52))
 	require.False(t, ok, "a main-chain row is not an off-main taker")
 
-	_, _, ok = s.OffMainTaker(Pack(7, 91))
+	_, _, ok, _ = s.OffMainTaker(Pack(7, 91))
 	require.False(t, ok, "inside the fork row's range, but a hole in it")
 
-	_, _, ok = s.OffMainTaker(Pack(7, 93))
+	_, _, ok, _ = s.OffMainTaker(Pack(7, 93))
 	require.False(t, ok, "no row takes it")
 
-	_, _, ok = s.OffMainTaker(Pack(8, 50))
+	_, _, ok, _ = s.OffMainTaker(Pack(8, 50))
 	require.False(t, ok, "a lane the index holds nothing of")
 
 	require.True(t, s.BeforeStart(Pack(7, 49)), "below the lowest row of the lane")
@@ -965,4 +993,304 @@ func TestIndexCoinbaseLaneWithForksAndOutOfOrderIDs(t *testing.T) {
 	v = c.main()
 	require.Equal(t, Answer{Mined: true, Via: ViaFloor}, v.Lookup(CoinbasePosition(15)))
 	require.Equal(t, Answer{}, v.Lookup(CoinbasePosition(14)), "below the floor, the rival block's coinbase stays listed")
+}
+
+// TestIndexSpilledAnswersAsHeld checks that an index that spills past its budget never answers other
+// than one that holds every row: under a cache too small for the rows a question needs it cannot
+// judge, and once the cache holds them it answers the same, before and after the spilled rows fold.
+func TestIndexSpilledAnswersAsHeld(t *testing.T) {
+	sizing := newTestChain(t, 3)
+	overflowChain(t, sizing.add)
+
+	all := sizing.idx.heldHoleBytes
+
+	for _, tc := range []struct {
+		name   string
+		budget uint64
+		exact  bool
+	}{
+		{"zero", 0, false},
+		{"the cache holds the spilled rows", all * 19 / 20, true},
+		{"everything", 1 << 30, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ref := newTestChain(t, 3)
+			c := newSpillChain(t, 3, tc.budget)
+
+			overflowChain(t, ref.add)
+			overflowChain(t, c.add)
+
+			// ask answers again after each background read it queued, up to five times, under a cache
+			// that can hold what the question needs.
+			ask := func(answered func() bool) bool {
+				ok := answered()
+
+				for i := 0; tc.exact && i < 5 && !ok; i++ {
+					waitIdle(t, c.over)
+					ok = answered()
+				}
+
+				if tc.exact {
+					require.True(t, ok, "answered once its reads landed")
+				}
+
+				return ok
+			}
+
+			compare := func(tip uint32) {
+				ref.tip(tip)
+				c.tip(tip)
+
+				refSnap, snap := ref.idx.Snapshot(), c.idx.Snapshot()
+				require.LessOrEqual(t, snap.Stats().HoleBytes, tc.budget)
+				require.Equal(t, ref.idx.recountHoleBytes(), ref.idx.heldHoleBytes)
+				require.Equal(t, c.idx.recountHoleBytes(), c.idx.heldHoleBytes)
+
+				// The fork block is forgotten once the floors pass its height; the main chain then
+				// stands in for it.
+				refFork, refOK := refSnap.ViewFrom(blockHash(103))
+				fork, ok := snap.ViewFrom(blockHash(103))
+				require.Equal(t, refOK, ok)
+
+				if !ok {
+					refFork, fork = refSnap.Main(), snap.Main()
+				}
+
+				for _, l := range []uint8{3, 4, 5} {
+					for p := uint64(1); p <= 2200; p++ {
+						pos := Pack(l, p)
+
+						for _, views := range [][2]*ChainView{{refSnap.Main(), snap.Main()}, {refFork, fork}} {
+							var a Answer
+							if ask(func() bool { a = views[1].Lookup(pos); return a.Via != ViaUnread }) {
+								require.Equal(t, views[0].Lookup(pos), a, "lane %d position %d", l, p)
+							}
+						}
+
+						refTaken, _ := refSnap.TakenOffMain(pos, 3)
+
+						var taken, judged bool
+						if ask(func() bool { taken, judged = snap.TakenOffMain(pos, 3); return judged }) {
+							require.Equal(t, refTaken, taken)
+						}
+
+						refID, refHeight, refOK, _ := refSnap.OffMainTaker(pos)
+
+						var (
+							id, height uint32
+							found      bool
+						)
+
+						if ask(func() bool { id, height, found, judged = snap.OffMainTaker(pos); return judged }) {
+							require.Equal(t, []any{refID, refHeight, refOK}, []any{id, height, found})
+						}
+					}
+				}
+
+				for _, id := range []uint32{2, 3, 5, 6, 103} {
+					refRow, refFloor, refHas, _ := refFork.TakenBefore(id)
+
+					var (
+						byRow, byFloor uint64
+						has, judged    bool
+					)
+
+					if ask(func() bool { byRow, byFloor, has, judged = fork.TakenBefore(id); return judged }) {
+						require.Equal(t, []any{refRow, refFloor, refHas}, []any{byRow, byFloor, has}, "block %d", id)
+					}
+				}
+			}
+
+			compare(3)
+
+			if tc.budget < 1<<30 {
+				require.Positive(t, c.idx.Snapshot().Stats().Spilled)
+			} else {
+				require.Zero(t, c.idx.Snapshot().Stats().Spilled)
+				require.Zero(t, c.over.Stats().Loads, "nothing spilled, nothing read")
+			}
+
+			// Blocks 1 to 3 fold, spilled rows included, so the fold must read them back.
+			compare(6)
+			require.Equal(t, uint32(3), c.idx.Snapshot().AnchorHeight())
+		})
+	}
+}
+
+// TestIndexSpillKeepsTheNewestRows checks that the index spills its oldest rows first, so the newest
+// block's rows stay in memory and answer without a read; that rows filled late spill too; and that a
+// published snapshot keeps the rows it held.
+func TestIndexSpillKeepsTheNewestRows(t *testing.T) {
+	newest := holed(t, 3, 2_001, 3_000)
+
+	ir, err := loadRow(3, newest[0])
+	require.NoError(t, err)
+
+	oneBlock := ir.holeBytes()
+
+	c := newSpillChain(t, 100, oneBlock)
+	c.add(1, 0, 1, holed(t, 3, 1, 1_000))
+	c.add(2, 1, 2, holed(t, 3, 1_001, 2_000))
+	c.tip(2)
+
+	held := c.idx.Snapshot()
+
+	c.add(3, 2, 3, newest)
+	c.tip(3)
+
+	snap := c.idx.Snapshot()
+	require.Equal(t, 2, snap.Stats().Spilled)
+	require.Equal(t, oneBlock, snap.Stats().HoleBytes)
+
+	require.False(t, c.main().Lookup(Pack(3, 2_016)).Mined)
+	require.Zero(t, c.store.readsOf(3), "the newest block's row is held")
+
+	require.False(t, settled(t, c.over, c.main(), Pack(3, 16)).Mined)
+	require.Equal(t, 1, c.store.readsOf(1), "the oldest block's row was spilled")
+
+	_, _, _, judged := held.Main().TakenBefore(2)
+	require.True(t, judged)
+	require.Zero(t, c.store.readsOf(2), "the snapshot published before block 2 spilled still holds its row")
+
+	c.add(4, 3, 4)
+	got, err := c.idx.FillRows(4, holed(t, 3, 3_001, 4_000))
+	require.NoError(t, err)
+	require.True(t, got)
+	c.idx.Publish()
+	require.Equal(t, 3, c.idx.Snapshot().Stats().Spilled, "rows filled late push block 3's out")
+	require.Equal(t, c.idx.recountHoleBytes(), c.idx.heldHoleBytes)
+}
+
+// TestIndexSpilledReadFailsOffTheMainChain checks the fork-side questions when a fork block's spilled
+// row cannot be read back.
+func TestIndexSpilledReadFailsOffTheMainChain(t *testing.T) {
+	c := newSpillChain(t, 100, 0)
+	c.add(1, 0, 1)
+	c.add(2, 1, 2, holed(t, 3, 1, 100))
+	c.add(102, 1, 2, holed(t, 3, 1, 100))
+	c.tip(2)
+
+	c.store.fail.Store(true)
+
+	taken, judged := c.idx.Snapshot().TakenOffMain(Pack(3, 30), 2)
+	require.False(t, taken)
+	require.False(t, judged)
+
+	_, _, ok, judged := c.idx.Snapshot().OffMainTaker(Pack(3, 30))
+	require.False(t, ok)
+	require.False(t, judged)
+
+	_, _, ok, judged = c.idx.Snapshot().OffMainTaker(Pack(3, 5))
+	require.True(t, ok, "below the first hole the entry answers")
+	require.True(t, judged)
+}
+
+// TestIndexSpilledSplitBacklogRows checks a backlog block whose lane splits into several rows, as one past
+// MaxRowHoleDataBytes does, under a budget smaller than any of them: each row reads back by its own
+// first position and answers as the held block does.
+func TestIndexSpilledSplitBacklogRows(t *testing.T) {
+	rng := rand.New(rand.NewPCG(7, 8))
+	taken := roaring64.New()
+
+	for p := uint64(1); p <= 400_000; p++ {
+		if rng.IntN(2) == 0 {
+			taken.Add(p)
+		}
+	}
+
+	// A split limit of 16 KB, one Roaring container a row, gives the several rows a 64 MB limit gives
+	// a design-rate backlog block.
+	rows, err := buildMapRows(3, taken, 16<<10)
+	require.NoError(t, err)
+	require.Greater(t, len(rows), 4)
+
+	ref := newTestChain(t, 100)
+	c := newSpillChain(t, 100, 1<<10)
+
+	for _, add := range []func(id, parent, height uint32, rows ...[]MapRow){ref.add, c.add} {
+		add(1, 0, 1, rows)
+	}
+
+	ref.tip(1)
+	c.tip(1)
+	require.Equal(t, len(rows), c.idx.Snapshot().Stats().Spilled)
+
+	// Parents in rising order: each row is read once, then serves every parent in it.
+	for p := uint64(1); p <= 400_010; p += 1 + uint64(rng.IntN(40)) {
+		require.Equal(t, ref.main().Lookup(Pack(3, p)), settled(t, c.over, c.main(), Pack(3, p)), "position %d", p)
+	}
+
+	require.Equal(t, len(rows), c.store.readsOf(1), "one read per row, under a cache that holds one")
+	require.Equal(t, uint64(0), c.over.Stats().Failures)
+
+	// Folding the block reads it once for all its spilled rows, past the lookups' cache.
+	f := newSpillChain(t, 1, 1<<10)
+	f.add(1, 0, 1, rows)
+	f.tip(1)
+	f.add(2, 1, 2)
+	f.tip(2)
+	require.Equal(t, uint32(1), f.idx.Snapshot().AnchorHeight())
+	require.Equal(t, 1, f.store.readsOf(1))
+	require.Equal(t, OverflowStats{}, f.over.Stats())
+}
+
+// TestIndexFoldReadsBesideLookups checks that a fold reads its spilled rows under its own permit, so
+// lookups that queued many slow reads first do not hold the tip back.
+func TestIndexFoldReadsBesideLookups(t *testing.T) {
+	store := &rowStore{rows: map[uint32][]MapRow{}, reads: map[uint32]int{}}
+	over := NewOverflow(0, store.read, 300*time.Millisecond)
+	c := &spillChain{testChain: &testChain{t: t, idx: NewIndexWithOverflow(10, over)}, store: store, over: over}
+
+	for h := uint32(1); h <= 30; h++ {
+		c.add(h, h-1, h, holed(t, 3, uint64(h-1)*200+1, uint64(h)*200))
+	}
+
+	c.tip(29)
+	store.delay.Store(int64(200 * time.Millisecond))
+
+	v := c.main()
+	for h := uint64(21); h <= 29; h++ {
+		require.Equal(t, Answer{Via: ViaUnread}, v.Lookup(Pack(3, (h-1)*200+15)), "queued, not waited for")
+	}
+
+	start := time.Now()
+	c.tip(30)
+	require.Less(t, time.Since(start), time.Second, "the fold read block 20 beside the queued reads")
+	require.Equal(t, uint32(20), c.idx.Snapshot().AnchorHeight())
+}
+
+// TestIndexSpilledLookupsBesideWriters runs lookups of spilled rows beside a writer adding blocks
+// and moving the tip, for the race detector.
+func TestIndexSpilledLookupsBesideWriters(t *testing.T) {
+	c := newSpillChain(t, 5, 0)
+	c.add(1, 0, 1, holed(t, 3, 1, 1_000))
+	c.tip(1)
+
+	var (
+		wg   sync.WaitGroup
+		stop atomic.Bool
+	)
+
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+
+		go func() {
+			defer wg.Done()
+
+			for p := uint64(1); !stop.Load(); p = p%30_000 + 1 {
+				c.idx.Snapshot().Main().Lookup(Pack(3, p))
+			}
+		}()
+	}
+
+	for h := uint32(2); h <= 30; h++ {
+		c.add(h, h-1, h, holed(t, 3, uint64(h-1)*1_000+1, uint64(h)*1_000))
+		c.tip(h)
+	}
+
+	stop.Store(true)
+	wg.Wait()
+
+	require.Equal(t, uint32(25), c.idx.Snapshot().AnchorHeight())
+	require.Equal(t, Answer{}, c.main().Lookup(Pack(3, 11)), "a hole of a folded spilled row")
 }

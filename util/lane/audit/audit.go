@@ -15,6 +15,7 @@ import (
 
 	"github.com/RoaringBitmap/roaring/v2"
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/util/lane"
 )
 
@@ -37,7 +38,7 @@ const (
 const (
 	ParentsNotApplicable Count = "parent copy: none needed (coinbase)"
 	ParentsMissing       Count = "parent copy: missing"
-	ParentsMalformed     Count = "parent copy: unreadable, holds an invalid position, or holds more or fewer entries than the record has distinct parents (FAULT)"
+	ParentsMalformed     Count = "parent copy: unreadable, holds an invalid position, holds more or fewer entries than the record has distinct parents, or sits beside inputs that cannot be read (FAULT)"
 	ParentsPresent       Count = "parent copy: present, one entry per distinct parent"
 	ParentsUncounted     Count = "parent copy: present, but the store keeps no inputs to count its parents by (body not stored, inpoints not stored, or no stored transaction)"
 )
@@ -48,6 +49,7 @@ const (
 	ParentsSampleMatch     Count = "parent copy, sampled: every entry is its parent's own position"
 	ParentsSampleWrong     Count = "parent copy, sampled: an entry is not its parent's own position (FAULT)"
 	ParentsSampleUnchecked Count = "parent copy, sampled: a parent has no record holding a position, so it is not checked"
+	ParentsSampleUnread    Count = "parent copy, sampled: a parent's record could not be read, so it is not checked (INCOMPLETE)"
 )
 
 // What the slot of a spent output holds: the spender's position.
@@ -63,13 +65,18 @@ const (
 
 // Aerospike page records and moves still owed.
 const (
-	PageWithOwn    Count = "page record: holds a position"
-	PageOwnWrong   Count = "page record: holds a position its master record does not hold (FAULT)"
-	PageNoMaster   Count = "page record: holds a position, but its master record is gone"
-	PageWithoutOwn Count = "page record: holds no position"
-	PageInvalidOwn Count = "page record: holds a value that is not a valid position (FAULT)"
-	OwedMoves      Count = "master record: slot moves still owed"
-	Unrecognised   Count = "record that is not a transaction record"
+	PageWithOwn      Count = "page record: holds a position"
+	PageOwnWrong     Count = "page record: holds a position its master record does not hold (FAULT)"
+	PageNoMaster     Count = "page record: holds a position, but its master record is gone"
+	PageMasterUnread Count = "page record: its master could not be read, so it is not compared (INCOMPLETE)"
+	PageWithoutOwn   Count = "page record: holds no position"
+	PageInvalidOwn   Count = "page record: holds a value that is not a valid position (FAULT)"
+	OwedMoves        Count = "master record: slot moves still owed"
+	Unrecognised     Count = "record that is not a transaction record"
+
+	// BlockIDsUnreadable counts records whose block IDs hold a value that is not a block ID; the
+	// record is judged by the IDs that are.
+	BlockIDsUnreadable Count = "block IDs: record holding a value that is not a block ID (FAULT)"
 )
 
 // Whether the audit can check a record's own position against the map rows.
@@ -101,6 +108,7 @@ const (
 var faults = map[Count]bool{
 	OwnInvalid: true, OwnCoinbaseLaneWrong: true, OwnCoinbaseLaneNotCB: true, ParentsMalformed: true, ParentsSampleWrong: true,
 	SlotInvalid: true, SlotUnreadable: true, PageInvalidOwn: true, PageOwnWrong: true, CoverMissed: true, CoverBadRow: true, CoverCoinNotCB: true, CoverCoinCoinbaseWrong: true, BlocksBadRows: true, BlocksGapMined: true, CoinInvalid: true, JournalInvalid: true,
+	BlockIDsUnreadable: true,
 }
 
 // IsFault reports whether c counts something wrong rather than something not yet filled.
@@ -162,12 +170,13 @@ type Record struct {
 // Tally adds up what an audit read. A Tally is not safe for concurrent use: give each worker its
 // own and Merge them.
 type Tally struct {
-	Counts map[Count]int64
-	Kinds  map[string]int64
-	Lanes  map[uint8]int64 // valid own positions by lane
-	chain  *Chain
-	want   map[uint32]lane.LaneBitmaps // main-chain block ID to the positions its records hold
-	Scope  []string                    // what the run read, for the report
+	ReadFailure string // the error of one read counted as INCOMPLETE, for the report
+	Counts      map[Count]int64
+	Kinds       map[string]int64
+	Lanes       map[uint8]int64 // valid own positions by lane
+	chain       *Chain
+	want        map[uint32]lane.LaneBitmaps // main-chain block ID to the positions its records hold
+	Scope       []string                    // what the run read, for the report
 }
 
 // NewTally starts a Tally that checks records against chain.
@@ -281,7 +290,9 @@ func (t *Tally) queue(r Record, own Count) {
 // coinbase is a fault and is not queued. So is a coinbase coin whose position names no block ID
 // at all, or, for one mined in a walked main-chain block, a block above that one or a block off
 // the main chain on a walk from height 0. A duplicate coinbase (BIP30) names the earlier of its
-// two blocks, so a named block below the coin's own is not a fault. A value that is not a valid position is neither counted nor queued: the caller counts the
+// two blocks, so a named block below the coin's own is not a fault. AddCoin has no txid, so this
+// holds for every coinbase coin, not only mainnet's two duplicates (heights 91,842 and 91,880): a
+// wrong position that names an earlier main-chain block is not caught. A value that is not a valid position is neither counted nor queued: the caller counts the
 // value itself. mined is false for a coin that names no block yet.
 func (t *Tally) AddCoin(blockID uint32, mined, coinbase bool, own uint64) {
 	if !lane.Valid(own) {
@@ -397,6 +408,32 @@ func (t *Tally) Merge(other *Tally) {
 	}
 
 	t.Scope = append(t.Scope, other.Scope...)
+	t.ReadFailure = cmp.Or(t.ReadFailure, other.ReadFailure) // workers merge as they finish, so not the earliest
+}
+
+// ReadError is a read of the store that failed. A store returns it for a read the audit counts as
+// INCOMPLETE, and goes on, rather than stopping the run.
+type ReadError struct{ Err error }
+
+// Error is the failed read's error. ReadError has no Unwrap: teranode's errors.As stops at the
+// first wrapped teranode error it finds, so a ReadError that unwrapped to one would not match.
+func (e *ReadError) Error() string { return e.Err.Error() }
+
+// ReadFailed counts a failed read as c and keeps its error when the tally holds none yet.
+func (t *Tally) ReadFailed(c Count, err error) {
+	t.Counts[c]++
+	t.noteReadFailure(err)
+}
+
+func (t *Tally) noteReadFailure(err error) {
+	if t.ReadFailure == "" {
+		t.ReadFailure = strings.ReplaceAll(err.Error(), "\n", " ")
+	}
+}
+
+// Incomplete is how many reads failed, so how many pages and parent copies went unchecked.
+func (t *Tally) Incomplete() int64 {
+	return t.Counts[PageMasterUnread] + t.Counts[ParentsSampleUnread]
 }
 
 // Faults is the total of the fault counts.
@@ -473,6 +510,10 @@ func (t *Tally) Report(w io.Writer, samples []Sample) error {
 
 	lines = append(lines, fmt.Sprintf("faults: %d", t.Faults()))
 
+	if n := t.Incomplete(); n > 0 {
+		lines = append(lines, fmt.Sprintf("incomplete: %d reads failed, one of them: %s", n, t.ReadFailure))
+	}
+
 	for _, l := range lines {
 		if _, err := fmt.Fprintln(w, l); err != nil {
 			return err
@@ -485,9 +526,9 @@ func (t *Tally) Report(w io.Writer, samples []Sample) error {
 var reportOrder = []Count{
 	OwnNone, OwnInvalid, OwnLane, OwnCoinbaseLane, OwnCoinbaseLaneWrong, OwnCoinbaseLaneNotCB, OwnCoinbaseElsewhere, OwnConversionLane,
 	ParentsNotApplicable, ParentsMissing, ParentsMalformed, ParentsPresent, ParentsUncounted,
-	ParentsSampleMatch, ParentsSampleWrong, ParentsSampleUnchecked,
+	ParentsSampleMatch, ParentsSampleWrong, ParentsSampleUnchecked, ParentsSampleUnread,
 	SlotPosition, SlotCheckpoint, SlotConversionMarker, SlotEmpty, SlotFrozen, SlotInvalid, SlotUnreadable,
-	PageWithOwn, PageOwnWrong, PageNoMaster, PageWithoutOwn, PageInvalidOwn, OwedMoves, Unrecognised,
+	PageWithOwn, PageOwnWrong, PageNoMaster, PageMasterUnread, PageWithoutOwn, PageInvalidOwn, OwedMoves, Unrecognised, BlockIDsUnreadable,
 	CoinWithPosition, CoinWithoutPosition, CoinInvalid, JournalWithPosition, JournalWithoutPosition, JournalInvalid,
 	CoverNoOwn, CoverUnmined, CoverOffMain, CoverBlockZero, CoverCoinbase, CoverBelowWalk, CoverQueued, CoverCoinSkipped, CoverCoinQueued, CoverCoinNotCB, CoverCoinCoinbaseWrong, CoverCovered, CoverNoRows, CoverMissed, CoverBadRow,
 	BlocksWithRows, BlocksBefore, BlocksBeforeWalk, BlocksGap, BlocksGapMined, BlocksBadRows,
@@ -530,6 +571,13 @@ func NewSampler(n int) *Sampler {
 	return s
 }
 
+// Stop ends the turns.
+func (s *Sampler) Stop() {
+	if s != nil {
+		s.left.Store(0)
+	}
+}
+
 // Take reports whether the caller has a turn.
 func (s *Sampler) Take() bool {
 	return s != nil && s.left.Add(-1) >= 0
@@ -537,12 +585,21 @@ func (s *Sampler) Take() bool {
 
 // JudgeParentSample checks each entry of a parent copy against the own positions that parent's
 // records hold. positions reads them for parent i, with none when the parent has no record left.
-// One entry that is not among its parent's positions makes the copy wrong.
-func JudgeParentSample(entries []uint64, positions func(i int) ([]uint64, error)) (Count, error) {
+// One entry that is not among its parent's positions makes the copy wrong. A read that fails with a
+// ReadError ends the sample unread, its error kept in tally, unless an entry before it was already
+// wrong.
+func JudgeParentSample(tally *Tally, entries []uint64, positions func(i int) ([]uint64, error)) (Count, error) {
 	result := ParentsSampleMatch
 
 	for i, entry := range entries {
 		held, err := positions(i)
+
+		var failed *ReadError
+		if errors.As(err, &failed) {
+			tally.noteReadFailure(failed)
+			return ParentsSampleUnread, nil
+		}
+
 		if err != nil {
 			return "", err
 		}
