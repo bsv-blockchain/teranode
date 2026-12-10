@@ -1309,15 +1309,35 @@ func TestSendSubtreeNotification(t *testing.T) {
 	t.Run("lag gate", func(t *testing.T) {
 		const tip = uint32(411)
 
-		registryWithPeer := func(height uint32, connected, banned bool) func(*testing.T) blockchain.PeerRegistryClientI {
+		type testPeer struct {
+			height    uint32
+			connected bool
+			banned    bool
+			legacy    bool
+		}
+
+		ahead := testPeer{height: tip + 40, connected: true}
+		level := testPeer{height: tip, connected: true}
+
+		registryWith := func(peers ...testPeer) func(*testing.T) blockchain.PeerRegistryClientI {
 			return func(t *testing.T) blockchain.PeerRegistryClientI {
 				registry := blockchain.NewLocalPeerRegistryClient(blockchain.NewCentralizedPeerRegistry(blockchain.DefaultBanConfig()))
-				require.NoError(t, registry.RegisterPeer(context.Background(), &blockchain.PeerInfo{ID: "peer-ahead", Height: height, IsConnected: connected}))
 
-				if banned {
-					_, isBanned, err := registry.AddBanScore(context.Background(), "peer-ahead", "test", 1000)
-					require.NoError(t, err)
-					require.True(t, isBanned)
+				for i, peer := range peers {
+					id := fmt.Sprintf("peer-%d", i)
+
+					info := &blockchain.PeerInfo{ID: id, Height: peer.height, IsConnected: peer.connected}
+					if peer.legacy {
+						info.TransportType = blockchain_api.TransportType_TRANSPORT_WIRE_PROTOCOL
+					}
+
+					require.NoError(t, registry.RegisterPeer(context.Background(), info))
+
+					if peer.banned {
+						_, isBanned, err := registry.AddBanScore(context.Background(), id, "test", 1000)
+						require.NoError(t, err)
+						require.True(t, isBanned)
+					}
 				}
 
 				return registry
@@ -1330,17 +1350,18 @@ func TestSendSubtreeNotification(t *testing.T) {
 			noTip     bool
 			announces bool
 		}{
-			{name: "peer 40 blocks ahead", registry: registryWithPeer(tip+40, true, false), announces: false},
-			{name: "peer at the lag limit", registry: registryWithPeer(tip+subtreeAnnounceMaxLag, true, false), announces: true},
-			{name: "peer one past the lag limit", registry: registryWithPeer(tip+subtreeAnnounceMaxLag+1, true, false), announces: false},
-			{name: "peer ahead but not connected", registry: registryWithPeer(tip+40, false, false), announces: true},
-			{name: "peer ahead but banned", registry: registryWithPeer(tip+40, true, true), announces: true},
-			{name: "no peers", registry: func(*testing.T) blockchain.PeerRegistryClientI {
-				return blockchain.NewLocalPeerRegistryClient(blockchain.NewCentralizedPeerRegistry(blockchain.DefaultBanConfig()))
-			}, announces: true},
+			{name: "only peer 40 blocks ahead", registry: registryWith(ahead), announces: false},
+			{name: "peer at the lag limit", registry: registryWith(testPeer{height: tip + subtreeAnnounceMaxLag, connected: true}), announces: true},
+			{name: "peer one past the lag limit", registry: registryWith(testPeer{height: tip + subtreeAnnounceMaxLag + 1, connected: true}), announces: false},
+			{name: "two of three peers ahead", registry: registryWith(ahead, ahead, level), announces: false},
+			{name: "one of two peers ahead", registry: registryWith(ahead, level), announces: true},
+			{name: "peer ahead but not connected", registry: registryWith(testPeer{height: tip + 40}), announces: true},
+			{name: "peer ahead but banned", registry: registryWith(testPeer{height: tip + 40, connected: true, banned: true}), announces: true},
+			{name: "legacy peer ahead", registry: registryWith(testPeer{height: tip + 40, connected: true, legacy: true}), announces: true},
+			{name: "no peers", registry: registryWith(), announces: true},
 			{name: "no registry", registry: func(*testing.T) blockchain.PeerRegistryClientI { return nil }, announces: true},
 			{name: "registry read fails", registry: func(*testing.T) blockchain.PeerRegistryClientI { return failingPeerRegistry{} }, announces: true},
-			{name: "no tip yet", registry: registryWithPeer(tip+40, true, false), noTip: true, announces: true},
+			{name: "no tip yet", registry: registryWith(ahead), noTip: true, announces: true},
 		}
 
 		for _, tt := range tests {
@@ -1352,7 +1373,7 @@ func TestSendSubtreeNotification(t *testing.T) {
 					server.blockAssembler.setBestBlockHeader(&model.BlockHeader{HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{}}, tip)
 				}
 
-				server.peerRegistry = tt.registry(t)
+				WithPeerRegistry(tt.registry(t))(server)
 
 				mockClient := &blockchain.Mock{}
 				mockClient.On("IsFSMCurrentState", mock.Anything, mock.Anything).Return(true, nil)
@@ -1383,7 +1404,7 @@ func TestSendSubtreeNotification(t *testing.T) {
 			server, _, subtree, _ := setup(t)
 			header := &model.BlockHeader{HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{}}
 			server.blockAssembler.setBestBlockHeader(header, tip)
-			server.peerRegistry = registryWithPeer(tip+40, true, false)(t)
+			WithPeerRegistry(registryWith(ahead)(t))(server)
 
 			mockClient := &blockchain.Mock{}
 			mockClient.On("IsFSMCurrentState", mock.Anything, mock.Anything).Return(true, nil)

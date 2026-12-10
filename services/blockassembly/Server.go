@@ -38,6 +38,7 @@ import (
 	"github.com/bsv-blockchain/teranode/services/blockassembly/mining"
 	"github.com/bsv-blockchain/teranode/services/blockassembly/subtreeprocessor"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/services/blockchain/blockchain_api"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
@@ -195,7 +196,7 @@ type BlockAssembly struct {
 	// Nil when none is wired in, and then subtrees are announced however far behind the node is.
 	peerRegistry blockchain.PeerRegistryClientI
 
-	// announceLag holds the last decision of the subtree announcement lag gate (laggingBestPeer).
+	// announceLag holds the last decision of the subtree announcement lag gate (lagsPeers).
 	announceLag announceLagGate
 }
 
@@ -1156,7 +1157,7 @@ func (ba *BlockAssembly) sendSubtreeNotification(ctx context.Context, subtreeHas
 		return
 	}
 
-	if ba.laggingBestPeer(ctx) {
+	if ba.lagsPeers(ctx) {
 		return
 	}
 
@@ -1172,10 +1173,10 @@ func (ba *BlockAssembly) sendSubtreeNotification(ctx context.Context, subtreeHas
 	}
 }
 
-// subtreeAnnounceMaxLag is how many blocks block assembly's tip may sit below the highest
-// connected peer and still announce subtrees. Further behind, its subtrees hold transactions
-// the network has already mined, and a peer that has pruned their records takes them back in
-// as unmined. Such a node cannot mine a block on the network's tip anyway.
+// subtreeAnnounceMaxLag is how many blocks block assembly's tip may sit below its peers and
+// still announce subtrees. Further behind, its subtrees hold transactions the network has already
+// mined, and a peer that has pruned their records takes them back in as unmined. Such a node
+// cannot mine a block on the network's tip anyway.
 const subtreeAnnounceMaxLag = 3
 
 // subtreeAnnounceLagCheckInterval is how long one read of the peer registry decides the gate,
@@ -1186,17 +1187,20 @@ var subtreeAnnounceLagCheckInterval = time.Second
 // up an announcement by at most this long.
 const subtreeAnnounceLagCheckTimeout = 2 * time.Second
 
-// announceLagGate holds the last decision of laggingBestPeer and when it was taken.
+// announceLagGate holds the last decision of lagsPeers and when it was taken.
 type announceLagGate struct {
-	mu        sync.Mutex
-	checkedAt time.Time
-	quiet     bool
+	mu         sync.Mutex
+	checkedAt  time.Time
+	quiet      bool
+	readFailed bool
 }
 
-// laggingBestPeer reports whether block assembly's tip is more than subtreeAnnounceMaxLag blocks
-// below the height a connected, unbanned peer reports. It fails open: with no peer registry, no
-// tip yet, or a failed registry read it reports false, and the node announces as before.
-func (ba *BlockAssembly) laggingBestPeer(ctx context.Context) bool {
+// lagsPeers reports whether block assembly's tip is more than subtreeAnnounceMaxLag blocks below
+// the height that more than half of the connected, unbanned teranode peers report. Those are the
+// peers subtree announcements go to. A majority, not the highest peer, so that one peer on a longer
+// invalid chain, or one that lies about its height, cannot silence the node. It fails open: with no
+// peer registry, no tip yet, no connected peers or a failed registry read it reports false.
+func (ba *BlockAssembly) lagsPeers(ctx context.Context) bool {
 	if ba.peerRegistry == nil || ba.blockAssembler == nil {
 		return false
 	}
@@ -1211,38 +1215,61 @@ func (ba *BlockAssembly) laggingBestPeer(ctx context.Context) bool {
 	}
 
 	header, tip := ba.blockAssembler.CurrentBlock()
-	if header == nil || tip > math.MaxUint32-subtreeAnnounceMaxLag-1 {
+	if header == nil || tip > math.MaxUint32-subtreeAnnounceMaxLag {
 		return false
 	}
 
 	readCtx, cancel := context.WithTimeout(ctx, subtreeAnnounceLagCheckTimeout)
 	defer cancel()
 
-	peers, err := ba.peerRegistry.ListPeers(readCtx, nil, 0, tip+subtreeAnnounceMaxLag+1, true, false)
+	teranodePeers := blockchain_api.TransportType_TRANSPORT_HTTP
+
+	peers, err := ba.peerRegistry.ListPeers(readCtx, &teranodePeers, 0, 0, true, false)
 	if err != nil {
-		ba.logger.Warnf("[BlockAssembly:sendSubtreeNotification] announcing subtrees without the lag check for %s, reading peer heights failed: %v", subtreeAnnounceLagCheckInterval, err)
+		if !gate.readFailed {
+			ba.logger.Warnf("[BlockAssembly:sendSubtreeNotification] announcing subtrees without the lag check until peer heights can be read again: %v", err)
+		}
 
 		gate.checkedAt = time.Now()
 		gate.quiet = false
+		gate.readFailed = true
 
 		return false
 	}
 
-	var best *blockchain.PeerInfo
+	if gate.readFailed {
+		ba.logger.Infof("[BlockAssembly:sendSubtreeNotification] peer heights can be read again, the subtree announcement lag check is back on")
+	}
+
+	gate.readFailed = false
+
+	connected, ahead := 0, 0
+
+	var highest *blockchain.PeerInfo
 
 	for _, peer := range peers {
-		if peer.IsConnected && (best == nil || peer.Height > best.Height) {
-			best = peer
+		if !peer.IsConnected {
+			continue
+		}
+
+		connected++
+
+		if peer.Height > tip+subtreeAnnounceMaxLag {
+			ahead++
+		}
+
+		if highest == nil || peer.Height > highest.Height {
+			highest = peer
 		}
 	}
 
-	quiet := best != nil
+	quiet := ahead*2 > connected
 
 	switch {
 	case quiet && !gate.quiet:
-		ba.logger.Warnf("[BlockAssembly:sendSubtreeNotification] stopping subtree announcements: block assembly tip %d is %d blocks below peer %s at height %d, more than the %d allowed", tip, best.Height-tip, best.ID, best.Height, subtreeAnnounceMaxLag)
+		ba.logger.Warnf("[BlockAssembly:sendSubtreeNotification] stopping subtree announcements: %d of %d connected peers are more than %d blocks above block assembly tip %d, the highest is %s at %d", ahead, connected, subtreeAnnounceMaxLag, tip, highest.ID, highest.Height)
 	case !quiet && gate.quiet:
-		ba.logger.Infof("[BlockAssembly:sendSubtreeNotification] resuming subtree announcements: block assembly tip %d is within %d blocks of every connected peer", tip, subtreeAnnounceMaxLag)
+		ba.logger.Infof("[BlockAssembly:sendSubtreeNotification] resuming subtree announcements: %d of %d connected peers are more than %d blocks above block assembly tip %d", ahead, connected, subtreeAnnounceMaxLag, tip)
 	}
 
 	gate.checkedAt = time.Now()
