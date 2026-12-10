@@ -3,6 +3,7 @@ package aerospike_test
 import (
 	"context"
 	"encoding/binary"
+	"strconv"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -2077,4 +2078,207 @@ func nettedUnreadCount(t *testing.T) float64 {
 	}
 
 	return 0
+}
+
+// A block that stopped part way leaves W's record unfinished, holding the outside coin X:0. A later
+// block's chained transaction T that spends X:0 is a double spend of W, as on main. T's own unfinished
+// record settles as conflicting, and the mined block's conflict processing gives x:0 to T.
+func TestNettedListWriteRefusedByAnAbandonedRecord(t *testing.T) {
+	const height = 1800
+
+	kills := []struct {
+		name string
+		kill map[string]int
+	}{
+		{name: "stopped after the outside spends, before the claims", kill: map[string]int{callClaims: 0}},
+		{name: "stopped before the finish", kill: map[string]int{callFinish: 0}},
+	}
+
+	for k, kill := range kills {
+		t.Run(kill.name, func(t *testing.T) {
+			client, store := newNettedStore(t)
+			ctx := context.Background()
+
+			// 0x7a0000k0 to 0x7a0000k7: no other workload on the shared server uses them.
+			lock := uint32(0x7a000000) + uint32(k)<<4 //nolint:gosec // test data
+			s := abandonedRecordScenario(t, client, store, height, lock, kill.kill)
+
+			settled, err := utxostore.SettleRefusedUnfinished(ctx, store, s.t)
+			require.NoError(t, err)
+			require.True(t, settled, "T settles as conflicting instead of waiting on W")
+			requireSettled(t, client, store, s)
+
+			// Block M is mined: conflict processing moves x:0 to T and marks W conflicting.
+			losers, _, err := utxostore.ProcessConflicting(ctx, store, height+2, chainhash.Hash{byte(lock), 0x7a}, []chainhash.Hash{*s.t.TxIDChainHash()}, nil, utxostore.NoAncestryGuard)
+			require.NoError(t, err, "conflict processing on an unfinished W with an unfinished parent")
+			require.True(t, losers.Exists(*s.w.TxIDChainHash()), "W loses")
+			requireSpender(t, store, s.x, 0, s.t, 1)
+			requireSpender(t, store, s.q, 0, s.t, 0)
+			requireUnspent(t, store, s.p, 0)
+
+			wmd, err := store.Get(ctx, s.w.TxIDChainHash(), fields.Conflicting)
+			require.NoError(t, err)
+			require.True(t, wmd.Conflicting)
+
+			wKey, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), s.w.TxIDChainHash()[:])
+			require.NoError(t, err)
+			wRec, aErr := client.Get(nil, wKey, fields.DeleteAtHeight.String())
+			require.NoError(t, aErr)
+			require.NotNil(t, wRec.Bins[fields.DeleteAtHeight.String()], "a conflicting W gets a delete height, so the pruner removes it")
+		})
+	}
+}
+
+// A settle that stops after any of its writes is carried on by the next one, and a finish never
+// lands on a record marked conflicting. A record another writer finished first is not settled.
+func TestSettleUnfinishedKillPoints(t *testing.T) {
+	const height = 1820
+
+	for k, stop := range []int{1, 2} {
+		t.Run("stopped after step "+strconv.Itoa(stop), func(t *testing.T) {
+			client, store := newNettedStore(t)
+			ctx := context.Background()
+
+			lock := uint32(0x7b000000) + uint32(k)<<4 //nolint:gosec // test data
+			s := abandonedRecordScenario(t, client, store, height, lock, map[string]int{callFinish: 0})
+
+			store.SetSettleAfterStepForTest(func(step int) bool { return step == stop })
+			_, err := utxostore.SettleRefusedUnfinished(ctx, store, s.t)
+			require.Error(t, err)
+			store.SetSettleAfterStepForTest(nil)
+
+			raw := readRaw(t, client, store, s.t.TxIDChainHash())
+			require.True(t, raw.Creating, "the creating bin is cleared last")
+
+			md, err := store.Get(ctx, s.t.TxIDChainHash(), fields.Conflicting)
+			require.NoError(t, err)
+			require.True(t, md.Conflicting, "the mark is the first write")
+
+			if stop == 1 {
+				requireSpender(t, store, s.q, 0, s.t, 0)
+			} else {
+				requireUnspent(t, store, s.q, 0)
+			}
+
+			errs := store.FinishUnfinished(ctx, []chainhash.Hash{*s.t.TxIDChainHash()})
+			require.True(t, errors.Is(errs[0], errors.ErrTxConflicting), "a finish refuses a marked record: %v", errs[0])
+			require.True(t, readRaw(t, client, store, s.t.TxIDChainHash()).Creating)
+
+			settled, err := utxostore.SettleRefusedUnfinished(ctx, store, s.t)
+			require.NoError(t, err)
+			require.True(t, settled)
+			requireSettled(t, client, store, s)
+		})
+	}
+
+	t.Run("finished by another writer before the mark", func(t *testing.T) {
+		client, store := newNettedStore(t)
+		ctx := context.Background()
+
+		s := abandonedRecordScenario(t, client, store, height, 0x7b000040, map[string]int{callFinish: 0})
+
+		errs := store.FinishUnfinished(ctx, []chainhash.Hash{*s.t.TxIDChainHash()})
+		require.NoError(t, errs[0])
+
+		settled, err := utxostore.SettleRefusedUnfinished(ctx, store, s.t)
+		require.NoError(t, err)
+		require.False(t, settled, "a finished record is left for the retry")
+
+		md, err := store.Get(ctx, s.t.TxIDChainHash(), fields.Conflicting)
+		require.NoError(t, err)
+		require.False(t, md.Conflicting)
+		requireSpender(t, store, s.q, 0, s.t, 0)
+	})
+}
+
+// abandoned is the case abandonedRecordScenario builds: W of a block that stopped part way holds
+// x:0, and T of a later block, refused at x:0, has its own record unfinished.
+type abandoned struct {
+	x, p, w, q, t *bt.Tx
+}
+
+// abandonedRecordScenario writes block F's list R, P, W (W spends P:0 and x:0) through a write that
+// stops at kill and is never repeated, then block M's list Q, T (T spends Q:0 and x:0), then the
+// validator's fallback spend of T, which is refused at x:0.
+func abandonedRecordScenario(t *testing.T, client *uaerospike.Client, store *teranode_aerospike.Store, height, lock uint32, kill map[string]int) abandoned {
+	t.Helper()
+
+	ctx := context.Background()
+
+	a, b, x := nettedOutside(t, lock), nettedOutside(t, lock+1), nettedOutside(t, lock+2)
+	for _, tx := range []*bt.Tx{a, b, x} {
+		_, _, err := store.SpendAndCreate(ctx, tx, height-1, utxostore.WithCreateOnly())
+		require.NoError(t, err)
+	}
+
+	r := nettedSpendOutput(t, a, 0)
+	r.LockTime = lock + 3
+	p := nettedSpendOutput(t, r, 0)
+	p.LockTime = lock + 7
+	w := nettedSpendOutput(t, p, 0)
+	w.LockTime = lock + 4
+	nettedAddInput(t, w, x, 0)
+
+	rec := newNettedRecorder(store)
+	rec.kill = kill
+	_, _ = utxostore.DefaultSpendAndCreateMulti(ctx, rec, utxostore.UniformSpendAndCreateMultiWidths(64), []*bt.Tx{r, p, w}, height, utxostore.WithIgnoreLocked(true))
+
+	require.True(t, readRaw(t, client, store, p.TxIDChainHash()).Creating, "P is left unfinished")
+	require.True(t, readRaw(t, client, store, w.TxIDChainHash()).Creating, "W is left unfinished")
+	requireSpender(t, store, x, 0, w, 1)
+
+	q := nettedSpendOutput(t, b, 0)
+	q.LockTime = lock + 5
+	tx := nettedSpendOutput(t, q, 0)
+	tx.LockTime = lock + 6
+	nettedAddInput(t, tx, x, 0)
+
+	results, err := store.SpendAndCreateMulti(ctx, []*bt.Tx{q, tx}, height+1, utxostore.WithIgnoreLocked(true))
+	require.NoError(t, err)
+	require.Equal(t, utxostore.MultiTxFailed, results[1].Status, "T is refused: %v", results[1].Err)
+	require.True(t, readRaw(t, client, store, tx.TxIDChainHash()).Creating, "T's own record is left unfinished")
+
+	_, spends, err := store.SpendAndCreate(ctx, tx, height+1, utxostore.WithIgnoreLocked(true))
+	require.Error(t, err)
+	require.Len(t, spends, 2)
+	require.True(t, errors.Is(spends[1].Err, errors.ErrSpent), "x:0 is refused as spent by W: %v", spends[1].Err)
+	requireSpender(t, store, q, 0, tx, 0)
+
+	return abandoned{x: x, p: p, w: w, q: q, t: tx}
+}
+
+// requireSettled checks that T is conflicting, finished, and owns no output, and that W still holds x:0.
+func requireSettled(t *testing.T, client *uaerospike.Client, store *teranode_aerospike.Store, s abandoned) {
+	t.Helper()
+
+	require.False(t, readRaw(t, client, store, s.t.TxIDChainHash()).Creating, "the settle clears T's creating bin")
+
+	md, err := store.Get(context.Background(), s.t.TxIDChainHash(), fields.Conflicting)
+	require.NoError(t, err)
+	require.True(t, md.Conflicting)
+	requireUnspent(t, store, s.q, 0)
+	requireSpender(t, store, s.x, 0, s.w, 1)
+}
+
+// nettedOutside is an outside parent with one output, made distinct by lock.
+func nettedOutside(t *testing.T, lock uint32) *bt.Tx {
+	t.Helper()
+
+	tx := nettedSpendOutput(t, tests.Tx, 0)
+	tx.LockTime = lock
+
+	return tx
+}
+
+// nettedAddInput adds an input of tx spending parent's output vout.
+func nettedAddInput(t *testing.T, tx, parent *bt.Tx, vout uint32) {
+	t.Helper()
+
+	require.NoError(t, tx.FromUTXOs(&bt.UTXO{
+		TxIDHash:      parent.TxIDChainHash(),
+		Vout:          vout,
+		LockingScript: parent.Outputs[vout].LockingScript,
+		Satoshis:      parent.Outputs[vout].Satoshis,
+	}))
+	tx.Inputs[len(tx.Inputs)-1].UnlockingScript = tests.Tx.Inputs[0].UnlockingScript
 }

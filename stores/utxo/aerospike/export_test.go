@@ -118,6 +118,12 @@ func (s *Store) SetRollbackBeforeProbeForTest(f func()) {
 	s.rollbackBeforeProbe = f
 }
 
+// SetSettleAfterStepForTest installs the hook SettleUnfinished runs after each of its first two
+// steps, which stops the settle there when it answers true, and clears it when given nil.
+func (s *Store) SetSettleAfterStepForTest(f func(step int) bool) {
+	s.settleAfterStep = f
+}
+
 // RollbackRequiredParentSpendsForTest runs the rollback of a failed
 // RequireParentOutputs call (the second wave of DefaultSpendAndCreateMulti)
 // that wrote the given spends. rollbackNeeded says whether its failure was a

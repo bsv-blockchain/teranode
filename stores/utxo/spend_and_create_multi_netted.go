@@ -65,6 +65,11 @@ type UnfinishedListWriter interface {
 	UnwindUnfinished(ctx context.Context, txs []*bt.Tx, txids []chainhash.Hash) (gone []bool, err error)
 	// RecordFinished reports whether txid has a record that is not unfinished.
 	RecordFinished(ctx context.Context, txid chainhash.Hash) (bool, error)
+	// SettleUnfinished settles tx's unfinished record as conflicting, as main creates a block's
+	// double spend: it marks the record conflicting while it is still unfinished, reverses every
+	// spend tx owns, and clears the creating bin. A finish refuses a conflicting record. settled is
+	// false when the record is finished and not conflicting: another writer finished it first.
+	SettleUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash.Hash) (settled bool, err error)
 }
 
 // asUnfinishedListWriter returns s as an UnfinishedListWriter that nets lists above the checkpoint.
@@ -786,6 +791,19 @@ func RefusedForGood(ctx context.Context, w UnfinishedListWriter, spends []*Spend
 	}
 
 	return false, readErr
+}
+
+// SettleRefusedUnfinished settles tx's unfinished record as conflicting after a spend of it was
+// refused by a double spend, as the validator creates any block transaction whose spend is refused
+// that way. A half-written spender counts as a spender, as on main. It reports false, with no error,
+// when the store writes no unfinished records.
+func SettleRefusedUnfinished(ctx context.Context, s Store, tx *bt.Tx) (bool, error) {
+	w, ok := As[UnfinishedListWriter](s)
+	if !ok {
+		return false, nil
+	}
+
+	return w.SettleUnfinished(ctx, tx, *tx.TxIDChainHash())
 }
 
 // RefusedUnfinishedOutcome is what ResolveRefusedUnfinished did with a transaction's unfinished record.

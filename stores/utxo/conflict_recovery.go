@@ -162,7 +162,7 @@ func prepareConflictRecovery(ctx context.Context, s Store, hashes []chainhash.Ha
 	if err := forEachConflictRead(ctx, len(r.OriginalSpends), func(ctx context.Context, i int) error {
 		original := r.OriginalSpends[i]
 
-		response, err := s.GetSpend(ctx, original)
+		response, err := conflictGetSpend(ctx, s, original)
 		if err != nil {
 			return err
 		}
@@ -599,9 +599,26 @@ func verifyConflictSpends(ctx context.Context, s Store, spends []*Spend) error {
 	})
 }
 
+// conflictGetSpend reads the spend of sp's outpoint for the conflict checklist. An unspent output of
+// an unfinished record reads as not found, since nothing may spend it yet; a loser written unfinished
+// may not have claimed it. The checklist reads that output as unspent.
+func conflictGetSpend(ctx context.Context, s Store, sp *Spend) (*SpendResponse, error) {
+	response, err := s.GetSpend(ctx, sp)
+	if err != nil || response == nil || response.Status != int(Status_NOT_FOUND) {
+		return response, err
+	}
+
+	parent, err := s.Get(ctx, sp.TxID, fields.Creating)
+	if err != nil || !parent.Creating {
+		return response, nil //nolint:nilerr // a parent that cannot be read stays not found
+	}
+
+	return &SpendResponse{Status: int(Status_OK)}, nil
+}
+
 // conflictOwnerMatches reports whether the outpoint of original still has the spender the checklist recorded.
 func conflictOwnerMatches(ctx context.Context, s Store, original *Spend) (bool, error) {
-	got, err := s.GetSpend(ctx, original)
+	got, err := conflictGetSpend(ctx, s, original)
 	if err != nil {
 		return false, err
 	}

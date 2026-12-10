@@ -22,7 +22,6 @@ import (
 	storelogger "github.com/bsv-blockchain/teranode/stores/utxo/logger"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/nullstore"
-	"github.com/bsv-blockchain/teranode/stores/utxo/spend"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	utxotests "github.com/bsv-blockchain/teranode/stores/utxo/tests"
 	"github.com/bsv-blockchain/teranode/test/utils/transactions"
@@ -509,26 +508,30 @@ func (s *unfinishedListStore) RecordFinished(ctx context.Context, txid chainhash
 	return args.Bool(0), args.Error(1)
 }
 
+func (s *unfinishedListStore) SettleUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash.Hash) (bool, error) {
+	args := s.Called(ctx, tx, txid)
+
+	return args.Bool(0), args.Error(1)
+}
+
 func TestValidator_ValidateInternal_CreateConflicting_TxAlreadyExists(t *testing.T) {
 	// The existing record is marked conflicting whatever its lane position, so this path reads none.
-	// An unfinished record is unwound and the tx created conflicting when its double spender is
-	// finished or its parent is conflicting; otherwise it is refused and left unmarked, for the retry.
+	// An unfinished record is settled as conflicting in place, and its descendants marked; one another
+	// writer finished first, or whose settle fails, is refused and left unmarked, for the retry.
 	for _, tc := range []struct {
 		name       string
 		strict     bool
 		unfinished bool
-		// writer: the store writes unfinished records; winnerFinished: the double spender's record is
-		// finished; readFails: reading the double spender's record fails; conflictingParent: the
-		// spend is refused because its parent is conflicting.
-		writer, winnerFinished, readFails, conflictingParent bool
+		// writer: the store writes unfinished records. settled and settleErr are its settle's answer.
+		writer, settled bool
+		settleErr       error
 	}{
 		{name: "lane positions off"},
 		{name: "strict lane input", strict: true},
-		{name: "an unfinished record", unfinished: true},
-		{name: "an unfinished record whose double spender is still being validated", unfinished: true, writer: true},
-		{name: "an unfinished record whose double spender is finished", unfinished: true, writer: true, winnerFinished: true},
-		{name: "an unfinished record whose double spender cannot be read", unfinished: true, writer: true, readFails: true},
-		{name: "an unfinished record whose parent is conflicting", unfinished: true, writer: true, conflictingParent: true},
+		{name: "an unfinished record on a store that writes none", unfinished: true},
+		{name: "an unfinished record settles as conflicting", unfinished: true, writer: true, settled: true},
+		{name: "an unfinished record another writer finished first", unfinished: true, writer: true},
+		{name: "an unfinished record whose settle fails", unfinished: true, writer: true, settleErr: errors.NewStorageError("injected settle failure")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -571,11 +574,6 @@ func TestValidator_ValidateInternal_CreateConflicting_TxAlreadyExists(t *testing
 			spends := []*utxo.Spend{
 				{TxID: testHash, Vout: 0, Err: errors.ErrSpent, ConflictingTxID: &winner},
 			}
-			if tc.conflictingParent {
-				spends = []*utxo.Spend{{TxID: testHash, Vout: 0, Err: errors.NewTxConflictingError("parent is conflicting")}}
-			}
-
-			unwinds := tc.winnerFinished || tc.conflictingParent
 
 			// The store knows the real parent: the validator re-extends from the
 			// parent's own outputs rather than trusting the supplied ones
@@ -594,30 +592,8 @@ func TestValidator_ValidateInternal_CreateConflicting_TxAlreadyExists(t *testing
 			// CreateInUtxoStore returns ErrTxExists — tx was already validated via P2P
 			mockStore.On("SpendAndCreate", mock.Anything, tx, uint32(100), mock.Anything).Return(&meta.Data{}, nil, errors.NewTxExistsError("already exists")).Once()
 
-			switch {
-			case tc.conflictingParent:
-				// The unfinished record does not hold its input, which nothing spends.
-				mockStore.On("GetSpend", mock.Anything, mock.Anything).Return(&utxo.SpendResponse{}, nil)
-			case tc.writer:
-				// The unfinished record does not hold its input: the winner does.
-				mockStore.On("GetSpend", mock.Anything, mock.Anything).Return(&utxo.SpendResponse{SpendingData: spend.NewSpendingData(&winner, 0)}, nil)
-			}
-
-			switch {
-			case tc.conflictingParent:
-			case tc.readFails:
-				mockStore.On("RecordFinished", mock.Anything, winner).Return(false, errors.NewStorageError("injected read failure"))
-			case tc.writer:
-				mockStore.On("RecordFinished", mock.Anything, winner).Return(tc.winnerFinished, nil)
-			}
-
-			if unwinds {
-				// The unfinished record is unwound, and the conflicting create then writes the tx.
-				// The parent is finished, so no claim of a running list can land on it.
-				mockStore.On("Get", mock.Anything, tx.Inputs[0].PreviousTxIDChainHash(), []fields.FieldName{fields.Creating}).Return(&meta.Data{}, nil)
-				mockStore.On("UnwindUnfinished", mock.Anything, []*bt.Tx{tx}, []chainhash.Hash{*tx.TxIDChainHash()}).Return([]bool{true}, nil)
-				mockStore.On("Get", mock.Anything, tx.TxIDChainHash(), []fields.FieldName{fields.Creating}).Return(nil, errors.NewTxNotFoundError("unwound"))
-				mockStore.On("SpendAndCreate", mock.Anything, tx, uint32(100), mock.Anything).Return(&meta.Data{}, nil, nil).Once()
+			if tc.writer {
+				mockStore.On("SettleUnfinished", mock.Anything, tx, *tx.TxIDChainHash()).Return(tc.settled, tc.settleErr)
 			}
 
 			// GetMeta succeeds — tx exists in store (not yet marked conflicting)
@@ -625,8 +601,9 @@ func TestValidator_ValidateInternal_CreateConflicting_TxAlreadyExists(t *testing
 				args.Get(2).(*meta.Data).Creating = tc.unfinished
 			}).Return(nil)
 
-			if !tc.unfinished {
-				// SetConflicting is called to mark the existing tx as conflicting
+			marks := !tc.unfinished || tc.settled
+			if marks {
+				// SetConflicting is called to mark the existing tx, and its descendants, conflicting
 				mockStore.On("SetConflicting", mock.Anything, mock.Anything, true).Return([]*utxo.Spend{}, []chainhash.Hash{}, nil)
 			}
 
@@ -635,22 +612,13 @@ func TestValidator_ValidateInternal_CreateConflicting_TxAlreadyExists(t *testing
 
 			require.Error(t, err)
 
-			if unwinds {
-				require.True(t, errors.Is(err, errors.ErrTxConflicting), "expected ErrTxConflicting, got: %v", err)
-				mockStore.AssertNotCalled(t, "SetConflicting", mock.Anything, mock.Anything, mock.Anything)
-				mockStore.AssertExpectations(t)
+			if !marks {
+				if tc.settleErr != nil {
+					require.True(t, errors.Is(err, errors.ErrStorageError), "the failed settle is not in the error: %v", err)
+				}
 
-				return
-			}
-
-			if tc.readFails {
-				require.True(t, errors.Is(err, errors.ErrStorageError), "the failed read is not in the error: %v", err)
-			}
-
-			if tc.unfinished {
-				mockStore.AssertNotCalled(t, "UnwindUnfinished", mock.Anything, mock.Anything, mock.Anything)
 				require.True(t, errors.Is(err, errors.ErrProcessing), "expected a processing error, got: %v", err)
-				require.False(t, errors.Is(err, errors.ErrTxConflicting), "an unfinished record was answered as conflicting: %v", err)
+				require.False(t, errors.Is(err, errors.ErrTxConflicting), "an unsettled record was answered as conflicting: %v", err)
 				mockStore.AssertNotCalled(t, "SetConflicting", mock.Anything, mock.Anything, mock.Anything)
 				mockStore.AssertExpectations(t)
 
@@ -1547,9 +1515,10 @@ func hasV2HeaderSignature(value []byte) bool {
 	return buckets == 0 || buckets&(buckets-1) == 0
 }
 
-// The validator's conflicting create resolves an unfinished record against a real Aerospike store,
-// through the logger wrapper the factory adds: unwound when a finished transaction holds its input or
-// its parent is conflicting, finished and marked conflicting when it holds its input.
+// The validator's conflicting create settles an unfinished record as conflicting against a real
+// Aerospike store, through the logger wrapper the factory adds, whoever refused it: a finished double
+// spend, an unfinished one that nothing will finish, or a conflicting parent. The settle gives back
+// any spend the record holds.
 func TestValidator_CreateConflicting_UnfinishedRecordOnAerospike(t *testing.T) {
 	server := startAerospikeTestServer(t)
 
@@ -1558,8 +1527,11 @@ func TestValidator_CreateConflicting_UnfinishedRecordOnAerospike(t *testing.T) {
 		holds bool
 		// conflictingParent: the parent is conflicting and the record holds nothing.
 		conflictingParent bool
+		// unfinishedWinner: the double spend is itself an unfinished record, of a list that stopped.
+		unfinishedWinner bool
 	}{
 		{name: "a finished double spend holds the input"},
+		{name: "an unfinished double spend holds the input", unfinishedWinner: true},
 		{name: "the record holds its input and its parent turned conflicting", holds: true},
 		{name: "the record holds nothing and its parent is conflicting", conflictingParent: true},
 	} {
@@ -1621,6 +1593,12 @@ func TestValidator_CreateConflicting_UnfinishedRecordOnAerospike(t *testing.T) {
 			case tc.conflictingParent:
 				_, _, err = db.SetConflicting(ctx, []chainhash.Hash{*parent.TxIDChainHash()}, true)
 				require.NoError(t, err)
+			case tc.unfinishedWinner:
+				_, err = db.CreateUnfinished(ctx, other, height)
+				require.NoError(t, err)
+
+				_, err = db.SpendInputs(ctx, other, height, lane.None, []bool{true}, utxo.IgnoreFlags{})
+				require.NoError(t, err)
 			default:
 				_, _, err = db.SpendAndCreate(ctx, other, height)
 				require.NoError(t, err)
@@ -1643,20 +1621,14 @@ func TestValidator_CreateConflicting_UnfinishedRecordOnAerospike(t *testing.T) {
 			resp, err := db.GetSpend(ctx, txSpends[0])
 			require.NoError(t, err)
 
-			if tc.conflictingParent {
-				require.Nil(t, resp.SpendingData, "the parent output is spent")
+			if tc.conflictingParent || tc.holds {
+				require.Nil(t, resp.SpendingData, "the settle gives the parent output back")
 
 				return
 			}
 
 			require.NotNil(t, resp.SpendingData)
-
-			want := other.TxIDChainHash()
-			if tc.holds {
-				want = tx.TxIDChainHash()
-			}
-
-			require.Equal(t, *want, *resp.SpendingData.TxID, "the parent output's spender")
+			require.Equal(t, *other.TxIDChainHash(), *resp.SpendingData.TxID, "the parent output's spender")
 		})
 	}
 }

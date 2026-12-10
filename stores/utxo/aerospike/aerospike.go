@@ -345,6 +345,10 @@ type Store struct {
 	// spender-existence probe; nil outside tests. A test uses it to prune the spender in that gap.
 	rollbackBeforeProbe func()
 
+	// settleAfterStep is a test-only hook that SettleUnfinished runs after each of its first two
+	// steps; nil outside tests. The settle stops there when it answers true.
+	settleAfterStep func(step int) bool
+
 	// lockPutFn is a test-only override for the creation lock's s.client.PutBins; nil means use the real client.
 	lockPutFn func(*aerospike.WritePolicy, *aerospike.Key, ...*aerospike.Bin) aerospike.Error
 
