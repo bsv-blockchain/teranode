@@ -558,6 +558,7 @@ func TestSyncManager_prepareSubtrees(t *testing.T) {
 		Transactions: []*wire.MsgTx{coinbaseMsgTx, regularMsgTx},
 	}
 
+	sealMerkleRoot(msgBlock)
 	block := bsvutil.NewBlock(msgBlock)
 	block.SetHeight(100)
 
@@ -1620,6 +1621,75 @@ func TestSyncManager_createUtxos_RecordsSubtreeIdx(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, []uint32{42}, got.BlockIDs)
 			require.Equal(t, []int{3}, got.SubtreeIdxs)
+		})
+	}
+}
+
+func TestMerkleRootOfHashesMatchesTheSubtreeTree(t *testing.T) {
+	for n := 1; n <= 9; n++ {
+		hashes := make([]chainhash.Hash, n)
+		nodes := make([]subtreepkg.Node, n)
+
+		for i := range hashes {
+			hashes[i] = chainhash.DoubleHashH([]byte{byte(n), byte(i)})
+			nodes[i] = subtreepkg.Node{Hash: hashes[i]}
+		}
+
+		tree, err := subtreepkg.BuildMerkleTreeStoreFromBytes(nodes)
+		require.NoError(t, err)
+
+		want := (*tree)[len(*tree)-1]
+
+		require.Equal(t, want, merkleRootOfHashes(hashes), "%d hashes", n)
+	}
+
+	require.Equal(t, chainhash.Hash{}, merkleRootOfHashes(nil))
+}
+
+func TestReuseBlockIDFromUTXO_OnlyAcceptsAnIDThatBelongsToThisBlock(t *testing.T) {
+	ctx := context.Background()
+	txOrder := []chainhash.Hash{{0xcb}, {0xaa}}
+
+	blockWithNonce := func(nonce uint32) *model.Block {
+		return &model.Block{Header: &model.BlockHeader{HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{}, Nonce: nonce}}
+	}
+
+	oursBlock, otherBlock := blockWithNonce(1), blockWithNonce(2)
+	ours, other := *oursBlock.Header.Hash(), *otherBlock.Header.Hash()
+	require.NotEqual(t, ours, other)
+
+	tests := []struct {
+		name      string
+		blockIDs  []uint32
+		stored    map[uint64]*model.Block
+		wantID    uint32
+		wantFound bool
+	}{
+		{name: "the id belongs to this block", blockIDs: []uint32{7}, stored: map[uint64]*model.Block{7: oursBlock}, wantID: 7, wantFound: true},
+		{name: "no block is stored under the id", blockIDs: []uint32{7}, stored: map[uint64]*model.Block{}, wantID: 7, wantFound: true},
+		{name: "the id belongs to another block", blockIDs: []uint32{7}, stored: map[uint64]*model.Block{7: otherBlock}},
+		{name: "the second id is the one that fits", blockIDs: []uint32{7, 9}, stored: map[uint64]*model.Block{7: otherBlock, 9: oursBlock}, wantID: 9, wantFound: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			utxoStore := &utxo.MockUtxostore{}
+			utxoStore.On("Get", mock.Anything, &txOrder[1], mock.Anything).Return(&meta.Data{BlockIDs: tt.blockIDs}, nil)
+
+			bc := &blockchain.Mock{}
+			for _, id := range tt.blockIDs {
+				if b, ok := tt.stored[uint64(id)]; ok {
+					bc.On("GetBlockByID", mock.Anything, uint64(id)).Return(b, nil)
+				} else {
+					bc.On("GetBlockByID", mock.Anything, uint64(id)).Return((*model.Block)(nil), errors.NewBlockNotFoundError("no block"))
+				}
+			}
+
+			sm := &svp2pBridge{logger: ulogger.TestLogger{}, utxoStore: utxoStore, blockchainClient: bc}
+
+			id, found := sm.reuseBlockIDFromUTXO(ctx, blockIdent{hash: ours}, txOrder)
+			require.Equal(t, tt.wantFound, found)
+			require.Equal(t, tt.wantID, id)
 		})
 	}
 }

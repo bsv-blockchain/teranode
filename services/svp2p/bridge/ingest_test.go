@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/url"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -150,10 +151,21 @@ func serializeTxStream(t *testing.T, txs []*bsvutil.Tx) []byte {
 	return buf.Bytes()
 }
 
+func sealMerkleRoot(msgBlock *wire.MsgBlock) {
+	hashes := make([]chainhash.Hash, len(msgBlock.Transactions))
+	for i, tx := range msgBlock.Transactions {
+		hashes[i] = tx.TxHash()
+	}
+
+	msgBlock.Header.MerkleRoot = merkleRootOfHashes(hashes)
+}
+
 // grindEasyPoW gives a synthetic block the regtest power-of-work limit and a
 // nonce that meets it, so HasMetTargetDifficulty passes without a real miner.
 func grindEasyPoW(t *testing.T, msgBlock *wire.MsgBlock) {
 	t.Helper()
+
+	sealMerkleRoot(msgBlock)
 
 	msgBlock.Header.Bits = 0x207fffff
 
@@ -593,6 +605,59 @@ func TestIngestBlock_TruncatedStream(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A body that does not hash to the header's merkle root is refused before any
+// UTXO is written, so a swapped body cannot leave fabricated outputs behind.
+func TestIngestBlock_RejectsABodyThatDoesNotMatchTheHeader(t *testing.T) {
+	ctx := context.Background()
+
+	block := buildSpendableBlock(t)
+	txs := block.Transactions()
+
+	swapped := txs[len(txs)-1].MsgTx().Copy()
+	swapped.TxOut[0].Value--
+
+	body := append([]*bsvutil.Tx{}, txs[:len(txs)-1]...)
+	body = append(body, bsvutil.NewTx(swapped))
+
+	h := newIngestHarness(ctx, t, "ingest_swapped_body", false, 0)
+
+	header := block.MsgBlock().Header
+	err := h.sm.IngestBlock(ctx, &header, uint64(len(body)), bytes.NewReader(serializeTxStream(t, body)), "peer")
+	require.ErrorIs(t, err, errors.ErrBlockInvalid)
+
+	require.Empty(t, h.subtreeStore.ListKeys())
+	require.Nil(t, h.captured.block())
+
+	for _, tx := range body[1:] {
+		hash := *tx.Hash()
+		_, getErr := h.utxoStore.Get(ctx, &hash, fields.BlockIDs)
+		require.Error(t, getErr, "no UTXO may exist for %s", hash)
+	}
+}
+
+// A peer that declares a huge transaction count and sends only the coinbase
+// must not make the node reserve memory for the declared count.
+func TestIngestBlock_DeclaredCountDoesNotSizeAllocations(t *testing.T) {
+	ctx := context.Background()
+
+	block := buildSpendableBlock(t)
+	coinbaseOnly := serializeTxStream(t, block.Transactions()[:1])
+
+	h := newIngestHarness(ctx, t, "ingest_declared_count", false, 0)
+
+	var before, after runtime.MemStats
+
+	runtime.ReadMemStats(&before)
+
+	header := block.MsgBlock().Header
+	err := h.sm.IngestBlock(ctx, &header, 429_000_000, bytes.NewReader(coinbaseOnly), "peer")
+
+	runtime.ReadMemStats(&after)
+
+	require.Error(t, err)
+	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(64<<20), "allocation must not follow the declared count")
 }
 
 // countingCloser is a reader that records how often it was closed, so every

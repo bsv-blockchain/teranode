@@ -46,11 +46,12 @@ type txSource interface {
 // int32 — the type bsvutil.Block.Height() returns — so the uint32 conversion
 // keeps happening at exactly the point prepareSubtrees always did it.
 type sourceBlock struct {
-	hash      chainhash.Hash
-	prevBlock chainhash.Hash
-	height    int32
-	timestamp time.Time
-	txCount   int
+	hash       chainhash.Hash
+	prevBlock  chainhash.Hash
+	height     int32
+	timestamp  time.Time
+	txCount    int
+	merkleRoot chainhash.Hash
 }
 
 // sliceTxSource walks an already-decoded block's transactions. It is what the
@@ -433,11 +434,12 @@ func (sm *svp2pBridge) IngestBlock(ctx context.Context, header *wire.BlockHeader
 	}
 
 	sb := sourceBlock{
-		hash:      blockHash,
-		prevBlock: header.PrevBlock,
-		height:    blockHeightInt32,
-		timestamp: header.Timestamp,
-		txCount:   txCountInt,
+		hash:       blockHash,
+		prevBlock:  header.PrevBlock,
+		height:     blockHeightInt32,
+		timestamp:  header.Timestamp,
+		txCount:    txCountInt,
+		merkleRoot: header.MerkleRoot,
 	}
 
 	// Validate all subtrees and store all subtree data; this also spends and
