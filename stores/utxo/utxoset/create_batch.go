@@ -749,7 +749,7 @@ func (p *createPlan) subset(idx []int) *createPlan {
 // reach the same batcher, so the plan is split by minedRows and each half goes to its own
 // statement. A batch of one kind is not projected at all and its arrays are handed straight to
 // the one statement that wants them.
-func (s *Store) runCreatePlan(ctx context.Context, q querier, p *createPlan) error {
+func (s *Store) runCreatePlan(ctx context.Context, q pgx.Tx, p *createPlan) error {
 	if len(p.owner) == 0 {
 		return nil
 	}
@@ -1121,14 +1121,10 @@ func isUniqueViolationOn(err error, table string) bool {
 // the same database transaction, so a failure anywhere still rolls back the claim, the bodies and
 // the UTXOs together. INSERT writes one heap WAL record per row; COPY takes the heap's multi-insert
 // path and writes one per page of rows, which is what this store's WAL budget needs. Every caller
-// already holds a database transaction, for the advisory lock the claim depends on; on a bare pool
-// connection the claim and the COPYs would commit separately, so that is refused.
-func (s *Store) runIdentPlan(ctx context.Context, q querier, p *createPlan) error {
-	dbTx, ok := q.(pgx.Tx)
-	if !ok {
-		return errors.NewProcessingError("[utxoset][Create] the identity claim needs a transaction: its bodies and UTXOs follow it by COPY")
-	}
-
+// already holds a database transaction, for the advisory lock the claim depends on. The parameter is
+// pgx.Tx, not querier, because on a bare pool connection the claim and the COPYs would commit
+// separately.
+func (s *Store) runIdentPlan(ctx context.Context, dbTx pgx.Tx, p *createPlan) error {
 	claimed, err := s.claimIdentities(ctx, dbTx, p)
 	if err != nil {
 		return err

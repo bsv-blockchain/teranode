@@ -176,6 +176,11 @@ func TestCreateClaimFallsBackWhenItsCopyCollides(t *testing.T) {
 				res := runCreateBatch(t, s, 200, target, other)
 				targetErr = res[0].err
 				require.NoError(t, res[1].err, "the other transaction in the batch must still store")
+				require.True(t, identExists(t, s, ctx, other), "the other transaction's identity must be stored")
+
+				var outputs int
+				require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM utxo WHERE txid = $1`, hashBytes(other)).Scan(&outputs))
+				require.Equal(t, 2, outputs, "the other transaction's outputs must be stored")
 			} else {
 				var spends []*utxo.Spend
 
