@@ -133,8 +133,6 @@ func (s *Store) WriteClaims(ctx context.Context, parents []*bt.Tx, claims [][]ut
 		records := make([]aerospike.BatchRecordIfc, 0, end-start)
 		policy := util.GetAerospikeBatchWritePolicy(s.settings)
 		policy.RecordExistsAction = aerospike.UPDATE_ONLY
-		// A conflicting record is being settled (SettleUnfinished): it is never finished as valid.
-		policy.FilterExpression = aerospike.ExpAnd(unfinishedFilter(), binNotTrue(fields.Conflicting))
 
 		for k := start; k < end; k++ {
 			ops, key, unspent, err := s.claimOps(parents[k], claims[k], blockHeight)
@@ -145,6 +143,7 @@ func (s *Store) WriteClaims(ctx context.Context, parents []*bt.Tx, claims [][]ut
 				continue
 			}
 
+			// A conflicting record is being settled (SettleUnfinished): it is never finished as valid.
 			conditions := []*aerospike.Expression{unfinishedFilter(), binNotTrue(fields.Conflicting)}
 			if !ignoreLocked {
 				conditions = append(conditions, binNotTrue(fields.Locked))

@@ -2010,6 +2010,13 @@ func TestSettleUnfinishedKillPoints(t *testing.T) {
 			require.True(t, errors.Is(errs[0], errors.ErrTxConflicting), "a finish refuses a marked record: %v", errs[0])
 			require.True(t, readRaw(t, client, store, s.t.TxIDChainHash()).Creating)
 
+			claim := [][]utxostore.PrefilledSpend{{
+				{Vout: 0, SpendingData: spend.NewSpendingData(s.x.TxIDChainHash(), 0), SpenderLanePosition: lane.None},
+			}}
+			errs = store.WriteClaims(ctx, []*bt.Tx{s.t}, claim, height, true)
+			require.True(t, errors.Is(errs[0], errors.ErrTxExists), "a claim refuses a marked record: %v", errs[0])
+			require.Zero(t, readRaw(t, client, store, s.t.TxIDChainHash()).SpentUtxos)
+
 			settled, err := utxostore.SettleRefusedUnfinished(ctx, store, s.t)
 			require.NoError(t, err)
 			require.True(t, settled)
