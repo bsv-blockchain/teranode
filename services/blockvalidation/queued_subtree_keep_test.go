@@ -43,13 +43,17 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		storeFails bool
 		// noWorkerSetting leaves the worker count unset, which counts as 4.
 		noWorkerSetting bool
-		permanent       bool
-		wantDAH         uint32
+		// queueDrainsDuringRead has the workers take the blocks ahead while the tip is read, before
+		// the tip has moved.
+		queueDrainsDuringRead bool
+		permanent             bool
+		wantDAH               uint32
 	}{
 		{name: "files stored before the block is queued", claimedHeight: blockHeight, wantDAH: reachDAH},
 		{name: "a failed best-height read keeps the arrival height", claimedHeight: blockHeight, bestHeightFails: true, wantDAH: arrivalDAH},
 		{name: "a failed extension keeps the arrival height", claimedHeight: blockHeight, storeFails: true, wantDAH: arrivalDAH},
 		{name: "no worker setting counts 4 workers", claimedHeight: blockHeight, noWorkerSetting: true, wantDAH: reachDAH},
+		{name: "a queue drained while the tip is read still counts", claimedHeight: blockHeight, queueDrainsDuringRead: true, wantDAH: reachDAH},
 		{name: "a claimed height of 0 is not trusted", claimedHeight: 0, wantDAH: reachDAH},
 		{name: "a claimed height below the true one is not trusted", claimedHeight: 1, wantDAH: reachDAH},
 		{name: "a claimed height past what the queue can hold is not trusted", claimedHeight: 1_000_000, wantDAH: reachDAH},
@@ -70,6 +74,16 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 			chain := &failingBestHeightClient{bestHeightClient: bestHeightClient{ClientI: s.blockchainClient, height: tip}}
 			if tt.bestHeightFails {
 				chain.failures.Store(1)
+			}
+
+			var aheadHashes []*chainhash.Hash
+
+			if tt.queueDrainsDuringRead {
+				chain.duringRead = func() {
+					for _, ahead := range aheadHashes {
+						s.blockPriorityQueue.takeIfPresent(ahead)
+					}
+				}
 			}
 
 			s.blockchainClient = chain
@@ -94,6 +108,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 
 			for height := tip + 1; height < blockHeight; height++ {
 				ahead := chainhash.HashH([]byte{byte(height), byte(height >> 8)})
+				aheadHashes = append(aheadHashes, &ahead)
 				s.blockPriorityQueue.Add(processBlockFound{hash: &ahead, baseURL: waitTestPeer}, PriorityChainExtending, height)
 			}
 
@@ -134,7 +149,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		defer cancel()
 
 		s, _, _ := newProcessBlockFoundHarness(ctx, t)
-		require.Equal(t, ^uint32(0), s.queueReach(^uint32(0)-1))
+		require.Equal(t, ^uint32(0), s.queueReach(^uint32(0)-1, 0))
 	})
 }
 
@@ -147,13 +162,19 @@ func (failingSetDAHStore) SetDAH(context.Context, []byte, fileformat.FileType, u
 	return errors.NewStorageError("disk unavailable")
 }
 
-// failingBestHeightClient fails as many best-height reads as failures holds, then answers.
+// failingBestHeightClient fails as many best-height reads as failures holds, then answers. It
+// runs duringRead, when set, before it answers.
 type failingBestHeightClient struct {
 	bestHeightClient
-	failures atomic.Int32
+	failures   atomic.Int32
+	duringRead func()
 }
 
 func (c *failingBestHeightClient) GetBestHeightAndTime(ctx context.Context) (uint32, uint32, error) {
+	if c.duringRead != nil {
+		c.duringRead()
+	}
+
 	if c.failures.Add(-1) >= 0 {
 		return 0, 0, errors.NewServiceError("best height unavailable")
 	}

@@ -41,6 +41,10 @@ func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), keepSubtreeFilesTimeout)
 	defer cancel()
 
+	// The queue is read before the tip: a block that leaves the queue in between is with a worker or
+	// already raised the tip, so neither read can miss it.
+	queued := u.blockPriorityQueue.Size()
+
 	bestHeight, _, err := u.blockchainClient.GetBestHeightAndTime(ctx)
 	if err != nil {
 		u.logger.Warnf("[keepQueuedBlockSubtrees][%s] did not keep the queued block's subtree files: failed to get the best height: %v", block.Hash().String(), err)
@@ -48,7 +52,7 @@ func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block
 		return
 	}
 
-	dah := u.queueReach(bestHeight) + u.settings.GetSubtreeValidationBlockHeightRetention()
+	dah := u.queueReach(bestHeight, queued) + u.settings.GetSubtreeValidationBlockHeightRetention()
 
 	var (
 		mu      sync.Mutex
@@ -86,16 +90,16 @@ func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block
 	}
 }
 
-// queueReach is the highest height a queued block can have: the best height plus every queued
-// block and every block a worker is validating. A queued block's own height is the peer's claim,
+// queueReach is the highest height a queued block can have: the best height plus the queued
+// blocks and every block a worker is validating. A queued block's own height is the peer's claim,
 // unchecked until validation, so its files are kept until the queue's reach instead.
-func (u *Server) queueReach(bestHeight uint32) uint32 {
+func (u *Server) queueReach(bestHeight uint32, queued int) uint32 {
 	workers := u.settings.BlockValidation.MaxParallelForks
 	if workers <= 0 {
 		workers = 4
 	}
 
-	reach := uint64(bestHeight) + uint64(u.blockPriorityQueue.Size()) + uint64(workers)
+	reach := uint64(bestHeight) + uint64(queued) + uint64(workers) // #nosec G115 -- a queue length is never negative
 	if reach > uint64(^uint32(0)) {
 		reach = uint64(^uint32(0))
 	}
