@@ -227,12 +227,10 @@ func (s *SQL) lockLaneSegmentTx(ctx context.Context, tx *sql.Tx) error {
 	defer ticker.Stop()
 
 	for {
+		// The try returns at once, so it runs on ctx: cutting it off at the wait's deadline would
+		// break the transaction the holder lookup reads in.
 		var got bool
-		if err := tx.QueryRowContext(waitCtx, `SELECT pg_try_advisory_xact_lock($1, $2)`, laneSegmentLockClass, int32(0)).Scan(&got); err != nil {
-			if waitCtx.Err() != nil {
-				return laneSegmentLockError(ctx, s.laneSegmentLockHolder(ctx), waitCtx.Err())
-			}
-
+		if err := tx.QueryRowContext(ctx, `SELECT pg_try_advisory_xact_lock($1, $2)`, laneSegmentLockClass, int32(0)).Scan(&got); err != nil {
 			return storageTxError(err, "take the lane conversion lock")
 		}
 
@@ -242,7 +240,7 @@ func (s *SQL) lockLaneSegmentTx(ctx context.Context, tx *sql.Tx) error {
 
 		select {
 		case <-waitCtx.Done():
-			return laneSegmentLockError(ctx, s.laneSegmentLockHolder(ctx), waitCtx.Err())
+			return laneSegmentLockError(ctx, laneSegmentLockHolder(ctx, tx), waitCtx.Err())
 		case <-ticker.C:
 		}
 	}
@@ -259,8 +257,9 @@ func laneSegmentLockError(ctx context.Context, holder string, err error) error {
 }
 
 // laneSegmentLockHolder describes the Postgres session holding the segment advisory lock, from
-// pg_locks and pg_stat_activity. It never fails: a holder it cannot read is named as unknown.
-func (s *SQL) laneSegmentLockHolder(ctx context.Context) string {
+// pg_locks and pg_stat_activity, read in the waiting write's own transaction so it needs no second
+// connection. It never fails: a holder it cannot read in 5 seconds is named as unidentified.
+func laneSegmentLockHolder(ctx context.Context, tx *sql.Tx) string {
 	readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
@@ -269,7 +268,7 @@ func (s *SQL) laneSegmentLockHolder(ctx context.Context) string {
 		app, addr, state, from string
 	)
 
-	err := s.db.QueryRowContext(readCtx, `
+	err := tx.QueryRowContext(readCtx, `
 		SELECT a.pid, coalesce(a.application_name, ''), coalesce(host(a.client_addr), 'local'), coalesce(a.state, ''), coalesce(to_char(a.xact_start, 'YYYY-MM-DD HH24:MI:SS TZ'), '')
 		FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
 		WHERE l.locktype = 'advisory' AND l.granted AND l.classid = $1 AND l.objid = $2 AND l.objsubid = 2
@@ -1381,7 +1380,7 @@ func (s *SQL) ReopenLaneConversion(ctx context.Context, seg lane.ConversionSegme
 
 	switch {
 	case newest.ID >= seg.ID:
-		return errors.NewProcessingError("conflict: a conversion run recorded segment %d after the reopen read the segments (complete: %t); run convert-lane-history --reopen again if the conversion must be reopened", newest.ID, complete)
+		return errors.NewProcessingError("conflict: another conversion run or reopen recorded segment %d after this reopen read the segments (complete: %t); run convert-lane-history --reopen again if the conversion must be reopened", newest.ID, complete)
 	case newest.ID+1 != seg.ID:
 		return errors.NewProcessingError("conversion segment %d does not follow the newest recorded segment %d", seg.ID, newest.ID)
 	case !complete:
