@@ -23,7 +23,8 @@ import (
 // quiet, or with err.
 type capReloadClient struct {
 	blockchain.ClientI
-	err error
+	err     error
+	unknown []uint8
 }
 
 func (c capReloadClient) LaneCap(_ context.Context, _ *chainhash.Hash, height uint32) (*lane.Cap, error) {
@@ -31,7 +32,7 @@ func (c capReloadClient) LaneCap(_ context.Context, _ *chainhash.Hash, height ui
 		return nil, c.err
 	}
 
-	return &lane.Cap{Height: height, Grants: []lane.CapGrant{{Lane: 3, First: 100}, {Lane: 4, First: lane.FirstPosition}}}, nil
+	return &lane.Cap{Height: height, Grants: []lane.CapGrant{{Lane: 3, First: 100}, {Lane: 4, First: lane.FirstPosition}}, Unknown: c.unknown}, nil
 }
 
 // capPositionStore hands the reload each record's lane position, which the SQL store's unmined
@@ -39,6 +40,22 @@ func (c capReloadClient) LaneCap(_ context.Context, _ *chainhash.Hash, height ui
 type capPositionStore struct {
 	utxo.Store
 	positions map[chainhash.Hash]uint64
+	// mined are reported mined on the longest chain by the read after a lock
+	mined map[chainhash.Hash]bool
+}
+
+func (s *capPositionStore) BatchDecorate(ctx context.Context, items []*utxo.UnresolvedMetaData, fieldNames ...fields.FieldName) error {
+	if err := s.Store.BatchDecorate(ctx, items, fieldNames...); err != nil {
+		return err
+	}
+
+	for _, item := range items {
+		if s.mined[item.Hash] && item.Data != nil {
+			item.Data.BlockIDs, item.Data.UnminedSince = []uint32{1}, 0
+		}
+	}
+
+	return nil
 }
 
 func (s *capPositionStore) GetUnminedTxIterator() (utxo.UnminedTxIterator, error) {
@@ -93,31 +110,16 @@ func capRecordLocked(t *testing.T, store utxo.Store, hash chainhash.Hash) bool {
 	return meta.Locked
 }
 
-// The race a drop on arrival leaves: a child C of a stuck tx S reached block assembly just as S was
-// dropped, so block assembly kept C out and locked it, and the validator's unlock of C landed after.
-// On restart the reload finds S locked and over the cap and C unlocked; under strict lane input it
-// loads neither, unlocks neither and locks C again. A quiet lane's old tx and a fresh one load as
-// today. At shadow before the conversion the reload loads everything and only counts.
+// The validator-unlock race left S locked over the cap and its child C unlocked. Under strict lane
+// input the reload loads neither and locks C again; fresh and quiet-lane records load as today, and
+// at shadow before the conversion everything loads and is only counted.
 func TestRunningCapReloadKeepsCappedRecordsLocked(t *testing.T) {
 	for _, diskSort := range []bool{false, true} {
 		for _, strict := range []bool{true, false} {
 			name := map[bool]string{false: "in memory", true: "disk sort"}[diskSort] + map[bool]string{true: ", strict", false: ", shadow count only"}[strict]
 
 			t.Run(name, func(t *testing.T) {
-				ba, sqlStore, cleanup := setupDiskSortTest(t)
-				defer cleanup()
-
-				utxoStore := &capPositionStore{Store: sqlStore, positions: map[chainhash.Hash]uint64{}}
-				ba.utxoStore = utxoStore
-
-				ba.settings.BlockAssembly.UnminedTxDiskSortEnabled = diskSort
-				ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
-				ba.settings.UtxoStore.SetLaneConversionFinished(strict)
-				ba.settings.UtxoStore.UnminedTxRetention = 10
-				ba.blockchainClient = capReloadClient{ClientI: ba.blockchainClient}
-
-				header, _ := ba.CurrentBlock()
-				ba.setBestBlockHeader(header, 100)
+				ba, utxoStore := newCapReloadTest(t, strict, diskSort, capReloadClient{})
 
 				stuck := createCapRecord(t, utxoStore, chainhash.HashH([]byte("stuck-parent")), 1, lane.Pack(3, 5), true)
 				child := createCapRecord(t, utxoStore, stuck, 2, lane.Pack(3, 150), false)
@@ -153,39 +155,74 @@ func TestRunningCapReloadKeepsCappedRecordsLocked(t *testing.T) {
 	}
 }
 
-// Under strict lane input a reload that cannot read the cap fails and is retried; at shadow before
-// the conversion it loads as today.
+// Under strict lane input a reload that cannot read the cap, or reads one with an unknown lane (which
+// caps nothing), fails and is retried; at shadow before the conversion it loads as today.
 func TestRunningCapReloadCapReadFailure(t *testing.T) {
-	for _, strict := range []bool{true, false} {
-		t.Run(map[bool]string{true: "strict", false: "shadow count only"}[strict], func(t *testing.T) {
-			ba, sqlStore, cleanup := setupDiskSortTest(t)
-			defer cleanup()
+	for _, failure := range []capReloadClient{
+		{err: errors.NewServiceError("blockchain unavailable")},
+		{unknown: []uint8{3}},
+	} {
+		for _, strict := range []bool{true, false} {
+			name := map[bool]string{true: "read fails", false: "unknown lane"}[failure.err != nil] + map[bool]string{true: ", strict", false: ", shadow count only"}[strict]
 
-			utxoStore := &capPositionStore{Store: sqlStore, positions: map[chainhash.Hash]uint64{}}
-			ba.utxoStore = utxoStore
+			t.Run(name, func(t *testing.T) {
+				ba, utxoStore := newCapReloadTest(t, strict, false, failure)
 
-			ba.settings.BlockAssembly.UnminedTxDiskSortEnabled = false
-			ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
-			ba.settings.UtxoStore.SetLaneConversionFinished(strict)
-			ba.settings.UtxoStore.UnminedTxRetention = 10
-			ba.blockchainClient = capReloadClient{ClientI: ba.blockchainClient, err: errors.NewServiceError("blockchain unavailable")}
+				stuck := createCapRecord(t, utxoStore, chainhash.HashH([]byte("stuck-parent")), 1, lane.Pack(3, 5), true)
+				fresh := createCapRecord(t, utxoStore, chainhash.HashH([]byte("fresh-parent")), 3, lane.Pack(3, 200), false)
 
-			header, _ := ba.CurrentBlock()
-			ba.setBestBlockHeader(header, 100)
+				err := ba.loadUnminedTransactions(t.Context(), false)
+				if strict {
+					require.Error(t, err)
+					require.True(t, capRecordLocked(t, utxoStore, stuck), "nothing is unlocked")
 
-			fresh := createCapRecord(t, utxoStore, chainhash.HashH([]byte("fresh-parent")), 3, lane.Pack(3, 200), false)
+					return
+				}
 
-			err := ba.loadUnminedTransactions(t.Context(), false)
-			if strict {
-				require.Error(t, err)
-
-				return
-			}
-
-			require.NoError(t, err)
-			require.True(t, ba.subtreeProcessor.GetCurrentTxMap().Exists(fresh))
-		})
+				require.NoError(t, err)
+				require.True(t, ba.subtreeProcessor.GetCurrentTxMap().Exists(fresh))
+			})
+		}
 	}
+}
+
+// A record the reload would lock that the longest chain mines as the lock lands is unlocked again
+// and not kept as dropped.
+func TestRunningCapReloadUnlocksARecordMinedAsTheLockLands(t *testing.T) {
+	ba, utxoStore := newCapReloadTest(t, true, false, capReloadClient{})
+
+	stuck := createCapRecord(t, utxoStore, chainhash.HashH([]byte("stuck-parent")), 1, lane.Pack(3, 5), false)
+	utxoStore.mined = map[chainhash.Hash]bool{stuck: true}
+
+	require.NoError(t, ba.loadUnminedTransactions(t.Context(), false))
+
+	require.False(t, capRecordLocked(t, utxoStore, stuck))
+	require.False(t, ba.subtreeProcessor.GetCurrentTxMap().Exists(stuck))
+}
+
+// newCapReloadTest is a block assembler at shadow, strict or count-only, 100 blocks up, retention 10,
+// on a SQLite store that hands the reload lane positions, with client's cap read.
+func newCapReloadTest(t *testing.T, strict, diskSort bool, client capReloadClient) (*BlockAssembler, *capPositionStore) {
+	t.Helper()
+
+	ba, sqlStore, cleanup := setupDiskSortTest(t)
+	t.Cleanup(cleanup)
+
+	utxoStore := &capPositionStore{Store: sqlStore, positions: map[chainhash.Hash]uint64{}}
+	ba.utxoStore = utxoStore
+
+	ba.settings.BlockAssembly.UnminedTxDiskSortEnabled = diskSort
+	ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+	ba.settings.UtxoStore.SetLaneConversionFinished(strict)
+	ba.settings.UtxoStore.UnminedTxRetention = 10
+
+	client.ClientI = ba.blockchainClient
+	ba.blockchainClient = client
+
+	header, _ := ba.CurrentBlock()
+	ba.setBestBlockHeader(header, 100)
+
+	return ba, utxoStore
 }
 
 // The drain's age rule: a record is dated by the highest block it is mined in, else unmined_since; it

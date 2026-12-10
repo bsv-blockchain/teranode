@@ -7,6 +7,8 @@ import (
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
+	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util/lane"
 )
 
@@ -139,10 +141,12 @@ type capDrop struct {
 	locked bool
 }
 
-// capReadRequest names the block a background cap read is for.
+// capReadRequest names the block a background cap read is for, and the reorg and reset generation
+// (capGen) it was asked in.
 type capReadRequest struct {
 	hash   *chainhash.Hash
 	height uint32
+	gen    uint64
 }
 
 // noteCapRead asks for the running cap of block, just applied, to be read once the block has been
@@ -152,38 +156,47 @@ func (stp *SubtreeProcessor) noteCapRead(block *model.Block) {
 		return
 	}
 
-	stp.capNextRead = &capReadRequest{hash: block.Hash(), height: block.Height}
+	stp.capNextRead.Store(&capReadRequest{hash: block.Hash(), height: block.Height, gen: stp.capGen.Load()})
 }
 
 // startLaneCapRead reads, in the background, the running cap of the last block noteCapRead named,
 // and publishes it for the next block's walk and for arrivals. A read costs one query per lane on
 // the blockchain database, so it stays off the block move. Until it lands the previous cap stands:
 // a cap read for a lower block caps fewer transactions, never one that is not over. One read runs at
-// a time; a block applied meanwhile is read once that read ends, at the next block or dequeue.
+// a time, and a block applied meanwhile is read when it ends.
 func (stp *SubtreeProcessor) startLaneCapRead(ctx context.Context) {
-	req := stp.capNextRead
-	if req == nil || !stp.capReading.CompareAndSwap(false, true) {
+	if stp.capNextRead.Load() == nil || !stp.capReading.CompareAndSwap(false, true) {
 		return
 	}
-
-	stp.capNextRead = nil
-	gen := stp.capGen.Load()
 
 	stp.capReadWG.Add(1)
 
 	go func() {
 		defer stp.capReadWG.Done()
-		defer stp.capReading.Store(false)
 
-		view, err := stp.readLaneCap(ctx, req)
-		if err != nil {
-			prometheusRunningCapReadFailures.Inc()
-			stp.logger.Warnf("[runningCap][%s] reading the running cap failed, the previous cap stands: %v", req.hash, err)
+		for {
+			req := stp.capNextRead.Swap(nil)
+			if req == nil {
+				stp.capReading.Store(false)
 
-			return
+				// a request noted after the swap, whose start saw this read still running
+				if stp.capNextRead.Load() == nil || !stp.capReading.CompareAndSwap(false, true) {
+					return
+				}
+
+				continue
+			}
+
+			view, err := stp.readLaneCap(ctx, req)
+			if err != nil {
+				prometheusRunningCapReadFailures.Inc()
+				stp.logger.Warnf("[runningCap][%s] reading the running cap failed, the previous cap stands: %v", req.hash, err)
+
+				continue
+			}
+
+			stp.publishLaneCap(req.gen, view)
 		}
-
-		stp.publishLaneCap(gen, view)
 	}()
 }
 
@@ -224,18 +237,16 @@ func (stp *SubtreeProcessor) readLaneCap(ctx context.Context, req *capReadReques
 }
 
 // publishLaneCap publishes view unless a reorg or reset has overtaken the read (gen) or a cap for a
-// higher block is already published.
+// higher block is already published. capMu orders it against clearLaneCap.
 func (stp *SubtreeProcessor) publishLaneCap(gen uint64, view *laneCapView) {
-	for {
-		cur := stp.laneCap.Load()
-		if stp.capGen.Load() != gen || cur != nil && cur.tip > view.tip {
-			return
-		}
+	stp.capMu.Lock()
+	defer stp.capMu.Unlock()
 
-		if stp.laneCap.CompareAndSwap(cur, view) {
-			return
-		}
+	if cur := stp.laneCap.Load(); stp.capGen.Load() != gen || cur != nil && cur.tip > view.tip {
+		return
 	}
+
+	stp.laneCap.Store(view)
 }
 
 // startCapWalk starts a block's walk: it forgets the over-cap transactions an earlier walk found
@@ -329,9 +340,21 @@ func (stp *SubtreeProcessor) dropOverCap(ctx context.Context, roots []chainhash.
 	all = append(all, roots...)
 	all = append(all, descendants...)
 
-	if err := stp.utxoStore.SetLocked(ctx, all, true); err != nil {
+	mined, err := LockUnlessMined(ctx, stp.utxoStore, all)
+	if err == nil && len(mined) != 0 {
+		err = errors.NewProcessingError("%d of them were mined on the longest chain as the lock landed, the first %s", len(mined), mined[0])
+	}
+
+	if err != nil {
+		// The attempt is undone, so a mined record is not left locked and the rest stay in the pool
+		// as they were. The next block's walk finds the ones still over the cap.
 		prometheusRunningCapLockFailures.Inc()
-		stp.logger.Warnf("[runningCap] locking %d transactions over the cap and %d pooled descendants failed, so they stay in the pool and the next block retries: %v", len(roots), len(descendants), err)
+
+		if unlockErr := stp.utxoStore.SetLocked(ctx, all, false); unlockErr != nil {
+			stp.logger.Errorf("[runningCap] undoing the lock of %d transactions over the cap and %d pooled descendants failed: %v", len(roots), len(descendants), unlockErr)
+		}
+
+		stp.logger.Warnf("[runningCap] locking %d transactions over the cap and %d pooled descendants did not commit, so they stay in the pool and the next block retries: %v", len(roots), len(descendants), err)
 
 		return
 	}
@@ -449,9 +472,14 @@ func (stp *SubtreeProcessor) lockPendingCapDrops(ctx context.Context) {
 		return
 	}
 
-	if err := stp.utxoStore.SetLocked(ctx, pending, true); err != nil {
+	mined, err := LockUnlessMined(ctx, stp.utxoStore, pending)
+	if err == nil && len(mined) != 0 {
+		err = stp.utxoStore.SetLocked(ctx, mined, false)
+	}
+
+	if err != nil {
 		prometheusRunningCapLockFailures.Inc()
-		stp.logger.Warnf("[runningCap] locking %d transactions kept out on arrival failed, the next block retries: %v", len(pending), err)
+		stp.logger.Warnf("[runningCap] locking %d transactions kept out on arrival failed, the next dequeue or block retries: %v", len(pending), err)
 
 		return
 	}
@@ -459,12 +487,56 @@ func (stp *SubtreeProcessor) lockPendingCapDrops(ctx context.Context) {
 	stp.droppedMu.Lock()
 	defer stp.droppedMu.Unlock()
 
+	// one the longest chain has mined is unlocked and forgotten, as the block's move would forget it
+	for _, hash := range mined {
+		if d, ok := stp.capDropped[hash]; ok {
+			delete(stp.capDropped, hash)
+			stp.capDroppedCount.Add(-1)
+
+			if !d.locked {
+				stp.capPendingLock--
+			}
+		}
+	}
+
 	for _, hash := range pending {
 		if d, ok := stp.capDropped[hash]; ok && !d.locked {
 			stp.capDropped[hash] = capDrop{height: d.height, locked: true}
 			stp.capPendingLock--
 		}
 	}
+}
+
+// LockUnlessMined locks hashes, then reads them back and returns those a block on the longest chain
+// has mined. Block validation unlocks a record as it mines it, so a lock that lands just after would
+// hold a mined record's outputs; the caller unlocks those. A record the store does not have is not
+// mined. A read error returns with the locks in place.
+func LockUnlessMined(ctx context.Context, store utxostore.Store, hashes []chainhash.Hash) ([]chainhash.Hash, error) {
+	if err := store.SetLocked(ctx, hashes, true); err != nil {
+		return nil, err
+	}
+
+	items := make([]*utxostore.UnresolvedMetaData, len(hashes))
+	for i, hash := range hashes {
+		items[i] = &utxostore.UnresolvedMetaData{Hash: hash, Idx: i}
+	}
+
+	if err := store.BatchDecorate(ctx, items, fields.BlockIDs, fields.UnminedSince); err != nil {
+		return nil, err
+	}
+
+	var mined []chainhash.Hash
+
+	for _, item := range items {
+		switch {
+		case item.Err != nil && !errors.Is(item.Err, errors.ErrTxNotFound):
+			return nil, item.Err
+		case item.Err == nil && item.Data != nil && len(item.Data.BlockIDs) != 0 && item.Data.UnminedSince == 0:
+			mined = append(mined, item.Hash)
+		}
+	}
+
+	return mined, nil
 }
 
 // expireCapDrops forgets the dropped hashes kept for global_blockHeightRetention blocks by tip. One
@@ -544,7 +616,9 @@ func (stp *SubtreeProcessor) restoreForgottenCapDrops(forgotten map[chainhash.Ha
 // the restart.
 func (stp *SubtreeProcessor) RecordReloadCap(tip uint32, c *lane.Cap, hashes []chainhash.Hash) {
 	if stp.runningCapMode() != capOff {
+		stp.capMu.Lock()
 		stp.laneCap.Store(newLaneCapView(tip, c))
+		stp.capMu.Unlock()
 	}
 
 	if len(hashes) == 0 {
@@ -568,10 +642,14 @@ func (stp *SubtreeProcessor) RecordReloadCap(tip uint32, c *lane.Cap, hashes []c
 // the reorg's last forward block (0 when unknown, and for a reset, whose reload publishes its own
 // cap, RecordReloadCap).
 func (stp *SubtreeProcessor) clearLaneCap(keepUpTo uint32) {
-	stp.capGen.Add(1)
-	stp.capNextRead = nil
 	stp.capRoots = stp.capRoots[:0]
 	stp.capRootsReady = false
+
+	stp.capMu.Lock()
+	defer stp.capMu.Unlock()
+
+	stp.capGen.Add(1)
+	stp.capNextRead.Store(nil)
 
 	if cur := stp.laneCap.Load(); cur != nil && (keepUpTo == 0 || cur.tip > keepUpTo) {
 		stp.laneCap.Store(nil)

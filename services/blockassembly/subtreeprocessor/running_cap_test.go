@@ -17,6 +17,8 @@ import (
 	"github.com/bsv-blockchain/teranode/settings"
 	blob_memory "github.com/bsv-blockchain/teranode/stores/blob/memory"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
@@ -51,6 +53,68 @@ type capLockStore struct {
 	locked map[chainhash.Hash]bool
 	calls  int
 	fail   error
+	// mined are reported mined on the longest chain by the read after a lock; readFail fails it
+	mined    map[chainhash.Hash]bool
+	readFail error
+	itemFail error
+}
+
+func (s *capLockStore) BatchDecorate(ctx context.Context, items []*utxo.UnresolvedMetaData, fieldNames ...fields.FieldName) error {
+	s.mu.Lock()
+	readFail, itemFail, mined := s.readFail, s.itemFail, s.mined
+	s.mu.Unlock()
+
+	if readFail != nil {
+		return readFail
+	}
+
+	if err := s.Store.BatchDecorate(ctx, items, fieldNames...); err != nil {
+		return err
+	}
+
+	for _, item := range items {
+		if mined[item.Hash] {
+			item.Data, item.Err = &meta.Data{BlockIDs: []uint32{1}}, nil
+		}
+
+		if itemFail != nil {
+			item.Err = itemFail
+		}
+	}
+
+	return nil
+}
+
+func (s *capLockStore) setMined(hash chainhash.Hash) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.mined == nil {
+		s.mined = map[chainhash.Hash]bool{}
+	}
+
+	s.mined[hash] = true
+}
+
+func (s *capLockStore) clearMined() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.mined = nil
+}
+
+func (s *capLockStore) failReadWith(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.readFail = err
+}
+
+func (s *capLockStore) failRecordsWith(err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.itemFail = err
 }
 
 func (s *capLockStore) SetLocked(_ context.Context, hashes []chainhash.Hash, value bool) error {
@@ -101,8 +165,9 @@ type capFixture struct {
 	blob  *blob_memory.Memory
 	tip   *model.BlockHeader
 	reads atomic.Int32
-	// readErr fails the cap reads while set
-	readErr atomic.Pointer[error]
+	// readErr fails the cap reads while set; readGate holds them until closed
+	readErr  atomic.Pointer[error]
+	readGate atomic.Pointer[chan struct{}]
 }
 
 func newCapFixture(t testing.TB, strict bool) *capFixture {
@@ -165,6 +230,10 @@ func (f *capFixture) testCap() *lane.Cap {
 
 func (f *capFixture) readCap(_ context.Context, _ *chainhash.Hash, height uint32) (*lane.Cap, error) {
 	f.reads.Add(1)
+
+	if gate := f.readGate.Load(); gate != nil {
+		<-*gate
+	}
 
 	if err := f.readErr.Load(); err != nil {
 		return nil, *err
@@ -380,28 +449,47 @@ func TestRunningCapEmptyBlockWaitsForTheNextBlock(t *testing.T) {
 	require.True(t, f.store.isLocked(stuck))
 }
 
-// A lock that fails leaves the txs in the pool, and the next block's walk finds and drops them.
+// A lock that does not commit leaves the txs in the pool, unlocked, and the next block's walk finds and
+// drops them: the lock fails, the read after it fails, or a block mined one of them as the lock landed.
 func TestRunningCapFailedLockKeepsTheTxsForTheNextBlock(t *testing.T) {
-	f := newCapFixture(t, true)
-
 	stuck, child := capTxHash("stuck"), capTxHash("child")
-	f.pool(t, capTx{stuck, capTxHash("stuck-parent"), capOverPosition}, capTx{child, stuck, capFreshPosition})
 
-	failuresBefore := promtestutil.ToFloat64(prometheusRunningCapLockFailures)
+	for _, c := range []struct {
+		name string
+		fail func(f *capFixture)
+		mend func(f *capFixture)
+	}{
+		{"lock fails", func(f *capFixture) { f.store.failWith(errors.NewStorageError("lock refused")) }, func(f *capFixture) { f.store.failWith(nil) }},
+		{"read after the lock fails", func(f *capFixture) { f.store.failReadWith(errors.NewStorageError("read refused")) }, func(f *capFixture) { f.store.failReadWith(nil) }},
+		{"read after the lock fails for each record", func(f *capFixture) { f.store.failRecordsWith(errors.NewStorageError("record read refused")) }, func(f *capFixture) { f.store.failRecordsWith(nil) }},
+		{"mined as the lock landed", func(f *capFixture) { f.store.setMined(child) }, func(f *capFixture) { f.store.clearMined() }},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			f := newCapFixture(t, true)
+			f.pool(t, capTx{stuck, capTxHash("stuck-parent"), capOverPosition}, capTx{child, stuck, capFreshPosition})
 
-	f.store.failWith(errors.NewStorageError("lock refused"))
-	f.moveForward(t, f.block(t, capTestTip, 2, capTxHash("mined-1")))
+			failuresBefore := promtestutil.ToFloat64(prometheusRunningCapLockFailures)
 
-	f.requireInPool(t, true, stuck, child)
-	require.Zero(t, f.stp.capDroppedCount.Load(), "nothing is dropped before its lock commits")
-	require.InDelta(t, 1, promtestutil.ToFloat64(prometheusRunningCapLockFailures)-failuresBefore, 0)
+			c.fail(f)
+			f.moveForward(t, f.block(t, capTestTip, 2, capTxHash("mined-1")))
 
-	f.store.failWith(nil)
-	f.moveForward(t, f.block(t, capTestTip+1, 3, capTxHash("mined-2")))
+			f.requireInPool(t, true, stuck, child)
+			require.Zero(t, f.stp.capDroppedCount.Load(), "nothing is dropped before its lock commits")
+			require.InDelta(t, 1, promtestutil.ToFloat64(prometheusRunningCapLockFailures)-failuresBefore, 0)
 
-	f.requireInPool(t, false, stuck, child)
-	require.True(t, f.store.isLocked(stuck))
-	require.True(t, f.store.isLocked(child))
+			if c.name != "lock fails" {
+				require.False(t, f.store.isLocked(stuck), "the attempt is undone")
+				require.False(t, f.store.isLocked(child), "a mined record is not left locked")
+			}
+
+			c.mend(f)
+			f.moveForward(t, f.block(t, capTestTip+1, 3, capTxHash("mined-2")))
+
+			f.requireInPool(t, false, stuck, child)
+			require.True(t, f.store.isLocked(stuck))
+			require.True(t, f.store.isLocked(child))
+		})
+	}
 }
 
 // An arrival over the cap (a lost handoff retried late) is kept out, and so is any later arrival
@@ -433,10 +521,13 @@ func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) 
 		require.Equal(t, 4, f.stp.capPendingLock, "a failed lock stays pending")
 
 		f.store.failWith(nil)
+		f.store.setMined(lateChild)
 		f.stp.lockPendingCapDrops(t.Context())
 		require.Zero(t, f.stp.capPendingLock)
+		require.False(t, f.store.isLocked(lateChild), "one mined as the lock landed is unlocked")
+		require.NotContains(t, f.stp.capDropped, lateChild, "and forgotten")
 
-		for _, hash := range []chainhash.Hash{late, lateChild, grandchild, orphan} {
+		for _, hash := range []chainhash.Hash{late, grandchild, orphan} {
 			require.True(t, f.store.isLocked(hash), "kept out and locked: %s", hash)
 		}
 	})
@@ -574,12 +665,25 @@ func TestRunningCapReadsTheCapInTheBackground(t *testing.T) {
 	f.moveForward(t, f.block(t, capTestTip+1, 3, capTxHash("mined-2")))
 	require.Equal(t, uint32(capTestTip+1), f.stp.laneCap.Load().tip)
 
+	// a block applied while a read runs is read when it ends
+	gate := make(chan struct{})
+	f.readGate.Store(&gate)
+	readsBefore := f.reads.Load()
+	f.stp.noteCapRead(f.block(t, capTestTip+2, 4, capTxHash("mined-3")))
+	f.stp.startLaneCapRead(t.Context())
+	require.Eventually(t, func() bool { return f.reads.Load() == readsBefore+1 }, 2*time.Second, time.Millisecond, "the first read is running")
+	f.stp.noteCapRead(f.block(t, capTestTip+3, 5, capTxHash("mined-4")))
+	f.stp.startLaneCapRead(t.Context())
+	close(gate)
+	f.stp.capReadWG.Wait()
+	require.Equal(t, uint32(capTestTip+3), f.stp.laneCap.Load().tip)
+
 	gen := f.stp.capGen.Load()
 	f.stp.publishLaneCap(gen, &laneCapView{tip: capTestTip})
-	require.Equal(t, uint32(capTestTip+1), f.stp.laneCap.Load().tip, "a cap for a lower block is not published")
+	require.Equal(t, uint32(capTestTip+3), f.stp.laneCap.Load().tip, "a cap for a lower block is not published")
 
 	f.stp.publishLaneCap(gen-1, &laneCapView{tip: capTestTip + 5})
-	require.Equal(t, uint32(capTestTip+1), f.stp.laneCap.Load().tip, "a read a reorg or reset overtook is discarded")
+	require.Equal(t, uint32(capTestTip+3), f.stp.laneCap.Load().tip, "a read a reorg or reset overtook is discarded")
 }
 
 // A reorg keeps the cap only when it was read for a block no higher than its last forward block; a
@@ -650,7 +754,7 @@ func TestRunningCapOffPublishesNothing(t *testing.T) {
 	require.Nil(t, stp.laneCap.Load())
 
 	stp.noteCapRead(&model.Block{Header: prevBlockHeader, Height: capTestTip})
-	require.Nil(t, stp.capNextRead)
+	require.Nil(t, stp.capNextRead.Load())
 }
 
 // BenchmarkRunningCapDrop is one drop under strict lane input: some pooled transactions over the cap,
