@@ -278,6 +278,7 @@ func TestPrunePassReportsTheHorizonsWhateverFails(t *testing.T) {
 
 	errorsOf := func(step string) float64 { return testutil.ToFloat64(pruneStepErrors.WithLabelValues(step)) }
 	bodiesBefore, containmentBefore, horizonBefore := errorsOf("bodies"), errorsOf("containment"), errorsOf("horizon")
+	bodiesTimedBefore := histogramCount(t, pruneStepSeconds.WithLabelValues("bodies"))
 
 	retainedFromHeight.WithLabelValues("tx_body").Set(1)
 	reclaimOverdue.WithLabelValues("tx_body").Set(0)
@@ -300,6 +301,7 @@ func TestPrunePassReportsTheHorizonsWhateverFails(t *testing.T) {
 	_, err = svc.Prune(cancelled, height, "deadbeef")
 	require.Error(t, err)
 	require.Equal(t, bodiesBefore+1, errorsOf("bodies"))
+	require.Equal(t, bodiesTimedBefore+1, histogramCount(t, pruneStepSeconds.WithLabelValues("bodies")), "a failed step is still timed")
 	require.Equal(t, containmentBefore+1, errorsOf("containment"))
 	require.Equal(t, horizonBefore, errorsOf("horizon"), "the catalog read ran on its own context")
 	require.True(t, bodyWindowExists(t, s, ctx, carryTestHeight), "nothing was dropped")
@@ -420,9 +422,10 @@ func TestReclaimStanding(t *testing.T) {
 
 // The prune step series as the package's init left them, before any test has run a pass. This
 // file's init runs after metrics.go's, which sorts first.
-var stepErrorSeriesAtStart, stepSecondsSeriesAtStart int
+var stepErrorSeriesAtStart, stepSecondsSeriesAtStart, stampSkipSeriesAtStart int
 
 func init() {
+	stampSkipSeriesAtStart = testutil.CollectAndCount(stampDrainsSkipped)
 	stepErrorSeriesAtStart = testutil.CollectAndCount(pruneStepErrors)
 	stepSecondsSeriesAtStart = testutil.CollectAndCount(pruneStepSeconds)
 }
@@ -436,4 +439,5 @@ func TestReclaimCountersExportEveryLabelFromTheStart(t *testing.T) {
 	require.Equal(t, 5, stepSecondsSeriesAtStart, "the four reclaim steps and the horizon read")
 	require.GreaterOrEqual(t, testutil.CollectAndCount(stampNoWinner), 2)
 	require.GreaterOrEqual(t, testutil.CollectAndCount(noIdentityReached), 2)
+	require.Equal(t, 1, stampSkipSeriesAtStart, "the held-lock skip")
 }

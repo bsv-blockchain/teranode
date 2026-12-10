@@ -157,6 +157,7 @@ type fakeStamper struct {
 	completes []fakeComplete
 	ancs      []*chainancestry.Ancestry
 	onPage    func(wLo uint32, page int)
+	floorsErr error // returned by Floors when set
 }
 
 type fakePage struct {
@@ -179,6 +180,10 @@ func (f *fakeStamper) WindowBlocks() uint32 { return 288 }
 func (f *fakeStamper) Floors(context.Context) (pruner.StampFloors, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+
+	if f.floorsErr != nil {
+		return pruner.StampFloors{}, f.floorsErr
+	}
 
 	return f.floors, nil
 }
@@ -322,6 +327,12 @@ func TestStampDrainStampsEveryStampableWindowAndExitsWithZeroLag(t *testing.T) {
 	require.Equal(t, 1, closed, "the drain is closed on exit")
 	require.Equal(t, float64(0), testutil.ToFloat64(stampResidualLag))
 	require.Equal(t, float64(864), testutil.ToFloat64(stampCompleteFloor), "every block below 864 is stamped")
+
+	fake.mu.Lock()
+	fake.floorsErr = errors.NewProcessingError("floors unreadable")
+	fake.mu.Unlock()
+	s.runStampDrain(s.ctx, notificationAt(chain, 1151), false)
+	require.Equal(t, float64(864), testutil.ToFloat64(stampCompleteFloor), "a failed floor read keeps the last value")
 	require.Equal(t, 5, stampDrainSeriesAtStart, "every outcome is exported from the start")
 	require.Equal(t, 6, stampSkipSeriesAtStart, "every skip reason is exported from the start")
 }
