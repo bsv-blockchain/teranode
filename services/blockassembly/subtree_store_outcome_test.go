@@ -720,8 +720,8 @@ func (s *metaDAHFault) appliedCount() int {
 	return s.applied
 }
 
-// A meta that already exists keeps its old delete-at height unless its SetDAH lands: a failed SetDAH is retried
-// or reported, never vouched for as stored. A meta that is absent is reported absent, not failed.
+// A failed SetDAH of an existing meta is retried or reported, never vouched for as stored (a guard for stores
+// whose Set does not refresh the DAH on already-exists). A meta that is absent is reported absent, not failed.
 func TestSubtreeStoreResult_ExistingMetaWhoseDAHFails_RetriedOrReportedNotStored(t *testing.T) {
 	tests := []struct {
 		name string
