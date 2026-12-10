@@ -7,6 +7,7 @@ import (
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
+	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/util/lane"
 )
 
@@ -671,3 +672,16 @@ const (
 	capArrivalCounted   = "counted"
 	capArrivalRefused   = "refused"
 )
+
+// MarkMinedOnLongestChain marks records a block on the best chain contains as mined on the longest
+// chain. Under strict lane input it unlocks them first: the running cap may have locked one mined
+// only on a fork, and the mark removes the unmined state without unlocking.
+func MarkMinedOnLongestChain(ctx context.Context, store utxostore.Store, strict bool, hashes []chainhash.Hash) error {
+	if strict {
+		if err := store.SetLocked(ctx, hashes, false); err != nil {
+			return err
+		}
+	}
+
+	return store.MarkTransactionsOnLongestChain(ctx, hashes, true)
+}

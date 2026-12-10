@@ -340,7 +340,7 @@ func (stp *SubtreeProcessor) repairExistingTx(ctx context.Context, txHash chainh
 
 	if onCurrentChain {
 		if txMeta.UnminedSince != 0 {
-			if err = stp.utxoStore.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{txHash}, true); err != nil {
+			if err = MarkMinedOnLongestChain(ctx, stp.utxoStore, stp.laneStrict(), []chainhash.Hash{txHash}); err != nil {
 				return false, errors.NewStorageError("error clearing the unmined marker of tx %s", txHash.String(), err)
 			}
 		}
@@ -366,7 +366,7 @@ func (stp *SubtreeProcessor) repairExistingTx(ctx context.Context, txHash chainh
 	}
 
 	if onCurrentChain {
-		if err = stp.utxoStore.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{txHash}, true); err != nil {
+		if err = MarkMinedOnLongestChain(ctx, stp.utxoStore, stp.laneStrict(), []chainhash.Hash{txHash}); err != nil {
 			return false, errors.NewStorageError("error marking tx %s as on the longest chain", txHash.String(), err)
 		}
 
