@@ -97,10 +97,13 @@ const (
 	// as its block's mined step normally writes for one in the coinbase lane, is judged as mined like
 	// any other record. Where today's reload keeps a coinbase, the sample counts today_only_coinbase.
 	laneRecCoinbase = "coinbase"
+	// laneRecNotLoaded: a row of the target's chain that may take the position was spilled past the
+	// lane index's budget and was not in memory (its read queued or failed), so the index cannot judge the record.
+	laneRecNotLoaded = "not_loaded"
 )
 
 var laneRecOutcomes = []string{laneRecKeep, laneRecMinedRow, laneRecMinedFloor, laneRecCapped, laneRecConflicting,
-	laneRecNoPosition, laneRecAfterReload, laneRecMissing, laneRecNotMaster, laneRecCoinbase}
+	laneRecNoPosition, laneRecAfterReload, laneRecMissing, laneRecNotMaster, laneRecCoinbase, laneRecNotLoaded}
 
 // Sample kinds: how a sampled transaction compares between today's pool and the window's.
 const (
@@ -656,6 +659,8 @@ func (j *laneJudge) outcome(rec *utxo.LaneWindowRecord) string {
 	a := j.view.Lookup(rec.LanePosition)
 
 	switch {
+	case a.Via == lane.ViaUnread:
+		return laneRecNotLoaded
 	case a.Mined && a.Via == lane.ViaFloor:
 		return laneRecMinedFloor
 	case a.Mined:

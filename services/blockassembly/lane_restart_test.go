@@ -369,6 +369,30 @@ func TestLaneRestartDryRunOutcomes(t *testing.T) {
 	view := func(_ context.Context, _ uint32, ids map[uint32]bool) *lane.ChainView {
 		return idx.Snapshot().ViewOfIDs(ids)
 	}
+
+	// unreadIdx spills every row with holes and cannot read one back: block 1009 took 40 and 42.
+	unreadIdx := lane.NewIndexWithOverflow(lane.DefaultSettleDepth, lane.NewOverflow(0, func(context.Context, uint32) ([]lane.MapRow, error) {
+		return nil, context.DeadlineExceeded
+	}, time.Second))
+
+	for h := uint32(900); h <= 1010; h++ {
+		var rows []lane.MapRow
+
+		if h == 1009 {
+			var err error
+
+			rows, err = lane.BuildMapRows(1, roaring64.BitmapOf(40, 42))
+			require.NoError(t, err)
+		}
+
+		require.NoError(t, unreadIdx.AddBlock(lane.IndexBlock{ID: h, Height: h, Hash: laneTestHash(h), Parent: laneTestHash(h - 1)}, rows))
+	}
+
+	require.NoError(t, unreadIdx.SetTip(laneTestHash(1010)))
+
+	unreadView := func(_ context.Context, _ uint32, ids map[uint32]bool) *lane.ChainView {
+		return unreadIdx.Snapshot().ViewOfIDs(ids)
+	}
 	tx := func(id uint32, pos uint64) *utxo.UnminedTransaction {
 		return &utxo.UnminedTransaction{Node: &subtree.Node{Hash: laneTestHash(id)}, LanePosition: pos}
 	}
@@ -474,6 +498,19 @@ func TestLaneRestartDryRunOutcomes(t *testing.T) {
 			outcome: laneRunDone,
 			records: map[string]uint64{laneRecCoinbase: 2, laneRecMinedRow: 1},
 			sample:  map[string]uint64{laneSampleTodayCoinbase: 1},
+		},
+		{
+			// A row spilled past the index's budget that cannot be read back leaves the record unjudged.
+			name: "a spilled row that cannot be read",
+			window: &fakeLaneWindow{records: []utxo.LaneWindowRecord{
+				{Hash: laneTestHash(2), LanePosition: lane.Pack(1, 41), CreatedAt: 1},
+				{Hash: laneTestHash(4), LanePosition: lane.Pack(1, 40), CreatedAt: 1},
+			}},
+			grants:  grants,
+			view:    unreadView,
+			outcome: laneRunDone,
+			records: map[string]uint64{laneRecNotLoaded: 1, laneRecMinedRow: 1},
+			sample:  map[string]uint64{},
 		},
 		{
 			// Past the sample's limit a transaction only the window keeps is counted, not held.
