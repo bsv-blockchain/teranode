@@ -369,8 +369,8 @@ func TestLaneConversionSegmentLifecycle(t *testing.T) {
 	})
 }
 
-// A reopen records an empty segment above a complete newest segment, once. A conversion run that
-// records or completes that segment first turns it into a conflict, never a silent no-op.
+// A reopen records an empty segment above a complete newest segment, once. A segment recorded first
+// at its ID, finished or not and equal to it or not, turns it into a conflict, never a no-op.
 func TestReopenLaneConversion(t *testing.T) {
 	t.Parallel() // a database of its own on the shared server
 
@@ -386,9 +386,10 @@ func TestReopenLaneConversion(t *testing.T) {
 
 		require.ErrorContains(t, s.ReopenLaneConversion(ctx, testSegment(2, 1_000_001, 1_000_001, 1_000_001)), "not empty")
 		require.Error(t, s.ReopenLaneConversion(ctx, empty(3)), "a reopen follows the newest segment")
+		require.ErrorContains(t, s.ReopenLaneConversion(ctx, testSegment(2, 1_000_000, 999_999, 999_999)), "not above segment 1", "a reopen starts above every recorded position")
 
 		require.NoError(t, s.ReopenLaneConversion(ctx, empty(2)))
-		require.NoError(t, s.ReopenLaneConversion(ctx, empty(2)), "the same reopen again, still unfinished, is a no-op")
+		require.ErrorContains(t, s.ReopenLaneConversion(ctx, empty(2)), "conflict", "an equal unfinished segment may be a conversion run's, so it is not taken as this reopen's")
 
 		complete, err := s.LaneConversionComplete(ctx, 2)
 		require.NoError(t, err)

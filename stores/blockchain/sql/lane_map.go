@@ -1332,9 +1332,10 @@ func (s *SQL) InsertLaneConversionSegment(ctx context.Context, seg lane.Conversi
 
 // ReopenLaneConversion records seg, an empty segment, unfinished, directly above the newest
 // recorded segment, only if that segment is complete. It reads and writes under the segment lock,
-// so a conversion run that recorded or completed a segment after the caller read them turns the
-// reopen into a conflict error rather than a no-op. Recording the same segment again while it is
-// still the newest and unfinished is a no-op, so a reopen cut short can be run again.
+// so a segment recorded after the caller read them, by a conversion run or another reopen, turns
+// the reopen into a conflict error, even when it equals seg: an empty segment's manifest depends
+// only on its header, so the two cannot be told apart. A reopen run again after a crash reads the
+// newest segment as unfinished and stops before this call.
 func (s *SQL) ReopenLaneConversion(ctx context.Context, seg lane.ConversionSegment) error {
 	if err := seg.Check(); err != nil {
 		return err
@@ -1379,8 +1380,6 @@ func (s *SQL) ReopenLaneConversion(ctx context.Context, seg lane.ConversionSegme
 	}
 
 	switch {
-	case newest == seg && !complete:
-		return nil // this reopen, recorded before
 	case newest.ID >= seg.ID:
 		return errors.NewProcessingError("conflict: a conversion run recorded segment %d after the reopen read the segments (complete: %t); run convert-lane-history --reopen again if the conversion must be reopened", newest.ID, complete)
 	case newest.ID+1 != seg.ID:

@@ -153,11 +153,11 @@ func TestRunLaneReopen(t *testing.T) {
 	require.Len(t, c.segments(), 2, "the run completes the reopened segment, recorded at the same best block")
 }
 
-// laneRaceChain lets a conversion run record and complete the segment a reopen is about to record,
-// after the reopen has read the segments and before it writes.
+// laneRaceChain lets a conversion run record the segment a reopen is about to record, and complete
+// it when complete is set, after the reopen has read the segments and before it writes.
 type laneRaceChain struct {
 	laneConversionChain
-	digest chainhash.Hash
+	complete bool
 }
 
 func (r laneRaceChain) ReopenLaneConversion(ctx context.Context, seg lane.ConversionSegment) error {
@@ -165,28 +165,34 @@ func (r laneRaceChain) ReopenLaneConversion(ctx context.Context, seg lane.Conver
 		return err
 	}
 
-	if err := r.CompleteLaneConversionSegment(ctx, seg.ID, r.digest); err != nil {
-		return err
+	if r.complete {
+		if err := r.CompleteLaneConversionSegment(ctx, seg.ID, chainhash.Hash{9}); err != nil {
+			return err
+		}
 	}
 
 	return r.laneConversionChain.ReopenLaneConversion(ctx, seg)
 }
 
-// A conversion run that completes the next segment while --reopen runs leaves the conversion
-// finished, and --reopen reports the conflict rather than "recorded ... unfinished".
+// A conversion run that records the next segment while --reopen runs, completed yet or not, makes
+// --reopen report the conflict rather than "recorded ... unfinished".
 func TestRunLaneReopenLosesToAConversionRun(t *testing.T) {
-	c := newLaneConversionHarness(t)
+	for _, complete := range []bool{true, false} {
+		t.Run(fmt.Sprintf("run completed %t", complete), func(t *testing.T) {
+			c := newLaneConversionHarness(t)
 
-	_, err := c.run(c.chain, c.scan(), "first.manifest", false)
-	require.NoError(t, err)
+			_, err := c.run(c.chain, c.scan(), "first.manifest", false)
+			require.NoError(t, err)
 
-	var out bytes.Buffer
-	err = runLaneReopen(c.ctx, laneRaceChain{laneConversionChain: c.chain, digest: chainhash.Hash{9}}, laneConversionOptions{manifest: filepath.Join(c.dir, "reopen.manifest")}, &out)
-	require.ErrorContains(t, err, "conflict")
-	require.ErrorContains(t, err, "can be removed")
-	require.NotContains(t, out.String(), "recorded conversion segment")
-	require.True(t, c.finished(), "the run's completion stands")
-	require.Len(t, c.segments(), 2)
+			var out bytes.Buffer
+			err = runLaneReopen(c.ctx, laneRaceChain{laneConversionChain: c.chain, complete: complete}, laneConversionOptions{manifest: filepath.Join(c.dir, "reopen.manifest")}, &out)
+			require.ErrorContains(t, err, "conflict")
+			require.ErrorContains(t, err, "can be removed")
+			require.NotContains(t, out.String(), "recorded conversion segment")
+			require.Equal(t, complete, c.finished(), "the run's segment is as the run left it")
+			require.Len(t, c.segments(), 2)
+		})
+	}
 }
 
 // A store synced at shadow with nothing to fill gets one empty segment at its best block, recorded
