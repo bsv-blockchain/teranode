@@ -1072,7 +1072,7 @@ func TestCatchup_NoMinedSetChurnOnRejectedFork(t *testing.T) {
 				return
 			}
 
-			// The announced block at 105 is outside this window. A prefix with less
+			// The announced block at 105 is outside this window. A prefix with no more
 			// work than our selected tip at 103 cannot displace it yet.
 			mockBlockchainClient.AssertNotCalled(t, "ClearBlockMinedSet", mock.Anything, mock.Anything)
 			mockBlockchainClient.AssertNotCalled(t, "SendNotification", mock.Anything, mock.Anything)
