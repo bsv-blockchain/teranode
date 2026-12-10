@@ -3324,13 +3324,13 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 						// txs are durably stamped before waitForPreviousBlocksToBeProcessed returns).
 						// Consensus-invalid -> roll back the optimistically-added block. In sync states
 						// isCaughtUp is false, so this stays the #1031 retry path below.
-						u.logger.Errorf("[ValidateBlock][%s] invalidating block, %s: %v", block.String(), u.floaterReason(decoupledCtx, block, err), err)
-
 						reason := p2pconstants.ReasonInvalidBlock.String()
 						if mErr := u.markBlockAsInvalid(decoupledCtx, block, reason, opts.PeerID, baseURL); mErr != nil {
 							u.logger.Errorf("[ValidateBlock][%s][InvalidateBlock] failed to invalidate floater block: %v", block.String(), mErr)
 							u.reValidateOptimisticallyAddedBlock(block, baseURL)
 						}
+
+						u.logFloaterReason(decoupledCtx, "[ValidateBlock]", block, err)
 					} else {
 						// storage or processing error, or transient incomplete state during catchup;
 						// block is not really invalid, but we need to re-validate.
@@ -3491,7 +3491,15 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 				//     parent can be a coinbase block assembly deleted, so retry likewise.
 				if errors.Is(err, errors.ErrBlockIncomplete) {
 					if u.isCaughtUp(ctx) && u.missingParentIsTheBlocks(ctx, block, blockAssemblyBefore) {
-						verdict := u.floaterReason(ctx, block, err)
+						// A requeued retry runs on the revalidation worker, which must not wait on the label's
+						// reads: it stores the verdict with the parent's state and logs the full label later.
+						var verdict string
+						if opts.IsRequeuedRetry {
+							verdict = parentStateReason(err)
+							u.logFloaterReason(ctx, "[ValidateBlock]", block, err)
+						} else {
+							verdict = u.floaterReason(ctx, block, err)
+						}
 
 						if !opts.IsRevalidation {
 							if refused := u.storeInvalidBlock(ctx, block, opts.PeerID, baseURL, verdict+": "+err.Error()); refused != nil {
@@ -3926,11 +3934,9 @@ const defaultFloaterLabelTimeout = 5 * time.Second
 // alone gives. The reads get their own deadline, at most half the caller's remaining time, so a
 // stalled store cannot hold up the verdict or use the time needed to act on it.
 func (u *BlockValidation) floaterReason(ctx context.Context, block *model.Block, err error) string {
-	const floater = "floater: parent not in block and not on chain"
-
 	missing, ok := model.MissingParentFrom(err)
 	if !ok {
-		return floater
+		return parentStateReason(err)
 	}
 
 	timeout := u.floaterLabelTimeout
@@ -3973,12 +3979,31 @@ func (u *BlockValidation) floaterReason(ctx context.Context, block *model.Block,
 			missing.TxHash.String(), earlier)
 	}
 
-	if missing.ParentUnmined {
+	return parentStateReason(err)
+}
+
+// parentStateReason labels a caught-up floater verdict by the missing parent's state alone, without
+// reading any store: the label floaterReason falls back to.
+func parentStateReason(err error) string {
+	const floater = "floater: parent not in block and not on chain"
+
+	missing, ok := model.MissingParentFrom(err)
+	if !ok || missing.ParentUnmined {
 		return floater
 	}
 
 	return fmt.Sprintf("missing parent: parent %s of transaction %s is not in the block and not in the UTXO store",
 		missing.ParentTxHash.String(), missing.TxHash.String())
+}
+
+// logFloaterReason logs the label of a floater verdict the caller has already acted on. The label's
+// reads run in the background, so they never delay the invalidation or the goroutine that made it.
+func (u *BlockValidation) logFloaterReason(ctx context.Context, logPrefix string, block *model.Block, err error) {
+	labelCtx := context.WithoutCancel(ctx)
+
+	go func() {
+		u.logger.Errorf("%s[%s] floater verdict, %s: %v", logPrefix, block.String(), u.floaterReason(labelCtx, block, err), err)
+	}()
 }
 
 // minedInAncestor reports whether the UTXO store lists txHash as mined in an ancestor of block, and
@@ -5012,12 +5037,12 @@ func (u *BlockValidation) reValidateBlock(ctx context.Context, blockData revalid
 		caughtUpIncomplete := errors.Is(err, errors.ErrBlockIncomplete) && u.isCaughtUp(ctx)
 		floater := caughtUpIncomplete && (blockData.floaterVerdictForced || u.missingParentIsTheBlocks(ctx, blockData.block, blockAssemblyBefore))
 		if errors.Is(err, errors.ErrBlockInvalid) || floater || invalidateCorruptOnChain {
-			if floater {
-				u.logger.Errorf("[ReValidateBlock][%s] invalidating block, %s: %v", blockData.block.String(), u.floaterReason(ctx, blockData.block, err), err)
-			}
-
 			if _, invalidateBlockErr := u.blockchainClient.InvalidateBlock(ctx, blockData.block.Header.Hash()); invalidateBlockErr != nil {
 				u.logger.Errorf("[ReValidateBlock][%s][InvalidateBlock] failed to invalidate block: %s", blockData.block.String(), invalidateBlockErr)
+			}
+
+			if floater {
+				u.logFloaterReason(ctx, "[ReValidateBlock]", blockData.block, err)
 			}
 
 			return err
