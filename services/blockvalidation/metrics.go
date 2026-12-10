@@ -46,6 +46,7 @@ var (
 	prometheusCatchupHeadersFetched *prometheus.CounterVec
 	prometheusCatchupErrors         *prometheus.CounterVec
 	prometheusCatchupActive         prometheus.Gauge
+	prometheusCatchupBlockDataGone  prometheus.Gauge
 	prometheusCatchupPeerHealthGate *prometheus.CounterVec
 
 	// prometheusRecoveredPanics counts the panics that the four BV-STARTUP-007 recovers caught,
@@ -382,6 +383,15 @@ func _initPrometheusMetrics() {
 			Subsystem: "blockvalidation",
 			Name:      "catchup_active",
 			Help:      "Number of active catchup operations (0 or 1)",
+		},
+	)
+
+	prometheusCatchupBlockDataGone = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: "teranode",
+			Subsystem: "blockvalidation",
+			Name:      "catchup_block_data_gone",
+			Help:      "1 while catchup is stopped because every peer answered 404 for the subtree data of the block after this node's tip, else 0. The node cannot get past that block and needs a reseed; the block hash is in the logs.",
 		},
 	)
 

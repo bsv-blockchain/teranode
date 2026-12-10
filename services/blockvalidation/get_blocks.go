@@ -1302,8 +1302,11 @@ func (u *Server) tryPeerForSubtree(ctx context.Context, block *model.Block, subt
 
 	if !isCacheBypassRetryable(err) {
 		// recordCatchupPeerFailure itself skips errors.IsLocalError — a local failure
-		// (context cancellation, storage) is ours, not the peer's.
-		u.recordCatchupPeerFailure(peerID, err)
+		// (context cancellation, storage) is ours, not the peer's. A 404 is charged by
+		// fetchAndStoreSubtreeAndSubtreeData, which knows whether every peer answered one.
+		if !isPeerNotFound(err) {
+			u.recordCatchupPeerFailure(peerID, err)
+		}
 
 		return err
 	}
@@ -1311,7 +1314,7 @@ func (u *Server) tryPeerForSubtree(ctx context.Context, block *model.Block, subt
 	u.logger.Warnf("[catchup:fetchAndStoreSubtreeAndSubtreeData] Peer %s served an unusable response for subtree %s, retrying with cache bypass: %v", peerID, subtreeHash.String(), err)
 
 	bypassErr := u.fetchSubtreeAndDataFromPeer(ctx, block, subtreeHash, peerID, baseURL, true, freshness)
-	if bypassErr != nil {
+	if bypassErr != nil && !isPeerNotFound(bypassErr) {
 		u.recordCatchupPeerFailure(peerID, bypassErr)
 	}
 
@@ -1352,11 +1355,28 @@ func (u *Server) fetchAndStoreSubtreeAndSubtreeData(ctx context.Context, block *
 	attempts := make([]subtreeFetchAttempt, 0, 4)
 	attempts = append(attempts, subtreeFetchAttempt{peerID: peerID, baseURL: baseURL, role: "primary", err: err})
 
+	// tryPeerForSubtree leaves a 404 uncharged. Charge it here unless every peer asked answered
+	// one, which means the data is gone from the network, not that a peer failed.
+	chargeNotFound := func() {
+		for _, attempt := range attempts {
+			if isPeerNotFound(attempt.err) {
+				u.recordCatchupPeerFailure(attempt.peerID, attempt.err)
+			}
+		}
+	}
+
+	// peersAsked is set once the peer lookup succeeded, so every peer catch-up would use was asked.
+	peersAsked := false
+
 	if u.p2pClient != nil {
 		alternativePeers, getPeersErr := GetPeersAtMaxHeight(ctx, u.logger, u.p2pClient, peerID)
 		if getPeersErr != nil {
 			u.logger.Warnf("[catchup:fetchAndStoreSubtreeAndSubtreeData] Failed to get alternative peers: %v", getPeersErr)
-		} else if len(alternativePeers) > 0 {
+		} else {
+			peersAsked = true
+		}
+
+		if getPeersErr == nil && len(alternativePeers) > 0 {
 			u.logger.Infof("[catchup:fetchAndStoreSubtreeAndSubtreeData] Trying %d alternative peers for subtree %s", len(alternativePeers), subtreeHash.String())
 
 			for _, altPeer := range alternativePeers {
@@ -1370,6 +1390,8 @@ func (u *Server) fetchAndStoreSubtreeAndSubtreeData(ctx context.Context, block *
 				altErr := u.tryPeerForSubtree(ctx, block, subtreeHash, altPeerID, altBaseURL, freshness)
 				if altErr == nil {
 					u.logger.Infof("[catchup:fetchAndStoreSubtreeAndSubtreeData] Successfully fetched subtree %s from alternative peer %s", subtreeHash.String(), altPeerID)
+					chargeNotFound()
+
 					return altPeerID, nil
 				}
 
@@ -1378,6 +1400,8 @@ func (u *Server) fetchAndStoreSubtreeAndSubtreeData(ctx context.Context, block *
 				attempts = append(attempts, subtreeFetchAttempt{peerID: altPeerID, baseURL: altBaseURL, role: "alternative", err: altErr})
 
 				if errors.IsLocalError(altErr) || isLocalProcessingFault(altErr) {
+					chargeNotFound()
+
 					return "", errors.NewServiceError("[catchup:fetchAndStoreSubtreeAndSubtreeData] Local error fetching subtree %s (aborting peer retry)", subtreeHash.String(), altErr)
 				}
 			}
@@ -1408,7 +1432,20 @@ func (u *Server) fetchAndStoreSubtreeAndSubtreeData(ctx context.Context, block *
 	// error variable that each alternative overwrote, so the reported cause was
 	// whichever alternative failed last, unrelated to the primary; primaryErr replaced
 	// it precisely so the primary's error survives).
-	return "", markCatchupFailureReported(errors.NewExternalError("[catchup:fetchAndStoreSubtreeAndSubtreeData] all %d peer attempts failed to fetch subtree %s [%s]", len(attempts), subtreeHash.String(), formatSubtreeFetchAttempts(attempts), primaryErr))
+	allPeersErr := errors.NewExternalError("[catchup:fetchAndStoreSubtreeAndSubtreeData] all %d peer attempts failed to fetch subtree %s [%s]", len(attempts), subtreeHash.String(), formatSubtreeFetchAttempts(attempts), primaryErr)
+
+	allNotFound := peersAsked && block != nil && block.Header != nil && block.Header.HashPrevBlock != nil
+	for _, attempt := range attempts {
+		allNotFound = allNotFound && isPeerNotFound(attempt.err)
+	}
+
+	if allNotFound {
+		allPeersErr = withBlockDataGone(allPeersErr, block, subtreeHash, len(attempts))
+	} else {
+		chargeNotFound()
+	}
+
+	return "", markCatchupFailureReported(allPeersErr)
 }
 
 // fetchSubtreeFromPeer fetches subtree (for subtreeToCheck) from a peer via HTTP
@@ -1437,7 +1474,7 @@ func (u *Server) fetchSubtreeFromPeer(ctx context.Context, subtreeHash *chainhas
 	// the peer's limiter (issue 1174).
 	subtreeBytes, err := util.DoHTTPRequestBoundedWithRetry(ctx, url, maxSubtreeBytes)
 	if err != nil {
-		return nil, errors.NewServiceError("[catchup:fetchSubtreeFromPeer] failed to fetch subtree from %s", url, err)
+		return nil, markPeerNotFound(errors.NewServiceError("[catchup:fetchSubtreeFromPeer] failed to fetch subtree from %s", url, err), err)
 	}
 
 	// Track bytes downloaded from peer
@@ -1504,7 +1541,7 @@ func (u *Server) fetchSubtreeDataFromPeer(ctx context.Context, subtreeHash *chai
 	// Retry-After header.
 	subtreeDataReader, err := util.DoHTTPRequestBodyReaderWithRetry(ctx, url)
 	if err != nil {
-		return nil, errors.NewServiceError("[catchup:fetchSubtreeDataFromPeer] failed to fetch subtree data from %s", url, err)
+		return nil, markPeerNotFound(errors.NewServiceError("[catchup:fetchSubtreeDataFromPeer] failed to fetch subtree data from %s", url, err), err)
 	}
 
 	// Wrap with counting reader to track bytes when stream is consumed

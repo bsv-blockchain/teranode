@@ -6479,3 +6479,95 @@ func TestFetchAndStoreSubtreeAndSubtreeData_TruncatedLocalSubtreeIsLocal(t *test
 	server.reportCatchupFailureForError(ctx, primaryID, err)
 	require.Zero(t, p2pClient.totalCharges(), "our own file must not be charged to any peer")
 }
+
+// lookupFailingP2PClient fails the catch-up peer lookup, so nobody but the primary was asked.
+type lookupFailingP2PClient struct {
+	*subtreeAttributionP2PClient
+}
+
+func (c *lookupFailingP2PClient) GetPeersForCatchup(_ context.Context) ([]*p2p.PeerInfo, error) {
+	return nil, errors.NewServiceUnavailableError("p2p service unavailable")
+}
+
+// TestFetchAndStoreSubtreeAndSubtreeData_EveryPeerAnswersNotFound pins when a block's data counts
+// as gone: every peer catch-up asked answered 404. Then no peer is charged for it. Any other mix
+// keeps today's charges and is not called gone.
+func TestFetchAndStoreSubtreeAndSubtreeData_EveryPeerAnswersNotFound(t *testing.T) {
+	const (
+		primaryURL = "http://primary-peer:8000"
+		altURL     = "http://alternative-peer:8000"
+		primaryID  = "12D3KooWL1NF6fdTJ9cucEuwvuX8V8KtpJZZnUE4umdLBuK15eUZ"
+	)
+
+	altID := peer.ID("alternative-peer")
+	parent := chainhash.HashH([]byte("data-gone-parent"))
+	merkle := chainhash.HashH([]byte("data-gone-merkle"))
+	block := &model.Block{Header: &model.BlockHeader{HashPrevBlock: &parent, HashMerkleRoot: &merkle}, Height: 417}
+	subtreeHash := chainhash.HashH([]byte("data-gone-subtree"))
+
+	for _, tc := range []struct {
+		name          string
+		altStatus     int
+		lookupFails   bool
+		wantGone      bool
+		wantCharged   []string
+		wantUncharged []string
+	}{
+		{name: "every peer answers 404", altStatus: http.StatusNotFound, wantGone: true, wantUncharged: []string{primaryID, altID.String()}},
+		{name: "one peer fails another way", altStatus: http.StatusInternalServerError, wantCharged: []string{primaryID, altID.String()}},
+		{name: "the peer lookup fails", lookupFails: true, wantCharged: []string{primaryID}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := &subtreeAttributionP2PClient{peers: []*p2p.PeerInfo{{
+				ID:              altID,
+				DataHubURL:      altURL,
+				Height:          1000,
+				ReputationScore: 50,
+			}}}
+
+			var p2pClient P2PClientI = recorder
+			if tc.lookupFails {
+				p2pClient = &lookupFailingP2PClient{subtreeAttributionP2PClient: recorder}
+			}
+
+			server := &Server{
+				logger:           ulogger.TestLogger{},
+				subtreeStore:     memory.New(),
+				settings:         test.CreateBaseTestSettings(t),
+				p2pClient:        p2pClient,
+				activeCatchupCtx: &CatchupContext{},
+			}
+
+			httpmock.ActivateNonDefault(util.HTTPClient())
+			defer httpmock.DeactivateAndReset()
+
+			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree/%s", primaryURL, subtreeHash.String()), httpmock.NewStringResponder(http.StatusNotFound, "not found"))
+			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree/%s", altURL, subtreeHash.String()), httpmock.NewStringResponder(tc.altStatus, "no"))
+
+			_, err := server.fetchAndStoreSubtreeAndSubtreeData(context.Background(), block, &subtreeHash, primaryID, primaryURL, nil)
+			require.Error(t, err)
+			require.True(t, errors.Is(err, errors.ErrExternal), "every outcome here is still the all-peers-failed error")
+
+			gone := blockDataGoneFrom(err)
+			if !tc.wantGone {
+				require.Nil(t, gone)
+			} else {
+				require.NotNil(t, gone)
+				require.Equal(t, *block.Hash(), gone.blockHash)
+				require.Equal(t, parent, gone.parentHash)
+				require.Equal(t, uint32(417), gone.height)
+				require.Equal(t, subtreeHash, gone.subtreeHash)
+				require.Equal(t, 2, gone.peers)
+			}
+
+			failed := server.activeCatchupCtx.failedPeers
+			for _, id := range tc.wantCharged {
+				require.Contains(t, failed, id)
+			}
+
+			for _, id := range tc.wantUncharged {
+				require.NotContains(t, failed, id, "a 404 from every peer is pruned data, not a peer fault")
+			}
+		})
+	}
+}

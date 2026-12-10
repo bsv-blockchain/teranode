@@ -23,6 +23,7 @@ import (
 	"github.com/jarcoal/httpmock"
 	"github.com/jellydator/ttlcache/v3"
 	"github.com/ordishs/gocore"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -438,6 +439,75 @@ func TestProcessCatchupChItem(t *testing.T) {
 
 		mockBC := u.blockchainClient.(*blockchain.Mock)
 		mockBC.AssertCalled(t, "ReportPeerFailure", mock.Anything, mock.Anything, mock.Anything, "catchup", mock.Anything)
+	})
+
+	// The production shape of a fetch that every peer answered with a 404, as it reaches here.
+	dataGoneChain := func(gone *blockDataGone) error {
+		ext := errors.NewExternalError("all 2 peer attempts failed to fetch subtree aa")
+		ext.SetData(blockDataGoneKey, gone)
+		svcWrap := errors.NewServiceError("failed to fetch subtree data for block bb", markCatchupFailureReported(ext))
+
+		return errors.NewProcessingError("worker failed for block bb", svcWrap)
+	}
+
+	namedBlock := func(name string) *model.Block {
+		prev := chainhash.HashH([]byte(name + "-prev"))
+		mr := chainhash.HashH([]byte(name + "-merkle"))
+		return &model.Block{Header: &model.BlockHeader{HashPrevBlock: &prev, HashMerkleRoot: &mr}, TransactionCount: 1}
+	}
+
+	// Each new announcement is a new target hash, so the per-hash cap never held and the node
+	// retried every minute. The stop is keyed on the stuck tip instead, and rechecks on a timer.
+	t.Run("data gone from every peer stops catchup at the stuck tip and blames no one", func(t *testing.T) {
+		tip := namedBlock("stuck-tip")
+		gone := &blockDataGone{blockHash: chainhash.HashH([]byte("gone")), parentHash: *tip.Hash(), height: 417, subtreeHash: chainhash.HashH([]byte("subtree")), peers: 2}
+
+		u, calls := newServer(3, dataGoneChain(gone))
+		mockBC := u.blockchainClient.(*blockchain.Mock)
+		mockBC.On("GetBestBlockHeader", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 416}, nil)
+
+		first := namedBlock("target-1")
+		u.processBlockNotify.Set(*first.Hash(), true, ttlcache.DefaultTTL)
+		u.processCatchupChItem(ctx, item(first))
+
+		require.Equal(t, 1, *calls)
+		require.Nil(t, u.processBlockNotify.Get(*first.Hash()))
+		mockBC.AssertNotCalled(t, "ReportPeerFailure", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+		require.InDelta(t, 1, testutil.ToFloat64(prometheusCatchupBlockDataGone), 0)
+
+		second := namedBlock("target-2")
+		u.processBlockNotify.Set(*second.Hash(), true, ttlcache.DefaultTTL)
+		u.processCatchupChItem(ctx, item(second))
+
+		require.Equal(t, 1, *calls, "a new target from the same stuck tip must not start another catchup")
+		require.Nil(t, u.processBlockNotify.Get(*second.Hash()))
+
+		u.blockDataGoneMu.Lock()
+		u.blockDataGone.recheckAt = time.Now().Add(-time.Second)
+		u.blockDataGoneMu.Unlock()
+
+		u.processCatchupChItem(ctx, item(namedBlock("target-3")))
+
+		require.Equal(t, 2, *calls, "a due recheck runs one catchup in case a peer serves the data again")
+		require.NotNil(t, u.blockDataGone, "still gone after the recheck")
+		require.True(t, u.blockDataGone.recheckAt.After(time.Now()), "the next recheck is scheduled")
+		mockBC.AssertNotCalled(t, "ReportPeerFailure", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+	})
+
+	t.Run("data gone ends when the tip moves", func(t *testing.T) {
+		u, calls := newServer(3, errors.ErrBlockIncomplete)
+		u.blockDataGone = &blockDataGone{parentHash: chainhash.HashH([]byte("old-tip")), height: 417, recheckAt: time.Now().Add(time.Hour)}
+		prometheusCatchupBlockDataGone.Set(1)
+
+		movedTip := namedBlock("moved-tip")
+		mockBC := u.blockchainClient.(*blockchain.Mock)
+		mockBC.On("GetBestBlockHeader", mock.Anything).Return(movedTip.Header, &model.BlockHeaderMeta{Height: 420}, nil)
+
+		u.processCatchupChItem(ctx, item(namedBlock("target-after-move")))
+
+		require.Equal(t, 1, *calls)
+		require.Nil(t, u.blockDataGone)
+		require.InDelta(t, 0, testutil.ToFloat64(prometheusCatchupBlockDataGone), 0)
 	})
 
 	t.Run("invalid block clears notify without counting toward cap", func(t *testing.T) {

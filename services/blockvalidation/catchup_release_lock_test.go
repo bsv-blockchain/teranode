@@ -1102,3 +1102,38 @@ func TestIsLocalCatchupFault(t *testing.T) {
 		})
 	}
 }
+
+// TestReleaseCatchupLock_DataGoneIsLabelledAndChargesNoOne: a cycle that ends because every peer
+// answered 404 shows as peer_data_gone on the dashboard and charges no peer.
+func TestReleaseCatchupLock_DataGoneIsLabelledAndChargesNoOne(t *testing.T) {
+	server, _, _, cleanup := setupTestCatchupServer(t)
+	defer cleanup()
+
+	recorder := newPeerFailureRecordingP2PClient()
+	server.p2pClient = recorder
+
+	header := testhelpers.CreateTestHeaders(t, 1)[0]
+	ctx := &CatchupContext{
+		blockUpTo: &model.Block{Header: header, Height: 1000},
+		baseURL:   "http://primary:8000",
+		peerID:    "primary",
+		startTime: time.Now(),
+	}
+
+	require.NoError(t, server.acquireCatchupLock(ctx))
+
+	ext := errors.NewExternalError("all 1 peer attempts failed to fetch subtree abc")
+	ext.SetData(blockDataGoneKey, &blockDataGone{height: 1000, peers: 1})
+	relErr := markCatchupFailureReported(ext)
+	server.releaseCatchupLock(ctx, &relErr)
+
+	recorder.mu.Lock()
+	defer recorder.mu.Unlock()
+
+	require.Empty(t, recorder.failuresByPeer)
+	require.Empty(t, recorder.errorMsgsByPeer)
+
+	status := server.getCatchupStatusInternal()
+	require.NotNil(t, status.PreviousAttempt)
+	require.Equal(t, "peer_data_gone", status.PreviousAttempt.ErrorType)
+}

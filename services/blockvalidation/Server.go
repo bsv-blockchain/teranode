@@ -246,6 +246,11 @@ type Server struct {
 	// block can be retried again later if better peers appear.
 	blockCatchupAttempts *ttlcache.Cache[chainhash.Hash, int]
 
+	// blockDataGone, when set, is a block whose subtree data every peer answered 404 for.
+	// Catch-up stays stopped while the tip is the block's parent, except for a periodic recheck.
+	blockDataGoneMu sync.Mutex
+	blockDataGone   *blockDataGone
+
 	// blockRetryAttempts counts worker requeues per block hash after a failure that is not
 	// a verdict (fetch error, deadline). Capped by BlockValidation.MaxRetries and cleared
 	// when the block is processed.
@@ -2983,6 +2988,14 @@ func (u *Server) processCatchupChItem(ctx context.Context, c processBlockCatchup
 		return
 	}
 
+	// Every peer answered 404 for the data of the block after our tip. A new announcement is a new
+	// target hash, so the per-hash cap above never holds here; this stop is keyed on the tip.
+	if u.skipCatchupWhileDataGone(ctx, c.block.Hash()) {
+		u.processBlockNotify.Delete(*c.block.Hash())
+		u.catchupAlternatives.Delete(*c.block.Hash())
+		return
+	}
+
 	// Local-policy decline cooldown, keyed per (hash, peerID) (bitcoin-sv/teranode#4692). THIS PEER
 	// has spent its decline budget for this hash; the hash itself is not in cooldown, because the
 	// size that produced those declines is peer-declared — see excessiveBlockSizeDeclined for why
@@ -3049,6 +3062,18 @@ func (u *Server) processCatchupChItem(ctx context.Context, c processBlockCatchup
 			u.logCatchupFSMRefusal(c.block.Hash().String(), err)
 			u.processBlockNotify.Delete(*c.block.Hash())
 			u.catchupAlternatives.Delete(*c.block.Hash())
+			return
+		}
+
+		// Every peer asked answered 404 for a block's subtree data: the data is gone from the
+		// network, not withheld. Stop retrying, and neither charge nor rotate any peer for it.
+		// Must run before the ErrExternal branch, which this error also matches.
+		if gone := blockDataGoneFrom(err); gone != nil {
+			attemptRecorded = true
+			u.stopCatchupForGoneData(gone)
+			u.processBlockNotify.Delete(*c.block.Hash())
+			u.catchupAlternatives.Delete(*c.block.Hash())
+
 			return
 		}
 
@@ -3303,6 +3328,7 @@ func (u *Server) processCatchupChItem(ctx context.Context, c processBlockCatchup
 		// Success - clear alternatives for this block; reset the attempt counter so a
 		// later unrelated catchup for this hash starts fresh.
 		u.clearCatchupAttempts(c.block.Hash())
+		u.clearBlockDataGone()
 		u.catchupAlternatives.Delete(*c.block.Hash())
 		// Clear the processing marker
 		u.processBlockNotify.Delete(*c.block.Hash())
