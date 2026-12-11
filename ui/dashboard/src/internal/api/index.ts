@@ -1,5 +1,6 @@
 import { spinCount } from '../stores/nav'
 import { assetHTTPAddress } from '$internal/stores/nodeStore'
+import type { AlertsResponse } from '$internal/utils/alerts'
 
 // Export the store directly for components that need to access it
 export { assetHTTPAddress }
@@ -176,6 +177,15 @@ export function getItemData(data: { type: ItemType; hash: string }): Promise<Api
 
 export function getBlocks(data: { offset: number; limit: number }): Promise<ApiResponse<any>> {
   return get<any>(`${baseUrl}/blocks`, {
+    query: { offset: String(data.offset), limit: String(data.limit) },
+  })
+}
+
+export function getAlerts(data: {
+  offset: number
+  limit: number
+}): Promise<ApiResponse<AlertsResponse>> {
+  return get<AlertsResponse>(`${baseUrl}/alerts`, {
     query: { offset: String(data.offset), limit: String(data.limit) },
   })
 }
