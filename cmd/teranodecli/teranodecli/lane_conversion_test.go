@@ -707,6 +707,26 @@ func TestRunLaneConversionCountOnly(t *testing.T) {
 	}
 }
 
+// A work directory the run cannot remove is reported with its path, so the operator can remove it.
+func TestRunLaneConversionReportsAWorkDirectoryLeftBehind(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root removes a directory whatever its parent's permissions")
+	}
+
+	c := newLaneConversionHarness(t)
+	parent := filepath.Join(c.dir, "work")
+	require.NoError(t, os.Mkdir(parent, 0o700))
+	t.Cleanup(func() { _ = os.Chmod(parent, 0o700) })
+
+	scan := c.scan()
+	out, err := c.runWith(c.chain, func(ctx context.Context, chain *audit.Chain, numbering *backfill.SourceIndex) (*audit.Tally, error) {
+		require.NoError(t, os.Chmod(parent, 0o500))
+		return scan(ctx, chain, numbering)
+	}, laneConversionOptions{dryRun: true, workDir: parent})
+	require.NoError(t, err, out)
+	require.Contains(t, out, "could not remove the work directory "+filepath.Join(parent, laneConversionCommand+"-"))
+}
+
 // A lease hand-out in the coinbase or the conversion lane, which the lease service never grants,
 // stops the run before the scan. A seed's grant there is not a hand-out the run refuses.
 func TestRunLaneConversionRefusesAGrantInAReservedLane(t *testing.T) {

@@ -76,7 +76,7 @@ const (
 	NumberInSuffix       Count = "numbering: no position, in no main-chain block (unmined, mined only off the main chain, or a conflict loser), so it takes a suffix position"
 	NumberCoinbase       Count = "numbering: a coinbase with no position, which takes its block's coinbase lane 254 position, not a backfill one"
 	NumberCopiesDisagree Count = "numbering: copies of one transaction hold different positions (FAULT)"
-	NumberTwoPlaces      Count = "numbering: not a coinbase, and mined in two main-chain blocks or two subtrees of one (FAULT)"
+	NumberTwoPlaces      Count = "numbering: no position, not a coinbase, and mined in two main-chain blocks or two subtrees of one (FAULT)"
 	NumberUnplaced       Count = "numbering: no copy names a block and no own record or identity row holds the transaction (FAULT)"
 	NumberSeededPastTip  Count = "numbering: seeded at a height the main chain has no block at (FAULT)"
 	NumberBinsUnreadable Count = "numbering: block, height and subtree bins that do not line up (FAULT)"

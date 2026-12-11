@@ -65,6 +65,7 @@ func TestJudge(t *testing.T) {
 		{"seeded past the tip beside a position", []Copy{positioned, mined(0, 800_000, 0)}, SeededPastTip, nil},
 		{"two main-chain blocks", []Copy{mined(7, 700_000, 0), mined(8, 700_001, 0)}, TwoPlaces, nil},
 		{"two subtrees of one block", []Copy{mined(7, 700_000, 0), mined(7, 700_000, 1)}, TwoPlaces, nil},
+		{"a position kept wherever it was mined", []Copy{positioned, mined(7, 700_000, 0), mined(8, 700_001, 0)}, Positioned, nil},
 		{"mined only in a fork block", []Copy{mined(70, 700_000, 0)}, NumberedInSuffix, nil},
 		{"unmined record", []Copy{{Identity: true}}, NumberedInSuffix, nil},
 		{"a coin naming no block, with no record", []Copy{{}}, Unplaced, nil},

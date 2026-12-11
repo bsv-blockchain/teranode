@@ -66,8 +66,8 @@ const (
 	// CopiesDisagree: two copies hold different valid positions.
 	CopiesDisagree
 
-	// TwoPlaces: not a coinbase, and mined in two main-chain places (two blocks, or two subtrees
-	// of one block).
+	// TwoPlaces: no position, not a coinbase, and mined in two main-chain places (two blocks, or
+	// two subtrees of one block). A transaction holding a position keeps it wherever it was mined.
 	TwoPlaces
 
 	// Unplaced: no copy names a block and no copy is the transaction's own record, so nothing says

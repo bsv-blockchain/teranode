@@ -73,13 +73,13 @@ without it. Run it again with the same --manifest after a failure: it continues 
 refuses one that the frozen store no longer gives. A store synced at shadow gets the manifest of an empty segment.
 
 The scan builds its numbering index and the set of placed transactions in a new directory under
---work-dir (default: the directory of --manifest) and removes it at the end. The index takes disk
-in proportion to the records the scan reads (on utxoset, every row of every table), the set in
-proportion to the transactions numbered. --seen-cache-mib sets the set's block cache in MiB
-(default 64): a larger cache spends memory to read the disk less often for each transaction
-placed. Each of the two also holds write buffers, 192 MiB at most while nothing reads it as it is
-written. A run that is killed leaves its directory, named convert-lane-history- and a random
-suffix, behind: remove it once no run is going.
+--work-dir (default: the directory of --manifest) and removes it at the end, saying so if it
+cannot. The index takes disk in proportion to the records the scan reads (on utxoset, every row of
+every table), the set in proportion to the transactions numbered. --seen-cache-mib sets the set's
+block cache in MiB (default 64): a larger cache spends memory to read the disk less often for each
+transaction placed. Each of the two also holds write buffers, 192 MiB at most while nothing reads
+it as it is written. A run that is killed leaves its directory, named convert-lane-history- and a
+random suffix, behind: remove it once no run is going.
 
 Stop every teranode process first. The command reads the best block at the start, after the scan
 and before it records completion, and fails if it moved. It does not detect a process that writes
@@ -525,14 +525,22 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 		return errors.NewStorageError("could not create a work directory in %q", opts.workDir, err)
 	}
 
-	defer func() { _ = os.RemoveAll(work) }()
+	defer func() {
+		if rmErr := os.RemoveAll(work); rmErr != nil {
+			_, _ = fmt.Fprintf(out, "could not remove the work directory %s, so remove it by hand: %v\n", work, rmErr)
+		}
+	}()
 
 	index, err := backfill.OpenSourceIndex(filepath.Join(work, "index"))
 	if err != nil {
 		return err
 	}
 
-	defer func() { _ = index.Close() }()
+	defer func() {
+		if closeErr := index.Close(); closeErr != nil {
+			_, _ = fmt.Fprintf(out, "could not close the numbering index in %s: %v\n", work, closeErr)
+		}
+	}()
 
 	tally, err := scan(ctx, chain, index)
 	if err != nil {
