@@ -46,8 +46,10 @@ type forkLostDelta struct {
 	// preparedMu guards it.
 	seen bool
 	// gateBytes is the bound of what the probe allocates, set before its memory gate under preparedMu
-	// and cleared if the gate refuses or the probe fails after it: a probe let go before it finishes is
-	// charged this until a GC.
+	// and cleared if the gate refuses: a probe let go before it finishes is charged this until a GC.
+	// A probe that fails after its gate keeps it set, on purpose: zeroing it let a probe the reorg's own
+	// take cancelled drop its charge before the reorg read keptLostBytes. The overcharge of a failed
+	// probe's garbage ends with its entry, or with a GC for a retired one.
 	gateBytes atomic.Uint64
 
 	// done is closed when the fields below are set
@@ -139,7 +141,7 @@ const forkLostNodeBytes = 32 + 3*8
 
 // probeLostAgainstFirst computes the lost block's delta against e's set once the memory gate passes, and
 // keeps it only if the tip is still the lost block when it finishes.
-func (stp *SubtreeProcessor) probeLostAgainstFirst(ctx context.Context, e *forkPrepared, lost *model.Block) (err error) {
+func (stp *SubtreeProcessor) probeLostAgainstFirst(ctx context.Context, e *forkPrepared, lost *model.Block) error {
 	l := e.lost
 
 	// Worst case: every lost node is D1 and every competitor hash is D2. The per-subtree D1
@@ -164,16 +166,12 @@ func (stp *SubtreeProcessor) probeLostAgainstFirst(ctx context.Context, e *forkP
 		return errors.NewProcessingError("the child's gate went before the probe's bound was set")
 	}
 
-	// A probe that fails from here on holds nothing: its partial delta is garbage, which a GC takes, so
-	// its bound is not charged any more. Garbage a GC has not sampled yet is the only thing this stops
-	// charging, as the live figure does for any allocation since the last GC.
-	defer func() {
-		if err != nil {
-			l.gateBytes.Store(0)
-		}
-	}()
-
+	// From here on the bound stays charged if the probe fails (see gateBytes), unless the gate refuses.
 	fits, _, err := stp.forkSetFits(ctx, e.txCount*fastPathSetBytesPerHash+alloc, nil, nil)
+	if err != nil || !fits {
+		l.gateBytes.Store(0)
+	}
+
 	if err != nil {
 		return err
 	}
