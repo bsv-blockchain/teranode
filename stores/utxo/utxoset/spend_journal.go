@@ -70,11 +70,14 @@ const MinSpendJournalRetentionBlocks = 100
 // (setLockedSQL). The delete meets that mark under the coin's row lock: the spend waits for the
 // lock and is refused, or the lock waits for the spend.
 //
-// The mask test is written < 1 rather than = 0 for the reason spendJournalSQL gives.
+// The mask test is written < 1 rather than = 0 for the reason spendJournalSQL gives. The probe
+// sits under an OR, so it cannot become an anti-join, and the LIMIT 1 OFFSET 0 fence stops the
+// planner hashing every tx_ident partition once per statement in place of one probe per key.
 var identLockedClause = "       AND ((k.mask & " + strconv.Itoa(int(FlagLocked)) + "::smallint) < 1 OR NOT EXISTS (\n" +
 	"             SELECT 1 FROM tx_ident i\n" +
 	"              WHERE i.leaf = k.leaf AND i.txid = k.txid\n" +
-	"                AND (i.flags & " + strconv.Itoa(int(FlagLocked)) + "::smallint) <> 0))\n"
+	"                AND (i.flags & " + strconv.Itoa(int(FlagLocked)) + "::smallint) <> 0\n" +
+	"              LIMIT 1 OFFSET 0))\n"
 
 // identLockedFlag is the SQL expression for the create-time lock on the identity row of the
 // transaction (leaf, txid), as a flag bit or 0, for a reader that ORs it onto a coin's flags.

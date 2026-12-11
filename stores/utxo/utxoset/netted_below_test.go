@@ -12,6 +12,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/stretchr/testify/require"
 )
 
@@ -335,25 +336,51 @@ func TestNettedBelowLockedCreatesWriteLockedCoins(t *testing.T) {
 func TestNettedBelowHonoursTheLockOfAParentStoredUnmined(t *testing.T) {
 	parallelOnOwnDatabase(t)
 
-	s, ctx := newTestStore(t)
-
 	const height = 845
 
-	parent := mkTx(t, 2, 32_000)
-	_, err := s.Create(ctx, parent, height-1, utxo.WithLocked(true))
-	require.NoError(t, err)
+	plain := func(t *testing.T, parent *bt.Tx) (*Store, context.Context) {
+		s, ctx := newTestStore(t)
+		_, err := s.Create(ctx, parent, height-1, utxo.WithLocked(true))
+		require.NoError(t, err)
 
-	list := outpointOnly([]*bt.Tx{payFrom(t, 11, []*bt.Tx{parent}, []uint32{0})})
-	honoursLocks := []utxo.CreateOption{
-		utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 7, BlockHeight: height}),
-		utxo.WithSkipExtendedInputs(true),
-		utxo.WithSkipUTXOHashCheck(true),
+		return s, ctx
 	}
 
-	_, err = s.SpendAndCreateMulti(ctx, list, height, honoursLocks...)
-	require.Error(t, err)
-	require.Equal(t, 1, readNetState(t, s, ctx, []*bt.Tx{parent}, nil, height).coins[coinLabel(parent.TxIDChainHash(), 0)],
-		"the locked parent's coin is still there")
+	// Strict lane input is what sends the netted write to its lane form.
+	strictLanes := func(t *testing.T, parent *bt.Tx) (*Store, context.Context) {
+		s, ctx := newLaneStore(t)
+		full := prepareLaneColumns(t, s, ctx)
+		full.settings.UtxoStore.SetLaneConversionFinished(true)
+		t.Cleanup(func() { full.settings.UtxoStore.SetLaneConversionFinished(false) })
+
+		_, _, err := full.SpendAndCreate(ctx, parent, height-1, utxo.WithCreateOnly(), utxo.WithLocked(true),
+			utxo.WithLanePosition(lane.Pack(5, 64_000)))
+		require.NoError(t, err)
+
+		return full, ctx
+	}
+
+	for name, open := range map[string]func(*testing.T, *bt.Tx) (*Store, context.Context){
+		"lanes off":    plain,
+		"strict lanes": strictLanes,
+	} {
+		t.Run(name, func(t *testing.T) {
+			parent := mkTx(t, 2, 32_000)
+			s, ctx := open(t, parent)
+
+			list := outpointOnly([]*bt.Tx{payFrom(t, 11, []*bt.Tx{parent}, []uint32{0})})
+			honoursLocks := []utxo.CreateOption{
+				utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 7, BlockHeight: height}),
+				utxo.WithSkipExtendedInputs(true),
+				utxo.WithSkipUTXOHashCheck(true),
+			}
+
+			_, err := s.SpendAndCreateMulti(ctx, list, height, honoursLocks...)
+			require.ErrorContains(t, err, parent.TxIDChainHash().String()+":0, which is not a spendable coin")
+			require.Equal(t, 1, readNetState(t, s, ctx, []*bt.Tx{parent}, nil, height).coins[coinLabel(parent.TxIDChainHash(), 0)],
+				"the locked parent's coin is still there")
+		})
+	}
 }
 
 // Quick validation unlocks a block's transactions, every one of them, with SetLocked once the

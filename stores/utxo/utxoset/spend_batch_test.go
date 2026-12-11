@@ -2,6 +2,7 @@ package utxoset
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2"
@@ -116,6 +117,12 @@ func TestCreateLockedParentIsRefusedAsLockedUntilReleased(t *testing.T) {
 	for name, open := range map[string]func(*testing.T) (*Store, context.Context){
 		"lane positions off": newTestStore,
 		"lane positions on":  newLaneStore,
+		"lane columns prepared": func(t *testing.T) (*Store, context.Context) {
+			s, ctx := newLaneStore(t)
+			full := prepareLaneColumns(t, s, ctx)
+
+			return full, ctx
+		},
 	} {
 		t.Run(name, func(t *testing.T) { refusedAsLockedUntilReleased(t, open) })
 	}
@@ -148,4 +155,96 @@ func refusedAsLockedUntilReleased(t *testing.T, open func(*testing.T) (*Store, c
 
 	_, err = spendOnly(ctx, s, child, 101)
 	require.NoError(t, err)
+}
+
+// A create that carries its block and is never released keeps its lock on the identity row and the
+// containment row. Once the stamp deletes the identity row, the spend no longer sees the lock,
+// while Get still reports it from the containment row until a release clears it.
+func TestNeverReleasedCreateIsSpendableOnceStampedWhileGetStillReportsLocked(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newUncheckpointedStore(t)
+	require.NoError(t, s.SetBlockHeight(100))
+
+	parent := mkTx(t, 2, 12_000)
+	_, err := s.Create(ctx, parent, 100, utxo.WithLocked(true),
+		utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 100, OnLongestChain: true}))
+	require.NoError(t, err)
+
+	require.True(t, identExists(t, s, ctx, parent), "the create took the identity route")
+	require.Zero(t, utxoFlagsOf(t, s, ctx, parent, 0)&FlagLocked, "the coin does not carry the create-time lock")
+
+	child := spendParentTx(t, parent, nil, 1_000, 0)
+	_, err = spendOnly(ctx, s, child, 101)
+	require.ErrorIs(t, err, errors.ErrTxLocked, "before the stamp the identity row refuses the spend")
+
+	tip := stampThrough(t, s, ctx, 0, map[uint32]uint32{100: 7})
+	require.False(t, identExists(t, s, ctx, parent), "the stamp deleted the identity row")
+
+	data, err := s.Get(ctx, parent.TxIDChainHash())
+	require.NoError(t, err)
+	require.True(t, data.Locked, "the containment row still carries the lock")
+
+	require.NoError(t, s.SetBlockHeight(tip+1))
+	_, err = spendOnly(ctx, s, child, tip+1)
+	require.NoError(t, err, "no row the spend reads carries the lock any more")
+}
+
+// The identity lock probe sits under an OR, so it cannot become an anti-join. Unfenced, the planner
+// may hash every tx_ident partition once per statement; at batcher width each spend and netted
+// delete form must probe tx_ident per key.
+func TestIdentityLockProbeIsNotAHashedSubPlanAtBatcherWidth(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newLaneStore(t)
+	full := prepareLaneColumns(t, s, ctx)
+
+	const width = 2_048
+
+	leaves := make([]int16, width)
+	ukeys := make([][16]byte, width)
+	txids := make([][]byte, width)
+	idx := make([]int32, width)
+	heights := make([]int32, width)
+	masks := make([]int16, width)
+	vins := make([]int32, width)
+
+	for i := range width {
+		h := chainhash.DoubleHashH([]byte{byte(i), byte(i >> 8)})
+		copy(ukeys[i][:], h[:16])
+		txids[i] = h[:]
+		idx[i] = int32(i) //nolint:gosec // i < width
+		heights[i] = 100
+		masks[i] = spendGuardMask(utxo.IgnoreFlags{})
+	}
+
+	spendArgs := []any{leaves, ukeys, txids, idx, heights, txids, masks, vins}
+	nettedArgs := []any{leaves, ukeys, txids, idx, heights, masks}
+
+	for name, tc := range map[string]struct {
+		sql  string
+		args []any
+	}{
+		"spend":             {spendJournalSQL, spendArgs},
+		"spend, lane form":  {spendJournalLaneSQL, spendArgs},
+		"netted":            {nettedDeleteSQL, nettedArgs},
+		"netted, lane form": {nettedDeleteLaneSQL, nettedArgs},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rows, err := full.pool.Query(ctx, "EXPLAIN (COSTS OFF) "+tc.sql, tc.args...)
+			require.NoError(t, err)
+
+			var plan strings.Builder
+
+			for rows.Next() {
+				var line string
+				require.NoError(t, rows.Scan(&line))
+				plan.WriteString(line + "\n")
+			}
+
+			require.NoError(t, rows.Err())
+			require.Contains(t, plan.String(), "tx_ident", "the plan probes the identity row")
+			require.NotContains(t, plan.String(), "hashed SubPlan", plan.String())
+		})
+	}
 }
