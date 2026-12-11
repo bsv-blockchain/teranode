@@ -6503,7 +6503,15 @@ func TestFetchAndStoreSubtreeAndSubtreeData_EveryPeerAnswersNotFound(t *testing.
 	parent := chainhash.HashH([]byte("data-gone-parent"))
 	merkle := chainhash.HashH([]byte("data-gone-merkle"))
 	block := &model.Block{Header: &model.BlockHeader{HashPrevBlock: &parent, HashMerkleRoot: &merkle}, Height: 417}
-	subtreeHash := chainhash.HashH([]byte("data-gone-subtree"))
+
+	// A real subtree list, so a row can keep it on disk and reach the /subtree_data request.
+	list, err := subtreepkg.NewIncompleteTreeByLeafCount(2)
+	require.NoError(t, err)
+	require.NoError(t, list.AddNode(chainhash.HashH([]byte("data-gone-tx-1")), 1, 10))
+	require.NoError(t, list.AddNode(chainhash.HashH([]byte("data-gone-tx-2")), 1, 10))
+	listBytes, err := list.Serialize()
+	require.NoError(t, err)
+	subtreeHash := *list.RootHash()
 
 	for _, tc := range []struct {
 		name           string
@@ -6511,16 +6519,22 @@ func TestFetchAndStoreSubtreeAndSubtreeData_EveryPeerAnswersNotFound(t *testing.
 		lookupFails    bool
 		noAlternatives bool
 		cancelAfter404 bool
-		wantGone       bool
-		wantPeers      int
-		wantCharged    []string
-		wantUncharged  []string
+		// listStored keeps the subtree list on disk, so every peer is asked only for its data.
+		listStored bool
+		// bypassThen404 has the primary serve an unusable list, then answer 404 to the cache-bypass retry.
+		bypassThen404 bool
+		wantGone      bool
+		wantPeers     int
+		wantCharged   []string
+		wantUncharged []string
 	}{
 		{name: "every peer answers 404", altStatus: http.StatusNotFound, wantGone: true, wantPeers: 2, wantUncharged: []string{primaryID, altID.String()}},
 		{name: "the only peer answers 404", noAlternatives: true, wantGone: true, wantPeers: 1, wantCharged: []string{primaryID}},
 		{name: "one peer fails another way", altStatus: http.StatusInternalServerError, wantCharged: []string{primaryID, altID.String()}},
 		{name: "the peer lookup fails", lookupFails: true, wantCharged: []string{primaryID}},
 		{name: "our own cancellation after a 404", altStatus: http.StatusInternalServerError, cancelAfter404: true, wantUncharged: []string{primaryID}},
+		{name: "every peer answers 404 for the data of a list we hold", listStored: true, wantGone: true, wantPeers: 2, wantUncharged: []string{primaryID, altID.String()}},
+		{name: "the cache-bypass retry answers 404", altStatus: http.StatusNotFound, bypassThen404: true, wantGone: true, wantPeers: 2, wantUncharged: []string{primaryID, altID.String()}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			recorder := &subtreeAttributionP2PClient{peers: []*p2p.PeerInfo{{
@@ -6553,20 +6567,43 @@ func TestFetchAndStoreSubtreeAndSubtreeData_EveryPeerAnswersNotFound(t *testing.
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 
+			if tc.listStored {
+				require.NoError(t, server.subtreeStore.Set(ctx, subtreeHash[:], fileformat.FileTypeSubtreeToCheck, listBytes))
+				httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree_data/%s", primaryURL, subtreeHash.String()), httpmock.NewStringResponder(http.StatusNotFound, "not found"))
+				httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree_data/%s", altURL, subtreeHash.String()), httpmock.NewStringResponder(http.StatusNotFound, "not found"))
+			}
+
+			primaryCalls := 0
 			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree/%s", primaryURL, subtreeHash.String()), func(*http.Request) (*http.Response, error) {
-				if tc.cancelAfter404 {
-					cancel() // a gone verdict for a sibling subtree ends the fetch
+				primaryCalls++
+
+				if tc.bypassThen404 && primaryCalls == 1 {
+					return httpmock.NewStringResponse(http.StatusOK, ""), nil
 				}
 
 				return httpmock.NewStringResponse(http.StatusNotFound, "not found"), nil
 			})
-			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree/%s", altURL, subtreeHash.String()), httpmock.NewStringResponder(tc.altStatus, "no"))
+			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree/%s", altURL, subtreeHash.String()), func(*http.Request) (*http.Response, error) {
+				if tc.cancelAfter404 {
+					cancel() // after the primary's 404: a gone verdict for a sibling subtree ends the fetch
+				}
+
+				return httpmock.NewStringResponse(tc.altStatus, "no"), nil
+			})
 
 			_, err := server.fetchAndStoreSubtreeAndSubtreeData(ctx, block, &subtreeHash, primaryID, primaryURL, nil)
 			require.Error(t, err)
 
 			if !tc.cancelAfter404 {
 				require.True(t, errors.Is(err, errors.ErrExternal), "every outcome here is still the all-peers-failed error")
+			}
+
+			if tc.bypassThen404 {
+				require.Equal(t, 2, primaryCalls, "the unusable list is retried once with the cache bypassed")
+			}
+
+			if tc.listStored {
+				require.Equal(t, 0, primaryCalls, "a list we hold is not fetched again")
 			}
 
 			gone := blockDataGoneFrom(err)
@@ -6591,6 +6628,137 @@ func TestFetchAndStoreSubtreeAndSubtreeData_EveryPeerAnswersNotFound(t *testing.
 			for _, id := range tc.wantUncharged {
 				require.NotContains(t, failed, id, "a 404 from every peer is pruned data, not a peer fault")
 			}
+		})
+	}
+}
+
+// With parallel fetch a subtree can be assigned to a peer above the catch-up peer's height, and the
+// alternatives are the other top-height peers. The catch-up peer is asked before the data counts as
+// gone, so two higher peers answering 404 cannot stop catch-up while it serves the block.
+func TestFetchSubtreeDataForBlock_AsksTheCatchupPeerBeforeDataGone(t *testing.T) {
+	const (
+		sourceID  = "12D3KooWL1NF6fdTJ9cucEuwvuX8V8KtpJZZnUE4umdLBuK15eUZ"
+		sourceURL = "http://catchup-peer:8000"
+		highURL1  = "http://high-1:8000"
+		highURL2  = "http://high-2:8000"
+	)
+
+	high1, high2 := peer.ID("high-1").String(), peer.ID("high-2").String()
+
+	// Six transactions: a coinbase and three spends in subtree 0, two more in subtree 1.
+	txs := transactions.CreateTestTransactionChainWithCount(t, 8)
+
+	first, err := subtreepkg.NewIncompleteTreeByLeafCount(4)
+	require.NoError(t, err)
+	require.NoError(t, first.AddCoinbaseNode())
+	firstNodes := append([]byte{}, subtreepkg.CoinbasePlaceholderHashValue[:]...)
+	firstData := subtreepkg.NewSubtreeData(first)
+	require.NoError(t, firstData.AddTx(txs[0], 0))
+
+	for i := 1; i <= 3; i++ {
+		require.NoError(t, first.AddNode(*txs[i].TxIDChainHash(), uint64(i), uint64(10+i)))
+		firstNodes = append(firstNodes, txs[i].TxIDChainHash()[:]...)
+		require.NoError(t, firstData.AddTx(txs[i], i))
+	}
+
+	firstDataBytes, err := firstData.Serialize()
+	require.NoError(t, err)
+
+	second, err := subtreepkg.NewIncompleteTreeByLeafCount(2)
+	require.NoError(t, err)
+	secondNodes := []byte{}
+	secondData := subtreepkg.NewSubtreeData(second)
+
+	for i := 4; i <= 5; i++ {
+		require.NoError(t, second.AddNode(*txs[i].TxIDChainHash(), uint64(i), uint64(10+i)))
+		secondNodes = append(secondNodes, txs[i].TxIDChainHash()[:]...)
+	}
+
+	for i := 4; i <= 5; i++ {
+		require.NoError(t, secondData.AddTx(txs[i], i-4))
+	}
+
+	secondDataBytes, err := secondData.Serialize()
+	require.NoError(t, err)
+
+	firstHash, secondHash := first.RootHash(), second.RootHash()
+	parent := chainhash.HashH([]byte("source-peer-parent"))
+	merkle := chainhash.HashH([]byte("source-peer-merkle"))
+
+	for _, tc := range []struct {
+		name          string
+		sourceServes  bool
+		wantGonePeers []string
+		wantCharged   []string
+	}{
+		{name: "the catchup peer serves the subtree", sourceServes: true, wantCharged: []string{high1, high2}},
+		{name: "the catchup peer answers 404 too", wantGonePeers: []string{high1, high2, sourceID}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tSettings := test.CreateBaseTestSettings(t)
+			tSettings.BlockValidation.CatchupParallelFetchEnabled = true
+
+			server := &Server{
+				logger:       ulogger.TestLogger{},
+				subtreeStore: memory.New(),
+				settings:     tSettings,
+				// Both advertise a height the catch-up peer is below. Distinct scores fix the order,
+				// so subtree 1 goes to high-1 and high-2 is its only alternative.
+				p2pClient: &subtreeAttributionP2PClient{peers: []*p2p.PeerInfo{
+					{ID: peer.ID("high-1"), DataHubURL: highURL1, Height: 1000, ReputationScore: 60},
+					{ID: peer.ID("high-2"), DataHubURL: highURL2, Height: 1000, ReputationScore: 50},
+				}},
+				activeCatchupCtx: &CatchupContext{},
+			}
+
+			httpmock.ActivateNonDefault(util.HTTPClient())
+			defer httpmock.DeactivateAndReset()
+
+			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree/%s", sourceURL, firstHash.String()), httpmock.NewBytesResponder(http.StatusOK, firstNodes))
+			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree_data/%s", sourceURL, firstHash.String()), httpmock.NewBytesResponder(http.StatusOK, firstDataBytes))
+
+			if tc.sourceServes {
+				httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree/%s", sourceURL, secondHash.String()), httpmock.NewBytesResponder(http.StatusOK, secondNodes))
+				httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree_data/%s", sourceURL, secondHash.String()), httpmock.NewBytesResponder(http.StatusOK, secondDataBytes))
+			} else {
+				httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree/%s", sourceURL, secondHash.String()), httpmock.NewStringResponder(http.StatusNotFound, "not found"))
+			}
+
+			for _, url := range []string{highURL1, highURL2} {
+				httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree/%s", url, secondHash.String()), httpmock.NewStringResponder(http.StatusNotFound, "not found"))
+			}
+
+			block := &model.Block{
+				Header:   &model.BlockHeader{HashPrevBlock: &parent, HashMerkleRoot: &merkle},
+				Height:   100,
+				Subtrees: []*chainhash.Hash{firstHash, secondHash},
+			}
+
+			contributing, _, err := server.fetchSubtreeDataForBlock(context.Background(), block, sourceID, sourceURL)
+
+			counts := httpmock.GetCallCountInfo()
+			require.Equal(t, 1, counts[fmt.Sprintf("GET %s/subtree/%s", highURL1, secondHash.String())], "subtree 1 was assigned to high-1")
+			require.Equal(t, 1, counts[fmt.Sprintf("GET %s/subtree/%s", highURL2, secondHash.String())], "high-2 was the alternative")
+
+			failed := server.activeCatchupCtx.failedPeers
+
+			if tc.sourceServes {
+				require.NoError(t, err)
+				require.Contains(t, contributing, sourceID)
+
+				for _, id := range tc.wantCharged {
+					require.Contains(t, failed, id, "a 404 for data another peer served is the peer's fault")
+				}
+
+				return
+			}
+
+			require.Error(t, err)
+
+			gone := blockDataGoneFrom(err)
+			require.NotNil(t, gone)
+			require.Equal(t, tc.wantGonePeers, gone.askedPeers)
+			require.Empty(t, failed, "a 404 from every peer is pruned data, not a peer fault")
 		})
 	}
 }

@@ -2997,7 +2997,7 @@ func (u *Server) processCatchupChItem(ctx context.Context, c processBlockCatchup
 	if u.skipCatchupWhileDataGone(ctx, c.block.Hash(), c.peerID) {
 		// A peer that never answered 404 may have announced the same block while this item was
 		// queued; its announcement is in the cached alternatives.
-		walk := u.tryCachedCatchupAlternatives(ctx, c.block.Hash(), c.peerID)
+		walk := u.tryCachedCatchupAlternatives(ctx, c.block.Hash(), c.peerID, nil)
 		if walk.localPanic {
 			attemptRecorded = true
 			u.endCatchupCycleOnLocalPanic(c.block.Hash())
@@ -3026,7 +3026,7 @@ func (u *Server) processCatchupChItem(ctx context.Context, c processBlockCatchup
 	if u.policyDeclineAttemptsExhausted(c.block.Hash(), c.peerID) {
 		u.logger.Warnf("[catchup] Block %s from peer %s in cooldown after exhausting local-policy declines (cap %d); trying alternative peers", c.block.Hash().String(), c.peerID, u.settings.BlockValidation.MaxCorruptAttemptsPerBlock)
 
-		walk := u.tryAlternativePeersForCatchup(ctx, c.block, c.peerID)
+		walk := u.tryAlternativePeersForCatchup(ctx, c.block, c.peerID, nil)
 		if walk.localPanic {
 			attemptRecorded = true
 			u.endCatchupCycleOnLocalPanic(c.block.Hash())
@@ -3052,7 +3052,7 @@ func (u *Server) processCatchupChItem(ctx context.Context, c processBlockCatchup
 		u.logger.Warnf("[catchup][%s] peer %s (%s) refused as catchup source (%s), trying alternative peers", c.block.Hash().String(), c.peerID, c.baseURL, reason)
 
 		// Try alternative peers from P2P service instead of just skipping
-		walk := u.tryAlternativePeersForCatchup(ctx, c.block, c.peerID)
+		walk := u.tryAlternativePeersForCatchup(ctx, c.block, c.peerID, nil)
 		if walk.localPanic {
 			attemptRecorded = true
 			u.endCatchupCycleOnLocalPanic(c.block.Hash())
@@ -3094,7 +3094,7 @@ func (u *Server) processCatchupChItem(ctx context.Context, c processBlockCatchup
 			attemptRecorded = true
 			stopped := u.stopCatchupForGoneData(ctx, gone)
 
-			walk := u.tryCachedCatchupAlternatives(ctx, c.block.Hash(), c.peerID)
+			walk := u.tryCachedCatchupAlternatives(ctx, c.block.Hash(), c.peerID, gone.askedPeers)
 			if walk.localPanic {
 				u.endCatchupCycleOnLocalPanic(c.block.Hash())
 
@@ -3280,7 +3280,7 @@ func (u *Server) processCatchupChItem(ctx context.Context, c processBlockCatchup
 		blockHash := c.block.Hash()
 
 		// First, try intelligent peer selection from P2P service
-		walk := u.tryAlternativePeersForCatchup(ctx, c.block, c.peerID)
+		walk := u.tryAlternativePeersForCatchup(ctx, c.block, c.peerID, nil)
 		if walk.succeeded {
 			// Recovered via an alternative peer — reset the attempt counter.
 			u.clearCatchupAttempts(blockHash)
@@ -3297,7 +3297,7 @@ func (u *Server) processCatchupChItem(ctx context.Context, c processBlockCatchup
 		}
 
 		// If P2P service peers didn't work, fall back to cached alternatives
-		cached := u.tryCachedCatchupAlternatives(ctx, blockHash, c.peerID)
+		cached := u.tryCachedCatchupAlternatives(ctx, blockHash, c.peerID, walk.answered404)
 		if cached.localPanic {
 			attemptRecorded = true
 			u.endCatchupCycleOnLocalPanic(blockHash)

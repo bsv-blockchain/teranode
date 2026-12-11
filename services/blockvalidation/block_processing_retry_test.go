@@ -489,6 +489,7 @@ func TestProcessCatchupChItem(t *testing.T) {
 		require.Nil(t, u.processBlockNotify.Get(*first.Hash()))
 		mockBC.AssertNotCalled(t, "ReportPeerFailure", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 		require.InDelta(t, 1, testutil.ToFloat64(prometheusCatchupBlockDataGone), 0)
+		require.Nil(t, u.blockCatchupAttempts.Get(*first.Hash()), "a cycle that recorded a stop stays out of the cap")
 
 		second := namedBlock("target-2")
 		u.processBlockNotify.Set(*second.Hash(), true, ttlcache.DefaultTTL)
@@ -555,7 +556,7 @@ func TestProcessCatchupChItem(t *testing.T) {
 	})
 
 	// A refused or failed primary hands the block to alternative peers, through two loops. Either
-	// one that meets gone data must stop catchup there, not walk on and retry.
+	// one that meets gone data records the stop and skips the peers the verdict named.
 	for _, route := range []string{"a P2P-selected peer", "a cached alternative"} {
 		t.Run("data gone found by "+route+" stops catchup", func(t *testing.T) {
 			tip := namedBlock("stuck-tip-" + route)
@@ -592,6 +593,7 @@ func TestProcessCatchupChItem(t *testing.T) {
 			require.Equal(t, 2, calls, "the primary, then the one alternative that found the data gone")
 			require.NotNil(t, u.blockDataGone)
 			require.Equal(t, gone.blockHash, u.blockDataGone.blockHash)
+			require.Nil(t, u.blockCatchupAttempts.Get(*b.Hash()), "a cycle that recorded a stop stays out of the cap")
 		})
 
 		t.Run("a no-progress catchup through "+route+" keeps the stop", func(t *testing.T) {
@@ -815,13 +817,14 @@ func TestProcessCatchupChItem(t *testing.T) {
 			{ID: peer.ID("p2p-2"), DataHubURL: "http://p2p-2:8000", Height: 1000, ReputationScore: 50},
 		}}
 
-		namesOthers := map[string]string{p1: p2, "cached-1": "cached-2"}
+		// The P2P walk's verdict names a cached source too, so the cached walk starts past it.
+		namesOthers := map[string][]string{p1: {p2, "cached-1"}, "cached-2": {"cached-3"}}
 
 		var asked []string
 		u.catchupFunc = func(_ context.Context, _ *model.Block, peerID, _ string) error {
 			asked = append(asked, peerID)
-			if other, ok := namesOthers[peerID]; ok {
-				return dataGoneChain(&blockDataGone{blockHash: chainhash.HashH([]byte("gone-no-stop")), parentHash: chainhash.HashH([]byte("not-the-tip")), height: 417, peers: 2, askedPeers: []string{peerID, other}})
+			if others, ok := namesOthers[peerID]; ok {
+				return dataGoneChain(&blockDataGone{blockHash: chainhash.HashH([]byte("gone-no-stop")), parentHash: chainhash.HashH([]byte("not-the-tip")), height: 417, peers: 1 + len(others), askedPeers: append([]string{peerID}, others...)})
 			}
 
 			return errors.ErrBlockIncomplete
@@ -831,11 +834,39 @@ func TestProcessCatchupChItem(t *testing.T) {
 		u.catchupAlternatives.Set(*b.Hash(), []processBlockCatchup{
 			{block: b, peerID: "cached-1", baseURL: "http://cached-1"},
 			{block: b, peerID: "cached-2", baseURL: "http://cached-2"},
+			{block: b, peerID: "cached-3", baseURL: "http://cached-3"},
 		}, ttlcache.DefaultTTL)
 
 		u.processCatchupChItem(ctx, processBlockCatchup{block: b, peerID: "primary", baseURL: "http://primary"})
 
-		require.Equal(t, []string{"primary", p1, "cached-1"}, asked)
+		require.Equal(t, []string{"primary", p1, "cached-2"}, asked)
+	})
+
+	t.Run("the cached walk skips the peers the primary's gone verdict named when no stop is recorded", func(t *testing.T) {
+		u, _ := newServer(3, nil)
+		mockBC := u.blockchainClient.(*blockchain.Mock)
+		mockBC.On("GetBestBlockHeader", mock.Anything).Return(namedBlock("tip-primary-no-stop").Header, &model.BlockHeaderMeta{Height: 500}, nil)
+
+		var asked []string
+		u.catchupFunc = func(_ context.Context, _ *model.Block, peerID, _ string) error {
+			asked = append(asked, peerID)
+			if peerID == "primary" {
+				return dataGoneChain(&blockDataGone{blockHash: chainhash.HashH([]byte("gone-primary-no-stop")), parentHash: chainhash.HashH([]byte("not-the-tip")), height: 417, peers: 2, askedPeers: []string{"primary", "cached-1"}})
+			}
+
+			return errors.ErrBlockIncomplete
+		}
+
+		b := namedBlock("target-primary-no-stop")
+		u.catchupAlternatives.Set(*b.Hash(), []processBlockCatchup{
+			{block: b, peerID: "cached-1", baseURL: "http://cached-1"},
+			{block: b, peerID: "cached-2", baseURL: "http://cached-2"},
+		}, ttlcache.DefaultTTL)
+
+		u.processCatchupChItem(ctx, processBlockCatchup{block: b, peerID: "primary", baseURL: "http://primary"})
+
+		require.Nil(t, u.blockDataGone, "the tip is not the gone block's parent")
+		require.Equal(t, []string{"primary", "cached-2"}, asked)
 	})
 
 	// While the stop holds, a skipped announcement walks the cached sources. One that fails counts
@@ -913,7 +944,7 @@ func TestProcessCatchupChItem(t *testing.T) {
 		require.Equal(t, nextRecheck, u.blockDataGone.recheckAt, "a later verdict in the same stop keeps the new deadline")
 	})
 
-	t.Run("a recheck that ends without a verdict lets no later run postpone the next one", func(t *testing.T) {
+	t.Run("a recheck that ends without a verdict waits a full interval before the next one", func(t *testing.T) {
 		tip := namedBlock("tip-recheck-no-verdict")
 		u, _ := newServer(3, errors.ErrBlockIncomplete)
 		mockBC := u.blockchainClient.(*blockchain.Mock)
@@ -926,8 +957,12 @@ func TestProcessCatchupChItem(t *testing.T) {
 		u.processCatchupChItem(ctx, item(namedBlock("recheck-target")))
 		require.False(t, u.blockDataGone.recheckAdmitted, "the admission ends with its item")
 
+		nextRecheck := u.blockDataGone.recheckAt
+		require.True(t, nextRecheck.After(time.Now()), "the recheck used up an interval")
+		require.True(t, u.skipCatchupWhileDataGone(ctx, &goneHash, "first"), "a peer that answered 404 is skipped again until the next recheck")
+
 		u.stopCatchupForGoneData(ctx, &blockDataGone{blockHash: goneHash, parentHash: *tip.Hash(), height: 417, peers: 1, askedPeers: []string{"later"}})
-		require.Equal(t, pastDue, u.blockDataGone.recheckAt, "a later run's verdict must not postpone the recheck")
+		require.Equal(t, nextRecheck, u.blockDataGone.recheckAt, "a later run's verdict must not postpone the recheck")
 	})
 
 	t.Run("data gone ends when the tip moves", func(t *testing.T) {

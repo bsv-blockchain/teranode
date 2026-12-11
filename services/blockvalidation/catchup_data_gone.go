@@ -32,11 +32,13 @@ type blockDataGone struct {
 	subtreeHash chainhash.Hash
 	peers       int
 	// askedPeers holds every peer that answered 404 for the block. Only they are skipped while the
-	// stop holds, so a peer that claims a higher height than honest peers cannot silence them.
+	// stop holds. The subtree fetch asks the catch-up run's own peer before a verdict, so a peer
+	// that claims a higher height than an honest one cannot silence it.
 	askedPeers []string
 	recheckAt  time.Time
 	// recheckAdmitted is set when a catchup item runs because the recheck is due. Only a verdict
-	// from that item sets a new recheckAt; processCatchupChItem clears the mark when the item ends.
+	// from that item sets a new recheckAt. An item that ends without one gets a new recheckAt from
+	// endRecheckAdmission, so each recheck uses up an interval.
 	recheckAdmitted bool
 }
 
@@ -221,7 +223,9 @@ func (u *Server) skipCatchupWhileDataGone(ctx context.Context, target *chainhash
 }
 
 // endRecheckAdmission clears the mark the skip gate set when it admitted an item as the due
-// recheck, so an item that ends without a verdict cannot pass the mark to a later one.
+// recheck. The mark is still set only when the item ended without a gone verdict; the next recheck
+// then waits a full interval, so the mark cannot pass to a later item and the stop does not admit
+// every later request.
 func (u *Server) endRecheckAdmission() {
 	u.blockDataGoneMu.Lock()
 	defer u.blockDataGoneMu.Unlock()
@@ -229,6 +233,7 @@ func (u *Server) endRecheckAdmission() {
 	if u.blockDataGone != nil && u.blockDataGone.recheckAdmitted {
 		ended := *u.blockDataGone
 		ended.recheckAdmitted = false
+		ended.recheckAt = time.Now().Add(blockDataGoneRecheckInterval)
 		u.blockDataGone = &ended
 	}
 }

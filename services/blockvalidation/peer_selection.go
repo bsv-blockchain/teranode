@@ -109,13 +109,17 @@ type catchupWalk struct {
 	goneStop bool
 	// failed is true when a source failed some other way and was charged.
 	failed bool
+	// answered404 holds the peers named by the gone verdicts the walk was given or met, so they
+	// are skipped even when no stop was recorded.
+	answered404 []string
 }
 
 // tryAlternativePeersForCatchup attempts catchup with alternative peers from the P2P service.
 // It skips the excludePeerID, any peers marked as malicious, and peers that answered 404 for a
-// block whose data is gone. A gone verdict records the stop and moves on to the next peer.
-func (u *Server) tryAlternativePeersForCatchup(ctx context.Context, block *model.Block, excludePeerID string) catchupWalk {
-	var walk catchupWalk
+// block whose data is gone, including the peers in skip. A gone verdict records the stop and moves
+// on to the next peer.
+func (u *Server) tryAlternativePeersForCatchup(ctx context.Context, block *model.Block, excludePeerID string, skip []string) catchupWalk {
+	walk := catchupWalk{answered404: slices.Clone(skip)}
 
 	blockHash := block.Hash()
 	bestPeers, peerErr := u.selectBestPeersForCatchup(ctx, block.Height)
@@ -135,10 +139,6 @@ func (u *Server) tryAlternativePeersForCatchup(ctx context.Context, block *model
 
 	u.logger.Infof("[catchup] Trying %d alternative peers for block %s", len(bestPeers), blockHash.String())
 
-	// answered404 holds the peers a gone verdict in this walk named, so they are skipped even when
-	// no stop was recorded.
-	var answered404 []string
-
 	for _, bestPeer := range bestPeers {
 		if bestPeer.ID == excludePeerID {
 			continue
@@ -149,7 +149,7 @@ func (u *Server) tryAlternativePeersForCatchup(ctx context.Context, block *model
 			continue
 		}
 
-		if u.peerAnsweredDataGone(bestPeer.ID) || slices.Contains(answered404, bestPeer.ID) {
+		if u.peerAnsweredDataGone(bestPeer.ID) || slices.Contains(walk.answered404, bestPeer.ID) {
 			continue
 		}
 
@@ -180,7 +180,7 @@ func (u *Server) tryAlternativePeersForCatchup(ctx context.Context, block *model
 		// peers at or above the target's height, a wider set than the subtree lookup asked.
 		if gone := blockDataGoneFrom(altErr); gone != nil {
 			walk.goneStop = u.stopCatchupForGoneData(ctx, gone) || walk.goneStop
-			answered404 = append(answered404, gone.askedPeers...)
+			walk.answered404 = append(walk.answered404, gone.askedPeers...)
 
 			continue
 		}
@@ -196,11 +196,11 @@ func (u *Server) tryAlternativePeersForCatchup(ctx context.Context, block *model
 
 // tryCachedCatchupAlternatives runs catchup for blockHash with each cached alternative source in
 // turn, skipping excludePeerID, peers marked malicious, and peers that answered 404 for a block
-// whose data is gone. A gone verdict records the stop and moves on to the next source. A local
+// whose data is gone, including the peers in skip. A gone verdict records the stop and moves on to the next source. A local
 // panic, a catchup already in progress or an FSM refusal ends the walk; the last two charge no
 // peer, as on the primary path.
-func (u *Server) tryCachedCatchupAlternatives(ctx context.Context, blockHash *chainhash.Hash, excludePeerID string) catchupWalk {
-	var walk catchupWalk
+func (u *Server) tryCachedCatchupAlternatives(ctx context.Context, blockHash *chainhash.Hash, excludePeerID string, skip []string) catchupWalk {
+	walk := catchupWalk{answered404: slices.Clone(skip)}
 
 	alternatives := u.catchupAlternatives.Get(*blockHash)
 	if alternatives == nil || alternatives.Value() == nil {
@@ -210,10 +210,6 @@ func (u *Server) tryCachedCatchupAlternatives(ctx context.Context, blockHash *ch
 
 	altList := alternatives.Value()
 	u.logger.Infof("[catchup] Trying %d cached alternative sources for block %s", len(altList), blockHash.String())
-
-	// answered404 holds the peers a gone verdict in this walk named, so they are skipped even when
-	// no stop was recorded.
-	var answered404 []string
 
 	for _, alt := range altList {
 		// Skip the same peer that just failed
@@ -228,7 +224,7 @@ func (u *Server) tryCachedCatchupAlternatives(ctx context.Context, blockHash *ch
 			continue
 		}
 
-		if u.peerAnsweredDataGone(alt.peerID) || slices.Contains(answered404, alt.peerID) {
+		if u.peerAnsweredDataGone(alt.peerID) || slices.Contains(walk.answered404, alt.peerID) {
 			continue
 		}
 
@@ -252,7 +248,7 @@ func (u *Server) tryCachedCatchupAlternatives(ctx context.Context, blockHash *ch
 			// Every peer this run asked answered 404. Record the stop, which adds those peers to
 			// the skipped list, add no charge, and try the next alternative.
 			walk.goneStop = u.stopCatchupForGoneData(ctx, gone) || walk.goneStop
-			answered404 = append(answered404, gone.askedPeers...)
+			walk.answered404 = append(walk.answered404, gone.askedPeers...)
 
 			continue
 		}
