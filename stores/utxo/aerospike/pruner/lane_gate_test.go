@@ -392,8 +392,6 @@ func TestLaneGateCountsThePushBacksOfAnAbandonedChunk(t *testing.T) {
 	require.Equal(t, failed+1, lanePushbacks(t, lanereader.ReasonSpenderShallow, lanereader.PushbackFailed))
 }
 
-// A pass cancelled while a kept parent's pages are raised sends no further page batch and no master
-// write: the parent counts failed and its master stays due for the next pass.
 // laneBatch sends nothing once the pass is cancelled, leaving each record without an answer, which
 // every caller counts as a failed batch; with no context (shadow) or a live one it sends.
 func TestLaneBatchSendsNothingOnceCancelled(t *testing.T) {
@@ -437,6 +435,8 @@ func TestLaneBatchSendsNothingOnceCancelled(t *testing.T) {
 	}
 }
 
+// A pass cancelled while a kept parent's pages are raised sends no further page batch and no master
+// write: the parent counts failed and its master stays due for the next pass.
 func TestLaneGateStopsPushingBackOnceCancelled(t *testing.T) {
 	// pages is the kept parent's page count; sent the page writes the cancelled pass still sends.
 	for _, c := range []struct {

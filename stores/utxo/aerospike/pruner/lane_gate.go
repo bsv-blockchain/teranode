@@ -209,11 +209,13 @@ func (l *laneShadow) finish() {
 	l.checkUnminedSlots(l.slots)
 }
 
-// laneBatch sends one batch of the lane rule's reads or writes with send; every batch of a gated
-// chunk goes through it. No lane-rule batch starts after the pass is cancelled, and a batch in
-// flight runs to its timeout. A batch not sent returns ctx's error and leaves each record without
-// an answer (NO_RESPONSE), which its caller counts as it counts a failed batch. ctx is nil at shadow,
-// where every batch is sent.
+// laneBatch sends one batch of the lane rule's reads or writes with send: the gated chunk's page
+// reads, slot-check reads, page raises and master write. It checks ctx just before the send, and
+// sends nothing once that check sees the pass cancelled; a batch already sent, or one whose send
+// races the cancellation past the check, runs to its timeout. A batch not sent returns ctx's error
+// and leaves each record without an answer (NO_RESPONSE), which its caller counts as a failed batch.
+// ctx is nil at shadow, where every batch is sent. The owed-slot moves after the slot checks are not
+// sent here: they run under the service's context with their own bound (moveOwed).
 func (l *laneShadow) laneBatch(ctx context.Context, records []aerospike.BatchRecordIfc, send func([]aerospike.BatchRecordIfc) error) error {
 	if ctx != nil && ctx.Err() != nil {
 		return ctx.Err()
@@ -243,7 +245,7 @@ func (l *laneShadow) laneBatch(ctx context.Context, records []aerospike.BatchRec
 //
 // A parent whose step 1 failed keeps its master due and is judged again next pass. Nothing is
 // written on a dry run (pruner_skipDeletions), which counts the parents would_push, cancelled or
-// not. Every batch goes through laneBatch, so a cancelled pass sends none after it ends: a parent
+// not. Its batches go through laneBatch, which sends none once it sees the pass cancelled: a parent
 // whose page or master batch was not sent counts failed and its master stays due.
 func (l *laneShadow) pushBack() {
 	if len(l.pushes) == 0 {
