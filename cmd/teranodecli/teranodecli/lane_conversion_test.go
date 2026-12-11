@@ -524,16 +524,27 @@ func TestRunLaneConversionRefusesAManifestThatAssignsPositions(t *testing.T) {
 	chain, tip, err := audit.WalkMainChain(c.ctx, c.chain, 0)
 	require.NoError(t, err)
 
-	m, err := backfill.CreateManifest(filepath.Join(c.dir, "m"), backfill.Header{Segment: 1, First: lane.BackfillFirstPosition, SourceTipBlockID: chain.Blocks[len(chain.Blocks)-1].ID, SourceTipHash: tip.Hash})
-	require.NoError(t, err)
+	header := backfill.Header{Segment: 1, First: lane.BackfillFirstPosition, SourceTipBlockID: chain.Blocks[len(chain.Blocks)-1].ID, SourceTipHash: tip.Hash}
 
-	_, err = m.AppendBlock(c.first, 1, []chainhash.Hash{{7}})
-	require.NoError(t, err)
-	require.NoError(t, m.Close())
+	for name, assign := range map[string]func(*backfill.Manifest) error{
+		"a block": func(m *backfill.Manifest) error {
+			_, err := m.AppendBlock(c.first, 1, []chainhash.Hash{{7}})
+			return err
+		},
+		"a suffix only": func(m *backfill.Manifest) error {
+			_, err := m.AppendSuffix([]chainhash.Hash{{8}})
+			return err
+		},
+	} {
+		m, err := backfill.CreateManifest(filepath.Join(c.dir, name), header)
+		require.NoError(t, err)
+		require.NoError(t, assign(m), name)
+		require.NoError(t, m.Close())
 
-	out, err := c.run(c.chain, c.scan(), "m", false)
-	require.ErrorContains(t, err, "assigns positions", out)
-	require.Empty(t, c.segments())
+		out, err := c.run(c.chain, c.scan(), name, false)
+		require.ErrorContains(t, err, "assigns positions", "%s: %s", name, out)
+		require.Empty(t, c.segments(), name)
+	}
 }
 
 // A block stored during the scan means teranode is running: nothing is recorded.
@@ -574,6 +585,17 @@ func TestWholeStoreAuditFlags(t *testing.T) {
 
 	defaults := registerLaneAuditFlags(flag.NewFlagSet("audit", flag.ContinueOnError))
 	require.Equal(t, *defaults.tables, *f.tables)
+}
+
+func TestLaneConversionIsDispatched(t *testing.T) {
+	if startCLIChild() {
+		return
+	}
+
+	out, err := runCLIChild("TestLaneConversionIsDispatched", laneConversionCommand, "--help")
+	require.NoError(t, err, out)
+	require.Contains(t, out, "Usage of "+laneConversionCommand)
+	require.Contains(t, out, "Records the historical lane conversion")
 }
 
 // The command needs a manifest unless it only counts, and takes no arguments.

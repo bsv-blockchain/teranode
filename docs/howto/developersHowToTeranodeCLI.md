@@ -326,7 +326,7 @@ Record the historical lane conversion complete for a store synced at `utxostore_
 SETTINGS_CONTEXT=dev.[YOUR_CONTEXT] ./teranode-cli convert-lane-history --manifest <path> [--dry-run]
 ```
 
-Stop every teranode process first. It runs the `audit-lane-coverage` scan over the whole store and, when the store has no gap, records an empty conversion segment at the best block; a run that fails part way continues when run again. At `off`, a process that creates records, the seeder and seedimport refuse to start while the conversion is complete; `--reopen` records an empty, unfinished segment so they may start. `--help` has the full rules.
+Stop every teranode process first. It runs the `audit-lane-coverage` scan over the whole store and, when the store has no gap, records an empty conversion segment at the best block; a run that fails part way continues when run again. At `off`, a process that creates records, a seeder run that imports UTXOs (any run without `-skipUTXOs`) and seedimport refuse to start while the conversion is complete; `--reopen` records an empty, unfinished segment so they may start. `--help` has the full rules.
 
 #### Free Spent Output
 

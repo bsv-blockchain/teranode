@@ -490,8 +490,8 @@ store synced at shadow, where every record already holds its lane position: it r
 block. A store with gaps is listed and nothing is recorded. Stop every teranode process first. A run
 that fails part way continues from what it recorded when run again.
 
-At `off`, a process that creates records, the seeder and seedimport refuse to start while the
-conversion is complete. `--reopen` records an empty, unfinished segment above the complete one, so
+At `off`, a process that creates records, a seeder run that imports UTXOs (any run without
+`-skipUTXOs`) and seedimport refuse to start while the conversion is complete. `--reopen` records an empty, unfinished segment above the complete one, so
 they may start; shadow is then not strict until a run without `--reopen` completes a segment again.
 
 Options:
