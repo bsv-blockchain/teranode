@@ -700,6 +700,42 @@ func TestNettedListWrite(t *testing.T) {
 		requireUnspent(t, store, parent, 0)
 	})
 
+	// Lists that overlap on a record created again can both claim on it, each its own outputs.
+	t.Run("a second claim write keeps the first one's spend heights and lane positions", func(t *testing.T) {
+		client, store := newNettedStore(t)
+		ctx := context.Background()
+
+		const height = 1500
+
+		w := tests.BuildMultiWorkload(t, 0x07, 1, 1)
+		w.StoreRoots(t, store, height-1)
+
+		parent := w.Txs[0]
+		first, second := nettedSpendOutput(t, parent, 1), nettedSpendOutput(t, parent, 0)
+		firstLane, secondLane := lane.Pack(1, 7), lane.Pack(2, 9)
+
+		_, err := store.CreateUnfinished(ctx, parent, height)
+		require.NoError(t, err)
+
+		errs := store.WriteClaims(ctx, []*bt.Tx{parent}, [][]utxostore.PrefilledSpend{{
+			{Vout: 1, SpendingData: spend.NewSpendingData(first.TxIDChainHash(), 0), SpenderLanePosition: firstLane},
+		}}, height, false)
+		require.NoError(t, errs[0])
+
+		errs = store.WriteClaims(ctx, []*bt.Tx{parent}, [][]utxostore.PrefilledSpend{{
+			{Vout: 0, SpendingData: spend.NewSpendingData(second.TxIDChainHash(), 0), SpenderLanePosition: secondLane},
+		}}, height+1, false)
+		require.NoError(t, errs[0])
+
+		raw := readRaw(t, client, store, parent.TxIDChainHash())
+		require.GreaterOrEqual(t, len(raw.SpendHeights), 8)
+		require.GreaterOrEqual(t, len(raw.LaneSlots), 16)
+		require.Equal(t, uint32(height+1), binary.LittleEndian.Uint32(raw.SpendHeights[0:]))
+		require.Equal(t, uint32(height), binary.LittleEndian.Uint32(raw.SpendHeights[4:]), "the first claim's height was overwritten")
+		require.Equal(t, secondLane, binary.LittleEndian.Uint64(raw.LaneSlots[0:]))
+		require.Equal(t, firstLane, binary.LittleEndian.Uint64(raw.LaneSlots[8:]), "the first claim's lane position was overwritten")
+	})
+
 	t.Run("a found record a release deletes before its finish has the repeat's spends given back", func(t *testing.T) {
 		client, store := newNettedStore(t)
 

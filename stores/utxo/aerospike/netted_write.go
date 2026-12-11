@@ -244,24 +244,31 @@ func (s *Store) claimOps(parent *bt.Tx, claims []utxo.PrefilledSpend, blockHeigh
 
 	ops = append(ops, aerospike.AddOp(aerospike.NewBin(fields.SpentUtxos.String(), len(claims))))
 
+	// Each claimed output's height and lane position is set at its own offset, the bins grown to cover
+	// it, as a spend sets its height: another write's claims on this record keep theirs.
 	if maxSpent >= 0 {
-		heights := make([]byte, (maxSpent+1)*4)
-		for _, c := range claims {
-			binary.LittleEndian.PutUint32(heights[int(c.Vout)*4:], blockHeight)
-		}
+		height := make([]byte, spendHeightSize)
+		binary.LittleEndian.PutUint32(height, blockHeight)
 
-		ops = append(ops, aerospike.PutOp(aerospike.NewBin(fields.SpendHeights.String(), heights)))
+		ops = append(ops, aerospike.BitResizeOp(aerospike.NewBitPolicy(aerospike.BitWriteFlagsNoFail), fields.SpendHeights.String(),
+			(maxSpent+1)*spendHeightSize, aerospike.BitResizeFlagsGrowOnly))
+
+		for _, c := range claims {
+			ops = append(ops, aerospike.BitSetOp(aerospike.DefaultBitPolicy(), fields.SpendHeights.String(),
+				int(c.Vout)*spendHeightSize*8, spendHeightSize*8, height))
+		}
 	}
 
 	if maxLane >= 0 {
-		slots := make([]byte, (maxLane+1)*8)
+		ops = append(ops, aerospike.BitResizeOp(aerospike.NewBitPolicy(aerospike.BitWriteFlagsNoFail), fields.SpendingLanePositions.String(),
+			(maxLane+1)*slotLanePositionSize, aerospike.BitResizeFlagsGrowOnly))
+
 		for _, c := range claims {
 			if c.SpenderLanePosition != lane.None {
-				binary.LittleEndian.PutUint64(slots[int(c.Vout)*8:], c.SpenderLanePosition)
+				ops = append(ops, aerospike.BitSetOp(aerospike.DefaultBitPolicy(), fields.SpendingLanePositions.String(),
+					int(c.Vout)*slotLanePositionSize*8, slotLanePositionSize*8, slotLaneBytes(c.SpenderLanePosition)))
 			}
 		}
-
-		ops = append(ops, aerospike.PutOp(aerospike.NewBin(fields.SpendingLanePositions.String(), slots)))
 	}
 
 	return ops, key, unspent, nil
