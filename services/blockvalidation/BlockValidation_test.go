@@ -64,6 +64,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/expiringmap"
 	"github.com/bsv-blockchain/teranode/util/kafka"
+	kafkamessage "github.com/bsv-blockchain/teranode/util/kafka/kafka_message"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/test/fault"
 	"github.com/jarcoal/httpmock"
@@ -71,6 +72,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
 
 var (
@@ -5419,7 +5421,7 @@ func TestBlockValidation_FloaterPersistedInvalidWhenCaughtUp(t *testing.T) {
 		wantReason []string
 		// hangLabelRead holds the label's read of the child's record past the label's deadline. Its
 		// configured timeout is longer than the caller's deadline, so it gets half the caller's time.
-		// The row must already be stored invalid when that read starts.
+		// The row must already be stored invalid, and announced, when that read starts.
 		hangLabelRead bool
 	}{
 		{name: "parent gone, child never mined", wantReason: []string{"missing parent", "not in the UTXO store"}},
@@ -5553,6 +5555,8 @@ func floaterPersistedInvalidWhenCaughtUp(t *testing.T, minedIn string, wantReaso
 
 	var validationStore utxostore.Store = utxoStore
 
+	producer := &capturingInvalidBlockProducer{}
+
 	validateCtx := context.Background()
 
 	storedBeforeLabel := false
@@ -5563,7 +5567,7 @@ func floaterPersistedInvalidWhenCaughtUp(t *testing.T, minedIn string, wantReaso
 
 		validationStore = hangingBlockIDsStore{Store: utxoStore, hash: *childTx.TxIDChainHash(), release: release, onHang: func() {
 			_, hangMeta, hangErr := blockchainClient.GetBlockHeader(context.Background(), block.Header.Hash())
-			storedBeforeLabel = hangErr == nil && hangMeta.Invalid
+			storedBeforeLabel = hangErr == nil && hangMeta.Invalid && len(producer.messages()) == 1
 		}}
 
 		var cancelValidate context.CancelFunc
@@ -5573,6 +5577,7 @@ func floaterPersistedInvalidWhenCaughtUp(t *testing.T, minedIn string, wantReaso
 
 	blockValidation := NewBlockValidation(ctx, ulogger.TestLogger{}, tSettings, blockchainClient, subtreeStore, txStore, validationStore, nil, subtreeValidationClient)
 	blockValidation.floaterLabelTimeout = time.Minute
+	blockValidation.invalidBlockKafkaProducer = producer
 
 	err = blockValidation.ValidateBlock(validateCtx, block, "http://localhost")
 	require.Error(t, err)
@@ -5599,8 +5604,17 @@ func floaterPersistedInvalidWhenCaughtUp(t *testing.T, minedIn string, wantReaso
 	require.True(t, storedMeta.Invalid, "the stored block must be marked invalid")
 
 	if hangLabelRead {
-		require.True(t, storedBeforeLabel, "the verdict must be stored before the label's reads start")
+		require.True(t, storedBeforeLabel, "the verdict must be stored and announced before the label's reads start")
 	}
+
+	// The announcement carries the label the error alone gives; only the log and the error say repeat.
+	msgs := producer.messages()
+	require.Len(t, msgs, 1, "exactly one invalid-block message must be published")
+
+	var msg kafkamessage.KafkaInvalidBlockTopicMessage
+	require.NoError(t, proto.Unmarshal(msgs[0], &msg))
+	require.Equal(t, block.Hash().String(), msg.GetBlockHash())
+	require.True(t, strings.HasPrefix(msg.GetReason(), "missing parent: "), "announced reason: %s", msg.GetReason())
 }
 
 // failingGetUtxoStore fails every Get, as a store that cannot be read does.

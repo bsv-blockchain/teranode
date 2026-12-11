@@ -3492,10 +3492,10 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 				//     parent can be a coinbase block assembly deleted, so retry likewise.
 				if errors.Is(err, errors.ErrBlockIncomplete) {
 					if u.isCaughtUp(ctx) && u.missingParentIsTheBlocks(ctx, block, blockAssemblyBefore) {
-						// The block is stored invalid and announced, with the label the error alone
-						// gives, before the label's store reads run. A slow read or a stop during it
-						// cannot delay the verdict or separate the row from its announcement. The
-						// label the reads give goes to the log and the returned error.
+						// The block is stored invalid and its notification queued, with the label the
+						// error alone gives, before the label's store reads run, so those reads add no
+						// time between the two. Under IsRevalidation nothing is stored here. The label
+						// the reads give goes to the log and the returned error.
 						if !opts.IsRevalidation {
 							if refused := u.storeInvalidBlock(ctx, block, opts.PeerID, baseURL, parentStateReason(err)+": "+err.Error()); refused != nil {
 								return refused
