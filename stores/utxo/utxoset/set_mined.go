@@ -9,6 +9,7 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/jackc/pgx/v5"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -43,8 +44,9 @@ import (
 // whole partition.
 //
 // It returns each row it wrote with whether the payload it copied carried the locked bit ($7).
-// A transaction a block contains must not stay locked, so the mine releases that lock next, and
-// only for the transactions this says were locked or that the insert wrote no row for.
+// A transaction a block contains must not stay locked, so the mine releases that lock next. It
+// skips a transaction only when this says its row was copied unlocked and the marker clear,
+// which re-reads the identity row under its row lock, finds it unlocked too (recordMined).
 const recordMinedSQL = `
 INSERT INTO tx_mined (txid, mined_height, block_id, subtree_idx, created_height,
                       size_in_bytes, fee, tx_inpoints, locktime, created_at, flags)
@@ -101,12 +103,17 @@ func (s *Store) recordMinedForm() string {
 //
 // A row whose marker is already clear is not written, so a second block containing the same
 // transactions, a competing block at the same height, locks none of their identity rows.
+//
+// It returns each row it cleared with whether that row is locked ($3). An update waits for a
+// writer still holding the row and then reads the row that writer committed, so a lock set
+// while the mine runs is seen here even when the insert read the row before it.
 const clearMarkerSQL = `
 UPDATE tx_ident i
    SET off_chain_since = NULL
  WHERE i.leaf = $1::smallint
    AND i.txid = ANY($2::bytea[])
-   AND i.off_chain_since IS NOT NULL`
+   AND i.off_chain_since IS NOT NULL
+RETURNING i.txid, (i.flags & $3::smallint) <> 0`
 
 // releaseIdentLockSQL clears the locked bit of every listed identity row that still has it, and
 // returns the transactions it released. Same key shape as clearMarkerSQL. A row already
@@ -213,9 +220,26 @@ func (s *Store) insertMined(ctx context.Context, q querier, g leafBatch, info ut
 	if err != nil {
 		return nil, errors.NewStorageError("[utxoset][SetMinedMulti] record mined", err)
 	}
+
+	return scanLockedRows(rows, len(g.txids), "record mined")
+}
+
+// clearMarker clears one leaf group's unmined markers and returns each row it cleared with
+// whether that row is locked (clearMarkerSQL).
+func clearMarker(ctx context.Context, q querier, g leafBatch) ([]minedCopy, error) {
+	rows, err := q.Query(ctx, clearMarkerSQL, g.leaf, g.txids, FlagLocked)
+	if err != nil {
+		return nil, errors.NewStorageError("[utxoset][SetMinedMulti] clear marker", err)
+	}
+
+	return scanLockedRows(rows, len(g.txids), "clear marker")
+}
+
+// scanLockedRows reads the (txid, locked) rows of insertMined and clearMarker, and closes them.
+func scanLockedRows(rows pgx.Rows, capacity int, what string) ([]minedCopy, error) {
 	defer rows.Close()
 
-	copied := make([]minedCopy, 0, len(g.txids))
+	out := make([]minedCopy, 0, capacity)
 
 	for rows.Next() {
 		var (
@@ -224,17 +248,17 @@ func (s *Store) insertMined(ctx context.Context, q querier, g leafBatch, info ut
 		)
 
 		if err := rows.Scan(&txid, &locked); err != nil {
-			return nil, errors.NewStorageError("[utxoset][SetMinedMulti] record mined", err)
+			return nil, errors.NewStorageError("[utxoset][SetMinedMulti] %s", what, err)
 		}
 
-		copied = append(copied, minedCopy{txid: chainhash.Hash(txid), locked: locked})
+		out = append(out, minedCopy{txid: chainhash.Hash(txid), locked: locked})
 	}
 
 	if err := rows.Err(); err != nil {
-		return nil, errors.NewStorageError("[utxoset][SetMinedMulti] record mined", err)
+		return nil, errors.NewStorageError("[utxoset][SetMinedMulti] %s", what, err)
 	}
 
-	return copied, nil
+	return out, nil
 }
 
 // releaseUTXOLocks clears the locked bit on the UTXOs of the transactions releaseLocksOnMine
@@ -510,7 +534,8 @@ func (s *Store) answerMinedLongAgo(ctx context.Context, missing []chainhash.Hash
 //     one fails already left, which each caller already recovers from, and a retry inserts no
 //     containment row twice. Each leaf takes the fence lock and reads the fence in its own
 //     transaction, and a call of several leaves also holds the lock for the whole call
-//     (holdFence), so the fence cannot rise between two leaves' commits.
+//     (holdFence), so while the holder's session lasts the fence cannot rise between two
+//     leaves' commits.
 func (s *Store) recordMinedByLeaf(ctx context.Context, txids [][]byte, info utxo.MinedBlockInfo, floor int32,
 	wantLanes bool) (map[chainhash.Hash][]uint32, map[chainhash.Hash]uint64, map[chainhash.Hash]struct{}, error) {
 	type leafResult struct {
@@ -531,9 +556,10 @@ func (s *Store) recordMinedByLeaf(ctx context.Context, txids [][]byte, info utxo
 
 	// With more than one leaf, the call also holds the fence lock shared until every leaf has
 	// committed, so the pruner cannot raise the fence between two leaves' commits and leave a
-	// main-chain block half recorded below it, which no retry could finish. Each leaf still
-	// takes the lock in its own transaction, so no leaf writes under a fence the holder's
-	// session has lost.
+	// main-chain block half recorded below it, which no retry could finish. If the server ends
+	// the holder's session, the hold is lost and the fence can rise mid-call; each leaf still
+	// takes the lock and reads the fence in its own transaction, so a leaf that has not
+	// committed is then judged against the raised fence.
 	if len(groups) > 1 {
 		release, err := s.holdFence(ctx)
 		if err != nil {
@@ -700,14 +726,11 @@ func (s *Store) recordMined(ctx context.Context, txids [][]byte, info utxo.Mined
 
 	floor := s.lookupFloor()
 
-	// unread lists the transactions whose lock the insert did not read: all of them when the
-	// insert is skipped, and otherwise those it wrote no row for.
-	unread := make(map[chainhash.Hash]struct{}, len(txids))
-	for _, txid := range txids {
-		unread[chainhash.Hash(txid)] = struct{}{}
-	}
-
-	var locked [][]byte
+	// skip lists the transactions whose release can be left out: the insert wrote their row
+	// from an unlocked payload, and the marker clear, which waits for any writer holding the
+	// identity row and keeps it locked until this transaction commits, found the row unlocked.
+	inserted := make(map[chainhash.Hash]bool, len(txids))
+	skip := make(map[chainhash.Hash]struct{}, len(txids))
 
 	for _, g := range leafGroups(txids) {
 		if insert {
@@ -717,11 +740,7 @@ func (s *Store) recordMined(ctx context.Context, txids [][]byte, info utxo.Mined
 			}
 
 			for _, row := range copied {
-				delete(unread, row.txid)
-
-				if row.locked {
-					locked = append(locked, row.txid[:])
-				}
+				inserted[row.txid] = row.locked
 			}
 		}
 
@@ -729,15 +748,26 @@ func (s *Store) recordMined(ctx context.Context, txids [][]byte, info utxo.Mined
 			continue
 		}
 
-		if _, err := dbTx.Exec(ctx, clearMarkerSQL, g.leaf, g.txids); err != nil {
-			return false, errors.NewStorageError("[utxoset][SetMinedMulti] clear marker", err)
+		cleared, err := clearMarker(ctx, dbTx, g)
+		if err != nil {
+			return false, err
+		}
+
+		for _, row := range cleared {
+			if copiedLocked, ok := inserted[row.txid]; ok && !copiedLocked && !row.locked {
+				skip[row.txid] = struct{}{}
+			}
 		}
 	}
 
-	// The release runs only for a transaction whose copied payload was locked, or whose lock the
-	// insert did not read. It runs after the insert, so it also clears the bit the insert copied.
+	// The release runs for every other transaction: one whose copied payload or identity row
+	// was locked, one the insert wrote no row for, and one whose marker was already clear or
+	// that has no identity row, where nothing here waited for a concurrent lock. It runs after
+	// the insert, so it also clears the bit the insert copied.
+	locked := make([][]byte, 0, len(txids)-len(skip))
+
 	for _, txid := range txids {
-		if _, ok := unread[chainhash.Hash(txid)]; ok {
+		if _, ok := skip[chainhash.Hash(txid)]; !ok {
 			locked = append(locked, txid)
 		}
 	}

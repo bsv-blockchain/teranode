@@ -1,13 +1,16 @@
 package utxoset
 
 import (
+	"context"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 )
 
@@ -95,4 +98,59 @@ func TestMiningReleasesTheLockOfABlockPathCreateWithNoIdentityRow(t *testing.T) 
 			require.False(t, got.Locked, "a mined transaction still reports itself locked")
 		})
 	}
+}
+
+// A lock set while a mine runs, and committed while the mine waits to clear the marker, is
+// released by that mine: the decision to release must see the lock, not the insert's earlier read.
+func TestMiningReleasesALockCommittedWhileItWaits(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newUncheckpointedStore(t)
+
+	const height = 1000
+
+	parent := mkTx(t, 2, 5_000)
+	_, err := s.Create(ctx, parent, height)
+	require.NoError(t, err)
+
+	locker, err := pgx.Connect(ctx, testDSN(t))
+	require.NoError(t, err)
+
+	defer func() { _ = locker.Close(context.Background()) }()
+
+	lockTx, err := locker.Begin(ctx)
+	require.NoError(t, err)
+
+	defer func() { _ = lockTx.Rollback(context.Background()) }()
+
+	_, err = lockTx.Exec(ctx, `UPDATE tx_ident SET flags = flags | $2::smallint WHERE txid = $1`, hashBytes(parent), FlagLocked)
+	require.NoError(t, err)
+
+	done := make(chan error, 1)
+
+	go func() {
+		_, err := s.SetMinedMulti(ctx, []*chainhash.Hash{parent.TxIDChainHash()},
+			utxo.MinedBlockInfo{BlockID: 7, BlockHeight: height + 1, OnLongestChain: true})
+		done <- err
+	}()
+
+	watcher, err := pgx.Connect(ctx, testDSN(t))
+	require.NoError(t, err)
+
+	defer func() { _ = watcher.Close(context.Background()) }()
+
+	require.Eventually(t, func() bool {
+		var waiting int
+		err := watcher.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
+			WHERE wait_event_type = 'Lock' AND query LIKE '%off_chain_since = NULL%'`).Scan(&waiting)
+
+		return err == nil && waiting > 0
+	}, 10*time.Second, 10*time.Millisecond, "the mine never waited on the locked identity row")
+
+	require.NoError(t, lockTx.Commit(ctx))
+	require.NoError(t, <-done)
+
+	got, err := s.Get(ctx, parent.TxIDChainHash(), fields.Locked)
+	require.NoError(t, err)
+	require.False(t, got.Locked, "a lock committed while the mine waited survived the mine")
 }
