@@ -684,34 +684,8 @@ func TestStartHTTPServer(t *testing.T) {
 func Test_handleMultipleTx(t *testing.T) {
 	initPrometheusMetrics()
 
-	logger := ulogger.NewErrorTestLogger(t)
-	tSettings := test.CreateBaseTestSettings(t)
-	// Clear the default addresses since we're not starting the servers in tests
-	tSettings.Propagation.GRPCListenAddress = ""
-	tSettings.Propagation.HTTPListenAddress = ""
-	tSettings.BlockAssembly.Disabled = true
-
 	t.Run("Test handleMultipleTx with valid sibling transactions", func(t *testing.T) {
-		ctx := context.Background()
-
-		utxoStoreURL, err := url.Parse("sqlitememory:///test")
-		require.NoError(t, err)
-
-		utxoStore, err := sql.New(ctx, logger, tSettings, utxoStoreURL)
-		require.NoError(t, err)
-
-		_ = utxoStore.SetBlockHeight(101)
-		_ = utxoStore.SetMedianBlockTime(1700000000)
-
-		validatorInstance, err := validator.New(t.Context(), logger, tSettings, utxoStore, nil, nil, nil, nil, nil)
-		require.NoError(t, err)
-
-		// Create a PropagationServer
-		ps := &PropagationServer{
-			logger:    logger,
-			validator: validatorInstance,
-			settings:  tSettings,
-		}
+		ps, utxoStore := newLocallyValidatingServer(t, ulogger.NewErrorTestLogger(t), "test")
 
 		handler := ps.handleMultipleTx(t.Context())
 
@@ -725,7 +699,7 @@ func Test_handleMultipleTx(t *testing.T) {
 			transactions.WithP2PKHOutputs(numSiblings, 50e6, pubKey),
 		)
 
-		_, err = utxoStore.Create(t.Context(), coinbaseTx, 1)
+		_, err := utxoStore.Create(t.Context(), coinbaseTx, 1)
 		require.NoError(t, err)
 
 		// N siblings, each spending a different coinbase output. No tx in the
@@ -760,6 +734,33 @@ func Test_handleMultipleTx(t *testing.T) {
 
 		assert.Equal(t, "OK", string(responseBody))
 	})
+}
+
+// newLocallyValidatingServer returns a server that validates in-process, as a
+// node with no Kafka validator does, against an empty sqlitememory UTXO store
+// named storeName at height 101. logger serves the store, validator and server.
+func newLocallyValidatingServer(t *testing.T, logger ulogger.Logger, storeName string) (*PropagationServer, *sql.Store) {
+	t.Helper()
+
+	tSettings := test.CreateBaseTestSettings(t)
+	// Clear the default addresses since we're not starting the servers in tests
+	tSettings.Propagation.GRPCListenAddress = ""
+	tSettings.Propagation.HTTPListenAddress = ""
+	tSettings.BlockAssembly.Disabled = true
+
+	utxoStoreURL, err := url.Parse("sqlitememory:///" + storeName)
+	require.NoError(t, err)
+
+	utxoStore, err := sql.New(t.Context(), logger, tSettings, utxoStoreURL)
+	require.NoError(t, err)
+
+	require.NoError(t, utxoStore.SetBlockHeight(101))
+	require.NoError(t, utxoStore.SetMedianBlockTime(1700000000))
+
+	validatorInstance, err := validator.New(t.Context(), logger, tSettings, utxoStore, nil, nil, nil, nil, nil)
+	require.NoError(t, err)
+
+	return &PropagationServer{logger: logger, validator: validatorInstance, settings: tSettings}, utxoStore
 }
 
 // orderedErrValidator returns a Validator whose Validate method fails with an
@@ -2141,10 +2142,9 @@ func TestHandleMultipleTx_RefusedWhileSyncing(t *testing.T) {
 	}
 }
 
-// TestProcessTransactionGRPC_SyncRefusalNotLoggedPerTx pins that the gRPC
-// intakes write no ERROR line for a transaction the gate refuses; the gate's
-// own throttled line covers it. The RUNNING case proves the counting logger
-// does see the ERROR lines a real failure still writes.
+// The gRPC and UDP intakes write no ERROR line for a syncing refusal or a plain
+// missing parent, which have their own bounded lines; real failures, a node
+// fault under a missing parent included, still write theirs.
 func TestProcessTransactionGRPC_SyncRefusalNotLoggedPerTx(t *testing.T) {
 	tracing.SetupMockTracer()
 	initPrometheusMetrics()
@@ -2157,20 +2157,36 @@ func TestProcessTransactionGRPC_SyncRefusalNotLoggedPerTx(t *testing.T) {
 	}
 
 	for _, tt := range []struct {
+		name       string
 		state      blockchain.FSMStateType
+		validator  validator.Interface // nil keeps the gated server's invalid-tx validator
 		wantCode   errors.ERR
 		wantErrors int32
+		// wantUDPErrors counts ProcessTransaction's line and the UDP worker's own,
+		// which skips a repeat of a line ProcessTransaction already wrote.
+		wantUDPErrors int32
 	}{
-		{blockchain.FSMStateCATCHINGBLOCKS, errors.ERR_SERVICE_UNAVAILABLE, 0},
+		{"syncing", blockchain.FSMStateCATCHINGBLOCKS, nil, errors.ERR_SERVICE_UNAVAILABLE, 0, 0},
 		// One line from ProcessTransaction plus one per batch item.
-		{blockchain.FSMStateRUNNING, errors.ERR_TX_INVALID, int32(1 + len(items))},
+		{"invalid", blockchain.FSMStateRUNNING, nil, errors.ERR_TX_INVALID, int32(1 + len(items)), 2},
+		// Missing parents go to the bounded line instead.
+		{"missing parent", blockchain.FSMStateRUNNING, NewMockValidatorForTxTest(errors.NewTxMissingParentError("parent not in utxo store")), errors.ERR_TX_MISSING_PARENT, 0, 0},
+		// Unless a DAH-grace fault rides under it: that is the node's, and keeps its ERROR line.
+		{"missing parent over a storage fault", blockchain.FSMStateRUNNING, NewMockValidatorForTxTest(errors.NewTxMissingParentError("DAH grace undecided", errors.NewStorageError("meta read failed"))), errors.ERR_TX_MISSING_PARENT, int32(1 + len(items)), 1},
+		{"missing parent over a service fault", blockchain.FSMStateRUNNING, NewMockValidatorForTxTest(errors.NewTxMissingParentError("DAH grace undecided", errors.NewServiceUnavailableError("blockchain unavailable"))), errors.ERR_TX_MISSING_PARENT, int32(1 + len(items)), 1},
 	} {
-		t.Run(tt.state.String(), func(t *testing.T) {
+		t.Run(tt.name, func(t *testing.T) {
 			logger := &errorCountingLogger{}
 			ps := newGatedPropagationServer(t, tt.state, logger)
 
+			if tt.validator != nil {
+				ps.validator = tt.validator
+			}
+
 			_, err := ps.ProcessTransaction(t.Context(), &propagation_api.ProcessTransactionRequest{Tx: txs[1].ExtendedBytes()})
 			require.Error(t, err)
+			// The UDP listener keys its own skip on this, through the gRPC wrapping.
+			require.True(t, errors.Is(err, errors.New(tt.wantCode, "")), "gRPC error must keep code %s: %v", tt.wantCode, err)
 
 			resp, err := ps.ProcessTransactionBatch(t.Context(), &propagation_api.ProcessTransactionBatchRequest{Items: items})
 			require.NoError(t, err)
@@ -2182,6 +2198,10 @@ func TestProcessTransactionGRPC_SyncRefusalNotLoggedPerTx(t *testing.T) {
 			}
 
 			require.Equal(t, tt.wantErrors, logger.errorLines.Load())
+
+			logger.errorLines.Store(0)
+			ps.processUDPTransaction(t.Context(), txs[1].ExtendedBytes())
+			require.Equal(t, tt.wantUDPErrors, logger.errorLines.Load(), "UDP worker")
 		})
 	}
 }

@@ -9,9 +9,11 @@ import (
 	"github.com/bsv-blockchain/teranode/util/lane"
 )
 
-// The pruner's lane rule, judged beside today's rule at utxostore_laneMigration shadow, Phase 1 of
-// lanes (task P4). Nothing acts on it: the store deletes or keeps what today's rule says, and the
-// lane rule's answer is counted beside it (teranode_lane_pruner_verdicts_total).
+// The pruner's lane rule. At utxostore_laneMigration shadow it is judged beside today's rule and
+// only counted (teranode_lane_pruner_verdicts_total): the store deletes or keeps what today's rule
+// says. At rows and lanes the Aerospike store makes it a second gate: a record today deletes goes
+// only when the lane rule deletes it too, except a conflict loser, which today's rule alone decides;
+// PruneVerdict.Fate says what it does with each. The utxoset store still only counts it there.
 //
 // The rule: a parent may be deleted when its own lane position and every spender's position are
 // settled, meaning a row of a main-chain block at least min(100, retention) deep takes it, or it is
@@ -43,7 +45,8 @@ const (
 	PruneKeepUndo = "keep_undo"
 )
 
-// PruneToday is today's decision on a candidate, the one acted on.
+// PruneToday is today's decision on a candidate: the only one acted on at shadow, and at rows and
+// lanes the first of the two gates on a delete (PruneVerdict.Fate).
 type PruneToday uint8
 
 // Today's decisions, named by todayNames.
@@ -139,6 +142,58 @@ type PruneVerdict struct {
 	Lanes  string
 	Reason string
 }
+
+// PruneFate is what a store that gates on the lane rule (Aerospike) does, at utxostore_laneMigration
+// rows and lanes, with a parent today's rule deletes, once the lane rule has judged it (PruneVerdict.Fate).
+type PruneFate uint8
+
+const (
+	// FateDelete: both rules delete the parent.
+	FateDelete PruneFate = iota
+	// FateRetry: the lane rule cannot judge the parent for a reason that passes (not_ready,
+	// not_loaded, no_rows, spender_unread). The store keeps it and writes nothing; its delete height
+	// is still due, so the next pass judges it again.
+	FateRetry
+	// FatePushBack: the lane rule keeps the parent, or cannot judge it for a reason that does not pass
+	// (no_position, coinbase, both faults once every record carries a position). The store keeps it
+	// and moves its delete height back by retention.
+	FatePushBack
+)
+
+// Fate is what v means for a parent today's rule deletes. A conflict loser follows today's rule
+// alone: the lane rule keeps one for good, since no main-chain block takes it, and today deletes it
+// at the delete height setConflicting gave it. A zero verdict, from a nil judge, is a retry.
+func (v PruneVerdict) Fate(conflicting bool) PruneFate {
+	switch {
+	case conflicting, v.Lanes == PruneDelete:
+		return FateDelete
+	case v.Lanes == PruneKeep, v.Reason == ReasonNoPosition, v.Reason == ReasonCoinbase:
+		return FatePushBack
+	default:
+		return FateRetry
+	}
+}
+
+// What became of a push-back, the outcome label of teranode_lane_pruner_pushbacks_total.
+const (
+	// PushbackWould: a parent today deletes that the lane rule keeps, at shadow or on a dry run
+	// (pruner_skipDeletions) at rows and lanes, so nothing is written.
+	PushbackWould = "would_push"
+	// PushbackIndexBehind: a parent the lane rule keeps, judged against an index whose tip is below
+	// the height the pruner prunes at. Its keep may be the lag, so nothing is written and the next
+	// pass judges it again.
+	PushbackIndexBehind = "index_behind"
+	// PushbackPushed: the delete height was moved back.
+	PushbackPushed = "pushed"
+	// PushbackChanged: the record's delete height was cleared or moved since the pruner's query read
+	// it (an unspend, a new spend, a preservation), so the push-back wrote nothing.
+	PushbackChanged = "changed"
+	// PushbackGone: the record no longer exists.
+	PushbackGone = "gone"
+	// PushbackFailed: the write failed; the delete height is still due, so the next pass judges the
+	// record again.
+	PushbackFailed = "failed"
+)
 
 // pruneReason indexes reasonNames, so a verdict is counted in an array, not a map of strings.
 type pruneReason uint8
@@ -239,6 +294,7 @@ type PruneJudge struct {
 	reads              map[string]uint64
 	unjudged           map[string]uint64
 	slotChecks         map[string]uint64
+	pushbacks          map[[2]string]uint64
 	// elapsed is the time the store reported in the lane rule (Time).
 	elapsed time.Duration
 	// gateKeys are the disagreement log's keys for this store, today-only then lanes-only.
@@ -269,8 +325,31 @@ func (r *Reader) PruneJudge(store string, retention uint32) *PruneJudge {
 	return j
 }
 
+// Refresh judges against the index's newest snapshot from here on. A store calls it before its
+// first Judge when time has passed since it made the judge, so the verdicts see the newest tip.
+func (j *PruneJudge) Refresh() {
+	if j == nil {
+		return
+	}
+
+	if snap := j.r.Snapshot(); snap != nil {
+		j.snap = snap
+		j.noRows = snap.MainBlocksWithoutRows() > 0
+	}
+}
+
+// Behind reports whether the judge's snapshot is missing or its tip is below height, the height the
+// pruner prunes at. A keep judged against such a snapshot may be the index's lag rather than the
+// chain's state: a spender mined in a block the index has not loaded yet reads unmined or shallow.
+// A settled verdict is not affected: a block at least the rule's depth below the snapshot's tip is at
+// least that deep below any later tip of the same chain.
+func (j *PruneJudge) Behind(height uint32) bool {
+	return j != nil && (j.snap == nil || j.snap.TipHeight() < height)
+}
+
 // Judge answers c by the lane rule, counts the answer beside today's decision, and logs the first
-// disagreements of each direction. today is today's decision, the only one acted on. It reads
+// disagreements of each direction. today is today's decision; the Aerospike store at rows or lanes
+// acts on the answer too, as a second gate on today's delete (PruneVerdict.Fate). It reads
 // no clock except to rate-limit a disagreement's log line: the store times each batch it judges, the
 // decoding of the candidates included (Time).
 func (j *PruneJudge) Judge(today PruneToday, c *PruneCandidate) PruneVerdict {
@@ -492,6 +571,20 @@ func (j *PruneJudge) SlotChecks(outcome string, n int) {
 	j.slotChecks[outcome] += uint64(n) //nolint:gosec // n is positive
 }
 
+// Pushbacks counts n parents the lane rule keeps for reason, by what became of their push-back
+// (the Pushback outcomes).
+func (j *PruneJudge) Pushbacks(reason, outcome string, n int) {
+	if j == nil || n <= 0 {
+		return
+	}
+
+	if j.pushbacks == nil {
+		j.pushbacks = map[[2]string]uint64{}
+	}
+
+	j.pushbacks[[2]string{reason, outcome}] += uint64(n) //nolint:gosec // n is positive
+}
+
 // Unjudged counts n records today decided on that the lane rule did not judge, by reason.
 func (j *PruneJudge) Unjudged(reason string, n int) {
 	if j == nil || n <= 0 {
@@ -565,6 +658,10 @@ func (j *PruneJudge) Done() {
 
 	for outcome, n := range j.slotChecks {
 		prometheusLanePrunerSlotChecks.WithLabelValues(j.store, outcome).Add(float64(n))
+	}
+
+	for key, n := range j.pushbacks {
+		prometheusLanePrunerPushbacks.WithLabelValues(j.store, key[0], key[1]).Add(float64(n))
 	}
 
 	prometheusLanePrunerSeconds.WithLabelValues(j.store).Add(j.elapsed.Seconds())

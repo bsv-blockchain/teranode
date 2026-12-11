@@ -1,0 +1,613 @@
+package aerospike
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"encoding/binary"
+	"io"
+	"math"
+	"net/url"
+	"strings"
+	"sync"
+
+	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
+	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-subtree"
+	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/pkg/fileformat"
+	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/stores/blob"
+	"github.com/bsv-blockchain/teranode/stores/blob/options"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/stores/utxo/txparse"
+	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lane/audit"
+	"github.com/bsv-blockchain/teranode/util/uaerospike"
+)
+
+// LaneAuditOptions configure AuditLaneCoverage.
+type LaneAuditOptions struct {
+	Partitions []int // the partitions to scan, each once
+	Workers    int   // partitions scanned at once
+
+	// Progress is called after each partition with its number and the records scanned so far, one
+	// call at a time.
+	Progress func(partition int, scanned int64)
+
+	// External holds the transactions the store keeps outside their records. The parents of an
+	// external transaction are counted from it.
+	External LaneAuditBlobs
+
+	// ParentSamples is how many records with a counted parent copy have each entry checked against
+	// its parent's own position, one record read per parent.
+	ParentSamples int
+	// ReadPolicy is the policy of the point reads of a page's master and a sampled parent; nil is
+	// the client's DefaultPolicy, which the client applies to a nil policy.
+	ReadPolicy *aerospike.BasePolicy
+}
+
+// LaneAuditBlobs is the part of a blob store the audit reads.
+type LaneAuditBlobs interface {
+	GetIoReader(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...options.FileOption) (io.ReadCloser, error)
+}
+
+// laneAuditBins are the only bins the audit reads. It reads the inputs, to count a record's
+// parents, but never the outputs.
+var laneAuditBins = []string{
+	fields.TxID.String(), fields.IsCoinbase.String(), fields.BlockIDs.String(), fields.Utxos.String(),
+	fields.LanePosition.String(), fields.ParentLanePositions.String(), fields.SpendingLanePositions.String(),
+	fields.SlotMovesOwed.String(), fields.Inputs.String(), fields.External.String(),
+}
+
+// spentUtxoSize is a spent slot in the utxos bin: the 32-byte utxo hash and 36 bytes of spending
+// data. An unspent slot is the hash alone.
+const spentUtxoSize = 68
+
+// conversionSlotMarker is the value the conversion leaves in an old spent slot whose spender
+// legacy pruning had already deleted. It is a valid position, but no record holds it.
+var conversionSlotMarker = lane.Pack(lane.BackfillLane, lane.BackfillSlotSentinel)
+
+// frozenByte fills the spending data of a frozen output (FROZEN_BYTE in teranode.lua).
+const frozenByte = 0xFF
+
+// LaneAuditTarget is the namespace and set a store URL names, read as New reads them.
+func LaneAuditTarget(storeURL *url.URL) (namespace, set string, err error) {
+	return namespaceAndSet(storeURL)
+}
+
+// namespaceAndSet reads the namespace and set a store URL names; the set defaults to txmeta. A URL
+// that names no namespace is refused.
+func namespaceAndSet(storeURL *url.URL) (namespace, set string, err error) {
+	namespace = strings.TrimPrefix(storeURL.Path, "/")
+	if namespace == "" {
+		return "", "", errors.NewConfigurationError("[aerospike] the store URL %s names no namespace", storeURL.Redacted())
+	}
+
+	set = storeURL.Query().Get("set")
+	if set == "" {
+		set = "txmeta"
+	}
+
+	return namespace, set, nil
+}
+
+// LaneAuditExternalStore opens the blob store a store URL names for external transactions, as New
+// opens it, so the audit can count an external transaction's parents from its stored copy.
+func LaneAuditExternalStore(logger ulogger.Logger, storeURL *url.URL, tSettings *settings.Settings) (blob.Store, error) {
+	return openExternalStore(logger, storeURL, tSettings)
+}
+
+// openExternalStore opens the blob store named by a store URL's externalStore argument. Its delete-at
+// heights are off: the pruner deletes an external transaction with its record.
+func openExternalStore(logger ulogger.Logger, storeURL *url.URL, tSettings *settings.Settings) (blob.Store, error) {
+	externalStoreURL, err := parseExternalStoreURL(storeURL.Query().Get("externalStore"))
+	if err != nil {
+		return nil, err
+	}
+
+	return blob.NewStore(logger, externalStoreURL, options.WithDisableDAH(true), options.WithHTTPAuthToken(tSettings.BlobHTTPAuthToken))
+}
+
+// laneAuditPartitionCount is the number of partitions an Aerospike namespace has.
+const laneAuditPartitionCount = 4096
+
+// AuditLaneCoverage reads every record in opts.Partitions and tallies its lane positions against
+// chain: each master record's own position, parent copy and owed slot moves, each page record's
+// position against its master's, and the slot of every spent output. A parent copy is counted
+// against the record's distinct parents, read from its inputs or its external transaction. It
+// writes nothing. Stop teranode first, so the counts are of one state.
+func AuditLaneCoverage(ctx context.Context, client *uaerospike.Client, namespace, set string, chain *audit.Chain, opts LaneAuditOptions) (*audit.Tally, error) {
+	seen := make(map[int]bool, len(opts.Partitions))
+
+	for _, partition := range opts.Partitions {
+		if partition < 0 || partition >= laneAuditPartitionCount || seen[partition] {
+			return nil, errors.NewInvalidArgumentError("[lane audit] partition %d is out of range or listed twice", partition)
+		}
+
+		seen[partition] = true
+	}
+
+	total := audit.NewTally(chain)
+
+	var (
+		mu       sync.Mutex
+		firstErr error
+		scanned  int64
+		wg       sync.WaitGroup
+	)
+
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	reader := &laneAuditReader{ctx: ctx, client: client, namespace: namespace, set: set, external: opts.External, samples: audit.NewSampler(opts.ParentSamples),
+		policy: opts.ReadPolicy}
+
+	jobs := make(chan int)
+
+	for i := 0; i < laneAuditWorkerCount(opts.Workers, len(opts.Partitions)); i++ {
+		wg.Add(1)
+
+		go func() {
+			defer wg.Done()
+
+			for partition := range jobs {
+				part, n, err := auditPartition(reader, chain, partition)
+
+				mu.Lock()
+				total.Merge(part)
+				scanned += n
+
+				if err != nil && firstErr == nil {
+					firstErr = err
+					cancel()
+				}
+
+				if err == nil && opts.Progress != nil {
+					opts.Progress(partition, scanned)
+				}
+
+				mu.Unlock()
+			}
+		}()
+	}
+
+feed:
+	for _, partition := range opts.Partitions {
+		select {
+		case jobs <- partition:
+		case <-ctx.Done():
+			break feed
+		}
+	}
+
+	close(jobs)
+	wg.Wait()
+
+	if firstErr != nil {
+		return total, firstErr
+	}
+
+	return total, ctx.Err()
+}
+
+// laneAuditReader is what the scan of a partition reads with.
+type laneAuditReader struct {
+	ctx       context.Context
+	client    *uaerospike.Client
+	namespace string
+	set       string
+	external  LaneAuditBlobs
+	samples   *audit.Sampler
+	policy    *aerospike.BasePolicy // the point reads' policy
+}
+
+// auditPartition tallies the records of one partition.
+func auditPartition(r *laneAuditReader, chain *audit.Chain, partition int) (*audit.Tally, int64, error) {
+	ctx, client, namespace, set := r.ctx, r.client, r.namespace, r.set
+
+	tally := audit.NewTally(chain)
+
+	var scanned int64
+
+	stmt := aerospike.NewStatement(namespace, set, laneAuditBins...)
+
+	recordset, aErr := client.QueryPartitions(aerospike.NewQueryPolicy(), stmt, aerospike.NewPartitionFilterByRange(partition, 1))
+	if aErr != nil {
+		return tally, 0, errors.NewStorageError("could not scan partition %d", partition, aErr)
+	}
+
+	defer func() { _ = recordset.Close() }()
+
+	results := recordset.Results()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return tally, scanned, ctx.Err()
+		case result, ok := <-results:
+			if !ok {
+				return tally, scanned, ctx.Err()
+			}
+
+			if result.Err != nil {
+				return tally, scanned, errors.NewStorageError("scan of partition %d failed", partition, result.Err)
+			}
+
+			scanned++
+
+			if err := auditLaneRecord(r, result.Record, tally); err != nil {
+				return tally, scanned, errors.NewProcessingError("partition %d", partition, err)
+			}
+		}
+	}
+}
+
+// auditLaneRecord tallies one record. A record without a 32-byte txid bin is not a transaction
+// record; one holding none of laneAuditBins never reaches it, since the scan names its bins. A master record is the one whose key is its txid; any other with a txid is a page.
+func auditLaneRecord(r *laneAuditReader, rec *aerospike.Record, tally *audit.Tally) error {
+	bins := rec.Bins
+	namespace, set := r.namespace, r.set
+
+	txid, ok := bins[fields.TxID.String()].([]byte)
+	if !ok || len(txid) != 32 {
+		tally.Inc(audit.Unrecognised, 1)
+		return nil
+	}
+
+	masterKey, err := aerospike.NewKey(namespace, set, txid)
+	if err != nil {
+		return err
+	}
+
+	auditSlots(bins, tally)
+
+	own := binLanePosition(bins[fields.LanePosition.String()])
+
+	if !bytes.Equal(masterKey.Digest(), rec.Key.Digest()) {
+		switch {
+		case own == lane.None:
+			tally.Inc(audit.PageWithoutOwn, 1)
+		case lane.Valid(own):
+			tally.Inc(audit.PageWithOwn, 1)
+			return r.comparePageWithMaster(masterKey, own, tally)
+		default:
+			tally.Inc(audit.PageInvalidOwn, 1)
+		}
+
+		return nil
+	}
+
+	coinbase, _ := bins[fields.IsCoinbase.String()].(bool)
+
+	if owed, ok := bins[fields.SlotMovesOwed.String()].([]interface{}); ok {
+		tally.Inc(audit.OwedMoves, int64(len(owed)))
+	}
+
+	parents, entries := parentCopy(coinbase, bins[fields.ParentLanePositions.String()])
+
+	if parents == audit.ParentsPresent {
+		hashes, verdict, err := r.recordParents(txid, bins)
+		if err != nil {
+			return err
+		}
+
+		if parents = cmp.Or(verdict, audit.ParentCopy(len(entries), len(hashes), true)); parents == audit.ParentsPresent && r.samples.Take() {
+			sample, err := audit.JudgeParentSample(tally, entries, func(i int) ([]uint64, error) { return r.ownPosition(hashes[i]) })
+			if err != nil {
+				return err
+			}
+
+			tally.Inc(sample, 1)
+		}
+	}
+
+	blockIDs, readable := binBlockIDs(bins[fields.BlockIDs.String()])
+	if !readable {
+		tally.Inc(audit.BlockIDsUnreadable, 1)
+	}
+
+	tally.Add(audit.Record{
+		Kind:     "aerospike master record",
+		Coinbase: coinbase,
+		Own:      own,
+		BlockIDs: blockIDs,
+		Parents:  parents,
+	})
+
+	return nil
+}
+
+// comparePageWithMaster reads the own position of a page's master record, which may sit in a
+// partition the run does not scan, and counts a page whose position the master does not hold.
+func (r *laneAuditReader) comparePageWithMaster(masterKey *aerospike.Key, own uint64, tally *audit.Tally) error {
+	master, err := r.ownPositionAt(masterKey)
+
+	var failed *audit.ReadError
+	if errors.As(err, &failed) {
+		tally.ReadFailed(audit.PageMasterUnread, failed)
+		return nil
+	}
+
+	if err != nil {
+		return err
+	}
+
+	switch {
+	case master == nil:
+		tally.Inc(audit.PageNoMaster, 1)
+	case master[0] != own:
+		tally.Inc(audit.PageOwnWrong, 1)
+	}
+
+	return nil
+}
+
+// ownPosition reads the own position of the master record of txid: none when there is no record
+// or the record holds no position, so neither judges a parent copy.
+func (r *laneAuditReader) ownPosition(txid chainhash.Hash) ([]uint64, error) {
+	key, keyErr := aerospike.NewKey(r.namespace, r.set, txid[:])
+	if keyErr != nil {
+		return nil, keyErr
+	}
+
+	held, err := r.ownPositionAt(key)
+	if err != nil || len(held) == 0 || held[0] == lane.None {
+		return nil, err
+	}
+
+	return held, nil
+}
+
+// ownPositionAt reads the own position bin of the record at key: nil when there is no record, and
+// lane.None when the record holds no position. A read that fails is an audit.ReadError, for the
+// caller to count, so one timeout does not end the scan. The client takes no context, so it is
+// checked here, and a cancelled scan still stops.
+func (r *laneAuditReader) ownPositionAt(key *aerospike.Key) ([]uint64, error) {
+	if err := r.ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	rec, aErr := r.client.Get(r.policy, key, fields.LanePosition.String())
+	if aErr != nil {
+		if aErr.Matches(types.KEY_NOT_FOUND_ERROR) {
+			return nil, nil
+		}
+
+		if err := r.ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		return nil, &audit.ReadError{Err: errors.NewStorageError("could not read the record of a parent or a page's master", aErr)}
+	}
+
+	return []uint64{binLanePosition(rec.Bins[fields.LanePosition.String()])}, nil
+}
+
+// recordParents returns a master record's distinct parents in the order its parent copy lists
+// them, with no verdict. The verdict is ParentsUncounted when the store keeps nothing to count them
+// by: a record with no inputs bin (one stored without its body), or an external one with no input
+// references and no full stored copy (gone, or trimmed to its outputs with more inputs than it
+// keeps references for). It is ParentsMalformed when the inputs it keeps cannot be read, a stored
+// external copy included. Only a failed read of the external store is an error.
+func (r *laneAuditReader) recordParents(txid []byte, bins aerospike.BinMap) (parents []chainhash.Hash, verdict audit.Count, err error) {
+	var inpoints subtree.TxInpoints
+
+	external, _ := bins[fields.External.String()].(bool)
+
+	switch {
+	case external && bins[fields.Inputs.String()] != nil:
+		inpoints, err = trimmedTxInpoints(bins)
+	case external:
+		if r.external == nil {
+			return nil, "", errors.NewConfigurationError("transaction %x is stored externally, and the audit has no external store to read it from", txid)
+		}
+
+		reader, readErr := r.external.GetIoReader(r.ctx, txid, fileformat.FileTypeTx)
+		if errors.Is(readErr, errors.ErrNotFound) {
+			return nil, audit.ParentsUncounted, nil
+		}
+
+		if errors.Is(readErr, errors.ErrBlobCorrupt) {
+			return nil, audit.ParentsMalformed, nil
+		}
+
+		if readErr != nil {
+			return nil, "", errors.NewStorageError("could not read external transaction %x", txid, readErr)
+		}
+
+		stream := &streamFailure{reader: reader}
+		inputs, parseErr := txparse.ParseInputReferencesFromExtendedTx(stream)
+		_ = reader.Close()
+
+		if stream.err != nil {
+			return nil, "", errors.NewStorageError("could not read external transaction %x", txid, stream.err)
+		}
+
+		if parseErr != nil {
+			return nil, audit.ParentsMalformed, nil
+		}
+
+		inpoints, err = subtree.NewTxInpointsFromInputs(inputs)
+	default:
+		list, ok := bins[fields.Inputs.String()].([]interface{})
+		if !ok {
+			return nil, audit.ParentsUncounted, nil
+		}
+
+		inputs := make([]*bt.Input, len(list))
+
+		for i, e := range list {
+			b, ok := e.([]byte)
+			if !ok {
+				return nil, audit.ParentsMalformed, nil
+			}
+
+			inputs[i] = &bt.Input{}
+			if _, err = inputs[i].ReadFromExtended(bytes.NewReader(b)); err != nil {
+				return nil, audit.ParentsMalformed, nil
+			}
+		}
+
+		inpoints, err = subtree.NewTxInpointsFromInputs(inputs)
+	}
+
+	if err != nil {
+		return nil, audit.ParentsMalformed, nil
+	}
+
+	return inpoints.GetParentTxHashes(), "", nil
+}
+
+// binLanePosition reads an own position bin: None when absent, UnreadablePosition when it is not
+// an integer.
+func binLanePosition(v interface{}) uint64 {
+	switch t := v.(type) {
+	case nil:
+		return lane.None
+	case int:
+		return lane.FromSigned(int64(t))
+	case int64:
+		return lane.FromSigned(t)
+	default:
+		return audit.UnreadablePosition
+	}
+}
+
+// streamFailure keeps the first error its reader returns other than io.EOF, so a stream that
+// breaks part way is told apart from a stored transaction that does not parse.
+type streamFailure struct {
+	reader io.Reader
+	err    error
+}
+
+func (s *streamFailure) Read(p []byte) (int, error) {
+	n, err := s.reader.Read(p)
+	if err != nil && err != io.EOF && s.err == nil {
+		s.err = err
+	}
+
+	return n, err
+}
+
+// laneAuditWorkerCount is how many workers a scan of partitions starts: workers, but at least one
+// and never more than there are partitions to scan, so none for an empty list.
+func laneAuditWorkerCount(workers, partitions int) int {
+	return min(max(workers, 1), partitions)
+}
+
+// binBlockIDs reads a master's block IDs bin, and false when the bin or one of its entries is not
+// a block ID: not a list, not an integer, or outside uint32. The entries that are block IDs are kept.
+func binBlockIDs(v interface{}) ([]uint32, bool) {
+	if v == nil {
+		return nil, true
+	}
+
+	list, ok := v.([]interface{})
+	ids := make([]uint32, 0, len(list))
+
+	for _, e := range list {
+		var id int64
+
+		switch t := e.(type) {
+		case int:
+			id = int64(t)
+		case int64:
+			id = t
+		default:
+			ok = false
+			continue
+		}
+
+		if id < 0 || id > math.MaxUint32 {
+			ok = false
+			continue
+		}
+
+		ids = append(ids, uint32(id))
+	}
+
+	return ids, ok
+}
+
+// parentCopy judges a master's parent copy by itself and returns its entries when every one is a
+// valid position. Its length is checked against the record's parents afterwards.
+func parentCopy(coinbase bool, v interface{}) (audit.Count, []uint64) {
+	if coinbase {
+		return audit.ParentsNotApplicable, nil
+	}
+
+	if v == nil {
+		return audit.ParentsMissing, nil
+	}
+
+	list, ok := v.([]interface{})
+	if !ok || len(list) == 0 {
+		return audit.ParentsMalformed, nil
+	}
+
+	entries := make([]uint64, len(list))
+
+	for i, e := range list {
+		p, err := laneListElement(e, fields.ParentLanePositions, i)
+		if err != nil || !lane.Valid(p) {
+			return audit.ParentsMalformed, nil
+		}
+
+		entries[i] = p
+	}
+
+	return audit.ParentsPresent, entries
+}
+
+// auditSlots counts what the slot of each spent output in the record holds. A slot bin that is not
+// a whole number of positions, or covers more outputs than the record holds, is counted once as
+// unreadable.
+func auditSlots(bins aerospike.BinMap, tally *audit.Tally) {
+	utxos, _ := bins[fields.Utxos.String()].([]interface{})
+
+	var slots []byte
+
+	if v, found := bins[fields.SpendingLanePositions.String()]; found && v != nil {
+		b, ok := v.([]byte)
+		if !ok || len(b)%lane.PositionSize != 0 || len(b)/lane.PositionSize > len(utxos) {
+			tally.Inc(audit.SlotUnreadable, 1)
+			return
+		}
+
+		slots = b
+	}
+
+	for i, e := range utxos {
+		b, ok := e.([]byte)
+		if !ok || len(b) != spentUtxoSize {
+			continue
+		}
+
+		if bytes.Count(b[32:], []byte{frozenByte}) == spentUtxoSize-32 {
+			tally.Inc(audit.SlotFrozen, 1)
+			continue
+		}
+
+		var v uint64
+		if (i+1)*lane.PositionSize <= len(slots) {
+			v = binary.LittleEndian.Uint64(slots[i*lane.PositionSize:])
+		}
+
+		switch {
+		case v == lane.None:
+			tally.Inc(audit.SlotEmpty, 1)
+		case v == lane.CheckpointSpender:
+			tally.Inc(audit.SlotCheckpoint, 1)
+		case v == conversionSlotMarker:
+			tally.Inc(audit.SlotConversionMarker, 1)
+		case lane.Valid(v):
+			tally.Inc(audit.SlotPosition, 1)
+		default:
+			tally.Inc(audit.SlotInvalid, 1)
+		}
+	}
+}

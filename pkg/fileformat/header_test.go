@@ -284,6 +284,9 @@ func TestNewHeaderVersion(t *testing.T) {
 
 	_, err = NewHeaderVersion(FileTypeTx, 3)
 	require.Error(t, err)
+
+	_, err = NewHeaderVersion(FileType("unknown"), FormatVersionDefault)
+	require.Error(t, err, "an unknown file type is an error, not NewHeader's panic")
 }
 
 // TestReadHeaderFromBytes_ShortData tests ReadHeaderFromBytes with insufficient data
@@ -451,6 +454,10 @@ func TestFileTypeMagicsAreDistinct(t *testing.T) {
 	// The lane bitmaps file's name and magic are on disk beside every subtree.
 	require.Equal(t, "subtreeLaneBitmaps", FileTypeSubtreeLaneBitmaps.String())
 	require.Equal(t, [8]byte{'S', 'L', 'B', '-', '1', '.', '0', ' '}, FileTypeSubtreeLaneBitmaps.ToMagicBytes())
+
+	// And the proof file's, beside every block's subtrees.
+	require.Equal(t, "laneProof", FileTypeLaneProof.String())
+	require.Equal(t, [8]byte{'L', 'P', 'F', '-', '1', '.', '0', ' '}, FileTypeLaneProof.ToMagicBytes())
 }
 
 // TestMagicToFileTypeMapping tests the magicToFileType mapping
