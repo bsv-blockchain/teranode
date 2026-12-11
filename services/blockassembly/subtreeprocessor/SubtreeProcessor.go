@@ -263,7 +263,14 @@ type SubtreeProcessor struct {
 	capDroppedCount atomic.Int64
 	// capDropSeq counts the hashes ever added to the dropped set, so the dequeue loop can tell whether
 	// a round recorded one (refuseChildrenOfCapDrops)
-	capDropSeq     atomic.Uint64
+	capDropSeq atomic.Uint64
+	// capRoundMu orders an intake hold against a dequeue round's last check and insertion: the
+	// round holds it from refuseChildrenOfCapDrops until its transactions are in subtrees, so a hold
+	// recorded meanwhile waits, and a child the round admitted entered before the hold
+	capRoundMu sync.Mutex
+	// capRoundHook, when set by a test, runs while a dequeue round holds capRoundMu: once after it
+	// takes it, and again, released true, just before it lets it go
+	capRoundHook   func(released bool)
 	capPendingLock int
 
 	// recentMined holds the transaction sets of the blocks block assembly moved forward onto
@@ -1405,9 +1412,12 @@ func (stp *SubtreeProcessor) Start(ctx context.Context) {
 					// was dropped are kept out too, before any of the round joins a subtree. A block's
 					// deferred drain locks its own in applyRunningCap, right after it.
 					stp.lockPendingCapDrops(processorCtx)
+
+					unlockCapRound := stp.lockCapRound()
 					stp.refuseChildrenOfCapDrops(dequeueBatches, capDropSeq)
 
 					if len(dequeueBatches) == 0 {
+						unlockCapRound()
 						stp.setCurrentRunningState(StateRunning)
 						// Sleep briefly to avoid busy-wait when queue is empty.
 						// This prevents excessive CPU usage from goroutine scheduling overhead.
@@ -1436,6 +1446,7 @@ func (stp *SubtreeProcessor) Start(ctx context.Context) {
 							// If we can't create a subtree, we can't process this node.
 							// We should probably retry or abort, but here we skip to avoid crash.
 							stp.queue.settle(dequeuedItems)
+							unlockCapRound()
 
 							continue
 						}
@@ -1446,6 +1457,7 @@ func (stp *SubtreeProcessor) Start(ctx context.Context) {
 						if err = currentSubtree.AddCoinbaseNode(); err != nil {
 							stp.logger.Errorf("[SubtreeProcessor] error adding coinbase placeholder: %s", err)
 							stp.queue.settle(dequeuedItems)
+							unlockCapRound()
 
 							continue
 						}
@@ -1457,6 +1469,7 @@ func (stp *SubtreeProcessor) Start(ctx context.Context) {
 					if err = stp.rotateFullOpenSubtree(stp.processorContext(), false); err != nil {
 						stp.logger.Errorf("[SubtreeProcessor] error rotating a full open subtree: %s", err)
 						stp.queue.settle(dequeuedItems)
+						unlockCapRound()
 
 						continue
 					}
@@ -1558,6 +1571,7 @@ func (stp *SubtreeProcessor) Start(ctx context.Context) {
 					}
 
 					stp.queue.settle(dequeuedItems)
+					unlockCapRound()
 
 					// only after subtrees grew; the idle loop must stay free of subtree access.
 					// Before the drain below, which also reports a resize's tx map errors.

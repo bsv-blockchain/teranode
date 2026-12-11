@@ -671,6 +671,11 @@ func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) 
 		forked, child, grandchild := capTxHash("fork-mined"), capTxHash("child-of-fork-mined"), capTxHash("grandchild-of-fork-mined")
 		f.store.forkMined = map[chainhash.Hash]bool{forked: true}
 
+		// refused before insertion, they count as late children; a walk after insertion would count
+		// them as dropped descendants instead
+		lateRefused := promtestutil.ToFloat64(prometheusRunningCapArrivals.WithLabelValues(capArrivalLateChild, capArrivalRefused))
+		walkDropped := promtestutil.ToFloat64(prometheusRunningCapDropped.WithLabelValues(capDropDescendant))
+
 		require.Equal(t, Admitted, f.stp.AddPositionedBatchBounded(
 			[]subtreepkg.Node{{Hash: grandchild, Fee: 1, SizeInBytes: 1}, {Hash: child, Fee: 1, SizeInBytes: 1}, {Hash: forked, Fee: 1, SizeInBytes: 1}},
 			[]*subtreepkg.TxInpoints{capInpoints(child), capInpoints(forked), capInpoints(capTxHash("fork-mined-parent"))},
@@ -682,6 +687,72 @@ func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) 
 		require.Eventually(t, func() bool { return f.store.isLocked(child) && f.store.isLocked(grandchild) }, 2*time.Second, 5*time.Millisecond)
 		require.True(t, f.store.isLocked(forked))
 		f.requireInPool(t, false, forked, child, grandchild)
+		require.InDelta(t, 2, promtestutil.ToFloat64(prometheusRunningCapArrivals.WithLabelValues(capArrivalLateChild, capArrivalRefused))-lateRefused, 0)
+		require.InDelta(t, 0, promtestutil.ToFloat64(prometheusRunningCapDropped.WithLabelValues(capDropDescendant))-walkDropped, 0, "none entered the pool")
+	})
+
+	// An intake hold that lands during a dequeue round waits until the round's transactions are in
+	// subtrees, so the next round's walk finds a child the round admitted.
+	t.Run("an intake hold waits for the dequeue round", func(t *testing.T) {
+		f := newCapFixture(t, true)
+		f.stp.RecordReloadCap(capTestTip, f.testCap(), nil)
+
+		ctx, cancel := context.WithCancel(t.Context())
+		t.Cleanup(cancel)
+
+		held, child := capTxHash("held-mid-round"), capTxHash("child-of-held-mid-round")
+		f.store.forkMined = map[chainhash.Hash]bool{held: true}
+
+		holdDone := make(chan []bool, 1)
+
+		var (
+			once            sync.Once
+			holdFinished    atomic.Bool
+			pooledAtHold    atomic.Bool
+			pooledAtRelease atomic.Bool
+		)
+
+		f.stp.capRoundHook = func(released bool) {
+			if released {
+				// the first round to release after the hold started is the one holding it off
+				if !holdFinished.Load() && !pooledAtRelease.Load() {
+					pooledAtRelease.Store(f.stp.GetCurrentTxMap().Exists(child))
+				}
+
+				return
+			}
+
+			once.Do(func() {
+				go func() {
+					got := f.stp.HoldChildrenOfCappedParents([]subtreepkg.Node{{Hash: held}}, [][]uint64{{capOverPosition}})
+					pooledAtHold.Store(f.stp.GetCurrentTxMap().Exists(child))
+					holdFinished.Store(true)
+					holdDone <- got
+				}()
+
+				// the hold cannot be recorded while the round holds the lock
+				time.Sleep(50 * time.Millisecond)
+				require.False(t, holdFinished.Load())
+			})
+		}
+
+		require.Equal(t, Admitted, f.stp.AddPositionedBatchBounded(
+			[]subtreepkg.Node{{Hash: child, Fee: 1, SizeInBytes: 1}}, []*subtreepkg.TxInpoints{capInpoints(held)}, false, nil, []uint64{capFreshPosition}))
+
+		f.stp.Start(ctx)
+		t.Cleanup(func() { f.stp.Stop(context.Background()) })
+
+		select {
+		case got := <-holdDone:
+			require.Equal(t, []bool{true}, got)
+			require.True(t, pooledAtHold.Load(), "the round's child was in the pool before the hold was recorded")
+			require.True(t, pooledAtRelease.Load(), "the round lets the hold in only after its insertion")
+		case <-time.After(2 * time.Second):
+			require.FailNow(t, "the hold never ran")
+		}
+
+		require.Eventually(t, func() bool { return f.store.isLocked(child) && !f.stp.GetCurrentTxMap().Exists(child) }, 2*time.Second, 5*time.Millisecond,
+			"the round admitted the child before the hold, and the next round's walk takes it out")
 	})
 
 	// A drop recorded unlocked, then locked by a later drop, leaves nothing pending, in either order.

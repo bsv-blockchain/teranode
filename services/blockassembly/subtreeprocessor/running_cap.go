@@ -495,6 +495,17 @@ func (stp *SubtreeProcessor) HoldChildrenOfCappedParents(nodes []subtreepkg.Node
 		return nil
 	}
 
+	// Most arrivals spend no parent over the cap, and take no lock.
+	if view := stp.laneCap.Load(); view == nil || !slices.ContainsFunc(unminedParents, view.anyOver) {
+		return nil
+	}
+
+	// A dequeue round's last check and insertion run under capRoundMu, so a hold lands before the
+	// check, which then refuses the round's children of the held one, or after the round's
+	// transactions are in subtrees, which the next round's walk searches.
+	stp.capRoundMu.Lock()
+	defer stp.capRoundMu.Unlock()
+
 	// capMu orders the decision against a reorg's clearLaneCap, as it orders a publish: a hold
 	// judged by a cap the reorg is discarding is recorded before the clear, or not made.
 	stp.capMu.Lock()
@@ -526,6 +537,28 @@ func (stp *SubtreeProcessor) HoldChildrenOfCappedParents(nodes []subtreepkg.Node
 	}
 
 	return held
+}
+
+// lockCapRound takes capRoundMu while the running cap acts, and returns its release; with the cap
+// off it takes nothing.
+func (stp *SubtreeProcessor) lockCapRound() func() {
+	if stp.runningCapMode() != capAct {
+		return func() {}
+	}
+
+	stp.capRoundMu.Lock()
+
+	if stp.capRoundHook != nil {
+		stp.capRoundHook(false)
+	}
+
+	return func() {
+		if stp.capRoundHook != nil {
+			stp.capRoundHook(true)
+		}
+
+		stp.capRoundMu.Unlock()
+	}
 }
 
 // refuseChildrenOfCapDrops keeps out, under strict lane input, each of the round's admitted
