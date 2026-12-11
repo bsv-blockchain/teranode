@@ -1404,6 +1404,12 @@ func (u *Server) fetchAndStoreSubtreeAndSubtreeData(ctx context.Context, block *
 	// tryPeerForSubtree leaves a 404 uncharged. Charge it here unless every peer asked answered
 	// one, which points at data gone from the network rather than at a failing peer.
 	chargeNotFound := func() {
+		// Our own cancellation, such as a gone verdict for a sibling subtree ending the fetch, says
+		// nothing about the peers' 404s.
+		if ctx.Err() != nil {
+			return
+		}
+
 		for _, attempt := range attempts {
 			if isPeerNotFound(attempt.err) {
 				u.recordCatchupPeerFailure(attempt.peerID, attempt.err)

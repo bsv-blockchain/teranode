@@ -6510,6 +6510,7 @@ func TestFetchAndStoreSubtreeAndSubtreeData_EveryPeerAnswersNotFound(t *testing.
 		altStatus      int
 		lookupFails    bool
 		noAlternatives bool
+		cancelAfter404 bool
 		wantGone       bool
 		wantPeers      int
 		wantCharged    []string
@@ -6519,6 +6520,7 @@ func TestFetchAndStoreSubtreeAndSubtreeData_EveryPeerAnswersNotFound(t *testing.
 		{name: "the only peer answers 404", noAlternatives: true, wantGone: true, wantPeers: 1, wantCharged: []string{primaryID}},
 		{name: "one peer fails another way", altStatus: http.StatusInternalServerError, wantCharged: []string{primaryID, altID.String()}},
 		{name: "the peer lookup fails", lookupFails: true, wantCharged: []string{primaryID}},
+		{name: "our own cancellation after a 404", altStatus: http.StatusInternalServerError, cancelAfter404: true, wantUncharged: []string{primaryID}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			recorder := &subtreeAttributionP2PClient{peers: []*p2p.PeerInfo{{
@@ -6548,12 +6550,24 @@ func TestFetchAndStoreSubtreeAndSubtreeData_EveryPeerAnswersNotFound(t *testing.
 			httpmock.ActivateNonDefault(util.HTTPClient())
 			defer httpmock.DeactivateAndReset()
 
-			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree/%s", primaryURL, subtreeHash.String()), httpmock.NewStringResponder(http.StatusNotFound, "not found"))
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree/%s", primaryURL, subtreeHash.String()), func(*http.Request) (*http.Response, error) {
+				if tc.cancelAfter404 {
+					cancel() // a gone verdict for a sibling subtree ends the fetch
+				}
+
+				return httpmock.NewStringResponse(http.StatusNotFound, "not found"), nil
+			})
 			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree/%s", altURL, subtreeHash.String()), httpmock.NewStringResponder(tc.altStatus, "no"))
 
-			_, err := server.fetchAndStoreSubtreeAndSubtreeData(context.Background(), block, &subtreeHash, primaryID, primaryURL, nil)
+			_, err := server.fetchAndStoreSubtreeAndSubtreeData(ctx, block, &subtreeHash, primaryID, primaryURL, nil)
 			require.Error(t, err)
-			require.True(t, errors.Is(err, errors.ErrExternal), "every outcome here is still the all-peers-failed error")
+
+			if !tc.cancelAfter404 {
+				require.True(t, errors.Is(err, errors.ErrExternal), "every outcome here is still the all-peers-failed error")
+			}
 
 			gone := blockDataGoneFrom(err)
 			if !tc.wantGone {

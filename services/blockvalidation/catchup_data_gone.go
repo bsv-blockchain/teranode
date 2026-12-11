@@ -122,7 +122,8 @@ func (u *Server) readTipHash(ctx context.Context) (*chainhash.Hash, error) {
 // Catch-up validates the blocks before the gone one first, so the tip is normally its parent. If
 // the tip is another block, another path moved it or a block before the gone one failed, and no
 // stop is recorded. If the tip cannot be read, the stop is recorded and the next skip checks it.
-func (u *Server) stopCatchupForGoneData(ctx context.Context, found *blockDataGone) {
+// It reports whether a stop was recorded.
+func (u *Server) stopCatchupForGoneData(ctx context.Context, found *blockDataGone) bool {
 	if u.blockchainClient != nil {
 		tip, err := u.readTipHash(ctx)
 
@@ -131,7 +132,7 @@ func (u *Server) stopCatchupForGoneData(ctx context.Context, found *blockDataGon
 			u.logger.Warnf("[catchup] Could not read the tip after block %s was found gone from the peers asked; recording the stop, which the next catchup request checks against the tip: %v", found.blockHash.String(), err)
 		case *tip != found.parentHash:
 			u.logger.Infof("[catchup] Block %s at height %d has no data on the peers asked, but the tip %s is not its parent; no stop recorded", found.blockHash.String(), found.height, tip.String())
-			return
+			return false
 		}
 	}
 
@@ -157,15 +158,17 @@ func (u *Server) stopCatchupForGoneData(ctx context.Context, found *blockDataGon
 
 	if previous != nil && previous.blockHash == gone.blockHash {
 		u.logger.Infof("[catchup] Block %s at height %d: its data is still gone from the peers asked; checking again in %s", gone.blockHash.String(), gone.height, time.Until(gone.recheckAt).Round(time.Second))
-		return
+		return true
 	}
 
 	if gone.peers == 1 {
 		u.logger.Errorf("[catchup] Block %s at height %d cannot be validated: the only peer asked answered 404 for its subtree %s, so its data looks gone. This node stays at height %d and needs a reseed unless another peer serves it. Catchup stops, charges that peer in case it is lagging, and checks again on the first request after %s", gone.blockHash.String(), gone.height, gone.subtreeHash.String(), gone.height-1, blockDataGoneRecheckInterval)
-		return
+		return true
 	}
 
 	u.logger.Errorf("[catchup] Block %s at height %d cannot be validated: all %d peers asked answered 404 for its subtree %s, so its data looks gone from the network. This node stays at height %d and needs a reseed unless another peer serves it. Catchup stops, adds no charge for these 404s, and checks again on the first request after %s", gone.blockHash.String(), gone.height, gone.peers, gone.subtreeHash.String(), gone.height-1, blockDataGoneRecheckInterval)
+
+	return true
 }
 
 // skipCatchupWhileDataGone reports whether a catch-up should be skipped because the node is still

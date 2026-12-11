@@ -2997,7 +2997,21 @@ func (u *Server) processCatchupChItem(ctx context.Context, c processBlockCatchup
 	if u.skipCatchupWhileDataGone(ctx, c.block.Hash(), c.peerID) {
 		// A peer that never answered 404 may have announced the same block while this item was
 		// queued; its announcement is in the cached alternatives.
-		u.tryCachedCatchupAlternatives(ctx, c.block.Hash(), c.peerID)
+		walk := u.tryCachedCatchupAlternatives(ctx, c.block.Hash(), c.peerID)
+		if walk.localPanic {
+			attemptRecorded = true
+			u.endCatchupCycleOnLocalPanic(c.block.Hash())
+
+			return
+		}
+
+		// A cached source that failed some other way counts toward the cap, so the walk cannot
+		// rerun on every announcement while the stop holds.
+		if walk.failed && !walk.goneStop {
+			attemptRecorded = true
+			u.countFailedCatchupCycle(c.block.Hash())
+		}
+
 		u.processBlockNotify.Delete(*c.block.Hash())
 		u.catchupAlternatives.Delete(*c.block.Hash())
 		return
@@ -3012,15 +3026,15 @@ func (u *Server) processCatchupChItem(ctx context.Context, c processBlockCatchup
 	if u.policyDeclineAttemptsExhausted(c.block.Hash(), c.peerID) {
 		u.logger.Warnf("[catchup] Block %s from peer %s in cooldown after exhausting local-policy declines (cap %d); trying alternative peers", c.block.Hash().String(), c.peerID, u.settings.BlockValidation.MaxCorruptAttemptsPerBlock)
 
-		succeeded, localPanic := u.tryAlternativePeersForCatchup(ctx, c.block, c.peerID)
-		if localPanic {
+		walk := u.tryAlternativePeersForCatchup(ctx, c.block, c.peerID)
+		if walk.localPanic {
 			attemptRecorded = true
 			u.endCatchupCycleOnLocalPanic(c.block.Hash())
 
 			return
 		}
 
-		if !succeeded {
+		if !walk.succeeded {
 			blockHash := c.block.Hash()
 			u.logger.Warnf("[catchup] All alternative peers failed for block %s, clearing processing marker for retry", blockHash.String())
 			u.processBlockNotify.Delete(*blockHash)
@@ -3038,15 +3052,15 @@ func (u *Server) processCatchupChItem(ctx context.Context, c processBlockCatchup
 		u.logger.Warnf("[catchup][%s] peer %s (%s) refused as catchup source (%s), trying alternative peers", c.block.Hash().String(), c.peerID, c.baseURL, reason)
 
 		// Try alternative peers from P2P service instead of just skipping
-		succeeded, localPanic := u.tryAlternativePeersForCatchup(ctx, c.block, c.peerID)
-		if localPanic {
+		walk := u.tryAlternativePeersForCatchup(ctx, c.block, c.peerID)
+		if walk.localPanic {
 			attemptRecorded = true
 			u.endCatchupCycleOnLocalPanic(c.block.Hash())
 
 			return
 		}
 
-		if !succeeded {
+		if !walk.succeeded {
 			blockHash := c.block.Hash()
 			u.logger.Warnf("[catchup] All alternative peers failed for block %s, clearing processing marker for retry", blockHash.String())
 			u.processBlockNotify.Delete(*blockHash)
@@ -3078,8 +3092,22 @@ func (u *Server) processCatchupChItem(ctx context.Context, c processBlockCatchup
 		// Must run before the ErrExternal branch, which this error also matches.
 		if gone := blockDataGoneFrom(err); gone != nil {
 			attemptRecorded = true
-			u.stopCatchupForGoneData(ctx, gone)
-			u.tryCachedCatchupAlternatives(ctx, c.block.Hash(), c.peerID)
+			stopped := u.stopCatchupForGoneData(ctx, gone)
+
+			walk := u.tryCachedCatchupAlternatives(ctx, c.block.Hash(), c.peerID)
+			if walk.localPanic {
+				u.endCatchupCycleOnLocalPanic(c.block.Hash())
+
+				return
+			}
+
+			// With no stop recorded (the tip is not the gone block's parent, as on a heavier fork)
+			// nothing else limits the retries, so the cycle counts toward the cap like any
+			// all-peers-failed cycle.
+			if !walk.succeeded && !stopped && !walk.goneStop {
+				u.countFailedCatchupCycle(c.block.Hash())
+			}
+
 			u.processBlockNotify.Delete(*c.block.Hash())
 			u.catchupAlternatives.Delete(*c.block.Hash())
 
@@ -3252,8 +3280,8 @@ func (u *Server) processCatchupChItem(ctx context.Context, c processBlockCatchup
 		blockHash := c.block.Hash()
 
 		// First, try intelligent peer selection from P2P service
-		succeeded, localPanic := u.tryAlternativePeersForCatchup(ctx, c.block, c.peerID)
-		if succeeded {
+		walk := u.tryAlternativePeersForCatchup(ctx, c.block, c.peerID)
+		if walk.succeeded {
 			// Recovered via an alternative peer — reset the attempt counter.
 			u.clearCatchupAttempts(blockHash)
 			return
@@ -3261,7 +3289,7 @@ func (u *Server) processCatchupChItem(ctx context.Context, c processBlockCatchup
 
 		// A goroutine panicked in this node. Every cached alternative would hit the same bug,
 		// so end the cycle here, as the primary path does for that error.
-		if localPanic {
+		if walk.localPanic {
 			attemptRecorded = true
 			u.endCatchupCycleOnLocalPanic(blockHash)
 
@@ -3269,18 +3297,25 @@ func (u *Server) processCatchupChItem(ctx context.Context, c processBlockCatchup
 		}
 
 		// If P2P service peers didn't work, fall back to cached alternatives
-		catchupSucceeded := u.tryCachedCatchupAlternatives(ctx, blockHash, c.peerID)
+		cached := u.tryCachedCatchupAlternatives(ctx, blockHash, c.peerID)
+		if cached.localPanic {
+			attemptRecorded = true
+			u.endCatchupCycleOnLocalPanic(blockHash)
 
-		if !catchupSucceeded {
+			return
+		}
+
+		if !cached.succeeded {
 			// #1057: every peer source (P2P-selected and cached alternatives) failed
 			// this cycle. Count it toward the per-block cap (unless it made progress)
 			// so an incomplete block no peer can complete (e.g. ErrBlockIncomplete from
 			// a seeded peer) cannot re-enter catchup forever; re-enqueue is gated by
-			// catchupAttemptsExhausted once the cap is reached.
-			attemptRecorded = true
-			attempts := u.recordCatchupAttemptUnlessProgress(blockHash)
-			if u.settings.BlockValidation.CatchupMaxAttemptsPerBlock > 0 && attempts >= u.settings.BlockValidation.CatchupMaxAttemptsPerBlock {
-				u.logger.Warnf("[catchup] Block %s exhausted catchup attempts (%d/%d); entering cooldown before any further retry", blockHash.String(), attempts, u.settings.BlockValidation.CatchupMaxAttemptsPerBlock)
+			// catchupAttemptsExhausted once the cap is reached. A cycle that recorded a
+			// gone-data stop is not counted: the stop limits the retries, and a count here
+			// could refuse a later announcement of this block by a peer that never answered 404.
+			if !walk.goneStop && !cached.goneStop {
+				attemptRecorded = true
+				u.countFailedCatchupCycle(blockHash)
 			}
 
 			// Clear processing marker and alternatives to allow retries
@@ -3309,6 +3344,15 @@ func (u *Server) endCatchupCycleOnLocalPanic(blockHash *chainhash.Hash) {
 	u.logger.Warnf("[catchup] A goroutine panicked in this node validating block %s during an alternative peer's catchup (attempt %d/%d); ending this cycle and clearing markers to allow retry", blockHash.String(), attempts, u.settings.BlockValidation.CatchupMaxAttemptsPerBlock)
 	u.processBlockNotify.Delete(*blockHash)
 	u.catchupAlternatives.Delete(*blockHash)
+}
+
+// countFailedCatchupCycle counts a failed catchup cycle toward the per-block cap unless it made
+// progress, and logs when that exhausts the block's attempts.
+func (u *Server) countFailedCatchupCycle(blockHash *chainhash.Hash) {
+	attempts := u.recordCatchupAttemptUnlessProgress(blockHash)
+	if u.settings.BlockValidation.CatchupMaxAttemptsPerBlock > 0 && attempts >= u.settings.BlockValidation.CatchupMaxAttemptsPerBlock {
+		u.logger.Warnf("[catchup] Block %s exhausted catchup attempts (%d/%d); entering cooldown before any further retry", blockHash.String(), attempts, u.settings.BlockValidation.CatchupMaxAttemptsPerBlock)
+	}
 }
 
 // recordCatchupAttemptUnlessProgress records a failed catchup cycle toward the
