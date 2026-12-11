@@ -489,41 +489,49 @@ func (m *noParents) Get(chainhash.Hash) (*subtreepkg.TxInpoints, bool) {
 	return nil, false
 }
 
-func TestSubtreeStoreResult_MetaReadFailsThenSucceeds_MetaStored(t *testing.T) {
-	server, store, _, _ := setup(t)
-	subtree, txMap := makeSubtree(t, 9)
+func TestSubtreeStoreResult_MetaReadFailures(t *testing.T) {
+	tests := []struct {
+		name       string
+		fails      int
+		wantStored bool
+	}{
+		{name: "fails then succeeds: meta stored", fails: 1, wantStored: true},
+		{name: "always fails: failed after the retries", fails: 1 << 30},
+	}
 
-	p := startStorePipeline(t, server)
-	result := awaitResult(t, p.store(subtree, &flakyReads{TxInpointsMap: txMap, fails: 1}, false))
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server, store, _, _ := setup(t)
+			subtree, txMap := makeSubtree(t, 9)
 
-	require.True(t, result.OK(), "%+v", result)
-	require.True(t, result.MetaStored)
-	require.True(t, exists(t, store, subtree, fileformat.FileTypeSubtreeMeta))
-	p.requireAnnounced(t, subtree.RootHash())
-}
+			initPrometheusMetrics()
 
-func TestSubtreeStoreResult_MetaReadAlwaysFails_FailedAfterTheRetries(t *testing.T) {
-	server, store, _, _ := setup(t)
-	subtree, txMap := makeSubtree(t, 10)
+			before := testutil.ToFloat64(prometheusBlockAssemblySubtreeStoreFailed)
+			reads := &flakyReads{TxInpointsMap: txMap, fails: tt.fails}
 
-	initPrometheusMetrics()
+			p := startStorePipeline(t, server)
+			result := awaitResult(t, p.store(subtree, reads, false))
 
-	before := testutil.ToFloat64(prometheusBlockAssemblySubtreeStoreFailed)
+			if tt.wantStored {
+				require.True(t, result.OK(), "%+v", result)
+				require.True(t, result.MetaStored)
+				require.True(t, exists(t, store, subtree, fileformat.FileTypeSubtreeMeta))
+				p.requireAnnounced(t, subtree.RootHash())
 
-	reads := &flakyReads{TxInpointsMap: txMap, fails: 1 << 30}
+				return
+			}
 
-	p := startStorePipeline(t, server)
-	result := awaitResult(t, p.store(subtree, reads, false))
+			require.Error(t, result.Err, "a missing meta is a failure when the meta setting is on")
+			require.True(t, result.SubtreeStored, "the subtree itself was written")
+			require.False(t, result.OK())
+			require.False(t, exists(t, store, subtree, fileformat.FileTypeSubtreeMeta))
+			require.Equal(t, before+1, testutil.ToFloat64(prometheusBlockAssemblySubtreeStoreFailed))
 
-	require.Error(t, result.Err, "a missing meta is a failure when the meta setting is on")
-	require.True(t, result.SubtreeStored, "the subtree itself was written")
-	require.False(t, result.OK())
-	require.False(t, exists(t, store, subtree, fileformat.FileTypeSubtreeMeta))
-	require.Equal(t, before+1, testutil.ToFloat64(prometheusBlockAssemblySubtreeStoreFailed))
-
-	reads.mu.Lock()
-	defer reads.mu.Unlock()
-	require.Equal(t, metaBuildRetries+1, reads.reads, "each build stops at its first failed read: the first try and every retry")
+			reads.mu.Lock()
+			defer reads.mu.Unlock()
+			require.Equal(t, metaBuildRetries+1, reads.reads, "each build stops at its first failed read: the first try and every retry")
+		})
+	}
 }
 
 // cancelOnRead is a ParentTxMap whose read fails and cancels the context, as a shutdown during
