@@ -1922,6 +1922,10 @@ func walksToGenesisForALaneWithNoFloor(t *testing.T, store blockchainstore.Store
 	anchor := c.minedLine(b1, 3)
 	seedFloor(t, store, anchor) // lane 0's floor only
 
+	// The conversion's placeholder row: lane 255 position 1, at genesis only.
+	placeholder := lane.Pack(lane.BackfillLane, lane.BackfillSlotSentinel)
+	require.NoError(t, store.InsertLaneMapRows(context.Background(), 0, takes(t, lane.BackfillLane, lane.BackfillSlotSentinel)))
+
 	var above []lane.MapRow
 	if rowAbove {
 		above = takes(t, 3, 7)
@@ -1941,6 +1945,7 @@ func walksToGenesisForALaneWithNoFloor(t *testing.T, store blockchainstore.Store
 
 	v := r.MainView()
 	require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaFloor}, v.Lookup(lane.Pack(3, 5)))
+	require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaFloor}, v.Lookup(placeholder), "the placeholder's genesis row")
 	took7 := lane.Answer{}
 	if rowAbove {
 		took7 = lane.Answer{Mined: true, Via: lane.ViaFloor}
