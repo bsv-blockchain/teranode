@@ -1932,10 +1932,13 @@ func TestBoundedBatchPolicy(t *testing.T) {
 	}
 
 	t.Run("a give-back's unspend is sent once, inside the deadline", func(t *testing.T) {
-		tSettings := test.CreateBaseTestSettings(t)
-		require.NotZero(t, util.GetAerospikeWritePolicy(tSettings, 0).MaxRetries, "the default write retries")
+		configuredWrite := aerospike.NewWritePolicy(0, 0)
+		configuredWrite.MaxRetries = 5
+		configuredWrite.TotalTimeout = 30 * time.Second
+		configuredWrite.SocketTimeout = 30 * time.Second
 
-		got := teranode_aerospike.GiveBackWritePolicy(shortCtx, tSettings)
+		got := teranode_aerospike.GiveBackWritePolicy(shortCtx, configuredWrite)
+		require.Equal(t, 5, configuredWrite.MaxRetries, "the configured policy is not changed")
 		require.Zero(t, got.MaxRetries)
 		require.LessOrEqual(t, got.TotalTimeout, 2*time.Second)
 		require.Greater(t, got.TotalTimeout, time.Second)

@@ -11,7 +11,6 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
-	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
@@ -985,7 +984,7 @@ func (s *Store) giveBackSpends(ctx context.Context, spends []*utxo.Spend, txid c
 // overload retry (uaerospike.Client.ExecuteOnce). Unspend always runs as the UDF (useNativeForSubOp),
 // so this is the path executeTeranodeOp takes for it.
 func (s *Store) unspendGiveBack(ctx context.Context, sp *utxo.Spend) error {
-	return s.unspendLuaWith(ctx, sp, giveBackWritePolicy(ctx, s.settings), func(policy *aerospike.WritePolicy, key *aerospike.Key, args []any) (any, aerospike.Error) {
+	return s.unspendLuaWith(ctx, sp, giveBackWritePolicy(ctx, util.GetAerospikeWritePolicy(s.settings, 0)), func(policy *aerospike.WritePolicy, key *aerospike.Key, args []any) (any, aerospike.Error) {
 		return s.client.ExecuteOnce(policy, key, LuaPackage, "unspend", udfValues(args)...)
 	})
 }
@@ -993,12 +992,12 @@ func (s *Store) unspendGiveBack(ctx context.Context, sp *utxo.Spend) error {
 // giveBackWritePolicy is the write policy of a give-back's unspend: one send, inside ctx's deadline. The
 // give-back re-reads the record before each unspend, and a client retry of the unspend could land long
 // after that read, once another writer has replaced the record.
-func giveBackWritePolicy(ctx context.Context, tSettings *settings.Settings) *aerospike.WritePolicy {
-	policy := util.GetAerospikeWritePolicy(tSettings, 0)
+func giveBackWritePolicy(ctx context.Context, configured *aerospike.WritePolicy) *aerospike.WritePolicy {
+	policy := *configured
 	policy.MaxRetries = 0
 	boundTimeouts(ctx, &policy.BasePolicy)
 
-	return policy
+	return &policy
 }
 
 // fenceHeld reports whether txid's record is still unfinished and marked conflicting, as a settle or a
