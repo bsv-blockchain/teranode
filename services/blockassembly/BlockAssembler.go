@@ -5165,6 +5165,14 @@ func (b *BlockAssembler) loadUnminedTransactions(ctx context.Context, isReload b
 		return err
 	}
 
+	// the roots over the cap are locked first, so their descendants are judged only from the roots
+	// that locked, not from one a block mined since the read
+	unminedTransactions = reloadCap.filterRoots(unminedTransactions)
+
+	if err = b.lockReloadRoots(ctx, reloadCap); err != nil {
+		return err
+	}
+
 	unminedTransactions = reloadCap.filter(unminedTransactions)
 	lockedTransactions = reloadCap.unlockable(lockedTransactions)
 
@@ -6067,6 +6075,8 @@ func (b *BlockAssembler) loadUnminedSorted(ctx context.Context, it utxo.UnminedT
 			}
 
 			if !reloadCap.keep(unminedTx.Node.Hash, unminedTx.LanePosition, nil) {
+				reloadCap.skipRead(unminedTx)
+
 				continue
 			}
 
@@ -6105,6 +6115,12 @@ func (b *BlockAssembler) loadUnminedSorted(ctx context.Context, it utxo.UnminedT
 
 	laneToday.noteRead(uint64(totalProcessed)) //nolint:gosec // a count
 	laneToday.expect(0)
+
+	// the records over the cap were judged as they were read; they are locked before the drain judges
+	// their descendants, so those come only from the roots that locked
+	if err = b.lockReloadRoots(ctx, reloadCap); err != nil {
+		return err
+	}
 
 	// Fix data inconsistencies
 	if len(markAsMinedOnLongestChain) > 0 {

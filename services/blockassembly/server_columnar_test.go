@@ -545,8 +545,8 @@ type holdingSubtreeProcessor struct {
 
 const holdPosition = uint64(77)
 
-func (h *holdingSubtreeProcessor) HoldChildrenOfCappedParents(ctx context.Context, wait time.Duration, nodes []subtreepkg.Node, unminedParents [][]uint64,
-	admit func([]bool) bool) (bool, error) {
+func (h *holdingSubtreeProcessor) HoldChildrenOfCappedParents(ctx context.Context, wait time.Duration, nodes []subtreepkg.Node, _ []*subtreepkg.TxInpoints,
+	_ []uint64, unminedParents [][]uint64, admit func([]bool) bool) (bool, error) {
 	h.attempts++
 
 	if h.roundFor > 0 && (!h.roundFirstOnly || h.attempts == 1) {

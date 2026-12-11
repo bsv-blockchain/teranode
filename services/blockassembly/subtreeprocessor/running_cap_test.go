@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
@@ -19,6 +21,7 @@ import (
 	"github.com/bsv-blockchain/teranode/settings"
 	blob_memory "github.com/bsv-blockchain/teranode/stores/blob/memory"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
@@ -45,6 +48,21 @@ var (
 	capQuietPosition = lane.Pack(capTestQuietLane, 5)
 )
 
+// capOverDrops is a reload's dropped set of hashes whose own positions are over the cap.
+func capOverDrops(hashes ...chainhash.Hash) map[chainhash.Hash]*utxo.UnminedTransaction {
+	return capDropsAt(capOverPosition, hashes...)
+}
+
+// capDropsAt is a reload's dropped set of hashes at position.
+func capDropsAt(position uint64, hashes ...chainhash.Hash) map[chainhash.Hash]*utxo.UnminedTransaction {
+	dropped := make(map[chainhash.Hash]*utxo.UnminedTransaction, len(hashes))
+	for _, hash := range hashes {
+		dropped[hash] = &utxo.UnminedTransaction{Node: &subtreepkg.Node{Hash: hash}, LanePosition: position}
+	}
+
+	return dropped
+}
+
 // capLockStore records the store's lock calls on a UTXO store, and fails them while fail is set.
 type capLockStore struct {
 	utxo.Store
@@ -61,6 +79,33 @@ type capLockStore struct {
 	mined map[chainhash.Hash]bool
 	// forkMined are contained in a fork block, so LockUnmined reports them when it locks them
 	forkMined map[chainhash.Hash]bool
+	// conflicting are reported in a conflict by BatchDecorate, which reports mined ones mined and
+	// fails with readErr
+	conflicting map[chainhash.Hash]bool
+	readErr     error
+}
+
+func (s *capLockStore) BatchDecorate(ctx context.Context, reads []*utxo.UnresolvedMetaData, fieldNames ...fields.FieldName) error {
+	if err := s.Store.BatchDecorate(ctx, reads, fieldNames...); err != nil {
+		return err
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for _, read := range reads {
+		if read.Data == nil {
+			continue
+		}
+
+		read.Data.Conflicting = read.Data.Conflicting || s.conflicting[read.Hash]
+
+		if s.mined[read.Hash] {
+			read.Data.UnminedSince = 0
+		}
+	}
+
+	return s.readErr
 }
 
 func (s *capLockStore) failing() bool {
@@ -236,6 +281,11 @@ func (f *capFixture) testCap() *lane.Cap {
 	}}
 }
 
+// capView is the fixture's cap as published for the block at tip.
+func (f *capFixture) capView(tip uint32) *laneCapView {
+	return newLaneCapView(tip, f.testCap())
+}
+
 func (f *capFixture) readCap(_ context.Context, _ *chainhash.Hash, height uint32) (*lane.Cap, error) {
 	f.reads.Add(1)
 
@@ -326,6 +376,24 @@ func (f *capFixture) requireInPool(t *testing.T, in bool, hashes ...chainhash.Ha
 	for _, hash := range hashes {
 		require.Equal(t, in, f.stp.currentTxMap.Exists(hash), "tx %s in the pool", hash)
 	}
+}
+
+// poolIndexes is each pooled hash's place in the pool's order.
+func (f *capFixture) poolIndexes() map[chainhash.Hash]int {
+	at := make(map[chainhash.Hash]int)
+
+	subtrees := slices.Clone(f.stp.chainedSubtrees)
+	if current := f.stp.currentSubtree.Load(); current != nil {
+		subtrees = append(subtrees, current)
+	}
+
+	for _, st := range subtrees {
+		for _, node := range st.Nodes {
+			at[node.Hash] = len(at)
+		}
+	}
+
+	return at
 }
 
 // filter runs one arriving batch through the dequeue filter and returns the hashes it kept.
@@ -526,7 +594,7 @@ func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) 
 		f := newCapFixture(t, true)
 
 		dropped := capTxHash("dropped-at-reload")
-		f.stp.RecordReloadCap(capTestTip, f.testCap(), []chainhash.Hash{dropped})
+		f.stp.RecordReloadCap(capTestTip, f.testCap(), capOverDrops(dropped))
 
 		late, lateChild, grandchild := capTxHash("late"), capTxHash("late-child"), capTxHash("late-grandchild")
 		orphan, fresh, quiet := capTxHash("child-of-dropped"), capTxHash("fresh"), capTxHash("quiet")
@@ -580,7 +648,7 @@ func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) 
 		arrivalsBefore := promtestutil.ToFloat64(prometheusRunningCapArrivals.WithLabelValues(capArrivalCappedParent, capArrivalRefused))
 
 		admitted, err := f.stp.HoldChildrenOfCappedParents(t.Context(), time.Second,
-			[]subtreepkg.Node{{Hash: refused}, {Hash: fresh}}, [][]uint64{{capOverPosition}, {capFreshPosition}}, func(held []bool) bool {
+			[]subtreepkg.Node{{Hash: refused}, {Hash: fresh}}, nil, nil, [][]uint64{{capOverPosition}, {capFreshPosition}}, func(held []bool) bool {
 				require.Equal(t, []bool{true, false}, held)
 				require.False(t, f.stp.capRound().TryAcquire(1), "admit runs under the round lock")
 
@@ -776,7 +844,7 @@ func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) 
 		// the hold lands after the drain's filters
 		f.stp.capDrainFilteredHook = func() {
 			f.stp.droppedMu.Lock()
-			f.stp.recordCapDropLocked(held, capTestTip, false)
+			f.stp.recordCapDropLocked(held, capDrop{height: capTestTip, position: capOverPosition, locked: false})
 			f.stp.droppedMu.Unlock()
 		}
 
@@ -886,7 +954,7 @@ func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) 
 
 			f.stp.droppedMu.Lock()
 			for _, locked := range order {
-				f.stp.recordCapDropLocked(hash, capTestTip, locked)
+				f.stp.recordCapDropLocked(hash, capDrop{height: capTestTip, position: capOverPosition, locked: locked})
 			}
 			f.stp.droppedMu.Unlock()
 
@@ -901,7 +969,7 @@ func TestRunningCapMinedDroppedParentReleasesItsChildren(t *testing.T) {
 	f := newCapFixture(t, true)
 
 	dropped := capTxHash("dropped")
-	f.stp.RecordReloadCap(capTestTip, f.testCap(), []chainhash.Hash{dropped})
+	f.stp.RecordReloadCap(capTestTip, f.testCap(), capOverDrops(dropped))
 
 	require.Empty(t, f.filter(capTx{capTxHash("early-child"), dropped, capFreshPosition}))
 
@@ -912,35 +980,249 @@ func TestRunningCapMinedDroppedParentReleasesItsChildren(t *testing.T) {
 		"a child of a dropped tx another miner has since mined is admitted")
 }
 
+// createCapRecord creates an unmined record at the lane position, spending a parent that is not stored.
+func createCapRecord(t *testing.T, store utxo.Store, seed byte, position uint64) chainhash.Hash {
+	t.Helper()
+
+	parentHash := chainhash.Hash{0x7b, seed}
+
+	tx := bt.NewTx()
+	tx.Inputs = []*bt.Input{{PreviousTxOutIndex: 0, PreviousTxSatoshis: 2000, UnlockingScript: bscript.NewFromBytes([]byte{})}}
+	require.NoError(t, tx.Inputs[0].PreviousTxIDAdd(&parentHash))
+	require.NoError(t, tx.AddP2PKHOutputFromAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1000+uint64(seed)))
+
+	_, _, err := store.SpendAndCreate(t.Context(), tx, capTestTip-5, utxo.WithCreateOnly(), utxo.WithLanePosition(position))
+	require.NoError(t, err)
+
+	return *tx.TxIDChainHash()
+}
+
+// When a block mines a dropped parent, its dropped descendants whose own positions are not over the cap
+// rejoin the pool, parents first, and are unlocked. One spending another parent still unmined outside
+// the pool, one whose own position is over the cap, one in a conflict and one already mined stay out.
+func TestRunningCapMinedDroppedParentReadmitsItsDroppedDescendants(t *testing.T) {
+	f := newCapFixture(t, true)
+
+	stuck := capTxHash("stuck")
+	child := createCapRecord(t, f.store.Store, 0x61, capFreshPosition)
+	grandchild := createCapRecord(t, f.store.Store, 0x62, capFreshPosition+1)
+	outside := createCapRecord(t, f.store.Store, 0x63, capFreshPosition+2)
+	blocked := createCapRecord(t, f.store.Store, 0x64, capFreshPosition+3)
+	conflicted := createCapRecord(t, f.store.Store, 0x65, capFreshPosition+4)
+	oldArrival := createCapRecord(t, f.store.Store, 0x66, capOverPosition)
+	minedElsewhere := createCapRecord(t, f.store.Store, 0x67, capFreshPosition+5)
+	arrived := createCapRecord(t, f.store.Store, 0x68, capFreshPosition+6)
+	conflictedChild := createCapRecord(t, f.store.Store, 0x69, capFreshPosition+7)
+
+	// each spends stuck and child, so goes after child
+	diamonds := make([]chainhash.Hash, 6)
+	for i := range diamonds {
+		diamonds[i] = createCapRecord(t, f.store.Store, 0x90+byte(i), capFreshPosition+8+uint64(i))
+	}
+
+	twoParents := subtreepkg.NewTxInpointsFromPacked([]chainhash.Hash{stuck, outside}, []uint32{1, 0, 1, 0})
+
+	f.pool(t,
+		capTx{stuck, capTxHash("stuck-parent"), capOverPosition},
+		capTx{child, stuck, capFreshPosition},
+		capTx{grandchild, child, capFreshPosition + 1},
+		capTx{conflicted, stuck, capFreshPosition + 4},
+		capTx{minedElsewhere, stuck, capFreshPosition + 5},
+		capTx{conflictedChild, conflicted, capFreshPosition + 7},
+	)
+
+	for i, diamond := range diamonds {
+		parents := subtreepkg.NewTxInpointsFromPacked([]chainhash.Hash{stuck, child}, []uint32{1, 0, 1, 0})
+		require.NoError(t, f.stp.AddNodesDirectly([]*utxo.UnminedTransaction{
+			{Node: &subtreepkg.Node{Hash: diamond, Fee: 1, SizeInBytes: 1}, TxInpoints: &parents, LanePosition: capFreshPosition + 8 + uint64(i)},
+		}, true))
+	}
+	require.NoError(t, f.stp.AddNodesDirectly([]*utxo.UnminedTransaction{
+		{Node: &subtreepkg.Node{Hash: blocked, Fee: 7, SizeInBytes: 9}, TxInpoints: &twoParents, LanePosition: capFreshPosition + 3},
+	}, true))
+
+	f.moveForward(t, f.block(t, capTestTip, 2, capTxHash("mined")))
+	f.requireInPool(t, false, stuck, child, grandchild, blocked, conflicted, minedElsewhere, conflictedChild)
+	f.requireInPool(t, false, diamonds...)
+	require.Empty(t, f.filter(capTx{oldArrival, stuck, capOverPosition}), "an arrival over the cap is kept out")
+
+	// the dropped set keeps its own copy of an arrival's parents, not the batch's
+	arrival := &TxBatch{
+		nodes:      []subtreepkg.Node{{Hash: arrived, Fee: 1, SizeInBytes: 1}},
+		txInpoints: []*subtreepkg.TxInpoints{capInpoints(stuck)},
+		positions:  []uint64{capFreshPosition + 6},
+	}
+	f.stp.filterTxEra([]*TxBatch{arrival})
+	require.Empty(t, arrival.nodes, "an arriving child of a dropped parent is kept out")
+	arrival.txInpoints = arrival.txInpoints[:1]
+	arrival.txInpoints[0].ParentTxHashes[0] = capTxHash("reused")
+
+	require.Equal(t, int64(15), f.stp.capDroppedCount.Load())
+
+	f.store.setMined(minedElsewhere)
+
+	f.store.mu.Lock()
+	f.store.conflicting = map[chainhash.Hash]bool{conflicted: true}
+	f.store.mu.Unlock()
+
+	f.moveForward(t, f.block(t, capTestTip+1, 3, stuck))
+
+	f.requireInPool(t, true, child, grandchild, arrived)
+	f.requireInPool(t, true, diamonds...)
+
+	at := f.poolIndexes()
+	for _, diamond := range diamonds {
+		require.Less(t, at[child], at[diamond], "a parent goes back before its child")
+	}
+	require.False(t, f.store.isLocked(child), "unlocked once back in the pool")
+	require.False(t, f.store.isLocked(grandchild))
+	require.False(t, f.store.isLocked(arrived))
+
+	f.requireInPool(t, false, blocked, conflicted, oldArrival, minedElsewhere)
+	f.requireInPool(t, false, conflictedChild)
+	require.True(t, f.store.isLocked(blocked), "a parent still unmined outside the pool keeps it out")
+
+	for _, hash := range []chainhash.Hash{blocked, conflicted, oldArrival, minedElsewhere, conflictedChild} {
+		require.Contains(t, f.stp.capDropped, hash)
+	}
+
+	require.Equal(t, int64(5), f.stp.capDroppedCount.Load())
+}
+
+// A dropped child rejoins the pool when one block mines its dropped parent and its other parent before
+// the store reports that one mined; a failed store read retries at the next block.
+func TestRunningCapReadmitsWithASameBlockParentAndRetriesAFailedRead(t *testing.T) {
+	for _, failRead := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failed read %v", failRead), func(t *testing.T) {
+			f := newCapFixture(t, true)
+
+			stuck := capTxHash("stuck")
+			other := createCapRecord(t, f.store.Store, 0x71, capFreshPosition)
+			child := createCapRecord(t, f.store.Store, 0x72, capFreshPosition+1)
+			twoParents := subtreepkg.NewTxInpointsFromPacked([]chainhash.Hash{stuck, other}, []uint32{1, 0, 1, 0})
+
+			f.pool(t, capTx{stuck, capTxHash("stuck-parent"), capOverPosition}, capTx{other, capTxHash("other-parent"), capFreshPosition})
+			require.NoError(t, f.stp.AddNodesDirectly([]*utxo.UnminedTransaction{
+				{Node: &subtreepkg.Node{Hash: child, Fee: 1, SizeInBytes: 1}, TxInpoints: &twoParents, LanePosition: capFreshPosition + 1},
+			}, true))
+
+			f.moveForward(t, f.block(t, capTestTip, 2, capTxHash("mined")))
+			f.requireInPool(t, false, stuck, child)
+			f.requireInPool(t, true, other)
+
+			if failRead {
+				f.store.mu.Lock()
+				f.store.readErr = errors.NewStorageError("read failed")
+				f.store.mu.Unlock()
+			}
+
+			f.moveForward(t, f.block(t, capTestTip+1, 3, stuck, other))
+
+			if failRead {
+				f.requireInPool(t, false, child)
+
+				f.store.mu.Lock()
+				f.store.readErr = nil
+				f.store.mu.Unlock()
+
+				f.moveForward(t, f.block(t, capTestTip+2, 2, capTxHash("next")))
+			}
+
+			f.requireInPool(t, true, child)
+			require.False(t, f.store.isLocked(child))
+			require.Zero(t, f.stp.capDroppedCount.Load())
+		})
+	}
+}
+
+// At expiry a dropped child rejoins the pool once its parent is mined on the longest chain: a dropped
+// parent forgotten as mined, or a parent outside the dropped set mined while the child was kept.
+func TestRunningCapExpiryReadmitsAChildOfAMinedParent(t *testing.T) {
+	for _, parentDropped := range []bool{true, false} {
+		t.Run(fmt.Sprintf("parent dropped %v", parentDropped), func(t *testing.T) {
+			f := newCapFixture(t, true)
+			ctx := t.Context()
+
+			parent := createCapRecord(t, f.store.Store, 0x81, capOverPosition)
+			child := createCapRecord(t, f.store.Store, 0x82, capFreshPosition)
+			childDrop := capDropsAt(capFreshPosition, child)
+			childDrop[child].TxInpoints = capInpoints(parent)
+
+			// the parent expires a block before the child
+			expiry := uint32(capTestTip + capTestKeep)
+			if parentDropped {
+				f.stp.RecordReloadCap(capTestTip, f.testCap(), capOverDrops(parent))
+				f.stp.RecordReloadCap(capTestTip+1, f.testCap(), childDrop)
+			} else {
+				f.stp.RecordReloadCap(capTestTip, f.testCap(), childDrop)
+			}
+
+			f.stp.readmitCapDrops(ctx, f.capView(capTestTip+1))
+			f.requireInPool(t, false, child)
+
+			f.store.setMined(parent)
+
+			f.stp.expireCapDrops(ctx, f.capView(expiry))
+			f.stp.readmitCapDrops(ctx, f.capView(expiry))
+
+			f.requireInPool(t, true, child)
+			require.False(t, f.store.isLocked(child))
+			require.Zero(t, f.stp.capDroppedCount.Load())
+		})
+	}
+}
+
 // A dropped hash whose lock committed is kept for global_blockHeightRetention blocks, then locked
-// again and forgotten, since the validator's late unlock may have cleared it; a failed lock keeps it.
-// One whose lock has not committed is kept until it does.
+// again and forgotten once its own position is over the cap or the store no longer holds it unmined;
+// a failed lock keeps it. One whose lock has not committed is kept until it does, and one recorded with
+// no cap published is dated by the next expiry's tip.
 func TestRunningCapDroppedSetExpires(t *testing.T) {
 	f := newCapFixture(t, true)
 
 	locked, pending := capTxHash("locked"), capTxHash("pending")
-	f.stp.RecordReloadCap(capTestTip, f.testCap(), []chainhash.Hash{locked})
+	f.stp.RecordReloadCap(capTestTip, f.testCap(), capOverDrops(locked))
+
+	// a descendant whose own position is not over the cap, and a drop recorded with no cap published
+	fresh, undated := capTxHash("fresh"), capTxHash("undated")
+	f.stp.RecordReloadCap(capTestTip, f.testCap(), capDropsAt(capFreshPosition, fresh))
 
 	f.stp.droppedMu.Lock()
-	f.stp.recordCapDropLocked(pending, capTestTip, false)
+	f.stp.recordCapDropLocked(undated, capDrop{height: 0, position: capOverPosition, locked: true})
 	f.stp.droppedMu.Unlock()
 
-	f.stp.expireCapDrops(t.Context(), capTestTip+capTestKeep-1)
-	require.Equal(t, int64(2), f.stp.capDroppedCount.Load())
+	f.stp.expireCapDrops(t.Context(), f.capView(capTestTip))
+	require.Equal(t, uint32(capTestTip), f.stp.capDropped[undated].height, "an undated drop takes the tip, and is not forgotten as kept since height 0")
+
+	f.stp.droppedMu.Lock()
+	f.stp.recordCapDropLocked(pending, capDrop{height: capTestTip, position: capOverPosition, locked: false})
+	f.stp.droppedMu.Unlock()
+
+	f.stp.expireCapDrops(t.Context(), f.capView(capTestTip+capTestKeep-1))
+	require.Equal(t, int64(4), f.stp.capDroppedCount.Load())
 	require.Zero(t, f.store.lockCalls(), "nothing expires yet")
 
 	// the record was unlocked after the cap's lock, as the validator's late unlock leaves it
 	require.False(t, f.store.isLocked(locked))
 
 	f.store.failWith(errors.NewStorageError("lock refused"))
-	f.stp.expireCapDrops(t.Context(), capTestTip+capTestKeep)
-	require.Equal(t, int64(2), f.stp.capDroppedCount.Load(), "a failed lock keeps it")
+	f.stp.expireCapDrops(t.Context(), f.capView(capTestTip+capTestKeep))
+	require.Equal(t, int64(4), f.stp.capDroppedCount.Load(), "a failed lock keeps them")
 
 	f.store.failWith(nil)
-	f.stp.expireCapDrops(t.Context(), capTestTip+capTestKeep)
-	require.Equal(t, int64(1), f.stp.capDroppedCount.Load())
+	f.stp.expireCapDrops(t.Context(), f.capView(capTestTip+capTestKeep))
+	require.Equal(t, int64(2), f.stp.capDroppedCount.Load())
 	require.Contains(t, f.stp.capDropped, pending)
 	require.True(t, f.store.isLocked(locked), "locked again before it is forgotten")
+	require.NotContains(t, f.stp.capDropped, undated, "forgotten a retention after the tip that dated it")
+
+	require.Contains(t, f.stp.capDropped, fresh, "a position not over the cap keeps it: its lock may cover only the master record")
+	require.True(t, f.store.isLocked(fresh))
+	require.Equal(t, uint32(capTestTip+capTestKeep), f.stp.capDropped[fresh].height, "and its retention starts again")
+
+	f.store.setMined(fresh)
+	f.stp.expireCapDrops(t.Context(), f.capView(capTestTip+2*capTestKeep))
+	require.NotContains(t, f.stp.capDropped, fresh, "one the store no longer holds unmined is forgotten")
+	require.Equal(t, int64(1), f.stp.capDroppedCount.Load())
 }
 
 // A reorg's move-back returns an old tx to the pool, and the walk of the reorg's forward block finds
@@ -977,7 +1259,7 @@ func TestRunningCapRestartDroppedTxs(t *testing.T) {
 		f := newCapFixture(t, true)
 
 		dropped := capTxHash("dropped")
-		f.stp.RecordReloadCap(capTestTip, f.testCap(), []chainhash.Hash{dropped})
+		f.stp.RecordReloadCap(capTestTip, f.testCap(), capOverDrops(dropped))
 
 		finish := f.stp.RestartDroppedTxs()
 		require.Zero(t, f.stp.capDroppedCount.Load())
@@ -1063,7 +1345,7 @@ func TestRunningCapFailedMoveRestoresForgottenDrops(t *testing.T) {
 	f := newCapFixture(t, true)
 
 	mined, kept := capTxHash("mined"), capTxHash("kept")
-	f.stp.RecordReloadCap(capTestTip, f.testCap(), []chainhash.Hash{mined, kept})
+	f.stp.RecordReloadCap(capTestTip, f.testCap(), capOverDrops(mined, kept))
 
 	set := NewSortedHashSet(1)
 	require.NoError(t, set.Put(mined))
@@ -1073,9 +1355,11 @@ func TestRunningCapFailedMoveRestoresForgottenDrops(t *testing.T) {
 	require.Contains(t, forgotten, mined)
 	require.NotContains(t, f.stp.capDropped, mined)
 	require.Contains(t, f.stp.capDropped, kept)
+	require.Contains(t, f.stp.capReadmitFrom, mined, "its dropped children are looked at")
 
 	f.stp.restoreForgottenCapDrops(forgotten)
 	require.Contains(t, f.stp.capDropped, mined)
+	require.NotContains(t, f.stp.capReadmitFrom, mined, "a block that did not land readmits nothing")
 	require.Equal(t, int64(2), f.stp.capDroppedCount.Load())
 }
 
@@ -1182,7 +1466,7 @@ func BenchmarkRunningCapForkMinedWalk(b *testing.B) {
 func holdArrivals(ctx context.Context, stp *SubtreeProcessor, wait time.Duration, nodes []subtreepkg.Node, unminedParents [][]uint64) ([]bool, error) {
 	var held []bool
 
-	_, err := stp.HoldChildrenOfCappedParents(ctx, wait, nodes, unminedParents, func(h []bool) bool {
+	_, err := stp.HoldChildrenOfCappedParents(ctx, wait, nodes, nil, nil, unminedParents, func(h []bool) bool {
 		held = h
 
 		return true

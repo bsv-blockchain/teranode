@@ -141,7 +141,7 @@ func (stp *SubtreeProcessor) filterTxEra(batches []*TxBatch) {
 				position = b.positions[i]
 			}
 
-			if !stp.capAdmitLocked(capMode, capView, b.nodes[i].Hash, b.txInpoints[i], position) {
+			if !stp.capAdmitLocked(capMode, capView, b.nodes[i], b.txInpoints[i], position) {
 				continue
 			}
 
@@ -246,6 +246,7 @@ func (stp *SubtreeProcessor) RestartDroppedTxs() (finish func(reloaded bool)) {
 	stp.capDropped = nil
 	stp.capDroppedCount.Store(0)
 	stp.capPendingLock = 0
+	stp.capReadmitFrom = nil
 	stp.droppedMu.Unlock()
 
 	return func(reloaded bool) {
@@ -257,7 +258,7 @@ func (stp *SubtreeProcessor) RestartDroppedTxs() (finish func(reloaded bool)) {
 		defer stp.droppedMu.Unlock()
 
 		for hash, d := range prevCap {
-			stp.recordCapDropLocked(hash, d.height, d.locked)
+			stp.recordCapDropLocked(hash, d)
 		}
 
 		// Not through recordDroppedLocked: these drops were counted when they happened.

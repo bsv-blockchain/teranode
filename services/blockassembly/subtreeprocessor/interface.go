@@ -114,14 +114,15 @@ type Interface interface {
 	RestartDroppedTxs() (finish func(reloaded bool))
 
 	// RecordReloadCap publishes the running cap a reload judged its records by, read for the block at
-	// tip, and keeps as dropped the transactions it skipped for it, all of them locked. See
-	// running_cap.go.
-	RecordReloadCap(tip uint32, c *lane.Cap, dropped []chainhash.Hash)
+	// tip, and keeps as dropped the transactions it skipped for it, all of them locked, each as the
+	// reload read it. See running_cap.go.
+	RecordReloadCap(tip uint32, c *lane.Cap, dropped map[chainhash.Hash]*utxostore.UnminedTransaction)
 
 	// HoldChildrenOfCappedParents keeps out of the pool, under strict lane input, each arriving
 	// transaction with a parent still unmined on the longest chain whose lane position is over the
 	// running cap, recording the holds only when admit queued the rest. See running_cap.go.
-	HoldChildrenOfCappedParents(ctx context.Context, wait time.Duration, nodes []subtreepkg.Node, unminedParents [][]uint64, admit func(held []bool) bool) (bool, error)
+	HoldChildrenOfCappedParents(ctx context.Context, wait time.Duration, nodes []subtreepkg.Node, txInpoints []*subtreepkg.TxInpoints, positions []uint64,
+		unminedParents [][]uint64, admit func(held []bool) bool) (bool, error)
 
 	// Start starts the main processing goroutine for the SubtreeProcessor.
 	// This should be called after loading unmined transactions at startup to avoid race conditions.

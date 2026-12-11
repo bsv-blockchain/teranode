@@ -2503,7 +2503,7 @@ func (ba *BlockAssembly) addTxBatchHoldingCappedChildren(ctx context.Context, no
 	err := ba.admitWithBackpressure(ctx, func(wait time.Duration) (subtreeprocessor.Admission, error) {
 		verdict := subtreeprocessor.Admitted
 
-		_, err := ba.blockAssembler.subtreeProcessor.HoldChildrenOfCappedParents(ctx, wait, nodes, unminedParents, func(held []bool) bool {
+		_, err := ba.blockAssembler.subtreeProcessor.HoldChildrenOfCappedParents(ctx, wait, nodes, txInpoints, positions, unminedParents, func(held []bool) bool {
 			keptNodes, keptInpoints, keptHeights, keptPositions := keepUnheld(held, nodes, txInpoints, validatedHeights, positions)
 
 			added = len(keptNodes)

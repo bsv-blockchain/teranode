@@ -262,6 +262,9 @@ type SubtreeProcessor struct {
 	capRootsReady   bool
 	capDropped      map[chainhash.Hash]capDrop
 	capDroppedCount atomic.Int64
+	// capReadmitFrom holds the hashes that left the dropped set as no longer unmined since
+	// readmitCapDrops last ran, true for one a block mined. Guarded by droppedMu.
+	capReadmitFrom map[chainhash.Hash]bool
 	// capDropSeq counts the hashes ever added to the dropped set, so the dequeue loop can tell whether
 	// a round recorded one (refuseChildrenOfCapDrops)
 	capDropSeq atomic.Uint64
@@ -4749,80 +4752,93 @@ func (stp *SubtreeProcessor) removeTxsFromSubtrees(ctx context.Context, hashes [
 
 	defer deferFn()
 
-	removedAny := false
+	// Every hash is located before any subtree changes, so each lookup reads a node index that
+	// matches its subtree. Each subtree touched is then copied once, so a precomputed mining-data
+	// snapshot holding the original stays safe for concurrent reads, and its nodes are removed from the
+	// highest index down: RemoveNodeAtIndex shifts only the nodes after the one it removes. A copy per
+	// removed hash cost a whole subtree copy for each, which a bulk removal (the running cap's
+	// descendants, dropPooledDescendants) multiplied.
+	var currentIdx []int
+
+	chainedIdx := make(map[int][]int)
 
 	for _, hash := range hashes {
 		// find the transaction in the current and all chained subtrees
 		foundIndex, foundSubtreeIndex, txInpoints := stp.locateTxInSubtrees(hash)
+		if foundIndex < 0 {
+			continue
+		}
 
-		if foundIndex >= 0 {
-			removedAny = true
+		// Save to deleted backup map before removing (for Server fallback during async storage).
+		// locateTxInSubtrees already fetched this from currentTxMap when the shortcut ran;
+		// only fetch it again if it didn't (in-memory map, or found in the current subtree).
+		if txInpoints == nil {
+			txInpoints, _ = stp.currentTxMap.Get(hash)
+		}
 
-			// Save to deleted backup map before removing (for Server fallback during async storage).
-			// locateTxInSubtrees already fetched this from currentTxMap when the shortcut ran;
-			// only fetch it again if it didn't (in-memory map, or found in the current subtree).
-			if txInpoints == nil {
-				txInpoints, _ = stp.currentTxMap.Get(hash)
-			}
+		if txInpoints != nil {
+			stp.deletedTxs.Set(hash, *txInpoints)
+		}
+		stp.currentTxMap.Delete(hash)
 
-			if txInpoints != nil {
-				stp.deletedTxs.Set(hash, *txInpoints)
-			}
-			stp.currentTxMap.Delete(hash)
-
-			// we found the transaction in a subtree
-			if foundSubtreeIndex == -1 {
-				// it was found in the current subtree. Duplicate before mutating (mirroring
-				// the chained-subtree branch) so any precomputed mining-data snapshot holding
-				// the original stays safe for concurrent reads, and so the duplicate's node
-				// index is rebuilt fresh on the next lookup: RemoveNodeAtIndex leaves the index
-				// map stale for nodes after the removed one, which would otherwise corrupt the
-				// index used to remove a subsequent hash from the same subtree.
-				// a plain copy is enough: the trailing reChainSubtrees(0) rebuilds at the leaf
-				// count and retires what it replaces
-				originalSubtree := stp.currentSubtree.Load()
-				currentSubtree := originalSubtree.Duplicate()
-
-				if err := currentSubtree.RemoveNodeAtIndex(foundIndex); err != nil {
-					return errors.NewProcessingError("[SubtreeProcessor][removeTxsFromSubtrees][%s] error removing node from current subtree", hash.String(), err)
-				}
-
-				stp.currentSubtree.Store(currentSubtree)
-				// an mmap-backed original is released when the next block commits
-				stp.retireSubtrees(originalSubtree)
-
-				// the trailing reChainSubtrees(0) compacts every subtree, including the
-				// current one, after the loop completes
-				continue
-			}
-
-			// it was found in a chained subtree, remove it from there and chain the subtrees again from the point it was removed
-			// this is a bit more complex, as we need to remove the transaction from the subtree it is in and then make sure
-			// the subtrees are chained correctly again
-
-			// Deep copy the subtree before mutating so that any precomputed mining data
-			// snapshot that holds a pointer to the original remains safe for concurrent reads.
-			originalChainedSubtree := stp.chainedSubtrees[foundSubtreeIndex]
-			stp.chainedSubtrees[foundSubtreeIndex] = originalChainedSubtree.Duplicate()
-			// an mmap-backed original is released when the next block commits
-			stp.retireSubtrees(originalChainedSubtree)
-
-			if err := stp.chainedSubtrees[foundSubtreeIndex].RemoveNodeAtIndex(foundIndex); err != nil {
-				return errors.NewProcessingError("[SubtreeProcessor][removeTxsFromSubtrees][%s] error removing node from subtree", hash.String(), err)
-			}
+		if foundSubtreeIndex == -1 {
+			currentIdx = append(currentIdx, foundIndex)
+		} else {
+			chainedIdx[foundSubtreeIndex] = append(chainedIdx[foundSubtreeIndex], foundIndex)
 		}
 	}
 
 	// Nothing matched, so there is no hole to fill: skip the O(N) rebuild (which would
 	// also needlessly replace every subtree pointer and invalidate mining snapshots).
-	if !removedAny {
+	if len(currentIdx) == 0 && len(chainedIdx) == 0 {
 		return nil
+	}
+
+	if len(currentIdx) != 0 {
+		// a plain copy is enough: the trailing reChainSubtrees(0) rebuilds at the leaf count and
+		// retires what it replaces
+		originalSubtree := stp.currentSubtree.Load()
+		currentSubtree := originalSubtree.Duplicate()
+
+		if err := removeNodesAtIndexes(currentSubtree, currentIdx); err != nil {
+			return errors.NewProcessingError("[SubtreeProcessor][removeTxsFromSubtrees] error removing nodes from current subtree", err)
+		}
+
+		stp.currentSubtree.Store(currentSubtree)
+		// an mmap-backed original is released when the next block commits
+		stp.retireSubtrees(originalSubtree)
+	}
+
+	for subtreeIndex, indexes := range chainedIdx {
+		originalChainedSubtree := stp.chainedSubtrees[subtreeIndex]
+		stp.chainedSubtrees[subtreeIndex] = originalChainedSubtree.Duplicate()
+		// an mmap-backed original is released when the next block commits
+		stp.retireSubtrees(originalChainedSubtree)
+
+		if err := removeNodesAtIndexes(stp.chainedSubtrees[subtreeIndex], indexes); err != nil {
+			return errors.NewProcessingError("[SubtreeProcessor][removeTxsFromSubtrees] error removing nodes from chained subtree %d", subtreeIndex, err)
+		}
 	}
 
 	// all the chained subtrees should be complete, as we now have a hole in the one we just removed from
 	// we need to fill them up all again, including the current subtree
 	if err := stp.reChainSubtrees(0); err != nil {
 		return errors.NewProcessingError("[SubtreeProcessor][removeTxsFromSubtrees] error rechaining subtrees", err)
+	}
+
+	return nil
+}
+
+// removeNodesAtIndexes removes the nodes at indexes from st, highest first, so each index still names
+// the node it was found at; a repeated index is removed once.
+func removeNodesAtIndexes(st *subtreepkg.Subtree, indexes []int) error {
+	slices.Sort(indexes)
+	indexes = slices.Compact(indexes)
+
+	for i := len(indexes) - 1; i >= 0; i-- {
+		if err := st.RemoveNodeAtIndex(indexes[i]); err != nil {
+			return err
+		}
 	}
 
 	return nil
