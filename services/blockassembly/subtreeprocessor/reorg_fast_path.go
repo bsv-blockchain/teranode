@@ -102,7 +102,9 @@ func (stp *SubtreeProcessor) reorgInPlace(ctx context.Context, moveBackBlocks, m
 		stp.releaseForkPrepared()
 
 		if reason != "retired_build_running" { // that wait has just timed out
-			_, _ = stp.retiredForkBytesWithin(reorgGCCycles(), nil)
+			if _, err := stp.retiredForkBytesWithin(reorgGCCycles(), nil); err != nil {
+				stp.logger.Warnf("[reorgInPlace] a discarded set's build is still running after declining for %s: %v", reason, err)
+			}
 		}
 
 		stp.declineFastPath(reason)

@@ -70,7 +70,8 @@ type retiredForkSet struct {
 // freeze, and between the partitions of the freeze, so it ends within one subtree read or one partition's
 // layout. One stuck in a store read that ignores its context is not waited for past this: the reorg
 // declines the fast path and runs the slow path, which costs seconds on a large block, so five seconds
-// is the most a stuck builder adds. A variable so a test can shorten it.
+// is the most a stuck builder adds. That slow path then runs beside the stuck builder with no memory
+// gate, while the builder still holds its partial set. A variable so a test can shorten it.
 var retiredBuildWait = 5 * time.Second
 
 // forkPrepareWorkers is how many workers a prepare for a fork builds with: a quarter of the cores,

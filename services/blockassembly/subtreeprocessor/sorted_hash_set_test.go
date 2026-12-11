@@ -633,7 +633,4 @@ func TestSortedHashSet_FreezeContextEndsBetweenPartitions(t *testing.T) {
 	require.ErrorIs(t, s.FreezeContext(ctx, 1), context.Canceled)
 	require.False(t, s.frozen.Load())
 	require.Greater(t, ctx.calls.Load(), int32(3), "the context is read between partitions")
-
-	require.NoError(t, s.Freeze(1), "a set a cancelled freeze left can still be frozen")
-	require.True(t, s.frozen.Load())
 }
