@@ -46,9 +46,10 @@ func (stp *SubtreeProcessor) TxEra() (lo, hi uint32, ok bool) {
 // was kept out. A refused transaction is recorded so its descendants are refused too,
 // which is why callers offer transactions in queue order, parents before children. An
 // admitted transaction that was refused before is forgotten, so its own descendants are
-// admitted again. The caller holds droppedMu.
-func (stp *SubtreeProcessor) admitTxLocked(hash chainhash.Hash, inpoints *subtreepkg.TxInpoints, height uint32) bool {
-	if era := stp.txEra.Load(); era != nil && height != 0 && (height < era.lo || height > era.hi) {
+// admitted again. era is the caller's one snapshot of stp.txEra, so every decision of one pass
+// sees the same rules. The caller holds droppedMu.
+func (stp *SubtreeProcessor) admitTxLocked(era *txEra, hash chainhash.Hash, inpoints *subtreepkg.TxInpoints, height uint32) bool {
+	if era.excludes(height) {
 		stp.recordDroppedLocked(hash)
 		return false
 	}
@@ -74,6 +75,18 @@ func (stp *SubtreeProcessor) admitTxLocked(hash chainhash.Hash, inpoints *subtre
 	return true
 }
 
+// excludes reports whether a transaction validated at height (0 when untagged) is under other
+// rules than era's. A nil era admits every height.
+func (era *txEra) excludes(height uint32) bool {
+	return era != nil && height != 0 && (height < era.lo || height > era.hi)
+}
+
+// below reports whether a transaction validated at height was validated under an earlier era's
+// rules: the case block assembly rechecks (TakeTxEraRecheckRequested).
+func (era *txEra) below(height uint32) bool {
+	return era != nil && height != 0 && height < era.lo
+}
+
 func (stp *SubtreeProcessor) recordDroppedLocked(hash chainhash.Hash) {
 	if stp.droppedTxs == nil {
 		stp.droppedTxs = make(map[chainhash.Hash]struct{})
@@ -90,15 +103,6 @@ func (stp *SubtreeProcessor) recordDroppedLocked(hash chainhash.Hash) {
 // filterTxEra removes from the dequeued batches, in queue order, every transaction
 // admitTxLocked refuses. It runs before any of them is added to the tx map.
 func (stp *SubtreeProcessor) filterTxEra(batches []*TxBatch) {
-	// Registered before the unlock, so it runs after it: the hook must not run under droppedMu.
-	eraDropped := false
-
-	defer func() {
-		if eraDropped {
-			stp.notifyTxEraDrop()
-		}
-	}()
-
 	stp.droppedMu.Lock()
 	defer stp.droppedMu.Unlock()
 
@@ -110,7 +114,7 @@ func (stp *SubtreeProcessor) filterTxEra(batches []*TxBatch) {
 			b.validatedHeights = nil
 		}
 
-		if len(stp.droppedTxs) == 0 && stp.allInTxEra(b.validatedHeights) {
+		if len(stp.droppedTxs) == 0 && allInTxEra(era, b.validatedHeights) {
 			continue
 		}
 
@@ -122,9 +126,10 @@ func (stp *SubtreeProcessor) filterTxEra(batches []*TxBatch) {
 				height = b.validatedHeights[i]
 			}
 
-			if !stp.admitTxLocked(b.nodes[i].Hash, b.txInpoints[i], height) {
-				if era != nil && height != 0 && (height < era.lo || height > era.hi) {
-					eraDropped = true
+			if !stp.admitTxLocked(era, b.nodes[i].Hash, b.txInpoints[i], height) {
+				// No reload follows a dequeue: block assembly runs one to recheck it.
+				if era.below(height) {
+					stp.txEraRecheckRequested.Store(true)
 				}
 
 				continue
@@ -161,14 +166,9 @@ func (stp *SubtreeProcessor) filterTxEra(batches []*TxBatch) {
 // allInTxEra reports whether every height is untagged (0) or under the next block's rules, so
 // admitTxLocked would admit each one while nothing is kept out. It lets the common batch skip
 // the per-transaction pass.
-func (stp *SubtreeProcessor) allInTxEra(heights []uint32) bool {
-	era := stp.txEra.Load()
-	if era == nil {
-		return true
-	}
-
+func allInTxEra(era *txEra, heights []uint32) bool {
 	for _, h := range heights {
-		if h != 0 && (h < era.lo || h > era.hi) {
+		if era.excludes(h) {
 			return false
 		}
 	}
@@ -180,7 +180,8 @@ func (stp *SubtreeProcessor) allInTxEra(heights []uint32) bool {
 // given. validatedHeights holds, per transaction, the height it was validated at (0 when
 // unknown); block assembly derives it (see BlockAssembler.reloadValidatedHeights).
 func (stp *SubtreeProcessor) FilterUnminedTxEra(txs []*utxostore.UnminedTransaction, validatedHeights []uint32) []*utxostore.UnminedTransaction {
-	if stp.txEra.Load() == nil && stp.droppedCount.Load() == 0 {
+	era := stp.txEra.Load()
+	if era == nil && stp.droppedCount.Load() == 0 {
 		return txs
 	}
 
@@ -195,7 +196,7 @@ func (stp *SubtreeProcessor) FilterUnminedTxEra(txs []*utxostore.UnminedTransact
 			height = validatedHeights[i]
 		}
 
-		admitted := stp.admitTxLocked(tx.Node.Hash, tx.TxInpoints, height)
+		admitted := stp.admitTxLocked(era, tx.Node.Hash, tx.TxInpoints, height)
 
 		switch {
 		case admitted && kept != nil:
@@ -383,21 +384,9 @@ func (stp *SubtreeProcessor) strandedHeldNotMined(movedBack map[chainhash.Hash]b
 	return out
 }
 
-// SetTxEraDropHook sets fn to run when the dequeue keeps a transaction out for the height it
-// was validated at. No reload follows a dequeue, so without one such a transaction would never
-// be checked under the new rules; block assembly answers with a reload, which rechecks it. fn
-// runs on the dequeue path and must not block.
-func (stp *SubtreeProcessor) SetTxEraDropHook(fn func()) {
-	if fn == nil {
-		stp.txEraDropHook.Store(nil)
-		return
-	}
-
-	stp.txEraDropHook.Store(&fn)
-}
-
-func (stp *SubtreeProcessor) notifyTxEraDrop() {
-	if fn := stp.txEraDropHook.Load(); fn != nil {
-		(*fn)()
-	}
+// TakeTxEraRecheckRequested reports, and clears, whether the dequeue kept a transaction out
+// because it was validated under an earlier era's rules since the last call. No reload follows a
+// dequeue, so block assembly answers with one, which rechecks it under the next block's rules.
+func (stp *SubtreeProcessor) TakeTxEraRecheckRequested() bool {
+	return stp.txEraRecheckRequested.CompareAndSwap(true, false)
 }

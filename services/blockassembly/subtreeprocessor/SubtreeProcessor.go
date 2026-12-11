@@ -242,9 +242,9 @@ type SubtreeProcessor struct {
 	// emitted, kept for the reorg that marks them. Guarded by droppedMu.
 	strandedHeld []chainhash.Hash
 
-	// txEraDropHook runs when the dequeue keeps a transaction out for its validated height.
-	// See SetTxEraDropHook.
-	txEraDropHook atomic.Pointer[func()]
+	// txEraRecheckRequested is set when the dequeue keeps a transaction out for being validated
+	// under an earlier era's rules. See TakeTxEraRecheckRequested.
+	txEraRecheckRequested atomic.Bool
 
 	// recentMined holds the transaction sets of the blocks block assembly moved forward onto
 	// in the last blockassembly_minedTxSetRetention, so a late hand-off of a transaction one
@@ -7368,6 +7368,8 @@ func (stp *SubtreeProcessor) moveBackBlockBulkBuild(ctx context.Context, block *
 
 	pos := -1
 
+	era := stp.txEra.Load()
+
 	stp.droppedMu.Lock()
 	for idx, subtreeNodes := range subtreesNodes {
 		startIdx := 0
@@ -7377,7 +7379,7 @@ func (stp *SubtreeProcessor) moveBackBlockBulkBuild(ctx context.Context, block *
 		for i := startIdx; i < len(subtreeNodes); i++ {
 			pos++
 
-			if !stp.admitTxLocked(subtreeNodes[i].Hash, &subtreeMetaTxInpoints[idx][i], block.Height) {
+			if !stp.admitTxLocked(era, subtreeNodes[i].Hash, &subtreeMetaTxInpoints[idx][i], block.Height) {
 				droppedFromBlock = true
 
 				if droppedAt == nil {

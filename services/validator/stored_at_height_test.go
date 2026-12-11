@@ -1,10 +1,14 @@
 package validator
 
 import (
+	"context"
 	"net/url"
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/bscript"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	bec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/teranode/errors"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
@@ -113,6 +117,101 @@ func TestCheckStoredTxAtHeight(t *testing.T) {
 		err := CheckStoredTxAtHeight(tx, nil, coinbaseHeight, tSettings, blockOptions(mtp))
 		require.True(t, errors.Is(err, errors.ErrProcessing), "%v", err)
 	})
+}
+
+// TestApplyParentOutputs pins how a store answer extends an input and gives its height, as the
+// validator reads them: every input overwritten, an unmined parent at the unconfirmed sentinel.
+func TestApplyParentOutputs(t *testing.T) {
+	script := bscript.NewFromBytes([]byte{bscript.OpTRUE})
+	stale := bscript.NewFromBytes([]byte{bscript.OpFALSE})
+
+	newTx := func(inputs int) *bt.Tx {
+		tx := bt.NewTx()
+
+		for i := 0; i < inputs; i++ {
+			input := &bt.Input{PreviousTxOutIndex: uint32(i), PreviousTxSatoshis: 1, PreviousTxScript: stale} //nolint:gosec // a small index
+			require.NoError(t, input.PreviousTxIDAdd(&chainhash.Hash{byte(i + 1)}))
+			tx.Inputs = append(tx.Inputs, input)
+		}
+
+		return tx
+	}
+
+	t.Run("mined and not mined", func(t *testing.T) {
+		tx := newTx(2)
+
+		heights, err := ApplyParentOutputs(tx, []utxostore.ParentOutput{
+			{Status: utxostore.ParentOutputMined, Height: 42, Satoshis: 7, LockingScript: script},
+			{Status: utxostore.ParentOutputNotMined, Height: 99, Satoshis: 8, LockingScript: script},
+		})
+		require.NoError(t, err)
+		require.Equal(t, []uint32{42, unconfirmedParentHeight}, heights)
+
+		for i, want := range []uint64{7, 8} {
+			require.Equal(t, want, tx.Inputs[i].PreviousTxSatoshis, "input %d is overwritten", i)
+			require.Equal(t, script, tx.Inputs[i].PreviousTxScript, "input %d is overwritten", i)
+		}
+	})
+
+	tests := []struct {
+		name    string
+		answers []utxostore.ParentOutput
+		want    error
+	}{
+		{name: "parent not found", answers: []utxostore.ParentOutput{{Status: utxostore.ParentOutputTxNotFound}}, want: errors.ErrTxMissingParent},
+		{name: "no such output", answers: []utxostore.ParentOutput{{Status: utxostore.ParentOutputNoSuchIndex}}, want: errors.ErrTxInvalid},
+		{name: "a read fault", answers: []utxostore.ParentOutput{{Err: errors.NewStorageError("down")}}, want: errors.ErrProcessing},
+		{name: "no answer", answers: []utxostore.ParentOutput{{}}, want: errors.ErrProcessing},
+		{name: "one answer per input", answers: nil, want: errors.ErrProcessing},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := ApplyParentOutputs(newTx(1), tt.answers)
+			require.True(t, errors.Is(err, tt.want), "%v", err)
+		})
+	}
+}
+
+// TestBatchInputParents pins InputParents for many transactions: each parent read once, a missing
+// parent a verdict for the transaction spending it, a failed read an error for all.
+func TestBatchInputParents(t *testing.T) {
+	tSettings := test.CreateBaseTestSettings(t)
+	privateKey, publicKey := bec.PrivateKeyFromBytes([]byte("BATCH_INPUT_PARENTS_KEY!!!!!!!!!"))
+
+	coinbase := transactions.Create(t,
+		transactions.WithCoinbaseData(10, "/batch input parents/"),
+		transactions.WithP2PKHOutputs(2, 100_000, publicKey),
+	)
+	spend := func(vout uint32) *bt.Tx {
+		return transactions.Create(t, transactions.WithInput(coinbase, vout, privateKey), transactions.WithP2PKHOutputs(1, 90_000, publicKey))
+	}
+	orphan := transactions.Create(t, transactions.WithInput(spend(0), 0, privateKey), transactions.WithP2PKHOutputs(1, 80_000, publicKey))
+
+	ctx := t.Context()
+
+	utxoStoreURL, err := url.Parse("sqlitememory:///batch_input_parents")
+	require.NoError(t, err)
+
+	utxoStore, err := sql.New(ctx, ulogger.NewErrorTestLogger(t), tSettings, utxoStoreURL)
+	require.NoError(t, err)
+
+	_, err = utxoStore.Create(ctx, coinbase, 10, utxostore.WithMinedBlockInfo(utxostore.MinedBlockInfo{BlockID: 1, BlockHeight: 10}))
+	require.NoError(t, err)
+
+	parents, verdicts, err := BatchInputParents(ctx, utxoStore, []*bt.Tx{spend(0), orphan, spend(1)})
+	require.NoError(t, err)
+	require.Equal(t, []InputParent{{IsCoinbase: true, Height: 10}}, parents[0])
+	require.Equal(t, []InputParent{{IsCoinbase: true, Height: 10}}, parents[2])
+	require.NoError(t, verdicts[0])
+	require.True(t, errors.Is(verdicts[1], errors.ErrTxMissingParent), "%v", verdicts[1])
+	require.NoError(t, verdicts[2])
+
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+
+	_, _, err = BatchInputParents(cancelled, utxoStore, []*bt.Tx{spend(0)})
+	require.True(t, errors.Is(err, errors.ErrProcessing), "%v", err)
 }
 
 // requireTopLevelTxInvalid asserts the verdict is err's own code, not one wrapped deeper.

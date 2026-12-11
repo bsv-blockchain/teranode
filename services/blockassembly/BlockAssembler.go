@@ -122,11 +122,19 @@ type BlockAssembler struct {
 	// settleRetryScheduled is set while a retry of a failed settleTemplate is scheduled.
 	settleRetryScheduled atomic.Bool
 
-	// txRechecker rechecks a transaction kept out for the height it was validated at; nil
-	// leaves it out (tx_era_recheck.go). eraReloadRequested is set while a reload for one the
-	// dequeue kept out waits to be taken.
-	txRechecker        TxRechecker
-	eraReloadRequested atomic.Bool
+	// txRechecker rechecks a transaction kept out for being validated under an earlier era's
+	// rules; nil leaves it out (tx_era_recheck.go). txEraVerdicts remembers its verdicts for the
+	// era.
+	txRechecker   TxRechecker
+	txEraVerdicts txEraVerdicts
+
+	// txEraRecheckPending is set when the dequeue asked for a recheck (pollTxEraRecheck) and no
+	// reset has completed since. lastResetDone is when the last reset ended, or a recheck reset
+	// was queued; txEraRecheckMinInterval (zero means defaultTxEraRecheckMinInterval) is the
+	// least time from it to a recheck reset. Touched only by the main loop goroutine.
+	txEraRecheckPending     bool
+	lastResetDone           time.Time
+	txEraRecheckMinInterval time.Duration
 
 	// undecidedMu guards undecidedSince: each unmined transaction whose input check the store
 	// has not answered, with the time it was first left undecided. One undecided for longer than
@@ -561,11 +569,6 @@ func NewBlockAssembler(ctx context.Context, logger ulogger.Logger, tSettings *se
 	// Start, before the loop owns the heartbeat (issue 1447).
 	subtreeProcessor.SetProgressHook(b.heartbeat.BeatIfStarted)
 
-	// A transaction the dequeue keeps out for its validated height is rechecked by a reload.
-	if b.txRechecker != nil {
-		subtreeProcessor.SetTxEraDropHook(b.requestEraReload)
-	}
-
 	return b, nil
 }
 
@@ -821,6 +824,8 @@ func (b *BlockAssembler) startChannelListeners(ctx context.Context) (err error) 
 				}
 
 				b.requeueRefusedReset()
+
+				b.pollTxEraRecheck()
 
 				requested := b.subtreeProcessor.TakeResetRequested()
 				if b.diskTxMapResetPending {
@@ -1959,8 +1964,8 @@ func (b *BlockAssembler) currentTxEra() txEraRange {
 }
 
 // filterReloadByTxEra keeps out of a reload the transactions validated under other rules
-// than the next block's, and their descendants (subtreeprocessor.FilterUnminedTxEra).
-// blockHeights caches block id to height across the calls of one reload.
+// than the next block's, once those under an earlier era's are rechecked, and their descendants
+// (filterReloadTxEra). blockHeights caches block id to height across the calls of one reload.
 func (b *BlockAssembler) filterReloadByTxEra(ctx context.Context, txs []*utxo.UnminedTransaction, blockHeights map[uint32]uint32) ([]*utxo.UnminedTransaction, error) {
 	// Without an era the heights are not needed, but the recorded drops still apply.
 	if _, _, ok := b.subtreeProcessor.TxEra(); !ok {
@@ -1972,9 +1977,7 @@ func (b *BlockAssembler) filterReloadByTxEra(ctx context.Context, txs []*utxo.Un
 		return nil, err
 	}
 
-	b.recheckOutOfEra(ctx, txs, heights)
-
-	return b.subtreeProcessor.FilterUnminedTxEra(txs, heights), nil
+	return b.filterReloadTxEra(ctx, txs, heights)
 }
 
 // reloadValidatedHeights returns the height each reloaded transaction was validated at, 0
@@ -2091,7 +2094,10 @@ func (b *BlockAssembler) settleTemplate(ctx context.Context, header *model.Block
 
 	ctxLogger.Warnf("[BlockAssembler][%s] the next block falls under other transaction rules; rebuilding the template", header.Hash())
 
-	if err := b.reset(ctx); err != nil {
+	err := b.reset(ctx)
+	b.noteResetForTxEraRecheck(err)
+
+	if err != nil {
 		ctxLogger.Errorf("[BlockAssembler][%s] error rebuilding the template for new transaction rules: %v", header.Hash(), err)
 		prometheusBlockAssemblyProcessingStuck.WithLabelValues("tx_rules_reset").Inc()
 
@@ -3230,6 +3236,8 @@ func (b *BlockAssembler) onResetDone(storageTriggered bool, resp subtreeprocesso
 	if storageTriggered {
 		b.lastStorageResetDone = time.Now()
 	}
+
+	b.noteResetForTxEraRecheck(resetErr)
 
 	// Any rotation discards the phantom a pending reset was for.
 	if resp.Rotated {
@@ -6121,9 +6129,11 @@ func (b *BlockAssembler) loadUnminedSorted(ctx context.Context, it utxo.UnminedT
 		// parents-first tiebreak sees every member of a group.
 		orderEqualCreatedAtRunsParentsFirstWithHeights(batch, validatedHeights)
 
-		b.recheckOutOfEra(ctx, batch, validatedHeights)
-
-		batch = b.subtreeProcessor.FilterUnminedTxEra(batch, validatedHeights)
+		// The recheck beats once per chunk of the transactions it checks.
+		batch, filterErr := b.filterReloadTxEra(ctx, batch, validatedHeights)
+		if filterErr != nil {
+			return filterErr
+		}
 
 		// Checked after the era filter, as the in-memory path is, so a record the template keeps
 		// out cannot fail the reload. A failed reload is retried from an empty pool.

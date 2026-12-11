@@ -56,13 +56,13 @@ func getFreePort(t *testing.T) int {
 // code under test. Retrying the whole setup with freshly chosen ports resolves
 // it deterministically, the same way test/longtest/util/postgres/container.go
 // already retries the equivalent bind race for its Postgres container.
-func setupTest(t *testing.T) (*nodehelpers.BlockchainDaemon, *BlockAssembly, context.Context, context.CancelFunc, func()) {
+func setupTest(t *testing.T, opts ...Option) (*nodehelpers.BlockchainDaemon, *BlockAssembly, context.Context, context.CancelFunc, func()) {
 	const maxSetupAttempts = 3
 
 	var lastErr error
 
 	for attempt := 1; attempt <= maxSetupAttempts; attempt++ {
-		daemon, ba, ctx, cancel, cleanup, err := attemptSetupTest(t)
+		daemon, ba, ctx, cancel, cleanup, err := attemptSetupTest(t, opts...)
 		if err == nil {
 			return daemon, ba, ctx, cancel, cleanup
 		}
@@ -112,7 +112,7 @@ func waitForEarlyStartErr(readyCh <-chan struct{}, startErrCh chan error, timeou
 // attemptSetupTest performs a single setup attempt, returning an error instead
 // of failing the test outright so setupTest can retry on a port-bind race. Any
 // resource it created before failing is cleaned up before returning the error.
-func attemptSetupTest(t *testing.T) (daemon *nodehelpers.BlockchainDaemon, ba *BlockAssembly, ctx context.Context, cancel context.CancelFunc, cleanup func(), err error) {
+func attemptSetupTest(t *testing.T, opts ...Option) (daemon *nodehelpers.BlockchainDaemon, ba *BlockAssembly, ctx context.Context, cancel context.CancelFunc, cleanup func(), err error) {
 	if err = os.RemoveAll("./data"); err != nil {
 		return nil, nil, nil, nil, nil, err
 	}
@@ -161,7 +161,7 @@ func attemptSetupTest(t *testing.T) (daemon *nodehelpers.BlockchainDaemon, ba *B
 	}
 
 	// Use the blockchain client from the daemon which is already connected and running
-	newBA := New(ulogger.TestLogger{}, tSettings, memStore, utxoStore, blobStore, blockchainDaemon.BlockchainClient)
+	newBA := New(ulogger.TestLogger{}, tSettings, memStore, utxoStore, blobStore, blockchainDaemon.BlockchainClient, opts...)
 	if newBA == nil {
 		cancel()
 		blockchainDaemon.Stop()
@@ -873,7 +873,31 @@ func TestTxRulesChange_RebuildsTheTemplate(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			_, ba, ctx, cancel, cleanup := setupTest(t)
+			var (
+				recheckedMu sync.Mutex
+				// rechecked is the height each hash was rechecked at; recheckCalls how often.
+				rechecked    = map[chainhash.Hash]uint32{}
+				recheckCalls = map[chainhash.Hash]int{}
+				opts         []Option
+			)
+
+			if tt.wired {
+				opts = append(opts, WithTxRechecker(func(_ context.Context, hashes []chainhash.Hash, blockHeight uint32) ([]error, error) {
+					recheckedMu.Lock()
+					defer recheckedMu.Unlock()
+
+					verdicts := make([]error, len(hashes))
+					for i, hash := range hashes {
+						rechecked[hash] = blockHeight
+						recheckCalls[hash]++
+						verdicts[i] = tt.recheck
+					}
+
+					return verdicts, nil
+				}))
+			}
+
+			_, ba, ctx, cancel, cleanup := setupTest(t, opts...)
 			defer cancel()
 			defer cleanup()
 
@@ -883,22 +907,6 @@ func TestTxRulesChange_RebuildsTheTemplate(t *testing.T) {
 
 			if tt.sequential {
 				ba.settings.BlockAssembly.UnminedLoadingBatchSize = 0
-			}
-
-			var (
-				recheckedMu sync.Mutex
-				rechecked   = map[chainhash.Hash]uint32{}
-			)
-
-			if tt.wired {
-				ba.blockAssembler.txRechecker = func(_ context.Context, hash chainhash.Hash, blockHeight uint32) error {
-					recheckedMu.Lock()
-					defer recheckedMu.Unlock()
-
-					rechecked[hash] = blockHeight
-
-					return tt.recheck
-				}
 			}
 
 			if tt.diskSort {
@@ -981,6 +989,16 @@ func TestTxRulesChange_RebuildsTheTemplate(t *testing.T) {
 
 				require.True(t, ok, "the reload rechecks the transaction it would keep out")
 				require.Equal(t, uint32(100), height, "under the next block's rules")
+
+				// Another reload in the same era takes the remembered verdict.
+				require.NoError(t, ba.blockAssembler.resetAndWait(ctx, resetRequest{}))
+
+				recheckedMu.Lock()
+				calls := recheckCalls[*oldRules]
+				recheckedMu.Unlock()
+
+				require.Equal(t, 1, calls, "a verdict is remembered for the era")
+				require.Equal(t, tt.recheck == nil, inCandidate(oldRules), "and still decides the transaction")
 			}
 
 			child := chainhash.HashH([]byte("child-of-dropped-then-mined"))

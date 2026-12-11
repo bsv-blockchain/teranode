@@ -275,6 +275,11 @@ type Interface interface {
 	// acted on even while the disk tx map is degraded.
 	TakeDrainResetRequested() bool
 
+	// TakeTxEraRecheckRequested reports, and clears, whether the dequeue kept a transaction out
+	// for being validated under an earlier era's rules since the last call. BlockAssembler polls
+	// it once per heartbeat tick and answers with a reload, which rechecks the transaction.
+	TakeTxEraRecheckRequested() bool
+
 	// Remove removes a specific transaction from the processor by its hash.
 	// This is used when transactions become invalid or need to be excluded.
 	//
