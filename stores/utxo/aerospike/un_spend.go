@@ -202,7 +202,11 @@ loop:
 //   - prometheusUtxoMapReset: Successful unspends
 //   - prometheusUtxoMapErrors: Failed operations
 func (s *Store) unspendLua(ctx context.Context, spend *utxo.Spend) error {
-	policy := util.GetAerospikeWritePolicy(s.settings, 0)
+	return s.unspendLuaWith(ctx, spend, util.GetAerospikeWritePolicy(s.settings, 0))
+}
+
+// unspendLuaWith is unspendLua under the caller's write policy.
+func (s *Store) unspendLuaWith(ctx context.Context, spend *utxo.Spend, policy *aerospike.WritePolicy) error {
 
 	keySource := uaerospike.CalculateKeySource(spend.TxID, spend.Vout, s.utxoBatchSize)
 

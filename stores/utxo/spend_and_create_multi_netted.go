@@ -57,9 +57,9 @@ type UnfinishedListWriter interface {
 	// a record exists.
 	ReverseMissing(ctx context.Context, tx *bt.Tx, txid chainhash.Hash, blockHeight uint32) (reversed bool, err error)
 	// ReportUncheckedReleases logs and counts txids, which a list could not check or clear for a
-	// release (its bound ran out before the probe, or the probe or give-back failed), as a rollback
-	// that skips its probe is logged and counted: a write the list made for one a release deleted may
-	// be left naming no record.
+	// release (its bound ran out before the probe, the probe or give-back failed, or its own release
+	// failed), as a rollback that skips its probe is logged and counted: a write the list made for one
+	// a release deleted may be left naming no record, and a record whose release failed keeps its spends.
 	ReportUncheckedReleases(txids []chainhash.Hash)
 	// FinishFoundUnfinished finishes tx's record when it is one CreateUnfinished left unfinished and
 	// was not written by the caller, keeping every claim it holds. Any other record is left as it is.
@@ -224,6 +224,7 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 			// The parent's record is gone, so this child can never be finished: it is released, and the
 			// spends it made of outputs outside the list are given back.
 			if _, releaseErr := w.ReleaseUnfinished(reverseCtx, txs[i], txids[i], blockHeight); releaseErr != nil && !errors.Is(releaseErr, errors.ErrTxCreating) {
+				unchecked = append(unchecked, txids[i])
 				results[i] = SpendAndCreateMultiResult{Status: MultiTxFailed, Meta: results[i].Meta, Spends: results[i].Spends,
 					Err: errors.NewProcessingError("SpendAndCreateMulti: releasing %s, whose parent a release deleted, failed", txids[i], releaseErr)}
 
@@ -579,6 +580,8 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 	if levelMode {
 		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bound)
 
+		var unreleased []chainhash.Hash
+
 		for i := range txs {
 			if role[i] != nettedChained || !createdUnfinished[i] || !orphaned[i] {
 				continue
@@ -586,11 +589,16 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 
 			if _, releaseErr := w.ReleaseUnfinished(releaseCtx, txs[i], txids[i], blockHeight); releaseErr != nil &&
 				!errors.Is(releaseErr, errors.ErrTxNotFound) && !errors.Is(releaseErr, errors.ErrTxCreating) {
+				unreleased = append(unreleased, txids[i])
 				results[i].Err = errors.NewProcessingError("SpendAndCreateMulti: releasing %s, whose parent failed, failed", txids[i], releaseErr)
 			}
 		}
 
 		cancel()
+
+		if len(unreleased) > 0 {
+			w.ReportUncheckedReleases(unreleased)
+		}
 	}
 
 	lanes.settle(ctx, results)

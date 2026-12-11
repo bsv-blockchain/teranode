@@ -11,6 +11,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
@@ -382,36 +383,8 @@ func unfinishedShape(bins aerospike.BinMap) bool {
 	return creating && extra == 0 && !external
 }
 
-// readUnfinished reads whether txid's master record exists and whether it is one CreateUnfinished
-// left unfinished (unfinishedShape). Another kind of create still running holds the creating bin too,
-// and reads as an existing record.
-func (s *Store) readUnfinished(ctx context.Context, txid *chainhash.Hash) (exists, unfinished bool, err error) {
-	if err := ctx.Err(); err != nil {
-		return false, false, err
-	}
-
-	key, err := aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySource(txid, 0, s.utxoBatchSize))
-	if err != nil {
-		return false, false, err
-	}
-
-	policy := util.GetAerospikeReadPolicy(s.settings)
-	boundTimeouts(ctx, policy)
-
-	rec, aErr := s.client.Get(policy, key, fields.Creating.String(), fields.TotalExtraRecs.String(), fields.External.String())
-	if aErr != nil {
-		if aErr.Matches(types.KEY_NOT_FOUND_ERROR) {
-			return false, false, nil
-		}
-
-		return false, false, aErr
-	}
-
-	return true, unfinishedShape(rec.Bins), nil
-}
-
 // readSpenderRecord reads, for the replay probe, whether txid's master record exists, whether it is
-// unfinished (readUnfinished) and the height it was written at.
+// unfinished (unfinishedShape) and the height it was written at.
 func (s *Store) readSpenderRecord(ctx context.Context, txid *chainhash.Hash) (spenderRecord, error) {
 	if err := ctx.Err(); err != nil {
 		return spenderRecord{}, err
@@ -452,7 +425,7 @@ func (s *Store) FinishFoundUnfinished(ctx context.Context, _ *bt.Tx, txid chainh
 
 // ReportUncheckedReleases implements utxo.UnfinishedListWriter. It counts txids as indeterminate
 // rollbacks, the outcome of a rollback whose existence probe did not complete, and logs them, as
-// unspendRollback logs spends left dangling.
+// unspendRollback logs spends left dangling. A record whose release failed is counted the same way.
 func (s *Store) ReportUncheckedReleases(txids []chainhash.Hash) {
 	if len(txids) == 0 {
 		return
@@ -464,7 +437,7 @@ func (s *Store) ReportUncheckedReleases(txids []chainhash.Hash) {
 
 	shown := txids[:min(len(txids), 10)]
 
-	s.logger.Errorf("[SpendAndCreateMulti] %d transaction(s) the list could not check or clear for a release, so a write the list made for any of them a release deleted may be left dangling, the first %d: %v", len(txids), len(shown), shown)
+	s.logger.Errorf("[SpendAndCreateMulti] %d transaction(s) the list could not check or clear for a release, so a write the list made for any of them a release deleted may be left dangling, or a record whose release failed keeps its spends, the first %d: %v", len(txids), len(shown), shown)
 }
 
 // ReverseMissing implements utxo.UnfinishedListWriter. Like the rollback of a failed spend, it probes for
@@ -552,13 +525,17 @@ func (s *Store) SettleUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash.
 		return false, errors.NewProcessingError("[SettleUnfinished] %s changed while it was settled", txid)
 	}
 
+	if err := s.settleStep(txid, 2); err != nil {
+		return false, err
+	}
+
 	if stamped, err := s.stampSettled(ctx, txid); err != nil {
 		return false, err
 	} else if !stamped {
 		return s.settledElsewhere(ctx, txid)
 	}
 
-	if err := s.settleStep(txid, 2); err != nil {
+	if err := s.settleStep(txid, 3); err != nil {
 		return false, err
 	}
 
@@ -963,6 +940,8 @@ func (s *Store) settleSpends(tx *bt.Tx) ([]*utxo.Spend, error) {
 // An unspend refused for a hash mismatch (the previous outputs this attempt gave differ from the stored
 // output) is repeated with the hash the output stores, so a spend another writer of tx made with the
 // right previous outputs is still given back; the ownership check leaves an output tx does not own.
+//
+// Each unspend is sent once (giveBackWritePolicy), so it cannot land after a later read than its own.
 func (s *Store) giveBackSpends(ctx context.Context, spends []*utxo.Spend, txid chainhash.Hash, writtenAt uint32,
 	held func(context.Context, chainhash.Hash) (bool, error)) (bool, error) {
 	for _, sp := range spends {
@@ -984,7 +963,7 @@ func (s *Store) giveBackSpends(ctx context.Context, spends []*utxo.Spend, txid c
 			return false, err
 		}
 
-		err = s.unspendLua(ctx, sp)
+		err = s.unspendLuaWith(ctx, sp, giveBackWritePolicy(ctx, s.settings))
 		if errors.Is(err, errors.ErrUtxoHashMismatch) {
 			err = s.unspendStored(ctx, sp)
 		}
@@ -995,6 +974,17 @@ func (s *Store) giveBackSpends(ctx context.Context, spends []*utxo.Spend, txid c
 	}
 
 	return true, nil
+}
+
+// giveBackWritePolicy is the write policy of a give-back's unspend: one send, inside ctx's deadline. The
+// give-back re-reads the record before each unspend, and a client retry of the unspend could land long
+// after that read, once another writer has replaced the record.
+func giveBackWritePolicy(ctx context.Context, tSettings *settings.Settings) *aerospike.WritePolicy {
+	policy := util.GetAerospikeWritePolicy(tSettings, 0)
+	policy.MaxRetries = 0
+	boundTimeouts(ctx, &policy.BasePolicy)
+
+	return policy
 }
 
 // fenceHeld reports whether txid's record is still unfinished and marked conflicting, as a settle or a
@@ -1062,7 +1052,7 @@ func (s *Store) unspendStored(ctx context.Context, sp *utxo.Spend) error {
 	withStored := *sp
 	withStored.UTXOHash = stored
 
-	return s.unspendLua(ctx, &withStored)
+	return s.unspendLuaWith(ctx, &withStored, giveBackWritePolicy(ctx, s.settings))
 }
 
 // historicalSpend reports whether sp's output records a spend at least utxo.HistoricalSpendAge blocks
@@ -1098,7 +1088,7 @@ func (s *Store) historicalSpend(ctx context.Context, sp *utxo.Spend, writtenAt u
 	return utxo.IsHistoricalSpend(recorded, recorded != 0, writtenAt, s.settings.GetUtxoStoreBlockHeightRetention()), nil
 }
 
-// clearSettledCreating is step 3 of SettleUnfinished: it clears the creating bin of a conflicting
+// clearSettledCreating is step 4 of SettleUnfinished: it clears the creating bin of a conflicting
 // record. A record whose bin is already clear is left as it is.
 func (s *Store) clearSettledCreating(ctx context.Context, txid chainhash.Hash) error {
 	// An Aerospike write takes no context, so the deadline is checked here.

@@ -40,7 +40,7 @@ func (s *Store) GetConflictingChildren(ctx context.Context, hash chainhash.Hash)
 // SetConflicting sets the conflicting flag on the given transactions
 // the flag should always be stored and read on the main record.
 //
-// A record CreateUnfinished left unfinished still owns its spends, and the mark stamps a delete
+// A record CreateUnfinished left unfinished still owns its spends, and this mark stamps a delete
 // height, after which the pruner would delete it with those outputs still spent. Setting the flag
 // on one settles it instead (SettleUnfinished), which gives its spends back before the stamp.
 func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, setValue bool) ([]*utxo.Spend, []chainhash.Hash, error) {

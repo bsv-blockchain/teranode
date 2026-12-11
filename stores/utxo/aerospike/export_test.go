@@ -13,6 +13,9 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
+// GiveBackWritePolicy is giveBackWritePolicy, the write policy of a give-back's unspend.
+var GiveBackWritePolicy = giveBackWritePolicy
+
 // IndeterminateRollbacksForTest reads the indeterminate outcome of the partial-spend rollback counter.
 func IndeterminateRollbacksForTest() float64 {
 	return testutil.ToFloat64(prometheusUtxoPartialSpendRollbacks.WithLabelValues(utxo.RollbackOutcomeIndeterminate))

@@ -366,7 +366,7 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 			// The record exists and this call's spends of every input have landed, so the
 			// transaction is whole: a record an above-checkpoint list left unfinished is finished
 			// here, and one that cannot be is not reported as existing.
-			if finishErr := finishFoundRecord(ctx, s, tx, options); finishErr != nil {
+			if finishErr := finishFoundRecord(ctx, s, tx, blockHeight, options); finishErr != nil {
 				return nil, spends, finishErr
 			}
 
@@ -408,8 +408,10 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 
 // finishFoundRecord finishes the record a combined SpendAndCreate found existing once its own
 // spends landed, when the store writes unfinished records. The store decides from the record itself
-// whether it is one it left unfinished. A create-only call made no spends and finishes nothing.
-func finishFoundRecord(ctx context.Context, s SequentialStore, tx *bt.Tx, options *CreateOptions) error {
+// whether it is one it left unfinished. A create-only call made no spends and finishes nothing. A
+// record a release deleted after the create found it has this call's spends given back
+// (ReverseMissing), as a list does for a transaction a release deleted.
+func finishFoundRecord(ctx context.Context, s SequentialStore, tx *bt.Tx, blockHeight uint32, options *CreateOptions) error {
 	if options.CreateOnly {
 		return nil
 	}
@@ -425,6 +427,14 @@ func finishFoundRecord(ctx context.Context, s SequentialStore, tx *bt.Tx, option
 	}
 
 	if err := w.FinishFoundUnfinished(ctx, tx, *txid); err != nil {
+		if errors.Is(err, errors.ErrTxNotFound) {
+			if _, reverseErr := w.ReverseMissing(ctx, tx, *txid, blockHeight); reverseErr != nil {
+				w.ReportUncheckedReleases([]chainhash.Hash{*txid})
+
+				return errors.NewProcessingError("SpendAndCreate: %s was deleted before it was finished, and giving back its spends failed", txid, reverseErr)
+			}
+		}
+
 		return errors.NewProcessingError("SpendAndCreate: %s exists unfinished and could not be finished", txid, err)
 	}
 
