@@ -158,9 +158,9 @@ func refusedAsLockedUntilReleased(t *testing.T, open func(*testing.T) (*Store, c
 }
 
 // A create that carries its block and is never released keeps its lock on the identity row and the
-// containment row. Once the stamp deletes the identity row, the spend no longer sees the lock,
-// while Get still reports it from the containment row until a release clears it.
-func TestNeverReleasedCreateIsSpendableOnceStampedWhileGetStillReportsLocked(t *testing.T) {
+// containment row. Once the stamp deletes the identity row the spend no longer sees the lock; Get
+// reports it until the lookup floor passes the containment row, then answers from the coins.
+func TestNeverReleasedCreateIsSpendableOnceStamped(t *testing.T) {
 	parallelOnOwnDatabase(t)
 
 	s, ctx := newUncheckpointedStore(t)
@@ -188,6 +188,11 @@ func TestNeverReleasedCreateIsSpendableOnceStampedWhileGetStillReportsLocked(t *
 	require.NoError(t, s.SetBlockHeight(tip+1))
 	_, err = spendOnly(ctx, s, child, tip+1)
 	require.NoError(t, err, "no row the spend reads carries the lock any more")
+
+	require.NoError(t, s.SetBlockHeight(864))
+	data, err = s.Get(ctx, parent.TxIDChainHash())
+	require.NoError(t, err)
+	require.False(t, data.Locked, "below the lookup floor Get answers from the coins, which never carried the lock")
 }
 
 // The identity lock probe sits under an OR, so it cannot become an anti-join. Unfenced, the planner

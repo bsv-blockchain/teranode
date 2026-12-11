@@ -135,9 +135,9 @@ ON CONFLICT DO NOTHING`
 // in its own order. SetConflicting runs the whole transaction under withDeadlockRetry, the cure
 // the store uses for the same race between SetLocked and the mine.
 //
-// BOTH rows, for the reason setLockedSQL gives: the identity row is what a metadata read
-// shows, the UTXO row is what the spend path reads, and the spend path never looks at the
-// identity row. Moving only one leaves a transaction reporting itself conflicting while its
+// BOTH rows: the identity row is what a metadata read shows, and the UTXO row is where the
+// spend path reads the conflicting bit. The spend reads only the create-time lock from the
+// identity row (identLockedClause). Moving only one leaves a transaction reporting itself conflicting while its
 // UTXOs stay spendable. The UTXO bit is what makes the spend statement's flag mask refuse the
 // delete.
 //
