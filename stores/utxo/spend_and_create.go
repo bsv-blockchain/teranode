@@ -413,9 +413,9 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 
 // finishFoundRecord finishes the record a combined SpendAndCreate found existing once its own
 // spends landed, when the store writes unfinished records. The store decides from the record itself
-// whether it is one it left unfinished. A create-only call made no spends and finishes nothing. A
-// record a release deleted after the create found it has this call's spends given back
-// (ReverseMissing), as a list does for a transaction a release deleted; reversed reports that. Both
+// whether it is one it left unfinished. A create-only call made no spends and finishes nothing. When
+// the finish fails, a record a release deleted after the create found it has this call's spends
+// given back (ReverseMissing), as a list does for a transaction a release deleted; reversed reports that. Both
 // run under context.WithoutCancel(ctx), bounded as the rollback is (rollbackBound), so a caller that
 // ends between the create and the finish cannot leave its spends naming no record.
 func finishFoundRecord(ctx context.Context, s SequentialStore, tx *bt.Tx, blockHeight uint32, options *CreateOptions) (reversed bool, err error) {
@@ -437,17 +437,17 @@ func finishFoundRecord(ctx context.Context, s SequentialStore, tx *bt.Tx, blockH
 	defer cancel()
 
 	if err := w.FinishFoundUnfinished(finishCtx, tx, *txid); err != nil {
-		if errors.Is(err, errors.ErrTxNotFound) {
-			reversed, reverseErr := w.ReverseMissing(finishCtx, tx, *txid, blockHeight)
-			if reverseErr != nil {
-				w.ReportUncheckedReleases([]chainhash.Hash{*txid})
+		// A finish that timed out says no more than ErrTxNotFound whether a release deleted the
+		// record meanwhile, so every failure probes for it (ReverseMissing does) before it returns.
+		reversed, reverseErr := w.ReverseMissing(finishCtx, tx, *txid, blockHeight)
+		if reverseErr != nil {
+			w.ReportUncheckedReleases([]chainhash.Hash{*txid})
 
-				return false, errors.NewProcessingError("SpendAndCreate: %s was deleted before it was finished, and giving back its spends failed", txid, reverseErr)
-			}
+			return false, errors.NewProcessingError("SpendAndCreate: %s could not be finished, and checking for its release or giving back its spends failed: %v", txid, err, reverseErr)
+		}
 
-			if reversed {
-				return true, errors.NewProcessingError("SpendAndCreate: %s was deleted before it was finished, and its spends were given back", txid, err)
-			}
+		if reversed {
+			return true, errors.NewProcessingError("SpendAndCreate: %s was deleted before it was finished, and its spends were given back", txid, err)
 		}
 
 		return false, errors.NewProcessingError("SpendAndCreate: %s exists unfinished and could not be finished", txid, err)

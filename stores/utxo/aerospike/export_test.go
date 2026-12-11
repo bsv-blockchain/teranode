@@ -134,8 +134,8 @@ func (s *Store) SetSettleAfterStepForTest(f func(step int) bool) {
 	s.settleAfterStep = f
 }
 
-// SetGiveBackBeforeRetryForTest installs the hook a give-back runs between an unspend refused for a
-// hash mismatch and the re-read before its retry, and clears it when given nil.
+// SetGiveBackBeforeRetryForTest installs the hook a give-back's retry with the stored hash runs
+// between its read of the output and its re-read of the record, and clears it when given nil.
 func (s *Store) SetGiveBackBeforeRetryForTest(f func()) {
 	s.giveBackBeforeRetry = f
 }

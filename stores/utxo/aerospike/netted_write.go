@@ -942,8 +942,8 @@ func (s *Store) settleSpends(tx *bt.Tx) ([]*utxo.Spend, error) {
 // right previous outputs is still given back; the ownership check leaves an output tx does not own.
 //
 // Each unspend is sent once, with no client or overload retry (unspendGiveBack), right after a
-// re-read; a mismatched input's retry with the stored hash re-reads first. An overload answer fails
-// the give-back.
+// re-read; a mismatched input's retry with the stored hash reads the output first and re-reads the
+// record after it (unspendStored). An overload answer fails the give-back.
 func (s *Store) giveBackSpends(ctx context.Context, spends []*utxo.Spend, txid chainhash.Hash, writtenAt uint32,
 	held func(context.Context, chainhash.Hash) (bool, error)) (bool, error) {
 	for _, sp := range spends {
@@ -967,16 +967,10 @@ func (s *Store) giveBackSpends(ctx context.Context, spends []*utxo.Spend, txid c
 
 		err = s.unspendGiveBack(ctx, sp)
 		if errors.Is(err, errors.ErrUtxoHashMismatch) {
-			// The retry reads the output and sends again, so the record is re-read first.
-			if s.giveBackBeforeRetry != nil {
-				s.giveBackBeforeRetry()
+			var stillHeld bool
+			if stillHeld, err = s.unspendStored(ctx, sp, txid, held); !stillHeld {
+				return false, err
 			}
-
-			if ok, heldErr := held(ctx, txid); heldErr != nil || !ok {
-				return false, heldErr
-			}
-
-			err = s.unspendStored(ctx, sp)
 		}
 
 		if err != nil && !errors.Is(err, errors.ErrNotFound) && !errors.Is(err, errors.ErrTxNotFound) {
@@ -1033,11 +1027,15 @@ func (s *Store) recordMissing(ctx context.Context, txid chainhash.Hash) (bool, e
 }
 
 // unspendStored reverses sp under the utxo hash its output stores, in place of the hash sp carries. An
-// output with no record is left as it is.
-func (s *Store) unspendStored(ctx context.Context, sp *utxo.Spend) error {
+// output with no record is left as it is. The read of the output can wait out an overload for
+// minutes, so the record is re-read after it (held), right before the one send, and the send is
+// skipped once the give-back's time is up. held false, or an error from that re-read or the stop,
+// comes back as stillHeld false, and the give-back stops there.
+func (s *Store) unspendStored(ctx context.Context, sp *utxo.Spend, txid chainhash.Hash,
+	held func(context.Context, chainhash.Hash) (bool, error)) (stillHeld bool, err error) {
 	key, err := aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySource(sp.TxID, sp.Vout, s.utxoBatchSize))
 	if err != nil {
-		return errors.NewProcessingError("[SettleUnfinished] key for %s:%d", sp.TxID, sp.Vout, err)
+		return true, errors.NewProcessingError("[SettleUnfinished] key for %s:%d", sp.TxID, sp.Vout, err)
 	}
 
 	policy := *util.GetAerospikeReadPolicy(s.settings)
@@ -1046,33 +1044,45 @@ func (s *Store) unspendStored(ctx context.Context, sp *utxo.Spend) error {
 	rec, aErr := s.client.Get(&policy, key, fields.Utxos.String())
 	if aErr != nil {
 		if aErr.Matches(types.KEY_NOT_FOUND_ERROR) {
-			return nil
+			return true, nil
 		}
 
-		return errors.NewStorageError("[SettleUnfinished] reading %s:%d failed", sp.TxID, sp.Vout, aErr)
+		return true, errors.NewStorageError("[SettleUnfinished] reading %s:%d failed", sp.TxID, sp.Vout, aErr)
 	}
 
 	utxos, _ := rec.Bins[fields.Utxos.String()].([]interface{})
 	offset := int(s.calculateOffsetForOutput(sp.Vout))
 
 	if offset >= len(utxos) {
-		return nil
+		return true, nil
 	}
 
 	entry, _ := utxos[offset].([]byte)
 	if len(entry) < chainhash.HashSize {
-		return nil
+		return true, nil
 	}
 
 	stored, hashErr := chainhash.NewHash(entry[:chainhash.HashSize])
 	if hashErr != nil {
-		return errors.NewProcessingError("[SettleUnfinished] utxo hash of %s:%d", sp.TxID, sp.Vout, hashErr)
+		return true, errors.NewProcessingError("[SettleUnfinished] utxo hash of %s:%d", sp.TxID, sp.Vout, hashErr)
 	}
 
 	withStored := *sp
 	withStored.UTXOHash = stored
 
-	return s.unspendGiveBack(ctx, &withStored)
+	if s.giveBackBeforeRetry != nil {
+		s.giveBackBeforeRetry()
+	}
+
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return false, errors.NewStorageError("[SettleUnfinished] giving back %s's spend of %s:%d stopped", txid, sp.TxID, sp.Vout, ctxErr)
+	}
+
+	if ok, heldErr := held(ctx, txid); heldErr != nil || !ok {
+		return false, heldErr
+	}
+
+	return true, s.unspendGiveBack(ctx, &withStored)
 }
 
 // historicalSpend reports whether sp's output records a spend at least utxo.HistoricalSpendAge blocks

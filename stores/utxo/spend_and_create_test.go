@@ -61,6 +61,47 @@ func (f *fakeSequentialStore) Unspend(_ context.Context, spends []*Spend, _ ...b
 	return nil
 }
 
+// unfinishedSequentialStore is a fakeSequentialStore that writes unfinished records. It answers the
+// finish of a record the create found, the give-back for one a release deleted, and the report of a
+// failed give-back; the other UnfinishedListWriter methods are never called.
+type unfinishedSequentialStore struct {
+	fakeSequentialStore
+	UnfinishedListWriter
+
+	finishErr  error
+	reversed   bool
+	reverseErr error
+	// cancel ends the caller's context once the create has answered.
+	cancel context.CancelFunc
+
+	finishCtxErr error
+	reverseCalls int
+	unchecked    []chainhash.Hash
+}
+
+func (u *unfinishedSequentialStore) Create(ctx context.Context, tx *bt.Tx, h uint32, opts ...CreateOption) (*meta.Data, error) {
+	md, err := u.fakeSequentialStore.Create(ctx, tx, h, opts...)
+	u.cancel()
+
+	return md, err
+}
+
+func (u *unfinishedSequentialStore) FinishFoundUnfinished(ctx context.Context, _ *bt.Tx, _ chainhash.Hash) error {
+	u.finishCtxErr = ctx.Err()
+
+	return u.finishErr
+}
+
+func (u *unfinishedSequentialStore) ReverseMissing(_ context.Context, _ *bt.Tx, _ chainhash.Hash, _ uint32) (bool, error) {
+	u.reverseCalls++
+
+	return u.reversed, u.reverseErr
+}
+
+func (u *unfinishedSequentialStore) ReportUncheckedReleases(txids []chainhash.Hash) {
+	u.unchecked = append(u.unchecked, txids...)
+}
+
 // boundedSequentialStore names its own rollback bound.
 type boundedSequentialStore struct {
 	fakeSequentialStore
@@ -98,6 +139,47 @@ func TestSequentialSpendAndCreate(t *testing.T) {
 	ctx := context.Background()
 	logger := ulogger.TestLogger{}
 	tx := bt.NewTx()
+
+	// A record the create found is finished, under a context the caller's end does not reach. A
+	// failed finish is the call's failure, and probes for a release: a deleted record has the spends given back.
+	gone := errors.NewTxNotFoundError("deleted by a release")
+	for _, tc := range []struct {
+		name                                string
+		finishErr, reverseErr               error
+		reversed                            bool
+		want                                error
+		wantSpends, wantReverse, wantReport bool
+	}{
+		{name: "a found record finished answers that the transaction exists", want: errors.ErrTxExists, wantSpends: true},
+		{name: "a failed finish of a record still there is returned with the spends", finishErr: errors.NewStorageError("finish failed"), want: errors.ErrProcessing, wantSpends: true, wantReverse: true},
+		{name: "a timed-out finish of a record a release deleted has the spends given back", finishErr: errors.NewStorageError("finish timed out"), reversed: true, want: errors.ErrProcessing, wantReverse: true},
+		{name: "a record deleted before its finish has the spends given back, and none returned", finishErr: gone, reversed: true, want: errors.ErrProcessing, wantReverse: true},
+		{name: "a record written again before the give-back keeps the spends", finishErr: gone, want: errors.ErrProcessing, wantSpends: true, wantReverse: true},
+		{name: "a failed give-back is reported", finishErr: gone, reverseErr: errors.NewStorageError("give-back failed"), want: errors.ErrProcessing, wantSpends: true, wantReverse: true, wantReport: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			callerCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+
+			u := &unfinishedSequentialStore{
+				fakeSequentialStore: fakeSequentialStore{spends: []*Spend{{}}, createErr: errors.NewTxExistsError("found")},
+				finishErr:           tc.finishErr, reversed: tc.reversed, reverseErr: tc.reverseErr, cancel: cancel,
+			}
+
+			_, spends, err := SequentialSpendAndCreate(callerCtx, logger, u, tx, 100)
+			require.ErrorIs(t, err, tc.want)
+			require.NoError(t, u.finishCtxErr, "the finish ran under the caller's ended context")
+			require.Equal(t, tc.wantReverse, u.reverseCalls == 1)
+			require.Equal(t, tc.wantReport, len(u.unchecked) == 1)
+			require.Zero(t, u.unspendCalls, "a found record's spends are never rolled back")
+
+			if tc.wantSpends {
+				require.Len(t, spends, 1)
+			} else {
+				require.Nil(t, spends)
+			}
+		})
+	}
 
 	t.Run("happy path spends then creates", func(t *testing.T) {
 		f := &fakeSequentialStore{

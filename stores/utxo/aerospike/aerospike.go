@@ -350,8 +350,8 @@ type Store struct {
 	// answers true.
 	settleAfterStep func(step int) bool
 
-	// giveBackBeforeRetry is a test-only hook that a give-back runs after an unspend refused for a
-	// hash mismatch and before it re-reads the record for the retry; nil outside tests.
+	// giveBackBeforeRetry is a test-only hook that a give-back's retry with the stored hash runs after
+	// it read the output and before it re-reads the record; nil outside tests.
 	giveBackBeforeRetry func()
 
 	// reverseAfterProbe is a test-only hook that ReverseMissing runs after its probe found no record;
