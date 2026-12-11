@@ -43,15 +43,16 @@ import (
 // and for the same reason: written as a join the planner is free to hash the keys against a
 // whole partition.
 //
-// It returns each row it wrote with whether the payload it copied carried the locked bit ($7).
-// A transaction a block contains must not stay locked, so the mine releases that lock next. It
-// skips a transaction only when this says its row was copied unlocked and the marker clear,
-// which re-reads the identity row under its row lock, finds it unlocked too (recordMined).
+// A transaction a block contains must not stay locked, so the row is written without the
+// locked bit ($7) at any height, and the mine releases the lock everywhere else next. It returns
+// each row it wrote; the release skips a transaction only when it wrote one and the marker
+// clear, which re-reads the identity row under its row lock, finds the row unlocked
+// (recordMined).
 const recordMinedSQL = `
 INSERT INTO tx_mined (txid, mined_height, block_id, subtree_idx, created_height,
                       size_in_bytes, fee, tx_inpoints, locktime, created_at, flags)
 SELECT k.txid, $3::int, $4::int, $5::int, p.created_height, p.size_in_bytes, p.fee,
-       p.tx_inpoints, p.locktime, p.created_at, p.flags
+       p.tx_inpoints, p.locktime, p.created_at, p.flags & ~$7::smallint
   FROM unnest($2::bytea[]) AS k(txid)
  CROSS JOIN LATERAL (
    (SELECT 1 AS pri, i.created_height, i.size_in_bytes, i.fee, i.tx_inpoints, i.locktime,
@@ -69,12 +70,12 @@ SELECT k.txid, $3::int, $4::int, $5::int, p.created_height, p.size_in_bytes, p.f
    ORDER BY pri LIMIT 1 OFFSET 0
  ) AS p
 ON CONFLICT (txid, mined_height, block_id) DO NOTHING
-RETURNING txid, (flags & $7::smallint) <> 0`
+RETURNING txid`
 
 // recordMinedLaneSQL is recordMinedSQL carrying lane_position, for a database that has the column.
 var recordMinedLaneSQL = laneStatement(recordMinedSQL,
 	"created_at, flags)\nSELECT k.txid", "created_at, flags, lane_position)\nSELECT k.txid",
-	"p.tx_inpoints, p.locktime, p.created_at, p.flags\n", "p.tx_inpoints, p.locktime, p.created_at, p.flags, p.lane_position\n",
+	"p.tx_inpoints, p.locktime, p.created_at, p.flags & ~$7::smallint\n", "p.tx_inpoints, p.locktime, p.created_at, p.flags & ~$7::smallint, p.lane_position\n",
 	"i.created_at, i.flags\n", "i.created_at, i.flags, i.lane_position\n",
 	"m.created_at, m.flags\n", "m.created_at, m.flags, m.lane_position\n",
 )
@@ -83,7 +84,7 @@ var recordMinedLaneSQL = laneStatement(recordMinedSQL,
 // inpoints, for a database with that column (Store.laneParentColumn).
 var recordMinedLaneParentSQL = laneStatement(recordMinedLaneSQL,
 	"created_at, flags, lane_position)\nSELECT k.txid", "created_at, flags, lane_position, parent_lane_positions)\nSELECT k.txid",
-	"p.tx_inpoints, p.locktime, p.created_at, p.flags, p.lane_position\n", "p.tx_inpoints, p.locktime, p.created_at, p.flags, p.lane_position, p.parent_lane_positions\n",
+	"p.tx_inpoints, p.locktime, p.created_at, p.flags & ~$7::smallint, p.lane_position\n", "p.tx_inpoints, p.locktime, p.created_at, p.flags & ~$7::smallint, p.lane_position, p.parent_lane_positions\n",
 	"i.created_at, i.flags, i.lane_position\n", "i.created_at, i.flags, i.lane_position, i.parent_lane_positions\n",
 	"m.created_at, m.flags, m.lane_position\n", "m.created_at, m.flags, m.lane_position, m.parent_lane_positions\n",
 )
@@ -105,8 +106,10 @@ func (s *Store) recordMinedForm() string {
 // transactions, a competing block at the same height, locks none of their identity rows.
 //
 // It returns each row it cleared with whether that row is locked ($3). An update waits for a
-// writer still holding the row and then reads the row that writer committed, so a lock set
-// while the mine runs is seen here even when the insert read the row before it.
+// writer still holding a row it matches and then reads the row that writer committed, so a lock
+// set while the mine runs is seen here for a row whose marker is still set. A row whose marker
+// is already clear is not matched and not waited for, and a fork block's mine runs no marker
+// clear; recordMined releases those as main does, and a lock not yet committed can survive it.
 const clearMarkerSQL = `
 UPDATE tx_ident i
    SET off_chain_since = NULL
@@ -214,14 +217,31 @@ type minedCopy struct {
 // insertMined runs the insert for one leaf group and returns the rows it wrote. Each row says
 // whether the payload it copied, from the identity row or an earlier containment row, carried
 // the locked bit, so the mine can skip the release for transactions that were not locked.
-func (s *Store) insertMined(ctx context.Context, q querier, g leafBatch, info utxo.MinedBlockInfo, floor int32) ([]minedCopy, error) {
+func (s *Store) insertMined(ctx context.Context, q querier, g leafBatch, info utxo.MinedBlockInfo, floor int32) ([]chainhash.Hash, error) {
 	rows, err := q.Query(ctx, s.recordMinedForm(), g.leaf, g.txids,
 		int32(info.BlockHeight), int32(info.BlockID), int32(info.SubtreeIdx), floor, FlagLocked) //nolint:gosec // heights and ids fit
 	if err != nil {
 		return nil, errors.NewStorageError("[utxoset][SetMinedMulti] record mined", err)
 	}
+	defer rows.Close()
 
-	return scanLockedRows(rows, len(g.txids), "record mined")
+	inserted := make([]chainhash.Hash, 0, len(g.txids))
+
+	for rows.Next() {
+		var txid []byte
+
+		if err := rows.Scan(&txid); err != nil {
+			return nil, errors.NewStorageError("[utxoset][SetMinedMulti] record mined", err)
+		}
+
+		inserted = append(inserted, chainhash.Hash(txid))
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, errors.NewStorageError("[utxoset][SetMinedMulti] record mined", err)
+	}
+
+	return inserted, nil
 }
 
 // clearMarker clears one leaf group's unmined markers and returns each row it cleared with
@@ -235,7 +255,7 @@ func clearMarker(ctx context.Context, q querier, g leafBatch) ([]minedCopy, erro
 	return scanLockedRows(rows, len(g.txids), "clear marker")
 }
 
-// scanLockedRows reads the (txid, locked) rows of insertMined and clearMarker, and closes them.
+// scanLockedRows reads clearMarker's (txid, locked) rows, and closes them.
 func scanLockedRows(rows pgx.Rows, capacity int, what string) ([]minedCopy, error) {
 	defer rows.Close()
 
@@ -726,10 +746,10 @@ func (s *Store) recordMined(ctx context.Context, txids [][]byte, info utxo.Mined
 
 	floor := s.lookupFloor()
 
-	// skip lists the transactions whose release can be left out: the insert wrote their row
-	// from an unlocked payload, and the marker clear, which waits for any writer holding the
-	// identity row and keeps it locked until this transaction commits, found the row unlocked.
-	inserted := make(map[chainhash.Hash]bool, len(txids))
+	// skip lists the transactions whose release can be left out: the insert wrote their row,
+	// and the marker clear, which waits for any writer holding the identity row and keeps it
+	// locked until this transaction commits, found the row unlocked.
+	inserted := make(map[chainhash.Hash]struct{}, len(txids))
 	skip := make(map[chainhash.Hash]struct{}, len(txids))
 
 	for _, g := range leafGroups(txids) {
@@ -739,8 +759,8 @@ func (s *Store) recordMined(ctx context.Context, txids [][]byte, info utxo.Mined
 				return false, err
 			}
 
-			for _, row := range copied {
-				inserted[row.txid] = row.locked
+			for _, txid := range copied {
+				inserted[txid] = struct{}{}
 			}
 		}
 
@@ -754,16 +774,15 @@ func (s *Store) recordMined(ctx context.Context, txids [][]byte, info utxo.Mined
 		}
 
 		for _, row := range cleared {
-			if copiedLocked, ok := inserted[row.txid]; ok && !copiedLocked && !row.locked {
+			if _, ok := inserted[row.txid]; ok && !row.locked {
 				skip[row.txid] = struct{}{}
 			}
 		}
 	}
 
-	// The release runs for every other transaction: one whose copied payload or identity row
-	// was locked, one the insert wrote no row for, and one whose marker was already clear or
-	// that has no identity row, where nothing here waited for a concurrent lock. It runs after
-	// the insert, so it also clears the bit the insert copied.
+	// The release runs for every other transaction: one whose identity row was locked, one the
+	// insert wrote no row for, and one whose marker was already clear or that has no identity
+	// row, where nothing here waited for a concurrent lock.
 	locked := make([][]byte, 0, len(txids)-len(skip))
 
 	for _, txid := range txids {

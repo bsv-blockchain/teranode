@@ -58,6 +58,32 @@ func TestMiningReleasesTheLockSoChildrenCanSpend(t *testing.T) {
 	}
 }
 
+// A block below the lookup floor (a fork block found late, while the tip is far ahead) gets a
+// containment row the release's floored probe cannot reach, so the row must be written unlocked.
+func TestMiningAForkBlockBelowTheLookupFloorWritesAnUnlockedRow(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newUncheckpointedStore(t)
+
+	const height = 1000
+
+	parent := mkTx(t, 2, 5_000)
+	_, err := s.Create(ctx, parent, height, utxo.WithLocked(true))
+	require.NoError(t, err)
+
+	require.NoError(t, s.SetBlockHeight(height+1+s.lookupReach()+2*TxMinedPartitionBlocks))
+	require.Greater(t, s.lookupFloor(), int32(height+1), "the block must sit below the lookup floor")
+
+	_, err = s.SetMinedMulti(ctx, []*chainhash.Hash{parent.TxIDChainHash()},
+		utxo.MinedBlockInfo{BlockID: 7, BlockHeight: height + 1, OnLongestChain: false})
+	require.NoError(t, err)
+
+	var locked int
+	require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM tx_mined WHERE txid = $1 AND (flags & $2::smallint) <> 0`,
+		hashBytes(parent), FlagLocked).Scan(&locked))
+	require.Zero(t, locked, "the mine wrote a locked containment row below the lookup floor")
+}
+
 // Below the checkpoint quick validation creates a block's transactions locked and with their
 // block, so they have no identity row. A retry of that block inserts nothing, and a later block
 // copies the locked containment row; either way the mine releases the lock everywhere.
@@ -113,18 +139,13 @@ func TestMiningReleasesALockCommittedWhileItWaits(t *testing.T) {
 	_, err := s.Create(ctx, parent, height)
 	require.NoError(t, err)
 
-	locker, err := pgx.Connect(ctx, testDSN(t))
-	require.NoError(t, err)
-
-	defer func() { _ = locker.Close(context.Background()) }()
-
-	lockTx, err := locker.Begin(ctx)
+	// SetLocked's own statements, in a transaction left open: identity, containment and UTXO rows.
+	lockTx, err := s.pool.Begin(ctx)
 	require.NoError(t, err)
 
 	defer func() { _ = lockTx.Rollback(context.Background()) }()
 
-	_, err = lockTx.Exec(ctx, `UPDATE tx_ident SET flags = flags | $2::smallint WHERE txid = $1`, hashBytes(parent), FlagLocked)
-	require.NoError(t, err)
+	require.NoError(t, s.setLockedIn(ctx, lockTx, []chainhash.Hash{*parent.TxIDChainHash()}, true))
 
 	done := make(chan error, 1)
 
@@ -153,4 +174,8 @@ func TestMiningReleasesALockCommittedWhileItWaits(t *testing.T) {
 	got, err := s.Get(ctx, parent.TxIDChainHash(), fields.Locked)
 	require.NoError(t, err)
 	require.False(t, got.Locked, "a lock committed while the mine waited survived the mine")
+
+	child := payFrom(t, 1, []*bt.Tx{parent}, []uint32{0})
+	_, _, err = s.SpendAndCreate(ctx, child, height+2)
+	require.NoError(t, err, "a child of the mined transaction was refused")
 }
