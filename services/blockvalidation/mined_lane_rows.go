@@ -25,8 +25,10 @@ import (
 // block and a run that unmarks a block take no rows, and neither holds mined_set back. A failure
 // returns an error. The caller then leaves mined_set false for the retry, unless lane input is not
 // strict and the block's rows are already stored at generation 0 (markMinedIfLaneRowsStored).
+// Before the insert it writes the block's proof file from the same files (storeMinedProofFile), and
+// after it checks the file is still there (confirmMinedProofFile).
 // files are the block's lane bitmaps files the setMined worker read before its mined write, or nil
-// to read them here (laneBlockRows). members is what the block's mined write returned
+// to read them here (readMinedLaneFiles). members is what the block's mined write returned
 // for its members' own lane positions, nil when the run made no mined write (quick validation's
 // commit); once the rows are in, the membership check compares the two (checkLaneMembership), and
 // at strict lane input it compares them before the insert and refuses a mismatch or a member whose
@@ -35,6 +37,14 @@ func (u *BlockValidation) storeMinedLaneRows(ctx context.Context, block *model.B
 	files *minedLaneFiles, members *utxo.MinedLanePositions) error {
 	if unsetMined || meta.Invalid || u.settings == nil || !u.settings.UtxoStore.LaneMigration.Stamps() {
 		return nil
+	}
+
+	if files == nil {
+		var err error
+
+		if files, err = u.readMinedLaneFiles(ctx, block); err != nil {
+			return err
+		}
 	}
 
 	rows, err := u.laneBlockRows(ctx, block, meta.ID, files)
@@ -60,6 +70,16 @@ func (u *BlockValidation) storeMinedLaneRows(ctx context.Context, block *model.B
 		members = nil
 	}
 
+	// The proof file goes in after the checks and before the rows. An attempt the checks refuse
+	// neither writes one nor removes one an earlier attempt wrote.
+	proofWritten := false
+
+	if files != nil {
+		if proofWritten, err = u.storeMinedProofFile(ctx, block, meta.ID, files); err != nil {
+			return err
+		}
+	}
+
 	taken := rows.Taken
 
 	if len(rows.Rows) > 0 {
@@ -78,6 +98,10 @@ func (u *BlockValidation) storeMinedLaneRows(ctx context.Context, block *model.B
 	}
 
 	u.checkLaneMembership(block, meta.ID, taken, members)
+
+	if proofWritten {
+		return u.confirmMinedProofFile(ctx, block, meta.ID, files)
+	}
 
 	return nil
 }
@@ -357,29 +381,36 @@ func (u *BlockValidation) recordsNameABlockOnOurChain(ctx context.Context, block
 }
 
 // keepLaneBitmapsWithTheirSubtree gives the subtree's lane bitmaps file, just written with no
-// deletion height, the life of its subtree file. It stays permanent when the validated subtree
-// file has no scheduled deletion, as after the block persister made it permanent, and is otherwise
-// lowered to dah. The persister makes the subtree file permanent before it promotes this file, so
-// the subtree file is checked again after the lowering, and a promotion that ran alongside is not
-// undone. When the lowering, the second check or the final cancel fails, the file is made permanent
-// again, as a failed first check leaves a file just written. A file read after a restart keeps
-// what it had when the first check fails, and the retry, which reconciles it again, decides. The calls are bounded by keepLaneBitmapsCheckTimeout.
+// deletion height, the life of its subtree file (keepLaneFileWithSubtree).
 func (u *BlockValidation) keepLaneBitmapsWithTheirSubtree(ctx context.Context, hash *chainhash.Hash, dah uint32) error {
+	return u.keepLaneFileWithSubtree(ctx, hash, hash, fileformat.FileTypeSubtreeLaneBitmaps, dah)
+}
+
+// keepLaneFileWithSubtree gives a lane file at key, a lane bitmaps file or a block's proof file, the
+// life of subtree's file. It stays permanent when the validated subtree file has no scheduled
+// deletion, as after the block persister made it permanent, and is otherwise lowered to dah. The
+// persister makes the subtree file permanent before it promotes the lane file, so the subtree file
+// is checked again after the lowering, and a promotion that ran alongside is not undone. When the
+// lowering, the second check or the final cancel fails, the file is made permanent again, as a
+// failed first check leaves a file just written. A lane bitmaps file read after a restart keeps
+// what it had when the first check fails, and the retry, which reconciles it again, decides. The
+// calls are bounded by keepLaneBitmapsCheckTimeout.
+func (u *BlockValidation) keepLaneFileWithSubtree(ctx context.Context, subtree, key *chainhash.Hash, fileType fileformat.FileType, dah uint32) error {
 	ctx, cancel := context.WithTimeout(ctx, keepLaneBitmapsCheckTimeout)
 	defer cancel()
 
-	permanent, err := u.subtreeFilePermanent(ctx, hash)
+	permanent, err := u.subtreeFilePermanent(ctx, subtree)
 	if err != nil {
 		return err
 	}
 
 	if !permanent {
-		if err = u.subtreeStore.SetDAH(ctx, hash[:], fileformat.FileTypeSubtreeLaneBitmaps, dah); err == nil {
-			permanent, err = u.subtreeFilePermanent(ctx, hash)
+		if err = u.subtreeStore.SetDAH(ctx, key[:], fileType, dah); err == nil {
+			permanent, err = u.subtreeFilePermanent(ctx, subtree)
 		}
 
 		if err != nil {
-			u.keepLaneBitmapsForGood(ctx, hash)
+			u.keepLaneFileForGood(ctx, key, fileType)
 
 			return err
 		}
@@ -391,8 +422,8 @@ func (u *BlockValidation) keepLaneBitmapsWithTheirSubtree(ctx context.Context, h
 
 	// Also cancels a deletion an earlier writer of this file scheduled. Failed, as when the bound
 	// ends, the file may be left lowered under a permanent subtree file, so it is made permanent again.
-	if err = u.subtreeStore.SetDAH(ctx, hash[:], fileformat.FileTypeSubtreeLaneBitmaps, 0); err != nil {
-		u.keepLaneBitmapsForGood(ctx, hash)
+	if err = u.subtreeStore.SetDAH(ctx, key[:], fileType, 0); err != nil {
+		u.keepLaneFileForGood(ctx, key, fileType)
 
 		return err
 	}
@@ -439,24 +470,24 @@ func (u *BlockValidation) reconcileLaneBitmapsAfterStop(ctx context.Context, blo
 	return nil
 }
 
-// keepLaneBitmapsTimeout bounds keepLaneBitmapsForGood.
+// keepLaneBitmapsTimeout bounds keepLaneFileForGood.
 const keepLaneBitmapsTimeout = 10 * time.Second
 
-// keepLaneBitmapsCheckTimeout bounds keepLaneBitmapsWithTheirSubtree, which runs on the one setMined
+// keepLaneBitmapsCheckTimeout bounds keepLaneFileWithSubtree, which runs on the one setMined
 // worker: a blockchain service that stops answering fails the attempt, which is retried, rather than
 // holding every queued block. A var so a test can shorten it.
 var keepLaneBitmapsCheckTimeout = 30 * time.Second
 
-// keepLaneBitmapsForGood makes the subtree's lane bitmaps file permanent after keeping it with its
-// subtree file failed past the first check, which may have left it lowered under a subtree file
-// the block persister made permanent alongside. The caller's context may have ended, at shutdown say, so the
+// keepLaneFileForGood makes the lane file at key permanent after keeping it with its subtree file
+// failed past the first check, which may have left it lowered under a subtree file the block
+// persister made permanent alongside. The caller's context may have ended, at shutdown say, so the
 // call has its own bound. If it fails too, the failure is logged and the file keeps what it had.
-func (u *BlockValidation) keepLaneBitmapsForGood(ctx context.Context, hash *chainhash.Hash) {
+func (u *BlockValidation) keepLaneFileForGood(ctx context.Context, key *chainhash.Hash, fileType fileformat.FileType) {
 	keepCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), keepLaneBitmapsTimeout)
 	defer cancel()
 
-	if err := u.subtreeStore.SetDAH(keepCtx, hash[:], fileformat.FileTypeSubtreeLaneBitmaps, 0); err != nil {
-		u.logger.Errorf("[setTxMined] making the lane bitmaps file of subtree %s permanent after keeping it with its subtree file failed: %v", hash.String(), err)
+	if err := u.subtreeStore.SetDAH(keepCtx, key[:], fileType, 0); err != nil {
+		u.logger.Errorf("[setTxMined] making the %s file %s permanent after keeping it with its subtree file failed: %v", fileType, key.String(), err)
 	}
 }
 
