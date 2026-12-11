@@ -218,9 +218,11 @@ type capFixture struct {
 	blob  *blob_memory.Memory
 	tip   *model.BlockHeader
 	reads atomic.Int32
-	// readErr fails the cap reads while set; readGate holds them until closed
+	// readErr fails the cap reads while set; readGate holds them until closed; unknown reports the
+	// capped lane's grants as unreadable
 	readErr  atomic.Pointer[error]
 	readGate atomic.Pointer[chan struct{}]
+	unknown  atomic.Bool
 }
 
 func newCapFixture(t testing.TB, strict bool) *capFixture {
@@ -299,6 +301,10 @@ func (f *capFixture) readCap(_ context.Context, _ *chainhash.Hash, height uint32
 
 	c := f.testCap()
 	c.Height = height
+
+	if f.unknown.Load() {
+		c.Grants, c.Unknown = c.Grants[1:], []uint8{capTestLane}
+	}
 
 	return c, nil
 }
@@ -1274,8 +1280,9 @@ func TestRunningCapRestartDroppedTxs(t *testing.T) {
 	}
 }
 
-// The cap is read in the background after each block. A failed read leaves the previous cap; a read
-// a reorg or reset overtook, or one for a lower block than the published cap, is discarded.
+// The cap is read in the background after each block. A failed read, or under strict one with an
+// unknown lane, leaves the previous cap; a read a reorg or reset overtook, or one for a lower block
+// than the published cap, is discarded.
 func TestRunningCapReadsTheCapInTheBackground(t *testing.T) {
 	f := newCapFixture(t, true)
 
@@ -1291,25 +1298,32 @@ func TestRunningCapReadsTheCapInTheBackground(t *testing.T) {
 	f.moveForward(t, f.block(t, capTestTip+1, 3, capTxHash("mined-2")))
 	require.Equal(t, uint32(capTestTip+1), f.stp.laneCap.Load().tip)
 
+	f.unknown.Store(true)
+	f.moveForward(t, f.block(t, capTestTip+2, 2, capTxHash("mined-unknown")))
+	require.Equal(t, uint32(capTestTip+1), f.stp.laneCap.Load().tip, "a read with an unknown lane leaves the previous cap")
+	require.True(t, f.stp.laneCap.Load().over(capOverPosition))
+	require.InDelta(t, 2, promtestutil.ToFloat64(prometheusRunningCapReadFailures)-failures, 0)
+	f.unknown.Store(false)
+
 	// a block applied while a read runs is read when it ends
 	gate := make(chan struct{})
 	f.readGate.Store(&gate)
 	readsBefore := f.reads.Load()
-	f.stp.noteCapRead(f.block(t, capTestTip+2, 4, capTxHash("mined-3")))
+	f.stp.noteCapRead(f.block(t, capTestTip+3, 4, capTxHash("mined-3")))
 	f.stp.startLaneCapRead(t.Context())
 	require.Eventually(t, func() bool { return f.reads.Load() == readsBefore+1 }, 2*time.Second, time.Millisecond, "the first read is running")
-	f.stp.noteCapRead(f.block(t, capTestTip+3, 5, capTxHash("mined-4")))
+	f.stp.noteCapRead(f.block(t, capTestTip+4, 5, capTxHash("mined-4")))
 	f.stp.startLaneCapRead(t.Context())
 	close(gate)
 	f.stp.capReadWG.Wait()
-	require.Equal(t, uint32(capTestTip+3), f.stp.laneCap.Load().tip)
+	require.Equal(t, uint32(capTestTip+4), f.stp.laneCap.Load().tip)
 
 	gen := f.stp.capGen.Load()
 	f.stp.publishLaneCap(gen, &laneCapView{tip: capTestTip})
-	require.Equal(t, uint32(capTestTip+3), f.stp.laneCap.Load().tip, "a cap for a lower block is not published")
+	require.Equal(t, uint32(capTestTip+4), f.stp.laneCap.Load().tip, "a cap for a lower block is not published")
 
-	f.stp.publishLaneCap(gen-1, &laneCapView{tip: capTestTip + 5})
-	require.Equal(t, uint32(capTestTip+3), f.stp.laneCap.Load().tip, "a read a reorg or reset overtook is discarded")
+	f.stp.publishLaneCap(gen-1, &laneCapView{tip: capTestTip + 6})
+	require.Equal(t, uint32(capTestTip+4), f.stp.laneCap.Load().tip, "a read a reorg or reset overtook is discarded")
 }
 
 // A reorg keeps the cap only when it was read for a block no higher than its last forward block; a

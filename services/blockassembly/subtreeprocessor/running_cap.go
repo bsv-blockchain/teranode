@@ -246,6 +246,12 @@ func (stp *SubtreeProcessor) readLaneCap(ctx context.Context, req *capReadReques
 		return nil, errors.NewProcessingError("no lane cap returned for height %d", height-retention)
 	}
 
+	// An unknown lane caps nothing, so under strict lane input publishing it would let that lane's
+	// over-cap transactions back in; the read fails instead and the previous cap stands.
+	if stp.runningCapMode() == capAct && len(c.Unknown) != 0 {
+		return nil, errors.NewProcessingError("the running cap for height %d has unknown lanes %v", height-retention, c.Unknown)
+	}
+
 	return newLaneCapView(height, c), nil
 }
 
