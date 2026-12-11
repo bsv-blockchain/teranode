@@ -1351,8 +1351,10 @@ func (s *Store) copyMined(ctx context.Context, dbTx pgx.Tx, g leafBatch, info ut
 
 	probed := make(map[string]struct{}, len(unique))
 
-	for {
-		full, err := s.copyMinedRound(ctx, dbTx, g.leaf, unique, info, floor, probed)
+	// Each round probes only the transactions after the last one the previous round copied. One it
+	// passed over was skipped by the probe, and goes to the ON CONFLICT pass below.
+	for next := 0; next < len(unique); {
+		last, full, err := s.copyMinedRound(ctx, dbTx, g.leaf, unique[next:], info, floor, probed)
 		if err != nil {
 			return nil, err
 		}
@@ -1360,6 +1362,8 @@ func (s *Store) copyMined(ctx context.Context, dbTx pgx.Tx, g leafBatch, info ut
 		if !full {
 			break
 		}
+
+		next += last
 	}
 
 	written := make([]chainhash.Hash, 0, len(unique))
@@ -1396,10 +1400,9 @@ const minedCopyBytes = 8 << 20
 
 // copyMinedRound probes for the containment rows the block still needs and copies them, stopping
 // at minedCopyBytes. It adds the transactions it copied to probed and reports whether it stopped
-// early; the next round's probe no longer finds the rows this one copied, because they are now in
-// the database transaction's own writes.
-func (s *Store) copyMinedRound(ctx context.Context, dbTx pgx.Tx, leaf int16, unique [][]byte, info utxo.MinedBlockInfo,
-	floor int32, probed map[string]struct{}) (full bool, err error) {
+// early, and the place in keys (counting from 1) of the last transaction it copied.
+func (s *Store) copyMinedRound(ctx context.Context, dbTx pgx.Tx, leaf int16, keys [][]byte, info utxo.MinedBlockInfo,
+	floor int32, probed map[string]struct{}) (last int, full bool, err error) {
 	probe := s.recordMinedProbeForm()
 
 	limit := minedCopyBytes
@@ -1407,10 +1410,10 @@ func (s *Store) copyMinedRound(ctx context.Context, dbTx pgx.Tx, leaf int16, uni
 		limit = s.minedCopyByteCap
 	}
 
-	rows, err := dbTx.Query(ctx, probe.stmt, leaf, unique,
+	rows, err := dbTx.Query(ctx, probe.stmt, leaf, keys,
 		int32(info.BlockHeight), int32(info.BlockID), int32(info.SubtreeIdx), floor, FlagLocked, int64(limit)) //nolint:gosec // heights and ids fit
 	if err != nil {
-		return false, errors.NewStorageError("[utxoset][SetMinedMulti] record mined probe", err)
+		return 0, false, errors.NewStorageError("[utxoset][SetMinedMulti] record mined probe", err)
 	}
 
 	var (
@@ -1422,15 +1425,19 @@ func (s *Store) copyMinedRound(ctx context.Context, dbTx pgx.Tx, leaf int16, uni
 		vals, err := rows.Values()
 		if err != nil {
 			rows.Close()
-			return false, errors.NewStorageError("[utxoset][SetMinedMulti] record mined probe scan", err)
+			return 0, false, errors.NewStorageError("[utxoset][SetMinedMulti] record mined probe scan", err)
 		}
 
 		if len(vals) != len(probe.cols)+3 {
 			rows.Close()
-			return false, errors.NewStorageError("[utxoset][SetMinedMulti] record mined probe returned %d columns, want %d", len(vals), len(probe.cols)+3)
+			return 0, false, errors.NewStorageError("[utxoset][SetMinedMulti] record mined probe returned %d columns, want %d", len(vals), len(probe.cols)+3)
 		}
 
 		out = append(out, vals[:len(probe.cols)])
+
+		if ord, ok := vals[len(probe.cols)].(int64); ok {
+			last = int(ord)
+		}
 
 		if r, ok := vals[len(probe.cols)+2].(int64); ok {
 			run = r
@@ -1440,25 +1447,29 @@ func (s *Store) copyMinedRound(ctx context.Context, dbTx pgx.Tx, leaf int16, uni
 	rows.Close()
 
 	if err := rows.Err(); err != nil {
-		return false, errors.NewStorageError("[utxoset][SetMinedMulti] record mined probe rows", err)
+		return 0, false, errors.NewStorageError("[utxoset][SetMinedMulti] record mined probe rows", err)
 	}
 
 	full = len(out) > 0 && run >= int64(limit)
 
 	if len(out) == 0 {
-		return false, nil
+		return 0, false, nil
+	}
+
+	if last < 1 {
+		return 0, false, errors.NewStorageError("[utxoset][SetMinedMulti] record mined probe returned no place for its rows")
 	}
 
 	if s.beforeMinedCopy != nil {
-		s.beforeMinedCopy()
+		s.beforeMinedCopy(len(keys))
 	}
 
 	if _, err := dbTx.CopyFrom(ctx, pgx.Identifier{"tx_mined"}, probe.cols, pgx.CopyFromRows(out)); err != nil {
 		if isUniqueViolationOn(err, "tx_mined") {
-			return false, minedCopyCollision{err: err}
+			return 0, false, minedCopyCollision{err: err}
 		}
 
-		return false, errors.NewStorageError("[utxoset][SetMinedMulti] record mined copy", err)
+		return 0, false, errors.NewStorageError("[utxoset][SetMinedMulti] record mined copy", err)
 	}
 
 	for _, vals := range out {
@@ -1467,7 +1478,7 @@ func (s *Store) copyMinedRound(ctx context.Context, dbTx pgx.Tx, leaf int16, uni
 		}
 	}
 
-	return full, nil
+	return last, full, nil
 }
 
 // minedCopyCollision is copyMined's unique violation on tx_mined. It goes back to recordMined

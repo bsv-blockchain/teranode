@@ -569,7 +569,7 @@ func TestMinedCopyFallsBackWhenTheCopyCollides(t *testing.T) {
 			info := utxo.MinedBlockInfo{BlockID: 77, BlockHeight: 1_000_001, SubtreeIdx: 3, OnLongestChain: true}
 
 			if collide {
-				s.beforeMinedCopy = func() {
+				s.beforeMinedCopy = func(int) {
 					plantMined(t, s, ctx, h[:], info.BlockID, info.BlockHeight, uint32(info.SubtreeIdx)) //nolint:gosec // a small test index
 				}
 			}
@@ -687,7 +687,8 @@ func TestMineWaitsForAnInFlightUnMineOfTheSameBlock(t *testing.T) {
 }
 
 // TestMinedCopyWritesInRoundsUnderItsByteCap mines a block whose probe rows pass the byte cap after
-// every row. Each row must get its own COPY, and the block must still get every containment row.
+// every row. Each row must get its own COPY, each round must probe only the rows after the last one
+// copied, and the block must still get every containment row.
 func TestMinedCopyWritesInRoundsUnderItsByteCap(t *testing.T) {
 	s, ctx := newTestStore(t)
 
@@ -706,14 +707,29 @@ func TestMinedCopyWritesInRoundsUnderItsByteCap(t *testing.T) {
 	s.minedCopyByteCap = 1
 
 	// Leaf groups write side by side, so the hook runs on several goroutines.
-	var copies atomic.Int64
+	var copies, probed atomic.Int64
 
-	s.beforeMinedCopy = func() { copies.Add(1) }
+	s.beforeMinedCopy = func(keys int) {
+		copies.Add(1)
+		probed.Add(int64(keys))
+	}
+
+	// A group of n rows probes n, then n-1, and so on down to 1.
+	ids := make([][]byte, 0, len(hashes))
+	for _, h := range hashes {
+		ids = append(ids, h[:])
+	}
+
+	wantProbed := 0
+	for _, g := range leafGroups(ids) {
+		wantProbed += len(g.txids) * (len(g.txids) + 1) / 2
+	}
 
 	_, err := s.SetMinedMulti(ctx, hashes, utxo.MinedBlockInfo{BlockID: 78, BlockHeight: 1_000_001, OnLongestChain: true})
 	require.NoError(t, err)
 
 	require.EqualValues(t, 16, copies.Load(), "one COPY per row at a one-byte cap")
+	require.EqualValues(t, wantProbed, probed.Load(), "a round must not probe the rows earlier rounds copied")
 	require.Equal(t, 16, countRows(t, s, ctx, "tx_mined"))
 
 	for _, tx := range txs {

@@ -62,10 +62,10 @@ type Store struct {
 	claimCopyFallbacks atomic.Int64
 	minedCopyFallbacks atomic.Int64
 
-	// beforeClaimCopy and beforeMinedCopy are test seams, run between a probe and its COPY. Nil in
-	// production.
+	// beforeClaimCopy and beforeMinedCopy are test seams, run between a probe and its COPY;
+	// beforeMinedCopy gets the number of transactions the round probed. Nil in production.
 	beforeClaimCopy func()
-	beforeMinedCopy func()
+	beforeMinedCopy func(keys int)
 
 	// minedCopyByteCap, when positive, replaces minedCopyBytes; a test seam. Zero in production.
 	minedCopyByteCap int
