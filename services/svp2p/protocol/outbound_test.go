@@ -206,6 +206,9 @@ type outboundHarnessOptions struct {
 	noAddrMan   bool
 	seedPeers   bool
 	extraSeeded []Address
+	// fastRandom keeps the production RNG. The deterministic one hashes on every
+	// step, so a Select of a just-tried address holds the table lock for seconds.
+	fastRandom bool
 }
 
 func newOutboundHarness(t *testing.T, opts outboundHarnessOptions, peers ...*outboundTestPeer) *outboundHarness {
@@ -263,7 +266,10 @@ func newOutboundHarness(t *testing.T, opts outboundHarnessOptions, peers ...*out
 
 	if !opts.noAddrMan {
 		h.addrMan = NewAddrMan(ulogger.TestLogger{}, AddrManOptions{})
-		h.addrMan.makeDeterministic()
+		if !opts.fastRandom {
+			h.addrMan.makeDeterministic()
+		}
+
 		h.m.SetAddrMan(h.addrMan)
 
 		seeded := make([]Address, 0, len(peers)+len(opts.extraSeeded))
@@ -452,7 +458,7 @@ func TestOutboundDialerNeverDuplicatesAPeer(t *testing.T) {
 func TestOutboundDialerMarksAttemptOnFailedDial(t *testing.T) {
 	dead := NewAddressAtTime(net.ParseIP("45.3.0.1"), 8333, wire.SFNodeNetwork, time.Now().Unix())
 
-	h := newOutboundHarness(t, outboundHarnessOptions{target: 8, extraSeeded: []Address{dead}})
+	h := newOutboundHarness(t, outboundHarnessOptions{target: 8, extraSeeded: []Address{dead}, fastRandom: true})
 	h.start(t)
 
 	require.Eventually(t, func() bool { return h.dials.Load() > 0 }, 15*time.Second, 20*time.Millisecond)
