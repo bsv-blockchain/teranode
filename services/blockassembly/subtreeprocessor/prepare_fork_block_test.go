@@ -1805,8 +1805,8 @@ func (r *cancelOnClose) Close() error {
 	return err
 }
 
-// A build cancelled after its reads ends with the cancellation, not with a frozen set: the tail of the
-// build is what a reorg waits for, and the wait is bounded.
+// A build cancelled after its reads, or during its freeze, ends with the cancellation, not with a frozen
+// set: the tail of the build is what a reorg waits for, and the wait is bounded.
 func TestPrepareForkBlock_BuildCancelledInItsTailEnds(t *testing.T) {
 	f := newForkFixture(t)
 
@@ -1823,6 +1823,14 @@ func TestPrepareForkBlock_BuildCancelledInItsTailEnds(t *testing.T) {
 	}
 
 	set, _, err := f.stp.createTransactionMap(ctx, subtrees, len(subtrees), f.block.TransactionCount, txMapBuild{workers: 1})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, set)
+
+	// cancelled after the check before the freeze: the freeze itself ends
+	f.stp.subtreeStore = store.Store
+	freezeCtx := &cancelAfterCtx{Context: context.Background(), n: 1}
+
+	set, _, err = f.stp.createTransactionMap(freezeCtx, subtrees, len(subtrees), f.block.TransactionCount, txMapBuild{workers: 1})
 	require.ErrorIs(t, err, context.Canceled)
 	require.Nil(t, set)
 }
