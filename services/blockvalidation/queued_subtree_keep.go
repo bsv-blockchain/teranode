@@ -114,6 +114,20 @@ func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block
 		return
 	}
 
+	// The list is the peer's until it is bound to the header. Binding does work in proportion to the
+	// list and the first subtree, so it runs before the keep slot is taken.
+	bindCtx, bindCancel := context.WithTimeout(ctx, queuedKeepTimeout)
+	err = block.CheckBodyBoundToHeaderFromStore(bindCtx, u.subtreeStore)
+
+	bindCancel()
+
+	if err != nil {
+		u.logger.Warnf("[keepQueuedBlockSubtrees][%s] did not keep the queued block's subtree files: body is not bound to its header: %v", block.Hash().String(), err)
+		prometheusBlockValidationQueuedKeeps.WithLabelValues(queuedKeepResultNotBound).Inc()
+
+		return
+	}
+
 	// One keep runs at a time, so forged blocks hold at most one keep's file-store write permits.
 	// A block waits up to queuedKeepWait for another block's keep, then keeps its arrival height.
 	waitCtx, waitCancel := context.WithTimeout(ctx, queuedKeepWait)
@@ -131,13 +145,6 @@ func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block
 
 	ctx, cancel := context.WithTimeout(ctx, queuedKeepTimeout)
 	defer cancel()
-
-	if err := block.CheckBodyBoundToHeaderFromStore(ctx, u.subtreeStore); err != nil {
-		u.logger.Warnf("[keepQueuedBlockSubtrees][%s] did not keep the queued block's subtree files: body is not bound to its header: %v", block.Hash().String(), err)
-		prometheusBlockValidationQueuedKeeps.WithLabelValues(queuedKeepResultNotBound).Inc()
-
-		return
-	}
 
 	dah := u.queuedKeepHeight(height)
 
@@ -183,24 +190,39 @@ func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block
 				mu.Unlock()
 			}, "[keepQueuedBlockSubtrees][%s] subtree %s", block.Hash().String(), subtreeHash.String())
 
-			// Validation reads a subtree's node list from its subtree or to-check file, so a subtree
-			// with neither is not kept, whatever other files it has.
-			listed := false
-
 			for _, fileType := range queuedSubtreeFileTypes {
 				setErr := u.subtreeStore.SetDAH(ctx, subtreeHash[:], fileType, dah, options.WithExtendOnly())
 
 				switch {
-				case setErr == nil:
-					if fileType == fileformat.FileTypeSubtree || fileType == fileformat.FileTypeSubtreeToCheck {
-						listed = true
-					}
-				case subtreeAbsent(setErr):
+				case setErr == nil, subtreeAbsent(setErr):
 				default:
 					mu.Lock()
 					failed++
 					lastErr = setErr
 					mu.Unlock()
+				}
+			}
+
+			// Validation reads a subtree's node list from its subtree or to-check file, so a subtree
+			// with neither is not kept, whatever other files it has. Some stores' SetDAH accepts a
+			// missing file, so presence is asked separately.
+			listed := false
+
+			for _, fileType := range []fileformat.FileType{fileformat.FileTypeSubtree, fileformat.FileTypeSubtreeToCheck} {
+				exists, existsErr := u.subtreeStore.Exists(ctx, subtreeHash[:], fileType)
+				if existsErr != nil {
+					mu.Lock()
+					failed++
+					lastErr = existsErr
+					mu.Unlock()
+
+					return nil
+				}
+
+				if exists {
+					listed = true
+
+					break
 				}
 			}
 

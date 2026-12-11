@@ -95,6 +95,9 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		// subtreeDataOnly lists a second subtree with only its data file, stored without a
 		// delete-at height.
 		subtreeDataOnly bool
+		// setDAHAcceptsMisses wraps the store so SetDAH returns nil for a missing file, as the
+		// memory and S3 stores do.
+		setDAHAcceptsMisses bool
 		// lastSubtreeMissing lists a last subtree whose file has not arrived, so the list cannot be
 		// bound to the header.
 		lastSubtreeMissing bool
@@ -112,6 +115,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		{name: "a header that misses its target keeps the arrival height", headerMissesTarget: true},
 		{name: "a header with no more chain work than the best block keeps the arrival height", oldParent: true},
 		{name: "a public header with a forged subtree list keeps the arrival height", forgedList: true},
+		{name: "a forged subtree list is refused without waiting for the keep slot", forgedList: true, anotherKeepHolds: true},
 		{name: "a failed extension keeps the arrival height", storeFails: true},
 		{name: "a claimed height of 0 is not trusted", claimedHeight: new(uint32(0)), kept: true},
 		{name: "a claimed height below the true one is not trusted", claimedHeight: new(uint32(1)), kept: true},
@@ -124,6 +128,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		{name: "a subtree with no files in the store is counted absent", subtreeMissing: true, kept: true},
 		{name: "a subtree with some of its files in the store is counted kept", subtreePartial: true, kept: true},
 		{name: "a subtree with only its data file is counted absent", subtreeDataOnly: true, kept: true},
+		{name: "a missing subtree is counted absent on a store whose SetDAH accepts misses", subtreeMissing: true, setDAHAcceptsMisses: true, kept: true},
 		{name: "a block whose last subtree has not arrived keeps the arrival height", lastSubtreeMissing: true},
 		{name: "a permanent file stays permanent", permanent: true},
 	} {
@@ -268,6 +273,8 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 				s.subtreeStore = panickingSetDAHStore{Store: fileStore}
 			case tt.announcedAgain:
 				s.subtreeStore = countingSetDAHStore{Store: fileStore, calls: &setDAHCalls}
+			case tt.setDAHAcceptsMisses:
+				s.subtreeStore = missAcceptingSetDAHStore{Store: fileStore}
 			case tt.storeHoldsPastDeadline:
 				s.subtreeStore = deadlineSetDAHStore{Store: fileStore, calls: &setDAHCalls}
 				timeout := queuedKeepTimeout
@@ -572,6 +579,19 @@ func mineQueuedHeader(parent *model.BlockHeader, bits model.NBit, timestamp uint
 	}
 
 	return header
+}
+
+// missAcceptingSetDAHStore returns nil from SetDAH for a missing file, as the memory and S3 stores do.
+type missAcceptingSetDAHStore struct {
+	blob.Store
+}
+
+func (s missAcceptingSetDAHStore) SetDAH(ctx context.Context, key []byte, fileType fileformat.FileType, dah uint32, opts ...options.FileOption) error {
+	if err := s.Store.SetDAH(ctx, key, fileType, dah, opts...); err != nil && !subtreeAbsent(err) {
+		return err
+	}
+
+	return nil
 }
 
 // headerTrunkClient stores headers with their metas, best being the best block, and passes every
