@@ -397,16 +397,21 @@ func TestAuditLaneCoverageNumbersTheStoreUtxoset(t *testing.T) {
 		require.NoError(t, err)
 	}
 
-	// Pruned keeps only its coins, stamped with its block; seeded only coins at block ID 0; and
-	// unplaced only unmined coins, which no record explains.
+	// Pruned keeps only its coins, stamped with its block; seeded its coins and containment row at
+	// block ID 0 and its height, as a seed leaves them; and unplaced only unmined coins, which no
+	// record explains.
 	for _, gone := range []struct {
 		tx            *bt.Tx
 		blockID, high int
-	}{{pruned, 12, 101}, {seeded, 0, 101}, {unplaced, 0, 0}} {
-		for _, table := range []string{"tx_ident", "tx_mined"} {
+		tables        []string
+	}{{pruned, 12, 101, []string{"tx_ident", "tx_mined"}}, {seeded, 0, 101, []string{"tx_ident"}}, {unplaced, 0, 0, []string{"tx_ident", "tx_mined"}}} {
+		for _, table := range gone.tables {
 			_, err = s.pool.Exec(ctx, `DELETE FROM `+table+` WHERE txid = $1`, gone.tx.TxIDChainHash()[:])
 			require.NoError(t, err)
 		}
+
+		_, err = s.pool.Exec(ctx, `UPDATE tx_mined SET block_id = $1 WHERE txid = $2`, gone.blockID, gone.tx.TxIDChainHash()[:])
+		require.NoError(t, err)
 
 		_, err = s.pool.Exec(ctx, `UPDATE utxo SET block_id = $1, mined_height = $2 WHERE txid = $3`, gone.blockID, gone.high, gone.tx.TxIDChainHash()[:])
 		require.NoError(t, err)
