@@ -3972,9 +3972,9 @@ func parentStateReason(err error) string {
 }
 
 // minedInAncestor reports whether the UTXO store lists txHash as mined in an ancestor of block, and
-// names that block by hash and height, or by the record's own height when a UTXO snapshot restored
-// it. The ancestry is anchored at the block's parent, so the block's own id, which a revalidation may
-// already have stamped, never counts.
+// names that block by hash and height. A record a UTXO snapshot restored is named by its own height
+// instead, and so is any record whose block cannot be read. The ancestry is anchored at the block's
+// parent, so the block's own id, which a revalidation may already have stamped, never counts.
 func (u *BlockValidation) minedInAncestor(ctx context.Context, block *model.Block, txHash *chainhash.Hash) (string, bool) {
 	if block.Header == nil || block.Header.HashPrevBlock == nil {
 		return "", false
@@ -3990,7 +3990,31 @@ func (u *BlockValidation) minedInAncestor(ctx context.Context, block *model.Bloc
 	}
 
 	for i, blockID := range txMeta.BlockIDs {
-		isAncestor, err := u.blockchainClient.CheckBlockIsAncestorOfBlock(ctx, []uint32{blockID}, block.Header.HashPrevBlock)
+		ancestorID := blockID
+
+		// cmd/seeder stores a restored record under the genesis id, which is on every chain, with the
+		// record's own height beside it. The main-chain block at that height stands in for it, so a
+		// fork that left the main chain below that height does not count.
+		if blockID == model.GenesisBlockID {
+			if i >= len(txMeta.BlockHeights) {
+				continue
+			}
+
+			_, metas, err := u.blockchainClient.GetBlockHeadersByHeight(ctx, txMeta.BlockHeights[i], txMeta.BlockHeights[i])
+			if err != nil {
+				u.logger.Warnf("[ValidateBlock][%s] could not read the main-chain block at height %d to label the verdict: %v", block.Hash().String(), txMeta.BlockHeights[i], err)
+
+				return "", false
+			}
+
+			if len(metas) == 0 || metas[0] == nil {
+				continue
+			}
+
+			ancestorID = metas[0].ID
+		}
+
+		isAncestor, err := u.blockchainClient.CheckBlockIsAncestorOfBlock(ctx, []uint32{ancestorID}, block.Header.HashPrevBlock)
 		if err != nil {
 			u.logger.Warnf("[ValidateBlock][%s] could not check the chain of transaction %s to label the verdict: %v", block.Hash().String(), txHash.String(), err)
 
@@ -4001,11 +4025,8 @@ func (u *BlockValidation) minedInAncestor(ctx context.Context, block *model.Bloc
 			continue
 		}
 
-		// cmd/seeder stores a restored record under the genesis id, and cmd/seedimport under the seed
-		// block's id, each with the record's own height beside it. Either way the id names the
-		// snapshot, not the block that mined the transaction.
 		if blockID == model.GenesisBlockID {
-			return snapshotRecordLabel(txMeta.BlockHeights, i), true
+			return snapshotRecordLabel(txMeta.BlockHeights[i]), true
 		}
 
 		// Block ids are this node's store keys, so the label names the block by hash and height.
@@ -4013,11 +4034,17 @@ func (u *BlockValidation) minedInAncestor(ctx context.Context, block *model.Bloc
 		if err != nil || earlier == nil || earlier.Header == nil {
 			u.logger.Warnf("[ValidateBlock][%s] could not read the block that already mined transaction %s, to name it in the verdict: %v", block.Hash().String(), txHash.String(), err)
 
+			if i < len(txMeta.BlockHeights) {
+				return fmt.Sprintf("a block at height %d", txMeta.BlockHeights[i]), true
+			}
+
 			return "an earlier block", true
 		}
 
+		// cmd/seedimport stores a restored record under the seed block's id, with the record's own
+		// height beside it, so a height that differs from the block's marks a restored record.
 		if i < len(txMeta.BlockHeights) && txMeta.BlockHeights[i] != earlier.Height {
-			return snapshotRecordLabel(txMeta.BlockHeights, i), true
+			return snapshotRecordLabel(txMeta.BlockHeights[i]), true
 		}
 
 		return fmt.Sprintf("block %s at height %d", earlier.Header.Hash().String(), earlier.Height), true
@@ -4026,14 +4053,10 @@ func (u *BlockValidation) minedInAncestor(ctx context.Context, block *model.Bloc
 	return "", false
 }
 
-// snapshotRecordLabel names the block a snapshot-restored record was mined in by the height stored
-// at index i of the record's block heights.
-func snapshotRecordLabel(blockHeights []uint32, i int) string {
-	if i < len(blockHeights) {
-		return fmt.Sprintf("the block at height %d (restored from a UTXO snapshot)", blockHeights[i])
-	}
-
-	return "a block restored from a UTXO snapshot"
+// snapshotRecordLabel names the block a snapshot-restored record was mined in by the record's own
+// height.
+func snapshotRecordLabel(height uint32) string {
+	return fmt.Sprintf("the block at height %d (restored from a UTXO snapshot)", height)
 }
 
 // storeInvalidBlock stores a block marked as invalid in the blockchain database.

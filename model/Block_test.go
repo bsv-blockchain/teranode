@@ -6354,10 +6354,12 @@ func TestGetParentTxMetaBlockIDs_MissingParentIsTransient(t *testing.T) {
 	missing, ok := MissingParentFrom(errors.NewServiceError("wrapped", err))
 	require.True(t, ok, "got %v", err)
 	require.Equal(t, MissingParentError{TxHash: *txHash, ParentTxHash: *parentHash}, *missing)
+	require.ErrorContains(t, err, "parent transaction "+parentHash.String()+" of tx "+txHash.String()+" not found in txMetaStore")
 
 	// A parent whose record lists no block is told apart from one with no record.
 	_, err = getParentTxMetaBlockIDs(context.Background(), &fieldsRecordingStore{data: &meta.Data{}}, parentTxStruct, nil)
 	missing, ok = MissingParentFrom(err)
 	require.True(t, ok, "got %v", err)
 	require.Equal(t, MissingParentError{TxHash: *txHash, ParentTxHash: *parentHash, ParentUnmined: true}, *missing)
+	require.ErrorContains(t, err, "parent transaction "+parentHash.String()+" of tx "+txHash.String()+" has no block IDs")
 }
