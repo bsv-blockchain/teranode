@@ -2680,9 +2680,15 @@ func (e *MissingParentError) Error() string {
 const missingParentDataKey = "missing_parent"
 
 // NewMissingParentIncompleteError is the ErrBlockIncomplete error for parent parentTxHash of txHash,
-// which is not in the block and whose record is absent or lists no block, carrying a *MissingParentError.
-func NewMissingParentIncompleteError(txHash, parentTxHash chainhash.Hash, unmined bool, message string) error {
-	err := errors.NewBlockIncompleteError(message, parentTxHash.String(), txHash.String())
+// which is not in the block and whose record is absent (unmined false) or lists no block (unmined
+// true), carrying a *MissingParentError.
+func NewMissingParentIncompleteError(txHash, parentTxHash chainhash.Hash, unmined bool) error {
+	format := "parent transaction %s of tx %s not found in txMetaStore"
+	if unmined {
+		format = "parent transaction %s of tx %s has no block IDs"
+	}
+
+	err := errors.NewBlockIncompleteError(format, parentTxHash.String(), txHash.String())
 	err.SetData(missingParentDataKey, &MissingParentError{TxHash: txHash, ParentTxHash: parentTxHash, ParentUnmined: unmined})
 
 	return err
@@ -2725,7 +2731,7 @@ func getParentTxMetaBlockIDs(gCtx context.Context, txMetaStore utxo.Store, paren
 			// state (we have not absorbed the parent's block), NOT a consensus violation.
 			// Return incomplete so callers retry instead of persisting the block as invalid.
 			// See issue #1031.
-			return nil, NewMissingParentIncompleteError(parentTxStruct.txHash, parentTxStruct.parentTxHash, false, "parent transaction %s of tx %s not found in txMetaStore")
+			return nil, NewMissingParentIncompleteError(parentTxStruct.txHash, parentTxStruct.parentTxHash, false)
 		}
 
 		return nil, errors.NewStorageError("error getting parent transaction %s from txMetaStore", parentTxStruct.parentTxHash.String(), err)
@@ -2734,7 +2740,7 @@ func getParentTxMetaBlockIDs(gCtx context.Context, txMetaStore utxo.Store, paren
 	if len(parentTxMeta.BlockIDs) == 0 {
 		// Parent tx exists but is not yet mined into a block we know about — also a
 		// catchup-ordering state, not a consensus violation. See issue #1031.
-		return nil, NewMissingParentIncompleteError(parentTxStruct.txHash, parentTxStruct.parentTxHash, true, "parent transaction %s of tx %s has no block IDs")
+		return nil, NewMissingParentIncompleteError(parentTxStruct.txHash, parentTxStruct.parentTxHash, true)
 	}
 
 	return parentTxMeta, nil
