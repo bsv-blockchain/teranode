@@ -285,13 +285,14 @@ func (s *Server) Start(ctx context.Context, readyCh chan<- struct{}) (err error)
 
 	g, gCtx := errgroup.WithContext(ctx)
 
-	// Serve the read-only alert API (ListAlerts) for the asset service and dashboard
-	if s.settings.Alert.GRPCListenAddress != "" {
+	// Serve the read-only alert API (ListAlerts) for the asset service and dashboard.
+	// It only feeds the dashboard, so a failure is logged and never stops the P2P server.
+	if listenAddress := s.settings.Alert.GRPCListenAddress; listenAddress != "" {
 		g.Go(func() error {
-			if err := util.StartGRPCServer(gCtx, s.logger, s.settings, "alert", s.settings.Alert.GRPCListenAddress, func(server *grpc.Server) {
+			if err := util.StartGRPCServer(gCtx, s.logger, s.settings, "alert", listenAddress, func(server *grpc.Server) {
 				alert_api.RegisterAlertAPIServer(server, s)
-			}, nil); err != nil {
-				return errors.NewServiceNotStartedError("[Alert] can't start gRPC server", err)
+			}, nil); err != nil && gCtx.Err() == nil {
+				s.logger.Errorf("alert gRPC API on alert_grpcListenAddress %s is unavailable, the dashboard Alerts page will not work: %v", listenAddress, err)
 			}
 
 			return nil
