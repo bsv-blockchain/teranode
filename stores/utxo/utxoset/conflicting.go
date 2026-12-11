@@ -136,10 +136,10 @@ ON CONFLICT DO NOTHING`
 // the store uses for the same race between SetLocked and the mine.
 //
 // BOTH rows: the identity row is what a metadata read shows, and the UTXO row is where the
-// spend path reads the conflicting bit. The spend reads only the create-time lock from the
-// identity row (identLockedClause). Moving only one leaves a transaction reporting itself
-// conflicting while its UTXOs stay spendable. The UTXO bit is what makes the spend statement's
-// flag mask refuse the delete.
+// spend path reads the conflicting bit. From the identity row the spend reads only the lock bit
+// (identLockedClause), set by a create or a later SetLocked(true). Moving only one leaves a
+// transaction reporting itself conflicting while its UTXOs stay spendable. The UTXO bit is what
+// makes the spend statement's flag mask refuse the delete.
 //
 // This statement and setConflictingIdentSQL run ONCE PER LEAF GROUP, in ascending leaf order,
 // with the leaf as a scalar and every array a bound constant. That keeps them keyed and linear

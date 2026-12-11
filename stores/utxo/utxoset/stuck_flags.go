@@ -14,7 +14,8 @@ import (
 // The store side of utxo.CheckAndClearStuckFlags (stores/utxo/stuck_flags.go). utxoset writes a
 // transaction in one database transaction, so it has no creating flag and no pages: the only stuck
 // flag is locked, which SetLocked keeps on the transaction's identity, containment and UTXO rows
-// together. A create on the identity route keeps it on the identity row only.
+// together. A create on the identity route writes it on the identity row, and on the containment
+// row too when the create carries its block, never on the UTXO rows.
 //
 // The clear reads the record through Get first, on a connection of its own that it gives back, and
 // stops there when no row is locked. Otherwise, in one database transaction, it takes those rows' write locks in SetLocked's order, reading each

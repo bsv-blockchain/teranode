@@ -485,9 +485,10 @@ func (s *Store) appendCreate(p *createPlan, item int, tx *bt.Tx, blockHeight uin
 	p.lo = append(p.lo, Pack(txHash[:], 0))
 	p.hi = append(p.hi, Pack(txHash[:], ^uint32(0)))
 
-	// A create that takes the identity route (runCreatePlan) keeps its lock on the identity row
-	// only. The spend reads it there (identLockedClause), and the two-phase-commit release then
-	// rewrites one row instead of one per output. The block-path and seed routes write no identity
+	// A create that takes the identity route (runCreatePlan) keeps its lock off the coins: on the
+	// identity row, and on the containment row too when it carries its block. The spend reads it
+	// on the identity row (identLockedClause), and the two-phase-commit release then rewrites one
+	// row per table instead of one per output. The block-path and seed routes write no identity
 	// row, so their coins carry the lock. A later SetLocked(true) still marks the coins, where a
 	// spend meets it under the coin's row lock.
 	utxoFlags := flags

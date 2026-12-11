@@ -86,10 +86,11 @@ func (s *Store) BatchDecorate(ctx context.Context, items []*utxo.UnresolvedMetaD
 //
 // Both, because they are read by different things. The transaction row is what a caller sees
 // through Get; the UTXO row is where the spend path meets a lock under the row lock its delete
-// takes. A create on the identity route keeps its create-time lock on the identity row only, and
-// the spend reads that without a row lock (identLockedClause). That is safe only because a lock
-// taken here still marks every coin: a spend racing it waits for it and is refused, or it waits
-// for the spend. Setting only the transaction row would let a spend through a lock it had raced.
+// takes. A create on the identity route keeps its create-time lock off the coins, and the spend
+// reads it from the identity row without a row lock (identLockedClause). That is safe only
+// because a lock taken here still marks every coin: a spend racing it waits for it and is
+// refused, or it waits for the spend. Setting only the transaction row would let a spend through
+// a lock it had raced.
 //
 // "The transaction row" is EITHER home, so there are three arms rather than two. A transaction
 // lives in exactly one of tx_ident and tx_mined, this call does not know which, and
