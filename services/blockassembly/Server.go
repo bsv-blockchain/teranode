@@ -1217,8 +1217,8 @@ func (ba *BlockAssembly) announceUnchecked(gate *announceLagGate, reason string,
 // report. A peer registered before it sent a height reports zero and is left out of the vote. The
 // vote covers direct peers only: subtree gossip can also reach nodes beyond them through relays. A
 // majority, not the highest peer, limits what one peer on a longer invalid chain, or one that lies
-// about its height, can do: it decides the vote only when it is the only peer with a known height
-// or exactly half of the other peers are ahead. It fails open: with no peer registry, no tip yet, no connected peer with a known height or a failed
+// about its height, can do: it decides the vote only when exactly half of the other peers with a
+// known height, rounded up, are ahead (2 of 3, 1 of 2, or always when it is the only one). It fails open: with no peer registry, no tip yet, no connected peer with a known height or a failed
 // registry read it reports false.
 func (ba *BlockAssembly) lagsPeers(ctx context.Context) bool {
 	if ba.peerRegistry == nil || ba.blockAssembler == nil {
