@@ -209,6 +209,8 @@ type Server struct {
 	queuedKeepCheckedHeaders *checkedHeaders
 	// queuedKeepWaitingChildren are queued blocks held until their parent passes its check.
 	queuedKeepWaitingChildren *waitingChildren
+	// queuedKeepBindWeighted bounds the queued blocks' subtree-list bindings running at once.
+	queuedKeepBindWeighted *semaphore.Weighted
 
 	// blockClassifier determines the priority of blocks for processing
 	blockClassifier *BlockClassifier

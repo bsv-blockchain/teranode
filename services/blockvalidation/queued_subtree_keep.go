@@ -48,6 +48,9 @@ const (
 // queuedKeepWaitingMax and queuedKeepWaitingSubtreesMax bound the queued blocks held until their
 // parent passes its check, and the subtree hashes those blocks list.
 const (
+	// queuedKeepBindSlotsMax bounds the bindings running at once, each holding two whole subtrees.
+	queuedKeepBindSlotsMax = 2
+
 	queuedKeepWaitingMax         = 1024
 	queuedKeepWaitingSubtreesMax = 1 << 20
 )
@@ -127,11 +130,26 @@ func (u *Server) keepQueuedBlock(ctx context.Context, block *model.Block, releas
 	}
 
 	// The list is the peer's until it is bound to the header. Binding does work in proportion to the
-	// list and the first subtree, so it runs before the keep slot is taken.
-	bindCtx, bindCancel := context.WithTimeout(ctx, queuedKeepTimeout)
+	// list and the first subtree, so it runs before the keep slot is taken. Its deadline bounds
+	// opening the two files, not reading or hashing them.
+	// Binding loads the first and last subtrees whole, so at most queuedKeepBindSlotsMax run at once.
+	bindCtx, bindCancel := context.WithTimeout(ctx, queuedKeepWait)
+	err = u.queuedKeepBindSlots().Acquire(bindCtx, 1)
+
+	bindCancel()
+
+	if err != nil {
+		u.logger.Warnf("[keepQueuedBlockSubtrees][%s] did not keep the queued block's subtree files: could not get a binding slot within %s", block.Hash().String(), queuedKeepWait)
+		prometheusBlockValidationQueuedKeeps.WithLabelValues(queuedKeepResultNoSlot).Inc()
+
+		return
+	}
+
+	bindCtx, bindCancel = context.WithTimeout(ctx, queuedKeepTimeout)
 	err = block.CheckBodyBoundToHeaderFromStore(bindCtx, u.subtreeStore)
 
 	bindCancel()
+	u.queuedKeepBindSlots().Release(1)
 
 	if err != nil {
 		u.logger.Warnf("[keepQueuedBlockSubtrees][%s] did not keep the queued block's subtree files: body is not bound to its header: %v", block.Hash().String(), err)
@@ -356,6 +374,7 @@ func (u *Server) queuedKeepSlot() *semaphore.Weighted {
 		u.queuedKeepSlotWeighted = semaphore.NewWeighted(1)
 		u.queuedKeepCheckedHeaders = newCheckedHeaders(queuedKeepCheckedMax)
 		u.queuedKeepWaitingChildren = newWaitingChildren(queuedKeepWaitingMax, queuedKeepWaitingSubtreesMax)
+		u.queuedKeepBindWeighted = semaphore.NewWeighted(queuedKeepBindSlotsMax)
 	})
 
 	return u.queuedKeepSlotWeighted
@@ -366,6 +385,13 @@ func (u *Server) queuedKeepChecked() *checkedHeaders {
 	u.queuedKeepSlot()
 
 	return u.queuedKeepCheckedHeaders
+}
+
+// queuedKeepBindSlots bounds the subtree-list bindings of queued blocks running at once.
+func (u *Server) queuedKeepBindSlots() *semaphore.Weighted {
+	u.queuedKeepSlot()
+
+	return u.queuedKeepBindWeighted
 }
 
 // queuedKeepWaiting is the queued blocks held until their parent passes its check.

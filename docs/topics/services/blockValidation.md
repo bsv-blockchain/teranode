@@ -796,7 +796,7 @@ A subtree's files get a delete-at height when they arrive: the node's tip plus r
 
 - The header must carry the difficulty its position requires, meet its own target, be at most two hours ahead and have more chain work than the best block. Its parent must be stored or a queued block that passed the same check. A block whose parent is neither yet is held, up to 1,024 blocks, and its keep runs again when the parent passes its check or is validated.
 - The block's subtree list must match the header's merkle root, checked from the first and last subtree files. If either file is not in the store yet, or the list does not match, none of the block's subtree files are kept.
-- One keep runs at a time. The header check, the check that the subtree list binds to the header, the wait for the keep slot and the keep itself each stop after 5 seconds. The binding runs before the slot is taken.
+- One keep runs at a time. The binding check runs before the keep slot is taken, at most two at once. The header check, each wait for a slot and the keep itself stop after 5 seconds. The binding's 5-second deadline bounds opening the first and last subtree files, not reading or hashing them.
 - A block that is not kept keeps its arrival height, and a warning is logged. So does a middle subtree with neither its subtree nor its to-check file in the store yet when the keep runs: files that arrive later keep their arrival height. `teranode_blockvalidation_queued_subtree_keeps_total` counts keeps by result.
 
 ##### Coordination with Fork Manager

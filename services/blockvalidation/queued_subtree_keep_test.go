@@ -80,7 +80,9 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		// anotherKeepHolds has another queued block's keep hold the slot when this block is queued,
 		// and anotherKeepEnds has it end shortly after.
 		anotherKeepHolds bool
-		anotherKeepEnds  bool
+		// bindingSlotsTaken takes every binding slot before the block is queued.
+		bindingSlotsTaken bool
+		anotherKeepEnds   bool
 		// announcedAgain has a second peer announce the queued block.
 		announcedAgain bool
 		// storeHoldsPastDeadline holds every extension until the keep's deadline, for a block with
@@ -116,6 +118,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		{name: "a header that misses its target keeps the arrival height", headerMissesTarget: true},
 		{name: "a header with no more chain work than the best block keeps the arrival height", oldParent: true},
 		{name: "a public header with a forged subtree list keeps the arrival height", forgedList: true},
+		{name: "a block whose binding finds no free slot keeps the arrival height", bindingSlotsTaken: true},
 		{name: "a forged subtree list is refused without waiting for the keep slot", forgedList: true, anotherKeepHolds: true},
 		{name: "a failed extension keeps the arrival height", storeFails: true},
 		{name: "a claimed height of 0 is not trusted", claimedHeight: new(uint32(0)), kept: true},
@@ -353,6 +356,15 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 				s.blockchainClient = trunk
 			}
 
+			if tt.bindingSlotsTaken {
+				require.True(t, s.queuedKeepBindSlots().TryAcquire(queuedKeepBindSlotsMax))
+				t.Cleanup(func() { s.queuedKeepBindSlots().Release(queuedKeepBindSlotsMax) })
+
+				wait := queuedKeepWait
+				queuedKeepWait = 20 * time.Millisecond
+				t.Cleanup(func() { queuedKeepWait = wait })
+			}
+
 			if tt.anotherKeepHolds {
 				require.True(t, s.queuedKeepSlot().TryAcquire(1))
 
@@ -408,7 +420,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 				wantResult = queuedKeepResultNotChecked
 			case tt.forgedList || tt.lastSubtreeMissing:
 				wantResult = queuedKeepResultNotBound
-			case tt.anotherKeepHolds && !tt.anotherKeepEnds:
+			case tt.anotherKeepHolds && !tt.anotherKeepEnds, tt.bindingSlotsTaken:
 				wantResult = queuedKeepResultNoSlot
 			case tt.storeHoldsPastDeadline:
 				wantResult = queuedKeepResultDeadline
@@ -437,6 +449,18 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 
 			stillHeld := tt.anotherKeepHolds && !tt.anotherKeepEnds
 			require.Equal(t, !stillHeld, s.queuedKeepSlot().TryAcquire(1), "a keep frees its slot when it ends, and leaves another keep's slot alone")
+
+			if !tt.bindingSlotsTaken {
+				require.Eventually(t, func() bool {
+					if !s.queuedKeepBindSlots().TryAcquire(queuedKeepBindSlotsMax) {
+						return false
+					}
+
+					s.queuedKeepBindSlots().Release(queuedKeepBindSlotsMax)
+
+					return true
+				}, 5*time.Second, 10*time.Millisecond, "a binding frees its slot when it ends")
+			}
 
 			if tt.storeFails {
 				require.Equal(t, int32(len(queuedSubtreeFileTypes)), setDAHCalls.Load(), "a subtree is kept once")
