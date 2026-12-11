@@ -3943,7 +3943,7 @@ func (u *BlockValidation) floaterReason(ctx context.Context, block *model.Block,
 		timeout = defaultFloaterLabelTimeout
 	}
 
-	// Leave the caller at least half its remaining time to store or invalidate the block.
+	// Leave the caller at least half its remaining time.
 	if deadline, ok := ctx.Deadline(); ok {
 		timeout = min(timeout, time.Until(deadline)/2)
 	}

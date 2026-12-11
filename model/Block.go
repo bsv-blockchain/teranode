@@ -2680,7 +2680,7 @@ func (e *MissingParentError) Error() string {
 const missingParentDataKey = "missing_parent"
 
 // NewMissingParentIncompleteError is the ErrBlockIncomplete error for parent parentTxHash of txHash,
-// which is not in the block and not on chain, carrying a *MissingParentError.
+// which is not in the block and whose record is absent or lists no block, carrying a *MissingParentError.
 func NewMissingParentIncompleteError(txHash, parentTxHash chainhash.Hash, unmined bool, message string) error {
 	err := errors.NewBlockIncompleteError(message, parentTxHash.String(), txHash.String())
 	err.SetData(missingParentDataKey, &MissingParentError{TxHash: txHash, ParentTxHash: parentTxHash, ParentUnmined: unmined})
