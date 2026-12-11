@@ -572,6 +572,23 @@ func (c *Client) Execute(policy *aerospike.WritePolicy, key *aerospike.Key, pack
 	return ret, err
 }
 
+// ExecuteOnce is Execute without the overload retry: an overload answer (DEVICE_OVERLOAD,
+// MAX_ERROR_RATE) is returned at once instead of sent again after a wait. A caller that re-reads a
+// record before each send of a write uses it, so no send lands after a later read.
+func (c *Client) ExecuteOnce(policy *aerospike.WritePolicy, key *aerospike.Key, packageName string, functionName string, args ...aerospike.Value) (any, aerospike.Error) {
+	if err := c.acquirePermit(policy); err != nil {
+		return nil, err
+	}
+	defer c.releasePermit()
+
+	start := gocore.CurrentTime()
+	defer func() {
+		c.stats.stat.NewStat("Execute: " + functionName).AddTime(start)
+	}()
+
+	return c.Client.Execute(policy, key, packageName, functionName, args...)
+}
+
 // BatchOperate is a wrapper around aerospike.Client.BatchOperate that uses semaphore to limit concurrent connections.
 func (c *Client) BatchOperate(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
 	c.beginOp()

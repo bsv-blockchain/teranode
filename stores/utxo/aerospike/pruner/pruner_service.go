@@ -168,7 +168,7 @@ type Service struct {
 	// Cached field names (avoid repeated String() allocations in hot paths)
 	fieldTxID, fieldUtxos, fieldInputs, fieldExternal                              string
 	fieldDeleteAtHeight, fieldTotalExtraRecs, fieldUnminedSince, fieldBlockHeights string
-	fieldConflicting                                                               string
+	fieldConflicting, fieldCreating                                                string
 
 	// batchOperateFn overrides the batch calls of the unmined guard; tests only.
 	batchOperateFn func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) error
@@ -316,6 +316,7 @@ func NewService(settings *settings.Settings, opts Options) (*Service, error) {
 		fieldUnminedSince:              fields.UnminedSince.String(),
 		fieldBlockHeights:              fields.BlockHeights.String(),
 		fieldConflicting:               fields.Conflicting.String(),
+		fieldCreating:                  fields.Creating.String(),
 	}
 
 	service.partitionWorkerFn = service.partitionWorker
@@ -628,7 +629,7 @@ func (s *Service) queryErrorOutcome(queryErr error, partitionStart, partitionCou
 func (s *Service) queryBinNames() []string {
 	laneShadow := lanereader.Current() != nil
 
-	binNames := []string{s.fieldTxID, s.fieldExternal, s.fieldTotalExtraRecs, s.fieldUnminedSince, s.fieldConflicting}
+	binNames := []string{s.fieldTxID, s.fieldExternal, s.fieldTotalExtraRecs, s.fieldUnminedSince, s.fieldConflicting, s.fieldCreating}
 	if s.defensiveEnabled {
 		binNames = append(binNames, s.fieldUtxos)
 	}
@@ -1102,7 +1103,7 @@ func (s *Service) readMasters(keys []*aerospike.Key) ([]masterRead, error) {
 
 	batchRecords := make([]aerospike.BatchRecordIfc, len(keys))
 	for i, key := range keys {
-		batchRecords[i] = aerospike.NewBatchRead(readPolicy, key, []string{s.fieldUnminedSince, s.fieldConflicting})
+		batchRecords[i] = aerospike.NewBatchRead(readPolicy, key, []string{s.fieldUnminedSince, s.fieldConflicting, s.fieldCreating})
 	}
 
 	if err := s.batchOperate(batchRecords); err != nil {
@@ -1153,6 +1154,15 @@ func (s *Service) dropUnminedRecords(chunk []*aerospike.Result) ([]*aerospike.Re
 		return !conflicting
 	}
 
+	// A record that holds the creating bin is still being written, or is an unfinished record whose
+	// settle or release has not finished, and may own spends whatever its delete height. It is kept,
+	// and its delete height left for the call that finishes it.
+	holdsCreating := func(bins aerospike.BinMap) bool {
+		creating, _ := bins[s.fieldCreating].(bool)
+
+		return creating
+	}
+
 	type pagination struct {
 		idx       int
 		masterKey *aerospike.Key
@@ -1198,6 +1208,12 @@ func (s *Service) dropUnminedRecords(chunk []*aerospike.Result) ([]*aerospike.Re
 		}
 
 		bins := rec.Record.Bins
+
+		if holdsCreating(bins) {
+			protect(i)
+
+			continue
+		}
 
 		if extraRecs, isMaster := bins[s.fieldTotalExtraRecs]; isMaster {
 			if isProtected(bins) {
@@ -1281,6 +1297,8 @@ func (s *Service) dropUnminedRecords(chunk []*aerospike.Result) ([]*aerospike.Re
 					keep = !(errors.As(r.err, &asErr) && asErr.Matches(types.KEY_NOT_FOUND_ERROR))
 				case r.record == nil || r.record.Bins == nil:
 					keep = true // neither an error nor a record: ambiguous
+				case holdsCreating(r.record.Bins):
+					keep = true
 				default:
 					keep = isProtected(r.record.Bins)
 					if keep {

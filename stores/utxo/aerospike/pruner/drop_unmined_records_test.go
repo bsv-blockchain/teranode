@@ -36,6 +36,10 @@ func TestDropUnminedRecords(t *testing.T) {
 
 	unmined := aerospike.BinMap{svc.fieldUnminedSince: 7}
 	unminedConflicting := aerospike.BinMap{svc.fieldUnminedSince: 7, svc.fieldConflicting: true}
+	// An unfinished record a settle or a release marked and left: it may still own spends.
+	fenced := func() aerospike.BinMap {
+		return aerospike.BinMap{svc.fieldUnminedSince: 7, svc.fieldConflicting: true, svc.fieldCreating: true}
+	}
 
 	tests := []struct {
 		name          string
@@ -48,6 +52,9 @@ func TestDropUnminedRecords(t *testing.T) {
 		{name: "mined master", rec: master(aerospike.BinMap{}), wantDeletable: true},
 		{name: "unmined master", rec: master(unmined), wantDeletable: false},
 		{name: "unmined conflicting master", rec: master(unminedConflicting), wantDeletable: true},
+		{name: "master holding the creating bin", rec: master(fenced()), wantDeletable: false},
+		{name: "legacy master without totalExtraRecs, holding the creating bin", rec: record(0, fenced()), wantDeletable: false},
+		{name: "page of a master holding the creating bin", rec: record(1, aerospike.BinMap{}), reads: []masterRead{{record: &aerospike.Record{Bins: fenced()}}}, wantDeletable: false, wantReads: true},
 		{name: "legacy master without totalExtraRecs, mined", rec: record(0, aerospike.BinMap{}), wantDeletable: true},
 		{name: "legacy master without totalExtraRecs, unmined", rec: record(0, aerospike.BinMap{svc.fieldUnminedSince: 7}), wantDeletable: false},
 		{name: "legacy master without totalExtraRecs, unmined conflicting", rec: record(0, aerospike.BinMap{svc.fieldUnminedSince: 7, svc.fieldConflicting: true}), wantDeletable: true},

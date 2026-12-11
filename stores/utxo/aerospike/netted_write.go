@@ -479,8 +479,8 @@ func (s *Store) ReverseMissing(ctx context.Context, tx *bt.Tx, txid chainhash.Ha
 //  2. the reversal of every spend tx owns, under the unspend's ownership check, so the conflicting
 //     record owns no output, as on main;
 //  3. the delete height, stamped by the same script filtered on the record being unfinished and
-//     conflicting. The pruner deletes on the stamp, so a stamp before step 2 could delete a record
-//     that still owns spends;
+//     conflicting. The pruner deletes on the stamp once step 4 clears the bin (it leaves a record
+//     that holds it), so the record owns no spend by then;
 //  4. the clear of the creating bin, filtered on the record being unfinished and conflicting.
 //
 // settled is false when the record is finished and not conflicting: another writer finished it
@@ -941,7 +941,9 @@ func (s *Store) settleSpends(tx *bt.Tx) ([]*utxo.Spend, error) {
 // output) is repeated with the hash the output stores, so a spend another writer of tx made with the
 // right previous outputs is still given back; the ownership check leaves an output tx does not own.
 //
-// Each unspend is sent once (giveBackWritePolicy), so it cannot land after a later read than its own.
+// Each unspend is sent once, with no client or overload retry (unspendGiveBack), right after a
+// re-read; a mismatched input's retry with the stored hash re-reads first. An overload answer fails
+// the give-back.
 func (s *Store) giveBackSpends(ctx context.Context, spends []*utxo.Spend, txid chainhash.Hash, writtenAt uint32,
 	held func(context.Context, chainhash.Hash) (bool, error)) (bool, error) {
 	for _, sp := range spends {
@@ -963,8 +965,17 @@ func (s *Store) giveBackSpends(ctx context.Context, spends []*utxo.Spend, txid c
 			return false, err
 		}
 
-		err = s.unspendLuaWith(ctx, sp, giveBackWritePolicy(ctx, s.settings))
+		err = s.unspendGiveBack(ctx, sp)
 		if errors.Is(err, errors.ErrUtxoHashMismatch) {
+			// The retry reads the output and sends again, so the record is re-read first.
+			if s.giveBackBeforeRetry != nil {
+				s.giveBackBeforeRetry()
+			}
+
+			if ok, heldErr := held(ctx, txid); heldErr != nil || !ok {
+				return false, heldErr
+			}
+
 			err = s.unspendStored(ctx, sp)
 		}
 
@@ -974,6 +985,15 @@ func (s *Store) giveBackSpends(ctx context.Context, spends []*utxo.Spend, txid c
 	}
 
 	return true, nil
+}
+
+// unspendGiveBack is a give-back's unspend: one send under giveBackWritePolicy, without the client's
+// overload retry (uaerospike.Client.ExecuteOnce). Unspend always runs as the UDF (useNativeForSubOp),
+// so this is the path executeTeranodeOp takes for it.
+func (s *Store) unspendGiveBack(ctx context.Context, sp *utxo.Spend) error {
+	return s.unspendLuaWith(ctx, sp, giveBackWritePolicy(ctx, s.settings), func(policy *aerospike.WritePolicy, key *aerospike.Key, args []any) (any, aerospike.Error) {
+		return s.client.ExecuteOnce(policy, key, LuaPackage, "unspend", udfValues(args)...)
+	})
 }
 
 // giveBackWritePolicy is the write policy of a give-back's unspend: one send, inside ctx's deadline. The
@@ -1052,7 +1072,7 @@ func (s *Store) unspendStored(ctx context.Context, sp *utxo.Spend) error {
 	withStored := *sp
 	withStored.UTXOHash = stored
 
-	return s.unspendLuaWith(ctx, &withStored, giveBackWritePolicy(ctx, s.settings))
+	return s.unspendGiveBack(ctx, &withStored)
 }
 
 // historicalSpend reports whether sp's output records a spend at least utxo.HistoricalSpendAge blocks

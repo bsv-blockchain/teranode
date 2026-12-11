@@ -127,10 +127,17 @@ func (s *Store) SetRollbackBeforeProbeForTest(f func()) {
 	s.rollbackBeforeProbe = f
 }
 
-// SetSettleAfterStepForTest installs the hook SettleUnfinished runs after each of its first two
-// steps, which stops the settle there when it answers true, and clears it when given nil.
+// SetSettleAfterStepForTest installs the hook SettleUnfinished runs after its steps 1 to 3, and
+// ReleaseUnfinished after its steps 1 to 4, which stops the call there when it answers true, and
+// clears it when given nil.
 func (s *Store) SetSettleAfterStepForTest(f func(step int) bool) {
 	s.settleAfterStep = f
+}
+
+// SetGiveBackBeforeRetryForTest installs the hook a give-back runs between an unspend refused for a
+// hash mismatch and the re-read before its retry, and clears it when given nil.
+func (s *Store) SetGiveBackBeforeRetryForTest(f func()) {
+	s.giveBackBeforeRetry = f
 }
 
 // SetOutpointOnlyForTest sets whether the store takes the server as proven to skip the utxo hash

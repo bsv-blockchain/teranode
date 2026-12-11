@@ -692,7 +692,10 @@ func TestNettedListWrite(t *testing.T) {
 
 	t.Run("a found record a release deletes before its finish has the repeat's spends given back", func(t *testing.T) {
 		client, store := newNettedStore(t)
-		ctx := context.Background()
+
+		// The caller ends at the same moment, and the give-back still runs.
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 
 		const height = 1500
 
@@ -714,10 +717,13 @@ func TestNettedListWrite(t *testing.T) {
 
 			_, delErr := client.Delete(nil, key)
 			require.Nil(t, delErr)
+
+			cancel()
 		}}
 
-		_, _, err = utxostore.SequentialSpendAndCreate(ctx, ulogger.TestLogger{}, rec, tx, height, utxostore.WithIgnoreLocked(true))
+		_, spends, err := utxostore.SequentialSpendAndCreate(ctx, ulogger.TestLogger{}, rec, tx, height, utxostore.WithIgnoreLocked(true))
 		require.True(t, errors.Is(err, errors.ErrProcessing), "got %v", err)
+		require.Nil(t, spends, "spends given back are not returned as live")
 		requireUnspent(t, store, x, 0)
 	})
 
@@ -1932,7 +1938,9 @@ func TestBoundedBatchPolicy(t *testing.T) {
 		got := teranode_aerospike.GiveBackWritePolicy(shortCtx, tSettings)
 		require.Zero(t, got.MaxRetries)
 		require.LessOrEqual(t, got.TotalTimeout, 2*time.Second)
+		require.Greater(t, got.TotalTimeout, time.Second)
 		require.LessOrEqual(t, got.SocketTimeout, 2*time.Second)
+		require.Greater(t, got.SocketTimeout, time.Second)
 	})
 }
 
@@ -2624,6 +2632,51 @@ func TestReleaseUnfinished(t *testing.T) {
 		require.True(t, released)
 		requireUnspent(t, store, x, 0)
 		requireUnspent(t, store, y, 0)
+	})
+
+	t.Run("a mismatched input's retry stops once T is written again", func(t *testing.T) {
+		client, store := newNettedStore(t)
+		ctx := context.Background()
+
+		store.SetOutpointOnlyForTest(false)
+
+		x, y := nettedOutside(t, 0x7c000b00), nettedOutside(t, 0x7c000b01)
+		for _, outside := range []*bt.Tx{x, y} {
+			_, _, err := store.SpendAndCreate(ctx, outside, height-1, utxostore.WithCreateOnly())
+			require.NoError(t, err)
+		}
+
+		tx := nettedSpendOutput(t, x, 0)
+		tx.LockTime = 0x7c000b02
+		nettedAddInput(t, tx, y, 0)
+
+		_, err := store.CreateUnfinished(ctx, tx, height)
+		require.NoError(t, err)
+		_, err = store.SpendInputs(ctx, tx, height, lane.None, []bool{true, true}, utxostore.IgnoreFlags{})
+		require.NoError(t, err)
+
+		wrong := tx.Clone()
+		wrong.Inputs[1].PreviousTxSatoshis++
+
+		// Between the refused unspend of y:0 and its retry, another release deletes T and T is written valid.
+		store.SetGiveBackBeforeRetryForTest(func() {
+			store.SetGiveBackBeforeRetryForTest(nil)
+
+			released, releaseErr := store.ReleaseUnfinished(ctx, tx, *tx.TxIDChainHash(), height)
+			require.NoError(t, releaseErr)
+			require.True(t, released)
+
+			_, _, createErr := store.SpendAndCreate(ctx, tx, height, utxostore.WithIgnoreLocked(true))
+			require.NoError(t, createErr)
+		})
+		t.Cleanup(func() { store.SetGiveBackBeforeRetryForTest(nil) })
+
+		_, err = store.ReleaseUnfinished(ctx, wrong, *tx.TxIDChainHash(), height)
+		require.Error(t, err, "the release finds T written again")
+
+		require.False(t, readRaw(t, client, store, tx.TxIDChainHash()).Creating)
+		requireSpender(t, store, x, 0, tx, 0)
+		requireSpender(t, store, y, 0, tx, 1)
 	})
 
 	t.Run("a release whose context ends after its mark stops at its next read and is carried on", func(t *testing.T) {

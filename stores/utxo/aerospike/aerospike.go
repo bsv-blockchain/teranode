@@ -345,9 +345,14 @@ type Store struct {
 	// spender-existence probe; nil outside tests. A test uses it to prune the spender in that gap.
 	rollbackBeforeProbe func()
 
-	// settleAfterStep is a test-only hook that SettleUnfinished runs after each of its first two
-	// steps; nil outside tests. The settle stops there when it answers true.
+	// settleAfterStep is a test-only hook that SettleUnfinished runs after its steps 1 to 3, and
+	// ReleaseUnfinished after its steps 1 to 4; nil outside tests. The call stops there when it
+	// answers true.
 	settleAfterStep func(step int) bool
+
+	// giveBackBeforeRetry is a test-only hook that a give-back runs after an unspend refused for a
+	// hash mismatch and before it re-reads the record for the retry; nil outside tests.
+	giveBackBeforeRetry func()
 
 	// reverseAfterProbe is a test-only hook that ReverseMissing runs after its probe found no record;
 	// nil outside tests. ReverseMissing stops there when it answers true.
