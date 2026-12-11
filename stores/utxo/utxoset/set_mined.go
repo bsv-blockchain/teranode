@@ -460,8 +460,9 @@ func (s *Store) answerMinedLongAgo(ctx context.Context, missing []chainhash.Hash
 //     setTxMined, quick validation and its heal through SetMinedMultiChunked, and repair_unmined.
 //     A leaf that commits while another fails leaves the state one call committing while a later
 //     one fails already left, which each caller already recovers from, and a retry inserts no
-//     containment row twice. Each leaf takes the fence lock and reads the fence itself, so a leaf
-//     below a raised fence is judged by the same rules as a call.
+//     containment row twice. A call of several leaves holds one shared fence for all of them
+//     (holdFence), so the fence cannot rise between two leaves' commits and every leaf is judged
+//     against the same fence; a call of one leaf takes the fence in its own transaction.
 func (s *Store) recordMinedByLeaf(ctx context.Context, txids [][]byte, info utxo.MinedBlockInfo, floor int32,
 	wantLanes bool) (map[chainhash.Hash][]uint32, map[chainhash.Hash]uint64, map[chainhash.Hash]struct{}, error) {
 	type leafResult struct {
@@ -471,6 +472,13 @@ func (s *Store) recordMinedByLeaf(ctx context.Context, txids [][]byte, info utxo
 	}
 
 	groups := leafGroups(txids)
+
+	// A pool of one connection cannot run a leaf beside the transaction holding the fence, so it
+	// writes the whole call in one transaction, as before the split.
+	if s.pool.Config().MaxConns < 2 {
+		groups = []leafBatch{{txids: txids}}
+	}
+
 	results := make([]leafResult, len(groups))
 
 	// With more than one leaf, the call holds the fence lock shared until every leaf has

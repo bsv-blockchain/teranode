@@ -498,6 +498,19 @@ func TestUnMineOfABlockTheTransactionDoesNotNameDeletesNothing(t *testing.T) {
 	require.Equal(t, []uint32{42}, got.BlockIDs, "block 42 still contains it")
 }
 
+// twoLeafTxs returns two transactions whose txids route to different leaves.
+func twoLeafTxs(t *testing.T) (*bt.Tx, *bt.Tx) {
+	t.Helper()
+
+	first := mkTx(t, 1, 1_000)
+
+	for sats := uint64(1_001); ; sats++ {
+		if tx := mkTx(t, 1, sats); LeafFor(hashBytes(tx)) != LeafFor(hashBytes(first)) {
+			return first, tx
+		}
+	}
+}
+
 // TestSetMinedRecordsEachLeafWithoutWaitingForTheOthers pins that a call writes each leaf in its own
 // transaction, side by side: a lock on one leaf's identity row holds back only that leaf, a call whose
 // held leaf fails keeps the other leaf's write, and the caller's retry records each transaction once.
@@ -506,15 +519,7 @@ func TestSetMinedRecordsEachLeafWithoutWaitingForTheOthers(t *testing.T) {
 
 	s, ctx := newTestStore(t)
 
-	held := mkTx(t, 1, 1_000)
-
-	var other *bt.Tx
-
-	for sats := uint64(1_001); other == nil; sats++ {
-		if tx := mkTx(t, 1, sats); LeafFor(hashBytes(tx)) != LeafFor(hashBytes(held)) {
-			other = tx
-		}
-	}
+	held, other := twoLeafTxs(t)
 
 	for _, tx := range []*bt.Tx{held, other} {
 		_, err := s.Create(ctx, tx, 700_000)
@@ -586,15 +591,7 @@ func TestSetMinedHoldsTheFenceAcrossItsLeaves(t *testing.T) {
 
 	s, ctx := newSmallPoolStore(t, 3)
 
-	first := mkTx(t, 1, 1_000)
-
-	var second *bt.Tx
-
-	for sats := uint64(1_001); second == nil; sats++ {
-		if tx := mkTx(t, 1, sats); LeafFor(hashBytes(tx)) != LeafFor(hashBytes(first)) {
-			second = tx
-		}
-	}
+	first, second := twoLeafTxs(t)
 
 	for _, tx := range []*bt.Tx{first, second} {
 		_, err := s.Create(ctx, tx, 700_000)
@@ -662,4 +659,28 @@ func TestSetMinedHoldsTheFenceAcrossItsLeaves(t *testing.T) {
 	_, err = s.SetMinedMulti(again, []*chainhash.Hash{first.TxIDChainHash(), second.TxIDChainHash()},
 		utxo.MinedBlockInfo{BlockID: 77, BlockHeight: 700_005, OnLongestChain: true})
 	require.NoError(t, err, "a second call holds the fence again")
+}
+
+// TestSetMinedOnAOneConnectionPoolFinishes pins that a pool with no connection to spare for a
+// fence holder still marks a call of several leaves, in one transaction.
+func TestSetMinedOnAOneConnectionPoolFinishes(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newSmallPoolStore(t, 1)
+
+	first, second := twoLeafTxs(t)
+
+	for _, tx := range []*bt.Tx{first, second} {
+		_, err := s.Create(ctx, tx, 700_000)
+		require.NoError(t, err)
+	}
+
+	callCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	got, err := s.SetMinedMulti(callCtx, []*chainhash.Hash{first.TxIDChainHash(), second.TxIDChainHash()},
+		utxo.MinedBlockInfo{BlockID: 77, BlockHeight: 700_005, OnLongestChain: true})
+	require.NoError(t, err)
+	require.Equal(t, []uint32{77}, got[*first.TxIDChainHash()])
+	require.Equal(t, []uint32{77}, got[*second.TxIDChainHash()])
 }

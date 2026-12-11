@@ -2,6 +2,7 @@ package utxoset
 
 import (
 	"context"
+	"time"
 
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/jackc/pgx/v5"
@@ -95,18 +96,31 @@ func (s *Store) holdFence(ctx context.Context) (fenceState, func(), error) {
 
 	fence, err := s.takeFenceShared(ctx, dbTx)
 	if err != nil {
-		_ = dbTx.Rollback(context.WithoutCancel(ctx))
+		endFenceHold(ctx, dbTx)
 		<-slots
 
 		return fenceState{}, nil, err
 	}
 
 	release := func() {
-		_ = dbTx.Rollback(context.WithoutCancel(ctx))
+		endFenceHold(ctx, dbTx)
 		<-slots
 	}
 
 	return fence, release, nil
+}
+
+// fenceReleaseTimeout bounds the rollback that ends a fence hold.
+const fenceReleaseTimeout = 5 * time.Second
+
+// endFenceHold rolls back a fence-holding transaction, even after the caller's context has ended,
+// but for no longer than fenceReleaseTimeout. A rollback that fails closes the connection, which
+// ends the transaction on the server.
+func endFenceHold(ctx context.Context, dbTx pgx.Tx) {
+	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), fenceReleaseTimeout)
+	defer cancel()
+
+	_ = dbTx.Rollback(releaseCtx)
 }
 
 // fenceHolderSlots is the semaphore holdFence takes a slot of: a quarter of the pool, at least one.
