@@ -278,6 +278,9 @@ func TestLaneConversionFinished(t *testing.T) {
 					require.Error(t, err, name)
 					require.False(t, got, name)
 
+					var unsupported *LaneConversionUnsupportedError
+					require.False(t, errors.As(err, &unsupported), "%s: a store error is not an older service", name)
+
 					continue
 				}
 
