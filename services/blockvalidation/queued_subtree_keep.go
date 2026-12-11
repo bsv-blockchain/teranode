@@ -123,11 +123,11 @@ func (u *Server) keepQueuedBlock(ctx context.Context, block *model.Block, releas
 	// A held block was bound before it was held.
 	if !released {
 		// The list is the peer's until it is bound to the header, so it is bound before the block
-		// is held or kept; binding needs the coinbase, which a held block does not keep. Binding does
-		// not stop a forged header being held: its author chose the merkle root. Binding loads the first and last subtrees whole and does work in
-		// proportion to the list, so it runs before the keep slot is taken, at most
-		// queuedKeepBindSlotsMax at once. Its deadline bounds opening the two files, not reading or
-		// hashing them.
+		// is held or kept; binding needs the coinbase, which a held block does not keep. Binding
+		// does not stop a forged header being held: its author chose the merkle root. Binding loads
+		// the first and last subtrees whole and does work in proportion to the list, so it runs
+		// before the keep slot is taken, at most queuedKeepBindSlotsMax at once. Its deadline
+		// bounds opening the two files, not reading or hashing them.
 		bindCtx, bindCancel := context.WithTimeout(ctx, queuedKeepWait)
 		bindErr := u.queuedKeepBindSlots().Acquire(bindCtx, 1)
 
@@ -316,6 +316,12 @@ func (u *Server) checkedQueuedBlockHeight(ctx context.Context, header *model.Blo
 	parent, found := checked.get(*header.HashPrevBlock)
 	if !found {
 		parentHeader, parentMeta, err := u.blockchainClient.GetBlockHeader(ctx, header.HashPrevBlock)
+		if err != nil && !errors.Is(err, errors.ErrBlockNotFound) && !errors.Is(err, errors.ErrNotFound) {
+			// A failed read is not an absent parent: the parent may be stored, and already past the
+			// release that would free a block held for it.
+			return 0, false, errors.NewProcessingError("failed to read parent %s", header.HashPrevBlock.String(), err)
+		}
+
 		if err != nil || parentHeader == nil || parentMeta == nil {
 			return 0, true, errors.NewProcessingError("parent %s is neither stored nor a checked queued block", header.HashPrevBlock.String(), err)
 		}
@@ -415,6 +421,7 @@ func (u *Server) releaseQueuedKeepChildren(ctx context.Context, parent *chainhas
 	go func() {
 		for _, child := range children {
 			func() {
+				defer u.queuedKeepWaiting().done(child)
 				defer recoverChildPanic(u.logger, recoveredPanicPathBlockFound, nil, nil, "[releaseQueuedKeepChildren][%s] child %s", parent.String(), child.Hash().String())
 
 				u.keepQueuedBlock(ctx, child, true)
@@ -450,14 +457,17 @@ func (u *Server) queuedKeepParentReady(ctx context.Context, parent *chainhash.Ha
 }
 
 // waitingChildren holds queued blocks by parent hash, up to maxBlocks blocks listing up to
-// maxSubtrees subtree hashes in all, dropping the oldest first.
+// maxSubtrees subtree hashes in all, dropping the oldest first. Blocks taken for release count
+// against the bounds until done, so a new block is refused while released ones fill them.
 type waitingChildren struct {
-	mu          sync.Mutex
-	maxBlocks   int
-	maxSubtrees int
-	subtrees    int
-	byParent    map[chainhash.Hash][]*model.Block
-	order       []*model.Block
+	mu               sync.Mutex
+	maxBlocks        int
+	maxSubtrees      int
+	subtrees         int
+	inFlightBlocks   int
+	inFlightSubtrees int
+	byParent         map[chainhash.Hash][]*model.Block
+	order            []*model.Block
 }
 
 func newWaitingChildren(maxBlocks, maxSubtrees int) *waitingChildren {
@@ -485,12 +495,12 @@ func (w *waitingChildren) add(block *model.Block) {
 	w.order = append(w.order, block)
 	w.subtrees += len(block.Subtrees)
 
-	for len(w.order) > w.maxBlocks || w.subtrees > w.maxSubtrees {
+	for len(w.order) > 0 && (len(w.order)+w.inFlightBlocks > w.maxBlocks || w.subtrees+w.inFlightSubtrees > w.maxSubtrees) {
 		w.remove(w.order[0])
 	}
 }
 
-// take removes and returns the blocks held for parent.
+// take removes and returns the blocks held for parent; each counts against the bounds until done.
 func (w *waitingChildren) take(parent chainhash.Hash) []*model.Block {
 	w.mu.Lock()
 	defer w.mu.Unlock()
@@ -498,9 +508,20 @@ func (w *waitingChildren) take(parent chainhash.Hash) []*model.Block {
 	children := append([]*model.Block(nil), w.byParent[parent]...)
 	for _, child := range children {
 		w.remove(child)
+		w.inFlightBlocks++
+		w.inFlightSubtrees += len(child.Subtrees)
 	}
 
 	return children
+}
+
+// done ends the count of a block taken for release.
+func (w *waitingChildren) done(block *model.Block) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	w.inFlightBlocks--
+	w.inFlightSubtrees -= len(block.Subtrees)
 }
 
 func (w *waitingChildren) remove(block *model.Block) {

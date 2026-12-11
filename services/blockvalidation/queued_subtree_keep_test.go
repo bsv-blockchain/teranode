@@ -66,6 +66,8 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		// parent then passes its check ("checked") or is validated and stored ("validated").
 		parentUnchecked bool
 		parentLate      string
+		// parentReadFails makes reading the parent's header fail with a storage error.
+		parentReadFails bool
 		// wrongBits gives the block difficulty bits other than the ones its height requires.
 		wrongBits bool
 		// futureTimestamp dates the block three hours ahead.
@@ -120,6 +122,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		{name: "files stored before the block is queued", kept: true},
 		{name: "a block 150 deep in the queue keeps its files until its own height", ahead: 150, kept: true},
 		{name: "a parent neither stored nor checked keeps the arrival height", parentUnchecked: true},
+		{name: "a parent whose read fails is not waited for", parentUnchecked: true, parentReadFails: true},
 		{name: "a block queued before its parent's check is kept once the parent passes", parentLate: "checked", kept: true},
 		{name: "a block queued before its parent's check is kept once the parent is validated", parentLate: "validated", kept: true},
 		{name: "a block whose parent is stored just after its check is kept", parentLate: "stored during the check", kept: true},
@@ -365,6 +368,11 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 				require.True(t, s.blockPriorityQueue.Contains(*aheadHeader.Hash()), "setup: the block ahead must be queued")
 			}
 
+			if tt.parentReadFails {
+				trunk.failRead = aheadHeaders[len(aheadHeaders)-1].Hash()
+				s.blockchainClient = trunk
+			}
+
 			if tt.parentLate == "stored during the check" {
 				parentHeader := aheadHeaders[len(aheadHeaders)-1]
 				trunk.headers[*parentHeader.Hash()] = parentHeader
@@ -438,13 +446,22 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 				require.Eventually(t, func() bool { return testutil.ToFloat64(keptCounter) == counted[queuedKeepResultKept]+1 }, 10*time.Second, 10*time.Millisecond, "the waiting block's keep runs")
 				require.Eventually(t, func() bool { return s.queuedKeepSlot().TryAcquire(1) }, 10*time.Second, 10*time.Millisecond, "the waiting block's keep ends")
 				s.queuedKeepSlot().Release(1)
+				require.Eventually(t, func() bool {
+					waiting := s.queuedKeepWaiting()
+					waiting.mu.Lock()
+					defer waiting.mu.Unlock()
+
+					return waiting.inFlightBlocks == 0 && waiting.inFlightSubtrees == 0
+				}, 10*time.Second, 10*time.Millisecond, "a released block stops counting against the bounds once its keep ends")
 			}
 
 			wantResult := queuedKeepResultKept
 
 			switch {
-			case tt.parentUnchecked && !tt.forgedList:
+			case tt.parentUnchecked && !tt.forgedList && !tt.parentReadFails:
 				wantResult = queuedKeepResultWaiting
+			case tt.parentReadFails:
+				wantResult = queuedKeepResultNotChecked
 			case tt.wrongBits || tt.futureTimestamp || tt.headerMissesTarget || tt.oldParent:
 				wantResult = queuedKeepResultNotChecked
 			case tt.forgedList || tt.lastSubtreeMissing || tt.bindingPanics:
@@ -478,7 +495,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 
 			if tt.parentUnchecked {
 				_, held := s.queuedKeepWaiting().byParent[*block.Header.HashPrevBlock]
-				require.Equal(t, !tt.forgedList, held, "a block waits for its unknown parent only once its list is bound")
+				require.Equal(t, !tt.forgedList && !tt.parentReadFails, held, "a block waits for an absent parent, not an unread one, and only once its list is bound")
 			}
 
 			stillHeld := tt.anotherKeepHolds && !tt.anotherKeepEnds
@@ -594,25 +611,51 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 			return block
 		}
 
+		// takeDone takes a parent's blocks and ends their release at once.
+		takeDone := func(waiting *waitingChildren, parent chainhash.Hash) []*model.Block {
+			taken := waiting.take(parent)
+			for _, block := range taken {
+				waiting.done(block)
+			}
+
+			return taken
+		}
+
 		first, second, third, tooLarge := child(&parentA, 1, 1), child(&parentA, 2, 1), child(&parentB, 3, 1), child(&parentB, 4, 5)
 		for _, block := range []*model.Block{first, second, second, third, tooLarge} {
 			waiting.add(block)
 		}
 
-		require.Equal(t, []*model.Block{second}, waiting.take(parentA), "the oldest block is dropped")
+		require.Equal(t, []*model.Block{second}, takeDone(waiting, parentA), "the oldest block is dropped")
 
 		once := newWaitingChildren(4, 4)
 		once.add(first)
 		once.add(first)
-		require.Len(t, once.take(parentA), 1, "a block added twice is held once")
-		require.Equal(t, []*model.Block{third}, waiting.take(parentB), "a block listing more subtrees than the bound is not held")
-		require.Empty(t, waiting.take(parentA), "taken blocks are no longer held")
+		require.Len(t, takeDone(once, parentA), 1, "a block added twice is held once")
+		require.Equal(t, []*model.Block{third}, takeDone(waiting, parentB), "a block listing more subtrees than the bound is not held")
+		require.Empty(t, takeDone(waiting, parentA), "taken blocks are no longer held")
 
 		heavy, heavier := child(&parentA, 5, 3), child(&parentB, 6, 3)
 		waiting.add(heavy)
 		waiting.add(heavier)
-		require.Empty(t, waiting.take(parentA), "the oldest block goes when the subtree bound is passed")
+		require.Empty(t, takeDone(waiting, parentA), "the oldest block goes when the subtree bound is passed")
 		require.Equal(t, 3, waiting.subtrees)
+
+		released := newWaitingChildren(2, 8)
+		releasedA, releasedB, refused := child(&parentA, 7, 1), child(&parentA, 8, 1), child(&parentB, 9, 1)
+		released.add(releasedA)
+		released.add(releasedB)
+		taken := released.take(parentA)
+		require.Len(t, taken, 2)
+		released.add(refused)
+		require.Empty(t, released.take(parentB), "a block is refused while released blocks fill the bound")
+
+		for _, block := range taken {
+			released.done(block)
+		}
+
+		released.add(refused)
+		require.Equal(t, []*model.Block{refused}, released.take(parentB), "a block is held once released blocks are done")
 	})
 
 	t.Run("the chain-work rule reads the blockchain store's own chain work and best block", func(t *testing.T) {
@@ -705,9 +748,15 @@ type headerTrunkClient struct {
 	// hideOnce, when set, names a stored header the first lookup misses, as if it were stored
 	// just after that lookup.
 	hideOnce *atomic.Pointer[chainhash.Hash]
+	// failRead, when set, names a header whose every lookup fails with a storage error.
+	failRead *chainhash.Hash
 }
 
 func (c headerTrunkClient) GetBlockHeader(_ context.Context, hash *chainhash.Hash) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
+	if c.failRead != nil && *c.failRead == *hash {
+		return nil, nil, errors.NewStorageError("reading block %s failed", hash.String())
+	}
+
 	if c.hideOnce != nil {
 		if hidden := c.hideOnce.Load(); hidden != nil && *hidden == *hash && c.hideOnce.CompareAndSwap(hidden, nil) {
 			return nil, nil, errors.NewNotFoundError("block %s is not stored yet", hash.String())
