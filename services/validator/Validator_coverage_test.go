@@ -698,12 +698,15 @@ func TestValidator_ValidateInternal_CreateConflicting_MarksTheStoredFamily(t *te
 // release answers the "already exists" path too.
 func TestValidator_ValidateInternal_DuplicateReadsTheRecordOnce(t *testing.T) {
 	// A record gone at the read, on a store that writes no unfinished record, is answered as on main.
+	// An unfinished record the create did not find marked is another writer's, and is not written again.
 	for _, tc := range []struct {
-		name    string
-		readErr error
+		name     string
+		readErr  error
+		creating bool
 	}{
 		{name: "the record is read once"},
 		{name: "a record gone at the read is not written again", readErr: errors.NewTxNotFoundError("deleted")},
+		{name: "an unfinished record not found marked is not written again", creating: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -721,7 +724,9 @@ func TestValidator_ValidateInternal_DuplicateReadsTheRecordOnce(t *testing.T) {
 			mockStore.On("ParentOutputsForValidation", mock.Anything, mock.Anything).Return(parentOutputsOf(coinbaseTx, utxo.ParentOutputNotMined), nil)
 			mockStore.On("GetBlockState").Return(utxo.BlockState{Height: 100, MedianTime: 1000000000})
 			mockStore.On("SpendAndCreate", mock.Anything, tx, mock.Anything, mock.Anything).Return(&meta.Data{}, []*utxo.Spend{}, errors.NewTxExistsError("already exists")).Once()
-			mockStore.On("GetMeta", mock.Anything, tx.TxIDChainHash(), mock.Anything).Return(tc.readErr).Once()
+			mockStore.On("GetMeta", mock.Anything, tx.TxIDChainHash(), mock.Anything).Run(func(args mock.Arguments) {
+				args.Get(2).(*meta.Data).Creating = tc.creating
+			}).Return(tc.readErr).Once()
 
 			_, err = v.validateInternal(ctx, tx, 100, &Options{})
 
@@ -1590,6 +1595,8 @@ func TestValidator_CreateConflicting_UnfinishedRecordOnAerospike(t *testing.T) {
 		// later level of the fallback reaches it.
 		unfinishedChild bool
 		// deletedBeforeRead: another release deletes the marked record between this create and its read.
+		// recreatedBeforeRead: that release gave the spends back first, and another list creates T again.
+		recreatedBeforeRead bool
 		// finished: the record is finished, holding its input, so the delete is no release's.
 		deletedBeforeRead, finished bool
 		// remarks: another list creates the record again and another release marks it before this many
@@ -1603,6 +1610,7 @@ func TestValidator_CreateConflicting_UnfinishedRecordOnAerospike(t *testing.T) {
 		{name: "a fence stopped after its mark, released and written valid in a block", marked: true},
 		{name: "a fence stopped after its mark, released and written valid outside a block", marked: true, outsideBlock: true},
 		{name: "a fenced record another release deletes before the read is written valid", marked: true, deletedBeforeRead: true},
+		{name: "a fenced record another list creates again before the read is written valid", marked: true, deletedBeforeRead: true, recreatedBeforeRead: true},
 		{name: "a fence marked again before the rewrite is released again and written valid", marked: true, remarks: 1},
 		{name: "a fence marked again before every rewrite fails, naming nothing", marked: true, remarks: utxo.MaxMarkedWrites - 1},
 		{name: "a fence another release deletes before the last read has the last spends given back", marked: true, remarks: utxo.MaxMarkedWrites - 1, deletedBeforeRead: true, deleteAtRead: utxo.MaxMarkedWrites},
@@ -1713,6 +1721,15 @@ func TestValidator_CreateConflicting_UnfinishedRecordOnAerospike(t *testing.T) {
 				validatorStore = &deleteBeforeReadStore{Store: store, target: *tx.TxIDChainHash(), at: tc.deleteAtRead, drop: func() {
 					_, delErr := db.GetClient().Delete(nil, key)
 					require.Nil(t, delErr)
+
+					if tc.recreatedBeforeRead {
+						spends, spendsErr := utxo.GetSpends(tx)
+						require.NoError(t, spendsErr)
+						require.NoError(t, db.Unspend(ctx, spends))
+
+						_, createErr := db.CreateUnfinished(ctx, tx, height)
+						require.NoError(t, createErr)
+					}
 				}}
 			}
 

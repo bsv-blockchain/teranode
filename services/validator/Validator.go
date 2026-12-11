@@ -2297,6 +2297,13 @@ func (v *Validator) releaseFencedRecord(ctx context.Context, tx *bt.Tx, blockHei
 		return nil, false, errors.NewProcessingError("[Validate][%s] tx already exists in store and cannot be answered", txID, err)
 	}
 
+	// A record this call's create found marked and now reads unfinished but not marked was deleted by
+	// its release, which may have given this call's spends back, and created again by another writer.
+	// The transaction is written again, so its spends land before that record is finished.
+	if foundMarked && existing.Creating && !existing.Conflicting {
+		return nil, true, nil
+	}
+
 	if !existing.Creating || !existing.Conflicting {
 		return existing, false, nil
 	}
