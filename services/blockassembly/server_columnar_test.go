@@ -8,6 +8,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/services/blockassembly/blockassembly_api"
 	"github.com/bsv-blockchain/teranode/services/blockassembly/subtreeprocessor"
 	"github.com/stretchr/testify/require"
@@ -530,11 +531,17 @@ type holdingSubtreeProcessor struct {
 	*subtreeprocessor.MockSubtreeProcessor
 	lists    [][]uint64
 	enqueued []chainhash.Hash
+	// holdErr fails the hold, as a request that ended while a dequeue round held the lock
+	holdErr error
 }
 
 const holdPosition = uint64(77)
 
-func (h *holdingSubtreeProcessor) HoldChildrenOfCappedParents(nodes []subtreepkg.Node, unminedParents [][]uint64) []bool {
+func (h *holdingSubtreeProcessor) HoldChildrenOfCappedParents(_ context.Context, nodes []subtreepkg.Node, unminedParents [][]uint64) ([]bool, error) {
+	if h.holdErr != nil {
+		return nil, h.holdErr
+	}
+
 	h.lists = append(h.lists, unminedParents...)
 
 	held := make([]bool, len(nodes))
@@ -542,7 +549,7 @@ func (h *holdingSubtreeProcessor) HoldChildrenOfCappedParents(nodes []subtreepkg
 		held[i] = slices.Contains(list, holdPosition)
 	}
 
-	return held
+	return held, nil
 }
 
 func (h *holdingSubtreeProcessor) AddBatchBounded(nodes []subtreepkg.Node, _ []*subtreepkg.TxInpoints, _ bool, _ []uint32) subtreeprocessor.Admission {
@@ -590,6 +597,24 @@ func TestIngestHandlersHoldChildrenOfCappedParents(t *testing.T) {
 	require.Equal(t, []chainhash.Hash{hash(2), hash(4), hash(5), hash(6)}, holder.enqueued, "held transactions are not queued")
 	require.Equal(t, [][]uint64{{holdPosition}, {holdPosition}, {1}, nil, {0}, {holdPosition}}, holder.lists,
 		"no hold for a request without lists, a list not matching the parents is dropped, and the column gives zeros for the rest")
+
+	// a hold that gave up waiting fails the request and queues nothing
+	holder.holdErr = errors.NewContextCanceledError("hold gave up")
+	queued := len(holder.enqueued)
+
+	_, err = ba.AddTx(context.Background(), req(8, []uint64{1}))
+	require.Error(t, err)
+
+	_, err = ba.AddTxBatch(context.Background(), &blockassembly_api.AddTxBatchRequest{TxRequests: []*blockassembly_api.AddTxRequest{req(9, []uint64{1})}})
+	require.Error(t, err)
+
+	columnar, err = (&Client{}).convertToColumnarFormat([]*batchItem{{req: req(10, []uint64{1})}})
+	require.NoError(t, err)
+
+	_, err = ba.AddTxBatchColumnar(context.Background(), columnar)
+	require.Error(t, err)
+
+	require.Len(t, holder.enqueued, queued)
 }
 
 // TestAddTxBatchColumnar_ValidatesValidatedHeightsLength verifies that validated_heights is

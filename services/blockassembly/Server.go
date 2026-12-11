@@ -1901,7 +1901,9 @@ func (ba *BlockAssembly) AddTx(ctx context.Context, req *blockassembly_api.AddTx
 			unminedParents = [][]uint64{list}
 		}
 
-		if nodes, inpointsList, heights, positions = ba.holdChildrenOfCappedParents(nodes, inpointsList, heights, positions, unminedParents); len(nodes) == 0 {
+		if nodes, inpointsList, heights, positions, err = ba.holdChildrenOfCappedParents(ctx, nodes, inpointsList, heights, positions, unminedParents); err != nil {
+			return nil, err
+		} else if len(nodes) == 0 {
 			return &blockassembly_api.AddTxResponse{Ok: true}, nil
 		}
 
@@ -2233,7 +2235,10 @@ func (ba *BlockAssembly) AddTxBatch(ctx context.Context, batch *blockassembly_ap
 			return nil, err
 		}
 
-		if nodes, txInpointsList, validatedHeights, positions = ba.holdChildrenOfCappedParents(nodes, txInpointsList, validatedHeights, positions, unminedParents); len(nodes) == 0 {
+		var err error
+		if nodes, txInpointsList, validatedHeights, positions, err = ba.holdChildrenOfCappedParents(ctx, nodes, txInpointsList, validatedHeights, positions, unminedParents); err != nil {
+			return nil, err
+		} else if len(nodes) == 0 {
 			return &blockassembly_api.AddTxBatchResponse{Ok: true}, nil
 		}
 
@@ -2424,8 +2429,11 @@ func (ba *BlockAssembly) AddTxBatchColumnar(ctx context.Context, req *blockassem
 
 	validatedHeights, positions := req.ValidatedHeights, ba.columnarLanePositions(req.GetLanePositions(), txCount)
 
-	if nodes, txInpointsList, validatedHeights, positions = ba.holdChildrenOfCappedParents(nodes, txInpointsList, validatedHeights, positions,
-		columnarUnminedParents(req.GetUnminedParentLanePositions(), req.ParentTxOffsets, txCount)); len(nodes) == 0 {
+	var err error
+	if nodes, txInpointsList, validatedHeights, positions, err = ba.holdChildrenOfCappedParents(ctx, nodes, txInpointsList, validatedHeights, positions,
+		columnarUnminedParents(req.GetUnminedParentLanePositions(), req.ParentTxOffsets, txCount)); err != nil {
+		return nil, err
+	} else if len(nodes) == 0 {
 		return &blockassembly_api.AddTxBatchResponse{Ok: true}, nil
 	}
 
@@ -2460,10 +2468,10 @@ func columnarUnminedParents(column []uint64, parentTxOffsets []uint32, txCount i
 // parent still unmined on the longest chain is over the cap (HoldChildrenOfCappedParents). A list
 // whose length is not its transaction's parent count is ignored. With no lists the batch is returned
 // as it is, which it is at every utxostore_laneMigration setting below strict lane input.
-func (ba *BlockAssembly) holdChildrenOfCappedParents(nodes []subtreepkg.Node, txInpoints []*subtreepkg.TxInpoints, validatedHeights []uint32,
-	positions []uint64, unminedParents [][]uint64) ([]subtreepkg.Node, []*subtreepkg.TxInpoints, []uint32, []uint64) {
+func (ba *BlockAssembly) holdChildrenOfCappedParents(ctx context.Context, nodes []subtreepkg.Node, txInpoints []*subtreepkg.TxInpoints, validatedHeights []uint32,
+	positions []uint64, unminedParents [][]uint64) ([]subtreepkg.Node, []*subtreepkg.TxInpoints, []uint32, []uint64, error) {
 	if unminedParents == nil || len(unminedParents) != len(nodes) {
-		return nodes, txInpoints, validatedHeights, positions
+		return nodes, txInpoints, validatedHeights, positions, nil
 	}
 
 	for i, list := range unminedParents {
@@ -2472,9 +2480,14 @@ func (ba *BlockAssembly) holdChildrenOfCappedParents(nodes []subtreepkg.Node, tx
 		}
 	}
 
-	held := ba.blockAssembler.subtreeProcessor.HoldChildrenOfCappedParents(nodes, unminedParents)
+	held, err := ba.blockAssembler.subtreeProcessor.HoldChildrenOfCappedParents(ctx, nodes, unminedParents)
+	if err != nil {
+		// the request ended while a dequeue round held the lock; nothing was held or enqueued
+		return nil, nil, nil, nil, errors.WrapGRPC(err)
+	}
+
 	if held == nil {
-		return nodes, txInpoints, validatedHeights, positions
+		return nodes, txInpoints, validatedHeights, positions, nil
 	}
 
 	keptNodes := make([]subtreepkg.Node, 0, len(nodes))
@@ -2507,7 +2520,7 @@ func (ba *BlockAssembly) holdChildrenOfCappedParents(nodes []subtreepkg.Node, tx
 		}
 	}
 
-	return keptNodes, keptInpoints, keptHeights, keptPositions
+	return keptNodes, keptInpoints, keptHeights, keptPositions, nil
 }
 
 // keepsLanePositions reports whether block assembly keeps the lane positions (util/lane) the

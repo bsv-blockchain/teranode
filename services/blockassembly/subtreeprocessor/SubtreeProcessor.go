@@ -50,6 +50,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util/tracing"
 	"github.com/ordishs/gocore"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/semaphore"
 )
 
 // splitMapBuckets is the fallback bucket count for SplitTxInpointsMap when
@@ -264,10 +265,12 @@ type SubtreeProcessor struct {
 	// capDropSeq counts the hashes ever added to the dropped set, so the dequeue loop can tell whether
 	// a round recorded one (refuseChildrenOfCapDrops)
 	capDropSeq atomic.Uint64
-	// capRoundMu orders an intake hold against a dequeue round's last check and insertion: the
-	// round holds it from refuseChildrenOfCapDrops until its transactions are in subtrees, so a hold
-	// recorded meanwhile waits, and a child the round admitted entered before the hold
-	capRoundMu sync.Mutex
+	// capRoundSem (capRound) orders an intake hold against a dequeue round's last check and insertion:
+	// the round holds it from refuseChildrenOfCapDrops until its transactions are in subtrees, so a
+	// hold recorded meanwhile waits, under its request's deadline, and a child the round admitted
+	// entered before the hold
+	capRoundSem  *semaphore.Weighted
+	capRoundOnce sync.Once
 	// capRoundHook, when set by a test, runs while a dequeue round holds capRoundMu: once after it
 	// takes it, and again, released true, just before it lets it go
 	capRoundHook   func(released bool)

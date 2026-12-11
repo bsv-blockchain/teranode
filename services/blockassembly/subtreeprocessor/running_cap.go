@@ -9,6 +9,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"golang.org/x/sync/semaphore"
 )
 
 // The running cap (the lanes design, "Stuck transactions: capped, then dropped and locked").
@@ -490,21 +491,24 @@ func (stp *SubtreeProcessor) capAdmitLocked(mode capMode, view *laneCapView, has
 // set, which a fork block's mine can then have unlocked. Each one held joins the dropped set unlocked
 // until the dequeue loop locks it, as capAdmitLocked's arrivals do. It returns, per transaction,
 // whether it is held, or nil when none is.
-func (stp *SubtreeProcessor) HoldChildrenOfCappedParents(nodes []subtreepkg.Node, unminedParents [][]uint64) []bool {
+func (stp *SubtreeProcessor) HoldChildrenOfCappedParents(ctx context.Context, nodes []subtreepkg.Node, unminedParents [][]uint64) ([]bool, error) {
 	if len(unminedParents) != len(nodes) || stp.runningCapMode() != capAct {
-		return nil
+		return nil, nil
 	}
 
 	// Most arrivals spend no parent over the cap, and take no lock.
 	if view := stp.laneCap.Load(); view == nil || !slices.ContainsFunc(unminedParents, view.anyOver) {
-		return nil
+		return nil, nil
 	}
 
-	// A dequeue round's last check and insertion run under capRoundMu, so a hold lands before the
-	// check, which then refuses the round's children of the held one, or after the round's
-	// transactions are in subtrees, which the next round's walk searches.
-	stp.capRoundMu.Lock()
-	defer stp.capRoundMu.Unlock()
+	// A dequeue round's last check and insertion run under the round lock (capRound), so a hold lands
+	// before the check, which then refuses the round's children of the held one, or after the
+	// round's transactions are in subtrees, which the next round's walk searches. A round can wait
+	// on a full subtree channel, so the wait ends with the request; nothing is held or admitted then.
+	if err := stp.capRound().Acquire(ctx, 1); err != nil {
+		return nil, errors.NewContextCanceledError("[HoldChildrenOfCappedParents] waiting for the dequeue round", err)
+	}
+	defer stp.capRound().Release(1)
 
 	// capMu orders the decision against a reorg's clearLaneCap, as it orders a publish: a hold
 	// judged by a cap the reorg is discarding is recorded before the clear, or not made.
@@ -513,7 +517,7 @@ func (stp *SubtreeProcessor) HoldChildrenOfCappedParents(nodes []subtreepkg.Node
 
 	view := stp.laneCap.Load()
 	if view == nil {
-		return nil
+		return nil, nil
 	}
 
 	var held []bool
@@ -536,17 +540,26 @@ func (stp *SubtreeProcessor) HoldChildrenOfCappedParents(nodes []subtreepkg.Node
 		prometheusRunningCapArrivals.WithLabelValues(capArrivalCappedParent, capArrivalRefused).Inc()
 	}
 
-	return held
+	return held, nil
 }
 
-// lockCapRound takes capRoundMu while the running cap acts, and returns its release; with the cap
-// off it takes nothing.
+// capRound is the round lock, made on first use so a processor built in a test without
+// NewSubtreeProcessor has one too.
+func (stp *SubtreeProcessor) capRound() *semaphore.Weighted {
+	stp.capRoundOnce.Do(func() { stp.capRoundSem = semaphore.NewWeighted(1) })
+
+	return stp.capRoundSem
+}
+
+// lockCapRound takes the round lock (capRound) while the running cap acts, and returns its release;
+// with the cap off it takes nothing. A hold keeps it only to record itself, so the round waits briefly.
 func (stp *SubtreeProcessor) lockCapRound() func() {
 	if stp.runningCapMode() != capAct {
 		return func() {}
 	}
 
-	stp.capRoundMu.Lock()
+	round := stp.capRound()
+	_ = round.Acquire(context.Background(), 1) // a background context never ends the wait
 
 	if stp.capRoundHook != nil {
 		stp.capRoundHook(false)
@@ -557,7 +570,7 @@ func (stp *SubtreeProcessor) lockCapRound() func() {
 			stp.capRoundHook(true)
 		}
 
-		stp.capRoundMu.Unlock()
+		round.Release(1)
 	}
 }
 

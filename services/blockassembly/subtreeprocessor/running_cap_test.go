@@ -564,10 +564,15 @@ func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) 
 
 		child, fresh, none := capTxHash("child-of-capped"), capTxHash("child-of-fresh"), capTxHash("no-list")
 
-		require.Equal(t, []bool{true, false, false}, f.stp.HoldChildrenOfCappedParents(
+		held, err := f.stp.HoldChildrenOfCappedParents(t.Context(),
 			[]subtreepkg.Node{{Hash: child}, {Hash: fresh}, {Hash: none}},
-			[][]uint64{{lane.None, capOverPosition}, {capFreshPosition}, nil}))
-		require.Nil(t, f.stp.HoldChildrenOfCappedParents([]subtreepkg.Node{{Hash: fresh}}, [][]uint64{{capFreshPosition}}), "none held")
+			[][]uint64{{lane.None, capOverPosition}, {capFreshPosition}, nil})
+		require.NoError(t, err)
+		require.Equal(t, []bool{true, false, false}, held)
+
+		held, err = f.stp.HoldChildrenOfCappedParents(t.Context(), []subtreepkg.Node{{Hash: fresh}}, [][]uint64{{capFreshPosition}})
+		require.NoError(t, err)
+		require.Nil(t, held, "none held")
 
 		f.stp.lockPendingCapDrops(t.Context())
 		require.True(t, f.store.isLocked(child), "held and locked")
@@ -630,7 +635,9 @@ func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) 
 		f := newCapFixture(t, false)
 		f.stp.RecordReloadCap(capTestTip, f.testCap(), nil)
 
-		require.Nil(t, f.stp.HoldChildrenOfCappedParents([]subtreepkg.Node{{Hash: capTxHash("child")}}, [][]uint64{{capOverPosition}}),
+		held, err := f.stp.HoldChildrenOfCappedParents(t.Context(), []subtreepkg.Node{{Hash: capTxHash("child")}}, [][]uint64{{capOverPosition}})
+		require.NoError(t, err)
+		require.Nil(t, held,
 			"nothing is held below strict lane input")
 
 		counted := promtestutil.ToFloat64(prometheusRunningCapArrivals.WithLabelValues(capArrivalOverCap, capArrivalCounted))
@@ -723,8 +730,18 @@ func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) 
 			}
 
 			once.Do(func() {
+				// a request that ends while the round holds the lock gives up, holding nothing
+				expired, cancelExpired := context.WithCancel(context.Background())
+				cancelExpired()
+
+				gaveUp, err := f.stp.HoldChildrenOfCappedParents(expired, []subtreepkg.Node{{Hash: held}}, [][]uint64{{capOverPosition}})
+				require.Error(t, err)
+				require.Nil(t, gaveUp)
+				require.NotContains(t, f.stp.capDropped, held)
+
 				go func() {
-					got := f.stp.HoldChildrenOfCappedParents([]subtreepkg.Node{{Hash: held}}, [][]uint64{{capOverPosition}})
+					got, err := f.stp.HoldChildrenOfCappedParents(context.Background(), []subtreepkg.Node{{Hash: held}}, [][]uint64{{capOverPosition}})
+					require.NoError(t, err)
 					pooledAtHold.Store(f.stp.GetCurrentTxMap().Exists(child))
 					holdFinished.Store(true)
 					holdDone <- got
