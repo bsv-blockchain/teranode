@@ -660,6 +660,43 @@ func TestFillLaneCoverage(t *testing.T) {
 		}
 	})
 
+	t.Run("a move the store refuses stays owed beside one that settles", func(t *testing.T) {
+		refusedParent, settledParent := laneParent(t, 46, 1), laneParent(t, 47, 1)
+		create(refusedParent, utxo.WithLanePosition(lane.Pack(9, 87)), stub)
+		create(settledParent, utxo.WithLanePosition(lane.Pack(9, 88)), stub)
+		owing := spendingTx(t, refusedParent, settledParent)
+		spend(owing, lane.Pack(9, 90))
+		create(owing, utxo.WithLanePosition(lane.Pack(9, 91)), utxo.WithParentLanePositions([]uint64{lane.Pack(9, 87), lane.Pack(9, 88)}),
+			utxo.WithSlotMovesOwed([]uint32{0, 1}))
+
+		// The second parent's slot already holds the spender's position; the first is changed after
+		// the fill reads it, so the move's filter refuses it.
+		require.NoError(t, client.Put(nil, recordKey(t, store, settledParent, 0), aerospike.BinMap{fields.SpendingLanePositions.String(): slotBytes(lane.Pack(9, 91))}))
+
+		refusedKey, changed := recordKey(t, store, refusedParent, 0), false
+		t.Cleanup(store.WrapBatchOperateForTest(func(records []aerospike.BatchRecordIfc) {
+			for _, r := range records {
+				if !changed && bytes.Equal(r.BatchRec().Key.Digest(), refusedKey.Digest()) {
+					changed = true
+					require.NoError(t, client.Put(nil, refusedKey, aerospike.BinMap{fields.SpendingLanePositions.String(): slotBytes(lane.Pack(9, 92))}))
+				}
+			}
+		}))
+
+		rec, aErr := client.Get(nil, recordKey(t, store, owing, 0), teranode_aerospike.LaneAuditBins...)
+		require.NoError(t, aErr)
+
+		counts, err := store.FillLaneRecordForTest(ctx, rec, nil)
+		require.NoError(t, err)
+		require.Equal(t, map[teranode_aerospike.LaneFillCount]int64{teranode_aerospike.FillOwedNotMoved: 1, teranode_aerospike.FillOwedSettled: 1}, counts)
+
+		owed, _ := recordBin(t, client, store, owing, 0, fields.SlotMovesOwed)
+		require.Equal(t, []interface{}{0}, owed, "the refused move stays owed")
+
+		slot, _ := recordBin(t, client, store, refusedParent, 0, fields.SpendingLanePositions)
+		require.Equal(t, []uint64{lane.Pack(9, 92)}, slotLanes(t, slot), "the slot keeps what it was changed to")
+	})
+
 	t.Run("a frozen output's empty slot is left empty", func(t *testing.T) {
 		parent := laneParent(t, 45, 1)
 		create(parent, utxo.WithLanePosition(lane.Pack(7, 95)), stub)

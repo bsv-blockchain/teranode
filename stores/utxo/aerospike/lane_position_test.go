@@ -1594,6 +1594,14 @@ func TestTwoValidatorsConvergeOnOneLanePosition(t *testing.T) {
 			},
 			proposed: third, want: pod3,
 		},
+		{
+			name: "the conversion's placeholder in P1's slot, the returning spender keeps its own",
+			stage: func(t *testing.T, child *bt.Tx) {
+				_, err := store.SpendInputsWithLanePosition(ctx, child, 101, lane.Pack(lane.BackfillLane, lane.BackfillSlotSentinel), 0)
+				require.NoError(t, err)
+			},
+			proposed: pod3, want: pod3,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p1, p2, child := laneRaceParents(t, ctx, store, uint32(30+2*i), batch) //nolint:gosec // a small index
