@@ -76,6 +76,12 @@ var queuedSubtreeFileTypes = []fileformat.FileType{
 // is left alone and a file not there is passed over. A block whose height or body binding cannot
 // be checked is not kept. A failure is logged and counted: the block is queued either way.
 func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block) {
+	u.keepQueuedBlock(ctx, block, false)
+}
+
+// keepQueuedBlock is keepQueuedBlockSubtrees. A block released to it from the waiting set is held
+// again if its parent is still unknown, without the recheck, so a flaky read cannot loop it.
+func (u *Server) keepQueuedBlock(ctx context.Context, block *model.Block, released bool) {
 	if u.subtreeStore == nil {
 		return
 	}
@@ -94,6 +100,12 @@ func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block
 	case parentUnknown:
 		// The parent may still be checked, or stored once validated; the block's keep runs then.
 		u.queuedKeepWaiting().add(block)
+
+		// The parent may have passed or been stored after this block's check and released its
+		// children before the add, so it is asked again now the block is held.
+		if !released && u.queuedKeepParentReady(ctx, block.Header.HashPrevBlock) {
+			u.releaseQueuedKeepChildren(ctx, block.Header.HashPrevBlock)
+		}
 	}
 
 	// A block with no subtrees has nothing to keep or count; its header is checked so its children
@@ -378,10 +390,24 @@ func (u *Server) releaseQueuedKeepChildren(ctx context.Context, parent *chainhas
 			func() {
 				defer recoverChildPanic(u.logger, recoveredPanicPathBlockFound, nil, nil, "[releaseQueuedKeepChildren][%s] child %s", parent.String(), child.Hash().String())
 
-				u.keepQueuedBlockSubtrees(ctx, child)
+				u.keepQueuedBlock(ctx, child, true)
 			}()
 		}
 	}()
+}
+
+// queuedKeepParentReady reports whether parent is a checked queued block or stored.
+func (u *Server) queuedKeepParentReady(ctx context.Context, parent *chainhash.Hash) bool {
+	if _, found := u.queuedKeepChecked().get(*parent); found {
+		return true
+	}
+
+	readCtx, cancel := context.WithTimeout(ctx, queuedKeepTimeout)
+	defer cancel()
+
+	header, meta, err := u.blockchainClient.GetBlockHeader(readCtx, parent)
+
+	return err == nil && header != nil && meta != nil
 }
 
 // waitingChildren holds queued blocks by parent hash, up to maxBlocks blocks listing up to

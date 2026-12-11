@@ -110,6 +110,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		{name: "a parent neither stored nor checked keeps the arrival height", parentUnchecked: true},
 		{name: "a block queued before its parent's check is kept once the parent passes", parentLate: "checked", kept: true},
 		{name: "a block queued before its parent's check is kept once the parent is validated", parentLate: "validated", kept: true},
+		{name: "a block whose parent is stored just after its check is kept", parentLate: "stored during the check", kept: true},
 		{name: "difficulty bits other than the height requires keep the arrival height", wrongBits: true},
 		{name: "a header three hours ahead keeps the arrival height", futureTimestamp: true},
 		{name: "a header that misses its target keeps the arrival height", headerMissesTarget: true},
@@ -343,6 +344,15 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 				require.True(t, s.blockPriorityQueue.Contains(*aheadHeader.Hash()), "setup: the block ahead must be queued")
 			}
 
+			if tt.parentLate == "stored during the check" {
+				parentHeader := aheadHeaders[len(aheadHeaders)-1]
+				trunk.headers[*parentHeader.Hash()] = parentHeader
+				trunk.metas[*parentHeader.Hash()] = &model.BlockHeaderMeta{Height: blockHeight - 1, ChainWork: chainWork(int64(1000 + ahead))}
+				trunk.hideOnce = &atomic.Pointer[chainhash.Hash]{}
+				trunk.hideOnce.Store(parentHeader.Hash())
+				s.blockchainClient = trunk
+			}
+
 			if tt.anotherKeepHolds {
 				require.True(t, s.queuedKeepSlot().TryAcquire(1))
 
@@ -365,7 +375,11 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 
 			if tt.parentLate != "" {
 				parentHeader := aheadHeaders[len(aheadHeaders)-1]
-				require.Len(t, s.queuedKeepWaiting().byParent[*parentHeader.Hash()], 1, "the block waits for its parent")
+
+				switch tt.parentLate {
+				case "checked", "validated":
+					require.Len(t, s.queuedKeepWaiting().byParent[*parentHeader.Hash()], 1, "the block waits for its parent")
+				}
 
 				switch tt.parentLate {
 				case "checked":
@@ -601,9 +615,18 @@ type headerTrunkClient struct {
 	headers map[chainhash.Hash]*model.BlockHeader
 	metas   map[chainhash.Hash]*model.BlockHeaderMeta
 	best    chainhash.Hash
+	// hideOnce, when set, names a stored header the first lookup misses, as if it were stored
+	// just after that lookup.
+	hideOnce *atomic.Pointer[chainhash.Hash]
 }
 
 func (c headerTrunkClient) GetBlockHeader(_ context.Context, hash *chainhash.Hash) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
+	if c.hideOnce != nil {
+		if hidden := c.hideOnce.Load(); hidden != nil && *hidden == *hash && c.hideOnce.CompareAndSwap(hidden, nil) {
+			return nil, nil, errors.NewNotFoundError("block %s is not stored yet", hash.String())
+		}
+	}
+
 	header, ok := c.headers[*hash]
 	if !ok {
 		return nil, nil, errors.NewNotFoundError("block %s is not stored", hash.String())
