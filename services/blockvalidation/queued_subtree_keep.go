@@ -44,6 +44,7 @@ const (
 	queuedKeepResultStoreFailure = "store_failure"
 	queuedKeepResultAbsent       = "absent"
 	queuedKeepResultWaiting      = "waiting"
+	queuedKeepResultDropped      = "dropped"
 )
 
 // queuedKeepWaitingMax and queuedKeepWaitingSubtreesMax bound the queued blocks held until their
@@ -408,20 +409,19 @@ func (u *Server) queuedKeepWaiting() *waitingChildren {
 	return u.queuedKeepWaitingChildren
 }
 
-// releaseQueuedKeepChildren runs, in the background and one after another, the keeps of the queued
-// blocks held for parent: when parent passes its check, or is validated.
+// releaseQueuedKeepChildren marks the queued blocks held for parent ready, when parent passes its
+// check or is validated, and starts the one background drain if none runs. The drain takes them one
+// at a time, so a ready block counts against the hold's bounds until its keep starts.
 func (u *Server) releaseQueuedKeepChildren(ctx context.Context, parent *chainhash.Hash) {
-	children := u.queuedKeepWaiting().take(*parent)
-	if len(children) == 0 {
+	if !u.queuedKeepWaiting().release(*parent) {
 		return
 	}
 
 	ctx = context.WithoutCancel(ctx)
 
 	go func() {
-		for _, child := range children {
+		for child := u.queuedKeepWaiting().next(); child != nil; child = u.queuedKeepWaiting().next() {
 			func() {
-				defer u.queuedKeepWaiting().done(child)
 				defer recoverChildPanic(u.logger, recoveredPanicPathBlockFound, nil, nil, "[releaseQueuedKeepChildren][%s] child %s", parent.String(), child.Hash().String())
 
 				u.keepQueuedBlock(ctx, child, true)
@@ -433,7 +433,10 @@ func (u *Server) releaseQueuedKeepChildren(ctx context.Context, parent *chainhas
 // holdQueuedBlock holds a block whose parent is neither stored nor checked, keeping only its header
 // and subtree list, so a peer's coinbase or body is not held with it.
 func (u *Server) holdQueuedBlock(ctx context.Context, block *model.Block, released bool) {
-	u.queuedKeepWaiting().add(&model.Block{Header: block.Header, Subtrees: slices.Clone(block.Subtrees)})
+	for _, dropped := range u.queuedKeepWaiting().add(&model.Block{Header: block.Header, Subtrees: slices.Clone(block.Subtrees)}) {
+		u.logger.Warnf("[keepQueuedBlockSubtrees][%s] dropped the queued block waiting for its parent %s: the hold is full, so its subtree files keep their arrival height", dropped.Hash().String(), dropped.Header.HashPrevBlock.String())
+		prometheusBlockValidationQueuedKeeps.WithLabelValues(queuedKeepResultDropped).Inc()
+	}
 
 	// The parent may have passed or been stored after this block's check and released its
 	// children before the add, so it is asked again now the block is held.
@@ -457,99 +460,107 @@ func (u *Server) queuedKeepParentReady(ctx context.Context, parent *chainhash.Ha
 }
 
 // waitingChildren holds queued blocks by parent hash, up to maxBlocks blocks listing up to
-// maxSubtrees subtree hashes in all, dropping the oldest first. Blocks taken for release count
-// against the bounds until done, so a new block is refused while released ones fill them.
+// maxSubtrees subtree hashes in all, dropping the oldest first. A released block stays counted, in
+// ready, until next hands it to the drain.
 type waitingChildren struct {
-	mu               sync.Mutex
-	maxBlocks        int
-	maxSubtrees      int
-	subtrees         int
-	inFlightBlocks   int
-	inFlightSubtrees int
-	byParent         map[chainhash.Hash][]*model.Block
-	order            []*model.Block
+	mu          sync.Mutex
+	maxBlocks   int
+	maxSubtrees int
+	subtrees    int
+	byParent    map[chainhash.Hash][]*model.Block
+	ready       []*model.Block
+	order       []*model.Block
+	draining    bool
 }
 
 func newWaitingChildren(maxBlocks, maxSubtrees int) *waitingChildren {
 	return &waitingChildren{maxBlocks: maxBlocks, maxSubtrees: maxSubtrees, byParent: make(map[chainhash.Hash][]*model.Block)}
 }
 
-func (w *waitingChildren) add(block *model.Block) {
+// add holds block and returns the blocks dropped to stay within the bounds, block itself included
+// when it lists more subtrees than the bound or is the oldest.
+func (w *waitingChildren) add(block *model.Block) []*model.Block {
 	if len(block.Subtrees) > w.maxSubtrees {
-		return
+		return []*model.Block{block}
 	}
 
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	parent := *block.Header.HashPrevBlock
 	hash := *block.Hash()
 
-	for _, held := range w.byParent[parent] {
+	for _, held := range w.order {
 		if *held.Hash() == hash {
-			return
+			return nil
 		}
 	}
 
+	parent := *block.Header.HashPrevBlock
 	w.byParent[parent] = append(w.byParent[parent], block)
 	w.order = append(w.order, block)
 	w.subtrees += len(block.Subtrees)
 
-	for len(w.order) > 0 && (len(w.order)+w.inFlightBlocks > w.maxBlocks || w.subtrees+w.inFlightSubtrees > w.maxSubtrees) {
+	var dropped []*model.Block
+
+	for len(w.order) > w.maxBlocks || w.subtrees > w.maxSubtrees {
+		dropped = append(dropped, w.order[0])
 		w.remove(w.order[0])
 	}
+
+	return dropped
 }
 
-// take removes and returns the blocks held for parent; each counts against the bounds until done.
-func (w *waitingChildren) take(parent chainhash.Hash) []*model.Block {
+// release marks the blocks held for parent ready, and reports whether the caller must start the
+// drain: there are ready blocks and no drain runs.
+func (w *waitingChildren) release(parent chainhash.Hash) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	children := append([]*model.Block(nil), w.byParent[parent]...)
-	for _, child := range children {
-		w.remove(child)
-		w.inFlightBlocks++
-		w.inFlightSubtrees += len(child.Subtrees)
+	w.ready = append(w.ready, w.byParent[parent]...)
+	delete(w.byParent, parent)
+
+	if w.draining || len(w.ready) == 0 {
+		return false
 	}
 
-	return children
+	w.draining = true
+
+	return true
 }
 
-// done ends the count of a block taken for release.
-func (w *waitingChildren) done(block *model.Block) {
+// next takes the oldest ready block off the hold, or ends the drain and returns nil when none is
+// ready.
+func (w *waitingChildren) next() *model.Block {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	w.inFlightBlocks--
-	w.inFlightSubtrees -= len(block.Subtrees)
+	if len(w.ready) == 0 {
+		w.draining = false
+
+		return nil
+	}
+
+	block := w.ready[0]
+	w.remove(block)
+
+	return block
 }
 
+// remove drops block from the hold, held or ready.
 func (w *waitingChildren) remove(block *model.Block) {
 	parent := *block.Header.HashPrevBlock
 
-	siblings := w.byParent[parent]
-	for i, held := range siblings {
-		if held == block {
-			siblings = append(siblings[:i], siblings[i+1:]...)
-
-			break
+	if siblings, found := w.byParent[parent]; found {
+		siblings = slices.DeleteFunc(siblings, func(held *model.Block) bool { return held == block })
+		if len(siblings) == 0 {
+			delete(w.byParent, parent)
+		} else {
+			w.byParent[parent] = siblings
 		}
 	}
 
-	if len(siblings) == 0 {
-		delete(w.byParent, parent)
-	} else {
-		w.byParent[parent] = siblings
-	}
-
-	for i, held := range w.order {
-		if held == block {
-			w.order = append(w.order[:i], w.order[i+1:]...)
-
-			break
-		}
-	}
-
+	w.ready = slices.DeleteFunc(w.ready, func(held *model.Block) bool { return held == block })
+	w.order = slices.DeleteFunc(w.order, func(held *model.Block) bool { return held == block })
 	w.subtrees -= len(block.Subtrees)
 }
 

@@ -68,6 +68,8 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		parentLate      string
 		// parentReadFails makes reading the parent's header fail with a storage error.
 		parentReadFails bool
+		// holdFull leaves no room in the hold, so a waiting block is dropped at once.
+		holdFull bool
 		// wrongBits gives the block difficulty bits other than the ones its height requires.
 		wrongBits bool
 		// futureTimestamp dates the block three hours ahead.
@@ -123,6 +125,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		{name: "a block 150 deep in the queue keeps its files until its own height", ahead: 150, kept: true},
 		{name: "a parent neither stored nor checked keeps the arrival height", parentUnchecked: true},
 		{name: "a parent whose read fails is not waited for", parentUnchecked: true, parentReadFails: true},
+		{name: "a block waiting for its parent with the hold full is dropped and counted", parentUnchecked: true, holdFull: true},
 		{name: "a block queued before its parent's check is kept once the parent passes", parentLate: "checked", kept: true},
 		{name: "a block queued before its parent's check is kept once the parent is validated", parentLate: "validated", kept: true},
 		{name: "a block whose parent is stored just after its check is kept", parentLate: "stored during the check", kept: true},
@@ -350,7 +353,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 			// The blocks ahead, each holding only its coinbase, were queued, and so checked, before
 			// the block.
 			counted := map[string]float64{}
-			for _, result := range []string{queuedKeepResultKept, queuedKeepResultNotChecked, queuedKeepResultNotBound, queuedKeepResultNoSlot, queuedKeepResultDeadline, queuedKeepResultStoreFailure, queuedKeepResultAbsent, queuedKeepResultWaiting} {
+			for _, result := range []string{queuedKeepResultKept, queuedKeepResultNotChecked, queuedKeepResultNotBound, queuedKeepResultNoSlot, queuedKeepResultDeadline, queuedKeepResultStoreFailure, queuedKeepResultAbsent, queuedKeepResultWaiting, queuedKeepResultDropped} {
 				counted[result] = testutil.ToFloat64(prometheusBlockValidationQueuedKeeps.WithLabelValues(result))
 			}
 
@@ -366,6 +369,11 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 
 				s.queueFetchedBlock(ctx, processBlockFound{hash: aheadHeader.Hash(), baseURL: waitTestPeer}, aheadBlock)
 				require.True(t, s.blockPriorityQueue.Contains(*aheadHeader.Hash()), "setup: the block ahead must be queued")
+			}
+
+			if tt.holdFull {
+				s.queuedKeepSlot()
+				s.queuedKeepWaitingChildren = newWaitingChildren(0, 0)
 			}
 
 			if tt.parentReadFails {
@@ -451,8 +459,8 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 					waiting.mu.Lock()
 					defer waiting.mu.Unlock()
 
-					return waiting.inFlightBlocks == 0 && waiting.inFlightSubtrees == 0
-				}, 10*time.Second, 10*time.Millisecond, "a released block stops counting against the bounds once its keep ends")
+					return len(waiting.order) == 0 && !waiting.draining
+				}, 10*time.Second, 10*time.Millisecond, "the released block leaves the hold and the drain ends")
 			}
 
 			wantResult := queuedKeepResultKept
@@ -478,7 +486,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 
 			for result, before := range counted {
 				want := before
-				if result == wantResult || (tt.parentLate != "" && result == queuedKeepResultWaiting) {
+				if result == wantResult || (tt.parentLate != "" && result == queuedKeepResultWaiting) || (tt.holdFull && result == queuedKeepResultDropped) {
 					want++
 				}
 
@@ -495,7 +503,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 
 			if tt.parentUnchecked {
 				_, held := s.queuedKeepWaiting().byParent[*block.Header.HashPrevBlock]
-				require.Equal(t, !tt.forgedList && !tt.parentReadFails, held, "a block waits for an absent parent, not an unread one, and only once its list is bound")
+				require.Equal(t, !tt.forgedList && !tt.parentReadFails && !tt.holdFull, held, "a block waits for an absent parent, not an unread one, and only once its list is bound")
 			}
 
 			stillHeld := tt.anotherKeepHolds && !tt.anotherKeepEnds
@@ -599,8 +607,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		require.Len(t, checked.headers, 2, "a header added twice is held once")
 	})
 
-	t.Run("blocks waiting for a parent drop the oldest past their bounds", func(t *testing.T) {
-		waiting := newWaitingChildren(2, 4)
+	t.Run("blocks waiting for a parent drop the oldest past their bounds, and leave them only through the drain", func(t *testing.T) {
 		parentA, parentB := chainhash.HashH([]byte("parent a")), chainhash.HashH([]byte("parent b"))
 		child := func(parent *chainhash.Hash, nonce uint32, subtrees int) *model.Block {
 			block := &model.Block{Header: &model.BlockHeader{Version: 1, HashPrevBlock: parent, HashMerkleRoot: &chainhash.Hash{}, Nonce: nonce}}
@@ -611,51 +618,45 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 			return block
 		}
 
-		// takeDone takes a parent's blocks and ends their release at once.
-		takeDone := func(waiting *waitingChildren, parent chainhash.Hash) []*model.Block {
-			taken := waiting.take(parent)
-			for _, block := range taken {
-				waiting.done(block)
+		// drain releases parent and takes every ready block, as the drain goroutine does.
+		drain := func(waiting *waitingChildren, parent chainhash.Hash) []*model.Block {
+			waiting.release(parent)
+
+			var taken []*model.Block
+			for block := waiting.next(); block != nil; block = waiting.next() {
+				taken = append(taken, block)
 			}
 
 			return taken
 		}
 
+		waiting := newWaitingChildren(2, 4)
 		first, second, third, tooLarge := child(&parentA, 1, 1), child(&parentA, 2, 1), child(&parentB, 3, 1), child(&parentB, 4, 5)
-		for _, block := range []*model.Block{first, second, second, third, tooLarge} {
-			waiting.add(block)
-		}
-
-		require.Equal(t, []*model.Block{second}, takeDone(waiting, parentA), "the oldest block is dropped")
-
-		once := newWaitingChildren(4, 4)
-		once.add(first)
-		once.add(first)
-		require.Len(t, takeDone(once, parentA), 1, "a block added twice is held once")
-		require.Equal(t, []*model.Block{third}, takeDone(waiting, parentB), "a block listing more subtrees than the bound is not held")
-		require.Empty(t, takeDone(waiting, parentA), "taken blocks are no longer held")
+		require.Empty(t, waiting.add(first))
+		require.Empty(t, waiting.add(second))
+		require.Empty(t, waiting.add(second), "a block added twice is held once")
+		require.Equal(t, []*model.Block{first}, waiting.add(third), "the oldest block is dropped and reported")
+		require.Equal(t, []*model.Block{tooLarge}, waiting.add(tooLarge), "a block listing more subtrees than the bound is not held")
+		require.Equal(t, []*model.Block{second}, drain(waiting, parentA))
+		require.Equal(t, []*model.Block{third}, drain(waiting, parentB))
+		require.Empty(t, drain(waiting, parentA), "drained blocks are no longer held")
 
 		heavy, heavier := child(&parentA, 5, 3), child(&parentB, 6, 3)
-		waiting.add(heavy)
-		waiting.add(heavier)
-		require.Empty(t, takeDone(waiting, parentA), "the oldest block goes when the subtree bound is passed")
+		require.Empty(t, waiting.add(heavy))
+		require.Equal(t, []*model.Block{heavy}, waiting.add(heavier), "the oldest block goes when the subtree bound is passed")
 		require.Equal(t, 3, waiting.subtrees)
 
-		released := newWaitingChildren(2, 8)
-		releasedA, releasedB, refused := child(&parentA, 7, 1), child(&parentA, 8, 1), child(&parentB, 9, 1)
-		released.add(releasedA)
-		released.add(releasedB)
-		taken := released.take(parentA)
-		require.Len(t, taken, 2)
-		released.add(refused)
-		require.Empty(t, released.take(parentB), "a block is refused while released blocks fill the bound")
-
-		for _, block := range taken {
-			released.done(block)
-		}
-
-		released.add(refused)
-		require.Equal(t, []*model.Block{refused}, released.take(parentB), "a block is held once released blocks are done")
+		ready := newWaitingChildren(2, 8)
+		readyA, readyB, later := child(&parentA, 7, 1), child(&parentA, 8, 1), child(&parentB, 9, 1)
+		ready.add(readyA)
+		ready.add(readyB)
+		require.True(t, ready.release(parentA), "the first release starts the drain")
+		require.False(t, ready.release(parentA), "a release while the drain runs starts no second one")
+		require.Equal(t, []*model.Block{readyA}, ready.add(later), "a ready block counts against the bound until the drain takes it")
+		require.Equal(t, readyB, ready.next())
+		require.Nil(t, ready.next(), "the drain ends when nothing is ready")
+		require.True(t, ready.release(parentB), "a release after the drain ended starts it again")
+		require.Equal(t, later, ready.next())
 	})
 
 	t.Run("the chain-work rule reads the blockchain store's own chain work and best block", func(t *testing.T) {

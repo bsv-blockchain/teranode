@@ -445,12 +445,12 @@ func _initPrometheusMetrics() {
 			Namespace: "teranode",
 			Subsystem: "blockvalidation",
 			Name:      "queued_subtree_keeps_total",
-			Help:      "Queued blocks whose subtree files the node tried to keep until the block's height plus retention, by result: kept, not_checked (the header failed its check: its difficulty, target or timestamp, no more chain work than the best block, or a failed read or the 5 s check deadline), waiting (the parent is neither stored nor checked yet; the block is held, and counted again when its keep runs once the parent passes its check or is validated), not_bound (the first or last subtree file could not be read, or the fetched list failed the header's merkle binding), no_slot (the keep slot, or both binding slots, stayed taken past the 5 s wait), deadline (stopped before every subtree), store_failure or absent (a listed subtree had neither its subtree nor its to-check file in the store yet; files that arrive later keep their arrival height). A block the node does not keep can lose its subtree files to the pruner before it is validated.",
+			Help:      "Queued blocks whose subtree files the node tried to keep until the block's height plus retention, by result: kept, not_checked (the header failed its check: its difficulty, target or timestamp, no more chain work than the best block, or a failed read or the 5 s check deadline), waiting (the parent is neither stored nor checked yet; the block is held, and counted again when its keep runs once the parent passes its check or is validated), dropped (a waiting block pushed out of the full hold, or listing more subtrees than it holds; its files keep their arrival height), not_bound (the first or last subtree file could not be read, or the fetched list failed the header's merkle binding), no_slot (the keep slot, or both binding slots, stayed taken past the 5 s wait), deadline (stopped before every subtree), store_failure or absent (a listed subtree had neither its subtree nor its to-check file in the store yet; files that arrive later keep their arrival height). A block the node does not keep can lose its subtree files to the pruner before it is validated.",
 		},
 		[]string{"result"},
 	)
 
-	for _, result := range []string{queuedKeepResultKept, queuedKeepResultNotChecked, queuedKeepResultNotBound, queuedKeepResultNoSlot, queuedKeepResultDeadline, queuedKeepResultStoreFailure, queuedKeepResultAbsent, queuedKeepResultWaiting} {
+	for _, result := range []string{queuedKeepResultKept, queuedKeepResultNotChecked, queuedKeepResultNotBound, queuedKeepResultNoSlot, queuedKeepResultDeadline, queuedKeepResultStoreFailure, queuedKeepResultAbsent, queuedKeepResultWaiting, queuedKeepResultDropped} {
 		prometheusBlockValidationQueuedKeeps.WithLabelValues(result)
 	}
 
