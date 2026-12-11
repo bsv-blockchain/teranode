@@ -307,7 +307,11 @@ func TestReorgBlocks_MarkFalseScope(t *testing.T) {
 	// only the flag decides.
 	require.False(t, finalTxMap.Exists(shared), "a tx the moveForward block mined is not in block assembly")
 
-	// The mark-false set is exactly what the reorg moved off the chain.
+	// The mark-false set is exactly what the reorg moved off the chain. A keeps mined_set, as when
+	// catch-up kept it for a lighter checkpoint window, so its txs are marked here or nowhere.
+	_, blockAMeta, err := chain.GetBlockHeader(ctx, blockA.Hash())
+	require.NoError(t, err)
+	require.True(t, blockAMeta.MinedSet, "the reorg does not clear mined_set on the moved-back block")
 	require.True(t, store.markedFalse(a1), "a moved-back tx not in the new chain must be marked not on the longest chain")
 	require.False(t, store.markedFalse(shared), "a tx mined by the moveForward block must not be marked false")
 	require.False(t, store.markedFalse(m1), "a pure mempool tx must not be re-marked on a reorg")

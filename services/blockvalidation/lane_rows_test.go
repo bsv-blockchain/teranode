@@ -228,6 +228,21 @@ func TestLaneRowsCountAMismatchAndStillGoWithTheBlock(t *testing.T) {
 	require.Len(t, laneRowsOrNil(u.laneRows(context.Background(), block, 0)), 2)
 	require.Equal(t, noID+1, coinbasesWithoutBlockID(t))
 
+	// At strict lane input the count refuses a mismatch, and both blocks still pass: block ID 0's
+	// rows and count leave its coinbase out, and block 5's list it in the coinbase lane.
+	u.settings.UtxoStore.SetLaneConversionFinished(true)
+	require.True(t, u.settings.UtxoStore.LaneStrict())
+
+	rows, err := u.laneRows(context.Background(), block, 0)
+	require.NoError(t, err)
+	require.Len(t, rows, 2)
+
+	rows, err = u.laneRows(context.Background(), block, 5)
+	require.NoError(t, err)
+	require.Equal(t, lane.MapRow{Lane: lane.CoinbaseLane, First: 5, Last: 5, Tag: lane.RowTagRange}, rows[2])
+
+	u.settings.UtxoStore.SetLaneConversionFinished(false)
+
 	// More transactions without a record than the block holds besides its coinbase is no wrap
 	// past zero either.
 	block.TransactionCount = 2

@@ -503,7 +503,7 @@ func TestCreateBesideAMineOfItsTransactionsDoesNotDeadlock(t *testing.T) {
 	group := leafGroups([][]byte{hashBytes(known)})[0]
 
 	_, err = held.Exec(ctx, s.recordMinedForm(), group.leaf, [][]byte{hashBytes(known)},
-		int32(block.BlockHeight), int32(block.BlockID), int32(0), s.lookupFloor())
+		int32(block.BlockHeight), int32(block.BlockID), int32(0), s.lookupFloor(), FlagLocked)
 	require.NoError(t, err, "the mine's containment row must not deadlock against the create")
 	require.NoError(t, held.Commit(ctx))
 

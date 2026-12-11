@@ -166,7 +166,7 @@ func TestMinedReadsNeverScanEveryBodyWindow(t *testing.T) {
 
 	t.Run("recordMinedProbeSQL", func(t *testing.T) {
 		root := explainUnderNoNestloop(t, s, ctx, recordMinedProbeSQL.stmt,
-			int16(0), keys, int32(576_000), int32(1), int32(0), int32(0), int64(minedCopyBytes))
+			int16(0), keys, int32(576_000), int32(1), int32(0), int32(0), FlagLocked, int64(minedCopyBytes))
 		require.False(t, assertFenced(t, root), "the containment probe must never touch tx_body")
 	})
 

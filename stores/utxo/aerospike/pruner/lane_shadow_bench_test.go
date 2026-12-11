@@ -49,7 +49,7 @@ func BenchmarkLaneShadowRun(b *testing.B) {
 	b.ResetTimer()
 
 	for b.Loop() {
-		l := svc.newLaneShadow(chunk)
+		l := svc.newLaneShadow(chunk, 1000)
 		for _, rec := range chunk {
 			l.markDeleted(rec)
 		}

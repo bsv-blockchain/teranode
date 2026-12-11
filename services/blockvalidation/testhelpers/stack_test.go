@@ -8,6 +8,7 @@ import (
 
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
+	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	blockchainstore "github.com/bsv-blockchain/teranode/stores/blockchain"
@@ -80,6 +81,30 @@ func TestNewStack_FaultsSurfaceThroughTheClientButNotTheInnerClient(t *testing.T
 	require.NoError(t, err, "setup through the inner client is never faulted")
 
 	require.Equal(t, 2, plan.Count("GetBestBlockHeader"), "client call and store call, nothing from the inner client")
+}
+
+// WithFSM gives the client the blockchain service's FSM: automatic entry is refused from IDLE,
+// an operator event is not, and with faults the decorated client reads the same FSM.
+func TestNewStack_WithFSMRoutesTheClientToTheRealFSM(t *testing.T) {
+	s := NewStack(t, WithFSM(blockchain.FSMStateIDLE), WithFaults(fault.NewPlan()))
+
+	for _, client := range []blockchain.ClientI{s.Blockchain, s.InnerBlockchain} {
+		ok, err := client.IsFSMCurrentState(s.Ctx, blockchain.FSMStateIDLE)
+		require.NoError(t, err)
+		require.True(t, ok)
+	}
+
+	err := s.Blockchain.CatchUpBlocks(s.Ctx)
+	require.True(t, errors.Is(err, errors.ErrStateError), "automatic catchup from IDLE: %v", err)
+
+	require.NoError(t, s.Blockchain.SendFSMEvent(s.Ctx, blockchain.FSMEventCATCHUPBLOCKS))
+	require.NoError(t, s.Blockchain.Run(s.Ctx, "test"))
+	require.NoError(t, s.InnerBlockchain.WaitForFSMtoTransitionToGivenState(s.Ctx, blockchain.FSMStateRUNNING))
+	require.NoError(t, s.Blockchain.WaitUntilFSMTransitionFromIdleState(s.Ctx))
+
+	persisted, err := s.InnerBlockchainStore.GetFSMState(s.Ctx)
+	require.NoError(t, err)
+	require.Equal(t, blockchain.FSMStateRUNNING.String(), persisted)
 }
 
 func TestNewStack_FaultsCoverEveryStore(t *testing.T) {
