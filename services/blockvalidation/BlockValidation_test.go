@@ -5645,7 +5645,7 @@ type hangingBlockIDsStore struct {
 }
 
 func (s hangingBlockIDsStore) Get(ctx context.Context, hash *chainhash.Hash, f ...fields.FieldName) (*meta.Data, error) {
-	if *hash == s.hash && len(f) == 1 && f[0] == fields.BlockIDs {
+	if *hash == s.hash && len(f) > 0 && f[0] == fields.BlockIDs {
 		if s.onHang != nil {
 			s.onHang()
 		}
@@ -5672,9 +5672,13 @@ func (hangingAncestryClient) CheckBlockIsAncestorOfBlock(ctx context.Context, _ 
 	return false, ctx.Err()
 }
 
-// failingBlockByIDClient fails every block lookup by id.
+// failingBlockByIDClient calls every block an ancestor and fails every block lookup by id.
 type failingBlockByIDClient struct {
 	blockchain.ClientI
+}
+
+func (failingBlockByIDClient) CheckBlockIsAncestorOfBlock(context.Context, []uint32, *chainhash.Hash) (bool, error) {
+	return true, nil
 }
 
 func (failingBlockByIDClient) GetBlockByID(context.Context, uint64) (*model.Block, error) {
@@ -5695,10 +5699,16 @@ func TestFloaterReasonFallsBackToTheParentsState(t *testing.T) {
 	blockchainClient, err := blockchain.NewLocalClient(ulogger.TestLogger{}, tSettings, blockChainStore, nil, nil)
 	require.NoError(t, err)
 
-	// The child is mined in genesis, an ancestor of the block, so only a failed read hides the repeat.
+	// The child is restored from a snapshot at height 7, under the genesis id as the seeder stores it,
+	// so only a failed read hides the repeat. The other child is mined in block id 1.
 	childTx := newTx(8, parentTx.TxIDChainHash())
-	_, _, err = utxoStore.SpendAndCreate(ctx, childTx, 0, utxostore.WithCreateOnly(),
-		utxostore.WithMinedBlockInfo(utxostore.MinedBlockInfo{BlockID: model.GenesisBlockID}))
+	_, _, err = utxoStore.SpendAndCreate(ctx, childTx, 7, utxostore.WithCreateOnly(),
+		utxostore.WithMinedBlockInfo(utxostore.MinedBlockInfo{BlockID: model.GenesisBlockID, BlockHeight: 7}))
+	require.NoError(t, err)
+
+	minedChildTx := newTx(9, parentTx.TxIDChainHash())
+	_, _, err = utxoStore.SpendAndCreate(ctx, minedChildTx, 1, utxostore.WithCreateOnly(),
+		utxostore.WithMinedBlockInfo(utxostore.MinedBlockInfo{BlockID: 1, BlockHeight: 1}))
 	require.NoError(t, err)
 
 	block := &model.Block{Header: &model.BlockHeader{HashPrevBlock: tSettings.ChainCfgParams.GenesisHash, HashMerkleRoot: &chainhash.Hash{}}}
@@ -5719,8 +5729,8 @@ func TestFloaterReasonFallsBackToTheParentsState(t *testing.T) {
 		// optimistic path.
 		callerTime time.Duration
 	}{
-		{name: "the store shows the repeat", utxoStore: utxoStore, client: blockchainClient, err: missingErr(false), want: "repeat: transaction " + childTx.TxIDChainHash().String() + " is already mined in block " + tSettings.ChainCfgParams.GenesisHash.String() + " at height 0"},
-		{name: "the store shows the repeat and the parent is unmined", utxoStore: utxoStore, client: blockchainClient, err: missingErr(true), want: "repeat: transaction " + childTx.TxIDChainHash().String() + " is already mined in block "},
+		{name: "the store shows the repeat of a snapshot record", utxoStore: utxoStore, client: blockchainClient, err: missingErr(false), want: "repeat: transaction " + childTx.TxIDChainHash().String() + " is already mined in the block at height 7 (restored from a UTXO snapshot) on this block's chain"},
+		{name: "the store shows the repeat and the parent is unmined", utxoStore: utxoStore, client: blockchainClient, err: missingErr(true), want: "repeat: transaction " + childTx.TxIDChainHash().String() + " is already mined in the block at height 7"},
 		{name: "the block has no header", utxoStore: utxoStore, client: blockchainClient, err: missingErr(false), want: "missing parent: ", block: &model.Block{}},
 		{name: "the error names no transaction", utxoStore: utxoStore, client: blockchainClient, err: errors.NewBlockIncompleteError("parent missing"), want: "floater: "},
 		{name: "the transaction cannot be read, parent gone", utxoStore: failingGetUtxoStore{utxoStore}, client: blockchainClient, err: missingErr(false), want: "missing parent: "},
@@ -5728,7 +5738,7 @@ func TestFloaterReasonFallsBackToTheParentsState(t *testing.T) {
 		{name: "the chain cannot be checked", utxoStore: utxoStore, client: failingAncestryClient{blockchainClient}, err: missingErr(false), want: "missing parent: "},
 		{name: "the chain check hangs past the label's deadline", utxoStore: utxoStore, client: hangingAncestryClient{blockchainClient}, err: missingErr(false), want: "missing parent: "},
 		{name: "the chain check hangs and the caller has less time than the label", utxoStore: utxoStore, client: hangingAncestryClient{blockchainClient}, err: missingErr(false), want: "missing parent: ", callerTime: 400 * time.Millisecond},
-		{name: "the earlier block cannot be read", utxoStore: utxoStore, client: failingBlockByIDClient{blockchainClient}, err: missingErr(false), want: "repeat: transaction " + childTx.TxIDChainHash().String() + " is already mined in an earlier block"},
+		{name: "the earlier block cannot be read", utxoStore: utxoStore, client: failingBlockByIDClient{blockchainClient}, err: model.NewMissingParentIncompleteError(*minedChildTx.TxIDChainHash(), *parentTx.TxIDChainHash(), false, "parent missing"), want: "repeat: transaction " + minedChildTx.TxIDChainHash().String() + " is already mined in an earlier block"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			labelTimeout := 100 * time.Millisecond

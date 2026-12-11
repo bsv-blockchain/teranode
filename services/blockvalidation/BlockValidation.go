@@ -3979,7 +3979,7 @@ func (u *BlockValidation) minedInAncestor(ctx context.Context, block *model.Bloc
 		return "", false
 	}
 
-	txMeta, err := u.utxoStore.Get(ctx, txHash, fields.BlockIDs)
+	txMeta, err := u.utxoStore.Get(ctx, txHash, fields.BlockIDs, fields.BlockHeights)
 	if err != nil {
 		if !errors.Is(err, errors.ErrTxNotFound) {
 			u.logger.Warnf("[ValidateBlock][%s] could not read transaction %s to label the verdict: %v", block.Hash().String(), txHash.String(), err)
@@ -3988,7 +3988,7 @@ func (u *BlockValidation) minedInAncestor(ctx context.Context, block *model.Bloc
 		return "", false
 	}
 
-	for _, blockID := range txMeta.BlockIDs {
+	for i, blockID := range txMeta.BlockIDs {
 		isAncestor, err := u.blockchainClient.CheckBlockIsAncestorOfBlock(ctx, []uint32{blockID}, block.Header.HashPrevBlock)
 		if err != nil {
 			u.logger.Warnf("[ValidateBlock][%s] could not check the chain of transaction %s to label the verdict: %v", block.Hash().String(), txHash.String(), err)
@@ -3998,6 +3998,16 @@ func (u *BlockValidation) minedInAncestor(ctx context.Context, block *model.Bloc
 
 		if !isAncestor {
 			continue
+		}
+
+		// The seeder stores every restored record under the genesis id, with the record's own height
+		// beside it, so that id names the snapshot, not the genesis block.
+		if blockID == model.GenesisBlockID {
+			if i < len(txMeta.BlockHeights) {
+				return fmt.Sprintf("the block at height %d (restored from a UTXO snapshot)", txMeta.BlockHeights[i]), true
+			}
+
+			return "a block restored from a UTXO snapshot", true
 		}
 
 		// Block ids are this node's store keys, so the label names the block by hash and height.
