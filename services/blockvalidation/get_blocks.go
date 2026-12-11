@@ -1532,9 +1532,9 @@ func (u *Server) fetchAndStoreAssignedSubtree(ctx context.Context, block *model.
 	if allNotFound {
 		switch u.checkGoneSubtreeListed(ctx, block, subtreeHash, sourcePeerID, attempts) {
 		case goneListRefuted:
-			// The catch-up peer's block lists a subtree that another peer's copy of the same block
-			// does not: its block body was false, and the other peers' 404s were honest.
-			u.recordCatchupPeerFailure(sourcePeerID, errors.NewNetworkInvalidResponseError("[catchup:fetchAndStoreSubtreeAndSubtreeData] block %s from peer %s lists subtree %s, which another peer's copy of the block does not", block.Hash().String(), sourcePeerID, subtreeHash.String()))
+			// The catch-up peer's block lists a subtree that two other peers' copies of the same block
+			// do not: its block body was false, and the other peers' 404s were honest.
+			u.recordCatchupPeerFailure(sourcePeerID, errors.NewNetworkInvalidResponseError("[catchup:fetchAndStoreSubtreeAndSubtreeData] block %s from peer %s lists subtree %s, which other peers' copies of the block do not", block.Hash().String(), sourcePeerID, subtreeHash.String()))
 
 			return "", markCatchupFailureReported(allPeersErr)
 		case goneListDisputed:
