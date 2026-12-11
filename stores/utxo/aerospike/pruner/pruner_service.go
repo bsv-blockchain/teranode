@@ -1172,7 +1172,9 @@ func (s *Service) dropUnminedRecords(chunk []*aerospike.Result) ([]*aerospike.Re
 
 	// An unfinished record is still being written, or its settle or release has not finished, and it
 	// may own spends whatever its delete height. It is kept, and its delete height left for the call
-	// that finishes it. The shape is the store's own (unfinishedShape in the aerospike package).
+	// that finishes it. The shape is the store's own (unfinishedShape in the aerospike package). Only a
+	// master is judged by it: a multi-record create sets the creating bin on its pages too, and a page
+	// is judged by its master.
 	unfinishedRecord := func(bins aerospike.BinMap) bool {
 		creating, _ := bins[s.fieldCreating].(bool)
 		extra, _ := bins[s.fieldTotalExtraRecs].(int)
@@ -1228,15 +1230,15 @@ func (s *Service) dropUnminedRecords(chunk []*aerospike.Result) ([]*aerospike.Re
 
 		bins := rec.Record.Bins
 
-		if unfinishedRecord(bins) {
-			protect(i)
-
-			keptCreating++
-
-			continue
-		}
-
 		if extraRecs, isMaster := bins[s.fieldTotalExtraRecs]; isMaster {
+			if unfinishedRecord(bins) {
+				protect(i)
+
+				keptCreating++
+
+				continue
+			}
+
 			if isProtected(bins) {
 				protect(i)
 
@@ -1274,6 +1276,14 @@ func (s *Service) dropUnminedRecords(chunk []*aerospike.Result) ([]*aerospike.Re
 		if err != nil {
 			// cannot tell whether this is the master or a page, so keep it
 			protect(i)
+
+			continue
+		}
+
+		if bytes.Equal(masterKey.Digest(), rec.Record.Key.Digest()) && unfinishedRecord(bins) {
+			protect(i)
+
+			keptCreating++
 
 			continue
 		}

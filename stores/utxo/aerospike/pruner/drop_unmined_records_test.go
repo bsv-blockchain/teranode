@@ -70,6 +70,8 @@ func TestDropUnminedRecords(t *testing.T) {
 		{name: "multi-record master a failed create left holding the creating bin", rec: master(fenced()), wantDeletable: true},
 		{name: "external record a failed create left holding the creating bin", rec: record(0, externalFenced()), wantDeletable: true},
 		{name: "page of a multi-record master holding the creating bin", rec: record(1, aerospike.BinMap{}), reads: []masterRead{{record: &aerospike.Record{Bins: fenced()}}}, wantDeletable: true, wantReads: true},
+		{name: "page holding the creating bin itself, of a mined master", rec: record(1, aerospike.BinMap{svc.fieldCreating: true}), reads: []masterRead{{record: &aerospike.Record{Bins: aerospike.BinMap{}}}}, wantDeletable: true, wantReads: true},
+		{name: "orphan page holding the creating bin", rec: record(1, aerospike.BinMap{svc.fieldCreating: true}), reads: []masterRead{{err: notFound}}, wantDeletable: true, wantReads: true},
 		{name: "legacy master without totalExtraRecs, mined", rec: record(0, aerospike.BinMap{}), wantDeletable: true},
 		{name: "legacy master without totalExtraRecs, unmined", rec: record(0, aerospike.BinMap{svc.fieldUnminedSince: 7}), wantDeletable: false},
 		{name: "legacy master without totalExtraRecs, unmined conflicting", rec: record(0, aerospike.BinMap{svc.fieldUnminedSince: 7, svc.fieldConflicting: true}), wantDeletable: true},

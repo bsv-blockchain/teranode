@@ -993,9 +993,11 @@ func (s *Store) unspendGiveBack(ctx context.Context, sp *utxo.Spend) error {
 	})
 }
 
-// giveBackWritePolicy is the write policy of a give-back's unspend: one send, inside ctx's deadline. The
-// give-back re-reads the record before each unspend, and a client retry of the unspend could land long
-// after that read, once another writer has replaced the record.
+// giveBackWritePolicy is the write policy of a give-back's unspend: one send, with its timeouts cut to
+// what is left of ctx's deadline when the policy is built. The wait for a connection permit can still
+// start the send after that deadline (giveBackSpends). The give-back re-reads the record before each
+// unspend, and a client retry of the unspend could land long after that read, once another writer has
+// replaced the record.
 func giveBackWritePolicy(ctx context.Context, configured *aerospike.WritePolicy) *aerospike.WritePolicy {
 	policy := *configured
 	policy.MaxRetries = 0
