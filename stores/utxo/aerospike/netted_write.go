@@ -268,7 +268,9 @@ func (s *Store) claimOps(parent *bt.Tx, claims []utxo.PrefilledSpend, blockHeigh
 }
 
 // boundedBatchPolicy is a copy of policy with its timeouts cut to what is left of ctx's deadline, so
-// a batch does not outlive the call that waits for it.
+// each attempt of a batch ends by then. The client wrapper's overload retry can still re-send a batch
+// the server refused for overload past the deadline, for up to its overload budget (two minutes by
+// default), as it does for every store call; the call waits for it, so no write lands after it returns.
 func boundedBatchPolicy(ctx context.Context, policy *aerospike.BatchPolicy) *aerospike.BatchPolicy {
 	bounded := *policy
 	boundTimeouts(ctx, &bounded.BasePolicy)
@@ -940,9 +942,10 @@ func (s *Store) settleSpends(tx *bt.Tx) ([]*utxo.Spend, error) {
 // output) is repeated with the hash the output stores, so a spend another writer of tx made with the
 // right previous outputs is still given back; the ownership check leaves an output tx does not own.
 //
-// Each unspend is sent once, with no client or overload retry (unspendGiveBack), right after a
-// re-read; a mismatched input's retry with the stored hash reads the output first and re-reads the
-// record after it (unspendStored). An overload answer fails the give-back.
+// Each unspend is sent once, with no client or overload retry (unspendGiveBack), after a re-read and
+// a wait for a connection permit (cut to a fraction of what is left of ctx's deadline); a mismatched
+// input's retry with the stored hash reads the output first and re-reads the record after it
+// (unspendStored). An overload answer fails the give-back.
 func (s *Store) giveBackSpends(ctx context.Context, spends []*utxo.Spend, txid chainhash.Hash, writtenAt uint32,
 	held func(context.Context, chainhash.Hash) (bool, error)) (bool, error) {
 	for _, sp := range spends {
