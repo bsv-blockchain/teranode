@@ -3978,7 +3978,8 @@ func parentStateReason(err error) string {
 //
 // cmd/seedimport stores a restored record under the seed block's id with the record's own height,
 // which is on the seed block's chain, so the height is right there too. cmd/seeder stores a restored
-// record under the genesis id, which is on every chain, so such a record never counts as a repeat.
+// record under the genesis id, which is on every chain, so that entry never shows a repeat; another
+// block the record lists later still can.
 func (u *BlockValidation) minedInAncestor(ctx context.Context, block *model.Block, txHash *chainhash.Hash) (string, bool) {
 	if block.Header == nil || block.Header.HashPrevBlock == nil {
 		return "", false
