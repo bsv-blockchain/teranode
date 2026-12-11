@@ -130,6 +130,12 @@ func (s *Store) SetSettleAfterStepForTest(f func(step int) bool) {
 	s.settleAfterStep = f
 }
 
+// SetOutpointOnlyForTest sets whether the store takes the server as proven to skip the utxo hash
+// check on an outpoint-only spend and its undo, as New finds at start-up.
+func (s *Store) SetOutpointOnlyForTest(ready bool) {
+	s.outpointOnly.Store(ready)
+}
+
 // SetReverseAfterProbeForTest installs the hook ReverseMissing runs after its probe found no record,
 // which stops it there when it answers true, and clears it when given nil.
 func (s *Store) SetReverseAfterProbeForTest(f func(txid chainhash.Hash) bool) {

@@ -410,6 +410,34 @@ func (s *Store) readUnfinished(ctx context.Context, txid *chainhash.Hash) (exist
 	return true, unfinishedShape(rec.Bins), nil
 }
 
+// readSpenderRecord reads, for the replay probe, whether txid's master record exists, whether it is
+// unfinished (readUnfinished) and the height it was written at.
+func (s *Store) readSpenderRecord(ctx context.Context, txid *chainhash.Hash) (spenderRecord, error) {
+	if err := ctx.Err(); err != nil {
+		return spenderRecord{}, err
+	}
+
+	key, err := aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySource(txid, 0, s.utxoBatchSize))
+	if err != nil {
+		return spenderRecord{}, err
+	}
+
+	policy := util.GetAerospikeReadPolicy(s.settings)
+	boundTimeouts(ctx, policy)
+
+	rec, aErr := s.client.Get(policy, key, fields.Creating.String(), fields.TotalExtraRecs.String(), fields.External.String(),
+		fields.UnminedSince.String(), fields.BlockHeights.String())
+	if aErr != nil {
+		if aErr.Matches(types.KEY_NOT_FOUND_ERROR) {
+			return spenderRecord{}, nil
+		}
+
+		return spenderRecord{}, aErr
+	}
+
+	return spenderRecord{exists: true, unfinished: unfinishedShape(rec.Bins), writtenAt: writtenAt(rec.Bins)}, nil
+}
+
 // FinishFoundUnfinished implements utxo.UnfinishedListWriter. A spend refuses an unfinished record,
 // so every output it holds spent is a claim WriteClaims wrote after its spender's record was created.
 // A settle of that spender gives the claim back itself, so every claim is kept.
@@ -460,7 +488,8 @@ func (s *Store) ReverseMissing(ctx context.Context, tx *bt.Tx, txid chainhash.Ha
 		return false, errors.NewProcessingError("[ReverseMissing] stopped after the probe for %s", txid)
 	}
 
-	if err := s.giveBackSpends(ctx, spends, txid, blockHeight); err != nil {
+	// A record that appears during the give-back is a later writer's: its spends are left to it.
+	if held, err := s.giveBackSpends(ctx, spends, txid, blockHeight, s.recordMissing); err != nil || !held {
 		return false, err
 	}
 
@@ -468,15 +497,18 @@ func (s *Store) ReverseMissing(ctx context.Context, tx *bt.Tx, txid chainhash.Ha
 }
 
 // SettleUnfinished implements utxo.UnfinishedListWriter. It settles tx's unfinished record as
-// conflicting, as main creates a block's double spend, in three writes. Each leaves a state the next
+// conflicting, as main creates a block's double spend, in four writes. Each leaves a state the next
 // call carries on from:
-//  1. the setConflicting script, filtered to apply only while the record is still unfinished. It
-//     also stamps the delete height. A finish refuses a conflicting record, so from here the record
-//     is never finished as valid. The parents then list tx as a conflicting child, as SetConflicting
-//     does; a settle carried on repeats that;
+//  1. the setConflicting script, filtered to apply only while the record is still unfinished. A
+//     finish refuses a conflicting record, so from here the record is never finished as valid. The
+//     parents then list tx as a conflicting child, as SetConflicting does; a settle carried on
+//     repeats that;
 //  2. the reversal of every spend tx owns, under the unspend's ownership check, so the conflicting
 //     record owns no output, as on main;
-//  3. the clear of the creating bin, filtered on the record being unfinished and conflicting.
+//  3. the delete height, stamped by the same script filtered on the record being unfinished and
+//     conflicting. The pruner deletes on the stamp, so a stamp before step 2 could delete a record
+//     that still owns spends;
+//  4. the clear of the creating bin, filtered on the record being unfinished and conflicting.
 //
 // settled is false when the record is finished and not conflicting: another writer finished it
 // first. A record another kind of create holds answers ErrTxCreating and is left as it is.
@@ -514,8 +546,16 @@ func (s *Store) SettleUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash.
 		return false, err
 	}
 
-	if err := s.giveBackSpends(ctx, spends, txid, state.earliestWrite(blockHeight)); err != nil {
+	if held, err := s.giveBackSpends(ctx, spends, txid, state.earliestWrite(blockHeight), s.fenceHeld); err != nil {
 		return false, err
+	} else if !held {
+		return false, errors.NewProcessingError("[SettleUnfinished] %s changed while it was settled", txid)
+	}
+
+	if stamped, err := s.stampSettled(ctx, txid); err != nil {
+		return false, err
+	} else if !stamped {
+		return s.settledElsewhere(ctx, txid)
 	}
 
 	if err := s.settleStep(txid, 2); err != nil {
@@ -572,7 +612,12 @@ func (s *Store) releaseUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash
 		spends = slices.DeleteFunc(spends, func(sp *utxo.Spend) bool { return sp.TxID.IsEqual(parent) })
 	}
 
+	// From the fence on, a record gone means another release of it finished first.
 	held, _, err := s.fenceUnfinished(ctx, txid, state)
+	if errors.Is(err, errors.ErrTxNotFound) {
+		return true, nil
+	}
+
 	if err != nil || !held {
 		return false, err
 	}
@@ -589,8 +634,12 @@ func (s *Store) releaseUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash
 		return false, err
 	}
 
-	if err := s.giveBackSpends(ctx, spends, txid, state.earliestWrite(blockHeight)); err != nil {
+	if held, err := s.giveBackSpends(ctx, spends, txid, state.earliestWrite(blockHeight), s.fenceHeld); errors.Is(err, errors.ErrTxNotFound) {
+		return true, nil
+	} else if err != nil {
 		return false, err
+	} else if !held {
+		return false, errors.NewProcessingError("[ReleaseUnfinished] %s changed while it was released", txid)
 	}
 
 	if err := s.settleStep(txid, 3); err != nil {
@@ -651,6 +700,11 @@ func (s *Store) fenceUnfinished(ctx context.Context, txid chainhash.Hash, state 
 // is unfinished too; a finished one stops the release.
 func (s *Store) releaseChildren(ctx context.Context, txid chainhash.Hash, blockHeight uint32) error {
 	parent, err := s.Get(ctx, &txid, fields.Utxos)
+	if errors.Is(err, errors.ErrTxNotFound) {
+		// Another release of txid finished first, children included.
+		return nil
+	}
+
 	if err != nil {
 		return errors.NewStorageError("[ReleaseUnfinished] reading the spenders of %s failed", txid, err)
 	}
@@ -793,35 +847,75 @@ func (s *Store) readSettleState(ctx context.Context, txid chainhash.Hash) (settl
 	state.conflicting, _ = rec.Bins[fields.Conflicting.String()].(bool)
 	state.listShape = unfinishedShape(rec.Bins)
 
-	if unminedSince, ok := rec.Bins[fields.UnminedSince.String()].(int); ok && unminedSince > 0 {
-		state.writtenAt = uint32(unminedSince) //nolint:gosec // a block height
-	} else if heights, heightsErr := processBlockHeights(rec.Bins); heightsErr == nil && len(heights) > 0 {
-		state.writtenAt = slices.Min(heights)
-	}
+	state.writtenAt = writtenAt(rec.Bins)
 
 	return state, nil
 }
 
+// writtenAt is a record's creation height: its unmined-since height, else its lowest block height, else 0.
+func writtenAt(bins aerospike.BinMap) uint32 {
+	if unminedSince, ok := bins[fields.UnminedSince.String()].(int); ok && unminedSince > 0 {
+		return uint32(unminedSince) //nolint:gosec // a block height
+	}
+
+	if heights, err := processBlockHeights(bins); err == nil && len(heights) > 0 {
+		return slices.Min(heights)
+	}
+
+	return 0
+}
+
 // markUnfinishedConflicting is step 1 of SettleUnfinished: SetConflicting's script for one record,
-// filtered on the record still being unfinished. marked is false when the filter left it.
+// filtered on the record still being unfinished. It stamps no delete height, as the record may still
+// own spends: a settle stamps it once they are given back (stampSettled), and a release deletes the
+// record instead. marked is false when the filter left it.
 func (s *Store) markUnfinishedConflicting(ctx context.Context, txid chainhash.Hash) (marked bool, err error) {
+	return s.setConflictingFiltered(ctx, txid, unfinishedFilter(), 0)
+}
+
+// stampSettled is step 3 of SettleUnfinished: SetConflicting's script again, now with the delete
+// height, filtered on the record being unfinished and conflicting. stamped is false when the filter
+// left it.
+func (s *Store) stampSettled(ctx context.Context, txid chainhash.Hash) (stamped bool, err error) {
+	return s.setConflictingFiltered(ctx, txid, settledFilter(), s.settings.GetUtxoStoreSpentDeleteRetention())
+}
+
+// settledElsewhere answers a settle whose filtered write found txid's record changed: settled when
+// another settle finished it first, an error otherwise.
+func (s *Store) settledElsewhere(ctx context.Context, txid chainhash.Hash) (bool, error) {
+	state, err := s.readSettleState(ctx, txid)
+	if err != nil {
+		return false, err
+	}
+
+	if state.creating || !state.conflicting {
+		return false, errors.NewProcessingError("[SettleUnfinished] %s changed while it was settled", txid)
+	}
+
+	return true, nil
+}
+
+// setConflictingFiltered runs SetConflicting's script on txid's record under filter. A retention of 0
+// stamps no delete height. done is false when the filter left the record or it is gone.
+func (s *Store) setConflictingFiltered(ctx context.Context, txid chainhash.Hash, filter *aerospike.Expression, retention uint32) (done bool, err error) {
 	key, aErr := aerospike.NewKey(s.namespace, s.setName, txid[:])
 	if aErr != nil {
 		return false, errors.NewProcessingError("[SettleUnfinished] key for %s", txid, aErr)
 	}
 
 	policy := aerospike.NewBatchUDFPolicy()
-	policy.FilterExpression = unfinishedFilter()
+	policy.FilterExpression = filter
 
 	record := s.teranodeBatchRecord(policy, LuaPackage, key, subOpSetConflicting, "setConflicting",
 		true,
 		int(s.GetBlockHeight()),
-		s.settings.GetUtxoStoreSpentDeleteRetention(),
+		retention,
 	)
 
 	batchErr := s.batchOperate(boundedBatchPolicy(ctx, util.GetAerospikeBatchPolicy(s.settings)), []aerospike.BatchRecordIfc{record})
 
-	if br := record.BatchRec(); br != nil && br.Err != nil && br.Err.Matches(types.FILTERED_OUT) {
+	// Filtered out, or gone: fenceUnfinished reads which.
+	if br := record.BatchRec(); br != nil && br.Err != nil && (br.Err.Matches(types.FILTERED_OUT) || br.Err.Matches(types.KEY_NOT_FOUND_ERROR)) {
 		return false, nil
 	}
 
@@ -861,28 +955,66 @@ func (s *Store) settleSpends(tx *bt.Tx) ([]*utxo.Spend, error) {
 // recorded long before writtenAt (utxo.IsHistoricalSpend), the earliest height txid is known to have
 // been written at, is left too, as the rollback of a failed spend never reverses a historical match:
 // it may be the confirmed spend of a transaction the pruner removed.
-func (s *Store) giveBackSpends(ctx context.Context, spends []*utxo.Spend, txid chainhash.Hash, writtenAt uint32) error {
+//
+// Before each unspend, held re-reads txid's record: the unspend checks only that txid owns the spend,
+// and a writer that replaced the record since (a later valid txid) owns the same spends. held false
+// stops the give-back with held false; an error from it is returned as it is.
+//
+// An unspend that finds the output's hash differs from the spend's is skipped. Without the outpoint-only
+// skip, tx's spend of that output sent the same hash and was refused for it, so tx never owned it.
+func (s *Store) giveBackSpends(ctx context.Context, spends []*utxo.Spend, txid chainhash.Hash, writtenAt uint32,
+	held func(context.Context, chainhash.Hash) (bool, error)) (bool, error) {
 	for _, sp := range spends {
 		// An Aerospike write takes no context, so the loop checks it.
 		if err := ctx.Err(); err != nil {
-			return errors.NewStorageError("[SettleUnfinished] giving back %s's spends stopped", txid, err)
+			return false, errors.NewStorageError("[SettleUnfinished] giving back %s's spends stopped", txid, err)
 		}
 
 		historical, err := s.historicalSpend(ctx, sp, writtenAt)
 		if err != nil {
-			return errors.NewStorageError("[SettleUnfinished] reading the spend height of %s:%d failed", sp.TxID, sp.Vout, err)
+			return false, errors.NewStorageError("[SettleUnfinished] reading the spend height of %s:%d failed", sp.TxID, sp.Vout, err)
 		}
 
 		if historical {
 			continue
 		}
 
-		if err := s.unspendLua(ctx, sp); err != nil && !errors.Is(err, errors.ErrNotFound) && !errors.Is(err, errors.ErrTxNotFound) {
-			return errors.NewStorageError("[SettleUnfinished] giving back %s's spend of %s:%d failed", txid, sp.TxID, sp.Vout, err)
+		if ok, err := held(ctx, txid); err != nil || !ok {
+			return false, err
+		}
+
+		if err := s.unspendLua(ctx, sp); err != nil && !errors.Is(err, errors.ErrNotFound) && !errors.Is(err, errors.ErrTxNotFound) &&
+			!errors.Is(err, errors.ErrUtxoHashMismatch) {
+			return false, errors.NewStorageError("[SettleUnfinished] giving back %s's spend of %s:%d failed", txid, sp.TxID, sp.Vout, err)
 		}
 	}
 
-	return nil
+	return true, nil
+}
+
+// fenceHeld reports whether txid's record is still unfinished and marked conflicting, as a settle or a
+// release leaves it. A record that is gone answers ErrTxNotFound.
+func (s *Store) fenceHeld(ctx context.Context, txid chainhash.Hash) (bool, error) {
+	state, err := s.readSettleState(ctx, txid)
+	if err != nil {
+		return false, err
+	}
+
+	return state.creating && state.conflicting, nil
+}
+
+// recordMissing reports whether txid still has no record, as ReverseMissing found it.
+func (s *Store) recordMissing(ctx context.Context, txid chainhash.Hash) (bool, error) {
+	_, err := s.readSettleState(ctx, txid)
+
+	switch {
+	case errors.Is(err, errors.ErrTxNotFound):
+		return true, nil
+	case err != nil:
+		return false, err
+	default:
+		return false, nil
+	}
 }
 
 // historicalSpend reports whether sp's output records a spend at least utxo.HistoricalSpendAge blocks

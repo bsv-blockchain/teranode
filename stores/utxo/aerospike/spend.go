@@ -1454,7 +1454,7 @@ func (s *Store) refuseHistoricalReplays(ctx context.Context, tx *bt.Tx, items []
 		return historical
 	}
 
-	exists, err := s.spenderRecordExists(ctx, tx.TxIDChainHash())
+	record, err := s.readSpenderRecord(ctx, tx.TxIDChainHash())
 
 	for item := range historical {
 		switch {
@@ -1463,11 +1463,11 @@ func (s *Store) refuseHistoricalReplays(ctx context.Context, tx *bt.Tx, items []
 
 			item.spend.Err = errors.NewStorageError("[SPEND][%s] cannot tell whether the spending transaction exists, so cannot tell whether vout %d of %s is a replay of a pruned transaction: %v",
 				tx.TxID(), item.spend.Vout, item.spend.TxID.String(), err)
-		case !exists:
+		case !record.answersFor(item.recordedHeight, retention):
 			// A pruned replay, or an earlier attempt that left the spend behind and never
 			// created its transaction. Name both heights, so an operator can find and free the
 			// output if it is the second.
-			s.logger.Warnf("[SPEND][%s] refusing vout %d of %s as a replay of a pruned transaction: spend recorded at %d, incoming at %d, spender has no record",
+			s.logger.Warnf("[SPEND][%s] refusing vout %d of %s as a replay of a pruned transaction: spend recorded at %d, incoming at %d, spender has no record that made it",
 				tx.TxID(), item.spend.Vout, item.spend.TxID.String(), item.recordedHeight, item.blockHeight)
 
 			item.spend.Err = errors.NewUtxoSpendingTxPrunedError("[SPEND][%s] invalid spend for vout %d of %s: spending transaction was pruned",
@@ -1478,17 +1478,30 @@ func (s *Store) refuseHistoricalReplays(ctx context.Context, tx *bt.Tx, items []
 	return historical
 }
 
-// spenderRecordExists reads whether the transaction has a record in the store: one read of its master
-// record, the key every transaction's own record lives under. This probe counts an unfinished record
-// (utxo.UnfinishedListWriter) as missing, so a replay of a pruned transaction that a list writes
-// unfinished is still refused.
-func (s *Store) spenderRecordExists(ctx context.Context, txHash *chainhash.Hash) (bool, error) {
-	exists, unfinished, err := s.readUnfinished(ctx, txHash)
-	if err != nil {
-		return false, err
-	}
+// spenderRecord is what the replay probe reads of the spending transaction's master record, the key
+// every transaction's own record lives under.
+type spenderRecord struct {
+	exists, unfinished bool
+	// writtenAt is the height an unfinished record was written at (settleState.writtenAt), 0 when unknown.
+	writtenAt uint32
+}
 
-	return exists && !unfinished, nil
+// answersFor reports whether the record accounts for a historical spend recorded at recordedHeight. A
+// finished record does. An unfinished record (utxo.UnfinishedListWriter) does only when the spend is
+// not historical against the record's own height: a list writes a record and its spends at one
+// height, so a spend that much older than the record is a pruned transaction's, replayed through a
+// list, and is still refused.
+func (r spenderRecord) answersFor(recordedHeight, retention uint32) bool {
+	switch {
+	case !r.exists:
+		return false
+	case !r.unfinished:
+		return true
+	case r.writtenAt == 0:
+		return false
+	default:
+		return !utxo.IsHistoricalSpend(recordedHeight, true, r.writtenAt, retention)
+	}
 }
 
 type keyIgnoreLocked struct {

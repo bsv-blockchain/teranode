@@ -1525,7 +1525,8 @@ func hasV2HeaderSignature(value []byte) bool {
 
 // The validator's conflicting create settles an unfinished record on a real Aerospike store, through
 // the factory's logger wrapper, whoever refused it (a finished double spend, an unfinished one, a
-// conflicting parent), and gives back every spend the record holds.
+// conflicting parent), and gives back every spend the record holds. A fenced record whose spends now
+// all land is released and written again as valid.
 func TestValidator_CreateConflicting_UnfinishedRecordOnAerospike(t *testing.T) {
 	server := startAerospikeTestServer(t)
 
@@ -1536,16 +1537,16 @@ func TestValidator_CreateConflicting_UnfinishedRecordOnAerospike(t *testing.T) {
 		conflictingParent bool
 		// unfinishedWinner: the double spend is itself an unfinished record, of a list that stopped.
 		unfinishedWinner bool
-		// marked: a settle stopped after its mark, and nothing else spends the input. outsideBlock:
-		// the transaction is submitted outside a block.
+		// marked: a settle or a release stopped after its mark, and nothing else spends the input, so
+		// the transaction is valid now. outsideBlock: the transaction is submitted outside a block.
 		marked, outsideBlock bool
 	}{
 		{name: "a finished double spend holds the input"},
 		{name: "an unfinished double spend holds the input", unfinishedWinner: true},
 		{name: "the record holds its input and its parent turned conflicting", holds: true},
 		{name: "the record holds nothing and its parent is conflicting", conflictingParent: true},
-		{name: "a settle stopped after its mark, carried on in a block", marked: true},
-		{name: "a settle stopped after its mark, carried on outside a block", marked: true, outsideBlock: true},
+		{name: "a fence stopped after its mark, released and written valid in a block", marked: true},
+		{name: "a fence stopped after its mark, released and written valid outside a block", marked: true, outsideBlock: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -1623,6 +1624,26 @@ func TestValidator_CreateConflicting_UnfinishedRecordOnAerospike(t *testing.T) {
 			require.NoError(t, err)
 
 			_, err = v.(*Validator).validateInternal(ctx, tx, height, &Options{CreateConflicting: !tc.outsideBlock})
+
+			txSpends, spendsErr := utxo.GetSpends(tx)
+			require.NoError(t, spendsErr)
+
+			if tc.marked {
+				require.NoError(t, err, "nothing refuses the transaction now")
+
+				md, getErr := db.Get(ctx, tx.TxIDChainHash(), fields.Creating, fields.Conflicting)
+				require.NoError(t, getErr)
+				require.False(t, md.Creating, "the record is written finished")
+				require.False(t, md.Conflicting, "and valid, not settled as conflicting")
+
+				resp, getErr := db.GetSpend(ctx, txSpends[0])
+				require.NoError(t, getErr)
+				require.NotNil(t, resp.SpendingData)
+				require.Equal(t, *tx.TxIDChainHash(), *resp.SpendingData.TxID, "the transaction holds its input")
+
+				return
+			}
+
 			require.True(t, errors.Is(err, errors.ErrTxConflicting), "got %v", err)
 
 			md, err := db.Get(ctx, tx.TxIDChainHash(), fields.Creating, fields.Conflicting)
@@ -1630,13 +1651,10 @@ func TestValidator_CreateConflicting_UnfinishedRecordOnAerospike(t *testing.T) {
 			require.False(t, md.Creating, "the record is still unfinished")
 			require.True(t, md.Conflicting, "the record is not marked conflicting")
 
-			txSpends, err := utxo.GetSpends(tx)
-			require.NoError(t, err)
-
 			resp, err := db.GetSpend(ctx, txSpends[0])
 			require.NoError(t, err)
 
-			if tc.conflictingParent || tc.holds || tc.marked {
+			if tc.conflictingParent || tc.holds {
 				require.Nil(t, resp.SpendingData, "the settle gives the parent output back")
 
 				return
@@ -1702,27 +1720,19 @@ func TestValidator_ImmatureRefusalReleasesTheUnfinishedRecord(t *testing.T) {
 	for k, tc := range []struct {
 		name  string
 		rival bool // a rival spends tx's outside input first, and tx is validated outside a block
+		// outsideBlock: tx spends the immature coinbase but is validated outside a block, where the
+		// coinbase may still mature at the list's height.
+		outsideBlock bool
 	}{
 		{name: "an immature coinbase input releases tx and its child"},
 		{name: "a double spend outside a block keeps the record for its list", rival: true},
+		{name: "an immature coinbase input outside a block keeps the record for its list", outsideBlock: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			db := server.store(t, tSettings, fmt.Sprintf("immaturerelease%d", k))
-			require.NoError(t, db.SetBlockState(height, 1_000_000_000))
+			f := newImmatureFixture(t, server, tSettings, fmt.Sprintf("immaturerelease%d", k), height)
+			db, privateKey, publicKey, coins, immature := f.db, f.privateKey, f.publicKey, f.coins, f.immature
 
-			privateKey, publicKey := bec.PrivateKeyFromBytes([]byte("THIS_IS_A_DETERMINISTIC_PRIVATE_KEY"))
-			coinbaseTx := transactions.Create(t, transactions.WithCoinbaseData(100, "/Test miner/"), transactions.WithP2PKHOutputs(3, 10e8, publicKey))
-			immature := transactions.Create(t, transactions.WithCoinbaseData(height, "/immature/"), transactions.WithP2PKHOutputs(1, 50e8, publicKey))
-
-			coins := make([]*bt.Tx, 3)
-			for i := range coins {
-				coins[i] = transactions.Create(t, transactions.WithPrivateKey(privateKey), transactions.WithInput(coinbaseTx, uint32(i)), transactions.WithP2PKHOutputs(1, 5e8, publicKey)) //nolint:gosec // test data
-				_, err := db.Create(ctx, coins[i], height-1)
-				require.NoError(t, err)
-			}
-
-			_, _, err := db.SpendAndCreate(ctx, immature, height, utxo.WithSetCoinbase(true), utxo.WithCreateOnly())
-			require.NoError(t, err)
+			var err error
 
 			p := transactions.Create(t, transactions.WithPrivateKey(privateKey), transactions.WithInput(coins[0], 0), transactions.WithP2PKHOutputs(1, 4e8, publicKey))
 			txOptions := []transactions.TxOption{transactions.WithPrivateKey(privateKey), transactions.WithInput(p, 0), transactions.WithInput(coins[1], 0)}
@@ -1736,6 +1746,10 @@ func TestValidator_ImmatureRefusalReleasesTheUnfinishedRecord(t *testing.T) {
 				options = ProcessOptions(WithIgnoreLocked(true))
 			} else {
 				txOptions = append(txOptions, transactions.WithInput(immature, 0))
+			}
+
+			if tc.outsideBlock {
+				options = ProcessOptions(WithIgnoreLocked(true))
 			}
 
 			tx := transactions.Create(t, append(txOptions, transactions.WithP2PKHOutputs(1, 8e8, publicKey))...)
@@ -1752,9 +1766,9 @@ func TestValidator_ImmatureRefusalReleasesTheUnfinishedRecord(t *testing.T) {
 			_, err = v.(*Validator).ValidateWithOptions(ctx, tx, height, options)
 			require.Error(t, err)
 
-			if tc.rival {
+			if tc.rival || tc.outsideBlock {
 				md, getErr := db.Get(ctx, tx.TxIDChainHash(), fields.Creating)
-				require.NoError(t, getErr, "the double spend released the list's record")
+				require.NoError(t, getErr, "the refusal outside a block released the list's record")
 				require.True(t, md.Creating)
 
 				return
@@ -1774,6 +1788,50 @@ func TestValidator_ImmatureRefusalReleasesTheUnfinishedRecord(t *testing.T) {
 				require.Nil(t, resp.SpendingData, "%s:0 is spent", parent.TxIDChainHash())
 			}
 		})
+	}
+}
+
+// A child a stopped fallback left unfinished, holding its outside spends, is accepted when a valid
+// block carries it 400 blocks later: its own record answers for spends made at the height it was written.
+func TestValidator_StrandedUnfinishedChildIsAcceptedLater(t *testing.T) {
+	server := startAerospikeTestServer(t)
+	ctx := context.Background()
+
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.NettedListWrite = true
+	tSettings.BlockAssembly.Disabled = true
+
+	const strandedHeight, laterHeight = 1000, 1400
+
+	f := newImmatureFixture(t, server, tSettings, "strandedchild", strandedHeight)
+
+	q := transactions.Create(t, transactions.WithPrivateKey(f.privateKey), transactions.WithInput(f.coins[0], 0), transactions.WithInput(f.coins[1], 0),
+		transactions.WithP2PKHOutputs(1, 9e8, f.publicKey))
+
+	// What a list leaves when its fallback stops at an earlier level: Q unfinished, its spends landed.
+	_, err := f.db.CreateUnfinished(ctx, q, strandedHeight)
+	require.NoError(t, err)
+	_, err = f.db.SpendInputs(ctx, q, strandedHeight, lane.None, []bool{true, true}, utxo.IgnoreFlags{})
+	require.NoError(t, err)
+
+	require.NoError(t, f.db.SetBlockState(laterHeight, 1_000_000_000))
+
+	v, err := New(ctx, ulogger.TestLogger{}, tSettings, storelogger.New(ctx, ulogger.TestLogger{}, f.db), nil, nil, nil, nil, nil)
+	require.NoError(t, err)
+
+	_, err = v.(*Validator).ValidateWithOptions(ctx, q, laterHeight, ProcessOptions(WithCreateConflicting(true), WithInBlock(true), WithIgnoreLocked(true)))
+	require.NoError(t, err)
+
+	md, err := f.db.Get(ctx, q.TxIDChainHash(), fields.Creating, fields.Conflicting)
+	require.NoError(t, err)
+	require.False(t, md.Creating, "Q is still unfinished")
+	require.False(t, md.Conflicting)
+
+	for _, parent := range f.coins[:2] {
+		resp, spendErr := f.db.GetSpend(ctx, &utxo.Spend{TxID: parent.TxIDChainHash(), Vout: 0})
+		require.NoError(t, spendErr)
+		require.NotNil(t, resp.SpendingData, "%s:0 is unspent", parent.TxIDChainHash())
+		require.True(t, resp.SpendingData.TxID.IsEqual(q.TxIDChainHash()))
 	}
 }
 
@@ -1820,22 +1878,8 @@ func TestValidator_ReleaseBeforeTheListsLateWrites(t *testing.T) {
 		{name: "an unfinished parent refuses the release, then T refused again at a frozen input", frozen: true, chain: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			db := server.store(t, tSettings, fmt.Sprintf("laterelease%d", k))
-			require.NoError(t, db.SetBlockState(immatureHeight, 1_000_000_000))
-
-			privateKey, publicKey := bec.PrivateKeyFromBytes([]byte("THIS_IS_A_DETERMINISTIC_PRIVATE_KEY"))
-			coinbaseTx := transactions.Create(t, transactions.WithCoinbaseData(100, "/Test miner/"), transactions.WithP2PKHOutputs(3, 10e8, publicKey))
-			immature := transactions.Create(t, transactions.WithCoinbaseData(immatureHeight, "/immature/"), transactions.WithP2PKHOutputs(1, 50e8, publicKey))
-
-			coins := make([]*bt.Tx, 3)
-			for i := range coins {
-				coins[i] = transactions.Create(t, transactions.WithPrivateKey(privateKey), transactions.WithInput(coinbaseTx, uint32(i)), transactions.WithP2PKHOutputs(1, 5e8, publicKey)) //nolint:gosec // test data
-				_, err := db.Create(ctx, coins[i], immatureHeight-1)
-				require.NoError(t, err)
-			}
-
-			_, _, err := db.SpendAndCreate(ctx, immature, immatureHeight, utxo.WithSetCoinbase(true), utxo.WithCreateOnly())
-			require.NoError(t, err)
+			f := newImmatureFixture(t, server, tSettings, fmt.Sprintf("laterelease%d", k), immatureHeight)
+			db, privateKey, publicKey, coins, immature := f.db, f.privateKey, f.publicKey, f.coins, f.immature
 
 			list := make([]*bt.Tx, 0, 3)
 			parentOfP := coins[0]

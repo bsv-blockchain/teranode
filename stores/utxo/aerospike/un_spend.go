@@ -286,6 +286,13 @@ func (s *Store) unspendLua(ctx context.Context, spend *utxo.Spend) error {
 			return errors.NewNotFoundError("output %s:%d not found", spend.TxID, spend.Vout)
 		}
 
+		// Still a storage error to existing callers; the cause tells a reversal the output was never
+		// spent with this hash.
+		if res.ErrorCode == LuaErrorCodeUtxoHashMismatch {
+			return errors.NewStorageError("error in aerospike unspend record: %s", res.Message,
+				errors.NewUtxoHashMismatchError("output %s:%d does not match the hash given", spend.TxID, spend.Vout))
+		}
+
 		return errors.NewStorageError("error in aerospike unspend record: %s", res.Message)
 	}
 
