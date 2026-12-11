@@ -790,6 +790,14 @@ The `GetAlternativeSource()` method:
 - Fetches block data from alternative source if available
 - Updates peer quality metrics via circuit breaker
 
+##### Keeping a Queued Block's Subtree Files
+
+A subtree's files get a delete-at height when they arrive: the node's tip plus retention. A node further behind than that, plus the pruner's safety window, would delete them before it validates the block that holds them. So when a block is first queued, the service checks its header and moves the deletion of the block's subtree files to the block's height plus retention (`keepQueuedBlockSubtrees`).
+
+- The header must carry the difficulty its position requires, meet its own target, be at most two hours ahead and have more chain work than the best block. Its parent must be stored or a queued block that passed the same check.
+- One keep runs at a time. The header check, the wait for the keep slot and the keep itself each stop after 5 seconds.
+- A block that is not kept keeps its arrival height, and a warning is logged. `teranode_blockvalidation_queued_subtree_keeps_total` counts keeps by result.
+
 ##### Coordination with Fork Manager
 
 The priority queue integrates tightly with the fork manager:

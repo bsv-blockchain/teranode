@@ -3,6 +3,7 @@ package blockvalidation
 import (
 	"context"
 	"encoding/binary"
+	"math/big"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -14,9 +15,11 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/services/blockchain/work"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -61,6 +64,9 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		futureTimestamp bool
 		// headerMissesTarget serves a header whose hash misses its own target.
 		headerMissesTarget bool
+		// oldParent builds the block, with the difficulty its height requires, on the stored block
+		// below the tip, so its chain has exactly the best block's work.
+		oldParent bool
 		// storeFails fails every extension with a store error.
 		storeFails bool
 		// anotherKeepHolds has another queued block's keep hold the slot when this block is queued,
@@ -84,6 +90,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		{name: "difficulty bits other than the height requires keep the arrival height", wrongBits: true},
 		{name: "a header three hours ahead keeps the arrival height", futureTimestamp: true},
 		{name: "a header that misses its target keeps the arrival height", headerMissesTarget: true},
+		{name: "a header with no more chain work than the best block keeps the arrival height", oldParent: true},
 		{name: "a failed extension keeps the arrival height", storeFails: true},
 		{name: "a claimed height of 0 is not trusted", claimedHeight: new(uint32(0)), kept: true},
 		{name: "a claimed height below the true one is not trusted", claimedHeight: new(uint32(1)), kept: true},
@@ -99,7 +106,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 
-			s, _, block := newProcessBlockFoundHarness(ctx, t)
+			s, blockchainStore, block := newProcessBlockFoundHarness(ctx, t)
 			s.settings.GlobalBlockHeightRetention = retention
 			s.settings.SubtreeValidation.BlockHeightRetentionAdjustment = 0
 
@@ -118,7 +125,25 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 			// the difficulty their heights require, which below the DAA fork is the parent's.
 			start := uint32(time.Now().Add(-48 * time.Hour).Unix()) //nolint:gosec // a 2026 timestamp fits
 			tipHeader := &model.BlockHeader{Version: 1, HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{}, Timestamp: start, Bits: block.Header.Bits}
-			s.blockchainClient = headerTrunkClient{ClientI: s.blockchainClient, headers: map[chainhash.Hash]*model.BlockHeader{*tipHeader.Hash(): tipHeader}, height: tip}
+			oldHeader := &model.BlockHeader{Version: 2, HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{}, Timestamp: start - 600, Bits: block.Header.Bits}
+
+			// The tip carries 1,000 blocks' work and the old block one fewer.
+			blockWork := work.CalcBlockWork(binary.LittleEndian.Uint32(block.Header.Bits.CloneBytes()))
+			chainWork := func(blocks int64) []byte {
+				return new(big.Int).Mul(blockWork, big.NewInt(blocks)).FillBytes(make([]byte, chainhash.HashSize))
+			}
+
+			s.blockchainClient = headerTrunkClient{
+				ClientI: s.blockchainClient,
+				headers: map[chainhash.Hash]*model.BlockHeader{*tipHeader.Hash(): tipHeader, *oldHeader.Hash(): oldHeader},
+				metas: map[chainhash.Hash]*model.BlockHeaderMeta{
+					*tipHeader.Hash(): {Height: tip, ChainWork: chainWork(1000)},
+					*oldHeader.Hash(): {Height: tip - 1, ChainWork: chainWork(999)},
+				},
+				best: *tipHeader.Hash(),
+			}
+			blockchainStore.BlockExists[*tipHeader.Hash()] = true
+			blockchainStore.BlockExists[*oldHeader.Hash()] = true
 
 			parent := tipHeader
 			var aheadHeaders []*model.BlockHeader
@@ -140,6 +165,10 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 
 			if tt.futureTimestamp {
 				timestamp = uint32(time.Now().Add(3 * time.Hour).Unix()) //nolint:gosec // a 2026 timestamp fits
+			}
+
+			if tt.oldParent {
+				parent, timestamp = oldHeader, oldHeader.Timestamp+600
 			}
 
 			header := mineQueuedHeader(parent, bits, timestamp)
@@ -195,14 +224,25 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 				}
 			}
 
-			// The blocks ahead were queued, and checked, before the block.
+			// The blocks ahead, each holding only its coinbase, were queued, and so checked, before
+			// the block.
 			for _, aheadHeader := range aheadHeaders {
-				s.blockPriorityQueue.Add(processBlockFound{hash: aheadHeader.Hash(), baseURL: waitTestPeer}, PriorityChainExtending, 0)
+				if tt.parentUnchecked {
+					s.blockPriorityQueue.Add(processBlockFound{hash: aheadHeader.Hash(), baseURL: waitTestPeer}, PriorityChainExtending, 0)
 
-				if !tt.parentUnchecked {
-					_, err := s.checkedQueuedBlockHeight(ctx, aheadHeader)
-					require.NoError(t, err)
+					continue
 				}
+
+				aheadBlock, err := model.NewBlock(aheadHeader, block.CoinbaseTx, nil, 1, block.SizeInBytes, 0, 0)
+				require.NoError(t, err)
+
+				s.queueFetchedBlock(ctx, processBlockFound{hash: aheadHeader.Hash(), baseURL: waitTestPeer}, aheadBlock)
+				require.True(t, s.blockPriorityQueue.Contains(*aheadHeader.Hash()), "setup: the block ahead must be queued")
+			}
+
+			counted := map[string]float64{}
+			for _, result := range []string{queuedKeepResultKept, queuedKeepResultNotChecked, queuedKeepResultNoSlot, queuedKeepResultDeadline, queuedKeepResultStoreFailure} {
+				counted[result] = testutil.ToFloat64(prometheusBlockValidationQueuedKeeps.WithLabelValues(result))
 			}
 
 			if tt.anotherKeepHolds {
@@ -224,6 +264,31 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 				s.queueFetchedBlock(ctx, processBlockFound{hash: block.Hash(), baseURL: "http://another-peer"}, block)
 				require.Equal(t, int32(len(queuedSubtreeFileTypes)), setDAHCalls.Load(), "the second announcement keeps nothing")
 			}
+
+			wantResult := queuedKeepResultKept
+
+			switch {
+			case tt.parentUnchecked || tt.wrongBits || tt.futureTimestamp || tt.headerMissesTarget || tt.oldParent:
+				wantResult = queuedKeepResultNotChecked
+			case tt.anotherKeepHolds && !tt.anotherKeepEnds:
+				wantResult = queuedKeepResultNoSlot
+			case tt.storeHoldsPastDeadline:
+				wantResult = queuedKeepResultDeadline
+			case tt.storeFails || tt.storePanics:
+				wantResult = queuedKeepResultStoreFailure
+			}
+
+			for result, before := range counted {
+				want := before
+				if result == wantResult {
+					want++
+				}
+
+				require.Equal(t, want, testutil.ToFloat64(prometheusBlockValidationQueuedKeeps.WithLabelValues(result)), "keeps counted as %s", result)
+			}
+
+			_, remembered := s.queuedKeepChecked().get(*block.Hash())
+			require.Equal(t, wantResult != queuedKeepResultNotChecked, remembered, "only a checked header is remembered for its children")
 
 			stillHeld := tt.anotherKeepHolds && !tt.anotherKeepEnds
 			require.Equal(t, !stillHeld, s.queuedKeepSlot().TryAcquire(1), "a keep frees its slot when it ends, and leaves another keep's slot alone")
@@ -318,11 +383,13 @@ func mineQueuedHeader(parent *model.BlockHeader, bits model.NBit, timestamp uint
 	return header
 }
 
-// headerTrunkClient stores headers, all at height, and passes every other call on.
+// headerTrunkClient stores headers with their metas, best being the best block, and passes every
+// other call on.
 type headerTrunkClient struct {
 	blockchain.ClientI
 	headers map[chainhash.Hash]*model.BlockHeader
-	height  uint32
+	metas   map[chainhash.Hash]*model.BlockHeaderMeta
+	best    chainhash.Hash
 }
 
 func (c headerTrunkClient) GetBlockHeader(_ context.Context, hash *chainhash.Hash) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
@@ -331,7 +398,11 @@ func (c headerTrunkClient) GetBlockHeader(_ context.Context, hash *chainhash.Has
 		return nil, nil, errors.NewNotFoundError("block %s is not stored", hash.String())
 	}
 
-	return header, &model.BlockHeaderMeta{Height: c.height, ChainWork: make([]byte, chainhash.HashSize)}, nil
+	return header, c.metas[*hash], nil
+}
+
+func (c headerTrunkClient) GetBestBlockHeader(_ context.Context) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
+	return c.headers[c.best], c.metas[c.best], nil
 }
 
 // countingSetDAHStore counts delete-at height changes and passes them on.

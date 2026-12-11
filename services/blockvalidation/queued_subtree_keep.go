@@ -28,8 +28,18 @@ import (
 // queuedSubtreeKeepConcurrency is how many of a queued block's subtrees are kept at once.
 const queuedSubtreeKeepConcurrency = 32
 
-// queuedKeepCheckedMax bounds the checked queued headers kept for checking their children.
-const queuedKeepCheckedMax = 1024
+// queuedKeepCheckedMax bounds the checked queued headers kept for checking their children. It is
+// more than twice the 2,016 blocks the oldest difficulty rule reads back.
+const queuedKeepCheckedMax = 4096
+
+// Results of a queued block's keep, the result label of the queued subtree keeps counter.
+const (
+	queuedKeepResultKept         = "kept"
+	queuedKeepResultNotChecked   = "not_checked"
+	queuedKeepResultNoSlot       = "no_slot"
+	queuedKeepResultDeadline     = "deadline"
+	queuedKeepResultStoreFailure = "store_failure"
+)
 
 // queuedKeepTimeout bounds checking a queued block's header, and, separately, keeping its subtree
 // files once it holds the keep slot.
@@ -53,9 +63,9 @@ var queuedSubtreeFileTypes = []fileformat.FileType{
 // keepQueuedBlockSubtrees runs once a block is queued. It moves the deletion of the block's subtree
 // files to the block's height plus retention, extend-only, so a later deletion or a permanent file
 // is left alone and a file not there is passed over. A block whose height cannot be checked is not
-// kept. A failure is logged: the block is queued either way.
+// kept. A failure is logged and counted: the block is queued either way.
 func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block) {
-	if u.subtreeStore == nil || len(block.Subtrees) == 0 {
+	if u.subtreeStore == nil {
 		return
 	}
 
@@ -68,7 +78,13 @@ func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block
 
 	if err != nil {
 		u.logger.Warnf("[keepQueuedBlockSubtrees][%s] did not keep the queued block's subtree files: %v", block.Hash().String(), err)
+		prometheusBlockValidationQueuedKeeps.WithLabelValues(queuedKeepResultNotChecked).Inc()
 
+		return
+	}
+
+	// A block with no subtrees has nothing to keep; its header is checked so its children can be.
+	if len(block.Subtrees) == 0 {
 		return
 	}
 
@@ -81,6 +97,7 @@ func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block
 
 	if err != nil {
 		u.logger.Warnf("[keepQueuedBlockSubtrees][%s] did not keep the queued block's subtree files: could not get the keep slot within %s", block.Hash().String(), queuedKeepWait)
+		prometheusBlockValidationQueuedKeeps.WithLabelValues(queuedKeepResultNoSlot).Inc()
 
 		return
 	}
@@ -154,6 +171,17 @@ func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block
 	if failed > 0 {
 		u.logger.Warnf("[keepQueuedBlockSubtrees][%s] failed %d times to keep the queued block's subtree files until height %d, the last with: %v", block.Hash().String(), failed, dah, lastErr)
 	}
+
+	result := queuedKeepResultKept
+
+	switch {
+	case stoppedAt >= 0:
+		result = queuedKeepResultDeadline
+	case failed > 0:
+		result = queuedKeepResultStoreFailure
+	}
+
+	prometheusBlockValidationQueuedKeeps.WithLabelValues(result).Inc()
 }
 
 // checkedQueuedBlockHeight checks a queued block's header as full validation checks its
@@ -201,6 +229,17 @@ func (u *Server) checkedQueuedBlockHeight(ctx context.Context, header *model.Blo
 	chainWork.Add(chainWork, work.CalcBlockWork(binary.LittleEndian.Uint32(header.Bits.CloneBytes())))
 
 	height := parent.Height + 1
+
+	// A chain rooted on an old block can carry far less than today's difficulty, so a header with
+	// no more chain work than the best block is neither kept nor remembered.
+	_, bestMeta, err := u.blockchainClient.GetBestBlockHeader(ctx)
+	if err != nil || bestMeta == nil {
+		return 0, errors.NewProcessingError("failed to read the best block header", err)
+	}
+
+	if chainWork.Cmp(new(big.Int).SetBytes(bestMeta.ChainWork)) <= 0 {
+		return 0, errors.NewProcessingError("chain work at height %d is not above the best block's at height %d", height, bestMeta.Height)
+	}
 	checked.add(&blockchain.BranchHeader{Header: header, Height: height, ChainWork: chainWork.FillBytes(make([]byte, chainhash.HashSize))})
 
 	return height, nil

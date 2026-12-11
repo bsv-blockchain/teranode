@@ -52,6 +52,9 @@ var (
 	// by path. The block hash and the stack are in the PANIC log line.
 	prometheusRecoveredPanics *prometheus.CounterVec
 
+	// prometheusBlockValidationQueuedKeeps counts queued blocks' subtree keeps, by result.
+	prometheusBlockValidationQueuedKeeps *prometheus.CounterVec
+
 	// catch-up subtree-data prefetch budget metrics. Aggregate counters with no block-hash
 	// label, for the cardinality reason recorded below; the block hash is in the log line
 	// each of these accompanies.
@@ -435,6 +438,20 @@ func _initPrometheusMetrics() {
 	for _, path := range []string{recoveredPanicPathWorker, recoveredPanicPathCatchup, recoveredPanicPathKafka, recoveredPanicPathBlockFound,
 		recoveredPanicPathCatchupFetch, recoveredPanicPathBlockValidation, recoveredPanicPathService} {
 		prometheusRecoveredPanics.WithLabelValues(path)
+	}
+
+	prometheusBlockValidationQueuedKeeps = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "blockvalidation",
+			Name:      "queued_subtree_keeps_total",
+			Help:      "Queued blocks whose subtree files the node tried to keep until the block's height plus retention, by result: kept, not_checked (the header failed its difficulty check), no_slot (another keep held the slot too long), deadline (stopped before every subtree) or store_failure. A block the node does not keep can lose its subtree files to the pruner before it is validated.",
+		},
+		[]string{"result"},
+	)
+
+	for _, result := range []string{queuedKeepResultKept, queuedKeepResultNotChecked, queuedKeepResultNoSlot, queuedKeepResultDeadline, queuedKeepResultStoreFailure} {
+		prometheusBlockValidationQueuedKeeps.WithLabelValues(result)
 	}
 
 	// Initialize priority queue metrics
