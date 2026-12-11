@@ -34,8 +34,9 @@ type gateRecorder struct {
 	writes     []string
 	failWrites map[string]bool
 	readSizes  []int
-	// onWrite, when set, runs as each batch that writes arrives.
+	// onWrite, when set, runs as each batch that writes arrives; onRead once each batch of reads answers.
 	onWrite func()
+	onRead  func()
 }
 
 func (g *gateRecorder) batchOperate(_ *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) error {
@@ -56,6 +57,10 @@ func (g *gateRecorder) batchOperate(_ *aerospike.BatchPolicy, records []aerospik
 
 	if reads > 0 {
 		g.readSizes = append(g.readSizes, reads)
+
+		if g.onRead != nil {
+			defer g.onRead()
+		}
 
 		// As the server refuses a batch over batch-max-requests.
 		if reads > 5000 {
@@ -389,6 +394,49 @@ func TestLaneGateCountsThePushBacksOfAnAbandonedChunk(t *testing.T) {
 
 // A pass cancelled while a kept parent's pages are raised sends no further page batch and no master
 // write: the parent counts failed and its master stays due for the next pass.
+// laneBatch sends nothing once the pass is cancelled, leaving each record without an answer, which
+// every caller counts as a failed batch; with no context (shadow) or a live one it sends.
+func TestLaneBatchSendsNothingOnceCancelled(t *testing.T) {
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	for _, c := range []struct {
+		name string
+		ctx  context.Context
+		sent bool
+	}{
+		{name: "shadow", sent: true},
+		{name: "a live pass", ctx: context.Background(), sent: true},
+		{name: "a cancelled pass", ctx: cancelled},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			svc, _ := gateTestService(t)
+			l := &laneShadow{s: svc}
+
+			key, keyErr := aerospike.NewKey(svc.namespace, svc.set, []byte("k"))
+			require.NoError(t, keyErr)
+
+			records := []aerospike.BatchRecordIfc{aerospike.NewBatchWrite(nil, key)}
+			sent := false
+
+			err := l.laneBatch(c.ctx, records, func([]aerospike.BatchRecordIfc) error {
+				sent = true
+
+				return nil
+			})
+
+			require.Equal(t, c.sent, sent)
+
+			if c.sent {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, context.Canceled)
+				require.Equal(t, types.NO_RESPONSE, records[0].BatchRec().ResultCode, "no answer, so the caller counts it failed")
+			}
+		})
+	}
+}
+
 func TestLaneGateStopsPushingBackOnceCancelled(t *testing.T) {
 	// pages is the kept parent's page count; sent the page writes the cancelled pass still sends.
 	for _, c := range []struct {
@@ -431,28 +479,52 @@ func TestLaneGateStopsPushingBackOnceCancelled(t *testing.T) {
 // Page reads go in batches under Aerospike's limit on one batch's keys, so a chunk whose masters have
 // more pages than that between them is still judged.
 func TestLaneGateReadsPagesInBoundedBatches(t *testing.T) {
-	installLaneIndex(t, laneIndexForTests(t))
+	// pages is each master's page count; cancel cancels the pass once the first page batch answers.
+	for _, c := range []struct {
+		name      string
+		pages     map[string]int
+		cancel    bool
+		processed int
+		readSizes []int
+	}{
+		{name: "two masters over the batch limit", pages: map[string]int{"big": 4_999, "small": 2}, processed: 2,
+			readSizes: []int{maxPageClearBatch, 5_001 - maxPageClearBatch}},
+		{name: "cancelled after the first batch", pages: map[string]int{"one": maxPageClearBatch + 1}, cancel: true,
+			readSizes: []int{maxPageClearBatch}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			installLaneIndex(t, laneIndexForTests(t))
 
-	svc, rec := gateTestService(t)
+			svc, rec := gateTestService(t)
 
-	settledPage := aerospike.BinMap{fields.SpentUtxos.String(): 1, fields.SpendingLanePositions.String(): slotPositions(laneSettled)}
+			settledPage := aerospike.BinMap{fields.SpentUtxos.String(): 1, fields.SpendingLanePositions.String(): slotPositions(laneSettled)}
 
-	chunk := make([]*aerospike.Result, 0, 2)
+			chunk := make([]*aerospike.Result, 0, len(c.pages))
 
-	for name, pages := range map[string]int{"big": 4_999, "small": 2} {
-		parent := gateRecord(t, svc, name, 0, aerospike.BinMap{fields.TotalExtraRecs.String(): pages, fields.LanePosition.String(): int(lane.ToSigned(laneSettledParent)),
-			fields.SpentUtxos.String(): 1, fields.SpendingLanePositions.String(): slotPositions(laneSettled)})
-		chunk = append(chunk, parent)
+			for name, pages := range c.pages {
+				parent := gateRecord(t, svc, name, 0, aerospike.BinMap{fields.TotalExtraRecs.String(): pages, fields.LanePosition.String(): int(lane.ToSigned(laneSettledParent)),
+					fields.SpentUtxos.String(): 1, fields.SpendingLanePositions.String(): slotPositions(laneSettled)})
+				chunk = append(chunk, parent)
 
-		for num := 1; num <= pages; num++ {
-			rec.pages[string(gateRecord(t, svc, name, uint32(num), aerospike.BinMap{}).Record.Key.Digest())] = settledPage //nolint:gosec // a small page number
-		}
+				for num := 1; num <= pages; num++ {
+					rec.pages[string(gateRecord(t, svc, name, uint32(num), aerospike.BinMap{}).Record.Key.Digest())] = settledPage //nolint:gosec // a small page number
+				}
+			}
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			if c.cancel {
+				rec.onRead = cancel
+			}
+
+			processed, _, err := svc.processRecordChunk(ctx, 300, chunk)
+			require.NoError(t, err)
+			require.Equal(t, c.processed, processed, "masters judged settled")
+			require.Equal(t, c.readSizes, rec.readSizes)
+			require.Empty(t, rec.writes, "nothing written")
+		})
 	}
-
-	processed, _, err := svc.processRecordChunk(context.Background(), 300, chunk)
-	require.NoError(t, err)
-	require.Equal(t, 2, processed, "both masters judged settled")
-	require.Equal(t, []int{maxPageClearBatch, 5_001 - maxPageClearBatch}, rec.readSizes)
 }
 
 // At rows a chunk waits for the lane index's tip to reach the pass's height, within the pass's

@@ -1542,13 +1542,15 @@ func TestLaneShadowChecksAnUnminedSpendersSlot(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name  string
-		fail  int // the read that fails, 1 or 2; 0 for none
-		want  map[string]float64
-		calls int
+		name      string
+		fail      int // the read that fails, 1 or 2; 0 for none
+		cancelled bool
+		want      map[string]float64
+		calls     int
 		// first runs during the first read, as a read outliving its bound or a spent budget would.
 		first func(svc *Service)
 	}{
+		{name: "the pass is cancelled", cancelled: true, want: map[string]float64{lanereader.SlotCheckUnread: 4}},
 		{name: "the first read leaves a read stale", calls: 1, want: map[string]float64{lanereader.SlotCheckUnread: 4},
 			first: func(svc *Service) { svc.lanePageReadsStale.Add(1) }},
 		{name: "the first read spends the budget", calls: 1, want: map[string]float64{lanereader.SlotCheckUnread: 4},
@@ -1609,6 +1611,14 @@ func TestLaneShadowChecksAnUnminedSpendersSlot(t *testing.T) {
 			}
 
 			l := &laneShadow{s: svc, judge: lanereader.Current().PruneJudge(lanereader.PruneStoreAerospike, 288)}
+
+			if tc.cancelled {
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+
+				l.ctx = ctx
+			}
+
 			l.checkUnminedSlots(checks())
 			l.judge.Done()
 

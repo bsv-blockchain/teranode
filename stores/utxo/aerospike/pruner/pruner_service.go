@@ -885,8 +885,8 @@ func (s *Service) processRecordChunkWith(ctx context.Context, blockHeight uint32
 
 	if len(chunk) == 0 {
 		if s.laneGate {
-			lanes.gate(nil)
-			lanes.finish(ctx)
+			lanes.gate(ctx, nil)
+			lanes.finish()
 		} else {
 			judger.judge(lanes)
 		}
@@ -1048,7 +1048,7 @@ func (s *Service) processRecordChunkWith(ctx context.Context, blockHeight uint32
 	var keptByLanes map[*aerospike.Result]struct{}
 
 	if s.laneGate {
-		keptByLanes = lanes.gate(todayDeletes)
+		keptByLanes = lanes.gate(ctx, todayDeletes)
 		skippedCount += len(keptByLanes)
 	}
 
@@ -1125,7 +1125,7 @@ func (s *Service) processRecordChunkWith(ctx context.Context, blockHeight uint32
 	}
 
 	if s.laneGate {
-		lanes.finish(ctx)
+		lanes.finish()
 	} else {
 		judger.judge(lanes)
 	}

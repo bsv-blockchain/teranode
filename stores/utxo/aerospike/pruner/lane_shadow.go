@@ -89,6 +89,8 @@ type laneShadow struct {
 	gated  bool
 	judged bool
 	pushes []lanePush
+	// ctx is the pass's context at rows and lanes, set by gate, which laneBatch checks; nil at shadow.
+	ctx context.Context
 }
 
 // lanePaged is one paged master's pages as readPages left them.
@@ -404,7 +406,7 @@ func (l *laneShadow) readPageBins(paged []*lanePaged, n int) {
 
 		l.judge.Reads("page", end-start)
 
-		if err := l.boundedRead(records[start:end]); err != nil {
+		if err := l.laneBatch(l.ctx, records[start:end], l.boundedRead); err != nil {
 			for _, p := range owner[start:] {
 				p.unread = true
 			}
@@ -783,7 +785,7 @@ func (l *laneShadow) checkUnminedSlots(checks []laneSlotCheck) {
 	if len(entries) > 0 {
 		l.judge.Reads("slot_spender", len(entries))
 
-		if err := l.boundedRead(entries); err == nil {
+		if err := l.laneBatch(l.ctx, entries, l.boundedRead); err == nil {
 			for k, r := range entries {
 				if br := r.BatchRec(); br.Err == nil && br.Record != nil {
 					checks[asked[k]].entry = spentEntry(br.Record.Bins[l.s.fieldUtxos])
@@ -837,7 +839,7 @@ func (l *laneShadow) checkUnminedSlots(checks []laneSlotCheck) {
 
 	l.judge.Reads("spender_record", len(spenders))
 
-	if err := l.boundedRead(spenders); err != nil {
+	if err := l.laneBatch(l.ctx, spenders, l.boundedRead); err != nil {
 		l.judge.SlotChecks(lanereader.SlotCheckUnread, len(spenders))
 
 		return

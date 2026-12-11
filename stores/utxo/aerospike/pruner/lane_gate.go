@@ -118,8 +118,9 @@ type lanePush struct {
 
 // gate judges every record of the chunk, today being the records today's rule deletes in chunk
 // order, and returns the records of today it keeps, nil when it keeps none. It queues the push-backs
-// and slot checks finish makes after the delete batch.
-func (l *laneShadow) gate(today []*aerospike.Result) map[*aerospike.Result]struct{} {
+// and slot checks finish makes after the delete batch. ctx is the pass's, which laneBatch checks.
+func (l *laneShadow) gate(ctx context.Context, today []*aerospike.Result) map[*aerospike.Result]struct{} {
+	l.ctx = ctx
 	l.deleted = today
 	l.judged = true
 
@@ -197,15 +198,28 @@ func (l *laneShadow) newPush(rec *aerospike.Result, reason string) lanePush {
 
 // finish makes the gated chunk's push-backs and slot checks once its delete batch is done, and adds
 // its counts to the metrics.
-func (l *laneShadow) finish(ctx context.Context) {
+func (l *laneShadow) finish() {
 	if l == nil {
 		return
 	}
 
 	defer l.judge.Done()
 
-	l.pushBack(ctx)
+	l.pushBack()
 	l.checkUnminedSlots(l.slots)
+}
+
+// laneBatch sends one batch of the lane rule's reads or writes with send; every batch of a gated
+// chunk goes through it. No lane-rule batch starts after the pass is cancelled, and a batch in
+// flight runs to its timeout. A batch not sent returns ctx's error and leaves each record without
+// an answer (NO_RESPONSE), which its caller counts as it counts a failed batch. ctx is nil at shadow,
+// where every batch is sent.
+func (l *laneShadow) laneBatch(ctx context.Context, records []aerospike.BatchRecordIfc, send func([]aerospike.BatchRecordIfc) error) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
+
+	return send(records)
 }
 
 // pushBack moves the delete height of every parent gate kept for the lane rule to the pass's height
@@ -229,10 +243,9 @@ func (l *laneShadow) finish(ctx context.Context) {
 //
 // A parent whose step 1 failed keeps its master due and is judged again next pass. Nothing is
 // written on a dry run (pruner_skipDeletions), which counts the parents would_push, cancelled or
-// not, nor on any other pass already cancelled when the push-back starts, which counts them failed.
-// A pass cancelled while the pages are raised sends no further batch and no master write: each
-// parent counts failed and its master stays due. A batch already sent runs to its own timeout.
-func (l *laneShadow) pushBack(ctx context.Context) {
+// not. Every batch goes through laneBatch, so a cancelled pass sends none after it ends: a parent
+// whose page or master batch was not sent counts failed and its master stays due.
+func (l *laneShadow) pushBack() {
 	if len(l.pushes) == 0 {
 		return
 	}
@@ -247,30 +260,12 @@ func (l *laneShadow) pushBack(ctx context.Context) {
 		return
 	}
 
-	if ctx.Err() != nil {
-		for _, p := range l.pushes {
-			l.judge.Pushbacks(p.reason, lanereader.PushbackFailed, 1)
-		}
-
-		return
-	}
-
 	dahBin, versionBin := s.fieldDeleteAtHeight, fields.DAHVersion.String()
 	// A retention of 0 would leave the height due, and write it again every pass.
 	newDAH := int64(l.height) + int64(max(s.blockHeightRetention, 1))
 	put := aerospike.PutOp(aerospike.NewBin(dahBin, newDAH))
 
-	pagesTaken := l.raisePages(ctx, dahBin, versionBin, newDAH)
-
-	// Cancelled while the pages were raised: no master is written, so each stays due and is judged
-	// again next pass, its pages now later than it, which is safe.
-	if ctx.Err() != nil {
-		for _, p := range l.pushes {
-			l.judge.Pushbacks(p.reason, lanereader.PushbackFailed, 1)
-		}
-
-		return
-	}
+	pagesTaken := l.raisePages(dahBin, versionBin, newDAH)
 
 	var (
 		batch   []aerospike.BatchRecordIfc
@@ -309,7 +304,7 @@ func (l *laneShadow) pushBack(ctx context.Context) {
 	}
 
 	// A record's own answer counts, even when the call reports an error for others.
-	if err := s.batchOperate(batch); err != nil {
+	if err := l.laneBatch(l.ctx, batch, s.batchOperate); err != nil {
 		s.logger.Errorf("[pruner] lane rule: pushing back the delete height of %d kept parents failed, judged again next pass: %v", len(batch), err)
 	}
 
@@ -336,9 +331,8 @@ func (l *laneShadow) pushBack(ctx context.Context) {
 // delete height to newDAH where it has one below that; a page with no delete height keeps none and
 // one at or past newDAH keeps its own. Every such page takes the version, so a store page write of that
 // version still on its way is refused whatever the page's height. It reports for each parent whether
-// every one of its pages took it; once ctx ends it sends no further batch, and a parent with a page
-// in a batch not sent is not taken.
-func (l *laneShadow) raisePages(ctx context.Context, dahBin, versionBin string, newDAH int64) []bool {
+// every one of its pages took it; a parent with a page in a batch laneBatch did not send is not taken.
+func (l *laneShadow) raisePages(dahBin, versionBin string, newDAH int64) []bool {
 	taken := make([]bool, len(l.pushes))
 
 	// Unknown on a page with no delete height, which the flag turns into no write.
@@ -377,16 +371,7 @@ func (l *laneShadow) raisePages(ctx context.Context, dahBin, versionBin string, 
 	for start := 0; start < len(pageBatch); start += maxPageClearBatch {
 		end := min(start+maxPageClearBatch, len(pageBatch))
 
-		// A cancelled pass sends no further batch; the parents whose pages it holds are not taken.
-		if ctx.Err() != nil {
-			for k := start; k < len(pageBatch); k++ {
-				taken[owner[k]] = false
-			}
-
-			break
-		}
-
-		if err := l.s.batchOperate(pageBatch[start:end]); err != nil {
+		if err := l.laneBatch(l.ctx, pageBatch[start:end], l.s.batchOperate); err != nil {
 			l.s.logger.Errorf("[pruner] lane rule: raising the delete height of %d pagination records failed, their masters judged again next pass: %v", end-start, err)
 		}
 
