@@ -447,8 +447,9 @@ func (s *Store) runSpendPlan(ctx context.Context, q pgx.Tx, p *spendPlan) error 
 		return nil
 	}
 
-	// The DELETE returns each spent row whole; its journal rows go in by COPY below, in this
-	// database transaction, before anything in it reads the journal (classifyPlanMisses).
+	// The DELETE returns what each journal row needs from the spent row; the journal rows go in
+	// by COPY below, in this database transaction, before anything in it reads the journal
+	// (classifyPlanMisses).
 	stmt := spendDeleteSQL
 	if s.laneCoinColumn {
 		stmt = spendDeleteLaneSQL
@@ -467,32 +468,33 @@ func (s *Store) runSpendPlan(ctx context.Context, q pgx.Tx, p *spendPlan) error 
 
 	strict := s.laneStrict()
 
-	journal := make([][]any, 0, len(p.owner))
+	journal := make([]spendJournalRow, 0, len(p.owner))
+
+	// One set of scan targets for every row: pgx copies each value out, so a row keeps its own.
+	var (
+		k            int32
+		satoshis     int64
+		script       []byte
+		hashOverride []byte
+		lanePosition *int64
+		jrow         spendJournalRow
+	)
+
+	dest := []any{&k, &satoshis, &script, &hashOverride}
+	if s.laneCoinColumn {
+		dest = append(dest, &lanePosition)
+	}
+
+	dest = append(dest, &jrow.createdHeight, &jrow.spendableFrom, &jrow.flags, &jrow.minedHeight, &jrow.blockID)
 
 	for rows.Next() {
-		var (
-			k            int32
-			satoshis     int64
-			script       []byte
-			hashOverride []byte
-			lanePosition *int64
-			jrow         spendJournalRow
-		)
-
-		dest := []any{&k, &satoshis, &script, &hashOverride}
-		if s.laneCoinColumn {
-			dest = append(dest, &lanePosition)
-		}
-
-		err := rows.Scan(append(dest, jrow.dest()...)...)
-		if err == nil {
-			journal = append(journal, jrow.copyRow(satoshis, script, hashOverride, lanePosition, s.laneCoinColumn))
-		}
-
-		if err != nil {
+		if err := rows.Scan(dest...); err != nil {
 			rows.Close()
 			return errors.NewStorageError("[utxoset][Spend] scan", err)
 		}
+
+		jrow.k, jrow.satoshis, jrow.script, jrow.hashOverride, jrow.lanePosition = k, satoshis, script, hashOverride, lanePosition
+		journal = append(journal, jrow)
 
 		done[k] = struct{}{}
 
@@ -542,7 +544,7 @@ func (s *Store) runSpendPlan(ctx context.Context, q pgx.Tx, p *spendPlan) error 
 		return errors.NewStorageError("[utxoset][Spend] rows", err)
 	}
 
-	if err := s.copyJournal(ctx, q, journal); err != nil {
+	if err := s.copyJournal(ctx, q, p, journal); err != nil {
 		return err
 	}
 
@@ -560,7 +562,7 @@ func (s *Store) runSpendPlan(ctx context.Context, q pgx.Tx, p *spendPlan) error 
 // copyJournal writes the journal rows of the outputs a spend DELETE took, by COPY. It runs in the
 // DELETE's database transaction, which every caller rolls back on an error, so the outputs and
 // their journal rows still commit together or not at all.
-func (s *Store) copyJournal(ctx context.Context, q pgx.Tx, journal [][]any) error {
+func (s *Store) copyJournal(ctx context.Context, q pgx.Tx, p *spendPlan, journal []spendJournalRow) error {
 	if len(journal) == 0 {
 		return nil
 	}
@@ -576,7 +578,7 @@ func (s *Store) copyJournal(ctx context.Context, q pgx.Tx, journal [][]any) erro
 		cols = spendJournalCopyLaneColumns
 	}
 
-	if _, err := q.CopyFrom(ctx, pgx.Identifier{"spend_journal"}, cols, pgx.CopyFromRows(journal)); err != nil {
+	if _, err := q.CopyFrom(ctx, pgx.Identifier{"spend_journal"}, cols, newJournalCopySource(p, journal, s.laneCoinColumn)); err != nil {
 		return errors.NewStorageError("[utxoset][Spend] journal copy", err)
 	}
 
@@ -776,7 +778,7 @@ func (s *Store) namePlanSpenders(ctx context.Context, q pgx.Tx, p *spendPlan, do
 		}
 
 		// An input THIS statement just took is not a replay of earlier work, it is this
-		// work. The journal row naming this spender is the one the same statement wrote a
+		// work. The journal row naming this spender is the one this spend's COPY wrote a
 		// moment ago, so without this guard the replay branch below reads its own writes,
 		// declares a replay, and clears whatever verdict runSpendPlan reached -- including a
 		// rejected false claim about the UTXO, which is then committed.

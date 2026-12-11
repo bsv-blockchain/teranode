@@ -158,9 +158,10 @@ CREATE TABLE IF NOT EXISTS utxo (
 -- format, so it records WHICH outpoints a block consumed and none of their satoshis or
 -- scripts.
 --
--- The journal row is therefore written in the SAME STATEMENT as the delete, not merely
--- the same transaction -- see spendJournalSQL. It carries every field needed to
--- reconstruct the UTXO row byte-for-byte, including hash_override, because
+-- The journal row is therefore written in the delete's database transaction, by COPY
+-- right after it, so the two commit or roll back together -- see spendJournalSQL. It
+-- carries every field needed to reconstruct the UTXO row byte-for-byte, including
+-- hash_override, because
 -- ReAssignUTXO splices an operator-supplied utxo hash that is NOT derivable from
 -- (txid, vout, satoshis, script); recomputing it on restore would silently reverse a
 -- court-ordered reassignment.

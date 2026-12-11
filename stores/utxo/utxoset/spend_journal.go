@@ -9,6 +9,7 @@ import (
 	subtree "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
+	"github.com/jackc/pgx/v5/pgtype"
 )
 
 // SpendJournalPartitionBlocks is the width of one journal leaf. The pruner drops whole leaves,
@@ -159,9 +160,11 @@ var spendJournalLaneSQL = laneStatement(spendJournalSQL,
 )
 
 // spendDeleteForm is a spend statement without its journal arm: the DELETE alone, returning the
-// caller's columns first and then the journal row's, which runSpendPlan writes by COPY in the same
-// database transaction. The journal's INSERT ... SELECT wrote one heap WAL record per spent output;
-// COPY writes one per page of rows. The rows, and their columns, are the ones the arm inserted.
+// caller's columns and then the journal columns only the deleted row holds. runSpendPlan writes
+// the journal rows by COPY in the same database transaction, taking the rest of each row from the
+// plan: the spent height, spending input and spending txid are the statement's own parameters, and
+// the ukey and txid equal the plan's, which the DELETE matched on. The journal's INSERT ... SELECT
+// wrote one heap WAL record per spent output; COPY writes one per page of rows.
 func spendDeleteForm(stmt string, lanes bool) string {
 	const arm = ",\njournal AS ("
 
@@ -175,8 +178,7 @@ func spendDeleteForm(stmt string, lanes bool) string {
 		out += ", d.lane_position"
 	}
 
-	return out + ",\n       d.spent_height, d.spending_vin, d.created_height, d.spendable_from, d.flags,\n" +
-		"       d.mined_height, d.block_id, d.ukey, d.txid, d.spending_txid\n  FROM del d"
+	return out + ",\n       d.created_height, d.spendable_from, d.flags, d.mined_height, d.block_id\n  FROM del d"
 }
 
 // The DELETE-only forms of spendJournalSQL and spendJournalLaneSQL.
@@ -191,29 +193,73 @@ var (
 	spendJournalCopyLaneColumns = append(append([]string(nil), spendJournalCopyColumns...), "lane_position")
 )
 
-// spendJournalRow is the part of a journal row the DELETE returns after the caller's columns.
+// spendJournalRow is what one journal row needs from its deleted UTXO row; the rest comes from
+// plan row k.
 type spendJournalRow struct {
-	spentHeight, spendingVin, createdHeight, spendableFrom int32
-	flags                                                  int16
-	minedHeight, blockID                                   *int32
-	ukey                                                   [16]byte
-	txid, spendingTxid                                     []byte
+	k                            int32
+	createdHeight, spendableFrom int32
+	flags                        int16
+	minedHeight, blockID         pgtype.Int4
+	satoshis                     int64
+	script, hashOverride         []byte
+	lanePosition                 *int64
 }
 
-func (r *spendJournalRow) dest() []any {
-	return []any{&r.spentHeight, &r.spendingVin, &r.createdHeight, &r.spendableFrom, &r.flags,
-		&r.minedHeight, &r.blockID, &r.ukey, &r.txid, &r.spendingTxid}
+// journalCopySource feeds the journal COPY from the deleted rows and their plan rows, through one
+// reused row, in spendJournalCopyColumns order with the lane column when lanes.
+type journalCopySource struct {
+	p     *spendPlan
+	rows  []spendJournalRow
+	lanes bool
+	next  int
+	row   []any
 }
 
-// copyRow is the journal row in spendJournalCopyColumns order, with the lane column when lanes.
-func (r *spendJournalRow) copyRow(satoshis int64, script, hashOverride []byte, lanePosition *int64, lanes bool) []any {
-	row := []any{r.spentHeight, r.spendingVin, satoshis, r.createdHeight, r.spendableFrom, r.flags,
-		r.minedHeight, r.blockID, r.ukey, r.txid, r.spendingTxid, script, hashOverride}
+func newJournalCopySource(p *spendPlan, rows []spendJournalRow, lanes bool) *journalCopySource {
+	n := len(spendJournalCopyColumns)
 	if lanes {
-		row = append(row, lanePosition)
+		n++
 	}
 
-	return row
+	return &journalCopySource{p: p, rows: rows, lanes: lanes, row: make([]any, n)}
+}
+
+func (j *journalCopySource) Next() bool {
+	j.next++
+
+	return j.next <= len(j.rows)
+}
+
+func (j *journalCopySource) Values() ([]any, error) {
+	r := &j.rows[j.next-1]
+	k := r.k
+
+	j.row[0], j.row[1], j.row[2] = j.p.heights[k], j.p.vins[k], r.satoshis
+	j.row[3], j.row[4], j.row[5] = r.createdHeight, r.spendableFrom, r.flags
+	j.row[6], j.row[7] = journalInt4(r.minedHeight), journalInt4(r.blockID)
+	j.row[8], j.row[9], j.row[10] = j.p.ukeys[k], j.p.txids[k], j.p.spenders[k]
+	j.row[11], j.row[12] = r.script, r.hashOverride
+
+	if j.lanes {
+		j.row[13] = nil
+		if r.lanePosition != nil {
+			j.row[13] = *r.lanePosition
+		}
+	}
+
+	return j.row, nil
+}
+
+func (j *journalCopySource) Err() error { return nil }
+
+// journalInt4 is a nullable int column's COPY value: nil for NULL, else the plain int32, which
+// pgx encodes without reflection.
+func journalInt4(v pgtype.Int4) any {
+	if !v.Valid {
+		return nil
+	}
+
+	return v.Int32
 }
 
 // ensureSpendJournalPartition creates the spend-journal leaf covering height, if absent.
