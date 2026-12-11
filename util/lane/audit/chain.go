@@ -3,6 +3,7 @@ package audit
 import (
 	"context"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
@@ -14,6 +15,23 @@ import (
 type HeaderSource interface {
 	GetBestBlockHeaderUncached(ctx context.Context) (*model.BlockHeader, *model.BlockHeaderMeta, error)
 	GetBlockHeadersByParentLinks(ctx context.Context, blockHash *chainhash.Hash, numberOfHeaders uint64) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error)
+}
+
+// ConversionRowOnly reports that rows are exactly the map row listing lane 255 position 1, the row
+// the conversion's fill writes at genesis for the placeholder it gives a spender with no record.
+func ConversionRowOnly(rows []lane.MapRow) (bool, error) {
+	want, err := lane.BuildMapRows(lane.BackfillLane, roaring64.BitmapOf(lane.BackfillSlotSentinel))
+	if err != nil || len(rows) != len(want) {
+		return false, err
+	}
+
+	for i := range want {
+		if same, sErr := lane.SameRow(rows[i], want[i]); sErr != nil || !same {
+			return false, sErr
+		}
+	}
+
+	return true, nil
 }
 
 // RowSource is the part of the blockchain store the rows check reads.
@@ -132,8 +150,20 @@ func Compare(ctx context.Context, src RowSource, t *Tally, maxSamples int) ([]Sa
 			return samples, errors.NewStorageError("could not read the map rows of block ID %d at height %d", b.ID, b.Height, err)
 		}
 
+		hasRows := len(rows) > 0
+		if hasRows && b.Height == 0 {
+			// A genesis holding only the conversion's placeholder row counts as a genesis without
+			// rows, so blocks without rows above it still count as from before shadow.
+			only, oErr := ConversionRowOnly(rows)
+			if oErr != nil {
+				return samples, oErr
+			}
+
+			hasRows = !only
+		}
+
 		switch {
-		case len(rows) > 0:
+		case hasRows:
 			seenRows = true
 			t.Counts[BlocksWithRows]++
 		case !seenRows && t.chain.FromHeight > 0:

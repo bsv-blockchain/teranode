@@ -121,6 +121,15 @@ const laneAuditPartitionCount = 4096
 // against the record's distinct parents, read from its inputs or its external transaction. It
 // writes nothing. Stop teranode first, so the counts are of one state.
 func AuditLaneCoverage(ctx context.Context, client *uaerospike.Client, namespace, set string, chain *audit.Chain, opts LaneAuditOptions) (*audit.Tally, error) {
+	return auditLaneCoverage(ctx, client, namespace, set, chain, opts, nil)
+}
+
+// laneRecordFill changes a scanned record and returns its bins as it left them, for the audit to
+// tally (FillLaneCoverage).
+type laneRecordFill func(ctx context.Context, rec *aerospike.Record) (aerospike.BinMap, error)
+
+// auditLaneCoverage is AuditLaneCoverage, with each record first handed to fill when it is not nil.
+func auditLaneCoverage(ctx context.Context, client *uaerospike.Client, namespace, set string, chain *audit.Chain, opts LaneAuditOptions, fill laneRecordFill) (*audit.Tally, error) {
 	seen := make(map[int]bool, len(opts.Partitions))
 
 	for _, partition := range opts.Partitions {
@@ -144,7 +153,7 @@ func AuditLaneCoverage(ctx context.Context, client *uaerospike.Client, namespace
 	defer cancel()
 
 	reader := &laneAuditReader{ctx: ctx, client: client, namespace: namespace, set: set, external: opts.External, samples: audit.NewSampler(opts.ParentSamples),
-		policy: opts.ReadPolicy}
+		policy: opts.ReadPolicy, fill: fill}
 
 	jobs := make(chan int)
 
@@ -203,6 +212,8 @@ type laneAuditReader struct {
 	external  LaneAuditBlobs
 	samples   *audit.Sampler
 	policy    *aerospike.BasePolicy // the point reads' policy
+	// fill, when set, changes each record before it is tallied (FillLaneCoverage).
+	fill laneRecordFill
 }
 
 // auditPartition tallies the records of one partition.
@@ -238,6 +249,15 @@ func auditPartition(r *laneAuditReader, chain *audit.Chain, partition int) (*aud
 			}
 
 			scanned++
+
+			if r.fill != nil {
+				bins, err := r.fill(ctx, result.Record)
+				if err != nil {
+					return tally, scanned, errors.NewProcessingError("partition %d", partition, err)
+				}
+
+				result.Record.Bins = bins
+			}
 
 			if err := auditLaneRecord(r, result.Record, tally); err != nil {
 				return tally, scanned, errors.NewProcessingError("partition %d", partition, err)

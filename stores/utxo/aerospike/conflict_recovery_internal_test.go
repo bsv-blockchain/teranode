@@ -3,17 +3,21 @@ package aerospike
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"fmt"
 	"testing"
 	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
+	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/stretchr/testify/require"
 )
 
@@ -248,8 +252,9 @@ func TestConflictRecovery_DamagedRecords(t *testing.T) {
 	require.Nil(t, r, "the record is gone")
 }
 
-// At shadow every spend RestoreConflictSpends writes counts once as not carrying a lane position,
-// across batches; with lane positions off nothing is counted, and a batch that fails counts nothing.
+// At shadow every spend RestoreConflictSpends writes counts once, here as not carrying a lane
+// position, since the spender holds none; with lane positions off nothing is counted, and a batch
+// that fails counts nothing.
 func TestRestoreConflictSpendsCountsEachRestoredSpend(t *testing.T) {
 	// Not parallel: it reads the process-wide lane spend counts, which other tests' spends add to.
 	s, _ := setupStoreForLockTest(t)
@@ -297,4 +302,149 @@ func TestRestoreConflictSpendsCountsEachRestoredSpend(t *testing.T) {
 		require.Error(t, s.RestoreConflictSpends(ctx, spends, 2))
 		require.InDelta(t, missing, laneSpendCount(t, "no"), 0)
 	})
+
+	t.Run("spenders read across chunks each get their own position", func(t *testing.T) {
+		s.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+		s.settings.UtxoStore.SpendBatcherSize = 10
+
+		was, slotWrites := maxBatchKeys, s.laneSlotWrites.Load()
+		maxBatchKeys = 1
+		s.laneSlotWrites.Store(true) // the server stores slot positions, as its probe proves at start
+		t.Cleanup(func() { maxBatchKeys = was; s.laneSlotWrites.Store(slotWrites) })
+
+		require.NoError(t, s.Unspend(ctx, spends))
+
+		// Each output is restored as spent by a spender of its own, each holding its own position.
+		chunked := make([]*utxo.Spend, len(spends))
+		want := make([]uint64, len(spends))
+
+		for i, sp := range spends {
+			spender := bt.NewTx()
+			spender.LockTime = NextUniqueLockTime()
+			spender.Inputs = child.Inputs[:1]
+			spender.Outputs = child.Outputs
+
+			want[i] = lane.Pack(5, uint64(10+i)) //nolint:gosec // small test index
+			_, err := s.Create(ctx, spender, 2, utxo.WithLanePosition(want[i]))
+			require.NoError(t, err)
+
+			data := *sp.SpendingData
+			data.TxID = spender.TxIDChainHash()
+			copied := *sp
+			copied.SpendingData = &data
+			chunked[i] = &copied
+		}
+
+		widest := 0
+		s.batchOperateFn = func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+			widest = max(widest, len(records))
+			return s.client.BatchOperate(policy, records)
+		}
+		t.Cleanup(func() { s.batchOperateFn = nil })
+
+		carried := laneSpendCount(t, "yes")
+		require.NoError(t, s.RestoreConflictSpends(ctx, chunked, 2))
+		require.Equal(t, 1, widest, "no batch may carry more keys than maxBatchKeys")
+		require.InDelta(t, carried+3, laneSpendCount(t, "yes"), 0, "every spend carried its spender's position")
+
+		key, err := aerospike.NewKey(s.namespace, s.setName, spends[0].TxID.CloneBytes())
+		require.NoError(t, err)
+
+		rec, err := s.client.Get(nil, key, fields.SpendingLanePositions.String())
+		require.NoError(t, err)
+
+		slots, ok := rec.Bins[fields.SpendingLanePositions.String()].([]byte)
+		require.True(t, ok)
+		require.GreaterOrEqual(t, len(slots), 8*len(want))
+
+		for i, sp := range chunked {
+			require.Equal(t, want[sp.Vout], binary.LittleEndian.Uint64(slots[8*sp.Vout:]), "output %d", i)
+
+			res, err := s.GetSpend(ctx, sp)
+			require.NoError(t, err)
+			require.Equal(t, sp.SpendingData.TxID, res.SpendingData.TxID)
+		}
+
+		require.NoError(t, s.Unspend(ctx, chunked))
+
+		// A server that does not write slots: the same positions are sent, and none counts as carried.
+		s.laneSlotWrites.Store(false)
+
+		carried, missing := laneSpendCount(t, "yes"), laneSpendCount(t, "no")
+		require.NoError(t, s.RestoreConflictSpends(ctx, chunked, 2))
+		require.InDelta(t, carried, laneSpendCount(t, "yes"), 0)
+		require.InDelta(t, missing+3, laneSpendCount(t, "no"), 0)
+		require.NoError(t, s.Unspend(ctx, chunked))
+	})
+
+	// A restore that cannot read its spenders' positions writes nothing, rather than leave the slots
+	// empty for good; conflict processing retries or rolls back.
+	// A read that fails, one that comes back with neither a record nor a not-found result, and one
+	// that reports every spender not found by its result code, which restores without positions.
+	notFoundByCode := func(records []aerospike.BatchRecordIfc) aerospike.Error {
+		for _, r := range records {
+			rec := r.BatchRec()
+			rec.Record, rec.Err, rec.ResultCode = nil, nil, types.KEY_NOT_FOUND_ERROR
+		}
+
+		return nil
+	}
+
+	for _, tc := range []struct {
+		name string
+		read func(records []aerospike.BatchRecordIfc) aerospike.Error
+		want string // "" when the restore succeeds
+	}{
+		{name: "a failed spender read restores nothing", read: func([]aerospike.BatchRecordIfc) aerospike.Error { return aerospike.ErrNetwork }, want: "lane positions"},
+		{name: "a spender read with no record and no error restores nothing", read: func([]aerospike.BatchRecordIfc) aerospike.Error { return nil }, want: "no record and no error"},
+		{name: "a spender read failing on its record restores nothing", read: func(records []aerospike.BatchRecordIfc) aerospike.Error {
+			for _, r := range records {
+				r.BatchRec().Err = aerospike.ErrTimeout
+			}
+
+			return nil
+		}, want: "reading spender"},
+		{name: "spenders not found by result code are restored without positions", read: notFoundByCode},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+
+			s.batchOperateFn = func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+				if _, isRead := records[0].(*aerospike.BatchRead); isRead {
+					return tc.read(records)
+				}
+
+				return s.client.BatchOperate(policy, records)
+			}
+			t.Cleanup(func() { s.batchOperateFn = nil })
+
+			if tc.want == "" {
+				require.NoError(t, s.RestoreConflictSpends(ctx, spends, 2))
+
+				s.batchOperateFn = nil
+
+				for _, sp := range spends {
+					res, err := s.GetSpend(ctx, sp)
+					require.NoError(t, err)
+					require.NotNil(t, res.SpendingData, "the spend was restored")
+				}
+
+				require.NoError(t, s.Unspend(ctx, spends))
+
+				return
+			}
+
+			require.ErrorContains(t, s.RestoreConflictSpends(ctx, spends, 2), tc.want)
+			// Retried with the read still failing, as conflict processing's rollback retries it.
+			require.ErrorContains(t, s.RestoreConflictSpends(ctx, spends, 2), tc.want)
+
+			s.batchOperateFn = nil
+
+			for _, sp := range spends {
+				res, err := s.GetSpend(ctx, sp)
+				require.NoError(t, err)
+				require.Nil(t, res.SpendingData, "no spend was restored")
+			}
+		})
+	}
 }

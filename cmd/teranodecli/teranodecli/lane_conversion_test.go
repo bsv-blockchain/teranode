@@ -18,6 +18,7 @@ import (
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/settings"
 	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
+	"github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lane/audit"
@@ -71,6 +72,18 @@ func (c *laneConversionHarness) addRows(blockID uint32, position uint64) {
 	rows, err := lane.BuildMapRows(3, roaringOf(position))
 	require.NoError(c.t, err)
 	require.NoError(c.t, c.chain.InsertLaneMapRows(c.ctx, blockID, rows))
+}
+
+// withMarkers counts n spent slots holding the conversion marker on top of what scan counts.
+func withMarkers(scan laneAuditScan, n int64) laneAuditScan {
+	return func(ctx context.Context, chain *audit.Chain) (*audit.Tally, error) {
+		tally, err := scan(ctx, chain)
+		if err == nil && n > 0 {
+			tally.Inc(audit.SlotConversionMarker, n)
+		}
+
+		return tally, err
+	}
 }
 
 // scan finds the covered records, then each extra record.
@@ -250,6 +263,7 @@ func TestRunLaneConversionRefusesWithoutWriting(t *testing.T) {
 	cases := []struct {
 		name     string
 		extra    func(first uint32) []audit.Record
+		markers  int64
 		failRead bool
 		dryRun   bool
 		wantErr  string
@@ -263,7 +277,7 @@ func TestRunLaneConversionRefusesWithoutWriting(t *testing.T) {
 		{name: "a missing parent copy", extra: func(uint32) []audit.Record {
 			return []audit.Record{{Kind: "test", Own: lane.Pack(3, 7), Parents: audit.ParentsMissing}}
 		},
-			wantErr: "numbered or filled", wantOut: "gap: " + string(audit.ParentsMissing)},
+			wantErr: "numbered or filled", wantOut: "gap: " + string(audit.ParentsMissing) + ": 1\n  what to do: parent copies the fill left missing"},
 		{name: "a seeded record", extra: func(uint32) []audit.Record {
 			return []audit.Record{{Kind: "test", Own: lane.Pack(3, 8), BlockIDs: []uint32{0}, Parents: audit.ParentsPresent}}
 		},
@@ -272,6 +286,8 @@ func TestRunLaneConversionRefusesWithoutWriting(t *testing.T) {
 			return []audit.Record{{Kind: "test", Own: lane.Pack(lane.BackfillLane, 2), Parents: audit.ParentsPresent}}
 		},
 			wantErr: "numbered or filled", wantOut: "only a numbering conversion assigns"},
+		{name: "a conversion marker with no genesis row", markers: 2,
+			wantErr: "numbered or filled", wantOut: "gap: " + string(slotMarkerWithoutRow) + ": 2"},
 		// Position 9 is in no row of the first block, so the record is a fault.
 		{name: "a fault", extra: func(first uint32) []audit.Record {
 			return []audit.Record{{Kind: "test", Own: lane.Pack(3, 9), BlockIDs: []uint32{first}, Parents: audit.ParentsPresent}}
@@ -281,7 +297,7 @@ func TestRunLaneConversionRefusesWithoutWriting(t *testing.T) {
 		{name: "a failed read and a gap", failRead: true, extra: func(first uint32) []audit.Record {
 			return []audit.Record{{Kind: "test", Own: lane.None, BlockIDs: []uint32{first}, Parents: audit.ParentsPresent}}
 		},
-			wantErr: "this build cannot do, and 1 reads failed", wantOut: "gap: " + string(audit.OwnNone)},
+			wantErr: "this run did not do, and 1 reads failed", wantOut: "gap: " + string(audit.OwnNone)},
 	}
 
 	for _, tc := range cases {
@@ -293,10 +309,11 @@ func TestRunLaneConversionRefusesWithoutWriting(t *testing.T) {
 				extra = tc.extra(c.first)
 			}
 
-			scan := c.scan(extra...)
+			scan := withMarkers(c.scan(extra...), tc.markers)
 			if tc.failRead {
+				marked := scan
 				scan = func(ctx context.Context, chain *audit.Chain) (*audit.Tally, error) {
-					tally, err := c.scan(extra...)(ctx, chain)
+					tally, err := marked(ctx, chain)
 					tally.ReadFailed(audit.PageMasterUnread, errors.NewStorageError("read timed out"))
 
 					return tally, err
@@ -602,7 +619,7 @@ func TestLaneConversionIsDispatched(t *testing.T) {
 func TestLaneConversionExecuteChecksItsFlags(t *testing.T) {
 	fs := flag.NewFlagSet(laneConversionCommand, flag.ContinueOnError)
 	f := registerLaneConversionFlags(fs)
-	execute := laneConversionExecute(ulogger.TestLogger{}, nil, f, &bytes.Buffer{})
+	execute := laneConversionExecute(ulogger.TestLogger{}, &settings.Settings{}, f, &bytes.Buffer{})
 
 	require.ErrorContains(t, execute([]string{"x"}), "takes no arguments")
 	require.ErrorContains(t, execute(nil), "needs --manifest")
@@ -646,7 +663,8 @@ func TestLaneConversionExecuteChecksItsFlags(t *testing.T) {
 
 	var out bytes.Buffer
 
-	execute = laneConversionExecute(ulogger.TestLogger{}, nil, f, &out)
+	// No UTXO store configured: the conversion's scan is the audit's scan picked above.
+	execute = laneConversionExecute(ulogger.TestLogger{}, &settings.Settings{}, f, &out)
 
 	require.NoError(t, fs.Parse([]string{"--reopen=false", "--dry-run", "--manifest", filepath.Join(c.dir, "m")}))
 	require.NoError(t, execute(nil), out.String())
@@ -660,6 +678,166 @@ func TestLaneConversionExecuteChecksItsFlags(t *testing.T) {
 	require.NoError(t, execute(nil), out.String())
 	require.Contains(t, out.String(), "dry run: would record conversion segment 2")
 	require.Len(t, c.segments(), 1)
+}
+
+// The genesis row for lane 255 position 1 is written once, a repeat writes nothing, and a store
+// holding it still completes: genesis, holding only that row, counts as the one block without rows.
+func TestBackfillSentinelRow(t *testing.T) {
+	c := newLaneConversionHarness(t)
+
+	walked, _, err := audit.WalkMainChain(c.ctx, c.chain, 0)
+	require.NoError(t, err)
+
+	write := backfillSentinelRow(c.chain, walked)
+	require.NoError(t, write(c.ctx))
+	require.NoError(t, write(c.ctx), "a repeat writes the same row")
+
+	rows, err := c.chain.LaneMapRows(c.ctx, walked.Blocks[0].ID)
+	require.NoError(t, err)
+	require.Len(t, rows, 1)
+	require.Equal(t, lane.BackfillLane, rows[0].Lane)
+	require.Equal(t, lane.BackfillSlotSentinel, rows[0].First)
+	require.Equal(t, lane.BackfillSlotSentinel, rows[0].Last)
+
+	// Slots holding the marker the row covers complete.
+	out, err := c.run(c.chain, withMarkers(c.scan(), 2), "manifest", false)
+	require.NoError(t, err, out)
+	require.True(t, c.finished())
+
+	err = backfillSentinelRow(c.chain, &audit.Chain{Blocks: []audit.Block{{ID: 9, Height: 5}}, FromHeight: 5})(c.ctx)
+	require.ErrorContains(t, err, "did not start at genesis")
+}
+
+// fakeFiller records the fill's options and hands back a tally.
+type fakeFiller struct {
+	opts   aerospike.LaneFillOptions
+	closed bool
+}
+
+func (f *fakeFiller) FillLaneCoverage(ctx context.Context, chain *audit.Chain, opts aerospike.LaneFillOptions) (*audit.Tally, *aerospike.LaneFillReport, error) {
+	f.opts = opts
+
+	if err := opts.SentinelRow(ctx); err != nil {
+		return nil, nil, err
+	}
+
+	return audit.NewTally(chain), &aerospike.LaneFillReport{DryRun: opts.DryRun, Counts: map[aerospike.LaneFillCount]int64{aerospike.FillSlotSentinel: 1}}, nil
+}
+
+func (f *fakeFiller) Close(context.Context) error {
+	f.closed = true
+	return nil
+}
+
+// On Aerospike the conversion's scan is the fill over every partition, dry or not as the flag
+// says, writing its genesis row through the blockchain store; on utxoset it only reads.
+func TestLaneConversionScanFor(t *testing.T) {
+	c := newLaneConversionHarness(t)
+
+	walked, _, err := audit.WalkMainChain(c.ctx, c.chain, 0)
+	require.NoError(t, err)
+
+	filler := &fakeFiller{}
+	was := openLaneCoverageFiller
+	openLaneCoverageFiller = func(context.Context, ulogger.Logger, *settings.Settings, *url.URL) (laneCoverageFiller, error) {
+		return filler, nil
+	}
+	t.Cleanup(func() { openLaneCoverageFiller = was })
+
+	tSettings := *c.settings
+	tSettings.UtxoStore.UtxoStore = &url.URL{Scheme: "aerospike", Host: "localhost:3000", Path: "/test", RawQuery: "set=utxo"}
+
+	f := registerLaneConversionFlags(flag.NewFlagSet(laneConversionCommand, flag.ContinueOnError))
+	*f.dryRun = true
+	*f.workers, *f.parentSamples = 7, 13
+
+	scan, release, err := laneConversionScanFor(c.ctx, ulogger.TestLogger{}, &tSettings, f, func(string) {})
+	require.NoError(t, err)
+	release()
+
+	tally, report, err := scan(c.ctx, walked, c.chain)
+	require.NoError(t, err)
+	require.NotNil(t, tally)
+	require.True(t, filler.opts.DryRun)
+	require.Len(t, filler.opts.Partitions, 4096)
+	require.Equal(t, []int{7, 13}, []int{filler.opts.Workers, filler.opts.ParentSamples})
+	require.True(t, filler.closed)
+
+	var out bytes.Buffer
+	require.NoError(t, report.Write(&out))
+	require.Equal(t, "fill (dry run, nothing written): "+string(aerospike.FillSlotSentinel)+": 1\n", out.String())
+
+	rows, err := c.chain.LaneMapRows(c.ctx, walked.Blocks[0].ID)
+	require.NoError(t, err)
+	require.Len(t, rows, 1, "the row went to the blockchain store the scan was given")
+
+	*f.workers = laneAuditMaxWorkers + 1
+	_, _, err = laneConversionScanFor(c.ctx, ulogger.TestLogger{}, &tSettings, f, func(string) {})
+	require.ErrorContains(t, err, "exceeds the maximum")
+
+	tSettings.UtxoStore.UtxoStore = &url.URL{Scheme: "sqlite"}
+	_, _, err = laneConversionScanFor(c.ctx, ulogger.TestLogger{}, &tSettings, f, func(string) {})
+	require.ErrorContains(t, err, "not sqlite")
+}
+
+// A dry run whose fill would write the genesis row audits genesis as holding it, as a real run
+// leaves it, and writes nothing; a real run's report changes nothing.
+func TestConversionScanThenListsTheDryRunGenesisRow(t *testing.T) {
+	c := newLaneConversionHarness(t)
+
+	walked, _, err := audit.WalkMainChain(c.ctx, c.chain, 0)
+	require.NoError(t, err)
+
+	genesis := walked.Blocks[0].ID
+
+	for _, dryRun := range []bool{true, false} {
+		src := &dryRunRows{laneConversionChain: c.chain}
+		scan := func(_ context.Context, chain *audit.Chain, _ laneMapRowInserter) (*audit.Tally, *aerospike.LaneFillReport, error) {
+			return audit.NewTally(chain), &aerospike.LaneFillReport{DryRun: dryRun, Counts: map[aerospike.LaneFillCount]int64{aerospike.FillSlotSentinel: 1}}, nil
+		}
+
+		var out bytes.Buffer
+
+		stopped := false
+		tally, err := conversionScanThen(scan, c.chain, src, func() { stopped = true }, &out)(c.ctx, walked)
+		require.NoError(t, err)
+		require.True(t, stopped)
+		require.Contains(t, out.String(), string(aerospike.FillSlotSentinel))
+
+		_, err = audit.Compare(c.ctx, src, tally, 0)
+		require.NoError(t, err)
+
+		held, err := holdsSentinelRow(c.ctx, src, genesis)
+		require.NoError(t, err)
+		require.Equal(t, dryRun, held, "a dry run reads genesis as holding the row a run would write")
+
+		// Genesis holding only the placeholder's row counts as a genesis without rows.
+		require.Equal(t, int64(2), tally.Counts[audit.BlocksWithRows])
+		require.Equal(t, int64(1), tally.Counts[audit.BlocksBefore])
+
+		stored, err := c.chain.LaneMapRows(c.ctx, genesis)
+		require.NoError(t, err)
+		require.Empty(t, stored, "nothing was written")
+	}
+
+	// Genesis holding another row: the dry run refuses, as a run's insert would be refused.
+	c.addRows(genesis, 9)
+
+	dryScan := func(_ context.Context, chain *audit.Chain, _ laneMapRowInserter) (*audit.Tally, *aerospike.LaneFillReport, error) {
+		return audit.NewTally(chain), &aerospike.LaneFillReport{DryRun: true, Counts: map[aerospike.LaneFillCount]int64{aerospike.FillSlotSentinel: 1}}, nil
+	}
+
+	_, err = conversionScanThen(dryScan, c.chain, &dryRunRows{laneConversionChain: c.chain}, func() {}, &bytes.Buffer{})(c.ctx, walked)
+	require.ErrorContains(t, err, "already holds lane map rows other than")
+
+	// The same row a real run wrote earlier fits.
+	c2 := newLaneConversionHarness(t)
+	walked2, _, err := audit.WalkMainChain(c2.ctx, c2.chain, 0)
+	require.NoError(t, err)
+	require.NoError(t, backfillSentinelRow(c2.chain, walked2)(c2.ctx))
+
+	_, err = conversionScanThen(dryScan, c2.chain, &dryRunRows{laneConversionChain: c2.chain}, func() {}, &bytes.Buffer{})(c2.ctx, walked2)
+	require.NoError(t, err)
 }
 
 // noCloseChain keeps the harness's store open when the command closes it.

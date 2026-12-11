@@ -30,6 +30,8 @@ func TestAdoptedLanePosition(t *testing.T) {
 		{name: "three positions", spends: []*Spend{held(other), held(third), fresh()}, want: other, rewrites: []uint64{third, proposed}, indexes: []int{1, 2}},
 		{name: "an empty first slot takes no part", spends: []*Spend{held(lane.None), held(other)}, want: other},
 		{name: "a checkpoint marker takes no part", spends: []*Spend{held(lane.CheckpointSpender), fresh()}, want: proposed},
+		{name: "the conversion's placeholder takes no part and is rewritten", spends: []*Spend{held(lane.Pack(lane.BackfillLane, lane.BackfillSlotSentinel)), fresh()},
+			want: proposed, rewrites: []uint64{lane.Pack(lane.BackfillLane, lane.BackfillSlotSentinel)}, indexes: []int{0}},
 		{name: "no spends", want: proposed},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

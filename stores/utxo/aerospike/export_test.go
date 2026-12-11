@@ -5,7 +5,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
@@ -207,6 +209,58 @@ func (s *Store) ExternalParentOutputsForTest(ctx context.Context, hash chainhash
 	}
 
 	return outputs.tx(), nil
+}
+
+// SetSentinelRowTimeout lowers how long the fill waits for its genesis row, and returns the restore.
+func SetSentinelRowTimeout(d time.Duration) (restore func()) {
+	was := sentinelRowTimeout
+	sentinelRowTimeout = d
+
+	return func() { sentinelRowTimeout = was }
+}
+
+// SetMaxBatchKeys lowers the most keys one batch of the fill sends, and returns the restore.
+func SetMaxBatchKeys(n int) (restore func()) {
+	old := maxBatchKeys
+	maxBatchKeys = n
+
+	return func() { maxBatchKeys = old }
+}
+
+// WrapBatchOperateForTest has every batch the store sends pass through wrap after the server
+// answered it, and returns the restore.
+func (s *Store) WrapBatchOperateForTest(wrap func(records []aerospike.BatchRecordIfc)) (restore func()) {
+	s.batchOperateFn = func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+		err := s.client.BatchOperate(policy, records)
+		wrap(records)
+
+		return err
+	}
+
+	return func() { s.batchOperateFn = nil }
+}
+
+// LaneAuditBins are the bins the conversion's scan reads of each record.
+var LaneAuditBins = laneAuditBins
+
+// FillLaneRecordForTest runs the conversion's fill on one record as rec holds it, read with
+// LaneAuditBins, and returns what the fill counted.
+func (s *Store) FillLaneRecordForTest(ctx context.Context, rec *aerospike.Record, sentinelRow func(context.Context) error) (map[LaneFillCount]int64, error) {
+	return s.FillLaneRecordsForTest(ctx, []*aerospike.Record{rec}, sentinelRow)
+}
+
+// FillLaneRecordsForTest runs the conversion's fill on several records with one run's state, as a
+// scan does, and returns what it counted.
+func (s *Store) FillLaneRecordsForTest(ctx context.Context, recs []*aerospike.Record, sentinelRow func(context.Context) error) (map[LaneFillCount]int64, error) {
+	f := &laneFill{s: s, opts: LaneFillOptions{SentinelRow: sentinelRow}, report: &LaneFillReport{Counts: map[LaneFillCount]int64{}}}
+
+	for _, rec := range recs {
+		if _, err := f.record(ctx, rec); err != nil {
+			return nil, err
+		}
+	}
+
+	return f.report.Counts, nil
 }
 
 // LaneAuditWorkerCount exposes laneAuditWorkerCount, whose result no scan makes observable.

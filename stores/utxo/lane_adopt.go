@@ -70,11 +70,17 @@ type RecordLaneReader interface {
 	ReadRecordLanes(ctx context.Context, txid *chainhash.Hash) (position uint64, owed []uint32, err error)
 }
 
+// conversionPlaceholder is the position the conversion's fill writes in a spent slot whose spender has
+// no record.
+var conversionPlaceholder = lane.Pack(lane.BackfillLane, lane.BackfillSlotSentinel)
+
 // AdoptedLanePosition applies the first-input rule to one transaction's spends, which carried
 // proposed. A spend that wrote its slot holds proposed; one that repeated an earlier spend holds
 // what its store answered (Spend.SlotLaneHeld). The transaction's position is the first input's
 // slot position that is a real position (lane.Valid): an empty slot, or the checkpoint marker,
-// written before lane positions or by quick validation, takes no part. With none, it is proposed.
+// written before lane positions or by quick validation, takes no part. Neither does the conversion's
+// placeholder (lane 255 position 1), which no record carries; a slot holding it is rewritten. With
+// none, it is proposed.
 // rewrites are the other slots holding a real position that differs; nil on the happy path, where
 // no spend was a repeat.
 func AdoptedLanePosition(spends []*Spend, proposed uint64) (adopted uint64, rewrites []SlotLaneRewrite) {
@@ -103,7 +109,7 @@ func AdoptedLanePosition(spends []*Spend, proposed uint64) (adopted uint64, rewr
 	adopted = proposed
 
 	for _, sp := range spends {
-		if sp != nil && lane.Valid(slot(sp)) {
+		if sp != nil && lane.Valid(slot(sp)) && slot(sp) != conversionPlaceholder {
 			adopted = slot(sp)
 
 			break

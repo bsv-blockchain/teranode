@@ -465,27 +465,14 @@ func TestAuditLaneCoverageRefusesBadPartitions(t *testing.T) {
 }
 
 // A store written at shadow by its own creates, spends and mined step needs nothing numbered, so an
-// empty segment may complete it. A conflict restore unspends and spends again without the
-// spender's position, which leaves the slot empty and blocks completion.
+// empty segment may complete it. A spend made without the spender's position, as one at off is,
+// leaves the slot empty and blocks completion.
 func TestAuditLaneCoverageOfAStoreSyncedAtShadow(t *testing.T) {
-	tSettings := test.CreateBaseTestSettings(t)
-	client, _, ctx, cleanup, sharedURL := initAerospikeWithURL(t, tSettings, ulogger.TestLogger{}, nil)
-	t.Cleanup(cleanup)
-
-	set := fmt.Sprintf("lanecomplete%d", time.Now().UnixNano()%1_000_000_000)
-
-	storeURL := *sharedURL
-	query := storeURL.Query()
-	query.Set("set", set)
-	storeURL.RawQuery = query.Encode()
-
-	store, err := teranode_aerospike.New(ctx, ulogger.TestLogger{}, tSettings, &storeURL)
-	require.NoError(t, err)
-	store.SetExternalStore(memory.New())
-	store.LeaveSharedClientOpenOnClose()
+	client, store, ctx, storeURL := initAerospikeOnOwnSet(t, test.CreateBaseTestSettings(t))
+	set := store.GetName()
 
 	parent := laneParent(t, 61, 2)
-	_, err = store.Create(ctx, parent, 100, utxo.WithLanePosition(lane.Pack(3, 5)), utxo.WithParentLanePositions([]uint64{lane.Pack(2, 1)}))
+	_, err := store.Create(ctx, parent, 100, utxo.WithLanePosition(lane.Pack(3, 5)), utxo.WithParentLanePositions([]uint64{lane.Pack(2, 1)}))
 	require.NoError(t, err)
 
 	child := laneChild(t, parent, 0, 1)
@@ -503,7 +490,7 @@ func TestAuditLaneCoverageOfAStoreSyncedAtShadow(t *testing.T) {
 		partitions[i] = i
 	}
 
-	namespace, _, err := teranode_aerospike.LaneAuditTarget(&storeURL)
+	namespace, _, err := teranode_aerospike.LaneAuditTarget(storeURL)
 	require.NoError(t, err)
 
 	gaps := func() (*audit.Tally, []audit.Gap) {
@@ -526,7 +513,7 @@ func TestAuditLaneCoverageOfAStoreSyncedAtShadow(t *testing.T) {
 	require.Equal(t, int64(2), tally.Counts[audit.SlotPosition], "both spent slots hold the spender's position")
 	require.Equal(t, int64(2), tally.Counts[audit.CoverCovered])
 
-	// The conflict restore: unspend, then spend again without the spender's position.
+	// Unspend, then spend again without the spender's position.
 	require.NoError(t, store.Unspend(ctx, spends))
 	_, err = store.Spend(ctx, child, 101)
 	require.NoError(t, err)

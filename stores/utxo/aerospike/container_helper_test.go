@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/go-batcher/v2/completion"
@@ -189,6 +190,27 @@ func initAerospikeWithURL(t *testing.T, settings *settings.Settings, logger ulog
 	server := teranode_aerospike.AcquireSharedTestServer(t, aerospikeContainerImage, "", settings.UtxoStore.UtxoBatchSize)
 
 	return openStore(t, server.Host, server.Port, true, settings, logger, nil)
+}
+
+// initAerospikeOnOwnSet is a store on the shared server in a set of the test's own, with an
+// in-memory external store, for a test that scans every partition of its set.
+func initAerospikeOnOwnSet(t *testing.T, tSettings *settings.Settings) (*uaerospike.Client, *teranode_aerospike.Store, context.Context, *url.URL) {
+	t.Helper()
+
+	client, _, ctx, cleanup, sharedURL := initAerospikeWithURL(t, tSettings, ulogger.TestLogger{}, nil)
+	t.Cleanup(cleanup)
+
+	storeURL := *sharedURL
+	query := storeURL.Query()
+	query.Set("set", fmt.Sprintf("ownset%d", time.Now().UnixNano()%1_000_000_000))
+	storeURL.RawQuery = query.Encode()
+
+	store, err := teranode_aerospike.New(ctx, ulogger.TestLogger{}, tSettings, &storeURL)
+	require.NoError(t, err)
+	store.SetExternalStore(memory.New())
+	store.LeaveSharedClientOpenOnClose()
+
+	return client, store, ctx, &storeURL
 }
 
 // startOwnAerospikeServer gives the test a server of its own (see AcquireOwnTestServer).
