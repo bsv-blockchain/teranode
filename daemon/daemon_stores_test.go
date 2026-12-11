@@ -396,8 +396,9 @@ func TestGetUtxoStoreClosesTheStoreWhenTheSourceFails(t *testing.T) {
 	require.NotNil(t, store)
 }
 
-// At shadow the process asks whether the conversion has finished and records the answer, so lane
-// input is strict only once it has; a failed read stops the start and closes the store; off asks nothing.
+// At shadow the process asks whether the conversion has finished and is strict only once it has; a
+// failed read stops the start. At off a process that creates records asks too and refuses once the
+// conversion is complete; one that takes no lease asks nothing.
 func TestGetUtxoStoreDecidesStrictLaneInput(t *testing.T) {
 	ctx := context.Background()
 

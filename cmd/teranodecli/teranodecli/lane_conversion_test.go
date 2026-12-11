@@ -135,6 +135,10 @@ func TestRunLaneReopen(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, c.finished())
 
+	out, err = c.reopen("first.manifest", false)
+	require.ErrorContains(t, err, "give a new --manifest path", out)
+	require.Len(t, c.segments(), 1, "a reopen never records from a manifest written for another segment")
+
 	out, err = c.reopen("reopen.manifest", true)
 	require.NoError(t, err)
 	require.Contains(t, out, "dry run")
