@@ -308,26 +308,100 @@ func FollowRecordLanePosition(ctx context.Context, store any, spends []*Spend, p
 	return moveSlotLanePositions(ctx, store, spends, position, position)
 }
 
+// followRecordRounds bounds how often followRecordLanePositionAsRead moves the slots again after
+// the record changed position under it.
+const followRecordRounds = 3
+
 // followRecordLanePositionAsRead moves the slots of spends, which carried proposed, to the position
 // txid's record holds now. A call that lost its record to another actor uses it: the record may
 // have been rolled back and written again at another position, and the record's position wins. It
 // sends nothing for a record that is gone or holds no position, or on a store that cannot read one.
+//
+// The read and the rewrite are two operations, so after a rewrite it reads the record again and,
+// when the record holds another position by then, moves the slots to that one.
 func followRecordLanePositionAsRead(ctx context.Context, store any, txid *chainhash.Hash, spends []*Spend, proposed uint64) error {
 	reader, ok := store.(RecordLaneReader)
 	if !ok {
 		return nil
 	}
 
-	position, _, err := reader.ReadRecordLanes(ctx, txid)
+	read := func() (uint64, error) {
+		position, _, err := reader.ReadRecordLanes(ctx, txid)
+		if err != nil {
+			if errors.Is(err, errors.ErrTxNotFound) {
+				return lane.None, nil
+			}
+
+			return lane.None, errors.NewStorageError("[followRecordLanePositionAsRead] reading %s's lane position", txid, err)
+		}
+
+		return position, nil
+	}
+
+	position, err := read()
 	if err != nil {
-		if errors.Is(err, errors.ErrTxNotFound) {
+		return err
+	}
+
+	rewrites := AppendSlotLaneRewrites(nil, spends, proposed, position)
+
+	for round := 1; len(rewrites) > 0; round++ {
+		if err = SendSlotLaneRewrites(ctx, store, rewrites); err != nil {
+			return err
+		}
+
+		now, readErr := read()
+		if readErr != nil {
+			return readErr
+		}
+
+		if now == position || !lane.Valid(now) {
 			return nil
 		}
 
-		return errors.NewStorageError("[followRecordLanePositionAsRead] reading %s's lane position", txid, err)
+		if round == followRecordRounds {
+			return errors.NewStorageError("[followRecordLanePositionAsRead] the record of %s changed its lane position in each of %d rounds", txid, followRecordRounds)
+		}
+
+		rewrites = make([]SlotLaneRewrite, 0, len(spends))
+
+		for _, sp := range spends {
+			if sp == nil || (sp.SlotLaneHeld && !lane.Valid(sp.SlotLanePosition)) || (!sp.SlotLaneHeld && !lane.Valid(proposed)) {
+				continue
+			}
+
+			rewrites = append(rewrites, SlotLaneRewrite{Spend: sp, From: position, To: now})
+		}
+
+		position = now
 	}
 
-	return moveSlotLanePositions(ctx, store, spends, proposed, position)
+	return nil
+}
+
+// recordLanePosition returns the position txid's record holds, read through the stores that store
+// wraps. It is lane.None when the record holds none, is gone or cannot be read, and when no store
+// reads one.
+func recordLanePosition(ctx context.Context, store any, txid *chainhash.Hash) uint64 {
+	for store != nil {
+		if reader, ok := store.(RecordLaneReader); ok {
+			position, _, err := reader.ReadRecordLanes(ctx, txid)
+			if err != nil {
+				return lane.None
+			}
+
+			return position
+		}
+
+		wrapper, ok := store.(Unwrapper)
+		if !ok {
+			break
+		}
+
+		store = wrapper.Unwrap()
+	}
+
+	return lane.None
 }
 
 // What a same-spender repeat's reply said about its slot (CountLaneSlotRepeats).

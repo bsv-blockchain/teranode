@@ -15,6 +15,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/require"
 )
@@ -389,6 +390,10 @@ type waitBoundedStore struct {
 
 func (b *waitBoundedStore) SpendWaitTimeout() time.Duration { return b.wait }
 
+func (b *waitBoundedStore) ReadRecordLanes(context.Context, *chainhash.Hash) (uint64, []uint32, error) {
+	return lane.Pack(4, 4), nil, nil
+}
+
 // TestTxMetaCache_SpendWaitTimeout_ComesFromTheWrappedStore pins that a create-first rollback sees
 // the spend wait of the store behind the cache, and zero, which selects the shared default, when
 // that store names none.
@@ -410,6 +415,10 @@ func TestTxMetaCache_SpendWaitTimeout_ComesFromTheWrappedStore(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, 45*time.Second, bounded.SpendWaitTimeout())
 
+	position, _, err := bounded.ReadRecordLanes(ctx, &chainhash.Hash{1})
+	require.NoError(t, err)
+	require.Equal(t, lane.Pack(4, 4), position, "a roll-forward through the cache reads the position of the record")
+
 	// spendLeaseStore embeds the utxo.Store interface, which has no SpendWaitTimeout.
 	c, err = NewTxMetaCache(ctx, settings.NewSettings(), logger, &spendLeaseStore{Store: underlying}, Unallocated)
 	require.NoError(t, err)
@@ -417,6 +426,10 @@ func TestTxMetaCache_SpendWaitTimeout_ComesFromTheWrappedStore(t *testing.T) {
 	unbounded, ok := c.(*TxMetaCache)
 	require.True(t, ok)
 	require.Equal(t, time.Duration(0), unbounded.SpendWaitTimeout())
+
+	position, _, err = unbounded.ReadRecordLanes(ctx, &chainhash.Hash{1})
+	require.NoError(t, err)
+	require.Equal(t, lane.None, position)
 }
 
 // finalizeAnswerStore decorates a REAL utxo.Store and scripts FinalizeTransaction.

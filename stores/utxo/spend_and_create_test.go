@@ -1683,11 +1683,17 @@ type laneSpenderStore struct {
 	laneSequentialStore
 	laneSpendCalls int
 	laneSpendPos   uint64
+	// afterLaneSpend runs when the lane spend has returned.
+	afterLaneSpend func()
 }
 
 func (l *laneSpenderStore) SpendWithLanePosition(_ context.Context, _ *bt.Tx, _ uint32, position uint64, _ IgnoreFlags) ([]*Spend, error) {
 	l.laneSpendCalls++
 	l.laneSpendPos = position
+
+	if l.afterLaneSpend != nil {
+		defer l.afterLaneSpend()
+	}
 
 	return l.spends, l.spendErr
 }
@@ -4384,25 +4390,67 @@ func TestEndConflictingKeepsAFinalizeDeadlineOutOfItsError(t *testing.T) {
 	}
 }
 
-// A spend-only call that completes the tentative record of a crashed create-first attempt names
-// that record's lane position, so its re-spend records the position in each parent's slot. The Lua
-// spend writes no slot on the idempotent branch, so a re-spend that carried none would leave the
-// slots of the inputs the attempt already spent empty for good.
-func TestCompleteCreatingBySpendCarriesTheRecordsLanePosition(t *testing.T) {
-	position := lane.Pack(7, 3)
+// positionedRollForwarder is a fakeRollForwarder whose record holds a lane position.
+type positionedRollForwarder struct {
+	*fakeRollForwarder
+	position uint64
+}
 
-	f := &laneSpenderStore{}
-	f.existing = meta.Data{Creating: true, Attempt: []byte("attempt"), LanePosition: position}
-	f.spends = []*Spend{{}, {}}
+func (p positionedRollForwarder) ReadRecordLanes(context.Context, *chainhash.Hash) (uint64, []uint32, error) {
+	return p.position, nil, nil
+}
 
-	_, spends, err := SequentialSpendAndCreate(context.Background(), ulogger.TestLogger{}, f, scriptedTwoInputTx(t), 100, false,
-		WithSpendOnly(), withCompleteCreating(), WithLanePosition(position))
-	require.NoError(t, err)
-	require.NotNil(t, spends)
+// Every roll-forward re-spends at the position the record holds and moves a slot that another spend
+// of the transaction wrote first. The Lua spend writes a slot once, so a re-spend that carried no
+// position would leave a fresh slot empty for good, and no later actor holds these spends.
+func TestRollForwardCarriesTheRecordsLanePosition(t *testing.T) {
+	position, other := lane.Pack(7, 3), lane.Pack(2, 2)
+	tx := scriptedTwoInputTx(t)
 
-	require.Equal(t, 1, f.laneSpendCalls, "the roll-forward re-spend carries the position")
-	require.Equal(t, position, f.laneSpendPos, "and it is the position of the record it completes")
-	require.Zero(t, f.spendCalls, "the plain spend records no slot")
+	for name, tc := range map[string]struct {
+		createFirst bool
+		createErr   error
+		opts        []CreateOption
+	}{
+		"a spend-only call that completes the record": {opts: []CreateOption{WithSpendOnly(), withCompleteCreating()}},
+		"a spend-first create that finds the record":  {createErr: errors.NewTxExistsError("exists")},
+		"a create-first create that finds the record": {createFirst: true, createErr: errors.NewTxExistsError("exists")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			repeat := &Spend{SlotLaneHeld: true, SlotLanePosition: other, SpendingData: spend.NewSpendingData(&chainhash.Hash{9}, 0)}
+			fresh := &Spend{SpendingData: spend.NewSpendingData(&chainhash.Hash{9}, 1)}
+
+			a := &adoptingStore{}
+			a.spends = []*Spend{repeat, fresh}
+			a.createErr = tc.createErr
+			a.existing = meta.Data{Creating: true, Attempt: []byte("attempt")}
+			a.recordPosition = position
+
+			_, _, _ = SequentialSpendAndCreate(context.Background(), ulogger.TestLogger{}, a, tx, 100, tc.createFirst, tc.opts...)
+
+			require.Equal(t, 1, a.finalizeCalls, "the record is completed")
+			require.Equal(t, position, a.laneSpendPos, "the re-spend carries the position of the record")
+			require.Equal(t, [][]SlotLaneRewrite{{{Spend: repeat, From: other, To: position}}}, a.rewrites, "the slot another spend wrote follows the record")
+		})
+	}
+
+	t.Run("a roll-forward through the store reads the position when the caller names none", func(t *testing.T) {
+		f := positionedRollForwarder{fakeRollForwarder: &fakeRollForwarder{spends: []*Spend{{}, {}}}, position: position}
+
+		_, _, err := RollForwardCreating(context.Background(), ulogger.TestLogger{}, f, tx, []byte{1}, 100)
+		require.NoError(t, err)
+		require.Equal(t, position, f.lastOpts.LanePosition)
+
+		_, _, err = RollForwardCreating(context.Background(), ulogger.TestLogger{}, f, tx, []byte{1}, 100, WithLanePosition(other))
+		require.NoError(t, err)
+		require.Equal(t, other, f.lastOpts.LanePosition, "a position the caller read with the record stays")
+
+		plain := &fakeRollForwarder{spends: []*Spend{{}, {}}}
+
+		_, _, err = RollForwardCreating(context.Background(), ulogger.TestLogger{}, plain, tx, []byte{1}, 100)
+		require.NoError(t, err)
+		require.Equal(t, lane.None, plain.lastOpts.LanePosition, "a store that keeps no position names none")
+	})
 }
 
 // RollForwardCreating replaces a finalize failure that reached its own bound for the reason
@@ -4446,6 +4494,10 @@ type adoptingStore struct {
 	rewrittenTo    []uint64
 	rewriteErr     error
 	recordPosition uint64
+	// recordPositions is popped once per ReadRecordLanes call; recordPosition applies when exhausted.
+	recordPositions []uint64
+	// rewriteCtxErrs is the state of the context each rewrite ran under.
+	rewriteCtxErrs []error
 	// recordOwed is the slot moves the record lists as owed, which ReadRecordLanes answers.
 	recordOwed []uint32
 	reads      int
@@ -4462,10 +4514,11 @@ func (a *adoptingStore) Create(ctx context.Context, tx *bt.Tx, blockHeight uint3
 	return a.fakeSequentialStore.Create(ctx, tx, blockHeight, opts...)
 }
 
-func (a *adoptingStore) RewriteSlotLanePositions(_ context.Context, rewrites []SlotLaneRewrite) error {
+func (a *adoptingStore) RewriteSlotLanePositions(ctx context.Context, rewrites []SlotLaneRewrite) error {
 	a.calls = append(a.calls, "rewrite")
 	a.rewrites = append(a.rewrites, rewrites)
 	a.rewrittenTo = append(a.rewrittenTo, rewrites[0].To)
+	a.rewriteCtxErrs = append(a.rewriteCtxErrs, ctx.Err())
 
 	return a.rewriteErr
 }
@@ -4473,6 +4526,14 @@ func (a *adoptingStore) RewriteSlotLanePositions(_ context.Context, rewrites []S
 func (a *adoptingStore) ReadRecordLanes(context.Context, *chainhash.Hash) (uint64, []uint32, error) {
 	a.calls = append(a.calls, "read")
 	a.reads++
+
+	if len(a.recordPositions) > 0 {
+		position := a.recordPositions[0]
+		a.recordPositions = a.recordPositions[1:]
+
+		return position, a.recordOwed, nil
+	}
+
 	return a.recordPosition, a.recordOwed, nil
 }
 
@@ -4626,55 +4687,76 @@ func TestSequentialSpendAndCreateAdoptsTheFirstInputsLanePosition(t *testing.T) 
 
 		// Only this call holds the spend that answered the slot, so it moves the slot too on an exit
 		// that leaves the record unfinished or finished by another actor. The record may have changed
-		// hands by then, so every slot follows the position the record holds now.
+		// hands by then, so every slot follows the position the record holds now, and the record is
+		// read again after a rewrite. The caller's context has ended in every row.
 		locked := errors.NewTxLockedError("parent locked")
+		elsewhere := lane.Pack(6, 6)
+		toProposed := func(lost, _ *Spend) [][]SlotLaneRewrite {
+			return [][]SlotLaneRewrite{{{Spend: lost, From: other, To: proposed}}}
+		}
 
 		for name, tc := range map[string]struct {
 			finalizeErr error
 			spendErr    error
 			declined    bool
-			record      uint64
+			beginErr    error
+			records     []uint64
+			reads       int
 			want        func(lost, wrote *Spend) [][]SlotLaneRewrite
 		}{
-			"another actor finalized": {finalizeErr: MarkAlreadyFinal(errors.NewTxExistsError("already final")), record: proposed,
-				want: func(lost, _ *Spend) [][]SlotLaneRewrite {
-					return [][]SlotLaneRewrite{{{Spend: lost, From: other, To: proposed}}}
-				}},
-			"the finalize failed": {finalizeErr: errors.NewStorageError("down"), record: proposed,
-				want: func(lost, _ *Spend) [][]SlotLaneRewrite {
-					return [][]SlotLaneRewrite{{{Spend: lost, From: other, To: proposed}}}
-				}},
-			"an input waits for its parent": {spendErr: locked, record: proposed,
-				want: func(lost, _ *Spend) [][]SlotLaneRewrite {
-					return [][]SlotLaneRewrite{{{Spend: lost, From: other, To: proposed}}}
-				}},
-			"a rollback that does not begin": {spendErr: errors.NewUtxoSpentError(chainhash.Hash{1}, 0, chainhash.Hash{2}, nil), declined: true, record: proposed,
-				want: func(lost, _ *Spend) [][]SlotLaneRewrite {
-					return [][]SlotLaneRewrite{{{Spend: lost, From: other, To: proposed}}}
-				}},
-			"the record was written again at another position": {finalizeErr: MarkAlreadyFinal(errors.NewTxExistsError("already final")), record: record,
+			"another actor finalized":       {finalizeErr: MarkAlreadyFinal(errors.NewTxExistsError("already final")), records: []uint64{proposed}, reads: 2, want: toProposed},
+			"the finalize failed":           {finalizeErr: errors.NewStorageError("down"), records: []uint64{proposed}, reads: 2, want: toProposed},
+			"an input waits for its parent": {spendErr: locked, records: []uint64{proposed}, reads: 2, want: toProposed},
+			"a rollback that does not begin": {spendErr: errors.NewUtxoSpentError(chainhash.Hash{1}, 0, chainhash.Hash{2}, nil), declined: true,
+				records: []uint64{proposed}, reads: 2, want: toProposed},
+			"a rollback whose claim fails": {spendErr: errors.NewUtxoSpentError(chainhash.Hash{1}, 0, chainhash.Hash{2}, nil),
+				beginErr: errors.NewStorageError("begin boom"), records: []uint64{proposed}, reads: 2, want: toProposed},
+			"the record was written again at another position": {finalizeErr: MarkAlreadyFinal(errors.NewTxExistsError("already final")), records: []uint64{record}, reads: 2,
 				want: func(lost, wrote *Spend) [][]SlotLaneRewrite {
 					return [][]SlotLaneRewrite{{{Spend: lost, From: other, To: record}, {Spend: wrote, From: proposed, To: record}}}
 				}},
-			"the record holds no position": {finalizeErr: errors.NewTxNotFoundError("rolling back"), record: lane.None,
+			"the record was written again while the slots moved": {finalizeErr: MarkAlreadyFinal(errors.NewTxExistsError("already final")),
+				records: []uint64{record, elsewhere}, reads: 3,
+				want: func(lost, wrote *Spend) [][]SlotLaneRewrite {
+					return [][]SlotLaneRewrite{
+						{{Spend: lost, From: other, To: record}, {Spend: wrote, From: proposed, To: record}},
+						{{Spend: lost, From: record, To: elsewhere}, {Spend: wrote, From: record, To: elsewhere}},
+					}
+				}},
+			"the record was rolled back while the slots moved": {finalizeErr: MarkAlreadyFinal(errors.NewTxExistsError("already final")),
+				records: []uint64{record, lane.None}, reads: 2,
+				want: func(lost, wrote *Spend) [][]SlotLaneRewrite {
+					return [][]SlotLaneRewrite{{{Spend: lost, From: other, To: record}, {Spend: wrote, From: proposed, To: record}}}
+				}},
+			"the record holds no position": {finalizeErr: errors.NewTxNotFoundError("rolling back"), records: []uint64{lane.None}, reads: 1,
 				want: func(_, _ *Spend) [][]SlotLaneRewrite { return nil }},
 		} {
 			lost, wrote := held(other), fresh()
 			c := newStore(t, lost, wrote)
 			c.createMeta = &meta.Data{Creating: true}
 			c.finalizeErr = tc.finalizeErr
-			c.recordPosition = tc.record
+			c.recordPositions = tc.records[:len(tc.records)-1]
+			c.recordPosition = tc.records[len(tc.records)-1]
 
 			if tc.spendErr != nil {
 				wrote.Err = tc.spendErr
 				c.spendErr = tc.spendErr
 				c.beginDeclined = tc.declined
+				c.beginErr = tc.beginErr
 			}
 
-			_, _, err = SequentialSpendAndCreate(context.Background(), ulogger.TestLogger{}, c, tx, 100, true)
+			ended, cancel := context.WithCancel(context.Background())
+			c.afterLaneSpend = cancel
+
+			_, _, err = SequentialSpendAndCreate(ended, ulogger.TestLogger{}, c, tx, 100, true)
 			require.Error(t, err, name)
-			require.Equal(t, 1, c.reads, name)
+			require.Error(t, ended.Err(), name)
+			require.Equal(t, tc.reads, c.reads, name)
 			require.Equal(t, tc.want(lost, wrote), c.rewrites, name)
+
+			for _, ctxErr := range c.rewriteCtxErrs {
+				require.NoError(t, ctxErr, name)
+			}
 		}
 	})
 

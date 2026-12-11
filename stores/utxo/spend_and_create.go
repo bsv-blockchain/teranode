@@ -790,13 +790,59 @@ func completeCreatingBySpend(ctx context.Context, logger ulogger.Logger, s Seque
 	// the Lua spend takes the idempotent branch for an input this attempt already spent, and
 	// writes no slot there, so a re-spend that carried no position would leave those slots empty
 	// for good.
-	spends, _, err = rollForwardCreating(ctx, logger, s, tx, existing.Attempt, func(rfCtx context.Context) ([]*Spend, error) {
-		rfSpends, _, rfErr := spendWithPosition(rfCtx, s, tx, blockHeight, spender, flags)
+	respend := &recordRespend{s: s, tx: tx, blockHeight: blockHeight, flags: flags, fallback: spender}
 
-		return rfSpends, rfErr
-	})
+	spends, _, err = rollForwardCreating(ctx, logger, s, tx, existing.Attempt, respend.spend)
+	if err == nil {
+		respend.follow(ctx, logger)
+	}
 
 	return spends, true, err
+}
+
+// recordRespend is the re-spend of a roll-forward by a call that holds the store. It carries the
+// position the record holds, so a slot it writes gets that position, and follow then moves a slot
+// that another spend of the transaction wrote first. A re-spend that carried no position would
+// leave a fresh slot empty for good, and the roll-forward is the last actor that holds the spends.
+type recordRespend struct {
+	s           SequentialStore
+	tx          *bt.Tx
+	blockHeight uint32
+	flags       IgnoreFlags
+	// fallback is the position the spend carries when the record holds none.
+	fallback uint64
+
+	position  uint64
+	laneSpend bool
+	spends    []*Spend
+}
+
+func (r *recordRespend) spend(ctx context.Context) ([]*Spend, error) {
+	r.position = recordLanePosition(ctx, r.s, r.tx.TxIDChainHash())
+	if r.position == lane.None {
+		r.position = r.fallback
+	}
+
+	var err error
+
+	r.spends, r.laneSpend, err = spendWithPosition(ctx, r.s, r.tx, r.blockHeight, r.position, r.flags)
+
+	return r.spends, err
+}
+
+// follow runs after a roll-forward that returned no error, so the record is final. It runs under
+// a context of its own, as the finalize before it does: the caller's may have ended by then.
+func (r *recordRespend) follow(ctx context.Context, logger ulogger.Logger) {
+	if !r.laneSpend {
+		return
+	}
+
+	fCtx, cancel := rollbackContext(ctx, r.s)
+	defer cancel()
+
+	if err := followRecordLanePositionAsRead(fCtx, r.s, r.tx.TxIDChainHash(), r.spends, r.position); err != nil {
+		logger.Warnf("[SpendAndCreate][%s] roll-forward: slot lane positions not moved to the record's: %v", r.tx.TxIDChainHash(), err)
+	}
 }
 
 // spendWithPosition spends the inputs of tx, recording the spender's lane position in each parent's
@@ -989,12 +1035,14 @@ func (r *rollbackInTheWay) resolve(ctx context.Context, logger ulogger.Logger, s
 // a record that is still creating as a stored transaction. The spends of this call stay in place in
 // every case: they are the spends of the record.
 func (r *rollbackInTheWay) rollForward(ctx context.Context, logger ulogger.Logger, s SequentialStore, tx *bt.Tx, blockHeight uint32, ignoreFlags IgnoreFlags, attempt []byte, spends []*Spend, existsErr error) error {
-	_, completed, err := rollForwardCreating(ctx, logger, s, tx, attempt, func(rfCtx context.Context) ([]*Spend, error) {
-		return s.Spend(rfCtx, tx, blockHeight, ignoreFlags)
-	})
+	respend := &recordRespend{s: s, tx: tx, blockHeight: blockHeight, flags: ignoreFlags, fallback: lane.None}
+
+	_, completed, err := rollForwardCreating(ctx, logger, s, tx, attempt, respend.spend)
 	if err != nil {
 		return err
 	}
+
+	respend.follow(ctx, logger)
 
 	if !completed {
 		return existsErr
@@ -1730,14 +1778,16 @@ func sequentialCreateFirst(ctx context.Context, logger ulogger.Logger, s Sequent
 			return nil, nil, errors.NewStorageError("SpendAndCreate create-first: tx %s is rolling back; retry after it completes", hash.String())
 		}
 
-		spends, completed, rfErr := rollForwardCreating(ctx, logger, s, tx, existing.Attempt, func(rfCtx context.Context) ([]*Spend, error) {
-			return s.Spend(rfCtx, tx, blockHeight, ignoreFlags)
-		})
+		respend := &recordRespend{s: s, tx: tx, blockHeight: blockHeight, flags: ignoreFlags, fallback: lane.None}
+
+		spends, completed, rfErr := rollForwardCreating(ctx, logger, s, tx, existing.Attempt, respend.spend)
 		exists()
 
 		if rfErr != nil {
 			return nil, spends, rfErr
 		}
+
+		respend.follow(ctx, logger)
 
 		if !completed {
 			// Another actor finalized the record after the read above: an ordinary duplicate.
@@ -1759,17 +1809,22 @@ func sequentialCreateFirst(ctx context.Context, logger ulogger.Logger, s Sequent
 	// slot that a spend-first attempt of this transaction, or another validator, spent first holds
 	// that attempt's proposal, and only this call holds the spends that answered it. On an exit
 	// where the record may no longer be this call's, the slots follow the position it holds now.
-	// It runs after the finalize or the release of the lease, so it never holds the lease.
+	// It runs after the finalize or the release of the lease, so it never holds the lease, and under
+	// a context of its own, as the finalize does: the caller's may have ended by then, and nothing
+	// else moves these slots.
 	followRecord := func(own bool) {
 		if !laneSpend {
 			return
 		}
 
+		fCtx, cancelFollow := rollbackContext(ctx, s)
+		defer cancelFollow()
+
 		var followErr error
 		if own {
-			followErr = FollowRecordLanePosition(ctx, s, spends, spender)
+			followErr = FollowRecordLanePosition(fCtx, s, spends, spender)
 		} else {
-			followErr = followRecordLanePositionAsRead(ctx, s, hash, spends, spender)
+			followErr = followRecordLanePositionAsRead(fCtx, s, hash, spends, spender)
 		}
 
 		if followErr != nil {
@@ -1799,6 +1854,11 @@ func sequentialCreateFirst(ctx context.Context, logger ulogger.Logger, s Sequent
 
 		ended, rollbackErr := rollBackCreating(WithReversalCallHeight(ctx, blockHeight), logger, s, tx, md.Attempt)
 		if rollbackErr != nil {
+			// A claim that failed leaves the record creating with the spends in place. After a
+			// step that failed later the spends are reversed, and the rewrite finds no slot of
+			// this spender.
+			followRecord(false)
+
 			return nil, spends, errors.NewProcessingError("SpendAndCreate: error reversing utxo spends: %v", rollbackErr, err)
 		}
 
@@ -2066,6 +2126,19 @@ type CreatingRollForwarder interface {
 func RollForwardCreating(ctx context.Context, logger ulogger.Logger, s CreatingRollForwarder, tx *bt.Tx, attempt []byte, blockHeight uint32, opts ...CreateOption) (spends []*Spend, completed bool, err error) {
 	if !tx.IsExtended() && !tx.IsCoinbase() {
 		opts = append(opts[:len(opts):len(opts)], WithSkipUTXOHashCheck(true))
+	}
+
+	// The re-spend carries the position the record holds, as recordRespend does: the spend-only
+	// call then writes it into a fresh slot and moves a slot that holds another.
+	named := &CreateOptions{}
+	for _, opt := range opts {
+		opt(named)
+	}
+
+	if named.LanePosition == lane.None {
+		if position := recordLanePosition(ctx, s, tx.TxIDChainHash()); position != lane.None {
+			opts = append(opts[:len(opts):len(opts)], WithLanePosition(position))
+		}
 	}
 
 	return rollForwardCreating(ctx, logger, s, tx, attempt, func(rfCtx context.Context) ([]*Spend, error) {

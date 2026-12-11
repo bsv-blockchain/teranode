@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	teranodeaerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
@@ -267,5 +268,59 @@ func TestCreateFirstLane_TheFinalizeReadsNoMasterWithoutAPositionSource(t *testi
 	for page := uint32(1); page <= 2; page++ {
 		_, ok := recordBins(t, client, store, hash, page, fields.LanePosition)[fields.LanePosition.String()]
 		require.Falsef(t, ok, "page %d carries no position", page)
+	}
+}
+
+// A roll-forward by an actor that has no position of its own re-spends at the position of the record
+// it completes. The Lua spend writes a slot once, so a re-spend without one leaves the slot empty.
+func TestCreateFirstLane_ARollForwardWritesTheRecordsPositionInTheParentsSlot(t *testing.T) {
+	for name, rollForward := range map[string]func(t *testing.T, store *teranodeaerospike.Store, child *bt.Tx, attempt []byte){
+		"the setMined pre-flight": func(t *testing.T, store *teranodeaerospike.Store, child *bt.Tx, _ []byte) {
+			_, err := store.SetMinedMulti(context.Background(), []*chainhash.Hash{child.TxIDChainHash()}, utxo.MinedBlockInfo{
+				BlockID: 1, BlockHeight: 101, SubtreeIdx: 0, OnLongestChain: true,
+			})
+			require.NoError(t, err)
+		},
+		"a caller that names no position": func(t *testing.T, store *teranodeaerospike.Store, child *bt.Tx, attempt []byte) {
+			_, completed, err := utxo.RollForwardCreating(context.Background(), ulogger.NewErrorTestLogger(t), store, child, attempt, 101, utxo.WithIgnoreLocked(true))
+			require.NoError(t, err)
+			require.True(t, completed)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+
+			logger := ulogger.NewErrorTestLogger(t)
+			tSettings := test.CreateBaseTestSettings(t)
+			tSettings.UtxoStore.UseCreateFirstOrder = true
+
+			client, store, _, deferFn := initAerospike(t, tSettings, logger)
+			t.Cleanup(deferFn)
+			cleanDB(t, client)
+
+			store.SetLanePositionSource(tests.NewReturningLanePositions(lane.Pack(216, 1), lane.Pack(216, 2)))
+			t.Cleanup(func() { store.SetLanePositionSource(nil) })
+
+			parent := laneParent(t, 41, 1)
+			_, err := store.Create(ctx, parent, 100)
+			require.NoError(t, err)
+
+			child := laneChild(t, parent, 0)
+			md, err := store.Create(ctx, child, 101, utxo.WithCreating(true))
+			require.NoError(t, err)
+			require.True(t, lane.Valid(md.LanePosition), "precondition: the tentative record holds a position")
+
+			_, ok := recordBin(t, client, store, parent, 0, fields.SpendingLanePositions)
+			require.False(t, ok, "precondition: the attempt stopped before its spends")
+
+			rollForward(t, store, child, md.Attempt)
+
+			_, creating := recordBin(t, client, store, child, 0, fields.Creating)
+			require.False(t, creating, "the record is final")
+
+			v, ok := recordBin(t, client, store, parent, 0, fields.SpendingLanePositions)
+			require.True(t, ok)
+			require.Equal(t, []uint64{md.LanePosition}, slotLanes(t, v))
+		})
 	}
 }
