@@ -9,6 +9,7 @@
   import * as api from '$internal/api'
   import i18n from '$internal/i18n'
   import {
+    alertSignedTime,
     alertTypeLabel,
     alertTypeTone,
     formatAlertTime,
@@ -107,7 +108,7 @@
           </thead>
           <tbody>
             {#each alerts as a (a.sequence_number)}
-              {@const signed = formatAlertTime(a.timestamp)}
+              {@const signed = alertSignedTime(a)}
               {@const received = formatAlertTime(a.received_at)}
               <tr
                 class="row"

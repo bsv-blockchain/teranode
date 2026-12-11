@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { alertTypeLabel, alertTypeTone, formatAlertTime } from './alerts'
+import { alertSignedTime, alertTypeLabel, alertTypeTone, formatAlertTime } from './alerts'
 
 describe('alertTypeLabel', () => {
   it.each([
@@ -41,5 +41,20 @@ describe('formatAlertTime', () => {
 
   it('returns a dash for an unparseable time', () => {
     expect(formatAlertTime('not a time')).toEqual({ local: '-', utc: '' })
+  })
+})
+
+describe('alertSignedTime', () => {
+  it('returns a dash for the genesis alert', () => {
+    expect(alertSignedTime({ sequence_number: 0, timestamp: '2923-11-01T01:01:01Z' })).toEqual({
+      local: '-',
+      utc: '',
+    })
+  })
+
+  it('formats the time of any later alert', () => {
+    expect(alertSignedTime({ sequence_number: 1, timestamp: '2023-11-14T22:13:20Z' }).utc).toBe(
+      '2023-11-14 22:13:20 UTC',
+    )
   })
 })

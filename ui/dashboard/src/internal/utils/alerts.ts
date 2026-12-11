@@ -56,3 +56,12 @@ export function formatAlertTime(iso: string | null): { local: string; utc: strin
 
   return { local: d.toLocaleString(), utc }
 }
+
+// The genesis alert (sequence 0) is created locally with a placeholder time hard-coded
+// in go-alert-system (year 2923), so it has no meaningful alert time to show.
+export function alertSignedTime(alert: Pick<AlertItem, 'sequence_number' | 'timestamp'>): {
+  local: string
+  utc: string
+} {
+  return formatAlertTime(alert.sequence_number === 0 ? null : alert.timestamp)
+}
