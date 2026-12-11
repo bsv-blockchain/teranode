@@ -44,12 +44,24 @@ func (s *Store) GetConflictingChildren(ctx context.Context, hash chainhash.Hash)
 // conflicting with those outputs spent. Setting the flag on one settles it instead
 // (SettleUnfinished), which gives its spends back before it stamps the delete height.
 func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, setValue bool) ([]*utxo.Spend, []chainhash.Hash, error) {
+	return s.setConflicting(ctx, txHashes, setValue, 1)
+}
+
+// conflictingMarkAttempts is how many times SetConflicting reads and marks a record that another writer
+// deletes and creates again, unfinished, between its read and its mark.
+const conflictingMarkAttempts = 3
+
+// setConflicting is SetConflicting's attempt number attempt. The mark of a record read without the
+// creating bin, or settled, is filtered on the record still having no creating bin, so one deleted and
+// created again unfinished meanwhile is not marked without its settle; it is read and marked again.
+func (s *Store) setConflicting(ctx context.Context, txHashes []chainhash.Hash, setValue bool, attempt int) ([]*utxo.Spend, []chainhash.Hash, error) {
 	var (
 		batchRecords   = make([]aerospike.BatchRecordIfc, 0, len(txHashes))
 		batchTxHashes  = make([]*chainhash.Hash, 0, len(txHashes))
 		batchUDFPolicy = aerospike.NewBatchUDFPolicy()
 		txs            = make([]*bt.Tx, len(txHashes))
 		creating       = make([]bool, len(txHashes))
+		heldByCreate   = make([]bool, len(txHashes))
 		g, gCtx        = errgroup.WithContext(ctx)
 	)
 
@@ -108,7 +120,12 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, s
 			}
 
 			// Another kind of create holding the bin (ErrTxCreating) is marked as before.
-			if _, err := s.SettleUnfinished(ctx, tx, txHashes[idx], s.GetBlockHeight()); err != nil && !errors.Is(err, errors.ErrTxCreating) {
+			_, err := s.SettleUnfinished(ctx, tx, txHashes[idx], s.GetBlockHeight())
+
+			switch {
+			case errors.Is(err, errors.ErrTxCreating):
+				heldByCreate[idx] = true
+			case err != nil:
 				return nil, nil, err
 			}
 		}
@@ -117,7 +134,10 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, s
 	affectedParentSpends := make([]*utxo.Spend, 0, len(txHashes))
 	spendingTxHashes := make([]chainhash.Hash, 0, len(txHashes))
 
-	for _, tx := range txs {
+	markPolicy := aerospike.NewBatchUDFPolicy()
+	markPolicy.FilterExpression = aerospike.ExpNot(aerospike.ExpBinExists(fields.Creating.String()))
+
+	for idx, tx := range txs {
 		// first make sure the parents have been updated that this transaction is conflicting
 		// if this fails, the transaction will not be marked as conflicting and the function will return an error
 		if err := s.updateParentConflictingChildren(tx); err != nil {
@@ -131,9 +151,14 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, s
 
 		batchTxHashes = append(batchTxHashes, tx.TxIDChainHash())
 
+		policy := batchUDFPolicy
+		if setValue && !heldByCreate[idx] {
+			policy = markPolicy
+		}
+
 		// set the conflicting flag using a lua script in the batch
 		batchRecords = append(batchRecords, s.teranodeBatchRecord(
-			batchUDFPolicy, LuaPackage, key, subOpSetConflicting, "setConflicting",
+			policy, LuaPackage, key, subOpSetConflicting, "setConflicting",
 			setValue,
 			int(s.GetBlockHeight()),
 			s.settings.GetUtxoStoreSpentDeleteRetention(),
@@ -184,6 +209,10 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, s
 		}
 	}
 
+	if s.conflictingBeforeMark != nil {
+		s.conflictingBeforeMark()
+	}
+
 	if err := s.batchOperate(util.GetAerospikeBatchPolicy(s.settings), batchRecords); err != nil {
 		return nil, nil, errors.NewProcessingError("could not batch write conflicting flag", err)
 	}
@@ -192,7 +221,28 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, s
 		return nil, nil, err
 	}
 
-	return affectedParentSpends, spendingTxHashes, nil
+	var changed []chainhash.Hash
+
+	for i, record := range batchRecords {
+		if batchRec := record.BatchRec(); batchRec != nil && isFilteredOut(batchRec.Err) {
+			changed = append(changed, *batchTxHashes[i])
+		}
+	}
+
+	if len(changed) == 0 {
+		return affectedParentSpends, spendingTxHashes, nil
+	}
+
+	if attempt == conflictingMarkAttempts {
+		return nil, nil, errors.NewProcessingError("[SetConflicting] %d records were created again unfinished before each of %d marks, first %s", len(changed), conflictingMarkAttempts, changed[0])
+	}
+
+	moreSpends, moreSpenders, err := s.setConflicting(ctx, changed, setValue, attempt+1)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	return append(affectedParentSpends, moreSpends...), append(spendingTxHashes, moreSpenders...), nil
 }
 
 // propagateConflictingDAHSignals brings the child pages of each record in line with the master's

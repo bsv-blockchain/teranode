@@ -3303,6 +3303,51 @@ func TestNettedListWriteCarriesOnAReleaseItFinds(t *testing.T) {
 	})
 }
 
+// A record SetConflicting read finished, which is deleted and created again unfinished with its spend
+// landed before the mark, is settled, giving its spend back, rather than marked while it holds it.
+func TestSetConflictingSettlesARecordCreatedAgainBeforeItsMark(t *testing.T) {
+	client, store := newNettedStore(t)
+	ctx := context.Background()
+
+	const height = 1800
+
+	a := nettedOutside(t, 0x7d100720)
+	_, _, err := store.SpendAndCreate(ctx, a, height-1, utxostore.WithCreateOnly())
+	require.NoError(t, err)
+
+	tx := nettedSpendOutput(t, a, 0)
+	_, _, err = store.SpendAndCreate(ctx, tx, height)
+	require.NoError(t, err)
+
+	key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), tx.TxIDChainHash()[:])
+	require.NoError(t, err)
+
+	var recreateErr error
+
+	store.SetConflictingBeforeMarkForTest(func() {
+		store.SetConflictingBeforeMarkForTest(nil)
+
+		if _, delErr := client.Delete(nil, key); delErr != nil {
+			recreateErr = delErr
+
+			return
+		}
+
+		if _, recreateErr = store.CreateUnfinished(ctx, tx, height); recreateErr != nil {
+			return
+		}
+
+		_, recreateErr = store.SpendInputs(ctx, tx, height, lane.None, []bool{true}, utxostore.IgnoreFlags{IgnoreLocked: true})
+	})
+
+	_, _, err = store.SetConflicting(ctx, []chainhash.Hash{*tx.TxIDChainHash()}, true)
+	require.NoError(t, err)
+	require.NoError(t, recreateErr)
+
+	require.False(t, readRaw(t, client, store, tx.TxIDChainHash()).Creating, "the record was marked without its settle")
+	requireUnspent(t, store, a, 0)
+}
+
 // On the level path a record the first wave found, and a release deleted before its level, is written
 // again at its level with the list's lane position, so that position is held and not counted burned.
 func TestNettedLevelPathHoldsTheLanePositionOfARecreatedRecord(t *testing.T) {

@@ -134,6 +134,12 @@ func (s *Store) SetSettleAfterStepForTest(f func(step int) bool) {
 	s.settleAfterStep = f
 }
 
+// SetConflictingBeforeMarkForTest installs the hook SetConflicting runs between its reads and its batch
+// mark, and clears it when given nil.
+func (s *Store) SetConflictingBeforeMarkForTest(f func()) {
+	s.conflictingBeforeMark = f
+}
+
 // SetFoundFinishBeforeReadForTest installs the hook FinishFoundUnfinished runs between a finish that
 // answered ErrTxConflicting and its read of the record, and clears it when given nil.
 func (s *Store) SetFoundFinishBeforeReadForTest(f func()) {

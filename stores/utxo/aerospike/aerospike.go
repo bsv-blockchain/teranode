@@ -354,6 +354,10 @@ type Store struct {
 	// answers true.
 	settleAfterStep func(step int) bool
 
+	// conflictingBeforeMark is a test-only hook that SetConflicting runs between its reads (and settles)
+	// and its batch mark; nil outside tests.
+	conflictingBeforeMark func()
+
 	// foundFinishBeforeRead is a test-only hook that FinishFoundUnfinished runs between a finish that
 	// answered ErrTxConflicting and its read of the record; nil outside tests.
 	foundFinishBeforeRead func()
