@@ -106,8 +106,8 @@ func TestCreateBatchReportsATransactionTheStoreAlreadyHolds(t *testing.T) {
 }
 
 // TestCreateBatchWritesItsNewRowsByCopy pins why the create path uses COPY: a heap insert record per
-// row is what capped the store's WAL, and COPY writes one per page. On each schema a batch's
-// identity, body and UTXO rows must reach the WAL as multi-inserts, with no row-by-row insert.
+// row is what capped the store's WAL, and COPY writes one per page. On each schema a batch's new
+// rows must reach the WAL as multi-inserts, even beside a transaction the store already holds.
 func TestCreateBatchWritesItsNewRowsByCopy(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -132,28 +132,37 @@ func TestCreateBatchWritesItsNewRowsByCopy(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			s, ctx := tc.open(t)
 
-			txs := make([]*bt.Tx, 0, 64)
+			known := mkTx(t, 2, 9_999)
+			for _, r := range runCreateBatch(t, s, 100, known) {
+				require.NoError(t, r.err)
+			}
+
+			txs := make([]*bt.Tx, 0, 65)
 			for i := range 64 {
 				txs = append(txs, mkTx(t, 2, uint64(10_000+i))) //nolint:gosec // a small test index
 			}
+
+			txs = append(txs, known)
 
 			var res []createResult
 
 			got := heapInserts(t, s, ctx, func() { res = runCreateBatch(t, s, 100, txs...) },
 				"tx_ident", "tx_body", "utxo")
 
-			for _, r := range res {
+			for _, r := range res[:64] {
 				require.NoError(t, r.err)
 			}
+
+			require.True(t, errors.Is(res[64].err, errors.ErrTxExists), "the stored transaction, got %v", res[64].err)
 
 			for table, n := range got {
 				require.Zero(t, n.row, "%s rows were written one record per row", table)
 				require.Positive(t, n.multi, "%s rows were not written by multi-insert", table)
 			}
 
-			require.Equal(t, 64, countRows(t, s, ctx, "tx_ident"))
-			require.Equal(t, 64, countRows(t, s, ctx, "tx_body"))
-			require.Equal(t, 128, countRows(t, s, ctx, "utxo"))
+			require.Equal(t, 65, countRows(t, s, ctx, "tx_ident"))
+			require.Equal(t, 65, countRows(t, s, ctx, "tx_body"))
+			require.Equal(t, 130, countRows(t, s, ctx, "utxo"))
 		})
 	}
 }

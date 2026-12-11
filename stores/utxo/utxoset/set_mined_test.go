@@ -541,6 +541,15 @@ func TestSetMinedMultiWritesContainmentRowsByCopy(t *testing.T) {
 
 			info := utxo.MinedBlockInfo{BlockID: 77, BlockHeight: 1_000_001, SubtreeIdx: 3, OnLongestChain: true}
 
+			ids := make([][]byte, 0, len(hashes))
+			for _, h := range hashes {
+				ids = append(ids, h[:])
+			}
+
+			var copies atomic.Int64
+
+			s.beforeMinedCopy = func(int) { copies.Add(1) }
+
 			got := heapInserts(t, s, ctx, func() {
 				_, err := s.SetMinedMulti(ctx, hashes, info)
 				require.NoError(t, err)
@@ -548,6 +557,7 @@ func TestSetMinedMultiWritesContainmentRowsByCopy(t *testing.T) {
 
 			require.Zero(t, got["tx_mined"].row, "containment rows were written one record per row")
 			require.Positive(t, got["tx_mined"].multi, "containment rows were not written by multi-insert")
+			require.EqualValues(t, len(leafGroups(ids)), copies.Load(), "one COPY per leaf group under the production cap")
 			require.Equal(t, 64, countRows(t, s, ctx, "tx_mined"))
 		})
 	}
