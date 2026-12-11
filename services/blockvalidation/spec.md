@@ -370,9 +370,9 @@ On success it returns `ok = true` with a message of the form `Block <summary> is
 
 **BV-CATCHUP-011.** A catchup whose fork depth is strictly greater than `CoinbaseMaturity` MUST be rejected. This is a local safety policy, not consensus: bitcoin-sv has no maximum reorg depth and follows the valid chain with most work. A rejected deeper chain with more work than the local tip MUST be surfaced to the operator (log and metric), who can act on it through the invalidate / reconsider tools. BV-CATCHUP-011 takes precedence over BV-CATCHUP-012.
 
-**BV-CATCHUP-012.** Let T = `blockvalidation_secret_mining_threshold` (default `CoinbaseMaturity − 1`). When local best height > T and fork depth > T, and the cumulative work of the ancestor plus every offered header after it does not exceed the local tip's chainwork, the catchup MUST be rejected and the peer reported for secret mining. An offered chain with more work MUST be followed. A header window that ends on its hardcoded checkpoint (BV-CATCHUP-006) is exempt: the checkpoint proves the chain, and the window stops short of the announced block.
+**BV-CATCHUP-012.** Let T = `blockvalidation_secret_mining_threshold` (default `CoinbaseMaturity − 1`). When local best height > T and fork depth > T, and the cumulative work of the ancestor plus every offered header after it does not exceed the local tip's chainwork, the catchup MUST be rejected and the peer reported for secret mining. An offered chain with more work MUST be followed. A header window that ends on its hardcoded checkpoint (BV-CATCHUP-006) is exempt: the checkpoint proves the chain up to that height, which may be below the announced block.
 
-**BV-CATCHUP-013.** When fork depth > 0, the service SHALL clear `mined_set` on the local blocks above the common ancestor and emit `BlockMinedUnset` for each, except when the header window ends on its hardcoded checkpoint (BV-CATCHUP-006) and the offered headers through it carry less cumulative work than the local tip; then the local blocks MUST keep `mined_set`. Whether the offered blocks are then fetched is decided by BV-CATCHUP-030. This clearing MUST NOT happen until every header-chain check in BV-CATCHUP-007 through BV-CATCHUP-012, BV-CATCHUP-014 and the passed-checkpoint fork check in BV-CATCHUP-030 has passed. If reading the fork-side headers or clearing `mined_set` on any of them fails, the catchup MUST abort before any catchup block is validated, without charging the peer (the fault is local); it MUST NOT proceed with the reorg. (Today it logs and proceeds: GAP-BV-061.)
+**BV-CATCHUP-013.** When fork depth > 0, the service SHALL clear `mined_set` on the local blocks above the common ancestor and emit `BlockMinedUnset` for each, except when the header window ends on its hardcoded checkpoint (BV-CATCHUP-006) and the offered headers through it carry no more cumulative work than the local tip; then the local blocks MUST keep `mined_set`. A common ancestor with no stored chain work cannot be weighed, so its window clears as any other fork does. Whether the offered blocks are then fetched is decided by BV-CATCHUP-030. This clearing MUST NOT happen until every header-chain check in BV-CATCHUP-007 through BV-CATCHUP-012, BV-CATCHUP-014 and the passed-checkpoint fork check in BV-CATCHUP-030 has passed. If reading the fork-side headers or clearing `mined_set` on any of them fails, the catchup MUST abort before any catchup block is validated, without charging the peer (the fault is local); it MUST NOT proceed with the reorg. (Today it logs and proceeds: GAP-BV-061.)
 
 **BV-CATCHUP-014.** When quick validation is allowed (`blockvalidation_quick_validate_below_checkpoint`, or the netted route, BV-QUICK-032) and fork depth is 0, every checkpoint whose height falls within the fetched header range MUST match the fetched header's hash. A mismatch MUST abort the catchup.
 
@@ -934,7 +934,7 @@ stateDiagram-v2
 
 **AC-BV-CATCHUP-013.1.** Given a fork with depth 3 whose offered headers fail the DAA check, then no local block MUST have `mined_set` cleared.
 
-**AC-BV-CATCHUP-013.2.** Given a fork whose header window ends on its hardcoded checkpoint with less cumulative work than the local tip, then no local block MUST have `mined_set` cleared; with more work, the local blocks above the common ancestor MUST have it cleared.
+**AC-BV-CATCHUP-013.2.** Given a fork whose header window ends on its hardcoded checkpoint with less or equal cumulative work than the local tip, weighed from the common ancestor's stored chain work, then no local block MUST have `mined_set` cleared; with more work, or with no stored chain work on the common ancestor, the local blocks above the common ancestor MUST have it cleared.
 
 **AC-BV-CATCHUP-015.1.** Given the FSM is `IDLE`, when catchup reaches its block phase, then the catchup MUST end, no peer MUST be charged, and no attempt MUST be counted against the block.
 
@@ -1301,12 +1301,13 @@ Fork-side `mined_set` clearing runs after the fork-depth and secret-mining check
 *Affects:* BV-CATCHUP-025.
 Production configures `MaxHalfOpenRequests = 1` and `SuccessThreshold = 2` (`Server.go` ~371). The Open → HalfOpen transition consumes the single half-open slot, and the slot counter is never decremented, so after one successful probe every further call is refused. Two successes are therefore unreachable, and the breaker stays half-open and refusing for that peer for the life of the process (`catchup/circuit_breaker.go` CanCall / RecordSuccess). Unit tests that cover closing use `MaxHalfOpenRequests = 3`. Verified by reading the code.
 *Work required:* release the half-open slot on each recorded outcome, or set the maximum to at least the success threshold. Add a test with the production configuration.
-*Proof:* confirmed by `TestKnownDefect_PeerCircuitBreaker_ClosesAfterSuccessfulProbesWithProductionConfig` (package `catchup`), which fails today (`make test-bvgaps`).
+*Proof:* confirmed by `TestKnownDefect_PeerCircuitBreaker_ClosesAfterSuccessfulProbesWithProductionConfig` and `TestKnownDefect_PeerCircuitBreaker_RecoversFromAnyStateWithProductionConfig` (package `catchup`), and by `TestKnownDefect_ServerPeerBreaker_ClosesAfterTheSuccessThreshold` (package `blockvalidation`, on the breaker `New` builds), which fail today (`make test-bvgaps`).
 
 **GAP-BV-023.** Circuit breaker records local faults.
 *Affects:* BV-CATCHUP-026.
 Failures of the node's own `GetBlockExists`, `GetBestBlockHeader` and `GetBlockLocator` are recorded against the peer's breaker (`catchup_get_block_headers.go` ~93, ~105, ~165). The breaker map is also never pruned.
 *Work required:* record only peer-attributable failures; bound the map.
+*Proof:* confirmed by `TestKnownDefect_LocalFaultsDuringHeaderFetchDoNotChargeThePeer` (package `blockvalidation`), which fails today (`make test-bvgaps`). The peer's reputation and the rotation report are already left alone; only the breaker is charged.
 
 **GAP-BV-024.** Throughput-based peer switching and the parallel-fetch worker limit are not implemented.
 *Affects:* BV-CATCHUP-023, BV-CATCHUP-024, BV-CONFIG-006.

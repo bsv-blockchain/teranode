@@ -4841,6 +4841,10 @@ func (s *Store) SetMinedMulti(ctx context.Context, hashes []*chainhash.Hash, min
 
 	resultMap := make(map[chainhash.Hash][]uint32)
 
+	// missingErr is the first chunk's report of hashes with no row. Those chunks marked the rest, so
+	// the later chunks still run, and the call returns it once every chunk is done.
+	var missingErr error
+
 	// Process hashes in chunks to stay within SQLite's parameter limit (999)
 	for i := 0; i < len(hashes); i += maxINClauseSize {
 		end := i + maxINClauseSize
@@ -4865,7 +4869,13 @@ func (s *Store) SetMinedMulti(ctx context.Context, hashes []*chainhash.Hash, min
 			return err
 		})
 		if err != nil {
-			return nil, errors.NewStorageError("SQL error in SetMinedMulti (chunk %d-%d): %v", i, end-1, err)
+			if !utxo.SetMinedOnlyMissing(err) {
+				return nil, errors.NewStorageError("SQL error in SetMinedMulti (chunk %d-%d): %v", i, end-1, err)
+			}
+
+			if missingErr == nil {
+				missingErr = err
+			}
 		}
 
 		for hash, blockIDs := range chunkResult {
@@ -4873,7 +4883,7 @@ func (s *Store) SetMinedMulti(ctx context.Context, hashes []*chainhash.Hash, min
 		}
 	}
 
-	return resultMap, nil
+	return resultMap, missingErr
 }
 
 // setMinedMultiRetries bounds how many times one SetMinedMulti chunk is tried
@@ -4938,21 +4948,17 @@ func (s *Store) setMinedMultiChunk(ctx context.Context, hashes []*chainhash.Hash
 	// !UnsetMined every submitted hash MUST exist in the transactions table.
 	// A missing hash means the tx was never persisted (or was pruned) — mirrors
 	// the Aerospike KEY_NOT_FOUND handling so all backends fail closed identically.
-	// UnsetMined tolerates missing rows (the tx is already gone).
-	if !minedBlockInfo.UnsetMined && len(existingHashes) != len(hashes) {
-		for _, h := range hashes {
-			if !existingHashes[*h] {
-				return nil, errors.NewTxNotFoundError("transaction not found: %s", h.String())
-			}
-		}
-	}
+	// As there, the hashes that exist are still marked and committed, and the error
+	// is marked as reporting only missing records. UnsetMined tolerates missing rows
+	// (the tx is already gone).
+	missingErr := missingRecordsError(hashes, existingHashes, minedBlockInfo.UnsetMined)
 
 	if len(existingHashes) == 0 {
 		if err = txn.Commit(); err != nil {
 			return nil, errors.NewStorageError("SQL error committing empty transaction: %v", err)
 		}
 		committed = true
-		return make(map[chainhash.Hash][]uint32), nil
+		return make(map[chainhash.Hash][]uint32), missingErr
 	}
 
 	// Build IN clause for existing hashes only
@@ -5189,9 +5195,40 @@ func (s *Store) setMinedMultiChunk(ctx context.Context, hashes []*chainhash.Hash
 	if err = txn.Commit(); err != nil {
 		return nil, errors.NewStorageError("SQL error committing SetMinedMulti transaction: %v", err)
 	}
+
 	committed = true
 
-	return blockIDsMap, nil
+	return blockIDsMap, missingErr
+}
+
+// missingRecordsError is the error of a SetMinedMulti chunk whose hashes include some with no row,
+// nil when every hash has one or unsetMined is set. The chunk marks and commits the rest, so the
+// error is marked as reporting only missing records (utxo.MarkSetMinedOnlyMissing).
+func missingRecordsError(hashes []*chainhash.Hash, existing map[chainhash.Hash]bool, unsetMined bool) error {
+	if unsetMined || len(existing) == len(hashes) {
+		return nil
+	}
+
+	var (
+		first   *chainhash.Hash
+		missing int
+	)
+
+	for _, h := range hashes {
+		if !existing[*h] {
+			if first == nil {
+				first = h
+			}
+
+			missing++
+		}
+	}
+
+	if missing == 0 {
+		return nil
+	}
+
+	return utxo.MarkSetMinedOnlyMissing(errors.NewTxNotFoundError("transaction not found: %s (%d of %d in the chunk have no record)", first.String(), missing, len(hashes)))
 }
 
 func (s *Store) GetSpend(ctx context.Context, spend *utxo.Spend) (*utxo.SpendResponse, error) {
