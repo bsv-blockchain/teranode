@@ -49,6 +49,8 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		queueDrainsDuringRead bool
 		// headerMissesTarget serves a header whose hash misses its own target.
 		headerMissesTarget bool
+		// anotherKeepRunning has another queued block's keep running when this block is queued.
+		anotherKeepRunning bool
 		permanent          bool
 		wantDAH            uint32
 	}{
@@ -61,6 +63,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		{name: "a claimed height below the true one is not trusted", claimedHeight: 1, wantDAH: reachDAH},
 		{name: "a claimed height past what the queue can hold is not trusted", claimedHeight: 1_000_000, wantDAH: reachDAH},
 		{name: "a header that misses its target keeps the arrival height", claimedHeight: blockHeight, headerMissesTarget: true, wantDAH: arrivalDAH},
+		{name: "a block queued while another keep runs keeps the arrival height", claimedHeight: blockHeight, anotherKeepRunning: true, wantDAH: arrivalDAH},
 		{name: "a permanent file stays permanent", claimedHeight: blockHeight, permanent: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -129,8 +132,13 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 				s.blockPriorityQueue.Add(processBlockFound{hash: &ahead, baseURL: waitTestPeer}, PriorityChainExtending, height)
 			}
 
+			if tt.anotherKeepRunning {
+				s.queuedKeepRunning.Store(true)
+			}
+
 			s.queueFetchedBlock(ctx, processBlockFound{hash: block.Hash(), baseURL: waitTestPeer}, block)
 			require.True(t, s.blockPriorityQueue.Contains(*block.Hash()), "setup: the block must be queued")
+			require.Equal(t, tt.anotherKeepRunning, s.queuedKeepRunning.Load(), "a keep frees its slot when it ends, and leaves another keep's slot alone")
 
 			if tt.storeFails {
 				require.Equal(t, int32(len(queuedSubtreeFileTypes)), setDAHCalls.Load(), "a subtree the peer lists twice is kept once")

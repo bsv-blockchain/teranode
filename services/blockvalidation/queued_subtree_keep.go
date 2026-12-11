@@ -48,6 +48,15 @@ func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block
 		return
 	}
 
+	// One keep runs at a time, so forged blocks hold at most one announcement worker and its
+	// file-store write permits. A block queued while another keep runs keeps its arrival height.
+	if !u.queuedKeepRunning.CompareAndSwap(false, true) {
+		u.logger.Warnf("[keepQueuedBlockSubtrees][%s] did not keep the queued block's subtree files: another queued block's keep is running", block.Hash().String())
+
+		return
+	}
+	defer u.queuedKeepRunning.Store(false)
+
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), keepSubtreeFilesTimeout)
 	defer cancel()
 
@@ -121,10 +130,11 @@ func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block
 	}
 }
 
-// queuedKeepHeight is the delete-at height for a queued block's subtree files: the highest height
-// a queued block can have (the best height plus the queued blocks and every block a worker is
-// validating) plus retention, capped at the largest height. A queued block's own height is the
-// peer's claim, unchecked until validation, so its files are kept until the queue's reach instead.
+// queuedKeepHeight is the delete-at height for a queued block's subtree files: the best height
+// plus the queued blocks and every block a worker is validating, plus retention, capped at the
+// largest height. Blocks still being fetched or validated outside the queue are not counted, so a
+// queued block can sit a few heights above it; the pruner's safety window covers that. A queued
+// block's own height is the peer's claim, unchecked until validation, so it is not used.
 func (u *Server) queuedKeepHeight(bestHeight uint32, queued int) uint32 {
 	workers := u.settings.BlockValidation.MaxParallelForks
 	if workers <= 0 {

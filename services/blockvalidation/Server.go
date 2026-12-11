@@ -201,6 +201,10 @@ type Server struct {
 	// to ensure chain-extending blocks are processed before fork blocks
 	blockPriorityQueue *BlockPriorityQueue
 
+	// queuedKeepRunning is set while a queued block's subtree files are being kept, so only one
+	// keep runs at a time (keepQueuedBlockSubtrees).
+	queuedKeepRunning atomic.Bool
+
 	// blockClassifier determines the priority of blocks for processing
 	blockClassifier *BlockClassifier
 
@@ -2870,7 +2874,6 @@ func (u *Server) settleValidatedBlock(blockchainClient blockchain.ClientI, hash 
 	}
 
 	u.promoteChildrenOfNewTip(blockchainClient, hash, err)
-
 }
 
 // promoteChildrenOfNewTip runs when any validation of a block ends, while its children are still
