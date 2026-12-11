@@ -1145,7 +1145,8 @@ func (ba *BlockAssembly) handleRetryLogic(ctx context.Context, subtreeRetry *sub
 }
 
 // sendSubtreeNotification sends a notification about a successfully stored subtree.
-// It only sends the notification if the FSM is in the running state.
+// It sends only while the FSM is RUNNING and block assembly does not lag its peers (lagsPeers,
+// BA-SUBTREE-027).
 func (ba *BlockAssembly) sendSubtreeNotification(ctx context.Context, subtreeHash chainhash.Hash) {
 	isRunning, err := ba.blockchainClient.IsFSMCurrentState(ctx, blockchain.FSMStateRUNNING)
 	if err != nil {

@@ -168,7 +168,7 @@ This blocking behavior ensures data integrity during startup and prevents race c
 - The Subtree Processor dequeues any transaction request (txReq) received in the previous section, and adds it to the latest (current) subtree.
 - If the current subtree is complete (i.e. if it has reached the target length, say 1M transactions), it sends the subtree to the server through an internal Go channel (newSubtreeChan).
 - The server then checks if the subtree already exists in the Subtree Store. Otherwise, the server persists the new subtree in the store with a specified (and settings-driven) TTL (Time-To-Live).
-- Finally, the server sends a notification to the BlockchainClient to announce the new subtree. This will be propagated to other nodes via the P2P service.
+- Finally, the server sends a notification to the BlockchainClient to announce the new subtree. This will be propagated to other nodes via the P2P service. While more than half of the node's connected teranode peers report a height more than 3 blocks above block assembly's tip, the subtree is stored but not announced (BA-SUBTREE-027 in services/blockassembly/spec.md).
 
 **Periodic Subtree Announcements:**
 

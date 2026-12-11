@@ -1412,6 +1412,8 @@ func TestSendSubtreeNotification(t *testing.T) {
 			interval := subtreeAnnounceLagCheckInterval
 			t.Cleanup(func() { subtreeAnnounceLagCheckInterval = interval })
 
+			require.Equal(t, time.Second, interval, "BA-SUBTREE-027 holds each decision for one second")
+
 			subtreeAnnounceLagCheckInterval = time.Hour
 
 			server, _, subtree, _ := setup(t)
