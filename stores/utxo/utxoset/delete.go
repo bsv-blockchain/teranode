@@ -11,14 +11,13 @@ import (
 // UTXOs, its serialized bytes and its identity row.
 //
 // One statement of arrays, so deleting one transaction and deleting a thousand run the same
-// code, exactly as spendJournalSQL and createIdentPlanSQL / createMinedPlanSQL do on the write
-// paths.
+// code, as spendJournalSQL and createMinedPlanSQL do on the write paths.
 //
 // Data-modifying common table expressions share one snapshot, so the five deletes commit
-// together. That matters for the same reason it mattered to createIdentPlanSQL and
-// createMinedPlanSQL: a half-deleted transaction, its identity or membership row gone and its
-// UTXOs left, is a live output that nothing can ever reclaim, because reclaim finds UTXOs
-// through their identity or membership row.
+// together. That matters for the same reason the identity create keeps its rows in one
+// database transaction and createMinedPlanSQL in one statement: a half-deleted transaction,
+// its identity or membership row gone and its UTXOs left, is a live output that nothing can
+// ever reclaim, because reclaim finds UTXOs through their identity or membership row.
 //
 // UTXOs are found by a RANGE over the packed key rather than by transaction id. The one index
 // on that table is on the key, and the key packs the transaction id prefix first precisely so

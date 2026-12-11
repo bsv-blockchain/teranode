@@ -444,8 +444,8 @@ func (b *benchBlock) precheck(t *testing.T, s *Store, ctx context.Context) []*bt
 	return out
 }
 
-// stmtTracer counts the statements a store's pool runs while armed, by kind, with their total
-// time, which is summed across connections and so can exceed wall time.
+// stmtTracer counts the statements, COPYs and batches a store's pool runs while armed, by kind,
+// with their total time, which is summed across connections and so can exceed wall time.
 type stmtTracer struct {
 	mu    sync.Mutex
 	armed bool
@@ -499,6 +499,8 @@ func kindOf(sql string) string {
 		return "rollback"
 	case strings.Contains(sql, "pg_advisory_xact_lock"):
 		return "lock"
+	case strings.Contains(sql, claimSavepoint):
+		return "create"
 	case strings.Contains(sql, "AS t(leaf, txid, lo, hi)"):
 		return "probe"
 	case strings.Contains(sql, "DELETE FROM utxo u USING k"):
@@ -522,6 +524,67 @@ func (s *stmtTracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, data pgx.Tr
 		return
 	}
 
+	s.record(st, data.CommandTag.RowsAffected())
+}
+
+// copyKind names a COPY by its table: the identity create writes tx_ident, tx_body and utxo by
+// COPY, so those count as create time.
+func copyKind(table pgx.Identifier) string {
+	switch table.Sanitize() {
+	case `"tx_ident"`, `"tx_body"`, `"utxo"`:
+		return "create"
+	default:
+		return "other"
+	}
+}
+
+func (s *stmtTracer) TraceCopyFromStart(ctx context.Context, _ *pgx.Conn, data pgx.TraceCopyFromStartData) context.Context {
+	return context.WithValue(ctx, stmtKey{}, stmtStart{at: time.Now(), kind: copyKind(data.TableName)})
+}
+
+func (s *stmtTracer) TraceCopyFromEnd(ctx context.Context, _ *pgx.Conn, data pgx.TraceCopyFromEndData) {
+	st, ok := ctx.Value(stmtKey{}).(stmtStart)
+	if !ok {
+		return
+	}
+
+	s.record(st, data.CommandTag.RowsAffected())
+}
+
+// batchStart is a batch's start and the kind of the first of its queries kindOf recognises.
+type batchStart struct {
+	at   time.Time
+	kind string
+}
+
+func (s *stmtTracer) TraceBatchStart(ctx context.Context, _ *pgx.Conn, _ pgx.TraceBatchStartData) context.Context {
+	return context.WithValue(ctx, stmtKey{}, &batchStart{at: time.Now()})
+}
+
+func (s *stmtTracer) TraceBatchQuery(ctx context.Context, _ *pgx.Conn, data pgx.TraceBatchQueryData) {
+	if b, ok := ctx.Value(stmtKey{}).(*batchStart); ok && b.kind == "" {
+		if kind := kindOf(data.SQL); kind != "other" {
+			b.kind = kind
+		}
+	}
+}
+
+func (s *stmtTracer) TraceBatchEnd(ctx context.Context, _ *pgx.Conn, _ pgx.TraceBatchEndData) {
+	b, ok := ctx.Value(stmtKey{}).(*batchStart)
+	if !ok {
+		return
+	}
+
+	kind := b.kind
+	if kind == "" {
+		kind = "other"
+	}
+
+	s.record(stmtStart{at: b.at, kind: kind}, 0)
+}
+
+// record adds one statement, COPY or batch of the given kind that started at st.at and ends now.
+func (s *stmtTracer) record(st stmtStart, rows int64) {
 	d := time.Since(st.at)
 
 	s.mu.Lock()
@@ -534,7 +597,7 @@ func (s *stmtTracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, data pgx.Tr
 	s.snap.statements++
 	s.snap.count[st.kind]++
 	s.snap.dur[st.kind] += d
-	s.snap.rows[st.kind] += data.CommandTag.RowsAffected()
+	s.snap.rows[st.kind] += rows
 
 	if f, ok := s.snap.first[st.kind]; !ok || st.at.Before(f) {
 		s.snap.first[st.kind] = st.at
@@ -543,4 +606,26 @@ func (s *stmtTracer) TraceQueryEnd(ctx context.Context, _ *pgx.Conn, data pgx.Tr
 	if end := st.at.Add(d); end.After(s.snap.last[st.kind]) {
 		s.snap.last[st.kind] = end
 	}
+}
+
+// TestStmtTracerCountsEveryRoundTripOfACreate pins that the bench's create time covers the whole
+// identity create: its savepoint-and-probe batch, its three COPYs and its savepoint release.
+func TestStmtTracerCountsEveryRoundTripOfACreate(t *testing.T) {
+	tracer := &stmtTracer{}
+
+	poolTracer = tracer
+
+	t.Cleanup(func() { poolTracer = nil })
+
+	s, ctx := newTestStore(t)
+	require.NoError(t, s.SetBlockHeight(100))
+
+	tracer.begin()
+
+	_, err := s.Create(ctx, mkTx(t, 2, 8_000), 100)
+	require.NoError(t, err)
+
+	snap := tracer.end()
+	require.Equal(t, 5, snap.count["create"], "create round trips by kind: %v", snap.count)
+	require.Equal(t, int64(4), snap.rows["create"], "one identity row, one body row and two coins")
 }
