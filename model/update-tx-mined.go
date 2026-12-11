@@ -178,6 +178,14 @@ func initWorker(tSettings *settings.Settings) {
 	}()
 }
 
+// MinedWriteIncompleteKey is set to true in the data of the error UpdateTxMinedStatus returns when
+// the only records left unmarked are ones that do not exist: every failed batch's error says so
+// (utxo.SetMinedOnlyMissing), so the store marked each other transaction of it in full, and no batch
+// left a coverage gap. Nothing else was found: the batches that succeeded were checked against a
+// non-empty list of the chain's block ids and hold no transaction already on our chain, and the check
+// against older blocks ran. The transactions of the batches that failed are not checked.
+const MinedWriteIncompleteKey = "mined_write_incomplete"
+
 func UpdateTxMinedStatus(ctx context.Context, logger ulogger.Logger, tSettings *settings.Settings, txMetaStore txMinedStatus,
 	block *Block, blockID uint32, chainBlockIDs []uint32, onLongestChain bool, blockchainClient blockchainClientI, unsetMined ...bool) error {
 	// start the worker, if not already started
@@ -251,6 +259,7 @@ func updateTxMinedStatus(ctx context.Context, logger ulogger.Logger, tSettings *
 		blockInvalidErrorMu = sync.Mutex{}
 		setMinedErrorCount  = atomic.Uint64{}   // SetMinedMulti returned an error (I/O / store failure)
 		coverageGapCount    = atomic.Uint64{}   // SetMinedMulti returned success but a submitted tx was not durably tagged
+		unproven            = atomic.Bool{}     // a SetMinedMulti error does not say its only failures are missing records
 		oldBlockIDs         = make([]uint32, 0) // Collect old block IDs for slow-path
 		oldBlockIDsMu       sync.Mutex
 	)
@@ -383,6 +392,10 @@ func updateTxMinedStatus(ctx context.Context, logger ulogger.Logger, tSettings *
 						// Log error, increment counter, and continue processing all transactions
 						logger.Warnf("[UpdateTxMinedStatus][%s] error setting mined tx for batch %d/%d: %v", block.Hash().String(), batchNr, batchTotal, err)
 						setMinedErrorCount.Add(1)
+
+						if !utxo.SetMinedOnlyMissing(err) {
+							unproven.Store(true)
+						}
 					} else {
 						checkBatchResults(hashes, blockIDsMap)
 					}
@@ -406,6 +419,10 @@ func updateTxMinedStatus(ctx context.Context, logger ulogger.Logger, tSettings *
 					// Log error, increment counter, and continue processing all transactions
 					logger.Warnf("[UpdateTxMinedStatus][%s] error setting mined tx for remainder batch: %v", block.Hash().String(), err)
 					setMinedErrorCount.Add(1)
+
+					if !utxo.SetMinedOnlyMissing(err) {
+						unproven.Store(true)
+					}
 				} else {
 					checkBatchResults(hashes, blockIDsMap)
 				}
@@ -480,13 +497,23 @@ func updateTxMinedStatus(ctx context.Context, logger ulogger.Logger, tSettings *
 	ioErrs := setMinedErrorCount.Load()
 	covGaps := coverageGapCount.Load()
 
+	var writeErr *errors.Error
+
 	switch {
 	case ioErrs > 0 && covGaps > 0:
-		return errors.NewProcessingError("[UpdateTxMinedStatus][%s] failed to set mined status for %d batches and %d coverage gap(s) detected", block.Hash().String(), ioErrs, covGaps)
+		writeErr = errors.NewProcessingError("[UpdateTxMinedStatus][%s] failed to set mined status for %d batches and %d coverage gap(s) detected", block.Hash().String(), ioErrs, covGaps)
 	case ioErrs > 0:
-		return errors.NewProcessingError("[UpdateTxMinedStatus][%s] failed to set mined status for %d batches", block.Hash().String(), ioErrs)
+		writeErr = errors.NewProcessingError("[UpdateTxMinedStatus][%s] failed to set mined status for %d batches", block.Hash().String(), ioErrs)
 	case covGaps > 0:
-		return errors.NewProcessingError("[UpdateTxMinedStatus][%s] failed to set mined status: %d coverage gap(s) from SetMinedMulti", block.Hash().String(), covGaps)
+		writeErr = errors.NewProcessingError("[UpdateTxMinedStatus][%s] failed to set mined status: %d coverage gap(s) from SetMinedMulti", block.Hash().String(), covGaps)
+	}
+
+	if writeErr != nil {
+		if blockInvalidError == nil && !unsetMined && !unproven.Load() && covGaps == 0 && len(chainBlockIDsMap) > 0 && (len(oldBlockIDs) == 0 || blockchainClient != nil) {
+			writeErr.SetData(MinedWriteIncompleteKey, true)
+		}
+
+		return writeErr
 	}
 
 	// if the block was found to be invalid, return that error

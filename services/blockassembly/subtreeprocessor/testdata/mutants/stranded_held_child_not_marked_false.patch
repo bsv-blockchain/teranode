@@ -1,19 +1,19 @@
 diff --git a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
-index 785028701..5f4b46425 100644
+index d37cf6b60..2cbd10032 100644
 --- a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
 +++ b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
-@@ -6199,13 +6199,13 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
- 	// blockHeightRetention-unminedTxRetention window in which parents were pruned from
- 	// under live children.
- 	movedBackAssemblyHashes := movedBackStillInAssembly(movedBackBlockTxMap, stp.currentTxMap)
+@@ -6417,13 +6417,13 @@ func (stp *SubtreeProcessor) reorgBlocks(ctx context.Context, moveBackBlocks []*
+ 	var movedBackAssemblyHashes []chainhash.Hash
  
  	// A held-back transaction the move-back dropped is out of the tx map, but no less a moved-back
  	// transaction the winners may not mine: its record is still marked mined.
--	movedBackAssemblyHashes = append(movedBackAssemblyHashes, stp.strandedHeldNotMined(movedBackBlockTxMap)...)
-+	movedBackAssemblyHashes = append(movedBackAssemblyHashes, nil...) // mutant: a dropped held-back transaction is not marked off the longest chain
+ 	if slowMarks != nil {
+ 		movedBackAssemblyHashes = slowMarks.stillIn(stp.currentTxMap, markWorkers)
+-		movedBackAssemblyHashes = append(movedBackAssemblyHashes, slowMarks.notMined(stp.strandedHeldHashes())...)
++		_ = stp.strandedHeldHashes // mutant: a dropped held-back child is not marked off the longest chain
+ 	} else {
+ 		movedBackAssemblyHashes = movedBackStillInAssembly(movedBackBlockTxMap, stp.currentTxMap)
+ 		movedBackAssemblyHashes = append(movedBackAssemblyHashes, stp.strandedHeldNotMined(movedBackBlockTxMap)...)
+ 	}
  
- 	movedBackBlockTxMap = nil // free up memory
- 
- 	// Partition into the two mark sets. partitionLongestChainMarks guarantees the
- 	// returned slices are disjoint and de-duplicated, which is the precondition for
- 	// running the two MarkTransactionsOnLongestChain calls concurrently below without
+ 	movedBackBlockTxMap, slowMarks = nil, nil //nolint:ineffassign,wastedassign // free up memory

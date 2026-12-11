@@ -564,9 +564,23 @@ func (t *Tally) noteReadFailure(err error) {
 	}
 }
 
+// readFailureCounts are the counts of reads that failed, so of pages and parent copies unchecked.
+var readFailureCounts = []Count{PageMasterUnread, ParentsSampleUnread}
+
+// IsReadFailure reports whether c counts reads that failed (Incomplete), not records.
+func IsReadFailure(c Count) bool {
+	return slices.Contains(readFailureCounts, c)
+}
+
 // Incomplete is how many reads failed, so how many pages and parent copies went unchecked.
 func (t *Tally) Incomplete() int64 {
-	return t.Counts[PageMasterUnread] + t.Counts[ParentsSampleUnread]
+	var n int64
+
+	for _, c := range readFailureCounts {
+		n += t.Counts[c]
+	}
+
+	return n
 }
 
 // Faults is the total of the fault counts.

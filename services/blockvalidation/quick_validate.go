@@ -781,12 +781,15 @@ func (u *BlockValidation) checkQuickValidationCoinbase(block *model.Block, calle
 // on. That is acceptable for a block whose headers were proved to a checkpoint when quick
 // validation started; it is not safe above a checkpoint.
 //
-// The whole call is registered with backgroundTasks, so Server.Stop's Wait waits for it. The
-// unlock retries and the existence probe run on contexts detached from ctx, so a shutdown does not
-// cut them short by cancelling ctx; without the registration the process could exit in the middle
-// of them. Wait is bounded by the stop deadline Server.Stop gets (service_manager_stopTimeout),
-// less the reserve Stop keeps for Close (stopWaitContext), not by postCommitTimeout. A commit that
-// starts after Wait has begun is not registered, and runs as before.
+// The whole call is registered with backgroundTasks, so Server.Stop's Wait waits for it. The unlock
+// retries, the existence probe and the mined step's lane rows (commitMinedLaneRows) run on contexts
+// detached from ctx, so neither a shutdown nor a cancelled catch-up cuts them short; without the
+// registration the process could exit in the middle of them. A cancelled catch-up therefore still
+// waits for each commit in flight, up to postCommitTimeout for the unlock retries and again for the
+// lane rows, plus the probe's own bounds. Wait is bounded by the stop deadline Server.Stop gets
+// (service_manager_stopTimeout), less the reserve Stop keeps for Close (stopWaitContext), not by
+// postCommitTimeout. A commit that starts after Wait has begun is not registered, and runs as
+// before.
 func (u *BlockValidation) commitBlock(ctx context.Context, block *model.Block, peerID, caller string) error {
 	if done, ok := u.trackBackgroundTask(); ok {
 		defer done()
@@ -2048,11 +2051,13 @@ const postCommitUnlockRetries = 3
 
 var postCommitUnlockRetryBackoff = 100 * time.Millisecond
 
-// postCommitTimeout bounds the unlock retries commitBlock runs before AddBlock, on a context
-// detached from the caller's. It only stops a hung store. commitBlock is registered with
-// backgroundTasks, so a shutdown waits for this work, but only up to Server.Stop's own deadline
-// (service_manager_stopTimeout, 30s by default) less up to 5s kept for Close, not up to this
-// bound. A package-level var so tests can shrink it.
+// postCommitTimeout bounds the unlock retries commitBlock runs before AddBlock, and separately the
+// mined step's lane rows it runs after AddBlock (commitMinedLaneRows), each on a context detached
+// from the caller's. It only stops a hung store. A cancelled catch-up waits for both in each commit
+// in flight, so up to twice this bound per commit plus the existence probe's bounds. commitBlock is
+// registered with backgroundTasks, so a shutdown waits for this work, but only up to Server.Stop's
+// own deadline (service_manager_stopTimeout, 30s by default) less up to 5s kept for Close, not up
+// to this bound. A package-level var so tests can shrink it.
 var postCommitTimeout = 5 * time.Minute
 
 // The existence probe after an AddBlock error has its own, shorter bounds. It runs before the block

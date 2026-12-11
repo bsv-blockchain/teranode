@@ -157,6 +157,7 @@ type fakeStamper struct {
 	completes []fakeComplete
 	ancs      []*chainancestry.Ancestry
 	onPage    func(wLo uint32, page int)
+	floorsErr error // returned by Floors when set
 }
 
 type fakePage struct {
@@ -179,6 +180,10 @@ func (f *fakeStamper) WindowBlocks() uint32 { return 288 }
 func (f *fakeStamper) Floors(context.Context) (pruner.StampFloors, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+
+	if f.floorsErr != nil {
+		return pruner.StampFloors{}, f.floorsErr
+	}
 
 	return f.floors, nil
 }
@@ -285,6 +290,17 @@ func notificationAt(c *testChain, height uint32) *pruneSignal {
 	return &pruneSignal{blockHeight: height, blockHash: c.hashes[height]}
 }
 
+// The stamp series as metric registration left them, before any test has run a drain, so the
+// outcomes and skip reasons exported at zero are checked on their own.
+var stampDrainSeriesAtStart, stampSkipSeriesAtStart int
+
+func init() {
+	initPrometheusMetrics()
+
+	stampDrainSeriesAtStart = testutil.CollectAndCount(stampDrains)
+	stampSkipSeriesAtStart = testutil.CollectAndCount(stampWakesSkipped)
+}
+
 // A tip at 1151 makes partitions 0, 1 and 2 stampable and leaves partition 3 short. One wake drains
 // all three, lowest first, completes each with the tip it read just before, and exits with
 // nothing left to stamp.
@@ -310,6 +326,15 @@ func TestStampDrainStampsEveryStampableWindowAndExitsWithZeroLag(t *testing.T) {
 	require.Equal(t, 1, opened)
 	require.Equal(t, 1, closed, "the drain is closed on exit")
 	require.Equal(t, float64(0), testutil.ToFloat64(stampResidualLag))
+	require.Equal(t, float64(864), testutil.ToFloat64(stampCompleteFloor), "every block below 864 is stamped")
+
+	fake.mu.Lock()
+	fake.floorsErr = errors.NewProcessingError("floors unreadable")
+	fake.mu.Unlock()
+	s.runStampDrain(s.ctx, notificationAt(chain, 1151), false)
+	require.Equal(t, float64(864), testutil.ToFloat64(stampCompleteFloor), "a failed floor read keeps the last value")
+	require.Equal(t, 5, stampDrainSeriesAtStart, "every outcome is exported from the start")
+	require.Equal(t, 6, stampSkipSeriesAtStart, "every skip reason is exported from the start")
 }
 
 // ST-13: one ancestry per drain, however many partitions it covers. Every store call of the drain

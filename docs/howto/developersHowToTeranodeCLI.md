@@ -318,6 +318,16 @@ Options:
 - `--samples` - Findings to list by block and position (default: 20)
 - `--parent-samples` - Records whose parent copy is checked entry by entry, one read per parent (default: 1000)
 
+#### Convert Lane History
+
+Record the historical lane conversion complete for a store synced at `utxostore_laneMigration=shadow`, which makes lane input strict at shadow from the next start of every process:
+
+```bash
+SETTINGS_CONTEXT=dev.[YOUR_CONTEXT] ./teranode-cli convert-lane-history --manifest <path> [--dry-run]
+```
+
+Stop every teranode process first. It runs the `audit-lane-coverage` scan over the whole store and, when the store has no gap, records an empty conversion segment at the best block; a run that fails part way continues when run again. At `off`, a process that creates records, a seeder run that imports UTXOs (any run without `-skipUTXOs`) and seedimport refuse to start while the conversion is complete; `--reopen` records an empty, unfinished segment so they may start. `--help` has the full rules.
+
 #### Free Spent Output
 
 Free one output of the UTXO store that is still spent by a transaction the store has no record of:

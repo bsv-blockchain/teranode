@@ -53,7 +53,8 @@ func TestCheckConversionBlocks(t *testing.T) {
 
 	require.NoError(t, CheckConversionBlocks(ConversionSegment{ID: 2, First: 2, PrefixLast: 1, Last: 3}, nil), "no prefix, no blocks")
 	require.NoError(t, CheckConversionBlocks(ConversionSegment{ID: 2, First: 2, PrefixLast: 1, Last: 1}, nil), "an empty segment lists no blocks")
-	require.Error(t, CheckConversionBlocks(ConversionSegment{ID: 2, First: 2, PrefixLast: 1, Last: 1}, []ConversionBlock{{Seq: 0, BlockID: 7, Height: 7, First: 2, Count: 1}}), "nor a block with positions")
+	require.Error(t, CheckConversionBlocks(ConversionSegment{ID: 2, First: 2, PrefixLast: 1, Last: 1}, []ConversionBlock{{Seq: 0, BlockID: 7, Height: 70, First: 2, Count: 1}}), "nor a block with positions")
+	require.NoError(t, CheckConversionBlocks(ConversionSegment{ID: 2, First: 2, PrefixLast: 1, Last: 1}, []ConversionBlock{{Seq: 0, BlockID: 7, Height: 70, First: 2, Count: 0}}), "a block that assigns nothing is accepted, as in any segment")
 }
 
 // A coinbase's position is its block's ID in the coinbase lane, for every 32-bit ID; block ID 0 has

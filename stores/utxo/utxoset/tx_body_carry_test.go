@@ -10,6 +10,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -373,12 +374,19 @@ func TestBodyMinedPastItsWindowIsCarriedUntilItsBlockIs288Deep(t *testing.T) {
 		utxo.MinedBlockInfo{BlockID: 5, BlockHeight: minedAt, OnLongestChain: true})
 	require.NoError(t, err)
 
+	// Other tests share these counters and only raise them, so each event shows as at least one.
+	carriedBefore := testutil.ToFloat64(bodiesCarried.WithLabelValues("recently_mined"))
+
 	dropAt := windowTop + 1 + s.bodyRetention
 	pruneAt(t, s, ctx, dropAt, dropAt+1)
 	require.False(t, bodyWindowExists(t, s, ctx, windowTop), "the creation partition is gone")
 	require.Equal(t, 1, carriedBodies(t, s, ctx), "its block is 287 deep, inside the horizon")
 	require.NoError(t, archivable(t, s, ctx, tx))
+	require.GreaterOrEqual(t, testutil.ToFloat64(bodiesCarried.WithLabelValues("recently_mined"))-carriedBefore, float64(1))
+
+	reclaimedBefore := testutil.ToFloat64(carriedBodiesReclaimed)
 
 	pruneAt(t, s, ctx, minedAt+s.bodyRetention, minedAt+s.bodyRetention+1)
 	require.Equal(t, 0, carriedBodies(t, s, ctx), "288 deep, the carried copy goes")
+	require.GreaterOrEqual(t, testutil.ToFloat64(carriedBodiesReclaimed)-reclaimedBefore, float64(1))
 }
