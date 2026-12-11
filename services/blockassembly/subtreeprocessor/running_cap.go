@@ -982,10 +982,12 @@ func (stp *SubtreeProcessor) noteCapReadmitLocked(hash chainhash.Hash, mined boo
 // readmitCapDrops puts back in the pool, then unlocks, the dropped transactions whose own positions
 // are not over the cap and that descend, through dropped transactions only, from a hash that left the
 // dropped set as no longer unmined (noteCapReadmitLocked). Each goes once none of its parents is still
-// dropped, parents first. Each must still be unmined on the longest chain and not in a conflict, and
-// each parent outside the dropped set must be in the pool, mined by a block the processor moved onto,
-// or mined on the longest chain in the store; one that is not stays dropped, with its descendants. It
-// reads the store once for them all; a failed read keeps the hashes noted for the next block. It runs
+// dropped, parents first. Each must still be unmined on the longest chain, not in a conflict and
+// validated under the next block's rules, and each parent outside the dropped set must be in the pool,
+// mined by a block the processor moved onto, or mined on the longest chain in the store; one that is
+// not stays dropped and locked, with its descendants (capReadmittable). One refused for its era is
+// tried again at each expiry, and goes back once its record is too old to date, as a reload admits
+// it. The store is read in batches; a failed read keeps the hashes noted for the next block. It runs
 // on the processor goroutine, after the block's move has committed.
 func (stp *SubtreeProcessor) readmitCapDrops(ctx context.Context, view *laneCapView) {
 	if view == nil {
