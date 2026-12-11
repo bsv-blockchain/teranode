@@ -43,6 +43,10 @@ func TestRunRefusesAStoreWhoseLaneConversionIsComplete(t *testing.T) {
 
 	bc, err := blockchain.NewStore(ulogger.TestLogger{}, s.BlockChain.StoreURL, s)
 	require.NoError(t, err)
+
+	// The store's startup on_main_chain rebuild writes in the background; on a SQLite file it would
+	// hold the write lock against the inserts below.
+	require.NoError(t, bc.(interface{ WaitForMainChainRebuild(context.Context) error }).WaitForMainChainRebuild(ctx))
 	require.NoError(t, bc.InsertLaneConversionSegment(ctx, lane.ConversionSegment{
 		ID: 1, First: lane.BackfillFirstPosition, PrefixLast: lane.BackfillFirstPosition - 1, Last: lane.BackfillFirstPosition - 1,
 		SourceTipBlockID: 1, SourceTipHash: chainhash.Hash{1}, ManifestDigest: chainhash.Hash{1},
@@ -56,6 +60,10 @@ func TestRunRefusesAStoreWhoseLaneConversionIsComplete(t *testing.T) {
 		seedURL, "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798")
 	require.ErrorIs(t, err, errors.ErrConfiguration)
 	require.ErrorContains(t, err, "convert-lane-history --reopen")
+
+	opened, err := filepath.Glob(filepath.Join(dbs, "utxo*"))
+	require.NoError(t, err)
+	require.Empty(t, opened, "the UTXO store is not opened")
 }
 
 // TestRunRejectsUnparseableSeedURLWithoutEchoingIt covers the credential half

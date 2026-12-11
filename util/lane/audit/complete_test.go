@@ -1,6 +1,8 @@
 package audit
 
 import (
+	"maps"
+	"slices"
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -24,6 +26,15 @@ func coveredTally(fromHeight uint32) *Tally {
 // Completion accepts only the listed counts; any other count, a second block without rows below
 // the first with rows, or a transaction record whose own position is in lane 255 blocks it.
 func TestEmptySegmentGaps(t *testing.T) {
+	accepted := []Count{
+		OwnLane, OwnCoinbaseLane, ParentsNotApplicable, ParentsPresent, ParentsUncounted,
+		ParentsSampleMatch, ParentsSampleUnchecked, SlotPosition, SlotCheckpoint, SlotFrozen,
+		PageWithOwn, PageWithoutOwn, PageNoMaster, CoinWithPosition, JournalWithPosition,
+		CoverUnmined, CoverOffMain, CoverQueued, CoverCovered, CoverCoinQueued, CoverCoinSkipped,
+		BlocksWithRows, SlotConversionMarker,
+	}
+	require.ElementsMatch(t, accepted, slices.Collect(maps.Keys(emptySegmentAccepts)), "the accepted set is pinned")
+
 	gaps, err := coveredTally(0).EmptySegmentGaps()
 	require.NoError(t, err)
 	require.Empty(t, gaps)
@@ -46,20 +57,6 @@ func TestEmptySegmentGaps(t *testing.T) {
 		gaps, err := tally.EmptySegmentGaps()
 		require.NoError(t, err)
 		require.Equal(t, []Gap{{What: c, N: 2}}, gaps, string(c))
-	}
-
-	accepted := []Count{
-		ParentsUncounted, ParentsSampleMatch, ParentsSampleUnchecked, PageNoMaster, CoverCoinQueued, CoverCoinSkipped,
-		SlotConversionMarker,
-	}
-
-	for _, c := range accepted {
-		tally := coveredTally(0)
-		tally.Counts[c] = 2
-
-		gaps, err := tally.EmptySegmentGaps()
-		require.NoError(t, err)
-		require.Empty(t, gaps, string(c))
 	}
 
 	tally := coveredTally(0)

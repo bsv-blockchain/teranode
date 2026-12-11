@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/binary"
+	"fmt"
 	"slices"
 	"sync"
 	"time"
@@ -181,6 +182,93 @@ func (s *SQL) lockLaneWrite(ctx context.Context, tx *sql.Tx, class int32, key ui
 	}
 
 	return nil
+}
+
+// laneSegmentLockWait bounds how long a conversion segment write waits for the segment lock. A
+// var so a test can shorten it.
+var laneSegmentLockWait = 30 * time.Second
+
+// lockLaneSegmentProcess takes laneWriteMu for a conversion segment write on SQLite, before its
+// transaction begins, waiting at most laneSegmentLockWait; on Postgres it does nothing, and
+// lockLaneSegmentTx takes the lock inside the transaction.
+func (s *SQL) lockLaneSegmentProcess(ctx context.Context) (func(), error) {
+	if s.engine == util.Postgres {
+		return func() {
+			// Nothing to release: on Postgres lockLaneSegmentTx takes the lock inside the transaction.
+		}, nil
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, laneSegmentLockWait)
+	defer cancel()
+
+	release, err := s.lockLaneProcessUntil(waitCtx)
+	if err != nil {
+		return nil, laneSegmentLockError(ctx, "another lane write in this process", err)
+	}
+
+	return release, nil
+}
+
+// lockLaneSegmentTx takes the conversion segment advisory lock for the rest of tx on Postgres, waiting
+// at most laneSegmentLockWait, and reports whether that wait ran out. On SQLite the caller holds
+// laneWriteMu instead (lockLaneSegmentProcess).
+func (s *SQL) lockLaneSegmentTx(ctx context.Context, tx *sql.Tx) (bool, error) {
+	if s.engine != util.Postgres {
+		return false, nil
+	}
+
+	// A store opened with a shorter lock_timeout (convert-lane-history sets 10 seconds) would end the
+	// wait early, without the holder lookup; for this transaction the deadline below ends it instead.
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf("SET LOCAL lock_timeout = '%dms'", (laneSegmentLockWait+time.Second).Milliseconds())); err != nil {
+		return false, storageTxError(err, "set the lane conversion lock timeout")
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, laneSegmentLockWait)
+	defer cancel()
+
+	if _, err := tx.ExecContext(waitCtx, `SELECT pg_advisory_xact_lock($1, $2)`, laneSegmentLockClass, int32(0)); err != nil {
+		if ctx.Err() == nil && waitCtx.Err() != nil {
+			return true, waitCtx.Err()
+		}
+
+		return false, storageTxError(err, "take the lane conversion lock")
+	}
+
+	return false, nil
+}
+
+// laneSegmentLockError is the error of a segment write that gave up waiting for the lock. A caller
+// whose own context ended gets that error instead.
+func laneSegmentLockError(ctx context.Context, holder string, err error) error {
+	if ctx.Err() != nil {
+		return errors.NewStorageError("wait for the lane conversion lock", ctx.Err())
+	}
+
+	return errors.NewStorageError("the lane conversion lock is held by %s; gave up after %s. Stop that holder or let it finish, then run the command again: a run resumes from what it recorded", holder, laneSegmentLockWait, err)
+}
+
+// laneSegmentLockHolder describes the Postgres session holding the segment advisory lock, from
+// pg_locks and pg_stat_activity on a connection of its own, within 5 seconds. It never fails: a
+// holder it cannot read in that time, an exhausted pool included, is named as unidentified.
+func (s *SQL) laneSegmentLockHolder(ctx context.Context) string {
+	readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	var (
+		pid                    int64
+		app, addr, state, from string
+	)
+
+	err := s.db.QueryRowContext(readCtx, `
+		SELECT a.pid, coalesce(a.application_name, ''), coalesce(host(a.client_addr), 'local'), coalesce(a.state, ''), coalesce(to_char(a.xact_start, 'YYYY-MM-DD HH24:MI:SS TZ'), '')
+		FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+		WHERE l.locktype = 'advisory' AND l.granted AND l.classid = $1 AND l.objid = $2 AND l.objsubid = 2
+		LIMIT 1`, laneSegmentLockClass, 0).Scan(&pid, &app, &addr, &state, &from)
+	if err != nil {
+		return "a Postgres session that could not be identified (" + err.Error() + ")"
+	}
+
+	return fmt.Sprintf("Postgres backend pid %d (application %q, client %s, state %q, transaction started %s)", pid, app, addr, state, from)
 }
 
 // laneMapSqliteDDL is the same schema for SQLite.
@@ -1160,44 +1248,49 @@ func positionArg(p uint64) int64 {
 	return int64(p) //nolint:gosec // positions are checked to be below 2^56
 }
 
-// InsertLaneConversionSegment records a conversion segment's bounds and source. It is
-// insert-only: recording the same segment again is a no-op, a different segment under an ID
-// already used fails, and a new segment must append, with an ID above every recorded segment's and
-// a first position above every recorded segment's last.
-func (s *SQL) InsertLaneConversionSegment(ctx context.Context, seg lane.ConversionSegment) error {
-	if err := seg.Check(); err != nil {
+// inSegmentTx runs fn in a transaction holding the conversion segment lock (lockLaneSegmentProcess
+// and lockLaneSegmentTx), and commits it when fn succeeds. what names the write in its errors.
+func (s *SQL) inSegmentTx(ctx context.Context, what string, fn func(tx *sql.Tx) error) error {
+	release, err := s.lockLaneSegmentProcess(ctx)
+	if err != nil {
 		return err
 	}
 
-	defer s.lockLaneProcess()()
+	defer release()
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return errors.NewStorageError("begin conversion segment %d", seg.ID, err)
+		return errors.NewStorageError("begin %s", what, err)
 	}
 
 	defer func() { _ = tx.Rollback() }()
 
-	if err = s.lockLaneWrite(ctx, tx, laneSegmentLockClass, 0); err != nil {
-		return asStorageError(err, "take the lane conversion lock")
+	timedOut, err := s.lockLaneSegmentTx(ctx, tx)
+	if timedOut {
+		// Roll back first, so the holder lookup can have this transaction's connection.
+		_ = tx.Rollback()
+
+		return laneSegmentLockError(ctx, s.laneSegmentLockHolder(ctx), err)
 	}
 
-	segments, err := querySegments(ctx, tx)
 	if err != nil {
 		return err
 	}
 
-	for _, other := range segments {
-		if other.ID == seg.ID {
-			if other != seg {
-				return errors.NewProcessingError("conversion segment %d is already recorded differently", seg.ID)
-			}
-
-			return nil
-		}
+	if err = fn(tx); err != nil {
+		return err
 	}
 
-	// A new segment appends: its ID and its positions are above every recorded segment's.
+	if err = tx.Commit(); err != nil {
+		return errors.NewStorageError("commit %s", what, err)
+	}
+
+	return nil
+}
+
+// appendSegment checks that seg appends above every recorded segment, in ID and in positions, and
+// records it in tx.
+func (s *SQL) appendSegment(ctx context.Context, tx *sql.Tx, seg lane.ConversionSegment, segments []lane.ConversionSegment) error {
 	for _, other := range segments {
 		if seg.ID < other.ID {
 			return errors.NewProcessingError("conversion segment %d is below the recorded segment %d; a new segment appends above", seg.ID, other.ID)
@@ -1210,6 +1303,7 @@ func (s *SQL) InsertLaneConversionSegment(ctx context.Context, seg lane.Conversi
 
 	args := []any{int64(seg.ID), positionArg(seg.First), positionArg(seg.PrefixLast), positionArg(seg.Last), int64(seg.SourceTipBlockID), seg.SourceTipHash[:], seg.ManifestDigest[:]}
 
+	var err error
 	if s.engine == util.Postgres {
 		_, err = tx.ExecContext(ctx, insertConversionSegmentPostgres, args...)
 	} else {
@@ -1220,11 +1314,81 @@ func (s *SQL) InsertLaneConversionSegment(ctx context.Context, seg lane.Conversi
 		return errors.NewStorageError("insert conversion segment %d", seg.ID, err)
 	}
 
-	if err = tx.Commit(); err != nil {
-		return errors.NewStorageError("commit conversion segment %d", seg.ID, err)
+	return nil
+}
+
+// InsertLaneConversionSegment records a conversion segment's bounds and source. It is
+// insert-only: recording the same segment again is a no-op, a different segment under an ID
+// already used fails, and a new segment must append, with an ID above every recorded segment's and
+// a first position above every recorded segment's last.
+func (s *SQL) InsertLaneConversionSegment(ctx context.Context, seg lane.ConversionSegment) error {
+	if err := seg.Check(); err != nil {
+		return err
 	}
 
-	return nil
+	return s.inSegmentTx(ctx, fmt.Sprintf("conversion segment %d", seg.ID), func(tx *sql.Tx) error {
+		segments, err := querySegments(ctx, tx)
+		if err != nil {
+			return err
+		}
+
+		for _, other := range segments {
+			if other.ID == seg.ID {
+				if other != seg {
+					return errors.NewProcessingError("conversion segment %d is already recorded differently", seg.ID)
+				}
+
+				return nil
+			}
+		}
+
+		return s.appendSegment(ctx, tx, seg, segments)
+	})
+}
+
+// ReopenLaneConversion records seg, an empty segment, unfinished, directly above the newest
+// recorded segment, only if that segment is complete. It reads and writes under the segment lock,
+// so a segment recorded after the caller read them, by a conversion run or another reopen, turns
+// the reopen into a conflict error, even when it equals seg: an empty segment's manifest depends
+// only on its header, so the two cannot be told apart. A reopen run again after a crash reads the
+// newest segment as unfinished and stops before this call.
+func (s *SQL) ReopenLaneConversion(ctx context.Context, seg lane.ConversionSegment) error {
+	if err := seg.Check(); err != nil {
+		return err
+	}
+
+	if seg.Last+1 != seg.First || seg.PrefixLast != seg.Last {
+		return errors.NewProcessingError("conversion segment %d is not empty; a reopen records an empty segment", seg.ID)
+	}
+
+	return s.inSegmentTx(ctx, fmt.Sprintf("reopening the conversion with segment %d", seg.ID), func(tx *sql.Tx) error {
+		segments, err := querySegments(ctx, tx)
+		if err != nil {
+			return err
+		}
+
+		if len(segments) == 0 {
+			return errors.NewProcessingError("conflict: no conversion segment is recorded, so there is nothing to reopen")
+		}
+
+		newest := segments[len(segments)-1] // querySegments orders by ID
+
+		_, complete, err := segmentState(ctx, tx, newest.ID)
+		if err != nil {
+			return err
+		}
+
+		switch {
+		case newest.ID >= seg.ID:
+			return errors.NewProcessingError("conflict: another conversion run or reopen recorded segment %d after this reopen read the segments (complete: %t); run convert-lane-history --reopen again if the conversion must be reopened", newest.ID, complete)
+		case newest.ID+1 != seg.ID:
+			return errors.NewProcessingError("conversion segment %d does not follow the newest recorded segment %d", seg.ID, newest.ID)
+		case !complete:
+			return errors.NewProcessingError("conflict: conversion segment %d is not complete, so the conversion is not finished and there is nothing to reopen", newest.ID)
+		}
+
+		return s.appendSegment(ctx, tx, seg, segments)
+	})
 }
 
 // LaneConversionSegments returns every recorded segment by ID.
@@ -1290,102 +1454,87 @@ func querySegments(ctx context.Context, q queryer) ([]lane.ConversionSegment, er
 // that a block ID is not listed twice anywhere else, within a call or across calls, is checked
 // once, over the whole list, by CompleteLaneConversionSegment.
 func (s *SQL) InsertLaneConversionBlocks(ctx context.Context, segment uint32, blocks []lane.ConversionBlock) error {
-	defer s.lockLaneProcess()()
-
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return errors.NewStorageError("begin conversion blocks of segment %d", segment, err)
-	}
-
-	defer func() { _ = tx.Rollback() }()
-
-	if err = s.lockLaneWrite(ctx, tx, laneSegmentLockClass, 0); err != nil {
-		return asStorageError(err, "take the lane conversion lock")
-	}
-
-	seg, complete, err := segmentState(ctx, tx, segment)
-	if err != nil {
-		return err
-	}
-
-	if complete {
-		return errors.NewProcessingError("conversion segment %d is complete; its blocks are fixed", segment)
-	}
-
-	last, haveLast, err := lastConversionBlock(ctx, tx, segment)
-	if err != nil {
-		return err
-	}
-
-	// stored is how many blocks are recorded: sequence numbers are 0 to stored-1, with no gap.
-	stored := uint64(0)
-	if haveLast {
-		stored = uint64(last.Seq) + 1
-	}
-
-	repeatLo, repeatHi, repeats := uint32(0), uint32(0), false
-
-	var fresh []lane.ConversionBlock
-
-	for _, b := range blocks {
-		switch {
-		case uint64(b.Seq) < stored:
-			if !repeats || b.Seq < repeatLo {
-				repeatLo = b.Seq
-			}
-
-			if !repeats || b.Seq > repeatHi {
-				repeatHi = b.Seq
-			}
-
-			repeats = true
-		case uint64(b.Seq) == stored+uint64(len(fresh)):
-			fresh = append(fresh, b)
-		default:
-			return errors.NewProcessingError("conversion segment %d block %d does not follow block %d", segment, b.Seq, int64(stored)+int64(len(fresh))-1) //nolint:gosec // a segment has far fewer than 2^63 blocks
-		}
-	}
-
-	if repeats {
-		recorded, err := queryConversionBlockRange(ctx, tx, segment, repeatLo, repeatHi)
+	return s.inSegmentTx(ctx, fmt.Sprintf("conversion blocks of segment %d", segment), func(tx *sql.Tx) error {
+		seg, complete, err := segmentState(ctx, tx, segment)
 		if err != nil {
 			return err
 		}
 
+		if complete {
+			return errors.NewProcessingError("conversion segment %d is complete; its blocks are fixed", segment)
+		}
+
+		last, haveLast, err := lastConversionBlock(ctx, tx, segment)
+		if err != nil {
+			return err
+		}
+
+		// stored is how many blocks are recorded: sequence numbers are 0 to stored-1, with no gap.
+		stored := uint64(0)
+		if haveLast {
+			stored = uint64(last.Seq) + 1
+		}
+
+		repeatLo, repeatHi, repeats := uint32(0), uint32(0), false
+
+		var fresh []lane.ConversionBlock
+
 		for _, b := range blocks {
-			if uint64(b.Seq) >= stored {
-				continue
-			}
+			switch {
+			case uint64(b.Seq) < stored:
+				if !repeats || b.Seq < repeatLo {
+					repeatLo = b.Seq
+				}
 
-			if r, ok := recorded[b.Seq]; !ok || r != b {
-				return errors.NewProcessingError("conversion segment %d block %d is already recorded differently", segment, b.Seq)
+				if !repeats || b.Seq > repeatHi {
+					repeatHi = b.Seq
+				}
+
+				repeats = true
+			case uint64(b.Seq) == stored+uint64(len(fresh)):
+				fresh = append(fresh, b)
+			default:
+				return errors.NewProcessingError("conversion segment %d block %d does not follow block %d", segment, b.Seq, int64(stored)+int64(len(fresh))-1) //nolint:gosec // a segment has far fewer than 2^63 blocks
 			}
 		}
-	}
 
-	var prev *lane.ConversionBlock
-	if haveLast {
-		prev = &last
-	}
+		if repeats {
+			recorded, err := queryConversionBlockRange(ctx, tx, segment, repeatLo, repeatHi)
+			if err != nil {
+				return err
+			}
 
-	if err = checkBlocksFollow(seg, prev, fresh); err != nil {
-		return err
-	}
+			for _, b := range blocks {
+				if uint64(b.Seq) >= stored {
+					continue
+				}
 
-	for _, b := range fresh {
-		if _, err = tx.ExecContext(ctx,
-			`INSERT INTO lane_conversion_block (segment, seq, block_id, height, first, count) VALUES ($1, $2, $3, $4, $5, $6)`,
-			int64(segment), int64(b.Seq), int64(b.BlockID), int64(b.Height), positionArg(b.First), positionArg(b.Count),
-		); err != nil {
-			return errors.NewStorageError("insert conversion segment %d block %d", segment, b.Seq, err)
+				if r, ok := recorded[b.Seq]; !ok || r != b {
+					return errors.NewProcessingError("conversion segment %d block %d is already recorded differently", segment, b.Seq)
+				}
+			}
 		}
-	}
 
-	if err = tx.Commit(); err != nil {
-		return errors.NewStorageError("commit conversion blocks of segment %d", segment, err)
-	}
+		var prev *lane.ConversionBlock
+		if haveLast {
+			prev = &last
+		}
 
-	return nil
+		if err = checkBlocksFollow(seg, prev, fresh); err != nil {
+			return err
+		}
+
+		for _, b := range fresh {
+			if _, err = tx.ExecContext(ctx,
+				`INSERT INTO lane_conversion_block (segment, seq, block_id, height, first, count) VALUES ($1, $2, $3, $4, $5, $6)`,
+				int64(segment), int64(b.Seq), int64(b.BlockID), int64(b.Height), positionArg(b.First), positionArg(b.Count),
+			); err != nil {
+				return errors.NewStorageError("insert conversion segment %d block %d", segment, b.Seq, err)
+			}
+		}
+
+		return nil
+	})
 }
 
 // checkBlocksFollow checks blocks that continue a segment's stored list after prev, the last stored
@@ -1542,61 +1691,46 @@ func segmentState(ctx context.Context, q queryer, segment uint32) (lane.Conversi
 // segment's complete block list, tiling its prefix exactly; completing it again with the same
 // digest is a no-op, with another digest an error. The conversion publishes this last.
 func (s *SQL) CompleteLaneConversionSegment(ctx context.Context, segment uint32, auditDigest chainhash.Hash) error {
-	defer s.lockLaneProcess()()
-
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return errors.NewStorageError("begin completion of segment %d", segment, err)
-	}
-
-	defer func() { _ = tx.Rollback() }()
-
-	if err = s.lockLaneWrite(ctx, tx, laneSegmentLockClass, 0); err != nil {
-		return asStorageError(err, "take the lane conversion lock")
-	}
-
-	seg, complete, err := segmentState(ctx, tx, segment)
-	if err != nil {
-		return err
-	}
-
-	if complete {
-		var digest []byte
-		if err = tx.QueryRowContext(ctx, `SELECT audit_digest FROM lane_conversion_complete WHERE segment = $1`, int64(segment)).Scan(&digest); err != nil {
-			return errors.NewStorageError("read completion of segment %d", segment, err)
+	return s.inSegmentTx(ctx, fmt.Sprintf("completion of segment %d", segment), func(tx *sql.Tx) error {
+		seg, complete, err := segmentState(ctx, tx, segment)
+		if err != nil {
+			return err
 		}
 
-		if !bytes.Equal(digest, auditDigest[:]) {
-			return errors.NewProcessingError("conversion segment %d is already complete with another audit digest", segment)
+		if complete {
+			var digest []byte
+			if err = tx.QueryRowContext(ctx, `SELECT audit_digest FROM lane_conversion_complete WHERE segment = $1`, int64(segment)).Scan(&digest); err != nil {
+				return errors.NewStorageError("read completion of segment %d", segment, err)
+			}
+
+			if !bytes.Equal(digest, auditDigest[:]) {
+				return errors.NewProcessingError("conversion segment %d is already complete with another audit digest", segment)
+			}
+
+			return nil
+		}
+
+		blocks, err := queryConversionBlocks(ctx, tx, segment)
+		if err != nil {
+			return err
+		}
+
+		if err = lane.CheckConversionBlocks(seg, blocks); err != nil {
+			return errors.NewProcessingError("conversion segment %d cannot complete", segment, err)
+		}
+
+		if s.engine == util.Postgres {
+			_, err = tx.ExecContext(ctx, insertConversionCompletePostgres, int64(segment), auditDigest[:])
+		} else {
+			_, err = tx.ExecContext(ctx, insertConversionCompleteSQLite, int64(segment), auditDigest[:])
+		}
+
+		if err != nil {
+			return errors.NewStorageError("insert completion of segment %d", segment, err)
 		}
 
 		return nil
-	}
-
-	blocks, err := queryConversionBlocks(ctx, tx, segment)
-	if err != nil {
-		return err
-	}
-
-	if err = lane.CheckConversionBlocks(seg, blocks); err != nil {
-		return errors.NewProcessingError("conversion segment %d cannot complete", segment, err)
-	}
-
-	if s.engine == util.Postgres {
-		_, err = tx.ExecContext(ctx, insertConversionCompletePostgres, int64(segment), auditDigest[:])
-	} else {
-		_, err = tx.ExecContext(ctx, insertConversionCompleteSQLite, int64(segment), auditDigest[:])
-	}
-
-	if err != nil {
-		return errors.NewStorageError("insert completion of segment %d", segment, err)
-	}
-
-	if err = tx.Commit(); err != nil {
-		return errors.NewStorageError("commit completion of segment %d", segment, err)
-	}
-
-	return nil
+	})
 }
 
 // LaneConversionComplete reports whether a segment is complete.

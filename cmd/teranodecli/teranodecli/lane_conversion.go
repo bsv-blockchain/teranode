@@ -77,13 +77,19 @@ stops before the scan, as a run without it does.
 
 At utxostore_laneMigration=off, a teranode process that creates records, and the seeder and
 seedimport, refuse to start when they read the newest segment as complete, since they would create
-records without lane positions. A teranode process that cannot read it warns and starts; the
-seeder and seedimport stop. --reopen records an empty segment above a
+records without lane positions. A teranode process that cannot read it tries again every 2 seconds,
+whatever the error, until a read succeeds, and counts a service too old to have the call as not
+converted; the seeder and seedimport stop. --reopen records an empty segment above a
 complete newest one and leaves it unfinished, with no scan; it needs --manifest unless --dry-run.
 Every process then reads the conversion as not finished: off may start, and shadow is not strict
 until a run without --reopen completes a segment again. Do not run an older build on a store whose
 conversion is complete: at off it does not read the conversion record, and at shadow it rejects
 the empty segment and fails to start.
+
+Each write to the conversion record waits at most 30 seconds for the segment lock, then up to 5
+seconds to name the holder. Run the command again once the holder has finished: it resumes from what it
+recorded. --reopen fails with a conflict if another conversion run or reopen recorded the segment
+it was about to record.
 
 Like audit-lane-coverage, it opens the blockchain store with its normal startup, which can write
 to the blockchain database (its schema steps, the genesis block, background maintenance) even on a
@@ -119,6 +125,7 @@ type laneConversionChain interface {
 	LaneConversionSegments(ctx context.Context) ([]lane.ConversionSegment, error)
 	LaneConversionComplete(ctx context.Context, segment uint32) (bool, error)
 	InsertLaneConversionSegment(ctx context.Context, seg lane.ConversionSegment) error
+	ReopenLaneConversion(ctx context.Context, seg lane.ConversionSegment) error
 	CompleteLaneConversionSegment(ctx context.Context, segment uint32, auditDigest chainhash.Hash) error
 	laneMapRowInserter
 }
@@ -691,8 +698,10 @@ func runLaneReopen(ctx context.Context, src laneConversionChain, opts laneConver
 		return err
 	}
 
-	if err = src.InsertLaneConversionSegment(ctx, seg); err != nil {
-		return err
+	// The store checks again, under the segment lock, that the segment read above is still the
+	// newest and complete, so a conversion run that got there first is reported, not overwritten.
+	if err = src.ReopenLaneConversion(ctx, seg); err != nil {
+		return errors.NewProcessingError("could not record conversion segment %d; the manifest at %s was not recorded and can be removed", seg.ID, opts.manifest, err)
 	}
 
 	_, _ = fmt.Fprintf(out, "recorded conversion segment %d, empty and unfinished, from position %d at best block %s at height %d, manifest %s\n",

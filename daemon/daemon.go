@@ -146,6 +146,9 @@ type Daemon struct {
 	// crashed is set by crash; the shutdown path then skips closeClients and
 	// closeStores, as a killed process would.
 	crashed atomic.Bool
+	// alertConfigChecked is set once this process's alert service has checked its config and
+	// store, which is when alertHealthPath starts answering 200.
+	alertConfigChecked atomic.Bool
 }
 
 const (
@@ -377,31 +380,31 @@ func (d *Daemon) Start(logger ulogger.Logger, args []string, appSettings *settin
 		readyChInternal = readyChannel[0]
 	}
 
-	startErr := d.startServices(sm.Ctx, logger, appSettings, sm, args, readyChInternal)
-
-	// Whether this process's own context was already cancelled when startup
-	// failed: a signal, Stop(), or the errgroup after a running service
-	// failed. It must be read here, because the ForceShutdown below cancels
-	// sm.Ctx on every start failure.
-	cancelledDuringStart := startErr != nil && sm.Ctx.Err() != nil
-
-	d.startErrMu.Lock()
-	d.startErr = startErr
-	d.startErrMu.Unlock()
-
-	if startErr != nil {
-		logger.Errorf("error starting services: %v", startErr)
-		sm.ForceShutdown()
-		d.closeDoneOnce.Do(func() { close(d.doneCh) })
-	}
-
 	util.RegisterPrometheusMetrics()
 
 	const defaultHealthTimeout = 5 * time.Second
 
+	// The listener is bound before the services start so a separate alert process can answer
+	// alertHealthPath while its blockchain client is still connecting. Liveness and readiness
+	// stay 503 until registration has finished, as if nothing were listening yet, and the
+	// service list is not read before then.
+	var initialized atomic.Bool
+
+	d.alertConfigChecked.Store(false)
+
 	mux := http.NewServeMux()
 	healthFunc := func(liveness bool) func(http.ResponseWriter, *http.Request) {
 		return func(w http.ResponseWriter, r *http.Request) {
+			if sm.Ctx.Err() != nil {
+				http.Error(w, "daemon is stopping", http.StatusServiceUnavailable)
+				return
+			}
+
+			if !initialized.Load() {
+				http.Error(w, "services are initializing", http.StatusServiceUnavailable)
+				return
+			}
+
 			timeout := defaultHealthTimeout
 			if v := r.URL.Query().Get("timeout"); v != "" {
 				if parsed, parseErr := time.ParseDuration(v); parseErr == nil && parsed > 0 {
@@ -421,6 +424,14 @@ func (d *Daemon) Start(logger ulogger.Logger, args []string, appSettings *settin
 	mux.HandleFunc("/health", healthFunc(false))
 	mux.HandleFunc("/health/readiness", healthFunc(false))
 	mux.HandleFunc("/health/liveness", healthFunc(true))
+	mux.HandleFunc(alertHealthPath, func(w http.ResponseWriter, _ *http.Request) {
+		if sm.Ctx.Err() != nil || !d.alertConfigChecked.Load() {
+			http.Error(w, "the alert service is not running in this process", http.StatusServiceUnavailable)
+			return
+		}
+
+		w.WriteHeader(http.StatusOK)
+	})
 
 	if !healthRegistered.Load() {
 		http.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
@@ -463,6 +474,26 @@ func (d *Daemon) Start(logger ulogger.Logger, args []string, appSettings *settin
 	}()
 
 	logger.Infof("Health check endpoint listening on %s", listenAddress)
+
+	startErr := d.startServices(sm.Ctx, logger, appSettings, sm, args, readyChInternal)
+
+	// Whether this process's own context was already cancelled when startup
+	// failed: a signal, Stop(), or the errgroup after a running service
+	// failed. It must be read here, because the ForceShutdown below cancels
+	// sm.Ctx on every start failure.
+	cancelledDuringStart := startErr != nil && sm.Ctx.Err() != nil
+
+	d.startErrMu.Lock()
+	d.startErr = startErr
+	d.startErrMu.Unlock()
+
+	if startErr != nil {
+		logger.Errorf("error starting services: %v", startErr)
+		sm.ForceShutdown()
+		d.closeDoneOnce.Do(func() { close(d.doneCh) })
+	}
+
+	initialized.Store(true)
 
 	// Create a channel to receive the wait result
 	waitErr := make(chan error, 1)

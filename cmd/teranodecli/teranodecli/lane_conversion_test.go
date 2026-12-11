@@ -166,6 +166,48 @@ func TestRunLaneReopen(t *testing.T) {
 	require.Len(t, c.segments(), 2, "the run completes the reopened segment, recorded at the same best block")
 }
 
+// laneRaceChain lets a conversion run record the segment a reopen is about to record, and complete
+// it when complete is set, after the reopen has read the segments and before it writes.
+type laneRaceChain struct {
+	laneConversionChain
+	complete bool
+}
+
+func (r laneRaceChain) ReopenLaneConversion(ctx context.Context, seg lane.ConversionSegment) error {
+	if err := r.InsertLaneConversionSegment(ctx, seg); err != nil {
+		return err
+	}
+
+	if r.complete {
+		if err := r.CompleteLaneConversionSegment(ctx, seg.ID, chainhash.Hash{9}); err != nil {
+			return err
+		}
+	}
+
+	return r.laneConversionChain.ReopenLaneConversion(ctx, seg)
+}
+
+// A conversion run that records the next segment while --reopen runs, completed yet or not, makes
+// --reopen report the conflict rather than "recorded ... unfinished".
+func TestRunLaneReopenLosesToAConversionRun(t *testing.T) {
+	for _, complete := range []bool{true, false} {
+		t.Run(fmt.Sprintf("run completed %t", complete), func(t *testing.T) {
+			c := newLaneConversionHarness(t)
+
+			_, err := c.run(c.chain, c.scan(), "first.manifest", false)
+			require.NoError(t, err)
+
+			var out bytes.Buffer
+			err = runLaneReopen(c.ctx, laneRaceChain{laneConversionChain: c.chain, complete: complete}, laneConversionOptions{manifest: filepath.Join(c.dir, "reopen.manifest")}, &out)
+			require.ErrorContains(t, err, "conflict")
+			require.ErrorContains(t, err, "can be removed")
+			require.NotContains(t, out.String(), "recorded conversion segment")
+			require.Equal(t, complete, c.finished(), "the run's segment is as the run left it")
+			require.Len(t, c.segments(), 2)
+		})
+	}
+}
+
 // A store synced at shadow with nothing to fill gets one empty segment at its best block, recorded
 // complete, so the next start is strict. A second run finds it complete and records nothing.
 func TestRunLaneConversionCompletesACoveredStore(t *testing.T) {
@@ -488,6 +530,20 @@ func TestLaneConversionExecuteChecksItsFlags(t *testing.T) {
 	require.NoError(t, fs.Parse([]string{"--dry-run", "--workers", "5", "--samples", "9", "--parent-samples", "13"}))
 	require.ErrorContains(t, execute(nil), "no store")
 	require.Equal(t, []int{5, 9, 13}, []int{*scanned.workers, *scanned.samples, *scanned.parentSamples})
+
+	// --reopen opens the blockchain store and picks no scan.
+	restoreChain := openLaneConversionChain
+	t.Cleanup(func() { openLaneConversionChain = restoreChain })
+
+	openLaneConversionChain = func(ulogger.Logger, *settings.Settings) (laneConversionChain, error) {
+		return nil, errors.NewStorageError("no chain")
+	}
+
+	scanned = nil
+
+	require.NoError(t, fs.Parse([]string{"--reopen"}))
+	require.ErrorContains(t, execute(nil), "could not open the blockchain store")
+	require.Nil(t, scanned, "a reopen scans nothing")
 }
 
 // The genesis row for lane 255 position 1 is written once, a repeat writes nothing, and a store

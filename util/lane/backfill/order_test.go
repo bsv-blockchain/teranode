@@ -128,6 +128,23 @@ func TestNumberAssignsTheDesignExample(t *testing.T) {
 	require.Error(t, err, "a finished segment checks every recorded block")
 }
 
+// A source with no blocks and no suffix numbers nothing and finishes an empty segment.
+func TestNumberFinishesAnEmptySource(t *testing.T) {
+	m, err := CreateManifest(filepath.Join(t.TempDir(), "m"), testHeader())
+	require.NoError(t, err)
+
+	defer func() { require.NoError(t, m.Close()) }()
+
+	src := Source{SourceTipBlockID: testHeader().SourceTipBlockID, SourceTipHash: testHeader().SourceTipHash}
+
+	seg, err := Number(context.Background(), m, src, fakeFacts{}, MemorySeen{})
+	require.NoError(t, err)
+	require.Equal(t, testHeader().First, seg.First)
+	require.Equal(t, seg.First-1, seg.Last, "assigns nothing")
+	require.Equal(t, seg.Last, seg.PrefixLast)
+	require.True(t, m.Finished())
+}
+
 // A crash after the first block resumes into the same manifest, byte for byte.
 func TestNumberResumesAfterACrash(t *testing.T) {
 	src, facts := exampleSource()

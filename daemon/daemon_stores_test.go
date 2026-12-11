@@ -937,19 +937,25 @@ func emptyConversionBlockchainStore(t *testing.T) blockchainstore.Store {
 
 // At rows and lanes a process starts only once the newest conversion segment is complete, read
 // the same way shadow reads it; shadow starts either way and is strict only after completion; off
-// starts only before completion, or when the record cannot be read.
+// starts only before completion, reading the record again until a read succeeds, or when the
+// service predates the conversion.
 func TestDecideLaneStrictRefusesRowsBeforeTheConversion(t *testing.T) {
-	orig := laneConversionFinished
-	t.Cleanup(func() { laneConversionFinished = orig })
+	orig, origRetry := laneConversionFinished, laneConversionReadRetry
+	t.Cleanup(func() { laneConversionFinished, laneConversionReadRetry = orig, origRetry })
+
+	laneConversionReadRetry = time.Millisecond
 
 	tests := []struct {
 		name       string
 		step       settings.LaneMigration
 		finished   bool
 		readErr    error
+		readErrs   []error // errors of the first reads, before the read answers finished or readErr
+		cancelled  bool
 		emptyStore bool // the real read, in process, over a store whose empty segment is complete
 		wantErr    error
 		wantStrict bool
+		wantAsked  int // 1 when zero
 	}{
 		{name: "rows, conversion complete", step: settings.LaneMigrationRows, finished: true, wantStrict: true},
 		{name: "rows, conversion not complete", step: settings.LaneMigrationRows, wantErr: errors.ErrConfiguration},
@@ -961,7 +967,10 @@ func TestDecideLaneStrictRefusesRowsBeforeTheConversion(t *testing.T) {
 		{name: "off, conversion complete", step: settings.LaneMigrationOff, finished: true, wantErr: errors.ErrConfiguration},
 		{name: "off, empty segment complete in the store", step: settings.LaneMigrationOff, emptyStore: true, wantErr: errors.ErrConfiguration},
 		{name: "off, conversion not complete", step: settings.LaneMigrationOff},
-		{name: "off, record unreadable", step: settings.LaneMigrationOff, readErr: errors.NewServiceError("no blockchain")},
+		{name: "off, service down then up, conversion complete", step: settings.LaneMigrationOff, readErrs: []error{errors.NewServiceError("no blockchain"), errors.NewServiceError("no blockchain")}, finished: true, wantErr: errors.ErrConfiguration, wantAsked: 3},
+		{name: "off, service down then up, conversion not complete", step: settings.LaneMigrationOff, readErrs: []error{errors.NewServiceError("no blockchain")}, wantAsked: 2},
+		{name: "off, service never answers before the start is cancelled", step: settings.LaneMigrationOff, readErr: errors.NewServiceError("no blockchain"), cancelled: true, wantErr: errors.ErrServiceUnavailable},
+		{name: "off, service older than the conversion", step: settings.LaneMigrationOff, readErr: &blockchain.LaneConversionUnsupportedError{}},
 	}
 
 	for _, tt := range tests {
@@ -972,6 +981,10 @@ func TestDecideLaneStrictRefusesRowsBeforeTheConversion(t *testing.T) {
 			asked := 0
 			laneConversionFinished = func(context.Context, *Stores, ulogger.Logger, *settings.Settings) (bool, error) {
 				asked++
+				if asked <= len(tt.readErrs) {
+					return false, tt.readErrs[asked-1]
+				}
+
 				return tt.finished, tt.readErr
 			}
 
@@ -983,9 +996,17 @@ func TestDecideLaneStrictRefusesRowsBeforeTheConversion(t *testing.T) {
 				d.mainBlockchainStore = emptyConversionBlockchainStore(t)
 			}
 
-			err := d.decideLaneStrict(context.Background(), ulogger.TestLogger{}, appSettings)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			if tt.cancelled {
+				cancel()
+			}
+
+			err := d.decideLaneStrict(ctx, ulogger.TestLogger{}, appSettings)
 			if !tt.emptyStore {
-				require.Equal(t, 1, asked, "the conversion record is read once")
+				wantAsked := max(tt.wantAsked, 1)
+				require.Equal(t, wantAsked, asked, "the conversion record is read until it answers")
 			}
 
 			if tt.wantErr != nil {
