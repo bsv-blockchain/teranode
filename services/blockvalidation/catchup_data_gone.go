@@ -35,6 +35,9 @@ type blockDataGone struct {
 	// stop holds, so a peer that claims a higher height than honest peers cannot silence them.
 	askedPeers []string
 	recheckAt  time.Time
+	// recheckAdmitted is set when a catchup item runs because the recheck is due. Only the next
+	// verdict for the block, which comes from that run, sets a new recheckAt.
+	recheckAdmitted bool
 }
 
 // markPeerNotFound marks wrapped when the HTTP error under it is the peer's 404. util.buildHTTPError
@@ -140,9 +143,10 @@ func (u *Server) stopCatchupForGoneData(ctx context.Context, found *blockDataGon
 	if previous != nil && previous.blockHash == gone.blockHash {
 		gone.askedPeers = unionPeerIDs(previous.askedPeers, gone.askedPeers)
 
-		// A repeat verdict before the recheck is due keeps the deadline, so new peers that answer
-		// 404 cannot postpone the recheck of the peers already skipped.
-		if time.Now().Before(previous.recheckAt) {
+		// Only the run admitted as the due recheck sets a new deadline. A verdict from any other
+		// run keeps it, even one that ends after it, so new peers that answer 404 cannot postpone
+		// the recheck of the peers already skipped.
+		if !previous.recheckAdmitted {
 			gone.recheckAt = previous.recheckAt
 		}
 	}
@@ -192,6 +196,14 @@ func (u *Server) skipCatchupWhileDataGone(ctx context.Context, target *chainhash
 	}
 
 	if !time.Now().Before(gone.recheckAt) {
+		u.blockDataGoneMu.Lock()
+		if u.blockDataGone == gone {
+			admitted := *gone
+			admitted.recheckAdmitted = true
+			u.blockDataGone = &admitted
+		}
+		u.blockDataGoneMu.Unlock()
+
 		return false
 	}
 

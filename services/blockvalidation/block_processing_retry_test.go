@@ -749,10 +749,19 @@ func TestProcessCatchupChItem(t *testing.T) {
 		require.Equal(t, []string{"first", "second"}, u.blockDataGone.askedPeers)
 		require.Equal(t, firstRecheck, u.blockDataGone.recheckAt, "a repeat verdict before the recheck must not postpone it")
 
-		// Once the recheck is due, the verdict it brings sets the next deadline.
-		u.blockDataGone.recheckAt = time.Now().Add(-time.Second)
+		// A verdict that lands after the deadline from a run not admitted as the recheck keeps it.
+		pastDue := time.Now().Add(-time.Second)
+		u.blockDataGone.recheckAt = pastDue
 		u.stopCatchupForGoneData(ctx, &blockDataGone{blockHash: goneHash, parentHash: *tip.Hash(), height: 417, peers: 1, askedPeers: []string{"third"}})
-		require.True(t, u.blockDataGone.recheckAt.After(time.Now()), "a due recheck's verdict sets a new deadline")
+		require.Equal(t, pastDue, u.blockDataGone.recheckAt, "a run that was not the recheck must not postpone it")
+
+		// The run admitted as the due recheck sets the next deadline, once.
+		require.False(t, u.skipCatchupWhileDataGone(ctx, &goneHash, "first"), "a due recheck runs")
+		u.stopCatchupForGoneData(ctx, &blockDataGone{blockHash: goneHash, parentHash: *tip.Hash(), height: 417, peers: 1, askedPeers: []string{"first"}})
+		nextRecheck := u.blockDataGone.recheckAt
+		require.True(t, nextRecheck.After(time.Now()), "a due recheck's verdict sets a new deadline")
+		u.stopCatchupForGoneData(ctx, &blockDataGone{blockHash: goneHash, parentHash: *tip.Hash(), height: 417, peers: 1, askedPeers: []string{"fourth"}})
+		require.Equal(t, nextRecheck, u.blockDataGone.recheckAt, "a later verdict in the same stop keeps the new deadline")
 	})
 
 	t.Run("data gone ends when the tip moves", func(t *testing.T) {
