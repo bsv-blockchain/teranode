@@ -12,6 +12,7 @@
     - [2.6. Forks](#26-forks)
     - [2.7. Admin](#27-admin)
     - [2.8. WebSocket Test](#28-websocket-test)
+    - [2.9. Alerts](#29-alerts)
 3. [Technology](#3-technology)
 4. [Running the Dashboard](#4-running-the-dashboard)
 5. [Configuration](#5-configuration)
@@ -302,6 +303,27 @@ The WebSocket test page (`/wstest`) provides connection testing tools:
 - Message count tracking
 - First node_status logging
 
+### 2.9. Alerts
+
+The alerts page (`/alerts`) lists the alert-system alerts the node's alert service has stored, newest first, via `GET /api/v1/alerts`:
+
+| Column | Description |
+|--------|-------------|
+| Seq | Alert sequence number |
+| Type | Alert type (informational, freeze/unfreeze/confiscate UTXO, ban/unban peer, invalidate block, set keys) |
+| Alert time | Signed alert time (local time, UTC on hover) |
+| Received | When this node received the alert |
+| Processed | Whether the alert has been processed |
+| Summary | Decoded alert content |
+
+**Features:**
+
+- Click a row to show the alert hash and raw alert bytes
+- Pagination (20 alerts per page)
+- Refreshes every 30 seconds, or on demand with the refresh button
+
+The page shows an error when the alert service is not configured (`alert_grpcAddress` is empty) or its gRPC listener (`alert_grpcListenAddress`) is not reachable.
+
 ## 3. Technology
 
 The dashboard is built with modern web technologies:
@@ -448,6 +470,10 @@ The dashboard connects to these Asset Server endpoints:
 **Blockchain:**
 
 - `GET /api/blockchain/locator`: Block locator for consensus
+
+**Alerts:**
+
+- `GET /api/v1/alerts`: Stored alert-system alerts
 
 ## 6. Related Documentation
 

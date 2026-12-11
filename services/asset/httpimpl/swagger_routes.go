@@ -545,6 +545,16 @@ package httpimpl
 //   500: errorResponse
 //   503: errorResponse
 
+// ========== Alerts ==========
+
+// swagger:route GET /api/v1/alerts alerts getAlerts
+// Get the alert-system alerts this node has stored, newest first.
+// Query parameters: limit (default 20, max 100), offset.
+// responses:
+//   200: alertsResponse
+//   400: errorResponse
+//   503: errorResponse
+
 // ========== Catchup & Service Status ==========
 
 // swagger:route GET /api/v1/catchup/status status getCatchupStatus

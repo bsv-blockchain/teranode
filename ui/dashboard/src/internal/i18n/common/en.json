@@ -405,6 +405,23 @@
       "menu-label": "Admin",
       "title": "Admin Dashboard"
     },
+    "alerts": {
+      "menu-label": "Alerts",
+      "title": "Alert System",
+      "refresh": "Refresh",
+      "empty": "No alerts received yet",
+      "error": "Could not load alerts",
+      "col-seq": "Seq",
+      "col-type": "Type",
+      "col-alert-time": "Alert time",
+      "col-received": "Received",
+      "col-processed": "Processed",
+      "col-summary": "Summary",
+      "hash": "Hash",
+      "raw": "Raw",
+      "yes": "Yes",
+      "no": "No"
+    },
     "settings": {
       "menu-label": "Settings",
       "title": "Settings Reference",
