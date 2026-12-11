@@ -161,10 +161,13 @@ func scaleEnvFloat(t *testing.T, key string, def float64) float64 {
 func sampleHeap() (stop func() uint64) {
 	sample := []metrics.Sample{{Name: "/memory/classes/heap/objects:bytes"}}
 	done := make(chan struct{})
+	stopped := make(chan struct{})
 
 	var peak atomic.Uint64
 
 	go func() {
+		defer close(stopped)
+
 		ticker := time.NewTicker(50 * time.Millisecond)
 		defer ticker.Stop()
 
@@ -185,6 +188,8 @@ func sampleHeap() (stop func() uint64) {
 
 	return func() uint64 {
 		close(done)
+		<-stopped
+
 		return peak.Load()
 	}
 }
