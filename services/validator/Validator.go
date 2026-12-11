@@ -1369,7 +1369,7 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 			fenceErr error
 		)
 
-		existing, rewrite, fenceErr = v.releaseFencedRecord(decoupledCtx, tx, blockHeight)
+		existing, rewrite, fenceErr = v.releaseFencedRecord(decoupledCtx, tx, blockHeight, errors.Is(err, errors.ErrTxConflicting))
 		if fenceErr != nil {
 			return nil, fenceErr
 		}
@@ -2263,16 +2263,18 @@ func (v *Validator) unfinishedWriteContext(ctx context.Context) (context.Context
 // it (marked it conflicting) and stopped, and reports whether tx is to be written again. A record that
 // is not fenced, or that another kind of create holds (ErrTxCreating), is left to the caller's
 // "already exists" path, as on main; so is one another writer finished first. existing is the record's
-// metadata when no release ran, so that path need not read it again.
-func (v *Validator) releaseFencedRecord(ctx context.Context, tx *bt.Tx, blockHeight uint32) (existing *meta.Data, rewrite bool, err error) {
+// metadata when no release ran, so that path need not read it again. foundMarked is whether the create
+// found the record marked by a settle or a release (ErrTxConflicting inside its ErrTxExists).
+func (v *Validator) releaseFencedRecord(ctx context.Context, tx *bt.Tx, blockHeight uint32, foundMarked bool) (existing *meta.Data, rewrite bool, err error) {
 	txID := tx.TxIDChainHash().String()
 
 	existing, err = v.existingTxMeta(ctx, tx.TxIDChainHash())
 
-	// A release deleted the record after this call's create found it, and may have given back its
-	// inputs before this call's spends landed. With no record the transaction is written again, as
-	// after a release here; the rewrite's spend of an input this call holds is its own repeat.
-	if _, unfinished := utxo.As[utxo.UnfinishedListWriter](v.utxoStore); unfinished && errors.Is(err, errors.ErrTxNotFound) {
+	// A release deleted the record this call's create found marked, and may have given back its inputs
+	// before this call's spends landed. With no record the transaction is written again, as after a
+	// release here; the rewrite's spend of an input this call holds is its own repeat. Any other record
+	// gone at this read, which no release deleted, is answered as on main.
+	if foundMarked && errors.Is(err, errors.ErrTxNotFound) {
 		return nil, true, nil
 	}
 

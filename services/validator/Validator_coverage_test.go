@@ -697,28 +697,45 @@ func TestValidator_ValidateInternal_CreateConflicting_MarksTheStoredFamily(t *te
 // A duplicate submission reads the stored record once: the read that looks for a stopped settle or
 // release answers the "already exists" path too.
 func TestValidator_ValidateInternal_DuplicateReadsTheRecordOnce(t *testing.T) {
-	ctx := context.Background()
-	mockStore := &utxo.MockUtxostore{}
+	// A record gone at the read, on a store that writes no unfinished record, is answered as on main.
+	for _, tc := range []struct {
+		name    string
+		readErr error
+	}{
+		{name: "the record is read once"},
+		{name: "a record gone at the read is not written again", readErr: errors.NewTxNotFoundError("deleted")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			mockStore := &utxo.MockUtxostore{}
 
-	validator, err := New(ctx, ulogger.TestLogger{}, test.CreateBaseTestSettings(t), mockStore, nil, nil, nil, nil, nil)
-	require.NoError(t, err)
-	v := validator.(*Validator)
+			validator, err := New(ctx, ulogger.TestLogger{}, test.CreateBaseTestSettings(t), mockStore, nil, nil, nil, nil, nil)
+			require.NoError(t, err)
+			v := validator.(*Validator)
 
-	privateKey, publicKey := bec.PrivateKeyFromBytes([]byte("THIS_IS_A_DETERMINISTIC_PRIVATE_KEY"))
-	coinbaseTx := transactions.Create(t, transactions.WithCoinbaseData(100, "/Test miner/"), transactions.WithP2PKHOutputs(1, 50e8, publicKey))
-	tx := transactions.Create(t, transactions.WithPrivateKey(privateKey), transactions.WithInput(coinbaseTx, 0),
-		transactions.WithP2PKHOutputs(1, 1000), transactions.WithChangeOutput())
+			privateKey, publicKey := bec.PrivateKeyFromBytes([]byte("THIS_IS_A_DETERMINISTIC_PRIVATE_KEY"))
+			coinbaseTx := transactions.Create(t, transactions.WithCoinbaseData(100, "/Test miner/"), transactions.WithP2PKHOutputs(1, 50e8, publicKey))
+			tx := transactions.Create(t, transactions.WithPrivateKey(privateKey), transactions.WithInput(coinbaseTx, 0),
+				transactions.WithP2PKHOutputs(1, 1000), transactions.WithChangeOutput())
 
-	mockStore.On("ParentOutputsForValidation", mock.Anything, mock.Anything).Return(parentOutputsOf(coinbaseTx, utxo.ParentOutputNotMined), nil)
-	mockStore.On("GetBlockState").Return(utxo.BlockState{Height: 100, MedianTime: 1000000000})
-	mockStore.On("SpendAndCreate", mock.Anything, tx, mock.Anything, mock.Anything).Return(&meta.Data{}, []*utxo.Spend{}, errors.NewTxExistsError("already exists")).Once()
-	mockStore.On("GetMeta", mock.Anything, tx.TxIDChainHash(), mock.Anything).Return(nil).Once()
+			mockStore.On("ParentOutputsForValidation", mock.Anything, mock.Anything).Return(parentOutputsOf(coinbaseTx, utxo.ParentOutputNotMined), nil)
+			mockStore.On("GetBlockState").Return(utxo.BlockState{Height: 100, MedianTime: 1000000000})
+			mockStore.On("SpendAndCreate", mock.Anything, tx, mock.Anything, mock.Anything).Return(&meta.Data{}, []*utxo.Spend{}, errors.NewTxExistsError("already exists")).Once()
+			mockStore.On("GetMeta", mock.Anything, tx.TxIDChainHash(), mock.Anything).Return(tc.readErr).Once()
 
-	_, err = v.validateInternal(ctx, tx, 100, &Options{})
-	require.NoError(t, err)
+			_, err = v.validateInternal(ctx, tx, 100, &Options{})
 
-	mockStore.AssertExpectations(t)
-	mockStore.AssertNumberOfCalls(t, "GetMeta", 1)
+			if tc.readErr != nil {
+				require.ErrorContains(t, err, "cannot be answered")
+			} else {
+				require.NoError(t, err)
+			}
+
+			mockStore.AssertExpectations(t)
+			mockStore.AssertNumberOfCalls(t, "GetMeta", 1)
+			mockStore.AssertNumberOfCalls(t, "SpendAndCreate", 1)
+		})
+	}
 }
 
 // TestValidator_ValidateInternal_CreateConflicting_TxAlreadyExistsEvictsTxMeta pins
@@ -1573,7 +1590,8 @@ func TestValidator_CreateConflicting_UnfinishedRecordOnAerospike(t *testing.T) {
 		// later level of the fallback reaches it.
 		unfinishedChild bool
 		// deletedBeforeRead: another release deletes the marked record between this create and its read.
-		deletedBeforeRead bool
+		// finished: the record is finished, holding its input, so the delete is no release's.
+		deletedBeforeRead, finished bool
 	}{
 		{name: "a finished double spend holds the input"},
 		{name: "an unfinished double spend holds the input", unfinishedWinner: true},
@@ -1582,6 +1600,7 @@ func TestValidator_CreateConflicting_UnfinishedRecordOnAerospike(t *testing.T) {
 		{name: "a fence stopped after its mark, released and written valid in a block", marked: true},
 		{name: "a fence stopped after its mark, released and written valid outside a block", marked: true, outsideBlock: true},
 		{name: "a fenced record another release deletes before the read is written valid", marked: true, deletedBeforeRead: true},
+		{name: "a finished record deleted before the read is not written again", finished: true, deletedBeforeRead: true},
 		{name: "a settled record's unfinished child gives back its outside spend", unfinishedChild: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1647,6 +1666,10 @@ func TestValidator_CreateConflicting_UnfinishedRecordOnAerospike(t *testing.T) {
 				key, keyErr := aerospike.NewKey(db.GetNamespace(), db.GetName(), tx.TxIDChainHash()[:])
 				require.NoError(t, keyErr)
 				require.Nil(t, db.GetClient().Put(nil, key, aerospike.BinMap{fields.Conflicting.String(): true}))
+			case tc.finished:
+				_, err = db.SpendInputs(ctx, tx, height, lane.None, []bool{true}, utxo.IgnoreFlags{})
+				require.NoError(t, err)
+				require.NoError(t, db.FinishUnfinished(ctx, []chainhash.Hash{*tx.TxIDChainHash()})[0])
 			case tc.unfinishedWinner:
 				_, err = db.CreateUnfinished(ctx, other, height)
 				require.NoError(t, err)
@@ -1694,6 +1717,15 @@ func TestValidator_CreateConflicting_UnfinishedRecordOnAerospike(t *testing.T) {
 
 			txSpends, spendsErr := utxo.GetSpends(tx)
 			require.NoError(t, spendsErr)
+
+			if tc.finished {
+				require.ErrorContains(t, err, "cannot be answered")
+
+				_, getErr := db.Get(ctx, tx.TxIDChainHash(), fields.Creating)
+				require.True(t, errors.Is(getErr, errors.ErrTxNotFound), "the transaction was written again: %v", getErr)
+
+				return
+			}
 
 			if tc.marked {
 				require.NoError(t, err, "nothing refuses the transaction now")
