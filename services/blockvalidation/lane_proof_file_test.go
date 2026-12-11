@@ -9,8 +9,10 @@ import (
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
+	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/blob/storetypes"
@@ -180,13 +182,30 @@ func TestMinedStepWritesTheBlocksProofFile(t *testing.T) {
 	}
 }
 
-// pruneAfterProofWrite deletes the block's proof file at the first lowering or cancel after each
-// write, as a pruner that took the file's deletion row before the write cancelled it deletes from
-// its copy of the row. times is how many writes it deletes, -1 for every one.
+// pruneAfterProofWrite deletes the block's proof file once the rows insert has gone in
+// (pruneAtRowsInsert), and then at the first lowering or cancel after each rewrite, as a pruner that
+// took the file's deletion row before the step cancelled it deletes from its copy of the row. times
+// is how many deletes it makes, -1 for every one. existsFails makes the file's Exists fail.
 type pruneAfterProofWrite struct {
 	blob.Store
-	times, deleted int
-	written        bool
+	times, deleted    int
+	inserted, written bool
+	existsFails       bool
+}
+
+func (s *pruneAfterProofWrite) due() bool {
+	return s.inserted && (s.times < 0 || s.deleted < s.times)
+}
+
+func (s *pruneAfterProofWrite) prune(ctx context.Context, key []byte) error {
+	s.inserted = true
+	if !s.due() {
+		return nil
+	}
+
+	s.deleted++
+
+	return s.Store.Del(ctx, key, fileformat.FileTypeLaneProof)
 }
 
 func (s *pruneAfterProofWrite) Set(ctx context.Context, key []byte, fileType fileformat.FileType, value []byte, opts ...options.FileOption) error {
@@ -202,7 +221,7 @@ func (s *pruneAfterProofWrite) SetDAH(ctx context.Context, key []byte, fileType 
 		return err
 	}
 
-	if fileType == fileformat.FileTypeLaneProof && s.written && (s.times < 0 || s.deleted < s.times) {
+	if fileType == fileformat.FileTypeLaneProof && s.written && s.due() {
 		s.written = false
 		s.deleted++
 
@@ -212,19 +231,45 @@ func (s *pruneAfterProofWrite) SetDAH(ctx context.Context, key []byte, fileType 
 	return nil
 }
 
-// A pruner delete of the proof file that lands after the mined step's write and keep is caught
-// before mined_set: the file is written again, and if it is gone again strict refuses the block.
+func (s *pruneAfterProofWrite) Exists(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...options.FileOption) (bool, error) {
+	if fileType == fileformat.FileTypeLaneProof && s.existsFails {
+		return false, errors.NewStorageError("the subtree store cannot say whether the proof file is there")
+	}
+
+	return s.Store.Exists(ctx, key, fileType, opts...)
+}
+
+// pruneAtRowsInsert has its pruneAfterProofWrite delete the block's proof file once the rows
+// insert has gone in.
+type pruneAtRowsInsert struct {
+	blockchain.ClientI
+	p *pruneAfterProofWrite
+}
+
+func (c pruneAtRowsInsert) InsertLaneMapRows(ctx context.Context, hash *chainhash.Hash, rows []lane.MapRow) error {
+	if err := c.ClientI.InsertLaneMapRows(ctx, hash, rows); err != nil {
+		return err
+	}
+
+	return c.p.prune(ctx, hash[:])
+}
+
+// A pruner delete of the proof file that lands once the rows are in is caught before mined_set: the
+// file is written again, and if it is gone again, or the check fails, strict refuses the block.
 func TestMinedStepRewritesAProofFileAPrunerDeleted(t *testing.T) {
 	cases := []struct {
 		name   string
 		strict bool
-		// times is how many of the step's writes the pruner deletes, -1 for every one.
-		times int
+		// times is how many deletes the pruner makes, -1 for every one.
+		times       int
+		existsFails bool
 	}{
 		{name: "deleted once, at strict", strict: true, times: 1},
 		{name: "deleted every time, at strict", strict: true, times: -1},
 		{name: "deleted once, before strict", times: 1},
 		{name: "deleted every time, before strict", times: -1},
+		{name: "the check fails, at strict", strict: true, existsFails: true},
+		{name: "the check fails, before strict", existsFails: true},
 	}
 
 	for i, c := range cases {
@@ -232,8 +277,9 @@ func TestMinedStepRewritesAProofFileAPrunerDeleted(t *testing.T) {
 			ctx := context.Background()
 			f := minedProofFixture(t, fmt.Sprintf("PROOF_PRUNED_%d", i), c.strict)
 
-			pruner := &pruneAfterProofWrite{Store: f.bv.subtreeStore, times: c.times}
+			pruner := &pruneAfterProofWrite{Store: f.bv.subtreeStore, times: c.times, existsFails: c.existsFails}
 			f.bv.subtreeStore = pruner
+			f.bv.blockchainClient = pruneAtRowsInsert{ClientI: f.bv.blockchainClient, p: pruner}
 			failures := lane.ProofFileFailures(lane.BlockPeer)
 			refusals := lane.StrictRefusals(laneBlockValidationService, lane.StrictMinedStep, lane.StrictReasonProofFile)
 
@@ -265,8 +311,10 @@ func TestMinedStepRewritesAProofFileAPrunerDeleted(t *testing.T) {
 			require.Equal(t, refusals+1, lane.StrictRefusals(laneBlockValidationService, lane.StrictMinedStep, lane.StrictReasonProofFile))
 			require.False(t, blockMined(t, f), "mined_set stays false for the retry")
 
-			// The retry, once the pruner is done, writes the file and marks the block mined.
+			// The retry, once the pruner is done and the store answers, writes the file and marks the
+			// block mined.
 			pruner.times = 0
+			pruner.existsFails = false
 
 			cachedWithSubtrees(t, f)
 			require.NoError(t, f.bv.setTxMinedStatus(ctx, f.block.Hash()))
