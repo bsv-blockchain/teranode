@@ -124,7 +124,6 @@ func newTestStoreWith(t *testing.T, tune func(*settings.Settings)) (*Store, cont
 	require.NoError(t, err)
 
 	closeOnCleanup(t, s)
-	requireNoCopyFallbacks(t, s)
 	rememberDSN(t, s, dsn)
 
 	return s, ctx

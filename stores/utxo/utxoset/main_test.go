@@ -139,6 +139,8 @@ func closeOnCleanup(t testing.TB, s *Store) {
 		_ = held.Close(context.Background())
 		held = nil
 	})
+
+	requireNoCopyFallbacks(t, s)
 }
 
 // requireNoCopyFallbacks fails the test if any of s's COPYs fell back to its ON CONFLICT statement.
@@ -188,7 +190,6 @@ func openPeerStore(t *testing.T, base *Store, tweak func(q url.Values)) *Store {
 	require.NoError(t, err, "opening a second store on the test database")
 
 	closeOnCleanup(t, s)
-	requireNoCopyFallbacks(t, s)
 	rememberDSN(t, s, dsn)
 
 	return s

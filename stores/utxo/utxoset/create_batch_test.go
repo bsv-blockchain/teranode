@@ -173,55 +173,65 @@ func plantIdentity(t *testing.T, s *Store, ctx context.Context, tx *bt.Tx) {
 // its COPY. The claim must rerun on ON CONFLICT DO NOTHING and answer ErrTxExists for that
 // transaction alone, keeping the rest of the batch and the spends in its database transaction.
 func TestCreateClaimFallsBackWhenItsCopyCollides(t *testing.T) {
-	for _, path := range []string{"create batch", "spend and create"} {
-		t.Run(path, func(t *testing.T) {
-			s, ctx := newTestStore(t)
+	stores := []struct {
+		name string
+		open func(*testing.T) (*Store, context.Context)
+	}{
+		{"plain", newTestStore},
+		{"every lane column", newLaneCopyStore},
+	}
 
-			parent := mkTx(t, 1, 5_000)
-			_, err := s.Create(ctx, parent, 100)
-			require.NoError(t, err)
+	for _, store := range stores {
+		for _, path := range []string{"create batch", "spend and create"} {
+			t.Run(store.name+"/"+path, func(t *testing.T) {
+				s, ctx := store.open(t)
 
-			target := childOf(t, parent, 0)
-			other := mkTx(t, 2, 6_000)
+				parent := mkTx(t, 1, 5_000)
+				_, err := s.Create(ctx, parent, 100)
+				require.NoError(t, err)
 
-			s.beforeClaimCopy = func() { plantIdentity(t, s, ctx, target) }
+				target := childOf(t, parent, 0)
+				other := mkTx(t, 2, 6_000)
 
-			var targetErr error
+				s.beforeClaimCopy = func() { plantIdentity(t, s, ctx, target) }
 
-			if path == "create batch" {
-				res := runCreateBatch(t, s, 200, target, other)
-				targetErr = res[0].err
-				require.NoError(t, res[1].err, "the other transaction in the batch must still store")
-				require.True(t, identExists(t, s, ctx, other), "the other transaction's identity must be stored")
+				var targetErr error
 
-				var outputs int
-				require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM utxo WHERE txid = $1`, hashBytes(other)).Scan(&outputs))
-				require.Equal(t, 2, outputs, "the other transaction's outputs must be stored")
+				if path == "create batch" {
+					res := runCreateBatch(t, s, 200, target, other)
+					targetErr = res[0].err
+					require.NoError(t, res[1].err, "the other transaction in the batch must still store")
+					require.True(t, identExists(t, s, ctx, other), "the other transaction's identity must be stored")
 
+					var outputs int
+					require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM utxo WHERE txid = $1`, hashBytes(other)).Scan(&outputs))
+					require.Equal(t, 2, outputs, "the other transaction's outputs must be stored")
+
+					var bodies int
+					require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM tx_body WHERE txid = $1`, hashBytes(other)).Scan(&bodies))
+					require.Equal(t, 1, bodies, "the other transaction's body must be stored")
+				} else {
+					var spends []*utxo.Spend
+
+					_, spends, targetErr = s.SpendAndCreate(ctx, target, 200)
+					require.Len(t, spends, 1, "the spend stays in the transaction the claim rolled back inside")
+					var live int
+					require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM utxo WHERE txid = $1`, hashBytes(parent)).Scan(&live))
+					require.Zero(t, live, "the parent output must be spent")
+				}
+
+				require.True(t, errors.Is(targetErr, errors.ErrTxExists), "want ErrTxExists, got %v", targetErr)
+				require.Equal(t, int64(1), s.claimCopyFallbacks.Swap(0), "the collision must take the fallback once")
+
+				var size int32
+				require.NoError(t, s.pool.QueryRow(ctx, `SELECT size_in_bytes FROM tx_ident WHERE txid = $1`,
+					hashBytes(target)).Scan(&size))
+				require.Equal(t, int32(1), size, "the planted row must be the one left")
 				var bodies int
-				require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM tx_body WHERE txid = $1`, hashBytes(other)).Scan(&bodies))
-				require.Equal(t, 1, bodies, "the other transaction's body must be stored")
-			} else {
-				var spends []*utxo.Spend
-
-				_, spends, targetErr = s.SpendAndCreate(ctx, target, 200)
-				require.Len(t, spends, 1, "the spend stays in the transaction the claim rolled back inside")
-				var live int
-				require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM utxo WHERE txid = $1`, hashBytes(parent)).Scan(&live))
-				require.Zero(t, live, "the parent output must be spent")
-			}
-
-			require.True(t, errors.Is(targetErr, errors.ErrTxExists), "want ErrTxExists, got %v", targetErr)
-			require.Equal(t, int64(1), s.claimCopyFallbacks.Swap(0), "the collision must take the fallback once")
-
-			var size int32
-			require.NoError(t, s.pool.QueryRow(ctx, `SELECT size_in_bytes FROM tx_ident WHERE txid = $1`,
-				hashBytes(target)).Scan(&size))
-			require.Equal(t, int32(1), size, "the planted row must be the one left")
-			var bodies int
-			require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM tx_body WHERE txid = $1`, hashBytes(target)).Scan(&bodies))
-			require.Zero(t, bodies, "no body for a transaction the claim did not take")
-		})
+				require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM tx_body WHERE txid = $1`, hashBytes(target)).Scan(&bodies))
+				require.Zero(t, bodies, "no body for a transaction the claim did not take")
+			})
+		}
 	}
 }
 

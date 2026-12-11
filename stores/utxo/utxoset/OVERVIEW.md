@@ -107,7 +107,7 @@ The key, `ukey`, is the first 12 bytes of the transaction id followed by the out
 
 **`tx_ident`.** The identity row of a transaction above the checkpoint, from the mempool or from a block, until the stamp processes it: fee, size, its inputs (`tx_inpoints`), lock time, flags, and the `off_chain_since` marker. A set marker means the transaction is not on the main chain (it waits, or a reorg took its block away). A clear marker means the last word was "a main-chain block contains it", and the row waits for the stamp. Below the highest checkpoint, most transactions arrive in blocks, so this table stays almost empty. The node does not stop other writers during sync: unsolicited legacy `tx` messages, propagation and the validator's Kafka consumer can each keep a transaction unmined before its block arrives. Such a transaction gets an identity row, and the stamp removes it.
 
-**`tx_mined`.** One row for each (transaction, block) pair. Competing blocks can each have a row for the same transaction, and no row says which block won. Rows are only inserted (`ON CONFLICT DO NOTHING`) and deleted, never changed, so any number of writers in any order leave the same contents. The stamp decides the winner from the chain.
+**`tx_mined`.** One row for each (transaction, block) pair. Competing blocks can each have a row for the same transaction, and no row says which block won. Rows are only inserted and deleted, never changed, and the key (transaction, height, block) admits each pair once, so any number of writers in any order leave the same contents. The stamp decides the winner from the chain.
 
 **`tx_body`.** The bytes, and nothing else. This is the only part of a transaction whose life has a fixed horizon. Keeping the bytes for as long as an output is unspent would make the store a permanent transaction archive, which on mainnet measured at 136 GB.
 
@@ -231,7 +231,7 @@ The store refuses to start with `pruner_skipDuringCatchup=true`. On this store t
 
 ## 12. Crashes and repeats
 
-- **A repeated block.** The identity key and `ON CONFLICT DO NOTHING` on containment make a re-applied block write nothing new. A repeated spend by the same spender is recognised from its undo copy.
+- **A repeated block.** The identity key and the containment key make a re-applied block write nothing new: the create and the mine probe for the rows the block still needs and find none. A repeated spend by the same spender is recognised from its undo copy.
 - **A recreated old partition.** `tx_mined_floor` remembers the highest dropped `tx_mined` partition, and the store refuses to create a partition at or below it. Otherwise a very late block could claim every transaction in it again and double its UTXOs.
 - **A crash during the stamp.** Each page commits on its own and is safe to run again. The completion record is written last.
 - **A crash during the pruner.** Each drop is one partition. An interrupted detach is finished on the next pass.

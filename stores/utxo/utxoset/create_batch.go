@@ -917,6 +917,8 @@ const claimSavepoint = "utxoset_claim_copy"
 // and the COPY run under a savepoint, and a unique violation on tx_ident rolls back to it and runs
 // the claim on ON CONFLICT DO NOTHING, which answers that transaction as one the store holds.
 // Each such fallback is counted (copyFallbacks); the count stays at zero while the rule holds.
+// Writes inside the savepoint take a transaction id of their own, so a database transaction that
+// claims a row uses two transaction ids where main's single statement used one.
 func (s *Store) claimIdentities(ctx context.Context, dbTx pgx.Tx, p *createPlan) (map[int32]struct{}, error) {
 	probe, claim := createIdentProbeSQL, createIdentClaimSQL
 	if s.laneColumn {
@@ -1507,7 +1509,7 @@ func newCreateBatcher(s *Store, size int, duration time.Duration, drainMode, gre
 // fails the batch, which rolls back. nil in production.
 var createBatchBeforeCommit func() error
 
-// sendCreateBatch flushes a batch of Creates as one statement.
+// sendCreateBatch flushes a batch of Creates in one database transaction.
 func (s *Store) sendCreateBatch(batch []*createItem) {
 	// Marks this batch as in flight so Close waits for the database work, not merely for the
 	// hand-off. See createInFlight on Store.
