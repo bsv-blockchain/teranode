@@ -258,8 +258,8 @@ const keepSubtreeFilesTimeout = time.Minute
 var setMinedSubtreeFileTypes = []fileformat.FileType{fileformat.FileTypeSubtree, fileformat.FileTypeSubtreeToCheck, fileformat.FileTypeSubtreeData, fileformat.FileTypeSubtreeLaneBitmaps}
 
 // keepSubtreeFiles runs after a setMined attempt for block failed. It extends the delete-at height
-// of the block's subtree files to the retention counted from the best height, so the retry still
-// finds them. The extension only moves a scheduled deletion later and never schedules one, so a file
+// of the block's subtree files, and at utxostore_laneMigration shadow and later of its proof file, to the retention counted from the best
+// height, so the retry still finds them. The extension only moves a scheduled deletion later and never schedules one, so a file
 // the block persister made permanent stays permanent. A file already gone is passed over; of those,
 // setMined fetches only a subtree list from a peer.
 func (u *BlockValidation) keepSubtreeFiles(ctx context.Context, block *model.Block) {
@@ -294,6 +294,14 @@ func (u *BlockValidation) keepSubtreeFiles(ctx context.Context, block *model.Blo
 				failed++
 				lastErr = setErr
 			}
+		}
+	}
+
+	if u.settings.UtxoStore.LaneMigration.Stamps() {
+		blockHash := block.Hash()
+		if setErr := u.subtreeStore.SetDAH(ctx, blockHash[:], fileformat.FileTypeLaneProof, dah, options.WithExtendOnly()); setErr != nil && !subtreeAbsent(setErr) {
+			failed++
+			lastErr = setErr
 		}
 	}
 

@@ -530,6 +530,10 @@ func minedKillRun(t *testing.T, kind quickLaneStore, files, reservedID bool, k *
 		return minedKillResult{names: names, failure: "the block is mined without its rows", firstErr: firstErr, died: died}
 	}
 
+	if fault := proofFileFault(t, f, subtreeStore); blockMined(t, f) && fault != "" {
+		return minedKillResult{names: names, failure: "the block is mined with " + fault, firstErr: firstErr, died: died}
+	}
+
 	next := restartedBlockValidation(t, f, utxoStore, subtreeStore, chain)
 
 	// The retry's mined write repeats the block on records the killed run may already have marked,
@@ -573,6 +577,10 @@ func minedKillRun(t *testing.T, kind quickLaneStore, files, reservedID bool, k *
 		return minedKillResult{names: names, failure: fmt.Sprintf("rows %v, want %v", got, want), firstErr: firstErr, died: died}
 	}
 
+	if fault := proofFileFault(t, f, subtreeStore); fault != "" {
+		return minedKillResult{names: names, failure: "after the retry, " + fault, firstErr: firstErr, died: died}
+	}
+
 	distinctPositions(t, f)
 
 	return minedKillResult{names: names, firstErr: firstErr, died: died}
@@ -609,6 +617,55 @@ func storeUnderReservedID(t *testing.T, f quickLaneCommitFixture) {
 }
 
 // blockMined is the stored block's mined_set.
+// importedEvidence is f's block as the historical import builds it (backfill.ImportBlock): each
+// subtree's transactions, in order, given the positions of good's bitmaps for that subtree.
+func importedEvidence(t *testing.T, f quickLaneCommitFixture, good []lane.LaneBitmaps) backfill.ImportedBlock {
+	t.Helper()
+
+	ctx := context.Background()
+
+	_, meta, err := f.client.GetBlockHeader(ctx, f.block.Hash())
+	require.NoError(t, err)
+
+	source := backfill.SourceBlock{BlockID: meta.ID, Height: f.block.Height, Hash: *f.block.Hash(), Coinbase: *f.block.CoinbaseTx.TxIDChainHash()}
+	assign := backfill.MapAssignment{source.Coinbase: lane.CoinbasePosition(meta.ID)}
+
+	for i, hash := range f.block.Subtrees {
+		data, err := f.bv.subtreeStore.Get(ctx, hash[:], fileformat.FileTypeSubtree)
+		require.NoError(t, err)
+
+		st, err := subtreepkg.NewSubtreeFromBytes(data)
+		require.NoError(t, err)
+
+		var positions []uint64
+		for l := 0; l <= lane.MaxLane; l++ {
+			if bm, ok := good[i][uint8(l)]; ok { //nolint:gosec // l is at most 255
+				for _, p := range bm.ToArray() {
+					positions = append(positions, lane.Pack(uint8(l), p)) //nolint:gosec // l is at most 255
+				}
+			}
+		}
+
+		txids := make([]chainhash.Hash, 0, len(st.Nodes))
+		for _, node := range st.Nodes {
+			txids = append(txids, node.Hash)
+			if node.Hash != subtreepkg.CoinbasePlaceholderHashValue {
+				assign[node.Hash] = positions[0]
+				positions = positions[1:]
+			}
+		}
+
+		require.Empty(t, positions, "subtree %d has a position for each of its transactions", i)
+		source.Subtrees = append(source.Subtrees, backfill.SourceSubtree{Hash: *hash, TxIDs: txids})
+	}
+
+	imported, err := backfill.ImportBlock(source, assign)
+	require.NoError(t, err)
+	require.NotEmpty(t, imported.Rows)
+
+	return imported
+}
+
 func blockMined(t *testing.T, f quickLaneCommitFixture) bool {
 	t.Helper()
 
@@ -872,6 +929,8 @@ func quickCommitKillRun(t *testing.T, kind quickLaneStore, k *minedKill, recordG
 	attempt := quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
 	// The commit stores the block under the ID quick validation reserved, so its coinbase's row names it.
 	want := rowsOf(t, append(distinctPositions(t, f), lane.CoinbasePosition(f.block.ID)))
+	// Read now: a record deleted below no longer gives its position.
+	positions := subtreePositions(t, f)
 
 	utxoStore, subtreeStore, chain := f.bv.utxoStore, f.bv.subtreeStore, f.bv.blockchainClient
 	f.bv.subtreeStore = &minedKillBlobStore{Store: subtreeStore, k: k}
@@ -888,6 +947,10 @@ func quickCommitKillRun(t *testing.T, kind quickLaneStore, k *minedKill, recordG
 
 	if stored && blockMined(t, f) && !reflect.DeepEqual(storedRows(t, f), want) {
 		return minedKillResult{names: names, failure: "the block is mined without its rows", firstErr: firstErr, died: died}
+	}
+
+	if fault := proofFileFault(t, f, subtreeStore); stored && blockMined(t, f) && fault != "" {
+		return minedKillResult{names: names, failure: "the block is mined with " + fault, firstErr: firstErr, died: died}
 	}
 
 	// a4 spends the root, so every store holds a record for it.
@@ -925,6 +988,10 @@ func quickCommitKillRun(t *testing.T, kind quickLaneStore, k *minedKill, recordG
 
 	if got := storedRows(t, f); !reflect.DeepEqual(got, want) {
 		return minedKillResult{names: names, failure: fmt.Sprintf("rows %v, want %v", got, want), firstErr: firstErr, died: died}
+	}
+
+	if fault := proofFileFaultFor(t, f, subtreeStore, positions); fault != "" {
+		return minedKillResult{names: names, failure: "after the restart the block is mined with " + fault, firstErr: firstErr, died: died}
 	}
 
 	if deleted {
@@ -1649,6 +1716,8 @@ type strictGateStores struct {
 	blockReads                            chan struct{}
 	// unread, when set, makes the mined write's route unable to say any member's position.
 	unread atomic.Bool
+	// proofFails, when set, makes the subtree store refuse the block's proof file.
+	proofFails atomic.Bool
 }
 
 type strictGateChain struct {
@@ -1670,6 +1739,10 @@ type strictGateBlobStore struct {
 func (b strictGateBlobStore) Set(ctx context.Context, key []byte, fileType fileformat.FileType, value []byte, opts ...options.FileOption) error {
 	if fileType == fileformat.FileTypeSubtreeLaneBitmaps {
 		b.s.bitmapsWrites.Add(1)
+	}
+
+	if fileType == fileformat.FileTypeLaneProof && b.s.proofFails.Load() {
+		return errors.NewStorageError("the subtree store refuses the proof file")
 	}
 
 	return b.Store.Set(ctx, key, fileType, value, opts...)
@@ -1946,6 +2019,12 @@ func TestMinedStepStrictRefusals(t *testing.T) {
 
 			return func(t *testing.T) { g.stores.unread.Store(false) }
 		}},
+		{name: "the proof file not written", reason: lane.StrictReasonProofFile, n: 1, fault: func(t *testing.T, g *gate) func(t *testing.T) {
+			store(t, g)
+			g.stores.proofFails.Store(true)
+
+			return func(t *testing.T) { g.stores.proofFails.Store(false) }
+		}},
 		// Import-only evidence: the historical import's rows are stored, but no subtree has a lane
 		// bitmaps file, so the gate refuses the block and keeps the rows as they were.
 		{name: "only an import's rows, no lane bitmaps files", reason: lane.StrictReasonBitmapsAbsent, n: 2, fault: func(t *testing.T, g *gate) func(t *testing.T) {
@@ -1956,6 +2035,11 @@ func TestMinedStepStrictRefusals(t *testing.T) {
 			}
 
 			require.NoError(t, g.f.client.InsertLaneMapRows(ctx, g.f.block.Hash(), importedRows(t, g.f)))
+
+			// The import's proof file too, which must not stand in for the lane bitmaps files.
+			data, err := lane.EncodeProofFile(importedEvidence(t, g.f, g.good).Proof)
+			require.NoError(t, err)
+			require.NoError(t, g.f.bv.subtreeStore.Set(ctx, g.f.block.Hash()[:], fileformat.FileTypeLaneProof, data, withOverwrite()...))
 
 			return func(t *testing.T) { restore(t, g) }
 		}},
@@ -2105,6 +2189,10 @@ func TestMinedStepStrictRefusals(t *testing.T) {
 					f.bv.settings.UtxoStore.SetLaneConversionFinished(true)
 					require.True(t, f.bv.settings.UtxoStore.LaneStrict())
 
+					// A proof file an earlier attempt wrote, which a refusal must leave as it is.
+					earlier := []byte("an earlier attempt's proof file")
+					require.NoError(t, f.bv.subtreeStore.Set(ctx, f.block.Hash()[:], fileformat.FileTypeLaneProof, earlier))
+
 					stores := &strictGateStores{}
 					f.bv.subtreeStore = strictGateBlobStore{Store: f.bv.subtreeStore, s: stores}
 					f.bv.utxoStore = strictGateUtxoStore{Store: f.bv.utxoStore, s: stores}
@@ -2122,6 +2210,8 @@ func TestMinedStepStrictRefusals(t *testing.T) {
 					}
 
 					rowsBefore := storedRows(t, f)
+					proofBefore, err := f.bv.subtreeStore.Get(ctx, f.block.Hash()[:], fileformat.FileTypeLaneProof)
+					require.NoError(t, err)
 
 					before := lane.StrictRefusals(laneBlockValidationService, lane.StrictMinedStep, c.reason)
 					stores.bitmapsWrites.Store(0)
@@ -2129,7 +2219,7 @@ func TestMinedStepStrictRefusals(t *testing.T) {
 					// The block validation just cached, its subtrees loaded: the step takes it from the cache.
 					cached := cachedWithSubtrees(t, f)
 
-					err := f.bv.setTxMinedStatus(ctx, f.block.Hash())
+					err = f.bv.setTxMinedStatus(ctx, f.block.Hash())
 					require.Empty(t, slices.DeleteFunc(slices.Clone(cached.SubtreeSlices), func(s *subtreepkg.Subtree) bool { return s == nil }), "the step releases the subtrees it took")
 
 					if c.reason == "" {
@@ -2164,6 +2254,10 @@ func TestMinedStepStrictRefusals(t *testing.T) {
 					require.Zero(t, stores.bitmapsWrites.Load(), "no lane bitmaps file is rewritten")
 					require.Zero(t, stores.positionReads.Load(), "no lane position is read from the UTXO store")
 
+					proof, err := f.bv.subtreeStore.Get(ctx, f.block.Hash()[:], fileformat.FileTypeLaneProof)
+					require.NoError(t, err)
+					require.Equal(t, proofBefore, proof, "a refused attempt neither writes a proof file nor removes the earlier one")
+
 					_, meta, err := f.client.GetBlockHeader(ctx, f.block.Hash())
 					require.NoError(t, err)
 					require.False(t, meta.Invalid, "a refusal never marks the block invalid")
@@ -2177,6 +2271,10 @@ func TestMinedStepStrictRefusals(t *testing.T) {
 					require.Zero(t, stores.inserts.Load())
 					require.Zero(t, stores.bitmapsWrites.Load(), "no lane bitmaps file is rewritten")
 
+					proof, err = f.bv.subtreeStore.Get(ctx, f.block.Hash()[:], fileformat.FileTypeLaneProof)
+					require.NoError(t, err)
+					require.Equal(t, proofBefore, proof)
+
 					if repair == nil {
 						return
 					}
@@ -2187,6 +2285,7 @@ func TestMinedStepStrictRefusals(t *testing.T) {
 					require.True(t, blockMined(t, f))
 					require.Equal(t, int64(1), stores.inserts.Load(), "the rows go in once")
 					require.Equal(t, storedRowsWant(t, f, distinctPositions(t, f)), storedRows(t, f))
+					require.Empty(t, proofFileFault(t, f, f.bv.subtreeStore))
 				})
 			}
 		}
@@ -2372,12 +2471,13 @@ func TestMinedStepPassesOverTransactionsStoredWithoutARecord(t *testing.T) {
 	}
 }
 
-// bitmapsDAHStore keeps the deletion height a lane bitmaps file was written with and the one it is
-// due at, 0 for permanent. As in the file store, a write with no deletion height leaves a deletion
+// bitmapsDAHStore keeps the deletion height a file of type fileType, a lane bitmaps file when
+// unset, was written with and the one it is due at, 0 for permanent. As in the file store, a write with no deletion height leaves a deletion
 // already scheduled for the key; only SetDAH(0) cancels it. onLower runs before the file is given a
 // deletion height.
 type bitmapsDAHStore struct {
 	blob.Store
+	fileType        fileformat.FileType
 	writtenDAH, dah uint32
 	onLower         func()
 	// stopAfterLower panics with errStopped once the file is lowered, as a process stop there would.
@@ -2387,11 +2487,19 @@ type bitmapsDAHStore struct {
 	lowerTo                  uint32
 }
 
+func (s *bitmapsDAHStore) tracks(fileType fileformat.FileType) bool {
+	if s.fileType == "" {
+		return fileType == fileformat.FileTypeSubtreeLaneBitmaps
+	}
+
+	return fileType == s.fileType
+}
+
 // errStopped is what bitmapsDAHStore panics with to stop the process at a kill point.
 var errStopped = errors.NewProcessingError("stopped at a kill point")
 
 func (s *bitmapsDAHStore) Set(ctx context.Context, key []byte, fileType fileformat.FileType, value []byte, opts ...options.FileOption) error {
-	if fileType == fileformat.FileTypeSubtreeLaneBitmaps {
+	if s.tracks(fileType) {
 		s.writtenDAH = options.NewFileOptions(opts...).DAH
 		if s.writtenDAH > 0 {
 			s.dah = s.writtenDAH
@@ -2402,7 +2510,7 @@ func (s *bitmapsDAHStore) Set(ctx context.Context, key []byte, fileType fileform
 }
 
 func (s *bitmapsDAHStore) SetDAH(ctx context.Context, key []byte, fileType fileformat.FileType, dah uint32, opts ...options.FileOption) error {
-	if fileType == fileformat.FileTypeSubtreeLaneBitmaps {
+	if s.tracks(fileType) {
 		if dah > 0 && s.onLower != nil {
 			s.onLower()
 		}
@@ -2410,7 +2518,7 @@ func (s *bitmapsDAHStore) SetDAH(ctx context.Context, key []byte, fileType filef
 		s.dah = dah
 	}
 
-	if fileType == fileformat.FileTypeSubtreeLaneBitmaps && dah == 0 && s.lowered && s.hangFinalCancel {
+	if s.tracks(fileType) && dah == 0 && s.lowered && s.hangFinalCancel {
 		s.hangFinalCancel = false
 		s.dah = s.lowerTo
 
@@ -2420,7 +2528,7 @@ func (s *bitmapsDAHStore) SetDAH(ctx context.Context, key []byte, fileType filef
 	}
 
 	err := s.Store.SetDAH(ctx, key, fileType, dah, opts...)
-	if fileType == fileformat.FileTypeSubtreeLaneBitmaps && dah > 0 {
+	if s.tracks(fileType) && dah > 0 {
 		s.lowered, s.lowerTo = true, dah
 
 		if s.stopAfterLower {
