@@ -960,8 +960,9 @@ func (s *Store) settleSpends(tx *bt.Tx) ([]*utxo.Spend, error) {
 // and a writer that replaced the record since (a later valid txid) owns the same spends. held false
 // stops the give-back with held false; an error from it is returned as it is.
 //
-// An unspend that finds the output's hash differs from the spend's is skipped. Without the outpoint-only
-// skip, tx's spend of that output sent the same hash and was refused for it, so tx never owned it.
+// An unspend refused for a hash mismatch (the previous outputs this attempt gave differ from the stored
+// output) is repeated with the hash the output stores, so a spend another writer of tx made with the
+// right previous outputs is still given back; the ownership check leaves an output tx does not own.
 func (s *Store) giveBackSpends(ctx context.Context, spends []*utxo.Spend, txid chainhash.Hash, writtenAt uint32,
 	held func(context.Context, chainhash.Hash) (bool, error)) (bool, error) {
 	for _, sp := range spends {
@@ -983,8 +984,12 @@ func (s *Store) giveBackSpends(ctx context.Context, spends []*utxo.Spend, txid c
 			return false, err
 		}
 
-		if err := s.unspendLua(ctx, sp); err != nil && !errors.Is(err, errors.ErrNotFound) && !errors.Is(err, errors.ErrTxNotFound) &&
-			!errors.Is(err, errors.ErrUtxoHashMismatch) {
+		err = s.unspendLua(ctx, sp)
+		if errors.Is(err, errors.ErrUtxoHashMismatch) {
+			err = s.unspendStored(ctx, sp)
+		}
+
+		if err != nil && !errors.Is(err, errors.ErrNotFound) && !errors.Is(err, errors.ErrTxNotFound) {
 			return false, errors.NewStorageError("[SettleUnfinished] giving back %s's spend of %s:%d failed", txid, sp.TxID, sp.Vout, err)
 		}
 	}
@@ -1015,6 +1020,49 @@ func (s *Store) recordMissing(ctx context.Context, txid chainhash.Hash) (bool, e
 	default:
 		return false, nil
 	}
+}
+
+// unspendStored reverses sp under the utxo hash its output stores, in place of the hash sp carries. An
+// output with no record is left as it is.
+func (s *Store) unspendStored(ctx context.Context, sp *utxo.Spend) error {
+	key, err := aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySource(sp.TxID, sp.Vout, s.utxoBatchSize))
+	if err != nil {
+		return errors.NewProcessingError("[SettleUnfinished] key for %s:%d", sp.TxID, sp.Vout, err)
+	}
+
+	policy := *util.GetAerospikeReadPolicy(s.settings)
+	boundTimeouts(ctx, &policy)
+
+	rec, aErr := s.client.Get(&policy, key, fields.Utxos.String())
+	if aErr != nil {
+		if aErr.Matches(types.KEY_NOT_FOUND_ERROR) {
+			return nil
+		}
+
+		return errors.NewStorageError("[SettleUnfinished] reading %s:%d failed", sp.TxID, sp.Vout, aErr)
+	}
+
+	utxos, _ := rec.Bins[fields.Utxos.String()].([]interface{})
+	offset := int(s.calculateOffsetForOutput(sp.Vout))
+
+	if offset >= len(utxos) {
+		return nil
+	}
+
+	entry, _ := utxos[offset].([]byte)
+	if len(entry) < chainhash.HashSize {
+		return nil
+	}
+
+	stored, hashErr := chainhash.NewHash(entry[:chainhash.HashSize])
+	if hashErr != nil {
+		return errors.NewProcessingError("[SettleUnfinished] utxo hash of %s:%d", sp.TxID, sp.Vout, hashErr)
+	}
+
+	withStored := *sp
+	withStored.UTXOHash = stored
+
+	return s.unspendLua(ctx, &withStored)
 }
 
 // historicalSpend reports whether sp's output records a spend at least utxo.HistoricalSpendAge blocks

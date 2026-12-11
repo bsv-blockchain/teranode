@@ -2524,6 +2524,39 @@ func TestReleaseUnfinished(t *testing.T) {
 		requireSpender(t, store, s.z, 0, s.t, 2)
 	})
 
+	t.Run("a mismatched input another writer of T spent with the right previous outputs is given back", func(t *testing.T) {
+		_, store := newNettedStore(t)
+		ctx := context.Background()
+
+		store.SetOutpointOnlyForTest(false)
+
+		x, y := nettedOutside(t, 0x7c000a00), nettedOutside(t, 0x7c000a01)
+		for _, outside := range []*bt.Tx{x, y} {
+			_, _, err := store.SpendAndCreate(ctx, outside, height-1, utxostore.WithCreateOnly())
+			require.NoError(t, err)
+		}
+
+		tx := nettedSpendOutput(t, x, 0)
+		tx.LockTime = 0x7c000a02
+		nettedAddInput(t, tx, y, 0)
+
+		_, err := store.CreateUnfinished(ctx, tx, height)
+		require.NoError(t, err)
+		_, err = store.SpendInputs(ctx, tx, height, lane.None, []bool{true, true}, utxostore.IgnoreFlags{})
+		require.NoError(t, err)
+
+		// The same transaction with a wrong previous output on y's input: the same txid, another hash.
+		wrong := tx.Clone()
+		wrong.Inputs[1].PreviousTxSatoshis++
+		require.Equal(t, *tx.TxIDChainHash(), *wrong.TxIDChainHash())
+
+		released, err := store.ReleaseUnfinished(ctx, wrong, *tx.TxIDChainHash(), height)
+		require.NoError(t, err)
+		require.True(t, released)
+		requireUnspent(t, store, x, 0)
+		requireUnspent(t, store, y, 0)
+	})
+
 	t.Run("a release whose context ends after its mark stops at its next read and is carried on", func(t *testing.T) {
 		client, store := newNettedStore(t)
 		ctx := context.Background()
