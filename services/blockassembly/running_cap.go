@@ -188,7 +188,8 @@ func (r *reloadCap) filter(txs []*utxo.UnminedTransaction) []*utxo.UnminedTransa
 // filterDescendants returns batch and its validated heights, in load order, without the records
 // that spend one the cap skipped. Their lock state did not go through the sort, so each is locked.
 // It makes one pass, unlike filter: the sort puts a parent ahead of its children by CreatedAt, equal
-// runs parents first, so only clock skew between validators can put a child ahead of its parent.
+// runs parents first, so a child comes first only when its parent's record was written again after it
+// or the validators' clocks disagree.
 func (r *reloadCap) filterDescendants(batch []*utxo.UnminedTransaction, heights []uint32) ([]*utxo.UnminedTransaction, []uint32) {
 	if r == nil || len(r.skipped) == 0 {
 		return batch, heights

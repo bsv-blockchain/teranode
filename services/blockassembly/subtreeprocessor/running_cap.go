@@ -669,12 +669,23 @@ func (stp *SubtreeProcessor) spendsCapDroppedLocked(inpoints *subtreepkg.TxInpoi
 	return false
 }
 
+// capLockRetryInterval is how long the dequeue loop waits to retry a failed lock or walk when no new
+// drop was recorded.
+const capLockRetryInterval = time.Second
+
 // retryPendingCapDrops is lockPendingCapDrops for the dequeue loop, which passes every
-// blockassembly_idle_sleep_duration while idle. After a failed lock or walk it tries again only once
-// a new drop is recorded; a block's applyRunningCap retries regardless.
+// blockassembly_idle_sleep_duration while idle. After a failed lock or walk it tries again once a new
+// drop is recorded or capLockRetryInterval has passed; a block's applyRunningCap retries regardless.
 func (stp *SubtreeProcessor) retryPendingCapDrops(ctx context.Context) {
 	if failed := stp.capLockFailedSeq.Load(); failed != 0 && failed-1 == stp.capDropSeq.Load() {
-		return
+		retryAfter := stp.capLockRetryAfter
+		if retryAfter == 0 {
+			retryAfter = capLockRetryInterval
+		}
+
+		if time.Since(time.Unix(0, stp.capLockFailedAt.Load())) < retryAfter {
+			return
+		}
 	}
 
 	stp.lockPendingCapDrops(ctx)
@@ -684,7 +695,7 @@ func (stp *SubtreeProcessor) retryPendingCapDrops(ctx context.Context) {
 // on arrival. The validator unlocks a transaction once block assembly has taken its handoff, and that
 // unlock can land after this lock, leaving the record unlocked in the store. The dropped set keeps it
 // and its children out of the pool, and the next reload, which judges every unmined record against
-// the cap, locks it again. A failure leaves them pending for the next dequeue or block. They stay out
+// the cap, locks it again. A failure leaves them pending for a later dequeue (retryPendingCapDrops) or the next block. They stay out
 // of the pool either way. The dequeue loop then refuses the round's own children of what it dropped
 // (refuseChildrenOfCapDrops), which the walk of the pool cannot see.
 func (stp *SubtreeProcessor) lockPendingCapDrops(ctx context.Context) {
@@ -714,9 +725,10 @@ func (stp *SubtreeProcessor) lockPendingCapDrops(ctx context.Context) {
 
 	locked, forkMined, err := stp.utxoStore.LockUnmined(ctx, pending)
 	if err != nil {
+		stp.capLockFailedAt.Store(time.Now().UnixNano())
 		stp.capLockFailedSeq.Store(seq + 1)
 		prometheusRunningCapLockFailures.Inc()
-		stp.logger.Warnf("[runningCap] locking %d transactions kept out on arrival failed, the next dequeue or block retries: %v", len(pending), err)
+		stp.logger.Warnf("[runningCap] locking %d transactions kept out on arrival failed, a later dequeue or the next block retries: %v", len(pending), err)
 
 		return
 	}
@@ -724,7 +736,7 @@ func (stp *SubtreeProcessor) lockPendingCapDrops(ctx context.Context) {
 	// The validator creates a transaction locked on every output until block assembly takes its
 	// handoff, so a child of one kept out on arrival cannot be pooled ahead of it. A fork block's mine
 	// releases that lock early, so only for those is the pool walked for descendants to drop. One
-	// whose walk failed stays pending, and the next dequeue or block locks and walks again.
+	// whose walk failed stays pending, and a later dequeue or the next block locks and walks again.
 	var walkAgain map[chainhash.Hash]struct{}
 
 	if len(forkMined) != 0 {
@@ -735,6 +747,7 @@ func (stp *SubtreeProcessor) lockPendingCapDrops(ctx context.Context) {
 
 		descendants, ok := stp.dropPooledDescendants(ctx, forkMined, nil, height)
 		if !ok {
+			stp.capLockFailedAt.Store(time.Now().UnixNano())
 			stp.capLockFailedSeq.Store(seq + 1)
 
 			walkAgain = make(map[chainhash.Hash]struct{}, len(forkMined))

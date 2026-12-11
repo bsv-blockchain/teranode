@@ -219,7 +219,7 @@ func TestRunningCapReloadCapReadFailure(t *testing.T) {
 func TestRunningCapReloadLock(t *testing.T) {
 	// A record read locked may be mined before the lock too, so it goes through the lock as well.
 	for _, readLocked := range []bool{false, true} {
-		t.Run(fmt.Sprintf("a record mined as the lock lands is not locked or kept, read locked %t", readLocked), func(t *testing.T) {
+		t.Run(fmt.Sprintf("a record the lock reports mined is left as it is and not kept, read locked %t", readLocked), func(t *testing.T) {
 			ba, utxoStore := newCapReloadTest(t, true, false, capReloadClient{})
 
 			stuck := createCapRecord(t, utxoStore, chainhash.HashH([]byte("stuck-parent")), 1, lane.Pack(3, 5), readLocked)

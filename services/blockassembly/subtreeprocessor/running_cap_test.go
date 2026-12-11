@@ -717,10 +717,11 @@ func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) 
 		require.InDelta(t, 0, promtestutil.ToFloat64(prometheusRunningCapDropped.WithLabelValues(capDropDescendant))-walkDropped, 0, "none entered the pool")
 	})
 
-	// The dequeue loop passes every idle sleep, so after a failed lock it tries again only on a new
-	// drop; a block's applyRunningCap retries regardless.
-	t.Run("a failed arrival lock is retried on a new drop, not every dequeue pass", func(t *testing.T) {
+	// The dequeue loop passes every idle sleep, so after a failed lock it tries again on a new drop or
+	// once the retry interval has passed; a block's applyRunningCap retries regardless.
+	t.Run("a failed arrival lock is retried on a new drop or after the interval, not every pass", func(t *testing.T) {
 		f := newCapFixture(t, true)
+		f.stp.capLockRetryAfter = time.Hour
 		f.stp.RecordReloadCap(capTestTip, f.testCap(), nil)
 		f.store.failWith(errors.NewStorageError("lock refused"))
 
@@ -746,9 +747,16 @@ func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) 
 		f.stp.retryPendingCapDrops(t.Context())
 		require.Equal(t, 2, calls(), "a new drop retries")
 
+		f.stp.retryPendingCapDrops(t.Context())
+		require.Equal(t, 2, calls(), "no retry inside the interval")
+
+		f.stp.capLockRetryAfter = time.Nanosecond
+		f.stp.retryPendingCapDrops(t.Context())
+		require.Equal(t, 3, calls(), "the interval passing retries with no new drop")
+
 		f.store.failWith(nil)
 		f.stp.lockPendingCapDrops(t.Context())
-		require.Equal(t, 3, calls(), "the block path retries regardless")
+		require.Equal(t, 4, calls(), "the block path retries regardless")
 		require.True(t, f.store.isLocked(first))
 		require.True(t, f.store.isLocked(second))
 		require.Zero(t, f.stp.capLockFailedSeq.Load())
