@@ -6496,10 +6496,12 @@ func TestFetchAndStoreSubtreeAndSubtreeData_EveryPeerAnswersNotFound(t *testing.
 	const (
 		primaryURL = "http://primary-peer:8000"
 		altURL     = "http://alternative-peer:8000"
+		alt2URL    = "http://second-alternative:8000"
 		primaryID  = "12D3KooWL1NF6fdTJ9cucEuwvuX8V8KtpJZZnUE4umdLBuK15eUZ"
 	)
 
 	altID := peer.ID("alternative-peer")
+	alt2ID := peer.ID("second-alternative")
 	parent := chainhash.HashH([]byte("data-gone-parent"))
 	merkle := chainhash.HashH([]byte("data-gone-merkle"))
 
@@ -6534,8 +6536,9 @@ func TestFetchAndStoreSubtreeAndSubtreeData_EveryPeerAnswersNotFound(t *testing.
 		// bypassThen404 has the primary serve an unusable list, then answer 404 to the cache-bypass retry.
 		bypassThen404 bool
 		// altCopy is the alternative's copy of the block: "" lists the subtree, "omits" lists
-		// another, "none" is not served.
+		// another, "none" is not served. alt2Copy, when set, adds a second alternative after it.
 		altCopy       string
+		alt2Copy      string
 		wantGone      bool
 		wantPeers     int
 		wantCharged   []string
@@ -6548,7 +6551,9 @@ func TestFetchAndStoreSubtreeAndSubtreeData_EveryPeerAnswersNotFound(t *testing.
 		{name: "our own cancellation after a 404", altStatus: http.StatusInternalServerError, cancelAfter404: true, wantUncharged: []string{primaryID, altID.String()}},
 		{name: "every peer answers 404 for the data of a list we hold", listStored: true, wantGone: true, wantPeers: 2, wantUncharged: []string{primaryID, altID.String()}},
 		{name: "the cache-bypass retry answers 404", altStatus: http.StatusNotFound, bypassThen404: true, wantGone: true, wantPeers: 2, wantUncharged: []string{primaryID, altID.String()}},
-		{name: "another peer's copy of the block does not list the subtree", altStatus: http.StatusNotFound, altCopy: "omits", wantCharged: []string{primaryID}, wantUncharged: []string{altID.String()}},
+		{name: "one other copy of the block leaves the subtree out", altStatus: http.StatusNotFound, altCopy: "omits", wantUncharged: []string{primaryID, altID.String()}},
+		{name: "two other copies of the block leave the subtree out", altStatus: http.StatusNotFound, altCopy: "omits", alt2Copy: "omits", wantCharged: []string{primaryID}, wantUncharged: []string{altID.String(), alt2ID.String()}},
+		{name: "one other copy leaves the subtree out and the next lists it", altStatus: http.StatusNotFound, altCopy: "omits", alt2Copy: "lists", wantUncharged: []string{primaryID, altID.String(), alt2ID.String()}},
 		{name: "no other peer serves its copy of the block", altStatus: http.StatusNotFound, altCopy: "none", wantCharged: []string{primaryID, altID.String()}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -6561,6 +6566,10 @@ func TestFetchAndStoreSubtreeAndSubtreeData_EveryPeerAnswersNotFound(t *testing.
 
 			if tc.noAlternatives {
 				recorder.peers = nil
+			}
+
+			if tc.alt2Copy != "" {
+				recorder.peers = append(recorder.peers, &p2p.PeerInfo{ID: alt2ID, DataHubURL: alt2URL, Height: 1000, ReputationScore: 40})
 			}
 
 			var p2pClient P2PClientI = recorder
@@ -6618,6 +6627,16 @@ func TestFetchAndStoreSubtreeAndSubtreeData_EveryPeerAnswersNotFound(t *testing.
 				httpmock.RegisterResponder("GET", blockURL, httpmock.NewStringResponder(http.StatusNotFound, "not found"))
 			default:
 				httpmock.RegisterResponder("GET", blockURL, httpmock.NewBytesResponder(http.StatusOK, blockBytes))
+			}
+
+			if tc.alt2Copy != "" {
+				alt2Bytes := blockBytes
+				if tc.alt2Copy == "omits" {
+					alt2Bytes = omittingBytes
+				}
+
+				httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree/%s", alt2URL, subtreeHash.String()), httpmock.NewStringResponder(http.StatusNotFound, "not found"))
+				httpmock.RegisterResponder("GET", fmt.Sprintf("%s/block/%s", alt2URL, block.Hash().String()), httpmock.NewBytesResponder(http.StatusOK, alt2Bytes))
 			}
 
 			_, err := server.fetchAndStoreSubtreeAndSubtreeData(ctx, block, &subtreeHash, primaryID, primaryURL, nil)

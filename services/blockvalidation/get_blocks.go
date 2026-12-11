@@ -1537,6 +1537,10 @@ func (u *Server) fetchAndStoreAssignedSubtree(ctx context.Context, block *model.
 			u.recordCatchupPeerFailure(sourcePeerID, errors.NewNetworkInvalidResponseError("[catchup:fetchAndStoreSubtreeAndSubtreeData] block %s from peer %s lists subtree %s, which another peer's copy of the block does not", block.Hash().String(), sourcePeerID, subtreeHash.String()))
 
 			return "", markCatchupFailureReported(allPeersErr)
+		case goneListDisputed:
+			// One copy omits the subtree, and no second copy agrees with it. Either peer may be the one
+			// lying, so record no stop and charge no one.
+			return "", markCatchupFailureReported(allPeersErr)
 		case goneListUnchecked:
 			allNotFound = false
 		}
@@ -1570,8 +1574,10 @@ type goneListCheck int
 const (
 	// goneListConfirmed: another peer's copy lists the subtree, or no other peer was asked.
 	goneListConfirmed goneListCheck = iota
-	// goneListRefuted: another peer's copy of the block does not list the subtree.
+	// goneListRefuted: every copy served, at least two, leaves the subtree out.
 	goneListRefuted
+	// goneListDisputed: one copy leaves the subtree out, and no second copy agrees with it.
+	goneListDisputed
 	// goneListUnchecked: other peers were asked, but none served its copy of the block.
 	goneListUnchecked
 )
@@ -1579,9 +1585,11 @@ const (
 // checkGoneSubtreeListed asks the peers other than the catch-up peer that answered 404 for their copy
 // of the block, and reports whether it lists subtreeHash. The block body comes from the catch-up peer
 // and is not checked against the header until validation, which needs the subtrees, so a peer could
-// list a subtree that does not exist, have every peer answer 404, and make the stop skip them.
+// list a subtree that does not exist, have every peer answer 404, and make the stop skip them. The
+// copies are not checked against the header either, so one copy leaving the subtree out is not
+// enough to blame the catch-up peer: that takes two.
 func (u *Server) checkGoneSubtreeListed(ctx context.Context, block *model.Block, subtreeHash *chainhash.Hash, sourcePeerID string, attempts []subtreeFetchAttempt) goneListCheck {
-	asked := 0
+	asked, omitted := 0, 0
 
 	for _, attempt := range attempts {
 		if attempt.peerID == sourcePeerID || attempt.baseURL == "" {
@@ -1601,17 +1609,26 @@ func (u *Server) checkGoneSubtreeListed(ctx context.Context, block *model.Block,
 		}
 
 		if slices.ContainsFunc(peerCopy.Subtrees, func(hash *chainhash.Hash) bool { return hash != nil && hash.IsEqual(subtreeHash) }) {
+			if omitted > 0 {
+				return goneListDisputed
+			}
+
 			return goneListConfirmed
 		}
 
-		return goneListRefuted
+		omitted++
 	}
 
-	if asked == 0 {
+	switch {
+	case asked == 0:
 		return goneListConfirmed
+	case omitted >= 2:
+		return goneListRefuted
+	case omitted == 1:
+		return goneListDisputed
+	default:
+		return goneListUnchecked
 	}
-
-	return goneListUnchecked
 }
 
 // everyAttemptNotFound reports whether every attempt failed with the peer's 404.
