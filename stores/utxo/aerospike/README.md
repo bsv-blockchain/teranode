@@ -489,6 +489,12 @@ reorg/conflict helpers) are single-phase and bypass the create-first ordering.
   above `pruner_creatingTxSweepMaxPerPass` is taken a page at a time in no fixed order: the store
   returns a different page on each pass, and a record whose parent is still creating heals in a
   pass that takes it after its parent.
+  The sweep announces a record it rolled forward to block assembly and then unlocks it. A hand-off
+  that fails is kept in a list in memory and tried again on later passes. That list is lost when
+  the pruner process stops, and above 10000 entries its oldest is dropped. Such a record is final
+  and locked, and the sweep no longer selects it, so block assembly is not told about it: its
+  outputs stay locked until a block mines the transaction or block assembly loads its unmined set
+  again, which unlocks it and takes it in.
 - **setMined** — a pre-flight in `SetMinedMulti` rolls a still-creating record forward
   (re-spend, then finalize) before the mined write. `MarkTransactionsOnLongestChain(true)` runs the
   same pre-flight, because it clears `unminedSince`, which the sweep selects by. The pre-flight

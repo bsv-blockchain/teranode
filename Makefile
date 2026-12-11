@@ -186,7 +186,9 @@ install-tools:
 # under -race and coverage, which took 9m20s on main by itself in October 2026,
 # so 10m left no room for new container tests there. In November 2026 it took
 # about 16m on main's PRs, and the create-first tests need more than 20m, so
-# test-pkgs, which CI uses for that package alone, allows 30m. `make test` keeps 20m.
+# test-pkgs, which CI uses for that package alone, allows 25m. That is below the 30
+# minutes of the CI job, so a test that hangs ends with the goroutine dump of go test
+# before GitHub cancels the job. `make test` keeps 20m.
 #
 # TEST_EXCLUDE drops packages (paths relative to the module, space-separated) from
 # `make test`; CI sets it to run the slowest packages in jobs of their own via
@@ -213,7 +215,7 @@ test:
 # run `make test` for only the packages in TEST_PKGS (paths relative to the module),
 # e.g. make test-pkgs TEST_PKGS=stores/utxo/aerospike TEST_COVERPROFILE=coverage-aerospike.out
 .PHONY: test-pkgs
-test-pkgs: TEST_TIMEOUT = 30m
+test-pkgs: TEST_TIMEOUT = 25m
 test-pkgs:
 	@test -n "$(TEST_PKGS)" || { echo "TEST_PKGS is empty"; exit 1; }
 	@command -v gotestsum >/dev/null 2>&1 || { echo "gotestsum not found. Installing..."; $(MAKE) install-tools; }
