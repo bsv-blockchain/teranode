@@ -750,7 +750,7 @@ func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) 
 		f.stp.retryPendingCapDrops(t.Context())
 		require.Equal(t, 2, calls(), "no retry inside the interval")
 
-		f.stp.capLockRetryAfter = time.Nanosecond
+		f.stp.capLockFailedAt.Add(-int64(2 * time.Hour))
 		f.stp.retryPendingCapDrops(t.Context())
 		require.Equal(t, 3, calls(), "the interval passing retries with no new drop")
 

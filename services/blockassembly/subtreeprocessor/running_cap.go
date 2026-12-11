@@ -673,6 +673,10 @@ func (stp *SubtreeProcessor) spendsCapDroppedLocked(inpoints *subtreepkg.TxInpoi
 // drop was recorded.
 const capLockRetryInterval = time.Second
 
+// capLockClock is the base capLockFailedAt counts from: time.Since on it reads the monotonic clock,
+// so a wall-clock step does not move the retry.
+var capLockClock = time.Now()
+
 // retryPendingCapDrops is lockPendingCapDrops for the dequeue loop, which passes every
 // blockassembly_idle_sleep_duration while idle. After a failed lock or walk it tries again once a new
 // drop is recorded or capLockRetryInterval has passed; a block's applyRunningCap retries regardless.
@@ -683,7 +687,7 @@ func (stp *SubtreeProcessor) retryPendingCapDrops(ctx context.Context) {
 			retryAfter = capLockRetryInterval
 		}
 
-		if time.Since(time.Unix(0, stp.capLockFailedAt.Load())) < retryAfter {
+		if time.Since(capLockClock)-time.Duration(stp.capLockFailedAt.Load()) < retryAfter {
 			return
 		}
 	}
@@ -725,7 +729,7 @@ func (stp *SubtreeProcessor) lockPendingCapDrops(ctx context.Context) {
 
 	locked, forkMined, err := stp.utxoStore.LockUnmined(ctx, pending)
 	if err != nil {
-		stp.capLockFailedAt.Store(time.Now().UnixNano())
+		stp.capLockFailedAt.Store(int64(time.Since(capLockClock)))
 		stp.capLockFailedSeq.Store(seq + 1)
 		prometheusRunningCapLockFailures.Inc()
 		stp.logger.Warnf("[runningCap] locking %d transactions kept out on arrival failed, a later dequeue or the next block retries: %v", len(pending), err)
@@ -747,7 +751,7 @@ func (stp *SubtreeProcessor) lockPendingCapDrops(ctx context.Context) {
 
 		descendants, ok := stp.dropPooledDescendants(ctx, forkMined, nil, height)
 		if !ok {
-			stp.capLockFailedAt.Store(time.Now().UnixNano())
+			stp.capLockFailedAt.Store(int64(time.Since(capLockClock)))
 			stp.capLockFailedSeq.Store(seq + 1)
 
 			walkAgain = make(map[chainhash.Hash]struct{}, len(forkMined))

@@ -266,7 +266,7 @@ type SubtreeProcessor struct {
 	// a round recorded one (refuseChildrenOfCapDrops)
 	capDropSeq atomic.Uint64
 	// capLockFailedSeq is one more than capDropSeq when lockPendingCapDrops last failed, zero when it
-	// did not, and capLockFailedAt the time it failed (unix nanoseconds), so the dequeue loop retries a
+	// did not, and capLockFailedAt when it failed (nanoseconds since capLockClock), so the dequeue loop retries a
 	// failure on a new drop or after capLockRetryAfter (retryPendingCapDrops)
 	capLockFailedSeq atomic.Uint64
 	capLockFailedAt  atomic.Int64
