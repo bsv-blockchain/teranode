@@ -225,6 +225,8 @@ func NewSettings(alternativeContext ...string) *Settings {
 			ConfiscationAllowReassignWithoutScript: getBool("alert_confiscationAllowReassignWithoutScript", false, alternativeContext...),
 			HealthAddress:                          getString("alert_healthAddress", "", alternativeContext...),
 			StartupTimeout:                         getDuration("alert_startupTimeout", 5*time.Minute, alternativeContext...),
+			GRPCListenAddress:                      getString("alert_grpcListenAddress", "localhost:9909", alternativeContext...),
+			GRPCAddress:                            getString("alert_grpcAddress", "localhost:9909", alternativeContext...),
 		},
 		Asset: AssetSettings{
 			APIPrefix:               getString("asset_apiPrefix", "/api/v1", alternativeContext...),
