@@ -200,8 +200,10 @@ func (u *Server) keepQueuedBlock(ctx context.Context, block *model.Block, releas
 	// block's later subtrees unkept.
 	group.SetLimit(queuedSubtreeKeepConcurrency)
 
-	// The binding refused a nil or repeated hash. The loop stops at the deadline; a subtree waiting
-	// for a free slot then may still start.
+	// The binding refused a nil hash and a repeated root. A list may still name its first subtree
+	// again as its last, since the first root is composed with the coinbase; that subtree is then
+	// extended twice, which an extend-only extension makes harmless. The loop stops at the deadline;
+	// a subtree waiting for a free slot then may still start.
 	stoppedAt := -1
 
 	for i, subtreeHash := range block.Subtrees {
