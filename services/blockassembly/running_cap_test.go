@@ -214,10 +214,8 @@ func TestRunningCapReloadCapReadFailure(t *testing.T) {
 	}
 }
 
-// A record the reload would lock that the longest chain mines as the lock lands is unlocked again
-// and not kept as dropped.
-// The reload's lock skips a record a block mined as it landed, and a failed lock fails the load, which
-// the retry locks.
+// The reload's lock skips a record a block mined as it landed (unlocked again, not kept as dropped),
+// and a failed lock fails the load, which the retry locks.
 func TestRunningCapReloadLock(t *testing.T) {
 	// A record read locked may be mined before the lock too, so it goes through the lock as well.
 	for _, readLocked := range []bool{false, true} {

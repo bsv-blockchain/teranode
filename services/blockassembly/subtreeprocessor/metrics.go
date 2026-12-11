@@ -402,7 +402,7 @@ func _initPrometheusMetrics() {
 			Namespace: "teranode",
 			Subsystem: "subtreeprocessor",
 			Name:      "running_cap_arrivals_total",
-			Help:      "Arriving transactions the running cap met, by reason (over_cap: lane position below its lane's cap grant; late_child: spends a hash the cap dropped) and action (counted at shadow before the lane conversion, refused under strict lane input)",
+			Help:      "Arriving transactions the running cap met, by reason (over_cap: lane position below its lane's cap grant; late_child: spends a hash the cap dropped; capped_parent: spends a parent unmined on the longest chain whose position is over the cap) and action (counted at shadow before the lane conversion, refused under strict lane input)",
 		},
 		[]string{"reason", "action"},
 	)
