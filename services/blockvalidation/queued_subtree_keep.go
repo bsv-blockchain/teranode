@@ -123,7 +123,8 @@ func (u *Server) keepQueuedBlock(ctx context.Context, block *model.Block, releas
 	// A held block was bound before it was held.
 	if !released {
 		// The list is the peer's until it is bound to the header, so it is bound before the block
-		// is held or kept. Binding loads the first and last subtrees whole and does work in
+		// is held or kept; binding needs the coinbase, which a held block does not keep. Binding does
+		// not stop a forged header being held: its author chose the merkle root. Binding loads the first and last subtrees whole and does work in
 		// proportion to the list, so it runs before the keep slot is taken, at most
 		// queuedKeepBindSlotsMax at once. Its deadline bounds opening the two files, not reading or
 		// hashing them.
@@ -217,6 +218,32 @@ func (u *Server) keepQueuedBlock(ctx context.Context, block *model.Block, releas
 				mu.Unlock()
 			}, "[keepQueuedBlockSubtrees][%s] subtree %s", block.Hash().String(), subtreeHash.String())
 
+			// Validation reads a subtree's node list from its subtree or to-check file, so a subtree
+			// with neither is not kept, whatever other files it has. Some stores' SetDAH accepts a
+			// missing file, so presence is asked separately, before the extension: a file arriving
+			// in between then counts as absent rather than as kept without its extension.
+			listed, presenceRead := false, true
+
+			for _, fileType := range []fileformat.FileType{fileformat.FileTypeSubtree, fileformat.FileTypeSubtreeToCheck} {
+				exists, existsErr := u.subtreeStore.Exists(ctx, subtreeHash[:], fileType)
+				if existsErr != nil {
+					mu.Lock()
+					failed++
+					lastErr = existsErr
+					mu.Unlock()
+
+					presenceRead = false
+
+					break
+				}
+
+				if exists {
+					listed = true
+
+					break
+				}
+			}
+
 			for _, fileType := range queuedSubtreeFileTypes {
 				setErr := u.subtreeStore.SetDAH(ctx, subtreeHash[:], fileType, dah, options.WithExtendOnly())
 
@@ -230,30 +257,7 @@ func (u *Server) keepQueuedBlock(ctx context.Context, block *model.Block, releas
 				}
 			}
 
-			// Validation reads a subtree's node list from its subtree or to-check file, so a subtree
-			// with neither is not kept, whatever other files it has. Some stores' SetDAH accepts a
-			// missing file, so presence is asked separately.
-			listed := false
-
-			for _, fileType := range []fileformat.FileType{fileformat.FileTypeSubtree, fileformat.FileTypeSubtreeToCheck} {
-				exists, existsErr := u.subtreeStore.Exists(ctx, subtreeHash[:], fileType)
-				if existsErr != nil {
-					mu.Lock()
-					failed++
-					lastErr = existsErr
-					mu.Unlock()
-
-					return nil
-				}
-
-				if exists {
-					listed = true
-
-					break
-				}
-			}
-
-			if !listed {
+			if presenceRead && !listed {
 				mu.Lock()
 				absent++
 				mu.Unlock()

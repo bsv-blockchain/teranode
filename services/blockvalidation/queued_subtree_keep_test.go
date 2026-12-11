@@ -1,6 +1,7 @@
 package blockvalidation
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"io"
@@ -83,6 +84,9 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		anotherKeepHolds bool
 		// bindingSlotsTaken takes every binding slot before the block is queued.
 		bindingSlotsTaken bool
+		// subtreeArrivesDuringKeep stores the missing middle subtree's file while its first deletion
+		// height is being extended, after it was found absent.
+		subtreeArrivesDuringKeep bool
 		// bindingPanics makes reading a subtree file for the binding panic.
 		bindingPanics bool
 		// intakeCancelled queues the block with a context already cancelled, as when the
@@ -142,6 +146,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		{name: "a subtree with some of its files in the store is counted kept", subtreePartial: true, kept: true},
 		{name: "a subtree with only its data file is counted absent", subtreeDataOnly: true, kept: true},
 		{name: "a missing subtree is counted absent on a store whose SetDAH accepts misses", subtreeMissing: true, setDAHAcceptsMisses: true, kept: true},
+		{name: "a subtree file arriving during the keep is counted absent", subtreeMissing: true, subtreeArrivesDuringKeep: true, kept: true},
 		{name: "a block whose last subtree has not arrived keeps the arrival height", lastSubtreeMissing: true},
 		{name: "a permanent file stays permanent", permanent: true},
 	} {
@@ -290,6 +295,8 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 				s.subtreeStore = missAcceptingSetDAHStore{Store: fileStore}
 			case tt.bindingPanics:
 				s.subtreeStore = panicGetIoReaderStore{Store: fileStore}
+			case tt.subtreeArrivesDuringKeep:
+				s.subtreeStore = &arrivingSubtreeStore{Store: fileStore, key: middleHash}
 			case tt.storeHoldsPastDeadline:
 				s.subtreeStore = deadlineSetDAHStore{Store: fileStore, calls: &setDAHCalls}
 				timeout := queuedKeepTimeout
@@ -644,6 +651,26 @@ func mineQueuedHeader(parent *model.BlockHeader, bits model.NBit, timestamp uint
 	}
 
 	return header
+}
+
+// arrivingSubtreeStore stores key's subtree file on the first extension of its subtree file, which
+// still finds it missing, as a file arriving mid-keep would.
+type arrivingSubtreeStore struct {
+	blob.Store
+	key     chainhash.Hash
+	arrived atomic.Bool
+}
+
+func (s *arrivingSubtreeStore) SetDAH(ctx context.Context, key []byte, fileType fileformat.FileType, dah uint32, opts ...options.FileOption) error {
+	if fileType == fileformat.FileTypeSubtree && bytes.Equal(key, s.key[:]) && s.arrived.CompareAndSwap(false, true) {
+		if err := s.Store.Set(ctx, key, fileType, []byte("arrived mid-keep")); err != nil {
+			return err
+		}
+
+		return errors.NewNotFoundError("subtree %s not stored yet", s.key.String())
+	}
+
+	return s.Store.SetDAH(ctx, key, fileType, dah, opts...)
 }
 
 // panicGetIoReaderStore panics on every read, as a deserializer might on a malformed peer file.
