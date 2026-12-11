@@ -373,7 +373,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 
 			if tt.holdFull {
 				s.queuedKeepSlot()
-				s.queuedKeepWaitingChildren = newWaitingChildren(0, 0)
+				s.queuedKeepWaitingChildren = newWaitingChildren(0, queuedKeepWaitingSubtreesMax)
 			}
 
 			if tt.parentReadFails {

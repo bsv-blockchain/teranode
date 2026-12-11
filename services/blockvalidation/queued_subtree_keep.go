@@ -434,7 +434,12 @@ func (u *Server) releaseQueuedKeepChildren(ctx context.Context, parent *chainhas
 // and subtree list, so a peer's coinbase or body is not held with it.
 func (u *Server) holdQueuedBlock(ctx context.Context, block *model.Block, released bool) {
 	for _, dropped := range u.queuedKeepWaiting().add(&model.Block{Header: block.Header, Subtrees: slices.Clone(block.Subtrees)}) {
-		u.logger.Warnf("[keepQueuedBlockSubtrees][%s] dropped the queued block waiting for its parent %s: the hold is full, so its subtree files keep their arrival height", dropped.Hash().String(), dropped.Header.HashPrevBlock.String())
+		// A block with no subtrees was held only to release its children; it has no files to lose.
+		if len(dropped.Subtrees) == 0 {
+			continue
+		}
+
+		u.logger.Warnf("[keepQueuedBlockSubtrees][%s] dropped the queued block waiting for its parent %s: the hold is full or the block lists more subtrees than it holds, so its subtree files keep their arrival height", dropped.Hash().String(), dropped.Header.HashPrevBlock.String())
 		prometheusBlockValidationQueuedKeeps.WithLabelValues(queuedKeepResultDropped).Inc()
 	}
 
