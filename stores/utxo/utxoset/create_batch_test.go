@@ -445,6 +445,8 @@ func TestIsUniqueViolationOnMatchesOnlyTheTableAndItsPartitions(t *testing.T) {
 		{"23505", "tx_ident_l3", "tx_ident", true},
 		{"23505", "tx_mined_floor", "tx_mined", false},
 		{"23505", "tx_mined_stamped", "tx_mined", false},
+		{"23505", "tx_mined_w", "tx_mined", false},
+		{"23505", "tx_mined_42", "tx_mined", false},
 		{"23505", "tx_ident_l3", "tx_mined", false},
 		{"23503", "tx_mined_w42", "tx_mined", false},
 	} {
