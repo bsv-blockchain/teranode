@@ -97,7 +97,8 @@ func (stp *SubtreeProcessor) reorgInPlace(ctx context.Context, moveBackBlocks, m
 	plan, reason := stp.planFastReorg(ctx, moveBackBlocks, moveForwardBlocks, moveBackConflicting)
 	if plan == nil {
 		// the sets prepared for the winners are no use to the slow path, which allocates next: their
-		// builds are cancelled and ended first, as the take does, for a decline before the take too
+		// builds are cancelled first, and waited for at most retiredBuildWait as the take does, for a
+		// decline before the take too
 		stp.releaseForkPrepared()
 
 		if reason != "retired_build_running" { // that wait has just timed out
