@@ -9,12 +9,12 @@ import (
 )
 
 // The DELETE is the whole design, and it lives in spendJournalSQL because the journal is
-// not optional. The spend does five jobs. It ARBITRATES DOUBLE-SPENDS: an outpoint that is
-// absent deletes zero rows, and absence is the rejection -- there is no spent-set to consult.
-// It is the DECORATE FETCH: RETURNING hands back satoshis and the locking script, so script
-// validation never fetches or deserialises a parent transaction. It CAPTURES THE UNDO
-// PAYLOAD: the journal rows go in by COPY in the DELETE's database transaction, so the two
-// commit or roll back together. It is the RECLAIM: the UTXO row is gone. And it is the write.
+// not optional. That one statement does five jobs. It ARBITRATES DOUBLE-SPENDS: an
+// outpoint that is absent deletes zero rows, and absence is the rejection -- there is no
+// spent-set to consult. It is the DECORATE FETCH: RETURNING hands back satoshis and the
+// locking script, so script validation never fetches or deserialises a parent
+// transaction. It CAPTURES THE UNDO PAYLOAD, in the same statement rather than merely the
+// same transaction. It is the RECLAIM: the UTXO row is gone. And it is the write.
 //
 // There used to be a second, journal-free variant of it here for below-checkpoint sync.
 // It is gone rather than kept behind a flag, because two copies of a consensus predicate

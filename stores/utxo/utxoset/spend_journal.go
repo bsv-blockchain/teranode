@@ -4,12 +4,10 @@ import (
 	"context"
 	"fmt"
 	"sort"
-	"strings"
 
 	subtree "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
-	"github.com/jackc/pgx/v5/pgtype"
 )
 
 // SpendJournalPartitionBlocks is the width of one journal leaf. The pruner drops whole leaves,
@@ -56,15 +54,13 @@ const MaxSpendJournalRetentionBlocks = 1440
 // stop with the UTXO set half rewound.
 const MinSpendJournalRetentionBlocks = 100
 
-// spendJournalSQL is the spend statement's template: the UTXO DELETE and, in its journal arm, the
-// journal row that records how to put the UTXO back.
+// spendJournalSQL deletes the UTXO row AND captures its payload in one statement.
 //
-// The spend path does not run it as written. spendDeleteSQL is derived from it without the
-// journal arm and returns each deleted row whole, and runSpendPlan writes the journal rows by
-// COPY. The DELETE and the COPY are two statements in one database transaction, so they commit
-// or roll back together, and the COPY runs before anything in that transaction reads the
-// journal. The DELETE still returns satoshis and script, so the spend remains its own decorate
-// fetch.
+// One statement, not merely one transaction. A data-modifying CTE guarantees the delete
+// and the journal insert see the same rows and commit together -- there is no ordering,
+// no second round trip, and no window in which a UTXO is gone with nothing recording how
+// to put it back. The outer SELECT still returns satoshis and script, so the spend
+// remains its own decorate fetch.
 //
 // Every parameter is an ARRAY, including the height and the spending transaction, so one
 // statement serves one transaction or a thousand. That is what lets the spend path batch
@@ -158,109 +154,6 @@ var spendJournalLaneSQL = laneStatement(spendJournalSQL,
 	"d.hash_override\n      FROM del d\n)", "d.hash_override, d.lane_position\n      FROM del d\n)",
 	"SELECT d.vin, d.satoshis, d.script, d.hash_override FROM del d", "SELECT d.vin, d.satoshis, d.script, d.hash_override, d.lane_position FROM del d",
 )
-
-// spendDeleteForm is a spend statement without its journal arm: the DELETE alone, returning the
-// caller's columns and then the journal columns only the deleted row holds. runSpendPlan writes
-// the journal rows by COPY in the same database transaction, taking the rest of each row from the
-// plan: the spent height, spending input and spending txid are the statement's own parameters, and
-// the ukey and txid equal the plan's, which the DELETE matched on. The journal's INSERT ... SELECT
-// wrote one heap WAL record per spent output; COPY writes one per page of rows.
-func spendDeleteForm(stmt string, lanes bool) string {
-	const arm = ",\njournal AS ("
-
-	cut := strings.Index(stmt, arm)
-	if cut < 0 || strings.Count(stmt, arm) != 1 {
-		panic("utxoset: the spend statement has no journal arm to cut")
-	}
-
-	out := stmt[:cut] + "\nSELECT d.vin, d.satoshis, d.script, d.hash_override"
-	if lanes {
-		out += ", d.lane_position"
-	}
-
-	return out + ",\n       d.created_height, d.spendable_from, d.flags, d.mined_height, d.block_id\n  FROM del d"
-}
-
-// The DELETE-only forms of spendJournalSQL and spendJournalLaneSQL.
-var (
-	spendDeleteSQL     = spendDeleteForm(spendJournalSQL, false)
-	spendDeleteLaneSQL = spendDeleteForm(spendJournalLaneSQL, true)
-)
-
-var (
-	spendJournalCopyColumns = []string{"spent_height", "spending_vin", "satoshis", "created_height", "spendable_from",
-		"flags", "mined_height", "block_id", "ukey", "txid", "spending_txid", "script", "hash_override"}
-	spendJournalCopyLaneColumns = append(append([]string(nil), spendJournalCopyColumns...), "lane_position")
-)
-
-// spendJournalRow is what one journal row needs from its deleted UTXO row; the rest comes from
-// plan row k.
-type spendJournalRow struct {
-	k                            int32
-	createdHeight, spendableFrom int32
-	flags                        int16
-	minedHeight, blockID         pgtype.Int4
-	satoshis                     int64
-	script, hashOverride         []byte
-	lanePosition                 *int64
-}
-
-// journalCopySource feeds the journal COPY from the deleted rows and their plan rows, through one
-// reused row, in spendJournalCopyColumns order with the lane column when lanes.
-type journalCopySource struct {
-	p     *spendPlan
-	rows  []spendJournalRow
-	lanes bool
-	next  int
-	row   []any
-}
-
-func newJournalCopySource(p *spendPlan, rows []spendJournalRow, lanes bool) *journalCopySource {
-	n := len(spendJournalCopyColumns)
-	if lanes {
-		n++
-	}
-
-	return &journalCopySource{p: p, rows: rows, lanes: lanes, row: make([]any, n)}
-}
-
-func (j *journalCopySource) Next() bool {
-	j.next++
-
-	return j.next <= len(j.rows)
-}
-
-func (j *journalCopySource) Values() ([]any, error) {
-	r := &j.rows[j.next-1]
-	k := r.k
-
-	j.row[0], j.row[1], j.row[2] = j.p.heights[k], j.p.vins[k], r.satoshis
-	j.row[3], j.row[4], j.row[5] = r.createdHeight, r.spendableFrom, r.flags
-	j.row[6], j.row[7] = journalInt4(r.minedHeight), journalInt4(r.blockID)
-	j.row[8], j.row[9], j.row[10] = j.p.ukeys[k], j.p.txids[k], j.p.spenders[k]
-	j.row[11], j.row[12] = r.script, r.hashOverride
-
-	if j.lanes {
-		j.row[13] = nil
-		if r.lanePosition != nil {
-			j.row[13] = *r.lanePosition
-		}
-	}
-
-	return j.row, nil
-}
-
-func (j *journalCopySource) Err() error { return nil }
-
-// journalInt4 is a nullable int column's COPY value: nil for NULL, else the plain int32, which
-// pgx encodes without reflection.
-func journalInt4(v pgtype.Int4) any {
-	if !v.Valid {
-		return nil
-	}
-
-	return v.Int32
-}
 
 // ensureSpendJournalPartition creates the spend-journal leaf covering height, if absent.
 //

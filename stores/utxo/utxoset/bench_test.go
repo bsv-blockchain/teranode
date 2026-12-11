@@ -199,7 +199,7 @@ func BenchmarkCreate(b *testing.B) {
 // One DELETE does four jobs: it arbitrates the double spend, because an outpoint that is
 // absent deletes zero rows; it returns the satoshis and locking script so script validation
 // never reads a parent transaction; it reclaims the row; and it is the write. The journal
-// row that makes the spend reversible is written by COPY in the same database transaction.
+// row that makes the spend reversible is written in the same statement.
 func BenchmarkSpend(b *testing.B) {
 	s, ctx := benchStore(b)
 
