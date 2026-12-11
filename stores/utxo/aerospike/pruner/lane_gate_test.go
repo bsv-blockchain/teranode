@@ -392,9 +392,9 @@ func TestLaneGateCountsThePushBacksOfAnAbandonedChunk(t *testing.T) {
 	require.Equal(t, failed+1, lanePushbacks(t, lanereader.ReasonSpenderShallow, lanereader.PushbackFailed))
 }
 
-// laneBatch sends nothing once the pass is cancelled, leaving each record without an answer, which
-// every caller counts as a failed batch; with no context (shadow) or a live one it sends.
-func TestLaneBatchSendsNothingOnceCancelled(t *testing.T) {
+// laneBatch sends nothing when its check before the send finds the pass cancelled, leaving each
+// record without an answer, which every caller counts as a failed batch; at shadow or live it sends.
+func TestLaneBatchChecksThePassBeforeSending(t *testing.T) {
 	cancelled, cancel := context.WithCancel(context.Background())
 	cancel()
 
