@@ -3326,7 +3326,7 @@ func (u *Server) processCatchupChItem(ctx context.Context, c processBlockCatchup
 		// Success - clear alternatives for this block; reset the attempt counter so a
 		// later unrelated catchup for this hash starts fresh.
 		u.clearCatchupAttempts(c.block.Hash())
-		u.clearBlockDataGone()
+		u.clearBlockDataGoneIfTipMoved(ctx)
 		u.catchupAlternatives.Delete(*c.block.Hash())
 		// Clear the processing marker
 		u.processBlockNotify.Delete(*c.block.Hash())

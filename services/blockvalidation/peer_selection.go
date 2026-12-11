@@ -160,7 +160,7 @@ func (u *Server) tryAlternativePeersForCatchup(ctx context.Context, block *model
 			u.logger.Debugf("[catchup] Successfully processed block %s from peer %s", blockHash.String(), bestPeer.ID)
 			u.processBlockNotify.Delete(*blockHash)
 			u.catchupAlternatives.Delete(*blockHash)
-			u.clearBlockDataGone()
+			u.clearBlockDataGoneIfTipMoved(ctx)
 
 			walk.succeeded = true
 
@@ -241,7 +241,7 @@ func (u *Server) tryCachedCatchupAlternatives(ctx context.Context, blockHash *ch
 			u.processBlockNotify.Delete(*blockHash)
 			u.catchupAlternatives.Delete(*blockHash)
 			u.clearCatchupAttempts(blockHash)
-			u.clearBlockDataGone()
+			u.clearBlockDataGoneIfTipMoved(ctx)
 
 			walk.succeeded = true
 

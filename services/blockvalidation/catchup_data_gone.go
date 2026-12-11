@@ -264,6 +264,33 @@ func (u *Server) clearBlockDataGone() {
 	prometheusCatchupBlockDataGone.Set(0)
 }
 
+// clearBlockDataGoneIfTipMoved keeps the stop when a nil catchup result made no progress, such as
+// a valid lower-work fork that returned before fetching the missing block's data.
+func (u *Server) clearBlockDataGoneIfTipMoved(ctx context.Context) {
+	u.blockDataGoneMu.Lock()
+	gone := u.blockDataGone
+	u.blockDataGoneMu.Unlock()
+	if gone == nil || u.blockchainClient == nil {
+		return
+	}
+
+	tip, err := u.readTipHash(ctx)
+	if err != nil {
+		u.logger.Warnf("[catchup] Could not read the tip after catchup for block %s; keeping the gone-data stop: %v", gone.blockHash.String(), err)
+		return
+	}
+	if *tip == gone.parentHash {
+		return
+	}
+
+	u.blockDataGoneMu.Lock()
+	if u.blockDataGone == gone {
+		u.blockDataGone = nil
+		prometheusCatchupBlockDataGone.Set(0)
+	}
+	u.blockDataGoneMu.Unlock()
+}
+
 // goneCutoff is the index, in one catchup run, of the earliest block whose data is gone from every
 // peer, or -1. orderedDelivery sets it, and batchFetchAndDistribute stops handing out blocks past
 // it. A block the distributor was already waiting to hand out still goes.

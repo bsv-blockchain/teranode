@@ -211,17 +211,22 @@ func TestProcessCatchupChItem(t *testing.T) {
 		b := testBlock()
 		u.processBlockNotify.Set(*b.Hash(), true, ttlcache.DefaultTTL)
 
-		// A due recheck of data that was gone from every peer: success must end the stop.
+		// A due recheck that moves the tip ends the gone-data stop.
 		stuckTip := testBlock()
+		movedTip := testBlock()
+		movedParent := chainhash.HashH([]byte("moved-parent"))
+		movedTip.Header.HashPrevBlock = &movedParent
 		u.blockDataGone = &blockDataGone{parentHash: *stuckTip.Hash(), height: 417, recheckAt: time.Now().Add(-time.Second)}
-		u.blockchainClient.(*blockchain.Mock).On("GetBestBlockHeader", mock.Anything).Return(stuckTip.Header, &model.BlockHeaderMeta{Height: 416}, nil)
+		mockBC := u.blockchainClient.(*blockchain.Mock)
+		mockBC.On("GetBestBlockHeader", mock.Anything).Return(stuckTip.Header, &model.BlockHeaderMeta{Height: 416}, nil).Once()
+		mockBC.On("GetBestBlockHeader", mock.Anything).Return(movedTip.Header, &model.BlockHeaderMeta{Height: 417}, nil)
 
 		u.processCatchupChItem(ctx, item(b))
 
 		require.Equal(t, 1, *calls)
 		require.Nil(t, u.processBlockNotify.Get(*b.Hash()))
 		require.Nil(t, u.blockCatchupAttempts.Get(*b.Hash()))
-		require.Nil(t, u.blockDataGone, "a successful catchup ends the stop")
+		require.Nil(t, u.blockDataGone, "tip progress ends the stop")
 	})
 
 	t.Run("service error with no progress counts toward cap", func(t *testing.T) {
@@ -589,7 +594,7 @@ func TestProcessCatchupChItem(t *testing.T) {
 			require.Equal(t, gone.blockHash, u.blockDataGone.blockHash)
 		})
 
-		t.Run("a catchup that succeeds through "+route+" ends the stop", func(t *testing.T) {
+		t.Run("a no-progress catchup through "+route+" keeps the stop", func(t *testing.T) {
 			tip := namedBlock("recheck-tip-" + route)
 
 			u, _ := newServer(3, nil)
@@ -624,13 +629,13 @@ func TestProcessCatchupChItem(t *testing.T) {
 			u.processCatchupChItem(ctx, item(b))
 
 			require.Equal(t, 2, calls)
-			require.Nil(t, u.blockDataGone)
-			require.InDelta(t, 0, testutil.ToFloat64(prometheusCatchupBlockDataGone), 0)
+			require.NotNil(t, u.blockDataGone)
+			require.InDelta(t, 1, testutil.ToFloat64(prometheusCatchupBlockDataGone), 0)
 		})
 	}
 
 	// Peers can claim a higher height than honest peers and so be the only ones asked. The stop
-	// must not silence a peer that never answered 404: it is tried, and its success ends the stop.
+	// must not silence a peer that never answered 404: it is tried, but a no-op keeps the stop.
 	t.Run("data gone skips only the peers that answered 404", func(t *testing.T) {
 		tip := namedBlock("tip-held-by-liars")
 		u, calls := newServer(3, nil)
@@ -645,8 +650,11 @@ func TestProcessCatchupChItem(t *testing.T) {
 
 		u.processCatchupChItem(ctx, processBlockCatchup{block: namedBlock("from-honest"), peerID: "honest", baseURL: "http://honest"})
 		require.Equal(t, 1, *calls, "a peer that was never asked is tried")
-		require.Nil(t, u.blockDataGone)
-		require.InDelta(t, 0, testutil.ToFloat64(prometheusCatchupBlockDataGone), 0)
+		require.NotNil(t, u.blockDataGone, "a nil result with the same tip keeps the stop")
+		require.InDelta(t, 1, testutil.ToFloat64(prometheusCatchupBlockDataGone), 0)
+
+		u.processCatchupChItem(ctx, processBlockCatchup{block: namedBlock("liar-retry"), peerID: "liar-2", baseURL: "http://liar-2"})
+		require.Equal(t, 1, *calls, "the original 404 peer must still be skipped before the recheck")
 	})
 
 	// A peer that was never asked may have announced the same block while the item from a peer
@@ -694,7 +702,7 @@ func TestProcessCatchupChItem(t *testing.T) {
 				require.Equal(t, []string{"liar-1", "liar-2", "honest"}, asked, "a second gone verdict moves on to the next source")
 			}
 
-			require.Nil(t, u.blockDataGone, "the honest peer's success ends the stop")
+			require.NotNil(t, u.blockDataGone, "a nil result without tip progress keeps the stop")
 		})
 	}
 
