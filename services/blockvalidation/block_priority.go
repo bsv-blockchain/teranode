@@ -494,7 +494,7 @@ func (pq *BlockPriorityQueue) IsPending(hash chainhash.Hash) bool {
 // MarkFetching records that an intake worker has started fetching an announced block, and
 // reports whether this worker holds the mark. Only the first fetcher does: a duplicate
 // announcement still fetching after the first one queued the block must not hold children
-// behind it. The holder calls UnmarkFetching once the block is queued or dropped.
+// behind it. The holder calls UnmarkFetching when its intake call returns.
 func (pq *BlockPriorityQueue) MarkFetching(hash *chainhash.Hash) bool {
 	pq.mu.Lock()
 	defer pq.mu.Unlock()

@@ -22,6 +22,12 @@ import (
 // queuedSubtreeKeepConcurrency is how many of a queued block's subtrees are kept at once.
 const queuedSubtreeKeepConcurrency = 32
 
+// queuedKeepMaxQueued caps the queued blocks a keep counts. A peer can queue blocks with no proof
+// of work, so without a cap it could push any kept file's deletion out as far as it likes. A node
+// whose queue is longer than this still keeps a queued block's files at least this many blocks
+// past retention.
+const queuedKeepMaxQueued = 100
+
 // queuedKeepTimeout bounds one queued block's keep, its wait for the slot included.
 var queuedKeepTimeout = keepSubtreeFilesTimeout
 
@@ -78,6 +84,9 @@ func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block
 	// The queue is read before the tip: a block that leaves the queue in between is with a worker or
 	// already raised the tip, so neither read can miss it.
 	queued := u.blockPriorityQueue.Size()
+	if queued > queuedKeepMaxQueued {
+		u.logger.Warnf("[keepQueuedBlockSubtrees][%s] %d blocks are queued; the keep counts only %d of them", block.Hash().String(), queued, queuedKeepMaxQueued)
+	}
 
 	bestHeight, _, err := u.blockchainClient.GetBestHeightAndTime(ctx)
 	if err != nil {
@@ -122,6 +131,13 @@ func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block
 		seen[*subtreeHash] = struct{}{}
 
 		group.Go(func() error {
+			defer recoverChildPanic(u.logger, recoveredPanicPathBlockFound, nil, func(err error) {
+				mu.Lock()
+				failed++
+				lastErr = err
+				mu.Unlock()
+			}, "[keepQueuedBlockSubtrees][%s] subtree %s", block.Hash().String(), subtreeHash.String())
+
 			for _, fileType := range queuedSubtreeFileTypes {
 				if setErr := u.subtreeStore.SetDAH(ctx, subtreeHash[:], fileType, dah, options.WithExtendOnly()); setErr != nil && !subtreeAbsent(setErr) {
 					mu.Lock()
@@ -147,8 +163,8 @@ func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block
 }
 
 // queuedKeepHeight is the delete-at height for a queued block's subtree files: the best height
-// plus the queued blocks and every block a worker is validating, plus retention, capped at the
-// largest height. Blocks still being fetched or validated outside the queue are not counted, so a
+// plus the queued blocks, up to queuedKeepMaxQueued, and every block a worker is validating, plus
+// retention, capped at the largest height. Blocks still being fetched or validated outside the queue are not counted, so a
 // queued block can sit a few heights above it; the pruner's safety window covers that. A queued
 // block's own height is the peer's claim, unchecked until validation, so it is not used.
 func (u *Server) queuedKeepHeight(bestHeight uint32, queued int) uint32 {
@@ -156,6 +172,8 @@ func (u *Server) queuedKeepHeight(bestHeight uint32, queued int) uint32 {
 	if workers <= 0 {
 		workers = 4
 	}
+
+	queued = min(queued, queuedKeepMaxQueued)
 
 	height := uint64(bestHeight) + uint64(queued) + uint64(workers) + // #nosec G115 -- a queue length is never negative
 		uint64(u.settings.GetSubtreeValidationBlockHeightRetention())

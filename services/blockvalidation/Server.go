@@ -1185,7 +1185,7 @@ func (u *Server) processBlockFoundChannel(ctx context.Context, blockFound proces
 	}
 
 	// The fetching mark is claimed before the exists check, which must come after its in-flight
-	// check (see claimFetchMark). It is dropped once the block is queued or this call returns.
+	// check (see claimFetchMark). It is dropped when this call returns, which for a newly queued block is after its keep.
 	releaseFetchMark := u.claimFetchMark(blockFound.hash)
 	defer releaseFetchMark()
 

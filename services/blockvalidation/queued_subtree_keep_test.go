@@ -72,8 +72,12 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		// storeHoldsPastDeadline holds every extension until the keep's deadline, for a block with
 		// more subtrees than the keep runs at once.
 		storeHoldsPastDeadline bool
-		permanent              bool
-		wantDAH                uint32
+		// storePanics panics in every extension.
+		storePanics bool
+		// queueAboveCap queues more blocks ahead than the keep counts.
+		queueAboveCap bool
+		permanent     bool
+		wantDAH       uint32
 	}{
 		{name: "files stored before the block is queued", claimedHeight: blockHeight, wantDAH: reachDAH},
 		{name: "a failed best-height read keeps the arrival height", claimedHeight: blockHeight, bestHeightFails: true, wantDAH: arrivalDAH},
@@ -87,7 +91,9 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		{name: "a block queued while another keep runs waits for it", claimedHeight: blockHeight, anotherKeepHolds: true, anotherKeepEnds: true, wantDAH: reachDAH},
 		{name: "a block whose wait for another keep runs out keeps the arrival height", claimedHeight: blockHeight, anotherKeepHolds: true, wantDAH: arrivalDAH},
 		{name: "a second announcement of a queued block starts no second keep", claimedHeight: blockHeight, announcedAgain: true, wantDAH: reachDAH},
-		{name: "a keep that reaches its deadline starts no more subtrees", claimedHeight: blockHeight, storeHoldsPastDeadline: true, wantDAH: arrivalDAH},
+		{name: "a keep stops at its deadline", claimedHeight: blockHeight, storeHoldsPastDeadline: true, wantDAH: arrivalDAH},
+		{name: "a panicking extension keeps the arrival height", claimedHeight: blockHeight, storePanics: true, wantDAH: arrivalDAH},
+		{name: "a queue longer than the keep counts is capped", claimedHeight: blockHeight, queueAboveCap: true, wantDAH: tip + queuedKeepMaxQueued + workers + retention},
 		{name: "a permanent file stays permanent", claimedHeight: blockHeight, permanent: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -128,6 +134,10 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 
 			if tt.storeFails {
 				s.subtreeStore = failingSetDAHStore{Store: fileStore, calls: &setDAHCalls}
+			}
+
+			if tt.storePanics {
+				s.subtreeStore = panickingSetDAHStore{Store: fileStore}
 			}
 
 			if tt.storeHoldsPastDeadline {
@@ -173,6 +183,13 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 				s.blockPriorityQueue.Add(processBlockFound{hash: &ahead, baseURL: waitTestPeer}, PriorityChainExtending, height)
 			}
 
+			if tt.queueAboveCap {
+				for i := 0; i < queuedKeepMaxQueued; i++ {
+					extra := chainhash.HashH([]byte{byte(i), 'q'})
+					s.blockPriorityQueue.Add(processBlockFound{hash: &extra, baseURL: waitTestPeer}, PriorityChainExtending, blockHeight+1)
+				}
+			}
+
 			if tt.anotherKeepHolds {
 				require.True(t, s.queuedKeepSlot().TryAcquire(1))
 
@@ -201,10 +218,16 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 			}
 
 			if tt.storeHoldsPastDeadline {
-				require.Less(t, setDAHCalls.Load(), int32((len(block.Subtrees)-2)*len(queuedSubtreeFileTypes)), "no subtree starts after the deadline")
+				require.Less(t, setDAHCalls.Load(), int32((len(block.Subtrees)-2)*len(queuedSubtreeFileTypes)), "the keep stops starting subtrees once it sees its deadline")
 				require.True(t, slices.ContainsFunc(warnings.warned(), func(warning string) bool {
 					return strings.Contains(warning, "stopped at its deadline")
 				}), "the deadline stop is logged: %v", warnings.warned())
+			}
+
+			if tt.queueAboveCap {
+				require.True(t, slices.ContainsFunc(warnings.warned(), func(warning string) bool {
+					return strings.Contains(warning, "the keep counts only")
+				}), "the cap is logged: %v", warnings.warned())
 			}
 
 			scheduled, _, err := deletions.ListScheduledBlobDeletions(ctx, &blockchainsql.ListFilters{Limit: 10})
@@ -245,6 +268,8 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		s.settings.SubtreeValidation.BlockHeightRetentionAdjustment = 0
 		s.settings.BlockValidation.MaxParallelForks = workers
 
+		require.Equal(t, uint32(1000+queuedKeepMaxQueued-1+workers+retention), s.queuedKeepHeight(1000, queuedKeepMaxQueued-1), "a queue below the cap counts in full")
+		require.Equal(t, uint32(1000+queuedKeepMaxQueued+workers+retention), s.queuedKeepHeight(1000, queuedKeepMaxQueued+50), "a queue past the cap counts as the cap")
 		require.Equal(t, ^uint32(0)-6, s.queuedKeepHeight(^uint32(0)-20, 0))
 		require.Equal(t, ^uint32(0), s.queuedKeepHeight(^uint32(0)-10, 0), "retention past the cap must not wrap")
 		require.Equal(t, ^uint32(0), s.queuedKeepHeight(^uint32(0)-1, 0))
@@ -274,6 +299,15 @@ func (d deadlineSetDAHStore) SetDAH(ctx context.Context, _ []byte, _ fileformat.
 	d.calls.Add(1)
 
 	return ctx.Err()
+}
+
+// panickingSetDAHStore panics in every delete-at height change.
+type panickingSetDAHStore struct {
+	blob.Store
+}
+
+func (panickingSetDAHStore) SetDAH(context.Context, []byte, fileformat.FileType, uint32, ...options.FileOption) error {
+	panic("store bug")
 }
 
 // failingBestHeightClient fails as many best-height reads as failures holds, then answers. It
