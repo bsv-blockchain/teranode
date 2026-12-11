@@ -725,7 +725,11 @@ func (m *MockStore) LaneHasRowsAtOrBelow(ctx context.Context, laneNum uint8, max
 	panic(implementMe)
 }
 
-func (m *MockStore) InsertLaneFloors(ctx context.Context, anchorBlockID uint32, floors []lane.Floor) error {
+func (m *MockStore) InsertLaneFloors(ctx context.Context, anchorBlockID uint32, lateRows uint64, floors []lane.Floor) error {
+	panic(implementMe)
+}
+
+func (m *MockStore) LaneLateRows(ctx context.Context) (uint64, error) {
 	panic(implementMe)
 }
 
@@ -737,7 +741,15 @@ func (m *MockStore) LaneFloor(ctx context.Context, laneNum uint8, anchorBlockID 
 	panic(implementMe)
 }
 
-func (m *MockStore) LaneCapGrants(ctx context.Context, height uint32) ([]lane.CapGrant, error) {
+func (m *MockStore) NewestLaneFloors(ctx context.Context, belowHeight uint32) ([]lane.StoredFloor, error) {
+	panic(implementMe)
+}
+
+func (m *MockStore) LaneMapRowsEndingAboveFloors(ctx context.Context, bounds []lane.RowsAbove) ([]lane.BlockMapRow, error) {
+	panic(implementMe)
+}
+
+func (m *MockStore) LaneCap(ctx context.Context, target *chainhash.Hash, height uint32) (*lane.Cap, error) {
 	panic(implementMe)
 }
 
@@ -746,6 +758,10 @@ func (m *MockStore) LaneGrantAtOrAbove(ctx context.Context, height uint32) (lane
 }
 
 func (m *MockStore) InsertLaneConversionSegment(ctx context.Context, seg lane.ConversionSegment) error {
+	panic(implementMe)
+}
+
+func (m *MockStore) ReopenLaneConversion(ctx context.Context, seg lane.ConversionSegment) error {
 	panic(implementMe)
 }
 

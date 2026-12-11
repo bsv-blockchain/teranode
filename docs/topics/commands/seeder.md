@@ -90,9 +90,9 @@ At `off` the seeder writes no lane positions. At `shadow` it also:
    position again. The grant is handed out at height 0 under the holder
    `seeder@<host>`, which the blockchain service refuses to any other
    process. Block assembly's restart leaves such a grant out of its cap
-   grants, so it never sets where the restart window starts. Its records
-   count as capped while their lane holds no other grant, or once the lane's
-   cap grant is above them.
+   grants. A lane whose only grant is the seed's caps nothing, so the restart
+   judges its records by its other rules. Once the lane has later grants, its
+   cap grant applies to the seeded records as it does to any other record.
 3. Gives each record the next position of its height; coinbases take the
    positions after every height.
 4. After the import and the header pass, and before the BlockAssembler
@@ -271,7 +271,9 @@ The Seeder uses various configuration options, which can be set through a config
 - `skipStore`: Boolean flag to skip storing UTXOs (for testing purposes); refused at
   `utxostore_laneMigration=shadow`.
 - `utxostore_laneMigration`: At `shadow` the seeder writes lane positions and rows
-  (see 2.4); `rows` and `lanes` are refused.
+  (see 2.4); `rows` and `lanes` are refused. At `off` an import is refused while the
+  newest historical lane conversion segment is complete; run
+  `teranode-cli convert-lane-history --reopen --manifest <path>` first.
 
 `cmd/seeder/README.md` has the worker-count and external-store settings with more detail. Lane migration is in section 2.4.
 

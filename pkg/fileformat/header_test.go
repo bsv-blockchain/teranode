@@ -259,6 +259,36 @@ func TestReadHeaderFromBytes(t *testing.T) {
 	assert.Equal(t, FileTypeTx, readHeader.FileType())
 }
 
+// A 2.0 transaction or outputs file reads back as its file type and says it carries an output
+// index; a 1.0 file and every other type do not, and only those two types have a 2.0 magic.
+func TestNewHeaderVersion(t *testing.T) {
+	for _, fileType := range []FileType{FileTypeTx, FileTypeOutputs} {
+		v1, err := NewHeaderVersion(fileType, FormatVersionDefault)
+		require.NoError(t, err)
+		require.False(t, v1.HasOutputIndex())
+		require.Equal(t, NewHeader(fileType).Bytes(), v1.Bytes())
+
+		v2, err := NewHeaderVersion(fileType, FormatVersion2)
+		require.NoError(t, err)
+		require.True(t, v2.HasOutputIndex())
+		require.Equal(t, "-2.0   ", string(v2.Bytes()[1:]))
+
+		read, err := ReadHeaderFromBytes(v2.Bytes())
+		require.NoError(t, err)
+		require.Equal(t, fileType, read.FileType())
+		require.True(t, read.HasOutputIndex())
+	}
+
+	_, err := NewHeaderVersion(FileTypeSubtree, FormatVersion2)
+	require.Error(t, err)
+
+	_, err = NewHeaderVersion(FileTypeTx, 3)
+	require.Error(t, err)
+
+	_, err = NewHeaderVersion(FileType("unknown"), FormatVersionDefault)
+	require.Error(t, err, "an unknown file type is an error, not NewHeader's panic")
+}
+
 // TestReadHeaderFromBytes_ShortData tests ReadHeaderFromBytes with insufficient data
 func TestReadHeaderFromBytes_ShortData(t *testing.T) {
 	shortData := []byte("SHORT")
@@ -424,6 +454,10 @@ func TestFileTypeMagicsAreDistinct(t *testing.T) {
 	// The lane bitmaps file's name and magic are on disk beside every subtree.
 	require.Equal(t, "subtreeLaneBitmaps", FileTypeSubtreeLaneBitmaps.String())
 	require.Equal(t, [8]byte{'S', 'L', 'B', '-', '1', '.', '0', ' '}, FileTypeSubtreeLaneBitmaps.ToMagicBytes())
+
+	// And the proof file's, beside every block's subtrees.
+	require.Equal(t, "laneProof", FileTypeLaneProof.String())
+	require.Equal(t, [8]byte{'L', 'P', 'F', '-', '1', '.', '0', ' '}, FileTypeLaneProof.ToMagicBytes())
 }
 
 // TestMagicToFileTypeMapping tests the magicToFileType mapping

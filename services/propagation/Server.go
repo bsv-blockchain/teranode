@@ -143,6 +143,8 @@ type PropagationServer struct {
 	// after closing the conns so no in-flight ProcessTransaction can still publish
 	// to the validator Kafka producer after that producer's channel is closed.
 	udpWg sync.WaitGroup
+	// missingParentLog bounds the missing-parent rejection log line.
+	missingParentLog missingParentLog
 }
 
 // New creates a new PropagationServer instance with the specified dependencies.
@@ -428,6 +430,21 @@ func isIPAllowed(ip net.IP, allowedNets []*net.IPNet) bool {
 	return false
 }
 
+// processUDPTransaction processes one transaction a UDP worker received.
+func (ps *PropagationServer) processUDPTransaction(ctx context.Context, txb []byte) {
+	if _, err := ps.ProcessTransaction(ctx, &propagation_api.ProcessTransactionRequest{
+		Tx: txb,
+	}); err != nil && !errors.Is(err, errors.ErrServiceUnavailable) && !isPlainMissingParent(err) {
+		// ProcessTransaction has already logged every failure except a
+		// syncing refusal, which the gate logs once per interval, and a
+		// plain missing parent, which recordRejection logs at a bounded rate.
+		// Its gRPC wrapping drops the refusal's marker but keeps the
+		// code, so skipping ERR_SERVICE_UNAVAILABLE here only drops a
+		// repeat of a line already written.
+		ps.logger.Errorf("error processing transaction: %v", err)
+	}
+}
+
 // parseDatagram decodes the one wire message a UDP datagram carries. A panic in
 // go-wire's decoding is logged and returned as an error, so a malformed datagram
 // costs only itself.
@@ -581,16 +598,7 @@ func (ps *PropagationServer) StartUDP6Listeners(ctx context.Context, ipv6Address
 						go func(txb []byte) {
 							defer ps.udpWg.Done()
 							defer func() { <-ps.udpWorkerPool }()
-							if _, err := ps.ProcessTransaction(ctx, &propagation_api.ProcessTransactionRequest{
-								Tx: txb,
-							}); err != nil && !errors.Is(err, errors.ErrServiceUnavailable) {
-								// ProcessTransaction has already logged every failure except a
-								// syncing refusal, which the gate logs once per interval. Its
-								// gRPC wrapping drops the refusal's marker but keeps the code,
-								// so skipping ERR_SERVICE_UNAVAILABLE here only drops a
-								// repeat of a line already written.
-								ps.logger.Errorf("error processing transaction: %v", err)
-							}
+							ps.processUDPTransaction(ctx, txb)
 						}(txBytes.Bytes())
 					default:
 						ps.logger.Warnf("UDP worker pool full, dropping transaction from %s", src.String())
@@ -1253,8 +1261,9 @@ func (ps *PropagationServer) ProcessTransaction(ctx context.Context, req *propag
 	ctxLogger.Debugf("[ProcessTransaction] processing transaction request")
 
 	if _, err := ps.processTransaction(ctx, req); err != nil {
-		// The gate logs syncing refusals itself, at most once per interval.
-		if !isSyncRefusal(err) {
+		// The gate logs syncing refusals itself, and recordRejection plain
+		// missing parents, each at a bounded rate.
+		if !isSyncRefusal(err) && !isPlainMissingParent(err) {
 			ctxLogger.Errorf("[ProcessTransaction] failed to process transaction: %v", err)
 		}
 
@@ -1346,9 +1355,10 @@ func (ps *PropagationServer) ProcessTransactionBatch(ctx context.Context, req *p
 			if _, err := ps.processTransaction(txCtx, &propagation_api.ProcessTransactionRequest{
 				Tx: tx,
 			}); err != nil {
-				// The gate logs syncing refusals itself, at most once per
-				// interval. Use context-aware logger for trace correlation.
-				if !isSyncRefusal(err) {
+				// The gate logs syncing refusals itself, and recordRejection
+				// plain missing parents, each at a bounded rate. Use
+				// context-aware logger for trace correlation.
+				if !isSyncRefusal(err) && !isPlainMissingParent(err) {
 					ps.logger.WithTraceContext(txCtx).Errorf("[ProcessTransactionBatch] failed to process transaction %d: %v", idx, err)
 				}
 
@@ -1512,7 +1522,11 @@ func (ps *PropagationServer) processTransactionInternal(ctx context.Context, btT
 		maxKafkaMessageSize := ps.settings.Validator.KafkaMaxMessageBytes
 
 		if txSize > maxKafkaMessageSize {
-			return ps.validateTransactionViaHTTP(ctx, btTx, txBytes, txSize, maxKafkaMessageSize)
+			if err = ps.validateTransactionViaHTTP(ctx, btTx, txBytes, txSize, maxKafkaMessageSize); err != nil {
+				ps.recordRejection(ctx, btTx, err)
+			}
+
+			return err
 		}
 
 		// For normal-sized transactions, continue with Kafka
@@ -1524,6 +1538,8 @@ func (ps *PropagationServer) processTransactionInternal(ctx context.Context, btT
 		// but we pass in no block height, and just use the block height set in the utxo store
 		// ErrTxUnlockFailed means the tx was accepted and only its unlock failed, so it is not a rejection
 		if _, err = ps.validator.Validate(ctx, btTx, 0); err != nil && !errors.Is(err, errors.ErrTxUnlockFailed) {
+			ps.recordRejection(ctx, btTx, err)
+
 			return errors.NewProcessingError("[ProcessTransaction][%s] failed to validate transaction", btTx.TxID(), err)
 		}
 	}
@@ -1676,7 +1692,12 @@ func (ps *PropagationServer) validatorRejection(ctx context.Context, btTx *bt.Tx
 	ps.logger.WithTraceContext(ctx).Warnf("[ProcessTransaction][%s] validator /tx endpoint rejected transaction: status=%d body=%s",
 		btTx.TxID(), resp.StatusCode, string(body))
 
-	return errors.New(verdict.Code(), "[ProcessTransaction][%s] %s", btTx.TxID(), verdict.Message())
+	rebuilt := errors.New(verdict.Code(), "[ProcessTransaction][%s] %s", btTx.TxID(), verdict.Message())
+	if verdict.Code() == errors.ERR_TX_MISSING_PARENT {
+		rebuilt.SetData(remoteMissingParentDataKey, true)
+	}
+
+	return rebuilt
 }
 
 // validateTransactionViaKafka sends a transaction to the validator through Kafka.

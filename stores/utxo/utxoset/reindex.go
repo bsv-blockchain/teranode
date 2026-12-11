@@ -149,6 +149,9 @@ func (s *Store) rebuildOneBloatedUTXOIndex(ctx context.Context, decide func(inde
 		return 0, errors.NewStorageError("[utxoset] reindex %s", indexName, err)
 	}
 
+	// Counted once the rebuild has finished, even if measuring it fails below.
+	indexRebuilds.Inc()
+
 	var afterBytes int64
 
 	if err := s.pool.QueryRow(ctx, `SELECT pg_relation_size($1::regclass)`, indexName).Scan(&afterBytes); err != nil {

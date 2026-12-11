@@ -87,10 +87,12 @@ const (
 var readTimeout = 30 * time.Second
 
 // Source is what the Reader reads: the blockchain client. It reads what the floor calculator reads,
-// the best block, and whether a lane has any row (unflooredLaneHasRows).
+// the best block, whether a lane has any row (unflooredLaneHasRows), and one lane's rows ending above
+// its floor (lowestOlderRow).
 type Source interface {
 	GetBestBlockHeader(ctx context.Context) (*model.BlockHeader, *model.BlockHeaderMeta, error)
 	LaneHasRowsAtOrBelow(ctx context.Context, laneNum uint8, maxHeight uint32) (bool, error)
+	LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64, maxHeight uint32) ([]lane.BlockMapRow, error)
 	FloorSource
 }
 
@@ -109,6 +111,9 @@ type Reader struct {
 	buildChunk  int
 
 	idx atomic.Pointer[lane.Index]
+	// over is the byte budget of every index the Reader builds and the cache that reads their
+	// spilled rows back; nil builds indexes that keep every row's hole data.
+	over *lane.Overflow
 
 	// side is the index of a chain the main index's floors do not hold, a fork that joins the main
 	// chain below its anchor, built for block validation from the stored floors valid on that chain
@@ -185,6 +190,8 @@ func StartConnecting(ctx context.Context, logger ulogger.Logger, tSettings *sett
 	}
 
 	r := newReader(logger, nil, settleDepth)
+	r.over = r.newOverflow(tSettings.UtxoStore.LaneReaderHoleBudget, readTimeout)
+	context.AfterFunc(ctx, r.over.Close)
 	current.Store(r)
 
 	go func() {
@@ -262,7 +269,8 @@ func (r *Reader) MainView() *lane.ChainView {
 
 // MinedOnMainChain answers whether lane position pos is mined on the main chain, from a row or a floor
 // of the newest snapshot. When it is not, reason names why: "not_ready" while the index has no tip
-// (and on a nil Reader), "no_position" for an invalid position, "not_mined" otherwise. The stuck-flag
+// (and on a nil Reader), "no_position" for an invalid position, "not_loaded" when a row spilled past
+// the index's budget was not in memory (its read queued or failed), "not_mined" otherwise. The stuck-flag
 // check judges by it at rows and lanes (utxo.RowJudge).
 func (r *Reader) MinedOnMainChain(pos uint64) (mined bool, reason string) {
 	v := r.MainView()
@@ -274,11 +282,31 @@ func (r *Reader) MinedOnMainChain(pos uint64) (mined bool, reason string) {
 		return false, "no_position"
 	}
 
-	if !v.Lookup(pos).Mined {
+	switch a := v.Lookup(pos); {
+	case a.Via == lane.ViaUnread:
+		return false, "not_loaded"
+	case !a.Mined:
 		return false, "not_mined"
 	}
 
 	return true, ""
+}
+
+// MinedOnMainChainWait is MinedOnMainChain for a caller that may wait, such as a one-shot command
+// whose index starts with nothing cached: while pos answers "not_loaded", it waits for the reads the
+// lookup queued and asks again, at most three times, and stops early when ctx ends.
+func (r *Reader) MinedOnMainChainWait(ctx context.Context, pos uint64) (mined bool, reason string) {
+	mined, reason = r.MinedOnMainChain(pos)
+
+	for i := 0; i < 3 && reason == "not_loaded" && r != nil && r.over != nil; i++ {
+		if r.over.Wait(ctx) != nil {
+			break
+		}
+
+		mined, reason = r.MinedOnMainChain(pos)
+	}
+
+	return mined, reason
 }
 
 // follow builds the index, then keeps its tip on the main chain's until ctx ends.
@@ -502,7 +530,7 @@ func (r *Reader) build(ctx context.Context, tip chainhash.Hash, base *lane.Index
 	}
 
 	tipHeight := tipMeta.Height
-	idx := lane.NewIndex(r.settleDepth)
+	idx := r.newIndex()
 	hasAnchor := tipHeight >= r.settleDepth
 
 	var anchorHeight uint32
@@ -1371,4 +1399,58 @@ func (r *Reader) publishMetrics() {
 	prometheusLaneReaderIndexListed.Set(float64(st.Listed))
 	prometheusLaneReaderTipHeight.Set(float64(s.TipHeight()))
 	prometheusLaneReaderAnchorHeight.Set(float64(s.AnchorHeight()))
+	prometheusLaneReaderSpilledRows.Set(float64(st.Spilled))
+	prometheusLaneReaderHoleBytes.Set(float64(st.HoleBytes))
+}
+
+// overflowStats is the process Reader's overflow stats, read when the metrics are scraped; zero with
+// no Reader or no overflow.
+func overflowStats() lane.OverflowStats {
+	r := Current()
+	if r == nil || r.over == nil {
+		return lane.OverflowStats{}
+	}
+
+	return r.over.Stats()
+}
+
+// newIndex is an empty index under the Reader's budget.
+func (r *Reader) newIndex() *lane.Index {
+	if r.over == nil {
+		return lane.NewIndex(r.settleDepth)
+	}
+
+	return lane.NewIndexWithOverflow(r.settleDepth, r.over)
+}
+
+// newOverflow is the Reader's overflow under budget, reading spilled rows with readSpilled (watch).
+func (r *Reader) newOverflow(budget uint64, timeout time.Duration) *lane.Overflow {
+	return r.watch(lane.NewOverflow(budget, r.readSpilled, timeout))
+}
+
+// watch counts each request over's full queue drops (overflow_dropped_requests_total), and logs and
+// counts each row read back different from its entry (overflow_mismatched_rows_total).
+func (r *Reader) watch(over *lane.Overflow) *lane.Overflow {
+	over.OnDrop(prometheusLaneReaderOverflowDropped.Inc)
+	over.OnMismatch(func(err error) {
+		prometheusLaneReaderMismatches.Inc()
+		r.logger.Errorf("[lanereader] a spilled row read back different from its entry, so it cannot be judged: %v", err)
+	})
+
+	return over
+}
+
+// readSpilled reads a block's rows for the hole data of a row its index spilled. The source is set
+// before the follower builds the first index, so before any row can spill.
+func (r *Reader) readSpilled(ctx context.Context, blockID uint32) ([]lane.MapRow, error) {
+	rows, err := r.source.LaneMapRows(ctx, blockID)
+	if err != nil {
+		prometheusLaneReaderOverflowReads.WithLabelValues("error").Inc()
+
+		return nil, err
+	}
+
+	prometheusLaneReaderOverflowReads.WithLabelValues("ok").Inc()
+
+	return rows, nil
 }

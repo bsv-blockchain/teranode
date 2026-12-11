@@ -139,6 +139,10 @@ type SQL struct {
 	// height is read and before the transaction takes the chain write lock, so a test can move
 	// the best chain from another process in between. Always nil in production.
 	forkBestReadHook func()
+
+	// newestFloorsReadHook, when set by a test, runs in NewestLaneFloors after it reads the newest
+	// anchored height and before it reads the floors there.
+	newestFloorsReadHook func()
 	// storedHook, when set by a test, runs in StoreBlock once the block's row is committed and
 	// before the reservation is dropped, so a test can read the attempt's state after its INSERT.
 	// Always nil in production.
@@ -212,6 +216,9 @@ type SQL struct {
 	// waits for them until its context's deadline, so none logs or queries the closed database
 	// after Close returns unless that deadline passed first.
 	background sync.WaitGroup
+	// laneFloorKeep is how many blocks of lane floors a lane keeps below its newest one
+	// (laneFloorKeepBlocks). Read once at construction from settings.
+	laneFloorKeep uint32
 	// useInMemoryChainCheck controls whether CheckBlockIsInCurrentChain uses the
 	// in-memory off-chain set (true) or the original SQL recursive CTE (false).
 	// Read once at construction from settings; not changed at runtime.
@@ -377,6 +384,7 @@ func New(logger ulogger.Logger, storeURL *url.URL, tSettings *settings.Settings)
 		catchupCheckpointHeight: catchupCheckpointHeight(tSettings),
 		rawMinerTag:             tSettings.BlockChain.RawMinerTag,
 		useInMemoryChainCheck:   useInMemory,
+		laneFloorKeep:           laneFloorKeepBlocks(tSettings),
 		chainCheckShadowCompare: tSettings.BlockChain.ChainCheckShadowCompare,
 		blockTimestampCache:     newBlockTimestampCache(),
 		unlockedFullRepair:      util.SQLEngine(storeURL.Scheme) == util.Postgres,
@@ -575,6 +583,24 @@ func (s *SQL) Close(ctx context.Context) error {
 		s.blockIDReservations.Stop()
 	}
 	return s.db.Close()
+}
+
+// WaitForMainChainRebuild waits until no on_main_chain rebuild runs, the one New starts included, or
+// ctx ends. A caller that writes right after New, such as a test on a SQLite file, uses it so its
+// write does not meet the rebuild's write lock.
+func (s *SQL) WaitForMainChainRebuild(ctx context.Context) error {
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+
+	for s.mainChainRebuilding.Load() > 0 {
+		select {
+		case <-ctx.Done():
+			return errors.NewStorageError("wait for the on_main_chain rebuild", ctx.Err())
+		case <-ticker.C:
+		}
+	}
+
+	return nil
 }
 
 // waitForBackground waits for the goroutines New started, until ctx's deadline if it has one. It
@@ -1208,7 +1234,7 @@ func createPostgresLaneTables(db *usql.DB) error {
 			);`},
 	}
 
-	// The map, floor, gap and conversion tables, and the map's index, go behind the same check.
+	// The map, floor, gap and conversion tables, and the map and floor indexes, go behind the same check.
 	tables = append(tables, laneMapPostgresTables...)
 
 	for _, table := range tables {

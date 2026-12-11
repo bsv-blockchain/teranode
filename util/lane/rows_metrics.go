@@ -7,6 +7,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/promauto"
+	dto "github.com/prometheus/client_model/go"
 )
 
 // The Phase 1 measurements of the block gate, at utxostore_laneMigration shadow. They live here,
@@ -64,6 +65,7 @@ var (
 	prometheusLaneTxsNoPosition    *prometheus.CounterVec
 	prometheusLaneRowInsertFailure *prometheus.CounterVec
 	prometheusLaneCoinbaseNoID     *prometheus.CounterVec
+	prometheusLaneProofFileFailure *prometheus.CounterVec
 
 	rowsMetricsInitOnce sync.Once
 )
@@ -121,6 +123,12 @@ func initRowsMetrics() {
 			Name:      "coinbase_without_block_id_total",
 			Help:      "Coinbases left without a coinbase-lane position because their block's ID is 0, which is no position, by service: blockassembly when it creates the coinbase record, which then takes an ordinary position as it did before the coinbase lane, and blockvalidation when the mined step builds the block's rows, which then leave the coinbase out. Only the genesis block has ID 0, and its coinbase is never stored, so any count here is unexpected",
 		}, []string{"service"})
+		prometheusLaneProofFileFailure = promauto.NewCounterVec(prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "lane",
+			Name:      "proof_file_failures_total",
+			Help:      "Blocks whose proof file block validation's mined step could not build, write or keep as long as the block's subtree files, under block peer, for every block, this node's own included. At strict lane input teranode_lane_strict_refusals_total also counts it, with reason proof_file",
+		}, []string{"block"})
 	})
 }
 
@@ -206,4 +214,28 @@ func CountRowInsertFailure(block string) {
 
 	initRowsMetrics()
 	prometheusLaneRowInsertFailure.WithLabelValues(block).Inc()
+}
+
+// CountProofFileFailure counts a block whose proof file the mined step could not build, write or
+// keep; block is BlockPeer or BlockOwn.
+func CountProofFileFailure(block string) {
+	if !knownBlock(block) {
+		return
+	}
+
+	initRowsMetrics()
+	prometheusLaneProofFileFailure.WithLabelValues(block).Inc()
+}
+
+// ProofFileFailures is how many blocks this process has counted under block whose proof file the
+// mined step could not build, write or keep.
+func ProofFileFailures(block string) float64 {
+	initRowsMetrics()
+
+	var m dto.Metric
+	if err := prometheusLaneProofFileFailure.WithLabelValues(block).Write(&m); err != nil {
+		return 0
+	}
+
+	return m.GetCounter().GetValue()
 }

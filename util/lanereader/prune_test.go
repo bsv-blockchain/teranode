@@ -51,6 +51,8 @@ type pruneIndex struct {
 	// block holds only its coinbase.
 	noRowsAt       uint32
 	coinbaseOnlyAt uint32
+	// over, when set, is the index's budget and the reads of its spilled rows.
+	over *lane.Overflow
 }
 
 type forkBlock struct {
@@ -79,6 +81,9 @@ func (p *pruneIndex) build(tip uint32) *Reader {
 	p.t.Helper()
 
 	p.idx = lane.NewIndex(p.settle)
+	if p.over != nil {
+		p.idx = lane.NewIndexWithOverflow(p.settle, p.over)
+	}
 
 	for h := uint32(1); h <= tip; h++ {
 		var all []lane.MapRow
@@ -112,6 +117,9 @@ func (p *pruneIndex) build(tip uint32) *Reader {
 
 	r := newReader(ulogger.TestLogger{}, nil, p.settle)
 	r.idx.Store(p.idx)
+	if p.over != nil {
+		r.over = r.watch(p.over)
+	}
 
 	return r
 }
@@ -370,6 +378,32 @@ func TestPruneJudgeEachReason(t *testing.T) {
 	}
 }
 
+// What a store at rows or lanes does with each verdict on a record today deletes: a conflict loser
+// goes whatever the lane rule says, a keep or a fault is pushed back, a passing reason retries.
+func TestPruneVerdictFate(t *testing.T) {
+	cases := []struct {
+		v           PruneVerdict
+		conflicting bool
+		want        PruneFate
+	}{
+		{v: PruneVerdict{PruneDelete, ReasonSettled}, want: FateDelete},
+		{v: PruneVerdict{PruneKeep, ReasonConflicting}, conflicting: true, want: FateDelete},
+		{v: PruneVerdict{PruneKeep, ReasonSpenderUnmined}, conflicting: true, want: FateDelete},
+		{v: PruneVerdict{PruneCannotJudge, ReasonNotLoaded}, conflicting: true, want: FateDelete},
+		{v: PruneVerdict{PruneKeep, ReasonSpenderShallow}, want: FatePushBack},
+		{v: PruneVerdict{PruneCannotJudge, ReasonNoPosition}, want: FatePushBack},
+		{v: PruneVerdict{PruneCannotJudge, ReasonCoinbase}, want: FatePushBack},
+		{v: PruneVerdict{PruneCannotJudge, ReasonNotReady}, want: FateRetry},
+		{v: PruneVerdict{PruneCannotJudge, ReasonNotLoaded}, want: FateRetry},
+		{v: PruneVerdict{PruneCannotJudge, ReasonNoRows}, want: FateRetry},
+		{v: PruneVerdict{PruneCannotJudge, ReasonSpenderUnread}, want: FateRetry},
+	}
+
+	for _, tc := range cases {
+		require.Equal(t, tc.want, tc.v.Fate(tc.conflicting), "%s %s conflicting=%v", tc.v.Lanes, tc.v.Reason, tc.conflicting)
+	}
+}
+
 // TestPruneJudgeBelowTheFloor: a parent and spender whose blocks folded answer from the floor, one
 // comparison, and are settled.
 func TestPruneJudgeBelowTheFloor(t *testing.T) {
@@ -380,7 +414,7 @@ func TestPruneJudgeBelowTheFloor(t *testing.T) {
 
 	j := r.PruneJudge(PruneStoreAerospike, 288)
 	require.Equal(t, PruneVerdict{PruneDelete, ReasonSettled}, j.Judge(TodayDelete, candidate(lane.Pack(7, 500), lane.Pack(9, 40))))
-	require.Equal(t, [3]uint64{0, 0, 2}, j.vias)
+	require.Equal(t, [4]uint64{0, 0, 2, 0}, j.vias)
 }
 
 // TestPruneJudgeNoRows: a main chain with a block of no rows may hold a position no row takes, so the
@@ -399,6 +433,25 @@ func TestPruneJudgeNoRows(t *testing.T) {
 
 	j = p.build(300).PruneJudge(PruneStoreAerospike, 288)
 	require.Equal(t, PruneVerdict{PruneKeep, ReasonSpenderUnmined}, j.Judge(TodayDelete, candidate(lane.Pack(7, 500), lane.Pack(9, 40))))
+}
+
+// rowsOf returns the rows the index was given for block id, as the blockchain store returns them.
+func (p *pruneIndex) rowsOf(id uint32) []lane.MapRow {
+	var all []lane.MapRow
+
+	for _, rows := range p.took[id] {
+		all = append(all, rows...)
+	}
+
+	for _, f := range p.forks {
+		if f.id == id {
+			for _, rows := range f.rows {
+				all = append(all, rows...)
+			}
+		}
+	}
+
+	return all
 }
 
 func TestPruneJudgeNotReady(t *testing.T) {
@@ -498,7 +551,7 @@ func TestPruneJudgeStopsAtTheFirstUnsettledPosition(t *testing.T) {
 	v, unmined := j.JudgeSpender(TodayDelete, c)
 	require.Equal(t, PruneVerdict{PruneKeep, ReasonSpenderUnmined}, v)
 	require.Same(t, &c.Spenders[0], unmined, "the spender that kept the parent")
-	require.Equal(t, [3]uint64{1, 0, 1}, j.vias, "the parent and the first spender, not the second")
+	require.Equal(t, [4]uint64{1, 0, 1, 0}, j.vias, "the parent and the first spender, not the second")
 
 	_, unmined = j.JudgeSpender(TodayDelete, candidate(lane.Pack(7, 500), lane.Pack(9, 40)))
 	require.Nil(t, unmined, "a settled verdict names no spender")

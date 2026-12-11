@@ -4,13 +4,18 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/binary"
+	"fmt"
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/usql"
 )
 
 // The map and its neighbours, in the blockchain database.
@@ -26,7 +31,9 @@ import (
 //
 // lane_floor holds the per-lane floors: below floor every position was mined in the anchor block or
 // an ancestor, except the listed positions, a portable 64-bit Roaring bitmap (NULL when none).
-// InsertLaneFloors writes them, insert-only. LaneFloorAnchors lists them without their lists, and
+// InsertLaneFloors writes them and deletes its lanes' floors more than laneFloorKeep blocks below
+// the new one (deleteOldLaneFloors); a late row insert deletes the floors above its block
+// (markLateRows). Nothing else changes a floor. LaneFloorAnchors lists them without their lists, and
 // LaneFloor reads one with its list.
 // lane_gap holds the stretches a restore procedure jumps over, insert-only too. Its writer comes
 // later; this build installs it so the schema exists before any historical numbering.
@@ -61,6 +68,7 @@ var laneMapPostgresTables = []struct{ name, ddl string }{
 			written_at      TIMESTAMPTZ NOT NULL,
 			PRIMARY KEY (lane, anchor_block_id)
 		);`},
+	{"lane_floor_anchor", `CREATE INDEX IF NOT EXISTS lane_floor_anchor ON lane_floor (anchor_block_id);`},
 	{"lane_gap", `
 		CREATE TABLE IF NOT EXISTS lane_gap (
 			lane        SMALLINT    NOT NULL,
@@ -107,6 +115,13 @@ const (
 	laneSegmentLockClass int32 = 726_574
 	laneFloorLockClass   int32 = 726_575
 )
+
+// laneFloorsKey is laneFloorLockClass's one key. A floor insert and a late row insert each hold it,
+// so a floor insert never interleaves with a late row insert (markLateRows).
+const laneFloorsKey uint32 = 0
+
+// laneLateRowsKey is the state key of the late-rows count (LaneLateRows), eight bytes big-endian.
+const laneLateRowsKey = "LaneLateRows"
 
 // laneWriteMu does the same on SQLite, where one process owns the file.
 var laneWriteMu sync.Mutex
@@ -163,10 +178,97 @@ func (s *SQL) lockLaneWrite(ctx context.Context, tx *sql.Tx, class int32, key ui
 	}
 
 	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock($1, $2)`, class, int32(key)); err != nil { //nolint:gosec // the key is a block ID, bit for bit
-		return errors.NewStorageError("take the lane write lock", err)
+		return storageTxError(err, "take the lane write lock")
 	}
 
 	return nil
+}
+
+// laneSegmentLockWait bounds how long a conversion segment write waits for the segment lock. A
+// var so a test can shorten it.
+var laneSegmentLockWait = 30 * time.Second
+
+// lockLaneSegmentProcess takes laneWriteMu for a conversion segment write on SQLite, before its
+// transaction begins, waiting at most laneSegmentLockWait; on Postgres it does nothing, and
+// lockLaneSegmentTx takes the lock inside the transaction.
+func (s *SQL) lockLaneSegmentProcess(ctx context.Context) (func(), error) {
+	if s.engine == util.Postgres {
+		return func() {
+			// Nothing to release: on Postgres lockLaneSegmentTx takes the lock inside the transaction.
+		}, nil
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, laneSegmentLockWait)
+	defer cancel()
+
+	release, err := s.lockLaneProcessUntil(waitCtx)
+	if err != nil {
+		return nil, laneSegmentLockError(ctx, "another lane write in this process", err)
+	}
+
+	return release, nil
+}
+
+// lockLaneSegmentTx takes the conversion segment advisory lock for the rest of tx on Postgres, waiting
+// at most laneSegmentLockWait, and reports whether that wait ran out. On SQLite the caller holds
+// laneWriteMu instead (lockLaneSegmentProcess).
+func (s *SQL) lockLaneSegmentTx(ctx context.Context, tx *sql.Tx) (bool, error) {
+	if s.engine != util.Postgres {
+		return false, nil
+	}
+
+	// A store opened with a shorter lock_timeout (convert-lane-history sets 10 seconds) would end the
+	// wait early, without the holder lookup; for this transaction the deadline below ends it instead.
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf("SET LOCAL lock_timeout = '%dms'", (laneSegmentLockWait+time.Second).Milliseconds())); err != nil {
+		return false, storageTxError(err, "set the lane conversion lock timeout")
+	}
+
+	waitCtx, cancel := context.WithTimeout(ctx, laneSegmentLockWait)
+	defer cancel()
+
+	if _, err := tx.ExecContext(waitCtx, `SELECT pg_advisory_xact_lock($1, $2)`, laneSegmentLockClass, int32(0)); err != nil {
+		if ctx.Err() == nil && waitCtx.Err() != nil {
+			return true, waitCtx.Err()
+		}
+
+		return false, storageTxError(err, "take the lane conversion lock")
+	}
+
+	return false, nil
+}
+
+// laneSegmentLockError is the error of a segment write that gave up waiting for the lock. A caller
+// whose own context ended gets that error instead.
+func laneSegmentLockError(ctx context.Context, holder string, err error) error {
+	if ctx.Err() != nil {
+		return errors.NewStorageError("wait for the lane conversion lock", ctx.Err())
+	}
+
+	return errors.NewStorageError("the lane conversion lock is held by %s; gave up after %s. Stop that holder or let it finish, then run the command again: a run resumes from what it recorded", holder, laneSegmentLockWait, err)
+}
+
+// laneSegmentLockHolder describes the Postgres session holding the segment advisory lock, from
+// pg_locks and pg_stat_activity on a connection of its own, within 5 seconds. It never fails: a
+// holder it cannot read in that time, an exhausted pool included, is named as unidentified.
+func (s *SQL) laneSegmentLockHolder(ctx context.Context) string {
+	readCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	var (
+		pid                    int64
+		app, addr, state, from string
+	)
+
+	err := s.db.QueryRowContext(readCtx, `
+		SELECT a.pid, coalesce(a.application_name, ''), coalesce(host(a.client_addr), 'local'), coalesce(a.state, ''), coalesce(to_char(a.xact_start, 'YYYY-MM-DD HH24:MI:SS TZ'), '')
+		FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+		WHERE l.locktype = 'advisory' AND l.granted AND l.classid = $1 AND l.objid = $2 AND l.objsubid = 2
+		LIMIT 1`, laneSegmentLockClass, 0).Scan(&pid, &app, &addr, &state, &from)
+	if err != nil {
+		return "a Postgres session that could not be identified (" + err.Error() + ")"
+	}
+
+	return fmt.Sprintf("Postgres backend pid %d (application %q, client %s, state %q, transaction started %s)", pid, app, addr, state, from)
 }
 
 // laneMapSqliteDDL is the same schema for SQLite.
@@ -190,6 +292,7 @@ const laneMapSqliteDDL = `
 		written_at      TIMESTAMP NOT NULL,
 		PRIMARY KEY (lane, anchor_block_id)
 	);
+	CREATE INDEX IF NOT EXISTS lane_floor_anchor ON lane_floor (anchor_block_id);
 	CREATE TABLE IF NOT EXISTS lane_gap (
 		lane        INTEGER   NOT NULL,
 		first       INTEGER   NOT NULL,
@@ -236,8 +339,7 @@ const (
 	insertConversionCompletePostgres = `INSERT INTO lane_conversion_complete (segment, audit_digest, completed_at) VALUES ($1, $2, clock_timestamp())`
 	insertConversionCompleteSQLite   = `INSERT INTO lane_conversion_complete (segment, audit_digest, completed_at) VALUES ($1, $2, strftime('%Y-%m-%d %H:%M:%f', 'now'))`
 
-	insertLaneFloorPostgres = `INSERT INTO lane_floor (lane, anchor_block_id, floor, listed, written_at) VALUES ($1, $2, $3, $4, clock_timestamp())`
-	insertLaneFloorSQLite   = `INSERT INTO lane_floor (lane, anchor_block_id, floor, listed, written_at) VALUES ($1, $2, $3, $4, strftime('%Y-%m-%d %H:%M:%f', 'now'))`
+	insertLaneFloorSQLite = `INSERT INTO lane_floor (lane, anchor_block_id, floor, listed, written_at) VALUES ($1, $2, $3, $4, strftime('%Y-%m-%d %H:%M:%f', 'now'))`
 )
 
 // InsertLaneMapRows records the map rows of one block. Rows are insert-only: the first call for a
@@ -269,7 +371,7 @@ func (s *SQL) InsertLaneMapRows(ctx context.Context, blockID uint32, rows []lane
 	defer func() { _ = tx.Rollback() }()
 
 	if err = s.insertLaneMapRowsTx(ctx, tx, blockID, rows); err != nil {
-		return err
+		return asStorageError(err, "lane map insert for block %d", blockID)
 	}
 
 	if err = tx.Commit(); err != nil {
@@ -312,7 +414,148 @@ func (s *SQL) insertLaneMapRowsTx(ctx context.Context, tx *sql.Tx, blockID uint3
 		}
 	}
 
+	return s.markLateRows(ctx, tx, blockID, rows)
+}
+
+// markLateRows handles a row insert for a block at least lane.DefaultSettleDepth (100) below the
+// highest stored block, in the insert's transaction. Take a floor anchored at block 1,000 that lists
+// block 900's coinbase position, and a mined step run again on block 900 that inserts its row now. A
+// later floor reads only rows ending above the floor before it, so the position would stay listed
+// for good. So the insert deletes every floor of its rows' lanes anchored at or above the block's
+// height, and the next calculation starts from an older floor, or from position 1, and folds the
+// row. It also adds one to the late-rows count, so a floor computed before it, which may have read
+// the deleted floor or folded the block with no rows, is refused (InsertLaneFloors). Every anchor is
+// at least 100 below a stored block, so no other insert can be late for a floor. An insert found
+// shallow that turns deep before it commits is safe too: the mined step sets the block's mined_set
+// only after its rows commit, and the calculator refuses a block without it. In normal running a
+// block's rows go in near the tip, and this is one query that finds the block shallow.
+func (s *SQL) markLateRows(ctx context.Context, tx *sql.Tx, blockID uint32, rows []lane.MapRow) error {
+	if len(rows) == 0 {
+		// No row went in, so no floor can miss one.
+		return nil
+	}
+
+	var height, highest int64
+
+	err := tx.QueryRowContext(ctx, `SELECT height, (SELECT MAX(height) FROM blocks) FROM blocks WHERE id = $1`, int64(blockID)).Scan(&height, &highest)
+	if errors.Is(err, sql.ErrNoRows) {
+		// No stored block, so no floor's walk can have read it.
+		return nil
+	}
+
+	if err != nil {
+		return errors.NewStorageError("read the height of block %d", blockID, err)
+	}
+
+	if highest-height < int64(lane.DefaultSettleDepth) {
+		return nil
+	}
+
+	if err = s.lockLaneWrite(ctx, tx, laneFloorLockClass, laneFloorsKey); err != nil {
+		return err
+	}
+
+	var lanes [lane.MaxLane + 1]bool
+
+	for _, r := range rows {
+		if lanes[r.Lane] {
+			continue
+		}
+
+		lanes[r.Lane] = true
+
+		if _, err = tx.ExecContext(ctx,
+			`DELETE FROM lane_floor WHERE lane = $1 AND EXISTS (SELECT 1 FROM blocks b WHERE b.id = lane_floor.anchor_block_id AND b.height >= $2)`,
+			int(r.Lane), height,
+		); err != nil {
+			return floorDeleteError(err, "delete lane %d floors at or above block %d", r.Lane, blockID)
+		}
+	}
+
+	count, err := laneLateRows(ctx, tx)
+	if err != nil {
+		return err
+	}
+
+	var data [8]byte
+	binary.BigEndian.PutUint64(data[:], count+1)
+
+	if _, err = tx.ExecContext(ctx,
+		`INSERT INTO state (key, data) VALUES ($1, $2) ON CONFLICT (key) DO UPDATE SET data = EXCLUDED.data, updated_at = CURRENT_TIMESTAMP`,
+		laneLateRowsKey, data[:],
+	); err != nil {
+		return errors.NewStorageError("count block %d's late lane map rows", blockID, err)
+	}
+
 	return nil
+}
+
+// floorDeleteError wraps a failed lane_floor delete, naming the missing grant when PostgreSQL refused
+// it for privilege (42501).
+func floorDeleteError(err error, format string, args ...any) error {
+	if isInsufficientPrivilege(err) {
+		return errors.NewStorageError(format+": the database role needs DELETE on lane_floor", append(args, err)...)
+	}
+
+	return storageTxError(err, format, args...)
+}
+
+// storageTxError wraps a driver error in a storage error, unless RetryTx would retry it: that one goes
+// back as it is, since RetryTx reads the driver's error code and the wrap keeps only the text.
+func storageTxError(err error, format string, args ...any) error {
+	if usql.IsRetriable(err) {
+		return err
+	}
+
+	return errors.NewStorageError(format, append(args, err)...)
+}
+
+// asStorageError wraps in a storage error a driver error that storageTxError returned as it is,
+// once the transaction is over; a teranode error, and nil, pass through.
+func asStorageError(err error, format string, args ...any) error {
+	var typed *errors.Error
+	if err == nil || errors.As(err, &typed) {
+		return err
+	}
+
+	return errors.NewStorageError(format, append(args, err)...)
+}
+
+// laneLateRows reads the late-rows count, 0 before the first late insert.
+func laneLateRows(ctx context.Context, q queryer) (uint64, error) {
+	res, err := q.QueryContext(ctx, `SELECT data FROM state WHERE key = $1`, laneLateRowsKey)
+	if err != nil {
+		return 0, storageTxError(err, "query the late lane map rows count")
+	}
+
+	defer func() { _ = res.Close() }()
+
+	if !res.Next() {
+		if err = res.Err(); err != nil {
+			return 0, storageTxError(err, "read the late lane map rows count")
+		}
+
+		return 0, nil
+	}
+
+	var data []byte
+	if err = res.Scan(&data); err != nil {
+		return 0, storageTxError(err, "scan the late lane map rows count")
+	}
+
+	if len(data) != 8 {
+		return 0, errors.NewProcessingError("the stored late lane map rows count is %d bytes, not 8", len(data))
+	}
+
+	return binary.BigEndian.Uint64(data), nil
+}
+
+// LaneLateRows returns how many row inserts so far were late (markLateRows). A floor writer reads it
+// before it computes and passes it to InsertLaneFloors.
+func (s *SQL) LaneLateRows(ctx context.Context) (uint64, error) {
+	count, err := laneLateRows(ctx, s.db)
+
+	return count, asStorageError(err, "read the late lane map rows count")
 }
 
 // sameRows compares a retry with the rows already stored for a block.
@@ -374,6 +617,254 @@ func (s *SQL) LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above u
 	return queryLaneMapRows(ctx, s.db, `SELECT m.block_id, m.lane, m.first, m.last, m.first_hole, m.tag, m.hole_data FROM lane_map m JOIN blocks b ON b.id = m.block_id WHERE m.lane = $1 AND m.last > $2 AND b.height <= $3 ORDER BY m.block_id, m.first`, int(laneNum), positionArg(above), int64(maxHeight))
 }
 
+// LaneMapRowsEndingAboveFloors returns, for each of several lanes, what LaneMapRowsEndingAbove
+// returns for it, in one query on Postgres: by lane, then block and first position, each checked.
+// A lane asked for twice is refused.
+func (s *SQL) LaneMapRowsEndingAboveFloors(ctx context.Context, bounds []lane.RowsAbove) ([]lane.BlockMapRow, error) {
+	if len(bounds) == 0 {
+		return nil, nil
+	}
+
+	bounds = slices.Clone(bounds)
+	slices.SortFunc(bounds, func(a, b lane.RowsAbove) int { return int(a.Lane) - int(b.Lane) })
+
+	lanes := make([]int32, len(bounds))
+	above := make([]int64, len(bounds))
+	maxHeights := make([]int64, len(bounds))
+
+	for i, b := range bounds {
+		if i > 0 && bounds[i-1].Lane == b.Lane {
+			return nil, errors.NewProcessingError("lane %d is asked for twice", b.Lane)
+		}
+
+		if b.Above > lane.MaxPosition+1 {
+			return nil, errors.NewProcessingError("position %d is past the largest floor, %d", b.Above, uint64(lane.MaxPosition)+1)
+		}
+
+		lanes[i], above[i], maxHeights[i] = int32(b.Lane), int64(b.Above), int64(b.MaxHeight) //nolint:gosec // above is at most 2^56
+	}
+
+	if s.engine != util.Postgres {
+		var out []lane.BlockMapRow
+
+		for _, b := range bounds {
+			rows, err := s.LaneMapRowsEndingAbove(ctx, b.Lane, b.Above, b.MaxHeight)
+			if err != nil {
+				return nil, err
+			}
+
+			out = append(out, rows...)
+		}
+
+		return out, nil
+	}
+
+	return queryLaneMapRows(ctx, s.db, `SELECT m.block_id, m.lane, m.first, m.last, m.first_hole, m.tag, m.hole_data
+		FROM unnest($1::int[], $2::bigint[], $3::bigint[]) AS q(lane, above, max_height)
+		JOIN lane_map m ON m.lane = q.lane AND m.last > q.above
+		JOIN blocks b ON b.id = m.block_id AND b.height <= q.max_height
+		ORDER BY m.lane, m.block_id, m.first`, lanes, above, maxHeights)
+}
+
+// NewestLaneFloors returns each lane's newest floor anchored below belowHeight (by height, then by
+// block ID), checked, with its anchor. A floor calculation starts from these when each is on its
+// anchor's chain. The floor writer stores every lane at every anchor, so the newest anchored height
+// below belowHeight normally holds every lane's newest floor. Take belowHeight 5,000 and floors at
+// 4,999 for lanes 7 and 9, with lane 12's newest at 4,900 because its floor was refused since: the
+// first read finds 4,999 by walking idx_height down, the second reads that height's floors through
+// lane_floor_anchor, and only lane 12, missing there, is read on its own. The first read looks only
+// laneFloorKeep blocks down, so it stays short when no floor is stored; with none there, every lane
+// is read on its own. A floor or late row written meanwhile is in none of the reads. On SQLite a
+// block deleted meanwhile by the rewind tool, which takes no lane lock, can be.
+func (s *SQL) NewestLaneFloors(ctx context.Context, belowHeight uint32) ([]lane.StoredFloor, error) {
+	// The reads see one state. On Postgres they share a snapshot. On SQLite they hold the lane write
+	// mutex, which every floor and late row writer takes, rather than a read transaction that would
+	// hold the shared cache's table locks against those writers.
+	if s.engine != util.Postgres {
+		unlock, err := s.lockLaneProcessUntil(ctx)
+		if err != nil {
+			return nil, errors.NewStorageError("read the newest lane floors below height %d", belowHeight, err)
+		}
+
+		defer unlock()
+
+		return s.newestLaneFloors(ctx, s.db, belowHeight)
+	}
+
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{Isolation: sql.LevelRepeatableRead, ReadOnly: true})
+	if err != nil {
+		return nil, errors.NewStorageError("begin the newest lane floors read below height %d", belowHeight, err)
+	}
+
+	defer func() { _ = tx.Rollback() }()
+
+	return s.newestLaneFloors(ctx, tx, belowHeight)
+}
+
+// newestLaneFloors is NewestLaneFloors' reads, on q.
+func (s *SQL) newestLaneFloors(ctx context.Context, q queryer, belowHeight uint32) ([]lane.StoredFloor, error) {
+	lowest := max(int64(belowHeight)-int64(s.laneFloorKeep), 0)
+
+	top, found, err := newestFloorHeight(ctx, q, belowHeight, lowest)
+	if err != nil {
+		return nil, err
+	}
+
+	if s.newestFloorsReadHook != nil {
+		s.newestFloorsReadHook()
+	}
+
+	var newest []lane.StoredFloor
+
+	if found {
+		// Blocks at one height are ordered by ID, newest first, so each lane's first row is its newest.
+		newest, err = queryStoredFloors(ctx, q, `SELECT f.lane, f.anchor_block_id, f.floor, f.listed, b.height, b.hash
+			FROM blocks b JOIN lane_floor f ON f.anchor_block_id = b.id
+			WHERE b.height = $1 ORDER BY f.lane, b.id DESC`, top)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	out := make([]lane.StoredFloor, 0, len(newest))
+	have := map[uint8]bool{}
+
+	for _, f := range newest {
+		if !have[f.Lane] {
+			have[f.Lane] = true
+			out = append(out, f)
+		}
+	}
+
+	lanes, err := storedFloorLanes(ctx, q)
+	if err != nil {
+		return nil, err
+	}
+
+	for _, l := range lanes {
+		if have[l] {
+			continue
+		}
+
+		older, err := queryStoredFloors(ctx, q, `SELECT f.lane, f.anchor_block_id, f.floor, f.listed, b.height, b.hash
+			FROM lane_floor f JOIN blocks b ON b.id = f.anchor_block_id
+			WHERE f.lane = $1 AND b.height < $2 ORDER BY b.height DESC, f.anchor_block_id DESC LIMIT 1`, int(l), int64(belowHeight))
+		if err != nil {
+			return nil, err
+		}
+
+		out = append(out, older...)
+	}
+
+	slices.SortFunc(out, func(a, b lane.StoredFloor) int { return int(a.Lane) - int(b.Lane) })
+
+	return out, nil
+}
+
+// newestFloorHeight returns the newest height from lowest to below belowHeight with a block that
+// anchors a floor.
+func newestFloorHeight(ctx context.Context, q queryer, belowHeight uint32, lowest int64) (int64, bool, error) {
+	res, err := q.QueryContext(ctx, `SELECT b.height FROM blocks b
+		WHERE b.height < $1 AND b.height >= $2 AND EXISTS (SELECT 1 FROM lane_floor f WHERE f.anchor_block_id = b.id)
+		ORDER BY b.height DESC LIMIT 1`, int64(belowHeight), lowest)
+	if err != nil {
+		return 0, false, errors.NewStorageError("find the newest lane floor anchor below height %d", belowHeight, err)
+	}
+
+	defer func() { _ = res.Close() }()
+
+	if !res.Next() {
+		if err = res.Err(); err != nil {
+			return 0, false, errors.NewStorageError("read the newest lane floor anchor below height %d", belowHeight, err)
+		}
+
+		return 0, false, nil
+	}
+
+	var top int64
+
+	if err = res.Scan(&top); err != nil {
+		return 0, false, errors.NewStorageError("scan the newest lane floor anchor below height %d", belowHeight, err)
+	}
+
+	return top, true, nil
+}
+
+// storedFloorLanes returns every lane with a stored floor, by lane, with one primary key probe per
+// lane rather than a scan of the floors.
+func storedFloorLanes(ctx context.Context, q queryer) ([]uint8, error) {
+	res, err := q.QueryContext(ctx, `WITH RECURSIVE l(lane) AS (
+			SELECT MIN(lane) FROM lane_floor
+			UNION ALL
+			SELECT (SELECT MIN(f.lane) FROM lane_floor f WHERE f.lane > l.lane) FROM l WHERE l.lane IS NOT NULL
+		) SELECT lane FROM l WHERE lane IS NOT NULL`)
+	if err != nil {
+		return nil, errors.NewStorageError("list the lanes with a stored floor", err)
+	}
+
+	defer func() { _ = res.Close() }()
+
+	var out []uint8
+
+	for res.Next() {
+		var l int
+
+		if err = res.Scan(&l); err != nil {
+			return nil, errors.NewStorageError("scan a lane with a stored floor", err)
+		}
+
+		if l < 0 || l > lane.MaxLane {
+			return nil, errors.NewProcessingError("a stored lane floor has lane %d", l)
+		}
+
+		out = append(out, uint8(l))
+	}
+
+	if err = res.Err(); err != nil {
+		return nil, errors.NewStorageError("read the lanes with a stored floor", err)
+	}
+
+	return out, nil
+}
+
+// queryStoredFloors runs a query returning lane, anchor_block_id, floor, listed, height and hash, and
+// returns the floors, each checked.
+func queryStoredFloors(ctx context.Context, q queryer, query string, args ...any) ([]lane.StoredFloor, error) {
+	res, err := q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, errors.NewStorageError("query stored lane floors", err)
+	}
+
+	defer func() { _ = res.Close() }()
+
+	var out []lane.StoredFloor
+
+	for res.Next() {
+		var (
+			laneNum                    int
+			anchorID, position, height int64
+			listed, hash               []byte
+		)
+
+		if err = res.Scan(&laneNum, &anchorID, &position, &listed, &height, &hash); err != nil {
+			return nil, errors.NewStorageError("scan a stored lane floor", err)
+		}
+
+		f, err := storedFloorOf(laneNum, anchorID, position, listed, height, hash)
+		if err != nil {
+			return nil, err
+		}
+
+		out = append(out, *f)
+	}
+
+	if err = res.Err(); err != nil {
+		return nil, errors.NewStorageError("read stored lane floors", err)
+	}
+
+	return out, nil
+}
+
 // LaneHasRowsAtOrBelow reports whether a lane has any map row of a stored block at maxHeight or
 // below. The query stops at the first such row; answering false can examine many.
 func (s *SQL) LaneHasRowsAtOrBelow(ctx context.Context, laneNum uint8, maxHeight uint32) (bool, error) {
@@ -397,8 +888,10 @@ func (s *SQL) LaneHasRowsAtOrBelow(ctx context.Context, laneNum uint8, maxHeight
 // nothing. A lane with no floor stored at the anchor gets the one given, so a retry that adds a lane
 // adds only that lane. The floors are checked with lane.CheckFloors first, and no floor makes no
 // write. Each lane's floor stands alone: a reader picks a floor per lane, so the floors of one
-// anchor need not arrive in one call.
-func (s *SQL) InsertLaneFloors(ctx context.Context, anchorBlockID uint32, floors []lane.Floor) error {
+// anchor need not arrive in one call. lateRows is LaneLateRows as read before the floors were
+// computed: if a row insert was late since (markLateRows), the floors may miss its rows, so the call
+// is refused and writes nothing, and the writer computes them again.
+func (s *SQL) InsertLaneFloors(ctx context.Context, anchorBlockID uint32, lateRows uint64, floors []lane.Floor) error {
 	if err := lane.CheckFloors(floors); err != nil {
 		return errors.NewProcessingError("floors at anchor block %d", anchorBlockID, err)
 	}
@@ -414,97 +907,175 @@ func (s *SQL) InsertLaneFloors(ctx context.Context, anchorBlockID uint32, floors
 
 	defer unlock()
 
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return errors.NewStorageError("begin lane floor insert at anchor block %d", anchorBlockID, err)
-	}
+	// RetryTx runs the transaction again after a lock conflict, such as SQLite's shared cache
+	// reporting a deadlock against the store's own background work. A second run reads the floors
+	// the first may have committed and writes nothing for them, so a retry is safe.
+	err = s.db.RetryTx(ctx, nil, func(tx *sql.Tx) error {
+		return s.insertLaneFloorsTx(ctx, tx, anchorBlockID, lateRows, floors)
+	})
 
-	defer func() { _ = tx.Rollback() }()
+	return asStorageError(err, "lane floor insert at anchor block %d", anchorBlockID)
+}
 
-	// Two writers at one anchor take turns, so neither sees no floor while the other inserts one.
-	if err = s.lockLaneWrite(ctx, tx, laneFloorLockClass, anchorBlockID); err != nil {
+// insertLaneFloorsTx is InsertLaneFloors' transaction.
+func (s *SQL) insertLaneFloorsTx(ctx context.Context, tx *sql.Tx, anchorBlockID uint32, lateRows uint64, floors []lane.Floor) error {
+	// Two writers take turns, so neither sees no floor while the other inserts one, and a late row
+	// insert (markLateRows) comes wholly before or after.
+	if err := s.lockLaneWrite(ctx, tx, laneFloorLockClass, laneFloorsKey); err != nil {
 		return err
 	}
 
+	now, err := laneLateRows(ctx, tx)
+	if err != nil {
+		return err
+	}
+
+	if now != lateRows {
+		return errors.NewStateError("lane floors at anchor block %d were computed before late lane map rows went in (late-rows count %d, now %d)", anchorBlockID, lateRows, now)
+	}
+
+	stored, err := storedLaneFloorsAt(ctx, tx, anchorBlockID)
+	if err != nil {
+		return err
+	}
+
+	var fresh []lane.Floor
+
 	for _, f := range floors {
-		stored, found, err := storedLaneFloor(ctx, tx, f.Lane, anchorBlockID)
-		if err != nil {
-			return err
-		}
-
-		if found {
-			same, err := lane.SameFloor(stored, f)
-			if err != nil {
-				return errors.NewProcessingError("lane %d floor at anchor block %d", f.Lane, anchorBlockID, err)
-			}
-
-			if !same {
-				return errors.NewProcessingError("lane %d already has a different floor at anchor block %d", f.Lane, anchorBlockID)
-			}
+		had, found := stored[f.Lane]
+		if !found {
+			fresh = append(fresh, f)
 
 			continue
 		}
 
-		var listed any
-		if f.Listed != nil {
-			listed = f.Listed
-		}
-
-		args := []any{int(f.Lane), int64(anchorBlockID), positionArg(f.Position), listed}
-
-		if s.engine == util.Postgres {
-			_, err = tx.ExecContext(ctx, insertLaneFloorPostgres, args...)
-		} else {
-			_, err = tx.ExecContext(ctx, insertLaneFloorSQLite, args...)
-		}
-
+		same, err := lane.SameFloor(had, f)
 		if err != nil {
-			return errors.NewStorageError("insert lane %d floor at anchor block %d", f.Lane, anchorBlockID, err)
+			return errors.NewProcessingError("lane %d floor at anchor block %d", f.Lane, anchorBlockID, err)
+		}
+
+		if !same {
+			return errors.NewProcessingError("lane %d already has a different floor at anchor block %d", f.Lane, anchorBlockID)
 		}
 	}
 
-	if err = tx.Commit(); err != nil {
-		return errors.NewStorageError("commit lane floors at anchor block %d", anchorBlockID, err)
+	if err = s.insertLaneFloorRows(ctx, tx, anchorBlockID, fresh); err != nil {
+		return err
+	}
+
+	return s.deleteOldLaneFloors(ctx, tx, anchorBlockID)
+}
+
+// laneFloorKeepBlocks is how far below a lane's newest floor its older floors are kept: twice the
+// settle depth (200), or the retention height (global_blockHeightRetention) where that is longer.
+// A reader judges a block at most 100 below the tip, a fork's depth, against a floor up to 100
+// below that, the settle depth, so no reader reaches a floor 200 below the newest one.
+func laneFloorKeepBlocks(tSettings *settings.Settings) uint32 {
+	return max(2*lane.DefaultSettleDepth, tSettings.GlobalBlockHeightRetention)
+}
+
+// deleteOldLaneFloors deletes the floors anchored more than laneFloorKeep blocks below anchorBlockID
+// of every lane with a floor at anchorBlockID, in the insert's transaction. Take keep 288 and lane
+// 7's new floor at block 5,000: its floors at 4,712 and above stay, those below go. A lane with no
+// floor at the new anchor keeps every floor it has, so a lane whose floor could not be made keeps
+// its last one. A floor whose anchor block is no longer stored, as the rewind tool's DeleteBlock
+// leaves, goes with the old ones: no read returns it, and nothing else would delete it.
+func (s *SQL) deleteOldLaneFloors(ctx context.Context, tx *sql.Tx, anchorBlockID uint32) error {
+	var height int64
+
+	if err := tx.QueryRowContext(ctx, `SELECT height FROM blocks WHERE id = $1`, int64(anchorBlockID)).Scan(&height); err != nil {
+		return storageTxError(err, "read the height of lane floor anchor block %d", anchorBlockID)
+	}
+
+	// Below 0 nothing is old enough, but a floor whose anchor block is gone still goes.
+	below := max(height-int64(s.laneFloorKeep), 0)
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM lane_floor
+		WHERE lane IN (SELECT lane FROM lane_floor WHERE anchor_block_id = $2)
+		AND NOT EXISTS (SELECT 1 FROM blocks b WHERE b.id = lane_floor.anchor_block_id AND b.height >= $1)`, below, int64(anchorBlockID)); err != nil {
+		return floorDeleteError(err, "delete lane floors anchored below height %d", below)
 	}
 
 	return nil
 }
 
-// storedLaneFloor reads the floor of a lane at an anchor, if one is stored.
-func storedLaneFloor(ctx context.Context, q queryer, laneNum uint8, anchorBlockID uint32) (lane.Floor, bool, error) {
-	res, err := q.QueryContext(ctx, `SELECT floor, listed FROM lane_floor WHERE lane = $1 AND anchor_block_id = $2`, int(laneNum), int64(anchorBlockID))
+// storedLaneFloorsAt reads every lane's floor stored at an anchor, by lane.
+func storedLaneFloorsAt(ctx context.Context, q queryer, anchorBlockID uint32) (map[uint8]lane.Floor, error) {
+	res, err := q.QueryContext(ctx, `SELECT lane, floor, listed FROM lane_floor WHERE anchor_block_id = $1`, int64(anchorBlockID))
 	if err != nil {
-		return lane.Floor{}, false, errors.NewStorageError("query lane %d floor at anchor block %d", laneNum, anchorBlockID, err)
+		return nil, storageTxError(err, "query the lane floors at anchor block %d", anchorBlockID)
 	}
 
 	defer func() { _ = res.Close() }()
 
-	if !res.Next() {
-		if err = res.Err(); err != nil {
-			return lane.Floor{}, false, errors.NewStorageError("read lane %d floor at anchor block %d", laneNum, anchorBlockID, err)
+	out := map[uint8]lane.Floor{}
+
+	for res.Next() {
+		var (
+			laneNum  int
+			position int64
+			listed   []byte
+		)
+
+		if err = res.Scan(&laneNum, &position, &listed); err != nil {
+			return nil, storageTxError(err, "scan a lane floor at anchor block %d", anchorBlockID)
 		}
 
-		return lane.Floor{}, false, nil
+		if laneNum < 0 || laneNum > lane.MaxLane || position <= 0 {
+			return nil, errors.NewProcessingError("stored lane %d floor at anchor block %d is %d", laneNum, anchorBlockID, position)
+		}
+
+		if len(listed) == 0 {
+			listed = nil
+		}
+
+		out[uint8(laneNum)] = lane.Floor{Lane: uint8(laneNum), Position: uint64(position), Listed: listed}
 	}
 
-	var (
-		position int64
-		listed   []byte
-	)
-
-	if err = res.Scan(&position, &listed); err != nil {
-		return lane.Floor{}, false, errors.NewStorageError("scan lane %d floor at anchor block %d", laneNum, anchorBlockID, err)
+	if err = res.Err(); err != nil {
+		return nil, storageTxError(err, "read the lane floors at anchor block %d", anchorBlockID)
 	}
 
-	if position <= 0 {
-		return lane.Floor{}, false, errors.NewProcessingError("stored lane %d floor at anchor block %d is %d", laneNum, anchorBlockID, position)
+	return out, nil
+}
+
+// insertLaneFloorRows inserts floors at an anchor none of whose lanes has one there: in one
+// statement on Postgres, one per floor on SQLite, which runs in the process.
+func (s *SQL) insertLaneFloorRows(ctx context.Context, tx *sql.Tx, anchorBlockID uint32, floors []lane.Floor) error {
+	if len(floors) == 0 {
+		return nil
 	}
 
-	if len(listed) == 0 {
-		listed = nil
+	if s.engine == util.Postgres {
+		lanes := make([]int32, len(floors))
+		positions := make([]int64, len(floors))
+		listed := make([][]byte, len(floors))
+
+		for i, f := range floors {
+			lanes[i], positions[i], listed[i] = int32(f.Lane), int64(f.Position), f.Listed //nolint:gosec // CheckFloors bounds the position
+		}
+
+		if _, err := tx.ExecContext(ctx, `INSERT INTO lane_floor (lane, anchor_block_id, floor, listed, written_at)
+			SELECT q.lane, $1, q.floor, q.listed, clock_timestamp() FROM unnest($2::int[], $3::bigint[], $4::bytea[]) AS q(lane, floor, listed)`,
+			int64(anchorBlockID), lanes, positions, listed); err != nil {
+			return storageTxError(err, "insert %d lane floors at anchor block %d", len(floors), anchorBlockID)
+		}
+
+		return nil
 	}
 
-	return lane.Floor{Lane: laneNum, Position: uint64(position), Listed: listed}, true, nil
+	for _, f := range floors {
+		var listed any
+		if f.Listed != nil {
+			listed = f.Listed
+		}
+
+		if _, err := tx.ExecContext(ctx, insertLaneFloorSQLite, int(f.Lane), int64(anchorBlockID), positionArg(f.Position), listed); err != nil {
+			return storageTxError(err, "insert lane %d floor at anchor block %d", f.Lane, anchorBlockID)
+		}
+	}
+
+	return nil
 }
 
 // LaneFloorAnchors returns the lane and anchor block of every floor whose anchor block is stored at
@@ -572,7 +1143,12 @@ func (s *SQL) LaneFloor(ctx context.Context, laneNum uint8, anchorBlockID uint32
 		return nil, errors.NewStorageError("read lane %d floor at anchor block %d", laneNum, anchorBlockID, err)
 	}
 
-	a, err := laneFloorAnchor(int(laneNum), int64(anchorBlockID), height, hash)
+	return storedFloorOf(int(laneNum), int64(anchorBlockID), position, listed, height, hash)
+}
+
+// storedFloorOf builds a stored floor from a lane_floor row and its anchor block, checked.
+func storedFloorOf(laneNum int, anchorID, position int64, listed []byte, height int64, hash []byte) (*lane.StoredFloor, error) {
+	a, err := laneFloorAnchor(laneNum, anchorID, height, hash)
 	if err != nil {
 		return nil, err
 	}
@@ -582,14 +1158,14 @@ func (s *SQL) LaneFloor(ctx context.Context, laneNum uint8, anchorBlockID uint32
 	}
 
 	f := &lane.StoredFloor{
-		Floor:         lane.Floor{Lane: laneNum, Position: uint64(position), Listed: listed}, //nolint:gosec // Check refuses a floor below 1 or past the lane
+		Floor:         lane.Floor{Lane: a.Lane, Position: uint64(position), Listed: listed}, //nolint:gosec // Check refuses a floor below 1 or past the lane
 		AnchorBlockID: a.AnchorBlockID,
 		AnchorHeight:  a.AnchorHeight,
 		AnchorHash:    a.AnchorHash,
 	}
 
 	if _, err = f.Check(); err != nil {
-		return nil, errors.NewProcessingError("stored lane floor at anchor block %d", anchorBlockID, err)
+		return nil, errors.NewProcessingError("stored lane floor at anchor block %d", anchorID, err)
 	}
 
 	return f, nil
@@ -672,44 +1248,49 @@ func positionArg(p uint64) int64 {
 	return int64(p) //nolint:gosec // positions are checked to be below 2^56
 }
 
-// InsertLaneConversionSegment records a conversion segment's bounds and source. It is
-// insert-only: recording the same segment again is a no-op, a different segment under an ID
-// already used fails, and a new segment must append, with an ID above every recorded segment's and
-// a first position above every recorded segment's last.
-func (s *SQL) InsertLaneConversionSegment(ctx context.Context, seg lane.ConversionSegment) error {
-	if err := seg.Check(); err != nil {
+// inSegmentTx runs fn in a transaction holding the conversion segment lock (lockLaneSegmentProcess
+// and lockLaneSegmentTx), and commits it when fn succeeds. what names the write in its errors.
+func (s *SQL) inSegmentTx(ctx context.Context, what string, fn func(tx *sql.Tx) error) error {
+	release, err := s.lockLaneSegmentProcess(ctx)
+	if err != nil {
 		return err
 	}
 
-	defer s.lockLaneProcess()()
+	defer release()
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return errors.NewStorageError("begin conversion segment %d", seg.ID, err)
+		return errors.NewStorageError("begin %s", what, err)
 	}
 
 	defer func() { _ = tx.Rollback() }()
 
-	if err = s.lockLaneWrite(ctx, tx, laneSegmentLockClass, 0); err != nil {
-		return err
+	timedOut, err := s.lockLaneSegmentTx(ctx, tx)
+	if timedOut {
+		// Roll back first, so the holder lookup can have this transaction's connection.
+		_ = tx.Rollback()
+
+		return laneSegmentLockError(ctx, s.laneSegmentLockHolder(ctx), err)
 	}
 
-	segments, err := querySegments(ctx, tx)
 	if err != nil {
 		return err
 	}
 
-	for _, other := range segments {
-		if other.ID == seg.ID {
-			if other != seg {
-				return errors.NewProcessingError("conversion segment %d is already recorded differently", seg.ID)
-			}
-
-			return nil
-		}
+	if err = fn(tx); err != nil {
+		return err
 	}
 
-	// A new segment appends: its ID and its positions are above every recorded segment's.
+	if err = tx.Commit(); err != nil {
+		return errors.NewStorageError("commit %s", what, err)
+	}
+
+	return nil
+}
+
+// appendSegment checks that seg appends above every recorded segment, in ID and in positions, and
+// records it in tx.
+func (s *SQL) appendSegment(ctx context.Context, tx *sql.Tx, seg lane.ConversionSegment, segments []lane.ConversionSegment) error {
 	for _, other := range segments {
 		if seg.ID < other.ID {
 			return errors.NewProcessingError("conversion segment %d is below the recorded segment %d; a new segment appends above", seg.ID, other.ID)
@@ -722,6 +1303,7 @@ func (s *SQL) InsertLaneConversionSegment(ctx context.Context, seg lane.Conversi
 
 	args := []any{int64(seg.ID), positionArg(seg.First), positionArg(seg.PrefixLast), positionArg(seg.Last), int64(seg.SourceTipBlockID), seg.SourceTipHash[:], seg.ManifestDigest[:]}
 
+	var err error
 	if s.engine == util.Postgres {
 		_, err = tx.ExecContext(ctx, insertConversionSegmentPostgres, args...)
 	} else {
@@ -732,11 +1314,81 @@ func (s *SQL) InsertLaneConversionSegment(ctx context.Context, seg lane.Conversi
 		return errors.NewStorageError("insert conversion segment %d", seg.ID, err)
 	}
 
-	if err = tx.Commit(); err != nil {
-		return errors.NewStorageError("commit conversion segment %d", seg.ID, err)
+	return nil
+}
+
+// InsertLaneConversionSegment records a conversion segment's bounds and source. It is
+// insert-only: recording the same segment again is a no-op, a different segment under an ID
+// already used fails, and a new segment must append, with an ID above every recorded segment's and
+// a first position above every recorded segment's last.
+func (s *SQL) InsertLaneConversionSegment(ctx context.Context, seg lane.ConversionSegment) error {
+	if err := seg.Check(); err != nil {
+		return err
 	}
 
-	return nil
+	return s.inSegmentTx(ctx, fmt.Sprintf("conversion segment %d", seg.ID), func(tx *sql.Tx) error {
+		segments, err := querySegments(ctx, tx)
+		if err != nil {
+			return err
+		}
+
+		for _, other := range segments {
+			if other.ID == seg.ID {
+				if other != seg {
+					return errors.NewProcessingError("conversion segment %d is already recorded differently", seg.ID)
+				}
+
+				return nil
+			}
+		}
+
+		return s.appendSegment(ctx, tx, seg, segments)
+	})
+}
+
+// ReopenLaneConversion records seg, an empty segment, unfinished, directly above the newest
+// recorded segment, only if that segment is complete. It reads and writes under the segment lock,
+// so a segment recorded after the caller read them, by a conversion run or another reopen, turns
+// the reopen into a conflict error, even when it equals seg: an empty segment's manifest depends
+// only on its header, so the two cannot be told apart. A reopen run again after a crash reads the
+// newest segment as unfinished and stops before this call.
+func (s *SQL) ReopenLaneConversion(ctx context.Context, seg lane.ConversionSegment) error {
+	if err := seg.Check(); err != nil {
+		return err
+	}
+
+	if seg.Last+1 != seg.First || seg.PrefixLast != seg.Last {
+		return errors.NewProcessingError("conversion segment %d is not empty; a reopen records an empty segment", seg.ID)
+	}
+
+	return s.inSegmentTx(ctx, fmt.Sprintf("reopening the conversion with segment %d", seg.ID), func(tx *sql.Tx) error {
+		segments, err := querySegments(ctx, tx)
+		if err != nil {
+			return err
+		}
+
+		if len(segments) == 0 {
+			return errors.NewProcessingError("conflict: no conversion segment is recorded, so there is nothing to reopen")
+		}
+
+		newest := segments[len(segments)-1] // querySegments orders by ID
+
+		_, complete, err := segmentState(ctx, tx, newest.ID)
+		if err != nil {
+			return err
+		}
+
+		switch {
+		case newest.ID >= seg.ID:
+			return errors.NewProcessingError("conflict: another conversion run or reopen recorded segment %d after this reopen read the segments (complete: %t); run convert-lane-history --reopen again if the conversion must be reopened", newest.ID, complete)
+		case newest.ID+1 != seg.ID:
+			return errors.NewProcessingError("conversion segment %d does not follow the newest recorded segment %d", seg.ID, newest.ID)
+		case !complete:
+			return errors.NewProcessingError("conflict: conversion segment %d is not complete, so the conversion is not finished and there is nothing to reopen", newest.ID)
+		}
+
+		return s.appendSegment(ctx, tx, seg, segments)
+	})
 }
 
 // LaneConversionSegments returns every recorded segment by ID.
@@ -802,102 +1454,87 @@ func querySegments(ctx context.Context, q queryer) ([]lane.ConversionSegment, er
 // that a block ID is not listed twice anywhere else, within a call or across calls, is checked
 // once, over the whole list, by CompleteLaneConversionSegment.
 func (s *SQL) InsertLaneConversionBlocks(ctx context.Context, segment uint32, blocks []lane.ConversionBlock) error {
-	defer s.lockLaneProcess()()
-
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return errors.NewStorageError("begin conversion blocks of segment %d", segment, err)
-	}
-
-	defer func() { _ = tx.Rollback() }()
-
-	if err = s.lockLaneWrite(ctx, tx, laneSegmentLockClass, 0); err != nil {
-		return err
-	}
-
-	seg, complete, err := segmentState(ctx, tx, segment)
-	if err != nil {
-		return err
-	}
-
-	if complete {
-		return errors.NewProcessingError("conversion segment %d is complete; its blocks are fixed", segment)
-	}
-
-	last, haveLast, err := lastConversionBlock(ctx, tx, segment)
-	if err != nil {
-		return err
-	}
-
-	// stored is how many blocks are recorded: sequence numbers are 0 to stored-1, with no gap.
-	stored := uint64(0)
-	if haveLast {
-		stored = uint64(last.Seq) + 1
-	}
-
-	repeatLo, repeatHi, repeats := uint32(0), uint32(0), false
-
-	var fresh []lane.ConversionBlock
-
-	for _, b := range blocks {
-		switch {
-		case uint64(b.Seq) < stored:
-			if !repeats || b.Seq < repeatLo {
-				repeatLo = b.Seq
-			}
-
-			if !repeats || b.Seq > repeatHi {
-				repeatHi = b.Seq
-			}
-
-			repeats = true
-		case uint64(b.Seq) == stored+uint64(len(fresh)):
-			fresh = append(fresh, b)
-		default:
-			return errors.NewProcessingError("conversion segment %d block %d does not follow block %d", segment, b.Seq, int64(stored)+int64(len(fresh))-1) //nolint:gosec // a segment has far fewer than 2^63 blocks
-		}
-	}
-
-	if repeats {
-		recorded, err := queryConversionBlockRange(ctx, tx, segment, repeatLo, repeatHi)
+	return s.inSegmentTx(ctx, fmt.Sprintf("conversion blocks of segment %d", segment), func(tx *sql.Tx) error {
+		seg, complete, err := segmentState(ctx, tx, segment)
 		if err != nil {
 			return err
 		}
 
+		if complete {
+			return errors.NewProcessingError("conversion segment %d is complete; its blocks are fixed", segment)
+		}
+
+		last, haveLast, err := lastConversionBlock(ctx, tx, segment)
+		if err != nil {
+			return err
+		}
+
+		// stored is how many blocks are recorded: sequence numbers are 0 to stored-1, with no gap.
+		stored := uint64(0)
+		if haveLast {
+			stored = uint64(last.Seq) + 1
+		}
+
+		repeatLo, repeatHi, repeats := uint32(0), uint32(0), false
+
+		var fresh []lane.ConversionBlock
+
 		for _, b := range blocks {
-			if uint64(b.Seq) >= stored {
-				continue
-			}
+			switch {
+			case uint64(b.Seq) < stored:
+				if !repeats || b.Seq < repeatLo {
+					repeatLo = b.Seq
+				}
 
-			if r, ok := recorded[b.Seq]; !ok || r != b {
-				return errors.NewProcessingError("conversion segment %d block %d is already recorded differently", segment, b.Seq)
+				if !repeats || b.Seq > repeatHi {
+					repeatHi = b.Seq
+				}
+
+				repeats = true
+			case uint64(b.Seq) == stored+uint64(len(fresh)):
+				fresh = append(fresh, b)
+			default:
+				return errors.NewProcessingError("conversion segment %d block %d does not follow block %d", segment, b.Seq, int64(stored)+int64(len(fresh))-1) //nolint:gosec // a segment has far fewer than 2^63 blocks
 			}
 		}
-	}
 
-	var prev *lane.ConversionBlock
-	if haveLast {
-		prev = &last
-	}
+		if repeats {
+			recorded, err := queryConversionBlockRange(ctx, tx, segment, repeatLo, repeatHi)
+			if err != nil {
+				return err
+			}
 
-	if err = checkBlocksFollow(seg, prev, fresh); err != nil {
-		return err
-	}
+			for _, b := range blocks {
+				if uint64(b.Seq) >= stored {
+					continue
+				}
 
-	for _, b := range fresh {
-		if _, err = tx.ExecContext(ctx,
-			`INSERT INTO lane_conversion_block (segment, seq, block_id, height, first, count) VALUES ($1, $2, $3, $4, $5, $6)`,
-			int64(segment), int64(b.Seq), int64(b.BlockID), int64(b.Height), positionArg(b.First), positionArg(b.Count),
-		); err != nil {
-			return errors.NewStorageError("insert conversion segment %d block %d", segment, b.Seq, err)
+				if r, ok := recorded[b.Seq]; !ok || r != b {
+					return errors.NewProcessingError("conversion segment %d block %d is already recorded differently", segment, b.Seq)
+				}
+			}
 		}
-	}
 
-	if err = tx.Commit(); err != nil {
-		return errors.NewStorageError("commit conversion blocks of segment %d", segment, err)
-	}
+		var prev *lane.ConversionBlock
+		if haveLast {
+			prev = &last
+		}
 
-	return nil
+		if err = checkBlocksFollow(seg, prev, fresh); err != nil {
+			return err
+		}
+
+		for _, b := range fresh {
+			if _, err = tx.ExecContext(ctx,
+				`INSERT INTO lane_conversion_block (segment, seq, block_id, height, first, count) VALUES ($1, $2, $3, $4, $5, $6)`,
+				int64(segment), int64(b.Seq), int64(b.BlockID), int64(b.Height), positionArg(b.First), positionArg(b.Count),
+			); err != nil {
+				return errors.NewStorageError("insert conversion segment %d block %d", segment, b.Seq, err)
+			}
+		}
+
+		return nil
+	})
 }
 
 // checkBlocksFollow checks blocks that continue a segment's stored list after prev, the last stored
@@ -1054,61 +1691,46 @@ func segmentState(ctx context.Context, q queryer, segment uint32) (lane.Conversi
 // segment's complete block list, tiling its prefix exactly; completing it again with the same
 // digest is a no-op, with another digest an error. The conversion publishes this last.
 func (s *SQL) CompleteLaneConversionSegment(ctx context.Context, segment uint32, auditDigest chainhash.Hash) error {
-	defer s.lockLaneProcess()()
-
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return errors.NewStorageError("begin completion of segment %d", segment, err)
-	}
-
-	defer func() { _ = tx.Rollback() }()
-
-	if err = s.lockLaneWrite(ctx, tx, laneSegmentLockClass, 0); err != nil {
-		return err
-	}
-
-	seg, complete, err := segmentState(ctx, tx, segment)
-	if err != nil {
-		return err
-	}
-
-	if complete {
-		var digest []byte
-		if err = tx.QueryRowContext(ctx, `SELECT audit_digest FROM lane_conversion_complete WHERE segment = $1`, int64(segment)).Scan(&digest); err != nil {
-			return errors.NewStorageError("read completion of segment %d", segment, err)
+	return s.inSegmentTx(ctx, fmt.Sprintf("completion of segment %d", segment), func(tx *sql.Tx) error {
+		seg, complete, err := segmentState(ctx, tx, segment)
+		if err != nil {
+			return err
 		}
 
-		if !bytes.Equal(digest, auditDigest[:]) {
-			return errors.NewProcessingError("conversion segment %d is already complete with another audit digest", segment)
+		if complete {
+			var digest []byte
+			if err = tx.QueryRowContext(ctx, `SELECT audit_digest FROM lane_conversion_complete WHERE segment = $1`, int64(segment)).Scan(&digest); err != nil {
+				return errors.NewStorageError("read completion of segment %d", segment, err)
+			}
+
+			if !bytes.Equal(digest, auditDigest[:]) {
+				return errors.NewProcessingError("conversion segment %d is already complete with another audit digest", segment)
+			}
+
+			return nil
+		}
+
+		blocks, err := queryConversionBlocks(ctx, tx, segment)
+		if err != nil {
+			return err
+		}
+
+		if err = lane.CheckConversionBlocks(seg, blocks); err != nil {
+			return errors.NewProcessingError("conversion segment %d cannot complete", segment, err)
+		}
+
+		if s.engine == util.Postgres {
+			_, err = tx.ExecContext(ctx, insertConversionCompletePostgres, int64(segment), auditDigest[:])
+		} else {
+			_, err = tx.ExecContext(ctx, insertConversionCompleteSQLite, int64(segment), auditDigest[:])
+		}
+
+		if err != nil {
+			return errors.NewStorageError("insert completion of segment %d", segment, err)
 		}
 
 		return nil
-	}
-
-	blocks, err := queryConversionBlocks(ctx, tx, segment)
-	if err != nil {
-		return err
-	}
-
-	if err = lane.CheckConversionBlocks(seg, blocks); err != nil {
-		return errors.NewProcessingError("conversion segment %d cannot complete", segment, err)
-	}
-
-	if s.engine == util.Postgres {
-		_, err = tx.ExecContext(ctx, insertConversionCompletePostgres, int64(segment), auditDigest[:])
-	} else {
-		_, err = tx.ExecContext(ctx, insertConversionCompleteSQLite, int64(segment), auditDigest[:])
-	}
-
-	if err != nil {
-		return errors.NewStorageError("insert completion of segment %d", segment, err)
-	}
-
-	if err = tx.Commit(); err != nil {
-		return errors.NewStorageError("commit completion of segment %d", segment, err)
-	}
-
-	return nil
+	})
 }
 
 // LaneConversionComplete reports whether a segment is complete.

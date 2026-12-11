@@ -1,0 +1,12 @@
+diff --git a/services/blockassembly/subtreeprocessor/prepare_fork_block.go b/services/blockassembly/subtreeprocessor/prepare_fork_block.go
+--- a/services/blockassembly/subtreeprocessor/prepare_fork_block.go
++++ b/services/blockassembly/subtreeprocessor/prepare_fork_block.go
+@@ -121,7 +121,7 @@
+ 	if e.err == nil && slices.Contains(stp.preparedFork, e) {
+ 		// the set and its first-winner mask, not the room a competitor reserved for its child's
+ 		e.kept = e.txCount*fastPathSetBytesPerHash + uint64(len(e.firstMask))*8
+-		e.keptCycle = reorgGCCycles()
++		e.keptCycle = 0 // mutant: the kept charge records cycle 0
+ 	}
+ 
+ 	e.reserved = 0

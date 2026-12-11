@@ -251,6 +251,38 @@ func (u *Server) CreateSubtreeDataFileStreaming(ctx context.Context, subtreeHash
 		return errors.NewStorageError("[BlockPersister] error setting subtree DAH for %s", subtreeHash.String(), err)
 	}
 
+	return u.promoteLaneBitmaps(ctx, subtreeHash)
+}
+
+// promoteLaneBitmaps makes the subtree's lane bitmaps file permanent with its .subtree file, at
+// utxostore_laneMigration shadow and later, so the file is kept as long as the subtree file: a
+// strict mined step run again on the block refuses it without the file. A subtree without the
+// file is passed over.
+func (u *Server) promoteLaneBitmaps(ctx context.Context, subtreeHash chainhash.Hash) error {
+	if u.settings == nil || !u.settings.UtxoStore.LaneMigration.Stamps() {
+		return nil
+	}
+
+	if err := u.subtreeStore.SetDAH(ctx, subtreeHash.CloneBytes(), fileformat.FileTypeSubtreeLaneBitmaps, 0); err != nil && !errors.Is(err, errors.ErrNotFound) {
+		return errors.NewStorageError("[BlockPersister] error setting subtree lane bitmaps DAH for %s", subtreeHash.String(), err)
+	}
+
+	return nil
+}
+
+// promoteLaneProofFile makes the block's proof file permanent, at utxostore_laneMigration shadow and
+// later, once every subtree file of the block is permanent, so it is kept as long as they are. A
+// block without the file, one whose mined step has not written it yet, is passed over: the mined
+// step then finds the subtree files permanent and makes the file permanent itself.
+func (u *Server) promoteLaneProofFile(ctx context.Context, blockHash *chainhash.Hash) error {
+	if u.settings == nil || !u.settings.UtxoStore.LaneMigration.Stamps() {
+		return nil
+	}
+
+	if err := u.subtreeStore.SetDAH(ctx, blockHash[:], fileformat.FileTypeLaneProof, 0); err != nil && !errors.Is(err, errors.ErrNotFound) {
+		return errors.NewStorageError("[BlockPersister] error setting the proof file DAH for block %s", blockHash.String(), err)
+	}
+
 	return nil
 }
 
@@ -307,6 +339,10 @@ func (u *Server) keepExistingSubtreeData(ctx context.Context, subtreeHash chainh
 	// Also promote .subtree to permanent alongside .subtreeData
 	if err = u.subtreeStore.SetDAH(ctx, subtreeHash.CloneBytes(), fileformat.FileTypeSubtree, 0); err != nil {
 		return false, errors.NewStorageError("[BlockPersister] error setting subtree DAH for %s", subtreeHash.String(), err)
+	}
+
+	if err = u.promoteLaneBitmaps(ctx, subtreeHash); err != nil {
+		return false, err
 	}
 
 	return true, nil

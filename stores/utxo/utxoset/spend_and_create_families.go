@@ -734,6 +734,10 @@ func (w *nettedWrite) familyRound(ctx context.Context, run *chunkRun, stats *fam
 	// an output of one that exists is a real coin and its child must spend it for real.
 	w.markExisting(run)
 
+	if err = w.checkExistedLanes(ctx, dbTx, run); err != nil {
+		return false, err
+	}
+
 	if err = chunkFault(run.ch.idx, "locked"); err != nil {
 		return false, err
 	}
@@ -913,6 +917,66 @@ func (w *nettedWrite) markExisting(run *chunkRun) {
 	}
 }
 
+// checkExistedLanes refuses, under strict lane input, a transaction found stored whose input spends
+// an output of another transaction of this chunk. An earlier round netted that input, so no spend
+// checked it, where the transaction's own replay checks the coin's journal row. Its inputs from
+// outside the chunk were spent, and checked, in the round that found it stored. One query checks
+// the whole chunk.
+func (w *nettedWrite) checkExistedLanes(ctx context.Context, dbTx pgx.Tx, run *chunkRun) error {
+	if !w.s.laneStrict() {
+		return nil
+	}
+
+	var (
+		inChunk map[chainhash.Hash]struct{}
+		spends  []*utxo.Spend
+		owners  []int
+	)
+
+	for k, it := range run.its {
+		if run.st[k] != chunkExisted {
+			continue
+		}
+
+		if inChunk == nil {
+			inChunk = make(map[chainhash.Hash]struct{}, len(run.its))
+
+			for _, member := range run.its {
+				inChunk[member.txid] = struct{}{}
+			}
+		}
+
+		for _, in := range it.tx.Inputs {
+			parent := in.PreviousTxIDChainHash()
+			if _, ok := inChunk[*parent]; ok {
+				spends = append(spends, &utxo.Spend{TxID: parent, Vout: in.PreviousTxOutIndex})
+				owners = append(owners, k)
+			}
+		}
+	}
+
+	refused, err := w.s.refusedSpendLanes(ctx, dbTx, spends)
+	if err != nil {
+		return err
+	}
+
+	for _, i := range refused {
+		k := owners[i]
+		if run.st[k] == chunkFailed {
+			continue
+		}
+
+		// It stays refused for the rest of this attempt, as a refused spend does (reprobeRefused).
+		run.forcedExisted[k] = false
+		run.spendFailed[k] = true
+		run.st[k] = chunkFailed
+		run.res[k] = utxo.SpendAndCreateMultiResult{Status: utxo.MultiTxFailed,
+			Err: utxo.NewLaneParentMissingError(spends[i].TxID, spends[i].Vout)}
+	}
+
+	return nil
+}
+
 // reprobeRefused is the check on a refused spend: a transaction whose spend was refused because
 // it already exists, its coins long since spent by itself, is marked existing and no longer
 // failed, for the next round. It reads only the refused transactions, so a chunk with none pays
@@ -921,7 +985,9 @@ func (w *nettedWrite) reprobeRefused(ctx context.Context, dbTx pgx.Tx, run *chun
 	var refused []int
 
 	for k := range run.its {
-		if run.spendFailed[k] {
+		// A strict lane refusal stays refused even when the transaction is stored, as on the single
+		// and netted routes: it is a fault of this node's data, not a spend the transaction already made.
+		if run.spendFailed[k] && !utxo.IsLaneParentMissing(run.res[k].Err) {
 			refused = append(refused, k)
 		}
 	}
@@ -1102,7 +1168,7 @@ func (w *nettedWrite) spendOutsideInChunk(ctx context.Context, dbTx pgx.Tx, run 
 		run.spendFailed[k] = true
 		run.st[k] = chunkFailed
 		run.res[k] = utxo.SpendAndCreateMultiResult{Status: utxo.MultiTxFailed, Spends: it.spends,
-			Err: errors.NewUtxoError("[utxoset][SpendAndCreate] %d of %d inputs could not be spent", failures, len(it.spends), first)}
+			Err: spendsFailed(it.spends, failures, len(it.spends), first)}
 	}
 
 	return failed, nil

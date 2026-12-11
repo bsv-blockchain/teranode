@@ -77,17 +77,19 @@ type ConversionSegment struct {
 }
 
 // Check validates a segment's own bounds. An empty prefix has PrefixLast = First-1; an empty
-// suffix has Last = PrefixLast.
+// suffix has Last = PrefixLast. A segment that assigns no position at all has both, so Last =
+// First-1: a store synced at shadow, where every record already holds a position, records one to
+// mark its frozen tip converted, and a later segment may start at the same First.
 func (s ConversionSegment) Check() error {
 	if s.ID == 0 {
 		return errors.NewProcessingError("conversion segment ID 0 is not a segment")
 	}
 
-	if s.First < BackfillFirstPosition || s.Last > MaxPosition {
+	if s.First < BackfillFirstPosition || s.First > MaxPosition || s.Last > MaxPosition {
 		return errors.NewProcessingError("conversion segment %d: positions %d to %d are outside %d to %d", s.ID, s.First, s.Last, BackfillFirstPosition, MaxPosition)
 	}
 
-	if s.PrefixLast+1 < s.First || s.PrefixLast > s.Last || s.Last < s.First {
+	if s.PrefixLast+1 < s.First || s.PrefixLast > s.Last {
 		return errors.NewProcessingError("conversion segment %d: prefix end %d is not within %d to %d", s.ID, s.PrefixLast, s.First, s.Last)
 	}
 

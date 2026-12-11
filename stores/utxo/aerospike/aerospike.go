@@ -76,7 +76,6 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
-	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/aerospike/pruner"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
@@ -272,6 +271,11 @@ type Store struct {
 	// 5 MB parents would be 5 GB.
 	externalOutputsCache *util.ExpiringConcurrentCache[outpointsCacheKey, *externalOutputs]
 
+	// externalIndexCache caches the output index of 2.0 external files (outputIndex), so a
+	// lookup of one output reads the trailer and footer of a parent once a minute rather than
+	// once per batch. An index is about 0.2% of its file: 11 KB for a parent of 182,701 outputs.
+	externalIndexCache *util.ExpiringConcurrentCache[externalIndexKey, *outputIndex]
+
 	externalStoreSem chan struct{} // Semaphore to limit concurrent external storage operations
 	indexMutex       sync.Mutex    // Mutex for index creation operations
 	indexOnce        sync.Once     // Ensures index creation/wait is only done once per process
@@ -423,7 +427,10 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 		asl.Logger.SetLevel(asl.DEBUG)
 	}
 
-	namespace := aerospikeURL.Path[1:]
+	namespace, setName, err := namespaceAndSet(aerospikeURL)
+	if err != nil {
+		return nil, err
+	}
 
 	client, err := util.GetAerospikeClient(logger, aerospikeURL, tSettings)
 	if err != nil {
@@ -438,20 +445,7 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 		log.Fatal("Failed to init placeholder key")
 	}
 
-	setName := aerospikeURL.Query().Get("set")
-	if setName == "" {
-		setName = "txmeta"
-	}
-
-	externalStoreURL, err := parseExternalStoreURL(aerospikeURL.Query().Get("externalStore"))
-	if err != nil {
-		return nil, err
-	}
-
-	// Create external store with DAH explicitly disabled
-	// External file lifecycle is managed by the Aerospike pruner service, not by DAH files
-	externalStore, err := blob.NewStore(logger, externalStoreURL, options.WithDisableDAH(true),
-		options.WithHTTPAuthToken(tSettings.BlobHTTPAuthToken))
+	externalStore, err := openExternalStore(logger, aerospikeURL, tSettings)
 	if err != nil {
 		return nil, err
 	}
@@ -485,6 +479,9 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 			tSettings.UtxoStore.ExternalOutputsCacheMaxBytes, (*externalOutputs).heldBytes)
 	}
 
+	externalIndexCache := util.NewExpiringConcurrentCacheWithMaxWeight[externalIndexKey, *outputIndex](externalIndexCacheTTL,
+		externalIndexCacheMaxBytes, (*outputIndex).heldBytes)
+
 	// Initialize external store semaphore if concurrency limit is set
 	var externalStoreSem chan struct{}
 	if tSettings.UtxoStore.ExternalStoreConcurrency > 0 {
@@ -504,6 +501,7 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 		utxoBatchSize:        utxoBatchSize,
 		externalTxCache:      externalTxCache,
 		externalOutputsCache: externalOutputsCache,
+		externalIndexCache:   externalIndexCache,
 		externalStoreSem:     externalStoreSem,
 		batcherWait:          batcherWaitTimeout(tSettings),
 	}
@@ -1033,6 +1031,10 @@ func (s *Store) Close(ctx context.Context) error {
 		// The outpoint batcher has drained, so nothing reads this cache any more.
 		if s.externalOutputsCache != nil {
 			s.externalOutputsCache.Stop()
+		}
+
+		if s.externalIndexCache != nil {
+			s.externalIndexCache.Stop()
 		}
 
 		// Drains complete; close the external blob store (created in

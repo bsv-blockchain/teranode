@@ -700,8 +700,9 @@ func (m *Manifest) AppendSuffix(txids []chainhash.Hash) (uint64, error) {
 }
 
 // Finish writes the end record and returns the segment the manifest describes, with its digest.
-// Nothing can be appended after it. A manifest that assigns no position, or whose segment is not
-// valid, is refused before the end record is written, so nothing durable marks it finished.
+// Nothing can be appended after it. A manifest that assigns no position finishes as an empty
+// segment, Last = First-1. One whose segment is not valid is refused before the end record is
+// written, so nothing durable marks it finished.
 func (m *Manifest) Finish() (lane.ConversionSegment, error) {
 	if m.end {
 		return m.Segment()
@@ -709,7 +710,6 @@ func (m *Manifest) Finish() (lane.ConversionSegment, error) {
 
 	seg := m.pendingSegment()
 
-	// Check refuses an empty segment too: Last below First.
 	if err := seg.Check(); err != nil {
 		return lane.ConversionSegment{}, errors.NewProcessingError("manifest %s", m.path, err)
 	}
@@ -752,10 +752,6 @@ func (m *Manifest) Segment() (lane.ConversionSegment, error) {
 
 	seg := m.pendingSegment()
 	copy(seg.ManifestDigest[:], m.digest.Sum(nil))
-
-	if seg.Last < seg.First {
-		return lane.ConversionSegment{}, errors.NewProcessingError("manifest %s assigns no position", m.path)
-	}
 
 	return seg, seg.Check()
 }

@@ -1655,12 +1655,18 @@ func (b *Blockchain) OpenLaneLease(ctx context.Context, req *blockchain_api.Open
 	)
 	defer deferFn()
 
-	id, g, err := openLaneLease(ctx, b.store, b.settings, req.GetHolder())
+	id, g, err := openLaneLease(ctx, b.logger, b.store, b.settings, req.GetHolder(), time.Duration(req.GetStopAfterNanos()))
 	if err != nil {
 		return nil, errors.WrapGRPC(err)
 	}
 
-	return &blockchain_api.LaneLeaseGrant{LeaseId: id[:], Lane: uint32(g.Lane), First: g.First, Last: g.Last}, nil
+	return &blockchain_api.LaneLeaseGrant{
+		LeaseId:         id[:],
+		Lane:            uint32(g.Lane),
+		First:           g.First,
+		Last:            g.Last,
+		CloseAfterNanos: int64(b.settings.BlockChain.LaneLeaseCloseAfter),
+	}, nil
 }
 
 // RenewLaneLease renews a lane lease and, if asked, grants the next stretch of positions.
@@ -1798,23 +1804,43 @@ func (b *Blockchain) InsertLaneMapRowsInParts(stream grpc.ClientStreamingServer[
 	return stream.SendAndClose(&emptypb.Empty{})
 }
 
-// GetLaneCapGrants returns, for each lane with a hand-out other than a seed's grant, the grant below whose first position the
-// lane's positions are older than a height while the chain tip does not fall (lane.CapGrant), for
-// block assembly's restart dry run.
+// GetLaneCapGrants returns where block assembly's restart window starts for a reload against a
+// target with the cap at a height (lane.Cap), for its restart dry run. A request without a target,
+// from an older client, gets the cap height as its scan height.
 func (b *Blockchain) GetLaneCapGrants(ctx context.Context, req *blockchain_api.GetLaneCapGrantsRequest) (*blockchain_api.GetLaneCapGrantsResponse, error) {
 	ctx, _, deferFn := tracing.Tracer("blockchain").Start(ctx, "GetLaneCapGrants",
 		tracing.WithParentStat(b.stats),
 	)
 	defer deferFn()
 
-	grants, err := b.store.LaneCapGrants(ctx, req.GetHeight())
+	var target *chainhash.Hash
+
+	if t := req.GetTarget(); len(t) > 0 {
+		h, err := chainhash.NewHash(t)
+		if err != nil {
+			return nil, errors.WrapGRPC(errors.NewInvalidArgumentError("the restart target is not a block hash", err))
+		}
+
+		target = h
+	}
+
+	c, err := b.store.LaneCap(ctx, target, req.GetHeight())
 	if err != nil {
 		return nil, errors.WrapGRPC(err)
 	}
 
-	resp := &blockchain_api.GetLaneCapGrantsResponse{Grants: make([]*blockchain_api.LaneCapGrant, 0, len(grants))}
+	resp := &blockchain_api.GetLaneCapGrantsResponse{
+		Grants:       make([]*blockchain_api.LaneCapGrant, 0, len(c.Grants)),
+		CapTimeNanos: c.Time.UnixNano(),
+		ScanHeight:   c.ScanHeight,
+		UnknownLanes: make([]uint32, 0, len(c.Unknown)),
+	}
 
-	for _, g := range grants {
+	for _, l := range c.Unknown {
+		resp.UnknownLanes = append(resp.UnknownLanes, uint32(l))
+	}
+
+	for _, g := range c.Grants {
 		resp.Grants = append(resp.Grants, &blockchain_api.LaneCapGrant{
 			Lane:          uint32(g.Lane),
 			First:         g.First,
@@ -1865,6 +1891,47 @@ func laneConversionFinished(ctx context.Context, store blockchain_store.Store) (
 	return store.LaneConversionComplete(ctx, newest)
 }
 
+// OffAfterLaneConversionError is the refusal of a process at utxostore_laneMigration=off that would
+// create records on a store whose historical lane conversion is complete. who names the process.
+func OffAfterLaneConversionError(who string) error {
+	return errors.NewConfigurationError("[lane] %s at utxostore_laneMigration=off would create records without lane positions, and the historical lane conversion is complete, so a later start at shadow would trust it over them; stop every process and run teranode-cli convert-lane-history --reopen --manifest <path> first", who)
+}
+
+// LaneConversionUnsupportedError is LaneConversionFinished's error from a blockchain service too
+// old to have the call. Such a service predates the historical lane conversion.
+type LaneConversionUnsupportedError struct {
+	err error
+}
+
+func (e *LaneConversionUnsupportedError) Error() string {
+	const msg = "the blockchain service has no lane conversion call: it runs a build older than the historical lane conversion"
+	if e.err == nil {
+		return msg
+	}
+
+	return msg + ": " + e.err.Error()
+}
+
+func (e *LaneConversionUnsupportedError) Unwrap() error {
+	return e.err
+}
+
+// RefuseOffAfterLaneConversion reads the conversion record from the blockchain store itself, for a
+// tool that opens the store directly, and returns OffAfterLaneConversionError when the newest
+// segment is complete.
+func RefuseOffAfterLaneConversion(ctx context.Context, store blockchain_store.Store, who string) error {
+	finished, err := laneConversionFinished(ctx, store)
+	if err != nil {
+		return errors.NewStorageError("could not read whether the historical lane conversion has finished", err)
+	}
+
+	if finished {
+		return OffAfterLaneConversionError(who)
+	}
+
+	return nil
+}
+
 // leaseFromRequest checks the lease ID and lane a request names.
 func leaseFromRequest(leaseID []byte, l uint32) (lane.LeaseID, uint8, error) {
 	var id lane.LeaseID
@@ -1882,9 +1949,51 @@ func leaseFromRequest(leaseID []byte, l uint32) (lane.LeaseID, uint8, error) {
 	return id, uint8(l), nil
 }
 
+// Why a lease open's timings failed the check, the reason label of
+// teranode_blockchain_lane_lease_timing_mismatches_total.
+const (
+	laneLeaseTimingMissing      = "missing"
+	laneLeaseTimingStopNotBelow = "stop_not_below_close"
+)
+
+// checkLaneLeaseTimings compares a holder's stop with the blockchain service's close at a lease
+// open. The holder stops giving out positions stop after it sent its last good renewal, and the
+// service may give the lane to another holder close after it received that renewal, so stop must
+// be below close or two holders can give out positions in one lane at once. Each side runs the
+// check with the other's value from the open: side is "service" or "holder", the process running
+// it. A value of zero or below counts as missing; a build that does not send it sends zero. The
+// comparison is CheckLaneLease's, so a local open passes whenever the start check did. At rows and
+// lanes a missing value or a stop not below the close is refused; at off and shadow it is only
+// counted and logged. It runs at the open only, so a close changed by a restart of the service
+// alone is not checked against leases already open.
+func checkLaneLeaseTimings(logger ulogger.Logger, step settings.LaneMigration, side, holder string, stop, closeAfter time.Duration) error {
+	var reason string
+
+	switch {
+	case stop <= 0 || closeAfter <= 0:
+		reason = laneLeaseTimingMissing
+	case stop >= closeAfter:
+		reason = laneLeaseTimingStopNotBelow
+	default:
+		return nil
+	}
+
+	prometheusBlockchainLaneLeaseTimingMismatches.WithLabelValues(side, reason).Inc()
+
+	if step == settings.LaneMigrationRows || step == settings.LaneMigrationLanes {
+		return errors.NewConfigurationError("[lane] %s refuses the lane lease of %s at utxostore_laneMigration=%s: holder stop %s, service close %s (%s); every process must run the same blockchain_laneLeaseStopAfter and blockchain_laneLeaseCloseAfter, stop shorter than close", side, holder, step, stop, closeAfter, reason)
+	}
+
+	logger.Warnf("[lane] %s found the lane lease of %s with holder stop %s and service close %s (%s); refused at rows and lanes", side, holder, stop, closeAfter, reason)
+
+	return nil
+}
+
 // openLaneLease fills the grant size and close time from settings and the height from the best
-// block, then asks the store. The Server and the LocalClient share it and the two below.
-func openLaneLease(ctx context.Context, store blockchain_store.Store, tSettings *settings.Settings, holder string) (lane.LeaseID, lane.Grant, error) {
+// block, then asks the store. The Server and the LocalClient share it and the two below. stop is
+// the holder's blockchain_laneLeaseStopAfter, zero when the holder runs a build that does not send
+// it; at rows and lanes a stop the check refuses fails the open before any lease is taken.
+func openLaneLease(ctx context.Context, logger ulogger.Logger, store blockchain_store.Store, tSettings *settings.Settings, holder string, stop time.Duration) (lane.LeaseID, lane.Grant, error) {
 	// A LocalClient reaches this with no Server or gRPC Client built, and neither of those
 	// registers the metrics for it.
 	initPrometheusMetrics()
@@ -1896,6 +2005,10 @@ func openLaneLease(ctx context.Context, store blockchain_store.Store, tSettings 
 	// The restart's cap grants leave out a height-0 hand-out with this holder as the seeder's.
 	if strings.HasPrefix(holder, lane.SeedHolderPrefix) {
 		return lane.LeaseID{}, lane.Grant{}, errors.NewInvalidArgumentError("lane lease holder %q starts with %q, which marks the seeder's grant: set clientName to another name", holder, lane.SeedHolderPrefix)
+	}
+
+	if err := checkLaneLeaseTimings(logger, tSettings.UtxoStore.LaneMigration, "service", holder, stop, tSettings.BlockChain.LaneLeaseCloseAfter); err != nil {
+		return lane.LeaseID{}, lane.Grant{}, err
 	}
 
 	_, meta, err := store.GetBestBlockHeader(ctx)

@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -265,6 +266,13 @@ type tpCfg struct {
 	workers    []int
 	unstableCV float64
 	verbose    bool
+
+	// done, when set, ends the run at the first rep boundary after it closes, so a caller can
+	// hold the load for exactly as long as something it measures alongside.
+	done <-chan struct{}
+	// noMiners turns the 12 background miners off. A node marks blocks mined only in block
+	// validation, so a run that measures that step keeps the load to the validator's path.
+	noMiners bool
 }
 
 func tpDefaultCfg() tpCfg {
@@ -377,10 +385,20 @@ func tpRunValidator(t *testing.T, s *Store, numWorkers int, cfg tpCfg, statPool 
 	var curH atomic.Int64
 
 	curH.Store(tpStartHeight)
-	require.NoError(t, s.SetBlockHeight(uint32(tpStartHeight))) //nolint:gosec // bounded
+	// The mine bench runs this on a goroutine of its own, so a setup failure is reported with
+	// t.Errorf, which any goroutine may call, and ends the run with no samples.
+	if err := s.SetBlockHeight(uint32(tpStartHeight)); err != nil { //nolint:gosec // bounded
+		t.Errorf("set block height: %v", err)
+
+		return nil
+	}
 
 	svc, err := s.GetPrunerService()
-	require.NoError(t, err)
+	if err != nil {
+		t.Errorf("pruner service: %v", err)
+
+		return nil
+	}
 
 	svc.Start(ctx)
 
@@ -455,7 +473,27 @@ func tpRunValidator(t *testing.T, s *Store, numWorkers int, cfg tpCfg, statPool 
 	}()
 
 	// Miners: batch-mine freshly created transactions.
-	for m := 0; m < tpMiners; m++ {
+	miners := tpMiners
+	if cfg.noMiners {
+		miners = 0
+
+		// Nothing reads the hand-off channel without miners, so drain it.
+		driverWG.Add(1)
+
+		go func() {
+			defer driverWG.Done()
+
+			for {
+				select {
+				case <-driverCtx.Done():
+					return
+				case <-mineCh:
+				}
+			}
+		}()
+	}
+
+	for m := 0; m < miners; m++ {
 		driverWG.Add(1)
 
 		go func() {
@@ -567,7 +605,11 @@ func tpRunValidator(t *testing.T, s *Store, numWorkers int, cfg tpCfg, statPool 
 		gwg.Wait()
 
 		if e := genErr.Load(); e != nil {
-			t.Fatalf("genesis create: %v", e.(error))
+			t.Errorf("genesis create: %v", e.(error))
+			cancel()
+			driverWG.Wait()
+
+			return nil
 		}
 	}
 
@@ -698,6 +740,16 @@ func tpRunValidator(t *testing.T, s *Store, numWorkers int, cfg tpCfg, statPool 
 	samples := make([]float64, 0, cfg.reps)
 
 	for r := 0; r < cfg.reps; r++ {
+		if cfg.done != nil {
+			select {
+			case <-cfg.done:
+				r = cfg.reps
+
+				continue
+			default:
+			}
+		}
+
 		start := time.Now()
 		ops := runPhase(cfg.measure)
 		elapsed := time.Since(start)
@@ -763,5 +815,385 @@ func TestThroughput_UtxosetPruned(t *testing.T) {
 
 	for _, line := range results {
 		t.Log(line)
+	}
+}
+
+// tpPreloadBlock creates n unmined transactions through the validator's path, created locked and
+// then released by the two-phase commit, as a block's transactions are before the block arrives.
+// They are distinct from every load worker's chain (byte 4 of the funding outpoint is 0xEE, the
+// workers' is 0xFF).
+func tpPreloadBlock(t *testing.T, s *Store, n int, height uint32) []chainhash.Hash {
+	t.Helper()
+
+	ctx := context.Background()
+	hashes := make([]chainhash.Hash, n)
+
+	var (
+		wg      sync.WaitGroup
+		loadErr atomic.Value
+	)
+
+	sem := make(chan struct{}, 4096)
+
+	for i := 0; i < n; i++ {
+		i := i
+		sem <- struct{}{}
+
+		wg.Add(1)
+
+		go func() {
+			defer wg.Done()
+			defer func() { <-sem }()
+
+			tx := bt.NewTx()
+			tx.Version = 1
+
+			var h [32]byte
+
+			h[0], h[1], h[2], h[3], h[4] = byte(i), byte(i>>8), byte(i>>16), byte(i>>24), 0xEE
+
+			prev, _ := chainhash.NewHash(h[:])
+			_ = tx.From(prev.String(), 0, tpP2PKHScript().String(), 100_000_000)
+			tx.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{0x00})
+			_ = tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 50_000_000)
+			tpPadOutputs(tx)
+
+			if _, err := s.Create(ctx, tx, height, utxo.WithLocked(true)); err != nil {
+				loadErr.Store(err)
+
+				return
+			}
+
+			hashes[i] = *tx.TxIDChainHash()
+		}()
+	}
+
+	wg.Wait()
+
+	if e := loadErr.Load(); e != nil {
+		t.Fatalf("preload create: %v", e.(error))
+	}
+
+	for i := 0; i < n; i += 1024 {
+		end := min(i+1024, n)
+		require.NoError(t, s.SetLocked(ctx, hashes[i:end], false))
+	}
+
+	return hashes
+}
+
+// tpMineWaits is one sampled tally of what the database's client backends were doing.
+type tpMineWaits struct {
+	mu      sync.Mutex
+	samples int
+	counts  map[string]int
+}
+
+func (w *tpMineWaits) sample(ctx context.Context, pool *pgxpool.Pool, mineApp string) {
+	rows, err := pool.Query(ctx, `
+SELECT CASE WHEN application_name = $1 THEN 'mine' ELSE 'load' END,
+       state,
+       COALESCE(wait_event_type || ':' || wait_event, 'CPU'),
+       count(*)
+  FROM pg_stat_activity
+ WHERE datname = current_database() AND backend_type = 'client backend' AND pid <> pg_backend_pid()
+   AND state <> 'idle'
+ GROUP BY 1, 2, 3`, mineApp)
+	if err != nil {
+		return
+	}
+
+	defer rows.Close()
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	w.samples++
+
+	for rows.Next() {
+		var (
+			who, state, wait string
+			c                int
+		)
+
+		if rows.Scan(&who, &state, &wait, &c) == nil {
+			w.counts[who+" "+state+" "+wait] += c
+		}
+	}
+}
+
+func (w *tpMineWaits) report(t *testing.T) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	keys := make([]string, 0, len(w.counts))
+	for k := range w.counts {
+		keys = append(keys, k)
+	}
+
+	sort.Slice(keys, func(i, j int) bool { return w.counts[keys[i]] > w.counts[keys[j]] })
+
+	for _, k := range keys {
+		mean := float64(w.counts[k]) / float64(max(w.samples, 1))
+		if mean < 0.05 {
+			continue
+		}
+
+		t.Logf("[waits] %-60s mean=%.2f", k, mean)
+	}
+}
+
+// tpServerWAL reads the server's WAL counters.
+func tpServerWAL(ctx context.Context, pool *pgxpool.Pool) (records, fpi, bytes int64) {
+	_ = pool.QueryRow(ctx, `SELECT wal_records, wal_fpi, wal_bytes::bigint FROM pg_stat_wal`).Scan(&records, &fpi, &bytes)
+
+	return records, fpi, bytes
+}
+
+// TestThroughput_MineBlockUnderLoad times marking one block mined in block validation's shape
+// (one goroutine per subtree, serial SetMinedMulti calls) while the validator's create and spend
+// path runs beside it. Skipped without UTXOSET_TEST_DSN; the knobs are the THROUGHPUT_MINE_* reads below.
+func TestThroughput_MineBlockUnderLoad(t *testing.T) {
+	if os.Getenv("UTXOSET_TEST_DSN") == "" {
+		t.Skip("throughput harness needs a real PostgreSQL: set UTXOSET_TEST_DSN")
+	}
+
+	const mineApp = "utxoset-mine"
+
+	var (
+		subtrees    = tpEnvInt("THROUGHPUT_MINE_SUBTREES", 1)
+		subtreeSize = tpEnvInt("THROUGHPUT_MINE_SUBTREE_SIZE", 1<<20)
+		batch       = tpEnvInt("THROUGHPUT_MINE_BATCH", 1024)
+		streams     = tpEnvInt("THROUGHPUT_MINE_STREAMS", 1)
+		minePool    = tpEnvInt("THROUGHPUT_MINE_POOL", 128)
+		settle      = time.Duration(tpEnvInt("THROUGHPUT_MINE_SETTLE_MS", 10000)) * time.Millisecond
+		loads       = []int{0}
+	)
+
+	if v := os.Getenv("THROUGHPUT_MINE_LOAD_WORKERS"); v != "" {
+		loads = loads[:0]
+
+		for _, part := range strings.Split(v, ",") {
+			n, err := strconv.Atoi(strings.TrimSpace(part))
+			require.NoError(t, err)
+
+			loads = append(loads, n)
+		}
+	}
+
+	dsn := tpDSN(t)
+	ctx := context.Background()
+
+	for _, workers := range loads {
+		s, stop := tpNewStore(t, dsn)
+		require.NoError(t, s.SetBlockHeight(uint32(tpStartHeight))) //nolint:gosec // bounded
+
+		statPool, err := pgxpool.New(ctx, dsn)
+		require.NoError(t, err)
+
+		_, _ = statPool.Exec(ctx, `CREATE EXTENSION IF NOT EXISTS pg_stat_statements`)
+
+		preStart := time.Now()
+		hashes := tpPreloadBlock(t, s, subtrees*subtreeSize, uint32(tpStartHeight)) //nolint:gosec // bounded
+		t.Logf("[mine] preloaded %d transactions in %s", len(hashes), time.Since(preStart).Round(time.Millisecond))
+
+		_, err = statPool.Exec(ctx, `CHECKPOINT`)
+		require.NoError(t, err)
+
+		mineURL, err := url.Parse(dsn)
+		require.NoError(t, err)
+
+		q := mineURL.Query()
+		q.Set("pool_max_conns", strconv.Itoa(minePool))
+		q.Set("application_name", mineApp)
+		mineURL.RawQuery = q.Encode()
+
+		tSettings := test.CreateBaseTestSettings(t)
+		tSettings.UtxoStore.DBTimeout = 10 * time.Minute
+		tSettings.GlobalBlockHeightRetention = tpRetention
+		tSettings.UtxoStore.BlockHeightRetentionAdjustment = 0
+
+		mineStore, err := New(ctx, ulogger.TestLogger{}, tSettings, mineURL)
+		require.NoError(t, err)
+
+		done := make(chan struct{})
+
+		var (
+			loadWG      sync.WaitGroup
+			loadSamples []float64
+		)
+
+		if workers > 0 {
+			cfg := tpDefaultCfg()
+			cfg.reps = 1 << 20
+			cfg.warmup = 3 * time.Second
+			cfg.measure = 5 * time.Second
+			cfg.done = done
+			cfg.noMiners = true
+
+			loadWG.Add(1)
+
+			go func() {
+				defer loadWG.Done()
+
+				loadSamples = tpRunValidator(t, s, workers, cfg, statPool)
+			}()
+
+			time.Sleep(settle)
+		}
+
+		height := s.GetBlockHeight()
+		require.NoError(t, mineStore.SetBlockHeight(height))
+
+		_, _ = statPool.Exec(ctx, `SELECT pg_stat_statements_reset()`)
+		r0, f0, b0 := tpServerWAL(ctx, statPool)
+
+		waits := &tpMineWaits{counts: map[string]int{}}
+		sampCtx, sampStop := context.WithCancel(ctx)
+
+		var sampWG sync.WaitGroup
+
+		sampWG.Add(1)
+
+		go func() {
+			defer sampWG.Done()
+
+			tk := time.NewTicker(200 * time.Millisecond)
+			defer tk.Stop()
+
+			for {
+				select {
+				case <-sampCtx.Done():
+					return
+				case <-tk.C:
+					waits.sample(sampCtx, statPool, mineApp)
+				}
+			}
+		}()
+
+		var (
+			latMu   sync.Mutex
+			lat     []time.Duration
+			gaps    atomic.Int64
+			mineErr atomic.Value
+			mineWG  sync.WaitGroup
+		)
+
+		mineStart := time.Now()
+
+		for job := 0; job < subtrees*streams; job++ {
+			st, k := job/streams, job%streams
+
+			mineWG.Add(1)
+
+			go func() {
+				defer mineWG.Done()
+
+				info := utxo.MinedBlockInfo{BlockID: 2, BlockHeight: height, SubtreeIdx: st, OnLongestChain: true}
+				each := (subtreeSize + streams - 1) / streams
+				hi := min(st*subtreeSize+(k+1)*each, (st+1)*subtreeSize)
+				lo := min(st*subtreeSize+k*each, hi) // the last streams can be empty when streams does not divide the subtree
+				part := hashes[lo:hi]
+				local := make([]time.Duration, 0, len(part)/batch+1)
+				buf := make([]*chainhash.Hash, 0, batch)
+
+				for i := 0; i < len(part); i += batch {
+					buf = buf[:0]
+					for j := i; j < min(i+batch, len(part)); j++ {
+						buf = append(buf, &part[j])
+					}
+
+					c0 := time.Now()
+
+					out, err := mineStore.SetMinedMulti(ctx, buf, info)
+					if err != nil {
+						mineErr.Store(err)
+
+						return
+					}
+
+					local = append(local, time.Since(c0))
+
+					for _, h := range buf {
+						if !slices.Contains(out[*h], info.BlockID) {
+							gaps.Add(1)
+						}
+					}
+				}
+
+				latMu.Lock()
+				lat = append(lat, local...)
+				latMu.Unlock()
+			}()
+		}
+
+		mineWG.Wait()
+
+		mineDur := time.Since(mineStart)
+
+		sampStop()
+		sampWG.Wait()
+
+		r1, f1, b1 := tpServerWAL(ctx, statPool)
+
+		close(done)
+		loadWG.Wait()
+
+		if e := mineErr.Load(); e != nil {
+			t.Fatalf("mine: %v", e.(error))
+		}
+
+		sort.Slice(lat, func(i, j int) bool { return lat[i] < lat[j] })
+
+		pct := func(p float64) time.Duration {
+			if len(lat) == 0 {
+				return 0
+			}
+
+			return lat[min(int(p*float64(len(lat))), len(lat)-1)]
+		}
+
+		ld := tpSummarize(loadSamples)
+		n := float64(len(hashes))
+
+		t.Logf("[mine] load_workers=%d load_tps_median=%.0f subtrees=%d streams=%d subtree_size=%d batch=%d calls=%d wall=%s per_million=%s call_p50=%s p90=%s p99=%s max=%s gaps=%d",
+			workers, ld.median, subtrees, streams, subtreeSize, batch, len(lat), mineDur.Round(time.Millisecond),
+			time.Duration(float64(mineDur)/n*1e6).Round(time.Millisecond),
+			pct(0.5).Round(time.Microsecond), pct(0.9).Round(time.Microsecond), pct(0.99).Round(time.Microsecond), pct(1).Round(time.Microsecond), gaps.Load())
+		t.Logf("[mine-wal] server-wide over the mine window: records=%d fpi=%d bytes=%d records_per_mined_tx=%.2f",
+			r1-r0, f1-f0, b1-b0, float64(r1-r0)/n)
+
+		waits.report(t)
+
+		rows, err := statPool.Query(ctx, `
+SELECT calls, round(total_exec_time)::bigint, round(mean_exec_time::numeric, 3)::float8, rows,
+       wal_records, wal_fpi, shared_blks_hit, shared_blks_read, shared_blks_dirtied,
+       left(regexp_replace(query, '\s+', ' ', 'g'), 120)
+  FROM pg_stat_statements
+ WHERE dbid = (SELECT oid FROM pg_database WHERE datname = current_database())
+ ORDER BY total_exec_time DESC LIMIT 30`)
+		if err == nil {
+			for rows.Next() {
+				var (
+					calls, totalMS, nrows, walRec, walFPI, hit, read, dirtied int64
+					meanMS                                                    float64
+					query                                                     string
+				)
+
+				if rows.Scan(&calls, &totalMS, &meanMS, &nrows, &walRec, &walFPI, &hit, &read, &dirtied, &query) == nil {
+					t.Logf("[stmt] calls=%-7d total_ms=%-8d mean_ms=%-8.3f rows=%-9d wal_rec=%-9d fpi=%-7d hit=%-10d read=%-8d dirtied=%-8d %s",
+						calls, totalMS, meanMS, nrows, walRec, walFPI, hit, read, dirtied, query)
+				}
+			}
+
+			rows.Close()
+		} else {
+			t.Logf("[stmt] pg_stat_statements unavailable: %v", err)
+		}
+
+		_ = mineStore.Close(ctx)
+
+		statPool.Close()
+		stop()
 	}
 }

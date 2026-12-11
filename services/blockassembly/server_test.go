@@ -3603,13 +3603,18 @@ type queuedRequest struct {
 // startQueueListener is a server whose Init, with blockassembly_storedPrefixTemplate on, made the
 // store queue and started its listener. The queue limit is 0 MB: one request is admitted at a time
 // (a request larger than the limit is admitted when nothing is held), so Held is at most one
-// request's bytes.
-func startQueueListener(t *testing.T) (*BlockAssembly, *subtreeprocessor.StoreQueue, *storePipeline) {
+// request's bytes. A test that passes tune, which runs after these settings, owns what its changes
+// (a higher StoreQueueMaxMB, say) do to that.
+func startQueueListener(t *testing.T, tune ...func(*settings.Settings)) (*BlockAssembly, *subtreeprocessor.StoreQueue, *storePipeline) {
 	t.Helper()
 
 	server, _ := setupServerWithSettings(t, func(s *settings.Settings) {
 		s.BlockAssembly.StoredPrefixTemplate = true
 		s.BlockAssembly.StoreQueueMaxMB = 0
+
+		for _, f := range tune {
+			f(s)
+		}
 	})
 	require.NotNil(t, server.storeQueue, "Init makes the queue when the flag is on")
 
@@ -3809,28 +3814,12 @@ func TestStoreQueueListener_ADroppedRequestLeavesNoGapInTheNotifications(t *test
 // a worker comes to it: the worker cancels it, never writes it, and the in-order sender announces the
 // request after it.
 func TestStoreQueueListener_AStaleRequestIsCancelledAtTakeAndTheNextOneIsAnnounced(t *testing.T) {
-	server, _ := setupServerWithSettings(t, func(s *settings.Settings) {
-		s.BlockAssembly.StoredPrefixTemplate = true
+	server, q, p := startQueueListener(t, func(s *settings.Settings) {
 		s.BlockAssembly.StoreQueueMaxMB = 1024
 		// 2 workers (meta stage plus writer stage), both held by the requests below
 		s.BlockAssembly.SubtreeStorageMetaWorkers = 1
 		s.BlockAssembly.SubtreeStorageWriters = 1
 	})
-	q := server.storeQueue
-	require.NotNil(t, q)
-
-	p := &storePipeline{announced: make(chan chainhash.Hash, 64)}
-	client := &blockchain.Mock{}
-	client.On("IsFSMCurrentState", mock.Anything, mock.Anything).Return(true, nil)
-	client.On("SendNotification", mock.Anything, mock.Anything).
-		Run(func(args mock.Arguments) {
-			n, _ := args.Get(1).(*blockchain.Notification)
-			p.announced <- chainhash.Hash(n.Hash)
-		}).
-		Return(nil)
-	server.blockchainClient = client
-	setForTest(t, &subtreeRetryBackoffUnit, time.Millisecond)
-	setForTest(t, &metaBuildBackoff, time.Millisecond)
 
 	fault := blobfault.New(server.subtreeStore)
 	release := make(chan struct{})
@@ -4121,47 +4110,65 @@ func storeStep(t *testing.T, step string) storeStepSample {
 }
 
 func TestStoreSubtreeData_TimesEachStoreStep(t *testing.T) {
-	server, store, subtree, txMap := setup(t)
-
-	fault := blobfault.New(store)
-	release := make(chan struct{})
-	entered := make(chan struct{}, 2)
-	fault.OnSet(subtree.RootHash()[:], fileformat.FileTypeSubtree, blobfault.Rule{Block: release, Entered: entered})
-	fault.OnSet(subtree.RootHash()[:], fileformat.FileTypeSubtreeMeta, blobfault.Rule{Block: release, Entered: entered})
-	server.subtreeStore = fault
-
-	steps := []string{"meta_build", "meta_write", "subtree_write"}
-	before := make(map[string]storeStepSample, len(steps))
-
-	for _, step := range steps {
-		before[step] = storeStep(t, step)
+	tests := []struct {
+		name      string
+		failTimes int
+	}{
+		{name: "writes that succeed"},
+		{name: "writes that fail go to the retry path and are still observed", failTimes: 1},
 	}
 
-	subtreeDone, allDone, err := server.storeSubtreeData(t.Context(), subtreeprocessor.NewSubtreeRequest{
-		Subtree:     subtree,
-		ParentTxMap: txMap,
-	}, make(chan *subtreeRetrySend, 10))
-	require.NoError(t, err)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server, store, subtree, txMap := setup(t)
 
-	<-entered
-	<-entered
-	time.Sleep(200 * time.Millisecond)
-	close(release)
+			fault := blobfault.New(store)
+			release := make(chan struct{})
+			entered := make(chan struct{}, 2)
+			rule := blobfault.Rule{FailTimes: tt.failTimes, Block: release, Entered: entered}
+			fault.OnSet(subtree.RootHash()[:], fileformat.FileTypeSubtree, rule)
+			fault.OnSet(subtree.RootHash()[:], fileformat.FileTypeSubtreeMeta, rule)
+			server.subtreeStore = fault
 
-	require.True(t, <-subtreeDone)
-	<-allDone
+			steps := []string{"meta_build", "meta_write", "subtree_write"}
+			before := make(map[string]storeStepSample, len(steps))
 
-	for _, step := range steps {
-		// At least: the histogram is process-global, so a late store of another test may add one.
-		require.GreaterOrEqual(t, storeStep(t, step).count, before[step].count+1, "%s is observed by the store", step)
+			for _, step := range steps {
+				before[step] = storeStep(t, step)
+			}
+
+			retryChan := make(chan *subtreeRetrySend, 10)
+
+			subtreeDone, allDone, err := server.storeSubtreeData(t.Context(), subtreeprocessor.NewSubtreeRequest{
+				Subtree:     subtree,
+				ParentTxMap: txMap,
+			}, retryChan)
+			require.NoError(t, err)
+
+			<-entered
+			<-entered
+			time.Sleep(200 * time.Millisecond)
+			close(release)
+
+			require.Equal(t, tt.failTimes == 0, <-subtreeDone)
+			<-allDone
+
+			// each failed write (subtree, meta) is handed to the retry path, a good one is not
+			require.Len(t, retryChan, 2*tt.failTimes)
+
+			for _, step := range steps {
+				// At least: the histogram is process-global, so a late store of another test may add one.
+				require.GreaterOrEqual(t, storeStep(t, step).count, before[step].count+1, "%s is observed by the store", step)
+			}
+
+			require.GreaterOrEqual(t, storeStep(t, "subtree_write").sum-before["subtree_write"].sum, 0.2,
+				"the subtree write time includes the time the write was blocked")
+			require.GreaterOrEqual(t, storeStep(t, "meta_write").sum-before["meta_write"].sum, 0.2,
+				"the meta write time includes the time the write was blocked")
+			require.Greater(t, storeStep(t, "meta_build").sum-before["meta_build"].sum, 0.0,
+				"the meta build time is observed, not zero")
+		})
 	}
-
-	require.GreaterOrEqual(t, storeStep(t, "subtree_write").sum-before["subtree_write"].sum, 0.2,
-		"the subtree write time includes the time the write was blocked")
-	require.GreaterOrEqual(t, storeStep(t, "meta_write").sum-before["meta_write"].sum, 0.2,
-		"the meta write time includes the time the write was blocked")
-	require.Greater(t, storeStep(t, "meta_build").sum-before["meta_build"].sum, 0.0,
-		"the meta build time is observed, not zero")
 }
 
 // A meta build that fails stores no meta, so it adds no meta_build sample.

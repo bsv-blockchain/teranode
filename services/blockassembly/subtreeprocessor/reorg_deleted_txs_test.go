@@ -1899,7 +1899,9 @@ func TestReorgGivesBackTheLanePositionsTheRowsList(t *testing.T) {
 		create, back, forward settings.LaneMigration
 		blockID               uint32
 		apply                 bool
-		before, after         []uint64
+		// oldCoinbase, when set, is the position of a coinbase record stored before the coinbase lane.
+		oldCoinbase   uint64
+		before, after []uint64
 	}{
 		{name: "shadow", create: shadow, back: shadow, forward: shadow, blockID: 42,
 			before: []uint64{cb, lane.Pack(3, 1), lane.Pack(3, 2)}, after: []uint64{cb, lane.Pack(3, 1), lane.Pack(3, 2)}},
@@ -1913,6 +1915,9 @@ func TestReorgGivesBackTheLanePositionsTheRowsList(t *testing.T) {
 			before: []uint64{none, none, none}, after: []uint64{cb, lane.Pack(3, 1), lane.Pack(3, 2)}},
 		{name: "saved at shadow, moved forward at off", create: shadow, back: shadow, forward: off, blockID: 42,
 			before: []uint64{cb, lane.Pack(3, 1), lane.Pack(3, 2)}, after: []uint64{none, none, none}},
+		{name: "a coinbase stored before the coinbase lane keeps its position until a reorg recreates it", create: shadow, back: shadow, forward: shadow, blockID: 42,
+			oldCoinbase: lane.Pack(3, 900),
+			before:      []uint64{lane.Pack(3, 900), lane.Pack(3, 1), lane.Pack(3, 2)}, after: []uint64{cb, lane.Pack(3, 1), lane.Pack(3, 2)}},
 	}
 
 	for _, store := range reorgLaneStores(t) {
@@ -1956,6 +1961,13 @@ func TestReorgGivesBackTheLanePositionsTheRowsList(t *testing.T) {
 				}
 
 				setMode(c.create)
+
+				if c.oldCoinbase != lane.None {
+					_, _, err := stp.utxoStore.SpendAndCreate(ctx, block.CoinbaseTx, block.Height, utxostore.WithCreateOnly(),
+						utxostore.WithMinedBlockInfo(utxostore.MinedBlockInfo{BlockID: block.ID, BlockHeight: block.Height}),
+						utxostore.WithCaller(utxostore.CallerBlockAssembly), utxostore.WithLanePosition(c.oldCoinbase))
+					require.NoError(t, err)
+				}
 
 				first, second := createCoinbaseChain(t, ctx, stp, block)
 				txs = append(txs, first, second)

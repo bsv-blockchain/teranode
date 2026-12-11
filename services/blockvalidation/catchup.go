@@ -416,8 +416,8 @@ func (u *Server) catchup(ctx context.Context, blockUpTo *model.Block, peerID, ba
 		return err
 	}
 
-	// Step 9.6: If a fork was detected, reset mined_set on the local blocks it replaces, for
-	// transaction state consistency. This runs only once every check on the offered chain has
+	// Step 9.6: If a fork can replace our tip, reset mined_set on the local blocks it replaces,
+	// for transaction state consistency. This runs only once every check on the offered chain has
 	// passed (fork depth, secret mining, linkage, checkpoints, difficulty), immediately before the
 	// blocks are fetched. Run any earlier, and a peer offering a fork that a later check rejects
 	// would un-stamp this node's own still-canonical txs for no reorg (issue #1145).
@@ -438,11 +438,31 @@ func (u *Server) catchup(ctx context.Context, blockUpTo *model.Block, peerID, ba
 }
 
 // clearMinedSetOnForkedBlocks clears mined_set on the local blocks above the common ancestor and
-// sends a BlockMinedUnset notification for each, ahead of the reorg that fetchAndValidateBlocks
-// applies. It does nothing when the offered chain does not fork our own. Failures are logged, not
-// returned, as they were when this ran inline as step 5.5.
+// sends a BlockMinedUnset notification for each, ahead of a possible reorg in
+// fetchAndValidateBlocks. It does nothing when the offered chain does not fork our own, or a
+// checkpoint-truncated prefix weighed from the ancestor's stored chain work has no more work than
+// our tip. Failures are logged, not returned, as they were when this ran inline as step 5.5.
 func (u *Server) clearMinedSetOnForkedBlocks(ctx context.Context, catchupCtx *CatchupContext) {
 	if catchupCtx.forkDepth == 0 {
+		return
+	}
+
+	// A checkpoint-ended window can stop before the announced target. Its genuine
+	// checkpoint does not prove that this prefix can replace a tip with at least as much
+	// work (the store keeps the block stored first on a tie), so leave the selected
+	// chain's mined status intact while fetching the side chain. An ancestor without
+	// stored chain work would understate the prefix's work, so it clears as before.
+	if catchupCtx.headersFetchResult != nil && catchupCtx.headersFetchResult.EndsOnCheckpoint &&
+		catchupCtx.commonAncestorMeta != nil && len(catchupCtx.commonAncestorMeta.ChainWork) == 0 {
+		u.logger.Warnf("[catchup][%s] Common ancestor at height %d has no stored chain work, so the checkpoint window cannot be weighed against our tip: clearing mined_set as for any fork",
+			catchupCtx.blockUpTo.Hash().String(), catchupCtx.commonAncestorMeta.Height)
+	}
+
+	if catchupCtx.headersFetchResult != nil && catchupCtx.headersFetchResult.EndsOnCheckpoint &&
+		catchupCtx.bestBlockMeta != nil && catchupCtx.commonAncestorMeta != nil &&
+		len(catchupCtx.commonAncestorMeta.ChainWork) > 0 &&
+		offeredChainWork(catchupCtx.commonAncestorMeta, offeredHeadersAfterAncestor(catchupCtx)).Cmp(
+			new(big.Int).SetBytes(catchupCtx.bestBlockMeta.ChainWork)) <= 0 {
 		return
 	}
 
@@ -816,6 +836,14 @@ func (u *Server) releaseCatchupLock(ctx *CatchupContext, err *error) {
 			// Our own header cap cut a list that starts at our locator, with every header one we
 			// hold (handleExhaustedAncestorWalk). Matched by its data marker, like the case above.
 			errorType = "local_header_cap"
+			isPeerError = false
+		case !isLocalCatchupFault(*err) && isInheritedInvalidError(*err):
+			// The block is invalid only because this node holds its parent invalid. The serving
+			// peer delivered an honest descendant of a block we condemned, so it is not reported
+			// malicious and no peer-error text is stored. processCatchupChItem still records a
+			// generic catch-up failure for it (reportCatchupFailureForError) and rotates away from
+			// the peer. Must precede the consensus case below, which reports malicious.
+			errorType = "inherited_invalid"
 			isPeerError = false
 		case !isLocalCatchupFault(*err) && (errors.Is(*err, errors.ErrBlockInvalid) || errors.Is(*err, errors.ErrTxInvalid)):
 			// Gated on the same predicate validateBlocksOnChannel and
@@ -1283,7 +1311,7 @@ func (u *Server) findCommonAncestor(ctx context.Context, catchupCtx *CatchupCont
 	// Block validation relies on catchup aborting here for the invalid block's descendants.
 	for i := commonAncestorIndex; i < len(storedMetas); i++ {
 		if storedMetas[i].Invalid {
-			return errors.NewBlockInvalidError("[catchup][%s] offered block %s at height %d (common ancestor %s) is marked invalid, not catching up", catchupCtx.blockUpTo.Hash().String(), peerHeaders[i].Hash().String(), storedMetas[i].Height, commonAncestorHash.String())
+			return invalidStoredHeaderError(catchupCtx, peerHeaders[i:], storedMetas[i].Height, commonAncestorHash)
 		}
 	}
 
@@ -1331,7 +1359,7 @@ func (u *Server) findCommonAncestor(ctx context.Context, catchupCtx *CatchupCont
 // and returns a BlockInvalidError for the first one stored marked invalid. A failed lookup is our
 // own fault, so it is a ServiceError, which the caller retries without charging the peer.
 func (u *Server) rejectInvalidStoredHeader(ctx context.Context, catchupCtx *CatchupContext, headers []*model.BlockHeader, commonAncestorHash *chainhash.Hash) error {
-	for _, header := range headers {
+	for i, header := range headers {
 		_, meta, err := u.blockchainClient.GetBlockHeader(ctx, header.Hash())
 		if err != nil {
 			if errors.Is(err, errors.ErrBlockNotFound) {
@@ -1342,11 +1370,43 @@ func (u *Server) rejectInvalidStoredHeader(ctx context.Context, catchupCtx *Catc
 		}
 
 		if meta.Invalid {
-			return errors.NewBlockInvalidError("[catchup][%s] offered block %s at height %d (common ancestor %s) is marked invalid, not catching up", catchupCtx.blockUpTo.Hash().String(), header.Hash().String(), meta.Height, commonAncestorHash.String())
+			return invalidStoredHeaderError(catchupCtx, headers[i:], meta.Height, commonAncestorHash)
 		}
 	}
 
 	return nil
+}
+
+// invalidStoredHeaderError is the abort for an offered header this node stores as invalid. offered
+// starts at that header. The verdict is marked inherited only when the served headers prove the
+// announced block descends from it: they link from the invalid header, one chain, up to the
+// announced block. A short reply that stops before the announced block, or one with a break,
+// proves nothing, so the peer stays chargeable. The same holds when the invalid header is the
+// announced block itself.
+func invalidStoredHeaderError(catchupCtx *CatchupContext, offered []*model.BlockHeader, height uint32, commonAncestorHash *chainhash.Hash) error {
+	err := errors.NewBlockInvalidError("[catchup][%s] offered block %s at height %d (common ancestor %s) is marked invalid, not catching up", catchupCtx.blockUpTo.Hash().String(), offered[0].Hash().String(), height, commonAncestorHash.String())
+
+	if !headersReachBlock(offered, catchupCtx.blockUpTo.Hash()) {
+		return err
+	}
+
+	return markInheritedInvalid(err)
+}
+
+// headersReachBlock reports whether target is a strict descendant of headers[0] along headers: the
+// headers link one chain from headers[0] and target is one of them after the first.
+func headersReachBlock(headers []*model.BlockHeader, target *chainhash.Hash) bool {
+	for i := 1; i < len(headers); i++ {
+		if !headers[i].HashPrevBlock.IsEqual(headers[i-1].Hash()) {
+			return false
+		}
+
+		if headers[i].Hash().IsEqual(target) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // lastOnCurrentChain returns the index of the last header in the stored prefix of peerHeaders
@@ -1593,6 +1653,12 @@ func (u *Server) validateStoredTargetBelowCheckpoint(ctx context.Context, catchu
 //   - error: If secret mining is detected
 func (u *Server) checkSecretMining(ctx context.Context, catchupCtx *CatchupContext) error {
 	u.logger.Debugf("[catchup][%s] Step 4: Checking for secret mining", catchupCtx.blockUpTo.Hash().String())
+
+	// A window that ends on the next hardcoded checkpoint offers the chain consensus requires up to
+	// that height, so a prefix of it no heavier than ours is not a withheld chain.
+	if catchupCtx.headersFetchResult != nil && catchupCtx.headersFetchResult.EndsOnCheckpoint {
+		return nil
+	}
 
 	// The headers the peer offers beyond the common ancestor form the candidate chain
 	// whose cumulative work we weigh against our local chain. Not yet filtered at this
@@ -2751,10 +2817,8 @@ func (u *Server) validateBlocksOnChannel(validateBlocksChan chan blockForValidat
 func (u *Server) tryQuickValidation(ctx context.Context, block *model.Block, catchupCtx *CatchupContext, peerID, baseURL string, writeJobsChan chan<- *SubtreeWriteJob, fetchFreshlyWritten map[chainhash.Hash]map[fileformat.FileType]struct{}) (bool, error) {
 	// Determine if this specific block can use quick validation
 	// A block can use quick validation if it's at or below the highest verified checkpoint height
-	canUseQuickValidation := catchupCtx.useQuickValidation && block.Height <= catchupCtx.highestCheckpointHeight
-
 	// If block is not eligible for quick validation, use normal validation
-	if !canUseQuickValidation {
+	if !catchupCtx.quickValidates(block.Height) {
 		// A ServiceError, not a ProcessingError: the window holds no verified checkpoint above this
 		// block, which an honest peer that is still syncing, or a blockUpTo below the next
 		// checkpoint, also produces. The terminal handler scores a ServiceError as a local fault
@@ -2768,6 +2832,13 @@ func (u *Server) tryQuickValidation(ctx context.Context, block *model.Block, cat
 	}
 
 	return u.runQuickValidation(ctx, block, catchupCtx, peerID, baseURL, writeJobsChan, fetchFreshlyWritten)
+}
+
+// quickValidates reports whether catch-up quick validates the block at height in this window: this
+// run verified a checkpoint at or above it. model.CatchupWindow sizes a window below the hardcoded
+// checkpoint to end at the next one; a peer chain short of it, or a peer that does not start at our locator, can leave none verified.
+func (c *CatchupContext) quickValidates(height uint32) bool {
+	return c.useQuickValidation && height <= c.highestCheckpointHeight
 }
 
 // canFinishStartedQuickValidation reports whether the store refused block's full validation because

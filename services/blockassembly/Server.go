@@ -1031,7 +1031,12 @@ func (ba *BlockAssembly) storeSubtreeMetaWithRetry(ctx context.Context, subtreeR
 		if errors.Is(err, errors.ErrBlobAlreadyExists) {
 			ba.logger.Debugf("[BlockAssembly:Init][%s] subtreeRetryChan: subtree meta already exists, updating DeleteAtHeight", subtreeRetry.subtreeHash.String())
 			if dahErr := ba.subtreeStore.SetDAH(ctx, subtreeRetry.subtreeHash[:], fileformat.FileTypeSubtreeMeta, dah); dahErr != nil {
-				ba.logger.Debugf("[BlockAssembly:Init][%s] subtreeRetryChan: could not update subtree meta DAH (meta may not exist): %s", subtreeRetry.subtreeHash.String(), dahErr)
+				// a guard for stores whose Set does not refresh the DAH of an existing file (the file store already scheduled it): a failed update is not stored, retried like a failed write
+				ba.logger.Errorf("[BlockAssembly:Init][%s] subtreeRetryChan: failed to update subtree meta DAH: %s", subtreeRetry.subtreeHash.String(), dahErr)
+				subtreeRetry.lastErr = dahErr
+				ba.handleRetryLogic(ctx, subtreeRetry, subtreeRetryChan, "subtree meta DAH update")
+
+				return dahErr
 			}
 
 			// an existing meta is a stored meta
@@ -1410,8 +1415,29 @@ func (ba *BlockAssembly) storeSubtreeMeta(ctx context.Context, subtreeRequest su
 
 	if err != nil {
 		if errors.Is(err, errors.ErrBlobAlreadyExists) {
-			ba.logger.Debugf("[BlockAssembly:storeSubtreeData][%s] subtree meta already exists", subtree.RootHash().String())
-			outcome.metaStored()
+			ba.logger.Debugf("[BlockAssembly:storeSubtreeData][%s] subtree meta already exists, updating DeleteAtHeight", subtree.RootHash().String())
+
+			dahErr := ba.setDAHStaged(ctx, writeStage, subtree.RootHash()[:], fileformat.FileTypeSubtreeMeta, dah)
+
+			switch {
+			case dahErr == nil:
+				outcome.metaStored()
+			case ctx.Err() != nil:
+				// a shutdown cut the update short: no store failure
+				outcome.cancel(ctx.Err())
+			default:
+				// a guard for stores whose Set does not refresh the DAH of an existing file (the file store already scheduled it): a failed update is not stored, and the retry meets the existing meta and updates it again
+				ba.logger.Errorf("[BlockAssembly:storeSubtreeData][%s] failed to update subtree meta DAH: %s", subtree.RootHash().String(), dahErr)
+				outcome.toRetry()
+				ba.sendRetry(ctx, subtreeRetryChan, &subtreeRetrySend{
+					subtreeHash:      *subtree.RootHash(),
+					subtreeMetaBytes: subtreeMetaBytes,
+					retries:          0,
+					outcome:          outcome,
+					silent:           true, // the subtree was announced when its own write succeeded
+					lastErr:          dahErr,
+				})
+			}
 		} else {
 			ba.logger.Errorf("[BlockAssembly:storeSubtreeData][%s] failed to store subtree meta: %s", subtree.RootHash().String(), err)
 			outcome.toRetry()
@@ -1517,6 +1543,7 @@ func (ba *BlockAssembly) storeSubtreeData(ctx context.Context, subtreeRequest su
 	// The typed result of this request, posted to subtreeRequest.Result once its store is settled
 	metaApplicable := subtreeRequest.ParentTxMap != nil && ba.settings.BlockAssembly.StoreTxInpointsForSubtreeMeta
 	outcome := newSubtreeStoreOutcome(subtreeRequest, metaApplicable, ba.lateAnnounce)
+	outcome.logger = ba.logger
 	if ba.storedSet != nil {
 		outcome.track(ba.storedSet, *subtree.RootHash())
 	}
@@ -1543,6 +1570,8 @@ func (ba *BlockAssembly) storeSubtreeData(ctx context.Context, subtreeRequest su
 
 			return nil, nil, err
 		}
+		var metaDAHErr error // an existing meta whose DAH could not be updated is not reported as stored
+
 		if err := ba.setDAHStaged(ctx, writeStage, subtree.RootHash()[:], fileformat.FileTypeSubtreeMeta, dah); err != nil {
 			if ctx.Err() != nil {
 				// a shutdown cut the meta's update short: it is not known to be kept
@@ -1553,6 +1582,7 @@ func (ba *BlockAssembly) storeSubtreeData(ctx context.Context, subtreeRequest su
 			}
 
 			ba.logger.Debugf("[BlockAssembly:storeSubtreeData][%s] could not update subtree meta DAH (meta may not exist): %s", subtree.RootHash().String(), err)
+			metaDAHErr = err
 		}
 		if lanes {
 			ba.keepExistingSubtreeLaneBitmaps(ctx, *subtree.RootHash(), height, dah)
@@ -1566,20 +1596,35 @@ func (ba *BlockAssembly) storeSubtreeData(ctx context.Context, subtreeRequest su
 			// set needs it: a subtree whose file landed and whose meta failed is sent again by the
 			// processor and would never reach the set otherwise. The build runs here, before the
 			// caller is answered, so every waiter on ErrChan or Result waits for it: a fork reorg's
-			// store pass waits for every chained subtree, and right after the forward steps a meta is
+			// store pass waits for the subtrees it awaits (every chained subtree, or the first K0 when the cut
+			// and blockassembly_reorgAwaitedSubtrees are on), and right after the forward steps a meta is
 			// often still in flight, so the reorg can build it a second time here, and a failed write
 			// can block on a full subtreeRetryChan. The processor's re-send does not wait, and reads
 			// the live maps like every first-write meta build. A reset that clears them supersedes the
 			// request, and the build then ends as cancelled, not failed. It also delays the ordered
-			// announcements behind this request by one meta build; only a re-send, which does not
-			// announce, or a rare late send finds a subtree without its meta.
+			// announcements behind this request by one meta build; only a re-send, which announces only when
+			// an earlier announcement was lost, or a rare late send finds a subtree without its meta.
 			if subtreeRequest.Result == nil && ba.storedSet == nil {
 				outcome.metaAbsent()
 			} else if metaExists, existsErr := ba.subtreeStore.Exists(ctx, subtree.RootHash()[:], fileformat.FileTypeSubtreeMeta); existsErr != nil {
 				ba.logger.Warnf("[BlockAssembly:storeSubtreeData][%s] could not check the subtree meta: %s", subtree.RootHash().String(), existsErr)
 				outcome.fail(errors.NewStorageError("[BlockAssembly:storeSubtreeData][%s] could not check the subtree meta", subtree.RootHash().String(), existsErr))
 			} else if metaExists {
-				outcome.metaStored()
+				// the first update may have found no meta that a concurrent request wrote since, or failed
+				// once: the meta is stored once an update of its DAH has landed
+				if metaDAHErr != nil {
+					metaDAHErr = ba.setDAHStaged(ctx, writeStage, subtree.RootHash()[:], fileformat.FileTypeSubtreeMeta, dah)
+				}
+
+				switch {
+				case metaDAHErr == nil:
+					outcome.metaStored()
+				case ctx.Err() != nil:
+					outcome.cancel(ctx.Err())
+				default:
+					ba.logger.Errorf("[BlockAssembly:storeSubtreeData][%s] failed to update subtree meta DAH of an existing meta: %s", subtree.RootHash().String(), metaDAHErr)
+					outcome.fail(errors.NewStorageError("[BlockAssembly:storeSubtreeData][%s] could not update the subtree meta DAH", subtree.RootHash().String(), metaDAHErr))
+				}
 			} else if ba.storedSet != nil {
 				ba.storeSubtreeMeta(ctx, subtreeRequest, dah, outcome, subtreeRetryChan)
 			} else {

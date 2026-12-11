@@ -53,7 +53,8 @@ const (
 	KindNoRows = "no_rows"
 	// KindNotLoaded: the index cannot judge the check. The block today names is outside what the
 	// index loaded or has been forgotten, a height names a fork block whose rows are gone, the
-	// chain's older ancestry is not held, or the duplicate check cannot place the earlier copy.
+	// chain's older ancestry is not held, the duplicate check cannot place the earlier copy, or a row
+	// spilled past the index's budget was not in memory (its read queued or failed) (via unread).
 	// Counted whether or not today says mined. Not a disagreement.
 	KindNotLoaded = "not_loaded"
 	// KindNotReady: the index had not loaded the chain to judge against yet.
@@ -165,59 +166,69 @@ func (r *Reader) CompareHeight(reader string, hash chainhash.Hash, pos uint64, t
 	}
 
 	a := r.lookup(s.Main(), pos)
-	kind := r.minedPendingKind(classifyHeight(s, pos, a, todayMined, todayHeight), a)
-	count(reader, kind, a.Via)
+	kind, via := classifyHeight(s, pos, a, todayMined, todayHeight)
+	kind = r.minedPendingKind(kind, a)
+	count(reader, kind, via)
 
 	if isDisagreement(kind) {
 		r.disagree.log(r, reader, kind, hash, pos, a, s, "height", todayMined, todayHeight, nil)
 	}
 }
 
-func classifyHeight(s *lane.IndexSnapshot, pos uint64, a lane.Answer, todayMined bool, todayHeight uint32) string {
+// classifyHeight returns the kind and the via to count it with: a's, or ViaUnread when a fork row the
+// comparison needed was not in memory (its read queued or failed).
+func classifyHeight(s *lane.IndexSnapshot, pos uint64, a lane.Answer, todayMined bool, todayHeight uint32) (string, lane.Via) {
+	if a.Via == lane.ViaUnread {
+		return KindNotLoaded, a.Via
+	}
+
 	if !todayMined {
 		if a.Mined {
-			return KindLanesOnly
+			return KindLanesOnly, a.Via
 		}
 
-		return KindAgree
+		return KindAgree, a.Via
 	}
 
 	if a.Via == lane.ViaRow && a.Height == todayHeight {
-		return KindAgree
+		return KindAgree, a.Via
 	}
 
 	// The height alone does not name a block: a fork block at it may be the one today means.
-	if s.TakenOffMain(pos, todayHeight) {
-		return KindOffChain
+	switch offMain, judged := s.TakenOffMain(pos, todayHeight); {
+	case offMain:
+		return KindOffChain, a.Via
+	case !judged:
+		return KindNotLoaded, lane.ViaUnread
 	}
 
 	// A fork block at that height the index cannot judge, one forgotten, such as a reorg's loser
 	// the floors have passed, or one with no rows, may be the one today means.
 	if s.ForkAt(todayHeight) && (a.Via != lane.ViaFloor || todayHeight > s.AnchorHeight()) {
-		return KindNotLoaded
+		return KindNotLoaded, a.Via
 	}
 
 	switch a.Via {
 	case lane.ViaRow:
-		return KindDifferentBlock
+		return KindDifferentBlock, a.Via
 	case lane.ViaFloor:
 		if todayHeight <= s.AnchorHeight() {
-			return KindAgree
+			return KindAgree, a.Via
 		}
 
-		return KindDifferentBlock
+		return KindDifferentBlock, a.Via
 	}
 
 	id, ok := s.MainBlockAt(todayHeight)
 	if !ok {
-		return KindNotLoaded
+		return KindNotLoaded, a.Via
 	}
 
 	if state, _ := s.Block(id); state == lane.BlockNoRows {
-		return KindNoRows
+		return KindNoRows, a.Via
 	}
 
-	return KindTodayOnly
+	return KindTodayOnly, a.Via
 }
 
 // CompareBlocks compares the lanes answer for a transaction on chain v with today's answer given
@@ -255,6 +266,10 @@ func (r *Reader) compareBlocks(reader string, v *lane.ChainView, noView string, 
 }
 
 func classifyBlocks(v *lane.ChainView, a lane.Answer, todayBlockIDs []uint32) string {
+	if a.Via == lane.ViaUnread {
+		return KindNotLoaded
+	}
+
 	if a.Via == lane.ViaRow && a.Seeded && seederStandIn(todayBlockIDs) {
 		return KindSeeded
 	}
@@ -396,8 +411,14 @@ func (r *Reader) compareDuplicates(v *lane.ChainView, noView string, hash chainh
 		return
 	}
 
-	byRow, byFloor, hasRows := v.TakenBefore(blockID)
+	byRow, byFloor, hasRows, judged := v.TakenBefore(blockID)
 	taken := byRow + byFloor
+
+	if !judged {
+		count(ReaderBlockDuplicate, KindNotLoaded, lane.ViaUnread)
+
+		return
+	}
 
 	// A block already folded into the floors, as setMined's backlog can reach during catch-up,
 	// has rows whose bitmaps have left memory: the index cannot say.

@@ -722,10 +722,17 @@ func (m *Mock) LaneHasRowsAtOrBelow(ctx context.Context, laneNum uint8, maxHeigh
 }
 
 // InsertLaneFloors mocks the InsertLaneFloors method
-func (m *Mock) InsertLaneFloors(ctx context.Context, anchorHash *chainhash.Hash, floors []lane.Floor) error {
-	args := m.Called(ctx, anchorHash, floors)
+func (m *Mock) InsertLaneFloors(ctx context.Context, anchorHash *chainhash.Hash, lateRows uint64, floors []lane.Floor) error {
+	args := m.Called(ctx, anchorHash, lateRows, floors)
 
 	return args.Error(0)
+}
+
+// LaneLateRows mocks the LaneLateRows method
+func (m *Mock) LaneLateRows(ctx context.Context) (uint64, error) {
+	args := m.Called(ctx)
+
+	return args.Get(0).(uint64), args.Error(1)
 }
 
 // LaneFloorAnchors mocks the LaneFloorAnchors method
@@ -746,6 +753,24 @@ func (m *Mock) LaneFloor(ctx context.Context, laneNum uint8, anchorBlockID uint3
 	return floor, args.Error(1)
 }
 
+// NewestLaneFloors mocks the NewestLaneFloors method
+func (m *Mock) NewestLaneFloors(ctx context.Context, belowHeight uint32) ([]lane.StoredFloor, error) {
+	args := m.Called(ctx, belowHeight)
+
+	floors, _ := args.Get(0).([]lane.StoredFloor)
+
+	return floors, args.Error(1)
+}
+
+// LaneMapRowsEndingAboveFloors mocks the LaneMapRowsEndingAboveFloors method
+func (m *Mock) LaneMapRowsEndingAboveFloors(ctx context.Context, bounds []lane.RowsAbove) ([]lane.BlockMapRow, error) {
+	args := m.Called(ctx, bounds)
+
+	rows, _ := args.Get(0).([]lane.BlockMapRow)
+
+	return rows, args.Error(1)
+}
+
 // LaneConversionFinished mocks the LaneConversionFinished method
 func (m *Mock) LaneConversionFinished(ctx context.Context) (bool, error) {
 	args := m.Called(ctx)
@@ -753,13 +778,13 @@ func (m *Mock) LaneConversionFinished(ctx context.Context) (bool, error) {
 	return args.Bool(0), args.Error(1)
 }
 
-// LaneCapGrants mocks the LaneCapGrants method
-func (m *Mock) LaneCapGrants(ctx context.Context, height uint32) ([]lane.CapGrant, error) {
-	args := m.Called(ctx, height)
+// LaneCap mocks the LaneCap method
+func (m *Mock) LaneCap(ctx context.Context, target *chainhash.Hash, height uint32) (*lane.Cap, error) {
+	args := m.Called(ctx, target, height)
 
-	grants, _ := args.Get(0).([]lane.CapGrant)
+	c, _ := args.Get(0).(*lane.Cap)
 
-	return grants, args.Error(1)
+	return c, args.Error(1)
 }
 
 type emptyStoreGetBlockHeader struct {

@@ -929,7 +929,10 @@ func (s *File) SetFromReader(ctx context.Context, key []byte, fileType fileforma
 
 	// Write header unless SkipHeader option is set. Write it to both the file and the hasher.
 	if !merged.SkipHeader {
-		header := fileformat.NewHeader(fileType)
+		header, err := fileformat.NewHeaderVersion(fileType, merged.FormatVersion)
+		if err != nil {
+			return errors.NewStorageError("[File][SetFromReader] [%s] no header for this format version", filename, err)
+		}
 
 		headerDst := io.Writer(file)
 		if hasher != nil {
@@ -1193,7 +1196,8 @@ func preserveSubtreeDAH(fileType fileformat.FileType, merged *options.Options) b
 	}
 
 	switch fileType {
-	case fileformat.FileTypeSubtree, fileformat.FileTypeSubtreeToCheck, fileformat.FileTypeSubtreeData, fileformat.FileTypeSubtreeLaneBitmaps:
+	case fileformat.FileTypeSubtree, fileformat.FileTypeSubtreeToCheck, fileformat.FileTypeSubtreeData, fileformat.FileTypeSubtreeLaneBitmaps,
+		fileformat.FileTypeLaneProof:
 		return true
 	default:
 		return false
