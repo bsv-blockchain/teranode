@@ -143,10 +143,10 @@ RETURNING m.txid`
 // releaseLocksOnMine releases the lock of every listed transaction that a block now contains,
 // on its identity row and its containment rows, and returns the transactions it released.
 //
-// TX_LOCKED has one producer on the spend path, the locked bit on the UTXO row or, for a
-// transaction created locked on the identity route, on its identity row (classifyPlanMisses), and
-// the metadata reads take it from the identity row or a containment row. The bit is set by a locked create and by SetLocked, and the two-phase-commit release
-// clears it. When that release never runs, the transaction used to stay locked through its
+// TX_LOCKED has one producer on the spend path (classifyPlanMisses): the locked bit on the UTXO
+// row or, for a transaction created locked on the identity route, on its identity row. The
+// metadata reads take it from the identity row or a containment row. The bit is set by a locked
+// create and by SetLocked, and the two-phase-commit release clears it. When that release never runs, the transaction used to stay locked through its
 // mining, so every child spending it was refused with TX_LOCKED while the mine took the
 // transaction out of unmined recovery, the one path left that would have released it. Both
 // reference stores release the lock in setMined, on and off the longest chain: the sql store
