@@ -1361,8 +1361,15 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 	// of this call landed: no refusal holds against the transaction now. The fence is finished as a
 	// release, which gives the spends back and deletes the record, and the transaction is written again,
 	// as main writes one that has no record.
+	var existing *meta.Data
+
 	if errors.Is(err, errors.ErrTxExists) {
-		rewrite, fenceErr := v.releaseFencedRecord(decoupledCtx, tx, blockHeight)
+		var (
+			rewrite  bool
+			fenceErr error
+		)
+
+		existing, rewrite, fenceErr = v.releaseFencedRecord(decoupledCtx, tx, blockHeight)
 		if fenceErr != nil {
 			return nil, fenceErr
 		}
@@ -1383,7 +1390,9 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 
 			v.logger.Debugf("[Validate][%s] tx already exists in store, not sending to block assembly: %v", txID, err)
 
-			if txMetaData, err = v.existingTxMeta(decoupledCtx, tx.TxIDChainHash()); err != nil {
+			if existing != nil {
+				txMetaData = existing
+			} else if txMetaData, err = v.existingTxMeta(decoupledCtx, tx.TxIDChainHash()); err != nil {
 				return nil, errors.NewProcessingError("[Validate][%s] tx already exists in store and cannot be answered", txID, err)
 			}
 
@@ -2253,17 +2262,18 @@ func (v *Validator) unfinishedWriteContext(ctx context.Context) (context.Context
 // releaseFencedRecord finishes the release of tx's unfinished record when a settle or a release fenced
 // it (marked it conflicting) and stopped, and reports whether tx is to be written again. A record that
 // is not fenced, or that another kind of create holds (ErrTxCreating), is left to the caller's
-// "already exists" path, as on main; so is one another writer finished first.
-func (v *Validator) releaseFencedRecord(ctx context.Context, tx *bt.Tx, blockHeight uint32) (bool, error) {
+// "already exists" path, as on main; so is one another writer finished first. existing is the record's
+// metadata when no release ran, so that path need not read it again.
+func (v *Validator) releaseFencedRecord(ctx context.Context, tx *bt.Tx, blockHeight uint32) (existing *meta.Data, rewrite bool, err error) {
 	txID := tx.TxIDChainHash().String()
 
-	existing, err := v.existingTxMeta(ctx, tx.TxIDChainHash())
+	existing, err = v.existingTxMeta(ctx, tx.TxIDChainHash())
 	if err != nil {
-		return false, errors.NewProcessingError("[Validate][%s] tx already exists in store and cannot be answered", txID, err)
+		return nil, false, errors.NewProcessingError("[Validate][%s] tx already exists in store and cannot be answered", txID, err)
 	}
 
 	if !existing.Creating || !existing.Conflicting {
-		return false, nil
+		return existing, false, nil
 	}
 
 	releaseCtx, cancel := v.unfinishedWriteContext(ctx)
@@ -2273,11 +2283,11 @@ func (v *Validator) releaseFencedRecord(ctx context.Context, tx *bt.Tx, blockHei
 
 	switch {
 	case errors.Is(err, errors.ErrTxCreating):
-		return false, nil
+		return nil, false, nil
 	case err != nil:
-		return false, errors.NewProcessingError("[Validate][%s] finishing the release of the tx's fenced record failed", txID, err)
+		return nil, false, errors.NewProcessingError("[Validate][%s] finishing the release of the tx's fenced record failed", txID, err)
 	default:
-		return released, nil
+		return nil, released, nil
 	}
 }
 

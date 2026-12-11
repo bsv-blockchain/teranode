@@ -698,6 +698,33 @@ func TestValidator_ValidateInternal_CreateConflicting_MarksTheStoredFamily(t *te
 // that marking an existing tx (and its spending descendants) conflicting also
 // evicts them from subtree validation's txmeta cache, which holds them as
 // non-conflicting from their original validation.
+// A duplicate submission reads the stored record once: the read that looks for a stopped settle or
+// release answers the "already exists" path too.
+func TestValidator_ValidateInternal_DuplicateReadsTheRecordOnce(t *testing.T) {
+	ctx := context.Background()
+	mockStore := &utxo.MockUtxostore{}
+
+	validator, err := New(ctx, ulogger.TestLogger{}, test.CreateBaseTestSettings(t), mockStore, nil, nil, nil, nil, nil)
+	require.NoError(t, err)
+	v := validator.(*Validator)
+
+	privateKey, publicKey := bec.PrivateKeyFromBytes([]byte("THIS_IS_A_DETERMINISTIC_PRIVATE_KEY"))
+	coinbaseTx := transactions.Create(t, transactions.WithCoinbaseData(100, "/Test miner/"), transactions.WithP2PKHOutputs(1, 50e8, publicKey))
+	tx := transactions.Create(t, transactions.WithPrivateKey(privateKey), transactions.WithInput(coinbaseTx, 0),
+		transactions.WithP2PKHOutputs(1, 1000), transactions.WithChangeOutput())
+
+	mockStore.On("ParentOutputsForValidation", mock.Anything, mock.Anything).Return(parentOutputsOf(coinbaseTx, utxo.ParentOutputNotMined), nil)
+	mockStore.On("GetBlockState").Return(utxo.BlockState{Height: 100, MedianTime: 1000000000})
+	mockStore.On("SpendAndCreate", mock.Anything, tx, mock.Anything, mock.Anything).Return(&meta.Data{}, []*utxo.Spend{}, errors.NewTxExistsError("already exists")).Once()
+	mockStore.On("GetMeta", mock.Anything, tx.TxIDChainHash(), mock.Anything).Return(nil).Once()
+
+	_, err = v.validateInternal(ctx, tx, 100, &Options{})
+	require.NoError(t, err)
+
+	mockStore.AssertExpectations(t)
+	mockStore.AssertNumberOfCalls(t, "GetMeta", 1)
+}
+
 func TestValidator_ValidateInternal_CreateConflicting_TxAlreadyExistsEvictsTxMeta(t *testing.T) {
 	ctx := context.Background()
 	logger := ulogger.TestLogger{}
