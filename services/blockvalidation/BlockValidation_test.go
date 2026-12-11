@@ -5713,11 +5713,15 @@ func TestFloaterReasonFallsBackToTheParentsState(t *testing.T) {
 		client    blockchain.ClientI
 		err       error
 		want      string
+		// block, when set, replaces the block whose ancestry the label reads.
+		block *model.Block
 		// callerTime, when set, is the caller's deadline; otherwise the caller has none, as on the
 		// optimistic path.
 		callerTime time.Duration
 	}{
 		{name: "the store shows the repeat", utxoStore: utxoStore, client: blockchainClient, err: missingErr(false), want: "repeat: transaction " + childTx.TxIDChainHash().String() + " is already mined in block " + tSettings.ChainCfgParams.GenesisHash.String() + " at height 0"},
+		{name: "the store shows the repeat and the parent is unmined", utxoStore: utxoStore, client: blockchainClient, err: missingErr(true), want: "repeat: transaction " + childTx.TxIDChainHash().String() + " is already mined in block "},
+		{name: "the block has no header", utxoStore: utxoStore, client: blockchainClient, err: missingErr(false), want: "missing parent: ", block: &model.Block{}},
 		{name: "the error names no transaction", utxoStore: utxoStore, client: blockchainClient, err: errors.NewBlockIncompleteError("parent missing"), want: "floater: "},
 		{name: "the transaction cannot be read, parent gone", utxoStore: failingGetUtxoStore{utxoStore}, client: blockchainClient, err: missingErr(false), want: "missing parent: "},
 		{name: "the transaction cannot be read, parent unmined", utxoStore: failingGetUtxoStore{utxoStore}, client: blockchainClient, err: missingErr(true), want: "floater: "},
@@ -5742,7 +5746,12 @@ func TestFloaterReasonFallsBackToTheParentsState(t *testing.T) {
 			u := &BlockValidation{logger: ulogger.TestLogger{}, utxoStore: tc.utxoStore, blockchainClient: tc.client, floaterLabelTimeout: labelTimeout}
 
 			start := time.Now()
-			got := u.floaterReason(callerCtx, block, tc.err)
+			labelled := block
+			if tc.block != nil {
+				labelled = tc.block
+			}
+
+			got := u.floaterReason(callerCtx, labelled, tc.err)
 			require.Less(t, time.Since(start), time.Second, "the label's reads must stop near their deadline")
 			require.NoError(t, callerCtx.Err(), "the caller must keep time to act on the verdict")
 			require.True(t, strings.HasPrefix(got, tc.want), "got %q", got)
