@@ -996,6 +996,23 @@ func TestReorgFastPath_RetiredBuilderBoundsTheWait(t *testing.T) {
 		require.Equal(t, uint64(8), scenarios[1].stp.retiredFork[0].charge.txCount)
 	})
 
+	t.Run("the decline after a timed out wait does not wait again", func(t *testing.T) {
+		retiredBuildWait = time.Second
+
+		sc := newReorgScenario(t, smallScenarioConfig())
+		retire(sc, 10*time.Second)
+
+		before := readFastPathCounts()
+		start := time.Now()
+		result, err := sc.stp.reorgInPlace(t.Context(), []*model.Block{sc.lost}, sc.forward, nil)
+		elapsed := time.Since(start)
+
+		require.NoError(t, err)
+		require.Nil(t, result)
+		require.Equal(t, []string{"retired_build_running"}, readFastPathCounts().declinedSince(before))
+		require.Less(t, elapsed, 2*retiredBuildWait, "one bound, not one at the take and another at the decline")
+	})
+
 	t.Run("a decline before the take does not wait for it either", func(t *testing.T) {
 		retiredBuildWait = 50 * time.Millisecond
 

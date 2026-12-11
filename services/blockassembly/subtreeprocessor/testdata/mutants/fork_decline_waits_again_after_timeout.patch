@@ -1,0 +1,13 @@
+diff --git a/services/blockassembly/subtreeprocessor/reorg_fast_path.go b/services/blockassembly/subtreeprocessor/reorg_fast_path.go
+index 1fb3925b5..ab510a43a 100644
+--- a/services/blockassembly/subtreeprocessor/reorg_fast_path.go
++++ b/services/blockassembly/subtreeprocessor/reorg_fast_path.go
+@@ -101,7 +101,7 @@ func (stp *SubtreeProcessor) reorgInPlace(ctx context.Context, moveBackBlocks, m
+ 		// decline before the take too
+ 		stp.releaseForkPrepared()
+ 
+-		if reason != "retired_build_running" { // that wait has just timed out
++		if true { // mutant: waits again after the take timed out
+ 			_, _ = stp.retiredForkBytesWithin(reorgGCCycles(), nil)
+ 		}
+ 
