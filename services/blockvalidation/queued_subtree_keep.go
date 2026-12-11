@@ -66,7 +66,7 @@ func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block
 	waitCancel()
 
 	if err != nil {
-		u.logger.Warnf("[keepQueuedBlockSubtrees][%s] did not keep the queued block's subtree files: another queued block's keep ran past %s", block.Hash().String(), queuedKeepWait)
+		u.logger.Warnf("[keepQueuedBlockSubtrees][%s] did not keep the queued block's subtree files: could not get the keep slot within %s", block.Hash().String(), queuedKeepWait)
 
 		return
 	}
