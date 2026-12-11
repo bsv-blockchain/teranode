@@ -265,6 +265,9 @@ type SubtreeProcessor struct {
 	// capReadmitFrom holds the hashes that left the dropped set as no longer unmined since
 	// readmitCapDrops last ran, true for one a block mined. Guarded by droppedMu.
 	capReadmitFrom map[chainhash.Hash]bool
+	// capUnlockPending holds transactions re-admission put back in the pool whose unlock failed, for
+	// the next block's re-admission to retry. Guarded by droppedMu.
+	capUnlockPending []chainhash.Hash
 	// capDropSeq counts the hashes ever added to the dropped set, so the dequeue loop can tell whether
 	// a round recorded one (refuseChildrenOfCapDrops)
 	capDropSeq atomic.Uint64
@@ -8996,7 +8999,7 @@ func (stp *SubtreeProcessor) moveForwardBlockDeferringDrain(ctx context.Context,
 	}
 
 	// so are the running cap's: a mined drop's children may join the pool
-	if forgotten := stp.forgetMinedCapDrops(transactionMap); len(forgotten) != 0 {
+	if forgotten := stp.forgetMinedCapDrops(transactionMap); forgotten != nil {
 		defer func() {
 			if err != nil {
 				stp.restoreForgottenCapDrops(forgotten)

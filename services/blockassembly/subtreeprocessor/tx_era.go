@@ -247,6 +247,7 @@ func (stp *SubtreeProcessor) RestartDroppedTxs() (finish func(reloaded bool)) {
 	stp.capDroppedCount.Store(0)
 	stp.capPendingLock = 0
 	stp.capReadmitFrom = nil
+	stp.capUnlockPending = nil
 	stp.droppedMu.Unlock()
 
 	return func(reloaded bool) {

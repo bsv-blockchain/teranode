@@ -85,6 +85,8 @@ type capLockStore struct {
 	readErr     error
 	// reads counts the BatchDecorate calls
 	reads int
+	// unlockErr fails SetLocked(false) while set
+	unlockErr error
 }
 
 func (s *capLockStore) BatchDecorate(ctx context.Context, reads []*utxo.UnresolvedMetaData, fieldNames ...fields.FieldName) error {
@@ -174,6 +176,10 @@ func (s *capLockStore) SetLocked(_ context.Context, hashes []chainhash.Hash, val
 
 	if s.failing() {
 		return s.fail
+	}
+
+	if !value && s.unlockErr != nil {
+		return s.unlockErr
 	}
 
 	for _, hash := range hashes {
@@ -1113,16 +1119,17 @@ func TestRunningCapMinedDroppedParentReadmitsItsDroppedDescendants(t *testing.T)
 }
 
 // A dropped child rejoins the pool when one block mines its dropped parent and its other parent before
-// the store reports that one mined; a failed store read retries at the next block, and one validated
-// under other rules than the next block's stays out.
+// the store reports that one mined; a failed store read or unlock retries at the next block, and one
+// validated under other rules than the next block's stays out.
 func TestRunningCapReadmitsWithASameBlockParentAndRetriesAFailedRead(t *testing.T) {
 	for _, c := range []struct {
-		name               string
-		failRead, otherEra bool
+		name                             string
+		failRead, otherEra, failedUnlock bool
 	}{
 		{name: "same block"},
 		{name: "failed read", failRead: true},
 		{name: "validated under other rules", otherEra: true},
+		{name: "failed unlock", failedUnlock: true},
 	} {
 		failRead := c.failRead
 
@@ -1155,8 +1162,27 @@ func TestRunningCapReadmitsWithASameBlockParentAndRetriesAFailedRead(t *testing.
 			}
 
 			failures := promtestutil.ToFloat64(prometheusRunningCapReadmitReadFailures)
+			unlockFailures := promtestutil.ToFloat64(prometheusRunningCapReadmitUnlockFailures)
+
+			if c.failedUnlock {
+				f.store.mu.Lock()
+				f.store.unlockErr = errors.NewStorageError("unlock failed")
+				f.store.mu.Unlock()
+			}
 
 			f.moveForward(t, f.block(t, capTestTip+1, 3, stuck, other))
+
+			if c.failedUnlock {
+				f.requireInPool(t, true, child)
+				require.True(t, f.store.isLocked(child), "a failed unlock leaves it locked")
+				require.InDelta(t, 1, promtestutil.ToFloat64(prometheusRunningCapReadmitUnlockFailures)-unlockFailures, 0)
+
+				f.store.mu.Lock()
+				f.store.unlockErr = nil
+				f.store.mu.Unlock()
+
+				f.moveForward(t, f.block(t, capTestTip+2, 2, capTxHash("next")))
+			}
 
 			if c.otherEra {
 				f.requireInPool(t, false, child)
@@ -1398,26 +1424,61 @@ func TestRunningCapClearedByReorgAndReset(t *testing.T) {
 	}
 }
 
-// A move that fails after forgetting the drops its block mines puts them back.
+// A failed re-admission unlock is retried at the next re-admission, unless the cap dropped the
+// transaction again meanwhile.
+func TestRunningCapRetriesAFailedReadmitUnlock(t *testing.T) {
+	f := newCapFixture(t, true)
+
+	again, retried := capTxHash("dropped-again"), capTxHash("retried")
+	f.stp.RecordReloadCap(capTestTip, f.testCap(), capOverDrops(again))
+
+	f.store.mu.Lock()
+	f.store.locked[again], f.store.locked[retried] = true, true
+	f.store.mu.Unlock()
+
+	f.stp.droppedMu.Lock()
+	f.stp.capUnlockPending = []chainhash.Hash{again, retried}
+	f.stp.droppedMu.Unlock()
+
+	f.stp.readmitCapDrops(t.Context(), &laneCapView{tip: capTestTip})
+
+	require.True(t, f.store.isLocked(again), "dropped again, so it stays locked")
+	require.False(t, f.store.isLocked(retried))
+	require.Empty(t, f.stp.capUnlockPending)
+}
+
+// A move that fails after forgetting the drops its block mines puts them back, with the re-admission
+// notes it replaced, those for a dropped child's other parents included.
 func TestRunningCapFailedMoveRestoresForgottenDrops(t *testing.T) {
 	f := newCapFixture(t, true)
 
-	mined, kept := capTxHash("mined"), capTxHash("kept")
+	mined, kept, other, noted := capTxHash("mined"), capTxHash("kept"), capTxHash("other"), capTxHash("noted")
 	f.stp.RecordReloadCap(capTestTip, f.testCap(), capOverDrops(mined, kept))
 
-	set := NewSortedHashSet(1)
-	require.NoError(t, set.Put(mined))
+	// kept spends mined and two parents the block also mines, one already noted as not mined
+	parents := subtreepkg.NewTxInpointsFromPacked([]chainhash.Hash{mined, other, noted}, []uint32{1, 0, 1, 0, 1, 0})
+	f.stp.droppedMu.Lock()
+	d := f.stp.capDropped[kept]
+	d.inpoints = &parents
+	f.stp.capDropped[kept] = d
+	f.stp.noteCapReadmitLocked(noted, false)
+	f.stp.droppedMu.Unlock()
+
+	set := NewSortedHashSet(3)
+	for _, hash := range []chainhash.Hash{mined, other, noted} {
+		require.NoError(t, set.Put(hash))
+	}
 	require.NoError(t, set.Freeze(1))
 
 	forgotten := f.stp.forgetMinedCapDrops(set)
-	require.Contains(t, forgotten, mined)
+	require.Contains(t, forgotten.drops, mined)
 	require.NotContains(t, f.stp.capDropped, mined)
 	require.Contains(t, f.stp.capDropped, kept)
-	require.Contains(t, f.stp.capReadmitFrom, mined, "its dropped children are looked at")
+	require.Equal(t, map[chainhash.Hash]bool{mined: true, other: true, noted: true}, f.stp.capReadmitFrom, "its dropped children are looked at")
 
 	f.stp.restoreForgottenCapDrops(forgotten)
 	require.Contains(t, f.stp.capDropped, mined)
-	require.NotContains(t, f.stp.capReadmitFrom, mined, "a block that did not land readmits nothing")
+	require.Equal(t, map[chainhash.Hash]bool{noted: false}, f.stp.capReadmitFrom, "a block that did not land readmits nothing")
 	require.Equal(t, int64(2), f.stp.capDroppedCount.Load())
 }
 
