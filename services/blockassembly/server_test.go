@@ -1450,6 +1450,9 @@ func TestSendSubtreeNotification(t *testing.T) {
 			registry := &failingPeerRegistry{}
 			WithPeerRegistry(registry)(server)
 
+			// An earlier read found the node behind; the failed read must reopen the gate for the interval.
+			server.announceLag.quiet = true
+
 			mockClient := &blockchain.Mock{}
 			mockClient.On("IsFSMCurrentState", mock.Anything, mock.Anything).Return(true, nil)
 			mockClient.On("SendNotification", mock.Anything, mock.Anything).Return(nil)

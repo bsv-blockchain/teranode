@@ -1216,9 +1216,9 @@ func (ba *BlockAssembly) announceUnchecked(gate *announceLagGate, reason string,
 // the height that more than half of the connected, unbanned teranode peers with a known height
 // report. A peer registered before it sent a height reports zero and is left out of the vote. The
 // vote covers direct peers only: subtree gossip can also reach nodes beyond them through relays. A
-// majority, not the highest peer, so that one peer on a longer invalid chain, or one that lies about
-// its height, cannot silence a node that has another connected peer with a known height. It fails
-// open: with no peer registry, no tip yet, no connected peer with a known height or a failed
+// majority, not the highest peer, limits what one peer on a longer invalid chain, or one that lies
+// about its height, can do: it decides the vote only when it is the only peer with a known height
+// or exactly half of the other peers are ahead. It fails open: with no peer registry, no tip yet, no connected peer with a known height or a failed
 // registry read it reports false.
 func (ba *BlockAssembly) lagsPeers(ctx context.Context) bool {
 	if ba.peerRegistry == nil || ba.blockAssembler == nil {
