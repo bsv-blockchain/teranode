@@ -90,7 +90,10 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		// subtreePartial one with only its subtree file, stored without a delete-at height.
 		subtreeMissing bool
 		subtreePartial bool
-		permanent      bool
+		// lastSubtreeMissing lists a last subtree whose file has not arrived, so the list cannot be
+		// bound to the header.
+		lastSubtreeMissing bool
+		permanent          bool
 		// kept expects the block's height plus retention; otherwise the arrival height stays.
 		kept bool
 	}{
@@ -113,6 +116,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		{name: "a panicking extension keeps the arrival height", storePanics: true},
 		{name: "a subtree with no files in the store is counted absent", subtreeMissing: true, kept: true},
 		{name: "a subtree with some of its files in the store is counted kept", subtreePartial: true, kept: true},
+		{name: "a block whose last subtree has not arrived keeps the arrival height", lastSubtreeMissing: true},
 		{name: "a permanent file stays permanent", permanent: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -216,7 +220,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 				}
 			}
 
-			if tt.storeHoldsPastDeadline || tt.subtreeMissing || tt.subtreePartial {
+			if tt.storeHoldsPastDeadline || tt.subtreeMissing || tt.subtreePartial || tt.lastSubtreeMissing {
 				last, err := subtreepkg.NewTreeByLeafCount(2)
 				require.NoError(t, err)
 				require.NoError(t, last.AddNode(chainhash.HashH([]byte("last subtree transaction one")), 1, 100))
@@ -344,7 +348,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 			switch {
 			case tt.parentUnchecked || tt.wrongBits || tt.futureTimestamp || tt.headerMissesTarget || tt.oldParent:
 				wantResult = queuedKeepResultNotChecked
-			case tt.forgedList:
+			case tt.forgedList || tt.lastSubtreeMissing:
 				wantResult = queuedKeepResultNotBound
 			case tt.anotherKeepHolds && !tt.anotherKeepEnds:
 				wantResult = queuedKeepResultNoSlot

@@ -795,8 +795,9 @@ The `GetAlternativeSource()` method:
 A subtree's files get a delete-at height when they arrive: the node's tip plus retention. A node further behind than that, plus the pruner's safety window, would delete them before it validates the block that holds them. So when a block is first queued, the service checks its header and moves the deletion of the block's subtree files to the block's height plus retention (`keepQueuedBlockSubtrees`).
 
 - The header must carry the difficulty its position requires, meet its own target, be at most two hours ahead and have more chain work than the best block. Its parent must be stored or a queued block that passed the same check.
+- The block's subtree list must match the header's merkle root, checked from the first and last subtree files. If either file is not in the store yet, or the list does not match, none of the block's subtree files are kept.
 - One keep runs at a time. The header check, the wait for the keep slot and the keep itself each stop after 5 seconds.
-- A block that is not kept keeps its arrival height, and a warning is logged. So does a subtree with none of its files in the store yet when the keep runs: files that arrive later keep their arrival height. `teranode_blockvalidation_queued_subtree_keeps_total` counts keeps by result.
+- A block that is not kept keeps its arrival height, and a warning is logged. So does a middle subtree with none of its files in the store yet when the keep runs: files that arrive later keep their arrival height. `teranode_blockvalidation_queued_subtree_keeps_total` counts keeps by result.
 
 ##### Coordination with Fork Manager
 
