@@ -121,6 +121,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		{name: "a header that misses its target keeps the arrival height", headerMissesTarget: true},
 		{name: "a header with no more chain work than the best block keeps the arrival height", oldParent: true},
 		{name: "a public header with a forged subtree list keeps the arrival height", forgedList: true},
+		{name: "a forged subtree list is not held for its unknown parent", forgedList: true, parentUnchecked: true},
 		{name: "a block whose binding finds no free slot keeps the arrival height", bindingSlotsTaken: true},
 		{name: "a block queued by an announcement whose request has ended is kept", intakeCancelled: true, kept: true},
 		{name: "a forged subtree list is refused without waiting for the keep slot", forgedList: true, anotherKeepHolds: true},
@@ -402,7 +403,10 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 
 				switch tt.parentLate {
 				case "checked", "validated":
-					require.Len(t, s.queuedKeepWaiting().byParent[*parentHeader.Hash()], 1, "the block waits for its parent")
+					held := s.queuedKeepWaiting().byParent[*parentHeader.Hash()]
+					require.Len(t, held, 1, "the block waits for its parent")
+					require.Nil(t, held[0].CoinbaseTx, "a held block keeps only its header and subtree list")
+					require.Equal(t, block.Subtrees, held[0].Subtrees)
 				}
 
 				switch tt.parentLate {
@@ -426,7 +430,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 			wantResult := queuedKeepResultKept
 
 			switch {
-			case tt.parentUnchecked:
+			case tt.parentUnchecked && !tt.forgedList:
 				wantResult = queuedKeepResultWaiting
 			case tt.wrongBits || tt.futureTimestamp || tt.headerMissesTarget || tt.oldParent:
 				wantResult = queuedKeepResultNotChecked
@@ -457,7 +461,12 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 			}
 
 			_, remembered := s.queuedKeepChecked().get(*block.Hash())
-			require.Equal(t, wantResult != queuedKeepResultNotChecked && wantResult != queuedKeepResultWaiting, remembered, "only a checked header is remembered for its children")
+			require.Equal(t, wantResult != queuedKeepResultNotChecked && !tt.parentUnchecked, remembered, "only a checked header is remembered for its children")
+
+			if tt.parentUnchecked {
+				_, held := s.queuedKeepWaiting().byParent[*block.Header.HashPrevBlock]
+				require.Equal(t, !tt.forgedList, held, "a block waits for its unknown parent only once its list is bound")
+			}
 
 			stillHeld := tt.anotherKeepHolds && !tt.anotherKeepEnds
 			require.Equal(t, !stillHeld, s.queuedKeepSlot().TryAcquire(1), "a keep frees its slot when it ends, and leaves another keep's slot alone")

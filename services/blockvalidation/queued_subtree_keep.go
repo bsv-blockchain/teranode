@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/binary"
 	"math/big"
+	"slices"
 	"sync"
 	"time"
 
@@ -82,8 +83,9 @@ func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block
 	u.keepQueuedBlock(ctx, block, false)
 }
 
-// keepQueuedBlock is keepQueuedBlockSubtrees. A block released to it from the waiting set is held
-// again if its parent is still unknown, without the recheck, so a flaky read cannot loop it.
+// keepQueuedBlock is keepQueuedBlockSubtrees. A block released to it from the waiting set was bound
+// before it was held, and is held again if its parent is still unknown, without the recheck, so a
+// flaky read cannot loop it.
 func (u *Server) keepQueuedBlock(ctx context.Context, block *model.Block, released bool) {
 	if u.subtreeStore == nil {
 		return
@@ -96,64 +98,65 @@ func (u *Server) keepQueuedBlock(ctx context.Context, block *model.Block, releas
 
 	checkCancel()
 
-	switch {
-	case err == nil:
+	if err == nil {
 		// Children queued before this block passed were held for it.
 		u.releaseQueuedKeepChildren(ctx, block.Hash())
-	case parentUnknown:
-		// The parent may still be checked, or stored once validated; the block's keep runs then.
-		u.queuedKeepWaiting().add(block)
-
-		// The parent may have passed or been stored after this block's check and released its
-		// children before the add, so it is asked again now the block is held.
-		if !released && u.queuedKeepParentReady(ctx, block.Header.HashPrevBlock) {
-			u.releaseQueuedKeepChildren(ctx, block.Header.HashPrevBlock)
-		}
 	}
 
 	// A block with no subtrees has nothing to keep or count; its header is checked so its children
-	// can be.
+	// can be, and it waits for its parent so its children can be released through it.
 	if len(block.Subtrees) == 0 {
-		return
-	}
-
-	if err != nil {
-		result := queuedKeepResultNotChecked
 		if parentUnknown {
-			result = queuedKeepResultWaiting
+			u.holdQueuedBlock(ctx, block, released)
 		}
 
-		u.logger.Warnf("[keepQueuedBlockSubtrees][%s] did not keep the queued block's subtree files (%s): %v", block.Hash().String(), result, err)
-		prometheusBlockValidationQueuedKeeps.WithLabelValues(result).Inc()
+		return
+	}
+
+	if err != nil && !parentUnknown {
+		u.logger.Warnf("[keepQueuedBlockSubtrees][%s] did not keep the queued block's subtree files (%s): %v", block.Hash().String(), queuedKeepResultNotChecked, err)
+		prometheusBlockValidationQueuedKeeps.WithLabelValues(queuedKeepResultNotChecked).Inc()
 
 		return
 	}
 
-	// The list is the peer's until it is bound to the header. Binding does work in proportion to the
-	// list and the first subtree, so it runs before the keep slot is taken. Its deadline bounds
-	// opening the two files, not reading or hashing them.
-	// Binding loads the first and last subtrees whole, so at most queuedKeepBindSlotsMax run at once.
-	bindCtx, bindCancel := context.WithTimeout(ctx, queuedKeepWait)
-	err = u.queuedKeepBindSlots().Acquire(bindCtx, 1)
+	// A held block was bound before it was held.
+	if !released {
+		// The list is the peer's until it is bound to the header, so it is bound before the block
+		// is held or kept. Binding loads the first and last subtrees whole and does work in
+		// proportion to the list, so it runs before the keep slot is taken, at most
+		// queuedKeepBindSlotsMax at once. Its deadline bounds opening the two files, not reading or
+		// hashing them.
+		bindCtx, bindCancel := context.WithTimeout(ctx, queuedKeepWait)
+		bindErr := u.queuedKeepBindSlots().Acquire(bindCtx, 1)
 
-	bindCancel()
+		bindCancel()
 
-	if err != nil {
-		u.logger.Warnf("[keepQueuedBlockSubtrees][%s] did not keep the queued block's subtree files: could not get a binding slot within %s", block.Hash().String(), queuedKeepWait)
-		prometheusBlockValidationQueuedKeeps.WithLabelValues(queuedKeepResultNoSlot).Inc()
+		if bindErr != nil {
+			u.logger.Warnf("[keepQueuedBlockSubtrees][%s] did not keep the queued block's subtree files: could not get a binding slot within %s", block.Hash().String(), queuedKeepWait)
+			prometheusBlockValidationQueuedKeeps.WithLabelValues(queuedKeepResultNoSlot).Inc()
 
-		return
+			return
+		}
+
+		bindCtx, bindCancel = context.WithTimeout(ctx, queuedKeepTimeout)
+		bindErr = block.CheckBodyBoundToHeaderFromStore(bindCtx, u.subtreeStore)
+
+		bindCancel()
+		u.queuedKeepBindSlots().Release(1)
+
+		if bindErr != nil {
+			u.logger.Warnf("[keepQueuedBlockSubtrees][%s] did not keep the queued block's subtree files: body is not bound to its header: %v", block.Hash().String(), bindErr)
+			prometheusBlockValidationQueuedKeeps.WithLabelValues(queuedKeepResultNotBound).Inc()
+
+			return
+		}
 	}
 
-	bindCtx, bindCancel = context.WithTimeout(ctx, queuedKeepTimeout)
-	err = block.CheckBodyBoundToHeaderFromStore(bindCtx, u.subtreeStore)
-
-	bindCancel()
-	u.queuedKeepBindSlots().Release(1)
-
-	if err != nil {
-		u.logger.Warnf("[keepQueuedBlockSubtrees][%s] did not keep the queued block's subtree files: body is not bound to its header: %v", block.Hash().String(), err)
-		prometheusBlockValidationQueuedKeeps.WithLabelValues(queuedKeepResultNotBound).Inc()
+	if parentUnknown {
+		u.logger.Warnf("[keepQueuedBlockSubtrees][%s] did not keep the queued block's subtree files yet (%s): %v", block.Hash().String(), queuedKeepResultWaiting, err)
+		prometheusBlockValidationQueuedKeeps.WithLabelValues(queuedKeepResultWaiting).Inc()
+		u.holdQueuedBlock(ctx, block, released)
 
 		return
 	}
@@ -409,6 +412,18 @@ func (u *Server) releaseQueuedKeepChildren(ctx context.Context, parent *chainhas
 			}()
 		}
 	}()
+}
+
+// holdQueuedBlock holds a block whose parent is neither stored nor checked, keeping only its header
+// and subtree list, so a peer's coinbase or body is not held with it.
+func (u *Server) holdQueuedBlock(ctx context.Context, block *model.Block, released bool) {
+	u.queuedKeepWaiting().add(&model.Block{Header: block.Header, Subtrees: slices.Clone(block.Subtrees)})
+
+	// The parent may have passed or been stored after this block's check and released its
+	// children before the add, so it is asked again now the block is held.
+	if !released && u.queuedKeepParentReady(ctx, block.Header.HashPrevBlock) {
+		u.releaseQueuedKeepChildren(ctx, block.Header.HashPrevBlock)
+	}
 }
 
 // queuedKeepParentReady reports whether parent is a checked queued block or stored.
