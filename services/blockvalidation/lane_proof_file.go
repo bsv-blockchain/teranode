@@ -19,23 +19,24 @@ import (
 // there after the insert (confirmMinedProofFile). So at strict lane input a block this step marks
 // mined has its file, holding the positions its rows hold, unless the pruner deletes it after that
 // check. A pruner that acquired the file's deletion row before this step cancelled it works through
-// its batch, up to pruner_blobDeletionBatchSize rows (1000 by default) one at a time, so that
-// delete can land any time until it reaches the row; only the backfill, or a run after mined_set is
-// cleared, writes the file again. Before strict a block can be marked mined with no file from this
-// step: marked before this step wrote files, its write failed, or a stored-rows shortcut marked it
-// on a run that stopped before the write (markMinedAfterIncompleteWrite, or
-// markMinedIfLaneRowsStored after rows that could not be built). It can also be marked with a file
-// whose positions differ from the stored rows (markMinedIfLaneRowsStored after a failed insert
-// keeps the rows stored before), with one as incomplete as its lane bitmaps files (a count mismatch
-// the step logs and lets through), or with one due for deletion before its subtree files (a keep
-// that failed and could not make it permanent again). This step does not run again for a block
-// while it stays marked mined, so the backfill repairs such a file, and has to overwrite a proof
-// file that is there rather than pass over it; a later run after something clears mined_set, such
-// as a revalidation, writes it again too. Otherwise it lives as the block's subtree files do:
-// written permanent and lowered to the longer of the two subtree retentions unless they are
-// permanent already, made permanent by the block persister with them, extended with them after a
-// failed attempt or a conflicting rewrite, and deleted with them by the rewind tool. A block with
-// no subtrees has no proof file: its coinbase is the whole block.
+// its batch one row at a time: pruner_blobDeletionBatchSize rows (1000 by default) plus the rows
+// the pass already tried, so up to twice the setting. That delete can land any time until it
+// reaches the row; only the backfill, or a run after mined_set is cleared, writes the file again.
+// Before strict a block can be marked mined with no file from this step: marked before this step
+// wrote files, its write failed, or a stored-rows shortcut marked it on a run that stopped before
+// the write (markMinedAfterIncompleteWrite, or markMinedIfLaneRowsStored after rows that could not
+// be built). It can also be marked with a file whose positions differ from the stored rows
+// (markMinedIfLaneRowsStored after a failed insert keeps the rows stored before), with one as
+// incomplete as its lane bitmaps files (a count mismatch the step logs and lets through), or with
+// one due for deletion before its subtree files (a keep that failed and could not make it permanent
+// again). This step does not run again for a block while it stays marked mined, so the backfill
+// repairs such a file, and has to overwrite a proof file that is there rather than pass over it; a
+// later run after something clears mined_set, such as a revalidation, writes it again too.
+// Otherwise it lives as the block's subtree files do: written permanent and lowered to the longer
+// of the two subtree retentions unless they are permanent already, made permanent by the block
+// persister with them, extended with them after a failed attempt or a conflicting rewrite, and
+// deleted with them by the rewind tool. A block with no subtrees has no proof file: its coinbase is
+// the whole block.
 
 // minedProofFile is block's proof file from files, its subtrees' lane bitmaps in subtree order,
 // with the coinbase's position in the coinbase lane (lane.CoinbaseLaneBitmaps) in subtree 0, which
