@@ -3330,7 +3330,7 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 							u.reValidateOptimisticallyAddedBlock(block, baseURL)
 						}
 
-						// The label only goes to the log, so it is read after the block is acted on.
+						// The label only goes to the log, so it is read after the invalidation attempt, whatever its outcome.
 						u.logger.Errorf("[ValidateBlock][%s] floater verdict, %s: %v", block.String(), u.floaterReason(decoupledCtx, block, err), err)
 					} else {
 						// storage or processing error, or transient incomplete state during catchup;
@@ -3492,10 +3492,10 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 				//     parent can be a coinbase block assembly deleted, so retry likewise.
 				if errors.Is(err, errors.ErrBlockIncomplete) {
 					if u.isCaughtUp(ctx) && u.missingParentIsTheBlocks(ctx, block, blockAssemblyBefore) {
-						// The block is stored invalid and its notification queued, with the label the
-						// error alone gives, before the label's store reads run, so those reads add no
-						// time between the two. Under IsRevalidation nothing is stored here. The label
-						// the reads give goes to the log and the returned error.
+						// storeInvalidBlock, with the label the error alone gives, runs before the
+						// label's store reads, so those reads add no time before its write or its
+						// notification. Under IsRevalidation nothing is stored here. The label the
+						// reads give goes to the log and the returned error.
 						if !opts.IsRevalidation {
 							if refused := u.storeInvalidBlock(ctx, block, opts.PeerID, baseURL, parentStateReason(err)+": "+err.Error()); refused != nil {
 								return refused
@@ -5006,7 +5006,7 @@ func (u *BlockValidation) reValidateBlock(ctx context.Context, blockData revalid
 				u.logger.Errorf("[ReValidateBlock][%s][InvalidateBlock] failed to invalidate block: %s", blockData.block.String(), invalidateBlockErr)
 			}
 
-			// The label only goes to the log, so it is read after the block is acted on.
+			// The label only goes to the log, so it is read after the invalidation attempt, whatever its outcome.
 			if floater {
 				u.logger.Errorf("[ReValidateBlock][%s] floater verdict, %s: %v", blockData.block.String(), u.floaterReason(ctx, blockData.block, err), err)
 			}
