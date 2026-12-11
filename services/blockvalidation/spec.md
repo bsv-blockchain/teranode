@@ -388,7 +388,7 @@ On success it returns `ok = true` with a message of the form `Block <summary> is
 
 **BV-CATCHUP-020.** Catchup validation MUST be non-optimistic (BV-OPTIMISTIC-002).
 
-**BV-CATCHUP-021.** A block hash that has completed `blockvalidation_catchup_max_attempts_per_block` (default 5; 0 = unbounded) catchup cycles without validating any block MUST NOT re-enter catchup until a fixed 10-minute window, measured from the first counted failure, has elapsed. A cycle that validated at least one block SHALL reset the count. Success SHALL clear it.
+**BV-CATCHUP-021.** A block hash that has completed `blockvalidation_catchup_max_attempts_per_block` (default 5; 0 = unbounded) catchup cycles without validating any block MUST NOT re-enter catchup until a fixed 10-minute window, measured from the first counted failure, has elapsed. A cycle that validated at least one block SHALL reset the count. Success SHALL clear it. A cycle that recorded a gone-data stop (BV-CATCHUP-031) MUST NOT be counted.
 
 **BV-CATCHUP-022.** For each block hash, the service SHALL retain at most 3 alternative announcing peers for catchup failover.
 
@@ -414,6 +414,8 @@ A breaker MUST always be able to return to closed.
 **BV-CATCHUP-029.** On the netted route (heights at or below the highest checkpoint where the UTXO store writes blocks that only quick validation may validate, `model.NettedRouteAt`), a fork whose first block is on that route MUST be refused before any block is fetched and before `mined_set` is cleared, and charged to the peer as an invalid response. A fork rejected by BV-CATCHUP-011 on that route SHALL be refused this way instead, so the peer is rotated.
 
 **BV-CATCHUP-030.** When the header fetch reached the announced block, and an offered chain that has passed BV-CATCHUP-011, BV-CATCHUP-012, BV-CATCHUP-029 and the passed-checkpoint fork check in BV-HEADER-003 carries less cumulative work than the local tip, the catchup SHALL end as a no-op before any block is fetched or `mined_set` is cleared, and MUST charge no peer. The passed-checkpoint fork check MUST run at step 5.2, after the netted-route refusal and before this less-work decision: a fork whose first block is below a hardcoded checkpoint already reached by the local tip MUST be refused as an invalid peer response and charged to the peer, even if its offered chain has less work. No block of a fork rejected at step 5.2 may be fetched or skipped as known, and no `mined_set` may be cleared. A target already stored below a checkpoint the local tip has reached MUST be refused and charged before the already-stored success path if it is not on the current chain; a stored current-chain ancestor MAY succeed without charge. A chain with equal work SHALL still be fetched. A fetch that stopped on a cap before the announced block MUST NOT be weighed this way.
+
+**BV-CATCHUP-031.** When every peer catchup asked for a block's subtree or subtree data answered HTTP 404, and the local tip is that block's parent, catchup SHALL stop at that block. It SHALL log one error naming the block and saying the node needs a reseed, and set `teranode_blockvalidation_catchup_block_data_gone` to 1. While the stop holds, a catchup request announced by a peer that answered 404, or by no named peer, SHALL be skipped; a request from any other peer SHALL run. The first request 10 minutes or more after the stop SHALL run as a recheck, and each recheck SHALL set the next one 10 minutes later. The stop SHALL end, and the gauge return to 0, when the tip is no longer that parent.
 
 ### Quick Validation Contract (`BV-QUICK-NNN`)
 
@@ -538,7 +540,7 @@ In catchup, a peer past its decline budget SHALL be skipped and alternative peer
 
 **BV-PEER-006.** A failure caused by this node MUST NOT be charged to any peer. This covers: storage errors, unavailable local services, cancellation, FSM refusal, local policy decline, local wait timeouts, HEADER-CONTEXT, Block Assembly being behind, and HTTP 429 from the peer.
 
-**BV-PEER-007.** A subtree-data fetch failure during catchup MUST be charged to the peer that served the failing fetch, once per catchup cycle. The catchup primary MUST NOT be charged for another peer's failure.
+**BV-PEER-007.** A subtree-data fetch failure during catchup MUST be charged to the peer that served the failing fetch, once per catchup cycle. The catchup primary MUST NOT be charged for another peer's failure. When two or more peers were asked for a subtree and every one answered HTTP 404, none of them SHALL be charged for it (BV-CATCHUP-031).
 
 **BV-PEER-008.** A peer response with status 200 whose body is short, empty, or does not match the requested subtree SHALL earn exactly one retry against the same peer with a cache-busting query parameter, before failing over to another peer.
 
@@ -950,6 +952,8 @@ stateDiagram-v2
 
 **AC-BV-CATCHUP-026.1.** Given the local Blockchain store fails `GetBlockLocator` 5 times during header fetches from peer P, then P's circuit breaker MUST remain closed.
 
+**AC-BV-CATCHUP-031.1.** Given the tip is block P and two peers both answer 404 for a subtree of P's child, then a new announcement from either peer within 10 minutes MUST NOT start a catchup, and neither peer MUST be charged.
+
 **AC-BV-CATCHUP-030.1.** Given the local tip has reached checkpoint height 120 and a peer offers a lighter fork beginning at height 101, then catchup MUST refuse it at step 5.2 as an invalid peer response and charge the peer before the less-work no-op; no block MUST be fetched and no `mined_set` MUST be cleared. Given the target is already stored on that side chain at height 101, catchup MUST still refuse and charge the peer before reporting an already-stored success. A stored current-chain target MUST NOT be refused by this rule.
 
 **AC-BV-QUICK-001.1.** Given the highest checkpoint verified in a catchup is at height 1000 while a configured checkpoint exists at 2000 outside the fetched range, then the block at height 1001 MUST take full validation.
@@ -1173,6 +1177,7 @@ flowchart TD
 - `TestRestoreFSMState_ExhaustedPersistenceRetriesRemainCatching`: BV-STATE-003 (pins the current, non-conforming behaviour)
 - `TestStateMatrix` (`Server_test.go`, on the blockchain service's FSM through `testhelpers.WithFSM`): BV-STATE-001 for every row but Kafka consumption and adaptive fetch mode, which need `Start`; BV-STATE-002 outside a catchup. The IDLE refusal's "no peer charge" is `TestProcessCatchupChItem_OperatorIdleIsNotPeerFailure`
 - `TestIsPeerBad_UnknownPeerFailsOpen`, `TestReleaseCatchupLock_ExternalErrorChargesOnlyTheFailingPeers`: BV-PEER-003, BV-PEER-007
+- `TestFetchAndStoreSubtreeAndSubtreeData_EveryPeerAnswersNotFound`, `TestProcessCatchupChItem` (data gone subtests): BV-CATCHUP-031, BV-PEER-007
 - `TestReadinessFailsWhenAnyWiredDependencyFails`, `TestHealthGRPCDoesNotCallItself`: BV-OBSERVABILITY-001, BV-OBSERVABILITY-002 and BV-OBSERVABILITY-004, on the blockchain service's FSM through `testhelpers.WithFSM`. BV-OBSERVABILITY-003 is `TestStateMatrix`'s readiness row
 
 ---

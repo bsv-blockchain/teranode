@@ -116,10 +116,9 @@ type catchupWalk struct {
 
 // tryAlternativePeersForCatchup attempts catchup with alternative peers from the P2P service.
 // It skips the excludePeerID, any peers marked as malicious, and peers that answered 404 for a
-// block whose data is gone, including the peers in skip. A gone verdict records the stop and moves
-// on to the next peer.
-func (u *Server) tryAlternativePeersForCatchup(ctx context.Context, block *model.Block, excludePeerID string, skip []string) catchupWalk {
-	walk := catchupWalk{answered404: slices.Clone(skip)}
+// block whose data is gone. A gone verdict records the stop and moves on to the next peer.
+func (u *Server) tryAlternativePeersForCatchup(ctx context.Context, block *model.Block, excludePeerID string) catchupWalk {
+	var walk catchupWalk
 
 	blockHash := block.Hash()
 	bestPeers, peerErr := u.selectBestPeersForCatchup(ctx, block.Height)

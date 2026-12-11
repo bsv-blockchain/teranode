@@ -6645,62 +6645,34 @@ func TestFetchSubtreeDataForBlock_AsksTheCatchupPeerBeforeDataGone(t *testing.T)
 
 	high1, high2 := peer.ID("high-1").String(), peer.ID("high-2").String()
 
-	// Six transactions: a coinbase and three spends in subtree 0, two more in subtree 1.
-	txs := transactions.CreateTestTransactionChainWithCount(t, 8)
-
-	first, err := subtreepkg.NewIncompleteTreeByLeafCount(4)
-	require.NoError(t, err)
-	require.NoError(t, first.AddCoinbaseNode())
-	firstNodes := append([]byte{}, subtreepkg.CoinbasePlaceholderHashValue[:]...)
-	firstData := subtreepkg.NewSubtreeData(first)
-	require.NoError(t, firstData.AddTx(txs[0], 0))
-
-	for i := 1; i <= 3; i++ {
-		require.NoError(t, first.AddNode(*txs[i].TxIDChainHash(), uint64(i), uint64(10+i)))
-		firstNodes = append(firstNodes, txs[i].TxIDChainHash()[:]...)
-		require.NoError(t, firstData.AddTx(txs[i], i))
-	}
-
-	firstDataBytes, err := firstData.Serialize()
-	require.NoError(t, err)
-
-	second, err := subtreepkg.NewIncompleteTreeByLeafCount(2)
-	require.NoError(t, err)
-	secondNodes := []byte{}
-	secondData := subtreepkg.NewSubtreeData(second)
-
-	for i := 4; i <= 5; i++ {
-		require.NoError(t, second.AddNode(*txs[i].TxIDChainHash(), uint64(i), uint64(10+i)))
-		secondNodes = append(secondNodes, txs[i].TxIDChainHash()[:]...)
-	}
-
-	for i := 4; i <= 5; i++ {
-		require.NoError(t, secondData.AddTx(txs[i], i-4))
-	}
-
-	secondDataBytes, err := secondData.Serialize()
-	require.NoError(t, err)
-
-	firstHash, secondHash := first.RootHash(), second.RootHash()
+	subtrees := newTwoSubtrees(t)
+	firstHash, secondHash := subtrees.firstHash, subtrees.secondHash
 	parent := chainhash.HashH([]byte("source-peer-parent"))
 	merkle := chainhash.HashH([]byte("source-peer-merkle"))
 
 	for _, tc := range []struct {
 		name          string
 		sourceServes  bool
+		storeFails    bool
 		wantGonePeers []string
 		wantCharged   []string
 	}{
 		{name: "the catchup peer serves the subtree", sourceServes: true, wantCharged: []string{high1, high2}},
 		{name: "the catchup peer answers 404 too", wantGonePeers: []string{high1, high2, sourceID}},
+		{name: "storing the catchup peer's subtree fails here", sourceServes: true, storeFails: true, wantCharged: []string{high1, high2}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tSettings := test.CreateBaseTestSettings(t)
 			tSettings.BlockValidation.CatchupParallelFetchEnabled = true
 
+			var store blob.Store = memory.New()
+			if tc.storeFails {
+				store = &subtreeListSetFailingStore{Store: store, hash: *secondHash}
+			}
+
 			server := &Server{
 				logger:       ulogger.TestLogger{},
-				subtreeStore: memory.New(),
+				subtreeStore: store,
 				settings:     tSettings,
 				// Both advertise a height the catch-up peer is below. Distinct scores fix the order,
 				// so subtree 1 goes to high-1 and high-2 is its only alternative.
@@ -6714,12 +6686,12 @@ func TestFetchSubtreeDataForBlock_AsksTheCatchupPeerBeforeDataGone(t *testing.T)
 			httpmock.ActivateNonDefault(util.HTTPClient())
 			defer httpmock.DeactivateAndReset()
 
-			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree/%s", sourceURL, firstHash.String()), httpmock.NewBytesResponder(http.StatusOK, firstNodes))
-			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree_data/%s", sourceURL, firstHash.String()), httpmock.NewBytesResponder(http.StatusOK, firstDataBytes))
+			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree/%s", sourceURL, firstHash.String()), httpmock.NewBytesResponder(http.StatusOK, subtrees.firstNodes))
+			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree_data/%s", sourceURL, firstHash.String()), httpmock.NewBytesResponder(http.StatusOK, subtrees.firstData))
 
 			if tc.sourceServes {
-				httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree/%s", sourceURL, secondHash.String()), httpmock.NewBytesResponder(http.StatusOK, secondNodes))
-				httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree_data/%s", sourceURL, secondHash.String()), httpmock.NewBytesResponder(http.StatusOK, secondDataBytes))
+				httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree/%s", sourceURL, secondHash.String()), httpmock.NewBytesResponder(http.StatusOK, subtrees.secondNodes))
+				httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree_data/%s", sourceURL, secondHash.String()), httpmock.NewBytesResponder(http.StatusOK, subtrees.secondData))
 			} else {
 				httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree/%s", sourceURL, secondHash.String()), httpmock.NewStringResponder(http.StatusNotFound, "not found"))
 			}
@@ -6742,6 +6714,18 @@ func TestFetchSubtreeDataForBlock_AsksTheCatchupPeerBeforeDataGone(t *testing.T)
 
 			failed := server.activeCatchupCtx.failedPeers
 
+			if tc.storeFails {
+				require.Error(t, err)
+				require.False(t, errors.Is(err, errors.ErrExternal), "our own store failing is not the peers' all-failed error")
+				require.Nil(t, blockDataGoneFrom(err))
+
+				for _, id := range tc.wantCharged {
+					require.Contains(t, failed, id, "a 404 for data another peer served is the peer's fault")
+				}
+
+				return
+			}
+
 			if tc.sourceServes {
 				require.NoError(t, err)
 				require.Contains(t, contributing, sourceID)
@@ -6761,6 +6745,20 @@ func TestFetchSubtreeDataForBlock_AsksTheCatchupPeerBeforeDataGone(t *testing.T)
 			require.Empty(t, failed, "a 404 from every peer is pruned data, not a peer fault")
 		})
 	}
+}
+
+// subtreeListSetFailingStore fails to store the subtree list for hash, as a failing disk would.
+type subtreeListSetFailingStore struct {
+	blob.Store
+	hash chainhash.Hash
+}
+
+func (s *subtreeListSetFailingStore) Set(ctx context.Context, key []byte, fileType fileformat.FileType, value []byte, opts ...options.FileOption) error {
+	if fileType == fileformat.FileTypeSubtreeToCheck && chainhash.Hash(key) == s.hash {
+		return errors.NewStorageError("subtree store unavailable")
+	}
+
+	return s.Store.Set(ctx, key, fileType, value, opts...)
 }
 
 // A block whose data is gone from every peer must not cost the blocks before it: they are delivered
