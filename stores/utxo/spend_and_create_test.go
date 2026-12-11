@@ -79,8 +79,10 @@ type unfinishedSequentialStore struct {
 
 	finishCtxErr  error
 	reverseCtxErr error
-	reverseCalls  int
-	unchecked     []chainhash.Hash
+	// finishBudget and reverseBudget are the time each context had left when its call began.
+	finishBudget, reverseBudget time.Duration
+	reverseCalls                int
+	unchecked                   []chainhash.Hash
 }
 
 func (u *unfinishedSequentialStore) Create(ctx context.Context, tx *bt.Tx, h uint32, opts ...CreateOption) (*meta.Data, error) {
@@ -94,9 +96,13 @@ func (u *unfinishedSequentialStore) SpendRollbackTimeout() time.Duration { retur
 
 func (u *unfinishedSequentialStore) FinishFoundUnfinished(ctx context.Context, _ *bt.Tx, _ chainhash.Hash) error {
 	u.finishCtxErr = ctx.Err()
+	u.finishBudget = budget(ctx)
 
 	if u.finishWaits {
-		<-ctx.Done()
+		select {
+		case <-ctx.Done():
+		case <-time.After(time.Second):
+		}
 
 		return errors.NewStorageError("finish timed out", ctx.Err())
 	}
@@ -107,12 +113,22 @@ func (u *unfinishedSequentialStore) FinishFoundUnfinished(ctx context.Context, _
 func (u *unfinishedSequentialStore) ReverseMissing(ctx context.Context, _ *bt.Tx, _ chainhash.Hash, _ uint32) (bool, error) {
 	u.reverseCalls++
 	u.reverseCtxErr = ctx.Err()
+	u.reverseBudget = budget(ctx)
 
 	return u.reversed, u.reverseErr
 }
 
 func (u *unfinishedSequentialStore) ReportUncheckedReleases(txids []chainhash.Hash) {
 	u.unchecked = append(u.unchecked, txids...)
+}
+
+// budget is the time ctx has left, or an hour past any test's bound when it has no deadline.
+func budget(ctx context.Context) time.Duration {
+	if deadline, ok := ctx.Deadline(); ok {
+		return time.Until(deadline)
+	}
+
+	return time.Hour
 }
 
 // boundedSequentialStore names its own rollback bound.
@@ -185,6 +201,11 @@ func TestSequentialSpendAndCreate(t *testing.T) {
 			require.ErrorIs(t, err, tc.want)
 			require.NoError(t, u.finishCtxErr, "the finish ran under the caller's ended context")
 			require.NoError(t, u.reverseCtxErr, "the probe ran under an ended context")
+			require.LessOrEqual(t, u.finishBudget, 50*time.Millisecond, "the finish runs under the store's rollback bound")
+
+			if tc.wantReverse {
+				require.LessOrEqual(t, u.reverseBudget, 50*time.Millisecond, "the probe runs under the store's rollback bound")
+			}
 			require.Equal(t, tc.wantReverse, u.reverseCalls == 1)
 			require.Equal(t, tc.wantReport, len(u.unchecked) == 1)
 			require.Zero(t, u.unspendCalls, "a found record's spends are never rolled back")
