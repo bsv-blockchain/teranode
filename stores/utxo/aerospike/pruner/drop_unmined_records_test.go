@@ -40,6 +40,18 @@ func TestDropUnminedRecords(t *testing.T) {
 	fenced := func() aerospike.BinMap {
 		return aerospike.BinMap{svc.fieldUnminedSince: 7, svc.fieldConflicting: true, svc.fieldCreating: true}
 	}
+	unfinishedMaster := func() *aerospike.Result {
+		bins := fenced()
+		bins[svc.fieldTotalExtraRecs] = 0
+
+		return record(0, bins)
+	}
+	externalFenced := func() aerospike.BinMap {
+		bins := fenced()
+		bins[svc.fieldExternal] = true
+
+		return bins
+	}
 
 	tests := []struct {
 		name          string
@@ -53,9 +65,11 @@ func TestDropUnminedRecords(t *testing.T) {
 		{name: "mined master", rec: master(aerospike.BinMap{}), wantDeletable: true},
 		{name: "unmined master", rec: master(unmined), wantDeletable: false},
 		{name: "unmined conflicting master", rec: master(unminedConflicting), wantDeletable: true},
-		{name: "master holding the creating bin", rec: master(fenced()), wantCreating: true},
-		{name: "legacy master without totalExtraRecs, holding the creating bin", rec: record(0, fenced()), wantCreating: true},
-		{name: "page of a master holding the creating bin", rec: record(1, aerospike.BinMap{}), reads: []masterRead{{record: &aerospike.Record{Bins: fenced()}}}, wantReads: true, wantCreating: true},
+		{name: "unfinished record", rec: unfinishedMaster(), wantCreating: true},
+		{name: "unfinished record without totalExtraRecs", rec: record(0, fenced()), wantCreating: true},
+		{name: "multi-record master a failed create left holding the creating bin", rec: master(fenced()), wantDeletable: true},
+		{name: "external record a failed create left holding the creating bin", rec: record(0, externalFenced()), wantDeletable: true},
+		{name: "page of a multi-record master holding the creating bin", rec: record(1, aerospike.BinMap{}), reads: []masterRead{{record: &aerospike.Record{Bins: fenced()}}}, wantDeletable: true, wantReads: true},
 		{name: "legacy master without totalExtraRecs, mined", rec: record(0, aerospike.BinMap{}), wantDeletable: true},
 		{name: "legacy master without totalExtraRecs, unmined", rec: record(0, aerospike.BinMap{svc.fieldUnminedSince: 7}), wantDeletable: false},
 		{name: "legacy master without totalExtraRecs, unmined conflicting", rec: record(0, aerospike.BinMap{svc.fieldUnminedSince: 7, svc.fieldConflicting: true}), wantDeletable: true},

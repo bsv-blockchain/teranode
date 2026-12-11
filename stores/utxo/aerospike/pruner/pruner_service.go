@@ -63,13 +63,13 @@ var prometheusUtxoRecordsSkippedUnmined = promauto.NewCounter(prometheus.Counter
 	Help: "Total number of records kept by the pruner because they are currently unmined and not conflicting",
 })
 
-// prometheusUtxoRecordsKeptCreating counts records the pruner kept because they hold the creating bin:
-// an unfinished record whose write, settle or release has not finished. Such a record keeps its
+// prometheusUtxoRecordsKeptCreating counts records the pruner kept because they are unfinished records
+// (unfinishedRecord) whose write, settle or release has not finished. Such a record keeps its
 // deleteAtHeight, so it is counted again on each pass until that call finishes it. Package-level for
 // the same reason as prometheusUtxoRecordsSkippedUnmined.
 var prometheusUtxoRecordsKeptCreating = promauto.NewCounter(prometheus.CounterOpts{
 	Name: "utxo_pruner_records_kept_creating_total",
-	Help: "Total number of times the pruner kept a record because it holds the creating bin, an unfinished record not yet finished, settled or released; counted on each pass that finds it",
+	Help: "Total number of times the pruner kept an unfinished record (the creating bin set on a single record with its body inline) not yet finished, settled or released; counted on each pass that finds it",
 })
 
 // prometheusUtxoDAHClearedUnmined counts records whose deleteAtHeight the pruner cleared because they
@@ -1094,13 +1094,13 @@ func (s *Service) processRecordChunkWith(ctx context.Context, blockHeight uint32
 	return processedCount, skippedCount, nil
 }
 
-// masterRead is the result of reading one master record's unminedSince, conflicting and creating bins.
+// masterRead is the result of reading one master record's unminedSince and conflicting bins.
 type masterRead struct {
 	record *aerospike.Record
 	err    error
 }
 
-// readMasters reads the unminedSince, conflicting and creating bins of the given master keys in one batch.
+// readMasters reads the unminedSince and conflicting bins of the given master keys in one batch.
 // A returned error means the whole batch failed.
 func (s *Service) readMasters(keys []*aerospike.Key) ([]masterRead, error) {
 	if s.readMastersFn != nil {
@@ -1112,7 +1112,7 @@ func (s *Service) readMasters(keys []*aerospike.Key) ([]masterRead, error) {
 
 	batchRecords := make([]aerospike.BatchRecordIfc, len(keys))
 	for i, key := range keys {
-		batchRecords[i] = aerospike.NewBatchRead(readPolicy, key, []string{s.fieldUnminedSince, s.fieldConflicting, s.fieldCreating})
+		batchRecords[i] = aerospike.NewBatchRead(readPolicy, key, []string{s.fieldUnminedSince, s.fieldConflicting})
 	}
 
 	if err := s.batchOperate(batchRecords); err != nil {
@@ -1129,12 +1129,14 @@ func (s *Service) readMasters(keys []*aerospike.Key) ([]masterRead, error) {
 }
 
 // dropUnminedRecords removes from the chunk every record that is currently unmined (unminedSince set)
-// and not conflicting, and every record that holds the creating bin, and returns the remaining records
-// plus the number dropped.
+// and not conflicting, and every unfinished record, and returns the remaining records plus the number
+// dropped.
 //
-// A record that holds the creating bin is an unfinished record (CreateUnfinished) whose write, settle or
-// release has not finished, and may own spends whatever its other bins say. It keeps its
-// deleteAtHeight for the call that finishes it, and is counted as kept for that bin, not as unmined.
+// An unfinished record (unfinishedRecord: the creating bin set on a single record with its body inline,
+// the shape CreateUnfinished writes) is one whose write, settle or release has not finished, and may own
+// spends whatever its other bins say. It keeps its deleteAtHeight for the call that finishes it, and is
+// counted as kept for that, not as unmined. A multi-record or external create that left its creating
+// bin set is judged as on main; an unfinished record has no pagination records.
 //
 // This is defence in depth, not a guarantee. A transaction marked unmined by
 // MarkTransactionsOnLongestChain(false) keeps its deleteAtHeight, so the DAH query can return it.
@@ -1168,13 +1170,15 @@ func (s *Service) dropUnminedRecords(chunk []*aerospike.Result) ([]*aerospike.Re
 		return !conflicting
 	}
 
-	// A record that holds the creating bin is still being written, or is an unfinished record whose
-	// settle or release has not finished, and may own spends whatever its delete height. It is kept,
-	// and its delete height left for the call that finishes it.
-	holdsCreating := func(bins aerospike.BinMap) bool {
+	// An unfinished record is still being written, or its settle or release has not finished, and it
+	// may own spends whatever its delete height. It is kept, and its delete height left for the call
+	// that finishes it. The shape is the store's own (unfinishedShape in the aerospike package).
+	unfinishedRecord := func(bins aerospike.BinMap) bool {
 		creating, _ := bins[s.fieldCreating].(bool)
+		extra, _ := bins[s.fieldTotalExtraRecs].(int)
+		external, _ := bins[s.fieldExternal].(bool)
 
-		return creating
+		return creating && extra == 0 && !external
 	}
 
 	type pagination struct {
@@ -1224,7 +1228,7 @@ func (s *Service) dropUnminedRecords(chunk []*aerospike.Result) ([]*aerospike.Re
 
 		bins := rec.Record.Bins
 
-		if holdsCreating(bins) {
+		if unfinishedRecord(bins) {
 			protect(i)
 
 			keptCreating++
@@ -1303,8 +1307,6 @@ func (s *Service) dropUnminedRecords(chunk []*aerospike.Result) ([]*aerospike.Re
 		}
 
 		for i, p := range pages {
-			creating := false
-
 			keep := batchErr != nil || len(reads) != len(pages)
 			if !keep {
 				r := reads[i]
@@ -1316,8 +1318,6 @@ func (s *Service) dropUnminedRecords(chunk []*aerospike.Result) ([]*aerospike.Re
 					keep = !(errors.As(r.err, &asErr) && asErr.Matches(types.KEY_NOT_FOUND_ERROR))
 				case r.record == nil || r.record.Bins == nil:
 					keep = true // neither an error nor a record: ambiguous
-				case holdsCreating(r.record.Bins):
-					keep, creating = true, true
 				default:
 					keep = isProtected(r.record.Bins)
 					if keep {
@@ -1329,10 +1329,6 @@ func (s *Service) dropUnminedRecords(chunk []*aerospike.Result) ([]*aerospike.Re
 
 			if keep {
 				protect(p.idx)
-			}
-
-			if creating {
-				keptCreating++
 			}
 		}
 	}
