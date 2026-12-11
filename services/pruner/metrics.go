@@ -11,6 +11,8 @@ var (
 	prunerDuration *prometheus.HistogramVec
 	prunerSkipped  *prometheus.CounterVec
 	prunerErrors   *prometheus.CounterVec
+	// prunerLaneFloors counts lanes by what the lane floor writer did with their floor
+	prunerLaneFloors *prometheus.CounterVec
 
 	// Pruner operation metrics
 	prunerUpdatingParents  prometheus.Counter
@@ -39,6 +41,7 @@ var (
 	stampTimerDrains      prometheus.Counter
 	stampResidualLag      prometheus.Gauge
 	stampDrainStarted     prometheus.Gauge
+	stampCompleteFloor    prometheus.Gauge
 	stampWindowsPerDrain  prometheus.Histogram
 	stampPagesPerDrain    prometheus.Histogram
 	stampDrainDuration    prometheus.Histogram
@@ -89,6 +92,16 @@ func _initPrometheusMetrics() {
 			Help:      "Total number of pruner errors",
 		},
 		[]string{"operation"}, // "preserve_parents", "expire_preservations", "dah_pruner"
+	)
+
+	prunerLaneFloors = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "pruner",
+			Name:      "lane_floors_total",
+			Help:      "Lanes the lane floor writer computed a floor for, by outcome: moved, unchanged (stored again at the new anchor), or refused (no floor could be made)",
+		},
+		[]string{"outcome"},
 	)
 
 	prunerUpdatingParents = promauto.NewCounter(
@@ -265,6 +278,13 @@ func _initPrometheusMetrics() {
 		},
 	)
 
+	stampCompleteFloor = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Name: "pruner_stamp_complete_floor_height",
+			Help: "First height the stamp has not completed, from the last successful read as a drain exited (0 until the first); the tip less this is how far the stamp trails",
+		},
+	)
+
 	stampWindowsPerDrain = promauto.NewHistogram(
 		prometheus.HistogramOpts{
 			Name:    "pruner_stamp_windows_per_drain",
@@ -280,6 +300,16 @@ func _initPrometheusMetrics() {
 			Buckets: prometheus.ExponentialBuckets(1, 4, 8), // 1 to 16384
 		},
 	)
+
+	// Every outcome and skip reason is exported at zero from the start, so the first one after a
+	// restart shows in increase() rather than being born at one, provided a scrape saw the zero.
+	for _, outcome := range []string{"completed", "nothing_stampable", "abandoned", "ancestry_rejected", "error"} {
+		stampDrains.WithLabelValues(outcome)
+	}
+
+	for _, reason := range []string{"no_chain_client", "lock_held", "below_min_height", "catchup_mode", "fsm_error", "block_assembly_timeout"} {
+		stampWakesSkipped.WithLabelValues(reason)
+	}
 
 	stampDrainDuration = promauto.NewHistogram(
 		prometheus.HistogramOpts{

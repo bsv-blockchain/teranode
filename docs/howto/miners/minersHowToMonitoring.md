@@ -128,6 +128,12 @@ Also watch:
   `teranode_propagation_invalid_transactions` — a sustained non-zero rate
   (rather than occasional spikes from normal network traffic) suggests policy
   misconfiguration or an upstream data problem.
+- `teranode_propagation_rejected_transactions_total{reason="missing_parent"}`
+  — with in-process validation, transactions rejected with 422 because a
+  parent was not found. Propagation also logs these at INFO, rate-limited,
+  naming the transaction and the parent. A steady rate usually means a client
+  is resubmitting transactions whose parents this node never saw or has
+  already pruned.
 - `teranode_aerospike_utxo_errors`, `teranode_aerospike_txmeta_errors`, and
   the SQL-store equivalents (`teranode_sql_utxo_errors`) — any sustained rate
   here points at store-level trouble (disk, memory pressure, connectivity),

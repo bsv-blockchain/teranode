@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 )
 
@@ -196,3 +197,17 @@ func UsePrunerServiceForTest(t testing.TB) {
 		prunerServiceHolderCond.Broadcast()
 	})
 }
+
+// ExternalParentOutputsForTest returns what the outpoint lookups read of the external parent hash
+// at creationHeight's era, as a transaction without inputs whose dropped outputs are nil.
+func (s *Store) ExternalParentOutputsForTest(ctx context.Context, hash chainhash.Hash, creationHeight uint32) (*bt.Tx, error) {
+	outputs, err := s.externalParentOutputs(ctx, hash, creationHeight)
+	if err != nil {
+		return nil, err
+	}
+
+	return outputs.tx(), nil
+}
+
+// LaneAuditWorkerCount exposes laneAuditWorkerCount, whose result no scan makes observable.
+var LaneAuditWorkerCount = laneAuditWorkerCount

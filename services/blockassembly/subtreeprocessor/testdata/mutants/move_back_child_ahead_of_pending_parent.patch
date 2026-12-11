@@ -1,13 +1,13 @@
 diff --git a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
-index e9d592ca4..42230c690 100644
+index a4a5c1340..2f9807ab0 100644
 --- a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
 +++ b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
-@@ -6782,7 +6782,7 @@ func (stp *SubtreeProcessor) moveBackBlockBulkBuild(ctx context.Context, block *
- 				continue
- 			}
+@@ -6735,7 +6735,7 @@ func (stp *SubtreeProcessor) moveBackBlockBulkBuild(ctx context.Context, block *
+ 					continue
+ 				}
  
--			if held != nil && held.hold(flatNodes[i], flatInpoints[i].ParentTxHashes) {
-+			if false && held != nil && held.hold(flatNodes[i], flatInpoints[i].ParentTxHashes) {
- 				continue
- 			}
+-				if held != nil && held.hold(flatNodes[i], flatInpoints[i].ParentTxHashes) {
++				if false && held != nil && held.hold(flatNodes[i], flatInpoints[i].ParentTxHashes) {
+ 					continue
+ 				}
  

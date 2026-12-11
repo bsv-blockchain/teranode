@@ -27,6 +27,11 @@ const (
 	StrictCacheRead = "cache_read"
 	// StrictStoreRead: an authoritative read of a record, a parent or a create's result.
 	StrictStoreRead = "store_read"
+	// StrictHandoffReceived: a transaction block assembly was handed for its pool.
+	StrictHandoffReceived = "handoff_received"
+	// StrictMinedStep: block validation's mined step, which leaves a block not yet mined when its
+	// lane rows cannot be proven complete.
+	StrictMinedStep = "mined_step"
 )
 
 // Why strict input was refused: the reason label.
@@ -43,8 +48,28 @@ const (
 	// StrictReasonParentMissing: a parent without a valid lane position.
 	StrictReasonParentMissing = "parent_missing"
 	// StrictReasonParentsNotRead: a txmeta entry whose sender read no parent positions, as a
-	// below-checkpoint outpoint-only spend does not.
+	// below-checkpoint outpoint-only spend on the SQL store does not.
 	StrictReasonParentsNotRead = "parents_not_read"
+	// StrictReasonBitmapsAbsent: a subtree of the block has no lane bitmaps file.
+	StrictReasonBitmapsAbsent = "bitmaps_absent"
+	// StrictReasonBitmapsUnreadable: a subtree's lane bitmaps file could not be read or decoded.
+	StrictReasonBitmapsUnreadable = "bitmaps_unreadable"
+	// StrictReasonBitmapsForeign: a subtree's lane bitmaps file names another subtree.
+	StrictReasonBitmapsForeign = "bitmaps_foreign"
+	// StrictReasonBitmapsTimedOut: a subtree's lane bitmaps file was not read in time.
+	StrictReasonBitmapsTimedOut = "bitmaps_timed_out"
+	// StrictReasonCountMismatch: the rows hold more or fewer members than the block has
+	// transactions with a record.
+	StrictReasonCountMismatch = "count_mismatch"
+	// StrictReasonMembershipMismatch: the rows and the positions the block's mined write returned
+	// disagree.
+	StrictReasonMembershipMismatch = "membership_mismatch"
+	// StrictReasonMembershipUnread: a route of the block's mined write could not say a member's own
+	// lane position, so the rows could not be checked against it.
+	StrictReasonMembershipUnread = "membership_unread"
+	// StrictReasonHeal: the setMined worker would write a block's missing records again, the heal of a
+	// quick validation that stopped part way, which deletes the block's lane bitmaps files first.
+	StrictReasonHeal = "heal"
 )
 
 // TxMetaRefusals counts one Kafka message's txmeta entries refused under strict lane input, by
@@ -118,7 +143,7 @@ func strictRefusals() *prometheus.CounterVec {
 			Namespace: "teranode",
 			Subsystem: "lane",
 			Name:      "strict_refusals_total",
-			Help:      "Inputs refused because a required lane position was missing or invalid, while lane input is strict: at utxostore_laneMigration rows and lanes, and at shadow once the historical conversion has finished. By service, boundary (txmeta_received, txmeta_sent, cache_admit, cache_read, store_read) and reason (plain_format, own_only_format, malformed, own_missing, parent_missing, parents_not_read). The txmeta consumers also log one error line per message. Where it would otherwise publish txmeta, the validator skips, without an error or a log line, the entries it cannot carry positions for by design: at txmeta_sent, parents_not_read for a transaction whose parent positions it did not read (a below-checkpoint outpoint-only spend) and own_missing for one it created no record for. Any other txmeta_sent refusal fails the send: the validator logs it and keeps the transaction it has already stored",
+			Help:      "Inputs refused because a required lane position was missing or invalid, while lane input is strict: at utxostore_laneMigration rows and lanes, and at shadow once the historical conversion has finished. By service, boundary (txmeta_received, txmeta_sent, cache_admit, cache_read, store_read, handoff_received, mined_step) and reason (plain_format, own_only_format, malformed, own_missing, parent_missing, parents_not_read; at mined_step bitmaps_absent, bitmaps_unreadable, bitmaps_foreign and bitmaps_timed_out per subtree, and count_mismatch, membership_mismatch, membership_unread and heal per block). A mined_step refusal leaves the block not yet mined, and the setMined retry runs the step again. The txmeta consumers also log one error line per message. Where it would otherwise publish txmeta, the validator skips, without an error or a log line, the entries it cannot carry positions for by design: at txmeta_sent, parents_not_read for a transaction whose parent positions it did not read (a below-checkpoint outpoint-only spend on the SQL store, whose spends answer no parent positions) and own_missing for one it created no record for. Any other txmeta_sent refusal fails the send: the validator logs it and keeps the transaction it has already stored. At store_read, parent_missing also counts a spend the utxoset or Aerospike store refused for a parent without a lane position",
 		}, []string{"service", "boundary", "reason"})
 	})
 

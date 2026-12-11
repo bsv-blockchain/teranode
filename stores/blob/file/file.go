@@ -929,7 +929,10 @@ func (s *File) SetFromReader(ctx context.Context, key []byte, fileType fileforma
 
 	// Write header unless SkipHeader option is set. Write it to both the file and the hasher.
 	if !merged.SkipHeader {
-		header := fileformat.NewHeader(fileType)
+		header, err := fileformat.NewHeaderVersion(fileType, merged.FormatVersion)
+		if err != nil {
+			return errors.NewStorageError("[File][SetFromReader] [%s] no header for this format version", filename, err)
+		}
 
 		headerDst := io.Writer(file)
 		if hasher != nil {
@@ -951,7 +954,7 @@ func (s *File) SetFromReader(ctx context.Context, key []byte, fileType fileforma
 		return errors.NewStorageError("[File][SetFromReader] [%s] reader provided zero bytes of data", filename)
 	}
 
-	if err = s.syncAndCloseTempFile(file, tmpFilename); err != nil {
+	if err = s.syncAndCloseTempFile(file, tmpFilename, merged.RequireDurable); err != nil {
 		file = nil
 		return err
 	}
@@ -974,6 +977,13 @@ func (s *File) SetFromReader(ctx context.Context, key []byte, fileType fileforma
 func (s *File) publishTempFile(tmpFilename, filename string, merged *options.Options, hasher hash.Hash) error {
 	if err := s.renameTempFile(tmpFilename, filename, merged.AllowOverwrite, merged.ExclusivePublish); err != nil {
 		return err
+	}
+
+	// The blob is published; a durable write still fails if its directory entry cannot be synced.
+	if merged.RequireDurable {
+		if err := s.syncDirsUpToRoot(filename); err != nil {
+			return errors.NewStorageError("[File][%s] published, but its directory could not be synced", filename, err)
+		}
 	}
 
 	if !s.checksum {
@@ -1748,13 +1758,15 @@ func (s *File) createTempSibling(filename string, perm os.FileMode) (*os.File, s
 // operation fully crash-proof by itself: the directory entry created by the later rename
 // has its own durability boundary, handled best-effort by syncParentDirBestEffort.
 //
+// durable (options.WithRequireDurable) syncs the file whatever the fsyncMode.
+//
 // Close errors are treated as write failures. Some filesystems report delayed write
 // errors on close, so a caller must not publish the temp file if this function returns
 // an error. If Sync fails, this function still attempts to close the descriptor and logs
 // a close failure without replacing the original sync error.
-func (s *File) syncAndCloseTempFile(file *os.File, tmpFilename string) error {
-	if s.fsyncMode != fsyncModeNone {
-		if err := file.Sync(); err != nil {
+func (s *File) syncAndCloseTempFile(file *os.File, tmpFilename string, durable bool) error {
+	if s.fsyncMode != fsyncModeNone || durable {
+		if err := syncToDisk(file); err != nil {
 			if closeErr := file.Close(); closeErr != nil {
 				s.logger.Warnf("[File][%s] failed to close temporary file after sync error: %v", tmpFilename, closeErr)
 			}
@@ -1792,28 +1804,72 @@ func (s *File) syncParentDirBestEffort(filename string) {
 		return
 	}
 
+	if err := s.syncParentDir(filename); err != nil {
+		s.debugf("[File][%s] %v", filename, err)
+	}
+}
+
+// syncToDisk syncs a temporary file, or a directory for a write with options.WithRequireDurable.
+// A test replaces it to see the syncs and make one fail.
+var syncToDisk = func(f *os.File) error { return f.Sync() }
+
+// syncParentDir syncs the directory holding filename and returns any failure.
+
+func (s *File) syncParentDir(filename string) error {
 	rel, err := s.storeRelPath(filename)
 	if err != nil {
-		s.debugf("[File][%s] failed to calculate parent directory for sync: %v", filename, err)
-		return
+		return errors.NewStorageError("failed to calculate parent directory for sync", err)
 	}
 
 	root, err := s.openStoreRoot()
 	if err != nil {
-		s.debugf("[File][%s] failed to open store root for parent sync: %v", filename, err)
-		return
+		return errors.NewStorageError("failed to open store root for parent sync", err)
 	}
 	defer root.Close()
 
 	dir, err := root.Open(filepath.Dir(rel))
 	if err != nil {
-		s.debugf("[File][%s] failed to open parent directory for sync: %v", filename, err)
-		return
+		return errors.NewStorageError("failed to open parent directory for sync", err)
 	}
 	defer dir.Close()
 
-	if err := dir.Sync(); err != nil {
-		s.debugf("[File][%s] failed to sync parent directory: %v", filename, err)
+	if err := syncToDisk(dir); err != nil {
+		return errors.NewStorageError("failed to sync parent directory", err)
+	}
+
+	return nil
+}
+
+// syncDirsUpToRoot syncs the directory holding filename and each directory above it up to and
+// including the store root, so a directory the write created is itself on disk.
+func (s *File) syncDirsUpToRoot(filename string) error {
+	rel, err := s.storeRelPath(filename)
+	if err != nil {
+		return errors.NewStorageError("failed to calculate parent directory for sync", err)
+	}
+
+	root, err := s.openStoreRoot()
+	if err != nil {
+		return errors.NewStorageError("failed to open store root for parent sync", err)
+	}
+	defer root.Close()
+
+	for dirRel := filepath.Dir(rel); ; dirRel = filepath.Dir(dirRel) {
+		dir, err := root.Open(dirRel)
+		if err != nil {
+			return errors.NewStorageError("failed to open directory %s for sync", dirRel, err)
+		}
+
+		syncErr := syncToDisk(dir)
+		_ = dir.Close()
+
+		if syncErr != nil {
+			return errors.NewStorageError("failed to sync directory %s", dirRel, syncErr)
+		}
+
+		if dirRel == "." {
+			return nil
+		}
 	}
 }
 
@@ -1990,7 +2046,7 @@ func (s *File) writeFileAtomically(filename string, data []byte, perm os.FileMod
 		return errors.NewStorageError("[File][%s] failed to write temporary file", filename, err)
 	}
 
-	if err = s.syncAndCloseTempFile(file, tmpFilename); err != nil {
+	if err = s.syncAndCloseTempFile(file, tmpFilename, false); err != nil {
 		file = nil
 		return err
 	}

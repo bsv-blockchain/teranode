@@ -562,6 +562,30 @@ func TestSubtreeStoreResult_ShutdownDuringMetaBuildBackoff_Cancelled(t *testing.
 	require.False(t, result.OK())
 }
 
+// A late announcement the notification sender does not take within the wait is given up, and the
+// drop is counted: nothing else records the lost announcement.
+func TestSubtreeStoreOutcome_LateAnnouncementSenderStalled_DropCounted(t *testing.T) {
+	setForTest(t, &lateAnnounceGiveUp, 10*time.Millisecond)
+	initPrometheusMetrics()
+
+	before := testutil.ToFloat64(prometheusBlockAssemblyLateAnnouncementDropped)
+
+	late := make(chan chainhash.Hash) // nothing reads it: the sender is stalled
+	outcome := &subtreeStoreOutcome{
+		pending: 1,
+		skip:    true,
+		late:    late,
+		settled: func(subtreeprocessor.StoreResult) bool { return true },
+		logger:  ulogger.TestLogger{},
+	}
+
+	outcome.subtreeStored(false)
+
+	require.Eventually(t, func() bool {
+		return testutil.ToFloat64(prometheusBlockAssemblyLateAnnouncementDropped) == before+1
+	}, 5*time.Second, time.Millisecond)
+}
+
 // alreadyPublished answers every subtree Set as the file store does when another writer published
 // the name between the existence check and the write.
 type alreadyPublished struct {
@@ -745,6 +769,7 @@ func TestSubtreeStoreOutcome_FailureCountedOncePerRequestAndNothingSettlesAfterT
 
 			r := <-result
 
+			require.False(t, r.CompletedAt.IsZero(), "the result records when the store settled")
 			require.Equal(t, tc.wantErr == nil, r.OK(), "%+v", r)
 			require.Equal(t, tc.wantErr, r.Err)
 			require.Equal(t, before+tc.wantNew, testutil.ToFloat64(prometheusBlockAssemblySubtreeStoreFailed))
@@ -969,4 +994,211 @@ func (m *countingFlakyReads) count() int {
 	defer m.cmu.Unlock()
 
 	return m.reads
+}
+
+// Issue 2269, plan PR 3: the storage side adds a subtree's root to the stored set when its store
+// ends with everything it has to write stored, and notes a store that failed for good.
+
+func storedSetServer(t *testing.T) (*BlockAssembly, *subtreeprocessor.StoredSet) {
+	t.Helper()
+
+	server, _, _, _ := setup(t)
+	server.storedSet = subtreeprocessor.NewStoredSet()
+
+	return server, server.storedSet
+}
+
+// A stored subtree and its meta add the root to the set when the result is posted, whether the
+// first write or a retry stored it; a settled retry is no longer in flight.
+func TestStoredSet_AStoredSubtreeAddsTheRoot(t *testing.T) {
+	tests := []struct {
+		name      string
+		failFirst bool
+	}{
+		{name: "first write"},
+		{name: "stored by a retry", failFirst: true},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			server, set := storedSetServer(t)
+			subtree, txMap := makeSubtree(t, 101)
+
+			if tc.failFirst {
+				fault := blobfault.New(server.subtreeStore)
+				fault.OnSet(subtree.RootHash()[:], fileformat.FileTypeSubtree, blobfault.Rule{FailTimes: 1})
+				server.subtreeStore = fault
+			}
+
+			p := startStorePipeline(t, server)
+			result := awaitResult(t, p.store(subtree, txMap, true))
+
+			require.True(t, result.OK(), "%+v", result)
+			require.True(t, set.Has(*subtree.RootHash()), "the root is in the set when the result is posted")
+			require.False(t, set.Retrying(*subtree.RootHash()), "nothing is left in flight")
+		})
+	}
+}
+
+func TestStoredSet_ARetryThatIsExhaustedLeavesTheRootOutAndNotesTheFailure(t *testing.T) {
+	server, set := storedSetServer(t)
+	subtree, txMap := makeSubtree(t, 103)
+
+	fault := blobfault.New(server.subtreeStore)
+	fault.OnSet(subtree.RootHash()[:], fileformat.FileTypeSubtree, blobfault.Rule{FailTimes: blobfault.Always})
+	server.subtreeStore = fault
+	setForTest(t, &subtreeRetryLimit, 1)
+
+	p := startStorePipeline(t, server)
+	result := awaitResult(t, p.store(subtree, txMap, true))
+
+	require.Error(t, result.Err)
+	require.False(t, set.Has(*subtree.RootHash()))
+	require.True(t, set.HasFailed(*subtree.RootHash()), "the processor sends it again from memory")
+	require.False(t, set.Retrying(*subtree.RootHash()))
+}
+
+// A subtree whose file landed but whose meta did not: the second request for it finds the file and
+// must build the meta, or the root never reaches the set and the prefix stops there for good.
+func TestStoredSet_AnExistingSubtreeWithoutItsMetaGetsTheMetaBuiltAndIsStored(t *testing.T) {
+	server, set := storedSetServer(t)
+	subtree, txMap := makeSubtree(t, 104)
+
+	subtreeBytes, err := subtree.Serialize()
+	require.NoError(t, err)
+	require.NoError(t, server.subtreeStore.Set(t.Context(), subtree.RootHash()[:], fileformat.FileTypeSubtree, subtreeBytes))
+
+	p := startStorePipeline(t, server)
+
+	// no Result channel: the processor's re-enqueue does not ask for one
+	errChan := make(chan error, 1)
+	p.in <- subtreeprocessor.NewSubtreeRequest{Subtree: subtree, ParentTxMap: txMap, SkipNotification: true, ErrChan: errChan}
+	require.NoError(t, <-errChan)
+
+	require.True(t, set.Has(*subtree.RootHash()), "the meta was built")
+	require.True(t, exists(t, server.subtreeStore, subtree, fileformat.FileTypeSubtreeMeta))
+}
+
+func TestStoredSet_AMetaThatFailedForGoodIsStoredByTheSecondRequest(t *testing.T) {
+	server, set := storedSetServer(t)
+	subtree, txMap := makeSubtree(t, 105)
+
+	fault := blobfault.New(server.subtreeStore)
+	fault.OnSet(subtree.RootHash()[:], fileformat.FileTypeSubtreeMeta, blobfault.Rule{FailTimes: blobfault.Always})
+	server.subtreeStore = fault
+	setForTest(t, &subtreeRetryLimit, 1)
+
+	p := startStorePipeline(t, server)
+
+	first := awaitResult(t, p.store(subtree, txMap, true))
+	require.Error(t, first.Err)
+	require.False(t, set.Has(*subtree.RootHash()), "the meta is missing")
+	require.True(t, set.HasFailed(*subtree.RootHash()))
+
+	fault.OnSet(subtree.RootHash()[:], fileformat.FileTypeSubtreeMeta, blobfault.Rule{})
+
+	second := awaitResult(t, p.store(subtree, txMap, true))
+	require.True(t, second.OK(), "%+v", second)
+	require.True(t, set.Has(*subtree.RootHash()))
+	require.False(t, set.HasFailed(*subtree.RootHash()), "stored since")
+}
+
+func TestStoredSet_WithoutAMetaOnlyTheSubtreeIsNeeded(t *testing.T) {
+	server, set := storedSetServer(t)
+	server.settings.BlockAssembly.StoreTxInpointsForSubtreeMeta = false
+	subtree, txMap := makeSubtree(t, 106)
+
+	p := startStorePipeline(t, server)
+	result := awaitResult(t, p.store(subtree, txMap, true))
+
+	require.True(t, result.OK(), "%+v", result)
+	require.True(t, set.Has(*subtree.RootHash()))
+}
+
+// The processor's stall rule leaves a root alone while its write is in the retry processor, and
+// only the store side can tell it so: the count must be up while the retried write is held.
+func TestStoredSet_ARootIsRetryingWhileItsRetriedWriteIsHeld(t *testing.T) {
+	for _, fileType := range []fileformat.FileType{fileformat.FileTypeSubtree, fileformat.FileTypeSubtreeMeta, fileformat.FileTypeSubtreeLaneBitmaps} {
+		t.Run(fileType.String(), func(t *testing.T) {
+			server, set := storedSetServer(t)
+			subtree, txMap := makeSubtree(t, 107)
+
+			if fileType == fileformat.FileTypeSubtreeLaneBitmaps {
+				// at shadow, with the subtree's bitmaps kept, so its lane bitmaps file is written first
+				server, _, subtree, txMap = laneStorageFailureServer(t, "retrying", func(m *memory.Memory) blob.Store { return m })
+				server.storedSet = subtreeprocessor.NewStoredSet()
+				set = server.storedSet
+			}
+
+			root := *subtree.RootHash()
+
+			// the first write is held, then fails; the retry meets a second rule that holds it too
+			fail, failEntered := make(chan struct{}), make(chan struct{}, 1)
+			fault := blobfault.New(server.subtreeStore)
+			fault.OnSet(root[:], fileType, blobfault.Rule{FailTimes: 1, Block: fail, Entered: failEntered})
+			server.subtreeStore = fault
+
+			p := startStorePipeline(t, server)
+			result := p.store(subtree, txMap, true)
+
+			select {
+			case <-failEntered:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the first write never reached the store")
+			}
+
+			release, entered := make(chan struct{}), make(chan struct{}, 1)
+			fault.OnSet(root[:], fileType, blobfault.Rule{Block: release, Entered: entered})
+			close(fail)
+
+			var releaseOnce sync.Once
+			unblock := func() { releaseOnce.Do(func() { close(release) }) }
+			t.Cleanup(unblock) // a failed assertion must not leave the write held
+
+			select {
+			case <-entered:
+			case <-time.After(10 * time.Second):
+				t.Fatal("the retry never reached the store")
+			}
+
+			require.True(t, set.Retrying(root), "the write is in the retry processor")
+
+			unblock()
+
+			require.True(t, awaitResult(t, result).OK())
+			require.False(t, set.Retrying(root), "the retry settled")
+		})
+	}
+}
+
+// Every way a request settles must leave the retry count where it was, or the progress rule,
+// which waits for no retry in flight, would stay off for good.
+func TestStoredSet_EveryWayARequestSettlesBalancesTheRetryCount(t *testing.T) {
+	initPrometheusMetrics() // fail counts the request; the counter is nil until initialised
+
+	root := chainhash.HashH([]byte("outcome"))
+	boom := errors.NewStorageError("boom")
+
+	for name, settle := range map[string]func(o *subtreeStoreOutcome){
+		"stored":         func(o *subtreeStoreOutcome) { o.subtreeStored(false); o.metaStored() },
+		"existed":        func(o *subtreeStoreOutcome) { o.subtreeStored(true); o.metaAbsent() },
+		"retry stored":   func(o *subtreeStoreOutcome) { o.toRetry(); o.subtreeStored(false); o.metaStored() },
+		"retry failed":   func(o *subtreeStoreOutcome) { o.toRetry(); o.fail(boom); o.metaStored() },
+		"cancelled":      func(o *subtreeStoreOutcome) { o.toRetry(); o.cancel(boom); o.cancel(boom) },
+		"aborted":        func(o *subtreeStoreOutcome) { o.abort(boom) },
+		"both retrying":  func(o *subtreeStoreOutcome) { o.toRetry(); o.toRetry(); o.subtreeStored(false); o.metaStored() },
+		"settled twice":  func(o *subtreeStoreOutcome) { o.subtreeStored(false); o.metaStored(); o.fail(boom) },
+		"meta not built": func(o *subtreeStoreOutcome) { o.subtreeStored(false); o.fail(boom) },
+		"retry too late": func(o *subtreeStoreOutcome) { o.subtreeStored(false); o.metaStored(); o.toRetry() },
+	} {
+		t.Run(name, func(t *testing.T) {
+			set := subtreeprocessor.NewStoredSet()
+			o := newSubtreeStoreOutcome(subtreeprocessor.NewSubtreeRequest{}, true, nil)
+			o.track(set, root)
+
+			settle(o)
+
+			require.False(t, set.Retrying(root))
+		})
+	}
 }

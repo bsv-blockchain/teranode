@@ -85,7 +85,7 @@ func TestProbabilityIsReproducibleFromItsSeed(t *testing.T) {
 	require.Contains(t, first, false)
 }
 
-func TestFailAndApplyThenFail(t *testing.T) {
+func TestFailAndCrashActions(t *testing.T) {
 	innerErr := errors.NewProcessingError("inner store failed")
 
 	tests := []struct {
@@ -93,13 +93,16 @@ func TestFailAndApplyThenFail(t *testing.T) {
 		configure func(outer, inner *fault.Plan)
 		wantErr   error
 		landed    bool
+		crashes   bool
 	}{
-		{"fail does not call the wrapped store", func(outer, _ *fault.Plan) { outer.On("Set").Fail(errInjected) }, errInjected, false},
-		{"apply then fail applies the effect", func(outer, _ *fault.Plan) { outer.On("Set").ApplyThenFail(errInjected) }, errInjected, true},
+		{"fail does not call the wrapped store", func(outer, _ *fault.Plan) { outer.On("Set").Fail(errInjected) }, errInjected, false, false},
+		{"apply then fail applies the effect", func(outer, _ *fault.Plan) { outer.On("Set").ApplyThenFail(errInjected) }, errInjected, true, false},
 		{"apply then fail keeps the wrapped call's own error", func(outer, inner *fault.Plan) {
 			outer.On("Set").ApplyThenFail(errInjected)
 			inner.On("Set").Fail(innerErr)
-		}, innerErr, false},
+		}, innerErr, false, false},
+		{"crash does not call the wrapped store", func(outer, _ *fault.Plan) { outer.On("Set").Crash() }, fault.ErrCrashed, false, true},
+		{"apply then crash applies the effect", func(outer, _ *fault.Plan) { outer.On("Set").ApplyThenCrash() }, fault.ErrCrashed, true, true},
 	}
 
 	for _, tt := range tests {
@@ -117,8 +120,70 @@ func TestFailAndApplyThenFail(t *testing.T) {
 			exists, err := store.Exists(context.Background(), key("b"), fileformat.FileTypeSubtree)
 			require.NoError(t, err)
 			require.Equal(t, tt.landed, exists)
+
+			select {
+			case <-outer.CrashDone():
+				require.True(t, tt.crashes, "the plan crashed")
+			default:
+				require.False(t, tt.crashes, "the plan did not crash")
+			}
+
+			if !tt.crashes {
+				return
+			}
+
+			// After a crash no later call reaches the store, whatever method it is.
+			err = s.Set(context.Background(), key("c"), fileformat.FileTypeSubtree, []byte("C"))
+			require.ErrorIs(t, err, fault.ErrCrashed)
+			_, err = s.Exists(context.Background(), key("b"), fileformat.FileTypeSubtree)
+			require.ErrorIs(t, err, fault.ErrCrashed)
+
+			exists, err = store.Exists(context.Background(), key("c"), fileformat.FileTypeSubtree)
+			require.NoError(t, err)
+			require.False(t, exists, "a call after the crash reached the store")
 		})
 	}
+}
+
+// A watcher cancels the crashing call's context on CrashDone, so it must stay open while an
+// ApplyThenCrash write is still inside the wrapped store.
+func TestApplyThenCrashSignalsDoneAfterTheWrappedCall(t *testing.T) {
+	outer, inner := fault.NewPlan(), fault.NewPlan()
+	release := make(chan struct{})
+
+	outer.On("Set").ApplyThenCrash()
+	inner.On("Set").Block(release)
+
+	store := blobmemory.New()
+	s := fault.NewBlobStore(fault.NewBlobStore(store, inner), outer)
+
+	returned := make(chan error, 1)
+
+	go func() {
+		returned <- s.Set(context.Background(), key("b"), fileformat.FileTypeSubtree, []byte("B"))
+	}()
+
+	<-outer.Crashed()
+	require.Eventually(t, func() bool { return len(inner.Calls()) == 1 }, time.Second, time.Millisecond)
+
+	select {
+	case <-outer.CrashDone():
+		t.Fatal("CrashDone closed while the wrapped write was held")
+	default:
+	}
+
+	close(release)
+	require.ErrorIs(t, <-returned, fault.ErrCrashed)
+
+	select {
+	case <-outer.CrashDone():
+	default:
+		t.Fatal("CrashDone still open after the call returned")
+	}
+
+	exists, err := store.Exists(context.Background(), key("b"), fileformat.FileTypeSubtree)
+	require.NoError(t, err)
+	require.True(t, exists)
 }
 
 // Rules may be added and configured while decorated calls are in flight; run with -race.
@@ -304,6 +369,11 @@ func TestRuleSetupErrorsPanic(t *testing.T) {
 	require.PanicsWithValue(t, "fault: Fail on utxo.Store.GetBlockHeight, which returns no error", func() {
 		plan.On("GetBlockHeight").Fail(errInjected)
 	})
+
+	// ReturnsError is how a test tells which logged calls a Fail rule can target.
+	require.False(t, fault.ReturnsError(fault.StoreUTXO, "GetBlockHeight"))
+	require.True(t, fault.ReturnsError(fault.StoreBlob, "Exists"))
+	require.False(t, fault.ReturnsError(fault.StoreBlob, "AddBlock"), "a method the interface does not have")
 }
 
 // chainStack is a sqlitememory blockchain store, decorated, under a LocalClient, decorated, both

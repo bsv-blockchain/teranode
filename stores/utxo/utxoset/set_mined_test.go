@@ -97,6 +97,21 @@ func TestSetMinedReportsATransactionItDoesNotHold(t *testing.T) {
 
 	require.True(t, errors.Is(err, errors.ErrTxNotFound),
 		"a hash the store does not hold must fail loudly, not come back as a silent gap in the map: got %v", err)
+	require.True(t, utxo.SetMinedOnlyMissing(err), "the missing hash is the only failure: %v", err)
+
+	got, err := s.Get(ctx, known.TxIDChainHash(), fields.BlockIDs)
+	require.NoError(t, err)
+	require.Contains(t, got.BlockIDs, uint32(77), "the held transaction is marked beside the missing one")
+
+	// A record the store holds with no block id is not a missing record, so the error is not marked.
+	unmarked := mkTx(t, 1, 2_000)
+	_, err = s.Create(ctx, unmarked, 700_000)
+	require.NoError(t, err)
+
+	err = s.answerMinedLongAgo(ctx, []chainhash.Hash{*unmarked.TxIDChainHash(), *missing.TxIDChainHash()},
+		utxo.MinedBlockInfo{BlockID: 78, BlockHeight: 700_006, OnLongestChain: true}, map[chainhash.Hash][]uint32{})
+	require.True(t, errors.Is(err, errors.ErrTxNotFound), "got %v", err)
+	require.False(t, utxo.SetMinedOnlyMissing(err), "got %v", err)
 }
 
 // TestUnsetMinedGivesTheTransactionAFreshClock covers the reorg path, and pins the fact that

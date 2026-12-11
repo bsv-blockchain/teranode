@@ -4,6 +4,7 @@ package blockassembly
 import (
 	"cmp"
 	"context"
+	cryptorand "crypto/rand"
 	"database/sql"
 	"encoding/binary"
 	"fmt"
@@ -32,6 +33,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/health"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/retry"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 	"github.com/ordishs/gocore"
@@ -173,6 +175,15 @@ type BlockAssembler struct {
 
 	// bestBlock atomically stores the current best block header and height together
 	bestBlock atomic.Pointer[BestBlockInfo]
+
+	// processedBlock is the block block assembly last finished moving to, or after a start
+	// the saved tip it resumed from, with its generation. Block validation reads it without
+	// queueing on the subtree processor. Only a successful move, catch-up, reorg or reset
+	// raises it, and Start publishes it after the startup coinbase check. A reorg or reset
+	// that takes blocks off the chain changes the generation and, if the block is above their
+	// common ancestor, lowers it to that ancestor, in the same store, before it removes their
+	// coinbases. It is nil until Start publishes it.
+	processedBlock atomic.Pointer[processedTip]
 
 	// mtpFloorMemo caches the median-time-past floor per parent block so a miner
 	// poll costs no blockchain round-trip once the tip's floor is known. Two
@@ -384,6 +395,14 @@ type blockHeaderWithMeta struct {
 	meta   *model.BlockHeaderMeta
 }
 
+// processedTip is the processed block (see processedBlock). generation changes whenever
+// blocks leave the chain, and starts at a random value on each start.
+type processedTip struct {
+	hash       chainhash.Hash
+	height     uint32
+	generation uint64
+}
+
 type blockWithMeta struct {
 	block *model.Block
 	meta  *model.BlockHeaderMeta
@@ -395,7 +414,25 @@ type BlockAssemblerOption func(*blockAssemblerOptions)
 type blockAssemblerOptions struct {
 	txMetaEvictor    *subtreeprocessor.TxMetaEvictor
 	laneBitmapsKeep  subtreeprocessor.LaneBitmapsKeeper
+	storedSet        *subtreeprocessor.StoredSet
+	storeQueue       *subtreeprocessor.StoreQueue
 	retainedSubtrees func() []*subtree.Subtree
+}
+
+// WithStoreQueue gives the assembler's subtree processor the queue that takes its store requests
+// without waiting for space (blockassembly_storedPrefixTemplate). The processor still waits
+// for the snapshot stores it sends itself (the periodic announcement and an on-demand mining
+// candidate), so storage workers all stuck in writes can hold it. Nil, the default, keeps the
+// blocking send on newSubtreeChan.
+func WithStoreQueue(q *subtreeprocessor.StoreQueue) BlockAssemblerOption {
+	return func(o *blockAssemblerOptions) { o.storeQueue = q }
+}
+
+// WithStoredSet gives the assembler's subtree processor the set of stored subtree roots it cuts
+// mining templates at (blockassembly_storedPrefixTemplate). Nil, the default, builds templates from
+// every completed subtree.
+func WithStoredSet(set *subtreeprocessor.StoredSet) BlockAssemblerOption {
+	return func(o *blockAssemblerOptions) { o.storedSet = set }
 }
 
 // WithRetainedSubtrees keeps the subtrees fn returns mapped when the subtree processor
@@ -469,11 +506,19 @@ func NewBlockAssembler(ctx context.Context, logger ulogger.Logger, tSettings *se
 		stpOpts = append(stpOpts, subtreeprocessor.WithTxMetaEvictor(options.txMetaEvictor))
 	}
 
+	if options.storedSet != nil {
+		stpOpts = append(stpOpts, subtreeprocessor.WithStoredSet(options.storedSet))
+	}
+
 	if options.retainedSubtrees != nil {
 		stpOpts = append(stpOpts, subtreeprocessor.WithRetainedSubtrees(options.retainedSubtrees))
 	}
 	if options.laneBitmapsKeep != nil {
 		stpOpts = append(stpOpts, subtreeprocessor.WithLaneBitmapsKeeper(options.laneBitmapsKeep))
+	}
+
+	if options.storeQueue != nil {
+		stpOpts = append(stpOpts, subtreeprocessor.WithStoreQueue(options.storeQueue))
 	}
 
 	subtreeProcessor, err := subtreeprocessor.NewSubtreeProcessor(ctx, logger, tSettings, subtreeStore, blockchainClient, utxoStore, newSubtreeChan, stpOpts...)
@@ -1221,6 +1266,8 @@ func (b *BlockAssembler) resetToBlockWithResponse(ctx context.Context, bestBlock
 		return resp, b.haltForDeepReorg(ctx, bestBlockchainBlockHeader, targetHeight, movedBack, len(moveForwardBlocksWithMeta))
 	}
 
+	b.lowerProcessedBlockBelow(moveBackBlocksWithMeta)
+
 	// Fast-forward reset is safe when the whole forward range is at/below the
 	// highest checkpoint: these are the genuine historical blocks, whose
 	// canonicality is guaranteed by PoW plus upstream checkpoint enforcement
@@ -1451,6 +1498,7 @@ func (b *BlockAssembler) resetToBlockWithResponse(ctx context.Context, bestBlock
 	}
 
 	b.setBestBlockHeader(bestBlockchainBlockHeader, currentHeight)
+	b.setProcessedBlock(bestBlockchainBlockHeader, currentHeight)
 
 	if err = b.SetState(ctx); err != nil {
 		return resp, errors.NewProcessingError("[Reset] error setting state", err)
@@ -1783,6 +1831,7 @@ func (b *BlockAssembler) moveToBlock(ctx context.Context, bestBlockchainBlockHea
 	}
 
 	b.setBestBlockHeader(bestBlockchainBlockHeader, bestBlockchainBlockHeaderMeta.Height)
+	b.setProcessedBlock(bestBlockchainBlockHeader, bestBlockchainBlockHeaderMeta.Height)
 
 	// The move itself succeeded, so a failed settle does not fail it: settleTemplate logs and
 	// counts its own failure, keeps candidates empty and queues the retry.
@@ -2187,6 +2236,13 @@ func (b *BlockAssembler) Start(ctx context.Context) (err error) {
 	// loudly (and surfaced via the "escalated" metric) rather than failing
 	// Start, since crash-looping the process would not help an operator.
 	b.checkCoinbaseDivergenceOnStart(ctx)
+
+	// The readiness wait reads the tip only from here, after the check above has looked
+	// for coinbases an unclean shutdown left missing below it. As before, startup goes on
+	// when that check cannot repair one or skips the scan.
+	if header, height := b.CurrentBlock(); header != nil {
+		b.setProcessedBlock(header, height)
+	}
 
 	if err = b.startChannelListeners(ctx); err != nil {
 		return errors.NewProcessingError("[BlockAssembler] failed to start channel listeners: %v", err)
@@ -2851,6 +2907,82 @@ func (b *BlockAssembler) CurrentBlock() (*model.BlockHeader, uint32) {
 	return info.Header, info.Height
 }
 
+// ProcessedBlock returns the processed block (see the processedBlock field), and false
+// before Start has published it.
+func (b *BlockAssembler) ProcessedBlock() (ProcessedBlock, bool) {
+	tip := b.processedBlock.Load()
+	if tip == nil {
+		return ProcessedBlock{}, false
+	}
+
+	return ProcessedBlock{Hash: tip.hash, Height: tip.height, Generation: tip.generation}, true
+}
+
+// setProcessedBlock raises the processed block to a block whose move has succeeded and keeps
+// its generation. The first one after a start draws a random generation, so a reader holding
+// one from before a restart sees it change.
+func (b *BlockAssembler) setProcessedBlock(header *model.BlockHeader, height uint32) {
+	for {
+		current := b.processedBlock.Load()
+
+		next := &processedTip{hash: *header.Hash(), height: height}
+		if current == nil {
+			next.generation = randomGeneration()
+		} else {
+			next.generation = current.generation
+		}
+
+		if b.processedBlock.CompareAndSwap(current, next) {
+			return
+		}
+	}
+}
+
+// randomGeneration draws the first generation of a block assembly process.
+func randomGeneration() uint64 {
+	var seed [8]byte
+
+	_, _ = cryptorand.Read(seed[:])
+
+	return binary.LittleEndian.Uint64(seed[:])
+}
+
+// lowerProcessedBlockBelow changes the processed block's generation before the subtree
+// processor removes the coinbases of moveBack, the blocks a reorg or reset is about to take
+// off the chain. If the block is above their common ancestor it also lowers it to that
+// ancestor; a block already at or below it, after an earlier failed move, stays. Only a
+// success raises it again. Before Start has published it, it stays unset.
+func (b *BlockAssembler) lowerProcessedBlockBelow(moveBack []blockWithMeta) {
+	if len(moveBack) == 0 {
+		return
+	}
+
+	lowest := moveBack[0]
+	for _, candidate := range moveBack[1:] {
+		if candidate.meta.Height < lowest.meta.Height {
+			lowest = candidate
+		}
+	}
+
+	for {
+		current := b.processedBlock.Load()
+		if current == nil {
+			return
+		}
+
+		// The generation changes even when the block is already at or below the ancestor:
+		// coinbases are about to be removed either way.
+		next := &processedTip{hash: current.hash, height: current.height, generation: current.generation + 1}
+		if lowest.meta.Height > 0 && current.height >= lowest.meta.Height {
+			next.hash, next.height = *lowest.block.Header.HashPrevBlock, lowest.meta.Height-1
+		}
+
+		if b.processedBlock.CompareAndSwap(current, next) {
+			return
+		}
+	}
+}
+
 // AddTxBatchBounded offers a batch under the configured bounds and reports which bound refused
 // it, if one did. inBlock marks transactions that arrived inside a block, which the in-memory
 // transaction limit does not refuse.
@@ -3490,6 +3622,8 @@ func (b *BlockAssembler) handleReorg(ctx context.Context, header *model.BlockHea
 		return errors.NewBlockAssemblyResetError("large reorg, moveBackBlocks: %d, moveForwardBlocks: %d, resetting block assembly", len(moveBackBlocksWithMeta), len(moveForwardBlocksWithMeta))
 	}
 
+	b.lowerProcessedBlockBelow(moveBackBlocksWithMeta)
+
 	hasInvalidBlock := false
 
 	moveBackBlocks := make([]*model.Block, len(moveBackBlocksWithMeta))
@@ -3780,7 +3914,10 @@ func (b *BlockAssembler) getNextNbits(baBestBlockHeader *model.BlockHeader, next
 //   - bestBlockHeaderIDsMap: Map of block IDs on the best chain
 //
 // Returns:
-//   - []*utxo.UnminedTransaction: List of transactions (filtered if OnRestartRemoveInvalidParentChainTxs is enabled)
+//   - []*utxo.UnminedTransaction: List of transactions. Invalid parent chains are filtered only if
+//     OnRestartRemoveInvalidParentChainTxs is enabled. A tx that sorts before its unmined parent,
+//     and its descendants, are dropped when this function runs. With filtering
+//     off, a failing parent listed before the unmined parent skips the direct ordering check.
 //   - error: Context cancellation error if cancelled, nil otherwise
 func (b *BlockAssembler) validateParentChain(
 	ctx context.Context,
@@ -3798,14 +3935,23 @@ func (b *BlockAssembler) validateParentChain(
 
 	// Cascade tracking: when a parent is conflicting (or descended from a conflicting
 	// tx via this run), we must reject the child AND propagate the conflicting flag.
-	// The sort order (createdAt) processes parents before children, so by the time we
-	// reach a child, any rejected ancestor in our list is already in these maps.
+	// The sort order (createdAt) normally processes parents before children, so by the
+	// time we reach a child, any rejected ancestor in our list is already in these maps.
+	// It does not always: a child created before its parent sorts first, and is dropped
+	// for ordering (orderingDropped below).
 	//   - conflictingDescendants: cascade triggered by a conflicting ancestor; gets
 	//     propagated to the UTXO store via MarkConflictingRecursively at end of run
-	//   - rejectedHashes: superset — any tx filtered for any reason; used purely
-	//     in-memory to cascade-filter descendants
+	//   - rejectedHashes: every tx filtered for an invalid parent chain, and only when
+	//     filtering is enabled (not txs dropped for ordering, see orderingDropped); used
+	//     purely in-memory to cascade-filter descendants
 	conflictingDescendants := make(map[chainhash.Hash]struct{})
 	rejectedHashes := make(map[chainhash.Hash]struct{})
+
+	// orderingDropped holds every tx dropped because a parent sorts after it, or because one
+	// of its parents was. Unlike rejectedHashes it applies whether or not filtering is
+	// enabled: the drop is unconditional, so a descendant would have a parent that is not
+	// in block assembly.
+	orderingDropped := make(map[chainhash.Hash]struct{})
 
 	// OPTIMIZATION: Two-pass approach to minimize memory usage
 	// Pass 1: Collect only the parent hashes that are actually referenced
@@ -3939,6 +4085,22 @@ func (b *BlockAssembler) validateParentChain(
 			parentHashes := tx.TxInpoints.GetParentTxHashes()
 			unminedParents := make([]chainhash.Hash, 0) // Track which parents are unmined
 
+			// A parent dropped for ordering earlier in this run drops this tx too. Look at every
+			// parent for it, before the checks below stop at the first bad one, so the verdict
+			// does not depend on the order of the parents. The checks below still run in full,
+			// so what they record (conflicting marks, the drop set) is as if there were no
+			// ordering drop.
+			parentOrderingDropped := false
+
+			for _, parentTxID := range parentHashes {
+				if _, dropped := orderingDropped[parentTxID]; dropped {
+					parentOrderingDropped = true
+					b.logger.Warnf("[BlockAssembler][validateParentChain] Skipping tx %s: parent tx %s was dropped for ordering (cascade)", tx.Hash.String(), parentTxID.String())
+
+					break
+				}
+			}
+
 			for _, parentTxID := range parentHashes {
 				// Cascade: parent was filtered earlier in this run as conflicting (or
 				// descendant of conflicting). Reject this child too AND propagate the
@@ -4039,6 +4201,19 @@ func (b *BlockAssembler) validateParentChain(
 				}
 			}
 
+			if parentOrderingDropped {
+				orderingDropped[tx.Hash] = struct{}{}
+				skippedCount++
+
+				// Same drop-set bookkeeping as the invalid-parent branch below, so a queued
+				// copy of a child of a skipped parent is dropped whatever the order of the parents.
+				if filteringEnabled && descendsFromDropped(b.unminedDropHashes, parentHashes) {
+					b.unminedDropHashes[tx.Hash] = struct{}{}
+				}
+
+				continue
+			}
+
 			// Handle transactions with unmined parents that ARE in our list
 			// Check if unmined parents appear BEFORE this transaction in the sorted list
 			if len(unminedParents) > 0 {
@@ -4069,7 +4244,15 @@ func (b *BlockAssembler) validateParentChain(
 				}
 
 				if hasInvalidOrdering {
+					orderingDropped[tx.Hash] = struct{}{}
 					skippedCount++
+
+					// As in the cascade branch: a skipped parent listed after the unmined one
+					// still puts a queued copy of this tx in the drop set.
+					if filteringEnabled && descendsFromDropped(b.unminedDropHashes, parentHashes) {
+						b.unminedDropHashes[tx.Hash] = struct{}{}
+					}
+
 					continue
 				}
 
@@ -5007,6 +5190,12 @@ func (b *BlockAssembler) loadUnminedTransactions(ctx context.Context, isReload b
 		return err
 	}
 
+	for _, unminedTransaction := range unminedTransactions {
+		if err = b.refuseUnpositionedReload(unminedTransaction); err != nil {
+			return err
+		}
+	}
+
 	laneToday.expect(len(unminedTransactions))
 	laneToday.keep(unminedTransactions)
 
@@ -5669,6 +5858,21 @@ func (b *BlockAssembler) CheckInputValidation(ctx context.Context) (int, error) 
 	return invalidCount, nil
 }
 
+// refuseUnpositionedReload fails the unmined reload, naming the record, when lane input is strict
+// (settings.UtxoStoreSettings.LaneStrict) and tx has no valid lane position. Every live record has
+// one once the historical conversion has finished, so a record without one is a fault: added to the
+// pool, it would leave the lane bitmaps of its subtree short, and the mined step would refuse our
+// block. Below strict it refuses nothing.
+func (b *BlockAssembler) refuseUnpositionedReload(tx *utxo.UnminedTransaction) error {
+	if b.settings == nil || !b.settings.UtxoStore.LaneStrict() || lane.Valid(tx.LanePosition) {
+		return nil
+	}
+
+	lane.CountStrictRefusal(laneService, lane.StrictStoreRead, lane.StrictReasonOwnMissing, 1)
+
+	return errors.NewProcessingError("[loadUnminedTransactions] strict lane input: unmined transaction %s has no valid lane position", tx.Node.Hash.String())
+}
+
 // loadUnminedTransactionsWithDiskSort loads unmined transactions with memory
 // bounded by blockassembly_unminedTxSortBufferRecords instead of by the size of
 // the unmined set. Transactions are buffered as compact records, sorted runs are
@@ -5903,6 +6107,14 @@ func (b *BlockAssembler) loadUnminedSorted(ctx context.Context, it utxo.UnminedT
 		orderEqualCreatedAtRunsParentsFirstWithHeights(batch, validatedHeights)
 
 		batch = b.subtreeProcessor.FilterUnminedTxEra(batch, validatedHeights)
+
+		// Checked after the era filter, as the in-memory path is, so a record the template keeps
+		// out cannot fail the reload. A failed reload is retried from an empty pool.
+		for _, unminedTx := range batch {
+			if err := b.refuseUnpositionedReload(unminedTx); err != nil {
+				return err
+			}
+		}
 
 		laneToday.keepSorted(batch)
 

@@ -669,6 +669,42 @@ func (s *deleteFailsOnce) Delete(ctx context.Context, hash *chainhash.Hash) erro
 	return s.Store.Delete(ctx, hash)
 }
 
+// inputsNotRecorded answers Get for one tx without its inputs, as the aerospike store does for a record
+// trimmed or stored without its body below the checkpoint.
+type inputsNotRecorded struct {
+	utxostore.Store
+	target chainhash.Hash
+}
+
+func (s *inputsNotRecorded) Get(ctx context.Context, hash *chainhash.Hash, getFields ...fields.FieldName) (*meta.Data, error) {
+	data, err := s.Store.Get(ctx, hash, getFields...)
+	if err == nil && data != nil && data.Tx != nil && *hash == s.target {
+		stripped := data.Tx.Clone()
+		stripped.Inputs = nil
+		data.Tx = stripped
+	}
+
+	return data, err
+}
+
+// A tx whose inputs are not recorded cannot be saved with the previous outputs it spends, so moving
+// its block back fails before anything is deleted.
+func TestRemoveCoinbaseUtxosRefusesATxWithoutRecordedInputs(t *testing.T) {
+	ctx := context.Background()
+	stp, block := newMoveForwardCommitBoundaryProcessor(t)
+
+	first, second := createCoinbaseChain(t, ctx, stp, block)
+
+	stp.utxoStore = &inputsNotRecorded{Store: stp.utxoStore, target: *second.TxIDChainHash()}
+
+	require.ErrorIs(t, stp.removeCoinbaseUtxos(ctx, block), errors.ErrProcessing)
+
+	for name, tx := range map[string]*bt.Tx{"coinbase": block.CoinbaseTx, "first": first, "second": second} {
+		_, err := stp.utxoStore.Get(ctx, tx.TxIDChainHash())
+		require.NoError(t, err, "%s must not be deleted", name)
+	}
+}
+
 // DeleteWithParents clears the parent references of a tx before it deletes the tx. If the delete
 // fails, the coinbase output no longer names the tx, so a retry does not walk to it. The saved file
 // still lists it, and the retry must delete what the file lists.
@@ -1787,24 +1823,57 @@ func (s *lanePositionAnsweringStore) BatchDecorate(ctx context.Context, items []
 }
 
 // At shadow, a restored tx that goes back into block assembly takes the lane position its
-// recreated record holds with it.
+// recreated record holds with it. Under strict lane input a record without one fails the requeue
+// and asks for a reset.
 func TestApplyCoinbaseUtxosRequeuesARestoredTxWithItsLanePosition(t *testing.T) {
-	ctx := context.Background()
-	stp, block := newMoveForwardCommitBoundaryProcessor(t)
-	stp.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+	cases := []struct {
+		name     string
+		strict   bool
+		position uint64
+		wantErr  bool
+	}{
+		{name: "shadow", position: lane.Pack(13, 900)},
+		{name: "shadow, record without a position", position: lane.None},
+		{name: "strict", strict: true, position: lane.Pack(13, 900)},
+		{name: "strict, record without a position", strict: true, position: lane.None, wantErr: true},
+		{name: "strict, record with the checkpoint marker", strict: true, position: lane.CheckpointSpender, wantErr: true},
+	}
 
-	first, _ := createCoinbaseChain(t, ctx, stp, block)
-	addToAssembly(t, stp, first)
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			ctx := context.Background()
+			stp, block := newMoveForwardCommitBoundaryProcessor(t)
+			stp.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+			stp.settings.UtxoStore.SetLaneConversionFinished(c.strict)
 
-	require.NoError(t, stp.removeCoinbaseUtxos(ctx, block))
+			first, second := createCoinbaseChain(t, ctx, stp, block)
+			addToAssembly(t, stp, first)
 
-	position := lane.Pack(13, 900)
-	stp.utxoStore = &lanePositionAnsweringStore{Store: stp.utxoStore, positions: map[chainhash.Hash]uint64{*first.TxIDChainHash(): position}}
+			require.NoError(t, stp.removeCoinbaseUtxos(ctx, block))
 
-	require.NoError(t, stp.applyCoinbaseUtxos(ctx, block, true, true))
+			stp.utxoStore = &lanePositionAnsweringStore{Store: stp.utxoStore, positions: map[chainhash.Hash]uint64{
+				*first.TxIDChainHash():  c.position,
+				*second.TxIDChainHash(): lane.Pack(13, 901),
+			}}
 
-	require.True(t, stp.currentTxMap.Exists(*first.TxIDChainHash()))
-	require.Equal(t, position, stp.currentTxMap.Position(*first.TxIDChainHash()))
+			err := stp.applyCoinbaseUtxos(ctx, block, true, true)
+
+			// a failed requeue asks for the reset whose reload puts the restored txs back
+			require.Equal(t, c.wantErr, stp.TakeDrainResetRequested(), "reset requested")
+			require.False(t, stp.TakeResetRequested(), "not a storage-triggered reset")
+
+			if c.wantErr {
+				require.ErrorContains(t, err, first.TxIDChainHash().String())
+				require.False(t, stp.currentTxMap.Exists(*first.TxIDChainHash()), "not requeued without its position")
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.True(t, stp.currentTxMap.Exists(*first.TxIDChainHash()))
+			require.Equal(t, c.position, stp.currentTxMap.Position(*first.TxIDChainHash()))
+		})
+	}
 }
 
 // countingLaneSource hands out positions 1, 2, 3 and so on in lane 3, as a validator's lease would.
@@ -1830,7 +1899,9 @@ func TestReorgGivesBackTheLanePositionsTheRowsList(t *testing.T) {
 		create, back, forward settings.LaneMigration
 		blockID               uint32
 		apply                 bool
-		before, after         []uint64
+		// oldCoinbase, when set, is the position of a coinbase record stored before the coinbase lane.
+		oldCoinbase   uint64
+		before, after []uint64
 	}{
 		{name: "shadow", create: shadow, back: shadow, forward: shadow, blockID: 42,
 			before: []uint64{cb, lane.Pack(3, 1), lane.Pack(3, 2)}, after: []uint64{cb, lane.Pack(3, 1), lane.Pack(3, 2)}},
@@ -1844,6 +1915,9 @@ func TestReorgGivesBackTheLanePositionsTheRowsList(t *testing.T) {
 			before: []uint64{none, none, none}, after: []uint64{cb, lane.Pack(3, 1), lane.Pack(3, 2)}},
 		{name: "saved at shadow, moved forward at off", create: shadow, back: shadow, forward: off, blockID: 42,
 			before: []uint64{cb, lane.Pack(3, 1), lane.Pack(3, 2)}, after: []uint64{none, none, none}},
+		{name: "a coinbase stored before the coinbase lane keeps its position until a reorg recreates it", create: shadow, back: shadow, forward: shadow, blockID: 42,
+			oldCoinbase: lane.Pack(3, 900),
+			before:      []uint64{lane.Pack(3, 900), lane.Pack(3, 1), lane.Pack(3, 2)}, after: []uint64{cb, lane.Pack(3, 1), lane.Pack(3, 2)}},
 	}
 
 	for _, store := range reorgLaneStores(t) {
@@ -1887,6 +1961,13 @@ func TestReorgGivesBackTheLanePositionsTheRowsList(t *testing.T) {
 				}
 
 				setMode(c.create)
+
+				if c.oldCoinbase != lane.None {
+					_, _, err := stp.utxoStore.SpendAndCreate(ctx, block.CoinbaseTx, block.Height, utxostore.WithCreateOnly(),
+						utxostore.WithMinedBlockInfo(utxostore.MinedBlockInfo{BlockID: block.ID, BlockHeight: block.Height}),
+						utxostore.WithCaller(utxostore.CallerBlockAssembly), utxostore.WithLanePosition(c.oldCoinbase))
+					require.NoError(t, err)
+				}
 
 				first, second := createCoinbaseChain(t, ctx, stp, block)
 				txs = append(txs, first, second)

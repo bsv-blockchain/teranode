@@ -26,6 +26,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"log"
+	"net/http"
 	"net/url"
 	"os"
 	"reflect"
@@ -2958,7 +2959,7 @@ func TestParentLanePositionsComeFromTheParentRead(t *testing.T) {
 		calls := store.calls
 
 		_, parentLanes, _, err := laneShadowValidator(t, store).getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(),
-			&Options{PrefetchedParents: prefetched})
+			&Options{PrefetchedOutputs: prefetchedOutputs(tx, prefetched)})
 		require.NoError(t, err)
 		require.Equal(t, []uint64{lane.Pack(8, 200), lane.Pack(9, 1)}, parentLanes)
 		require.Equal(t, calls+1, store.calls, "only the parent not prefetched is read")
@@ -3007,9 +3008,9 @@ func TestParentLanePositionsComeFromTheParentRead(t *testing.T) {
 
 			opts := &Options{}
 			if c.prefetched {
-				opts.PrefetchedParents = map[chainhash.Hash]*meta.Data{
+				opts.PrefetchedOutputs = prefetchedOutputs(tx, map[chainhash.Hash]*meta.Data{
 					*first.TxIDChainHash(): {Tx: first, BlockHeights: []uint32{120}, LanePosition: c.position},
-				}
+				})
 			}
 
 			_, parentLanes, _, err := v.getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), opts)
@@ -3023,6 +3024,39 @@ func TestParentLanePositionsComeFromTheParentRead(t *testing.T) {
 
 			require.NoError(t, err)
 			require.Len(t, parentLanes, 2)
+		})
+	}
+}
+
+// MissingParentTxID reads the parent from the rejection's message, so it finds
+// it under wrappers and across the gRPC and HTTP boundaries, which drop error data.
+func TestMissingParentTxID(t *testing.T) {
+	parent := chainhash.Hash{0xbe, 0xef}
+	rejection := errors.NewTxMissingParentError("[Validate][%s] "+missingParentMarker+"%s", "child", parent)
+
+	// The verdict header the validator's /tx sets, rebuilt the way propagation's
+	// large-transaction fallback rebuilds it.
+	header := http.Header{}
+	errors.AttachHTTPError(header, rejection)
+	verdict := errors.HTTPErrorFrom(header)
+	require.NotNil(t, verdict)
+
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"the rejection", rejection, parent.String()},
+		{"under a wrapper", errors.NewProcessingError("[ProcessTransaction][child] failed to validate transaction", rejection), parent.String()},
+		{"after the gRPC round trip", errors.UnwrapGRPC(errors.WrapGRPC(rejection)), parent.String()},
+		{"after the HTTP verdict header", errors.New(verdict.Code(), "[ProcessTransaction][child] %s", verdict.Message()), parent.String()},
+		{"another code with the same text", errors.NewProcessingError("[Validate][child] "+missingParentMarker+"%s", parent), ""},
+		{"no txid after the marker", errors.NewTxMissingParentError("[Validate][child] " + missingParentMarker + "unknown"), ""},
+		{"not hex after the marker", errors.NewTxMissingParentError("[Validate][child] " + missingParentMarker + strings.Repeat("z", chainhash.MaxHashStringSize)), ""},
+		{"no error", nil, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, MissingParentTxID(tc.err))
 		})
 	}
 }
@@ -3104,9 +3138,9 @@ func TestStrictLaneRefusalNeverHidesAParentVerdict(t *testing.T) {
 			v := laneShadowValidator(t, store)
 			v.settings.UtxoStore.SetLaneConversionFinished(true)
 
-			opts := &Options{PrefetchedParents: map[chainhash.Hash]*meta.Data{}}
+			prefetched := map[chainhash.Hash]*meta.Data{}
 			for _, p := range c.prefetched {
-				opts.PrefetchedParents[p] = prefetchedEntry[p]
+				prefetched[p] = prefetchedEntry[p]
 			}
 
 			parents := make([]chainhash.Hash, len(c.inputs))
@@ -3117,11 +3151,17 @@ func TestStrictLaneRefusalNeverHidesAParentVerdict(t *testing.T) {
 			}
 
 			tx := parentOutputsChild(t, parents, vouts)
+			opts := &Options{PrefetchedOutputs: prefetchedOutputs(tx, prefetched)}
 			before := lane.StrictRefusals("validator", lane.StrictStoreRead, lane.StrictReasonParentMissing)
 
 			_, _, _, err := v.getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), opts)
 			require.ErrorIs(t, err, c.want)
 			require.InDelta(t, before, lane.StrictRefusals("validator", lane.StrictStoreRead, lane.StrictReasonParentMissing), 0, "a refusal the verdict outranks is not counted")
+
+			if c.want == errors.ErrTxMissingParent {
+				// The absent parent, wherever it sits among the inputs: propagation logs it.
+				require.Equal(t, absent.parent.String(), MissingParentTxID(err))
+			}
 		})
 	}
 
@@ -3143,8 +3183,8 @@ func TestStrictLaneRefusalNeverHidesAParentVerdict(t *testing.T) {
 			v := laneShadowValidator(t, store)
 			v.settings.UtxoStore.SetLaneConversionFinished(true)
 
-			opts := &Options{PrefetchedParents: c.prefetched}
 			tx := parentOutputsChild(t, c.parents, c.vouts)
+			opts := &Options{PrefetchedOutputs: prefetchedOutputs(tx, c.prefetched)}
 			before := lane.StrictRefusals("validator", lane.StrictStoreRead, lane.StrictReasonParentMissing)
 
 			_, _, _, err := v.getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), opts)

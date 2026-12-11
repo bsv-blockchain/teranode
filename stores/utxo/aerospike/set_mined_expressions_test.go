@@ -181,6 +181,7 @@ func TestProcessBatchResultsForSetMinedExpressions_KeyNotFoundIsHardError(t *tes
 	)
 
 	require.ErrorIs(t, err, errors.ErrTxNotFound, "setMined callers match a missing record by its code")
+	require.True(t, utxo.SetMinedOnlyMissing(err), "a missing record alone says only records are missing")
 	assert.NotContains(t, got, *hash, "KEY_NOT_FOUND must not synthesize a result-map entry")
 }
 
@@ -205,6 +206,7 @@ func TestProcessBatchResultsForSetMinedExpressions_CoverageGap_NilRecord(t *test
 	)
 
 	require.Error(t, err, "nil Record with !UnsetMined must be promoted to a postcondition error")
+	require.False(t, utxo.SetMinedOnlyMissing(err), "a coverage gap is not a missing record")
 	assert.NotContains(t, got, *hash, "uncovered hash must not appear in the result map")
 }
 
