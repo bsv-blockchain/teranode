@@ -148,6 +148,34 @@ func TestSetConflictingDirect(t *testing.T) {
 	})
 }
 
+// TestSpendsMadeByDirect pins that SpendsMadeBy reads the coins a stored tx
+// consumed off its extended body: one spend per input, carrying the parent
+// outpoint and this tx as the spender. A tx with no record is ErrTxNotFound.
+func TestSpendsMadeByDirect(t *testing.T) {
+	store, _, deferFn := initTeraSlabWithDefaults(t)
+	defer deferFn()
+	ctx := context.Background()
+
+	tx := newTestTx(t)
+	_, err := store.Create(ctx, tx, 0)
+	require.NoError(t, err)
+
+	spends, err := store.SpendsMadeBy(ctx, *tx.TxIDChainHash())
+	require.NoError(t, err)
+	require.Len(t, spends, len(tx.Inputs))
+
+	for i, sp := range spends {
+		require.Equal(t, tx.Inputs[i].PreviousTxIDChainHash().String(), sp.TxID.String())
+		require.Equal(t, tx.Inputs[i].PreviousTxOutIndex, sp.Vout)
+		require.NotNil(t, sp.SpendingData)
+		require.Equal(t, tx.TxIDChainHash().String(), sp.SpendingData.TxID.String())
+	}
+
+	missing := chainhash.HashH([]byte("spends made by: a transaction with no record"))
+	_, err = store.SpendsMadeBy(ctx, missing)
+	require.ErrorIs(t, err, errors.ErrTxNotFound)
+}
+
 // TestConflictingTxHashesDirect pins that ConflictingTxHashes answers from the
 // server's conflicting index (indexed=true) and tracks the flag: a tx appears
 // once it is set conflicting and drops out once it is cleared.

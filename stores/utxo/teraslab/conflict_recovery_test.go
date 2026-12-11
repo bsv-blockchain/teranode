@@ -99,3 +99,25 @@ func TestConflictRecoverySetConflictingChildren(t *testing.T) {
 	defer deferFn()
 	tests.ConflictRecoverySetConflictingChildren(t, store, true)
 }
+
+func TestConflictRecoveryReverseKeepsForeignLock(t *testing.T) {
+	runConflictRecovery(t, tests.ConflictRecoveryReverseKeepsForeignLock)
+}
+func TestConflictRecoveryConfirmedLoserOwnsWinningInput(t *testing.T) {
+	runConflictRecovery(t, tests.ConflictRecoveryConfirmedLoserOwnsWinningInput)
+}
+func TestConflictRecoveryConfirmedLoserMixedChains(t *testing.T) {
+	runConflictRecovery(t, tests.ConflictRecoveryConfirmedLoserMixedChains)
+}
+func TestConflictRecoveryConfirmedLoserNotDemoted(t *testing.T) {
+	t.Run("withParents", func(t *testing.T) {
+		store, _, deferFn := initTeraSlabWithDefaults(t)
+		defer deferFn()
+		tests.ConflictRecoveryConfirmedLoserNotDemoted(t, store, false)
+	})
+	t.Run("noParents", func(t *testing.T) {
+		store, _, deferFn := initTeraSlabWithDefaults(t)
+		defer deferFn()
+		tests.ConflictRecoveryConfirmedLoserNotDemoted(t, store, true)
+	})
+}

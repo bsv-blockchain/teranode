@@ -51,6 +51,18 @@ func TestSetMined(t *testing.T) {
 	tests.SetMined(t, store)
 }
 
+func TestSetMinedMissingRecord(t *testing.T) {
+	store, _, deferFn := initTeraSlabWithDefaults(t)
+	defer deferFn()
+	tests.SetMinedMissingRecord(t, store)
+}
+
+func TestCreateReturnsWrittenState(t *testing.T) {
+	store, _, deferFn := initTeraSlabWithDefaults(t)
+	defer deferFn()
+	tests.CreateReturnsWrittenState(t, store)
+}
+
 func TestConflicting(t *testing.T) {
 	store, _, deferFn := initTeraSlabWithDefaults(t)
 	defer deferFn()
