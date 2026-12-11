@@ -171,7 +171,7 @@ func (r *reloadCap) filterRoots(txs []*utxo.UnminedTransaction) []*utxo.UnminedT
 		if r.keep(tx.Hash, tx.LanePosition, nil) {
 			kept = append(kept, tx)
 		} else {
-			r.skipped[tx.Hash] = tx
+			r.skipped[tx.Hash] = ownedUnmined(tx)
 		}
 	}
 
@@ -194,8 +194,20 @@ func (r *reloadCap) skipRead(tx *utxo.UnminedTransaction) {
 		return
 	}
 
-	node := *tx.Node
-	r.skipped[node.Hash] = &utxo.UnminedTransaction{Node: &node, TxInpoints: tx.TxInpoints, LanePosition: tx.LanePosition}
+	r.skipped[tx.Node.Hash] = ownedUnmined(tx)
+}
+
+// ownedUnmined copies tx's node, which a reload's batch may reuse for the next record (Sorter.Drain
+// does), keeping its parents and position, for the dropped set.
+func ownedUnmined(tx *utxo.UnminedTransaction) *utxo.UnminedTransaction {
+	owned := &utxo.UnminedTransaction{TxInpoints: tx.TxInpoints, LanePosition: tx.LanePosition}
+
+	if tx.Node != nil {
+		node := *tx.Node
+		owned.Node = &node
+	}
+
+	return owned
 }
 
 // filter returns txs without the records the cap skips. txs is in load order, parents first; a
@@ -218,7 +230,7 @@ func (r *reloadCap) filter(txs []*utxo.UnminedTransaction) []*utxo.UnminedTransa
 			if r.keep(tx.Hash, tx.LanePosition, parents) {
 				kept = append(kept, tx)
 			} else {
-				r.skipped[tx.Hash] = tx
+				r.skipped[tx.Hash] = ownedUnmined(tx)
 			}
 		}
 
@@ -261,7 +273,7 @@ func (r *reloadCap) filterDescendants(batch []*utxo.UnminedTransaction, heights 
 
 		// its own position was judged as it was read
 		if !r.keep(tx.Hash, 0, parents) {
-			r.skipped[tx.Hash] = tx
+			r.skipped[tx.Hash] = ownedUnmined(tx)
 
 			continue
 		}

@@ -8,6 +8,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
@@ -261,6 +262,27 @@ func TestRunningCapReloadLock(t *testing.T) {
 		require.False(t, ba.subtreeProcessor.GetCurrentTxMap().Exists(stuck))
 		require.InDelta(t, 1, testutil.ToFloat64(prometheusReloadCap.WithLabelValues(reloadCapLocked, reloadCapSkipped))-locked, 0)
 	})
+}
+
+// The disk-sorted reload's drain reuses each record for the next batch, so a descendant it skips is
+// kept as its own copy, not as the record the drain hands it.
+func TestRunningCapReloadKeepsItsOwnCopyOfASkippedDescendant(t *testing.T) {
+	root, child := chainhash.HashH([]byte("root")), chainhash.HashH([]byte("child"))
+	parents := subtreepkg.NewTxInpointsFromPacked([]chainhash.Hash{root}, []uint32{1, 0})
+
+	r := &reloadCap{strict: true, skipped: map[chainhash.Hash]*utxo.UnminedTransaction{root: nil}}
+	batch := []*utxo.UnminedTransaction{{Node: &subtreepkg.Node{Hash: child, Fee: 7}, TxInpoints: &parents, LanePosition: lane.Pack(3, 150)}}
+
+	kept, _ := r.filterDescendants(batch, nil)
+	require.Empty(t, kept)
+
+	// the drain writes the next record into the same node
+	batch = batch[:1]
+	batch[0].Node.Hash, batch[0].Node.Fee = chainhash.HashH([]byte("next")), 9
+
+	require.Equal(t, child, r.skipped[child].Node.Hash)
+	require.Equal(t, uint64(7), r.skipped[child].Node.Fee)
+	require.Equal(t, lane.Pack(3, 150), r.skipped[child].LanePosition)
 }
 
 // newCapReloadTest is a block assembler at shadow, strict or count-only, 100 blocks up, retention 10,
