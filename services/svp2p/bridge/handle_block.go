@@ -1217,6 +1217,10 @@ func (sm *svp2pBridge) reuseBlockIDFromUTXO(ctx context.Context, bi blockIdent, 
 	// chainhash.Hash from github.com/bsv-blockchain/go-bt/v2/chainhash
 	// — the type utxoStore.Get expects.
 	meta, err := sm.utxoStore.Get(ctx, &txOrder[1], fields.BlockIDs)
+	if err != nil && !errors.Is(err, errors.ErrTxNotFound) {
+		return 0, false, errors.NewProcessingError("[reuseBlockIDFromUTXO] failed to read the block ids of tx %s for block %s", txOrder[1].String(), bi.hash.String(), err)
+	}
+
 	if err != nil || meta == nil || len(meta.BlockIDs) == 0 {
 		return 0, false, nil
 	}

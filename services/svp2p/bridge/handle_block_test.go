@@ -1665,18 +1665,25 @@ func TestReuseBlockIDFromUTXO_OnlyAcceptsAnIDThatBelongsToThisBlock(t *testing.T
 		wantID    uint32
 		wantFound bool
 		lookupErr error
+		utxoErr   error
 	}{
 		{name: "the id belongs to this block", blockIDs: []uint32{7}, stored: map[uint64]*model.Block{7: oursBlock}, wantID: 7, wantFound: true},
 		{name: "no block is stored under the id", blockIDs: []uint32{7}, stored: map[uint64]*model.Block{}, wantID: 7, wantFound: true},
 		{name: "the id belongs to another block", blockIDs: []uint32{7}, stored: map[uint64]*model.Block{7: otherBlock}},
 		{name: "a failed lookup fails the block", blockIDs: []uint32{7}, lookupErr: errors.NewServiceError("down")},
 		{name: "the second id is the one that fits", blockIDs: []uint32{7, 9}, stored: map[uint64]*model.Block{7: otherBlock, 9: oursBlock}, wantID: 9, wantFound: true},
+		{name: "a missing utxo record means nothing is recorded", utxoErr: errors.NewTxNotFoundError("no tx")},
+		{name: "a failed utxo read fails the block", utxoErr: errors.NewStorageError("down")},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			utxoStore := &utxo.MockUtxostore{}
-			utxoStore.On("Get", mock.Anything, &txOrder[1], mock.Anything).Return(&meta.Data{BlockIDs: tt.blockIDs}, nil)
+			if tt.utxoErr != nil {
+				utxoStore.On("Get", mock.Anything, &txOrder[1], mock.Anything).Return((*meta.Data)(nil), tt.utxoErr)
+			} else {
+				utxoStore.On("Get", mock.Anything, &txOrder[1], mock.Anything).Return(&meta.Data{BlockIDs: tt.blockIDs}, nil)
+			}
 
 			bc := &blockchain.Mock{}
 			for _, id := range tt.blockIDs {
@@ -1694,6 +1701,11 @@ func TestReuseBlockIDFromUTXO_OnlyAcceptsAnIDThatBelongsToThisBlock(t *testing.T
 			id, found, err := sm.reuseBlockIDFromUTXO(ctx, blockIdent{hash: ours}, txOrder)
 			if tt.lookupErr != nil {
 				require.ErrorIs(t, err, tt.lookupErr)
+				return
+			}
+
+			if tt.utxoErr != nil && !errors.Is(tt.utxoErr, errors.ErrTxNotFound) {
+				require.ErrorIs(t, err, tt.utxoErr)
 				return
 			}
 
