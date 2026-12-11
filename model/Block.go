@@ -829,8 +829,8 @@ func (b *Block) ValidWithBinding(ctx context.Context, logger ulogger.Logger, sub
 	// verdict on the block hash — and it is indistinguishable from transport corruption or
 	// attacker junk. Classify it corrupt (tier-2) like the body-derived checks that follow so
 	// it is re-downloaded and the serving peer struck, never poisoned (bitcoin-sv/teranode#4692).
-	// This also keeps ErrBlockIncomplete meaning only "a transaction's parent was not found" at the
-	// block.Valid handlers.
+	// This also keeps ErrBlockIncomplete meaning only "a parent outside the block has no record, or
+	// its record lists no block" at the block.Valid handlers.
 	if b.CoinbaseTx == nil {
 		return false, false, errors.NewBlockCorruptError("[BLOCK][%s] block has no coinbase tx", b.String())
 	}
