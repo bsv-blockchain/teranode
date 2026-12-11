@@ -17,6 +17,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/internal/banlist"
 	"github.com/bsv-blockchain/teranode/pkg/urlutil"
+	"github.com/bsv-blockchain/teranode/services/alert"
 	"github.com/bsv-blockchain/teranode/services/asset/repository"
 	"github.com/bsv-blockchain/teranode/services/blockassembly"
 	"github.com/bsv-blockchain/teranode/settings"
@@ -43,6 +44,7 @@ type HTTP struct {
 	repository          repository.Interface
 	mainChainCache      *mainChainCache
 	blockAssemblyClient blockassembly.ClientI
+	alertClient         alert.ClientI
 	e                   *echo.Echo
 	startTime           time.Time
 	privKey             crypto.PrivKey
@@ -95,6 +97,7 @@ type HTTP struct {
 //	Network and P2P:
 //	- GET /api/v1/catchup/status: Get blockchain catchup status
 //	- GET /api/v1/peers: Get peer registry data
+//	- GET /api/v1/alerts: Get stored alert-system alerts, newest first
 //
 // Configuration:
 //   - ECHO_DEBUG: Enable debug logging
@@ -361,6 +364,17 @@ func New(logger ulogger.Logger, tSettings *settings.Settings, repo *repository.R
 
 	if len(blockAssemblyClient) > 0 && blockAssemblyClient[0] != nil {
 		h.blockAssemblyClient = blockAssemblyClient[0]
+	}
+
+	// The alert client dials lazily, so an alert service that is not up yet only fails /alerts requests.
+	// A client that cannot be built leaves /alerts answering 503 rather than stopping the asset service.
+	if tSettings.Alert.GRPCAddress != "" {
+		alertClient, err := alert.NewClient(context.Background(), logger, tSettings)
+		if err != nil {
+			logger.Warnf("[Asset] failed to create alert client, /alerts will report the alert service as not configured: %v", err)
+		} else {
+			h.alertClient = alertClient
+		}
 	}
 
 	// In-process cache for main-chain membership lookups. Avoids a gRPC
@@ -632,6 +646,9 @@ func New(logger ulogger.Logger, tSettings *settings.Settings, repo *repository.R
 
 	// Register peers endpoint
 	apiGroup.GET("/peers", h.GetPeers)
+
+	// Register alerts endpoint
+	apiGroup.GET("/alerts", h.GetAlerts)
 
 	// Register settings handler for settings portal. It requires authentication when rpc_user and
 	// rpc_pass are set; CheckAuth allows every request when either is empty.
