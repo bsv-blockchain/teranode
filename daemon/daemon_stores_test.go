@@ -396,8 +396,9 @@ func TestGetUtxoStoreClosesTheStoreWhenTheSourceFails(t *testing.T) {
 	require.NotNil(t, store)
 }
 
-// At shadow the process asks whether the conversion has finished and records the answer, so lane
-// input is strict only once it has; a failed read stops the start and closes the store; off asks nothing.
+// At shadow the process asks whether the conversion has finished and is strict only once it has; a
+// failed read stops the start. At off a process that creates records asks too and refuses once the
+// conversion is complete; one that takes no lease asks nothing.
 func TestGetUtxoStoreDecidesStrictLaneInput(t *testing.T) {
 	ctx := context.Background()
 
@@ -935,10 +936,9 @@ func emptyConversionBlockchainStore(t *testing.T) blockchainstore.Store {
 	return store
 }
 
-// At rows and lanes a process starts only once the newest conversion segment is complete, read
-// the same way shadow reads it; shadow starts either way and is strict only after completion; off
-// starts only before completion, reading the record again until a read succeeds, or when the
-// service predates the conversion.
+// Rows and lanes start only once the newest conversion segment is complete; shadow starts either
+// way and is strict only after it; off starts only before it, retrying until a read succeeds, or
+// when the service predates the conversion.
 func TestDecideLaneStrictRefusesRowsBeforeTheConversion(t *testing.T) {
 	orig, origRetry := laneConversionFinished, laneConversionReadRetry
 	t.Cleanup(func() { laneConversionFinished, laneConversionReadRetry = orig, origRetry })

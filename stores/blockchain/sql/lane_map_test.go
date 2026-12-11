@@ -454,6 +454,13 @@ func TestLaneSegmentWritesGiveUpOnAHeldLock(t *testing.T) {
 
 		release := holdLaneSegmentLock(t, s)
 		require.ErrorContains(t, s.InsertLaneConversionSegment(ctx, seg), holder)
+
+		// A caller whose own context ends while it waits gets that error, not "held by ... gave up".
+		callerCtx, stopCaller := context.WithTimeout(ctx, 50*time.Millisecond)
+		err := s.InsertLaneConversionSegment(callerCtx, seg)
+		stopCaller()
+		require.ErrorContains(t, err, "deadline exceeded")
+		require.NotContains(t, err.Error(), "held by")
 		release()
 
 		require.NoError(t, s.InsertLaneConversionSegment(ctx, seg))

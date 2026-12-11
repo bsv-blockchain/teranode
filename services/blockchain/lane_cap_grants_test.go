@@ -288,6 +288,18 @@ func TestLaneConversionFinished(t *testing.T) {
 				require.Equal(t, tt.want, got, name)
 				require.Equal(t, tt.wantChecked, store.checked, "%s asks about the newest segment only", name)
 			}
+
+			// A tool that opens the store itself refuses off after the conversion, and stops when it cannot tell.
+			err := RefuseOffAfterLaneConversion(context.Background(), store, "the seeder")
+
+			switch {
+			case tt.segmentErr != nil || tt.completeErr != nil:
+				require.ErrorContains(t, err, "could not read whether the historical lane conversion has finished")
+			case tt.want:
+				require.ErrorContains(t, err, "convert-lane-history --reopen")
+			default:
+				require.NoError(t, err)
+			}
 		})
 	}
 }

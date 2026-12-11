@@ -8,6 +8,8 @@ import (
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -56,7 +58,8 @@ or skipped, and one main-chain block without rows below the first with rows (gen
 transaction record whose own position is in lane 255, which only a numbering conversion assigns,
 is refused; positions in utxoset's coin and journal rows, and on pages whose master is gone, are
 not checked by lane. Anything else is listed as a gap and the command exits 1 having recorded
-no segment; what the fill wrote stays.
+no segment; what the fill wrote stays. A read that fails during the scan is no gap: the command exits 1,
+recording no segment, and can be run again.
 
 When the store is complete it writes the assignment manifest at --manifest, records the segment
 in the blockchain database, reads the best block again, and records the segment complete with a
@@ -75,11 +78,11 @@ and writes no lane map row, manifest or segment: the "fill:" lines count what a 
 audit counts each record as that run would leave it. When the newest segment is already complete at the best block it
 stops before the scan, as a run without it does.
 
-At utxostore_laneMigration=off, a teranode process that creates records, and the seeder and
-seedimport, refuse to start when they read the newest segment as complete, since they would create
-records without lane positions. A teranode process that cannot read it tries again every 2 seconds,
+At utxostore_laneMigration=off, a teranode process that creates records, a seeder run that imports
+UTXOs (any run without -skipUTXOs) and seedimport refuse to start when they read the newest segment
+as complete, since they would create records without lane positions. A teranode process that cannot read it tries again every 2 seconds,
 whatever the error, until a read succeeds, and counts a service too old to have the call as not
-converted; the seeder and seedimport stop. --reopen records an empty segment above a
+converted; a seeder import and seedimport stop. --reopen records an empty segment above a
 complete newest one and leaves it unfinished, with no scan; it needs --manifest unless --dry-run.
 Every process then reads the conversion as not finished: off may start, and shadow is not strict
 until a run without --reopen completes a segment again. Do not run an older build on a store whose
@@ -139,6 +142,11 @@ var openLaneConversionChain = func(logger ulogger.Logger, tSettings *settings.Se
 	return newLaneAuditBlockchainStore(logger, laneAuditStoreURL(tSettings.BlockChain.StoreURL), tSettings)
 }
 
+// options are a run's options, from its flags.
+func (f *laneConversionFlags) options() laneConversionOptions {
+	return laneConversionOptions{manifest: *f.manifest, dryRun: *f.dryRun, samples: *f.samples}
+}
+
 type laneConversionOptions struct {
 	manifest string
 	dryRun   bool
@@ -166,7 +174,7 @@ func laneConversionExecute(logger ulogger.Logger, tSettings *settings.Settings, 
 
 			defer closeLaneConversionChain(logger, chain, stop)
 
-			return runLaneReopen(ctx, chain, laneConversionOptions{manifest: *f.manifest, dryRun: *f.dryRun}, out)
+			return runLaneReopen(ctx, chain, f.options(), out)
 		}
 
 		say, stopProgress := laneAuditProgress(out)
@@ -188,7 +196,7 @@ func laneConversionExecute(logger ulogger.Logger, tSettings *settings.Settings, 
 
 		src := &dryRunRows{laneConversionChain: chain}
 
-		return runLaneConversion(ctx, src, conversionScanThen(scan, chain, src, stopProgress, out), laneConversionOptions{manifest: *f.manifest, dryRun: *f.dryRun, samples: *f.samples}, out)
+		return runLaneConversion(ctx, src, conversionScanThen(scan, chain, src, stopProgress, out), f.options(), out)
 	}
 }
 
@@ -506,16 +514,53 @@ func finishEmptyManifest(path string, h backfill.Header) (lane.ConversionSegment
 
 	defer func() { _ = m.Close() }()
 
+	if err = checkEmptyManifest(path, m, h); err != nil {
+		return lane.ConversionSegment{}, err
+	}
+
+	return m.Finish()
+}
+
+// checkEmptyManifest refuses a manifest written for another segment or best block, or one that
+// assigns positions.
+func checkEmptyManifest(path string, m *backfill.Manifest, h backfill.Header) error {
 	if got := m.Header(); got != h {
-		return lane.ConversionSegment{}, errors.NewProcessingError("manifest %s is for segment %d from position %d at block %s; this run records segment %d from position %d at block %s, so give a new --manifest path",
+		return errors.NewProcessingError("manifest %s is for segment %d from position %d at block %s; this run records segment %d from position %d at block %s, so give a new --manifest path",
 			path, got.Segment, got.First, got.SourceTipHash, h.Segment, h.First, h.SourceTipHash)
 	}
 
 	if len(m.Blocks()) > 0 || m.HasSuffix() {
-		return lane.ConversionSegment{}, errors.NewProcessingError("manifest %s assigns positions; this build records only a segment that assigns nothing", path)
+		return errors.NewProcessingError("manifest %s assigns positions; this build records only a segment that assigns nothing", path)
 	}
 
-	return m.Finish()
+	return nil
+}
+
+// checkManifestPath refuses, before the scan and writing nothing, a --manifest path the run would
+// refuse after it: a manifest there that checkEmptyManifest refuses, or a directory that does not
+// exist. A file there it cannot read as a manifest is left to finishEmptyManifest.
+func checkManifestPath(path string, h backfill.Header) error {
+	_, statErr := os.Stat(path)
+
+	switch {
+	case statErr == nil:
+		m, err := backfill.OpenManifest(path)
+		if err != nil {
+			return nil //nolint:nilerr // finishEmptyManifest reports it, resuming the manifest if it can
+		}
+
+		defer func() { _ = m.Close() }()
+
+		return checkEmptyManifest(path, m, h)
+	case !os.IsNotExist(statErr):
+		return errors.NewStorageError("could not read manifest %s", path, statErr)
+	}
+
+	if info, err := os.Stat(filepath.Dir(path)); err != nil || !info.IsDir() {
+		return errors.NewInvalidArgumentError("the directory of manifest %s does not exist", path)
+	}
+
+	return nil
 }
 
 // runLaneConversion audits the whole store against the main chain, through a scan that may fill
@@ -539,6 +584,12 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 	if plan.done != nil {
 		_, _ = fmt.Fprintf(out, "conversion segment %d is already complete at best block %s at height %d; nothing to do\n", plan.done.ID, tip.Hash, tip.Height)
 		return nil
+	}
+
+	if !opts.dryRun {
+		if err = checkManifestPath(opts.manifest, plan.header); err != nil {
+			return err
+		}
 	}
 
 	_, _ = fmt.Fprintf(out, "best block %s at height %d; %d main-chain blocks\n", tip.Hash, tip.Height, len(chain.Blocks))
@@ -565,10 +616,13 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 		return errors.NewProcessingError("%s found %d faults; no conversion segment was recorded, and what the fill wrote stays", laneConversionCommand, n)
 	}
 
-	gaps, err := tally.EmptySegmentGaps()
+	allGaps, err := tally.EmptySegmentGaps()
 	if err != nil {
 		return err
 	}
+
+	// A failed read is no gap a later build fills: the reads are run again.
+	gaps := slices.DeleteFunc(allGaps, func(g audit.Gap) bool { return audit.IsReadFailure(g.What) })
 
 	if n := tally.Counts[audit.SlotConversionMarker]; n > 0 {
 		held, err := holdsSentinelRow(ctx, src, chain.Blocks[0].ID)
@@ -589,8 +643,19 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 		}
 	}
 
+	incomplete := tally.Incomplete()
+
 	if len(gaps) > 0 {
-		return errors.NewProcessingError("the store needs %d kinds of record numbered or filled, which this build cannot do; no segment was recorded", len(gaps))
+		failed := ""
+		if incomplete > 0 {
+			failed = fmt.Sprintf(", and %d reads failed", incomplete)
+		}
+
+		return errors.NewProcessingError("the store needs %d kinds of record numbered or filled, which this build cannot do%s; no segment was recorded, and what the fill wrote stays", len(gaps), failed)
+	}
+
+	if incomplete > 0 {
+		return errors.NewProcessingError("%s is incomplete: %d reads failed, one of them: %s; no segment was recorded, and what the fill wrote stays, so run it again", laneConversionCommand, incomplete, tally.ReadFailure)
 	}
 
 	if opts.dryRun {

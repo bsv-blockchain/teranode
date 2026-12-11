@@ -194,6 +194,9 @@ func TestReportListsCountsFaultsAndSamples(t *testing.T) {
 	require.Equal(t, int64(3), tally.Faults())
 	require.Regexp(t, "incomplete: 2 reads failed, one of them: [^\n]*first timeout", text)
 	require.Equal(t, int64(2), tally.Incomplete())
+	require.True(t, IsReadFailure(PageMasterUnread))
+	require.True(t, IsReadFailure(ParentsSampleUnread))
+	require.False(t, IsReadFailure(OwnNone))
 }
 
 // A chain's blocks are in rising height whatever order they are given in.
