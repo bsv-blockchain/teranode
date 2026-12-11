@@ -106,7 +106,9 @@ func (u *Server) readTipHash(ctx context.Context) (*chainhash.Hash, error) {
 	readCtx, cancel := context.WithTimeout(ctx, catchupTipReadTimeout)
 	defer cancel()
 
-	tip, _, err := u.blockchainClient.GetBestBlockHeader(readCtx)
+	// Uncached: the store's response cache can still hold the previous tip just after a block
+	// commits, and a stale tip would keep or skip on a stop whose parent is no longer the tip.
+	tip, _, err := u.blockchainClient.GetBestBlockHeaderUncached(readCtx)
 	if err != nil {
 		return nil, err
 	}

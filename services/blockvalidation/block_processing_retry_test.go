@@ -218,8 +218,8 @@ func TestProcessCatchupChItem(t *testing.T) {
 		movedTip.Header.HashPrevBlock = &movedParent
 		u.blockDataGone = &blockDataGone{parentHash: *stuckTip.Hash(), height: 417, recheckAt: time.Now().Add(-time.Second)}
 		mockBC := u.blockchainClient.(*blockchain.Mock)
-		mockBC.On("GetBestBlockHeader", mock.Anything).Return(stuckTip.Header, &model.BlockHeaderMeta{Height: 416}, nil).Once()
-		mockBC.On("GetBestBlockHeader", mock.Anything).Return(movedTip.Header, &model.BlockHeaderMeta{Height: 417}, nil)
+		mockBC.On("GetBestBlockHeaderUncached", mock.Anything).Return(stuckTip.Header, &model.BlockHeaderMeta{Height: 416}, nil).Once()
+		mockBC.On("GetBestBlockHeaderUncached", mock.Anything).Return(movedTip.Header, &model.BlockHeaderMeta{Height: 417}, nil)
 
 		u.processCatchupChItem(ctx, item(b))
 
@@ -479,7 +479,7 @@ func TestProcessCatchupChItem(t *testing.T) {
 
 		u, calls := newServer(3, dataGoneChain(gone))
 		mockBC := u.blockchainClient.(*blockchain.Mock)
-		mockBC.On("GetBestBlockHeader", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 416}, nil)
+		mockBC.On("GetBestBlockHeaderUncached", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 416}, nil)
 
 		first := namedBlock("target-1")
 		u.processBlockNotify.Set(*first.Hash(), true, ttlcache.DefaultTTL)
@@ -518,7 +518,7 @@ func TestProcessCatchupChItem(t *testing.T) {
 		u, calls := newServer(3, dataGoneChain(gone))
 		tip := namedBlock("tip-100")
 		mockBC := u.blockchainClient.(*blockchain.Mock)
-		mockBC.On("GetBestBlockHeader", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 100}, nil)
+		mockBC.On("GetBestBlockHeaderUncached", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 100}, nil)
 		prometheusCatchupBlockDataGone.Set(0)
 
 		u.processCatchupChItem(ctx, item(namedBlock("target-ahead")))
@@ -534,7 +534,7 @@ func TestProcessCatchupChItem(t *testing.T) {
 
 		u, _ := newServer(3, dataGoneChain(gone))
 		mockBC := u.blockchainClient.(*blockchain.Mock)
-		mockBC.On("GetBestBlockHeader", mock.Anything).Return(nil, nil, errors.NewServiceUnavailableError("blockchain unavailable"))
+		mockBC.On("GetBestBlockHeaderUncached", mock.Anything).Return(nil, nil, errors.NewServiceUnavailableError("blockchain unavailable"))
 
 		u.processCatchupChItem(ctx, item(namedBlock("target-unread")))
 
@@ -547,7 +547,7 @@ func TestProcessCatchupChItem(t *testing.T) {
 		u.blockDataGone = &blockDataGone{parentHash: chainhash.HashH([]byte("stuck")), height: 417, recheckAt: time.Now().Add(time.Hour)}
 
 		mockBC := u.blockchainClient.(*blockchain.Mock)
-		mockBC.On("GetBestBlockHeader", mock.Anything).Return(nil, nil, errors.NewServiceUnavailableError("blockchain unavailable"))
+		mockBC.On("GetBestBlockHeaderUncached", mock.Anything).Return(nil, nil, errors.NewServiceUnavailableError("blockchain unavailable"))
 
 		u.processCatchupChItem(ctx, item(namedBlock("target-unreadable-tip")))
 
@@ -564,7 +564,7 @@ func TestProcessCatchupChItem(t *testing.T) {
 
 			u, _ := newServer(3, nil)
 			mockBC := u.blockchainClient.(*blockchain.Mock)
-			mockBC.On("GetBestBlockHeader", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 416}, nil)
+			mockBC.On("GetBestBlockHeaderUncached", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 416}, nil)
 
 			if route == "a P2P-selected peer" {
 				u.p2pClient = &subtreeAttributionP2PClient{peers: []*p2p.PeerInfo{{
@@ -612,10 +612,10 @@ func TestProcessCatchupChItem(t *testing.T) {
 				mockBC := u.blockchainClient.(*blockchain.Mock)
 				if moves {
 					// The skip gate reads the stuck tip; the read after the alternative's success sees it moved.
-					mockBC.On("GetBestBlockHeader", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 416}, nil).Once()
-					mockBC.On("GetBestBlockHeader", mock.Anything).Return(namedBlock("moved-"+route).Header, &model.BlockHeaderMeta{Height: 417}, nil)
+					mockBC.On("GetBestBlockHeaderUncached", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 416}, nil).Once()
+					mockBC.On("GetBestBlockHeaderUncached", mock.Anything).Return(namedBlock("moved-"+route).Header, &model.BlockHeaderMeta{Height: 417}, nil)
 				} else {
-					mockBC.On("GetBestBlockHeader", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 416}, nil)
+					mockBC.On("GetBestBlockHeaderUncached", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 416}, nil)
 				}
 
 				if route == "a P2P-selected peer" {
@@ -666,7 +666,7 @@ func TestProcessCatchupChItem(t *testing.T) {
 		prometheusCatchupBlockDataGone.Set(1)
 
 		mockBC := u.blockchainClient.(*blockchain.Mock)
-		mockBC.On("GetBestBlockHeader", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 416}, nil)
+		mockBC.On("GetBestBlockHeaderUncached", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 416}, nil)
 
 		u.processCatchupChItem(ctx, processBlockCatchup{block: namedBlock("from-liar"), peerID: "liar-2", baseURL: "http://liar-2"})
 		require.Equal(t, 0, *calls, "a peer that answered 404 is skipped")
@@ -690,7 +690,7 @@ func TestProcessCatchupChItem(t *testing.T) {
 
 			u, _ := newServer(3, nil)
 			mockBC := u.blockchainClient.(*blockchain.Mock)
-			mockBC.On("GetBestBlockHeader", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 416}, nil)
+			mockBC.On("GetBestBlockHeaderUncached", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 416}, nil)
 
 			if route == "a skipped announcement" {
 				stopped := *gone
@@ -741,7 +741,7 @@ func TestProcessCatchupChItem(t *testing.T) {
 			u.blockDataGone = &blockDataGone{parentHash: *tip.Hash(), height: 417, askedPeers: []string{peer.ID("selected-peer").String()}, recheckAt: recheckAt}
 
 			mockBC := u.blockchainClient.(*blockchain.Mock)
-			mockBC.On("GetBestBlockHeader", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 416}, nil)
+			mockBC.On("GetBestBlockHeaderUncached", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 416}, nil)
 
 			u.p2pClient = &subtreeAttributionP2PClient{peers: []*p2p.PeerInfo{{
 				ID:              peer.ID("selected-peer"),
@@ -775,7 +775,7 @@ func TestProcessCatchupChItem(t *testing.T) {
 
 		u, _ := newServer(1, nil)
 		mockBC := u.blockchainClient.(*blockchain.Mock)
-		mockBC.On("GetBestBlockHeader", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 416}, nil)
+		mockBC.On("GetBestBlockHeaderUncached", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 416}, nil)
 
 		goneID, otherID := peer.ID("gone-peer").String(), peer.ID("other-peer").String()
 		u.p2pClient = &subtreeAttributionP2PClient{peers: []*p2p.PeerInfo{
@@ -816,7 +816,7 @@ func TestProcessCatchupChItem(t *testing.T) {
 		gone := &blockDataGone{blockHash: chainhash.HashH([]byte("gone-elsewhere")), parentHash: chainhash.HashH([]byte("not-the-tip")), height: 417, peers: 2, askedPeers: []string{"a", "b"}}
 		u, _ := newServer(1, dataGoneChain(gone))
 		mockBC := u.blockchainClient.(*blockchain.Mock)
-		mockBC.On("GetBestBlockHeader", mock.Anything).Return(namedBlock("tip-elsewhere").Header, &model.BlockHeaderMeta{Height: 500}, nil)
+		mockBC.On("GetBestBlockHeaderUncached", mock.Anything).Return(namedBlock("tip-elsewhere").Header, &model.BlockHeaderMeta{Height: 500}, nil)
 
 		b := namedBlock("target-elsewhere")
 		u.processCatchupChItem(ctx, item(b))
@@ -830,7 +830,7 @@ func TestProcessCatchupChItem(t *testing.T) {
 	t.Run("a walk skips the peers a gone verdict named even when no stop is recorded", func(t *testing.T) {
 		u, _ := newServer(3, nil)
 		mockBC := u.blockchainClient.(*blockchain.Mock)
-		mockBC.On("GetBestBlockHeader", mock.Anything).Return(namedBlock("tip-no-stop").Header, &model.BlockHeaderMeta{Height: 500}, nil)
+		mockBC.On("GetBestBlockHeaderUncached", mock.Anything).Return(namedBlock("tip-no-stop").Header, &model.BlockHeaderMeta{Height: 500}, nil)
 
 		p1, p2 := peer.ID("p2p-1").String(), peer.ID("p2p-2").String()
 		u.p2pClient = &subtreeAttributionP2PClient{peers: []*p2p.PeerInfo{
@@ -866,7 +866,7 @@ func TestProcessCatchupChItem(t *testing.T) {
 	t.Run("the cached walk skips the peers the primary's gone verdict named when no stop is recorded", func(t *testing.T) {
 		u, _ := newServer(3, nil)
 		mockBC := u.blockchainClient.(*blockchain.Mock)
-		mockBC.On("GetBestBlockHeader", mock.Anything).Return(namedBlock("tip-primary-no-stop").Header, &model.BlockHeaderMeta{Height: 500}, nil)
+		mockBC.On("GetBestBlockHeaderUncached", mock.Anything).Return(namedBlock("tip-primary-no-stop").Header, &model.BlockHeaderMeta{Height: 500}, nil)
 
 		var asked []string
 		u.catchupFunc = func(_ context.Context, _ *model.Block, peerID, _ string) error {
@@ -912,7 +912,7 @@ func TestProcessCatchupChItem(t *testing.T) {
 			u.blockDataGone = &blockDataGone{parentHash: *tip.Hash(), height: 417, askedPeers: []string{"liar"}, recheckAt: time.Now().Add(time.Hour)}
 
 			mockBC := u.blockchainClient.(*blockchain.Mock)
-			mockBC.On("GetBestBlockHeader", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 416}, nil)
+			mockBC.On("GetBestBlockHeaderUncached", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 416}, nil)
 
 			recorder := &subtreeAttributionP2PClient{}
 			u.p2pClient = recorder
@@ -948,7 +948,7 @@ func TestProcessCatchupChItem(t *testing.T) {
 		tip := namedBlock("tip-repeat")
 		u, _ := newServer(3, nil)
 		mockBC := u.blockchainClient.(*blockchain.Mock)
-		mockBC.On("GetBestBlockHeader", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 416}, nil)
+		mockBC.On("GetBestBlockHeaderUncached", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 416}, nil)
 
 		goneHash := chainhash.HashH([]byte("gone-repeat"))
 		u.stopCatchupForGoneData(ctx, &blockDataGone{blockHash: goneHash, parentHash: *tip.Hash(), height: 417, peers: 1, askedPeers: []string{"first"}})
@@ -977,7 +977,7 @@ func TestProcessCatchupChItem(t *testing.T) {
 		tip := namedBlock("tip-recheck-no-verdict")
 		u, _ := newServer(3, errors.ErrBlockIncomplete)
 		mockBC := u.blockchainClient.(*blockchain.Mock)
-		mockBC.On("GetBestBlockHeader", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 416}, nil)
+		mockBC.On("GetBestBlockHeaderUncached", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 416}, nil)
 
 		goneHash := chainhash.HashH([]byte("gone-recheck-no-verdict"))
 		pastDue := time.Now().Add(-time.Second)
@@ -1001,7 +1001,7 @@ func TestProcessCatchupChItem(t *testing.T) {
 
 		movedTip := namedBlock("moved-tip")
 		mockBC := u.blockchainClient.(*blockchain.Mock)
-		mockBC.On("GetBestBlockHeader", mock.Anything).Return(movedTip.Header, &model.BlockHeaderMeta{Height: 420}, nil)
+		mockBC.On("GetBestBlockHeaderUncached", mock.Anything).Return(movedTip.Header, &model.BlockHeaderMeta{Height: 420}, nil)
 
 		u.processCatchupChItem(ctx, item(namedBlock("target-after-move")))
 
