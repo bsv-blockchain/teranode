@@ -159,7 +159,7 @@ type AlertInfo struct {
 	AlertType uint32 `protobuf:"varint,3,opt,name=alert_type,json=alertType,proto3" json:"alert_type,omitempty"`
 	// type_name is a stable identifier such as "informational" or "freeze_utxo", or "unknown"
 	TypeName string `protobuf:"bytes,4,opt,name=type_name,json=typeName,proto3" json:"type_name,omitempty"`
-	// timestamp is the signed alert time; unset when the message could not be decoded
+	// timestamp is the signed alert time; unset when the raw alert is not valid hex, is shorter than the 20-byte header, or carries a time out of range
 	Timestamp *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=timestamp,proto3" json:"timestamp,omitempty"`
 	// received_at is when this node stored the alert
 	ReceivedAt *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=received_at,json=receivedAt,proto3" json:"received_at,omitempty"`

@@ -11,7 +11,7 @@ type AlertInfo struct {
 	Hash           string
 	AlertType      uint32
 	TypeName       string    // "informational", "freeze_utxo", ... or "unknown"
-	Timestamp      time.Time // signed alert time; zero when the message could not be decoded
+	Timestamp      time.Time // signed alert time; zero when the raw alert is not valid hex, is shorter than the header, or carries a time out of range
 	ReceivedAt     time.Time // when this node stored the alert
 	Processed      bool
 	Summary        string

@@ -869,7 +869,7 @@ Transactions found only in orphan blocks return HTTP 404 with
         - `offset` (integer, optional, default: 0) - Number of alerts to skip from the newest
         - `limit` (integer, optional, default: 20, max: 100) - Maximum alerts to return
     - Returns: Alerts page (JSON) with `alerts`, `total` (stored alert count) and `latest_sequence` (highest sequence number)
-    - Each alert includes: `sequence_number`, `hash`, `alert_type`, `type_name` (`informational`, `freeze_utxo`, `unfreeze_utxo`, `confiscate_utxo`, `ban_peer`, `unban_peer`, `invalidate_block`, `set_keys` or `unknown`), `timestamp` (signed alert time, `null` when the alert could not be decoded), `received_at`, `processed`, `summary`, `raw`
+    - Each alert includes: `sequence_number`, `hash`, `alert_type`, `type_name` (`informational`, `freeze_utxo`, `unfreeze_utxo`, `confiscate_utxo`, `ban_peer`, `unban_peer`, `invalidate_block`, `set_keys` or `unknown`), `timestamp` (signed alert time, `null` when the stored raw alert is not valid hex, is shorter than the 20-byte header, or carries a time out of range), `received_at`, `processed`, `summary`, `raw`
     - Errors: HTTP 503 when the alert service is not configured (`alert_grpcAddress` is empty) or cannot be reached
 
 - **GET `/api/v1/catchup/status`**

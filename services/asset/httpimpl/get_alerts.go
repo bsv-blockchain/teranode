@@ -20,7 +20,7 @@ type AlertResponse struct {
 	// TypeName is "informational", "freeze_utxo", "unfreeze_utxo", "confiscate_utxo",
 	// "ban_peer", "unban_peer", "invalidate_block", "set_keys" or "unknown".
 	TypeName string `json:"type_name"`
-	// Timestamp is the signed alert time; null when the alert could not be decoded.
+	// Timestamp is the signed alert time; null when the stored raw alert is not valid hex, is shorter than the 20-byte header, or carries a time out of range.
 	Timestamp  *time.Time `json:"timestamp"`
 	ReceivedAt time.Time  `json:"received_at"`
 	Processed  bool       `json:"processed"`

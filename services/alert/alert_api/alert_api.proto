@@ -53,7 +53,7 @@ message AlertInfo {
   uint32 alert_type = 3;
   // type_name is a stable identifier such as "informational" or "freeze_utxo", or "unknown"
   string type_name = 4;
-  // timestamp is the signed alert time; unset when the message could not be decoded
+  // timestamp is the signed alert time; unset when the raw alert is not valid hex, is shorter than the 20-byte header, or carries a time out of range
   google.protobuf.Timestamp timestamp = 5;
   // received_at is when this node stored the alert
   google.protobuf.Timestamp received_at = 6;
