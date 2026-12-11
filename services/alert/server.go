@@ -27,9 +27,12 @@ import (
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/health"
 	"github.com/mrz1836/go-datastore"
 	"github.com/ordishs/gocore"
+	"golang.org/x/sync/errgroup"
+	"google.golang.org/grpc"
 	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -280,15 +283,34 @@ func (s *Server) Start(ctx context.Context, readyCh chan<- struct{}) (err error)
 		closeOnce.Do(func() { close(readyCh) })
 	})
 
-	// Start the p2p server - this blocks
-	if err = s.p2pServer.Start(ctx); err != nil {
-		return errors.NewServiceError("error starting p2p server", err)
+	g, gCtx := errgroup.WithContext(ctx)
+
+	// Serve the read-only alert API (ListAlerts) for the asset service and dashboard
+	if s.settings.Alert.GRPCListenAddress != "" {
+		g.Go(func() error {
+			if err := util.StartGRPCServer(gCtx, s.logger, s.settings, "alert", s.settings.Alert.GRPCListenAddress, func(server *grpc.Server) {
+				alert_api.RegisterAlertAPIServer(server, s)
+			}, nil); err != nil {
+				return errors.NewServiceNotStartedError("[Alert] can't start gRPC server", err)
+			}
+
+			return nil
+		})
 	}
 
-	// wait for a shutdown signal
-	<-ctx.Done()
+	g.Go(func() error {
+		// Start the p2p server - this blocks until the node has joined the alert network
+		if err := s.p2pServer.Start(gCtx); err != nil {
+			return errors.NewServiceError("error starting p2p server", err)
+		}
 
-	return nil
+		// wait for a shutdown signal
+		<-gCtx.Done()
+
+		return nil
+	})
+
+	return g.Wait()
 }
 
 // initGenesisKeys ensures the genesis alert is stored and that alerts are verified
