@@ -14,6 +14,7 @@ import (
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -194,6 +195,7 @@ func TestCreateClaimFallsBackWhenItsCopyCollides(t *testing.T) {
 				other := mkTx(t, 2, 6_000)
 
 				s.beforeClaimCopy = func() { plantIdentity(t, s, ctx, target) }
+				fallbacksBefore := testutil.ToFloat64(copyFallbacks.WithLabelValues("tx_ident"))
 
 				var targetErr error
 
@@ -222,6 +224,7 @@ func TestCreateClaimFallsBackWhenItsCopyCollides(t *testing.T) {
 
 				require.True(t, errors.Is(targetErr, errors.ErrTxExists), "want ErrTxExists, got %v", targetErr)
 				require.Equal(t, int64(1), s.claimCopyFallbacks.Swap(0), "the collision must take the fallback once")
+				require.Equal(t, fallbacksBefore+1, testutil.ToFloat64(copyFallbacks.WithLabelValues("tx_ident")), "the fallback metric must count it")
 
 				var size int32
 				require.NoError(t, s.pool.QueryRow(ctx, `SELECT size_in_bytes FROM tx_ident WHERE txid = $1`,
@@ -402,45 +405,114 @@ func TestUTXOCopySourceEncodesLikeTheArraysItReplaced(t *testing.T) {
 // a delete of it has not committed. Delete takes no transaction lock, so the claim must wait for it
 // as ON CONFLICT DO NOTHING did: created again if the delete commits, a repeat if it rolls back.
 func TestCreateWaitsForAnInFlightDeleteOfTheSameTransaction(t *testing.T) {
-	for _, commit := range []bool{true, false} {
-		t.Run(map[bool]string{true: "delete commits", false: "delete rolls back"}[commit], func(t *testing.T) {
-			s, ctx := newTestStore(t)
-			require.NoError(t, s.SetBlockHeight(100))
-
-			parent := mkTx(t, 2, 8_000)
-			_, err := s.Create(ctx, parent, 100)
-			require.NoError(t, err)
-
-			_, _, err = s.SpendAndCreate(ctx, spendParentTx(t, parent, nil, 1_000, 0, 1), 100)
-			require.NoError(t, err)
-
-			coins := func() int {
-				var n int
-				require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM utxo WHERE txid = $1`, hashBytes(parent)).Scan(&n))
-
-				return n
+	for _, withBlock := range []bool{false, true} {
+		for _, commit := range []bool{true, false} {
+			name := map[bool]string{true: "delete commits", false: "delete rolls back"}[commit]
+			if withBlock {
+				name = "with a block/" + name
 			}
-			require.Zero(t, coins(), "the parent must be spent out, so only its identity row stops the claim")
 
-			err = besideHeldDelete(t, s, ctx, func(held pgx.Tx) {
-				require.NoError(t, s.deleteIn(ctx, held, []chainhash.Hash{*parent.TxIDChainHash()}))
-			}, commit, func() error {
+			t.Run(name, func(t *testing.T) {
+				s, ctx := newTestStore(t)
+				require.NoError(t, s.SetBlockHeight(100))
+
+				parent := mkTx(t, 2, 8_000)
 				_, err := s.Create(ctx, parent, 100)
-				return err
+				require.NoError(t, err)
+
+				_, _, err = s.SpendAndCreate(ctx, spendParentTx(t, parent, nil, 1_000, 0, 1), 100)
+				require.NoError(t, err)
+
+				coins := func() int {
+					var n int
+					require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM utxo WHERE txid = $1`, hashBytes(parent)).Scan(&n))
+
+					return n
+				}
+				require.Zero(t, coins(), "the parent must be spent out, so only its identity row stops the claim")
+
+				var opts []utxo.CreateOption
+				if withBlock {
+					opts = append(opts, utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 77, BlockHeight: 1_000_001}))
+				}
+
+				err = besideHeldDelete(t, s, ctx, func(held pgx.Tx) {
+					require.NoError(t, s.deleteIn(ctx, held, []chainhash.Hash{*parent.TxIDChainHash()}))
+				}, commit, func() error {
+					_, err := s.Create(ctx, parent, 100, opts...)
+					return err
+				})
+
+				if commit {
+					require.NoError(t, err, "the delete committed, so the create must store the transaction")
+					require.Equal(t, 2, coins())
+				} else {
+					require.True(t, errors.Is(err, errors.ErrTxExists), "got %v", err)
+					require.Zero(t, coins())
+				}
+
+				require.True(t, identExists(t, s, ctx, parent))
+				require.Zero(t, s.claimCopyFallbacks.Load(), "a skipped claim is not a COPY collision")
 			})
-
-			if commit {
-				require.NoError(t, err, "the delete committed, so the create must store the transaction")
-				require.Equal(t, 2, coins())
-			} else {
-				require.True(t, errors.Is(err, errors.ErrTxExists), "got %v", err)
-				require.Zero(t, coins())
-			}
-
-			require.True(t, identExists(t, s, ctx, parent))
-			require.Zero(t, s.claimCopyFallbacks.Load(), "a skipped claim is not a COPY collision")
-		})
+		}
 	}
+}
+
+// TestCreateBesideAMineOfItsTransactionsDoesNotDeadlock holds one transaction's identity row, as a
+// mine's lock release does, and then records the block on the other, which the create also records.
+// The create must not hold that containment row while it waits for the identity row.
+func TestCreateBesideAMineOfItsTransactionsDoesNotDeadlock(t *testing.T) {
+	s, ctx := newTestStore(t)
+	require.NoError(t, s.SetBlockHeight(100))
+
+	spentOut := mkTx(t, 2, 8_100)
+	_, err := s.Create(ctx, spentOut, 100)
+	require.NoError(t, err)
+
+	_, _, err = s.SpendAndCreate(ctx, spendParentTx(t, spentOut, nil, 1_000, 0, 1), 100)
+	require.NoError(t, err)
+
+	known := mkTx(t, 1, 8_200)
+	_, err = s.Create(ctx, known, 100)
+	require.NoError(t, err)
+
+	block := utxo.MinedBlockInfo{BlockID: 77, BlockHeight: 1_000_001}
+
+	held, err := s.pool.Begin(ctx)
+	require.NoError(t, err)
+
+	defer func() { _ = held.Rollback(ctx) }()
+
+	_, err = held.Exec(ctx, `UPDATE tx_ident SET flags = flags WHERE txid = $1`, hashBytes(spentOut))
+	require.NoError(t, err)
+
+	items := []*createItem{
+		{tx: spentOut, blockHeight: 100, options: &utxo.CreateOptions{}, done: make(chan createResult, 1)},
+		{tx: known, blockHeight: 100, options: &utxo.CreateOptions{MinedBlockInfos: []utxo.MinedBlockInfo{block}}, done: make(chan createResult, 1)},
+	}
+
+	batchDone := make(chan struct{})
+
+	go func() {
+		s.sendCreateBatch(items)
+		close(batchDone)
+	}()
+
+	waitForALockWait(t, s, ctx)
+
+	group := leafGroups([][]byte{hashBytes(known)})[0]
+
+	_, err = held.Exec(ctx, s.recordMinedForm(), group.leaf, [][]byte{hashBytes(known)},
+		int32(block.BlockHeight), int32(block.BlockID), int32(0), s.lookupFloor())
+	require.NoError(t, err, "the mine's containment row must not deadlock against the create")
+	require.NoError(t, held.Commit(ctx))
+
+	<-batchDone
+
+	spentOutErr, knownErr := (<-items[0].done).err, (<-items[1].done).err
+	require.True(t, errors.Is(spentOutErr, errors.ErrTxExists), "the spent-out transaction is still held by its identity row, got %v", spentOutErr)
+	require.True(t, errors.Is(knownErr, errors.ErrTxExists), "the known transaction is already stored, got %v", knownErr)
+	require.Equal(t, 1, countWhere(t, s, ctx, `SELECT count(*) FROM tx_mined WHERE txid = $1 AND block_id = 77`, hashBytes(known)))
 }
 
 // TestIsUniqueViolationOnMatchesOnlyTheTableAndItsPartitions pins which unique violations a COPY

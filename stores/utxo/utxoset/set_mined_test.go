@@ -11,6 +11,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/jackc/pgx/v5"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -547,6 +548,8 @@ func TestMinedCopyFallsBackWhenTheCopyCollides(t *testing.T) {
 				}
 			}
 
+			fallbacksBefore := testutil.ToFloat64(copyFallbacks.WithLabelValues("tx_mined"))
+
 			_, err = s.SetMinedMulti(ctx, []*chainhash.Hash{h, h}, info)
 			require.NoError(t, err)
 
@@ -556,6 +559,7 @@ func TestMinedCopyFallsBackWhenTheCopyCollides(t *testing.T) {
 			}
 
 			require.Equal(t, wantFallbacks, s.minedCopyFallbacks.Swap(0))
+			require.Equal(t, fallbacksBefore+float64(wantFallbacks), testutil.ToFloat64(copyFallbacks.WithLabelValues("tx_mined")), "the fallback metric must count it")
 
 			var rows int
 

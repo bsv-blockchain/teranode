@@ -166,8 +166,45 @@ func TestMinedReadsNeverScanEveryBodyWindow(t *testing.T) {
 
 	t.Run("recordMinedProbeSQL", func(t *testing.T) {
 		root := explainUnderNoNestloop(t, s, ctx, recordMinedProbeSQL.stmt,
-			int16(0), keys, int32(576_000), int32(1), int32(0), int32(0))
+			int16(0), keys, int32(576_000), int32(1), int32(0), int32(0), int64(minedCopyBytes))
 		require.False(t, assertFenced(t, root), "the containment probe must never touch tx_body")
+	})
+
+	t.Run("createIdentProbeSQL", func(t *testing.T) {
+		items := make([]*createItem, 0, 500)
+		for i := range 500 {
+			items = append(items, &createItem{tx: mkTx(t, 1, uint64(90_000+i)), blockHeight: 1_000_000, //nolint:gosec // a small test index
+				options: &utxo.CreateOptions{}, done: make(chan createResult, 1)})
+		}
+
+		root := explainUnderNoNestloop(t, s, ctx, createIdentProbeSQL, s.identClaimArgs(s.planCreates(items))...)
+
+		// The statement's last step joins two scans of the batch itself, which is fine; a join
+		// that reads a table instead of probing it row by row is not.
+		var joinInput func(n planNode)
+		joinInput = func(n planNode) {
+			require.Empty(t, n.RelationName, "a hash or merge join reads all of %s", n.RelationName)
+
+			for _, c := range n.Plans {
+				if c.ParentRelationship != "SubPlan" && c.ParentRelationship != "InitPlan" {
+					joinInput(c)
+				}
+			}
+		}
+
+		walkPlan(root, func(n planNode) {
+			if n.NodeType == "Hash Join" || n.NodeType == "Merge Join" {
+				for _, c := range n.Plans {
+					if c.ParentRelationship != "SubPlan" && c.ParentRelationship != "InitPlan" {
+						joinInput(c)
+					}
+				}
+			}
+
+			if n.RelationName != "" {
+				require.NotEqual(t, "Seq Scan", n.NodeType, "seq scan of %s", n.RelationName)
+			}
+		})
 	})
 }
 

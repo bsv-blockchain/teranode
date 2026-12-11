@@ -995,7 +995,10 @@ func (s *Store) readMinedIDs(ctx context.Context, txids [][]byte, floor int32, l
 
 // recordMinedProbe turns a recordMined statement into copyMined's probe: its SELECT, limited to the
 // transactions with no containment row for this block yet, and the INSERT's column list. The
-// probe's rows are exactly the rows the INSERT would add, in its column order. The NOT EXISTS is
+// probe's rows start with exactly the rows the INSERT would add, in its column order, followed by
+// three columns of its own: the transaction's place in $2, its tx_inpoints size and the running
+// size. It returns rows in $2's order until the running size reaches $7 bytes, so a round sends at
+// most one transaction's inpoints past that cap. The NOT EXISTS is
 // fenced (LIMIT 1 OFFSET 0) like every by-txid probe of tx_mined, so the planner cannot turn it
 // into an anti-join over a whole partition.
 func recordMinedProbe(stmt string) (probe string, cols []string) {
@@ -1015,10 +1018,25 @@ func recordMinedProbe(stmt string) (probe string, cols []string) {
 		cols[i] = strings.TrimSpace(cols[i])
 	}
 
-	probe = stmt[end+2:onConflict] +
+	const (
+		unnest     = "\n  FROM unnest($2::bytea[]) AS k(txid)"
+		unnestOrds = "\n  FROM unnest($2::bytea[]) WITH ORDINALITY AS k(txid, ord)"
+	)
+
+	sel := stmt[end+2 : onConflict]
+	if strings.Count(sel, unnest) != 1 {
+		panic("utxoset: recordMined statement has an unexpected unnest")
+	}
+
+	inner := strings.Replace(sel, unnest, ",\n       k.ord AS probe_ord,\n"+
+		"       COALESCE(octet_length(p.tx_inpoints), 0) AS probe_bytes,\n"+
+		"       sum(COALESCE(octet_length(p.tx_inpoints), 0)) OVER (ORDER BY k.ord) AS probe_run"+unnestOrds, 1)
+
+	probe = "SELECT * FROM (\n" + inner +
 		"WHERE NOT EXISTS (SELECT 1 FROM tx_mined x\n" +
 		"                   WHERE x.txid = k.txid AND x.mined_height = $3::int AND x.block_id = $4::int\n" +
-		"                   LIMIT 1 OFFSET 0)"
+		"                   LIMIT 1 OFFSET 0)\n" +
+		") AS q\n WHERE q.probe_run - q.probe_bytes < $7::bigint\n ORDER BY q.probe_ord"
 
 	return probe, cols
 }
@@ -1126,14 +1144,14 @@ func (s *Store) copyMinedRound(ctx context.Context, dbTx pgx.Tx, leaf int16, uni
 	}
 
 	rows, err := dbTx.Query(ctx, probe.stmt, leaf, unique,
-		int32(info.BlockHeight), int32(info.BlockID), int32(info.SubtreeIdx), floor) //nolint:gosec // heights and ids fit
+		int32(info.BlockHeight), int32(info.BlockID), int32(info.SubtreeIdx), floor, int64(limit)) //nolint:gosec // heights and ids fit
 	if err != nil {
 		return false, errors.NewStorageError("[utxoset][SetMinedMulti] record mined probe", err)
 	}
 
 	var (
-		out   [][]any
-		bytes int
+		out [][]any
+		run int64
 	)
 
 	for rows.Next() {
@@ -1143,17 +1161,15 @@ func (s *Store) copyMinedRound(ctx context.Context, dbTx pgx.Tx, leaf int16, uni
 			return false, errors.NewStorageError("[utxoset][SetMinedMulti] record mined probe scan", err)
 		}
 
-		out = append(out, vals)
-
-		for _, v := range vals {
-			if b, ok := v.([]byte); ok {
-				bytes += len(b)
-			}
+		if len(vals) != len(probe.cols)+3 {
+			rows.Close()
+			return false, errors.NewStorageError("[utxoset][SetMinedMulti] record mined probe returned %d columns, want %d", len(vals), len(probe.cols)+3)
 		}
 
-		if bytes >= limit {
-			full = true
-			break
+		out = append(out, vals[:len(probe.cols)])
+
+		if r, ok := vals[len(probe.cols)+2].(int64); ok {
+			run = r
 		}
 	}
 
@@ -1162,6 +1178,8 @@ func (s *Store) copyMinedRound(ctx context.Context, dbTx pgx.Tx, leaf int16, uni
 	if err := rows.Err(); err != nil {
 		return false, errors.NewStorageError("[utxoset][SetMinedMulti] record mined probe rows", err)
 	}
+
+	full = len(out) > 0 && run >= int64(limit)
 
 	if len(out) == 0 {
 		return false, nil

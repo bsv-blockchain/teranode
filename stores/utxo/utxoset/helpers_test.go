@@ -350,3 +350,21 @@ func besideHeldDelete(t *testing.T, s *Store, ctx context.Context, del func(pgx.
 
 	return result
 }
+
+// waitForALockWait returns once some session of the test database waits on a lock.
+func waitForALockWait(t *testing.T, s *Store, ctx context.Context) {
+	t.Helper()
+
+	for deadline := time.Now().Add(30 * time.Second); ; {
+		var waiting int
+		require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
+			WHERE datname = current_database() AND wait_event_type = 'Lock'`).Scan(&waiting))
+
+		if waiting > 0 {
+			return
+		}
+
+		require.True(t, time.Now().Before(deadline), "nothing waited on a lock")
+		time.Sleep(5 * time.Millisecond)
+	}
+}

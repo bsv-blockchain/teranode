@@ -998,9 +998,19 @@ func (s *Store) claimIdentities(ctx context.Context, dbTx pgx.Tx, p *createPlan)
 // delete and claims the transaction if it commits, as the claim did before the COPY. The rows this
 // call has just copied conflict with themselves and are left alone, so the statement returns only
 // the transactions it newly claimed.
+//
+// A plan that records a block goes back to the savepoint first and runs the whole claim, as
+// claimOnConflict does. The probe has already written that block's containment rows, and the claim
+// must not see them: its tx_mined guard would refuse the transaction without waiting, and a wait
+// for an identity row while holding them can deadlock with a mine of the same block, which takes
+// identity rows first. Back at the savepoint the claim writes in the order the old statement did.
 func (s *Store) claimSkipped(ctx context.Context, dbTx pgx.Tx, p *createPlan, claim string, args []any, claimed map[int32]struct{}) (map[int32]struct{}, error) {
 	if len(claimed) == len(p.idx) {
 		return claimed, nil
+	}
+
+	if slices.ContainsFunc(p.minedHeight, func(h int32) bool { return h > 0 }) {
+		return s.claimOnConflict(ctx, dbTx, claim, args)
 	}
 
 	rows, err := dbTx.Query(ctx, claim, args...)
