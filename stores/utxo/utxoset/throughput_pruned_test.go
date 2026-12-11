@@ -385,10 +385,20 @@ func tpRunValidator(t *testing.T, s *Store, numWorkers int, cfg tpCfg, statPool 
 	var curH atomic.Int64
 
 	curH.Store(tpStartHeight)
-	require.NoError(t, s.SetBlockHeight(uint32(tpStartHeight))) //nolint:gosec // bounded
+	// The mine bench runs this on a goroutine of its own, so a setup failure is reported with
+	// t.Errorf, which any goroutine may call, and ends the run with no samples.
+	if err := s.SetBlockHeight(uint32(tpStartHeight)); err != nil { //nolint:gosec // bounded
+		t.Errorf("set block height: %v", err)
+
+		return nil
+	}
 
 	svc, err := s.GetPrunerService()
-	require.NoError(t, err)
+	if err != nil {
+		t.Errorf("pruner service: %v", err)
+
+		return nil
+	}
 
 	svc.Start(ctx)
 
@@ -595,7 +605,11 @@ func tpRunValidator(t *testing.T, s *Store, numWorkers int, cfg tpCfg, statPool 
 		gwg.Wait()
 
 		if e := genErr.Load(); e != nil {
-			t.Fatalf("genesis create: %v", e.(error))
+			t.Errorf("genesis create: %v", e.(error))
+			cancel()
+			driverWG.Wait()
+
+			return nil
 		}
 	}
 
@@ -1077,7 +1091,8 @@ func TestThroughput_MineBlockUnderLoad(t *testing.T) {
 
 				info := utxo.MinedBlockInfo{BlockID: 2, BlockHeight: height, SubtreeIdx: st, OnLongestChain: true}
 				each := (subtreeSize + streams - 1) / streams
-				lo, hi := st*subtreeSize+k*each, min(st*subtreeSize+(k+1)*each, (st+1)*subtreeSize)
+				hi := min(st*subtreeSize+(k+1)*each, (st+1)*subtreeSize)
+				lo := min(st*subtreeSize+k*each, hi) // the last streams can be empty when streams does not divide the subtree
 				part := hashes[lo:hi]
 				local := make([]time.Duration, 0, len(part)/batch+1)
 				buf := make([]*chainhash.Hash, 0, batch)

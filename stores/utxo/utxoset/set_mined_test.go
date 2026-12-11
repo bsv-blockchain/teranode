@@ -716,6 +716,7 @@ func TestSetMinedLeavesReadTheFenceThemselvesWhenTheHolderIsGone(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return pruner.QueryRow(ctx, `SELECT pid FROM pg_locks
 			WHERE locktype = 'advisory' AND granted AND mode = 'ShareLock'
+			  AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
 			  AND classid = $1::bigint::oid AND objid = $2::bigint::oid`,
 			int64(fenceLockKey1), int64(fenceLockKey2)).Scan(&holder) == nil
 	}, 10*time.Second, 20*time.Millisecond, "the call never held the fence")
@@ -727,6 +728,8 @@ func TestSetMinedLeavesReadTheFenceThemselvesWhenTheHolderIsGone(t *testing.T) {
 	raise, err := pruner.Begin(ctx)
 	require.NoError(t, err)
 
+	_, err = raise.Exec(ctx, `SET LOCAL lock_timeout = '10s'`)
+	require.NoError(t, err)
 	_, err = raise.Exec(ctx, `SELECT pg_advisory_xact_lock($1, $2)`, int32(fenceLockKey1), int32(fenceLockKey2))
 	require.NoError(t, err)
 	_, err = raise.Exec(ctx, `UPDATE tx_mined_floor SET stamp_fence = 700006 WHERE id = 0`)

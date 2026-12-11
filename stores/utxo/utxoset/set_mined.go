@@ -3,6 +3,7 @@ package utxoset
 import (
 	"context"
 	"slices"
+	"sync/atomic"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
@@ -526,6 +527,29 @@ func (s *Store) answerMinedLongAgo(ctx context.Context, missing []chainhash.Hash
 	return nil
 }
 
+// mineNotes collects the skips and refusals of one record-mined call's leaves, so that count
+// can report each once per call, as it did before the call was split by leaf.
+type mineNotes struct {
+	droppedSkip    atomic.Bool
+	offChainInsert atomic.Bool
+	refused        atomic.Bool
+}
+
+// count adds one to each metric whose outcome some leaf of the call met.
+func (n *mineNotes) count() {
+	if n.droppedSkip.Load() {
+		fenceNoops.WithLabelValues("dropped_skip").Inc()
+	}
+
+	if n.offChainInsert.Load() {
+		fenceNoops.WithLabelValues("off_chain_insert").Inc()
+	}
+
+	if n.refused.Load() {
+		boundaryRefusals.WithLabelValues("record_mined").Inc()
+	}
+}
+
 // recordMinedByLeaf records the block against each leaf group of txids in its own database
 // transaction, all of them side by side, and reads each group's block ids back. It returns the
 // merged block ids, the merged lane positions (nil unless wantLanes), and the transactions of
@@ -588,6 +612,10 @@ func (s *Store) recordMinedByLeaf(ctx context.Context, txids [][]byte, info utxo
 		defer release()
 	}
 
+	// Each skip or refusal is counted once per call, however many leaves met it.
+	notes := &mineNotes{}
+	defer notes.count()
+
 	g, gCtx := errgroup.WithContext(ctx)
 
 	for i, grp := range groups {
@@ -598,7 +626,7 @@ func (s *Store) recordMinedByLeaf(ctx context.Context, txids [][]byte, info utxo
 			if err := withDeadlockRetry(gCtx, "record_mined", func() error {
 				var rerr error
 
-				quiet, rerr = s.recordMined(gCtx, grp.txids, info)
+				quiet, rerr = s.recordMined(gCtx, grp.txids, info, notes)
 
 				return rerr
 			}); err != nil {
@@ -676,7 +704,7 @@ func (s *Store) recordMinedByLeaf(ctx context.Context, txids [][]byte, info utxo
 // containment present, marker still set -- is a state the store already tolerates, because a
 // fork block followed by a main-chain block produces it, and block assembly's load fix-up
 // repairs it.
-func (s *Store) recordMined(ctx context.Context, txids [][]byte, info utxo.MinedBlockInfo) (quiet bool, err error) {
+func (s *Store) recordMined(ctx context.Context, txids [][]byte, info utxo.MinedBlockInfo, notes *mineNotes) (quiet bool, err error) {
 	if err := s.ensureTxMinedPartition(ctx, info.BlockHeight); err != nil {
 		if info.OnLongestChain {
 			return false, err
@@ -692,7 +720,7 @@ func (s *Store) recordMined(ctx context.Context, txids [][]byte, info utxo.Mined
 			return false, err
 		}
 
-		fenceNoops.WithLabelValues("dropped_skip").Inc()
+		notes.droppedSkip.Store(true)
 
 		return true, nil
 	}
@@ -713,11 +741,13 @@ func (s *Store) recordMined(ctx context.Context, txids [][]byte, info utxo.Mined
 
 	if fence.dropped(info.BlockHeight) {
 		if info.OnLongestChain {
-			return false, boundaryError("record_mined", "block %d at height %d is on the longest chain and its partition is dropped; its mined status was never written, so a refusal above was bypassed",
+			notes.refused.Store(true)
+
+			return false, newBoundaryError("record_mined", "block %d at height %d is on the longest chain and its partition is dropped; its mined status was never written, so a refusal above was bypassed",
 				info.BlockID, info.BlockHeight)
 		}
 
-		fenceNoops.WithLabelValues("dropped_skip").Inc()
+		notes.droppedSkip.Store(true)
 
 		return true, nil
 	}
@@ -733,10 +763,12 @@ func (s *Store) recordMined(ctx context.Context, txids [][]byte, info utxo.Mined
 			// A replay of a write that already happened. The insert is skipped; the marker
 			// write goes ahead as on any replay.
 		case info.OnLongestChain:
-			return false, boundaryError("record_mined", "block %d at height %d is on the longest chain, below the stamp fence %d, and %d of its %d transactions have no containment row",
+			notes.refused.Store(true)
+
+			return false, newBoundaryError("record_mined", "block %d at height %d is on the longest chain, below the stamp fence %d, and %d of its %d transactions have no containment row",
 				info.BlockID, info.BlockHeight, fence.fence, int64(len(txids))-n, len(txids))
 		default:
-			fenceNoops.WithLabelValues("off_chain_insert").Inc()
+			notes.offChainInsert.Store(true)
 		}
 
 		insert = false

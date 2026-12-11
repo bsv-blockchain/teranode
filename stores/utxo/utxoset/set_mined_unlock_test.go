@@ -152,7 +152,8 @@ func TestMiningReleasesALockCommittedWhileItWaits(t *testing.T) {
 	require.Eventually(t, func() bool {
 		var waiting int
 		err := watcher.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
-			WHERE wait_event_type = 'Lock' AND query LIKE '%off_chain_since = NULL%'`).Scan(&waiting)
+			WHERE datname = current_database() AND wait_event_type = 'Lock'
+			  AND query LIKE '%off_chain_since = NULL%'`).Scan(&waiting)
 
 		return err == nil && waiting > 0
 	}, 10*time.Second, 10*time.Millisecond, "the mine never waited on the locked identity row")
