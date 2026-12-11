@@ -1944,6 +1944,8 @@ func TestMinedStepStrictRefusals(t *testing.T) {
 		exception string
 		// check, when set, checks more of an accepted block.
 		check func(t *testing.T, g *gate)
+		// migration, when set, is the step the node runs at; otherwise shadow after the conversion.
+		migration settings.LaneMigration
 	}
 
 	cases := []strictCase{
@@ -2149,6 +2151,15 @@ func TestMinedStepStrictRefusals(t *testing.T) {
 			}},
 	}
 
+	// rows refuses as shadow after the conversion does: strict lane input is on at rows itself.
+	for _, c := range slices.Clone(cases) {
+		if c.reason == lane.StrictReasonMembershipMismatch || c.reason == lane.StrictReasonMembershipUnread {
+			c.name += " at rows"
+			c.migration = settings.LaneMigrationRows
+			cases = append(cases, c)
+		}
+	}
+
 	// Each refused fault runs again with the block's rows already stored at mined_set generation 0, as
 	// quick validation's commit leaves them when its mined_set write fails: the refusal still stands.
 	for _, kind := range quickLaneStores()[:2] {
@@ -2186,7 +2197,11 @@ func TestMinedStepStrictRefusals(t *testing.T) {
 						goodRows = built.Rows
 					}
 
-					f.bv.settings.UtxoStore.SetLaneConversionFinished(true)
+					if c.migration != "" {
+						f.bv.settings.UtxoStore.LaneMigration = c.migration
+					}
+
+					f.bv.settings.UtxoStore.SetLaneConversionFinished(c.migration == "")
 					require.True(t, f.bv.settings.UtxoStore.LaneStrict())
 
 					// A proof file an earlier attempt wrote, which a refusal must leave as it is.
