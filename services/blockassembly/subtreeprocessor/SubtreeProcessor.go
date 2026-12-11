@@ -10883,6 +10883,23 @@ func (stp *SubtreeProcessor) keepLaneBitmapsWithSubtree(ctx context.Context, sub
 	return nil
 }
 
+// keepLaneProofWithSubtree extends block blockHash's proof file to delete-at height dah, the height
+// one of its rewritten subtree files was just given, at utxostore_laneMigration shadow and later, as
+// keepLaneBitmapsWithSubtree does for the subtree's lane bitmaps file. A block without the file is
+// passed over.
+func (stp *SubtreeProcessor) keepLaneProofWithSubtree(ctx context.Context, blockHash *chainhash.Hash, dah uint32) error {
+	if stp.settings == nil || !stp.settings.UtxoStore.LaneMigration.Stamps() {
+		return nil
+	}
+
+	err := stp.subtreeStore.SetDAH(ctx, blockHash[:], fileformat.FileTypeLaneProof, dah, options.WithExtendOnly())
+	if err != nil && !errors.Is(err, errors.ErrNotFound) {
+		return errors.NewServiceError("error extending the proof file of block %s to height %d", blockHash.String(), dah, err)
+	}
+
+	return nil
+}
+
 func (stp *SubtreeProcessor) markConflictingTxsInSubtrees(ctx context.Context, losingTxHashesMap txmap.TxMap) error {
 	if losingTxHashesMap == nil || losingTxHashesMap.Length() == 0 {
 		return nil
@@ -10941,9 +10958,13 @@ func (stp *SubtreeProcessor) markConflictingTxsInSubtrees(ctx context.Context, l
 
 					dah := stp.utxoStore.GetBlockHeight() + stp.settings.GlobalBlockHeightRetention
 
-					// The lane bitmaps file is extended first, so a stop between the two writes leaves it
-					// kept longer than the subtree file, never shorter.
+					// The lane bitmaps file and the block's proof file are extended first, so a stop before the
+					// subtree file's write leaves them kept longer than the subtree file, never shorter.
 					if err = stp.keepLaneBitmapsWithSubtree(gCtx, subtreeHash, dah); err != nil {
+						return err
+					}
+
+					if err = stp.keepLaneProofWithSubtree(gCtx, block.Hash(), dah); err != nil {
 						return err
 					}
 
