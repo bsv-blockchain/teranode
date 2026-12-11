@@ -391,7 +391,7 @@ func _initPrometheusMetrics() {
 			Namespace: "teranode",
 			Subsystem: "blockvalidation",
 			Name:      "catchup_block_data_gone",
-			Help:      "Set to 1 when catchup stops because every peer it asked answered 404 for the subtree data of a block catchup needs. Set back to 0 when a catchup succeeds, or when a later catchup request finds the tip has moved. While it is 1 the node cannot get past that block until a peer serves its data; if none does, it needs a reseed. The block hash is in the logs.",
+			Help:      "Set to 1 when catchup stops because every peer it asked answered 404 for the subtree data of a block catchup needs. Set back to 0 when the tip moves past the block's parent, seen after a catchup or on a later catchup request. While it is 1 the node cannot get past that block until a peer serves its data; if none does, it needs a reseed. The block hash is in the logs.",
 		},
 	)
 
