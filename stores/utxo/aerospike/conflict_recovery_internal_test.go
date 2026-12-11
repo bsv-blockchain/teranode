@@ -366,6 +366,15 @@ func TestRestoreConflictSpendsCountsEachRestoredSpend(t *testing.T) {
 		}
 
 		require.NoError(t, s.Unspend(ctx, chunked))
+
+		// A server that does not write slots: the same positions are sent, and none counts as carried.
+		s.laneSlotWrites.Store(false)
+
+		carried, missing := laneSpendCount(t, "yes"), laneSpendCount(t, "no")
+		require.NoError(t, s.RestoreConflictSpends(ctx, chunked, 2))
+		require.InDelta(t, carried, laneSpendCount(t, "yes"), 0)
+		require.InDelta(t, missing+3, laneSpendCount(t, "no"), 0)
+		require.NoError(t, s.Unspend(ctx, chunked))
 	})
 
 	// A restore that cannot read its spenders' positions writes nothing, rather than leave the slots
@@ -388,6 +397,13 @@ func TestRestoreConflictSpendsCountsEachRestoredSpend(t *testing.T) {
 	}{
 		{name: "a failed spender read restores nothing", read: func([]aerospike.BatchRecordIfc) aerospike.Error { return aerospike.ErrNetwork }, want: "lane positions"},
 		{name: "a spender read with no record and no error restores nothing", read: func([]aerospike.BatchRecordIfc) aerospike.Error { return nil }, want: "no record and no error"},
+		{name: "a spender read failing on its record restores nothing", read: func(records []aerospike.BatchRecordIfc) aerospike.Error {
+			for _, r := range records {
+				r.BatchRec().Err = aerospike.ErrTimeout
+			}
+
+			return nil
+		}, want: "reading spender"},
 		{name: "spenders not found by result code are restored without positions", read: notFoundByCode},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

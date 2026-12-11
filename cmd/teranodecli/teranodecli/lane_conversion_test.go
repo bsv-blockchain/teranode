@@ -277,7 +277,7 @@ func TestRunLaneConversionRefusesWithoutWriting(t *testing.T) {
 		{name: "a missing parent copy", extra: func(uint32) []audit.Record {
 			return []audit.Record{{Kind: "test", Own: lane.Pack(3, 7), Parents: audit.ParentsMissing}}
 		},
-			wantErr: "numbered or filled", wantOut: "gap: " + string(audit.ParentsMissing)},
+			wantErr: "numbered or filled", wantOut: "gap: " + string(audit.ParentsMissing) + ": 1\n  what to do: parent copies the fill left missing"},
 		{name: "a seeded record", extra: func(uint32) []audit.Record {
 			return []audit.Record{{Kind: "test", Own: lane.Pack(3, 8), BlockIDs: []uint32{0}, Parents: audit.ParentsPresent}}
 		},
@@ -297,7 +297,7 @@ func TestRunLaneConversionRefusesWithoutWriting(t *testing.T) {
 		{name: "a failed read and a gap", failRead: true, extra: func(first uint32) []audit.Record {
 			return []audit.Record{{Kind: "test", Own: lane.None, BlockIDs: []uint32{first}, Parents: audit.ParentsPresent}}
 		},
-			wantErr: "this build cannot do, and 1 reads failed", wantOut: "gap: " + string(audit.OwnNone)},
+			wantErr: "this run did not do, and 1 reads failed", wantOut: "gap: " + string(audit.OwnNone)},
 	}
 
 	for _, tc := range cases {
@@ -806,6 +806,10 @@ func TestConversionScanThenListsTheDryRunGenesisRow(t *testing.T) {
 
 		_, err = audit.Compare(c.ctx, src, tally, 0)
 		require.NoError(t, err)
+
+		held, err := holdsSentinelRow(c.ctx, src, genesis)
+		require.NoError(t, err)
+		require.Equal(t, dryRun, held, "a dry run reads genesis as holding the row a run would write")
 
 		// Genesis holding only the placeholder's row counts as a genesis without rows.
 		require.Equal(t, int64(2), tally.Counts[audit.BlocksWithRows])

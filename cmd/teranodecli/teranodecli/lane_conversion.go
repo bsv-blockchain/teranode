@@ -651,7 +651,7 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 			failed = fmt.Sprintf(", and %d reads failed", incomplete)
 		}
 
-		return errors.NewProcessingError("the store needs %d kinds of record numbered or filled, which this build cannot do%s; no segment was recorded, and what the fill wrote stays", len(gaps), failed)
+		return errors.NewProcessingError("the store needs %d kinds of record numbered or filled that this run did not do%s; no segment was recorded, and what the fill wrote stays", len(gaps), failed)
 	}
 
 	if incomplete > 0 {
@@ -764,9 +764,12 @@ func runLaneReopen(ctx context.Context, src laneConversionChain, opts laneConver
 	return nil
 }
 
-// laneConversionGapHints says what an operator can do about a gap this build cannot fill. A gap
-// with no hint needs a later build's conversion, which numbers records or fills slots and copies.
+// laneConversionGapHints says what an operator can do about a gap the run left. A gap with no hint
+// needs a later build's conversion, which numbers records.
 var laneConversionGapHints = map[audit.Count]string{
+	audit.SlotEmpty:            "spent slots the fill left empty; the fill: lines above say why. A record that changed while being filled is filled by running again with every teranode process stopped; a spender whose record holds no position cannot be filled by this build",
+	audit.ParentsMissing:       "parent copies the fill left missing; the fill: lines above say why. A record that changed while being filled is filled by running again with every teranode process stopped; the other reasons cannot be filled by this build",
+	audit.OwedMoves:            "slot moves still owed; the fill: lines above say why. A move the store refused, or one on a record that changed, is made by running again with every teranode process stopped; the other reasons cannot be made by this build",
 	audit.BlocksGap:            "a main-chain block's mined step has not run, so it has no rows yet; start teranode so the mined step writes the block's rows, stop it, and run again",
 	audit.CoverBlockZero:       "seeded records name block ID 0, which the audit cannot check against a block's rows; this build cannot complete a seeded store",
 	audit.CoverCoinbase:        "a coinbase stored before coinbases took lane 254 is listed by no row; this build cannot complete the store",

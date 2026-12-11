@@ -246,10 +246,18 @@ var LaneAuditBins = laneAuditBins
 // FillLaneRecordForTest runs the conversion's fill on one record as rec holds it, read with
 // LaneAuditBins, and returns what the fill counted.
 func (s *Store) FillLaneRecordForTest(ctx context.Context, rec *aerospike.Record, sentinelRow func(context.Context) error) (map[LaneFillCount]int64, error) {
+	return s.FillLaneRecordsForTest(ctx, []*aerospike.Record{rec}, sentinelRow)
+}
+
+// FillLaneRecordsForTest runs the conversion's fill on several records with one run's state, as a
+// scan does, and returns what it counted.
+func (s *Store) FillLaneRecordsForTest(ctx context.Context, recs []*aerospike.Record, sentinelRow func(context.Context) error) (map[LaneFillCount]int64, error) {
 	f := &laneFill{s: s, opts: LaneFillOptions{SentinelRow: sentinelRow}, report: &LaneFillReport{Counts: map[LaneFillCount]int64{}}}
 
-	if _, err := f.record(ctx, rec); err != nil {
-		return nil, err
+	for _, rec := range recs {
+		if _, err := f.record(ctx, rec); err != nil {
+			return nil, err
+		}
 	}
 
 	return f.report.Counts, nil

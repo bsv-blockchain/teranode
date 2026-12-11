@@ -697,6 +697,112 @@ func TestFillLaneCoverage(t *testing.T) {
 		require.Equal(t, []uint64{lane.Pack(9, 92)}, slotLanes(t, slot), "the slot keeps what it was changed to")
 	})
 
+	t.Run("a read that fails fails the fill rather than read as a missing record", func(t *testing.T) {
+		// A spent slot whose spender exists, and a record owing a move onto a parent that exists.
+		slotParent := laneParent(t, 48, 1)
+		create(slotParent, utxo.WithLanePosition(lane.Pack(7, 96)), stub)
+		slotSpender := laneChild(t, slotParent, 0)
+		create(slotSpender, utxo.WithLanePosition(lane.Pack(7, 97)), utxo.WithParentLanePositions([]uint64{lane.Pack(7, 96)}))
+		spend(slotSpender, lane.None)
+
+		owedParent := laneParent(t, 49, 1)
+		create(owedParent, utxo.WithLanePosition(lane.Pack(9, 93)), stub)
+		owing := laneChild(t, owedParent, 0)
+		spend(owing, lane.Pack(9, 94))
+		create(owing, utxo.WithLanePosition(lane.Pack(9, 95)), utxo.WithParentLanePositions([]uint64{lane.Pack(9, 93)}),
+			utxo.WithSlotMovesOwed([]uint32{0}))
+
+		timedOut := func(rec *aerospike.BatchRecord) { rec.Err = aerospike.ErrTimeout }
+		emptyNotNotFound := func(rec *aerospike.BatchRecord) { rec.Record, rec.Err, rec.ResultCode = nil, nil, types.TIMEOUT }
+
+		for _, c := range []struct {
+			name           string
+			filled, failed *bt.Tx
+			read           func(rec *aerospike.BatchRecord)
+		}{
+			{"the spender's read times out", slotParent, slotSpender, timedOut},
+			{"the spender's read has no record and no not-found result", slotParent, slotSpender, emptyNotNotFound},
+			{"the owed move's parent read times out", owing, owedParent, timedOut},
+		} {
+			failKey := recordKey(t, store, c.failed, 0)
+			restore := store.WrapBatchOperateForTest(func(records []aerospike.BatchRecordIfc) {
+				for _, r := range records {
+					if rec := r.BatchRec(); bytes.Equal(rec.Key.Digest(), failKey.Digest()) {
+						c.read(rec)
+					}
+				}
+			})
+
+			rec, aErr := client.Get(nil, recordKey(t, store, c.filled, 0), teranode_aerospike.LaneAuditBins...)
+			require.NoError(t, aErr, c.name)
+
+			_, err := store.FillLaneRecordForTest(ctx, rec, func(context.Context) error { return nil })
+			restore()
+			require.Error(t, err, c.name)
+		}
+
+		_, filled := recordBin(t, client, store, slotParent, 0, fields.SpendingLanePositions)
+		require.False(t, filled, "no placeholder for a spender that could not be read")
+
+		owed, _ := recordBin(t, client, store, owing, 0, fields.SlotMovesOwed)
+		require.Equal(t, []interface{}{0}, owed, "the move stays owed")
+	})
+
+	t.Run("one run writes the genesis row once for many placeholders", func(t *testing.T) {
+		recs := make([]*aerospike.Record, 0, 2)
+
+		for i := range uint32(2) {
+			parent := laneParent(t, 50+i, 1)
+			create(parent, utxo.WithLanePosition(lane.Pack(7, uint64(98+i))), stub)
+			spend(laneChild(t, parent, 0), lane.None)
+
+			rec, aErr := client.Get(nil, recordKey(t, store, parent, 0), teranode_aerospike.LaneAuditBins...)
+			require.NoError(t, aErr)
+
+			recs = append(recs, rec)
+		}
+
+		rows := 0
+		counts, err := store.FillLaneRecordsForTest(ctx, recs, func(context.Context) error {
+			rows++
+			return nil
+		})
+		require.NoError(t, err)
+		require.Equal(t, int64(2), counts[teranode_aerospike.FillSlotSentinel])
+		require.Equal(t, 1, rows)
+	})
+
+	t.Run("a slot bin that is not whole positions is left as it is", func(t *testing.T) {
+		parent := laneParent(t, 52, 1)
+		create(parent, utxo.WithLanePosition(lane.Pack(7, 100)), stub)
+		spend(laneChild(t, parent, 0), lane.None)
+
+		key := recordKey(t, store, parent, 0)
+		require.NoError(t, client.Put(nil, key, aerospike.BinMap{fields.SpendingLanePositions.String(): []byte{1, 2, 3}}))
+
+		rec, aErr := client.Get(nil, key, teranode_aerospike.LaneAuditBins...)
+		require.NoError(t, aErr)
+
+		counts, err := store.FillLaneRecordForTest(ctx, rec, func(context.Context) error { return nil })
+		require.NoError(t, err)
+		require.Empty(t, counts)
+
+		v, _ := recordBin(t, client, store, parent, 0, fields.SpendingLanePositions)
+		require.Equal(t, []byte{1, 2, 3}, v, "left for the audit to report")
+	})
+
+	t.Run("a coinbase has no parent copy to fill", func(t *testing.T) {
+		coinbase := laneCoinbase(t)
+		create(coinbase, utxo.WithLanePosition(lane.Pack(lane.CoinbaseLane, 9)))
+
+		rec, aErr := client.Get(nil, recordKey(t, store, coinbase, 0), teranode_aerospike.LaneAuditBins...)
+		require.NoError(t, aErr)
+
+		counts, err := store.FillLaneRecordForTest(ctx, rec, nil)
+		require.NoError(t, err)
+		require.Empty(t, counts)
+	})
+
 	t.Run("a frozen output's empty slot is left empty", func(t *testing.T) {
 		parent := laneParent(t, 45, 1)
 		create(parent, utxo.WithLanePosition(lane.Pack(7, 95)), stub)
