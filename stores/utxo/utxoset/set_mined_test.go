@@ -2,6 +2,7 @@ package utxoset
 
 import (
 	"context"
+	"sync"
 	"testing"
 	"time"
 
@@ -603,6 +604,13 @@ func TestSetMinedHoldsTheFenceAcrossItsLeaves(t *testing.T) {
 	// Two of the pool's three connections are taken, so the call's leaves wait for one.
 	taken := make([]*pgxpool.Conn, 0, 2)
 
+	giveBack := sync.OnceFunc(func() {
+		for _, conn := range taken {
+			conn.Release()
+		}
+	})
+	defer giveBack() // a failed assertion must not leave the store's close waiting on them
+
 	for range 2 {
 		conn, err := s.pool.Acquire(ctx)
 		require.NoError(t, err)
@@ -643,9 +651,7 @@ func TestSetMinedHoldsTheFenceAcrossItsLeaves(t *testing.T) {
 	require.Eventually(t, func() bool { return isLockTimeout(raise()) }, 10*time.Second, 20*time.Millisecond,
 		"the pruner took the fence lock while the call's leaves had not written")
 
-	for _, conn := range taken {
-		conn.Release()
-	}
+	giveBack()
 
 	require.NoError(t, <-done)
 	require.NoError(t, raise(), "the call let the fence go once it returned")
