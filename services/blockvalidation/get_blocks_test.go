@@ -6502,7 +6502,6 @@ func TestFetchAndStoreSubtreeAndSubtreeData_EveryPeerAnswersNotFound(t *testing.
 	altID := peer.ID("alternative-peer")
 	parent := chainhash.HashH([]byte("data-gone-parent"))
 	merkle := chainhash.HashH([]byte("data-gone-merkle"))
-	block := &model.Block{Header: &model.BlockHeader{HashPrevBlock: &parent, HashMerkleRoot: &merkle}, Height: 417}
 
 	// A real subtree list, so a row can keep it on disk and reach the /subtree_data request.
 	list, err := subtreepkg.NewIncompleteTreeByLeafCount(2)
@@ -6512,6 +6511,17 @@ func TestFetchAndStoreSubtreeAndSubtreeData_EveryPeerAnswersNotFound(t *testing.
 	listBytes, err := list.Serialize()
 	require.NoError(t, err)
 	subtreeHash := *list.RootHash()
+
+	block := &model.Block{Header: &model.BlockHeader{HashPrevBlock: &parent, HashMerkleRoot: &merkle}, Height: 417, Subtrees: []*chainhash.Hash{&subtreeHash}}
+	blockBytes, err := block.Bytes()
+	require.NoError(t, err)
+
+	// The alternative's copy of the same block, listing another subtree, as when the catch-up peer
+	// sent a block body with a subtree that does not exist.
+	otherSubtree := chainhash.HashH([]byte("data-gone-other-subtree"))
+	omittingCopy := &model.Block{Header: block.Header, Height: 417, Subtrees: []*chainhash.Hash{&otherSubtree}}
+	omittingBytes, err := omittingCopy.Bytes()
+	require.NoError(t, err)
 
 	for _, tc := range []struct {
 		name           string
@@ -6523,6 +6533,9 @@ func TestFetchAndStoreSubtreeAndSubtreeData_EveryPeerAnswersNotFound(t *testing.
 		listStored bool
 		// bypassThen404 has the primary serve an unusable list, then answer 404 to the cache-bypass retry.
 		bypassThen404 bool
+		// altCopy is the alternative's copy of the block: "" lists the subtree, "omits" lists
+		// another, "none" is not served.
+		altCopy       string
 		wantGone      bool
 		wantPeers     int
 		wantCharged   []string
@@ -6535,6 +6548,8 @@ func TestFetchAndStoreSubtreeAndSubtreeData_EveryPeerAnswersNotFound(t *testing.
 		{name: "our own cancellation after a 404", altStatus: http.StatusInternalServerError, cancelAfter404: true, wantUncharged: []string{primaryID, altID.String()}},
 		{name: "every peer answers 404 for the data of a list we hold", listStored: true, wantGone: true, wantPeers: 2, wantUncharged: []string{primaryID, altID.String()}},
 		{name: "the cache-bypass retry answers 404", altStatus: http.StatusNotFound, bypassThen404: true, wantGone: true, wantPeers: 2, wantUncharged: []string{primaryID, altID.String()}},
+		{name: "another peer's copy of the block does not list the subtree", altStatus: http.StatusNotFound, altCopy: "omits", wantCharged: []string{primaryID}, wantUncharged: []string{altID.String()}},
+		{name: "no other peer serves its copy of the block", altStatus: http.StatusNotFound, altCopy: "none", wantCharged: []string{primaryID, altID.String()}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			recorder := &subtreeAttributionP2PClient{peers: []*p2p.PeerInfo{{
@@ -6590,6 +6605,20 @@ func TestFetchAndStoreSubtreeAndSubtreeData_EveryPeerAnswersNotFound(t *testing.
 
 				return httpmock.NewStringResponse(tc.altStatus, "no"), nil
 			})
+
+			blockURL := fmt.Sprintf("%s/block/%s", altURL, block.Hash().String())
+
+			// The catch-up peer's own copy always lists the subtree; only another peer's copy can refute it.
+			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/block/%s", primaryURL, block.Hash().String()), httpmock.NewBytesResponder(http.StatusOK, blockBytes))
+
+			switch tc.altCopy {
+			case "omits":
+				httpmock.RegisterResponder("GET", blockURL, httpmock.NewBytesResponder(http.StatusOK, omittingBytes))
+			case "none":
+				httpmock.RegisterResponder("GET", blockURL, httpmock.NewStringResponder(http.StatusNotFound, "not found"))
+			default:
+				httpmock.RegisterResponder("GET", blockURL, httpmock.NewBytesResponder(http.StatusOK, blockBytes))
+			}
 
 			_, err := server.fetchAndStoreSubtreeAndSubtreeData(ctx, block, &subtreeHash, primaryID, primaryURL, nil)
 			require.Error(t, err)
@@ -6705,6 +6734,11 @@ func TestFetchSubtreeDataForBlock_AsksTheCatchupPeerBeforeDataGone(t *testing.T)
 				Height:   100,
 				Subtrees: []*chainhash.Hash{firstHash, secondHash},
 			}
+
+			// high-1's copy of the block lists the subtree every peer answered 404 for.
+			blockBytes, err := block.Bytes()
+			require.NoError(t, err)
+			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/block/%s", highURL1, block.Hash().String()), httpmock.NewBytesResponder(http.StatusOK, blockBytes))
 
 			contributing, _, err := server.fetchSubtreeDataForBlock(context.Background(), block, sourceID, sourceURL)
 
