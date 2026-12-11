@@ -49,6 +49,16 @@ func newLaneConversionHarness(t *testing.T) *laneConversionHarness {
 	h.chain = chainStore
 
 	c := &laneConversionHarness{minedSetAuditHarness: h, dir: t.TempDir()}
+	// Spend 100 block IDs first, so the blocks at heights 1 and 2 get IDs 101 and 102 and a segment's
+	// block ID cannot pass for a height.
+	for i := range 100 {
+		_, err = chainStore.AssignBlockID(h.ctx, &chainhash.Hash{0xAB, byte(i)})
+		require.NoError(t, err)
+	}
+
+	_, err = chainStore.ClearBlockIDReservations(h.ctx)
+	require.NoError(t, err)
+
 	_, c.first = h.storeBlock(true, true)
 	_, c.second = h.storeBlock(true, true)
 	c.addRows(c.first, 5)
@@ -137,6 +147,7 @@ func TestRunLaneReopen(t *testing.T) {
 
 	segs := c.segments()
 	require.Len(t, segs, 2)
+	require.Equal(t, c.second, segs[1].SourceTipBlockID, "the reopened segment names the best block by ID")
 
 	for _, s := range segs {
 		require.Equal(t, s.First-1, s.Last, "segment %d assigns nothing", s.ID)
