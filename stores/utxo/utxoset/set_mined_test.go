@@ -661,6 +661,82 @@ func TestSetMinedHoldsTheFenceAcrossItsLeaves(t *testing.T) {
 	require.NoError(t, err, "a second call holds the fence again")
 }
 
+// TestSetMinedLeavesReadTheFenceThemselvesWhenTheHolderIsGone pins that each leaf takes the fence
+// lock in its own transaction: if the holder's session ends and the fence rises below the block, a
+// leaf that has not written yet is refused instead of writing below the new fence.
+func TestSetMinedLeavesReadTheFenceThemselvesWhenTheHolderIsGone(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newSmallPoolStore(t, 3)
+
+	first, second := twoLeafTxs(t)
+
+	for _, tx := range []*bt.Tx{first, second} {
+		_, err := s.Create(ctx, tx, 700_000)
+		require.NoError(t, err)
+	}
+
+	taken := make([]*pgxpool.Conn, 0, 2)
+
+	giveBack := sync.OnceFunc(func() {
+		for _, conn := range taken {
+			conn.Release()
+		}
+	})
+	defer giveBack()
+
+	for range 2 {
+		conn, err := s.pool.Acquire(ctx)
+		require.NoError(t, err)
+
+		taken = append(taken, conn)
+	}
+
+	done := make(chan error, 1)
+
+	go func() {
+		_, err := s.SetMinedMulti(ctx, []*chainhash.Hash{first.TxIDChainHash(), second.TxIDChainHash()},
+			utxo.MinedBlockInfo{BlockID: 77, BlockHeight: 700_005, OnLongestChain: true})
+		done <- err
+	}()
+
+	pruner, err := pgx.Connect(ctx, testDSN(t))
+	require.NoError(t, err)
+
+	defer func() { _ = pruner.Close(ctx) }()
+
+	var holder int32
+
+	require.Eventually(t, func() bool {
+		return pruner.QueryRow(ctx, `SELECT pid FROM pg_locks
+			WHERE locktype = 'advisory' AND granted AND mode = 'ShareLock'
+			  AND classid = $1::bigint::oid AND objid = $2::bigint::oid`,
+			int64(fenceLockKey1), int64(fenceLockKey2)).Scan(&holder) == nil
+	}, 10*time.Second, 20*time.Millisecond, "the call never held the fence")
+
+	_, err = pruner.Exec(ctx, `SELECT pg_terminate_backend($1)`, holder)
+	require.NoError(t, err)
+
+	// The stamp raises the fence over the block while the leaves still wait for a connection.
+	raise, err := pruner.Begin(ctx)
+	require.NoError(t, err)
+
+	_, err = raise.Exec(ctx, `SELECT pg_advisory_xact_lock($1, $2)`, int32(fenceLockKey1), int32(fenceLockKey2))
+	require.NoError(t, err)
+	_, err = raise.Exec(ctx, `UPDATE tx_mined_floor SET stamp_fence = 700006 WHERE id = 0`)
+	require.NoError(t, err)
+	require.NoError(t, raise.Commit(ctx))
+
+	giveBack()
+
+	require.Error(t, <-done, "a leaf wrote under a fence it never read")
+
+	var rows int
+	require.NoError(t, pruner.QueryRow(ctx, `SELECT count(*) FROM tx_mined WHERE txid = ANY($1::bytea[])`,
+		[][]byte{hashBytes(first), hashBytes(second)}).Scan(&rows))
+	require.Zero(t, rows, "a containment row was written below the raised fence")
+}
+
 // TestSetMinedOnAOneConnectionPoolFinishes pins that a pool with no connection to spare for a
 // fence holder still marks a call of several leaves, in one transaction.
 func TestSetMinedOnAOneConnectionPoolFinishes(t *testing.T) {

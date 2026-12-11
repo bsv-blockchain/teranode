@@ -62,44 +62,34 @@ func (s *Store) takeFenceShared(ctx context.Context, dbTx pgx.Tx) (fenceState, e
 	return fenceState{droppedFloor: floors.DroppedFloor, fence: floors.StampFence}, nil
 }
 
-// fenceFor is the fence a containment write runs under: the one the caller holds, when it
-// holds one, and otherwise the fence this transaction takes shared.
-func (s *Store) fenceFor(ctx context.Context, dbTx pgx.Tx, held *fenceState) (fenceState, error) {
-	if held != nil {
-		return *held, nil
-	}
-
-	return s.takeFenceShared(ctx, dbTx)
-}
-
-// holdFence takes the fence lock shared in a transaction of its own and returns the fence it
-// read and the release that ends that transaction. Its connection is held while the caller's
-// other transactions run on other connections, so at most a quarter of the pool may be held this
-// way at once (fenceHolderSlots), and those transactions never wait for a second connection.
-// While the stamp is queued for the exclusive lock, other transactions waiting to take it shared
-// can still fill the pool; the stamp's lock_timeout (fenceLockTimeout) ends that wait.
-func (s *Store) holdFence(ctx context.Context) (fenceState, func(), error) {
+// holdFence takes the fence lock shared in a transaction of its own and returns the release that
+// ends that transaction. Its connection is held while the caller's other transactions run on
+// other connections, so at most a quarter of the pool may be held this way at once
+// (fenceHolderSlots), and those transactions never wait for a second connection. They take the
+// lock shared too, and while the stamp is queued for the exclusive lock they wait behind it, as
+// does any transaction taking it shared; the stamp's lock_timeout (fenceLockTimeout) ends that
+// wait.
+func (s *Store) holdFence(ctx context.Context) (func(), error) {
 	slots := s.fenceHolderSlots()
 
 	select {
 	case slots <- struct{}{}:
 	case <-ctx.Done():
-		return fenceState{}, nil, errors.NewStorageError("[utxoset][fence] wait to hold shared", ctx.Err())
+		return nil, errors.NewStorageError("[utxoset][fence] wait to hold shared", ctx.Err())
 	}
 
 	dbTx, err := s.pool.Begin(ctx)
 	if err != nil {
 		<-slots
 
-		return fenceState{}, nil, errors.NewStorageError("[utxoset][fence] begin hold", err)
+		return nil, errors.NewStorageError("[utxoset][fence] begin hold", err)
 	}
 
-	fence, err := s.takeFenceShared(ctx, dbTx)
-	if err != nil {
+	if _, err := s.takeFenceShared(ctx, dbTx); err != nil {
 		endFenceHold(ctx, dbTx)
 		<-slots
 
-		return fenceState{}, nil, err
+		return nil, err
 	}
 
 	release := func() {
@@ -107,7 +97,7 @@ func (s *Store) holdFence(ctx context.Context) (fenceState, func(), error) {
 		<-slots
 	}
 
-	return fence, release, nil
+	return release, nil
 }
 
 // fenceReleaseTimeout bounds the rollback that ends a fence hold.

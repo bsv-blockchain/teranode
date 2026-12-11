@@ -460,9 +460,9 @@ func (s *Store) answerMinedLongAgo(ctx context.Context, missing []chainhash.Hash
 //     setTxMined, quick validation and its heal through SetMinedMultiChunked, and repair_unmined.
 //     A leaf that commits while another fails leaves the state one call committing while a later
 //     one fails already left, which each caller already recovers from, and a retry inserts no
-//     containment row twice. A call of several leaves holds one shared fence for all of them
-//     (holdFence), so the fence cannot rise between two leaves' commits and every leaf is judged
-//     against the same fence; a call of one leaf takes the fence in its own transaction.
+//     containment row twice. Each leaf takes the fence lock and reads the fence in its own
+//     transaction, and a call of several leaves also holds the lock for the whole call
+//     (holdFence), so the fence cannot rise between two leaves' commits.
 func (s *Store) recordMinedByLeaf(ctx context.Context, txids [][]byte, info utxo.MinedBlockInfo, floor int32,
 	wantLanes bool) (map[chainhash.Hash][]uint32, map[chainhash.Hash]uint64, map[chainhash.Hash]struct{}, error) {
 	type leafResult struct {
@@ -481,20 +481,18 @@ func (s *Store) recordMinedByLeaf(ctx context.Context, txids [][]byte, info utxo
 
 	results := make([]leafResult, len(groups))
 
-	// With more than one leaf, the call holds the fence lock shared until every leaf has
+	// With more than one leaf, the call also holds the fence lock shared until every leaf has
 	// committed, so the pruner cannot raise the fence between two leaves' commits and leave a
-	// main-chain block half recorded below it, which no retry could finish.
-	var held *fenceState
-
+	// main-chain block half recorded below it, which no retry could finish. Each leaf still
+	// takes the lock in its own transaction, so no leaf writes under a fence the holder's
+	// session has lost.
 	if len(groups) > 1 {
-		fence, release, err := s.holdFence(ctx)
+		release, err := s.holdFence(ctx)
 		if err != nil {
 			return nil, nil, nil, err
 		}
 
 		defer release()
-
-		held = &fence
 	}
 
 	g, gCtx := errgroup.WithContext(ctx)
@@ -507,7 +505,7 @@ func (s *Store) recordMinedByLeaf(ctx context.Context, txids [][]byte, info utxo
 			if err := withDeadlockRetry(gCtx, "record_mined", func() error {
 				var rerr error
 
-				quiet, rerr = s.recordMined(gCtx, grp.txids, info, held)
+				quiet, rerr = s.recordMined(gCtx, grp.txids, info)
 
 				return rerr
 			}); err != nil {
@@ -585,7 +583,7 @@ func (s *Store) recordMinedByLeaf(ctx context.Context, txids [][]byte, info utxo
 // containment present, marker still set -- is a state the store already tolerates, because a
 // fork block followed by a main-chain block produces it, and block assembly's load fix-up
 // repairs it.
-func (s *Store) recordMined(ctx context.Context, txids [][]byte, info utxo.MinedBlockInfo, held *fenceState) (quiet bool, err error) {
+func (s *Store) recordMined(ctx context.Context, txids [][]byte, info utxo.MinedBlockInfo) (quiet bool, err error) {
 	if err := s.ensureTxMinedPartition(ctx, info.BlockHeight); err != nil {
 		if info.OnLongestChain {
 			return false, err
@@ -613,9 +611,7 @@ func (s *Store) recordMined(ctx context.Context, txids [][]byte, info utxo.Mined
 
 	defer func() { _ = dbTx.Rollback(ctx) }()
 
-	// A call of several leaves holds the fence for all of them (holdFence); otherwise this
-	// transaction takes it.
-	fence, err := s.fenceFor(ctx, dbTx, held)
+	fence, err := s.takeFenceShared(ctx, dbTx)
 	if err != nil {
 		return false, err
 	}
