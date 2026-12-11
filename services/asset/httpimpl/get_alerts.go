@@ -60,7 +60,7 @@ func (h *HTTP) GetAlerts(c echo.Context) error {
 
 	list, err := h.alertClient.ListAlerts(ctx, uint32(limit), uint32(offset)) //nolint:gosec // both bounded above
 	if err != nil {
-		h.logger.Errorf("[GetAlerts] failed to list alerts: %v", err)
+		h.logger.Warnf("[GetAlerts] failed to list alerts: %v", err)
 
 		return sendError(c, http.StatusServiceUnavailable, int32(errors.ERR_SERVICE_UNAVAILABLE),
 			errors.NewServiceUnavailableError("alert service unavailable"))
