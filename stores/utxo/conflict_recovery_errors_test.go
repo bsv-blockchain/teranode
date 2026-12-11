@@ -27,6 +27,11 @@ type errStore struct {
 	setConflicting func([]chainhash.Hash, bool) ([]*Spend, []chainhash.Hash, error)
 	counter        func(chainhash.Hash) ([]chainhash.Hash, error)
 	release        func(chainhash.Hash, []chainhash.Hash) error
+	spendsMadeBy   func(chainhash.Hash) ([]*Spend, error)
+}
+
+func (s errStore) SpendsMadeBy(_ context.Context, h chainhash.Hash) ([]*Spend, error) {
+	return s.spendsMadeBy(h)
 }
 
 func (s errStore) Get(_ context.Context, h *chainhash.Hash, f ...fields.FieldName) (*meta.Data, error) {
@@ -93,6 +98,17 @@ func TestConflictRecovery_EncodeDecodeValidate(t *testing.T) {
 	require.ErrorContains(t, err, "invalid spend in conflict recovery checklist")
 
 	require.ErrorContains(t, (*ConflictRecovery)(nil).Validate(), "unsupported")
+
+	// A saved checklist keeps the outpoint-only mark, so a restart undoes that spend as it was made.
+	parent, spender := chainhash.Hash{1}, chainhash.Hash{2}
+	data, err := EncodeConflictRecovery(&ConflictRecovery{Version: 1, Phase: ConflictRecoveryPrepared, WinningSpends: []*Spend{
+		{TxID: &parent, UTXOHash: &chainhash.Hash{}, SpendingData: spend.NewSpendingData(&spender, 0), OutpointOnly: true},
+	}})
+	require.NoError(t, err)
+
+	decoded, err := DecodeConflictRecovery(data)
+	require.NoError(t, err)
+	require.True(t, decoded.WinningSpends[0].OutpointOnly)
 }
 
 func TestPrepareConflictRecovery_ReadFailures(t *testing.T) {
@@ -118,7 +134,10 @@ func TestPrepareConflictRecovery_ReadFailures(t *testing.T) {
 	}{
 		{"tx read fails", errStore{get: func(*chainhash.Hash, ...fields.FieldName) (*meta.Data, error) { return nil, errInjected }}, "injected"},
 		{"tx missing", errStore{get: func(*chainhash.Hash, ...fields.FieldName) (*meta.Data, error) { return nil, nil }}, "cannot snapshot conflict transaction"},
-		{"tx body missing", errStore{get: func(*chainhash.Hash, ...fields.FieldName) (*meta.Data, error) { return &meta.Data{}, nil }}, "cannot snapshot conflict transaction"},
+		// With no body to read the spends from, the store is asked what the transaction took, and
+		// a store that cannot say fails the snapshot.
+		{"tx body missing", errStore{get: func(*chainhash.Hash, ...fields.FieldName) (*meta.Data, error) { return &meta.Data{}, nil },
+			spendsMadeBy: func(chainhash.Hash) ([]*Spend, error) { return nil, errInjected }}, "cannot snapshot conflict transaction"},
 		{"spend read fails", errStore{get: okMeta, getSpend: func(*Spend) (*SpendResponse, error) { return nil, errInjected }}, "injected"},
 		{"outpoint missing", errStore{get: okMeta, getSpend: func(*Spend) (*SpendResponse, error) { return &SpendResponse{Status: int(Status_NOT_FOUND)}, nil }}, "cannot snapshot conflict outpoint"},
 		{"parent read fails", errStore{get: func(h *chainhash.Hash, f ...fields.FieldName) (*meta.Data, error) {

@@ -78,6 +78,8 @@ func totalExtraRecs(t *testing.T, client *uaerospike.Client, store *teranode_aer
 // every one of its records — master AND pagination — must be unlocked. The test
 // runs for both the Lua UDF path and the filter-expression path.
 func TestSetMinedMultiClearsLockOnPaginationRecords(t *testing.T) {
+	t.Parallel()
+
 	if testing.Short() {
 		t.Skip("Skipping Aerospike integration test in short mode")
 	}
@@ -99,8 +101,6 @@ func TestSetMinedMultiClearsLockOnPaginationRecords(t *testing.T) {
 
 			client, store, _, cleanup := initAerospike(t, settings, logger)
 			defer cleanup()
-
-			cleanDB(t, client)
 
 			const blockHeight = 604315
 
@@ -151,6 +151,8 @@ func TestSetMinedMultiClearsLockOnPaginationRecords(t *testing.T) {
 // spendable regardless, so the master lock must be cleared even on the filtered
 // path.
 func TestSetMinedMultiWithExpressionsClearsLockWhenBlockIDFilteredOut(t *testing.T) {
+	t.Parallel()
+
 	if testing.Short() {
 		t.Skip("Skipping Aerospike integration test in short mode")
 	}
@@ -162,8 +164,6 @@ func TestSetMinedMultiWithExpressionsClearsLockWhenBlockIDFilteredOut(t *testing
 
 	client, store, _, cleanup := initAerospike(t, settings, logger)
 	defer cleanup()
-
-	cleanDB(t, client)
 
 	const blockHeight = 604315
 	const blockID = 7
@@ -205,6 +205,8 @@ func TestSetMinedMultiWithExpressionsClearsLockWhenBlockIDFilteredOut(t *testing
 // already in the record's list) MUST clear the pagination lock — otherwise the
 // orphan never heals. Covers both store paths.
 func TestSetMinedMultiHealsAlreadyMinedLockedPaginationRecord(t *testing.T) {
+	t.Parallel()
+
 	if testing.Short() {
 		t.Skip("Skipping Aerospike integration test in short mode")
 	}
@@ -224,8 +226,6 @@ func TestSetMinedMultiHealsAlreadyMinedLockedPaginationRecord(t *testing.T) {
 
 			client, store, _, cleanup := initAerospike(t, settings, logger)
 			defer cleanup()
-
-			cleanDB(t, client)
 
 			const blockHeight = 604314
 			const blockID = 635313
@@ -278,54 +278,72 @@ func TestSetMinedMultiHealsAlreadyMinedLockedPaginationRecord(t *testing.T) {
 // before applyLockClearWork would re-introduce the #1037 wedge while still
 // compiling and passing the happy-path tests.
 func TestSetMinedMultiUnlocksDespiteSiblingError(t *testing.T) {
+	t.Parallel()
+
 	if testing.Short() {
 		t.Skip("Skipping Aerospike integration test in short mode")
 	}
 
 	for _, useExpressions := range []bool{false, true} {
-		name := "lua"
-		if useExpressions {
-			name = "expressions"
-		}
-
-		t.Run(name, func(t *testing.T) {
-			ctx := context.Background()
-			logger := ulogger.NewErrorTestLogger(t)
-			settings := test.CreateBaseTestSettings(t)
-			settings.UtxoStore.UtxoBatchSize = 4
-			settings.Aerospike.EnableSetMinedFilterExpressions = useExpressions
-
-			client, store, _, cleanup := initAerospike(t, settings, logger)
-			defer cleanup()
-
-			cleanDB(t, client)
-
-			const blockHeight = 604314
-
-			tx := createTransactionWithOutputs(10)
-			txHash := tx.TxIDChainHash()
-
-			_, err := store.Create(ctx, tx, blockHeight, utxo.WithLocked(true))
-			require.NoError(t, err)
-
-			extras := totalExtraRecs(t, client, store, txHash)
-			require.GreaterOrEqual(t, extras, 1)
-
-			// A hash that was never created — its record does not exist, so it errors
-			// (TX_NOT_FOUND) inside the same SetMinedMulti batch.
-			missing := &chainhash.Hash{0xDE, 0xAD, 0xBE, 0xEF}
-
-			_, err = store.SetMinedMulti(ctx, []*chainhash.Hash{txHash, missing}, utxo.MinedBlockInfo{
-				BlockID: 1, BlockHeight: blockHeight, OnLongestChain: true,
-			})
-			require.Error(t, err, "the missing sibling must surface an error")
-
-			// ...but the tx that did mine must be fully unlocked regardless.
-			require.False(t, recordLocked(t, client, store, txHash, 0), "master of the mined tx must be unlocked")
-			for i := uint32(1); i <= uint32(extras); i++ {
-				require.Falsef(t, recordLocked(t, client, store, txHash, i),
-					"pagination record %d of the successfully-mined tx must be unlocked despite the sibling error (issue #1037)", i)
+		// relockedPage: an earlier mine of the tx left a pagination record locked, as a lock clear
+		// that did not finish does, so this call is the tx's repeat mine.
+		for _, relockedPage := range []bool{false, true} {
+			name := "lua"
+			if useExpressions {
+				name = "expressions"
 			}
-		})
+
+			if relockedPage {
+				name += ", a page left locked by an earlier mine"
+			}
+
+			t.Run(name, func(t *testing.T) {
+				ctx := context.Background()
+				logger := ulogger.NewErrorTestLogger(t)
+				settings := test.CreateBaseTestSettings(t)
+				settings.UtxoStore.UtxoBatchSize = 4
+				settings.Aerospike.EnableSetMinedFilterExpressions = useExpressions
+
+				client, store, _, cleanup := initAerospike(t, settings, logger)
+				defer cleanup()
+
+				const blockHeight = 604314
+
+				tx := createTransactionWithOutputs(10)
+				txHash := tx.TxIDChainHash()
+
+				_, err := store.Create(ctx, tx, blockHeight, utxo.WithLocked(true))
+				require.NoError(t, err)
+
+				extras := totalExtraRecs(t, client, store, txHash)
+				require.GreaterOrEqual(t, extras, 1)
+
+				info := utxo.MinedBlockInfo{BlockID: 1, BlockHeight: blockHeight, OnLongestChain: true}
+
+				if relockedPage {
+					_, err = store.SetMinedMulti(ctx, []*chainhash.Hash{txHash}, info)
+					require.NoError(t, err)
+
+					key, keyErr := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(txHash, 1))
+					require.NoError(t, keyErr)
+					require.NoError(t, client.PutBins(nil, key, aerospike.NewBin(fields.Locked.String(), true)))
+				}
+
+				// A hash that was never created — its record does not exist, so it errors
+				// (TX_NOT_FOUND) inside the same SetMinedMulti batch.
+				missing := &chainhash.Hash{0xDE, 0xAD, 0xBE, 0xEF}
+
+				_, err = store.SetMinedMulti(ctx, []*chainhash.Hash{txHash, missing}, info)
+				require.Error(t, err, "the missing sibling must surface an error")
+				require.True(t, utxo.SetMinedOnlyMissing(err), "the missing sibling is the only failure, so the error must say so: %v", err)
+
+				// ...but the tx that did mine must be fully unlocked regardless.
+				require.False(t, recordLocked(t, client, store, txHash, 0), "master of the mined tx must be unlocked")
+				for i := uint32(1); i <= uint32(extras); i++ {
+					require.Falsef(t, recordLocked(t, client, store, txHash, i),
+						"pagination record %d of the successfully-mined tx must be unlocked despite the sibling error (issue #1037)", i)
+				}
+			})
+		}
 	}
 }

@@ -40,6 +40,7 @@ import (
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/blockchain/blockchain_api"
 	"github.com/bsv-blockchain/teranode/services/p2p/p2p_api"
+	"github.com/bsv-blockchain/teranode/services/p2p/peerregistry"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
@@ -47,6 +48,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util/health"
 	"github.com/bsv-blockchain/teranode/util/kafka"
 	kafkamessage "github.com/bsv-blockchain/teranode/util/kafka/kafka_message"
+	"github.com/bsv-blockchain/teranode/util/rejectedtx"
 	"github.com/bsv-blockchain/teranode/util/servicemanager"
 	"github.com/labstack/echo/v4"
 	"github.com/labstack/echo/v4/middleware"
@@ -199,6 +201,7 @@ type Server struct {
 	reportedInvalidBlocks             cappedPeerMap                  // Invalid blocks already scored (canonical hash -> scoring record); dedupes at-least-once Kafka redelivery so one invalid block is scored once per TTL, not once per delivery
 	blockSeenHashes                   seenHashCache                  // Block hashes already announced within the TTL; suppresses replayed announcements before the Kafka publish
 	subtreeSeenHashes                 seenHashCache                  // Subtree hashes already announced within the TTL; suppresses replayed announcements before the Kafka publish
+	rejectedTxEgress                  rejectedTxEgressGate           // Rate limit + per-txid dedup on the re-broadcast of internally rejected transactions
 	lastAnnouncedBlockHash            atomic.Pointer[chainhash.Hash] // Most recently gossiped tip; suppresses the consecutive re-announcements a blockchain-subscription reconnect replays
 	lastAnnouncedSubtreeHash          atomic.Pointer[chainhash.Hash] // Most recently gossiped subtree, same consecutive-duplicate guard as lastAnnouncedBlockHash
 	// preAnnouncedBlockHashes records hashes announceBlock already announced
@@ -415,6 +418,10 @@ func buildP2PMessageBusConfig(logger ulogger.Logger, tSettings *settings.Setting
 	// An empty bootstrap list otherwise falls back to the public IPFS bootstrap
 	// peers; regtest must never dial, relay through or join the DHT of those.
 	conf.DisableDefaultBootstrapPeers = isRegtest(tSettings)
+
+	if err := applyConnectionLimits(&conf, tSettings.P2P); err != nil {
+		return p2pMessageBus.Config{}, err
+	}
 
 	if tSettings.P2P.EnablePeerScoring {
 		params := p2pMessageBus.DefaultPeerScoreParams()
@@ -889,6 +896,10 @@ func (s *Server) applyPeerMapLimits(tSettings *settings.Settings) {
 	// configurability when skipped.
 	s.blockSeenHashes.setLimits(tSettings.P2P.SeenHashMaxSize, tSettings.P2P.SeenHashMaxPublishers, tSettings.P2P.SeenHashTTL)
 	s.subtreeSeenHashes.setLimits(tSettings.P2P.SeenHashMaxSize, tSettings.P2P.SeenHashMaxPublishers, tSettings.P2P.SeenHashTTL)
+
+	// The rejected-tx egress gate shares the seen-hash bounds for its dedup and
+	// takes its own rate and burst.
+	s.rejectedTxEgress.setLimits(tSettings.P2P.RejectedTxPublishRate, tSettings.P2P.RejectedTxPublishBurst, tSettings.P2P.SeenHashMaxSize, tSettings.P2P.SeenHashTTL)
 }
 
 // announcePeerMapLimits logs the two ways a configured value differs from what
@@ -908,6 +919,8 @@ func (s *Server) applyPeerMapLimits(tSettings *settings.Settings) {
 // enforcement", so an operator can reasonably set 0 expecting that and get a
 // bound they did not ask for. A silently-coerced value looks exactly like a
 // value that was never read, which is the bug this change just finished fixing.
+// The same holds for the seen-hash TTL raised to the publish window and for a
+// non-positive rejected-tx egress rate or burst, so those are announced too.
 func (s *Server) announcePeerMapLimits(tSettings *settings.Settings, maxSize int) {
 	if tSettings.P2P.PeerMapMaxSize <= 0 {
 		s.logger.Infof("[applyPeerMapLimits] p2p_peer_map_max_size=%d is not a usable cap; using the %d default — there is no unbounded mode",
@@ -925,6 +938,24 @@ func (s *Server) announcePeerMapLimits(tSettings *settings.Settings, maxSize int
 	if tSettings.P2P.PeerMapCleanupInterval > defaultPeerMapCleanupInterval {
 		s.logger.Warnf("[applyPeerMapLimits] p2p_peer_map_cleanup_interval=%s exceeds the %s default; this key was inert before and is now read, so check the value is intended",
 			tSettings.P2P.PeerMapCleanupInterval, defaultPeerMapCleanupInterval)
+	}
+
+	// seenHashCache.ttlLocked raises a TTL below the publish window to the
+	// window, for the block, subtree and rejected-tx dedup alike. Say so, or
+	// the configured value looks like it was never read.
+	if ttl := tSettings.P2P.SeenHashTTL; ttl > 0 && ttl < seenHashPublishWindow {
+		s.logger.Warnf("[applyPeerMapLimits] p2p_seen_hash_ttl=%s is below the %s publish window; using %s for the block, subtree and rejected-tx dedup — a shorter TTL would expire entries before the window is consulted and switch the dedup off",
+			ttl, seenHashPublishWindow, seenHashPublishWindow)
+	}
+
+	if tSettings.P2P.RejectedTxPublishRate <= 0 {
+		s.logger.Infof("[applyPeerMapLimits] p2p_rejected_tx_publish_rate=%d is not a usable rate; using the %d default — there is no unlimited mode",
+			tSettings.P2P.RejectedTxPublishRate, defaultRejectedTxPublishRate)
+	}
+
+	if tSettings.P2P.RejectedTxPublishBurst <= 0 {
+		s.logger.Infof("[applyPeerMapLimits] p2p_rejected_tx_publish_burst=%d is not a usable burst; using the %d default — there is no unlimited mode",
+			tSettings.P2P.RejectedTxPublishBurst, defaultRejectedTxPublishBurst)
 	}
 }
 
@@ -1321,23 +1352,50 @@ func (s *Server) rejectedTxHandler(ctx context.Context) func(msg *kafka.KafkaMes
 		s.logger.Debugf("[rejectedTxHandler] Received internal rejected tx notification for %s: %s (broadcasting to p2p network)",
 			hash.String(), m.Reason)
 
-		rejectedTxMessage := RejectedTxMessage{
-			TxID:   hash.String(),
-			Reason: m.Reason,
-			PeerID: s.P2PClient.GetID(),
+		txID := hash.String()
+		selfID := s.P2PClient.GetID()
+
+		// Every internal rejection is attacker-triggerable for the price of one
+		// invalid transaction, and each re-broadcast is fanned out to the whole
+		// mesh, so the egress is deduplicated per txid and rate limited before
+		// any publish work. Suppression is counted in a metric and logged per
+		// message only at debug level.
+		grant, why := s.rejectedTxEgress.allow(txID, selfID)
+		if grant == nil {
+			rejectedTxPublishSuppressed(why)
+			s.logger.Debugf("[rejectedTxHandler] not re-broadcasting rejected tx %s: %s", txID, why)
+
+			return nil
 		}
 
-		// Self-check against the bounds we enforce on ingress: truncates the
-		// validator's reason text so it always passes remote validation.
+		// The reason is held to the closed grammar in util/rejectedtx at this
+		// chokepoint, not only at the validator that produced it: during a
+		// rolling upgrade a pre-upgrade validator still publishes err.Error()
+		// on the in-cluster topic, and that free text must not leave the node.
+		reason := rejectedtx.Normalize(m.Reason)
+		if reason != m.Reason {
+			s.logger.Debugf("[rejectedTxHandler] rejected tx %s reason does not fit the reason grammar, sending %s", txID, reason)
+		}
+
+		rejectedTxMessage := RejectedTxMessage{
+			TxID:   txID,
+			Reason: reason,
+			PeerID: selfID,
+		}
+
+		// Self-check against the bounds we enforce on ingress, so the message
+		// always passes remote validation.
 		rejectedTxMessage.sanitizeFields()
 
 		if err := rejectedTxMessage.validateFields(); err != nil {
+			grant.publishFailed()
 			s.logger.Errorf("[rejectedTxHandler] rejectedTxMessage failed gossip field validation, not publishing: %v", err)
 			return nil
 		}
 
 		msgBytes, err := json.Marshal(rejectedTxMessage)
 		if err != nil {
+			grant.publishFailed()
 			s.logger.Errorf("[rejectedTxHandler] json marshal error: %v", err)
 
 			return err
@@ -1347,8 +1405,18 @@ func (s *Server) rejectedTxHandler(ctx context.Context) func(msg *kafka.KafkaMes
 		// publishToNetwork.
 		s.logger.Debugf("[rejectedTxHandler] publishing rejectedTxMessage to p2p network")
 
-		if _, err = s.publishToNetwork(ctx, s.rejectedTxTopicName, msgBytes); err != nil {
+		// A re-broadcast that did not reach the network must not leave the txid
+		// marked as announced. A publish error keeps its rate token, so a mesh
+		// outage cannot switch the gate off and this error line stays bounded
+		// by the egress rate; a policy drop did no publish work and returns it.
+		sent, err := s.publishToNetwork(ctx, s.rejectedTxTopicName, msgBytes)
+
+		switch {
+		case err != nil:
+			grant.publishErrored()
 			s.logger.Errorf("[rejectedTxHandler] publish error: %v", err)
+		case !sent:
+			grant.publishFailed()
 		}
 
 		return nil
@@ -1630,20 +1698,21 @@ func (s *Server) handleNodeStatusTopic(ctx context.Context, m []byte, peerID str
 		return
 	}
 
-	var nodeStatusMessage NodeStatusMessage
-
-	if err := json.Unmarshal(m, &nodeStatusMessage); err != nil {
-		s.logger.Errorf("[handleNodeStatusTopic] json unmarshal error: %v", err)
-		return
-	}
-
 	// Check if this is our own message
 	isSelf := peerID == s.P2PClient.GetID()
 
-	// Drop messages from banned peers before any registration, WebSocket
-	// forwarding, or further processing. This runs before field validation so
-	// a banned peer cannot keep triggering uncached AddBanScore RPCs.
+	// Drop messages from banned peers before decoding, so a banned peer
+	// cannot keep triggering uncached AddBanScore RPCs with malformed
+	// payloads, and before any registration, WebSocket forwarding, or further
+	// processing.
 	if !isSelf && s.shouldSkipBannedPeer(peerID, "handleNodeStatusTopic") {
+		return
+	}
+
+	var nodeStatusMessage NodeStatusMessage
+
+	if err := json.Unmarshal(m, &nodeStatusMessage); err != nil {
+		s.handleGossipDecodeError("handleNodeStatusTopic", m, peerID, isSelf, err)
 		return
 	}
 
@@ -1777,20 +1846,21 @@ func (s *Server) handleNodeStatusTopic(ctx context.Context, m []byte, peerID str
 		s.logger.Warnf("[handleNodeStatusTopic] notification channel full, dropped node_status notification for %s", nodeStatusMessage.PeerID)
 	}
 
-	// Update peer height if provided (but not for our own messages)
+	// Update peer height if provided (but not for our own messages). An
+	// unverifiable tip (missing, short or malformed hash) skips the addPeer
+	// below, which leaves the stored height, hash, client name and DataHub
+	// URL unchanged.
 	if !isSelf && nodeStatusMessage.BestHeight > 0 && nodeStatusMessage.PeerID != "" {
-		if !sanitizedTipOK {
-			return
-		}
-
 		peerID, err := peer.Decode(nodeStatusMessage.PeerID)
 		if err != nil {
 			s.logger.Errorf("[handleNodeStatusTopic] failed to decode peer ID %s: %v", nodeStatusMessage.PeerID, err)
 			return
 		}
 
-		s.addPeer(peerID, nodeStatusMessage.ClientName, sanitizedHeights, sanitizedBestBlockHash, nodeStatusMessage.BaseURL)
-		s.logger.Debugf("[handleNodeStatusTopic] Updated block hash %s for peer %s", notificationBestBlockHash, peerID)
+		if sanitizedTipOK {
+			s.addPeer(peerID, nodeStatusMessage.ClientName, sanitizedHeights, sanitizedBestBlockHash, nodeStatusMessage.BaseURL)
+			s.logger.Debugf("[handleNodeStatusTopic] Updated block hash %s for peer %s", notificationBestBlockHash, peerID)
+		}
 
 		// Update storage mode if provided
 		// Store whether the peer is a full node or pruned node
@@ -2038,8 +2108,10 @@ func (s *Server) announceBlock(ctx context.Context, hash *chainhash.Hash, viaSub
 // published. Each publish is bounded to this interval so one wedged blockchain
 // call cannot stall the publisher (and freeze the latestNodeStatus cache) forever.
 // Declared as a var (not const) so tests can shorten it; not exposed to settings
-// because it is an internal telemetry cadence, not a behavioural knob.
-var nodeStatusPublishInterval = 10 * time.Second
+// because it is an internal telemetry cadence, not a behavioural knob. The
+// default comes from the shared registry-cadence package: the Blockchain
+// service's registry TTL floor is derived from this same number.
+var nodeStatusPublishInterval = peerregistry.NodeStatusPublishInterval
 
 func (s *Server) publishNodeStatus(ctx context.Context) {
 	ticker := time.NewTicker(nodeStatusPublishInterval)
@@ -2442,7 +2514,7 @@ func (s *Server) checkStaticGossipURLs() {
 		}
 
 		if s.assetURLErr != nil {
-			s.logger.Warnf("[checkStaticGossipURLs] DataHubURL %q will be scored as a protocol violation by peers (set asset_httpPublicAddress): %v", s.AssetHTTPAddressURL, s.assetURLErr)
+			s.logger.Warnf("[checkStaticGossipURLs] DataHubURL %q will be scored as a protocol violation by peers: %v - expected on a deliberately private node, which keeps gossiping with node_status BaseURL blanked and simply cannot be fetched from; set asset_httpPublicAddress when this node should be a reachable source", s.AssetHTTPAddressURL, s.assetURLErr)
 		}
 
 		if err := checkGossipString("propagation_url", s.PropagationURL, maxGossipURLLen); err != nil {
@@ -2687,35 +2759,146 @@ func (s *Server) processBlockchainNotification(ctx context.Context, notification
 	return nil // For unhandled types, not an error that stops the listener
 }
 
+// notificationProcessTimeout bounds the work done for one notification on the
+// announcement worker: Block, BlockSubtreesSet, Subtree, a PeerFailure that is
+// not a catchup failure, and any other type. It covers the calls that honour
+// the notification's context: the FSM skip check, the blockchain reads, the
+// wait for the pubsub event loop at the start of the gossip publish, and most
+// of the node_status refresh. Two waits are not bounded by it: the node_status
+// sync-peer lookup (getPeer) uses the service context, and libp2p's final
+// hand-off of a message to its event loop waits only on the pubsub's own
+// context, so a stalled pubsub loop can still park the announcement worker.
+// Peer rotation does not run on that worker. A var so tests can shorten it.
+var notificationProcessTimeout = 30 * time.Second
+
+// The queue sizes are vars so tests can shrink them.
+var (
+	// peerFailureQueueSize holds catchup PeerFailure notifications waiting for
+	// the peer-failure worker. Each one rotates the sync peer, so a backlog this
+	// deep already means rotation is behind; a drop past it loses nothing a
+	// queued entry will not redo.
+	peerFailureQueueSize = 64
+
+	// announcementQueueSize matches the blockchain client's per-subscriber
+	// channel buffer (services/blockchain/Client.go Subscribe). That client
+	// waits up to 30 s for room before it drops a notification; this queue
+	// drops at once. A backlog of more than 1,000 that would have drained
+	// within 30 s is therefore lost here, where the old serial listener
+	// delivered it. Each drop is counted in
+	// teranode_p2p_blockchain_notifications_dropped_total with
+	// reason="queue_full".
+	announcementQueueSize = 1_000
+)
+
+// blockchainSubscriptionListener reads the blockchain subscription and hands
+// each notification to a worker queue without doing any work itself, so
+// nothing it reads can wait behind a slow blockchain call or gossip publish. A
+// notification whose queue is full is dropped at once, logged at Warn and
+// counted with reason=queue_full.
+//
+// Catchup PeerFailure notifications get a worker of their own. They are what
+// drops a sync peer promptly after a failed catchup; without them rotation
+// waits for the periodic reputation check or the no-progress timeout. Catchup
+// restores RUNNING before it reports the failure, so they arrive while Block
+// notifications are being announced. On a shared serial loop a block announcement parked in
+// GetBlockHeader or Publish held the PeerFailure behind it, and once the
+// subscription channel filled, the blockchain client dropped it outright: the
+// node kept syncing from the peer that had just failed it. Other PeerFailure
+// types (today only "block", from the Kafka block-retry path) are only logged,
+// so they go with everything else to the announcement worker and cannot fill
+// the peer-failure queue ahead of a catchup failure. The announcement worker keeps the order this listener
+// receives them in. The blockchain client sends each notification from its
+// own goroutine, so that order is not guaranteed.
 func (s *Server) blockchainSubscriptionListener(ctx context.Context, blockchainSubscription <-chan *blockchain.Notification) {
 	ctxLogger := s.logger.WithTraceContext(ctx)
 
-	// define vars here to prevent too many allocs
-	var notification *blockchain.Notification
+	peerFailures := make(chan *blockchain.Notification, peerFailureQueueSize)
+	announcements := make(chan *blockchain.Notification, announcementQueueSize)
+
+	go s.peerFailureWorker(ctx, peerFailures)
+	go s.announcementWorker(ctx, announcements)
 
 	for {
 		select {
 		case <-ctx.Done():
 			ctxLogger.Infof("[blockchainSubscriptionListener] P2P service shutting down")
 			return
-		case notification = <-blockchainSubscription:
+		case notification := <-blockchainSubscription:
 			if notification == nil {
 				continue
 			}
 
-			// Skip notifications whose outbound announcement is not allowed in
-			// the current FSM state; control notifications (e.g. PeerFailure,
-			// needed to switch peers on catchup failure) always pass.
-			if s.shouldSkipNotification(ctx, notification.Type) {
-				continue
+			queue, queueName := announcements, "announcement"
+			if isCatchupPeerFailure(notification) {
+				queue, queueName = peerFailures, "peer-failure"
 			}
 
-			// received a message
-			if err := s.processBlockchainNotification(ctx, notification); err != nil {
-				ctxLogger.Errorf("[blockchainSubscriptionListener] Error processing notification (Type: %s, Hash: %s): %v", notification.Type, notification.Hash, err)
-				continue // Continue to next notification on error
+			select {
+			case queue <- notification:
+			default:
+				blockchainNotificationDropped(queueName, notification.Type.String(), dropReasonQueueFull)
+				ctxLogger.Warnf("[blockchainSubscriptionListener] dropping notification (Type: %s, Hash: %x): %s queue full", notification.Type, notification.Hash, queueName)
 			}
 		}
+	}
+}
+
+// isCatchupPeerFailure reports whether the notification is a catchup
+// PeerFailure, the only kind handlePeerFailureNotification acts on.
+func isCatchupPeerFailure(notification *blockchain.Notification) bool {
+	return notification.Type == model.NotificationType_PeerFailure &&
+		notification.Metadata != nil &&
+		notification.Metadata.Metadata["failure_type"] == "catchup"
+}
+
+// peerFailureWorker handles catchup PeerFailure notifications one at a time, in
+// arrival order. HandleCatchupFailure bounds its own registry calls, so this
+// worker needs no deadline of its own.
+func (s *Server) peerFailureWorker(ctx context.Context, queue <-chan *blockchain.Notification) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case notification := <-queue:
+			if err := s.processBlockchainNotification(ctx, notification); err != nil {
+				s.logger.Errorf("[peerFailureWorker] Error processing notification (Type: %s, Hash: %x): %v", notification.Type, notification.Hash, err)
+			}
+		}
+	}
+}
+
+// announcementWorker handles every notification except catchup PeerFailures,
+// in arrival order, each under its own notificationProcessTimeout. An
+// announcement that fails after its deadline has passed is logged at Error,
+// counted with reason="timeout", and not retried. One that finishes past the
+// deadline without an error is not counted.
+func (s *Server) announcementWorker(ctx context.Context, queue <-chan *blockchain.Notification) {
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case notification := <-queue:
+			s.processAnnouncementNotification(ctx, notification)
+		}
+	}
+}
+
+func (s *Server) processAnnouncementNotification(ctx context.Context, notification *blockchain.Notification) {
+	notificationCtx, cancel := context.WithTimeout(ctx, notificationProcessTimeout)
+	defer cancel()
+
+	// Skip notifications whose outbound announcement is not allowed in the
+	// current FSM state.
+	if s.shouldSkipNotification(notificationCtx, notification.Type) {
+		return
+	}
+
+	if err := s.processBlockchainNotification(notificationCtx, notification); err != nil {
+		if notificationCtx.Err() == context.DeadlineExceeded {
+			blockchainNotificationDropped("announcement", notification.Type.String(), dropReasonTimeout)
+		}
+
+		s.logger.Errorf("[announcementWorker] Error processing notification (Type: %s, Hash: %x): %v", notification.Type, notification.Hash, err)
 	}
 }
 
@@ -2882,6 +3065,7 @@ func (s *Server) Stop(ctx context.Context) error {
 	s.reportedInvalidBlocks.Clear()
 	s.blockSeenHashes.Clear()
 	s.subtreeSeenHashes.Clear()
+	s.rejectedTxEgress.clear()
 	s.logger.Infof("[Stop] cleared peer maps")
 
 	// Stop preAnnouncedBlockHashes' cleanup goroutine; nil in tests that

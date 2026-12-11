@@ -3,6 +3,7 @@ package propagation
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -12,11 +13,15 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-chaincfg"
 	bec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+	"github.com/bsv-blockchain/go-wire"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/services/blockassembly"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
@@ -679,34 +684,8 @@ func TestStartHTTPServer(t *testing.T) {
 func Test_handleMultipleTx(t *testing.T) {
 	initPrometheusMetrics()
 
-	logger := ulogger.NewErrorTestLogger(t)
-	tSettings := test.CreateBaseTestSettings(t)
-	// Clear the default addresses since we're not starting the servers in tests
-	tSettings.Propagation.GRPCListenAddress = ""
-	tSettings.Propagation.HTTPListenAddress = ""
-	tSettings.BlockAssembly.Disabled = true
-
 	t.Run("Test handleMultipleTx with valid sibling transactions", func(t *testing.T) {
-		ctx := context.Background()
-
-		utxoStoreURL, err := url.Parse("sqlitememory:///test")
-		require.NoError(t, err)
-
-		utxoStore, err := sql.New(ctx, logger, tSettings, utxoStoreURL)
-		require.NoError(t, err)
-
-		_ = utxoStore.SetBlockHeight(101)
-		_ = utxoStore.SetMedianBlockTime(1700000000)
-
-		validatorInstance, err := validator.New(t.Context(), logger, tSettings, utxoStore, nil, nil, nil, nil, nil)
-		require.NoError(t, err)
-
-		// Create a PropagationServer
-		ps := &PropagationServer{
-			logger:    logger,
-			validator: validatorInstance,
-			settings:  tSettings,
-		}
+		ps, utxoStore := newLocallyValidatingServer(t, ulogger.NewErrorTestLogger(t), "test")
 
 		handler := ps.handleMultipleTx(t.Context())
 
@@ -720,7 +699,7 @@ func Test_handleMultipleTx(t *testing.T) {
 			transactions.WithP2PKHOutputs(numSiblings, 50e6, pubKey),
 		)
 
-		_, err = utxoStore.Create(t.Context(), coinbaseTx, 1)
+		_, err := utxoStore.Create(t.Context(), coinbaseTx, 1)
 		require.NoError(t, err)
 
 		// N siblings, each spending a different coinbase output. No tx in the
@@ -755,6 +734,33 @@ func Test_handleMultipleTx(t *testing.T) {
 
 		assert.Equal(t, "OK", string(responseBody))
 	})
+}
+
+// newLocallyValidatingServer returns a server that validates in-process, as a
+// node with no Kafka validator does, against an empty sqlitememory UTXO store
+// named storeName at height 101. logger serves the store, validator and server.
+func newLocallyValidatingServer(t *testing.T, logger ulogger.Logger, storeName string) (*PropagationServer, *sql.Store) {
+	t.Helper()
+
+	tSettings := test.CreateBaseTestSettings(t)
+	// Clear the default addresses since we're not starting the servers in tests
+	tSettings.Propagation.GRPCListenAddress = ""
+	tSettings.Propagation.HTTPListenAddress = ""
+	tSettings.BlockAssembly.Disabled = true
+
+	utxoStoreURL, err := url.Parse("sqlitememory:///" + storeName)
+	require.NoError(t, err)
+
+	utxoStore, err := sql.New(t.Context(), logger, tSettings, utxoStoreURL)
+	require.NoError(t, err)
+
+	require.NoError(t, utxoStore.SetBlockHeight(101))
+	require.NoError(t, utxoStore.SetMedianBlockTime(1700000000))
+
+	validatorInstance, err := validator.New(t.Context(), logger, tSettings, utxoStore, nil, nil, nil, nil, nil)
+	require.NoError(t, err)
+
+	return &PropagationServer{logger: logger, validator: validatorInstance, settings: tSettings}, utxoStore
 }
 
 // orderedErrValidator returns a Validator whose Validate method fails with an
@@ -1272,7 +1278,7 @@ func testProcessTransactionInternal(t *testing.T, utxoStoreURL string) {
 		}
 
 		blockAssemblyClient := blockassembly.NewMock()
-		blockAssemblyClient.On("Store", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(true, nil)
+		blockAssemblyClient.On("Store", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(true, nil)
 
 		validatorInstance, err := validator.New(t.Context(), logger, tSettings, utxoStore, nil, nil, nil, blockAssemblyClient, nil)
 		require.NoError(t, err)
@@ -1301,7 +1307,7 @@ func testProcessTransactionInternal(t *testing.T, utxoStoreURL string) {
 		}
 
 		blockAssemblyClient := blockassembly.NewMock()
-		blockAssemblyClient.On("Store", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(true, nil)
+		blockAssemblyClient.On("Store", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(true, nil)
 
 		validatorInstance, err := validator.New(t.Context(), logger, tSettings, utxoStore, nil, nil, nil, blockAssemblyClient, nil)
 		require.NoError(t, err)
@@ -1987,4 +1993,294 @@ func TestPropagationServer_Start_FSMContextCancellation(t *testing.T) {
 	require.Error(t, err)
 	require.True(t, errors.IsContextError(err), "expected context error, got %v", err)
 	mockBlockchainClient.AssertExpectations(t)
+}
+
+// TestProcessTransaction_RefusedWhileSyncing pins issue 2003 on propagation:
+// in CATCHINGBLOCKS a transaction is refused with 503 and the UTXO store never
+// sees it, while RUNNING and a cached IDLE both accept it. IDLE accepts because
+// it is what a healthy node at the tip reads while the blockchain service
+// restarts.
+func TestProcessTransaction_RefusedWhileSyncing(t *testing.T) {
+	tracing.SetupMockTracer()
+	initPrometheusMetrics()
+
+	for _, tt := range []struct {
+		state   blockchain.FSMStateType
+		refuses bool
+	}{
+		{blockchain.FSMStateCATCHINGBLOCKS, true},
+		{blockchain.FSMStateRUNNING, false},
+		{blockchain.FSMStateIDLE, false},
+	} {
+		t.Run(tt.state.String(), func(t *testing.T) {
+			ctx := context.Background()
+
+			validatorInstance, utxoStore := setupRealValidator(t, ctx)
+
+			state := tt.state
+			blockchainClient := &blockchain.Mock{}
+			blockchainClient.On("GetFSMCurrentState", mock.Anything).Return(&state, nil)
+
+			txStore, err := null.New(ulogger.TestLogger{})
+			require.NoError(t, err)
+
+			ps := &PropagationServer{
+				logger:        ulogger.TestLogger{},
+				settings:      test.CreateBaseTestSettings(t),
+				validator:     validatorInstance,
+				txStore:       txStore,
+				unminedTxGate: blockchain.NewUnminedTxGate(ulogger.TestLogger{}, blockchainClient, nil, blockchain.UnminedTxRoutePropagation),
+			}
+
+			txs := transactions.CreateTestTransactionChainWithCount(t, 3)
+			_, _, err = utxoStore.SpendAndCreate(ctx, txs[0], 1, utxo.WithCreateOnly())
+			require.NoError(t, err)
+
+			refusedBefore := ps.unminedTxGate.RefusedTotal()
+
+			_, err = ps.processTransaction(ctx, &propagation_api.ProcessTransactionRequest{Tx: txs[1].ExtendedBytes()})
+
+			_, getErr := utxoStore.Get(ctx, txs[1].TxIDChainHash())
+
+			if tt.refuses {
+				require.ErrorIs(t, err, errors.ErrServiceUnavailable)
+				require.Equal(t, http.StatusServiceUnavailable, httpStatusForTxError(err))
+				require.ErrorIs(t, getErr, errors.ErrTxNotFound, "a refused tx must not reach the UTXO store")
+				require.InDelta(t, refusedBefore+1, ps.unminedTxGate.RefusedTotal(), 0)
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.NoError(t, getErr, "an accepted tx is in the UTXO store")
+			require.InDelta(t, refusedBefore, ps.unminedTxGate.RefusedTotal(), 0)
+		})
+	}
+}
+
+// errorCountingLogger counts ERROR-level lines, so a test can assert that a
+// path logs, or does not log, at that level.
+type errorCountingLogger struct {
+	ulogger.TestLogger
+	errorLines atomic.Int32
+}
+
+func (l *errorCountingLogger) Errorf(_ string, _ ...interface{}) {
+	l.errorLines.Add(1)
+}
+
+func (l *errorCountingLogger) WithTraceContext(_ context.Context) ulogger.Logger {
+	return l
+}
+
+// newGatedPropagationServer returns a server whose gate reads the given FSM
+// state and whose validator rejects every transaction it reaches as invalid.
+func newGatedPropagationServer(t *testing.T, state blockchain.FSMStateType, logger ulogger.Logger) *PropagationServer {
+	t.Helper()
+
+	blockchainClient := &blockchain.Mock{}
+	blockchainClient.On("GetFSMCurrentState", mock.Anything).Return(&state, nil)
+
+	txStore, err := null.New(ulogger.TestLogger{})
+	require.NoError(t, err)
+
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.Propagation.GRPCListenAddress = ""
+	tSettings.Propagation.HTTPListenAddress = ""
+
+	return &PropagationServer{
+		logger:        logger,
+		settings:      tSettings,
+		validator:     &orderedErrValidator{},
+		txStore:       txStore,
+		unminedTxGate: blockchain.NewUnminedTxGate(ulogger.TestLogger{}, blockchainClient, nil, blockchain.UnminedTxRoutePropagation),
+	}
+}
+
+// TestHandleMultipleTx_RefusedWhileSyncing pins the /txs status for issue
+// 2003: a batch the gate refuses answers 503, the retry-later signal, and not
+// the 500 that other server faults force. In RUNNING the same batch reaches the
+// validator, so the status is the validator's 400.
+func TestHandleMultipleTx_RefusedWhileSyncing(t *testing.T) {
+	tracing.SetupMockTracer()
+	initPrometheusMetrics()
+
+	txs := transactions.CreateTestTransactionChainWithCount(t, 4)
+
+	body := make([]byte, 0, 1024)
+	for _, tx := range txs[1:] {
+		body = append(body, tx.ExtendedBytes()...)
+	}
+
+	for _, tt := range []struct {
+		state      blockchain.FSMStateType
+		wantStatus int
+	}{
+		{blockchain.FSMStateCATCHINGBLOCKS, http.StatusServiceUnavailable},
+		{blockchain.FSMStateRUNNING, http.StatusBadRequest},
+	} {
+		t.Run(tt.state.String(), func(t *testing.T) {
+			ps := newGatedPropagationServer(t, tt.state, ulogger.TestLogger{})
+
+			refusedBefore := ps.unminedTxGate.RefusedTotal()
+
+			req := httptest.NewRequest(http.MethodPost, "/txs", bytes.NewReader(body))
+			rec := httptest.NewRecorder()
+			c := echo.New().NewContext(req, rec)
+			c.SetPath("/txs")
+
+			require.NoError(t, ps.handleMultipleTx(t.Context())(c))
+			require.Equal(t, tt.wantStatus, rec.Code, "body=%q", rec.Body.String())
+
+			wantRefused := refusedBefore
+			if tt.state == blockchain.FSMStateCATCHINGBLOCKS {
+				wantRefused += float64(len(txs) - 1)
+			}
+
+			require.InDelta(t, wantRefused, ps.unminedTxGate.RefusedTotal(), 0)
+		})
+	}
+}
+
+// The gRPC and UDP intakes write no ERROR line for a syncing refusal or a plain
+// missing parent, which have their own bounded lines; real failures, a node
+// fault under a missing parent included, still write theirs.
+func TestProcessTransactionGRPC_SyncRefusalNotLoggedPerTx(t *testing.T) {
+	tracing.SetupMockTracer()
+	initPrometheusMetrics()
+
+	txs := transactions.CreateTestTransactionChainWithCount(t, 4)
+
+	items := make([]*propagation_api.BatchTransactionItem, 0, len(txs)-1)
+	for _, tx := range txs[1:] {
+		items = append(items, &propagation_api.BatchTransactionItem{Tx: tx.ExtendedBytes()})
+	}
+
+	for _, tt := range []struct {
+		name       string
+		state      blockchain.FSMStateType
+		validator  validator.Interface // nil keeps the gated server's invalid-tx validator
+		wantCode   errors.ERR
+		wantErrors int32
+		// wantUDPErrors counts ProcessTransaction's line and the UDP worker's own,
+		// which skips a repeat of a line ProcessTransaction already wrote.
+		wantUDPErrors int32
+	}{
+		{"syncing", blockchain.FSMStateCATCHINGBLOCKS, nil, errors.ERR_SERVICE_UNAVAILABLE, 0, 0},
+		// One line from ProcessTransaction plus one per batch item.
+		{"invalid", blockchain.FSMStateRUNNING, nil, errors.ERR_TX_INVALID, int32(1 + len(items)), 2},
+		// Missing parents go to the bounded line instead.
+		{"missing parent", blockchain.FSMStateRUNNING, NewMockValidatorForTxTest(errors.NewTxMissingParentError("parent not in utxo store")), errors.ERR_TX_MISSING_PARENT, 0, 0},
+		// Unless a DAH-grace fault rides under it: that is the node's, and keeps its ERROR line.
+		{"missing parent over a storage fault", blockchain.FSMStateRUNNING, NewMockValidatorForTxTest(errors.NewTxMissingParentError("DAH grace undecided", errors.NewStorageError("meta read failed"))), errors.ERR_TX_MISSING_PARENT, int32(1 + len(items)), 1},
+		{"missing parent over a service fault", blockchain.FSMStateRUNNING, NewMockValidatorForTxTest(errors.NewTxMissingParentError("DAH grace undecided", errors.NewServiceUnavailableError("blockchain unavailable"))), errors.ERR_TX_MISSING_PARENT, int32(1 + len(items)), 1},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			logger := &errorCountingLogger{}
+			ps := newGatedPropagationServer(t, tt.state, logger)
+
+			if tt.validator != nil {
+				ps.validator = tt.validator
+			}
+
+			_, err := ps.ProcessTransaction(t.Context(), &propagation_api.ProcessTransactionRequest{Tx: txs[1].ExtendedBytes()})
+			require.Error(t, err)
+			// The UDP listener keys its own skip on this, through the gRPC wrapping.
+			require.True(t, errors.Is(err, errors.New(tt.wantCode, "")), "gRPC error must keep code %s: %v", tt.wantCode, err)
+
+			resp, err := ps.ProcessTransactionBatch(t.Context(), &propagation_api.ProcessTransactionBatchRequest{Items: items})
+			require.NoError(t, err)
+			require.Len(t, resp.Errors, len(items))
+
+			for idx, txErr := range resp.Errors {
+				require.NotNil(t, txErr, "item %d", idx)
+				require.Equal(t, tt.wantCode, txErr.Code, "item %d", idx)
+			}
+
+			require.Equal(t, tt.wantErrors, logger.errorLines.Load())
+
+			logger.errorLines.Store(0)
+			ps.processUDPTransaction(t.Context(), txs[1].ExtendedBytes())
+			require.Equal(t, tt.wantUDPErrors, logger.errorLines.Load(), "UDP worker")
+		})
+	}
+}
+
+// datagramParser is the least PropagationServer parseDatagram runs on.
+func datagramParser() *PropagationServer {
+	return &PropagationServer{logger: ulogger.TestLogger{}}
+}
+
+// datagramHeader is a 24-byte wire header for command cmd declaring a payload of
+// length bytes, with no payload after it.
+func datagramHeader(cmd string, length uint32) []byte {
+	hdr := make([]byte, wire.MessageHeaderSize)
+	binary.LittleEndian.PutUint32(hdr[0:4], uint32(wire.MainNet))
+	copy(hdr[4:16], cmd)
+	binary.LittleEndian.PutUint32(hdr[16:20], length)
+
+	return hdr
+}
+
+// go-wire's buffered read allocates the length a header declares before it reads
+// a byte of payload, capped only by the message type's limit, which the legacy
+// service raises to 4 GB in an all-in-one process. A datagram is at most
+// maxDatagramSize bytes and is already in memory, so a declared length above what
+// it carries is refused before go-wire sees it. The error is the pre-check's, not
+// go-wire's, which proves the allocating read never ran.
+func TestParseDatagram_ADeclaredLengthAboveTheDatagramIsRefused(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		length uint32
+	}{
+		{name: "30 MB in a 24-byte datagram", length: 30_000_000},
+		{name: "one byte more than carried", length: 1},
+		{name: "the extended-format marker", length: 0xffffffff},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := datagramParser().parseDatagram(datagramHeader(wire.CmdExtendedTx, tc.length))
+			require.Error(t, err)
+			require.True(t, errors.Is(err, errors.ErrInvalidArgument), "want the pre-check's error, got %v", err)
+		})
+	}
+}
+
+func TestParseDatagram_AShortDatagramIsRefused(t *testing.T) {
+	_, _, err := datagramParser().parseDatagram(make([]byte, wire.MessageHeaderSize-1))
+	require.Error(t, err)
+	require.True(t, errors.Is(err, errors.ErrInvalidArgument), "want the pre-check's error, got %v", err)
+}
+
+func TestParseDatagram_AnExtendedTransactionDecodes(t *testing.T) {
+	tx := wire.NewMsgExtendedTx(1)
+	tx.AddTxIn(wire.NewExtendedTxIn(wire.NewOutPoint(&chainhash.Hash{0x01}, 0), []byte{0x51}, 1000, []byte{0x51}))
+	tx.AddTxOut(wire.NewTxOut(900, []byte{0x51}))
+
+	var buf bytes.Buffer
+	require.NoError(t, wire.WriteMessage(&buf, tx, wire.ProtocolVersion, wire.MainNet))
+	require.LessOrEqual(t, buf.Len(), maxDatagramSize)
+
+	msg, _, err := datagramParser().parseDatagram(buf.Bytes())
+	require.NoError(t, err)
+
+	got, ok := msg.(*wire.MsgExtendedTx)
+	require.True(t, ok, "want *wire.MsgExtendedTx, got %T", msg)
+	require.Equal(t, tx.TxHash(), got.TxHash())
+}
+
+// New must hand its settings to the unmined transaction gate, or the checkpoint
+// rule is off on this intake.
+func TestNew_UnminedTxGateTakesSettings(t *testing.T) {
+	tSettings := test.CreateBaseTestSettings(t)
+	params := *tSettings.ChainCfgParams
+	params.Checkpoints = []chaincfg.Checkpoint{{Height: 100}}
+	tSettings.ChainCfgParams = &params
+	tSettings.UtxoStore.UtxoStore = &url.URL{Scheme: "utxoset", Host: "localhost"}
+
+	// The gate starts its first height read when it is built.
+	client := &blockchain.Mock{}
+	client.On("GetBestBlockHeader", mock.Anything).Return(nil, nil, errors.NewServiceError("blockchain down")).Maybe()
+
+	ps := New(ulogger.TestLogger{}, tSettings, nil, nil, client, nil, nil)
+	require.Equal(t, uint32(100), ps.unminedTxGate.CheckpointHeight())
 }

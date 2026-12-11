@@ -22,6 +22,7 @@ import (
 	"io"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bsv-blockchain/teranode/errors"
@@ -45,7 +46,7 @@ type Memory struct {
 	options            *options.Options
 	Counters           map[string]int
 	countersMu         sync.Mutex
-	currentBlockHeight uint32
+	currentBlockHeight atomic.Uint32
 	stopCleaner        context.CancelFunc
 }
 
@@ -85,7 +86,7 @@ func New(opts ...options.StoreOption) *Memory {
 // Parameters:
 //   - blockHeight: The current blockchain height
 func (m *Memory) SetBlockHeight(blockHeight uint32) {
-	m.currentBlockHeight = blockHeight
+	m.currentBlockHeight.Store(blockHeight)
 }
 
 // ttlCleaner runs a periodic cleanup process to remove expired blobs.
@@ -101,7 +102,7 @@ func (m *Memory) ttlCleaner(ctx context.Context, interval time.Duration) {
 		case <-ctx.Done():
 			return
 		case <-time.After(interval):
-			cleanExpiredFiles(m, m.currentBlockHeight)
+			cleanExpiredFiles(m, m.currentBlockHeight.Load())
 		}
 	}
 }
@@ -211,6 +212,11 @@ func (m *Memory) Set(ctx context.Context, key []byte, fileType fileformat.FileTy
 		}
 	}
 
+	header, err := fileformat.NewHeaderVersion(fileType, merged.FormatVersion)
+	if err != nil {
+		return errors.NewStorageError("[Memory][Set] no header for this format version", err)
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -222,12 +228,11 @@ func (m *Memory) Set(ctx context.Context, key []byte, fileType fileformat.FileTy
 	dah := merged.DAH
 
 	if dah == 0 && merged.BlockHeightRetention > 0 {
-		dah = m.currentBlockHeight + merged.BlockHeightRetention
+		dah = m.currentBlockHeight.Load() + merged.BlockHeightRetention
 	}
 
 	var data []byte
 
-	header := fileformat.NewHeader(fileType)
 	data = append(data, header.Bytes()...)
 
 	data = append(data, value...)
@@ -248,6 +253,11 @@ func (m *Memory) SetDAH(_ context.Context, key []byte, fileType fileformat.FileT
 	defer m.mu.Unlock()
 
 	if bd, ok := m.blobs[storeKey]; ok {
+		// An extension only moves a deletion later, and never gives a permanent blob one.
+		if merged.ExtendOnly && (bd.dah == 0 || newDAH <= bd.dah) {
+			return nil
+		}
+
 		bd.dah = newDAH
 	}
 
@@ -344,5 +354,5 @@ func (m *Memory) ListKeys() [][]byte {
 }
 
 func (m *Memory) SetCurrentBlockHeight(height uint32) {
-	m.currentBlockHeight = height
+	m.currentBlockHeight.Store(height)
 }

@@ -72,8 +72,12 @@ func (s *Store) ReAssignUTXO(ctx context.Context, utxoSpend *utxo.Spend, newUtxo
 	}
 
 	params := teraslab.ReassignBatchParams{
-		BlockHeight:    s.GetBlockHeight(),
-		SpendableAfter: utxo.ReAssignedUtxoSpendableAfterBlocks,
+		BlockHeight: s.GetBlockHeight(),
+		// Honor the utxostore_reassignedUtxoSpendableAfterBlocks setting when set,
+		// falling back to the constant, exactly as the SQL and Aerospike backends
+		// now do (utxo.ReassignedSpendableBlocks) — the setting was silently ignored
+		// here before.
+		SpendableAfter: utxo.ReassignedSpendableBlocks(tSettings),
 	}
 
 	_, err := s.client.ReassignBatch(ctx, params, items)

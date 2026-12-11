@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -17,11 +18,16 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/settings"
 	bloboptions "github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
+	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/retry"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 	"golang.org/x/sync/errgroup"
@@ -252,6 +258,66 @@ func blockIDToUint32(id uint64, blockHash string) (uint32, error) {
 	return v, nil
 }
 
+// setQuickBlockID gives block the id quick validation stamps on its transactions.
+// The id always comes from block's own reservation through AssignBlockID, which
+// returns the same id for the same hash while the reservation exists, so a retry
+// stamps the id its first attempt used.
+//
+// A block can arrive holding an id: ProcessBlock copies a caller's block_id onto it.
+// That id must be the one AssignBlockID returns, and a mismatch is refused here,
+// before any transaction is stamped. StoreBlock refuses most wrong ids too, but only
+// after the transactions are locked and tagged with them. An id the sequence issued
+// whose reservation is gone (a rewind or an id-order drop) is refused here as well:
+// AssignBlockID reserves a new id for the hash, and the caller recovers by sending 0 or
+// that new id.
+// No internal route reaches quick validation holding an id: catch-up builds a fresh
+// block for each fetch, and ProcessBlock builds one per request. So the refusal can
+// only fire on a caller-supplied id, and adopting the reserved id instead would store
+// the block under an id the caller did not ask for.
+//
+// The id is never read back from the transactions. A transaction's recorded ids
+// can belong to other blocks that hold it too, such as a stored fork, and StoreBlock
+// refuses an id another block holds, so taking one of them wedged the block.
+//
+// If the reservation is gone (deleted by an older build's sweep, by a rewind, or by
+// StoreBlock's id-order refusal), a retry gets a new id.
+// The retry restamps every transaction that already exists with it (SetMinedMulti
+// in createAndSpendUTXOsForBatch), so the transactions carry the id the block is
+// stored under, plus the old id, which no block is stored under.
+func (u *BlockValidation) setQuickBlockID(ctx context.Context, block *model.Block, caller string) error {
+	assigned, err := u.blockchainClient.AssignBlockID(ctx, block.Hash())
+	if err != nil {
+		return errors.NewProcessingError("[%s][%s] failed to assign block ID", caller, block.Hash().String(), err)
+	}
+
+	id, err := blockIDToUint32(assigned, block.Hash().String())
+	if err != nil {
+		return err
+	}
+
+	if block.ID != 0 && block.ID != id {
+		return errors.NewProcessingError("[%s][%s] refusing caller-supplied block id %d: the id reserved for this block is %d", caller, block.Hash().String(), block.ID, id)
+	}
+
+	block.ID = id
+
+	return nil
+}
+
+// checkCallerBlockID refuses a caller-supplied block id that is not the block's
+// reservation (see setQuickBlockID). It runs after the body is bound to the header,
+// so a corrupt body still takes no id, and before the subtree pipeline, so the id is
+// checked even when no batch carries a transaction for the pipeline to stamp. A
+// block that arrives with no id skips it: the pipeline assigns one on its first
+// batch, as before, at no extra round trip.
+func (u *BlockValidation) checkCallerBlockID(ctx context.Context, block *model.Block, caller string) error {
+	if block.ID == 0 {
+		return nil
+	}
+
+	return u.setQuickBlockID(ctx, block, caller)
+}
+
 // quickValidateBlock performs optimized validation for blocks below checkpoints.
 // This follows the legacy sync approach: create all UTXOs first, then validate later.
 // This is safe because checkpoints guarantee these blocks are valid.
@@ -271,6 +337,9 @@ func (u *BlockValidation) quickValidateBlock(ctx context.Context, block *model.B
 	)
 	defer deferFn()
 
+	// At shadow, collects the lane positions this attempt's records carry; see writeQuickLaneBitmaps.
+	ctx = u.withQuickLanePositions(ctx)
+
 	// The ONE boundary for a subtree blob whose nodes do not hash to its key. Written
 	// as a deferred rewrite of the named return rather than a call on each failure
 	// path, because the whole-block pass and all three processing variants return
@@ -282,15 +351,47 @@ func (u *BlockValidation) quickValidateBlock(ctx context.Context, block *model.B
 		err = u.quarantineSubtreeKeyMismatch(ctx, err)
 	}()
 
+	// A failed attempt removes the .subtree files it wrote itself. Outpoint-only mode writes them
+	// with every fee 0, and full validation reuses an existing .subtree file as it stands, so a
+	// later full validation of this block (a retry without the header proof, the route turned
+	// off, the same block from a p2p peer) would sum zero fees against the coinbase and mark a
+	// valid block invalid. Removing them sends that validation back to the netsync-written
+	// .subtreeToCheck and .subtreeData files, which stay. That alone does not restore the real
+	// fees: the transactions this attempt created keep fee 0 in the UTXO store, and subtree
+	// validation reuses a stored fee. What keeps such a block valid is the header proof
+	// (checkpointConfirmedAncestor), which the full route reads too; a crash before this cleanup
+	// runs leaves the same state. Skipped when the block is or may be stored (isBlockCommitted): its
+	// row then says its .subtree files are on disk. Only files this attempt wrote are removed;
+	// one that already existed was not written here, and legacy blocks are applied one at a
+	// time, so no other block is writing the same hash meanwhile.
+	freshness := newSubtreeFreshness()
+
+	defer func() {
+		if err == nil || isBlockCommitted(err) {
+			return
+		}
+
+		// Detached, so a shutdown that cancelled ctx does not leave a zero-fee file behind.
+		delCtx := context.WithoutCancel(ctx)
+
+		for hash := range freshness.snapshot() {
+			if delErr := u.subtreeStore.Del(delCtx, hash[:], fileformat.FileTypeSubtree); delErr != nil && !errors.Is(delErr, errors.ErrNotFound) {
+				u.logger.Errorf("[quickValidateBlock][%s] failed to remove the .subtree file %s this failed attempt wrote: %v", block.Hash().String(), hash.String(), delErr)
+			}
+		}
+	}()
+
 	// Enforce the block-version floor before any body/coinbase inspection (header-first parity
 	// with svnode ContextualCheckBlockHeader). Needs only header version, height, and params.
 	if err := model.CheckBlockVersion(block.Header.Version, block.Height, u.settings.ChainCfgParams); err != nil {
 		return errors.NewBlockInvalidError("[quickValidateBlock][%s] outdated block version", block.Hash().String(), err)
 	}
 
-	// Reject blocks without a valid coinbase (e.g. from seeded peers that don't have full block data)
-	if block.CoinbaseTx == nil || len(block.CoinbaseTx.Inputs) == 0 {
-		return errors.NewBlockIncompleteError("[quickValidateBlock][%s] coinbase tx is nil or has no inputs, peer may not have full block data", block.Hash().String())
+	// Reject blocks without a coinbase (e.g. from seeded peers that don't have full block data).
+	// A coinbase with no inputs that the header commits to is not missing: the post-binding
+	// IsConsensusCoinbase check below condemns it (see coinbaseNotDelivered).
+	if coinbaseNotDelivered(block) {
+		return errors.NewBlockIncompleteError("[quickValidateBlock][%s] coinbase tx is missing, peer may not have full block data", block.Hash().String())
 	}
 
 	// Bind a no-subtrees body to the header before anything else touches it
@@ -330,7 +431,13 @@ func (u *BlockValidation) quickValidateBlock(ctx context.Context, block *model.B
 		prometheusBlockValidationOutpointOnlyBlocks.Inc()
 	}
 
-	var id uint64
+	// Taken after the checks above, which write nothing, and before the first write below.
+	release, stored, err := u.takeQuickWriteGate(ctx, block, "quickValidateBlock")
+	if err != nil || stored {
+		return err
+	}
+
+	defer release()
 
 	if len(block.Subtrees) > 0 {
 		// Prove the peer-supplied body hashes to the checkpoint-certified header
@@ -344,9 +451,13 @@ func (u *BlockValidation) quickValidateBlock(ctx context.Context, block *model.B
 			return err
 		}
 
+		if err = u.checkCallerBlockID(ctx, block, "quickValidateBlock"); err != nil {
+			return err
+		}
+
 		// Process all subtrees in streaming fashion - creates UTXOs, spends, writes files
 		// This function waits for all processing to complete before returning, ensuring block.ID is set
-		_, err = u.processBlockSubtrees(ctx, block, outpointOnly)
+		_, err = u.processBlockSubtrees(ctx, block, outpointOnly, freshness)
 		if err != nil {
 			// Preserve a corrupt-body verdict from validateSubtrees (bitcoin-sv/teranode#4692) instead
 			// of shadowing it with an outer ErrProcessing.
@@ -357,6 +468,8 @@ func (u *BlockValidation) quickValidateBlock(ctx context.Context, block *model.B
 			return errors.NewProcessingError("[quickValidateBlock][%s] failed to process block subtrees", block.Hash().String(), err)
 		}
 
+		u.clearNetFailures(block)
+
 		// Verify block ID was assigned during processing (sanity check)
 		if block.ID == 0 {
 			return errors.NewProcessingError("[quickValidateBlock][%s] block ID was not assigned during subtree processing", block.Hash().String())
@@ -364,13 +477,8 @@ func (u *BlockValidation) quickValidateBlock(ctx context.Context, block *model.B
 
 	} else {
 
-		// No subtrees to process, assign block ID idempotently
-		id, err = u.blockchainClient.AssignBlockID(ctx, block.Hash())
-		if err != nil {
-			return errors.NewProcessingError("[quickValidateBlock][%s] failed to assign block ID", block.Hash().String(), err)
-		}
-		block.ID, err = blockIDToUint32(id, block.Hash().String())
-		if err != nil {
+		// No subtrees to process: assign the block ID idempotently, or check the caller's.
+		if err = u.setQuickBlockID(ctx, block, "quickValidateBlock"); err != nil {
 			return err
 		}
 
@@ -381,6 +489,33 @@ func (u *BlockValidation) quickValidateBlock(ctx context.Context, block *model.B
 	}
 
 	return u.commitBlock(ctx, block, peerID, "quickValidateBlock")
+}
+
+// takeQuickWriteGate takes the block's write gate for a quick validation and then checks
+// whether the block is stored. A stored block is done, by this route or another: stored is
+// true, nothing is held, and the caller returns nil. Writing its records again would bring
+// back any the pruner has deleted, unmined and with outputs the chain spent (blockWriteGate).
+func (u *BlockValidation) takeQuickWriteGate(ctx context.Context, block *model.Block, caller string) (release func(), stored bool, err error) {
+	release, err = u.writeGate.acquire(ctx, *block.Hash())
+	if err != nil {
+		return nil, false, errors.NewServiceError("[%s][%s] stopped waiting for another validation of this block", caller, block.Hash().String(), err)
+	}
+
+	exists, err := u.GetBlockExists(ctx, block.Hash())
+	if err != nil {
+		release()
+
+		return nil, false, errors.NewServiceError("[%s][%s] failed to check whether the block is stored", caller, block.Hash().String(), err)
+	}
+
+	if exists {
+		release()
+		u.logger.Infof("[%s][%s] block is already stored, not writing its records again", caller, block.Hash().String())
+
+		return nil, true, nil
+	}
+
+	return release, false, nil
 }
 
 // quickValidateBlockAsync performs optimized validation with async file writes.
@@ -415,6 +550,9 @@ func (u *BlockValidation) quickValidateBlockAsync(ctx context.Context, block *mo
 	)
 	defer deferFn()
 
+	// At shadow, collects the lane positions this attempt's records carry; see writeQuickLaneBitmaps.
+	ctx = u.withQuickLanePositions(ctx)
+
 	// The ONE boundary for a subtree blob whose nodes do not hash to its key — see
 	// the identical defer in quickValidateBlock (bitcoin-sv/teranode#4838). By the
 	// time this runs the processing errgroup has returned, so no reader of a subtree
@@ -437,9 +575,11 @@ func (u *BlockValidation) quickValidateBlockAsync(ctx context.Context, block *mo
 		return emptyWG, nil, errors.NewBlockInvalidError("[quickValidateBlockAsync][%s] outdated block version", block.Hash().String(), err)
 	}
 
-	// Reject blocks without a valid coinbase (e.g. from seeded peers that don't have full block data)
-	if block.CoinbaseTx == nil || len(block.CoinbaseTx.Inputs) == 0 {
-		return emptyWG, nil, errors.NewBlockIncompleteError("[quickValidateBlockAsync][%s] coinbase tx is nil or has no inputs, peer may not have full block data", block.Hash().String())
+	// Reject blocks without a coinbase (e.g. from seeded peers that don't have full block data).
+	// A coinbase with no inputs that the header commits to is not missing: the post-binding
+	// IsConsensusCoinbase check below condemns it (see coinbaseNotDelivered).
+	if coinbaseNotDelivered(block) {
+		return emptyWG, nil, errors.NewBlockIncompleteError("[quickValidateBlockAsync][%s] coinbase tx is missing, peer may not have full block data", block.Hash().String())
 	}
 
 	// Bind a no-subtrees body to the header before anything else touches it
@@ -479,7 +619,13 @@ func (u *BlockValidation) quickValidateBlockAsync(ctx context.Context, block *mo
 		prometheusBlockValidationOutpointOnlyBlocks.Inc()
 	}
 
-	var id uint64
+	// Taken after the checks above, which write nothing, and before the first write below.
+	release, stored, err := u.takeQuickWriteGate(ctx, block, "quickValidateBlockAsync")
+	if err != nil || stored {
+		return emptyWG, nil, err
+	}
+
+	defer release()
 
 	// Nil when the block carries no subtrees, so nothing was queued to the writer.
 	var barrier *subtreeWriteBarrier
@@ -491,6 +637,10 @@ func (u *BlockValidation) quickValidateBlockAsync(ctx context.Context, block *mo
 		// tryQuickValidation handles: it merges it with the fetch phase's own set,
 		// and the merge is nil-safe.
 		if err = u.bindSubtreeBodyToHeader(ctx, block); err != nil {
+			return emptyWG, nil, err
+		}
+
+		if err = u.checkCallerBlockID(ctx, block, "quickValidateBlockAsync"); err != nil {
 			return emptyWG, nil, err
 		}
 
@@ -514,16 +664,15 @@ func (u *BlockValidation) quickValidateBlockAsync(ctx context.Context, block *mo
 
 			return wg, freshlyWritten, errors.NewProcessingError("[quickValidateBlockAsync][%s] failed to process block subtrees", block.Hash().String(), err)
 		}
+
+		u.clearNetFailures(block)
 	}
 
-	// If no block ID was assigned during processing, assign idempotently
-	if block.ID == 0 {
-		id, err = u.blockchainClient.AssignBlockID(ctx, block.Hash())
-		if err != nil {
-			return wg, freshlyWritten, errors.NewProcessingError("[quickValidateBlockAsync][%s] failed to assign block ID", block.Hash().String(), err)
-		}
-		block.ID, err = blockIDToUint32(id, block.Hash().String())
-		if err != nil {
+	// A block with no subtrees has had no ID assigned or checked yet, and one whose
+	// batches carried no transaction has had none assigned: assign idempotently, or
+	// check the caller's.
+	if len(block.Subtrees) == 0 || block.ID == 0 {
+		if err = u.setQuickBlockID(ctx, block, "quickValidateBlockAsync"); err != nil {
 			return wg, freshlyWritten, err
 		}
 	}
@@ -612,25 +761,35 @@ func (u *BlockValidation) checkQuickValidationCoinbase(block *model.Block, calle
 		return errors.NewBlockInvalidError("[%s][%s] coinbase is not final: %s", caller, block.Hash().String(), reason)
 	}
 
-	return nil
+	// Last, so a claimed count cannot spare a body one of the rules above condemns.
+	return block.CheckCoinbaseOnlyBodyCount()
 }
 
 // commitBlock performs the shared final commit for the quick-validation path:
-// add the block to the blockchain (subtrees + mined already set), unlock any
-// locked UTXOs, and mark the block present in cache. It sends no
+// write the lane bitmaps files at shadow, unlock any locked UTXOs, add the block to the blockchain
+// (subtrees set, and mined set when lanes are off), run the mined step at shadow, and mark the block
+// present in cache. It sends no
 // BlockSubtreesSet notification, because the insert already wrote subtrees_set. Extracted verbatim from quickValidateBlock /
 // quickValidateBlockAsync so both share one commit tail.
 // caller labels logs to preserve each call site's existing text.
 //
-// The whole call is registered with backgroundTasks, so Server.Stop's Wait waits for it. From the
-// moment AddBlock is sent the block is, or may be, stored, and until the unlock finishes its
-// outputs are locked. The existence probe and the unlock retries run on contexts detached from ctx,
-// so a shutdown does not cut them short by cancelling ctx; without the registration the process
-// could exit in the middle of them. Wait is bounded by the stop deadline Server.Stop gets
+// The unlock comes before the store. Stored first, a block whose process died before the unlock
+// kept its records locked for good: catch-up and legacy skip a stored block, and setMined skips one
+// with mined_set. Unlocked first, a death before the store leaves the block unstored, and while its
+// reservation remains a store without an id is refused. Until a later attempt stores the block,
+// its records are spendable, as they are throughout with blockvalidation_quick_validate_skip_utxo_lock
+// on. That is acceptable for a block whose headers were proved to a checkpoint when quick
+// validation started; it is not safe above a checkpoint.
+//
+// The whole call is registered with backgroundTasks, so Server.Stop's Wait waits for it. The unlock
+// retries, the existence probe and the mined step's lane rows (commitMinedLaneRows) run on contexts
+// detached from ctx, so neither a shutdown nor a cancelled catch-up cuts them short; without the
+// registration the process could exit in the middle of them. A cancelled catch-up therefore still
+// waits for each commit in flight, up to postCommitTimeout for the unlock retries and again for the
+// lane rows, plus the probe's own bounds. Wait is bounded by the stop deadline Server.Stop gets
 // (service_manager_stopTimeout), less the reserve Stop keeps for Close (stopWaitContext), not by
-// postCommitTimeout: a store that hangs past that deadline
-// at shutdown still leaves the outputs locked (bsv-blockchain/teranode#2015). A commit that starts
-// after Wait has begun is not registered, and runs as before.
+// postCommitTimeout. A commit that starts after Wait has begun is not registered, and runs as
+// before.
 func (u *BlockValidation) commitBlock(ctx context.Context, block *model.Block, peerID, caller string) error {
 	if done, ok := u.trackBackgroundTask(); ok {
 		defer done()
@@ -640,13 +799,40 @@ func (u *BlockValidation) commitBlock(ctx context.Context, block *model.Block, p
 
 	start := time.Now()
 
-	if err := u.blockchainClient.AddBlock(ctx,
-		block,
-		peerID,
+	// At utxostore_laneMigration shadow the block is stored not yet mined, and the mined step
+	// (commitMinedLaneRows) inserts its lane map rows before it sets mined_set. The rows come from
+	// each subtree's lane bitmaps file, written here first from the positions of the records this
+	// attempt wrote or found. Positions that could not all be read, or a file not written, fail the
+	// commit before the store with a ServiceError: a fault of this node, not of the block, so the
+	// legacy park keeps the block for a retry rather than rejecting it (parkCommitFailure).
+	lanes := u.settings != nil && u.settings.UtxoStore.LaneMigration.Stamps()
+
+	_, filesComplete := u.writeQuickLaneBitmaps(ctx, block)
+	if !filesComplete {
+		return errors.NewServiceError("[%s][%s] the block's lane positions or lane bitmaps files are incomplete, not storing it", caller, block.Hash().String())
+	}
+
+	// Unlock all UTXOs (no-op when the lock was never taken; #1103), before the store: see above.
+	// The unlock is retried on a context detached from ctx. If it still fails, the block is not
+	// stored, so the error is an ordinary local fault, and the retry runs the unlock again.
+	if err := u.unlockSubtreeTransactionsWithRetry(ctx, block, caller); err != nil {
+		return errors.NewServiceError("[%s][%s] could not unlock the block's UTXOs before storing it", caller, block.Hash().String(), err)
+	}
+
+	prometheusBlockValidationQuickCommitUnlock.Observe(time.Since(start).Seconds())
+	start = time.Now()
+
+	addOpts := []options.StoreBlockOption{
 		options.WithSubtreesSet(true),
-		options.WithMinedSet(true),
+		options.WithMinedSet(!lanes),
 		options.WithID(uint64(block.ID)),
-	); err != nil {
+	}
+
+	// storedHere is cleared when AddBlock found the block stored, by this attempt or by another
+	// route, which then owns its mined step.
+	storedHere := true
+
+	if err := u.blockchainClient.AddBlock(ctx, block, peerID, addOpts...); err != nil {
 		// An AddBlock error does not prove the block was not stored: a deadline or cancel can reach
 		// the client after the blockchain server committed it. Treating a stored block as a local
 		// fault would let tryQuickValidation delete the .subtree files of a block recorded as
@@ -657,15 +843,16 @@ func (u *BlockValidation) commitBlock(ctx context.Context, block *model.Block, p
 		switch {
 		case probeErr != nil:
 			// Every probe attempt failed, so we cannot tell whether the block is stored. Keep the
-			// files and abort. If the block is stored, its outputs stay locked: the residual tracked
-			// in bsv-blockchain/teranode#2015, reached here only once the probe retries run out.
+			// files and abort.
 			return markBlockCommitted(errors.NewServiceError("[%s][%s] AddBlock failed and the block may be stored (probe failed: %v)", caller, block.Hash().String(), probeErr, err))
 		case stored:
-			// Usually this insert committed, with subtrees_set and mined_set. The block can also have
-			// been stored by another route first, so the insert failed as a duplicate: that route then
-			// owns the block's flags. Either way the block is stored, so a sweep is wrong and the
-			// unlock is safe. Finish the commit tail.
+			// Usually this insert committed, with subtrees_set, and mined_set when lanes are off. The
+			// block can also have been stored by another route first, so the insert failed as a
+			// duplicate: that route then owns the block's flags. Either way the block is stored, so a
+			// sweep is wrong. Finish the commit tail.
 			u.logger.Warnf("[%s][%s] AddBlock returned an error but the block is stored, continuing the commit: %v", caller, block.Hash().String(), err)
+
+			storedHere = false
 		case ctx.Err() != nil:
 			// The block is not stored yet, but ctx ended, so the server can still be committing it.
 			// Keep the files and abort.
@@ -676,29 +863,18 @@ func (u *BlockValidation) commitBlock(ctx context.Context, block *model.Block, p
 	}
 
 	prometheusBlockValidationQuickCommitAddBlock.Observe(time.Since(start).Seconds())
-	start = time.Now()
 
-	// Unlock all UTXOs - final commit point (no-op when the lock was never taken; #1103).
-	//
-	// AddBlock has committed the block with subtrees_set and mined_set, so from here on a failure
-	// is post-commit (bitcoin-sv/teranode#4987). The unlock is retried rather than rolled back, on
-	// a context detached from ctx, so a cancelled catch-up run does not skip the retries. A failure
-	// that survives the retries is marked so no caller treats it as a local fault: that
-	// would delete the .subtree files of a block now recorded as having them, and fall through to
-	// normal validation, which finds the block stored and does nothing. ServiceError so the legacy
-	// park reads it as retry-later and keeps the block instead of rejecting a committed one.
-	if err := u.unlockSubtreeTransactionsWithRetry(ctx, block, caller); err != nil {
-		return markBlockCommitted(errors.NewServiceError("[%s][%s] block is committed but its UTXOs are still locked", caller, block.Hash().String(), err))
+	if lanes {
+		u.commitMinedLaneRows(ctx, block, storedHere, caller)
 	}
 
-	prometheusBlockValidationQuickCommitUnlock.Observe(time.Since(start).Seconds())
 	start = time.Now()
 
-	// No updateSubtreesDAH here. The AddBlock above writes subtrees_set and mined_set in the
-	// insert itself, so a SetBlockSubtreesSet call would re-UPDATE a row that is already true,
-	// commit on its own, clear the blockchain response cache and notify every subscriber. The
-	// one subscriber that acts on BlockSubtreesSet, the setMined worker, skips a block whose
-	// mined_set is already true. The full-validation paths insert with subtrees_set false and
+	// No updateSubtreesDAH here. The AddBlock above writes subtrees_set, and mined_set when lanes
+	// are off, in the insert itself, so a SetBlockSubtreesSet call would re-UPDATE a row that is
+	// already true, commit on its own, clear the blockchain response cache and notify every
+	// subscriber. The one subscriber that acts on BlockSubtreesSet is the setMined worker; at
+	// shadow, the mined step above sets mined_set, or queues the block for the worker itself. The full-validation paths insert with subtrees_set false and
 	// still make the call. The quick_commit_subtrees_set_seconds histogram that timed the
 	// removed call went with it.
 
@@ -734,10 +910,13 @@ type subtreeResult struct {
 // Returns:
 //   - uint64: Existing BlockID if retry detected, 0 otherwise
 //   - error: If processing fails
-func (u *BlockValidation) processBlockSubtrees(ctx context.Context, block *model.Block, outpointOnly bool) (uint64, error) {
+//
+// freshness, when non-nil, records each (hash, FileTypeSubtree) this call writes itself, so a
+// failed attempt can remove exactly those files (quickValidateBlock).
+func (u *BlockValidation) processBlockSubtrees(ctx context.Context, block *model.Block, outpointOnly bool, freshness *subtreeFreshness) (uint64, error) {
 	ctx, _, deferFn := tracing.Tracer("blockvalidation").Start(ctx, "processBlockSubtrees",
 		tracing.WithParentStat(u.stats),
-		tracing.WithLogMessage(u.logger, "[processBlockSubtrees][%s] processing %d subtrees in batches of %d", block.Hash().String(), len(block.Subtrees), u.settings.BlockValidation.SubtreeBatchSize),
+		tracing.WithLogMessage(u.logger, "[processBlockSubtrees][%s] processing %d subtrees in batches of %d", block.Hash().String(), len(block.Subtrees), u.quickSubtreeBatchSize(block, outpointOnly)),
 	)
 	defer deferFn()
 
@@ -747,17 +926,16 @@ func (u *BlockValidation) processBlockSubtrees(ctx context.Context, block *model
 
 	prefetchDepth := u.settings.BlockValidation.SubtreeBatchPrefetchDepth
 	if prefetchDepth <= 0 {
-		return u.processBlockSubtreesSequential(ctx, block, outpointOnly)
+		return u.processBlockSubtreesSequential(ctx, block, outpointOnly, freshness)
 	}
-	return u.processBlockSubtreesPipeline(ctx, block, prefetchDepth, outpointOnly)
+	return u.processBlockSubtreesPipeline(ctx, block, prefetchDepth, outpointOnly, freshness)
 }
 
 // processBlockSubtreesSequential processes subtrees sequentially, one batch at a time.
 // This is the fallback when SubtreeBatchPrefetchDepth is 0.
-func (u *BlockValidation) processBlockSubtreesSequential(ctx context.Context, block *model.Block, outpointOnly bool) (uint64, error) {
+func (u *BlockValidation) processBlockSubtreesSequential(ctx context.Context, block *model.Block, outpointOnly bool, freshness *subtreeFreshness) (uint64, error) {
 	numSubtrees := len(block.Subtrees)
 	block.SubtreeSlices = make([]*subtreepkg.Subtree, numSubtrees)
-	var existingBlockID uint64
 
 	// Get block ID first (check for retry using first tx after reading first batch)
 	blockIDSet := false
@@ -766,7 +944,7 @@ func (u *BlockValidation) processBlockSubtreesSequential(ctx context.Context, bl
 	extendedTxs := make(map[chainhash.Hash]*bt.Tx)
 
 	// Process subtrees in batches
-	subtreeBatchSize := u.settings.BlockValidation.SubtreeBatchSize
+	subtreeBatchSize := u.quickSubtreeBatchSize(block, outpointOnly)
 	for batchStart := 0; batchStart < numSubtrees; batchStart += subtreeBatchSize {
 		batchEnd := batchStart + subtreeBatchSize
 		if batchEnd > numSubtrees {
@@ -796,28 +974,12 @@ func (u *BlockValidation) processBlockSubtreesSequential(ctx context.Context, bl
 
 			defer batch.Close()
 
-			// Phase 4: Check for retry and get block ID (only on first batch)
-			// This is specific to quick validation to handle retries gracefully.
-			// batchTxs[0] is the first non-coinbase tx; its recorded mined-in id is
-			// this block's. The legacy quick path (netsync reuseBlockIDFromUTXO) keys
-			// the same recovery on its first non-coinbase tx — keep them in sync.
+			// Phase 4: Get the block ID (only on first batch).
 			if !blockIDSet && len(batch.batchTxs) > 0 {
-				existingMeta, err := u.utxoStore.Get(ctx, batch.batchTxs[0].TxIDChainHash(), fields.BlockIDs)
-				if err == nil && existingMeta != nil && len(existingMeta.BlockIDs) > 0 {
-					existingBlockID = uint64(existingMeta.BlockIDs[0])
-					block.ID = existingMeta.BlockIDs[0]
-					u.logger.Debugf("[processBlockSubtreesSequential][%s] reusing BlockID %d from retry", block.Hash().String(), existingBlockID)
-				} else if block.ID == 0 {
-
-					id, err := u.blockchainClient.AssignBlockID(ctx, block.Hash())
-					if err != nil {
-						return errors.NewProcessingError("[processBlockSubtreesSequential][%s] failed to assign block ID", block.Hash().String(), err)
-					}
-					block.ID, err = blockIDToUint32(id, block.Hash().String())
-					if err != nil {
-						return err
-					}
+				if err := u.setQuickBlockID(ctx, block, "processBlockSubtreesSequential"); err != nil {
+					return err
 				}
+
 				blockIDSet = true
 
 			}
@@ -828,13 +990,13 @@ func (u *BlockValidation) processBlockSubtreesSequential(ctx context.Context, bl
 			}
 
 			// Phase 7: Write subtree files (shared with normal validation)
-			return u.writeSubtreeFilesForBatch(ctx, block, batch)
+			return u.writeSubtreeFilesForBatch(ctx, block, batch, freshness)
 		}(); err != nil {
 			return 0, err
 		}
 	}
 
-	return u.validateSubtrees(ctx, block, existingBlockID)
+	return u.validateSubtrees(ctx, block, 0)
 }
 
 // startPrefetchAndExtendStages starts the first two stages both pipelined drivers share
@@ -854,7 +1016,7 @@ func (u *BlockValidation) startPrefetchAndExtendStages(gCtx context.Context, g *
 	g.Go(func() (err error) {
 		defer recoverChildPanic(u.logger, recoveredPanicPathBlockValidation, &err, nil, "[pipeline:prefetch%s][%s]", tagSuffix, block.Hash().String())
 		defer close(prefetchChan)
-		subtreeBatchSize := u.settings.BlockValidation.SubtreeBatchSize
+		subtreeBatchSize := u.quickSubtreeBatchSize(block, outpointOnly)
 		for batchStart := 0; batchStart < numSubtrees; batchStart += subtreeBatchSize {
 			batchEnd := batchStart + subtreeBatchSize
 			if batchEnd > numSubtrees {
@@ -957,10 +1119,9 @@ func (u *BlockValidation) startPrefetchAndExtendStages(gCtx context.Context, g *
 //     created unlocked, so this lock-based rollback barrier does not apply; recovery instead relies on
 //     retry convergence below.
 //   - On retry, Create() returns ErrTxExists, and SetMinedMulti() updates the correct BlockID.
-func (u *BlockValidation) processBlockSubtreesPipeline(ctx context.Context, block *model.Block, prefetchDepth int, outpointOnly bool) (uint64, error) {
+func (u *BlockValidation) processBlockSubtreesPipeline(ctx context.Context, block *model.Block, prefetchDepth int, outpointOnly bool, freshness *subtreeFreshness) (uint64, error) {
 	numSubtrees := len(block.Subtrees)
 	block.SubtreeSlices = make([]*subtreepkg.Subtree, numSubtrees)
-	var existingBlockID uint64
 	blockIDSet := false
 
 	// Channel for prefetched batches (subtrees read, txs not extended)
@@ -1016,22 +1177,10 @@ func (u *BlockValidation) processBlockSubtreesPipeline(ctx context.Context, bloc
 
 				// Block ID check (first batch only)
 				if !blockIDSet && len(batch.batchTxs) > 0 {
-					existingMeta, err := u.utxoStore.Get(gCtx, batch.batchTxs[0].TxIDChainHash(), fields.BlockIDs)
-					if err == nil && existingMeta != nil && len(existingMeta.BlockIDs) > 0 {
-						existingBlockID = uint64(existingMeta.BlockIDs[0])
-						block.ID = existingMeta.BlockIDs[0]
-						u.logger.Debugf("[processBlockSubtreesPipeline][%s] reusing BlockID %d from retry", block.Hash().String(), existingBlockID)
-					} else if block.ID == 0 {
-
-						id, err := u.blockchainClient.AssignBlockID(gCtx, block.Hash())
-						if err != nil {
-							return errors.NewProcessingError("[processBlockSubtreesPipeline][%s] failed to assign block ID", block.Hash().String(), err)
-						}
-						block.ID, err = blockIDToUint32(id, block.Hash().String())
-						if err != nil {
-							return err
-						}
+					if err := u.setQuickBlockID(gCtx, block, "processBlockSubtreesPipeline"); err != nil {
+						return err
 					}
+
 					blockIDSet = true
 
 				}
@@ -1050,7 +1199,7 @@ func (u *BlockValidation) processBlockSubtreesPipeline(ctx context.Context, bloc
 				batchG.Go(func() (err error) {
 					defer recoverChildPanic(u.logger, recoveredPanicPathBlockValidation, &err, nil, "[pipeline:process][%s] write batch %d-%d", block.Hash().String(), batch.batchStart, batch.batchEnd)
 					writeStart := time.Now()
-					err = u.writeSubtreeFilesForBatch(batchCtx, block, batch)
+					err = u.writeSubtreeFilesForBatch(batchCtx, block, batch, freshness)
 					writeDuration = time.Since(writeStart)
 					return err
 				})
@@ -1071,7 +1220,7 @@ func (u *BlockValidation) processBlockSubtreesPipeline(ctx context.Context, bloc
 		return 0, err
 	}
 
-	return u.validateSubtrees(ctx, block, existingBlockID)
+	return u.validateSubtrees(ctx, block, 0)
 }
 
 // processBlockSubtreesPipelineAsync processes subtrees with async file writes across blocks.
@@ -1101,7 +1250,6 @@ func (u *BlockValidation) processBlockSubtreesPipeline(ctx context.Context, bloc
 func (u *BlockValidation) processBlockSubtreesPipelineAsync(ctx context.Context, block *model.Block, prefetchDepth int, writeJobsChan chan<- *SubtreeWriteJob, outpointOnly bool) (uint64, *subtreeWriteBarrier, map[chainhash.Hash]map[fileformat.FileType]struct{}, error) {
 	numSubtrees := len(block.Subtrees)
 	block.SubtreeSlices = make([]*subtreepkg.Subtree, numSubtrees)
-	var existingBlockID uint64
 	blockIDSet := false
 
 	// Scoped to this one block's call (bitcoin-sv/teranode#4692): wg tracks every write job queued
@@ -1156,21 +1304,10 @@ func (u *BlockValidation) processBlockSubtreesPipelineAsync(ctx context.Context,
 
 				// Block ID check (first batch only)
 				if !blockIDSet && len(batch.batchTxs) > 0 {
-					existingMeta, err := u.utxoStore.Get(gCtx, batch.batchTxs[0].TxIDChainHash(), fields.BlockIDs)
-					if err == nil && existingMeta != nil && len(existingMeta.BlockIDs) > 0 {
-						existingBlockID = uint64(existingMeta.BlockIDs[0])
-						block.ID = existingMeta.BlockIDs[0]
-						u.logger.Debugf("[processBlockSubtreesPipelineAsync][%s] reusing BlockID %d from retry", block.Hash().String(), existingBlockID)
-					} else if block.ID == 0 {
-						id, err := u.blockchainClient.AssignBlockID(gCtx, block.Hash())
-						if err != nil {
-							return errors.NewProcessingError("[processBlockSubtreesPipelineAsync][%s] failed to assign block ID", block.Hash().String(), err)
-						}
-						block.ID, err = blockIDToUint32(id, block.Hash().String())
-						if err != nil {
-							return err
-						}
+					if err := u.setQuickBlockID(gCtx, block, "processBlockSubtreesPipelineAsync"); err != nil {
+						return err
 					}
+
 					blockIDSet = true
 				}
 
@@ -1211,7 +1348,7 @@ func (u *BlockValidation) processBlockSubtreesPipelineAsync(ctx context.Context,
 		return 0, wg, freshness.snapshot(), err
 	}
 
-	resultID, err := u.validateSubtrees(ctx, block, existingBlockID)
+	resultID, err := u.validateSubtrees(ctx, block, 0)
 
 	return resultID, wg, freshness.snapshot(), err
 }
@@ -1410,7 +1547,9 @@ func (u *BlockValidation) readSubtreeStructure(ctx context.Context, block *model
 	var subtree *subtreepkg.Subtree
 	if u.mmapDir != "" {
 		subtree, err = subtreepkg.NewSubtreeFromReaderMmap(bufferedReader, u.mmapDir)
-		if err != nil {
+		// Only an mmap infrastructure failure is retried on the heap. Malformed bytes
+		// skip the fallback and reach the deserialize error below.
+		if err != nil && isMmapInfraError(err) {
 			// Fallback to heap on mmap failure. The mmap attempt has already consumed
 			// bytes from subtreeReader, which is not seekable, so resetting the buffered
 			// reader onto it would read from mid-stream and produce a corrupt subtree.
@@ -1885,7 +2024,7 @@ func (u *BlockValidation) writeSubtreeFilesFromTxs(ctx context.Context, block *m
 	return nil
 }
 
-// unlockSubtreeTransactionsIfNeeded runs the post-AddBlock unlock pass that clears the
+// unlockSubtreeTransactionsIfNeeded runs the unlock pass, before AddBlock, that clears the
 // per-tx lock taken during quick validation — unless the QuickValidateSkipUtxoLock
 // optimization applies to this block, in which case the UTXOs were never locked at create
 // time and there is nothing to unlock. callerTag identifies the caller in error messages.
@@ -1903,7 +2042,7 @@ func (u *BlockValidation) unlockSubtreeTransactionsIfNeeded(ctx context.Context,
 }
 
 // postCommitUnlockRetries and postCommitUnlockRetryBackoff bound the retries of the unlock
-// commitBlock runs after AddBlock: one attempt plus postCommitUnlockRetries more, with
+// commitBlock runs before AddBlock: one attempt plus postCommitUnlockRetries more, with
 // retry.Retry's linear backoff of 1, 3 and 5 times postCommitUnlockRetryBackoff between them.
 // The existence probe after an AddBlock error uses the same backoff.
 //
@@ -1912,11 +2051,13 @@ const postCommitUnlockRetries = 3
 
 var postCommitUnlockRetryBackoff = 100 * time.Millisecond
 
-// postCommitTimeout bounds the unlock retries commitBlock runs after AddBlock, on a context
-// detached from the caller's. It only stops a hung store. commitBlock is registered with
-// backgroundTasks, so a shutdown waits for this work, but only up to Server.Stop's own deadline
-// (service_manager_stopTimeout, 30s by default) less up to 5s kept for Close, not up to this
-// bound. A package-level var so tests can shrink it.
+// postCommitTimeout bounds the unlock retries commitBlock runs before AddBlock, and separately the
+// mined step's lane rows it runs after AddBlock (commitMinedLaneRows), each on a context detached
+// from the caller's. It only stops a hung store. A cancelled catch-up waits for both in each commit
+// in flight, so up to twice this bound per commit plus the existence probe's bounds. commitBlock is
+// registered with backgroundTasks, so a shutdown waits for this work, but only up to Server.Stop's
+// own deadline (service_manager_stopTimeout, 30s by default) less up to 5s kept for Close, not up
+// to this bound. A package-level var so tests can shrink it.
 var postCommitTimeout = 5 * time.Minute
 
 // The existence probe after an AddBlock error has its own, shorter bounds. It runs before the block
@@ -1954,13 +2095,13 @@ func (u *BlockValidation) unlockSubtreeTransactionsWithRetry(ctx context.Context
 			lastErr = u.unlockSubtreeTransactionsIfNeeded(unlockCtx, block, callerTag)
 			return struct{}{}, lastErr
 		},
-		retry.WithMessage(fmt.Sprintf("[%s][%s] post-commit unlock failed", callerTag, block.Hash().String())),
+		retry.WithMessage(fmt.Sprintf("[%s][%s] unlock before the store failed", callerTag, block.Hash().String())),
 		retry.WithRetryCount(postCommitUnlockRetries),
 		retry.WithBackoffDurationType(postCommitUnlockRetryBackoff),
 	)
 
 	if err != nil && lastErr != nil && unlockCtx.Err() != nil {
-		return errors.NewProcessingError("[%s][%s] post-commit unlock stopped: %v", callerTag, block.Hash().String(), err, lastErr)
+		return errors.NewProcessingError("[%s][%s] unlock before the store stopped: %v", callerTag, block.Hash().String(), err, lastErr)
 	}
 
 	return err
@@ -2432,11 +2573,27 @@ func (u *BlockValidation) createAndSpendUTXOsForBatch(ctx context.Context, block
 	// A transaction whose create is skipped as unspendable stays out of the list and has its
 	// inputs spent afterwards, as before: it has no output anything can spend, so it is nobody's
 	// parent in the list, and the spend-only call it needs is not something a list models.
+	// A store that nets below the checkpoint (utxoset) writes no spend-journal rows there. It
+	// is handed fixed ranges of transaction positions, the same lists on every attempt whatever
+	// subtree size the block arrived with; unspendable transactions stay in the list, because
+	// their spends need the list's claim to be repeatable; and an existing transaction is only
+	// stamped, never spent again. See netsBelowCheckpoint.
+	nets := u.netsBelowCheckpoint(block, outpointOnly)
+
+	var subtreeSize, netRange int
+	if nets {
+		subtreeSize = netSubtreeSize(block)
+		netRange = u.netRange()
+	}
+
 	var (
-		txs            []*bt.Tx
-		txids          []chainhash.Hash
-		subtreeIdxs    []int
-		unspendableTxs []*bt.Tx
+		txs             []*bt.Tx
+		txids           []chainhash.Hash
+		subtreeIdxs     []int
+		rangeOf         []int
+		unspendableTxs  []*bt.Tx
+		unspendableIdx  []int
+		unspendableNode []uint64
 	)
 
 	batchSize := batch.batchEnd - batch.batchStart
@@ -2444,11 +2601,38 @@ func (u *BlockValidation) createAndSpendUTXOsForBatch(ctx context.Context, block
 		globalSubtreeIdx := batch.batchStart + i
 		txRange := batch.txRanges[i]
 
+		// Position of the subtree's first transaction in the block. Subtree 0's first
+		// position is the coinbase, which is not in the batch.
+		first := 0
+		if nets {
+			first = globalSubtreeIdx * subtreeSize
+			if globalSubtreeIdx == 0 {
+				first = 1
+			}
+
+			if err := checkNetSubtreeShape(block, globalSubtreeIdx, txRange[1]-txRange[0], subtreeSize); err != nil {
+				return err
+			}
+		}
+
 		for txIdx := txRange[0]; txIdx < txRange[1]; txIdx++ {
 			tx := batch.batchTxs[txIdx]
 
-			if shouldSkipUnspendableCreate(lockUTXOs, u.settings, tx, block.Height) {
+			// The batch leaves out the coinbase, node 0 of subtree 0 (extendBatch).
+			node := txIdx - txRange[0]
+			if globalSubtreeIdx == 0 {
+				node++
+			}
+
+			skipCreate := !isHealPass(ctx) && shouldSkipUnspendableCreate(lockUTXOs, u.settings, tx, block.Height)
+			if isHealPass(ctx) {
+				skipCreate = healPassSkipsCreate(ctx, globalSubtreeIdx, uint64(node)) //nolint:gosec // a node index is never negative
+			}
+
+			if !nets && skipCreate {
 				unspendableTxs = append(unspendableTxs, tx)
+				unspendableIdx = append(unspendableIdx, globalSubtreeIdx)
+				unspendableNode = append(unspendableNode, uint64(node)) //nolint:gosec // a node index is never negative
 
 				continue
 			}
@@ -2456,6 +2640,10 @@ func (u *BlockValidation) createAndSpendUTXOsForBatch(ctx context.Context, block
 			txs = append(txs, tx)
 			txids = append(txids, *tx.TxIDChainHash())
 			subtreeIdxs = append(subtreeIdxs, globalSubtreeIdx)
+
+			if nets {
+				rangeOf = append(rangeOf, (first+txIdx-txRange[0])/netRange)
+			}
 		}
 	}
 
@@ -2465,15 +2653,39 @@ func (u *BlockValidation) createAndSpendUTXOsForBatch(ctx context.Context, block
 	// one-at-a-time fallback's combined call spends before it creates and keeps the spends
 	// when the record is found. Spending them again here would cost a whole extra round of
 	// store calls on every replayed batch for no change.
-	var existingTxHashes []*chainhash.Hash
+	// Grouped by subtree index, since the restamp records the index with the block id and a
+	// batch can span several subtrees.
+	existingTxHashes := make(map[int][]*chainhash.Hash)
+	existingCount := 0
 
-	collectExisting := func(tx *bt.Tx) {
-		existingTxHashes = append(existingTxHashes, tx.TxIDChainHash())
+	collectExisting := func(tx *bt.Tx, subtreeIdx int) {
+		existingTxHashes[subtreeIdx] = append(existingTxHashes[subtreeIdx], tx.TxIDChainHash())
+		existingCount++
 	}
 
 	start := time.Now()
 
-	applyErr := u.applyList(ctx, block, txs, txids, subtreeIdxs, lockUTXOs, outpointOnly, collectExisting)
+	var applyErr error
+
+	if nets {
+		// One list per range, in order. A range never spans two batches: the batch is cut
+		// to whole ranges (quickSubtreeBatchSize).
+		for lo := 0; lo < len(txs) && applyErr == nil; {
+			hi := lo
+			for hi < len(txs) && rangeOf[hi] == rangeOf[lo] {
+				hi++
+			}
+
+			applyErr = u.applyList(ctx, block, txs[lo:hi], txids[lo:hi], subtreeIdxs[lo:hi], lockUTXOs, outpointOnly, collectExisting)
+			lo = hi
+		}
+
+	} else if isHealPass(ctx) {
+		applyErr = u.applyInParentOrder(ctx, block, txs, txids, subtreeIdxs, lockUTXOs, outpointOnly, collectExisting)
+	} else {
+		applyErr = u.applyList(ctx, block, txs, txids, subtreeIdxs, lockUTXOs, outpointOnly, collectExisting)
+	}
+
 	listDuration := time.Since(start)
 
 	// Spend the unspendable transactions' inputs once every create of the batch has committed,
@@ -2487,29 +2699,222 @@ func (u *BlockValidation) createAndSpendUTXOsForBatch(ctx context.Context, block
 	// Logged on the failure path too: how long the list ran for is the first thing anyone
 	// reading the log wants.
 	u.logger.Infof("[createAndSpendUTXOsForBatch][%s] batch %d-%d applied: listed=%d unspendable=%d existing=%d (list=%v, total=%v, err=%v)",
-		block.Hash().String(), batch.batchStart, batch.batchEnd, len(txs), len(unspendableTxs), len(existingTxHashes), listDuration, time.Since(start), applyErr)
+		block.Hash().String(), batch.batchStart, batch.batchEnd, len(txs), len(unspendableTxs), existingCount, listDuration, time.Since(start), applyErr)
 
 	if applyErr != nil {
+		// Under strict lane input a parent without a lane position is a fault of this node's data,
+		// not of the block: the store refused the spend and wrote nothing of it. A ServiceError
+		// makes catch-up retry the block as a local fault and legacy park it to retry later.
+		if utxo.IsLaneParentMissing(applyErr) {
+			lane.CountStrictRefusal(laneQuickValidationService, lane.StrictStoreRead, lane.StrictReasonParentMissing, 1)
+
+			return errors.NewServiceError("[createAndSpendUTXOsForBatch][%s] the store refused a spend of a parent without a lane position, which strict lane input requires", block.Hash().String(), applyErr)
+		}
+
+		if nets {
+			u.noteNetFailure(block, applyErr)
+		}
+
 		return applyErr
+	}
+
+	// The failure count of the block is NOT cleared here. A later batch of the same block can
+	// still fail, and a retry starts again at the first batch, so a clear per batch would reset
+	// the count on every retry. The count is cleared once the whole block is written: see
+	// clearNetFailures.
+
+	// A record found already written means an earlier attempt or another route wrote this batch.
+	// Full validation also writes the unspendable transactions this list skips, so those that have
+	// a record are restamped too. With none found, the unspendable transactions are not looked up,
+	// and those count as stored without a record.
+	found := make(map[*bt.Tx]struct{})
+
+	if existingCount > 0 && len(unspendableTxs) > 0 {
+		if err := u.collectWrittenUnspendables(ctx, unspendableTxs, unspendableIdx, func(tx *bt.Tx, subtreeIdx int) {
+			found[tx] = struct{}{}
+			collectExisting(tx, subtreeIdx)
+		}); err != nil {
+			return errors.NewProcessingError("[createAndSpendUTXOsForBatch][%s] failed to look up the records of %d unspendable txs", block.Hash().String(), len(unspendableTxs), err)
+		}
+	}
+
+	unspendableWithoutRecord := make(map[int][]uint64)
+
+	for i, tx := range unspendableTxs {
+		if _, ok := found[tx]; !ok {
+			unspendableWithoutRecord[unspendableIdx[i]] = append(unspendableWithoutRecord[unspendableIdx[i]], unspendableNode[i])
+		}
 	}
 
 	// Update mined info for transactions that already existed. This handles the case where a
 	// previous attempt created UTXOs with a different block ID. Chunked via the shared helper
 	// (issue 936): on a fat-batch retry every tx in the batch already exists, and a single
 	// unchunked SetMinedMulti call would overrun the aerospike client connection pool.
-	if len(existingTxHashes) > 0 {
+	// OnLongestChain: quick validation runs only on the checkpointed chain, and the block is stored
+	// mined, so no setMined run clears the unmined mark full validation's records carry.
+	for subtreeIdx, hashes := range existingTxHashes {
 		minedBlockInfo := utxo.MinedBlockInfo{
-			BlockID:     block.ID,
-			BlockHeight: block.Height,
+			BlockID:        block.ID,
+			BlockHeight:    block.Height,
+			SubtreeIdx:     subtreeIdx,
+			OnLongestChain: true,
 		}
 
-		if err := utxo.SetMinedMultiChunked(ctx, u.logger, u.utxoStore, existingTxHashes, minedBlockInfo,
+		if err := utxo.SetMinedMultiChunked(ctx, u.logger, u.utxoStore, hashes, minedBlockInfo,
 			u.settings.UtxoStore.MaxMinedBatchSize, u.settings.UtxoStore.MaxMinedRoutines); err != nil {
-			return errors.NewProcessingError("[createAndSpendUTXOsForBatch][%s] failed to update mined info for %d existing txs", block.Hash().String(), len(existingTxHashes), err)
+			return errors.NewProcessingError("[createAndSpendUTXOsForBatch][%s] failed to update mined info for %d existing txs in subtree %d", block.Hash().String(), len(hashes), subtreeIdx, err)
+		}
+	}
+
+	u.readBatchLanePositions(ctx, existingTxHashes, unspendableWithoutRecord)
+
+	return nil
+}
+
+// healPassKey marks a context the heal runs its create-and-spend pass under (withHealPass).
+type healPassKey struct{}
+
+// healPass is what withHealPass puts on a context.
+type healPass struct {
+	withoutRecord map[int]*roaring64.Bitmap
+}
+
+// withHealPass makes the create-and-spend pass run under ctx apply its lists in parent order
+// (applyInParentOrder) and create every record, unspendable ones included, except the transactions
+// withoutRecord lists by subtree index and node index: their inputs are spent and no record is
+// created. setMined, which follows the heal, needs a record for every transaction its mined write
+// does not pass over.
+func withHealPass(ctx context.Context, withoutRecord map[int]*roaring64.Bitmap) context.Context {
+	return context.WithValue(ctx, healPassKey{}, &healPass{withoutRecord: withoutRecord})
+}
+
+func isHealPass(ctx context.Context) bool {
+	heal, _ := ctx.Value(healPassKey{}).(*healPass)
+
+	return heal != nil
+}
+
+// healPassSkipsCreate reports whether the heal pass on ctx creates no record for the transaction at
+// node of subtree subtreeIdx.
+func healPassSkipsCreate(ctx context.Context, subtreeIdx int, node uint64) bool {
+	heal, _ := ctx.Value(healPassKey{}).(*healPass)
+	if heal == nil {
+		return false
+	}
+
+	listed := heal.withoutRecord[subtreeIdx]
+
+	return listed != nil && listed.Contains(node)
+}
+
+// applyInParentOrder applies txs, which are in block order, as a run of lists that each hold no
+// parent of their own transactions. Every transaction then gets its spends and its create in one
+// call, so a record never exists before its inputs are spent, at the cost of a store round trip
+// per list. The heal needs that: its block is already stored, so a record whose inputs a kill left
+// unspent would pass setMined and the block would be marked mined over them.
+func (u *BlockValidation) applyInParentOrder(ctx context.Context, block *model.Block, txs []*bt.Tx, txids []chainhash.Hash,
+	subtreeIdxs []int, lockUTXOs, outpointOnly bool, collectExisting func(tx *bt.Tx, subtreeIdx int)) error {
+	start := 0
+	inList := make(map[chainhash.Hash]struct{})
+
+	for i, tx := range txs {
+		for _, in := range tx.Inputs {
+			if _, isParent := inList[*in.PreviousTxIDChainHash()]; !isParent {
+				continue
+			}
+
+			if err := u.applyList(ctx, block, txs[start:i], txids[start:i], subtreeIdxs[start:i], lockUTXOs, outpointOnly, collectExisting); err != nil {
+				return err
+			}
+
+			start = i
+			clear(inList)
+
+			break
+		}
+
+		inList[txids[i]] = struct{}{}
+	}
+
+	return u.applyList(ctx, block, txs[start:], txids[start:], subtreeIdxs[start:], lockUTXOs, outpointOnly, collectExisting)
+}
+
+// collectWrittenUnspendables passes each of txs that has a record to collect, with its subtree
+// index from subtreeIdxs. SetMinedMulti fails on a hash with no record, so the records are looked up
+// first.
+func (u *BlockValidation) collectWrittenUnspendables(ctx context.Context, txs []*bt.Tx, subtreeIdxs []int, collect func(tx *bt.Tx, subtreeIdx int)) error {
+	unresolved := make([]*utxo.UnresolvedMetaData, len(txs))
+	for i, tx := range txs {
+		unresolved[i] = &utxo.UnresolvedMetaData{Hash: *tx.TxIDChainHash(), Idx: i}
+	}
+
+	if err := u.utxoStore.BatchDecorate(ctx, unresolved, fields.BlockIDs); err != nil {
+		return err
+	}
+
+	for _, item := range unresolved {
+		switch {
+		case item.Err == nil:
+			collect(txs[item.Idx], subtreeIdxs[item.Idx])
+		case errors.Is(item.Err, errors.ErrTxNotFound):
+		default:
+			return item.Err
 		}
 	}
 
 	return nil
+}
+
+// readBatchLanePositions reads back, at shadow, the lane positions of a batch's records that the
+// store did not create on this attempt, under one deadline (quickLaneReadTimeout), and records
+// withoutRecord, the node indexes by subtree of the transactions skipped as unspendable that the
+// batch found no record for, as stored without a record. The position the store took for an
+// existing transaction was burned, so its record's own is read. existing holds the unspendable
+// transactions the batch found a record for (collectWrittenUnspendables), so their positions are
+// read with the rest. The others are not read: the batch looks an unspendable transaction up only
+// when it found records already written, as the restamp with the block's ID does, so the rows
+// leave out exactly the records that restamp leaves out.
+func (u *BlockValidation) readBatchLanePositions(ctx context.Context, existing map[int][]*chainhash.Hash, withoutRecord map[int][]uint64) {
+	lanes := quickLanePositionsFrom(ctx)
+	if lanes == nil {
+		return
+	}
+
+	var n int
+
+	for subtreeIdx, nodes := range withoutRecord {
+		lanes.addNoRecord(subtreeIdx, nodes...)
+		n += len(nodes)
+	}
+
+	countQuickLaneRecords(quickLaneWithoutRecord, n)
+
+	if len(existing) == 0 {
+		return
+	}
+
+	laneCtx, cancel := context.WithTimeout(ctx, quickLaneReadTimeout)
+	defer cancel()
+
+	for subtreeIdx, hashes := range existing {
+		u.readExistingLanePositions(laneCtx, lanes, subtreeIdx, hashes)
+	}
+}
+
+// Outcomes of prometheusBlockValidationQuickLaneRecords.
+const (
+	quickLaneReadBack      = "read_back"
+	quickLaneWithoutRecord = "without_record"
+)
+
+// countQuickLaneRecords adds n records to outcome's count.
+func countQuickLaneRecords(outcome string, n int) {
+	if n <= 0 {
+		return
+	}
+
+	initPrometheusMetrics()
+	prometheusBlockValidationQuickLaneRecords.WithLabelValues(outcome).Add(float64(n))
 }
 
 // txApply is one transaction applyTxsWithRetry has to apply.
@@ -2518,26 +2923,21 @@ type txApply struct {
 }
 
 // detachedStoreCallBoundDefault is detachedStoreCallBound when no settings are wired: the
-// settings defaults of utxostore_spendWaitTimeout (30s) and utxostore_spendRollbackTimeout
-// (120s).
-const detachedStoreCallBoundDefault = 150 * time.Second
+// defaults of utxostore_spendWaitTimeout and utxostore_spendRollbackTimeout added.
+const detachedStoreCallBoundDefault = settings.DefaultSpendWaitTimeout + settings.DefaultSpendRollbackTimeout
 
 // detachedStoreCallBound is how long one store call of applyTxsWithRetry may run once it no
 // longer follows its caller's cancellation. The call is a spend-only SpendAndCreate: a batched
 // spend and, when that spend fails part-way, the rollback of the spends that succeeded. So the
-// bound is the spend's own budget (SpendWaitTimeout) plus the rollback's (SpendRollbackTimeout),
-// whose documentation names it the longest a failed or cancelled spend can block its caller.
+// bound is the spend's own budget plus the rollback's, whose documentation names it the longest a
+// failed or cancelled spend can block its caller, each as the stores resolve it: a setting of zero
+// or less takes its default.
 func (u *BlockValidation) detachedStoreCallBound() time.Duration {
 	if u.settings == nil {
 		return detachedStoreCallBoundDefault
 	}
 
-	bound := u.settings.UtxoStore.SpendWaitTimeout + u.settings.UtxoStore.SpendRollbackTimeout
-	if bound <= 0 {
-		return detachedStoreCallBoundDefault
-	}
-
-	return bound
+	return u.settings.UtxoStore.EffectiveSpendWaitTimeout() + u.settings.UtxoStore.EffectiveSpendRollbackTimeout()
 }
 
 // spendRetryBackoffDefault is the pause between spend retry attempts. Matches the
@@ -2709,9 +3109,62 @@ func (u *BlockValidation) spendBatchWithRetry(ctx context.Context, block *model.
 
 	limit := u.settings.UtxoStore.SpendBatcherSize * u.settings.UtxoStore.SpendBatcherConcurrency * 2
 
-	return u.applyTxsWithRetry(ctx, block, "spendBatchWithRetry", items, limit, func(ctx context.Context, item txApply) error {
-		if _, _, err := u.utxoStore.SpendAndCreate(ctx, item.tx, block.Height, utxo.WithSpendOnly(),
-			utxo.WithIgnoreLocked(true), utxo.WithSkipUTXOHashCheck(outpointOnly)); err != nil {
+	opts := []utxo.CreateOption{utxo.WithSpendOnly(), utxo.WithIgnoreLocked(true), utxo.WithSkipUTXOHashCheck(outpointOnly)}
+
+	// Quick validation creates no record for these transactions, so they have no lane position from
+	// it (full validation may have stored one earlier; a spend it already made is repeated here,
+	// and a repeat writes nothing to the slot). At shadow their spends send the checkpoint marker,
+	// which the Lua and native routes write into each parent's slot; the expression route, like
+	// every spend it makes, writes no slot, so its slots stay empty. Quick validation takes only blocks of a
+	// header chain proven against a hardcoded checkpoint (catchup's verifyCheckpointsAgainstHeaders,
+	// legacy sync's header proof), so a block at or below the highest checkpoint here is an ancestor
+	// of it and cannot be reorged, and the pruner's lane rule can take the spender as settled. An
+	// empty slot then still means a spend made without lanes.
+	// A catch-up checkpoint override replaces the hardcoded checkpoints in catch-up's header proof,
+	// so with one set the proof may not cover them, and the spends send no marker.
+	overridden := u.settings.BlockValidation.CatchupCheckpointHash != "" && u.settings.BlockValidation.CatchupCheckpointHeight != 0
+	if u.settings.UtxoStore.LaneMigration.Stamps() && !overridden && model.BelowCheckpoint(u.settings.ChainCfgParams.Checkpoints, block.Height) {
+		opts = append(opts, utxo.WithLanePosition(lane.CheckpointSpender))
+	}
+
+	// A store that spends many transactions in one call gets them all first, in calls of about
+	// groupedSpendChunkSpends spends, so it can send the spends of one parent record together. A
+	// transaction that fails there goes through the per-transaction path below, as on any other
+	// store; a repeat of a spend it made is matched.
+	if multi, ok := utxo.As[utxo.MultiSpender](u.utxoStore); ok && ctx.Err() == nil {
+		items = spendGroupedFirst(ctx, u.logger, u.utxoStore, u.detachedStoreCallBound(), multi, block.Height, items, opts)
+
+		// The grouped call is detached, so a cancel during it is reported here rather than lost
+		// when every spend succeeded.
+		if err := ctx.Err(); err != nil {
+			return errors.NewContextCanceledError("[spendBatchWithRetry][%s] context cancelled during the grouped spend", block.Hash().String(), err)
+		}
+	}
+
+	checks := u.refusedSpendChecksBudget(ctx)
+	defer checks.stop()
+
+	return u.applyTxsWithRetry(ctx, block, "spendBatchWithRetry", items, limit, func(storeCtx context.Context, item txApply) error {
+		spend := func(callCtx context.Context) ([]*utxo.Spend, error) {
+			_, spends, err := u.utxoStore.SpendAndCreate(callCtx, item.tx, block.Height, opts...)
+
+			return spends, err
+		}
+
+		spends, err := spend(storeCtx)
+		// A retry starts a new store call, so not once the block's context is done.
+		// The check runs under the call's check budget, not under the store call's bound, which the
+		// first spend may have used up.
+		if err != nil && u.retryAfterStuckFlags(checks, spends) && ctx.Err() == nil {
+			// The retry gets a store-call bound of its own, since the first spend and the check
+			// may have used up the one storeCtx carries.
+			retryCtx, cancel := context.WithTimeout(context.WithoutCancel(storeCtx), u.detachedStoreCallBound())
+			defer cancel()
+
+			_, err = spend(retryCtx)
+		}
+
+		if err != nil {
 			if errors.IsRetryableError(err) {
 				return err
 			}
@@ -2721,6 +3174,99 @@ func (u *BlockValidation) spendBatchWithRetry(ctx context.Context, block *model.
 
 		return nil
 	})
+}
+
+// groupedSpendChunkSpends is the spend count at which spendGroupedFirst closes a call, the same as
+// an Aerospike SpendMulti part. Whole transactions may carry a call over it.
+var groupedSpendChunkSpends = 1 << 18
+
+// spendGroupedFirst spends the items' transactions through SpendMulti, in calls of about
+// groupedSpendChunkSpends spends, and returns the items whose transaction it failed or never sent.
+// Each call runs under a context detached from ctx with a deadline of bound, as each per-transaction
+// call does; a spend batcher enqueue that blocks does not see that deadline. ctx is checked right
+// before each call, as before each per-transaction call, so a cancel after that check does not stop
+// that call. Under strict lane input an item spending a parent without a lane position is left out
+// of the grouped calls, which check no parent, and returned with the failed ones, so its own
+// spend-only call refuses it.
+func spendGroupedFirst(ctx context.Context, logger ulogger.Logger, store any, bound time.Duration, multi utxo.MultiSpender, height uint32, items []txApply, opts []utxo.CreateOption) []txApply {
+	failed, grouped := strictGroupedSplit(ctx, logger, store, bound, items)
+
+	for start := 0; start < len(grouped); {
+		end, count := start, 0
+		for end < len(grouped) && (end == start || count < groupedSpendChunkSpends) {
+			count += len(grouped[end].tx.Inputs)
+			end++
+		}
+
+		txs := make([]*bt.Tx, end-start)
+		for i, item := range grouped[start:end] {
+			txs[i] = item.tx
+		}
+
+		if ctx.Err() != nil {
+			return append(failed, grouped[start:]...)
+		}
+
+		callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bound)
+		results := multi.SpendMulti(callCtx, txs, height, nil, opts...)
+
+		cancel()
+
+		for i, result := range results {
+			if result.Err != nil {
+				failed = append(failed, grouped[start+i])
+			}
+		}
+
+		start = end
+	}
+
+	return failed
+}
+
+// strictGroupedSplit returns the items whose spends under strict lane input read a parent without a
+// lane position, or whose read failed, and the rest. When the store reads no parent positions
+// before spending, every item is in the rest and nothing is copied.
+func strictGroupedSplit(ctx context.Context, logger ulogger.Logger, store any, bound time.Duration, items []txApply) (failed, grouped []txApply) {
+	if !utxo.StrictSpendReads(store) {
+		return nil, items
+	}
+
+	all := make([]*bt.Tx, len(items))
+	for i, item := range items {
+		all[i] = item.tx
+	}
+
+	readCtx, cancelRead := context.WithTimeout(context.WithoutCancel(ctx), bound)
+	refused := utxo.StrictSpendRefusals(readCtx, store, all)
+
+	cancelRead()
+
+	if len(refused) == 0 {
+		return nil, items
+	}
+
+	// A failed read refuses every transaction it covered; each then reads its own parents.
+	for _, err := range refused {
+		if !utxo.IsLaneParentMissing(err) {
+			logger.Warnf("[spendGroupedFirst] reading the parents' lane positions of %d transactions failed, spending them one at a time: %v", len(refused), err)
+
+			break
+		}
+	}
+
+	grouped = make([]txApply, 0, len(items)-len(refused))
+
+	for i, item := range items {
+		if refused[i] != nil {
+			failed = append(failed, item)
+			continue
+		}
+
+		grouped = append(grouped, item)
+	}
+
+	return failed, grouped
 }
 
 // applyList writes a batch's list through SpendAndCreateMulti. A store fault on the whole call
@@ -2736,7 +3282,7 @@ func (u *BlockValidation) spendBatchWithRetry(ctx context.Context, block *model.
 // as an error. A batch that gives up after repeating names the retryable failure and, when the
 // latest pass also failed a transaction for good, carries that failure as its cause.
 func (u *BlockValidation) applyList(ctx context.Context, block *model.Block, txs []*bt.Tx, txids []chainhash.Hash,
-	subtreeIdxs []int, lockUTXOs, outpointOnly bool, collectExisting func(*bt.Tx)) error {
+	subtreeIdxs []int, lockUTXOs, outpointOnly bool, collectExisting func(tx *bt.Tx, subtreeIdx int)) error {
 	const maxRetries = 10
 
 	if len(txs) == 0 {
@@ -2754,10 +3300,12 @@ func (u *BlockValidation) applyList(ctx context.Context, block *model.Block, txs
 			utxo.WithSubtreeIdxs(subtreeIdxs),
 			utxo.WithTXIDs(txids),
 			utxo.WithBelowCheckpoint(),
+			utxo.WithCheckpointProven(),
 			utxo.WithLocked(lockUTXOs),
 			utxo.WithIgnoreLocked(true),
 			utxo.WithSkipExtendedInputs(outpointOnly),
 			utxo.WithSkipUTXOHashCheck(outpointOnly),
+			utxo.WithCaller(utxo.CallerBlockValidation),
 		}
 	}
 
@@ -2765,6 +3313,10 @@ func (u *BlockValidation) applyList(ctx context.Context, block *model.Block, txs
 	failed := total + 1 // no pass has failed anything yet, so the first is progress
 
 	var lastErr error
+
+	// stuckChecked records a transaction and a refused parent once a check of that parent counts, so
+	// the parent is not checked again on every pass (retryAfterStuckFlagsOnce says what counts).
+	stuckChecked := make(map[stuckCheck]bool)
 
 	// carried marks, on a retry, the parents withParentsInList put back beside a failed child.
 	// They went through on an earlier pass of this call, so when they come back Existed they
@@ -2788,9 +3340,17 @@ func (u *BlockValidation) applyList(ctx context.Context, block *model.Block, txs
 		return errors.NewProcessingError(format+" (last retryable failure: %v)", append(params, retryable, lastHard)...)
 	}
 
-	for attempt := 0; attempt <= maxRetries; attempt++ {
+	// budget is maxRetries, plus one pass for each clear made on what would have been the last.
+	budget := maxRetries
+
+	// passChecks bounds the stuck-flag checks of one pass together, however many transactions the
+	// pass refuses.
+	passChecks := u.refusedSpendChecksBudget(ctx)
+	defer func() { passChecks.stop() }()
+
+	for attempt := 0; attempt <= budget; attempt++ {
 		if attempt > 0 {
-			u.logger.Infof("[applyList][%s] retry %d/%d of %d of a list of %d transactions: %v", block.Hash().String(), attempt, maxRetries, len(txs), total, lastErr)
+			u.logger.Infof("[applyList][%s] retry %d/%d of %d of a list of %d transactions: %v", block.Hash().String(), attempt, budget, len(txs), total, lastErr)
 			sleepUnlessDone(ctx, backoff)
 		}
 
@@ -2808,15 +3368,33 @@ func (u *BlockValidation) applyList(ctx context.Context, block *model.Block, txs
 			// meets the same outcome and error class it always did: a duplicate comes back as
 			// existing and the duplicate check condemns the block later, a double spend fails
 			// as a spend.
+			if u.netsBelowCheckpoint(block, outpointOnly) {
+				// Below the checkpoint a netting store writes no spend-journal rows, so a
+				// transaction-at-a-time write could not accept a repeat of a spend the list
+				// already made. A checkpointed block cannot be malformed; this is a fault.
+				return errors.NewProcessingError("[applyList][%s] the store refused a list of %d transactions of a block below the checkpoint, which a checkpointed block cannot cause", block.Hash().String(), len(txs), err)
+			}
+
 			u.logger.Warnf("[applyList][%s] the store refused the list of %d transactions, applying them one at a time: %v", block.Hash().String(), len(txs), err)
 
 			return u.applyOneByOne(ctx, block, txs, subtreeIdxs, lockUTXOs, outpointOnly, collectExisting)
+		case utxo.IsLaneParentMissing(err):
+			// A strict lane refusal of the whole list: a repeat meets the same refusal.
+			return err
 		case err != nil:
 			lastErr = err
 			continue
 		case len(results) != len(txs):
 			return errors.NewProcessingError("[applyList][%s] SpendAndCreateMulti returned %d results for %d transactions", block.Hash().String(), len(results), len(txs))
 		}
+
+		// At shadow, the positions of the records this pass created, for the block's rows. A
+		// pass that fails part-way still created those records, and a later pass reports them
+		// existing without collecting them again (carried) or reads them back (collectExisting).
+		quickLanePositionsFrom(ctx).addCreated(results, subtreeIdxs)
+
+		passChecks.stop()
+		passChecks = u.refusedSpendChecksBudget(ctx)
 
 		// A retryable failure keeps its transaction for the next pass, and so does every
 		// transaction the store failed or skipped beside it, including the children it failed
@@ -2825,18 +3403,33 @@ func (u *BlockValidation) applyList(ctx context.Context, block *model.Block, txs
 		var (
 			retryable, hard, passHard error
 			retry                     []int
+			// cleared is whether this pass cleared a refused parent's stuck flag, which earns its
+			// transaction one more pass even when no fewer transactions failed.
+			cleared bool
+			// stuckFree is this pass's answer for each refused parent checked, so the other children
+			// refused on it in the same pass reuse the answer instead of reading the parent again.
+			stuckFree = make(map[chainhash.Hash]bool)
 		)
 
 		for i, r := range results {
 			switch {
 			case r.Status == utxo.MultiTxExisted:
 				if carried == nil || !carried[i] {
-					collectExisting(txs[i])
+					collectExisting(txs[i], subtreeIdxs[i])
 				}
 
 				continue
 			case r.Status == utxo.MultiTxCreated:
 				continue
+			case utxo.IsLaneParentMissing(r.Err):
+				// A strict lane refusal: the store wrote nothing of it, and a repeat meets it again.
+				return errors.NewProcessingError("[applyList][%s] transaction %s could not be applied (status %d)", block.Hash().String(), txids[i].String(), r.Status, r.Err)
+			case r.Status == utxo.MultiTxFailed && u.retryAfterStuckFlagsOnce(passChecks, stuckChecked, stuckFree, txids[i], r.Spends):
+				// A parent's stuck flag was cleared, so the transaction gets one more pass. Checked
+				// before the retryable case, since a storage error on another input puts a retryable
+				// code in the same error.
+				retryable = r.Err
+				cleared = true
 			case r.Err != nil && errors.IsRetryableError(r.Err):
 				retryable = r.Err
 			default:
@@ -2869,8 +3462,14 @@ func (u *BlockValidation) applyList(ctx context.Context, block *model.Block, txs
 			return nil
 		}
 
-		if len(retry) >= failed {
+		if len(retry) >= failed && !cleared {
 			return giveUp("[applyList][%s] %d of %d transactions failed again with no progress, giving up", retryable, block.Hash().String(), len(retry), total)
+		}
+
+		// A clear on the last pass still earns its pass. Each pair of a transaction and a parent
+		// it was refused on clears at most once, so this adds at most one pass per pair.
+		if cleared && attempt == budget {
+			budget++
 		}
 
 		failed = len(retry)
@@ -2896,7 +3495,7 @@ func (u *BlockValidation) applyList(ctx context.Context, block *model.Block, txs
 		txs, txids, subtreeIdxs, carried = nextTxs, nextTxIDs, nextIdxs, nextCarried
 	}
 
-	return giveUp("[applyList][%s] %d of a list of %d transactions still failing after %d retries", lastErr, block.Hash().String(), len(txs), total, maxRetries)
+	return giveUp("[applyList][%s] %d of a list of %d transactions still failing after %d retries", lastErr, block.Hash().String(), len(txs), total, budget)
 }
 
 // withParentsInList returns the positions in failed, with the position of every parent in the
@@ -2938,7 +3537,7 @@ func withParentsInList(txs []*bt.Tx, txids []chainhash.Hash, failed []int) []int
 // store refused as malformed. A transaction that already exists is collected for the mined-info
 // stamp; any other failure fails the batch with the store's own error class.
 func (u *BlockValidation) applyOneByOne(ctx context.Context, block *model.Block, txs []*bt.Tx, subtreeIdxs []int,
-	lockUTXOs, outpointOnly bool, collectExisting func(*bt.Tx)) error {
+	lockUTXOs, outpointOnly bool, collectExisting func(tx *bt.Tx, subtreeIdx int)) error {
 	const maxRetries = 10
 
 	backoff := u.spendRetryBackoff
@@ -2948,11 +3547,34 @@ func (u *BlockValidation) applyOneByOne(ctx context.Context, block *model.Block,
 
 	storeCallBound := u.detachedStoreCallBound()
 
+	checks := u.refusedSpendChecksBudget(ctx)
+	defer checks.stop()
+
 	for i, tx := range txs {
-		var err error
+		var (
+			err     error
+			created *meta.Data
+			spends  []*utxo.Spend
+		)
 
 		// A transient store error is retried, as the per-transaction waves retried it; a
 		// repeat of the same transaction is accepted as the same spends and create.
+		// A call, once started, runs to its end, as on the list and the spend path: a combined
+		// call cancelled between its spend and its create would leave the create's outcome unknown.
+		apply := func() {
+			callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), storeCallBound)
+			defer cancel()
+
+			created, spends, err = u.utxoStore.SpendAndCreate(callCtx, tx, block.Height,
+				utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: block.ID, BlockHeight: block.Height, SubtreeIdx: subtreeIdxs[i]}),
+				utxo.WithCheckpointProven(),
+				utxo.WithLocked(lockUTXOs),
+				utxo.WithIgnoreLocked(true),
+				utxo.WithSkipExtendedInputs(outpointOnly),
+				utxo.WithSkipUTXOHashCheck(outpointOnly),
+				utxo.WithCaller(utxo.CallerBlockValidation))
+		}
+
 		for attempt := 0; attempt <= maxRetries; attempt++ {
 			if attempt > 0 {
 				sleepUnlessDone(ctx, backoff)
@@ -2962,28 +3584,28 @@ func (u *BlockValidation) applyOneByOne(ctx context.Context, block *model.Block,
 				return errors.NewContextCanceledError("[applyOneByOne][%s] context cancelled", block.Hash().String(), ctx.Err())
 			}
 
-			// A call, once started, runs to its end, as on the list and the spend path: a
-			// combined call cancelled between its spend and its create would leave the
-			// create's outcome unknown.
-			callCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), storeCallBound)
-			_, _, err = u.utxoStore.SpendAndCreate(callCtx, tx, block.Height,
-				utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: block.ID, BlockHeight: block.Height, SubtreeIdx: subtreeIdxs[i]}),
-				utxo.WithLocked(lockUTXOs),
-				utxo.WithIgnoreLocked(true),
-				utxo.WithSkipExtendedInputs(outpointOnly),
-				utxo.WithSkipUTXOHashCheck(outpointOnly))
-
-			cancel()
+			apply()
 
 			if err == nil || !errors.IsRetryableError(err) {
 				break
 			}
 		}
 
+		// A spend refused for a parent's stuck flag gets one more call once the flag is cleared.
+		if err != nil && !errors.Is(err, errors.ErrTxExists) && u.retryAfterStuckFlags(checks, spends) && ctx.Err() == nil {
+			apply()
+		}
+
 		switch {
 		case err == nil:
+			position := lane.None
+			if created != nil {
+				position = created.LanePosition
+			}
+
+			quickLanePositionsFrom(ctx).add(subtreeIdxs[i], position)
 		case errors.Is(err, errors.ErrTxExists):
-			collectExisting(tx)
+			collectExisting(tx, subtreeIdxs[i])
 		default:
 			return errors.NewProcessingError("[applyOneByOne][%s] failed to apply tx %s", block.Hash().String(), tx.TxIDChainHash().String(), err)
 		}
@@ -3015,7 +3637,7 @@ func sleepUnlessDone(ctx context.Context, d time.Duration) {
 //
 // Returns:
 //   - error: If file writing fails
-func (u *BlockValidation) writeSubtreeFilesForBatch(ctx context.Context, block *model.Block, batch *SubtreeProcessingBatch) error {
+func (u *BlockValidation) writeSubtreeFilesForBatch(ctx context.Context, block *model.Block, batch *SubtreeProcessingBatch, freshness *subtreeFreshness) error {
 	writeG, writeCtx := errgroup.WithContext(ctx)
 	util.SafeSetLimit(u.logger, writeG, u.settings.BlockValidation.SubtreeBatchWriteConcurrency)
 
@@ -3033,6 +3655,13 @@ func (u *BlockValidation) writeSubtreeFilesForBatch(ctx context.Context, block *
 		// holding for the merkle check.
 		carriedFullSubtree := batch.fullSubtrees[localIdx]
 		batch.fullSubtrees[localIdx] = nil
+
+		// No carried blob means no .subtree file existed when the batch was read, so this
+		// attempt writes it. Marked before the write, as the async route does: a write that
+		// never lands leaves nothing on disk, and the cleanup tolerates ErrNotFound.
+		if carriedFullSubtree == nil {
+			freshness.markFresh(subtreeHash, fileformat.FileTypeSubtree)
+		}
 
 		writeG.Go(func() (err error) {
 			defer recoverChildPanic(u.logger, recoveredPanicPathBlockValidation, &err, nil, "[writeSubtreeFilesForBatch][%s] subtree %d", block.Hash().String(), globalIdx)
@@ -3396,4 +4025,265 @@ func (u *BlockValidation) extendBatch(
 	}
 
 	return nil
+}
+
+// netsBelowCheckpoint reports whether this block's UTXO writes go to a store that nets a
+// below-checkpoint list itself and writes no spend-journal rows there (utxoset). It holds on the
+// outpoint-only fast path, which is already limited to blocks at or below the highest hardcoded
+// checkpoint. It does not depend on the UTXO lock: with blockvalidation_quick_validate_skip_utxo_lock
+// off the store still nets the list, writing its coins locked, and quick validation unlocks them
+// after the block commits. The lists must then be the same fixed ranges on every attempt, and a
+// block must stay on quick validation, exactly as with the lock skipped.
+func (u *BlockValidation) netsBelowCheckpoint(_ *model.Block, outpointOnly bool) bool {
+	return outpointOnly && utxo.NetsBelowCheckpoint(u.utxoStore)
+}
+
+// defaultNetRange is the default of blockvalidation_quick_validate_net_range.
+const defaultNetRange = 65536
+
+// netRange is the number of transaction positions in one list handed to a netting store: the
+// setting when it is a positive power of two, the default otherwise.
+func (u *BlockValidation) netRange() int {
+	r := u.settings.BlockValidation.QuickValidateNetRange
+	if r <= 0 || !subtreepkg.IsPowerOfTwo(r) {
+		return defaultNetRange
+	}
+
+	return r
+}
+
+// netSubtreeSize is the capacity of a block's subtrees, which is the same for every subtree of
+// the block and a power of two. Every subtree but the last is full, so the capacity is the
+// smallest power of two at or above the average subtree size. A block of one subtree returns 0:
+// its positions need no subtree size.
+func netSubtreeSize(block *model.Block) int {
+	k := len(block.Subtrees)
+	if k <= 1 {
+		return 0
+	}
+
+	avg := int((block.TransactionCount + uint64(k) - 1) / uint64(k)) //nolint:gosec // a block's transaction count fits int
+
+	return subtreepkg.CeilPowerOfTwo(avg)
+}
+
+// checkNetSubtreeShape checks the premise of the position arithmetic: every subtree of the block
+// but the last holds exactly the subtree capacity. inBatch is the number of the subtree's
+// transactions in the batch, which leaves out the coinbase of subtree 0.
+func checkNetSubtreeShape(block *model.Block, idx, inBatch, size int) error {
+	if size == 0 {
+		return nil
+	}
+
+	n := inBatch
+	if idx == 0 {
+		n++
+	}
+
+	last := idx == len(block.Subtrees)-1
+	if n == size || (last && n <= size) {
+		return nil
+	}
+
+	return errors.NewProcessingError("[createAndSpendUTXOsForBatch][%s] subtree %d holds %d transactions, not the block's subtree size %d; the fixed position ranges cannot be computed",
+		block.Hash().String(), idx, n, size)
+}
+
+// quickSubtreeBatchSize is how many subtrees quick validation reads and writes as one batch. For
+// a netting store below the checkpoint it is cut to whole position ranges, so a range never spans
+// two batches: netRange / subtree size subtrees, or one subtree when a subtree is a range or
+// larger. Otherwise it is the setting.
+func (u *BlockValidation) quickSubtreeBatchSize(block *model.Block, outpointOnly bool) int {
+	if !u.netsBelowCheckpoint(block, outpointOnly) {
+		return u.settings.BlockValidation.SubtreeBatchSize
+	}
+
+	size := netSubtreeSize(block)
+	if size == 0 || size >= u.netRange() {
+		return 1
+	}
+
+	return u.netRange() / size
+}
+
+// netFailureLimit is how many failed UTXO writes of one block below the checkpoint, on a netting
+// store, are taken as transient before each further failure is reported as needing an operator.
+const netFailureLimit = 10
+
+// noteNetFailure counts a failed UTXO write of a block that a netting store applies below the
+// checkpoint, and reports a block that keeps failing. Such a block has no other way to be written:
+// normal validation and a transaction-at-a-time write both need spend-journal rows the store did
+// not write. So a fault that repeats every time is a stop, and it says so.
+func (u *BlockValidation) noteNetFailure(block *model.Block, err error) {
+	// One counter per block, made once and then only added to, so two batches of the same
+	// block that fail at the same time both count.
+	v, _ := u.netFailures.LoadOrStore(*block.Hash(), new(atomic.Int64))
+	n := v.(*atomic.Int64).Add(1)
+
+	if n >= netFailureLimit {
+		u.logger.Errorf("[createAndSpendUTXOsForBatch][%s] block %d below the checkpoint has failed its UTXO write %d times; it cannot be applied another way, and an operator must look at it: %v",
+			block.Hash().String(), block.Height, n, err)
+	}
+}
+
+// netFailureCount is how many failed UTXO writes of the block noteNetFailure has counted since
+// the block was last written in full.
+func (u *BlockValidation) netFailureCount(hash chainhash.Hash) int64 {
+	if v, ok := u.netFailures.Load(hash); ok {
+		return v.(*atomic.Int64).Load()
+	}
+
+	return 0
+}
+
+// clearNetFailures forgets the failure count of a block once all its subtrees are written. It
+// runs per block, not per batch: see createAndSpendUTXOsForBatch.
+func (u *BlockValidation) clearNetFailures(block *model.Block) {
+	u.netFailures.Delete(*block.Hash())
+}
+
+// mustStayOnQuickValidation reports whether this block may only be validated through quick
+// validation: a netting store below the checkpoint wrote it, or may have written part of it,
+// without spend-journal rows, and normal validation or a transaction-at-a-time write would read
+// those rows. Callers return an error instead of falling through.
+func (u *BlockValidation) mustStayOnQuickValidation(block *model.Block) bool {
+	return u.mustStayOnQuickValidationAt(block.Height)
+}
+
+// mustStayOnQuickValidationAt is mustStayOnQuickValidation for a block at height. It reads
+// model.NettedRouteAt, the same definition the startup checks in model/netted_route_settings.go
+// read, so the runtime refusal and the startup refusal cannot drift apart.
+func (u *BlockValidation) mustStayOnQuickValidationAt(height uint32) bool {
+	return model.NettedRouteAt(u.settings, u.utxoStore, height)
+}
+
+// refusedSpendCheck is the stuck-flag check for a block's spend the store refused. Block validation
+// spends with IgnoreLocked, so only TX_CREATING reaches it, and only Aerospike returns it
+// (utxo.NewRefusedSpendCheck says what each lane migration step does).
+func (u *BlockValidation) refusedSpendCheck() utxo.RefusedSpendCheck {
+	if u.settings == nil {
+		return utxo.RefusedSpendCheck{}
+	}
+
+	check := utxo.NewRefusedSpendCheck(u.utxoStore, u.settings.UtxoStore.LaneMigration, u.blockchainClient, lanereader.Current(), utxo.CallerBlockValidation.String())
+	if u.stuckFlagJudge != nil && check.Active() {
+		check.Judge = u.stuckFlagJudge
+	}
+
+	check.Timeout = u.stuckFlagCheckTimeout
+
+	return check
+}
+
+// refusedSpendChecksBudget bounds a site's stuck-flag checks together by one check's bound, so a
+// block with many refused transactions waits on its checks for that long at most, per call or pass.
+// The bound starts at the first check, so the spends before it do not use it up. A check started
+// after it has passed stops at once, and its transaction keeps its error.
+func (u *BlockValidation) refusedSpendChecksBudget(ctx context.Context) *refusedSpendChecks {
+	bound := u.stuckFlagCheckTimeout
+	if bound <= 0 {
+		bound = utxo.RefusedSpendCheckTimeout
+	}
+
+	return &refusedSpendChecks{parent: ctx, bound: bound}
+}
+
+// refusedSpendChecks is the shared budget refusedSpendChecksBudget returns.
+type refusedSpendChecks struct {
+	once   sync.Once
+	parent context.Context
+	bound  time.Duration
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+// context returns the budget's context, starting its bound on the first call.
+func (c *refusedSpendChecks) context() context.Context {
+	c.once.Do(func() { c.ctx, c.cancel = context.WithTimeout(c.parent, c.bound) })
+
+	return c.ctx
+}
+
+// stop releases the budget's timer, if a check started it.
+func (c *refusedSpendChecks) stop() {
+	c.once.Do(func() {})
+
+	if c.cancel != nil {
+		c.cancel()
+	}
+}
+
+// retryAfterStuckFlags checks the parents of the spends the store refused for a stuck flag, and
+// reports whether the spend should be tried once more: only at lanes, after every refused parent was
+// cleared or found already clear. At shadow and rows the check clears nothing and it reports false.
+func (u *BlockValidation) retryAfterStuckFlags(checks *refusedSpendChecks, spends []*utxo.Spend) bool {
+	parents := utxo.RefusedSpendParents(spends)
+	if len(parents) == 0 {
+		return false
+	}
+
+	return u.refusedSpendCheck().Check(checks.context(), u.logger, parents)
+}
+
+// stuckCheck is one refused parent of one transaction of a list.
+type stuckCheck struct {
+	tx, parent chainhash.Hash
+}
+
+// retryAfterStuckFlagsOnce is retryAfterStuckFlags for a transaction of a list. A parent the
+// transaction's spends were refused on is checked on each pass that names it until a check counts:
+// at lanes one that leaves it free, cleared or found already clear, which earns a pass, so the passes
+// this earns are bounded; at shadow and rows the first, so each parent is counted once. A check that
+// leaves it stuck at lanes runs again, since a creation lock held at the first check may have expired
+// by the next pass.
+func (u *BlockValidation) retryAfterStuckFlagsOnce(checks *refusedSpendChecks, checked map[stuckCheck]bool, passFree map[chainhash.Hash]bool, txid chainhash.Hash, spends []*utxo.Spend) bool {
+	check := u.refusedSpendCheck()
+
+	var (
+		unchecked bool
+		toCheck   []chainhash.Hash
+		retry     = check.Clears()
+	)
+
+	// note records a parent's answer for this transaction: at lanes a parent left free is checked
+	// for it, at shadow and rows any parent the check reached is.
+	note := func(parent chainhash.Hash, free bool) {
+		if free || !check.Clears() {
+			checked[stuckCheck{tx: txid, parent: parent}] = true
+		}
+
+		retry = retry && free
+	}
+
+	for _, parent := range utxo.RefusedSpendParents(spends) {
+		if checked[stuckCheck{tx: txid, parent: parent}] {
+			continue
+		}
+
+		unchecked = true
+
+		if free, answered := passFree[parent]; answered {
+			note(parent, free)
+		} else {
+			toCheck = append(toCheck, parent)
+		}
+	}
+
+	if !unchecked {
+		return false
+	}
+
+	if len(toCheck) > 0 {
+		free, reached := check.CheckEach(checks.context(), u.logger, toCheck)
+		for i, parent := range toCheck[:reached] {
+			passFree[parent] = free[i]
+			note(parent, free[i])
+		}
+
+		if reached < len(toCheck) {
+			retry = false
+		}
+	}
+
+	return retry
 }

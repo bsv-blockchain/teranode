@@ -37,6 +37,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/blob/file"
 	"github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/usql"
 )
 
@@ -215,7 +216,8 @@ type Store interface {
 	// If the block's hash is already stored, an id passed with options.WithID is
 	// not checked and StoreBlock returns ErrBlockExists. Otherwise the id must not
 	// be one another stored block has, and must be the one AssignBlockID reserved
-	// for the block's hash. If the reservation is gone (swept by age), the id must
+	// for the block's hash. If the reservation is gone (a rewind, an id-order drop, or an
+	// older build's age sweep), the id must
 	// not be reserved for another hash and must already have been issued by the id
 	// sequence. Otherwise StoreBlock returns a StorageError and writes no row.
 	// Returns: Block ID, height, and any error encountered
@@ -226,6 +228,13 @@ type Store interface {
 	//   - ctx: Context for the operation
 	// Returns: BlockHeader, BlockHeaderMeta, and any error encountered
 	GetBestBlockHeader(ctx context.Context) (*model.BlockHeader, *model.BlockHeaderMeta, error)
+
+	// GetBestBlockHeaderUncached is GetBestBlockHeader with the response cache left out on both
+	// sides: it neither reads the cache nor fills it, and the meta carries the block id. A block
+	// store clears the cache only after its own commit, so the cached call can be one block
+	// stale. The pruner's stamp reads the tip between every store call of a drain and writes
+	// the height into a permanent completion record, so it takes this call.
+	GetBestBlockHeaderUncached(ctx context.Context) (*model.BlockHeader, *model.BlockHeaderMeta, error)
 
 	// GetBlockHeader retrieves a block header by its hash.
 	// Parameters:
@@ -242,21 +251,16 @@ type Store interface {
 	// Returns: Slice of BlockHeaders, slice of BlockHeaderMetas, and any error encountered
 	GetBlockHeaders(ctx context.Context, blockHash *chainhash.Hash, numberOfHeaders uint64) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error)
 
-	// GetBlockHeadersFromTill retrieves block headers between two blocks.
-	// Parameters:
-	//   - ctx: Context for the operation
-	//   - blockHashFrom: Starting block hash
-	//   - blockHashTill: Ending block hash
-	// Returns: Slice of BlockHeaders, slice of BlockHeaderMetas, and any error encountered
-	GetBlockHeadersFromTill(ctx context.Context, blockHashFrom *chainhash.Hash, blockHashTill *chainhash.Hash) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error)
-
-	// GetForkedBlockHeaders retrieves headers of forked blocks.
+	// GetBlockHeadersByParentLinks retrieves up to numberOfHeaders headers by walking parent links
+	// back from blockHash, newest first. Unlike GetBlockHeaders it never selects rows by the
+	// on_main_chain flag and never consults or fills a cache, so a stale flag cannot change its
+	// answer and a caller that proves the result by hash linkage proves the chain itself.
 	// Parameters:
 	//   - ctx: Context for the operation
 	//   - blockHash: Starting block hash
 	//   - numberOfHeaders: Number of headers to retrieve
 	// Returns: Slice of BlockHeaders, slice of BlockHeaderMetas, and any error encountered
-	GetForkedBlockHeaders(ctx context.Context, blockHash *chainhash.Hash, numberOfHeaders uint64) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error)
+	GetBlockHeadersByParentLinks(ctx context.Context, blockHash *chainhash.Hash, numberOfHeaders uint64) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error)
 
 	// GetBlockHeadersFromHeight retrieves block headers starting from a specific height.
 	// Parameters:
@@ -267,7 +271,7 @@ type Store interface {
 	GetBlockHeadersFromHeight(ctx context.Context, height, limit uint32) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error)
 
 	// BlocksBetterThan returns the valid blocks that sort better than after in the order the
-	// best tip is picked by (chain_work DESC, peer_id ASC, id ASC), worst first. When from is not
+	// best tip is picked by (chain_work DESC, id ASC), worst first. When from is not
 	// nil it also returns the valid blocks that sort better than or level with from.
 	// Parameters:
 	//   - ctx: Context for the operation
@@ -386,12 +390,15 @@ type Store interface {
 	SetState(ctx context.Context, key string, data []byte) error
 	GetBlockIsMined(ctx context.Context, blockHash *chainhash.Hash) (bool, error)
 
-	// SetBlockMinedSet marks a block as mined.
+	// SetBlockMinedSet marks a block as mined. With a non-nil expectedGeneration the
+	// write only lands while the block's mined_set generation still equals it.
 	// Parameters:
 	//   - ctx: Context for the operation
 	//   - blockHash: Hash of the block to mark
-	// Returns: Any error encountered
-	SetBlockMinedSet(ctx context.Context, blockHash *chainhash.Hash) error
+	//   - expectedGeneration: BlockHeaderMeta.MinedSetGeneration when the caller's tagging
+	//     run started, or nil for the unconditional write older callers expect
+	// Returns: errors.ErrStateError if the generation has moved, else any error encountered
+	SetBlockMinedSet(ctx context.Context, blockHash *chainhash.Hash, expectedGeneration *uint64) error
 
 	// ClearBlockMinedSet resets the mined_set flag to false for a block,
 	// triggering background job processing to update transaction states.
@@ -421,14 +428,6 @@ type Store interface {
 	//   - ctx: Context for the operation
 	// Returns: Slice of blocks with unprocessed subtrees and any error encountered
 	GetBlocksSubtreesNotSet(ctx context.Context) ([]*model.Block, error)
-
-	// GetBlocksByTime retrieves blocks within a specified time range.
-	// Parameters:
-	//   - ctx: Context for the operation
-	//   - fromTime: Start time
-	//   - toTime: End time
-	// Returns: Slice of block data and any error encountered
-	GetBlocksByTime(ctx context.Context, fromTime, toTime time.Time) ([][]byte, error)
 
 	// CheckBlockIsInCurrentChain checks if blocks are in the current chain.
 	// Parameters:
@@ -467,6 +466,96 @@ type Store interface {
 	//   - state: State to set
 	// Returns: Any error encountered
 	SetFSMState(ctx context.Context, state string) error
+
+	// OpenLaneLease closes stale leases, then opens a lease on a free lane with its first grant.
+	// lapsed is how many stale leases it closed first. See SQL.OpenLaneLease for the lane choice
+	// rule an implementation must follow.
+	OpenLaneLease(ctx context.Context, req options.LaneLeaseOpen) (id lane.LeaseID, grant lane.Grant, lapsed int, err error)
+
+	// RenewLaneLease renews a lease and, if asked, records its next grant. recorded is true when this
+	// call wrote the grant, and false when it repeats one an earlier call wrote and whose reply was
+	// lost. closed reports a lease that is closed or no longer the lane's current one; nothing is
+	// written for it.
+	RenewLaneLease(ctx context.Context, req options.LaneLeaseRenew) (grant lane.Grant, granted, recorded, closed bool, err error)
+
+	// ReleaseLaneLease closes a lease cleanly. alreadyClosed reports a lease closed before.
+	ReleaseLaneLease(ctx context.Context, req options.LaneLeaseRelease) (alreadyClosed bool, err error)
+
+	// CloseStaleLaneLeases closes, as lapsed, every open lease not renewed for closeAfter on the
+	// database clock, and returns how many it closed.
+	CloseStaleLaneLeases(ctx context.Context, closeAfter time.Duration) (int, error)
+
+	// InsertLaneMapRows records the map rows of one block, insert-only: a retry with rows that say
+	// the same thing writes nothing, and rows that differ from those stored fail.
+	InsertLaneMapRows(ctx context.Context, blockID uint32, rows []lane.MapRow) error
+
+	// LaneMapRows returns one block's map rows, checked, by lane and first position.
+	LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, error)
+
+	// LaneMapRowsEndingAbove returns every map row of a lane whose last position is above the
+	// position above, from every stored block at maxHeight or below.
+	LaneMapRowsEndingAbove(ctx context.Context, laneNum uint8, above uint64, maxHeight uint32) ([]lane.BlockMapRow, error)
+
+	// LaneHasRowsAtOrBelow reports whether a lane has any map row of a stored block at maxHeight or
+	// below.
+	LaneHasRowsAtOrBelow(ctx context.Context, laneNum uint8, maxHeight uint32) (bool, error)
+
+	// InsertLaneFloors records the floors computed at one anchor block, insert-only by lane and
+	// anchor: a floor that says what is stored writes nothing, and one that differs fails. lateRows
+	// is LaneLateRows as read before the floors were computed; a different count now refuses them.
+	InsertLaneFloors(ctx context.Context, anchorBlockID uint32, lateRows uint64, floors []lane.Floor) error
+
+	// LaneLateRows returns how many lane map row inserts so far were late: for a block at least 100
+	// below the highest stored block. Such an insert deletes the floors above its block.
+	LaneLateRows(ctx context.Context) (uint64, error)
+
+	// LaneFloorAnchors returns the lane and anchor of every floor whose anchor block is stored at
+	// minAnchorHeight or above, without the floors, by lane and newest anchor first.
+	LaneFloorAnchors(ctx context.Context, minAnchorHeight uint32) ([]lane.FloorAnchor, error)
+
+	// LaneFloor returns a lane's floor at an anchor block, with its anchor; nil when none is stored
+	// or its anchor block is not stored.
+	LaneFloor(ctx context.Context, laneNum uint8, anchorBlockID uint32) (*lane.StoredFloor, error)
+
+	// NewestLaneFloors returns each lane's newest floor anchored below belowHeight, with its anchor,
+	// in one read: where a floor calculation starts when each is on its anchor's chain.
+	NewestLaneFloors(ctx context.Context, belowHeight uint32) ([]lane.StoredFloor, error)
+
+	// LaneMapRowsEndingAboveFloors returns what LaneMapRowsEndingAbove returns for each of several
+	// lanes, in one read, by lane.
+	LaneMapRowsEndingAboveFloors(ctx context.Context, bounds []lane.RowsAbove) ([]lane.BlockMapRow, error)
+
+	// LaneCap returns where block assembly's restart window starts for a reload against target with
+	// the cap at height (lane.Cap): the cap time, each lane's cap grant chosen by it (a seed's grant,
+	// lane.SeedHolderPrefix, is never read), the lanes whose hand-outs could not be read, and where
+	// utxoset's scan starts. A nil target leaves the scan at height.
+	LaneCap(ctx context.Context, target *chainhash.Hash, height uint32) (*lane.Cap, error)
+
+	// LaneGrantAtOrAbove returns one grant handed out at or above height, in any lane, or false
+	// when there is none. It returns at most one, but may read every hand-out to find none.
+	LaneGrantAtOrAbove(ctx context.Context, height uint32) (lane.CapGrant, bool, error)
+
+	// InsertLaneConversionSegment records a historical conversion segment, insert-only. A new
+	// segment appends: its ID and first position are above every recorded segment's.
+	InsertLaneConversionSegment(ctx context.Context, seg lane.ConversionSegment) error
+
+	// LaneConversionSegments returns every recorded conversion segment by ID.
+	LaneConversionSegments(ctx context.Context) ([]lane.ConversionSegment, error)
+
+	// InsertLaneConversionBlocks appends to a segment's prefix block list; a resumed conversion
+	// repeats blocks already recorded, which must match.
+	InsertLaneConversionBlocks(ctx context.Context, segment uint32, blocks []lane.ConversionBlock) error
+
+	// LaneConversionBlocks returns a segment's recorded prefix blocks in order.
+	LaneConversionBlocks(ctx context.Context, segment uint32) ([]lane.ConversionBlock, error)
+
+	// CompleteLaneConversionSegment records that a segment passed every audit. It requires the
+	// segment's complete block list.
+	CompleteLaneConversionSegment(ctx context.Context, segment uint32, auditDigest chainhash.Hash) error
+
+	// LaneConversionComplete reports whether a segment is complete. A segment that was never
+	// recorded is an error, not false, so a wrong segment ID cannot read as "not yet complete".
+	LaneConversionComplete(ctx context.Context, segment uint32) (bool, error)
 
 	// LocateBlockHeaders retrieves block headers using a locator and stop hash.
 	// Legacy endpoint.

@@ -1,0 +1,19 @@
+diff --git a/services/blockassembly/subtreeprocessor/reorg_fast_path.go b/services/blockassembly/subtreeprocessor/reorg_fast_path.go
+index c5d9aaf43..7275f3572 100644
+--- a/services/blockassembly/subtreeprocessor/reorg_fast_path.go
++++ b/services/blockassembly/subtreeprocessor/reorg_fast_path.go
+@@ -674,13 +674,13 @@ func (stp *SubtreeProcessor) copySurvivors(plan *fastReorgPlan, workers int) []s
+ 			for i, node := range st.Nodes {
+ 				switch f := plan.flags[idx][i]; {
+ 				case f == 0:
+ 					kept[pos] = node
+ 					pos++
+ 				case f&fastFlagRemoveMap != 0:
+-					_ = stp.removeMap.Delete(node.Hash)
++					// mutant: the removeMap entry stays
+ 				}
+ 			}
+ 
+ 			return nil
+ 		})
+ 	}

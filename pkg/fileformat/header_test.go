@@ -196,6 +196,28 @@ func TestHeader_Read_UnknownMagic(t *testing.T) {
 	assert.Contains(t, err.Error(), "expected to read 8 bytes")
 }
 
+// TestHeader_UnknownMagicIsWrapped pins that both header readers wrap ErrUnknownMagic, which
+// the blob stores use to tell a corrupt header from a failed read.
+func TestHeader_UnknownMagicIsWrapped(t *testing.T) {
+	var header Header
+
+	err := header.Read(bytes.NewReader([]byte("NOTMAGIC")))
+	require.ErrorIs(t, err, ErrUnknownMagic)
+	require.Contains(t, err.Error(), "unknown magic")
+
+	_, err = ReadHeaderFromBytes([]byte("NOTMAGIC"))
+	require.ErrorIs(t, err, ErrUnknownMagic)
+
+	// A short input is a different fault: there are not enough bytes to hold any magic.
+	_, err = ReadHeaderFromBytes([]byte("abc"))
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrUnknownMagic)
+
+	err = header.Read(bytes.NewReader([]byte("abc")))
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrUnknownMagic)
+}
+
 // TestHeader_Read_BackwardCompatibility tests Read with trailing nulls
 func TestHeader_Read_BackwardCompatibility(t *testing.T) {
 	var header Header
@@ -235,6 +257,36 @@ func TestReadHeaderFromBytes(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, originalHeader.magic, readHeader.magic)
 	assert.Equal(t, FileTypeTx, readHeader.FileType())
+}
+
+// A 2.0 transaction or outputs file reads back as its file type and says it carries an output
+// index; a 1.0 file and every other type do not, and only those two types have a 2.0 magic.
+func TestNewHeaderVersion(t *testing.T) {
+	for _, fileType := range []FileType{FileTypeTx, FileTypeOutputs} {
+		v1, err := NewHeaderVersion(fileType, FormatVersionDefault)
+		require.NoError(t, err)
+		require.False(t, v1.HasOutputIndex())
+		require.Equal(t, NewHeader(fileType).Bytes(), v1.Bytes())
+
+		v2, err := NewHeaderVersion(fileType, FormatVersion2)
+		require.NoError(t, err)
+		require.True(t, v2.HasOutputIndex())
+		require.Equal(t, "-2.0   ", string(v2.Bytes()[1:]))
+
+		read, err := ReadHeaderFromBytes(v2.Bytes())
+		require.NoError(t, err)
+		require.Equal(t, fileType, read.FileType())
+		require.True(t, read.HasOutputIndex())
+	}
+
+	_, err := NewHeaderVersion(FileTypeSubtree, FormatVersion2)
+	require.Error(t, err)
+
+	_, err = NewHeaderVersion(FileTypeTx, 3)
+	require.Error(t, err)
+
+	_, err = NewHeaderVersion(FileType("unknown"), FormatVersionDefault)
+	require.Error(t, err, "an unknown file type is an error, not NewHeader's panic")
 }
 
 // TestReadHeaderFromBytes_ShortData tests ReadHeaderFromBytes with insufficient data
@@ -384,6 +436,24 @@ func TestFileTypeToMagicMapping(t *testing.T) {
 			assert.Equal(t, expectedMagic, magicBytes)
 		})
 	}
+}
+
+// Every file type has its own magic, and the magic reads back as that type. The UTXO headers
+// type is the one with two magics, its two format versions.
+func TestFileTypeMagicsAreDistinct(t *testing.T) {
+	seen := map[[8]byte]FileType{}
+
+	for fileType, magic := range fileTypeToMagic {
+		other, dup := seen[magic]
+		require.False(t, dup, "%s and %s share a magic", fileType, other)
+
+		seen[magic] = fileType
+		require.Equal(t, fileType, magicToFileType[magic], "%s reads back from its magic", fileType)
+	}
+
+	// The lane bitmaps file's name and magic are on disk beside every subtree.
+	require.Equal(t, "subtreeLaneBitmaps", FileTypeSubtreeLaneBitmaps.String())
+	require.Equal(t, [8]byte{'S', 'L', 'B', '-', '1', '.', '0', ' '}, FileTypeSubtreeLaneBitmaps.ToMagicBytes())
 }
 
 // TestMagicToFileTypeMapping tests the magicToFileType mapping

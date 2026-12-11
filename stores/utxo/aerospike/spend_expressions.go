@@ -3,6 +3,7 @@ package aerospike
 
 import (
 	"context"
+	"encoding/binary"
 	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
@@ -11,6 +12,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 )
 
@@ -32,11 +34,16 @@ type SpendState struct {
 	RecordUtxos int
 	// SpentExtraRecs is the number of spent extra records
 	SpentExtraRecs *int
+	// DAHVersion is the master's deleteAtHeight version after the write
+	DAHVersion dahVersion
+	// LanePosition is the record's own lane position (util/lane), read at shadow; 0 when the record
+	// has none, or the value is not a valid position.
+	LanePosition uint64
 }
 
 // parseSpendState extracts the SpendState from Aerospike bins.
 func (s *Store) parseSpendState(bins aerospike.BinMap) (SpendState, error) {
-	state := SpendState{}
+	state := SpendState{DAHVersion: parseDAHVersion(bins)}
 
 	// Parse blockIDs
 	if blockIDs, ok := bins[fields.BlockIDs.String()]; ok && blockIDs != nil {
@@ -45,6 +52,12 @@ func (s *Store) parseSpendState(bins aerospike.BinMap) (SpendState, error) {
 			state.BlockIDs = s.parseBlockIDsFromSlice(v)
 		case []uint32:
 			state.BlockIDs = v
+		}
+	}
+
+	if p, ok := bins[fields.LanePosition.String()].(int); ok {
+		if position := lane.FromSigned(int64(p)); lane.CheckPosition(position) == nil {
+			state.LanePosition = position
 		}
 	}
 
@@ -250,6 +263,12 @@ func (s *Store) buildSpendOperations(
 		aerospike.GetBinOp(fields.BlockIDs.String()),
 	}
 
+	// At shadow the spend reads the record's own lane position, so the spender gets it without a read
+	// of its own, as the Lua and native spends report it.
+	if s.laneShadow() {
+		ops = append(ops, aerospike.GetBinOp(fields.LanePosition.String()))
+	}
+
 	// Create new UTXO bytes (32-byte hash + 36-byte spending data = 68 bytes)
 	newUtxo := make([]byte, 68)
 	copy(newUtxo[0:32], utxoHash)
@@ -258,6 +277,21 @@ func (s *Store) buildSpendOperations(
 	// Update the UTXO at the specified offset
 	ops = append(ops,
 		aerospike.ListSetOp(fields.Utxos.String(), int(offset), newUtxo),
+	)
+
+	// Record the spend's block height in the spendHeights bin, as teranode.lua's setSpendHeight
+	// does: 4 little-endian bytes at offset*4, the bin grown to cover them. A spend written without
+	// its height never counts as historical (utxo.IsHistoricalSpend), so a later replay of a
+	// pruned transaction that matches it would be accepted instead of refused. A re-spend that names the same spender fails the first-seen filter and is answered
+	// by the Lua spend, which reports the recorded height. The resize only grows the bin; NoFail
+	// keeps a bin already long enough from failing the call.
+	height := make([]byte, spendHeightSize)
+	binary.LittleEndian.PutUint32(height, currentBlockHeight)
+
+	ops = append(ops,
+		aerospike.BitResizeOp(aerospike.NewBitPolicy(aerospike.BitWriteFlagsNoFail), fields.SpendHeights.String(),
+			(int(offset)+1)*spendHeightSize, aerospike.BitResizeFlagsGrowOnly),
+		aerospike.BitSetOp(aerospike.DefaultBitPolicy(), fields.SpendHeights.String(), int(offset)*spendHeightSize*8, spendHeightSize*8, height),
 	)
 
 	// Increment spentUtxos counter
@@ -335,7 +369,7 @@ func (s *Store) SpendMultiWithExpressions(ctx context.Context, batch []*batchSpe
 		batchWritePolicy.RecordExistsAction = aerospike.UPDATE_ONLY
 
 		// Build operations
-		blockHeightRetention := s.settings.GetUtxoStoreBlockHeightRetention()
+		blockHeightRetention := s.settings.GetUtxoStoreSpentDeleteRetention()
 		ops := s.buildSpendOperations(
 			offset,
 			bItem.spend.UTXOHash[:],
@@ -363,6 +397,9 @@ func (s *Store) SpendMultiWithExpressions(ctx context.Context, batch []*batchSpe
 		for _, bItem := range batch {
 			bItem.complete(errors.NewStorageError("[SPEND_BATCH_EXP] failed to batch spend", err))
 		}
+
+		s.recordSpendOutcome(err, takeSlots(batch))
+
 		return
 	}
 
@@ -404,6 +441,10 @@ func (s *Store) processSpendBatchResultsExpressions(
 	// completing them, so each item is still completed exactly once.
 	var retryThroughLua []*batchSpend
 
+	// Breaker slots by outcome. An item retried through Lua keeps its slot, and
+	// the Lua path accounts for it.
+	var successSlots, failureSlots, answerSlots, releasedSlots []breakerSlot
+
 	for idx, batchRecord := range batchRecords {
 		bItem, ok := spendIndex[idx]
 		if !ok {
@@ -419,6 +460,8 @@ func (s *Store) processSpendBatchResultsExpressions(
 				if aErr.ResultCode == types.KEY_NOT_FOUND_ERROR {
 					bItem.complete(errors.NewTxNotFoundError("transaction not found: %s", bItem.spend.TxID.String()))
 					errCount++
+					answerSlots = append(answerSlots, takeSlot(bItem))
+
 					continue
 				}
 
@@ -436,9 +479,17 @@ func (s *Store) processSpendBatchResultsExpressions(
 
 			bItem.complete(errors.NewStorageError("spend error for %s:%d", bItem.spend.TxID.String(), bItem.spend.Vout, batchRec.Err))
 			errCount++
-			if isInfrastructureFailure(batchRec.Err) {
+
+			switch {
+			case isInfrastructureFailure(batchRec.Err):
 				infraErrCount++
+				failureSlots = append(failureSlots, takeSlot(bItem))
+			case isServerAnswer(batchRec.Err):
+				answerSlots = append(answerSlots, takeSlot(bItem))
+			default:
+				releasedSlots = append(releasedSlots, takeSlot(bItem))
 			}
+
 			continue
 		}
 
@@ -446,6 +497,8 @@ func (s *Store) processSpendBatchResultsExpressions(
 		if batchRec.Record == nil || batchRec.Record.Bins == nil {
 			bItem.complete(nil)
 			okCount++
+			successSlots = append(successSlots, takeSlot(bItem))
+
 			continue
 		}
 
@@ -453,8 +506,15 @@ func (s *Store) processSpendBatchResultsExpressions(
 		if err != nil {
 			bItem.complete(errors.NewProcessingError("failed to parse spend state", err))
 			errCount++
+			releasedSlots = append(releasedSlots, takeSlot(bItem))
+
 			continue
 		}
+
+		bItem.spend.ParentLanePosition = state.LanePosition
+		// At shadow the operate reads the record's bin itself, so on a master record no position is
+		// an answer; with lane positions off it does not read it.
+		bItem.spend.ParentHasNoLanePosition = s.laneShadow() && state.LanePosition == lane.None && s.onMasterRecord(bItem.spend.Vout)
 
 		// Check if all UTXOs are now spent (pagination record check)
 		if state.TotalExtraRecs == nil {
@@ -469,25 +529,44 @@ func (s *Store) processSpendBatchResultsExpressions(
 				TotalExtraRecs:    state.TotalExtraRecs,
 				OldDeleteAtHeight: state.OldDeleteAtHeight,
 				NewDeleteAtHeight: state.NewDeleteAtHeight,
+				DAHVersion:        state.DAHVersion,
 			})
 		}
 
 		bItem.complete(nil)
 		okCount++
+		successSlots = append(successSlots, takeSlot(bItem))
 	}
 
 	// Record circuit-breaker outcome. Only count true infrastructure errors;
 	// data-state errors (KEY_NOT_FOUND_ERROR, FILTERED_OUT) take their own
 	// per-record branches above and are deliberately excluded from
-	// infraErrCount — issue #953.
-	if s.spendCircuitBreaker != nil {
-		if okCount > 0 {
-			s.spendCircuitBreaker.RecordSuccess()
+	// infraErrCount — issue #953. A data-state answer still proves the server
+	// answered, so a probe among those items counts as a success, and a probe
+	// with no usable answer gives its slot back.
+	if infraErrCount > 0 {
+		// A closed-admission success resets earlier failures, but the failure
+		// in this batch must remain counted. Probe successes must wait until
+		// after the failure, or carried successes could close half-open first.
+		for _, slot := range successSlots {
+			if !slot.taken {
+				s.spendCircuitBreaker.RecordSuccess(slot)
+				break
+			}
 		}
-		if infraErrCount > 0 {
-			s.spendCircuitBreaker.RecordFailure()
+		s.spendCircuitBreaker.RecordBatchFailure(failureSlots)
+		for _, slot := range successSlots {
+			if slot.taken {
+				s.spendCircuitBreaker.RecordSuccess(slot)
+			}
 		}
+	} else if okCount > 0 {
+		s.recordSpendSuccess(successSlots)
 	}
+
+	s.recordServerAnswer(answerSlots)
+
+	s.releaseSlots(releasedSlots)
 
 	prometheusUtxoMapSpend.Add(float64(okCount))
 	if errCount > 0 {
@@ -498,7 +577,7 @@ func (s *Store) processSpendBatchResultsExpressions(
 	var postErr error
 
 	for bh, txids := range extraRecordsByHeight {
-		if err := s.IncrementSpentRecordsMulti(txids, 1, bh); err != nil {
+		if err := s.IncrementSpentRecordsMulti(ctx, txids, 1, bh); err != nil {
 			postErr = errors.Join(postErr, err)
 		}
 	}

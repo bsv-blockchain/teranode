@@ -42,6 +42,7 @@ func (s *Store) GetConflictingChildren(ctx context.Context, hash chainhash.Hash)
 func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, setValue bool) ([]*utxo.Spend, []chainhash.Hash, error) {
 	var (
 		batchRecords   = make([]aerospike.BatchRecordIfc, 0, len(txHashes))
+		batchTxHashes  = make([]*chainhash.Hash, 0, len(txHashes))
 		batchUDFPolicy = aerospike.NewBatchUDFPolicy()
 		txs            = make([]*bt.Tx, len(txHashes))
 		g, gCtx        = errgroup.WithContext(ctx)
@@ -63,6 +64,12 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, s
 				return err
 			}
 
+			// A record without its body (below the checkpoint with utxostore_skipTxBodyBelowCheckpoint
+			// on) names no parents, so they cannot be updated; refuse it rather than mark half of it.
+			if txMeta.Tx == nil {
+				return errors.NewProcessingError("[SetConflicting][%s] the store holds no body for this transaction, so its parents cannot be updated", txHash.String())
+			}
+
 			txs[idx] = txMeta.Tx
 
 			return nil
@@ -71,6 +78,21 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, s
 
 	if err := g.Wait(); err != nil {
 		return nil, nil, err
+	}
+
+	// A trimmed record's transaction has no inputs: its txid cannot be recomputed and the parent
+	// spends to release are not known, so it is refused before anything is written. A record created
+	// without parent outputs gets them now, before anything is written, so its spends hash correctly.
+	for idx, tx := range txs {
+		if tx != nil {
+			if err := utxo.RequireRecordedInputs(tx, &txHashes[idx]); err != nil {
+				return nil, nil, err
+			}
+
+			if err := s.decorateMissingParents(ctx, tx); err != nil {
+				return nil, nil, err
+			}
+		}
 	}
 
 	affectedParentSpends := make([]*utxo.Spend, 0, len(txHashes))
@@ -88,12 +110,14 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, s
 			return nil, nil, errors.NewProcessingError("could not create aerospike key", err)
 		}
 
+		batchTxHashes = append(batchTxHashes, tx.TxIDChainHash())
+
 		// set the conflicting flag using a lua script in the batch
 		batchRecords = append(batchRecords, s.teranodeBatchRecord(
 			batchUDFPolicy, LuaPackage, key, subOpSetConflicting, "setConflicting",
 			setValue,
 			int(s.GetBlockHeight()),
-			s.settings.GetUtxoStoreBlockHeightRetention(),
+			s.settings.GetUtxoStoreSpentDeleteRetention(),
 		))
 
 		for i, input := range tx.Inputs {
@@ -141,11 +165,46 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, s
 		}
 	}
 
-	if err := s.client.BatchOperate(util.GetAerospikeBatchPolicy(s.settings), batchRecords); err != nil {
+	if err := s.batchOperate(util.GetAerospikeBatchPolicy(s.settings), batchRecords); err != nil {
 		return nil, nil, errors.NewProcessingError("could not batch write conflicting flag", err)
 	}
 
+	if err := s.propagateConflictingDAHSignals(batchRecords, batchTxHashes, s.GetBlockHeight()); err != nil {
+		return nil, nil, err
+	}
+
 	return affectedParentSpends, spendingTxHashes, nil
+}
+
+// propagateConflictingDAHSignals brings the child pages of each record in line with the master's
+// stamp reported by its setConflicting response. It writes the pages on every response, so a retry
+// repairs pages whose write failed or whose response was lost after the master already committed.
+// See reconcileChildDAH.
+func (s *Store) propagateConflictingDAHSignals(batchRecords []aerospike.BatchRecordIfc, txHashes []*chainhash.Hash, blockHeight uint32) error {
+	var aggErr error
+
+	for i, record := range batchRecords {
+		batchRec := record.BatchRec()
+		if batchRec == nil || batchRec.Err != nil || batchRec.Record == nil || batchRec.Record.Bins == nil {
+			continue
+		}
+
+		raw := batchRec.Record.Bins[LuaSuccess.String()]
+		if raw == nil {
+			continue
+		}
+
+		res, err := s.ParseLuaMapResponse(raw)
+		if err != nil || res.Status != LuaStatusOK {
+			continue
+		}
+
+		if err := s.reconcileChildDAH(txHashes[i], res, blockHeight); err != nil {
+			aggErr = errors.Join(aggErr, err)
+		}
+	}
+
+	return aggErr
 }
 
 func (s *Store) updateParentConflictingChildren(tx *bt.Tx) error {
@@ -181,4 +240,46 @@ func (s *Store) updateParentConflictingChildren(tx *bt.Tx) error {
 	}
 
 	return nil
+}
+
+// SpendsMadeBy returns the coins this transaction consumed, as records Unspend can restore.
+//
+// This store keeps transactions in extended form, meaning each input carries the amount and
+// locking script of the output it spends, so the answer comes off the transaction through the
+// shared helper. A record created without parent outputs gets them first (decorateMissingParents).
+// That helper is the same loop SetConflicting above runs, and the
+// same one the conflict undo used to run inline, so the records are identical to what the undo
+// built for itself before it started asking the store.
+func (s *Store) SpendsMadeBy(ctx context.Context, txHash chainhash.Hash) ([]*utxo.Spend, error) {
+	txMeta, err := s.Get(ctx, &txHash, fields.Tx)
+	if err != nil {
+		return nil, err
+	}
+
+	if txMeta == nil {
+		return nil, errors.NewTxNotFoundError("[SpendsMadeBy][%s] no transaction", txHash.String())
+	}
+
+	if txMeta.Tx == nil {
+		// Present, but stored without its body (utxostore_skipTxBodyBelowCheckpoint): its spends
+		// are unknown, which is not the same answer as a transaction that is not there.
+		return nil, errors.NewProcessingError("[SpendsMadeBy][%s] the store holds no body for this transaction, so its spends cannot be listed", txHash.String())
+	}
+
+	if err := s.decorateMissingParents(ctx, txMeta.Tx); err != nil {
+		return nil, err
+	}
+
+	return utxo.SpendsForTx(txMeta.Tx)
+}
+
+// decorateMissingParents fills in the parent outputs of a transaction read back from a record
+// created without them (binNoParentOutputs), so its inputs can be hashed. Any other transaction
+// this store returns already carries them, and is left alone.
+func (s *Store) decorateMissingParents(ctx context.Context, tx *bt.Tx) error {
+	if tx.IsExtended() {
+		return nil
+	}
+
+	return s.PreviousOutputsDecorate(ctx, tx)
 }

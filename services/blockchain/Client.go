@@ -7,6 +7,8 @@ package blockchain
 
 import (
 	"context"
+	"io"
+	"math"
 	"net/http"
 	"strings"
 	"sync"
@@ -24,6 +26,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/google/uuid"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc"
@@ -144,7 +147,13 @@ func NewClientWithAddress(ctx context.Context, logger ulogger.Logger, tSettings 
 				retries++
 				backoff := time.Duration(retries*retrySleep) * time.Millisecond
 				logger.Debugf("[Blockchain] failed to connect to blockchain service for '%s', retrying %d in %s: %v", source, retries, backoff, err)
-				time.Sleep(backoff)
+
+				// A caller with a deadline gets its answer by that deadline, whatever the backoff.
+				select {
+				case <-ctx.Done():
+					return nil, errors.NewServiceError("[Blockchain] gave up connecting to blockchain service for '%s' after %d attempts", source, retries, errors.Join(err, ctx.Err()))
+				case <-time.After(backoff):
+				}
 
 				continue
 			}
@@ -484,6 +493,269 @@ func (c *Client) AssignBlockID(ctx context.Context, blockHash *chainhash.Hash) (
 	return resp.BlockId, nil
 }
 
+// laneRefusedReleaseTimeout bounds the release of a lease OpenLaneLease refused, as the allocator
+// bounds the release of a grant it refused.
+const laneRefusedReleaseTimeout = 5 * time.Second
+
+// OpenLaneLease asks the blockchain service for a lease on a free lane, with its first grant. It
+// sends this process's blockchain_laneLeaseStopAfter and checks it against the close time the
+// service sends back (checkLaneLeaseTimings). A lease it refuses is released, with nothing taken
+// and no handover, on a context of its own bounded by laneRefusedReleaseTimeout, so a caller that
+// gave up meanwhile does not cancel it. The release is best effort: if it fails, the lane stays held
+// until the service closes the lease as lapsed.
+func (c *Client) OpenLaneLease(ctx context.Context, holder string) (lane.LeaseID, lane.Grant, error) {
+	stop := c.settings.BlockChain.LaneLeaseStopAfter
+
+	resp, err := c.client.OpenLaneLease(ctx, &blockchain_api.OpenLaneLeaseRequest{Holder: holder, StopAfterNanos: int64(stop)})
+	if err != nil {
+		return lane.LeaseID{}, lane.Grant{}, errors.UnwrapGRPC(err)
+	}
+
+	id, l, err := leaseFromRequest(resp.GetLeaseId(), resp.GetLane())
+	if err != nil {
+		return lane.LeaseID{}, lane.Grant{}, errors.NewServiceError("blockchain service returned a bad lane lease", err)
+	}
+
+	initPrometheusMetrics()
+
+	if err = checkLaneLeaseTimings(c.logger, c.settings.UtxoStore.LaneMigration, "holder", holder, stop, time.Duration(resp.GetCloseAfterNanos())); err != nil {
+		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), laneRefusedReleaseTimeout)
+		_, releaseErr := c.ReleaseLaneLease(releaseCtx, lane.Release{Lease: id, Lane: l})
+		cancel()
+
+		if releaseErr != nil {
+			c.logger.Warnf("[lane] could not release the lease on lane %d that %s refused: %v", l, holder, releaseErr)
+		}
+
+		return lane.LeaseID{}, lane.Grant{}, err
+	}
+
+	return id, lane.Grant{Lane: l, First: resp.GetFirst(), Last: resp.GetLast()}, nil
+}
+
+// RenewLaneLease renews a lane lease and, if asked, takes the next grant.
+func (c *Client) RenewLaneLease(ctx context.Context, r lane.Renewal) (lane.RenewResult, error) {
+	resp, err := c.client.RenewLaneLease(ctx, &blockchain_api.RenewLaneLeaseRequest{
+		LeaseId:     r.Lease[:],
+		Lane:        uint32(r.Lane),
+		Rate:        r.Rate,
+		WantGrant:   r.WantGrant,
+		CurrentLast: r.CurrentLast,
+	})
+	if err != nil {
+		return lane.RenewResult{}, errors.UnwrapGRPC(err)
+	}
+
+	return lane.RenewResult{
+		Closed:  resp.GetClosed(),
+		Granted: resp.GetGranted(),
+		Grant:   lane.Grant{Lane: r.Lane, First: resp.GetFirst(), Last: resp.GetLast()},
+	}, nil
+}
+
+// ReleaseLaneLease closes a lane lease cleanly.
+func (c *Client) ReleaseLaneLease(ctx context.Context, r lane.Release) (bool, error) {
+	resp, err := c.client.ReleaseLaneLease(ctx, &blockchain_api.ReleaseLaneLeaseRequest{
+		LeaseId:   r.Lease[:],
+		Lane:      uint32(r.Lane),
+		LastTaken: r.LastTaken,
+		Handover:  r.Handover,
+	})
+	if err != nil {
+		return false, errors.UnwrapGRPC(err)
+	}
+
+	return resp.GetAlreadyClosed(), nil
+}
+
+// LaneMapRows returns one block's lane map rows. It reads them as parts on a stream, so a block's
+// rows can pass the message size limit. The connection's retry interceptor covers only one-message
+// calls, so the stream gets the same retries through util.RetryTransient, and each attempt starts
+// the rows afresh. From a blockchain service that has no such stream yet (an older release) it
+// reads them in one message, as before.
+func (c *Client) LaneMapRows(ctx context.Context, blockID uint32) ([]lane.MapRow, error) {
+	var protoRows []*blockchain_api.LaneMapRow
+
+	err := util.RetryTransient(ctx, c.settings.GRPCMaxRetries, c.settings.GRPCRetryBackoff, "blockchain", func(ctx context.Context) error {
+		var attemptErr error
+
+		protoRows, attemptErr = c.laneMapRowsInParts(ctx, blockID)
+
+		return attemptErr
+	})
+
+	if status.Code(err) == codes.Unimplemented {
+		resp, unaryErr := c.client.GetLaneMapRows(ctx, &blockchain_api.GetLaneMapRowsRequest{BlockId: blockID})
+		if unaryErr != nil {
+			return nil, errors.UnwrapGRPC(unaryErr)
+		}
+
+		protoRows, err = resp.GetRows(), nil
+	}
+
+	if err != nil {
+		return nil, errors.UnwrapGRPC(err)
+	}
+
+	return laneMapRowsFromProto(protoRows)
+}
+
+// laneMapRowsInParts reads one block's lane map rows from a GetLaneMapRowsInParts stream. Its
+// error is the stream's, as gRPC returned it.
+func (c *Client) laneMapRowsInParts(ctx context.Context, blockID uint32) ([]*blockchain_api.LaneMapRow, error) {
+	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	stream, err := c.client.GetLaneMapRowsInParts(streamCtx, &blockchain_api.GetLaneMapRowsRequest{BlockId: blockID})
+	if err != nil {
+		return nil, err
+	}
+
+	var rows []*blockchain_api.LaneMapRow
+
+	for {
+		part, recvErr := stream.Recv()
+		if errors.Is(recvErr, io.EOF) {
+			return rows, nil
+		}
+
+		if recvErr != nil {
+			return nil, recvErr
+		}
+
+		rows = append(rows, part.GetRows()...)
+	}
+}
+
+// InsertLaneMapRows stores the lane map rows of a block already stored. Rows that fit in one part
+// (laneMapRowsPartBytes) go in one message, as before. Larger rows go as parts on one stream, which
+// the service inserts in one transaction once every part has arrived; the stream is retried through
+// util.RetryTransient, as the connection retries a one-message call. An older blockchain service,
+// which has no such stream, gets them in one message, as before, which it takes up to the message
+// size limit.
+func (c *Client) InsertLaneMapRows(ctx context.Context, blockHash *chainhash.Hash, rows []lane.MapRow) error {
+	protoRows := laneMapRowsToProto(rows)
+
+	parts := splitLaneMapRows(protoRows, laneMapRowsPartBytes)
+	if len(parts) > 1 {
+		err := util.RetryTransient(ctx, c.settings.GRPCMaxRetries, c.settings.GRPCRetryBackoff, "blockchain", func(ctx context.Context) error {
+			return c.insertLaneMapRowsInParts(ctx, blockHash, len(protoRows), parts)
+		})
+		if err == nil {
+			return nil
+		}
+
+		if status.Code(err) != codes.Unimplemented {
+			return errors.UnwrapGRPC(err)
+		}
+	}
+
+	if _, err := c.client.InsertLaneMapRows(ctx, &blockchain_api.InsertLaneMapRowsRequest{BlockHash: blockHash[:], Rows: protoRows}); err != nil {
+		return errors.UnwrapGRPC(err)
+	}
+
+	return nil
+}
+
+// insertLaneMapRowsInParts sends a block's rows, rowCount of them, as parts on one
+// InsertLaneMapRowsInParts stream and ends it after the last. A return before the last part is sent
+// cancels the stream, so the service sees it break and inserts nothing. An error after the stream is
+// ended leaves it unknown whether the rows went in; the insert is insert-only, so the caller's retry
+// settles it. Its error is the stream's, as gRPC returned it.
+func (c *Client) insertLaneMapRowsInParts(ctx context.Context, blockHash *chainhash.Hash, rowCount int, parts [][]*blockchain_api.LaneMapRow) error {
+	if rowCount > math.MaxUint32 {
+		return errors.NewProcessingError("block %s has %d lane map rows, more than a stream can count", blockHash.String(), rowCount)
+	}
+
+	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	stream, err := c.client.InsertLaneMapRowsInParts(streamCtx)
+	if err != nil {
+		return err
+	}
+
+	for _, part := range parts {
+		err = stream.Send(&blockchain_api.InsertLaneMapRowsPart{BlockHash: blockHash[:], RowCount: uint32(rowCount), Rows: part}) //nolint:gosec // checked above
+		if errors.Is(err, io.EOF) {
+			// The service ended the stream; its answer says why.
+			_, err = stream.CloseAndRecv()
+
+			return err
+		}
+
+		if err != nil {
+			return err
+		}
+	}
+
+	_, err = stream.CloseAndRecv()
+
+	return err
+}
+
+// LaneConversionFinished reports whether the newest recorded historical lane conversion segment is
+// complete, false when none is recorded.
+func (c *Client) LaneConversionFinished(ctx context.Context) (bool, error) {
+	resp, err := c.client.GetLaneConversionFinished(ctx, &emptypb.Empty{})
+	if err != nil {
+		return false, errors.UnwrapGRPC(err)
+	}
+
+	return resp.GetFinished(), nil
+}
+
+// LaneCap returns where block assembly's restart window starts for a reload against target with the
+// cap at height (lane.Cap). A service too old to date the cap returns no cap time, which is an error.
+func (c *Client) LaneCap(ctx context.Context, target *chainhash.Hash, height uint32) (*lane.Cap, error) {
+	req := &blockchain_api.GetLaneCapGrantsRequest{Height: height}
+	if target != nil {
+		req.Target = target.CloneBytes()
+	}
+
+	resp, err := c.client.GetLaneCapGrants(ctx, req)
+	if err != nil {
+		return nil, errors.UnwrapGRPC(err)
+	}
+
+	if resp.GetCapTimeNanos() == 0 {
+		return nil, errors.NewProcessingError("the blockchain service returned no lane cap time: it runs a build older than the cap by time")
+	}
+
+	if resp.GetScanHeight() > height {
+		return nil, errors.NewProcessingError("the blockchain service returned scan height %d above the cap height %d", resp.GetScanHeight(), height)
+	}
+
+	out := &lane.Cap{Height: height, Time: time.Unix(0, resp.GetCapTimeNanos()), ScanHeight: resp.GetScanHeight()}
+
+	for _, l := range resp.GetUnknownLanes() {
+		if l > lane.MaxLane {
+			return nil, errors.NewProcessingError("unknown lane %d is out of range", l)
+		}
+
+		out.Unknown = append(out.Unknown, uint8(l))
+	}
+
+	grants := make([]lane.CapGrant, 0, len(resp.GetGrants()))
+
+	for _, g := range resp.GetGrants() {
+		if g.GetLane() > lane.MaxLane || g.GetFirst() == 0 || g.GetFirst() > lane.MaxPosition {
+			return nil, errors.NewProcessingError("lane cap grant lane %d first %d is out of range", g.GetLane(), g.GetFirst())
+		}
+
+		grants = append(grants, lane.CapGrant{
+			Lane:     uint8(g.GetLane()),
+			First:    g.GetFirst(),
+			Height:   g.GetHeight(),
+			HandedAt: time.Unix(0, g.GetHandedAtNanos()),
+		})
+	}
+
+	out.Grants = grants
+
+	return out, nil
+}
+
 // blockFromResponse converts a gRPC GetBlockResponse into a model.Block.
 // This helper method deserializes the various components of a block response
 // from the blockchain service and reconstructs them into the internal Block model.
@@ -653,56 +925,6 @@ func (c *Client) GetHashOfAncestorBlock(ctx context.Context, blockHash *chainhas
 	return hash, nil
 }
 
-// GetLatestBlockHeaderFromBlockLocator retrieves the latest block header from a block locator.
-func (c *Client) GetLatestBlockHeaderFromBlockLocator(ctx context.Context, bestBlockHash *chainhash.Hash, blockLocator []chainhash.Hash) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
-	if len(blockLocator) == 0 {
-		return nil, nil, errors.NewProcessingError("blockLocator cannot be empty")
-	}
-
-	blockLocatorBytes := make([][]byte, len(blockLocator))
-	for i, h := range blockLocator {
-		blockLocatorBytes[i] = h[:]
-	}
-
-	resp, err := c.client.GetLatestBlockHeaderFromBlockLocator(ctx, &blockchain_api.GetLatestBlockHeaderFromBlockLocatorRequest{
-		BestBlockHash:      bestBlockHash[:],
-		BlockLocatorHashes: blockLocatorBytes,
-	})
-	if err != nil {
-		return nil, nil, errors.UnwrapGRPC(err)
-	}
-
-	header, err := model.NewBlockHeaderFromBytes(resp.BlockHeader)
-	if err != nil {
-		return nil, nil, err
-	}
-
-	meta := &model.BlockHeaderMeta{
-		Height:      resp.Height,
-		TxCount:     resp.TxCount,
-		SizeInBytes: resp.SizeInBytes,
-		Miner:       resp.Miner,
-		BlockTime:   resp.BlockTime,
-		Timestamp:   resp.Timestamp,
-	}
-
-	return header, meta, nil
-}
-
-// GetBlockHeadersFromOldest retrieves block headers starting from the oldest block.
-func (c *Client) GetBlockHeadersFromOldest(ctx context.Context, chainTipHash, targetHash *chainhash.Hash, numberOfHeaders uint64) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error) {
-	resp, err := c.client.GetBlockHeadersFromOldest(ctx, &blockchain_api.GetBlockHeadersFromOldestRequest{
-		ChainTipHash:    chainTipHash.CloneBytes(),
-		TargetHash:      targetHash.CloneBytes(),
-		NumberOfHeaders: numberOfHeaders,
-	})
-	if err != nil {
-		return nil, nil, errors.UnwrapGRPC(err)
-	}
-
-	return c.returnBlockHeaders(resp)
-}
-
 // GetNextWorkRequired calculates the required proof of work for the next block.
 func (c *Client) GetNextWorkRequired(ctx context.Context, previousBlockHash *chainhash.Hash, currentBlockTime int64) (*model.NBit, error) {
 	if currentBlockTime == 0 {
@@ -754,6 +976,38 @@ func (c *Client) GetBestBlockHeader(ctx context.Context) (*model.BlockHeader, *m
 		BlockTime:      resp.BlockTime,
 		Timestamp:      resp.Timestamp,
 		ChainWork:      resp.ChainWork,
+		MedianTimePast: resp.MedianTimePast,
+	}
+
+	return header, meta, nil
+}
+
+// GetBestBlockHeaderUncached retrieves the best block header past the store's response cache,
+// with the block id on the meta. See the interface for why it exists beside GetBestBlockHeader.
+func (c *Client) GetBestBlockHeaderUncached(ctx context.Context) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
+	resp, err := c.client.GetBestBlockHeaderUncached(ctx, &emptypb.Empty{})
+	if err != nil {
+		return nil, nil, errors.UnwrapGRPC(err)
+	}
+
+	header, err := model.NewBlockHeaderFromBytes(resp.BlockHeader)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	meta := &model.BlockHeaderMeta{
+		ID:             resp.Id,
+		Height:         resp.Height,
+		TxCount:        resp.TxCount,
+		SizeInBytes:    resp.SizeInBytes,
+		Miner:          resp.Miner,
+		PeerID:         resp.PeerId,
+		BlockTime:      resp.BlockTime,
+		Timestamp:      resp.Timestamp,
+		ChainWork:      resp.ChainWork,
+		MinedSet:       resp.MinedSet,
+		SubtreesSet:    resp.SubtreesSet,
+		Invalid:        resp.Invalid,
 		MedianTimePast: resp.MedianTimePast,
 	}
 
@@ -845,6 +1099,8 @@ func (c *Client) GetBlockHeader(ctx context.Context, blockHash *chainhash.Hash) 
 		SubtreesSet:    resp.SubtreesSet,
 		Invalid:        resp.Invalid,
 		MedianTimePast: resp.MedianTimePast,
+
+		MinedSetGeneration: resp.MinedSetGeneration,
 	}
 
 	if resp.ProcessedAt != nil {
@@ -858,6 +1114,20 @@ func (c *Client) GetBlockHeader(ctx context.Context, blockHash *chainhash.Hash) 
 // GetBlockHeaders retrieves multiple block headers starting from a specific hash.
 func (c *Client) GetBlockHeaders(ctx context.Context, blockHash *chainhash.Hash, numberOfHeaders uint64) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error) {
 	resp, err := c.client.GetBlockHeaders(ctx, &blockchain_api.GetBlockHeadersRequest{
+		StartHash:       blockHash.CloneBytes(),
+		NumberOfHeaders: numberOfHeaders,
+	})
+	if err != nil {
+		return nil, nil, errors.UnwrapGRPC(err)
+	}
+
+	return c.returnBlockHeaders(resp)
+}
+
+// GetBlockHeadersByParentLinks retrieves headers by walking parent links back from a hash. See
+// the interface for why it exists beside GetBlockHeaders.
+func (c *Client) GetBlockHeadersByParentLinks(ctx context.Context, blockHash *chainhash.Hash, numberOfHeaders uint64) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error) {
+	resp, err := c.client.GetBlockHeadersByParentLinks(ctx, &blockchain_api.GetBlockHeadersRequest{
 		StartHash:       blockHash.CloneBytes(),
 		NumberOfHeaders: numberOfHeaders,
 	})
@@ -955,19 +1225,6 @@ func (c *Client) GetBlockHeadersFromCommonAncestor(ctx context.Context, hashTarg
 		TargetHash:         hashTarget.CloneBytes(),
 		BlockLocatorHashes: locatorBytes,
 		MaxHeaders:         maxHeaders,
-	})
-	if err != nil {
-		return nil, nil, errors.UnwrapGRPC(err)
-	}
-
-	return c.returnBlockHeaders(resp)
-}
-
-// GetBlockHeadersFromTill retrieves block headers between two specified blocks.
-func (c *Client) GetBlockHeadersFromTill(ctx context.Context, blockHashFrom *chainhash.Hash, blockHashTill *chainhash.Hash) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error) {
-	resp, err := c.client.GetBlockHeadersFromTill(ctx, &blockchain_api.GetBlockHeadersFromTillRequest{
-		StartHash: blockHashFrom.CloneBytes(),
-		EndHash:   blockHashTill.CloneBytes(),
 	})
 	if err != nil {
 		return nil, nil, errors.UnwrapGRPC(err)
@@ -1739,12 +1996,15 @@ func (c *Client) GetBlockIsMined(ctx context.Context, blockHash *chainhash.Hash)
 // Parameters:
 //   - ctx: Context for the operation with timeout and cancellation support
 //   - blockHash: Hash of the block to mark as mined
+//   - minedSetGeneration: The block's mined_set generation when the caller's tagging run started
 //
 // Returns:
-//   - error: Any error encountered during the mining status update operation
-func (c *Client) SetBlockMinedSet(ctx context.Context, blockHash *chainhash.Hash) error {
+//   - error: errors.ErrStateError if the block's mined_set generation has moved, or any
+//     other error encountered during the mining status update operation
+func (c *Client) SetBlockMinedSet(ctx context.Context, blockHash *chainhash.Hash, minedSetGeneration uint64) error {
 	_, err := c.client.SetBlockMinedSet(ctx, &blockchain_api.SetBlockMinedSetRequest{
-		BlockHash: blockHash[:],
+		BlockHash:          blockHash[:],
+		MinedSetGeneration: &minedSetGeneration,
 	})
 	if err != nil {
 		return errors.UnwrapGRPC(err)
@@ -1910,6 +2170,18 @@ func (c *Client) GetFSMCurrentState(ctx context.Context) (*FSMStateType, error) 
 		return currentState, nil
 	}
 
+	state, err := c.client.GetFSMCurrentState(ctx, &emptypb.Empty{})
+	if err != nil {
+		return nil, errors.UnwrapGRPC(err)
+	}
+
+	return &state.State, nil
+}
+
+// FetchFSMCurrentState reads the FSM state from the Blockchain service and skips the
+// cached state. The cache holds IDLE as a placeholder while the FSM subscription is
+// broken or stale, so a reader that must tell a real IDLE from an unknown state uses this.
+func (c *Client) FetchFSMCurrentState(ctx context.Context) (*FSMStateType, error) {
 	state, err := c.client.GetFSMCurrentState(ctx, &emptypb.Empty{})
 	if err != nil {
 		return nil, errors.UnwrapGRPC(err)
@@ -2461,11 +2733,23 @@ func (c *Client) GetBlocksNotPersisted(ctx context.Context, limit int) ([]*model
 
 // ScheduleBlobDeletion schedules a blob for deletion at a specific block height.
 func (c *Client) ScheduleBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType, deleteAtHeight uint32) (int64, bool, error) {
+	return c.scheduleBlobDeletion(ctx, blobKey, fileType, storeType, deleteAtHeight, false)
+}
+
+// ScheduleBlobDeletionKeepingLater schedules a blob's deletion at deleteAtHeight, or keeps an
+// existing one that is due later, in one store statement. A blockchain service that predates it
+// replaces the height, as ScheduleBlobDeletion does.
+func (c *Client) ScheduleBlobDeletionKeepingLater(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType, deleteAtHeight uint32) (int64, bool, error) {
+	return c.scheduleBlobDeletion(ctx, blobKey, fileType, storeType, deleteAtHeight, true)
+}
+
+func (c *Client) scheduleBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType, deleteAtHeight uint32, keepLater bool) (int64, bool, error) {
 	resp, err := c.client.ScheduleBlobDeletion(ctx, &blockchain_api.ScheduleBlobDeletionRequest{
 		BlobKey:        blobKey,
 		FileType:       fileType,
 		StoreType:      int32(storeType),
 		DeleteAtHeight: deleteAtHeight,
+		KeepLater:      keepLater,
 	})
 	if err != nil {
 		return 0, false, errors.UnwrapGRPC(err)
@@ -2486,6 +2770,21 @@ func (c *Client) CancelBlobDeletion(ctx context.Context, blobKey []byte, fileTyp
 	}
 
 	return resp.Cancelled, nil
+}
+
+// ExtendBlobDeletion moves a blob's scheduled deletion later. It never schedules one.
+func (c *Client) ExtendBlobDeletion(ctx context.Context, blobKey []byte, fileType string, storeType storetypes.BlobStoreType, deleteAtHeight uint32) (bool, error) {
+	resp, err := c.client.ExtendBlobDeletion(ctx, &blockchain_api.ExtendBlobDeletionRequest{
+		BlobKey:        blobKey,
+		FileType:       fileType,
+		StoreType:      int32(storeType),
+		DeleteAtHeight: deleteAtHeight,
+	})
+	if err != nil {
+		return false, errors.UnwrapGRPC(err)
+	}
+
+	return resp.Extended, nil
 }
 
 // ListScheduledDeletions lists scheduled blob deletions with optional filtering.
@@ -2693,4 +2992,42 @@ func maxMedianTimePastHeightsPerRequest(tSettings *settings.Settings) uint32 {
 		return ^uint32(0)
 	}
 	return uint32(configured) //nolint:gosec // bounded above before conversion
+}
+
+// NewLaneClient returns the blockchain client a lane allocator takes its lease through. The
+// allocator owns it and closes it after it releases its lease.
+//
+// It is built on a context that ctx's cancel does not reach. A client closes its connection when
+// its context ends, and a process cancels its context before it closes its clients, so on ctx the
+// release at shutdown would go out over a closed connection and the lease would lapse instead.
+// Close still ends the client's subscription, so nothing outlives the allocator.
+//
+// Only the client's lifetime is detached. Its startup calls (the health check and the API key
+// check) still end when ctx does, so a blockchain service that accepts the connection and never
+// answers holds up a process that is shutting down only for NewClient's retry backoff, which
+// does not watch ctx: about 6 s with the default blockchain_maxRetries and blockchain_retrySleep.
+func NewLaneClient(ctx context.Context, logger ulogger.Logger, tSettings *settings.Settings) (ClientI, error) {
+	life, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	stop := context.AfterFunc(ctx, cancel)
+
+	client, err := NewClient(life, logger, tSettings, "lane")
+
+	if !stop() {
+		// ctx ended while the client was starting, so the process is shutting down.
+		cancel()
+
+		if err == nil {
+			_ = client.(*Client).Close()
+			err = errors.NewContextCanceledError("lane client start cut short by shutdown", ctx.Err())
+		}
+
+		return nil, err
+	}
+
+	if err != nil {
+		cancel()
+		return nil, err
+	}
+
+	return client, nil
 }

@@ -2,7 +2,11 @@ package blockvalidation
 
 import (
 	"context"
+	"fmt"
+	"io"
 	"net/url"
+	"os"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,13 +21,20 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockvalidation/testhelpers"
+	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/stores/blob"
+	blobmemory "github.com/bsv-blockchain/teranode/stores/blob/memory"
+	bloboptions "github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	utxoaerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/test/utils/transactions"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/expiringmap"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	testutil "github.com/bsv-blockchain/teranode/util/test"
 	prometheustestutil "github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
@@ -37,6 +48,8 @@ func TestQuickValidateBlock(t *testing.T) {
 		defer suite.Cleanup()
 
 		// Mock blockchain AddBlock and check how it was called
+		suite.MockBlockchain.On("GetBlockExists", mock.Anything, mock.Anything).Return(false, nil)
+		t.Cleanup(func() { suite.MockBlockchain.AssertCalled(t, "GetBlockExists", mock.Anything, mock.Anything) })
 		suite.MockBlockchain.On("AssignBlockID", mock.Anything, mock.Anything).Return(uint64(1), nil).Once()
 		suite.MockBlockchain.On("AddBlock", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 		suite.MockBlockchain.On("SetBlockSubtreesSet", mock.Anything, mock.Anything).Return(nil).Maybe()
@@ -50,7 +63,16 @@ func TestQuickValidateBlock(t *testing.T) {
 		suite.MockBlockchain.AssertCalled(t, "AssignBlockID", mock.Anything, mock.Anything)
 		suite.MockBlockchain.AssertCalled(t, "AddBlock", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
 
-		arguments := suite.MockBlockchain.Calls[1].Arguments
+		var arguments mock.Arguments
+
+		for _, call := range suite.MockBlockchain.Calls {
+			if call.Method == "AddBlock" {
+				arguments = call.Arguments
+			}
+		}
+
+		require.NotNil(t, arguments, "AddBlock was not called")
+
 		addedBlock := arguments.Get(1).(*model.Block)
 		assert.Equal(t, uint32(0), addedBlock.Height, "Block height should be set correctly")
 		assert.Equal(t, block.Header.Hash(), addedBlock.Header.Hash(), "Block hash should match")
@@ -75,6 +97,8 @@ func TestQuickValidateBlock(t *testing.T) {
 		defer suite.Cleanup()
 
 		// Mock blockchain AddBlock and check how it was called
+		suite.MockBlockchain.On("GetBlockExists", mock.Anything, mock.Anything).Return(false, nil)
+		t.Cleanup(func() { suite.MockBlockchain.AssertCalled(t, "GetBlockExists", mock.Anything, mock.Anything) })
 		suite.MockBlockchain.On("AssignBlockID", mock.Anything, mock.Anything).Return(uint64(1), nil).Maybe()
 		suite.MockBlockchain.On("AddBlock", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 		suite.MockBlockchain.On("SetBlockSubtreesSet", mock.Anything, mock.Anything).Return(nil).Maybe()
@@ -121,9 +145,6 @@ func TestQuickValidateBlock(t *testing.T) {
 		block.Header.HashMerkleRoot, err = subtree.RootHashWithReplaceRootNode(coinbaseTx.TxIDChainHash(), 0, 0)
 		require.NoError(t, err, "Should create merkle root hash without error")
 
-		// Setup Get expectation for checking existing transactions (used for BlockID reuse on retry)
-		suite.MockUTXOStore.On("Get", mock.Anything, mock.Anything, mock.Anything).Return((*meta.Data)(nil), errors.NewNotFoundError("not found"))
-
 		// Setup UTXO store expectations for creating all transactions (including coinbase)
 		// Use mock.Anything for the transaction since the order may vary
 		suite.MockUTXOStore.On("SpendAndCreate", mock.Anything, mock.Anything, uint32(100), matchCreateOnly()).Return(&meta.Data{}, nil, nil).Maybe()
@@ -134,7 +155,7 @@ func TestQuickValidateBlock(t *testing.T) {
 		// A list the store refuses as malformed is applied one combined call per transaction.
 		suite.MockUTXOStore.On("SpendAndCreate", mock.Anything, mock.Anything, uint32(100), matchCombined()).Return(&meta.Data{}, []*utxo.Spend{}, nil).Maybe()
 
-		// Setup SetLocked expectation for unlocking UTXOs after AddBlock
+		// Setup SetLocked expectation for unlocking UTXOs before AddBlock
 		suite.MockUTXOStore.On("SetLocked", mock.Anything, mock.Anything, false).Return(nil)
 
 		// Setup validator to return no errors (one for each transaction: coinbase + 2 regular)
@@ -201,7 +222,7 @@ func TestProcessBlockSubtrees(t *testing.T) {
 		}
 
 		// Execute processBlockSubtrees (outpointOnly irrelevant here — errors on no subtrees)
-		_, err := suite.Server.blockValidation.processBlockSubtrees(suite.Ctx, block, false)
+		_, err := suite.Server.blockValidation.processBlockSubtrees(suite.Ctx, block, false, nil)
 
 		// Verify error
 		assert.Error(t, err, "Should fail when block has no subtrees")
@@ -290,12 +311,16 @@ func TestCreateAndSpendUTXOsForBatch_UpdatesExistingTransactions(t *testing.T) {
 		suite.MockUTXOStore.On("SpendAndCreate", mock.Anything, mock.Anything, uint32(100), matchCombined()).
 			Return((*meta.Data)(nil), []*utxo.Spend{}, errors.ErrTxExists).Maybe()
 
-		// Mock SetMinedMulti - should be called with both transaction hashes
-		suite.MockUTXOStore.On("SetMinedMulti", mock.Anything, mock.MatchedBy(func(hashes []*chainhash.Hash) bool {
-			return len(hashes) == 2
-		}), mock.MatchedBy(func(info utxo.MinedBlockInfo) bool {
-			return info.BlockID == 50 && info.BlockHeight == 100
-		})).Return(map[chainhash.Hash][]uint32{}, nil).Once()
+		// SetMinedMulti is called once per subtree, each with that subtree's index
+		for subtreeIdx, tx := range regularTxs {
+			txHash := tx.TxIDChainHash()
+
+			suite.MockUTXOStore.On("SetMinedMulti", mock.Anything, mock.MatchedBy(func(hashes []*chainhash.Hash) bool {
+				return len(hashes) == 1 && hashes[0].IsEqual(txHash)
+			}), mock.MatchedBy(func(info utxo.MinedBlockInfo) bool {
+				return info.BlockID == 50 && info.BlockHeight == 100 && info.SubtreeIdx == subtreeIdx
+			})).Return(map[chainhash.Hash][]uint32{}, nil).Once()
+		}
 
 		// Mock the spend phase
 		suite.MockUTXOStore.On("SpendAndCreate", mock.Anything, mock.Anything, mock.Anything, matchSpendOnly()).
@@ -339,8 +364,7 @@ func TestCreateAndSpendUTXOsForBatch_UpdatesExistingTransactions(t *testing.T) {
 		suite.MockUTXOStore.On("SpendAndCreate", mock.Anything, mock.Anything, mock.Anything, matchSpendOnly()).
 			Return(nil, []*utxo.Spend{}, nil).Maybe()
 
-		// Mock the spend phase. The mined-info stamp now runs after both waves rather than
-		// between them, so the spend happens before the error under test is reached.
+		// The existing transaction's inputs are spent again, as the spend phase always did
 		suite.MockUTXOStore.On("SpendAndCreate", mock.Anything, mock.Anything, mock.Anything, matchSpendOnly()).
 			Return(nil, []*utxo.Spend{}, nil).Maybe()
 
@@ -515,7 +539,7 @@ func TestProcessSubtreeBatch_SameBlockParentVoutBounds(t *testing.T) {
 
 	// Must return a clean error (not panic) whose chain mentions the out-of-range output.
 	require.NotPanics(t, func() {
-		_, err = suite.Server.blockValidation.processBlockSubtrees(suite.Ctx, block, false)
+		_, err = suite.Server.blockValidation.processBlockSubtrees(suite.Ctx, block, false, nil)
 	})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "non-existent output")
@@ -783,7 +807,8 @@ func setupQuickValidateMocks(s *CatchupTestSuite) {
 	s.MockBlockchain.On("AssignBlockID", mock.Anything, mock.Anything).Return(uint64(1), nil).Maybe()
 	s.MockBlockchain.On("AddBlock", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Maybe()
 	s.MockBlockchain.On("SetBlockSubtreesSet", mock.Anything, mock.Anything).Return(nil).Maybe()
-	s.MockUTXOStore.On("Get", mock.Anything, mock.Anything, mock.Anything).Return((*meta.Data)(nil), errors.NewNotFoundError("not found"))
+	// Quick validation no longer reads a transaction's block ids, so Get may not be called.
+	s.MockUTXOStore.On("Get", mock.Anything, mock.Anything, mock.Anything).Return((*meta.Data)(nil), errors.NewNotFoundError("not found")).Maybe()
 	s.MockUTXOStore.On("SpendAndCreate", mock.Anything, mock.Anything, mock.Anything, matchCreateOnly()).Return(&meta.Data{}, nil, nil).Maybe()
 	// A list the store refuses as malformed is applied one combined call per transaction.
 	s.MockUTXOStore.On("SpendAndCreate", mock.Anything, mock.Anything, mock.Anything, matchCombined()).Return(&meta.Data{}, []*utxo.Spend{}, nil).Maybe()
@@ -1094,6 +1119,7 @@ func newBlockValidationWithRealStore(t *testing.T) (*BlockValidation, utxo.Store
 
 	realStore, err := sql.New(ctx, logger, tSettings, storeURL)
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = realStore.Close(context.Background()) })
 
 	bv := &BlockValidation{
 		logger:                        logger,
@@ -1322,4 +1348,277 @@ func TestOutpointOnly_MetricIncrementsBelowOnly(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, before, prometheustestutil.ToFloat64(prometheusBlockValidationOutpointOnlyBlocks))
 	})
+}
+
+// Both quick-validation entry points, over a real utxoset store and a real blockchain store, store
+// the block with rows holding its transactions' positions at shadow, and with none at off.
+func TestQuickValidateBlock_StoresLaneRowsOnRealStores(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode settings.LaneMigration
+	}{
+		{"sync", settings.LaneMigrationShadow},
+		{"async", settings.LaneMigrationShadow},
+		{"sync", settings.LaneMigrationOff},
+		{"async", settings.LaneMigrationOff},
+	} {
+		name := tc.name
+
+		t.Run(name+" at "+string(tc.mode), func(t *testing.T) {
+			suite := NewCatchupTestSuite(t)
+			defer suite.Cleanup()
+
+			bv := suite.Server.blockValidation
+			bv.settings.UtxoStore.LaneMigration = tc.mode
+			setCheckpoints(t, suite, 1000)
+
+			store := openQuickLaneUtxoset(t, bv.settings)
+
+			taker, ok := utxo.As[utxo.LanePositionTaker](store)
+			require.True(t, ok)
+			taker.SetLanePositionSource(&quickLaneSource{lane: 7})
+
+			bv.utxoStore = store
+			_, client := withQuickLaneBlockchain(t, bv)
+
+			block := buildOneSubtreeBlock(t, suite, 1)
+			block.Header.HashPrevBlock = bv.settings.ChainCfgParams.GenesisHash
+
+			for ok := false; !ok; {
+				if ok, _, _ = block.Header.HasMetTargetDifficulty(); !ok {
+					block.Header.Nonce++
+				}
+			}
+
+			// The block's first transaction spends its coinbase, which block assembly would create.
+			_, _, err := store.SpendAndCreate(context.Background(), block.CoinbaseTx, 0,
+				utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 1}), utxo.WithCreateOnly())
+			require.NoError(t, err)
+
+			if name == "sync" {
+				require.NoError(t, bv.quickValidateBlock(suite.Ctx, block, "test", ""))
+			} else {
+				_, _, err = bv.quickValidateBlockAsync(suite.Ctx, block, "test", "", startTestSubtreeWriteWorker(t, bv))
+				require.NoError(t, err)
+			}
+
+			stored, err := client.LaneMapRows(context.Background(), block.ID)
+			require.NoError(t, err)
+
+			if tc.mode == settings.LaneMigrationOff {
+				require.Empty(t, stored)
+				return
+			}
+
+			positions := make([]uint64, 0, len(block.SubtreeSlices[0].Nodes)-1)
+
+			for _, node := range block.SubtreeSlices[0].Nodes[1:] {
+				md, err := store.Get(context.Background(), &node.Hash, fields.LanePosition)
+				require.NoError(t, err)
+				require.True(t, lane.Valid(md.LanePosition))
+
+				positions = append(positions, md.LanePosition)
+			}
+
+			require.Len(t, positions, 2)
+
+			require.Equal(t, rowsOf(t, append(positions, lane.CoinbasePosition(block.ID))), stored, "the records' rows and the coinbase's")
+		})
+	}
+}
+
+// decorateCountingStore counts the parent outputs extendBatch asks the store to read.
+type decorateCountingStore struct {
+	utxo.Store
+
+	inputs atomic.Int64
+}
+
+func (s *decorateCountingStore) Unwrap() utxo.Store { return s.Store }
+
+func (s *decorateCountingStore) BatchPreviousOutputsDecorate(ctx context.Context, txs []*bt.Tx) error {
+	for _, tx := range txs {
+		s.inputs.Add(int64(len(tx.Inputs)))
+	}
+
+	return s.Store.BatchPreviousOutputsDecorate(ctx, txs)
+}
+
+// Below the checkpoint an Aerospike node spends a block's inputs by outpoint, so extending the
+// block reads no parent output; above it, extend still reads every parent outside the block.
+func TestQuickValidate_AerospikeOutpointOnlyReadsNoParents(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		height          uint32
+		belowCheckpoint bool
+	}{
+		{name: "below the checkpoint", height: 100, belowCheckpoint: true},
+		{name: "above the checkpoint", height: 1500},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tSettings := quickTestSettings(t, true)
+			store := &decorateCountingStore{Store: openQuickLaneAerospike(t, tSettings, false)}
+			bv := newQuickTestBlockValidation(t, tSettings, store)
+
+			// A server whose mod-teranode predates the skip does not prove it, and keeps today's path.
+			require.Equal(t, aerospikeSkipsUtxoHash(), utxo.OutpointOnlySpendReady(store))
+			outpointOnly := tc.belowCheckpoint && utxo.OutpointOnlySpendReady(store)
+
+			root, key := seedRoot(t, store, 4, "AERO_OUTPOINT_ONLY_"+tc.name)
+			extended, txs, block := quickLaneBlock(t, key, root)
+			block.Height = tc.height
+
+			require.Equal(t, outpointOnly, bv.quickValidateOutpointOnly(block))
+
+			// A block's subtree data carries its transactions unextended.
+			layout := make([][]*bt.Tx, len(extended))
+			for i, subtree := range extended {
+				for _, tx := range subtree {
+					layout[i] = append(layout[i], withoutParentOutputs(tx))
+				}
+			}
+
+			for i := range layout {
+				batch := quickLaneBatch(t, bv, block, layout, i, i+1, outpointOnly)
+				require.NoError(t, bv.createAndSpendUTXOsForBatch(context.Background(), block, batch))
+			}
+
+			if outpointOnly {
+				require.Zero(t, store.inputs.Load(), "no parent output is read below the checkpoint")
+			} else {
+				// a0, a2 and a4 spend root, which is outside the block.
+				require.Equal(t, int64(3), store.inputs.Load())
+			}
+
+			a0, a1, a2, a3, a4 := txs[0], txs[1], txs[2], txs[3], txs[4]
+			requireSpentBy(t, store, root, 0, a0)
+			requireSpentBy(t, store, root, 1, a2)
+			requireSpentBy(t, store, root, 2, a4)
+			requireSpentBy(t, store, a0, 0, a1)
+			requireSpentBy(t, store, a1, 0, a3)
+		})
+	}
+}
+
+// aerospikeSkipsUtxoHash says whether the Aerospike server under test proves the outpoint-only
+// skip: stock Aerospike runs teranode.lua, which does; a fork image (AEROSPIKE_CONTAINER_IMAGE)
+// does only when AEROSPIKE_EXPECT_OUTPOINT_ONLY=true says its mod-teranode reads the skip.
+func aerospikeSkipsUtxoHash() bool {
+	return os.Getenv("AEROSPIKE_CONTAINER_IMAGE") == "" || os.Getenv("AEROSPIKE_EXPECT_OUTPOINT_ONLY") == "true"
+}
+
+// withoutParentOutputs is a copy of tx whose inputs carry no parent output.
+func withoutParentOutputs(tx *bt.Tx) *bt.Tx {
+	clone := tx.Clone()
+	for _, input := range clone.Inputs {
+		input.PreviousTxScript = nil
+		input.PreviousTxSatoshis = 0
+	}
+
+	clone.SetExtended(false)
+
+	return clone
+}
+
+// countingBlobStore counts the reads of an external store.
+type countingBlobStore struct {
+	blob.Store
+
+	reads atomic.Int64
+}
+
+func (s *countingBlobStore) Get(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...bloboptions.FileOption) ([]byte, error) {
+	s.reads.Add(1)
+
+	return s.Store.Get(ctx, key, fileType, opts...)
+}
+
+func (s *countingBlobStore) GetIoReader(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...bloboptions.FileOption) (io.ReadCloser, error) {
+	s.reads.Add(1)
+
+	return s.Store.GetIoReader(ctx, key, fileType, opts...)
+}
+
+// A block of many children of a few parents stored outside Aerospike, the shape that made block
+// 894,462 slow: below the checkpoint the children spend by outpoint and no parent file is read;
+// above it every child's input reads its parent's outputs. It logs the counts and the time.
+func TestQuickValidate_AerospikeManyChildrenOfFewParents(t *testing.T) {
+	const (
+		parents         = 4
+		childrenPerSide = 256
+		subtrees        = 64
+	)
+
+	for _, tc := range []struct {
+		name            string
+		height          uint32
+		belowCheckpoint bool
+	}{
+		{name: "below the checkpoint", height: 100, belowCheckpoint: true},
+		{name: "above the checkpoint", height: 1500},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tSettings := quickTestSettings(t, true)
+			tSettings.UtxoStore.ExternalizeAllTransactions = true
+
+			inner := openQuickLaneAerospike(t, tSettings, false)
+			aero, ok := utxo.As[*utxoaerospike.Store](inner)
+			require.True(t, ok)
+
+			files := &countingBlobStore{Store: blobmemory.New()}
+			aero.SetExternalStore(files)
+
+			store := &decorateCountingStore{Store: inner}
+			bv := newQuickTestBlockValidation(t, tSettings, store)
+
+			outpointOnly := tc.belowCheckpoint && utxo.OutpointOnlySpendReady(store)
+			require.Equal(t, tc.belowCheckpoint && aerospikeSkipsUtxoHash(), outpointOnly)
+
+			// Each subtree holds children of every parent, so each batch reads every parent again.
+			layout := make([][]*bt.Tx, subtrees)
+			roots := make([]*bt.Tx, parents)
+			lastChild := make([]*bt.Tx, parents)
+
+			for p := range parents {
+				root, key := seedRoot(t, store, childrenPerSide, fmt.Sprintf("AERO_FAN_OUT_%s_%d", tc.name, p))
+				roots[p] = root
+
+				for vout := range childrenPerSide {
+					child := withoutParentOutputs(spendOf(t, key, root, uint32(vout), 90_000)) //nolint:gosec // a small fixture index
+					layout[vout%subtrees] = append(layout[vout%subtrees], child)
+					lastChild[p] = child
+				}
+			}
+
+			block := netBlockFor(layout)
+			block.Height = tc.height
+			require.Equal(t, outpointOnly, bv.quickValidateOutpointOnly(block))
+
+			readsBefore := files.reads.Load()
+			start := time.Now()
+
+			for i := range layout {
+				batch := quickLaneBatch(t, bv, block, layout, i, i+1, outpointOnly)
+				require.NoError(t, bv.createAndSpendUTXOsForBatch(context.Background(), block, batch))
+			}
+
+			elapsed := time.Since(start)
+			fileReads := files.reads.Load() - readsBefore
+
+			t.Logf("outpoint-only %t: %d children of %d external parents in %d subtrees, %d parent outputs read, %d external file reads, %s",
+				outpointOnly, parents*childrenPerSide, parents, subtrees, store.inputs.Load(), fileReads, elapsed)
+
+			if outpointOnly {
+				require.Zero(t, store.inputs.Load())
+				require.Zero(t, fileReads, "no parent file is read")
+			} else {
+				require.Equal(t, int64(parents*childrenPerSide), store.inputs.Load())
+				require.Positive(t, fileReads)
+			}
+
+			for p, root := range roots {
+				requireSpentBy(t, store, root, childrenPerSide-1, lastChild[p])
+			}
+		})
+	}
 }

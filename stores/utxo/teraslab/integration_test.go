@@ -148,6 +148,42 @@ func TestSetConflictingDirect(t *testing.T) {
 	})
 }
 
+// TestConflictingTxHashesDirect pins that ConflictingTxHashes answers from the
+// server's conflicting index (indexed=true) and tracks the flag: a tx appears
+// once it is set conflicting and drops out once it is cleared.
+func TestConflictingTxHashesDirect(t *testing.T) {
+	store, _, deferFn := initTeraSlabWithDefaults(t)
+	defer deferFn()
+	ctx := context.Background()
+
+	tx := newTestTx(t)
+	_, err := store.Create(ctx, tx, 0)
+	require.NoError(t, err)
+
+	hash := *tx.TxIDChainHash()
+
+	hashes, indexed, err := store.ConflictingTxHashes(ctx)
+	require.NoError(t, err)
+	require.True(t, indexed, "the server holds a conflicting index, so indexed must be true")
+	require.NotContains(t, hashes, hash, "a freshly created tx is not conflicting")
+
+	_, _, err = store.SetConflicting(ctx, []chainhash.Hash{hash}, true)
+	require.NoError(t, err)
+
+	hashes, indexed, err = store.ConflictingTxHashes(ctx)
+	require.NoError(t, err)
+	require.True(t, indexed)
+	require.Contains(t, hashes, hash, "a conflicting tx must be reported by the index")
+
+	_, _, err = store.SetConflicting(ctx, []chainhash.Hash{hash}, false)
+	require.NoError(t, err)
+
+	hashes, indexed, err = store.ConflictingTxHashes(ctx)
+	require.NoError(t, err)
+	require.True(t, indexed)
+	require.NotContains(t, hashes, hash, "a cleared tx must drop out of the index")
+}
+
 func TestGetConflictingChildren(t *testing.T) {
 	store, _, deferFn := initTeraSlabWithDefaults(t)
 	defer deferFn()

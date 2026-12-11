@@ -10,6 +10,14 @@ import (
 // Ensure Store implements the pruner.PrunerServiceProvider interface.
 var _ pruner.PrunerServiceProvider = (*Store)(nil)
 
+// Stamper returns pruner.NoStamp: a TeraSlab UTXO carries its block from the
+// moment it is mined (SetMinedMulti writes the block info onto the record), so
+// there is nothing for a deep stamping pass to write. Mirrors the SQL and
+// Aerospike backends.
+func (s *Store) Stamper() pruner.Stamper {
+	return pruner.NoStamp
+}
+
 // GetPrunerService returns a pruner service for the TeraSlab store.
 //
 // Unlike the SQL/Aerospike backends — which run a client-side DAH cleaner that

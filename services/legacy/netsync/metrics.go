@@ -18,6 +18,7 @@ var (
 	prometheusLegacyNetsyncParkedBlocks              prometheus.Gauge
 	prometheusLegacyNetsyncParkedBytes               prometheus.Gauge
 	prometheusLegacyNetsyncOrphansAbandoned          prometheus.Counter
+	prometheusLegacyNetsyncRelayedTxDropped          prometheus.Counter
 	prometheusLegacyNetsyncOrphanTime                prometheus.Histogram
 
 	// prometheusLegacyNetsyncFrontierRaces counts blocks asked of a second peer because the
@@ -46,6 +47,13 @@ var (
 	// prometheusLegacyNetsyncParkDispositions counts applyParkDisposition calls by
 	// the row's name. See block_park_policy.go.
 	prometheusLegacyNetsyncParkDispositions *prometheus.CounterVec
+
+	// prometheusLegacyNetsyncInvDropped counts transaction announcements
+	// dropped without being asked for, in hashes, by reason, and
+	// prometheusLegacyNetsyncInvQueuedHashes is the hashes charged to the node
+	// cap, from the read loop until a lookup finishes. See inv_queue.go.
+	prometheusLegacyNetsyncInvDropped      *prometheus.CounterVec
+	prometheusLegacyNetsyncInvQueuedHashes prometheus.Gauge
 
 	prometheusMetricsInitOnce sync.Once
 )
@@ -148,6 +156,14 @@ func _initPrometheusMetrics() {
 	})
 	prometheus.MustRegister(prometheusLegacyNetsyncOrphansAbandoned)
 
+	prometheusLegacyNetsyncRelayedTxDropped = prometheus.NewCounter(prometheus.CounterOpts{
+		Namespace: "teranode",
+		Subsystem: "legacy_netsync",
+		Name:      "relayed_tx_dropped_total",
+		Help:      "Transactions relayed by legacy peers and dropped unvalidated: the relay queue was full or over its byte budget, the peer left before it was registered, or the sync manager stopped",
+	})
+	prometheus.MustRegister(prometheusLegacyNetsyncRelayedTxDropped)
+
 	prometheusLegacyNetsyncOrphanTime = prometheus.NewHistogram(prometheus.HistogramOpts{
 		Namespace: "teranode",
 		Subsystem: "legacy_netsync",
@@ -185,7 +201,7 @@ func _initPrometheusMetrics() {
 		Namespace: "teranode",
 		Subsystem: "legacy_netsync",
 		Name:      "park_backstop_bytes",
-		Help:      "The bytes_ahead figure at which no block further ahead is asked for until the chain catches up; a constant",
+		Help:      "The bytes_ahead figure at which the download pass asks for no block further ahead until the chain catches up (blocks announced above the last checkpoint bypass it): legacy_parkBackstopBytes",
 	})
 	prometheus.MustRegister(prometheusLegacyNetsyncParkBackstopBytes)
 
@@ -261,9 +277,6 @@ func _initPrometheusMetrics() {
 	})
 	prometheus.MustRegister(prometheusLegacyNetsyncDownloadBlocksReasked)
 
-	// The backstop is a constant, published once so a dashboard can divide by it.
-	prometheusLegacyNetsyncParkBackstopBytes.Set(float64(parkBackstopBytes))
-
 	prometheusLegacyNetsyncParkDispositions = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: "teranode",
 		Subsystem: "legacy_netsync",
@@ -277,4 +290,24 @@ func _initPrometheusMetrics() {
 	for _, d := range parkDispositionRows {
 		prometheusLegacyNetsyncParkDispositions.WithLabelValues(d.name)
 	}
+
+	prometheusLegacyNetsyncInvDropped = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "teranode",
+		Subsystem: "legacy_netsync",
+		Name:      "inv_dropped_total",
+		Help:      "Transaction announcements from legacy peers dropped without being asked for, in hashes, by reason: the peer was over its share, the node was over legacy_invQueueMaxHashes, every handler slot was taken, the peer's request queue was full, or the store read failed",
+	}, []string{"reason"})
+	prometheus.MustRegister(prometheusLegacyNetsyncInvDropped)
+
+	for _, reason := range invDropReasons {
+		prometheusLegacyNetsyncInvDropped.WithLabelValues(reason)
+	}
+
+	prometheusLegacyNetsyncInvQueuedHashes = prometheus.NewGauge(prometheus.GaugeOpts{
+		Namespace: "teranode",
+		Subsystem: "legacy_netsync",
+		Name:      "inv_queued_hashes",
+		Help:      "Transaction announcements from legacy peers held from the read loop until a lookup worker finishes with them, in hashes; legacy_invQueueMaxHashes bounds it",
+	})
+	prometheus.MustRegister(prometheusLegacyNetsyncInvQueuedHashes)
 }

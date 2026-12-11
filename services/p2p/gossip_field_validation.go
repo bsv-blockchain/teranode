@@ -52,8 +52,9 @@ func checkGossipString(field, value string, maxLen int) error {
 }
 
 // checkGossipHex rejects a peer-supplied string that exceeds maxLen bytes or
-// contains a non-hexadecimal character. Empty values pass: hash fields are
-// optional in gossip messages.
+// contains a non-hexadecimal character. Empty and short values pass here;
+// handlers whose hash is mandatory (block, subtree) enforce the exact
+// 64-character form themselves via parseHash / sanitizeAdvertisedTip.
 func checkGossipHex(field, value string, maxLen int) error {
 	if len(value) > maxLen {
 		return errors.NewInvalidArgumentError("%s length %d exceeds max %d", field, len(value), maxLen)
@@ -155,9 +156,11 @@ func (m *RejectedTxMessage) validateFields() error {
 }
 
 // sanitizeFields bounds the display-only free-text fields of a rejected-tx
-// message in place. The reason is validator error text and may legitimately
-// be long, so it gets a larger bound than other display strings and is
-// truncated rather than treated as a violation.
+// message in place. On ingress the reason may be validator error text from a
+// pre-upgrade peer and legitimately long, so it gets a larger bound than other
+// display strings and is truncated rather than treated as a violation. What
+// this node sends is narrower: rejectedTxHandler holds its own reason to the
+// closed grammar in util/rejectedtx before this runs.
 func (m *RejectedTxMessage) sanitizeFields() {
 	m.ClientName = sanitizePeerDisplayString(m.ClientName, maxPeerDisplayStringLen)
 	m.Reason = sanitizePeerDisplayString(m.Reason, maxGossipReasonLen)

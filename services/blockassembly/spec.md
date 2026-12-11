@@ -142,7 +142,10 @@ The implementation MAY apply additional usage-derived ceilings; such ceilings ar
 
 **BA-SOLUTION-007.** When any post-validation step in BA-SOLUTION-003 fails after the block has already been submitted, the service MUST invalidate the block via the Blockchain client and continue serving new candidates.
 
-**BA-SOLUTION-008.** A solution that produces an invalid block (fails block validation) MUST cause: (a) the offending candidate's tracking entry to be deleted; (b) a full Reset of the assembler. The chain MUST NOT change as a consequence of an invalid solution.
+**BA-SOLUTION-008.** A solution that produces an invalid block (fails block validation) MUST be rejected, and the chain MUST NOT change as a consequence. What else happens depends on the cause:
+
+- When the block breaks a consensus rule on data the miner chose (its timestamp, block version or coinbase), local assembly state did not cause the fault and a reset would not stop it recurring. The candidate's tracking entry SHALL be kept, since every miner on that candidate was handed the same coinbase, and the assembler SHALL NOT reset. The entry goes when its TTL lapses or a block is mined, as in bitcoin-sv, where an invalid `submitminingsolution` leaves the candidate alone.
+- Any other validation failure (corrupt body, duplicate transaction, merkle mismatch, processing or storage error) points at what this node built, and MUST cause (a) the offending candidate's tracking entry to be deleted and (b) a full Reset of the assembler.
 
 ### Chain-Tip and Reorg Contract (`BA-REORG-NNN`)
 
@@ -156,9 +159,11 @@ The implementation MAY apply additional usage-derived ceilings; such ceilings ar
 
 **BA-REORG-005.** The service SHALL always build subsequent candidates on the chain tip with the most accumulated proof of work known to the Blockchain service at the moment the candidate is generated.
 
-**BA-REORG-006.** The service MUST perform a full reset rather than an in-place reorganization when the deeper side of the reorganization (blocks moved back or forward from the common ancestor) is at least the effective UTXO store block height retention (`GetUtxoStoreBlockHeightRetention()`: the global retention plus the UTXO store adjustment, floored at 0; 0 disables this rule), at any height, or when it is at least the coinbase-maturity threshold and the current chain height is greater than 1000.
+**BA-REORG-006.** The service MUST perform a full reset rather than an in-place reorganization when the deeper side of the reorganization (blocks moved back or forward from the common ancestor) is at least the effective UTXO store block height retention (`GetUtxoStoreBlockHeightRetention()`: the global retention plus the UTXO store adjustment, floored at 0; 0 disables this rule), at any height, or when it is at least the coinbase-maturity threshold and the current chain height is greater than 1000. BA-REORG-012 takes precedence when the blocks moved back reach the retention.
 
-**BA-REORG-007.** Advancement of the service's best-block reference SHALL be atomic with successful completion of subtree-processor reconciliation for the new tip. A partial failure during reorg or move-forward MUST leave the best-block reference unchanged.
+**BA-REORG-012.** A reset, however it is reached, that moves back at least the effective UTXO store block height retention MUST NOT run unless an operator asked for it. The service MUST halt instead: it serves no mining candidates and accepts no mining solutions (a solution that has passed the last halt check before its block is added may still be added), it follows no further best-block changes, it logs one `MANUAL INTERVENTION REQUIRED` line, and it sets `teranode_blockassembly_deep_reorg_halted` to 1. Block validation waits for block assembly to be within `blockvalidation_maxBlocksBehindBlockAssembly` blocks (20 by default) of each block it validates, so once the chain is that far past the halted tip, block validation, legacy sync and the pruner stop too: the node stops following the chain until the operator acts. The halt does not fail the readiness check, because clients, `resetblockassembly` among them, reach block assembly through a Kubernetes Service that sends traffic only to ready pods. The halt MUST be recorded under the blockchain state key `BlockAssemblerDeepReorgHalt` so a restart stays halted, and only an operator reset (`resetblockassembly`) that completes lifts it and clears the record. The pruner deletes a fully spent UTXO record once the tip reaches its stamp, its last spend or mined height plus the retention plus `utxostore_unminedTxRetention`, so a child keeps its parent for at least the retention after its own block, while the pruner runs at every height with parent preservation on (`pruner_skipPreserveParents` off, `utxostore_parentPreservationBlocks` above 0) on the Aerospike, SQL and Pebble stores; the utxoset store keeps its own retention; and transactions a reset moving back the retention or more returns to the mempool may spend parents the store no longer holds; the reset's reload would drop them without a trace. The move-back counts only blocks taken back, not the blocks both chains share that the block locators include. A retention of 0 disables this rule.
+
+**BA-REORG-007.** Advancement of the service's best-block reference SHALL be atomic with successful completion of subtree-processor reconciliation for the new tip. A partial failure during reorg or move-forward MUST leave the best-block reference unchanged, and MUST leave the transaction map consistent with the subtrees it leaves in place.
 
 **BA-REORG-008.** The operational state SHALL return to `Running` at the end of every reconciliation cycle, regardless of cycle outcome. The service MUST NOT be wedged in `Reorging`, `MovingUp`, or other transient states due to reconciliation failure.
 
@@ -197,7 +202,7 @@ For any transaction failing validation, the operation SHALL mark it conflicting 
 
 **BA-STARTUP-009.** The service SHALL provide `CheckBlockAssembly` to verify the internal consistency of the assembly state and subtree processor. The operation returns success or an error describing the inconsistency found.
 
-**BA-STARTUP-010.** Reset variants MUST NOT reject ingest. `AddTx`, `AddTxBatch`, and `AddTxBatchColumnar` SHALL continue to accept and queue transactions throughout the duration of a reset. Only subtree completion is paused for the reset duration.
+**BA-STARTUP-010.** Reset variants MUST NOT reject ingest on their own account. `AddTx`, `AddTxBatch`, and `AddTxBatchColumnar` SHALL continue to accept and queue transactions throughout the duration of a reset. Only subtree completion is paused for the reset duration. When `blockassembly_maxTransactionsInMemory` is positive, the reset's unmined reload counts as a load (BA-STARTUP-003): the held count reads at least the limit for the duration of the reload, so a non-block batch is refused with `ERR_THRESHOLD_EXCEEDED` (held) until the reload completes, and block batches (`inBlock`) are admitted. The refusal is the limit's, not the reset's, and `GetBlockAssemblyQueueStats` reports the held count so the validator's Kafka backpressure pauses instead of dropping. The limit assumes trusted gRPC callers: the `inBlock` flag lifts it, like the other trust flags on these RPCs, so operators who expose gRPC SHOULD set `security_level_grpc`. Because block assembly cannot tell a validator that never sends `inBlock` from a mempool batch, operators MUST upgrade every validator and subtree-validation pod to a build that sends it before enabling the limit, and keep `blockassembly_maxTransactionsInMemory` at 0 until then: a block transaction refused as held by a new block assembly is otherwise accepted and unlocked by an old validator without a template entry. A validator that polls a held count at the limit sheds an ingest transaction before any UTXO store work with the same held marker, and the transaction crossing the limit between two polls takes the refusal and unwind. A block transaction that the ingest queue bound refuses stays Locked and is counted in `teranode_validator_shed_inblock_dropped_total`; operators SHOULD watch it, and a block assembly reset or restart runs the unmined reload, which reads Locked unmined records, adds them to the template and unlocks them.
 
 **BA-STARTUP-011.** All reset variants MUST be gated behind the BA-STARTUP-003 unmined-loading guard and SHALL be rejected during startup recovery.
 
@@ -241,13 +246,15 @@ For any transaction failing validation, the operation SHALL mark it conflicting 
 
 ### Observability Contract (`BA-OBSERVABILITY-NNN`)
 
-**BA-OBSERVABILITY-001.** The service SHALL expose `GetBlockAssemblyState` returning at minimum: `BlockAssemblyState` (string); `SubtreeProcessorState` (string); `CurrentHeight` (uint32); `CurrentHash` (bytes); `QueueCount` (int64); `SubtreeCount` (uint32); `SubtreeSize` (uint32); `TxCount` (uint64); `RemoveMapCount` (uint32); list of current subtree hashes.
+**BA-OBSERVABILITY-001.** The service SHALL expose `GetBlockAssemblyState` returning: `BlockAssemblyState` (string); `SubtreeCount` (uint32); `TxCount` (uint64); `QueueCount` (int64); `CurrentHeight` (uint32), the height of the current block; and the processed block of BA-OBSERVABILITY-004a. Every field is an atomic read; the call MUST NOT wait on the subtree processor's main loop.
 
 **BA-OBSERVABILITY-002.** `BlockAssemblyState` SHALL take values from a fixed enumeration: `"starting"`, `"running"`, `"resetting"`, `"reorging"`, `"moving_up"`, `"blockchain_subscription"`, `"idle"`.
 
 **BA-OBSERVABILITY-003.** `BlockAssemblyState == "running"` SHALL be reported if and only if all the following hold: unmined-transaction recovery is complete; the service is not mid-reset; the service is not mid-reorg; the service is not currently processing a block notification; the Blockchain service is reachable.
 
 **BA-OBSERVABILITY-004.** `GetBlockAssemblyState` MUST be safe to call from any operational state, including `Idle`. It MUST NOT mutate state and MUST NOT block.
+
+**BA-OBSERVABILITY-004a.** `GetBlockAssemblyState` SHALL report `ProcessedBlock`: the height and hash of the block block assembly last finished moving to, or after a start the saved tip it resumed from, with a generation that changes whenever a reorg or reset takes blocks off its chain and starts at a random value each time it starts. Block, height and generation are published together as one value. The block MUST rise only when a move, catch-up, reorg or reset succeeds: `reset()` publishes its target as the current block before `SubtreeProcessor.Reset` creates that range's coinbases (see BA-CONFIG-009), so `CurrentHeight` can be ahead of it. Before a reorg or reset takes blocks off the chain it MUST change the generation and, if the block is above their common ancestor, drop to that ancestor, because their coinbases are removed before the new chain's are created; a failed move leaves it there. Until `Start` has run the startup coinbase check, `ProcessedBlock` MUST be unset, never height zero, and `ReportsProcessedBlock` is set so a caller can tell this apart from a block assembly that does not report it. That check scans a bounded window below the tip and lets startup continue when it cannot repair a missing coinbase, so the published tip is no stronger than the check. A caller's earlier read is not revoked when a later reorg lowers the block; Block Validation compares the generation before and after a floater verdict (BV-BODY-014a in the Block Validation spec). Block Validation's and Legacy's readiness wait (`WaitForBlockAssemblyReady`) reads `ProcessedBlock`. Against a block assembly that does not report it, the client uses `CurrentHeight` and reports the generation as unknown.
 
 **BA-OBSERVABILITY-005.** `HealthGRPC` SHALL return liveness status. It MUST be safe to call from any operational state.
 
@@ -369,7 +376,7 @@ The Block Assembly service exposes 18 gRPC operations. Each is governed by the r
 | **Valid states** | `Running` |
 | **Request validation** | Candidate ID is 32 bytes; nonce + version present; if a coinbase tx is supplied, exactly one input with valid script-sig length |
 | **Success effect** | Block validated, coinbase persisted, block submitted to Blockchain, JobStore wiped (BA-CANDIDATE-005) |
-| **Error responses** | `NotFound` for unknown/expired candidate; `candidate is stale: chain has already advanced past its parent` for linear-extension stale; passthrough block-validation error for invalid block (triggers full Reset); Idle / loading guards |
+| **Error responses** | `InvalidArgument` if the candidate ID is not 32 bytes; `NotFound` for unknown/expired candidate; `candidate is stale: chain has already advanced past its parent` for linear-extension stale; block-validation error for an invalid block (a full Reset only when the fault is in what this node built, per BA-SOLUTION-008); Idle / loading guards |
 | **Idempotency** | No |
 | **Concurrency** | Single-mining-process assumption (BA-CANDIDATE-008) |
 | **Persistence** | Coinbase tx written to TX store; coinbase UTXOs to UTXO store; block submitted to Blockchain |
@@ -385,7 +392,7 @@ The Block Assembly service exposes 18 gRPC operations. Each is governed by the r
 | **Success effect** | Assembly state realigned to current best block header |
 | **Error responses** | `service not ready` during startup recovery (BA-STARTUP-011) |
 | **Idempotency** | Yes (calling repeatedly converges) |
-| **Concurrency** | Ingest continues during reset (BA-STARTUP-010) |
+| **Concurrency** | Ingest continues during reset (BA-STARTUP-010); with `blockassembly_maxTransactionsInMemory` set, non-block ingest is refused as held while the reset reloads |
 | **Persistence** | None directly; downstream effects flow through normal paths |
 | **Requirement IDs** | BA-STARTUP-006, BA-STARTUP-010, BA-STARTUP-011 |
 
@@ -443,7 +450,7 @@ The Block Assembly service exposes 18 gRPC operations. Each is governed by the r
 | **Idempotency** | Yes |
 | **Concurrency** | Safe; non-blocking (BA-OBSERVABILITY-004) |
 | **Persistence** | None |
-| **Requirement IDs** | BA-OBSERVABILITY-001 through BA-OBSERVABILITY-004 |
+| **Requirement IDs** | BA-OBSERVABILITY-001 through BA-OBSERVABILITY-004a |
 
 ### `GenerateBlocks`
 
@@ -547,7 +554,7 @@ stateDiagram-v2
 |---|---|---|---|---|---|---|---|
 | `HealthGRPC` | accept | accept | accept | accept | accept | accept | accept |
 | `GetBlockAssemblyState` | accept | accept | accept | accept | accept | accept | accept |
-| `AddTx` / `AddTxBatch` / `AddTxBatchColumnar` | reject (not ready) | reject (not ready) | accept (enqueue) | accept (enqueue) | accept (enqueue) | accept (enqueue) | reject (idle) |
+| `AddTx` / `AddTxBatch` / `AddTxBatchColumnar` | reject (not ready) | reject (not ready) | accept (enqueue) | accept (enqueue); with the in-memory limit set, non-block batches are refused as held while the reset reloads | accept (enqueue) | accept (enqueue) | reject (idle) |
 | `RemoveTx` | reject (not ready) | reject (not ready) | accept | accept | accept | accept | reject (idle) |
 | `GetMiningCandidate` | reject (not ready) | reject (not ready) | accept | accept (stale data) | accept (stale data) | accept (stale data) | reject (idle) |
 | `GetCurrentDifficulty` | reject (not ready) | reject (not ready) | accept | accept | accept | accept | reject (idle) |
@@ -600,7 +607,9 @@ stateDiagram-v2
 
 **AC-BA-CANDIDATE-006.1.** Given a candidate was issued before an external block extended the local chain, when the chain has advanced (linear extension) but no JobStore eviction has occurred, then `SubmitMiningSolution` for the now-stale candidate MUST return the stale-chain error per BA-SOLUTION-005.
 
-**AC-BA-SOLUTION-008.1.** Given a candidate is solved with a nonce that produces a block failing block validation, when `SubmitMiningSolution` is invoked, then the chain MUST NOT be modified, the candidate MUST be removed from the JobStore, and the assembler MUST be in `Resetting` (transitioning to `Running`) immediately afterward.
+**AC-BA-SOLUTION-008.1.** Given a solution whose block breaks a consensus rule on data the miner chose (for example a coinbase that overpays), when `SubmitMiningSolution` is invoked, then the chain MUST NOT be modified, the candidate MUST still be recognized, and the assembler MUST NOT reset.
+
+**AC-BA-SOLUTION-008.2.** Given a solution whose block fails validation because of what this node built (for example a duplicate transaction in assembly), when `SubmitMiningSolution` is invoked, then the chain MUST NOT be modified, the candidate MUST be removed from the JobStore, and the assembler MUST be in `Resetting` (transitioning to `Running`) immediately afterward.
 
 **AC-BA-REORG-006.1.** Given a competing chain arrives with a depth from common ancestor of 150 blocks at current chain height of 5000 (coinbase maturity threshold = 100), then the service MUST perform a full reset and MUST NOT execute move-back / move-forward in place.
 
@@ -610,7 +619,9 @@ stateDiagram-v2
 
 **AC-BA-STARTUP-007.1.** Given an unmined transaction T whose input is recorded in the UTXO store as spent by a different transaction T', when `ResetBlockAssemblyValidateInputs` is invoked, then T MUST be marked conflicting, T's descendants in the assembly pipeline MUST be evicted, and the operation MUST complete successfully.
 
-**AC-BA-STARTUP-010.1.** Given the service is in `Resetting` due to an in-flight `ResetBlockAssembly`, when `AddTxBatch` is invoked, then the request MUST be accepted and the transactions MUST be present in the queue when the reset completes.
+**AC-BA-STARTUP-010.1.** Given the service is in `Resetting` due to an in-flight `ResetBlockAssembly` and `blockassembly_maxTransactionsInMemory` is zero, when `AddTxBatch` is invoked, then the request MUST be accepted and the transactions MUST be present in the queue when the reset completes.
+
+**AC-BA-STARTUP-010.2.** Given the service is in `Resetting` and `blockassembly_maxTransactionsInMemory` is positive, when a non-block `AddTxBatch` is invoked while the reset reloads its unmined transactions, then the request MUST be refused with `ERR_THRESHOLD_EXCEEDED` marked as held, a block batch (`inBlock`) MUST be accepted, and a non-block batch invoked after the reload completes MUST be accepted while the held count is below the limit.
 
 **AC-BA-DEPENDENCY-002.1.** Given the Blockchain service has returned three consecutive errors within a 30-second window with no successful interleaved call, when the service evaluates dependency health, then it MUST transition to `Idle` and `GetBlockAssemblyState` MUST report `BlockAssemblyState == "idle"` within one probe interval.
 
@@ -794,6 +805,21 @@ The current implementation does not validate `InitialMerkleItemsPerSubtree` and 
 *Affects:* BA-SUBTREE-024.
 The current implementation hardcodes `50` as the anti-creep threshold at `subtreeprocessor/SubtreeProcessor.go:1600`. The spec requires it to be a function of `MinimumMerkleItemsPerSubtree` so the gate scales with deployment configuration.
 *Work required:* replace the hardcoded constant with a derived value (e.g. a small multiple of `MinimumMerkleItemsPerSubtree`); the chosen factor MUST be commented in the source.
+
+**GAP-BA-004.** A fork reorg that fails inside its move-back's bulk build leaves the moved-back transactions in the transaction map.
+*Affects:* BA-REORG-007.
+A failed fork reorg keeps the subtrees and transaction map of its last completed step, and a step that fails part way puts back its own input. The move-back, though, writes the moved-back block's transactions into `currentTxMap` in place before its bulk build, and when that build fails it puts back only the subtrees it started from. Those transactions stay in the map, which then no longer matches the subtrees (`CheckSubtreeProcessor` reports the mismatch), contrary to BA-REORG-007. Only a reset may run after a failed fork reorg (`failedForkReorgNeedsReset`), and it clears the map, which hides the stale entries. Proof: `TestKnownDefect_MoveBackBuildFailureLeavesMovedBackTxsInTheMap` (build tag `bagaps`).
+*Work required:* have the move-back delete the entries it inserted (it knows them from `wasSet`) when its build fails.
+
+**GAP-BA-005.** Coinbase persistence failure does not stop or invalidate the block.
+*Affects:* BA-SOLUTION-003, BA-SOLUTION-007.
+`submitMiningSolution` logs a failed coinbase write to the TX store, then submits the block to the Blockchain service anyway and returns `Ok`. Nothing invalidates the block afterwards, so the chain advances on a block whose coinbase transaction was never persisted. Proof: `TestKnownDefect_CoinbaseStoreFailureStillSubmitsBlock` (build tag `bagaps`).
+*Work required:* fail the submission before `AddBlock` when the coinbase cannot be persisted, or invalidate the block via the Blockchain client per BA-SOLUTION-007.
+
+**GAP-BA-006.** `GetMiningCandidate` is not gated during the startup load of unmined transactions.
+*Affects:* BA-STATE-001, BA-CANDIDATE-001.
+`GetMiningCandidate` checks only that the blockchain FSM is `RUNNING`. During startup recovery the FSM is usually already `RUNNING` while block assembly is still reloading unmined transactions, so a miner can be handed a candidate that omits transactions not yet reloaded; the state matrix says `LoadingUnmined` must reject. From reading the code (not reproduced against a real restart), the subtree processor has not started yet during the startup load, so the call waits up to 5 seconds for a snapshot and then returns an empty-block candidate. Proof: `TestKnownDefect_GetMiningCandidateServesWhileUnminedTxsLoading` (build tag `bagaps`). That test sets the loading flag on a running assembler, so it cannot tell the startup load from a reset reload.
+*Work required:* reject `GetMiningCandidate` with "service not ready" during the startup load only. The `unminedTransactionsLoading` flag is not the right signal: every reset reload sets it too, and in `Resetting` the matrix says "accept (stale data)", which today returns an empty block on the chain tip (pinned by `TestGetMiningCandidate_BlockProcessingStatesBuildOnChainTip`). Gate on a startup-specific signal instead, and keep serving empty candidates during a reset.
 
 ---
 

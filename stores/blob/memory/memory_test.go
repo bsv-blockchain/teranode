@@ -155,6 +155,19 @@ func TestMemory_SetAndGet(t *testing.T) {
 	if err == nil || !errors.Is(err, errors.ErrNotFound) {
 		t.Errorf("expected ErrNotFound, got %v", err)
 	}
+
+	// Format version 2 gives the stored file the 2.0 magic.
+	v2Key := []byte("2.0")
+	require.NoError(t, store.Set(context.Background(), v2Key, fileformat.FileTypeTx, value, options.WithFormatVersion(fileformat.FormatVersion2)))
+	v2Hash := hashKey(v2Key, fileformat.FileTypeTx, options.MergeOptions(store.options, nil))
+	require.Contains(t, store.blobs, v2Hash)
+	require.True(t, bytes.HasPrefix(store.blobs[v2Hash].data, []byte("T-2.0   ")))
+
+	// A Set refused for its format version records neither the key nor a set.
+	sets := store.Counters["set"]
+	require.Error(t, store.Set(context.Background(), []byte("no-2.0"), fileformat.FileTypeTesting, value, options.WithFormatVersion(fileformat.FormatVersion2)))
+	require.Equal(t, sets, store.Counters["set"])
+	require.NotContains(t, store.keys, hashKey([]byte("no-2.0"), fileformat.FileTypeTesting, options.MergeOptions(store.options, nil)))
 }
 
 func TestMemory_SetFromReader(t *testing.T) {
@@ -203,6 +216,21 @@ func TestMemory_TTLOperations(t *testing.T) {
 	}
 
 	// DAH verification now done via pruner service in e2e tests
+
+	// An extend-only SetDAH moves the height only later, and leaves a permanent blob permanent.
+	storedDAH := func() uint32 {
+		return store.blobs[hashKey(key, fileformat.FileTypeTesting, options.MergeOptions(store.options, nil))].dah
+	}
+
+	require.NoError(t, store.SetDAH(context.Background(), key, fileformat.FileTypeTesting, 8, options.WithExtendOnly()))
+	require.Equal(t, uint32(10), storedDAH(), "an earlier height is not taken")
+
+	require.NoError(t, store.SetDAH(context.Background(), key, fileformat.FileTypeTesting, 20, options.WithExtendOnly()))
+	require.Equal(t, uint32(20), storedDAH(), "a later height is taken")
+
+	require.NoError(t, store.SetDAH(context.Background(), key, fileformat.FileTypeTesting, 0))
+	require.NoError(t, store.SetDAH(context.Background(), key, fileformat.FileTypeTesting, 30, options.WithExtendOnly()))
+	require.Zero(t, storedDAH(), "a permanent blob stays permanent")
 }
 
 func TestMemory_Exists(t *testing.T) {
@@ -320,4 +348,26 @@ func TestMemory_CloseStopsTTLCleaner(t *testing.T) {
 
 	// Closing twice must not panic on the already-cancelled context.
 	require.NoError(t, store.Close(context.Background()))
+}
+
+// TestMemoryBlockHeightAcrossGoroutines: the current block height is set while other goroutines
+// store blobs whose delete height derives from it; run with -race.
+func TestMemoryBlockHeightAcrossGoroutines(t *testing.T) {
+	store := New(options.WithDefaultBlockHeightRetention(10))
+
+	done := make(chan struct{})
+
+	go func() {
+		defer close(done)
+
+		for height := uint32(0); height < 200; height++ {
+			store.SetCurrentBlockHeight(height)
+		}
+	}()
+
+	for i := byte(0); i < 200; i++ {
+		require.NoError(t, store.Set(context.Background(), []byte{i}, fileformat.FileTypeTesting, []byte{i}))
+	}
+
+	<-done
 }

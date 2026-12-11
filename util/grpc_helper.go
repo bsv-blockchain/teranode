@@ -374,9 +374,39 @@ func RegisterPrometheusMetrics() {
 	})
 }
 
+// RetryTransient runs call as the retry interceptor GetGRPCClient installs runs a one-message call:
+// up to maxAttempts times (at least once, if ctx has not ended) while it fails with codes.Unavailable or
+// codes.DeadlineExceeded, retryBackoff apart (100 ms when zero, as GetGRPCClient defaults it),
+// counted in grpc_client_retries_total under callerName. It is for a streaming call, which the
+// interceptor does not cover.
+func RetryTransient(ctx context.Context, maxAttempts int, retryBackoff time.Duration, callerName string, call func(context.Context) error) error {
+	maxAttempts = max(maxAttempts, 1)
+
+	if retryBackoff == 0 {
+		retryBackoff = defaultRetryBackoff
+	}
+
+	invoker := func(ctx context.Context, _ string, _, _ interface{}, _ *grpc.ClientConn, _ ...grpc.CallOption) error {
+		return call(ctx)
+	}
+
+	return retryInterceptor(maxAttempts, retryBackoff, callerName)(ctx, "", nil, nil, nil, invoker)
+}
+
 // retryInterceptor creates a gRPC unary client interceptor that implements retry logic
 // for transient errors. It retries requests that fail with codes.Unavailable or
 // codes.DeadlineExceeded, with a fixed backoff delay between attempts.
+//
+// Retries stop as soon as the caller's context is cancelled or its deadline passes.
+// Callers bound their own deadlines (for example settings.RPC.ClientCallTimeout, 5s by
+// default), and those deadlines are not ours to override: without this check the loop
+// spent grpc_max_retries * grpc_retry_backoff — 40 * 250ms = ~10s at the defaults —
+// retrying a call whose caller had already given up (#1538). The error returned in that
+// case is a gRPC status derived from the context error, so callers that branch on
+// status.Code(err) see DeadlineExceeded/Canceled exactly as they would from a direct call.
+//
+// A codes.DeadlineExceeded raised by the *server* on a context that still has time left
+// is still retried: that is a genuine transient failure, not the caller's own deadline.
 //
 // Parameters:
 //   - maxAttempts: Total number of attempts including the initial call (e.g. 3 means 1 initial + 2 retries).
@@ -398,6 +428,13 @@ func retryInterceptor(maxAttempts int, retryBackoff time.Duration, callerName st
 		var err error
 
 		for i := 0; i < maxAttempts; i++ {
+			// A previous attempt exhausted the caller's deadline, or the caller
+			// gave up between attempts. Report that rather than the last transient
+			// status, which would misreport a local timeout as a remote failure.
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return status.FromContextError(ctxErr).Err()
+			}
+
 			err = invoker(ctx, method, req, reply, cc, opts...)
 			if err == nil {
 				return nil
@@ -408,10 +445,28 @@ func retryInterceptor(maxAttempts int, retryBackoff time.Duration, callerName st
 				break
 			}
 
+			// Check again if the caller's context ended after the invoker call but before the potential retry.
+			// This closes the final-attempt gap: with maxAttempts=1 and a cancel during the invoke,
+			// the interceptor must return Canceled, not Unavailable.
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return status.FromContextError(ctxErr).Err()
+			}
+
 			// Only count and sleep if there is a subsequent attempt
 			if i < maxAttempts-1 {
 				grpcClientRetriesTotal.WithLabelValues(callerName, status.Code(err).String()).Inc()
-				time.Sleep(retryBackoff)
+
+				// Back off, but return promptly if the caller's context ends during
+				// the wait. A bare time.Sleep ignores cancellation, so it kept the
+				// retry loop alive for its full budget past the deadline.
+				timer := time.NewTimer(retryBackoff)
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+
+					return status.FromContextError(ctx.Err()).Err()
+				case <-timer.C:
+				}
 			}
 		}
 
@@ -551,9 +606,18 @@ func loadTLSCredentials(connectionData *ConnectionOptions, isServer bool) (crede
 
 // InitGRPCResolver configures the gRPC resolver based on the environment.
 // It supports different resolver configurations:
-//   - k8s: Kubernetes resolver using default scheme
-//   - kubernetes: In-cluster Kubernetes resolver
+//   - k8s: the in-repo pkg/k8sresolver, as default scheme
+//   - kubernetes: the upstream in-cluster resolver, registered under scheme k8s
 //   - default: Standard gRPC resolver
+//
+// The two Kubernetes cases run DIFFERENT implementations under the same
+// scheme name: the registry is a map keyed by scheme, so registering twice
+// (which this function used to do in the kubernetes case) silently keeps
+// only the last builder. Production contexts select kubernetes, so the
+// in-repo resolver runs today only where the k8s case is configured -
+// nothing in settings.conf or deploy/ does. Wiring the in-repo resolver
+// into production, or retiring the package, is open question 57; until
+// then this function must not pretend otherwise.
 //
 // Parameters:
 //   - logger: Logger for resolver configuration messages
@@ -561,15 +625,18 @@ func loadTLSCredentials(connectionData *ConnectionOptions, isServer bool) (crede
 func InitGRPCResolver(logger ulogger.Logger, grpcResolver string) {
 	switch grpcResolver {
 	case "k8s":
-		logger.Infof("[VALIDATOR] Using k8s resolver for clients")
+		logger.Infof("Using in-repo k8s resolver for clients")
 		resolver.Register(k8sresolver.NewBuilder(logger))
 		resolver.SetDefaultScheme("k8s")
 	case "kubernetes":
-		logger.Infof("[VALIDATOR] Using kubernetes resolver for clients")
-		resolver.Register(k8sresolver.NewBuilder(logger))
+		logger.Infof("Using upstream kubernetes in-cluster resolver for clients")
+		// Registers builder(s) for scheme "k8s" itself. Registering the
+		// in-repo builder here first was a silent overwrite: same scheme
+		// key, map assignment, the in-repo resolver was constructed and
+		// discarded on every start.
 		kuberesolver.RegisterInClusterWithSchema("k8s")
 	default:
-		logger.Infof("[VALIDATOR] Using default resolver for clients")
+		logger.Infof("Using default resolver for clients")
 	}
 }
 

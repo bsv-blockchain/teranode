@@ -84,6 +84,8 @@ import (
 // Parameters:
 //   - ctx: Context for cancellation
 //   - spends: Array of UTXOs to unspend
+//   - flagAsLocked: ignored. The unspend UDF never changes the locked flag,
+//     which setMined clears, and no caller in teranode passes it.
 //
 // Returns error if:
 //   - Context is cancelled
@@ -117,14 +119,9 @@ func (s *Store) Unspend(ctx context.Context, spends []*utxo.Spend, flagAsLocked 
 // cancelled/expired context stops the loop early, since further Lua calls
 // would just fail too.
 //
-// Note for the OTHER callers, whose contract this changed without their asking:
-// a returned error now means "some, possibly nearly all, spends were reverted",
-// where it used to mean "the first k were". ProcessConflicting's step 2 relied on
-// the old reading — it set step2Committed only on full success and gated its
-// compensating re-spend on that flag, so a partial failure skipped the undo in
-// exactly the case that left the most uncompensated state. It now treats a failed
-// step 2 as partially committed for that reason. Any future caller deciding
-// "did this happen?" from the error alone needs the same treatment.
+// Note for callers: a returned error means "some, possibly nearly all, spends
+// were reverted", not "the first k were". A caller deciding "did this happen?"
+// from the error alone must treat a failed unspend as partially applied.
 // unspend returns how many spends could NOT be reverted alongside the aggregated
 // error, so the partial-spend rollback can count dangling refs rather than failed
 // calls — the sql store's counter of the same name is a ref count, and a fleet
@@ -234,13 +231,22 @@ func (s *Store) unspendLua(ctx context.Context, spend *utxo.Spend) error {
 		return errors.NewProcessingError("[Unspend] SpendingData is required for %s:%d", spend.TxID, spend.Vout)
 	}
 
-	ret, aErr := s.executeTeranodeOp(policy, key, subOpUnspend, "unspend",
+	args := []any{
 		int(offset),                // vout adjusted for utxoBatchSize
 		spend.UTXOHash[:],          // utxo hash
 		spend.SpendingData.Bytes(), // expected stored spending data (mandatory ownership check; #766)
 		int(s.GetBlockHeight()),
-		s.settings.GetUtxoStoreBlockHeightRetention(),
-	)
+		s.settings.GetUtxoStoreSpentDeleteRetention(),
+	}
+
+	// An outpoint-only spend recorded no utxo hash of its own (its UTXOHash is the zero hash), so
+	// its unspend asks teranode.lua to skip the hash comparison; the ownership check still runs.
+	// Every other unspend sends the arguments it always did.
+	if spend.OutpointOnly {
+		args = append(args, true)
+	}
+
+	ret, aErr := s.executeTeranodeOp(policy, key, subOpUnspend, "unspend", args...)
 	if aErr != nil {
 		if e, ok := aErr.(*aerospike.AerospikeError); ok {
 			prometheusUtxoMapErrors.WithLabelValues("Reset", e.ResultCode.String()).Inc()
@@ -268,6 +274,10 @@ func (s *Store) unspendLua(ctx context.Context, spend *utxo.Spend) error {
 			if err := s.handleExtraRecords(ctx, spend.TxID, -1, 0); err != nil {
 				return err
 			}
+		}
+
+		if err := s.reconcileChildDAH(spend.TxID, res, s.GetBlockHeight()); err != nil {
+			return err
 		}
 	} else if res.Status == LuaStatusError {
 		prometheusUtxoMapErrors.WithLabelValues("Reset", "error response").Inc()

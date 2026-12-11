@@ -182,3 +182,54 @@ func (s *Store) GetConflictingChildren(ctx context.Context, txHash chainhash.Has
 	// (issue 1391 fail-closed guard), matching the Aerospike/SQL backends.
 	return utxo.GetConflictingChildren(ctx, s, txHash, s.settings.UtxoStore.ConflictingChildrenMaxNodes)
 }
+
+// SpendsMadeBy returns the coins txHash consumed, as records its own Unspend can
+// restore, for undoing a conflict resolution. TeraSlab stores transactions in
+// extended form (convert.go writes each input's previous satoshis and script),
+// so the spends are read straight off the stored body, mirroring the SQL backend
+// with the Aerospike backend's no-body guard.
+func (s *Store) SpendsMadeBy(ctx context.Context, txHash chainhash.Hash) ([]*utxo.Spend, error) {
+	txMeta, err := s.Get(ctx, &txHash, fields.Tx)
+	if err != nil {
+		return nil, err
+	}
+
+	if txMeta == nil {
+		return nil, errors.NewTxNotFoundError("[SpendsMadeBy][%s] no transaction", txHash.String())
+	}
+
+	if txMeta.Tx == nil {
+		// Present, but stored without its body: its spends are unknown, which is
+		// not the same answer as a transaction that is not there.
+		return nil, errors.NewProcessingError("[SpendsMadeBy][%s] the store holds no body for this transaction, so its spends cannot be listed", txHash.String())
+	}
+
+	return utxo.SpendsForTx(txMeta.Tx)
+}
+
+// ConflictingTxHashes returns the hash of every transaction the server currently
+// flags CONFLICTING, read from the server's conflicting index (OP_QUERY_CONFLICTING)
+// so block validation can check already-validated subtrees without a read per
+// transaction. indexed is true when the full set was returned.
+func (s *Store) ConflictingTxHashes(ctx context.Context) ([]chainhash.Hash, bool, error) {
+	txids, err := s.client.QueryConflicting(ctx)
+	if err != nil {
+		// A protocol-<3 server cannot page a large conflicting set and returns a
+		// partial page wrapped with ErrQueryTruncated. A short list with indexed=true
+		// would let block validation treat a conflicting tx as clean, so signal the
+		// un-indexed fallback (the caller then reads every transaction) instead of
+		// trusting the truncated list.
+		if errors.Is(err, teraslab.ErrQueryTruncated) {
+			return nil, false, nil
+		}
+
+		return nil, false, err
+	}
+
+	hashes := make([]chainhash.Hash, len(txids))
+	for i, txid := range txids {
+		hashes[i] = chainhash.Hash(txid)
+	}
+
+	return hashes, true, nil
+}

@@ -30,76 +30,93 @@ import (
 const _ = grpc.SupportPackageIsVersion9
 
 const (
-	BlockchainAPI_HealthGRPC_FullMethodName                           = "/blockchain_api.BlockchainAPI/HealthGRPC"
-	BlockchainAPI_AddBlock_FullMethodName                             = "/blockchain_api.BlockchainAPI/AddBlock"
-	BlockchainAPI_GetBlock_FullMethodName                             = "/blockchain_api.BlockchainAPI/GetBlock"
-	BlockchainAPI_GetBlocks_FullMethodName                            = "/blockchain_api.BlockchainAPI/GetBlocks"
-	BlockchainAPI_GetBlockByHeight_FullMethodName                     = "/blockchain_api.BlockchainAPI/GetBlockByHeight"
-	BlockchainAPI_GetBlockByID_FullMethodName                         = "/blockchain_api.BlockchainAPI/GetBlockByID"
-	BlockchainAPI_GetNextBlockID_FullMethodName                       = "/blockchain_api.BlockchainAPI/GetNextBlockID"
-	BlockchainAPI_AssignBlockID_FullMethodName                        = "/blockchain_api.BlockchainAPI/AssignBlockID"
-	BlockchainAPI_GetBlockStats_FullMethodName                        = "/blockchain_api.BlockchainAPI/GetBlockStats"
-	BlockchainAPI_GetBlockGraphData_FullMethodName                    = "/blockchain_api.BlockchainAPI/GetBlockGraphData"
-	BlockchainAPI_GetLastNBlocks_FullMethodName                       = "/blockchain_api.BlockchainAPI/GetLastNBlocks"
-	BlockchainAPI_GetLastNInvalidBlocks_FullMethodName                = "/blockchain_api.BlockchainAPI/GetLastNInvalidBlocks"
-	BlockchainAPI_GetSuitableBlock_FullMethodName                     = "/blockchain_api.BlockchainAPI/GetSuitableBlock"
-	BlockchainAPI_GetHashOfAncestorBlock_FullMethodName               = "/blockchain_api.BlockchainAPI/GetHashOfAncestorBlock"
-	BlockchainAPI_GetLatestBlockHeaderFromBlockLocator_FullMethodName = "/blockchain_api.BlockchainAPI/GetLatestBlockHeaderFromBlockLocator"
-	BlockchainAPI_GetBlockHeadersFromOldest_FullMethodName            = "/blockchain_api.BlockchainAPI/GetBlockHeadersFromOldest"
-	BlockchainAPI_GetNextWorkRequired_FullMethodName                  = "/blockchain_api.BlockchainAPI/GetNextWorkRequired"
-	BlockchainAPI_GetBlockExists_FullMethodName                       = "/blockchain_api.BlockchainAPI/GetBlockExists"
-	BlockchainAPI_GetBlockHeaders_FullMethodName                      = "/blockchain_api.BlockchainAPI/GetBlockHeaders"
-	BlockchainAPI_GetBlockHeadersToCommonAncestor_FullMethodName      = "/blockchain_api.BlockchainAPI/GetBlockHeadersToCommonAncestor"
-	BlockchainAPI_GetBlockHeadersFromCommonAncestor_FullMethodName    = "/blockchain_api.BlockchainAPI/GetBlockHeadersFromCommonAncestor"
-	BlockchainAPI_GetBlockHeadersFromTill_FullMethodName              = "/blockchain_api.BlockchainAPI/GetBlockHeadersFromTill"
-	BlockchainAPI_GetBlockHeadersFromHeight_FullMethodName            = "/blockchain_api.BlockchainAPI/GetBlockHeadersFromHeight"
-	BlockchainAPI_BlocksBetterThan_FullMethodName                     = "/blockchain_api.BlockchainAPI/BlocksBetterThan"
-	BlockchainAPI_ClearBestTipLowWater_FullMethodName                 = "/blockchain_api.BlockchainAPI/ClearBestTipLowWater"
-	BlockchainAPI_GetBlockHeadersByHeight_FullMethodName              = "/blockchain_api.BlockchainAPI/GetBlockHeadersByHeight"
-	BlockchainAPI_GetMedianTimePastByHeights_FullMethodName           = "/blockchain_api.BlockchainAPI/GetMedianTimePastByHeights"
-	BlockchainAPI_GetBlocksByHeight_FullMethodName                    = "/blockchain_api.BlockchainAPI/GetBlocksByHeight"
-	BlockchainAPI_FindBlocksContainingSubtree_FullMethodName          = "/blockchain_api.BlockchainAPI/FindBlocksContainingSubtree"
-	BlockchainAPI_GetBlockHeaderIDs_FullMethodName                    = "/blockchain_api.BlockchainAPI/GetBlockHeaderIDs"
-	BlockchainAPI_GetBestBlockHeader_FullMethodName                   = "/blockchain_api.BlockchainAPI/GetBestBlockHeader"
-	BlockchainAPI_CheckBlockIsInCurrentChain_FullMethodName           = "/blockchain_api.BlockchainAPI/CheckBlockIsInCurrentChain"
-	BlockchainAPI_CheckBlockIsAncestorOfBlock_FullMethodName          = "/blockchain_api.BlockchainAPI/CheckBlockIsAncestorOfBlock"
-	BlockchainAPI_GetChainTips_FullMethodName                         = "/blockchain_api.BlockchainAPI/GetChainTips"
-	BlockchainAPI_GetBlockHeader_FullMethodName                       = "/blockchain_api.BlockchainAPI/GetBlockHeader"
-	BlockchainAPI_InvalidateBlock_FullMethodName                      = "/blockchain_api.BlockchainAPI/InvalidateBlock"
-	BlockchainAPI_RevalidateBlock_FullMethodName                      = "/blockchain_api.BlockchainAPI/RevalidateBlock"
-	BlockchainAPI_Subscribe_FullMethodName                            = "/blockchain_api.BlockchainAPI/Subscribe"
-	BlockchainAPI_SendNotification_FullMethodName                     = "/blockchain_api.BlockchainAPI/SendNotification"
-	BlockchainAPI_GetSubscribers_FullMethodName                       = "/blockchain_api.BlockchainAPI/GetSubscribers"
-	BlockchainAPI_GetState_FullMethodName                             = "/blockchain_api.BlockchainAPI/GetState"
-	BlockchainAPI_SetState_FullMethodName                             = "/blockchain_api.BlockchainAPI/SetState"
-	BlockchainAPI_GetBlockIsMined_FullMethodName                      = "/blockchain_api.BlockchainAPI/GetBlockIsMined"
-	BlockchainAPI_SetBlockMinedSet_FullMethodName                     = "/blockchain_api.BlockchainAPI/SetBlockMinedSet"
-	BlockchainAPI_ClearBlockMinedSet_FullMethodName                   = "/blockchain_api.BlockchainAPI/ClearBlockMinedSet"
-	BlockchainAPI_GetBlocksMinedNotSet_FullMethodName                 = "/blockchain_api.BlockchainAPI/GetBlocksMinedNotSet"
-	BlockchainAPI_SetBlockSubtreesSet_FullMethodName                  = "/blockchain_api.BlockchainAPI/SetBlockSubtreesSet"
-	BlockchainAPI_GetBlocksSubtreesNotSet_FullMethodName              = "/blockchain_api.BlockchainAPI/GetBlocksSubtreesNotSet"
-	BlockchainAPI_SetBlockProcessedAt_FullMethodName                  = "/blockchain_api.BlockchainAPI/SetBlockProcessedAt"
-	BlockchainAPI_SetBlockPersistedAt_FullMethodName                  = "/blockchain_api.BlockchainAPI/SetBlockPersistedAt"
-	BlockchainAPI_GetBlocksNotPersisted_FullMethodName                = "/blockchain_api.BlockchainAPI/GetBlocksNotPersisted"
-	BlockchainAPI_SendFSMEvent_FullMethodName                         = "/blockchain_api.BlockchainAPI/SendFSMEvent"
-	BlockchainAPI_GetFSMCurrentState_FullMethodName                   = "/blockchain_api.BlockchainAPI/GetFSMCurrentState"
-	BlockchainAPI_WaitUntilFSMTransitionFromIdleState_FullMethodName  = "/blockchain_api.BlockchainAPI/WaitUntilFSMTransitionFromIdleState"
-	BlockchainAPI_Run_FullMethodName                                  = "/blockchain_api.BlockchainAPI/Run"
-	BlockchainAPI_CatchUpBlocks_FullMethodName                        = "/blockchain_api.BlockchainAPI/CatchUpBlocks"
-	BlockchainAPI_Idle_FullMethodName                                 = "/blockchain_api.BlockchainAPI/Idle"
-	BlockchainAPI_ReportPeerFailure_FullMethodName                    = "/blockchain_api.BlockchainAPI/ReportPeerFailure"
-	BlockchainAPI_GetBlockLocator_FullMethodName                      = "/blockchain_api.BlockchainAPI/GetBlockLocator"
-	BlockchainAPI_LocateBlockHeaders_FullMethodName                   = "/blockchain_api.BlockchainAPI/LocateBlockHeaders"
-	BlockchainAPI_GetBestHeightAndTime_FullMethodName                 = "/blockchain_api.BlockchainAPI/GetBestHeightAndTime"
-	BlockchainAPI_ScheduleBlobDeletion_FullMethodName                 = "/blockchain_api.BlockchainAPI/ScheduleBlobDeletion"
-	BlockchainAPI_CancelBlobDeletion_FullMethodName                   = "/blockchain_api.BlockchainAPI/CancelBlobDeletion"
-	BlockchainAPI_ListScheduledDeletions_FullMethodName               = "/blockchain_api.BlockchainAPI/ListScheduledDeletions"
-	BlockchainAPI_GetPendingBlobDeletions_FullMethodName              = "/blockchain_api.BlockchainAPI/GetPendingBlobDeletions"
-	BlockchainAPI_RemoveBlobDeletion_FullMethodName                   = "/blockchain_api.BlockchainAPI/RemoveBlobDeletion"
-	BlockchainAPI_IncrementBlobDeletionRetry_FullMethodName           = "/blockchain_api.BlockchainAPI/IncrementBlobDeletionRetry"
-	BlockchainAPI_CompleteBlobDeletions_FullMethodName                = "/blockchain_api.BlockchainAPI/CompleteBlobDeletions"
-	BlockchainAPI_AcquireBlobDeletionBatch_FullMethodName             = "/blockchain_api.BlockchainAPI/AcquireBlobDeletionBatch"
-	BlockchainAPI_CompleteBlobDeletionBatch_FullMethodName            = "/blockchain_api.BlockchainAPI/CompleteBlobDeletionBatch"
+	BlockchainAPI_HealthGRPC_FullMethodName                          = "/blockchain_api.BlockchainAPI/HealthGRPC"
+	BlockchainAPI_AddBlock_FullMethodName                            = "/blockchain_api.BlockchainAPI/AddBlock"
+	BlockchainAPI_GetBlock_FullMethodName                            = "/blockchain_api.BlockchainAPI/GetBlock"
+	BlockchainAPI_GetBlocks_FullMethodName                           = "/blockchain_api.BlockchainAPI/GetBlocks"
+	BlockchainAPI_GetBlockByHeight_FullMethodName                    = "/blockchain_api.BlockchainAPI/GetBlockByHeight"
+	BlockchainAPI_GetBlockByID_FullMethodName                        = "/blockchain_api.BlockchainAPI/GetBlockByID"
+	BlockchainAPI_GetNextBlockID_FullMethodName                      = "/blockchain_api.BlockchainAPI/GetNextBlockID"
+	BlockchainAPI_AssignBlockID_FullMethodName                       = "/blockchain_api.BlockchainAPI/AssignBlockID"
+	BlockchainAPI_GetBlockStats_FullMethodName                       = "/blockchain_api.BlockchainAPI/GetBlockStats"
+	BlockchainAPI_GetBlockGraphData_FullMethodName                   = "/blockchain_api.BlockchainAPI/GetBlockGraphData"
+	BlockchainAPI_GetLastNBlocks_FullMethodName                      = "/blockchain_api.BlockchainAPI/GetLastNBlocks"
+	BlockchainAPI_GetLastNInvalidBlocks_FullMethodName               = "/blockchain_api.BlockchainAPI/GetLastNInvalidBlocks"
+	BlockchainAPI_GetSuitableBlock_FullMethodName                    = "/blockchain_api.BlockchainAPI/GetSuitableBlock"
+	BlockchainAPI_GetHashOfAncestorBlock_FullMethodName              = "/blockchain_api.BlockchainAPI/GetHashOfAncestorBlock"
+	BlockchainAPI_GetNextWorkRequired_FullMethodName                 = "/blockchain_api.BlockchainAPI/GetNextWorkRequired"
+	BlockchainAPI_GetBlockExists_FullMethodName                      = "/blockchain_api.BlockchainAPI/GetBlockExists"
+	BlockchainAPI_GetBlockHeaders_FullMethodName                     = "/blockchain_api.BlockchainAPI/GetBlockHeaders"
+	BlockchainAPI_GetBestBlockHeaderUncached_FullMethodName          = "/blockchain_api.BlockchainAPI/GetBestBlockHeaderUncached"
+	BlockchainAPI_GetBlockHeadersByParentLinks_FullMethodName        = "/blockchain_api.BlockchainAPI/GetBlockHeadersByParentLinks"
+	BlockchainAPI_GetBlockHeadersToCommonAncestor_FullMethodName     = "/blockchain_api.BlockchainAPI/GetBlockHeadersToCommonAncestor"
+	BlockchainAPI_GetBlockHeadersFromCommonAncestor_FullMethodName   = "/blockchain_api.BlockchainAPI/GetBlockHeadersFromCommonAncestor"
+	BlockchainAPI_GetBlockHeadersFromHeight_FullMethodName           = "/blockchain_api.BlockchainAPI/GetBlockHeadersFromHeight"
+	BlockchainAPI_BlocksBetterThan_FullMethodName                    = "/blockchain_api.BlockchainAPI/BlocksBetterThan"
+	BlockchainAPI_ClearBestTipLowWater_FullMethodName                = "/blockchain_api.BlockchainAPI/ClearBestTipLowWater"
+	BlockchainAPI_GetBlockHeadersByHeight_FullMethodName             = "/blockchain_api.BlockchainAPI/GetBlockHeadersByHeight"
+	BlockchainAPI_GetMedianTimePastByHeights_FullMethodName          = "/blockchain_api.BlockchainAPI/GetMedianTimePastByHeights"
+	BlockchainAPI_GetBlocksByHeight_FullMethodName                   = "/blockchain_api.BlockchainAPI/GetBlocksByHeight"
+	BlockchainAPI_FindBlocksContainingSubtree_FullMethodName         = "/blockchain_api.BlockchainAPI/FindBlocksContainingSubtree"
+	BlockchainAPI_GetBlockHeaderIDs_FullMethodName                   = "/blockchain_api.BlockchainAPI/GetBlockHeaderIDs"
+	BlockchainAPI_OpenLaneLease_FullMethodName                       = "/blockchain_api.BlockchainAPI/OpenLaneLease"
+	BlockchainAPI_RenewLaneLease_FullMethodName                      = "/blockchain_api.BlockchainAPI/RenewLaneLease"
+	BlockchainAPI_ReleaseLaneLease_FullMethodName                    = "/blockchain_api.BlockchainAPI/ReleaseLaneLease"
+	BlockchainAPI_GetLaneMapRows_FullMethodName                      = "/blockchain_api.BlockchainAPI/GetLaneMapRows"
+	BlockchainAPI_InsertLaneMapRows_FullMethodName                   = "/blockchain_api.BlockchainAPI/InsertLaneMapRows"
+	BlockchainAPI_InsertLaneMapRowsInParts_FullMethodName            = "/blockchain_api.BlockchainAPI/InsertLaneMapRowsInParts"
+	BlockchainAPI_GetLaneMapRowsInParts_FullMethodName               = "/blockchain_api.BlockchainAPI/GetLaneMapRowsInParts"
+	BlockchainAPI_GetLaneCapGrants_FullMethodName                    = "/blockchain_api.BlockchainAPI/GetLaneCapGrants"
+	BlockchainAPI_GetLaneMapRowsEndingAbove_FullMethodName           = "/blockchain_api.BlockchainAPI/GetLaneMapRowsEndingAbove"
+	BlockchainAPI_GetLaneHasRowsAtOrBelow_FullMethodName             = "/blockchain_api.BlockchainAPI/GetLaneHasRowsAtOrBelow"
+	BlockchainAPI_InsertLaneFloors_FullMethodName                    = "/blockchain_api.BlockchainAPI/InsertLaneFloors"
+	BlockchainAPI_GetLaneLateRows_FullMethodName                     = "/blockchain_api.BlockchainAPI/GetLaneLateRows"
+	BlockchainAPI_GetLaneFloorAnchors_FullMethodName                 = "/blockchain_api.BlockchainAPI/GetLaneFloorAnchors"
+	BlockchainAPI_GetLaneFloor_FullMethodName                        = "/blockchain_api.BlockchainAPI/GetLaneFloor"
+	BlockchainAPI_GetNewestLaneFloors_FullMethodName                 = "/blockchain_api.BlockchainAPI/GetNewestLaneFloors"
+	BlockchainAPI_GetLaneMapRowsEndingAboveFloors_FullMethodName     = "/blockchain_api.BlockchainAPI/GetLaneMapRowsEndingAboveFloors"
+	BlockchainAPI_GetLaneConversionFinished_FullMethodName           = "/blockchain_api.BlockchainAPI/GetLaneConversionFinished"
+	BlockchainAPI_GetBestBlockHeader_FullMethodName                  = "/blockchain_api.BlockchainAPI/GetBestBlockHeader"
+	BlockchainAPI_CheckBlockIsInCurrentChain_FullMethodName          = "/blockchain_api.BlockchainAPI/CheckBlockIsInCurrentChain"
+	BlockchainAPI_CheckBlockIsAncestorOfBlock_FullMethodName         = "/blockchain_api.BlockchainAPI/CheckBlockIsAncestorOfBlock"
+	BlockchainAPI_GetChainTips_FullMethodName                        = "/blockchain_api.BlockchainAPI/GetChainTips"
+	BlockchainAPI_GetBlockHeader_FullMethodName                      = "/blockchain_api.BlockchainAPI/GetBlockHeader"
+	BlockchainAPI_InvalidateBlock_FullMethodName                     = "/blockchain_api.BlockchainAPI/InvalidateBlock"
+	BlockchainAPI_RevalidateBlock_FullMethodName                     = "/blockchain_api.BlockchainAPI/RevalidateBlock"
+	BlockchainAPI_Subscribe_FullMethodName                           = "/blockchain_api.BlockchainAPI/Subscribe"
+	BlockchainAPI_SendNotification_FullMethodName                    = "/blockchain_api.BlockchainAPI/SendNotification"
+	BlockchainAPI_GetSubscribers_FullMethodName                      = "/blockchain_api.BlockchainAPI/GetSubscribers"
+	BlockchainAPI_GetState_FullMethodName                            = "/blockchain_api.BlockchainAPI/GetState"
+	BlockchainAPI_SetState_FullMethodName                            = "/blockchain_api.BlockchainAPI/SetState"
+	BlockchainAPI_GetBlockIsMined_FullMethodName                     = "/blockchain_api.BlockchainAPI/GetBlockIsMined"
+	BlockchainAPI_SetBlockMinedSet_FullMethodName                    = "/blockchain_api.BlockchainAPI/SetBlockMinedSet"
+	BlockchainAPI_ClearBlockMinedSet_FullMethodName                  = "/blockchain_api.BlockchainAPI/ClearBlockMinedSet"
+	BlockchainAPI_GetBlocksMinedNotSet_FullMethodName                = "/blockchain_api.BlockchainAPI/GetBlocksMinedNotSet"
+	BlockchainAPI_SetBlockSubtreesSet_FullMethodName                 = "/blockchain_api.BlockchainAPI/SetBlockSubtreesSet"
+	BlockchainAPI_GetBlocksSubtreesNotSet_FullMethodName             = "/blockchain_api.BlockchainAPI/GetBlocksSubtreesNotSet"
+	BlockchainAPI_SetBlockProcessedAt_FullMethodName                 = "/blockchain_api.BlockchainAPI/SetBlockProcessedAt"
+	BlockchainAPI_SetBlockPersistedAt_FullMethodName                 = "/blockchain_api.BlockchainAPI/SetBlockPersistedAt"
+	BlockchainAPI_GetBlocksNotPersisted_FullMethodName               = "/blockchain_api.BlockchainAPI/GetBlocksNotPersisted"
+	BlockchainAPI_SendFSMEvent_FullMethodName                        = "/blockchain_api.BlockchainAPI/SendFSMEvent"
+	BlockchainAPI_GetFSMCurrentState_FullMethodName                  = "/blockchain_api.BlockchainAPI/GetFSMCurrentState"
+	BlockchainAPI_WaitUntilFSMTransitionFromIdleState_FullMethodName = "/blockchain_api.BlockchainAPI/WaitUntilFSMTransitionFromIdleState"
+	BlockchainAPI_Run_FullMethodName                                 = "/blockchain_api.BlockchainAPI/Run"
+	BlockchainAPI_CatchUpBlocks_FullMethodName                       = "/blockchain_api.BlockchainAPI/CatchUpBlocks"
+	BlockchainAPI_Idle_FullMethodName                                = "/blockchain_api.BlockchainAPI/Idle"
+	BlockchainAPI_ReportPeerFailure_FullMethodName                   = "/blockchain_api.BlockchainAPI/ReportPeerFailure"
+	BlockchainAPI_GetBlockLocator_FullMethodName                     = "/blockchain_api.BlockchainAPI/GetBlockLocator"
+	BlockchainAPI_LocateBlockHeaders_FullMethodName                  = "/blockchain_api.BlockchainAPI/LocateBlockHeaders"
+	BlockchainAPI_GetBestHeightAndTime_FullMethodName                = "/blockchain_api.BlockchainAPI/GetBestHeightAndTime"
+	BlockchainAPI_ScheduleBlobDeletion_FullMethodName                = "/blockchain_api.BlockchainAPI/ScheduleBlobDeletion"
+	BlockchainAPI_CancelBlobDeletion_FullMethodName                  = "/blockchain_api.BlockchainAPI/CancelBlobDeletion"
+	BlockchainAPI_ExtendBlobDeletion_FullMethodName                  = "/blockchain_api.BlockchainAPI/ExtendBlobDeletion"
+	BlockchainAPI_ListScheduledDeletions_FullMethodName              = "/blockchain_api.BlockchainAPI/ListScheduledDeletions"
+	BlockchainAPI_GetPendingBlobDeletions_FullMethodName             = "/blockchain_api.BlockchainAPI/GetPendingBlobDeletions"
+	BlockchainAPI_RemoveBlobDeletion_FullMethodName                  = "/blockchain_api.BlockchainAPI/RemoveBlobDeletion"
+	BlockchainAPI_IncrementBlobDeletionRetry_FullMethodName          = "/blockchain_api.BlockchainAPI/IncrementBlobDeletionRetry"
+	BlockchainAPI_CompleteBlobDeletions_FullMethodName               = "/blockchain_api.BlockchainAPI/CompleteBlobDeletions"
+	BlockchainAPI_AcquireBlobDeletionBatch_FullMethodName            = "/blockchain_api.BlockchainAPI/AcquireBlobDeletionBatch"
+	BlockchainAPI_CompleteBlobDeletionBatch_FullMethodName           = "/blockchain_api.BlockchainAPI/CompleteBlobDeletionBatch"
 )
 
 // BlockchainAPIClient is the client API for BlockchainAPI service.
@@ -139,22 +156,25 @@ type BlockchainAPIClient interface {
 	GetSuitableBlock(ctx context.Context, in *GetSuitableBlockRequest, opts ...grpc.CallOption) (*GetSuitableBlockResponse, error)
 	// GetHashOfAncestorBlock retrieves the hash of an ancestor block at a specified depth.
 	GetHashOfAncestorBlock(ctx context.Context, in *GetHashOfAncestorBlockRequest, opts ...grpc.CallOption) (*GetHashOfAncestorBlockResponse, error)
-	// GetLatestBlockHeaderFromBlockLocator retrieves the latest block header using a block locator.
-	GetLatestBlockHeaderFromBlockLocator(ctx context.Context, in *GetLatestBlockHeaderFromBlockLocatorRequest, opts ...grpc.CallOption) (*GetBlockHeaderResponse, error)
-	// GetBlockHeadersFromOldest retrieves block headers starting from the oldest block.
-	GetBlockHeadersFromOldest(ctx context.Context, in *GetBlockHeadersFromOldestRequest, opts ...grpc.CallOption) (*GetBlockHeadersResponse, error)
 	// GetNextWorkRequired calculates the required proof of work for the next block.
 	GetNextWorkRequired(ctx context.Context, in *GetNextWorkRequiredRequest, opts ...grpc.CallOption) (*GetNextWorkRequiredResponse, error)
 	// GetBlockExists checks if a block exists in the blockchain.
 	GetBlockExists(ctx context.Context, in *GetBlockRequest, opts ...grpc.CallOption) (*GetBlockExistsResponse, error)
 	// GetBlockHeaders retrieves headers for multiple blocks.
 	GetBlockHeaders(ctx context.Context, in *GetBlockHeadersRequest, opts ...grpc.CallOption) (*GetBlockHeadersResponse, error)
+	// GetBestBlockHeaderUncached is GetBestBlockHeader with the response cache left out on both
+	// sides, and with the block id filled in. A block store clears the cache only after its own
+	// commit, so the cached call can be one block stale; a caller that writes the tip into
+	// permanent state reads it here.
+	GetBestBlockHeaderUncached(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*GetBlockHeaderResponse, error)
+	// GetBlockHeadersByParentLinks retrieves headers by walking parent links back from a hash.
+	// It never selects rows by the on_main_chain flag and never reads or writes a cache, so it
+	// is the fetch a chain answer is proven against.
+	GetBlockHeadersByParentLinks(ctx context.Context, in *GetBlockHeadersRequest, opts ...grpc.CallOption) (*GetBlockHeadersResponse, error)
 	// GetBlockHeadersToCommonAncestor retrieves headers from a block to its common ancestor.
 	GetBlockHeadersToCommonAncestor(ctx context.Context, in *GetBlockHeadersToCommonAncestorRequest, opts ...grpc.CallOption) (*GetBlockHeadersResponse, error)
 	// GetBlockHeadersFromCommonAncestor retrieves headers from a common ancestor to a target block.
 	GetBlockHeadersFromCommonAncestor(ctx context.Context, in *GetBlockHeadersFromCommonAncestorRequest, opts ...grpc.CallOption) (*GetBlockHeadersResponse, error)
-	// GetBlockHeadersFromTill retrieves block headers between two specified blocks.
-	GetBlockHeadersFromTill(ctx context.Context, in *GetBlockHeadersFromTillRequest, opts ...grpc.CallOption) (*GetBlockHeadersResponse, error)
 	// GetBlockHeadersFromHeight retrieves block headers starting from a specific height.
 	GetBlockHeadersFromHeight(ctx context.Context, in *GetBlockHeadersFromHeightRequest, opts ...grpc.CallOption) (*GetBlockHeadersFromHeightResponse, error)
 	// BlocksBetterThan returns the valid blocks that sort better than a key in the best-tip order, worst first.
@@ -172,6 +192,41 @@ type BlockchainAPIClient interface {
 	FindBlocksContainingSubtree(ctx context.Context, in *FindBlocksContainingSubtreeRequest, opts ...grpc.CallOption) (*FindBlocksContainingSubtreeResponse, error)
 	// GetBlockHeaderIDs retrieves block header IDs for a range of blocks.
 	GetBlockHeaderIDs(ctx context.Context, in *GetBlockHeadersRequest, opts ...grpc.CallOption) (*GetBlockHeaderIDsResponse, error)
+	// OpenLaneLease opens a lease on a free lane for a record-creating process, with its first grant of positions.
+	OpenLaneLease(ctx context.Context, in *OpenLaneLeaseRequest, opts ...grpc.CallOption) (*LaneLeaseGrant, error)
+	// RenewLaneLease renews a lane lease and, if asked, grants the next stretch of positions.
+	// A lease that is closed is answered with closed set, not an error, and the holder opens a new one.
+	RenewLaneLease(ctx context.Context, in *RenewLaneLeaseRequest, opts ...grpc.CallOption) (*RenewLaneLeaseResponse, error)
+	// ReleaseLaneLease closes a lane lease cleanly and records the highest position its holder gave out.
+	ReleaseLaneLease(ctx context.Context, in *ReleaseLaneLeaseRequest, opts ...grpc.CallOption) (*ReleaseLaneLeaseResponse, error)
+	// GetLaneMapRows returns one block's lane map rows, by lane and first position (utxostore_laneMigration shadow readers).
+	GetLaneMapRows(ctx context.Context, in *GetLaneMapRowsRequest, opts ...grpc.CallOption) (*GetLaneMapRowsResponse, error)
+	// InsertLaneMapRows stores the lane map rows of a block already stored, insert-only (utxostore_laneMigration shadow).
+	InsertLaneMapRows(ctx context.Context, in *InsertLaneMapRowsRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
+	// InsertLaneMapRowsInParts is InsertLaneMapRows for rows too large for one message: the client sends them as parts on one stream, and the server inserts them in one transaction once the client has sent every part. A stream that ends any other way inserts nothing.
+	InsertLaneMapRowsInParts(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[InsertLaneMapRowsPart, emptypb.Empty], error)
+	// GetLaneMapRowsInParts is GetLaneMapRows answered as parts on a stream, each within the message size limit, so a block's rows can be read whatever their size.
+	GetLaneMapRowsInParts(ctx context.Context, in *GetLaneMapRowsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[GetLaneMapRowsResponse], error)
+	// GetLaneCapGrants returns where block assembly's restart window starts for a reload against a target with the cap at a height: the cap time, each lane's cap grant chosen by it, the lanes whose hand-outs could not be read, and where utxoset's scan starts (utxostore_laneMigration shadow).
+	GetLaneCapGrants(ctx context.Context, in *GetLaneCapGrantsRequest, opts ...grpc.CallOption) (*GetLaneCapGrantsResponse, error)
+	// GetLaneMapRowsEndingAbove returns, as parts on a stream, every lane map row of a lane whose last position is above a position, from every stored block at a height or below, by block and first position. A reader passes a lane floor minus one.
+	GetLaneMapRowsEndingAbove(ctx context.Context, in *GetLaneMapRowsEndingAboveRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[GetLaneMapRowsEndingAboveResponse], error)
+	// GetLaneHasRowsAtOrBelow reports whether a lane has any lane map row of a stored block at a height or below. It returns one bool; the store stops at the first such row.
+	GetLaneHasRowsAtOrBelow(ctx context.Context, in *GetLaneHasRowsAtOrBelowRequest, opts ...grpc.CallOption) (*GetLaneHasRowsAtOrBelowResponse, error)
+	// InsertLaneFloors records the lane floors computed at an anchor block already stored, insert-only by lane and anchor.
+	InsertLaneFloors(ctx context.Context, in *InsertLaneFloorsRequest, opts ...grpc.CallOption) (*emptypb.Empty, error)
+	// GetLaneLateRows returns how many lane map row inserts so far were for a block at least 100 below the highest stored block. A floor writer reads it before it computes floors and sends it with InsertLaneFloors, which refuses the floors if it has changed since.
+	GetLaneLateRows(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*GetLaneLateRowsResponse, error)
+	// GetLaneFloorAnchors returns, as parts on a stream, the lane and anchor block of every lane floor whose anchor block is stored at a height or above, without the floors, by lane and newest anchor first.
+	GetLaneFloorAnchors(ctx context.Context, in *GetLaneFloorAnchorsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[GetLaneFloorAnchorsResponse], error)
+	// GetLaneFloor returns one lane's floor at an anchor block, with its anchor; none when it is not stored.
+	GetLaneFloor(ctx context.Context, in *GetLaneFloorRequest, opts ...grpc.CallOption) (*GetLaneFloorResponse, error)
+	// GetNewestLaneFloors returns, as parts on a stream, each lane's newest floor anchored below a height, with its anchor, by lane: where a floor calculation starts when each is on its anchor's chain.
+	GetNewestLaneFloors(ctx context.Context, in *GetNewestLaneFloorsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[GetNewestLaneFloorsResponse], error)
+	// GetLaneMapRowsEndingAboveFloors is GetLaneMapRowsEndingAbove for several lanes at once, by lane, then block and first position.
+	GetLaneMapRowsEndingAboveFloors(ctx context.Context, in *GetLaneMapRowsEndingAboveFloorsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[GetLaneMapRowsEndingAboveResponse], error)
+	// GetLaneConversionFinished reports whether the newest historical lane conversion segment is complete, which makes lane input strict at utxostore_laneMigration shadow. False when no segment is recorded.
+	GetLaneConversionFinished(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*GetLaneConversionFinishedResponse, error)
 	// GetBestBlockHeader retrieves the header of the current best block.
 	GetBestBlockHeader(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*GetBlockHeaderResponse, error)
 	// CheckBlockIsInCurrentChain verifies if specified blocks are in the main chain.
@@ -239,6 +294,8 @@ type BlockchainAPIClient interface {
 	ScheduleBlobDeletion(ctx context.Context, in *ScheduleBlobDeletionRequest, opts ...grpc.CallOption) (*ScheduleBlobDeletionResponse, error)
 	// CancelBlobDeletion cancels a previously scheduled blob deletion.
 	CancelBlobDeletion(ctx context.Context, in *CancelBlobDeletionRequest, opts ...grpc.CallOption) (*CancelBlobDeletionResponse, error)
+	// ExtendBlobDeletion moves a blob's scheduled deletion later, keeping a later one already set. It never schedules one.
+	ExtendBlobDeletion(ctx context.Context, in *ExtendBlobDeletionRequest, opts ...grpc.CallOption) (*ExtendBlobDeletionResponse, error)
 	// ListScheduledDeletions lists all scheduled blob deletions with optional filtering.
 	ListScheduledDeletions(ctx context.Context, in *ListScheduledDeletionsRequest, opts ...grpc.CallOption) (*ListScheduledDeletionsResponse, error)
 	// GetPendingBlobDeletions retrieves blob deletions ready for processing at a specific height.
@@ -406,26 +463,6 @@ func (c *blockchainAPIClient) GetHashOfAncestorBlock(ctx context.Context, in *Ge
 	return out, nil
 }
 
-func (c *blockchainAPIClient) GetLatestBlockHeaderFromBlockLocator(ctx context.Context, in *GetLatestBlockHeaderFromBlockLocatorRequest, opts ...grpc.CallOption) (*GetBlockHeaderResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(GetBlockHeaderResponse)
-	err := c.cc.Invoke(ctx, BlockchainAPI_GetLatestBlockHeaderFromBlockLocator_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (c *blockchainAPIClient) GetBlockHeadersFromOldest(ctx context.Context, in *GetBlockHeadersFromOldestRequest, opts ...grpc.CallOption) (*GetBlockHeadersResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(GetBlockHeadersResponse)
-	err := c.cc.Invoke(ctx, BlockchainAPI_GetBlockHeadersFromOldest_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
 func (c *blockchainAPIClient) GetNextWorkRequired(ctx context.Context, in *GetNextWorkRequiredRequest, opts ...grpc.CallOption) (*GetNextWorkRequiredResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(GetNextWorkRequiredResponse)
@@ -456,6 +493,26 @@ func (c *blockchainAPIClient) GetBlockHeaders(ctx context.Context, in *GetBlockH
 	return out, nil
 }
 
+func (c *blockchainAPIClient) GetBestBlockHeaderUncached(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*GetBlockHeaderResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetBlockHeaderResponse)
+	err := c.cc.Invoke(ctx, BlockchainAPI_GetBestBlockHeaderUncached_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *blockchainAPIClient) GetBlockHeadersByParentLinks(ctx context.Context, in *GetBlockHeadersRequest, opts ...grpc.CallOption) (*GetBlockHeadersResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetBlockHeadersResponse)
+	err := c.cc.Invoke(ctx, BlockchainAPI_GetBlockHeadersByParentLinks_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *blockchainAPIClient) GetBlockHeadersToCommonAncestor(ctx context.Context, in *GetBlockHeadersToCommonAncestorRequest, opts ...grpc.CallOption) (*GetBlockHeadersResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(GetBlockHeadersResponse)
@@ -470,16 +527,6 @@ func (c *blockchainAPIClient) GetBlockHeadersFromCommonAncestor(ctx context.Cont
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(GetBlockHeadersResponse)
 	err := c.cc.Invoke(ctx, BlockchainAPI_GetBlockHeadersFromCommonAncestor_FullMethodName, in, out, cOpts...)
-	if err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-func (c *blockchainAPIClient) GetBlockHeadersFromTill(ctx context.Context, in *GetBlockHeadersFromTillRequest, opts ...grpc.CallOption) (*GetBlockHeadersResponse, error) {
-	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	out := new(GetBlockHeadersResponse)
-	err := c.cc.Invoke(ctx, BlockchainAPI_GetBlockHeadersFromTill_FullMethodName, in, out, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -566,6 +613,224 @@ func (c *blockchainAPIClient) GetBlockHeaderIDs(ctx context.Context, in *GetBloc
 	return out, nil
 }
 
+func (c *blockchainAPIClient) OpenLaneLease(ctx context.Context, in *OpenLaneLeaseRequest, opts ...grpc.CallOption) (*LaneLeaseGrant, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(LaneLeaseGrant)
+	err := c.cc.Invoke(ctx, BlockchainAPI_OpenLaneLease_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *blockchainAPIClient) RenewLaneLease(ctx context.Context, in *RenewLaneLeaseRequest, opts ...grpc.CallOption) (*RenewLaneLeaseResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(RenewLaneLeaseResponse)
+	err := c.cc.Invoke(ctx, BlockchainAPI_RenewLaneLease_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *blockchainAPIClient) ReleaseLaneLease(ctx context.Context, in *ReleaseLaneLeaseRequest, opts ...grpc.CallOption) (*ReleaseLaneLeaseResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ReleaseLaneLeaseResponse)
+	err := c.cc.Invoke(ctx, BlockchainAPI_ReleaseLaneLease_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *blockchainAPIClient) GetLaneMapRows(ctx context.Context, in *GetLaneMapRowsRequest, opts ...grpc.CallOption) (*GetLaneMapRowsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetLaneMapRowsResponse)
+	err := c.cc.Invoke(ctx, BlockchainAPI_GetLaneMapRows_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *blockchainAPIClient) InsertLaneMapRows(ctx context.Context, in *InsertLaneMapRowsRequest, opts ...grpc.CallOption) (*emptypb.Empty, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(emptypb.Empty)
+	err := c.cc.Invoke(ctx, BlockchainAPI_InsertLaneMapRows_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *blockchainAPIClient) InsertLaneMapRowsInParts(ctx context.Context, opts ...grpc.CallOption) (grpc.ClientStreamingClient[InsertLaneMapRowsPart, emptypb.Empty], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &BlockchainAPI_ServiceDesc.Streams[0], BlockchainAPI_InsertLaneMapRowsInParts_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[InsertLaneMapRowsPart, emptypb.Empty]{ClientStream: stream}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type BlockchainAPI_InsertLaneMapRowsInPartsClient = grpc.ClientStreamingClient[InsertLaneMapRowsPart, emptypb.Empty]
+
+func (c *blockchainAPIClient) GetLaneMapRowsInParts(ctx context.Context, in *GetLaneMapRowsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[GetLaneMapRowsResponse], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &BlockchainAPI_ServiceDesc.Streams[1], BlockchainAPI_GetLaneMapRowsInParts_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[GetLaneMapRowsRequest, GetLaneMapRowsResponse]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type BlockchainAPI_GetLaneMapRowsInPartsClient = grpc.ServerStreamingClient[GetLaneMapRowsResponse]
+
+func (c *blockchainAPIClient) GetLaneCapGrants(ctx context.Context, in *GetLaneCapGrantsRequest, opts ...grpc.CallOption) (*GetLaneCapGrantsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetLaneCapGrantsResponse)
+	err := c.cc.Invoke(ctx, BlockchainAPI_GetLaneCapGrants_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *blockchainAPIClient) GetLaneMapRowsEndingAbove(ctx context.Context, in *GetLaneMapRowsEndingAboveRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[GetLaneMapRowsEndingAboveResponse], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &BlockchainAPI_ServiceDesc.Streams[2], BlockchainAPI_GetLaneMapRowsEndingAbove_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[GetLaneMapRowsEndingAboveRequest, GetLaneMapRowsEndingAboveResponse]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type BlockchainAPI_GetLaneMapRowsEndingAboveClient = grpc.ServerStreamingClient[GetLaneMapRowsEndingAboveResponse]
+
+func (c *blockchainAPIClient) GetLaneHasRowsAtOrBelow(ctx context.Context, in *GetLaneHasRowsAtOrBelowRequest, opts ...grpc.CallOption) (*GetLaneHasRowsAtOrBelowResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetLaneHasRowsAtOrBelowResponse)
+	err := c.cc.Invoke(ctx, BlockchainAPI_GetLaneHasRowsAtOrBelow_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *blockchainAPIClient) InsertLaneFloors(ctx context.Context, in *InsertLaneFloorsRequest, opts ...grpc.CallOption) (*emptypb.Empty, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(emptypb.Empty)
+	err := c.cc.Invoke(ctx, BlockchainAPI_InsertLaneFloors_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *blockchainAPIClient) GetLaneLateRows(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*GetLaneLateRowsResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetLaneLateRowsResponse)
+	err := c.cc.Invoke(ctx, BlockchainAPI_GetLaneLateRows_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *blockchainAPIClient) GetLaneFloorAnchors(ctx context.Context, in *GetLaneFloorAnchorsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[GetLaneFloorAnchorsResponse], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &BlockchainAPI_ServiceDesc.Streams[3], BlockchainAPI_GetLaneFloorAnchors_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[GetLaneFloorAnchorsRequest, GetLaneFloorAnchorsResponse]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type BlockchainAPI_GetLaneFloorAnchorsClient = grpc.ServerStreamingClient[GetLaneFloorAnchorsResponse]
+
+func (c *blockchainAPIClient) GetLaneFloor(ctx context.Context, in *GetLaneFloorRequest, opts ...grpc.CallOption) (*GetLaneFloorResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetLaneFloorResponse)
+	err := c.cc.Invoke(ctx, BlockchainAPI_GetLaneFloor_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func (c *blockchainAPIClient) GetNewestLaneFloors(ctx context.Context, in *GetNewestLaneFloorsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[GetNewestLaneFloorsResponse], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &BlockchainAPI_ServiceDesc.Streams[4], BlockchainAPI_GetNewestLaneFloors_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[GetNewestLaneFloorsRequest, GetNewestLaneFloorsResponse]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type BlockchainAPI_GetNewestLaneFloorsClient = grpc.ServerStreamingClient[GetNewestLaneFloorsResponse]
+
+func (c *blockchainAPIClient) GetLaneMapRowsEndingAboveFloors(ctx context.Context, in *GetLaneMapRowsEndingAboveFloorsRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[GetLaneMapRowsEndingAboveResponse], error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	stream, err := c.cc.NewStream(ctx, &BlockchainAPI_ServiceDesc.Streams[5], BlockchainAPI_GetLaneMapRowsEndingAboveFloors_FullMethodName, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	x := &grpc.GenericClientStream[GetLaneMapRowsEndingAboveFloorsRequest, GetLaneMapRowsEndingAboveResponse]{ClientStream: stream}
+	if err := x.ClientStream.SendMsg(in); err != nil {
+		return nil, err
+	}
+	if err := x.ClientStream.CloseSend(); err != nil {
+		return nil, err
+	}
+	return x, nil
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type BlockchainAPI_GetLaneMapRowsEndingAboveFloorsClient = grpc.ServerStreamingClient[GetLaneMapRowsEndingAboveResponse]
+
+func (c *blockchainAPIClient) GetLaneConversionFinished(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*GetLaneConversionFinishedResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(GetLaneConversionFinishedResponse)
+	err := c.cc.Invoke(ctx, BlockchainAPI_GetLaneConversionFinished_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *blockchainAPIClient) GetBestBlockHeader(ctx context.Context, in *emptypb.Empty, opts ...grpc.CallOption) (*GetBlockHeaderResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(GetBlockHeaderResponse)
@@ -638,7 +903,7 @@ func (c *blockchainAPIClient) RevalidateBlock(ctx context.Context, in *Revalidat
 
 func (c *blockchainAPIClient) Subscribe(ctx context.Context, in *SubscribeRequest, opts ...grpc.CallOption) (grpc.ServerStreamingClient[Notification], error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
-	stream, err := c.cc.NewStream(ctx, &BlockchainAPI_ServiceDesc.Streams[0], BlockchainAPI_Subscribe_FullMethodName, cOpts...)
+	stream, err := c.cc.NewStream(ctx, &BlockchainAPI_ServiceDesc.Streams[6], BlockchainAPI_Subscribe_FullMethodName, cOpts...)
 	if err != nil {
 		return nil, err
 	}
@@ -905,6 +1170,16 @@ func (c *blockchainAPIClient) CancelBlobDeletion(ctx context.Context, in *Cancel
 	return out, nil
 }
 
+func (c *blockchainAPIClient) ExtendBlobDeletion(ctx context.Context, in *ExtendBlobDeletionRequest, opts ...grpc.CallOption) (*ExtendBlobDeletionResponse, error) {
+	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
+	out := new(ExtendBlobDeletionResponse)
+	err := c.cc.Invoke(ctx, BlockchainAPI_ExtendBlobDeletion_FullMethodName, in, out, cOpts...)
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (c *blockchainAPIClient) ListScheduledDeletions(ctx context.Context, in *ListScheduledDeletionsRequest, opts ...grpc.CallOption) (*ListScheduledDeletionsResponse, error) {
 	cOpts := append([]grpc.CallOption{grpc.StaticMethod()}, opts...)
 	out := new(ListScheduledDeletionsResponse)
@@ -1012,22 +1287,25 @@ type BlockchainAPIServer interface {
 	GetSuitableBlock(context.Context, *GetSuitableBlockRequest) (*GetSuitableBlockResponse, error)
 	// GetHashOfAncestorBlock retrieves the hash of an ancestor block at a specified depth.
 	GetHashOfAncestorBlock(context.Context, *GetHashOfAncestorBlockRequest) (*GetHashOfAncestorBlockResponse, error)
-	// GetLatestBlockHeaderFromBlockLocator retrieves the latest block header using a block locator.
-	GetLatestBlockHeaderFromBlockLocator(context.Context, *GetLatestBlockHeaderFromBlockLocatorRequest) (*GetBlockHeaderResponse, error)
-	// GetBlockHeadersFromOldest retrieves block headers starting from the oldest block.
-	GetBlockHeadersFromOldest(context.Context, *GetBlockHeadersFromOldestRequest) (*GetBlockHeadersResponse, error)
 	// GetNextWorkRequired calculates the required proof of work for the next block.
 	GetNextWorkRequired(context.Context, *GetNextWorkRequiredRequest) (*GetNextWorkRequiredResponse, error)
 	// GetBlockExists checks if a block exists in the blockchain.
 	GetBlockExists(context.Context, *GetBlockRequest) (*GetBlockExistsResponse, error)
 	// GetBlockHeaders retrieves headers for multiple blocks.
 	GetBlockHeaders(context.Context, *GetBlockHeadersRequest) (*GetBlockHeadersResponse, error)
+	// GetBestBlockHeaderUncached is GetBestBlockHeader with the response cache left out on both
+	// sides, and with the block id filled in. A block store clears the cache only after its own
+	// commit, so the cached call can be one block stale; a caller that writes the tip into
+	// permanent state reads it here.
+	GetBestBlockHeaderUncached(context.Context, *emptypb.Empty) (*GetBlockHeaderResponse, error)
+	// GetBlockHeadersByParentLinks retrieves headers by walking parent links back from a hash.
+	// It never selects rows by the on_main_chain flag and never reads or writes a cache, so it
+	// is the fetch a chain answer is proven against.
+	GetBlockHeadersByParentLinks(context.Context, *GetBlockHeadersRequest) (*GetBlockHeadersResponse, error)
 	// GetBlockHeadersToCommonAncestor retrieves headers from a block to its common ancestor.
 	GetBlockHeadersToCommonAncestor(context.Context, *GetBlockHeadersToCommonAncestorRequest) (*GetBlockHeadersResponse, error)
 	// GetBlockHeadersFromCommonAncestor retrieves headers from a common ancestor to a target block.
 	GetBlockHeadersFromCommonAncestor(context.Context, *GetBlockHeadersFromCommonAncestorRequest) (*GetBlockHeadersResponse, error)
-	// GetBlockHeadersFromTill retrieves block headers between two specified blocks.
-	GetBlockHeadersFromTill(context.Context, *GetBlockHeadersFromTillRequest) (*GetBlockHeadersResponse, error)
 	// GetBlockHeadersFromHeight retrieves block headers starting from a specific height.
 	GetBlockHeadersFromHeight(context.Context, *GetBlockHeadersFromHeightRequest) (*GetBlockHeadersFromHeightResponse, error)
 	// BlocksBetterThan returns the valid blocks that sort better than a key in the best-tip order, worst first.
@@ -1045,6 +1323,41 @@ type BlockchainAPIServer interface {
 	FindBlocksContainingSubtree(context.Context, *FindBlocksContainingSubtreeRequest) (*FindBlocksContainingSubtreeResponse, error)
 	// GetBlockHeaderIDs retrieves block header IDs for a range of blocks.
 	GetBlockHeaderIDs(context.Context, *GetBlockHeadersRequest) (*GetBlockHeaderIDsResponse, error)
+	// OpenLaneLease opens a lease on a free lane for a record-creating process, with its first grant of positions.
+	OpenLaneLease(context.Context, *OpenLaneLeaseRequest) (*LaneLeaseGrant, error)
+	// RenewLaneLease renews a lane lease and, if asked, grants the next stretch of positions.
+	// A lease that is closed is answered with closed set, not an error, and the holder opens a new one.
+	RenewLaneLease(context.Context, *RenewLaneLeaseRequest) (*RenewLaneLeaseResponse, error)
+	// ReleaseLaneLease closes a lane lease cleanly and records the highest position its holder gave out.
+	ReleaseLaneLease(context.Context, *ReleaseLaneLeaseRequest) (*ReleaseLaneLeaseResponse, error)
+	// GetLaneMapRows returns one block's lane map rows, by lane and first position (utxostore_laneMigration shadow readers).
+	GetLaneMapRows(context.Context, *GetLaneMapRowsRequest) (*GetLaneMapRowsResponse, error)
+	// InsertLaneMapRows stores the lane map rows of a block already stored, insert-only (utxostore_laneMigration shadow).
+	InsertLaneMapRows(context.Context, *InsertLaneMapRowsRequest) (*emptypb.Empty, error)
+	// InsertLaneMapRowsInParts is InsertLaneMapRows for rows too large for one message: the client sends them as parts on one stream, and the server inserts them in one transaction once the client has sent every part. A stream that ends any other way inserts nothing.
+	InsertLaneMapRowsInParts(grpc.ClientStreamingServer[InsertLaneMapRowsPart, emptypb.Empty]) error
+	// GetLaneMapRowsInParts is GetLaneMapRows answered as parts on a stream, each within the message size limit, so a block's rows can be read whatever their size.
+	GetLaneMapRowsInParts(*GetLaneMapRowsRequest, grpc.ServerStreamingServer[GetLaneMapRowsResponse]) error
+	// GetLaneCapGrants returns where block assembly's restart window starts for a reload against a target with the cap at a height: the cap time, each lane's cap grant chosen by it, the lanes whose hand-outs could not be read, and where utxoset's scan starts (utxostore_laneMigration shadow).
+	GetLaneCapGrants(context.Context, *GetLaneCapGrantsRequest) (*GetLaneCapGrantsResponse, error)
+	// GetLaneMapRowsEndingAbove returns, as parts on a stream, every lane map row of a lane whose last position is above a position, from every stored block at a height or below, by block and first position. A reader passes a lane floor minus one.
+	GetLaneMapRowsEndingAbove(*GetLaneMapRowsEndingAboveRequest, grpc.ServerStreamingServer[GetLaneMapRowsEndingAboveResponse]) error
+	// GetLaneHasRowsAtOrBelow reports whether a lane has any lane map row of a stored block at a height or below. It returns one bool; the store stops at the first such row.
+	GetLaneHasRowsAtOrBelow(context.Context, *GetLaneHasRowsAtOrBelowRequest) (*GetLaneHasRowsAtOrBelowResponse, error)
+	// InsertLaneFloors records the lane floors computed at an anchor block already stored, insert-only by lane and anchor.
+	InsertLaneFloors(context.Context, *InsertLaneFloorsRequest) (*emptypb.Empty, error)
+	// GetLaneLateRows returns how many lane map row inserts so far were for a block at least 100 below the highest stored block. A floor writer reads it before it computes floors and sends it with InsertLaneFloors, which refuses the floors if it has changed since.
+	GetLaneLateRows(context.Context, *emptypb.Empty) (*GetLaneLateRowsResponse, error)
+	// GetLaneFloorAnchors returns, as parts on a stream, the lane and anchor block of every lane floor whose anchor block is stored at a height or above, without the floors, by lane and newest anchor first.
+	GetLaneFloorAnchors(*GetLaneFloorAnchorsRequest, grpc.ServerStreamingServer[GetLaneFloorAnchorsResponse]) error
+	// GetLaneFloor returns one lane's floor at an anchor block, with its anchor; none when it is not stored.
+	GetLaneFloor(context.Context, *GetLaneFloorRequest) (*GetLaneFloorResponse, error)
+	// GetNewestLaneFloors returns, as parts on a stream, each lane's newest floor anchored below a height, with its anchor, by lane: where a floor calculation starts when each is on its anchor's chain.
+	GetNewestLaneFloors(*GetNewestLaneFloorsRequest, grpc.ServerStreamingServer[GetNewestLaneFloorsResponse]) error
+	// GetLaneMapRowsEndingAboveFloors is GetLaneMapRowsEndingAbove for several lanes at once, by lane, then block and first position.
+	GetLaneMapRowsEndingAboveFloors(*GetLaneMapRowsEndingAboveFloorsRequest, grpc.ServerStreamingServer[GetLaneMapRowsEndingAboveResponse]) error
+	// GetLaneConversionFinished reports whether the newest historical lane conversion segment is complete, which makes lane input strict at utxostore_laneMigration shadow. False when no segment is recorded.
+	GetLaneConversionFinished(context.Context, *emptypb.Empty) (*GetLaneConversionFinishedResponse, error)
 	// GetBestBlockHeader retrieves the header of the current best block.
 	GetBestBlockHeader(context.Context, *emptypb.Empty) (*GetBlockHeaderResponse, error)
 	// CheckBlockIsInCurrentChain verifies if specified blocks are in the main chain.
@@ -1112,6 +1425,8 @@ type BlockchainAPIServer interface {
 	ScheduleBlobDeletion(context.Context, *ScheduleBlobDeletionRequest) (*ScheduleBlobDeletionResponse, error)
 	// CancelBlobDeletion cancels a previously scheduled blob deletion.
 	CancelBlobDeletion(context.Context, *CancelBlobDeletionRequest) (*CancelBlobDeletionResponse, error)
+	// ExtendBlobDeletion moves a blob's scheduled deletion later, keeping a later one already set. It never schedules one.
+	ExtendBlobDeletion(context.Context, *ExtendBlobDeletionRequest) (*ExtendBlobDeletionResponse, error)
 	// ListScheduledDeletions lists all scheduled blob deletions with optional filtering.
 	ListScheduledDeletions(context.Context, *ListScheduledDeletionsRequest) (*ListScheduledDeletionsResponse, error)
 	// GetPendingBlobDeletions retrieves blob deletions ready for processing at a specific height.
@@ -1181,12 +1496,6 @@ func (UnimplementedBlockchainAPIServer) GetSuitableBlock(context.Context, *GetSu
 func (UnimplementedBlockchainAPIServer) GetHashOfAncestorBlock(context.Context, *GetHashOfAncestorBlockRequest) (*GetHashOfAncestorBlockResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetHashOfAncestorBlock not implemented")
 }
-func (UnimplementedBlockchainAPIServer) GetLatestBlockHeaderFromBlockLocator(context.Context, *GetLatestBlockHeaderFromBlockLocatorRequest) (*GetBlockHeaderResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method GetLatestBlockHeaderFromBlockLocator not implemented")
-}
-func (UnimplementedBlockchainAPIServer) GetBlockHeadersFromOldest(context.Context, *GetBlockHeadersFromOldestRequest) (*GetBlockHeadersResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method GetBlockHeadersFromOldest not implemented")
-}
 func (UnimplementedBlockchainAPIServer) GetNextWorkRequired(context.Context, *GetNextWorkRequiredRequest) (*GetNextWorkRequiredResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetNextWorkRequired not implemented")
 }
@@ -1196,14 +1505,17 @@ func (UnimplementedBlockchainAPIServer) GetBlockExists(context.Context, *GetBloc
 func (UnimplementedBlockchainAPIServer) GetBlockHeaders(context.Context, *GetBlockHeadersRequest) (*GetBlockHeadersResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetBlockHeaders not implemented")
 }
+func (UnimplementedBlockchainAPIServer) GetBestBlockHeaderUncached(context.Context, *emptypb.Empty) (*GetBlockHeaderResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetBestBlockHeaderUncached not implemented")
+}
+func (UnimplementedBlockchainAPIServer) GetBlockHeadersByParentLinks(context.Context, *GetBlockHeadersRequest) (*GetBlockHeadersResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetBlockHeadersByParentLinks not implemented")
+}
 func (UnimplementedBlockchainAPIServer) GetBlockHeadersToCommonAncestor(context.Context, *GetBlockHeadersToCommonAncestorRequest) (*GetBlockHeadersResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetBlockHeadersToCommonAncestor not implemented")
 }
 func (UnimplementedBlockchainAPIServer) GetBlockHeadersFromCommonAncestor(context.Context, *GetBlockHeadersFromCommonAncestorRequest) (*GetBlockHeadersResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetBlockHeadersFromCommonAncestor not implemented")
-}
-func (UnimplementedBlockchainAPIServer) GetBlockHeadersFromTill(context.Context, *GetBlockHeadersFromTillRequest) (*GetBlockHeadersResponse, error) {
-	return nil, status.Error(codes.Unimplemented, "method GetBlockHeadersFromTill not implemented")
 }
 func (UnimplementedBlockchainAPIServer) GetBlockHeadersFromHeight(context.Context, *GetBlockHeadersFromHeightRequest) (*GetBlockHeadersFromHeightResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetBlockHeadersFromHeight not implemented")
@@ -1228,6 +1540,57 @@ func (UnimplementedBlockchainAPIServer) FindBlocksContainingSubtree(context.Cont
 }
 func (UnimplementedBlockchainAPIServer) GetBlockHeaderIDs(context.Context, *GetBlockHeadersRequest) (*GetBlockHeaderIDsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetBlockHeaderIDs not implemented")
+}
+func (UnimplementedBlockchainAPIServer) OpenLaneLease(context.Context, *OpenLaneLeaseRequest) (*LaneLeaseGrant, error) {
+	return nil, status.Error(codes.Unimplemented, "method OpenLaneLease not implemented")
+}
+func (UnimplementedBlockchainAPIServer) RenewLaneLease(context.Context, *RenewLaneLeaseRequest) (*RenewLaneLeaseResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method RenewLaneLease not implemented")
+}
+func (UnimplementedBlockchainAPIServer) ReleaseLaneLease(context.Context, *ReleaseLaneLeaseRequest) (*ReleaseLaneLeaseResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ReleaseLaneLease not implemented")
+}
+func (UnimplementedBlockchainAPIServer) GetLaneMapRows(context.Context, *GetLaneMapRowsRequest) (*GetLaneMapRowsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetLaneMapRows not implemented")
+}
+func (UnimplementedBlockchainAPIServer) InsertLaneMapRows(context.Context, *InsertLaneMapRowsRequest) (*emptypb.Empty, error) {
+	return nil, status.Error(codes.Unimplemented, "method InsertLaneMapRows not implemented")
+}
+func (UnimplementedBlockchainAPIServer) InsertLaneMapRowsInParts(grpc.ClientStreamingServer[InsertLaneMapRowsPart, emptypb.Empty]) error {
+	return status.Error(codes.Unimplemented, "method InsertLaneMapRowsInParts not implemented")
+}
+func (UnimplementedBlockchainAPIServer) GetLaneMapRowsInParts(*GetLaneMapRowsRequest, grpc.ServerStreamingServer[GetLaneMapRowsResponse]) error {
+	return status.Error(codes.Unimplemented, "method GetLaneMapRowsInParts not implemented")
+}
+func (UnimplementedBlockchainAPIServer) GetLaneCapGrants(context.Context, *GetLaneCapGrantsRequest) (*GetLaneCapGrantsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetLaneCapGrants not implemented")
+}
+func (UnimplementedBlockchainAPIServer) GetLaneMapRowsEndingAbove(*GetLaneMapRowsEndingAboveRequest, grpc.ServerStreamingServer[GetLaneMapRowsEndingAboveResponse]) error {
+	return status.Error(codes.Unimplemented, "method GetLaneMapRowsEndingAbove not implemented")
+}
+func (UnimplementedBlockchainAPIServer) GetLaneHasRowsAtOrBelow(context.Context, *GetLaneHasRowsAtOrBelowRequest) (*GetLaneHasRowsAtOrBelowResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetLaneHasRowsAtOrBelow not implemented")
+}
+func (UnimplementedBlockchainAPIServer) InsertLaneFloors(context.Context, *InsertLaneFloorsRequest) (*emptypb.Empty, error) {
+	return nil, status.Error(codes.Unimplemented, "method InsertLaneFloors not implemented")
+}
+func (UnimplementedBlockchainAPIServer) GetLaneLateRows(context.Context, *emptypb.Empty) (*GetLaneLateRowsResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetLaneLateRows not implemented")
+}
+func (UnimplementedBlockchainAPIServer) GetLaneFloorAnchors(*GetLaneFloorAnchorsRequest, grpc.ServerStreamingServer[GetLaneFloorAnchorsResponse]) error {
+	return status.Error(codes.Unimplemented, "method GetLaneFloorAnchors not implemented")
+}
+func (UnimplementedBlockchainAPIServer) GetLaneFloor(context.Context, *GetLaneFloorRequest) (*GetLaneFloorResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetLaneFloor not implemented")
+}
+func (UnimplementedBlockchainAPIServer) GetNewestLaneFloors(*GetNewestLaneFloorsRequest, grpc.ServerStreamingServer[GetNewestLaneFloorsResponse]) error {
+	return status.Error(codes.Unimplemented, "method GetNewestLaneFloors not implemented")
+}
+func (UnimplementedBlockchainAPIServer) GetLaneMapRowsEndingAboveFloors(*GetLaneMapRowsEndingAboveFloorsRequest, grpc.ServerStreamingServer[GetLaneMapRowsEndingAboveResponse]) error {
+	return status.Error(codes.Unimplemented, "method GetLaneMapRowsEndingAboveFloors not implemented")
+}
+func (UnimplementedBlockchainAPIServer) GetLaneConversionFinished(context.Context, *emptypb.Empty) (*GetLaneConversionFinishedResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method GetLaneConversionFinished not implemented")
 }
 func (UnimplementedBlockchainAPIServer) GetBestBlockHeader(context.Context, *emptypb.Empty) (*GetBlockHeaderResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method GetBestBlockHeader not implemented")
@@ -1327,6 +1690,9 @@ func (UnimplementedBlockchainAPIServer) ScheduleBlobDeletion(context.Context, *S
 }
 func (UnimplementedBlockchainAPIServer) CancelBlobDeletion(context.Context, *CancelBlobDeletionRequest) (*CancelBlobDeletionResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method CancelBlobDeletion not implemented")
+}
+func (UnimplementedBlockchainAPIServer) ExtendBlobDeletion(context.Context, *ExtendBlobDeletionRequest) (*ExtendBlobDeletionResponse, error) {
+	return nil, status.Error(codes.Unimplemented, "method ExtendBlobDeletion not implemented")
 }
 func (UnimplementedBlockchainAPIServer) ListScheduledDeletions(context.Context, *ListScheduledDeletionsRequest) (*ListScheduledDeletionsResponse, error) {
 	return nil, status.Error(codes.Unimplemented, "method ListScheduledDeletions not implemented")
@@ -1622,42 +1988,6 @@ func _BlockchainAPI_GetHashOfAncestorBlock_Handler(srv interface{}, ctx context.
 	return interceptor(ctx, in, info, handler)
 }
 
-func _BlockchainAPI_GetLatestBlockHeaderFromBlockLocator_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(GetLatestBlockHeaderFromBlockLocatorRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(BlockchainAPIServer).GetLatestBlockHeaderFromBlockLocator(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: BlockchainAPI_GetLatestBlockHeaderFromBlockLocator_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(BlockchainAPIServer).GetLatestBlockHeaderFromBlockLocator(ctx, req.(*GetLatestBlockHeaderFromBlockLocatorRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
-func _BlockchainAPI_GetBlockHeadersFromOldest_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(GetBlockHeadersFromOldestRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(BlockchainAPIServer).GetBlockHeadersFromOldest(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: BlockchainAPI_GetBlockHeadersFromOldest_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(BlockchainAPIServer).GetBlockHeadersFromOldest(ctx, req.(*GetBlockHeadersFromOldestRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
 func _BlockchainAPI_GetNextWorkRequired_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(GetNextWorkRequiredRequest)
 	if err := dec(in); err != nil {
@@ -1712,6 +2042,42 @@ func _BlockchainAPI_GetBlockHeaders_Handler(srv interface{}, ctx context.Context
 	return interceptor(ctx, in, info, handler)
 }
 
+func _BlockchainAPI_GetBestBlockHeaderUncached_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(emptypb.Empty)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BlockchainAPIServer).GetBestBlockHeaderUncached(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BlockchainAPI_GetBestBlockHeaderUncached_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BlockchainAPIServer).GetBestBlockHeaderUncached(ctx, req.(*emptypb.Empty))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _BlockchainAPI_GetBlockHeadersByParentLinks_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetBlockHeadersRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BlockchainAPIServer).GetBlockHeadersByParentLinks(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BlockchainAPI_GetBlockHeadersByParentLinks_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BlockchainAPIServer).GetBlockHeadersByParentLinks(ctx, req.(*GetBlockHeadersRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _BlockchainAPI_GetBlockHeadersToCommonAncestor_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(GetBlockHeadersToCommonAncestorRequest)
 	if err := dec(in); err != nil {
@@ -1744,24 +2110,6 @@ func _BlockchainAPI_GetBlockHeadersFromCommonAncestor_Handler(srv interface{}, c
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(BlockchainAPIServer).GetBlockHeadersFromCommonAncestor(ctx, req.(*GetBlockHeadersFromCommonAncestorRequest))
-	}
-	return interceptor(ctx, in, info, handler)
-}
-
-func _BlockchainAPI_GetBlockHeadersFromTill_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
-	in := new(GetBlockHeadersFromTillRequest)
-	if err := dec(in); err != nil {
-		return nil, err
-	}
-	if interceptor == nil {
-		return srv.(BlockchainAPIServer).GetBlockHeadersFromTill(ctx, in)
-	}
-	info := &grpc.UnaryServerInfo{
-		Server:     srv,
-		FullMethod: BlockchainAPI_GetBlockHeadersFromTill_FullMethodName,
-	}
-	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
-		return srv.(BlockchainAPIServer).GetBlockHeadersFromTill(ctx, req.(*GetBlockHeadersFromTillRequest))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -1906,6 +2254,266 @@ func _BlockchainAPI_GetBlockHeaderIDs_Handler(srv interface{}, ctx context.Conte
 	}
 	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
 		return srv.(BlockchainAPIServer).GetBlockHeaderIDs(ctx, req.(*GetBlockHeadersRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _BlockchainAPI_OpenLaneLease_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(OpenLaneLeaseRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BlockchainAPIServer).OpenLaneLease(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BlockchainAPI_OpenLaneLease_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BlockchainAPIServer).OpenLaneLease(ctx, req.(*OpenLaneLeaseRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _BlockchainAPI_RenewLaneLease_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(RenewLaneLeaseRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BlockchainAPIServer).RenewLaneLease(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BlockchainAPI_RenewLaneLease_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BlockchainAPIServer).RenewLaneLease(ctx, req.(*RenewLaneLeaseRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _BlockchainAPI_ReleaseLaneLease_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ReleaseLaneLeaseRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BlockchainAPIServer).ReleaseLaneLease(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BlockchainAPI_ReleaseLaneLease_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BlockchainAPIServer).ReleaseLaneLease(ctx, req.(*ReleaseLaneLeaseRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _BlockchainAPI_GetLaneMapRows_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetLaneMapRowsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BlockchainAPIServer).GetLaneMapRows(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BlockchainAPI_GetLaneMapRows_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BlockchainAPIServer).GetLaneMapRows(ctx, req.(*GetLaneMapRowsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _BlockchainAPI_InsertLaneMapRows_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(InsertLaneMapRowsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BlockchainAPIServer).InsertLaneMapRows(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BlockchainAPI_InsertLaneMapRows_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BlockchainAPIServer).InsertLaneMapRows(ctx, req.(*InsertLaneMapRowsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _BlockchainAPI_InsertLaneMapRowsInParts_Handler(srv interface{}, stream grpc.ServerStream) error {
+	return srv.(BlockchainAPIServer).InsertLaneMapRowsInParts(&grpc.GenericServerStream[InsertLaneMapRowsPart, emptypb.Empty]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type BlockchainAPI_InsertLaneMapRowsInPartsServer = grpc.ClientStreamingServer[InsertLaneMapRowsPart, emptypb.Empty]
+
+func _BlockchainAPI_GetLaneMapRowsInParts_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(GetLaneMapRowsRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(BlockchainAPIServer).GetLaneMapRowsInParts(m, &grpc.GenericServerStream[GetLaneMapRowsRequest, GetLaneMapRowsResponse]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type BlockchainAPI_GetLaneMapRowsInPartsServer = grpc.ServerStreamingServer[GetLaneMapRowsResponse]
+
+func _BlockchainAPI_GetLaneCapGrants_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetLaneCapGrantsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BlockchainAPIServer).GetLaneCapGrants(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BlockchainAPI_GetLaneCapGrants_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BlockchainAPIServer).GetLaneCapGrants(ctx, req.(*GetLaneCapGrantsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _BlockchainAPI_GetLaneMapRowsEndingAbove_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(GetLaneMapRowsEndingAboveRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(BlockchainAPIServer).GetLaneMapRowsEndingAbove(m, &grpc.GenericServerStream[GetLaneMapRowsEndingAboveRequest, GetLaneMapRowsEndingAboveResponse]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type BlockchainAPI_GetLaneMapRowsEndingAboveServer = grpc.ServerStreamingServer[GetLaneMapRowsEndingAboveResponse]
+
+func _BlockchainAPI_GetLaneHasRowsAtOrBelow_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetLaneHasRowsAtOrBelowRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BlockchainAPIServer).GetLaneHasRowsAtOrBelow(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BlockchainAPI_GetLaneHasRowsAtOrBelow_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BlockchainAPIServer).GetLaneHasRowsAtOrBelow(ctx, req.(*GetLaneHasRowsAtOrBelowRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _BlockchainAPI_InsertLaneFloors_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(InsertLaneFloorsRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BlockchainAPIServer).InsertLaneFloors(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BlockchainAPI_InsertLaneFloors_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BlockchainAPIServer).InsertLaneFloors(ctx, req.(*InsertLaneFloorsRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _BlockchainAPI_GetLaneLateRows_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(emptypb.Empty)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BlockchainAPIServer).GetLaneLateRows(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BlockchainAPI_GetLaneLateRows_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BlockchainAPIServer).GetLaneLateRows(ctx, req.(*emptypb.Empty))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _BlockchainAPI_GetLaneFloorAnchors_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(GetLaneFloorAnchorsRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(BlockchainAPIServer).GetLaneFloorAnchors(m, &grpc.GenericServerStream[GetLaneFloorAnchorsRequest, GetLaneFloorAnchorsResponse]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type BlockchainAPI_GetLaneFloorAnchorsServer = grpc.ServerStreamingServer[GetLaneFloorAnchorsResponse]
+
+func _BlockchainAPI_GetLaneFloor_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(GetLaneFloorRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BlockchainAPIServer).GetLaneFloor(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BlockchainAPI_GetLaneFloor_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BlockchainAPIServer).GetLaneFloor(ctx, req.(*GetLaneFloorRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
+func _BlockchainAPI_GetNewestLaneFloors_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(GetNewestLaneFloorsRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(BlockchainAPIServer).GetNewestLaneFloors(m, &grpc.GenericServerStream[GetNewestLaneFloorsRequest, GetNewestLaneFloorsResponse]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type BlockchainAPI_GetNewestLaneFloorsServer = grpc.ServerStreamingServer[GetNewestLaneFloorsResponse]
+
+func _BlockchainAPI_GetLaneMapRowsEndingAboveFloors_Handler(srv interface{}, stream grpc.ServerStream) error {
+	m := new(GetLaneMapRowsEndingAboveFloorsRequest)
+	if err := stream.RecvMsg(m); err != nil {
+		return err
+	}
+	return srv.(BlockchainAPIServer).GetLaneMapRowsEndingAboveFloors(m, &grpc.GenericServerStream[GetLaneMapRowsEndingAboveFloorsRequest, GetLaneMapRowsEndingAboveResponse]{ServerStream: stream})
+}
+
+// This type alias is provided for backwards compatibility with existing code that references the prior non-generic stream type by name.
+type BlockchainAPI_GetLaneMapRowsEndingAboveFloorsServer = grpc.ServerStreamingServer[GetLaneMapRowsEndingAboveResponse]
+
+func _BlockchainAPI_GetLaneConversionFinished_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(emptypb.Empty)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BlockchainAPIServer).GetLaneConversionFinished(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BlockchainAPI_GetLaneConversionFinished_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BlockchainAPIServer).GetLaneConversionFinished(ctx, req.(*emptypb.Empty))
 	}
 	return interceptor(ctx, in, info, handler)
 }
@@ -2497,6 +3105,24 @@ func _BlockchainAPI_CancelBlobDeletion_Handler(srv interface{}, ctx context.Cont
 	return interceptor(ctx, in, info, handler)
 }
 
+func _BlockchainAPI_ExtendBlobDeletion_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
+	in := new(ExtendBlobDeletionRequest)
+	if err := dec(in); err != nil {
+		return nil, err
+	}
+	if interceptor == nil {
+		return srv.(BlockchainAPIServer).ExtendBlobDeletion(ctx, in)
+	}
+	info := &grpc.UnaryServerInfo{
+		Server:     srv,
+		FullMethod: BlockchainAPI_ExtendBlobDeletion_FullMethodName,
+	}
+	handler := func(ctx context.Context, req interface{}) (interface{}, error) {
+		return srv.(BlockchainAPIServer).ExtendBlobDeletion(ctx, req.(*ExtendBlobDeletionRequest))
+	}
+	return interceptor(ctx, in, info, handler)
+}
+
 func _BlockchainAPI_ListScheduledDeletions_Handler(srv interface{}, ctx context.Context, dec func(interface{}) error, interceptor grpc.UnaryServerInterceptor) (interface{}, error) {
 	in := new(ListScheduledDeletionsRequest)
 	if err := dec(in); err != nil {
@@ -2687,14 +3313,6 @@ var BlockchainAPI_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _BlockchainAPI_GetHashOfAncestorBlock_Handler,
 		},
 		{
-			MethodName: "GetLatestBlockHeaderFromBlockLocator",
-			Handler:    _BlockchainAPI_GetLatestBlockHeaderFromBlockLocator_Handler,
-		},
-		{
-			MethodName: "GetBlockHeadersFromOldest",
-			Handler:    _BlockchainAPI_GetBlockHeadersFromOldest_Handler,
-		},
-		{
 			MethodName: "GetNextWorkRequired",
 			Handler:    _BlockchainAPI_GetNextWorkRequired_Handler,
 		},
@@ -2707,16 +3325,20 @@ var BlockchainAPI_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _BlockchainAPI_GetBlockHeaders_Handler,
 		},
 		{
+			MethodName: "GetBestBlockHeaderUncached",
+			Handler:    _BlockchainAPI_GetBestBlockHeaderUncached_Handler,
+		},
+		{
+			MethodName: "GetBlockHeadersByParentLinks",
+			Handler:    _BlockchainAPI_GetBlockHeadersByParentLinks_Handler,
+		},
+		{
 			MethodName: "GetBlockHeadersToCommonAncestor",
 			Handler:    _BlockchainAPI_GetBlockHeadersToCommonAncestor_Handler,
 		},
 		{
 			MethodName: "GetBlockHeadersFromCommonAncestor",
 			Handler:    _BlockchainAPI_GetBlockHeadersFromCommonAncestor_Handler,
-		},
-		{
-			MethodName: "GetBlockHeadersFromTill",
-			Handler:    _BlockchainAPI_GetBlockHeadersFromTill_Handler,
 		},
 		{
 			MethodName: "GetBlockHeadersFromHeight",
@@ -2749,6 +3371,50 @@ var BlockchainAPI_ServiceDesc = grpc.ServiceDesc{
 		{
 			MethodName: "GetBlockHeaderIDs",
 			Handler:    _BlockchainAPI_GetBlockHeaderIDs_Handler,
+		},
+		{
+			MethodName: "OpenLaneLease",
+			Handler:    _BlockchainAPI_OpenLaneLease_Handler,
+		},
+		{
+			MethodName: "RenewLaneLease",
+			Handler:    _BlockchainAPI_RenewLaneLease_Handler,
+		},
+		{
+			MethodName: "ReleaseLaneLease",
+			Handler:    _BlockchainAPI_ReleaseLaneLease_Handler,
+		},
+		{
+			MethodName: "GetLaneMapRows",
+			Handler:    _BlockchainAPI_GetLaneMapRows_Handler,
+		},
+		{
+			MethodName: "InsertLaneMapRows",
+			Handler:    _BlockchainAPI_InsertLaneMapRows_Handler,
+		},
+		{
+			MethodName: "GetLaneCapGrants",
+			Handler:    _BlockchainAPI_GetLaneCapGrants_Handler,
+		},
+		{
+			MethodName: "GetLaneHasRowsAtOrBelow",
+			Handler:    _BlockchainAPI_GetLaneHasRowsAtOrBelow_Handler,
+		},
+		{
+			MethodName: "InsertLaneFloors",
+			Handler:    _BlockchainAPI_InsertLaneFloors_Handler,
+		},
+		{
+			MethodName: "GetLaneLateRows",
+			Handler:    _BlockchainAPI_GetLaneLateRows_Handler,
+		},
+		{
+			MethodName: "GetLaneFloor",
+			Handler:    _BlockchainAPI_GetLaneFloor_Handler,
+		},
+		{
+			MethodName: "GetLaneConversionFinished",
+			Handler:    _BlockchainAPI_GetLaneConversionFinished_Handler,
 		},
 		{
 			MethodName: "GetBestBlockHeader",
@@ -2879,6 +3545,10 @@ var BlockchainAPI_ServiceDesc = grpc.ServiceDesc{
 			Handler:    _BlockchainAPI_CancelBlobDeletion_Handler,
 		},
 		{
+			MethodName: "ExtendBlobDeletion",
+			Handler:    _BlockchainAPI_ExtendBlobDeletion_Handler,
+		},
+		{
 			MethodName: "ListScheduledDeletions",
 			Handler:    _BlockchainAPI_ListScheduledDeletions_Handler,
 		},
@@ -2908,6 +3578,36 @@ var BlockchainAPI_ServiceDesc = grpc.ServiceDesc{
 		},
 	},
 	Streams: []grpc.StreamDesc{
+		{
+			StreamName:    "InsertLaneMapRowsInParts",
+			Handler:       _BlockchainAPI_InsertLaneMapRowsInParts_Handler,
+			ClientStreams: true,
+		},
+		{
+			StreamName:    "GetLaneMapRowsInParts",
+			Handler:       _BlockchainAPI_GetLaneMapRowsInParts_Handler,
+			ServerStreams: true,
+		},
+		{
+			StreamName:    "GetLaneMapRowsEndingAbove",
+			Handler:       _BlockchainAPI_GetLaneMapRowsEndingAbove_Handler,
+			ServerStreams: true,
+		},
+		{
+			StreamName:    "GetLaneFloorAnchors",
+			Handler:       _BlockchainAPI_GetLaneFloorAnchors_Handler,
+			ServerStreams: true,
+		},
+		{
+			StreamName:    "GetNewestLaneFloors",
+			Handler:       _BlockchainAPI_GetNewestLaneFloors_Handler,
+			ServerStreams: true,
+		},
+		{
+			StreamName:    "GetLaneMapRowsEndingAboveFloors",
+			Handler:       _BlockchainAPI_GetLaneMapRowsEndingAboveFloors_Handler,
+			ServerStreams: true,
+		},
 		{
 			StreamName:    "Subscribe",
 			Handler:       _BlockchainAPI_Subscribe_Handler,

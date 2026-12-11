@@ -5,19 +5,25 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/go-chaincfg"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/blockchain/blockchain_api"
 	"github.com/bsv-blockchain/teranode/services/rpc/bsvjson"
 	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/test/mocklogger"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -155,6 +161,8 @@ func TestConnectionLimiting(t *testing.T) {
 		assert.True(t, limited)
 		assert.Equal(t, http.StatusServiceUnavailable, w.Code)
 		assert.Contains(t, w.Body.String(), "503 Too busy")
+		// A shed refusal must tell a machine caller when to come back.
+		assert.Equal(t, "1", w.Header().Get("Retry-After"))
 	})
 
 	t.Run("increment clients", func(t *testing.T) {
@@ -960,6 +968,29 @@ func TestNewServer(t *testing.T) {
 		assert.Contains(t, err.Error(), "rpc_listener_url not set in config")
 	})
 
+	t.Run("hands its settings to the unmined transaction gate", func(t *testing.T) {
+		params := chaincfg.MainNetParams
+		params.Checkpoints = []chaincfg.Checkpoint{{Height: 100}}
+
+		tSettings := &settings.Settings{
+			Context:        "rpc_unmined_tx_gate_test",
+			ChainCfgParams: &params,
+			Asset:          settings.AssetSettings{HTTPAddress: "http://localhost:8090"},
+			RPC:            settings.RPCSettings{RPCListenerURL: &url.URL{Scheme: "http", Host: "127.0.0.1:0"}},
+		}
+		tSettings.UtxoStore.UtxoStore = &url.URL{Scheme: utxo.NettingStoreScheme, Host: "localhost"}
+
+		// The gate starts its first height read when it is built.
+		client := &blockchain.Mock{}
+		client.On("GetBestBlockHeader", mock.Anything).Return(nil, nil, errors.NewServiceError("blockchain down")).Maybe()
+
+		server, err := NewServer(logger, tSettings, client, nil, nil, nil, nil, nil, nil, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() { util.RemoveListener(tSettings.Context, "rpc", "http://") })
+
+		require.Equal(t, uint32(100), server.unminedTxGate.CheckpointHeight())
+	})
+
 	// Note: Testing successful server creation is complex because the real NewServer
 	// calls util.GetListener which creates network listeners and os.Exit(1) on failure.
 	// These aspects are better tested through integration tests.
@@ -1101,4 +1132,129 @@ func TestStandardCmdResult_PanicRecovery(t *testing.T) {
 	require.Error(t, err)
 	assert.Nil(t, result)
 	assert.Contains(t, err.Error(), "internal error: RPC handler panicked")
+}
+
+func TestRPCAccessPolicyCoversEveryHandler(t *testing.T) {
+	for method := range rpcHandlersBeforeInit {
+		_, ok := rpcAccessPolicy[method]
+		require.True(t, ok, "handler %q is not classified in rpcAccessPolicy", method)
+	}
+}
+
+func TestRPCLimitedExcludesAdminMethods(t *testing.T) {
+	for _, method := range []string{"freeze", "unfreeze", "reassign", "stop", "setban", "invalidateblock", "generate"} {
+		require.Equal(t, rpcAccessAdmin, rpcAccessPolicy[method], method)
+		require.NotContains(t, rpcLimited, method)
+	}
+
+	for method, access := range rpcAccessPolicy {
+		_, limited := rpcLimited[method]
+		require.Equal(t, access != rpcAccessAdmin, limited, method)
+	}
+}
+
+type utxoMutationSpy struct {
+	utxo.Store
+	freezes   atomic.Int32
+	unfreezes atomic.Int32
+	reassigns atomic.Int32
+}
+
+func (u *utxoMutationSpy) FreezeUTXOs(context.Context, []*utxo.Spend, *settings.Settings) error {
+	u.freezes.Add(1)
+	return nil
+}
+
+func (u *utxoMutationSpy) UnFreezeUTXOs(context.Context, []*utxo.Spend, *settings.Settings) error {
+	u.unfreezes.Add(1)
+	return nil
+}
+
+func (u *utxoMutationSpy) ReAssignUTXO(context.Context, *utxo.Spend, *utxo.Spend, *settings.Settings) error {
+	u.reassigns.Add(1)
+	return nil
+}
+
+type rpcReply struct {
+	Error *struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	} `json:"error"`
+}
+
+func TestUTXOAlertMethodsAreAdminOnly(t *testing.T) {
+	adminAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("admin:adminpass"))
+	limitAuth := "Basic " + base64.StdEncoding.EncodeToString([]byte("limited:limitpass"))
+
+	spy := &utxoMutationSpy{}
+	s := &RPCServer{
+		logger:       mocklogger.NewTestLogger(),
+		authsha:      sha256.Sum256([]byte(adminAuth)),
+		limitauthsha: sha256.Sum256([]byte(limitAuth)),
+		utxoStore:    spy,
+		statusLines:  make(map[int]string),
+		settings: &settings.Settings{
+			RPC: settings.RPCSettings{RPCTimeout: 5 * time.Second},
+		},
+	}
+	require.NoError(t, s.Init(context.Background()))
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, isAdmin, err := s.checkAuth(r, true)
+		if err != nil {
+			jsonAuthFail(w)
+			return
+		}
+
+		s.jsonRPCRead(w, r, isAdmin)
+	}))
+	defer srv.Close()
+
+	call := func(t *testing.T, auth, body string) rpcReply {
+		req, err := http.NewRequest(http.MethodPost, srv.URL, strings.NewReader(body))
+		require.NoError(t, err)
+		req.Header.Set("Authorization", auth)
+
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+
+		defer resp.Body.Close()
+
+		raw, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+
+		var reply rpcReply
+		require.NoError(t, json.Unmarshal(raw, &reply), string(raw))
+
+		return reply
+	}
+
+	txid := strings.Repeat("ab", 32)
+	hash := strings.Repeat("cd", 32)
+
+	tests := []struct {
+		method string
+		params string
+		calls  *atomic.Int32
+	}{
+		{method: "freeze", params: `["` + txid + `",0,"` + hash + `"]`, calls: &spy.freezes},
+		{method: "unfreeze", params: `["` + txid + `",0,"` + hash + `"]`, calls: &spy.unfreezes},
+		{method: "reassign", params: `["` + txid + `",0,"` + hash + `","` + hash + `"]`, calls: &spy.reassigns},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.method, func(t *testing.T) {
+			body := `{"jsonrpc":"1.0","id":1,"method":"` + tt.method + `","params":` + tt.params + `}`
+
+			limited := call(t, limitAuth, body)
+			require.NotNil(t, limited.Error, "limited user must be refused")
+			require.Equal(t, int(bsvjson.ErrRPCInvalidParams.Code), limited.Error.Code)
+			require.Equal(t, "limited user not authorized for this method", limited.Error.Message)
+			require.Zero(t, tt.calls.Load(), "a limited call must not reach the store")
+
+			admin := call(t, adminAuth, body)
+			require.Nil(t, admin.Error, "admin call must succeed")
+			require.Equal(t, int32(1), tt.calls.Load(), "an admin call must reach the store once")
+		})
+	}
 }

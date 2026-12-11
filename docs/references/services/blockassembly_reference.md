@@ -89,15 +89,6 @@ type BlockAssembler struct {
     // This is updated via BlockPersisted notifications
     lastPersistedHeight atomic.Uint32
 
-    // currentChainMap maps block hashes to their heights
-    currentChainMap map[chainhash.Hash]uint32
-
-    // currentChainMapIDs tracks block IDs in the current chain
-    currentChainMapIDs map[uint32]struct{}
-
-    // currentChainMapMu protects access to chain maps
-    currentChainMapMu sync.RWMutex
-
     // blockchainSubscriptionCh receives blockchain notifications
     blockchainSubscriptionCh chan *blockchain.Notification
 
@@ -367,7 +358,7 @@ Performs a comprehensive reset of block assembly state, including clearing the m
 func (ba *BlockAssembly) GetBlockAssemblyState(ctx context.Context, _ *blockassembly_api.EmptyMessage) (*blockassembly_api.StateMessage, error)
 ```
 
-Retrieves the current operational state of the block assembly service, including transaction and subtree counts, blockchain tip information, and queue metrics. This information is valuable for monitoring, debugging, and ensuring the service is operating correctly.
+Retrieves the current state of the block assembly service: its running state, transaction and subtree counts, queue depth, the current block's height, and the processed block (the block it last finished moving to, with a generation). Every field is an atomic read, so the call never waits on the subtree processor's main loop.
 
 #### GetCurrentDifficulty
 

@@ -16,6 +16,8 @@ package blockvalidation
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -105,9 +107,10 @@ type processBlockFound struct {
 	// peerID is the P2P peer identifier used for peer tracking via P2P service
 	peerID string
 
-	// errCh receives any errors encountered during block validation and allows
-	// synchronous waiting for validation completion
-	errCh chan error
+	// reply, when not nil, is the answer a BlockFound caller with WaitToComplete waits for. The
+	// step that settles the block answers it: nil once the block is stored, otherwise the error.
+	// It is nil on the Kafka path. See blockFoundReply.
+	reply *blockFoundReply
 
 	// servedBy, when not nil, holds the peerID of the peer whose bytes this item is processing.
 	// processBlockFoundChItem sets it to the announcer. After a 429 from the announcer,
@@ -332,9 +335,8 @@ type Server struct {
 	catchupPrefetchBudget      *semaphore.Weighted
 	catchupPrefetchBudgetBytes int64
 
-	// fetchSubtreeDataForBlockFn is the function used by blockWorker to fetch
-	// subtree data for a block. Production code always uses the real method;
-	// tests override this field before dispatching work to blockWorker.
+	// fetchSubtreeDataForBlockFn, when set, replaces fetchSubtreeDataForCatchup in blockWorker.
+	// Production leaves it nil; tests set it before dispatching work to blockWorker.
 	fetchSubtreeDataForBlockFn func(ctx context.Context, block *model.Block, peerID, baseURL string) (map[string]struct{}, map[chainhash.Hash]map[fileformat.FileType]struct{}, error)
 
 	// peerCircuitBreakers manages circuit breakers for each peer to prevent
@@ -396,6 +398,7 @@ type Server struct {
 
 	// cacheBustCounter produces the unique token appended to a peer request URL when
 	// a previous response from that peer looked poisoned. See peer_cache_bypass.go.
+	// New seeds it randomly so tokens are not reused across restarts.
 	cacheBustCounter atomic.Uint64
 
 	// previousCatchupAttempt stores details about the last failed catchup attempt.
@@ -452,11 +455,6 @@ func New(
 	pq := NewBlockPriorityQueue(logger)
 	fm := NewForkManager(logger, tSettings)
 	fm.SetPriorityQueue(pq)
-
-	// Register fork resolution callback
-	fm.OnForkResolution(func(resolution *ForkResolution) {
-		logger.Infof("Fork %s resolved to %s at height %d with %d blocks", resolution.ForkID, resolution.ResolvedTo, resolution.FinalHeight, resolution.BlocksInFork)
-	})
 
 	// Construct adaptive-fetch state machine. The gate decides whether to
 	// pre-fetch subtreeData during catchup or skip it because the tx
@@ -575,8 +573,14 @@ func New(
 		p2pClient:           p2pClient,
 	}
 
-	bVal.fetchSubtreeDataForBlockFn = bVal.fetchSubtreeDataForBlock
 	bVal.catchupFunc = bVal.catchup
+
+	// Seed the cache-bust token randomly so a restarted node does not request
+	// "?cachebust=1" again and get back an entry the peer cached under that URL
+	// before the restart (#1373). crypto/rand.Read never returns an error.
+	var cacheBustSeed [8]byte
+	_, _ = rand.Read(cacheBustSeed[:])
+	bVal.cacheBustCounter.Store(binary.LittleEndian.Uint64(cacheBustSeed[:]))
 
 	// 0 disables rather than falling back to a default: an explicit operator opt-out that
 	// turns off the byte budget AND the oversized-block subtree-concurrency rule
@@ -844,12 +848,18 @@ func (u *Server) Init(ctx context.Context) (err error) {
 		return errors.NewConfigurationError("could not get utxostore URL", err)
 	}
 
+	// A store that nets below the checkpoint takes those blocks only through quick
+	// validation, so settings that keep catch-up from quick validating them stop the sync.
+	if err = model.CheckNettedRouteCatchupSettings(u.settings, u.utxoStore); err != nil {
+		return err
+	}
+
 	// Only create a new BlockValidation if one wasn't already set (for testing).
 	// Pass the P2P client through the variadic opts so block-validation can strike the peer
 	// that served a corrupt block body (bitcoin-sv/teranode#4692) with correct attribution to
 	// the serving peer — wired inside the constructor before any worker goroutine starts.
 	if u.blockValidation == nil {
-		u.blockValidation = NewBlockValidation(ctx, u.logger, u.settings, u.blockchainClient, u.subtreeStore, u.txStore, u.utxoStore, u.validatorClient, subtreeValidationClient, u.p2pClient, u.blockAssemblyClient)
+		u.blockValidation = NewBlockValidation(ctx, u.logger, u.settings, u.blockchainClient, u.subtreeStore, u.txStore, u.utxoStore, u.validatorClient, subtreeValidationClient, u.p2pClient, u.blockAssemblyClient, &peerSubtreeRecovery{server: u})
 	}
 
 	u.wireValidationInFlight()
@@ -1070,7 +1080,7 @@ func (u *Server) blockHandler(ctx context.Context, kafkaMsg *kafkamessage.KafkaB
 		hash:    hash,
 		baseURL: baseURL.String(),
 		peerID:  kafkaMsg.GetPeerId(),
-		errCh:   nil, // Don't block Kafka consumer waiting for validation
+		// No reply: the Kafka consumer does not wait for validation.
 	}:
 	case <-ctx.Done():
 		return ctx.Err()
@@ -1088,12 +1098,13 @@ func (u *Server) blockHandler(ctx context.Context, kafkaMsg *kafkamessage.KafkaB
 // errors with substring classifiers such as IsNetworkError and IsMaliciousResponseError, which
 // match words such as "http" or "timeout". The panic value is in the log line.
 //
-// A WaitToComplete caller gets exactly one answer. Its errCh is unbuffered and BlockFound reads it
-// one time, with no timeout. The processing below can answer it and then panic, so a second send
-// from the recover would block this worker for ever. So the processing answers a relay with room
-// for one answer, and the deferred function below sends the caller one value: the processing's
-// answer if it gave one, or else the panic error. A path that returns with no answer and no panic
-// leaves the caller waiting, as before.
+// A WaitToComplete caller waits on bf.reply, which answers once (see blockFoundReply). The
+// processing below answers it on every early return, and the worker that settles a queued block
+// answers it later. If the processing panics, the recover answers the panic error. When the
+// processing had already answered, the panic error is dropped. When it had already queued the
+// block, the panic error reaches the caller first, before the worker settles the block, and the
+// worker's answer is dropped. Either way the caller never gets two answers and this worker never
+// blocks on one.
 //
 // The recover also counts the panic toward the recovered-panic cap of (bf.hash, serving peerID), in
 // blockPanicAttempts, the budget that the priority worker's recover also fills. The serving peer is
@@ -1104,14 +1115,13 @@ func (u *Server) blockHandler(ctx context.Context, kafkaMsg *kafkamessage.KafkaB
 // fetchAnnouncedBlockFromTipPeers skips a capped alternative before it fetches from it. Both hold
 // until the cooldown window lapses. The announcer's gate runs after the exists check, so a stored
 // block still answers nil. The malicious-peer gate sits next to it in processBlockFoundChannel, for
-// the same reason. The panic gate answers a WaitToComplete caller one time with ERR_PROCESSING,
-// through the relay. Its text has no word that IsNetworkError or
+// the same reason. The panic gate answers a WaitToComplete caller with ERR_PROCESSING. Its text has no word that IsNetworkError or
 // IsMaliciousResponseError matches. Neither gate reports a peer failure: a panic is a bug in this
 // node. Another peer's announcement of the hash has its own key and is still processed. An empty
 // peerID is not capped (fail-open), as for the other caps.
 //
 // In production the announcer's cap applies only to Kafka-announced blocks, and those have no
-// WaitToComplete caller: the Kafka handler queues the item with a nil errCh, so a capped
+// WaitToComplete caller: the Kafka handler queues the item with a nil reply, so a capped
 // announcement is logged and dropped. The BlockFound gRPC request has a peer_id field, but
 // Client.BlockFound never sets it, and no code in this repository calls Client.BlockFound. A
 // gRPC announcement therefore has an empty peerID and is never capped. The capped answer above
@@ -1119,11 +1129,6 @@ func (u *Server) blockHandler(ctx context.Context, kafkaMsg *kafkamessage.KafkaB
 // fetchAnnouncedBlock runs the 429 fallback only for an announcement with a peerID, so a gRPC
 // announcement never reaches the fallback peer's cap either.
 func (u *Server) processBlockFoundChItem(ctx context.Context, workerID int, bf processBlockFound) {
-	caller := bf.errCh
-	if caller != nil {
-		bf.errCh = make(chan error, 1)
-	}
-
 	servedBy := bf.peerID
 	bf.servedBy = &servedBy
 
@@ -1135,17 +1140,8 @@ func (u *Server) processBlockFoundChItem(ctx context.Context, workerID int, bf p
 			u.logger.Errorf("[Init] PANIC in processBlockFoundChannel for block %s served by peer %s, announced by peer %s (panic %d for the serving peer in the cooldown window): %v stack=%q", bf.hash.String(), servedBy, bf.peerID, attempts, r, debug.Stack())
 		}
 
-		if caller == nil {
-			return
-		}
-
-		select {
-		case answer := <-bf.errCh:
-			caller <- answer
-		default:
-			if r != nil {
-				caller <- errors.NewProcessingError(recoveredPanicErrFormat, bf.hash.String())
-			}
+		if r != nil {
+			bf.reply.answer(errors.NewProcessingError(recoveredPanicErrFormat, bf.hash.String()))
 		}
 	}()
 
@@ -1178,9 +1174,7 @@ func (u *Server) processBlockFoundChannel(ctx context.Context, blockFound proces
 			u.logger.Errorf("[processBlockFoundChannel][%s] Invalid baseURL '%s' for peer %s - must be valid http/https URL, not peer ID", blockFound.hash.String(), blockFound.baseURL, blockFound.peerID)
 			err := errors.NewProcessingError("[processBlockFoundChannel][%s] invalid baseURL - not a valid http/https URL", blockFound.hash.String())
 
-			if blockFound.errCh != nil {
-				blockFound.errCh <- err
-			}
+			blockFound.reply.answer(err)
 
 			return err
 		}
@@ -1196,9 +1190,7 @@ func (u *Server) processBlockFoundChannel(ctx context.Context, blockFound proces
 	if err != nil {
 		u.logger.Errorf("[processBlockFoundChannel] Failed to check if block %s exists: %v", blockFound.hash.String(), err)
 
-		if blockFound.errCh != nil {
-			blockFound.errCh <- err
-		}
+		blockFound.reply.answer(err)
 
 		return errors.NewServiceError("[processBlockFoundChannel] failed to check if block exists", err)
 	}
@@ -1206,9 +1198,7 @@ func (u *Server) processBlockFoundChannel(ctx context.Context, blockFound proces
 	if exists {
 		u.logger.Debugf("[processBlockFoundChannel][%s] already validated, skipping", blockFound.hash.String())
 
-		if blockFound.errCh != nil {
-			blockFound.errCh <- nil
-		}
+		u.answerStoredBlock(ctx, blockFound.reply, blockFound.hash)
 
 		return nil
 	}
@@ -1224,9 +1214,7 @@ func (u *Server) processBlockFoundChannel(ctx context.Context, blockFound proces
 	if u.isPeerMalicious(ctx, blockFound.peerID) {
 		u.logger.Warnf("[blockFound][%s] peer %s (%s) is marked as malicious, skipping", blockFound.hash.String(), blockFound.peerID, blockFound.baseURL)
 
-		if blockFound.errCh != nil {
-			blockFound.errCh <- errors.NewProcessingError("peer %s is marked as malicious", blockFound.peerID)
-		}
+		blockFound.reply.answer(errors.NewProcessingError("peer %s is marked as malicious", blockFound.peerID))
 
 		return nil
 	}
@@ -1235,12 +1223,14 @@ func (u *Server) processBlockFoundChannel(ctx context.Context, blockFound proces
 	if u.panicAttemptsExhausted(blockFound.hash, blockFound.peerID) {
 		u.logger.Warnf("[processBlockFoundChannel][%s] recovered-panic cap reached for peer %s; dropping this announcement before the fetch until the cooldown window expires", blockFound.hash.String(), blockFound.peerID)
 
-		if blockFound.errCh != nil {
-			blockFound.errCh <- errors.NewProcessingError("[blockFound][%s] recovered-panic cap reached for this peer; announcement dropped until the cooldown window expires (block not fetched)", blockFound.hash.String())
-		}
+		blockFound.reply.answer(errors.NewProcessingError("[blockFound][%s] recovered-panic cap reached for this peer; announcement dropped until the cooldown window expires (block not fetched)", blockFound.hash.String()))
 
 		return nil
 	}
+
+	// Both paths below fetch from this announcer. A waiter for a hash already queued joins the queued
+	// entry first, so the fetch can only add a source, never settle the waiter.
+	blockFound = u.joinQueuedBlock(blockFound)
 
 	// Check queue depth and determine if we might need catchup mode
 	queueSize := u.blockPriorityQueue.Size()
@@ -1262,9 +1252,7 @@ func (u *Server) processBlockFoundChannel(ctx context.Context, blockFound proces
 		block = fetched
 		blockFound = source
 		if err != nil {
-			if blockFound.errCh != nil {
-				blockFound.errCh <- err
-			}
+			u.answerFetchFailure(blockFound, err)
 			return errors.NewProcessingError("[processBlockFoundChannel] failed to get block [%s]", blockFound.hash.String(), err)
 		}
 
@@ -1272,9 +1260,7 @@ func (u *Server) processBlockFoundChannel(ctx context.Context, blockFound proces
 		parentExists, err := u.blockValidation.GetBlockExists(ctx, block.Header.HashPrevBlock)
 		if err != nil {
 			u.logger.Errorf("[processBlockFoundChannel] Failed to check if parent block %s exists: %v", block.Header.HashPrevBlock.String(), err)
-			if blockFound.errCh != nil {
-				blockFound.errCh <- err
-			}
+			blockFound.reply.answer(err)
 			return err
 		}
 
@@ -1286,11 +1272,9 @@ func (u *Server) processBlockFoundChannel(ctx context.Context, blockFound proces
 			if u.isPeerMalicious(ctx, blockFound.peerID) {
 				u.logger.Warnf("[processBlockFoundChannel][%s] peer %s is malicious, skipping catchup for block with missing parent", blockFound.hash.String(), blockFound.peerID)
 
-				// A WaitToComplete caller blocks on an unbuffered errCh; every
-				// return path must answer it or that caller hangs forever.
-				if blockFound.errCh != nil {
-					blockFound.errCh <- errors.NewProcessingError("peer %s is marked as malicious, skipping catchup", blockFound.peerID)
-				}
+				// Every return path must answer a WaitToComplete caller, which otherwise waits
+				// until its context ends.
+				blockFound.reply.answer(errors.NewProcessingError("peer %s is marked as malicious, skipping catchup", blockFound.peerID))
 
 				return nil
 			}
@@ -1309,9 +1293,7 @@ func (u *Server) processBlockFoundChannel(ctx context.Context, blockFound proces
 				u.logger.Warnf("[processBlockFoundChannel] Catchup channel full, dropping block %s", block.Hash().String())
 			}
 
-			if blockFound.errCh != nil {
-				blockFound.errCh <- nil
-			}
+			blockFound.reply.answer(errNotCommittedCatchup(blockFound.hash))
 			return nil
 		}
 
@@ -1342,9 +1324,7 @@ func (u *Server) processBlockFoundChannel(ctx context.Context, blockFound proces
 				u.logger.Warnf("[processBlockFoundChannel] Catchup channel full, dropping block %s", block.Hash().String())
 			}
 
-			if blockFound.errCh != nil {
-				blockFound.errCh <- nil
-			}
+			blockFound.reply.answer(errNotCommittedCatchup(blockFound.hash))
 			return nil
 		}
 	}
@@ -1360,10 +1340,20 @@ func (u *Server) processBlockFoundChannel(ctx context.Context, blockFound proces
 	// Update metrics
 	prometheusBlockValidationBlockFoundCh.Set(float64(len(u.blockFoundCh)))
 
-	// Send response to error channel if it exists (both queue paths answer the errCh internally)
-	// but if it doesn't send a response in all cases, we need to ensure we don't leave the caller hanging
-	// The errCh should already be handled by them, so we just return
+	// Both queue paths answer blockFound.reply on an early return. A queued block's reply goes
+	// with it to the worker, which answers it once the block is settled (answerQueuedBlock).
 	return nil
+}
+
+// errNotCommittedCatchup is the answer for a WaitToComplete caller whose block was not stored:
+// it was handed to catchup, or dropped because the catchup channel was full or its catchup
+// attempts were spent, instead of being validated. The parent may be missing, or, for a
+// non-chain-extending block diverted while the queue is backed up, stored. The block was not
+// stored, so the caller must not get nil (BV-INGRESS-017). It is a ServiceError, which callers
+// read as retry-later: once the node has caught up or the catchup cooldown has lapsed, a new
+// BlockFound may succeed.
+func errNotCommittedCatchup(hash *chainhash.Hash) error {
+	return errors.NewServiceError("[BlockFound][%s] block not validated: it was handed to catchup or dropped instead of being stored; retry later", hash.String())
 }
 
 // Start begins the block validation service operations including gRPC server startup
@@ -1582,7 +1572,20 @@ func stopWaitContext(ctx context.Context) (context.Context, context.CancelFunc) 
 //   - req: Contains the block hash and source URL
 //
 // Returns an EmptyMessage on success or an error if validation cannot be initiated.
-// If WaitToComplete is set in the request, waits for validation to finish before returning.
+// If WaitToComplete is set in the request, waits until the worker's first attempt at the block
+// ends and returns the outcome:
+//   - nil once the block is stored and not marked invalid. With optimistic mining on the
+//     peer-block path (blockvalidation_optimistic_mining and
+//     blockvalidation_optimistic_mining_peer_blocks both true) the block is added before its
+//     block-level checks finish in the background, so nil means added, not fully validated.
+//   - the validation error if the block is rejected, and ERR_BLOCK_INVALID if it is already
+//     stored as invalid.
+//   - the first attempt's error if the fetch fails, even though the block is requeued for a
+//     retry; a fetch failure's code says retry-later, not that the block is bad.
+//   - a retry-later ERR_SERVICE_ERROR if the block was handed to catchup or dropped instead of
+//     being stored: a missing parent, a non-chain-extending block diverted while the queue is
+//     backed up, a full catchup channel or spent catchup attempts.
+//   - ERR_CONTEXT_CANCELED if ctx ends first.
 func (u *Server) BlockFound(ctx context.Context, req *blockvalidation_api.BlockFoundRequest) (*blockvalidation_api.EmptyMessage, error) {
 	ctx, _, deferFn := tracing.Tracer("blockvalidation").Start(ctx, "BlockFound",
 		tracing.WithParentStat(u.stats),
@@ -1600,19 +1603,26 @@ func (u *Server) BlockFound(ctx context.Context, req *blockvalidation_api.BlockF
 	// first check if the block exists, it is very expensive to do all the checks below
 	exists, err := u.blockValidation.GetBlockExists(ctx, hash)
 	if err != nil {
-		return nil, errors.WrapGRPC(
-			errors.NewServiceError("[BlockFound][%s] failed to check if block exists", hash.String(), err))
+		return nil, errors.WrapGRPC(blockLookupError(ctx, hash, "check if block exists", err))
 	}
 
 	if exists {
 		u.logger.Debugf("[BlockFound][%s] already validated, skipping", util.ReverseAndHexEncodeSlice(req.Hash))
+
+		// A waiting caller gets the stored outcome, which is an error for a block stored invalid.
+		if req.WaitToComplete {
+			if err := u.storedBlockAnswer(ctx, hash); err != nil {
+				return nil, errors.WrapGRPC(err)
+			}
+		}
+
 		return &blockvalidation_api.EmptyMessage{}, nil
 	}
 
-	var errCh chan error
+	var reply *blockFoundReply
 
 	if req.WaitToComplete {
-		errCh = make(chan error)
+		reply = newBlockFoundReply()
 	}
 
 	// process the block in the background, in the order we receive them, but without blocking the grpc call
@@ -1622,15 +1632,22 @@ func (u *Server) BlockFound(ctx context.Context, req *blockvalidation_api.BlockF
 			hash:    hash,
 			baseURL: req.GetBaseUrl(),
 			peerID:  req.GetPeerId(),
-			errCh:   errCh,
+			reply:   reply,
 		}
 		prometheusBlockValidationBlockFoundCh.Set(float64(len(u.blockFoundCh)))
 	}()
 
 	if req.WaitToComplete {
-		err := <-errCh
-		if err != nil {
-			return nil, errors.WrapGRPC(err)
+		// The reply comes once the block is stored, rejected, or handed to catchup, which can take
+		// as long as validation does. A caller that gives up first gets its context error; the
+		// answer still lands in the reply's buffer, so the worker that sends it never blocks.
+		select {
+		case err := <-reply.ch:
+			if err != nil {
+				return nil, errors.WrapGRPC(err)
+			}
+		case <-ctx.Done():
+			return nil, errors.WrapGRPC(errors.NewContextCanceledError("[BlockFound][%s] caller stopped waiting for validation", hash.String(), ctx.Err()))
 		}
 	}
 
@@ -1736,9 +1753,12 @@ func (u *Server) ProcessBlock(ctx context.Context, request *blockvalidation_api.
 
 	block.Height = height
 
-	// If a block ID was pre-assigned by the caller (e.g. legacy netsync during catch-up),
-	// apply it so the validation path can use AddBlock(WithID, WithMinedSet(true)) and allow
-	// the setMinedChan worker to skip setTxMinedStatus via the existing MinedSet guard.
+	// A caller-supplied block ID is applied so the block is stored under it. On full
+	// validation it does not mark the block mined: the setMinedChan worker still tags the
+	// transactions (buildAddBlockOpts). On the quick route the transactions are stamped
+	// with it and commitBlock stores the block with mined_set true, so setQuickBlockID
+	// first refuses an ID that is not the block's reservation. Legacy netsync sends 0 on
+	// every route.
 	if request.BlockId != 0 {
 		block.ID = request.BlockId
 	}
@@ -1819,8 +1839,8 @@ func (u *Server) ValidateBlock(ctx context.Context, request *blockvalidation_api
 
 	// Create meta regenerator for potential meta file recovery (no peer URL for gRPC, local store only)
 	metaRegenerator := u.blockValidation.createMetaRegenerator(nil)
-	block.SetCheckpointConfirmedAncestor(u.blockValidation.checkpointConfirmedAncestor(ctx, block))
-	if ok, err := block.Valid(ctx, u.logger, u.subtreeStore, u.utxoStore, oldBlockIDsMap, blockHeaders, blockHeaderIDs, u.settings, metaRegenerator); !ok {
+	block.SetCheckpointConfirmedAncestor(u.blockValidation.checkpointConfirmedAncestor(ctx, block, false))
+	if ok, err := block.Valid(laneParentsContext(ctx, block), u.logger, u.subtreeStore, u.utxoStore, oldBlockIDsMap, blockHeaders, blockHeaderIDs, u.settings, metaRegenerator); !ok {
 		// Transient catchup-state (e.g. parent tx not yet in our store) must not be
 		// reported as a consensus failure to the caller. See issue #1031.
 		if errors.Is(err, errors.ErrBlockIncomplete) {
@@ -2113,14 +2133,14 @@ func (u *Server) processBlockFound(ctx context.Context, hash *chainhash.Hash, pe
 	block.Height = settledHeight
 
 	// Unified below-checkpoint route: legacy blocks go through the same quick-validation
-	// machinery as native catchup (default off). Re-evaluated on the settled height, which is
-	// what every consumer downstream reads.
+	// machinery as native catchup. Re-evaluated on the settled height, which is what every
+	// consumer downstream reads.
 	unifiedRoute := u.legacyUnifiedRoute(block, baseURL, headerProven)
 
 	// Reaching full validation for an eligible block is meant to be rare: netsync refuses to
 	// commit an unproven eligible record before it makes this call (HandleConvertedBlock), so
-	// this is the cache-replace race, a direct RPC, or a netsync whose route flags disagree
-	// with this service's. It is logged because it is the slow, correct path, and an operator
+	// this is the cache-replace race, a direct RPC, or a netsync whose copy of
+	// blockvalidation_quick_validate_below_checkpoint disagrees with this service's. It is logged because it is the slow, correct path, and an operator
 	// seeing it at volume has a provenance problem to look at, not a validation one.
 	if !unifiedRoute && !headerProven && u.legacyUnifiedEligible(block, baseURL) {
 		u.logger.Warnf("[processBlockFound][%s] legacy block at height %d is eligible for the unified route but carries no header proof; taking full validation", hash.String(), block.Height)
@@ -2128,13 +2148,13 @@ func (u *Server) processBlockFound(ctx context.Context, hash *chainhash.Hash, pe
 
 	// Wait for block assembly to be ready before processing the block
 	if err = blockassemblyutil.WaitForBlockAssemblyReady(ctx, u.logger, u.blockAssemblyClient, block.Height, u.settings.BlockValidation.MaxBlocksBehindBlockAssembly); err != nil {
-		if u.legacyUnifiedEligible(block, baseURL) {
-			// A parked gate is a local condition for every eligible legacy block, proven or
-			// not, so this keys on eligibility rather than on the route taken: the wait
-			// returns a ProcessingError, which legacy sync's park reads as a rejection and
-			// answers by deleting its only copy of the block. Wrap so legacy sync neither
-			// rejects the block nor rotates the peer.
-			return errors.NewServiceError("[processBlockFound][%s] block assembly not ready for height %d on the unified route", hash.String(), block.Height, err)
+		if baseURL == "legacy" {
+			// A parked gate is a local condition for every legacy block, on any route and
+			// proven or not: when the wait runs out of retries it returns a ProcessingError,
+			// which legacy sync's park reads as a rejection and answers by deleting its only
+			// copy of the block. Wrap every wait failure so legacy sync neither rejects the
+			// block nor rotates the peer. Other callers keep the wait's own error.
+			return errors.NewServiceError("[processBlockFound][%s] block assembly not ready for height %d", hash.String(), block.Height, err)
 		}
 
 		// block-assembly is still behind, so we cannot process this block
@@ -2144,46 +2164,14 @@ func (u *Server) processBlockFound(ctx context.Context, hash *chainhash.Hash, pe
 	if unifiedRoute {
 		u.logger.Debugf("[processBlockFound][%s] unified route: quick-validating legacy block at height %d", block.Hash().String(), block.Height)
 
-		// A corrupt result here is returned to the legacy caller, whose parkCommitFailure
-		// (services/legacy/netsync/block_park_policy.go) classifies it as a local record fault:
-		// the record is dropped and downloaded again, with no strike and no mark, because the
-		// body was verified against the header at the pipeline sink before the record existed.
-		qErr := u.blockValidation.quickValidateBlock(ctx, block, peerID, baseURL)
-		u.accountCorruptAttempt(hash, peerID, baseURL, qErr)
+		return u.quickValidateLegacyBlock(ctx, block, peerID, baseURL)
+	}
 
-		// A panic in a quick-validation goroutine comes back as an error (issue 4993), so the
-		// recover in processBlockFoundRecovered never sees it. Count it toward the (hash, peerID)
-		// cap that the panicAttemptsExhausted gate above reads, or a block that panics every time
-		// is validated again on every attempt. Return it as a ServiceError: the legacy caller's
-		// parkCommitFailure reads an ERR_PROCESSING error it does not know as a judgement on the
-		// block, and deletes the parked record, blames the peer and marks the hash failed. A
-		// ServiceError is its retry-later row, which keeps the record and blames no one.
-		if isLocalPanic(qErr) {
-			attempts := u.recordPanicAttempt(hash, peerID)
-			u.logger.Errorf("[processBlockFound][%s] a goroutine panicked quick-validating the block from peer %s (panic %d for this peer in the cooldown window), see the PANIC log line", hash.String(), peerID, attempts)
-
-			return errors.NewServiceError("[processBlockFound][%s] a goroutine panicked in this node during quick validation; retrying later", hash.String(), qErr)
-		}
-
-		// A structure or data file that does not hash to the key it is stored under comes back
-		// as a bare ProcessingError carrying only a data marker, which the legacy caller's table
-		// cannot key on and would read as a judgement on the block. The route is legacy here
-		// (legacyUnifiedEligible requires it), so the file is this node's own and the sink has
-		// already verified the bytes it was written from. When the quarantine confirmed the blob
-		// removed, the record is corrupt and a re-download rewrites the file, so say so with the
-		// code the caller's corrupt row reads. When the blob could NOT be confirmed removed, a
-		// re-download cannot repair it (subtreeWriter.put never rewrites an existing key) and a
-		// corrupt drop would loop every wanted-range pass, so that case is a local fault to
-		// retry later, which the caller reads as keep.
-		if qErr != nil && len(subtreeKeyMismatchRefs(qErr)) > 0 {
-			if isUnquarantinedLocalSubtree(qErr) {
-				return errors.NewServiceError("[processBlockFound][%s] a subtree file this node wrote does not hash to its key and could not be confirmed removed; retrying later", hash.String(), qErr)
-			}
-
-			return errors.NewBlockCorruptError("[processBlockFound][%s] a subtree file this node wrote does not hash to its key; it has been removed so the block can be downloaded again", hash.String(), qErr)
-		}
-
-		return qErr
+	if u.blockValidation.mustStayOnQuickValidation(block) {
+		// Below the checkpoint a netting UTXO store may already hold part of this block
+		// without spend-journal rows, which full validation would read. Wait for the header
+		// proof that sends the block to quick validation instead.
+		return newNettedRouteRefusal("[processBlockFound][%s] block at height %d is below the hardcoded checkpoint on a netting UTXO store and can only be quick validated; it has no header proof yet", hash.String(), block.Height)
 	}
 
 	// validate the block
@@ -2199,16 +2187,28 @@ func (u *Server) processBlockFound(ctx context.Context, hash *chainhash.Hash, pe
 	// non-poisoning removal primitive (only InvalidateBlock, which poisons). With the default
 	// (opt-out) gate, block.Valid runs monolithically before AddBlock, so no corrupt body is
 	// ever added. When opted in, a corrupt body on the optimistic-background path takes the
-	// invalidate route (see the block.Valid background handler). This gate is removed once
-	// block.Valid is split so its integrity floor runs before the optimistic AddBlock.
+	// invalidate route (see the block.Valid background handler). The integrity floor that runs
+	// before the optimistic AddBlock narrows that to defects it does not check, so the gate stays.
 	opts := &ValidateBlockOptions{
 		DisableOptimisticMining: optimisticMiningDisabledForPeerPath(u.settings, baseURL),
 		IsRevalidation:          false, // processBlockFound is for new blocks, not revalidation
 		PeerID:                  peerID,
+		HeaderProven:            headerProven,
 	}
 
 	err = u.blockValidation.ValidateBlockWithOptions(ctx, block, baseURL, opts)
 	u.accountCorruptAttempt(hash, peerID, baseURL, err)
+
+	if err != nil && baseURL == "legacy" && headerProven && errors.Is(err, errors.ErrBlockQuickValidationUnfinished) {
+		// An id reservation for this block is held and it is not stored, so the store refused full
+		// validation, which would trust the records a cut quick validation left. Finish it the way
+		// the unified route does, which also needs the header proven to a checkpoint: catch-up, the
+		// other route that can, may not come back. Without the proof the refusal goes back to legacy,
+		// which keeps the block, because the blockchain AssignBlockID RPC can reserve any hash.
+		u.logger.Warnf("[processBlockFound][%s] an id reservation for this block is held; finishing it with quick validation", hash.String())
+
+		return u.quickValidateLegacyBlock(ctx, blockForQuickValidationRetry(block), peerID, baseURL)
+	}
 
 	if err != nil {
 		// A verdict on the block goes back as itself. The ServiceError wrap below is for
@@ -2224,6 +2224,68 @@ func (u *Server) processBlockFound(ctx context.Context, hash *chainhash.Hash, pe
 	}
 
 	return nil
+}
+
+// blockForQuickValidationRetry copies the parts of block that quick validation reads and stores,
+// without the id or state full validation's attempt left on it. SizeInBytes is stored with the
+// block and never written again, so it must travel too.
+func blockForQuickValidationRetry(block *model.Block) *model.Block {
+	return &model.Block{
+		Header:           block.Header,
+		CoinbaseTx:       block.CoinbaseTx,
+		Height:           block.Height,
+		Subtrees:         block.Subtrees,
+		TransactionCount: block.TransactionCount,
+		SizeInBytes:      block.SizeInBytes,
+	}
+}
+
+// quickValidateLegacyBlock quick-validates a legacy block and maps the result to the errors the
+// legacy caller's park reads. The unified route calls it, and so does a legacy block whose full
+// validation the store refused because an id reservation for the block is held.
+func (u *Server) quickValidateLegacyBlock(ctx context.Context, block *model.Block, peerID, baseURL string) error {
+	hash := block.Hash()
+
+	// A corrupt result here is returned to the legacy caller, whose parkCommitFailure
+	// (services/legacy/netsync/block_park_policy.go) classifies it as a local record fault:
+	// the record is dropped and downloaded again, with no strike and no mark, because the
+	// body was verified against the header at the pipeline sink before the record existed.
+	qErr := u.blockValidation.quickValidateBlock(ctx, block, peerID, baseURL)
+	u.accountCorruptAttempt(hash, peerID, baseURL, qErr)
+
+	// A panic in a quick-validation goroutine comes back as an error (issue 4993), so the
+	// recover in processBlockFoundRecovered never sees it. Count it toward the (hash, peerID)
+	// cap that the panicAttemptsExhausted gate above reads, or a block that panics every time
+	// is validated again on every attempt. Return it as a ServiceError: the legacy caller's
+	// parkCommitFailure reads an ERR_PROCESSING error it does not know as a judgement on the
+	// block, and deletes the parked record, blames the peer and marks the hash failed. A
+	// ServiceError is its retry-later row, which keeps the record and blames no one.
+	if isLocalPanic(qErr) {
+		attempts := u.recordPanicAttempt(hash, peerID)
+		u.logger.Errorf("[processBlockFound][%s] a goroutine panicked quick-validating the block from peer %s (panic %d for this peer in the cooldown window), see the PANIC log line", hash.String(), peerID, attempts)
+
+		return errors.NewServiceError("[processBlockFound][%s] a goroutine panicked in this node during quick validation; retrying later", hash.String(), qErr)
+	}
+
+	// A structure or data file that does not hash to the key it is stored under comes back
+	// as a bare ProcessingError carrying only a data marker, which the legacy caller's table
+	// cannot key on and would read as a judgement on the block. The route is legacy here
+	// (both callers require it), so the file is this node's own and the sink has
+	// already verified the bytes it was written from. When the quarantine confirmed the blob
+	// removed, the record is corrupt and a re-download rewrites the file, so say so with the
+	// code the caller's corrupt row reads. When the blob could NOT be confirmed removed, a
+	// re-download cannot repair it (subtreeWriter.put never rewrites an existing key) and a
+	// corrupt drop would loop every wanted-range pass, so that case is a local fault to
+	// retry later, which the caller reads as keep.
+	if qErr != nil && len(subtreeKeyMismatchRefs(qErr)) > 0 {
+		if isUnquarantinedLocalSubtree(qErr) {
+			return errors.NewServiceError("[processBlockFound][%s] a subtree file this node wrote does not hash to its key and could not be confirmed removed; retrying later", hash.String(), qErr)
+		}
+
+		return errors.NewBlockCorruptError("[processBlockFound][%s] a subtree file this node wrote does not hash to its key; it has been removed so the block can be downloaded again", hash.String(), qErr)
+	}
+
+	return qErr
 }
 
 // legacyUnifiedRoute reports whether this block takes the unified
@@ -2244,36 +2306,45 @@ func (u *Server) processBlockFound(ctx context.Context, hash *chainhash.Hash, pe
 // computed by netsync's header cache (headerCache.Proven: the hash sits in an
 // internally linked header run at or below a height a matched pinned checkpoint
 // commits) and carried on the request because block bytes cannot carry it. This
-// is the block-validation half of GHSA-gggq-8f59-4jm9; netsync's
-// quickValidationAllowed is the other half.
+// is the block-validation half of GHSA-gggq-8f59-4jm9; netsync's refusal of an
+// unproven record before this RPC (HandleConvertedBlock) is the other half.
 //
 // An eligible block without the proof falls to ValidateBlockWithOptions. That is
 // correct for a legacy record because netsync writes its structure files as
 // FileTypeSubtreeToCheck, which full validation treats as unvalidated: subtree
-// validation creates the transactions and rebuilds the fees before the reward
-// check reads them. It is also slow, which is why netsync refuses to commit an
+// validation creates any transaction not yet stored and computes its fee. A
+// transaction an earlier outpoint-only quick attempt already stored keeps the fee 0
+// it was written with, so such a block can fail the reward check without the proof
+// (see checkpointConfirmedAncestor). It is also slow, which is why netsync refuses to commit an
 // unproven eligible record before it makes this RPC and re-offers it once the
 // header walk has proven it.
 func (u *Server) legacyUnifiedRoute(block *model.Block, baseURL string, headerProven bool) bool {
 	return headerProven && u.legacyUnifiedEligible(block, baseURL)
 }
 
-// legacyUnifiedEligible is the settings-and-height half of legacyUnifiedRoute:
-// legacy-sourced, operator opted into both the outpoint-only fast path and the
-// unified route, and the shared eligibility gate holds (store capability +
-// hardcoded checkpoint boundary via model.OutpointOnlyEligible, never the
-// operator catchup override). It says nothing about which chain the block is on;
-// legacyUnifiedRoute adds that.
+// legacyUnifiedEligible is the settings-and-height half of legacyUnifiedRoute: the
+// block is legacy-sourced, at or below the highest HARDCODED checkpoint (never the
+// operator catch-up override), and quick validation is not switched off. It holds on
+// every UTXO store: quick validation chooses its spend mode separately
+// (quickValidateOutpointOnly), so the route does not depend on it. It says nothing about which
+// chain the block is on; legacyUnifiedRoute adds that.
+//
+// blockvalidation_quick_validate_below_checkpoint off sends legacy blocks below the checkpoint
+// to full validation, as it does catch-up blocks; a block whose quick validation started and
+// did not finish is still finished by quick validation (processBlockFound). A store that nets below the
+// checkpoint (model.NettedRouteAt) ignores it, because full validation of such a block is not
+// possible; netsync's unifiedRoute ignores it there too, so legacy and block validation agree
+// on the route whatever either service's copy says.
 func (u *Server) legacyUnifiedEligible(block *model.Block, baseURL string) bool {
-	if !u.settings.BlockValidation.LegacyUnifiedBelowCheckpoint {
-		return false
-	}
-
 	if baseURL != "legacy" {
 		return false
 	}
 
-	return model.OutpointOnlyEligible(u.settings, u.utxoStore, u.settings.ChainCfgParams, block.Height)
+	if !u.settings.BlockValidation.QuickValidateBelowCheckpoint && !utxo.NetsBelowCheckpoint(u.utxoStore) {
+		return false
+	}
+
+	return u.settings.ChainCfgParams != nil && model.BelowCheckpoint(u.settings.ChainCfgParams.Checkpoints, block.Height)
 }
 
 // checkParentProcessingComplete ensures that a block's parent has completed validation
@@ -2421,15 +2492,14 @@ func (u *Server) blockProcessingWorker(ctx context.Context, workerID int) {
 			err := u.processBlockWithPriorityRecovered(ctx, blockFound)
 
 			u.finishProcessedBlock(workerID, blockFound, err)
+			u.answerQueuedBlock(ctx, blockFound, err)
 		}
 	}
 }
 
 // processBlockWithPriorityRecovered runs processBlockWithPriority and turns a panic into an
 // ERR_PROCESSING error, so one bad block cannot kill the worker or the process (BV-STARTUP-007).
-// It never answers blockFound.errCh: queueFetchedBlock already answered it when the block was
-// queued. That channel is the one-answer relay of processBlockFoundChItem, which passes only the
-// first answer to the caller, so a second answer reaches no one and can block the worker for ever.
+// It never answers blockFound.reply: the worker answers it from the outcome, in answerQueuedBlock.
 // The panic value goes to the log only, not into the error text: the worker reads its error with
 // IsNetworkError and IsMaliciousResponseError, which match words such as "http" or "timeout" in
 // the text, and a panic value with such a word would requeue the block as a fetch failure.
@@ -2535,6 +2605,89 @@ func (u *Server) finishProcessedBlock(workerID int, blockFound processBlockFound
 	}
 }
 
+// answerQueuedBlock answers a WaitToComplete caller with the outcome of the worker's attempt at its
+// queued block.
+//
+// A failure is answered at once, even one that finishProcessedBlock retries, such as a fetch that
+// failed with an HTTP 500. The queue's retry exists for blocks that arrived by Kafka: nobody waits
+// on those, the announcement is already committed and will not be sent again, so without the retry
+// the node would miss the block until a peer re-announces it. A waiting caller is different: it
+// can call BlockFound again itself. Holding it through every retry (3 by default, 5 s apart for a
+// fetch failure, a minute apart for a deadline) would make it wait for an error it could already
+// act on, and the retry asks the same peer that just failed: the requeued item carries only that
+// source, not the other announcers' (the worker's take dropped them). Only an announcement that
+// arrives after the take, and so makes a new queue entry, brings another source. So the caller
+// gets the first failure, and the block still goes back on the queue. A fetch failure is not a verdict on the block, and its error code says so, so the caller
+// can tell "try again" from "the block is bad". The cost: the caller can hear a failure for a
+// block that the node stores a few seconds later, on the retry. requeueBlock drops the reply, so
+// a caller that announces the hash again waits on the retry's outcome, not this answered one.
+//
+// A caller that announced a hash already on the queue was joined to that entry's reply (see
+// joinQueuedBlock and BlockPriorityQueue.Add). It gets the outcome of the attempt on the first
+// announcer's source, not on its own: a failed fetch from its own source does not answer it, and
+// its source is not tried by the worker before that answer is sent.
+//
+// A nil from the processing is not enough for nil: processBlockFound also returns nil when it
+// hands the block to catchup, or finds it stored already, which may be as invalid. So the store
+// decides (storedBlockAnswer).
+func (u *Server) answerQueuedBlock(ctx context.Context, blockFound processBlockFound, err error) {
+	if err != nil {
+		blockFound.reply.answer(err)
+		return
+	}
+
+	u.answerStoredBlock(ctx, blockFound.reply, blockFound.hash)
+}
+
+// answerStoredBlock answers a WaitToComplete caller whose block was found stored before it was
+// queued. It reads the store only when someone waits, so the Kafka path pays nothing.
+func (u *Server) answerStoredBlock(ctx context.Context, reply *blockFoundReply, hash *chainhash.Hash) {
+	if reply.isAnswered() {
+		return
+	}
+
+	reply.answer(u.storedBlockAnswer(ctx, hash))
+}
+
+// storedBlockAnswer is the answer for a WaitToComplete caller whose block processing has ended
+// without an error: nil only if the block is stored and not marked invalid (BV-INGRESS-005).
+// A block that is not stored was handed to catchup or dropped, and gets the retry-later
+// ServiceError of errNotCommittedCatchup (BV-INGRESS-017).
+func (u *Server) storedBlockAnswer(ctx context.Context, hash *chainhash.Hash) error {
+	exists, err := u.blockValidation.GetBlockExists(ctx, hash)
+	if err != nil {
+		return blockLookupError(ctx, hash, "check if block is stored", err)
+	}
+
+	if !exists {
+		return errNotCommittedCatchup(hash)
+	}
+
+	// The header is read from the client the exists check used, so both reads see one chain.
+	_, meta, err := u.blockValidation.blockchainClient.GetBlockHeader(ctx, hash)
+	if err != nil {
+		return blockLookupError(ctx, hash, "read stored block header", err)
+	}
+
+	if meta != nil && meta.Invalid {
+		return errors.NewBlockInvalidError("[BlockFound][%s] block is stored as invalid", hash.String())
+	}
+
+	return nil
+}
+
+// blockLookupError is the answer for a failed store read made for a BlockFound caller. If ctx has
+// ended, the read failed because the caller stopped waiting, whatever error the client returned, so
+// the answer is ERR_CONTEXT_CANCELED. Otherwise the store failed, which is a retry-later
+// ERR_SERVICE_ERROR.
+func blockLookupError(ctx context.Context, hash *chainhash.Hash, action string, err error) error {
+	if ctx.Err() != nil {
+		return errors.NewContextCanceledError("[BlockFound][%s] context ended during the attempt to %s", hash.String(), action, ctx.Err())
+	}
+
+	return errors.NewServiceError("[BlockFound][%s] failed to %s", hash.String(), action, err)
+}
+
 func newBlockRetryAttemptsCache() *ttlcache.Cache[chainhash.Hash, int] {
 	return ttlcache.New[chainhash.Hash, int](
 		ttlcache.WithTTL[chainhash.Hash, int](blockRetryAttemptsTTL),
@@ -2545,8 +2698,8 @@ func newBlockRetryAttemptsCache() *ttlcache.Cache[chainhash.Hash, int] {
 
 // blockRetryDelay reports whether a block that failed with err goes back on the queue, and
 // after how long. Only failures that are not a verdict on the block are retried: a fetch
-// failure, and a deadline (the subtree check running past CheckBlockSubtreesTimeout). Each
-// block gets at most BlockValidation.MaxRetries requeues.
+// failure, a transient local incomplete result, and a deadline (the subtree check running
+// past CheckBlockSubtreesTimeout). Each block gets at most BlockValidation.MaxRetries requeues.
 func (u *Server) blockRetryDelay(hash *chainhash.Hash, err error) (time.Duration, bool) {
 	var delay time.Duration
 
@@ -2557,8 +2710,16 @@ func (u *Server) blockRetryDelay(hash *chainhash.Hash, err error) (time.Duration
 	// A final verdict is then never retried, whatever its text: the proof-of-work limit
 	// rejection says "network proof-of-work limit", which IsNetworkError matches.
 	switch {
+	case errors.IsBlobCorrupt(err):
+		// A corrupt blob in this node's own store is permanent: the file is written atomically,
+		// and it exists, so a retry skips the fetch and reads the same bytes. It comes first
+		// because its rendered text matches IsMaliciousResponseError ("corrupt", "invalid
+		// header"), and a truncated header's innermost cause, an EOF, matches isTransportFailure.
+		return 0, false
 	case errors.Is(err, context.DeadlineExceeded):
 		delay = blockDeadlineRetryDelay
+	case errors.IsTransientBlockIncomplete(err):
+		delay = blockFetchRetryDelay
 	case isTransportFailure(err):
 		delay = blockFetchRetryDelay
 	case isUnvalidatablePeerError(err):
@@ -2612,6 +2773,19 @@ func isTransportFailure(err error) bool {
 	}
 }
 
+// isPeerFetchFailure reports whether err looks like a failure to fetch the block from its peer,
+// which another source might not repeat. A corrupt blob in this node's own store is excluded:
+// it is not the peer's doing, and every alternative source would read the same local file. Its
+// rendered text would otherwise match IsMaliciousResponseError, and a truncated header's EOF
+// cause IsNetworkError.
+func isPeerFetchFailure(err error) bool {
+	if errors.IsBlobCorrupt(err) {
+		return false
+	}
+
+	return errors.IsNetworkError(err) || errors.IsMaliciousResponseError(err)
+}
+
 func (u *Server) clearBlockRetryAttempts(hash *chainhash.Hash) {
 	if u.blockRetryAttempts != nil {
 		u.blockRetryAttempts.Delete(*hash)
@@ -2619,10 +2793,13 @@ func (u *Server) clearBlockRetryAttempts(hash *chainhash.Hash) {
 }
 
 // requeueBlock puts a failed block back on the queue with the peer that announced it and the
-// class and height it had, held back for delay. Nobody waits on the retry, so the error
-// channel is dropped.
+// class and height it had, held back for delay. The worker answers a waiting caller with this
+// attempt's failure right after this returns (see answerQueuedBlock), so the reply is dropped
+// from the requeued item: left on it, a
+// caller who announces the hash again would be joined to it and get that stale answer at once,
+// instead of the retry's outcome.
 func (u *Server) requeueBlock(blockFound processBlockFound, delay time.Duration) {
-	blockFound.errCh = nil
+	blockFound.reply = nil
 	u.blockPriorityQueue.RequeueAfter(blockFound, blockFound.priority, blockFound.height, delay)
 	u.logger.Infof("[BlockProcessing] Re-queued block %s for retry from %s in %s", blockFound.hash.String(), blockFound.baseURL, delay)
 }
@@ -2919,11 +3096,14 @@ func (u *Server) processCatchupChItem(ctx context.Context, c processBlockCatchup
 			//
 			//   blockchain.Server.ReportPeerFailure broadcasts NotificationType_PeerFailure
 			//   -> p2p.Server routes failure_type "catchup" to
-			//      syncCoordinator.HandleCatchupFailure (and its subscription listener
-			//      deliberately bypasses the "skip notifications while syncing" filter for
-			//      this type — "needed to switch peers on catchup failure")
-			//   -> SyncCoordinator clears currentSyncPeer and calls triggerSyncLocked, i.e.
-			//      immediate re-selection of a different sync peer.
+			//      syncCoordinator.HandleCatchupFailure (its subscription listener hands
+			//      catchup PeerFailures to a dedicated worker that never runs the FSM skip
+			//      check, so neither a parked block announcement nor the CATCHINGBLOCKS
+			//      filter holds them back)
+			//   -> SyncCoordinator benches the failed peer, clears currentSyncPeer and calls
+			//      triggerSyncLocked: a different peer is picked at once when one is eligible,
+			//      and a sole peer waits for the coordinator's backoff before it is retried.
+			//      A peer forced with p2p_force_sync_peer skips the bench and is re-picked.
 			//
 			// A marker gate here is dead code in production: fetchAndStoreSubtreeAndSubtreeData
 			// applies markCatchupFailureReported unconditionally to every all-peers-failed
@@ -3574,17 +3754,13 @@ func (u *Server) addBlockToPriorityQueue(ctx context.Context, blockFound process
 	exists, err := u.blockValidation.GetBlockExists(ctx, blockFound.hash)
 	if err != nil {
 		u.logger.Errorf("[addBlockToPriorityQueue] Failed to check if block exists: %v", err)
-		if blockFound.errCh != nil {
-			blockFound.errCh <- err
-		}
+		blockFound.reply.answer(err)
 		return
 	}
 
 	if exists {
 		u.logger.Debugf("[addBlockToPriorityQueue] Block %s already exists, skipping", blockFound.hash.String())
-		if blockFound.errCh != nil {
-			blockFound.errCh <- nil
-		}
+		u.answerStoredBlock(ctx, blockFound.reply, blockFound.hash)
 		return
 	}
 
@@ -3599,25 +3775,45 @@ func (u *Server) addBlockToPriorityQueue(ctx context.Context, blockFound process
 	if err != nil {
 		u.logger.Errorf("[addBlockToPriorityQueue] Failed to fetch block %s: %v", blockFound.hash.String(), err)
 
-		if blockFound.errCh != nil {
-			blockFound.errCh <- err
-		}
+		u.answerFetchFailure(blockFound, err)
+
 		return
 	}
 
 	u.queueFetchedBlock(ctx, blockFound, block)
 }
 
+// joinQueuedBlock joins a waiting caller to the queue entry for its hash, if there is one, and
+// returns blockFound without its reply, so nothing later on this announcement's path can answer it.
+// The caller then gets the queued block's outcome, and this announcement can only add a source.
+// With no queue entry to join, blockFound is returned as it is.
+func (u *Server) joinQueuedBlock(blockFound processBlockFound) processBlockFound {
+	if u.blockPriorityQueue.JoinReply(blockFound.hash, blockFound.reply) {
+		blockFound.reply = nil
+	}
+
+	return blockFound
+}
+
+// answerFetchFailure answers a waiting caller whose announcer's source failed to serve the block.
+// Another announcement can have queued the hash while the fetch ran, so the join is tried again: the
+// failure says nothing about that entry. With no entry the caller gets the failure, even if another
+// worker is fetching or validating the hash outside the queue: the failure is a retry-later one, and
+// calling BlockFound again gets the outcome.
+func (u *Server) answerFetchFailure(blockFound processBlockFound, err error) {
+	blockFound = u.joinQueuedBlock(blockFound)
+	blockFound.reply.answer(err)
+}
+
 // queueFetchedBlock hands an announced block, already fetched from blockFound's source, to catchup
-// if its parent is missing and to the priority queue otherwise. It answers blockFound.errCh.
+// if its parent is missing and to the priority queue otherwise. It answers blockFound.reply on
+// every path that does not queue the block.
 func (u *Server) queueFetchedBlock(ctx context.Context, blockFound processBlockFound, block *model.Block) {
 	// Check if parent exists - if not, send directly to catchup
 	parentExists, err := u.blockValidation.GetBlockExists(ctx, block.Header.HashPrevBlock)
 	if err != nil {
 		u.logger.Errorf("[queueFetchedBlock] Failed to check if parent block %s exists: %v", block.Header.HashPrevBlock.String(), err)
-		if blockFound.errCh != nil {
-			blockFound.errCh <- err
-		}
+		blockFound.reply.answer(err)
 		return
 	}
 
@@ -3635,9 +3831,7 @@ func (u *Server) queueFetchedBlock(ctx context.Context, blockFound processBlockF
 		if u.catchupAttemptsExhausted(blockFound.hash) {
 			u.logger.Warnf("[queueFetchedBlock] Block %s has exhausted catchup attempts (cap %d); skipping re-enqueue until cooldown expires", blockFound.hash.String(), u.settings.BlockValidation.CatchupMaxAttemptsPerBlock)
 
-			if blockFound.errCh != nil {
-				blockFound.errCh <- nil
-			}
+			blockFound.reply.answer(errNotCommittedCatchup(blockFound.hash))
 
 			return
 		}
@@ -3666,9 +3860,7 @@ func (u *Server) queueFetchedBlock(ctx context.Context, blockFound processBlockF
 				u.catchupAlternatives.Set(*blockFound.hash, altList, ttlcache.DefaultTTL)
 			}
 
-			if blockFound.errCh != nil {
-				blockFound.errCh <- nil
-			}
+			blockFound.reply.answer(errNotCommittedCatchup(blockFound.hash))
 			return
 		}
 
@@ -3696,9 +3888,7 @@ func (u *Server) queueFetchedBlock(ctx context.Context, blockFound processBlockF
 			}
 		}()
 
-		if blockFound.errCh != nil {
-			blockFound.errCh <- nil
-		}
+		blockFound.reply.answer(errNotCommittedCatchup(blockFound.hash))
 		return
 	}
 
@@ -3741,13 +3931,8 @@ func (u *Server) queueFetchedBlock(ctx context.Context, blockFound processBlockF
 
 	u.logger.Infof("[queueFetchedBlock] Added block %s with priority %d at height %d", blockFound.hash.String(), priority, block.Height)
 
-	// Send success signal if someone is waiting
-	if blockFound.errCh != nil {
-		u.logger.Debugf("[queueFetchedBlock] Sending success response to errCh for block %s", blockFound.hash.String())
-		blockFound.errCh <- nil
-	} else {
-		u.logger.Debugf("[queueFetchedBlock] No errCh to respond to for block %s", blockFound.hash.String())
-	}
+	// A waiting caller is not answered here: its reply is on the queued item, and the worker
+	// answers it once the block is settled (answerQueuedBlock).
 }
 
 // processBlockWithPriority processes a block based on its priority
@@ -3780,7 +3965,7 @@ func (u *Server) processBlockWithPriority(ctx context.Context, blockFound proces
 	}
 
 	// If fetch failed and it's not a validation error, try alternative sources
-	if err != nil && (errors.IsNetworkError(err) || errors.IsMaliciousResponseError(err)) {
+	if err != nil && isPeerFetchFailure(err) {
 		u.logger.Warnf("[processBlockWithPriority] Failed to fetch block %s from %s (peer: %s), trying alternative sources: %v", blockFound.hash.String(), blockFound.baseURL, blockFound.peerID, err)
 
 		// Try alternative sources

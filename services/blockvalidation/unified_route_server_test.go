@@ -3,8 +3,8 @@ package blockvalidation
 import (
 	"context"
 	"net/url"
-	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
@@ -12,6 +12,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/go-chaincfg"
 	bec "github.com/bsv-blockchain/go-sdk/primitives/ec"
+	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
@@ -24,13 +25,13 @@ import (
 	blobmemory "github.com/bsv-blockchain/teranode/stores/blob/memory"
 	bloboptions "github.com/bsv-blockchain/teranode/stores/blob/options"
 	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
-	"github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/test/utils/transactions"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/bsv-blockchain/teranode/util/test/fault"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
@@ -44,33 +45,14 @@ import (
 // provenance tests below use a block that spends a stored parent, because "never reaches
 // SpendAndCreate" has to be read off the UTXO store.
 
-// recordingBlockchainClient is the real blockchain client (LocalClient over a sqlitememory
-// store) that also records every block reaching AddBlock.
-type recordingBlockchainClient struct {
-	blockchain.ClientI
-
-	mu    sync.Mutex
-	added []chainhash.Hash
-}
-
-func (c *recordingBlockchainClient) AddBlock(ctx context.Context, block *model.Block, peerID string, opts ...options.StoreBlockOption) error {
-	c.mu.Lock()
-	c.added = append(c.added, *block.Hash())
-	c.mu.Unlock()
-
-	return c.ClientI.AddBlock(ctx, block, peerID, opts...)
-}
-
-func (c *recordingBlockchainClient) addedBlocks() []chainhash.Hash {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	return append([]chainhash.Hash(nil), c.added...)
-}
-
 type unifiedRouteServer struct {
-	s            *Server
-	client       *recordingBlockchainClient
+	s *Server
+	// calls logs every call to the real blockchain client (LocalClient over a sqlitememory
+	// store); the tests read the blocks that reached AddBlock off it.
+	calls *fault.Plan
+	// client is the real blockchain client behind the fault plan, for tests that read or change
+	// the chain directly.
+	client       blockchain.ClientI
 	utxoStore    *sql.Store
 	subtreeStore blob.Store
 	// subtreeValidation is a testify mock with no expectations: the quick route must never
@@ -79,6 +61,22 @@ type unifiedRouteServer struct {
 	subtreeValidation *subtreevalidation.MockSubtreeValidation
 	genesis           chainhash.Hash
 	bits              model.NBit
+}
+
+// addedBlocks returns the hashes of the blocks that reached AddBlock, in call order. A call the
+// plan failed (Fail) never reached the store and is left out.
+func (us *unifiedRouteServer) addedBlocks() []chainhash.Hash {
+	var added []chainhash.Hash
+
+	for _, c := range us.calls.CallsTo("AddBlock") {
+		if c.Injected {
+			continue
+		}
+
+		added = append(added, *c.Args[0].(*model.Block).Hash())
+	}
+
+	return added
 }
 
 // newUnifiedRouteServer builds a Server wired for the unified below-checkpoint route: real
@@ -99,7 +97,7 @@ func newUnifiedRouteServer(t *testing.T, name string) *unifiedRouteServer {
 	genesisHash := tSettings.ChainCfgParams.GenesisHash
 	tSettings.ChainCfgParams.Checkpoints = []chaincfg.Checkpoint{{Height: 1000, Hash: genesisHash}}
 
-	tSettings.BlockValidation.LegacyUnifiedBelowCheckpoint = true
+	tSettings.BlockValidation.QuickValidateBelowCheckpoint = true
 	tSettings.BlockValidation.OutpointOnlyBelowCheckpoint = true
 	tSettings.BlockValidation.QuickValidateSkipUtxoLock = true
 
@@ -108,6 +106,7 @@ func newUnifiedRouteServer(t *testing.T, name string) *unifiedRouteServer {
 
 	utxoStore, err := sql.New(ctx, logger, tSettings, utxoStoreURL)
 	require.NoError(t, err)
+	t.Cleanup(func() { _ = utxoStore.Close(context.Background()) })
 	require.NoError(t, utxoStore.SetBlockHeight(1))
 
 	blockchainStore, err := blockchain_store.NewStore(logger, &url.URL{Scheme: "sqlitememory"}, tSettings)
@@ -116,7 +115,8 @@ func newUnifiedRouteServer(t *testing.T, name string) *unifiedRouteServer {
 	localClient, err := blockchain.NewLocalClient(logger, tSettings, blockchainStore, nil, utxoStore)
 	require.NoError(t, err)
 
-	client := &recordingBlockchainClient{ClientI: localClient}
+	calls := fault.NewPlan()
+	client := fault.NewBlockchainClient(localClient, calls)
 
 	subtreeStore := blobmemory.New()
 	txStore := blobmemory.New()
@@ -129,7 +129,7 @@ func newUnifiedRouteServer(t *testing.T, name string) *unifiedRouteServer {
 	require.NoError(t, err)
 
 	return &unifiedRouteServer{
-		s: s, client: client, utxoStore: utxoStore, subtreeStore: subtreeStore,
+		s: s, calls: calls, client: client, utxoStore: utxoStore, subtreeStore: subtreeStore,
 		subtreeValidation: subtreeValidation, genesis: *genesisHash, bits: *bits,
 	}
 }
@@ -145,6 +145,14 @@ func newUnifiedRouteServer(t *testing.T, name string) *unifiedRouteServer {
 func unifiedRouteSpendingBlock(t *testing.T, us *unifiedRouteServer, seed byte) (block *model.Block, parent, child *bt.Tx) {
 	t.Helper()
 
+	return unifiedRouteSpendingBlockPaying(t, us, seed, 0)
+}
+
+// unifiedRouteSpendingBlockPaying is unifiedRouteSpendingBlock with the coinbase paying
+// coinbaseSatoshis instead of preBindCoinbase's 50 BTC; 0 keeps the 50 BTC.
+func unifiedRouteSpendingBlockPaying(t *testing.T, us *unifiedRouteServer, seed byte, coinbaseSatoshis uint64) (block *model.Block, parent, child *bt.Tx) {
+	t.Helper()
+
 	ctx := context.Background()
 
 	parent = genuineParentTx(t, seed)
@@ -154,6 +162,9 @@ func unifiedRouteSpendingBlock(t *testing.T, us *unifiedRouteServer, seed byte) 
 
 	child = preBindSpendOf(t, parent, 9_000)
 	coinbase := preBindCoinbase(t, seed)
+	if coinbaseSatoshis != 0 {
+		coinbase.Outputs[0].Satoshis = coinbaseSatoshis
+	}
 
 	st := buildSubtreeOver(t, true, []*bt.Tx{child})
 
@@ -232,7 +243,7 @@ func requireNothingApplied(t *testing.T, us *unifiedRouteServer, block *model.Bl
 	exists, err := us.s.blockchainClient.GetBlockExists(ctx, block.Hash())
 	require.NoError(t, err)
 	require.False(t, exists, "the block must not be stored, valid or invalid")
-	require.Empty(t, us.client.addedBlocks(), "nothing may reach AddBlock")
+	require.Empty(t, us.addedBlocks(), "nothing may reach AddBlock")
 
 	require.Equal(t, int(utxo.Status_OK), parentSpendStatus(t, us, parent), "the parent output must still be unspent")
 
@@ -283,7 +294,7 @@ func TestProcessBlockFound_UnifiedRouteBlockWithAStoredParentIsCommitted(t *test
 	exists, err := us.s.blockchainClient.GetBlockExists(context.Background(), block.Hash())
 	require.NoError(t, err)
 	require.True(t, exists, "the block is stored when processBlockFound returns")
-	require.Equal(t, []chainhash.Hash{*block.Hash()}, us.client.addedBlocks())
+	require.Equal(t, []chainhash.Hash{*block.Hash()}, us.addedBlocks())
 }
 
 // A legacy block on the unified route whose parent is not stored must never come back nil:
@@ -304,7 +315,7 @@ func TestProcessBlockFound_UnifiedRouteBlockWithNoStoredParentIsALocalFault(t *t
 			require.True(t, errors.IsTransientLocalError(err), "the failure is ours, not the peer's: %v", err)
 			require.Contains(t, err.Error(), "has no stored parent")
 
-			require.Empty(t, us.client.addedBlocks(), "nothing may be stored for a block whose parent is unknown")
+			require.Empty(t, us.addedBlocks(), "nothing may be stored for a block whose parent is unknown")
 			require.Empty(t, us.s.catchupCh, "a legacy block never takes the catch-up divert")
 		})
 	}
@@ -364,7 +375,7 @@ func TestProcessBlockFound_ProvenBelowCheckpointBlockIsAppliedByTheQuickRoute(t 
 	_, err := us.utxoStore.Get(context.Background(), child.TxIDChainHash())
 	require.NoError(t, err, "the quick route creates the child")
 
-	require.Equal(t, []chainhash.Hash{*block.Hash()}, us.client.addedBlocks())
+	require.Equal(t, []chainhash.Hash{*block.Hash()}, us.addedBlocks())
 	require.Empty(t, us.subtreeValidation.Calls, "the quick route never calls subtree validation")
 }
 
@@ -385,7 +396,7 @@ func TestServer_ProcessBlock_ForwardsHeaderProvenToTheRoute(t *testing.T) {
 		require.NoError(t, err)
 
 		require.Equal(t, int(utxo.Status_SPENT), parentSpendStatus(t, us, parent))
-		require.Equal(t, []chainhash.Hash{*block.Hash()}, us.client.addedBlocks())
+		require.Equal(t, []chainhash.Hash{*block.Hash()}, us.addedBlocks())
 	})
 
 	t.Run("unproven takes full validation", func(t *testing.T) {
@@ -420,25 +431,31 @@ func TestProcessBlockFound_NonLegacyBlockKeepsTheCatchupDivert(t *testing.T) {
 
 	require.Eventually(t, func() bool { return len(us.s.catchupCh) == 1 }, 5*time.Second, 10*time.Millisecond,
 		"the block must have been handed to catch-up")
-	require.Empty(t, us.client.addedBlocks())
+	require.Empty(t, us.addedBlocks())
 }
 
-// TestProcessBlockFound_BlockAssemblyBehindIsALocalFaultForAnEligibleBlockProvenOrNot
-// pins the wrap around the block-assembly gate. The gate's own failure is a
-// ProcessingError, which legacy sync's park reads as a rejection and answers by
-// deleting its only copy of the block, so for a legacy block on the unified
-// route it is wrapped as a ServiceError. The wrap must key on eligibility, not on
-// the proven route: an unproven eligible block is still a legacy block whose park
-// entry would be destroyed by the raw error, which is why both rows are pinned.
-//
-// The gate retries a hundred times with exponential backoff and no deadline of
-// its own, so the test bounds it with a context deadline. The wait then gives up
-// with the context's error, which the wrap carries just as it carries the gate's
-// own refusal; with the wrap keyed on the proven route instead, the unproven row
-// comes back raw and the assertion below sees it.
-func TestProcessBlockFound_BlockAssemblyBehindIsALocalFaultForAnEligibleBlockProvenOrNot(t *testing.T) {
-	for _, headerProven := range []bool{true, false} {
-		t.Run(map[bool]string{true: "proven", false: "unproven"}[headerProven], func(t *testing.T) {
+// TestProcessBlock_ABlockAssemblyGateFailureIsALocalFaultForEveryLegacyBlock pins that block
+// validation's block-assembly wait, ended by a deadline or given up on fake time, is a ServiceError
+// for every legacy block. The bare give-up makes legacy sync's park delete its only copy.
+func TestProcessBlock_ABlockAssemblyGateFailureIsALocalFaultForEveryLegacyBlock(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		headerProven    bool
+		quickValidate   bool
+		aboveCheckpoint bool
+		deadline        bool
+		baseURL         string // "legacy" when empty
+	}{
+		{name: "eligible and proven, deadline", headerProven: true, quickValidate: true, deadline: true},
+		{name: "eligible and unproven, deadline", quickValidate: true, deadline: true},
+		{name: "eligible and proven, gives up", headerProven: true, quickValidate: true},
+		// Also the BV-QUICK-028 mismatch: legacy sync with the setting on, block validation off.
+		{name: "below the checkpoint with quick validation off, gives up", headerProven: true},
+		{name: "above the checkpoint, gives up", headerProven: true, quickValidate: true, aboveCheckpoint: true},
+		// Only a legacy block is wrapped; any other caller gets the wait's own error.
+		{name: "a non-legacy block, gives up", quickValidate: true, baseURL: "http://peer:8000"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			us := newUnifiedRouteServer(t, "unified_route_ba_behind")
 
 			// Block assembly reports height 0 and the gate allows nothing behind it,
@@ -447,20 +464,125 @@ func TestProcessBlockFound_BlockAssemblyBehindIsALocalFaultForAnEligibleBlockPro
 			ba.On("GetBlockAssemblyState", mock.Anything).Return(&blockassembly_api.StateMessage{CurrentHeight: 0}, nil)
 			us.s.blockAssemblyClient = ba
 			us.s.settings.BlockValidation.MaxBlocksBehindBlockAssembly = 0
+			us.s.settings.BlockValidation.QuickValidateBelowCheckpoint = tc.quickValidate
 
-			block, parent, child := unifiedRouteSpendingBlock(t, us, 0x15)
+			var (
+				block         *model.Block
+				parent, child *bt.Tx
+				height        = uint32(1)
+			)
 
-			ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-			defer cancel()
+			if tc.aboveCheckpoint {
+				// A block at height 2 on a stored parent that is the checkpoint at height 1.
+				storedParent := unifiedRouteCoinbaseOnlyBlock(t, us, us.genesis, 1)
+				require.NoError(t, us.client.AddBlock(context.Background(), storedParent, "legacy"))
+				us.s.settings.ChainCfgParams.Checkpoints = []chaincfg.Checkpoint{{Height: 1, Hash: storedParent.Hash()}}
 
-			err := us.s.processBlockFound(ctx, block.Hash(), "peer-1", "legacy", headerProven, block)
+				block = unifiedRouteCoinbaseOnlyBlock(t, us, *storedParent.Hash(), 2)
+				for ok, _, _ := block.Header.HasMetTargetDifficulty(); !ok; ok, _, _ = block.Header.HasMetTargetDifficulty() {
+					block.Header.Nonce++
+				}
+
+				height = 2
+			} else {
+				block, parent, child = unifiedRouteSpendingBlock(t, us, 0x15)
+			}
+
+			block.Height = height
+
+			baseURL := tc.baseURL
+			if baseURL == "" {
+				baseURL = "legacy"
+			}
+
+			require.Equal(t, tc.quickValidate && !tc.aboveCheckpoint && baseURL == "legacy", us.s.legacyUnifiedEligible(block, baseURL), "precondition: eligibility")
+
+			blockBytes, err := block.Bytes()
+			require.NoError(t, err)
+
+			synctest.Test(t, func(t *testing.T) {
+				ctx := context.Background()
+				if tc.deadline {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, 300*time.Millisecond)
+					defer cancel()
+				}
+
+				_, err = us.s.ProcessBlock(ctx, &blockvalidation_api.ProcessBlockRequest{
+					Block: blockBytes, Height: height, BaseUrl: baseURL, PeerId: "peer-1", HeaderProven: tc.headerProven,
+				})
+			})
+
 			require.Error(t, err)
-			require.True(t, errors.IsTransientLocalError(err), "a parked block-assembly gate is a local condition, proven or not: %v", err)
+			err = errors.UnwrapGRPC(err)
+
+			if !tc.deadline {
+				require.False(t, errors.IsContextError(err), "precondition: the wait gave up, no deadline ended it: %v", err)
+				require.Contains(t, err.Error(), "block assembly is behind")
+			}
+
+			if baseURL != "legacy" {
+				require.True(t, errors.Is(err, errors.ErrProcessing), "a non-legacy caller gets the wait's own error: %v", err)
+				require.False(t, errors.IsTransientLocalError(err), "a non-legacy caller's error is not wrapped: %v", err)
+				requireNothingApplied(t, us, block, parent, child)
+
+				return
+			}
+
+			require.True(t, errors.IsTransientLocalError(err), "a block assembly that is behind is a local condition for every legacy block: %v", err)
 			require.Contains(t, err.Error(), "block assembly not ready")
+
+			if tc.aboveCheckpoint {
+				exists, err := us.client.GetBlockExists(context.Background(), block.Hash())
+				require.NoError(t, err)
+				require.False(t, exists, "the block must not be stored, valid or invalid")
+
+				return
+			}
 
 			requireNothingApplied(t, us, block, parent, child)
 		})
 	}
+}
+
+// With Block Validation's route setting off and Legacy's on, Legacy skips the parent-mined wait
+// (BV-QUICK-028). A parent still not mined when full validation gives up must leave the block
+// unjudged and retry-later, not invalid.
+func TestProcessBlockFound_AnUnminedParentOnTheLegacyFullRouteIsRetryLater(t *testing.T) {
+	us := newUnifiedRouteServer(t, "unified_route_parent_not_mined")
+
+	ctx := context.Background()
+
+	us.s.settings.BlockValidation.QuickValidateBelowCheckpoint = false
+	us.s.settings.BlockValidation.IsParentMinedRetryMaxRetry = 1
+	us.s.settings.BlockValidation.IsParentMinedRetryBackoffDuration = time.Millisecond
+
+	// Full validation asks the setMined worker for the parent before it gives up; drop that
+	// request, as a worker busy with earlier blocks would not reach it in time.
+	us.s.blockValidation.setMinedDisabled = true
+
+	parent := unifiedRouteCoinbaseOnlyBlock(t, us, us.genesis, 1)
+	require.NoError(t, us.client.AddBlock(ctx, parent, "legacy"))
+
+	mined, err := us.client.GetBlockIsMined(ctx, parent.Hash())
+	require.NoError(t, err)
+	require.False(t, mined, "precondition: the parent is in the chain and not mined")
+
+	block := unifiedRouteCoinbaseOnlyBlock(t, us, *parent.Hash(), 2)
+	for ok, _, _ := block.Header.HasMetTargetDifficulty(); !ok; ok, _, _ = block.Header.HasMetTargetDifficulty() {
+		block.Header.Nonce++
+	}
+
+	err = us.s.processBlockFound(ctx, block.Hash(), "peer-1", "legacy", true, block)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "given up waiting on previous blocks")
+	require.True(t, errors.IsTransientLocalError(err), "an unmined parent is a local condition the park keeps the block for: %v", err)
+	require.False(t, errors.Is(err, errors.ErrBlockInvalid), "an unmined parent is not a verdict on the block: %v", err)
+
+	exists, err := us.client.GetBlockExists(ctx, block.Hash())
+	require.NoError(t, err)
+	require.False(t, exists, "the block must not be stored, valid or invalid")
+	require.Equal(t, []chainhash.Hash{*parent.Hash()}, us.addedBlocks(), "only the parent reached AddBlock")
 }
 
 // TestProcessBlockFound_AKeyMismatchingLocalSubtreeFileIsACorruptRecordOnTheLegacyRoute pins the
@@ -561,4 +683,240 @@ func TestProcessBlockFound_AnInvalidTransactionOnTheLegacyFullRouteIsAJudgementN
 		us.subtreeValidation.AssertExpectations(t)
 		requireNothingApplied(t, us, block, parent, child)
 	})
+}
+
+// TestRevalidateBlock_ReconsideredFastPathBlockLinkedToTheCheckpointIsValid pins reconsiderblock
+// for a block the outpoint-only quick route committed with zero fees in its .subtree file. Two
+// blocks are committed that way and the checkpoint is pinned at the second. Invalidating the first
+// rolls the main chain back to genesis. Revalidating the first must still accept it: its stored
+// headers lead to the pinned checkpoint hash, which vouches for its coinbase, so the zero fees must
+// not be summed against the coinbase.
+func TestRevalidateBlock_ReconsideredFastPathBlockLinkedToTheCheckpointIsValid(t *testing.T) {
+	us := newUnifiedRouteServer(t, "unified_route_reconsider_linked")
+
+	ctx := context.Background()
+
+	subsidy := util.GetBlockSubsidyForHeight(1, us.s.settings.ChainCfgParams)
+	first, _, _ := unifiedRouteSpendingBlockPaying(t, us, 0x17, subsidy+1_000)
+	second := unifiedRouteCoinbaseOnlyBlock(t, us, *first.Hash(), 2)
+
+	us.s.settings.ChainCfgParams.Checkpoints = []chaincfg.Checkpoint{{Height: 2, Hash: second.Hash()}}
+
+	require.NoError(t, us.s.processBlockFound(ctx, first.Hash(), "peer-1", "legacy", true, first))
+	require.NoError(t, us.s.processBlockFound(ctx, second.Hash(), "peer-1", "legacy", true, second))
+
+	_, err := us.client.InvalidateBlock(ctx, first.Hash())
+	require.NoError(t, err)
+
+	// The .subtree files exist, so subtree validation has nothing to do.
+	us.subtreeValidation.On("CheckBlockSubtrees", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
+
+	_, err = us.s.RevalidateBlock(ctx, &blockvalidation_api.RevalidateBlockRequest{Hash: first.Hash()[:]})
+	require.NoError(t, err, "a reconsidered block linked to the pinned checkpoint must be accepted")
+
+	_, meta, err := us.client.GetBlockHeader(ctx, first.Hash())
+	require.NoError(t, err)
+	require.False(t, meta.Invalid, "the reconsidered block must no longer be marked invalid")
+}
+
+// TestRevalidateBlock_ReconsideredFastPathBlockWithAForkAtItsHeightIsValid is the same reconsider
+// as above with a second block stored at the reconsidered block's height first. The ancestry
+// check must follow the stored headers back from the pinned checkpoint, not take whichever block
+// the store lists first at that height: here the first one listed is the fork, and reading it
+// would sum the reconsidered block's zero fees against its coinbase.
+func TestRevalidateBlock_ReconsideredFastPathBlockWithAForkAtItsHeightIsValid(t *testing.T) {
+	us := newUnifiedRouteServer(t, "unified_route_reconsider_fork")
+
+	ctx := context.Background()
+
+	fork := unifiedRouteCoinbaseOnlyBlock(t, us, us.genesis, 1)
+
+	subsidy := util.GetBlockSubsidyForHeight(1, us.s.settings.ChainCfgParams)
+	first, _, _ := unifiedRouteSpendingBlockPaying(t, us, 0x18, subsidy+1_000)
+	second := unifiedRouteCoinbaseOnlyBlock(t, us, *first.Hash(), 2)
+
+	us.s.settings.ChainCfgParams.Checkpoints = []chaincfg.Checkpoint{{Height: 2, Hash: second.Hash()}}
+
+	// The fork is stored before the tip reaches the checkpoint: once it has, a block that forks
+	// below the checkpoint is refused (bad-fork-prior-to-checkpoint).
+	require.NoError(t, us.s.processBlockFound(ctx, first.Hash(), "peer-1", "legacy", true, first))
+	require.NoError(t, us.s.processBlockFound(ctx, fork.Hash(), "peer-1", "legacy", true, fork))
+	require.NoError(t, us.s.processBlockFound(ctx, second.Hash(), "peer-1", "legacy", true, second))
+
+	_, err := us.client.InvalidateBlock(ctx, first.Hash())
+	require.NoError(t, err)
+
+	hdrs, _, err := us.client.GetBlockHeadersFromHeight(ctx, 1, 1)
+	require.NoError(t, err)
+	require.NotEmpty(t, hdrs)
+	require.Equal(t, fork.Hash(), hdrs[0].Hash(), "precondition: the store lists the fork first at height 1")
+
+	us.subtreeValidation.On("CheckBlockSubtrees", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil).Once()
+
+	_, err = us.s.RevalidateBlock(ctx, &blockvalidation_api.RevalidateBlockRequest{Hash: first.Hash()[:]})
+	require.NoError(t, err, "a reconsidered block linked to the pinned checkpoint must be accepted whatever else is stored at its height")
+
+	_, meta, err := us.client.GetBlockHeader(ctx, first.Hash())
+	require.NoError(t, err)
+	require.False(t, meta.Invalid, "the reconsidered block must no longer be marked invalid")
+}
+
+// TestQuickValidateBlock_AFailedAttemptRemovesTheZeroFeeSubtreeFileItWrote pins the cleanup in
+// quickValidateBlock. The outpoint-only quick route writes the block's .subtree file with every fee
+// 0. When the attempt then fails with the block not stored (here at AddBlock), that file must not
+// stay: full validation reuses an existing .subtree file as it stands, so any later full validation
+// of the block (a retry without the header proof, the route turned off, the same block from a p2p
+// peer) would sum zero fees against a coinbase that collects 1,000 satoshis and mark the valid block
+// invalid. Netsync's .subtreeToCheck and .subtreeData files must stay, because every retry reads
+// them. A proven retry then commits the block.
+//
+// Removing the cleanup leaves the .subtree file in place, and the first require.False fails.
+func TestQuickValidateBlock_AFailedAttemptRemovesTheZeroFeeSubtreeFileItWrote(t *testing.T) {
+	us := newUnifiedRouteServer(t, "unified_route_fee_zero_cleanup")
+
+	ctx := context.Background()
+
+	subsidy := util.GetBlockSubsidyForHeight(1, us.s.settings.ChainCfgParams)
+	block, _, _ := unifiedRouteSpendingBlockPaying(t, us, 0x16, subsidy+1_000)
+	key := block.Subtrees[0]
+
+	us.calls.On("AddBlock").Nth(1).Fail(errors.NewServiceError("injected AddBlock failure"))
+
+	err := us.s.processBlockFound(ctx, block.Hash(), "peer-1", "legacy", true, block)
+	require.Error(t, err, "the first, proven attempt fails at AddBlock")
+	require.Empty(t, us.addedBlocks())
+
+	exists, err := us.subtreeStore.Exists(ctx, key[:], fileformat.FileTypeSubtree)
+	require.NoError(t, err)
+	require.False(t, exists, "the failed attempt must remove the zero-fee .subtree file it wrote")
+
+	for _, fileType := range []fileformat.FileType{fileformat.FileTypeSubtreeToCheck, fileformat.FileTypeSubtreeData} {
+		exists, err = us.subtreeStore.Exists(ctx, key[:], fileType)
+		require.NoError(t, err)
+		require.True(t, exists, "netsync's %s file must stay for the retry", fileType)
+	}
+
+	require.NoError(t, us.s.processBlockFound(ctx, block.Hash(), "peer-1", "legacy", true, block))
+	require.Equal(t, []chainhash.Hash{*block.Hash()}, us.addedBlocks())
+
+	exists, err = us.subtreeStore.Exists(ctx, key[:], fileformat.FileTypeSubtree)
+	require.NoError(t, err)
+	require.True(t, exists, "a committed block keeps its .subtree file")
+}
+
+// A proven legacy block whose failed quick attempt left fee-0 records must pass full validation on
+// the header proof; without the proof the coinbase check rejects it.
+func TestProcessBlockFound_FullValidationOfAProvenBlockAfterAFailedQuickAttemptIsValid(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		headerProven bool
+		freshCopy    bool
+		baseURL      string
+	}{
+		{name: "header proven: committed", headerProven: true},
+		{name: "no header proof: the coinbase check runs and rejects", headerProven: false},
+		// Legacy sends a new copy with no id, so the store is refused and quick validation finishes it.
+		{name: "a fresh copy: refused, then finished by quick validation", headerProven: true, freshCopy: true},
+		// The coinbase check's verdict comes from the fee-0 file the quick attempt left, so it is not
+		// stored; with no header proof the block waits for one rather than going to quick validation.
+		{name: "a fresh copy with no header proof: the invalid verdict is refused and not finished here", headerProven: false, freshCopy: true},
+		// Only legacy's copy is handed to quick validation; a peer's copy gets the refusal back.
+		{name: "a fresh copy from a peer: refused and not finished here", headerProven: true, freshCopy: true, baseURL: "http://peer:8000"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			us := newUnifiedRouteServer(t, "unified_route_full_after_failed_quick")
+
+			ctx := context.Background()
+
+			subsidy := util.GetBlockSubsidyForHeight(1, us.s.settings.ChainCfgParams)
+			block, _, child := unifiedRouteSpendingBlockPaying(t, us, 0x19, subsidy+1_000)
+			key := block.Subtrees[0]
+
+			us.calls.On("AddBlock").Nth(1).Fail(errors.NewServiceError("injected AddBlock failure"))
+			require.Error(t, us.s.processBlockFound(ctx, block.Hash(), "peer-1", "legacy", true, block))
+
+			childMeta, err := us.utxoStore.Get(ctx, child.TxIDChainHash())
+			require.NoError(t, err)
+			require.Zero(t, childMeta.Fee, "precondition: the failed quick attempt left the child stored with fee 0")
+
+			// The route is off now, so the block takes full validation. Real subtree validation
+			// would reuse the child's stored fee of 0; the mock writes the .subtree file it would.
+			us.s.settings.BlockValidation.QuickValidateBelowCheckpoint = false
+
+			baseURL := "legacy"
+			if tc.baseURL != "" {
+				baseURL = tc.baseURL
+			}
+
+			us.subtreeValidation.On("CheckBlockSubtrees", mock.Anything, mock.Anything, "peer-1", baseURL).
+				Run(func(mock.Arguments) {
+					st, err := subtreepkg.NewIncompleteTreeByLeafCount(2)
+					require.NoError(t, err)
+					require.NoError(t, st.AddCoinbaseNode())
+					require.NoError(t, st.AddNode(*child.TxIDChainHash(), 0, uint64(child.Size())))
+
+					stBytes, err := st.Serialize()
+					require.NoError(t, err)
+					require.NoError(t, us.subtreeStore.Set(ctx, key[:], fileformat.FileTypeSubtree, stBytes, bloboptions.WithAllowOverwrite(true)))
+				}).
+				Return(nil).Once()
+
+			sent := block
+			if tc.freshCopy {
+				sent = blockForQuickValidationRetry(block)
+			}
+
+			producer := &SafeMockKafkaProducer{}
+			us.s.blockValidation.invalidBlockKafkaProducer = producer
+
+			err = us.s.processBlockFound(ctx, block.Hash(), "peer-1", baseURL, tc.headerProven, sent)
+			us.subtreeValidation.AssertExpectations(t)
+
+			producer.Lock()
+			published := producer.publishCalled
+			producer.Unlock()
+
+			if tc.freshCopy && (tc.baseURL != "" || !tc.headerProven) {
+				require.ErrorIs(t, err, errors.ErrBlockQuickValidationUnfinished)
+				require.Equal(t, []chainhash.Hash{*block.Hash()}, us.addedBlocks(), "only full validation's refused store")
+				require.False(t, published, "a refused invalid store announces nothing")
+
+				exists, existsErr := us.client.GetBlockExists(ctx, block.Hash())
+				require.NoError(t, existsErr)
+				require.False(t, exists, "only legacy's header-proven copy is finished by quick validation")
+
+				return
+			}
+
+			if tc.freshCopy {
+				require.NoError(t, err)
+				require.Equal(t, []chainhash.Hash{*block.Hash(), *block.Hash()}, us.addedBlocks(), "full validation's store, refused, then quick validation's")
+
+				stored, err := us.client.GetBlock(ctx, block.Hash())
+				require.NoError(t, err)
+				require.NotZero(t, sent.SizeInBytes, "precondition: full validation measured the block")
+				require.Equal(t, sent.SizeInBytes, stored.SizeInBytes, "the hand-back keeps the size full validation measured")
+				require.Equal(t, block.TransactionCount, stored.TransactionCount, "the hand-back keeps the block's transaction count")
+
+				_, meta, err := us.client.GetBlockHeader(ctx, block.Hash())
+				require.NoError(t, err)
+				require.False(t, meta.Invalid, "quick validation stores the block valid")
+				require.False(t, published, "a refused invalid store announces nothing")
+
+				return
+			}
+
+			if tc.headerProven {
+				require.NoError(t, err, "a header-proven block must not be judged on fees an earlier quick attempt recorded as 0")
+				require.Equal(t, []chainhash.Hash{*block.Hash()}, us.addedBlocks())
+
+				return
+			}
+
+			require.Error(t, err)
+			require.True(t, errors.Is(err, errors.ErrBlockInvalid), "expected the coinbase check to reject, got %v", err)
+			require.True(t, published, "an invalid block stored under its id is announced")
+			require.Contains(t, err.Error(), "greater than the fees + block subsidy")
+		})
+	}
 }

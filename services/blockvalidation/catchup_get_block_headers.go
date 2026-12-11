@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-chaincfg"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockvalidation/catchup"
@@ -48,6 +49,14 @@ func (u *Server) catchupGetBlockHeaders(ctx context.Context, blockUpTo *model.Bl
 		startTime = time.Now()
 	}
 	failedIterations := make([]catchup.IterationError, 0, 10) // Preallocate for up to 10 failed iterations
+
+	// The peer's response time, summed over the header requests that succeeded.
+	// Credited as one average per request at the end, so what reaches the peer's
+	// AvgResponseTimeMs is the latency of a request, not the length of the fetch.
+	var (
+		headerRequestTime  time.Duration
+		headerRequestCount int64
+	)
 
 	// Validate that we have a baseURL for making HTTP requests
 	if baseURL == "" {
@@ -98,12 +107,11 @@ func (u *Server) catchupGetBlockHeaders(ctx context.Context, blockUpTo *model.Bl
 		return catchup.CreateCatchupResult(nil, blockUpTo.Hash(), nil, 0, startTime, baseURL, 0, failedIterations, false, "Failed to check block existence"), nil, errors.NewServiceError("[catchup][%s] failed to check if block exists", blockUpTo.Hash().String(), err)
 	}
 
-	// If the block already exists, we can return immediately
+	// If the block already exists, we can return immediately. The peer is credited by catchup,
+	// once the stored target has passed the checkpoint fork rule
+	// (validateStoredTargetBelowCheckpoint): a success here would reset the failures of a peer
+	// that keeps offering a forbidden one.
 	if exists {
-		if circuitBreaker != nil {
-			circuitBreaker.RecordSuccess()
-		}
-
 		return catchup.CreateCatchupResult(nil, blockUpTo.Hash(), nil, 0, startTime, baseURL, 0, failedIterations, true, "Block already exists"), nil, nil
 	}
 
@@ -144,11 +152,15 @@ func (u *Server) catchupGetBlockHeaders(ctx context.Context, blockUpTo *model.Bl
 	// header above the UTXO height was rejected outright). The outcome is unchanged only while
 	// the lag stays below CatchupMaxAccumulatedHeaders: the fetch truncates there (see the
 	// maxAccumulatedHeaders check below), so a larger lag ends the served stream *below* our
-	// tip, the walk takes its ancestor at that point, and the depth is overstated by
-	// (lag - CatchupMaxAccumulatedHeaders) — the same over-measurement this ceiling change
-	// exists to remove, reached by a different route. That needs a lag of 100k blocks by
-	// default, so the cap is kept for now rather than removed alongside the ceiling fix, but
-	// it is a correctness trade and not the free conservatism it looks like. Note it also sets
+	// tip with every header in it one we hold. The fetch marks that StoppedOnCap, and catchup
+	// ends the run as a local fault rather than reading the end of the list as a fork
+	// (handleExhaustedAncestorWalk), so the peer is not charged, but the catchup cannot get past
+	// that point until the lag shrinks. That needs a lag of 100k blocks by default, so the cap is
+	// kept for now, but it is a trade and not the free conservatism it looks like. Where the
+	// window ends at a checkpoint (model.CatchupWindowEndsAtCheckpoint), the caveat does not
+	// apply: the window there counts from the locator height to the next checkpoint
+	// (model.CatchupWindow), so lag lengthens the window instead of
+	// truncating it. Note it also sets
 	// startHash/startHeight, which are reported on the catchup Result and not used in any
 	// decision.
 	if u.utxoStore != nil {
@@ -196,9 +208,16 @@ func (u *Server) catchupGetBlockHeaders(ctx context.Context, blockUpTo *model.Bl
 
 	// iteration variables
 	iteration := 0
-	maxAccumulatedHeaders := u.settings.BlockValidation.CatchupMaxAccumulatedHeaders
+	// When catch-up quick validates the next block, below the hardcoded checkpoint, the window is
+	// sized to reach the next hardcoded checkpoint above the tip, counted from the height the locator
+	// starts at (model.CatchupWindow); elsewhere this is the setting. A peer chain short of that
+	// checkpoint, or a fork, can still leave the window without a verified checkpoint.
+	maxAccumulatedHeaders := model.CatchupWindow(u.settings, u.utxoStore, bestBlockMeta.Height, locatorHeight)
+	windowEndsAtCheckpoint := model.CatchupWindowEndsAtCheckpoint(u.settings, u.utxoStore, bestBlockMeta.Height+1)
 	totalHeadersFetched := 0
 	reachedTarget := false
+	stoppedOnCap := false
+	startsAtLocator := false
 	stopReason := ""
 
 	// Iterate until we reach the target or chain tip
@@ -253,8 +272,13 @@ func (u *Server) catchupGetBlockHeaders(ctx context.Context, blockUpTo *model.Bl
 		// dedup at "GetBlockHeadersFromOldest includes the starting block" below). +1 accounts
 		// for that extra header so a well-behaved peer's response is never rejected.
 		maxHeaderBytes := int64(maxBlockHeadersPerRequest+1) * int64(model.BlockHeaderSize)
-		blockHeadersBytes, err := catchup.FetchHeadersWithRetry(iterCtx, u.logger, requestURL, maxRetries, maxHeaderBytes)
+		requestStart := time.Now()
+		blockHeadersBytes, err := catchup.FetchHeadersWithRetry(iterCtx, u.logger, requestURL, maxRetries, u.settings.BlockValidation.CatchupRetryBackoff, maxHeaderBytes)
 		iterCancel() // Clean up the iteration context
+		if err == nil {
+			headerRequestTime += time.Since(requestStart)
+			headerRequestCount++
+		}
 		if err != nil {
 			// Check if it's specifically a context deadline exceeded from the iteration timeout
 			// This indicates the peer is too slow to respond within our timeout
@@ -337,7 +361,7 @@ func (u *Server) catchupGetBlockHeaders(ctx context.Context, blockUpTo *model.Bl
 		}
 
 		// Parse headers
-		blockHeaders, parseErr := catchup.ParseBlockHeaders(blockHeadersBytes)
+		blockHeaders, parseErr := catchup.ParseBlockHeaders(blockHeadersBytes, u.settings.ChainCfgParams)
 		if parseErr != nil {
 			u.logger.Errorf("[catchup][%s] iteration %d: header parse error: %v", chainTipHash.String(), iteration, parseErr)
 
@@ -381,6 +405,20 @@ func (u *Server) catchupGetBlockHeaders(ctx context.Context, blockUpTo *model.Bl
 		}
 
 		u.logger.Infof("[catchup][%s] iteration %d: received %d headers from peer", chainTipHash.String(), iteration, len(blockHeaders))
+
+		// A window that ends at a checkpoint is counted from our locator height, so it reaches the
+		// checkpoint only when the peer starts at our locator's first entry. A peer that starts
+		// anywhere else (on a fork, or below or above that entry on our own chain) could stop short
+		// of it on every retry, so it gets at least the setting's window. The netted route keeps
+		// the checkpoint window, as before: it refuses a window without a verified checkpoint.
+		if iteration == 1 && windowEndsAtCheckpoint {
+			startsAtLocator = blockHeaders[0].Hash().IsEqual(locatorHashes[0])
+
+			if !startsAtLocator && !model.NettedRouteAt(u.settings, u.utxoStore, bestBlockMeta.Height+1) {
+				windowEndsAtCheckpoint = false
+				maxAccumulatedHeaders = max(maxAccumulatedHeaders, u.settings.BlockValidation.CatchupMaxAccumulatedHeaders)
+			}
+		}
 
 		// Validate headers batch (checkpoint validation) and proof of work
 		if err = u.validateBatchHeaders(ctx, blockHeaders); err != nil {
@@ -451,7 +489,11 @@ func (u *Server) catchupGetBlockHeaders(ctx context.Context, blockUpTo *model.Bl
 					allCatchupHeaders = append(allCatchupHeaders, headersToAppend...)
 					totalHeadersFetched += len(headersToAppend)
 				}
+				stoppedOnCap = true
 				stopReason = fmt.Sprintf("Memory limit reached (%d headers)", maxAccumulatedHeaders)
+				if windowEndsAtCheckpoint && startsAtLocator {
+					stopReason = fmt.Sprintf("Reached the next checkpoint (%d headers)", maxAccumulatedHeaders)
+				}
 				break
 			}
 
@@ -495,16 +537,35 @@ func (u *Server) catchupGetBlockHeaders(ctx context.Context, blockUpTo *model.Bl
 
 	// Check if we hit the iteration limit
 	if iteration >= maxCatchupIterations && stopReason == "" {
+		stoppedOnCap = true
 		stopReason = fmt.Sprintf("Reached maximum iterations (%d)", maxCatchupIterations)
 		u.logger.Warnf("[catchup][%s] stopped after %d iterations without reaching target", chainTipHash.String(), iteration)
+	}
+
+	// A window sized to its checkpoint that starts at our locator's first entry and holds the whole
+	// window has its last header at that checkpoint's height, whether the fetch stopped on the cap or
+	// the peer's list ended there, so it must be the checkpoint. A peer that serves another block
+	// there is refused, at any fork depth.
+	endsOnCheckpoint := windowEndsAtCheckpoint && startsAtLocator && len(allCatchupHeaders) == maxAccumulatedHeaders
+	if endsOnCheckpoint {
+		if err := checkWindowEndsOnCheckpoint(u.settings.ChainCfgParams.Checkpoints, locatorHeight, allCatchupHeaders); err != nil {
+			if circuitBreaker != nil {
+				circuitBreaker.RecordFailure()
+			}
+
+			return catchup.CreateCatchupResult(
+				allCatchupHeaders, blockUpTo.Hash(), startHash, startHeight, startTime, baseURL,
+				iteration, failedIterations, false, "Checkpoint violation",
+			), nil, err
+		}
 	}
 
 	// Credit the peer for serving headers. This is a generic interaction success
 	// (reputation), deliberately NOT a catchup success: the whole catchup records
 	// exactly one attempt (doCatchup) and one outcome, so counting this stage as a
 	// catchup success would let CatchupSuccesses exceed CatchupAttempts.
-	if totalHeadersFetched > 0 {
-		u.reportValidBlockHeaders(ctx, identifier, time.Since(startTime))
+	if totalHeadersFetched > 0 && headerRequestCount > 0 {
+		u.reportValidBlockHeaders(ctx, identifier, headerRequestTime/time.Duration(headerRequestCount))
 	}
 
 	// Set default stop reason if none was set
@@ -524,6 +585,8 @@ func (u *Server) catchupGetBlockHeaders(ctx context.Context, blockUpTo *model.Bl
 	u.logger.Infof("[catchup][%s] completed: %d headers fetched in %d iterations, reached target: %v, reason: %s", chainTipHash.String(), totalHeadersFetched, iteration, reachedTarget, stopReason)
 
 	result := catchup.CreateCatchupResultWithLocator(allCatchupHeaders, blockUpTo.Hash(), startHash, startHeight, startTime, baseURL, iteration, failedIterations, reachedTarget, stopReason, locatorHashes)
+	result.StoppedOnCap = stoppedOnCap
+	result.EndsOnCheckpoint = endsOnCheckpoint
 
 	return result, bestBlockHeader, nil
 }
@@ -618,4 +681,24 @@ func (u *Server) catchupTargetHash(ctx context.Context, blockUpTo *model.Block, 
 		u.logger.Infof("[catchup][%s] Using peer %s's actual chain tip %s instead of announced block %s", announced.String(), peerID, peerChainTip.String(), announced.String())
 		return peerChainTip
 	}
+}
+
+// checkWindowEndsOnCheckpoint checks the last of headers, a window whose first header is at
+// startHeight, against the hardcoded checkpoint at its height. It returns an invalid-response error
+// when that header is another block, and a processing error when no checkpoint is at that height.
+func checkWindowEndsOnCheckpoint(checkpoints []chaincfg.Checkpoint, startHeight uint32, headers []*model.BlockHeader) error {
+	last := headers[len(headers)-1]
+	lastHeight := startHeight + uint32(len(headers)) - 1
+
+	for _, checkpoint := range checkpoints {
+		if checkpoint.Height > 0 && uint32(checkpoint.Height) == lastHeight {
+			if last.Hash().IsEqual(checkpoint.Hash) {
+				return nil
+			}
+
+			return errors.NewNetworkInvalidResponseError("CHECKPOINT VERIFICATION FAILED: the header window ends at checkpoint height %d with hash %s, not the checkpoint's %s", lastHeight, last.Hash().String(), checkpoint.Hash.String())
+		}
+	}
+
+	return errors.NewProcessingError("the header window ends at height %d, where there is no hardcoded checkpoint", lastHeight)
 }

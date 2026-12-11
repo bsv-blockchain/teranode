@@ -2,13 +2,16 @@ package subtreevalidation
 
 import (
 	"context"
+	"fmt"
 	"maps"
 	"math/rand/v2"
 	"net/url"
 	"regexp"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
@@ -580,30 +583,43 @@ func Test_checkCounterConflictingOnCurrentChainBatch_equivalence(t *testing.T) {
 	blockIds := map[uint32]bool{equivalenceOnChainBlockID: true}
 
 	t.Run("cached path, every record present", func(t *testing.T) {
+		var mu sync.Mutex
+
 		seen := map[verdict]int{}
 		oneWay := 0
 
-		for seed := uint64(1); seed <= seeds; seed++ {
-			ctx := context.Background()
-			store := newSQLUtxoStore(t, ctx, tSettings)
+		// each seed has its own store; the group returns once every seed has run
+		t.Run("seeds", func(t *testing.T) {
+			for seed := uint64(1); seed <= seeds; seed++ {
+				t.Run(fmt.Sprintf("seed_%d", seed), func(t *testing.T) {
+					t.Parallel()
 
-			conflicting, _ := buildRandomConflictGraph(t, ctx, store, tSettings, rand.New(rand.NewPCG(seed, 2037)), seed)
-			if len(conflicting) == 0 {
-				continue
+					ctx := context.Background()
+					store := newSQLUtxoStore(t, ctx, tSettings)
+
+					conflicting, _ := buildRandomConflictGraph(t, ctx, store, tSettings, rand.New(rand.NewPCG(seed, 2037)), seed)
+					if len(conflicting) == 0 {
+						return
+					}
+
+					s, block, cachedSubtrees := newCachedCheckServer(t, store, tSettings, conflicting, []uint32{equivalenceOnChainBlockID})
+
+					want, sawNotFound := perTxVerdict(t, ctx, s, conflicting, blockIds)
+					require.Falsef(t, sawNotFound, "seed %d: every record is present", seed)
+
+					got, differs := requireBatchMatchesPerTx(t, ctx, store, conflicting, blockIds, seed, want, s.checkCachedSubtreesAgainstCandidateChain(ctx, block, cachedSubtrees))
+
+					mu.Lock()
+					defer mu.Unlock()
+
+					if differs {
+						oneWay++
+					}
+
+					seen[got]++
+				})
 			}
-
-			s, block, cachedSubtrees := newCachedCheckServer(t, store, tSettings, conflicting, []uint32{equivalenceOnChainBlockID})
-
-			want, sawNotFound := perTxVerdict(t, ctx, s, conflicting, blockIds)
-			require.Falsef(t, sawNotFound, "seed %d: every record is present", seed)
-
-			got, differs := requireBatchMatchesPerTx(t, ctx, store, conflicting, blockIds, seed, want, s.checkCachedSubtreesAgainstCandidateChain(ctx, block, cachedSubtrees))
-			if differs {
-				oneWay++
-			}
-
-			seen[got]++
-		}
+		})
 
 		t.Logf("batched verdicts over %d seeds: %v, %d proven tx-invalid by the batch only", seeds, seen, oneWay)
 
@@ -614,42 +630,56 @@ func Test_checkCounterConflictingOnCurrentChainBatch_equivalence(t *testing.T) {
 	})
 
 	t.Run("fresh-path policy, some records missing", func(t *testing.T) {
+		var mu sync.Mutex
+
 		seen := map[verdict]int{}
 		notFoundSeeds := 0
 		oneWay := 0
 
-		for seed := uint64(1); seed <= seeds; seed++ {
-			ctx := context.Background()
-			rng := rand.New(rand.NewPCG(seed, 2038))
-			store := newSQLUtxoStore(t, ctx, tSettings)
+		// each seed has its own store; the group returns once every seed has run
+		t.Run("seeds", func(t *testing.T) {
+			for seed := uint64(1); seed <= seeds; seed++ {
+				t.Run(fmt.Sprintf("seed_%d", seed), func(t *testing.T) {
+					t.Parallel()
 
-			conflicting, stored := buildRandomConflictGraph(t, ctx, store, tSettings, rng, seed)
-			if len(conflicting) == 0 {
-				continue
+					ctx := context.Background()
+					rng := rand.New(rand.NewPCG(seed, 2038))
+					store := newSQLUtxoStore(t, ctx, tSettings)
+
+					conflicting, stored := buildRandomConflictGraph(t, ctx, store, tSettings, rng, seed)
+					if len(conflicting) == 0 {
+						return
+					}
+
+					// prune at most one record, anywhere: a conflicting tx, a parent, a
+					// counter-spender or a cone member. The graph is dense enough that more
+					// reaches nearly every check.
+					if rng.IntN(2) == 0 {
+						require.NoError(t, store.Delete(ctx, stored[rng.IntN(len(stored))].TxIDChainHash()))
+					}
+
+					s := &Server{logger: ulogger.NewErrorTestLogger(t), settings: tSettings, utxoStore: store}
+
+					want, sawNotFound := perTxVerdict(t, ctx, s, conflicting, blockIds)
+
+					_, err := s.checkCounterConflictingOnCurrentChainBatch(ctx, conflicting, blockIds, failOnMissingRecords)
+					got, differs := requireBatchMatchesPerTx(t, ctx, store, conflicting, blockIds, seed, want, err)
+
+					mu.Lock()
+					defer mu.Unlock()
+
+					if sawNotFound {
+						notFoundSeeds++
+					}
+
+					if differs {
+						oneWay++
+					}
+
+					seen[got]++
+				})
 			}
-
-			// prune at most one record, anywhere: a conflicting tx, a parent, a
-			// counter-spender or a cone member. The graph is dense enough that more
-			// reaches nearly every check.
-			if rng.IntN(2) == 0 {
-				require.NoError(t, store.Delete(ctx, stored[rng.IntN(len(stored))].TxIDChainHash()))
-			}
-
-			s := &Server{logger: ulogger.NewErrorTestLogger(t), settings: tSettings, utxoStore: store}
-
-			want, sawNotFound := perTxVerdict(t, ctx, s, conflicting, blockIds)
-			if sawNotFound {
-				notFoundSeeds++
-			}
-
-			_, err := s.checkCounterConflictingOnCurrentChainBatch(ctx, conflicting, blockIds, failOnMissingRecords)
-			got, differs := requireBatchMatchesPerTx(t, ctx, store, conflicting, blockIds, seed, want, err)
-			if differs {
-				oneWay++
-			}
-
-			seen[got]++
-		}
+		})
 
 		t.Logf("batched verdicts over %d seeds: %v, %d with a per-tx ErrTxNotFound, %d proven tx-invalid by the batch only", seeds, seen, notFoundSeeds, oneWay)
 
@@ -1035,5 +1065,117 @@ func Test_checkCounterConflictingOnCurrentChainBatch_namesTheConflict(t *testing
 		require.ErrorIs(t, err, errors.ErrTxInvalid)
 		require.Contains(t, err.Error(), counterChild.TxIDChainHash().String())
 		require.NotContains(t, err.Error(), chain[0].String())
+	})
+}
+
+// inpointlessRecordStore wraps a real utxo.Store and hands back the records in
+// stripped the way the utxoset store does below the checkpoint: no stored
+// inpoints, and with noBody no transaction body either.
+type inpointlessRecordStore struct {
+	utxo.Store
+	stripped map[chainhash.Hash]struct{}
+	noBody   bool
+}
+
+func (s *inpointlessRecordStore) Get(ctx context.Context, hash *chainhash.Hash, f ...fields.FieldName) (*meta.Data, error) {
+	txMeta, err := s.Store.Get(ctx, hash, f...)
+	if err != nil || txMeta == nil {
+		return txMeta, err
+	}
+
+	if _, ok := s.stripped[*hash]; ok {
+		txMeta.TxInpoints = subtreepkg.TxInpoints{}
+
+		if s.noBody {
+			txMeta.Tx = nil
+		}
+	}
+
+	return txMeta, nil
+}
+
+// bodyBarrierStore is an inpointlessRecordStore whose body reads (fields.Tx alone)
+// each wait until want of them are in flight, or fail after a few seconds.
+type bodyBarrierStore struct {
+	inpointlessRecordStore
+	want      int32
+	bodyReads atomic.Int32
+	arrived   chan struct{}
+}
+
+func (s *bodyBarrierStore) Get(ctx context.Context, hash *chainhash.Hash, f ...fields.FieldName) (*meta.Data, error) {
+	if len(f) == 1 && f[0] == fields.Tx {
+		if s.bodyReads.Add(1) == s.want {
+			close(s.arrived)
+		}
+
+		select {
+		case <-s.arrived:
+		case <-time.After(3 * time.Second):
+			return nil, errors.NewStorageError("body read %s waited alone: bodies are read one by one", hash.String())
+		}
+	}
+
+	return s.inpointlessRecordStore.Get(ctx, hash, f...)
+}
+
+// Test_checkCounterConflictingOnCurrentChainBatch_recordWithoutInpoints pins the
+// batch to utxo.GetCounterConflictingTxHashes's reading of a record that stores
+// no inpoints: what it spends comes from its body, and a record carrying neither
+// is a processing error. Reading the empty inpoints as "spends nothing" finds no
+// counter-spender, so a block whose conflicting transaction lost to a mined
+// counter-spender would pass.
+func Test_checkCounterConflictingOnCurrentChainBatch_recordWithoutInpoints(t *testing.T) {
+	ctx := context.Background()
+	tSettings := test.CreateBaseTestSettings(t)
+	mined := utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 77, BlockHeight: 100})
+
+	t.Run("counter-spenders come from the body", func(t *testing.T) {
+		sqlStore := newSQLUtxoStore(t, ctx, tSettings)
+		counter, chain := buildConflictingChain(t, ctx, sqlStore, 1, false, mined)
+
+		store := &inpointlessRecordStore{Store: sqlStore, stripped: map[chainhash.Hash]struct{}{chain[0]: {}}}
+		s := &Server{logger: ulogger.NewErrorTestLogger(t), settings: tSettings, utxoStore: store}
+
+		_, err := s.checkCounterConflictingOnCurrentChainBatch(ctx, chain, map[uint32]bool{77: true}, failOnMissingRecords)
+		require.ErrorIs(t, err, errors.ErrTxInvalid)
+		require.Contains(t, err.Error(), counter.TxIDChainHash().String())
+	})
+
+	// Every body is read in one concurrent pass. The store holds each body read
+	// until all of them have arrived, so a serial read per record times out and the
+	// check fails with a storage error instead of the tx-invalid verdict.
+	t.Run("bodies are read together, not one by one", func(t *testing.T) {
+		sqlStore := newSQLUtxoStore(t, ctx, tSettings)
+		counter, chain := buildConflictingChain(t, ctx, sqlStore, 3, false, mined)
+
+		stripped := make(map[chainhash.Hash]struct{}, len(chain))
+		for _, h := range chain {
+			stripped[h] = struct{}{}
+		}
+
+		store := &bodyBarrierStore{
+			inpointlessRecordStore: inpointlessRecordStore{Store: sqlStore, stripped: stripped},
+			want:                   int32(len(chain)), //nolint:gosec // a test chain length fits
+			arrived:                make(chan struct{}),
+		}
+		s := &Server{logger: ulogger.NewErrorTestLogger(t), settings: tSettings, utxoStore: store}
+
+		_, err := s.checkCounterConflictingOnCurrentChainBatch(ctx, chain, map[uint32]bool{77: true}, failOnMissingRecords)
+		require.ErrorIs(t, err, errors.ErrTxInvalid)
+		require.Contains(t, err.Error(), counter.TxIDChainHash().String())
+		require.Equal(t, int32(len(chain)), store.bodyReads.Load(), "one body read per record") //nolint:gosec // a test chain length fits
+	})
+
+	t.Run("neither inpoints nor body is a storage error", func(t *testing.T) {
+		sqlStore := newSQLUtxoStore(t, ctx, tSettings)
+		_, chain := buildConflictingChain(t, ctx, sqlStore, 1, false, mined)
+
+		store := &inpointlessRecordStore{Store: sqlStore, stripped: map[chainhash.Hash]struct{}{chain[0]: {}}, noBody: true}
+		s := &Server{logger: ulogger.NewErrorTestLogger(t), settings: tSettings, utxoStore: store}
+
+		_, err := s.checkCounterConflictingOnCurrentChainBatch(ctx, chain, map[uint32]bool{77: true}, failOnMissingRecords)
+		require.ErrorIs(t, err, errors.ErrStorageError)
+		require.NotErrorIs(t, err, errors.ErrTxInvalid)
 	})
 }

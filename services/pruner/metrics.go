@@ -11,6 +11,8 @@ var (
 	prunerDuration *prometheus.HistogramVec
 	prunerSkipped  *prometheus.CounterVec
 	prunerErrors   *prometheus.CounterVec
+	// prunerLaneFloors counts lanes by what the lane floor writer did with their floor
+	prunerLaneFloors *prometheus.CounterVec
 
 	// Pruner operation metrics
 	prunerUpdatingParents  prometheus.Counter
@@ -29,6 +31,20 @@ var (
 	blobDeletionErrorsTotal     *prometheus.CounterVec
 	blobDeletionDurationSeconds *prometheus.HistogramVec
 	blobDeletionPendingGauge    prometheus.Gauge
+
+	// Stamp worker metrics. Section 12 of the block-facts design names each one.
+	stampDrains           *prometheus.CounterVec // by outcome
+	stampWakesSkipped     *prometheus.CounterVec // by reason
+	stampAncestryRejected *prometheus.CounterVec // by the check that failed
+	stampDrainsAbandoned  prometheus.Counter
+	stampStaleAnchorHints prometheus.Counter
+	stampTimerDrains      prometheus.Counter
+	stampResidualLag      prometheus.Gauge
+	stampDrainStarted     prometheus.Gauge
+	stampCompleteFloor    prometheus.Gauge
+	stampWindowsPerDrain  prometheus.Histogram
+	stampPagesPerDrain    prometheus.Histogram
+	stampDrainDuration    prometheus.Histogram
 
 	prometheusMetricsInitOnce sync.Once
 )
@@ -76,6 +92,16 @@ func _initPrometheusMetrics() {
 			Help:      "Total number of pruner errors",
 		},
 		[]string{"operation"}, // "preserve_parents", "expire_preservations", "dah_pruner"
+	)
+
+	prunerLaneFloors = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "pruner",
+			Name:      "lane_floors_total",
+			Help:      "Lanes the lane floor writer computed a floor for, by outcome: moved, unchanged (stored again at the new anchor), or refused (no floor could be made)",
+		},
+		[]string{"outcome"},
 	)
 
 	prunerUpdatingParents = promauto.NewCounter(
@@ -157,8 +183,8 @@ func _initPrometheusMetrics() {
 		prometheus.CounterOpts{
 			Namespace: "teranode",
 			Subsystem: "pruner",
-			Name:      "blob_deletion_not_found_total",
-			Help:      "Total blob deletions where the file was already absent from disk (idempotent success). A sustained high rate may indicate a volume mount misconfiguration.",
+			Name:      "blob_deletion_not_found_best_effort_total",
+			Help:      "Best-effort count of missing-file deletions whose batch completion response reached the pruner. A committed deletion may be missed if its response is lost. A sustained high rate may indicate a volume mount misconfiguration.",
 		},
 		[]string{"store_id"},
 	)
@@ -190,6 +216,106 @@ func _initPrometheusMetrics() {
 			Subsystem: "pruner",
 			Name:      "blob_deletion_pending",
 			Help:      "Number of pending deletions in queue",
+		},
+	)
+
+	stampDrains = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "pruner_stamp_drains_total",
+			Help: "Stamp drains run by the pruner's stamp worker, by how each one ended",
+		},
+		[]string{"outcome"}, // completed, nothing_stampable, abandoned, ancestry_rejected, error
+	)
+
+	stampWakesSkipped = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "pruner_stamp_wakes_skipped_total",
+			Help: "Stamp worker wakes that ran no drain, by reason",
+		},
+		[]string{"reason"}, // no_chain_client, lock_held, below_min_height, catchup_mode, fsm_error, block_assembly_timeout
+	)
+
+	stampAncestryRejected = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Name: "pruner_stamp_ancestry_rejected_total",
+			Help: "Chain answers the stamp worker could not prove, by the check that failed",
+		},
+		[]string{"check"},
+	)
+
+	stampDrainsAbandoned = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Name: "pruner_stamp_drains_abandoned_total",
+			Help: "Stamp drains abandoned mid-drain because the best chain switched branches",
+		},
+	)
+
+	stampStaleAnchorHints = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Name: "pruner_stamp_stale_anchor_hints_total",
+			Help: "Notifications whose block was no longer on the best chain when the drain started",
+		},
+	)
+
+	stampTimerDrains = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Name: "pruner_stamp_timer_drains_total",
+			Help: "Stamp drains started by the retry timer rather than a notification; healthy value at the tip is zero",
+		},
+	)
+
+	stampResidualLag = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Name: "pruner_stamp_residual_lag_windows",
+			Help: "Partitions stampable at the live tip with no completion record, read as the last drain exited",
+		},
+	)
+
+	stampDrainStarted = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Name: "pruner_stamp_drain_started_seconds",
+			Help: "Unix time the drain in progress started, or zero when no drain is open",
+		},
+	)
+
+	stampCompleteFloor = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Name: "pruner_stamp_complete_floor_height",
+			Help: "First height the stamp has not completed, from the last successful read as a drain exited (0 until the first); the tip less this is how far the stamp trails",
+		},
+	)
+
+	stampWindowsPerDrain = promauto.NewHistogram(
+		prometheus.HistogramOpts{
+			Name:    "pruner_stamp_windows_per_drain",
+			Help:    "Partitions completed by one drain",
+			Buckets: prometheus.ExponentialBuckets(1, 2, 8), // 1 to 128
+		},
+	)
+
+	stampPagesPerDrain = promauto.NewHistogram(
+		prometheus.HistogramOpts{
+			Name:    "pruner_stamp_pages_per_drain",
+			Help:    "Pages committed by one drain",
+			Buckets: prometheus.ExponentialBuckets(1, 4, 8), // 1 to 16384
+		},
+	)
+
+	// Every outcome and skip reason is exported at zero from the start, so the first one after a
+	// restart shows in increase() rather than being born at one, provided a scrape saw the zero.
+	for _, outcome := range []string{"completed", "nothing_stampable", "abandoned", "ancestry_rejected", "error"} {
+		stampDrains.WithLabelValues(outcome)
+	}
+
+	for _, reason := range []string{"no_chain_client", "lock_held", "below_min_height", "catchup_mode", "fsm_error", "block_assembly_timeout"} {
+		stampWakesSkipped.WithLabelValues(reason)
+	}
+
+	stampDrainDuration = promauto.NewHistogram(
+		prometheus.HistogramOpts{
+			Name:    "pruner_stamp_drain_seconds",
+			Help:    "Wall time of one drain, open to close",
+			Buckets: prometheus.ExponentialBuckets(0.1, 2, 14), // 0.1s to ~14 minutes
 		},
 	)
 }

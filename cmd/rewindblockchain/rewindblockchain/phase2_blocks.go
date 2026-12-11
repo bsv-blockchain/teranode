@@ -14,11 +14,54 @@ import (
 // phase2Blocks walks deleteList tip-first, removing every block + its
 // subtree data + its transactions from the UTXO store.
 func (e *env) phase2Blocks(ctx context.Context, pf *preflightResult) error {
+	if len(pf.deleteList) > 0 {
+		if err := e.clearBlockIDReservations(ctx); err != nil {
+			return err
+		}
+	}
+
 	for _, b := range pf.deleteList {
 		if err := e.rewindOneBlock(ctx, pf, b); err != nil {
 			return errors.NewProcessingError("rewinding block %s (height %d)", b.hash.String(), b.height, err)
 		}
 	}
+	return nil
+}
+
+// blockIDReservationClearer is the store method clearBlockIDReservations needs.
+// It is asserted rather than added to blockchain.Store, because only the SQL store
+// keeps reservations.
+type blockIDReservationClearer interface {
+	ClearBlockIDReservations(ctx context.Context) (int64, error)
+}
+
+// clearBlockIDReservations deletes every durable block-id reservation before the
+// first block is deleted. A deleted block that is stored again gets a new, higher
+// id, while a child reserved before the rewind would keep its older, lower id and
+// land below its parent, which StoreBlock refuses. Clearing first means a run that
+// fails part-way never leaves deleted blocks beside surviving reservations. There
+// is no transaction to share: each DeleteBlock is its own store call.
+//
+// A block whose transactions were already stamped with a cleared reservation gets
+// a fresh id when it is validated again, which leaves the old id with no blocks
+// row, as any dropped reservation does.
+func (e *env) clearBlockIDReservations(ctx context.Context) error {
+	clearer, ok := e.blockchainStore.(blockIDReservationClearer)
+	if !ok {
+		return errors.NewStorageError("blockchain store %T cannot clear block id reservations", e.blockchainStore)
+	}
+
+	if e.opts.ForceNotIdle {
+		e.logger.Warnf("--force-not-idle was given: a running node keeps block id reservations in memory too, and this tool cannot clear those; restart the node after the rewind so it does not hand out an id reserved before it")
+	}
+
+	cleared, err := clearer.ClearBlockIDReservations(ctx)
+	if err != nil {
+		return err
+	}
+
+	e.logger.Infof("cleared %d block id reservations before deleting blocks", cleared)
+
 	return nil
 }
 
@@ -35,29 +78,11 @@ func (e *env) rewindOneBlock(ctx context.Context, pf *preflightResult, bl blockT
 
 	collector := newRemovalCollector()
 
-	// Iterate subtrees in REVERSE, nodes in REVERSE. Skip the coinbase
-	// placeholder at subtree 0 index 0 (handled separately via block.CoinbaseTx).
-	for si := len(subtrees) - 1; si >= 0; si-- {
-		st := subtrees[si]
-		if st == nil {
-			continue
-		}
-
-		for ni := len(st.Nodes) - 1; ni >= 0; ni-- {
-			node := st.Nodes[ni]
-
-			if si == 0 && ni == 0 {
-				continue
-			}
-			if node.Hash.Equal(subtree.CoinbasePlaceholderHashValue) {
-				continue
-			}
-
-			hash := node.Hash
-			if _, err = e.deleteTxWithParents(ctx, &hash, pf, collector); err != nil {
-				return err
-			}
-		}
+	if err = forEachBlockTx(subtrees, func(hash *chainhash.Hash) error {
+		_, delErr := e.deleteTxWithParents(ctx, hash, pf, collector)
+		return delErr
+	}); err != nil {
+		return err
 	}
 
 	if block.CoinbaseTx != nil {
@@ -78,6 +103,36 @@ func (e *env) rewindOneBlock(ctx context.Context, pf *preflightResult, bl blockT
 		return errors.NewStorageError("DeleteBlock", err)
 	}
 	e.stats.BlocksDeleted++
+
+	return nil
+}
+
+// forEachBlockTx calls fn for every transaction of a block's subtrees except the coinbase, in the
+// order rewindOneBlock deletes them: subtrees in reverse, nodes in reverse. The coinbase placeholder
+// at subtree 0 index 0 is skipped; the coinbase itself is handled through block.CoinbaseTx.
+func forEachBlockTx(subtrees []*subtree.Subtree, fn func(hash *chainhash.Hash) error) error {
+	for si := len(subtrees) - 1; si >= 0; si-- {
+		st := subtrees[si]
+		if st == nil {
+			continue
+		}
+
+		for ni := len(st.Nodes) - 1; ni >= 0; ni-- {
+			node := st.Nodes[ni]
+
+			if si == 0 && ni == 0 {
+				continue
+			}
+			if node.Hash.Equal(subtree.CoinbasePlaceholderHashValue) {
+				continue
+			}
+
+			hash := node.Hash
+			if err := fn(&hash); err != nil {
+				return err
+			}
+		}
+	}
 
 	return nil
 }
@@ -143,6 +198,7 @@ func (e *env) deleteSubtreeBlobs(ctx context.Context, pf *preflightResult, subtr
 			fileformat.FileTypeSubtreeMeta,
 			fileformat.FileTypeSubtreeToCheck,
 			fileformat.FileTypeSubtreeConflicting,
+			fileformat.FileTypeSubtreeLaneBitmaps,
 		} {
 			if delErr := e.subtreeStore.Del(ctx, sh[:], ft); delErr != nil {
 				// Best effort — tolerate NotFound per file type.

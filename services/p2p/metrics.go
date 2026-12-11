@@ -18,7 +18,14 @@ var (
 	prometheusP2PWebsocketNotificationsDropped *prometheus.CounterVec
 	prometheusP2PWebsocketClientsEvicted       prometheus.Counter
 	prometheusP2PGossipKafkaPublishDropped     *prometheus.CounterVec
+	prometheusP2PRejectedTxPublishSuppressed   *prometheus.CounterVec
 	prometheusP2PHTTPRateLimited               prometheus.Counter
+
+	// prometheusP2PBlockchainNotificationsDropped counts blockchain
+	// notifications the p2p listener lost: dropped on a full worker queue
+	// (reason=queue_full) or failed on the announcement worker after its
+	// notificationProcessTimeout deadline had passed (reason=timeout).
+	prometheusP2PBlockchainNotificationsDropped *prometheus.CounterVec
 
 	// prometheusP2PConnectedPeers tracks the number of peers currently connected
 	// to this node over the libp2p network.
@@ -75,6 +82,16 @@ func _initPrometheusMetrics() {
 		[]string{"type"},
 	)
 
+	prometheusP2PBlockchainNotificationsDropped = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "p2p",
+			Name:      "blockchain_notifications_dropped_total",
+			Help:      "Number of blockchain notifications the p2p listener lost, by queue, notification type and reason (queue_full: the worker queue was full; timeout: the announcement failed after its per-notification bound passed)",
+		},
+		[]string{"queue", "type", "reason"},
+	)
+
 	prometheusP2PGossipKafkaPublishDropped = promauto.NewCounterVec(
 		prometheus.CounterOpts{
 			Namespace: "teranode",
@@ -83,6 +100,16 @@ func _initPrometheusMetrics() {
 			Help:      "Number of gossip announcements dropped because the Kafka producer's publish channel was full, by topic",
 		},
 		[]string{"topic"},
+	)
+
+	prometheusP2PRejectedTxPublishSuppressed = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "p2p",
+			Name:      "rejected_tx_publish_suppressed_total",
+			Help:      "Number of internally rejected transactions not re-broadcast on the rejected_tx gossip topic, by reason (rate_limited = egress token bucket exhausted, duplicate = txid still inside its dedup period after an earlier re-broadcast: about two 15s publish windows under sustained repeats, or the effective p2p_seen_hash_ttl (never below 15s) when that is 30s or less)",
+		},
+		[]string{"reason"},
 	)
 
 	prometheusP2PWebsocketClientsEvicted = promauto.NewCounter(
@@ -167,6 +194,20 @@ func notificationDropped(notificationType string) {
 	prometheusP2PWebsocketNotificationsDropped.WithLabelValues(notificationType).Inc()
 }
 
+// Reasons a blockchain notification is lost, the reason label of
+// teranode_p2p_blockchain_notifications_dropped_total.
+const (
+	dropReasonQueueFull = "queue_full"
+	dropReasonTimeout   = "timeout"
+)
+
+// blockchainNotificationDropped records a blockchain notification lost on the
+// named worker queue, for the given reason.
+func blockchainNotificationDropped(queue, notificationType, reason string) {
+	initPrometheusMetrics()
+	prometheusP2PBlockchainNotificationsDropped.WithLabelValues(queue, notificationType, reason).Inc()
+}
+
 // gossipPublishDropped records a gossip announcement dropped by TryPublish
 // under producer backpressure. A counter rather than a warn log: a backlogged
 // broker is exactly the state a replay flood produces, and one log line per
@@ -174,4 +215,13 @@ func notificationDropped(notificationType string) {
 func gossipPublishDropped(topic string) {
 	initPrometheusMetrics()
 	prometheusP2PGossipKafkaPublishDropped.WithLabelValues(topic).Inc()
+}
+
+// rejectedTxPublishSuppressed records an internally rejected transaction whose
+// re-broadcast the egress gate dropped. A counter rather than a warn log for
+// the same reason as gossipPublishDropped: the flood that trips the gate is
+// exactly when one log line per drop would bury the log.
+func rejectedTxPublishSuppressed(reason string) {
+	initPrometheusMetrics()
+	prometheusP2PRejectedTxPublishSuppressed.WithLabelValues(reason).Inc()
 }

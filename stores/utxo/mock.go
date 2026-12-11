@@ -13,6 +13,7 @@ import (
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
+	"github.com/bsv-blockchain/teranode/stores/utxo/pruner"
 	"github.com/stretchr/testify/mock"
 )
 
@@ -252,6 +253,15 @@ func (m *MockUtxostore) GetConflictingTxIterator() (UnminedTxIterator, error) {
 	return args.Get(0).(UnminedTxIterator), args.Error(1)
 }
 
+// ConflictingTxHashes mocks the index-backed lookup of conflicting transactions.
+func (m *MockUtxostore) ConflictingTxHashes(ctx context.Context) ([]chainhash.Hash, bool, error) {
+	args := m.Called(ctx)
+	if args.Get(0) == nil {
+		return nil, args.Bool(1), args.Error(2)
+	}
+	return args.Get(0).([]chainhash.Hash), args.Bool(1), args.Error(2)
+}
+
 // RemoveFromConflictingChildren mocks batched removal of conflicting-child entries.
 func (m *MockUtxostore) RemoveFromConflictingChildren(ctx context.Context, removals []ConflictingChildRemoval) error {
 	args := m.Called(ctx, removals)
@@ -295,12 +305,18 @@ func (m *MockUtxostore) SpendAndCreateMulti(ctx context.Context, txs []*bt.Tx, b
 	return args.Get(0).([]SpendAndCreateMultiResult), args.Error(1)
 }
 
-// ParentOutputsForValidation mocks the read of parent outputs for validation.
+// ParentOutputsForValidation mocks the read of parent outputs for validation. The
+// first return value may be a func([]Outpoint) []ParentOutput, which then answers
+// each call from the outpoints it was given.
 func (m *MockUtxostore) ParentOutputsForValidation(ctx context.Context, outpoints []Outpoint, opts ...ParentOutputOption) ([]ParentOutput, error) {
 	args := m.Called(ctx, outpoints)
 
 	if args.Get(0) == nil {
 		return nil, args.Error(1)
+	}
+
+	if answer, ok := args.Get(0).(func([]Outpoint) []ParentOutput); ok {
+		return answer(outpoints), args.Error(1)
 	}
 
 	return args.Get(0).([]ParentOutput), args.Error(1)
@@ -464,6 +480,13 @@ func (m *MockUtxostore) GetBlockState() BlockState {
 	return args.Get(0).(BlockState)
 }
 
+// Stamper returns pruner.NoStamp without consulting the mock's expectations: the mock stands in
+// for a store with nothing to stamp, and every test that holds one would otherwise have to set up
+// a call it never cares about.
+func (m *MockUtxostore) Stamper() pruner.Stamper {
+	return pruner.NoStamp
+}
+
 // QueryOldUnminedTransactions mocks the querying of old unmined transactions before a cutoff height.
 // Returns the configured mock response for old unmined transaction queries.
 func (m *MockUtxostore) QueryOldUnminedTransactions(ctx context.Context, cutoffBlockHeight uint32) ([]chainhash.Hash, error) {
@@ -534,6 +557,16 @@ func (m *MockConsistencyScanIterator) Err() error {
 func (m *MockConsistencyScanIterator) Close() error {
 	args := m.Called()
 	return args.Error(0)
+}
+
+// SpendsMadeBy mocks the lookup of the coins a transaction consumed.
+func (m *MockUtxostore) SpendsMadeBy(ctx context.Context, txHash chainhash.Hash) ([]*Spend, error) {
+	args := m.Called(ctx, txHash)
+	if args.Get(0) == nil {
+		return nil, args.Error(1)
+	}
+
+	return args.Get(0).([]*Spend), args.Error(1)
 }
 
 // expects reports whether the test set an expectation for method.

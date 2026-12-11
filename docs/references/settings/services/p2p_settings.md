@@ -37,6 +37,21 @@
 | EnablePeerScoring | bool | true | p2p_enable_peer_scoring | **CRITICAL** - GossipSub peer scoring (Sybil mesh protection); static/bootstrap peers exempt |
 | EnablePeerExchange | bool | true | p2p_enable_peer_exchange | GossipSub peer exchange (PX); requires EnablePeerScoring (startup error otherwise); inbound PX records currently refused |
 | PeerScoreIPColocationThreshold | int | 10 | p2p_peer_score_ip_colocation_threshold | Peers allowed per exact IP before the colocation penalty applies |
+| MaxConnections | int | 0 | p2p_max_connections | Connection manager high water mark; 0 keeps the library default (35) |
+| MinConnections | int | 0 | p2p_min_connections | Connection manager low water mark; 0 keeps the library default (25) |
+| ConnectionGracePeriod | time.Duration | 0s | p2p_connection_grace_period | How long new connections are protected from pruning; 0 keeps the library default (20s) |
+| RcmgrConns | int | 0 | p2p_rcmgr_conns | Resource manager system-wide connection cap; 0 keeps the auto-scaled default |
+| RcmgrConnsInbound | int | 0 | p2p_rcmgr_conns_inbound | Resource manager system-wide inbound connection cap; 0 keeps the auto-scaled default |
+| RcmgrConnsOutbound | int | 0 | p2p_rcmgr_conns_outbound | Resource manager system-wide outbound connection cap; 0 keeps the auto-scaled default |
+| RcmgrStreams | int | 0 | p2p_rcmgr_streams | Resource manager system-wide stream cap; 0 keeps the auto-scaled default |
+| RcmgrStreamsInbound | int | 0 | p2p_rcmgr_streams_inbound | Resource manager system-wide inbound stream cap; 0 keeps the auto-scaled default |
+| RcmgrStreamsOutbound | int | 0 | p2p_rcmgr_streams_outbound | Resource manager system-wide outbound stream cap; 0 keeps the auto-scaled default |
+| RcmgrFD | int | 0 | p2p_rcmgr_fd | Resource manager file-descriptor cap for connections; 0 keeps the auto-scaled default |
+| RcmgrPeerConns | int | 0 | p2p_rcmgr_peer_conns | Connections to or from any single peer; 0 keeps the default |
+| RcmgrPeerConnsInbound | int | 0 | p2p_rcmgr_peer_conns_inbound | Inbound connections from any single peer; 0 keeps the default |
+| RcmgrPeerStreamsInbound | int | 0 | p2p_rcmgr_peer_streams_inbound | Inbound streams from any single peer; 0 keeps the default |
+| RcmgrIPv4SubnetLimits | []string | (empty) | p2p_rcmgr_ipv4_subnet_limits | Per-IPv4-subnet connection caps as pipe-separated `prefix:conns` entries (e.g. `32:8\|24:32`); empty keeps the default of 8 per address |
+| RcmgrIPv6SubnetLimits | []string | (empty) | p2p_rcmgr_ipv6_subnet_limits | Per-IPv6-subnet connection caps as pipe-separated `prefix:conns` entries (e.g. `56:8\|48:64`); empty keeps the defaults of 8 per /56 and 64 per /48 |
 | SyncCoordinatorPeriodicEvaluationInterval | time.Duration | 30s | p2p_sync_coordinator_periodic_evaluation_interval | Sync coordinator evaluation interval |
 | HealthCheckEnabled | bool | true | p2p_health_check_enabled | Enable HTTP availability checking during peer selection |
 | PeerMapMaxSize | int | 10000 | p2p_peer_map_max_size | Maximum entries in peer maps |
@@ -45,6 +60,8 @@
 | SeenHashMaxSize | int | 10000 | p2p_seen_hash_max_size | Maximum entries in each per-topic seen-hash announcement dedup cache |
 | SeenHashTTL | time.Duration | 2m | p2p_seen_hash_ttl | Accounting window for the seen-hash announcement dedup |
 | SeenHashMaxPublishers | int | 3 | p2p_seen_hash_max_publishers | Distinct announcers of one hash forwarded to Kafka per publish window |
+| RejectedTxPublishRate | int | 10 | p2p_rejected_tx_publish_rate | Steady-state re-broadcasts per second of internally rejected transactions on the rejected_tx gossip topic (0 or negative selects the default; no unlimited mode) |
+| RejectedTxPublishBurst | int | 100 | p2p_rejected_tx_publish_burst | Back-to-back rejected-tx re-broadcasts allowed before the steady-state rate applies (0 or negative selects the default) |
 | PeerRegistryBatchInterval | time.Duration | 1s | p2p_peer_registry_batch_interval | Flush interval for batched peer-registry updates from gossip handlers |
 | GossipHandlerConcurrency | int | 4 | p2p_gossip_handler_concurrency | Concurrent gossip handler workers per pubsub topic |
 | WebSocketMaxConnections | int | 1000 | p2p_websocket_max_connections | Maximum concurrent /p2p-ws websocket connections (0 disables the cap) |
@@ -80,6 +97,17 @@
 - `PeerScoreIPColocationThreshold` tunes the local penalty without disabling scoring (lower it on networks with no legitimately colocated operators).
 - With `AllowPrivateIPs` true, loopback, RFC1918, RFC6598, link-local, and IPv6 ULA ranges are whitelisted from the colocation penalty, so local/test multi-node clusters are unaffected.
 - `EnablePeerExchange` (default true) controls emitting PX records in PRUNE messages, and **requires** `EnablePeerScoring` (gossipsub v1.1 pairs PX with scoring) - the service refuses to start with PX on and scoring off. Inbound PX records are currently refused regardless (`AcceptPXThreshold` is set above the maximum attainable score): penalty-only scoring caps every score at 0, so accepting 0-scored records would let an attacker get itself dialed, and dialed peers register as outbound - bypassing gossipsub's Dhi graft refusal and Dout quota. This will be relaxed when positive (per-topic delivery) scoring exists.
+
+### Connection Limits
+
+All connection-limit settings default to 0 (or empty), which keeps the library default; a node that sets none of them runs with exactly the limits it had before they existed. Leave them unset unless you have a reason to change them.
+
+- `MaxConnections` / `MinConnections` / `ConnectionGracePeriod` configure the libp2p connection manager and govern how many peers the node keeps: above the high water mark it prunes low-value connections (DHT routing peers first; topic mesh, static and bootstrap peers are protected) down to the low water mark. The library defaults are 35, 25 and 20s. Each watermark defaults on its own, so moving one past the other's default (e.g. `MaxConnections` below 25) requires setting both, or the service refuses to start.
+- The `Rcmgr*` settings override the libp2p resource manager, which enforces hard caps on connections, streams and file descriptors. Its defaults are auto-scaled to host memory and the process file-descriptor limit; the effective system limits are logged at startup (`Resource manager system limits: conns=... inbound=... fd=...`) and exported as the `libp2p_rcmgr_*` metrics.
+- An inbound or outbound limit must not exceed its total, whether the total is set or auto-scaled. Raising `RcmgrConnsInbound` above the auto-scaled total needs `RcmgrConns` set too; otherwise the P2P service fails to start with an error saying so. `RcmgrConns` must not be below `MaxConnections`.
+- `RcmgrIPv4SubnetLimits` / `RcmgrIPv6SubnetLimits` take pipe-separated `<prefix length>:<connections>` entries matched against the source address. A non-empty list replaces the default for that address family as a whole, so list every prefix you want limited. Loopback is never limited. A malformed entry fails startup with an error naming the setting.
+
+**Bootstrap and DHT server nodes** (`p2p_dht_mode=server`) take heavy inbound churn and can exhaust the auto-scaled inbound connection limit. Raise `RcmgrConnsInbound` (with `RcmgrConns`), and raise `RcmgrFD` with it, since every TCP connection holds a file descriptor (keep it below the process `ulimit -n`). The connection manager watermarks still govern how many peers are kept once connected.
 
 ### Peer Map Management
 
@@ -172,6 +200,22 @@ p2p_dht_mode=off
 - **Recommended for abuse-sensitive hosting providers (e.g. Hetzner, OVH)** — `server` and `client` modes connect to 100+ semi-random IPs, which these providers may flag as network scanning and answer with abuse warnings or suspension
 - The node still participates fully in block and transaction propagation via topics
 
+### Connection Limits for a Bootstrap / DHT Server Node
+
+Illustrative values only; size them to the host. Check the `Resource manager system limits` startup log line for the auto-scaled defaults before raising anything.
+
+```bash
+p2p_dht_mode=server
+# Keep more peers once connected (connection manager watermarks)
+p2p_max_connections=200
+p2p_min_connections=150
+# Accept more inbound connections; the total must cover the inbound limit
+p2p_rcmgr_conns=4096
+p2p_rcmgr_conns_inbound=3072
+# Every TCP connection holds a file descriptor; stay below ulimit -n
+p2p_rcmgr_fd=8192
+```
+
 ### Peer Registry Configuration
 
 The peer registry persists peer reputation data across restarts:
@@ -192,23 +236,35 @@ p2p_enable_mdns=false     # mDNS peer discovery
 p2p_allow_private_ips=false  # RFC1918 private networks
 ```
 
-`p2p_allow_private_ips` also governs the static SSRF check on peer-supplied DataHub URLs:
-with `true` the address checks are skipped, so an announced URL naming a private, loopback or
-link-local address is accepted into the peer registry. The URL must still be a clean base URL
-(http or https, no credentials, query or fragment) either way, because fetch paths are joined
-onto it.
+`p2p_allow_private_ips` also governs the static SSRF check on peer-supplied DataHub URLs.
+With `false` (the default) a literal-IP URL is rejected if it is not a global unicast address,
+or if it falls in one of an enumerated list of special-purpose blocks: loopback, RFC1918
+private, RFC6598 shared address space (100.64.0.0/10, carrier NAT and Tailscale-style
+overlays), link-local, multicast, broadcast, unspecified, benchmarking, documentation and
+reserved ranges, the IPv6 transition ranges that embed an IPv4 address, and the IPv6
+site-local (fec0::/10), ORCHID and SRv6 SID ranges. The list is a denylist, not a rule: a
+special-purpose block it does not name is accepted. A rejected URL is not merely ignored: the
+announcing peer is charged a protocol violation, so a node that keeps advertising such an
+address is banned by its peers after a few announcements. With `true` the address checks are
+skipped, so an announced URL naming any such address is accepted into the peer registry. The
+URL must still be a clean base URL (http or https, no credentials, query or fragment) either
+way, because fetch paths are joined onto it.
 
 At connection time, every outbound request to a peer-supplied URL - availability probes and
 block/subtree fetches alike - resolves the hostname and checks each address:
 
-- Loopback (127.0.0.0/8, ::1), link-local (169.254.0.0/16, fe80::/10) and unspecified
-  addresses are refused regardless of this setting. Accepting such a URL therefore does not
+- Loopback (127.0.0.0/8, ::1), link-local (169.254.0.0/16, fe80::/10), unspecified and
+  this-network (0.0.0.0/8) addresses are refused regardless of this setting. Accepting such a URL therefore does not
   make it reachable.
 - Private-network addresses (RFC1918, IPv6 ULA fc00::/7 and shared address space
   100.64.0.0/10) are refused unless this setting is `true`. With the default `false`, a
   hostname that resolves to a private address is treated exactly like a private IP literal.
   Nodes that peer over a private network, such as Kubernetes clusters using
   `svc.cluster.local` DataHub URLs or multi-node compose stacks, must set it to `true`.
+- The other special-purpose ranges the static check rejects (benchmarking, documentation,
+  reserved, multicast, the IPv6 transition, site-local, ORCHID and SRv6 SID ranges) are not
+  refused at connection time. They are blocked for literal-IP URLs only: a hostname that
+  resolves into one of them is dialled.
 - With the setting `true`, a hostname that resolved to a public address within the last ten
   minutes may not resolve to a private one, and an answer mixing public and private addresses
   is refused. This stops a peer's DNS rebinding a public name onto an internal service

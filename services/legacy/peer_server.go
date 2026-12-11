@@ -186,11 +186,6 @@ type updatePeerHeightsMsg struct {
 	originPeer *peer.Peer
 }
 
-type banPeerForDurationMsg struct {
-	peer  *serverPeer
-	until int64
-}
-
 // a custom type for banned peer addresses
 type bannedPeerAddr string
 
@@ -445,7 +440,6 @@ type server struct {
 	newPeers             chan *serverPeer
 	donePeers            chan *serverPeer
 	banPeers             chan *serverPeer
-	banPeerForDuration   chan *banPeerForDurationMsg
 	unbanPeer            chan unbanPeerReq
 	query                chan interface{}
 	relayInv             chan relayMsg
@@ -1027,26 +1021,10 @@ func (sp *serverPeer) openRequiredStreams() {
 		return
 	}
 
-	// Send CREATESTREAM message on the new connection.
-	createMsg := wire.NewMsgCreateStream(assoc.RawID(), wire.StreamTypeData1, wire.BlockPriorityStreamPolicy)
-	if err := wire.WriteMessage(conn, createMsg, wire.ProtocolVersion, sp.server.settings.ChainCfgParams.Net); err != nil {
-		sp.server.logger.Warnf("Failed to send createstream to %s: %v", peerAddr, err)
+	if err := negotiateData1Stream(conn, assoc.RawID(), sp.server.settings.ChainCfgParams.Net, peer.NegotiateTimeout); err != nil {
+		sp.server.logger.Warnf("Failed to open DATA1 stream to %s: %v", peerAddr, err)
 		conn.Close()
-		return
-	}
 
-	// Read STREAMACK response before creating the peer to avoid resource
-	// leaks if the remote side rejects or fails to acknowledge the stream.
-	_, msg, _, err := wire.ReadMessageWithEncodingN(conn, wire.ProtocolVersion, sp.server.settings.ChainCfgParams.Net, wire.BaseEncoding)
-	if err != nil {
-		sp.server.logger.Warnf("Failed to read streamack from %s: %v", peerAddr, err)
-		conn.Close()
-		return
-	}
-
-	if _, ok := msg.(*wire.MsgStreamAck); !ok {
-		sp.server.logger.Warnf("Expected streamack from %s, got %s", peerAddr, msg.Command())
-		conn.Close()
 		return
 	}
 
@@ -1055,6 +1033,40 @@ func (sp *serverPeer) openRequiredStreams() {
 
 	go sp.server.peerDoneHandler(streamSP)
 	sp.server.logger.Infof("DATA1 stream established to %s for association %s", peerAddr, assoc.ID())
+}
+
+// negotiateData1Stream sends createstream for a DATA1 stream on conn and waits for
+// the remote's streamack, before any peer is built on the connection, so a remote
+// that rejects or never acknowledges the stream leaks nothing.
+//
+// The exchange is bounded by timeout. openRequiredStreams runs inside OnProtoconf,
+// so a remote that accepts the connection and never answers would otherwise hold
+// the primary peer's message handling, and this connection, forever. The deadline
+// is cleared once the ack is in, or it would kill the stream peer built on conn.
+func negotiateData1Stream(conn net.Conn, assocID []byte, bsvnet wire.BitcoinNet, timeout time.Duration) error {
+	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
+		return errors.NewNetworkError("failed to set the stream handshake deadline", err)
+	}
+
+	createMsg := wire.NewMsgCreateStream(assocID, wire.StreamTypeData1, wire.BlockPriorityStreamPolicy)
+	if err := wire.WriteMessage(conn, createMsg, wire.ProtocolVersion, bsvnet); err != nil {
+		return errors.NewNetworkError("failed to send createstream", err)
+	}
+
+	_, msg, _, err := peer.ReadHandshakeMessage(conn, nil, wire.ProtocolVersion, bsvnet, wire.BaseEncoding)
+	if err != nil {
+		return errors.NewNetworkError("failed to read streamack", err)
+	}
+
+	if _, ok := msg.(*wire.MsgStreamAck); !ok {
+		return errors.NewNetworkInvalidResponseError("expected streamack, got %s", msg.Command())
+	}
+
+	if err := conn.SetDeadline(time.Time{}); err != nil {
+		return errors.NewNetworkError("failed to clear the stream handshake deadline", err)
+	}
+
+	return nil
 }
 
 // newStreamServerPeer builds the serverPeer for an outbound DATA1 stream to the
@@ -1127,11 +1139,12 @@ func (sp *serverPeer) OnTx(_ *peer.Peer, msg *wire.MsgTx) {
 	iv := wire.NewInvVect(wire.InvTypeTx, tx.Hash())
 	sp.AddKnownInventory(iv)
 
-	// Queue the transaction up to be handled by the sync manager and
-	// intentionally block further receives until the transaction is fully
-	// processed and known good or bad.  This helps prevent a malicious peer
-	// from queuing up a bunch of bad transactions before disconnecting (or
-	// being disconnected) and wasting memory.
+	// Queue the transaction up to be handled by the sync manager. This does NOT
+	// wait for the transaction to be processed: no reply channel is passed, and
+	// waiting would hold this peer's read loop, which also carries its blocks.
+	// What stops a peer flooding the node with transactions is the sync
+	// manager's relay queue, which drops a transaction that arrives with the
+	// queue full or its byte budget (relayTxBytesBudget) spent.
 	sp.server.syncManager.QueueTx(tx, sp.Peer, nil)
 }
 
@@ -1749,8 +1762,14 @@ func (s *server) pushTxMsg(sp *serverPeer, hash *chainhash.Hash, doneChan chan<-
 		return err
 	}
 
+	// A record with no serialized body is a legal answer from the UTXO store — the
+	// tx_body partition has aged out, or utxostore_skipTxBodyBelowCheckpoint meant the
+	// bytes below the checkpoint were never written — and the peer asked for the
+	// transaction itself, which this node cannot produce. Refuse, and say why:
+	// "nil from transaction pool" reads like a store fault for something that is
+	// the store's ordinary steady state.
 	if txMeta == nil || txMeta.Tx == nil {
-		err = fmt.Errorf("[pushTxMsg] tx %v is nil from transaction pool", hash)
+		err = fmt.Errorf("[pushTxMsg] tx %v is in the store but its body is not retained by this node (aged out, or below the utxostore_skipTxBodyBelowCheckpoint boundary)", hash)
 
 		sp.server.logger.Warnf("%s", err.Error())
 
@@ -2034,7 +2053,7 @@ func (s *server) handleAddPeerMsg(state *peerState, sp *serverPeer) bool {
 		return false
 	}
 
-	if banEnd, ok := state.banned.Get(host); ok {
+	if banEnd, ok := state.banned.Get(bannedHostKey(host)); ok {
 		if time.Now().Before(banEnd) {
 			reason := fmt.Sprintf("Peer %s is banned for another %v", host, time.Until(banEnd))
 			sp.DisconnectWithWarning(reason)
@@ -2043,7 +2062,7 @@ func (s *server) handleAddPeerMsg(state *peerState, sp *serverPeer) bool {
 		}
 
 		s.logger.Infof("Peer %s is no longer banned", host)
-		state.banned.Delete(host)
+		state.banned.Delete(bannedHostKey(host))
 	}
 
 	// check whether we are already connected to this peer
@@ -2222,7 +2241,7 @@ func (s *server) handleBanPeerMsg(state *peerState, sp *serverPeer) {
 
 	s.logger.Infof("Banned peer %s (%s) for %v", host, direction, cfg.BanDuration)
 
-	state.banned.Set(host, time.Now().Add(cfg.BanDuration))
+	state.banned.Set(bannedHostKey(host), time.Now().Add(cfg.BanDuration))
 
 	// banList.Add publishes the ban event itself, without blocking. Never send
 	// one from here as well: this runs on the peer loop, and a blocking send on
@@ -2233,48 +2252,30 @@ func (s *server) handleBanPeerMsg(state *peerState, sp *serverPeer) {
 	}
 }
 
-// handleBanPeerForDurationMsg deals with banning peers for a specific duration.  It is invoked from the
-// peerHandler goroutine.
-func (s *server) handleBanPeerForDurationMsg(state *peerState, sp *serverPeer, banUntil int64) {
-	host, _, err := net.SplitHostPort(sp.Addr())
-	if err != nil {
-		sp.server.logger.Debugf(cantSplitBanPeerMsg, sp.Addr(), err)
-		return
-	}
-
-	direction := directionString(sp.Inbound())
-
-	s.logger.Infof("Banned peer %s (%s) for %v", host, direction, banUntil)
-
-	// convert int64 to time.Time
-	banUntilTime := time.Unix(banUntil, 0)
-
-	state.banned.Set(host, banUntilTime)
-
-	// banList.Add publishes the ban event; see handleBanPeerMsg.
-	err = s.banList.Add(sp.ctx, host, banUntilTime)
-	if err != nil {
-		s.logger.Errorf("Failed to add ban for peer %s: %v", host, err)
-	}
-}
-
-// handleUnbanPeerMsg deals with un-banning peers.  It is invoked from the
-// peerHandler goroutine.
+// handleUnbanPeerMsg lifts a host from the peer loop's own ban list. It is invoked from the
+// peerHandler goroutine. UnbanPeer has already removed the address from the shared ban list.
 func (s *server) handleUnbanPeerMsg(state *peerState, spAddr bannedPeerAddr) {
-	host, _, err := net.SplitHostPort(string(spAddr))
-	if err != nil {
-		s.logger.Errorf(cantSplitBanPeerMsg, spAddr, err)
-		return
+	// setban sends an IP or a subnet, an IP:port is also accepted; only a bare host has an entry in
+	// state.banned, so deleting a subnet's key does nothing
+	host := string(spAddr)
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
 	}
 
 	s.logger.Infof("Un-banned peer %s ", host)
 
-	state.banned.Delete(host)
+	state.banned.Delete(bannedHostKey(host))
+}
 
-	err = s.banList.Remove(s.ctx, host)
-	if err != nil {
-		s.logger.Errorf("Failed to remove ban for peer %s: %v", host, err)
+// bannedHostKey is the key state.banned holds a host under: the IP's canonical text, so every
+// spelling of one IP (case, zero compression, an IPv4-mapped IPv6 form) finds the same entry.
+// Anything that is not an IP is used as given.
+func bannedHostKey(host string) string {
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.String()
 	}
+
+	return host
 }
 
 // handleRelayInvMsg deals with relaying inventory to peers that are not already
@@ -2577,9 +2578,15 @@ func (s *server) handleQuery(state *peerState, querymsg interface{}) {
 	case disconnectNodeMsg:
 		// Check inbound peers. We pass a nil callback since we don't
 		// require any additional actions on disconnect for inbound peers.
+		// Every match goes: a subnet ban covers more than one connection.
 		found := disconnectPeer(state.inboundPeers, msg.cmp, nil)
 		if found {
+			for found {
+				found = disconnectPeer(state.inboundPeers, msg.cmp, nil)
+			}
+
 			msg.reply <- nil
+
 			return
 		}
 
@@ -2592,6 +2599,23 @@ func (s *server) handleQuery(state *peerState, querymsg interface{}) {
 			for found {
 				found = disconnectPeer(state.outboundPeers, msg.cmp, nil)
 			}
+			msg.reply <- nil
+
+			return
+		}
+
+		// Check persistent (addnode) peers: a ban covers them too. The connection
+		// manager redials a permanent request after its retry delay; the first
+		// redial that connects is refused by outboundPeerConnected, which removes
+		// the request. The peer is not redialled when the ban expires or is
+		// lifted: permanent requests come only from config at startup, so a
+		// banned addnode peer stays dropped until the node restarts.
+		found = disconnectPeer(state.persistentPeers, msg.cmp, nil)
+		if found {
+			for found {
+				found = disconnectPeer(state.persistentPeers, msg.cmp, nil)
+			}
+
 			msg.reply <- nil
 
 			return
@@ -2941,9 +2965,6 @@ out:
 		// Peer to ban.
 		case p := <-s.banPeers:
 			s.handleBanPeerMsg(state, p)
-		// Peer to ban for duration.
-		case p := <-s.banPeerForDuration:
-			s.handleBanPeerForDurationMsg(state, p.peer, p.until)
 
 		// Peer to unban.
 		case p := <-s.unbanPeer:
@@ -3508,52 +3529,7 @@ func newServer(ctx context.Context, logger ulogger.Logger, tSettings *settings.S
 
 	// /TERANODE CONFIG
 
-	services := defaultServices
-	// cfg.NoPeerBloomFilters
-	services &^= wire.SFNodeBloom
-	// cfg.NoCFilters
-	services &^= wire.SFNodeCF
-
-	// Determine node type (full vs pruned) based on block persister status
-	// This uses the same logic as the P2P service to ensure consistent advertising
-	var bestHeight uint32
-	var blockPersisterHeight uint32
-
-	// Get current best height and block persister height
-	if blockchainClient != nil {
-		if _, bestBlockMeta, err := blockchainClient.GetBestBlockHeader(ctx); err == nil && bestBlockMeta != nil {
-			bestHeight = bestBlockMeta.Height
-		}
-
-		// Query block persister height from blockchain state
-		if stateData, err := blockchainClient.GetState(ctx, "BlockPersisterHeight"); err == nil && len(stateData) >= 4 {
-			blockPersisterHeight = binary.LittleEndian.Uint32(stateData)
-		}
-	}
-
-	retentionWindow := uint32(0)
-	if tSettings.GlobalBlockHeightRetention > 0 {
-		retentionWindow = tSettings.GlobalBlockHeightRetention
-	}
-
-	prunerBlockTrigger := ""
-	if tSettings != nil {
-		prunerBlockTrigger = tSettings.Pruner.BlockTrigger
-	}
-
-	storage := util.DetermineStorageMode(blockPersisterHeight, bestHeight, retentionWindow, prunerBlockTrigger)
-	logger.Infof("Legacy service determined storage mode: %s (persisterHeight=%d, bestHeight=%d, retention=%d)",
-		storage, blockPersisterHeight, bestHeight, retentionWindow)
-
-	if storage == "full" {
-		// Advertise as full node
-		services |= wire.SFNodeNetwork
-		services &^= wire.SFNodeNetworkLimited
-	} else {
-		// Advertise as pruned node
-		services &^= wire.SFNodeNetwork
-		services |= wire.SFNodeNetworkLimited
-	}
+	services := advertisedServices(ctx, logger, tSettings, blockchainClient)
 
 	peersDir := cfg.DataDir
 	if !tSettings.Legacy.SavePeers {
@@ -3592,7 +3568,6 @@ func newServer(ctx context.Context, logger ulogger.Logger, tSettings *settings.S
 		newPeers:             make(chan *serverPeer, cfg.MaxPeers),
 		donePeers:            make(chan *serverPeer, cfg.MaxPeers),
 		banPeers:             make(chan *serverPeer, cfg.MaxPeers),
-		banPeerForDuration:   make(chan *banPeerForDurationMsg, cfg.MaxPeers),
 		unbanPeer:            make(chan unbanPeerReq, cfg.MaxPeers),
 		query:                make(chan interface{}),
 		relayInv:             make(chan relayMsg, cfg.MaxPeers),
@@ -3626,14 +3601,16 @@ func newServer(ctx context.Context, logger ulogger.Logger, tSettings *settings.S
 		ctx,
 		logger,
 		tSettings,
-		blockchainClient,
-		validationClient,
-		utxoStore,
-		subtreeStore,
-		tempStore,
-		subtreeValidation,
-		blockValidation,
-		blockAssembly,
+		netsync.Dependencies{
+			BlockchainClient:  blockchainClient,
+			ValidationClient:  validationClient,
+			UtxoStore:         utxoStore,
+			SubtreeStore:      subtreeStore,
+			TempStore:         tempStore,
+			SubtreeValidation: subtreeValidation,
+			BlockValidation:   blockValidation,
+			BlockAssembly:     blockAssembly,
+		},
 		&netsync.Config{
 			PeerNotifier:            &s,
 			ChainParams:             s.settings.ChainCfgParams,
@@ -3665,48 +3642,7 @@ func newServer(ctx context.Context, logger ulogger.Logger, tSettings *settings.S
 	// network.
 	var newAddressFunc func() (net.Addr, error)
 	if len(cfg.ConnectPeers) == 0 {
-		newAddressFunc = func() (net.Addr, error) {
-			// One snapshot for the whole selection, so every candidate is
-			// judged against the same peer set. Asking per candidate would let
-			// the set shift mid-sift, and would pay for a peer walk on each of
-			// the hundred tries below rather than once.
-			occupiedGroups := s.OutboundGroups()
-
-			for tries := 0; tries < 100; tries++ {
-				addr := s.addrManager.GetAddress()
-				if addr == nil {
-					break
-				}
-
-				// Address will not be invalid, local or unroutable
-				// because addrmanager rejects those on addition.
-				// Just check that we don't already have an address
-				// in the same group so that we are not connecting
-				// to the same network segment at the expense of
-				// others.
-				if _, occupied := occupiedGroups[addrmgr.GroupKey(addr.NetAddress())]; occupied {
-					continue
-				}
-
-				// only allow recent nodes (10mins) after we failed 30
-				// times
-				if tries < 30 && time.Since(addr.LastAttempt()) < 10*time.Minute {
-					continue
-				}
-
-				// allow nondefault ports after 50 failed tries.
-				if tries < 50 && fmt.Sprintf("%d", addr.NetAddress().Port) !=
-					activeNetParams.DefaultPort {
-					continue
-				}
-
-				addrString := addrmgr.NetAddressKey(addr.NetAddress())
-
-				return addrStringToNetAddr(addrString)
-			}
-
-			return nil, errors.NewProcessingError("no valid connect address")
-		}
+		newAddressFunc = s.nextConnectAddress
 	}
 
 	// Create a connection manager.
@@ -3788,6 +3724,105 @@ func newServer(ctx context.Context, logger ulogger.Logger, tSettings *settings.S
 	}()
 
 	return &s, nil
+}
+
+// nextConnectAddress picks the next address the connection manager should dial
+// from the address book, or an error when no candidate passes the filters.
+func (s *server) nextConnectAddress() (net.Addr, error) {
+	// One snapshot for the whole selection, so every candidate is
+	// judged against the same peer set. Asking per candidate would let
+	// the set shift mid-sift, and would pay for a peer walk on each of
+	// the hundred tries below rather than once.
+	occupiedGroups := s.OutboundGroups()
+
+	for tries := 0; tries < 100; tries++ {
+		addr := s.addrManager.GetAddress()
+		if addr == nil {
+			break
+		}
+
+		// Address will not be invalid, local or unroutable
+		// because addrmanager rejects those on addition.
+		// Just check that we don't already have an address
+		// in the same group so that we are not connecting
+		// to the same network segment at the expense of
+		// others.
+		if _, occupied := occupiedGroups[addrmgr.GroupKey(addr.NetAddress())]; occupied {
+			continue
+		}
+
+		// only allow recent nodes (10mins) after we failed 30
+		// times
+		if tries < 30 && time.Since(addr.LastAttempt()) < 10*time.Minute {
+			continue
+		}
+
+		// allow nondefault ports after 50 failed tries.
+		if tries < 50 && fmt.Sprintf("%d", addr.NetAddress().Port) !=
+			activeNetParams.DefaultPort {
+			continue
+		}
+
+		addrString := addrmgr.NetAddressKey(addr.NetAddress())
+
+		return addrStringToNetAddr(addrString)
+	}
+
+	return nil, errors.NewProcessingError("no valid connect address")
+}
+
+// advertisedServices returns the service flags this node advertises. It starts
+// from the defaults without bloom filters or compact filters, then advertises
+// full or pruned node type from the block persister status.
+func advertisedServices(ctx context.Context, logger ulogger.Logger, tSettings *settings.Settings, blockchainClient blockchain.ClientI) wire.ServiceFlag {
+	services := defaultServices
+	// cfg.NoPeerBloomFilters
+	services &^= wire.SFNodeBloom
+	// cfg.NoCFilters
+	services &^= wire.SFNodeCF
+
+	// Determine node type (full vs pruned) based on block persister status
+	// This uses the same logic as the P2P service to ensure consistent advertising
+	var bestHeight uint32
+	var blockPersisterHeight uint32
+
+	// Get current best height and block persister height
+	if blockchainClient != nil {
+		if _, bestBlockMeta, err := blockchainClient.GetBestBlockHeader(ctx); err == nil && bestBlockMeta != nil {
+			bestHeight = bestBlockMeta.Height
+		}
+
+		// Query block persister height from blockchain state
+		if stateData, err := blockchainClient.GetState(ctx, "BlockPersisterHeight"); err == nil && len(stateData) >= 4 {
+			blockPersisterHeight = binary.LittleEndian.Uint32(stateData)
+		}
+	}
+
+	retentionWindow := uint32(0)
+	if tSettings.GlobalBlockHeightRetention > 0 {
+		retentionWindow = tSettings.GlobalBlockHeightRetention
+	}
+
+	prunerBlockTrigger := ""
+	if tSettings != nil {
+		prunerBlockTrigger = tSettings.Pruner.BlockTrigger
+	}
+
+	storage := util.DetermineStorageMode(blockPersisterHeight, bestHeight, retentionWindow, prunerBlockTrigger)
+	logger.Infof("Legacy service determined storage mode: %s (persisterHeight=%d, bestHeight=%d, retention=%d)",
+		storage, blockPersisterHeight, bestHeight, retentionWindow)
+
+	if storage == "full" {
+		// Advertise as full node
+		services |= wire.SFNodeNetwork
+		services &^= wire.SFNodeNetworkLimited
+	} else {
+		// Advertise as pruned node
+		services &^= wire.SFNodeNetwork
+		services |= wire.SFNodeNetworkLimited
+	}
+
+	return services
 }
 
 // initListeners initializes the configured net listeners and adds any bound
@@ -4141,9 +4176,10 @@ func (s *server) handleBanEvent(ctx context.Context, event p2p.BanEvent) {
 		return s.banList.IsBanned(sp.Addr())
 	}
 
-	// One request disconnects one inbound peer, or every matching outbound
-	// peer, and answers "peer not found" once nothing matches. A subnet ban can
-	// cover several peers, so ask until nothing is left. Most bans cover no
+	// One request disconnects every matching peer in the first of the inbound,
+	// outbound and persistent (addnode) lists that has one, and answers "peer
+	// not found" once nothing matches. A ban can cover peers in more than one
+	// list, so ask until nothing is left. Most bans cover no
 	// connected peer at all (the feeler bans hosts it only probed), so running
 	// out of matches is the normal outcome, not an error. Each round that
 	// matches removes its peers from the lists, so the loop ends.

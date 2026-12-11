@@ -9,10 +9,12 @@ it only when no configuration file sets the key. A node that runs on the
 repository configuration uses the base value in the committed `settings.conf`
 when that file sets the key, unless `settings_local.conf` or a context-specific
 key (`key.<context>`) sets another. `settings.conf` sets
-`blockvalidation_quick_validate_create_concurrency`,
-`blockvalidation_outpoint_only_below_checkpoint` and
-`blockvalidation_legacy_unified_below_checkpoint` to the same values as the
-loader (0, false and false), so for these keys the two agree. The
+`blockvalidation_quick_validate_create_concurrency` and
+`blockvalidation_outpoint_only_below_checkpoint` to the same values as the
+loader (0 and false), so for these keys the two agree.
+`blockvalidation_quick_validate_below_checkpoint` appears in `settings.conf` only
+as a comment, so that the key it replaced still takes effect where a
+configuration sets it. The
 `blockvalidation_isParentMined_retry_*` keys and
 `blockvalidation_catchup_prefetch_budget_bytes` have no line in `settings.conf`.
 
@@ -60,9 +62,10 @@ loader (0, false and false), so for these keys the two agree. The
 | SecretMiningThreshold | uint32 | 99 | blockvalidation_secret_mining_threshold | **CRITICAL** - Secret mining detection |
 | PreviousBlockHeaderCount | uint64 | 100 | blockvalidation_previous_block_header_count | **CRITICAL** - Header chain cache size. Floored at 11 (`settings.MedianTimeSpan`): the run is what median-time-past is measured over, so a lower value would compute the median over fewer blocks than consensus requires and accept blocks the rest of the network rejects. Anything below 11 is raised to it, with a warning on stderr |
 | CatchupMaxRetries | int | 3 | blockvalidation_catchup_max_retries | Catchup operation retries |
+| CatchupRetryBackoff | duration | 1s | blockvalidation_catchup_retry_backoff | Wait before the first catchup header-request retry; doubles per retry, up to 30s. 0 or less uses 1s; above 30s is capped at 30s |
 | CatchupIterationTimeout | int | 30 | blockvalidation_catchup_iteration_timeout | **CRITICAL** - Catchup iteration timeout |
 | CatchupOperationTimeout | int | 300 | blockvalidation_catchup_operation_timeout | **CRITICAL** - Catchup operation timeout |
-| CatchupMaxAccumulatedHeaders | int | 100000 | blockvalidation_max_accumulated_headers | **CRITICAL** - Memory protection during catchup |
+| CatchupMaxAccumulatedHeaders | int | 100000 | blockvalidation_max_accumulated_headers | **CRITICAL** - Memory protection during catchup. Below the hardcoded checkpoint, where catch-up quick validates (`blockvalidation_quick_validate_below_checkpoint` on, or utxoset), a catch-up window normally runs from where the node is to the next hardcoded checkpoint instead (one checkpoint gap plus any UTXO-store lag, with no cap; testnet's largest gap, 100,010 blocks, is about 8 MB of headers, and each block of lag adds one header), so that a window that reaches the checkpoint is quick validated throughout; a peer chain short of it, or a peer whose headers do not start at the first block of the node's locator, can leave a window with no verified checkpoint. It applies there with `blockvalidation_catchup_checkpoint_hash` and `blockvalidation_catchup_checkpoint_height` set; on utxoset block validation refuses to start with them. Except on utxoset, it is also the smallest window when the peer's headers do not start at the first block of the node's locator, as on a fork or when the peer starts below or above that block |
 | CircuitBreakerFailureThreshold | int | 5 | blockvalidation_circuit_breaker_failure_threshold | Circuit breaker failure detection |
 | CircuitBreakerSuccessThreshold | int | 2 | blockvalidation_circuit_breaker_success_threshold | Circuit breaker recovery |
 | CircuitBreakerTimeoutSeconds | int | 30 | blockvalidation_circuit_breaker_timeout_seconds | Circuit breaker timeout |
@@ -87,8 +90,9 @@ loader (0, false and false), so for these keys the two agree. The
 | CatchupParallelFetchWorkers | int | 3 | blockvalidation_catchup_parallel_fetch_workers | Number of parallel fetch workers |
 | CatchupKeepBlockAssemblyMaxBlocks | int | 6 | blockvalidation_catchup_keep_block_assembly_max_blocks | Most blocks a catch-up from RUNNING may fetch and still hand transactions to block assembly |
 | QuickValidateCreateConcurrency | int | 0 | blockvalidation_quick_validate_create_concurrency | Callers allowed in flight at once in the first wave of a below-checkpoint list that quick validation hands the SQL and Aerospike UTXO stores; that wave creates every record and also spends the inputs of each transaction with no parent in the list. 0 derives it as max(min(utxostore_storeBatcherSize x utxostore_batcherMaxConcurrent, 16384), utxostore_storeBatcherSize x 8); an explicit value is not capped |
-| OutpointOnlyBelowCheckpoint | bool | false | blockvalidation_outpoint_only_below_checkpoint | Below the hardcoded checkpoint, quick validation spends by outpoint and skips parent reads, fees and the UTXO-hash checksum. Only on stores that support outpoint-only spends (SQL); Aerospike keeps reading parent outputs |
-| LegacyUnifiedBelowCheckpoint | bool | false | blockvalidation_legacy_unified_below_checkpoint | Legacy below-checkpoint blocks are quick-validated through the native catchup path's machinery instead of fully validated. Requires the setting above, a store that supports outpoint-only spends and a header run proven to end at a pinned checkpoint; legacy and block validation must agree on both settings. Off, every legacy block is fully validated |
+| OutpointOnlyBelowCheckpoint | bool | false | blockvalidation_outpoint_only_below_checkpoint | How quick validation spends below the hardcoded checkpoint on a store that supports outpoint-only spends (SQL, and Aerospike on a server that proves at start-up it skips the UTXO-hash check for them). True spends by outpoint and skips parent reads, fees and the UTXO-hash checksum; false reads every parent output. Does not decide whether a block is quick-validated. No effect on utxoset, which always spends by outpoint there |
+| QuickValidateNetRange | int | 65536 | blockvalidation_quick_validate_net_range | Transactions per list that quick validation hands a store that nets below the checkpoint (utxoset): fixed ranges of transaction positions, the same lists whatever subtree size a block arrives with. Must be a power of two, otherwise the default is used. Do not change it while a block is partly applied |
+| QuickValidateBelowCheckpoint | bool | true | blockvalidation_quick_validate_below_checkpoint | Blocks at or below the checkpoints, from legacy and p2p peers alike, may be quick-validated if their header is proven to a checkpoint hash; catch-up can still fully validate a block, for example when block assembly is not ready. False fully validates them, scripts included, as svnode does with -assumevalid=0; a quick validation already started is still finished by quick validation. Set the same value for the legacy and block validation services. No effect on utxoset, which takes those blocks only through quick validation. Replaces `blockvalidation_catchup_allow_quick_validation`, which is still read when this key is not set and prints a startup warning whenever it is set |
 
 ## Configuration Dependencies
 
@@ -107,13 +111,16 @@ loader (0, false and false), so for these keys the two agree. The
 ### Optimistic Mining
 
 - `OptimisticMining` defaults to `true`: once the block's subtrees have been validated
-  (transaction and script checks, synchronously), the block is added to the chain and mining can
-  start on it, before the remaining block-level checks have run
-- Those block-level checks continue in the background - merkle root, coinbase and BIP34 checks,
-  duplicate transactions, transaction ordering and parent-spend checks, and the old-block-ID
-  double-spend scan. If a background check proves the block invalid it is invalidated and its
-  UTXO effects are rolled back; a transient storage or processing failure instead schedules a
-  re-validation and leaves the block on the chain in the meantime
+  (transaction and script checks, synchronously) and the checks before the add below have passed,
+  the block is added to the chain and mining can start on it, before the full block validation
+  has run
+- The full block validation continues in the background - the merkle root over every subtree, the
+  coinbase rules again, duplicate transactions, transaction ordering and parent-spend checks, and
+  the old-block-ID check that a parent not found among the block's recent ancestors
+  (`blockvalidation_maxPreviousBlockHeadersToCheck`) is in the block's own history. If a background
+  check proves the block invalid it is
+  invalidated and its UTXO effects are rolled back; a transient storage or processing failure
+  instead schedules a re-validation and leaves the block on the chain in the meantime
 - Can be overridden per-validation via the `DisableOptimisticMining` option
 - **On every validation path optimistic mining is OFF unless BOTH
   `blockvalidation_optimistic_mining` AND `blockvalidation_optimistic_mining_peer_blocks` are set**
@@ -127,16 +134,19 @@ loader (0, false and false), so for these keys the two agree. The
   against a cached header run holding only the block's in-batch predecessors, which cannot carry the
   median-time-past window the optimistic branch checks synchronously; lifting this requires the
   header cache to top up short windows from the store first (issue 1499).
-- **Opt-in tradeoff:** with both flags set, a corrupt body on the optimistic-background path is
-  already added before background validation runs, so it takes the *invalidate route* (it is
-  invalidated/poisoned rather than re-downloaded) until the `block.Valid` integrity-floor split lands
-  and removes that path. With the default (peer-blocks off) a corrupt body is never added and is
-  re-downloaded, not poisoned.
-- **Known exposure under the opt-in:** a received body that carries subtrees is still added before
-  it is bound to its header, and when it is invalidated its coinbase is persisted with the invalid
-  record (bitcoin-sv/teranode#4844). A body carrying no subtrees is bound by the coinbase-only rule
-  and rejected before the add. Keep `blockvalidation_optimistic_mining_peer_blocks` off until the
-  `block.Valid` split lands.
+- **Checks before the add:** with both flags set, the header-context checks and, for a body with
+  no subtrees, the coinbase-only binding run first and are verdicts: a block that fails them is
+  rejected, not added. Then the integrity floor binds a body with subtrees to its header through its
+  first and last subtrees, and the coinbase rules run on it: shape, the common transaction rules,
+  coinbase length, finality and BIP34. A block that fails the floor is not added early; it is
+  validated fully first, exactly as with the peer-blocks flag off. The floor reads, deserializes and
+  hashes the first and last subtrees once more than validation alone would, because the full
+  validation loads its own copies.
+- **Opt-in tradeoff:** the floor does not check duplicate transactions, the lengths of the subtrees
+  between the first and last, fees, or transaction order and spends. A body that breaks one of those
+  is found only after the add, so a corrupt one takes the *invalidate route* (it is
+  invalidated/poisoned rather than re-downloaded). With the default (peer-blocks off) a corrupt body
+  is never added and is re-downloaded, not poisoned.
 - Checkpoint-verified blocks take the quick-validation pipeline instead, which never consults this
   setting.
 
@@ -252,6 +262,8 @@ of those regimes is entered.
 blockvalidation_useCatchupWhenBehind=true
 blockvalidation_catchup_max_retries=5
 blockvalidation_catchup_iteration_timeout=60
+# Below the hardcoded checkpoint, where catch-up quick validates, a window normally ends at the
+# next checkpoint instead; the table above lists when this setting still applies there
 blockvalidation_max_accumulated_headers=50000
 ```
 

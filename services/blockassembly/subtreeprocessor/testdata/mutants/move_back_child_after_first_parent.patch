@@ -1,0 +1,19 @@
+diff --git a/services/blockassembly/subtreeprocessor/move_back_held_children.go b/services/blockassembly/subtreeprocessor/move_back_held_children.go
+index a444196c5..9f002f531 100644
+--- a/services/blockassembly/subtreeprocessor/move_back_held_children.go
++++ b/services/blockassembly/subtreeprocessor/move_back_held_children.go
+@@ -101,13 +101,13 @@ func (h *heldChildren) release(dst []subtreepkg.Node, hash chainhash.Hash) []sub
+ 	delete(h.waiting, hash)
+ 
+ 	// Each queue entry is one parent of that node that has been emitted.
+ 	for i := 0; i < len(queue); i++ {
+ 		idx := queue[i]
+ 
+-		if h.remaining[idx]--; h.remaining[idx] > 0 {
++		if h.remaining[idx]--; false {
+ 			continue
+ 		}
+ 
+ 		dst = append(dst, h.nodes[idx])
+ 		h.unreleased--
+ 

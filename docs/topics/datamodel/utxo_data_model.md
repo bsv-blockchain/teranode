@@ -10,6 +10,7 @@ For every transaction, a UTXO record is stored in the database. The record conta
 | **utxoSpendableIn**     | `Map<Integer, Integer>`              | A map where the key is the UTXO offset and the value is the block height after which the UTXO is spendable.                                                                                                                                                                                                                                                                         |
 | **recordUtxos**         | `Integer`                            | Total number of UTXOs in this record.                                                                                                                                                                                                                                                                                                                                               |
 | **spentUtxos**          | `Integer`                            | Number of UTXOs that have been spent in this record.                                                                                                                                                                                                                                                                                                                                |
+| **spendHeights**        | `Byte[4 per output]`                 | The block height of each output's spend, as 4 little-endian bytes per output in output order (output 3 is bytes 12 to 15). Grows to cover the highest output spent. Zero means none was recorded: an output not spent, or spent by a version that did not record heights. The spend uses it to tell an earlier attempt at the same spend from a replay of a transaction the pruner removed. It lives outside **utxos** so a spent entry stays the 68 bytes an older version reads as spent. |
 | **frozen**              | `Boolean`                            | Indicates whether the UTXO or transaction is frozen.                                                                                                                                                                                                                                                                                                                                |
 | **locked**              | `Boolean`                            | Indicates whether the transaction outputs can be spent. Part of the two-phase commit protocol. Set to true during initial creation when the transaction is validated. Set to false in two scenarios: (1) after successful addition to block assembly, or (2) when mined via `SetMinedMulti`. See [Two-Phase Commit Process](../features/two_phase_commit.md) for complete workflow. |
 | **spendingDatas**       | `[]*spendpkg.SpendingData`           | Array tracking which transactions spent which outputs. Each element corresponds to an output index and contains the spending transaction ID and input index. Nil for unspent outputs. Critical for validation and reorganization handling.                                                                                                                                          |
@@ -408,7 +409,7 @@ Record marked for automatic pruning:
 
 - `LuaSignalDAHSet` signal from Lua scripts when last UTXO spent
 - `LuaSignalDAHUnset` signal when previously spent UTXO is unspent (reorganization)
-- Formula: `deleteAtHeight = currentBlockHeight + blockHeightRetention`
+- Formula: `deleteAtHeight = currentBlockHeight + blockHeightRetention + unminedTxRetention` (`GetUtxoStoreSpentDeleteRetention`)
 
 **Implementation:**
 
@@ -486,6 +487,7 @@ Contains complete transaction metadata and first UTXO batch:
 | `spentUtxos` | Number of spent UTXOs in THIS record | Always |
 | `spentExtraRecs` | Number of child records fully spent | If outputs > `utxoBatchSize` |
 | `blockIDs`, `blockHeights`, `subtreeIdxs` | Block references | Always |
+| `dahVer` | Count of the master's `deleteAtHeight` writes and expression evaluations, not only changes: an expression setMined or longest-chain call with no stamp change still bumps it. Every writer bumps it, so page writes can be ordered. Absent means 0 | After the first evaluation of the master's `deleteAtHeight` |
 | `fee`, `sizeInBytes`, `isCoinbase`, etc. | Transaction metadata | Always |
 
 #### Child Records (Index 1+)
@@ -498,6 +500,7 @@ Contain UTXO batches with minimal metadata:
 | `recordUtxos` | Number of non-nil UTXOs in THIS child record | Always |
 | `spentUtxos` | Number of spent UTXOs in THIS child record | Always |
 | `deleteAtHeight` | Cleanup trigger for this record | When set |
+| `dahVer` | The master's `dahVer` at the write that last set or cleared this record's `deleteAtHeight`. A page write is refused when the page already holds that version or a later one. A page never counts its own | After a versioned page write |
 | Common metadata | Version, locktime, fee, isCoinbase, locked, conflicting | Always |
 
 **Child Record DAH Management:**
@@ -505,6 +508,7 @@ Contain UTXO batches with minimal metadata:
 - When master record's UTXOs all spent → `SetDAHForChildRecords()` sets DAH on all children
 - When master record unspentalready → `SetDAHForChildRecords()` with DAH=0 clears DAH on all children
 - Enables coordinated cleanup of entire transaction across all pagination records
+- A child record never stamps or versions itself; its `deleteAtHeight` only ever comes from its master
 
 #### Pagination Example
 
@@ -582,6 +586,13 @@ type UTXO struct {
     Script []byte      // Locking script
 }
 ```
+
+**Format 1.0 and 2.0.** Each file starts with an 8-byte header that names its type and format version. A 1.0 file (`T-1.0`, `O-1.0`) is read whole. The external writers now write 2.0 (`T-2.0`, `O-2.0`): the same body, followed by an output index, so a lookup starts reading near the output it wants instead of reading the whole file. Offsets below count from the start of the body, after the header. The index is:
+
+- a footer of little-endian uint32 values: the output count (for an `.outputs` file, the highest stored index plus one), the stride (64), the offset where the outputs end, one entry for every 64th output giving where that output starts in the body, and a CRC32C (Castagnoli) checksum of the values before it;
+- an 8-byte trailer: the footer's offset, then its length.
+
+In an `.outputs` file, an entry points at the first record whose index is at least the entry number times 64, because an outputs file can skip outputs. A body the writer cannot index is written as 1.0 with a warning. A binary older than the 2.0 format refuses 2.0 files. The writer and reader are in `stores/utxo/aerospike/external_index.go`.
 
 #### Storage Flow
 
