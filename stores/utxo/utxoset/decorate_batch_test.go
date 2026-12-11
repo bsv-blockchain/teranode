@@ -169,10 +169,13 @@ func TestLockUnmined(t *testing.T) {
 
 	s, ctx := newTestStore(t)
 
+	amount := uint64(5_000)
+
 	create := func(t *testing.T) *bt.Tx {
 		t.Helper()
 
-		tx := mkTx(t, 2, 5_000+uint64(time.Now().UnixNano()%1_000)) //nolint:gosec // a distinct amount
+		amount++
+		tx := mkTx(t, 2, amount)
 		_, err := s.Create(ctx, tx, 700_100)
 		require.NoError(t, err)
 

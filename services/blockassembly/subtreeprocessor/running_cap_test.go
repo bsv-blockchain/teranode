@@ -83,6 +83,8 @@ type capLockStore struct {
 	// fails with readErr
 	conflicting map[chainhash.Hash]bool
 	readErr     error
+	// reads counts the BatchDecorate calls
+	reads int
 }
 
 func (s *capLockStore) BatchDecorate(ctx context.Context, reads []*utxo.UnresolvedMetaData, fieldNames ...fields.FieldName) error {
@@ -92,6 +94,8 @@ func (s *capLockStore) BatchDecorate(ctx context.Context, reads []*utxo.Unresolv
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	s.reads++
 
 	for _, read := range reads {
 		if read.Data == nil {
@@ -1009,6 +1013,11 @@ func createCapRecord(t *testing.T, store utxo.Store, seed byte, position uint64)
 func TestRunningCapMinedDroppedParentReadmitsItsDroppedDescendants(t *testing.T) {
 	f := newCapFixture(t, true)
 
+	// the store is read a few keys at a time
+	readKeys := capReadmitReadKeys
+	capReadmitReadKeys = 4
+	t.Cleanup(func() { capReadmitReadKeys = readKeys })
+
 	stuck := capTxHash("stuck")
 	child := createCapRecord(t, f.store.Store, 0x61, capFreshPosition)
 	grandchild := createCapRecord(t, f.store.Store, 0x62, capFreshPosition+1)
@@ -1071,7 +1080,15 @@ func TestRunningCapMinedDroppedParentReadmitsItsDroppedDescendants(t *testing.T)
 	f.store.conflicting = map[chainhash.Hash]bool{conflicted: true}
 	f.store.mu.Unlock()
 
+	f.store.mu.Lock()
+	f.store.reads = 0
+	f.store.mu.Unlock()
+
 	f.moveForward(t, f.block(t, capTestTip+1, 3, stuck))
+
+	f.store.mu.Lock()
+	require.GreaterOrEqual(t, f.store.reads, 4, "read in batches of capReadmitReadKeys")
+	f.store.mu.Unlock()
 
 	f.requireInPool(t, true, child, grandchild, arrived)
 	f.requireInPool(t, true, diamonds...)
@@ -1096,10 +1113,20 @@ func TestRunningCapMinedDroppedParentReadmitsItsDroppedDescendants(t *testing.T)
 }
 
 // A dropped child rejoins the pool when one block mines its dropped parent and its other parent before
-// the store reports that one mined; a failed store read retries at the next block.
+// the store reports that one mined; a failed store read retries at the next block, and one validated
+// under other rules than the next block's stays out.
 func TestRunningCapReadmitsWithASameBlockParentAndRetriesAFailedRead(t *testing.T) {
-	for _, failRead := range []bool{false, true} {
-		t.Run(fmt.Sprintf("failed read %v", failRead), func(t *testing.T) {
+	for _, c := range []struct {
+		name               string
+		failRead, otherEra bool
+	}{
+		{name: "same block"},
+		{name: "failed read", failRead: true},
+		{name: "validated under other rules", otherEra: true},
+	} {
+		failRead := c.failRead
+
+		t.Run(c.name, func(t *testing.T) {
 			f := newCapFixture(t, true)
 
 			stuck := capTxHash("stuck")
@@ -1122,10 +1149,25 @@ func TestRunningCapReadmitsWithASameBlockParentAndRetriesAFailedRead(t *testing.
 				f.store.mu.Unlock()
 			}
 
+			if c.otherEra {
+				// the child was validated at capTestTip-5, below the next block's era
+				f.stp.txEra.Store(&txEra{lo: capTestTip - 2, hi: capTestTip + 100})
+			}
+
+			failures := promtestutil.ToFloat64(prometheusRunningCapReadmitReadFailures)
+
 			f.moveForward(t, f.block(t, capTestTip+1, 3, stuck, other))
+
+			if c.otherEra {
+				f.requireInPool(t, false, child)
+				require.Contains(t, f.stp.capDropped, child, "a transaction validated under other rules stays dropped")
+
+				return
+			}
 
 			if failRead {
 				f.requireInPool(t, false, child)
+				require.InDelta(t, 1, promtestutil.ToFloat64(prometheusRunningCapReadmitReadFailures)-failures, 0)
 
 				f.store.mu.Lock()
 				f.store.readErr = nil
@@ -1178,10 +1220,9 @@ func TestRunningCapExpiryReadmitsAChildOfAMinedParent(t *testing.T) {
 	}
 }
 
-// A dropped hash whose lock committed is kept for global_blockHeightRetention blocks, then locked
-// again and forgotten once its own position is over the cap or the store no longer holds it unmined;
-// a failed lock keeps it. One whose lock has not committed is kept until it does, and one recorded with
-// no cap published is dated by the next expiry's tip.
+// A locked drop is kept for global_blockHeightRetention blocks, then locked again and forgotten once
+// its own position is over the cap or the store no longer holds it unmined; a failed or pending lock
+// keeps it, and one recorded with no cap published is dated by the next expiry's tip.
 func TestRunningCapDroppedSetExpires(t *testing.T) {
 	f := newCapFixture(t, true)
 
@@ -1297,6 +1338,9 @@ func TestRunningCapReadsTheCapInTheBackground(t *testing.T) {
 	f.readErr.Store(nil)
 	f.moveForward(t, f.block(t, capTestTip+1, 3, capTxHash("mined-2")))
 	require.Equal(t, uint32(capTestTip+1), f.stp.laneCap.Load().tip)
+
+	require.False(t, f.stp.laneCap.Load().over(lane.Pack(capTestLane, capTestFirst)), "a position at the cap grant is not over")
+	require.True(t, f.stp.laneCap.Load().over(lane.Pack(capTestLane, capTestFirst-1)))
 
 	f.unknown.Store(true)
 	f.moveForward(t, f.block(t, capTestTip+2, 2, capTxHash("mined-unknown")))

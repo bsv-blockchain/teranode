@@ -76,12 +76,13 @@ var (
 	prometheusSubtreeProcessorTxEraDropped prometheus.Counter
 
 	// The running cap's metrics (running_cap.go).
-	prometheusRunningCapOver         prometheus.Gauge
-	prometheusRunningCapArrivals     *prometheus.CounterVec
-	prometheusRunningCapDropped      *prometheus.CounterVec
-	prometheusRunningCapDroppedSet   prometheus.Gauge
-	prometheusRunningCapLockFailures prometheus.Counter
-	prometheusRunningCapReadFailures prometheus.Counter
+	prometheusRunningCapOver                prometheus.Gauge
+	prometheusRunningCapArrivals            *prometheus.CounterVec
+	prometheusRunningCapDropped             *prometheus.CounterVec
+	prometheusRunningCapDroppedSet          prometheus.Gauge
+	prometheusRunningCapLockFailures        prometheus.Counter
+	prometheusRunningCapReadFailures        prometheus.Counter
+	prometheusRunningCapReadmitReadFailures prometheus.Counter
 
 	// prometheusSubtreeProcessorLateMinedDropped counts handed-off transactions dropped, on arrival
 	// or when placed, because a block applied within blockassembly_minedTxSetRetention, plus any
@@ -432,6 +433,15 @@ func _initPrometheusMetrics() {
 			Subsystem: "subtreeprocessor",
 			Name:      "running_cap_lock_failures_total",
 			Help:      "Running cap lock calls that failed; the transactions stay as they were and the next block retries",
+		},
+	)
+
+	prometheusRunningCapReadmitReadFailures = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "subtreeprocessor",
+			Name:      "running_cap_readmit_read_failures_total",
+			Help:      "Blocks after which the store read deciding whether dropped transactions may rejoin the pool failed; the next block retries",
 		},
 	)
 

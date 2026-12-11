@@ -405,6 +405,7 @@ func (b *BlockAssembler) finishReloadCap(ctx context.Context, r *reloadCap) erro
 // when it has any, else its unmined_since. A reorg's move-back backdates unmined_since by the
 // retention (utxo.BackdatedUnminedSince) but leaves the moved-back block in the record's block ids,
 // so such a record is dated by that block. blockHeights caches block id to height across calls.
+// Nothing calls it before lanes Step 9; this PR's cap judges lane positions only.
 func (b *BlockAssembler) UnminedAgeHeight(ctx context.Context, tx *utxo.UnminedTransaction, blockHeights map[uint32]uint32) (uint32, error) {
 	if len(tx.BlockIDs) > 0 {
 		return b.highestBlockHeight(ctx, tx, blockHeights)

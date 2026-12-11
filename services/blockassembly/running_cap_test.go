@@ -285,6 +285,16 @@ func TestRunningCapReloadKeepsItsOwnCopyOfASkippedDescendant(t *testing.T) {
 	require.Equal(t, lane.Pack(3, 150), r.skipped[child].LanePosition)
 }
 
+// The reload caps a position below its lane's cap grant, not one at it.
+func TestRunningCapReloadCapsBelowTheGrant(t *testing.T) {
+	r := &reloadCap{}
+	r.firsts[3] = 100
+
+	require.False(t, r.over(lane.Pack(3, 100)))
+	require.True(t, r.over(lane.Pack(3, 99)))
+	require.False(t, r.over(lane.Pack(4, 1)), "a lane with no grant caps nothing")
+}
+
 // newCapReloadTest is a block assembler at shadow, strict or count-only, 100 blocks up, retention 10,
 // on a SQLite store that hands the reload lane positions, with client's cap read.
 func newCapReloadTest(t *testing.T, strict, diskSort bool, client capReloadClient) (*BlockAssembler, *capPositionStore) {

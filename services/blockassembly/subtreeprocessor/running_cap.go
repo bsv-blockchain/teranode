@@ -11,6 +11,7 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"golang.org/x/sync/semaphore"
 )
@@ -1004,8 +1005,9 @@ func (stp *SubtreeProcessor) readmitCapDrops(ctx context.Context, view *laneCapV
 		return
 	}
 
-	ok, err := stp.capReadmittable(ctx, order, drops, from)
+	ok, err := stp.capReadmittable(ctx, view.tip, order, drops, from)
 	if err != nil {
+		prometheusRunningCapReadmitReadFailures.Inc()
 		stp.logger.Warnf("[runningCap] reading whether %d dropped transactions may rejoin the pool failed, the next block retries: %v", len(order), err)
 
 		stp.droppedMu.Lock()
@@ -1130,12 +1132,17 @@ func (stp *SubtreeProcessor) capReadmitOrderLocked(view *laneCapView, from map[c
 	return order, drops
 }
 
+// capReadmitReadKeys is the most keys one store read of readmitCapDrops asks for, below Aerospike's
+// default batch-max-requests of 5,000. Tests lower it.
+var capReadmitReadKeys = 4096
+
 // capReadmittable reports, for each of order with its drop, whether it may rejoin the pool as far as
-// the store says: it is still unmined on the longest chain and not in a conflict, and each parent
+// the store says: it is still unmined on the longest chain, not in a conflict, and validated under
+// the next block's rules (capValidatedHeight, as admitTxLocked judges an arrival), and each parent
 // outside order is in the pool, mined by a block the processor moved onto (from), or mined on the
 // longest chain in the store. One the store does not hold, or a parent it does not hold, may not. It
-// reads the store in one batch.
-func (stp *SubtreeProcessor) capReadmittable(ctx context.Context, order []chainhash.Hash, drops []capDrop, from map[chainhash.Hash]bool) ([]bool, error) {
+// reads the store in batches of at most capReadmitReadKeys keys; tip is the block the pool sits on.
+func (stp *SubtreeProcessor) capReadmittable(ctx context.Context, tip uint32, order []chainhash.Hash, drops []capDrop, from map[chainhash.Hash]bool) ([]bool, error) {
 	inOrder := make(map[chainhash.Hash]struct{}, len(order))
 	for _, hash := range order {
 		inOrder[hash] = struct{}{}
@@ -1165,9 +1172,15 @@ func (stp *SubtreeProcessor) capReadmittable(ctx context.Context, order []chainh
 		}
 	}
 
-	if err := stp.utxoStore.BatchDecorate(ctx, reads, fields.UnminedSince, fields.Conflicting); err != nil {
-		return nil, err
+	for start := 0; start < len(reads); start += capReadmitReadKeys {
+		if err := stp.utxoStore.BatchDecorate(ctx, reads[start:min(start+capReadmitReadKeys, len(reads))],
+			fields.UnminedSince, fields.Conflicting, fields.BlockIDs); err != nil {
+			return nil, err
+		}
 	}
+
+	era := stp.txEra.Load()
+	blockHeights := make(map[uint32]uint32)
 
 	// state is 1 for a record unmined and not conflicting, 2 for one mined on the longest chain, 0 else
 	state := func(hash chainhash.Hash) (int, error) {
@@ -1202,6 +1215,15 @@ func (stp *SubtreeProcessor) capReadmittable(ctx context.Context, order []chainh
 
 		ok[i] = own == 1
 
+		if ok[i] && era != nil {
+			validated, err := stp.capValidatedHeight(ctx, reads[at[hash]].Data, tip, blockHeights)
+			if err != nil {
+				return nil, err
+			}
+
+			ok[i] = validated == 0 || (validated >= era.lo && validated <= era.hi)
+		}
+
 		for _, parent := range drops[i].inpoints.ParentTxHashes {
 			if !ok[i] {
 				break
@@ -1225,6 +1247,46 @@ func (stp *SubtreeProcessor) capReadmittable(ctx context.Context, order []chainh
 	}
 
 	return ok, nil
+}
+
+// capValidatedHeight dates an unmined record as a reload does (reloadValidatedHeight in block
+// assembly): the highest height of the blocks it is mined in when it has any, else its unmined_since
+// when that is within utxostore_unminedTxRetention of tip, else 0, which every era admits. Without a
+// blockchain client a mined record is also 0. blockHeights caches block id to height.
+func (stp *SubtreeProcessor) capValidatedHeight(ctx context.Context, data *meta.Data, tip uint32, blockHeights map[uint32]uint32) (uint32, error) {
+	if len(data.BlockIDs) == 0 {
+		retention := stp.settings.UtxoStore.UnminedTxRetention
+		unminedSince := uint32(max(data.UnminedSince, 0)) //nolint:gosec // a block height
+
+		if unminedSince > 1 && (tip <= retention || unminedSince > tip-retention) {
+			return unminedSince, nil
+		}
+
+		return 0, nil
+	}
+
+	if stp.blockchainClient == nil {
+		return 0, nil
+	}
+
+	var highest uint32
+
+	for _, id := range data.BlockIDs {
+		height, ok := blockHeights[id]
+		if !ok {
+			block, err := stp.blockchainClient.GetBlockByID(ctx, uint64(id))
+			if err != nil {
+				return 0, err
+			}
+
+			height = block.Height
+			blockHeights[id] = height
+		}
+
+		highest = max(highest, height)
+	}
+
+	return highest, nil
 }
 
 // pooledCapDrops returns, for each of hashes in the pool, its drop at height: its position, parents
