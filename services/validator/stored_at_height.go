@@ -94,18 +94,22 @@ func InputParents(ctx context.Context, utxoStore utxo.Store, tx *bt.Tx) ([]Input
 
 // readInputParent reads whether the tx hash is a coinbase and the lowest height it was mined at.
 func readInputParent(ctx context.Context, utxoStore utxo.Store, hash *chainhash.Hash) (InputParent, error) {
-	var parent InputParent
-
 	data, err := utxoStore.Get(ctx, hash, fields.IsCoinbase, fields.BlockHeights)
 	if err != nil {
-		return parent, err
+		return InputParent{}, err
 	}
 
-	parent.IsCoinbase = data.IsCoinbase
+	return inputParentFromMeta(hash, data.IsCoinbase, data.BlockHeights)
+}
 
-	if len(data.BlockHeights) > 0 {
-		parent.Height = data.BlockHeights[0]
-		for _, h := range data.BlockHeights[1:] {
+// inputParentFromMeta is the InputParent of the tx hash, from its stored coinbase flag and the
+// heights of the blocks holding it.
+func inputParentFromMeta(hash *chainhash.Hash, isCoinbase bool, blockHeights []uint32) (InputParent, error) {
+	parent := InputParent{IsCoinbase: isCoinbase}
+
+	if len(blockHeights) > 0 {
+		parent.Height = blockHeights[0]
+		for _, h := range blockHeights[1:] {
 			parent.Height = min(parent.Height, h)
 		}
 	} else if parent.IsCoinbase {
@@ -113,4 +117,135 @@ func readInputParent(ctx context.Context, utxoStore utxo.Store, hash *chainhash.
 	}
 
 	return parent, nil
+}
+
+// parentOutputHeight is the height the validator reads for a parent output the store found: the
+// height it was created at once mined, or the unconfirmedParentHeight sentinel while no block on
+// the chain holds it.
+func parentOutputHeight(answer utxo.ParentOutput) uint32 {
+	if answer.Status == utxo.ParentOutputMined {
+		return answer.Height
+	}
+
+	return unconfirmedParentHeight
+}
+
+// ApplyParentOutputs extends every input of tx from answers, the store's
+// ParentOutputsForValidation answers for its inputs in input order, and returns each input's
+// parent height, as the validator reads them when it accepts tx (resolveParentOutputs). Every
+// input is overwritten, whatever it carried. A missing parent is TX_MISSING_PARENT and a missing
+// output TX_INVALID; an answer the store could not give is a processing error.
+func ApplyParentOutputs(tx *bt.Tx, answers []utxo.ParentOutput) ([]uint32, error) {
+	txID := tx.TxIDChainHash().String()
+
+	if len(answers) != len(tx.Inputs) {
+		return nil, errors.NewProcessingError("[ApplyParentOutputs][%s] %d parent outputs for %d inputs", txID, len(answers), len(tx.Inputs))
+	}
+
+	// Every read fault first, as the validator does: a fault on one input must not be reported as
+	// a missing parent on another, which is a verdict.
+	for i, answer := range answers {
+		if answer.Err != nil {
+			return nil, errors.NewProcessingError("[ApplyParentOutputs][%s] error getting parent transaction %s", txID, tx.Inputs[i].PreviousTxIDChainHash(), answer.Err)
+		}
+	}
+
+	utxoHeights := make([]uint32, len(tx.Inputs))
+
+	for i, answer := range answers {
+		input := tx.Inputs[i]
+		parent := input.PreviousTxIDChainHash()
+
+		switch answer.Status {
+		case utxo.ParentOutputTxNotFound:
+			return nil, errors.NewTxMissingParentError("[ApplyParentOutputs][%s] "+missingParentMarker+"%s", txID, parent)
+		case utxo.ParentOutputNoSuchIndex:
+			return nil, errors.NewTxInvalidError("[ApplyParentOutputs][%s] parent transaction %s has no output %d", txID, parent, input.PreviousTxOutIndex)
+		case utxo.ParentOutputMined, utxo.ParentOutputNotMined:
+			utxoHeights[i] = parentOutputHeight(answer)
+		default:
+			return nil, errors.NewProcessingError("[ApplyParentOutputs][%s] store gave no answer for parent transaction %s", txID, parent)
+		}
+
+		input.PreviousTxSatoshis = answer.Satoshis
+		input.PreviousTxScript = answer.LockingScript
+	}
+
+	return utxoHeights, nil
+}
+
+// BatchInputParents is InputParents for many transactions: it reads each distinct parent once,
+// with one BatchDecorate. errs has, per transaction, a processing error when a read of one of its
+// parents failed, or else TX_MISSING_PARENT when the store does not hold one; a fault on one input
+// wins over a missing parent on another, as in the validator. err is set only when the store call
+// itself failed.
+func BatchInputParents(ctx context.Context, utxoStore utxo.Store, txs []*bt.Tx) (parents [][]InputParent, errs []error, err error) {
+	index := make(map[chainhash.Hash]int)
+	unresolved := make([]*utxo.UnresolvedMetaData, 0, len(txs))
+
+	for _, tx := range txs {
+		for _, input := range tx.Inputs {
+			hash := *input.PreviousTxIDChainHash()
+			if _, ok := index[hash]; ok {
+				continue
+			}
+
+			index[hash] = len(unresolved)
+			unresolved = append(unresolved, &utxo.UnresolvedMetaData{Hash: hash, Idx: len(unresolved), Fields: []fields.FieldName{fields.IsCoinbase, fields.BlockHeights}})
+		}
+	}
+
+	if len(unresolved) > 0 {
+		if err = utxoStore.BatchDecorate(ctx, unresolved, fields.IsCoinbase, fields.BlockHeights); err != nil {
+			return nil, nil, errors.NewProcessingError("[BatchInputParents] failed to read %d parents", len(unresolved), err)
+		}
+	}
+
+	parents = make([][]InputParent, len(txs))
+	errs = make([]error, len(txs))
+
+	for t, tx := range txs {
+		parents[t], errs[t] = txInputParents(tx, unresolved, index)
+	}
+
+	return parents, errs, nil
+}
+
+// txInputParents is the InputParents of tx from BatchInputParents' answers.
+func txInputParents(tx *bt.Tx, unresolved []*utxo.UnresolvedMetaData, index map[chainhash.Hash]int) ([]InputParent, error) {
+	parents := make([]InputParent, len(tx.Inputs))
+
+	var missing error
+
+	for i, input := range tx.Inputs {
+		hash := *input.PreviousTxIDChainHash()
+		item := unresolved[index[hash]]
+
+		var parent InputParent
+
+		err := item.Err
+
+		switch {
+		case err == nil && item.Data == nil, errors.Is(err, errors.ErrTxNotFound):
+			if missing == nil {
+				missing = errors.NewTxMissingParentError("[BatchInputParents][%s] "+missingParentMarker+"%s", tx.TxIDChainHash().String(), hash.String())
+			}
+
+			continue
+		case err == nil:
+			parent, err = inputParentFromMeta(&hash, item.Data.IsCoinbase, item.Data.BlockHeights)
+		}
+
+		if err != nil {
+			return nil, errors.NewProcessingError("[BatchInputParents][%s] failed to read parent %s", tx.TxIDChainHash().String(), hash.String(), err)
+		}
+
+		parents[i] = parent
+	}
+
+	if missing != nil {
+		return nil, missing
+	}
+
+	return parents, nil
 }

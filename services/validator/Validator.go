@@ -2654,10 +2654,8 @@ func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID st
 			return nil, everyParentNotFound(answers), errors.NewTxMissingParentError("[Validate][%s] "+missingParentMarker+"%s", txID, parentTxHash)
 		case utxo.ParentOutputNoSuchIndex:
 			return nil, false, errors.NewTxInvalidError("[Validate][%s] parent transaction %s has no output %d", txID, parentTxHash, input.PreviousTxOutIndex)
-		case utxo.ParentOutputMined:
-			utxoHeights[inputIdx] = answer.Height
-		case utxo.ParentOutputNotMined:
-			utxoHeights[inputIdx] = unconfirmedParentHeight
+		case utxo.ParentOutputMined, utxo.ParentOutputNotMined:
+			utxoHeights[inputIdx] = parentOutputHeight(answer)
 		default:
 			return nil, false, errors.NewProcessingError("[Validate][%s] store gave no answer for parent transaction %s", txID, parentTxHash)
 		}

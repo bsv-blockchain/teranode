@@ -1,6 +1,8 @@
 package subtreeprocessor
 
 import (
+	"sync"
+
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/model"
@@ -46,9 +48,10 @@ func (stp *SubtreeProcessor) TxEra() (lo, hi uint32, ok bool) {
 // was kept out. A refused transaction is recorded so its descendants are refused too,
 // which is why callers offer transactions in queue order, parents before children. An
 // admitted transaction that was refused before is forgotten, so its own descendants are
-// admitted again. The caller holds droppedMu.
-func (stp *SubtreeProcessor) admitTxLocked(hash chainhash.Hash, inpoints *subtreepkg.TxInpoints, height uint32) bool {
-	if era := stp.txEra.Load(); era != nil && height != 0 && (height < era.lo || height > era.hi) {
+// admitted again. era is the caller's one snapshot of stp.txEra, so every decision of one pass
+// sees the same rules. The caller holds droppedMu.
+func (stp *SubtreeProcessor) admitTxLocked(era *txEra, hash chainhash.Hash, inpoints *subtreepkg.TxInpoints, height uint32) bool {
+	if era.excludes(height) {
 		stp.recordDroppedLocked(hash)
 		return false
 	}
@@ -74,6 +77,18 @@ func (stp *SubtreeProcessor) admitTxLocked(hash chainhash.Hash, inpoints *subtre
 	return true
 }
 
+// excludes reports whether a transaction validated at height (0 when untagged) is under other
+// rules than era's. A nil era admits every height.
+func (era *txEra) excludes(height uint32) bool {
+	return era != nil && height != 0 && (height < era.lo || height > era.hi)
+}
+
+// below reports whether a transaction validated at height was validated under an earlier era's
+// rules: the case block assembly rechecks (TakeTxEraRecheckRequested).
+func (era *txEra) below(height uint32) bool {
+	return era != nil && height != 0 && height < era.lo
+}
+
 func (stp *SubtreeProcessor) recordDroppedLocked(hash chainhash.Hash) {
 	if stp.droppedTxs == nil {
 		stp.droppedTxs = make(map[chainhash.Hash]struct{})
@@ -93,13 +108,15 @@ func (stp *SubtreeProcessor) filterTxEra(batches []*TxBatch) {
 	stp.droppedMu.Lock()
 	defer stp.droppedMu.Unlock()
 
+	era := stp.txEra.Load()
+
 	for _, b := range batches {
 		// One height per node, or none: anything else is untagged.
 		if len(b.validatedHeights) != len(b.nodes) {
 			b.validatedHeights = nil
 		}
 
-		if len(stp.droppedTxs) == 0 && stp.allInTxEra(b.validatedHeights) {
+		if len(stp.droppedTxs) == 0 && allInTxEra(era, b.validatedHeights) {
 			continue
 		}
 
@@ -111,7 +128,14 @@ func (stp *SubtreeProcessor) filterTxEra(batches []*TxBatch) {
 				height = b.validatedHeights[i]
 			}
 
-			if !stp.admitTxLocked(b.nodes[i].Hash, b.txInpoints[i], height) {
+			height, recheck := stp.rechecked(era, b.nodes[i].Hash, height)
+
+			if !stp.admitTxLocked(era, b.nodes[i].Hash, b.txInpoints[i], height) {
+				// No reload follows a dequeue: block assembly runs one to recheck it.
+				if recheck {
+					stp.txEraRecheckRequested.Store(true)
+				}
+
 				continue
 			}
 
@@ -143,17 +167,103 @@ func (stp *SubtreeProcessor) filterTxEra(batches []*TxBatch) {
 	}
 }
 
+// rechecked returns the height the dequeue admits a transaction validated at height under, and
+// whether it asks block assembly to recheck it. A transaction validated below the era that block
+// assembly's recheck passed (TxEraVerdicts), or that is in the template already, takes the era's
+// lowest height: a late copy still carrying its old height must not drop it, and with it its
+// descendants, after the recheck admitted it. One whose recheck failed keeps its height and is
+// dropped without asking again; any other below the era asks for a recheck.
+func (stp *SubtreeProcessor) rechecked(era *txEra, hash chainhash.Hash, height uint32) (uint32, bool) {
+	if !era.below(height) {
+		return height, false
+	}
+
+	passed, seen := stp.txEraVerdicts.Lookup(era.lo, hash)
+
+	switch {
+	case passed || stp.currentTxMap != nil && stp.currentTxMap.Exists(hash):
+		return era.lo, false
+	case seen:
+		return height, false
+	default:
+		return height, true
+	}
+}
+
+// TxEraVerdicts returns block assembly's recheck verdicts for the current era.
+func (stp *SubtreeProcessor) TxEraVerdicts() *TxEraVerdicts {
+	return &stp.txEraVerdicts
+}
+
+// TxEraVerdicts remembers, for the era starting at lo, whether each transaction block assembly
+// rechecked under that era's rules passed. Block assembly records them and keeps only those of
+// the transactions its last reload rechecked (Retain), so it holds the unmined transactions
+// validated below the era, not every one ever rechecked; the dequeue reads them (rechecked). A
+// verdict holds for the whole era: a pass is not checked again after a reset onto a fork in the
+// same era with a lower median time, and a refusal for finality stays one after its lock time
+// passes, until the transaction is validated again. Block assembly has the same limit for an
+// in-era transaction, which it never rechecks.
+type TxEraVerdicts struct {
+	mu     sync.Mutex
+	lo     uint32
+	passed map[chainhash.Hash]bool
+}
+
+// With runs fn with the verdicts of the era starting at lo, under the lock: emptied if they were
+// for another era. fn may change the map.
+func (v *TxEraVerdicts) With(lo uint32, fn func(passed map[chainhash.Hash]bool)) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+
+	if v.passed == nil || v.lo != lo {
+		v.lo = lo
+		v.passed = make(map[chainhash.Hash]bool)
+	}
+
+	fn(v.passed)
+}
+
+// Lookup returns whether hash passed its recheck for the era starting at lo, and whether it was
+// rechecked for it at all.
+func (v *TxEraVerdicts) Lookup(lo uint32, hash chainhash.Hash) (passed, seen bool) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+
+	if v.lo != lo {
+		return false, false
+	}
+
+	passed, seen = v.passed[hash]
+
+	return passed, seen
+}
+
+// Retain forgets the verdicts of the era starting at lo for every transaction not in keep, and
+// every verdict of another era.
+func (v *TxEraVerdicts) Retain(lo uint32, keep map[chainhash.Hash]struct{}) {
+	v.With(lo, func(passed map[chainhash.Hash]bool) {
+		for hash := range passed {
+			if _, ok := keep[hash]; !ok {
+				delete(passed, hash)
+			}
+		}
+	})
+}
+
+// Len returns how many verdicts are remembered.
+func (v *TxEraVerdicts) Len() int {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+
+	return len(v.passed)
+}
+
 // allInTxEra reports whether every height is untagged (0) or under the next block's rules, so
 // admitTxLocked would admit each one while nothing is kept out. It lets the common batch skip
 // the per-transaction pass.
-func (stp *SubtreeProcessor) allInTxEra(heights []uint32) bool {
-	era := stp.txEra.Load()
-	if era == nil {
-		return true
-	}
-
+func allInTxEra(era *txEra, heights []uint32) bool {
 	for _, h := range heights {
-		if h != 0 && (h < era.lo || h > era.hi) {
+		if era.excludes(h) {
 			return false
 		}
 	}
@@ -165,7 +275,8 @@ func (stp *SubtreeProcessor) allInTxEra(heights []uint32) bool {
 // given. validatedHeights holds, per transaction, the height it was validated at (0 when
 // unknown); block assembly derives it (see BlockAssembler.reloadValidatedHeights).
 func (stp *SubtreeProcessor) FilterUnminedTxEra(txs []*utxostore.UnminedTransaction, validatedHeights []uint32) []*utxostore.UnminedTransaction {
-	if stp.txEra.Load() == nil && stp.droppedCount.Load() == 0 {
+	era := stp.txEra.Load()
+	if era == nil && stp.droppedCount.Load() == 0 {
 		return txs
 	}
 
@@ -180,7 +291,7 @@ func (stp *SubtreeProcessor) FilterUnminedTxEra(txs []*utxostore.UnminedTransact
 			height = validatedHeights[i]
 		}
 
-		admitted := stp.admitTxLocked(tx.Node.Hash, tx.TxInpoints, height)
+		admitted := stp.admitTxLocked(era, tx.Node.Hash, tx.TxInpoints, height)
 
 		switch {
 		case admitted && kept != nil:
@@ -366,4 +477,11 @@ func (stp *SubtreeProcessor) strandedHeldNotMined(movedBack map[chainhash.Hash]b
 	}
 
 	return out
+}
+
+// TakeTxEraRecheckRequested reports, and clears, whether the dequeue kept a transaction out
+// because it was validated under an earlier era's rules since the last call. No reload follows a
+// dequeue, so block assembly answers with one, which rechecks it under the next block's rules.
+func (stp *SubtreeProcessor) TakeTxEraRecheckRequested() bool {
+	return stp.txEraRecheckRequested.CompareAndSwap(true, false)
 }
