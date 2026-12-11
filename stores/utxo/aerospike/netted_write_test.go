@@ -3066,8 +3066,6 @@ func failRelease(tx *bt.Tx) func(chainhash.Hash) error {
 	}
 }
 
-// On the level path a record the first wave found, and a release deleted before its level, is written
-// again at its level with the list's lane position, so that position is held and not counted burned.
 // A list that finds T's record marked by a release still running carries the release on and writes T
 // again, on each path that writes a found record, so the release's delete cannot leave T's inputs spent
 // by no record.
@@ -3164,9 +3162,13 @@ func TestNettedListWriteCarriesOnAReleaseItFinds(t *testing.T) {
 	for _, tc := range []struct {
 		name  string
 		marks int
+		// deleteBeforeLastRelease: another release deletes T after the last write's spends landed, so the
+		// list's last release finds no record and gives nothing back.
+		deleteBeforeLastRelease bool
 	}{
 		{name: "a record marked again before the rewrite is carried on again", marks: 2},
 		{name: "a record marked before every write fails the transaction, naming nothing", marks: utxostore.MaxMarkedWrites},
+		{name: "a record another release deletes before the last release has the last spends given back", marks: utxostore.MaxMarkedWrites, deleteBeforeLastRelease: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client, store := newNettedStore(t)
@@ -3174,7 +3176,12 @@ func TestNettedListWriteCarriesOnAReleaseItFinds(t *testing.T) {
 
 			const height = 1800
 
-			a := nettedOutside(t, 0x7d100800+uint32(tc.marks)) //nolint:gosec // two rows
+			lock := uint32(0x7d100800) + uint32(tc.marks)*0x10 //nolint:gosec // three rows
+			if tc.deleteBeforeLastRelease {
+				lock++
+			}
+
+			a := nettedOutside(t, lock)
 			_, _, err := store.SpendAndCreate(ctx, a, height-1, utxostore.WithCreateOnly())
 			require.NoError(t, err)
 
@@ -3201,6 +3208,17 @@ func TestNettedListWriteCarriesOnAReleaseItFinds(t *testing.T) {
 				if putErr := client.Put(nil, key, aerospike.BinMap{fields.Conflicting.String(): true}); putErr != nil {
 					markErr = putErr
 				}
+			}
+
+			releases := 0
+			rec.releaseErr = func(chainhash.Hash) error {
+				if releases++; tc.deleteBeforeLastRelease && releases == utxostore.MaxMarkedWrites {
+					if _, delErr := client.Delete(nil, key); delErr != nil {
+						return delErr
+					}
+				}
+
+				return nil
 			}
 
 			results, err := utxostore.DefaultSpendAndCreateMulti(ctx, rec, utxostore.UniformSpendAndCreateMultiWidths(64), []*bt.Tx{tx}, height, utxostore.WithIgnoreLocked(true))
@@ -3239,6 +3257,8 @@ func TestNettedListWriteCarriesOnAReleaseItFinds(t *testing.T) {
 	})
 }
 
+// On the level path a record the first wave found, and a release deleted before its level, is written
+// again at its level with the list's lane position, so that position is held and not counted burned.
 func TestNettedLevelPathHoldsTheLanePositionOfARecreatedRecord(t *testing.T) {
 	_, store := newNettedStore(t, func(s *settings.Settings) { s.UtxoStore.LaneMigration = settings.LaneMigrationShadow })
 	ctx := context.Background()

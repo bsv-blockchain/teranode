@@ -864,11 +864,37 @@ func spendAndCreateFound(ctx context.Context, s SpendAndCreateMultiStore, w Unfi
 
 			return nil, spends, errors.NewProcessingError("SpendAndCreateMulti: carrying on the release of %s, which a settle or a release marked, failed", txid, releaseErr)
 		case writes == MaxMarkedWrites:
-			// The release gave this call's spends back and deleted the record, so failing here leaves
-			// nothing naming tx, where reporting the marked record as existing could.
-			return nil, nil, errors.NewProcessingError("SpendAndCreateMulti: %s was found marked by a settle or a release on each of %d writes", txid, MaxMarkedWrites)
+			// Failing here, after the release, leaves no spend of this call naming a missing record,
+			// where reporting the marked record as existing could.
+			probed, failErr := FailMarkedWrites(ctx, w, tx, txid, blockHeight)
+			if !probed {
+				return nil, spends, failErr
+			}
+
+			return nil, nil, failErr
 		}
 	}
+}
+
+// FailMarkedWrites fails a call that found tx's record marked by a settle or a release on each of
+// MaxMarkedWrites writes, after its last release. That release gave none of this call's spends back when
+// another release had deleted the record first, so they are given back here while tx has no record
+// (ReverseMissing), under the store's rollback bound detached from ctx. probed is false when that probe
+// or give-back failed, which is reported as a list reports it. A nil w, a store with no unfinished
+// records, only builds the error.
+func FailMarkedWrites(ctx context.Context, w UnfinishedListWriter, tx *bt.Tx, txid chainhash.Hash, blockHeight uint32) (probed bool, err error) {
+	if w == nil {
+		return true, errors.NewProcessingError("%s was found marked by a settle or a release on each of %d writes", txid, MaxMarkedWrites)
+	}
+
+	reverseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackBound(w))
+	defer cancel()
+
+	if _, reverseErr := reverseMissing(reverseCtx, w, tx, txid, blockHeight); reverseErr != nil {
+		return false, errors.NewProcessingError("%s was found marked by a settle or a release on each of %d writes, and giving back its spends failed", txid, MaxMarkedWrites, reverseErr)
+	}
+
+	return true, errors.NewProcessingError("%s was found marked by a settle or a release on each of %d writes", txid, MaxMarkedWrites)
 }
 
 // MaxMarkedWrites is how many times one call writes a transaction whose record it keeps finding marked

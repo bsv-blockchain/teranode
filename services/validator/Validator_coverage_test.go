@@ -1593,8 +1593,8 @@ func TestValidator_CreateConflicting_UnfinishedRecordOnAerospike(t *testing.T) {
 		// finished: the record is finished, holding its input, so the delete is no release's.
 		deletedBeforeRead, finished bool
 		// remarks: another list creates the record again and another release marks it before this many
-		// of the validator's rewrites.
-		remarks int
+		// of the validator's rewrites. deleteAtRead: the read the delete comes before.
+		remarks, deleteAtRead int
 	}{
 		{name: "a finished double spend holds the input"},
 		{name: "an unfinished double spend holds the input", unfinishedWinner: true},
@@ -1605,6 +1605,7 @@ func TestValidator_CreateConflicting_UnfinishedRecordOnAerospike(t *testing.T) {
 		{name: "a fenced record another release deletes before the read is written valid", marked: true, deletedBeforeRead: true},
 		{name: "a fence marked again before the rewrite is released again and written valid", marked: true, remarks: 1},
 		{name: "a fence marked again before every rewrite fails, naming nothing", marked: true, remarks: utxo.MaxMarkedWrites - 1},
+		{name: "a fence another release deletes before the last read has the last spends given back", marked: true, remarks: utxo.MaxMarkedWrites - 1, deletedBeforeRead: true, deleteAtRead: utxo.MaxMarkedWrites},
 		{name: "a finished record deleted before the read is not written again", finished: true, deletedBeforeRead: true},
 		{name: "a settled record's unfinished child gives back its outside spend", unfinishedChild: true},
 	} {
@@ -1709,7 +1710,7 @@ func TestValidator_CreateConflicting_UnfinishedRecordOnAerospike(t *testing.T) {
 				key, keyErr := aerospike.NewKey(db.GetNamespace(), db.GetName(), tx.TxIDChainHash()[:])
 				require.NoError(t, keyErr)
 
-				validatorStore = &deleteBeforeReadStore{Store: store, target: *tx.TxIDChainHash(), drop: func() {
+				validatorStore = &deleteBeforeReadStore{Store: store, target: *tx.TxIDChainHash(), at: tc.deleteAtRead, drop: func() {
 					_, delErr := db.GetClient().Delete(nil, key)
 					require.Nil(t, delErr)
 				}}
@@ -1824,22 +1825,29 @@ type deleteBeforeReadStore struct {
 	utxo.Store
 
 	target chainhash.Hash
-	once   sync.Once
-	drop   func()
+	// at is the read of target the delete comes before, the first when zero.
+	at, reads int
+	drop      func()
+}
+
+func (s *deleteBeforeReadStore) read(hash *chainhash.Hash) {
+	if *hash != s.target {
+		return
+	}
+
+	if s.reads++; s.reads == max(s.at, 1) {
+		s.drop()
+	}
 }
 
 func (s *deleteBeforeReadStore) GetMeta(ctx context.Context, hash *chainhash.Hash, data *meta.Data) error {
-	if *hash == s.target {
-		s.once.Do(s.drop)
-	}
+	s.read(hash)
 
 	return s.Store.GetMeta(ctx, hash, data)
 }
 
 func (s *deleteBeforeReadStore) Get(ctx context.Context, hash *chainhash.Hash, fieldNames ...fields.FieldName) (*meta.Data, error) {
-	if *hash == s.target {
-		s.once.Do(s.drop)
-	}
+	s.read(hash)
 
 	return s.Store.Get(ctx, hash, fieldNames...)
 }

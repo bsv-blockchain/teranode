@@ -1371,7 +1371,7 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 
 		// Each write can find the record marked again, by the release of one another list created after
 		// the last release here, so every answer is checked. Past utxo.MaxMarkedWrites the call fails
-		// after a release, which leaves nothing naming the transaction.
+		// after a release and gives back any spend of its own that names a missing record.
 		for writes := 1; errors.Is(err, errors.ErrTxExists); writes++ {
 			existing, rewrite, fenceErr = v.releaseFencedRecord(decoupledCtx, tx, blockHeight, errors.Is(err, errors.ErrTxConflicting))
 			if fenceErr != nil {
@@ -1383,7 +1383,11 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 			}
 
 			if writes == utxo.MaxMarkedWrites {
-				return nil, errors.NewProcessingError("[Validate][%s] the tx's record was found marked by a settle or a release on each of %d writes", txID, utxo.MaxMarkedWrites)
+				// The record is marked only on a store that writes unfinished records.
+				w, _ := utxo.As[utxo.UnfinishedListWriter](v.utxoStore)
+				_, failErr := utxo.FailMarkedWrites(decoupledCtx, w, tx, *tx.TxIDChainHash(), blockHeight)
+
+				return nil, errors.NewProcessingError("[Validate][%s] writing the tx failed", txID, failErr)
 			}
 
 			txMetaData, spentUtxos, err = v.spendAndCreateInUtxoStore(decoupledCtx, tx, blockHeight, addToBlockAssembly, validationOptions, parentLanes)

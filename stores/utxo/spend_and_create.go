@@ -545,7 +545,7 @@ func unspendDetached(ctx context.Context, logger ulogger.Logger, s SequentialSto
 
 // rollbackBound is the store's SpendRollbackTimeout, or defaultSequentialRollbackTimeout when the store
 // names none.
-func rollbackBound(s SequentialStore) time.Duration {
+func rollbackBound(s any) time.Duration {
 	if b, ok := s.(spendRollbackBounded); ok && b.SpendRollbackTimeout() > 0 {
 		return b.SpendRollbackTimeout()
 	}
