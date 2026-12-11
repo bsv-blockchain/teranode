@@ -378,6 +378,32 @@ func TestPruneJudgeEachReason(t *testing.T) {
 	}
 }
 
+// What a store at rows or lanes does with each verdict on a record today deletes: a conflict loser
+// goes whatever the lane rule says, a keep or a fault is pushed back, a passing reason retries.
+func TestPruneVerdictFate(t *testing.T) {
+	cases := []struct {
+		v           PruneVerdict
+		conflicting bool
+		want        PruneFate
+	}{
+		{v: PruneVerdict{PruneDelete, ReasonSettled}, want: FateDelete},
+		{v: PruneVerdict{PruneKeep, ReasonConflicting}, conflicting: true, want: FateDelete},
+		{v: PruneVerdict{PruneKeep, ReasonSpenderUnmined}, conflicting: true, want: FateDelete},
+		{v: PruneVerdict{PruneCannotJudge, ReasonNotLoaded}, conflicting: true, want: FateDelete},
+		{v: PruneVerdict{PruneKeep, ReasonSpenderShallow}, want: FatePushBack},
+		{v: PruneVerdict{PruneCannotJudge, ReasonNoPosition}, want: FatePushBack},
+		{v: PruneVerdict{PruneCannotJudge, ReasonCoinbase}, want: FatePushBack},
+		{v: PruneVerdict{PruneCannotJudge, ReasonNotReady}, want: FateRetry},
+		{v: PruneVerdict{PruneCannotJudge, ReasonNotLoaded}, want: FateRetry},
+		{v: PruneVerdict{PruneCannotJudge, ReasonNoRows}, want: FateRetry},
+		{v: PruneVerdict{PruneCannotJudge, ReasonSpenderUnread}, want: FateRetry},
+	}
+
+	for _, tc := range cases {
+		require.Equal(t, tc.want, tc.v.Fate(tc.conflicting), "%s %s conflicting=%v", tc.v.Lanes, tc.v.Reason, tc.conflicting)
+	}
+}
+
 // TestPruneJudgeBelowTheFloor: a parent and spender whose blocks folded answer from the floor, one
 // comparison, and are settled.
 func TestPruneJudgeBelowTheFloor(t *testing.T) {

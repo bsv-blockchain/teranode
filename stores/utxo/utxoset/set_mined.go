@@ -3,12 +3,15 @@ package utxoset
 import (
 	"context"
 	"slices"
+	"sync/atomic"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/jackc/pgx/v5"
+	"golang.org/x/sync/errgroup"
 )
 
 // recordMinedSQL records that one block contains each listed transaction: one containment row
@@ -40,11 +43,17 @@ import (
 // OFFSET 0 fence, which is the shape every other by-txid probe of tx_mined in this store takes,
 // and for the same reason: written as a join the planner is free to hash the keys against a
 // whole partition.
+//
+// A transaction a block contains must not stay locked, so the row is written without the
+// locked bit ($7) at any height, and the mine releases the lock everywhere else next. It returns
+// each row it wrote; the release skips a transaction only when it wrote one and the marker
+// clear, which re-reads the identity row under its row lock, finds the row unlocked
+// (recordMined).
 const recordMinedSQL = `
 INSERT INTO tx_mined (txid, mined_height, block_id, subtree_idx, created_height,
                       size_in_bytes, fee, tx_inpoints, locktime, created_at, flags)
 SELECT k.txid, $3::int, $4::int, $5::int, p.created_height, p.size_in_bytes, p.fee,
-       p.tx_inpoints, p.locktime, p.created_at, p.flags
+       p.tx_inpoints, p.locktime, p.created_at, p.flags & ~$7::smallint
   FROM unnest($2::bytea[]) AS k(txid)
  CROSS JOIN LATERAL (
    (SELECT 1 AS pri, i.created_height, i.size_in_bytes, i.fee, i.tx_inpoints, i.locktime,
@@ -61,12 +70,13 @@ SELECT k.txid, $3::int, $4::int, $5::int, p.created_height, p.size_in_bytes, p.f
      LIMIT 1)
    ORDER BY pri LIMIT 1 OFFSET 0
  ) AS p
-ON CONFLICT (txid, mined_height, block_id) DO NOTHING`
+ON CONFLICT (txid, mined_height, block_id) DO NOTHING
+RETURNING txid`
 
 // recordMinedLaneSQL is recordMinedSQL carrying lane_position, for a database that has the column.
 var recordMinedLaneSQL = laneStatement(recordMinedSQL,
 	"created_at, flags)\nSELECT k.txid", "created_at, flags, lane_position)\nSELECT k.txid",
-	"p.tx_inpoints, p.locktime, p.created_at, p.flags\n", "p.tx_inpoints, p.locktime, p.created_at, p.flags, p.lane_position\n",
+	"p.tx_inpoints, p.locktime, p.created_at, p.flags & ~$7::smallint\n", "p.tx_inpoints, p.locktime, p.created_at, p.flags & ~$7::smallint, p.lane_position\n",
 	"i.created_at, i.flags\n", "i.created_at, i.flags, i.lane_position\n",
 	"m.created_at, m.flags\n", "m.created_at, m.flags, m.lane_position\n",
 )
@@ -75,7 +85,7 @@ var recordMinedLaneSQL = laneStatement(recordMinedSQL,
 // inpoints, for a database with that column (Store.laneParentColumn).
 var recordMinedLaneParentSQL = laneStatement(recordMinedLaneSQL,
 	"created_at, flags, lane_position)\nSELECT k.txid", "created_at, flags, lane_position, parent_lane_positions)\nSELECT k.txid",
-	"p.tx_inpoints, p.locktime, p.created_at, p.flags, p.lane_position\n", "p.tx_inpoints, p.locktime, p.created_at, p.flags, p.lane_position, p.parent_lane_positions\n",
+	"p.tx_inpoints, p.locktime, p.created_at, p.flags & ~$7::smallint, p.lane_position\n", "p.tx_inpoints, p.locktime, p.created_at, p.flags & ~$7::smallint, p.lane_position, p.parent_lane_positions\n",
 	"i.created_at, i.flags, i.lane_position\n", "i.created_at, i.flags, i.lane_position, i.parent_lane_positions\n",
 	"m.created_at, m.flags, m.lane_position\n", "m.created_at, m.flags, m.lane_position, m.parent_lane_positions\n",
 )
@@ -95,12 +105,19 @@ func (s *Store) recordMinedForm() string {
 //
 // A row whose marker is already clear is not written, so a second block containing the same
 // transactions, a competing block at the same height, locks none of their identity rows.
+//
+// It returns each row it cleared with whether that row is locked ($3). An update waits for a
+// writer still holding a row it matches and then reads the row that writer committed, so a lock
+// set while the mine runs is seen here for a row whose marker is still set. A row whose marker
+// is already clear is not matched and not waited for, and a fork block's mine runs no marker
+// clear; recordMined releases those as main does, and a lock not yet committed can survive it.
 const clearMarkerSQL = `
 UPDATE tx_ident i
    SET off_chain_since = NULL
  WHERE i.leaf = $1::smallint
    AND i.txid = ANY($2::bytea[])
-   AND i.off_chain_since IS NOT NULL`
+   AND i.off_chain_since IS NOT NULL
+RETURNING i.txid, (i.flags & $3::smallint) <> 0`
 
 // releaseIdentLockSQL clears the locked bit of every listed identity row that still has it, and
 // returns the transactions it released. Same key shape as clearMarkerSQL. A row already
@@ -154,6 +171,10 @@ RETURNING m.txid`
 // mine's own transaction, so a reader never sees a transaction contained in a block and still
 // locked. The UTXO rows follow in releaseUTXOLocks.
 func releaseLocksOnMine(ctx context.Context, q querier, txids [][]byte, floor int32) ([][]byte, error) {
+	if len(txids) == 0 {
+		return nil, nil
+	}
+
 	seen := make(map[chainhash.Hash]struct{})
 
 	var released [][]byte
@@ -186,6 +207,78 @@ func releaseLocksOnMine(ctx context.Context, q querier, txids [][]byte, floor in
 	add(hs)
 
 	return released, nil
+}
+
+// clearedRow is one identity row the marker clear cleared, and whether that row is locked.
+type clearedRow struct {
+	txid   chainhash.Hash
+	locked bool
+}
+
+// insertMined runs the insert for one leaf group and returns the txids it wrote a containment
+// row for.
+func (s *Store) insertMined(ctx context.Context, q querier, g leafBatch, info utxo.MinedBlockInfo, floor int32) ([]chainhash.Hash, error) {
+	rows, err := q.Query(ctx, s.recordMinedForm(), g.leaf, g.txids,
+		int32(info.BlockHeight), int32(info.BlockID), int32(info.SubtreeIdx), floor, FlagLocked) //nolint:gosec // heights and ids fit
+	if err != nil {
+		return nil, errors.NewStorageError("[utxoset][SetMinedMulti] record mined", err)
+	}
+	defer rows.Close()
+
+	inserted := make([]chainhash.Hash, 0, len(g.txids))
+
+	for rows.Next() {
+		var txid []byte
+
+		if err := rows.Scan(&txid); err != nil {
+			return nil, errors.NewStorageError("[utxoset][SetMinedMulti] record mined", err)
+		}
+
+		inserted = append(inserted, chainhash.Hash(txid))
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, errors.NewStorageError("[utxoset][SetMinedMulti] record mined", err)
+	}
+
+	return inserted, nil
+}
+
+// clearMarker clears one leaf group's unmined markers and returns each row it cleared with
+// whether that row is locked (clearMarkerSQL).
+func clearMarker(ctx context.Context, q querier, g leafBatch) ([]clearedRow, error) {
+	rows, err := q.Query(ctx, clearMarkerSQL, g.leaf, g.txids, FlagLocked)
+	if err != nil {
+		return nil, errors.NewStorageError("[utxoset][SetMinedMulti] clear marker", err)
+	}
+
+	return scanLockedRows(rows, len(g.txids), "clear marker")
+}
+
+// scanLockedRows reads clearMarker's (txid, locked) rows, and closes them.
+func scanLockedRows(rows pgx.Rows, capacity int, what string) ([]clearedRow, error) {
+	defer rows.Close()
+
+	out := make([]clearedRow, 0, capacity)
+
+	for rows.Next() {
+		var (
+			txid   []byte
+			locked bool
+		)
+
+		if err := rows.Scan(&txid, &locked); err != nil {
+			return nil, errors.NewStorageError("[utxoset][SetMinedMulti] %s", what, err)
+		}
+
+		out = append(out, clearedRow{txid: chainhash.Hash(txid), locked: locked})
+	}
+
+	if err := rows.Err(); err != nil {
+		return nil, errors.NewStorageError("[utxoset][SetMinedMulti] %s", what, err)
+	}
+
+	return out, nil
 }
 
 // releaseUTXOLocks clears the locked bit on the UTXOs of the transactions releaseLocksOnMine
@@ -317,67 +410,32 @@ func (s *Store) SetMinedMulti(ctx context.Context, hashes []*chainhash.Hash,
 		return s.minedIDsByTxid(ctx, txids, floor)
 	}
 
-	// A deadlock with a concurrent release or mine is run again; see withDeadlockRetry.
-	var quiet bool
-
-	err := withDeadlockRetry(ctx, "record_mined", func() error {
-		var rerr error
-
-		quiet, rerr = s.recordMined(ctx, txids, info)
-
-		return rerr
-	})
-	if err != nil {
-		return nil, err
-	}
-
 	// At shadow the read-back also reads each record's own lane position, for block validation's
 	// lanes membership check.
-	var lanes map[chainhash.Hash]uint64
-	if info.LanePositions != nil && s.laneColumn {
-		lanes = make(map[chainhash.Hash]uint64, len(txids))
-	}
+	wantLanes := info.LanePositions != nil && s.laneColumn
 
-	out, err := s.readMinedIDs(ctx, txids, floor, lanes)
+	out, lanes, quiet, err := s.recordMinedByLeaf(ctx, txids, info, floor, wantLanes)
 	if err != nil {
 		return nil, err
 	}
 
 	defer answerMinedLanes(info.LanePositions.Batch(utxo.MinedLaneRouteUtxoset), hashes, lanes)
 
-	// A success below the fence that inserted nothing reports the submitted block id for every
-	// hash, or the caller's coverage check (model/update-tx-mined.go) would count a gap and the
-	// retry loop the quiet outcome exists to end would run anyway.
-	if quiet {
-		for _, h := range hashes {
-			if h == nil {
-				continue
-			}
-
-			ids := out[*h]
-
-			found := false
-
-			for _, id := range ids {
-				if id == info.BlockID {
-					found = true
-
-					break
-				}
-			}
-
-			if !found {
-				out[*h] = append(ids, info.BlockID)
-			}
-		}
-
-		return out, nil
-	}
-
 	var missing []chainhash.Hash
 
 	for _, h := range hashes {
 		if h == nil {
+			continue
+		}
+
+		// A success below the fence that inserted nothing reports the submitted block id for
+		// every hash of that leaf, or the caller's coverage check (model/update-tx-mined.go)
+		// would count a gap and the retry loop the quiet outcome exists to end would run anyway.
+		if _, ok := quiet[*h]; ok {
+			if !slices.Contains(out[*h], info.BlockID) {
+				out[*h] = append(out[*h], info.BlockID)
+			}
+
 			continue
 		}
 
@@ -448,6 +506,11 @@ func (s *Store) answerMinedLongAgo(ctx context.Context, missing []chainhash.Hash
 		return err
 	}
 
+	var notFound []chainhash.Hash
+
+	unmarked := 0
+	answered := 0
+
 	for _, h := range missing {
 		if ferr, failed := res.failed[h]; failed {
 			return ferr
@@ -455,18 +518,178 @@ func (s *Store) answerMinedLongAgo(ctx context.Context, missing []chainhash.Hash
 
 		d, ok := res.found[h]
 		if !ok || len(d.BlockIDs) == 0 {
-			return errors.NewTxNotFoundError("[utxoset][SetMinedMulti] %s", h.String())
+			notFound = append(notFound, h)
+
+			if ok {
+				unmarked++ // a record the write left without a block id
+			}
+
+			continue
 		}
 
 		ids := append([]uint32(nil), d.BlockIDs...)
 		if !slices.Contains(ids, info.BlockID) {
 			ids = append(ids, info.BlockID)
+			answered++ // answered with the block's id, which recordMined did not write
 		}
 
 		out[h] = ids
 	}
 
+	if len(notFound) > 0 {
+		err := errors.NewTxNotFoundError("[utxoset][SetMinedMulti] %s (%d not found, %d of them with a record and no block id)", notFound[0].String(), len(notFound), unmarked)
+		if unmarked > 0 || answered > 0 {
+			return err
+		}
+
+		// recordMined wrote and unlocked every other transaction in one database transaction, so
+		// the error says only records are missing.
+		return utxo.MarkSetMinedOnlyMissing(err)
+	}
+
 	return nil
+}
+
+// mineNotes collects the skips and refusals of one record-mined call's leaves, so that count
+// can report each once per call, as it did before the call was split by leaf.
+type mineNotes struct {
+	droppedSkip    atomic.Bool
+	offChainInsert atomic.Bool
+	refused        atomic.Bool
+}
+
+// count adds one to each metric whose outcome some leaf of the call met.
+func (n *mineNotes) count() {
+	if n.droppedSkip.Load() {
+		fenceNoops.WithLabelValues("dropped_skip").Inc()
+	}
+
+	if n.offChainInsert.Load() {
+		fenceNoops.WithLabelValues("off_chain_insert").Inc()
+	}
+
+	if n.refused.Load() {
+		boundaryRefusals.WithLabelValues("record_mined").Inc()
+	}
+}
+
+// leafConcurrency is how many of a call's leaf transactions run at once. Each holds one pool
+// connection and takes no second one, so, as multiConcurrency does, at most half the pool, and
+// at most one per leaf.
+func (s *Store) leafConcurrency() int {
+	return min(max(int(s.pool.Config().MaxConns)/2, 1), NumLeaves)
+}
+
+// recordMinedByLeaf records the block against each leaf group of txids in its own database
+// transaction, all of them side by side, and reads each group's block ids back. It returns the
+// merged block ids, the merged lane positions (nil unless wantLanes), and the transactions of
+// every leaf whose write was the quiet outcome below the fence.
+//
+// One database transaction per call made the mined step serial. Block validation marks a block
+// with one goroutine per subtree, each calling SetMinedMulti in turn, so a subtree of a million
+// transactions is about a thousand calls one after another. Under the validator's write load
+// each call waits behind the WAL, and a test network's mined step took five to seventeen
+// minutes a block against a block every four. Eight transactions side by side wait in parallel.
+//
+// A reader can now see some leaves of a call recorded before the others, as it already sees
+// some calls of a block recorded before the others. For each transaction nothing changes:
+//
+//   - Nothing in a write spans two leaves. A transaction's identity row, its UTXO rows and the
+//     lookups recordMined makes all route by the same leaf, so each leaf's write locks rows of
+//     that leaf only and no two of them can deadlock. The ascending leaf order leafGroups gives
+//     still orders the locks within each.
+//   - The containment row and the cleared marker of one transaction still commit together, in
+//     that transaction's leaf.
+//   - A call was never all-or-nothing for a block. Every caller splits a large set of
+//     transactions into calls of a configured size, each its own transaction: block validation's
+//     setTxMined, quick validation and its heal through SetMinedMultiChunked, and repair_unmined.
+//     A leaf that commits while another fails leaves the state one call committing while a later
+//     one fails already left, which each caller already recovers from, and a retry inserts no
+//     containment row twice.
+//   - Each leaf takes the fence lock and reads the fence in its own transaction, so no leaf
+//     writes under a fence it did not read. The fence can rise between two leaves' commits, as
+//     it can between two calls. Block validation is not exposed to that: the stamp does not
+//     fence a partition while one of its main-chain blocks has mined_set false. A caller that
+//     marks a block whose mined_set is already true, as repair_unmined can, may have a later
+//     leaf refused with the boundary error, as a later call can be.
+func (s *Store) recordMinedByLeaf(ctx context.Context, txids [][]byte, info utxo.MinedBlockInfo, floor int32,
+	wantLanes bool) (map[chainhash.Hash][]uint32, map[chainhash.Hash]uint64, map[chainhash.Hash]struct{}, error) {
+	type leafResult struct {
+		ids   map[chainhash.Hash][]uint32
+		lanes map[chainhash.Hash]uint64
+		quiet bool
+	}
+
+	groups := leafGroups(txids)
+	results := make([]leafResult, len(groups))
+
+	// Each skip or refusal is counted once per call, however many leaves met it.
+	notes := &mineNotes{}
+	defer notes.count()
+
+	g, gCtx := errgroup.WithContext(ctx)
+	g.SetLimit(s.leafConcurrency())
+
+	for i, grp := range groups {
+		g.Go(func() error {
+			var quiet bool
+
+			// A deadlock with a concurrent release or mine is run again; see withDeadlockRetry.
+			if err := withDeadlockRetry(gCtx, "record_mined", func() error {
+				var rerr error
+
+				quiet, rerr = s.recordMined(gCtx, grp.txids, info, notes)
+
+				return rerr
+			}); err != nil {
+				return err
+			}
+
+			var lanes map[chainhash.Hash]uint64
+			if wantLanes {
+				lanes = make(map[chainhash.Hash]uint64, len(grp.txids))
+			}
+
+			ids, err := s.readMinedIDs(gCtx, grp.txids, floor, lanes)
+			if err != nil {
+				return err
+			}
+
+			results[i] = leafResult{ids: ids, lanes: lanes, quiet: quiet}
+
+			return nil
+		})
+	}
+
+	if err := g.Wait(); err != nil {
+		return nil, nil, nil, err
+	}
+
+	out := make(map[chainhash.Hash][]uint32, len(txids))
+	quiet := make(map[chainhash.Hash]struct{})
+
+	var lanes map[chainhash.Hash]uint64
+	if wantLanes {
+		lanes = make(map[chainhash.Hash]uint64, len(txids))
+	}
+
+	for i, r := range results {
+		for h, ids := range r.ids {
+			out[h] = ids
+		}
+
+		for h, position := range r.lanes {
+			lanes[h] = position
+		}
+
+		if r.quiet {
+			for _, txid := range groups[i].txids {
+				quiet[chainhash.Hash(txid)] = struct{}{}
+			}
+		}
+	}
+
+	return out, lanes, quiet, nil
 }
 
 // recordMined inserts the containment rows and, on the longest chain, clears the markers. It
@@ -493,7 +716,7 @@ func (s *Store) answerMinedLongAgo(ctx context.Context, missing []chainhash.Hash
 // containment present, marker still set -- is a state the store already tolerates, because a
 // fork block followed by a main-chain block produces it, and block assembly's load fix-up
 // repairs it.
-func (s *Store) recordMined(ctx context.Context, txids [][]byte, info utxo.MinedBlockInfo) (quiet bool, err error) {
+func (s *Store) recordMined(ctx context.Context, txids [][]byte, info utxo.MinedBlockInfo, notes *mineNotes) (quiet bool, err error) {
 	if err := s.ensureTxMinedPartition(ctx, info.BlockHeight); err != nil {
 		if info.OnLongestChain {
 			return false, err
@@ -509,7 +732,7 @@ func (s *Store) recordMined(ctx context.Context, txids [][]byte, info utxo.Mined
 			return false, err
 		}
 
-		fenceNoops.WithLabelValues("dropped_skip").Inc()
+		notes.droppedSkip.Store(true)
 
 		return true, nil
 	}
@@ -530,11 +753,13 @@ func (s *Store) recordMined(ctx context.Context, txids [][]byte, info utxo.Mined
 
 	if fence.dropped(info.BlockHeight) {
 		if info.OnLongestChain {
-			return false, boundaryError("record_mined", "block %d at height %d is on the longest chain and its partition is dropped; its mined status was never written, so a refusal above was bypassed",
+			notes.refused.Store(true)
+
+			return false, newBoundaryError("record_mined", "block %d at height %d is on the longest chain and its partition is dropped; its mined status was never written, so a refusal above was bypassed",
 				info.BlockID, info.BlockHeight)
 		}
 
-		fenceNoops.WithLabelValues("dropped_skip").Inc()
+		notes.droppedSkip.Store(true)
 
 		return true, nil
 	}
@@ -550,10 +775,12 @@ func (s *Store) recordMined(ctx context.Context, txids [][]byte, info utxo.Mined
 			// A replay of a write that already happened. The insert is skipped; the marker
 			// write goes ahead as on any replay.
 		case info.OnLongestChain:
-			return false, boundaryError("record_mined", "block %d at height %d is on the longest chain, below the stamp fence %d, and %d of its %d transactions have no containment row",
+			notes.refused.Store(true)
+
+			return false, newBoundaryError("record_mined", "block %d at height %d is on the longest chain, below the stamp fence %d, and %d of its %d transactions have no containment row",
 				info.BlockID, info.BlockHeight, fence.fence, int64(len(txids))-n, len(txids))
 		default:
-			fenceNoops.WithLabelValues("off_chain_insert").Inc()
+			notes.offChainInsert.Store(true)
 		}
 
 		insert = false
@@ -562,17 +789,21 @@ func (s *Store) recordMined(ctx context.Context, txids [][]byte, info utxo.Mined
 
 	floor := s.lookupFloor()
 
-	// The lock goes first, so the containment rows inserted below copy an unlocked payload.
-	released, err := releaseLocksOnMine(ctx, dbTx, txids, floor)
-	if err != nil {
-		return false, err
-	}
+	// skip lists the transactions whose release can be left out: the insert wrote their row,
+	// and the marker clear, which waits for any writer holding the identity row and keeps it
+	// locked until this transaction commits, found the row unlocked.
+	inserted := make(map[chainhash.Hash]struct{}, len(txids))
+	skip := make(map[chainhash.Hash]struct{}, len(txids))
 
 	for _, g := range leafGroups(txids) {
 		if insert {
-			if _, err := dbTx.Exec(ctx, s.recordMinedForm(), g.leaf, g.txids,
-				int32(info.BlockHeight), int32(info.BlockID), int32(info.SubtreeIdx), floor); err != nil { //nolint:gosec // heights and ids fit
-				return false, errors.NewStorageError("[utxoset][SetMinedMulti] record mined", err)
+			copied, err := s.insertMined(ctx, dbTx, g, info, floor)
+			if err != nil {
+				return false, err
+			}
+
+			for _, txid := range copied {
+				inserted[txid] = struct{}{}
 			}
 		}
 
@@ -580,9 +811,32 @@ func (s *Store) recordMined(ctx context.Context, txids [][]byte, info utxo.Mined
 			continue
 		}
 
-		if _, err := dbTx.Exec(ctx, clearMarkerSQL, g.leaf, g.txids); err != nil {
-			return false, errors.NewStorageError("[utxoset][SetMinedMulti] clear marker", err)
+		cleared, err := clearMarker(ctx, dbTx, g)
+		if err != nil {
+			return false, err
 		}
+
+		for _, row := range cleared {
+			if _, ok := inserted[row.txid]; ok && !row.locked {
+				skip[row.txid] = struct{}{}
+			}
+		}
+	}
+
+	// The release runs for every other transaction: one whose identity row was locked, one the
+	// insert wrote no row for, and one whose marker was already clear or that has no identity
+	// row, where nothing here waited for a concurrent lock.
+	locked := make([][]byte, 0, len(txids)-len(skip))
+
+	for _, txid := range txids {
+		if _, ok := skip[chainhash.Hash(txid)]; !ok {
+			locked = append(locked, txid)
+		}
+	}
+
+	released, err := releaseLocksOnMine(ctx, dbTx, locked, floor)
+	if err != nil {
+		return false, err
 	}
 
 	if err := releaseUTXOLocks(ctx, dbTx, released, floor); err != nil {

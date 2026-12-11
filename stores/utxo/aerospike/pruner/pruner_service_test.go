@@ -19,6 +19,8 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/blob/memory"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
 	aeroTest "github.com/bsv-blockchain/testcontainers-aerospike-go"
@@ -595,8 +597,8 @@ func startPrunerService(tb testing.TB, tSettings *settings.Settings) (*Service, 
 }
 
 // putPrunableRecords writes count master records due for deletion at deleteAtHeight, keyed from
-// seed, and returns their keys.
-func putPrunableRecords(tb testing.TB, client *uaerospike.Client, seed string, count, deleteAtHeight int) []*aerospike.Key {
+// seed, each with the bins extra writes, and returns their keys.
+func putPrunableRecords(tb testing.TB, client *uaerospike.Client, seed string, count, deleteAtHeight int, extra ...*aerospike.Operation) []*aerospike.Key {
 	tb.Helper()
 
 	keys := make([]*aerospike.Key, 0, count)
@@ -610,11 +612,11 @@ func putPrunableRecords(tb testing.TB, client *uaerospike.Client, seed string, c
 		require.NoError(tb, err)
 
 		keys = append(keys, key)
-		writes = append(writes, aerospike.NewBatchWrite(policy, key,
+		writes = append(writes, aerospike.NewBatchWrite(policy, key, append([]*aerospike.Operation{
 			aerospike.PutOp(aerospike.NewBin(fields.TxID.String(), txID.CloneBytes())),
 			aerospike.PutOp(aerospike.NewBin(fields.TotalExtraRecs.String(), 0)),
 			aerospike.PutOp(aerospike.NewBin(fields.DeleteAtHeight.String(), deleteAtHeight)),
-		))
+		}, extra...)...))
 	}
 
 	for start := 0; start < len(writes); start += 5000 {
@@ -799,7 +801,10 @@ func TestQueryErrorOutcome(t *testing.T) {
 
 // BenchmarkPruneWithPartitions times a whole delete-at-height pass over PRUNER_BENCH_RECORDS records
 // (default 200,000) with 10 partition workers and the settings.conf chunk settings, and reports the
-// pruner's own CPU (rusage, user plus system) per million records, and records/s.
+// pruner's own CPU (rusage, user plus system) per million records, and records/s. The step
+// sub-benchmarks run the deleting pass at each utxostore_laneMigration step over records whose parent
+// and one spender are settled, so every step deletes them all: at shadow the lane rule judges after
+// each delete batch, at rows before it.
 func BenchmarkPruneWithPartitions(b *testing.B) {
 	records := 200_000
 	if v := os.Getenv("PRUNER_BENCH_RECORDS"); v != "" {
@@ -809,15 +814,50 @@ func BenchmarkPruneWithPartitions(b *testing.B) {
 		records = n
 	}
 
-	for _, deletes := range []bool{false, true} {
-		b.Run(fmt.Sprintf("deletes=%v", deletes), func(b *testing.B) {
+	type run struct {
+		name    string
+		deletes bool
+		step    settings.LaneMigration
+	}
+
+	runs := []run{
+		{name: "deletes=false", step: settings.LaneMigrationOff},
+		{name: "deletes=true", deletes: true, step: settings.LaneMigrationOff},
+		{name: "deletes=true/step=off", deletes: true, step: settings.LaneMigrationOff},
+		{name: "deletes=true/step=shadow", deletes: true, step: settings.LaneMigrationShadow},
+		{name: "deletes=true/step=rows", deletes: true, step: settings.LaneMigrationRows},
+	}
+
+	// The lane bins of a record whose parent and one spender are settled (laneIndexForTests).
+	laneBins := []*aerospike.Operation{
+		aerospike.PutOp(aerospike.NewBin(fields.LanePosition.String(), lane.ToSigned(laneSettledParent))),
+		aerospike.PutOp(aerospike.NewBin(fields.SpentUtxos.String(), 1)),
+		aerospike.PutOp(aerospike.NewBin(fields.SpendingLanePositions.String(), slotPositions(laneSettled))),
+	}
+
+	for _, r := range runs {
+		deletes := r.deletes
+
+		b.Run(r.name, func(b *testing.B) {
+			lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(b), nil)
+
+			var extra []*aerospike.Operation
+
+			if r.step.Stamps() {
+				installLaneIndex(b, laneIndexForTests(b))
+
+				extra = laneBins
+			}
+
 			tSettings := createTestSettings()
 			tSettings.Pruner.UTXOChunkSize = 1024
 			tSettings.Pruner.UTXOChunkGroupLimit = 1
 			tSettings.Pruner.SkipDeletions = !deletes
+			tSettings.UtxoStore.LaneMigration = r.step
+			tSettings.GlobalBlockHeightRetention = 288
 
 			service, client, _ := startPrunerService(b, tSettings)
-			putPrunableRecords(b, client, "bench", records, 5)
+			putPrunableRecords(b, client, "bench", records, 5, extra...)
 
 			var (
 				cpu     time.Duration
@@ -828,7 +868,7 @@ func BenchmarkPruneWithPartitions(b *testing.B) {
 			for b.Loop() {
 				if deletes && pruned > 0 {
 					b.StopTimer()
-					putPrunableRecords(b, client, "bench", records, 5)
+					putPrunableRecords(b, client, "bench", records, 5, extra...)
 					b.StartTimer()
 				}
 

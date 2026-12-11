@@ -125,7 +125,76 @@ var (
 		Name: "utxoset_retain_indefinitely",
 		Help: "1 while the operator has asked for every tx_mined partition and undo partition to be kept; the stamp still runs",
 	})
+
+	// The prune pass's reclaim, in the units it works in: partitions, carried rows and index
+	// rebuilds, never "records deleted", which this store does not do. The counters come from
+	// what the pass already holds (a returned count, RowsAffected), so they cost no query; the two
+	// horizon gauges come from one catalog read at the end of each pass.
+	pruneStepSeconds = promauto.NewHistogramVec(prometheus.HistogramOpts{
+		Name:    "utxoset_prune_step_seconds",
+		Help:    "Wall time of one step of the prune pass, failed runs included, labelled like utxoset_prune_step_errors_total",
+		Buckets: prometheus.ExponentialBuckets(0.001, 4, 11), // 1 ms to ~17 minutes
+	}, []string{"step"})
+	partitionsDropped = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "utxoset_prune_partitions_dropped_total",
+		Help: "Partitions the prune pass dropped, by parent table",
+	}, []string{"table"})
+	bodiesCarried = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "utxoset_prune_bodies_carried_total",
+		Help: "Transaction bodies copied into tx_body_carry ahead of their partition's drop, by why they are still needed",
+	}, []string{"reason"})
+	carriedBodiesReclaimed = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "utxoset_prune_carried_bodies_reclaimed_total",
+		Help: "Bodies deleted from tx_body_carry once their transaction was mined past the body horizon",
+	})
+	spendsCarriedForward = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "utxoset_prune_spends_carried_forward_total",
+		Help: "Spend journal rows moved out of a retiring partition into a live one, for spenders still waiting or recently mined",
+	})
+	indexRebuilds = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "utxoset_prune_index_rebuilds_total",
+		Help: "Bloated UTXO indexes the prune pass rebuilt with REINDEX CONCURRENTLY",
+	})
+	retainedFromHeight = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "utxoset_prune_retained_from_height",
+		Help: "First block height of the oldest partition the table still holds, read from the catalog at the end of each prune pass",
+	}, []string{"table"})
+	reclaimOverdue = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "utxoset_prune_overdue_blocks",
+		Help: "Blocks since the table's oldest partition became due to drop; zero while the prune pass keeps up",
+	}, []string{"table"})
 )
+
+// Every label value these counters and histograms can take is exported at zero from the start.
+// A labelled series is otherwise born at its first event, already at one, and increase() over it
+// never shows that event: the first prune step error, drop or stamp alarm after a restart would be
+// invisible on the dashboard. With the zero exported, an event after the first scrape shows; one
+// before it still cannot. The two gauge families are left out on purpose: the first prune pass's
+// catalog read sets them.
+func init() {
+	for _, step := range []string{"bodies", "undo", "containment", "reindex", "horizon"} {
+		pruneStepSeconds.WithLabelValues(step)
+		pruneStepErrors.WithLabelValues(step)
+	}
+
+	for _, table := range []string{"tx_body", "spend_journal", "conflict_children", "tx_mined"} {
+		partitionsDropped.WithLabelValues(table)
+	}
+
+	for _, reason := range []string{"unmined", "recently_mined"} {
+		bodiesCarried.WithLabelValues(reason)
+	}
+
+	for _, marker := range []string{"set", "null"} {
+		stampNoWinner.WithLabelValues(marker)
+	}
+
+	for _, op := range []string{"un_mine", "mark_off"} {
+		noIdentityReached.WithLabelValues(op)
+	}
+
+	stampDrainsSkipped.WithLabelValues("lock_held")
+}
 
 // laneStoreName labels this store's lane position counters.
 const laneStoreName = "utxoset"

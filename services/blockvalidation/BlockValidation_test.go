@@ -66,6 +66,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/test/fault"
 	"github.com/jarcoal/httpmock"
+	"github.com/jellydator/ttlcache/v3"
 	"github.com/ordishs/gocore"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -5650,16 +5651,16 @@ type crashFixture struct {
 	txs    [][]*bt.Tx // each block's transactions, without the coinbase
 }
 
-func newCrashFixture(t *testing.T) *crashFixture {
+func newCrashFixture(t *testing.T, opts ...testhelpers.StackOption) *crashFixture {
 	t.Helper()
 
 	initPrometheusMetrics()
 
-	stack := testhelpers.NewStack(t, testhelpers.WithSettings(func(s *settings.Settings) {
+	stack := testhelpers.NewStack(t, append([]testhelpers.StackOption{testhelpers.WithSettings(func(s *settings.Settings) {
 		s.BlockValidation.PeriodicProcessingInterval = crashInterval
 		s.BlockValidation.OptimisticMining = false
 		s.UtxoStore.MaxMinedBatchSize = 2
-	}))
+	})}, opts...)...)
 
 	ctx := stack.Ctx
 	f := &crashFixture{stack: stack}
@@ -6246,4 +6247,430 @@ func TestCommitSequenceConvergesAfterACrashOrFailure(t *testing.T) {
 			require.Equal(t, strings.Contains(c.mode, "crash"), restarts == 1, "restarts: %d", restarts)
 		})
 	}
+}
+
+// An outage case fails one call of one hard dependency while block 1 of the crash fixture
+// validates, on the full or the optimistic path (BV-STARTUP-009).
+type outageCase struct {
+	optimistic bool
+	store      string // a fault.Store* constant, or outageSubtreeValidation
+	method     string
+	nth        int
+}
+
+const outageSubtreeValidation = "subtreevalidation.Interface"
+
+func (c outageCase) name() string {
+	path := "full"
+	if c.optimistic {
+		path = "optimistic"
+	}
+
+	return fmt.Sprintf("%s/%s.%s_%d", path, c.store, c.method, c.nth)
+}
+
+// outageRun validates block 1 once with plan on every store and the client, and returns the
+// first attempt's error. Without a fault it is the dry run that lists the calls.
+type outageRun struct {
+	fixture *crashFixture
+	inst    *crashInstance
+	strikes *corruptStrikeP2PClient
+	block   *model.Block
+}
+
+func newOutageRun(t *testing.T, optimistic bool, plan *fault.Plan, subtreeValidationErr error, dry bool) *outageRun {
+	t.Helper()
+
+	f := newCrashFixture(t, testhelpers.WithInvalidBlocksTopic())
+	f.stack.Settings.BlockValidation.OptimisticMining = optimistic
+	f.stack.Settings.BlockValidation.OptimisticMiningPeerBlocks = optimistic
+	if dry {
+		// Discover validation calls before a periodic sweep can use the same methods.
+		f.stack.Settings.BlockValidation.PeriodicProcessingInterval = time.Hour
+	}
+
+	ctx, cancel := context.WithCancel(f.stack.Ctx)
+	t.Cleanup(cancel)
+
+	local, err := blockchain.NewLocalClient(ulogger.TestLogger{}, f.stack.Settings, f.stack.InnerBlockchainStore, nil, nil)
+	require.NoError(t, err)
+
+	chain := testhelpers.NotifyingClient{ClientI: fault.NewBlockchainClient(local, plan)}
+
+	// The service fails its first call only; a retry reaches it.
+	subtreeValidation := &subtreevalidation.MockSubtreeValidation{}
+	if subtreeValidationErr != nil {
+		subtreeValidation.On("CheckBlockSubtrees", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(subtreeValidationErr).Once()
+	}
+
+	subtreeValidation.On("CheckBlockSubtrees", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(nil)
+
+	strikes := &corruptStrikeP2PClient{}
+
+	bv := NewBlockValidation(ctx, ulogger.TestLogger{}, f.stack.Settings, chain,
+		fault.NewBlobStore(f.stack.InnerSubtreeStore, plan), fault.NewBlobStore(f.stack.InnerTxStore, plan),
+		fault.NewUTXOStore(f.stack.InnerUTXOStore, plan), nil, subtreeValidation, strikes)
+
+	inst := &crashInstance{ctx: ctx, cancel: cancel, plan: plan, bv: bv}
+	t.Cleanup(inst.stop)
+	require.Eventually(t, func() bool {
+		return plan.Count("GetBlocksSubtreesNotSet") > 0 && plan.Count("GetBlocksMinedNotSet") > 0
+	}, 5*time.Second, time.Millisecond, "the startup sweeps did not run")
+
+	block, err := model.NewBlockFromBytes(mustBytes(f.blocks[0]))
+	require.NoError(t, err)
+
+	return &outageRun{fixture: f, inst: inst, strikes: strikes, block: block}
+}
+
+func (r *outageRun) validate() error {
+	return r.inst.bv.ValidateBlockWithOptions(r.inst.ctx, r.block, "http://peer", &ValidateBlockOptions{PeerID: "peer-1"})
+}
+
+// settle waits for the block to be stored valid and tagged, and fails as soon as it is seen
+// stored invalid.
+func (r *outageRun) settle(t *testing.T) {
+	t.Helper()
+
+	deadline := time.Now().Add(crashSettleLimit)
+
+	for {
+		st, err := r.fixture.state(r.inst.ctx, 0)
+		require.NoError(t, err)
+
+		if st.meta != nil {
+			require.False(t, st.meta.Invalid, "the block was stored invalid")
+
+			if st.meta.MinedSet {
+				return
+			}
+		}
+
+		require.True(t, time.Now().Before(deadline), "the block was not stored valid and tagged within %s", crashSettleLimit)
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// BV-STARTUP-009, BV-VERDICT-008: a failed call to any hard dependency while a block validates
+// is LOCAL. The block is never stored invalid, no peer is struck, nothing is published as
+// invalid, and validating it again succeeds.
+func TestDependencyOutageNeverMarksABlockInvalid(t *testing.T) {
+	var cases []outageCase
+
+	for _, optimistic := range []bool{false, true} {
+		dry := fault.NewPlan()
+		run := newOutageRun(t, optimistic, dry, nil, true)
+		require.NoError(t, run.validate())
+		run.settle(t)
+
+		seen := map[outageCase]int{}
+
+		for _, call := range dry.Calls() {
+			if !fault.ReturnsError(call.Store, call.Method) ||
+				call.Method == "Subscribe" || call.Method == "GetBlocksSubtreesNotSet" || call.Method == "GetBlocksMinedNotSet" {
+				continue
+			}
+
+			key := outageCase{optimistic: optimistic, store: call.Store, method: call.Method}
+			seen[key]++
+			key.nth = seen[key]
+			cases = append(cases, key)
+		}
+
+		cases = append(cases, outageCase{optimistic: optimistic, store: outageSubtreeValidation, method: "CheckBlockSubtrees", nth: 1})
+	}
+
+	for _, c := range cases {
+		t.Run(c.name(), func(t *testing.T) {
+			require.NotContains(t, []string{"Subscribe", "GetBlocksSubtreesNotSet", "GetBlocksMinedNotSet"}, c.method,
+				"startup or sweep calls are not validation outage cases")
+
+			plan := fault.NewPlan()
+
+			var subtreeValidationErr error
+			if c.store == outageSubtreeValidation {
+				subtreeValidationErr = errors.NewServiceError("subtree validation unavailable")
+			} else {
+				plan.On(c.method).In(c.store).Nth(c.nth).Fail(errors.NewStorageError("%s unavailable", c.store))
+			}
+
+			run := newOutageRun(t, c.optimistic, plan, subtreeValidationErr, false)
+
+			err := run.validate()
+			for _, verdict := range []error{errors.ErrBlockInvalid, errors.ErrBlockCorrupt, errors.ErrBlockIncomplete, errors.ErrBlockHeaderContext, errors.ErrBlockPolicyDeclined} {
+				require.False(t, errors.Is(err, verdict), "a local failure came back as a verdict on the block: %v", err)
+			}
+
+			if err != nil {
+				// Until the grace window drops the entry, the failed attempt's result is replayed (GAP-BV-066).
+				require.Eventually(t, func() bool { return !run.inst.bv.blocksCurrentlyValidating.Exists(*run.block.Hash()) },
+					5*time.Second, 5*time.Millisecond, "the failed validation was never dropped")
+				require.NoError(t, run.validate(), "validating the block again after the outage")
+			}
+
+			run.settle(t)
+
+			if c.store != outageSubtreeValidation {
+				injected := 0
+
+				for _, call := range plan.Calls() {
+					if call.Injected {
+						injected++
+					}
+				}
+
+				require.Equal(t, 1, injected, "the fault never fired")
+			}
+
+			require.Empty(t, run.strikes.recorded(), "a peer was struck")
+			require.Empty(t, run.fixture.stack.InvalidBlocks.Messages(), "the block was published as invalid")
+		})
+	}
+}
+
+type maliciousRecordingP2PClient struct {
+	maliciousAbortP2PClient
+
+	mu        sync.Mutex
+	malicious []string
+}
+
+func (m *maliciousRecordingP2PClient) RecordCatchupMalicious(_ context.Context, peerID string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	m.malicious = append(m.malicious, peerID)
+
+	return nil
+}
+
+func (m *maliciousRecordingP2PClient) reports() []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	return append([]string(nil), m.malicious...)
+}
+
+type inheritedInvalidEnv struct {
+	server           *Server
+	validation       *BlockValidation
+	client           *maliciousRecordingP2PClient
+	blockchainClient blockchain.ClientI
+	settings         *settings.Settings
+}
+
+func newInheritedInvalidEnv(t *testing.T) *inheritedInvalidEnv {
+	t.Helper()
+
+	initPrometheusMetrics()
+
+	tSettings := test.CreateBaseTestSettings(t)
+
+	blockChainStore, err := blockchain_store.NewStore(ulogger.TestLogger{}, &url.URL{Scheme: "sqlitememory"}, tSettings)
+	require.NoError(t, err)
+
+	blockchainClient, err := blockchain.NewLocalClient(ulogger.TestLogger{}, tSettings, blockChainStore, nil, nil)
+	require.NoError(t, err)
+
+	subtreeStore := blobmemory.New()
+
+	t.Cleanup(func() {
+		_ = subtreeStore.Close(context.Background())
+	})
+
+	bv := &BlockValidation{
+		logger:                        ulogger.TestLogger{},
+		settings:                      tSettings,
+		blockchainClient:              blockchainClient,
+		subtreeStore:                  subtreeStore,
+		lastValidatedBlocks:           expiringmap.New[chainhash.Hash, *model.Block](2 * time.Minute),
+		blockExistsCache:              expiringmap.New[chainhash.Hash, bool](120 * time.Minute),
+		blockHashesCurrentlyValidated: txmap.NewSwissMap(0),
+		blocksCurrentlyValidating:     txmap.NewSyncedMap[chainhash.Hash, *validationResult](),
+		stats:                         gocore.NewStat("blockvalidation"),
+	}
+
+	client := &maliciousRecordingP2PClient{}
+
+	server := &Server{
+		logger:              ulogger.TestLogger{},
+		settings:            tSettings,
+		blockValidation:     bv,
+		blockchainClient:    blockchainClient,
+		p2pClient:           client,
+		processBlockNotify:  ttlcache.New[chainhash.Hash, bool](),
+		catchupAlternatives: ttlcache.New[chainhash.Hash, []processBlockCatchup](),
+		blockCatchupAttempts: ttlcache.New[chainhash.Hash, int](
+			ttlcache.WithTTL[chainhash.Hash, int](10*time.Minute),
+			ttlcache.WithDisableTouchOnHit[chainhash.Hash, int](),
+		),
+	}
+
+	return &inheritedInvalidEnv{server: server, validation: bv, client: client, blockchainClient: blockchainClient, settings: tSettings}
+}
+
+func (e *inheritedInvalidEnv) newBlock(t *testing.T, prevHash *chainhash.Hash, height uint32, coinbaseScript []byte) *model.Block {
+	t.Helper()
+
+	coinbaseTx := bt.NewTx()
+	require.NoError(t, coinbaseTx.From("0000000000000000000000000000000000000000000000000000000000000000", 0xffffffff, "", 0))
+
+	coinbaseTx.Inputs[0].UnlockingScript = bscript.NewFromBytes(coinbaseScript)
+
+	require.NoError(t, coinbaseTx.AddP2PKHOutputFromAddress("mrjZYVrgH5rXfF1GAsxzGY9bFZYqP1wjnk", 50*100000000))
+
+	nBits, err := model.NewNBitFromString("207fffff")
+	require.NoError(t, err)
+
+	header := &model.BlockHeader{
+		Version:        1,
+		HashPrevBlock:  prevHash,
+		HashMerkleRoot: coinbaseTx.TxIDChainHash(),
+		Timestamp:      uint32(time.Now().Unix()), // nolint: gosec
+		Bits:           *nBits,
+	}
+
+	for {
+		if ok, _, _ := header.HasMetTargetDifficulty(); ok {
+			break
+		}
+
+		header.Nonce++
+	}
+
+	block, err := model.NewBlock(header, coinbaseTx, []*chainhash.Hash{}, 0, uint64(coinbaseTx.Size()), height, 0) // nolint: gosec
+	require.NoError(t, err)
+
+	return block
+}
+
+var (
+	validCoinbaseScript   = []byte{0x03, 0x64, 0x00, 0x00, 0x00, '/', 'T', 'e', 's', 't'}
+	invalidCoinbaseScript = []byte{0x01}
+)
+
+func (e *inheritedInvalidEnv) storeInvalid(t *testing.T, block *model.Block, peerID string) {
+	t.Helper()
+
+	require.NoError(t, e.blockchainClient.AddBlock(context.Background(), block, peerID, blockchainoptions.WithInvalid(true)))
+}
+
+// TestValidateBlock_InheritedInvalidVerdicts drives ValidateBlockWithOptions against a
+// sqlitememory blockchain store and checks which invalid verdicts carry the inherited mark.
+func TestValidateBlock_InheritedInvalidVerdicts(t *testing.T) {
+	ctx := context.Background()
+
+	validate := func(env *inheritedInvalidEnv, block *model.Block, opts *ValidateBlockOptions) error {
+		return env.validation.ValidateBlockWithOptions(ctx, block, "http://peer", opts)
+	}
+
+	t.Run("ChildOfInvalidParentOnTheUncachedHeaderPath", func(t *testing.T) {
+		env := newInheritedInvalidEnv(t)
+
+		parent := env.newBlock(t, env.settings.ChainCfgParams.GenesisHash, 1, validCoinbaseScript)
+		env.storeInvalid(t, parent, "")
+
+		child := env.newBlock(t, parent.Hash(), 2, validCoinbaseScript)
+
+		err := validate(env, child, &ValidateBlockOptions{PeerID: "peer-a"})
+		require.Error(t, err)
+		require.True(t, errors.Is(err, errors.ErrBlockInvalid), "got: %v", err)
+		require.Contains(t, err.Error(), "parent block is invalid")
+		require.True(t, isInheritedInvalidError(err))
+	})
+
+	t.Run("ChildOfInvalidParentOnTheCachedHeaderPath", func(t *testing.T) {
+		env := newInheritedInvalidEnv(t)
+
+		parent := env.newBlock(t, env.settings.ChainCfgParams.GenesisHash, 1, validCoinbaseScript)
+		env.storeInvalid(t, parent, "")
+
+		child := env.newBlock(t, parent.Hash(), 2, validCoinbaseScript)
+
+		opts := &ValidateBlockOptions{PeerID: "peer-a", IsCatchupMode: true, CachedHeaders: []*model.BlockHeader{parent.Header}}
+
+		err := validate(env, child, opts)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "parent block is invalid")
+		require.True(t, isInheritedInvalidError(err), "production catchup takes this branch")
+	})
+
+	t.Run("RepeatedAnnouncementOfInvalidChildStaysInherited", func(t *testing.T) {
+		env := newInheritedInvalidEnv(t)
+
+		parent := env.newBlock(t, env.settings.ChainCfgParams.GenesisHash, 1, validCoinbaseScript)
+		env.storeInvalid(t, parent, "")
+
+		child := env.newBlock(t, parent.Hash(), 2, validCoinbaseScript)
+		env.storeInvalid(t, child, "peer-a")
+
+		err := validate(env, child, &ValidateBlockOptions{PeerID: "peer-a"})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "already exists as invalid")
+		require.True(t, isInheritedInvalidError(err), "the stored child is invalid through its parent")
+	})
+
+	t.Run("PeerReservingItsOwnInvalidBlockIsNotInherited", func(t *testing.T) {
+		env := newInheritedInvalidEnv(t)
+
+		bad := env.newBlock(t, env.settings.ChainCfgParams.GenesisHash, 1, invalidCoinbaseScript)
+		env.storeInvalid(t, bad, "peer-a")
+
+		err := validate(env, bad, &ValidateBlockOptions{PeerID: "peer-a"})
+		require.Error(t, err)
+		require.Contains(t, err.Error(), "already exists as invalid")
+		require.False(t, isInheritedInvalidError(err), "a valid parent means the block is invalid on its own")
+		require.True(t, shouldReportConsensusMalicious(err), "the peer stays chargeable")
+	})
+
+	t.Run("OwnConsensusFailureIsNotInherited", func(t *testing.T) {
+		env := newInheritedInvalidEnv(t)
+
+		bad := env.newBlock(t, env.settings.ChainCfgParams.GenesisHash, 1, invalidCoinbaseScript)
+
+		err := validate(env, bad, &ValidateBlockOptions{PeerID: "peer-a"})
+		require.Error(t, err)
+		require.True(t, errors.Is(err, errors.ErrBlockInvalid), "got: %v", err)
+		require.Contains(t, err.Error(), "bad coinbase length")
+		require.False(t, isInheritedInvalidError(err))
+	})
+}
+
+// TestProcessCatchupChItem_InheritedInvalidIsNotReportedMalicious drives the real catchup
+// consumer with a block whose parent this node holds invalid.
+func TestProcessCatchupChItem_InheritedInvalidIsNotReportedMalicious(t *testing.T) {
+	const peerID = "honest-peer"
+
+	t.Run("DescendantOfInvalidParentIsNotReported", func(t *testing.T) {
+		env := newInheritedInvalidEnv(t)
+
+		parent := env.newBlock(t, env.settings.ChainCfgParams.GenesisHash, 1, validCoinbaseScript)
+		env.storeInvalid(t, parent, "")
+
+		child := env.newBlock(t, parent.Hash(), 2, validCoinbaseScript)
+
+		env.server.catchupFunc = func(ctx context.Context, block *model.Block, peer, baseURL string) error {
+			return env.validation.ValidateBlockWithOptions(ctx, block, baseURL, &ValidateBlockOptions{PeerID: peer})
+		}
+
+		for i := 0; i < 3; i++ {
+			env.server.processCatchupChItem(context.Background(), processBlockCatchup{block: child, peerID: peerID, baseURL: "http://peer"})
+		}
+
+		require.Empty(t, env.client.reports(), "an honest peer on a chain with a locally invalid block is not malicious")
+	})
+
+	t.Run("PeersOwnInvalidBlockIsReported", func(t *testing.T) {
+		env := newInheritedInvalidEnv(t)
+
+		bad := env.newBlock(t, env.settings.ChainCfgParams.GenesisHash, 1, invalidCoinbaseScript)
+
+		env.server.catchupFunc = func(ctx context.Context, block *model.Block, peer, baseURL string) error {
+			return env.validation.ValidateBlockWithOptions(ctx, block, baseURL, &ValidateBlockOptions{PeerID: peer})
+		}
+
+		env.server.processCatchupChItem(context.Background(), processBlockCatchup{block: bad, peerID: peerID, baseURL: "http://peer"})
+
+		require.Equal(t, []string{peerID}, env.client.reports())
+	})
 }

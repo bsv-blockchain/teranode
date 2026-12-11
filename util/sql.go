@@ -86,6 +86,16 @@ func postgresConnConfig(storeURL *url.URL) (*pgx.ConnConfig, error) {
 	}
 	connConfig.DefaultQueryExecMode = pgx.QueryExecModeExec
 
+	// lock_timeout in the URL bounds each lock wait on the connection, for a caller that must fail
+	// rather than queue behind another session's lock.
+	if val := queryParams.Get("lock_timeout"); val != "" {
+		if connConfig.RuntimeParams == nil {
+			connConfig.RuntimeParams = map[string]string{}
+		}
+
+		connConfig.RuntimeParams["lock_timeout"] = val
+	}
+
 	return connConfig, nil
 }
 

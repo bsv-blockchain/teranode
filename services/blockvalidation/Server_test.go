@@ -2350,8 +2350,9 @@ func TestStateMatrix(t *testing.T) {
 
 				_, err = fx.stack.InnerBlockchain.InvalidateBlock(fx.stack.Ctx, block.Hash())
 				require.NoError(t, err)
-				// Past the grace window, or the earlier verdict is replayed (GAP-BV-066).
-				time.Sleep(2 * validationResultGrace)
+				// Until the grace window drops the entry, the earlier verdict is replayed (GAP-BV-066).
+				require.Eventually(t, func() bool { return !fx.server.blockValidation.blocksCurrentlyValidating.Exists(*block.Hash()) },
+					5*time.Second, 5*time.Millisecond, "the finished validation was never dropped")
 
 				_, err = fx.server.RevalidateBlock(fx.stack.Ctx, &blockvalidation_api.RevalidateBlockRequest{Hash: block.Hash()[:]})
 				require.NoError(t, err)
