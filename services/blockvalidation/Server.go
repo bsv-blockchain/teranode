@@ -2942,6 +2942,9 @@ func (u *Server) processCatchupChItem(ctx context.Context, c processBlockCatchup
 	// catchup gets a local-panic error back (issue 4993).
 	attemptRecorded := false
 
+	// A recheck admitted for this item covers only this item's verdicts.
+	defer u.endRecheckAdmission()
+
 	// acquireCatchupLock is the only writer of catchupAttempts and the only place that resets
 	// blocksValidated, and this goroutine runs each catchup. If the counter did not change, no
 	// catchup in this cycle took the lock, and blocksValidated still holds an earlier cycle's count.

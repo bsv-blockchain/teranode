@@ -764,6 +764,23 @@ func TestProcessCatchupChItem(t *testing.T) {
 		require.Equal(t, nextRecheck, u.blockDataGone.recheckAt, "a later verdict in the same stop keeps the new deadline")
 	})
 
+	t.Run("a recheck that ends without a verdict lets no later run postpone the next one", func(t *testing.T) {
+		tip := namedBlock("tip-recheck-no-verdict")
+		u, _ := newServer(3, errors.ErrBlockIncomplete)
+		mockBC := u.blockchainClient.(*blockchain.Mock)
+		mockBC.On("GetBestBlockHeader", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 416}, nil)
+
+		goneHash := chainhash.HashH([]byte("gone-recheck-no-verdict"))
+		pastDue := time.Now().Add(-time.Second)
+		u.blockDataGone = &blockDataGone{blockHash: goneHash, parentHash: *tip.Hash(), height: 417, peers: 1, askedPeers: []string{"first"}, recheckAt: pastDue}
+
+		u.processCatchupChItem(ctx, item(namedBlock("recheck-target")))
+		require.False(t, u.blockDataGone.recheckAdmitted, "the admission ends with its item")
+
+		u.stopCatchupForGoneData(ctx, &blockDataGone{blockHash: goneHash, parentHash: *tip.Hash(), height: 417, peers: 1, askedPeers: []string{"later"}})
+		require.Equal(t, pastDue, u.blockDataGone.recheckAt, "a later run's verdict must not postpone the recheck")
+	})
+
 	t.Run("data gone ends when the tip moves", func(t *testing.T) {
 		u, calls := newServer(3, errors.ErrBlockIncomplete)
 		u.blockDataGone = &blockDataGone{parentHash: chainhash.HashH([]byte("old-tip")), height: 417, recheckAt: time.Now().Add(time.Hour)}

@@ -35,8 +35,8 @@ type blockDataGone struct {
 	// stop holds, so a peer that claims a higher height than honest peers cannot silence them.
 	askedPeers []string
 	recheckAt  time.Time
-	// recheckAdmitted is set when a catchup item runs because the recheck is due. Only the next
-	// verdict for the block, which comes from that run, sets a new recheckAt.
+	// recheckAdmitted is set when a catchup item runs because the recheck is due. Only a verdict
+	// from that item sets a new recheckAt; processCatchupChItem clears the mark when the item ends.
 	recheckAdmitted bool
 }
 
@@ -215,6 +215,19 @@ func (u *Server) skipCatchupWhileDataGone(ctx context.Context, target *chainhash
 	u.logger.Debugf("[catchup] Skipping catchup towards %s: block %s at height %d has no data on the peers that answered 404; next check at %s", target.String(), gone.blockHash.String(), gone.height, gone.recheckAt.Format(time.RFC3339))
 
 	return true
+}
+
+// endRecheckAdmission clears the mark the skip gate set when it admitted an item as the due
+// recheck, so an item that ends without a verdict cannot pass the mark to a later one.
+func (u *Server) endRecheckAdmission() {
+	u.blockDataGoneMu.Lock()
+	defer u.blockDataGoneMu.Unlock()
+
+	if u.blockDataGone != nil && u.blockDataGone.recheckAdmitted {
+		ended := *u.blockDataGone
+		ended.recheckAdmitted = false
+		u.blockDataGone = &ended
+	}
 }
 
 // peerAnsweredDataGone reports whether peerID answered 404 for the gone block and the recheck is
