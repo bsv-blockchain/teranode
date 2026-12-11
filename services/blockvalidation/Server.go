@@ -3005,9 +3005,9 @@ func (u *Server) processCatchupChItem(ctx context.Context, c processBlockCatchup
 			return
 		}
 
-		// A cached source that failed some other way counts toward the cap, so the walk cannot
-		// rerun on every announcement while the stop holds.
-		if walk.failed && !walk.goneStop {
+		// A walk in which a cached source failed some other way, and none succeeded, counts toward
+		// the cap, so the walk cannot rerun on every announcement while the stop holds.
+		if walk.failed && !walk.goneStop && !walk.succeeded {
 			attemptRecorded = true
 			u.countFailedCatchupCycle(c.block.Hash())
 		}

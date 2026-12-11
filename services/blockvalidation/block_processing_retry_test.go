@@ -890,17 +890,21 @@ func TestProcessCatchupChItem(t *testing.T) {
 		require.Equal(t, []string{"primary", "cached-2"}, asked)
 	})
 
-	// While the stop holds, a skipped announcement walks the cached sources. One that fails counts
-	// toward the cap; a catchup already running or an FSM refusal ends the walk and charges no one.
+	// While the stop holds, a skipped announcement walks the cached sources. A walk that fails counts
+	// toward the cap, unless a later source succeeds; a catchup already running or an FSM refusal
+	// ends the walk and charges no one.
 	for _, tc := range []struct {
 		name      string
 		err       error
+		secondOK  bool
 		wantAsked []string
 		wantCount bool
+		noCharge  bool
 	}{
 		{name: "fails", err: errors.ErrBlockIncomplete, wantAsked: []string{"cached-1", "cached-2"}, wantCount: true},
-		{name: "meets a catchup in progress", err: errors.NewCatchupInProgressError("busy"), wantAsked: []string{"cached-1"}},
-		{name: "meets an FSM refusal", err: errors.NewStateError("refused"), wantAsked: []string{"cached-1"}},
+		{name: "fails before another succeeds", err: errors.ErrBlockIncomplete, secondOK: true, wantAsked: []string{"cached-1", "cached-2"}},
+		{name: "meets a catchup in progress", err: errors.NewCatchupInProgressError("busy"), wantAsked: []string{"cached-1"}, noCharge: true},
+		{name: "meets an FSM refusal", err: errors.NewStateError("refused"), wantAsked: []string{"cached-1"}, noCharge: true},
 	} {
 		t.Run("a skipped announcement whose cached source "+tc.name, func(t *testing.T) {
 			tip := namedBlock("tip-skip-" + tc.name)
@@ -916,6 +920,10 @@ func TestProcessCatchupChItem(t *testing.T) {
 			var asked []string
 			u.catchupFunc = func(_ context.Context, _ *model.Block, peerID, _ string) error {
 				asked = append(asked, peerID)
+				if tc.secondOK && peerID == "cached-2" {
+					return nil
+				}
+
 				return tc.err
 			}
 
@@ -930,7 +938,7 @@ func TestProcessCatchupChItem(t *testing.T) {
 			require.Equal(t, tc.wantAsked, asked)
 			require.Equal(t, tc.wantCount, u.catchupAttemptsExhausted(b.Hash()))
 
-			if !tc.wantCount {
+			if tc.noCharge {
 				require.Zero(t, recorder.charged("cached-1"), "not the peer's fault")
 			}
 		})
