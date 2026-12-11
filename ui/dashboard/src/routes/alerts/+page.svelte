@@ -72,7 +72,7 @@
 </script>
 
 <PageWithMenu testId="alerts-page">
-  <Card contentPadding="0" showFooter={total > PAGE_SIZE}>
+  <Card contentPadding="0" showFooter={!error && total > PAGE_SIZE}>
     {#snippet title()}
       <span>{t('page.alerts.title')}</span>
     {/snippet}
