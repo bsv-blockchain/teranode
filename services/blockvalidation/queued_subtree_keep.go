@@ -22,6 +22,9 @@ import (
 // queuedSubtreeKeepConcurrency is how many of a queued block's subtrees are kept at once.
 const queuedSubtreeKeepConcurrency = 32
 
+// queuedKeepTimeout bounds one queued block's keep, its wait for the slot included.
+var queuedKeepTimeout = keepSubtreeFilesTimeout
+
 // queuedKeepWait is how long a queued block waits for another block's keep to finish before it
 // gives up its own keep.
 var queuedKeepWait = 5 * time.Second
@@ -55,7 +58,7 @@ func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), keepSubtreeFilesTimeout)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), queuedKeepTimeout)
 	defer cancel()
 
 	// One keep runs at a time, so forged blocks hold at most one keep's file-store write permits.

@@ -2,6 +2,8 @@ package blockvalidation
 
 import (
 	"context"
+	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -35,6 +37,17 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		reachDAH = tip + queuedAhead + 1 + workers + retention
 	)
 
+	// Every subtree file written with a delete-at height, listed here so a type dropped from the
+	// keep's own list leaves a file the keep misses.
+	subtreeFileTypes := []fileformat.FileType{
+		fileformat.FileTypeSubtree,
+		fileformat.FileTypeSubtreeMeta,
+		fileformat.FileTypeSubtreeToCheck,
+		fileformat.FileTypeSubtreeData,
+		fileformat.FileTypeSubtreeLaneBitmaps,
+		fileformat.FileTypeSubtreeConflicting,
+	}
+
 	for _, tt := range []struct {
 		name string
 		// claimedHeight is the height in the fetched block's body, the peer's claim.
@@ -54,8 +67,13 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		// and anotherKeepEnds has it end shortly after.
 		anotherKeepHolds bool
 		anotherKeepEnds  bool
-		permanent        bool
-		wantDAH          uint32
+		// announcedAgain has a second peer announce the queued block after the tip has moved.
+		announcedAgain bool
+		// storeHoldsPastDeadline holds every extension until the keep's deadline, for a block with
+		// more subtrees than the keep runs at once.
+		storeHoldsPastDeadline bool
+		permanent              bool
+		wantDAH                uint32
 	}{
 		{name: "files stored before the block is queued", claimedHeight: blockHeight, wantDAH: reachDAH},
 		{name: "a failed best-height read keeps the arrival height", claimedHeight: blockHeight, bestHeightFails: true, wantDAH: arrivalDAH},
@@ -68,6 +86,8 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		{name: "a header that misses its target keeps the arrival height", claimedHeight: blockHeight, headerMissesTarget: true, wantDAH: arrivalDAH},
 		{name: "a block queued while another keep runs waits for it", claimedHeight: blockHeight, anotherKeepHolds: true, anotherKeepEnds: true, wantDAH: reachDAH},
 		{name: "a block whose wait for another keep runs out keeps the arrival height", claimedHeight: blockHeight, anotherKeepHolds: true, wantDAH: arrivalDAH},
+		{name: "a second announcement of a queued block starts no second keep", claimedHeight: blockHeight, announcedAgain: true, wantDAH: reachDAH},
+		{name: "a keep that reaches its deadline starts no more subtrees", claimedHeight: blockHeight, storeHoldsPastDeadline: true, wantDAH: arrivalDAH},
 		{name: "a permanent file stays permanent", claimedHeight: blockHeight, permanent: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -99,12 +119,22 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 
 			s.blockchainClient = chain
 
+			warnings := &warnCaptureLogger{Logger: s.logger}
+			s.logger = warnings
+
 			fileStore, deletions := realSubtreeStore(t, s.logger, s.settings)
 			s.subtreeStore = fileStore
 			var setDAHCalls atomic.Int32
 
 			if tt.storeFails {
 				s.subtreeStore = failingSetDAHStore{Store: fileStore, calls: &setDAHCalls}
+			}
+
+			if tt.storeHoldsPastDeadline {
+				s.subtreeStore = deadlineSetDAHStore{Store: fileStore, calls: &setDAHCalls}
+				timeout := queuedKeepTimeout
+				queuedKeepTimeout = 200 * time.Millisecond
+				t.Cleanup(func() { queuedKeepTimeout = timeout })
 			}
 
 			if tt.headerMissesTarget {
@@ -120,9 +150,16 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 
 			subtreeHash := chainhash.HashH([]byte("block 417's subtree"))
 			block.Subtrees = []*chainhash.Hash{nil, &subtreeHash, &subtreeHash}
+
+			if tt.storeHoldsPastDeadline {
+				for i := 0; i < 2*queuedSubtreeKeepConcurrency; i++ {
+					other := chainhash.HashH([]byte{byte(i), 'k'})
+					block.Subtrees = append(block.Subtrees, &other)
+				}
+			}
 			block.Height = tt.claimedHeight
 
-			for _, fileType := range []fileformat.FileType{fileformat.FileTypeSubtreeMeta, fileformat.FileTypeSubtree} {
+			for _, fileType := range subtreeFileTypes {
 				require.NoError(t, fileStore.Set(ctx, subtreeHash[:], fileType, []byte("subtree file"), options.WithDeleteAt(arrivalDAH)))
 
 				if tt.permanent {
@@ -151,11 +188,23 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 			s.queueFetchedBlock(ctx, processBlockFound{hash: block.Hash(), baseURL: waitTestPeer}, block)
 			require.True(t, s.blockPriorityQueue.Contains(*block.Hash()), "setup: the block must be queued")
 
+			if tt.announcedAgain {
+				chain.height = tip + 5
+				s.queueFetchedBlock(ctx, processBlockFound{hash: block.Hash(), baseURL: "http://another-peer"}, block)
+			}
+
 			stillHeld := tt.anotherKeepHolds && !tt.anotherKeepEnds
 			require.Equal(t, !stillHeld, s.queuedKeepSlot().TryAcquire(1), "a keep frees its slot when it ends, and leaves another keep's slot alone")
 
 			if tt.storeFails {
 				require.Equal(t, int32(len(queuedSubtreeFileTypes)), setDAHCalls.Load(), "a subtree the peer lists twice is kept once")
+			}
+
+			if tt.storeHoldsPastDeadline {
+				require.Less(t, setDAHCalls.Load(), int32((len(block.Subtrees)-2)*len(queuedSubtreeFileTypes)), "no subtree starts after the deadline")
+				require.True(t, slices.ContainsFunc(warnings.warned(), func(warning string) bool {
+					return strings.Contains(warning, "stopped at its deadline")
+				}), "the deadline stop is logged: %v", warnings.warned())
 			}
 
 			scheduled, _, err := deletions.ListScheduledBlobDeletions(ctx, &blockchainsql.ListFilters{Limit: 10})
@@ -167,7 +216,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 				return
 			}
 
-			require.Len(t, scheduled, 2)
+			require.Len(t, scheduled, len(subtreeFileTypes))
 
 			for _, deletion := range scheduled {
 				require.Equal(t, tt.wantDAH, deletion.DeleteAtHeight, "file type %s", deletion.FileType)
@@ -178,7 +227,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 			require.NoError(t, err)
 
 			if tt.wantDAH == arrivalDAH {
-				require.Len(t, due, 2, "files the keep did not reach keep their arrival height")
+				require.Len(t, due, len(subtreeFileTypes), "files the keep did not reach keep their arrival height")
 
 				return
 			}
@@ -212,6 +261,19 @@ func (f failingSetDAHStore) SetDAH(context.Context, []byte, fileformat.FileType,
 	f.calls.Add(1)
 
 	return errors.NewStorageError("disk unavailable")
+}
+
+// deadlineSetDAHStore holds every delete-at height change until its context ends, counting them.
+type deadlineSetDAHStore struct {
+	blob.Store
+	calls *atomic.Int32
+}
+
+func (d deadlineSetDAHStore) SetDAH(ctx context.Context, _ []byte, _ fileformat.FileType, _ uint32, _ ...options.FileOption) error {
+	<-ctx.Done()
+	d.calls.Add(1)
+
+	return ctx.Err()
 }
 
 // failingBestHeightClient fails as many best-height reads as failures holds, then answers. It
