@@ -12,6 +12,7 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/go-chaincfg"
+	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
@@ -70,6 +71,8 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		// oldParent builds the block, with the difficulty its height requires, on the stored block
 		// below the tip, so its chain has exactly the best block's work.
 		oldParent bool
+		// forgedList names a real subtree file that the header does not commit to.
+		forgedList bool
 		// storeFails fails every extension with a store error.
 		storeFails bool
 		// anotherKeepHolds has another queued block's keep hold the slot when this block is queued,
@@ -98,6 +101,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		{name: "a header three hours ahead keeps the arrival height", futureTimestamp: true},
 		{name: "a header that misses its target keeps the arrival height", headerMissesTarget: true},
 		{name: "a header with no more chain work than the best block keeps the arrival height", oldParent: true},
+		{name: "a public header with a forged subtree list keeps the arrival height", forgedList: true},
 		{name: "a failed extension keeps the arrival height", storeFails: true},
 		{name: "a claimed height of 0 is not trusted", claimedHeight: new(uint32(0)), kept: true},
 		{name: "a claimed height below the true one is not trusted", claimedHeight: new(uint32(1)), kept: true},
@@ -180,14 +184,62 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 				parent, timestamp = oldHeader, oldHeader.Timestamp+600
 			}
 
-			header := mineQueuedHeader(parent, bits, timestamp)
+			subtree, err := subtreepkg.NewTreeByLeafCount(2)
+			require.NoError(t, err)
+			require.NoError(t, subtree.AddCoinbaseNode())
+			require.NoError(t, subtree.AddNode(chainhash.HashH([]byte("block 417 transaction")), 1, 100))
+			subtreeHash := *subtree.RootHash()
+			boundRoot, err := subtree.RootHashWithReplaceRootNode(block.CoinbaseTx.TxIDChainHash(), 0, uint64(block.CoinbaseTx.Size()))
+			require.NoError(t, err)
+			subtreeBytes, err := subtree.Serialize()
+			require.NoError(t, err)
+
+			subtreeHashes := []*chainhash.Hash{&subtreeHash}
+			roots := []chainhash.Hash{*boundRoot}
+			var middleHash chainhash.Hash
+			var lastHash chainhash.Hash
+			var lastBytes []byte
+			if tt.subtreeMissing || tt.subtreePartial {
+				label := "a subtree not stored yet"
+				if tt.subtreePartial {
+					label = "a subtree with only its subtree file"
+				}
+				middleHash = chainhash.HashH([]byte(label))
+				subtreeHashes = append(subtreeHashes, &middleHash)
+				roots = append(roots, middleHash)
+			}
+			if tt.storeHoldsPastDeadline {
+				for i := 0; i < 2*queuedSubtreeKeepConcurrency; i++ {
+					other := chainhash.HashH([]byte{byte(i), 'k'})
+					subtreeHashes = append(subtreeHashes, &other)
+					roots = append(roots, other)
+				}
+			}
+
+			if tt.storeHoldsPastDeadline || tt.subtreeMissing || tt.subtreePartial {
+				last, err := subtreepkg.NewTreeByLeafCount(2)
+				require.NoError(t, err)
+				require.NoError(t, last.AddNode(chainhash.HashH([]byte("last subtree transaction one")), 1, 100))
+				require.NoError(t, last.AddNode(chainhash.HashH([]byte("last subtree transaction two")), 1, 100))
+				lastHash = *last.RootHash()
+				lastBytes, err = last.Serialize()
+				require.NoError(t, err)
+				subtreeHashes = append(subtreeHashes, &lastHash)
+				roots = append(roots, lastHash)
+				boundRoot, err = model.ComposeSubtreeRootsToMerkleRoot("queued keep test", roots)
+				require.NoError(t, err)
+			}
+
+			header := &model.BlockHeader{Version: 1, HashPrevBlock: parent.Hash(), HashMerkleRoot: boundRoot, Timestamp: timestamp, Bits: bits}
+			for met, _, _ := header.HasMetTargetDifficulty(); !met; met, _, _ = header.HasMetTargetDifficulty() {
+				header.Nonce++
+			}
 			if tt.headerMissesTarget {
 				for met, _, _ := header.HasMetTargetDifficulty(); met; met, _, _ = header.HasMetTargetDifficulty() {
 					header.Nonce++
 				}
 			}
 
-			var err error
 			block, err = model.NewBlock(header, block.CoinbaseTx, nil, block.TransactionCount, block.SizeInBytes, 0, 0)
 			require.NoError(t, err)
 
@@ -210,38 +262,40 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 				t.Cleanup(func() { queuedKeepTimeout = timeout })
 			}
 
-			subtreeHash := chainhash.HashH([]byte("block 417's subtree"))
-			block.Subtrees = []*chainhash.Hash{nil, &subtreeHash, &subtreeHash}
+			if tt.forgedList {
+				forged, err := subtreepkg.NewTreeByLeafCount(2)
+				require.NoError(t, err)
+				require.NoError(t, forged.AddCoinbaseNode())
+				require.NoError(t, forged.AddNode(chainhash.HashH([]byte("unrelated transaction")), 1, 100))
+				subtreeHash = *forged.RootHash()
+				subtreeBytes, err = forged.Serialize()
+				require.NoError(t, err)
+				subtreeHashes = []*chainhash.Hash{&subtreeHash}
+			}
+			block.Subtrees = subtreeHashes
 			block.Height = blockHeight
 
 			if tt.claimedHeight != nil {
 				block.Height = *tt.claimedHeight
 			}
 
-			if tt.subtreeMissing {
-				missing := chainhash.HashH([]byte("a subtree not stored yet"))
-				block.Subtrees = append(block.Subtrees, &missing)
-			}
-
 			if tt.subtreePartial {
-				partial := chainhash.HashH([]byte("a subtree with only its subtree file"))
-				require.NoError(t, fileStore.Set(ctx, partial[:], fileformat.FileTypeSubtree, []byte("subtree file")))
-				block.Subtrees = append(block.Subtrees, &partial)
-			}
-
-			if tt.storeHoldsPastDeadline {
-				for i := 0; i < 2*queuedSubtreeKeepConcurrency; i++ {
-					other := chainhash.HashH([]byte{byte(i), 'k'})
-					block.Subtrees = append(block.Subtrees, &other)
-				}
+				require.NoError(t, fileStore.Set(ctx, middleHash[:], fileformat.FileTypeSubtree, []byte("subtree file")))
 			}
 
 			for _, fileType := range subtreeFileTypes {
-				require.NoError(t, fileStore.Set(ctx, subtreeHash[:], fileType, []byte("subtree file"), options.WithDeleteAt(arrivalDAH)))
+				contents := []byte("subtree file")
+				if fileType == fileformat.FileTypeSubtree {
+					contents = subtreeBytes
+				}
+				require.NoError(t, fileStore.Set(ctx, subtreeHash[:], fileType, contents, options.WithDeleteAt(arrivalDAH)))
 
 				if tt.permanent {
 					require.NoError(t, fileStore.SetDAH(ctx, subtreeHash[:], fileType, 0))
 				}
+			}
+			if tt.storeHoldsPastDeadline || tt.subtreeMissing || tt.subtreePartial {
+				require.NoError(t, fileStore.Set(ctx, lastHash[:], fileformat.FileTypeSubtree, lastBytes, options.WithDeleteAt(arrivalDAH)))
 			}
 
 			// The blocks ahead, each holding only its coinbase, were queued, and so checked, before
@@ -261,7 +315,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 			}
 
 			counted := map[string]float64{}
-			for _, result := range []string{queuedKeepResultKept, queuedKeepResultNotChecked, queuedKeepResultNoSlot, queuedKeepResultDeadline, queuedKeepResultStoreFailure, queuedKeepResultAbsent} {
+			for _, result := range []string{queuedKeepResultKept, queuedKeepResultNotChecked, queuedKeepResultNotBound, queuedKeepResultNoSlot, queuedKeepResultDeadline, queuedKeepResultStoreFailure, queuedKeepResultAbsent} {
 				counted[result] = testutil.ToFloat64(prometheusBlockValidationQueuedKeeps.WithLabelValues(result))
 			}
 
@@ -290,6 +344,8 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 			switch {
 			case tt.parentUnchecked || tt.wrongBits || tt.futureTimestamp || tt.headerMissesTarget || tt.oldParent:
 				wantResult = queuedKeepResultNotChecked
+			case tt.forgedList:
+				wantResult = queuedKeepResultNotBound
 			case tt.anotherKeepHolds && !tt.anotherKeepEnds:
 				wantResult = queuedKeepResultNoSlot
 			case tt.storeHoldsPastDeadline:
@@ -308,6 +364,11 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 
 				require.Equal(t, want, testutil.ToFloat64(prometheusBlockValidationQueuedKeeps.WithLabelValues(result)), "keeps counted as %s", result)
 			}
+			if tt.forgedList {
+				require.True(t, slices.ContainsFunc(warnings.warned(), func(warning string) bool {
+					return strings.Contains(warning, "merkle root does not match")
+				}), "the forged list is rejected by its merkle binding: %v", warnings.warned())
+			}
 
 			_, remembered := s.queuedKeepChecked().get(*block.Hash())
 			require.Equal(t, wantResult != queuedKeepResultNotChecked, remembered, "only a checked header is remembered for its children")
@@ -316,11 +377,11 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 			require.Equal(t, !stillHeld, s.queuedKeepSlot().TryAcquire(1), "a keep frees its slot when it ends, and leaves another keep's slot alone")
 
 			if tt.storeFails {
-				require.Equal(t, int32(len(queuedSubtreeFileTypes)), setDAHCalls.Load(), "a subtree the peer lists twice is kept once")
+				require.Equal(t, int32(len(queuedSubtreeFileTypes)), setDAHCalls.Load(), "a subtree is kept once")
 			}
 
 			if tt.storeHoldsPastDeadline {
-				require.Less(t, setDAHCalls.Load(), int32((len(block.Subtrees)-2)*len(queuedSubtreeFileTypes)), "the keep stops starting subtrees once it sees its deadline")
+				require.Less(t, setDAHCalls.Load(), int32(len(block.Subtrees)*len(queuedSubtreeFileTypes)), "the keep stops starting subtrees once it sees its deadline")
 				require.True(t, slices.ContainsFunc(warnings.warned(), func(warning string) bool {
 					return strings.Contains(warning, "stopped at its deadline")
 				}), "the deadline stop is logged: %v", warnings.warned())
@@ -335,7 +396,11 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 				return
 			}
 
-			require.Len(t, scheduled, len(subtreeFileTypes))
+			wantScheduled := len(subtreeFileTypes)
+			if tt.storeHoldsPastDeadline || tt.subtreeMissing || tt.subtreePartial {
+				wantScheduled++
+			}
+			require.Len(t, scheduled, wantScheduled)
 
 			wantDAH := arrivalDAH
 			if tt.kept {
@@ -351,7 +416,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 			require.NoError(t, err)
 
 			if !tt.kept {
-				require.Len(t, due, len(subtreeFileTypes), "files the keep did not reach keep their arrival height")
+				require.Len(t, due, wantScheduled, "files the keep did not reach keep their arrival height")
 
 				return
 			}

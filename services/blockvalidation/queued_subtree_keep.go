@@ -24,7 +24,7 @@ import (
 // deletes a subtree before it reaches the block that holds it. So queueing a block moves its
 // subtree files' deletion to the block's own height plus retention, once its header passes
 // checkedQueuedBlockHeight: the difficulty its position requires, a timestamp at most two hours
-// ahead, and more chain work than the best block.
+// ahead, and more chain work than the best block. The subtree list must also bind to the header.
 
 // queuedSubtreeKeepConcurrency is how many of a queued block's subtrees are kept at once.
 const queuedSubtreeKeepConcurrency = 32
@@ -37,6 +37,7 @@ const queuedKeepCheckedMax = 4096
 const (
 	queuedKeepResultKept         = "kept"
 	queuedKeepResultNotChecked   = "not_checked"
+	queuedKeepResultNotBound     = "not_bound"
 	queuedKeepResultNoSlot       = "no_slot"
 	queuedKeepResultDeadline     = "deadline"
 	queuedKeepResultStoreFailure = "store_failure"
@@ -64,8 +65,8 @@ var queuedSubtreeFileTypes = []fileformat.FileType{
 
 // keepQueuedBlockSubtrees runs once a block is queued. It moves the deletion of the block's subtree
 // files to the block's height plus retention, extend-only, so a later deletion or a permanent file
-// is left alone and a file not there is passed over. A block whose height cannot be checked is not
-// kept. A failure is logged and counted: the block is queued either way.
+// is left alone and a file not there is passed over. A block whose height or body binding cannot
+// be checked is not kept. A failure is logged and counted: the block is queued either way.
 func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block) {
 	if u.subtreeStore == nil {
 		return
@@ -108,6 +109,13 @@ func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block
 	ctx, cancel := context.WithTimeout(ctx, queuedKeepTimeout)
 	defer cancel()
 
+	if err := block.CheckBodyBoundToHeaderFromStore(ctx, u.subtreeStore); err != nil {
+		u.logger.Warnf("[keepQueuedBlockSubtrees][%s] did not keep the queued block's subtree files: body is not bound to its header: %v", block.Hash().String(), err)
+		prometheusBlockValidationQueuedKeeps.WithLabelValues(queuedKeepResultNotBound).Inc()
+
+		return
+	}
+
 	dah := u.queuedKeepHeight(height)
 
 	var (
@@ -122,8 +130,8 @@ func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block
 	// block's later subtrees unkept.
 	group.SetLimit(queuedSubtreeKeepConcurrency)
 
-	// The subtree list is the peer's until validation, so a hash it repeats is kept once, and the
-	// loop stops at the deadline; a subtree waiting for a free slot then may still start.
+	// The list is bound to the header, but a hash it repeats is kept once, and the loop stops at
+	// the deadline; a subtree waiting for a free slot then may still start.
 	seen := make(map[chainhash.Hash]struct{})
 	stoppedAt := -1
 
