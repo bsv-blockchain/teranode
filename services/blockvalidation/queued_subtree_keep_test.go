@@ -60,8 +60,10 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		// true height.
 		claimedHeight *uint32
 		// parentUnchecked leaves the blocks ahead unchecked, so the block's parent is neither stored
-		// nor checked.
+		// nor checked. parentLate leaves only the parent unchecked when the block is queued; the
+		// parent then passes its check ("checked") or is validated and stored ("validated").
 		parentUnchecked bool
+		parentLate      string
 		// wrongBits gives the block difficulty bits other than the ones its height requires.
 		wrongBits bool
 		// futureTimestamp dates the block three hours ahead.
@@ -103,6 +105,8 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		{name: "files stored before the block is queued", kept: true},
 		{name: "a block 150 deep in the queue keeps its files until its own height", ahead: 150, kept: true},
 		{name: "a parent neither stored nor checked keeps the arrival height", parentUnchecked: true},
+		{name: "a block queued before its parent's check is kept once the parent passes", parentLate: "checked", kept: true},
+		{name: "a block queued before its parent's check is kept once the parent is validated", parentLate: "validated", kept: true},
 		{name: "difficulty bits other than the height requires keep the arrival height", wrongBits: true},
 		{name: "a header three hours ahead keeps the arrival height", futureTimestamp: true},
 		{name: "a header that misses its target keeps the arrival height", headerMissesTarget: true},
@@ -154,7 +158,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 				return new(big.Int).Mul(blockWork, big.NewInt(blocks)).FillBytes(make([]byte, chainhash.HashSize))
 			}
 
-			s.blockchainClient = headerTrunkClient{
+			trunk := headerTrunkClient{
 				ClientI: s.blockchainClient,
 				headers: map[chainhash.Hash]*model.BlockHeader{*tipHeader.Hash(): tipHeader, *oldHeader.Hash(): oldHeader},
 				metas: map[chainhash.Hash]*model.BlockHeaderMeta{
@@ -163,6 +167,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 				},
 				best: *tipHeader.Hash(),
 			}
+			s.blockchainClient = trunk
 			blockchainStore.BlockExists[*tipHeader.Hash()] = true
 			blockchainStore.BlockExists[*oldHeader.Hash()] = true
 
@@ -312,8 +317,13 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 
 			// The blocks ahead, each holding only its coinbase, were queued, and so checked, before
 			// the block.
-			for _, aheadHeader := range aheadHeaders {
-				if tt.parentUnchecked {
+			counted := map[string]float64{}
+			for _, result := range []string{queuedKeepResultKept, queuedKeepResultNotChecked, queuedKeepResultNotBound, queuedKeepResultNoSlot, queuedKeepResultDeadline, queuedKeepResultStoreFailure, queuedKeepResultAbsent, queuedKeepResultWaiting} {
+				counted[result] = testutil.ToFloat64(prometheusBlockValidationQueuedKeeps.WithLabelValues(result))
+			}
+
+			for i, aheadHeader := range aheadHeaders {
+				if tt.parentUnchecked || (tt.parentLate != "" && i == len(aheadHeaders)-1) {
 					s.blockPriorityQueue.Add(processBlockFound{hash: aheadHeader.Hash(), baseURL: waitTestPeer}, PriorityChainExtending, 0)
 
 					continue
@@ -324,11 +334,6 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 
 				s.queueFetchedBlock(ctx, processBlockFound{hash: aheadHeader.Hash(), baseURL: waitTestPeer}, aheadBlock)
 				require.True(t, s.blockPriorityQueue.Contains(*aheadHeader.Hash()), "setup: the block ahead must be queued")
-			}
-
-			counted := map[string]float64{}
-			for _, result := range []string{queuedKeepResultKept, queuedKeepResultNotChecked, queuedKeepResultNotBound, queuedKeepResultNoSlot, queuedKeepResultDeadline, queuedKeepResultStoreFailure, queuedKeepResultAbsent} {
-				counted[result] = testutil.ToFloat64(prometheusBlockValidationQueuedKeeps.WithLabelValues(result))
 			}
 
 			if tt.anotherKeepHolds {
@@ -351,10 +356,34 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 				require.Equal(t, int32(len(queuedSubtreeFileTypes)), setDAHCalls.Load(), "the second announcement keeps nothing")
 			}
 
+			if tt.parentLate != "" {
+				parentHeader := aheadHeaders[len(aheadHeaders)-1]
+				require.Len(t, s.queuedKeepWaiting().byParent[*parentHeader.Hash()], 1, "the block waits for its parent")
+
+				switch tt.parentLate {
+				case "checked":
+					parentBlock, err := model.NewBlock(parentHeader, block.CoinbaseTx, nil, 1, block.SizeInBytes, 0, 0)
+					require.NoError(t, err)
+
+					s.keepQueuedBlockSubtrees(ctx, parentBlock)
+				case "validated":
+					trunk.headers[*parentHeader.Hash()] = parentHeader
+					trunk.metas[*parentHeader.Hash()] = &model.BlockHeaderMeta{Height: blockHeight - 1, ChainWork: chainWork(int64(1000 + ahead))}
+					s.finishProcessedBlock(0, processBlockFound{hash: parentHeader.Hash(), baseURL: waitTestPeer}, nil)
+				}
+
+				keptCounter := prometheusBlockValidationQueuedKeeps.WithLabelValues(queuedKeepResultKept)
+				require.Eventually(t, func() bool { return testutil.ToFloat64(keptCounter) == counted[queuedKeepResultKept]+1 }, 10*time.Second, 10*time.Millisecond, "the waiting block's keep runs")
+				require.Eventually(t, func() bool { return s.queuedKeepSlot().TryAcquire(1) }, 10*time.Second, 10*time.Millisecond, "the waiting block's keep ends")
+				s.queuedKeepSlot().Release(1)
+			}
+
 			wantResult := queuedKeepResultKept
 
 			switch {
-			case tt.parentUnchecked || tt.wrongBits || tt.futureTimestamp || tt.headerMissesTarget || tt.oldParent:
+			case tt.parentUnchecked:
+				wantResult = queuedKeepResultWaiting
+			case tt.wrongBits || tt.futureTimestamp || tt.headerMissesTarget || tt.oldParent:
 				wantResult = queuedKeepResultNotChecked
 			case tt.forgedList || tt.lastSubtreeMissing:
 				wantResult = queuedKeepResultNotBound
@@ -370,7 +399,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 
 			for result, before := range counted {
 				want := before
-				if result == wantResult {
+				if result == wantResult || (tt.parentLate != "" && result == queuedKeepResultWaiting) {
 					want++
 				}
 
@@ -383,7 +412,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 			}
 
 			_, remembered := s.queuedKeepChecked().get(*block.Hash())
-			require.Equal(t, wantResult != queuedKeepResultNotChecked, remembered, "only a checked header is remembered for its children")
+			require.Equal(t, wantResult != queuedKeepResultNotChecked && wantResult != queuedKeepResultWaiting, remembered, "only a checked header is remembered for its children")
 
 			stillHeld := tt.anotherKeepHolds && !tt.anotherKeepEnds
 			require.Equal(t, !stillHeld, s.queuedKeepSlot().TryAcquire(1), "a keep frees its slot when it ends, and leaves another keep's slot alone")
@@ -474,6 +503,39 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		require.Len(t, checked.headers, 2, "a header added twice is held once")
 	})
 
+	t.Run("blocks waiting for a parent drop the oldest past their bounds", func(t *testing.T) {
+		waiting := newWaitingChildren(2, 4)
+		parentA, parentB := chainhash.HashH([]byte("parent a")), chainhash.HashH([]byte("parent b"))
+		child := func(parent *chainhash.Hash, nonce uint32, subtrees int) *model.Block {
+			block := &model.Block{Header: &model.BlockHeader{Version: 1, HashPrevBlock: parent, HashMerkleRoot: &chainhash.Hash{}, Nonce: nonce}}
+			for range subtrees {
+				block.Subtrees = append(block.Subtrees, &chainhash.Hash{})
+			}
+
+			return block
+		}
+
+		first, second, third, tooLarge := child(&parentA, 1, 1), child(&parentA, 2, 1), child(&parentB, 3, 1), child(&parentB, 4, 5)
+		for _, block := range []*model.Block{first, second, second, third, tooLarge} {
+			waiting.add(block)
+		}
+
+		require.Equal(t, []*model.Block{second}, waiting.take(parentA), "the oldest block is dropped")
+
+		once := newWaitingChildren(4, 4)
+		once.add(first)
+		once.add(first)
+		require.Len(t, once.take(parentA), 1, "a block added twice is held once")
+		require.Equal(t, []*model.Block{third}, waiting.take(parentB), "a block listing more subtrees than the bound is not held")
+		require.Empty(t, waiting.take(parentA), "taken blocks are no longer held")
+
+		heavy, heavier := child(&parentA, 5, 3), child(&parentB, 6, 3)
+		waiting.add(heavy)
+		waiting.add(heavier)
+		require.Empty(t, waiting.take(parentA), "the oldest block goes when the subtree bound is passed")
+		require.Equal(t, 3, waiting.subtrees)
+	})
+
 	t.Run("the chain-work rule reads the blockchain store's own chain work and best block", func(t *testing.T) {
 		tSettings := test.CreateBaseTestSettings(t)
 		tSettings.ChainCfgParams = &chaincfg.RegressionNetParams
@@ -493,11 +555,11 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 
 		s := &Server{logger: ulogger.TestLogger{}, settings: tSettings, blockchainClient: client}
 
-		height, err := s.checkedQueuedBlockHeight(t.Context(), mineQueuedHeader(tipHeader, tipHeader.Bits, tipHeader.Timestamp+600))
+		height, _, err := s.checkedQueuedBlockHeight(t.Context(), mineQueuedHeader(tipHeader, tipHeader.Bits, tipHeader.Timestamp+600))
 		require.NoError(t, err, "a child of the stored tip has more work than the best block")
 		require.Equal(t, uint32(3), height)
 
-		_, err = s.checkedQueuedBlockHeight(t.Context(), mineQueuedHeader(first, first.Bits, tipHeader.Timestamp+1))
+		_, _, err = s.checkedQueuedBlockHeight(t.Context(), mineQueuedHeader(first, first.Bits, tipHeader.Timestamp+1))
 		require.ErrorContains(t, err, "not above the best block's", "a sibling of the tip has only the best block's work")
 	})
 }

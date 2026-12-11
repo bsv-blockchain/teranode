@@ -207,6 +207,8 @@ type Server struct {
 	// queuedKeepCheckedHeaders are the queued headers that passed checkedQueuedBlockHeight, up to
 	// queuedKeepCheckedMax.
 	queuedKeepCheckedHeaders *checkedHeaders
+	// queuedKeepWaitingChildren are queued blocks held until their parent passes its check.
+	queuedKeepWaitingChildren *waitingChildren
 
 	// blockClassifier determines the priority of blocks for processing
 	blockClassifier *BlockClassifier
@@ -2603,6 +2605,9 @@ func (u *Server) finishProcessedBlock(workerID int, blockFound processBlockFound
 		}
 
 		u.clearBlockRetryAttempts(blockFound.hash)
+
+		// Queued children whose keep waited for this block run it again now it is stored.
+		u.releaseQueuedKeepChildren(context.Background(), blockFound.hash)
 
 		// The per-(hash, peerID) corrupt counter (bitcoin-sv/teranode#4692) is cleared on a
 		// genuine validation success inside processBlockFound (accountCorruptAttempt). It is NOT

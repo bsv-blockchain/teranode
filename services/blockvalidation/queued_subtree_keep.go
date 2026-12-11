@@ -42,6 +42,14 @@ const (
 	queuedKeepResultDeadline     = "deadline"
 	queuedKeepResultStoreFailure = "store_failure"
 	queuedKeepResultAbsent       = "absent"
+	queuedKeepResultWaiting      = "waiting"
+)
+
+// queuedKeepWaitingMax and queuedKeepWaitingSubtreesMax bound the queued blocks held until their
+// parent passes its check, and the subtree hashes those blocks list.
+const (
+	queuedKeepWaitingMax         = 1024
+	queuedKeepWaitingSubtreesMax = 1 << 20
 )
 
 // queuedKeepTimeout bounds checking a queued block's header, and, separately, keeping its subtree
@@ -75,9 +83,18 @@ func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block
 	ctx = context.WithoutCancel(ctx)
 
 	checkCtx, checkCancel := context.WithTimeout(ctx, queuedKeepTimeout)
-	height, err := u.checkedQueuedBlockHeight(checkCtx, block.Header)
+	height, parentUnknown, err := u.checkedQueuedBlockHeight(checkCtx, block.Header)
 
 	checkCancel()
+
+	switch {
+	case err == nil:
+		// Children queued before this block passed were held for it.
+		u.releaseQueuedKeepChildren(ctx, block.Hash())
+	case parentUnknown:
+		// The parent may still be checked, or stored once validated; the block's keep runs then.
+		u.queuedKeepWaiting().add(block)
+	}
 
 	// A block with no subtrees has nothing to keep or count; its header is checked so its children
 	// can be.
@@ -86,8 +103,13 @@ func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block
 	}
 
 	if err != nil {
-		u.logger.Warnf("[keepQueuedBlockSubtrees][%s] did not keep the queued block's subtree files: %v", block.Hash().String(), err)
-		prometheusBlockValidationQueuedKeeps.WithLabelValues(queuedKeepResultNotChecked).Inc()
+		result := queuedKeepResultNotChecked
+		if parentUnknown {
+			result = queuedKeepResultWaiting
+		}
+
+		u.logger.Warnf("[keepQueuedBlockSubtrees][%s] did not keep the queued block's subtree files (%s): %v", block.Hash().String(), result, err)
+		prometheusBlockValidationQueuedKeeps.WithLabelValues(result).Inc()
 
 		return
 	}
@@ -221,18 +243,19 @@ func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block
 	prometheusBlockValidationQueuedKeeps.WithLabelValues(result).Inc()
 }
 
-// checkedQueuedBlockHeight checks a queued block's header and returns its height. The header must
+// checkedQueuedBlockHeight checks a queued block's header and returns its height, and whether it
+// failed only because its parent is neither stored nor checked. The header must
 // meet its target, be at most two hours ahead, carry the difficulty full validation requires at its
 // position, and give its chain more work than the best block. The parent must be stored or a queued
 // block that passed this check. A checked header is remembered for its children.
-func (u *Server) checkedQueuedBlockHeight(ctx context.Context, header *model.BlockHeader) (uint32, error) {
+func (u *Server) checkedQueuedBlockHeight(ctx context.Context, header *model.BlockHeader) (uint32, bool, error) {
 	if err := catchup.ValidateHeaderProofOfWork(header, u.settings.ChainCfgParams); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 
 	// A header far in the future could otherwise claim testnet's minimum difficulty again and again.
 	if err := catchup.ValidateHeaderTimestamp(header); err != nil {
-		return 0, err
+		return 0, false, err
 	}
 
 	checked := u.queuedKeepChecked()
@@ -241,7 +264,7 @@ func (u *Server) checkedQueuedBlockHeight(ctx context.Context, header *model.Blo
 	if !found {
 		parentHeader, parentMeta, err := u.blockchainClient.GetBlockHeader(ctx, header.HashPrevBlock)
 		if err != nil || parentHeader == nil || parentMeta == nil {
-			return 0, errors.NewProcessingError("parent %s is neither stored nor a checked queued block", header.HashPrevBlock.String(), err)
+			return 0, true, errors.NewProcessingError("parent %s is neither stored nor a checked queued block", header.HashPrevBlock.String(), err)
 		}
 
 		parent = &blockchain.BranchHeader{Header: parentHeader, Height: parentMeta.Height, ChainWork: parentMeta.ChainWork}
@@ -250,16 +273,16 @@ func (u *Server) checkedQueuedBlockHeight(ctx context.Context, header *model.Blo
 	// A fresh calculator, so no cached answer outlives the checked headers it read.
 	difficulty, err := blockchain.NewDifficulty(nil, u.logger, u.settings)
 	if err != nil {
-		return 0, errors.NewProcessingError("failed to create the difficulty calculator", err)
+		return 0, false, errors.NewProcessingError("failed to create the difficulty calculator", err)
 	}
 
 	expected, err := difficulty.CalcNextWorkRequiredFrom(ctx, blockchain.NewBranchSource(u.blockchainClient, checked.get), parent.Header, parent.Height, int64(header.Timestamp))
 	if err != nil || expected == nil {
-		return 0, errors.NewProcessingError("failed to compute the difficulty required at height %d", parent.Height+1, err)
+		return 0, false, errors.NewProcessingError("failed to compute the difficulty required at height %d", parent.Height+1, err)
 	}
 
 	if header.Bits != *expected {
-		return 0, errors.NewProcessingError("difficulty bits %s are not the %s required at height %d", header.Bits.String(), expected.String(), parent.Height+1)
+		return 0, false, errors.NewProcessingError("difficulty bits %s are not the %s required at height %d", header.Bits.String(), expected.String(), parent.Height+1)
 	}
 
 	chainWork := new(big.Int).SetBytes(parent.ChainWork)
@@ -271,15 +294,15 @@ func (u *Server) checkedQueuedBlockHeight(ctx context.Context, header *model.Blo
 	// no more chain work than the best block is neither kept nor remembered.
 	_, bestMeta, err := u.blockchainClient.GetBestBlockHeader(ctx)
 	if err != nil || bestMeta == nil {
-		return 0, errors.NewProcessingError("failed to read the best block header", err)
+		return 0, false, errors.NewProcessingError("failed to read the best block header", err)
 	}
 
 	if chainWork.Cmp(new(big.Int).SetBytes(bestMeta.ChainWork)) <= 0 {
-		return 0, errors.NewProcessingError("chain work at height %d is not above the best block's at height %d", height, bestMeta.Height)
+		return 0, false, errors.NewProcessingError("chain work at height %d is not above the best block's at height %d", height, bestMeta.Height)
 	}
 	checked.add(&blockchain.BranchHeader{Header: header, Height: height, ChainWork: chainWork.FillBytes(make([]byte, chainhash.HashSize))})
 
-	return height, nil
+	return height, false, nil
 }
 
 // queuedKeepHeight is the delete-at height for the subtree files of a queued block at height: the
@@ -298,6 +321,7 @@ func (u *Server) queuedKeepSlot() *semaphore.Weighted {
 	u.queuedKeepSlotOnce.Do(func() {
 		u.queuedKeepSlotWeighted = semaphore.NewWeighted(1)
 		u.queuedKeepCheckedHeaders = newCheckedHeaders(queuedKeepCheckedMax)
+		u.queuedKeepWaitingChildren = newWaitingChildren(queuedKeepWaitingMax, queuedKeepWaitingSubtreesMax)
 	})
 
 	return u.queuedKeepSlotWeighted
@@ -308,6 +332,117 @@ func (u *Server) queuedKeepChecked() *checkedHeaders {
 	u.queuedKeepSlot()
 
 	return u.queuedKeepCheckedHeaders
+}
+
+// queuedKeepWaiting is the queued blocks held until their parent passes its check.
+func (u *Server) queuedKeepWaiting() *waitingChildren {
+	u.queuedKeepSlot()
+
+	return u.queuedKeepWaitingChildren
+}
+
+// releaseQueuedKeepChildren runs, in the background and one after another, the keeps of the queued
+// blocks held for parent: when parent passes its check, or is validated.
+func (u *Server) releaseQueuedKeepChildren(ctx context.Context, parent *chainhash.Hash) {
+	children := u.queuedKeepWaiting().take(*parent)
+	if len(children) == 0 {
+		return
+	}
+
+	ctx = context.WithoutCancel(ctx)
+
+	go func() {
+		for _, child := range children {
+			func() {
+				defer recoverChildPanic(u.logger, recoveredPanicPathBlockFound, nil, nil, "[releaseQueuedKeepChildren][%s] child %s", parent.String(), child.Hash().String())
+
+				u.keepQueuedBlockSubtrees(ctx, child)
+			}()
+		}
+	}()
+}
+
+// waitingChildren holds queued blocks by parent hash, up to maxBlocks blocks listing up to
+// maxSubtrees subtree hashes in all, dropping the oldest first.
+type waitingChildren struct {
+	mu          sync.Mutex
+	maxBlocks   int
+	maxSubtrees int
+	subtrees    int
+	byParent    map[chainhash.Hash][]*model.Block
+	order       []*model.Block
+}
+
+func newWaitingChildren(maxBlocks, maxSubtrees int) *waitingChildren {
+	return &waitingChildren{maxBlocks: maxBlocks, maxSubtrees: maxSubtrees, byParent: make(map[chainhash.Hash][]*model.Block)}
+}
+
+func (w *waitingChildren) add(block *model.Block) {
+	if len(block.Subtrees) > w.maxSubtrees {
+		return
+	}
+
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	parent := *block.Header.HashPrevBlock
+	hash := *block.Hash()
+
+	for _, held := range w.byParent[parent] {
+		if *held.Hash() == hash {
+			return
+		}
+	}
+
+	w.byParent[parent] = append(w.byParent[parent], block)
+	w.order = append(w.order, block)
+	w.subtrees += len(block.Subtrees)
+
+	for len(w.order) > w.maxBlocks || w.subtrees > w.maxSubtrees {
+		w.remove(w.order[0])
+	}
+}
+
+// take removes and returns the blocks held for parent.
+func (w *waitingChildren) take(parent chainhash.Hash) []*model.Block {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+
+	children := append([]*model.Block(nil), w.byParent[parent]...)
+	for _, child := range children {
+		w.remove(child)
+	}
+
+	return children
+}
+
+func (w *waitingChildren) remove(block *model.Block) {
+	parent := *block.Header.HashPrevBlock
+
+	siblings := w.byParent[parent]
+	for i, held := range siblings {
+		if held == block {
+			siblings = append(siblings[:i], siblings[i+1:]...)
+
+			break
+		}
+	}
+
+	if len(siblings) == 0 {
+		delete(w.byParent, parent)
+	} else {
+		w.byParent[parent] = siblings
+	}
+
+	for i, held := range w.order {
+		if held == block {
+			w.order = append(w.order[:i], w.order[i+1:]...)
+
+			break
+		}
+	}
+
+	w.subtrees -= len(block.Subtrees)
 }
 
 // checkedHeaders holds up to max headers. When full it adds a header only if it is higher than the
