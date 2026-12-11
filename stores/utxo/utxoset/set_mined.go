@@ -153,8 +153,10 @@ RETURNING m.txid`
 // unmined recovery, the one path left that would have released it. Both
 // reference stores release the lock in setMined, on and off the longest chain: the sql store
 // sets locked = false, and the aerospike UDF clears the bin. This store does the same, in the
-// mine's own transaction, so a reader never sees a transaction contained in a block and still
-// locked. The UTXO rows follow in releaseUTXOLocks.
+// mine's own transaction, so a transaction this mine contains is never seen still locked. A
+// locked create that carries its block and is never released keeps its lock until SetLocked(false)
+// or a later mine; Get reports it until the lookup floor passes that block. The UTXO rows follow
+// in releaseUTXOLocks.
 func releaseLocksOnMine(ctx context.Context, q querier, txids [][]byte, floor int32) ([][]byte, error) {
 	seen := make(map[chainhash.Hash]struct{})
 
