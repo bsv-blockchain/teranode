@@ -150,9 +150,11 @@ func (x *ListAlertsRequest) GetOffset() uint32 {
 
 // AlertInfo is one stored alert, decoded for display.
 type AlertInfo struct {
-	state          protoimpl.MessageState `protogen:"open.v1"`
-	SequenceNumber uint32                 `protobuf:"varint,1,opt,name=sequence_number,json=sequenceNumber,proto3" json:"sequence_number,omitempty"`
-	Hash           string                 `protobuf:"bytes,2,opt,name=hash,proto3" json:"hash,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// sequence_number is the alert's position in the alert network's sequence
+	SequenceNumber uint32 `protobuf:"varint,1,opt,name=sequence_number,json=sequenceNumber,proto3" json:"sequence_number,omitempty"`
+	// hash is the double SHA-256 hash of the alert message, as stored
+	Hash string `protobuf:"bytes,2,opt,name=hash,proto3" json:"hash,omitempty"`
 	// alert_type is the numeric type from the signed message; 0 when it could not be decoded
 	AlertType uint32 `protobuf:"varint,3,opt,name=alert_type,json=alertType,proto3" json:"alert_type,omitempty"`
 	// type_name is a stable identifier such as "informational" or "freeze_utxo", or "unknown"
@@ -161,7 +163,8 @@ type AlertInfo struct {
 	Timestamp *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=timestamp,proto3" json:"timestamp,omitempty"`
 	// received_at is when this node stored the alert
 	ReceivedAt *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=received_at,json=receivedAt,proto3" json:"received_at,omitempty"`
-	Processed  bool                   `protobuf:"varint,7,opt,name=processed,proto3" json:"processed,omitempty"`
+	// processed is true when this node has executed the alert
+	Processed bool `protobuf:"varint,7,opt,name=processed,proto3" json:"processed,omitempty"`
 	// summary is a one-line description of the alert's payload; empty when it could not be decoded
 	Summary string `protobuf:"bytes,8,opt,name=summary,proto3" json:"summary,omitempty"`
 	// raw is the hex-encoded signed message as stored

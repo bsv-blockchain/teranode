@@ -45,7 +45,9 @@ message ListAlertsRequest {
 
 // AlertInfo is one stored alert, decoded for display.
 message AlertInfo {
+  // sequence_number is the alert's position in the alert network's sequence
   uint32 sequence_number = 1;
+  // hash is the double SHA-256 hash of the alert message, as stored
   string hash = 2;
   // alert_type is the numeric type from the signed message; 0 when it could not be decoded
   uint32 alert_type = 3;
@@ -55,6 +57,7 @@ message AlertInfo {
   google.protobuf.Timestamp timestamp = 5;
   // received_at is when this node stored the alert
   google.protobuf.Timestamp received_at = 6;
+  // processed is true when this node has executed the alert
   bool processed = 7;
   // summary is a one-line description of the alert's payload; empty when it could not be decoded
   string summary = 8;

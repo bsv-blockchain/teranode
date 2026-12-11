@@ -71,10 +71,17 @@ func (s *Server) ListAlerts(ctx context.Context, req *alert_api.ListAlertsReques
 	// GetAllAlerts orders by sequence ascending, so the newest is last.
 	resp.LatestSequence = stored[len(stored)-1].SequenceNumber
 
+	offset := uint64(req.GetOffset())
+	if offset >= uint64(len(stored)) {
+		return resp, nil
+	}
+
+	// Drop the newest offset alerts by slicing with uint64 indices, so no uint32 to int conversion is needed.
+	remaining := stored[:uint64(len(stored))-offset]
 	limit := listAlertsLimit(req.GetLimit())
 
-	for i := len(stored) - 1 - int(req.GetOffset()); i >= 0 && len(resp.Alerts) < limit; i-- {
-		resp.Alerts = append(resp.Alerts, alertInfo(stored[i]))
+	for i := len(remaining) - 1; i >= 0 && len(resp.Alerts) < limit; i-- {
+		resp.Alerts = append(resp.Alerts, alertInfo(remaining[i]))
 	}
 
 	return resp, nil
@@ -103,8 +110,11 @@ func alertInfo(m *models.AlertMessage) *alert_api.AlertInfo {
 	alertType := models.AlertType(binary.LittleEndian.Uint32(raw[16:20]))
 	info.AlertType = uint32(alertType)
 
+	// A time past year 9999 is not a valid protobuf Timestamp and breaks JSON encoding downstream.
 	if ts := binary.LittleEndian.Uint64(raw[8:16]); ts <= math.MaxInt64 {
-		info.Timestamp = timestamppb.New(time.Unix(int64(ts), 0).UTC())
+		if signed := timestamppb.New(time.Unix(int64(ts), 0).UTC()); signed.CheckValid() == nil {
+			info.Timestamp = signed
+		}
 	}
 
 	if name, ok := alertTypeNames[alertType]; ok {

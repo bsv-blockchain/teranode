@@ -2,6 +2,7 @@ package alert
 
 import (
 	"context"
+	"math"
 	"testing"
 	"time"
 
@@ -110,9 +111,74 @@ func TestServer_ListAlerts_storeNotLoaded(t *testing.T) {
 	require.Error(t, err)
 }
 
+// TestServer_ListAlerts_edgeStores pins that an empty store lists nothing, and that a
+// row with a short header or an out-of-range signed time is still listed, without a time.
+func TestServer_ListAlerts_edgeStores(t *testing.T) {
+	type wantAlert struct {
+		typeName     string
+		alertType    uint32
+		hasTimestamp bool
+	}
+
+	tests := []struct {
+		name string
+		rows []string // stored as sequences 1, 2, ...
+		want map[uint32]wantAlert
+	}{
+		{name: "empty store", want: map[uint32]wantAlert{}},
+		{
+			name: "short header and out-of-range timestamps",
+			rows: []string{
+				"00",
+				encodeTestAlert(2, math.MaxUint64, models.AlertTypeInformational, informationalPayload("late")),
+				encodeTestAlert(3, 253_402_300_800, models.AlertTypeInformational, informationalPayload("year 10000")),
+			},
+			want: map[uint32]wantAlert{
+				1: {typeName: "unknown"},
+				2: {typeName: "informational", alertType: uint32(models.AlertTypeInformational)},
+				3: {typeName: "informational", alertType: uint32(models.AlertTypeInformational)},
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server := loadTestServer(t, t.TempDir(), &chaincfg.TestNetParams)
+			for i, raw := range tt.rows {
+				saveTestAlert(t, server, uint32(i+1), raw) //nolint:gosec // a handful of test rows
+			}
+
+			resp, err := server.ListAlerts(context.Background(), &alert_api.ListAlertsRequest{})
+			require.NoError(t, err)
+			require.NotNil(t, resp.Alerts)
+			require.Len(t, resp.Alerts, len(tt.want))
+			require.Equal(t, uint32(len(tt.rows)), resp.Total)          //nolint:gosec // a handful of test rows
+			require.Equal(t, uint32(len(tt.rows)), resp.LatestSequence) //nolint:gosec // a handful of test rows
+
+			for _, a := range resp.Alerts {
+				want, ok := tt.want[a.SequenceNumber]
+				require.True(t, ok, "unexpected sequence %d", a.SequenceNumber)
+				require.Equal(t, want.typeName, a.TypeName, "sequence %d", a.SequenceNumber)
+				require.Equal(t, want.alertType, a.AlertType, "sequence %d", a.SequenceNumber)
+				require.Equal(t, want.hasTimestamp, a.Timestamp != nil, "sequence %d", a.SequenceNumber)
+			}
+		})
+	}
+}
+
 // TestListAlertsLimit pins the default and the cap on the page size.
 func TestListAlertsLimit(t *testing.T) {
-	require.Equal(t, 100, listAlertsLimit(0))
-	require.Equal(t, 7, listAlertsLimit(7))
-	require.Equal(t, 1000, listAlertsLimit(5000))
+	tests := []struct {
+		requested uint32
+		want      int
+	}{
+		{requested: 0, want: defaultListAlertsLimit},
+		{requested: 7, want: 7},
+		{requested: maxListAlertsLimit, want: maxListAlertsLimit},
+		{requested: 5000, want: maxListAlertsLimit},
+	}
+
+	for _, tt := range tests {
+		require.Equal(t, tt.want, listAlertsLimit(tt.requested), "requested %d", tt.requested)
+	}
 }
