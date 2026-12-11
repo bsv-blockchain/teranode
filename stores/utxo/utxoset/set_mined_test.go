@@ -1,8 +1,11 @@
 package utxoset
 
 import (
+	"context"
 	"testing"
+	"time"
 
+	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
@@ -47,6 +50,15 @@ func TestSetMinedRecordsTheBlockAndStopsWaiting(t *testing.T) {
 	h2, b2 := utxoFacts(t, s, ctx, tx)
 	require.Equal(t, int32(0), h2, "recording mined touches no UTXO; the stamp writes the pair later")
 	require.Equal(t, int32(0), b2)
+
+	// The answer comes from the block-id read-back alone, so a payload that will not decode
+	// still reports the block on a replay.
+	_, err = s.pool.Exec(ctx, `UPDATE tx_ident SET tx_inpoints = '\xff'::bytea WHERE txid = $1`, hashBytes(tx))
+	require.NoError(t, err)
+
+	got, err = s.SetMinedMulti(ctx, []*chainhash.Hash{h}, utxo.MinedBlockInfo{BlockID: 77, BlockHeight: 700_005, SubtreeIdx: 2, OnLongestChain: true})
+	require.NoError(t, err)
+	require.Equal(t, []uint32{77}, got[*h])
 }
 
 // TestSetMinedOnAReplayedBlockStillAnswers: the insert does nothing on conflict, and the answer
@@ -97,6 +109,21 @@ func TestSetMinedReportsATransactionItDoesNotHold(t *testing.T) {
 
 	require.True(t, errors.Is(err, errors.ErrTxNotFound),
 		"a hash the store does not hold must fail loudly, not come back as a silent gap in the map: got %v", err)
+	require.True(t, utxo.SetMinedOnlyMissing(err), "the missing hash is the only failure: %v", err)
+
+	got, err := s.Get(ctx, known.TxIDChainHash(), fields.BlockIDs)
+	require.NoError(t, err)
+	require.Contains(t, got.BlockIDs, uint32(77), "the held transaction is marked beside the missing one")
+
+	// A record the store holds with no block id is not a missing record, so the error is not marked.
+	unmarked := mkTx(t, 1, 2_000)
+	_, err = s.Create(ctx, unmarked, 700_000)
+	require.NoError(t, err)
+
+	err = s.answerMinedLongAgo(ctx, []chainhash.Hash{*unmarked.TxIDChainHash(), *missing.TxIDChainHash()},
+		utxo.MinedBlockInfo{BlockID: 78, BlockHeight: 700_006, OnLongestChain: true}, map[chainhash.Hash][]uint32{})
+	require.True(t, errors.Is(err, errors.ErrTxNotFound), "got %v", err)
+	require.False(t, utxo.SetMinedOnlyMissing(err), "got %v", err)
 }
 
 // TestUnsetMinedGivesTheTransactionAFreshClock covers the reorg path, and pins the fact that
@@ -481,4 +508,119 @@ func TestUnMineOfABlockTheTransactionDoesNotNameDeletesNothing(t *testing.T) {
 	got, err := s.Get(ctx, tx.TxIDChainHash())
 	require.NoError(t, err)
 	require.Equal(t, []uint32{42}, got.BlockIDs, "block 42 still contains it")
+}
+
+// twoLeafTxs returns two transactions whose txids route to different leaves.
+func twoLeafTxs(t *testing.T) (*bt.Tx, *bt.Tx) {
+	t.Helper()
+
+	first := mkTx(t, 1, 1_000)
+
+	for sats := uint64(1_001); ; sats++ {
+		if tx := mkTx(t, 1, sats); LeafFor(hashBytes(tx)) != LeafFor(hashBytes(first)) {
+			return first, tx
+		}
+	}
+}
+
+// TestSetMinedRecordsEachLeafWithoutWaitingForTheOthers pins that a call writes each leaf in its own
+// transaction, side by side: a lock on one leaf's identity row holds back only that leaf, a call whose
+// held leaf fails keeps the other leaf's write, and the caller's retry records each transaction once.
+func TestSetMinedRecordsEachLeafWithoutWaitingForTheOthers(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newTestStore(t)
+
+	held, other := twoLeafTxs(t)
+
+	// Leaves are written in ascending order, so the held leaf goes first: run one at a time, the
+	// other leaf would wait behind it and never commit.
+	if LeafFor(hashBytes(held)) > LeafFor(hashBytes(other)) {
+		held, other = other, held
+	}
+
+	for _, tx := range []*bt.Tx{held, other} {
+		_, err := s.Create(ctx, tx, 700_000)
+		require.NoError(t, err)
+	}
+
+	blocker, err := s.pool.Begin(ctx)
+	require.NoError(t, err)
+
+	defer func() { _ = blocker.Rollback(ctx) }()
+
+	_, err = blocker.Exec(ctx, `SELECT 1 FROM tx_ident WHERE leaf = $1 AND txid = $2 FOR UPDATE`,
+		LeafFor(hashBytes(held)), hashBytes(held))
+	require.NoError(t, err)
+
+	hashes := []*chainhash.Hash{held.TxIDChainHash(), other.TxIDChainHash()}
+	info := utxo.MinedBlockInfo{BlockID: 77, BlockHeight: 700_005, OnLongestChain: true}
+
+	callCtx, cancelCall := context.WithCancel(ctx)
+	defer cancelCall()
+
+	done := make(chan error, 1)
+
+	go func() {
+		_, err := s.SetMinedMulti(callCtx, hashes, info)
+		done <- err
+	}()
+
+	committed := func(tx *bt.Tx) int {
+		var n int
+		if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM tx_mined WHERE txid = $1`, hashBytes(tx)).Scan(&n); err != nil {
+			return -1
+		}
+
+		return n
+	}
+
+	require.Eventually(t, func() bool { return committed(other) == 1 }, 10*time.Second, 20*time.Millisecond,
+		"the other leaf's containment row commits while the held leaf waits")
+	require.Zero(t, committed(held), "the held leaf has not committed")
+
+	select {
+	case err := <-done:
+		t.Fatalf("the call returned while one leaf was held: %v", err)
+	default:
+	}
+
+	cancelCall()
+	require.Error(t, <-done, "the held leaf fails the call")
+	require.Equal(t, 1, committed(other), "the other leaf's write stays")
+	require.Zero(t, committed(held))
+	require.NotNil(t, markerOf(t, s, ctx, held), "the held leaf's marker is untouched")
+
+	require.NoError(t, blocker.Rollback(ctx))
+
+	_, err = s.SetMinedMulti(ctx, hashes, info)
+	require.NoError(t, err, "the caller's retry of the whole call")
+	require.Equal(t, 1, committed(held))
+	require.Equal(t, 1, committed(other), "the retry adds no second containment row")
+	require.Nil(t, markerOf(t, s, ctx, held))
+	require.Nil(t, markerOf(t, s, ctx, other))
+}
+
+// TestSetMinedOnAOneConnectionPoolFinishes pins that a pool of one connection still marks a call
+// of several leaves, one leaf at a time.
+func TestSetMinedOnAOneConnectionPoolFinishes(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newSmallPoolStore(t, 1)
+
+	first, second := twoLeafTxs(t)
+
+	for _, tx := range []*bt.Tx{first, second} {
+		_, err := s.Create(ctx, tx, 700_000)
+		require.NoError(t, err)
+	}
+
+	callCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	got, err := s.SetMinedMulti(callCtx, []*chainhash.Hash{first.TxIDChainHash(), second.TxIDChainHash()},
+		utxo.MinedBlockInfo{BlockID: 77, BlockHeight: 700_005, OnLongestChain: true})
+	require.NoError(t, err)
+	require.Equal(t, []uint32{77}, got[*first.TxIDChainHash()])
+	require.Equal(t, []uint32{77}, got[*second.TxIDChainHash()])
 }

@@ -12,6 +12,7 @@ import (
 // value records nothing, so no third series appears.
 func TestRowMetricsRecordNothingForAnUnknownBlockLabel(t *testing.T) {
 	CountRowInsertFailure("other")
+	CountProofFileFailure("other")
 	CountRowMismatch("other", MismatchFewer)
 	CountMissingBitmaps("other", MissingBitmapsAbsent, 1)
 	ObserveGate("other", "build", time.Millisecond)

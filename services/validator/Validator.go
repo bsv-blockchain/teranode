@@ -2387,8 +2387,13 @@ func (v *Validator) twoPhaseCommitTransaction(ctx context.Context, tx *bt.Tx, tx
 //   - at least one of those blocks on the current chain (a block that lost a
 //     reorg keeps its stale ID; only invalidated blocks get BlockIDs cleared);
 //   - the record is not conflicting, not locked and not creating;
-//   - the record lists exactly this tx's outpoints (see recordSpendsTxInputs),
-//     which UTXO-set snapshot records from cmd/seeder and cmd/seedimport do not.
+//   - either the record lists exactly this tx's outpoints (see
+//     recordSpendsTxInputs), or it lists none and names a block at the height it
+//     gives that block (see recordNamesBlockAtItsHeight). UTXO-set snapshot
+//     records from cmd/seeder and cmd/seedimport list no outpoints. cmd/seeder's
+//     block is id 0. A cmd/seedimport record passes only for a tx mined in the
+//     seed block itself, where the record is true; below it, the seed block is
+//     not at the height the record gives.
 //
 // A bless returns the stored record and writes nothing. The txid commits to the
 // whole transaction, so the record is for these exact bytes. Scripts are not
@@ -2439,7 +2444,15 @@ func (v *Validator) dahEvictedParentGrace(ctx context.Context, tx *bt.Tx, txID s
 		return nil, nil
 	}
 
-	if !recordSpendsTxInputs(txMetaData, tx) {
+	// A record with no inpoints is checked against the chain below instead. A record
+	// with heights that do not pair up with its block ids cannot be.
+	listsInputs := len(txMetaData.TxInpoints.ParentTxHashes) > 0
+
+	if listsInputs && !recordSpendsTxInputs(txMetaData, tx) {
+		return nil, nil
+	}
+
+	if !listsInputs && len(txMetaData.BlockHeights) != len(txMetaData.BlockIDs) {
 		return nil, nil
 	}
 
@@ -2456,6 +2469,23 @@ func (v *Validator) dahEvictedParentGrace(ctx context.Context, tx *bt.Tx, txID s
 
 	if !onCurrentChain {
 		return nil, nil
+	}
+
+	if !listsInputs {
+		atItsHeight, heightErr := v.recordNamesBlockAtItsHeight(ctx, txMetaData)
+		if heightErr != nil {
+			if ctx.Err() != nil {
+				return nil, nil
+			}
+
+			prometheusValidatorDAHGraceFault.WithLabelValues("height_check").Inc()
+
+			return nil, errors.NewServiceUnavailableError("[Validate][%s] DAH-evicted-parent grace: block height check failed", txID, heightErr)
+		}
+
+		if !atItsHeight {
+			return nil, nil
+		}
 	}
 
 	prometheusValidatorDAHGraceBlessed.Inc()
@@ -2489,6 +2519,42 @@ func recordSpendsTxInputs(record *meta.Data, tx *bt.Tx) bool {
 	}
 
 	return true
+}
+
+// recordNamesBlockAtItsHeight reports whether one of the record's blocks is the
+// current chain's block at the height the record gives it. It is the check for a
+// record that lists no inpoints, which is one of two things:
+//   - a mined tx whose store no longer holds its inputs. utxoset answers a tx from
+//     its live UTXOs once its containment row is gone, with the block id and
+//     height the stamp wrote, and its block path never stores inputs at all;
+//   - a UTXO-set snapshot record. cmd/seeder files it under block id 0, which the
+//     caller has already dropped. cmd/seedimport files it under the seed block's
+//     id with the height the tx was mined at, so the pair only matches for a tx
+//     mined in the seed block itself, and that record is then true.
+//
+// The txid commits to the inputs, so a record found under this txid that names a
+// block at its own height describes these inputs.
+func (v *Validator) recordNamesBlockAtItsHeight(ctx context.Context, record *meta.Data) (bool, error) {
+	for i, id := range record.BlockIDs {
+		if id == 0 {
+			continue
+		}
+
+		height := record.BlockHeights[i]
+
+		_, metas, err := v.blockchainClient.GetBlockHeadersByHeight(ctx, height, height)
+		if err != nil {
+			return false, err
+		}
+
+		for _, m := range metas {
+			if m != nil && m.ID == id && m.Height == height {
+				return true, nil
+			}
+		}
+	}
+
+	return false, nil
 }
 
 // nonGenesisBlockIDs drops block id 0. Genesis holds id 0 and is on every chain,
@@ -2603,7 +2669,7 @@ func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID st
 
 		switch answer.Status {
 		case utxo.ParentOutputTxNotFound:
-			return nil, everyParentNotFound(answers), errors.NewTxMissingParentError("[Validate][%s] error getting parent transaction %s", txID, parentTxHash)
+			return nil, everyParentNotFound(answers), errors.NewTxMissingParentError("[Validate][%s] "+missingParentMarker+"%s", txID, parentTxHash)
 		case utxo.ParentOutputNoSuchIndex:
 			return nil, false, errors.NewTxInvalidError("[Validate][%s] parent transaction %s has no output %d", txID, parentTxHash, input.PreviousTxOutIndex)
 		case utxo.ParentOutputMined:
@@ -2663,6 +2729,42 @@ func (v *Validator) checkParentLanePosition(txID string, parent chainhash.Hash, 
 	}
 
 	return errors.NewProcessingError("[Validate][%s] parent transaction %s has no valid lane position (%d), which strict lane input requires", txID, parent, position)
+}
+
+// missingParentMarker precedes the parent's txid in a missing-parent
+// rejection's message. MissingParentTxID reads the txid back from there, so the
+// two change together.
+const missingParentMarker = "error getting parent transaction "
+
+// MissingParentTxID returns the txid of the first parent a missing-parent
+// rejection could not find, or "" when err names none. The DAH grace and the
+// callers wrap the error, so the whole chain is walked. It reads the message
+// rather than error data, because the message is what crosses the gRPC and
+// HTTP boundaries to a caller of a remote validator; error data does not, and
+// would also change how Error() renders the rejection.
+func MissingParentTxID(err error) string {
+	var txID string
+
+	errors.Walk(err, func(e *errors.Error) bool {
+		if e.Code() != errors.ERR_TX_MISSING_PARENT {
+			return true
+		}
+
+		_, after, found := strings.Cut(e.Message(), missingParentMarker)
+		if !found || len(after) < chainhash.MaxHashStringSize {
+			return true
+		}
+
+		if _, hashErr := chainhash.NewHashFromStr(after[:chainhash.MaxHashStringSize]); hashErr != nil {
+			return true
+		}
+
+		txID = after[:chainhash.MaxHashStringSize]
+
+		return false
+	})
+
+	return txID
 }
 
 func everyParentNotFound(answers []utxo.ParentOutput) bool {
