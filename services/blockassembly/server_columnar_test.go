@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -531,15 +532,20 @@ type holdingSubtreeProcessor struct {
 	*subtreeprocessor.MockSubtreeProcessor
 	lists    [][]uint64
 	enqueued []chainhash.Hash
-	// holdErr fails the hold, as a request that ended while a dequeue round held the lock
-	holdErr error
+	// roundRunning makes the hold wait as for a dequeue round that never lets go of the round lock
+	roundRunning bool
 }
 
 const holdPosition = uint64(77)
 
-func (h *holdingSubtreeProcessor) HoldChildrenOfCappedParents(_ context.Context, nodes []subtreepkg.Node, unminedParents [][]uint64) ([]bool, error) {
-	if h.holdErr != nil {
-		return nil, h.holdErr
+func (h *holdingSubtreeProcessor) HoldChildrenOfCappedParents(ctx context.Context, wait time.Duration, nodes []subtreepkg.Node, unminedParents [][]uint64) ([]bool, error) {
+	if h.roundRunning {
+		waitCtx, cancel := context.WithTimeout(ctx, wait)
+		defer cancel()
+
+		<-waitCtx.Done()
+
+		return nil, waitCtx.Err()
 	}
 
 	h.lists = append(h.lists, unminedParents...)
@@ -551,6 +557,13 @@ func (h *holdingSubtreeProcessor) HoldChildrenOfCappedParents(_ context.Context,
 
 	return held, nil
 }
+
+// QueueLength, QueueMaxItems and MaxTransactionsInMemory are read by the shed's message.
+func (h *holdingSubtreeProcessor) QueueLength() int64 { return 0 }
+
+func (h *holdingSubtreeProcessor) QueueMaxItems() int64 { return 0 }
+
+func (h *holdingSubtreeProcessor) MaxTransactionsInMemory() int64 { return 0 }
 
 func (h *holdingSubtreeProcessor) AddBatchBounded(nodes []subtreepkg.Node, _ []*subtreepkg.TxInpoints, _ bool, _ []uint32) subtreeprocessor.Admission {
 	for _, node := range nodes {
@@ -598,21 +611,36 @@ func TestIngestHandlersHoldChildrenOfCappedParents(t *testing.T) {
 	require.Equal(t, [][]uint64{{holdPosition}, {holdPosition}, {1}, nil, {0}, {holdPosition}}, holder.lists,
 		"no hold for a request without lists, a list not matching the parents is dropped, and the column gives zeros for the rest")
 
-	// a hold that gave up waiting fails the request and queues nothing
-	holder.holdErr = errors.NewContextCanceledError("hold gave up")
+	// a hold kept waiting by a dequeue round gives up after the queue-full wait, even for a call with
+	// no deadline of its own (a validator's batch), and the call is shed as queue full, retryable
+	holder.roundRunning = true
+	ba.settings.BlockAssembly.QueueFullWaitTimeout = 20 * time.Millisecond
 	queued := len(holder.enqueued)
 
+	requireShed := func(err error) {
+		t.Helper()
+		require.ErrorIs(t, errors.UnwrapGRPC(err), errors.ErrThresholdExceeded)
+		require.False(t, IsHeldLimitShed(err), "retryable, not the in-memory limit")
+	}
+
 	_, err = ba.AddTx(context.Background(), req(8, []uint64{1}))
-	require.Error(t, err)
+	requireShed(err)
 
 	_, err = ba.AddTxBatch(context.Background(), &blockassembly_api.AddTxBatchRequest{TxRequests: []*blockassembly_api.AddTxRequest{req(9, []uint64{1})}})
-	require.Error(t, err)
+	requireShed(err)
 
 	columnar, err = (&Client{}).convertToColumnarFormat([]*batchItem{{req: req(10, []uint64{1})}})
 	require.NoError(t, err)
 
 	_, err = ba.AddTxBatchColumnar(context.Background(), columnar)
-	require.Error(t, err)
+	requireShed(err)
+
+	// a caller that gives up first gets a context-cancelled error, not a shed
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err = ba.AddTx(cancelled, req(11, []uint64{1}))
+	require.ErrorIs(t, errors.UnwrapGRPC(err), errors.ErrContextCanceled)
 
 	require.Len(t, holder.enqueued, queued)
 }

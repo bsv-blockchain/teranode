@@ -2480,10 +2480,9 @@ func (ba *BlockAssembly) holdChildrenOfCappedParents(ctx context.Context, nodes 
 		}
 	}
 
-	held, err := ba.blockAssembler.subtreeProcessor.HoldChildrenOfCappedParents(ctx, nodes, unminedParents)
+	held, err := ba.holdChildren(ctx, nodes, unminedParents)
 	if err != nil {
-		// the request ended while a dequeue round held the lock; nothing was held or enqueued
-		return nil, nil, nil, nil, errors.WrapGRPC(err)
+		return nil, nil, nil, nil, err
 	}
 
 	if held == nil {
@@ -2521,6 +2520,26 @@ func (ba *BlockAssembly) holdChildrenOfCappedParents(ctx context.Context, nodes 
 	}
 
 	return keptNodes, keptInpoints, keptHeights, keptPositions, nil
+}
+
+// holdChildren runs the running cap's hold, which waits while a dequeue round finishes. The wait
+// is bounded by blockassembly_queueFullWaitTimeout, as a wait for queue room is, whatever deadline
+// the caller's context carries (a validator's batch call carries none of its own); past it the
+// batch is shed as queue full, which the validator retries, and nothing is held or enqueued.
+func (ba *BlockAssembly) holdChildren(ctx context.Context, nodes []subtreepkg.Node, unminedParents [][]uint64) ([]bool, error) {
+	start := time.Now()
+
+	held, err := ba.blockAssembler.subtreeProcessor.HoldChildrenOfCappedParents(ctx, ba.settings.BlockAssembly.QueueFullWaitTimeout, nodes, unminedParents)
+	if err == nil {
+		return held, nil
+	}
+
+	if ctx.Err() != nil {
+		prometheusBlockAssemblyQueueWait.Observe(time.Since(start).Seconds())
+		return nil, ba.contextCancelledDuringIngest(ctx)
+	}
+
+	return nil, ba.shed(start)
 }
 
 // keepsLanePositions reports whether block assembly keeps the lane positions (util/lane) the

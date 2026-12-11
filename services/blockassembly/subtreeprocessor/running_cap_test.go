@@ -564,13 +564,14 @@ func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) 
 
 		child, fresh, none := capTxHash("child-of-capped"), capTxHash("child-of-fresh"), capTxHash("no-list")
 
-		held, err := f.stp.HoldChildrenOfCappedParents(t.Context(),
+		// a zero wait (blockassembly_queueFullWaitTimeout 0) still takes a free round lock
+		held, err := f.stp.HoldChildrenOfCappedParents(t.Context(), 0,
 			[]subtreepkg.Node{{Hash: child}, {Hash: fresh}, {Hash: none}},
 			[][]uint64{{lane.None, capOverPosition}, {capFreshPosition}, nil})
 		require.NoError(t, err)
 		require.Equal(t, []bool{true, false, false}, held)
 
-		held, err = f.stp.HoldChildrenOfCappedParents(t.Context(), []subtreepkg.Node{{Hash: fresh}}, [][]uint64{{capFreshPosition}})
+		held, err = f.stp.HoldChildrenOfCappedParents(t.Context(), time.Second, []subtreepkg.Node{{Hash: fresh}}, [][]uint64{{capFreshPosition}})
 		require.NoError(t, err)
 		require.Nil(t, held, "none held")
 
@@ -635,7 +636,7 @@ func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) 
 		f := newCapFixture(t, false)
 		f.stp.RecordReloadCap(capTestTip, f.testCap(), nil)
 
-		held, err := f.stp.HoldChildrenOfCappedParents(t.Context(), []subtreepkg.Node{{Hash: capTxHash("child")}}, [][]uint64{{capOverPosition}})
+		held, err := f.stp.HoldChildrenOfCappedParents(t.Context(), time.Second, []subtreepkg.Node{{Hash: capTxHash("child")}}, [][]uint64{{capOverPosition}})
 		require.NoError(t, err)
 		require.Nil(t, held,
 			"nothing is held below strict lane input")
@@ -734,13 +735,18 @@ func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) 
 				expired, cancelExpired := context.WithCancel(context.Background())
 				cancelExpired()
 
-				gaveUp, err := f.stp.HoldChildrenOfCappedParents(expired, []subtreepkg.Node{{Hash: held}}, [][]uint64{{capOverPosition}})
-				require.Error(t, err)
+				gaveUp, err := f.stp.HoldChildrenOfCappedParents(expired, time.Second, []subtreepkg.Node{{Hash: held}}, [][]uint64{{capOverPosition}})
+				require.ErrorIs(t, err, context.Canceled)
+				require.Nil(t, gaveUp)
+
+				// and a live request stops waiting once its wait is up
+				gaveUp, err = f.stp.HoldChildrenOfCappedParents(context.Background(), 10*time.Millisecond, []subtreepkg.Node{{Hash: held}}, [][]uint64{{capOverPosition}})
+				require.ErrorIs(t, err, context.DeadlineExceeded)
 				require.Nil(t, gaveUp)
 				require.NotContains(t, f.stp.capDropped, held)
 
 				go func() {
-					got, err := f.stp.HoldChildrenOfCappedParents(context.Background(), []subtreepkg.Node{{Hash: held}}, [][]uint64{{capOverPosition}})
+					got, err := f.stp.HoldChildrenOfCappedParents(context.Background(), 30*time.Second, []subtreepkg.Node{{Hash: held}}, [][]uint64{{capOverPosition}})
 					require.NoError(t, err)
 					pooledAtHold.Store(f.stp.GetCurrentTxMap().Exists(child))
 					holdFinished.Store(true)

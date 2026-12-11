@@ -3,6 +3,7 @@ package subtreeprocessor
 import (
 	"context"
 	"slices"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
@@ -491,7 +492,7 @@ func (stp *SubtreeProcessor) capAdmitLocked(mode capMode, view *laneCapView, has
 // set, which a fork block's mine can then have unlocked. Each one held joins the dropped set unlocked
 // until the dequeue loop locks it, as capAdmitLocked's arrivals do. It returns, per transaction,
 // whether it is held, or nil when none is.
-func (stp *SubtreeProcessor) HoldChildrenOfCappedParents(ctx context.Context, nodes []subtreepkg.Node, unminedParents [][]uint64) ([]bool, error) {
+func (stp *SubtreeProcessor) HoldChildrenOfCappedParents(ctx context.Context, wait time.Duration, nodes []subtreepkg.Node, unminedParents [][]uint64) ([]bool, error) {
 	if len(unminedParents) != len(nodes) || stp.runningCapMode() != capAct {
 		return nil, nil
 	}
@@ -504,9 +505,17 @@ func (stp *SubtreeProcessor) HoldChildrenOfCappedParents(ctx context.Context, no
 	// A dequeue round's last check and insertion run under the round lock (capRound), so a hold lands
 	// before the check, which then refuses the round's children of the held one, or after the
 	// round's transactions are in subtrees, which the next round's walk searches. A round can wait
-	// on a full subtree channel, so the wait ends with the request; nothing is held or admitted then.
-	if err := stp.capRound().Acquire(ctx, 1); err != nil {
-		return nil, errors.NewContextCanceledError("[HoldChildrenOfCappedParents] waiting for the dequeue round", err)
+	// on a full subtree channel, so a hold that finds the lock taken waits at most wait, and less if
+	// ctx ends first, and then returns the error having held nothing.
+	if round := stp.capRound(); !round.TryAcquire(1) {
+		waitCtx, cancel := context.WithTimeout(ctx, wait)
+		err := round.Acquire(waitCtx, 1)
+
+		cancel()
+
+		if err != nil {
+			return nil, err
+		}
 	}
 	defer stp.capRound().Release(1)
 
