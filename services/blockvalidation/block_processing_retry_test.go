@@ -596,44 +596,65 @@ func TestProcessCatchupChItem(t *testing.T) {
 			require.Nil(t, u.blockCatchupAttempts.Get(*b.Hash()), "a cycle that recorded a stop stays out of the cap")
 		})
 
-		t.Run("a no-progress catchup through "+route+" keeps the stop", func(t *testing.T) {
-			tip := namedBlock("recheck-tip-" + route)
-
-			u, _ := newServer(3, nil)
-			u.blockDataGone = &blockDataGone{parentHash: *tip.Hash(), height: 417, recheckAt: time.Now().Add(-time.Second)}
-			prometheusCatchupBlockDataGone.Set(1)
-
-			mockBC := u.blockchainClient.(*blockchain.Mock)
-			mockBC.On("GetBestBlockHeader", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 416}, nil)
-
-			if route == "a P2P-selected peer" {
-				u.p2pClient = &subtreeAttributionP2PClient{peers: []*p2p.PeerInfo{{
-					ID:              peer.ID("selected-peer"),
-					DataHubURL:      "http://selected:8000",
-					Height:          1000,
-					ReputationScore: 50,
-				}}}
+		for _, moves := range []bool{false, true} {
+			name := "a no-progress catchup through " + route + " keeps the stop"
+			if moves {
+				name = "a catchup through " + route + " that moves the tip ends the stop"
 			}
 
-			calls := 0
-			u.catchupFunc = func(_ context.Context, _ *model.Block, _, _ string) error {
-				calls++
-				if calls == 1 {
-					return errors.ErrBlockIncomplete
+			t.Run(name, func(t *testing.T) {
+				tip := namedBlock("recheck-tip-" + route)
+
+				u, _ := newServer(3, nil)
+				u.blockDataGone = &blockDataGone{parentHash: *tip.Hash(), height: 417, recheckAt: time.Now().Add(-time.Second)}
+				prometheusCatchupBlockDataGone.Set(1)
+
+				mockBC := u.blockchainClient.(*blockchain.Mock)
+				if moves {
+					// The skip gate reads the stuck tip; the read after the alternative's success sees it moved.
+					mockBC.On("GetBestBlockHeader", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 416}, nil).Once()
+					mockBC.On("GetBestBlockHeader", mock.Anything).Return(namedBlock("moved-"+route).Header, &model.BlockHeaderMeta{Height: 417}, nil)
+				} else {
+					mockBC.On("GetBestBlockHeader", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 416}, nil)
 				}
 
-				return nil
-			}
+				if route == "a P2P-selected peer" {
+					u.p2pClient = &subtreeAttributionP2PClient{peers: []*p2p.PeerInfo{{
+						ID:              peer.ID("selected-peer"),
+						DataHubURL:      "http://selected:8000",
+						Height:          1000,
+						ReputationScore: 50,
+					}}}
+				}
 
-			b := namedBlock("recheck-target-" + route)
-			u.catchupAlternatives.Set(*b.Hash(), []processBlockCatchup{{block: b, peerID: "cached-peer", baseURL: "http://cached"}}, ttlcache.DefaultTTL)
+				calls := 0
+				u.catchupFunc = func(_ context.Context, _ *model.Block, _, _ string) error {
+					calls++
+					if calls == 1 {
+						return errors.ErrBlockIncomplete
+					}
 
-			u.processCatchupChItem(ctx, item(b))
+					return nil
+				}
 
-			require.Equal(t, 2, calls)
-			require.NotNil(t, u.blockDataGone)
-			require.InDelta(t, 1, testutil.ToFloat64(prometheusCatchupBlockDataGone), 0)
-		})
+				b := namedBlock("recheck-target-" + route)
+				u.catchupAlternatives.Set(*b.Hash(), []processBlockCatchup{{block: b, peerID: "cached-peer", baseURL: "http://cached"}}, ttlcache.DefaultTTL)
+
+				u.processCatchupChItem(ctx, item(b))
+
+				require.Equal(t, 2, calls)
+
+				if moves {
+					require.Nil(t, u.blockDataGone)
+					require.InDelta(t, 0, testutil.ToFloat64(prometheusCatchupBlockDataGone), 0)
+
+					return
+				}
+
+				require.NotNil(t, u.blockDataGone)
+				require.InDelta(t, 1, testutil.ToFloat64(prometheusCatchupBlockDataGone), 0)
+			})
+		}
 	}
 
 	// Peers can claim a higher height than honest peers and so be the only ones asked. The stop
