@@ -302,6 +302,10 @@ func TestRunLaneConversionRefusesWithoutWriting(t *testing.T) {
 			out, err := c.run(c.chain, scan, "m", tc.dryRun)
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr, out)
+
+				if !tc.failRead {
+					require.NotContains(t, err.Error(), "reads failed")
+				}
 			} else {
 				require.NoError(t, err, out)
 			}

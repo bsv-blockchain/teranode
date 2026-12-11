@@ -410,9 +410,7 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 	}
 
 	// A failed read is no gap a later build fills: the reads are run again.
-	gaps := slices.DeleteFunc(allGaps, func(g audit.Gap) bool {
-		return g.What == audit.PageMasterUnread || g.What == audit.ParentsSampleUnread
-	})
+	gaps := slices.DeleteFunc(allGaps, func(g audit.Gap) bool { return audit.IsReadFailure(g.What) })
 
 	for _, g := range gaps {
 		_, _ = fmt.Fprintf(out, "gap: %s: %d\n", g.What, g.N)
@@ -425,7 +423,12 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 	incomplete := tally.Incomplete()
 
 	if len(gaps) > 0 {
-		return errors.NewProcessingError("the store needs %d kinds of record numbered or filled, which this build cannot do, and %d reads failed; nothing was recorded", len(gaps), incomplete)
+		failed := ""
+		if incomplete > 0 {
+			failed = fmt.Sprintf(", and %d reads failed", incomplete)
+		}
+
+		return errors.NewProcessingError("the store needs %d kinds of record numbered or filled, which this build cannot do%s; nothing was recorded", len(gaps), failed)
 	}
 
 	if incomplete > 0 {
