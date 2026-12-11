@@ -587,9 +587,10 @@ func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) 
 		child, grandchild := capTxHash("child-of-fork-mined"), capTxHash("grandchild-of-fork-mined")
 		plainChild, other := capTxHash("child-of-not-mined"), capTxHash("unrelated")
 
+		// the grandchild is pooled ahead of its child, as a fork block's mine can let it be
 		f.pool(t,
-			capTx{child, forked, capFreshPosition},
 			capTx{grandchild, child, capFreshPosition + 1},
+			capTx{child, forked, capFreshPosition},
 			capTx{plainChild, plain, capFreshPosition + 2},
 			capTx{other, capTxHash("unrelated-parent"), capFreshPosition + 3},
 		)
@@ -609,9 +610,11 @@ func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) 
 		require.Equal(t, 1, f.stp.capPendingLock, "the fork-mined arrival is walked again")
 
 		f.store.failWith(nil)
+		snapshot := f.stp.GetPrecomputedMiningData()
 		f.stp.lockPendingCapDrops(t.Context())
 		require.Zero(t, f.stp.capPendingLock)
 		f.requireInPool(t, false, child, grandchild)
+		require.NotSame(t, snapshot, f.stp.GetPrecomputedMiningData(), "the mining snapshot is replaced after the removal")
 		f.requireInPool(t, true, plainChild, other)
 		require.InDelta(t, 2, promtestutil.ToFloat64(prometheusRunningCapDropped.WithLabelValues(capDropDescendant))-dropped, 0)
 
@@ -656,29 +659,46 @@ func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) 
 		require.False(t, f.stp.GetCurrentTxMap().Exists(late))
 	})
 
-	// A child the filter admits ahead of its fork-mined parent in the same round is in the pool
-	// before the walk, so the walk drops it.
-	t.Run("dequeue walks after the round joins the pool", func(t *testing.T) {
+	// A child and grandchild queued ahead of their refused parent in the same round never join a
+	// subtree: the round is checked against the drops again until nothing more is refused.
+	t.Run("dequeue keeps the round's own children of a refused arrival out", func(t *testing.T) {
 		f := newCapFixture(t, true)
 		f.stp.RecordReloadCap(capTestTip, f.testCap(), nil)
 
 		ctx, cancel := context.WithCancel(t.Context())
 		t.Cleanup(cancel)
 
-		forked, child := capTxHash("fork-mined"), capTxHash("child-of-fork-mined")
+		forked, child, grandchild := capTxHash("fork-mined"), capTxHash("child-of-fork-mined"), capTxHash("grandchild-of-fork-mined")
 		f.store.forkMined = map[chainhash.Hash]bool{forked: true}
 
 		require.Equal(t, Admitted, f.stp.AddPositionedBatchBounded(
-			[]subtreepkg.Node{{Hash: child, Fee: 1, SizeInBytes: 1}, {Hash: forked, Fee: 1, SizeInBytes: 1}},
-			[]*subtreepkg.TxInpoints{capInpoints(forked), capInpoints(capTxHash("fork-mined-parent"))},
-			false, nil, []uint64{capFreshPosition, capOverPosition}))
+			[]subtreepkg.Node{{Hash: grandchild, Fee: 1, SizeInBytes: 1}, {Hash: child, Fee: 1, SizeInBytes: 1}, {Hash: forked, Fee: 1, SizeInBytes: 1}},
+			[]*subtreepkg.TxInpoints{capInpoints(child), capInpoints(forked), capInpoints(capTxHash("fork-mined-parent"))},
+			false, nil, []uint64{capFreshPosition + 1, capFreshPosition, capOverPosition}))
 
 		f.stp.Start(ctx)
 		t.Cleanup(func() { f.stp.Stop(context.Background()) })
 
-		require.Eventually(t, func() bool { return f.store.isLocked(child) }, 2*time.Second, 5*time.Millisecond)
-		require.Eventually(t, func() bool { return !f.stp.GetCurrentTxMap().Exists(child) }, 2*time.Second, 5*time.Millisecond)
+		require.Eventually(t, func() bool { return f.store.isLocked(child) && f.store.isLocked(grandchild) }, 2*time.Second, 5*time.Millisecond)
 		require.True(t, f.store.isLocked(forked))
+		f.requireInPool(t, false, forked, child, grandchild)
+	})
+
+	// A drop recorded unlocked, then locked by a later drop, leaves nothing pending, in either order.
+	t.Run("a pending drop locked by a later drop leaves nothing pending", func(t *testing.T) {
+		f := newCapFixture(t, true)
+
+		for _, order := range [][]bool{{false, true}, {true, false}} {
+			hash := capTxHash(fmt.Sprintf("dropped-%t", order[0]))
+
+			f.stp.droppedMu.Lock()
+			for _, locked := range order {
+				f.stp.recordCapDropLocked(hash, capTestTip, locked)
+			}
+			f.stp.droppedMu.Unlock()
+
+			require.Zero(t, f.stp.capPendingLock, "recorded locked %v", order)
+		}
 	})
 }
 

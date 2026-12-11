@@ -261,7 +261,10 @@ type SubtreeProcessor struct {
 	capRootsReady   bool
 	capDropped      map[chainhash.Hash]capDrop
 	capDroppedCount atomic.Int64
-	capPendingLock  int
+	// capDropSeq counts the hashes ever added to the dropped set, so the dequeue loop can tell whether
+	// a round recorded one (refuseChildrenOfCapDrops)
+	capDropSeq     atomic.Uint64
+	capPendingLock int
 
 	// recentMined holds the transaction sets of the blocks block assembly moved forward onto
 	// in the last blockassembly_minedTxSetRetention, so a late hand-off of a transaction one
@@ -1394,12 +1397,17 @@ func (stp *SubtreeProcessor) Start(ctx context.Context) {
 
 					// Before the parallel filter: descendants are found in queue order. After
 					// the count above, which settles what the queue handed out, kept or not.
+					capDropSeq := stp.capDropSeq.Load()
 					stp.filterTxEra(dequeueBatches)
 
-					if len(dequeueBatches) == 0 {
-						// the running cap's arrivals kept out by an intake hold
-						stp.lockPendingCapDrops(processorCtx)
+					// The running cap's arrivals kept out above are locked at once, and the pool is
+					// walked for a fork-mined one's descendants. Then the round's own children of what
+					// was dropped are kept out too, before any of the round joins a subtree. A block's
+					// deferred drain locks its own in applyRunningCap, right after it.
+					stp.lockPendingCapDrops(processorCtx)
+					stp.refuseChildrenOfCapDrops(dequeueBatches, capDropSeq)
 
+					if len(dequeueBatches) == 0 {
 						stp.setCurrentRunningState(StateRunning)
 						// Sleep briefly to avoid busy-wait when queue is empty.
 						// This prevents excessive CPU usage from goroutine scheduling overhead.
@@ -1550,12 +1558,6 @@ func (stp *SubtreeProcessor) Start(ctx context.Context) {
 					}
 
 					stp.queue.settle(dequeuedItems)
-
-					// The running cap's arrivals kept out above are locked at once. After this round's
-					// transactions joined the pool, so the walk for a fork-mined arrival sees a child the
-					// filter admitted ahead of it. A block's deferred drain locks its own in
-					// applyRunningCap, right after it.
-					stp.lockPendingCapDrops(processorCtx)
 
 					// only after subtrees grew; the idle loop must stay free of subtree access.
 					// Before the drain below, which also reports a resize's tx map errors.

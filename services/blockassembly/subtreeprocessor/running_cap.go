@@ -2,6 +2,7 @@ package subtreeprocessor
 
 import (
 	"context"
+	"slices"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
@@ -373,6 +374,13 @@ func (stp *SubtreeProcessor) dropPooledDescendants(ctx context.Context, roots, p
 	// root; that block's move takes both, so it leaves the pool here but is not kept as dropped.
 	descendants := stp.inAssemblyDescendantsOf(roots, nil)
 
+	// The walk is one pass in pool order, and a fork block's mine can pool a grandchild ahead of its
+	// child; each further pass takes the descendants found so far as parents, until one finds none.
+	for found := descendants; len(found) != 0; {
+		found = stp.inAssemblyDescendantsOf(slices.Concat(roots, descendants), nil)
+		descendants = append(descendants, found...)
+	}
+
 	var lockedDescendants []chainhash.Hash
 
 	if len(descendants) != 0 {
@@ -402,6 +410,9 @@ func (stp *SubtreeProcessor) dropPooledDescendants(ctx context.Context, roots, p
 			stp.logger.Errorf("[runningCap] taking %d locked transactions out of the pool failed, requesting a reset: %v", len(all), err)
 			stp.requestReset("runningCap")
 		}
+
+		// a mining candidate stops listing the subtrees they were taken out of
+		stp.updatePrecomputedMiningData()
 	}
 
 	stp.droppedMu.Lock()
@@ -424,11 +435,17 @@ func (stp *SubtreeProcessor) recordCapDropLocked(hash chainhash.Hash, height uin
 	if prev, ok := stp.capDropped[hash]; ok {
 		stp.capDropped[hash] = capDrop{height: prev.height, locked: prev.locked || locked}
 
+		// one kept out on arrival, then locked by a block's drop before its own lock ran
+		if !prev.locked && locked {
+			stp.capPendingLock--
+		}
+
 		return
 	}
 
 	stp.capDropped[hash] = capDrop{height: height, locked: locked}
 	stp.capDroppedCount.Add(1)
+	stp.capDropSeq.Add(1)
 
 	if !locked {
 		stp.capPendingLock++
@@ -511,6 +528,68 @@ func (stp *SubtreeProcessor) HoldChildrenOfCappedParents(nodes []subtreepkg.Node
 	return held
 }
 
+// refuseChildrenOfCapDrops keeps out, under strict lane input, each of the round's admitted
+// transactions that spends a dropped hash, passing over the round until a pass finds none. The era
+// filter checks in queue order, so a child queued ahead of a parent the filter refused later in the
+// round, or ahead of a descendant lockPendingCapDrops dropped, passed it. Each one joins the dropped
+// set unlocked, as a late child. It runs only when a drop was recorded since seq.
+func (stp *SubtreeProcessor) refuseChildrenOfCapDrops(batches []*TxBatch, seq uint64) {
+	if stp.runningCapMode() != capAct || stp.capDropSeq.Load() == seq {
+		return
+	}
+
+	var height uint32
+	if view := stp.laneCap.Load(); view != nil {
+		height = view.tip
+	}
+
+	stp.droppedMu.Lock()
+	defer stp.droppedMu.Unlock()
+
+	for refused := true; refused; {
+		refused = false
+
+		for _, b := range batches {
+			kept := 0
+
+			for i := range b.nodes {
+				if stp.spendsCapDroppedLocked(b.txInpoints[i]) {
+					stp.recordCapDropLocked(b.nodes[i].Hash, height, false)
+					prometheusRunningCapArrivals.WithLabelValues(capArrivalLateChild, capArrivalRefused).Inc()
+
+					refused = true
+
+					continue
+				}
+
+				b.nodes[kept] = b.nodes[i]
+				b.txInpoints[kept] = b.txInpoints[i]
+
+				if b.validatedHeights != nil {
+					b.validatedHeights[kept] = b.validatedHeights[i]
+				}
+
+				if b.positions != nil {
+					b.positions[kept] = b.positions[i]
+				}
+
+				kept++
+			}
+
+			b.nodes = b.nodes[:kept]
+			b.txInpoints = b.txInpoints[:kept]
+
+			if b.validatedHeights != nil {
+				b.validatedHeights = b.validatedHeights[:kept]
+			}
+
+			if b.positions != nil {
+				b.positions = b.positions[:kept]
+			}
+		}
+	}
+}
+
 // spendsCapDroppedLocked reports whether any parent in inpoints is a dropped hash. The caller holds
 // droppedMu.
 func (stp *SubtreeProcessor) spendsCapDroppedLocked(inpoints *subtreepkg.TxInpoints) bool {
@@ -532,8 +611,8 @@ func (stp *SubtreeProcessor) spendsCapDroppedLocked(inpoints *subtreepkg.TxInpoi
 // unlock can land after this lock, leaving the record unlocked in the store. The dropped set keeps it
 // and its children out of the pool, and the next reload, which judges every unmined record against
 // the cap, locks it again. A failure leaves them pending for the next dequeue or block. They stay out
-// of the pool either way. The dequeue loop calls it once a round's admitted transactions are in the
-// pool, so a fork-mined arrival's walk sees a child admitted before it in the same round.
+// of the pool either way. The dequeue loop then refuses the round's own children of what it dropped
+// (refuseChildrenOfCapDrops), which the walk of the pool cannot see.
 func (stp *SubtreeProcessor) lockPendingCapDrops(ctx context.Context) {
 	stp.droppedMu.Lock()
 	if stp.capPendingLock == 0 {
