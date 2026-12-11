@@ -38,13 +38,18 @@ func (s *Store) GetConflictingChildren(ctx context.Context, hash chainhash.Hash)
 }
 
 // SetConflicting sets the conflicting flag on the given transactions
-// the flag should always be stored and read on the main record
+// the flag should always be stored and read on the main record.
+//
+// A record CreateUnfinished left unfinished still owns its spends, and the mark stamps a delete
+// height, after which the pruner would delete it with those outputs still spent. Setting the flag
+// on one settles it instead (SettleUnfinished), which gives its spends back before the stamp.
 func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, setValue bool) ([]*utxo.Spend, []chainhash.Hash, error) {
 	var (
 		batchRecords   = make([]aerospike.BatchRecordIfc, 0, len(txHashes))
 		batchTxHashes  = make([]*chainhash.Hash, 0, len(txHashes))
 		batchUDFPolicy = aerospike.NewBatchUDFPolicy()
 		txs            = make([]*bt.Tx, len(txHashes))
+		creating       = make([]bool, len(txHashes))
 		g, gCtx        = errgroup.WithContext(ctx)
 	)
 
@@ -59,7 +64,7 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, s
 		}
 
 		g.Go(func() error {
-			txMeta, err := s.get(gCtx, &txHash, []fields.FieldName{fields.Tx, fields.ConflictingChildren, fields.Utxos})
+			txMeta, err := s.get(gCtx, &txHash, []fields.FieldName{fields.Tx, fields.ConflictingChildren, fields.Utxos, fields.Creating})
 			if err != nil {
 				return err
 			}
@@ -71,6 +76,7 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, s
 			}
 
 			txs[idx] = txMeta.Tx
+			creating[idx] = txMeta.Creating
 
 			return nil
 		})
@@ -90,6 +96,19 @@ func (s *Store) SetConflicting(ctx context.Context, txHashes []chainhash.Hash, s
 			}
 
 			if err := s.decorateMissingParents(ctx, tx); err != nil {
+				return nil, nil, err
+			}
+		}
+	}
+
+	if setValue {
+		for idx, tx := range txs {
+			if tx == nil || !creating[idx] {
+				continue
+			}
+
+			// Another kind of create holding the bin (ErrTxCreating) is marked as before.
+			if _, err := s.SettleUnfinished(ctx, tx, txHashes[idx], s.GetBlockHeight()); err != nil && !errors.Is(err, errors.ErrTxCreating) {
 				return nil, nil, err
 			}
 		}

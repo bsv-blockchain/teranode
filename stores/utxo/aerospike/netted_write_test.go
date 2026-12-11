@@ -2130,10 +2130,14 @@ func TestNettedListWriteRefusedByAnAbandonedRecord(t *testing.T) {
 			require.NoError(t, aErr)
 			require.NotNil(t, wRec.Bins[fields.DeleteAtHeight.String()], "a conflicting W gets a delete height, so the pruner removes it")
 
-			// Block F is retried: W is refused at x:0, and the fallback settles it.
-			retry, err := store.SpendAndCreateMulti(ctx, []*bt.Tx{s.r, s.p, s.w}, height, utxostore.WithIgnoreLocked(true))
+			// W was settled when it lost, so on block F's retry the pre-check finds W and R stored and
+			// drops them; the list writes P alone and finishes it.
+			require.False(t, readRaw(t, client, store, s.w.TxIDChainHash()).Creating, "W is settled when it loses")
+
+			retry, err := store.SpendAndCreateMulti(ctx, []*bt.Tx{s.p}, height, utxostore.WithIgnoreLocked(true))
 			require.NoError(t, err)
-			require.Equal(t, utxostore.MultiTxFailed, retry[2].Status)
+			require.NoError(t, retry[0].Err)
+			require.False(t, readRaw(t, client, store, s.p.TxIDChainHash()).Creating, "P is finished")
 			requireSettles(t, client, store, s.w, height)
 			requireSpender(t, store, s.x, 0, s.t, 1)
 			requireUnspent(t, store, s.p, 0)

@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -24,6 +25,7 @@ import (
 	storelogger "github.com/bsv-blockchain/teranode/stores/utxo/logger"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/nullstore"
+	spendpkg "github.com/bsv-blockchain/teranode/stores/utxo/spend"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	utxotests "github.com/bsv-blockchain/teranode/stores/utxo/tests"
 	"github.com/bsv-blockchain/teranode/test/utils/transactions"
@@ -1540,6 +1542,9 @@ func TestValidator_CreateConflicting_UnfinishedRecordOnAerospike(t *testing.T) {
 		// marked: a settle or a release stopped after its mark, and nothing else spends the input, so
 		// the transaction is valid now. outsideBlock: the transaction is submitted outside a block.
 		marked, outsideBlock bool
+		// unfinishedChild: an unfinished child claims an output and holds an outside coin, and no
+		// later level of the fallback reaches it.
+		unfinishedChild bool
 	}{
 		{name: "a finished double spend holds the input"},
 		{name: "an unfinished double spend holds the input", unfinishedWinner: true},
@@ -1547,6 +1552,7 @@ func TestValidator_CreateConflicting_UnfinishedRecordOnAerospike(t *testing.T) {
 		{name: "the record holds nothing and its parent is conflicting", conflictingParent: true},
 		{name: "a fence stopped after its mark, released and written valid in a block", marked: true},
 		{name: "a fence stopped after its mark, released and written valid outside a block", marked: true, outsideBlock: true},
+		{name: "a settled record's unfinished child gives back its outside spend", unfinishedChild: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -1607,8 +1613,10 @@ func TestValidator_CreateConflicting_UnfinishedRecordOnAerospike(t *testing.T) {
 				_, _, err = db.SetConflicting(ctx, []chainhash.Hash{*parent.TxIDChainHash()}, true)
 				require.NoError(t, err)
 			case tc.marked:
-				_, _, err = db.SetConflicting(ctx, []chainhash.Hash{*tx.TxIDChainHash()}, true)
-				require.NoError(t, err)
+				// The first write of a settle or a release: the conflicting bin, with no delete height.
+				key, keyErr := aerospike.NewKey(db.GetNamespace(), db.GetName(), tx.TxIDChainHash()[:])
+				require.NoError(t, keyErr)
+				require.Nil(t, db.GetClient().Put(nil, key, aerospike.BinMap{fields.Conflicting.String(): true}))
 			case tc.unfinishedWinner:
 				_, err = db.CreateUnfinished(ctx, other, height)
 				require.NoError(t, err)
@@ -1618,6 +1626,23 @@ func TestValidator_CreateConflicting_UnfinishedRecordOnAerospike(t *testing.T) {
 			default:
 				_, _, err = db.SpendAndCreate(ctx, other, height)
 				require.NoError(t, err)
+			}
+
+			// Q claims tx:0 and spends the parent's change output, as a list's second wave writes them.
+			child := transactions.Create(t, transactions.WithPrivateKey(privateKey), transactions.WithInput(tx, 0),
+				transactions.WithInput(parent, 1), transactions.WithP2PKHOutputs(1, 500, publicKey))
+
+			if tc.unfinishedChild {
+				_, err = db.CreateUnfinished(ctx, child, height)
+				require.NoError(t, err)
+
+				_, err = db.SpendInputs(ctx, child, height, lane.None, []bool{false, true}, utxo.IgnoreFlags{})
+				require.NoError(t, err)
+
+				errs := db.WriteClaims(ctx, []*bt.Tx{tx}, [][]utxo.PrefilledSpend{{
+					{Vout: 0, SpendingData: spendpkg.NewSpendingData(child.TxIDChainHash(), 0), SpenderLanePosition: lane.None},
+				}}, height, false)
+				require.NoError(t, errs[0])
 			}
 
 			v, err := New(ctx, ulogger.TestLogger{}, tSettings, store, nil, nil, nil, nil, nil)
@@ -1650,6 +1675,17 @@ func TestValidator_CreateConflicting_UnfinishedRecordOnAerospike(t *testing.T) {
 			require.NoError(t, err)
 			require.False(t, md.Creating, "the record is still unfinished")
 			require.True(t, md.Conflicting, "the record is not marked conflicting")
+
+			if tc.unfinishedChild {
+				childMeta, childErr := db.Get(ctx, child.TxIDChainHash(), fields.Creating, fields.Conflicting)
+				require.NoError(t, childErr)
+				require.False(t, childMeta.Creating, "the child is still unfinished")
+				require.True(t, childMeta.Conflicting, "the child of a conflicting record is not conflicting")
+
+				change, changeErr := db.GetSpend(ctx, &utxo.Spend{TxID: parent.TxIDChainHash(), Vout: 1})
+				require.NoError(t, changeErr)
+				require.Nil(t, change.SpendingData, "the child still holds its outside coin")
+			}
 
 			resp, err := db.GetSpend(ctx, txSpends[0])
 			require.NoError(t, err)
