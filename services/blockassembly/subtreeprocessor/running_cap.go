@@ -474,6 +474,12 @@ func ownCapInpoints(inpoints *subtreepkg.TxInpoints) *subtreepkg.TxInpoints {
 	return &owned
 }
 
+// addCapDroppedLocked counts n hashes added to (or, negative, removed from) the dropped set, and
+// publishes its size. The caller holds droppedMu.
+func (stp *SubtreeProcessor) addCapDroppedLocked(n int64) {
+	prometheusRunningCapDroppedSet.Set(float64(stp.capDroppedCount.Add(n)))
+}
+
 // recordCapDropLocked keeps hash as dropped as d says; one already kept keeps its height and gains
 // what it lacked. The caller holds droppedMu.
 func (stp *SubtreeProcessor) recordCapDropLocked(hash chainhash.Hash, d capDrop) {
@@ -504,7 +510,7 @@ func (stp *SubtreeProcessor) recordCapDropLocked(hash chainhash.Hash, d capDrop)
 
 	d.inpoints = ownCapInpoints(d.inpoints)
 	stp.capDropped[hash] = d
-	stp.capDroppedCount.Add(1)
+	stp.addCapDroppedLocked(1)
 	stp.capDropSeq.Add(1)
 
 	if !d.locked {
@@ -858,7 +864,7 @@ func (stp *SubtreeProcessor) lockPendingCapDrops(ctx context.Context) {
 
 		if d, ok := stp.capDropped[hash]; ok {
 			delete(stp.capDropped, hash)
-			stp.capDroppedCount.Add(-1)
+			stp.addCapDroppedLocked(-1)
 			stp.noteCapReadmitLocked(hash, false)
 
 			if !d.locked {
@@ -958,7 +964,7 @@ func (stp *SubtreeProcessor) expireCapDrops(ctx context.Context, view *laneCapVi
 		}
 
 		delete(stp.capDropped, hash)
-		stp.capDroppedCount.Add(-1)
+		stp.addCapDroppedLocked(-1)
 
 		if !unmined {
 			stp.noteCapReadmitLocked(hash, false)
@@ -1062,7 +1068,7 @@ func (stp *SubtreeProcessor) readmitCapDrops(ctx context.Context, view *laneCapV
 	for _, hash := range readmitted {
 		if d, kept := stp.capDropped[hash]; kept {
 			delete(stp.capDropped, hash)
-			stp.capDroppedCount.Add(-1)
+			stp.addCapDroppedLocked(-1)
 
 			if !d.locked {
 				stp.capPendingLock--
@@ -1409,7 +1415,7 @@ func (stp *SubtreeProcessor) forgetMinedCapDrops(mined *SortedHashSet) *capForgo
 		forgotten.drops[hash] = d
 
 		delete(stp.capDropped, hash)
-		stp.capDroppedCount.Add(-1)
+		stp.addCapDroppedLocked(-1)
 		forgotten.noteLocked(stp, hash)
 
 		if !d.locked {

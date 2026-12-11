@@ -1202,6 +1202,38 @@ func TestReorgDifferential_FastPathKeepsTheWinnersMinedSet(t *testing.T) {
 	require.True(t, handOff(sc, f1), "the union goes with the tip, which only falls back to no kept set")
 }
 
+// The fast path forgets the running cap's drops its winners mine, and keeps the one nobody mined.
+func TestReorgFastPath_ForgetsTheCapDropsTheWinnersMine(t *testing.T) {
+	cfg := smallScenarioConfig()
+
+	never := chainhash.HashH([]byte("cap-dropped-and-never-mined"))
+
+	var (
+		kept []chainhash.Hash
+		rec  fastPathRun
+	)
+
+	path := func(t testing.TB, sc *reorgScenario) error {
+		sc.stp.droppedMu.Lock()
+		for _, h := range []chainhash.Hash{sc.hash(sc.winnerIDs[0]), sc.hash(sc.winnerIDs[len(sc.winnerIDs)-1]), never} {
+			sc.stp.recordCapDropLocked(h, capDrop{locked: true})
+		}
+		sc.stp.droppedMu.Unlock()
+
+		err := recordingFastPath(&rec)(t, sc)
+
+		sc.stp.droppedMu.Lock()
+		kept = slices.Collect(maps.Keys(sc.stp.capDropped))
+		sc.stp.droppedMu.Unlock()
+
+		return err
+	}
+
+	requireReorgEquivalent(t, cfg, slowReference, path)
+	require.Empty(t, rec.reasons, "the cap's drops do not make the fast path decline")
+	require.Equal(t, []chainhash.Hash{never}, kept)
+}
+
 // A transaction the winners mine is confirmed, so its drop is forgotten as each slow-path step does,
 // and the drop of one nobody mined is kept. A dropped tx makes the fast path decline, so the slow path
 // does it.

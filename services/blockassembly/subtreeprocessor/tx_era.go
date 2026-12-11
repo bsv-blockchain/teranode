@@ -245,6 +245,7 @@ func (stp *SubtreeProcessor) RestartDroppedTxs() (finish func(reloaded bool)) {
 	prevCap := stp.capDropped
 	stp.capDropped = nil
 	stp.capDroppedCount.Store(0)
+	prometheusRunningCapDroppedSet.Set(0)
 	stp.capPendingLock = 0
 	stp.capReadmitFrom = nil
 	stp.capUnlockPending = nil

@@ -520,6 +520,7 @@ func TestRunningCapBlockLocksThenDropsTheTxsOverTheCap(t *testing.T) {
 			require.InDelta(t, 1, promtestutil.ToFloat64(prometheusRunningCapDropped.WithLabelValues(capDropOverCap))-overBefore, 0)
 			require.InDelta(t, 2, promtestutil.ToFloat64(prometheusRunningCapDropped.WithLabelValues(capDropDescendant))-descBefore, 0)
 			require.Equal(t, int64(3), f.stp.capDroppedCount.Load())
+			require.InDelta(t, 3, promtestutil.ToFloat64(prometheusRunningCapDroppedSet), 0, "the gauge follows the set")
 		})
 	}
 }
@@ -1205,6 +1206,10 @@ func TestRunningCapReadmitsWithASameBlockParentAndRetriesAFailedRead(t *testing.
 			f.requireInPool(t, true, child)
 			require.False(t, f.store.isLocked(child))
 			require.Zero(t, f.stp.capDroppedCount.Load())
+
+			_, position, found := f.stp.getWithLanePosition(child)
+			require.True(t, found)
+			require.Equal(t, capFreshPosition+1, position, "it rejoins with its lane position")
 		})
 	}
 }
@@ -1415,13 +1420,39 @@ func TestRunningCapClearedByReorgAndReset(t *testing.T) {
 			f.stp.capRootsReady = true
 			gen := f.stp.capGen.Load()
 
-			f.stp.clearLaneCap(c.keepUpTo)
+			// a reorg clears the cap from its last forward block before anything else, so one that
+			// fails afterwards, here on a missing subtree, shows what it kept
+			var forward []*model.Block
+			if c.keepUpTo != 0 {
+				missing := capTxHash("missing-subtree")
+				forward = []*model.Block{{Height: c.keepUpTo, CoinbaseTx: coinbaseTx3, Header: childHeader(prevBlockHeader, 9001), Subtrees: []*chainhash.Hash{&missing}}}
+			}
+
+			_ = f.stp.reorgBlocks(t.Context(), nil, forward)
 
 			require.Equal(t, c.kept, f.stp.laneCap.Load() != nil)
 			require.False(t, f.stp.capRootsReady, "the last walk's findings are dropped")
 			require.Equal(t, gen+1, f.stp.capGen.Load(), "a read in flight is discarded")
 		})
 	}
+}
+
+// Without a reader option the processor reads the cap through its blockchain client.
+func TestRunningCapReadsThroughTheBlockchainClient(t *testing.T) {
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.UnminedTxRetention = capTestRetention
+
+	bc := &blockchain.Mock{}
+	bc.On("LaneCap", mock.Anything, mock.Anything, uint32(capTestTip-capTestRetention)).
+		Return(&lane.Cap{Grants: []lane.CapGrant{{Lane: capTestLane, First: capTestFirst}}}, nil).Once()
+	t.Cleanup(func() { bc.AssertExpectations(t) })
+
+	stp, err := NewSubtreeProcessor(t.Context(), ulogger.TestLogger{}, tSettings, blob_memory.New(), bc, nil, make(chan NewSubtreeRequest))
+	require.NoError(t, err)
+
+	view, err := stp.readLaneCap(t.Context(), &capReadRequest{height: capTestTip})
+	require.NoError(t, err)
+	require.True(t, view.over(lane.Pack(capTestLane, capTestFirst-1)))
 }
 
 // A failed re-admission unlock is retried at the next re-admission, unless the cap dropped the

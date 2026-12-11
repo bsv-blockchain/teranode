@@ -202,6 +202,31 @@ func TestStore_LockUnmined(t *testing.T) {
 		require.False(t, recordLocked(t, client, store, hash, 0))
 	})
 
+	t.Run("conflicting: not locked, and it keeps its delete-at-height", func(t *testing.T) {
+		require.NoError(t, store.SetBlockHeight(200))
+
+		hash := create(t)
+		_, _, err := store.SetConflicting(ctx, []chainhash.Hash{*hash}, true)
+		require.NoError(t, err)
+
+		dah := func() any {
+			key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(hash, 0))
+			require.NoError(t, err)
+
+			rec, err := client.Get(nil, key)
+			require.NoError(t, err)
+
+			return rec.Bins[fields.DeleteAtHeight.String()]
+		}
+
+		before := dah()
+		require.NotNil(t, before, "a conflicting record is stamped for deletion")
+
+		require.Empty(t, lockUnmined(t, hash), "a conflicting record is skipped like a mined one")
+		require.False(t, recordLocked(t, client, store, hash, 0))
+		require.Equal(t, before, dah())
+	})
+
 	// The validator's creation lock covers every record, unlike the cap's, so no child spends an
 	// output of a new transaction before block assembly has taken its handoff.
 	t.Run("a record created locked is locked on every page", func(t *testing.T) {

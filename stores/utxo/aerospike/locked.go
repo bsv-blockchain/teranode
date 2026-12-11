@@ -55,11 +55,12 @@ func (s *Store) SetLocked(ctx context.Context, txHashes []chainhash.Hash, setVal
 	return err
 }
 
-// LockUnmined locks the master record of each transaction that carries the unminedSince bin,
-// deciding in the server with a filter expression on the same write, and returns them. setMined on
-// the longest chain removes the bin and unlocks the master in one write, so whichever lands second
-// sees the other. A record filtered out or not stored is skipped. Its pagination records are not
-// locked.
+// LockUnmined locks the master record of each transaction that carries the unminedSince bin and is
+// not conflicting, deciding in the server with a filter expression on the same write, and returns
+// them. setMined on the longest chain removes the bin and unlocks the master in one write, so
+// whichever lands second sees the other. A record filtered out or not stored is skipped; a
+// conflicting one is skipped because the lock would clear the deleteAtHeight it must keep. Its
+// pagination records are not locked.
 //
 // It reports which locked ones a fork block contains (forkMinedOf), from a second read.
 func (s *Store) LockUnmined(ctx context.Context, txHashes []chainhash.Hash) ([]chainhash.Hash, []chainhash.Hash, error) {
@@ -253,9 +254,16 @@ func (s *Store) setLockedBatch(batch []*batchLocked) {
 		handled        = make([]bool, len(batch))
 	)
 
-	// The unmined-only lock (LockUnmined) writes a master only while it carries unminedSince.
+	// The unmined-only lock (LockUnmined) writes a master only while it carries unminedSince and is
+	// not conflicting: the lock clears deleteAtHeight, which a conflicting record must keep.
 	unminedOnlyPolicy := aerospike.NewBatchUDFPolicy()
-	unminedOnlyPolicy.FilterExpression = aerospike.ExpBinExists(fields.UnminedSince.String())
+	unminedOnlyPolicy.FilterExpression = aerospike.ExpAnd(
+		aerospike.ExpBinExists(fields.UnminedSince.String()),
+		aerospike.ExpNot(aerospike.ExpAnd(
+			aerospike.ExpBinExists(fields.Conflicting.String()),
+			aerospike.ExpEq(aerospike.ExpBoolBin(fields.Conflicting.String()), aerospike.ExpBoolVal(true)),
+		)),
+	)
 
 	// Go through each batch item and set the tx to be locked
 	for idx, batchItem := range batch {
