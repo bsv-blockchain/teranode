@@ -67,6 +67,9 @@ type Store struct {
 	beforeClaimCopy func()
 	beforeMinedCopy func()
 
+	// minedCopyByteCap, when positive, replaces minedCopyBytes; a test seam. Zero in production.
+	minedCopyByteCap int
+
 	// laneJudgedLeaves holds the journal partitions the pruner's lane rule judged, so a pass that
 	// retries a failed drop does not count them twice (lane_prune.go).
 	laneJudgedLeaves sync.Map

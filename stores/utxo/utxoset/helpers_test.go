@@ -3,10 +3,12 @@ package utxoset
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 )
 
@@ -290,4 +292,61 @@ func heapInserts(t *testing.T, s *Store, ctx context.Context, write func(), tabl
 	}
 
 	return out
+}
+
+// besideHeldDelete runs del in a database transaction it holds open, starts op, waits until op
+// either finishes or waits on a lock, then commits or rolls back del, and returns op's error. It
+// is how a test puts a write in flight against a delete that has not committed yet.
+func besideHeldDelete(t *testing.T, s *Store, ctx context.Context, del func(pgx.Tx), commit bool, op func() error) error {
+	t.Helper()
+
+	held, err := s.pool.Begin(ctx)
+	require.NoError(t, err)
+
+	defer func() { _ = held.Rollback(ctx) }()
+
+	del(held)
+
+	done := make(chan error, 1)
+
+	go func() { done <- op() }()
+
+	var result error
+
+	finished := false
+
+	for deadline := time.Now().Add(30 * time.Second); ; {
+		select {
+		case result = <-done:
+			finished = true
+		default:
+		}
+
+		if finished {
+			break
+		}
+
+		var waiting int
+		require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
+			WHERE datname = current_database() AND wait_event_type = 'Lock'`).Scan(&waiting))
+
+		if waiting > 0 {
+			break
+		}
+
+		require.True(t, time.Now().Before(deadline), "op neither finished nor waited on a lock")
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	if commit {
+		require.NoError(t, held.Commit(ctx))
+	} else {
+		require.NoError(t, held.Rollback(ctx))
+	}
+
+	if !finished {
+		result = <-done
+	}
+
+	return result
 }

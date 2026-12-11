@@ -37,7 +37,7 @@ import (
 //
 // The body is reached through created_height rather than by transaction id, because
 // created_height leads the body's primary key and the id alone cannot use it. This is
-// createIdentPlanSQL's and createMinedPlanSQL's claim-gates-the-body join, run backwards, and it
+// the identity create's and createMinedPlanSQL's claim-gates-the-body rule, run backwards, and it
 // has to run backwards from BOTH: a mempool transaction's body is claimed by tx_ident, but a
 // block-path transaction's is claimed by tx_mined instead (see createMinedPlanSQL), and either
 // one may have written a tx_body row. gone -- the UNION of what ident and mined actually deleted

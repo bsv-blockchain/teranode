@@ -352,7 +352,7 @@ func chunkFault(chunk int, stage string) error {
 }
 
 // existingTxidsSQL returns the txids among $1-$4 that the store already holds, by the three
-// guards the create claim carries (createIdentPlanSQL): an identity row, a containment row at or
+// guards the create claim carries (createIdentClaimSQL): an identity row, a containment row at or
 // above the claim floor $5, and a live UTXO of the transaction's own. It is read under the
 // transactions' advisory locks, which every create of a transaction takes before its claim, so
 // the answer stays true until this transaction ends.

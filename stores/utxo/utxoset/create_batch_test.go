@@ -8,9 +8,11 @@ import (
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/stretchr/testify/require"
 )
@@ -112,6 +114,18 @@ func TestCreateBatchWritesItsNewRowsByCopy(t *testing.T) {
 	}{
 		{"no lane columns", newTestStore},
 		{"lane identity columns", newLaneStore},
+		{"lane identity and parent columns", func(t *testing.T) (*Store, context.Context) {
+			s, ctx := newLaneCopyStore(t)
+			s.laneCoinColumn = false
+
+			return s, ctx
+		}},
+		{"lane identity and coin columns", func(t *testing.T) (*Store, context.Context) {
+			s, ctx := newLaneCopyStore(t)
+			s.laneParentColumn = false
+
+			return s, ctx
+		}},
 		{"every lane column", newLaneCopyStore},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -371,5 +385,70 @@ func TestUTXOCopySourceEncodesLikeTheArraysItReplaced(t *testing.T) {
 
 		require.LessOrEqual(t, copyAllocs, arrayAllocs*1.1+16,
 			"lane=%v: encoding the COPY rows allocated more than binding the arrays", withLane)
+	}
+}
+
+// TestCreateWaitsForAnInFlightDeleteOfTheSameTransaction recreates a spent-out transaction while
+// a delete of it has not committed. Delete takes no transaction lock, so the claim must wait for it
+// as ON CONFLICT DO NOTHING did: created again if the delete commits, a repeat if it rolls back.
+func TestCreateWaitsForAnInFlightDeleteOfTheSameTransaction(t *testing.T) {
+	for _, commit := range []bool{true, false} {
+		t.Run(map[bool]string{true: "delete commits", false: "delete rolls back"}[commit], func(t *testing.T) {
+			s, ctx := newTestStore(t)
+			require.NoError(t, s.SetBlockHeight(100))
+
+			parent := mkTx(t, 2, 8_000)
+			_, err := s.Create(ctx, parent, 100)
+			require.NoError(t, err)
+
+			_, _, err = s.SpendAndCreate(ctx, spendParentTx(t, parent, nil, 1_000, 0, 1), 100)
+			require.NoError(t, err)
+
+			coins := func() int {
+				var n int
+				require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM utxo WHERE txid = $1`, hashBytes(parent)).Scan(&n))
+
+				return n
+			}
+			require.Zero(t, coins(), "the parent must be spent out, so only its identity row stops the claim")
+
+			err = besideHeldDelete(t, s, ctx, func(held pgx.Tx) {
+				require.NoError(t, s.deleteIn(ctx, held, []chainhash.Hash{*parent.TxIDChainHash()}))
+			}, commit, func() error {
+				_, err := s.Create(ctx, parent, 100)
+				return err
+			})
+
+			if commit {
+				require.NoError(t, err, "the delete committed, so the create must store the transaction")
+				require.Equal(t, 2, coins())
+			} else {
+				require.True(t, errors.Is(err, errors.ErrTxExists), "got %v", err)
+				require.Zero(t, coins())
+			}
+
+			require.True(t, identExists(t, s, ctx, parent))
+			require.Zero(t, s.claimCopyFallbacks.Load(), "a skipped claim is not a COPY collision")
+		})
+	}
+}
+
+// TestIsUniqueViolationOnMatchesOnlyTheTableAndItsPartitions pins which unique violations a COPY
+// fallback absorbs: its own table's and its partitions', not a table that shares its prefix.
+func TestIsUniqueViolationOnMatchesOnlyTheTableAndItsPartitions(t *testing.T) {
+	for _, tc := range []struct {
+		code, relation, table string
+		want                  bool
+	}{
+		{"23505", "tx_mined", "tx_mined", true},
+		{"23505", "tx_mined_w42", "tx_mined", true},
+		{"23505", "tx_ident_l3", "tx_ident", true},
+		{"23505", "tx_mined_floor", "tx_mined", false},
+		{"23505", "tx_mined_stamped", "tx_mined", false},
+		{"23505", "tx_ident_l3", "tx_mined", false},
+		{"23503", "tx_mined_w42", "tx_mined", false},
+	} {
+		err := &pgconn.PgError{Code: tc.code, TableName: tc.relation}
+		require.Equal(t, tc.want, isUniqueViolationOn(err, tc.table), "%s on %s, asking about %s", tc.code, tc.relation, tc.table)
 	}
 }

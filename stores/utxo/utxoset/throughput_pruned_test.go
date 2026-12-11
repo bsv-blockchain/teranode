@@ -140,6 +140,20 @@ func tpDSN(t testing.TB) string {
 }
 
 // tpCleanDB drops this store's tables, the counterpart of the ported harness's cleanDB.
+// isScratchDatabaseName reports whether a database is named as a test or bench one: "test" or
+// "bench" as a whole word between underscores or hyphens, optionally numbered. teranode_testnet is
+// a live network's store, not a test database.
+func isScratchDatabaseName(name string) bool {
+	for _, word := range strings.FieldsFunc(name, func(r rune) bool { return r == '_' || r == '-' }) {
+		word = strings.TrimRight(word, "0123456789")
+		if word == "test" || word == "bench" {
+			return true
+		}
+	}
+
+	return false
+}
+
 func tpCleanDB(t *testing.T, dsn string) {
 	t.Helper()
 
@@ -156,8 +170,8 @@ func tpCleanDB(t *testing.T, dsn string) {
 	var dbName string
 	require.NoError(t, pool.QueryRow(ctx, `SELECT current_database()`).Scan(&dbName))
 
-	if !strings.Contains(dbName, "test") && !strings.Contains(dbName, "bench") {
-		t.Fatalf("tpCleanDB: refusing to drop the store's tables in database %q, whose name has neither test nor bench in it", dbName)
+	if !isScratchDatabaseName(dbName) {
+		t.Fatalf("tpCleanDB: refusing to drop the store's tables in database %q, whose name has neither test nor bench as a word in it", dbName)
 	}
 
 	_, _ = pool.Exec(ctx, `SELECT pg_terminate_backend(pid) FROM pg_stat_activity
@@ -918,3 +932,14 @@ func (l tpDropLogger) Infof(format string, args ...interface{}) {
 func (l tpDropLogger) New(string, ...ulogger.Option) ulogger.Logger { return l }
 
 func (l tpDropLogger) Duplicate(...ulogger.Option) ulogger.Logger { return l }
+
+// TestScratchDatabaseNamesExcludeALiveNetwork pins the guard that stops the throughput bench from
+// dropping a live store's tables: teranode_testnet holds "test" but is not a test database.
+func TestScratchDatabaseNamesExcludeALiveNetwork(t *testing.T) {
+	for name, want := range map[string]bool{
+		"teranode_test": true, "utxoset_bench": true, "teranode-test-3": true, "bench2": true,
+		"teranode_testnet": false, "testnet": false, "teranode_mainnet": false, "benchmarks": false,
+	} {
+		require.Equal(t, want, isScratchDatabaseName(name), name)
+	}
+}

@@ -181,8 +181,10 @@ func TestSpendJournalRowsCarryEachSpendsOwnFields(t *testing.T) {
 				lane = ", lane_position"
 			}
 
-			_, err = s.pool.Exec(ctx, `CREATE TABLE utxo_before AS SELECT * FROM utxo`)
+			_, err = s.pool.Exec(ctx, `DROP TABLE IF EXISTS utxo_before; CREATE TABLE utxo_before AS SELECT * FROM utxo`)
 			require.NoError(t, err)
+
+			t.Cleanup(func() { _, _ = s.pool.Exec(context.Background(), `DROP TABLE IF EXISTS utxo_before`) })
 
 			for _, it := range items {
 				require.NoError(t, s.ensureSpendJournalPartition(ctx, it.blockHeight))

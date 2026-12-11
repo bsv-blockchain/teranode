@@ -10,6 +10,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 )
 
@@ -612,6 +613,76 @@ func TestRacingMinesOfOneBlockRecordEachTransactionOnce(t *testing.T) {
 	t.Logf("fallbacks: %d", s.minedCopyFallbacks.Swap(0))
 
 	require.Equal(t, 64, countRows(t, s, ctx, "tx_mined"))
+
+	for _, tx := range txs {
+		require.Nil(t, markerOf(t, s, ctx, tx))
+	}
+}
+
+// TestMineWaitsForAnInFlightUnMineOfTheSameBlock re-mines a block while an un-mine of it has
+// deleted the containment row but not committed. Whichever way the un-mine ends, the block's
+// row must be there afterwards, as ON CONFLICT DO NOTHING left it by waiting for the delete.
+func TestMineWaitsForAnInFlightUnMineOfTheSameBlock(t *testing.T) {
+	for _, commit := range []bool{true, false} {
+		t.Run(map[bool]string{true: "un-mine commits", false: "un-mine rolls back"}[commit], func(t *testing.T) {
+			s, ctx := newTestStore(t)
+
+			tx := mkTx(t, 1, 40_000)
+			_, err := s.Create(ctx, tx, 1_000_000)
+			require.NoError(t, err)
+
+			hashes := []*chainhash.Hash{tx.TxIDChainHash()}
+			info := utxo.MinedBlockInfo{BlockID: 77, BlockHeight: 1_000_001, SubtreeIdx: 3, OnLongestChain: true}
+
+			_, err = s.SetMinedMulti(ctx, hashes, info)
+			require.NoError(t, err)
+
+			err = besideHeldDelete(t, s, ctx, func(held pgx.Tx) {
+				tag, err := held.Exec(ctx, `DELETE FROM tx_mined WHERE txid = $1 AND block_id = 77`, hashBytes(tx))
+				require.NoError(t, err)
+				require.EqualValues(t, 1, tag.RowsAffected())
+			}, commit, func() error {
+				_, err := s.SetMinedMulti(ctx, hashes, info)
+				return err
+			})
+			require.NoError(t, err)
+
+			var rows int
+			require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM tx_mined WHERE txid = $1 AND block_id = 77`, hashBytes(tx)).Scan(&rows))
+			require.Equal(t, 1, rows, "the re-mine must leave the block's containment row")
+			require.Nil(t, markerOf(t, s, ctx, tx))
+			require.Zero(t, s.minedCopyFallbacks.Load(), "a skipped row is not a COPY collision")
+		})
+	}
+}
+
+// TestMinedCopyWritesInRoundsUnderItsByteCap mines a block whose probe rows pass the byte cap after
+// every row. Each row must get its own COPY, and the block must still get every containment row.
+func TestMinedCopyWritesInRoundsUnderItsByteCap(t *testing.T) {
+	s, ctx := newTestStore(t)
+
+	txs := make([]*bt.Tx, 0, 16)
+	hashes := make([]*chainhash.Hash, 0, 16)
+
+	for i := range 16 {
+		tx := mkTx(t, 1, uint64(50_000+i)) //nolint:gosec // a small test index
+		_, err := s.Create(ctx, tx, 1_000_000)
+		require.NoError(t, err)
+
+		txs = append(txs, tx)
+		hashes = append(hashes, tx.TxIDChainHash())
+	}
+
+	s.minedCopyByteCap = 1
+
+	copies := 0
+	s.beforeMinedCopy = func() { copies++ }
+
+	_, err := s.SetMinedMulti(ctx, hashes, utxo.MinedBlockInfo{BlockID: 78, BlockHeight: 1_000_001, OnLongestChain: true})
+	require.NoError(t, err)
+
+	require.Equal(t, 16, copies, "one COPY per row at a one-byte cap")
+	require.Equal(t, 16, countRows(t, s, ctx, "tx_mined"))
 
 	for _, tx := range txs {
 		require.Nil(t, markerOf(t, s, ctx, tx))

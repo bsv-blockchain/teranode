@@ -7,7 +7,6 @@ import (
 	"runtime/debug"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -22,11 +21,11 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-// createIdentPlanSQL is the identity create for a whole BATCH of transactions: the claim, the
-// containment row, the body and the UTXOs. The store does not run it as written. identClaimOnly
-// derives the claim and containment statement from it, and runIdentPlan runs that, then writes the
-// claimed transactions' bodies and UTXOs by COPY in the same database transaction. The body and UTXO
-// arms below are the definition of those rows.
+// createIdentClaimSQL is the identity claim for a whole BATCH of transactions: the identity row
+// and the containment row. runIdentPlan runs its probe (identClaimProbe) and copies the identity
+// rows the probe found, and runs the statement itself only where the probe could not decide
+// (claimSkipped, claimOnConflict). It then writes the claimed transactions' bodies and UTXOs by COPY
+// in the same database transaction (copyBodiesAndUTXOs).
 //
 // It is the claim for a create that carries no mined-block information, a transaction seen
 // before any block contains it, and, since the store applies the checkpoint test itself, for a
@@ -47,12 +46,11 @@ import (
 // written. One database transaction fixes both: the claim and the COPYs commit together or not at
 // all, and the bodies and UTXOs are written only for the transactions the claim actually inserted.
 //
-// The gate is a JOIN against claim rather than an EXISTS. EXISTS asks "did anything in this
-// statement claim", which is the right question only when the statement carries one
-// transaction. The join asks it per transaction, so a batch mixing fresh transactions with
-// ones the store already holds writes bodies and UTXOs for exactly the fresh ones.
+// The bodies and UTXOs are gated per transaction on the plan rows the claim returns, so a batch
+// mixing fresh transactions with ones the store already holds writes bodies and UTXOs for exactly
+// the fresh ones.
 //
-// The UTXO insert has no conflict clause and needs none. The UTXO key is a non-unique 96-bit
+// The UTXO COPY has no conflict handling and needs none. The UTXO key is a non-unique 96-bit
 // prefix by design and has nothing to conflict on, so idempotence here comes from the claim
 // gate. Without that gate a re-applied block would create every output a second time, which
 // is the failure this mechanism exists to prevent.
@@ -65,7 +63,7 @@ import (
 // schema comment calls a second set of outputs money-supply inflation, because the UTXO key is
 // a non-unique prefix and nothing downstream would catch it.
 //
-// The tx_mined probe is bounded below by $25, claim_floor, a SCALAR bind parameter, and the
+// The tx_mined probe is bounded below by $17, claim_floor, a SCALAR bind parameter, and the
 // bound is what keeps the probe's cost flat as the stamp falls behind: without it the probe
 // takes one index descent in every attached partition for every key, and attached partitions grow by
 // one for every 288 blocks of stamp lag. Under force_custom_plan the planner sees the scalar as
@@ -96,12 +94,12 @@ import (
 // from size and inpoints; but the validator hands this store's fee to block assembly, and
 // subtree validation recomputes subtree fees from it before the block reward check, so a NULL
 // read back as 0 made every honest block above the checkpoint claim more than subsidy plus 0.
-const createIdentPlanSQL = `
+const createIdentClaimSQL = `
 WITH t AS (
     SELECT * FROM unnest($1::int[], $2::smallint[], $3::bytea[], $4::int[], $5::int[],
                          $6::int[], $7::bytea[], $8::int[], $9::bigint[],
                          $10::smallint[], $11::bytea[], $12::uuid[], $13::uuid[],
-                         $14::int[], $15::int[], $16::int[], $26::bigint[])
+                         $14::int[], $15::int[], $16::int[], $18::bigint[])
         AS t(k, leaf, txid, created_height, off_chain_since, size_in_bytes,
              tx_inpoints, locktime, created_at, flags, raw_tx, lo, hi,
              mined_height, block_id, subtree_idx, fee)
@@ -114,7 +112,7 @@ claim AS (
       FROM t
      WHERE NOT EXISTS (SELECT 1 FROM tx_mined m
                         WHERE m.txid = t.txid
-                          AND m.mined_height >= $25::int
+                          AND m.mined_height >= $17::int
                         LIMIT 1 OFFSET 0)
        AND NOT EXISTS (SELECT 1 FROM utxo u
                         WHERE u.leaf = t.leaf AND u.ukey >= t.lo AND u.ukey <= t.hi AND u.txid = t.txid
@@ -137,22 +135,6 @@ mined AS (
         OFFSET 0 ) AS i ON TRUE
      WHERE t.mined_height > 0
     ON CONFLICT (txid, mined_height, block_id) DO NOTHING
-),
-body AS (
-    INSERT INTO tx_body (created_height, txid, raw_tx)
-    SELECT t.created_height, t.txid, t.raw_tx
-      FROM t
-      JOIN claim c ON c.leaf = t.leaf AND c.txid = t.txid
-),
-UTXOs AS (
-    INSERT INTO utxo (satoshis, created_height, spendable_from, mined_height, block_id,
-                      leaf, flags, ukey, txid, script)
-    SELECT o.satoshis, o.created_height, o.spendable_from, 0, 0,
-           o.leaf, o.flags, o.ukey, o.txid, o.script
-      FROM unnest($17::bigint[], $18::int[], $19::int[], $20::smallint[], $21::smallint[],
-                  $22::uuid[], $23::bytea[], $24::bytea[])
-        AS o(satoshis, created_height, spendable_from, leaf, flags, ukey, txid, script)
-      JOIN claim c ON c.leaf = o.leaf AND c.txid = o.txid
 )
 SELECT t.k
   FROM t
@@ -210,7 +192,7 @@ SELECT t.k
 // Neither reader runs for a checkpointed block. Storing the inpoints would cost the WAL bytes
 // this store is being shaped to avoid, so the trade is intentional.
 //
-// fee is carried the way createIdentPlanSQL carries it: the computed fee when the inputs are
+// fee is carried the way createIdentClaimSQL carries it: the computed fee when the inputs are
 // extended, NULL when they are not, which is the below-checkpoint fast path, where the block
 // reward check is skipped for exactly that reason.
 //
@@ -371,7 +353,7 @@ type createPlan struct {
 	countLanes bool
 	bodies     [][]byte
 	// minedRows is true for a transaction that carries a block at or below the highest
-	// checkpoint, which is what sends it to createMinedPlanSQL instead of createIdentPlanSQL.
+	// checkpoint, which is what sends it to createMinedPlanSQL instead of createIdentClaimSQL.
 	// The three fields below carry the block for every transaction that carries one, whichever
 	// claim it takes, and are 0 for a create with no block.
 	minedRows []bool
@@ -535,15 +517,15 @@ const minedLaneValue = `CASE WHEN i.created_height IS NOT NULL THEN i.lane_posit
 // statement, so with lane positions off a create sends exactly what main sends. A plan with no
 // position sends SQL NULL for the array, which a multi-array unnest pads with NULLs.
 var (
-	createIdentPlanLaneSQL = laneStatement(createIdentPlanSQL,
-		"$14::int[], $15::int[], $16::int[], $26::bigint[])", "$14::int[], $15::int[], $16::int[], $26::bigint[], $27::bigint[])",
+	createIdentClaimLaneSQL = laneStatement(createIdentClaimSQL,
+		"$14::int[], $15::int[], $16::int[], $18::bigint[])", "$14::int[], $15::int[], $16::int[], $18::bigint[], $19::bigint[])",
 		"mined_height, block_id, subtree_idx, fee)", "mined_height, block_id, subtree_idx, fee, lane_position)",
 		"fee, size_in_bytes, tx_inpoints, locktime, created_at, flags)\n    SELECT t.leaf, t.txid, t.created_height, t.off_chain_since,\n           t.fee, t.size_in_bytes, t.tx_inpoints, t.locktime, t.created_at, t.flags\n",
 		"fee, size_in_bytes, tx_inpoints, locktime, created_at, flags, lane_position)\n    SELECT t.leaf, t.txid, t.created_height, t.off_chain_since,\n           t.fee, t.size_in_bytes, t.tx_inpoints, t.locktime, t.created_at, t.flags,\n           NULLIF(t.lane_position, 0)\n",
 		"size_in_bytes, fee, tx_inpoints, locktime, created_at, flags)\n    SELECT t.txid, t.mined_height", "size_in_bytes, fee, tx_inpoints, locktime, created_at, flags, lane_position)\n    SELECT t.txid, t.mined_height",
 		"COALESCE(i.flags, t.flags)\n      FROM t", "COALESCE(i.flags, t.flags),\n           "+minedLaneValue+"\n      FROM t",
 		"SELECT i.created_height, i.fee, i.tx_inpoints, i.locktime, i.created_at, i.flags\n", "SELECT i.created_height, i.fee, i.tx_inpoints, i.locktime, i.created_at, i.flags, i.lane_position\n",
-		"        OFFSET 0 ) AS i ON TRUE\n     WHERE t.mined_height > 0", "        OFFSET 0 ) AS i ON TRUE"+strings.ReplaceAll(existingContainmentRow, "FLOOR", "$25")+"\n     WHERE t.mined_height > 0",
+		"        OFFSET 0 ) AS i ON TRUE\n     WHERE t.mined_height > 0", "        OFFSET 0 ) AS i ON TRUE"+strings.ReplaceAll(existingContainmentRow, "FLOOR", "$17")+"\n     WHERE t.mined_height > 0",
 	)
 
 	createMinedPlanLaneSQL = laneStatement(createMinedPlanSQL,
@@ -558,22 +540,24 @@ var (
 
 // The lane create statements with the copies that teranode-cli prepare-lane-schema's columns allow
 // (see Store.laneParentColumn and Store.laneCoinColumn), indexed by createLaneForm. A database
-// with only the identity columns runs createIdentPlanLaneSQL and createMinedPlanLaneSQL as before.
+// with only the identity columns runs createIdentClaimLaneSQL and createMinedPlanLaneSQL as before.
 //
 // parent_lane_positions sits beside tx_inpoints and travels where they do: the identity claim
-// writes the caller's ($28, NULL for none), and every containment row copies the identity row's
+// writes the caller's ($20, NULL for none), and every containment row copies the identity row's
 // first, as it copies its inpoints. The block-path claim has no caller's list, because it writes
 // no inpoints either.
 //
 // utxo.lane_position is the position of the transaction that created the output, so each UTXO
-// takes its claim's position: the identity claim returns the one it wrote, and the block-path
-// claim, which takes only a record new to the store, passes its own on.
+// takes its claim's position: the identity create's UTXO COPY writes the position its identity row
+// got, NULLIF(lane_position, 0), so the coin columns change no claim statement and forms 2 and 3 of
+// the identity claim are forms 0 and 1. The block-path claim, which takes only a record new to the
+// store, passes its own on.
 var (
-	createIdentPlanLaneForms = [4]string{
-		createIdentPlanLaneSQL,
-		laneStatement(createIdentPlanLaneSQL, identParentLaneEdits...),
-		laneStatement(createIdentPlanLaneSQL, identCoinLaneEdits...),
-		laneStatement(laneStatement(createIdentPlanLaneSQL, identParentLaneEdits...), identCoinLaneEdits...),
+	createIdentClaimLaneForms = [4]string{
+		createIdentClaimLaneSQL,
+		laneStatement(createIdentClaimLaneSQL, identParentLaneEdits...),
+		createIdentClaimLaneSQL,
+		laneStatement(createIdentClaimLaneSQL, identParentLaneEdits...),
 	}
 
 	createMinedPlanLaneForms = [4]string{
@@ -586,19 +570,13 @@ var (
 
 var (
 	identParentLaneEdits = []string{
-		"$26::bigint[], $27::bigint[])", "$26::bigint[], $27::bigint[], $28::bytea[])",
+		"$18::bigint[], $19::bigint[])", "$18::bigint[], $19::bigint[], $20::bytea[])",
 		"subtree_idx, fee, lane_position)", "subtree_idx, fee, lane_position, parent_lane_positions)",
 		"created_at, flags, lane_position)\n    SELECT t.leaf", "created_at, flags, lane_position, parent_lane_positions)\n    SELECT t.leaf",
 		"           NULLIF(t.lane_position, 0)\n", "           NULLIF(t.lane_position, 0), t.parent_lane_positions\n",
 		"created_at, flags, lane_position)\n    SELECT t.txid", "created_at, flags, lane_position, parent_lane_positions)\n    SELECT t.txid",
 		minedLaneValue + "\n      FROM t", minedLaneValue + ",\n           COALESCE(i.parent_lane_positions, t.parent_lane_positions)\n      FROM t",
 		"i.created_at, i.flags, i.lane_position\n", "i.created_at, i.flags, i.lane_position, i.parent_lane_positions\n",
-	}
-
-	identCoinLaneEdits = []string{
-		"RETURNING leaf, txid\n", "RETURNING leaf, txid, lane_position\n",
-		"leaf, flags, ukey, txid, script)\n    SELECT o.satoshis, o.created_height, o.spendable_from, 0, 0,\n           o.leaf, o.flags, o.ukey, o.txid, o.script\n",
-		"leaf, flags, ukey, txid, script, lane_position)\n    SELECT o.satoshis, o.created_height, o.spendable_from, 0, 0,\n           o.leaf, o.flags, o.ukey, o.txid, o.script, c.lane_position\n",
 	}
 
 	minedParentLaneEdits = []string{
@@ -614,7 +592,7 @@ var (
 	}
 )
 
-// createLaneForm is the index into createIdentPlanLaneForms and createMinedPlanLaneForms for this
+// createLaneForm is the index into createIdentClaimLaneForms and createMinedPlanLaneForms for this
 // database's lane columns.
 func (s *Store) createLaneForm() int {
 	form := 0
@@ -856,45 +834,6 @@ func (s *Store) runSeedPlan(ctx context.Context, q querier, p *createPlan) error
 	return p.settle(rows)
 }
 
-// identClaimOnly cuts the body and UTXO inserts out of an identity create statement, leaving the
-// claim and the containment insert, and renumbers the scalar and lane parameters that followed the
-// UTXO arrays ($25 to $28 become $17 to $20) so no parameter is left unreferenced.
-//
-// It derives all five forms of the claim (createIdentPlanSQL and the four lane forms) from the
-// statements that already carry the claim's guards, so an edit to a guard reaches the claim the
-// store runs. A shape it does not recognise panics when the package initialises, so any test run of
-// the package fails on it.
-func identClaimOnly(stmt string) string {
-	const cutFrom, cutTo = ",\nbody AS (", "\nSELECT t.k\n"
-
-	from, to := strings.Index(stmt, cutFrom), strings.LastIndex(stmt, cutTo)
-	if strings.Count(stmt, cutFrom) != 1 || from < 0 || to < from {
-		panic("utxoset: cannot cut the body and UTXO inserts out of the identity create statement")
-	}
-
-	out := stmt[:from] + stmt[to:]
-
-	for n := 17; n <= 24; n++ {
-		if strings.Contains(out, "$"+strconv.Itoa(n)+"::") {
-			panic("utxoset: the identity claim still reads UTXO parameter $" + strconv.Itoa(n))
-		}
-	}
-
-	return strings.NewReplacer("$25::", "$17::", "$26::", "$18::", "$27::", "$19::", "$28::", "$20::").Replace(out)
-}
-
-// The claim-only forms of createIdentPlanSQL and createIdentPlanLaneForms, which runIdentPlan runs
-// before it writes the bodies and UTXOs by COPY.
-var (
-	createIdentClaimSQL       = identClaimOnly(createIdentPlanSQL)
-	createIdentClaimLaneForms = [4]string{
-		identClaimOnly(createIdentPlanLaneForms[0]),
-		identClaimOnly(createIdentPlanLaneForms[1]),
-		identClaimOnly(createIdentPlanLaneForms[2]),
-		identClaimOnly(createIdentPlanLaneForms[3]),
-	}
-)
-
 var (
 	txBodyCopyColumns   = []string{"created_height", "txid", "raw_tx"}
 	utxoCopyColumns     = []string{"satoshis", "created_height", "spendable_from", "mined_height", "block_id", "leaf", "flags", "ukey", "txid", "script"}
@@ -968,9 +907,11 @@ const claimSavepoint = "utxoset_claim_copy"
 // claimIdentities is the identity claim: a probe with the claim's guards, then the identity rows of
 // the transactions it found by COPY. It returns the plan rows it claimed.
 //
-// The probe is exact because the caller holds every listed transaction's advisory lock
-// (lockTxids), and every writer of tx_ident is a claim that takes it first, so no identity row
-// can appear between the probe and the COPY. tx_ident's primary key stays as the backstop: a
+// No identity row can appear between the probe and the COPY, because the caller holds every
+// listed transaction's advisory lock (lockTxids) and every writer of tx_ident is a claim that
+// takes it first. A Delete removes identity rows without that lock, so a row the probe saw can be
+// on its way out; claimSkipped sends the transactions the probe skipped through the ON CONFLICT
+// claim, which waits for such a delete. tx_ident's primary key stays as the backstop: a
 // writer that broke that rule would make the COPY fail with a unique violation, which aborts the
 // database transaction, and with it the spends a spend-and-create batch already made. So the probe
 // and the COPY run under a savepoint, and a unique violation on tx_ident rolls back to it and runs
@@ -1012,6 +953,8 @@ func (s *Store) claimIdentities(ctx context.Context, dbTx pgx.Tx, p *createPlan)
 		return nil, err
 	}
 
+	fellBack := false
+
 	if len(claimed) > 0 {
 		if s.beforeClaimCopy != nil {
 			s.beforeClaimCopy()
@@ -1027,13 +970,49 @@ func (s *Store) claimIdentities(ctx context.Context, dbTx pgx.Tx, p *createPlan)
 			if claimed, err = s.claimOnConflict(ctx, dbTx, claim, args); err != nil {
 				return nil, err
 			}
+
+			fellBack = true
 		case err != nil:
 			return nil, errors.NewStorageError("[utxoset][Create] claim copy", err)
 		}
 	}
 
+	if !fellBack {
+		if claimed, err = s.claimSkipped(ctx, dbTx, p, claim, args, claimed); err != nil {
+			return nil, err
+		}
+	}
+
 	if _, err := dbTx.Exec(ctx, "RELEASE SAVEPOINT "+claimSavepoint); err != nil {
 		return nil, errors.NewStorageError("[utxoset][Create] claim release", err)
+	}
+
+	return claimed, nil
+}
+
+// claimSkipped runs the claim on ON CONFLICT DO NOTHING when the probe skipped any plan row. The
+// probe reads its snapshot, so it skips a transaction whose identity row a Delete has removed but
+// not committed, and Delete takes no transaction lock to stop that. ON CONFLICT waits for such a
+// delete and claims the transaction if it commits, as the claim did before the COPY. The rows this
+// call has just copied conflict with themselves and are left alone, so the statement returns only
+// the transactions it newly claimed.
+func (s *Store) claimSkipped(ctx context.Context, dbTx pgx.Tx, p *createPlan, claim string, args []any, claimed map[int32]struct{}) (map[int32]struct{}, error) {
+	if len(claimed) == len(p.idx) {
+		return claimed, nil
+	}
+
+	rows, err := dbTx.Query(ctx, claim, args...)
+	if err != nil {
+		return nil, errors.NewStorageError("[utxoset][Create] claim skipped", err)
+	}
+
+	late, err := scanClaims(rows)
+	if err != nil {
+		return nil, err
+	}
+
+	for k := range late {
+		claimed[k] = struct{}{}
 	}
 
 	return claimed, nil
@@ -1113,7 +1092,25 @@ func isUniqueViolationOn(err error, table string) bool {
 		return false
 	}
 
-	return pgErr.TableName == table || strings.HasPrefix(pgErr.TableName, table+"_")
+	return pgErr.TableName == table || isPartitionName(pgErr.TableName, table)
+}
+
+// isPartitionName reports whether name is one of table's partitions, which this store names
+// table_ plus a letter and a number (tx_ident_l3, tx_mined_w42). Tables of their own that share
+// the prefix, such as tx_mined_floor, do not match.
+func isPartitionName(name, table string) bool {
+	rest, ok := strings.CutPrefix(name, table+"_")
+	if !ok || len(rest) < 2 || rest[0] < 'a' || rest[0] > 'z' {
+		return false
+	}
+
+	for _, c := range rest[1:] {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+
+	return true
 }
 
 // runIdentPlan claims the identity half of a plan on the identity table, then writes the bodies and
