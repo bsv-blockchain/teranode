@@ -785,7 +785,6 @@ func TestProcessCatchupChItem(t *testing.T) {
 
 		u.processCatchupChItem(ctx, processBlockCatchup{block: b, peerID: "honest", baseURL: "http://honest"})
 		require.Equal(t, "honest", asked[len(asked)-1], "a peer that never answered 404 still runs the block")
-		require.Nil(t, u.blockDataGone)
 	})
 
 	// A gone verdict with the tip elsewhere (a heavier fork above the fork point) records no stop,

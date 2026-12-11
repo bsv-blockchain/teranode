@@ -6606,6 +6606,7 @@ func TestOrderedDelivery_GoneBlockWaitsForTheBlocksBeforeIt(t *testing.T) {
 	tests := []struct {
 		name          string
 		third, fourth error
+		fourthFirst   bool
 		wantDelivered int
 		wantGone      bool
 		wantCutoff    int64
@@ -6613,6 +6614,7 @@ func TestOrderedDelivery_GoneBlockWaitsForTheBlocksBeforeIt(t *testing.T) {
 		{name: "data gone from every peer", third: goneErr, wantDelivered: 2, wantGone: true, wantCutoff: 2},
 		{name: "any other failure", third: errors.NewServiceError("peer failed"), wantDelivered: 0, wantCutoff: -1},
 		{name: "a local failure past the gone block", third: goneErr, fourth: localErr, wantDelivered: 0, wantCutoff: 2},
+		{name: "an earlier gone block reported after a later one", third: goneErr, fourth: goneErr, fourthFirst: true, wantDelivered: 2, wantGone: true, wantCutoff: 2},
 	}
 
 	for _, tc := range tests {
@@ -6625,8 +6627,14 @@ func TestOrderedDelivery_GoneBlockWaitsForTheBlocksBeforeIt(t *testing.T) {
 			validateBlocksChan := make(chan blockForValidation, 4)
 
 			// The third and fourth blocks arrive first, then the two before them.
-			resultQueue <- resultItem{block: blocks[3], index: 2, err: tc.third}
-			resultQueue <- resultItem{block: blocks[4], index: 3, err: tc.fourth}
+			third := resultItem{block: blocks[3], index: 2, err: tc.third}
+			fourth := resultItem{block: blocks[4], index: 3, err: tc.fourth}
+			if tc.fourthFirst {
+				third, fourth = fourth, third
+			}
+
+			resultQueue <- third
+			resultQueue <- fourth
 			resultQueue <- resultItem{block: blocks[1], index: 0}
 			resultQueue <- resultItem{block: blocks[2], index: 1}
 
@@ -6638,7 +6646,7 @@ func TestOrderedDelivery_GoneBlockWaitsForTheBlocksBeforeIt(t *testing.T) {
 			err := server.orderedDelivery(context.Background(), resultQueue, validateBlocksChan, 4, blocks[4], &size, cutoff)
 			require.Error(t, err)
 			require.Equal(t, tc.wantGone, blockDataGoneFrom(err) != nil)
-			require.Equal(t, tc.fourth != nil, errors.Is(err, errors.ErrStorageError), "a local failure must not be hidden by a gone verdict")
+			require.Equal(t, errors.Is(tc.fourth, errors.ErrStorageError), errors.Is(err, errors.ErrStorageError), "a local failure must not be hidden by a gone verdict")
 			require.Equal(t, tc.wantCutoff, cutoff.index.Load())
 
 			var delivered []*model.Block
