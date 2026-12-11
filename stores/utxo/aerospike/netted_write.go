@@ -421,18 +421,26 @@ func (s *Store) FinishFoundUnfinished(ctx context.Context, _ *bt.Tx, txid chainh
 		return err
 	}
 
+	if s.foundFinishBeforeRead != nil {
+		s.foundFinishBeforeRead()
+	}
+
 	// FinishUnfinished answers ErrTxConflicting for a finished conflicting record too, which is left as
-	// it is. Only a record still marked by a settle or a release keeps the answer.
-	marked, readErr := s.fenceHeld(ctx, txid)
-	if readErr != nil {
+	// it is. Only a record still marked by a settle or a release keeps the answer. An unfinished record
+	// that is not marked was created again by another writer after a release deleted the one the
+	// finish found; that release may have given this call's spends back, so it is not finished here.
+	state, readErr := s.readSettleState(ctx, txid)
+
+	switch {
+	case readErr != nil:
 		return readErr
-	}
-
-	if !marked {
+	case !state.creating:
 		return nil
+	case !state.conflicting:
+		return errors.NewProcessingError("%s was released and created again, unfinished, by another writer", txid)
+	default:
+		return err
 	}
-
-	return err
 }
 
 // ReportUncheckedReleases implements utxo.UnfinishedListWriter. It counts txids as indeterminate

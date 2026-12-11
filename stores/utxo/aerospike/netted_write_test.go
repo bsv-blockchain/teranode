@@ -3255,6 +3255,52 @@ func TestNettedListWriteCarriesOnAReleaseItFinds(t *testing.T) {
 		require.True(t, settled)
 		require.NoError(t, store.FinishFoundUnfinished(ctx, tx, *tx.TxIDChainHash()))
 	})
+
+	// A release deletes the marked record the finish found, and another list creates T again unfinished,
+	// before the finish reads it: the replacement is not finished and T is not answered as existing.
+	t.Run("a record created again between the finish and its read is not finished", func(t *testing.T) {
+		client, store := newNettedStore(t)
+		ctx := context.Background()
+
+		const height = 1800
+
+		a := nettedOutside(t, 0x7d100710)
+		_, _, err := store.SpendAndCreate(ctx, a, height-1, utxostore.WithCreateOnly())
+		require.NoError(t, err)
+
+		tx := nettedSpendOutput(t, a, 0)
+
+		key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), tx.TxIDChainHash()[:])
+		require.NoError(t, err)
+
+		_, err = store.CreateUnfinished(ctx, tx, height)
+		require.NoError(t, err)
+		require.NoError(t, client.Put(nil, key, aerospike.BinMap{fields.Conflicting.String(): true}))
+
+		var recreateErr error
+
+		store.SetFoundFinishBeforeReadForTest(func() {
+			store.SetFoundFinishBeforeReadForTest(nil)
+
+			if _, delErr := client.Delete(nil, key); delErr != nil {
+				recreateErr = delErr
+
+				return
+			}
+
+			_, recreateErr = store.CreateUnfinished(ctx, tx, height)
+		})
+
+		_, _, err = store.SpendAndCreate(ctx, tx, height)
+		require.NoError(t, recreateErr)
+		require.Error(t, err)
+		require.False(t, errors.Is(err, errors.ErrTxExists), "answered as existing: %v", err)
+		require.ErrorContains(t, err, "created again")
+
+		raw := readRaw(t, client, store, tx.TxIDChainHash())
+		require.True(t, raw.Creating, "the replacement was finished")
+		requireSpender(t, store, a, 0, tx, 0)
+	})
 }
 
 // On the level path a record the first wave found, and a release deleted before its level, is written

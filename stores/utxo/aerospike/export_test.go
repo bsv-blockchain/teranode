@@ -134,6 +134,12 @@ func (s *Store) SetSettleAfterStepForTest(f func(step int) bool) {
 	s.settleAfterStep = f
 }
 
+// SetFoundFinishBeforeReadForTest installs the hook FinishFoundUnfinished runs between a finish that
+// answered ErrTxConflicting and its read of the record, and clears it when given nil.
+func (s *Store) SetFoundFinishBeforeReadForTest(f func()) {
+	s.foundFinishBeforeRead = f
+}
+
 // SetGiveBackBeforeRetryForTest installs the hook a give-back's retry with the stored hash runs
 // between its read of the output and its re-read of the record, and clears it when given nil.
 func (s *Store) SetGiveBackBeforeRetryForTest(f func()) {

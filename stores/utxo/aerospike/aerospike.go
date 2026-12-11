@@ -350,6 +350,10 @@ type Store struct {
 	// answers true.
 	settleAfterStep func(step int) bool
 
+	// foundFinishBeforeRead is a test-only hook that FinishFoundUnfinished runs between a finish that
+	// answered ErrTxConflicting and its read of the record; nil outside tests.
+	foundFinishBeforeRead func()
+
 	// giveBackBeforeRetry is a test-only hook that a give-back's retry with the stored hash runs after
 	// it read the output and before it re-reads the record; nil outside tests.
 	giveBackBeforeRetry func()
