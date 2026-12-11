@@ -1369,12 +1369,23 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 			fenceErr error
 		)
 
-		existing, rewrite, fenceErr = v.releaseFencedRecord(decoupledCtx, tx, blockHeight, errors.Is(err, errors.ErrTxConflicting))
-		if fenceErr != nil {
-			return nil, fenceErr
-		}
+		// Each write can find the record marked again, by the release of one another list created after
+		// the last release here, so every answer is checked. Past utxo.MaxMarkedWrites the call fails
+		// after a release, which leaves nothing naming the transaction.
+		for writes := 1; errors.Is(err, errors.ErrTxExists); writes++ {
+			existing, rewrite, fenceErr = v.releaseFencedRecord(decoupledCtx, tx, blockHeight, errors.Is(err, errors.ErrTxConflicting))
+			if fenceErr != nil {
+				return nil, fenceErr
+			}
 
-		if rewrite {
+			if !rewrite {
+				break
+			}
+
+			if writes == utxo.MaxMarkedWrites {
+				return nil, errors.NewProcessingError("[Validate][%s] the tx's record was found marked by a settle or a release on each of %d writes", txID, utxo.MaxMarkedWrites)
+			}
+
 			txMetaData, spentUtxos, err = v.spendAndCreateInUtxoStore(decoupledCtx, tx, blockHeight, addToBlockAssembly, validationOptions, parentLanes)
 		}
 	}

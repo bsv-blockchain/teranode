@@ -846,24 +846,35 @@ func anyInput(inputs []bool) bool {
 // plain SpendAndCreate.
 func spendAndCreateFound(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedListWriter, tx *bt.Tx, txid chainhash.Hash,
 	blockHeight uint32, opts ...CreateOption) (*meta.Data, []*Spend, error) {
-	md, spends, err := s.SpendAndCreate(ctx, tx, blockHeight, opts...)
-	if w == nil || !errors.Is(err, errors.ErrTxExists) || !errors.Is(err, errors.ErrTxConflicting) {
-		return md, spends, err
+	// Each write can find the record marked again, by the release of one another list created after
+	// the last release here, so every answer is checked.
+	for writes := 1; ; writes++ {
+		md, spends, err := s.SpendAndCreate(ctx, tx, blockHeight, opts...)
+		if w == nil || !errors.Is(err, errors.ErrTxExists) || !errors.Is(err, errors.ErrTxConflicting) {
+			return md, spends, err
+		}
+
+		released, releaseErr := w.ReleaseUnfinished(ctx, tx, txid, blockHeight)
+
+		switch {
+		case errors.Is(releaseErr, errors.ErrTxCreating), releaseErr == nil && !released:
+			return md, spends, err
+		case releaseErr != nil:
+			w.ReportUncheckedReleases([]chainhash.Hash{txid})
+
+			return nil, spends, errors.NewProcessingError("SpendAndCreateMulti: carrying on the release of %s, which a settle or a release marked, failed", txid, releaseErr)
+		case writes == MaxMarkedWrites:
+			// The release gave this call's spends back and deleted the record, so failing here leaves
+			// nothing naming tx, where reporting the marked record as existing could.
+			return nil, nil, errors.NewProcessingError("SpendAndCreateMulti: %s was found marked by a settle or a release on each of %d writes", txid, MaxMarkedWrites)
+		}
 	}
-
-	released, releaseErr := w.ReleaseUnfinished(ctx, tx, txid, blockHeight)
-
-	switch {
-	case errors.Is(releaseErr, errors.ErrTxCreating), releaseErr == nil && !released:
-		return md, spends, err
-	case releaseErr != nil:
-		w.ReportUncheckedReleases([]chainhash.Hash{txid})
-
-		return nil, spends, errors.NewProcessingError("SpendAndCreateMulti: carrying on the release of %s, which a settle or a release marked, failed", txid, releaseErr)
-	}
-
-	return s.SpendAndCreate(ctx, tx, blockHeight, opts...)
 }
+
+// MaxMarkedWrites is how many times one call writes a transaction whose record it keeps finding marked
+// by a settle or a release, carrying that release on before each new write (spendAndCreateFound, and
+// the validator's releaseFencedRecord).
+const MaxMarkedWrites = 3
 
 // levelResult is one combined SpendAndCreate's answer as a list result.
 func levelResult(md *meta.Data, spends []*Spend, err error) SpendAndCreateMultiResult {

@@ -3159,6 +3159,70 @@ func TestNettedListWriteCarriesOnAReleaseItFinds(t *testing.T) {
 		})
 	}
 
+	// Another list creates T again after the list's release, and another release marks it, before the
+	// list's next write: marks is how many of the list's writes find T marked.
+	for _, tc := range []struct {
+		name  string
+		marks int
+	}{
+		{name: "a record marked again before the rewrite is carried on again", marks: 2},
+		{name: "a record marked before every write fails the transaction, naming nothing", marks: utxostore.MaxMarkedWrites},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, store := newNettedStore(t)
+			ctx := context.Background()
+
+			const height = 1800
+
+			a := nettedOutside(t, 0x7d100800+uint32(tc.marks)) //nolint:gosec // two rows
+			_, _, err := store.SpendAndCreate(ctx, a, height-1, utxostore.WithCreateOnly())
+			require.NoError(t, err)
+
+			tx := nettedSpendOutput(t, a, 0)
+
+			key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), tx.TxIDChainHash()[:])
+			require.NoError(t, err)
+
+			var (
+				writes  int
+				markErr error
+			)
+
+			rec := newNettedRecorder(store)
+			rec.beforeCombined = func(*bt.Tx) {
+				if writes++; writes > tc.marks {
+					return
+				}
+
+				if _, createErr := store.CreateUnfinished(ctx, tx, height); createErr != nil && !errors.Is(createErr, errors.ErrTxExists) {
+					markErr = createErr
+				}
+
+				if putErr := client.Put(nil, key, aerospike.BinMap{fields.Conflicting.String(): true}); putErr != nil {
+					markErr = putErr
+				}
+			}
+
+			results, err := utxostore.DefaultSpendAndCreateMulti(ctx, rec, utxostore.UniformSpendAndCreateMultiWidths(64), []*bt.Tx{tx}, height, utxostore.WithIgnoreLocked(true))
+			require.NoError(t, err)
+			require.NoError(t, markErr)
+
+			if tc.marks == utxostore.MaxMarkedWrites {
+				require.Equal(t, utxostore.MultiTxFailed, results[0].Status)
+				require.ErrorContains(t, results[0].Err, "on each of 3 writes")
+				require.False(t, readRaw(t, client, store, tx.TxIDChainHash()).Exists, "T keeps a record")
+				requireUnspent(t, store, a, 0)
+
+				return
+			}
+
+			require.Equal(t, utxostore.MultiTxCreated, results[0].Status, "%v", results[0].Err)
+			require.Equal(t, tc.marks+1, writes)
+			require.False(t, readRaw(t, client, store, tx.TxIDChainHash()).Creating)
+			requireSpender(t, store, a, 0, tx, 0)
+		})
+	}
+
 	t.Run("a finished conflicting record is left as it is", func(t *testing.T) {
 		_, store := newNettedStore(t)
 		ctx := context.Background()

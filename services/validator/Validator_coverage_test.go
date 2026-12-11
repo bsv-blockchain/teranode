@@ -1592,6 +1592,9 @@ func TestValidator_CreateConflicting_UnfinishedRecordOnAerospike(t *testing.T) {
 		// deletedBeforeRead: another release deletes the marked record between this create and its read.
 		// finished: the record is finished, holding its input, so the delete is no release's.
 		deletedBeforeRead, finished bool
+		// remarks: another list creates the record again and another release marks it before this many
+		// of the validator's rewrites.
+		remarks int
 	}{
 		{name: "a finished double spend holds the input"},
 		{name: "an unfinished double spend holds the input", unfinishedWinner: true},
@@ -1600,6 +1603,8 @@ func TestValidator_CreateConflicting_UnfinishedRecordOnAerospike(t *testing.T) {
 		{name: "a fence stopped after its mark, released and written valid in a block", marked: true},
 		{name: "a fence stopped after its mark, released and written valid outside a block", marked: true, outsideBlock: true},
 		{name: "a fenced record another release deletes before the read is written valid", marked: true, deletedBeforeRead: true},
+		{name: "a fence marked again before the rewrite is released again and written valid", marked: true, remarks: 1},
+		{name: "a fence marked again before every rewrite fails, naming nothing", marked: true, remarks: utxo.MaxMarkedWrites - 1},
 		{name: "a finished record deleted before the read is not written again", finished: true, deletedBeforeRead: true},
 		{name: "a settled record's unfinished child gives back its outside spend", unfinishedChild: true},
 	} {
@@ -1710,13 +1715,50 @@ func TestValidator_CreateConflicting_UnfinishedRecordOnAerospike(t *testing.T) {
 				}}
 			}
 
+			var remarked *remarkStore
+
+			if tc.remarks > 0 {
+				key, keyErr := aerospike.NewKey(db.GetNamespace(), db.GetName(), tx.TxIDChainHash()[:])
+				require.NoError(t, keyErr)
+
+				remarked = &remarkStore{Store: validatorStore, remarks: tc.remarks, mark: func() error {
+					if _, createErr := db.CreateUnfinished(ctx, tx, height); createErr != nil && !errors.Is(createErr, errors.ErrTxExists) {
+						return createErr
+					}
+
+					if putErr := db.GetClient().Put(nil, key, aerospike.BinMap{fields.Conflicting.String(): true}); putErr != nil {
+						return putErr
+					}
+
+					return nil
+				}}
+				validatorStore = remarked
+			}
+
 			v, err := New(ctx, ulogger.TestLogger{}, tSettings, validatorStore, nil, nil, nil, nil, nil)
 			require.NoError(t, err)
 
 			_, err = v.(*Validator).validateInternal(ctx, tx, height, &Options{CreateConflicting: !tc.outsideBlock})
 
+			if remarked != nil {
+				require.NoError(t, remarked.markErr)
+			}
+
 			txSpends, spendsErr := utxo.GetSpends(tx)
 			require.NoError(t, spendsErr)
+
+			if tc.remarks == utxo.MaxMarkedWrites-1 {
+				require.ErrorContains(t, err, "on each of 3 writes")
+
+				_, getErr := db.Get(ctx, tx.TxIDChainHash(), fields.Creating)
+				require.True(t, errors.Is(getErr, errors.ErrTxNotFound), "the transaction keeps a record: %v", getErr)
+
+				resp, spendErr := db.GetSpend(ctx, txSpends[0])
+				require.NoError(t, spendErr)
+				require.Nil(t, resp.SpendingData, "the input is still spent")
+
+				return
+			}
 
 			if tc.finished {
 				require.ErrorContains(t, err, "cannot be answered")
@@ -1803,6 +1845,28 @@ func (s *deleteBeforeReadStore) Get(ctx context.Context, hash *chainhash.Hash, f
 }
 
 func (s *deleteBeforeReadStore) Unwrap() utxo.Store { return s.Store }
+
+// remarkStore marks tx's record again, as another list's create and another release would, before each
+// SpendAndCreate call after the first, up to remarks of them.
+type remarkStore struct {
+	utxo.Store
+
+	calls, remarks int
+	mark           func() error
+	markErr        error
+}
+
+func (s *remarkStore) SpendAndCreate(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts ...utxo.CreateOption) (*meta.Data, []*utxo.Spend, error) {
+	if s.calls++; s.calls > 1 && s.calls <= 1+s.remarks {
+		if err := s.mark(); err != nil {
+			s.markErr = err
+		}
+	}
+
+	return s.Store.SpendAndCreate(ctx, tx, blockHeight, opts...)
+}
+
+func (s *remarkStore) Unwrap() utxo.Store { return s.Store }
 
 // A block transaction spending an output of an unfinished record a stopped list left is refused as
 // a missing parent before any spend, as one whose parent the store does not hold, and writes nothing.
