@@ -532,20 +532,26 @@ type holdingSubtreeProcessor struct {
 	*subtreeprocessor.MockSubtreeProcessor
 	lists    [][]uint64
 	enqueued []chainhash.Hash
-	// roundRunning makes the hold wait as for a dequeue round that never lets go of the round lock
-	roundRunning bool
+	// roundFor makes the hold wait as for a dequeue round that holds the round lock this long
+	roundFor time.Duration
+	// queueFull makes the queue refuse every batch for want of room
+	queueFull bool
+	// undone counts the holds a failed batch took back
+	undone int
 }
 
 const holdPosition = uint64(77)
 
-func (h *holdingSubtreeProcessor) HoldChildrenOfCappedParents(ctx context.Context, wait time.Duration, nodes []subtreepkg.Node, unminedParents [][]uint64) ([]bool, error) {
-	if h.roundRunning {
+func (h *holdingSubtreeProcessor) HoldChildrenOfCappedParents(ctx context.Context, wait time.Duration, nodes []subtreepkg.Node, unminedParents [][]uint64) ([]bool, func(), error) {
+	if h.roundFor > 0 {
 		waitCtx, cancel := context.WithTimeout(ctx, wait)
 		defer cancel()
 
-		<-waitCtx.Done()
-
-		return nil, waitCtx.Err()
+		select {
+		case <-time.After(h.roundFor):
+		case <-waitCtx.Done():
+			return nil, nil, waitCtx.Err()
+		}
 	}
 
 	h.lists = append(h.lists, unminedParents...)
@@ -555,7 +561,7 @@ func (h *holdingSubtreeProcessor) HoldChildrenOfCappedParents(ctx context.Contex
 		held[i] = slices.Contains(list, holdPosition)
 	}
 
-	return held, nil
+	return held, func() { h.undone++ }, nil
 }
 
 // QueueLength, QueueMaxItems and MaxTransactionsInMemory are read by the shed's message.
@@ -566,6 +572,10 @@ func (h *holdingSubtreeProcessor) QueueMaxItems() int64 { return 0 }
 func (h *holdingSubtreeProcessor) MaxTransactionsInMemory() int64 { return 0 }
 
 func (h *holdingSubtreeProcessor) AddBatchBounded(nodes []subtreepkg.Node, _ []*subtreepkg.TxInpoints, _ bool, _ []uint32) subtreeprocessor.Admission {
+	if h.queueFull {
+		return subtreeprocessor.RefusedQueue
+	}
+
 	for _, node := range nodes {
 		h.enqueued = append(h.enqueued, node.Hash)
 	}
@@ -613,7 +623,7 @@ func TestIngestHandlersHoldChildrenOfCappedParents(t *testing.T) {
 
 	// a hold kept waiting by a dequeue round gives up after the queue-full wait, even for a call with
 	// no deadline of its own (a validator's batch), and the call is shed as queue full, retryable
-	holder.roundRunning = true
+	holder.roundFor = time.Hour
 	ba.settings.BlockAssembly.QueueFullWaitTimeout = 20 * time.Millisecond
 	queued := len(holder.enqueued)
 
@@ -642,6 +652,38 @@ func TestIngestHandlersHoldChildrenOfCappedParents(t *testing.T) {
 	_, err = ba.AddTx(cancelled, req(11, []uint64{1}))
 	require.ErrorIs(t, errors.UnwrapGRPC(err), errors.ErrContextCanceled)
 
+	require.Len(t, holder.enqueued, queued)
+	require.Zero(t, holder.undone)
+
+	// a round that lets go within the configured wait is waited for
+	holder.roundFor = 20 * time.Millisecond
+	ba.settings.BlockAssembly.QueueFullWaitTimeout = 10 * time.Second
+
+	_, err = ba.AddTx(context.Background(), req(12, []uint64{holdPosition}))
+	require.NoError(t, err)
+
+	// the hold's wait and the wait for queue room share one budget, and a batch shed after its
+	// holds were recorded takes them back
+	holder.roundFor, holder.queueFull = 300*time.Millisecond, true
+	ba.settings.BlockAssembly.QueueFullWaitTimeout = 400 * time.Millisecond
+
+	start := time.Now()
+	_, err = ba.AddTxBatch(context.Background(), &blockassembly_api.AddTxBatchRequest{TxRequests: []*blockassembly_api.AddTxRequest{
+		req(13, []uint64{holdPosition}), req(14, []uint64{1}),
+	}})
+	requireShed(err)
+	require.Less(t, time.Since(start), 650*time.Millisecond, "one budget, not a wait for the hold and another for room")
+	require.Equal(t, 1, holder.undone)
+
+	holder.roundFor = 0
+	ba.settings.BlockAssembly.QueueFullWaitTimeout = 0
+
+	columnar, err = (&Client{}).convertToColumnarFormat([]*batchItem{{req: req(15, []uint64{holdPosition})}, {req: req(16, nil)}})
+	require.NoError(t, err)
+
+	_, err = ba.AddTxBatchColumnar(context.Background(), columnar)
+	requireShed(err)
+	require.Equal(t, 2, holder.undone)
 	require.Len(t, holder.enqueued, queued)
 }
 

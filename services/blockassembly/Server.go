@@ -1901,19 +1901,8 @@ func (ba *BlockAssembly) AddTx(ctx context.Context, req *blockassembly_api.AddTx
 			unminedParents = [][]uint64{list}
 		}
 
-		if nodes, inpointsList, heights, positions, err = ba.holdChildrenOfCappedParents(ctx, nodes, inpointsList, heights, positions, unminedParents); err != nil {
-			return nil, err
-		} else if len(nodes) == 0 {
-			return &blockassembly_api.AddTxResponse{Ok: true}, nil
-		}
-
-		if err = ba.addTxBatchWithBackpressure(ctx,
-			nodes,
-			inpointsList,
-			req.GetInBlock(),
-			heights,
-			positions,
-		); err != nil {
+		added, err := ba.addTxBatchHoldingCappedChildren(ctx, nodes, inpointsList, req.GetInBlock(), heights, positions, unminedParents)
+		if err != nil {
 			return nil, err
 		}
 
@@ -1921,7 +1910,7 @@ func (ba *BlockAssembly) AddTx(ctx context.Context, req *blockassembly_api.AddTx
 		// and a counter that moved anyway would make the add rate irreconcilable
 		// against queue_shed_total. The handler histogram still measures the shed,
 		// which is the right thing to measure there.
-		prometheusBlockAssemblyAddTxCounter.Inc()
+		prometheusBlockAssemblyAddTxCounter.Add(float64(added))
 	}
 
 	return &blockassembly_api.AddTxResponse{
@@ -2012,7 +2001,11 @@ const queueFullPollInterval = 5 * time.Millisecond
 //
 // The wait is strictly bounded so it can never wedge the validator, whose
 // block-assembly client honours the caller's context (group.Wait(ctx, 0)).
-func (ba *BlockAssembly) addTxBatchWithBackpressure(ctx context.Context, nodes []subtreepkg.Node, txInpoints []*subtreepkg.TxInpoints, inBlock bool, validatedHeights []uint32, positions []uint64) error {
+//
+// waited is the part of blockassembly_queueFullWaitTimeout the call already spent before it came
+// here, waiting for the running cap's hold; the wait for room gets only the rest.
+func (ba *BlockAssembly) addTxBatchWithBackpressure(ctx context.Context, nodes []subtreepkg.Node, txInpoints []*subtreepkg.TxInpoints, inBlock bool, validatedHeights []uint32,
+	positions []uint64, waited time.Duration) error {
 	verdict := ba.blockAssembler.AddPositionedTxBatchBounded(nodes, txInpoints, inBlock, validatedHeights, positions)
 	if verdict == subtreeprocessor.Admitted {
 		return nil
@@ -2024,11 +2017,11 @@ func (ba *BlockAssembly) addTxBatchWithBackpressure(ctx context.Context, nodes [
 		return ba.shedHeld()
 	}
 
-	if ba.settings.BlockAssembly.QueueFullWaitTimeout > 0 {
+	if wait := ba.settings.BlockAssembly.QueueFullWaitTimeout - waited; wait > 0 {
 		ticker := time.NewTicker(queueFullPollInterval)
 		defer ticker.Stop()
 
-		timeout := time.After(ba.settings.BlockAssembly.QueueFullWaitTimeout)
+		timeout := time.After(wait)
 
 		for {
 			select {
@@ -2235,20 +2228,14 @@ func (ba *BlockAssembly) AddTxBatch(ctx context.Context, batch *blockassembly_ap
 			return nil, err
 		}
 
-		var err error
-		if nodes, txInpointsList, validatedHeights, positions, err = ba.holdChildrenOfCappedParents(ctx, nodes, txInpointsList, validatedHeights, positions, unminedParents); err != nil {
-			return nil, err
-		} else if len(nodes) == 0 {
-			return &blockassembly_api.AddTxBatchResponse{Ok: true}, nil
-		}
-
-		if err := ba.addTxBatchWithBackpressure(ctx, nodes, txInpointsList, batch.GetInBlock(), validatedHeights, positions); err != nil {
+		added, err := ba.addTxBatchHoldingCappedChildren(ctx, nodes, txInpointsList, batch.GetInBlock(), validatedHeights, positions, unminedParents)
+		if err != nil {
 			return nil, err
 		}
 
 		// Counted after the enqueue, never before: a shed returns above, so the add
 		// rate stays reconcilable against queue_shed_total.
-		prometheusBlockAssemblyAddTxCounter.Add(float64(len(nodes))) // gosec:nolint
+		prometheusBlockAssemblyAddTxCounter.Add(float64(added))
 	}
 
 	return &blockassembly_api.AddTxBatchResponse{Ok: true}, nil
@@ -2429,21 +2416,15 @@ func (ba *BlockAssembly) AddTxBatchColumnar(ctx context.Context, req *blockassem
 
 	validatedHeights, positions := req.ValidatedHeights, ba.columnarLanePositions(req.GetLanePositions(), txCount)
 
-	var err error
-	if nodes, txInpointsList, validatedHeights, positions, err = ba.holdChildrenOfCappedParents(ctx, nodes, txInpointsList, validatedHeights, positions,
-		columnarUnminedParents(req.GetUnminedParentLanePositions(), req.ParentTxOffsets, txCount)); err != nil {
-		return nil, err
-	} else if len(nodes) == 0 {
-		return &blockassembly_api.AddTxBatchResponse{Ok: true}, nil
-	}
-
-	if err := ba.addTxBatchWithBackpressure(ctx, nodes, txInpointsList, req.GetInBlock(), validatedHeights, positions); err != nil {
+	added, err := ba.addTxBatchHoldingCappedChildren(ctx, nodes, txInpointsList, req.GetInBlock(), validatedHeights, positions,
+		columnarUnminedParents(req.GetUnminedParentLanePositions(), req.ParentTxOffsets, txCount))
+	if err != nil {
 		return nil, err
 	}
 
 	// Counted after the enqueue, never before, as on the other two ingest handlers.
 	// Unreachable on a disabled node, which returns early above.
-	prometheusBlockAssemblyAddTxCounter.Add(float64(len(nodes))) // gosec:nolint
+	prometheusBlockAssemblyAddTxCounter.Add(float64(added))
 
 	return &blockassembly_api.AddTxBatchResponse{Ok: true}, nil
 }
@@ -2464,14 +2445,43 @@ func columnarUnminedParents(column []uint64, parentTxOffsets []uint32, txCount i
 	return lists
 }
 
+// addTxBatchHoldingCappedChildren holds the transactions the running cap keeps out
+// (holdChildrenOfCappedParents), queues the rest (addTxBatchWithBackpressure) and returns how many it
+// queued. The two waits share one blockassembly_queueFullWaitTimeout, so the call is answered within
+// the validator's handoff deadline. A batch that fails after its holds were recorded takes them back:
+// the error goes to every validator in the batch, and each unwinds its transaction.
+func (ba *BlockAssembly) addTxBatchHoldingCappedChildren(ctx context.Context, nodes []subtreepkg.Node, txInpoints []*subtreepkg.TxInpoints, inBlock bool,
+	validatedHeights []uint32, positions []uint64, unminedParents [][]uint64) (int, error) {
+	start := time.Now()
+
+	nodes, txInpoints, validatedHeights, positions, undo, err := ba.holdChildrenOfCappedParents(ctx, nodes, txInpoints, validatedHeights, positions, unminedParents)
+	if err != nil {
+		return 0, err
+	}
+
+	if len(nodes) == 0 {
+		return 0, nil
+	}
+
+	if err = ba.addTxBatchWithBackpressure(ctx, nodes, txInpoints, inBlock, validatedHeights, positions, time.Since(start)); err != nil {
+		undo()
+
+		return 0, err
+	}
+
+	return len(nodes), nil
+}
+
 // holdChildrenOfCappedParents takes out of a batch the transactions the running cap holds because a
 // parent still unmined on the longest chain is over the cap (HoldChildrenOfCappedParents). A list
 // whose length is not its transaction's parent count is ignored. With no lists the batch is returned
 // as it is, which it is at every utxostore_laneMigration setting below strict lane input.
 func (ba *BlockAssembly) holdChildrenOfCappedParents(ctx context.Context, nodes []subtreepkg.Node, txInpoints []*subtreepkg.TxInpoints, validatedHeights []uint32,
-	positions []uint64, unminedParents [][]uint64) ([]subtreepkg.Node, []*subtreepkg.TxInpoints, []uint32, []uint64, error) {
+	positions []uint64, unminedParents [][]uint64) ([]subtreepkg.Node, []*subtreepkg.TxInpoints, []uint32, []uint64, func(), error) {
+	noUndo := func() {}
+
 	if unminedParents == nil || len(unminedParents) != len(nodes) {
-		return nodes, txInpoints, validatedHeights, positions, nil
+		return nodes, txInpoints, validatedHeights, positions, noUndo, nil
 	}
 
 	for i, list := range unminedParents {
@@ -2480,13 +2490,13 @@ func (ba *BlockAssembly) holdChildrenOfCappedParents(ctx context.Context, nodes 
 		}
 	}
 
-	held, err := ba.holdChildren(ctx, nodes, unminedParents)
+	held, undo, err := ba.holdChildren(ctx, nodes, unminedParents)
 	if err != nil {
-		return nil, nil, nil, nil, err
+		return nil, nil, nil, nil, noUndo, err
 	}
 
 	if held == nil {
-		return nodes, txInpoints, validatedHeights, positions, nil
+		return nodes, txInpoints, validatedHeights, positions, undo, nil
 	}
 
 	keptNodes := make([]subtreepkg.Node, 0, len(nodes))
@@ -2519,27 +2529,27 @@ func (ba *BlockAssembly) holdChildrenOfCappedParents(ctx context.Context, nodes 
 		}
 	}
 
-	return keptNodes, keptInpoints, keptHeights, keptPositions, nil
+	return keptNodes, keptInpoints, keptHeights, keptPositions, undo, nil
 }
 
 // holdChildren runs the running cap's hold, which waits while a dequeue round finishes. The wait
 // is bounded by blockassembly_queueFullWaitTimeout, as a wait for queue room is, whatever deadline
 // the caller's context carries (a validator's batch call carries none of its own); past it the
 // batch is shed as queue full, which the validator retries, and nothing is held or enqueued.
-func (ba *BlockAssembly) holdChildren(ctx context.Context, nodes []subtreepkg.Node, unminedParents [][]uint64) ([]bool, error) {
+func (ba *BlockAssembly) holdChildren(ctx context.Context, nodes []subtreepkg.Node, unminedParents [][]uint64) ([]bool, func(), error) {
 	start := time.Now()
 
-	held, err := ba.blockAssembler.subtreeProcessor.HoldChildrenOfCappedParents(ctx, ba.settings.BlockAssembly.QueueFullWaitTimeout, nodes, unminedParents)
+	held, undo, err := ba.blockAssembler.subtreeProcessor.HoldChildrenOfCappedParents(ctx, ba.settings.BlockAssembly.QueueFullWaitTimeout, nodes, unminedParents)
 	if err == nil {
-		return held, nil
+		return held, undo, nil
 	}
 
 	if ctx.Err() != nil {
 		prometheusBlockAssemblyQueueWait.Observe(time.Since(start).Seconds())
-		return nil, ba.contextCancelledDuringIngest(ctx)
+		return nil, nil, ba.contextCancelledDuringIngest(ctx)
 	}
 
-	return nil, ba.shed(start)
+	return nil, nil, ba.shed(start)
 }
 
 // keepsLanePositions reports whether block assembly keeps the lane positions (util/lane) the
