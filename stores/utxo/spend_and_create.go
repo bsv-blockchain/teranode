@@ -366,7 +366,8 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 
 			// The record exists and this call's spends of every input have landed, so the
 			// transaction is whole: a record an above-checkpoint list left unfinished is finished
-			// here, and one that cannot be is not reported as existing.
+			// here, one a settle or a release marked is reported as existing with ErrTxConflicting
+			// inside, and one that cannot be finished is not reported as existing.
 			if reversed, finishErr := finishFoundRecord(ctx, s, tx, blockHeight, options); finishErr != nil {
 				if reversed {
 					return nil, nil, finishErr
@@ -437,6 +438,13 @@ func finishFoundRecord(ctx context.Context, s SequentialStore, tx *bt.Tx, blockH
 	defer cancel()
 
 	if err := w.FinishFoundUnfinished(finishCtx, tx, *txid); err != nil {
+		// A settle or a release marked the record and has not finished. The answer stays ErrTxExists,
+		// carrying ErrTxConflicting, so a list carries the release on and writes tx again
+		// (spendAndCreateFound), as the validator does from its own read (releaseFencedRecord).
+		if errors.Is(err, errors.ErrTxConflicting) {
+			return false, errors.NewTxExistsError("SpendAndCreate: %s exists, marked by a settle or a release that has not finished", txid, err)
+		}
+
 		// A finish that timed out says no more than ErrTxNotFound whether a release deleted the
 		// record meanwhile, so every failure probes for it (ReverseMissing does) before it returns,
 		// under a bound of its own, as the finish may have used all of its own.

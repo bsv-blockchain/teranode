@@ -416,12 +416,23 @@ func (s *Store) readSpenderRecord(ctx context.Context, txid *chainhash.Hash) (sp
 // so every output it holds spent is a claim WriteClaims wrote after its spender's record was created.
 // A settle of that spender gives the claim back itself, so every claim is kept.
 func (s *Store) FinishFoundUnfinished(ctx context.Context, _ *bt.Tx, txid chainhash.Hash) error {
-	// A conflicting record is left for the caller to read: it is settled, or being settled.
-	if errs := s.FinishUnfinished(ctx, []chainhash.Hash{txid}); errs[0] != nil && !errors.Is(errs[0], errors.ErrTxConflicting) {
-		return errs[0]
+	err := s.FinishUnfinished(ctx, []chainhash.Hash{txid})[0]
+	if err == nil || !errors.Is(err, errors.ErrTxConflicting) {
+		return err
 	}
 
-	return nil
+	// FinishUnfinished answers ErrTxConflicting for a finished conflicting record too, which is left as
+	// it is. Only a record still marked by a settle or a release keeps the answer.
+	marked, readErr := s.fenceHeld(ctx, txid)
+	if readErr != nil {
+		return readErr
+	}
+
+	if !marked {
+		return nil
+	}
+
+	return err
 }
 
 // ReportUncheckedReleases implements utxo.UnfinishedListWriter. It counts txids as indeterminate

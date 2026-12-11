@@ -252,8 +252,12 @@ func DefaultSpendAndCreateMulti(ctx context.Context, s SpendAndCreateMultiStore,
 		all[i] = i
 	}
 
+	// Unfinished records outlive the setting and a list with mined-block infos, so a record found
+	// marked is carried on here too (spendAndCreateFound).
+	found, _ := s.(UnfinishedListWriter)
+
 	err = writeLevels(ctx, widths.Level, all, list.ParentsInList, list.TxIDs, results, func(callCtx context.Context, i int) {
-		md, spends, err := s.SpendAndCreate(callCtx, txs[i], blockHeight, items.option(i))
+		md, spends, err := spendAndCreateFound(callCtx, s, found, txs[i], list.TxIDs[i], blockHeight, items.option(i))
 		results[i] = levelResult(md, spends, err)
 	})
 

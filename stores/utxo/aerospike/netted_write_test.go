@@ -70,6 +70,8 @@ type nettedRecorder struct {
 	combinedErr func(tx *bt.Tx) error
 	// releaseErr, when it answers an error for a txid, fails its ReleaseUnfinished call with it.
 	releaseErr func(txid chainhash.Hash) error
+	// unfitting, when set, is a transaction whose record the store answers it cannot write unfinished.
+	unfitting *chainhash.Hash
 	// beforeClaims runs before the claim call, with its arguments.
 	beforeClaims func(ctx context.Context, parents []*bt.Tx, claims [][]utxostore.PrefilledSpend, h uint32, ignoreLocked bool)
 	// beforeReverse runs before each ReverseMissing call, with its context and transaction.
@@ -240,6 +242,14 @@ func (r *nettedRecorder) ReleaseUnfinished(ctx context.Context, tx *bt.Tx, txid 
 	}
 
 	return r.Store.ReleaseUnfinished(ctx, tx, txid, h)
+}
+
+func (r *nettedRecorder) UnfinishedRecordFits(tx *bt.Tx) bool {
+	if r.unfitting != nil && tx.TxIDChainHash().IsEqual(r.unfitting) {
+		return false
+	}
+
+	return r.Store.UnfinishedRecordFits(tx)
 }
 
 func (r *nettedRecorder) FinishFoundUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash.Hash) error {
@@ -3058,6 +3068,113 @@ func failRelease(tx *bt.Tx) func(chainhash.Hash) error {
 
 // On the level path a record the first wave found, and a release deleted before its level, is written
 // again at its level with the list's lane position, so that position is held and not counted burned.
+// A list that finds T's record marked by a release still running carries the release on and writes T
+// again, on each path that writes a found record, so the release's delete cannot leave T's inputs spent
+// by no record.
+func TestNettedListWriteCarriesOnAReleaseItFinds(t *testing.T) {
+	for k, path := range []string{"root", "level", "tail", "plain level"} {
+		t.Run(path, func(t *testing.T) {
+			client, store := newNettedStore(t)
+			ctx := context.Background()
+
+			const height = 1800
+
+			lock := uint32(0x7d100600) + uint32(k)*0x10 //nolint:gosec // four rows
+
+			a, b := nettedOutside(t, lock), nettedOutside(t, lock+1)
+			for _, outside := range []*bt.Tx{a, b} {
+				_, _, err := store.SpendAndCreate(ctx, outside, height-1, utxostore.WithCreateOnly())
+				require.NoError(t, err)
+			}
+
+			// T spends A:0, and on every path but the root also P:0, P being in the list.
+			p := nettedSpendOutput(t, b, 0)
+			p.LockTime = lock + 2
+
+			tx := nettedSpendOutput(t, a, 0)
+			tx.LockTime = lock + 3
+
+			list := []*bt.Tx{tx}
+			if path != "root" {
+				nettedAddInput(t, tx, p, 0)
+				list = []*bt.Tx{p, tx}
+			}
+
+			_, err := store.CreateUnfinished(ctx, tx, height)
+			require.NoError(t, err)
+
+			// Release R of T pauses after its give-back, so the list's spends of T's inputs land after it.
+			var paused atomic.Bool
+
+			pausedAt, proceed, released := make(chan struct{}), make(chan struct{}), make(chan struct{})
+
+			store.SetSettleAfterStepForTest(func(step int) bool {
+				if step == 3 && paused.CompareAndSwap(false, true) {
+					close(pausedAt)
+					<-proceed
+				}
+
+				return false
+			})
+			t.Cleanup(func() { store.SetSettleAfterStepForTest(nil) })
+
+			go func() {
+				defer close(released)
+
+				_, _ = utxostore.ReleaseRefusedUnfinished(ctx, store, tx, height)
+			}()
+
+			<-pausedAt
+			require.ErrorIs(t, store.FinishFoundUnfinished(ctx, tx, *tx.TxIDChainHash()), errors.ErrTxConflicting)
+
+			rec := newNettedRecorder(store)
+			opts := []utxostore.CreateOption{utxostore.WithIgnoreLocked(true)}
+
+			switch path {
+			case "tail":
+				rec.unfitting = tx.TxIDChainHash()
+			case "plain level":
+				opts = append(opts, utxostore.WithMinedBlockInfo(utxostore.MinedBlockInfo{BlockID: 7, BlockHeight: height, OnLongestChain: true}))
+			}
+
+			results, err := utxostore.DefaultSpendAndCreateMulti(ctx, rec, utxostore.UniformSpendAndCreateMultiWidths(64), list, height, opts...)
+			require.NoError(t, err)
+
+			last := results[len(results)-1]
+			require.Equal(t, utxostore.MultiTxCreated, last.Status, "%v", last.Err)
+
+			// R carries on to its delete, which finds T finished and leaves it.
+			close(proceed)
+			<-released
+
+			data := &meta.Data{}
+			require.NoError(t, store.GetMeta(ctx, tx.TxIDChainHash(), data), "T has no record")
+			require.False(t, data.Conflicting)
+			require.False(t, readRaw(t, client, store, tx.TxIDChainHash()).Creating)
+			requireSpender(t, store, a, 0, tx, 0)
+
+			if path != "root" {
+				requireSpender(t, store, p, 0, tx, 1)
+			}
+		})
+	}
+
+	t.Run("a finished conflicting record is left as it is", func(t *testing.T) {
+		_, store := newNettedStore(t)
+		ctx := context.Background()
+
+		tx := nettedSpendOutput(t, nettedOutside(t, 0x7d100700), 0)
+
+		_, err := store.CreateUnfinished(ctx, tx, 1800)
+		require.NoError(t, err)
+
+		settled, err := utxostore.SettleRefusedUnfinished(ctx, store, tx, 1800)
+		require.NoError(t, err)
+		require.True(t, settled)
+		require.NoError(t, store.FinishFoundUnfinished(ctx, tx, *tx.TxIDChainHash()))
+	})
+}
+
 func TestNettedLevelPathHoldsTheLanePositionOfARecreatedRecord(t *testing.T) {
 	_, store := newNettedStore(t, func(s *settings.Settings) { s.UtxoStore.LaneMigration = settings.LaneMigrationShadow })
 	ctx := context.Background()

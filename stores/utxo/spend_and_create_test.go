@@ -180,6 +180,7 @@ func TestSequentialSpendAndCreate(t *testing.T) {
 		wantSpends, wantReverse, wantReport bool
 	}{
 		{name: "a found record finished answers that the transaction exists", want: errors.ErrTxExists, wantSpends: true},
+		{name: "a found record a settle or a release marked answers that it exists, conflicting", finishErr: errors.NewTxConflictingError("marked"), want: errors.ErrTxConflicting, wantSpends: true},
 		{name: "a failed finish of a record still there is returned with the spends", finishErr: errors.NewStorageError("finish failed"), want: errors.ErrProcessing, wantSpends: true, wantReverse: true},
 		{name: "a timed-out finish of a record a release deleted has the spends given back", finishErr: errors.NewStorageError("finish timed out"), reversed: true, want: errors.ErrProcessing, wantReverse: true},
 		{name: "a finish that uses up its time leaves the probe time of its own", finishWaits: true, reversed: true, want: errors.ErrProcessing, wantReverse: true},
@@ -199,6 +200,10 @@ func TestSequentialSpendAndCreate(t *testing.T) {
 
 			_, spends, err := SequentialSpendAndCreate(callerCtx, logger, u, tx, 100)
 			require.ErrorIs(t, err, tc.want)
+
+			if errors.Is(tc.finishErr, errors.ErrTxConflicting) {
+				require.ErrorIs(t, err, errors.ErrTxExists)
+			}
 			require.NoError(t, u.finishCtxErr, "the finish ran under the caller's ended context")
 			require.NoError(t, u.reverseCtxErr, "the probe ran under an ended context")
 			require.LessOrEqual(t, u.finishBudget, 50*time.Millisecond, "the finish runs under the store's rollback bound")

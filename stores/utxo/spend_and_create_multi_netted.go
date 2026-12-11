@@ -63,6 +63,7 @@ type UnfinishedListWriter interface {
 	ReportUncheckedReleases(txids []chainhash.Hash)
 	// FinishFoundUnfinished finishes tx's record when it is one CreateUnfinished left unfinished and
 	// was not written by the caller, keeping every claim it holds. Any other record is left as it is.
+	// One a settle or a release marked conflicting and left unfinished answers ErrTxConflicting.
 	FinishFoundUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash.Hash) error
 	// SettleUnfinished settles tx's unfinished record as conflicting, as main creates a block's
 	// double spend: it marks the record conflicting while it is still unfinished, reverses every
@@ -243,7 +244,7 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 
 	notStarted := runDetachedWave(ctx, bound, widths.Create, first, func(callCtx context.Context, i int) {
 		if role[i] == nettedRoot {
-			md, spends, err := s.SpendAndCreate(callCtx, txs[i], blockHeight, lanes.options(i, items.option(i), requireParentOutputs)...)
+			md, spends, err := spendAndCreateFound(callCtx, s, w, txs[i], txids[i], blockHeight, lanes.options(i, items.option(i), requireParentOutputs)...)
 			lanes.created(i, err == nil)
 			results[i] = levelResult(md, spends, err)
 
@@ -290,8 +291,14 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 		err = writeLevels(ctx, widths.Level, members, parentsInList, txids, results, func(callCtx context.Context, i int) {
 			// Every input: a parent in the list was finished at its own level, so its outputs are
 			// spent like any other. A record found existing once the spends land, unfinished or not,
-			// is finished by SpendAndCreate itself.
-			md, spends, err := s.SpendAndCreate(callCtx, txs[i], blockHeight, lanes.options(i, items.option(i), requireParentOutputs)...)
+			// is finished by SpendAndCreate itself. A record this call created that a settle marked is
+			// answered below, not released.
+			found := w
+			if createdUnfinished[i] {
+				found = nil
+			}
+
+			md, spends, err := spendAndCreateFound(callCtx, s, found, txs[i], txids[i], blockHeight, lanes.options(i, items.option(i), requireParentOutputs)...)
 			// A record released since the first wave is created again here, with the list's position.
 			lanes.created(i, err == nil)
 
@@ -543,7 +550,7 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 	}
 
 	err = writeLevels(ctx, widths.Level, tail, parentsInList, txids, results, func(callCtx context.Context, i int) {
-		md, spends, err := s.SpendAndCreate(callCtx, txs[i], blockHeight, lanes.options(i, items.option(i))...)
+		md, spends, err := spendAndCreateFound(callCtx, s, w, txs[i], txids[i], blockHeight, lanes.options(i, items.option(i))...)
 		lanes.created(i, err == nil)
 		results[i] = levelResult(md, spends, err)
 	})
@@ -828,6 +835,34 @@ func anyInput(inputs []bool) bool {
 	}
 
 	return false
+}
+
+// spendAndCreateFound is a list's combined SpendAndCreate of a transaction whose record the list did
+// not create. When the create finds a record a settle or a release marked and has not finished (an
+// ErrTxExists carrying ErrTxConflicting), it carries the release on and writes tx again, as the
+// validator does (releaseFencedRecord): a release that deletes the record after this call's spends
+// landed would otherwise leave them naming no record. A record another kind of create holds
+// (ErrTxCreating), or one another writer finished first, keeps the first answer. A nil w makes it a
+// plain SpendAndCreate.
+func spendAndCreateFound(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedListWriter, tx *bt.Tx, txid chainhash.Hash,
+	blockHeight uint32, opts ...CreateOption) (*meta.Data, []*Spend, error) {
+	md, spends, err := s.SpendAndCreate(ctx, tx, blockHeight, opts...)
+	if w == nil || !errors.Is(err, errors.ErrTxExists) || !errors.Is(err, errors.ErrTxConflicting) {
+		return md, spends, err
+	}
+
+	released, releaseErr := w.ReleaseUnfinished(ctx, tx, txid, blockHeight)
+
+	switch {
+	case errors.Is(releaseErr, errors.ErrTxCreating), releaseErr == nil && !released:
+		return md, spends, err
+	case releaseErr != nil:
+		w.ReportUncheckedReleases([]chainhash.Hash{txid})
+
+		return nil, spends, errors.NewProcessingError("SpendAndCreateMulti: carrying on the release of %s, which a settle or a release marked, failed", txid, releaseErr)
+	}
+
+	return s.SpendAndCreate(ctx, tx, blockHeight, opts...)
 }
 
 // levelResult is one combined SpendAndCreate's answer as a list result.
