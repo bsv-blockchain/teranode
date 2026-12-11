@@ -6532,7 +6532,7 @@ func TestFetchAndStoreSubtreeAndSubtreeData_EveryPeerAnswersNotFound(t *testing.
 		{name: "the only peer answers 404", noAlternatives: true, wantGone: true, wantPeers: 1, wantCharged: []string{primaryID}},
 		{name: "one peer fails another way", altStatus: http.StatusInternalServerError, wantCharged: []string{primaryID, altID.String()}},
 		{name: "the peer lookup fails", lookupFails: true, wantCharged: []string{primaryID}},
-		{name: "our own cancellation after a 404", altStatus: http.StatusInternalServerError, cancelAfter404: true, wantUncharged: []string{primaryID}},
+		{name: "our own cancellation after a 404", altStatus: http.StatusInternalServerError, cancelAfter404: true, wantUncharged: []string{primaryID, altID.String()}},
 		{name: "every peer answers 404 for the data of a list we hold", listStored: true, wantGone: true, wantPeers: 2, wantUncharged: []string{primaryID, altID.String()}},
 		{name: "the cache-bypass retry answers 404", altStatus: http.StatusNotFound, bypassThen404: true, wantGone: true, wantPeers: 2, wantUncharged: []string{primaryID, altID.String()}},
 	} {

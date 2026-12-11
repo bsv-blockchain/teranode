@@ -1352,7 +1352,7 @@ func (u *Server) tryPeerForSubtree(ctx context.Context, block *model.Block, subt
 		// (context cancellation, storage) is ours, not the peer's. A 404 is charged by
 		// fetchAndStoreSubtreeAndSubtreeData, which knows whether every peer answered one.
 		if !isPeerNotFound(err) {
-			u.recordCatchupPeerFailure(peerID, err)
+			u.chargeSubtreePeerUnlessCancelled(ctx, peerID, err)
 		}
 
 		return err
@@ -1362,10 +1362,21 @@ func (u *Server) tryPeerForSubtree(ctx context.Context, block *model.Block, subt
 
 	bypassErr := u.fetchSubtreeAndDataFromPeer(ctx, block, subtreeHash, peerID, baseURL, true, freshness)
 	if bypassErr != nil && !isPeerNotFound(bypassErr) {
-		u.recordCatchupPeerFailure(peerID, bypassErr)
+		u.chargeSubtreePeerUnlessCancelled(ctx, peerID, bypassErr)
 	}
 
 	return bypassErr
+}
+
+// chargeSubtreePeerUnlessCancelled charges peerID for a failed subtree fetch unless ctx is done. A
+// sibling subtree's failure ends the fetch group, and the HTTP helper reports that cancellation as a
+// network timeout, which is ours and not the peer's.
+func (u *Server) chargeSubtreePeerUnlessCancelled(ctx context.Context, peerID string, err error) {
+	if ctx.Err() != nil {
+		return
+	}
+
+	u.recordCatchupPeerFailure(peerID, err)
 }
 
 // fetchAndStoreSubtreeAndSubtreeData fetches both subtree and subtreeData for a single subtree hash
