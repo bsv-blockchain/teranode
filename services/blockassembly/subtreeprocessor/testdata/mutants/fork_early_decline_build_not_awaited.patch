@@ -1,15 +1,16 @@
 diff --git a/services/blockassembly/subtreeprocessor/reorg_fast_path.go b/services/blockassembly/subtreeprocessor/reorg_fast_path.go
-index 1fb3925b5..2a123aceb 100644
+index 98f76ae0b..449a21299 100644
 --- a/services/blockassembly/subtreeprocessor/reorg_fast_path.go
 +++ b/services/blockassembly/subtreeprocessor/reorg_fast_path.go
-@@ -101,10 +101,6 @@ func (stp *SubtreeProcessor) reorgInPlace(ctx context.Context, moveBackBlocks, m
+@@ -101,11 +101,6 @@ func (stp *SubtreeProcessor) reorgInPlace(ctx context.Context, moveBackBlocks, m
  		// decline before the take too
  		stp.releaseForkPrepared()
  
 -		if reason != "retired_build_running" { // that wait has just timed out
--			_, _ = stp.retiredForkBytesWithin(reorgGCCycles(), nil)
+-			if _, err := stp.retiredForkBytesWithin(reorgGCCycles(), nil); err != nil {
+-				stp.logger.Warnf("[reorgInPlace] a discarded set's build is still running after declining for %s: %v", reason, err)
+-			}
 -		}
--
+ 
  		stp.declineFastPath(reason)
  
- 		return nil, nil

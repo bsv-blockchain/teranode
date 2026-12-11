@@ -1,5 +1,5 @@
 diff --git a/services/blockassembly/subtreeprocessor/reorg_fast_path.go b/services/blockassembly/subtreeprocessor/reorg_fast_path.go
-index 1fb3925b5..ab510a43a 100644
+index 98f76ae0b..dad8b3324 100644
 --- a/services/blockassembly/subtreeprocessor/reorg_fast_path.go
 +++ b/services/blockassembly/subtreeprocessor/reorg_fast_path.go
 @@ -101,7 +101,7 @@ func (stp *SubtreeProcessor) reorgInPlace(ctx context.Context, moveBackBlocks, m
@@ -8,6 +8,6 @@ index 1fb3925b5..ab510a43a 100644
  
 -		if reason != "retired_build_running" { // that wait has just timed out
 +		if true { // mutant: waits again after the take timed out
- 			_, _ = stp.retiredForkBytesWithin(reorgGCCycles(), nil)
- 		}
- 
+ 			if _, err := stp.retiredForkBytesWithin(reorgGCCycles(), nil); err != nil {
+ 				stp.logger.Warnf("[reorgInPlace] a discarded set's build is still running after declining for %s: %v", reason, err)
+ 			}
