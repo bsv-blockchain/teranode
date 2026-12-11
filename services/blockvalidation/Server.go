@@ -201,9 +201,9 @@ type Server struct {
 	// to ensure chain-extending blocks are processed before fork blocks
 	blockPriorityQueue *BlockPriorityQueue
 
-	// queuedKeepRunning is set while a queued block's subtree files are being kept, so only one
-	// keep runs at a time (keepQueuedBlockSubtrees).
-	queuedKeepRunning atomic.Bool
+	// queuedKeepSlotWeighted lets one queued block's keep run at a time; queuedKeepSlot creates it.
+	queuedKeepSlotWeighted *semaphore.Weighted
+	queuedKeepSlotOnce     sync.Once
 
 	// blockClassifier determines the priority of blocks for processing
 	blockClassifier *BlockClassifier
@@ -3930,8 +3930,8 @@ func (u *Server) queueFetchedBlock(ctx context.Context, blockFound processBlockF
 		}
 	}
 
-	// Add to priority queue. Another announcer's copy of a queued block only adds a source, and
-	// that entry's files are already kept.
+	// Add to priority queue. Another announcer's copy of a queued block only adds a source and
+	// starts no second keep.
 	added := u.blockPriorityQueue.Add(blockFound, priority, block.Height)
 
 	u.logger.Infof("[queueFetchedBlock] Added block %s with priority %d at height %d", blockFound.hash.String(), priority, block.Height)

@@ -3,6 +3,7 @@ package blockvalidation
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/model"
@@ -10,6 +11,7 @@ import (
 	"github.com/bsv-blockchain/teranode/services/blockvalidation/catchup"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/semaphore"
 )
 
 // A subtree's files are stamped, when they arrive, with the node's own tip plus retention, and the
@@ -19,6 +21,10 @@ import (
 
 // queuedSubtreeKeepConcurrency is how many of a queued block's subtrees are kept at once.
 const queuedSubtreeKeepConcurrency = 32
+
+// queuedKeepWait is how long a queued block waits for another block's keep to finish before it
+// gives up its own keep.
+var queuedKeepWait = 5 * time.Second
 
 // queuedSubtreeFileTypes are the subtree store files, written with a delete-at height, that a
 // block's validation and its mined marking can read.
@@ -41,24 +47,30 @@ func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block
 	}
 
 	// The announcement path checks only the header's hash, so a header that misses the network's
-	// proof-of-work limit or its own target gets no keep. One that passes costs difficulty 1.
+	// proof-of-work limit or its own target gets no keep. One that passes costs that limit:
+	// difficulty 1 on mainnet and testnet, about two hashes on STN and regtest.
 	if err := catchup.ValidateHeaderProofOfWork(block.Header, u.settings.ChainCfgParams); err != nil {
 		u.logger.Warnf("[keepQueuedBlockSubtrees][%s] did not keep the queued block's subtree files: %v", block.Hash().String(), err)
 
 		return
 	}
 
-	// One keep runs at a time, so forged blocks hold at most one announcement worker and its
-	// file-store write permits. A block queued while another keep runs keeps its arrival height.
-	if !u.queuedKeepRunning.CompareAndSwap(false, true) {
-		u.logger.Warnf("[keepQueuedBlockSubtrees][%s] did not keep the queued block's subtree files: another queued block's keep is running", block.Hash().String())
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), keepSubtreeFilesTimeout)
+	defer cancel()
+
+	// One keep runs at a time, so forged blocks hold at most one keep's file-store write permits.
+	// A block waits up to queuedKeepWait for another block's keep, then keeps its arrival height.
+	waitCtx, waitCancel := context.WithTimeout(ctx, queuedKeepWait)
+	err := u.queuedKeepSlot().Acquire(waitCtx, 1)
+
+	waitCancel()
+
+	if err != nil {
+		u.logger.Warnf("[keepQueuedBlockSubtrees][%s] did not keep the queued block's subtree files: another queued block's keep ran past %s", block.Hash().String(), queuedKeepWait)
 
 		return
 	}
-	defer u.queuedKeepRunning.Store(false)
-
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), keepSubtreeFilesTimeout)
-	defer cancel()
+	defer u.queuedKeepSlot().Release(1)
 
 	// The queue is read before the tip: a block that leaves the queue in between is with a worker or
 	// already raised the tip, so neither read can miss it.
@@ -80,7 +92,8 @@ func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block
 		group   errgroup.Group
 	)
 
-	// Subtrees are kept side by side, so a block with many subtrees fits in the deadline.
+	// Subtrees are kept side by side to shorten the keep; the deadline can still leave a large
+	// block's later subtrees unkept.
 	group.SetLimit(queuedSubtreeKeepConcurrency)
 
 	// The subtree list is the peer's until validation, so a hash it repeats is kept once, and the
@@ -148,4 +161,13 @@ func (u *Server) queuedKeepHeight(bestHeight uint32, queued int) uint32 {
 	}
 
 	return uint32(height) // #nosec G115 -- capped to the uint32 range above
+}
+
+// queuedKeepSlot is the one slot a queued block's keep holds while it runs.
+func (u *Server) queuedKeepSlot() *semaphore.Weighted {
+	u.queuedKeepSlotOnce.Do(func() {
+		u.queuedKeepSlotWeighted = semaphore.NewWeighted(1)
+	})
+
+	return u.queuedKeepSlotWeighted
 }

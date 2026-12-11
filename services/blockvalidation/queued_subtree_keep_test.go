@@ -4,6 +4,7 @@ import (
 	"context"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
@@ -49,10 +50,12 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		queueDrainsDuringRead bool
 		// headerMissesTarget serves a header whose hash misses its own target.
 		headerMissesTarget bool
-		// anotherKeepRunning has another queued block's keep running when this block is queued.
-		anotherKeepRunning bool
-		permanent          bool
-		wantDAH            uint32
+		// anotherKeepHolds has another queued block's keep hold the slot when this block is queued,
+		// and anotherKeepEnds has it end shortly after.
+		anotherKeepHolds bool
+		anotherKeepEnds  bool
+		permanent        bool
+		wantDAH          uint32
 	}{
 		{name: "files stored before the block is queued", claimedHeight: blockHeight, wantDAH: reachDAH},
 		{name: "a failed best-height read keeps the arrival height", claimedHeight: blockHeight, bestHeightFails: true, wantDAH: arrivalDAH},
@@ -63,7 +66,8 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		{name: "a claimed height below the true one is not trusted", claimedHeight: 1, wantDAH: reachDAH},
 		{name: "a claimed height past what the queue can hold is not trusted", claimedHeight: 1_000_000, wantDAH: reachDAH},
 		{name: "a header that misses its target keeps the arrival height", claimedHeight: blockHeight, headerMissesTarget: true, wantDAH: arrivalDAH},
-		{name: "a block queued while another keep runs keeps the arrival height", claimedHeight: blockHeight, anotherKeepRunning: true, wantDAH: arrivalDAH},
+		{name: "a block queued while another keep runs waits for it", claimedHeight: blockHeight, anotherKeepHolds: true, anotherKeepEnds: true, wantDAH: reachDAH},
+		{name: "a block whose wait for another keep runs out keeps the arrival height", claimedHeight: blockHeight, anotherKeepHolds: true, wantDAH: arrivalDAH},
 		{name: "a permanent file stays permanent", claimedHeight: blockHeight, permanent: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -132,13 +136,23 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 				s.blockPriorityQueue.Add(processBlockFound{hash: &ahead, baseURL: waitTestPeer}, PriorityChainExtending, height)
 			}
 
-			if tt.anotherKeepRunning {
-				s.queuedKeepRunning.Store(true)
+			if tt.anotherKeepHolds {
+				require.True(t, s.queuedKeepSlot().TryAcquire(1))
+
+				if tt.anotherKeepEnds {
+					time.AfterFunc(100*time.Millisecond, func() { s.queuedKeepSlot().Release(1) })
+				} else {
+					wait := queuedKeepWait
+					queuedKeepWait = 20 * time.Millisecond
+					t.Cleanup(func() { queuedKeepWait = wait })
+				}
 			}
 
 			s.queueFetchedBlock(ctx, processBlockFound{hash: block.Hash(), baseURL: waitTestPeer}, block)
 			require.True(t, s.blockPriorityQueue.Contains(*block.Hash()), "setup: the block must be queued")
-			require.Equal(t, tt.anotherKeepRunning, s.queuedKeepRunning.Load(), "a keep frees its slot when it ends, and leaves another keep's slot alone")
+
+			stillHeld := tt.anotherKeepHolds && !tt.anotherKeepEnds
+			require.Equal(t, !stillHeld, s.queuedKeepSlot().TryAcquire(1), "a keep frees its slot when it ends, and leaves another keep's slot alone")
 
 			if tt.storeFails {
 				require.Equal(t, int32(len(queuedSubtreeFileTypes)), setDAHCalls.Load(), "a subtree the peer lists twice is kept once")
