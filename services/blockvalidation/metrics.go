@@ -445,12 +445,12 @@ func _initPrometheusMetrics() {
 			Namespace: "teranode",
 			Subsystem: "blockvalidation",
 			Name:      "queued_subtree_keeps_total",
-			Help:      "Queued blocks whose subtree files the node tried to keep until the block's height plus retention, by result: kept, not_checked (the header failed its check: its difficulty, target or timestamp, a parent neither stored nor checked, no more chain work than the best block, or a failed read or the 5 s check deadline), no_slot (another keep held the slot too long), deadline (stopped before every subtree) or store_failure. A block the node does not keep can lose its subtree files to the pruner before it is validated.",
+			Help:      "Queued blocks whose subtree files the node tried to keep until the block's height plus retention, by result: kept, not_checked (the header failed its check: its difficulty, target or timestamp, a parent neither stored nor checked, no more chain work than the best block, or a failed read or the 5 s check deadline), no_slot (another keep held the slot too long), deadline (stopped before every subtree), store_failure or absent (a listed subtree had none of its files in the store yet; files that arrive later keep their arrival height). A block the node does not keep can lose its subtree files to the pruner before it is validated.",
 		},
 		[]string{"result"},
 	)
 
-	for _, result := range []string{queuedKeepResultKept, queuedKeepResultNotChecked, queuedKeepResultNoSlot, queuedKeepResultDeadline, queuedKeepResultStoreFailure} {
+	for _, result := range []string{queuedKeepResultKept, queuedKeepResultNotChecked, queuedKeepResultNoSlot, queuedKeepResultDeadline, queuedKeepResultStoreFailure, queuedKeepResultAbsent} {
 		prometheusBlockValidationQueuedKeeps.WithLabelValues(result)
 	}
 

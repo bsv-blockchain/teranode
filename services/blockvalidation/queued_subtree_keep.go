@@ -22,8 +22,9 @@ import (
 // A subtree's files are stamped, when they arrive, with the node's own tip plus retention, and the
 // pruner deletes them a safety window after that. A node further behind than the two together
 // deletes a subtree before it reaches the block that holds it. So queueing a block moves its
-// subtree files' deletion to the block's own height plus retention, once its header carries the
-// difficulty its position in the chain requires.
+// subtree files' deletion to the block's own height plus retention, once its header passes
+// checkedQueuedBlockHeight: the difficulty its position requires, a timestamp at most two hours
+// ahead, and more chain work than the best block.
 
 // queuedSubtreeKeepConcurrency is how many of a queued block's subtrees are kept at once.
 const queuedSubtreeKeepConcurrency = 32
@@ -39,6 +40,7 @@ const (
 	queuedKeepResultNoSlot       = "no_slot"
 	queuedKeepResultDeadline     = "deadline"
 	queuedKeepResultStoreFailure = "store_failure"
+	queuedKeepResultAbsent       = "absent"
 )
 
 // queuedKeepTimeout bounds checking a queued block's header, and, separately, keeping its subtree
@@ -111,6 +113,7 @@ func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block
 	var (
 		mu      sync.Mutex
 		failed  int
+		absent  int
 		lastErr error
 		group   errgroup.Group
 	)
@@ -149,13 +152,27 @@ func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block
 				mu.Unlock()
 			}, "[keepQueuedBlockSubtrees][%s] subtree %s", block.Hash().String(), subtreeHash.String())
 
+			missing := 0
+
 			for _, fileType := range queuedSubtreeFileTypes {
-				if setErr := u.subtreeStore.SetDAH(ctx, subtreeHash[:], fileType, dah, options.WithExtendOnly()); setErr != nil && !subtreeAbsent(setErr) {
+				setErr := u.subtreeStore.SetDAH(ctx, subtreeHash[:], fileType, dah, options.WithExtendOnly())
+
+				switch {
+				case setErr == nil:
+				case subtreeAbsent(setErr):
+					missing++
+				default:
 					mu.Lock()
 					failed++
 					lastErr = setErr
 					mu.Unlock()
 				}
+			}
+
+			if missing == len(queuedSubtreeFileTypes) {
+				mu.Lock()
+				absent++
+				mu.Unlock()
 			}
 
 			return nil
@@ -172,6 +189,11 @@ func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block
 		u.logger.Warnf("[keepQueuedBlockSubtrees][%s] failed %d times to keep the queued block's subtree files until height %d, the last with: %v", block.Hash().String(), failed, dah, lastErr)
 	}
 
+	// A subtree file that arrives after the keep keeps its arrival height.
+	if absent > 0 {
+		u.logger.Warnf("[keepQueuedBlockSubtrees][%s] %d subtrees had none of their files in the store to keep until height %d", block.Hash().String(), absent, dah)
+	}
+
 	result := queuedKeepResultKept
 
 	switch {
@@ -179,15 +201,17 @@ func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block
 		result = queuedKeepResultDeadline
 	case failed > 0:
 		result = queuedKeepResultStoreFailure
+	case absent > 0:
+		result = queuedKeepResultAbsent
 	}
 
 	prometheusBlockValidationQueuedKeeps.WithLabelValues(result).Inc()
 }
 
-// checkedQueuedBlockHeight checks a queued block's header as full validation checks its
-// difficulty, and returns its height. The parent must be stored or a queued block that passed this
-// check, so the height follows from a chain of headers that each carry the work their position
-// requires. A checked header is remembered for its children.
+// checkedQueuedBlockHeight checks a queued block's header and returns its height. The header must
+// meet its target, be at most two hours ahead, carry the difficulty full validation requires at its
+// position, and give its chain more work than the best block. The parent must be stored or a queued
+// block that passed this check. A checked header is remembered for its children.
 func (u *Server) checkedQueuedBlockHeight(ctx context.Context, header *model.BlockHeader) (uint32, error) {
 	if err := catchup.ValidateHeaderProofOfWork(header, u.settings.ChainCfgParams); err != nil {
 		return 0, err
@@ -273,12 +297,13 @@ func (u *Server) queuedKeepChecked() *checkedHeaders {
 	return u.queuedKeepCheckedHeaders
 }
 
-// checkedHeaders holds up to max headers, dropping the oldest first.
+// checkedHeaders holds up to max headers. When full it drops the lowest, so headers below the queue
+// go before the queued ancestors a difficulty calculation reads, and it does not add a header lower
+// than every one it holds.
 type checkedHeaders struct {
 	mu      sync.Mutex
 	max     int
 	headers map[chainhash.Hash]*blockchain.BranchHeader
-	order   []chainhash.Hash
 }
 
 func newCheckedHeaders(maxHeaders int) *checkedHeaders {
@@ -303,11 +328,25 @@ func (c *checkedHeaders) add(header *blockchain.BranchHeader) {
 		return
 	}
 
-	if len(c.order) >= c.max {
-		delete(c.headers, c.order[0])
-		c.order = c.order[1:]
+	if len(c.headers) >= c.max {
+		var (
+			lowest       chainhash.Hash
+			lowestHeight uint32
+			seen         bool
+		)
+
+		for held, heldHeader := range c.headers {
+			if !seen || heldHeader.Height < lowestHeight {
+				lowest, lowestHeight, seen = held, heldHeader.Height, true
+			}
+		}
+
+		if header.Height < lowestHeight {
+			return
+		}
+
+		delete(c.headers, lowest)
 	}
 
 	c.headers[hash] = header
-	c.order = append(c.order, hash)
 }

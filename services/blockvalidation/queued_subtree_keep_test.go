@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-chaincfg"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
@@ -19,6 +20,8 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
+	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
@@ -80,7 +83,11 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		storeHoldsPastDeadline bool
 		// storePanics panics in every extension.
 		storePanics bool
-		permanent   bool
+		// subtreeMissing lists a second subtree with none of its files in the store, and
+		// subtreePartial one with only its subtree file, stored without a delete-at height.
+		subtreeMissing bool
+		subtreePartial bool
+		permanent      bool
 		// kept expects the block's height plus retention; otherwise the arrival height stays.
 		kept bool
 	}{
@@ -100,6 +107,8 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		{name: "a second announcement of a queued block starts no second keep", announcedAgain: true, kept: true},
 		{name: "a keep stops at its deadline", storeHoldsPastDeadline: true},
 		{name: "a panicking extension keeps the arrival height", storePanics: true},
+		{name: "a subtree with no files in the store is counted absent", subtreeMissing: true, kept: true},
+		{name: "a subtree with some of its files in the store is counted kept", subtreePartial: true, kept: true},
 		{name: "a permanent file stays permanent", permanent: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -209,6 +218,17 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 				block.Height = *tt.claimedHeight
 			}
 
+			if tt.subtreeMissing {
+				missing := chainhash.HashH([]byte("a subtree not stored yet"))
+				block.Subtrees = append(block.Subtrees, &missing)
+			}
+
+			if tt.subtreePartial {
+				partial := chainhash.HashH([]byte("a subtree with only its subtree file"))
+				require.NoError(t, fileStore.Set(ctx, partial[:], fileformat.FileTypeSubtree, []byte("subtree file")))
+				block.Subtrees = append(block.Subtrees, &partial)
+			}
+
 			if tt.storeHoldsPastDeadline {
 				for i := 0; i < 2*queuedSubtreeKeepConcurrency; i++ {
 					other := chainhash.HashH([]byte{byte(i), 'k'})
@@ -241,7 +261,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 			}
 
 			counted := map[string]float64{}
-			for _, result := range []string{queuedKeepResultKept, queuedKeepResultNotChecked, queuedKeepResultNoSlot, queuedKeepResultDeadline, queuedKeepResultStoreFailure} {
+			for _, result := range []string{queuedKeepResultKept, queuedKeepResultNotChecked, queuedKeepResultNoSlot, queuedKeepResultDeadline, queuedKeepResultStoreFailure, queuedKeepResultAbsent} {
 				counted[result] = testutil.ToFloat64(prometheusBlockValidationQueuedKeeps.WithLabelValues(result))
 			}
 
@@ -276,6 +296,8 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 				wantResult = queuedKeepResultDeadline
 			case tt.storeFails || tt.storePanics:
 				wantResult = queuedKeepResultStoreFailure
+			case tt.subtreeMissing:
+				wantResult = queuedKeepResultAbsent
 			}
 
 			for result, before := range counted {
@@ -351,25 +373,54 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		require.Equal(t, ^uint32(0), s.queuedKeepHeight(^uint32(0)))
 	})
 
-	t.Run("checked headers drop the oldest past their bound", func(t *testing.T) {
+	t.Run("checked headers drop the lowest past their bound", func(t *testing.T) {
 		checked := newCheckedHeaders(2)
-		first := &model.BlockHeader{Version: 1, HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{}}
-		second := &model.BlockHeader{Version: 2, HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{}}
-		third := &model.BlockHeader{Version: 3, HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{}}
+		header := func(version int32) *model.BlockHeader {
+			return &model.BlockHeader{Version: uint32(version), HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{}} //nolint:gosec // a small test version
+		}
+		at10, at5, at20, at1 := header(1), header(2), header(3), header(4)
 
-		for _, header := range []*model.BlockHeader{first, second, second, third} {
-			checked.add(&blockchain.BranchHeader{Header: header})
+		// Added out of height order, so dropping the oldest would drop the block at 10.
+		for _, added := range []*blockchain.BranchHeader{{Header: at10, Height: 10}, {Header: at5, Height: 5}, {Header: at5, Height: 5}, {Header: at20, Height: 20}, {Header: at1, Height: 1}} {
+			checked.add(added)
 		}
 
-		_, found := checked.get(*first.Hash())
-		require.False(t, found, "the oldest header is dropped")
-
-		for _, header := range []*model.BlockHeader{second, third} {
-			_, found = checked.get(*header.Hash())
-			require.True(t, found)
+		for _, held := range []struct {
+			header *model.BlockHeader
+			found  bool
+		}{{at10, true}, {at20, true}, {at5, false}, {at1, false}} {
+			_, found := checked.get(*held.header.Hash())
+			require.Equal(t, held.found, found, "only the two highest headers are held")
 		}
 
-		require.Len(t, checked.order, 2, "a header added twice is held once")
+		require.Len(t, checked.headers, 2, "a header added twice is held once")
+	})
+
+	t.Run("the chain-work rule reads the blockchain store's own chain work and best block", func(t *testing.T) {
+		tSettings := test.CreateBaseTestSettings(t)
+		tSettings.ChainCfgParams = &chaincfg.RegressionNetParams
+
+		store := newDifficultyStore(t, tSettings)
+		client, err := blockchain.NewLocalClient(ulogger.TestLogger{}, tSettings, store, nil, nil)
+		require.NoError(t, err)
+
+		genesis, err := model.NewBlockFromMsgBlock(tSettings.ChainCfgParams.GenesisBlock, nil)
+		require.NoError(t, err)
+
+		genesisHeader := genesis.Header
+
+		first := mineQueuedHeader(genesisHeader, genesisHeader.Bits, genesisHeader.Timestamp+600)
+		tipHeader := mineQueuedHeader(first, first.Bits, first.Timestamp+600)
+		storeDifficultyHeaders(t, tSettings, store, []*model.BlockHeader{first, tipHeader})
+
+		s := &Server{logger: ulogger.TestLogger{}, settings: tSettings, blockchainClient: client}
+
+		height, err := s.checkedQueuedBlockHeight(t.Context(), mineQueuedHeader(tipHeader, tipHeader.Bits, tipHeader.Timestamp+600))
+		require.NoError(t, err, "a child of the stored tip has more work than the best block")
+		require.Equal(t, uint32(3), height)
+
+		_, err = s.checkedQueuedBlockHeight(t.Context(), mineQueuedHeader(first, first.Bits, tipHeader.Timestamp+1))
+		require.ErrorContains(t, err, "not above the best block's", "a sibling of the tip has only the best block's work")
 	})
 }
 
