@@ -1711,6 +1711,11 @@ func (t *TxMetaCache) SetLocked(ctx context.Context, txHashes []chainhash.Hash, 
 	return t.utxoStore.SetLocked(ctx, txHashes, setValue)
 }
 
+// LockUnmined delegates to the wrapped store.
+func (t *TxMetaCache) LockUnmined(ctx context.Context, txHashes []chainhash.Hash) ([]chainhash.Hash, []chainhash.Hash, error) {
+	return t.utxoStore.LockUnmined(ctx, txHashes)
+}
+
 // BeginConflictIntent delegates to the wrapped store. The conflict-resolution
 // write-ahead log lives in the durable backend, not the in-memory cache.
 func (t *TxMetaCache) BeginConflictIntent(ctx context.Context, intent utxo.ConflictIntent) error {

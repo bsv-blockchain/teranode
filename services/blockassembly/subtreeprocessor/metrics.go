@@ -75,6 +75,16 @@ var (
 	// descend from one that was.
 	prometheusSubtreeProcessorTxEraDropped prometheus.Counter
 
+	// The running cap's metrics (running_cap.go).
+	prometheusRunningCapOver                  prometheus.Gauge
+	prometheusRunningCapArrivals              *prometheus.CounterVec
+	prometheusRunningCapDropped               *prometheus.CounterVec
+	prometheusRunningCapDroppedSet            prometheus.Gauge
+	prometheusRunningCapLockFailures          prometheus.Counter
+	prometheusRunningCapReadFailures          prometheus.Counter
+	prometheusRunningCapReadmitReadFailures   prometheus.Counter
+	prometheusRunningCapReadmitUnlockFailures prometheus.Counter
+
 	// prometheusSubtreeProcessorLateMinedDropped counts handed-off transactions dropped, on arrival
 	// or when placed, because a block applied within blockassembly_minedTxSetRetention, plus any
 	// double-spend window, already mined them.
@@ -377,6 +387,80 @@ func _initPrometheusMetrics() {
 			Subsystem: "subtreeprocessor",
 			Name:      "late_mined_dropped_total",
 			Help:      "Number of handed-off transactions dropped, on arrival or when placed, because a block applied within blockassembly_minedTxSetRetention, plus any double-spend window, already mined them",
+		},
+	)
+
+	prometheusRunningCapOver = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: "teranode",
+			Subsystem: "subtreeprocessor",
+			Name:      "running_cap_over",
+			Help:      "Pooled transactions whose lane position was below their lane's cap grant at the last block that held transactions, so over the running cap; at shadow before the lane conversion they are only counted",
+		},
+	)
+
+	prometheusRunningCapArrivals = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "subtreeprocessor",
+			Name:      "running_cap_arrivals_total",
+			Help:      "Arriving transactions the running cap met, by reason (over_cap: lane position below its lane's cap grant; late_child: spends a hash the cap dropped; capped_parent: spends a parent unmined on the longest chain whose position is over the cap) and action (counted at shadow before the lane conversion, refused under strict lane input)",
+		},
+		[]string{"reason", "action"},
+	)
+
+	prometheusRunningCapDropped = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "subtreeprocessor",
+			Name:      "running_cap_dropped_total",
+			Help:      "Pooled transactions the running cap locked and took out of the pool, by kind (over_cap, or descendant of one)",
+		},
+		[]string{"kind"},
+	)
+
+	prometheusRunningCapDroppedSet = promauto.NewGauge(
+		prometheus.GaugeOpts{
+			Namespace: "teranode",
+			Subsystem: "subtreeprocessor",
+			Name:      "running_cap_dropped_set",
+			Help:      "Hashes the running cap dropped and keeps, so an arriving child of one is refused",
+		},
+	)
+
+	prometheusRunningCapLockFailures = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "subtreeprocessor",
+			Name:      "running_cap_lock_failures_total",
+			Help:      "Running cap lock calls that failed; the transactions stay as they were and the next block retries",
+		},
+	)
+
+	prometheusRunningCapReadmitReadFailures = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "subtreeprocessor",
+			Name:      "running_cap_readmit_read_failures_total",
+			Help:      "Blocks after which the store read deciding whether dropped transactions may rejoin the pool failed; the next block retries",
+		},
+	)
+
+	prometheusRunningCapReadmitUnlockFailures = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "subtreeprocessor",
+			Name:      "running_cap_readmit_unlock_failures_total",
+			Help:      "Unlock calls for dropped transactions put back in the pool that failed; the next block retries",
+		},
+	)
+
+	prometheusRunningCapReadFailures = promauto.NewCounter(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "subtreeprocessor",
+			Name:      "running_cap_read_failures_total",
+			Help:      "Blocks whose lane cap could not be read, or under strict lane input had unknown lanes; the previous cap stands",
 		},
 	)
 

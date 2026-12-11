@@ -116,11 +116,14 @@ type ClientI interface {
 	//     block assembly drops a transaction validated under other rules than its next block's
 	//   - lanePosition: The transaction's own lane position (util/lane), or 0 for none; non-zero
 	//     only at utxostore_laneMigration shadow
+	//   - unminedParentLanePositions: The lane position of each distinct parent still unmined on
+	//     the longest chain, in TxInpoints parent order, 0 for the others; nil unless strict lane
+	//     input, where block assembly holds the transaction if such a parent is over the running cap
 	//
 	// Returns:
 	//   - bool: True if storage was successful
 	//   - error: Any error encountered during storage
-	Store(ctx context.Context, hash *chainhash.Hash, fee, size uint64, txInpoints subtree.TxInpoints, validatedHeight uint32, lanePosition uint64) (bool, error)
+	Store(ctx context.Context, hash *chainhash.Hash, fee, size uint64, txInpoints subtree.TxInpoints, validatedHeight uint32, lanePosition uint64, unminedParentLanePositions []uint64) (bool, error)
 
 	// RemoveTx removes a transaction from block assembly.
 	//
@@ -279,11 +282,14 @@ type Store interface {
 	//     block assembly drops a transaction validated under other rules than its next block's
 	//   - lanePosition: The transaction's own lane position (util/lane), or 0 for none; non-zero
 	//     only at utxostore_laneMigration shadow
+	//   - unminedParentLanePositions: The lane position of each distinct parent still unmined on
+	//     the longest chain, in TxInpoints parent order, 0 for the others; nil unless strict lane
+	//     input, where block assembly holds the transaction if such a parent is over the running cap
 	//
 	// Returns:
 	//   - bool: True if storage was successful
 	//   - error: Any error encountered during storage
-	Store(ctx context.Context, hash *chainhash.Hash, fee, size uint64, txInpoints subtree.TxInpoints, validatedHeight uint32, lanePosition uint64) (bool, error)
+	Store(ctx context.Context, hash *chainhash.Hash, fee, size uint64, txInpoints subtree.TxInpoints, validatedHeight uint32, lanePosition uint64, unminedParentLanePositions []uint64) (bool, error)
 
 	// RemoveTx removes a transaction from storage.
 	//

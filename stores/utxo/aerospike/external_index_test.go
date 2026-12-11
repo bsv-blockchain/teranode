@@ -886,6 +886,7 @@ func TestParentOutputsForValidation_ReadsA20FileByPosition(t *testing.T) {
 			if vout <= last {
 				require.True(t, answers[i].IsCoinbase, "output %d", vout)
 				require.Equal(t, position, answers[i].LanePosition, "output %d", vout)
+				require.True(t, answers[i].Unmined, "output %d", vout)
 			}
 		}
 	})

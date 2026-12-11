@@ -33,6 +33,12 @@ type Data struct {
 	// validator's handoff at utxostore_laneMigration shadow sets it. Bytes and NewFromBytes do not
 	// carry it.
 	LanePosition uint64
+
+	// UnminedParentLanePositions is the lane position of each distinct parent still unmined on the
+	// longest chain, in TxInpoints parent order, zero for the other parents, or nil when there is
+	// none. Only the validator's handoff under strict lane input sets it, for the running cap.
+	// Bytes and NewFromBytes do not carry it.
+	UnminedParentLanePositions []uint64
 }
 
 // NewFromBytes deserializes a byte array into a Data structure.

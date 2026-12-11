@@ -6292,6 +6292,11 @@ func (s *Store) setLockedPipelined(ctx context.Context, txHashes []chainhash.Has
 	})
 }
 
+// LockUnmined is not supported and locks nothing.
+func (s *Store) LockUnmined(_ context.Context, _ []chainhash.Hash) ([]chainhash.Hash, []chainhash.Hash, error) {
+	return nil, nil, errors.NewProcessingError("[LockUnmined] the sql utxo store does not lock conditionally on the mined state")
+}
+
 func (s *Store) SetLocked(ctx context.Context, txHashes []chainhash.Hash, setValue bool) error {
 	// When locking (setValue=true), clear delete_at_height.
 	// Mirrors aerospike setLocked: locked tx should not be pruned.

@@ -55,9 +55,26 @@ func TestRemoveTxFromSubtrees_RetiresReplacedChainedSubtree(t *testing.T) {
 	original := stp.chainedSubtrees[1]
 	require.True(t, original.IsMmapBacked())
 
-	require.NoError(t, stp.removeTxFromSubtrees(t.Context(), hashes[70]))
+	require.NoError(t, stp.removeTxsFromSubtrees(t.Context(), []chainhash.Hash{hashes[70], hashes[72]}))
 
 	require.Contains(t, stp.retiredSubtrees, original)
+	require.Equal(t, 1, countSubtree(stp.retiredSubtrees, original), "copied once for both removals")
+
+	for _, hash := range []chainhash.Hash{hashes[70], hashes[72]} {
+		index, _, _ := stp.locateTxInSubtrees(hash)
+		require.Equal(t, -1, index)
+		require.False(t, stp.currentTxMap.Exists(hash))
+	}
+}
+
+func countSubtree(subtrees []*subtreepkg.Subtree, st *subtreepkg.Subtree) (n int) {
+	for _, s := range subtrees {
+		if s == st {
+			n++
+		}
+	}
+
+	return n
 }
 
 // BenchmarkDuplicateKeepingCapacity copies a 1M-leaf current subtree as a removal does,

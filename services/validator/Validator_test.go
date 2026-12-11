@@ -1108,6 +1108,8 @@ type txFeeSize struct {
 	txInpoints      subtree.TxInpoints
 	validatedHeight uint32
 	lanePosition    uint64
+	// unminedParents is the unmined parent lane positions the validator handed over
+	unminedParents []uint64
 }
 
 // MockBlockAssemblyStore provides a test double for block assembly storage operations.
@@ -1118,7 +1120,7 @@ type MockBlockAssemblyStore struct {
 	removedTxs   []chainhash.Hash
 }
 
-func (s *MockBlockAssemblyStore) Store(_ context.Context, hash *chainhash.Hash, fee, size uint64, txInpoints subtree.TxInpoints, validatedHeight uint32, lanePosition uint64) (bool, error) {
+func (s *MockBlockAssemblyStore) Store(_ context.Context, hash *chainhash.Hash, fee, size uint64, txInpoints subtree.TxInpoints, validatedHeight uint32, lanePosition uint64, unminedParents []uint64) (bool, error) {
 	if s.panicOnStore {
 		// Simulates a nil/misconfigured block-assembly client panicking mid-delivery,
 		// e.g. inside the real gRPC client's Store() call.
@@ -1140,6 +1142,7 @@ func (s *MockBlockAssemblyStore) Store(_ context.Context, hash *chainhash.Hash, 
 		txInpoints:      txInpoints,
 		validatedHeight: validatedHeight,
 		lanePosition:    lanePosition,
+		unminedParents:  unminedParents,
 	})
 
 	return true, nil
@@ -2946,7 +2949,7 @@ func TestParentLanePositionsComeFromTheParentRead(t *testing.T) {
 
 	tx := parentOutputsChild(t, []chainhash.Hash{*second.TxIDChainHash(), *first.TxIDChainHash(), *first.TxIDChainHash()}, []uint32{0, 0, 1})
 
-	_, parentLanes, _, err := laneShadowValidator(t, store).getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), &Options{})
+	_, parentLanes, _, _, err := laneShadowValidator(t, store).getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), &Options{})
 	require.NoError(t, err)
 	require.Equal(t, []uint64{lane.Pack(8, 200), lane.Pack(7, 100)}, parentLanes)
 	require.Equal(t, 1, store.calls, "no read is added for the positions")
@@ -2958,7 +2961,7 @@ func TestParentLanePositionsComeFromTheParentRead(t *testing.T) {
 
 		calls := store.calls
 
-		_, parentLanes, _, err := laneShadowValidator(t, store).getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(),
+		_, parentLanes, _, _, err := laneShadowValidator(t, store).getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(),
 			&Options{PrefetchedOutputs: prefetchedOutputs(tx, prefetched)})
 		require.NoError(t, err)
 		require.Equal(t, []uint64{lane.Pack(8, 200), lane.Pack(9, 1)}, parentLanes)
@@ -2966,7 +2969,7 @@ func TestParentLanePositionsComeFromTheParentRead(t *testing.T) {
 	})
 
 	t.Run("off", func(t *testing.T) {
-		_, parentLanes, _, err := parentOutputsValidator(t, store).getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), &Options{})
+		_, parentLanes, _, _, err := parentOutputsValidator(t, store).getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), &Options{})
 		require.NoError(t, err)
 		require.Nil(t, parentLanes)
 	})
@@ -3013,7 +3016,7 @@ func TestParentLanePositionsComeFromTheParentRead(t *testing.T) {
 				})
 			}
 
-			_, parentLanes, _, err := v.getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), opts)
+			_, parentLanes, _, _, err := v.getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), opts)
 			if c.wantErr {
 				require.Error(t, err)
 				require.ErrorIs(t, err, errors.ErrProcessing)
@@ -3154,7 +3157,7 @@ func TestStrictLaneRefusalNeverHidesAParentVerdict(t *testing.T) {
 			opts := &Options{PrefetchedOutputs: prefetchedOutputs(tx, prefetched)}
 			before := lane.StrictRefusals("validator", lane.StrictStoreRead, lane.StrictReasonParentMissing)
 
-			_, _, _, err := v.getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), opts)
+			_, _, _, _, err := v.getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), opts)
 			require.ErrorIs(t, err, c.want)
 			require.InDelta(t, before, lane.StrictRefusals("validator", lane.StrictStoreRead, lane.StrictReasonParentMissing), 0, "a refusal the verdict outranks is not counted")
 
@@ -3187,7 +3190,7 @@ func TestStrictLaneRefusalNeverHidesAParentVerdict(t *testing.T) {
 			opts := &Options{PrefetchedOutputs: prefetchedOutputs(tx, c.prefetched)}
 			before := lane.StrictRefusals("validator", lane.StrictStoreRead, lane.StrictReasonParentMissing)
 
-			_, _, _, err := v.getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), opts)
+			_, _, _, _, err := v.getTransactionInputBlockHeightsAndExtendTx(ctx, tx, tx.TxID(), opts)
 			require.ErrorIs(t, err, errors.ErrProcessing)
 			require.False(t, errors.Is(err, errors.ErrTxInvalid))
 			require.ErrorContains(t, err, "no valid lane position")
@@ -3718,7 +3721,7 @@ func TestLanePositionsFlowThroughAUtxosetStore(t *testing.T) {
 
 	v := laneShadowValidator(t, store)
 
-	_, parentLanes, _, err := v.getTransactionInputBlockHeightsAndExtendTx(ctx, child, child.TxID(), &Options{})
+	_, parentLanes, _, _, err := v.getTransactionInputBlockHeightsAndExtendTx(ctx, child, child.TxID(), &Options{})
 	require.NoError(t, err)
 	require.Equal(t, []uint64{parentPosition}, parentLanes, "the parent read gives the parent's position")
 
@@ -3970,6 +3973,7 @@ type laneCaptureStore struct {
 	utxostore.Store
 
 	parentPositions map[chainhash.Hash]uint64
+	parentsUnmined  bool
 	own             uint64
 	created         *utxostore.CreateOptions
 }
@@ -3982,6 +3986,7 @@ func (s *laneCaptureStore) ParentOutputsForValidation(ctx context.Context, outpo
 
 	for i := range answers {
 		answers[i].LanePosition = s.parentPositions[outpoints[i].TxID]
+		answers[i].Unmined = s.parentsUnmined
 	}
 
 	return answers, nil
@@ -4016,25 +4021,36 @@ func TestValidateHandsTheLanePositionToBlockAssembly(t *testing.T) {
 	base := parentOutputsStore(t)
 
 	s0 := bscript.NewFromBytes([]byte{0x76, 0xa9, 0x00})
-	parent := storedParent(t, base, 0x72, 150, s0, s0, s0, s0)
+	parent := storedParent(t, base, 0x72, 150, s0, s0, s0, s0, s0, s0)
 	store := &laneCaptureStore{Store: base, parentPositions: map[chainhash.Hash]uint64{*parent.TxIDChainHash(): lane.Pack(14, 1)}}
 
 	for _, tc := range []struct {
 		name   string
 		shadow bool
-		vout   uint32
-		own    uint64
-		handed uint64
+		strict bool
+		// unmined is whether the parent read reports the parent unmined on the longest chain
+		unmined       bool
+		vout          uint32
+		own           uint64
+		handed        uint64
+		handedParents []uint64
 	}{
 		{name: "shadow", shadow: true, vout: 0, own: lane.Pack(14, 3), handed: lane.Pack(14, 3)},
 		{name: "shadow, a record without a position", shadow: true, vout: 1, own: lane.None, handed: lane.None},
 		{name: "off", shadow: false, vout: 2, own: lane.Pack(14, 4), handed: lane.None},
+		{name: "shadow, an unmined parent", shadow: true, unmined: true, vout: 3, own: lane.Pack(14, 5), handed: lane.Pack(14, 5)},
+		{name: "strict, a mined parent", shadow: true, strict: true, vout: 4, own: lane.Pack(14, 6), handed: lane.Pack(14, 6)},
+		{name: "strict, an unmined parent", shadow: true, strict: true, unmined: true, vout: 5, own: lane.Pack(14, 7), handed: lane.Pack(14, 7),
+			handedParents: []uint64{lane.Pack(14, 1)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			v := parentOutputsValidator(t, store)
 			if tc.shadow {
 				v = laneShadowValidator(t, store)
+				v.settings.UtxoStore.SetLaneConversionFinished(tc.strict)
 			}
+
+			store.parentsUnmined = tc.unmined
 
 			v.logger = ulogger.TestLogger{}
 			v.txValidator = NewTxValidator(ulogger.TestLogger{}, v.settings)
@@ -4051,6 +4067,7 @@ func TestValidateHandsTheLanePositionToBlockAssembly(t *testing.T) {
 
 			require.Len(t, blockAssembly.storedTxs, 1)
 			require.Equal(t, tc.handed, blockAssembly.storedTxs[0].lanePosition)
+			require.Equal(t, tc.handedParents, blockAssembly.storedTxs[0].unminedParents, "unmined parents' positions, under strict lane input only")
 		})
 	}
 }

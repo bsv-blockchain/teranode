@@ -690,6 +690,10 @@ type ParentOutput struct {
 	// only. The stores that give positions fill it: utxoset and Aerospike with lane positions on,
 	// SQL always. It is false otherwise, so it must not decide anything such as coinbase maturity.
 	IsCoinbase bool
+	// Unmined is whether the parent still carries its unmined marker: no block on the longest chain
+	// has mined it, though a fork block may have. utxoset and Aerospike fill it with lane positions
+	// on; it is false otherwise.
+	Unmined bool
 	// Err is set when this outpoint could not be answered; Status is then Unknown.
 	Err error
 }
@@ -1033,6 +1037,15 @@ type Store interface {
 
 	// SetLocked marks transactions as locked for spending.
 	SetLocked(ctx context.Context, txHashes []chainhash.Hash, value bool) error
+
+	// LockUnmined locks the transactions that are not mined on the longest chain, deciding per
+	// transaction in the same write, so a mine that lands first leaves the transaction unlocked.
+	// It returns the hashes it locked; one mined on the longest chain or not stored is skipped, and on
+	// Aerospike so is a conflicting one, whose lock would clear its delete-at-height. A
+	// store that cannot decide it in the write returns an error and locks nothing. forkMined lists
+	// those of locked that a block off the longest chain contains: that block's mine released any
+	// lock the transaction had, so a child may have spent it before this call.
+	LockUnmined(ctx context.Context, txHashes []chainhash.Hash) (locked, forkMined []chainhash.Hash, err error)
 
 	// conflict-resolution write-ahead log (crash safety for ProcessConflicting /
 	// ReverseProcessConflicting — see #861)

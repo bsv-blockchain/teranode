@@ -839,6 +839,10 @@ func (s *Store) recordMined(ctx context.Context, txids [][]byte, info utxo.Mined
 		return false, err
 	}
 
+	if s.minedReleaseHook != nil {
+		s.minedReleaseHook()
+	}
+
 	if err := releaseUTXOLocks(ctx, dbTx, released, floor); err != nil {
 		return false, err
 	}

@@ -5,6 +5,7 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
@@ -227,4 +228,43 @@ func TestMarkOffLongestChainReportsAndCountsAContainedTransactionWithNoIdentityR
 	require.Equal(t, before+1, testutil.ToFloat64(noIdentityReached.WithLabelValues("mark_off")),
 		"the ordinary transaction is counted, the coinbase is not")
 	require.Equal(t, 1, minedRows(t, s, ctx, tx), "and containment is untouched either way")
+}
+
+// BenchmarkMarkOnLongestChain is a reorg-sized mark: 10,000 unmined transactions, none locked, put
+// on the longest chain, with the running cap off (the marker only) and running (marker and locks).
+func BenchmarkMarkOnLongestChain(b *testing.B) {
+	s, ctx := benchStore(b)
+
+	hashes := make([]chainhash.Hash, 10_000)
+
+	for i := range hashes {
+		tx := benchTx(2)
+		_, err := s.Create(ctx, tx, 700_100)
+		require.NoError(b, err)
+
+		hashes[i] = *tx.TxIDChainHash()
+	}
+
+	for _, c := range []struct {
+		name      string
+		migration settings.LaneMigration
+	}{
+		{"cap off", settings.LaneMigrationOff},
+		{"cap runs", settings.LaneMigrationShadow},
+	} {
+		b.Run(c.name, func(b *testing.B) {
+			prev := s.settings.UtxoStore.LaneMigration
+			s.settings.UtxoStore.LaneMigration = c.migration
+
+			b.Cleanup(func() { s.settings.UtxoStore.LaneMigration = prev })
+
+			for range b.N {
+				b.StopTimer()
+				require.NoError(b, s.MarkTransactionsOnLongestChain(ctx, hashes, false))
+				b.StartTimer()
+
+				require.NoError(b, s.MarkTransactionsOnLongestChain(ctx, hashes, true))
+			}
+		})
+	}
 }

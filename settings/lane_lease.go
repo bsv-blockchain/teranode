@@ -81,6 +81,24 @@ func CheckLaneMigration(m LaneMigration) error {
 	}
 }
 
+// CheckLaneCap refuses, at rows and lanes, a running cap (utxostore_unminedTxRetention) not below the
+// retention (global_blockHeightRetention), which the lane design requires. At off and shadow it
+// refuses nothing. It runs before the conversion record is read, so it does not cover shadow once the
+// historical conversion has finished, where the cap also acts.
+func (s *Settings) CheckLaneCap() error {
+	switch s.UtxoStore.LaneMigration {
+	case LaneMigrationRows, LaneMigrationLanes:
+	default:
+		return nil
+	}
+
+	if s.UtxoStore.UnminedTxRetention >= s.GlobalBlockHeightRetention {
+		return errors.NewConfigurationError("utxostore_unminedTxRetention (%d) must be below global_blockHeightRetention (%d) at utxostore_laneMigration=%s", s.UtxoStore.UnminedTxRetention, s.GlobalBlockHeightRetention, s.UtxoStore.LaneMigration)
+	}
+
+	return nil
+}
+
 // CheckLaneLease refuses lease timings that would let two processes hand out positions in one lane
 // at once. A process stops handing out positions LaneLeaseStopAfter after its last successful
 // renewal was sent, and the blockchain service closes the lease LaneLeaseCloseAfter after it

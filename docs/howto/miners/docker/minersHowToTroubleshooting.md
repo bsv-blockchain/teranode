@@ -164,6 +164,27 @@ the last 30 seconds. A check that panics is counted in
 `teranode_utxo_stuck_flag_check_panics_total` and logged at Error level with its
 stack.
 
+Under strict lane input (`utxostore_laneMigration` `rows` or `lanes`, or
+`shadow` once the historical lane conversion has finished), block assembly drops
+an unmined transaction whose lane position is older than the running cap
+(`utxostore_unminedTxRetention` blocks, default 144), along with every pooled
+transaction that spends it, and locks their records first. A spend of a dropped
+transaction is refused `TX_LOCKED`, which is correct: do not clear the flag. On
+Aerospike the lock covers a transaction's first record only, so a spend of its
+output 128 or later (`utxostore_utxoBatchSize`) is accepted by the validator;
+block assembly keeps that spender out of the template and locks it. A
+transaction kept out when it reaches block assembly is locked at once, but the
+validator's own unlock of it can land after that lock and leave the record
+unlocked until the next reload. Until then this node's validator accepts its
+children, and block assembly keeps them out of the template and locks them too.
+A crash between a reorg moving a block back and block assembly locking the
+transactions it returned leaves those records unlocked and unmined. Nothing
+needs doing by hand: on restart, block assembly's reload judges every unmined
+record by its lane position, locks each one over the cap that the longest chain
+has not mined, and leaves them out of the template
+(`teranode_blockassembly_reload_running_cap_total{kind="locked"}` counts them).
+If that lock fails, block assembly does not start and retries the reload.
+
 ## Grafana Shows No Data
 
 Prometheus needs time to scrape initial metrics. If dashboards remain empty:
