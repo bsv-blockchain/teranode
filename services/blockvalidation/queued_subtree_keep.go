@@ -2,12 +2,17 @@ package blockvalidation
 
 import (
 	"context"
+	"encoding/binary"
+	"math/big"
 	"sync"
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
+	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/services/blockchain/work"
 	"github.com/bsv-blockchain/teranode/services/blockvalidation/catchup"
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	"golang.org/x/sync/errgroup"
@@ -17,19 +22,18 @@ import (
 // A subtree's files are stamped, when they arrive, with the node's own tip plus retention, and the
 // pruner deletes them a safety window after that. A node further behind than the two together
 // deletes a subtree before it reaches the block that holds it. So queueing a block moves its
-// subtree files' deletion to the highest height the queue can reach plus retention.
+// subtree files' deletion to the block's own height plus retention, once its header carries the
+// difficulty its position in the chain requires.
 
 // queuedSubtreeKeepConcurrency is how many of a queued block's subtrees are kept at once.
 const queuedSubtreeKeepConcurrency = 32
 
-// queuedKeepMaxQueued caps the queued blocks a keep counts. A peer can queue blocks with no proof
-// of work, so without a cap it could push any kept file's deletion out as far as it likes. A node
-// whose queue is longer than this still keeps a queued block's files at least this many blocks
-// past retention.
-const queuedKeepMaxQueued = 100
+// queuedKeepCheckedMax bounds the checked queued headers kept for checking their children.
+const queuedKeepCheckedMax = 1024
 
-// queuedKeepTimeout bounds one queued block's keep, its wait for the slot included.
-var queuedKeepTimeout = keepSubtreeFilesTimeout
+// queuedKeepTimeout bounds checking a queued block's header, and, separately, keeping its subtree
+// files once it holds the keep slot.
+var queuedKeepTimeout = 5 * time.Second
 
 // queuedKeepWait is how long a queued block waits for another block's keep to finish before it
 // gives up its own keep.
@@ -47,30 +51,31 @@ var queuedSubtreeFileTypes = []fileformat.FileType{
 }
 
 // keepQueuedBlockSubtrees runs once a block is queued. It moves the deletion of the block's subtree
-// files to the height the queue can reach plus retention, extend-only, so a later deletion or a
-// permanent file is left alone and a file not there is passed over. A failure is logged: the block
-// is queued either way.
+// files to the block's height plus retention, extend-only, so a later deletion or a permanent file
+// is left alone and a file not there is passed over. A block whose height cannot be checked is not
+// kept. A failure is logged: the block is queued either way.
 func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block) {
 	if u.subtreeStore == nil || len(block.Subtrees) == 0 {
 		return
 	}
 
-	// The announcement path checks only the header's hash, so a header that misses the network's
-	// proof-of-work limit or its own target gets no keep. One that passes costs that limit:
-	// difficulty 1 on mainnet and testnet, about two hashes on STN and regtest.
-	if err := catchup.ValidateHeaderProofOfWork(block.Header, u.settings.ChainCfgParams); err != nil {
+	ctx = context.WithoutCancel(ctx)
+
+	checkCtx, checkCancel := context.WithTimeout(ctx, queuedKeepTimeout)
+	height, err := u.checkedQueuedBlockHeight(checkCtx, block.Header)
+
+	checkCancel()
+
+	if err != nil {
 		u.logger.Warnf("[keepQueuedBlockSubtrees][%s] did not keep the queued block's subtree files: %v", block.Hash().String(), err)
 
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), queuedKeepTimeout)
-	defer cancel()
-
 	// One keep runs at a time, so forged blocks hold at most one keep's file-store write permits.
 	// A block waits up to queuedKeepWait for another block's keep, then keeps its arrival height.
 	waitCtx, waitCancel := context.WithTimeout(ctx, queuedKeepWait)
-	err := u.queuedKeepSlot().Acquire(waitCtx, 1)
+	err = u.queuedKeepSlot().Acquire(waitCtx, 1)
 
 	waitCancel()
 
@@ -81,21 +86,10 @@ func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block
 	}
 	defer u.queuedKeepSlot().Release(1)
 
-	// The queue is read before the tip: a block that leaves the queue in between is with a worker or
-	// already raised the tip, so neither read can miss it.
-	queued := u.blockPriorityQueue.Size()
-	if queued > queuedKeepMaxQueued {
-		u.logger.Warnf("[keepQueuedBlockSubtrees][%s] %d blocks are queued; the keep counts only %d of them", block.Hash().String(), queued, queuedKeepMaxQueued)
-	}
+	ctx, cancel := context.WithTimeout(ctx, queuedKeepTimeout)
+	defer cancel()
 
-	bestHeight, _, err := u.blockchainClient.GetBestHeightAndTime(ctx)
-	if err != nil {
-		u.logger.Warnf("[keepQueuedBlockSubtrees][%s] did not keep the queued block's subtree files: failed to get the best height: %v", block.Hash().String(), err)
-
-		return
-	}
-
-	dah := u.queuedKeepHeight(bestHeight, queued)
+	dah := u.queuedKeepHeight(height)
 
 	var (
 		mu      sync.Mutex
@@ -162,33 +156,119 @@ func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block
 	}
 }
 
-// queuedKeepHeight is the delete-at height for a queued block's subtree files: the best height
-// plus the queued blocks, up to queuedKeepMaxQueued, and every block a worker is validating, plus
-// retention, capped at the largest height. Blocks still being fetched or validated outside the queue are not counted, so a
-// queued block can sit a few heights above it; the pruner's safety window covers that. A queued
-// block's own height is the peer's claim, unchecked until validation, so it is not used.
-func (u *Server) queuedKeepHeight(bestHeight uint32, queued int) uint32 {
-	workers := u.settings.BlockValidation.MaxParallelForks
-	if workers <= 0 {
-		workers = 4
+// checkedQueuedBlockHeight checks a queued block's header as full validation checks its
+// difficulty, and returns its height. The parent must be stored or a queued block that passed this
+// check, so the height follows from a chain of headers that each carry the work their position
+// requires. A checked header is remembered for its children.
+func (u *Server) checkedQueuedBlockHeight(ctx context.Context, header *model.BlockHeader) (uint32, error) {
+	if err := catchup.ValidateHeaderProofOfWork(header, u.settings.ChainCfgParams); err != nil {
+		return 0, err
 	}
 
-	queued = min(queued, queuedKeepMaxQueued)
-
-	height := uint64(bestHeight) + uint64(queued) + uint64(workers) + // #nosec G115 -- a queue length is never negative
-		uint64(u.settings.GetSubtreeValidationBlockHeightRetention())
-	if height > uint64(^uint32(0)) {
-		height = uint64(^uint32(0))
+	// A header far in the future could otherwise claim testnet's minimum difficulty again and again.
+	if err := catchup.ValidateHeaderTimestamp(header); err != nil {
+		return 0, err
 	}
 
-	return uint32(height) // #nosec G115 -- capped to the uint32 range above
+	checked := u.queuedKeepChecked()
+
+	parent, found := checked.get(*header.HashPrevBlock)
+	if !found {
+		parentHeader, parentMeta, err := u.blockchainClient.GetBlockHeader(ctx, header.HashPrevBlock)
+		if err != nil || parentHeader == nil || parentMeta == nil {
+			return 0, errors.NewProcessingError("parent %s is neither stored nor a checked queued block", header.HashPrevBlock.String(), err)
+		}
+
+		parent = &blockchain.BranchHeader{Header: parentHeader, Height: parentMeta.Height, ChainWork: parentMeta.ChainWork}
+	}
+
+	// A fresh calculator, so no cached answer outlives the checked headers it read.
+	difficulty, err := blockchain.NewDifficulty(nil, u.logger, u.settings)
+	if err != nil {
+		return 0, errors.NewProcessingError("failed to create the difficulty calculator", err)
+	}
+
+	expected, err := difficulty.CalcNextWorkRequiredFrom(ctx, blockchain.NewBranchSource(u.blockchainClient, checked.get), parent.Header, parent.Height, int64(header.Timestamp))
+	if err != nil || expected == nil {
+		return 0, errors.NewProcessingError("failed to compute the difficulty required at height %d", parent.Height+1, err)
+	}
+
+	if header.Bits != *expected {
+		return 0, errors.NewProcessingError("difficulty bits %s are not the %s required at height %d", header.Bits.String(), expected.String(), parent.Height+1)
+	}
+
+	chainWork := new(big.Int).SetBytes(parent.ChainWork)
+	chainWork.Add(chainWork, work.CalcBlockWork(binary.LittleEndian.Uint32(header.Bits.CloneBytes())))
+
+	height := parent.Height + 1
+	checked.add(&blockchain.BranchHeader{Header: header, Height: height, ChainWork: chainWork.FillBytes(make([]byte, chainhash.HashSize))})
+
+	return height, nil
+}
+
+// queuedKeepHeight is the delete-at height for the subtree files of a queued block at height: the
+// height plus retention, capped at the largest height.
+func (u *Server) queuedKeepHeight(height uint32) uint32 {
+	dah := uint64(height) + uint64(u.settings.GetSubtreeValidationBlockHeightRetention())
+	if dah > uint64(^uint32(0)) {
+		dah = uint64(^uint32(0))
+	}
+
+	return uint32(dah) // #nosec G115 -- capped to the uint32 range above
 }
 
 // queuedKeepSlot is the one slot a queued block's keep holds while it runs.
 func (u *Server) queuedKeepSlot() *semaphore.Weighted {
 	u.queuedKeepSlotOnce.Do(func() {
 		u.queuedKeepSlotWeighted = semaphore.NewWeighted(1)
+		u.queuedKeepCheckedHeaders = newCheckedHeaders(queuedKeepCheckedMax)
 	})
 
 	return u.queuedKeepSlotWeighted
+}
+
+// queuedKeepChecked is the queued headers that passed checkedQueuedBlockHeight.
+func (u *Server) queuedKeepChecked() *checkedHeaders {
+	u.queuedKeepSlot()
+
+	return u.queuedKeepCheckedHeaders
+}
+
+// checkedHeaders holds up to max headers, dropping the oldest first.
+type checkedHeaders struct {
+	mu      sync.Mutex
+	max     int
+	headers map[chainhash.Hash]*blockchain.BranchHeader
+	order   []chainhash.Hash
+}
+
+func newCheckedHeaders(maxHeaders int) *checkedHeaders {
+	return &checkedHeaders{max: maxHeaders, headers: make(map[chainhash.Hash]*blockchain.BranchHeader, maxHeaders)}
+}
+
+func (c *checkedHeaders) get(hash chainhash.Hash) (*blockchain.BranchHeader, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	header, ok := c.headers[hash]
+
+	return header, ok
+}
+
+func (c *checkedHeaders) add(header *blockchain.BranchHeader) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	hash := *header.Header.Hash()
+	if _, ok := c.headers[hash]; ok {
+		return
+	}
+
+	if len(c.order) >= c.max {
+		delete(c.headers, c.order[0])
+		c.order = c.order[1:]
+	}
+
+	c.headers[hash] = header
+	c.order = append(c.order, hash)
 }

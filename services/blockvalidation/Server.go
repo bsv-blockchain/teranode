@@ -204,6 +204,8 @@ type Server struct {
 	// queuedKeepSlotWeighted lets one queued block's keep run at a time; queuedKeepSlot creates it.
 	queuedKeepSlotWeighted *semaphore.Weighted
 	queuedKeepSlotOnce     sync.Once
+	// queuedKeepCheckedHeaders are the queued headers whose difficulty a keep checked.
+	queuedKeepCheckedHeaders *checkedHeaders
 
 	// blockClassifier determines the priority of blocks for processing
 	blockClassifier *BlockClassifier
@@ -3731,7 +3733,8 @@ const (
 	recoveredPanicPathKafka      = "kafka"
 	recoveredPanicPathBlockFound = "block_found"
 
-	// The paths below count panics in errgroup goroutines, recovered by recoverChildPanic.
+	// The paths below count panics in errgroup goroutines, recovered by recoverChildPanic. A queued
+	// block's subtree keep counts its goroutines' panics under recoveredPanicPathBlockFound.
 	recoveredPanicPathCatchupFetch    = "catchup_fetch"    // catchup's fetch and validate pipeline
 	recoveredPanicPathBlockValidation = "block_validation" // fan-outs inside one block's validation
 	recoveredPanicPathService         = "service"          // service start and startup sweeps
