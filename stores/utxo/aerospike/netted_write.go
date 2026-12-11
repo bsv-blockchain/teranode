@@ -943,7 +943,8 @@ func (s *Store) settleSpends(tx *bt.Tx) ([]*utxo.Spend, error) {
 // right previous outputs is still given back; the ownership check leaves an output tx does not own.
 //
 // Each unspend is sent once, with no client or overload retry (unspendGiveBack), after a re-read and
-// a wait for a connection permit (cut to a fraction of what is left of ctx's deadline); a mismatched
+// a wait for a connection permit (a fraction of what is left of ctx's deadline, at least 100 ms, so
+// the send can start up to 100 ms past the deadline); a mismatched
 // input's retry with the stored hash reads the output first and re-reads the record after it
 // (unspendStored). An overload answer fails the give-back.
 func (s *Store) giveBackSpends(ctx context.Context, spends []*utxo.Spend, txid chainhash.Hash, writtenAt uint32,

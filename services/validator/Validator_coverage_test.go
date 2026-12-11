@@ -1572,6 +1572,8 @@ func TestValidator_CreateConflicting_UnfinishedRecordOnAerospike(t *testing.T) {
 		// unfinishedChild: an unfinished child claims an output and holds an outside coin, and no
 		// later level of the fallback reaches it.
 		unfinishedChild bool
+		// deletedBeforeRead: another release deletes the marked record between this create and its read.
+		deletedBeforeRead bool
 	}{
 		{name: "a finished double spend holds the input"},
 		{name: "an unfinished double spend holds the input", unfinishedWinner: true},
@@ -1579,6 +1581,7 @@ func TestValidator_CreateConflicting_UnfinishedRecordOnAerospike(t *testing.T) {
 		{name: "the record holds nothing and its parent is conflicting", conflictingParent: true},
 		{name: "a fence stopped after its mark, released and written valid in a block", marked: true},
 		{name: "a fence stopped after its mark, released and written valid outside a block", marked: true, outsideBlock: true},
+		{name: "a fenced record another release deletes before the read is written valid", marked: true, deletedBeforeRead: true},
 		{name: "a settled record's unfinished child gives back its outside spend", unfinishedChild: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1672,7 +1675,19 @@ func TestValidator_CreateConflicting_UnfinishedRecordOnAerospike(t *testing.T) {
 				require.NoError(t, errs[0])
 			}
 
-			v, err := New(ctx, ulogger.TestLogger{}, tSettings, store, nil, nil, nil, nil, nil)
+			var validatorStore utxo.Store = store
+
+			if tc.deletedBeforeRead {
+				key, keyErr := aerospike.NewKey(db.GetNamespace(), db.GetName(), tx.TxIDChainHash()[:])
+				require.NoError(t, keyErr)
+
+				validatorStore = &deleteBeforeReadStore{Store: store, target: *tx.TxIDChainHash(), drop: func() {
+					_, delErr := db.GetClient().Delete(nil, key)
+					require.Nil(t, delErr)
+				}}
+			}
+
+			v, err := New(ctx, ulogger.TestLogger{}, tSettings, validatorStore, nil, nil, nil, nil, nil)
 			require.NoError(t, err)
 
 			_, err = v.(*Validator).validateInternal(ctx, tx, height, &Options{CreateConflicting: !tc.outsideBlock})
@@ -1728,6 +1743,34 @@ func TestValidator_CreateConflicting_UnfinishedRecordOnAerospike(t *testing.T) {
 		})
 	}
 }
+
+// deleteBeforeReadStore deletes target's record right before the first read of its metadata, as a
+// release that finishes between a create that found the record and the caller's read of it.
+type deleteBeforeReadStore struct {
+	utxo.Store
+
+	target chainhash.Hash
+	once   sync.Once
+	drop   func()
+}
+
+func (s *deleteBeforeReadStore) GetMeta(ctx context.Context, hash *chainhash.Hash, data *meta.Data) error {
+	if *hash == s.target {
+		s.once.Do(s.drop)
+	}
+
+	return s.Store.GetMeta(ctx, hash, data)
+}
+
+func (s *deleteBeforeReadStore) Get(ctx context.Context, hash *chainhash.Hash, fieldNames ...fields.FieldName) (*meta.Data, error) {
+	if *hash == s.target {
+		s.once.Do(s.drop)
+	}
+
+	return s.Store.Get(ctx, hash, fieldNames...)
+}
+
+func (s *deleteBeforeReadStore) Unwrap() utxo.Store { return s.Store }
 
 // A block transaction spending an output of an unfinished record a stopped list left is refused as
 // a missing parent before any spend, as one whose parent the store does not hold, and writes nothing.

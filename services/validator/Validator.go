@@ -2268,6 +2268,14 @@ func (v *Validator) releaseFencedRecord(ctx context.Context, tx *bt.Tx, blockHei
 	txID := tx.TxIDChainHash().String()
 
 	existing, err = v.existingTxMeta(ctx, tx.TxIDChainHash())
+
+	// A release deleted the record after this call's create found it, and may have given back its
+	// inputs before this call's spends landed. With no record the transaction is written again, as
+	// after a release here; the rewrite's spend of an input this call holds is its own repeat.
+	if _, unfinished := utxo.As[utxo.UnfinishedListWriter](v.utxoStore); unfinished && errors.Is(err, errors.ErrTxNotFound) {
+		return nil, true, nil
+	}
+
 	if err != nil {
 		return nil, false, errors.NewProcessingError("[Validate][%s] tx already exists in store and cannot be answered", txID, err)
 	}

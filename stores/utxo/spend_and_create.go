@@ -415,8 +415,8 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 // spends landed, when the store writes unfinished records. The store decides from the record itself
 // whether it is one it left unfinished. A create-only call made no spends and finishes nothing. When
 // the finish fails, a record a release deleted after the create found it has this call's spends
-// given back (ReverseMissing), as a list does for a transaction a release deleted; reversed reports that. Both
-// run under context.WithoutCancel(ctx), bounded as the rollback is (rollbackBound), so a caller that
+// given back (ReverseMissing), as a list does for a transaction a release deleted; reversed reports that. Each
+// runs under context.WithoutCancel(ctx), bounded as the rollback is (rollbackBound), so a caller that
 // ends between the create and the finish cannot leave its spends naming no record.
 func finishFoundRecord(ctx context.Context, s SequentialStore, tx *bt.Tx, blockHeight uint32, options *CreateOptions) (reversed bool, err error) {
 	if options.CreateOnly {
@@ -438,8 +438,12 @@ func finishFoundRecord(ctx context.Context, s SequentialStore, tx *bt.Tx, blockH
 
 	if err := w.FinishFoundUnfinished(finishCtx, tx, *txid); err != nil {
 		// A finish that timed out says no more than ErrTxNotFound whether a release deleted the
-		// record meanwhile, so every failure probes for it (ReverseMissing does) before it returns.
-		reversed, reverseErr := w.ReverseMissing(finishCtx, tx, *txid, blockHeight)
+		// record meanwhile, so every failure probes for it (ReverseMissing does) before it returns,
+		// under a bound of its own, as the finish may have used all of its own.
+		reverseCtx, cancelReverse := context.WithTimeout(context.WithoutCancel(ctx), rollbackBound(s))
+		defer cancelReverse()
+
+		reversed, reverseErr := w.ReverseMissing(reverseCtx, tx, *txid, blockHeight)
 		if reverseErr != nil {
 			w.ReportUncheckedReleases([]chainhash.Hash{*txid})
 
