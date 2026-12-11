@@ -79,15 +79,16 @@ func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block
 
 	checkCancel()
 
+	// A block with no subtrees has nothing to keep or count; its header is checked so its children
+	// can be.
+	if len(block.Subtrees) == 0 {
+		return
+	}
+
 	if err != nil {
 		u.logger.Warnf("[keepQueuedBlockSubtrees][%s] did not keep the queued block's subtree files: %v", block.Hash().String(), err)
 		prometheusBlockValidationQueuedKeeps.WithLabelValues(queuedKeepResultNotChecked).Inc()
 
-		return
-	}
-
-	// A block with no subtrees has nothing to keep; its header is checked so its children can be.
-	if len(block.Subtrees) == 0 {
 		return
 	}
 
@@ -160,15 +161,19 @@ func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block
 				mu.Unlock()
 			}, "[keepQueuedBlockSubtrees][%s] subtree %s", block.Hash().String(), subtreeHash.String())
 
-			missing := 0
+			// Validation reads a subtree's node list from its subtree or to-check file, so a subtree
+			// with neither is not kept, whatever other files it has.
+			listed := false
 
 			for _, fileType := range queuedSubtreeFileTypes {
 				setErr := u.subtreeStore.SetDAH(ctx, subtreeHash[:], fileType, dah, options.WithExtendOnly())
 
 				switch {
 				case setErr == nil:
+					if fileType == fileformat.FileTypeSubtree || fileType == fileformat.FileTypeSubtreeToCheck {
+						listed = true
+					}
 				case subtreeAbsent(setErr):
-					missing++
 				default:
 					mu.Lock()
 					failed++
@@ -177,7 +182,7 @@ func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block
 				}
 			}
 
-			if missing == len(queuedSubtreeFileTypes) {
+			if !listed {
 				mu.Lock()
 				absent++
 				mu.Unlock()
@@ -199,7 +204,7 @@ func (u *Server) keepQueuedBlockSubtrees(ctx context.Context, block *model.Block
 
 	// A subtree file that arrives after the keep keeps its arrival height.
 	if absent > 0 {
-		u.logger.Warnf("[keepQueuedBlockSubtrees][%s] %d subtrees had none of their files in the store to keep until height %d", block.Hash().String(), absent, dah)
+		u.logger.Warnf("[keepQueuedBlockSubtrees][%s] %d subtrees had neither their subtree nor their to-check file in the store to keep until height %d", block.Hash().String(), absent, dah)
 	}
 
 	result := queuedKeepResultKept
@@ -305,9 +310,9 @@ func (u *Server) queuedKeepChecked() *checkedHeaders {
 	return u.queuedKeepCheckedHeaders
 }
 
-// checkedHeaders holds up to max headers. When full it drops the lowest, so headers below the queue
-// go before the queued ancestors a difficulty calculation reads, and it does not add a header lower
-// than every one it holds.
+// checkedHeaders holds up to max headers. When full it adds a header only if it is higher than the
+// lowest one held, and drops that lowest one, so headers below the queue go before the queued
+// ancestors a difficulty calculation reads.
 type checkedHeaders struct {
 	mu      sync.Mutex
 	max     int
@@ -349,7 +354,7 @@ func (c *checkedHeaders) add(header *blockchain.BranchHeader) {
 			}
 		}
 
-		if header.Height < lowestHeight {
+		if header.Height <= lowestHeight {
 			return
 		}
 

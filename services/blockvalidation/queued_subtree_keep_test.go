@@ -90,6 +90,9 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		// subtreePartial one with only its subtree file, stored without a delete-at height.
 		subtreeMissing bool
 		subtreePartial bool
+		// subtreeDataOnly lists a second subtree with only its data file, stored without a
+		// delete-at height.
+		subtreeDataOnly bool
 		// lastSubtreeMissing lists a last subtree whose file has not arrived, so the list cannot be
 		// bound to the header.
 		lastSubtreeMissing bool
@@ -116,6 +119,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		{name: "a panicking extension keeps the arrival height", storePanics: true},
 		{name: "a subtree with no files in the store is counted absent", subtreeMissing: true, kept: true},
 		{name: "a subtree with some of its files in the store is counted kept", subtreePartial: true, kept: true},
+		{name: "a subtree with only its data file is counted absent", subtreeDataOnly: true, kept: true},
 		{name: "a block whose last subtree has not arrived keeps the arrival height", lastSubtreeMissing: true},
 		{name: "a permanent file stays permanent", permanent: true},
 	} {
@@ -203,7 +207,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 			var middleHash chainhash.Hash
 			var lastHash chainhash.Hash
 			var lastBytes []byte
-			if tt.subtreeMissing || tt.subtreePartial {
+			if tt.subtreeMissing || tt.subtreePartial || tt.subtreeDataOnly {
 				label := "a subtree not stored yet"
 				if tt.subtreePartial {
 					label = "a subtree with only its subtree file"
@@ -220,7 +224,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 				}
 			}
 
-			if tt.storeHoldsPastDeadline || tt.subtreeMissing || tt.subtreePartial || tt.lastSubtreeMissing {
+			if tt.storeHoldsPastDeadline || tt.subtreeMissing || tt.subtreePartial || tt.subtreeDataOnly || tt.lastSubtreeMissing {
 				last, err := subtreepkg.NewTreeByLeafCount(2)
 				require.NoError(t, err)
 				require.NoError(t, last.AddNode(chainhash.HashH([]byte("last subtree transaction one")), 1, 100))
@@ -283,6 +287,10 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 				block.Height = *tt.claimedHeight
 			}
 
+			if tt.subtreeDataOnly {
+				require.NoError(t, fileStore.Set(ctx, middleHash[:], fileformat.FileTypeSubtreeData, []byte("subtree data")))
+			}
+
 			if tt.subtreePartial {
 				require.NoError(t, fileStore.Set(ctx, middleHash[:], fileformat.FileTypeSubtree, []byte("subtree file")))
 			}
@@ -298,7 +306,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 					require.NoError(t, fileStore.SetDAH(ctx, subtreeHash[:], fileType, 0))
 				}
 			}
-			if tt.storeHoldsPastDeadline || tt.subtreeMissing || tt.subtreePartial {
+			if tt.storeHoldsPastDeadline || tt.subtreeMissing || tt.subtreePartial || tt.subtreeDataOnly {
 				require.NoError(t, fileStore.Set(ctx, lastHash[:], fileformat.FileTypeSubtree, lastBytes, options.WithDeleteAt(arrivalDAH)))
 			}
 
@@ -356,7 +364,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 				wantResult = queuedKeepResultDeadline
 			case tt.storeFails || tt.storePanics:
 				wantResult = queuedKeepResultStoreFailure
-			case tt.subtreeMissing:
+			case tt.subtreeMissing || tt.subtreeDataOnly:
 				wantResult = queuedKeepResultAbsent
 			}
 
@@ -401,7 +409,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 			}
 
 			wantScheduled := len(subtreeFileTypes)
-			if tt.storeHoldsPastDeadline || tt.subtreeMissing || tt.subtreePartial {
+			if tt.storeHoldsPastDeadline || tt.subtreeMissing || tt.subtreePartial || tt.subtreeDataOnly {
 				wantScheduled++
 			}
 			require.Len(t, scheduled, wantScheduled)
@@ -442,22 +450,23 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		require.Equal(t, ^uint32(0), s.queuedKeepHeight(^uint32(0)))
 	})
 
-	t.Run("checked headers drop the lowest past their bound", func(t *testing.T) {
+	t.Run("checked headers drop the lowest past their bound, and add only a higher one", func(t *testing.T) {
 		checked := newCheckedHeaders(2)
 		header := func(version int32) *model.BlockHeader {
 			return &model.BlockHeader{Version: uint32(version), HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{}} //nolint:gosec // a small test version
 		}
-		at10, at5, at20, at1 := header(1), header(2), header(3), header(4)
+		at10, at5, at20, at1, alsoAt10 := header(1), header(2), header(3), header(4), header(5)
 
-		// Added out of height order, so dropping the oldest would drop the block at 10.
-		for _, added := range []*blockchain.BranchHeader{{Header: at10, Height: 10}, {Header: at5, Height: 5}, {Header: at5, Height: 5}, {Header: at20, Height: 20}, {Header: at1, Height: 1}} {
+		// Added out of height order, so dropping the oldest would drop the block at 10; a second
+		// header at the lowest height held must not push the first out.
+		for _, added := range []*blockchain.BranchHeader{{Header: at10, Height: 10}, {Header: at5, Height: 5}, {Header: at5, Height: 5}, {Header: at20, Height: 20}, {Header: at1, Height: 1}, {Header: alsoAt10, Height: 10}} {
 			checked.add(added)
 		}
 
 		for _, held := range []struct {
 			header *model.BlockHeader
 			found  bool
-		}{{at10, true}, {at20, true}, {at5, false}, {at1, false}} {
+		}{{at10, true}, {at20, true}, {at5, false}, {at1, false}, {alsoAt10, false}} {
 			_, found := checked.get(*held.header.Hash())
 			require.Equal(t, held.found, found, "only the two highest headers are held")
 		}

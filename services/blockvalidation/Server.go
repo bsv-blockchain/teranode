@@ -204,7 +204,8 @@ type Server struct {
 	// queuedKeepSlotWeighted lets one queued block's keep run at a time; queuedKeepSlot creates it.
 	queuedKeepSlotWeighted *semaphore.Weighted
 	queuedKeepSlotOnce     sync.Once
-	// queuedKeepCheckedHeaders are the queued headers whose difficulty a keep checked.
+	// queuedKeepCheckedHeaders are the queued headers that passed checkedQueuedBlockHeight, up to
+	// queuedKeepCheckedMax.
 	queuedKeepCheckedHeaders *checkedHeaders
 
 	// blockClassifier determines the priority of blocks for processing
