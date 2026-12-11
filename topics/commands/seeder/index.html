@@ -7510,7 +7510,9 @@ mandatory; a missing sidecar always falls back to a warning.</p>
 <li><code>skipStore</code>: Boolean flag to skip storing UTXOs (for testing purposes); refused at
   <code>utxostore_laneMigration=shadow</code>.</li>
 <li><code>utxostore_laneMigration</code>: At <code>shadow</code> the seeder writes lane positions and rows
-  (see 2.4); <code>rows</code> and <code>lanes</code> are refused.</li>
+  (see 2.4); <code>rows</code> and <code>lanes</code> are refused. At <code>off</code> an import is refused while the
+  newest historical lane conversion segment is complete; run
+  <code>teranode-cli convert-lane-history --reopen --manifest &lt;path&gt;</code> first.</li>
 </ul>
 <p><code>cmd/seeder/README.md</code> has the worker-count and external-store settings with more detail. Lane migration is in section 2.4.</p>
 <h2 id="8-known-limitations">8. Known Limitations<a class="headerlink" href="#8-known-limitations" title="Permanent link">&para;</a></h2>
