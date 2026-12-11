@@ -137,34 +137,34 @@ func TestNullStoreCreateFirstNoOps(t *testing.T) {
 	ctx := context.Background()
 	tx := &bt.Tx{}
 
-	assert.False(t, store.SupportsCreateFirst())
-	assert.NoError(t, store.FinalizeTransaction(ctx, tx, nil, nil))
+	require.False(t, store.SupportsCreateFirst())
+	require.NoError(t, store.FinalizeTransaction(ctx, tx, nil, nil))
 
 	began, err := store.BeginCreateFirstRollback(ctx, tx.TxIDChainHash(), nil)
-	assert.NoError(t, err)
-	assert.False(t, began, "a store with no records has nothing to roll back")
+	require.NoError(t, err)
+	require.False(t, began, "a store with no records has nothing to roll back")
 
 	took, err := store.TakeRollbackHold(ctx, tx.TxIDChainHash(), nil)
-	assert.NoError(t, err)
-	assert.False(t, took)
-	assert.NoError(t, store.ReleaseRollbackHold(ctx, tx.TxIDChainHash(), nil))
+	require.NoError(t, err)
+	require.False(t, took)
+	require.NoError(t, store.ReleaseRollbackHold(ctx, tx.TxIDChainHash(), nil))
 
 	lease, leased, err := store.TakeSpendLease(ctx, tx.TxIDChainHash(), nil)
-	assert.NoError(t, err)
-	assert.False(t, leased, "a store with no records has nothing to lease")
-	assert.Nil(t, lease)
-	assert.NoError(t, store.ReleaseSpendLease(ctx, tx.TxIDChainHash(), nil, []byte{1}))
+	require.NoError(t, err)
+	require.False(t, leased, "a store with no records has nothing to lease")
+	require.Nil(t, lease)
+	require.NoError(t, store.ReleaseSpendLease(ctx, tx.TxIDChainHash(), nil, []byte{1}))
 
 	live, err := store.SpendLeasesLive(ctx, tx.TxIDChainHash(), nil)
-	assert.NoError(t, err)
-	assert.False(t, live)
-	assert.NoError(t, store.EndCreateFirstRollback(ctx, tx.TxIDChainHash(), nil))
+	require.NoError(t, err)
+	require.False(t, live)
+	require.NoError(t, store.EndCreateFirstRollback(ctx, tx.TxIDChainHash(), nil))
 
 	cleared, err := store.ClearCreateFirstHold(ctx, tx.TxIDChainHash(), false)
-	assert.NoError(t, err)
-	assert.False(t, cleared)
+	require.NoError(t, err)
+	require.False(t, cleared)
 
 	hashes, err := store.QueryStaleCreatingTxs(ctx, 100, 0)
-	assert.NoError(t, err)
-	assert.Nil(t, hashes)
+	require.NoError(t, err)
+	require.Nil(t, hashes)
 }

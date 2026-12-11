@@ -604,8 +604,8 @@ func TestBeginCreateFirstRollback_Delegates(t *testing.T) {
 
 	began, err := store.BeginCreateFirstRollback(ctx, hash, []byte{1})
 
-	assert.True(t, began)
-	assert.Equal(t, expectedErr, err)
+	require.True(t, began)
+	require.Equal(t, expectedErr, err)
 	mockStore.AssertExpectations(t)
 }
 
