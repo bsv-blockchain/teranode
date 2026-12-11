@@ -93,6 +93,239 @@ func (x *HealthResponse) GetTimestamp() *timestamppb.Timestamp {
 	return nil
 }
 
+// ListAlertsRequest pages through stored alerts, newest first.
+type ListAlertsRequest struct {
+	state protoimpl.MessageState `protogen:"open.v1"`
+	// limit is the maximum number of alerts to return; 0 means 100, values above 1000 are capped
+	Limit uint32 `protobuf:"varint,1,opt,name=limit,proto3" json:"limit,omitempty"`
+	// offset is the number of newest alerts to skip
+	Offset        uint32 `protobuf:"varint,2,opt,name=offset,proto3" json:"offset,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *ListAlertsRequest) Reset() {
+	*x = ListAlertsRequest{}
+	mi := &file_services_alert_alert_api_alert_api_proto_msgTypes[1]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListAlertsRequest) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListAlertsRequest) ProtoMessage() {}
+
+func (x *ListAlertsRequest) ProtoReflect() protoreflect.Message {
+	mi := &file_services_alert_alert_api_alert_api_proto_msgTypes[1]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListAlertsRequest.ProtoReflect.Descriptor instead.
+func (*ListAlertsRequest) Descriptor() ([]byte, []int) {
+	return file_services_alert_alert_api_alert_api_proto_rawDescGZIP(), []int{1}
+}
+
+func (x *ListAlertsRequest) GetLimit() uint32 {
+	if x != nil {
+		return x.Limit
+	}
+	return 0
+}
+
+func (x *ListAlertsRequest) GetOffset() uint32 {
+	if x != nil {
+		return x.Offset
+	}
+	return 0
+}
+
+// AlertInfo is one stored alert, decoded for display.
+type AlertInfo struct {
+	state          protoimpl.MessageState `protogen:"open.v1"`
+	SequenceNumber uint32                 `protobuf:"varint,1,opt,name=sequence_number,json=sequenceNumber,proto3" json:"sequence_number,omitempty"`
+	Hash           string                 `protobuf:"bytes,2,opt,name=hash,proto3" json:"hash,omitempty"`
+	// alert_type is the numeric type from the signed message; 0 when it could not be decoded
+	AlertType uint32 `protobuf:"varint,3,opt,name=alert_type,json=alertType,proto3" json:"alert_type,omitempty"`
+	// type_name is a stable identifier such as "informational" or "freeze_utxo", or "unknown"
+	TypeName string `protobuf:"bytes,4,opt,name=type_name,json=typeName,proto3" json:"type_name,omitempty"`
+	// timestamp is the signed alert time; unset when the message could not be decoded
+	Timestamp *timestamppb.Timestamp `protobuf:"bytes,5,opt,name=timestamp,proto3" json:"timestamp,omitempty"`
+	// received_at is when this node stored the alert
+	ReceivedAt *timestamppb.Timestamp `protobuf:"bytes,6,opt,name=received_at,json=receivedAt,proto3" json:"received_at,omitempty"`
+	Processed  bool                   `protobuf:"varint,7,opt,name=processed,proto3" json:"processed,omitempty"`
+	// summary is a one-line description of the alert's payload; empty when it could not be decoded
+	Summary string `protobuf:"bytes,8,opt,name=summary,proto3" json:"summary,omitempty"`
+	// raw is the hex-encoded signed message as stored
+	Raw           string `protobuf:"bytes,9,opt,name=raw,proto3" json:"raw,omitempty"`
+	unknownFields protoimpl.UnknownFields
+	sizeCache     protoimpl.SizeCache
+}
+
+func (x *AlertInfo) Reset() {
+	*x = AlertInfo{}
+	mi := &file_services_alert_alert_api_alert_api_proto_msgTypes[2]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *AlertInfo) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*AlertInfo) ProtoMessage() {}
+
+func (x *AlertInfo) ProtoReflect() protoreflect.Message {
+	mi := &file_services_alert_alert_api_alert_api_proto_msgTypes[2]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use AlertInfo.ProtoReflect.Descriptor instead.
+func (*AlertInfo) Descriptor() ([]byte, []int) {
+	return file_services_alert_alert_api_alert_api_proto_rawDescGZIP(), []int{2}
+}
+
+func (x *AlertInfo) GetSequenceNumber() uint32 {
+	if x != nil {
+		return x.SequenceNumber
+	}
+	return 0
+}
+
+func (x *AlertInfo) GetHash() string {
+	if x != nil {
+		return x.Hash
+	}
+	return ""
+}
+
+func (x *AlertInfo) GetAlertType() uint32 {
+	if x != nil {
+		return x.AlertType
+	}
+	return 0
+}
+
+func (x *AlertInfo) GetTypeName() string {
+	if x != nil {
+		return x.TypeName
+	}
+	return ""
+}
+
+func (x *AlertInfo) GetTimestamp() *timestamppb.Timestamp {
+	if x != nil {
+		return x.Timestamp
+	}
+	return nil
+}
+
+func (x *AlertInfo) GetReceivedAt() *timestamppb.Timestamp {
+	if x != nil {
+		return x.ReceivedAt
+	}
+	return nil
+}
+
+func (x *AlertInfo) GetProcessed() bool {
+	if x != nil {
+		return x.Processed
+	}
+	return false
+}
+
+func (x *AlertInfo) GetSummary() string {
+	if x != nil {
+		return x.Summary
+	}
+	return ""
+}
+
+func (x *AlertInfo) GetRaw() string {
+	if x != nil {
+		return x.Raw
+	}
+	return ""
+}
+
+// ListAlertsResponse is one page of stored alerts.
+type ListAlertsResponse struct {
+	state  protoimpl.MessageState `protogen:"open.v1"`
+	Alerts []*AlertInfo           `protobuf:"bytes,1,rep,name=alerts,proto3" json:"alerts,omitempty"`
+	// total is the number of stored alerts
+	Total uint32 `protobuf:"varint,2,opt,name=total,proto3" json:"total,omitempty"`
+	// latest_sequence is the highest stored sequence number
+	LatestSequence uint32 `protobuf:"varint,3,opt,name=latest_sequence,json=latestSequence,proto3" json:"latest_sequence,omitempty"`
+	unknownFields  protoimpl.UnknownFields
+	sizeCache      protoimpl.SizeCache
+}
+
+func (x *ListAlertsResponse) Reset() {
+	*x = ListAlertsResponse{}
+	mi := &file_services_alert_alert_api_alert_api_proto_msgTypes[3]
+	ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+	ms.StoreMessageInfo(mi)
+}
+
+func (x *ListAlertsResponse) String() string {
+	return protoimpl.X.MessageStringOf(x)
+}
+
+func (*ListAlertsResponse) ProtoMessage() {}
+
+func (x *ListAlertsResponse) ProtoReflect() protoreflect.Message {
+	mi := &file_services_alert_alert_api_alert_api_proto_msgTypes[3]
+	if x != nil {
+		ms := protoimpl.X.MessageStateOf(protoimpl.Pointer(x))
+		if ms.LoadMessageInfo() == nil {
+			ms.StoreMessageInfo(mi)
+		}
+		return ms
+	}
+	return mi.MessageOf(x)
+}
+
+// Deprecated: Use ListAlertsResponse.ProtoReflect.Descriptor instead.
+func (*ListAlertsResponse) Descriptor() ([]byte, []int) {
+	return file_services_alert_alert_api_alert_api_proto_rawDescGZIP(), []int{3}
+}
+
+func (x *ListAlertsResponse) GetAlerts() []*AlertInfo {
+	if x != nil {
+		return x.Alerts
+	}
+	return nil
+}
+
+func (x *ListAlertsResponse) GetTotal() uint32 {
+	if x != nil {
+		return x.Total
+	}
+	return 0
+}
+
+func (x *ListAlertsResponse) GetLatestSequence() uint32 {
+	if x != nil {
+		return x.LatestSequence
+	}
+	return 0
+}
+
 var File_services_alert_alert_api_alert_api_proto protoreflect.FileDescriptor
 
 const file_services_alert_alert_api_alert_api_proto_rawDesc = "" +
@@ -101,10 +334,31 @@ const file_services_alert_alert_api_alert_api_proto_rawDesc = "" +
 	"\x0eHealthResponse\x12\x0e\n" +
 	"\x02ok\x18\x01 \x01(\bR\x02ok\x12\x18\n" +
 	"\adetails\x18\x02 \x01(\tR\adetails\x128\n" +
-	"\ttimestamp\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\ttimestamp2M\n" +
+	"\ttimestamp\x18\x03 \x01(\v2\x1a.google.protobuf.TimestampR\ttimestamp\"A\n" +
+	"\x11ListAlertsRequest\x12\x14\n" +
+	"\x05limit\x18\x01 \x01(\rR\x05limit\x12\x16\n" +
+	"\x06offset\x18\x02 \x01(\rR\x06offset\"\xc5\x02\n" +
+	"\tAlertInfo\x12'\n" +
+	"\x0fsequence_number\x18\x01 \x01(\rR\x0esequenceNumber\x12\x12\n" +
+	"\x04hash\x18\x02 \x01(\tR\x04hash\x12\x1d\n" +
+	"\n" +
+	"alert_type\x18\x03 \x01(\rR\talertType\x12\x1b\n" +
+	"\ttype_name\x18\x04 \x01(\tR\btypeName\x128\n" +
+	"\ttimestamp\x18\x05 \x01(\v2\x1a.google.protobuf.TimestampR\ttimestamp\x12;\n" +
+	"\vreceived_at\x18\x06 \x01(\v2\x1a.google.protobuf.TimestampR\n" +
+	"receivedAt\x12\x1c\n" +
+	"\tprocessed\x18\a \x01(\bR\tprocessed\x12\x18\n" +
+	"\asummary\x18\b \x01(\tR\asummary\x12\x10\n" +
+	"\x03raw\x18\t \x01(\tR\x03raw\"\x81\x01\n" +
+	"\x12ListAlertsResponse\x12,\n" +
+	"\x06alerts\x18\x01 \x03(\v2\x14.alert_api.AlertInfoR\x06alerts\x12\x14\n" +
+	"\x05total\x18\x02 \x01(\rR\x05total\x12'\n" +
+	"\x0flatest_sequence\x18\x03 \x01(\rR\x0elatestSequence2\x9a\x01\n" +
 	"\bAlertAPI\x12A\n" +
 	"\n" +
-	"HealthGRPC\x12\x16.google.protobuf.Empty\x1a\x19.alert_api.HealthResponse\"\x00B\x0eZ\f./;alert_apib\x06proto3"
+	"HealthGRPC\x12\x16.google.protobuf.Empty\x1a\x19.alert_api.HealthResponse\"\x00\x12K\n" +
+	"\n" +
+	"ListAlerts\x12\x1c.alert_api.ListAlertsRequest\x1a\x1d.alert_api.ListAlertsResponse\"\x00B\x0eZ\f./;alert_apib\x06proto3"
 
 var (
 	file_services_alert_alert_api_alert_api_proto_rawDescOnce sync.Once
@@ -118,21 +372,29 @@ func file_services_alert_alert_api_alert_api_proto_rawDescGZIP() []byte {
 	return file_services_alert_alert_api_alert_api_proto_rawDescData
 }
 
-var file_services_alert_alert_api_alert_api_proto_msgTypes = make([]protoimpl.MessageInfo, 1)
+var file_services_alert_alert_api_alert_api_proto_msgTypes = make([]protoimpl.MessageInfo, 4)
 var file_services_alert_alert_api_alert_api_proto_goTypes = []any{
 	(*HealthResponse)(nil),        // 0: alert_api.HealthResponse
-	(*timestamppb.Timestamp)(nil), // 1: google.protobuf.Timestamp
-	(*emptypb.Empty)(nil),         // 2: google.protobuf.Empty
+	(*ListAlertsRequest)(nil),     // 1: alert_api.ListAlertsRequest
+	(*AlertInfo)(nil),             // 2: alert_api.AlertInfo
+	(*ListAlertsResponse)(nil),    // 3: alert_api.ListAlertsResponse
+	(*timestamppb.Timestamp)(nil), // 4: google.protobuf.Timestamp
+	(*emptypb.Empty)(nil),         // 5: google.protobuf.Empty
 }
 var file_services_alert_alert_api_alert_api_proto_depIdxs = []int32{
-	1, // 0: alert_api.HealthResponse.timestamp:type_name -> google.protobuf.Timestamp
-	2, // 1: alert_api.AlertAPI.HealthGRPC:input_type -> google.protobuf.Empty
-	0, // 2: alert_api.AlertAPI.HealthGRPC:output_type -> alert_api.HealthResponse
-	2, // [2:3] is the sub-list for method output_type
-	1, // [1:2] is the sub-list for method input_type
-	1, // [1:1] is the sub-list for extension type_name
-	1, // [1:1] is the sub-list for extension extendee
-	0, // [0:1] is the sub-list for field type_name
+	4, // 0: alert_api.HealthResponse.timestamp:type_name -> google.protobuf.Timestamp
+	4, // 1: alert_api.AlertInfo.timestamp:type_name -> google.protobuf.Timestamp
+	4, // 2: alert_api.AlertInfo.received_at:type_name -> google.protobuf.Timestamp
+	2, // 3: alert_api.ListAlertsResponse.alerts:type_name -> alert_api.AlertInfo
+	5, // 4: alert_api.AlertAPI.HealthGRPC:input_type -> google.protobuf.Empty
+	1, // 5: alert_api.AlertAPI.ListAlerts:input_type -> alert_api.ListAlertsRequest
+	0, // 6: alert_api.AlertAPI.HealthGRPC:output_type -> alert_api.HealthResponse
+	3, // 7: alert_api.AlertAPI.ListAlerts:output_type -> alert_api.ListAlertsResponse
+	6, // [6:8] is the sub-list for method output_type
+	4, // [4:6] is the sub-list for method input_type
+	4, // [4:4] is the sub-list for extension type_name
+	4, // [4:4] is the sub-list for extension extendee
+	0, // [0:4] is the sub-list for field type_name
 }
 
 func init() { file_services_alert_alert_api_alert_api_proto_init() }
@@ -146,7 +408,7 @@ func file_services_alert_alert_api_alert_api_proto_init() {
 			GoPackagePath: reflect.TypeOf(x{}).PkgPath(),
 			RawDescriptor: unsafe.Slice(unsafe.StringData(file_services_alert_alert_api_alert_api_proto_rawDesc), len(file_services_alert_alert_api_alert_api_proto_rawDesc)),
 			NumEnums:      0,
-			NumMessages:   1,
+			NumMessages:   4,
 			NumExtensions: 0,
 			NumServices:   1,
 		},
