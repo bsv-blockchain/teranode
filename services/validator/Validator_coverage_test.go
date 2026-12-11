@@ -694,10 +694,6 @@ func TestValidator_ValidateInternal_CreateConflicting_MarksTheStoredFamily(t *te
 	}
 }
 
-// TestValidator_ValidateInternal_CreateConflicting_TxAlreadyExistsEvictsTxMeta pins
-// that marking an existing tx (and its spending descendants) conflicting also
-// evicts them from subtree validation's txmeta cache, which holds them as
-// non-conflicting from their original validation.
 // A duplicate submission reads the stored record once: the read that looks for a stopped settle or
 // release answers the "already exists" path too.
 func TestValidator_ValidateInternal_DuplicateReadsTheRecordOnce(t *testing.T) {
@@ -725,6 +721,10 @@ func TestValidator_ValidateInternal_DuplicateReadsTheRecordOnce(t *testing.T) {
 	mockStore.AssertNumberOfCalls(t, "GetMeta", 1)
 }
 
+// TestValidator_ValidateInternal_CreateConflicting_TxAlreadyExistsEvictsTxMeta pins
+// that marking an existing tx (and its spending descendants) conflicting also
+// evicts them from subtree validation's txmeta cache, which holds them as
+// non-conflicting from their original validation.
 func TestValidator_ValidateInternal_CreateConflicting_TxAlreadyExistsEvictsTxMeta(t *testing.T) {
 	ctx := context.Background()
 	logger := ulogger.TestLogger{}
