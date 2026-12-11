@@ -139,11 +139,16 @@ func (u *Server) keepQueuedBlock(ctx context.Context, block *model.Block, releas
 			return
 		}
 
-		bindCtx, bindCancel = context.WithTimeout(ctx, queuedKeepTimeout)
-		bindErr = block.CheckBodyBoundToHeaderFromStore(bindCtx, u.subtreeStore)
+		// A panic reading a peer's subtree file frees the slot and counts as not bound.
+		bindErr = func() (err error) {
+			defer u.queuedKeepBindSlots().Release(1)
+			defer recoverChildPanic(u.logger, recoveredPanicPathBlockFound, &err, nil, "[keepQueuedBlockSubtrees][%s] binding", block.Hash().String())
 
-		bindCancel()
-		u.queuedKeepBindSlots().Release(1)
+			bindCtx, bindCancel := context.WithTimeout(ctx, queuedKeepTimeout)
+			defer bindCancel()
+
+			return block.CheckBodyBoundToHeaderFromStore(bindCtx, u.subtreeStore)
+		}()
 
 		if bindErr != nil {
 			u.logger.Warnf("[keepQueuedBlockSubtrees][%s] did not keep the queued block's subtree files: body is not bound to its header: %v", block.Hash().String(), bindErr)

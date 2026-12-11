@@ -3,6 +3,7 @@ package blockvalidation
 import (
 	"context"
 	"encoding/binary"
+	"io"
 	"math/big"
 	"slices"
 	"strings"
@@ -82,6 +83,8 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		anotherKeepHolds bool
 		// bindingSlotsTaken takes every binding slot before the block is queued.
 		bindingSlotsTaken bool
+		// bindingPanics makes reading a subtree file for the binding panic.
+		bindingPanics bool
 		// intakeCancelled queues the block with a context already cancelled, as when the
 		// announcement's request ends first.
 		intakeCancelled bool
@@ -123,6 +126,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		{name: "a public header with a forged subtree list keeps the arrival height", forgedList: true},
 		{name: "a forged subtree list is not held for its unknown parent", forgedList: true, parentUnchecked: true},
 		{name: "a block whose binding finds no free slot keeps the arrival height", bindingSlotsTaken: true},
+		{name: "a binding that panics frees its slot and counts as not bound", bindingPanics: true},
 		{name: "a block queued by an announcement whose request has ended is kept", intakeCancelled: true, kept: true},
 		{name: "a forged subtree list is refused without waiting for the keep slot", forgedList: true, anotherKeepHolds: true},
 		{name: "a failed extension keeps the arrival height", storeFails: true},
@@ -284,6 +288,8 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 				s.subtreeStore = countingSetDAHStore{Store: fileStore, calls: &setDAHCalls}
 			case tt.setDAHAcceptsMisses:
 				s.subtreeStore = missAcceptingSetDAHStore{Store: fileStore}
+			case tt.bindingPanics:
+				s.subtreeStore = panicGetIoReaderStore{Store: fileStore}
 			case tt.storeHoldsPastDeadline:
 				s.subtreeStore = deadlineSetDAHStore{Store: fileStore, calls: &setDAHCalls}
 				timeout := queuedKeepTimeout
@@ -434,7 +440,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 				wantResult = queuedKeepResultWaiting
 			case tt.wrongBits || tt.futureTimestamp || tt.headerMissesTarget || tt.oldParent:
 				wantResult = queuedKeepResultNotChecked
-			case tt.forgedList || tt.lastSubtreeMissing:
+			case tt.forgedList || tt.lastSubtreeMissing || tt.bindingPanics:
 				wantResult = queuedKeepResultNotBound
 			case tt.anotherKeepHolds && !tt.anotherKeepEnds, tt.bindingSlotsTaken:
 				wantResult = queuedKeepResultNoSlot
@@ -638,6 +644,15 @@ func mineQueuedHeader(parent *model.BlockHeader, bits model.NBit, timestamp uint
 	}
 
 	return header
+}
+
+// panicGetIoReaderStore panics on every read, as a deserializer might on a malformed peer file.
+type panicGetIoReaderStore struct {
+	blob.Store
+}
+
+func (panicGetIoReaderStore) GetIoReader(context.Context, []byte, fileformat.FileType, ...options.FileOption) (io.ReadCloser, error) {
+	panic("reading a malformed subtree file")
 }
 
 // missAcceptingSetDAHStore returns nil from SetDAH for a missing file, as the memory and S3 stores do.
