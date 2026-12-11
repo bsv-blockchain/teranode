@@ -208,15 +208,14 @@ func releaseLocksOnMine(ctx context.Context, q querier, txids [][]byte, floor in
 	return released, nil
 }
 
-// minedCopy is one containment row the insert wrote, and whether the payload it copied was locked.
-type minedCopy struct {
+// clearedRow is one identity row the marker clear cleared, and whether that row is locked.
+type clearedRow struct {
 	txid   chainhash.Hash
 	locked bool
 }
 
-// insertMined runs the insert for one leaf group and returns the rows it wrote. Each row says
-// whether the payload it copied, from the identity row or an earlier containment row, carried
-// the locked bit, so the mine can skip the release for transactions that were not locked.
+// insertMined runs the insert for one leaf group and returns the txids it wrote a containment
+// row for.
 func (s *Store) insertMined(ctx context.Context, q querier, g leafBatch, info utxo.MinedBlockInfo, floor int32) ([]chainhash.Hash, error) {
 	rows, err := q.Query(ctx, s.recordMinedForm(), g.leaf, g.txids,
 		int32(info.BlockHeight), int32(info.BlockID), int32(info.SubtreeIdx), floor, FlagLocked) //nolint:gosec // heights and ids fit
@@ -246,7 +245,7 @@ func (s *Store) insertMined(ctx context.Context, q querier, g leafBatch, info ut
 
 // clearMarker clears one leaf group's unmined markers and returns each row it cleared with
 // whether that row is locked (clearMarkerSQL).
-func clearMarker(ctx context.Context, q querier, g leafBatch) ([]minedCopy, error) {
+func clearMarker(ctx context.Context, q querier, g leafBatch) ([]clearedRow, error) {
 	rows, err := q.Query(ctx, clearMarkerSQL, g.leaf, g.txids, FlagLocked)
 	if err != nil {
 		return nil, errors.NewStorageError("[utxoset][SetMinedMulti] clear marker", err)
@@ -256,10 +255,10 @@ func clearMarker(ctx context.Context, q querier, g leafBatch) ([]minedCopy, erro
 }
 
 // scanLockedRows reads clearMarker's (txid, locked) rows, and closes them.
-func scanLockedRows(rows pgx.Rows, capacity int, what string) ([]minedCopy, error) {
+func scanLockedRows(rows pgx.Rows, capacity int, what string) ([]clearedRow, error) {
 	defer rows.Close()
 
-	out := make([]minedCopy, 0, capacity)
+	out := make([]clearedRow, 0, capacity)
 
 	for rows.Next() {
 		var (
@@ -271,7 +270,7 @@ func scanLockedRows(rows pgx.Rows, capacity int, what string) ([]minedCopy, erro
 			return nil, errors.NewStorageError("[utxoset][SetMinedMulti] %s", what, err)
 		}
 
-		out = append(out, minedCopy{txid: chainhash.Hash(txid), locked: locked})
+		out = append(out, clearedRow{txid: chainhash.Hash(txid), locked: locked})
 	}
 
 	if err := rows.Err(); err != nil {

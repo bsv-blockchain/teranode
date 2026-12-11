@@ -23,13 +23,18 @@ import (
 func TestMiningReleasesTheLockSoChildrenCanSpend(t *testing.T) {
 	parallelOnOwnDatabase(t)
 
-	for _, onLongestChain := range []bool{true, false} {
-		name := "longest chain"
-		if !onLongestChain {
-			name = "fork block"
-		}
-
-		t.Run(name, func(t *testing.T) {
+	// belowFloor puts the tip far enough ahead that the block sits below the release's lookup
+	// floor (a fork block found late), which the release's floored probe cannot reach.
+	for _, tc := range []struct {
+		name           string
+		onLongestChain bool
+		belowFloor     bool
+	}{
+		{name: "longest chain", onLongestChain: true},
+		{name: "fork block"},
+		{name: "fork block below the lookup floor", belowFloor: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			s, ctx := newUncheckpointedStore(t)
 
 			const height = 1000
@@ -43,9 +48,19 @@ func TestMiningReleasesTheLockSoChildrenCanSpend(t *testing.T) {
 			_, _, err = s.SpendAndCreate(ctx, early, height)
 			require.ErrorIs(t, err, errors.ErrTxLocked)
 
+			if tc.belowFloor {
+				require.NoError(t, s.SetBlockHeight(height+1+s.lookupReach()+2*TxMinedPartitionBlocks))
+				require.Greater(t, s.lookupFloor(), int32(height+1), "the block must sit below the lookup floor")
+			}
+
 			_, err = s.SetMinedMulti(ctx, []*chainhash.Hash{parent.TxIDChainHash()},
-				utxo.MinedBlockInfo{BlockID: 7, BlockHeight: height + 1, SubtreeIdx: 0, OnLongestChain: onLongestChain})
+				utxo.MinedBlockInfo{BlockID: 7, BlockHeight: height + 1, SubtreeIdx: 0, OnLongestChain: tc.onLongestChain})
 			require.NoError(t, err)
+
+			var lockedRows int
+			require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM tx_mined WHERE txid = $1 AND (flags & $2::smallint) <> 0`,
+				hashBytes(parent), FlagLocked).Scan(&lockedRows))
+			require.Zero(t, lockedRows, "the mine left a locked containment row")
 
 			child := payFrom(t, 2, []*bt.Tx{parent}, []uint32{0})
 			_, _, err = s.SpendAndCreate(ctx, child, height+2)
@@ -56,32 +71,6 @@ func TestMiningReleasesTheLockSoChildrenCanSpend(t *testing.T) {
 			require.False(t, got.Locked, "a mined transaction still reports itself locked")
 		})
 	}
-}
-
-// A block below the lookup floor (a fork block found late, while the tip is far ahead) gets a
-// containment row the release's floored probe cannot reach, so the row must be written unlocked.
-func TestMiningAForkBlockBelowTheLookupFloorWritesAnUnlockedRow(t *testing.T) {
-	parallelOnOwnDatabase(t)
-
-	s, ctx := newUncheckpointedStore(t)
-
-	const height = 1000
-
-	parent := mkTx(t, 2, 5_000)
-	_, err := s.Create(ctx, parent, height, utxo.WithLocked(true))
-	require.NoError(t, err)
-
-	require.NoError(t, s.SetBlockHeight(height+1+s.lookupReach()+2*TxMinedPartitionBlocks))
-	require.Greater(t, s.lookupFloor(), int32(height+1), "the block must sit below the lookup floor")
-
-	_, err = s.SetMinedMulti(ctx, []*chainhash.Hash{parent.TxIDChainHash()},
-		utxo.MinedBlockInfo{BlockID: 7, BlockHeight: height + 1, OnLongestChain: false})
-	require.NoError(t, err)
-
-	var locked int
-	require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM tx_mined WHERE txid = $1 AND (flags & $2::smallint) <> 0`,
-		hashBytes(parent), FlagLocked).Scan(&locked))
-	require.Zero(t, locked, "the mine wrote a locked containment row below the lookup floor")
 }
 
 // Below the checkpoint quick validation creates a block's transactions locked and with their
