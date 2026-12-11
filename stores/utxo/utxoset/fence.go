@@ -2,7 +2,6 @@ package utxoset
 
 import (
 	"context"
-	"time"
 
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/jackc/pgx/v5"
@@ -60,66 +59,6 @@ func (s *Store) takeFenceShared(ctx context.Context, dbTx pgx.Tx) (fenceState, e
 	}
 
 	return fenceState{droppedFloor: floors.DroppedFloor, fence: floors.StampFence}, nil
-}
-
-// holdFence takes the fence lock shared in a transaction of its own and returns the release that
-// ends that transaction. Its connection is held while the caller's other transactions run on
-// other connections, so at most a quarter of the pool may be held this way at once
-// (fenceHolderSlots), and those transactions never wait for a second connection. They take the
-// lock shared too, and while the stamp is queued for the exclusive lock they wait behind it, as
-// does any transaction taking it shared; the stamp's lock_timeout (fenceLockTimeout) ends that
-// wait.
-func (s *Store) holdFence(ctx context.Context) (func(), error) {
-	slots := s.fenceHolderSlots()
-
-	select {
-	case slots <- struct{}{}:
-	case <-ctx.Done():
-		return nil, errors.NewStorageError("[utxoset][fence] wait to hold shared", ctx.Err())
-	}
-
-	dbTx, err := s.pool.Begin(ctx)
-	if err != nil {
-		<-slots
-
-		return nil, errors.NewStorageError("[utxoset][fence] begin hold", err)
-	}
-
-	if _, err := s.takeFenceShared(ctx, dbTx); err != nil {
-		endFenceHold(ctx, dbTx)
-		<-slots
-
-		return nil, err
-	}
-
-	release := func() {
-		endFenceHold(ctx, dbTx)
-		<-slots
-	}
-
-	return release, nil
-}
-
-// fenceReleaseTimeout bounds the rollback that ends a fence hold.
-const fenceReleaseTimeout = 5 * time.Second
-
-// endFenceHold rolls back a fence-holding transaction, even after the caller's context has ended,
-// but for no longer than fenceReleaseTimeout. A rollback that fails closes the connection, which
-// ends the transaction on the server.
-func endFenceHold(ctx context.Context, dbTx pgx.Tx) {
-	releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), fenceReleaseTimeout)
-	defer cancel()
-
-	_ = dbTx.Rollback(releaseCtx)
-}
-
-// fenceHolderSlots is the semaphore holdFence takes a slot of: a quarter of the pool, at least one.
-func (s *Store) fenceHolderSlots() chan struct{} {
-	s.fenceHoldersOnce.Do(func() {
-		s.fenceHolders = make(chan struct{}, max(1, int(s.pool.Config().MaxConns)/4))
-	})
-
-	return s.fenceHolders
 }
 
 // fencedRowsSQL counts the caller's transaction ids that have a row for one block. The height

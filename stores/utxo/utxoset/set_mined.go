@@ -550,6 +550,13 @@ func (n *mineNotes) count() {
 	}
 }
 
+// leafConcurrency is how many of a call's leaf transactions run at once. Each holds one pool
+// connection and takes no second one, so, as multiConcurrency does, at most half the pool, and
+// at most one per leaf.
+func (s *Store) leafConcurrency() int {
+	return min(max(int(s.pool.Config().MaxConns)/2, 1), NumLeaves)
+}
+
 // recordMinedByLeaf records the block against each leaf group of txids in its own database
 // transaction, all of them side by side, and reads each group's block ids back. It returns the
 // merged block ids, the merged lane positions (nil unless wantLanes), and the transactions of
@@ -575,10 +582,13 @@ func (n *mineNotes) count() {
 //     setTxMined, quick validation and its heal through SetMinedMultiChunked, and repair_unmined.
 //     A leaf that commits while another fails leaves the state one call committing while a later
 //     one fails already left, which each caller already recovers from, and a retry inserts no
-//     containment row twice. Each leaf takes the fence lock and reads the fence in its own
-//     transaction, and a call of several leaves also holds the lock for the whole call
-//     (holdFence), so while the holder's session lasts the fence cannot rise between two
-//     leaves' commits.
+//     containment row twice.
+//   - Each leaf takes the fence lock and reads the fence in its own transaction, so no leaf
+//     writes under a fence it did not read. The fence can rise between two leaves' commits, as
+//     it can between two calls. Block validation is not exposed to that: the stamp does not
+//     fence a partition while one of its main-chain blocks has mined_set false. A caller that
+//     marks a block whose mined_set is already true, as repair_unmined can, may have a later
+//     leaf refused with the boundary error, as a later call can be.
 func (s *Store) recordMinedByLeaf(ctx context.Context, txids [][]byte, info utxo.MinedBlockInfo, floor int32,
 	wantLanes bool) (map[chainhash.Hash][]uint32, map[chainhash.Hash]uint64, map[chainhash.Hash]struct{}, error) {
 	type leafResult struct {
@@ -588,35 +598,14 @@ func (s *Store) recordMinedByLeaf(ctx context.Context, txids [][]byte, info utxo
 	}
 
 	groups := leafGroups(txids)
-
-	// A pool of one connection cannot run a leaf beside the transaction holding the fence, so it
-	// writes the whole call in one transaction, as before the split.
-	if s.pool.Config().MaxConns < 2 {
-		groups = []leafBatch{{txids: txids}}
-	}
-
 	results := make([]leafResult, len(groups))
-
-	// With more than one leaf, the call also holds the fence lock shared until every leaf has
-	// committed, so the pruner cannot raise the fence between two leaves' commits and leave a
-	// main-chain block half recorded below it, which no retry could finish. If the server ends
-	// the holder's session, the hold is lost and the fence can rise mid-call; each leaf still
-	// takes the lock and reads the fence in its own transaction, so a leaf that has not
-	// committed is then judged against the raised fence.
-	if len(groups) > 1 {
-		release, err := s.holdFence(ctx)
-		if err != nil {
-			return nil, nil, nil, err
-		}
-
-		defer release()
-	}
 
 	// Each skip or refusal is counted once per call, however many leaves met it.
 	notes := &mineNotes{}
 	defer notes.count()
 
 	g, gCtx := errgroup.WithContext(ctx)
+	g.SetLimit(s.leafConcurrency())
 
 	for i, grp := range groups {
 		g.Go(func() error {

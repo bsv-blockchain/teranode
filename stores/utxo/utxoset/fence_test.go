@@ -332,6 +332,7 @@ func TestFencedRecordMinedAndUnMine(t *testing.T) {
 	require.Contains(t, err.Error(), "[utxoset][boundary]")
 	require.Equal(t, refusedBefore+1, testutil.ToFloat64(boundaryRefusals.WithLabelValues("record_mined")))
 	require.Equal(t, 1, minedRows(t, s, ctx, tx))
+	require.Equal(t, 1, minedRows(t, s, ctx, other), "no leaf wrote below the fence")
 
 	// An un-mine of the winner: the boundary error, nothing deleted.
 	unmineRefused := testutil.ToFloat64(boundaryRefusals.WithLabelValues("un_mine"))
