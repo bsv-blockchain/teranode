@@ -521,6 +521,12 @@ func TestSetMinedRecordsEachLeafWithoutWaitingForTheOthers(t *testing.T) {
 
 	held, other := twoLeafTxs(t)
 
+	// Leaves are written in ascending order, so the held leaf goes first: run one at a time, the
+	// other leaf would wait behind it and never commit.
+	if LeafFor(hashBytes(held)) > LeafFor(hashBytes(other)) {
+		held, other = other, held
+	}
+
 	for _, tx := range []*bt.Tx{held, other} {
 		_, err := s.Create(ctx, tx, 700_000)
 		require.NoError(t, err)
