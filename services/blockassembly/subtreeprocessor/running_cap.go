@@ -669,6 +669,17 @@ func (stp *SubtreeProcessor) spendsCapDroppedLocked(inpoints *subtreepkg.TxInpoi
 	return false
 }
 
+// retryPendingCapDrops is lockPendingCapDrops for the dequeue loop, which passes every
+// blockassembly_idle_sleep_duration while idle. After a failed lock or walk it tries again only once
+// a new drop is recorded; a block's applyRunningCap retries regardless.
+func (stp *SubtreeProcessor) retryPendingCapDrops(ctx context.Context) {
+	if failed := stp.capLockFailedSeq.Load(); failed != 0 && failed-1 == stp.capDropSeq.Load() {
+		return
+	}
+
+	stp.lockPendingCapDrops(ctx)
+}
+
 // lockPendingCapDrops locks the dropped transactions whose lock has not committed: those kept out
 // on arrival. The validator unlocks a transaction once block assembly has taken its handoff, and that
 // unlock can land after this lock, leaving the record unlocked in the store. The dropped set keeps it
@@ -683,6 +694,8 @@ func (stp *SubtreeProcessor) lockPendingCapDrops(ctx context.Context) {
 
 		return
 	}
+
+	seq := stp.capDropSeq.Load()
 
 	pending := make([]chainhash.Hash, 0, stp.capPendingLock)
 	heights := make(map[chainhash.Hash]uint32, stp.capPendingLock)
@@ -701,6 +714,7 @@ func (stp *SubtreeProcessor) lockPendingCapDrops(ctx context.Context) {
 
 	locked, forkMined, err := stp.utxoStore.LockUnmined(ctx, pending)
 	if err != nil {
+		stp.capLockFailedSeq.Store(seq + 1)
 		prometheusRunningCapLockFailures.Inc()
 		stp.logger.Warnf("[runningCap] locking %d transactions kept out on arrival failed, the next dequeue or block retries: %v", len(pending), err)
 
@@ -721,6 +735,8 @@ func (stp *SubtreeProcessor) lockPendingCapDrops(ctx context.Context) {
 
 		descendants, ok := stp.dropPooledDescendants(ctx, forkMined, nil, height)
 		if !ok {
+			stp.capLockFailedSeq.Store(seq + 1)
+
 			walkAgain = make(map[chainhash.Hash]struct{}, len(forkMined))
 			for _, hash := range forkMined {
 				walkAgain[hash] = struct{}{}
@@ -728,6 +744,10 @@ func (stp *SubtreeProcessor) lockPendingCapDrops(ctx context.Context) {
 		} else if descendants != 0 {
 			stp.logger.Infof("[runningCap] %d transactions kept out on arrival were mined in a fork block; locked and dropped %d pooled descendants, the first parent %s", len(forkMined), descendants, forkMined[0])
 		}
+	}
+
+	if walkAgain == nil {
+		stp.capLockFailedSeq.Store(0)
 	}
 
 	stp.droppedMu.Lock()

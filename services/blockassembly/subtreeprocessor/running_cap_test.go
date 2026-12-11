@@ -717,6 +717,43 @@ func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) 
 		require.InDelta(t, 0, promtestutil.ToFloat64(prometheusRunningCapDropped.WithLabelValues(capDropDescendant))-walkDropped, 0, "none entered the pool")
 	})
 
+	// The dequeue loop passes every idle sleep, so after a failed lock it tries again only on a new
+	// drop; a block's applyRunningCap retries regardless.
+	t.Run("a failed arrival lock is retried on a new drop, not every dequeue pass", func(t *testing.T) {
+		f := newCapFixture(t, true)
+		f.stp.RecordReloadCap(capTestTip, f.testCap(), nil)
+		f.store.failWith(errors.NewStorageError("lock refused"))
+
+		calls := func() int {
+			f.store.mu.Lock()
+			defer f.store.mu.Unlock()
+
+			return f.store.calls
+		}
+
+		first, second := capTxHash("held-lock-fails"), capTxHash("held-after-the-failure")
+
+		_, err := holdArrivals(t.Context(), f.stp, time.Second, []subtreepkg.Node{{Hash: first}}, [][]uint64{{capOverPosition}})
+		require.NoError(t, err)
+
+		f.stp.retryPendingCapDrops(t.Context())
+		f.stp.retryPendingCapDrops(t.Context())
+		require.Equal(t, 1, calls(), "no retry before a new drop")
+
+		_, err = holdArrivals(t.Context(), f.stp, time.Second, []subtreepkg.Node{{Hash: second}}, [][]uint64{{capOverPosition}})
+		require.NoError(t, err)
+
+		f.stp.retryPendingCapDrops(t.Context())
+		require.Equal(t, 2, calls(), "a new drop retries")
+
+		f.store.failWith(nil)
+		f.stp.lockPendingCapDrops(t.Context())
+		require.Equal(t, 3, calls(), "the block path retries regardless")
+		require.True(t, f.store.isLocked(first))
+		require.True(t, f.store.isLocked(second))
+		require.Zero(t, f.stp.capLockFailedSeq.Load())
+	})
+
 	// A block-movement drain re-checks its chunk under the round lock, so a hold recorded after the
 	// drain's filter still keeps the held transaction's child out of its subtrees.
 	t.Run("a block-movement drain refuses a child held after its filter", func(t *testing.T) {

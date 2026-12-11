@@ -265,6 +265,9 @@ type SubtreeProcessor struct {
 	// capDropSeq counts the hashes ever added to the dropped set, so the dequeue loop can tell whether
 	// a round recorded one (refuseChildrenOfCapDrops)
 	capDropSeq atomic.Uint64
+	// capLockFailedSeq is one more than capDropSeq when lockPendingCapDrops last failed, zero when it
+	// did not, so the dequeue loop retries only on a new drop (retryPendingCapDrops)
+	capLockFailedSeq atomic.Uint64
 	// capRoundSem (capRound) orders an intake hold against a dequeue round's last check and insertion:
 	// the round holds it from refuseChildrenOfCapDrops until its transactions are in subtrees, so a
 	// hold recorded meanwhile waits, under its request's deadline, and a child the round admitted
@@ -1417,7 +1420,7 @@ func (stp *SubtreeProcessor) Start(ctx context.Context) {
 					// walked for a fork-mined one's descendants. Then the round's own children of what
 					// was dropped are kept out too, before any of the round joins a subtree. A block's
 					// deferred drain locks its own in applyRunningCap, right after it.
-					stp.lockPendingCapDrops(processorCtx)
+					stp.retryPendingCapDrops(processorCtx)
 
 					unlockCapRound := stp.lockCapRound()
 					stp.refuseChildrenOfCapDrops(dequeueBatches, capDropSeq)

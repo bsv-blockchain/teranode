@@ -6137,8 +6137,8 @@ func (b *BlockAssembler) loadUnminedSorted(ctx context.Context, it utxo.UnminedT
 		// parents-first tiebreak sees every member of a group.
 		orderEqualCreatedAtRunsParentsFirstWithHeights(batch, validatedHeights)
 
-		// a record spending one the running cap skipped, before the era filter, as the in-memory
-		// path does, so one the era filter would also keep out is still locked
+		// a record spending one the running cap skipped, before the era filter as on the in-memory
+		// path, so one the era filter would also keep out is still locked
 		batch, validatedHeights = reloadCap.filterDescendants(batch, validatedHeights)
 
 		batch = b.subtreeProcessor.FilterUnminedTxEra(batch, validatedHeights)
