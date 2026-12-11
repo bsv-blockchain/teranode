@@ -717,6 +717,42 @@ func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) 
 		require.InDelta(t, 0, promtestutil.ToFloat64(prometheusRunningCapDropped.WithLabelValues(capDropDescendant))-walkDropped, 0, "none entered the pool")
 	})
 
+	// A block-movement drain re-checks its chunk under the round lock, so a hold recorded after the
+	// drain's filter still keeps the held transaction's child out of its subtrees.
+	t.Run("a block-movement drain refuses a child held after its filter", func(t *testing.T) {
+		f := newCapFixture(t, true)
+		f.stp.RecordReloadCap(capTestTip, f.testCap(), nil)
+
+		held, child := capTxHash("held-mid-drain"), capTxHash("child-of-held-mid-drain")
+
+		require.Equal(t, Admitted, f.stp.AddPositionedBatchBounded(
+			[]subtreepkg.Node{{Hash: child, Fee: 1, SizeInBytes: 1}}, []*subtreepkg.TxInpoints{capInpoints(held)}, false, nil, []uint64{capFreshPosition}))
+
+		// the hold lands after the drain's filters
+		f.stp.capDrainFilteredHook = func() {
+			f.stp.droppedMu.Lock()
+			f.stp.recordCapDropLocked(held, capTestTip, false)
+			f.stp.droppedMu.Unlock()
+		}
+
+		var placed []chainhash.Hash
+
+		require.NoError(t, f.stp.forEachDrainChunk(drainChunkItems, func(batches []*TxBatch) (int, error) {
+			require.False(t, f.stp.capRound().TryAcquire(1), "the drain places its chunk under the round lock")
+
+			for _, batch := range batches {
+				for _, node := range batch.nodes {
+					placed = append(placed, node.Hash)
+				}
+			}
+
+			return 0, nil
+		}))
+
+		require.NotContains(t, placed, child)
+		require.Contains(t, f.stp.capDropped, child, "refused as a late child")
+	})
+
 	// An intake hold that lands during a dequeue round waits until the round's transactions are in
 	// subtrees, so the next round's walk finds a child the round admitted.
 	t.Run("an intake hold waits for the dequeue round", func(t *testing.T) {

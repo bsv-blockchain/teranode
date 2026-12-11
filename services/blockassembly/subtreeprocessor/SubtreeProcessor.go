@@ -273,8 +273,11 @@ type SubtreeProcessor struct {
 	capRoundOnce sync.Once
 	// capRoundHook, when set by a test, runs while a dequeue round holds capRoundMu: once after it
 	// takes it, and again, released true, just before it lets it go
-	capRoundHook   func(released bool)
-	capPendingLock int
+	capRoundHook func(released bool)
+	// capDrainFilteredHook, when set by a test, runs in a block-movement drain after its filters
+	// and before it takes the round lock
+	capDrainFilteredHook func()
+	capPendingLock       int
 
 	// recentMined holds the transaction sets of the blocks block assembly moved forward onto
 	// in the last blockassembly_minedTxSetRetention, so a late hand-off of a transaction one
@@ -9462,8 +9465,21 @@ func (stp *SubtreeProcessor) runDrainChunk(chunk []*TxBatch, chunkItems int, fn 
 	// as the queue handed the chunk out, so the settle above releases what was dropped too.
 	// A transaction a block applied in the last blockassembly_minedTxSetRetention, plus any
 	// double-spend window, mined is dropped first. fn checks the block this drain moves, if any, so its set is skipped here.
+	capDropSeq := stp.capDropSeq.Load()
+
 	stp.filterRecentlyMined(chunk, stp.drainingBlockSet)
 	stp.filterTxEra(chunk)
+
+	if stp.capDrainFilteredHook != nil {
+		stp.capDrainFilteredHook()
+	}
+
+	// As in the dequeue loop: a hold recorded since filterTxEra refuses its children here, under
+	// the round lock, and one recorded later waits for fn to have placed the chunk.
+	unlockCapRound := stp.lockCapRound()
+	defer unlockCapRound()
+
+	stp.refuseChildrenOfCapDrops(chunk, capDropSeq)
 
 	placed, err = fn(chunk)
 
