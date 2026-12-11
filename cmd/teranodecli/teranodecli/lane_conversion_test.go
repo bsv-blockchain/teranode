@@ -547,7 +547,7 @@ func TestLaneConversionExecuteChecksItsFlags(t *testing.T) {
 }
 
 // The genesis row for lane 255 position 1 is written once, a repeat writes nothing, and a store
-// holding it still completes: genesis then counts as a block with rows.
+// holding it still completes: genesis, holding only that row, counts as the one block without rows.
 func TestBackfillSentinelRow(t *testing.T) {
 	c := newLaneConversionHarness(t)
 

@@ -490,7 +490,8 @@ store synced at shadow, where every record already holds its lane position: it r
 block. On Aerospike the scan also writes what it can fill: spent slots, missing parent copies and owed
 slot moves, and the map row of lane 255 position 1 at genesis for a spent slot whose spender has no
 record. A store with gaps is listed and no segment is recorded, but what the scan wrote stays;
-`--dry-run` writes nothing. Stop every teranode process first. A run that fails part way continues
+`--dry-run` fills nothing and writes no lane map row, manifest or segment; opening the stores
+still makes their normal startup writes (see `--help`). Stop every teranode process first. A run that fails part way continues
 from what it recorded when run again.
 
 At `off`, a process that creates records, the seeder and seedimport refuse to start while the

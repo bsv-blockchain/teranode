@@ -1,6 +1,7 @@
 package aerospike_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"fmt"
@@ -596,31 +597,59 @@ func TestFillLaneCoverage(t *testing.T) {
 		create(unplaced, utxo.WithParentLanePositions([]uint64{lane.Pack(9, 78)}))
 		require.NoError(t, client.Put(nil, recordKey(t, store, unplaced, 0), aerospike.BinMap{fields.SlotMovesOwed.String(): []int{0}}))
 
+		// Records owing a move with no inputs to read: one stored without its body, and one external
+		// whose transaction file is missing.
+		owingRecord := func(name string, bins aerospike.BinMap) *aerospike.Key {
+			txid := chainhash.HashH([]byte(t.Name() + name))
+			key, kErr := aerospike.NewKey(store.GetNamespace(), store.GetName(), txid[:])
+			require.NoError(t, kErr)
+
+			bins[fields.TxID.String()] = txid[:]
+			bins[fields.IsCoinbase.String()] = false
+			bins[fields.Utxos.String()] = []interface{}{}
+			bins[fields.SlotMovesOwed.String()] = []int{0}
+			require.NoError(t, client.Put(nil, key, bins))
+
+			return key
+		}
+		bodilessOwing := owingRecord(" bodiless", aerospike.BinMap{fields.LanePosition.String(): lane.ToSigned(lane.Pack(9, 85)), "noBody": true})
+		lostOwing := owingRecord(" lost", aerospike.BinMap{fields.LanePosition.String(): lane.ToSigned(lane.Pack(9, 86)), fields.External.String(): true})
+
 		for _, c := range []struct {
-			name          string
-			owing, parent *bt.Tx
-			counts        map[teranode_aerospike.LaneFillCount]int64
-			stillOwed     interface{} // nil: the bin is removed
-			slot          []uint64    // nil: the parent has no slot bin
+			name      string
+			owing     *aerospike.Key
+			parent    *bt.Tx // nil: no parent to check
+			counts    map[teranode_aerospike.LaneFillCount]int64
+			stillOwed interface{} // nil: the bin is removed
+			slot      []uint64    // nil: the parent has no slot bin
 		}{
-			{"spent since by another", taken, takenParent,
+			{"spent since by another", recordKey(t, store, taken, 0), takenParent,
 				map[teranode_aerospike.LaneFillCount]int64{teranode_aerospike.FillOwedSettled: 1}, nil, []uint64{lane.Pack(9, 71)}},
-			{"an empty slot and an index past the inputs", emptyOwing, emptyParent,
+			{"an empty slot and an index past the inputs", recordKey(t, store, emptyOwing, 0), emptyParent,
 				map[teranode_aerospike.LaneFillCount]int64{teranode_aerospike.FillOwedSettled: 1, teranode_aerospike.FillOwedBadInput: 1}, []interface{}{3}, nil},
-			{"the checkpoint marker", markedOwing, markedParent,
+			{"the checkpoint marker", recordKey(t, store, markedOwing, 0), markedParent,
 				map[teranode_aerospike.LaneFillCount]int64{teranode_aerospike.FillOwedNotMoved: 1, teranode_aerospike.FillOwedSettled: 1}, []interface{}{0}, []uint64{lane.CheckpointSpender}},
-			{"no position", unplaced, unplacedParent,
+			{"no position", recordKey(t, store, unplaced, 0), unplacedParent,
 				map[teranode_aerospike.LaneFillCount]int64{teranode_aerospike.FillOwedNoPosition: 1}, []interface{}{0}, []uint64{lane.Pack(9, 79)}},
+			{"no stored inputs", bodilessOwing, nil,
+				map[teranode_aerospike.LaneFillCount]int64{teranode_aerospike.FillCopyNoInputs: 1, teranode_aerospike.FillOwedNoInputs: 1}, []interface{}{0}, nil},
+			{"an external file missing", lostOwing, nil,
+				map[teranode_aerospike.LaneFillCount]int64{teranode_aerospike.FillCopyExternalMissing: 1, teranode_aerospike.FillOwedNoExternal: 1}, []interface{}{0}, nil},
 		} {
-			rec, aErr := client.Get(nil, recordKey(t, store, c.owing, 0), teranode_aerospike.LaneAuditBins...)
+			rec, aErr := client.Get(nil, c.owing, teranode_aerospike.LaneAuditBins...)
 			require.NoError(t, aErr, c.name)
 
 			counts, err := store.FillLaneRecordForTest(ctx, rec, nil)
 			require.NoError(t, err, c.name)
 			require.Equal(t, c.counts, counts, c.name)
 
-			owed, _ := recordBin(t, client, store, c.owing, 0, fields.SlotMovesOwed)
-			require.Equal(t, c.stillOwed, owed, c.name)
+			after, aErr := client.Get(nil, c.owing, fields.SlotMovesOwed.String())
+			require.NoError(t, aErr, c.name)
+			require.Equal(t, c.stillOwed, after.Bins[fields.SlotMovesOwed.String()], c.name)
+
+			if c.parent == nil {
+				continue
+			}
 
 			slot, ok := recordBin(t, client, store, c.parent, 0, fields.SpendingLanePositions)
 			if c.slot == nil {
@@ -629,6 +658,27 @@ func TestFillLaneCoverage(t *testing.T) {
 				require.Equal(t, c.slot, slotLanes(t, slot), c.name)
 			}
 		}
+	})
+
+	t.Run("a frozen output's empty slot is left empty", func(t *testing.T) {
+		parent := laneParent(t, 45, 1)
+		create(parent, utxo.WithLanePosition(lane.Pack(7, 95)), stub)
+
+		key := recordKey(t, store, parent, 0)
+		utxos, _ := recordBin(t, client, store, parent, 0, fields.Utxos)
+		hash := utxos.([]interface{})[0].([]byte)[:32]
+		frozen := append(bytes.Clone(hash), bytes.Repeat([]byte{0xFF}, 36)...)
+		require.NoError(t, client.Put(nil, key, aerospike.BinMap{fields.Utxos.String(): []interface{}{frozen}}))
+
+		rec, aErr := client.Get(nil, key, teranode_aerospike.LaneAuditBins...)
+		require.NoError(t, aErr)
+
+		counts, err := store.FillLaneRecordForTest(ctx, rec, func(context.Context) error { return nil })
+		require.NoError(t, err)
+		require.Empty(t, counts)
+
+		_, filled := recordBin(t, client, store, parent, 0, fields.SpendingLanePositions)
+		require.False(t, filled, "a frozen output gets no placeholder")
 	})
 
 	t.Run("a transaction naming more keys than one batch takes is read and moved in chunks", func(t *testing.T) {
