@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -403,15 +404,15 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 		return errors.NewProcessingError("%s found %d faults; nothing was recorded", laneConversionCommand, n)
 	}
 
-	// A failed read is no gap a later build fills: run again.
-	if n := tally.Incomplete(); n > 0 {
-		return errors.NewProcessingError("%s is incomplete: %d reads failed, one of them: %s; nothing was recorded, so run it again", laneConversionCommand, n, tally.ReadFailure)
-	}
-
-	gaps, err := tally.EmptySegmentGaps()
+	allGaps, err := tally.EmptySegmentGaps()
 	if err != nil {
 		return err
 	}
+
+	// A failed read is no gap a later build fills: the reads are run again.
+	gaps := slices.DeleteFunc(allGaps, func(g audit.Gap) bool {
+		return g.What == audit.PageMasterUnread || g.What == audit.ParentsSampleUnread
+	})
 
 	for _, g := range gaps {
 		_, _ = fmt.Fprintf(out, "gap: %s: %d\n", g.What, g.N)
@@ -421,8 +422,14 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 		}
 	}
 
+	incomplete := tally.Incomplete()
+
 	if len(gaps) > 0 {
-		return errors.NewProcessingError("the store needs %d kinds of record numbered or filled, which this build cannot do; nothing was recorded", len(gaps))
+		return errors.NewProcessingError("the store needs %d kinds of record numbered or filled, which this build cannot do, and %d reads failed; nothing was recorded", len(gaps), incomplete)
+	}
+
+	if incomplete > 0 {
+		return errors.NewProcessingError("%s is incomplete: %d reads failed, one of them: %s; nothing was recorded, so run it again", laneConversionCommand, incomplete, tally.ReadFailure)
 	}
 
 	if opts.dryRun {

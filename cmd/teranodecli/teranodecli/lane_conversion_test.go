@@ -274,6 +274,10 @@ func TestRunLaneConversionRefusesWithoutWriting(t *testing.T) {
 		},
 			wantErr: "found 1 faults"},
 		{name: "a failed read", failRead: true, wantErr: "run it again", wantOut: "INCOMPLETE"},
+		{name: "a failed read and a gap", failRead: true, extra: func(first uint32) []audit.Record {
+			return []audit.Record{{Kind: "test", Own: lane.None, BlockIDs: []uint32{first}, Parents: audit.ParentsPresent}}
+		},
+			wantErr: "this build cannot do, and 1 reads failed", wantOut: "gap: " + string(audit.OwnNone)},
 	}
 
 	for _, tc := range cases {
@@ -466,6 +470,14 @@ func TestRunLaneConversionRefusesAnUnfinishedNumbering(t *testing.T) {
 	segs := c.segments()
 	require.Len(t, segs, 2)
 	require.Equal(t, uint64(5), segs[1].First)
+
+	// A reopen starts above them too.
+	out, err = c.reopen("r", false)
+	require.NoError(t, err, out)
+
+	segs = c.segments()
+	require.Len(t, segs, 3)
+	require.Equal(t, uint64(5), segs[2].First)
 }
 
 // A newest segment complete at the best block means nothing to do, even when its ID is the last
@@ -483,6 +495,17 @@ func TestRunLaneConversionFindsTheLastIDComplete(t *testing.T) {
 	out, err := c.run(c.chain, c.scan(), "m", false)
 	require.NoError(t, err, out)
 	require.Contains(t, out, "already complete")
+
+	// Once the best block moves, no segment can follow it: a run and a reopen both refuse.
+	_, third := c.storeBlock(true, true)
+	c.addRows(third, 10)
+
+	out, err = c.run(c.chain, c.scan(), "m2", false)
+	require.ErrorContains(t, err, "is the last ID", out)
+
+	out, err = c.reopen("r", false)
+	require.ErrorContains(t, err, "is the last ID", out)
+	require.Len(t, c.segments(), 1)
 }
 
 // A manifest at --manifest that already assigns positions belongs to a numbering run, so this
