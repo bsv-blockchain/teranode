@@ -142,15 +142,19 @@ func ApplyParentOutputs(tx *bt.Tx, answers []utxo.ParentOutput) ([]uint32, error
 		return nil, errors.NewProcessingError("[ApplyParentOutputs][%s] %d parent outputs for %d inputs", txID, len(answers), len(tx.Inputs))
 	}
 
+	// Every read fault first, as the validator does: a fault on one input must not be reported as
+	// a missing parent on another, which is a verdict.
+	for i, answer := range answers {
+		if answer.Err != nil {
+			return nil, errors.NewProcessingError("[ApplyParentOutputs][%s] error getting parent transaction %s", txID, tx.Inputs[i].PreviousTxIDChainHash(), answer.Err)
+		}
+	}
+
 	utxoHeights := make([]uint32, len(tx.Inputs))
 
 	for i, answer := range answers {
 		input := tx.Inputs[i]
 		parent := input.PreviousTxIDChainHash()
-
-		if answer.Err != nil {
-			return nil, errors.NewProcessingError("[ApplyParentOutputs][%s] error getting parent transaction %s", txID, parent, answer.Err)
-		}
 
 		switch answer.Status {
 		case utxo.ParentOutputTxNotFound:
@@ -171,9 +175,10 @@ func ApplyParentOutputs(tx *bt.Tx, answers []utxo.ParentOutput) ([]uint32, error
 }
 
 // BatchInputParents is InputParents for many transactions: it reads each distinct parent once,
-// with one BatchDecorate. A parent the store does not hold is TX_MISSING_PARENT for each
-// transaction spending it, in that transaction's slot of errs; any other read error fails the
-// whole call.
+// with one BatchDecorate. errs has, per transaction, a processing error when a read of one of its
+// parents failed, or else TX_MISSING_PARENT when the store does not hold one; a fault on one input
+// wins over a missing parent on another, as in the validator. err is set only when the store call
+// itself failed.
 func BatchInputParents(ctx context.Context, utxoStore utxo.Store, txs []*bt.Tx) (parents [][]InputParent, errs []error, err error) {
 	index := make(map[chainhash.Hash]int)
 	unresolved := make([]*utxo.UnresolvedMetaData, 0, len(txs))
@@ -200,34 +205,47 @@ func BatchInputParents(ctx context.Context, utxoStore utxo.Store, txs []*bt.Tx) 
 	errs = make([]error, len(txs))
 
 	for t, tx := range txs {
-		parents[t] = make([]InputParent, len(tx.Inputs))
-
-		for i, input := range tx.Inputs {
-			hash := *input.PreviousTxIDChainHash()
-			item := unresolved[index[hash]]
-
-			if item.Err != nil {
-				if errors.Is(item.Err, errors.ErrTxNotFound) {
-					errs[t] = errors.NewTxMissingParentError("[BatchInputParents][%s] "+missingParentMarker+"%s", tx.TxIDChainHash().String(), hash.String())
-					break
-				}
-
-				return nil, nil, errors.NewProcessingError("[BatchInputParents][%s] failed to read parent %s", tx.TxIDChainHash().String(), hash.String(), item.Err)
-			}
-
-			if item.Data == nil {
-				errs[t] = errors.NewTxMissingParentError("[BatchInputParents][%s] "+missingParentMarker+"%s", tx.TxIDChainHash().String(), hash.String())
-				break
-			}
-
-			parent, pErr := inputParentFromMeta(&hash, item.Data.IsCoinbase, item.Data.BlockHeights)
-			if pErr != nil {
-				return nil, nil, errors.NewProcessingError("[BatchInputParents][%s] failed to read parent %s", tx.TxIDChainHash().String(), hash.String(), pErr)
-			}
-
-			parents[t][i] = parent
-		}
+		parents[t], errs[t] = txInputParents(tx, unresolved, index)
 	}
 
 	return parents, errs, nil
+}
+
+// txInputParents is the InputParents of tx from BatchInputParents' answers.
+func txInputParents(tx *bt.Tx, unresolved []*utxo.UnresolvedMetaData, index map[chainhash.Hash]int) ([]InputParent, error) {
+	parents := make([]InputParent, len(tx.Inputs))
+
+	var missing error
+
+	for i, input := range tx.Inputs {
+		hash := *input.PreviousTxIDChainHash()
+		item := unresolved[index[hash]]
+
+		var parent InputParent
+
+		err := item.Err
+
+		switch {
+		case err == nil && item.Data == nil, errors.Is(err, errors.ErrTxNotFound):
+			if missing == nil {
+				missing = errors.NewTxMissingParentError("[BatchInputParents][%s] "+missingParentMarker+"%s", tx.TxIDChainHash().String(), hash.String())
+			}
+
+			continue
+		case err == nil:
+			parent, err = inputParentFromMeta(&hash, item.Data.IsCoinbase, item.Data.BlockHeights)
+		}
+
+		if err != nil {
+			return nil, errors.NewProcessingError("[BatchInputParents][%s] failed to read parent %s", tx.TxIDChainHash().String(), hash.String(), err)
+		}
+
+		parents[i] = parent
+	}
+
+	if missing != nil {
+		return nil, missing
+	}
+
+	return parents, nil
 }

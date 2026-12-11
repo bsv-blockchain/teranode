@@ -110,6 +110,81 @@ func TestTxEra_DequeueDropsOtherRulesAndDescendants(t *testing.T) {
 	require.False(t, stp.TakeTxEraRecheckRequested(), "taking the request clears it")
 }
 
+// TestTxEra_DequeueReadsTheRecheckVerdicts pins which dequeue drops ask block assembly for a
+// recheck: only one below the era with no verdict. A late copy of a transaction the recheck passed,
+// or one already in the template, is admitted, so its descendants are not dropped with it.
+func TestTxEra_DequeueReadsTheRecheckVerdicts(t *testing.T) {
+	tests := []struct {
+		name string
+		// height is the dequeued parent's; passed and failed its verdict for the era; inMap that
+		// the template holds it already.
+		height        uint32
+		passed        bool
+		failed        bool
+		inMap         bool
+		wantAdmitted  bool
+		wantRequested bool
+	}{
+		{name: "below the era, no verdict: dropped, recheck asked", height: 99, wantRequested: true},
+		{name: "above the era: dropped, no recheck", height: 250},
+		{name: "below the era, refused: dropped, not asked again", height: 99, failed: true},
+		{name: "below the era, passed: a late copy is admitted", height: 99, passed: true, wantAdmitted: true},
+		{name: "below the era, in the template: a late copy is admitted", height: 99, inMap: true, wantAdmitted: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stp := newTestSubtreeProcessorForDequeueStaleness(t, t.Context())
+			stp.SetTxEra(150)
+
+			f := newTxEraFixture()
+
+			if tt.passed || tt.failed {
+				stp.TxEraVerdicts().With(100, func(passed map[chainhash.Hash]bool) { passed[f.parent] = tt.passed })
+			}
+
+			if tt.inMap {
+				stp.currentTxMap.Set(f.parent, &subtreepkg.TxInpoints{})
+			}
+
+			batch := &TxBatch{
+				nodes:            []subtreepkg.Node{{Hash: f.parent}, {Hash: f.child}},
+				txInpoints:       []*subtreepkg.TxInpoints{{}, inpointsWithParent(f.parent)},
+				validatedHeights: []uint32{tt.height, 150},
+			}
+
+			stp.filterTxEra([]*TxBatch{batch})
+
+			if tt.wantAdmitted {
+				require.Len(t, batch.nodes, 2, "the transaction and its child are admitted")
+			} else {
+				require.Empty(t, batch.nodes, "the transaction and its child are dropped")
+			}
+
+			require.Equal(t, tt.wantRequested, stp.TakeTxEraRecheckRequested())
+		})
+	}
+
+	t.Run("verdicts are per era and pruned to the transactions kept", func(t *testing.T) {
+		var v TxEraVerdicts
+
+		a, b := chainhash.Hash{1}, chainhash.Hash{2}
+		v.With(100, func(passed map[chainhash.Hash]bool) { passed[a], passed[b] = true, false })
+
+		ok, seen := v.Lookup(100, a)
+		require.True(t, ok && seen)
+
+		_, seen = v.Lookup(200, a)
+		require.False(t, seen, "another era has no verdicts")
+
+		v.Retain(100, map[chainhash.Hash]struct{}{b: {}})
+		require.Equal(t, 1, v.Len())
+
+		v.Retain(200, nil)
+		require.Zero(t, v.Len(), "a new era starts empty")
+	})
+}
+
 // TestTxEra_ReloadDropsOtherRulesAndDescendants pins the reload path: an unmined tx is
 // tagged with the height it was created at (unmined_since), so a reload after the rules
 // change drops the txs validated under the previous rules and their descendants.

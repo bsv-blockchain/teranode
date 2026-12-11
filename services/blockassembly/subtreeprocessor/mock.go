@@ -50,6 +50,9 @@ type MockSubtreeProcessor struct {
 	// TxEraRecheckRequested backs TakeTxEraRecheckRequested the same way.
 	TxEraRecheckRequested atomic.Bool
 
+	// Verdicts backs TxEraVerdicts.
+	Verdicts TxEraVerdicts
+
 	// Era is what TxEra returns, lowest and highest height; nil means no era. SetTxEra leaves it.
 	Era atomic.Pointer[[2]uint32]
 
@@ -117,6 +120,11 @@ func (m *MockSubtreeProcessor) TakeResetRequested() bool {
 // TakeDrainResetRequested implements Interface.TakeDrainResetRequested.
 func (m *MockSubtreeProcessor) TakeDrainResetRequested() bool {
 	return m.DrainResetRequested.Swap(false)
+}
+
+// TxEraVerdicts implements Interface.TxEraVerdicts.
+func (m *MockSubtreeProcessor) TxEraVerdicts() *TxEraVerdicts {
+	return &m.Verdicts
 }
 
 // TakeTxEraRecheckRequested implements Interface.TakeTxEraRecheckRequested.

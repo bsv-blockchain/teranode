@@ -280,6 +280,11 @@ type Interface interface {
 	// it once per heartbeat tick and answers with a reload, which rechecks the transaction.
 	TakeTxEraRecheckRequested() bool
 
+	// TxEraVerdicts returns block assembly's recheck verdicts for the current era, which the
+	// dequeue reads: a transaction validated below the era that passed is admitted, and one that
+	// failed is dropped without asking for another recheck.
+	TxEraVerdicts() *TxEraVerdicts
+
 	// Remove removes a specific transaction from the processor by its hash.
 	// This is used when transactions become invalid or need to be excluded.
 	//

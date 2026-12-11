@@ -123,10 +123,9 @@ type BlockAssembler struct {
 	settleRetryScheduled atomic.Bool
 
 	// txRechecker rechecks a transaction kept out for being validated under an earlier era's
-	// rules; nil leaves it out (tx_era_recheck.go). txEraVerdicts remembers its verdicts for the
-	// era.
-	txRechecker   TxRechecker
-	txEraVerdicts txEraVerdicts
+	// rules; nil leaves it out (tx_era_recheck.go). Its verdicts are kept in the subtree
+	// processor (subtreeprocessor.TxEraVerdicts), which the dequeue reads.
+	txRechecker TxRechecker
 
 	// txEraRecheckPending is set when the dequeue asked for a recheck (pollTxEraRecheck) and no
 	// reset has completed since. lastResetDone is when the last reset ended, or a recheck reset
@@ -1977,7 +1976,16 @@ func (b *BlockAssembler) filterReloadByTxEra(ctx context.Context, txs []*utxo.Un
 		return nil, err
 	}
 
-	return b.filterReloadTxEra(ctx, txs, heights)
+	rl := newTxEraReload()
+
+	kept, err := b.filterReloadTxEra(ctx, rl, txs, heights)
+	if err != nil {
+		return nil, err
+	}
+
+	b.finishTxEraReload(rl)
+
+	return kept, nil
 }
 
 // reloadValidatedHeights returns the height each reloaded transaction was validated at, 0
@@ -6119,6 +6127,7 @@ func (b *BlockAssembler) loadUnminedSorted(ctx context.Context, it utxo.UnminedT
 	}
 
 	addStart := time.Now()
+	eraReload := newTxEraReload()
 
 	err = sorter.Drain(ctx, batchSize, func(batch []*utxo.UnminedTransaction, validatedHeights []uint32) error {
 		// One beat per drained batch (issue 1447): a 10M batch adds in about a
@@ -6130,7 +6139,7 @@ func (b *BlockAssembler) loadUnminedSorted(ctx context.Context, it utxo.UnminedT
 		orderEqualCreatedAtRunsParentsFirstWithHeights(batch, validatedHeights)
 
 		// The recheck beats once per chunk of the transactions it checks.
-		batch, filterErr := b.filterReloadTxEra(ctx, batch, validatedHeights)
+		batch, filterErr := b.filterReloadTxEra(ctx, eraReload, batch, validatedHeights)
 		if filterErr != nil {
 			return filterErr
 		}
@@ -6165,6 +6174,8 @@ func (b *BlockAssembler) loadUnminedSorted(ctx context.Context, it utxo.UnminedT
 	if err != nil {
 		return errors.NewProcessingError("error merging sorted unmined transactions into the subtree processor", err)
 	}
+
+	b.finishTxEraReload(eraReload)
 
 	// See the same call in loadUnminedTransactions: the last batch's writes
 	// can sit below the disk tx map's flush threshold, unflushed.

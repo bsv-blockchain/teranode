@@ -246,6 +246,10 @@ type SubtreeProcessor struct {
 	// under an earlier era's rules. See TakeTxEraRecheckRequested.
 	txEraRecheckRequested atomic.Bool
 
+	// txEraVerdicts is block assembly's recheck verdicts for the current era, which the dequeue
+	// reads so a transaction already rechecked is not dropped again. See TxEraVerdicts.
+	txEraVerdicts TxEraVerdicts
+
 	// recentMined holds the transaction sets of the blocks block assembly moved forward onto
 	// in the last blockassembly_minedTxSetRetention, so a late hand-off of a transaction one
 	// of them mined stays out. See recent_mined_sets.go.

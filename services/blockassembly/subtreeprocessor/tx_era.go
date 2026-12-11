@@ -1,6 +1,8 @@
 package subtreeprocessor
 
 import (
+	"sync"
+
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/model"
@@ -126,9 +128,11 @@ func (stp *SubtreeProcessor) filterTxEra(batches []*TxBatch) {
 				height = b.validatedHeights[i]
 			}
 
+			height, recheck := stp.rechecked(era, b.nodes[i].Hash, height)
+
 			if !stp.admitTxLocked(era, b.nodes[i].Hash, b.txInpoints[i], height) {
 				// No reload follows a dequeue: block assembly runs one to recheck it.
-				if era.below(height) {
+				if recheck {
 					stp.txEraRecheckRequested.Store(true)
 				}
 
@@ -161,6 +165,97 @@ func (stp *SubtreeProcessor) filterTxEra(batches []*TxBatch) {
 			b.positions = b.positions[:kept]
 		}
 	}
+}
+
+// rechecked returns the height the dequeue admits a transaction validated at height under, and
+// whether it asks block assembly to recheck it. A transaction validated below the era that block
+// assembly's recheck passed (TxEraVerdicts), or that is in the template already, takes the era's
+// lowest height: a late copy still carrying its old height must not drop it, and with it its
+// descendants, after the recheck admitted it. One whose recheck failed keeps its height and is
+// dropped without asking again; any other below the era asks for a recheck.
+func (stp *SubtreeProcessor) rechecked(era *txEra, hash chainhash.Hash, height uint32) (uint32, bool) {
+	if !era.below(height) {
+		return height, false
+	}
+
+	passed, seen := stp.txEraVerdicts.Lookup(era.lo, hash)
+
+	switch {
+	case passed || stp.currentTxMap != nil && stp.currentTxMap.Exists(hash):
+		return era.lo, false
+	case seen:
+		return height, false
+	default:
+		return height, true
+	}
+}
+
+// TxEraVerdicts returns block assembly's recheck verdicts for the current era.
+func (stp *SubtreeProcessor) TxEraVerdicts() *TxEraVerdicts {
+	return &stp.txEraVerdicts
+}
+
+// TxEraVerdicts remembers, for the era starting at lo, whether each transaction block assembly
+// rechecked under that era's rules passed. Block assembly records them and keeps only those of
+// the transactions its last reload rechecked (Retain), so it holds the unmined transactions
+// validated below the era, not every one ever rechecked; the dequeue reads them (rechecked). A
+// verdict holds for the whole era: a pass is not checked again after a reset onto a fork in the
+// same era with a lower median time, and a refusal for finality stays one after its lock time
+// passes, until the transaction is validated again. Block assembly has the same limit for an
+// in-era transaction, which it never rechecks.
+type TxEraVerdicts struct {
+	mu     sync.Mutex
+	lo     uint32
+	passed map[chainhash.Hash]bool
+}
+
+// With runs fn with the verdicts of the era starting at lo, under the lock: emptied if they were
+// for another era. fn may change the map.
+func (v *TxEraVerdicts) With(lo uint32, fn func(passed map[chainhash.Hash]bool)) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+
+	if v.passed == nil || v.lo != lo {
+		v.lo = lo
+		v.passed = make(map[chainhash.Hash]bool)
+	}
+
+	fn(v.passed)
+}
+
+// Lookup returns whether hash passed its recheck for the era starting at lo, and whether it was
+// rechecked for it at all.
+func (v *TxEraVerdicts) Lookup(lo uint32, hash chainhash.Hash) (passed, seen bool) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+
+	if v.lo != lo {
+		return false, false
+	}
+
+	passed, seen = v.passed[hash]
+
+	return passed, seen
+}
+
+// Retain forgets the verdicts of the era starting at lo for every transaction not in keep, and
+// every verdict of another era.
+func (v *TxEraVerdicts) Retain(lo uint32, keep map[chainhash.Hash]struct{}) {
+	v.With(lo, func(passed map[chainhash.Hash]bool) {
+		for hash := range passed {
+			if _, ok := keep[hash]; !ok {
+				delete(passed, hash)
+			}
+		}
+	})
+}
+
+// Len returns how many verdicts are remembered.
+func (v *TxEraVerdicts) Len() int {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+
+	return len(v.passed)
 }
 
 // allInTxEra reports whether every height is untagged (0) or under the next block's rules, so
