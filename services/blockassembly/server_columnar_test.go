@@ -532,25 +532,31 @@ type holdingSubtreeProcessor struct {
 	*subtreeprocessor.MockSubtreeProcessor
 	lists    [][]uint64
 	enqueued []chainhash.Hash
-	// roundFor makes the hold wait as for a dequeue round that holds the round lock this long
-	roundFor time.Duration
+	// roundFor makes the hold wait as for a dequeue round that holds the round lock this long, on
+	// every attempt, or on the first only when roundFirstOnly is set
+	roundFor       time.Duration
+	roundFirstOnly bool
+	attempts       int
 	// queueFull makes the queue refuse every batch for want of room
 	queueFull bool
-	// undone counts the holds a failed batch took back
-	undone int
+	// recorded counts the holds recorded, which only a queued batch records
+	recorded int
 }
 
 const holdPosition = uint64(77)
 
-func (h *holdingSubtreeProcessor) HoldChildrenOfCappedParents(ctx context.Context, wait time.Duration, nodes []subtreepkg.Node, unminedParents [][]uint64) ([]bool, func(), error) {
-	if h.roundFor > 0 {
+func (h *holdingSubtreeProcessor) HoldChildrenOfCappedParents(ctx context.Context, wait time.Duration, nodes []subtreepkg.Node, unminedParents [][]uint64,
+	admit func([]bool) bool) (bool, error) {
+	h.attempts++
+
+	if h.roundFor > 0 && (!h.roundFirstOnly || h.attempts == 1) {
 		waitCtx, cancel := context.WithTimeout(ctx, wait)
 		defer cancel()
 
 		select {
 		case <-time.After(h.roundFor):
 		case <-waitCtx.Done():
-			return nil, nil, waitCtx.Err()
+			return false, waitCtx.Err()
 		}
 	}
 
@@ -561,7 +567,16 @@ func (h *holdingSubtreeProcessor) HoldChildrenOfCappedParents(ctx context.Contex
 		held[i] = slices.Contains(list, holdPosition)
 	}
 
-	return held, func() { h.undone++ }, nil
+	admitted := admit(held)
+	if admitted {
+		for _, isHeld := range held {
+			if isHeld {
+				h.recorded++
+			}
+		}
+	}
+
+	return admitted, nil
 }
 
 // QueueLength, QueueMaxItems and MaxTransactionsInMemory are read by the shed's message.
@@ -653,27 +668,33 @@ func TestIngestHandlersHoldChildrenOfCappedParents(t *testing.T) {
 	require.ErrorIs(t, errors.UnwrapGRPC(err), errors.ErrContextCanceled)
 
 	require.Len(t, holder.enqueued, queued)
-	require.Zero(t, holder.undone)
 
 	// a round that lets go within the configured wait is waited for
 	holder.roundFor = 20 * time.Millisecond
 	ba.settings.BlockAssembly.QueueFullWaitTimeout = 10 * time.Second
+	recorded := holder.recorded
 
 	_, err = ba.AddTx(context.Background(), req(12, []uint64{holdPosition}))
 	require.NoError(t, err)
+	require.Equal(t, recorded+1, holder.recorded, "held only, so nothing to queue and the hold is recorded")
+	recorded = holder.recorded
 
-	// the hold's wait and the wait for queue room share one budget, and a batch shed after its
-	// holds were recorded takes them back
-	holder.roundFor, holder.queueFull = 300*time.Millisecond, true
-	ba.settings.BlockAssembly.QueueFullWaitTimeout = 400 * time.Millisecond
+	// the waits for the round and for queue room share one budget, and a batch whose rest is shed
+	// records no hold
+	holder.queueFull = true
+	ba.settings.BlockAssembly.QueueFullWaitTimeout = 800 * time.Millisecond
 
-	start := time.Now()
-	_, err = ba.AddTxBatch(context.Background(), &blockassembly_api.AddTxBatchRequest{TxRequests: []*blockassembly_api.AddTxRequest{
-		req(13, []uint64{holdPosition}), req(14, []uint64{1}),
-	}})
-	requireShed(err)
-	require.Less(t, time.Since(start), 650*time.Millisecond, "one budget, not a wait for the hold and another for room")
-	require.Equal(t, 1, holder.undone)
+	for _, firstOnly := range []bool{false, true} {
+		holder.roundFor, holder.roundFirstOnly, holder.attempts = 600*time.Millisecond, firstOnly, 0
+
+		start := time.Now()
+		_, err = ba.AddTxBatch(context.Background(), &blockassembly_api.AddTxBatchRequest{TxRequests: []*blockassembly_api.AddTxRequest{
+			req(13, []uint64{holdPosition}), req(14, []uint64{1}),
+		}})
+		requireShed(err)
+		require.Less(t, time.Since(start), 1100*time.Millisecond, "the round busy on the first attempt only: %v", firstOnly)
+		require.Equal(t, recorded, holder.recorded)
+	}
 
 	holder.roundFor = 0
 	ba.settings.BlockAssembly.QueueFullWaitTimeout = 0
@@ -683,8 +704,16 @@ func TestIngestHandlersHoldChildrenOfCappedParents(t *testing.T) {
 
 	_, err = ba.AddTxBatchColumnar(context.Background(), columnar)
 	requireShed(err)
-	require.Equal(t, 2, holder.undone)
+	require.Equal(t, recorded, holder.recorded)
 	require.Len(t, holder.enqueued, queued)
+
+	// once there is room the same batch queues its rest and records its hold
+	holder.queueFull = false
+
+	_, err = ba.AddTxBatchColumnar(context.Background(), columnar)
+	require.NoError(t, err)
+	require.Equal(t, recorded+1, holder.recorded)
+	require.Equal(t, hash(16), holder.enqueued[len(holder.enqueued)-1])
 }
 
 // TestAddTxBatchColumnar_ValidatesValidatedHeightsLength verifies that validated_heights is

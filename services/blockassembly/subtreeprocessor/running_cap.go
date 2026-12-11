@@ -429,7 +429,7 @@ func (stp *SubtreeProcessor) dropPooledDescendants(ctx context.Context, roots, p
 }
 
 // recordCapDropLocked keeps hash as dropped at height. The caller holds droppedMu.
-func (stp *SubtreeProcessor) recordCapDropLocked(hash chainhash.Hash, height uint32, locked bool) (added bool) {
+func (stp *SubtreeProcessor) recordCapDropLocked(hash chainhash.Hash, height uint32, locked bool) {
 	if stp.capDropped == nil {
 		stp.capDropped = make(map[chainhash.Hash]capDrop)
 	}
@@ -442,7 +442,7 @@ func (stp *SubtreeProcessor) recordCapDropLocked(hash chainhash.Hash, height uin
 			stp.capPendingLock--
 		}
 
-		return false
+		return
 	}
 
 	stp.capDropped[hash] = capDrop{height: height, locked: locked}
@@ -452,8 +452,6 @@ func (stp *SubtreeProcessor) recordCapDropLocked(hash chainhash.Hash, height uin
 	if !locked {
 		stp.capPendingLock++
 	}
-
-	return true
 }
 
 // capAdmitLocked reports whether an arriving transaction at the given lane position may join the
@@ -491,25 +489,28 @@ func (stp *SubtreeProcessor) capAdmitLocked(mode capMode, view *laneCapView, has
 // transaction with a parent still unmined on the longest chain whose lane position is over the cap.
 // unminedParents holds, per transaction, those parents' positions (zero for its other parents), or
 // nil for none. Such a parent is dropped at the next block, or was dropped and has left the dropped
-// set, which a fork block's mine can then have unlocked. Each one held joins the dropped set unlocked
-// until the dequeue loop locks it, as capAdmitLocked's arrivals do. It returns, per transaction,
-// whether it is held, or nil when none is, and an undo that takes back the holds it recorded, for a
-// caller whose batch then fails and whose transactions the validator unwinds.
-func (stp *SubtreeProcessor) HoldChildrenOfCappedParents(ctx context.Context, wait time.Duration, nodes []subtreepkg.Node, unminedParents [][]uint64) ([]bool, func(), error) {
+// set, which a fork block's mine can then have unlocked.
+//
+// admit is called once with which transactions are held (nil for none) and queues the rest. Only if
+// it reports them queued does each held one join the dropped set, unlocked until the dequeue loop
+// locks it, as capAdmitLocked's arrivals do; a refused batch leaves nothing recorded. It returns
+// what admit returned, or the error that ended a wait for the round lock, having called nothing.
+func (stp *SubtreeProcessor) HoldChildrenOfCappedParents(ctx context.Context, wait time.Duration, nodes []subtreepkg.Node, unminedParents [][]uint64,
+	admit func(held []bool) bool) (bool, error) {
 	if len(unminedParents) != len(nodes) || stp.runningCapMode() != capAct {
-		return nil, func() {}, nil
+		return admit(nil), nil
 	}
 
 	// Most arrivals spend no parent over the cap, and take no lock.
 	if view := stp.laneCap.Load(); view == nil || !slices.ContainsFunc(unminedParents, view.anyOver) {
-		return nil, func() {}, nil
+		return admit(nil), nil
 	}
 
 	// A dequeue round's last check and insertion run under the round lock (capRound), so a hold lands
 	// before the check, which then refuses the round's children of the held one, or after the
 	// round's transactions are in subtrees, which the next round's walk searches. A round can wait
 	// on a full subtree channel, so a hold that finds the lock taken waits at most wait, and less if
-	// ctx ends first, and then returns the error having held nothing.
+	// ctx ends first. admit never waits, so the lock is held only for the one attempt.
 	if round := stp.capRound(); !round.TryAcquire(1) {
 		waitCtx, cancel := context.WithTimeout(ctx, wait)
 		err := round.Acquire(waitCtx, 1)
@@ -517,7 +518,7 @@ func (stp *SubtreeProcessor) HoldChildrenOfCappedParents(ctx context.Context, wa
 		cancel()
 
 		if err != nil {
-			return nil, func() {}, err
+			return false, err
 		}
 	}
 	defer stp.capRound().Release(1)
@@ -527,63 +528,36 @@ func (stp *SubtreeProcessor) HoldChildrenOfCappedParents(ctx context.Context, wa
 	stp.capMu.Lock()
 	defer stp.capMu.Unlock()
 
+	var held []bool
+
 	view := stp.laneCap.Load()
-	if view == nil {
-		return nil, func() {}, nil
+	if view != nil {
+		for i, parents := range unminedParents {
+			if view.anyOver(parents) {
+				if held == nil {
+					held = make([]bool, len(nodes))
+				}
+
+				held[i] = true
+			}
+		}
 	}
 
-	var (
-		held     []bool
-		recorded []chainhash.Hash
-	)
-
-	stp.droppedMu.Lock()
-	defer stp.droppedMu.Unlock()
-
-	for i, parents := range unminedParents {
-		if !view.anyOver(parents) {
-			continue
-		}
-
-		if held == nil {
-			held = make([]bool, len(nodes))
-		}
-
-		held[i] = true
-
-		if stp.recordCapDropLocked(nodes[i].Hash, view.tip, false) {
-			recorded = append(recorded, nodes[i].Hash)
-		}
-
-		prometheusRunningCapArrivals.WithLabelValues(capArrivalCappedParent, capArrivalRefused).Inc()
-	}
-
-	return held, func() { stp.undoCapHolds(recorded) }, nil
-}
-
-// undoCapHolds takes out of the dropped set the entries a hold recorded, locked by now or not. The
-// validator still holds each one's record locked, so nothing can have spent it meanwhile.
-func (stp *SubtreeProcessor) undoCapHolds(recorded []chainhash.Hash) {
-	if len(recorded) == 0 {
-		return
+	if admitted := admit(held); !admitted || held == nil {
+		return admitted, nil
 	}
 
 	stp.droppedMu.Lock()
 	defer stp.droppedMu.Unlock()
 
-	for _, hash := range recorded {
-		drop, ok := stp.capDropped[hash]
-		if !ok {
-			continue
-		}
-
-		delete(stp.capDropped, hash)
-		stp.capDroppedCount.Add(-1)
-
-		if !drop.locked {
-			stp.capPendingLock--
+	for i := range held {
+		if held[i] {
+			stp.recordCapDropLocked(nodes[i].Hash, view.tip, false)
+			prometheusRunningCapArrivals.WithLabelValues(capArrivalCappedParent, capArrivalRefused).Inc()
 		}
 	}
+
+	return true, nil
 }
 
 // capRound is the round lock, made on first use so a processor built in a test without

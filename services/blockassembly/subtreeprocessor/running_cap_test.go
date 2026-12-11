@@ -565,28 +565,33 @@ func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) 
 		child, fresh, none := capTxHash("child-of-capped"), capTxHash("child-of-fresh"), capTxHash("no-list")
 
 		// a zero wait (blockassembly_queueFullWaitTimeout 0) still takes a free round lock
-		held, _, err := f.stp.HoldChildrenOfCappedParents(t.Context(), 0,
+		held, err := holdArrivals(t.Context(), f.stp, 0,
 			[]subtreepkg.Node{{Hash: child}, {Hash: fresh}, {Hash: none}},
 			[][]uint64{{lane.None, capOverPosition}, {capFreshPosition}, nil})
 		require.NoError(t, err)
 		require.Equal(t, []bool{true, false, false}, held)
 
-		held, _, err = f.stp.HoldChildrenOfCappedParents(t.Context(), time.Second, []subtreepkg.Node{{Hash: fresh}}, [][]uint64{{capFreshPosition}})
+		held, err = holdArrivals(t.Context(), f.stp, time.Second, []subtreepkg.Node{{Hash: fresh}}, [][]uint64{{capFreshPosition}})
 		require.NoError(t, err)
 		require.Nil(t, held, "none held")
 
-		// a batch that fails after its hold takes back what the hold recorded, and only that
-		undone := capTxHash("held-then-shed")
-		held, undo, err := f.stp.HoldChildrenOfCappedParents(t.Context(), time.Second,
-			[]subtreepkg.Node{{Hash: undone}, {Hash: child}}, [][]uint64{{capOverPosition}, {capOverPosition}})
+		// a batch whose rest is refused leaves its holds unrecorded; admit runs under the round lock
+		refused := capTxHash("held-then-refused")
+		arrivalsBefore := promtestutil.ToFloat64(prometheusRunningCapArrivals.WithLabelValues(capArrivalCappedParent, capArrivalRefused))
+
+		admitted, err := f.stp.HoldChildrenOfCappedParents(t.Context(), time.Second,
+			[]subtreepkg.Node{{Hash: refused}, {Hash: fresh}}, [][]uint64{{capOverPosition}, {capFreshPosition}}, func(held []bool) bool {
+				require.Equal(t, []bool{true, false}, held)
+				require.False(t, f.stp.capRound().TryAcquire(1), "admit runs under the round lock")
+
+				return false
+			})
 		require.NoError(t, err)
-		require.Equal(t, []bool{true, true}, held)
-		require.Contains(t, f.stp.capDropped, undone)
-		undo()
-		require.NotContains(t, f.stp.capDropped, undone)
-		require.Contains(t, f.stp.capDropped, child, "held before this batch, so kept")
+		require.False(t, admitted)
+		require.NotContains(t, f.stp.capDropped, refused)
 		require.Equal(t, 1, f.stp.capPendingLock)
 		require.EqualValues(t, 1, f.stp.capDroppedCount.Load())
+		require.InDelta(t, arrivalsBefore, promtestutil.ToFloat64(prometheusRunningCapArrivals.WithLabelValues(capArrivalCappedParent, capArrivalRefused)), 0)
 
 		f.stp.lockPendingCapDrops(t.Context())
 		require.True(t, f.store.isLocked(child), "held and locked")
@@ -649,7 +654,7 @@ func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) 
 		f := newCapFixture(t, false)
 		f.stp.RecordReloadCap(capTestTip, f.testCap(), nil)
 
-		held, _, err := f.stp.HoldChildrenOfCappedParents(t.Context(), time.Second, []subtreepkg.Node{{Hash: capTxHash("child")}}, [][]uint64{{capOverPosition}})
+		held, err := holdArrivals(t.Context(), f.stp, time.Second, []subtreepkg.Node{{Hash: capTxHash("child")}}, [][]uint64{{capOverPosition}})
 		require.NoError(t, err)
 		require.Nil(t, held,
 			"nothing is held below strict lane input")
@@ -748,18 +753,18 @@ func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) 
 				expired, cancelExpired := context.WithCancel(context.Background())
 				cancelExpired()
 
-				gaveUp, _, err := f.stp.HoldChildrenOfCappedParents(expired, time.Second, []subtreepkg.Node{{Hash: held}}, [][]uint64{{capOverPosition}})
+				gaveUp, err := holdArrivals(expired, f.stp, time.Second, []subtreepkg.Node{{Hash: held}}, [][]uint64{{capOverPosition}})
 				require.ErrorIs(t, err, context.Canceled)
 				require.Nil(t, gaveUp)
 
 				// and a live request stops waiting once its wait is up
-				gaveUp, _, err = f.stp.HoldChildrenOfCappedParents(context.Background(), 10*time.Millisecond, []subtreepkg.Node{{Hash: held}}, [][]uint64{{capOverPosition}})
+				gaveUp, err = holdArrivals(context.Background(), f.stp, 10*time.Millisecond, []subtreepkg.Node{{Hash: held}}, [][]uint64{{capOverPosition}})
 				require.ErrorIs(t, err, context.DeadlineExceeded)
 				require.Nil(t, gaveUp)
 				require.NotContains(t, f.stp.capDropped, held)
 
 				go func() {
-					got, _, err := f.stp.HoldChildrenOfCappedParents(context.Background(), 30*time.Second, []subtreepkg.Node{{Hash: held}}, [][]uint64{{capOverPosition}})
+					got, err := holdArrivals(context.Background(), f.stp, 30*time.Second, []subtreepkg.Node{{Hash: held}}, [][]uint64{{capOverPosition}})
 					require.NoError(t, err)
 					pooledAtHold.Store(f.stp.GetCurrentTxMap().Exists(child))
 					holdFinished.Store(true)
@@ -1089,4 +1094,18 @@ func BenchmarkRunningCapForkMinedWalk(b *testing.B) {
 			}
 		})
 	}
+}
+
+// holdArrivals runs HoldChildrenOfCappedParents with an admit that queues the rest, and returns
+// which transactions it held.
+func holdArrivals(ctx context.Context, stp *SubtreeProcessor, wait time.Duration, nodes []subtreepkg.Node, unminedParents [][]uint64) ([]bool, error) {
+	var held []bool
+
+	_, err := stp.HoldChildrenOfCappedParents(ctx, wait, nodes, unminedParents, func(h []bool) bool {
+		held = h
+
+		return true
+	})
+
+	return held, err
 }
