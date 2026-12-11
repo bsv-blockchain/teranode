@@ -74,8 +74,9 @@ func (s *Store) fenceFor(ctx context.Context, dbTx pgx.Tx, held *fenceState) (fe
 // holdFence takes the fence lock shared in a transaction of its own and returns the fence it
 // read and the release that ends that transaction. Its connection is held while the caller's
 // other transactions run on other connections, so at most a quarter of the pool may be held this
-// way at once (fenceHolderSlots): the rest serves those transactions, which never wait for a
-// second connection, so a full pool cannot stall them.
+// way at once (fenceHolderSlots), and those transactions never wait for a second connection.
+// While the stamp is queued for the exclusive lock, other transactions waiting to take it shared
+// can still fill the pool; the stamp's lock_timeout (fenceLockTimeout) ends that wait.
 func (s *Store) holdFence(ctx context.Context) (fenceState, func(), error) {
 	slots := s.fenceHolderSlots()
 
