@@ -340,19 +340,7 @@ func holdsSentinelRow(ctx context.Context, src audit.RowSource, genesisID uint32
 		return false, err
 	}
 
-	want, err := sentinelMapRows()
-	if err != nil {
-		return false, err
-	}
-
-	same := len(stored) == len(want)
-	for i := 0; same && i < len(want); i++ {
-		if same, err = lane.SameRow(stored[i], want[i]); err != nil {
-			return false, err
-		}
-	}
-
-	return same, nil
+	return audit.ConversionRowOnly(stored)
 }
 
 // sentinelRowFits fails when the genesis block already holds map rows other than the lane 255

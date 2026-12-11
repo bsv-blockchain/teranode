@@ -487,8 +487,11 @@ Records the historical lane conversion complete, which makes lane input strict a
 `utxostore_laneMigration=shadow` from the next start of every process. This build converts only a
 store synced at shadow, where every record already holds its lane position: it runs the
 `audit-lane-coverage` scan over the whole store and records an empty conversion segment at the best
-block. A store with gaps is listed and nothing is recorded. Stop every teranode process first. A run
-that fails part way continues from what it recorded when run again.
+block. On Aerospike the scan also writes what it can fill: spent slots, missing parent copies and owed
+slot moves, and the map row of lane 255 position 1 at genesis for a spent slot whose spender has no
+record. A store with gaps is listed and no segment is recorded, but what the scan wrote stays;
+`--dry-run` writes nothing. Stop every teranode process first. A run that fails part way continues
+from what it recorded when run again.
 
 At `off`, a process that creates records, the seeder and seedimport refuse to start while the
 conversion is complete. `--reopen` records an empty, unfinished segment above the complete one, so

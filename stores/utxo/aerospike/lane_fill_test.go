@@ -557,6 +557,80 @@ func TestFillLaneCoverage(t *testing.T) {
 		require.ErrorContains(t, err, "is gone since the scan read it")
 	})
 
+	t.Run("an owed move is settled or kept by what the parent's slot holds", func(t *testing.T) {
+		// The output was spent since by another transaction, whose position the slot holds.
+		takenParent := laneParent(t, 40, 1)
+		create(takenParent, utxo.WithLanePosition(lane.Pack(9, 70)), stub)
+		other := laneChild(t, takenParent, 0)
+		require.NoError(t, other.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1))
+		spend(other, lane.Pack(9, 71))
+		taken := laneChild(t, takenParent, 0)
+		create(taken, utxo.WithLanePosition(lane.Pack(9, 72)), utxo.WithParentLanePositions([]uint64{lane.Pack(9, 70)}),
+			utxo.WithSlotMovesOwed([]uint32{0}))
+
+		// An empty slot, which the slot fill fills, and an owed index past the inputs, which stays.
+		emptyParent := laneParent(t, 41, 1)
+		create(emptyParent, utxo.WithLanePosition(lane.Pack(9, 73)), stub)
+		emptyOwing := laneChild(t, emptyParent, 0)
+		spend(emptyOwing, lane.None)
+		create(emptyOwing, utxo.WithLanePosition(lane.Pack(9, 74)), utxo.WithParentLanePositions([]uint64{lane.Pack(9, 73)}),
+			utxo.WithSlotMovesOwed([]uint32{0, 3}))
+
+		// A slot holding the checkpoint marker, which is no position to move from, beside a move
+		// already made: the made one settles and the other stays owed.
+		markedParent, madeParent := laneParent(t, 42, 1), laneParent(t, 44, 1)
+		create(markedParent, utxo.WithLanePosition(lane.Pack(9, 75)), stub)
+		create(madeParent, utxo.WithLanePosition(lane.Pack(9, 80)), stub)
+		markedOwing := spendingTx(t, markedParent, madeParent)
+		spend(markedOwing, lane.Pack(9, 76))
+		require.NoError(t, client.Put(nil, recordKey(t, store, markedParent, 0),
+			aerospike.BinMap{fields.SpendingLanePositions.String(): slotBytes(lane.CheckpointSpender)}))
+		create(markedOwing, utxo.WithLanePosition(lane.Pack(9, 76)), utxo.WithParentLanePositions([]uint64{lane.Pack(9, 75), lane.Pack(9, 80)}),
+			utxo.WithSlotMovesOwed([]uint32{0, 1}))
+
+		// A record that owes a move but holds no position to move it to.
+		unplacedParent := laneParent(t, 43, 1)
+		create(unplacedParent, utxo.WithLanePosition(lane.Pack(9, 78)), stub)
+		unplaced := laneChild(t, unplacedParent, 0)
+		spend(unplaced, lane.Pack(9, 79))
+		create(unplaced, utxo.WithParentLanePositions([]uint64{lane.Pack(9, 78)}))
+		require.NoError(t, client.Put(nil, recordKey(t, store, unplaced, 0), aerospike.BinMap{fields.SlotMovesOwed.String(): []int{0}}))
+
+		for _, c := range []struct {
+			name          string
+			owing, parent *bt.Tx
+			counts        map[teranode_aerospike.LaneFillCount]int64
+			stillOwed     interface{} // nil: the bin is removed
+			slot          []uint64    // nil: the parent has no slot bin
+		}{
+			{"spent since by another", taken, takenParent,
+				map[teranode_aerospike.LaneFillCount]int64{teranode_aerospike.FillOwedSettled: 1}, nil, []uint64{lane.Pack(9, 71)}},
+			{"an empty slot and an index past the inputs", emptyOwing, emptyParent,
+				map[teranode_aerospike.LaneFillCount]int64{teranode_aerospike.FillOwedSettled: 1, teranode_aerospike.FillOwedBadInput: 1}, []interface{}{3}, nil},
+			{"the checkpoint marker", markedOwing, markedParent,
+				map[teranode_aerospike.LaneFillCount]int64{teranode_aerospike.FillOwedNotMoved: 1, teranode_aerospike.FillOwedSettled: 1}, []interface{}{0}, []uint64{lane.CheckpointSpender}},
+			{"no position", unplaced, unplacedParent,
+				map[teranode_aerospike.LaneFillCount]int64{teranode_aerospike.FillOwedNoPosition: 1}, []interface{}{0}, []uint64{lane.Pack(9, 79)}},
+		} {
+			rec, aErr := client.Get(nil, recordKey(t, store, c.owing, 0), teranode_aerospike.LaneAuditBins...)
+			require.NoError(t, aErr, c.name)
+
+			counts, err := store.FillLaneRecordForTest(ctx, rec, nil)
+			require.NoError(t, err, c.name)
+			require.Equal(t, c.counts, counts, c.name)
+
+			owed, _ := recordBin(t, client, store, c.owing, 0, fields.SlotMovesOwed)
+			require.Equal(t, c.stillOwed, owed, c.name)
+
+			slot, ok := recordBin(t, client, store, c.parent, 0, fields.SpendingLanePositions)
+			if c.slot == nil {
+				require.False(t, ok, c.name)
+			} else {
+				require.Equal(t, c.slot, slotLanes(t, slot), c.name)
+			}
+		}
+	})
+
 	t.Run("a transaction naming more keys than one batch takes is read and moved in chunks", func(t *testing.T) {
 		t.Cleanup(teranode_aerospike.SetMaxParentLanePositions(10))
 		t.Cleanup(teranode_aerospike.SetMaxBatchKeys(2))

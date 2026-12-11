@@ -673,12 +673,9 @@ func TestConversionScanThenListsTheDryRunGenesisRow(t *testing.T) {
 		_, err = audit.Compare(c.ctx, src, tally, 0)
 		require.NoError(t, err)
 
-		if dryRun {
-			require.Equal(t, int64(3), tally.Counts[audit.BlocksWithRows], "genesis counts as a block with rows")
-			require.Zero(t, tally.Counts[audit.BlocksBefore])
-		} else {
-			require.Equal(t, int64(1), tally.Counts[audit.BlocksBefore], "a real run's row is the store's own")
-		}
+		// Genesis holding only the placeholder's row counts as a genesis without rows.
+		require.Equal(t, int64(2), tally.Counts[audit.BlocksWithRows])
+		require.Equal(t, int64(1), tally.Counts[audit.BlocksBefore])
 
 		stored, err := c.chain.LaneMapRows(c.ctx, genesis)
 		require.NoError(t, err)
