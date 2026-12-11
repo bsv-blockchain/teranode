@@ -289,37 +289,61 @@ func TestLaneConversionFinished(t *testing.T) {
 	}
 }
 
-// A service too old to have the call answers codes.Unimplemented, which the client reports as
-// LaneConversionUnsupportedError; a store error from a current service is not that error.
+// A service too old to have the call is LaneConversionUnsupportedError. A server with no blockchain
+// service (a wrong address) and a store error from a current service are not.
 func TestLaneConversionFinishedFromAnOlderService(t *testing.T) {
-	lis, err := net.Listen("tcp", "127.0.0.1:0")
-	require.NoError(t, err)
+	// An older service's descriptor: the blockchain service without the conversion method.
+	older := blockchain_api.BlockchainAPI_ServiceDesc
+	older.Methods = nil
 
-	grpcServer := grpc.NewServer()
-	blockchain_api.RegisterBlockchainAPIServer(grpcServer, &blockchain_api.UnimplementedBlockchainAPIServer{})
+	for _, method := range blockchain_api.BlockchainAPI_ServiceDesc.Methods {
+		if method.MethodName != "GetLaneConversionFinished" {
+			older.Methods = append(older.Methods, method)
+		}
+	}
 
-	go grpcServer.Serve(lis) //nolint:errcheck // ends with Stop
+	for _, tc := range []struct {
+		name            string
+		register        func(*grpc.Server)
+		wantUnsupported bool
+	}{
+		{"an older blockchain service", func(s *grpc.Server) { s.RegisterService(&older, &blockchain_api.UnimplementedBlockchainAPIServer{}) }, true},
+		{"a server with no blockchain service", func(*grpc.Server) {}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lis, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
 
-	t.Cleanup(grpcServer.Stop)
+			grpcServer := grpc.NewServer()
+			tc.register(grpcServer)
 
-	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
-	require.NoError(t, err)
+			go grpcServer.Serve(lis) //nolint:errcheck // ends with Stop
 
-	t.Cleanup(func() { _ = conn.Close() })
+			t.Cleanup(grpcServer.Stop)
 
-	old := &Client{client: blockchain_api.NewBlockchainAPIClient(conn), logger: ulogger.TestLogger{}}
+			conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+			require.NoError(t, err)
 
-	got, err := old.LaneConversionFinished(context.Background())
-	require.False(t, got)
+			t.Cleanup(func() { _ = conn.Close() })
+
+			client := &Client{client: blockchain_api.NewBlockchainAPIClient(conn), logger: ulogger.TestLogger{}}
+
+			got, err := client.LaneConversionFinished(context.Background())
+			require.False(t, got)
+			require.Error(t, err)
+
+			var unsupported *LaneConversionUnsupportedError
+			require.Equal(t, tc.wantUnsupported, errors.As(err, &unsupported), err.Error())
+		})
+	}
 
 	var unsupported *LaneConversionUnsupportedError
-	require.ErrorAs(t, err, &unsupported)
 
 	tc := setup(t)
 	tc.server.store = &conversionStore{Store: recordConversion(t, "store error", 0, nil), segmentErr: context.DeadlineExceeded}
 
 	current := &LocalClient{store: tc.server.store}
-	_, err = current.LaneConversionFinished(context.Background())
+	_, err := current.LaneConversionFinished(context.Background())
 	require.Error(t, err)
 	require.False(t, errors.As(err, &unsupported), "a store error is not an older service")
 }
