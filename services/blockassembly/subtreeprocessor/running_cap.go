@@ -359,6 +359,8 @@ func (stp *SubtreeProcessor) dropOverCap(ctx context.Context, roots []chainhash.
 
 	// The store locks only what the longest chain has not mined (LockUnmined), so a root a block
 	// mined meanwhile stays in the pool for that block's move to take, and its descendants with it.
+	// Aerospike also skips a conflicting record, which stays in the pool as it would without the cap,
+	// for the conflict handling that marked it to take out.
 	lockedRoots, _, err := stp.utxoStore.LockUnmined(ctx, roots)
 	if err != nil {
 		// What locked stays locked, as below.
@@ -395,7 +397,8 @@ func (stp *SubtreeProcessor) dropOverCap(ctx context.Context, roots []chainhash.
 // It walks every pooled transaction (inAssemblyDescendantsOf), on the processor goroutine.
 func (stp *SubtreeProcessor) dropPooledDescendants(ctx context.Context, roots, pooledRoots []chainhash.Hash, height uint32) (int, bool) {
 	// A descendant the store skipped was mined on the longest chain, so its block also mined the
-	// root; that block's move takes both, so it leaves the pool here but is not kept as dropped.
+	// root; that block's move takes both, so it leaves the pool here but is not kept as dropped. On
+	// Aerospike it may instead be conflicting, which leaves the pool the same way and is never mined.
 	descendants := stp.inAssemblyDescendantsOf(roots, nil)
 
 	// The walk is one pass in pool order, and a fork block's mine can pool a grandchild ahead of its
@@ -851,7 +854,8 @@ func (stp *SubtreeProcessor) lockPendingCapDrops(ctx context.Context) {
 	stp.droppedMu.Lock()
 	defer stp.droppedMu.Unlock()
 
-	// one the store skipped, mined on the longest chain, is forgotten, as the block's move would
+	// one the store skipped (mined on the longest chain, or on Aerospike conflicting) is forgotten; its
+	// children are then judged by re-admission, which keeps them out for a conflicting parent
 	isLocked := make(map[chainhash.Hash]struct{}, len(locked))
 	for _, hash := range locked {
 		isLocked[hash] = struct{}{}
@@ -890,7 +894,7 @@ func (stp *SubtreeProcessor) lockPendingCapDrops(ctx context.Context) {
 // whose own lane position is over the cap: an arriving child of one is then held by that position
 // (HoldChildrenOfCappedParents). One whose lock never committed is kept until it does. Each is locked
 // again first (LockUnmined), since the validator's own unlock can land after the cap's lock, and one
-// the store no longer holds unmined (mined on the longest chain, or not stored) is forgotten whatever
+// the store skips (mined on the longest chain, not stored, or on Aerospike conflicting) is forgotten whatever
 // its position. One whose position is not over the cap is kept for another global_blockHeightRetention
 // blocks: on Aerospike its lock covers only the master record, so nothing else would keep out a child
 // spending an output in a later page. A failed lock keeps them all for the next block. A drop recorded
