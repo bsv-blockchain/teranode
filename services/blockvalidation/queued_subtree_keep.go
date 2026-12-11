@@ -190,9 +190,8 @@ func (u *Server) keepQueuedBlock(ctx context.Context, block *model.Block, releas
 	// block's later subtrees unkept.
 	group.SetLimit(queuedSubtreeKeepConcurrency)
 
-	// The list is bound to the header, but a hash it repeats is kept once, and the loop stops at
-	// the deadline; a subtree waiting for a free slot then may still start.
-	seen := make(map[chainhash.Hash]struct{})
+	// The binding refused a nil or repeated hash. The loop stops at the deadline; a subtree waiting
+	// for a free slot then may still start.
 	stoppedAt := -1
 
 	for i, subtreeHash := range block.Subtrees {
@@ -201,16 +200,6 @@ func (u *Server) keepQueuedBlock(ctx context.Context, block *model.Block, releas
 
 			break
 		}
-
-		if subtreeHash == nil {
-			continue
-		}
-
-		if _, dup := seen[*subtreeHash]; dup {
-			continue
-		}
-
-		seen[*subtreeHash] = struct{}{}
 
 		group.Go(func() error {
 			defer recoverChildPanic(u.logger, recoveredPanicPathBlockFound, nil, func(err error) {

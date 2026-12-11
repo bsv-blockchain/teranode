@@ -82,7 +82,10 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		anotherKeepHolds bool
 		// bindingSlotsTaken takes every binding slot before the block is queued.
 		bindingSlotsTaken bool
-		anotherKeepEnds   bool
+		// intakeCancelled queues the block with a context already cancelled, as when the
+		// announcement's request ends first.
+		intakeCancelled bool
+		anotherKeepEnds bool
 		// announcedAgain has a second peer announce the queued block.
 		announcedAgain bool
 		// storeHoldsPastDeadline holds every extension until the keep's deadline, for a block with
@@ -119,6 +122,7 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 		{name: "a header with no more chain work than the best block keeps the arrival height", oldParent: true},
 		{name: "a public header with a forged subtree list keeps the arrival height", forgedList: true},
 		{name: "a block whose binding finds no free slot keeps the arrival height", bindingSlotsTaken: true},
+		{name: "a block queued by an announcement whose request has ended is kept", intakeCancelled: true, kept: true},
 		{name: "a forged subtree list is refused without waiting for the keep slot", forgedList: true, anotherKeepHolds: true},
 		{name: "a failed extension keeps the arrival height", storeFails: true},
 		{name: "a claimed height of 0 is not trusted", claimedHeight: new(uint32(0)), kept: true},
@@ -377,7 +381,15 @@ func TestQueuedBlockKeepsItsSubtreeFiles(t *testing.T) {
 				}
 			}
 
-			s.queueFetchedBlock(ctx, processBlockFound{hash: block.Hash(), baseURL: waitTestPeer}, block)
+			intakeCtx := ctx
+			if tt.intakeCancelled {
+				cancelledCtx, cancel := context.WithCancel(ctx)
+				cancel()
+
+				intakeCtx = cancelledCtx
+			}
+
+			s.queueFetchedBlock(intakeCtx, processBlockFound{hash: block.Hash(), baseURL: waitTestPeer}, block)
 			require.True(t, s.blockPriorityQueue.Contains(*block.Hash()), "setup: the block must be queued")
 
 			if tt.announcedAgain {
