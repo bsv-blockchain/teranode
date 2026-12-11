@@ -125,7 +125,7 @@ Usage: teranode-cli <command> [options]
 |                      | TX_CREATING refusals; see --help)              | `--check-only` - Report and clear nothing (default: false)      |
 | `convert-lane-history`| Record the historical lane conversion        | `--manifest` - Assignment manifest path (required unless       |
 |                      | complete for a store synced at shadow, after   | `--dry-run`)                                                     |
-|                      | a full audit (node must be stopped; see        | `--dry-run` - Audit and print the segment, record nothing       |
+|                      | a full audit (node must be stopped; see        | `--dry-run` - Print the segment, record nothing                 |
 |                      | --help)                                        | `--reopen` - Record an empty, unfinished segment so off may start |
 | `free-spent-output`  | Free one output still spent by a transaction   | `--parent` - Parent transaction id (required)                    |
 |                      | the store has no record of (error 78 stall;    | `--vout` - Output index (default: 0)                             |
@@ -497,7 +497,7 @@ they may start; shadow is then not strict until a run without `--reopen` complet
 Options:
 
 - `--manifest`: Path of the assignment manifest to write, or to continue after a failed run (required unless `--dry-run`)
-- `--dry-run`: Run the audit and print the segment it would record; write no manifest and record no segment
+- `--dry-run`: Print the segment it would record, after the audit, or say the newest segment is already complete at the best block without one; write no manifest and record no segment
 - `--reopen`: Record an empty, unfinished segment above a complete one, with no audit
 - `--workers`, `--samples`, `--parent-samples`: as for `audit-lane-coverage`
 

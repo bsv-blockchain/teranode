@@ -244,11 +244,12 @@ func TestRunLaneConversionCompletesACoveredStore(t *testing.T) {
 // operator can clear says how.
 func TestRunLaneConversionRefusesWithoutWriting(t *testing.T) {
 	cases := []struct {
-		name    string
-		extra   func(first uint32) []audit.Record
-		dryRun  bool
-		wantErr string
-		wantOut string
+		name     string
+		extra    func(first uint32) []audit.Record
+		failRead bool
+		dryRun   bool
+		wantErr  string
+		wantOut  string
 	}{
 		{name: "dry run", dryRun: true, wantOut: "dry run: would record conversion segment 1"},
 		{name: "a record without a position", extra: func(first uint32) []audit.Record {
@@ -272,6 +273,7 @@ func TestRunLaneConversionRefusesWithoutWriting(t *testing.T) {
 			return []audit.Record{{Kind: "test", Own: lane.Pack(3, 9), BlockIDs: []uint32{first}, Parents: audit.ParentsPresent}}
 		},
 			wantErr: "found 1 faults"},
+		{name: "a failed read", failRead: true, wantErr: "run it again", wantOut: "INCOMPLETE"},
 	}
 
 	for _, tc := range cases {
@@ -283,7 +285,17 @@ func TestRunLaneConversionRefusesWithoutWriting(t *testing.T) {
 				extra = tc.extra(c.first)
 			}
 
-			out, err := c.run(c.chain, c.scan(extra...), "m", tc.dryRun)
+			scan := c.scan(extra...)
+			if tc.failRead {
+				scan = func(ctx context.Context, chain *audit.Chain) (*audit.Tally, error) {
+					tally, err := c.scan(extra...)(ctx, chain)
+					tally.ReadFailed(audit.PageMasterUnread, errors.NewStorageError("read timed out"))
+
+					return tally, err
+				}
+			}
+
+			out, err := c.run(c.chain, scan, "m", tc.dryRun)
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr, out)
 			} else {
@@ -396,8 +408,18 @@ func TestRunLaneConversionAppendsAfterTheTipMoved(t *testing.T) {
 	_, third := c.storeBlock(true, true)
 	c.addRows(third, 10)
 
-	out, err := c.run(chain, c.scan(), "m1", false)
+	scanned := false
+	scanOnce := func(ctx context.Context, chain *audit.Chain) (*audit.Tally, error) {
+		scanned = true
+		return c.scan()(ctx, chain)
+	}
+
+	out, err := c.run(chain, scanOnce, "m1", false)
 	require.ErrorContains(t, err, "give a new --manifest path", out)
+
+	out, err = c.run(chain, scanOnce, filepath.Join("missing", "m2"), false)
+	require.ErrorContains(t, err, "does not exist", out)
+	require.False(t, scanned, "a manifest path the run would refuse is refused before the scan")
 
 	out, err = c.run(chain, c.scan(), "m2", false)
 	require.NoError(t, err, out)
@@ -407,6 +429,15 @@ func TestRunLaneConversionAppendsAfterTheTipMoved(t *testing.T) {
 	require.Equal(t, uint32(2), segs[1].ID)
 	require.Equal(t, segs[0].First, segs[1].First, "an empty segment uses no position")
 	require.Equal(t, third, segs[1].SourceTipBlockID)
+	require.True(t, c.finished())
+
+	// Complete at an older best block: the next run records a segment above it.
+	_, fourth := c.storeBlock(true, true)
+	c.addRows(fourth, 11)
+
+	out, err = c.run(chain, c.scan(), "m3", false)
+	require.NoError(t, err, out)
+	require.Len(t, c.segments(), 3)
 	require.True(t, c.finished())
 }
 
@@ -424,6 +455,17 @@ func TestRunLaneConversionRefusesAnUnfinishedNumbering(t *testing.T) {
 	require.ErrorContains(t, err, "assigned positions 2 to 4 and is not complete", out)
 	require.False(t, scanned)
 	require.Len(t, c.segments(), 1)
+
+	// Once complete, the next segment starts above the positions it assigned.
+	require.NoError(t, c.chain.InsertLaneConversionBlocks(c.ctx, 1, []lane.ConversionBlock{{Seq: 0, BlockID: c.first, Height: 1, First: 2, Count: 3}}))
+	require.NoError(t, c.chain.CompleteLaneConversionSegment(c.ctx, 1, chainhash.Hash{1}))
+
+	out, err = c.run(c.chain, c.scan(), "m", false)
+	require.NoError(t, err, out)
+
+	segs := c.segments()
+	require.Len(t, segs, 2)
+	require.Equal(t, uint64(5), segs[1].First)
 }
 
 // A newest segment complete at the best block means nothing to do, even when its ID is the last
@@ -539,4 +581,35 @@ func TestLaneConversionExecuteChecksItsFlags(t *testing.T) {
 	require.NoError(t, fs.Parse([]string{"--reopen"}))
 	require.ErrorContains(t, execute(nil), "could not open the blockchain store")
 	require.Nil(t, scanned, "a reopen scans nothing")
+
+	// --dry-run reaches the run and the reopen: neither records a segment.
+	c := newLaneConversionHarness(t)
+	openLaneConversionChain = func(ulogger.Logger, *settings.Settings) (laneConversionChain, error) {
+		return noCloseChain{c.chain}, nil
+	}
+	pickLaneAuditScan = func(context.Context, ulogger.Logger, *settings.Settings, *laneAuditFlags, func(string)) (laneAuditScan, func(), error) {
+		return c.scan(), func() {}, nil
+	}
+
+	var out bytes.Buffer
+
+	execute = laneConversionExecute(ulogger.TestLogger{}, nil, f, &out)
+
+	require.NoError(t, fs.Parse([]string{"--reopen=false", "--dry-run", "--manifest", filepath.Join(c.dir, "m")}))
+	require.NoError(t, execute(nil), out.String())
+	require.Contains(t, out.String(), "dry run: would record conversion segment 1")
+	require.Empty(t, c.segments())
+
+	_, err := c.run(c.chain, c.scan(), "m", false)
+	require.NoError(t, err)
+
+	require.NoError(t, fs.Parse([]string{"--reopen", "--dry-run"}))
+	require.NoError(t, execute(nil), out.String())
+	require.Contains(t, out.String(), "dry run: would record conversion segment 2")
+	require.Len(t, c.segments(), 1)
 }
+
+// noCloseChain keeps the harness's store open when the command closes it.
+type noCloseChain struct{ laneConversionChain }
+
+func (noCloseChain) Close(context.Context) error { return nil }
