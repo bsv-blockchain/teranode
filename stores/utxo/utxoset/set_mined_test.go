@@ -3,6 +3,7 @@ package utxoset
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -704,13 +705,15 @@ func TestMinedCopyWritesInRoundsUnderItsByteCap(t *testing.T) {
 
 	s.minedCopyByteCap = 1
 
-	copies := 0
-	s.beforeMinedCopy = func() { copies++ }
+	// Leaf groups write side by side, so the hook runs on several goroutines.
+	var copies atomic.Int64
+
+	s.beforeMinedCopy = func() { copies.Add(1) }
 
 	_, err := s.SetMinedMulti(ctx, hashes, utxo.MinedBlockInfo{BlockID: 78, BlockHeight: 1_000_001, OnLongestChain: true})
 	require.NoError(t, err)
 
-	require.Equal(t, 16, copies, "one COPY per row at a one-byte cap")
+	require.EqualValues(t, 16, copies.Load(), "one COPY per row at a one-byte cap")
 	require.Equal(t, 16, countRows(t, s, ctx, "tx_mined"))
 
 	for _, tx := range txs {
