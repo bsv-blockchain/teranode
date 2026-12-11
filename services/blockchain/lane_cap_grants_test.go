@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/services/blockchain/blockchain_api"
 	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
 	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
@@ -277,6 +278,9 @@ func TestLaneConversionFinished(t *testing.T) {
 					require.Error(t, err, name)
 					require.False(t, got, name)
 
+					var unsupported *LaneConversionUnsupportedError
+					require.False(t, errors.As(err, &unsupported), "%s: a store error is not an older service", name)
+
 					continue
 				}
 
@@ -284,8 +288,79 @@ func TestLaneConversionFinished(t *testing.T) {
 				require.Equal(t, tt.want, got, name)
 				require.Equal(t, tt.wantChecked, store.checked, "%s asks about the newest segment only", name)
 			}
+
+			// A tool that opens the store itself refuses off after the conversion, and stops when it cannot tell.
+			err := RefuseOffAfterLaneConversion(context.Background(), store, "the seeder")
+
+			switch {
+			case tt.segmentErr != nil || tt.completeErr != nil:
+				require.ErrorContains(t, err, "could not read whether the historical lane conversion has finished")
+			case tt.want:
+				require.ErrorContains(t, err, "convert-lane-history --reopen")
+			default:
+				require.NoError(t, err)
+			}
 		})
 	}
+}
+
+// A service too old to have the call is LaneConversionUnsupportedError. A server with no blockchain
+// service (a wrong address) and a store error from a current service are not.
+func TestLaneConversionFinishedFromAnOlderService(t *testing.T) {
+	// An older service's descriptor: the blockchain service without the conversion method.
+	older := blockchain_api.BlockchainAPI_ServiceDesc
+	older.Methods = nil
+
+	for _, method := range blockchain_api.BlockchainAPI_ServiceDesc.Methods {
+		if method.MethodName != "GetLaneConversionFinished" {
+			older.Methods = append(older.Methods, method)
+		}
+	}
+
+	for _, tc := range []struct {
+		name            string
+		register        func(*grpc.Server)
+		wantUnsupported bool
+	}{
+		{"an older blockchain service", func(s *grpc.Server) { s.RegisterService(&older, &blockchain_api.UnimplementedBlockchainAPIServer{}) }, true},
+		{"a server with no blockchain service", func(*grpc.Server) {}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lis, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+
+			grpcServer := grpc.NewServer()
+			tc.register(grpcServer)
+
+			go grpcServer.Serve(lis) //nolint:errcheck // ends with Stop
+
+			t.Cleanup(grpcServer.Stop)
+
+			conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+			require.NoError(t, err)
+
+			t.Cleanup(func() { _ = conn.Close() })
+
+			client := &Client{client: blockchain_api.NewBlockchainAPIClient(conn), logger: ulogger.TestLogger{}}
+
+			got, err := client.LaneConversionFinished(context.Background())
+			require.False(t, got)
+			require.Error(t, err)
+
+			var unsupported *LaneConversionUnsupportedError
+			require.Equal(t, tc.wantUnsupported, errors.As(err, &unsupported), err.Error())
+		})
+	}
+
+	var unsupported *LaneConversionUnsupportedError
+
+	tc := setup(t)
+	tc.server.store = &conversionStore{Store: recordConversion(t, "store error", 0, nil), segmentErr: context.DeadlineExceeded}
+
+	current := &LocalClient{store: tc.server.store}
+	_, err := current.LaneConversionFinished(context.Background())
+	require.Error(t, err)
+	require.False(t, errors.As(err, &unsupported), "a store error is not an older service")
 }
 
 // The decision read from the store's own records: false with no segment, false until the newest
@@ -322,4 +397,15 @@ func TestLaneConversionFinishedFromTheStore(t *testing.T) {
 
 	require.NoError(t, tc.server.store.InsertLaneConversionSegment(ctx, segment(2, 1_000_004, 1_000_004)))
 	require.False(t, finished(), "a newer segment has started")
+
+	// An empty segment, as a store synced at shadow records, finishes the conversion once complete.
+	empty := lane.ConversionSegment{
+		ID: 3, First: 1_000_005, PrefixLast: 1_000_004, Last: 1_000_004,
+		SourceTipBlockID: 900_001, SourceTipHash: chainhash.Hash{0xEF}, ManifestDigest: chainhash.Hash{3},
+	}
+	require.NoError(t, tc.server.store.InsertLaneConversionSegment(ctx, empty))
+	require.False(t, finished(), "the empty segment is not complete yet")
+
+	require.NoError(t, tc.server.store.CompleteLaneConversionSegment(ctx, 3, chainhash.Hash{3}))
+	require.True(t, finished(), "the empty segment is complete")
 }

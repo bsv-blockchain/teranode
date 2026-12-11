@@ -11,12 +11,18 @@ func TestConversionSegmentCheck(t *testing.T) {
 	require.NoError(t, ConversionSegment{ID: 1, First: 2, PrefixLast: 10, Last: 12}.Check())
 	require.NoError(t, ConversionSegment{ID: 1, First: 2, PrefixLast: 1, Last: 5}.Check(), "empty prefix")
 	require.NoError(t, ConversionSegment{ID: 1, First: 2, PrefixLast: 5, Last: 5}.Check(), "empty suffix")
+	require.NoError(t, ConversionSegment{ID: 1, First: 2, PrefixLast: 1, Last: 1}.Check(), "assigns no position")
+	require.NoError(t, ConversionSegment{ID: 2, First: 9, PrefixLast: 8, Last: 8}.Check(), "assigns no position, above an earlier segment")
 
 	require.Error(t, ConversionSegment{ID: 0, First: 2, PrefixLast: 5, Last: 5}.Check())
 	require.Error(t, ConversionSegment{ID: 1, First: BackfillSlotSentinel, PrefixLast: 5, Last: 5}.Check(), "position 1 is the slot sentinel")
 	require.Error(t, ConversionSegment{ID: 1, First: 2, PrefixLast: 6, Last: 5}.Check())
 	require.Error(t, ConversionSegment{ID: 1, First: 5, PrefixLast: 2, Last: 5}.Check())
 	require.Error(t, ConversionSegment{ID: 1, First: 2, PrefixLast: 5, Last: MaxPosition + 1}.Check())
+	require.Error(t, ConversionSegment{ID: 1, First: 5, PrefixLast: 4, Last: 3}.Check(), "last two below first")
+	require.Error(t, ConversionSegment{ID: 1, First: MaxPosition + 1, PrefixLast: MaxPosition, Last: MaxPosition}.Check(), "an empty segment past the lane")
+	require.NoError(t, ConversionSegment{ID: 1, First: MaxPosition, PrefixLast: MaxPosition - 1, Last: MaxPosition - 1}.Check(), "an empty segment at the lane's last position")
+	require.Error(t, ConversionSegment{ID: 1, First: 5, PrefixLast: 3, Last: 3}.Check(), "prefix two below first")
 }
 
 func TestCheckConversionBlocks(t *testing.T) {
@@ -46,6 +52,9 @@ func TestCheckConversionBlocks(t *testing.T) {
 	}
 
 	require.NoError(t, CheckConversionBlocks(ConversionSegment{ID: 2, First: 2, PrefixLast: 1, Last: 3}, nil), "no prefix, no blocks")
+	require.NoError(t, CheckConversionBlocks(ConversionSegment{ID: 2, First: 2, PrefixLast: 1, Last: 1}, nil), "an empty segment lists no blocks")
+	require.Error(t, CheckConversionBlocks(ConversionSegment{ID: 2, First: 2, PrefixLast: 1, Last: 1}, []ConversionBlock{{Seq: 0, BlockID: 7, Height: 70, First: 2, Count: 1}}), "nor a block with positions")
+	require.NoError(t, CheckConversionBlocks(ConversionSegment{ID: 2, First: 2, PrefixLast: 1, Last: 1}, []ConversionBlock{{Seq: 0, BlockID: 7, Height: 70, First: 2, Count: 0}}), "a block that assigns nothing is accepted, as in any segment")
 }
 
 // A coinbase's position is its block's ID in the coinbase lane, for every 32-bit ID; block ID 0 has

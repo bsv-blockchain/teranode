@@ -1407,6 +1407,68 @@ func utxosetURL(t *testing.T, seeding bool) *url.URL {
 	return u
 }
 
+// On a store whose lane conversion is complete, the seeder refuses a UTXO import at off before it
+// imports anything; a headers-only run at off, and an import at shadow, are not refused for it.
+func TestSeederRefusesAnImportAtOffAfterTheLaneConversion(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		migration   settings.LaneMigration
+		skipUTXOs   bool
+		wantRefused bool
+	}{
+		{name: "import at off", migration: settings.LaneMigrationOff, wantRefused: true},
+		{name: "headers only at off", migration: settings.LaneMigrationOff, skipUTXOs: true},
+		{name: "import at shadow", migration: settings.LaneMigrationShadow},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newSeedFixture(t, tt.migration, 8, fixtureHeights)
+
+			bc, err := blockchain_store.NewStore(ulogger.TestLogger{}, f.settings.BlockChain.StoreURL, f.settings)
+			require.NoError(t, err)
+
+			// The store's startup on_main_chain rebuild writes in the background; on a SQLite file it
+			// would hold the write lock against the inserts below.
+			ctx := context.Background()
+			require.NoError(t, bc.(interface{ WaitForMainChainRebuild(context.Context) error }).WaitForMainChainRebuild(ctx))
+			require.NoError(t, bc.InsertLaneConversionSegment(ctx, lane.ConversionSegment{
+				ID: 1, First: lane.BackfillFirstPosition, PrefixLast: lane.BackfillFirstPosition - 1, Last: lane.BackfillFirstPosition - 1,
+				SourceTipBlockID: 1, SourceTipHash: chainhash.Hash{1}, ManifestDigest: chainhash.Hash{1},
+			}))
+			require.NoError(t, bc.CompleteLaneConversionSegment(ctx, 1, chainhash.Hash{2}))
+			require.NoError(t, bc.Close(ctx))
+
+			err = Seeder(ulogger.TestLogger{}, f.settings, f.dir, f.name, false, tt.skipUTXOs, false, false, true)
+
+			if !tt.wantRefused {
+				require.NoError(t, err)
+
+				bc, err = blockchain_store.NewStore(ulogger.TestLogger{}, f.settings.BlockChain.StoreURL, f.settings)
+				require.NoError(t, err)
+
+				best, _, err := bc.GetBestBlockHeader(ctx)
+				require.NoError(t, err)
+				require.Equal(t, f.tip, *best.Hash(), "the headers are stored")
+				require.NoError(t, bc.Close(ctx))
+
+				_, err = f.utxoStore().Get(ctx, &f.records[0].TxID, fields.LanePosition)
+				if tt.skipUTXOs {
+					require.Error(t, err, "a headers-only run imports no record")
+				} else {
+					require.NoError(t, err, "the import ran")
+				}
+
+				return
+			}
+
+			require.ErrorIs(t, err, errors.ErrConfiguration)
+			require.ErrorContains(t, err, "convert-lane-history --reopen")
+
+			_, err = f.utxoStore().Get(ctx, &f.records[0].TxID, fields.LanePosition)
+			require.Error(t, err, "nothing was imported")
+		})
+	}
+}
+
 // At off the seeder takes no lease, gives no position and writes no row.
 func TestSeederAtOffStampsNothing(t *testing.T) {
 	f := newSeedFixture(t, settings.LaneMigrationOff, 8, fixtureHeights)

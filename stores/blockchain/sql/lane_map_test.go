@@ -346,7 +346,184 @@ func TestLaneConversionSegmentLifecycle(t *testing.T) {
 		require.NoError(t, s.InsertLaneConversionSegment(ctx, testSegment(2, 1_000_007, 1_000_007, 1_000_007)))
 		require.NoError(t, s.InsertLaneConversionBlocks(ctx, 2, []lane.ConversionBlock{{Seq: 0, BlockID: 650_000, Height: 650_000, First: 1_000_007, Count: 1}}))
 		require.NoError(t, s.CompleteLaneConversionSegment(ctx, 2, chainhash.Hash{3}))
+
+		// A store synced at shadow records an empty segment: no position, no block, then complete.
+		// A later segment that numbers records starts at the same first position, above it.
+		empty := testSegment(3, 1_000_008, 1_000_007, 1_000_007)
+		require.NoError(t, s.InsertLaneConversionSegment(ctx, empty))
+		require.NoError(t, s.CompleteLaneConversionSegment(ctx, 3, chainhash.Hash{4}), "an empty segment completes with no blocks")
+
+		complete, err = s.LaneConversionComplete(ctx, 3)
+		require.NoError(t, err)
+		require.True(t, complete)
+
+		require.Error(t, s.InsertLaneConversionSegment(ctx, testSegment(4, 1_000_007, 1_000_007, 1_000_007)), "below the empty segment's first position")
+		require.NoError(t, s.InsertLaneConversionSegment(ctx, testSegment(4, 1_000_008, 1_000_008, 1_000_009)))
+		after := lane.ConversionBlock{Seq: 0, BlockID: 66, Height: 660_000, First: 1_000_008, Count: 1}
+		require.NoError(t, s.InsertLaneConversionBlocks(ctx, 4, []lane.ConversionBlock{after}))
+		require.NoError(t, s.CompleteLaneConversionSegment(ctx, 4, chainhash.Hash{5}))
+
+		blocks, err = s.LaneConversionBlocks(ctx, 4)
+		require.NoError(t, err)
+		require.Equal(t, []lane.ConversionBlock{after}, blocks)
+
+		segs, err = s.LaneConversionSegments(ctx)
+		require.NoError(t, err)
+		require.Len(t, segs, 4)
+		require.Equal(t, empty, segs[2])
 	})
+}
+
+// A reopen records an empty segment above a complete newest segment, once. A segment recorded first
+// at its ID, finished or not and equal to it or not, turns it into a conflict, never a no-op.
+func TestReopenLaneConversion(t *testing.T) {
+	t.Parallel() // a database of its own on the shared server
+
+	runLaneHandoutTests(t, "reopen", func(t *testing.T, s *SQL) {
+		ctx := t.Context()
+		empty := func(id uint32) lane.ConversionSegment { return testSegment(id, 1_000_001, 1_000_000, 1_000_000) }
+
+		require.ErrorContains(t, s.ReopenLaneConversion(ctx, empty(1)), "nothing to reopen")
+
+		require.NoError(t, s.InsertLaneConversionSegment(ctx, empty(1)))
+		require.ErrorContains(t, s.ReopenLaneConversion(ctx, empty(2)), "segment 1 is not complete")
+		require.NoError(t, s.CompleteLaneConversionSegment(ctx, 1, chainhash.Hash{1}))
+
+		require.ErrorContains(t, s.ReopenLaneConversion(ctx, testSegment(2, 1_000_001, 1_000_001, 1_000_001)), "not empty")
+		require.Error(t, s.ReopenLaneConversion(ctx, empty(3)), "a reopen follows the newest segment")
+		require.ErrorContains(t, s.ReopenLaneConversion(ctx, testSegment(2, 1_000_000, 999_999, 999_999)), "not above segment 1", "a reopen starts above every recorded position")
+
+		require.NoError(t, s.ReopenLaneConversion(ctx, empty(2)))
+		require.ErrorContains(t, s.ReopenLaneConversion(ctx, empty(2)), "conflict", "an equal unfinished segment may be a conversion run's, so it is not taken as this reopen's")
+
+		complete, err := s.LaneConversionComplete(ctx, 2)
+		require.NoError(t, err)
+		require.False(t, complete)
+
+		// A conversion run completes segment 2; a reopen that read segment 1 as the newest now conflicts.
+		require.NoError(t, s.CompleteLaneConversionSegment(ctx, 2, chainhash.Hash{2}))
+		require.ErrorContains(t, s.ReopenLaneConversion(ctx, empty(2)), "conflict")
+
+		segs, err := s.LaneConversionSegments(ctx)
+		require.NoError(t, err)
+		require.Len(t, segs, 2)
+
+		require.NoError(t, s.ReopenLaneConversion(ctx, empty(3)))
+	})
+}
+
+// holdLaneSegmentLock holds the conversion segment lock as another writer would, until the returned
+// func runs: laneWriteMu on SQLite, the advisory lock in a transaction of its own on Postgres.
+func holdLaneSegmentLock(t *testing.T, s *SQL) func() {
+	t.Helper()
+
+	if s.engine != util.Postgres {
+		laneWriteMu.Lock()
+
+		return laneWriteMu.Unlock
+	}
+
+	tx, err := s.db.BeginTx(t.Context(), nil)
+	require.NoError(t, err)
+
+	_, err = tx.ExecContext(t.Context(), `SELECT pg_advisory_xact_lock($1, $2)`, laneSegmentLockClass, int32(0))
+	require.NoError(t, err)
+
+	return func() { require.NoError(t, tx.Rollback()) }
+}
+
+// Every segment write gives up on a held segment lock after laneSegmentLockWait, naming the holder,
+// and a run started again once the holder lets go records the segment and completes it.
+func TestLaneSegmentWritesGiveUpOnAHeldLock(t *testing.T) {
+	orig := laneSegmentLockWait
+	laneSegmentLockWait = 200 * time.Millisecond
+
+	t.Cleanup(func() { laneSegmentLockWait = orig })
+
+	runLaneHandoutTests(t, "segment lock", func(t *testing.T, s *SQL) {
+		// Bounded, so a write that ignored laneSegmentLockWait fails here instead of hanging.
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+		defer cancel()
+		seg := testSegment(1, 1_000_001, 1_000_003, 1_000_003)
+		block := lane.ConversionBlock{Seq: 0, BlockID: 7, Height: 700_000, First: 1_000_001, Count: 3}
+
+		holder := "another lane write in this process"
+		if s.engine == util.Postgres {
+			holder = "Postgres backend pid"
+		}
+
+		release := holdLaneSegmentLock(t, s)
+		require.ErrorContains(t, s.InsertLaneConversionSegment(ctx, seg), holder)
+
+		// A caller whose own context ends while it waits gets that error, not "held by ... gave up".
+		callerCtx, stopCaller := context.WithTimeout(ctx, 50*time.Millisecond)
+		err := s.InsertLaneConversionSegment(callerCtx, seg)
+		stopCaller()
+		require.ErrorContains(t, err, "deadline exceeded")
+		require.NotContains(t, err.Error(), "held by")
+		release()
+
+		require.NoError(t, s.InsertLaneConversionSegment(ctx, seg))
+
+		release = holdLaneSegmentLock(t, s)
+		require.ErrorContains(t, s.InsertLaneConversionBlocks(ctx, 1, []lane.ConversionBlock{block}), holder)
+		require.ErrorContains(t, s.CompleteLaneConversionSegment(ctx, 1, chainhash.Hash{1}), holder)
+		require.ErrorContains(t, s.ReopenLaneConversion(ctx, testSegment(2, 1_000_004, 1_000_003, 1_000_003)), holder)
+		release()
+
+		// The run again, as from the start: the segment is already recorded, then the blocks and completion.
+		require.NoError(t, s.InsertLaneConversionSegment(ctx, seg))
+		require.NoError(t, s.InsertLaneConversionBlocks(ctx, 1, []lane.ConversionBlock{block}))
+		require.NoError(t, s.CompleteLaneConversionSegment(ctx, 1, chainhash.Hash{1}))
+
+		complete, err := s.LaneConversionComplete(ctx, 1)
+		require.NoError(t, err)
+		require.True(t, complete)
+
+		blocks, err := s.LaneConversionBlocks(ctx, 1)
+		require.NoError(t, err)
+		require.Equal(t, []lane.ConversionBlock{block}, blocks)
+	})
+}
+
+// A store opened with a lock_timeout shorter than the segment lock wait, as convert-lane-history
+// opens one, still waits the whole wait: it takes a lock freed after the lock_timeout, and names a
+// holder that keeps it.
+func TestLaneSegmentLockWaitOutlastsLockTimeout(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping postgres-backed test in -short mode")
+	}
+
+	orig := laneSegmentLockWait
+	laneSegmentLockWait = 600 * time.Millisecond
+
+	t.Cleanup(func() { laneSegmentLockWait = orig })
+
+	connStr, teardown, err := postgres.SetupTestPostgresContainer()
+	if err != nil {
+		t.Skipf("PostgreSQL container not available: %v", err)
+	}
+
+	t.Cleanup(func() { _ = teardown() })
+
+	storeURL, err := url.Parse(connStr)
+	require.NoError(t, err)
+
+	query := storeURL.Query()
+	query.Set("lock_timeout", "50ms")
+	storeURL.RawQuery = query.Encode()
+
+	s, err := New(ulogger.TestLogger{}, storeURL, test.CreateBaseTestSettings(t))
+	require.NoError(t, err)
+
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+
+	release := holdLaneSegmentLock(t, s)
+	require.ErrorContains(t, s.InsertLaneConversionSegment(ctx, testSegment(1, 1_000_001, 1_000_000, 1_000_000)), "Postgres backend pid")
+
+	time.AfterFunc(200*time.Millisecond, release)
+	require.NoError(t, s.InsertLaneConversionSegment(ctx, testSegment(1, 1_000_001, 1_000_000, 1_000_000)), "the lock freed after the lock_timeout, inside the wait, is taken")
 }
 
 // The prefix ends at 4 and the suffix runs to 10, so a block reaching 5 stays inside the segment and
