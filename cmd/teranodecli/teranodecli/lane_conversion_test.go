@@ -698,6 +698,22 @@ func TestRunLaneConversionCountOnly(t *testing.T) {
 	_, err = os.Stat(filepath.Join(c.dir, "record"))
 	require.True(t, os.IsNotExist(err), "no manifest written")
 
+	// The completing run numbers from the index, not the counts: a scan whose counts missed the
+	// numbered transactions still refuses to record a segment that assigns positions.
+	uncounted := func(ctx context.Context, chain *audit.Chain, numbering *backfill.SourceIndex) (*audit.Tally, error) {
+		tally, err := scan(ctx, chain, numbering)
+		if tally != nil {
+			delete(tally.Counts, audit.NumberInBlock)
+			delete(tally.Counts, audit.NumberInSuffix)
+		}
+
+		return tally, err
+	}
+
+	out, err = c.run(c.chain, uncounted, "uncounted", false)
+	require.ErrorContains(t, err, "assigns positions 2 to 5", out)
+	require.Empty(t, c.segments())
+
 	// The work directories are removed.
 	entries, err := os.ReadDir(c.dir)
 	require.NoError(t, err)
@@ -835,6 +851,12 @@ func TestLaneConversionExecuteChecksItsFlags(t *testing.T) {
 		require.ErrorContains(t, execute(nil), "must be 1 to 1048576 MiB", bad)
 	}
 	require.NoError(t, fs.Parse([]string{"--seen-cache-mib", "64"}))
+
+	// --reopen records a segment, which --count-only promises not to, so the two are refused
+	// together before any store is opened.
+	require.NoError(t, fs.Parse([]string{"--count-only", "--reopen", "--manifest", "m"}))
+	require.ErrorContains(t, execute(nil), "not both")
+	require.NoError(t, fs.Parse([]string{"--count-only=false", "--reopen=false", "--manifest", ""}))
 
 	restoreScan := pickLaneAuditScan
 	t.Cleanup(func() { pickLaneAuditScan = restoreScan })

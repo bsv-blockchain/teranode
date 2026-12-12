@@ -95,8 +95,8 @@ UTXOs (any run without -skipUTXOs) and seedimport refuse to start when they read
 as complete, since they would create records without lane positions. A teranode process that cannot read it tries again every 2 seconds,
 whatever the error, until a read succeeds, and counts a service too old to have the call as not
 converted; a seeder import and seedimport stop. --reopen records an empty segment above a
-complete newest one and leaves it unfinished, with no scan; it needs --manifest unless --dry-run.
-Every process then reads the conversion as not finished: off may start, and shadow is not strict
+complete newest one and leaves it unfinished, with no scan; it needs --manifest unless --dry-run,
+and refuses --count-only. Every process then reads the conversion as not finished: off may start, and shadow is not strict
 until a run without --reopen completes a segment again. Do not run an older build on a store whose
 conversion is complete: at off it does not read the conversion record, and at shadow it rejects
 the empty segment and fails to start.
@@ -183,6 +183,10 @@ func laneConversionExecute(logger ulogger.Logger, tSettings *settings.Settings, 
 
 		if *f.manifest == "" && !*f.dryRun {
 			return errors.NewInvalidArgumentError("%s needs --manifest", laneConversionCommand)
+		}
+
+		if *f.countOnly && *f.reopen {
+			return errors.NewInvalidArgumentError("%s takes --count-only or --reopen, not both: --reopen records a segment, and --count-only records nothing", laneConversionCommand)
 		}
 
 		if err := backfill.CheckSeenCacheMiB(*f.seenCacheMiB); err != nil {

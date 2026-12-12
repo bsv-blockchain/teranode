@@ -417,6 +417,10 @@ func TestAuditLaneCoverageNumbersTheStoreUtxoset(t *testing.T) {
 		require.NoError(t, err)
 	}
 
+	// Second's coins are not stamped yet, so only its containment row places it in block 11.
+	_, err = s.pool.Exec(ctx, `UPDATE utxo SET block_id = 0, mined_height = 0 WHERE txid = $1`, second.TxIDChainHash()[:])
+	require.NoError(t, err)
+
 	chain := audit.NewChain([]audit.Block{{ID: 1, Height: 0}, {ID: 11, Height: 100, Hash: chainhash.Hash{11}}, {ID: 12, Height: 101, Hash: chainhash.Hash{12}}}, 0)
 	dir := t.TempDir()
 
