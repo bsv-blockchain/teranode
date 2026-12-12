@@ -819,7 +819,7 @@ func runCapacityStep(b *testing.B, cfg capacityConfig, op capacityOp, level int,
 		res = measureCapacityStep(b, cfg, s, ctx, work, workers)
 		res.Level, res.Workers, res.Flushes, res.Pool, res.Items = level, workers, flushes, pool, work.n
 
-		if res.Errors > 0 || !res.RanDry || res.Window >= cfg.measure/2 || calls >= maxCalls || attempt == 2 {
+		if !capacityRetryDry(res, cfg, calls, maxCalls, attempt) {
 			break
 		}
 
@@ -828,6 +828,12 @@ func runCapacityStep(b *testing.B, cfg capacityConfig, op capacityOp, level int,
 	}
 
 	return res
+}
+
+// capacityRetryDry says whether a step is prepared again with more data: it ran out with under
+// half its window measured, more data is allowed, and it had no errors, which must reach the ramp.
+func capacityRetryDry(res capacityStep, cfg capacityConfig, calls, maxCalls, attempt int) bool {
+	return res.Errors == 0 && res.RanDry && res.Window < cfg.measure/2 && calls < maxCalls && attempt < 2
 }
 
 type capacityOpTime struct{ start, end int64 }
@@ -945,12 +951,27 @@ func measureCapacityStep(b *testing.B, cfg capacityConfig, s *Store, ctx context
 	before := cs.snapshot(ctx)
 	tick := time.NewTicker(250 * time.Millisecond)
 
-	for now := range tick.C {
-		if !now.Before(measEnd) || dryAt.Load() != 0 {
-			break
-		}
+	// Sampling runs to the window's end, or, when the data runs out, until the last worker has
+	// finished its call, so the counters cover the same span as the calls counted.
+	workersDone := make(chan struct{})
 
-		cs.sample(ctx, s.pool.Stat().AcquiredConns())
+	go func() {
+		wg.Wait()
+		close(workersDone)
+	}()
+
+sampling:
+	for {
+		select {
+		case <-workersDone:
+			break sampling
+		case now := <-tick.C:
+			if !now.Before(measEnd) {
+				break sampling
+			}
+
+			cs.sample(ctx, s.pool.Stat().AcquiredConns())
+		}
 	}
 
 	tick.Stop()
@@ -1484,6 +1505,20 @@ func TestNameCapacityLimit(t *testing.T) {
 			require.Equal(t, tc.want, got, evidence)
 		})
 	}
+}
+
+func TestCapacityRetryDry(t *testing.T) {
+	cfg := capacityConfig{measure: 10 * time.Second}
+	dry := capacityStep{RanDry: true, Window: 2 * time.Second}
+	withErr := dry
+	withErr.Errors = 1
+
+	require.True(t, capacityRetryDry(dry, cfg, 100, 1000, 0), "ran out early")
+	require.False(t, capacityRetryDry(withErr, cfg, 100, 1000, 0), "a retry would hide the error from the ramp")
+	require.False(t, capacityRetryDry(capacityStep{RanDry: true, Window: 6 * time.Second}, cfg, 100, 1000, 0), "half the window measured")
+	require.False(t, capacityRetryDry(dry, cfg, 1000, 1000, 0), "no more data allowed")
+	require.False(t, capacityRetryDry(dry, cfg, 100, 1000, 2), "third attempt")
+	require.False(t, capacityRetryDry(capacityStep{Window: 2 * time.Second}, cfg, 100, 1000, 0), "did not run out")
 }
 
 func TestCapacityPeak(t *testing.T) {
