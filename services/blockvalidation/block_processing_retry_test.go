@@ -944,7 +944,7 @@ func TestProcessCatchupChItem(t *testing.T) {
 		})
 	}
 
-	t.Run("a repeat stop for the same block keeps every skipped peer", func(t *testing.T) {
+	t.Run("a repeat stop at the same tip keeps every skipped peer", func(t *testing.T) {
 		tip := namedBlock("tip-repeat")
 		u, _ := newServer(3, nil)
 		mockBC := u.blockchainClient.(*blockchain.Mock)
@@ -957,6 +957,12 @@ func TestProcessCatchupChItem(t *testing.T) {
 
 		require.Equal(t, []string{"first", "second"}, u.blockDataGone.sourcePeers)
 		require.Equal(t, firstRecheck, u.blockDataGone.recheckAt, "a repeat verdict before the recheck must not postpone it")
+
+		// A verdict for another child of the same tip keeps the peers skipped for the first.
+		u.stopCatchupForGoneData(ctx, &blockDataGone{blockHash: chainhash.HashH([]byte("gone-repeat-sibling")), parentHash: *tip.Hash(), height: 417, peers: 1, sourcePeers: []string{"sibling"}})
+		require.Equal(t, []string{"first", "second", "sibling"}, u.blockDataGone.sourcePeers)
+		require.Equal(t, firstRecheck, u.blockDataGone.recheckAt, "a verdict on another child must not postpone the recheck")
+		require.True(t, u.skipCatchupWhileDataGone(ctx, &goneHash, "first"), "a peer skipped for one child stays skipped")
 
 		// A verdict that lands after the deadline from a run not admitted as the recheck keeps it.
 		pastDue := time.Now().Add(-time.Second)

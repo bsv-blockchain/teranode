@@ -152,7 +152,12 @@ func (u *Server) stopCatchupForGoneData(ctx context.Context, found *blockDataGon
 
 	u.blockDataGoneMu.Lock()
 	previous := u.blockDataGone
-	if previous != nil && previous.blockHash == gone.blockHash {
+	repeat := previous != nil && previous.blockHash == gone.blockHash
+
+	// A verdict for another child of the same tip extends the stop rather than replacing it: the
+	// node is stuck at the same parent, and replacing it would let peers skipped for one child run
+	// again whenever a peer's verdict on another child lands.
+	if previous != nil && previous.parentHash == gone.parentHash {
 		gone.sourcePeers = unionPeerIDs(previous.sourcePeers, gone.sourcePeers)
 
 		// Only the run admitted as the due recheck sets a new deadline. A verdict from any other
@@ -167,7 +172,7 @@ func (u *Server) stopCatchupForGoneData(ctx context.Context, found *blockDataGon
 
 	prometheusCatchupBlockDataGone.Set(1)
 
-	if previous != nil && previous.blockHash == gone.blockHash {
+	if repeat {
 		u.logger.Infof("[catchup] Block %s at height %d: its data is still gone from the peers asked; checking again in %s", gone.blockHash.String(), gone.height, time.Until(gone.recheckAt).Round(time.Second))
 		return true
 	}
@@ -177,7 +182,7 @@ func (u *Server) stopCatchupForGoneData(ctx context.Context, found *blockDataGon
 		return true
 	}
 
-	u.logger.Errorf("[catchup] Block %s at height %d cannot be validated: all %d peers asked answered 404 for its subtree %s, so its data looks gone from the network. This node stays at height %d and needs a reseed unless another peer serves it. Catchup stops asking the peer whose block named that subtree, tries each other peer's block once, adds no charge for these 404s, and checks again on the first request after %s", gone.blockHash.String(), gone.height, gone.peers, gone.subtreeHash.String(), gone.height-1, blockDataGoneRecheckInterval)
+	u.logger.Errorf("[catchup] Block %s at height %d cannot be validated: all %d peers asked answered 404 for its subtree %s, so its data looks gone from the network. This node stays at height %d and needs a reseed unless another peer serves it. Catchup skips only the peer whose block named that subtree, tries other peers when they announce, adds no charge for these 404s, and checks again on the first request after %s", gone.blockHash.String(), gone.height, gone.peers, gone.subtreeHash.String(), gone.height-1, blockDataGoneRecheckInterval)
 
 	return true
 }
