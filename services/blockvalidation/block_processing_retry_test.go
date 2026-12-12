@@ -964,6 +964,10 @@ func TestProcessCatchupChItem(t *testing.T) {
 		require.Equal(t, firstRecheck, u.blockDataGone.recheckAt, "a verdict on another child must not postpone the recheck")
 		require.True(t, u.skipCatchupWhileDataGone(ctx, &goneHash, "first"), "a peer skipped for one child stays skipped")
 
+		// Verdicts alternating between the two children are repeats, so each block's error is logged once.
+		u.stopCatchupForGoneData(ctx, &blockDataGone{blockHash: goneHash, parentHash: *tip.Hash(), height: 417, peers: 1, sourcePeers: []string{"first"}})
+		require.Equal(t, []chainhash.Hash{goneHash, chainhash.HashH([]byte("gone-repeat-sibling"))}, u.blockDataGone.goneBlocks)
+
 		// A verdict that lands after the deadline from a run not admitted as the recheck keeps it.
 		pastDue := time.Now().Add(-time.Second)
 		u.blockDataGone.recheckAt = pastDue

@@ -37,7 +37,10 @@ type blockDataGone struct {
 	// the honest peers that answered 404 for it would let that peer stall catch-up. Another peer's
 	// block gets a catch-up of its own.
 	sourcePeers []string
-	recheckAt   time.Time
+	// goneBlocks holds every child of the same parent this stop has covered, so the error is logged
+	// once per block even when verdicts alternate between children.
+	goneBlocks []chainhash.Hash
+	recheckAt  time.Time
 	// recheckAdmitted is set when a catchup item runs because the recheck is due. Only a verdict
 	// from that item sets a new recheckAt. An item that ends without one gets a new recheckAt from
 	// endRecheckAdmission, so each recheck uses up an interval.
@@ -152,12 +155,25 @@ func (u *Server) stopCatchupForGoneData(ctx context.Context, found *blockDataGon
 
 	u.blockDataGoneMu.Lock()
 	previous := u.blockDataGone
-	repeat := previous != nil && previous.blockHash == gone.blockHash
+	repeat := false
+	gone.goneBlocks = []chainhash.Hash{gone.blockHash}
 
 	// A verdict for another child of the same tip extends the stop rather than replacing it: the
 	// node is stuck at the same parent, and replacing it would let peers skipped for one child run
 	// again whenever a peer's verdict on another child lands.
 	if previous != nil && previous.parentHash == gone.parentHash {
+		seen := previous.goneBlocks
+		if len(seen) == 0 {
+			seen = []chainhash.Hash{previous.blockHash}
+		}
+
+		repeat = slices.Contains(seen, gone.blockHash)
+
+		gone.goneBlocks = seen
+		if !repeat {
+			gone.goneBlocks = append(slices.Clone(seen), gone.blockHash)
+		}
+
 		gone.sourcePeers = unionPeerIDs(previous.sourcePeers, gone.sourcePeers)
 
 		// Only the run admitted as the due recheck sets a new deadline. A verdict from any other
