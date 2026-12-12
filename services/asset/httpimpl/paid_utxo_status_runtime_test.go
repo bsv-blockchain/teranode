@@ -146,6 +146,8 @@ func TestPaidStatusRuntimeWalletAndReceipts(t *testing.T) {
 		APIPrefix: "/api/v1", EnforcePostAuth: true, UTXOStatusPriceSatoshis: 7, UTXOStatusWalletURL: backend.URL,
 		UTXOStatusWalletToken: "fixture-only", UTXOStatusReceiptsDSN: store.pool.Config().ConnString(),
 	}}
+	// Empty RPC credentials disable the dashboard check, even with EnforcePostAuth.
+	cfg.RPC = settings.RPCSettings{RPCUser: "bitcoin", RPCPass: "bitcoin"}
 	h, err := New(ulogger.TestLogger{}, cfg, &repository.Repository{}, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, h.Stop(context.Background())) })
