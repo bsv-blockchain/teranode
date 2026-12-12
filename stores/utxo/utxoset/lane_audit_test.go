@@ -1,18 +1,23 @@
 package utxoset
 
 import (
+	"bytes"
 	"context"
 	"net/url"
+	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/go-subtree"
 	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lane/audit"
+	"github.com/bsv-blockchain/teranode/util/lane/backfill"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/require"
 )
@@ -254,7 +259,7 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 	var progressed []string
 
 	tally, err := AuditLaneCoverage(ctx, pool, audit.NewChain([]audit.Block{{ID: 11, Height: 100, MinedSet: true}, {ID: 12, Height: 101}}, 0),
-		LaneAuditTables, 100, func(table string, _ int64) { progressed = append(progressed, table) })
+		LaneAuditTables, 100, nil, func(table string, _ int64) { progressed = append(progressed, table) })
 	require.NoError(t, err)
 	require.Equal(t, LaneAuditTables, progressed)
 
@@ -325,13 +330,13 @@ func TestAuditLaneCoverageRefusesUtxoset(t *testing.T) {
 	s, ctx := newLaneStore(t)
 	chain := audit.NewChain(nil, 0)
 
-	_, err := AuditLaneCoverage(ctx, s.pool, chain, []string{"utxo"}, 0, nil)
+	_, err := AuditLaneCoverage(ctx, s.pool, chain, []string{"utxo"}, 0, nil, nil)
 	require.ErrorContains(t, err, "lane columns are not installed")
 
-	_, err = AuditLaneCoverage(ctx, s.pool, chain, []string{"tx_body"}, 0, nil)
+	_, err = AuditLaneCoverage(ctx, s.pool, chain, []string{"tx_body"}, 0, nil, nil)
 	require.ErrorContains(t, err, "is not one of")
 
-	_, err = AuditLaneCoverage(ctx, s.pool, chain, []string{"utxo", "utxo"}, 0, nil)
+	_, err = AuditLaneCoverage(ctx, s.pool, chain, []string{"utxo", "utxo"}, 0, nil, nil)
 	require.ErrorContains(t, err, "listed twice")
 
 	// A record table without its parent copy column is refused before any table is read.
@@ -341,9 +346,132 @@ func TestAuditLaneCoverageRefusesUtxoset(t *testing.T) {
 
 	var progressed []string
 
-	_, err = AuditLaneCoverage(ctx, s.pool, chain, LaneAuditTables, 0, func(table string, _ int64) { progressed = append(progressed, table) })
+	_, err = AuditLaneCoverage(ctx, s.pool, chain, LaneAuditTables, 0, nil, func(table string, _ int64) { progressed = append(progressed, table) })
 	require.ErrorContains(t, err, "preserved_parent has no parent_lane_positions column")
 	require.Empty(t, progressed)
+}
+
+// One scan audits the store and writes its numbering: each transaction judged from every copy its
+// tables hold. A coin names no subtree, so a block is numbered in txid order. A transaction whose
+// records are gone is placed from its coins' block, a seeded one from its coins' height.
+func TestAuditLaneCoverageNumbersTheStoreUtxoset(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newLaneStore(t)
+	require.NoError(t, s.PrepareLaneSchema(ctx))
+
+	s = reopenWithFlag(t, s, true)
+
+	inBlock11 := utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 11, BlockHeight: 100, OnLongestChain: true})
+	inBlock12 := utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 12, BlockHeight: 101, OnLongestChain: true})
+
+	first, second, unmined, pruned, seeded, forked := mkTx(t, 1, 5_000), mkTx(t, 3, 5_100), mkTx(t, 1, 5_200), mkTx(t, 2, 5_300), mkTx(t, 1, 5_400), mkTx(t, 1, 5_500)
+	positioned, unplaced, coinbase := mkTx(t, 1, 5_600), mkTx(t, 1, 5_700), mkCoinbase(t, 12_000)
+
+	for _, c := range []struct {
+		tx   *bt.Tx
+		opts []utxo.CreateOption
+	}{
+		{first, []utxo.CreateOption{inBlock11}},
+		{second, []utxo.CreateOption{inBlock11}}, // three coins, one transaction
+		{unmined, nil},
+		{pruned, []utxo.CreateOption{inBlock12}},
+		{seeded, []utxo.CreateOption{inBlock12}},
+		{forked, []utxo.CreateOption{utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 99, BlockHeight: 101})}},
+		{positioned, []utxo.CreateOption{inBlock11, utxo.WithLanePosition(lane.Pack(3, 5))}},
+		{unplaced, nil},
+		{coinbase, nil},
+	} {
+		_, err := s.Create(ctx, c.tx, 100, c.opts...)
+		require.NoError(t, err)
+	}
+
+	// The 2010 duplicate: one coinbase in blocks 11 and 12, which takes no backfill position.
+	_, err := s.SetMinedMulti(ctx, hashes(coinbase), utxo.MinedBlockInfo{BlockID: 11, BlockHeight: 100, OnLongestChain: true})
+	require.NoError(t, err)
+	_, err = s.SetMinedMulti(ctx, hashes(coinbase), utxo.MinedBlockInfo{BlockID: 12, BlockHeight: 101, OnLongestChain: true})
+	require.NoError(t, err)
+
+	for _, table := range []string{"tx_ident", "tx_mined"} {
+		_, err = s.pool.Exec(ctx, `UPDATE `+table+` SET flags = flags | $1 WHERE txid = $2`, FlagCoinbase, coinbase.TxIDChainHash()[:])
+		require.NoError(t, err)
+	}
+
+	// Pruned keeps only its coins, stamped with its block; seeded its coins and containment row at
+	// block ID 0 and its height, as a seed leaves them; and unplaced only unmined coins, which no
+	// record explains.
+	for _, gone := range []struct {
+		tx            *bt.Tx
+		blockID, high int
+		tables        []string
+	}{{pruned, 12, 101, []string{"tx_ident", "tx_mined"}}, {seeded, 0, 101, []string{"tx_ident"}}, {unplaced, 0, 0, []string{"tx_ident", "tx_mined"}}} {
+		for _, table := range gone.tables {
+			_, err = s.pool.Exec(ctx, `DELETE FROM `+table+` WHERE txid = $1`, gone.tx.TxIDChainHash()[:])
+			require.NoError(t, err)
+		}
+
+		_, err = s.pool.Exec(ctx, `UPDATE tx_mined SET block_id = $1 WHERE txid = $2`, gone.blockID, gone.tx.TxIDChainHash()[:])
+		require.NoError(t, err)
+
+		_, err = s.pool.Exec(ctx, `UPDATE utxo SET block_id = $1, mined_height = $2 WHERE txid = $3`, gone.blockID, gone.high, gone.tx.TxIDChainHash()[:])
+		require.NoError(t, err)
+	}
+
+	// Second's coins are not stamped yet, so only its containment row places it in block 11.
+	_, err = s.pool.Exec(ctx, `UPDATE utxo SET block_id = 0, mined_height = 0 WHERE txid = $1`, second.TxIDChainHash()[:])
+	require.NoError(t, err)
+
+	chain := audit.NewChain([]audit.Block{{ID: 1, Height: 0}, {ID: 11, Height: 100, Hash: chainhash.Hash{11}}, {ID: 12, Height: 101, Hash: chainhash.Hash{12}}}, 0)
+	dir := t.TempDir()
+
+	index, err := backfill.OpenSourceIndex(filepath.Join(dir, "index"))
+	require.NoError(t, err)
+
+	defer func() { require.NoError(t, index.Close()) }()
+
+	_, err = AuditLaneCoverage(ctx, s.pool, chain, []string{"utxo"}, 0, index, nil)
+	require.ErrorContains(t, err, "needs all of", "a transaction's copies can be in any table")
+
+	tally, err := AuditLaneCoverage(ctx, s.pool, chain, LaneAuditTables, 0, index, nil)
+	require.NoError(t, err)
+
+	for count, want := range map[audit.Count]int64{
+		audit.NumberInBlock:  4, // first, second, pruned and seeded
+		audit.NumberInSuffix: 2, // unmined, and forked, mined only off the main chain
+		audit.NumberCoinbase: 1,
+		audit.NumberUnplaced: 1,
+	} {
+		require.Equal(t, want, tally.Counts[count], "%s; counts %v", count, tally.Counts)
+	}
+
+	m, err := backfill.CreateManifest(filepath.Join(dir, "m"), backfill.Header{Segment: 1, First: lane.BackfillFirstPosition, SourceTipBlockID: 12, SourceTipHash: chainhash.Hash{12}})
+	require.NoError(t, err)
+
+	defer func() { require.NoError(t, m.Close()) }()
+
+	_, err = index.Number(ctx, m, chain, backfill.MemorySeen{})
+	require.NoError(t, err)
+
+	byTxID := func(txs ...*bt.Tx) []chainhash.Hash {
+		out := make([]chainhash.Hash, len(txs))
+		for i, tx := range txs {
+			out[i] = *tx.TxIDChainHash()
+		}
+
+		slices.SortFunc(out, func(a, b chainhash.Hash) int { return bytes.Compare(a[:], b[:]) })
+
+		return out
+	}
+
+	for seq, want := range [][]chainhash.Hash{byTxID(first, second), byTxID(pruned, seeded)} {
+		got, err := m.BlockTxIDs(uint32(seq)) //nolint:gosec // two blocks
+		require.NoError(t, err)
+		require.Equal(t, want, got, "block %d", seq)
+	}
+
+	suffix, _, err := m.SuffixTxIDs()
+	require.NoError(t, err)
+	require.Equal(t, byTxID(unmined, forked), suffix)
 }
 
 // laneAuditRowStore is a sqlitememory blockchain store whose map rows list, per block ID, the
@@ -400,8 +528,27 @@ func TestAuditLaneCoverageOfAStoreSyncedAtShadowUtxoset(t *testing.T) {
 	t.Cleanup(pool.Close)
 
 	gaps := func() (*audit.Tally, []audit.Gap) {
-		tally, err := AuditLaneCoverage(ctx, pool, audit.NewChain([]audit.Block{{ID: 1, Height: 0}, {ID: 11, Height: 100, MinedSet: true}}, 0), LaneAuditTables, 20, nil)
+		dir := t.TempDir()
+
+		index, err := backfill.OpenSourceIndex(filepath.Join(dir, "index"))
 		require.NoError(t, err)
+
+		defer func() { require.NoError(t, index.Close()) }()
+
+		chain := audit.NewChain([]audit.Block{{ID: 1, Height: 0}, {ID: 11, Height: 100, MinedSet: true}}, 0)
+		tally, err := AuditLaneCoverage(ctx, pool, chain, LaneAuditTables, 20, index, nil)
+		require.NoError(t, err)
+
+		// What the store numbers: nothing while it is synced at shadow.
+		m, err := backfill.CreateManifest(filepath.Join(dir, "m"), backfill.Header{Segment: 1, First: lane.BackfillFirstPosition, SourceTipBlockID: 11})
+		require.NoError(t, err)
+
+		seg, err := index.Number(ctx, m, chain, backfill.MemorySeen{})
+		require.NoError(t, err)
+		require.NoError(t, m.Close())
+
+		numbered := seg.Last + 1 - seg.First
+		require.Equal(t, uint64(tally.Counts[audit.NumberInBlock]+tally.Counts[audit.NumberInSuffix]), numbered) //nolint:gosec // counts
 
 		_, err = audit.Compare(ctx, laneAuditRowStore(t, map[uint32]map[uint8][]uint64{11: {3: {5, 6, 7}}}), tally, 0)
 		require.NoError(t, err)
@@ -414,6 +561,7 @@ func TestAuditLaneCoverageOfAStoreSyncedAtShadowUtxoset(t *testing.T) {
 
 	tally, found := gaps()
 	require.Empty(t, found, "counts %v", tally.Counts)
+	require.Zero(t, tally.Counts[audit.NumberInBlock]+tally.Counts[audit.NumberInSuffix], "a store synced at shadow numbers nothing")
 	require.Positive(t, tally.Counts[audit.JournalWithPosition], "the spend's journal row was read")
 	require.Positive(t, tally.Counts[audit.CoverCovered])
 
@@ -431,6 +579,7 @@ func TestAuditLaneCoverageOfAStoreSyncedAtShadowUtxoset(t *testing.T) {
 
 	tally, found = gaps()
 	require.Equal(t, []audit.Gap{
+		{What: audit.NumberInSuffix, N: 1},
 		{What: audit.OwnNone, N: 1},
 		{What: audit.ParentsMissing, N: 2},
 		{What: audit.CoverNoOwn, N: 1},

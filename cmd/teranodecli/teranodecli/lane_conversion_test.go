@@ -75,7 +75,7 @@ func (c *laneConversionHarness) addRows(blockID uint32, position uint64) {
 
 // scan finds the covered records, then each extra record.
 func (c *laneConversionHarness) scan(extra ...audit.Record) laneAuditScan {
-	return func(_ context.Context, chain *audit.Chain) (*audit.Tally, error) {
+	return func(_ context.Context, chain *audit.Chain, _ *backfill.SourceIndex) (*audit.Tally, error) {
 		tally := audit.NewTally(chain)
 		tally.Scope = []string{"test store"}
 		tally.Add(audit.Record{Kind: "test", Own: lane.Pack(3, 5), BlockIDs: []uint32{c.first}, Parents: audit.ParentsPresent})
@@ -90,10 +90,55 @@ func (c *laneConversionHarness) scan(extra ...audit.Record) laneAuditScan {
 }
 
 func (c *laneConversionHarness) run(src laneConversionChain, scan laneAuditScan, manifest string, dryRun bool) (string, error) {
+	return c.runWith(src, scan, laneConversionOptions{manifest: filepath.Join(c.dir, manifest), dryRun: dryRun})
+}
+
+func (c *laneConversionHarness) runWith(src laneConversionChain, scan laneAuditScan, opts laneConversionOptions) (string, error) {
 	var out bytes.Buffer
-	err := runLaneConversion(c.ctx, src, scan, laneConversionOptions{manifest: filepath.Join(c.dir, manifest), dryRun: dryRun, samples: 5}, &out)
+
+	opts.samples = 5
+	if opts.seenCacheMiB == 0 {
+		opts.seenCacheMiB = backfill.ScratchCacheMiB
+	}
+
+	if opts.workDir == "" {
+		opts.workDir = c.dir
+	}
+
+	err := runLaneConversion(c.ctx, src, scan, opts, &out)
 
 	return out.String(), err
+}
+
+// numberingScan is the harness's scan plus transactions with no position, each written to the
+// numbering index as a store's scan writes a master record: in the block it names, or unmined.
+func (c *laneConversionHarness) numberingScan(unpositioned map[string]uint32) laneAuditScan {
+	return func(ctx context.Context, chain *audit.Chain, numbering *backfill.SourceIndex) (*audit.Tally, error) {
+		require.NotNil(c.t, chain.Namespace, "the conversion checks the reserved lanes")
+
+		tally, err := c.scan()(ctx, chain, numbering)
+		if err != nil {
+			return nil, err
+		}
+
+		w := numbering.Writer()
+
+		for name, blockID := range unpositioned {
+			record := backfill.Copy{Identity: true}
+			if blockID != 0 {
+				record.Mined, record.BlockID = true, blockID
+			}
+
+			outcome, err := w.Record(chainhash.HashH([]byte(name)), []backfill.Copy{record}, chain)
+			if err != nil {
+				return nil, err
+			}
+
+			tally.CountNumbering(outcome)
+		}
+
+		return tally, w.Close()
+	}
 }
 
 func (c *laneConversionHarness) segments() []lane.ConversionSegment {
@@ -233,7 +278,7 @@ func TestRunLaneConversionCompletesACoveredStore(t *testing.T) {
 	require.Len(t, c.segments(), 1, "nothing more recorded")
 
 	// A dry run stops there too, before the scan.
-	out, err = c.run(c.chain, func(context.Context, *audit.Chain) (*audit.Tally, error) {
+	out, err = c.run(c.chain, func(context.Context, *audit.Chain, *backfill.SourceIndex) (*audit.Tally, error) {
 		t.Fatal("a dry run scanned a store already complete at its best block")
 		return nil, nil
 	}, "m3", true)
@@ -248,12 +293,13 @@ func TestRunLaneConversionCompletesACoveredStore(t *testing.T) {
 // operator can clear says how.
 func TestRunLaneConversionRefusesWithoutWriting(t *testing.T) {
 	cases := []struct {
-		name     string
-		extra    func(first uint32) []audit.Record
-		failRead bool
-		dryRun   bool
-		wantErr  string
-		wantOut  string
+		name      string
+		extra     func(first uint32) []audit.Record
+		failRead  bool
+		dryRun    bool
+		countOnly bool
+		wantErr   string
+		wantOut   string
 	}{
 		{name: "dry run", dryRun: true, wantOut: "dry run: would record conversion segment 1"},
 		{name: "a record without a position", extra: func(first uint32) []audit.Record {
@@ -268,10 +314,11 @@ func TestRunLaneConversionRefusesWithoutWriting(t *testing.T) {
 			return []audit.Record{{Kind: "test", Own: lane.Pack(3, 8), BlockIDs: []uint32{0}, Parents: audit.ParentsPresent}}
 		},
 			wantErr: "numbered or filled", wantOut: "this build cannot complete a seeded store"},
+		// No segment is recorded, so a lane 255 position is an occupant nothing explains.
 		{name: "a lane 255 record", extra: func(uint32) []audit.Record {
 			return []audit.Record{{Kind: "test", Own: lane.Pack(lane.BackfillLane, 2), Parents: audit.ParentsPresent}}
 		},
-			wantErr: "numbered or filled", wantOut: "only a numbering conversion assigns"},
+			wantErr: "found 1 faults", wantOut: string(audit.OwnConversionUnknown)},
 		// Position 9 is in no row of the first block, so the record is a fault.
 		{name: "a fault", extra: func(first uint32) []audit.Record {
 			return []audit.Record{{Kind: "test", Own: lane.Pack(3, 9), BlockIDs: []uint32{first}, Parents: audit.ParentsPresent}}
@@ -282,6 +329,7 @@ func TestRunLaneConversionRefusesWithoutWriting(t *testing.T) {
 			return []audit.Record{{Kind: "test", Own: lane.None, BlockIDs: []uint32{first}, Parents: audit.ParentsPresent}}
 		},
 			wantErr: "this build cannot do, and 1 reads failed", wantOut: "gap: " + string(audit.OwnNone)},
+		{name: "count only, a failed read", failRead: true, countOnly: true, wantErr: "1 reads failed", wantOut: "INCOMPLETE"},
 	}
 
 	for _, tc := range cases {
@@ -295,15 +343,15 @@ func TestRunLaneConversionRefusesWithoutWriting(t *testing.T) {
 
 			scan := c.scan(extra...)
 			if tc.failRead {
-				scan = func(ctx context.Context, chain *audit.Chain) (*audit.Tally, error) {
-					tally, err := c.scan(extra...)(ctx, chain)
+				scan = func(ctx context.Context, chain *audit.Chain, numbering *backfill.SourceIndex) (*audit.Tally, error) {
+					tally, err := c.scan(extra...)(ctx, chain, numbering)
 					tally.ReadFailed(audit.PageMasterUnread, errors.NewStorageError("read timed out"))
 
 					return tally, err
 				}
 			}
 
-			out, err := c.run(c.chain, scan, "m", tc.dryRun)
+			out, err := c.runWith(c.chain, scan, laneConversionOptions{manifest: filepath.Join(c.dir, "m"), dryRun: tc.dryRun, countOnly: tc.countOnly})
 			if tc.wantErr != "" {
 				require.ErrorContains(t, err, tc.wantErr, out)
 
@@ -421,12 +469,15 @@ func TestRunLaneConversionAppendsAfterTheTipMoved(t *testing.T) {
 	c.addRows(third, 10)
 
 	scanned := false
-	scanOnce := func(ctx context.Context, chain *audit.Chain) (*audit.Tally, error) {
+	scanOnce := func(ctx context.Context, chain *audit.Chain, numbering *backfill.SourceIndex) (*audit.Tally, error) {
 		scanned = true
-		return c.scan()(ctx, chain)
+		return c.scan()(ctx, chain, numbering)
 	}
 
 	out, err := c.run(chain, scanOnce, "m1", false)
+	require.ErrorContains(t, err, "give a new --manifest path", out)
+
+	out, err = c.runWith(chain, scanOnce, laneConversionOptions{manifest: filepath.Join(c.dir, "m1"), countOnly: true})
 	require.ErrorContains(t, err, "give a new --manifest path", out)
 
 	out, err = c.run(chain, scanOnce, filepath.Join("missing", "m2"), false)
@@ -460,7 +511,7 @@ func TestRunLaneConversionRefusesAnUnfinishedNumbering(t *testing.T) {
 	require.NoError(t, c.chain.InsertLaneConversionSegment(c.ctx, lane.ConversionSegment{ID: 1, First: 2, PrefixLast: 4, Last: 4}))
 
 	scanned := false
-	out, err := c.run(c.chain, func(context.Context, *audit.Chain) (*audit.Tally, error) {
+	out, err := c.run(c.chain, func(context.Context, *audit.Chain, *backfill.SourceIndex) (*audit.Tally, error) {
 		scanned = true
 		return nil, nil
 	}, "m", false)
@@ -516,8 +567,9 @@ func TestRunLaneConversionFindsTheLastIDComplete(t *testing.T) {
 	require.Len(t, c.segments(), 1)
 }
 
-// A manifest at --manifest that already assigns positions belongs to a numbering run, so this
-// build refuses to finish it as an empty segment and records nothing.
+// A manifest at --manifest that already assigns positions belongs to a numbering run: this build
+// refuses to finish it as an empty segment, and --count-only refuses to continue it from a source
+// that no longer gives it. Neither records anything.
 func TestRunLaneConversionRefusesAManifestThatAssignsPositions(t *testing.T) {
 	c := newLaneConversionHarness(t)
 
@@ -526,24 +578,211 @@ func TestRunLaneConversionRefusesAManifestThatAssignsPositions(t *testing.T) {
 
 	header := backfill.Header{Segment: 1, First: lane.BackfillFirstPosition, SourceTipBlockID: chain.Blocks[len(chain.Blocks)-1].ID, SourceTipHash: tip.Hash}
 
-	for name, assign := range map[string]func(*backfill.Manifest) error{
-		"a block": func(m *backfill.Manifest) error {
-			_, err := m.AppendBlock(c.first, 1, []chainhash.Hash{{7}})
-			return err
+	for name, tc := range map[string]struct {
+		assign       func(*backfill.Manifest) error
+		countOnlyErr string
+	}{
+		"a block": {
+			assign: func(m *backfill.Manifest) error {
+				_, err := m.AppendBlock(c.first, 1, []chainhash.Hash{{7}})
+				return err
+			},
+			countOnlyErr: "manifest holds 1 blocks, the source 0",
 		},
-		"a suffix only": func(m *backfill.Manifest) error {
-			_, err := m.AppendSuffix([]chainhash.Hash{{8}})
-			return err
+		"a suffix only": {
+			assign: func(m *backfill.Manifest) error {
+				_, err := m.AppendSuffix([]chainhash.Hash{{8}})
+				return err
+			},
+			countOnlyErr: "the suffix differs from the one already recorded",
 		},
 	} {
 		m, err := backfill.CreateManifest(filepath.Join(c.dir, name), header)
 		require.NoError(t, err)
-		require.NoError(t, assign(m), name)
+		require.NoError(t, tc.assign(m), name)
 		require.NoError(t, m.Close())
 
 		out, err := c.run(c.chain, c.scan(), name, false)
 		require.ErrorContains(t, err, "assigns positions", "%s: %s", name, out)
+
+		out, err = c.runWith(c.chain, c.scan(), laneConversionOptions{manifest: filepath.Join(c.dir, name), countOnly: true})
+		require.ErrorContains(t, err, tc.countOnlyErr, "%s: %s", name, out)
 		require.Empty(t, c.segments(), name)
+	}
+}
+
+// --count-only writes the numbering's manifest and records nothing: on a shadow store the one the
+// completing run writes, otherwise block by block in txid order, then the suffix. A rerun after a
+// cut record continues it to the same file.
+func TestRunLaneConversionCountOnly(t *testing.T) {
+	restoreSeen := openLaneConversionSeen
+	t.Cleanup(func() { openLaneConversionSeen = restoreSeen })
+
+	var cacheMiB []int
+
+	openLaneConversionSeen = func(dir string, mib int) (*backfill.DiskSeen, error) {
+		cacheMiB = append(cacheMiB, mib)
+		return restoreSeen(dir, mib)
+	}
+
+	c := newLaneConversionHarness(t)
+	countOnly := func(scan laneAuditScan, manifest string) string {
+		out, err := c.runWith(c.chain, scan, laneConversionOptions{manifest: filepath.Join(c.dir, manifest), countOnly: true, seenCacheMiB: 3})
+		require.NoError(t, err, out)
+		require.Empty(t, c.segments(), "nothing recorded")
+		require.False(t, c.finished())
+
+		return out
+	}
+
+	out := countOnly(c.numberingScan(nil), "shadow")
+	require.Contains(t, out, "numbers segment 1: 0 positions in 0 main-chain blocks")
+	require.Equal(t, []int{3}, cacheMiB, "the placed set gets the cache asked for")
+
+	shadow, err := backfill.OpenManifest(filepath.Join(c.dir, "shadow"))
+	require.NoError(t, err)
+
+	counted, err := shadow.Segment()
+	require.NoError(t, err)
+	require.NoError(t, shadow.Close())
+
+	out, err = c.run(c.chain, c.scan(), "complete", false)
+	require.NoError(t, err, out)
+	require.Equal(t, counted.ManifestDigest, c.segments()[0].ManifestDigest, "the same manifest as the run that records the empty segment")
+
+	// A second store, with transactions to number.
+	c = newLaneConversionHarness(t)
+	scan := c.numberingScan(map[string]uint32{"A": c.first, "B": c.first, "C": c.second, "unmined": 0})
+	path := filepath.Join(c.dir, "numbered")
+
+	out = countOnly(scan, "numbered")
+	require.Contains(t, out, "gap: "+string(audit.NumberInBlock)+": 3")
+	require.Contains(t, out, "numbers segment 1: 3 positions in 2 main-chain blocks (2 to 4) and 1 in the suffix (to 5)")
+
+	m, err := backfill.OpenManifest(path)
+	require.NoError(t, err)
+
+	first, err := m.BlockTxIDs(0)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []chainhash.Hash{chainhash.HashH([]byte("A")), chainhash.HashH([]byte("B"))}, first)
+	require.Equal(t, []lane.ConversionBlock{
+		{Seq: 0, BlockID: c.first, Height: 1, First: 2, Count: 2},
+		{Seq: 1, BlockID: c.second, Height: 2, First: 4, Count: 1},
+	}, m.Blocks())
+
+	suffix, _, err := m.SuffixTxIDs()
+	require.NoError(t, err)
+	require.Equal(t, []chainhash.Hash{chainhash.HashH([]byte("unmined"))}, suffix)
+	require.NoError(t, m.Close())
+
+	whole, err := os.ReadFile(path)
+	require.NoError(t, err)
+
+	// A crash leaves the last record cut short: the end record, or a block record, which the rerun
+	// checks the written blocks before against the source.
+	for _, cut := range []int{len(whole) - 5, len(whole) / 2} {
+		require.NoError(t, os.Truncate(path, int64(cut)))
+
+		countOnly(scan, "numbered")
+
+		again, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.Equal(t, whole, again, "the rerun continues the manifest cut at byte %d to the same file", cut)
+	}
+
+	// A run that would record refuses: this build writes no positions.
+	out, err = c.run(c.chain, scan, "record", false)
+	require.ErrorContains(t, err, "numbered or filled", out)
+	require.Empty(t, c.segments())
+
+	_, err = os.Stat(filepath.Join(c.dir, "record"))
+	require.True(t, os.IsNotExist(err), "no manifest written")
+
+	// The completing run numbers from the index, not the counts: a scan whose counts missed the
+	// numbered transactions still refuses to record a segment that assigns positions.
+	uncounted := func(ctx context.Context, chain *audit.Chain, numbering *backfill.SourceIndex) (*audit.Tally, error) {
+		tally, err := scan(ctx, chain, numbering)
+		if tally != nil {
+			delete(tally.Counts, audit.NumberInBlock)
+			delete(tally.Counts, audit.NumberInSuffix)
+		}
+
+		return tally, err
+	}
+
+	out, err = c.run(c.chain, uncounted, "uncounted", false)
+	require.ErrorContains(t, err, "assigns positions 2 to 5", out)
+	require.Empty(t, c.segments())
+
+	// The work directories are removed.
+	entries, err := os.ReadDir(c.dir)
+	require.NoError(t, err)
+
+	for _, e := range entries {
+		require.False(t, strings.HasPrefix(e.Name(), laneConversionCommand+"-"), "work directory %s left behind", e.Name())
+	}
+}
+
+// A work directory the run cannot remove is reported with its path, so the operator can remove it.
+func TestRunLaneConversionReportsAWorkDirectoryLeftBehind(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root removes a directory whatever its parent's permissions")
+	}
+
+	c := newLaneConversionHarness(t)
+	parent := filepath.Join(c.dir, "work")
+	require.NoError(t, os.Mkdir(parent, 0o700))
+	t.Cleanup(func() { _ = os.Chmod(parent, 0o700) })
+
+	scan := c.scan()
+	out, err := c.runWith(c.chain, func(ctx context.Context, chain *audit.Chain, numbering *backfill.SourceIndex) (*audit.Tally, error) {
+		require.NoError(t, os.Chmod(parent, 0o500))
+		return scan(ctx, chain, numbering)
+	}, laneConversionOptions{dryRun: true, workDir: parent})
+	require.NoError(t, err, out)
+	require.Contains(t, out, "could not remove the work directory "+filepath.Join(parent, laneConversionCommand+"-"))
+}
+
+// A lease hand-out in the coinbase or the conversion lane, which the lease service never grants,
+// stops the run before the scan. A seed's grant there is not a hand-out the run refuses.
+func TestRunLaneConversionRefusesAGrantInAReservedLane(t *testing.T) {
+	cases := []struct {
+		lane    uint8
+		holder  string
+		height  int
+		wantErr string
+	}{
+		{lane: lane.CoinbaseLane, holder: "node", height: 1, wantErr: "lane 254 holds a lease hand-out"},
+		{lane: lane.BackfillLane, holder: "node", height: 1, wantErr: "lane 255 holds a lease hand-out"},
+		{lane: lane.BackfillLane, holder: lane.SeedHolderPrefix + "x", height: 0},
+		{lane: 3, holder: "node", height: 1},
+	}
+
+	for _, tc := range cases {
+		t.Run(fmt.Sprintf("lane %d %s", tc.lane, tc.holder), func(t *testing.T) {
+			c := newLaneConversionHarness(t)
+
+			_, err := c.chain.GetDB().ExecContext(c.ctx, `INSERT INTO lane_handout (lane, first, last, holder, height, handed_at) VALUES ($1, 1, 10, $2, $3, CURRENT_TIMESTAMP)`, int(tc.lane), tc.holder, tc.height)
+			require.NoError(t, err)
+
+			scanned := false
+			scan := c.scan()
+
+			out, err := c.runWith(c.chain, func(ctx context.Context, chain *audit.Chain, numbering *backfill.SourceIndex) (*audit.Tally, error) {
+				scanned = true
+				return scan(ctx, chain, numbering)
+			}, laneConversionOptions{manifest: filepath.Join(c.dir, "m"), countOnly: true})
+
+			if tc.wantErr == "" {
+				require.NoError(t, err, out)
+				require.True(t, scanned)
+
+				return
+			}
+
+			require.ErrorContains(t, err, tc.wantErr, out)
+			require.False(t, scanned)
+		})
 	}
 }
 
@@ -552,9 +791,9 @@ func TestRunLaneConversionRefusesWhenTheTipMoves(t *testing.T) {
 	c := newLaneConversionHarness(t)
 	scan := c.scan()
 
-	out, err := c.run(c.chain, func(ctx context.Context, chain *audit.Chain) (*audit.Tally, error) {
+	out, err := c.run(c.chain, func(ctx context.Context, chain *audit.Chain, numbering *backfill.SourceIndex) (*audit.Tally, error) {
 		c.storeBlock(true, true)
-		return scan(ctx, chain)
+		return scan(ctx, chain, numbering)
 	}, "m", false)
 	require.ErrorContains(t, err, "the best block moved", out)
 	require.Empty(t, c.segments())
@@ -595,7 +834,7 @@ func TestLaneConversionIsDispatched(t *testing.T) {
 	out, err := runCLIChild("TestLaneConversionIsDispatched", laneConversionCommand, "--help")
 	require.NoError(t, err, out)
 	require.Contains(t, out, "Usage of "+laneConversionCommand)
-	require.Contains(t, out, "Records the historical lane conversion")
+	require.Contains(t, out, "Converts the lane history")
 }
 
 // The command needs a manifest unless it only counts, and takes no arguments.
@@ -606,6 +845,18 @@ func TestLaneConversionExecuteChecksItsFlags(t *testing.T) {
 
 	require.ErrorContains(t, execute([]string{"x"}), "takes no arguments")
 	require.ErrorContains(t, execute(nil), "needs --manifest")
+
+	for _, bad := range []string{"0", "1048577"} {
+		require.NoError(t, fs.Parse([]string{"--dry-run", "--seen-cache-mib", bad}))
+		require.ErrorContains(t, execute(nil), "must be 1 to 1048576 MiB", bad)
+	}
+	require.NoError(t, fs.Parse([]string{"--seen-cache-mib", "64"}))
+
+	// --reopen records a segment, which --count-only promises not to, so the two are refused
+	// together before any store is opened.
+	require.NoError(t, fs.Parse([]string{"--count-only", "--reopen", "--manifest", "m"}))
+	require.ErrorContains(t, execute(nil), "not both")
+	require.NoError(t, fs.Parse([]string{"--count-only=false", "--reopen=false", "--manifest", ""}))
 
 	restoreScan := pickLaneAuditScan
 	t.Cleanup(func() { pickLaneAuditScan = restoreScan })

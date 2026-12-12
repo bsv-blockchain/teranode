@@ -1,0 +1,277 @@
+package backfill
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/stretchr/testify/require"
+)
+
+// testChain is a frozen main chain: block ID to height, and height to block ID.
+type testChain map[uint32]uint32
+
+func (c testChain) MainHeight(id uint32) (uint32, bool) {
+	height, ok := c[id]
+	return height, ok
+}
+
+func (c testChain) MainBlock(height uint32) (uint32, chainhash.Hash, bool) {
+	for id, h := range c {
+		if h == height {
+			return id, chainhash.HashH([]byte{byte(id)}), true
+		}
+	}
+
+	return 0, chainhash.Hash{}, false
+}
+
+// Blocks 7 and 8 at 700,000 and 700,001 are the main chain; block 70 is a fork block at 700,000.
+var judgeChain = testChain{7: 700_000, 8: 700_001}
+
+func mined(id, height, subtree uint32) Copy {
+	return Copy{Mined: true, BlockID: id, Height: height, Subtree: subtree}
+}
+
+func identity(c Copy) Copy {
+	c.Identity = true
+	return c
+}
+
+func TestJudge(t *testing.T) {
+	positioned := Copy{Identity: true, Own: lane.Pack(3, 9)}
+	coinbase := func(c Copy) Copy { c.Coinbase = true; return c }
+
+	for _, tc := range []struct {
+		name   string
+		copies []Copy
+		want   Outcome
+		placed []placement
+	}{
+		{"a position on one copy is kept", []Copy{positioned, mined(7, 700_000, 0)}, Positioned, nil},
+		{"two copies with one position", []Copy{positioned, positioned}, Positioned, nil},
+		{"two copies with different positions", []Copy{positioned, {Own: lane.Pack(3, 10)}}, CopiesDisagree, nil},
+		{"a coinbase is left to lane 254", []Copy{coinbase(identity(mined(7, 700_000, 0)))}, CoinbaseUnpositioned, nil},
+		{"a coinbase in two main-chain blocks, as in 2010", []Copy{coinbase(mined(7, 700_000, 0)), coinbase(mined(8, 700_001, 0))}, CoinbaseUnpositioned, nil},
+		{"mined in a main-chain block", []Copy{identity(mined(7, 999, 2))}, NumberedInBlock, []placement{{700_000, 2, 7}}},
+		{"main-chain and fork block", []Copy{mined(70, 700_000, 0), mined(8, 700_001, 1)}, NumberedInBlock, []placement{{700_001, 1, 8}}},
+		{"the same place from two copies", []Copy{identity(mined(7, 700_000, 0)), mined(7, 700_000, 0)}, NumberedInBlock, []placement{{700_000, 0, 7}}},
+		{"seeded: block ID 0 at its height", []Copy{identity(mined(0, 700_001, 0))}, NumberedInBlock, []placement{{700_001, 0, 8}}},
+		{"seeded at a height past the tip", []Copy{identity(mined(0, 800_000, 0))}, SeededPastTip, nil},
+		{"seeded past the tip beside a main-chain block", []Copy{identity(mined(7, 700_000, 0)), mined(0, 800_000, 0)}, SeededPastTip, nil},
+		{"seeded past the tip beside a position", []Copy{positioned, mined(0, 800_000, 0)}, SeededPastTip, nil},
+		{"two main-chain blocks", []Copy{mined(7, 700_000, 0), mined(8, 700_001, 0)}, TwoPlaces, nil},
+		{"two subtrees of one block", []Copy{mined(7, 700_000, 0), mined(7, 700_000, 1)}, TwoPlaces, nil},
+		{"a position kept wherever it was mined", []Copy{positioned, mined(7, 700_000, 0), mined(8, 700_001, 0)}, Positioned, nil},
+		{"mined only in a fork block", []Copy{mined(70, 700_000, 0)}, NumberedInSuffix, nil},
+		{"unmined record", []Copy{{Identity: true}}, NumberedInSuffix, nil},
+		{"a coin naming no block, with no record", []Copy{{}}, Unplaced, nil},
+		{"a value that is not a position is no position", []Copy{identity(mined(7, 700_000, 0)), {Own: lane.Pack(3, 0)}}, NumberedInBlock, []placement{{700_000, 0, 7}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, placed := judge(tc.copies, judgeChain)
+			require.Equal(t, tc.want, got)
+			require.Equal(t, tc.placed, placed)
+			require.Equal(t, tc.want >= CopiesDisagree, got.Fault())
+		})
+	}
+}
+
+func openTestIndex(t *testing.T) *SourceIndex {
+	t.Helper()
+
+	x, err := OpenSourceIndex(filepath.Join(t.TempDir(), "index"))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, x.Close()) })
+
+	return x
+}
+
+func numberIndex(t *testing.T, x *SourceIndex, chain MainChain, path string) (*Manifest, error) {
+	t.Helper()
+
+	src, err := x.Source(context.Background(), testHeader().SourceTipBlockID, testHeader().SourceTipHash, chain)
+	require.NoError(t, err)
+
+	m, err := CreateManifest(path, testHeader())
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, m.Close()) })
+
+	seen, err := OpenDiskSeen(path+".seen", ScratchCacheMiB)
+	require.NoError(t, err)
+
+	defer func() { require.NoError(t, seen.Close()) }()
+
+	_, err = NumberStream(context.Background(), m, src, IndexFacts{}, seen)
+
+	return m, err
+}
+
+// Records given whole and copies gathered one at a time land in one source: per main-chain block,
+// subtree by subtree in txid order, then the suffix. A transaction that keeps a position, a
+// coinbase and a fault are not written.
+func TestSourceIndexOrdersBlocksSubtreesAndTxIDs(t *testing.T) {
+	x := openTestIndex(t)
+	w := x.Writer()
+
+	record := func(name string, want Outcome, copies ...Copy) {
+		got, err := w.Record(h(name), copies, judgeChain)
+		require.NoError(t, err)
+		require.Equal(t, want, got, name)
+	}
+
+	record("A", NumberedInBlock, identity(mined(7, 700_000, 1)))
+	record("B", NumberedInBlock, identity(mined(7, 700_000, 0)))
+	record("C", NumberedInBlock, identity(mined(7, 700_000, 1)))
+	record("kept", Positioned, Copy{Identity: true, Own: lane.Pack(3, 9)}, mined(7, 700_000, 0))
+	record("cb", CoinbaseUnpositioned, Copy{Identity: true, Coinbase: true}, mined(7, 700_000, 0))
+	record("twice", TwoPlaces, mined(7, 700_000, 0), mined(8, 700_001, 0))
+	record("unmined", NumberedInSuffix, Copy{Identity: true})
+
+	// D's coins and its identity row arrive separately; so do E's, one of which holds a position.
+	require.NoError(t, w.AddCopy(h("D"), Copy{Identity: true}))
+	require.NoError(t, w.AddCopy(h("D"), mined(8, 700_001, 0)))
+	require.NoError(t, w.AddCopy(h("D"), mined(8, 700_001, 0)))
+	require.NoError(t, w.AddCopy(h("E"), mined(8, 700_001, 0)))
+	require.NoError(t, w.AddCopy(h("E"), Copy{Mined: true, BlockID: 8, Own: lane.Pack(2, 4)}))
+	require.NoError(t, w.Close())
+	require.NoError(t, w.Close(), "a second Close does nothing")
+	require.Nil(t, w.batch, "the batch went back to pebble's pool once")
+
+	outcomes := map[Outcome]int{}
+	require.NoError(t, x.Resolve(context.Background(), judgeChain, func(o Outcome) { outcomes[o]++ }))
+	require.Equal(t, map[Outcome]int{NumberedInBlock: 1, Positioned: 1}, outcomes)
+
+	m, err := numberIndex(t, x, judgeChain, filepath.Join(t.TempDir(), "m"))
+	require.NoError(t, err)
+
+	blocks := m.Blocks()
+	require.Len(t, blocks, 2)
+	require.Equal(t, uint32(7), blocks[0].BlockID)
+	require.Equal(t, uint64(3), blocks[0].Count)
+
+	first, err := m.BlockTxIDs(0)
+	require.NoError(t, err)
+	require.Equal(t, h("B"), first[0], "subtree 0 before subtree 1")
+	require.ElementsMatch(t, []chainhash.Hash{h("A"), h("C")}, first[1:])
+	require.Negative(t, compareHash(first[1], first[2]), "txid order within a subtree")
+
+	second, err := m.BlockTxIDs(1)
+	require.NoError(t, err)
+	require.Equal(t, []chainhash.Hash{h("D")}, second)
+
+	suffix, _, err := m.SuffixTxIDs()
+	require.NoError(t, err)
+	require.Equal(t, []chainhash.Hash{h("unmined")}, suffix)
+
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	_, err = x.Source(cancelled, testHeader().SourceTipBlockID, testHeader().SourceTipHash, judgeChain)
+	require.ErrorIs(t, err, context.Canceled, "reading the suffix stops at a cancel")
+}
+
+func compareHash(a, b chainhash.Hash) int {
+	for i := range a {
+		if a[i] != b[i] {
+			return int(a[i]) - int(b[i])
+		}
+	}
+
+	return 0
+}
+
+// A store where every transaction keeps its position numbers nothing: its manifest is the one a
+// segment that assigns nothing writes, byte for byte.
+func TestSourceIndexOfAStoreSyncedAtShadow(t *testing.T) {
+	x := openTestIndex(t)
+	w := x.Writer()
+
+	for _, name := range []string{"A", "B"} {
+		got, err := w.Record(h(name), []Copy{{Identity: true, Own: lane.Pack(3, 5), Mined: true, BlockID: 7}}, judgeChain)
+		require.NoError(t, err)
+		require.Equal(t, Positioned, got)
+	}
+
+	require.NoError(t, w.Close())
+
+	dir := t.TempDir()
+	m, err := numberIndex(t, x, judgeChain, filepath.Join(dir, "numbered"))
+	require.NoError(t, err)
+	require.Empty(t, m.Blocks())
+	require.False(t, m.HasSuffix() && len(mustSuffix(t, m)) > 0)
+
+	empty, err := CreateManifest(filepath.Join(dir, "empty"), testHeader())
+	require.NoError(t, err)
+
+	want, err := empty.Finish()
+	require.NoError(t, err)
+	require.NoError(t, empty.Close())
+
+	got, err := m.Segment()
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+	require.Equal(t, want.First-1, got.Last, "assigns no position")
+}
+
+func mustSuffix(t *testing.T, m *Manifest) []chainhash.Hash {
+	suffix, _, err := m.SuffixTxIDs()
+	require.NoError(t, err)
+
+	return suffix
+}
+
+// A transaction with a thousand outputs that say the same thing keeps one copy in the index.
+func TestSourceIndexMergeKeepsDistinctCopies(t *testing.T) {
+	x := openTestIndex(t)
+	w := x.Writer()
+
+	for range 1000 {
+		require.NoError(t, w.AddCopy(h("D"), mined(8, 700_001, 0)))
+	}
+
+	require.NoError(t, w.AddCopy(h("D"), Copy{Identity: true}))
+	require.NoError(t, w.Close())
+
+	value, closer, err := x.db.Get(copyKey(h("D")))
+	require.NoError(t, err)
+
+	defer func() { _ = closer.Close() }()
+
+	copies, err := decodeCopies(value)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []Copy{mined(8, 700_001, 0), {Identity: true}}, copies)
+
+	_, err = decodeCopies(value[1:])
+	require.Error(t, err, "a value that is not whole copies")
+}
+
+// An index entry for a height the main chain holds another block at is refused, never renumbered.
+func TestSourceIndexRefusesABlockOffTheChain(t *testing.T) {
+	x := openTestIndex(t)
+	w := x.Writer()
+
+	_, err := w.Record(h("A"), []Copy{mined(7, 700_000, 0)}, judgeChain)
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+
+	_, err = numberIndex(t, x, testChain{9: 700_000}, filepath.Join(t.TempDir(), "m"))
+	require.ErrorContains(t, err, "which the main chain does not hold")
+}
+
+func TestOpenSourceIndexRefusesAnExistingDirectory(t *testing.T) {
+	dir := t.TempDir()
+
+	_, err := OpenSourceIndex(dir)
+	require.Error(t, err)
+
+	x, err := OpenSourceIndex(filepath.Join(dir, "new"))
+	require.NoError(t, err)
+	require.NoError(t, x.Close())
+
+	_, err = os.Stat(filepath.Join(dir, "new"))
+	require.True(t, os.IsNotExist(err), "Close removes the directory it created")
+}

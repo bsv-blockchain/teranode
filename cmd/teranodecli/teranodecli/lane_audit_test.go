@@ -22,6 +22,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lane/audit"
+	"github.com/bsv-blockchain/teranode/util/lane/backfill"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
@@ -31,7 +32,7 @@ func roaringOf(positions ...uint64) *roaring64.Bitmap { return roaring64.BitmapO
 
 // scanOf is a store scan that finds one record mined in blockID at lane 3 position own.
 func scanOf(blockID uint32, own uint64) laneAuditScan {
-	return func(_ context.Context, chain *audit.Chain) (*audit.Tally, error) {
+	return func(_ context.Context, chain *audit.Chain, _ *backfill.SourceIndex) (*audit.Tally, error) {
 		tally := audit.NewTally(chain)
 		tally.Scope = []string{"test store"}
 		tally.Add(audit.Record{Kind: "test", Own: lane.Pack(3, own), BlockIDs: []uint32{blockID}, Parents: audit.ParentsPresent})
@@ -94,7 +95,7 @@ func TestRunLaneAudit(t *testing.T) {
 				require.NoError(t, err)
 			}
 
-			scan := func(_ context.Context, chain *audit.Chain) (*audit.Tally, error) {
+			scan := func(_ context.Context, chain *audit.Chain, _ *backfill.SourceIndex) (*audit.Tally, error) {
 				for _, id := range blocks {
 					require.True(t, chain.OnMain(id))
 				}
@@ -116,9 +117,9 @@ func TestRunLaneAudit(t *testing.T) {
 			if tc.moved {
 				// A block stored while the scan runs moves the best block.
 				inner := scan
-				scan = func(ctx context.Context, chain *audit.Chain) (*audit.Tally, error) {
+				scan = func(ctx context.Context, chain *audit.Chain, numbering *backfill.SourceIndex) (*audit.Tally, error) {
 					h.storeBlock(true, true)
-					return inner(ctx, chain)
+					return inner(ctx, chain, numbering)
 				}
 			}
 
@@ -333,14 +334,14 @@ func TestLaneAuditExecuteScanNeverWaitsOnOutput(t *testing.T) {
 	scanned := make(chan struct{})
 	released := false
 	pickLaneAuditScan = func(_ context.Context, _ ulogger.Logger, _ *settings.Settings, _ *laneAuditFlags, say func(string)) (laneAuditScan, func(), error) {
-		return func(ctx context.Context, c *audit.Chain) (*audit.Tally, error) {
+		return func(ctx context.Context, c *audit.Chain, _ *backfill.SourceIndex) (*audit.Tally, error) {
 			for range laneAuditProgressQueue * 4 {
 				say("progress\n")
 			}
 
 			close(scanned)
 
-			return scanOf(blockID, 5)(ctx, c)
+			return scanOf(blockID, 5)(ctx, c, nil)
 		}, func() { released = true }, nil
 	}
 
