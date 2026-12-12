@@ -128,10 +128,19 @@ SELECT get_byte(txid, 0) & 7, txid, 100, NULL, 500, 300, $2, 0, 0, 0, i
 	st, err := s.ReadLaneWindow(ctx, utxo.LaneWindow{FromHeight: from}, func([]utxo.LaneWindowRecord) error { return nil })
 	require.NoError(b, err)
 
+	// The reload's read at rows: a position carries its block's height, and the rows call every block
+	// but the unmined ones mined, so only those records are read whole.
+	unminedFrom := uint64(tip-uint32(shape.unminedBlocks)+1) << 20
+
+	reload, err := s.ReadLaneWindow(ctx, utxo.LaneWindow{FromHeight: from, Wants: func(pos uint64) bool { return pos >= unminedFrom }},
+		func([]utxo.LaneWindowRecord) error { return nil })
+	require.NoError(b, err)
+
 	b.StopTimer()
 
 	require.Equal(b, shape.unminedBlocks*shape.perBlock, today)
 	require.Equal(b, uint64(shape.windowBlocks*shape.perBlock), st.Records)
+	require.Equal(b, st.Records, reload.Records)
 
 	b.ReportMetric(float64(today), "today_records")
 	b.ReportMetric(todayTook.Seconds(), "today_s")
@@ -140,8 +149,9 @@ SELECT get_byte(txid, 0) & 7, txid, 100, NULL, 500, 300, $2, 0, 0, 0, i
 	b.ReportMetric(float64(st.Bytes)/float64(st.Records), "window_bytes/record")
 	b.ReportMetric(float64(st.Records)/float64(today), "read_ratio")
 	b.ReportMetric(float64(st.Records)/st.Duration.Seconds(), "window_records/s")
+	b.ReportMetric(reload.Duration.Seconds(), "reload_s")
 
-	b.Logf("%s: today read %d in %s; window read %d, %d bytes, in %s: ratio %.1f, %.0f records/s",
+	b.Logf("%s: today read %d in %s; window read %d, %d bytes, in %s: ratio %.1f, %.0f records/s; the reload's read at rows, unmined records whole, %d bytes in %s",
 		shape.name, today, todayTook, st.Records, st.Bytes, st.Duration, float64(st.Records)/float64(today),
-		float64(st.Records)/st.Duration.Seconds())
+		float64(st.Records)/st.Duration.Seconds(), reload.Bytes, reload.Duration)
 }

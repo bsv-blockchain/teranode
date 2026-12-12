@@ -50,6 +50,20 @@ func laneShadowSettings(t *testing.T) *settings.Settings {
 func newLaneUtxosetStore(t *testing.T) laneTestStore {
 	t.Helper()
 
+	return openLaneUtxosetStore(t, false)
+}
+
+// newLaneUtxosetCopyStore is newLaneUtxosetStore with every lane column, as after
+// prepare-lane-schema and a restart, so a child keeps its parents' positions.
+func newLaneUtxosetCopyStore(t *testing.T) laneTestStore {
+	t.Helper()
+
+	return openLaneUtxosetStore(t, true)
+}
+
+func openLaneUtxosetStore(t *testing.T, prepare bool) laneTestStore {
+	t.Helper()
+
 	dsn, cleanup, err := postgres.SetupTestPostgresContainer()
 	test.SkipIfContainerUnavailable(t, err)
 	require.NoError(t, err)
@@ -60,6 +74,14 @@ func newLaneUtxosetStore(t *testing.T) laneTestStore {
 
 	s, err := utxoset.New(context.Background(), ulogger.TestLogger{}, laneShadowSettings(t), u)
 	require.NoError(t, err)
+
+	if prepare {
+		require.NoError(t, s.PrepareLaneSchema(context.Background()))
+		require.NoError(t, s.Close(context.Background()))
+
+		s, err = utxoset.New(context.Background(), ulogger.TestLogger{}, laneShadowSettings(t), u)
+		require.NoError(t, err)
+	}
 
 	t.Cleanup(func() { _ = s.Close(context.Background()) })
 
@@ -170,7 +192,7 @@ func TestLaneRestartDryRunCounts(t *testing.T) {
 		// readsOldParent: the store reads P, whose last-update time the spend moved.
 		readsOldParent bool
 	}{
-		{"utxoset", newLaneUtxosetStore, false},
+		{"utxoset", newLaneUtxosetCopyStore, false},
 		{"aerospike", newLaneAerospikeStore, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -203,13 +225,17 @@ func TestLaneRestartDryRunCounts(t *testing.T) {
 			i := create(8, nil, 1000, lane.Pack(2, 500)) // an idle grant older than the cap: capped
 			create(9, nil, 1000, lane.Pack(9, 5))        // a lane with no readable grant caps nothing: keep
 			c := create(10, nil, 1000, lane.Pack(1, 40)) // a double-spend's loser: conflicting
-			z := create(11, nil, 1000, lane.None)        // no_position, and in today's pool
+
+			// Stored without its parent's lane position: no_parent_position.
+			_, _, err := store.SpendAndCreate(ctx, laneTestTx(t, 15), 1000, utxo.WithCreateOnly(), utxo.WithLanePosition(lane.Pack(1, 50)))
+			require.NoError(t, err)
+			z := create(11, nil, 1000, lane.None) // no_position, and in today's pool
 
 			// The child spends P inside the window, which moves P's last-update time: Aerospike
 			// reads P and drops it as mined, utxoset does not read it. The child is kept.
 			createLaneTestTx(t, store, laneTestChild(t, p), 1000, lane.Pack(1, 45), false)
 
-			_, _, err := store.SetConflicting(ctx, []chainhash.Hash{*c.TxIDChainHash()}, true)
+			_, _, err = store.SetConflicting(ctx, []chainhash.Hash{*c.TxIDChainHash()}, true)
 			require.NoError(t, err)
 
 			started := time.Now()
@@ -260,7 +286,7 @@ func TestLaneRestartDryRunCounts(t *testing.T) {
 			require.Equal(t, laneRunDone, res.outcome)
 
 			minedRow := uint64(1)
-			read := uint64(11)
+			read := uint64(12)
 
 			if tc.readsOldParent {
 				minedRow++
@@ -268,13 +294,14 @@ func TestLaneRestartDryRunCounts(t *testing.T) {
 			}
 
 			require.Equal(t, map[string]uint64{
-				laneRecKeep:        5,
-				laneRecMinedRow:    minedRow,
-				laneRecMinedFloor:  1,
-				laneRecCapped:      1,
-				laneRecConflicting: 1,
-				laneRecNoPosition:  1,
-				laneRecAfterReload: 1,
+				laneRecKeep:             5,
+				laneRecMinedRow:         minedRow,
+				laneRecMinedFloor:       1,
+				laneRecCapped:           1,
+				laneRecConflicting:      1,
+				laneRecNoPosition:       1,
+				laneRecAfterReload:      1,
+				laneRecNoParentPosition: 1,
 			}, res.records)
 			require.Equal(t, read, res.stats.Records)
 
@@ -325,7 +352,8 @@ func createLaneTestTx(t *testing.T, store utxo.Store, tx *bt.Tx, height uint32, 
 
 	var opts []utxo.CreateOption
 	if pos != lane.None {
-		opts = append(opts, utxo.WithLanePosition(pos))
+		// Its one parent's position: lane 9's, which no grant caps.
+		opts = append(opts, utxo.WithLanePosition(pos), utxo.WithParentLanePositions([]uint64{lane.Pack(9, 1_000_000)}))
 	}
 
 	if createOnly {
@@ -343,10 +371,13 @@ type fakeLaneWindow struct {
 	records []utxo.LaneWindowRecord
 	called  bool
 	block   bool
+	// window is the window the read was asked for.
+	window utxo.LaneWindow
 }
 
-func (f *fakeLaneWindow) ReadLaneWindow(ctx context.Context, _ utxo.LaneWindow, fn func([]utxo.LaneWindowRecord) error) (utxo.LaneWindowStats, error) {
+func (f *fakeLaneWindow) ReadLaneWindow(ctx context.Context, w utxo.LaneWindow, fn func([]utxo.LaneWindowRecord) error) (utxo.LaneWindowStats, error) {
 	f.called = true
+	f.window = w
 
 	if f.block {
 		<-ctx.Done()
@@ -544,6 +575,34 @@ func TestLaneRestartDryRunOutcomes(t *testing.T) {
 			sample:  map[string]uint64{},
 		},
 		{
+			// A record whose carried parent position reads unmined and is below its lane's cap grant
+			// would be locked and left out at rows; one whose parent a row took is kept.
+			name: "a child of a capped parent",
+			window: &fakeLaneWindow{records: []utxo.LaneWindowRecord{
+				{Hash: laneTestHash(2), LanePosition: lane.Pack(1, 30), CreatedAt: 1, ParentLanePositions: []uint64{lane.Pack(1, 12)}},
+				{Hash: laneTestHash(4), LanePosition: lane.Pack(1, 31), CreatedAt: 1, ParentLanePositions: []uint64{lane.Pack(1, 5), lane.Pack(1, 20)}},
+			}},
+			grants:  grants,
+			view:    view,
+			outcome: laneRunDone,
+			records: map[string]uint64{laneRecCappedParent: 1, laneRecKeep: 1},
+			sample:  map[string]uint64{laneSampleLanesOnly: 1},
+		},
+		{
+			// A kept record read whole without a lane position for each of its parents is counted
+			// apart: the reload at rows fails on it.
+			name: "a record missing a parent's lane position",
+			window: &fakeLaneWindow{records: []utxo.LaneWindowRecord{{
+				Hash: laneTestHash(2), LanePosition: lane.Pack(1, 30), CreatedAt: 1,
+				Tx: &utxo.UnminedTransaction{TxInpoints: &subtree.TxInpoints{ParentTxHashes: []chainhash.Hash{laneTestHash(9)}}},
+			}}},
+			grants:  grants,
+			view:    view,
+			outcome: laneRunDone,
+			records: map[string]uint64{laneRecNoParentPosition: 1},
+			sample:  map[string]uint64{},
+		},
+		{
 			// Past the sample's limit a transaction only the window keeps is counted, not held.
 			name: "the lanes-only sample is full",
 			window: &fakeLaneWindow{records: []utxo.LaneWindowRecord{
@@ -639,6 +698,17 @@ func TestLaneRestartDryRunOutcomes(t *testing.T) {
 
 			if tc.outcome == laneRunNotReady || tc.outcome == laneRunError || tc.outcome == laneRunNoGrant {
 				require.False(t, tc.window.called, "no window is read")
+			}
+
+			if tc.outcome == laneRunDone {
+				// The read is the reload's at rows: what would be loaded comes with its parents.
+				require.NotNil(t, tc.window.window.Wants)
+			}
+
+			if tc.name == "a child of a capped parent" {
+				require.True(t, tc.window.window.Wants(lane.Pack(1, 30)))
+				require.True(t, tc.window.window.Wants(lane.Pack(1, 12)), "capped, but read as the reload reads it")
+				require.False(t, tc.window.window.Wants(lane.Pack(1, 20)), "mined by block 1003's row")
 			}
 
 			// Only a run that ends done or no_qualifying_grant sets the last-run gauges and adds to the

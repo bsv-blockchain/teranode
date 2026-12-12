@@ -1,7 +1,13 @@
 // Package subtreeprocessor provides functionality for processing transaction subtrees in Teranode.
 package subtreeprocessor
 
-import subtreepkg "github.com/bsv-blockchain/go-subtree"
+import (
+	"context"
+
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	subtreepkg "github.com/bsv-blockchain/go-subtree"
+	"github.com/bsv-blockchain/teranode/util/lane"
+)
 
 // Options represents a function type for configuring the SubtreeProcessor.
 // This type implements the functional options pattern, allowing for flexible and
@@ -65,6 +71,14 @@ func WithStoredSet(set *StoredSet) Options {
 func WithStoreQueue(q *StoreQueue) Options {
 	return func(stp *SubtreeProcessor) {
 		stp.storeQueue = q
+	}
+}
+
+// WithLaneCapReader makes the processor read the running cap's cap grants (running_cap.go) with read
+// instead of the blockchain client's LaneCap.
+func WithLaneCapReader(read func(ctx context.Context, target *chainhash.Hash, height uint32) (*lane.Cap, error)) Options {
+	return func(stp *SubtreeProcessor) {
+		stp.laneCapRead = read
 	}
 }
 

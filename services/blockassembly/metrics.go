@@ -36,36 +36,40 @@ var (
 	prometheusBlockAssemblySubmitMiningSolution prometheus.Histogram
 
 	// Additional metrics for block assembler operations
-	prometheusBlockAssemblerGetMiningCandidate          prometheus.Counter
-	prometheusBlockAssemblerLastMiningCandidateTime     prometheus.Gauge
-	prometheusBlockAssemblerCandidateTimeClockSkew      prometheus.Counter
-	prometheusBlockAssemblerSubtreeCreated              prometheus.Counter
-	prometheusBlockAssemblerTransactions                prometheus.Gauge
-	prometheusBlockAssemblerQueuedTransactions          prometheus.Gauge
-	prometheusBlockAssemblerSubtrees                    prometheus.Gauge
-	prometheusBlockAssemblerTxMetaGetDuration           prometheus.Histogram
-	prometheusBlockAssemblerReorg                       prometheus.Counter
-	prometheusBlockAssemblerCatchUp                     prometheus.Counter
-	prometheusBlockAssemblerReorgDuration               prometheus.Histogram
-	prometheusBlockAssemblerGetReorgBlocksDuration      prometheus.Histogram
-	prometheusBlockAssemblerUpdateBestBlock             prometheus.Histogram
-	prometheusBlockAssemblyBestBlockHeight              prometheus.Gauge
-	prometheusBlockAssemblyCurrentBlockHeight           prometheus.Gauge
-	prometheusBlockAssemblyTipLagBlocks                 prometheus.Gauge
-	prometheusBlockAssemblyStaleTipCandidates           prometheus.Counter
-	prometheusBlockAssemblyProcessingStuck              *prometheus.CounterVec
-	prometheusBlockAssemblyCoinbaseDivergence           *prometheus.CounterVec
-	prometheusBlockAssemblerCurrentState                prometheus.Gauge
-	prometheusBlockAssemblerStateTransitions            *prometheus.CounterVec
-	prometheusBlockAssemblerStateDuration               *prometheus.HistogramVec
-	prometheusBlockAssemblerGenerateBlocks              prometheus.Histogram
-	prometheusBlockAssemblerUtxoIndexReady              *prometheus.GaugeVec
-	prometheusBlockAssemblerUnminedUndecidedExcluded    prometheus.Counter
-	prometheusBlockAssemblerUtxoIndexWaitDuration       *prometheus.HistogramVec
-	prometheusBlockAssemblerGetUnminedTxIteratorTime    *prometheus.HistogramVec
-	prometheusBlockAssemblerIteratorProcessingTime      *prometheus.HistogramVec
-	prometheusBlockAssemblerIteratorTransactionsTotal   *prometheus.CounterVec
-	prometheusBlockAssemblerIteratorTransactionsStats   *prometheus.CounterVec
+	prometheusBlockAssemblerGetMiningCandidate        prometheus.Counter
+	prometheusBlockAssemblerLastMiningCandidateTime   prometheus.Gauge
+	prometheusBlockAssemblerCandidateTimeClockSkew    prometheus.Counter
+	prometheusBlockAssemblerSubtreeCreated            prometheus.Counter
+	prometheusBlockAssemblerTransactions              prometheus.Gauge
+	prometheusBlockAssemblerQueuedTransactions        prometheus.Gauge
+	prometheusBlockAssemblerSubtrees                  prometheus.Gauge
+	prometheusBlockAssemblerTxMetaGetDuration         prometheus.Histogram
+	prometheusBlockAssemblerReorg                     prometheus.Counter
+	prometheusBlockAssemblerCatchUp                   prometheus.Counter
+	prometheusBlockAssemblerReorgDuration             prometheus.Histogram
+	prometheusBlockAssemblerGetReorgBlocksDuration    prometheus.Histogram
+	prometheusBlockAssemblerUpdateBestBlock           prometheus.Histogram
+	prometheusBlockAssemblyBestBlockHeight            prometheus.Gauge
+	prometheusBlockAssemblyCurrentBlockHeight         prometheus.Gauge
+	prometheusBlockAssemblyTipLagBlocks               prometheus.Gauge
+	prometheusBlockAssemblyStaleTipCandidates         prometheus.Counter
+	prometheusBlockAssemblyProcessingStuck            *prometheus.CounterVec
+	prometheusBlockAssemblyCoinbaseDivergence         *prometheus.CounterVec
+	prometheusBlockAssemblerCurrentState              prometheus.Gauge
+	prometheusBlockAssemblerStateTransitions          *prometheus.CounterVec
+	prometheusBlockAssemblerStateDuration             *prometheus.HistogramVec
+	prometheusBlockAssemblerGenerateBlocks            prometheus.Histogram
+	prometheusBlockAssemblerUtxoIndexReady            *prometheus.GaugeVec
+	prometheusBlockAssemblerUnminedUndecidedExcluded  prometheus.Counter
+	prometheusBlockAssemblerUtxoIndexWaitDuration     *prometheus.HistogramVec
+	prometheusBlockAssemblerGetUnminedTxIteratorTime  *prometheus.HistogramVec
+	prometheusBlockAssemblerIteratorProcessingTime    *prometheus.HistogramVec
+	prometheusBlockAssemblerIteratorTransactionsTotal *prometheus.CounterVec
+	prometheusBlockAssemblerIteratorTransactionsStats *prometheus.CounterVec
+
+	// prometheusReloadCap counts the records an unmined reload judged over the running cap
+	// (running_cap.go), by kind and action.
+	prometheusReloadCap                                 *prometheus.CounterVec
 	prometheusBlockAssemblerMarkTransactionsTime        prometheus.Histogram
 	prometheusBlockAssemblerMarkTransactionsCount       prometheus.Counter
 	prometheusBlockAssemblerSortTransactionsTime        *prometheus.HistogramVec
@@ -536,6 +540,16 @@ func _initPrometheusMetrics() {
 			Help:      "Total number of transactions processed from the unmined iterator",
 		},
 		[]string{"full_scan"},
+	)
+
+	prometheusReloadCap = promauto.NewCounterVec(
+		prometheus.CounterOpts{
+			Namespace: "teranode",
+			Subsystem: "blockassembly",
+			Name:      "reload_running_cap_total",
+			Help:      "Records an unmined reload judged against the running cap, by kind (over_cap: lane position below its lane's cap grant; descendant: spends one the reload skipped; locked: skipped records the reload locked) and action (counted at shadow before the lane conversion, skipped under strict lane input)",
+		},
+		[]string{"kind", "action"},
 	)
 
 	prometheusBlockAssemblerIteratorTransactionsStats = promauto.NewCounterVec(

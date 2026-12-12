@@ -88,8 +88,16 @@ func (stp *SubtreeProcessor) recordDroppedLocked(hash chainhash.Hash) {
 }
 
 // filterTxEra removes from the dequeued batches, in queue order, every transaction
-// admitTxLocked refuses. It runs before any of them is added to the tx map.
+// admitTxLocked or the running cap (capAdmitLocked) refuses. It runs before any of them is added
+// to the tx map.
 func (stp *SubtreeProcessor) filterTxEra(batches []*TxBatch) {
+	capMode := stp.runningCapMode()
+
+	var capView *laneCapView
+	if capMode != capOff {
+		capView = stp.laneCap.Load()
+	}
+
 	stp.droppedMu.Lock()
 	defer stp.droppedMu.Unlock()
 
@@ -99,7 +107,20 @@ func (stp *SubtreeProcessor) filterTxEra(batches []*TxBatch) {
 			b.validatedHeights = nil
 		}
 
-		if len(stp.droppedTxs) == 0 && stp.allInTxEra(b.validatedHeights) {
+		// one lane position per node, or none
+		if len(b.positions) != len(b.nodes) {
+			b.positions = nil
+		}
+
+		// At shadow before the conversion the cap only counts, which the batch scan does.
+		if capMode == capCount {
+			if over := capView.countOver(b.positions); over > 0 {
+				prometheusRunningCapArrivals.WithLabelValues(capArrivalOverCap, capArrivalCounted).Add(float64(over))
+			}
+		}
+
+		if len(stp.droppedTxs) == 0 && stp.allInTxEra(b.validatedHeights) &&
+			(capMode != capAct || stp.capDroppedCount.Load() == 0 && !capView.anyOver(b.positions)) {
 			continue
 		}
 
@@ -112,6 +133,15 @@ func (stp *SubtreeProcessor) filterTxEra(batches []*TxBatch) {
 			}
 
 			if !stp.admitTxLocked(b.nodes[i].Hash, b.txInpoints[i], height) {
+				continue
+			}
+
+			var position uint64
+			if b.positions != nil {
+				position = b.positions[i]
+			}
+
+			if !stp.capAdmitLocked(capMode, capView, b.nodes[i].Hash, b.txInpoints[i], position) {
 				continue
 			}
 
@@ -209,6 +239,13 @@ func (stp *SubtreeProcessor) RestartDroppedTxs() (finish func(reloaded bool)) {
 	prev := stp.droppedTxs
 	stp.droppedTxs = nil
 	stp.droppedCount.Store(0)
+
+	// The running cap's drops too: the reload skips every capped record and records it again
+	// (RecordReloadCapDrops).
+	prevCap := stp.capDropped
+	stp.capDropped = nil
+	stp.capDroppedCount.Store(0)
+	stp.capPendingLock = 0
 	stp.droppedMu.Unlock()
 
 	return func(reloaded bool) {
@@ -218,6 +255,10 @@ func (stp *SubtreeProcessor) RestartDroppedTxs() (finish func(reloaded bool)) {
 
 		stp.droppedMu.Lock()
 		defer stp.droppedMu.Unlock()
+
+		for hash, d := range prevCap {
+			stp.recordCapDropLocked(hash, d.height, d.locked)
+		}
 
 		// Not through recordDroppedLocked: these drops were counted when they happened.
 		if stp.droppedTxs == nil {

@@ -25,6 +25,13 @@ type UnminedTransaction struct {
 	// asked for it fills it, at utxostore_laneMigration shadow, for block assembly's reload: the
 	// pool keeps it so the lane bitmaps of the subtrees the reload builds hold the tx.
 	LanePosition uint64
+	// Mined and ParentOverCap are set only by block assembly's reload from the lane window, at
+	// utxostore_laneMigration rows and lanes, which judges by the lane rows instead of BlockIDs.
+	// Mined: a row of the reload target's chain takes the record, which is passed on only because
+	// its unmined_since is still set and the reload repairs it. ParentOverCap: a parent whose lane
+	// position the record carries reads unmined and is below its lane's cap grant.
+	Mined         bool
+	ParentOverCap bool
 }
 
 // InconsistentTxRecord is a lightweight record used by the consistency scan.

@@ -7,6 +7,7 @@ import (
 
 	as "github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
@@ -24,8 +25,8 @@ const (
 // a read hand over several batches.
 var laneWindowBatch = 4_096
 
-// laneWindowBins are the bins a reload from the window would read: the ones block assembly's
-// reload reads, with the lane position.
+// laneWindowBins are the bins a reload from the window reads: the ones block assembly's reload
+// reads, with the lane position and the copy of the parents' positions.
 var laneWindowBins = []string{
 	fields.TxID.String(),
 	fields.Fee.String(),
@@ -38,16 +39,19 @@ var laneWindowBins = []string{
 	fields.IsCoinbase.String(),
 	fields.External.String(),
 	fields.Inputs.String(),
+	binBodySkipped,
 	fields.LanePosition.String(),
+	fields.ParentLanePositions.String(),
 }
 
 var _ utxo.LaneWindowReader = (*Store)(nil)
 
-// ReadLaneWindow reads block assembly's restart window for its dry run at utxostore_laneMigration
-// shadow: every record of the set whose last-update time is at or after w.From. It walks the
-// primary index with the last-update time as a filter expression, which the server answers from
-// the index, so only records inside the window are read from storage. A record with no createdAt bin is a pagination record (NotMaster). The inputs of an external record are
-// not fetched; such records are counted in External.
+// ReadLaneWindow reads block assembly's restart window: every record of the set whose last-update
+// time is at or after w.From. It walks the primary index with the last-update time as a filter
+// expression, which the server answers from the index, so only records inside the window are read
+// from storage. A record with no createdAt bin is a pagination record (NotMaster). A record w.Wants
+// comes with its parents, read as the unmined scan reads them: an external record's from its file in
+// the external store, counted in ExternalRead.
 func (s *Store) ReadLaneWindow(ctx context.Context, w utxo.LaneWindow, fn func([]utxo.LaneWindowRecord) error) (utxo.LaneWindowStats, error) {
 	start := time.Now()
 
@@ -73,9 +77,10 @@ func (s *Store) ReadLaneWindow(ctx context.Context, w utxo.LaneWindow, fn func([
 	defer cancel()
 
 	type result struct {
-		batch    []utxo.LaneWindowRecord
-		bytes    uint64
-		external uint64
+		batch        []utxo.LaneWindowRecord
+		bytes        uint64
+		external     uint64
+		externalRead uint64
 	}
 
 	// Read once: a cancelled read returns while its partition queries may still be running.
@@ -142,12 +147,22 @@ func (s *Store) ReadLaneWindow(ctx context.Context, w utxo.LaneWindow, fn func([
 					return
 				}
 
-				rec, n, external := laneWindowRecord(res.Record.Bins)
+				rec, n, external, rErr := s.laneWindowRecord(readCtx, res.Record.Bins, w)
+				if rErr != nil {
+					errs <- rErr
+
+					return
+				}
+
 				cur.batch = append(cur.batch, rec)
 				cur.bytes += n
 
 				if external {
 					cur.external++
+
+					if rec.Tx != nil && rec.Tx.TxInpoints != nil {
+						cur.externalRead++
+					}
 				}
 
 				if len(cur.batch) >= batchSize && !send() {
@@ -192,6 +207,7 @@ func (s *Store) ReadLaneWindow(ctx context.Context, w utxo.LaneWindow, fn func([
 		st.Records += uint64(len(r.batch))
 		st.Bytes += r.bytes
 		st.External += r.external
+		st.ExternalRead += r.externalRead
 
 		if fnErr := fn(r.batch); fnErr != nil {
 			st.Duration = time.Since(start)
@@ -243,8 +259,9 @@ func (s *Store) LaneLastUpdate(_ context.Context, hash chainhash.Hash) (time.Tim
 }
 
 // laneWindowRecord turns one record's bins into a window record, with the bytes of the values read
-// and whether its inputs are in the external store.
-func laneWindowRecord(bins as.BinMap) (utxo.LaneWindowRecord, uint64, bool) {
+// and whether its inputs are in the external store. A master record comes with what the unmined
+// reload reads from it (laneWindowTx).
+func (s *Store) laneWindowRecord(ctx context.Context, bins as.BinMap, w utxo.LaneWindow) (utxo.LaneWindowRecord, uint64, bool, error) {
 	var (
 		rec   utxo.LaneWindowRecord
 		bytes uint64
@@ -270,7 +287,99 @@ func laneWindowRecord(bins as.BinMap) (utxo.LaneWindowRecord, uint64, bool) {
 	rec.Coinbase, _ = bins[fields.IsCoinbase.String()].(bool)
 	external, _ := bins[fields.External.String()].(bool)
 
-	return rec, bytes, external
+	if rec.NotMaster {
+		return rec, bytes, external, nil
+	}
+
+	rec.ParentLanePositions = anyLaneList(bins[fields.ParentLanePositions.String()])
+
+	var err error
+
+	rec.Tx, err = s.laneWindowTx(ctx, &rec, bins, external, w)
+
+	return rec, bytes, external, err
+}
+
+// laneWindowTx is what the unmined reload reads from one master record, as the unmined scan builds it
+// (rawUnminedHandler.buildTx). Its parents are read only when w wants the record and it is neither a
+// conflict loser nor a coinbase; then a record whose parents cannot be read is a Skip record with
+// w.SkipMissingExternal, and an error without it, as in the scan.
+func (s *Store) laneWindowTx(ctx context.Context, rec *utxo.LaneWindowRecord, bins as.BinMap, external bool, w utxo.LaneWindow) (*utxo.UnminedTransaction, error) {
+	unminedSince, _ := bins[fields.UnminedSince.String()].(int)
+	locked, _ := bins[fields.Locked.String()].(bool)
+
+	blockIDs, err := processBlockIDs(bins)
+	if err != nil {
+		return nil, errors.NewProcessingError("[aerospike] invalid block IDs for %s in the restart window", rec.Hash.String(), err)
+	}
+
+	tx := &utxo.UnminedTransaction{
+		Node:         &subtree.Node{Hash: rec.Hash},
+		CreatedAt:    int(rec.CreatedAt),
+		Locked:       locked,
+		UnminedSince: unminedSince,
+		BlockIDs:     blockIDs,
+		LanePosition: rec.LanePosition,
+	}
+
+	if v, ok := bins[fields.Fee.String()]; ok && v != nil {
+		tx.Node.Fee, _ = toUint64(v)
+	}
+
+	if v, ok := bins[fields.SizeInBytes.String()]; ok && v != nil {
+		tx.Node.SizeInBytes, _ = toUint64(v)
+	}
+
+	if rec.Conflicting || rec.Coinbase || (w.Wants != nil && !w.Wants(rec.LanePosition)) {
+		return tx, nil
+	}
+
+	// What the reload loads needs its fee and size, as the scan does.
+	if bins[fields.Fee.String()] == nil || bins[fields.SizeInBytes.String()] == nil {
+		return nil, errors.NewProcessingError("[aerospike] %s in the restart window has no fee or size", rec.Hash.String())
+	}
+
+	skip := func() *utxo.UnminedTransaction {
+		return &utxo.UnminedTransaction{
+			Node:         &subtree.Node{Hash: rec.Hash},
+			Skip:         true,
+			Locked:       locked,
+			UnminedSince: unminedSince,
+			BlockIDs:     blockIDs,
+			LanePosition: rec.LanePosition,
+		}
+	}
+
+	var inpoints subtree.TxInpoints
+
+	switch {
+	case external && bins[fields.Inputs.String()] != nil:
+		// A record trimmed below the checkpoint keeps its parents in the inputs bin.
+		inpoints, err = trimmedTxInpoints(bins)
+	case bodyNotRetained(bins) && w.SkipMissingExternal:
+		s.logger.Warnf("[aerospike][%s] the restart window leaves out an unmined transaction whose record holds no inputs, so its parents cannot be resolved", rec.Hash.String())
+
+		return skip(), nil
+	case bodyNotRetained(bins):
+		err = errors.NewProcessingError("the record holds no inputs, so its parents cannot be resolved")
+	case external:
+		inpoints, err = s.GetTxInpointsFromExternalStore(ctx, rec.Hash)
+		if err != nil && w.SkipMissingExternal && errors.Is(err, errors.ErrNotFound) {
+			s.logger.Errorf("[aerospike][%s] the restart window leaves out an unmined transaction whose record is external but the external store has no file for it: %v", rec.Hash.String(), err)
+
+			return skip(), nil
+		}
+	default:
+		inpoints, err = processInputsToTxInpoints(bins)
+	}
+
+	if err != nil {
+		return nil, errors.NewProcessingError("[aerospike] failed to read the inpoints of %s in the restart window", rec.Hash.String(), err)
+	}
+
+	tx.TxInpoints = &inpoints
+
+	return tx, nil
 }
 
 // laneWindowValueBytes is the size of one decoded bin value: its bytes for a blob or string, eight

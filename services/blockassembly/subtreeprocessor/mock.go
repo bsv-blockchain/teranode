@@ -16,6 +16,7 @@ import (
 	txmap "github.com/bsv-blockchain/go-tx-map"
 	"github.com/bsv-blockchain/teranode/model"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/stretchr/testify/mock"
 )
 
@@ -265,6 +266,9 @@ func (m *MockSubtreeProcessor) NothingToReload() bool { return false }
 func (m *MockSubtreeProcessor) RestartDroppedTxs() func(bool) {
 	return func(bool) {}
 }
+
+// RecordReloadCap implements Interface.RecordReloadCap. A no-op.
+func (m *MockSubtreeProcessor) RecordReloadCap(uint32, *lane.Cap, []chainhash.Hash) {}
 
 // FilterUnminedTxEra implements Interface.FilterUnminedTxEra: admits everything.
 func (m *MockSubtreeProcessor) FilterUnminedTxEra(txs []*utxostore.UnminedTransaction, _ []uint32) []*utxostore.UnminedTransaction {

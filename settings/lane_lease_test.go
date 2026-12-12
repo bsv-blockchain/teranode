@@ -49,6 +49,32 @@ func TestCheckLaneMigrationAcceptsOffAndShadowOnly(t *testing.T) {
 	require.False(t, LaneMigration("").Stamps())
 }
 
+// The running cap must be below the retention at rows and lanes, where it acts; off and shadow refuse
+// nothing.
+func TestCheckLaneCap(t *testing.T) {
+	tests := []struct {
+		step      LaneMigration
+		cap, keep uint32
+		refused   bool
+	}{
+		{LaneMigrationRows, 144, 288, false},
+		{LaneMigrationLanes, 287, 288, false},
+		{LaneMigrationRows, 288, 288, true},
+		{LaneMigrationLanes, 300, 288, true},
+		{LaneMigrationShadow, 300, 288, false},
+		{LaneMigrationOff, 300, 288, false},
+	}
+
+	for _, tt := range tests {
+		s := NewSettings()
+		s.UtxoStore.LaneMigration = tt.step
+		s.UtxoStore.UnminedTxRetention = tt.cap
+		s.GlobalBlockHeightRetention = tt.keep
+
+		require.Equal(t, tt.refused, s.CheckLaneCap() != nil, "%s cap %d retention %d", tt.step, tt.cap, tt.keep)
+	}
+}
+
 // Lane input is strict at rows and lanes, and at shadow only once the conversion has finished, so a
 // node mid-conversion keeps counting what is missing instead of refusing it.
 func TestLaneStrict(t *testing.T) {

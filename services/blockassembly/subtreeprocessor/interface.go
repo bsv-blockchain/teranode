@@ -22,6 +22,7 @@ import (
 	txmap "github.com/bsv-blockchain/go-tx-map"
 	"github.com/bsv-blockchain/teranode/model"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/util/lane"
 )
 
 // Interface defines the contract for subtree processor implementations.
@@ -111,6 +112,11 @@ type Interface interface {
 	// RestartDroppedTxs starts a reload's own record of the transactions kept out; finish
 	// keeps it when the reload succeeded and restores the previous one when it did not.
 	RestartDroppedTxs() (finish func(reloaded bool))
+
+	// RecordReloadCap publishes the running cap a reload judged its records by, read for the block at
+	// tip, and keeps as dropped the transactions it skipped for it, all of them locked. See
+	// running_cap.go.
+	RecordReloadCap(tip uint32, c *lane.Cap, dropped []chainhash.Hash)
 
 	// Start starts the main processing goroutine for the SubtreeProcessor.
 	// This should be called after loading unmined transactions at startup to avoid race conditions.
