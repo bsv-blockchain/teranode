@@ -32,8 +32,9 @@ import (
 // mostly idle: the batch window, a single create connection or a cap of 16 flushes sets the rate,
 // so two Postgres builds that differ only in how they queue on the WAL measure the same. These
 // raise the workers, and in drain mode the batcher's concurrent flushes and the pool with them,
-// until two steps in a row gain under CAPACITY_MIN_GAIN_PCT, or a step errors, or its p99 passes
-// CAPACITY_P99_LIMIT_MS. Every step runs on a freshly created schema with freshly made data.
+// until two steps in a row gain under CAPACITY_MIN_GAIN_PCT, or a step errors, or its p99 blows up:
+// past CAPACITY_P99_LIMIT_MS, or CAPACITY_KNEE_P99_GROWTH times the step before for a gain under
+// CAPACITY_KNEE_GAIN_PCT. Every step runs on a freshly created schema with freshly made data.
 //
 // They run only when UTXOSET_TEST_DSN names a server and UTXOSET_CAPACITY=1, and take tens of
 // minutes. One operation at a time, with a table per operation at the end:
@@ -45,8 +46,9 @@ import (
 // CAPACITY_STEPS_<OPERATION> (for one, such as CAPACITY_STEPS_SPEND_AND_CREATE_DRAIN), whose
 // values are workers, or concurrent flushes in drain mode; CAPACITY_WARMUP_SECONDS (3);
 // CAPACITY_STEP_SECONDS (10); CAPACITY_MIN_GAIN_PCT (5); CAPACITY_FLAT_STEPS (2);
-// CAPACITY_P99_LIMIT_MS (2000); CAPACITY_POOL_MAX (1200, keep it under the server's
-// max_connections); CAPACITY_MAX_ITEMS (3000000 prepared transactions per step);
+// CAPACITY_P99_LIMIT_MS (2000); CAPACITY_KNEE_GAIN_PCT (10); CAPACITY_KNEE_P99_GROWTH (2.5);
+// CAPACITY_POOL_MAX (1200, keep it under the server's max_connections); CAPACITY_MAX_ITEMS
+// (6000000 prepared transactions per step);
 // CAPACITY_DRAIN_BATCH (500); CAPACITY_DRAIN_WORKERS_PER_FLUSH (8);
 // CAPACITY_SET_MINED_BATCH (1024); CAPACITY_GET_POPULATION (200000); and
 // CAPACITY_SERVER_CPU_STAT, the path to the server's cgroup v2 cpu.stat, which adds the
@@ -60,6 +62,8 @@ type capacityConfig struct {
 	minGainPct           float64
 	flatSteps            int
 	p99Limit             time.Duration
+	kneeGainPct          float64
+	kneeP99Growth        float64
 	poolMax              int
 	maxItems             int
 	drainBatch           int
@@ -76,8 +80,10 @@ func loadCapacityConfig() capacityConfig {
 		minGainPct:           capEnvFloat("CAPACITY_MIN_GAIN_PCT", 5),
 		flatSteps:            capEnvInt("CAPACITY_FLAT_STEPS", 2),
 		p99Limit:             time.Duration(capEnvInt("CAPACITY_P99_LIMIT_MS", 2000)) * time.Millisecond,
+		kneeGainPct:          capEnvFloat("CAPACITY_KNEE_GAIN_PCT", 10),
+		kneeP99Growth:        capEnvFloat("CAPACITY_KNEE_P99_GROWTH", 2.5),
 		poolMax:              capEnvInt("CAPACITY_POOL_MAX", 1200),
-		maxItems:             capEnvInt("CAPACITY_MAX_ITEMS", 3_000_000),
+		maxItems:             capEnvInt("CAPACITY_MAX_ITEMS", 6_000_000),
 		drainBatch:           capEnvInt("CAPACITY_DRAIN_BATCH", 500),
 		drainWorkersPerFlush: capEnvInt("CAPACITY_DRAIN_WORKERS_PER_FLUSH", 8),
 		setMinedBatch:        capEnvInt("CAPACITY_SET_MINED_BATCH", 1024),
@@ -382,7 +388,7 @@ const (
 	bucketCPU      = "cpu"        // running: no wait event
 	bucketWALIns   = "wal_insert" // copying its record into the WAL, or waiting for copies to finish
 	bucketWALFlush = "wal_flush"  // waiting for WAL to be written and fsynced, usually its commit
-	bucketLocks    = "locks"      // heavyweight row, transaction or relation locks, or a page lock
+	bucketLocks    = "locks"      // heavyweight row, transaction or relation locks, or a page (buffer) lock
 	bucketReads    = "reads"      // reading a data page from disk
 	bucketClient   = "client"     // waiting on the Go side: idle in transaction or ClientRead
 	bucketOther    = "other"
@@ -407,7 +413,8 @@ func capacityWaitBucket(ev string) string {
 	case strings.Contains(lower, "walwrite"), strings.Contains(lower, "walflush"), strings.Contains(lower, "walsync"),
 		strings.Contains(lower, "walbufmapping"):
 		return bucketWALFlush
-	case typ == "Lock", lower == "buffercontent", lower == "buffermapping", lower == "lockmanager", lower == "lock_manager":
+	case typ == "Lock", typ == "Buffer", typ == "BufferPin",
+		lower == "buffercontent", lower == "buffermapping", lower == "lockmanager", lower == "lock_manager":
 		return bucketLocks
 	case typ == "IO" && strings.HasPrefix(lower, "datafile"):
 		return bucketReads
@@ -701,7 +708,7 @@ func runCapacityOp(b *testing.B, cfg capacityConfig, op capacityOp) string {
 		fmt.Fprintf(os.Stderr, "capacity %s %s: %.0f tx/s p99 %v busy %.0f backends %.0f %s\n",
 			op.name, name, res.TxPerSec, res.P99, res.BusyConns, res.Backends, res.TopWaits)
 
-		if stop, why := capacityShouldStop(results, cfg.minGainPct, cfg.flatSteps, cfg.p99Limit); stop {
+		if stop, why := capacityShouldStop(results, cfg); stop {
 			stopReason, listEnded = why, false
 			break
 		}
@@ -952,10 +959,12 @@ func capacityFillCounters(res *capacityStep, cs *capacitySampler, before, after 
 	res.TopWaits = strings.Join(top, ", ")
 }
 
-// capacityShouldStop is the ramp's stop rule. A step that errors, or whose p99 passes the limit,
-// stops it. So do flat steps in a row that each failed to beat the best step before them by
-// minGainPct; a step slower than the best counts as flat.
-func capacityShouldStop(steps []capacityStep, minGainPct float64, flatSteps int, p99Limit time.Duration) (bool, string) {
+// capacityShouldStop is the ramp's stop rule. A step that errors stops it, and so does one whose
+// p99 blows up: past the limit, or the knee, where the doubled load bought a small gain for a
+// much longer wait, which is a queue growing in front of a saturated resource. So do flat steps
+// in a row that each failed to beat the best step before them by the minimum gain; a step slower
+// than the best counts as flat.
+func capacityShouldStop(steps []capacityStep, cfg capacityConfig) (bool, string) {
 	if len(steps) == 0 {
 		return false, ""
 	}
@@ -966,27 +975,38 @@ func capacityShouldStop(steps []capacityStep, minGainPct float64, flatSteps int,
 		return true, fmt.Sprintf("%d errors at the last step, first: %s", last.Errors, last.FirstErr)
 	}
 
-	if p99Limit > 0 && last.P99 > p99Limit {
-		return true, fmt.Sprintf("p99 %v passed the %v limit", last.P99.Round(time.Millisecond), p99Limit)
+	if cfg.p99Limit > 0 && last.P99 > cfg.p99Limit {
+		return true, fmt.Sprintf("p99 %v passed the %v limit", last.P99.Round(time.Millisecond), cfg.p99Limit)
 	}
 
 	var (
-		best float64
-		flat int
+		best, bestBefore float64
+		flat             int
 	)
 
 	for i, s := range steps {
-		if i > 0 && s.TxPerSec < best*(1+minGainPct/100) {
+		if i > 0 && s.TxPerSec < best*(1+cfg.minGainPct/100) {
 			flat++
 		} else {
 			flat = 0
 		}
 
+		bestBefore = best
 		best = math.Max(best, s.TxPerSec)
 	}
 
-	if flat >= flatSteps {
-		return true, fmt.Sprintf("%d steps in a row gained under %.0f%%", flat, minGainPct)
+	if flat >= cfg.flatSteps {
+		return true, fmt.Sprintf("%d steps in a row gained under %.0f%%", flat, cfg.minGainPct)
+	}
+
+	if len(steps) > 1 && cfg.kneeP99Growth > 0 {
+		prev := steps[len(steps)-2]
+		gain := (last.TxPerSec/bestBefore - 1) * 100
+
+		if prev.P99 > 0 && float64(last.P99) >= cfg.kneeP99Growth*float64(prev.P99) && gain < cfg.kneeGainPct {
+			return true, fmt.Sprintf("p99 blew up: %.1fx the step before for a %.0f%% gain",
+				float64(last.P99)/float64(prev.P99), gain)
+		}
 	}
 
 	return false, ""
@@ -1018,31 +1038,36 @@ var capacityBucketNames = map[string]string{
 	bucketOther:    "other server waits",
 }
 
-// nameCapacityLimit names what ran out at the peak, from the evidence there and at the step after
-// it, which carries more load than the peak for no more throughput: the queue that grew there is
-// where the extra work waited. The checks run in order, and the first that holds names the limit.
+// capacityServerBuckets are the waits inside Postgres that can be a step's limit.
+var capacityServerBuckets = []string{bucketCPU, bucketWALIns, bucketWALFlush, bucketLocks, bucketReads}
+
+// nameCapacityLimit names what ran out at the peak. The client side is ruled out first: a client
+// that cannot keep its connections busy limits the run, and then the run cannot measure the store.
+// Otherwise the limit is the queue inside Postgres that grew between the peak and its neighbour
+// step, the next one when there is one: more load bought no more throughput, so the extra work
+// waited there. Backends waiting on the client are reported but do not name the limit unless they
+// are most of the backends, because a starved client is a symptom of everything else too.
 func nameCapacityLimit(op capacityOp, steps []capacityStep, peak int, listEnded bool, gomaxprocs int) (string, string) {
 	p := steps[peak]
-	n := p
+	evidence := capacityBucketSummary(p)
 
-	if peak+1 < len(steps) {
-		n = steps[peak+1]
+	if p.HostCPUs > 0 && p.HostCores >= 0.75*float64(p.HostCPUs) {
+		evidence += fmt.Sprintf("; the machine was at %.0f of %d CPUs (client %.1f, server %s)",
+			p.HostCores, p.HostCPUs, p.ClientCores, capacityCores(p.ServerCores))
 	}
 
-	if listEnded && peak == len(steps)-1 {
-		return "not reached", "throughput still rose at the last step; add larger steps"
+	if p.ClientCores >= 0.85*float64(gomaxprocs) {
+		return "the Go client (CPU)", fmt.Sprintf("the client used %.1f of its %d cores, so this run cannot measure the store; %s",
+			p.ClientCores, gomaxprocs, evidence)
 	}
 
-	if c := math.Max(p.ClientCores, n.ClientCores); c >= 0.85*float64(gomaxprocs) {
-		return "the Go client (CPU)", fmt.Sprintf("the client used %.1f of its %d cores; this run cannot measure the store", c, gomaxprocs)
-	}
-
-	if n.HostCPUs > 0 && n.HostCores >= 0.9*float64(n.HostCPUs) {
-		return "host CPU", fmt.Sprintf("the machine used %.0f of %d cores (client %.1f); client and server share it", n.HostCores, n.HostCPUs, n.ClientCores)
+	if !op.batched && p.BusyConns < 0.8*float64(p.Workers) {
+		return "the Go client", fmt.Sprintf("only %.0f of %d workers were in a call at a time, so this run cannot measure the store; %s",
+			p.BusyConns, p.Workers, evidence)
 	}
 
 	if op.batched && p.Flushes > 0 && p.BusyConns < 0.5*float64(p.Flushes) {
-		return "the batcher", fmt.Sprintf("only %.0f of %d allowed flushes held a connection", p.BusyConns, p.Flushes)
+		return "the batcher", fmt.Sprintf("only %.0f of %d allowed flushes held a connection; %s", p.BusyConns, p.Flushes, evidence)
 	}
 
 	demand := p.Workers
@@ -1051,48 +1076,63 @@ func nameCapacityLimit(op capacityOp, steps []capacityStep, peak int, listEnded 
 	}
 
 	if p.Pool < demand && p.BusyConns >= 0.95*float64(p.Pool) {
-		return "the connection pool", fmt.Sprintf("%.0f of %d pooled connections busy, %d wanted", p.BusyConns, p.Pool, demand)
+		return "the connection pool", fmt.Sprintf("%.0f of %d pooled connections busy, %d wanted; %s", p.BusyConns, p.Pool, demand, evidence)
 	}
 
-	grew, delta := "", 0.0
+	if p.HostCPUs > 0 && p.HostCores >= 0.9*float64(p.HostCPUs) {
+		return "host CPU", evidence + "; client and server share the machine"
+	}
 
-	for _, k := range capacityBuckets {
-		d := n.Buckets[k]
-		if peak+1 < len(steps) {
-			d -= p.Buckets[k]
+	if listEnded && peak == len(steps)-1 {
+		return "not reached", "throughput still rose at the last step; add larger steps; " + evidence
+	}
+
+	var total float64
+	for _, v := range p.Buckets {
+		total += v
+	}
+
+	if total > 0 && p.Buckets[bucketClient] > 0.5*total {
+		if op.batched {
+			return "the batcher (its Go side)", evidence + "; most backends wait on the Go side of their flush"
 		}
 
-		if d > delta {
-			grew, delta = k, d
+		return "the Go client", evidence + "; most backends wait on the client, so this run cannot measure the store"
+	}
+
+	grew, delta, against := "", 0.0, ""
+
+	if peak+1 < len(steps) || peak > 0 {
+		other, sign := peak+1, 1.0
+		against = "the next step added"
+
+		if peak+1 >= len(steps) {
+			other, sign, against = peak-1, -1.0, "the peak added over the step before it"
+		}
+
+		for _, k := range capacityServerBuckets {
+			if d := sign * (steps[other].Buckets[k] - p.Buckets[k]); d > delta {
+				grew, delta = k, d
+			}
 		}
 	}
 
-	if grew == "" {
-		for _, k := range capacityBuckets {
+	if grew != "" {
+		evidence += fmt.Sprintf("; %s %.0f backends to %s", against, delta, grew)
+	} else {
+		for _, k := range capacityServerBuckets {
 			if p.Buckets[k] > delta {
 				grew, delta = k, p.Buckets[k]
 			}
 		}
 	}
 
-	evidence := capacityBucketSummary(p)
-	if peak+1 < len(steps) && grew != "" {
-		evidence += fmt.Sprintf("; the next step added %.0f backends to %s", delta, grew)
+	if grew == "" {
+		return "unknown", "no backend was seen waiting inside Postgres; " + evidence
 	}
 
-	switch grew {
-	case "":
-		return "unknown", "no backend was sampled; check that the sampler can read pg_stat_activity"
-	case bucketClient:
-		if op.batched {
-			return "the batcher (its Go side)", evidence
-		}
-
-		return "the Go client", evidence + "; Postgres waits on the client, so this run cannot measure the store"
-	case bucketCPU:
-		if p.ServerCores >= 0 {
-			evidence += fmt.Sprintf("; the server used %.1f cores", p.ServerCores)
-		}
+	if grew == bucketCPU && p.ServerCores >= 0 {
+		evidence += fmt.Sprintf("; the server used %.1f cores", p.ServerCores)
 	}
 
 	return capacityBucketNames[grew], evidence
@@ -1195,9 +1235,12 @@ func TestCapacityShouldStop(t *testing.T) {
 		{"flat then rising again", rates(100, 200, 204, 300), false},
 		{"errors", append(rates(100), capacityStep{TxPerSec: 300, Errors: 1}), true},
 		{"p99 past the limit", append(rates(100), capacityStep{TxPerSec: 300, P99: 3 * time.Second}), true},
+		{"p99 knee", []capacityStep{{TxPerSec: 100, P99: 10 * time.Millisecond}, {TxPerSec: 106, P99: 30 * time.Millisecond}}, true},
+		{"p99 rises with a real gain", []capacityStep{{TxPerSec: 100, P99: 10 * time.Millisecond}, {TxPerSec: 150, P99: 30 * time.Millisecond}}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			stop, why := capacityShouldStop(tc.steps, 5, 2, 2*time.Second)
+			cfg := capacityConfig{minGainPct: 5, flatSteps: 2, p99Limit: 2 * time.Second, kneeGainPct: 10, kneeP99Growth: 2.5}
+			stop, why := capacityShouldStop(tc.steps, cfg)
 			require.Equal(t, tc.stop, stop, why)
 		})
 	}
@@ -1218,6 +1261,8 @@ func TestCapacityWaitBucket(t *testing.T) {
 		"Lock/transactionid":         bucketLocks,
 		"Lock/tuple":                 bucketLocks,
 		"LWLock/BufferContent":       bucketLocks,
+		"Buffer/BufferExclusive":     bucketLocks,
+		"Buffer/BufferShared":        bucketLocks,
 		"IO/DataFileRead":            bucketReads,
 		"IPC/ProcArrayGroupUpdate":   bucketOther,
 	} {
@@ -1239,6 +1284,9 @@ func TestNameCapacityLimit(t *testing.T) {
 	clientBound := step(64, 5000, map[string]float64{bucketCPU: 5})
 	clientBound.ClientCores = 7.5
 
+	idleWorkers := step(512, 165000, map[string]float64{bucketCPU: 18, bucketClient: 49})
+	idleWorkers.BusyConns = 363
+
 	unusedFlushes := step(512, 9000, map[string]float64{bucketWALFlush: 10})
 	unusedFlushes.Flushes, unusedFlushes.BusyConns = 64, 12
 
@@ -1258,10 +1306,15 @@ func TestNameCapacityLimit(t *testing.T) {
 			step(64, 15000, map[string]float64{bucketCPU: 40, bucketWALFlush: 10}),
 			step(128, 15100, map[string]float64{bucketCPU: 100, bucketWALFlush: 12}),
 		}, 0, false, "Postgres CPU"},
-		{"client waits grow", single, []capacityStep{
+		{"most backends wait on the client", single, []capacityStep{
 			step(64, 5000, map[string]float64{bucketCPU: 5, bucketClient: 20}),
 			step(128, 5100, map[string]float64{bucketCPU: 6, bucketClient: 90}),
 		}, 0, false, "the Go client"},
+		{"client waits grow beside a page-lock queue", single, []capacityStep{
+			step(512, 27000, map[string]float64{bucketCPU: 53, bucketLocks: 120, bucketClient: 140}),
+			step(1024, 29000, map[string]float64{bucketCPU: 77, bucketLocks: 570, bucketClient: 180}),
+		}, 1, false, "row or page locks"},
+		{"workers idle between calls", single, []capacityStep{idleWorkers}, 0, false, "the Go client"},
 		{"ramp never flattened", single, []capacityStep{
 			step(64, 5000, map[string]float64{bucketCPU: 5}),
 			step(128, 9000, map[string]float64{bucketCPU: 9}),
