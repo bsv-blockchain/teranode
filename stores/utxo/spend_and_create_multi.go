@@ -222,8 +222,10 @@ type SpendAndCreateMultiStore interface {
 // records, then their spends, then the finish. There a record that exists may not
 // have made its spends yet. Readers take an unfinished record as missing, and a
 // later combined SpendAndCreate of its transaction finishes it once that call's
-// own spends have landed. A record refused a spend stays unfinished, and the
-// fallback settles it as conflicting.
+// own spends have landed. A record whose spend met a double spend is settled as
+// conflicting by the fallback. One refused for every writer (RefusedForEveryWriter:
+// a frozen or mismatched input, or an immature coinbase in a block) is released by
+// the validator. A record no later write reaches stays unfinished.
 func DefaultSpendAndCreateMulti(ctx context.Context, s SpendAndCreateMultiStore, widths SpendAndCreateMultiWidths, txs []*bt.Tx,
 	blockHeight uint32, opts ...CreateOption) ([]SpendAndCreateMultiResult, error) {
 	list, err := PrepareSpendAndCreateMulti(txs, opts...)
