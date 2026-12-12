@@ -1709,6 +1709,36 @@ func TestTwoValidatorsConvergeOnOneLanePosition(t *testing.T) {
 			{Spend: spends[1], From: pod9, To: second},
 		}))
 		require.Equal(t, [2]uint64{first, second}, slots(t, p1, p2))
+
+		// A spend addressed by outpoint alone carries no output hash, so its rewrite is matched by
+		// the spender. Another spender's rewrite of the same slot still writes nothing.
+		byOutpoint, err := utxo.GetSpendsOutpointOnly(child)
+		require.NoError(t, err)
+
+		strangers, err := utxo.GetSpendsOutpointOnly(laneChild(t, p2, uint32(batch+1))) //nolint:gosec // a small test batch size
+		require.NoError(t, err)
+
+		strangers[0].TxID, strangers[0].Vout = byOutpoint[0].TxID, byOutpoint[0].Vout
+
+		require.NoError(t, store.RewriteSlotLanePositions(ctx, []utxo.SlotLaneRewrite{
+			{Spend: byOutpoint[1], From: second, To: first},
+			{Spend: strangers[0], From: first, To: pod9},
+		}))
+		require.Equal(t, [2]uint64{first, first}, slots(t, p1, p2))
+
+		// An output nobody spent holds a shorter entry, and another input of the same spender is
+		// another entry: each rewrite is skipped, not failed, and writes nothing.
+		unspent, err := utxo.GetSpendsOutpointOnly(laneChild(t, p2, uint32(batch))) //nolint:gosec // a small test batch size
+		require.NoError(t, err)
+
+		otherInput := *byOutpoint[1]
+		otherInput.TxID, otherInput.Vout = byOutpoint[0].TxID, byOutpoint[0].Vout
+
+		require.NoError(t, store.RewriteSlotLanePositions(ctx, []utxo.SlotLaneRewrite{
+			{Spend: unspent[0], From: second, To: first},
+			{Spend: &otherInput, From: first, To: pod9},
+		}))
+		require.Equal(t, [2]uint64{first, first}, slots(t, p1, p2))
 	})
 
 	// Two validators running at once, with their own positions, leave every slot at the record's
@@ -1767,7 +1797,7 @@ func TestTwoValidatorsConvergeOnOneLanePosition(t *testing.T) {
 		done := make(chan error, 1)
 
 		go func() {
-			_, _, err := utxo.SequentialSpendAndCreate(ctx, logger, s, child, 101, utxo.WithProposedLanePosition(position))
+			_, _, err := utxo.SequentialSpendAndCreate(ctx, logger, s, child, 101, false, utxo.WithProposedLanePosition(position))
 			done <- err
 		}()
 
@@ -1798,11 +1828,11 @@ func TestTwoValidatorsConvergeOnOneLanePosition(t *testing.T) {
 		t.Run(fmt.Sprintf("a retry after a timed-out create, committed %v", committed), func(t *testing.T) {
 			p1, p2, child := laneRaceParents(t, ctx, store, map[bool]uint32{false: 304, true: 306}[committed], batch)
 
-			_, _, err := utxo.SequentialSpendAndCreate(ctx, logger, &timedOutCreateStore{Store: store, commit: committed}, child, 101,
+			_, _, err := utxo.SequentialSpendAndCreate(ctx, logger, &timedOutCreateStore{Store: store, commit: committed}, child, 101, false,
 				utxo.WithProposedLanePosition(pod3))
 			require.ErrorIs(t, err, context.DeadlineExceeded)
 
-			_, _, err = utxo.SequentialSpendAndCreate(ctx, logger, store, child, 101, utxo.WithProposedLanePosition(pod9))
+			_, _, err = utxo.SequentialSpendAndCreate(ctx, logger, store, child, 101, false, utxo.WithProposedLanePosition(pod9))
 			if committed {
 				require.ErrorIs(t, err, errors.ErrTxExists)
 			} else {
@@ -1813,6 +1843,37 @@ func TestTwoValidatorsConvergeOnOneLanePosition(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, pod3, md.LanePosition)
 			require.Equal(t, [2]uint64{pod3, pod3}, slots(t, p1, p2))
+		})
+	}
+
+	// A create-first retry writes its record before its spends, so the record's position wins and
+	// the slots the spend-first attempt wrote follow it, also when the retry spends by outpoint alone.
+	for i, outpointOnly := range []bool{false, true} {
+		t.Run(fmt.Sprintf("a create-first retry after a spend-first attempt that died before its create, by outpoint %v", outpointOnly), func(t *testing.T) {
+			p1, p2, child := laneRaceParents(t, ctx, store, uint32(308+2*i), batch) //nolint:gosec // a small index
+
+			_, _, err := utxo.SequentialSpendAndCreate(ctx, logger, &timedOutCreateStore{Store: store}, child, 101, false,
+				utxo.WithProposedLanePosition(pod3))
+			require.ErrorIs(t, err, context.DeadlineExceeded)
+			require.Equal(t, [2]uint64{pod3, pod3}, slots(t, p1, p2))
+
+			opts := []utxo.CreateOption{utxo.WithProposedLanePosition(pod9)}
+
+			if outpointOnly {
+				child, err = bt.NewTxFromBytes(child.Bytes())
+				require.NoError(t, err)
+				require.False(t, child.IsExtended())
+
+				opts = append(opts, utxo.WithSkipUTXOHashCheck(true), utxo.WithSkipExtendedInputs(true))
+			}
+
+			_, _, err = utxo.SequentialSpendAndCreate(ctx, logger, store, child, 101, true, opts...)
+			require.NoError(t, err)
+
+			md, err := store.Get(ctx, child.TxIDChainHash(), fields.LanePosition)
+			require.NoError(t, err)
+			require.Equal(t, pod9, md.LanePosition)
+			require.Equal(t, [2]uint64{pod9, pod9}, slots(t, p1, p2), "every slot names the record's position")
 		})
 	}
 
@@ -2010,7 +2071,7 @@ func killedPodRepairs(t *testing.T, ctx context.Context, logger ulogger.Logger, 
 				if kill.spendsOnly {
 					_, err = store.SpendInputsWithLanePosition(ctx, r.child, 101, pod3, 0)
 				} else {
-					_, _, err = utxo.SequentialSpendAndCreate(ctx, logger, &killedStore{Store: store, moves: kill.moves, settles: kill.settles}, r.child, 101,
+					_, _, err = utxo.SequentialSpendAndCreate(ctx, logger, &killedStore{Store: store, moves: kill.moves, settles: kill.settles}, r.child, 101, false,
 						utxo.WithProposedLanePosition(pod3))
 				}
 
@@ -2050,7 +2111,7 @@ func killedPodRepairs(t *testing.T, ctx context.Context, logger ulogger.Logger, 
 
 		_, err := store.SpendInputsWithLanePosition(ctx, r.child, 101, pod9, 1, 2)
 		require.NoError(t, err)
-		_, _, err = utxo.SequentialSpendAndCreate(ctx, logger, &killedStore{Store: store}, r.child, 101, utxo.WithProposedLanePosition(pod3))
+		_, _, err = utxo.SequentialSpendAndCreate(ctx, logger, &killedStore{Store: store}, r.child, 101, false, utxo.WithProposedLanePosition(pod3))
 		require.NoError(t, err)
 
 		v, ok := recordBin(t, client, store, r.parents[2], 0, fields.Utxos)
@@ -2080,7 +2141,7 @@ func killedPodRepairs(t *testing.T, ctx context.Context, logger ulogger.Logger, 
 
 		_, err := store.SpendInputsWithLanePosition(ctx, r.child, 101, pod9, 1, 2)
 		require.NoError(t, err)
-		_, _, err = utxo.SequentialSpendAndCreate(ctx, logger, &killedStore{Store: store}, r.child, 101, utxo.WithProposedLanePosition(pod3))
+		_, _, err = utxo.SequentialSpendAndCreate(ctx, logger, &killedStore{Store: store}, r.child, 101, false, utxo.WithProposedLanePosition(pod3))
 		require.NoError(t, err)
 
 		require.NoError(t, store.SettleSlotLaneMoves(ctx, r.child.TxIDChainHash(), pod9, []uint32{1, 2}))
@@ -2097,7 +2158,7 @@ func killedPodRepairs(t *testing.T, ctx context.Context, logger ulogger.Logger, 
 
 		_, err := store.SpendInputsWithLanePosition(ctx, r.child, 101, pod9, 1, 2)
 		require.NoError(t, err)
-		_, _, err = utxo.SequentialSpendAndCreate(ctx, logger, &killedStore{Store: store}, r.child, 101, utxo.WithProposedLanePosition(pod3))
+		_, _, err = utxo.SequentialSpendAndCreate(ctx, logger, &killedStore{Store: store}, r.child, 101, false, utxo.WithProposedLanePosition(pod3))
 		require.NoError(t, err)
 
 		v, ok := recordBin(t, client, store, r.parents[2], 0, fields.Utxos)
@@ -2118,7 +2179,7 @@ func killedPodRepairs(t *testing.T, ctx context.Context, logger ulogger.Logger, 
 
 		_, err := store.SpendInputsWithLanePosition(ctx, r.child, 101, pod9, 1, 2)
 		require.NoError(t, err)
-		_, _, err = utxo.SequentialSpendAndCreate(ctx, logger, &killedStore{Store: store}, r.child, 101, utxo.WithProposedLanePosition(pod3))
+		_, _, err = utxo.SequentialSpendAndCreate(ctx, logger, &killedStore{Store: store}, r.child, 101, false, utxo.WithProposedLanePosition(pod3))
 		require.NoError(t, err)
 
 		v, ok := recordBin(t, client, store, r.parents[2], 0, fields.Utxos)

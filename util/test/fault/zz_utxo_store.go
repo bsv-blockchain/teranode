@@ -67,6 +67,32 @@ func (w *UTXOStore) BeginConflictIntent(p0 context.Context, p1 utxo.ConflictInte
 	return r0
 }
 
+func (w *UTXOStore) BeginCreateFirstRollback(p0 context.Context, p1 *chainhash.Hash, p2 []byte) (r0 bool, r1 error) {
+	c := w.plan.enter(p0, StoreUTXO, "BeginCreateFirstRollback", true, p1, p2)
+	if err := c.before(); err != nil {
+		r1 = c.after(err)
+		return r0, r1
+	}
+
+	r0, r1 = w.inner.BeginCreateFirstRollback(p0, p1, p2)
+	r1 = c.after(r1)
+
+	return r0, r1
+}
+
+func (w *UTXOStore) ClearCreateFirstHold(p0 context.Context, p1 *chainhash.Hash, p2 bool) (r0 bool, r1 error) {
+	c := w.plan.enter(p0, StoreUTXO, "ClearCreateFirstHold", true, p1, p2)
+	if err := c.before(); err != nil {
+		r1 = c.after(err)
+		return r0, r1
+	}
+
+	r0, r1 = w.inner.ClearCreateFirstHold(p0, p1, p2)
+	r1 = c.after(r1)
+
+	return r0, r1
+}
+
 func (w *UTXOStore) Close(p0 context.Context) (r0 error) {
 	c := w.plan.enter(p0, StoreUTXO, "Close", true)
 	if err := c.before(); err != nil {
@@ -127,6 +153,32 @@ func (w *UTXOStore) DeleteComplete(p0 context.Context, p1 *chainhash.Hash) (r0 e
 	}
 
 	r0 = w.inner.DeleteComplete(p0, p1)
+	r0 = c.after(r0)
+
+	return r0
+}
+
+func (w *UTXOStore) EndCreateFirstRollback(p0 context.Context, p1 *chainhash.Hash, p2 []byte) (r0 error) {
+	c := w.plan.enter(p0, StoreUTXO, "EndCreateFirstRollback", true, p1, p2)
+	if err := c.before(); err != nil {
+		r0 = c.after(err)
+		return r0
+	}
+
+	r0 = w.inner.EndCreateFirstRollback(p0, p1, p2)
+	r0 = c.after(r0)
+
+	return r0
+}
+
+func (w *UTXOStore) FinalizeTransaction(p0 context.Context, p1 *bt.Tx, p2 []byte, p3 []byte) (r0 error) {
+	c := w.plan.enter(p0, StoreUTXO, "FinalizeTransaction", true, p1, p2, p3)
+	if err := c.before(); err != nil {
+		r0 = c.after(err)
+		return r0
+	}
+
+	r0 = w.inner.FinalizeTransaction(p0, p1, p2, p3)
 	r0 = c.after(r0)
 
 	return r0
@@ -396,6 +448,19 @@ func (w *UTXOStore) QueryOldUnminedTransactions(p0 context.Context, p1 uint32) (
 	return r0, r1
 }
 
+func (w *UTXOStore) QueryStaleCreatingTxs(p0 context.Context, p1 uint32, p2 int) (r0 []chainhash.Hash, r1 error) {
+	c := w.plan.enter(p0, StoreUTXO, "QueryStaleCreatingTxs", true, p1, p2)
+	if err := c.before(); err != nil {
+		r1 = c.after(err)
+		return r0, r1
+	}
+
+	r0, r1 = w.inner.QueryStaleCreatingTxs(p0, p1, p2)
+	r1 = c.after(r1)
+
+	return r0, r1
+}
+
 func (w *UTXOStore) ReAssignUTXO(p0 context.Context, p1 *utxo.Spend, p2 *utxo.Spend, p3 *settings.Settings) (r0 error) {
 	c := w.plan.enter(p0, StoreUTXO, "ReAssignUTXO", true, p1, p2, p3)
 	if err := c.before(); err != nil {
@@ -417,6 +482,32 @@ func (w *UTXOStore) ReleaseConflictLocks(p0 context.Context, p1 chainhash.Hash, 
 	}
 
 	r0 = w.inner.ReleaseConflictLocks(p0, p1, p2)
+	r0 = c.after(r0)
+
+	return r0
+}
+
+func (w *UTXOStore) ReleaseRollbackHold(p0 context.Context, p1 *chainhash.Hash, p2 []byte) (r0 error) {
+	c := w.plan.enter(p0, StoreUTXO, "ReleaseRollbackHold", true, p1, p2)
+	if err := c.before(); err != nil {
+		r0 = c.after(err)
+		return r0
+	}
+
+	r0 = w.inner.ReleaseRollbackHold(p0, p1, p2)
+	r0 = c.after(r0)
+
+	return r0
+}
+
+func (w *UTXOStore) ReleaseSpendLease(p0 context.Context, p1 *chainhash.Hash, p2 []byte, p3 []byte) (r0 error) {
+	c := w.plan.enter(p0, StoreUTXO, "ReleaseSpendLease", true, p1, p2, p3)
+	if err := c.before(); err != nil {
+		r0 = c.after(err)
+		return r0
+	}
+
+	r0 = w.inner.ReleaseSpendLease(p0, p1, p2, p3)
 	r0 = c.after(r0)
 
 	return r0
@@ -604,6 +695,19 @@ func (w *UTXOStore) SpendAndCreateMulti(p0 context.Context, p1 []*bt.Tx, p2 uint
 	return r0, r1
 }
 
+func (w *UTXOStore) SpendLeasesLive(p0 context.Context, p1 *chainhash.Hash, p2 []byte) (r0 bool, r1 error) {
+	c := w.plan.enter(p0, StoreUTXO, "SpendLeasesLive", true, p1, p2)
+	if err := c.before(); err != nil {
+		r1 = c.after(err)
+		return r0, r1
+	}
+
+	r0, r1 = w.inner.SpendLeasesLive(p0, p1, p2)
+	r1 = c.after(r1)
+
+	return r0, r1
+}
+
 func (w *UTXOStore) SpendsMadeBy(p0 context.Context, p1 chainhash.Hash) (r0 []*utxo.Spend, r1 error) {
 	c := w.plan.enter(p0, StoreUTXO, "SpendsMadeBy", true, p1)
 	if err := c.before(); err != nil {
@@ -627,6 +731,16 @@ func (w *UTXOStore) Stamper() (r0 pruner.Stamper) {
 	return r0
 }
 
+func (w *UTXOStore) SupportsCreateFirst() (r0 bool) {
+	c := w.plan.enter(nil, StoreUTXO, "SupportsCreateFirst", false)
+	_ = c.before()
+
+	r0 = w.inner.SupportsCreateFirst()
+	c.after(nil)
+
+	return r0
+}
+
 func (w *UTXOStore) SupportsOutpointOnlySpend() (r0 bool) {
 	c := w.plan.enter(nil, StoreUTXO, "SupportsOutpointOnlySpend", false)
 	_ = c.before()
@@ -635,6 +749,32 @@ func (w *UTXOStore) SupportsOutpointOnlySpend() (r0 bool) {
 	c.after(nil)
 
 	return r0
+}
+
+func (w *UTXOStore) TakeRollbackHold(p0 context.Context, p1 *chainhash.Hash, p2 []byte) (r0 bool, r1 error) {
+	c := w.plan.enter(p0, StoreUTXO, "TakeRollbackHold", true, p1, p2)
+	if err := c.before(); err != nil {
+		r1 = c.after(err)
+		return r0, r1
+	}
+
+	r0, r1 = w.inner.TakeRollbackHold(p0, p1, p2)
+	r1 = c.after(r1)
+
+	return r0, r1
+}
+
+func (w *UTXOStore) TakeSpendLease(p0 context.Context, p1 *chainhash.Hash, p2 []byte) (r0 []byte, r1 bool, r2 error) {
+	c := w.plan.enter(p0, StoreUTXO, "TakeSpendLease", true, p1, p2)
+	if err := c.before(); err != nil {
+		r2 = c.after(err)
+		return r0, r1, r2
+	}
+
+	r0, r1, r2 = w.inner.TakeSpendLease(p0, p1, p2)
+	r2 = c.after(r2)
+
+	return r0, r1, r2
 }
 
 func (w *UTXOStore) UnFreezeUTXOs(p0 context.Context, p1 []*utxo.Spend, p2 *settings.Settings) (r0 error) {

@@ -105,7 +105,7 @@ func (s *laneRecordingMultiStore) BatchDecorate(context.Context, []*UnresolvedMe
 
 // groupedLaneRecordingMultiStore is laneRecordingMultiStore for a store that spends a wave in one
 // SpendMulti call. It keeps the transactions of each call, and fails a spend-only call made outside
-// one.
+// one, except the completing call of a transaction whose create found a record.
 type groupedLaneRecordingMultiStore struct {
 	*laneRecordingMultiStore
 	t       *testing.T
@@ -116,7 +116,10 @@ type groupedLaneRecordingMultiStore struct {
 func (s *groupedLaneRecordingMultiStore) SpendAndCreate(ctx context.Context, tx *bt.Tx, height uint32, opts ...CreateOption) (*meta.Data, []*Spend, error) {
 	o, err := ParseCreateOptions(opts...)
 	require.NoError(s.t, err)
-	require.False(s.t, o.SpendOnly, "a grouped store's second wave makes no spend-only call of its own")
+	if o.SpendOnly {
+		require.True(s.t, s.existing[*tx.TxIDChainHash()], "a grouped store's second wave makes a spend-only call of its own only for a record that existed")
+		require.True(s.t, o.CompleteCreating, "the spend-only call of a record that existed completes a tentative one")
+	}
 
 	return s.laneRecordingMultiStore.SpendAndCreate(ctx, tx, height, opts...)
 }
@@ -146,8 +149,8 @@ func (s *groupedLaneRecordingMultiStore) SpendMulti(ctx context.Context, txs []*
 }
 
 // Children of an in-list parent spend in the second wave, naming the position the first wave wrote,
-// in one call on a store that spends many at once. A cancel while the list reads an existing
-// record's position back stops the second wave before any spend.
+// in one call on a store that spends many at once; a record that existed keeps its own call there.
+// A cancel while the list reads an existing record's position back stops the second wave before any spend.
 func TestBelowCheckpointListSpendsNameTheCreatedPosition(t *testing.T) {
 	for _, cancelled := range []bool{false, true} {
 		for _, grouped := range []bool{false, true} {
@@ -209,7 +212,7 @@ func TestBelowCheckpointListSpendsNameTheCreatedPosition(t *testing.T) {
 				}, recording.spendLane, "only the children of the in-list parent spend in the second wave")
 
 				if grouped {
-					require.Equal(t, [][]chainhash.Hash{{*child.TxIDChainHash(), *existed.TxIDChainHash()}}, groupedStore.calls)
+					require.Equal(t, [][]chainhash.Hash{{*child.TxIDChainHash()}}, groupedStore.calls)
 				}
 			})
 		}
@@ -269,6 +272,9 @@ type listLaneFakeStore struct {
 	unreadable   bool
 	// cannotSay makes every spend answer none the way a route or server that cannot report does.
 	cannotSay bool
+	// createFirst makes the store report create-first ordering, where a transaction with no
+	// parent in the list is written before its spends can answer its parents' positions.
+	createFirst bool
 
 	mu        sync.Mutex
 	created   map[chainhash.Hash]*CreateOptions
@@ -341,6 +347,8 @@ func (s *listLaneFakeStore) SpendAndCreate(_ context.Context, tx *bt.Tx, _ uint3
 }
 
 func (s *listLaneFakeStore) LanePositionsOn() bool { return true }
+
+func (s *listLaneFakeStore) CreateFirstOrder() bool { return s.createFirst }
 
 func (s *listLaneFakeStore) TakeListLanePositions(_ context.Context, list *SpendAndCreateMultiList) ([]uint64, error) {
 	return s.take[:len(list.TxIDs)], nil
@@ -626,6 +634,51 @@ func TestBelowCheckpointListReconcilesAStoredChildsCopy(t *testing.T) {
 	}
 }
 
+// A create-first store writes a transaction with no parent in the list before its inputs are
+// spent, so the create carries no copy of its parents' positions and settle writes it from the
+// spends' answers. A spend-first store builds that copy in the create itself, so settle leaves it.
+func TestBelowCheckpointListCopiesAnOutsideParentUnderCreateFirst(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		createFirst bool
+		wantRepair  bool
+	}{
+		{name: "create-first writes the copy settle could not put in the create", createFirst: true, wantRepair: true},
+		{name: "spend-first already wrote it in the create", createFirst: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			outside := outsideOutpoint(1)
+			root := multiTx(t, 1, 2, outside)
+			child := multiTx(t, 2, 1, outOf(root, 0))
+
+			taken := []uint64{lane.Pack(4, 1), lane.Pack(4, 2)}
+			real := map[chainhash.Hash]uint64{outside.TxID: lane.Pack(2, 77)}
+
+			store := newListLaneFakeStore(taken, real)
+			store.createFirst = tc.createFirst
+
+			results, err := DefaultSpendAndCreateMulti(context.Background(), store, UniformSpendAndCreateMultiWidths(2),
+				[]*bt.Tx{root, child}, 100, WithBelowCheckpoint())
+			require.NoError(t, err)
+			require.Equal(t, MultiTxCreated, results[0].Status)
+
+			require.Nil(t, store.created[*root.TxIDChainHash()].ParentLanePositions,
+				"a transaction whose only parent is outside the list has no copy at create")
+
+			if !tc.wantRepair {
+				require.Empty(t, store.repairs, "the create already carries the copy its spends would answer")
+				return
+			}
+
+			require.Equal(t, map[chainhash.Hash][]uint64{*root.TxIDChainHash(): {lane.Pack(2, 77)}}, store.repairs,
+				"settle writes the copy the create could not")
+			require.Equal(t, taken[0], store.own[*root.TxIDChainHash()],
+				"the repair is fenced on the position the record was created with")
+			require.Nil(t, store.held[*root.TxIDChainHash()], "it held no copy before")
+		})
+	}
+}
+
 // strictGroupedMultiStore is groupedLaneRecordingMultiStore under strict lane input: each read of
 // lane positions answers the next of reads, the last one again once they run out.
 type strictGroupedMultiStore struct {
@@ -724,6 +777,120 @@ func TestOutpointOnlySpendReady(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.want, OutpointOnlySpendReady(tc.store))
+		})
+	}
+}
+
+// tentativeMultiStore holds the tentative record of a create-first attempt at each txid in
+// tentative. A spend of an output of one is refused until that record's own completing call ran.
+type tentativeMultiStore struct {
+	mu        sync.Mutex
+	existing  map[chainhash.Hash]bool
+	tentative map[chainhash.Hash]bool
+	refused   int
+
+	// held is the txid whose completing call waits for the first refusal, so a child that is
+	// tentative too is refused in the same pass.
+	held    chainhash.Hash
+	refusal chan struct{}
+	once    sync.Once
+}
+
+func (s *tentativeMultiStore) spend(tx *bt.Tx, complete bool) error {
+	txid := *tx.TxIDChainHash()
+
+	if complete && txid == s.held {
+		select {
+		case <-s.refusal:
+		case <-time.After(5 * time.Second):
+		}
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	for _, in := range tx.Inputs {
+		if s.tentative[*in.PreviousTxIDChainHash()] {
+			s.refused++
+			s.once.Do(func() { close(s.refusal) })
+
+			return errors.NewTxCreatingError("parent %s is creating", in.PreviousTxIDChainHash())
+		}
+	}
+
+	if complete {
+		delete(s.tentative, txid)
+	}
+
+	return nil
+}
+
+func (s *tentativeMultiStore) SpendAndCreate(_ context.Context, tx *bt.Tx, _ uint32, opts ...CreateOption) (*meta.Data, []*Spend, error) {
+	o, err := ParseCreateOptions(opts...)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	switch {
+	case o.SpendOnly:
+		return nil, nil, s.spend(tx, o.CompleteCreating)
+	case s.existing[*tx.TxIDChainHash()]:
+		return nil, nil, errors.NewTxExistsError("exists")
+	case o.CreateOnly:
+		return &meta.Data{}, nil, nil
+	default:
+		return &meta.Data{}, nil, s.spend(tx, false)
+	}
+}
+
+type groupedTentativeMultiStore struct {
+	*tentativeMultiStore
+}
+
+func (s *groupedTentativeMultiStore) SpendMulti(_ context.Context, txs []*bt.Tx, _ uint32, _ []uint64, _ ...CreateOption) []SpendMultiResult {
+	results := make([]SpendMultiResult, len(txs))
+	for k, tx := range txs {
+		results[k] = SpendMultiResult{Err: s.spend(tx, false)}
+	}
+
+	return results
+}
+
+// A tentative record in a list is completed before any transaction of the list spends its outputs,
+// also when its parent in the list is tentative too. Otherwise the block fails on ErrTxCreating.
+func TestBelowCheckpointListCompletesTentativeRecordsBeforeTheirChildrenSpend(t *testing.T) {
+	for _, grouped := range []bool{false, true} {
+		name := map[bool]string{false: "one call per transaction", true: "one grouped call"}[grouped]
+
+		t.Run(name, func(t *testing.T) {
+			root := multiTx(t, 1, 1, outsideOutpoint(1))
+			parent := multiTx(t, 2, 1, outOf(root, 0))
+			child := multiTx(t, 3, 1, outOf(parent, 0))
+			grandchild := multiTx(t, 4, 1, outOf(child, 0))
+
+			tentative := &tentativeMultiStore{
+				existing:  map[chainhash.Hash]bool{*parent.TxIDChainHash(): true, *child.TxIDChainHash(): true},
+				tentative: map[chainhash.Hash]bool{*parent.TxIDChainHash(): true, *child.TxIDChainHash(): true},
+				held:      *parent.TxIDChainHash(),
+				refusal:   make(chan struct{}),
+			}
+
+			var store SpendAndCreateMultiStore = tentative
+			if grouped {
+				store = &groupedTentativeMultiStore{tentativeMultiStore: tentative}
+			}
+
+			results, err := DefaultSpendAndCreateMulti(context.Background(), store, UniformSpendAndCreateMultiWidths(2),
+				[]*bt.Tx{root, parent, child, grandchild}, 100, WithBelowCheckpoint())
+			require.NoError(t, err)
+
+			for i, want := range []SpendAndCreateMultiStatus{MultiTxCreated, MultiTxExisted, MultiTxExisted, MultiTxCreated} {
+				require.Equal(t, want, results[i].Status, "transaction %d: %v", i, results[i].Err)
+				require.NoError(t, results[i].Err, "transaction %d", i)
+			}
+
+			require.Empty(t, tentative.tentative, "both tentative records are completed")
+			require.Equal(t, 1, tentative.refused, "only the tentative child is refused, once, while its parent is completed in the same pass")
 		})
 	}
 }

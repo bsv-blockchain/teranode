@@ -16,9 +16,10 @@ import (
 // model.BelowCheckpoint. A height alone is not enough: block assembly's reorg restore
 // recreates transactions with mined-block information and then un-mines them. A conflicting create,
 // a transaction passed without inputs, and a node configured with a catch-up checkpoint keep the
-// whole body.
-func (s *Store) skipsTxBodyAtCreate(tx *bt.Tx, blockHeight uint32, blockIDs, blockHeights []uint32, conflicting, checkpointProven bool) bool {
-	if !s.settings.UtxoStore.SkipTxBodyBelowCheckpoint || !checkpointProven || conflicting || len(tx.Inputs) == 0 ||
+// whole body. So does a creating record: its inputs are not spent yet, and the roll-forward that
+// completes it reads them from the record.
+func (s *Store) skipsTxBodyAtCreate(tx *bt.Tx, blockHeight uint32, blockIDs, blockHeights []uint32, conflicting, creating, checkpointProven bool) bool {
+	if !s.settings.UtxoStore.SkipTxBodyBelowCheckpoint || !checkpointProven || conflicting || creating || len(tx.Inputs) == 0 ||
 		len(blockIDs) == 0 || len(blockHeights) == 0 || catchupCheckpointConfigured(s.settings) ||
 		s.settings.ChainCfgParams == nil {
 		return false

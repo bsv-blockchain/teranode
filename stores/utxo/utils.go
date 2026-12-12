@@ -300,3 +300,15 @@ func GetSpendsOutpointOnly(tx *bt.Tx) ([]*Spend, error) {
 
 	return spends, nil
 }
+
+// inputSpends is the spends of every input of tx, built from what tx carries. An extended
+// transaction gives each spend its UTXO hash. One stored without its parents' outputs, as a
+// below-checkpoint outpoint-only create stores it, gives spends addressed by outpoint alone, which
+// a store authorises by the spender.
+func inputSpends(tx *bt.Tx) ([]*Spend, error) {
+	if tx.IsExtended() || tx.IsCoinbase() {
+		return GetSpends(tx)
+	}
+
+	return GetSpendsOutpointOnly(tx)
+}

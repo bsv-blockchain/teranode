@@ -291,6 +291,38 @@ func TestClearStuckFlags(t *testing.T) {
 			},
 		},
 		{
+			// The creating flag of a create-first attempt keeps its outputs from being spent while its
+			// inputs may be unspent, so a mined block list does not make it a stuck flag.
+			name: "a create-first attempt that has not ended is left alone",
+			run: func(t *testing.T, f *fixture) {
+				for name, bins := range map[string][]*aerospike.Bin{
+					"creating with an attempt token": {aerospike.NewBin(fields.Attempt.String(), []byte{7})},
+					"rolling back":                   {aerospike.NewBin(fields.RollingBack.String(), true)},
+				} {
+					setFlag(t, f, 0, fields.Creating.String(), true)
+					require.NoError(t, f.client.PutBins(nil, recordKey(t, f.store, &f.hash, 0), bins...), name)
+
+					res := check(t, f, utxo.BlockIDJudge{Chain: f.chain})
+					require.Equal(t, utxo.StuckFlagCreateFirst, res.Refusal, name)
+					require.Empty(t, res.Cleared, name)
+
+					_, creating := flags(t, f, 0)
+					require.True(t, creating, name)
+					require.ErrorIs(t, spend(t, f, 0, true), errors.ErrTxCreating, "%s: its outputs stay unspendable", name)
+
+					state, fence, err := f.store.readStuckFlags(f.ctx, f.hash, false)
+					require.NoError(t, err, name)
+					require.True(t, state.CreateFirst, name)
+
+					err = f.store.clearStuckRecord(f.hash, state.Records[0], time.Now().Add(time.Minute), fence)
+					require.ErrorAs(t, err, new(*utxo.StuckFlagsChangedError), "%s: the master's write is fenced too", name)
+
+					setFlag(t, f, 0, fields.Attempt.String(), nil)
+					setFlag(t, f, 0, fields.RollingBack.String(), nil)
+				}
+			},
+		},
+		{
 			name: "creation lock held",
 			run: func(t *testing.T, f *fixture) {
 				setFlag(t, f, 0, fields.Creating.String(), true)

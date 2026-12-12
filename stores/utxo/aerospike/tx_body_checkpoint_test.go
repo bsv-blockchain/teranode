@@ -167,6 +167,7 @@ func TestSkipTxBodyAtCreate(t *testing.T) {
 		{"catch-up checkpoint configured", true, 500, []utxo.CreateOption{minedAt(500)}, []func(*settings.Settings){overridden}, false},
 		{"a catch-up height without its hash", true, 500, []utxo.CreateOption{minedAt(500)}, []func(*settings.Settings){heightOnly}, true},
 		{"no checkpoint proof from the caller", true, 500, []utxo.CreateOption{minedAtUnproven(500)}, nil, false},
+		{"creating", true, 500, []utxo.CreateOption{minedAt(500), utxo.WithCreating(true)}, nil, false},
 	}
 
 	for _, tc := range cases {

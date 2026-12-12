@@ -131,3 +131,40 @@ func TestNullStoreConflictingTxHashes(t *testing.T) {
 	require.True(t, indexed)
 	require.Empty(t, hashes)
 }
+
+func TestNullStoreCreateFirstNoOps(t *testing.T) {
+	store := &NullStore{}
+	ctx := context.Background()
+	tx := &bt.Tx{}
+
+	require.False(t, store.SupportsCreateFirst())
+	require.NoError(t, store.FinalizeTransaction(ctx, tx, nil, nil))
+
+	began, err := store.BeginCreateFirstRollback(ctx, tx.TxIDChainHash(), nil)
+	require.NoError(t, err)
+	require.False(t, began, "a store with no records has nothing to roll back")
+
+	took, err := store.TakeRollbackHold(ctx, tx.TxIDChainHash(), nil)
+	require.NoError(t, err)
+	require.False(t, took)
+	require.NoError(t, store.ReleaseRollbackHold(ctx, tx.TxIDChainHash(), nil))
+
+	lease, leased, err := store.TakeSpendLease(ctx, tx.TxIDChainHash(), nil)
+	require.NoError(t, err)
+	require.False(t, leased, "a store with no records has nothing to lease")
+	require.Nil(t, lease)
+	require.NoError(t, store.ReleaseSpendLease(ctx, tx.TxIDChainHash(), nil, []byte{1}))
+
+	live, err := store.SpendLeasesLive(ctx, tx.TxIDChainHash(), nil)
+	require.NoError(t, err)
+	require.False(t, live)
+	require.NoError(t, store.EndCreateFirstRollback(ctx, tx.TxIDChainHash(), nil))
+
+	cleared, err := store.ClearCreateFirstHold(ctx, tx.TxIDChainHash(), false)
+	require.NoError(t, err)
+	require.False(t, cleared)
+
+	hashes, err := store.QueryStaleCreatingTxs(ctx, 100, 0)
+	require.NoError(t, err)
+	require.Nil(t, hashes)
+}

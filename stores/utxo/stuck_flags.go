@@ -23,8 +23,9 @@ import (
 // teranode-cli clear-stuck-flags calls CheckAndClearStuckFlags, and so does RefusedSpendCheck, which
 // the validator and block validation run on a spend the store refused for a stuck flag.
 //
-// The rule: clear only when the transaction is mined on the main chain and no process holds its
-// creation lock. Nothing is cleared before the transaction is mined, which is today's behaviour.
+// The rule: clear only when the transaction is mined on the main chain, no process holds its
+// creation lock, and its record is not that of a create-first attempt that has not ended. Nothing
+// is cleared before the transaction is mined, which is today's behaviour.
 
 // Flags a record can be stuck with.
 const (
@@ -45,6 +46,10 @@ const (
 	// so it may still be working under it; block assembly's replay of a resolution that died
 	// (replayConflictIntent) finishes or rolls it back, and either releases the lock.
 	StuckFlagConflictLockHeld = "conflict_lock_held"
+	// StuckFlagCreateFirst: the master is the record of a create-first attempt that has not ended. Its
+	// inputs may be unspent, so its creating flag is what keeps its outputs from being spent. The
+	// roll-forward, the creating sweep and the mined write complete or undo the attempt.
+	StuckFlagCreateFirst = "create_first"
 	// StuckFlagNoPosition: the rows judge, and the transaction has no lane position.
 	StuckFlagNoPosition = "no_position"
 	// StuckFlagNotReady: the rows judge, and the process's lane index has not loaded the chain yet.
@@ -134,6 +139,9 @@ type StuckFlagState struct {
 	ConflictLockHeld bool
 	// RawDataMissing is whether an externally stored transaction has no raw data in the blob store.
 	RawDataMissing bool
+	// CreateFirst is whether the master is the record of a create-first attempt that has not ended:
+	// creating with an attempt token, or rolling back (Aerospike).
+	CreateFirst bool
 }
 
 // Stuck reports whether any record has either flag.
@@ -347,6 +355,10 @@ func CheckAndClearStuckFlags(ctx context.Context, store Store, judge StuckFlagJu
 
 		if state.ConflictLockHeld {
 			return &StuckFlagRefusal{Reason: StuckFlagConflictLockHeld}
+		}
+
+		if state.CreateFirst {
+			return &StuckFlagRefusal{Reason: StuckFlagCreateFirst}
 		}
 
 		mined, reason, err := judge.MinedOnMainChain(ctx, state)
