@@ -829,8 +829,8 @@ func (b *Block) ValidWithBinding(ctx context.Context, logger ulogger.Logger, sub
 	// verdict on the block hash — and it is indistinguishable from transport corruption or
 	// attacker junk. Classify it corrupt (tier-2) like the body-derived checks that follow so
 	// it is re-downloaded and the serving peer struck, never poisoned (bitcoin-sv/teranode#4692).
-	// This also keeps ErrBlockIncomplete meaning only "floater" at the block.Valid handlers, so
-	// their "floater: parent not in block" reason string stays accurate.
+	// This also keeps ErrBlockIncomplete meaning only "a parent outside the block has no record, or
+	// its record lists no block" at the block.Valid handlers.
 	if b.CoinbaseTx == nil {
 		return false, false, errors.NewBlockCorruptError("[BLOCK][%s] block has no coinbase tx", b.String())
 	}
@@ -2657,6 +2657,61 @@ func filterCurrentBlockHeaderIDsMap(parentTxMeta *meta.Data, currentBlockHeaderI
 	return foundInPreviousBlocks, minBlockID
 }
 
+// MissingParentError names the transaction and the parent that getParentTxMetaBlockIDs could not
+// place on chain. It rides as data on the ErrBlockIncomplete error (MissingParentFrom reads it), so
+// block validation can label its verdict by what it found without changing the verdict. It is data,
+// not a wrapped error, because SetWrappedErr cannot append past an error that is not an *errors.Error.
+type MissingParentError struct {
+	TxHash       chainhash.Hash
+	ParentTxHash chainhash.Hash
+	// ParentUnmined is set when the parent's record exists but lists no block. Unset, the record is
+	// gone: never stored here, or spent on chain and pruned.
+	ParentUnmined bool
+}
+
+func (e *MissingParentError) Error() string {
+	if e.ParentUnmined {
+		return "parent record lists no block"
+	}
+
+	return "parent record not found"
+}
+
+const missingParentDataKey = "missing_parent"
+
+// NewMissingParentIncompleteError is the ErrBlockIncomplete error for parent parentTxHash of txHash,
+// which is not in the block and whose record is absent (unmined false) or lists no block (unmined
+// true), carrying a *MissingParentError.
+func NewMissingParentIncompleteError(txHash, parentTxHash chainhash.Hash, unmined bool) error {
+	format := "parent transaction %s of tx %s not found in txMetaStore"
+	if unmined {
+		format = "parent transaction %s of tx %s has no block IDs"
+	}
+
+	err := errors.NewBlockIncompleteError(format, parentTxHash.String(), txHash.String())
+	err.SetData(missingParentDataKey, &MissingParentError{TxHash: txHash, ParentTxHash: parentTxHash, ParentUnmined: unmined})
+
+	return err
+}
+
+// MissingParentFrom returns the *MissingParentError carried by err or by any error it wraps.
+func MissingParentFrom(err error) (*MissingParentError, bool) {
+	for cur := err; cur != nil; {
+		var e *errors.Error
+		if !errors.As(cur, &e) {
+			return nil, false
+		}
+
+		if missing, ok := e.GetData(missingParentDataKey).(*MissingParentError); ok {
+			return missing, true
+		}
+
+		cur = e.Unwrap()
+	}
+
+	return nil, false
+}
+
 func getParentTxMetaBlockIDs(gCtx context.Context, txMetaStore utxo.Store, parentTxStruct missingParentTx, observer LaneParentObserver) (*meta.Data, error) {
 	readFields := []fields.FieldName{fields.BlockIDs}
 	if observer != nil {
@@ -2676,7 +2731,7 @@ func getParentTxMetaBlockIDs(gCtx context.Context, txMetaStore utxo.Store, paren
 			// state (we have not absorbed the parent's block), NOT a consensus violation.
 			// Return incomplete so callers retry instead of persisting the block as invalid.
 			// See issue #1031.
-			return nil, errors.NewBlockIncompleteError("parent transaction %s of tx %s not found in txMetaStore", parentTxStruct.parentTxHash.String(), parentTxStruct.txHash.String())
+			return nil, NewMissingParentIncompleteError(parentTxStruct.txHash, parentTxStruct.parentTxHash, false)
 		}
 
 		return nil, errors.NewStorageError("error getting parent transaction %s from txMetaStore", parentTxStruct.parentTxHash.String(), err)
@@ -2685,7 +2740,7 @@ func getParentTxMetaBlockIDs(gCtx context.Context, txMetaStore utxo.Store, paren
 	if len(parentTxMeta.BlockIDs) == 0 {
 		// Parent tx exists but is not yet mined into a block we know about — also a
 		// catchup-ordering state, not a consensus violation. See issue #1031.
-		return nil, errors.NewBlockIncompleteError("parent transaction %s of tx %s has no block IDs", parentTxStruct.parentTxHash.String(), parentTxStruct.txHash.String())
+		return nil, NewMissingParentIncompleteError(parentTxStruct.txHash, parentTxStruct.parentTxHash, true)
 	}
 
 	return parentTxMeta, nil

@@ -46,6 +46,7 @@ import (
 	bloboptions "github.com/bsv-blockchain/teranode/stores/blob/options"
 	blockchainoptions "github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/bump"
 	"github.com/bsv-blockchain/teranode/util/expiringmap"
@@ -284,6 +285,10 @@ type revalidateBlockData struct {
 type BlockValidation struct {
 	// logger provides structured logging capabilities
 	logger ulogger.Logger
+
+	// floaterLabelTimeout bounds the reads that label a floater verdict; zero means
+	// defaultFloaterLabelTimeout
+	floaterLabelTimeout time.Duration
 
 	// quickValidationHealed holds the blocks whose missing records healIncompleteQuickValidation
 	// has written in this process, so it writes them at most once.
@@ -3418,6 +3423,9 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 							u.logger.Errorf("[ValidateBlock][%s][InvalidateBlock] failed to invalidate floater block: %v", block.String(), mErr)
 							u.reValidateOptimisticallyAddedBlock(block, baseURL)
 						}
+
+						// The label only goes to the log, so it is read after the invalidation attempt, whatever its outcome.
+						u.logger.Errorf("[ValidateBlock][%s] floater verdict, %s: %v", block.String(), u.floaterReason(decoupledCtx, block, err), err)
 					} else {
 						// storage or processing error, or transient incomplete state during catchup;
 						// block is not really invalid, but we need to re-validate.
@@ -3578,13 +3586,20 @@ func (u *BlockValidation) ValidateBlockWithOptions(ctx context.Context, block *m
 				//     parent can be a coinbase block assembly deleted, so retry likewise.
 				if errors.Is(err, errors.ErrBlockIncomplete) {
 					if u.isCaughtUp(ctx) && u.missingParentIsTheBlocks(ctx, block, blockAssemblyBefore) {
+						// storeInvalidBlock, with the label the error alone gives, runs before the
+						// label's store reads, so those reads add no time before its write or its
+						// notification. Under IsRevalidation nothing is stored here. The label the
+						// reads give goes to the log and the returned error.
 						if !opts.IsRevalidation {
-							if refused := u.storeInvalidBlock(ctx, block, opts.PeerID, baseURL, "floater: parent not in block and not on chain: "+err.Error()); refused != nil {
+							if refused := u.storeInvalidBlock(ctx, block, opts.PeerID, baseURL, parentStateReason(err)+": "+err.Error()); refused != nil {
 								return refused
 							}
 						}
 
-						return errors.NewBlockInvalidError("[ValidateBlock][%s] block contains a floater (unconfirmed parent not in block): %s", block.Hash().String(), err)
+						verdict := u.floaterReason(ctx, block, err)
+						u.logger.Errorf("[ValidateBlock][%s] floater verdict, %s: %v", block.String(), verdict, err)
+
+						return errors.NewBlockInvalidError("[ValidateBlock][%s] block is invalid, %s", block.Hash().String(), verdict, err)
 					}
 
 					// Transient LOCAL catchup-ordering gap (unabsorbed parent, issue 1031), not
@@ -3994,6 +4009,103 @@ func (u *BlockValidation) markBlockAsInvalid(ctx context.Context, block *model.B
 	}
 
 	return nil
+}
+
+// defaultFloaterLabelTimeout bounds the reads floaterReason makes.
+const defaultFloaterLabelTimeout = 5 * time.Second
+
+// floaterReason labels a caught-up floater verdict, whose cause is err, by what the UTXO store
+// shows. The verdict is the same whatever the label; the label tells the operator where to look.
+//
+//   - repeat: the transaction is already mined in an ancestor of the block, so the block mines it a
+//     second time. Its parent is usually gone because it was spent on chain and pruned.
+//   - missing parent: the parent has no record, and the lookup did not find the transaction mined in
+//     an ancestor. That includes a failed or timed-out lookup, so the transaction may still be mined.
+//   - floater: the parent's record exists but lists no block, or the error does not say which.
+//
+// Reading the store is best effort: a failed or timed-out read gives the label the parent's state
+// alone gives. The reads get their own deadline, at most half the caller's remaining time, so a
+// store that honours its context cannot use up the caller's deadline.
+func (u *BlockValidation) floaterReason(ctx context.Context, block *model.Block, err error) string {
+	missing, ok := model.MissingParentFrom(err)
+	if !ok {
+		return parentStateReason(err)
+	}
+
+	timeout := u.floaterLabelTimeout
+	if timeout <= 0 {
+		timeout = defaultFloaterLabelTimeout
+	}
+
+	// Leave the caller at least half its remaining time.
+	if deadline, ok := ctx.Deadline(); ok {
+		timeout = min(timeout, time.Until(deadline)/2)
+	}
+
+	labelCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	if earlier, ok := u.minedInAncestor(labelCtx, block, &missing.TxHash); ok {
+		return fmt.Sprintf("repeat: transaction %s is already mined in %s on this block's chain, so the block mines it again",
+			missing.TxHash.String(), earlier)
+	}
+
+	return parentStateReason(err)
+}
+
+// parentStateReason is the label the error alone gives, with no store read: "missing parent" when
+// the parent has no record, else "floater".
+func parentStateReason(err error) string {
+	missing, ok := model.MissingParentFrom(err)
+	if !ok || missing.ParentUnmined {
+		return "floater: parent not in block and not on chain"
+	}
+
+	return fmt.Sprintf("missing parent: parent %s of transaction %s is not in the block and not in the UTXO store",
+		missing.ParentTxHash.String(), missing.TxHash.String())
+}
+
+// minedInAncestor reports whether the UTXO store lists txHash as mined in an ancestor of block, and
+// names that block by the height the record stores beside the block's id. The ancestry is anchored at
+// the block's parent, so the block's own id, which a revalidation may already have stamped, never
+// counts.
+//
+// cmd/seedimport stores a restored record under the seed block's id with the record's own height,
+// which is on the seed block's chain, so the height is right there too. cmd/seeder stores a restored
+// record under the genesis id, which is on every chain, so that entry never shows a repeat; another
+// block the record lists later still can.
+func (u *BlockValidation) minedInAncestor(ctx context.Context, block *model.Block, txHash *chainhash.Hash) (string, bool) {
+	if block.Header == nil || block.Header.HashPrevBlock == nil {
+		return "", false
+	}
+
+	txMeta, err := u.utxoStore.Get(ctx, txHash, fields.BlockIDs, fields.BlockHeights)
+	if err != nil {
+		if !errors.Is(err, errors.ErrTxNotFound) {
+			u.logger.Warnf("[ValidateBlock][%s] could not read transaction %s to label the verdict: %v", block.Hash().String(), txHash.String(), err)
+		}
+
+		return "", false
+	}
+
+	for i, blockID := range txMeta.BlockIDs {
+		if blockID == model.GenesisBlockID || i >= len(txMeta.BlockHeights) {
+			continue
+		}
+
+		isAncestor, err := u.blockchainClient.CheckBlockIsAncestorOfBlock(ctx, []uint32{blockID}, block.Header.HashPrevBlock)
+		if err != nil {
+			u.logger.Warnf("[ValidateBlock][%s] could not check the chain of transaction %s to label the verdict: %v", block.Hash().String(), txHash.String(), err)
+
+			return "", false
+		}
+
+		if isAncestor {
+			return fmt.Sprintf("the block at height %d", txMeta.BlockHeights[i]), true
+		}
+	}
+
+	return "", false
 }
 
 // storeInvalidBlock stores a block marked as invalid in the blockchain database.
@@ -4986,6 +5098,11 @@ func (u *BlockValidation) reValidateBlock(ctx context.Context, blockData revalid
 		if errors.Is(err, errors.ErrBlockInvalid) || floater || invalidateCorruptOnChain {
 			if _, invalidateBlockErr := u.blockchainClient.InvalidateBlock(ctx, blockData.block.Header.Hash()); invalidateBlockErr != nil {
 				u.logger.Errorf("[ReValidateBlock][%s][InvalidateBlock] failed to invalidate block: %s", blockData.block.String(), invalidateBlockErr)
+			}
+
+			// The label only goes to the log, so it is read after the invalidation attempt, whatever its outcome.
+			if floater {
+				u.logger.Errorf("[ReValidateBlock][%s] floater verdict, %s: %v", blockData.block.String(), u.floaterReason(ctx, blockData.block, err), err)
 			}
 
 			return err
