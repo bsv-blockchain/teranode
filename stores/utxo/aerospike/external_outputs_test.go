@@ -325,7 +325,7 @@ func TestReadBlob_ReadsWholeOnlyWhenSizedAndWithinTheLimit(t *testing.T) {
 // small script is copied so a child does not hold the whole slab, and only one of onceScriptBytes
 // or more goes through oncePerIndex's map.
 func TestExternalOutputs_SharesOnlyLargeScripts(t *testing.T) {
-	sources := [][]byte{make([]byte, sharedScriptBytes+1), {0x51}, {0x52}, make([]byte, sharedScriptBytes), make([]byte, onceScriptBytes)}
+	sources := [][]byte{make([]byte, sharedScriptBytes+1, 1<<20), {0x51}, {0x52}, make([]byte, sharedScriptBytes), make([]byte, onceScriptBytes)}
 	slots := []externalOutputSlot{
 		{satoshis: 1, length: sharedScriptBytes + 1}, {satoshis: 2, length: 1}, {satoshis: 3, length: 1}, {satoshis: 4, length: sharedScriptBytes},
 		{satoshis: 5, length: onceScriptBytes},
@@ -336,6 +336,12 @@ func TestExternalOutputs_SharesOnlyLargeScripts(t *testing.T) {
 	owned := packSlots(slots, func(i int) []byte { return sources[i] }, true)
 	require.Same(t, &sources[0][0], &owned.large[0][0], "an owned large script is kept, not copied")
 	require.Equal(t, len(sources[0]), cap(*owned.output(0).LockingScript), "an append to an output cannot write past its script")
+	cache := util.NewExpiringConcurrentCacheWithMaxWeight[int, *externalOutputs](time.Minute, 1<<20, (*externalOutputs).heldBytes)
+	t.Cleanup(cache.Stop)
+	_, err := cache.GetOrSet(1, func() (*externalOutputs, bool, error) { return owned, true, nil })
+	require.NoError(t, err)
+	_, cached := cache.Get(1)
+	require.False(t, cached, "the cache charges the owned script's backing capacity")
 
 	require.Len(t, parent.scripts, 2+onceScriptBytes, "only the small scripts are in the slab")
 
@@ -707,7 +713,7 @@ func TestExternalParentOutputs_Caches(t *testing.T) {
 		{"a parent larger than the byte budget is not kept", 2, 64, false, false, false},
 		{"a decoded parent with two live outputs is kept", 2, 1 << 20, true, false, true},
 		{"a decoded parent larger than the byte budget is not kept", 2, 64, true, false, false},
-		{"a decoded script's backing allocation counts against the byte budget", 2, 205000, true, true, false},
+		{"a decoded script fitting the byte budget is kept", 2, 205000, true, true, true},
 	}
 
 	for _, tt := range tests {
