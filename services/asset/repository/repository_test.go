@@ -1107,20 +1107,19 @@ func TestRepository_GetTxFundingRecord_permitWaitHonoursTheCallersContext(t *tes
 	mockUtxoStore.AssertNumberOfCalls(t, "Get", 1)
 }
 
-func TestRepository_GetTxFundingRecordUsesCallerDeadline(t *testing.T) {
+func TestRepository_GetTxFundingRecordUsesDetachedCeiling(t *testing.T) {
 	repo, store, _ := newRepoWithMockedUtxoStoreWith(t, func(s *settings.Settings) {
 		s.Asset.ConcurrencyGetTransactionMeta = 1
+		s.Asset.FundingDetachedReadTimeout = 10 * time.Minute
 	})
 	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
-	deadline, _ := ctx.Deadline()
 	store.On("Get", mock.MatchedBy(func(readCtx context.Context) bool {
 		got, ok := readCtx.Deadline()
-		return ok && got.Equal(deadline)
+		return ok && time.Until(got) > 9*time.Minute && time.Until(got) <= 10*time.Minute
 	}), mock.Anything, mock.Anything).Return(&meta.Data{}, nil).Once()
 
 	_, err := repo.GetTxFundingRecord(ctx, &chainhash.Hash{})
-
 	require.NoError(t, err)
 	store.AssertExpectations(t)
 }

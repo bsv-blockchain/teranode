@@ -360,14 +360,18 @@ func (repo *Repository) GetTxFundingRecord(ctx context.Context, hash *chainhash.
 	// A store may return from a cancelled read while its batch and external
 	// blob work carries on under its own context. The permit is the
 	// process-wide bound, so the read is detached from the caller's
-	// cancellation. Retain the caller's deadline and add a ceiling for calls
-	// without a deadline, including on SQL stores without a read timeout.
-	deadline := time.Now().Add(30 * time.Second)
-	if callerDeadline, ok := ctx.Deadline(); ok && callerDeadline.Before(deadline) {
-		deadline = callerDeadline
+	// cancellation. Retain the permit until the store returns or the
+	// configured read ceiling expires. Keep the ceiling at least as long
+	// as the Aerospike batch guard. A shorter request deadline could release
+	// the permit while an external blob was still being read.
+	readCtx := context.WithoutCancel(ctx)
+
+	if d := repo.settings.Asset.FundingDetachedReadTimeout; d > 0 {
+		var cancel context.CancelFunc
+
+		readCtx, cancel = context.WithTimeout(readCtx, d)
+		defer cancel()
 	}
-	readCtx, cancel := context.WithDeadline(context.WithoutCancel(ctx), deadline)
-	defer cancel()
 
 	return repo.UtxoStore.Get(readCtx, hash, TxFundingRecordFields...)
 }
