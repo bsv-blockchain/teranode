@@ -38,7 +38,9 @@ import (
 // schema with freshly made data.
 //
 // They run only when UTXOSET_TEST_DSN names a server and UTXOSET_CAPACITY=1, and take tens of
-// minutes. One operation at a time, with a table per operation at the end:
+// minutes. Every step drops and recreates the store's tables in the database UTXOSET_TEST_DSN
+// names, as the rest of this package's tests do with that variable, so point it at a scratch
+// database, never at one holding a node's UTXO set. One operation at a time, with a table per operation at the end:
 //
 //	UTXOSET_TEST_DSN='postgres://.../db' UTXOSET_CAPACITY=1 go test ./stores/utxo/utxoset/ \
 //	  -run '^$' -bench '^BenchmarkCapacity$/^spend_and_create_single$' -benchtime 1x -timeout 3h
@@ -501,8 +503,11 @@ func (cs *capacitySampler) snapshot(ctx context.Context) capacitySnap {
 	                                  (pg_current_wal_lsn() - '0/0'::pg_lsn)::bigint`).Scan(&snap.walRecords, &snap.walLSN)
 
 	if !cs.fsyncOld {
-		err := cs.conn.QueryRow(ctx, `SELECT coalesce(sum(fsyncs), 0)::bigint FROM pg_stat_io WHERE object = 'wal'`).Scan(&snap.fsyncs)
-		if err != nil {
+		// pg_stat_io has WAL rows from Postgres 18 on; an older server has the view without them.
+		var rows int64
+
+		err := cs.conn.QueryRow(ctx, `SELECT count(*), coalesce(sum(fsyncs), 0)::bigint FROM pg_stat_io WHERE object = 'wal'`).Scan(&rows, &snap.fsyncs)
+		if err != nil || rows == 0 {
 			cs.fsyncOld = true
 		} else {
 			snap.fsyncOK = true
@@ -722,6 +727,10 @@ func runCapacityOp(b *testing.B, cfg capacityConfig, op capacityOp) string {
 	}
 
 	peak := capacityPeak(results)
+	if peak < 0 {
+		return capacityTable(op, results, peak, "none", "every step had errors, first: "+results[0].FirstErr, stopReason)
+	}
+
 	limit, evidence := nameCapacityLimit(op, results, peak, listEnded, runtime.GOMAXPROCS(0))
 	p := results[peak]
 
@@ -764,8 +773,9 @@ func runCapacityStep(b *testing.B, cfg capacityConfig, op capacityOp, level int,
 		work := op.prepare(b, s, ctx, calls)
 
 		// Every step starts from the same state: dirty pages written, so each measures its own
-		// full-page images rather than inheriting the setup's. Needs superuser; skipped otherwise.
-		_, _ = s.pool.Exec(ctx, "CHECKPOINT")
+		// full-page images rather than inheriting the setup's.
+		_, err := s.pool.Exec(ctx, "CHECKPOINT")
+		require.NoError(b, err, "CHECKPOINT needs a superuser or the pg_checkpoint role")
 
 		res = measureCapacityStep(b, cfg, s, ctx, work, workers)
 		res.Level, res.Workers, res.Flushes, res.Pool, res.Items = level, workers, flushes, pool, work.n
@@ -781,10 +791,34 @@ func runCapacityStep(b *testing.B, cfg capacityConfig, op capacityOp, level int,
 	return res
 }
 
-type capacityOpTime struct{ end, lat int64 }
+type capacityOpTime struct{ start, end int64 }
 
-// measureCapacityStep runs workers over work for the warmup and the measured window, and counts
-// only calls that started after the warmup and finished inside the window.
+// capacityLatencies picks the calls that count for a step whose window runs from warmEnd to end.
+// Throughput counts the calls that started in the window and finished inside it. Latency takes
+// every call that started in the window, the ones still running at its end included, so a queue
+// that builds up late in the window still shows in p99.
+func capacityLatencies(times [][]capacityOpTime, warmEnd, end time.Time) (lats []int64, done int64) {
+	for _, ts := range times {
+		for _, t := range ts {
+			if t.start < warmEnd.UnixNano() || t.start >= end.UnixNano() {
+				continue
+			}
+
+			lats = append(lats, t.end-t.start)
+
+			if t.end <= end.UnixNano() {
+				done++
+			}
+		}
+	}
+
+	sort.Slice(lats, func(i, j int) bool { return lats[i] < lats[j] })
+
+	return lats, done
+}
+
+// measureCapacityStep runs workers over work for the warmup and the measured window. Workers stop
+// starting calls at the window's end and finish the ones they hold.
 func measureCapacityStep(b *testing.B, cfg capacityConfig, s *Store, ctx context.Context, work capacityWork, workers int) capacityStep {
 	b.Helper()
 
@@ -837,7 +871,7 @@ func measureCapacityStep(b *testing.B, cfg capacityConfig, s *Store, ctx context
 
 				t1 := time.Now()
 				if !t0.Before(warmEnd) {
-					times[w] = append(times[w], capacityOpTime{end: t1.UnixNano(), lat: int64(t1.Sub(t0))})
+					times[w] = append(times[w], capacityOpTime{start: t0.UnixNano(), end: t1.UnixNano()})
 				}
 			}
 		}(w)
@@ -876,25 +910,16 @@ func measureCapacityStep(b *testing.B, cfg capacityConfig, s *Store, ctx context
 		res.FirstErr = v
 	}
 
-	var lats []int64
-
-	for _, ts := range times {
-		for _, t := range ts {
-			if t.end <= end.UnixNano() {
-				lats = append(lats, t.lat)
-			}
-		}
-	}
+	lats, done := capacityLatencies(times, warmEnd, end)
 
 	res.Window = end.Sub(warmEnd)
-	res.Calls = int64(len(lats))
+	res.Calls = done
 
 	if res.Window > 0 {
 		res.TxPerSec = float64(res.Calls) * float64(work.perCall) / res.Window.Seconds()
 	}
 
 	if len(lats) > 0 {
-		sort.Slice(lats, func(i, j int) bool { return lats[i] < lats[j] })
 		res.P50 = time.Duration(lats[len(lats)/2])
 		res.P99 = time.Duration(lats[min(len(lats)-1, len(lats)*99/100)])
 	}
@@ -1034,7 +1059,7 @@ func capacityBestOf(steps []capacityStep) float64 {
 	return best
 }
 
-// capacityPeak is the fastest step that ran without errors.
+// capacityPeak is the fastest step that ran without errors, or -1 when every step had errors.
 func capacityPeak(steps []capacityStep) int {
 	peak := -1
 
@@ -1042,10 +1067,6 @@ func capacityPeak(steps []capacityStep) int {
 		if s.Errors == 0 && (peak < 0 || s.TxPerSec > steps[peak].TxPerSec) {
 			peak = i
 		}
-	}
-
-	if peak < 0 {
-		return 0
 	}
 
 	return peak
@@ -1084,8 +1105,17 @@ func nameCapacityLimit(op capacityOp, steps []capacityStep, peak int, listEnded 
 			p.ClientCores, gomaxprocs, evidence)
 	}
 
+	demand := p.Workers
+	if op.batched {
+		demand = p.Flushes
+	}
+
+	if p.Pool < demand && p.BusyConns >= 0.95*float64(p.Pool) {
+		return "the connection pool", fmt.Sprintf("%.0f of %d pooled connections busy, %d wanted; %s", p.BusyConns, p.Pool, demand, evidence)
+	}
+
 	if !op.batched && p.BusyConns < 0.8*float64(p.Workers) {
-		return "the Go client", fmt.Sprintf("only %.0f of %d workers were in a call at a time, so this run cannot measure the store; %s",
+		return "the Go client", fmt.Sprintf("the workers held only %.0f of %d connections at a time, so this run cannot measure the store; %s",
 			p.BusyConns, p.Workers, evidence)
 	}
 
@@ -1095,15 +1125,6 @@ func nameCapacityLimit(op capacityOp, steps []capacityStep, peak int, listEnded 
 
 	if op.batched && p.Flushes > 0 && p.BusyConns < 0.5*float64(p.Flushes) {
 		return "the batcher", fmt.Sprintf("only %.0f of %d allowed flushes held a connection; %s", p.BusyConns, p.Flushes, evidence)
-	}
-
-	demand := p.Workers
-	if op.batched {
-		demand = p.Flushes
-	}
-
-	if p.Pool < demand && p.BusyConns >= 0.95*float64(p.Pool) {
-		return "the connection pool", fmt.Sprintf("%.0f of %d pooled connections busy, %d wanted; %s", p.BusyConns, p.Pool, demand, evidence)
 	}
 
 	if p.HostCPUs > 0 && p.HostCores >= 0.9*float64(p.HostCPUs) {
@@ -1251,6 +1272,12 @@ func capacityTable(op capacityOp, steps []capacityStep, peak int, limit, evidenc
 
 	_ = tw.Flush()
 
+	if peak < 0 {
+		fmt.Fprintf(&sb, "Peak: none, no step ran without errors (%s). Stopped: %s.\n", evidence, stopReason)
+
+		return sb.String()
+	}
+
 	p := steps[peak]
 	fmt.Fprintf(&sb, "Peak: %.0f tx/s at step %d (workers %d, flushes %d, pool %d), p99 %v.\n",
 		p.TxPerSec, peak+1, p.Workers, p.Flushes, p.Pool, p.P99.Round(10*time.Microsecond))
@@ -1341,6 +1368,9 @@ func TestNameCapacityLimit(t *testing.T) {
 	idleWorkers := step(512, 165000, map[string]float64{bucketCPU: 18, bucketClient: 49})
 	idleWorkers.BusyConns = 363
 
+	cappedPool := step(64, 9000, map[string]float64{bucketCPU: 8})
+	cappedPool.Pool, cappedPool.BusyConns = 8, 8
+
 	unusedFlushes := step(512, 9000, map[string]float64{bucketWALFlush: 10})
 	unusedFlushes.Flushes, unusedFlushes.BusyConns = 64, 12
 
@@ -1377,6 +1407,7 @@ func TestNameCapacityLimit(t *testing.T) {
 			step(64, 5000, map[string]float64{bucketCPU: 5}),
 			step(128, 9000, map[string]float64{bucketCPU: 9}),
 		}, 1, true, "not reached"},
+		{"pool capped below the workers", single, []capacityStep{cappedPool}, 0, false, "the connection pool"},
 		{"client CPU saturated", single, []capacityStep{clientBound}, 0, false, "the Go client (CPU)"},
 		{"drain flushes unused", drain, []capacityStep{unusedFlushes}, 0, false, "the batcher"},
 		{"drain still rising at the last step", drain, []capacityStep{unusedFlushes}, 0, true, "not reached"},
@@ -1386,4 +1417,36 @@ func TestNameCapacityLimit(t *testing.T) {
 			require.Equal(t, tc.want, got, evidence)
 		})
 	}
+}
+
+func TestCapacityPeak(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		steps []capacityStep
+		want  int
+	}{
+		{"fastest step", []capacityStep{{TxPerSec: 10}, {TxPerSec: 30}, {TxPerSec: 20}}, 1},
+		{"fastest step had errors", []capacityStep{{TxPerSec: 10}, {TxPerSec: 30, Errors: 1}}, 0},
+		{"every step had errors", []capacityStep{{TxPerSec: 10, Errors: 2}}, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, capacityPeak(tc.steps))
+		})
+	}
+}
+
+func TestCapacityLatencies(t *testing.T) {
+	warmEnd := time.Unix(100, 0)
+	end := warmEnd.Add(10 * time.Second)
+	at := func(sec float64) int64 { return warmEnd.Add(time.Duration(sec * float64(time.Second))).UnixNano() }
+
+	times := [][]capacityOpTime{
+		{{start: at(-1), end: at(0.5)}, {start: at(1), end: at(2)}},   // started in the warmup; counts
+		{{start: at(9), end: at(15)}, {start: at(10), end: at(10.1)}}, // still running at the end; after it
+	}
+
+	lats, done := capacityLatencies(times, warmEnd, end)
+	require.Equal(t, int64(1), done, "only the call that finished inside the window counts toward throughput")
+	require.Equal(t, []int64{int64(time.Second), int64(6 * time.Second)}, lats,
+		"the call still running at the window's end keeps its latency")
 }
