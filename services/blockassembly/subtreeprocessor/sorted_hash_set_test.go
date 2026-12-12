@@ -1,6 +1,7 @@
 package subtreeprocessor
 
 import (
+	"context"
 	"encoding/binary"
 	"fmt"
 	"math"
@@ -8,6 +9,7 @@ import (
 	"os"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -599,4 +601,36 @@ func BenchmarkReorgSortedHashSetFind(b *testing.B) {
 			}
 		})
 	}
+}
+
+// cancelAfterCtx reports itself cancelled from its n+1th Err call on.
+type cancelAfterCtx struct {
+	context.Context
+	n     int32
+	calls atomic.Int32
+}
+
+func (c *cancelAfterCtx) Err() error {
+	if c.calls.Add(1) > c.n {
+		return context.Canceled
+	}
+
+	return nil
+}
+
+// A cancelled freeze ends between partitions and leaves the set unfrozen, so a fork build that was
+// cancelled does not run the whole layout of a large set.
+func TestSortedHashSet_FreezeContextEndsBetweenPartitions(t *testing.T) {
+	s := NewSortedHashSet(1 << 20)
+	require.Greater(t, s.Partitions(), 4)
+
+	for i := range 4096 {
+		require.NoError(t, s.Put(chainhash.HashH([]byte(fmt.Sprintf("freeze-%d", i)))))
+	}
+
+	ctx := &cancelAfterCtx{Context: context.Background(), n: 3}
+
+	require.ErrorIs(t, s.FreezeContext(ctx, 1), context.Canceled)
+	require.False(t, s.frozen.Load())
+	require.Greater(t, ctx.calls.Load(), int32(3), "the context is read between partitions")
 }

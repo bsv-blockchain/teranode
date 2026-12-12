@@ -277,7 +277,7 @@ func TestForkLostDelta_CompetitorAndChildCarryTheProbe(t *testing.T) {
 	require.Same(t, competitor.lost, child.lost)
 	require.NotNil(t, child.firstMask)
 
-	taken, _, _ := f.stp.takePreparedFork([]*model.Block{f.block, childBlock})
+	taken, _, _, _ := f.stp.takePreparedFork([]*model.Block{f.block, childBlock})
 	require.Same(t, child, taken)
 
 	got := taken.lostDelta(lost, taken.txMap, 2)
@@ -354,7 +354,7 @@ func TestForkLostDelta_ARunningProbeIsChargedItsBound(t *testing.T) {
 		charged func(f *forkFixture) uint64
 	}{
 		{"taken by the reorg", func(f *forkFixture) uint64 {
-			taken, _, _ := f.stp.takePreparedFork([]*model.Block{f.block})
+			taken, _, _, _ := f.stp.takePreparedFork([]*model.Block{f.block})
 			return taken.keptLostBytes()
 		}},
 		{"let go with the slot", func(f *forkFixture) uint64 {
@@ -394,6 +394,45 @@ func TestForkLostDelta_ARunningProbeIsChargedItsBound(t *testing.T) {
 			waitLostDelta(t, competitor.lost)
 		})
 	}
+
+	// on purpose: a probe cancelled by the reorg's own take must still be charged when the reorg reads it
+	t.Run("a probe that failed after its gate stays charged its bound", func(t *testing.T) {
+		f := newForkFixture(t)
+		lost := f.child(t, model.GenesisBlockHeader.Hash())
+
+		var heldFrom atomic.Int32
+
+		heldFrom.Store(-1)
+
+		client := &blockchain.Mock{}
+		client.On("GetBlock", mock.Anything, mock.Anything).Run(func(mock.Arguments) {
+			heldFrom.Store(f.gated.reads.Load())
+			f.gated.hold()
+		}).Return(lost, nil)
+		f.stp.blockchainClient = client
+
+		defer f.gated.release()
+
+		f.stp.PrepareBlock(f.block)
+		competitor := waitForkDone(t, f.stp, 1)[0]
+		require.Eventually(t, func() bool { h := heldFrom.Load(); return h >= 0 && f.gated.reads.Load() > h }, 10*time.Second, 5*time.Millisecond)
+
+		bound := 3*lost.TransactionCount*forkLostNodeBytes + 4*competitor.txCount*32
+
+		// the tip moves while the probe reads: it fails after its gate
+		f.stp.currentBlockHeader.Store(f.block.Header)
+		f.gated.release()
+		waitLostDelta(t, competitor.lost)
+		require.ErrorContains(t, competitor.lost.err, "tip moved")
+
+		require.Equal(t, bound, competitor.keptLostBytes())
+
+		f.stp.releaseForkPrepared()
+		f.stp.preparedMu.Lock()
+		defer f.stp.preparedMu.Unlock()
+
+		require.Equal(t, bound, f.stp.retiredFork[0].lostBytes)
+	})
 
 	t.Run("the child's first gate charges the running probe", func(t *testing.T) {
 		f := newForkFixture(t)

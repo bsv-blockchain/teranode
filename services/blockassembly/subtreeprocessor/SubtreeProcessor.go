@@ -10702,6 +10702,9 @@ func (stp *SubtreeProcessor) createTransactionMap(ctx context.Context, blockSubt
 	// oversubscribe. Matches map.go and the errgroup limit at line ~2292.
 	inserter := newBucketInserter(transactionMap, workers)
 
+	// the group's context ends with g.Wait: the caller's is the one that says the build was cancelled
+	callerCtx := ctx
+
 	g, ctx := errgroup.WithContext(ctx)
 	util.SafeSetLimit(stp.logger, g, concurrentSubtreeReads)
 
@@ -10797,10 +10800,15 @@ func (stp *SubtreeProcessor) createTransactionMap(ctx context.Context, blockSubt
 		return nil, nil, errors.NewProcessingError("error putting hashes into transaction map", insertErr)
 	}
 
+	// a cancelled build, a fork's that a reorg waits for, ends before the freeze, which takes seconds on a large set
+	if err = callerCtx.Err(); err != nil {
+		return nil, nil, errors.NewProcessingError("transaction map build cancelled", err)
+	}
+
 	// The set is fully built and has no further writers: freeze it, which lays
 	// the hashes out sorted for the ~hundreds of millions of Exists probes in
 	// processRemainderTxHashes and dequeueDuringBlockMovement.
-	if err = transactionMap.Freeze(workers); err != nil {
+	if err = transactionMap.FreezeContext(callerCtx, workers); err != nil {
 		return nil, nil, errors.NewProcessingError("error freezing transaction map", err)
 	}
 

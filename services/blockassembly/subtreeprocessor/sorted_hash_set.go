@@ -2,6 +2,7 @@ package subtreeprocessor
 
 import (
 	"cmp"
+	"context"
 	"encoding/binary"
 	"math"
 	"slices"
@@ -185,6 +186,16 @@ func partitionTotal(parts []sortedHashPart) (total uint64, err error) {
 // unfrozen, if one partition holds more than 2^32-1 hashes or the set is already
 // frozen.
 func (s *SortedHashSet) Freeze(workers int) error {
+	return s.FreezeContext(context.Background(), workers)
+}
+
+// FreezeContext is Freeze that ends when ctx is done, within one partition's layout. A set it ended is
+// left unfrozen and half laid out: it is to be dropped, not used.
+func (s *SortedHashSet) FreezeContext(ctx context.Context, workers int) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	if s.frozen.Load() {
 		return errors.NewProcessingError("SortedHashSet is already frozen")
 	}
@@ -214,8 +225,16 @@ func (s *SortedHashSet) Freeze(workers int) error {
 	s.dir = make([]uint32, len(s.parts)*(slotsPerPart+1))
 
 	parallelFor(len(s.parts), workers, func(i int) {
+		if ctx.Err() != nil {
+			return
+		}
+
 		s.layoutPartition(&s.parts[i], i, slotsPerPart)
 	})
+
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	// Publish last: readers and writers check frozen, and the layout above is complete.
 	s.frozen.Store(true)

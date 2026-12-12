@@ -20,6 +20,8 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/stores/blob"
+	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
@@ -107,6 +109,18 @@ func (f *forkFixture) child(t *testing.T, parent *chainhash.Hash) *model.Block {
 	require.NoError(t, err)
 
 	return block
+}
+
+// takenSet is takePreparedFork as the set, its conflicts, whether one was usable, the discarded bound
+// and the retirement snapshot. It does not fail the test on the wait's timeout: it is called from
+// goroutines that outlive their test, which a test of the timeout reads from takePreparedFork itself.
+func takenSet(stp *SubtreeProcessor, blocks []*model.Block) (*SortedHashSet, []chainhash.Hash, bool, uint64, uint64) {
+	taken, discarded, snapshot, _ := stp.takePreparedFork(blocks)
+	if taken == nil {
+		return nil, nil, false, discarded, snapshot
+	}
+
+	return taken.txMap, taken.conflicting, true, discarded, snapshot
 }
 
 func forkEntries(stp *SubtreeProcessor) []*forkPrepared {
@@ -228,7 +242,7 @@ func TestPrepareForkBlock_TakenByHashAndSubtreeList(t *testing.T) {
 			waitForkDone(t, f.stp, 1)
 		}
 
-		set, _, ok, _, _ := f.stp.takePreparedForkSet(blocks)
+		set, _, ok, _, _ := takenSet(f.stp, blocks)
 		require.False(t, ok, name)
 		require.Nil(t, set, name)
 		require.Empty(t, forkEntries(f.stp), "%s: the slot is let go either way", name)
@@ -240,7 +254,7 @@ func TestPrepareForkBlock_TakenByHashAndSubtreeList(t *testing.T) {
 	require.Eventually(t, func() bool { e := forkEntries(f.stp); return len(e) == 1 && len(e[0].blocks) == 2 }, 10*time.Second, 5*time.Millisecond)
 	waitForkDone(t, f.stp, 1)
 
-	set, conflicting, ok, _, _ := f.stp.takePreparedForkSet([]*model.Block{f.block, f2})
+	set, conflicting, ok, _, _ := takenSet(f.stp, []*model.Block{f.block, f2})
 	require.True(t, ok)
 	require.Equal(t, 15, set.Length())
 	require.Empty(t, conflicting)
@@ -260,7 +274,7 @@ func TestPrepareForkBlock_TakenByHashAndSubtreeList(t *testing.T) {
 	f.stp.PrepareBlock(f.block)
 	waitForkDone(t, f.stp, 1)
 
-	_, _, ok, retired, _ := f.stp.takePreparedForkSet([]*model.Block{f.block})
+	_, _, ok, retired, _ := takenSet(f.stp, []*model.Block{f.block})
 	require.True(t, ok)
 	require.Len(t, f.stp.retiredFork, 1, "the taken set's record is not pruned yet")
 	require.Zero(t, retired, "the taken set is not charged as a discarded one")
@@ -280,7 +294,7 @@ func TestPrepareForkBlock_TakenByHashAndSubtreeList(t *testing.T) {
 	f.stp.preparedFork = append(f.stp.preparedFork, gates)
 	f.stp.preparedMu.Unlock()
 
-	_, _, ok, retired, _ = f.stp.takePreparedForkSet([]*model.Block{f.block})
+	_, _, ok, retired, _ = takenSet(f.stp, []*model.Block{f.block})
 	require.True(t, ok)
 	require.Zero(t, retired, "nothing else is retired")
 }
@@ -298,7 +312,7 @@ func TestPrepareForkBlock_UnfinishedSetIsCancelledAndItsBuildEnded(t *testing.T)
 	entries := forkEntries(f.stp)
 	require.Len(t, entries, 1)
 
-	_, _, ok, _, _ := f.stp.takePreparedForkSet([]*model.Block{f.block})
+	_, _, ok, _, _ := takenSet(f.stp, []*model.Block{f.block})
 	require.False(t, ok)
 	require.Empty(t, forkEntries(f.stp))
 
@@ -369,7 +383,7 @@ func TestPrepareForkBlock_UnmatchedSetIsChargedAndItsBuildEnded(t *testing.T) {
 	f.stp.PrepareBlock(f.block)
 	waitForkDone(t, f.stp, 1)
 
-	_, _, ok, bound, _ := f.stp.takePreparedForkSet([]*model.Block{f.block, f2})
+	_, _, ok, bound, _ := takenSet(f.stp, []*model.Block{f.block, f2})
 	require.False(t, ok)
 	require.Equal(t, uint64(8*fastPathSetBytesPerHash), bound, "the built set that did not match")
 	require.Empty(t, forkEntries(f.stp))
@@ -384,7 +398,7 @@ func TestPrepareForkBlock_UnmatchedSetIsChargedAndItsBuildEnded(t *testing.T) {
 
 	took := make(chan bool, 1)
 	go func() {
-		_, _, ok, _, _ := f.stp.takePreparedForkSet([]*model.Block{f.block, f2})
+		_, _, ok, _, _ := takenSet(f.stp, []*model.Block{f.block, f2})
 		took <- ok
 	}()
 
@@ -441,7 +455,7 @@ func TestPrepareForkBlock_UnmatchedSetIsChargedAndItsBuildEnded(t *testing.T) {
 	taken := make(chan struct{})
 	go func() {
 		defer close(taken)
-		f.stp.takePreparedForkSet([]*model.Block{f.block})
+		takenSet(f.stp, []*model.Block{f.block})
 	}()
 
 	require.Eventually(t, func() bool {
@@ -530,7 +544,7 @@ func TestPrepareForkBlock_DroppedWhenTheTipMoves(t *testing.T) {
 	// the tip moved some other way: the set is not given, and a hint for another block lets go of it
 	f.stp.currentBlockHeader.Store(f.block.Header)
 
-	set, _, ok, _, _ := f.stp.takePreparedForkSet([]*model.Block{f.block})
+	set, _, ok, _, _ := takenSet(f.stp, []*model.Block{f.block})
 	require.False(t, ok)
 	require.Nil(t, set)
 
@@ -634,6 +648,11 @@ func TestPrepareForkBlock_NotBuiltWhenTheMemoryGateFails(t *testing.T) {
 
 			require.Eventually(t, func() bool { return len(forkEntries(f.stp)) == 0 }, 10*time.Second, 5*time.Millisecond)
 			require.Equal(t, int32(2), f.gated.reads.Load()-reads, "only the bind read the subtrees, no set was built")
+
+			// a set that was never built is charged nothing once its build has ended
+			retired, err := f.stp.retiredForkBytes(context.Background(), 0, nil)
+			require.NoError(t, err)
+			require.Zero(t, retired)
 		})
 	}
 }
@@ -1474,7 +1493,7 @@ func TestPrepareForkBlock_LetGoSetsHaveTheirBuildCancelled(t *testing.T) {
 		prepared := waitForkDone(t, f.stp, 1)[0]
 		cancels := countCancels(f.stp, prepared)
 
-		_, _, ok, _, _ := f.stp.takePreparedForkSet([]*model.Block{f.child(t, model.GenesisBlockHeader.Hash())})
+		_, _, ok, _, _ := takenSet(f.stp, []*model.Block{f.child(t, model.GenesisBlockHeader.Hash())})
 		require.False(t, ok)
 		require.Equal(t, int32(1), cancels.Load())
 	})
@@ -1571,7 +1590,7 @@ func TestForkAndReorgGates_ChargeWhatTheOtherReserved(t *testing.T) {
 		f.stp.endReorgReservation()
 		cycle.Store(7)
 
-		_, _, _, _, snapshot := f.stp.takePreparedForkSet([]*model.Block{f.block})
+		_, _, _, _, snapshot := takenSet(f.stp, []*model.Block{f.block})
 		require.True(t, f.stp.reserveReorgMemory(room, snapshot), "the whole room is free once the set is taken")
 	})
 
@@ -1579,7 +1598,7 @@ func TestForkAndReorgGates_ChargeWhatTheOtherReserved(t *testing.T) {
 		f := newForkFixture(t)
 
 		// the reorg's snapshot of the prepared sets, then a build completes before its admission
-		_, _, _, _, snapshot := f.stp.takePreparedForkSet([]*model.Block{f.block})
+		_, _, _, _, snapshot := takenSet(f.stp, []*model.Block{f.block})
 		f.stp.PrepareBlock(f.block)
 		waitForkDone(t, f.stp, 1)
 		require.False(t, f.stp.reserveReorgMemory(room-100, snapshot), "the completed set is charged")
@@ -1590,7 +1609,7 @@ func TestForkAndReorgGates_ChargeWhatTheOtherReserved(t *testing.T) {
 
 	t.Run("a completed set retired after the reorg takes its snapshot is charged", func(t *testing.T) {
 		f := newForkFixture(t)
-		_, _, _, cancelled, snapshot := f.stp.takePreparedForkSet([]*model.Block{f.block})
+		_, _, _, cancelled, snapshot := takenSet(f.stp, []*model.Block{f.block})
 		require.Zero(t, cancelled)
 
 		f.stp.PrepareBlock(f.block)
@@ -1674,7 +1693,7 @@ func TestForkAndReorgGates_ChargeWhatTheOtherReserved(t *testing.T) {
 
 	t.Run("a set retired while its build runs is charged until a GC after the build ends", func(t *testing.T) {
 		f := newForkFixture(t)
-		_, _, _, _, snapshot := f.stp.takePreparedForkSet([]*model.Block{f.block})
+		_, _, _, _, snapshot := takenSet(f.stp, []*model.Block{f.block})
 
 		var once sync.Once
 
@@ -1753,4 +1772,65 @@ func TestForkAndReorgGates_ChargeWhatTheOtherReserved(t *testing.T) {
 		require.NoError(t, err)
 		require.True(t, fits)
 	})
+}
+
+// cancelOnCloseStore cancels when the last of n readers is closed: the reads are over, and the build is
+// in its tail, the wait for the inserters and the freeze.
+type cancelOnCloseStore struct {
+	blob.Store
+	cancel context.CancelFunc
+	left   atomic.Int32
+}
+
+func (c *cancelOnCloseStore) GetIoReader(ctx context.Context, key []byte, fileType fileformat.FileType, opts ...options.FileOption) (io.ReadCloser, error) {
+	r, err := c.Store.GetIoReader(ctx, key, fileType, opts...)
+	if err != nil {
+		return nil, err
+	}
+
+	return &cancelOnClose{ReadCloser: r, c: c}, nil
+}
+
+type cancelOnClose struct {
+	io.ReadCloser
+	c *cancelOnCloseStore
+}
+
+func (r *cancelOnClose) Close() error {
+	err := r.ReadCloser.Close()
+	if r.c.left.Add(-1) == 0 {
+		r.c.cancel()
+	}
+
+	return err
+}
+
+// A build cancelled after its reads, or during its freeze, ends with the cancellation, not with a frozen
+// set: the tail of the build is what a reorg waits for, and the wait is bounded.
+func TestPrepareForkBlock_BuildCancelledInItsTailEnds(t *testing.T) {
+	f := newForkFixture(t)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	store := &cancelOnCloseStore{Store: f.stp.subtreeStore, cancel: cancel}
+	store.left.Store(int32(len(f.block.Subtrees)))
+	f.stp.subtreeStore = store
+
+	subtrees := make(map[chainhash.Hash]int)
+	for _, st := range f.block.Subtrees {
+		subtrees[*st] = len(subtrees)
+	}
+
+	set, _, err := f.stp.createTransactionMap(ctx, subtrees, len(subtrees), f.block.TransactionCount, txMapBuild{workers: 1})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, set)
+
+	// cancelled after the check before the freeze: the freeze itself ends
+	f.stp.subtreeStore = store.Store
+	freezeCtx := &cancelAfterCtx{Context: context.Background(), n: 1}
+
+	set, _, err = f.stp.createTransactionMap(freezeCtx, subtrees, len(subtrees), f.block.TransactionCount, txMapBuild{workers: 1})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, set)
 }

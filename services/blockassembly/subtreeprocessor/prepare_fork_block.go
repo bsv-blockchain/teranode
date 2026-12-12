@@ -5,6 +5,7 @@ import (
 	"runtime"
 	"slices"
 	"sync/atomic"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
@@ -32,6 +33,7 @@ type forkPrepared struct {
 	conflicting []chainhash.Hash
 	err         error
 	reserved    uint64 // what its gate reserved, until its build ends; guarded by preparedMu
+	allocating  bool   // set when the set's build starts; only the build's goroutine reads and writes it
 
 	// lost is the lost block's delta against the competitor's set, started when the competitor's set
 	// is built and shared with its child. firstMask is the competitor's hashes in the child's set,
@@ -49,7 +51,7 @@ type forkPrepared struct {
 // retired set can be collected once its build ends while its charge stays.
 type forkCharge struct {
 	done      chan struct{}
-	txCount   uint64 // set before done is closed
+	txCount   uint64 // set before done is closed, and only if the build of the set started
 	maskBytes uint64 // the first-winner mask's, set before done is closed
 }
 
@@ -62,6 +64,15 @@ type retiredForkSet struct {
 	gcCycle   uint64
 	recorded  bool
 }
+
+// retiredBuildWait is how long a reorg waits for the builders of discarded sets to end. A cancelled
+// builder stops at the next context check: between reads, after its inserters are joined and before its
+// freeze, and between the partitions of the freeze, so it ends within one subtree read or one partition's
+// layout. One stuck in a store read that ignores its context is not waited for past this: the reorg
+// declines the fast path and runs the slow path, which costs seconds on a large block, so five seconds
+// is the most a stuck builder adds. That slow path then runs beside the stuck builder with no memory
+// gate, while the builder still holds its partial set. A variable so a test can shorten it.
+var retiredBuildWait = 5 * time.Second
 
 // forkPrepareWorkers is how many workers a prepare for a fork builds with: a quarter of the cores,
 // so intake keeps the rest while a set of up to a billion hashes is built. Go has no priorities, so
@@ -114,7 +125,11 @@ func (stp *SubtreeProcessor) endForkReservation(e *forkPrepared) {
 	stp.preparedMu.Lock()
 	stp.forkReserved -= e.reserved
 	if e.charge != nil {
-		e.charge.txCount = e.txCount
+		// a build that failed before it started allocated no set, whatever count it had sized it by
+		if e.allocating {
+			e.charge.txCount = e.txCount
+		}
+
 		e.charge.maskBytes = uint64(len(e.firstMask)) * 8
 	}
 
@@ -649,6 +664,8 @@ func (stp *SubtreeProcessor) markFirstWinner(ctx context.Context, e *forkPrepare
 // buildForkTxMap builds the set of every subtree of e's blocks, bounded to a quarter of the cores,
 // with the subtrees that are still to be checked verified.
 func (stp *SubtreeProcessor) buildForkTxMap(ctx context.Context, e *forkPrepared) (err error) {
+	e.allocating = true
+
 	subtrees := make(map[chainhash.Hash]int)
 
 	for _, list := range e.subtrees {
@@ -773,27 +790,17 @@ func (stp *SubtreeProcessor) releaseForkPrepared() {
 	}
 }
 
-// takePreparedForkSet returns the set prepared for exactly these blocks, in this order, with these
-// subtree lists, if it is built and the tip is still the one it was prepared against. A set that
-// is still being built is not used: it runs on a quarter of the cores and the reorg's own build
-// runs on all of them, so its build is cancelled, and ended, instead. The wait for that end has no
-// limit. A cancel stops only the work that checks the context: a subtree already opened is still
-// read, checked and inserted, depending on the store, and the set can still be frozen. Every
-// prepared set is let go, taken or not, and a set for other blocks is ended the same way, so the
-// reorg can also wait on the build of a set it does not need. The fourth return value
-// bounds a discarded set's allocation, which can remain in the heap until GC after cancellation.
-// The fifth return value identifies the retirements admission must charge after this take.
-func (stp *SubtreeProcessor) takePreparedForkSet(blocks []*model.Block) (*SortedHashSet, []chainhash.Hash, bool, uint64, uint64) {
-	taken, discarded, retiredSnapshot := stp.takePreparedFork(blocks)
-	if taken == nil {
-		return nil, nil, false, discarded, retiredSnapshot
-	}
-
-	return taken.txMap, taken.conflicting, true, discarded, retiredSnapshot
-}
-
-// takePreparedFork is takePreparedForkSet that returns the entry, nil when there is none to use.
-func (stp *SubtreeProcessor) takePreparedFork(blocks []*model.Block) (*forkPrepared, uint64, uint64) {
+// takePreparedFork returns the entry prepared for exactly these blocks, in this order, with these subtree
+// lists, if it is built and the tip is still the one it was prepared against; nil when there is none to
+// use. A set that is still being built is not used: it runs on a quarter of the cores and the reorg's own
+// build runs on all of them, so its build is cancelled instead. A cancel stops the work at the next
+// context check: a read already in the store, or one partition's layout, still runs to its end. Every
+// prepared set is let go, taken or not, and a set for other blocks is cancelled the same way. The reorg
+// waits for the retired builders to end, at most retiredBuildWait: past it the error is set, nothing is
+// returned for use, and the retired sets stay charged. The second return value bounds a discarded set's
+// allocation, which can remain in the heap until GC after cancellation. The third identifies the
+// retirements admission must charge after this take.
+func (stp *SubtreeProcessor) takePreparedFork(blocks []*model.Block) (*forkPrepared, uint64, uint64, error) {
 	gcCycle := reorgGCCycles()
 
 	// Every entry leaves the slot for the retired list under one lock, so the gate of a fork hint that
@@ -830,7 +837,7 @@ func (stp *SubtreeProcessor) takePreparedFork(blocks []*model.Block) (*forkPrepa
 
 	for _, e := range entries {
 		if e != taken {
-			// cancelled, its build ended, and its set charged: it can stay allocated until a GC
+			// cancelled, and its set charged: it can stay allocated until a GC
 			e.cancel()
 			continue
 		}
@@ -840,8 +847,8 @@ func (stp *SubtreeProcessor) takePreparedFork(blocks []*model.Block) (*forkPrepa
 			usable = e.err == nil && !stp.forkStale(e)
 		default:
 			// Still being built: the reorg builds its own on all cores. The build is cancelled and
-			// waited for, for as long as the work the cancel does not stop takes (see above). Its
-			// partial set may remain allocated until GC, so the reorg gate charges the full set as a bound.
+			// waited for below, at most retiredBuildWait. Its partial set may remain allocated until
+			// GC, so the reorg gate charges the full set as a bound.
 		}
 
 		if usable {
@@ -858,14 +865,25 @@ func (stp *SubtreeProcessor) takePreparedFork(blocks []*model.Block) (*forkPrepa
 		skip = taken.charge
 	}
 
-	// the processor waits with no limit: every retired builder is cancelled, so its own gate wait ends
-	retiredBytes, _ := stp.retiredForkBytes(context.Background(), gcCycle, skip)
-
-	if !usable {
-		return nil, retiredBytes, retiredSnapshot
+	// every retired builder is cancelled, so its own gate wait ends; one stuck in a read is not waited for
+	retiredBytes, err := stp.retiredForkBytesWithin(gcCycle, skip)
+	if err != nil {
+		return nil, 0, retiredSnapshot, err
 	}
 
-	return taken, retiredBytes, retiredSnapshot
+	if !usable {
+		return nil, retiredBytes, retiredSnapshot, nil
+	}
+
+	return taken, retiredBytes, retiredSnapshot, nil
+}
+
+// retiredForkBytesWithin is retiredForkBytes that gives up after retiredBuildWait.
+func (stp *SubtreeProcessor) retiredForkBytesWithin(sampleCycle uint64, skip *forkCharge) (uint64, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), retiredBuildWait)
+	defer cancel()
+
+	return stp.retiredForkBytes(ctx, sampleCycle, skip)
 }
 
 // matches reports whether e was prepared for exactly these blocks and subtree lists.

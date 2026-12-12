@@ -1,0 +1,28 @@
+diff --git a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
+index 753dcf9bd..db07e6f56 100644
+--- a/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
++++ b/services/blockassembly/subtreeprocessor/SubtreeProcessor.go
+@@ -10703,6 +10703,7 @@ func (stp *SubtreeProcessor) createTransactionMap(ctx context.Context, blockSubt
+ 
+ 	// the group's context ends with g.Wait: the caller's is the one that says the build was cancelled
+ 	callerCtx := ctx
++	_ = callerCtx
+ 
+ 	g, ctx := errgroup.WithContext(ctx)
+ 	util.SafeSetLimit(stp.logger, g, concurrentSubtreeReads)
+@@ -10800,14 +10801,11 @@ func (stp *SubtreeProcessor) createTransactionMap(ctx context.Context, blockSubt
+ 	}
+ 
+ 	// a cancelled build, a fork's that a reorg waits for, ends before the freeze, which takes seconds on a large set
+-	if err = callerCtx.Err(); err != nil {
+-		return nil, nil, errors.NewProcessingError("transaction map build cancelled", err)
+-	}
+ 
+ 	// The set is fully built and has no further writers: freeze it, which lays
+ 	// the hashes out sorted for the ~hundreds of millions of Exists probes in
+ 	// processRemainderTxHashes and dequeueDuringBlockMovement.
+-	if err = transactionMap.FreezeContext(callerCtx, workers); err != nil {
++	if err = transactionMap.FreezeContext(context.Background(), workers); err != nil {
+ 		return nil, nil, errors.NewProcessingError("error freezing transaction map", err)
+ 	}
+ 

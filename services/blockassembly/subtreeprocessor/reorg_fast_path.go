@@ -97,9 +97,16 @@ func (stp *SubtreeProcessor) reorgInPlace(ctx context.Context, moveBackBlocks, m
 	plan, reason := stp.planFastReorg(ctx, moveBackBlocks, moveForwardBlocks, moveBackConflicting)
 	if plan == nil {
 		// the sets prepared for the winners are no use to the slow path, which allocates next: their
-		// builds are cancelled and ended first, as the take does, for a decline before the take too
+		// builds are cancelled first, and waited for at most retiredBuildWait as the take does, for a
+		// decline before the take too
 		stp.releaseForkPrepared()
-		_, _ = stp.retiredForkBytes(context.Background(), reorgGCCycles(), nil)
+
+		if reason != "retired_build_running" { // that wait has just timed out
+			if _, err := stp.retiredForkBytesWithin(reorgGCCycles(), nil); err != nil {
+				stp.logger.Warnf("[reorgInPlace] a discarded set's build is still running after declining for %s: %v", reason, err)
+			}
+		}
+
 		stp.declineFastPath(reason)
 
 		return nil, nil
@@ -186,7 +193,12 @@ func (stp *SubtreeProcessor) planFastReorg(ctx context.Context, moveBackBlocks, 
 
 	// A set prepared while the winners were validated is not read again below. The gate charges it all
 	// the same: the live figure is the heap the last GC found, which need not include a set built since.
-	prepared, cancelledSetBytes, retiredSnapshot := stp.takePreparedFork(moveForwardBlocks)
+	prepared, cancelledSetBytes, retiredSnapshot, err := stp.takePreparedFork(moveForwardBlocks)
+	if err != nil {
+		stp.logger.Warnf("[reorgInPlace] a discarded set's build is still running, declining: %v", err)
+
+		return nil, "retired_build_running"
+	}
 
 	// The lost block is charged like a winner: D1 and its subtrees' nodes and inpoints grow with it.
 	setBytes := lost.TransactionCount * fastPathSetBytesPerHash
@@ -225,10 +237,7 @@ func (stp *SubtreeProcessor) planFastReorg(ctx context.Context, moveBackBlocks, 
 
 	plan := &fastReorgPlan{subtrees: subtrees}
 
-	var (
-		conflicting []chainhash.Hash
-		err         error
-	)
+	var conflicting []chainhash.Hash
 
 	if prepared != nil {
 		plan.winners, conflicting = prepared.txMap, prepared.conflicting
