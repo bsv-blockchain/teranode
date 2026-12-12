@@ -9,38 +9,46 @@ import (
 )
 
 const (
-	paidStatusSessionLimit    = 2048
-	paidStatusSessionIdle     = 10 * time.Minute
-	paidStatusSessionMessages = 512
+	paidStatusSessionLimit     = 2048
+	paidStatusSessionsPerPayer = 8
+	paidStatusSessionIdle      = 10 * time.Minute
+	paidStatusSessionMessages  = 512
 )
 
 // Keep the SDK's identity index and nonce replay protection. The list tracks
 // sessions in order of activity, and every removal also clears the SDK indexes.
 type paidStatusSessions struct {
-	mu      sync.Mutex
-	sdk     *auth.DefaultSessionManager
-	byNonce map[string]*list.Element
-	active  list.List
-	limit   int
-	idle    time.Duration
-	now     func() time.Time
+	mu         sync.Mutex
+	sdk        *auth.DefaultSessionManager
+	byNonce    map[string]*list.Element
+	byIdentity map[string]int
+	active     list.List
+	limit      int
+	idle       time.Duration
+	now        func() time.Time
 }
 
 type paidStatusSession struct {
-	session *auth.PeerSession
-	touched time.Time
-	claimed int
+	session  *auth.PeerSession
+	identity string
+	touched  time.Time
+	claimed  int
 }
 
 func newPaidStatusSessions(limit int, idle time.Duration, now func() time.Time) *paidStatusSessions {
 	return &paidStatusSessions{
 		sdk: auth.NewSessionManager(), byNonce: make(map[string]*list.Element),
-		limit: limit, idle: idle, now: now,
+		limit: limit, idle: idle, now: now, byIdentity: make(map[string]int),
 	}
 }
 
 func (s *paidStatusSessions) remove(item *list.Element) {
-	session := item.Value.(*paidStatusSession).session
+	entry := item.Value.(*paidStatusSession)
+	session := entry.session
+	s.byIdentity[entry.identity]--
+	if s.byIdentity[entry.identity] == 0 {
+		delete(s.byIdentity, entry.identity)
+	}
 	s.sdk.RemoveSession(session)
 	delete(s.byNonce, session.SessionNonce)
 	s.active.Remove(item)
@@ -63,7 +71,21 @@ func (s *paidStatusSessions) AddSession(session *auth.PeerSession) error {
 	if err := s.sdk.AddSession(session); err != nil {
 		return err
 	}
-	s.byNonce[session.SessionNonce] = s.active.PushBack(&paidStatusSession{session: session, touched: now})
+	identity := ""
+	if session.PeerIdentityKey != nil {
+		identity = session.PeerIdentityKey.ToDERHex()
+	}
+	if s.byIdentity[identity] >= paidStatusSessionsPerPayer {
+		// Evict the caller's oldest session before considering another payer.
+		for item := s.active.Front(); item != nil; item = item.Next() {
+			if item.Value.(*paidStatusSession).identity == identity {
+				s.remove(item)
+				break
+			}
+		}
+	}
+	s.byIdentity[identity]++
+	s.byNonce[session.SessionNonce] = s.active.PushBack(&paidStatusSession{session: session, identity: identity, touched: now})
 	if s.active.Len() > s.limit {
 		s.remove(s.active.Front())
 	}

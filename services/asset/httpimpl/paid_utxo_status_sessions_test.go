@@ -39,6 +39,18 @@ func TestPaidStatusSessionsBoundAndExpire(t *testing.T) {
 	require.False(t, sessions.HasSession(identity.PublicKey.ToDERHex()))
 	require.False(t, sessions.ClaimMessageNonce(third.SessionNonce, "message"))
 	require.Empty(t, sessions.byNonce)
+	require.Empty(t, sessions.byIdentity)
+
+	other, err := wallet.NewTestWalletForRandomKey(t).GetPublicKey(t.Context(), wallet.GetPublicKeyArgs{IdentityKey: true}, "")
+	require.NoError(t, err)
+	sessions = newPaidStatusSessions(paidStatusSessionsPerPayer+1, time.Minute, time.Now)
+	require.NoError(t, sessions.AddSession(&auth.PeerSession{SessionNonce: "other", PeerIdentityKey: other.PublicKey}))
+	for i := range paidStatusSessionsPerPayer + 1 {
+		require.NoError(t, sessions.AddSession(&auth.PeerSession{SessionNonce: strconv.Itoa(i), PeerIdentityKey: identity.PublicKey}))
+	}
+	require.True(t, sessions.HasSession("other"))
+	require.False(t, sessions.HasSession("0"))
+	require.Equal(t, paidStatusSessionsPerPayer, sessions.byIdentity[identity.PublicKey.ToDERHex()])
 }
 
 func TestPaidStatusSessionRetiresBeforeDroppingNonceHistory(t *testing.T) {

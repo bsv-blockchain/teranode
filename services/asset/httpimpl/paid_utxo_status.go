@@ -52,7 +52,7 @@ type paidStatusResponse struct {
 // existing response only to the same authenticated principal and operation. The
 // receipt store stamps completed observations and checks freshness on replays.
 type paidStatusReceipts interface {
-	Redeem(ctx context.Context, txid, requestHash string, run func() (paidStatusResponse, error)) (paidStatusResponse, error)
+	Redeem(ctx context.Context, payer, txid, requestHash string, run func() (paidStatusResponse, error)) (paidStatusResponse, error)
 }
 
 // Keep only the bounded response needed to atomically persist the observation.
@@ -160,7 +160,7 @@ func newPaidUTXOStatusHandler(payee wallet.Interface, price int, receipts paidSt
 		}
 		txid := tx.TxID().String()
 
-		reply, err := receipts.Redeem(r.Context(), txid, requestHash, func() (paidStatusResponse, error) {
+		reply, err := receipts.Redeem(r.Context(), payer.ToDERHex(), txid, requestHash, func() (paidStatusResponse, error) {
 			attempt := &receiptAttempt{txid: txid, label: fmt.Sprintf("utxo-status-%x", sha256.Sum256([]byte(txid+requestHash)))}
 			ctx := repository.WithOutpointLogRedaction(context.WithValue(r.Context(), receiptAttemptKey{}, attempt))
 			captured := &paidStatusCapture{header: make(http.Header), limit: maxRecords*utxoStatusRecordMaxBytes + 1024}
@@ -220,6 +220,12 @@ func verifiedStatusPayment(w http.ResponseWriter, ctx context.Context, header st
 		http.Error(w, "Insufficient payment", http.StatusBadRequest)
 		return nil
 	}
+	// Refuse a transaction that cannot fund its outputs before allocating a
+	// receipt. The payee wallet remains responsible for proofs and scripts.
+	if !statusPaymentFunded(beef, tx) {
+		http.Error(w, "Unfunded payment", http.StatusBadRequest)
+		return nil
+	}
 	forSelf := true
 	key, err := payee.GetPublicKey(ctx, wallet.GetPublicKeyArgs{EncryptionArgs: wallet.EncryptionArgs{
 		ProtocolID:   wallet.Protocol{SecurityLevel: wallet.SecurityLevelEveryAppAndCounterparty, Protocol: "3241645161d8"},
@@ -241,6 +247,38 @@ func verifiedStatusPayment(w http.ResponseWriter, ctx context.Context, header st
 	}
 
 	return tx
+}
+
+func statusPaymentFunded(beef *transaction.Beef, tx *transaction.Transaction) bool {
+	const maxSatoshis = 2100000000000000
+	var available uint64
+	seen := make(map[transaction.Outpoint]struct{}, len(tx.Inputs))
+	for _, input := range tx.Inputs {
+		if input == nil || input.SourceTXID == nil {
+			return false
+		}
+		point := transaction.Outpoint{Txid: *input.SourceTXID, Index: input.SourceTxOutIndex}
+		if _, duplicate := seen[point]; duplicate {
+			return false
+		}
+		seen[point] = struct{}{}
+		parent := beef.FindTransactionByHash(input.SourceTXID)
+		if parent == nil || uint64(input.SourceTxOutIndex) >= uint64(len(parent.Outputs)) {
+			return false
+		}
+		output := parent.Outputs[input.SourceTxOutIndex]
+		if output == nil || output.Satoshis > maxSatoshis-available {
+			return false
+		}
+		available += output.Satoshis
+	}
+	for _, output := range tx.Outputs {
+		if output == nil || output.Satoshis > available {
+			return false
+		}
+		available -= output.Satoshis
+	}
+	return len(tx.Inputs) != 0
 }
 
 func writePaidStatusResponse(w http.ResponseWriter, reply paidStatusResponse, err error, satoshis uint64) {

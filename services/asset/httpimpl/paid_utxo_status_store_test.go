@@ -74,7 +74,7 @@ func TestPaidStatusPostgresReceipts(t *testing.T) {
 	store := newPaidStatusTestStore(t, dsn)
 	ctx := context.Background()
 	crash := errors.NewError("simulated loss after wallet acceptance")
-	_, err := store.Redeem(ctx, "tx", "original", func() (paidStatusResponse, error) {
+	_, err := store.Redeem(ctx, "payer", "tx", "original", func() (paidStatusResponse, error) {
 		return paidStatusResponse{}, crash
 	})
 	require.ErrorIs(t, err, crash)
@@ -99,7 +99,7 @@ func TestPaidStatusPostgresReceipts(t *testing.T) {
 			st = replica
 		}
 		wg.Go(func() {
-			res, e := st.Redeem(ctx, "tx", "original", func() (paidStatusResponse, error) {
+			res, e := st.Redeem(ctx, "payer", "tx", "original", func() (paidStatusResponse, error) {
 				calls.Add(1)
 				if err := st.pool.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&seen); err != nil {
 					return paidStatusResponse{}, err
@@ -126,7 +126,7 @@ func TestPaidStatusPostgresReceipts(t *testing.T) {
 	}
 	_, err = store.pool.Exec(ctx, `UPDATE teranode_paid_utxo_status SET observed_at=now()-interval '30 seconds' WHERE txid='tx'`)
 	require.NoError(t, err)
-	_, err = replica.Redeem(ctx, "tx", "original", noWork)
+	_, err = replica.Redeem(ctx, "payer", "tx", "original", noWork)
 	require.ErrorIs(t, err, errStatusExpired)
 	n, deleted, err := store.pruneBatch(ctx)
 	require.NoError(t, err)
@@ -135,7 +135,7 @@ func TestPaidStatusPostgresReceipts(t *testing.T) {
 	var cleared bool
 	require.NoError(t, store.pool.QueryRow(ctx, `SELECT response IS NULL FROM teranode_paid_utxo_status WHERE txid='tx'`).Scan(&cleared))
 	require.True(t, cleared)
-	_, err = replica.Redeem(ctx, "tx", "changed", noWork)
+	_, err = replica.Redeem(ctx, "payer", "tx", "changed", noWork)
 	require.ErrorIs(t, err, errPaymentReused)
 
 	_, err = store.pool.Exec(ctx, `UPDATE teranode_paid_utxo_status SET observed_at=now()-interval '25 hours' WHERE txid='tx'`)
@@ -168,7 +168,7 @@ func TestPaidStatusDuplicatesDoNotHoldReceiptConnections(t *testing.T) {
 		return paidStatusResponse{Status: http.StatusOK, Body: []byte("evidence")}, nil
 	}
 	workers.Go(func() {
-		_, err := store.Redeem(ctx, "pending", "request", func() (paidStatusResponse, error) {
+		_, err := store.Redeem(ctx, "payer", "pending", "request", func() (paidStatusResponse, error) {
 			close(entersWallet)
 			select {
 			case <-releaseWallet:
@@ -190,7 +190,7 @@ func TestPaidStatusDuplicatesDoNotHoldReceiptConnections(t *testing.T) {
 	acquisitions := store.pool.Stat().AcquireCount()
 	for range 8 {
 		workers.Go(func() {
-			_, err := store.Redeem(ctx, "pending", "request", func() (paidStatusResponse, error) {
+			_, err := store.Redeem(ctx, "payer", "pending", "request", func() (paidStatusResponse, error) {
 				return paidStatusResponse{}, errors.NewError("duplicate unexpectedly entered wallet")
 			})
 			errs <- err
@@ -199,9 +199,14 @@ func TestPaidStatusDuplicatesDoNotHoldReceiptConnections(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return store.pool.Stat().AcquireCount() >= acquisitions+8
 	}, 2*time.Second, 20*time.Millisecond, "duplicates must release their pooled connection")
+	_, err = store.Redeem(ctx, "payer", "another-payment", "another request", func() (paidStatusResponse, error) {
+		t.Error("second concurrent wallet operation for the same payer")
+		return paidStatusResponse{}, nil
+	})
+	require.ErrorIs(t, err, errStatusReceiptFull)
 	other, stopOther := context.WithTimeout(ctx, 2*time.Second)
 	defer stopOther()
-	_, err = store.Redeem(other, "independent", "another request", work)
+	_, err = store.Redeem(other, "independent-payer", "independent", "another request", work)
 	require.NoError(t, err)
 	// Leave the initial payment suspended until independent work finishes.
 	// Its blocked duplicates must then return the original fulfilled receipt.
@@ -209,6 +214,8 @@ func TestPaidStatusDuplicatesDoNotHoldReceiptConnections(t *testing.T) {
 	for range 9 {
 		require.NoError(t, <-errs)
 	}
+	_, err = store.Redeem(ctx, "payer", "another-payment", "another request", work)
+	require.NoError(t, err)
 }
 
 func TestPaidStatusSlowWalletRefusalLeavesCapacityForReplay(t *testing.T) {
@@ -225,7 +232,7 @@ func TestPaidStatusSlowWalletRefusalLeavesCapacityForReplay(t *testing.T) {
 	work := func() (paidStatusResponse, error) {
 		return paidStatusResponse{Status: http.StatusOK, Body: []byte("evidence")}, nil
 	}
-	saved, err := store.Redeem(ctx, "fulfilled", "request", work)
+	saved, err := store.Redeem(ctx, "payer", "fulfilled", "request", work)
 	require.NoError(t, err)
 
 	entered := make(chan struct{})
@@ -234,7 +241,7 @@ func TestPaidStatusSlowWalletRefusalLeavesCapacityForReplay(t *testing.T) {
 	done := make(chan error, 1)
 	go func() {
 		defer close(done)
-		_, err := store.Redeem(ctx, "wallet-refusal", "request", func() (paidStatusResponse, error) {
+		_, err := store.Redeem(ctx, "payer", "wallet-refusal", "request", func() (paidStatusResponse, error) {
 			close(entered)
 			select {
 			case <-release:
@@ -256,12 +263,12 @@ func TestPaidStatusSlowWalletRefusalLeavesCapacityForReplay(t *testing.T) {
 		t.Error("wallet called for a replay or while the new-payment limit is full")
 		return paidStatusResponse{}, nil
 	}
-	_, err = store.Redeem(ctx, "new", "request", forbidden)
+	_, err = store.Redeem(ctx, "other-payer", "new", "request", forbidden)
 	require.ErrorIs(t, err, errStatusReceiptFull)
 	response := httptest.NewRecorder()
 	writePaidStatusResponse(response, paidStatusResponse{}, err, 7)
 	require.Equal(t, http.StatusServiceUnavailable, response.Code)
-	replayed, err := store.Redeem(ctx, "fulfilled", "request", forbidden)
+	replayed, err := store.Redeem(ctx, "payer", "fulfilled", "request", forbidden)
 	require.NoError(t, err)
 	require.Equal(t, saved, replayed)
 	close(release)

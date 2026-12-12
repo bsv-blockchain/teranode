@@ -121,6 +121,7 @@ func TestPaidStatusRemittanceOutput(t *testing.T) {
 	}{
 		{"quoted payment", 7, recipient, ""},
 		{"underpaid", 6, recipient, "Insufficient payment"},
+		{"unfunded", 1001, recipient, "Unfunded payment"},
 		{"wrong recipient", 7, other, "Incorrect payment recipient"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

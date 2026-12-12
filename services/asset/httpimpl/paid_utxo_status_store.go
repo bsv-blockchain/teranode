@@ -3,6 +3,7 @@ package httpimpl
 import (
 	"context"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/bsv-blockchain/teranode/errors"
@@ -23,6 +24,7 @@ const (
 type postgresStatusReceipts struct {
 	pool        *pgxpool.Pool
 	redemptions chan struct{}
+	payers      sync.Map // authenticated identity -> in-flight redemption, bounded by pool size
 	logger      ulogger.Logger
 	cancel      context.CancelFunc
 	done        chan struct{}
@@ -125,15 +127,21 @@ func (s *postgresStatusReceipts) sweep(parent context.Context) {
 	}
 }
 
-func (s *postgresStatusReceipts) Redeem(ctx context.Context, txid, key string, run func() (paidStatusResponse, error)) (paidStatusResponse, error) {
-	for {
-		result, err := s.redeemOnce(ctx, txid, key, run)
+func (s *postgresStatusReceipts) Redeem(ctx context.Context, payer, txid, key string, run func() (paidStatusResponse, error)) (paidStatusResponse, error) {
+	for delay := statusReceiptLockRetry; ; delay = min(2*delay, time.Second) {
+		result, err := s.redeemOnce(ctx, payer, txid, key, run)
 		if !errors.Is(err, errStatusReceiptBusy) {
+			var rejected *unfulfilledPayment
+			if err != nil && ctx.Err() == nil && !errors.Is(err, errStatusReceiptFull) &&
+				!errors.Is(err, errPaymentReused) && !errors.Is(err, errStatusExpired) &&
+				!errors.As(err, &rejected) {
+				s.logger.Warnf("Paid UTXO status redemption unavailable (%T)", err)
+			}
 			return result, err
 		}
 		// A duplicate waits outside the transaction and pool. It can recover
 		// the same receipt after the replica processing it commits.
-		timer := time.NewTimer(statusReceiptLockRetry)
+		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
 			timer.Stop()
@@ -143,12 +151,15 @@ func (s *postgresStatusReceipts) Redeem(ctx context.Context, txid, key string, r
 	}
 }
 
-func (s *postgresStatusReceipts) redeemOnce(ctx context.Context, txid, key string, run func() (paidStatusResponse, error)) (paidStatusResponse, error) {
+func (s *postgresStatusReceipts) redeemOnce(ctx context.Context, payer, txid, key string, run func() (paidStatusResponse, error)) (paidStatusResponse, error) {
 	var result paidStatusResponse
-	admitted := false
+	admitted, ownsPayer := false, false
 	defer func() {
 		if admitted {
 			<-s.redemptions
+		}
+		if ownsPayer {
+			s.payers.Delete(payer)
 		}
 	}()
 	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
@@ -179,6 +190,14 @@ func (s *postgresStatusReceipts) redeemOnce(ctx context.Context, txid, key strin
 		if !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
+
+		// A payer can have many sessions and transaction IDs. Only one new
+		// payment per authenticated identity may occupy a slot on this replica.
+		// Reads of an existing receipt above never consume this allowance.
+		if _, busy := s.payers.LoadOrStore(payer, struct{}{}); busy {
+			return errStatusReceiptFull
+		}
+		ownsPayer = true
 
 		// Keep one connection and the transaction-scoped lock across wallet
 		// acceptance. Leave at least one connection for replays and pruning
