@@ -750,6 +750,13 @@ type ValidateSubtree struct {
 	// CheckSubtreeFromBlock). Its cache probe uses the block probe pool, so a burst
 	// of peer-announced subtrees cannot delay it.
 	FromBlock bool
+
+	// StoredTxsChecked marks a FromBlock subtree every stored tx of which the caller has
+	// already checked at the block's height (checkStoredTxsAtHeight): one CheckBlockSubtrees'
+	// level or batched pass carried in full. The pass over the subtree then takes the txs it
+	// finds as they are, instead of reading every record of the subtree again. Leave it unset
+	// for a subtree whose txs that pass did not all see.
+	StoredTxsChecked bool
 }
 
 type metaSliceItem struct {
@@ -1020,10 +1027,15 @@ func (u *Server) ValidateSubtreeInternal(ctx context.Context, v ValidateSubtree,
 			}
 		}
 
-		if v.FromBlock {
-			if err = u.checkStoredConflictingAtHeight(ctx, txHashes, txMetaSlice, nil, blockHeight, validator.ProcessOptions(validationOptions...)); err != nil {
+		if v.FromBlock && !v.StoredTxsChecked {
+			var cleared int
+
+			cleared, err = u.checkStoredTxsAtHeight(ctx, txHashes, txMetaSlice, nil, blockHeight, blockIds, false, validator.ProcessOptions(validationOptions...))
+			if err != nil {
 				return nil, err
 			}
+
+			missed += cleared
 		}
 
 		if missed > 0 {

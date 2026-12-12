@@ -64,6 +64,7 @@ func TestConformance(t *testing.T) {
 	t.Run("set locked behavior", func(t *testing.T) { tests.SetLockedBehavior(t, newTestStore(t)) })
 	t.Run("set conflicting behavior", func(t *testing.T) { tests.SetConflictingBehavior(t, newTestStore(t)) })
 	t.Run("set mined unmined since", func(t *testing.T) { tests.SetMinedUnminedSince(t, newTestStore(t)) })
+	t.Run("batch decorate lock time", func(t *testing.T) { tests.BatchDecorateLockTime(t, newTestStore(t)) })
 	t.Run("spend idempotent", func(t *testing.T) { tests.SpendIdempotent(t, newTestStore(t)) })
 	t.Run("spend and create", func(t *testing.T) { tests.SpendAndCreate(t, newTestStore(t)) })
 	t.Run("spend and create create only", func(t *testing.T) { tests.SpendAndCreateCreateOnly(t, newTestStore(t)) })

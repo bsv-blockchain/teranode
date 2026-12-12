@@ -162,7 +162,9 @@ func newCachedCheckServer(t *testing.T, store utxo.Store, tSettings *settings.Se
 			Bits:           model.NBit{},
 			Nonce:          1,
 		},
-		Height:   200,
+		// under the rules the fixtures' records were validated at (122, 123, mined at 100):
+		// regtest's Chronicle is at 200, and a block there checks every record again in full
+		Height:   150,
 		Subtrees: []*chainhash.Hash{rootHash},
 	}
 
@@ -193,8 +195,9 @@ func newCachedCheckServer(t *testing.T, store utxo.Store, tSettings *settings.Se
 // one read as a member of the walk (phase 2), and one GetMeta as a member of the
 // counter-conflicting union (phase 3). One more is for the reads that discover
 // which cached transactions are conflicting, when those come from the store
-// rather than the subtree trailer, two are the check at the block's height
-// (checkStoredTxAtHeight: the tx's body and its parent), and one is headroom.
+// rather than the subtree trailer, two are for the check at the block's height
+// (checkStoredAtHeight reads bodies and parents in batches, so it costs fewer),
+// and one is headroom.
 func Test_checkCachedSubtreesAgainstCandidateChain_scaling(t *testing.T) {
 	const chainLength = 200
 

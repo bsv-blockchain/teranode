@@ -2,6 +2,7 @@ package subtreevalidation
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	bt "github.com/bsv-blockchain/go-bt/v2"
@@ -29,6 +30,9 @@ import (
 // These tests pin that CheckBlockSubtrees re-derives the ancestry-sensitive part
 // of the verdict for cached subtrees, and that it costs nothing when there is
 // nothing to re-derive.
+
+// cachedBlockHeight is the height of the blocks boundBlock builds.
+const cachedBlockHeight = 200
 
 // conflictingFlagStore answers BatchDecorate from an explicit set.
 //
@@ -64,7 +68,17 @@ func (c *conflictingFlagStore) ConflictingTxHashes(_ context.Context) ([]chainha
 	return hashes, true, nil
 }
 
-func (c *conflictingFlagStore) BatchDecorate(_ context.Context, items []*utxo.UnresolvedMetaData, _ ...fields.FieldName) error {
+func (c *conflictingFlagStore) BatchDecorate(ctx context.Context, items []*utxo.UnresolvedMetaData, readFields ...fields.FieldName) error {
+	// the batched reads of the bodies and parents a check at the block's height needs are
+	// answered by the wrapped store's Get, which the tests mock per tx
+	if slices.Contains(readFields, fields.Tx) || slices.Contains(readFields, fields.IsCoinbase) {
+		for _, item := range items {
+			item.Data, item.Err = c.Store.Get(ctx, &item.Hash, readFields...)
+		}
+
+		return nil
+	}
+
 	for _, item := range items {
 		if c.notFound[item.Hash] {
 			item.Data = nil
@@ -73,7 +87,9 @@ func (c *conflictingFlagStore) BatchDecorate(_ context.Context, items []*utxo.Un
 			continue
 		}
 
-		item.Data = &utxometa.Data{Conflicting: c.conflicting[item.Hash]}
+		// validated in a block at the height of the blocks these tests build (boundBlock), so
+		// the verdict holds there and only the conflicting flag decides
+		item.Data = &utxometa.Data{Conflicting: c.conflicting[item.Hash], BlockHeights: []uint32{cachedBlockHeight}}
 	}
 
 	return nil
@@ -163,7 +179,7 @@ func boundBlock(t *testing.T, first *subtreepkg.Subtree, subtreeHashes ...*chain
 			Nonce:          1,
 		},
 		CoinbaseTx: coinbaseTx,
-		Height:     200,
+		Height:     cachedBlockHeight,
 		Subtrees:   subtreeHashes,
 	}
 }

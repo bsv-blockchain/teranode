@@ -1693,6 +1693,12 @@ func TestSmokeTests(t *testing.T) {
 		tests.SetMinedMissingRecord(t, store)
 	})
 
+	t.Run("batch decorate lock time", func(t *testing.T) {
+		store := newStore(t, true)
+
+		tests.BatchDecorateLockTime(t, store)
+	})
+
 	t.Run("aerospike_conflicting", func(t *testing.T) {
 		store := newStore(t, true)
 

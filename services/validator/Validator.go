@@ -1478,7 +1478,7 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 						return nil, err
 					}
 
-					if immatureErr := immatureCoinbase(parent, blockHeight, v.settings); immatureErr != nil {
+					if immatureErr := ImmatureCoinbase(parent, blockHeight, v.settings); immatureErr != nil {
 						immatureSpend = errors.NewTxCoinbaseImmatureError("[Validate][%s] %s:%d", txID, spend.TxID.String(), spend.Vout, immatureErr)
 						everyFailedSpendConflicts = false
 
