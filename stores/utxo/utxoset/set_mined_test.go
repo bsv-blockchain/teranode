@@ -12,6 +12,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/jackc/pgx/v5"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
@@ -744,6 +745,86 @@ func TestMinedCopyWritesInRoundsUnderItsByteCap(t *testing.T) {
 
 	for _, tx := range txs {
 		require.Nil(t, markerOf(t, s, ctx, tx))
+	}
+}
+
+// TestMinedCopyCapCountsParentLanePositions sets the byte cap one byte past the first row's inpoints.
+// Its parent_lane_positions push it over, so two rows in one leaf group need two COPY rounds.
+func TestMinedCopyCapCountsParentLanePositions(t *testing.T) {
+	s, ctx := newLaneCopyStore(t)
+
+	var children []*bt.Tx
+
+	for sats := uint64(63_000); len(children) < 2; sats++ {
+		parent := mkTx(t, 1, sats)
+
+		child := childOf(t, parent, 0)
+		if len(children) == 1 && LeafFor(hashBytes(child)) != LeafFor(hashBytes(children[0])) {
+			continue
+		}
+
+		_, err := s.Create(ctx, parent, 100, utxo.WithLanePosition(lane.Pack(12, 1)))
+		require.NoError(t, err)
+		_, err = s.Create(ctx, child, 101, utxo.WithLanePosition(lane.Pack(12, 2)),
+			utxo.WithParentLanePositions([]uint64{lane.Pack(12, 1)}))
+		require.NoError(t, err)
+
+		children = append(children, child)
+	}
+
+	var inpoints, parents int
+	require.NoError(t, s.pool.QueryRow(ctx, `SELECT octet_length(tx_inpoints), octet_length(parent_lane_positions)
+		FROM tx_ident WHERE txid = $1`, hashBytes(children[0])).Scan(&inpoints, &parents))
+	require.Positive(t, parents)
+
+	s.minedCopyByteCap = inpoints + 1
+
+	var copies atomic.Int64
+
+	s.beforeMinedCopy = func(int) { copies.Add(1) }
+
+	_, err := s.SetMinedMulti(ctx, []*chainhash.Hash{children[0].TxIDChainHash(), children[1].TxIDChainHash()},
+		utxo.MinedBlockInfo{BlockID: 83, BlockHeight: 1_000_001, OnLongestChain: true})
+	require.NoError(t, err)
+	require.EqualValues(t, 2, copies.Load(), "the first row's parent lane positions must count toward the cap")
+}
+
+// TestMinedCopyRereadsAConflictingFlagChangedBeforeTheCopy runs SetConflicting between the mine's
+// probe and its COPY. The new containment row must carry the flag the transaction has when the mine
+// commits, as main's single statement left it, or Unspend and the metadata read a stale bit.
+func TestMinedCopyRereadsAConflictingFlagChangedBeforeTheCopy(t *testing.T) {
+	for _, conflicting := range []bool{true, false} {
+		t.Run(map[bool]string{true: "set during the copy", false: "cleared during the copy"}[conflicting], func(t *testing.T) {
+			s, ctx := newTestStore(t)
+
+			tx := mkTx(t, 1, 60_000)
+			_, err := s.Create(ctx, tx, 1_000_000)
+			require.NoError(t, err)
+
+			h := *tx.TxIDChainHash()
+
+			if !conflicting {
+				_, _, err = s.SetConflicting(ctx, []chainhash.Hash{h}, true)
+				require.NoError(t, err)
+			}
+
+			s.beforeMinedCopy = func(int) {
+				callCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				defer cancel()
+
+				_, _, err := s.SetConflicting(callCtx, []chainhash.Hash{h}, conflicting)
+				require.NoError(t, err)
+			}
+
+			_, err = s.SetMinedMulti(ctx, []*chainhash.Hash{&h}, utxo.MinedBlockInfo{BlockID: 82, BlockHeight: 1_000_001, OnLongestChain: true})
+			require.NoError(t, err)
+
+			var identFlags, minedFlags int16
+			require.NoError(t, s.pool.QueryRow(ctx, `SELECT flags FROM tx_ident WHERE txid = $1`, h[:]).Scan(&identFlags))
+			require.NoError(t, s.pool.QueryRow(ctx, `SELECT flags FROM tx_mined WHERE txid = $1 AND block_id = 82`, h[:]).Scan(&minedFlags))
+			require.Equal(t, conflicting, identFlags&FlagConflicting != 0)
+			require.Equal(t, conflicting, minedFlags&FlagConflicting != 0, "the containment row must carry the transaction's conflicting flag")
+		})
 	}
 }
 

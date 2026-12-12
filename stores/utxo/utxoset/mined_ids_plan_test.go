@@ -177,14 +177,33 @@ func TestMinedReadsNeverScanEveryBodyWindow(t *testing.T) {
 				options: &utxo.CreateOptions{}, done: make(chan createResult, 1)})
 		}
 
-		root := explainUnderNoNestloop(t, s, ctx, createIdentProbeSQL, s.identClaimArgs(s.planCreates(items))...)
+		requireRowByRow(t, explainUnderNoNestloop(t, s, ctx, createIdentProbeSQL, s.identClaimArgs(s.planCreates(items))...))
+	})
 
-		// The statement's last step joins two scans of the batch itself, which is fine; a join
-		// that reads a table instead of probing it row by row is not.
-		var joinInput func(n planNode)
-		joinInput = func(n planNode) {
-			require.Empty(t, n.RelationName, "a hash or merge join reads all of %s", n.RelationName)
+	t.Run("refreshMinedConflictingSQL", func(t *testing.T) {
+		requireRowByRow(t, explainUnderNoNestloop(t, s, ctx, refreshMinedConflictingSQL,
+			int16(0), keys, int32(576_000), int32(1), FlagConflicting, int32(0)))
+	})
+}
 
+// requireRowByRow fails on a sequential scan of a table, or a hash or merge join that reads a
+// table instead of probing it row by row. A join of two scans of the batch itself is fine.
+func requireRowByRow(t *testing.T, root planNode) {
+	t.Helper()
+
+	var joinInput func(n planNode)
+	joinInput = func(n planNode) {
+		require.Empty(t, n.RelationName, "a hash or merge join reads all of %s", n.RelationName)
+
+		for _, c := range n.Plans {
+			if c.ParentRelationship != "SubPlan" && c.ParentRelationship != "InitPlan" {
+				joinInput(c)
+			}
+		}
+	}
+
+	walkPlan(root, func(n planNode) {
+		if n.NodeType == "Hash Join" || n.NodeType == "Merge Join" {
 			for _, c := range n.Plans {
 				if c.ParentRelationship != "SubPlan" && c.ParentRelationship != "InitPlan" {
 					joinInput(c)
@@ -192,19 +211,9 @@ func TestMinedReadsNeverScanEveryBodyWindow(t *testing.T) {
 			}
 		}
 
-		walkPlan(root, func(n planNode) {
-			if n.NodeType == "Hash Join" || n.NodeType == "Merge Join" {
-				for _, c := range n.Plans {
-					if c.ParentRelationship != "SubPlan" && c.ParentRelationship != "InitPlan" {
-						joinInput(c)
-					}
-				}
-			}
-
-			if n.RelationName != "" {
-				require.NotEqual(t, "Seq Scan", n.NodeType, "seq scan of %s", n.RelationName)
-			}
-		})
+		if n.RelationName != "" {
+			require.NotEqual(t, "Seq Scan", n.NodeType, "seq scan of %s", n.RelationName)
+		}
 	})
 }
 

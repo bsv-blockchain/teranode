@@ -904,6 +904,16 @@ var txIdentCopyColumns = []string{"leaf", "txid", "created_height", "off_chain_s
 // claimSavepoint is the savepoint the identity claim's COPY runs under.
 const claimSavepoint = "utxoset_claim_copy"
 
+// identClaimForms is the identity probe and claim statements for this database's lane columns.
+func (s *Store) identClaimForms() (probe, claim string) {
+	if s.laneColumn {
+		form := s.createLaneForm()
+		return createIdentProbeLaneForms[form], createIdentClaimLaneForms[form]
+	}
+
+	return createIdentProbeSQL, createIdentClaimSQL
+}
+
 // claimIdentities is the identity claim: a probe with the claim's guards, then the identity rows of
 // the transactions it found by COPY. It returns the plan rows it claimed.
 //
@@ -920,12 +930,7 @@ const claimSavepoint = "utxoset_claim_copy"
 // Writes inside the savepoint take a transaction id of their own, so a database transaction that
 // claims a row uses two transaction ids where main's single statement used one.
 func (s *Store) claimIdentities(ctx context.Context, dbTx pgx.Tx, p *createPlan) (map[int32]struct{}, error) {
-	probe, claim := createIdentProbeSQL, createIdentClaimSQL
-	if s.laneColumn {
-		form := s.createLaneForm()
-		probe, claim = createIdentProbeLaneForms[form], createIdentClaimLaneForms[form]
-	}
-
+	probe, claim := s.identClaimForms()
 	args := s.identClaimArgs(p)
 
 	// The savepoint and the probe go in one round trip.

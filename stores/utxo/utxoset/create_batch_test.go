@@ -11,6 +11,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
@@ -244,6 +245,64 @@ func TestCreateClaimFallsBackWhenItsCopyCollides(t *testing.T) {
 				require.Zero(t, bodies, "no body for a transaction the claim did not take")
 			})
 		}
+	}
+}
+
+// TestIdentityRowIsTheSameByCopyAndByClaim writes one plan's identity row by the claim statement,
+// then, after deleting it, by the COPY. The rows must match column for column, so the row built in
+// Go and the row built in SQL cannot drift apart.
+func TestIdentityRowIsTheSameByCopyAndByClaim(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		open func(t *testing.T) (*Store, context.Context)
+	}{
+		{"no lane columns", newTestStore},
+		{"lane identity columns", newLaneStore},
+		{"every lane column", newLaneCopyStore},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ctx := tc.open(t)
+
+			parent := mkTx(t, 1, 62_000)
+			tx := childOf(t, parent, 0)
+
+			p := s.planCreates([]*createItem{{tx: tx, blockHeight: 300, options: &utxo.CreateOptions{
+				LanePosition: lane.Pack(11, 3), ParentLanePositions: []uint64{lane.Pack(11, 1)},
+			}}})
+
+			row := func() string {
+				var out string
+				require.NoError(t, s.pool.QueryRow(ctx, `SELECT row_to_json(i)::text FROM tx_ident i WHERE txid = $1`, hashBytes(tx)).Scan(&out))
+
+				return out
+			}
+
+			claimTx, err := s.pool.Begin(ctx)
+			require.NoError(t, err)
+
+			_, err = claimTx.Exec(ctx, "SAVEPOINT "+claimSavepoint)
+			require.NoError(t, err)
+
+			_, claim := s.identClaimForms()
+			claimed, err := s.claimOnConflict(ctx, claimTx, claim, s.identClaimArgs(p))
+			require.NoError(t, err)
+			require.Len(t, claimed, 1)
+			require.NoError(t, claimTx.Commit(ctx))
+
+			byClaim := row()
+
+			_, err = s.pool.Exec(ctx, `DELETE FROM tx_ident WHERE txid = $1`, hashBytes(tx))
+			require.NoError(t, err)
+
+			copyTx, err := s.pool.Begin(ctx)
+			require.NoError(t, err)
+
+			_, err = copyTx.CopyFrom(ctx, pgx.Identifier{"tx_ident"}, s.identCopyColumns(), pgx.CopyFromRows(s.identCopyRows(p, claimed)))
+			require.NoError(t, err)
+			require.NoError(t, copyTx.Commit(ctx))
+
+			require.Equal(t, byClaim, row())
+		})
 	}
 }
 

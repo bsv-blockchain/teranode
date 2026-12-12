@@ -218,6 +218,36 @@ func TestParentOutputsCarryTheParentsLanePosition(t *testing.T) {
 	require.False(t, answers[0].IsCoinbase, "lane positions off: the coinbase flag is not handed on")
 }
 
+// TestABatchMixingLanePositionsLeavesTheOthersWithout creates a transaction with a lane position
+// and one without in one batch. The second's outputs must have no lane position, because the lane
+// audit counts a stored zero as a carried one.
+func TestABatchMixingLanePositionsLeavesTheOthersWithout(t *testing.T) {
+	s, ctx := newLaneCopyStore(t)
+
+	with, without := mkTx(t, 1, 61_000), mkTx(t, 1, 61_001)
+	want := lane.Pack(9, 4)
+
+	items := []*createItem{
+		{tx: with, blockHeight: 100, options: &utxo.CreateOptions{LanePosition: want}, done: make(chan createResult, 1)},
+		{tx: without, blockHeight: 100, options: &utxo.CreateOptions{}, done: make(chan createResult, 1)},
+	}
+
+	s.sendCreateBatch(items)
+
+	for _, it := range items {
+		require.NoError(t, (<-it.done).err)
+	}
+
+	got, ok := coinLane(t, s, ctx, with, 0)
+	require.True(t, ok)
+	require.NotNil(t, got)
+	require.Equal(t, lane.ToSigned(want), *got)
+
+	got, ok = coinLane(t, s, ctx, without, 0)
+	require.True(t, ok)
+	require.Nil(t, got, "a transaction without a lane position must leave its outputs' position NULL")
+}
+
 // The parents' positions travel where the inpoints do: into the containment row when the record is
 // mined, and into the preserved copy.
 func TestParentLanePositionsFollowTheInpoints(t *testing.T) {

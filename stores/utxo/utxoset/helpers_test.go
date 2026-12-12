@@ -238,12 +238,20 @@ type insertRecords struct{ row, multi int }
 
 // heapInserts runs write and counts the heap insert records it left in the WAL on each of tables'
 // partitions in this database. It reads the WAL with pg_walinspect, so other databases' writes
-// are not counted.
+// are not counted, and skips on a server older than PostgreSQL 16 or without that extension.
 func heapInserts(t *testing.T, s *Store, ctx context.Context, write func(), tables ...string) map[string]insertRecords {
 	t.Helper()
 
-	_, err := s.pool.Exec(ctx, `CREATE EXTENSION IF NOT EXISTS pg_walinspect`)
-	require.NoError(t, err, "pg_walinspect needs a superuser and the contrib modules")
+	var version int
+	require.NoError(t, s.pool.QueryRow(ctx, `SELECT current_setting('server_version_num')::int`).Scan(&version))
+
+	if version < 160000 {
+		t.Skipf("pg_get_wal_block_info needs PostgreSQL 16 or later, the server is %d", version)
+	}
+
+	if _, err := s.pool.Exec(ctx, `CREATE EXTENSION IF NOT EXISTS pg_walinspect`); err != nil {
+		t.Skipf("pg_walinspect needs a superuser and the contrib modules: %v", err)
+	}
 
 	var start string
 	require.NoError(t, s.pool.QueryRow(ctx, `SELECT pg_current_wal_insert_lsn()::text`).Scan(&start))
