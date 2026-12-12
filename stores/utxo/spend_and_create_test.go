@@ -81,7 +81,7 @@ type unfinishedSequentialStore struct {
 	reverseCtxErr error
 	// finishBudget and reverseBudget are the time each context had left when its call began.
 	finishBudget, reverseBudget time.Duration
-	reverseCalls                int
+	reverseCalls, finishCalls   int
 	unchecked                   []chainhash.Hash
 }
 
@@ -95,6 +95,7 @@ func (u *unfinishedSequentialStore) Create(ctx context.Context, tx *bt.Tx, h uin
 func (u *unfinishedSequentialStore) SpendRollbackTimeout() time.Duration { return u.bound }
 
 func (u *unfinishedSequentialStore) FinishFoundUnfinished(ctx context.Context, _ *bt.Tx, _ chainhash.Hash) error {
+	u.finishCalls++
 	u.finishCtxErr = ctx.Err()
 	u.finishBudget = budget(ctx)
 
@@ -178,6 +179,9 @@ func TestSequentialSpendAndCreate(t *testing.T) {
 		reversed, finishWaits               bool
 		want                                error
 		wantSpends, wantReverse, wantReport bool
+		// createOnly: the call makes no spends. lockHeld: the create met another attempt's creation lock.
+		// Neither finishes anything.
+		createOnly, lockHeld bool
 	}{
 		{name: "a found record finished answers that the transaction exists", want: errors.ErrTxExists, wantSpends: true},
 		{name: "a found record a settle or a release marked answers that it exists, conflicting", finishErr: errors.NewTxConflictingError("marked"), want: errors.ErrTxConflicting, wantSpends: true},
@@ -187,19 +191,32 @@ func TestSequentialSpendAndCreate(t *testing.T) {
 		{name: "a record deleted before its finish has the spends given back, and none returned", finishErr: gone, reversed: true, want: errors.ErrProcessing, wantReverse: true},
 		{name: "a record written again before the give-back keeps the spends", finishErr: gone, want: errors.ErrProcessing, wantSpends: true, wantReverse: true},
 		{name: "a failed give-back is reported", finishErr: gone, reverseErr: errors.NewStorageError("give-back failed"), want: errors.ErrProcessing, wantSpends: true, wantReverse: true, wantReport: true},
+		{name: "a create-only call that finds a record finishes nothing", finishErr: gone, want: errors.ErrTxExists, createOnly: true},
+		{name: "a create that met another attempt's creation lock keeps its spends and finishes nothing", finishErr: gone, want: errors.ErrTxExists, wantSpends: true, lockHeld: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			callerCtx, cancel := context.WithCancel(ctx)
 			defer cancel()
 
+			createErr := errors.NewTxExistsError("found")
+			if tc.lockHeld {
+				createErr = MarkCreateLockHeld(errors.NewTxExistsError("creation in progress"))
+			}
+
 			u := &unfinishedSequentialStore{
-				fakeSequentialStore: fakeSequentialStore{spends: []*Spend{{}}, createErr: errors.NewTxExistsError("found")},
+				fakeSequentialStore: fakeSequentialStore{spends: []*Spend{{}}, createErr: createErr},
 				finishErr:           tc.finishErr, reversed: tc.reversed, reverseErr: tc.reverseErr, cancel: cancel,
 				finishWaits: tc.finishWaits, bound: 50 * time.Millisecond,
 			}
 
-			_, spends, err := SequentialSpendAndCreate(callerCtx, logger, u, tx, 100)
+			var opts []CreateOption
+			if tc.createOnly {
+				opts = append(opts, WithCreateOnly())
+			}
+
+			_, spends, err := SequentialSpendAndCreate(callerCtx, logger, u, tx, 100, opts...)
 			require.ErrorIs(t, err, tc.want)
+			require.Equal(t, !tc.createOnly && !tc.lockHeld, u.finishCalls == 1, "finish calls")
 
 			if errors.Is(tc.finishErr, errors.ErrTxConflicting) {
 				require.ErrorIs(t, err, errors.ErrTxExists)

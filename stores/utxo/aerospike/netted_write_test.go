@@ -522,6 +522,35 @@ func TestNettedListWrite(t *testing.T) {
 		})
 	}
 
+	// The server can refuse a record the store's own size check passed. An unfinished create then fails,
+	// and is never rebuilt as a finished external record before its spends land.
+	t.Run("an unfinished create the server refuses as too big fails and writes nothing", func(t *testing.T) {
+		client, store := newNettedStore(t)
+		ctx := context.Background()
+
+		tx := nettedSpendOutput(t, nettedOutside(t, 0x7d100730), 0)
+
+		var refused atomic.Bool
+
+		store.SetBatchOperateFn(func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+			if !refused.Swap(true) {
+				for _, record := range records {
+					record.BatchRec().Err = &aerospike.AerospikeError{ResultCode: types.RECORD_TOO_BIG}
+				}
+
+				return nil
+			}
+
+			return client.BatchOperate(policy, records)
+		})
+		t.Cleanup(func() { store.SetBatchOperateFn(nil) })
+
+		_, err := store.CreateUnfinished(ctx, tx, 1500)
+		require.True(t, errors.Is(err, errors.ErrProcessing), "%v", err)
+		require.True(t, refused.Load(), "the create went through the refusal")
+		require.False(t, readRaw(t, client, store, tx.TxIDChainHash()).Exists)
+	})
+
 	t.Run("an unfinished record is flagged to the metadata reads and missing to a spend, the parent-output read and the reload", func(t *testing.T) {
 		_, store := newNettedStore(t)
 		ctx := context.Background()
@@ -1360,6 +1389,21 @@ func TestNettedListWriteRaces(t *testing.T) {
 		released, err := utxostore.ReleaseRefusedUnfinished(ctx, store, other.Txs[1], height)
 		require.True(t, errors.Is(err, errors.ErrTxCreating), "%v", err)
 		require.False(t, released)
+
+		// A duplicate's combined write answers that it exists, as on main, and leaves that create's bin.
+		require.NoError(t, store.FinishFoundUnfinished(ctx, other.Txs[1], *other.Txs[1].TxIDChainHash()))
+
+		// Marked when the finish ran and no longer marked at its read, the record is still that create's.
+		require.NoError(t, client.PutBins(nil, key, aerospike.NewBin(fields.Conflicting.String(), true)))
+		store.SetFoundFinishBeforeReadForTest(func() {
+			store.SetFoundFinishBeforeReadForTest(nil)
+			require.NoError(t, client.PutBins(nil, key, aerospike.NewBin(fields.Conflicting.String(), false)))
+		})
+		require.NoError(t, store.FinishFoundUnfinished(ctx, other.Txs[1], *other.Txs[1].TxIDChainHash()))
+
+		_, _, err = store.SpendAndCreate(ctx, other.Txs[1], height)
+		require.True(t, errors.Is(err, errors.ErrTxExists), "%v", err)
+		require.True(t, readRaw(t, client, store, other.Txs[1].TxIDChainHash()).Creating)
 
 		// A spend lookup answers that record's unspent output as it is, not as not found.
 		resp, err := store.GetSpend(ctx, &utxostore.Spend{TxID: other.Txs[1].TxIDChainHash(), Vout: 0})
@@ -3563,10 +3607,15 @@ func TestReleaseLeavesARecordWhoseSpenderIsFinished(t *testing.T) {
 		levels       int
 		finished     int  // index in the list of the one record the stopped finish wrote
 		markedRepeat bool // the parent was left marked, and the list is repeated instead of a release
+		// givenBack: a settle marked the parent and gave back one of its spends. stamped: a settle marked
+		// it and stamped its delete height. Either way the release leaves the settle's mark in place.
+		givenBack, stamped bool
 	}{
 		{name: "a finished child", seed: 0xe4, levels: 3, finished: 2},
 		{name: "a finished grandchild under an unfinished child", seed: 0xe5, levels: 4, finished: 3},
 		{name: "a parent left marked, met by the list repeated", seed: 0xe6, levels: 3, finished: 2, markedRepeat: true},
+		{name: "a parent a settle marked and gave a spend back keeps its mark", seed: 0xe7, levels: 3, finished: 2, givenBack: true},
+		{name: "a parent a settle marked and stamped keeps its mark", seed: 0xe8, levels: 3, finished: 2, stamped: true},
 	} {
 		t.Run(row.name, func(t *testing.T) {
 			client, store := newNettedStore(t)
@@ -3588,6 +3637,32 @@ func TestReleaseLeavesARecordWhoseSpenderIsFinished(t *testing.T) {
 			require.True(t, readRaw(t, client, store, parent.TxIDChainHash()).Creating, "the stopped finish left the parent")
 
 			unfinished := w.Txs[1:row.finished]
+
+			if row.givenBack || row.stamped {
+				key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), parent.TxIDChainHash()[:])
+				require.NoError(t, err)
+
+				bins := aerospike.BinMap{fields.Conflicting.String(): true}
+				if row.stamped {
+					bins[fields.DeleteAtHeight.String()] = height + 288
+				}
+
+				require.NoError(t, client.Put(nil, key, bins))
+
+				if row.givenBack {
+					spends, spendsErr := utxostore.GetSpends(parent)
+					require.NoError(t, spendsErr)
+					require.NoError(t, store.Unspend(ctx, spends[:1]))
+				}
+
+				released, releaseErr := utxostore.ReleaseRefusedUnfinished(ctx, store, parent, height)
+				require.NoError(t, releaseErr)
+				require.False(t, released)
+				require.True(t, readRaw(t, client, store, parent.TxIDChainHash()).Creating)
+				require.True(t, conflictingBin(t, client, store, parent), "the settle's mark was taken off")
+
+				return
+			}
 
 			if row.markedRepeat {
 				key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), parent.TxIDChainHash()[:])

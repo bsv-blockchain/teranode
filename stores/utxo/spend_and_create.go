@@ -50,6 +50,38 @@ func MarkCreateOutcomeUnknown(err *errors.Error) *errors.Error {
 	return err
 }
 
+// createLockHeldKey is the error-data key MarkCreateLockHeld sets.
+const createLockHeldKey = "createLockHeld"
+
+// MarkCreateLockHeld marks err, a create's ErrTxExists, as the answer of another attempt's hold on
+// the creation lock of a multi-record or external create. That record may not exist yet, and is never
+// one a list left unfinished, so a combined SpendAndCreate keeps its spends and answers as main did.
+func MarkCreateLockHeld(err *errors.Error) *errors.Error {
+	if err != nil {
+		err.SetData(createLockHeldKey, true)
+	}
+
+	return err
+}
+
+// IsCreateLockHeld reports whether err, or an error in its chain, carries MarkCreateLockHeld's mark.
+func IsCreateLockHeld(err error) bool {
+	for cur := err; cur != nil; {
+		if te, ok := cur.(*errors.Error); ok && te.GetData(createLockHeldKey) == true {
+			return true
+		}
+
+		u, ok := cur.(interface{ Unwrap() error })
+		if !ok {
+			return false
+		}
+
+		cur = u.Unwrap()
+	}
+
+	return false
+}
+
 // IsCreateOutcomeUnknown reports whether an error from Create leaves the
 // create's outcome unknown: a context error, or an error the store marked with
 // MarkCreateOutcomeUnknown anywhere in its chain.
@@ -379,7 +411,12 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 			// The record exists and this call's spends of every input have landed, so the
 			// transaction is whole: a record an above-checkpoint list left unfinished is finished
 			// here, one a settle or a release marked is reported as existing with ErrTxConflicting
-			// inside, and one that cannot be finished is not reported as existing.
+			// inside, and one that cannot be finished is not reported as existing. An answer from
+			// another attempt's creation lock names no record of that kind, so nothing is finished.
+			if IsCreateLockHeld(err) {
+				return nil, spends, err
+			}
+
 			if reversed, finishErr := finishFoundRecord(ctx, s, tx, blockHeight, options); finishErr != nil {
 				if reversed {
 					return nil, nil, finishErr

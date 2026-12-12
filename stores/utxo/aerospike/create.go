@@ -1679,7 +1679,7 @@ func (s *Store) acquireLock(txHash *chainhash.Hash, numRecords int) (*aerospike.
 
 	if err != nil {
 		if isKeyExists(err) {
-			return nil, "", errors.NewTxExistsError("transaction creation in progress or already exists: %s", txHash)
+			return nil, "", utxo.MarkCreateLockHeld(errors.NewTxExistsError("transaction creation in progress or already exists: %s", txHash))
 		}
 		if isInDoubt(err) {
 			// The lock may have been written before the timeout. The token fence

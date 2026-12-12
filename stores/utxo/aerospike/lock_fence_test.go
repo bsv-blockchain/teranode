@@ -9,8 +9,11 @@ import (
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
+	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/test"
@@ -147,8 +150,46 @@ func TestLockFence(t *testing.T) {
 		var teranodeErr *errors.Error
 		require.True(t, errors.As(err, &teranodeErr) && teranodeErr.Is(errors.ErrTxExists),
 			"a held lock should surface as ErrTxExists, got: %v", err)
+		require.True(t, utxo.IsCreateLockHeld(err), "the answer names the lock, so a combined write finishes nothing")
 
 		require.NoError(t, store.releaseLock(lockKey, token))
+	})
+
+	// A duplicate write of a multi-record transaction meets the lock while the winner has written no
+	// record yet. Its spends match the winner's, so a give-back for a missing record would undo them.
+	t.Run("a combined SpendAndCreate that meets a held lock and no record keeps its spends", func(t *testing.T) {
+		ctx := t.Context()
+
+		parent := bt.NewTx()
+		parent.LockTime = NextUniqueLockTime()
+		in := &bt.Input{PreviousTxOutIndex: 0, PreviousTxSatoshis: 1_000_000, PreviousTxScript: bscript.NewFromBytes([]byte{0x51}),
+			SequenceNumber: 0xffffffff, UnlockingScript: bscript.NewFromBytes([]byte{0x00})}
+		require.NoError(t, in.PreviousTxIDAdd(&chainhash.Hash{0xd7, 0xd7}))
+		parent.Inputs = []*bt.Input{in}
+		parent.Outputs = []*bt.Output{{Satoshis: 900_000, LockingScript: bscript.NewFromBytes([]byte{0x52})}}
+
+		_, _, err := store.SpendAndCreate(ctx, parent, 1, utxo.WithCreateOnly())
+		require.NoError(t, err)
+
+		tx := bt.NewTx()
+		require.NoError(t, tx.From(parent.TxIDChainHash().String(), 0, parent.Outputs[0].LockingScript.String(), parent.Outputs[0].Satoshis))
+		tx.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{0x00})
+
+		for range store.utxoBatchSize + 1 {
+			tx.Outputs = append(tx.Outputs, &bt.Output{Satoshis: 1_000, LockingScript: bscript.NewFromBytes([]byte{0x52})})
+		}
+
+		lockKey, token, err := store.acquireLock(tx.TxIDChainHash(), 2)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = store.releaseLock(lockKey, token) })
+
+		_, _, err = store.SpendAndCreate(ctx, tx, 2)
+		require.True(t, errors.Is(err, errors.ErrTxExists), "%v", err)
+
+		resp, err := store.GetSpend(ctx, &utxo.Spend{TxID: parent.TxIDChainHash(), Vout: 0})
+		require.NoError(t, err)
+		require.NotNil(t, resp.SpendingData, "the spend the winner shares was given back")
+		require.Equal(t, *tx.TxIDChainHash(), *resp.SpendingData.TxID)
 	})
 
 	t.Run("releasing a lock that is already gone is not an error", func(t *testing.T) {

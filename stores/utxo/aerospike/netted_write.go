@@ -14,6 +14,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
+	spendpkg "github.com/bsv-blockchain/teranode/stores/utxo/spend"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
@@ -378,7 +379,7 @@ func (s *Store) FinishUnfinished(ctx context.Context, txids []chainhash.Hash) []
 					errs[k] = readErr
 				} else if state.conflicting {
 					errs[k] = errors.NewTxConflictingError("[FinishUnfinished] %s is conflicting", txids[k])
-				} else if state.creating {
+				} else if state.creating && state.listShape {
 					errs[k] = errors.NewProcessingError("[FinishUnfinished] %s was released and created again, unfinished, by another writer", txids[k])
 				}
 			case recErr != nil && recErr.Matches(types.KEY_NOT_FOUND_ERROR):
@@ -454,7 +455,8 @@ func (s *Store) FinishFoundUnfinished(ctx context.Context, _ *bt.Tx, txid chainh
 	switch {
 	case readErr != nil:
 		return readErr
-	case !state.creating:
+	case !state.creating, !state.conflicting && !state.listShape:
+		// Finished, or held by another kind of create, which finishes its own record.
 		return nil
 	case !state.conflicting:
 		return errors.NewProcessingError("%s was released and created again, unfinished, by another writer", txid)
@@ -601,7 +603,8 @@ func (s *Store) SettleUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash.
 // any depth (fenceTree), so no finish lands on one while the walk runs. If one of those spenders is
 // already finished (a finish that landed for a child and not its parent, then a crash), nothing is
 // released: the walk takes the marks off again (unfenceTree), which also clears a mark a stopped walk
-// left, and answers released false, so a later write of tx finishes it.
+// left, and answers released false, so a later write of tx finishes it. A record keeps its mark when
+// one of its spends was given back, so a settle that marked it carries on as before.
 //
 // released is false when the record is finished: another writer finished it first, or a settle
 // did; or, as above, when a spender of it is finished. A record another kind of create holds answers
@@ -657,7 +660,7 @@ func (s *Store) releaseUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash
 		}
 
 		if finished {
-			return false, s.unfenceTree(ctx, append(tree, txid))
+			return false, s.unfenceTree(ctx, tx, txid, tree)
 		}
 	}
 
@@ -792,18 +795,91 @@ func (s *Store) fenceTree(ctx context.Context, txid chainhash.Hash) (tree []chai
 	return tree, false, nil
 }
 
-// unfenceTree takes the conflicting mark off each of txids whose record is still unfinished and
-// marked and has no delete height. A record a settle stamped with its delete height keeps its mark.
-func (s *Store) unfenceTree(ctx context.Context, txids []chainhash.Hash) error {
+// unfenceTree takes the conflicting mark off each record of tree and then off tx's, each only while it
+// still holds every spend it made (holdsSpends) and, filtered, is unfinished and marked with no delete
+// height. A record a settle gave a spend back or stamped keeps its mark, so the settle carries on.
+func (s *Store) unfenceTree(ctx context.Context, tx *bt.Tx, txid chainhash.Hash, tree []chainhash.Hash) error {
 	filter := aerospike.ExpAnd(settledFilter(), aerospike.ExpNot(aerospike.ExpBinExists(fields.DeleteAtHeight.String())))
 
-	for _, txid := range txids {
-		if _, err := s.setConflictingFiltered(ctx, txid, filter, 0, false); err != nil {
+	unfence := func(body *bt.Tx, id chainhash.Hash) error {
+		held, err := s.holdsSpends(ctx, body, id)
+		if err != nil || !held {
+			return err
+		}
+
+		_, err = s.setConflictingFiltered(ctx, id, filter, 0, false)
+
+		return err
+	}
+
+	for _, id := range tree {
+		record, err := s.Get(ctx, &id, fields.Tx)
+		if errors.Is(err, errors.ErrTxNotFound) {
+			continue
+		}
+
+		if err != nil {
+			return errors.NewStorageError("[ReleaseUnfinished] reading %s to take its mark off failed", id, err)
+		}
+
+		if record.Tx == nil {
+			return errors.NewProcessingError("[ReleaseUnfinished] %s has no body", id)
+		}
+
+		if err := unfence(record.Tx, id); err != nil {
 			return err
 		}
 	}
 
-	return nil
+	return unfence(tx, txid)
+}
+
+// holdsSpends reports whether txid is still the spender of every input of tx, so no settle or release
+// has given one back. An input whose parent has no record counts as held, as a give-back skips it too.
+func (s *Store) holdsSpends(ctx context.Context, tx *bt.Tx, txid chainhash.Hash) (bool, error) {
+	for vin, input := range tx.Inputs {
+		parent := input.PreviousTxIDChainHash()
+
+		key, keyErr := aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySource(parent, input.PreviousTxOutIndex, s.utxoBatchSize))
+		if keyErr != nil {
+			return false, errors.NewProcessingError("[ReleaseUnfinished] key for %s:%d", parent, input.PreviousTxOutIndex, keyErr)
+		}
+
+		policy := *util.GetAerospikeReadPolicy(s.settings)
+		boundTimeouts(ctx, &policy)
+
+		rec, getErr := s.client.Get(&policy, key, fields.Utxos.String())
+		if getErr != nil {
+			if getErr.Matches(types.KEY_NOT_FOUND_ERROR) {
+				continue
+			}
+
+			return false, errors.NewStorageError("[ReleaseUnfinished] reading %s:%d failed", parent, input.PreviousTxOutIndex, getErr)
+		}
+
+		utxos, _ := rec.Bins[fields.Utxos.String()].([]interface{})
+		offset := int(s.calculateOffsetForOutput(input.PreviousTxOutIndex))
+
+		if offset >= len(utxos) {
+			return false, nil
+		}
+
+		entry, _ := utxos[offset].([]byte)
+		if len(entry) <= chainhash.HashSize {
+			return false, nil
+		}
+
+		spender, err := spendpkg.NewSpendingDataFromBytes(entry[chainhash.HashSize:])
+		if err != nil {
+			return false, errors.NewProcessingError("[ReleaseUnfinished] spending data of %s:%d", parent, input.PreviousTxOutIndex, err)
+		}
+
+		if spender.TxID == nil || !spender.TxID.IsEqual(&txid) || spender.Vin != vin {
+			return false, nil
+		}
+	}
+
+	return true, nil
 }
 
 // releaseChildren is step 2 of ReleaseUnfinished: it releases each record that spends an output of
