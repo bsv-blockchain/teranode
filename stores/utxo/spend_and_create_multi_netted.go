@@ -418,18 +418,12 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 			}
 
 			if errors.Is(claimErr, errors.ErrTxExists) {
-				parentID := txids[claimParents[k]]
-
-				for _, i := range claimants[k] {
+				for j, i := range claimants[k] {
 					if late[i] == nil {
 						late[i] = make([]bool, len(txs[i].Inputs))
 					}
 
-					for vin, in := range txs[i].Inputs {
-						if *in.PreviousTxIDChainHash() == parentID {
-							late[i][vin] = true
-						}
-					}
+					late[i][claims[k][j].SpendingData.Vin] = true
 				}
 
 				continue
@@ -641,8 +635,9 @@ func nettedRoles(w UnfinishedListWriter, txs []*bt.Tx, parentsInList [][]int) []
 }
 
 // nettedClaims returns the second wave's work. For each chained parent still created, the claims
-// its chained children, also still created, make on its outputs, and those children; and for each
-// chained transaction the inputs it spends itself: every input whose parent is not chained in the list.
+// its chained children, also still created, make on its outputs, and the child making each claim
+// (claimants[k][j] makes claims[k][j]); and for each chained transaction the inputs it spends
+// itself: every input whose parent is not chained in the list.
 func nettedClaims(txs []*bt.Tx, txids []chainhash.Hash, role []uint8, results []SpendAndCreateMultiResult,
 	lanes *listLanes) (claimParents []int, claims [][]PrefilledSpend, claimants [][]int, inputs [][]bool) {
 	inputs = make([][]bool, len(txs))
@@ -704,9 +699,7 @@ func nettedClaims(txs []*bt.Tx, txids []chainhash.Hash, role []uint8, results []
 				UTXOHash:            hash,
 			})
 
-			if n := len(claimants[k]); n == 0 || claimants[k][n-1] != i {
-				claimants[k] = append(claimants[k], i)
-			}
+			claimants[k] = append(claimants[k], i)
 		}
 
 		inputs[i] = mask

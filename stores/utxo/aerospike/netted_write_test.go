@@ -1387,6 +1387,7 @@ func TestNettedListWriteRaces(t *testing.T) {
 		w.StoreRoots(t, store, height-1)
 
 		parent, child := w.Txs[1], w.Txs[2]
+		sibling := nettedSpendOutput(t, parent, 1)
 
 		rec := newNettedRecorder(store)
 		rec.onCall = func(kind string) {
@@ -1395,7 +1396,9 @@ func TestNettedListWriteRaces(t *testing.T) {
 			}
 		}
 
-		results, err := utxostore.DefaultSpendAndCreateMulti(ctx, rec, utxostore.UniformSpendAndCreateMultiWidths(8), w.Txs, height, utxostore.WithIgnoreLocked(true))
+		list := append(append([]*bt.Tx{}, w.Txs...), sibling)
+
+		results, err := utxostore.DefaultSpendAndCreateMulti(ctx, rec, utxostore.UniformSpendAndCreateMultiWidths(8), list, height, utxostore.WithIgnoreLocked(true))
 		require.NoError(t, err)
 
 		for i, r := range results {
@@ -1405,6 +1408,7 @@ func TestNettedListWriteRaces(t *testing.T) {
 		require.False(t, readRaw(t, client, store, parent.TxIDChainHash()).Creating)
 		require.False(t, readRaw(t, client, store, child.TxIDChainHash()).Creating)
 		requireSpender(t, store, parent, 0, child, 0)
+		requireSpender(t, store, parent, 1, sibling, 0)
 	})
 
 	t.Run("a late spend another validator made first moves the slot to the child's record position", func(t *testing.T) {
