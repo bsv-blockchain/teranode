@@ -85,6 +85,7 @@ func newTestService(t *testing.T) *Service {
 		fieldTotalExtraRecs: fields.TotalExtraRecs.String(),
 		fieldUnminedSince:   fields.UnminedSince.String(),
 		fieldBlockHeights:   fields.BlockHeights.String(),
+		fieldCreating:       fields.Creating.String(),
 	}
 }
 

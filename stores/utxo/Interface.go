@@ -278,11 +278,23 @@ type IgnoreFlags struct {
 	// RequireParentOutputs makes a spend whose parent output is not found fail, even when the
 	// spending transaction already has a record. Without it the store reads that record as
 	// proof the spends were made in an earlier attempt and the parent has since been pruned
-	// ("already blessed"), which holds only when records are created after their spends. Set
-	// ONLY by DefaultSpendAndCreateMulti's second-wave spends for a WithBelowCheckpoint list,
-	// whose records the first wave created before any of those spends, so the record proves
-	// nothing. Its first-wave combined calls spend before they create and leave it unset.
+	// ("already blessed"), which holds only when records are created after their spends. Set by
+	// DefaultSpendAndCreateMulti's second-wave spends for a WithBelowCheckpoint list, whose records
+	// the first wave created before any of those spends, so the record proves nothing; its
+	// first-wave combined calls spend before they create and leave it unset. Also set, with
+	// ListSpend, on the netted list write's spends of the roots and the transactions it creates
+	// unfinished, where a spender's unfinished record may already exist. The transactions that
+	// list writes level by level after its three rounds (one whose record it cannot write
+	// unfinished, UnfinishedRecordFits, and their descendants) are spent without either.
 	RequireParentOutputs bool
+	// ListSpend marks a spend of the netted list write (UnfinishedListWriter), whose spender's
+	// record the list leaves unfinished, where another writer can finish it on this call's spends.
+	// A failed call then reverses its spends only when the spender has no record: a refused record
+	// gives them back, settled as conflicting after a double spend (SettleRefusedUnfinished) and
+	// released after an immature, frozen or hash-mismatched input (ReleaseRefusedUnfinished). It takes effect
+	// only with RequireParentOutputs, which the netted list sets with it wherever it sets ListSpend.
+	// Stores without that write ignore it.
+	ListSpend bool
 }
 
 // ConflictingChildRemoval identifies one (parent, child) pair that should be
@@ -469,6 +481,15 @@ func (o *CreateOptions) ItemOptions(i int) *CreateOptions {
 func withRequireParentOutputs() CreateOption {
 	return func(o *CreateOptions) {
 		o.IgnoreFlags.RequireParentOutputs = true
+	}
+}
+
+// withListSpend sets IgnoreFlags.RequireParentOutputs and IgnoreFlags.ListSpend, for a spend of
+// the netted list write.
+func withListSpend() CreateOption {
+	return func(o *CreateOptions) {
+		o.IgnoreFlags.RequireParentOutputs = true
+		o.IgnoreFlags.ListSpend = true
 	}
 }
 

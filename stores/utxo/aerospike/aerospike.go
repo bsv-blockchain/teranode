@@ -102,6 +102,9 @@ var (
 		fields.BlockIDs,
 		fields.UtxoSpendableIn,
 		fields.Conflicting,
+		fields.Creating,
+		fields.TotalExtraRecs,
+		fields.External,
 	}
 )
 
@@ -345,6 +348,31 @@ type Store struct {
 	// rollbackBeforeProbe is a test-only hook that rollbackPartialSpends runs right before its
 	// spender-existence probe; nil outside tests. A test uses it to prune the spender in that gap.
 	rollbackBeforeProbe func()
+
+	// settleAfterStep is a test-only hook that SettleUnfinished runs after its steps 1 to 3, and
+	// ReleaseUnfinished after its steps 1 to 4; nil outside tests. The call stops there when it
+	// answers true.
+	settleAfterStep func(step int) bool
+
+	// conflictingBeforeMark is a test-only hook that SetConflicting runs between its reads (and settles)
+	// and its batch mark; nil outside tests.
+	conflictingBeforeMark func()
+
+	// foundFinishBeforeRead is a test-only hook that FinishFoundUnfinished runs between a finish that
+	// answered ErrTxConflicting and its read of the record; nil outside tests.
+	foundFinishBeforeRead func()
+
+	// finishFilteredBeforeRead is a test-only hook that FinishUnfinished runs between a finish its
+	// filter refused and its read of the record; nil outside tests.
+	finishFilteredBeforeRead func()
+
+	// giveBackBeforeRetry is a test-only hook that a give-back's retry with the stored hash runs after
+	// it read the output and before it re-reads the record; nil outside tests.
+	giveBackBeforeRetry func()
+
+	// reverseAfterProbe is a test-only hook that ReverseMissing runs after its probe found no record;
+	// nil outside tests. ReverseMissing stops there when it answers true.
+	reverseAfterProbe func(txid chainhash.Hash) bool
 
 	// lockPutFn is a test-only override for the creation lock's s.client.PutBins; nil means use the real client.
 	lockPutFn func(*aerospike.WritePolicy, *aerospike.Key, ...*aerospike.Bin) aerospike.Error

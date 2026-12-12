@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -18,13 +20,17 @@ import (
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/txmetacache"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	teranode_aerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	storelogger "github.com/bsv-blockchain/teranode/stores/utxo/logger"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/nullstore"
+	spendpkg "github.com/bsv-blockchain/teranode/stores/utxo/spend"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	utxotests "github.com/bsv-blockchain/teranode/stores/utxo/tests"
 	"github.com/bsv-blockchain/teranode/test/utils/transactions"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/kafka"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
@@ -464,16 +470,77 @@ func XTestValidator_ValidateInternal_SpendUtxosError_WithConflicting(t *testing.
 	mockStore.AssertExpectations(t)
 }
 
+// unfinishedListStore is a mock store that writes unfinished records (utxo.UnfinishedListWriter).
+// Only the two methods the validator's conflicting-create path calls are mocked.
+type unfinishedListStore struct {
+	*utxo.MockUtxostore
+}
+
+func (s *unfinishedListStore) NetsAboveCheckpoint() bool { return true }
+
+func (s *unfinishedListStore) UnfinishedRecordFits(*bt.Tx) bool { return true }
+
+func (s *unfinishedListStore) CreateUnfinished(context.Context, *bt.Tx, uint32, ...utxo.CreateOption) (*meta.Data, error) {
+	return nil, errors.NewProcessingError("not used")
+}
+
+func (s *unfinishedListStore) WriteClaims(_ context.Context, parents []*bt.Tx, _ [][]utxo.PrefilledSpend, _ uint32, _ bool) []error {
+	return make([]error, len(parents))
+}
+
+func (s *unfinishedListStore) SpendInputs(context.Context, *bt.Tx, uint32, uint64, []bool, utxo.IgnoreFlags) ([]*utxo.Spend, error) {
+	return nil, errors.NewProcessingError("not used")
+}
+
+func (s *unfinishedListStore) FinishUnfinished(_ context.Context, txids []chainhash.Hash) []error {
+	return make([]error, len(txids))
+}
+
+func (s *unfinishedListStore) FinishFoundUnfinished(context.Context, *bt.Tx, chainhash.Hash) error {
+	return nil
+}
+
+func (s *unfinishedListStore) SettleUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash.Hash, blockHeight uint32) (bool, error) {
+	args := s.Called(ctx, tx, txid, blockHeight)
+
+	return args.Bool(0), args.Error(1)
+}
+
+func (s *unfinishedListStore) ReleaseUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash.Hash, blockHeight uint32) (bool, error) {
+	args := s.Called(ctx, tx, txid, blockHeight)
+
+	return args.Bool(0), args.Error(1)
+}
+
+func (s *unfinishedListStore) ReportUncheckedReleases(txids []chainhash.Hash) {
+	s.Called(txids)
+}
+
+func (s *unfinishedListStore) ReverseMissing(ctx context.Context, tx *bt.Tx, txid chainhash.Hash, blockHeight uint32) (bool, error) {
+	args := s.Called(ctx, tx, txid, blockHeight)
+
+	return args.Bool(0), args.Error(1)
+}
+
 func TestValidator_ValidateInternal_CreateConflicting_TxAlreadyExists(t *testing.T) {
-	// The existing record is marked conflicting whatever its lane position: the answer is a verdict,
-	// and under strict lane input a missing or unreadable position must not leave it unmarked, so
-	// this path reads none.
+	// The existing record is marked conflicting whatever its lane position, so this path reads none.
+	// An unfinished record is settled as conflicting in place, and its descendants marked; one another
+	// writer finished first, or whose settle fails, is refused and left unmarked, for the retry.
 	for _, tc := range []struct {
-		name   string
-		strict bool
+		name       string
+		strict     bool
+		unfinished bool
+		// writer: the store writes unfinished records. settled and settleErr are its settle's answer.
+		writer, settled bool
+		settleErr       error
 	}{
 		{name: "lane positions off"},
 		{name: "strict lane input", strict: true},
+		{name: "an unfinished record on a store that writes none", unfinished: true},
+		{name: "an unfinished record settles as conflicting", unfinished: true, writer: true, settled: true},
+		{name: "an unfinished record another writer finished first", unfinished: true, writer: true},
+		{name: "an unfinished record whose settle fails", unfinished: true, writer: true, settleErr: errors.NewStorageError("injected settle failure")},
+		{name: "a record another kind of create holds", unfinished: true, writer: true, settleErr: errors.NewTxCreatingError("another kind of create")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -486,7 +553,12 @@ func TestValidator_ValidateInternal_CreateConflicting_TxAlreadyExists(t *testing
 				tSettings.UtxoStore.SetLaneConversionFinished(true)
 			}
 
-			validator, err := New(ctx, logger, tSettings, mockStore, nil, nil, nil, nil, nil)
+			var store utxo.Store = mockStore
+			if tc.writer {
+				store = &unfinishedListStore{MockUtxostore: mockStore}
+			}
+
+			validator, err := New(ctx, logger, tSettings, store, nil, nil, nil, nil, nil)
 			require.NoError(t, err)
 			v := validator.(*Validator)
 
@@ -527,19 +599,43 @@ func TestValidator_ValidateInternal_CreateConflicting_TxAlreadyExists(t *testing
 			mockStore.On("SpendAndCreate", mock.Anything, tx, mock.Anything, mock.Anything).Return(nil, spends, errors.NewUtxoError("utxo error", errors.ErrUtxoError)).Once()
 
 			// CreateInUtxoStore returns ErrTxExists — tx was already validated via P2P
-			mockStore.On("SpendAndCreate", mock.Anything, tx, uint32(100), mock.Anything).Return(&meta.Data{}, nil, errors.NewTxExistsError("already exists"))
+			mockStore.On("SpendAndCreate", mock.Anything, tx, uint32(100), mock.Anything).Return(&meta.Data{}, nil, errors.NewTxExistsError("already exists")).Once()
+
+			if tc.writer {
+				mockStore.On("SettleUnfinished", mock.Anything, tx, *tx.TxIDChainHash(), mock.Anything).Return(tc.settled, tc.settleErr)
+			}
 
 			// GetMeta succeeds — tx exists in store (not yet marked conflicting)
-			mockStore.On("GetMeta", mock.Anything, mock.Anything, mock.Anything).Return(nil)
+			mockStore.On("GetMeta", mock.Anything, mock.Anything, mock.Anything).Run(func(args mock.Arguments) {
+				args.Get(2).(*meta.Data).Creating = tc.unfinished
+			}).Return(nil)
 
-			// SetConflicting is called to mark the existing tx as conflicting
-			mockStore.On("SetConflicting", mock.Anything, mock.Anything, true).Return([]*utxo.Spend{}, []chainhash.Hash{}, nil)
+			// A record a list did not leave is marked, as on main.
+			marks := !tc.unfinished || tc.settled || !tc.writer || errors.Is(tc.settleErr, errors.ErrTxCreating)
+			if marks {
+				// SetConflicting is called to mark the existing tx, and its descendants, conflicting
+				mockStore.On("SetConflicting", mock.Anything, mock.Anything, true).Return([]*utxo.Spend{}, []chainhash.Hash{}, nil)
+			}
 
 			options := &Options{CreateConflicting: true}
 			_, err = v.validateInternal(ctx, tx, 100, options)
 
-			// Should return ErrTxConflicting, not a ProcessingError
 			require.Error(t, err)
+
+			if !marks {
+				if tc.settleErr != nil {
+					require.True(t, errors.Is(err, errors.ErrStorageError), "the failed settle is not in the error: %v", err)
+				}
+
+				require.True(t, errors.Is(err, errors.ErrProcessing), "expected a processing error, got: %v", err)
+				require.False(t, errors.Is(err, errors.ErrTxConflicting), "an unsettled record was answered as conflicting: %v", err)
+				mockStore.AssertNotCalled(t, "SetConflicting", mock.Anything, mock.Anything, mock.Anything)
+				mockStore.AssertExpectations(t)
+
+				return
+			}
+
+			// Should return ErrTxConflicting, not a ProcessingError
 			require.True(t, errors.Is(err, errors.ErrTxConflicting), "expected ErrTxConflicting, got: %v", err)
 			mockStore.AssertNotCalled(t, "Get", mock.Anything, tx.TxIDChainHash(), []fields.FieldName{fields.LanePosition})
 
@@ -594,6 +690,55 @@ func TestValidator_ValidateInternal_CreateConflicting_MarksTheStoredFamily(t *te
 				require.NoError(t, err, name)
 				require.True(t, got.Conflicting, "%s is marked conflicting in the store", name)
 			}
+		})
+	}
+}
+
+// A duplicate submission reads the stored record once: the read that looks for a stopped settle or
+// release answers the "already exists" path too.
+func TestValidator_ValidateInternal_DuplicateReadsTheRecordOnce(t *testing.T) {
+	// A record gone at the read, on a store that writes no unfinished record, is answered as on main.
+	// An unfinished record the create did not find marked is another writer's, and is not written again.
+	for _, tc := range []struct {
+		name     string
+		readErr  error
+		creating bool
+	}{
+		{name: "the record is read once"},
+		{name: "a record gone at the read is not written again", readErr: errors.NewTxNotFoundError("deleted")},
+		{name: "an unfinished record not found marked is not written again", creating: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			mockStore := &utxo.MockUtxostore{}
+
+			validator, err := New(ctx, ulogger.TestLogger{}, test.CreateBaseTestSettings(t), mockStore, nil, nil, nil, nil, nil)
+			require.NoError(t, err)
+			v := validator.(*Validator)
+
+			privateKey, publicKey := bec.PrivateKeyFromBytes([]byte("THIS_IS_A_DETERMINISTIC_PRIVATE_KEY"))
+			coinbaseTx := transactions.Create(t, transactions.WithCoinbaseData(100, "/Test miner/"), transactions.WithP2PKHOutputs(1, 50e8, publicKey))
+			tx := transactions.Create(t, transactions.WithPrivateKey(privateKey), transactions.WithInput(coinbaseTx, 0),
+				transactions.WithP2PKHOutputs(1, 1000), transactions.WithChangeOutput())
+
+			mockStore.On("ParentOutputsForValidation", mock.Anything, mock.Anything).Return(parentOutputsOf(coinbaseTx, utxo.ParentOutputNotMined), nil)
+			mockStore.On("GetBlockState").Return(utxo.BlockState{Height: 100, MedianTime: 1000000000})
+			mockStore.On("SpendAndCreate", mock.Anything, tx, mock.Anything, mock.Anything).Return(&meta.Data{}, []*utxo.Spend{}, errors.NewTxExistsError("already exists")).Once()
+			mockStore.On("GetMeta", mock.Anything, tx.TxIDChainHash(), mock.Anything).Run(func(args mock.Arguments) {
+				args.Get(2).(*meta.Data).Creating = tc.creating
+			}).Return(tc.readErr).Once()
+
+			_, err = v.validateInternal(ctx, tx, 100, &Options{})
+
+			if tc.readErr != nil {
+				require.ErrorContains(t, err, "cannot be answered")
+			} else {
+				require.NoError(t, err)
+			}
+
+			mockStore.AssertExpectations(t)
+			mockStore.AssertNumberOfCalls(t, "GetMeta", 1)
+			mockStore.AssertNumberOfCalls(t, "SpendAndCreate", 1)
 		})
 	}
 }
@@ -1427,4 +1572,655 @@ func hasV2HeaderSignature(value []byte) bool {
 	buckets := binary.LittleEndian.Uint16(value[txmetacache.WireV2BucketsOffset:])
 
 	return buckets == 0 || buckets&(buckets-1) == 0
+}
+
+// The validator's conflicting create settles an unfinished record on a real Aerospike store, through
+// the factory's logger wrapper, whoever refused it (a finished double spend, an unfinished one, a
+// conflicting parent), and gives back every spend the record holds. A fenced record whose spends now
+// all land is released and written again as valid.
+func TestValidator_CreateConflicting_UnfinishedRecordOnAerospike(t *testing.T) {
+	server := startAerospikeTestServer(t)
+
+	for n, tc := range []struct {
+		name  string
+		holds bool
+		// conflictingParent: the parent is conflicting and the record holds nothing.
+		conflictingParent bool
+		// unfinishedWinner: the double spend is itself an unfinished record, of a list that stopped.
+		unfinishedWinner bool
+		// marked: a settle or a release stopped after its mark, and nothing else spends the input, so
+		// the transaction is valid now. outsideBlock: the transaction is submitted outside a block.
+		marked, outsideBlock bool
+		// unfinishedChild: an unfinished child claims an output and holds an outside coin, and no
+		// later level of the fallback reaches it. finishedChild: that child is finished, as after a
+		// crash between the finishes.
+		unfinishedChild, finishedChild bool
+		// deletedBeforeRead: another release deletes the marked record between this create and its read.
+		// recreatedBeforeRead: that release gave the spends back first, and another list creates T again.
+		recreatedBeforeRead bool
+		// finished: the record is finished, holding its input, so the delete is no release's.
+		deletedBeforeRead, finished bool
+		// remarks: another list creates the record again and another release marks it before this many
+		// of the validator's rewrites. deleteAtRead: the read the delete comes before.
+		remarks, deleteAtRead int
+	}{
+		{name: "a finished double spend holds the input"},
+		{name: "an unfinished double spend holds the input", unfinishedWinner: true},
+		{name: "the record holds its input and its parent turned conflicting", holds: true},
+		{name: "the record holds nothing and its parent is conflicting", conflictingParent: true},
+		{name: "a fence stopped after its mark, released and written valid in a block", marked: true},
+		{name: "a fence stopped after its mark, released and written valid outside a block", marked: true, outsideBlock: true},
+		{name: "a fenced record another release deletes before the read is written valid", marked: true, deletedBeforeRead: true},
+		{name: "a fenced record another list creates again before the read is written valid", marked: true, deletedBeforeRead: true, recreatedBeforeRead: true},
+		{name: "a fence marked again before the rewrite is released again and written valid", marked: true, remarks: 1},
+		{name: "a fence marked again before every rewrite fails, naming nothing", marked: true, remarks: utxo.MaxMarkedWrites - 1},
+		{name: "a fence another release deletes before the last read has the last spends given back", marked: true, remarks: utxo.MaxMarkedWrites - 1, deletedBeforeRead: true, deleteAtRead: utxo.MaxMarkedWrites},
+		{name: "a finished record deleted before the read is not written again", finished: true, deletedBeforeRead: true},
+		{name: "a settled record's unfinished child gives back its outside spend", unfinishedChild: true},
+		{name: "a fence stopped after its mark over a finished child is finished by the rewrite", marked: true, finishedChild: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+
+			tSettings := test.CreateBaseTestSettings(t)
+			tSettings.UtxoStore.NettedListWrite = true
+
+			// The rows write the same transactions, so each has a set of its own.
+			db := server.store(t, tSettings, fmt.Sprintf("unfinished%d", n))
+
+			const height = 1000
+
+			require.NoError(t, db.SetBlockState(height, 1_000_000_000))
+
+			var err error
+
+			store := storelogger.New(ctx, ulogger.TestLogger{}, db)
+
+			privateKey, publicKey := bec.PrivateKeyFromBytes([]byte("THIS_IS_A_DETERMINISTIC_PRIVATE_KEY"))
+			coinbaseTx := transactions.Create(t,
+				transactions.WithCoinbaseData(100, "/Test miner/"),
+				transactions.WithP2PKHOutputs(1, 50e8, publicKey),
+			)
+			parent := transactions.Create(t,
+				transactions.WithPrivateKey(privateKey),
+				transactions.WithInput(coinbaseTx, 0),
+				transactions.WithP2PKHOutputs(1, 10e8, publicKey),
+				transactions.WithChangeOutput(),
+			)
+			tx := transactions.Create(t,
+				transactions.WithPrivateKey(privateKey),
+				transactions.WithInput(parent, 0),
+				transactions.WithP2PKHOutputs(1, 1000, publicKey),
+				transactions.WithChangeOutput(),
+			)
+			other := transactions.Create(t,
+				transactions.WithPrivateKey(privateKey),
+				transactions.WithInput(parent, 0),
+				transactions.WithP2PKHOutputs(1, 2000, publicKey),
+				transactions.WithChangeOutput(),
+			)
+
+			_, err = db.Create(ctx, parent, height-1)
+			require.NoError(t, err)
+
+			// The record a list wrote unfinished before the block's repeat.
+			_, err = db.CreateUnfinished(ctx, tx, height)
+			require.NoError(t, err)
+
+			switch {
+			case tc.holds:
+				_, err = db.SpendInputs(ctx, tx, height, lane.None, []bool{true}, utxo.IgnoreFlags{})
+				require.NoError(t, err)
+
+				_, _, err = db.SetConflicting(ctx, []chainhash.Hash{*parent.TxIDChainHash()}, true)
+				require.NoError(t, err)
+			case tc.conflictingParent:
+				_, _, err = db.SetConflicting(ctx, []chainhash.Hash{*parent.TxIDChainHash()}, true)
+				require.NoError(t, err)
+			case tc.marked:
+				// The first write of a settle or a release: the conflicting bin, with no delete height. It
+				// comes after the child's claim, which a marked record refuses.
+				if !tc.finishedChild {
+					markConflictingBin(t, db, tx)
+				}
+			case tc.finished:
+				_, err = db.SpendInputs(ctx, tx, height, lane.None, []bool{true}, utxo.IgnoreFlags{})
+				require.NoError(t, err)
+				require.NoError(t, db.FinishUnfinished(ctx, []chainhash.Hash{*tx.TxIDChainHash()})[0])
+			case tc.unfinishedWinner:
+				_, err = db.CreateUnfinished(ctx, other, height)
+				require.NoError(t, err)
+
+				_, err = db.SpendInputs(ctx, other, height, lane.None, []bool{true}, utxo.IgnoreFlags{})
+				require.NoError(t, err)
+			default:
+				_, _, err = db.SpendAndCreate(ctx, other, height)
+				require.NoError(t, err)
+			}
+
+			// Q claims tx:0 and spends the parent's change output, as a list's second wave writes them.
+			child := transactions.Create(t, transactions.WithPrivateKey(privateKey), transactions.WithInput(tx, 0),
+				transactions.WithInput(parent, 1), transactions.WithP2PKHOutputs(1, 500, publicKey))
+
+			if tc.unfinishedChild || tc.finishedChild {
+				_, err = db.CreateUnfinished(ctx, child, height)
+				require.NoError(t, err)
+
+				_, err = db.SpendInputs(ctx, child, height, lane.None, []bool{false, true}, utxo.IgnoreFlags{})
+				require.NoError(t, err)
+
+				errs := db.WriteClaims(ctx, []*bt.Tx{tx}, [][]utxo.PrefilledSpend{{
+					{Vout: 0, SpendingData: spendpkg.NewSpendingData(child.TxIDChainHash(), 0), SpenderLanePosition: lane.None},
+				}}, height, false)
+				require.NoError(t, errs[0])
+
+				if tc.finishedChild {
+					require.NoError(t, db.FinishUnfinished(ctx, []chainhash.Hash{*child.TxIDChainHash()})[0])
+					markConflictingBin(t, db, tx)
+				}
+			}
+
+			var validatorStore utxo.Store = store
+
+			if tc.deletedBeforeRead {
+				key, keyErr := aerospike.NewKey(db.GetNamespace(), db.GetName(), tx.TxIDChainHash()[:])
+				require.NoError(t, keyErr)
+
+				validatorStore = &deleteBeforeReadStore{Store: store, target: *tx.TxIDChainHash(), at: tc.deleteAtRead, drop: func() {
+					_, delErr := db.GetClient().Delete(nil, key)
+					require.Nil(t, delErr)
+
+					if tc.recreatedBeforeRead {
+						spends, spendsErr := utxo.GetSpends(tx)
+						require.NoError(t, spendsErr)
+						require.NoError(t, db.Unspend(ctx, spends))
+
+						_, createErr := db.CreateUnfinished(ctx, tx, height)
+						require.NoError(t, createErr)
+					}
+				}}
+			}
+
+			var remarked *remarkStore
+
+			if tc.remarks > 0 {
+				key, keyErr := aerospike.NewKey(db.GetNamespace(), db.GetName(), tx.TxIDChainHash()[:])
+				require.NoError(t, keyErr)
+
+				remarked = &remarkStore{Store: validatorStore, remarks: tc.remarks, mark: func() error {
+					if _, createErr := db.CreateUnfinished(ctx, tx, height); createErr != nil && !errors.Is(createErr, errors.ErrTxExists) {
+						return createErr
+					}
+
+					if putErr := db.GetClient().Put(nil, key, aerospike.BinMap{fields.Conflicting.String(): true}); putErr != nil {
+						return putErr
+					}
+
+					return nil
+				}}
+				validatorStore = remarked
+			}
+
+			v, err := New(ctx, ulogger.TestLogger{}, tSettings, validatorStore, nil, nil, nil, nil, nil)
+			require.NoError(t, err)
+
+			_, err = v.(*Validator).validateInternal(ctx, tx, height, &Options{CreateConflicting: !tc.outsideBlock})
+
+			if remarked != nil {
+				require.NoError(t, remarked.markErr)
+			}
+
+			txSpends, spendsErr := utxo.GetSpends(tx)
+			require.NoError(t, spendsErr)
+
+			if tc.remarks == utxo.MaxMarkedWrites-1 {
+				require.ErrorContains(t, err, "on each of 3 writes")
+
+				_, getErr := db.Get(ctx, tx.TxIDChainHash(), fields.Creating)
+				require.True(t, errors.Is(getErr, errors.ErrTxNotFound), "the transaction keeps a record: %v", getErr)
+
+				resp, spendErr := db.GetSpend(ctx, txSpends[0])
+				require.NoError(t, spendErr)
+				require.Nil(t, resp.SpendingData, "the input is still spent")
+
+				return
+			}
+
+			if tc.finished {
+				require.ErrorContains(t, err, "cannot be answered")
+
+				_, getErr := db.Get(ctx, tx.TxIDChainHash(), fields.Creating)
+				require.True(t, errors.Is(getErr, errors.ErrTxNotFound), "the transaction was written again: %v", getErr)
+
+				return
+			}
+
+			if tc.marked {
+				require.NoError(t, err, "nothing refuses the transaction now")
+
+				md, getErr := db.Get(ctx, tx.TxIDChainHash(), fields.Creating, fields.Conflicting)
+				require.NoError(t, getErr)
+				require.False(t, md.Creating, "the record is written finished")
+				require.False(t, md.Conflicting, "and valid, not settled as conflicting")
+
+				resp, getErr := db.GetSpend(ctx, txSpends[0])
+				require.NoError(t, getErr)
+				require.NotNil(t, resp.SpendingData)
+				require.Equal(t, *tx.TxIDChainHash(), *resp.SpendingData.TxID, "the transaction holds its input")
+
+				if tc.finishedChild {
+					claim, claimErr := db.GetSpend(ctx, &utxo.Spend{TxID: tx.TxIDChainHash(), Vout: 0})
+					require.NoError(t, claimErr)
+					require.NotNil(t, claim.SpendingData)
+					require.Equal(t, *child.TxIDChainHash(), *claim.SpendingData.TxID, "the finished child keeps its claim")
+				}
+
+				return
+			}
+
+			require.True(t, errors.Is(err, errors.ErrTxConflicting), "got %v", err)
+
+			md, err := db.Get(ctx, tx.TxIDChainHash(), fields.Creating, fields.Conflicting)
+			require.NoError(t, err)
+			require.False(t, md.Creating, "the record is still unfinished")
+			require.True(t, md.Conflicting, "the record is not marked conflicting")
+
+			if tc.unfinishedChild {
+				childMeta, childErr := db.Get(ctx, child.TxIDChainHash(), fields.Creating, fields.Conflicting)
+				require.NoError(t, childErr)
+				require.False(t, childMeta.Creating, "the child is still unfinished")
+				require.True(t, childMeta.Conflicting, "the child of a conflicting record is not conflicting")
+
+				change, changeErr := db.GetSpend(ctx, &utxo.Spend{TxID: parent.TxIDChainHash(), Vout: 1})
+				require.NoError(t, changeErr)
+				require.Nil(t, change.SpendingData, "the child still holds its outside coin")
+			}
+
+			resp, err := db.GetSpend(ctx, txSpends[0])
+			require.NoError(t, err)
+
+			if tc.conflictingParent || tc.holds {
+				require.Nil(t, resp.SpendingData, "the settle gives the parent output back")
+
+				return
+			}
+
+			require.NotNil(t, resp.SpendingData)
+			require.Equal(t, *other.TxIDChainHash(), *resp.SpendingData.TxID, "the parent output's spender")
+		})
+	}
+}
+
+// markConflictingBin sets tx's conflicting bin alone, as the first write of a settle or a release.
+func markConflictingBin(t *testing.T, db *teranode_aerospike.Store, tx *bt.Tx) {
+	t.Helper()
+
+	key, err := aerospike.NewKey(db.GetNamespace(), db.GetName(), tx.TxIDChainHash()[:])
+	require.NoError(t, err)
+	require.Nil(t, db.GetClient().Put(nil, key, aerospike.BinMap{fields.Conflicting.String(): true}))
+}
+
+// deleteBeforeReadStore deletes target's record right before the first read of its metadata, as a
+// release that finishes between a create that found the record and the caller's read of it.
+type deleteBeforeReadStore struct {
+	utxo.Store
+
+	target chainhash.Hash
+	// at is the read of target the delete comes before, the first when zero.
+	at, reads int
+	drop      func()
+}
+
+func (s *deleteBeforeReadStore) read(hash *chainhash.Hash) {
+	if *hash != s.target {
+		return
+	}
+
+	if s.reads++; s.reads == max(s.at, 1) {
+		s.drop()
+	}
+}
+
+func (s *deleteBeforeReadStore) GetMeta(ctx context.Context, hash *chainhash.Hash, data *meta.Data) error {
+	s.read(hash)
+
+	return s.Store.GetMeta(ctx, hash, data)
+}
+
+func (s *deleteBeforeReadStore) Get(ctx context.Context, hash *chainhash.Hash, fieldNames ...fields.FieldName) (*meta.Data, error) {
+	s.read(hash)
+
+	return s.Store.Get(ctx, hash, fieldNames...)
+}
+
+func (s *deleteBeforeReadStore) Unwrap() utxo.Store { return s.Store }
+
+// remarkStore marks tx's record again, as another list's create and another release would, before each
+// SpendAndCreate call after the first, up to remarks of them.
+type remarkStore struct {
+	utxo.Store
+
+	calls, remarks int
+	mark           func() error
+	markErr        error
+}
+
+func (s *remarkStore) SpendAndCreate(ctx context.Context, tx *bt.Tx, blockHeight uint32, opts ...utxo.CreateOption) (*meta.Data, []*utxo.Spend, error) {
+	if s.calls++; s.calls > 1 && s.calls <= 1+s.remarks {
+		if err := s.mark(); err != nil {
+			s.markErr = err
+		}
+	}
+
+	return s.Store.SpendAndCreate(ctx, tx, blockHeight, opts...)
+}
+
+func (s *remarkStore) Unwrap() utxo.Store { return s.Store }
+
+// A block transaction spending an output of an unfinished record a stopped list left is refused as
+// a missing parent before any spend, as one whose parent the store does not hold, and writes nothing.
+func TestValidator_ChildOfAnUnfinishedRecordIsAMissingParent(t *testing.T) {
+	server := startAerospikeTestServer(t)
+	ctx := context.Background()
+
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.NettedListWrite = true
+
+	db := server.store(t, tSettings, "unfinishedparent")
+
+	const height = 1000
+
+	require.NoError(t, db.SetBlockState(height, 1_000_000_000))
+
+	privateKey, publicKey := bec.PrivateKeyFromBytes([]byte("THIS_IS_A_DETERMINISTIC_PRIVATE_KEY"))
+	coinbaseTx := transactions.Create(t, transactions.WithCoinbaseData(100, "/Test miner/"), transactions.WithP2PKHOutputs(1, 50e8, publicKey))
+	grand := transactions.Create(t, transactions.WithPrivateKey(privateKey), transactions.WithInput(coinbaseTx, 0), transactions.WithP2PKHOutputs(1, 10e8, publicKey), transactions.WithChangeOutput())
+	parent := transactions.Create(t, transactions.WithPrivateKey(privateKey), transactions.WithInput(grand, 0), transactions.WithP2PKHOutputs(1, 5e8, publicKey), transactions.WithChangeOutput())
+	child := transactions.Create(t, transactions.WithPrivateKey(privateKey), transactions.WithInput(parent, 0), transactions.WithP2PKHOutputs(1, 1000, publicKey), transactions.WithChangeOutput())
+
+	_, err := db.Create(ctx, grand, height-1)
+	require.NoError(t, err)
+	_, err = db.CreateUnfinished(ctx, parent, height)
+	require.NoError(t, err)
+	_, err = db.SpendInputs(ctx, parent, height, lane.None, []bool{true}, utxo.IgnoreFlags{})
+	require.NoError(t, err)
+
+	v, err := New(ctx, ulogger.TestLogger{}, tSettings, storelogger.New(ctx, ulogger.TestLogger{}, db), nil, nil, nil, nil, nil)
+	require.NoError(t, err)
+
+	_, err = v.(*Validator).ValidateWithOptions(ctx, child, height, ProcessOptions(WithCreateConflicting(true), WithInBlock(true), WithIgnoreLocked(true)))
+	require.True(t, errors.Is(err, errors.ErrTxMissingParent), "got %v", err)
+	require.False(t, errors.Is(err, errors.ErrTxCreating), "got %v", err)
+
+	_, err = db.Get(ctx, child.TxIDChainHash(), fields.Fee)
+	require.True(t, errors.Is(err, errors.ErrTxNotFound), "got %v", err)
+}
+
+// A block transaction a list left unfinished ends as on main when a rule refuses every writer of it
+// alike (an immature coinbase): invalid, with no record or spends. A double spend outside a block
+// keeps the record, since the spender it met may be provisional and the list settles its own.
+func TestValidator_ImmatureRefusalReleasesTheUnfinishedRecord(t *testing.T) {
+	server := startAerospikeTestServer(t)
+	ctx := context.Background()
+
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.NettedListWrite = true
+
+	const height = 1000
+
+	for k, tc := range []struct {
+		name  string
+		rival bool // a rival spends tx's outside input first, and tx is validated outside a block
+		// outsideBlock: tx spends the immature coinbase but is validated outside a block, where the
+		// coinbase may still mature at the list's height.
+		outsideBlock bool
+	}{
+		{name: "an immature coinbase input releases tx and its child"},
+		{name: "a double spend outside a block keeps the record for its list", rival: true},
+		{name: "an immature coinbase input outside a block keeps the record for its list", outsideBlock: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newImmatureFixture(t, server, tSettings, fmt.Sprintf("immaturerelease%d", k), height)
+			db, privateKey, publicKey, coins, immature := f.db, f.privateKey, f.publicKey, f.coins, f.immature
+
+			var err error
+
+			p := transactions.Create(t, transactions.WithPrivateKey(privateKey), transactions.WithInput(coins[0], 0), transactions.WithP2PKHOutputs(1, 4e8, publicKey))
+			txOptions := []transactions.TxOption{transactions.WithPrivateKey(privateKey), transactions.WithInput(p, 0), transactions.WithInput(coins[1], 0)}
+			options := ProcessOptions(WithCreateConflicting(true), WithInBlock(true), WithIgnoreLocked(true))
+
+			if tc.rival {
+				rival := transactions.Create(t, transactions.WithPrivateKey(privateKey), transactions.WithInput(coins[1], 0), transactions.WithP2PKHOutputs(1, 4e8, publicKey))
+				_, _, err = db.SpendAndCreate(ctx, rival, height)
+				require.NoError(t, err)
+
+				options = ProcessOptions(WithIgnoreLocked(true))
+			} else {
+				txOptions = append(txOptions, transactions.WithInput(immature, 0))
+			}
+
+			if tc.outsideBlock {
+				options = ProcessOptions(WithIgnoreLocked(true))
+			}
+
+			tx := transactions.Create(t, append(txOptions, transactions.WithP2PKHOutputs(1, 8e8, publicKey))...)
+			child := transactions.Create(t, transactions.WithPrivateKey(privateKey), transactions.WithInput(tx, 0), transactions.WithInput(coins[2], 0),
+				transactions.WithP2PKHOutputs(1, 12e8, publicKey))
+
+			results, err := db.SpendAndCreateMulti(ctx, []*bt.Tx{p, tx, child}, height, utxo.WithIgnoreLocked(true))
+			require.NoError(t, err)
+			require.Equal(t, utxo.MultiTxFailed, results[1].Status, "%v", results[1].Err)
+
+			v, err := New(ctx, ulogger.TestLogger{}, tSettings, storelogger.New(ctx, ulogger.TestLogger{}, db), nil, nil, nil, nil, nil)
+			require.NoError(t, err)
+
+			_, err = v.(*Validator).ValidateWithOptions(ctx, tx, height, options)
+			require.Error(t, err)
+
+			if tc.rival || tc.outsideBlock {
+				md, getErr := db.Get(ctx, tx.TxIDChainHash(), fields.Creating)
+				require.NoError(t, getErr, "the refusal outside a block released the list's record")
+				require.True(t, md.Creating)
+
+				return
+			}
+
+			require.True(t, errors.Is(err, errors.ErrTxInvalid), "got %v", err)
+			require.True(t, errors.Is(err, errors.ErrTxCoinbaseImmature), "got %v", err)
+
+			for _, released := range []*bt.Tx{tx, child} {
+				_, err = db.Get(ctx, released.TxIDChainHash(), fields.Fee)
+				require.True(t, errors.Is(err, errors.ErrTxNotFound), "%s: %v", released.TxIDChainHash(), err)
+			}
+
+			for _, parent := range []*bt.Tx{p, coins[1], coins[2]} {
+				resp, err := db.GetSpend(ctx, &utxo.Spend{TxID: parent.TxIDChainHash(), Vout: 0})
+				require.NoError(t, err)
+				require.Nil(t, resp.SpendingData, "%s:0 is spent", parent.TxIDChainHash())
+			}
+		})
+	}
+}
+
+// A child a stopped fallback left unfinished, holding its outside spends, is accepted when a valid
+// block carries it 400 blocks later: its own record answers for spends made at the height it was written.
+func TestValidator_StrandedUnfinishedChildIsAcceptedLater(t *testing.T) {
+	server := startAerospikeTestServer(t)
+	ctx := context.Background()
+
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.NettedListWrite = true
+	tSettings.BlockAssembly.Disabled = true
+
+	const strandedHeight, laterHeight = 1000, 1400
+
+	f := newImmatureFixture(t, server, tSettings, "strandedchild", strandedHeight)
+
+	q := transactions.Create(t, transactions.WithPrivateKey(f.privateKey), transactions.WithInput(f.coins[0], 0), transactions.WithInput(f.coins[1], 0),
+		transactions.WithP2PKHOutputs(1, 9e8, f.publicKey))
+
+	// What a list leaves when its fallback stops at an earlier level: Q unfinished, its spends landed.
+	_, err := f.db.CreateUnfinished(ctx, q, strandedHeight)
+	require.NoError(t, err)
+	_, err = f.db.SpendInputs(ctx, q, strandedHeight, lane.None, []bool{true, true}, utxo.IgnoreFlags{})
+	require.NoError(t, err)
+
+	require.NoError(t, f.db.SetBlockState(laterHeight, 1_000_000_000))
+
+	v, err := New(ctx, ulogger.TestLogger{}, tSettings, storelogger.New(ctx, ulogger.TestLogger{}, f.db), nil, nil, nil, nil, nil)
+	require.NoError(t, err)
+
+	_, err = v.(*Validator).ValidateWithOptions(ctx, q, laterHeight, ProcessOptions(WithCreateConflicting(true), WithInBlock(true), WithIgnoreLocked(true)))
+	require.NoError(t, err)
+
+	md, err := f.db.Get(ctx, q.TxIDChainHash(), fields.Creating, fields.Conflicting)
+	require.NoError(t, err)
+	require.False(t, md.Creating, "Q is still unfinished")
+	require.False(t, md.Conflicting)
+
+	for _, parent := range f.coins[:2] {
+		resp, spendErr := f.db.GetSpend(ctx, &utxo.Spend{TxID: parent.TxIDChainHash(), Vout: 0})
+		require.NoError(t, spendErr)
+		require.NotNil(t, resp.SpendingData, "%s:0 is unspent", parent.TxIDChainHash())
+		require.True(t, resp.SpendingData.TxID.IsEqual(q.TxIDChainHash()))
+	}
+}
+
+// hookedListStore runs before once, ahead of a netted list's first claim or outside spend.
+type hookedListStore struct {
+	*teranode_aerospike.Store
+	once   sync.Once
+	before func()
+}
+
+func (s *hookedListStore) WriteClaims(ctx context.Context, parents []*bt.Tx, claims [][]utxo.PrefilledSpend, blockHeight uint32, ignoreLocked bool) []error {
+	s.once.Do(s.before)
+
+	return s.Store.WriteClaims(ctx, parents, claims, blockHeight, ignoreLocked)
+}
+
+func (s *hookedListStore) SpendInputs(ctx context.Context, tx *bt.Tx, blockHeight uint32, lanePos uint64, inputs []bool, flags utxo.IgnoreFlags) ([]*utxo.Spend, error) {
+	s.once.Do(s.before)
+
+	return s.Store.SpendInputs(ctx, tx, blockHeight, lanePos, inputs, flags)
+}
+
+// A release that deletes T before its list's outside spends land leaves them naming a missing record
+// until the list finds T gone and gives them back; the fallback then creates T or is refused again.
+// While P is unfinished the validator refuses T as a missing parent and releases nothing.
+func TestValidator_ReleaseBeforeTheListsLateWrites(t *testing.T) {
+	server := startAerospikeTestServer(t)
+	ctx := context.Background()
+
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.UtxoStore.NettedListWrite = true
+	tSettings.BlockAssembly.Disabled = true
+
+	const immatureHeight, maturedHeight = 1000, 1400
+
+	for k, tc := range []struct {
+		name   string
+		frozen bool // T also spends a frozen output, so the fallback is refused again
+		chain  bool // P spends Q in the list, so P is unfinished when the validator meets T
+	}{
+		{name: "an outside spend, then T created at a matured height"},
+		{name: "an outside spend, then T refused again at a frozen input", frozen: true},
+		{name: "an unfinished parent refuses the release, then T created at a matured height", chain: true},
+		{name: "an unfinished parent refuses the release, then T refused again at a frozen input", frozen: true, chain: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newImmatureFixture(t, server, tSettings, fmt.Sprintf("laterelease%d", k), immatureHeight)
+			db, privateKey, publicKey, coins, immature := f.db, f.privateKey, f.publicKey, f.coins, f.immature
+
+			list := make([]*bt.Tx, 0, 3)
+			parentOfP := coins[0]
+
+			if tc.chain {
+				q := transactions.Create(t, transactions.WithPrivateKey(privateKey), transactions.WithInput(coins[0], 0), transactions.WithP2PKHOutputs(1, 4e8, publicKey))
+				list = append(list, q)
+				parentOfP = q
+			}
+
+			p := transactions.Create(t, transactions.WithPrivateKey(privateKey), transactions.WithInput(parentOfP, 0), transactions.WithP2PKHOutputs(1, 3e8, publicKey))
+			txOptions := []transactions.TxOption{transactions.WithPrivateKey(privateKey), transactions.WithInput(p, 0), transactions.WithInput(coins[1], 0),
+				transactions.WithInput(immature, 0)}
+			hookHeight := uint32(immatureHeight)
+
+			if tc.frozen {
+				hash, hashErr := util.UTXOHashFromOutput(coins[2].TxIDChainHash(), coins[2].Outputs[0], 0)
+				require.NoError(t, hashErr)
+				require.NoError(t, db.FreezeUTXOs(ctx, []*utxo.Spend{{TxID: coins[2].TxIDChainHash(), Vout: 0, UTXOHash: hash}}, tSettings))
+
+				txOptions = append(txOptions, transactions.WithInput(coins[2], 0))
+				hookHeight = maturedHeight
+			}
+
+			tx := transactions.Create(t, append(txOptions, transactions.WithP2PKHOutputs(1, 50e8, publicKey))...)
+			list = append(list, p, tx)
+
+			v, err := New(ctx, ulogger.TestLogger{}, tSettings, storelogger.New(ctx, ulogger.TestLogger{}, db), nil, nil, nil, nil, nil)
+			require.NoError(t, err)
+
+			options := ProcessOptions(WithCreateConflicting(true), WithInBlock(true), WithIgnoreLocked(true))
+
+			var hookErr, releasedErr error
+
+			hooked := &hookedListStore{Store: db}
+			hooked.before = func() {
+				_, hookErr = v.(*Validator).ValidateWithOptions(ctx, tx, hookHeight, options)
+				_, releasedErr = db.Get(ctx, tx.TxIDChainHash(), fields.Fee)
+			}
+
+			results, err := utxo.DefaultSpendAndCreateMulti(ctx, hooked, utxo.SpendAndCreateMultiWidthsFor(tSettings), list, maturedHeight, utxo.WithIgnoreLocked(true))
+			require.NoError(t, err)
+
+			if tc.chain {
+				require.True(t, errors.Is(hookErr, errors.ErrTxMissingParent), "%v", hookErr)
+				require.NoError(t, releasedErr, "T was released while its parent was unfinished")
+			} else {
+				require.Error(t, hookErr)
+				require.True(t, errors.Is(releasedErr, errors.ErrTxNotFound), "T was not released before the late writes: %v", releasedErr)
+				require.Equal(t, utxo.MultiTxFailed, results[len(results)-1].Status, "%v", results[len(results)-1].Err)
+			}
+
+			if !tc.chain {
+				resp, spendErr := db.GetSpend(ctx, &utxo.Spend{TxID: coins[1].TxIDChainHash(), Vout: 0})
+				require.NoError(t, spendErr)
+				require.Nil(t, resp.SpendingData, "the list left its late spend naming the released T")
+			}
+
+			require.NoError(t, db.SetBlockState(maturedHeight, 1_000_000_000))
+
+			_, err = v.(*Validator).ValidateWithOptions(ctx, tx, maturedHeight, options)
+
+			spent := []*bt.Tx{p, coins[1]}
+			if !tc.frozen {
+				require.NoError(t, err)
+
+				md, getErr := db.Get(ctx, tx.TxIDChainHash(), fields.Conflicting)
+				require.NoError(t, getErr)
+				require.False(t, md.Conflicting)
+
+				for _, parent := range append(spent, immature) {
+					resp, spendErr := db.GetSpend(ctx, &utxo.Spend{TxID: parent.TxIDChainHash(), Vout: 0})
+					require.NoError(t, spendErr)
+					require.NotNil(t, resp.SpendingData, "%s:0 is unspent", parent.TxIDChainHash())
+					require.True(t, resp.SpendingData.TxID.IsEqual(tx.TxIDChainHash()), "%s:0 is spent by %s", parent.TxIDChainHash(), resp.SpendingData.TxID)
+				}
+
+				return
+			}
+
+			require.Error(t, err)
+
+			_, err = db.Get(ctx, tx.TxIDChainHash(), fields.Fee)
+			require.True(t, errors.Is(err, errors.ErrTxNotFound), "%v", err)
+
+			for _, parent := range spent {
+				resp, spendErr := db.GetSpend(ctx, &utxo.Spend{TxID: parent.TxIDChainHash(), Vout: 0})
+				require.NoError(t, spendErr)
+				require.Nil(t, resp.SpendingData, "%s:0 still names the released T", parent.TxIDChainHash())
+			}
+		})
+	}
 }

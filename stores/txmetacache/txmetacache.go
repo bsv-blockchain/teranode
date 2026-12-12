@@ -906,7 +906,9 @@ fromStore:
 	// it: an entry without the position would be a hit that leaves the transaction out of its
 	// subtree's lane bitmaps. Every GetMeta for the transaction reads the store until a read that
 	// names fields.LanePosition, subtree validation's BatchDecorate, caches it with its position.
-	if len(data.BlockIDs) == 0 && !data.Conflicting && (!t.laneShadow || lane.Valid(data.LanePosition)) {
+	// A record still being created is not cached either: the cache form drops the creating flag,
+	// so a later hit would read it as finished.
+	if len(data.BlockIDs) == 0 && !data.Conflicting && !data.Creating && (!t.laneShadow || lane.Valid(data.LanePosition)) {
 		// don't return errors from SetCache, as it is not critical if the cache fails to set
 		_ = t.SetCache(hash, data)
 	}
@@ -990,14 +992,39 @@ func (t *TxMetaCache) UnderlyingStore() utxo.Store {
 // The method optimizes retrieval by first checking the cache for each transaction,
 // then batching any cache misses into a single call to the underlying store.
 func (t *TxMetaCache) BatchDecorate(ctx context.Context, hashes []*utxo.UnresolvedMetaData, readFields ...fields.FieldName) error {
-	if err := t.utxoStore.BatchDecorate(ctx, hashes, readFields...); err != nil {
-		return err
+	// Every read through the cache reads the creating flag: a record still being created must not
+	// go in (see GetMeta). Aerospike reads an item's own field list in place of readFields and SQL
+	// ignores it, so the flag goes in both, and an item counts as read with the inpoints only when
+	// both lists name them.
+	if len(readFields) > 0 && !slices.Contains(readFields, fields.Creating) {
+		readFields = append(slices.Clip(readFields), fields.Creating)
 	}
 
 	// A coinbase has no parents, so empty inpoints say nothing about whether they were read. Its
 	// meta is complete only when the read asked for them: a reduced-field read can ask for the
 	// coinbase flag and not the inpoints.
-	inpointsRead := len(readFields) == 0 || slices.Contains(readFields, fields.TxInpoints)
+	callInpoints := len(readFields) == 0 || slices.Contains(readFields, fields.TxInpoints)
+	inpointsRead := make([]bool, len(hashes))
+
+	for i, item := range hashes {
+		if item == nil {
+			continue
+		}
+
+		inpointsRead[i] = callInpoints
+
+		if len(item.Fields) > 0 {
+			if !slices.Contains(item.Fields, fields.Creating) {
+				item.Fields = append(slices.Clip(item.Fields), fields.Creating)
+			}
+
+			inpointsRead[i] = callInpoints && slices.Contains(item.Fields, fields.TxInpoints)
+		}
+	}
+
+	if err := t.utxoStore.BatchDecorate(ctx, hashes, readFields...); err != nil {
+		return err
+	}
 
 	t.metrics.getOrigin.Add(uint64(len(hashes)))
 
@@ -1019,13 +1046,14 @@ func (t *TxMetaCache) BatchDecorate(ctx context.Context, hashes []*utxo.Unresolv
 		}
 	}()
 
-	for _, data := range hashes {
+	for i, data := range hashes {
 		if data == nil || data.Data == nil {
 			continue
 		}
 
-		if len(data.Data.BlockIDs) > 0 || data.Data.Conflicting {
-			// Skip transactions that have already been mined or are marked as conflicting
+		if len(data.Data.BlockIDs) > 0 || data.Data.Conflicting || data.Data.Creating {
+			// Skip transactions that have already been mined, are marked as conflicting, or are
+			// still being created
 			continue
 		}
 
@@ -1038,7 +1066,7 @@ func (t *TxMetaCache) BatchDecorate(ctx context.Context, hashes []*utxo.Unresolv
 		// Every non-coinbase tx has at least one parent, so empty ParentTxHashes
 		// here means the field was not populated; skip caching it and let the
 		// store (which can reconstruct inpoints from its inputs) serve the read.
-		if len(data.Data.TxInpoints.ParentTxHashes) == 0 && (!data.Data.IsCoinbase || !inpointsRead) {
+		if len(data.Data.TxInpoints.ParentTxHashes) == 0 && (!data.Data.IsCoinbase || !inpointsRead[i]) {
 			continue
 		}
 

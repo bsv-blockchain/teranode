@@ -491,6 +491,43 @@ func TestBelowCheckpointListWithoutListLanesNamesNoPositions(t *testing.T) {
 	require.Len(t, recorder.created, 2)
 }
 
+// nettingMultiStore is optionRecordingMultiStore for a store that nets lists above the checkpoint.
+// A list of roots reaches no other UnfinishedListWriter method, so the rest are left unset.
+type nettingMultiStore struct {
+	*optionRecordingMultiStore
+	UnfinishedListWriter
+}
+
+func (s *nettingMultiStore) NetsAboveCheckpoint() bool { return true }
+
+// A list above the checkpoint on a store that nets lists takes the netted write, whose spends refuse a
+// missing parent output and mark a list spend; a list carrying mined block infos is written level by level.
+func TestListAboveCheckpointNetsWithoutMinedBlockInfos(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		opts       []CreateOption
+		wantNetted bool
+	}{
+		{name: "a list to validate", wantNetted: true},
+		{name: "a list a block mined", opts: []CreateOption{WithMinedBlockInfo(MinedBlockInfo{BlockID: 7})}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := multiTx(t, 1, 1, outsideOutpoint(1))
+
+			lanes := &laneRecordingMultiStore{positions: map[chainhash.Hash]uint64{}, existing: map[chainhash.Hash]bool{}, spendLane: map[chainhash.Hash]uint64{}}
+			store := &nettingMultiStore{optionRecordingMultiStore: &optionRecordingMultiStore{laneRecordingMultiStore: lanes, created: map[chainhash.Hash]*CreateOptions{}}}
+
+			_, err := DefaultSpendAndCreateMulti(context.Background(), store, UniformSpendAndCreateMultiWidths(2), []*bt.Tx{root}, 100, tc.opts...)
+			require.NoError(t, err)
+
+			created := store.created[*root.TxIDChainHash()]
+			require.NotNil(t, created)
+			require.Equal(t, tc.wantNetted, created.IgnoreFlags.ListSpend)
+			require.Equal(t, tc.wantNetted, created.IgnoreFlags.RequireParentOutputs)
+		})
+	}
+}
+
 // optionRecordingMultiStore records the options of every create a list makes.
 type optionRecordingMultiStore struct {
 	*laneRecordingMultiStore

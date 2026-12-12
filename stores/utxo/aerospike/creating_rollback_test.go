@@ -1,16 +1,20 @@
 package aerospike_test
 
 import (
+	"fmt"
 	"testing"
 
 	aerospike "github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/require"
 )
@@ -109,4 +113,159 @@ func TestPartialSpendRollbackSuppressedByCreatingParent(t *testing.T) {
 	require.NotNil(t, resp.SpendingData,
 		"ErrTxCreating is a transient 2PC window like ErrTxLocked: rolling back can clear a slot a concurrent winner owns")
 	require.Equal(t, child.TxIDChainHash().String(), resp.SpendingData.TxID.String())
+}
+
+// A failed spend under the spender's record, unfinished or not, keeps every spend: a writer may finish
+// the record, or a settle gives them back. A RequireParentOutputs call reverses the outputs it spent
+// fresh and keeps one the record already held, as on main.
+func TestPartialSpendRollbackUnderAnUnfinishedRecordReversesOnlyFreshSpends(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// unfinished: CreateUnfinished wrote the record, else an external create still runs on it;
+		// winnerFinished: the transaction holding the contested output has a finished record;
+		// mismatch: nothing holds the contested output, the call carries the wrong satoshis for it,
+		// and another writer finishes the record just before the rollback reads it.
+		unfinished, winnerFinished, mismatch bool
+	}{
+		{name: "refused by a finished spender", unfinished: true, winnerFinished: true},
+		{name: "refused by a spender still being validated", unfinished: true},
+		{name: "another kind of create running", winnerFinished: true},
+		{name: "refused by a hash mismatch, then finished by another writer", unfinished: true, mismatch: true},
+	} {
+		for _, mode := range []struct {
+			name  string
+			flags utxo.IgnoreFlags
+			// released reports whether the call's fresh spend is reversed.
+			released bool
+		}{
+			{name: "plain"},
+			{name: "parent outputs required", flags: utxo.IgnoreFlags{RequireParentOutputs: true}, released: true},
+			{name: "list spend", flags: utxo.IgnoreFlags{RequireParentOutputs: true, ListSpend: true}},
+		} {
+			unfinished := tc.unfinished
+
+			t.Run(fmt.Sprintf("%s, %s", tc.name, mode.name), func(t *testing.T) {
+				logger := ulogger.NewErrorTestLogger(t)
+				tSettings := test.CreateBaseTestSettings(t)
+
+				client, store, ctx, deferFn := initAerospike(t, tSettings, logger)
+				t.Cleanup(deferFn)
+
+				dummy := bscript.NewFromBytes([]byte{0x00, 0x48, 0x30, 0x45})
+				address := "1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa"
+
+				// A stored parent from a root of its own: the root's first output, less a fee.
+				newParent := func() *bt.Tx {
+					root := uniqueTx(tests.Tx.Clone())
+					_, _, err := store.SpendAndCreate(ctx, root, 1000, utxo.WithCreateOnly())
+					require.NoError(t, err)
+
+					in := root.Outputs[0]
+
+					tx := bt.NewTx()
+					require.NoError(t, tx.From(root.TxIDChainHash().String(), 0, in.LockingScript.String(), in.Satoshis))
+					tx.Inputs[0].UnlockingScript = dummy
+					require.NoError(t, tx.PayToAddress(address, in.Satoshis-1_000))
+
+					_, _, err = store.SpendAndCreate(ctx, tx, 1000, utxo.WithCreateOnly())
+					require.NoError(t, err)
+
+					return tx
+				}
+
+				held, fresh, contested := newParent(), newParent(), newParent()
+
+				spender := func(parents ...*bt.Tx) *bt.Tx {
+					tx := bt.NewTx()
+
+					var total uint64
+
+					for _, p := range parents {
+						require.NoError(t, tx.From(p.TxIDChainHash().String(), 0, p.Outputs[0].LockingScript.String(), p.Outputs[0].Satoshis))
+						total += p.Outputs[0].Satoshis
+					}
+
+					for _, in := range tx.Inputs {
+						in.UnlockingScript = dummy
+					}
+
+					require.NoError(t, tx.PayToAddress(address, total-1_000))
+
+					return tx
+				}
+
+				height := store.GetBlockHeight() + 1
+
+				// Another transaction holds the contested output.
+				var err error
+
+				switch {
+				case tc.mismatch:
+				case tc.winnerFinished:
+					_, _, err = store.SpendAndCreate(ctx, spender(contested), height)
+				default:
+					_, err = store.Spend(ctx, spender(contested), height, utxo.IgnoreFlags{})
+				}
+
+				require.NoError(t, err)
+
+				// The child's record already holds its first input.
+				child := spender(held, fresh, contested)
+
+				if unfinished {
+					_, err = store.CreateUnfinished(ctx, child, height)
+					require.NoError(t, err)
+				} else {
+					_, err = store.Create(ctx, child, height)
+					require.NoError(t, err)
+
+					// As an external create leaves its record until its own create clears the bin.
+					key, keyErr := aerospike.NewKey(store.GetNamespace(), store.GetName(), child.TxIDChainHash()[:])
+					require.NoError(t, keyErr)
+					require.NoError(t, client.PutBins(nil, key, aerospike.NewBin(fields.Creating.String(), true), aerospike.NewBin(fields.External.String(), true)))
+				}
+
+				_, err = store.SpendInputs(ctx, child, height, lane.None, []bool{true, false, false}, utxo.IgnoreFlags{})
+				require.NoError(t, err)
+
+				refusal := errors.ErrSpent
+
+				if tc.mismatch {
+					refusal = errors.ErrUtxoHashMismatch
+					child.Inputs[2].PreviousTxSatoshis++
+
+					store.SetRollbackBeforeProbeForTest(func() {
+						require.NoError(t, store.FinishUnfinished(ctx, []chainhash.Hash{*child.TxIDChainHash()})[0])
+					})
+				}
+
+				_, err = store.Spend(ctx, child, height, mode.flags)
+				require.ErrorIs(t, err, refusal)
+
+				spenderOf := func(p *bt.Tx) *chainhash.Hash {
+					utxoHash, err := util.UTXOHashFromOutput(p.TxIDChainHash(), p.Outputs[0], 0)
+					require.NoError(t, err)
+
+					resp, err := store.GetSpend(ctx, &utxo.Spend{TxID: p.TxIDChainHash(), Vout: 0, UTXOHash: utxoHash})
+					require.NoError(t, err)
+
+					if resp.SpendingData == nil {
+						return nil
+					}
+
+					return resp.SpendingData.TxID
+				}
+
+				require.Equal(t, *child.TxIDChainHash(), *spenderOf(held), "the output the record already held was reversed")
+
+				if mode.released {
+					require.Nil(t, spenderOf(fresh), "the output this call spent fresh was not reversed")
+
+					return
+				}
+
+				require.Equal(t, *child.TxIDChainHash(), *spenderOf(fresh), "a spend a writer may still finish the record on was reversed")
+			})
+		}
+	}
 }

@@ -6,10 +6,20 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 )
+
+// GiveBackWritePolicy is giveBackWritePolicy, the write policy of a give-back's unspend.
+var GiveBackWritePolicy = giveBackWritePolicy
+
+// IndeterminateRollbacksForTest reads the indeterminate outcome of the partial-spend rollback counter.
+func IndeterminateRollbacksForTest() float64 {
+	return testutil.ToFloat64(prometheusUtxoPartialSpendRollbacks.WithLabelValues(utxo.RollbackOutcomeIndeterminate))
+}
 
 // ConflictingIndexVerdict reports whether the conflicting index self-test has
 // finished and, if it has, whether it trusted the index.
@@ -117,12 +127,56 @@ func (s *Store) SetRollbackBeforeProbeForTest(f func()) {
 	s.rollbackBeforeProbe = f
 }
 
+// SetSettleAfterStepForTest installs the hook SettleUnfinished runs after its steps 1 to 3, and
+// ReleaseUnfinished after its steps 1 to 4, which stops the call there when it answers true, and
+// clears it when given nil.
+func (s *Store) SetSettleAfterStepForTest(f func(step int) bool) {
+	s.settleAfterStep = f
+}
+
+// SetConflictingBeforeMarkForTest installs the hook SetConflicting runs between its reads and its batch
+// mark, and clears it when given nil.
+func (s *Store) SetConflictingBeforeMarkForTest(f func()) {
+	s.conflictingBeforeMark = f
+}
+
+// SetFoundFinishBeforeReadForTest installs the hook FinishFoundUnfinished runs between a finish that
+// answered ErrTxConflicting and its read of the record, and clears it when given nil.
+func (s *Store) SetFoundFinishBeforeReadForTest(f func()) {
+	s.foundFinishBeforeRead = f
+}
+
+// SetFinishFilteredBeforeReadForTest installs the hook FinishUnfinished runs between a finish its
+// filter refused and its read of the record, and clears it when given nil.
+func (s *Store) SetFinishFilteredBeforeReadForTest(f func()) {
+	s.finishFilteredBeforeRead = f
+}
+
+// SetGiveBackBeforeRetryForTest installs the hook a give-back's retry with the stored hash runs
+// between its read of the output and its re-read of the record, and clears it when given nil.
+func (s *Store) SetGiveBackBeforeRetryForTest(f func()) {
+	s.giveBackBeforeRetry = f
+}
+
+// SetOutpointOnlyForTest sets whether the store takes the server as proven to skip the utxo hash
+// check on an outpoint-only spend and its undo, as New finds at start-up.
+func (s *Store) SetOutpointOnlyForTest(ready bool) {
+	s.outpointOnly.Store(ready)
+}
+
+// SetReverseAfterProbeForTest installs the hook ReverseMissing runs after its probe found no record,
+// which stops it there when it answers true, and clears it when given nil.
+func (s *Store) SetReverseAfterProbeForTest(f func(txid chainhash.Hash) bool) {
+	s.reverseAfterProbe = f
+}
+
 // RollbackRequiredParentSpendsForTest runs the rollback of a failed
-// RequireParentOutputs call (the second wave of DefaultSpendAndCreateMulti)
-// that wrote the given spends. rollbackNeeded says whether its failure was a
-// validation error (utxo.IsSpendRollbackError) rather than an infrastructure one.
-func (s *Store) RollbackRequiredParentSpendsForTest(tx *bt.Tx, written []*utxo.Spend, rollbackNeeded bool) {
-	s.rollbackPartialSpends(tx, &spendCompletionResult{spentSpends: written, requireParentOutput: true, rollbackNeeded: rollbackNeeded}, "test")
+// RequireParentOutputs call (the second wave of DefaultSpendAndCreateMulti, or a
+// netted list spend when listSpend is set) that wrote the given spends. rollbackNeeded
+// says whether its failure was a validation error (utxo.IsSpendRollbackError)
+// rather than an infrastructure one.
+func (s *Store) RollbackRequiredParentSpendsForTest(tx *bt.Tx, written []*utxo.Spend, rollbackNeeded, listSpend bool) {
+	s.rollbackPartialSpends(tx, &spendCompletionResult{spentSpends: written, requireParentOutput: true, rollbackNeeded: rollbackNeeded, listSpend: listSpend}, "test")
 }
 
 // ResolveSpendCompletionsForTest resolves the answered spends of a call by tx,
@@ -198,6 +252,17 @@ func UsePrunerServiceForTest(t testing.TB) {
 	})
 }
 
+// UnfinishedBatchSize and UnfinishedWidth expose the chunking of the unfinished-record calls.
+const (
+	UnfinishedBatchSize = unfinishedBatchSize
+	UnfinishedWidth     = unfinishedWidth
+)
+
+// BoundedBatchPolicy exposes boundedBatchPolicy to the external test package.
+func BoundedBatchPolicy(ctx context.Context, policy *aerospike.BatchPolicy) *aerospike.BatchPolicy {
+	return boundedBatchPolicy(ctx, policy)
+}
+
 // ExternalParentOutputsForTest returns what the outpoint lookups read of the external parent hash
 // at creationHeight's era, as a transaction without inputs whose dropped outputs are nil.
 func (s *Store) ExternalParentOutputsForTest(ctx context.Context, hash chainhash.Hash, creationHeight uint32) (*bt.Tx, error) {
@@ -211,3 +276,13 @@ func (s *Store) ExternalParentOutputsForTest(ctx context.Context, hash chainhash
 
 // LaneAuditWorkerCount exposes laneAuditWorkerCount, whose result no scan makes observable.
 var LaneAuditWorkerCount = laneAuditWorkerCount
+
+// HoldsSpendsForTest runs the release's check that txid is still the spender of every input of tx.
+func (s *Store) HoldsSpendsForTest(ctx context.Context, tx *bt.Tx, txid chainhash.Hash) (bool, error) {
+	return s.holdsSpends(ctx, tx, txid)
+}
+
+// MarkUnfinishedConflictingForTest runs the first write of a settle or a release on txid's record.
+func (s *Store) MarkUnfinishedConflictingForTest(ctx context.Context, txid chainhash.Hash) (bool, error) {
+	return s.markUnfinishedConflicting(ctx, txid)
+}

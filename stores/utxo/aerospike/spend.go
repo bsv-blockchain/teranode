@@ -119,6 +119,8 @@ type batchSpend struct {
 	// idempotent matches, which are the record's own spends
 	// (spendCompletionResult.rollbackSet).
 	requireParentOutput bool
+	// listSpend is set for utxo.IgnoreFlags.ListSpend; see rollbackPartialSpends.
+	listSpend bool
 	// idempotent is set from the Lua response when the utxo already recorded
 	// exactly this spend, so nothing was written. Whether the match is history
 	// is decided from recordedHeight by the age rule (utxo.IsHistoricalSpend): a
@@ -623,6 +625,12 @@ func (s *Store) spendWaitTimeout() time.Duration {
 // prepareSpendCall builds tx's spend items, one group for all of them, and admits each through the
 // circuit breaker. An item the breaker refuses is completed here and left out of toEnqueue.
 func (s *Store) prepareSpendCall(tx *bt.Tx, blockHeight uint32, lanePos uint64, ignoreFlags ...utxo.IgnoreFlags) (*spendCall, error) {
+	return s.prepareSpendCallInputs(tx, blockHeight, lanePos, nil, ignoreFlags...)
+}
+
+// prepareSpendCallInputs is prepareSpendCall for the inputs of tx that inputs marks, or every input
+// when inputs is nil.
+func (s *Store) prepareSpendCallInputs(tx *bt.Tx, blockHeight uint32, lanePos uint64, inputs []bool, ignoreFlags ...utxo.IgnoreFlags) (*spendCall, error) {
 	if blockHeight == 0 {
 		return nil, errors.NewProcessingError("blockHeight must be greater than zero")
 	}
@@ -633,6 +641,7 @@ func (s *Store) prepareSpendCall(tx *bt.Tx, blockHeight uint32, lanePos uint64, 
 	// class. The record may be a live transaction's, so a failed call reverses
 	// what it wrote and leaves its idempotent matches.
 	useRequireParentOutputs := len(ignoreFlags) > 0 && ignoreFlags[0].RequireParentOutputs
+	useListSpend := useRequireParentOutputs && ignoreFlags[0].ListSpend
 
 	// SkipUTXOHashCheck is the below-checkpoint outpoint-only path: the inputs carry no parent
 	// output to hash, so each spend names its output by outpoint alone (Spend.OutpointOnly) and the
@@ -650,6 +659,22 @@ func (s *Store) prepareSpendCall(tx *bt.Tx, blockHeight uint32, lanePos uint64, 
 
 	if err != nil {
 		return nil, err
+	}
+
+	if inputs != nil {
+		if len(inputs) != len(spends) {
+			return nil, errors.NewProcessingError("[SPEND] %d input marks for %d inputs", len(inputs), len(spends))
+		}
+
+		marked := make([]*utxo.Spend, 0, len(spends))
+
+		for k, sp := range spends {
+			if inputs[k] {
+				marked = append(marked, sp)
+			}
+		}
+
+		spends = marked
 	}
 
 	items := make([]*batchSpend, len(spends))
@@ -680,6 +705,7 @@ func (s *Store) prepareSpendCall(tx *bt.Tx, blockHeight uint32, lanePos uint64, 
 			ignoreConflicting:   useIgnoreConflicting,
 			ignoreLocked:        useIgnoreLocked,
 			requireParentOutput: useRequireParentOutputs,
+			listSpend:           useListSpend,
 			lanePos:             lanePos,
 		}
 		items[idx] = item
@@ -864,6 +890,9 @@ type spendCompletionResult struct {
 	// Create either, meaning nobody can be a legitimate owner of the partial
 	// spends and the rollback is both safe and required (#1214).
 	sawUnwinnable bool
+
+	// listSpend mirrors the batchSpend field for the call.
+	listSpend bool
 }
 
 // rollbackSet is the set a failed call reverses (see utxo.RollbackSet). A
@@ -981,7 +1010,11 @@ func (s *Store) rollbackPartialSpends(tx *bt.Tx, result *spendCompletionResult, 
 	// failure, either pruned-replay answer included, reverses what the call
 	// wrote, while an infrastructure error leaves it for the retry to match
 	// idempotently.
-	if result.requireParentOutput {
+	//
+	// A list spend (utxo.IgnoreFlags.ListSpend) that failed without a refusal takes the ordinary path
+	// below instead: a list root has no record until its spends land, so what it wrote is reversed
+	// when the probe finds none, as for a plain SpendAndCreate.
+	if result.requireParentOutput && (result.rollbackNeeded || !result.listSpend) {
 		if !result.rollbackNeeded {
 			return
 		}
@@ -989,8 +1022,28 @@ func (s *Store) rollbackPartialSpends(tx *bt.Tx, result *spendCompletionResult, 
 		rbCtx, cancel := s.spendRollbackContext()
 		defer cancel()
 
+		if s.rollbackBeforeProbe != nil {
+			s.rollbackBeforeProbe()
+		}
+
+		decision := rollbackFire
+
+		if result.listSpend {
+			var err error
+
+			decision, err = s.listSpendRollback(rbCtx, tx)
+			if err != nil {
+				s.logger.Errorf("[SPEND][%s] cannot determine whether a writer can still finish the record, skipping rollback of %d partial spend(s) (%s): %v",
+					tx.TxID(), len(rollback), phase, err)
+			}
+		}
+
 		if prometheusUtxoPartialSpendRollbacks != nil {
-			prometheusUtxoPartialSpendRollbacks.WithLabelValues(rollbackFire.String()).Inc()
+			prometheusUtxoPartialSpendRollbacks.WithLabelValues(decision.String()).Inc()
+		}
+
+		if decision != rollbackFire {
+			return
 		}
 
 		s.unspendRollback(rbCtx, tx, rollback, phase)
@@ -1076,6 +1129,8 @@ func (s *Store) rollbackPartialSpends(tx *bt.Tx, result *spendCompletionResult, 
 
 	_, getErr := s.Get(rbCtx, tx.TxIDChainHash(), fields.Fee)
 
+	// A record in any state is a spender, an unfinished one (utxo.UnfinishedListWriter) included: a
+	// refused one gives its spends back, settled as conflicting or released.
 	decision := decideRollback(getErr)
 
 	if prometheusUtxoPartialSpendRollbacks != nil {
@@ -1104,6 +1159,22 @@ func (s *Store) rollbackPartialSpends(tx *bt.Tx, result *spendCompletionResult, 
 	// parents — tracked in #1291; the outcome metrics here make the residual
 	// window measurable in the meantime.
 	s.unspendRollback(rbCtx, tx, rollback, phase)
+}
+
+// listSpendRollback decides the rollback of a failed spend of the netted list write
+// (utxo.IgnoreFlags.ListSpend). Like any RequireParentOutputs call, it reverses only the spends this
+// call wrote, never its idempotent matches (spendCompletionResult.rollbackSet). It fires only when the
+// spender has no record: a record in any state may be finished on this call's spends, or settled as
+// conflicting, which gives them back.
+func (s *Store) listSpendRollback(ctx context.Context, tx *bt.Tx) (rollbackDecision, error) {
+	_, getErr := s.Get(ctx, tx.TxIDChainHash(), fields.Fee)
+
+	decision := decideRollback(getErr)
+	if decision == rollbackSkipIndeterminate {
+		return decision, getErr
+	}
+
+	return decision, nil
 }
 
 // spendRollbackContext is the context a rollback runs under; see
@@ -1187,6 +1258,10 @@ func (s *Store) resolveSpendCompletions(ctx context.Context, tx *bt.Tx, items []
 			result.requireParentOutput = true
 		}
 
+		if item.listSpend {
+			result.listSpend = true
+		}
+
 		if !onlyCompleted {
 			continue
 		}
@@ -1244,12 +1319,14 @@ func (s *Store) resolveSpendCompletions(ctx context.Context, tx *bt.Tx, items []
 			// on the next ErrTxNotFound item in this batch. rollbackPartialSpends
 			// does not read this memo at all; it always probes fresh.
 			if !result.spenderChecked {
-				if _, getErr := s.Get(ctx, tx.TxIDChainHash(), fields.Fee); getErr == nil {
+				// An unfinished record (utxo.UnfinishedListWriter) is not a validated transaction:
+				// its own spends may not have landed, so it blesses nothing.
+				if md, getErr := s.Get(ctx, tx.TxIDChainHash(), fields.Fee, fields.Creating); getErr == nil && !md.Creating {
 					s.logger.Warnf("[Validate][%s] parent tx not found, but tx already exists in store, assuming already blessed", tx.TxID())
 
 					result.spenderExists = true
 					result.spenderChecked = true
-				} else if errors.Is(getErr, errors.ErrTxNotFound) {
+				} else if getErr == nil || errors.Is(getErr, errors.ErrTxNotFound) {
 					result.spenderChecked = true
 				}
 			}
@@ -1377,7 +1454,7 @@ func (s *Store) refuseHistoricalReplays(ctx context.Context, tx *bt.Tx, items []
 		return historical
 	}
 
-	exists, err := s.spenderRecordExists(ctx, tx.TxIDChainHash())
+	record, err := s.readSpenderRecord(ctx, tx.TxIDChainHash())
 
 	for item := range historical {
 		switch {
@@ -1386,11 +1463,11 @@ func (s *Store) refuseHistoricalReplays(ctx context.Context, tx *bt.Tx, items []
 
 			item.spend.Err = errors.NewStorageError("[SPEND][%s] cannot tell whether the spending transaction exists, so cannot tell whether vout %d of %s is a replay of a pruned transaction: %v",
 				tx.TxID(), item.spend.Vout, item.spend.TxID.String(), err)
-		case !exists:
+		case !record.answersFor(item.recordedHeight, retention):
 			// A pruned replay, or an earlier attempt that left the spend behind and never
 			// created its transaction. Name both heights, so an operator can find and free the
 			// output if it is the second.
-			s.logger.Warnf("[SPEND][%s] refusing vout %d of %s as a replay of a pruned transaction: spend recorded at %d, incoming at %d, spender has no record",
+			s.logger.Warnf("[SPEND][%s] refusing vout %d of %s as a replay of a pruned transaction: spend recorded at %d, incoming at %d, spender has no record that made it",
 				tx.TxID(), item.spend.Vout, item.spend.TxID.String(), item.recordedHeight, item.blockHeight)
 
 			item.spend.Err = errors.NewUtxoSpendingTxPrunedError("[SPEND][%s] invalid spend for vout %d of %s: spending transaction was pruned",
@@ -1401,24 +1478,30 @@ func (s *Store) refuseHistoricalReplays(ctx context.Context, tx *bt.Tx, items []
 	return historical
 }
 
-// spenderRecordExists reads whether the transaction has a record in the store: one existence read
-// of its master record, the key every transaction's own record lives under.
-func (s *Store) spenderRecordExists(ctx context.Context, txHash *chainhash.Hash) (bool, error) {
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
+// spenderRecord is what the replay probe reads of the spending transaction's master record, the key
+// every transaction's own record lives under.
+type spenderRecord struct {
+	exists, unfinished bool
+	// writtenAt is the height an unfinished record was written at (settleState.writtenAt), 0 when unknown.
+	writtenAt uint32
+}
 
-	key, err := aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySource(txHash, 0, s.utxoBatchSize))
-	if err != nil {
-		return false, err
+// answersFor reports whether the record accounts for a historical spend recorded at recordedHeight. A
+// finished record does. An unfinished record (utxo.UnfinishedListWriter) does only when the spend is
+// not historical against the record's own height: a list writes a record and its spends at one
+// height, so a spend that much older than the record is a pruned transaction's, replayed through a
+// list, and is still refused.
+func (r spenderRecord) answersFor(recordedHeight, retention uint32) bool {
+	switch {
+	case !r.exists:
+		return false
+	case !r.unfinished:
+		return true
+	case r.writtenAt == 0:
+		return false
+	default:
+		return !utxo.IsHistoricalSpend(recordedHeight, true, r.writtenAt, retention)
 	}
-
-	exists, aErr := s.client.Exists(util.GetAerospikeReadPolicy(s.settings), key)
-	if aErr != nil {
-		return false, aErr
-	}
-
-	return exists, nil
 }
 
 type keyIgnoreLocked struct {

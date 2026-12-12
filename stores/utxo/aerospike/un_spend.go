@@ -202,7 +202,19 @@ loop:
 //   - prometheusUtxoMapReset: Successful unspends
 //   - prometheusUtxoMapErrors: Failed operations
 func (s *Store) unspendLua(ctx context.Context, spend *utxo.Spend) error {
-	policy := util.GetAerospikeWritePolicy(s.settings, 0)
+	return s.unspendLuaWith(ctx, spend, util.GetAerospikeWritePolicy(s.settings, 0), s.sendUnspend)
+}
+
+// unspendSender sends the unspend call for unspendLuaWith.
+type unspendSender func(policy *aerospike.WritePolicy, key *aerospike.Key, args []any) (any, aerospike.Error)
+
+// sendUnspend is the unspend's usual send, through executeTeranodeOp.
+func (s *Store) sendUnspend(policy *aerospike.WritePolicy, key *aerospike.Key, args []any) (any, aerospike.Error) {
+	return s.executeTeranodeOp(policy, key, subOpUnspend, "unspend", args...)
+}
+
+// unspendLuaWith is unspendLua under the caller's write policy and send.
+func (s *Store) unspendLuaWith(ctx context.Context, spend *utxo.Spend, policy *aerospike.WritePolicy, send unspendSender) error {
 
 	keySource := uaerospike.CalculateKeySource(spend.TxID, spend.Vout, s.utxoBatchSize)
 
@@ -246,7 +258,7 @@ func (s *Store) unspendLua(ctx context.Context, spend *utxo.Spend) error {
 		args = append(args, true)
 	}
 
-	ret, aErr := s.executeTeranodeOp(policy, key, subOpUnspend, "unspend", args...)
+	ret, aErr := send(policy, key, args)
 	if aErr != nil {
 		if e, ok := aErr.(*aerospike.AerospikeError); ok {
 			prometheusUtxoMapErrors.WithLabelValues("Reset", e.ResultCode.String()).Inc()
@@ -284,6 +296,13 @@ func (s *Store) unspendLua(ctx context.Context, spend *utxo.Spend) error {
 
 		if res.ErrorCode == LuaErrorCodeTxNotFound {
 			return errors.NewNotFoundError("output %s:%d not found", spend.TxID, spend.Vout)
+		}
+
+		// Still a storage error to existing callers; the cause tells a reversal the output was never
+		// spent with this hash.
+		if res.ErrorCode == LuaErrorCodeUtxoHashMismatch {
+			return errors.NewStorageError("error in aerospike unspend record: %s", res.Message,
+				errors.NewUtxoHashMismatchError("output %s:%d does not match the hash given", spend.TxID, spend.Vout))
 		}
 
 		return errors.NewStorageError("error in aerospike unspend record: %s", res.Message)

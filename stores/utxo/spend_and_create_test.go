@@ -61,6 +61,77 @@ func (f *fakeSequentialStore) Unspend(_ context.Context, spends []*Spend, _ ...b
 	return nil
 }
 
+// unfinishedSequentialStore is a fakeSequentialStore that writes unfinished records. It answers the
+// finish of a record the create found, the give-back for one a release deleted, and the report of a
+// failed give-back; the other UnfinishedListWriter methods are never called.
+type unfinishedSequentialStore struct {
+	fakeSequentialStore
+	UnfinishedListWriter
+
+	finishErr  error
+	reversed   bool
+	reverseErr error
+	// finishWaits makes the finish wait out its deadline; bound is the store's rollback bound.
+	finishWaits bool
+	bound       time.Duration
+	// cancel ends the caller's context once the create has answered.
+	cancel context.CancelFunc
+
+	finishCtxErr  error
+	reverseCtxErr error
+	// finishBudget and reverseBudget are the time each context had left when its call began.
+	finishBudget, reverseBudget time.Duration
+	reverseCalls, finishCalls   int
+	unchecked                   []chainhash.Hash
+}
+
+func (u *unfinishedSequentialStore) Create(ctx context.Context, tx *bt.Tx, h uint32, opts ...CreateOption) (*meta.Data, error) {
+	md, err := u.fakeSequentialStore.Create(ctx, tx, h, opts...)
+	u.cancel()
+
+	return md, err
+}
+
+func (u *unfinishedSequentialStore) SpendRollbackTimeout() time.Duration { return u.bound }
+
+func (u *unfinishedSequentialStore) FinishFoundUnfinished(ctx context.Context, _ *bt.Tx, _ chainhash.Hash) error {
+	u.finishCalls++
+	u.finishCtxErr = ctx.Err()
+	u.finishBudget = budget(ctx)
+
+	if u.finishWaits {
+		select {
+		case <-ctx.Done():
+		case <-time.After(time.Second):
+		}
+
+		return errors.NewStorageError("finish timed out", ctx.Err())
+	}
+
+	return u.finishErr
+}
+
+func (u *unfinishedSequentialStore) ReverseMissing(ctx context.Context, _ *bt.Tx, _ chainhash.Hash, _ uint32) (bool, error) {
+	u.reverseCalls++
+	u.reverseCtxErr = ctx.Err()
+	u.reverseBudget = budget(ctx)
+
+	return u.reversed, u.reverseErr
+}
+
+func (u *unfinishedSequentialStore) ReportUncheckedReleases(txids []chainhash.Hash) {
+	u.unchecked = append(u.unchecked, txids...)
+}
+
+// budget is the time ctx has left, or an hour past any test's bound when it has no deadline.
+func budget(ctx context.Context) time.Duration {
+	if deadline, ok := ctx.Deadline(); ok {
+		return time.Until(deadline)
+	}
+
+	return time.Hour
+}
+
 // boundedSequentialStore names its own rollback bound.
 type boundedSequentialStore struct {
 	fakeSequentialStore
@@ -98,6 +169,76 @@ func TestSequentialSpendAndCreate(t *testing.T) {
 	ctx := context.Background()
 	logger := ulogger.TestLogger{}
 	tx := bt.NewTx()
+
+	// A record the create found is finished, under a context the caller's end does not reach. A
+	// failed finish is the call's failure, and probes for a release: a deleted record has the spends given back.
+	gone := errors.NewTxNotFoundError("deleted by a release")
+	for _, tc := range []struct {
+		name                                string
+		finishErr, reverseErr               error
+		reversed, finishWaits               bool
+		want                                error
+		wantSpends, wantReverse, wantReport bool
+		// createOnly: the call makes no spends. lockHeld: the create met another attempt's creation lock.
+		// Neither finishes anything.
+		createOnly, lockHeld bool
+	}{
+		{name: "a found record finished answers that the transaction exists", want: errors.ErrTxExists, wantSpends: true},
+		{name: "a found record a settle or a release marked answers that it exists, conflicting", finishErr: errors.NewTxConflictingError("marked"), want: errors.ErrTxConflicting, wantSpends: true},
+		{name: "a failed finish of a record still there is returned with the spends", finishErr: errors.NewStorageError("finish failed"), want: errors.ErrProcessing, wantSpends: true, wantReverse: true},
+		{name: "a timed-out finish of a record a release deleted has the spends given back", finishErr: errors.NewStorageError("finish timed out"), reversed: true, want: errors.ErrProcessing, wantReverse: true},
+		{name: "a finish that uses up its time leaves the probe time of its own", finishWaits: true, reversed: true, want: errors.ErrProcessing, wantReverse: true},
+		{name: "a record deleted before its finish has the spends given back, and none returned", finishErr: gone, reversed: true, want: errors.ErrProcessing, wantReverse: true},
+		{name: "a record written again before the give-back keeps the spends", finishErr: gone, want: errors.ErrProcessing, wantSpends: true, wantReverse: true},
+		{name: "a failed give-back is reported", finishErr: gone, reverseErr: errors.NewStorageError("give-back failed"), want: errors.ErrProcessing, wantSpends: true, wantReverse: true, wantReport: true},
+		{name: "a create-only call that finds a record finishes nothing", finishErr: gone, want: errors.ErrTxExists, createOnly: true},
+		{name: "a create that met another attempt's creation lock keeps its spends and finishes nothing", finishErr: gone, want: errors.ErrTxExists, wantSpends: true, lockHeld: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			callerCtx, cancel := context.WithCancel(ctx)
+			defer cancel()
+
+			createErr := errors.NewTxExistsError("found")
+			if tc.lockHeld {
+				createErr = MarkCreateLockHeld(errors.NewTxExistsError("creation in progress"))
+			}
+
+			u := &unfinishedSequentialStore{
+				fakeSequentialStore: fakeSequentialStore{spends: []*Spend{{}}, createErr: createErr},
+				finishErr:           tc.finishErr, reversed: tc.reversed, reverseErr: tc.reverseErr, cancel: cancel,
+				finishWaits: tc.finishWaits, bound: 50 * time.Millisecond,
+			}
+
+			var opts []CreateOption
+			if tc.createOnly {
+				opts = append(opts, WithCreateOnly())
+			}
+
+			_, spends, err := SequentialSpendAndCreate(callerCtx, logger, u, tx, 100, opts...)
+			require.ErrorIs(t, err, tc.want)
+			require.Equal(t, !tc.createOnly && !tc.lockHeld, u.finishCalls == 1, "finish calls")
+
+			if errors.Is(tc.finishErr, errors.ErrTxConflicting) {
+				require.ErrorIs(t, err, errors.ErrTxExists)
+			}
+			require.NoError(t, u.finishCtxErr, "the finish ran under the caller's ended context")
+			require.NoError(t, u.reverseCtxErr, "the probe ran under an ended context")
+			require.LessOrEqual(t, u.finishBudget, 50*time.Millisecond, "the finish runs under the store's rollback bound")
+
+			if tc.wantReverse {
+				require.LessOrEqual(t, u.reverseBudget, 50*time.Millisecond, "the probe runs under the store's rollback bound")
+			}
+			require.Equal(t, tc.wantReverse, u.reverseCalls == 1)
+			require.Equal(t, tc.wantReport, len(u.unchecked) == 1)
+			require.Zero(t, u.unspendCalls, "a found record's spends are never rolled back")
+
+			if tc.wantSpends {
+				require.Len(t, spends, 1)
+			} else {
+				require.Nil(t, spends)
+			}
+		})
+	}
 
 	t.Run("happy path spends then creates", func(t *testing.T) {
 		f := &fakeSequentialStore{

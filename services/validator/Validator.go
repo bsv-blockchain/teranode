@@ -1355,7 +1355,46 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 	// spend the tx's inputs and create its outputs + metadata in one store
 	// operation; the store reverses the spends if the create fails (except on
 	// ErrTxExists, which leaves the spends in place and is handled below)
-	if txMetaData, spentUtxos, err = v.spendAndCreateInUtxoStore(decoupledCtx, tx, blockHeight, addToBlockAssembly, validationOptions, parentLanes); err != nil {
+	txMetaData, spentUtxos, err = v.spendAndCreateInUtxoStore(decoupledCtx, tx, blockHeight, addToBlockAssembly, validationOptions, parentLanes)
+
+	// An unfinished record already fenced (marked conflicting by a settle or a release) and every spend
+	// of this call landed: no refusal holds against the transaction now. The fence is finished as a
+	// release, which gives the spends back and deletes the record, and the transaction is written again,
+	// as main writes one that has no record.
+	var existing *meta.Data
+
+	if errors.Is(err, errors.ErrTxExists) {
+		var (
+			rewrite  bool
+			fenceErr error
+		)
+
+		// Each write can find the record marked again, by the release of one another list created after
+		// the last release here, so every answer is checked. Past utxo.MaxMarkedWrites the call fails
+		// after a release and gives back any spend of its own that names a missing record.
+		for writes := 1; errors.Is(err, errors.ErrTxExists); writes++ {
+			existing, rewrite, fenceErr = v.releaseFencedRecord(decoupledCtx, tx, blockHeight, errors.Is(err, errors.ErrTxConflicting))
+			if fenceErr != nil {
+				return nil, fenceErr
+			}
+
+			if !rewrite {
+				break
+			}
+
+			if writes == utxo.MaxMarkedWrites {
+				// The record is marked only on a store that writes unfinished records.
+				w, _ := utxo.As[utxo.UnfinishedListWriter](v.utxoStore)
+				_, failErr := utxo.FailMarkedWrites(decoupledCtx, w, tx, *tx.TxIDChainHash(), blockHeight)
+
+				return nil, errors.NewProcessingError("[Validate][%s] writing the tx failed", txID, failErr)
+			}
+
+			txMetaData, spentUtxos, err = v.spendAndCreateInUtxoStore(decoupledCtx, tx, blockHeight, addToBlockAssembly, validationOptions, parentLanes)
+		}
+	}
+
+	if err != nil {
 		if refused != nil {
 			*refused = spentUtxos
 		}
@@ -1366,7 +1405,9 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 
 			v.logger.Debugf("[Validate][%s] tx already exists in store, not sending to block assembly: %v", txID, err)
 
-			if txMetaData, err = v.existingTxMeta(decoupledCtx, tx.TxIDChainHash()); err != nil {
+			if existing != nil {
+				txMetaData = existing
+			} else if txMetaData, err = v.existingTxMeta(decoupledCtx, tx.TxIDChainHash()); err != nil {
 				return nil, errors.NewProcessingError("[Validate][%s] tx already exists in store and cannot be answered", txID, err)
 			}
 
@@ -1520,6 +1561,40 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 							return nil, err
 						}
 
+						// An unfinished record (utxo.UnfinishedListWriter) is an above-checkpoint list's write that
+						// did not finish. Its spend was refused by a double spend, so it is settled as conflicting in
+						// place, as this transaction would be created: a half-written spender counts as a spender, as
+						// on main. A record another writer finished first is left for a retry, which meets it finished.
+						settled := false
+
+						// A record another kind of create holds (ErrTxCreating) is marked below, as on main.
+						if txMetaData.Creating {
+							settleCtx, cancel := v.unfinishedWriteContext(decoupledCtx)
+							ok, settleErr := utxo.SettleRefusedUnfinished(settleCtx, v.utxoStore, tx, blockHeight)
+
+							cancel()
+
+							var settleFail error
+
+							switch {
+							case errors.Is(settleErr, errors.ErrTxCreating):
+							case settleErr != nil:
+								settleFail = errors.NewProcessingError("[Validate][%s] settling the tx's unfinished record as conflicting failed", txID, settleErr)
+							case !ok:
+								settleFail = errors.NewProcessingError("[Validate][%s] tx exists with an unfinished record another writer finished; not marking it conflicting", txID)
+							default:
+								settled = true
+								txMetaData.Creating = false
+								txMetaData.Conflicting = true
+							}
+
+							if settleFail != nil {
+								span.RecordError(settleFail)
+
+								return nil, settleFail
+							}
+						}
+
 						// No lane position is read here: under strict lane input a failed or missing read
 						// would return before the mark below and leave the record and its descendants
 						// unmarked. The answer is a conflicting verdict; subtree validation, the one caller
@@ -1528,7 +1603,8 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 						// Tx already exists — ensure it and all its spending descendants are marked conflicting.
 						// NOTE: cascaded descendants may still be in the subtree processor's in-memory template
 						// until the next reset/reload — this path has no subtreeProcessor handle to evict them.
-						if !txMetaData.Conflicting {
+						// A record settled just above is conflicting already; its descendants are marked here.
+						if !txMetaData.Conflicting || settled {
 							_, marked, setErr := utxo.MarkConflictingRecursively(decoupledCtx, v.utxoStore, []chainhash.Hash{*tx.TxIDChainHash()})
 
 							// subtree validation's txmeta cache holds these as non-conflicting.
@@ -1562,6 +1638,26 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 				span.RecordError(err)
 
 				return txMetaData, err
+			}
+
+			// A transaction refused this way (utxo.RefusedForEveryWriter) has no record on main. An
+			// unfinished record a list left for it (utxo.UnfinishedListWriter) is released, with its
+			// spends and its unfinished descendants, so the verdict below leaves the same state. An
+			// immature refusal counts only as the block's verdict: outside a block the coinbase may
+			// mature at a height where the list's write is valid. After a double spend the record is left
+			// to its list, which settles it.
+			if utxo.RefusedForEveryWriter(spentUtxos, blockVerdict) {
+				releaseCtx, cancel := v.unfinishedWriteContext(decoupledCtx)
+				_, releaseErr := utxo.ReleaseRefusedUnfinished(releaseCtx, v.utxoStore, tx, blockHeight)
+
+				cancel()
+
+				if releaseErr != nil && !errors.Is(releaseErr, errors.ErrTxCreating) {
+					err = errors.NewProcessingError("[Validate][%s] releasing the tx's unfinished record failed", txID, releaseErr)
+					span.RecordError(err)
+
+					return nil, err
+				}
 			}
 
 			// A double spend and nothing else: marked conflicting, so subtree validation can
@@ -2187,6 +2283,64 @@ func (v *Validator) getTransactionInputBlockHeightsAndExtendTx(ctx context.Conte
 // metadata. Nothing acts on them yet.
 func (v *Validator) laneShadow() bool {
 	return v.settings != nil && v.settings.UtxoStore.LaneMigration.Stamps()
+}
+
+// unfinishedWriteContext bounds a settle or a release of an unfinished record as a list bounds its
+// own calls. The validator's context has no deadline, and the store's writes take none of their own.
+func (v *Validator) unfinishedWriteContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, v.settings.UtxoStore.EffectiveSpendWaitTimeout()+v.settings.UtxoStore.EffectiveSpendRollbackTimeout())
+}
+
+// releaseFencedRecord finishes the release of tx's unfinished record when a settle or a release fenced
+// it (marked it conflicting) and stopped, and reports whether tx is to be written again. A record that
+// is not fenced, or that another kind of create holds (ErrTxCreating), is left to the caller's
+// "already exists" path, as on main; so is one another writer finished first. existing is the record's
+// metadata when no release ran, so that path need not read it again. foundMarked is whether the create
+// found the record marked by a settle or a release (ErrTxConflicting inside its ErrTxExists).
+func (v *Validator) releaseFencedRecord(ctx context.Context, tx *bt.Tx, blockHeight uint32, foundMarked bool) (existing *meta.Data, rewrite bool, err error) {
+	txID := tx.TxIDChainHash().String()
+
+	existing, err = v.existingTxMeta(ctx, tx.TxIDChainHash())
+
+	// A release deleted the record this call's create found marked, and may have given back its inputs
+	// before this call's spends landed. With no record the transaction is written again, as after a
+	// release here; the rewrite's spend of an input this call holds is its own repeat. Any other record
+	// gone at this read, which no release deleted, is answered as on main.
+	if foundMarked && errors.Is(err, errors.ErrTxNotFound) {
+		return nil, true, nil
+	}
+
+	if err != nil {
+		return nil, false, errors.NewProcessingError("[Validate][%s] tx already exists in store and cannot be answered", txID, err)
+	}
+
+	// A record this call's create found marked and now reads unfinished but not marked was deleted by
+	// its release, which may have given this call's spends back, and created again by another writer.
+	// The transaction is written again, so its spends land before that record is finished.
+	if foundMarked && existing.Creating && !existing.Conflicting {
+		return nil, true, nil
+	}
+
+	if !existing.Creating || !existing.Conflicting {
+		return existing, false, nil
+	}
+
+	releaseCtx, cancel := v.unfinishedWriteContext(ctx)
+	defer cancel()
+
+	// Released or not, the transaction is written again: a record another writer finished is then met
+	// finished, and one a release left unfinished and unmarked, because a spender of it is finished, is
+	// finished by the write.
+	_, err = utxo.ReleaseRefusedUnfinished(releaseCtx, v.utxoStore, tx, blockHeight)
+
+	switch {
+	case errors.Is(err, errors.ErrTxCreating):
+		return nil, false, nil
+	case err != nil:
+		return nil, false, errors.NewProcessingError("[Validate][%s] finishing the release of the tx's fenced record failed", txID, err)
+	default:
+		return nil, true, nil
+	}
 }
 
 // existingTxMeta reads the metadata of a transaction whose create found it already stored. With

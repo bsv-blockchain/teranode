@@ -192,10 +192,8 @@ func spendOf(t *testing.T, parent *bt.Tx, vout uint32, child *bt.Tx, vin int) *u
 }
 
 // TestRollbackOfARequireParentOutputsCall: the second wave of
-// DefaultSpendAndCreateMulti spends with RequireParentOutputs, so the
-// spender-existence probe would always find the first wave's record. That call
-// decides by error class instead: a validation failure reverses what it
-// wrote, and an infrastructure failure leaves it for the retry to match.
+// DefaultSpendAndCreateMulti decides by error class, since its probe would always find the first
+// wave's record. A list spend after an infrastructure failure probes, as a plain spend does.
 func TestRollbackOfARequireParentOutputsCall(t *testing.T) {
 	t.Parallel()
 
@@ -208,10 +206,14 @@ func TestRollbackOfARequireParentOutputsCall(t *testing.T) {
 	for i, tc := range []struct {
 		name           string
 		rollbackNeeded bool
+		listSpend      bool
+		noRecord       bool
 		wantReversed   bool
 	}{
 		{name: "validation failure reverses the write", rollbackNeeded: true, wantReversed: true},
 		{name: "infrastructure failure keeps it for the retry"},
+		{name: "list spend infrastructure failure keeps it for a spender with a record", listSpend: true},
+		{name: "list spend infrastructure failure reverses it for a spender with no record", listSpend: true, noRecord: true, wantReversed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := rollbackFixtureParent(t, ctx, store, byte(0x61+i), 1)
@@ -219,12 +221,17 @@ func TestRollbackOfARequireParentOutputsCall(t *testing.T) {
 			c := bt.NewTx()
 			require.NoError(t, c.From(p.TxID(), 0, p.Outputs[0].LockingScript.String(), p.Outputs[0].Satoshis))
 			require.NoError(t, c.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 3000))
-			_, _, err := store.SpendAndCreate(ctx, c, 1000)
+			opts := []utxo.CreateOption{}
+			if tc.noRecord {
+				opts = append(opts, utxo.WithSpendOnly())
+			}
+
+			_, _, err := store.SpendAndCreate(ctx, c, 1000, opts...)
 			require.NoError(t, err)
 
 			written := spendOf(t, p, 0, c, 0)
 
-			store.RollbackRequiredParentSpendsForTest(c, []*utxo.Spend{written}, tc.rollbackNeeded)
+			store.RollbackRequiredParentSpendsForTest(c, []*utxo.Spend{written}, tc.rollbackNeeded, tc.listSpend)
 
 			after, err := store.GetSpend(ctx, written)
 			require.NoError(t, err)

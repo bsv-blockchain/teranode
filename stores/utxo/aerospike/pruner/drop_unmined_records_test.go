@@ -37,6 +37,22 @@ func TestDropUnminedRecords(t *testing.T) {
 
 	unmined := aerospike.BinMap{svc.fieldUnminedSince: 7}
 	unminedConflicting := aerospike.BinMap{svc.fieldUnminedSince: 7, svc.fieldConflicting: true}
+	// An unfinished record a settle or a release marked and left: it may still own spends.
+	fenced := func() aerospike.BinMap {
+		return aerospike.BinMap{svc.fieldUnminedSince: 7, svc.fieldConflicting: true, svc.fieldCreating: true}
+	}
+	unfinishedMaster := func() *aerospike.Result {
+		bins := fenced()
+		bins[svc.fieldTotalExtraRecs] = 0
+
+		return record(0, bins)
+	}
+	externalFenced := func() aerospike.BinMap {
+		bins := fenced()
+		bins[svc.fieldExternal] = true
+
+		return bins
+	}
 
 	tests := []struct {
 		name          string
@@ -45,6 +61,7 @@ func TestDropUnminedRecords(t *testing.T) {
 		batchErr      error
 		wantDeletable bool
 		wantReads     bool
+		wantCreating  bool
 		// wantFollows: at rows and lanes (followMaster) the page goes only with its master, dropped
 		// with no write and not counted as unmined.
 		wantFollows bool
@@ -52,6 +69,13 @@ func TestDropUnminedRecords(t *testing.T) {
 		{name: "mined master", rec: master(aerospike.BinMap{}), wantDeletable: true},
 		{name: "unmined master", rec: master(unmined), wantDeletable: false},
 		{name: "unmined conflicting master", rec: master(unminedConflicting), wantDeletable: true},
+		{name: "unfinished record", rec: unfinishedMaster(), wantCreating: true},
+		{name: "unfinished record without totalExtraRecs", rec: record(0, fenced()), wantCreating: true},
+		{name: "multi-record master a failed create left holding the creating bin", rec: master(fenced()), wantDeletable: true},
+		{name: "external record a failed create left holding the creating bin", rec: record(0, externalFenced()), wantDeletable: true},
+		{name: "page of a multi-record master holding the creating bin", rec: record(1, aerospike.BinMap{}), reads: []masterRead{{record: &aerospike.Record{Bins: fenced()}}}, wantDeletable: true, wantReads: true, wantFollows: true},
+		{name: "page holding the creating bin itself, of a mined master", rec: record(1, aerospike.BinMap{svc.fieldCreating: true}), reads: []masterRead{{record: &aerospike.Record{Bins: aerospike.BinMap{}}}}, wantDeletable: true, wantReads: true, wantFollows: true},
+		{name: "orphan page holding the creating bin", rec: record(1, aerospike.BinMap{svc.fieldCreating: true}), reads: []masterRead{{err: notFound}}, wantDeletable: true, wantReads: true},
 		{name: "legacy master without totalExtraRecs, mined", rec: record(0, aerospike.BinMap{}), wantDeletable: true},
 		{name: "legacy master without totalExtraRecs, unmined", rec: record(0, aerospike.BinMap{svc.fieldUnminedSince: 7}), wantDeletable: false},
 		{name: "legacy master without totalExtraRecs, unmined conflicting", rec: record(0, aerospike.BinMap{svc.fieldUnminedSince: 7, svc.fieldConflicting: true}), wantDeletable: true},
@@ -76,6 +100,7 @@ func TestDropUnminedRecords(t *testing.T) {
 				}
 
 				before := testutil.ToFloat64(prometheusUtxoRecordsSkippedUnmined)
+				creatingBefore := testutil.ToFloat64(prometheusUtxoRecordsKeptCreating)
 
 				kept, dropped, clears := svc.dropUnminedRecords([]*aerospike.Result{tt.rec}, followMaster)
 
@@ -94,7 +119,13 @@ func TestDropUnminedRecords(t *testing.T) {
 					require.Equal(t, 1, dropped)
 				}
 
-				require.Equal(t, float64(dropped), testutil.ToFloat64(prometheusUtxoRecordsSkippedUnmined)-before)
+				creating := 0
+				if tt.wantCreating {
+					creating = 1
+				}
+
+				require.Equal(t, float64(dropped-creating), testutil.ToFloat64(prometheusUtxoRecordsSkippedUnmined)-before, "kept as unmined")
+				require.Equal(t, float64(creating), testutil.ToFloat64(prometheusUtxoRecordsKeptCreating)-creatingBefore, "kept for the creating bin")
 			})
 		}
 	}

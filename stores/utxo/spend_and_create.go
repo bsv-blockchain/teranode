@@ -50,6 +50,38 @@ func MarkCreateOutcomeUnknown(err *errors.Error) *errors.Error {
 	return err
 }
 
+// createLockHeldKey is the error-data key MarkCreateLockHeld sets.
+const createLockHeldKey = "createLockHeld"
+
+// MarkCreateLockHeld marks err, a create's ErrTxExists, as the answer of another attempt's hold on
+// the creation lock of a multi-record or external create. That record may not exist yet, and is never
+// one a list left unfinished, so a combined SpendAndCreate keeps its spends and answers as main did.
+func MarkCreateLockHeld(err *errors.Error) *errors.Error {
+	if err != nil {
+		err.SetData(createLockHeldKey, true)
+	}
+
+	return err
+}
+
+// IsCreateLockHeld reports whether err, or an error in its chain, carries MarkCreateLockHeld's mark.
+func IsCreateLockHeld(err error) bool {
+	for cur := err; cur != nil; {
+		if te, ok := cur.(*errors.Error); ok && te.GetData(createLockHeldKey) == true {
+			return true
+		}
+
+		u, ok := cur.(interface{ Unwrap() error })
+		if !ok {
+			return false
+		}
+
+		cur = u.Unwrap()
+	}
+
+	return false
+}
+
 // IsCreateOutcomeUnknown reports whether an error from Create leaves the
 // create's outcome unknown: a context error, or an error the store marked with
 // MarkCreateOutcomeUnknown anywhere in its chain.
@@ -177,8 +209,9 @@ func CheckSpendOnlyPosition(position uint64) error {
 // spend and the create runs.
 //
 // Returned spends: nil when the create failed and the rollback succeeded (the
-// spends are no longer in effect); the live spends when the create failed with
-// ErrTxExists or an unknown outcome, or the rollback itself failed.
+// spends are no longer in effect), or when a record the create found was deleted
+// before its finish and the spends were given back; the live spends when the
+// create failed with ErrTxExists or an unknown outcome, or the rollback itself failed.
 //
 // The rollback does not run under ctx, so a ctx that ends during it cannot
 // leave it half done. It runs under context.WithoutCancel(ctx), bounded by the
@@ -375,6 +408,23 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 				}
 			}
 
+			// The record exists and this call's spends of every input have landed, so the
+			// transaction is whole: a record an above-checkpoint list left unfinished is finished
+			// here, one a settle or a release marked is reported as existing with ErrTxConflicting
+			// inside, and one that cannot be finished is not reported as existing. An answer from
+			// another attempt's creation lock names no record of that kind, so nothing is finished.
+			if IsCreateLockHeld(err) {
+				return nil, spends, err
+			}
+
+			if reversed, finishErr := finishFoundRecord(ctx, s, tx, blockHeight, options); finishErr != nil {
+				if reversed {
+					return nil, nil, finishErr
+				}
+
+				return nil, spends, finishErr
+			}
+
 			// the tx already exists; leave the spends in place for the caller to decide
 			return nil, spends, err
 		}
@@ -409,6 +459,62 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 	}
 
 	return md, spends, nil
+}
+
+// finishFoundRecord finishes the record a combined SpendAndCreate found existing once its own
+// spends landed, when the store writes unfinished records. The store decides from the record itself
+// whether it is one it left unfinished. A create-only call made no spends and finishes nothing. When
+// the finish fails, a record a release deleted after the create found it has this call's spends
+// given back (ReverseMissing), as a list does for a transaction a release deleted; reversed reports that. Each
+// runs under context.WithoutCancel(ctx), bounded as the rollback is (rollbackBound), so a caller that
+// ends between the create and the finish cannot leave its spends naming no record.
+func finishFoundRecord(ctx context.Context, s SequentialStore, tx *bt.Tx, blockHeight uint32, options *CreateOptions) (reversed bool, err error) {
+	if options.CreateOnly {
+		return false, nil
+	}
+
+	w, ok := s.(UnfinishedListWriter)
+	if !ok {
+		return false, nil
+	}
+
+	txid := tx.TxIDChainHash()
+	if options.TxID != nil {
+		txid = options.TxID
+	}
+
+	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackBound(s))
+	defer cancel()
+
+	if err := w.FinishFoundUnfinished(finishCtx, tx, *txid); err != nil {
+		// A settle or a release marked the record and has not finished. The answer stays ErrTxExists,
+		// carrying ErrTxConflicting, so a list carries the release on and writes tx again
+		// (spendAndCreateFound), as the validator does from its own read (releaseFencedRecord).
+		if errors.Is(err, errors.ErrTxConflicting) {
+			return false, errors.NewTxExistsError("SpendAndCreate: %s exists, marked by a settle or a release that has not finished", txid, err)
+		}
+
+		// A finish that timed out says no more than ErrTxNotFound whether a release deleted the
+		// record meanwhile, so every failure probes for it (ReverseMissing does) before it returns,
+		// under a bound of its own, as the finish may have used all of its own.
+		reverseCtx, cancelReverse := context.WithTimeout(context.WithoutCancel(ctx), rollbackBound(s))
+		defer cancelReverse()
+
+		reversed, reverseErr := w.ReverseMissing(reverseCtx, tx, *txid, blockHeight)
+		if reverseErr != nil {
+			w.ReportUncheckedReleases([]chainhash.Hash{*txid})
+
+			return false, errors.NewProcessingError("SpendAndCreate: %s could not be finished, and checking for its release or giving back its spends failed: %v", txid, err, reverseErr)
+		}
+
+		if reversed {
+			return true, errors.NewProcessingError("SpendAndCreate: %s was deleted before it was finished, and its spends were given back", txid, err)
+		}
+
+		return false, errors.NewProcessingError("SpendAndCreate: %s exists unfinished and could not be finished", txid, err)
+	}
+
+	return false, nil
 }
 
 // ParentLanePositions turns one lane position per input into one per distinct parent, in the order
@@ -480,16 +586,20 @@ func SpendLanePositions(tx *bt.Tx, spends []*Spend) []uint64 {
 // unspendDetached runs unspendWithRetry under a context that ignores ctx's
 // cancellation and deadline and carries the rollback's own bound instead.
 func unspendDetached(ctx context.Context, logger ulogger.Logger, s SequentialStore, spends []*Spend) error {
-	bound := defaultSequentialRollbackTimeout
-
-	if b, ok := s.(spendRollbackBounded); ok && b.SpendRollbackTimeout() > 0 {
-		bound = b.SpendRollbackTimeout()
-	}
-
-	rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), bound)
+	rbCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackBound(s))
 	defer cancel()
 
 	return unspendWithRetry(rbCtx, logger, s, spends)
+}
+
+// rollbackBound is the store's SpendRollbackTimeout, or defaultSequentialRollbackTimeout when the store
+// names none.
+func rollbackBound(s any) time.Duration {
+	if b, ok := s.(spendRollbackBounded); ok && b.SpendRollbackTimeout() > 0 {
+		return b.SpendRollbackTimeout()
+	}
+
+	return defaultSequentialRollbackTimeout
 }
 
 // unspendWithRetry reverses spends with up to 3 attempts and exponential backoff,

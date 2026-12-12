@@ -344,9 +344,25 @@ func (s *Store) GetSpend(_ context.Context, spend *utxo.Spend) (*utxo.SpendRespo
 		spendableIn  int
 		conflicting  bool
 		locked       bool
+		creating     bool
 	)
 
 	if value != nil {
+		if creatingBin, found := value.Bins[fields.Creating.String()]; found {
+			var ok bool
+			if creating, ok = creatingBin.(bool); !ok {
+				return nil, errors.NewProcessingError("invalid creating", nil)
+			}
+		}
+
+		// Only a single inline record still creating is an unfinished one (utxo.UnfinishedListWriter);
+		// a record of a multi-record or external create holds the bin only while that create runs.
+		if creating {
+			extra, _ := value.Bins[fields.TotalExtraRecs.String()].(int)
+			external, _ := value.Bins[fields.External.String()].(bool)
+			creating = extra == 0 && !external && int(spend.Vout) < s.utxoBatchSize
+		}
+
 		utxos, ok := value.Bins[fields.Utxos.String()].([]interface{})
 		if ok {
 			// The Utxos bin holds only the actual outputs for this batch, not a
@@ -394,6 +410,12 @@ func (s *Store) GetSpend(_ context.Context, spend *utxo.Spend) (*utxo.SpendRespo
 					spendingData = spendpkg.NewSpendingData(txID, int(vin))
 				}
 			}
+		}
+
+		// An unspent output of an unfinished record cannot be spent yet, so it is reported as not
+		// found. A claimed output keeps its spender, so SetConflicting still finds the child.
+		if creating && spendingData == nil {
+			return &utxo.SpendResponse{Status: int(utxo.Status_NOT_FOUND)}, nil
 		}
 
 		utxoSpendableInBin, found := value.Bins[fields.UtxoSpendableIn.String()]
@@ -807,8 +829,9 @@ func (s *Store) buildBatchRecords(items []*utxo.UnresolvedMetaData, policy *aero
 // defaultDecorateBins is the field set BatchDecorate reads when the caller
 // requests none — optimized for common use cases without scripts. Services that
 // need the full transaction (persister, API) explicitly request fields.Tx. Kept
-// package-level so the common path does not re-allocate it per item.
-var defaultDecorateBins = []fields.FieldName{fields.Fee, fields.SizeInBytes, fields.TxInpoints, fields.BlockIDs, fields.IsCoinbase}
+// package-level so the common path does not re-allocate it per item. It reads the inpoints, so a
+// meta cache can store what it returns, and so it reads the creating flag too.
+var defaultDecorateBins = []fields.FieldName{fields.Fee, fields.SizeInBytes, fields.TxInpoints, fields.BlockIDs, fields.IsCoinbase, fields.Creating}
 
 // BatchDecorate efficiently fetches metadata for multiple transactions.
 // It optimizes database access by:
@@ -2027,6 +2050,16 @@ func (s *Store) sendOutpointBatch(batch []*batchOutpoint) {
 
 			continue
 		} else {
+			// A record still creating that is not external is a single record, because a create of
+			// several records is always stored externally (getBinsToStore). So it is an unfinished
+			// one (utxo.UnfinishedListWriter): its transaction's spends may not have landed, and it is
+			// read as missing, never as a parent.
+			if creating, _ := bins[fields.Creating.String()].(bool); creating {
+				txErrors[previousTxHash] = errors.NewTxNotFoundError("transaction %s is unfinished", previousTxHash.String())
+
+				continue
+			}
+
 			previousTx, err = outputsFromBins(bins)
 			if err != nil {
 				txErrors[previousTxHash] = classifyRecordError("invalid tx", err)
@@ -2724,8 +2757,8 @@ func (s *Store) sendGetBatch(batch []*batchGetItem) {
 // the parent's own lane position comes in the same read, for the validator to copy onto the child,
 // and its coinbase flag, for the lanes shadow (utxo.ParentOutput.IsCoinbase).
 var (
-	outpointBins     = []fields.FieldName{fields.Outputs, fields.External, fields.BlockHeights}
-	outpointLaneBins = []fields.FieldName{fields.Outputs, fields.External, fields.BlockHeights, fields.LanePosition, fields.IsCoinbase}
+	outpointBins     = []fields.FieldName{fields.Outputs, fields.External, fields.BlockHeights, fields.Creating}
+	outpointLaneBins = []fields.FieldName{fields.Outputs, fields.External, fields.BlockHeights, fields.LanePosition, fields.IsCoinbase, fields.Creating}
 )
 
 // lanePositionFromBins is the record's own lane position, and whether it has a readable one. The
