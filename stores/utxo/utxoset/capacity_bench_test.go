@@ -1628,7 +1628,15 @@ func capacityLoopConfig() capacityConfig {
 	return capacityConfig{warmup: 500 * time.Millisecond, measure: 5 * time.Second, maxItems: 1000, poolMax: 8}
 }
 
+// capacityLoopDB opens the test database on the outer test, so a missing container skips it, and
+// points the benchmark run inside it at the same database.
+func capacityLoopDB(t *testing.T) {
+	t.Setenv(externalDSNEnv, testDSN(t))
+}
+
 func TestCapacityMeasureDryWindow(t *testing.T) {
+	capacityLoopDB(t)
+
 	cfg := capacityLoopConfig()
 
 	var res capacityStep
@@ -1660,6 +1668,8 @@ func TestCapacityMeasureDryWindow(t *testing.T) {
 }
 
 func TestCapacityStepErrorIsNotRetried(t *testing.T) {
+	capacityLoopDB(t)
+
 	cfg := capacityLoopConfig()
 	cfg.maxItems = 1_000_000 // room to retry, so only the error stops it
 	prepared := 0
