@@ -319,6 +319,43 @@ func (l *statusErrorLogger) Errorf(format string, args ...interface{}) {
 	l.lastError = fmt.Sprintf(format, args...)
 }
 
+func TestGetUTXOStatusesPaidCancellationDuringDetachedRead(t *testing.T) {
+	h, repo, _, _ := mockStatusHTTP(t, nil)
+	id := statusHash(1)
+	lk := newUTXOStatusLookup(h, statusChainTip, nil)
+	started, release := make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	repo.On("GetTxFundingRecord", &id).Run(func(mock.Arguments) {
+		close(started)
+		<-release
+	}).Return((*meta.Data)(nil), nil).Once()
+
+	ctx, cancel := context.WithCancel(context.WithValue(t.Context(), receiptAttemptKey{}, &receiptAttempt{}))
+	defer cancel()
+	result := make(chan error, 1)
+	go func() {
+		_, err := lk.fundingRecord(ctx, &id)
+		result <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("funding read did not start")
+	}
+	cancel()
+	select {
+	case err := <-result:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(2 * time.Second):
+		t.Fatal("paid receipt still waiting for detached funding read")
+	}
+	require.Len(t, utxoStatusBodySem, 1)
+	unblock()
+	require.Eventually(t, func() bool { return len(utxoStatusBodySem) == 0 }, 2*time.Second, time.Millisecond)
+	repo.AssertExpectations(t)
+}
+
 func TestGetUTXOStatusesRedactsPaidPanic(t *testing.T) {
 	initPrometheusMetrics()
 	outpoint := statusOutpoint{statusHash(1), 4}

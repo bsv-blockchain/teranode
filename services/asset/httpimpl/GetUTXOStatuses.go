@@ -562,31 +562,59 @@ func (l *utxoStatusLookup) fundingRecord(ctx context.Context, hash *chainhash.Ha
 			return
 		}
 
-		defer func() { <-utxoStatusBodySem }()
-
-		if err := ctx.Err(); err != nil {
-			e.err = err
+		if _, paid := ctx.Value(receiptAttemptKey{}).(*receiptAttempt); !paid {
+			e.rec, e.err = l.readFunding(ctx, hash)
 			return
 		}
 
-		// The repository detaches the store read from the request's
-		// cancellation, so this slot is held until the store's read returns.
-		data, err := l.h.repository.GetTxFundingRecord(ctx, hash)
+		// Don't pin a receipt transaction for the detached store timeout. Only
+		// the reader owns the slot and its result until done closes. A late
+		// result must never mutate the memoised entry after cancellation.
+		var rec *utxoStatusFundingRecord
+		var err error
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			defer func() {
+				if recover() != nil {
+					err = errPaidFundingRead
+				}
+			}()
+			rec, err = l.readFunding(ctx, hash)
+		}()
 
-		switch {
-		case err != nil && isStoreNotFound(err):
-			return
-		case err != nil:
-			e.err = err
-			return
-		case data == nil:
-			return
+		select {
+		case <-ctx.Done():
+			e.err = ctx.Err()
+		case <-done:
+			e.rec, e.err = rec, err
 		}
-
-		e.rec = l.summarise(hash, data, l.wanted[*hash])
 	})
 
 	return e.rec, e.err
+}
+
+var errPaidFundingRead = errors.NewProcessingError("paid funding read failed")
+
+// readFunding owns the acquired body slot until the store returns and the
+// transaction body is dropped, even if the caller has stopped waiting.
+func (l *utxoStatusLookup) readFunding(ctx context.Context, hash *chainhash.Hash) (*utxoStatusFundingRecord, error) {
+	defer func() { <-utxoStatusBodySem }()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	data, err := l.h.repository.GetTxFundingRecord(ctx, hash)
+	switch {
+	case err != nil && isStoreNotFound(err):
+		return nil, nil
+	case err != nil:
+		return nil, err
+	case data == nil || ctx.Err() != nil:
+		return nil, ctx.Err()
+	default:
+		return l.summarise(hash, data, l.wanted[*hash]), nil
+	}
 }
 
 // summarise keeps what the answers need from a funding record and drops the
@@ -759,6 +787,9 @@ func (l *utxoStatusLookup) record(ctx context.Context, txHash *chainhash.Hash, v
 	// The funding record is read first: its body supplies the UTXO hash the
 	// store's commitment is checked against.
 	fr, metaErr := l.fundingRecord(ctx, txHash)
+	if metaErr == errPaidFundingRead {
+		return rec, metaErr
+	}
 	if metaErr != nil && ctx.Err() != nil {
 		return rec, ctx.Err()
 	}
