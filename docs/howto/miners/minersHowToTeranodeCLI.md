@@ -127,6 +127,9 @@ Usage: teranode-cli <command> [options]
 |                      | complete for a store synced at shadow, after   | `--dry-run`)                                                     |
 |                      | a full audit (node must be stopped; see        | `--dry-run` - Print the segment, record nothing                 |
 |                      | --help)                                        | `--reopen` - Record an empty, unfinished segment so off may start |
+|                      |                                                | `--count-only` - Write the numbering's manifest, record nothing  |
+|                      |                                                | `--work-dir` - Scratch directory (default: the manifest's)      |
+|                      |                                                | `--seen-cache-mib` - Placed-set block cache (default: 64)       |
 | `free-spent-output`  | Free one output still spent by a transaction   | `--parent` - Parent transaction id (required)                    |
 |                      | the store has no record of (error 78 stall;    | `--vout` - Output index (default: 0)                             |
 |                      | see docs/topics/stores/utxo.md first)          | `--spender` - Spender transaction id (required)                  |
@@ -490,6 +493,13 @@ store synced at shadow, where every record already holds its lane position: it r
 block. A store with gaps is listed and nothing is recorded. Stop every teranode process first. A run
 that fails part way continues from what it recorded when run again.
 
+The same scan numbers the store: every transaction without a lane position, other than a coinbase,
+takes one in lane 255, in the assignment manifest. `--count-only` writes that manifest when the scan
+finds no fault and no read fails, gaps or not, and records nothing. Every run, a completing one included, builds a scratch index and a set of placed
+transactions under `--work-dir`, by default the manifest's directory. The index takes disk in
+proportion to the records scanned (on utxoset, every row of every table), so point `--work-dir` at
+a volume with room for it.
+
 At `off`, a process that creates records, a seeder run that imports UTXOs (any run without
 `-skipUTXOs`) and seedimport refuse to start while the conversion is complete. `--reopen` records an empty, unfinished segment above the complete one, so
 they may start; shadow is then not strict until a run without `--reopen` completes a segment again.
@@ -498,7 +508,10 @@ Options:
 
 - `--manifest`: Path of the assignment manifest to write, or to continue after a failed run (required unless `--dry-run`)
 - `--dry-run`: Print the segment it would record, after the audit, or say the newest segment is already complete at the best block without one; write no manifest and record no segment
-- `--reopen`: Record an empty, unfinished segment above a complete one, with no audit
+- `--reopen`: Record an empty, unfinished segment above a complete one, with no audit; refuses `--count-only`
+- `--count-only`: Write the numbering's manifest and print what it assigns, recording nothing in any store; run it again with the same `--manifest` to continue it
+- `--work-dir`: Directory for the scratch index and placed set, removed at the end (default: the manifest's directory, or the system temp directory for a `--dry-run` without one)
+- `--seen-cache-mib`: Block cache of the placed set, in MiB, from 1 to 1048576 (default: 64)
 - `--workers`, `--samples`, `--parent-samples`: as for `audit-lane-coverage`
 
 `teranode-cli convert-lane-history --help` has the full rules.
