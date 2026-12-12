@@ -999,6 +999,19 @@ func capacityShouldStop(steps []capacityStep, cfg capacityConfig) (bool, string)
 		return true, fmt.Sprintf("%d steps in a row gained under %.0f%%", flat, cfg.minGainPct)
 	}
 
+	// The same rule read over the last steps together, so a noisy step that clears the bar alone
+	// does not restart the count: 1% then 7% is two steps that together gained under 10%.
+	if n := cfg.flatSteps; len(steps) > n {
+		before := 0.0
+		for _, s := range steps[:len(steps)-n] {
+			before = math.Max(before, s.TxPerSec)
+		}
+
+		if best < before*(1+float64(n)*cfg.minGainPct/100) {
+			return true, fmt.Sprintf("the last %d steps together gained under %.0f%%", n, float64(n)*cfg.minGainPct)
+		}
+	}
+
 	if len(steps) > 1 && cfg.kneeP99Growth > 0 {
 		prev := steps[len(steps)-2]
 		gain := (last.TxPerSec/bestBefore - 1) * 100
@@ -1043,10 +1056,11 @@ var capacityServerBuckets = []string{bucketCPU, bucketWALIns, bucketWALFlush, bu
 
 // nameCapacityLimit names what ran out at the peak. The client side is ruled out first: a client
 // that cannot keep its connections busy limits the run, and then the run cannot measure the store.
-// Otherwise the limit is the queue inside Postgres that grew between the peak and its neighbour
-// step, the next one when there is one: more load bought no more throughput, so the extra work
-// waited there. Backends waiting on the client are reported but do not name the limit unless they
-// are most of the backends, because a starved client is a symptom of everything else too.
+// Otherwise the limit is the queue inside Postgres that grew most between the peak and its
+// neighbour step, the next one when there is one: more load bought no more throughput, so the
+// extra work waited there. Backends waiting on the client (idle in a transaction between its
+// statements) are reported but name the limit only when nothing inside Postgres grew, because on a
+// saturated machine every round trip slows and they grow whatever the limit is.
 func nameCapacityLimit(op capacityOp, steps []capacityStep, peak int, listEnded bool, gomaxprocs int) (string, string) {
 	p := steps[peak]
 	evidence := capacityBucketSummary(p)
@@ -1087,39 +1101,54 @@ func nameCapacityLimit(op capacityOp, steps []capacityStep, peak int, listEnded 
 		return "not reached", "throughput still rose at the last step; add larger steps; " + evidence
 	}
 
-	var total float64
-	for _, v := range p.Buckets {
-		total += v
-	}
-
-	if total > 0 && p.Buckets[bucketClient] > 0.5*total {
-		if op.batched {
-			return "the batcher (its Go side)", evidence + "; most backends wait on the Go side of their flush"
-		}
-
-		return "the Go client", evidence + "; most backends wait on the client, so this run cannot measure the store"
-	}
-
-	grew, delta, against := "", 0.0, ""
+	grew, delta := "", 0.0
 
 	if peak+1 < len(steps) || peak > 0 {
-		other, sign := peak+1, 1.0
-		against = "the next step added"
-
+		other, sign, against := peak+1, 1.0, "the next step added"
 		if peak+1 >= len(steps) {
 			other, sign, against = peak-1, -1.0, "the peak added over the step before it"
 		}
 
-		for _, k := range capacityServerBuckets {
-			if d := sign * (steps[other].Buckets[k] - p.Buckets[k]); d > delta {
-				grew, delta = k, d
+		type growth struct {
+			bucket string
+			d      float64
+		}
+
+		var grown []growth
+
+		for _, k := range append(capacityServerBuckets, bucketClient) {
+			if d := sign * (steps[other].Buckets[k] - p.Buckets[k]); d >= 1 {
+				grown = append(grown, growth{k, d})
 			}
+		}
+
+		sort.Slice(grown, func(i, j int) bool { return grown[i].d > grown[j].d })
+
+		var parts []string
+
+		for _, g := range grown {
+			parts = append(parts, fmt.Sprintf("%s %+.0f", g.bucket, g.d))
+
+			if grew == "" && g.bucket != bucketClient {
+				grew, delta = g.bucket, g.d
+			}
+		}
+
+		if len(parts) > 0 {
+			evidence += fmt.Sprintf("; %s backends to %s", against, strings.Join(parts, ", "))
+		}
+
+		// Only the client's queue grew: Postgres had nothing more to wait on.
+		if grew == "" && len(grown) > 0 {
+			if op.batched {
+				return "the batcher (its Go side)", evidence
+			}
+
+			return "the Go client", evidence + "; only waits on the client grew, so this run cannot measure the store"
 		}
 	}
 
-	if grew != "" {
-		evidence += fmt.Sprintf("; %s %.0f backends to %s", against, delta, grew)
-	} else {
+	if grew == "" {
 		for _, k := range capacityServerBuckets {
 			if p.Buckets[k] > delta {
 				grew, delta = k, p.Buckets[k]
@@ -1233,6 +1262,7 @@ func TestCapacityShouldStop(t *testing.T) {
 		{"two flat steps", rates(100, 200, 204, 206), true},
 		{"a fall then a flat step", rates(100, 200, 150, 205), true},
 		{"flat then rising again", rates(100, 200, 204, 300), false},
+		{"noisy flat steps", rates(100, 200, 202, 214), true},
 		{"errors", append(rates(100), capacityStep{TxPerSec: 300, Errors: 1}), true},
 		{"p99 past the limit", append(rates(100), capacityStep{TxPerSec: 300, P99: 3 * time.Second}), true},
 		{"p99 knee", []capacityStep{{TxPerSec: 100, P99: 10 * time.Millisecond}, {TxPerSec: 106, P99: 30 * time.Millisecond}}, true},
@@ -1306,9 +1336,9 @@ func TestNameCapacityLimit(t *testing.T) {
 			step(64, 15000, map[string]float64{bucketCPU: 40, bucketWALFlush: 10}),
 			step(128, 15100, map[string]float64{bucketCPU: 100, bucketWALFlush: 12}),
 		}, 0, false, "Postgres CPU"},
-		{"most backends wait on the client", single, []capacityStep{
+		{"only client waits grow", single, []capacityStep{
 			step(64, 5000, map[string]float64{bucketCPU: 5, bucketClient: 20}),
-			step(128, 5100, map[string]float64{bucketCPU: 6, bucketClient: 90}),
+			step(128, 5100, map[string]float64{bucketCPU: 5, bucketClient: 90}),
 		}, 0, false, "the Go client"},
 		{"client waits grow beside a page-lock queue", single, []capacityStep{
 			step(512, 27000, map[string]float64{bucketCPU: 53, bucketLocks: 120, bucketClient: 140}),
