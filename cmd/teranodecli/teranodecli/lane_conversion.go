@@ -80,7 +80,9 @@ The scan builds its numbering index and the set of placed transactions in a new 
 without one) and removes it at the end, saying so if it cannot. The index takes disk in proportion
 to the records the scan reads (on utxoset, every row of every table), the set in proportion to the
 transactions numbered. Memory holds one block's numbered txids at a time, and the whole suffix
-while it is sorted and written, at 32 bytes a txid and a copy or two of each. --seen-cache-mib sets the set's
+while it is sorted and written: up to five full copies of it (the list read, the sorted and the
+ordered copies, the record and its frame), so about 160 bytes a suffix txid before the garbage
+collector frees the earlier ones. --seen-cache-mib sets the set's
 block cache in MiB (default 64): a larger cache spends memory to read the disk less often for each
 transaction placed. Each of the two also holds write buffers, 192 MiB at most while nothing reads
 it as it is written. A run that is killed leaves its directory, named convert-lane-history- and a
