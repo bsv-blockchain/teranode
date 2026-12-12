@@ -34,9 +34,11 @@ the main chain from genesis. And it numbers it: every readable transaction witho
 other than a coinbase, takes a position in conversion lane 255, block by block in rising height,
 then the transactions in no main-chain block (unmined, mined only off the main chain, or conflict
 losers) in txid order. Within a block the order is subtree by subtree, in txid order inside each,
-from the block and subtree index an Aerospike record names. On utxoset, whose coins name no subtree,
-each block is one subtree in txid order. The numbering is written to the assignment manifest at
---manifest. A store synced at shadow numbers nothing.
+from the block and subtree index an Aerospike record names. On utxoset each block is one subtree in
+txid order: its coins name no subtree, and a transaction known only from its coins must take the
+place it would with its containment row. Positions are this node's own, so the two stores need not
+order a block alike. The numbering is written to the assignment manifest at --manifest. A store
+synced at shadow numbers nothing.
 
 Before anything is written it checks the reserved lanes. Lane 254 may hold a coinbase's own
 position at one of its blocks, which includes both 2010 coinbases that two blocks hold. Lane 255
@@ -74,9 +76,11 @@ without it. Run it again with the same --manifest after a failure: it continues 
 refuses one that the frozen store no longer gives. A store synced at shadow gets the manifest of an empty segment.
 
 The scan builds its numbering index and the set of placed transactions in a new directory under
---work-dir (default: the directory of --manifest) and removes it at the end, saying so if it
-cannot. The index takes disk in proportion to the records the scan reads (on utxoset, every row of
-every table), the set in proportion to the transactions numbered. --seen-cache-mib sets the set's
+--work-dir (default: the directory of --manifest, or the system temp directory for a --dry-run
+without one) and removes it at the end, saying so if it cannot. The index takes disk in proportion
+to the records the scan reads (on utxoset, every row of every table), the set in proportion to the
+transactions numbered. Memory holds one block's numbered txids at a time, and the whole suffix
+while it is sorted and written, at 32 bytes a txid and a copy or two of each. --seen-cache-mib sets the set's
 block cache in MiB (default 64): a larger cache spends memory to read the disk less often for each
 transaction placed. Each of the two also holds write buffers, 192 MiB at most while nothing reads
 it as it is written. A run that is killed leaves its directory, named convert-lane-history- and a
