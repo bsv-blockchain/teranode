@@ -34,8 +34,9 @@ the main chain from genesis. And it numbers it: every readable transaction witho
 other than a coinbase, takes a position in conversion lane 255, block by block in rising height,
 then the transactions in no main-chain block (unmined, mined only off the main chain, or conflict
 losers) in txid order. Within a block the order is subtree by subtree, in txid order inside each,
-from the block and subtree index each record names. The numbering is written to the assignment
-manifest at --manifest. A store synced at shadow numbers nothing.
+from the block and subtree index an Aerospike record names. On utxoset, whose coins name no subtree,
+each block is one subtree in txid order. The numbering is written to the assignment manifest at
+--manifest. A store synced at shadow numbers nothing.
 
 Before anything is written it checks the reserved lanes. Lane 254 may hold a coinbase's own
 position at one of its blocks, which includes both 2010 coinbases that two blocks hold. Lane 255
