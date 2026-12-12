@@ -1,0 +1,13 @@
+diff --git a/services/blockassembly/subtreeprocessor/reorg_fast_path.go b/services/blockassembly/subtreeprocessor/reorg_fast_path.go
+--- a/services/blockassembly/subtreeprocessor/reorg_fast_path.go
++++ b/services/blockassembly/subtreeprocessor/reorg_fast_path.go
+@@ -203,7 +203,8 @@
+ 	// The pending set is charged twice: the flat copy of the survivors (copySurvivors) is alive while the
+ 	// build copies it into the new subtrees, and the old subtrees are alive until the install. A fork
+ 	// build past its gate is charged too, and this reorg's allocation is reserved against the next one.
+-	if !stp.reserveReorgMemory(setBytes+2*uint64(nodeCount)*fastPathBytesPerPending, retiredSnapshot) {
++	_ = retiredSnapshot
++	if live, limit := reorgMemoryStats(); limit > 0 && limit < 1<<62 && live+setBytes+2*uint64(nodeCount)*fastPathBytesPerPending > uint64(limit)/4*3 { // mutant: no reservation, the old live-heap check
+ 		return nil, "memory"
+ 	}
+ 

@@ -255,6 +255,70 @@ func (s *Store) GetUnminedTxIterator() (utxo.UnminedTxIterator, error) {
 	return newUnminedTxIterator(s)
 }
 
+// ScanUnminedRecords streams every record with an unmined stamp, including conflicting and
+// coinbase records. It reads only the hash, stamp, lock and block IDs for an inventory, without
+// loading inputs or applying block assembly's eligibility filters.
+func (s *Store) ScanUnminedRecords(ctx context.Context, emit func(*utxo.UnminedTransaction) error) error {
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT t.id, t.hash, t.unmined_since, t.locked, b.block_id
+		FROM transactions t
+		LEFT JOIN block_ids b ON b.transaction_id = t.id
+		WHERE t.unmined_since IS NOT NULL
+		ORDER BY t.id, b.block_id
+	`)
+	if err != nil {
+		return errors.NewStorageError("failed to query unmined records", err)
+	}
+
+	defer rows.Close()
+
+	var lastID uint64
+	var record *utxo.UnminedTransaction
+
+	for rows.Next() {
+		var (
+			id           uint64
+			hash         *chainhash.Hash
+			unminedSince int
+			locked       bool
+			blockID      sql.NullInt64
+		)
+
+		if err = rows.Scan(&id, &hash, &unminedSince, &locked, &blockID); err != nil {
+			return errors.NewStorageError("failed to read an unmined record", err)
+		}
+
+		if record == nil || id != lastID {
+			if record != nil {
+				if err = emit(record); err != nil {
+					return err
+				}
+			}
+
+			record = &utxo.UnminedTransaction{
+				Node:         &subtree.Node{Hash: *hash},
+				UnminedSince: unminedSince,
+				Locked:       locked,
+			}
+			lastID = id
+		}
+
+		if blockID.Valid {
+			record.BlockIDs = append(record.BlockIDs, uint32(blockID.Int64))
+		}
+	}
+
+	if err = rows.Err(); err != nil {
+		return errors.NewStorageError("failed to scan unmined records", err)
+	}
+
+	if record != nil {
+		return emit(record)
+	}
+
+	return nil
+}
+
 // ScanInconsistentUnminedTxs is a no-op for SQL — the SQL store always uses
 // index-based queries, so there's no fullScan inconsistency to fix.
 func (s *Store) ScanInconsistentUnminedTxs() (utxo.ConsistencyScanIterator, error) {

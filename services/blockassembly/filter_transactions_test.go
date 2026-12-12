@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
@@ -686,4 +687,211 @@ func TestValidateParentChain_RecursivelyFiltersOtherInvalidDescendants(t *testin
 		"descendants of a missing parent must be cascade-filtered too")
 
 	mockStore.AssertExpectations(t)
+}
+
+// fixedScanStore reports a fixed unmined scan, as a store whose clock put a child before its
+// parent would, and as one that skips a record whose external file is missing.
+type fixedScanStore struct {
+	utxo.Store
+
+	batch []*utxo.UnminedTransaction
+}
+
+func (s *fixedScanStore) GetUnminedTxIterator() (utxo.UnminedTxIterator, error) {
+	return &sliceUnminedIterator{batches: [][]*utxo.UnminedTransaction{s.batch}}, nil
+}
+
+func (s *fixedScanStore) GetUnminedTxIteratorSkippingMissingExternal() (utxo.UnminedTxIterator, error) {
+	return s.GetUnminedTxIterator()
+}
+
+// reloadFixture is a block assembler with a mined tx and helpers to build and store the
+// unmined txs a reload test loads.
+type reloadFixture struct {
+	items *baTestItems
+	mined *bt.Tx
+}
+
+func newReloadFixture(t *testing.T, filtering bool) *reloadFixture {
+	t.Helper()
+	initPrometheusMetrics()
+
+	ctx := t.Context()
+	items := setupBlockAssemblyTest(t, func(s *settings.Settings) {
+		s.BlockAssembly.OnRestartValidateParentChain = true
+		s.BlockAssembly.OnRestartRemoveInvalidParentChainTxs = filtering
+	})
+
+	bestHeader, bestMeta, err := items.blockchainClient.GetBestBlockHeader(ctx)
+	require.NoError(t, err)
+	items.blockAssembler.setBestBlockHeader(bestHeader, bestMeta.Height)
+	bestIDs, err := items.blockchainClient.GetBlockHeaderIDs(ctx, bestHeader.Hash(), uint64(bestMeta.Height)+1)
+	require.NoError(t, err)
+	require.NotEmpty(t, bestIDs)
+
+	mined := newTx(70)
+	_, _, err = items.utxoStore.SpendAndCreate(ctx, mined, 1,
+		utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: bestIDs[len(bestIDs)-1], BlockHeight: 0, SubtreeIdx: 1}), utxo.WithCreateOnly())
+	require.NoError(t, err)
+
+	return &reloadFixture{items: items, mined: mined}
+}
+
+// spend returns a tx spending the first output of each parent, in the given order. When store
+// is set it is created in the UTXO store as unmined.
+func (f *reloadFixture) spend(t *testing.T, lockTime uint32, store bool, parents ...*bt.Tx) *bt.Tx {
+	t.Helper()
+
+	tx := newTx(lockTime)
+	tx.Inputs = nil
+
+	for _, parent := range parents {
+		// the previous script is hashed when a cascade marks the tx conflicting
+		in := &bt.Input{UnlockingScript: bscript.NewFromBytes([]byte{}), PreviousTxScript: bscript.NewFromBytes([]byte{})}
+		require.NoError(t, in.PreviousTxIDAdd(parent.TxIDChainHash()))
+		tx.Inputs = append(tx.Inputs, in)
+	}
+
+	if store {
+		_, _, err := f.items.utxoStore.SpendAndCreate(t.Context(), tx, 1, utxo.WithCreateOnly())
+		require.NoError(t, err)
+	}
+
+	return tx
+}
+
+// record is the unmined scan record of tx.
+func record(t *testing.T, tx *bt.Tx, createdAt int) *utxo.UnminedTransaction {
+	t.Helper()
+
+	inpoints, err := subtree.NewTxInpointsFromTx(tx)
+	require.NoError(t, err)
+
+	return &utxo.UnminedTransaction{
+		Node:         &subtree.Node{Hash: *tx.TxIDChainHash(), Fee: 1000, SizeInBytes: 250},
+		TxInpoints:   &inpoints,
+		CreatedAt:    createdAt,
+		UnminedSince: 1,
+	}
+}
+
+// C is created before its unmined parent P, so the createdAt sort puts C ahead of P and the
+// reload drops C for bad ordering. G spends C and H spends G: neither may survive C, whether
+// or not filtering of invalid parent chains is on.
+func TestLoadUnminedTransactions_GrandchildOfOrderingDropIsDropped(t *testing.T) {
+	for _, filtering := range []bool{true, false} {
+		t.Run(map[bool]string{true: "filtering on", false: "filtering off"}[filtering], func(t *testing.T) {
+			f := newReloadFixture(t, filtering)
+
+			p := f.spend(t, 71, true, f.mined)
+			c := f.spend(t, 72, true, p)
+			g := f.spend(t, 73, true, c)
+			h := f.spend(t, 74, true, g)
+
+			f.items.blockAssembler.utxoStore = &fixedScanStore{Store: f.items.utxoStore, batch: []*utxo.UnminedTransaction{
+				record(t, c, 1), record(t, p, 2), record(t, g, 3), record(t, h, 4),
+			}}
+
+			require.NoError(t, f.items.blockAssembler.loadUnminedTransactions(t.Context(), false))
+
+			txMap := f.items.blockAssembler.subtreeProcessor.GetCurrentTxMap()
+			require.True(t, txMap.Exists(*p.TxIDChainHash()), "P has a mined parent and is kept")
+			require.False(t, txMap.Exists(*c.TxIDChainHash()), "C sorts before its parent P and is dropped")
+			require.False(t, txMap.Exists(*g.TxIDChainHash()), "G spends the dropped C and must not survive it")
+			require.False(t, txMap.Exists(*h.TxIDChainHash()), "H spends the dropped G and must not survive it")
+		})
+	}
+}
+
+// T spends an ordering-dropped tx C and one other parent: the other parent's verdict still
+// counts in either parent order (conflicting marks T, skipped puts T and its child K in the
+// drop set), and with filtering off T and K still go because C did.
+func TestLoadUnminedTransactions_OrderingDropParentKeepsOtherVerdicts(t *testing.T) {
+	const (
+		ordering  = "ordering-dropped"
+		conflict  = "conflicting"
+		skipped   = "skipped by the scan"
+		missingTx = "missing"
+	)
+
+	for _, tc := range []struct {
+		name         string
+		filtering    bool
+		parents      []string
+		wantConflict bool
+		wantDropSet  bool
+		cSkipped     string // C itself also spends S: "after P" or "before P"
+	}{
+		{"ordering then conflicting", true, []string{ordering, conflict}, true, false, ""},
+		{"conflicting then ordering", true, []string{conflict, ordering}, true, false, ""},
+		{"ordering then skipped", true, []string{ordering, skipped}, false, true, ""},
+		{"skipped then ordering", true, []string{skipped, ordering}, false, true, ""},
+		{"filtering off, failing then ordering", false, []string{missingTx, ordering}, false, false, ""},
+		{"filtering off, ordering then failing", false, []string{ordering, missingTx}, false, false, ""},
+		{"C spends P then skipped", true, []string{ordering}, false, true, "after P"},
+		{"C spends skipped then P", true, []string{ordering}, false, true, "before P"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			f := newReloadFixture(t, tc.filtering)
+
+			p := f.spend(t, 71, true, f.mined)
+			s := f.spend(t, 76, true, f.mined)
+
+			var c *bt.Tx
+
+			switch tc.cSkipped {
+			case "after P":
+				c = f.spend(t, 72, true, p, s)
+			case "before P":
+				c = f.spend(t, 72, true, s, p)
+			default:
+				c = f.spend(t, 72, true, p)
+			}
+
+			y := f.spend(t, 75, true, f.mined)
+			_, _, err := f.items.utxoStore.SetConflicting(ctx, []chainhash.Hash{*y.TxIDChainHash()}, true)
+			require.NoError(t, err)
+			x := f.spend(t, 77, false, f.mined) // never stored
+
+			byName := map[string]*bt.Tx{ordering: c, conflict: y, skipped: s, missingTx: x}
+			parents := make([]*bt.Tx, 0, len(tc.parents))
+
+			for _, name := range tc.parents {
+				parents = append(parents, byName[name])
+			}
+
+			tx := f.spend(t, 80, true, parents...)
+			k := f.spend(t, 81, true, tx)
+
+			// the scan reports C before its parent P, and S as a record it skipped
+			f.items.blockAssembler.utxoStore = &fixedScanStore{Store: f.items.utxoStore, batch: []*utxo.UnminedTransaction{
+				record(t, c, 1), record(t, p, 2), record(t, tx, 3), record(t, k, 4),
+				{Node: &subtree.Node{Hash: *s.TxIDChainHash()}, Skip: true, UnminedSince: 1},
+			}}
+
+			require.NoError(t, f.items.blockAssembler.loadUnminedTransactions(ctx, false))
+
+			txMap := f.items.blockAssembler.subtreeProcessor.GetCurrentTxMap()
+			require.True(t, txMap.Exists(*p.TxIDChainHash()), "P has a mined parent and is kept")
+			require.False(t, txMap.Exists(*c.TxIDChainHash()), "C sorts before its parent P and is dropped")
+			require.False(t, txMap.Exists(*tx.TxIDChainHash()), "T has a parent dropped for ordering")
+			require.False(t, txMap.Exists(*k.TxIDChainHash()), "K spends the dropped T")
+
+			stored, err := f.items.utxoStore.Get(ctx, tx.TxIDChainHash(), fields.Conflicting)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantConflict, stored.Conflicting, "T is marked conflicting only through a conflicting parent")
+
+			if tc.cSkipped != "" {
+				require.Contains(t, f.items.blockAssembler.unminedDropHashes, *c.TxIDChainHash(), "a queued copy of C, which spends a skipped record, must be dropped in either parent order")
+			}
+
+			if tc.wantDropSet {
+				require.Contains(t, f.items.blockAssembler.unminedDropHashes, *tx.TxIDChainHash(), "a queued copy of a child of a skipped parent must be dropped")
+				require.Contains(t, f.items.blockAssembler.unminedDropHashes, *k.TxIDChainHash(), "a queued copy of a grandchild of a skipped parent must be dropped")
+			} else {
+				require.NotContains(t, f.items.blockAssembler.unminedDropHashes, *tx.TxIDChainHash())
+			}
+		})
+	}
 }

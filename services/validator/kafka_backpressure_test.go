@@ -2,6 +2,7 @@ package validator
 
 import (
 	"context"
+	"maps"
 	"math"
 	"net/url"
 	"strings"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/services/blockassembly"
+	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/kafka"
@@ -1343,6 +1345,7 @@ func TestKafkaTopicRetention(t *testing.T) {
 
 	tSettings.Kafka.ValidatorTxsConfig = nil
 	require.Equal(t, 10*time.Minute, v.kafkaTopicRetention(), "no topic URL uses the producer default")
+	require.Equal(t, 10*time.Minute, (&Server{}).kafkaTopicRetention(), "no settings use it too")
 
 	for raw, want := range map[string]time.Duration{
 		"kafka://localhost:9092/txs?partitions=1":                 10 * time.Minute,
@@ -1722,4 +1725,140 @@ func TestBackpressure_WarnsOnceWhenOffWithInMemoryLimit(t *testing.T) {
 		v.warnBackpressureOffWithLimit(ctx)
 		require.Len(t, logger.lines, 1)
 	})
+}
+
+// The consumer is paused while any owner holds its reason and resumed only when
+// the last releases, so one owner's resume cannot cancel another's pause.
+func TestFetchPauser_PausedWhileAnyReasonHolds(t *testing.T) {
+	consumer := &fakeConsumer{}
+	pauser := newFetchPauser(consumer)
+
+	for _, step := range []struct {
+		reason              string
+		paused              bool
+		wantPause, wantResu int
+	}{
+		{fetchPauseCheckpoint, false, 0, 0}, // releasing with nothing held resumes nothing
+		{fetchPauseBackpressure, true, 1, 0},
+		{fetchPauseCheckpoint, true, 1, 0},    // already paused: no second PauseAll
+		{fetchPauseBackpressure, false, 1, 0}, // checkpoint still holds
+		{fetchPauseBackpressure, false, 1, 0}, // releasing a reason not held changes nothing
+		{fetchPauseCheckpoint, false, 1, 1},
+		{fetchPauseCheckpoint, true, 2, 1},
+	} {
+		pauser.set(step.reason, step.paused)
+		require.Equal(t, step.wantPause, consumer.pauseCount(), "%s=%v", step.reason, step.paused)
+		require.Equal(t, step.wantResu, consumer.resumeCount(), "%s=%v", step.reason, step.paused)
+	}
+}
+
+// A capped hold is released at its cap, once, and a cap left over from an
+// earlier hold of the same reason cannot release a later one.
+func TestFetchPauser_HoldCappedReleasesAtTheCap(t *testing.T) {
+	consumer := &fakeConsumer{}
+	pauser := newFetchPauser(consumer)
+
+	var capped atomic.Int32
+
+	pauser.holdCapped(fetchPauseCheckpoint, 50*time.Millisecond, func() { capped.Add(1) })
+	require.Equal(t, 1, consumer.pauseCount())
+	require.Eventually(t, func() bool { return consumer.resumeCount() == 1 }, 2*time.Second, 5*time.Millisecond)
+	require.Equal(t, int32(1), capped.Load())
+
+	// A hold released before its cap: the cap goes with it.
+	pauser.holdCapped(fetchPauseCheckpoint, 50*time.Millisecond, func() { capped.Add(1) })
+	pauser.set(fetchPauseCheckpoint, false)
+	require.Empty(t, pauser.caps)
+	time.Sleep(150 * time.Millisecond)
+	require.Equal(t, int32(1), capped.Load(), "a released hold's cap never fires")
+
+	// Held again with no cap in reach.
+	pauser.holdCapped(fetchPauseCheckpoint, time.Hour, func() { capped.Add(1) })
+	time.Sleep(200 * time.Millisecond)
+	require.Equal(t, 3, consumer.pauseCount())
+	require.Equal(t, 2, consumer.resumeCount(), "only the explicit releases resumed")
+	require.Equal(t, int32(1), capped.Load())
+
+	pauser.set(fetchPauseCheckpoint, false)
+	require.Equal(t, 3, consumer.resumeCount())
+
+	// No cap when the retention is unknown, and an earlier hold's cap goes.
+	pauser.holdCapped(fetchPauseCheckpoint, 50*time.Millisecond, func() { capped.Add(1) })
+	pauser.holdCapped(fetchPauseCheckpoint, 0, func() { capped.Add(1) })
+	require.Empty(t, pauser.caps)
+	time.Sleep(200 * time.Millisecond)
+	require.Equal(t, int32(1), capped.Load())
+}
+
+// A Kafka message waiting on a utxoset node whose height reads fail pauses
+// the consumer NewServer was given, and fetching resumes when the wait ends;
+// the stalled message is returned as an error, so it stays uncommitted.
+func TestNewServer_StalledKafkaMessagePausesFetching(t *testing.T) {
+	running := blockchain.FSMStateRUNNING
+	client := &blockchain.Mock{}
+	client.On("GetFSMCurrentState", mock.Anything).Return(&running, nil)
+	client.On("GetBestBlockHeader", mock.Anything).Return(nil, nil, errors.NewServiceError("blockchain down"))
+
+	kafkaURL, err := url.Parse("memory://localhost/new-server-fetch-pauser")
+	require.NoError(t, err)
+
+	group, err := kafka.NewKafkaConsumerGroupFromURL(ulogger.TestLogger{}, kafkaURL, "new-server-fetch-pauser-group", true, nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = group.Close() })
+
+	consumer := &spyPausableConsumer{KafkaConsumerGroup: group}
+	pauses := func() int { count, _ := consumer.counts(); return count }
+	resumes := func() int { _, count := consumer.counts(); return count }
+
+	// A two-second topic retention caps the gate's pause within the test.
+	tSettings := nettingSettings(t)
+	tSettings.Kafka.ValidatorTxsConfig, err = url.Parse("kafka://localhost/validator-txs?retention=2000")
+	require.NoError(t, err)
+
+	server := NewServer(ulogger.TestLogger{}, tSettings, nil, client, consumer, nil, nil, nil, nil)
+	server.validator = &MockValidator{}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	handled := make(chan error, 1)
+	msg := kafkaTxMessage(t)
+
+	go func() { handled <- server.handleKafkaTxMessage(ctx, msg) }()
+
+	require.Eventually(t, func() bool { return pauses() == 1 }, 3*time.Second, 10*time.Millisecond)
+	require.Zero(t, resumes())
+	require.InDelta(t, 1.0, testutil.ToFloat64(prometheusKafkaCheckpointPaused), 0)
+
+	// The backpressure controller's lever holds its own reason on the same
+	// pauser, so its resume cannot undo the gate's pause.
+	backpressure := server.fetchPauseFor(fetchPauseBackpressure)
+	backpressure.PauseAll()
+
+	server.fetchPauser.mu.Lock()
+	held := maps.Clone(server.fetchPauser.held)
+	server.fetchPauser.mu.Unlock()
+	require.Equal(t, map[string]bool{fetchPauseBackpressure: true, fetchPauseCheckpoint: true}, held)
+
+	backpressure.ResumeAll()
+	require.Zero(t, resumes())
+
+	// Reads still fail: the pause is released at the topic retention.
+	require.Eventually(t, func() bool { return resumes() == 1 }, 5*time.Second, 10*time.Millisecond)
+	require.InDelta(t, 0.0, testutil.ToFloat64(prometheusKafkaCheckpointPaused), 0)
+
+	cancel()
+	require.Error(t, <-handled)
+	require.Equal(t, 1, resumes(), "the stall's end finds the pause already released")
+	require.InDelta(t, 0.0, testutil.ToFloat64(prometheusKafkaCheckpointPaused), 0)
+
+	// A second stall that ends before the cap: the stall's end releases it.
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	go func() { handled <- server.handleKafkaTxMessage(ctx2, msg) }()
+
+	require.Eventually(t, func() bool { return pauses() == 2 }, 3*time.Second, 10*time.Millisecond)
+	require.InDelta(t, 1.0, testutil.ToFloat64(prometheusKafkaCheckpointPaused), 0)
+
+	cancel2()
+	require.Error(t, <-handled)
+	require.Equal(t, 2, resumes())
+	require.InDelta(t, 0.0, testutil.ToFloat64(prometheusKafkaCheckpointPaused), 0)
 }

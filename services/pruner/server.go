@@ -89,6 +89,16 @@ type Server struct {
 	stamper     pruner.Stamper
 	stampNotify chan pruneSignal
 	stampRetry  time.Duration
+
+	// The lane floor worker. laneFloorNotify holds one signal, the latest. laneFloorsAnchor is the
+	// anchor height it last wrote floors at, read and written only by the worker.
+	laneFloorNotify   chan pruneSignal
+	laneFloorsWritten bool
+	laneFloorsAnchor  uint32
+	// laneFloorsAsked says a run asked about every lane with no floor and no run has failed since;
+	// laneFloorsAskedAt is the late-rows count the last run read. Worker-owned.
+	laneFloorsAsked   bool
+	laneFloorsAskedAt uint64
 }
 
 // New creates a new Pruner server instance with the provided dependencies.
@@ -113,6 +123,7 @@ func New(
 		pruneNotify:         make(chan pruneSignal, 1),
 		blobNotify:          make(chan pruneSignal, 1),
 		stampNotify:         make(chan pruneSignal, 1),
+		laneFloorNotify:     make(chan pruneSignal, 1),
 		stampRetry:          stampRetryInterval,
 		stats:               gocore.NewStat("pruner"),
 	}
@@ -331,6 +342,9 @@ func (s *Server) Start(ctx context.Context, readyCh chan<- struct{}) error {
 	if s.stamper != nil {
 		go s.stampWorker(ctx)
 	}
+
+	// And the lane floor worker, the same way
+	s.startLaneFloorWorker(ctx)
 
 	// Start blob deletion metrics updater
 	go s.updateBlobDeletionMetrics()

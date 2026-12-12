@@ -122,8 +122,9 @@ func newHarnessWithSubtreeResult(ctx context.Context, t *testing.T, tSettings *s
 }
 
 // newHarnessWithSubtreeClient is the one construction path for the harnesses above: it returns the
-// counting subtree-validation client alongside the service and the blockchain client.
-func newHarnessWithSubtreeClient(ctx context.Context, t *testing.T, tSettings *settings.Settings, subtreeErr error) (*BlockValidation, blockchain.ClientI, *countingSubtreeValidationClient) {
+// counting subtree-validation client alongside the service and the unwrapped blockchain client.
+// A wrap is applied to the client the service holds before NewBlockValidation starts its loops.
+func newHarnessWithSubtreeClient(ctx context.Context, t *testing.T, tSettings *settings.Settings, subtreeErr error, wrap ...func(blockchain.ClientI) blockchain.ClientI) (*BlockValidation, blockchain.ClientI, *countingSubtreeValidationClient) {
 	t.Helper()
 
 	utxoStore, _, _, txStore, subtreeStore, deferFunc := setup(t)
@@ -139,7 +140,12 @@ func newHarnessWithSubtreeClient(ctx context.Context, t *testing.T, tSettings *s
 	subtreeVal.Mock.On("CheckBlockSubtrees", mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(subtreeErr)
 	counting := &countingSubtreeValidationClient{Interface: subtreeVal}
 
-	bv := NewBlockValidation(ctx, ulogger.TestLogger{}, tSettings, blockchainClient, subtreeStore, txStore, utxoStore, nil, counting)
+	var bvClient blockchain.ClientI = blockchainClient
+	for _, w := range wrap {
+		bvClient = w(bvClient)
+	}
+
+	bv := NewBlockValidation(ctx, ulogger.TestLogger{}, tSettings, bvClient, subtreeStore, txStore, utxoStore, nil, counting)
 
 	return bv, blockchainClient, counting
 }

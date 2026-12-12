@@ -367,6 +367,14 @@ func (sm *SyncManager) parkedBlockFailed(entry parkedBlock, err error) bool {
 			entry.awaitingProofAt = time.Now()
 		}
 
+		// A store that refused this attempt's writes refuses the next one's too, and
+		// each attempt re-runs the whole block's validation, so the block waits out
+		// a backoff (storeFaultRetryAfter) instead of going again on the next turn.
+		if d.reason == parkDispositionRetryLater.reason && isStoreFault(err) {
+			entry.storeFaultAt = time.Now()
+			entry.storeFaults++
+		}
+
 		if d.reason == parkDispositionLocalUtxoFault.reason {
 			// At error level because, unlike every other keep row, nothing on
 			// this node's own path clears it: the block is retried by the
@@ -469,6 +477,9 @@ func (sm *SyncManager) runParkSweep() {
 			return
 
 		case <-ticker.C:
+			// Before the sweep, whose per-tick budget can run out first.
+			sm.reofferParkedBlocksAfterStoreFault(time.Now())
+
 			sm.sweepParkedBlocks(time.Now())
 
 			// A converted copy whose verdict never reached QueueBlockOnDisk or
@@ -854,6 +865,52 @@ func (sm *SyncManager) sweepParkedBlocks(now time.Time) {
 
 		sm.submitParkCommit(parkCommit{entry: entry, parentHeight: parentHeight})
 	}
+}
+
+// reofferParkedBlocksAfterStoreFault hands the blocks parked directly behind the
+// committed tip whose store-fault backoff has passed back to the block-queue
+// consumer, as reofferParkedBlocksProvenBy does once a proof arrives. The drain
+// dropped its parent's request while the backoff held, so otherwise only the sweep
+// would offer it, after parkStuckThreshold and within a per-tick budget that slow
+// parent lookups can use up. Only the tip's children are re-offered: a faulted
+// block whose parent another branch has overtaken is left to the sweep.
+// One chain lookup per tick, and no parent lookups, since the tip is the parent.
+// It runs on the sweep's goroutine, so it posts through submitParkCommit.
+func (sm *SyncManager) reofferParkedBlocksAfterStoreFault(now time.Time) {
+	if sm.blockPark == nil {
+		return
+	}
+
+	best, tipHash, ok := sm.committedTip()
+	if !ok {
+		return
+	}
+
+	for _, candidate := range sm.blockPark.AllParked() {
+		if candidate.prevBlock != tipHash || candidate.storeFaultAt.IsZero() || candidate.inStoreFaultBackoff(now) {
+			continue
+		}
+
+		entry, ok := sm.blockPark.Take(candidate.hash)
+		if !ok {
+			// Taken since the copy was made: the drain or the sweep has it.
+			continue
+		}
+
+		sm.logger.Infof("[reofferParkedBlocksAfterStoreFault][%s] re-offering parked block %s for commit after %d store fault(s)", tipHash, entry.hash, entry.storeFaults)
+
+		sm.submitParkCommit(parkCommit{entry: entry, parentHeight: uint32(best)}) //nolint:gosec // a committed height, never negative
+	}
+}
+
+// isStoreFault reports whether err carries a fault of this node's own store. A
+// plain ServiceError is left out: block validation also raises it for refusals
+// that clear without the store, a missing parent or header proof, which carry
+// stamps of their own.
+func isStoreFault(err error) bool {
+	return errors.Is(err, errors.ErrStorageError) ||
+		errors.Is(err, errors.ErrStorageUnavailable) ||
+		errors.Is(err, errors.ErrServiceUnavailable)
 }
 
 // parentAbsentFromChain reports whether a parked block's parent is positively

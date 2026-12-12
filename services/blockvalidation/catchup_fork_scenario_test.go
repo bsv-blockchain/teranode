@@ -92,6 +92,8 @@ func newCatchupForkScenario(t *testing.T, ancestorHeight, localTipHeight uint32,
 
 	mockBlockchainClient.On("GetBestBlockHeader", mock.Anything).
 		Return(ancestorHeader, &model.BlockHeaderMeta{Height: localTipHeight, ChainWork: localChainWork.Bytes()}, nil).Maybe()
+	mockBlockchainClient.On("GetBestBlockHeaderUncached", mock.Anything).
+		Return(ancestorHeader, &model.BlockHeaderMeta{Height: localTipHeight, ChainWork: localChainWork.Bytes()}, nil).Maybe()
 	mockBlockchainClient.On("GetBlockLocator", mock.Anything, mock.Anything, mock.Anything).
 		Return([]*chainhash.Hash{ancestorHeader.Hash()}, nil).Maybe()
 	mockBlockchainClient.On("GetBlockHeaders", mock.Anything, mock.Anything, mock.Anything).

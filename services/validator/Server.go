@@ -168,6 +168,11 @@ type Server struct {
 	// catch-up, which must go on validating a block's own transactions. nil
 	// accepts everything.
 	unminedTxGate *blockchain.UnminedTxGate
+
+	// fetchPauser shares the Kafka consumer between the backpressure controller
+	// and the unmined transaction gate, each pausing it for its own reason.
+	// NewServer arms it when it is given a consumer.
+	fetchPauser *fetchPauser
 }
 
 // setConsumerContext installs the consumer context and its cancel function,
@@ -235,7 +240,7 @@ func NewServer(logger ulogger.Logger, tSettings *settings.Settings, utxoStore ut
 	blockAssemblyClient blockassembly.ClientI) *Server {
 	initPrometheusMetrics()
 
-	return &Server{
+	v := &Server{
 		logger:                              logger,
 		settings:                            tSettings,
 		utxoStore:                           utxoStore,
@@ -246,8 +251,16 @@ func NewServer(logger ulogger.Logger, tSettings *settings.Settings, utxoStore ut
 		rejectedTxKafkaProducerClient:       rejectedTxKafkaProducerClient,
 		policyRejectedTxKafkaProducerClient: policyRejectedTxKafkaProducerClient,
 		blockAssemblyClient:                 blockAssemblyClient,
-		unminedTxGate:                       blockchain.NewUnminedTxGate(logger, blockchainClient, blockchain.UnminedTxRouteValidatorKafka),
+		unminedTxGate:                       blockchain.NewUnminedTxGate(logger, blockchainClient, tSettings, blockchain.UnminedTxRouteValidatorKafka),
 	}
+
+	// Armed here, before Start, so the consumer is shared with the gate before
+	// it delivers a message or the backpressure controller starts.
+	if consumerClient != nil {
+		v.armFetchPauser(consumerClient)
+	}
+
+	return v
 }
 
 // Health performs health checks on the validator service and its dependencies.
@@ -487,7 +500,19 @@ func (v *Server) handleKafkaTxMessage(consumerCtx context.Context, msg *kafka.Ka
 	// dropped, and nil commits its offset: a transaction held until RUNNING would
 	// be hours old when the node caught up. Propagation refuses at its own intake,
 	// so this catches what was already on the topic when the sync began.
-	if v.unminedTxGate.Refuses(consumerCtx, tx.TxIDChainHash()) {
+	//
+	// Propagation acknowledged each message before queueing it, so the gate must
+	// judge by a height it has read, not by not knowing one yet: a validator
+	// restarted at the tip would otherwise drop its backlog. An error here leaves
+	// the message uncommitted for redelivery once the Kafka wrapper sees its own
+	// context cancelled; bsv-blockchain/teranode#2379 tracks the narrow window
+	// at shutdown where it does not yet.
+	refused, err := v.unminedTxGate.RefusesAfterCheckpointAnswer(consumerCtx, tx.TxIDChainHash())
+	if err != nil {
+		return err
+	}
+
+	if refused {
 		return nil
 	}
 
@@ -708,6 +733,21 @@ func optionsFromValidateRequest(req *validator_api.ValidateTransactionRequest) (
 		opts.OutpointOnlySpend = *req.OutpointOnlySpend
 	}
 
+	if req.IgnoreLocked != nil {
+		opts.IgnoreLocked = *req.IgnoreLocked
+	}
+
+	if req.CandidateForkStartHeight != nil {
+		opts.CandidateForkStartHeight = *req.CandidateForkStartHeight
+	}
+
+	opts.CandidateForkMTPs = req.CandidateForkMtps
+
+	if req.CandidateBaseId != nil {
+		opts.CandidateBaseID = *req.CandidateBaseId
+		opts.CandidateBaseSet = true
+	}
+
 	return opts, nil
 }
 
@@ -835,8 +875,8 @@ func (v *Server) ValidateTransactionBatch(ctx context.Context, req *validator_ap
 
 	// Pre-warm the MTP store for BIP68 validation before spawning per-transaction goroutines.
 	// All transactions in a block share the same blockHeight; loading the store here (serially)
-	// means the concurrent goroutines below can look up MTPs via direct array reads, with no
-	// locking and no per-transaction gRPC calls.
+	// means the concurrent goroutines below look up MTPs by array reads under a read lock,
+	// with no per-transaction gRPC calls unless the store does not hold the candidate's base.
 	if len(req.GetTransactions()) > 0 {
 		if err := v.validator.EnsureMTPLoaded(ctx, req.GetTransactions()[0].GetBlockHeight()); err != nil {
 			return nil, err

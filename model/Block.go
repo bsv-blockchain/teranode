@@ -138,8 +138,9 @@ type Block struct {
 	// blockvalidation service sets this (via SetNodeAllocator); model-internal
 	// callers leave it nil and behaviour matches legacy make() allocation.
 	nodeAllocator subtreepkg.NodeAllocator
-	// checkpointConfirmedAncestor records whether this block is provably an ancestor of the
-	// stored block with the highest hardcoded checkpoint hash, by its stored headers. It is
+	// checkpointConfirmedAncestor records whether this block is provably tied to a hardcoded
+	// checkpoint hash: an ancestor of the stored checkpoint block by its stored headers, or
+	// header-proven by legacy sync. It is
 	// the caller-supplied ancestry predicate that, together with store fast-path support,
 	// gates the below-checkpoint coinbase no-inflation skip in checkBlockRewardAndFees.
 	// Only the blockvalidation service sets it (via SetCheckpointConfirmedAncestor); it
@@ -166,8 +167,9 @@ func (b *Block) NodeAllocator() subtreepkg.NodeAllocator {
 	return b.nodeAllocator
 }
 
-// SetCheckpointConfirmedAncestor records whether this block is provably an ancestor of the
-// stored block with the highest hardcoded checkpoint hash, by its stored headers.
+// SetCheckpointConfirmedAncestor records whether this block is provably tied to a hardcoded
+// checkpoint hash: an ancestor of the stored checkpoint block by its stored headers, or
+// header-proven by legacy sync.
 // Only the blockvalidation service sets this (from BlockValidation.checkpointConfirmed-
 // Ancestor); it is the caller-supplied ancestry predicate that gates the below-checkpoint
 // coinbase no-inflation skip in checkBlockRewardAndFees. Leaving it unset (false) forces
@@ -827,8 +829,8 @@ func (b *Block) ValidWithBinding(ctx context.Context, logger ulogger.Logger, sub
 	// verdict on the block hash — and it is indistinguishable from transport corruption or
 	// attacker junk. Classify it corrupt (tier-2) like the body-derived checks that follow so
 	// it is re-downloaded and the serving peer struck, never poisoned (bitcoin-sv/teranode#4692).
-	// This also keeps ErrBlockIncomplete meaning only "floater" at the block.Valid handlers, so
-	// their "floater: parent not in block" reason string stays accurate.
+	// This also keeps ErrBlockIncomplete meaning only "a parent outside the block has no record, or
+	// its record lists no block" at the block.Valid handlers.
 	if b.CoinbaseTx == nil {
 		return false, false, errors.NewBlockCorruptError("[BLOCK][%s] block has no coinbase tx", b.String())
 	}
@@ -1486,9 +1488,9 @@ func (b *Block) closeDeferredLocked() error {
 //     replaced the old SQL-store restriction;
 //   - the block is a confirmed ancestor of the pinned checkpoint
 //     (b.checkpointConfirmedAncestor, set only by the blockvalidation service via
-//     SetCheckpointConfirmedAncestor; defaults false). This closes the window before the
-//     checkpoint block is stored and the fork-below-the-checkpoint window that a
-//     height-only gate would leave open;
+//     SetCheckpointConfirmedAncestor; defaults false). Unless legacy sync's header proof
+//     vouches for the block, this closes the window before the checkpoint block is stored
+//     and the fork-below-the-checkpoint window that a height-only gate would leave open;
 //   - the network defines a hardcoded checkpoint and 0 < b.Height <= that
 //     checkpoint.
 //
@@ -1551,18 +1553,20 @@ func (b *Block) checkBlockRewardAndFees(params *chaincfg.Params, storeSupportsOu
 	//     as BLOCK_INVALID. The read side cannot distinguish a fast-path fee=0 block from a
 	//     default one, so the skip cannot depend on live config.
 	//  2. GATED on store support (storeSupportsOutpointOnly). On a store that cannot run the
-	//     fast path (Aerospike, or the unconfigured default) real fees are always written, no
+	//     fast path (the unconfigured default, for one) real fees are always written, no
 	//     fee=0 block can exist, and there is nothing to tolerate — so full no-inflation
 	//     enforcement is retained. Without this gate the skip would silently disable the check
 	//     on nodes where the feature is a documented no-op. Computed at the Block.Valid call
 	//     site, which holds the store; model cannot see the store type directly.
 	//  3. GATED on confirmed ancestry (checkpointConfirmedAncestor). The skip fires only for a
 	//     block PROVEN to be an ancestor of the stored block with the pinned checkpoint hash,
-	//     by following parent links back from it — so the checkpoint transitively commits its
+	//     by following parent links back from it, or proven by legacy sync's header cache before
+	//     the block is stored (ValidateBlockOptions.HeaderProven) — so the checkpoint transitively commits its
 	//     coinbase, making the arithmetic redundant. This closes the two windows a height-only
 	//     skip leaves open: (a) a below-checkpoint block validated before the block with the
 	//     pinned hash is stored, and (b) a fork block below the checkpoint, which the walk from
-	//     the pinned hash never reaches. In both the predicate is false, so the check runs —
+	//     the pinned hash never reaches. In both the predicate is false unless legacy sync supplied
+	//     the header proof, which ties the hash to the pinned checkpoint directly, so the check runs —
 	//     correctly, because non-fast-path blocks carry real fees. A fast-path block that was
 	//     invalidated and is reconsidered still passes, because the walk follows stored parent
 	//     links whatever their validity. The predicate is
@@ -2653,16 +2657,72 @@ func filterCurrentBlockHeaderIDsMap(parentTxMeta *meta.Data, currentBlockHeaderI
 	return foundInPreviousBlocks, minBlockID
 }
 
+// MissingParentError names the transaction and the parent that getParentTxMetaBlockIDs could not
+// place on chain. It rides as data on the ErrBlockIncomplete error (MissingParentFrom reads it), so
+// block validation can label its verdict by what it found without changing the verdict. It is data,
+// not a wrapped error, because SetWrappedErr cannot append past an error that is not an *errors.Error.
+type MissingParentError struct {
+	TxHash       chainhash.Hash
+	ParentTxHash chainhash.Hash
+	// ParentUnmined is set when the parent's record exists but lists no block. Unset, the record is
+	// gone: never stored here, or spent on chain and pruned.
+	ParentUnmined bool
+}
+
+func (e *MissingParentError) Error() string {
+	if e.ParentUnmined {
+		return "parent record lists no block"
+	}
+
+	return "parent record not found"
+}
+
+const missingParentDataKey = "missing_parent"
+
+// NewMissingParentIncompleteError is the ErrBlockIncomplete error for parent parentTxHash of txHash,
+// which is not in the block and whose record is absent (unmined false) or lists no block (unmined
+// true), carrying a *MissingParentError.
+func NewMissingParentIncompleteError(txHash, parentTxHash chainhash.Hash, unmined bool) error {
+	format := "parent transaction %s of tx %s not found in txMetaStore"
+	if unmined {
+		format = "parent transaction %s of tx %s has no block IDs"
+	}
+
+	err := errors.NewBlockIncompleteError(format, parentTxHash.String(), txHash.String())
+	err.SetData(missingParentDataKey, &MissingParentError{TxHash: txHash, ParentTxHash: parentTxHash, ParentUnmined: unmined})
+
+	return err
+}
+
+// MissingParentFrom returns the *MissingParentError carried by err or by any error it wraps.
+func MissingParentFrom(err error) (*MissingParentError, bool) {
+	for cur := err; cur != nil; {
+		var e *errors.Error
+		if !errors.As(cur, &e) {
+			return nil, false
+		}
+
+		if missing, ok := e.GetData(missingParentDataKey).(*MissingParentError); ok {
+			return missing, true
+		}
+
+		cur = e.Unwrap()
+	}
+
+	return nil, false
+}
+
 func getParentTxMetaBlockIDs(gCtx context.Context, txMetaStore utxo.Store, parentTxStruct missingParentTx, observer LaneParentObserver) (*meta.Data, error) {
 	readFields := []fields.FieldName{fields.BlockIDs}
 	if observer != nil {
-		// The lanes shadow of this check takes the parent's lane position from this same read.
-		readFields = append(readFields, fields.LanePosition)
+		// The lanes shadow of this check takes the parent's lane position, and whether it is a
+		// coinbase, from this same read.
+		readFields = append(readFields, fields.LanePosition, fields.IsCoinbase)
 	}
 
 	parentTxMeta, err := txMetaStore.Get(gCtx, &parentTxStruct.parentTxHash, readFields...)
 	if err == nil && observer != nil {
-		observer.ObserveParent(parentTxStruct.parentTxHash, parentTxMeta.LanePosition, parentTxMeta.BlockIDs)
+		observer.ObserveParent(parentTxStruct.parentTxHash, parentTxMeta.LanePosition, parentTxMeta.BlockIDs, parentTxMeta.IsCoinbase)
 	}
 
 	if err != nil {
@@ -2671,7 +2731,7 @@ func getParentTxMetaBlockIDs(gCtx context.Context, txMetaStore utxo.Store, paren
 			// state (we have not absorbed the parent's block), NOT a consensus violation.
 			// Return incomplete so callers retry instead of persisting the block as invalid.
 			// See issue #1031.
-			return nil, errors.NewBlockIncompleteError("parent transaction %s of tx %s not found in txMetaStore", parentTxStruct.parentTxHash.String(), parentTxStruct.txHash.String())
+			return nil, NewMissingParentIncompleteError(parentTxStruct.txHash, parentTxStruct.parentTxHash, false)
 		}
 
 		return nil, errors.NewStorageError("error getting parent transaction %s from txMetaStore", parentTxStruct.parentTxHash.String(), err)
@@ -2680,7 +2740,7 @@ func getParentTxMetaBlockIDs(gCtx context.Context, txMetaStore utxo.Store, paren
 	if len(parentTxMeta.BlockIDs) == 0 {
 		// Parent tx exists but is not yet mined into a block we know about — also a
 		// catchup-ordering state, not a consensus violation. See issue #1031.
-		return nil, errors.NewBlockIncompleteError("parent transaction %s of tx %s has no block IDs", parentTxStruct.parentTxHash.String(), parentTxStruct.txHash.String())
+		return nil, NewMissingParentIncompleteError(parentTxStruct.txHash, parentTxStruct.parentTxHash, true)
 	}
 
 	return parentTxMeta, nil
@@ -2714,7 +2774,9 @@ func (b *Block) getAndValidateSubtreesBound(ctx context.Context, logger ulogger.
 	blockLabel := b.Hash().String()
 
 	return b.getAndValidateSubtrees(ctx, logger, subtreeStore, getAndValidateSubtreesConcurrency,
-		func(first, last *subtreepkg.Subtree) error { return b.checkBodyBoundToHeader(blockLabel, first, last) }, nil)
+		func(first, last *subtreepkg.Subtree) error {
+			return b.checkBodyBoundToHeader(blockLabel, first, last, false)
+		}, nil)
 }
 
 // CheckBodyBoundToHeader checks the block's subtree list against the header's
@@ -2724,7 +2786,13 @@ func (b *Block) getAndValidateSubtreesBound(ctx context.Context, logger ulogger.
 // it obtained it. An unbound or repeated subtree list is BlockCorrupt. Catch-up uses it to
 // prove the body is the miner's committed body before writing anything.
 func (b *Block) CheckBodyBoundToHeader(first, last *subtreepkg.Subtree) error {
-	return b.checkBodyBoundToHeader(b.Hash().String(), first, last)
+	return b.checkBodyBoundToHeader(b.Hash().String(), first, last, false)
+}
+
+// CheckBodyBoundToHeaderSerial performs the same binding without go-subtree's
+// parallel first-subtree Merkle builder, for a bounded background prepare.
+func (b *Block) CheckBodyBoundToHeaderSerial(first, last *subtreepkg.Subtree) error {
+	return b.checkBodyBoundToHeader(b.Hash().String(), first, last, true)
 }
 
 // checkBodyBoundToHeader is CheckMerkleRoot for a body of which only the first
@@ -2732,7 +2800,7 @@ func (b *Block) CheckBodyBoundToHeader(first, last *subtreepkg.Subtree) error {
 // every loaded subtree is later bound to, and their lengths are checked by
 // CheckMerkleRoot once they are loaded. Same verdicts and error classes: an
 // unbound or repeated subtree list is BlockCorrupt.
-func (b *Block) checkBodyBoundToHeader(blockLabel string, first, last *subtreepkg.Subtree) error {
+func (b *Block) checkBodyBoundToHeader(blockLabel string, first, last *subtreepkg.Subtree, serial bool) error {
 	// The same guards Block.Valid runs on the first subtree before its own
 	// CheckMerkleRoot, in the same order and classes. In particular an emptied
 	// first subtree is a transient local condition: computing a root over it
@@ -2752,7 +2820,20 @@ func (b *Block) checkBodyBoundToHeader(blockLabel string, first, last *subtreepk
 	hashes := make([]chainhash.Hash, len(b.Subtrees))
 	slices := make([]*subtreepkg.Subtree, len(b.Subtrees))
 
-	rootHash, err := first.RootHashWithReplaceRootNode(b.CoinbaseTx.TxIDChainHash(), 0, uint64(b.CoinbaseTx.Size())) // nolint: gosec
+	var rootHash *chainhash.Hash
+	var err error
+	if serial {
+		clone := first.Duplicate()
+		clone.Nodes[0] = subtreepkg.Node{Hash: *b.CoinbaseTx.TxIDChainHash(), SizeInBytes: uint64(b.CoinbaseTx.Size())} // nolint: gosec
+		store, buildErr := buildMerkleTreeStoreSerial(clone.Nodes)
+		if buildErr != nil {
+			err = buildErr
+		} else {
+			rootHash = &(*store)[len(*store)-1]
+		}
+	} else {
+		rootHash, err = first.RootHashWithReplaceRootNode(b.CoinbaseTx.TxIDChainHash(), 0, uint64(b.CoinbaseTx.Size())) // nolint: gosec
+	}
 	if err != nil {
 		return errors.NewProcessingError("[BLOCK][%s] error replacing root node in subtree", blockLabel, err)
 	}
@@ -2800,7 +2881,7 @@ func (b *Block) getAndValidateSubtreesWithDedup(ctx context.Context, logger ulog
 		// Bind the subtree list to the header before it sizes anything: until
 		// then len(Subtrees) is a peer claim, and the product below could draw
 		// a preallocation for a body that is about to fail CheckMerkleRoot.
-		if err := b.checkBodyBoundToHeader(blockLabel, first, last); err != nil {
+		if err := b.checkBodyBoundToHeader(blockLabel, first, last, false); err != nil {
 			return err
 		}
 
@@ -2988,6 +3069,13 @@ func (b *Block) getAndValidateSubtrees(ctx context.Context, logger ulogger.Logge
 								logger.Debugf("[BLOCK][%s][ID %d] using FileTypeSubtreeToCheck for subtree %s", blockHash, blockID, subtreeHash)
 								return readCloser, nil
 							}
+
+							// A fault reading the to-check file is returned as it is, so a caller that
+							// fetches a missing subtree does not take it for one.
+							if !errors.Is(err, errors.ErrNotFound) {
+								return nil, err
+							}
+
 							// Still not found, return the original NOT_FOUND error
 							return nil, errors.ErrNotFound
 						}

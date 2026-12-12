@@ -14,6 +14,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/stores/txmetacache"
 	"github.com/bsv-blockchain/teranode/util/kafka"
+	"github.com/bsv-blockchain/teranode/util/lane"
 )
 
 // Txmeta Kafka wire-format constants live in stores/txmetacache (see wire.go
@@ -216,7 +217,15 @@ func (u *Server) txmetaHandler(ctx context.Context, msg *kafka.KafkaMessage) err
 	// already taken from it stay put. It is not pooled, so a message's buffer dies with it.
 	laneShadow := u.laneShadow()
 
-	var laneCacheValues []byte
+	// With strict lane input every created transaction's entry must be the lane encoding: a plain
+	// or own-only entry, or one that does not decode, is refused here and never cached, so a
+	// later read of that transaction goes to the store, which must answer with its positions.
+	strict := u.laneStrict()
+
+	var (
+		laneCacheValues []byte
+		refused         lane.TxMetaRefusals
+	)
 
 	for i := uint32(0); i < entries; i++ {
 		if offset+entryHeaderSize > len(data) {
@@ -248,15 +257,21 @@ func (u *Server) txmetaHandler(ctx context.Context, msg *kafka.KafkaMessage) err
 
 		switch action {
 		case txmetacache.WireActionADD:
+			if laneShadow {
+				laneTxMetaReceived.Count(false)
+			}
+
+			if strict {
+				refused.Add(lane.StrictReasonPlain)
+
+				break
+			}
+
 			end := offset + int(contentLen)
 			bufs.keys = append(bufs.keys, key)
 			bufs.values = append(bufs.values, data[offset:end:end])
 			if isV2 {
 				bufs.hashes = append(bufs.hashes, entryHash)
-			}
-
-			if laneShadow {
-				laneTxMetaReceived.Count(false)
 			}
 		case txmetacache.WireActionADDLane:
 			// The lane encoding, sent at utxostore_laneMigration shadow. The cache keeps the
@@ -273,13 +288,19 @@ func (u *Server) txmetaHandler(ctx context.Context, msg *kafka.KafkaMessage) err
 				err   error
 			)
 
+			// Strict lane input is always at shadow or later, and checks the entry as it converts it.
 			if laneShadow {
 				if laneCacheValues == nil {
 					laneCacheValues = make([]byte, 0, len(data))
 				}
 
+				appendCache := txmetacache.AppendLaneCacheContent
+				if strict {
+					appendCache = txmetacache.AppendStrictLaneCacheContent
+				}
+
 				start := len(laneCacheValues)
-				if laneCacheValues, err = txmetacache.AppendLaneCacheContent(laneCacheValues, data[offset:end:end]); err == nil {
+				if laneCacheValues, err = appendCache(laneCacheValues, data[offset:end:end]); err == nil {
 					value = laneCacheValues[start:len(laneCacheValues):len(laneCacheValues)]
 				}
 			} else {
@@ -288,7 +309,12 @@ func (u *Server) txmetaHandler(ctx context.Context, msg *kafka.KafkaMessage) err
 
 			if err != nil {
 				prometheusSubtreeValidationSetTXMetaCacheKafkaErrors.Inc()
-				u.logger.Debugf("[txmetaHandler] dropping lane txmeta entry %d: %v", i, err)
+
+				if strict {
+					refused.Add(lane.StrictReasonMalformed)
+				} else {
+					u.logger.Debugf("[txmetaHandler] dropping lane txmeta entry %d: %v", i, err)
+				}
 
 				break
 			}
@@ -304,6 +330,12 @@ func (u *Server) txmetaHandler(ctx context.Context, msg *kafka.KafkaMessage) err
 			// cache keeps it whole; with lane positions off it keeps the MetaBytes. An entry
 			// that does not check out is dropped and counted, as a malformed ADDLane entry is.
 			laneTxMetaReceived.CountOwn()
+
+			if strict {
+				refused.Add(lane.StrictReasonOwnOnly)
+
+				break
+			}
 
 			end := offset + int(contentLen)
 
@@ -337,6 +369,8 @@ func (u *Server) txmetaHandler(ctx context.Context, msg *kafka.KafkaMessage) err
 		}
 		offset += int(contentLen)
 	}
+
+	refused.Report(u.logger, "subtreevalidation")
 
 	if len(bufs.keys) > 0 {
 		var err error
@@ -375,6 +409,12 @@ func (u *Server) txmetaHandler(ctx context.Context, msg *kafka.KafkaMessage) err
 // laneTxMetaReceived counts the txmeta entries subtree validation receives, by whether they carry
 // lane positions.
 var laneTxMetaReceived = txmetacache.NewLaneTxMetaReceived("subtreevalidation")
+
+// laneStrict reports whether this process refuses lane input without its required positions
+// (settings.UtxoStoreSettings.LaneStrict).
+func (u *Server) laneStrict() bool {
+	return u.settings != nil && u.settings.UtxoStore.LaneStrict()
+}
 
 // laneShadow reports whether lane positions are on. This consumer counts a plain ADD entry only
 // then, and counts every ADDLane and ADDOwn entry it receives whatever its own setting.

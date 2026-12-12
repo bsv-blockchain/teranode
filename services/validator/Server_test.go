@@ -6,23 +6,32 @@ import (
 	"encoding/hex"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/go-chaincfg"
 	"github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/validator/validator_api"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
+	utxosql "github.com/bsv-blockchain/teranode/stores/utxo/sql"
+	"github.com/bsv-blockchain/teranode/test/utils/transactions"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/labstack/echo/v4"
+	"github.com/ordishs/gocore"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
 
 var (
@@ -499,30 +508,58 @@ func TestHandleSingleTxAttachesVerdictHeader(t *testing.T) {
 	require.Contains(t, rec.Body.String(), "[handleSingleTx] Failed to process transaction: ")
 }
 
-// TestHandleKafkaTxMessage_RefusedWhileSyncing pins issue 2003 on the validator
-// Kafka consumer: in CATCHINGBLOCKS the message is dropped and committed
-// without the validator, the only thing that writes the UTXO store, ever
-// seeing it. RUNNING and a cached IDLE both validate. The gRPC and HTTP
-// endpoints are left ungated on purpose, because block and subtree validation
-// use them during catch-up.
+// Issue 2003 on the validator Kafka consumer: CATCHINGBLOCKS, or a utxoset node
+// below the checkpoint, drops and commits the message. On a utxoset node it waits
+// for the first height read; an unreadable height returns an error, uncommitted.
 func TestHandleKafkaTxMessage_RefusedWhileSyncing(t *testing.T) {
 	initPrometheusMetrics()
-
 	for _, tt := range []struct {
-		state   blockchain.FSMStateType
-		refuses bool
+		name      string
+		state     blockchain.FSMStateType
+		netting   bool
+		height    uint32
+		heightErr bool
+		refuses   bool
+		wantErr   bool
 	}{
-		{blockchain.FSMStateCATCHINGBLOCKS, true},
-		{blockchain.FSMStateRUNNING, false},
-		{blockchain.FSMStateIDLE, false},
+		{name: "CATCHINGBLOCKS", state: blockchain.FSMStateCATCHINGBLOCKS, refuses: true},
+		{name: "RUNNING", state: blockchain.FSMStateRUNNING},
+		{name: "IDLE", state: blockchain.FSMStateIDLE},
+		{name: "utxoset_restart_at_tip", state: blockchain.FSMStateRUNNING, netting: true, height: 150},
+		{name: "utxoset_syncing", state: blockchain.FSMStateCATCHINGBLOCKS, netting: true, height: 150, refuses: true},
+		{name: "utxoset_below_checkpoint", state: blockchain.FSMStateIDLE, netting: true, height: 50, refuses: true},
+		{name: "utxoset_height_unreadable", state: blockchain.FSMStateRUNNING, netting: true, heightErr: true, wantErr: true},
 	} {
-		t.Run(tt.state.String(), func(t *testing.T) {
+		t.Run(tt.name, func(t *testing.T) {
 			state := tt.state
 			blockchainClient := &blockchain.Mock{}
+			t.Cleanup(func() { blockchainClient.AssertExpectations(t) })
+
 			blockchainClient.On("GetFSMCurrentState", mock.Anything).Return(&state, nil)
 
+			tSettings := test.CreateBaseTestSettings(t)
+			if tt.netting {
+				tSettings = nettingSettings(t)
+
+				var heightErr error
+				if tt.heightErr {
+					heightErr = errors.NewServiceError("blockchain down")
+				}
+
+				// NewServer starts the first height read. A syncing node refuses
+				// without waiting for it, so the read may land after the test.
+				read := blockchainClient.On("GetBestBlockHeader", mock.Anything).
+					Return(&model.BlockHeader{}, &model.BlockHeaderMeta{Height: tt.height}, heightErr)
+				if tt.state == blockchain.FSMStateCATCHINGBLOCKS {
+					read.Maybe()
+				}
+			}
+
 			// NewServer builds the gate, so this also checks the wiring.
-			server := NewServer(ulogger.TestLogger{}, test.CreateBaseTestSettings(t), nil, blockchainClient, nil, nil, nil, nil, nil)
+			server := NewServer(ulogger.TestLogger{}, tSettings, nil, blockchainClient, nil, nil, nil, nil, nil)
+			if tt.netting {
+				require.Equal(t, uint32(100), server.unminedTxGate.CheckpointHeight())
+			}
 
 			validated := 0
 			server.validator = &MockValidator{
@@ -534,7 +571,23 @@ func TestHandleKafkaTxMessage_RefusedWhileSyncing(t *testing.T) {
 
 			refusedBefore := server.unminedTxGate.RefusedTotal()
 
-			require.NoError(t, server.handleKafkaTxMessage(context.Background(), kafkaTxMessage(t)))
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			defer cancel()
+
+			if tt.wantErr {
+				// The consumer stopping cancels its context.
+				ctx, cancel = context.WithCancel(context.Background())
+				defer cancel()
+				time.AfterFunc(300*time.Millisecond, cancel)
+
+				require.Error(t, server.handleKafkaTxMessage(ctx, kafkaTxMessage(t)), "an error leaves the message uncommitted")
+				require.Equal(t, 0, validated)
+				require.InDelta(t, refusedBefore, server.unminedTxGate.RefusedTotal(), 0, "not refused, so not dropped")
+
+				return
+			}
+
+			require.NoError(t, server.handleKafkaTxMessage(ctx, kafkaTxMessage(t)))
 
 			if tt.refuses {
 				require.Equal(t, 0, validated, "a refused tx must not reach the validator or the UTXO store")
@@ -630,5 +683,115 @@ func TestHandleKafkaTxMessage_EarlyHeldShedIsNotInvalidAndCountedOnce(t *testing
 
 	for _, line := range logger.lines {
 		require.NotContains(t, line, "Invalid tx", "no per-message invalid-tx line for a held shed")
+	}
+}
+
+// nettingSettings returns test settings for a utxoset node on a network whose
+// only checkpoint is at height 100.
+func nettingSettings(t *testing.T) *settings.Settings {
+	t.Helper()
+
+	tSettings := test.CreateBaseTestSettings(t)
+	params := *tSettings.ChainCfgParams
+	params.Checkpoints = []chaincfg.Checkpoint{{Height: 100}}
+	tSettings.ChainCfgParams = &params
+	tSettings.UtxoStore.UtxoStore = &url.URL{Scheme: "utxoset", Host: "localhost"}
+
+	return tSettings
+}
+
+// TestValidateTransaction_BlockPathSpendsLockedParent sends a block transaction to a remote
+// validator over the gRPC request, spending a parent whose two-phase-commit unlock never
+// landed. The block path ignores the lock; a request that drops it refuses the block for good.
+func TestValidateTransaction_BlockPathSpendsLockedParent(t *testing.T) {
+	cases := []struct {
+		name         string
+		ignoreLocked bool
+		wantErr      error
+	}{
+		{name: "block path: the child spends the locked parent", ignoreLocked: true},
+		{name: "lock not ignored: refused as locked", ignoreLocked: false, wantErr: errors.ErrTxLocked},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+
+			tSettings := test.CreateBaseTestSettings(t)
+			tSettings.Validator.TxLockedMaxRetries = 0
+
+			storeURL, err := url.Parse("sqlitememory:///block_path_locked_parent")
+			require.NoError(t, err)
+
+			store, err := utxosql.New(ctx, ulogger.TestLogger{}, tSettings, storeURL)
+			require.NoError(t, err)
+
+			t.Cleanup(func() { _ = store.Close(ctx) })
+
+			const height = uint32(101)
+
+			require.NoError(t, store.SetBlockHeight(height-1))
+			require.NoError(t, store.SetMedianBlockTime(1700000000))
+
+			txs := transactions.CreateTestTransactionChainWithCount(t, 4)
+			parent, child := txs[1], txs[2]
+
+			// The parent was validated and delivered, but its unlock failed: still locked, not mined.
+			_, err = store.Create(ctx, parent, height, utxo.WithLocked(true))
+			require.NoError(t, err)
+
+			srv := NewServer(ulogger.TestLogger{}, tSettings, store, nil, nil, nil, nil, nil, nil)
+			srv.validator = &Validator{
+				logger:      ulogger.TestLogger{},
+				utxoStore:   store,
+				settings:    tSettings,
+				txValidator: NewTxValidator(ulogger.TestLogger{}, tSettings),
+				stats:       gocore.NewStat("validator"),
+			}
+
+			// The options CheckBlockSubtrees validates a block's transactions with.
+			opts := ProcessOptions(
+				WithSkipPolicyChecks(true),
+				WithInBlock(true),
+				WithCreateConflicting(true),
+				WithIgnoreLocked(tc.ignoreLocked),
+				WithCandidateBlockTime(1700000600),
+				WithCandidateParentMedianTime(1700000000),
+				WithUnconfirmedParentsAtCandidateHeight(true),
+				WithAddTXToBlockAssembly(false),
+			)
+
+			wire, err := proto.Marshal(buildValidateTxRequest(child.SerializeBytes(), height, opts))
+			require.NoError(t, err)
+
+			req := &validator_api.ValidateTransactionRequest{}
+			require.NoError(t, proto.Unmarshal(wire, req))
+
+			_, validateErr := srv.ValidateTransaction(ctx, req)
+
+			parentHash := *parent.TxIDChainHash()
+
+			utxoHash, err := util.UTXOHashFromInput(child.Inputs[0])
+			require.NoError(t, err)
+
+			spend, getErr := store.GetSpend(ctx, &utxo.Spend{
+				TxID:     &parentHash,
+				Vout:     child.Inputs[0].PreviousTxOutIndex,
+				UTXOHash: utxoHash,
+			})
+			require.NoError(t, getErr)
+
+			if tc.wantErr != nil {
+				require.ErrorIs(t, errors.UnwrapGRPC(validateErr), tc.wantErr)
+				require.Nil(t, spend.SpendingData, "a refused child must not spend the parent")
+
+				return
+			}
+
+			require.NoError(t, validateErr)
+			require.NotNil(t, spend.SpendingData, "the child must have spent the locked parent")
+			require.Equal(t, *child.TxIDChainHash(), *spend.SpendingData.TxID)
+		})
 	}
 }

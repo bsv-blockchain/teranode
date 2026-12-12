@@ -95,15 +95,29 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 	// acquisition in this pass, so they cannot fill the batches that deletions for other stores need.
 	misconfigured := make(map[storetypes.BlobStoreType]struct{})
 
+	// Deletions this pass tried that are still queued: failures and files not on disk yet, each with
+	// attempts left. The query hands out the oldest due rows first, so they come straight back in the
+	// next acquisition. Each is tried once per pass, and each acquisition asks for that many more
+	// rows, so the pass still reaches the deletions behind them.
+	triedThisPass := make(map[int64]struct{})
+
 	// Loop through batches until no more deletions available
 	for {
+		// Each acquisition hands back the rows this pass already tried before any new ones. Once more
+		// than a batch of them are held, the rest wait for the next pass, so no acquisition asks for
+		// more than two batches. A held row leaves the queue on its maxRetries-th attempt.
+		if len(triedThisPass) > int(batchSize) {
+			s.logger.Infof("[pruner][%s:%d] blob deletion: %d deletions this pass could not complete are still queued, leaving the rest for the next pass", blockHashStr, blockHeight, len(triedThisPass))
+			break
+		}
+
 		batchNum++
 
 		// Snapshot of the store types held so far, as sent with this acquisition
 		excluded := heldStoreTypes(misconfigured)
 
 		// Acquire batch with locking from blockchain service (uses SELECT...FOR UPDATE SKIP LOCKED)
-		batchToken, deletions, err := s.blockchainClient.AcquireBlobDeletionBatch(ctx, safeHeight, int(batchSize), lockTimeout, excluded)
+		batchToken, deletions, err := s.blockchainClient.AcquireBlobDeletionBatch(ctx, safeHeight, int(batchSize)+len(triedThisPass), lockTimeout, excluded)
 		if err != nil {
 			s.logger.Errorf("[pruner][%s:%d] blob deletion: failed to acquire batch %d: %v", blockHashStr, blockHeight, batchNum, err)
 			blobDeletionErrorsTotal.WithLabelValues("acquisition").Inc()
@@ -117,13 +131,26 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 			break
 		}
 
-		// Rows of a type that was already excluded: a blockchain service that predates
-		// excludeStoreTypes returns them anyway
-		var alreadyHeld int
+		// Rows of a type that was already excluded are not new work: a blockchain service that
+		// predates excludeStoreTypes returns them anyway. Nor are rows this pass already tried.
+		var untried, alreadyHeld int
 		for _, d := range deletions {
 			if _, held := misconfigured[storetypes.BlobStoreType(d.StoreType)]; held {
 				alreadyHeld++
+				continue
 			}
+
+			if _, tried := triedThisPass[d.Id]; !tried {
+				untried++
+			}
+		}
+
+		if untried == 0 {
+			if alreadyHeld > 0 {
+				s.logger.Warnf("[pruner][%s:%d] blob deletion: blockchain service returned deletions for held store types %v and none this pass has not tried, stopping this pass", blockHashStr, blockHeight, excluded)
+			}
+
+			break
 		}
 
 		batchStartTime := time.Now()
@@ -132,8 +159,14 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 		// Track completed and failed deletions for this batch
 		completedIDs := make([]int64, 0, len(deletions))
 		failedIDs := make([]int64, 0, len(deletions))
+		missingIDs := make([]int64, 0)
+		terminalIDs := make([]int64, 0)
 
 		var deletedCount, notFoundCount, failCount, heldCount int64
+
+		// Deletions dropped because their file is still missing, by store type: counted once the
+		// completion response arrives. A lost response after commit can leave this count short.
+		droppedMissing := make(map[storetypes.BlobStoreType]int)
 
 		// Process all deletions in the batch
 		for i, deletion := range deletions {
@@ -141,6 +174,10 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 
 			if _, refused := misconfigured[storeType]; refused {
 				heldCount++
+				continue
+			}
+
+			if _, tried := triedThisPass[deletion.Id]; tried {
 				continue
 			}
 
@@ -164,25 +201,39 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 					int(deletion.RetryCount)+1, maxRetries, err)
 
 				failedIDs = append(failedIDs, deletion.Id)
+				triedThisPass[deletion.Id] = struct{}{}
 
 				// Check if this will be removed due to max retries
 				if int(deletion.RetryCount)+1 >= maxRetries {
+					terminalIDs = append(terminalIDs, deletion.Id)
 					s.logger.Errorf("[pruner][%s:%d] blob deletion: blob %x will be removed after %d failed attempts",
 						blockHashStr, blockHeight, deletion.BlobKey, maxRetries)
 					blobDeletionErrorsTotal.WithLabelValues(storeType.String()).Inc()
 					failCount++
 				}
+			} else if result == deletionNotFound {
+				// The file may not be published yet: a plain write schedules its deletion before it
+				// writes the body, and a body due at once can be found missing in between. A missing
+				// file uses one attempt, as a failure does, so a later pass deletes the file once it
+				// has appeared. On its maxRetries-th attempt the file is taken as never coming, and
+				// the deletion is dropped. Scheduling the deletion again resets its attempts.
+				notFoundCount++
+				missingIDs = append(missingIDs, deletion.Id)
+				triedThisPass[deletion.Id] = struct{}{}
+
+				if int(deletion.RetryCount)+1 >= maxRetries {
+					terminalIDs = append(terminalIDs, deletion.Id)
+					droppedMissing[storeType]++
+					s.logger.Debugf("[pruner][%s:%d] blob deletion: %s blob %x of type %s, due at height %d, is still not on disk after %d attempts, dropping its deletion",
+						blockHashStr, blockHeight, storeType.String(), deletion.BlobKey, deletion.FileType, deletion.DeleteAtHeight, int(deletion.RetryCount)+1)
+				} else {
+					s.logger.Debugf("[pruner][%s:%d] blob deletion: %s blob %x of type %s, due at height %d, is not on disk yet (attempt %d/%d), leaving its deletion for the next pass",
+						blockHashStr, blockHeight, storeType.String(), deletion.BlobKey, deletion.FileType, deletion.DeleteAtHeight, int(deletion.RetryCount)+1, maxRetries)
+				}
 			} else {
 				completedIDs = append(completedIDs, deletion.Id)
-				storeID := storetypes.BlobStoreType(deletion.StoreType).String()
-				switch result {
-				case deletionDeleted:
-					deletedCount++
-					blobDeletionProcessedTotal.Inc()
-				case deletionNotFound:
-					notFoundCount++
-					blobDeletionNotFoundTotal.WithLabelValues(storeID).Inc()
-				}
+				deletedCount++
+				blobDeletionProcessedTotal.Inc()
 			}
 		}
 
@@ -210,12 +261,20 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 		s.logger.Infof("[pruner][%s:%d] blob deletion: completing batch %d - %s deleted, %s not found, %s failed",
 			blockHashStr, blockHeight, batchNum, util.FormatComma(deletedCount), util.FormatComma(notFoundCount), util.FormatComma(int64(len(failedIDs))))
 
-		err = s.blockchainClient.CompleteBlobDeletionBatch(ctx, batchToken, completedIDs, failedIDs, maxRetries)
+		// A missing file's attempt is counted the way a failure's is, by the service
+		err = s.blockchainClient.CompleteBlobDeletionBatch(ctx, batchToken, completedIDs, append(failedIDs, missingIDs...), maxRetries)
 		if err != nil {
 			s.logger.Errorf("[pruner][%s:%d] blob deletion: failed to complete batch %d: %v", blockHashStr, blockHeight, batchNum, err)
 			blobDeletionErrorsTotal.WithLabelValues("completion").Inc()
 			// Batch will be released when token expires - deletions will be retried
 			break
+		}
+		for _, id := range terminalIDs {
+			delete(triedThisPass, id)
+		}
+
+		for storeType, dropped := range droppedMissing {
+			blobDeletionNotFoundTotal.WithLabelValues(storeType.String()).Add(float64(dropped))
 		}
 
 		duration := time.Since(batchStartTime).Round(time.Second)
@@ -227,13 +286,6 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 		totalNotFound += notFoundCount
 		totalFail += failCount
 		totalHeld += heldCount
-
-		// A blockchain service that predates excludeStoreTypes hands held deletions straight back. Once a
-		// batch is nothing but those, stop: the next trigger tries again.
-		if alreadyHeld == len(deletions) {
-			s.logger.Warnf("[pruner][%s:%d] blob deletion: blockchain service returned only deletions for held store types %v, stopping this pass", blockHashStr, blockHeight, excluded)
-			break
-		}
 	}
 
 	// Log overall summary if we processed multiple batches
@@ -245,7 +297,7 @@ func (s *Server) processBlobDeletionsAtHeight(blockHeight uint32, blockHash chai
 
 	// Notify observer if registered (for testing)
 	if s.blobDeletionObserver != nil {
-		s.blobDeletionObserver.OnBlobDeletionComplete(blockHeight, totalDeleted+totalNotFound, totalFail)
+		s.blobDeletionObserver.OnBlobDeletionComplete(blockHeight, totalDeleted, totalFail)
 	}
 }
 

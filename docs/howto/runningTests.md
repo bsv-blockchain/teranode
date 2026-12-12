@@ -12,7 +12,7 @@ Each `make` target belongs to one test level. The levels are:
 | Level | Target or command | What it runs |
 |---|---|---|
 | Unit | `make test` | Every package except `./test/`, with `-race` and coverage. This also replays the committed seed corpus of each fuzz target. |
-| Unit | `make test-heavy` | The `TestSortedHashSet_` tests in `services/blockassembly/subtreeprocessor`, without `-race`. |
+| Unit | `make test-heavy` | The tests too slow for `make test` under `-race` and coverage, with `TERANODE_HEAVY_TESTS=1` and without `-race`, in `services/blockassembly/subtreeprocessor` and `services/subtreevalidation`. They are selected by name in the Makefile: the `TestSortedHashSet_` tests, the large-queue, disk tx map throughput and subtree size timing tests, and the reorg fast path differentials (`TestReorgDifferential_FastPath...`), which run their disk-map, full lane-position and extra random-fork cases only here. |
 | Unit | `make fuzz` | Fuzzes each target in `FUZZ_TARGETS` for `FUZZTIME`. |
 | Integration | `make longtest` | `TestLegacyHistoricalTestnetSync` (`longtest` build tag), `make test-heavy`, and `test/longtest/`. |
 | System | `make smoketest` | `test/e2e/daemon/ready/` with in-process daemons, except the tests in its `-skip` list. That list holds the tests that `make prunertest` and `make legacy-sync` run, and two other tests. |
@@ -38,8 +38,8 @@ Gaps in the programme:
 | When | Workflow | Suites |
 |---|---|---|
 | Every pull request | `teranode_pr_tests.yaml` | `golangci-lint`, `make test`, `make test-heavy`, and the `stores/utxo/aerospike` tests against an Aerospike server with native operations |
-| Every pull request that changes files outside `docs/` | `teranode_pr_smoketests.yaml` | `make smoketest` (3 shards), `make prunertest`, `make legacy-sync`, `make chainintegrity`, and `make sequentialtest-shard` (7 shards) |
-| Every pull request that changes `fuzz.yaml` or the `Makefile` | `fuzz.yaml` | Each fuzz target for 20 seconds |
+| Every pull request that changes files outside `docs/` | `teranode_pr_smoketests.yaml` | `make smoketest` (3 shards), `make prunertest`, `make legacy-sync`, `make chainintegrity`, and `make sequentialtest-shard` (5 shards, split by the measured times in `test/sequentialtest/durations.tsv`). `make prunertest` and `make chainintegrity` share one job. |
+| Every pull request that changes `fuzz.yaml` or the `Makefile` | `fuzz.yaml` | Each fuzz target for 20 seconds: one job per target when `fuzz.yaml` changes, otherwise `make fuzz` in one job |
 | Every push to `main`, `staging` or `release/*`, and every `v*` tag | `teranode_main_build.yaml`, which calls `teranode_main_tests.yaml` | `make test`, `make smoketest` and `make prunertest` |
 | Every day at 02:00 UTC | `nightly_tests.yaml` | A three-node chain-integrity run, the `test/e2e/daemon/ready/` tests, the chaos scenarios, and `make soaktest` for two hours |
 | Every day at 04:00 UTC | `fuzz.yaml` | Each fuzz target for 5 minutes |

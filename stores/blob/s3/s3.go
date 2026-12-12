@@ -277,7 +277,11 @@ func (g *S3) SetFromReader(ctx context.Context, key []byte, fileType fileformat.
 	// Create a new buffer to hold header + content + footer
 	var buf bytes.Buffer
 
-	header := fileformat.NewHeader(fileType)
+	header, err := fileformat.NewHeaderVersion(fileType, merged.FormatVersion)
+	if err != nil {
+		return errors.NewStorageError("[S3][SetFromReader] no header for this format version", err)
+	}
+
 	if err := header.Write(&buf); err != nil {
 		return errors.NewStorageError("[S3][SetFromReader] failed to write header", err)
 	}
@@ -300,6 +304,9 @@ func (g *S3) SetFromReader(ctx context.Context, key []byte, fileType fileformat.
 	if err := g.client.Upload(ctx, uploadInput); err != nil {
 		return errors.NewStorageError("[S3] [%s/%s] failed to set data from reader", g.bucket, aws.ToString(objectKey), err)
 	}
+
+	// Drop any copy Set or Get cached of an overwritten object, so a later Get reads the new bytes.
+	cache.Delete(*objectKey)
 
 	return nil
 }
@@ -328,7 +335,10 @@ func (g *S3) Set(ctx context.Context, key []byte, fileType fileformat.FileType, 
 	// Prepare the full content with header and footer
 	var content []byte
 
-	header := fileformat.NewHeader(fileType)
+	header, err := fileformat.NewHeaderVersion(fileType, merged.FormatVersion)
+	if err != nil {
+		return errors.NewStorageError("[S3][Set] no header for this format version", err)
+	}
 
 	content = append(content, header.Bytes()...)
 
@@ -355,12 +365,13 @@ func (g *S3) Set(ctx context.Context, key []byte, fileType fileformat.FileType, 
 // only the block persister promotes blobs to S3 with DAH=0 (permanent). Blobs in S3
 // are never scheduled for automatic deletion by block height.
 // A non-zero DAH is logged as a warning to surface accidental attempts to apply finite
-// retention to S3, which would otherwise be silently ignored.
+// retention to S3, which would otherwise be silently ignored. An extension is not: it asks
+// only to keep the blob, which S3 does anyway.
 func (g *S3) SetDAH(ctx context.Context, key []byte, fileType fileformat.FileType, dah uint32, opts ...options.FileOption) error {
 	_, _, endSpan := tracing.Tracer("s3").Start(ctx, "s3:SetDAH")
 	defer endSpan()
 
-	if dah != 0 {
+	if dah != 0 && !options.NewFileOptions(opts...).ExtendOnly {
 		g.logger.Warnf("[S3][SetDAH] non-zero DAH (%d) requested for key=%x — S3 is permanent storage, DAH is not applied", dah, key)
 	}
 

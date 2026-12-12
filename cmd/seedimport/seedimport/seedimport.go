@@ -143,15 +143,17 @@ func LoadTrustedKeys(compiledIn []string, flagHex string) ([][]byte, error) {
 
 	out := make([][]byte, 0, len(hexKeys))
 
-	for _, h := range hexKeys {
+	// Errors name the key by position, never by value: an operator who pastes the
+	// wrong key material into --authority-pubkey must not see it echoed into logs.
+	for i, h := range hexKeys {
 		raw, err := hex.DecodeString(h)
 		if err != nil {
-			return nil, errors.NewProcessingError("invalid authority pubkey hex %q", h, err)
+			return nil, errors.NewProcessingError("invalid authority pubkey hex (key %d of %d)", i+1, len(hexKeys), err)
 		}
 
 		pub, err := bec.ParsePubKey(raw)
 		if err != nil {
-			return nil, errors.NewProcessingError("invalid authority pubkey %q", h, err)
+			return nil, errors.NewProcessingError("invalid authority pubkey (key %d of %d)", i+1, len(hexKeys), err)
 		}
 
 		// Normalize to the 33-byte compressed form. The checkpoint embeds the

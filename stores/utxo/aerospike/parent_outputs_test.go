@@ -7,6 +7,7 @@ import (
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
@@ -16,11 +17,44 @@ import (
 )
 
 func TestParentOutputsForValidation(t *testing.T) {
+	t.Parallel()
+
 	logger := ulogger.NewErrorTestLogger(t)
 	tSettings := test.CreateBaseTestSettings(t)
 
-	_, store, _, deferFn := initAerospike(t, tSettings, logger)
+	_, store, ctx, deferFn := initAerospike(t, tSettings, logger)
 	t.Cleanup(deferFn)
+
+	t.Run("decorating past an inline parent's last output is invalid", func(t *testing.T) {
+		parent := bt.NewTx()
+		require.NoError(t, parent.FromUTXOs(&bt.UTXO{
+			TxIDHash:      tests.Tx.TxIDChainHash(),
+			Vout:          7,
+			LockingScript: tests.Tx.Inputs[0].PreviousTxScript,
+			Satoshis:      tests.Tx.Inputs[0].PreviousTxSatoshis,
+		}))
+		parent.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{0x00})
+
+		for i := 0; i < 3; i++ {
+			require.NoError(t, parent.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", uint64(2000+i)))
+		}
+
+		_, err := store.Create(ctx, parent, 0)
+		require.NoError(t, err)
+
+		input := func(vout uint32) *bt.Input {
+			in := &bt.Input{PreviousTxOutIndex: vout, SequenceNumber: 0xffffffff, UnlockingScript: bscript.NewFromBytes([]byte{0x00})}
+			require.NoError(t, in.PreviousTxIDAdd(parent.TxIDChainHash()))
+
+			return in
+		}
+
+		// One item for both inputs: the valid one is still decorated, the one past the end refused.
+		child := &bt.Tx{Inputs: []*bt.Input{input(0), input(uint32(len(parent.Outputs)))}}
+		err = store.PreviousOutputsDecorate(ctx, child)
+		require.True(t, errors.Is(err, errors.ErrTxInvalid), "spending past the end is invalid: %v", err)
+		require.Equal(t, parent.Outputs[0].Satoshis, child.Inputs[0].PreviousTxSatoshis)
+	})
 
 	t.Run("contract", func(t *testing.T) {
 		tests.ParentOutputsForValidation(t, store)
@@ -34,6 +68,8 @@ func TestParentOutputsForValidation(t *testing.T) {
 // External parents are reconstructed from the blob store; the answer must match
 // the transaction's own outputs, and an index past the end is NoSuchIndex.
 func TestParentOutputsForValidationExternalParent(t *testing.T) {
+	t.Parallel()
+
 	logger := ulogger.NewErrorTestLogger(t)
 	tSettings := test.CreateBaseTestSettings(t)
 
@@ -72,10 +108,28 @@ func TestParentOutputsForValidationExternalParent(t *testing.T) {
 	require.Equal(t, []byte(*parent.Outputs[last].LockingScript), []byte(*answers[0].LockingScript))
 
 	require.Equal(t, utxo.ParentOutputNoSuchIndex, answers[1].Status)
+
+	// Block validation's decorator reads the parent through the same batch.
+	spending := func(vout uint32) *bt.Tx {
+		input := &bt.Input{PreviousTxOutIndex: vout, SequenceNumber: 0xffffffff, UnlockingScript: bscript.NewFromBytes([]byte{0x00})}
+		require.NoError(t, input.PreviousTxIDAdd(parent.TxIDChainHash()))
+
+		return &bt.Tx{Inputs: []*bt.Input{input}}
+	}
+
+	child := spending(last)
+	require.NoError(t, store.BatchPreviousOutputsDecorate(ctx, []*bt.Tx{child}))
+	require.Equal(t, parent.Outputs[last].Satoshis, child.Inputs[0].PreviousTxSatoshis)
+	require.Equal(t, []byte(*parent.Outputs[last].LockingScript), []byte(*child.Inputs[0].PreviousTxScript))
+
+	err = store.BatchPreviousOutputsDecorate(ctx, []*bt.Tx{spending(last + 1)})
+	require.True(t, errors.Is(err, errors.ErrTxInvalid), "spending past the end is invalid: %v", err)
 }
 
 // A cancelled context fails the whole call rather than answering any slot.
 func TestParentOutputsForValidationCancelled(t *testing.T) {
+	t.Parallel()
+
 	logger := ulogger.NewErrorTestLogger(t)
 	tSettings := test.CreateBaseTestSettings(t)
 
@@ -99,6 +153,8 @@ func TestParentOutputsForValidationCancelled(t *testing.T) {
 // scope note in getExternalTransaction); this pins it rather than hides it. The
 // outputs the bin still holds answer as before.
 func TestParentOutputsForValidationTruncatedInlineOutputsBin(t *testing.T) {
+	t.Parallel()
+
 	logger := ulogger.NewErrorTestLogger(t)
 	tSettings := test.CreateBaseTestSettings(t)
 

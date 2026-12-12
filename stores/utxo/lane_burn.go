@@ -59,6 +59,11 @@ const (
 	// positions already taken were never used.
 	LaneBurnTakeFailed = "take_failed"
 
+	// LaneBurnAdopted: the transaction's spends found the first input's slot naming it at another
+	// validator's position, so the create carried that one (AdoptedLanePosition). The proposed
+	// position may sit in a slot until the rewrite lands, so it is never returned.
+	LaneBurnAdopted = "adopted"
+
 	// LaneBurnError: any other failed create. One exception: a conflicting create on SQL with the
 	// create batcher off whose conflict-link write fails with an error that is not a lock error is
 	// counted here, though its record committed carrying the position (see LaneBurnExists).

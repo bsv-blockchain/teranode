@@ -2,15 +2,21 @@ package subtreevalidation
 
 import (
 	"context"
+	"net/url"
+	"strings"
 	"sync"
 	"testing"
 
+	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/bscript"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
+	utxosql "github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/stretchr/testify/require"
 )
 
@@ -160,4 +166,78 @@ func TestProcessTxMetaUsingStore_UnwrappableCacheKeepsFullFields(t *testing.T) {
 	requested := store.requested(t)
 	require.Equal(t, TxMetaFieldsForDecorate, requested,
 		"a cache that cannot be bypassed must still get the full field set: %v", requested)
+}
+
+// Under strict lane input a record without a valid lane position fails processTxMetaUsingStore, on the
+// batched and the one-by-one path, read from a real SQL store; otherwise it is kept with position 0.
+// The store only returns the position when the read names it, so this fails if the read stops asking.
+func TestProcessTxMetaUsingStore_StrictLaneInput(t *testing.T) {
+	position := lane.Pack(8, 14)
+
+	for _, tc := range []struct {
+		name     string
+		strict   bool
+		position uint64
+		wantErr  bool
+		wantLane uint64
+	}{
+		{name: "strict, with a position", strict: true, position: position, wantLane: position},
+		{name: "strict, without a position", strict: true, wantErr: true},
+		{name: "shadow, with a position", position: position, wantLane: position},
+		{name: "shadow, without a position"},
+	} {
+		for _, batched := range []bool{true, false} {
+			path := "one by one"
+			if batched {
+				path = "batched"
+			}
+
+			name := tc.name + ", " + path
+
+			t.Run(name, func(t *testing.T) {
+				server := newFieldTestServer(nil)
+				server.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+				server.settings.UtxoStore.SetLaneConversionFinished(tc.strict)
+
+				storeURL, err := url.Parse("sqlitememory:///strictlaneinput_" + strings.NewReplacer(" ", "_", ",", "").Replace(name))
+				require.NoError(t, err)
+
+				store, err := utxosql.New(context.Background(), ulogger.TestLogger{}, server.settings, storeURL)
+				require.NoError(t, err)
+
+				t.Cleanup(func() { _ = store.Close(context.Background()) })
+
+				server.utxoStore = store
+
+				tx := bt.NewTx()
+				require.NoError(t, tx.From("4a5e1e4baab89f3a32518a88c31bc87f618f76673e2cc77ab2127b7afdeda33b", 0, "76a91476a04053bda0a88bda5177b86a15c3b29f55987388ac", 2_000))
+				tx.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{0x01, 0x01})
+				require.NoError(t, tx.AddP2PKHOutputFromAddress("1BgGZ9tcN4rm9KBzDn7KprQz87SZ26SAMH", 1_000))
+
+				var opts []utxo.CreateOption
+				if tc.position != lane.None {
+					opts = append(opts, utxo.WithLanePosition(tc.position))
+				}
+
+				_, err = store.Create(context.Background(), tx, 0, opts...)
+				require.NoError(t, err)
+
+				txMetaSlice := make([]metaSliceItem, 1)
+
+				missed, err := server.processTxMetaUsingStore(context.Background(), []chainhash.Hash{*tx.TxIDChainHash()}, txMetaSlice, map[uint32]bool{}, batched, false, false)
+
+				if tc.wantErr {
+					require.Error(t, err)
+					require.False(t, txMetaSlice[0].isSet)
+
+					return
+				}
+
+				require.NoError(t, err)
+				require.Equal(t, 0, missed)
+				require.True(t, txMetaSlice[0].isSet)
+				require.Equal(t, tc.wantLane, txMetaSlice[0].lanePosition)
+			})
+		}
+	}
 }

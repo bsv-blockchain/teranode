@@ -39,11 +39,29 @@ func TestS3_SetAndGet(t *testing.T) {
 	ctx := context.Background()
 
 	tests := []struct {
-		name    string
-		key     []byte
-		value   []byte
-		wantErr bool
+		name      string
+		key       []byte
+		value     []byte
+		fileType  fileformat.FileType // FileTypeTesting when empty
+		opts      []options.FileOption
+		wantMagic string // the testing file magic when empty
+		wantErr   bool
 	}{
+		{
+			name:      "format version 2",
+			key:       []byte("v2-key"),
+			value:     []byte("v2-value"),
+			fileType:  fileformat.FileTypeTx,
+			opts:      []options.FileOption{options.WithFormatVersion(fileformat.FormatVersion2)},
+			wantMagic: "T-2.0   ",
+		},
+		{
+			name:    "a format version the file type does not have",
+			key:     []byte("no-v2-key"),
+			value:   []byte("value"),
+			opts:    []options.FileOption{options.WithFormatVersion(fileformat.FormatVersion2)},
+			wantErr: true,
+		},
 		{
 			name:    "basic set and get",
 			key:     []byte("test-key"),
@@ -66,35 +84,43 @@ func TestS3_SetAndGet(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			var opts []options.FileOption
+			opts, fileType, wantMagic := tt.opts, tt.fileType, tt.wantMagic
+			if fileType == "" {
+				fileType = fileformat.FileTypeTesting
+			}
+
+			if wantMagic == "" {
+				magicBytes := fileformat.FileTypeTesting.ToMagicBytes()
+				wantMagic = string(magicBytes[:])
+			}
+
+			objectKeyPtr, err := s3Store.getObjectKey(tt.key, fileType, options.MergeOptions(s3Store.options, opts))
+			require.NoError(t, err)
+
+			objectKey := aws.ToString(objectKeyPtr)
 
 			// Test Set
-			err := s3Store.Set(ctx, tt.key, fileformat.FileTypeTesting, tt.value, opts...)
+			err = s3Store.Set(ctx, tt.key, fileType, tt.value, opts...)
 			if tt.wantErr {
-				assert.Error(t, err)
+				require.Error(t, err)
+				require.NotContains(t, mock.store, objectKey, "nothing is uploaded")
+
 				return
 			}
 
 			require.NoError(t, err)
 
 			// Verify raw data in mock includes headers and footers
-			objectKeyPtr, err := s3Store.getObjectKey(tt.key, fileformat.FileTypeTesting, options.MergeOptions(s3Store.options, opts))
-			require.NoError(t, err)
-
-			objectKey := aws.ToString(objectKeyPtr)
-
 			rawData := mock.store[objectKey]
-			magicBytes := fileformat.FileTypeTesting.ToMagicBytes()
-
-			assert.True(t, bytes.HasPrefix(rawData, magicBytes[:]), "Raw data should start with header")
+			require.True(t, bytes.HasPrefix(rawData, []byte(wantMagic)), "Raw data should start with header")
 
 			// Test Get - should return data without headers/footers
-			got, err := s3Store.Get(ctx, tt.key, fileformat.FileTypeTesting, opts...)
+			got, err := s3Store.Get(ctx, tt.key, fileType, opts...)
 			require.NoError(t, err)
 			assert.Equal(t, tt.value, got)
 
 			// Test GetIoReader - should return data without headers/footers
-			reader, err := s3Store.GetIoReader(ctx, tt.key, fileformat.FileTypeTesting, opts...)
+			reader, err := s3Store.GetIoReader(ctx, tt.key, fileType, opts...)
 			require.NoError(t, err)
 
 			gotBytes, err := io.ReadAll(reader)
@@ -113,11 +139,30 @@ func TestS3_SetFromReader(t *testing.T) {
 	ctx := context.Background()
 
 	tests := []struct {
-		name    string
-		key     []byte
-		value   []byte
-		wantErr bool
+		name      string
+		key       []byte
+		before    []byte // set and cached first, then overwritten
+		value     []byte
+		fileType  fileformat.FileType // FileTypeTesting when empty
+		opts      []options.FileOption
+		wantMagic string // the testing file magic when empty
+		wantErr   bool
 	}{
+		{
+			name:      "format version 2",
+			key:       []byte("v2-key"),
+			value:     []byte("v2-value"),
+			fileType:  fileformat.FileTypeTx,
+			opts:      []options.FileOption{options.WithFormatVersion(fileformat.FormatVersion2)},
+			wantMagic: "T-2.0   ",
+		},
+		{
+			name:    "a format version the file type does not have",
+			key:     []byte("no-v2-key"),
+			value:   []byte("value"),
+			opts:    []options.FileOption{options.WithFormatVersion(fileformat.FormatVersion2)},
+			wantErr: true,
+		},
 		{
 			name:    "basic set from reader",
 			key:     []byte("test-key"),
@@ -130,34 +175,54 @@ func TestS3_SetFromReader(t *testing.T) {
 			value:   []byte("test-value-2"),
 			wantErr: false,
 		},
+		{
+			name:   "overwrite of a cached value",
+			key:    []byte("test-key-3"),
+			before: []byte("old-value"),
+			value:  []byte("new-value"),
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			var opts []options.FileOption
+			opts, fileType, wantMagic := tt.opts, tt.fileType, tt.wantMagic
+			if fileType == "" {
+				fileType = fileformat.FileTypeTesting
+			}
+
+			if wantMagic == "" {
+				magicBytes := fileformat.FileTypeTesting.ToMagicBytes()
+				wantMagic = string(magicBytes[:])
+			}
+
+			if tt.before != nil {
+				opts = append(opts, options.WithAllowOverwrite(true))
+				require.NoError(t, s3Store.Set(ctx, tt.key, fileType, tt.before, opts...))
+			}
+
+			objectKeyPtr, err := s3Store.getObjectKey(tt.key, fileType, options.MergeOptions(s3Store.options, opts))
+			require.NoError(t, err)
+
+			objectKey := aws.ToString(objectKeyPtr)
 
 			reader := io.NopCloser(bytes.NewReader(tt.value))
 
-			err := s3Store.SetFromReader(ctx, tt.key, fileformat.FileTypeTesting, reader, opts...)
+			err = s3Store.SetFromReader(ctx, tt.key, fileType, reader, opts...)
 			if tt.wantErr {
-				assert.Error(t, err)
+				require.Error(t, err)
+				require.NotContains(t, mock.store, objectKey, "nothing is uploaded")
+
 				return
 			}
 
 			require.NoError(t, err)
 
 			// Verify raw data in mock includes headers and footers
-			objectKeyPtr, err := s3Store.getObjectKey(tt.key, fileformat.FileTypeTesting, options.MergeOptions(s3Store.options, opts))
-			require.NoError(t, err)
-
-			objectKey := aws.ToString(objectKeyPtr)
-
 			rawData := mock.store[objectKey]
-			magicBytes := fileformat.FileTypeTesting.ToMagicBytes()
-			assert.True(t, bytes.HasPrefix(rawData, magicBytes[:]), "Raw data should start with header")
+			require.True(t, bytes.HasPrefix(rawData, []byte(wantMagic)), "Raw data should start with header")
 
 			// Verify content - should return data without headers/footers
-			got, err := s3Store.Get(ctx, tt.key, fileformat.FileTypeTesting, opts...)
+			got, err := s3Store.Get(ctx, tt.key, fileType, opts...)
 			require.NoError(t, err)
 			assert.Equal(t, tt.value, got)
 		})
@@ -345,7 +410,28 @@ func TestS3_TTL(t *testing.T) {
 
 		// DAH verification now done via pruner service in e2e tests
 	})
+
+	// An extension asks only to keep the blob, which S3 does anyway, so it is not warned about.
+	t.Run("an extension is not warned about", func(t *testing.T) {
+		logger := &warnCountingLogger{}
+		s3Store.logger = logger
+
+		require.NoError(t, s3Store.SetDAH(ctx, key, fileformat.FileTypeTesting, 600, options.WithExtendOnly()))
+		require.Zero(t, logger.warnings)
+
+		require.NoError(t, s3Store.SetDAH(ctx, key, fileformat.FileTypeTesting, 600))
+		require.Equal(t, 1, logger.warnings, "a plain non-zero DAH is still warned about")
+	})
 }
+
+// warnCountingLogger counts the warnings logged through it.
+type warnCountingLogger struct {
+	ulogger.TestLogger
+
+	warnings int
+}
+
+func (l *warnCountingLogger) Warnf(string, ...interface{}) { l.warnings++ }
 
 func TestS3_GetCacheMiss(t *testing.T) {
 	s3Store, mock := setupTestS3(t)

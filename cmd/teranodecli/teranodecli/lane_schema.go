@@ -20,10 +20,13 @@ it fills no existing row. It opens the store as the node does first, and that st
 store's base schema and its metadata rows on a new database. Start the node's processes afterwards so
 each sees the same schema. The blockchain store's lane tables are not this command's: every start of
 the blockchain service creates them when its database role may CREATE. A role without CREATE needs
-the database owner to create the lane tables and the lane_map_lane_last index first, then grant
-SELECT and INSERT on the six map and conversion tables (lane_map, lane_floor, lane_gap and the
-three lane_conversion tables), and SELECT, INSERT and UPDATE on lane_lease and SELECT and INSERT on
-lane_handout and lane_close, which lease open, renewal, release and the stale-lease sweep write.`
+the database owner to create the lane tables and the lane_map_lane_last and lane_floor_anchor indexes first, then grant
+SELECT and INSERT on the five map and conversion tables (lane_map, lane_gap and the three
+lane_conversion tables), SELECT, INSERT and DELETE on lane_floor, which the floor writer and a late
+map-row insert delete from, SELECT, INSERT and UPDATE on lane_lease, SELECT and INSERT on
+lane_close, and SELECT, INSERT and DELETE on lane_handout, which lease open, renewal, release and the
+stale-lease sweep write. Without DELETE on lane_handout a lease open cannot continue a lane its
+previous lease released, so each restart starts the lane above its newest grant and leaves a gap.`
 
 // laneSchemaExecute opens the configured UTXO store and installs its lane columns.
 func laneSchemaExecute(logger ulogger.Logger, tSettings *settings.Settings, out io.Writer) func(args []string) error {

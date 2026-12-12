@@ -420,6 +420,18 @@ func TestProcessTxMetaUsingCache_LargeMixedSubtree(t *testing.T) {
 
 	populateCache(t, cache, cached)
 
+	// The lock-free cache drops an entry whose index set and 16-bit fingerprint match a later key's,
+	// about one run in 200 at this size, so the slots expected to hit are the entries it still holds.
+	held := make(map[chainhash.Hash]bool, len(cached))
+
+	for _, hash := range cached {
+		if _, ok := cache.GetMetaCached(context.Background(), hash); ok {
+			held[hash] = true
+		}
+	}
+
+	require.GreaterOrEqual(t, len(held), len(cached)-len(cached)/1000, "the cache must hold nearly every entry")
+
 	txMetaSlice := make([]metaSliceItem, n)
 	for i := 5; i < n; i += 7 {
 		txMetaSlice[i] = metaSliceItem{isSet: true, fee: 9}
@@ -438,7 +450,7 @@ func TestProcessTxMetaUsingCache_LargeMixedSubtree(t *testing.T) {
 			require.False(t, txMetaSlice[i].isSet, "coinbase placeholder is never looked up")
 		case prefilled:
 			require.Equal(t, uint64(9), txMetaSlice[i].fee, "slot %d was prefilled and must be left alone", i)
-		case i%3 != 0:
+		case held[txHashes[i]]:
 			require.True(t, txMetaSlice[i].isSet, "slot %d is cached", i)
 			require.Equal(t, uint64(100), txMetaSlice[i].fee, "slot %d", i)
 		default:

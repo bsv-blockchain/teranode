@@ -3,13 +3,11 @@ package blockvalidation
 import (
 	"context"
 	"net/url"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
-	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	bec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
@@ -18,19 +16,22 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	testutil "github.com/bsv-blockchain/teranode/util/test"
+	"github.com/bsv-blockchain/teranode/util/test/fault"
 	"github.com/stretchr/testify/require"
 )
 
-// newCommitBlockHarness builds the minimal in-memory harness for TestCommitBlock_AddsBlockAndSetsExists.
+// newCommitBlockHarness builds the minimal in-memory harness for the commitBlock tests.
 //
 // It creates:
 //   - a sqlitememory blockchain store (genesis auto-inserted)
 //   - a LocalClient wrapping that store (provides real GetBlockExists/GetBlockIsMined)
-//   - a BlockValidation wired to the LocalClient
+//   - a BlockValidation wired to the LocalClient, or to wrap(LocalClient) when wrap is given
 //   - a mined block chained from genesis with a valid proof-of-work and block.ID pre-assigned
 //
-// The block has no subtrees so unlockSubtreeTransactionsIfNeeded is a no-op.
-func newCommitBlockHarness(t *testing.T) (*BlockValidation, *model.Block, context.Context) {
+// NewBlockValidation starts loops that read blockchainClient, so a wrapper goes in here, never
+// by assigning the field afterwards. The block has no subtrees so unlockSubtreeTransactionsIfNeeded
+// is a no-op.
+func newCommitBlockHarness(t *testing.T, wrap ...func(blockchain.ClientI) blockchain.ClientI) (*BlockValidation, *model.Block, context.Context) {
 	t.Helper()
 	initPrometheusMetrics()
 
@@ -51,7 +52,12 @@ func newCommitBlockHarness(t *testing.T) (*BlockValidation, *model.Block, contex
 	subtreeStore := blobmemory.New()
 	mockUTXO := &utxo.MockUtxostore{}
 
-	bv := NewBlockValidation(ctx, logger, tSettings, blockchainClient, subtreeStore, nil, mockUTXO, nil, nil)
+	var bvClient blockchain.ClientI = blockchainClient
+	for _, w := range wrap {
+		bvClient = w(bvClient)
+	}
+
+	bv := NewBlockValidation(ctx, logger, tSettings, bvClient, subtreeStore, nil, mockUTXO, nil, nil)
 
 	// Build a coinbase paying block-1 subsidy; the private key / address are
 	// throwaway since we never validate scripts here.
@@ -139,34 +145,22 @@ func TestCommitBlock_AddsBlockAndSetsExists(t *testing.T) {
 	require.True(t, mined, "commitBlock must AddBlock with MinedSet=true")
 }
 
-// countingSubtreesSetClient is the real local client with SetBlockSubtreesSet counted. Every
-// other call goes straight to the sqlitememory store, so the block row read back below is the
-// store's own answer, not a mock's.
-type countingSubtreesSetClient struct {
-	blockchain.ClientI
-	subtreesSetCalls atomic.Int32
-}
-
-func (c *countingSubtreesSetClient) SetBlockSubtreesSet(ctx context.Context, blockHash *chainhash.Hash) error {
-	c.subtreesSetCalls.Add(1)
-
-	return c.ClientI.SetBlockSubtreesSet(ctx, blockHash)
-}
-
 // TestCommitBlock_WritesSubtreesSetOnceAtInsert pins that the quick commit sets subtrees_set
 // through AddBlock alone. The insert already writes the column, so a second SetBlockSubtreesSet
 // call would re-UPDATE a row that is already true, commit on its own, clear the blockchain
 // response cache and notify every subscriber, all inside the one stage every block passes
 // through in order: 2.6 ms a block measured on a mainnet sync.
 func TestCommitBlock_WritesSubtreesSetOnceAtInsert(t *testing.T) {
-	u, block, ctx := newCommitBlockHarness(t)
-
-	counting := &countingSubtreesSetClient{ClientI: u.blockchainClient}
-	u.blockchainClient = counting
+	// The real local client with every call logged. Every call goes straight to the sqlitememory
+	// store, so the block row read back below is the store's own answer, not a mock's.
+	calls := fault.NewPlan()
+	u, block, ctx := newCommitBlockHarness(t, func(c blockchain.ClientI) blockchain.ClientI {
+		return fault.NewBlockchainClient(c, calls)
+	})
 
 	require.NoError(t, u.commitBlock(ctx, block, "test-peer", "commitBlock"))
 
-	require.Equal(t, int32(0), counting.subtreesSetCalls.Load(), "the quick commit must not send SetBlockSubtreesSet")
+	require.Zero(t, calls.Count("SetBlockSubtreesSet"), "the quick commit must not send SetBlockSubtreesSet")
 
 	_, meta, err := u.blockchainClient.GetBlockHeader(ctx, block.Hash())
 	require.NoError(t, err)

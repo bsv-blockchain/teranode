@@ -295,21 +295,45 @@ func TestIsPeerFetchFailure_LocalCorruptBlobIsNotAPeerFailure(t *testing.T) {
 	require.False(t, isPeerFetchFailure(errors.NewBlockInvalidError("bad block")))
 }
 
-// TestFinishProcessedBlock_LocalCorruptBlobIsNotRequeued pins the worker end of the retry
-// decision: a block that failed on a corrupt local blob is not put back on the queue, while a
-// network failure is.
-func TestFinishProcessedBlock_LocalCorruptBlobIsNotRequeued(t *testing.T) {
+// TestFinishProcessedBlock_RequeuesOnlyRetryableFailures pins the worker end of the retry
+// decision: a corrupt local blob is dropped, a network failure or a withheld (transient
+// incomplete) verdict is requeued after the fetch delay, and none is requeued past MaxRetries.
+func TestFinishProcessedBlock_RequeuesOnlyRetryableFailures(t *testing.T) {
 	initPrometheusMetrics()
 
-	server := newRetryTestServer(t, 3)
-	server.forkManager = NewForkManager(ulogger.TestLogger{}, server.settings)
-	server.processBlockNotify = ttlcache.New[chainhash.Hash, bool]()
+	transient := errors.NewServiceError("failed block validation BlockFound", errors.NewBlockIncompleteTransientError("block assembly may have removed the parent"))
+	require.True(t, errors.IsTransientBlockIncomplete(transient), "precondition: the worker receives the wrapped transient result")
 
-	corrupt := &chainhash.Hash{0xc1}
-	server.finishProcessedBlock(0, processBlockFound{hash: corrupt}, localCorruptSubtreeError(t, corruptSubtreeContents[0].contents))
-	require.False(t, server.blockPriorityQueue.Contains(*corrupt), "a corrupt local blob must not be requeued")
+	tests := []struct {
+		name          string
+		err           error
+		priorAttempts int
+		wantQueued    bool
+	}{
+		{name: "corrupt local blob", err: localCorruptSubtreeError(t, corruptSubtreeContents[0].contents)},
+		{name: "network failure", err: errors.NewNetworkError("connection reset"), wantQueued: true},
+		{name: "withheld verdict", err: transient, wantQueued: true},
+		{name: "withheld verdict past MaxRetries", err: transient, priorAttempts: 1},
+	}
 
-	network := &chainhash.Hash{0xc2}
-	server.finishProcessedBlock(0, processBlockFound{hash: network}, errors.NewNetworkError("connection reset"))
-	require.True(t, server.blockPriorityQueue.Contains(*network), "control: a network failure is requeued")
+	for i, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			server := newRetryTestServer(t, 1)
+			server.forkManager = NewForkManager(ulogger.TestLogger{}, server.settings)
+			server.processBlockNotify = ttlcache.New[chainhash.Hash, bool]()
+
+			hash := &chainhash.Hash{0xc1 + byte(i)}
+			if tc.priorAttempts > 0 {
+				server.blockRetryAttempts.Set(*hash, tc.priorAttempts, ttlcache.DefaultTTL)
+			}
+
+			server.finishProcessedBlock(0, processBlockFound{hash: hash, baseURL: "http://peer", priority: PriorityNearFork}, tc.err)
+			require.Equal(t, tc.wantQueued, server.blockPriorityQueue.Contains(*hash))
+
+			if tc.wantQueued {
+				item := server.blockPriorityQueue.hashIndex[*hash]
+				require.WithinDuration(t, item.lastRetryTime.Add(blockFetchRetryDelay), item.notBefore, time.Second)
+			}
+		})
+	}
 }

@@ -222,6 +222,17 @@ func (s *Server) prunerProcessor(ctx context.Context) {
 				s.logger.Debugf("[pruner][%s:%d] notified stamp worker", blockHashStr, blockHeight)
 			}
 
+			// And the lane floor worker, the same way. Its walk can be long, a first run walks to
+			// genesis, so it runs beside the pruning phases and never in front of them.
+			if s.laneFloorsOn() {
+				select {
+				case <-s.laneFloorNotify:
+				default:
+				}
+				s.laneFloorNotify <- sig
+				s.logger.Debugf("[pruner][%s:%d] notified lane floor worker", blockHashStr, blockHeight)
+			}
+
 			prunerActive.Set(1)
 
 			switch s.runPrunePhases(ctx, blockHeight, blockHashStr) {
@@ -392,12 +403,14 @@ func (s *Server) runPrunePhases(ctx context.Context, blockHeight uint32, blockHa
 	if s.prunerService != nil {
 		startTime := time.Now()
 		recordsProcessed, err := s.prunerService.Prune(ctx, blockHeight, blockHashStr)
+		// A failed prune can still have deleted records before the error, so they are counted either way.
+		prunerDeletingChildren.Add(float64(recordsProcessed))
+
 		if err != nil {
 			s.logger.Errorf("[pruner][%s:%d] phase 2: DAH pruner failed: %v", blockHashStr, blockHeight, err)
 			prunerErrors.WithLabelValues("dah_pruner").Inc()
 		} else {
 			prunerDuration.WithLabelValues("dah_pruner").Observe(time.Since(startTime).Seconds())
-			prunerDeletingChildren.Add(float64(recordsProcessed))
 		}
 	}
 

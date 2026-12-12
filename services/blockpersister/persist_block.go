@@ -185,6 +185,11 @@ func (u *Server) persistBlock(ctx context.Context, hash *chainhash.Hash, blockBy
 		}
 	}
 
+	// The proof file after every subtree file, before the block file, which ends the block's retries.
+	if err = u.promoteLaneProofFile(ctx, hash); err != nil {
+		return err
+	}
+
 	// Finalise the utxo files before writing the block file, so the block file exists only for a
 	// block whose utxo files are complete.
 	if utxoDiff != nil {

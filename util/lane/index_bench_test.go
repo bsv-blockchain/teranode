@@ -1,9 +1,11 @@
 package lane
 
 import (
+	"context"
 	"math/rand/v2"
 	"runtime"
 	"testing"
+	"time"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"github.com/stretchr/testify/require"
@@ -18,6 +20,9 @@ import (
 const (
 	benchLanes  = 17
 	benchBlocks = 288
+	// benchBudget is utxostore_laneReaderHoleBudget's default: every benchmark but the over-budget
+	// one runs under it, as a reader does.
+	benchBudget = 256 << 20
 )
 
 // benchIndex holds a built index and the lookups to time.
@@ -29,14 +34,30 @@ type benchIndex struct {
 	// The Go heap the index holds is reported in heapUnit, divided by heapDivisor.
 	heapUnit    string
 	heapDivisor float64
+	// over is the index's budget; its reads are reported per lookup. store is what it reads, kept out
+	// of the heap the index holds.
+	over  *Overflow
+	store benchRows
 }
+
+// benchRows is the store a benchmark index reads spilled rows back from.
+type benchRows map[uint32][]MapRow
+
+func (s benchRows) read(_ context.Context, blockID uint32) ([]MapRow, error) { return s[blockID], nil }
 
 // buildBenchIndex loads benchBlocks blocks whose rows per lane come from takes(lane, block), and
 // reports the heap the index holds.
 func buildBenchIndex(b *testing.B, takes func(laneNum uint8, block uint32) *roaring64.Bitmap, sample func(laneNum uint8) []uint64) *benchIndex {
+	return buildBenchIndexUnder(b, benchBudget, takes, sample)
+}
+
+// buildBenchIndexUnder is buildBenchIndex with budget bytes of hole data.
+func buildBenchIndexUnder(b *testing.B, budget uint64, takes func(laneNum uint8, block uint32) *roaring64.Bitmap, sample func(laneNum uint8) []uint64) *benchIndex {
 	b.Helper()
 
-	idx := NewIndex(DefaultSettleDepth)
+	store := benchRows{}
+	over := NewOverflow(budget, store.read, time.Minute)
+	idx := NewIndexWithOverflow(DefaultSettleDepth, over)
 
 	for blk := uint32(1); blk <= benchBlocks; blk++ {
 		var rows []MapRow
@@ -52,6 +73,8 @@ func buildBenchIndex(b *testing.B, takes func(laneNum uint8, block uint32) *roar
 
 			rows = append(rows, r...)
 		}
+
+		store[blk] = rows
 
 		require.NoError(b, idx.AddBlock(IndexBlock{ID: blk, Height: blk, Hash: blockHash(blk), Parent: blockHash(blk - 1)}, rows))
 		require.NoError(b, idx.SetTip(blockHash(blk)))
@@ -87,13 +110,14 @@ func buildBenchIndex(b *testing.B, takes func(laneNum uint8, block uint32) *roar
 
 	n := float64(len(lookups))
 
-	return &benchIndex{idx: idx, lookups: lookups, heapUnit: "heap-MB", heapDivisor: 1, metrics: map[string]float64{
+	return &benchIndex{idx: idx, lookups: lookups, heapUnit: "heap-MB", heapDivisor: 1, over: over, store: store, metrics: map[string]float64{
 		"%row":     100 * byRow / n,
 		"%floor":   100 * byFloor / n,
 		"%miss":    100 * misses / n,
 		"index-MB": float64(stats.Bytes) / (1 << 20),
 		"rows":     float64(stats.Rows),
 		"listed":   float64(stats.Listed),
+		"spilled":  float64(stats.Spilled),
 	}}
 }
 
@@ -101,14 +125,18 @@ func (bi *benchIndex) run(b *testing.B) {
 	b.Helper()
 
 	v := bi.idx.Snapshot().Main()
-	mined := 0
+	mined, unread := 0, 0
 	i := 0
+	loads := bi.over.Stats().Loads
 
 	b.ResetTimer()
 
 	for b.Loop() {
-		if v.Lookup(bi.lookups[i]).Mined {
+		switch a := v.Lookup(bi.lookups[i]); {
+		case a.Mined:
 			mined++
+		case a.Via == ViaUnread:
+			unread++
 		}
 
 		i++
@@ -118,6 +146,9 @@ func (bi *benchIndex) run(b *testing.B) {
 	}
 
 	b.StopTimer()
+
+	b.ReportMetric(float64(bi.over.Stats().Loads-loads)/float64(b.N), "rows-read/op")
+	b.ReportMetric(100*float64(unread)/float64(b.N), "%unread")
 
 	for unit, value := range bi.metrics {
 		b.ReportMetric(value, unit)
@@ -129,11 +160,12 @@ func (bi *benchIndex) run(b *testing.B) {
 	var held, released runtime.MemStats
 	runtime.ReadMemStats(&held)
 
-	v, bi.idx = nil, nil
+	v, bi.idx, bi.over = nil, nil, nil
 
 	runtime.GC()
 	runtime.ReadMemStats(&released)
 	b.ReportMetric((float64(held.HeapAlloc)-float64(released.HeapAlloc))/(1<<20)/bi.heapDivisor, bi.heapUnit)
+	runtime.KeepAlive(bi.store)
 
 	if mined == 0 {
 		b.Fatal("no lookup found a mined position")
@@ -257,16 +289,18 @@ func BenchmarkIndexLookupDesignRate(b *testing.B) {
 // BenchmarkIndexLookupDesignRateScattered times a lookup in one design-rate backlog row per lane:
 // a block taking a random half of 53 million positions, one by one, the shape whose hole data the
 // design puts at 75 to 78 MB a block over 17 lanes. Only 4 such rows are built: 288 blocks of
-// them are the 22 GB case far past the reader memory mark, which the current reader would still
-// try to load (the design's bounded overflow read is not built), so this measures the lookup cost
-// and the heap per row, not two days.
+// them are the 22 GB case far past the reader memory mark, where the index spills past its budget
+// (BenchmarkIndexLookupOverBudget), so this measures the lookup cost and the heap per held row, not
+// two days.
 func BenchmarkIndexLookupDesignRateScattered(b *testing.B) {
 	const (
 		perBlock = 53_000_000
 		blocks   = 4
 	)
 
-	idx := NewIndex(DefaultSettleDepth)
+	store := benchRows{}
+	over := NewOverflow(benchBudget, store.read, time.Minute)
+	idx := NewIndexWithOverflow(DefaultSettleDepth, over)
 	rng := rand.New(rand.NewPCG(3, 4))
 
 	var lookups []uint64
@@ -291,6 +325,9 @@ func BenchmarkIndexLookupDesignRateScattered(b *testing.B) {
 
 		rows, err := BuildMapRows(0, bm)
 		require.NoError(b, err)
+
+		store[blk] = rows
+
 		require.NoError(b, idx.AddBlock(IndexBlock{ID: blk, Height: blk, Hash: blockHash(blk), Parent: blockHash(blk - 1)}, rows))
 		require.NoError(b, idx.SetTip(blockHash(blk)))
 
@@ -300,7 +337,15 @@ func BenchmarkIndexLookupDesignRateScattered(b *testing.B) {
 	}
 
 	rand.New(rand.NewPCG(5, 6)).Shuffle(len(lookups), func(i, j int) { lookups[i], lookups[j] = lookups[j], lookups[i] })
-	(&benchIndex{idx: idx, lookups: lookups, heapUnit: "heap-MB/row", heapDivisor: blocks}).run(b)
+	(&benchIndex{idx: idx, lookups: lookups, heapUnit: "heap-MB/row", heapDivisor: blocks, over: over, store: store}).run(b)
+}
+
+// BenchmarkIndexLookupOverBudget times a lookup on mainnet's backlog shape under a 1 MiB budget, a
+// third of its hole data, so most rows spill. A row not cached answers cannot judge and queues a
+// read; %unread is how often a lookup could not judge, rows-read/op the rows read back per lookup.
+func BenchmarkIndexLookupOverBudget(b *testing.B) {
+	takes, sample := mainnetShape(1_430, 9)
+	buildBenchIndexUnder(b, 1<<20, takes, sample).run(b)
 }
 
 func itoa(v uint32) string {
@@ -329,7 +374,7 @@ func BenchmarkIndexTakenBeforeMainnet(b *testing.B) {
 			bi := buildBenchIndex(b, takes, sample)
 			v := bi.idx.Snapshot().Main()
 
-			_, _, hasRows := v.TakenBefore(benchBlocks)
+			_, _, hasRows, _ := v.TakenBefore(benchBlocks)
 			require.True(b, hasRows)
 
 			b.ReportAllocs()

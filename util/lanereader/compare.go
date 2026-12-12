@@ -17,10 +17,9 @@ const (
 	// ReaderValidator is the validator's parent read (ParentOutputsForValidation): is each parent
 	// mined, and at what height. Today's answer is the store's.
 	ReaderValidator = "validator"
-	// ReaderSubtreePrefetch is the same check on parents subtree validation read in bulk for the
-	// validator (validator.Options.PrefetchedParents). Today's answer is the parent's mined block
-	// list: the check itself uses the lowest mined height, but a height may be a fork block's, and
-	// the record carries the list.
+	// ReaderSubtreePrefetch is the same check on parent outputs subtree validation read in bulk
+	// for the validator (validator.Options.PrefetchedOutputs), through the same store read. Today's
+	// answer is the store's: mined or not, and the lowest mined height.
 	ReaderSubtreePrefetch = "subtree_prefetch"
 	// ReaderSubtreeAlreadyMined is subtree validation's check that a transaction it blesses is not
 	// already mined on our chain. Today's answer is the record's mined block list.
@@ -54,7 +53,8 @@ const (
 	KindNoRows = "no_rows"
 	// KindNotLoaded: the index cannot judge the check. The block today names is outside what the
 	// index loaded or has been forgotten, a height names a fork block whose rows are gone, the
-	// chain's older ancestry is not held, or the duplicate check cannot place the earlier copy.
+	// chain's older ancestry is not held, the duplicate check cannot place the earlier copy, or a row
+	// spilled past the index's budget was not in memory (its read queued or failed) (via unread).
 	// Counted whether or not today says mined. Not a disagreement.
 	KindNotLoaded = "not_loaded"
 	// KindNotReady: the index had not loaded the chain to judge against yet.
@@ -63,9 +63,47 @@ const (
 	// chain took the position, such as one a reorg replaced: the store's height is the lowest it
 	// recorded, from any chain. Not a disagreement.
 	KindOffChain = "off_chain"
+	// KindCoinbase: the parent is a coinbase whose position is not in the coinbase lane: one stored
+	// before coinbases took the coinbase lane, which took an ordinary leased position, or one the
+	// seeder imported. The mined step does not list such a position (a backfill row can), so the
+	// reader counts it for a coinbase parent whose read gives the coinbase flag, whatever the index
+	// holds, and never looks it up. A coinbase in the coinbase lane (lane.InCoinbaseLane) is compared
+	// like any other parent: its block's mined step lists it, unless the block kept rows stored
+	// before coinbases took the coinbase lane. The validator's store answer gives the flag only
+	// on the stores that fill utxo.ParentOutput.IsCoinbase (utxoset, Aerospike, SQL). Not a disagreement.
+	KindCoinbase = "coinbase"
+	// KindMinedPending: lanes says a row of the best block took the position and today says not
+	// mined, while today's mined write of that block has not finished: the block's rows commit
+	// with it, and today's mined state lands after, about 3 s for a block of 26,000 on mainnet. Not
+	// a disagreement. The block is the best one at the follower's last read; the follower reads a
+	// second after a step succeeds and five seconds after one fails (retryAfter), and a slow read
+	// or index load lengthens that lag. It counts for at most a minute after the block was stored;
+	// once the next block is read, one whose write is still running counts lanes_only.
+	KindMinedPending = "mined_pending"
+	// KindSeeded: a row the seeder wrote says mined, and today's mined block list names only block
+	// ID 0. The seeder records every imported transaction as mined in block ID 0, a stand-in for
+	// its real block below the snapshot's tip, so today names no block the row could be matched
+	// with. Not a disagreement. Only a row answer is seeded: once the row's block is settle depth
+	// deep it folds into the floor, and the same parent counts not_loaded while the index does not
+	// hold block 0.
+	KindSeeded = "seeded"
 )
 
-var kinds = []string{KindAgree, KindLanesOnly, KindTodayOnly, KindDifferentBlock, KindNoPosition, KindNoRows, KindNotLoaded, KindNotReady, KindOffChain}
+var kinds = []string{KindAgree, KindLanesOnly, KindTodayOnly, KindDifferentBlock, KindNoPosition, KindNoRows, KindNotLoaded, KindNotReady, KindOffChain, KindCoinbase, KindMinedPending, KindSeeded}
+
+// minedPendingKind counts a lanes_only answer from a row of the best block under KindMinedPending
+// while today's mined write of that block has not finished, up to the wait's deadline.
+func (r *Reader) minedPendingKind(kind string, a lane.Answer) string {
+	if kind != KindLanesOnly || a.Via != lane.ViaRow {
+		return kind
+	}
+
+	if w := r.minedPending.Load(); w != nil && a.BlockID == w.id && r.now().Before(w.until) {
+		return KindMinedPending
+	}
+
+	return kind
+}
 
 // isDisagreement reports whether kind is one the soak must explain.
 func isDisagreement(kind string) bool {
@@ -90,6 +128,23 @@ func (r *Reader) lookup(v *lane.ChainView, pos uint64) lane.Answer {
 // cost about what a lookup does.
 const lookupSampleEvery = 64
 
+// UnjudgedCoinbase reports whether the reader counts a coinbase parent (CountCoinbase) in place of a
+// comparison: one whose position pos is outside the coinbase lane. The mined step lists a coinbase
+// only in the coinbase lane, though a backfill row can list one elsewhere; a coinbase in the
+// coinbase lane is compared like any other parent.
+func UnjudgedCoinbase(coinbase bool, pos uint64) bool {
+	return coinbase && !lane.InCoinbaseLane(pos)
+}
+
+// CountCoinbase counts a coinbase parent under reader, in place of a comparison (KindCoinbase).
+func (r *Reader) CountCoinbase(reader string) {
+	if r == nil {
+		return
+	}
+
+	count(reader, KindCoinbase, lane.ViaNone)
+}
+
 // CompareHeight compares the lanes answer for a transaction on the main chain with today's answer
 // given as a height: mined at height, or not mined. The validator's parent read answers so.
 func (r *Reader) CompareHeight(reader string, hash chainhash.Hash, pos uint64, todayMined bool, todayHeight uint32) {
@@ -111,59 +166,69 @@ func (r *Reader) CompareHeight(reader string, hash chainhash.Hash, pos uint64, t
 	}
 
 	a := r.lookup(s.Main(), pos)
-	kind := classifyHeight(s, pos, a, todayMined, todayHeight)
-	count(reader, kind, a.Via)
+	kind, via := classifyHeight(s, pos, a, todayMined, todayHeight)
+	kind = r.minedPendingKind(kind, a)
+	count(reader, kind, via)
 
 	if isDisagreement(kind) {
 		r.disagree.log(r, reader, kind, hash, pos, a, s, "height", todayMined, todayHeight, nil)
 	}
 }
 
-func classifyHeight(s *lane.IndexSnapshot, pos uint64, a lane.Answer, todayMined bool, todayHeight uint32) string {
+// classifyHeight returns the kind and the via to count it with: a's, or ViaUnread when a fork row the
+// comparison needed was not in memory (its read queued or failed).
+func classifyHeight(s *lane.IndexSnapshot, pos uint64, a lane.Answer, todayMined bool, todayHeight uint32) (string, lane.Via) {
+	if a.Via == lane.ViaUnread {
+		return KindNotLoaded, a.Via
+	}
+
 	if !todayMined {
 		if a.Mined {
-			return KindLanesOnly
+			return KindLanesOnly, a.Via
 		}
 
-		return KindAgree
+		return KindAgree, a.Via
 	}
 
 	if a.Via == lane.ViaRow && a.Height == todayHeight {
-		return KindAgree
+		return KindAgree, a.Via
 	}
 
 	// The height alone does not name a block: a fork block at it may be the one today means.
-	if s.TakenOffMain(pos, todayHeight) {
-		return KindOffChain
+	switch offMain, judged := s.TakenOffMain(pos, todayHeight); {
+	case offMain:
+		return KindOffChain, a.Via
+	case !judged:
+		return KindNotLoaded, lane.ViaUnread
 	}
 
 	// A fork block at that height the index cannot judge, one forgotten, such as a reorg's loser
 	// the floors have passed, or one with no rows, may be the one today means.
 	if s.ForkAt(todayHeight) && (a.Via != lane.ViaFloor || todayHeight > s.AnchorHeight()) {
-		return KindNotLoaded
+		return KindNotLoaded, a.Via
 	}
 
 	switch a.Via {
 	case lane.ViaRow:
-		return KindDifferentBlock
+		return KindDifferentBlock, a.Via
 	case lane.ViaFloor:
 		if todayHeight <= s.AnchorHeight() {
-			return KindAgree
+			return KindAgree, a.Via
 		}
 
-		return KindDifferentBlock
+		return KindDifferentBlock, a.Via
 	}
 
 	id, ok := s.MainBlockAt(todayHeight)
 	if !ok {
-		return KindNotLoaded
+		return KindNotLoaded, a.Via
 	}
 
 	if state, _ := s.Block(id); state == lane.BlockNoRows {
-		return KindNoRows
+		return KindNoRows, a.Via
 	}
 
-	return KindTodayOnly
+	return KindTodayOnly, a.Via
 }
 
 // CompareBlocks compares the lanes answer for a transaction on chain v with today's answer given
@@ -192,7 +257,7 @@ func (r *Reader) compareBlocks(reader string, v *lane.ChainView, noView string, 
 	}
 
 	a := r.lookup(v, pos)
-	kind := classifyBlocks(v, a, todayBlockIDs)
+	kind := r.minedPendingKind(classifyBlocks(v, a, todayBlockIDs), a)
 	count(reader, kind, a.Via)
 
 	if isDisagreement(kind) {
@@ -201,6 +266,14 @@ func (r *Reader) compareBlocks(reader string, v *lane.ChainView, noView string, 
 }
 
 func classifyBlocks(v *lane.ChainView, a lane.Answer, todayBlockIDs []uint32) string {
+	if a.Via == lane.ViaUnread {
+		return KindNotLoaded
+	}
+
+	if a.Via == lane.ViaRow && a.Seeded && seederStandIn(todayBlockIDs) {
+		return KindSeeded
+	}
+
 	s := v.Snapshot()
 
 	var (
@@ -299,6 +372,19 @@ func classifyBlocks(v *lane.ChainView, a lane.Answer, todayBlockIDs []uint32) st
 	}
 }
 
+// seederStandIn reports whether a mined block list names only block ID 0, the seeder's stand-in for
+// an imported transaction's block. Block 0 is also genesis, whose one transaction no snapshot
+// holds, since its output cannot be spent.
+func seederStandIn(blockIDs []uint32) bool {
+	for _, id := range blockIDs {
+		if id != 0 {
+			return false
+		}
+	}
+
+	return len(blockIDs) > 0
+}
+
 // ShadowDuplicates loads the ancestry of the stored block hash, as ID blockID, and compares the
 // lane index's answer to the duplicate check with setMined's verdict. A block below the index's
 // start counts not_loaded after one batch of headers is read.
@@ -325,8 +411,14 @@ func (r *Reader) compareDuplicates(v *lane.ChainView, noView string, hash chainh
 		return
 	}
 
-	byRow, byFloor, hasRows := v.TakenBefore(blockID)
+	byRow, byFloor, hasRows, judged := v.TakenBefore(blockID)
 	taken := byRow + byFloor
+
+	if !judged {
+		count(ReaderBlockDuplicate, KindNotLoaded, lane.ViaUnread)
+
+		return
+	}
 
 	// A block already folded into the floors, as setMined's backlog can reach during catch-up,
 	// has rows whose bitmaps have left memory: the index cannot say.
@@ -387,8 +479,29 @@ const disagreementsLogged = 5
 
 func (d *disagreementLog) log(r *Reader, reader, kind string, hash chainhash.Hash, pos uint64, a lane.Answer, s *lane.IndexSnapshot,
 	todayForm string, todayMined bool, todayValue uint32, todayBlockIDs []uint32) {
-	key := reader + "/" + kind
+	n, ok := d.admit(reader + "/" + kind)
+	if !ok {
+		return
+	}
 
+	laneNum, p := lane.Unpack(pos)
+
+	switch todayForm {
+	case "height":
+		r.logger.Warnf("[lanereader] %s %s (log line %d): tx %s lane %d position %d: lanes mined=%t via %s block %d height %d; today mined=%t height %d; index tip %d anchor %d start %d",
+			reader, kind, n, hash.String(), laneNum, p, a.Mined, a.Via, a.BlockID, a.Height, todayMined, todayValue, s.TipHeight(), s.AnchorHeight(), s.StartHeight())
+	case "duplicate":
+		r.logger.Warnf("[lanereader] %s %s (log line %d): block %s (ID %d): lanes counts %d positions taken before it; today duplicate=%t; index tip %d anchor %d start %d",
+			reader, kind, n, hash.String(), a.BlockID, todayValue, todayMined, s.TipHeight(), s.AnchorHeight(), s.StartHeight())
+	default:
+		r.logger.Warnf("[lanereader] %s %s (log line %d): tx %s lane %d position %d: lanes mined=%t via %s block %d height %d; today block IDs %v; index tip %d anchor %d start %d",
+			reader, kind, n, hash.String(), laneNum, p, a.Mined, a.Via, a.BlockID, a.Height, todayBlockIDs, s.TipHeight(), s.AnchorHeight(), s.StartHeight())
+	}
+}
+
+// admit reports whether a disagreement under key may be logged, and its line number: the first
+// disagreementsLogged of each key, then one a minute.
+func (d *disagreementLog) admit(key string) (int64, bool) {
 	g, ok := d.gates.Load(key)
 	if !ok {
 		// The gate starts its minute when made, so a check that finds the first lines taken cannot
@@ -423,23 +536,11 @@ func (d *disagreementLog) log(r *Reader, reader, kind string, hash chainhash.Has
 		last := gate.last.Load()
 
 		if now-last < int64(time.Minute) || !gate.last.CompareAndSwap(last, now) {
-			return
+			return 0, false
 		}
 
 		n = gate.seen.Add(1)
 	}
 
-	laneNum, p := lane.Unpack(pos)
-
-	switch todayForm {
-	case "height":
-		r.logger.Warnf("[lanereader] %s %s (log line %d): tx %s lane %d position %d: lanes mined=%t via %s block %d height %d; today mined=%t height %d; index tip %d anchor %d start %d",
-			reader, kind, n, hash.String(), laneNum, p, a.Mined, a.Via, a.BlockID, a.Height, todayMined, todayValue, s.TipHeight(), s.AnchorHeight(), s.StartHeight())
-	case "duplicate":
-		r.logger.Warnf("[lanereader] %s %s (log line %d): block %s (ID %d): lanes counts %d positions taken before it; today duplicate=%t; index tip %d anchor %d start %d",
-			reader, kind, n, hash.String(), a.BlockID, todayValue, todayMined, s.TipHeight(), s.AnchorHeight(), s.StartHeight())
-	default:
-		r.logger.Warnf("[lanereader] %s %s (log line %d): tx %s lane %d position %d: lanes mined=%t via %s block %d height %d; today block IDs %v; index tip %d anchor %d start %d",
-			reader, kind, n, hash.String(), laneNum, p, a.Mined, a.Via, a.BlockID, a.Height, todayBlockIDs, s.TipHeight(), s.AnchorHeight(), s.StartHeight())
-	}
+	return n, true
 }

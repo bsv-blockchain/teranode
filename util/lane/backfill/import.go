@@ -74,11 +74,12 @@ func (a MapAssignment) Add(txid chainhash.Hash, position uint64) error {
 // lane, for a coinbase that has none yet. An already positioned coinbase keeps the position it has.
 // Block ID 0 cannot be a position.
 func CoinbasePosition(blockID uint32) (uint64, error) {
-	if blockID == 0 {
+	position := lane.CoinbasePosition(blockID)
+	if position == lane.None {
 		return lane.None, errors.NewProcessingError("block ID 0 cannot be a coinbase lane position")
 	}
 
-	return lane.Pack(lane.CoinbaseLane, uint64(blockID)), nil
+	return position, nil
 }
 
 // ImportedBlock is what the import produces for one historical block: its map rows, its proof file

@@ -14,7 +14,6 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/validator"
 	"github.com/bsv-blockchain/teranode/settings"
-	blockchainoptions "github.com/bsv-blockchain/teranode/stores/blockchain/options"
 	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
@@ -119,13 +118,12 @@ func TestBlessMissingShadowsTheAlreadyMinedCheck(t *testing.T) {
 			TransactionCount: 1,
 		}
 
-		var opts []blockchainoptions.StoreBlockOption
-		if rows != nil {
-			opts = append(opts, blockchainoptions.WithLaneMapRows(rows))
-		}
-
-		id, _, err := chain.StoreBlock(context.Background(), blk, "", opts...)
+		id, _, err := chain.StoreBlock(context.Background(), blk, "")
 		require.NoError(t, err)
+
+		if rows != nil {
+			require.NoError(t, chain.InsertLaneMapRows(context.Background(), uint32(id), rows)) //nolint:gosec // test block IDs are small
+		}
 
 		return uint32(id), blk.Hash() //nolint:gosec // test block IDs are small
 	}
@@ -206,4 +204,34 @@ func TestBlessMissingShadowsTheAlreadyMinedCheck(t *testing.T) {
 	_, _, err = server.blessMissing(context.Background(), chainhash.Hash{}, chainhash.Hash{}, tx, 3, map[uint32]bool{}, validator.ProcessOptions())
 	require.NoError(t, err)
 	require.Equal(t, reads, records.laneReads)
+
+	// Under strict lane input a record that names a mined block and whose position cannot be read,
+	// here because the store holds no record, fails the transaction before the check.
+	tSettings.UtxoStore.SetLaneConversionFinished(true)
+	server.validatorClient = &metaValidator{md: &meta.Data{BlockIDs: []uint32{b1}}}
+
+	unstored := tx.Clone()
+	unstored.Outputs[0].Satoshis = 999
+
+	_, _, err = server.blessMissing(context.Background(), chainhash.Hash{}, chainhash.Hash{}, unstored, 3, map[uint32]bool{}, validator.ProcessOptions())
+	require.ErrorIs(t, err, errors.ErrProcessing)
+	require.ErrorContains(t, err, "lane position not read")
+
+	// A record the store holds without a position is refused and counted.
+	noPosition := tx.Clone()
+	noPosition.Outputs[0].Satoshis = 998
+	realStore.SetLanePositionSource(nil)
+
+	_, _, err = realStore.SpendAndCreate(context.Background(), noPosition, 0, utxo.WithCreateOnly())
+	require.NoError(t, err)
+
+	got, err := realStore.Get(context.Background(), noPosition.TxIDChainHash(), fields.LanePosition)
+	require.NoError(t, err)
+	require.False(t, lane.Valid(got.LanePosition), "the fixture stored no position")
+
+	refusals := lane.StrictRefusals("subtreevalidation", lane.StrictStoreRead, lane.StrictReasonOwnMissing)
+
+	_, _, err = server.blessMissing(context.Background(), chainhash.Hash{}, chainhash.Hash{}, noPosition, 3, map[uint32]bool{}, validator.ProcessOptions())
+	require.ErrorIs(t, err, errors.ErrProcessing)
+	require.InDelta(t, refusals+1, lane.StrictRefusals("subtreevalidation", lane.StrictStoreRead, lane.StrictReasonOwnMissing), 0)
 }

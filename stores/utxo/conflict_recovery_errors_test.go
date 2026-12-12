@@ -98,6 +98,17 @@ func TestConflictRecovery_EncodeDecodeValidate(t *testing.T) {
 	require.ErrorContains(t, err, "invalid spend in conflict recovery checklist")
 
 	require.ErrorContains(t, (*ConflictRecovery)(nil).Validate(), "unsupported")
+
+	// A saved checklist keeps the outpoint-only mark, so a restart undoes that spend as it was made.
+	parent, spender := chainhash.Hash{1}, chainhash.Hash{2}
+	data, err := EncodeConflictRecovery(&ConflictRecovery{Version: 1, Phase: ConflictRecoveryPrepared, WinningSpends: []*Spend{
+		{TxID: &parent, UTXOHash: &chainhash.Hash{}, SpendingData: spend.NewSpendingData(&spender, 0), OutpointOnly: true},
+	}})
+	require.NoError(t, err)
+
+	decoded, err := DecodeConflictRecovery(data)
+	require.NoError(t, err)
+	require.True(t, decoded.WinningSpends[0].OutpointOnly)
 }
 
 func TestPrepareConflictRecovery_ReadFailures(t *testing.T) {

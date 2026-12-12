@@ -224,7 +224,7 @@ func findConfigPath() (string, error) {
 	return "", errors.NewProcessingError("bitcoin.conf not found in any of: %v", candidates)
 }
 
-// Stop stops the svnode Docker container
+// Stop kills bitcoind and removes the svnode Docker container, unless Options.KeepRunning is set.
 func (d *DockerSVNode) Stop(ctx context.Context) error {
 	if d.container == nil {
 		return nil
@@ -237,7 +237,9 @@ func (d *DockerSVNode) Stop(ctx context.Context) error {
 		return nil
 	}
 
-	err := d.container.Terminate(ctx)
+	// The container and its regtest chain are discarded, so kill bitcoind rather than
+	// wait about 2 s for a clean shutdown nothing reads.
+	err := d.container.Terminate(ctx, testcontainers.StopTimeout(0))
 	d.container = nil
 	return err
 }

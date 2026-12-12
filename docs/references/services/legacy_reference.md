@@ -227,21 +227,21 @@ Removes all entries from the ban list, allowing previously banned addresses to r
 func (s *Server) BanPeer(ctx context.Context, peer *peer_api.BanPeerRequest) (*peer_api.BanPeerResponse, error)
 ```
 
-Bans a peer from connecting for a specified duration. The peer will be disconnected if currently connected and prevented from reconnecting until the ban expires.
+Bans an IP, an IP:port or a subnet (CIDR) until the given time, whether or not a matching peer is connected. Every connected peer the ban covers (inbound, outbound and addnode) is disconnected, and a reconnecting one is refused until the ban expires or is lifted. A configured addnode peer is the exception: its connection request is dropped, so it is not redialled when the ban expires or is lifted, only after a restart. An IP:port is stored as its IP.
 
 ```go
 func (s *Server) UnbanPeer(ctx context.Context, peer *peer_api.UnbanPeerRequest) (*peer_api.UnbanPeerResponse, error)
 ```
 
-Removes a ban on a specific peer, allowing it to reconnect immediately. The request is processed asynchronously through a channel to the internal server component.
+Lifts the ban on an IP, an IP:port or a subnet (CIDR). The address is removed from the ban list before the call returns, so a later `BanPeer` for it is never undone by this one. Returns an error for an address that is neither an IP nor a subnet.
 
 ### Internal Methods
 
 ```go
-func (s *Server) banPeer(peerAddr string, until int64) error
+func (s *Server) banPeer(ctx context.Context, peerAddr string, until int64) error
 ```
 
-Internal method that handles the actual banning of a peer by address. This method searches through connected peers to find the matching peer and applies the ban with the specified expiration time.
+Internal method behind `BanPeer`. It writes the ban to the ban list the server admits peers by; the list's ban event disconnects the connected peers the ban covers.
 
 ```go
 func (s *Server) logPeerStats(ctx context.Context)

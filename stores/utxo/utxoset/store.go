@@ -55,6 +55,10 @@ type Store struct {
 	// count lane position coverage.
 	laneShadow bool
 
+	// laneJudgedLeaves holds the journal partitions the pruner's lane rule judged, so a pass that
+	// retries a failed drop does not count them twice (lane_prune.go).
+	laneJudgedLeaves sync.Map
+
 	logger   ulogger.Logger
 	settings *settings.Settings
 	pool     *pgxpool.Pool
@@ -184,6 +188,10 @@ type Store struct {
 	// detach and its drop, so a test can record the order of drops or stand in for a crash.
 	dropHook func(window string)
 
+	// stuckFlagReadHook, when set, runs in a stuck-flag clear between its read and its row locks.
+	// Tests only.
+	stuckFlagReadHook func()
+
 	// utxoIndexDecider decides whether a utxo_pN_ukey index has bloated past the point
 	// worth a REINDEX CONCURRENTLY. New sets it to utxoIndexNeedsRebuild; it exists as a
 	// field, rather than the pruner calling that function directly, so a test can swap in a
@@ -261,21 +269,9 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 		}
 	}
 
-	dsn := *storeURL
-	if dsn.Scheme == "utxoset" {
-		dsn.Scheme = "postgres"
-	}
-
-	// seeding is this store's own argument, not the driver's: left on the URL, the driver would
-	// send it to the server as a runtime parameter, which the server refuses.
-	q := dsn.Query()
-	seeding := q.Get("seeding") == "true"
-	q.Del("seeding")
-	dsn.RawQuery = q.Encode()
-
-	cfg, err := pgxpool.ParseConfig(dsn.String())
+	cfg, seeding, err := poolConfig(storeURL)
 	if err != nil {
-		return nil, errors.NewStorageError("[utxoset] parse dsn", err)
+		return nil, err
 	}
 
 	// Postgres must not JIT-compile this store's queries, and the reason is the row estimates
@@ -582,4 +578,27 @@ func spendJournalRetention(logger ulogger.Logger, configured uint32) uint32 {
 	default:
 		return configured
 	}
+}
+
+// poolConfig is the driver configuration a store URL names, with the utxoset scheme read as
+// postgres. seeding is this store's own argument, not the driver's: left on the URL, the driver
+// would send it to the server as a runtime parameter, which the server refuses. So it is taken off
+// and returned.
+func poolConfig(storeURL *url.URL) (*pgxpool.Config, bool, error) {
+	dsn := *storeURL
+	if dsn.Scheme == utxo.NettingStoreScheme {
+		dsn.Scheme = "postgres"
+	}
+
+	q := dsn.Query()
+	seeding := q.Get("seeding") == "true"
+	q.Del("seeding")
+	dsn.RawQuery = q.Encode()
+
+	cfg, err := pgxpool.ParseConfig(dsn.String())
+	if err != nil {
+		return nil, false, errors.NewStorageError("[utxoset] parse dsn", err)
+	}
+
+	return cfg, seeding, nil
 }
