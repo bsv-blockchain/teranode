@@ -362,6 +362,10 @@ type Store struct {
 	// answered ErrTxConflicting and its read of the record; nil outside tests.
 	foundFinishBeforeRead func()
 
+	// finishFilteredBeforeRead is a test-only hook that FinishUnfinished runs between a finish its
+	// filter refused and its read of the record; nil outside tests.
+	finishFilteredBeforeRead func()
+
 	// giveBackBeforeRetry is a test-only hook that a give-back's retry with the stored hash runs after
 	// it read the output and before it re-reads the record; nil outside tests.
 	giveBackBeforeRetry func()

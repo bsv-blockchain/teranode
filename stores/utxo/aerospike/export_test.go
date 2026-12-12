@@ -146,6 +146,12 @@ func (s *Store) SetFoundFinishBeforeReadForTest(f func()) {
 	s.foundFinishBeforeRead = f
 }
 
+// SetFinishFilteredBeforeReadForTest installs the hook FinishUnfinished runs between a finish its
+// filter refused and its read of the record, and clears it when given nil.
+func (s *Store) SetFinishFilteredBeforeReadForTest(f func()) {
+	s.finishFilteredBeforeRead = f
+}
+
 // SetGiveBackBeforeRetryForTest installs the hook a give-back's retry with the stored hash runs
 // between its read of the output and its re-read of the record, and clears it when given nil.
 func (s *Store) SetGiveBackBeforeRetryForTest(f func()) {

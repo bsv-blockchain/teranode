@@ -362,12 +362,24 @@ func (s *Store) FinishUnfinished(ctx context.Context, txids []chainhash.Hash) []
 			case recErr == nil && batchErr == nil:
 			case recErr != nil && recErr.Matches(types.FILTERED_OUT):
 				// Already finished, or conflicting and being settled. Past the deadline no read starts.
+				// A record that holds the creating bin and is not marked at the read was deleted by a
+				// release and created again by another writer after the filter refused it: not finished.
 				if ctxErr := ctx.Err(); ctxErr != nil {
 					errs[k] = errors.NewStorageError("[FinishUnfinished] no time left to read %s", txids[k], ctxErr)
-				} else if state, readErr := s.readSettleState(ctx, txids[k]); readErr != nil {
+
+					continue
+				}
+
+				if s.finishFilteredBeforeRead != nil {
+					s.finishFilteredBeforeRead()
+				}
+
+				if state, readErr := s.readSettleState(ctx, txids[k]); readErr != nil {
 					errs[k] = readErr
 				} else if state.conflicting {
 					errs[k] = errors.NewTxConflictingError("[FinishUnfinished] %s is conflicting", txids[k])
+				} else if state.creating {
+					errs[k] = errors.NewProcessingError("[FinishUnfinished] %s was released and created again, unfinished, by another writer", txids[k])
 				}
 			case recErr != nil && recErr.Matches(types.KEY_NOT_FOUND_ERROR):
 				errs[k] = errors.NewTxNotFoundError("[FinishUnfinished] %s has no record", txids[k])

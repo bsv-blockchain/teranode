@@ -3342,6 +3342,48 @@ func TestNettedListWriteCarriesOnAReleaseItFinds(t *testing.T) {
 		require.True(t, raw.Creating, "the replacement was finished")
 		requireSpender(t, store, a, 0, tx, 0)
 	})
+
+	// The same, between the finish the filter refused and the finish's own read of the record.
+	t.Run("a record created again between a refused finish and its first read is not finished", func(t *testing.T) {
+		client, store := newNettedStore(t)
+		ctx := context.Background()
+
+		const height = 1800
+
+		a := nettedOutside(t, 0x7d100711)
+		_, _, err := store.SpendAndCreate(ctx, a, height-1, utxostore.WithCreateOnly())
+		require.NoError(t, err)
+
+		tx := nettedSpendOutput(t, a, 0)
+
+		key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), tx.TxIDChainHash()[:])
+		require.NoError(t, err)
+
+		_, err = store.CreateUnfinished(ctx, tx, height)
+		require.NoError(t, err)
+		require.NoError(t, client.Put(nil, key, aerospike.BinMap{fields.Conflicting.String(): true}))
+
+		var recreateErr error
+
+		store.SetFinishFilteredBeforeReadForTest(func() {
+			store.SetFinishFilteredBeforeReadForTest(nil)
+
+			if _, delErr := client.Delete(nil, key); delErr != nil {
+				recreateErr = delErr
+
+				return
+			}
+
+			_, recreateErr = store.CreateUnfinished(ctx, tx, height)
+		})
+
+		_, _, err = store.SpendAndCreate(ctx, tx, height)
+		require.NoError(t, recreateErr)
+		require.Error(t, err)
+		require.False(t, errors.Is(err, errors.ErrTxExists), "answered as existing: %v", err)
+		require.ErrorContains(t, err, "created again")
+		require.True(t, readRaw(t, client, store, tx.TxIDChainHash()).Creating, "the replacement was finished")
+	})
 }
 
 // A record SetConflicting read finished, which is deleted and created again unfinished with its spend
