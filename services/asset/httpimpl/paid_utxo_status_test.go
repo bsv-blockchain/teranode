@@ -174,12 +174,15 @@ func fixtureRemittance(t *testing.T, sats uint64, recipient *script.Script) (*tr
 // A standard reference client must be able to buy the result on a Go-only CI
 // runner. Wallet keys and source transactions in this test never leave loopback.
 func TestPaidStatusGoAuthFetch(t *testing.T) {
-	for _, allow := range []bool{true, false} {
-		name := "wallet rejects"
-		if allow {
-			name = "wallet accepts"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		code int
+	}{
+		{"wallet accepts", http.StatusOK},
+		{"wallet rejects", http.StatusBadRequest},
+		{"wallet times out without confirming", http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			payer, payee := wallet.NewTestWalletForRandomKey(t), wallet.NewTestWalletForRandomKey(t)
 			payer.OnGetNetwork().ReturnSuccess(&wallet.GetNetworkResult{Network: wallet.NetworkTestnet})
 			payer.OnCreateAction().Do(func(_ context.Context, a wallet.CreateActionArgs, _ string) (*wallet.CreateActionResult, error) {
@@ -190,7 +193,12 @@ func TestPaidStatusGoAuthFetch(t *testing.T) {
 				return &wallet.CreateActionResult{Txid: *tx.TxID(), Tx: raw}, nil
 			})
 			payee.OnListActions().ReturnSuccess(&wallet.ListActionsResult{})
-			payee.OnInternalizeAction().ReturnSuccess(&wallet.InternalizeActionResult{Accepted: allow})
+			payee.OnInternalizeAction().Do(func(context.Context, wallet.InternalizeActionArgs, string) (*wallet.InternalizeActionResult, error) {
+				if tc.code == http.StatusServiceUnavailable {
+					return nil, context.DeadlineExceeded
+				}
+				return &wallet.InternalizeActionResult{Accepted: tc.code == http.StatusOK}, nil
+			})
 			var reads atomic.Int64
 			lookup := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				reads.Add(1)
@@ -206,13 +214,13 @@ func TestPaidStatusGoAuthFetch(t *testing.T) {
 			r, err := client.Fetch(ctx, server.URL+"/api/v1/utxos/status", &authhttp.SimplifiedFetchRequestOptions{Method: http.MethodPost, Headers: map[string]string{"content-type": "application/octet-stream"}, Body: make([]byte, utxosRequestRecordSize)})
 			require.NoError(t, err)
 			defer func() { _ = r.Body.Close() }()
-			if allow {
-				require.Equal(t, http.StatusOK, r.StatusCode)
+			require.Equal(t, tc.code, r.StatusCode)
+			if tc.code == http.StatusOK {
 				require.Equal(t, "7", r.Header.Get("X-BSV-Payment-Satoshis-Paid"))
 				require.NotEmpty(t, r.Header.Get(paidStatusObservedAt))
 				require.EqualValues(t, 1, reads.Load())
 			} else {
-				require.Equal(t, http.StatusBadRequest, r.StatusCode)
+				require.Empty(t, r.Header.Get("X-BSV-Payment-Satoshis-Paid"))
 				require.Zero(t, reads.Load())
 				receipts.mu.Lock()
 				defer receipts.mu.Unlock()

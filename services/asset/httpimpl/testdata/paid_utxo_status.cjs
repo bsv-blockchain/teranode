@@ -4,7 +4,7 @@ const assert = require('node:assert/strict')
 const { AuthFetch, PrivateKey, ProtoWallet, Script, Transaction } = require(process.env.TERANODE_AUTHFETCH_SDK)
 
 async function main() {
-  const [free, paid, replica, reject, outpoint, payee, refusingPayee, expensive, cheaper] = process.argv.slice(2)
+  const [free, paid, replica, reject, outpoint, payee, refusingPayee, expensive, cheaper, recovery] = process.argv.slice(2)
   const route = '/api/v1/utxos/status'
   const request = {
     method: 'POST',
@@ -16,6 +16,7 @@ async function main() {
   let submitted = 0
   let walletDenials = 0
   let preparedOutput
+  const recoveryHeaders = []
   let paymentHeader
   const payer = new ProtoWallet(PrivateKey.fromRandom())
   payer.abortAction = async () => ({ aborted: true })
@@ -42,6 +43,7 @@ async function main() {
   const fetchClient = (url, init) => {
     const header = new Headers(init?.headers).get('x-bsv-payment')
     if (header) paymentHeader = header
+    if (header && String(url).startsWith(recovery + '/')) recoveryHeaders.push(header)
     return fetch(url, init)
   }
   const direct = await fetch(free + route, request)
@@ -131,7 +133,17 @@ async function main() {
   assert.equal(approvals, 3)
   assert.equal(denied.status, 400)
   assert.equal(submitted, 2)
-  console.log('AuthFetch verified free lookup, authenticated price, budget refusal, paid lookup, idempotent retry and wallet rejection')
+  budget = 7
+  const recovered = await auth.fetch(recovery + route, {
+    ...authenticated, retryPaidServiceUnavailable: true, paymentRetryAttempts: 2
+  })
+  assert.equal(recovered.status, 200)
+  assert.deepEqual(await recovered.json(), expected)
+  assert.equal(recoveryHeaders.length, 2)
+  assert.equal(recoveryHeaders[1], recoveryHeaders[0])
+  assert.equal(submitted, 3)
+  assert.equal(approvals, 4)
+  console.log('AuthFetch verified the quote, refusal, replay, price change and signed 503 recovery with one submission')
 }
 
 main().catch(error => {

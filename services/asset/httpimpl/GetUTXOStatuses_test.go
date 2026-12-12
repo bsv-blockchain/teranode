@@ -1574,17 +1574,30 @@ func TestPaidUTXOStatusAuthFetch(t *testing.T) {
 		return server
 	}
 	paid, replica, reject := startPaid(payee, 7), startPaid(payee, 7), startPaid(refusingPayee, 7)
+	// First payment commits, but the lookup fails. Retry the signed 503
+	// with the same header and recover the observation without paying again.
+	var attempts atomic.Int32
+	failing := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if attempts.Add(1) == 1 {
+			http.Error(w, "best block temporarily unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		free.ServeHTTP(w, r)
+	})
+	recovery := httptest.NewServer(newPaidUTXOStatusHandler(payee, 7, receipts, failing, 1))
+	defer recovery.Close()
 	expensive, cheaper := startPaid(payee, 8), startPaid(payee, 6)
 	body, err := io.ReadAll(statusBody(statusOutpoint{*tx.TxIDChainHash(), 0}))
 	require.NoError(t, err)
 	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 	defer cancel()
-	command := exec.CommandContext(ctx, "node", "testdata/paid_utxo_status.cjs", freeServer.URL, paid.URL, replica.URL, reject.URL, hex.EncodeToString(body), payee.Name, refusingPayee.Name, expensive.URL, cheaper.URL)
+	command := exec.CommandContext(ctx, "node", "testdata/paid_utxo_status.cjs", freeServer.URL, paid.URL, replica.URL, reject.URL, hex.EncodeToString(body), payee.Name, refusingPayee.Name, expensive.URL, cheaper.URL, recovery.URL)
 	result, err := command.CombinedOutput()
 	require.NoError(t, err, "%s", result)
 	t.Log(strings.TrimSpace(string(result)))
 	// Each funded client should buy one lookup. Declined wallet operations and replays read no outpoints.
-	wantPaid := 1
+	wantPaid := 2
+	require.EqualValues(t, 2, attempts.Load())
 	if helper := os.Getenv("TERANODE_AUTHFETCH_TOOLBOX"); helper != "" {
 		command := exec.CommandContext(ctx, "node", helper, paid.URL, payee.Name, hex.EncodeToString(body), tx.String(),
 			hex.EncodeToString(fundingBlock.Header.Bytes()), hex.EncodeToString(tipBlock.Header.Bytes()),
@@ -1612,17 +1625,20 @@ type authFetchTestReceipts struct {
 func (r *authFetchTestReceipts) Redeem(_ context.Context, _ string, txid, requestHash string, run func(bool) (paidStatusResponse, error)) (paidStatusResponse, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if previous, ok := r.rows[txid]; ok {
+	previous, ok := r.rows[txid]
+	if ok {
 		if previous.requestHash != requestHash {
 			return paidStatusResponse{}, errPaymentReused
 		}
 		if time.Since(previous.response.CreatedAt) >= paidStatusFreshness {
 			return paidStatusResponse{}, errStatusExpired
 		}
-		return previous.response, nil
+		if previous.response.Status == http.StatusOK {
+			return previous.response, nil
+		}
 	}
-	response, err := run(false)
-	if err == nil {
+	response, err := run(ok)
+	if err == nil || errors.Is(err, errStatusLookup) && !ok {
 		response.CreatedAt = time.Now().UTC()
 		r.rows[txid] = authFetchTestReceipt{requestHash: requestHash, response: response}
 	}
