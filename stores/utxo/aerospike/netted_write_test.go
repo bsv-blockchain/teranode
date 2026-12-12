@@ -1949,7 +1949,8 @@ func deepWorkload(t *testing.T, seed byte, levels, width int) *tests.MultiWorklo
 	return w
 }
 
-// A batch of the netted write ends with the call that waits for it, never later than its own timeout.
+// A netted write's batch policy has its timeouts cut to what is left of the call's deadline, and the
+// configured policy is left as it is. Only the policy values are checked, not a batch sent with them.
 func TestBoundedBatchPolicy(t *testing.T) {
 	configured := aerospike.NewBatchPolicy()
 	configured.TotalTimeout = 5 * time.Minute
@@ -1981,7 +1982,7 @@ func TestBoundedBatchPolicy(t *testing.T) {
 		})
 	}
 
-	t.Run("a give-back's unspend is sent once, inside the deadline", func(t *testing.T) {
+	t.Run("a give-back's unspend policy has no retry and timeouts cut to the deadline", func(t *testing.T) {
 		configuredWrite := aerospike.NewWritePolicy(0, 0)
 		configuredWrite.MaxRetries = 5
 		configuredWrite.TotalTimeout = 30 * time.Second
