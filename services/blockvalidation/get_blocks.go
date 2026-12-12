@@ -1530,29 +1530,7 @@ func (u *Server) fetchAndStoreAssignedSubtree(ctx context.Context, block *model.
 		everyAttemptNotFound(attempts)
 
 	if allNotFound {
-		switch u.checkGoneSubtreeListed(ctx, block, subtreeHash, sourcePeerID, attempts) {
-		case goneListRefuted:
-			// The catch-up peer's block lists a subtree that two other peers' copies of the same block
-			// do not: its block body was false, and the other peers' 404s were honest.
-			u.recordCatchupPeerFailure(sourcePeerID, errors.NewNetworkInvalidResponseError("[catchup:fetchAndStoreSubtreeAndSubtreeData] block %s from peer %s lists subtree %s, which other peers' copies of the block do not", block.Hash().String(), sourcePeerID, subtreeHash.String()))
-
-			return "", markCatchupFailureReported(allPeersErr)
-		case goneListDisputed:
-			// One copy omits the subtree, and no second copy agrees with it. Either peer may be the one
-			// lying, so record no stop and charge no one.
-			return "", markCatchupFailureReported(allPeersErr)
-		case goneListUnchecked:
-			allNotFound = false
-		}
-	}
-
-	if allNotFound {
-		askedPeers := make([]string, 0, len(attempts))
-		for _, attempt := range attempts {
-			askedPeers = append(askedPeers, attempt.peerID)
-		}
-
-		allPeersErr = withBlockDataGone(allPeersErr, block, subtreeHash, askedPeers)
+		allPeersErr = withBlockDataGone(allPeersErr, block, subtreeHash, len(attempts), sourcePeerID)
 	}
 
 	// A lone 404 is weaker evidence: the only peer asked may be lagging or lying, so it is charged
@@ -1562,79 +1540,6 @@ func (u *Server) fetchAndStoreAssignedSubtree(ctx context.Context, block *model.
 	}
 
 	return "", markCatchupFailureReported(allPeersErr)
-}
-
-// maxGoneListChecks bounds how many of the other peers that answered 404 are asked for their copy of
-// the block before the data counts as gone.
-const maxGoneListChecks = 2
-
-// goneListCheck is what checkGoneSubtreeListed found.
-type goneListCheck int
-
-const (
-	// goneListConfirmed: another peer's copy lists the subtree, or no other peer was asked.
-	goneListConfirmed goneListCheck = iota
-	// goneListRefuted: every copy served, at least two, leaves the subtree out.
-	goneListRefuted
-	// goneListDisputed: one copy leaves the subtree out, and no second copy agrees with it.
-	goneListDisputed
-	// goneListUnchecked: other peers were asked, but none served its copy of the block.
-	goneListUnchecked
-)
-
-// checkGoneSubtreeListed asks the peers other than the catch-up peer that answered 404 for their copy
-// of the block, and reports whether it lists subtreeHash. The block body comes from the catch-up peer
-// and is not checked against the header until validation, which needs the subtrees, so a peer could
-// list a subtree that does not exist, have every peer answer 404, and make the stop skip them. The
-// copies are not checked against the header either, so one copy leaving the subtree out is not
-// enough to blame the catch-up peer: that takes two.
-func (u *Server) checkGoneSubtreeListed(ctx context.Context, block *model.Block, subtreeHash *chainhash.Hash, sourcePeerID string, attempts []subtreeFetchAttempt) goneListCheck {
-	asked, omitted := 0, 0
-
-	for _, attempt := range attempts {
-		if attempt.peerID == sourcePeerID || attempt.baseURL == "" {
-			continue
-		}
-
-		if asked == maxGoneListChecks {
-			break
-		}
-
-		asked++
-
-		// Bounded like every other block fetch: a peer that stalls its answer must not hold the
-		// catch-up slot, and a timeout leaves this copy inconclusive.
-		fetchCtx, fetchCancel := context.WithTimeout(ctx, peerBlockFetchTimeout)
-		peerCopy, err := u.fetchSingleBlock(fetchCtx, block.Hash(), attempt.peerID, attempt.baseURL)
-
-		fetchCancel()
-
-		if err != nil {
-			u.logger.Warnf("[catchup:checkGoneSubtreeListed][%s] peer %s did not serve its copy of the block: %v", block.Hash().String(), attempt.peerID, err)
-			continue
-		}
-
-		if slices.ContainsFunc(peerCopy.Subtrees, func(hash *chainhash.Hash) bool { return hash != nil && hash.IsEqual(subtreeHash) }) {
-			if omitted > 0 {
-				return goneListDisputed
-			}
-
-			return goneListConfirmed
-		}
-
-		omitted++
-	}
-
-	switch {
-	case asked == 0:
-		return goneListConfirmed
-	case omitted >= 2:
-		return goneListRefuted
-	case omitted == 1:
-		return goneListDisputed
-	default:
-		return goneListUnchecked
-	}
 }
 
 // everyAttemptNotFound reports whether every attempt failed with the peer's 404.

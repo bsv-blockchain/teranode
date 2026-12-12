@@ -2993,10 +2993,10 @@ func (u *Server) processCatchupChItem(ctx context.Context, c processBlockCatchup
 
 	// Every peer asked answered 404 for the data of the block after our tip. A new announcement is a
 	// new target hash, so the per-hash cap above never holds here; this stop is keyed on the tip and
-	// skips only the peers that answered 404.
+	// skips only the peers whose own block named the gone subtree.
 	if u.skipCatchupWhileDataGone(ctx, c.block.Hash(), c.peerID) {
-		// A peer that never answered 404 may have announced the same block while this item was
-		// queued; its announcement is in the cached alternatives.
+		// Another peer may have announced the same block while this item was queued; its
+		// announcement is in the cached alternatives.
 		walk := u.tryCachedCatchupAlternatives(ctx, c.block.Hash(), c.peerID, nil)
 		if walk.localPanic {
 			attemptRecorded = true
@@ -3087,14 +3087,14 @@ func (u *Server) processCatchupChItem(ctx context.Context, c processBlockCatchup
 		}
 
 		// Every peer asked answered 404 for a block's subtree data. Record the stop, which skips
-		// those peers, and add no charge or rotation here. The fetch charged a lone peer's 404.
-		// Cached alternatives that were not asked are tried before the cycle ends.
+		// this peer, whose block named the subtree, and add no charge or rotation here. The fetch
+		// charged a lone peer's 404. The other cached alternatives are tried before the cycle ends.
 		// Must run before the ErrExternal branch, which this error also matches.
 		if gone := blockDataGoneFrom(err); gone != nil {
 			attemptRecorded = true
 			stopped := u.stopCatchupForGoneData(ctx, gone)
 
-			walk := u.tryCachedCatchupAlternatives(ctx, c.block.Hash(), c.peerID, gone.askedPeers)
+			walk := u.tryCachedCatchupAlternatives(ctx, c.block.Hash(), c.peerID, gone.sourcePeers)
 			if walk.localPanic {
 				u.endCatchupCycleOnLocalPanic(c.block.Hash())
 
@@ -3299,7 +3299,7 @@ func (u *Server) processCatchupChItem(ctx context.Context, c processBlockCatchup
 		}
 
 		// If P2P service peers didn't work, fall back to cached alternatives
-		cached := u.tryCachedCatchupAlternatives(ctx, blockHash, c.peerID, walk.answered404)
+		cached := u.tryCachedCatchupAlternatives(ctx, blockHash, c.peerID, walk.goneSources)
 		if cached.localPanic {
 			attemptRecorded = true
 			u.endCatchupCycleOnLocalPanic(blockHash)
@@ -3314,7 +3314,7 @@ func (u *Server) processCatchupChItem(ctx context.Context, c processBlockCatchup
 			// a seeded peer) cannot re-enter catchup forever; re-enqueue is gated by
 			// catchupAttemptsExhausted once the cap is reached. A cycle that recorded a
 			// gone-data stop is not counted: the stop limits the retries, and a count here
-			// could refuse a later announcement of this block by a peer that never answered 404.
+			// could refuse a later announcement of this block by a peer the stop does not skip.
 			if !walk.goneStop && !cached.goneStop {
 				attemptRecorded = true
 				u.countFailedCatchupCycle(blockHash)

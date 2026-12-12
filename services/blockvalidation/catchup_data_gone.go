@@ -31,11 +31,13 @@ type blockDataGone struct {
 	height      uint32
 	subtreeHash chainhash.Hash
 	peers       int
-	// askedPeers holds every peer that answered 404 for the block. Only they are skipped while the
-	// stop holds. The subtree fetch asks the catch-up run's own peer before a verdict, so a peer
-	// that claims a higher height than an honest one cannot silence it.
-	askedPeers []string
-	recheckAt  time.Time
+	// sourcePeers holds the catch-up peers whose own copy of the block named the gone subtree. Only
+	// they are skipped while the stop holds. The subtree list in a block body is not checked against
+	// the header before validation, so a peer could name a subtree that does not exist; skipping
+	// the honest peers that answered 404 for it would let that peer stall catch-up. Another peer's
+	// block gets a catch-up of its own.
+	sourcePeers []string
+	recheckAt   time.Time
 	// recheckAdmitted is set when a catchup item runs because the recheck is due. Only a verdict
 	// from that item sets a new recheckAt. An item that ends without one gets a new recheckAt from
 	// endRecheckAdmission, so each recheck uses up an interval.
@@ -58,14 +60,19 @@ func isPeerNotFound(err error) bool {
 }
 
 // withBlockDataGone attaches the gone record for block's subtree to the all-peers-failed error.
-func withBlockDataGone(err *errors.Error, block *model.Block, subtreeHash *chainhash.Hash, askedPeers []string) *errors.Error {
+func withBlockDataGone(err *errors.Error, block *model.Block, subtreeHash *chainhash.Hash, peersAsked int, sourcePeerID string) *errors.Error {
+	var sourcePeers []string
+	if sourcePeerID != "" {
+		sourcePeers = []string{sourcePeerID}
+	}
+
 	gone := &blockDataGone{
 		blockHash:   *block.Hash(),
 		parentHash:  *block.Header.HashPrevBlock,
 		height:      block.Height,
 		subtreeHash: *subtreeHash,
-		peers:       len(askedPeers),
-		askedPeers:  askedPeers,
+		peers:       peersAsked,
+		sourcePeers: sourcePeers,
 	}
 	err.SetData(blockDataGoneKey, gone)
 
@@ -146,11 +153,11 @@ func (u *Server) stopCatchupForGoneData(ctx context.Context, found *blockDataGon
 	u.blockDataGoneMu.Lock()
 	previous := u.blockDataGone
 	if previous != nil && previous.blockHash == gone.blockHash {
-		gone.askedPeers = unionPeerIDs(previous.askedPeers, gone.askedPeers)
+		gone.sourcePeers = unionPeerIDs(previous.sourcePeers, gone.sourcePeers)
 
 		// Only the run admitted as the due recheck sets a new deadline. A verdict from any other
-		// run keeps it, even one that ends after it, so new peers that answer 404 cannot postpone
-		// the recheck of the peers already skipped.
+		// run keeps it, even one that ends after it, so a verdict on another peer's block cannot
+		// postpone the recheck of the peers already skipped.
 		if !previous.recheckAdmitted {
 			gone.recheckAt = previous.recheckAt
 		}
@@ -166,19 +173,19 @@ func (u *Server) stopCatchupForGoneData(ctx context.Context, found *blockDataGon
 	}
 
 	if gone.peers == 1 {
-		u.logger.Errorf("[catchup] Block %s at height %d cannot be validated: the only peer asked answered 404 for its subtree %s, so its data looks gone. This node stays at height %d and needs a reseed unless another peer serves it. Catchup stops, charges that peer in case it is lagging, and checks again on the first request after %s", gone.blockHash.String(), gone.height, gone.subtreeHash.String(), gone.height-1, blockDataGoneRecheckInterval)
+		u.logger.Errorf("[catchup] Block %s at height %d cannot be validated: the only peer asked answered 404 for its subtree %s, so its data looks gone. This node stays at height %d and needs a reseed unless another peer serves it. Catchup stops asking that peer, charges it in case it is lagging, and checks again on the first request after %s", gone.blockHash.String(), gone.height, gone.subtreeHash.String(), gone.height-1, blockDataGoneRecheckInterval)
 		return true
 	}
 
-	u.logger.Errorf("[catchup] Block %s at height %d cannot be validated: all %d peers asked answered 404 for its subtree %s, so its data looks gone from the network. This node stays at height %d and needs a reseed unless another peer serves it. Catchup stops, adds no charge for these 404s, and checks again on the first request after %s", gone.blockHash.String(), gone.height, gone.peers, gone.subtreeHash.String(), gone.height-1, blockDataGoneRecheckInterval)
+	u.logger.Errorf("[catchup] Block %s at height %d cannot be validated: all %d peers asked answered 404 for its subtree %s, so its data looks gone from the network. This node stays at height %d and needs a reseed unless another peer serves it. Catchup stops asking the peer whose block named that subtree, tries each other peer's block once, adds no charge for these 404s, and checks again on the first request after %s", gone.blockHash.String(), gone.height, gone.peers, gone.subtreeHash.String(), gone.height-1, blockDataGoneRecheckInterval)
 
 	return true
 }
 
 // skipCatchupWhileDataGone reports whether a catch-up should be skipped because the node is still
 // at the parent of a block whose data is gone and the next recheck is not due. It skips only a
-// target announced by a peer that already answered 404, or by no named peer; any other peer is
-// tried. The stop ends when this check finds the tip moved. It fails open, and logs, when the tip
+// target announced by a peer whose own block named the gone subtree, or by no named peer; any
+// other peer is tried. The stop ends when this check finds the tip moved. It fails open, and logs, when the tip
 // cannot be read. The recheck runs on the first item after recheckAt; nothing schedules one.
 func (u *Server) skipCatchupWhileDataGone(ctx context.Context, target *chainhash.Hash, peerID string) bool {
 	u.blockDataGoneMu.Lock()
@@ -214,12 +221,12 @@ func (u *Server) skipCatchupWhileDataGone(ctx context.Context, target *chainhash
 		return false
 	}
 
-	if peerID != "" && !slices.Contains(gone.askedPeers, peerID) {
-		u.logger.Infof("[catchup] Peer %s did not answer 404 for block %s, whose data was gone from the peers asked; trying it", peerID, gone.blockHash.String())
+	if peerID != "" && !slices.Contains(gone.sourcePeers, peerID) {
+		u.logger.Infof("[catchup] Peer %s has not supplied a copy of block %s naming its gone data; trying it", peerID, gone.blockHash.String())
 		return false
 	}
 
-	u.logger.Debugf("[catchup] Skipping catchup towards %s: block %s at height %d has no data on the peers that answered 404; next check at %s", target.String(), gone.blockHash.String(), gone.height, gone.recheckAt.Format(time.RFC3339))
+	u.logger.Debugf("[catchup] Skipping catchup towards %s: block %s at height %d has no data on the peers asked; next check at %s", target.String(), gone.blockHash.String(), gone.height, gone.recheckAt.Format(time.RFC3339))
 
 	return true
 }
@@ -240,14 +247,14 @@ func (u *Server) endRecheckAdmission() {
 	}
 }
 
-// peerAnsweredDataGone reports whether peerID answered 404 for the gone block and the recheck is
-// not yet due, so catch-up does not ask it again as a source.
-func (u *Server) peerAnsweredDataGone(peerID string) bool {
+// peerSkippedForGoneData reports whether peerID's own copy of the gone block named its gone subtree
+// and the recheck is not yet due, so catch-up does not ask it again as a source.
+func (u *Server) peerSkippedForGoneData(peerID string) bool {
 	u.blockDataGoneMu.Lock()
 	gone := u.blockDataGone
 	u.blockDataGoneMu.Unlock()
 
-	return gone != nil && time.Now().Before(gone.recheckAt) && slices.Contains(gone.askedPeers, peerID)
+	return gone != nil && time.Now().Before(gone.recheckAt) && slices.Contains(gone.sourcePeers, peerID)
 }
 
 // unionPeerIDs returns the peer IDs in either list, each once.
