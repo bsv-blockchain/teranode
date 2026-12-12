@@ -223,6 +223,15 @@ test-build-pkgs:
 	@test -n "$(TEST_PKGS)" || { echo "TEST_PKGS is empty"; exit 1; }
 	d="$$(mktemp -d)" && go test -c -o "$$d/" $(TEST_BUILD_FLAGS) $(addprefix ./,$(TEST_PKGS)) && rm -rf "$$d"
 
+# TeraSlab integration tests (testcontainers). Behind the `teraslab` build tag so
+# they are excluded from `make test` — they start a TeraSlab container per test and
+# the full suite far exceeds the 10m default-`test` budget. Run separately with a
+# longer timeout (requires Docker; override the image via TERASLAB_IMAGE).
+.PHONY: test-teraslab
+test-teraslab:
+	@command -v gotestsum >/dev/null 2>&1 || { echo "gotestsum not found. Installing..."; $(MAKE) install-tools; }
+	SETTINGS_CONTEXT=test gotestsum --format pkgname -- -race -tags "testtxmetacache,teraslab" -count=1 -timeout=30m -coverprofile=coverage-teraslab.out -coverpkg=github.com/bsv-blockchain/teranode/stores/utxo/teraslab/... ./stores/utxo/teraslab/...
+
 # run the tests too slow for `make test` under -race and coverage (TERANODE_HEAVY_TESTS), without -race.
 # The PR test job runs it after `make test`.
 .PHONY: test-heavy
