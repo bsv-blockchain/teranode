@@ -25,8 +25,8 @@ import (
 
 const laneConversionCommand = "convert-lane-history"
 
-const laneConversionLongHelp = `Converts the lane history of a stopped node, or with --count-only numbers it without changing any
-store. Completion makes lane input strict at utxostore_laneMigration shadow from the next start of
+const laneConversionLongHelp = `Converts the lane history of a stopped node, or with --count-only numbers it without recording a
+segment. Completion makes lane input strict at utxostore_laneMigration shadow from the next start of
 every process, and lets a node start at rows once a build allows that step.
 
 One scan of the whole store does two things. It audits it, as audit-lane-coverage does, walking
@@ -71,7 +71,7 @@ new --manifest path.
 
 --count-only writes the manifest of the numbering when the scan finds no fault and no read fails,
 gaps or not, prints how many positions it assigns in how many blocks and lists the gaps, and records
-nothing in any store. A fault or a failed read stops it before the manifest, as it stops a run
+no segment and no position. A fault or a failed read stops it before the manifest, as it stops a run
 without it. Run it again with the same --manifest after a failure: it continues the manifest, and
 refuses one that the frozen store no longer gives. A store synced at shadow gets the manifest of an empty segment.
 
@@ -132,7 +132,7 @@ func registerLaneConversionFlags(fs *flag.FlagSet) *laneConversionFlags {
 	return &laneConversionFlags{
 		manifest:      fs.String("manifest", "", "Path of the assignment manifest to write, or to continue after a failed run"),
 		dryRun:        fs.Bool("dry-run", false, "Write no manifest and record no segment; see --help for what it still does"),
-		countOnly:     fs.Bool("count-only", false, "Write the numbering's manifest and record nothing in any store"),
+		countOnly:     fs.Bool("count-only", false, "Write the numbering's manifest and record no segment"),
 		workDir:       fs.String("work-dir", "", "Directory for the numbering's scratch data, removed at the end (default: the directory of --manifest)"),
 		seenCacheMiB:  fs.Int("seen-cache-mib", backfill.ScratchCacheMiB, "Block cache, in MiB, of the set of placed transactions"),
 		workers:       fs.Int("workers", 8, "Aerospike: partitions scanned at once"),
@@ -192,7 +192,7 @@ func laneConversionExecute(logger ulogger.Logger, tSettings *settings.Settings, 
 		}
 
 		if *f.countOnly && *f.reopen {
-			return errors.NewInvalidArgumentError("%s takes --count-only or --reopen, not both: --reopen records a segment, and --count-only records nothing", laneConversionCommand)
+			return errors.NewInvalidArgumentError("%s takes --count-only or --reopen, not both: --reopen records a segment, and --count-only records none", laneConversionCommand)
 		}
 
 		if err := backfill.CheckSeenCacheMiB(*f.seenCacheMiB); err != nil {
@@ -648,7 +648,7 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 }
 
 // countLaneConversion writes the numbering's manifest, unless the run is a dry run, prints what it
-// assigns, and records nothing in any store.
+// assigns, and records no segment and no position.
 func countLaneConversion(ctx context.Context, tally *audit.Tally, plan segmentPlan, index *backfill.SourceIndex, chain *audit.Chain, work string, opts laneConversionOptions, out io.Writer) error {
 	inBlocks, inSuffix := tally.Counts[audit.NumberInBlock], tally.Counts[audit.NumberInSuffix]
 
