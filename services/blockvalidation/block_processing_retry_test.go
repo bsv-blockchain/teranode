@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -13,6 +14,7 @@ import (
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/blockvalidation/testhelpers"
+	"github.com/bsv-blockchain/teranode/services/p2p"
 	"github.com/bsv-blockchain/teranode/services/validator"
 	"github.com/bsv-blockchain/teranode/stores/blob/memory"
 	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
@@ -22,7 +24,9 @@ import (
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/jarcoal/httpmock"
 	"github.com/jellydator/ttlcache/v3"
+	"github.com/libp2p/go-libp2p/core/peer"
 	"github.com/ordishs/gocore"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -207,11 +211,22 @@ func TestProcessCatchupChItem(t *testing.T) {
 		b := testBlock()
 		u.processBlockNotify.Set(*b.Hash(), true, ttlcache.DefaultTTL)
 
+		// A due recheck that moves the tip ends the gone-data stop.
+		stuckTip := testBlock()
+		movedTip := testBlock()
+		movedParent := chainhash.HashH([]byte("moved-parent"))
+		movedTip.Header.HashPrevBlock = &movedParent
+		u.blockDataGone = &blockDataGone{parentHash: *stuckTip.Hash(), height: 417, recheckAt: time.Now().Add(-time.Second)}
+		mockBC := u.blockchainClient.(*blockchain.Mock)
+		mockBC.On("GetBestBlockHeaderUncached", mock.Anything).Return(stuckTip.Header, &model.BlockHeaderMeta{Height: 416}, nil).Once()
+		mockBC.On("GetBestBlockHeaderUncached", mock.Anything).Return(movedTip.Header, &model.BlockHeaderMeta{Height: 417}, nil)
+
 		u.processCatchupChItem(ctx, item(b))
 
 		require.Equal(t, 1, *calls)
 		require.Nil(t, u.processBlockNotify.Get(*b.Hash()))
 		require.Nil(t, u.blockCatchupAttempts.Get(*b.Hash()))
+		require.Nil(t, u.blockDataGone, "tip progress ends the stop")
 	})
 
 	t.Run("service error with no progress counts toward cap", func(t *testing.T) {
@@ -438,6 +453,571 @@ func TestProcessCatchupChItem(t *testing.T) {
 
 		mockBC := u.blockchainClient.(*blockchain.Mock)
 		mockBC.AssertCalled(t, "ReportPeerFailure", mock.Anything, mock.Anything, mock.Anything, "catchup", mock.Anything)
+	})
+
+	// The production shape of a fetch that every peer answered with a 404, as it reaches here.
+	dataGoneChain := func(gone *blockDataGone) error {
+		ext := errors.NewExternalError("all 2 peer attempts failed to fetch subtree aa")
+		ext.SetData(blockDataGoneKey, gone)
+		svcWrap := errors.NewServiceError("failed to fetch subtree data for block bb", markCatchupFailureReported(ext))
+
+		return errors.NewProcessingError("worker failed for block bb", svcWrap)
+	}
+
+	namedBlock := func(name string) *model.Block {
+		prev := chainhash.HashH([]byte(name + "-prev"))
+		mr := chainhash.HashH([]byte(name + "-merkle"))
+		return &model.Block{Header: &model.BlockHeader{HashPrevBlock: &prev, HashMerkleRoot: &mr}, TransactionCount: 1}
+	}
+
+	// Each new announcement is a new target hash, so the per-hash cap never held and the node
+	// retried every minute. The stop is keyed on the stuck tip instead. The first catch-up request
+	// after the recheck interval runs one recheck.
+	t.Run("data gone from every peer stops catchup at the stuck tip and blames no one", func(t *testing.T) {
+		tip := namedBlock("stuck-tip")
+		gone := &blockDataGone{blockHash: chainhash.HashH([]byte("gone")), parentHash: *tip.Hash(), height: 417, subtreeHash: chainhash.HashH([]byte("subtree")), peers: 2}
+
+		u, calls := newServer(3, dataGoneChain(gone))
+		mockBC := u.blockchainClient.(*blockchain.Mock)
+		mockBC.On("GetBestBlockHeaderUncached", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 416}, nil)
+
+		first := namedBlock("target-1")
+		u.processBlockNotify.Set(*first.Hash(), true, ttlcache.DefaultTTL)
+		u.processCatchupChItem(ctx, item(first))
+
+		require.Equal(t, 1, *calls)
+		require.Nil(t, u.processBlockNotify.Get(*first.Hash()))
+		mockBC.AssertNotCalled(t, "ReportPeerFailure", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+		require.InDelta(t, 1, testutil.ToFloat64(prometheusCatchupBlockDataGone), 0)
+		require.Nil(t, u.blockCatchupAttempts.Get(*first.Hash()), "a cycle that recorded a stop stays out of the cap")
+
+		second := namedBlock("target-2")
+		u.processBlockNotify.Set(*second.Hash(), true, ttlcache.DefaultTTL)
+		u.processCatchupChItem(ctx, item(second))
+
+		require.Equal(t, 1, *calls, "a new target from the same stuck tip must not start another catchup")
+		require.Nil(t, u.processBlockNotify.Get(*second.Hash()))
+
+		u.blockDataGoneMu.Lock()
+		u.blockDataGone.recheckAt = time.Now().Add(-time.Second)
+		u.blockDataGoneMu.Unlock()
+
+		u.processCatchupChItem(ctx, item(namedBlock("target-3")))
+
+		require.Equal(t, 2, *calls, "a due recheck runs one catchup in case a peer serves the data again")
+		require.NotNil(t, u.blockDataGone, "still gone after the recheck")
+		require.True(t, u.blockDataGone.recheckAt.After(time.Now()), "the next recheck is scheduled")
+		mockBC.AssertNotCalled(t, "ReportPeerFailure", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+	})
+
+	// Another path can move the tip, or a block before the gone one can fail; the gone block then
+	// does not follow the tip, and a stop keyed on its parent would be wrong.
+	t.Run("data gone for a block that does not follow the tip records no stop", func(t *testing.T) {
+		gone := &blockDataGone{blockHash: chainhash.HashH([]byte("gone-ahead")), parentHash: chainhash.HashH([]byte("not-the-tip")), height: 103, peers: 2}
+
+		u, calls := newServer(3, dataGoneChain(gone))
+		tip := namedBlock("tip-100")
+		mockBC := u.blockchainClient.(*blockchain.Mock)
+		mockBC.On("GetBestBlockHeaderUncached", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 100}, nil)
+		prometheusCatchupBlockDataGone.Set(0)
+
+		u.processCatchupChItem(ctx, item(namedBlock("target-ahead")))
+
+		require.Equal(t, 1, *calls)
+		require.Nil(t, u.blockDataGone)
+		require.InDelta(t, 0, testutil.ToFloat64(prometheusCatchupBlockDataGone), 0)
+		mockBC.AssertNotCalled(t, "ReportPeerFailure", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+	})
+
+	t.Run("data gone is recorded against its parent when the tip cannot be read", func(t *testing.T) {
+		gone := &blockDataGone{blockHash: chainhash.HashH([]byte("gone-unread")), parentHash: chainhash.HashH([]byte("parent")), height: 103, peers: 2}
+
+		u, _ := newServer(3, dataGoneChain(gone))
+		mockBC := u.blockchainClient.(*blockchain.Mock)
+		mockBC.On("GetBestBlockHeaderUncached", mock.Anything).Return(nil, nil, errors.NewServiceUnavailableError("blockchain unavailable"))
+
+		u.processCatchupChItem(ctx, item(namedBlock("target-unread")))
+
+		require.NotNil(t, u.blockDataGone)
+		require.Equal(t, gone.parentHash, u.blockDataGone.parentHash)
+	})
+
+	t.Run("data gone stop fails open when the tip cannot be read", func(t *testing.T) {
+		u, calls := newServer(3, errors.ErrBlockIncomplete)
+		u.blockDataGone = &blockDataGone{parentHash: chainhash.HashH([]byte("stuck")), height: 417, recheckAt: time.Now().Add(time.Hour)}
+
+		mockBC := u.blockchainClient.(*blockchain.Mock)
+		mockBC.On("GetBestBlockHeaderUncached", mock.Anything).Return(nil, nil, errors.NewServiceUnavailableError("blockchain unavailable"))
+
+		u.processCatchupChItem(ctx, item(namedBlock("target-unreadable-tip")))
+
+		require.Equal(t, 1, *calls, "an unreadable tip must not keep catchup stopped")
+		require.NotNil(t, u.blockDataGone, "an unreadable tip does not end the stop either")
+	})
+
+	// A refused or failed primary hands the block to alternative peers, through two loops. Either
+	// one that meets gone data records the stop and skips the peers the verdict named.
+	for _, route := range []string{"a P2P-selected peer", "a cached alternative"} {
+		t.Run("data gone found by "+route+" stops catchup", func(t *testing.T) {
+			tip := namedBlock("stuck-tip-" + route)
+			gone := &blockDataGone{blockHash: chainhash.HashH([]byte("gone-" + route)), parentHash: *tip.Hash(), height: 417, peers: 2, sourcePeers: []string{"selected-peer", "cached-peer"}}
+
+			u, _ := newServer(3, nil)
+			mockBC := u.blockchainClient.(*blockchain.Mock)
+			mockBC.On("GetBestBlockHeaderUncached", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 416}, nil)
+
+			if route == "a P2P-selected peer" {
+				u.p2pClient = &subtreeAttributionP2PClient{peers: []*p2p.PeerInfo{{
+					ID:              peer.ID("selected-peer"),
+					DataHubURL:      "http://selected:8000",
+					Height:          1000,
+					ReputationScore: 50,
+				}}}
+			}
+
+			calls := 0
+			u.catchupFunc = func(_ context.Context, _ *model.Block, _, _ string) error {
+				calls++
+				if calls == 1 {
+					return errors.ErrBlockIncomplete
+				}
+
+				return dataGoneChain(gone)
+			}
+
+			b := namedBlock("target-" + route)
+			u.catchupAlternatives.Set(*b.Hash(), []processBlockCatchup{{block: b, peerID: "cached-peer", baseURL: "http://cached"}}, ttlcache.DefaultTTL)
+
+			u.processCatchupChItem(ctx, item(b))
+
+			require.Equal(t, 2, calls, "the primary, then the one alternative that found the data gone")
+			require.NotNil(t, u.blockDataGone)
+			require.Equal(t, gone.blockHash, u.blockDataGone.blockHash)
+			require.Nil(t, u.blockCatchupAttempts.Get(*b.Hash()), "a cycle that recorded a stop stays out of the cap")
+		})
+
+		for _, moves := range []bool{false, true} {
+			name := "a no-progress catchup through " + route + " keeps the stop"
+			if moves {
+				name = "a catchup through " + route + " that moves the tip ends the stop"
+			}
+
+			t.Run(name, func(t *testing.T) {
+				tip := namedBlock("recheck-tip-" + route)
+
+				u, _ := newServer(3, nil)
+				u.blockDataGone = &blockDataGone{parentHash: *tip.Hash(), height: 417, recheckAt: time.Now().Add(-time.Second)}
+				prometheusCatchupBlockDataGone.Set(1)
+
+				mockBC := u.blockchainClient.(*blockchain.Mock)
+				if moves {
+					// The skip gate reads the stuck tip; the read after the alternative's success sees it moved.
+					mockBC.On("GetBestBlockHeaderUncached", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 416}, nil).Once()
+					mockBC.On("GetBestBlockHeaderUncached", mock.Anything).Return(namedBlock("moved-"+route).Header, &model.BlockHeaderMeta{Height: 417}, nil)
+				} else {
+					mockBC.On("GetBestBlockHeaderUncached", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 416}, nil)
+				}
+
+				if route == "a P2P-selected peer" {
+					u.p2pClient = &subtreeAttributionP2PClient{peers: []*p2p.PeerInfo{{
+						ID:              peer.ID("selected-peer"),
+						DataHubURL:      "http://selected:8000",
+						Height:          1000,
+						ReputationScore: 50,
+					}}}
+				}
+
+				calls := 0
+				u.catchupFunc = func(_ context.Context, _ *model.Block, _, _ string) error {
+					calls++
+					if calls == 1 {
+						return errors.ErrBlockIncomplete
+					}
+
+					return nil
+				}
+
+				b := namedBlock("recheck-target-" + route)
+				u.catchupAlternatives.Set(*b.Hash(), []processBlockCatchup{{block: b, peerID: "cached-peer", baseURL: "http://cached"}}, ttlcache.DefaultTTL)
+
+				u.processCatchupChItem(ctx, item(b))
+
+				require.Equal(t, 2, calls)
+
+				if moves {
+					require.Nil(t, u.blockDataGone)
+					require.InDelta(t, 0, testutil.ToFloat64(prometheusCatchupBlockDataGone), 0)
+
+					return
+				}
+
+				require.NotNil(t, u.blockDataGone)
+				require.InDelta(t, 1, testutil.ToFloat64(prometheusCatchupBlockDataGone), 0)
+			})
+		}
+	}
+
+	// A peer can name a subtree its block does not hold. The stop skips only the peers whose own block
+	// named the gone subtree; any other peer is tried, but a no-op keeps the stop.
+	t.Run("data gone skips only the peers whose block named the gone subtree", func(t *testing.T) {
+		tip := namedBlock("tip-held-by-liars")
+		u, calls := newServer(3, nil)
+		u.blockDataGone = &blockDataGone{parentHash: *tip.Hash(), height: 417, sourcePeers: []string{"liar-1", "liar-2"}, recheckAt: time.Now().Add(time.Hour)}
+		prometheusCatchupBlockDataGone.Set(1)
+
+		mockBC := u.blockchainClient.(*blockchain.Mock)
+		mockBC.On("GetBestBlockHeaderUncached", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 416}, nil)
+
+		u.processCatchupChItem(ctx, processBlockCatchup{block: namedBlock("from-liar"), peerID: "liar-2", baseURL: "http://liar-2"})
+		require.Equal(t, 0, *calls, "a peer whose block named the gone subtree is skipped")
+
+		u.processCatchupChItem(ctx, processBlockCatchup{block: namedBlock("from-honest"), peerID: "honest", baseURL: "http://honest"})
+		require.Equal(t, 1, *calls, "another peer is tried")
+		require.NotNil(t, u.blockDataGone, "a nil result with the same tip keeps the stop")
+		require.InDelta(t, 1, testutil.ToFloat64(prometheusCatchupBlockDataGone), 0)
+
+		u.processCatchupChItem(ctx, processBlockCatchup{block: namedBlock("liar-retry"), peerID: "liar-2", baseURL: "http://liar-2"})
+		require.Equal(t, 1, *calls, "the skipped peer must still be skipped before the recheck")
+	})
+
+	// Another peer may have announced the same block while the item from a skipped peer was
+	// queued, or before the primary found the data gone. Its cached announcement must be tried,
+	// not dropped with the item.
+	for _, route := range []string{"a skipped announcement", "a gone verdict from the primary"} {
+		t.Run(route+" tries a cached peer the stop does not skip", func(t *testing.T) {
+			tip := namedBlock("tip-cached-" + route)
+			gone := &blockDataGone{blockHash: chainhash.HashH([]byte("gone-cached")), parentHash: *tip.Hash(), height: 417, peers: 2, sourcePeers: []string{"liar-1", "liar-2"}}
+
+			u, _ := newServer(3, nil)
+			mockBC := u.blockchainClient.(*blockchain.Mock)
+			mockBC.On("GetBestBlockHeaderUncached", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 416}, nil)
+
+			if route == "a skipped announcement" {
+				stopped := *gone
+				stopped.recheckAt = time.Now().Add(time.Hour)
+				u.blockDataGone = &stopped
+			}
+
+			var asked []string
+			u.catchupFunc = func(_ context.Context, _ *model.Block, peerID, _ string) error {
+				asked = append(asked, peerID)
+				if strings.HasPrefix(peerID, "liar") {
+					found := *gone
+					found.sourcePeers = []string{peerID}
+
+					return dataGoneChain(&found)
+				}
+
+				return nil
+			}
+
+			b := namedBlock("target-cached-" + route)
+			u.catchupAlternatives.Set(*b.Hash(), []processBlockCatchup{
+				{block: b, peerID: "liar-2", baseURL: "http://liar-2"},
+				{block: b, peerID: "honest", baseURL: "http://honest"},
+			}, ttlcache.DefaultTTL)
+
+			u.processCatchupChItem(ctx, processBlockCatchup{block: b, peerID: "liar-1", baseURL: "http://liar-1"})
+
+			if route == "a skipped announcement" {
+				require.Equal(t, []string{"honest"}, asked)
+			} else {
+				require.Equal(t, []string{"liar-1", "liar-2", "honest"}, asked, "a second gone verdict moves on to the next source")
+			}
+
+			require.NotNil(t, u.blockDataGone, "a nil result without tip progress keeps the stop")
+		})
+	}
+
+	for _, due := range []bool{false, true} {
+		t.Run(fmt.Sprintf("a fallback catchup asks a skipped peer only once the recheck is due (due=%v)", due), func(t *testing.T) {
+			tip := namedBlock("tip-fallback")
+			u, _ := newServer(3, nil)
+			recheckAt := time.Now().Add(time.Hour)
+			if due {
+				recheckAt = time.Now().Add(-time.Second)
+			}
+
+			u.blockDataGone = &blockDataGone{parentHash: *tip.Hash(), height: 417, sourcePeers: []string{peer.ID("selected-peer").String()}, recheckAt: recheckAt}
+
+			mockBC := u.blockchainClient.(*blockchain.Mock)
+			mockBC.On("GetBestBlockHeaderUncached", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 416}, nil)
+
+			u.p2pClient = &subtreeAttributionP2PClient{peers: []*p2p.PeerInfo{{
+				ID:              peer.ID("selected-peer"),
+				DataHubURL:      "http://selected:8000",
+				Height:          1000,
+				ReputationScore: 50,
+			}}}
+
+			var asked []string
+			u.catchupFunc = func(_ context.Context, _ *model.Block, peerID, _ string) error {
+				asked = append(asked, peerID)
+				return errors.ErrBlockIncomplete
+			}
+
+			u.processCatchupChItem(ctx, processBlockCatchup{block: namedBlock("target-fallback"), peerID: "honest", baseURL: "http://honest"})
+
+			if due {
+				require.Equal(t, []string{"honest", peer.ID("selected-peer").String()}, asked)
+			} else {
+				require.Equal(t, []string{"honest"}, asked, "the P2P fallback skips the peer whose block named the gone subtree")
+			}
+		})
+	}
+
+	// The P2P walk picks peers at or above the target's height, a wider set than the subtree lookup
+	// asked, so a gone verdict must not end it. A cycle that recorded a stop does not count toward
+	// the cap, so a peer the stop does not skip can still announce the block.
+	t.Run("a gone verdict from a P2P-selected peer moves on and leaves the cap alone", func(t *testing.T) {
+		tip := namedBlock("tip-p2p-walk")
+		gone := &blockDataGone{blockHash: chainhash.HashH([]byte("gone-p2p-walk")), parentHash: *tip.Hash(), height: 417, peers: 2}
+
+		u, _ := newServer(1, nil)
+		mockBC := u.blockchainClient.(*blockchain.Mock)
+		mockBC.On("GetBestBlockHeaderUncached", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 416}, nil)
+
+		goneID, otherID := peer.ID("gone-peer").String(), peer.ID("other-peer").String()
+		u.p2pClient = &subtreeAttributionP2PClient{peers: []*p2p.PeerInfo{
+			{ID: peer.ID("gone-peer"), DataHubURL: "http://gone:8000", Height: 1000, ReputationScore: 90},
+			{ID: peer.ID("other-peer"), DataHubURL: "http://other:8000", Height: 1000, ReputationScore: 50},
+		}}
+
+		var asked []string
+		u.catchupFunc = func(_ context.Context, _ *model.Block, peerID, _ string) error {
+			asked = append(asked, peerID)
+			switch peerID {
+			case goneID:
+				found := *gone
+				found.sourcePeers = []string{goneID, "subtree-peer"}
+
+				return dataGoneChain(&found)
+			case "honest":
+				return nil
+			default:
+				return errors.ErrBlockIncomplete
+			}
+		}
+
+		b := namedBlock("target-p2p-walk")
+		u.processCatchupChItem(ctx, processBlockCatchup{block: b, peerID: "primary", baseURL: "http://primary"})
+
+		require.Equal(t, []string{"primary", goneID, otherID}, asked, "the walk goes on past the gone verdict")
+		require.NotNil(t, u.blockDataGone)
+		require.False(t, u.catchupAttemptsExhausted(b.Hash()), "a cycle that recorded a stop does not count")
+
+		u.processCatchupChItem(ctx, processBlockCatchup{block: b, peerID: "honest", baseURL: "http://honest"})
+		require.Equal(t, "honest", asked[len(asked)-1], "a peer the stop does not skip still runs the block")
+	})
+
+	// A gone verdict with the tip elsewhere (a heavier fork above the fork point) records no stop,
+	// so nothing but the cap limits the retries.
+	t.Run("a gone verdict that records no stop counts toward the cap", func(t *testing.T) {
+		gone := &blockDataGone{blockHash: chainhash.HashH([]byte("gone-elsewhere")), parentHash: chainhash.HashH([]byte("not-the-tip")), height: 417, peers: 2, sourcePeers: []string{"a", "b"}}
+		u, _ := newServer(1, dataGoneChain(gone))
+		mockBC := u.blockchainClient.(*blockchain.Mock)
+		mockBC.On("GetBestBlockHeaderUncached", mock.Anything).Return(namedBlock("tip-elsewhere").Header, &model.BlockHeaderMeta{Height: 500}, nil)
+
+		b := namedBlock("target-elsewhere")
+		u.processCatchupChItem(ctx, item(b))
+
+		require.Nil(t, u.blockDataGone)
+		require.True(t, u.catchupAttemptsExhausted(b.Hash()))
+	})
+
+	// With the tip elsewhere a gone verdict records no stop, so each walk itself skips the peers whose
+	// block the verdict named.
+	t.Run("a walk skips the peers a gone verdict named even when no stop is recorded", func(t *testing.T) {
+		u, _ := newServer(3, nil)
+		mockBC := u.blockchainClient.(*blockchain.Mock)
+		mockBC.On("GetBestBlockHeaderUncached", mock.Anything).Return(namedBlock("tip-no-stop").Header, &model.BlockHeaderMeta{Height: 500}, nil)
+
+		p1, p2 := peer.ID("p2p-1").String(), peer.ID("p2p-2").String()
+		u.p2pClient = &subtreeAttributionP2PClient{peers: []*p2p.PeerInfo{
+			{ID: peer.ID("p2p-1"), DataHubURL: "http://p2p-1:8000", Height: 1000, ReputationScore: 90},
+			{ID: peer.ID("p2p-2"), DataHubURL: "http://p2p-2:8000", Height: 1000, ReputationScore: 50},
+		}}
+
+		// The P2P walk's verdict names a cached source too, so the cached walk starts past it.
+		namesOthers := map[string][]string{p1: {p2, "cached-1"}, "cached-2": {"cached-3"}}
+
+		var asked []string
+		u.catchupFunc = func(_ context.Context, _ *model.Block, peerID, _ string) error {
+			asked = append(asked, peerID)
+			if others, ok := namesOthers[peerID]; ok {
+				return dataGoneChain(&blockDataGone{blockHash: chainhash.HashH([]byte("gone-no-stop")), parentHash: chainhash.HashH([]byte("not-the-tip")), height: 417, peers: 1 + len(others), sourcePeers: append([]string{peerID}, others...)})
+			}
+
+			return errors.ErrBlockIncomplete
+		}
+
+		b := namedBlock("target-no-stop")
+		u.catchupAlternatives.Set(*b.Hash(), []processBlockCatchup{
+			{block: b, peerID: "cached-1", baseURL: "http://cached-1"},
+			{block: b, peerID: "cached-2", baseURL: "http://cached-2"},
+			{block: b, peerID: "cached-3", baseURL: "http://cached-3"},
+		}, ttlcache.DefaultTTL)
+
+		u.processCatchupChItem(ctx, processBlockCatchup{block: b, peerID: "primary", baseURL: "http://primary"})
+
+		require.Equal(t, []string{"primary", p1, "cached-2"}, asked)
+	})
+
+	t.Run("the cached walk skips the peers the primary's gone verdict named when no stop is recorded", func(t *testing.T) {
+		u, _ := newServer(3, nil)
+		mockBC := u.blockchainClient.(*blockchain.Mock)
+		mockBC.On("GetBestBlockHeaderUncached", mock.Anything).Return(namedBlock("tip-primary-no-stop").Header, &model.BlockHeaderMeta{Height: 500}, nil)
+
+		var asked []string
+		u.catchupFunc = func(_ context.Context, _ *model.Block, peerID, _ string) error {
+			asked = append(asked, peerID)
+			if peerID == "primary" {
+				return dataGoneChain(&blockDataGone{blockHash: chainhash.HashH([]byte("gone-primary-no-stop")), parentHash: chainhash.HashH([]byte("not-the-tip")), height: 417, peers: 2, sourcePeers: []string{"primary", "cached-1"}})
+			}
+
+			return errors.ErrBlockIncomplete
+		}
+
+		b := namedBlock("target-primary-no-stop")
+		u.catchupAlternatives.Set(*b.Hash(), []processBlockCatchup{
+			{block: b, peerID: "cached-1", baseURL: "http://cached-1"},
+			{block: b, peerID: "cached-2", baseURL: "http://cached-2"},
+		}, ttlcache.DefaultTTL)
+
+		u.processCatchupChItem(ctx, processBlockCatchup{block: b, peerID: "primary", baseURL: "http://primary"})
+
+		require.Nil(t, u.blockDataGone, "the tip is not the gone block's parent")
+		require.Equal(t, []string{"primary", "cached-2"}, asked)
+	})
+
+	// While the stop holds, a skipped announcement walks the cached sources. A walk that fails counts
+	// toward the cap, unless a later source succeeds; a catchup already running or an FSM refusal
+	// ends the walk and charges no one.
+	for _, tc := range []struct {
+		name      string
+		err       error
+		secondOK  bool
+		wantAsked []string
+		wantCount bool
+		noCharge  bool
+	}{
+		{name: "fails", err: errors.ErrBlockIncomplete, wantAsked: []string{"cached-1", "cached-2"}, wantCount: true},
+		{name: "fails before another succeeds", err: errors.ErrBlockIncomplete, secondOK: true, wantAsked: []string{"cached-1", "cached-2"}},
+		{name: "meets a catchup in progress", err: errors.NewCatchupInProgressError("busy"), wantAsked: []string{"cached-1"}, noCharge: true},
+		{name: "meets an FSM refusal", err: errors.NewStateError("refused"), wantAsked: []string{"cached-1"}, noCharge: true},
+	} {
+		t.Run("a skipped announcement whose cached source "+tc.name, func(t *testing.T) {
+			tip := namedBlock("tip-skip-" + tc.name)
+			u, _ := newServer(1, nil)
+			u.blockDataGone = &blockDataGone{parentHash: *tip.Hash(), height: 417, sourcePeers: []string{"liar"}, recheckAt: time.Now().Add(time.Hour)}
+
+			mockBC := u.blockchainClient.(*blockchain.Mock)
+			mockBC.On("GetBestBlockHeaderUncached", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 416}, nil)
+
+			recorder := &subtreeAttributionP2PClient{}
+			u.p2pClient = recorder
+
+			var asked []string
+			u.catchupFunc = func(_ context.Context, _ *model.Block, peerID, _ string) error {
+				asked = append(asked, peerID)
+				if tc.secondOK && peerID == "cached-2" {
+					return nil
+				}
+
+				return tc.err
+			}
+
+			b := namedBlock("target-skip-" + tc.name)
+			u.catchupAlternatives.Set(*b.Hash(), []processBlockCatchup{
+				{block: b, peerID: "cached-1", baseURL: "http://cached-1"},
+				{block: b, peerID: "cached-2", baseURL: "http://cached-2"},
+			}, ttlcache.DefaultTTL)
+
+			u.processCatchupChItem(ctx, processBlockCatchup{block: b, peerID: "liar", baseURL: "http://liar"})
+
+			require.Equal(t, tc.wantAsked, asked)
+			require.Equal(t, tc.wantCount, u.catchupAttemptsExhausted(b.Hash()))
+
+			if tc.noCharge {
+				require.Zero(t, recorder.charged("cached-1"), "not the peer's fault")
+			}
+		})
+	}
+
+	t.Run("a repeat stop at the same tip keeps every skipped peer", func(t *testing.T) {
+		tip := namedBlock("tip-repeat")
+		u, _ := newServer(3, nil)
+		mockBC := u.blockchainClient.(*blockchain.Mock)
+		mockBC.On("GetBestBlockHeaderUncached", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 416}, nil)
+
+		goneHash := chainhash.HashH([]byte("gone-repeat"))
+		u.stopCatchupForGoneData(ctx, &blockDataGone{blockHash: goneHash, parentHash: *tip.Hash(), height: 417, peers: 1, sourcePeers: []string{"first"}})
+		firstRecheck := u.blockDataGone.recheckAt
+		u.stopCatchupForGoneData(ctx, &blockDataGone{blockHash: goneHash, parentHash: *tip.Hash(), height: 417, peers: 1, sourcePeers: []string{"second"}})
+
+		require.Equal(t, []string{"first", "second"}, u.blockDataGone.sourcePeers)
+		require.Equal(t, firstRecheck, u.blockDataGone.recheckAt, "a repeat verdict before the recheck must not postpone it")
+
+		// A verdict for another child of the same tip keeps the peers skipped for the first.
+		u.stopCatchupForGoneData(ctx, &blockDataGone{blockHash: chainhash.HashH([]byte("gone-repeat-sibling")), parentHash: *tip.Hash(), height: 417, peers: 1, sourcePeers: []string{"sibling"}})
+		require.Equal(t, []string{"first", "second", "sibling"}, u.blockDataGone.sourcePeers)
+		require.Equal(t, firstRecheck, u.blockDataGone.recheckAt, "a verdict on another child must not postpone the recheck")
+		require.True(t, u.skipCatchupWhileDataGone(ctx, &goneHash, "first"), "a peer skipped for one child stays skipped")
+
+		// Verdicts alternating between the two children are repeats, so each block's error is logged once.
+		u.stopCatchupForGoneData(ctx, &blockDataGone{blockHash: goneHash, parentHash: *tip.Hash(), height: 417, peers: 1, sourcePeers: []string{"first"}})
+		require.Equal(t, []chainhash.Hash{goneHash, chainhash.HashH([]byte("gone-repeat-sibling"))}, u.blockDataGone.goneBlocks)
+
+		// A verdict that lands after the deadline from a run not admitted as the recheck keeps it.
+		pastDue := time.Now().Add(-time.Second)
+		u.blockDataGone.recheckAt = pastDue
+		u.stopCatchupForGoneData(ctx, &blockDataGone{blockHash: goneHash, parentHash: *tip.Hash(), height: 417, peers: 1, sourcePeers: []string{"third"}})
+		require.Equal(t, pastDue, u.blockDataGone.recheckAt, "a run that was not the recheck must not postpone it")
+
+		// The run admitted as the due recheck sets the next deadline, once.
+		require.False(t, u.skipCatchupWhileDataGone(ctx, &goneHash, "first"), "a due recheck runs")
+		u.stopCatchupForGoneData(ctx, &blockDataGone{blockHash: goneHash, parentHash: *tip.Hash(), height: 417, peers: 1, sourcePeers: []string{"first"}})
+		nextRecheck := u.blockDataGone.recheckAt
+		require.True(t, nextRecheck.After(time.Now()), "a due recheck's verdict sets a new deadline")
+		u.stopCatchupForGoneData(ctx, &blockDataGone{blockHash: goneHash, parentHash: *tip.Hash(), height: 417, peers: 1, sourcePeers: []string{"fourth"}})
+		require.Equal(t, nextRecheck, u.blockDataGone.recheckAt, "a later verdict in the same stop keeps the new deadline")
+	})
+
+	t.Run("a recheck that ends without a verdict waits a full interval before the next one", func(t *testing.T) {
+		tip := namedBlock("tip-recheck-no-verdict")
+		u, _ := newServer(3, errors.ErrBlockIncomplete)
+		mockBC := u.blockchainClient.(*blockchain.Mock)
+		mockBC.On("GetBestBlockHeaderUncached", mock.Anything).Return(tip.Header, &model.BlockHeaderMeta{Height: 416}, nil)
+
+		goneHash := chainhash.HashH([]byte("gone-recheck-no-verdict"))
+		pastDue := time.Now().Add(-time.Second)
+		u.blockDataGone = &blockDataGone{blockHash: goneHash, parentHash: *tip.Hash(), height: 417, peers: 1, sourcePeers: []string{"first"}, recheckAt: pastDue}
+
+		u.processCatchupChItem(ctx, item(namedBlock("recheck-target")))
+		require.False(t, u.blockDataGone.recheckAdmitted, "the admission ends with its item")
+
+		nextRecheck := u.blockDataGone.recheckAt
+		require.True(t, nextRecheck.After(time.Now()), "the recheck used up an interval")
+		require.True(t, u.skipCatchupWhileDataGone(ctx, &goneHash, "first"), "a skipped peer is skipped again until the next recheck")
+
+		u.stopCatchupForGoneData(ctx, &blockDataGone{blockHash: goneHash, parentHash: *tip.Hash(), height: 417, peers: 1, sourcePeers: []string{"later"}})
+		require.Equal(t, nextRecheck, u.blockDataGone.recheckAt, "a later run's verdict must not postpone the recheck")
+	})
+
+	t.Run("data gone ends when the tip moves", func(t *testing.T) {
+		u, calls := newServer(3, errors.ErrBlockIncomplete)
+		u.blockDataGone = &blockDataGone{parentHash: chainhash.HashH([]byte("old-tip")), height: 417, recheckAt: time.Now().Add(time.Hour)}
+		prometheusCatchupBlockDataGone.Set(1)
+
+		movedTip := namedBlock("moved-tip")
+		mockBC := u.blockchainClient.(*blockchain.Mock)
+		mockBC.On("GetBestBlockHeaderUncached", mock.Anything).Return(movedTip.Header, &model.BlockHeaderMeta{Height: 420}, nil)
+
+		u.processCatchupChItem(ctx, item(namedBlock("target-after-move")))
+
+		require.Equal(t, 1, *calls)
+		require.Nil(t, u.blockDataGone)
+		require.InDelta(t, 0, testutil.ToFloat64(prometheusCatchupBlockDataGone), 0)
 	})
 
 	t.Run("invalid block clears notify without counting toward cap", func(t *testing.T) {

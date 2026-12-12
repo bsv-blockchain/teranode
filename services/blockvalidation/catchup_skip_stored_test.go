@@ -256,7 +256,7 @@ func TestOrderedDelivery_CarriesAlreadyStored(t *testing.T) {
 	var size atomic.Int64
 	size.Store(1)
 
-	require.NoError(t, server.orderedDelivery(context.Background(), resultQueue, validateBlocksChan, 1, blocks[1], &size))
+	require.NoError(t, server.orderedDelivery(context.Background(), resultQueue, validateBlocksChan, 1, blocks[1], &size, nil))
 
 	item := <-validateBlocksChan
 	require.True(t, item.alreadyStored)

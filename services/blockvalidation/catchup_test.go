@@ -20,6 +20,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/adaptivefetch"
+	"github.com/bsv-blockchain/teranode/pkg/fileformat"
 	"github.com/bsv-blockchain/teranode/services/blockassembly"
 	"github.com/bsv-blockchain/teranode/services/blockassembly/blockassembly_api"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
@@ -5142,4 +5143,68 @@ func TestCatchupTargetHash_IgnoresARegistryTipWeAlreadyHold(t *testing.T) {
 
 		require.Equal(t, announced.Hash(), server.catchupTargetHash(context.Background(), announced, ""))
 	})
+}
+
+// A block whose data is gone from every peer ends the run, but the blocks before it are still
+// validated: the gone error must not cancel their validation.
+func TestFetchAndValidateBlocks_GoneBlockLetsTheBlocksBeforeItValidate(t *testing.T) {
+	server, mockBlockchainClient, _, cleanup := setupTestCatchupServer(t)
+	defer cleanup()
+
+	expectFSMRunning(mockBlockchainClient)
+
+	blocks := testhelpers.CreateTestBlockChain(t, 4)
+	b1, b2, b3 := blocks[1], blocks[2], blocks[3]
+
+	// Not stored when catchup starts or when the workers prewarm, stored by the time validation
+	// reaches them, so validation ends at the stored check. The first check is slow, so the run's
+	// error arrives while validation is still on the first block.
+	mockBlockchainClient.On("GetBlockHeader", mock.Anything, b1.Header.Hash()).Return(nil, nil, errors.NewBlockNotFoundError("not stored")).Once()
+	mockBlockchainClient.On("GetBlockHeader", mock.Anything, mock.Anything).Return(b1.Header, &model.BlockHeaderMeta{Height: 1}, nil)
+	mockBlockchainClient.On("GetBlockExists", mock.Anything, b1.Header.Hash()).Return(false, nil).Once()
+	mockBlockchainClient.On("GetBlockExists", mock.Anything, b1.Header.Hash()).Return(true, nil).After(200 * time.Millisecond)
+	mockBlockchainClient.On("GetBlockExists", mock.Anything, b2.Header.Hash()).Return(false, nil).Once()
+	mockBlockchainClient.On("GetBlockExists", mock.Anything, b2.Header.Hash()).Return(true, nil)
+	mockBlockchainClient.On("GetBlockExists", mock.Anything, b3.Header.Hash()).Return(false, nil)
+	mockBlockchainClient.On("GetBestBlockHeaderUncached", mock.Anything).Return(b2.Header, &model.BlockHeaderMeta{Height: 2}, nil)
+
+	goneErr := errors.NewExternalError("all 2 peer attempts failed to fetch subtree aa")
+	goneErr.SetData(blockDataGoneKey, &blockDataGone{blockHash: *b3.Hash(), parentHash: *b2.Hash(), height: 3, peers: 2})
+
+	server.fetchSubtreeDataForBlockFn = func(_ context.Context, block *model.Block, _, _ string) (map[string]struct{}, map[chainhash.Hash]map[fileformat.FileType]struct{}, error) {
+		if *block.Hash() == *b3.Hash() {
+			return nil, nil, goneErr
+		}
+
+		time.Sleep(50 * time.Millisecond)
+
+		return nil, nil, nil
+	}
+
+	httpmock.ActivateNonDefault(util.HTTPClient())
+	defer httpmock.DeactivateAndReset()
+
+	var blocksBytes []byte
+	for _, block := range []*model.Block{b3, b2, b1} {
+		blockBytes, err := block.Bytes()
+		require.NoError(t, err)
+		blocksBytes = append(blocksBytes, blockBytes...)
+	}
+	httpmock.RegisterNoResponder(httpmock.NewBytesResponder(200, blocksBytes))
+
+	catchupCtx := &CatchupContext{
+		blockUpTo:          b3,
+		baseURL:            "http://peer",
+		peerID:             "peer",
+		blockHeaders:       []*model.BlockHeader{b1.Header, b2.Header, b3.Header},
+		commonAncestorMeta: &model.BlockHeaderMeta{Height: 0},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	err := server.fetchAndValidateBlocks(ctx, catchupCtx)
+	require.Error(t, err)
+	require.NotNil(t, blockDataGoneFrom(err), "the run must still end with the gone verdict")
+	mockBlockchainClient.AssertCalled(t, "GetBlockHeader", mock.Anything, b2.Header.Hash())
 }

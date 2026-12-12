@@ -1113,6 +1113,63 @@ func TestIsLocalCatchupFault(t *testing.T) {
 	}
 }
 
+// TestReleaseCatchupLock_DataGoneIsLabelled: a cycle that ends because the block's data is gone
+// shows as peer_data_gone and adds no charge of its own. A lone peer's 404, recorded by the fetch, is
+// still charged.
+func TestReleaseCatchupLock_DataGoneIsLabelled(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		peers       int
+		recorded    bool
+		wantCharged bool
+	}{
+		{name: "every peer answered 404", peers: 2},
+		{name: "the only peer answered 404", peers: 1, recorded: true, wantCharged: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server, _, _, cleanup := setupTestCatchupServer(t)
+			defer cleanup()
+
+			recorder := newPeerFailureRecordingP2PClient()
+			server.p2pClient = recorder
+
+			header := testhelpers.CreateTestHeaders(t, 1)[0]
+			ctx := &CatchupContext{
+				blockUpTo: &model.Block{Header: header, Height: 1000},
+				baseURL:   "http://primary:8000",
+				peerID:    "primary",
+				startTime: time.Now(),
+			}
+
+			require.NoError(t, server.acquireCatchupLock(ctx))
+
+			notFound := markPeerNotFound(errors.NewServiceError("subtree not found"), errors.NewNotFoundError("404"))
+			if tc.recorded {
+				server.recordCatchupPeerFailure("primary", notFound)
+			}
+
+			ext := errors.NewExternalError("all peer attempts failed to fetch subtree abc", notFound)
+			ext.SetData(blockDataGoneKey, &blockDataGone{height: 1000, peers: tc.peers})
+			relErr := markCatchupFailureReported(ext)
+			server.releaseCatchupLock(ctx, &relErr)
+
+			recorder.mu.Lock()
+			defer recorder.mu.Unlock()
+
+			if tc.wantCharged {
+				require.Equal(t, 1, recorder.failuresByPeer["primary"])
+			} else {
+				require.Empty(t, recorder.failuresByPeer)
+				require.Empty(t, recorder.errorMsgsByPeer)
+			}
+
+			status := server.getCatchupStatusInternal()
+			require.NotNil(t, status.PreviousAttempt)
+			require.Equal(t, "peer_data_gone", status.PreviousAttempt.ErrorType)
+		})
+	}
+}
+
 // An inherited-invalid verdict is not reported malicious and opens no peer-error window.
 // A plain consensus failure from the same peer is still reported.
 func TestReleaseCatchupLock_InheritedInvalidIsNotChargedToPeer(t *testing.T) {

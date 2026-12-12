@@ -23,6 +23,7 @@ import (
 	blockchain_store "github.com/bsv-blockchain/teranode/stores/blockchain"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
+	"github.com/bsv-blockchain/teranode/test/utils/transactions"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/expiringmap"
@@ -244,4 +245,61 @@ func newSetMinedFixture(tb testing.TB, txs int, opts ...setMinedFixtureOption) *
 	tb.Cleanup(f.bv.StopCaches)
 
 	return f
+}
+
+// twoSubtrees is the body of a two-subtree block as peers serve it: subtree 0 holds the coinbase
+// placeholder and three spends, subtree 1 two more spends. nodes is what /subtree serves and data
+// what /subtree_data serves.
+type twoSubtrees struct {
+	firstHash, secondHash   *chainhash.Hash
+	firstNodes, secondNodes []byte
+	firstData, secondData   []byte
+}
+
+func newTwoSubtrees(t *testing.T) twoSubtrees {
+	t.Helper()
+
+	// CreateTestTransactionChainWithCount returns count-1 transactions: a coinbase and five spends.
+	txs := transactions.CreateTestTransactionChainWithCount(t, 7)
+
+	first, err := subtreepkg.NewIncompleteTreeByLeafCount(4)
+	require.NoError(t, err)
+	require.NoError(t, first.AddCoinbaseNode())
+
+	firstNodes := append([]byte{}, subtreepkg.CoinbasePlaceholderHashValue[:]...)
+	firstData := subtreepkg.NewSubtreeData(first)
+	require.NoError(t, firstData.AddTx(txs[0], 0))
+
+	for i := 1; i <= 3; i++ {
+		require.NoError(t, first.AddNode(*txs[i].TxIDChainHash(), uint64(i), uint64(10+i)))
+		firstNodes = append(firstNodes, txs[i].TxIDChainHash()[:]...)
+		require.NoError(t, firstData.AddTx(txs[i], i))
+	}
+
+	second, err := subtreepkg.NewIncompleteTreeByLeafCount(2)
+	require.NoError(t, err)
+
+	var secondNodes []byte
+
+	for i := 4; i <= 5; i++ {
+		require.NoError(t, second.AddNode(*txs[i].TxIDChainHash(), uint64(i), uint64(10+i)))
+		secondNodes = append(secondNodes, txs[i].TxIDChainHash()[:]...)
+	}
+
+	secondData := subtreepkg.NewSubtreeData(second)
+	for i := 4; i <= 5; i++ {
+		require.NoError(t, secondData.AddTx(txs[i], i-4))
+	}
+
+	firstDataBytes, err := firstData.Serialize()
+	require.NoError(t, err)
+	secondDataBytes, err := secondData.Serialize()
+	require.NoError(t, err)
+	require.False(t, first.RootHash().IsEqual(second.RootHash()))
+
+	return twoSubtrees{
+		firstHash: first.RootHash(), secondHash: second.RootHash(),
+		firstNodes: firstNodes, secondNodes: secondNodes,
+		firstData: firstDataBytes, secondData: secondDataBytes,
+	}
 }

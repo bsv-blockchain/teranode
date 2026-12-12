@@ -2,8 +2,10 @@ package blockvalidation
 
 import (
 	"context"
+	"slices"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 )
 
@@ -95,17 +97,29 @@ func (u *Server) selectBestPeersForCatchup(ctx context.Context, targetHeight uin
 	return peers, nil
 }
 
+// catchupWalk is what a walk over alternative catch-up sources found.
+type catchupWalk struct {
+	// succeeded is true when a source's catchup succeeded.
+	succeeded bool
+	// localPanic is true when a source's catchup returned a local-panic error (isLocalPanic,
+	// BV-STARTUP-007). That is a bug in this node, the same for every peer, so the walk tried no
+	// further source and charged none. The caller ends the cycle as the primary path does.
+	localPanic bool
+	// goneStop is true when a source found a block's data gone and a stop was recorded.
+	goneStop bool
+	// failed is true when a source failed some other way and was charged.
+	failed bool
+	// goneSources holds the peers whose own block named the subtree in a gone verdict the walk was
+	// given or met, so they are skipped even when no stop was recorded.
+	goneSources []string
+}
+
 // tryAlternativePeersForCatchup attempts catchup with alternative peers from the P2P service.
-// It skips the excludePeerID and any peers marked as malicious.
-// succeeded is true if catchup succeeded with any peer.
-//
-// stoppedOnLocalPanic is true if it stopped because an alternative's catchup returned a
-// local-panic error (isLocalPanic, BV-STARTUP-007): the waiter error of a validation that
-// panicked on another goroutine, or the error of an errgroup goroutine that panicked. That is a
-// bug in this node, the same for every peer, so it tries no further peer and charges none. The
-// caller then ends the cycle as the primary path does for that error: it counts the attempt
-// unless the cycle made progress, clears the markers, and walks no cached alternatives.
-func (u *Server) tryAlternativePeersForCatchup(ctx context.Context, block *model.Block, excludePeerID string) (succeeded, stoppedOnLocalPanic bool) {
+// It skips the excludePeerID, any peers marked as malicious, and peers whose own block named a
+// subtree whose data is gone. A gone verdict records the stop and moves on to the next peer.
+func (u *Server) tryAlternativePeersForCatchup(ctx context.Context, block *model.Block, excludePeerID string) catchupWalk {
+	var walk catchupWalk
+
 	blockHash := block.Hash()
 	bestPeers, peerErr := u.selectBestPeersForCatchup(ctx, block.Height)
 	if peerErr != nil {
@@ -113,7 +127,7 @@ func (u *Server) tryAlternativePeersForCatchup(ctx context.Context, block *model
 	}
 
 	if len(bestPeers) == 0 {
-		return false, false
+		return walk
 	}
 
 	// catchupFunc is u.catchup in production. A Server literal in a test may leave it nil.
@@ -134,6 +148,10 @@ func (u *Server) tryAlternativePeersForCatchup(ctx context.Context, block *model
 			continue
 		}
 
+		if u.peerSkippedForGoneData(bestPeer.ID) || slices.Contains(walk.goneSources, bestPeer.ID) {
+			continue
+		}
+
 		u.logger.Debugf("[catchup] Trying peer %s (score: %.2f) for block %s", bestPeer.ID, bestPeer.CatchupReputationScore, blockHash.String())
 
 		altErr := runCatchup(ctx, block, bestPeer.ID, bestPeer.DataHubURL)
@@ -141,17 +159,122 @@ func (u *Server) tryAlternativePeersForCatchup(ctx context.Context, block *model
 			u.logger.Debugf("[catchup] Successfully processed block %s from peer %s", blockHash.String(), bestPeer.ID)
 			u.processBlockNotify.Delete(*blockHash)
 			u.catchupAlternatives.Delete(*blockHash)
-			return true, false
+			u.clearBlockDataGoneIfTipMoved(ctx)
+
+			walk.succeeded = true
+
+			return walk
 		}
 
 		if isLocalPanic(altErr) {
 			u.logger.Warnf("[catchup] Peer %s: a goroutine panicked in this node validating block %s; trying no further peers: %v", bestPeer.ID, blockHash.String(), altErr)
-			return false, true
+
+			walk.localPanic = true
+
+			return walk
+		}
+
+		// Every peer this run asked answered 404 for a block's data. Record the stop, add no
+		// charge (the fetch charged a lone peer's 404), and try the next peer: this walk picks
+		// peers at or above the target's height, a wider set than the subtree lookup asked.
+		if gone := blockDataGoneFrom(altErr); gone != nil {
+			walk.goneStop = u.stopCatchupForGoneData(ctx, gone) || walk.goneStop
+			walk.goneSources = append(walk.goneSources, gone.sourcePeers...)
+
+			continue
 		}
 
 		u.logger.Warnf("[catchup] Peer %s failed for block %s: %v", bestPeer.ID, blockHash.String(), altErr)
 		u.reportCatchupFailureForError(ctx, bestPeer.ID, altErr)
+
+		walk.failed = true
 	}
 
-	return false, false
+	return walk
+}
+
+// tryCachedCatchupAlternatives runs catchup for blockHash with each cached alternative source in
+// turn, skipping excludePeerID, peers marked malicious, and peers whose own block named a subtree
+// whose data is gone, including the peers in skip. A gone verdict records the stop and moves on to the next source. A local
+// panic, a catchup already in progress or an FSM refusal ends the walk; the last two charge no
+// peer, as on the primary path.
+func (u *Server) tryCachedCatchupAlternatives(ctx context.Context, blockHash *chainhash.Hash, excludePeerID string, skip []string) catchupWalk {
+	walk := catchupWalk{goneSources: slices.Clone(skip)}
+
+	alternatives := u.catchupAlternatives.Get(*blockHash)
+	if alternatives == nil || alternatives.Value() == nil {
+		u.logger.Infof("[catchup] No cached alternative sources available for block %s", blockHash.String())
+		return walk
+	}
+
+	altList := alternatives.Value()
+	u.logger.Infof("[catchup] Trying %d cached alternative sources for block %s", len(altList), blockHash.String())
+
+	for _, alt := range altList {
+		// Skip the same peer that just failed
+		if alt.peerID == excludePeerID {
+			continue
+		}
+
+		// Check if peer is truly malicious (serving invalid blocks)
+		// Don't filter by isPeerBad - low reputation peers might still work for catchup
+		if u.isPeerMalicious(ctx, alt.peerID) {
+			u.logger.Warnf("[catchup] Skipping alternative peer %s - marked as malicious", alt.peerID)
+			continue
+		}
+
+		if u.peerSkippedForGoneData(alt.peerID) || slices.Contains(walk.goneSources, alt.peerID) {
+			continue
+		}
+
+		u.logger.Infof("[catchup] Trying cached alternative peer %s for block %s", alt.peerID, blockHash.String())
+
+		altErr := u.catchupFunc(ctx, alt.block, alt.peerID, alt.baseURL)
+		if altErr == nil {
+			u.logger.Infof("[catchup] Successfully processed block %s from alternative peer %s", blockHash.String(), alt.peerID)
+			// Clear processing marker, alternatives, and the attempt counter.
+			u.processBlockNotify.Delete(*blockHash)
+			u.catchupAlternatives.Delete(*blockHash)
+			u.clearCatchupAttempts(blockHash)
+			u.clearBlockDataGoneIfTipMoved(ctx)
+
+			walk.succeeded = true
+
+			return walk
+		}
+
+		if gone := blockDataGoneFrom(altErr); gone != nil {
+			// Every peer this run asked answered 404. Record the stop, which adds the peer whose
+			// block named the subtree to the skipped list, add no charge, and try the next alternative.
+			walk.goneStop = u.stopCatchupForGoneData(ctx, gone) || walk.goneStop
+			walk.goneSources = append(walk.goneSources, gone.sourcePeers...)
+
+			continue
+		}
+
+		if isLocalPanic(altErr) {
+			// A goroutine panicked in this node, a bug that is the same for every peer. Try no
+			// further alternative and charge none.
+			u.logger.Warnf("[catchup] Alternative peer %s: a goroutine panicked in this node validating block %s; trying no further alternatives: %v", alt.peerID, blockHash.String(), altErr)
+
+			walk.localPanic = true
+
+			return walk
+		}
+
+		// Another catchup holds the slot, or the FSM refused the transition. Neither is the peer's
+		// fault, and the next alternative would meet the same refusal.
+		if errors.Is(altErr, errors.ErrCatchupInProgress) || errors.Is(altErr, errors.ErrStateError) {
+			u.logger.Infof("[catchup] Alternative peer %s not run for block %s; trying no further alternatives: %v", alt.peerID, blockHash.String(), altErr)
+
+			return walk
+		}
+
+		u.logger.Warnf("[catchup] Alternative peer %s also failed for block %s: %v", alt.peerID, blockHash.String(), altErr)
+		u.reportCatchupFailureForError(ctx, alt.peerID, altErr)
+
+		walk.failed = true
+	}
+
+	return walk
 }

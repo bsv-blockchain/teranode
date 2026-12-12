@@ -965,7 +965,7 @@ func TestBatchFetchAndDistribute_BoundsPeerFetchDeadline(t *testing.T) {
 
 	workQueue := make(chan workItem, 1)
 
-	err := suite.Server.batchFetchAndDistribute(context.Background(), blockHeaders, workQueue, "peerA", "http://test-peer", targetBlock, 1, 0)
+	err := suite.Server.batchFetchAndDistribute(context.Background(), blockHeaders, workQueue, "peerA", "http://test-peer", targetBlock, 1, 0, nil)
 	require.NoError(t, err)
 
 	require.True(t, sawDeadline, "peer block-batch fetch must run under a bounded context deadline, not an unbounded one")
@@ -6478,4 +6478,387 @@ func TestFetchAndStoreSubtreeAndSubtreeData_TruncatedLocalSubtreeIsLocal(t *test
 
 	server.reportCatchupFailureForError(ctx, primaryID, err)
 	require.Zero(t, p2pClient.totalCharges(), "our own file must not be charged to any peer")
+}
+
+// lookupFailingP2PClient fails the catch-up peer lookup, so nobody but the primary was asked.
+type lookupFailingP2PClient struct {
+	*subtreeAttributionP2PClient
+}
+
+func (c *lookupFailingP2PClient) GetPeersForCatchup(_ context.Context) ([]*p2p.PeerInfo, error) {
+	return nil, errors.NewServiceUnavailableError("p2p service unavailable")
+}
+
+// TestFetchAndStoreSubtreeAndSubtreeData_EveryPeerAnswersNotFound pins when a block's data counts
+// as gone: every peer catch-up asked answered 404. No peer is charged for it unless it was the only one asked. Any other mix
+// keeps today's charges and is not called gone.
+func TestFetchAndStoreSubtreeAndSubtreeData_EveryPeerAnswersNotFound(t *testing.T) {
+	const (
+		primaryURL = "http://primary-peer:8000"
+		altURL     = "http://alternative-peer:8000"
+		primaryID  = "12D3KooWL1NF6fdTJ9cucEuwvuX8V8KtpJZZnUE4umdLBuK15eUZ"
+	)
+
+	altID := peer.ID("alternative-peer")
+	parent := chainhash.HashH([]byte("data-gone-parent"))
+	merkle := chainhash.HashH([]byte("data-gone-merkle"))
+
+	// A real subtree list, so a row can keep it on disk and reach the /subtree_data request.
+	list, err := subtreepkg.NewIncompleteTreeByLeafCount(2)
+	require.NoError(t, err)
+	require.NoError(t, list.AddNode(chainhash.HashH([]byte("data-gone-tx-1")), 1, 10))
+	require.NoError(t, list.AddNode(chainhash.HashH([]byte("data-gone-tx-2")), 1, 10))
+	listBytes, err := list.Serialize()
+	require.NoError(t, err)
+	subtreeHash := *list.RootHash()
+
+	block := &model.Block{Header: &model.BlockHeader{HashPrevBlock: &parent, HashMerkleRoot: &merkle}, Height: 417, Subtrees: []*chainhash.Hash{&subtreeHash}}
+
+	for _, tc := range []struct {
+		name           string
+		altStatus      int
+		lookupFails    bool
+		noAlternatives bool
+		cancelAfter404 bool
+		// listStored keeps the subtree list on disk, so every peer is asked only for its data.
+		listStored bool
+		// bypassThen404 has the primary serve an unusable list, then answer 404 to the cache-bypass retry.
+		bypassThen404 bool
+		wantGone      bool
+		wantPeers     int
+		wantCharged   []string
+		wantUncharged []string
+	}{
+		{name: "every peer answers 404", altStatus: http.StatusNotFound, wantGone: true, wantPeers: 2, wantUncharged: []string{primaryID, altID.String()}},
+		{name: "the only peer answers 404", noAlternatives: true, wantGone: true, wantPeers: 1, wantCharged: []string{primaryID}},
+		{name: "one peer fails another way", altStatus: http.StatusInternalServerError, wantCharged: []string{primaryID, altID.String()}},
+		{name: "the peer lookup fails", lookupFails: true, wantCharged: []string{primaryID}},
+		{name: "our own cancellation after a 404", altStatus: http.StatusInternalServerError, cancelAfter404: true, wantUncharged: []string{primaryID, altID.String()}},
+		{name: "every peer answers 404 for the data of a list we hold", listStored: true, wantGone: true, wantPeers: 2, wantUncharged: []string{primaryID, altID.String()}},
+		{name: "the cache-bypass retry answers 404", altStatus: http.StatusNotFound, bypassThen404: true, wantGone: true, wantPeers: 2, wantUncharged: []string{primaryID, altID.String()}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := &subtreeAttributionP2PClient{peers: []*p2p.PeerInfo{{
+				ID:              altID,
+				DataHubURL:      altURL,
+				Height:          1000,
+				ReputationScore: 50,
+			}}}
+
+			if tc.noAlternatives {
+				recorder.peers = nil
+			}
+
+			var p2pClient P2PClientI = recorder
+			if tc.lookupFails {
+				p2pClient = &lookupFailingP2PClient{subtreeAttributionP2PClient: recorder}
+			}
+
+			server := &Server{
+				logger:           ulogger.TestLogger{},
+				subtreeStore:     memory.New(),
+				settings:         test.CreateBaseTestSettings(t),
+				p2pClient:        p2pClient,
+				activeCatchupCtx: &CatchupContext{},
+			}
+
+			httpmock.ActivateNonDefault(util.HTTPClient())
+			defer httpmock.DeactivateAndReset()
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			if tc.listStored {
+				require.NoError(t, server.subtreeStore.Set(ctx, subtreeHash[:], fileformat.FileTypeSubtreeToCheck, listBytes))
+				httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree_data/%s", primaryURL, subtreeHash.String()), httpmock.NewStringResponder(http.StatusNotFound, "not found"))
+				httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree_data/%s", altURL, subtreeHash.String()), httpmock.NewStringResponder(http.StatusNotFound, "not found"))
+			}
+
+			primaryCalls := 0
+			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree/%s", primaryURL, subtreeHash.String()), func(*http.Request) (*http.Response, error) {
+				primaryCalls++
+
+				if tc.bypassThen404 && primaryCalls == 1 {
+					return httpmock.NewStringResponse(http.StatusOK, ""), nil
+				}
+
+				return httpmock.NewStringResponse(http.StatusNotFound, "not found"), nil
+			})
+			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree/%s", altURL, subtreeHash.String()), func(*http.Request) (*http.Response, error) {
+				if tc.cancelAfter404 {
+					cancel() // after the primary's 404: a gone verdict for a sibling subtree ends the fetch
+				}
+
+				return httpmock.NewStringResponse(tc.altStatus, "no"), nil
+			})
+
+			_, err := server.fetchAndStoreSubtreeAndSubtreeData(ctx, block, &subtreeHash, primaryID, primaryURL, nil)
+			require.Error(t, err)
+
+			if !tc.cancelAfter404 {
+				require.True(t, errors.Is(err, errors.ErrExternal), "every outcome here is still the all-peers-failed error")
+			}
+
+			if tc.bypassThen404 {
+				require.Equal(t, 2, primaryCalls, "the unusable list is retried once with the cache bypassed")
+			}
+
+			if tc.listStored {
+				require.Equal(t, 0, primaryCalls, "a list we hold is not fetched again")
+			}
+
+			gone := blockDataGoneFrom(err)
+			if !tc.wantGone {
+				require.Nil(t, gone)
+			} else {
+				require.NotNil(t, gone)
+				require.Equal(t, *block.Hash(), gone.blockHash)
+				require.Equal(t, parent, gone.parentHash)
+				require.Equal(t, uint32(417), gone.height)
+				require.Equal(t, subtreeHash, gone.subtreeHash)
+				require.Equal(t, tc.wantPeers, gone.peers)
+				require.Equal(t, []string{primaryID}, gone.sourcePeers, "only the peer whose block named the subtree is skipped")
+			}
+
+			failed := server.activeCatchupCtx.failedPeers
+			for _, id := range tc.wantCharged {
+				require.Contains(t, failed, id)
+			}
+
+			for _, id := range tc.wantUncharged {
+				require.NotContains(t, failed, id, "a 404 from every peer is pruned data, not a peer fault")
+			}
+		})
+	}
+}
+
+// With parallel fetch a subtree can be assigned to a peer above the catch-up peer's height, and the
+// alternatives are the other top-height peers. The catch-up peer is asked before the data counts as
+// gone, so two higher peers answering 404 cannot stop catch-up while it serves the block.
+func TestFetchSubtreeDataForBlock_AsksTheCatchupPeerBeforeDataGone(t *testing.T) {
+	const (
+		sourceID  = "12D3KooWL1NF6fdTJ9cucEuwvuX8V8KtpJZZnUE4umdLBuK15eUZ"
+		sourceURL = "http://catchup-peer:8000"
+		highURL1  = "http://high-1:8000"
+		highURL2  = "http://high-2:8000"
+	)
+
+	high1, high2 := peer.ID("high-1").String(), peer.ID("high-2").String()
+
+	subtrees := newTwoSubtrees(t)
+	firstHash, secondHash := subtrees.firstHash, subtrees.secondHash
+	parent := chainhash.HashH([]byte("source-peer-parent"))
+	merkle := chainhash.HashH([]byte("source-peer-merkle"))
+
+	for _, tc := range []struct {
+		name          string
+		sourceServes  bool
+		storeFails    bool
+		wantGonePeers []string
+		wantCharged   []string
+	}{
+		{name: "the catchup peer serves the subtree", sourceServes: true, wantCharged: []string{high1, high2}},
+		{name: "the catchup peer answers 404 too", wantGonePeers: []string{sourceID}},
+		{name: "storing the catchup peer's subtree fails here", sourceServes: true, storeFails: true, wantCharged: []string{high1, high2}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tSettings := test.CreateBaseTestSettings(t)
+			tSettings.BlockValidation.CatchupParallelFetchEnabled = true
+
+			var store blob.Store = memory.New()
+			if tc.storeFails {
+				store = &subtreeListSetFailingStore{Store: store, hash: *secondHash}
+			}
+
+			server := &Server{
+				logger:       ulogger.TestLogger{},
+				subtreeStore: store,
+				settings:     tSettings,
+				// Both advertise a height the catch-up peer is below. Distinct scores fix the order,
+				// so subtree 1 goes to high-1 and high-2 is its only alternative.
+				p2pClient: &subtreeAttributionP2PClient{peers: []*p2p.PeerInfo{
+					{ID: peer.ID("high-1"), DataHubURL: highURL1, Height: 1000, ReputationScore: 60},
+					{ID: peer.ID("high-2"), DataHubURL: highURL2, Height: 1000, ReputationScore: 50},
+				}},
+				activeCatchupCtx: &CatchupContext{},
+			}
+
+			httpmock.ActivateNonDefault(util.HTTPClient())
+			defer httpmock.DeactivateAndReset()
+
+			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree/%s", sourceURL, firstHash.String()), httpmock.NewBytesResponder(http.StatusOK, subtrees.firstNodes))
+			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree_data/%s", sourceURL, firstHash.String()), httpmock.NewBytesResponder(http.StatusOK, subtrees.firstData))
+
+			if tc.sourceServes {
+				httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree/%s", sourceURL, secondHash.String()), httpmock.NewBytesResponder(http.StatusOK, subtrees.secondNodes))
+				httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree_data/%s", sourceURL, secondHash.String()), httpmock.NewBytesResponder(http.StatusOK, subtrees.secondData))
+			} else {
+				httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree/%s", sourceURL, secondHash.String()), httpmock.NewStringResponder(http.StatusNotFound, "not found"))
+			}
+
+			for _, url := range []string{highURL1, highURL2} {
+				httpmock.RegisterResponder("GET", fmt.Sprintf("%s/subtree/%s", url, secondHash.String()), httpmock.NewStringResponder(http.StatusNotFound, "not found"))
+			}
+
+			block := &model.Block{
+				Header:   &model.BlockHeader{HashPrevBlock: &parent, HashMerkleRoot: &merkle},
+				Height:   100,
+				Subtrees: []*chainhash.Hash{firstHash, secondHash},
+			}
+
+			contributing, _, err := server.fetchSubtreeDataForBlock(context.Background(), block, sourceID, sourceURL)
+
+			counts := httpmock.GetCallCountInfo()
+			require.Equal(t, 1, counts[fmt.Sprintf("GET %s/subtree/%s", highURL1, secondHash.String())], "subtree 1 was assigned to high-1")
+			require.Equal(t, 1, counts[fmt.Sprintf("GET %s/subtree/%s", highURL2, secondHash.String())], "high-2 was the alternative")
+
+			failed := server.activeCatchupCtx.failedPeers
+
+			if tc.storeFails {
+				require.Error(t, err)
+				require.False(t, errors.Is(err, errors.ErrExternal), "our own store failing is not the peers' all-failed error")
+				require.Nil(t, blockDataGoneFrom(err))
+
+				for _, id := range tc.wantCharged {
+					require.Contains(t, failed, id, "a 404 for data another peer served is the peer's fault")
+				}
+
+				return
+			}
+
+			if tc.sourceServes {
+				require.NoError(t, err)
+				require.Contains(t, contributing, sourceID)
+
+				for _, id := range tc.wantCharged {
+					require.Contains(t, failed, id, "a 404 for data another peer served is the peer's fault")
+				}
+
+				return
+			}
+
+			require.Error(t, err)
+
+			gone := blockDataGoneFrom(err)
+			require.NotNil(t, gone)
+			require.Equal(t, tc.wantGonePeers, gone.sourcePeers, "the higher peers that answered 404 are not skipped: their own block gets a catch-up of its own")
+			require.Empty(t, failed, "a 404 from every peer is pruned data, not a peer fault")
+		})
+	}
+}
+
+// subtreeListSetFailingStore fails to store the subtree list for hash, as a failing disk would.
+type subtreeListSetFailingStore struct {
+	blob.Store
+	hash chainhash.Hash
+}
+
+func (s *subtreeListSetFailingStore) Set(ctx context.Context, key []byte, fileType fileformat.FileType, value []byte, opts ...options.FileOption) error {
+	if fileType == fileformat.FileTypeSubtreeToCheck && chainhash.Hash(key) == s.hash {
+		return errors.NewStorageError("subtree store unavailable")
+	}
+
+	return s.Store.Set(ctx, key, fileType, value, opts...)
+}
+
+// A block whose data is gone from every peer must not cost the blocks before it: they are delivered
+// to validation first, and nothing past it is handed out. Any other worker error still ends
+// delivery at once, past the gone block too.
+func TestOrderedDelivery_GoneBlockWaitsForTheBlocksBeforeIt(t *testing.T) {
+	goneErr := errors.NewExternalError("all 2 peer attempts failed to fetch subtree aa")
+	goneErr.SetData(blockDataGoneKey, &blockDataGone{blockHash: chainhash.HashH([]byte("gone")), height: 3, peers: 2})
+	localErr := errors.NewStorageError("subtree store unavailable")
+
+	tests := []struct {
+		name          string
+		third, fourth error
+		fourthFirst   bool
+		wantDelivered int
+		wantGone      bool
+		wantCutoff    int64
+	}{
+		{name: "data gone from every peer", third: goneErr, wantDelivered: 2, wantGone: true, wantCutoff: 2},
+		{name: "any other failure", third: errors.NewServiceError("peer failed"), wantDelivered: 0, wantCutoff: -1},
+		{name: "a local failure past the gone block", third: goneErr, fourth: localErr, wantDelivered: 0, wantCutoff: 2},
+		{name: "an earlier gone block reported after a later one", third: goneErr, fourth: goneErr, fourthFirst: true, wantDelivered: 2, wantGone: true, wantCutoff: 2},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			server, _, _, cleanup := setupTestCatchupServer(t)
+			defer cleanup()
+
+			blocks := testhelpers.CreateTestBlockChain(t, 5)
+			resultQueue := make(chan resultItem, 4)
+			validateBlocksChan := make(chan blockForValidation, 4)
+
+			// The third and fourth blocks arrive first, then the two before them.
+			third := resultItem{block: blocks[3], index: 2, err: tc.third}
+			fourth := resultItem{block: blocks[4], index: 3, err: tc.fourth}
+			if tc.fourthFirst {
+				third, fourth = fourth, third
+			}
+
+			resultQueue <- third
+			resultQueue <- fourth
+			resultQueue <- resultItem{block: blocks[1], index: 0}
+			resultQueue <- resultItem{block: blocks[2], index: 1}
+
+			var size atomic.Int64
+			size.Store(4)
+
+			cutoff := newGoneCutoff()
+
+			err := server.orderedDelivery(context.Background(), resultQueue, validateBlocksChan, 4, blocks[4], &size, cutoff)
+			require.Error(t, err)
+			require.Equal(t, tc.wantGone, blockDataGoneFrom(err) != nil)
+			require.Equal(t, errors.Is(tc.fourth, errors.ErrStorageError), errors.Is(err, errors.ErrStorageError), "a local failure must not be hidden by a gone verdict")
+			require.Equal(t, tc.wantCutoff, cutoff.index.Load())
+
+			var delivered []*model.Block
+			for item := range validateBlocksChan {
+				delivered = append(delivered, item.block)
+			}
+
+			require.Len(t, delivered, tc.wantDelivered)
+			for i, block := range delivered {
+				require.Equal(t, blocks[i+1].Hash(), block.Hash(), "delivered in order")
+			}
+		})
+	}
+}
+
+// Once a block's data is gone from every peer, blocks past it are not handed to the workers, so a
+// run waiting on the blocks before it does not download the rest of the range.
+func TestBatchFetchAndDistribute_StopsPastAGoneBlock(t *testing.T) {
+	suite := NewCatchupTestSuite(t)
+	defer suite.Cleanup()
+
+	blocks := testhelpers.CreateTestBlockChain(t, 5)
+	blockHeaders := []*model.BlockHeader{blocks[1].Header, blocks[2].Header, blocks[3].Header, blocks[4].Header}
+
+	httpmock.ActivateNonDefault(util.HTTPClient())
+	defer httpmock.DeactivateAndReset()
+
+	var body []byte
+	for _, block := range []*model.Block{blocks[4], blocks[3], blocks[2], blocks[1]} {
+		blockBytes, err := block.Bytes()
+		require.NoError(t, err)
+		body = append(body, blockBytes...)
+	}
+	httpmock.RegisterNoResponder(httpmock.NewBytesResponder(200, body))
+
+	cutoff := newGoneCutoff()
+	cutoff.set(1)
+
+	workQueue := make(chan workItem, 4)
+	require.NoError(t, suite.Server.batchFetchAndDistribute(context.Background(), blockHeaders, workQueue, "peerA", "http://test-peer", blocks[4], 4, 1, cutoff))
+	close(workQueue)
+
+	var indexes []int
+	for work := range workQueue {
+		indexes = append(indexes, work.index)
+	}
+
+	require.Equal(t, []int{0, 1}, indexes)
 }
