@@ -198,3 +198,13 @@ func init() {
 
 // laneStoreName labels this store's lane position counters.
 const laneStoreName = "utxoset"
+
+// copyFallbacks counts the COPYs of new rows that hit a unique violation and were rerun on the
+// ON CONFLICT statement, by table. On tx_ident it should stay at zero: the claim's probe runs under
+// the advisory lock every identity writer takes, so a fallback there means a writer skipped it. On
+// tx_mined it counts a containment row another writer inserted between SetMinedMulti's probe and
+// its COPY, which the fallback absorbs.
+var copyFallbacks = promauto.NewCounterVec(prometheus.CounterOpts{
+	Name: "utxoset_copy_fallbacks_total",
+	Help: "COPYs of new rows that hit a unique violation and were rerun on the ON CONFLICT statement, by table",
+}, []string{"table"})

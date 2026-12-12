@@ -141,6 +141,20 @@ func tpDSN(t testing.TB) string {
 }
 
 // tpCleanDB drops this store's tables, the counterpart of the ported harness's cleanDB.
+// isScratchDatabaseName reports whether a database is named as a test or bench one: "test" or
+// "bench" as a whole word between underscores or hyphens, optionally numbered. teranode_testnet is
+// a live network's store, not a test database.
+func isScratchDatabaseName(name string) bool {
+	for _, word := range strings.FieldsFunc(name, func(r rune) bool { return r == '_' || r == '-' }) {
+		word = strings.TrimRight(word, "0123456789")
+		if word == "test" || word == "bench" {
+			return true
+		}
+	}
+
+	return false
+}
+
 func tpCleanDB(t *testing.T, dsn string) {
 	t.Helper()
 
@@ -152,6 +166,14 @@ func tpCleanDB(t *testing.T, dsn string) {
 	defer pool.Close()
 
 	require.NoError(t, pool.Ping(ctx))
+
+	// The drops below would wipe a live store, so refuse any database not named as a test or bench one.
+	var dbName string
+	require.NoError(t, pool.QueryRow(ctx, `SELECT current_database()`).Scan(&dbName))
+
+	if !isScratchDatabaseName(dbName) {
+		t.Fatalf("tpCleanDB: refusing to drop the store's tables in database %q, whose name has neither test nor bench as a word in it", dbName)
+	}
 
 	_, _ = pool.Exec(ctx, `SELECT pg_terminate_backend(pid) FROM pg_stat_activity
 	                       WHERE datname = current_database() AND pid != pg_backend_pid()`)
@@ -192,6 +214,10 @@ func tpP2PKHScript() *bscript.Script {
 // pays a realistic parse cost.
 var tpTxOutputs = tpEnvInt("THROUGHPUT_TX_OUTPUTS", 1)
 
+// tpPadSpendable is THROUGHPUT_PAD_SPENDABLE: padding outputs become spendable P2PKH outputs, so
+// each one is a UTXO row; the default OP_RETURN padding is never stored as a UTXO.
+var tpPadSpendable = os.Getenv("THROUGHPUT_PAD_SPENDABLE") != ""
+
 // tpSeed gives every padding output distinct bytes, so the serialized body does not
 // compress away and hide its own size.
 var tpSeed atomic.Uint64
@@ -200,6 +226,11 @@ var tpSeed atomic.Uint64
 func tpPadOutputs(tx *bt.Tx) {
 	for i := 1; i < tpTxOutputs; i++ {
 		const n = 30 // about a P2PKH-sized output payload
+
+		if tpPadSpendable {
+			tx.Outputs = append(tx.Outputs, &bt.Output{Satoshis: 1, LockingScript: tpP2PKHScript()})
+			continue
+		}
 
 		b := make([]byte, 0, 3+n)
 		b = append(b, bscript.OpFALSE, bscript.OpRETURN, byte(n))
@@ -350,12 +381,17 @@ func tpNewStore(t *testing.T, dsn string) (*Store, func()) {
 	tSettings.UtxoStore.DBTimeout = 60 * time.Second
 	tSettings.UtxoStore.SpendBatcherDurationMillis = 5
 	tSettings.UtxoStore.StoreBatcherDurationMillis = 5
-	tSettings.UtxoStore.SpendBatcherSize = 500
-	tSettings.UtxoStore.StoreBatcherSize = 500
+	tSettings.UtxoStore.SpendBatcherSize = tpEnvInt("THROUGHPUT_BATCH_SIZE", 500)
+	tSettings.UtxoStore.StoreBatcherSize = tpEnvInt("THROUGHPUT_BATCH_SIZE", 500)
+
+	// THROUGHPUT_MAX_CONCURRENT bounds the batches in flight at once (utxostore_batcherMaxConcurrent).
+	if n := tpEnvInt("THROUGHPUT_MAX_CONCURRENT", 0); n > 0 {
+		tSettings.UtxoStore.BatcherMaxConcurrent = n
+	}
 	tSettings.GlobalBlockHeightRetention = tpRetention
 	tSettings.UtxoStore.BlockHeightRetentionAdjustment = 0
 
-	s, err := New(ctx, ulogger.TestLogger{}, tSettings, storeURL)
+	s, err := New(ctx, tpDropLogger{dropped: &tpDropped}, tSettings, storeURL)
 	require.NoError(t, err)
 
 	return s, func() { _ = s.Close(ctx) }
@@ -408,7 +444,14 @@ func tpRunValidator(t *testing.T, s *Store, numWorkers int, cfg tpCfg, statPool 
 	var (
 		driverWG                sync.WaitGroup
 		totalMined, totalPruned atomic.Int64
+		prunePasses             tpPassTimes
 	)
+
+	// A failed check stops the drivers before the test ends, not only the normal path below.
+	defer func() {
+		cancel()
+		driverWG.Wait()
+	}()
 
 	// Decorate batcher: coalesce the concurrent per-worker decorate requests into
 	// block-wide BatchPreviousOutputsDecorate calls, at the same 500/5ms as the ported
@@ -549,7 +592,9 @@ func tpRunValidator(t *testing.T, s *Store, numWorkers int, cfg tpCfg, statPool 
 				return
 			}
 
+			passStart, droppedBefore := time.Now(), tpDropped.Load()
 			d, pErr := svc.Prune(driverCtx, uint32(curH.Load()), "bench") //nolint:gosec // bounded
+			prunePasses.add(time.Since(passStart), d, tpDropped.Load()-droppedBefore)
 			if pErr == nil {
 				totalPruned.Add(d)
 			} else if driverCtx.Err() == nil {
@@ -739,6 +784,13 @@ func tpRunValidator(t *testing.T, s *Store, numWorkers int, cfg tpCfg, statPool 
 
 	samples := make([]float64, 0, cfg.reps)
 
+	walBefore, err := tpReadWAL(ctx, statPool)
+	require.NoError(t, err, "read pg_stat_wal before the measured phase")
+
+	passesBefore := prunePasses.snapshot()
+
+	var measuredOps int64
+
 	for r := 0; r < cfg.reps; r++ {
 		if cfg.done != nil {
 			select {
@@ -752,6 +804,7 @@ func tpRunValidator(t *testing.T, s *Store, numWorkers int, cfg tpCfg, statPool 
 
 		start := time.Now()
 		ops := runPhase(cfg.measure)
+		measuredOps += ops
 		elapsed := time.Since(start)
 
 		if elapsed <= 0 {
@@ -768,6 +821,21 @@ func tpRunValidator(t *testing.T, s *Store, numWorkers int, cfg tpCfg, statPool 
 				curH.Load(), totalMined.Load(), len(mineCh), cap(mineCh), gatedPauses.Load())
 		}
 	}
+
+	walAfter, err := tpReadWAL(ctx, statPool)
+	require.NoError(t, err, "read pg_stat_wal after the measured phase")
+
+	passes := prunePasses.snapshot().since(passesBefore)
+
+	if measuredOps > 0 {
+		n := float64(measuredOps)
+		t.Logf("[wal] workers=%d tx=%d records/tx=%.2f fpi/tx=%.3f bytes/tx=%.0f",
+			numWorkers, measuredOps, float64(walAfter.records-walBefore.records)/n,
+			float64(walAfter.fpi-walBefore.fpi)/n, (walAfter.bytes-walBefore.bytes)/n)
+	}
+
+	t.Logf("[prune] passes=%d working=%d reported=%d dropped=%d pass_mean=%s working_mean=%s pass_max=%s",
+		passes.n, passes.working, passes.reported, passes.dropped, passes.mean(), passes.workingMean(), passes.max)
 
 	cancel()
 	driverWG.Wait()
@@ -815,6 +883,116 @@ func TestThroughput_UtxosetPruned(t *testing.T) {
 
 	for _, line := range results {
 		t.Log(line)
+	}
+}
+
+// tpWAL is a reading of pg_stat_wal. It is server-wide, so the bench's database should be the
+// only one writing while it runs.
+type tpWAL struct {
+	records, fpi int64
+	bytes        float64
+}
+
+func tpReadWAL(ctx context.Context, pool *pgxpool.Pool) (tpWAL, error) {
+	var w tpWAL
+
+	err := pool.QueryRow(ctx, `SELECT wal_records, wal_fpi, wal_bytes::float8 FROM pg_stat_wal`).Scan(&w.records, &w.fpi, &w.bytes)
+
+	return w, err
+}
+
+// tpPassStats is the pruner's pass durations, so a change to the write path can show the pruner
+// keeps its pace. A working pass is one that reported something reclaimed.
+type tpPassStats struct {
+	n, working, reported, dropped int64
+	total, workingTime            time.Duration
+	max                           time.Duration
+}
+
+// since is the passes between an earlier reading and this one; max stays the whole run's.
+func (p tpPassStats) since(before tpPassStats) tpPassStats {
+	return tpPassStats{n: p.n - before.n, working: p.working - before.working,
+		reported: p.reported - before.reported, dropped: p.dropped - before.dropped, total: p.total - before.total,
+		workingTime: p.workingTime - before.workingTime, max: p.max}
+}
+
+func (p tpPassStats) mean() time.Duration {
+	if p.n == 0 {
+		return 0
+	}
+
+	return p.total / time.Duration(p.n)
+}
+
+func (p tpPassStats) workingMean() time.Duration {
+	if p.working == 0 {
+		return 0
+	}
+
+	return p.workingTime / time.Duration(p.working)
+}
+
+// tpPassTimes is tpPassStats shared by the pruner goroutine and the reader.
+type tpPassTimes struct {
+	mu    sync.Mutex
+	stats tpPassStats
+}
+
+// add records one pass: its duration, the records it reported and the partitions it dropped. A
+// working pass is one that did either.
+func (p *tpPassTimes) add(d time.Duration, reported, dropped int64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	p.stats.n++
+	p.stats.total += d
+	p.stats.reported += reported
+	p.stats.dropped += dropped
+	p.stats.max = max(p.stats.max, d)
+
+	if reported > 0 || dropped > 0 {
+		p.stats.working++
+		p.stats.workingTime += d
+	}
+}
+
+func (p *tpPassTimes) snapshot() tpPassStats {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	return p.stats
+}
+
+// tpDropped is the partitions the pruner has dropped, across every store the bench opens.
+var tpDropped atomic.Int64
+
+// tpDropLogger counts the partitions the pruner reports dropping. The pruner returns zero records
+// processed whatever it drops and logs each drop instead, so its log is where a pass's drops show.
+type tpDropLogger struct {
+	ulogger.TestLogger
+	dropped *atomic.Int64
+}
+
+func (l tpDropLogger) Infof(format string, args ...interface{}) {
+	if strings.HasPrefix(format, "[utxoset] pruner dropped %d") && len(args) > 0 {
+		if n, ok := args[0].(int); ok {
+			l.dropped.Add(int64(n))
+		}
+	}
+}
+
+func (l tpDropLogger) New(string, ...ulogger.Option) ulogger.Logger { return l }
+
+func (l tpDropLogger) Duplicate(...ulogger.Option) ulogger.Logger { return l }
+
+// TestScratchDatabaseNamesExcludeALiveNetwork pins the guard that stops the throughput bench from
+// dropping a live store's tables: teranode_testnet holds "test" but is not a test database.
+func TestScratchDatabaseNamesExcludeALiveNetwork(t *testing.T) {
+	for name, want := range map[string]bool{
+		"teranode_test": true, "utxoset_bench": true, "teranode-test-3": true, "bench2": true,
+		"teranode_testnet": false, "testnet": false, "teranode_mainnet": false, "benchmarks": false,
+	} {
+		require.Equal(t, want, isScratchDatabaseName(name), name)
 	}
 }
 

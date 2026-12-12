@@ -2,6 +2,8 @@ package utxoset
 
 import (
 	"context"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -10,6 +12,9 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/jackc/pgx/v5"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -508,6 +513,319 @@ func TestUnMineOfABlockTheTransactionDoesNotNameDeletesNothing(t *testing.T) {
 	got, err := s.Get(ctx, tx.TxIDChainHash())
 	require.NoError(t, err)
 	require.Equal(t, []uint32{42}, got.BlockIDs, "block 42 still contains it")
+}
+
+// TestSetMinedMultiWritesContainmentRowsByCopy pins that the mine writes a block's containment rows
+// by COPY, one WAL record per page instead of one heap insert and one speculative-insert confirm per
+// row, on each schema.
+func TestSetMinedMultiWritesContainmentRowsByCopy(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		open func(t *testing.T) (*Store, context.Context)
+	}{
+		{"no lane columns", newTestStore},
+		{"lane identity columns", newLaneStore},
+		{"every lane column", newLaneCopyStore},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, ctx := tc.open(t)
+
+			hashes := make([]*chainhash.Hash, 0, 64)
+
+			for i := range 64 {
+				tx := mkTx(t, 1, uint64(30_000+i)) //nolint:gosec // a small test index
+				_, err := s.Create(ctx, tx, 1_000_000)
+				require.NoError(t, err)
+
+				hashes = append(hashes, tx.TxIDChainHash())
+			}
+
+			info := utxo.MinedBlockInfo{BlockID: 77, BlockHeight: 1_000_001, SubtreeIdx: 3, OnLongestChain: true}
+
+			ids := make([][]byte, 0, len(hashes))
+			for _, h := range hashes {
+				ids = append(ids, h[:])
+			}
+
+			var copies atomic.Int64
+
+			s.beforeMinedCopy = func(int) { copies.Add(1) }
+
+			got := heapInserts(t, s, ctx, func() {
+				_, err := s.SetMinedMulti(ctx, hashes, info)
+				require.NoError(t, err)
+			}, "tx_mined")
+
+			require.Zero(t, got["tx_mined"].row, "containment rows were written one record per row")
+			require.Positive(t, got["tx_mined"].multi, "containment rows were not written by multi-insert")
+			require.EqualValues(t, len(leafGroups(ids)), copies.Load(), "one COPY per leaf group under the production cap")
+			require.Equal(t, 64, countRows(t, s, ctx, "tx_mined"))
+		})
+	}
+}
+
+// TestMinedCopyFallsBackWhenTheCopyCollides plants the block's containment row between the mine's
+// probe and its COPY: the rerun must absorb it and still clear the marker. A hash listed twice
+// must reach the COPY once, with no fallback.
+func TestMinedCopyFallsBackWhenTheCopyCollides(t *testing.T) {
+	for _, collide := range []bool{true, false} {
+		t.Run(map[bool]string{true: "a row planted before the copy", false: "a hash listed twice"}[collide], func(t *testing.T) {
+			s, ctx := newTestStore(t)
+
+			tx := mkTx(t, 1, 32_000)
+			_, err := s.Create(ctx, tx, 1_000_000)
+			require.NoError(t, err)
+
+			h := tx.TxIDChainHash()
+			info := utxo.MinedBlockInfo{BlockID: 77, BlockHeight: 1_000_001, SubtreeIdx: 3, OnLongestChain: true}
+
+			if collide {
+				s.beforeMinedCopy = func(int) {
+					plantMined(t, s, ctx, h[:], info.BlockID, info.BlockHeight, uint32(info.SubtreeIdx)) //nolint:gosec // a small test index
+				}
+			}
+
+			fallbacksBefore := testutil.ToFloat64(copyFallbacks.WithLabelValues("tx_mined"))
+
+			_, err = s.SetMinedMulti(ctx, []*chainhash.Hash{h, h}, info)
+			require.NoError(t, err)
+
+			wantFallbacks := int64(0)
+			if collide {
+				wantFallbacks = 1
+			}
+
+			require.Equal(t, wantFallbacks, s.minedCopyFallbacks.Swap(0))
+			require.Equal(t, fallbacksBefore+float64(wantFallbacks), testutil.ToFloat64(copyFallbacks.WithLabelValues("tx_mined")), "the fallback metric must count it")
+
+			var rows int
+
+			require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM tx_mined
+				 WHERE txid = $1 AND mined_height = $2 AND block_id = $3`,
+				h[:], int32(info.BlockHeight), int32(info.BlockID)).Scan(&rows))
+			require.Equal(t, 1, rows)
+			require.Nil(t, markerOf(t, s, ctx, tx), "the mine must still clear the unmined marker")
+		})
+	}
+}
+
+// TestRacingMinesOfOneBlockRecordEachTransactionOnce runs six SetMinedMulti calls for the same block
+// at once. The mine takes no per-transaction lock, so their COPYs can collide; each collision must
+// fall back and absorb the row, so every call succeeds and each transaction has one containment row.
+func TestRacingMinesOfOneBlockRecordEachTransactionOnce(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newTestStore(t)
+
+	txs := make([]*bt.Tx, 0, 64)
+	hashes := make([]*chainhash.Hash, 0, 64)
+
+	for i := range 64 {
+		tx := mkTx(t, 1, uint64(40_000+i)) //nolint:gosec // a small test index
+		_, err := s.Create(ctx, tx, 1_000_000)
+		require.NoError(t, err)
+
+		txs = append(txs, tx)
+		hashes = append(hashes, tx.TxIDChainHash())
+	}
+
+	info := utxo.MinedBlockInfo{BlockID: 77, BlockHeight: 1_000_001, SubtreeIdx: 3, OnLongestChain: true}
+
+	var wg sync.WaitGroup
+
+	errs := make([]error, 6)
+
+	for r := range errs {
+		wg.Add(1)
+
+		go func() {
+			defer wg.Done()
+
+			_, errs[r] = s.SetMinedMulti(ctx, hashes, info)
+		}()
+	}
+
+	wg.Wait()
+
+	for r, err := range errs {
+		require.NoError(t, err, "mine %d", r)
+	}
+
+	t.Logf("fallbacks: %d", s.minedCopyFallbacks.Swap(0))
+
+	require.Equal(t, 64, countRows(t, s, ctx, "tx_mined"))
+
+	for _, tx := range txs {
+		require.Nil(t, markerOf(t, s, ctx, tx))
+	}
+}
+
+// TestMineWaitsForAnInFlightUnMineOfTheSameBlock re-mines a block while an un-mine of it has
+// deleted the containment row but not committed. Whichever way the un-mine ends, the block's
+// row must be there afterwards, as ON CONFLICT DO NOTHING left it by waiting for the delete.
+func TestMineWaitsForAnInFlightUnMineOfTheSameBlock(t *testing.T) {
+	for _, commit := range []bool{true, false} {
+		t.Run(map[bool]string{true: "un-mine commits", false: "un-mine rolls back"}[commit], func(t *testing.T) {
+			s, ctx := newTestStore(t)
+
+			tx := mkTx(t, 1, 40_000)
+			_, err := s.Create(ctx, tx, 1_000_000)
+			require.NoError(t, err)
+
+			hashes := []*chainhash.Hash{tx.TxIDChainHash()}
+			info := utxo.MinedBlockInfo{BlockID: 77, BlockHeight: 1_000_001, SubtreeIdx: 3, OnLongestChain: true}
+
+			_, err = s.SetMinedMulti(ctx, hashes, info)
+			require.NoError(t, err)
+
+			err = besideHeldDelete(t, s, ctx, func(held pgx.Tx) {
+				tag, err := held.Exec(ctx, `DELETE FROM tx_mined WHERE txid = $1 AND block_id = 77`, hashBytes(tx))
+				require.NoError(t, err)
+				require.EqualValues(t, 1, tag.RowsAffected())
+			}, commit, func() error {
+				_, err := s.SetMinedMulti(ctx, hashes, info)
+				return err
+			})
+			require.NoError(t, err)
+
+			var rows int
+			require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM tx_mined WHERE txid = $1 AND block_id = 77`, hashBytes(tx)).Scan(&rows))
+			require.Equal(t, 1, rows, "the re-mine must leave the block's containment row")
+			require.Nil(t, markerOf(t, s, ctx, tx))
+			require.Zero(t, s.minedCopyFallbacks.Load(), "a skipped row is not a COPY collision")
+		})
+	}
+}
+
+// TestMinedCopyWritesInRoundsUnderItsByteCap mines a block whose probe rows pass the byte cap after
+// every row. Each row must get its own COPY, each round must probe only the rows after the last one
+// copied, and the block must still get every containment row.
+func TestMinedCopyWritesInRoundsUnderItsByteCap(t *testing.T) {
+	s, ctx := newTestStore(t)
+
+	txs := make([]*bt.Tx, 0, 16)
+	hashes := make([]*chainhash.Hash, 0, 16)
+
+	for i := range 16 {
+		tx := mkTx(t, 1, uint64(50_000+i)) //nolint:gosec // a small test index
+		_, err := s.Create(ctx, tx, 1_000_000)
+		require.NoError(t, err)
+
+		txs = append(txs, tx)
+		hashes = append(hashes, tx.TxIDChainHash())
+	}
+
+	s.minedCopyByteCap = 1
+
+	// Leaf groups write side by side, so the hook runs on several goroutines.
+	var copies, probed atomic.Int64
+
+	s.beforeMinedCopy = func(keys int) {
+		copies.Add(1)
+		probed.Add(int64(keys))
+	}
+
+	// A group of n rows probes n, then n-1, and so on down to 1.
+	ids := make([][]byte, 0, len(hashes))
+	for _, h := range hashes {
+		ids = append(ids, h[:])
+	}
+
+	wantProbed := 0
+	for _, g := range leafGroups(ids) {
+		wantProbed += len(g.txids) * (len(g.txids) + 1) / 2
+	}
+
+	_, err := s.SetMinedMulti(ctx, hashes, utxo.MinedBlockInfo{BlockID: 78, BlockHeight: 1_000_001, OnLongestChain: true})
+	require.NoError(t, err)
+
+	require.EqualValues(t, 16, copies.Load(), "one COPY per row at a one-byte cap")
+	require.EqualValues(t, wantProbed, probed.Load(), "a round must not probe the rows earlier rounds copied")
+	require.Equal(t, 16, countRows(t, s, ctx, "tx_mined"))
+
+	for _, tx := range txs {
+		require.Nil(t, markerOf(t, s, ctx, tx))
+	}
+}
+
+// TestMinedCopyCapCountsParentLanePositions sets the byte cap one byte past the first row's inpoints.
+// Its parent_lane_positions push it over, so two rows in one leaf group need two COPY rounds.
+func TestMinedCopyCapCountsParentLanePositions(t *testing.T) {
+	s, ctx := newLaneCopyStore(t)
+
+	var children []*bt.Tx
+
+	for sats := uint64(63_000); len(children) < 2; sats++ {
+		parent := mkTx(t, 1, sats)
+
+		child := childOf(t, parent, 0)
+		if len(children) == 1 && LeafFor(hashBytes(child)) != LeafFor(hashBytes(children[0])) {
+			continue
+		}
+
+		_, err := s.Create(ctx, parent, 100, utxo.WithLanePosition(lane.Pack(12, 1)))
+		require.NoError(t, err)
+		_, err = s.Create(ctx, child, 101, utxo.WithLanePosition(lane.Pack(12, 2)),
+			utxo.WithParentLanePositions([]uint64{lane.Pack(12, 1)}))
+		require.NoError(t, err)
+
+		children = append(children, child)
+	}
+
+	var inpoints, parents int
+	require.NoError(t, s.pool.QueryRow(ctx, `SELECT octet_length(tx_inpoints), octet_length(parent_lane_positions)
+		FROM tx_ident WHERE txid = $1`, hashBytes(children[0])).Scan(&inpoints, &parents))
+	require.Positive(t, parents)
+
+	s.minedCopyByteCap = inpoints + 1
+
+	var copies atomic.Int64
+
+	s.beforeMinedCopy = func(int) { copies.Add(1) }
+
+	_, err := s.SetMinedMulti(ctx, []*chainhash.Hash{children[0].TxIDChainHash(), children[1].TxIDChainHash()},
+		utxo.MinedBlockInfo{BlockID: 83, BlockHeight: 1_000_001, OnLongestChain: true})
+	require.NoError(t, err)
+	require.EqualValues(t, 2, copies.Load(), "the first row's parent lane positions must count toward the cap")
+}
+
+// TestMinedCopyRereadsAConflictingFlagChangedBeforeTheCopy runs SetConflicting between the mine's
+// probe and its COPY. The new containment row must carry the flag the transaction has when the mine
+// commits, as main's single statement left it, or Unspend and the metadata read a stale bit.
+func TestMinedCopyRereadsAConflictingFlagChangedBeforeTheCopy(t *testing.T) {
+	for _, conflicting := range []bool{true, false} {
+		t.Run(map[bool]string{true: "set during the copy", false: "cleared during the copy"}[conflicting], func(t *testing.T) {
+			s, ctx := newTestStore(t)
+
+			tx := mkTx(t, 1, 60_000)
+			_, err := s.Create(ctx, tx, 1_000_000)
+			require.NoError(t, err)
+
+			h := *tx.TxIDChainHash()
+
+			if !conflicting {
+				_, _, err = s.SetConflicting(ctx, []chainhash.Hash{h}, true)
+				require.NoError(t, err)
+			}
+
+			s.beforeMinedCopy = func(int) {
+				callCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				defer cancel()
+
+				_, _, err := s.SetConflicting(callCtx, []chainhash.Hash{h}, conflicting)
+				require.NoError(t, err)
+			}
+
+			_, err = s.SetMinedMulti(ctx, []*chainhash.Hash{&h}, utxo.MinedBlockInfo{BlockID: 82, BlockHeight: 1_000_001, OnLongestChain: true})
+			require.NoError(t, err)
+
+			var identFlags, minedFlags int16
+			require.NoError(t, s.pool.QueryRow(ctx, `SELECT flags FROM tx_ident WHERE txid = $1`, h[:]).Scan(&identFlags))
+			require.NoError(t, s.pool.QueryRow(ctx, `SELECT flags FROM tx_mined WHERE txid = $1 AND block_id = 82`, h[:]).Scan(&minedFlags))
+			require.Equal(t, conflicting, identFlags&FlagConflicting != 0)
+			require.Equal(t, conflicting, minedFlags&FlagConflicting != 0, "the containment row must carry the transaction's conflicting flag")
+		})
+	}
 }
 
 // twoLeafTxs returns two transactions whose txids route to different leaves.

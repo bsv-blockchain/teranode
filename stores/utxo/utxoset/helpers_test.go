@@ -3,10 +3,12 @@ package utxoset
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/jackc/pgx/v5"
 	"github.com/stretchr/testify/require"
 )
 
@@ -228,4 +230,149 @@ func conflictChildrenOf(t *testing.T, s *Store, ctx context.Context, parent []by
 	require.NoError(t, rows.Err())
 
 	return out
+}
+
+// insertRecords is how many heap insert records a write left on one table: row is one record per
+// row (INSERT), multi one record per page of rows (MULTI_INSERT, which COPY writes).
+type insertRecords struct{ row, multi int }
+
+// heapInserts runs write and counts the heap insert records it left in the WAL on each of tables'
+// partitions in this database. It reads the WAL with pg_walinspect, so other databases' writes
+// are not counted, and skips on a server older than PostgreSQL 16 or without that extension.
+func heapInserts(t *testing.T, s *Store, ctx context.Context, write func(), tables ...string) map[string]insertRecords {
+	t.Helper()
+
+	var version int
+	require.NoError(t, s.pool.QueryRow(ctx, `SELECT current_setting('server_version_num')::int`).Scan(&version))
+
+	if version < 160000 {
+		t.Skipf("pg_get_wal_block_info needs PostgreSQL 16 or later, the server is %d", version)
+	}
+
+	if _, err := s.pool.Exec(ctx, `CREATE EXTENSION IF NOT EXISTS pg_walinspect`); err != nil {
+		t.Skipf("pg_walinspect needs a superuser and the contrib modules: %v", err)
+	}
+
+	var start string
+	require.NoError(t, s.pool.QueryRow(ctx, `SELECT pg_current_wal_insert_lsn()::text`).Scan(&start))
+
+	write()
+
+	var end string
+	require.NoError(t, s.pool.QueryRow(ctx, `SELECT pg_current_wal_flush_lsn()::text`).Scan(&end))
+
+	out := make(map[string]insertRecords, len(tables))
+
+	for _, table := range tables {
+		rows, err := s.pool.Query(ctx, `
+            SELECT b.record_type, count(DISTINCT b.start_lsn)::int
+              FROM pg_get_wal_block_info($1::pg_lsn, $2::pg_lsn) b
+             WHERE b.reldatabase = (SELECT oid FROM pg_database WHERE datname = current_database())
+               AND b.relforknumber = 0
+               AND b.resource_manager IN ('Heap', 'Heap2')
+               AND b.relfilenode IN (SELECT c.relfilenode FROM pg_class c
+                                      WHERE c.oid IN (SELECT relid FROM pg_partition_tree($3::regclass) WHERE isleaf))
+             GROUP BY 1`, start, end, table)
+		require.NoError(t, err)
+
+		var got insertRecords
+
+		for rows.Next() {
+			var (
+				kind string
+				n    int
+			)
+
+			require.NoError(t, rows.Scan(&kind, &n))
+
+			switch kind {
+			case "INSERT", "INSERT+INIT":
+				got.row += n
+			case "MULTI_INSERT", "MULTI_INSERT+INIT":
+				got.multi += n
+			}
+		}
+
+		rows.Close()
+		require.NoError(t, rows.Err())
+
+		out[table] = got
+	}
+
+	return out
+}
+
+// besideHeldDelete runs del in a database transaction it holds open, starts op, waits until op
+// either finishes or waits on a lock, then commits or rolls back del, and returns op's error. It
+// is how a test puts a write in flight against a delete that has not committed yet.
+func besideHeldDelete(t *testing.T, s *Store, ctx context.Context, del func(pgx.Tx), commit bool, op func() error) error {
+	t.Helper()
+
+	held, err := s.pool.Begin(ctx)
+	require.NoError(t, err)
+
+	defer func() { _ = held.Rollback(ctx) }()
+
+	del(held)
+
+	done := make(chan error, 1)
+
+	go func() { done <- op() }()
+
+	var result error
+
+	finished := false
+
+	for deadline := time.Now().Add(30 * time.Second); ; {
+		select {
+		case result = <-done:
+			finished = true
+		default:
+		}
+
+		if finished {
+			break
+		}
+
+		var waiting int
+		require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
+			WHERE datname = current_database() AND wait_event_type = 'Lock'`).Scan(&waiting))
+
+		if waiting > 0 {
+			break
+		}
+
+		require.True(t, time.Now().Before(deadline), "op neither finished nor waited on a lock")
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	if commit {
+		require.NoError(t, held.Commit(ctx))
+	} else {
+		require.NoError(t, held.Rollback(ctx))
+	}
+
+	if !finished {
+		result = <-done
+	}
+
+	return result
+}
+
+// waitForALockWait returns once some session of the test database waits on a lock.
+func waitForALockWait(t *testing.T, s *Store, ctx context.Context) {
+	t.Helper()
+
+	for deadline := time.Now().Add(30 * time.Second); ; {
+		var waiting int
+		require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
+			WHERE datname = current_database() AND wait_event_type = 'Lock'`).Scan(&waiting))
+
+		if waiting > 0 {
+			return
+		}
+
+		require.True(t, time.Now().Before(deadline), "nothing waited on a lock")
+		time.Sleep(5 * time.Millisecond)
+	}
 }
