@@ -19,6 +19,7 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/jackc/pgx/v5"
@@ -455,6 +456,7 @@ type capacityStep struct {
 	FirstErr                      string
 	Window                        time.Duration
 	RanDry                        bool
+	Samples                       int     // wait-event samples taken over the window
 	BusyConns                     float64 // mean acquired pool connections, client side
 	Backends                      float64 // mean sampled server backends active or idle in transaction
 	Buckets                       map[string]float64
@@ -788,7 +790,7 @@ func runCapacityStep(b *testing.B, cfg capacityConfig, op capacityOp, level int,
 
 	workers, flushes, pool := op.shape(cfg, level)
 
-	u, err := url.Parse(os.Getenv(externalDSNEnv))
+	u, err := url.Parse(testDSN(b))
 	require.NoError(b, err)
 
 	q := u.Query()
@@ -890,7 +892,7 @@ func capacityLatencies(times [][]capacityOpTime, warmEnd, end time.Time) (lats [
 func measureCapacityStep(b *testing.B, cfg capacityConfig, s *Store, ctx context.Context, work capacityWork, workers int) capacityStep {
 	b.Helper()
 
-	cs, err := newCapacitySampler(ctx, os.Getenv(externalDSNEnv), cfg.serverCPUStat)
+	cs, err := newCapacitySampler(ctx, testDSN(b), cfg.serverCPUStat)
 	require.NoError(b, err)
 
 	defer func() { _ = cs.conn.Close(ctx) }()
@@ -937,10 +939,9 @@ func measureCapacityStep(b *testing.B, cfg capacityConfig, s *Store, ctx context
 					return
 				}
 
-				t1 := time.Now()
-				if !t0.Before(warmEnd) {
-					times[w] = append(times[w], capacityOpTime{start: t0.UnixNano(), end: t1.UnixNano()})
-				}
+				// Warmup calls are kept too: they do not count, but one still running when the data
+				// runs out extends the window.
+				times[w] = append(times[w], capacityOpTime{start: t0.UnixNano(), end: time.Now().UnixNano()})
 			}
 		}(w)
 	}
@@ -1037,6 +1038,7 @@ func capacityFillCounters(res *capacityStep, cs *capacitySampler, before, after 
 		res.HostCPUs = int(after.hostCPUs)
 	}
 
+	res.Samples = cs.samples
 	if cs.samples == 0 {
 		return
 	}
@@ -1618,4 +1620,76 @@ func TestCapacitySamplerFsyncSource(t *testing.T) {
 	failed.at = before.at.Add(time.Second)
 	capacityFillCounters(&res, &capacitySampler{events: map[string]float64{}}, before, failed)
 	require.Equal(t, -1.0, res.FsyncPerSec)
+}
+
+// The loop tests below drive measureCapacityStep and runCapacityStep with synthetic calls against
+// the package's Postgres container, so the window, sampling and retry logic run as in a real ramp.
+func capacityLoopConfig() capacityConfig {
+	return capacityConfig{warmup: 500 * time.Millisecond, measure: 5 * time.Second, maxItems: 1000, poolMax: 8}
+}
+
+func TestCapacityMeasureDryWindow(t *testing.T) {
+	cfg := capacityLoopConfig()
+
+	var res capacityStep
+
+	testing.Benchmark(func(b *testing.B) {
+		if b.N > 1 { // testing.Benchmark asks again with a larger N; one run is the test
+			return
+		}
+
+		s, ctx := benchStoreWith(b, func(*settings.Settings) {})
+
+		// Call 0 starts in the warmup and runs 2 s; call 1 returns at once, and its worker then
+		// finds the data gone while call 0 is still running.
+		work := capacityWork{n: 2, perCall: 1, call: func(_ context.Context, i int64) error {
+			if i == 0 {
+				time.Sleep(2 * time.Second)
+			}
+
+			return nil
+		}}
+
+		res = measureCapacityStep(b, cfg, s, ctx, work, 2)
+	})
+
+	require.True(t, res.RanDry)
+	require.InDelta(t, 1500*time.Millisecond, res.Window, float64(300*time.Millisecond),
+		"the window runs from the warmup's end until the warmup call still running finishes")
+	require.GreaterOrEqual(t, res.Samples, 4, "sampling goes on until that call finishes")
+}
+
+func TestCapacityStepErrorIsNotRetried(t *testing.T) {
+	cfg := capacityLoopConfig()
+	cfg.maxItems = 1_000_000 // room to retry, so only the error stops it
+	prepared := 0
+
+	op := capacityOp{name: "failing", perCall: 1, guessRate: 1,
+		tune: func(*settings.Settings, int) {},
+		prepare: func(_ *testing.B, _ *Store, _ context.Context, _ int) capacityWork {
+			prepared++
+
+			return capacityWork{n: 1, perCall: 1, call: func(context.Context, int64) error {
+				return errors.NewProcessingError("refused")
+			}}
+		},
+	}
+
+	var res capacityStep
+
+	testing.Benchmark(func(b *testing.B) {
+		if b.N > 1 {
+			return
+		}
+
+		res = runCapacityStep(b, cfg, op, 2, 1)
+	})
+
+	require.Equal(t, int64(1), res.Errors)
+	require.True(t, res.RanDry)
+	require.Equal(t, 1, prepared, "a step with an error is not prepared again, so the error reaches the ramp")
+
+	stop, why := capacityShouldStop([]capacityStep{res}, cfg)
+	require.True(t, stop)
+	require.Contains(t, why, "error")
 }
