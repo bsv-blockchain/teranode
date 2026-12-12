@@ -1059,8 +1059,8 @@ var capacityServerBuckets = []string{bucketCPU, bucketWALIns, bucketWALFlush, bu
 // Otherwise the limit is the queue inside Postgres that grew most between the peak and its
 // neighbour step, the next one when there is one: more load bought no more throughput, so the
 // extra work waited there. Backends waiting on the client (idle in a transaction between its
-// statements) are reported but name the limit only when nothing inside Postgres grew, because on a
-// saturated machine every round trip slows and they grow whatever the limit is.
+// statements) are reported but name the limit only when no queue inside Postgres grew by a quarter
+// as much, because on a saturated machine every round trip slows and they grow whatever the limit is.
 func nameCapacityLimit(op capacityOp, steps []capacityStep, peak int, listEnded bool, gomaxprocs int) (string, string) {
 	p := steps[peak]
 	evidence := capacityBucketSummary(p)
@@ -1124,12 +1124,22 @@ func nameCapacityLimit(op capacityOp, steps []capacityStep, peak int, listEnded 
 
 		sort.Slice(grown, func(i, j int) bool { return grown[i].d > grown[j].d })
 
+		// A server queue names the limit only if it grew by at least a quarter of what the client's
+		// grew: three more backends on CPU beside forty more idle in transaction is noise.
+		var clientGrew float64
+
+		for _, g := range grown {
+			if g.bucket == bucketClient {
+				clientGrew = g.d
+			}
+		}
+
 		var parts []string
 
 		for _, g := range grown {
 			parts = append(parts, fmt.Sprintf("%s %+.0f", g.bucket, g.d))
 
-			if grew == "" && g.bucket != bucketClient {
+			if grew == "" && g.bucket != bucketClient && g.d >= clientGrew/4 {
 				grew, delta = g.bucket, g.d
 			}
 		}
@@ -1144,7 +1154,8 @@ func nameCapacityLimit(op capacityOp, steps []capacityStep, peak int, listEnded 
 				return "the batcher (its Go side)", evidence
 			}
 
-			return "the Go client", evidence + "; only waits on the client grew, so this run cannot measure the store"
+			return "the Go client", evidence + "; the added backends waited on the Go side, idle in a transaction between its " +
+				"statements, so this run cannot measure the store"
 		}
 	}
 
@@ -1345,6 +1356,10 @@ func TestNameCapacityLimit(t *testing.T) {
 			step(1024, 29000, map[string]float64{bucketCPU: 77, bucketLocks: 570, bucketClient: 180}),
 		}, 1, false, "row or page locks"},
 		{"workers idle between calls", single, []capacityStep{idleWorkers}, 0, false, "the Go client"},
+		{"client waits grow beside a small CPU rise", single, []capacityStep{
+			step(64, 64000, map[string]float64{bucketCPU: 29, bucketWALFlush: 6, bucketClient: 22}),
+			step(128, 70000, map[string]float64{bucketCPU: 32, bucketWALFlush: 9, bucketClient: 61}),
+		}, 1, false, "the Go client"},
 		{"ramp never flattened", single, []capacityStep{
 			step(64, 5000, map[string]float64{bucketCPU: 5}),
 			step(128, 9000, map[string]float64{bucketCPU: 9}),
