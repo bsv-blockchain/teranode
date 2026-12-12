@@ -798,6 +798,10 @@ func runCapacityStep(b *testing.B, cfg capacityConfig, op capacityOp, level int,
 
 	s, ctx := benchStoreWith(b, func(st *settings.Settings) { op.tune(st, flushes) })
 
+	// benchStoreWith drops only some tables; tx_mined and the other side tables survive it, so
+	// without this a step would carry the rows of every step before it.
+	wipe(b, s, ctx)
+
 	maxCalls := max(cfg.maxItems/op.perCall, 1)
 	calls := int(hint*(cfg.warmup+cfg.measure).Seconds()*1.3) / op.perCall
 	calls = min(max(calls, 1000/op.perCall+1), maxCalls)
@@ -815,7 +819,7 @@ func runCapacityStep(b *testing.B, cfg capacityConfig, op capacityOp, level int,
 		res = measureCapacityStep(b, cfg, s, ctx, work, workers)
 		res.Level, res.Workers, res.Flushes, res.Pool, res.Items = level, workers, flushes, pool, work.n
 
-		if !res.RanDry || res.Window >= cfg.measure/2 || calls >= maxCalls || attempt == 2 {
+		if res.Errors > 0 || !res.RanDry || res.Window >= cfg.measure/2 || calls >= maxCalls || attempt == 2 {
 			break
 		}
 
@@ -827,6 +831,29 @@ func runCapacityStep(b *testing.B, cfg capacityConfig, op capacityOp, level int,
 }
 
 type capacityOpTime struct{ start, end int64 }
+
+// capacityWindowEnd is the end of a step's measured window: measEnd, or when the data ran out
+// (dryAt, 0 if it never did), the moment the last call handed out finished, so the calls still
+// running when a worker found nothing left still count.
+func capacityWindowEnd(times [][]capacityOpTime, measEnd time.Time, dryAt int64) time.Time {
+	if dryAt == 0 || !time.Unix(0, dryAt).Before(measEnd) {
+		return measEnd
+	}
+
+	end := time.Unix(0, dryAt)
+
+	for _, ts := range times {
+		if n := len(ts); n > 0 && time.Unix(0, ts[n-1].end).After(end) {
+			end = time.Unix(0, ts[n-1].end)
+		}
+	}
+
+	if end.After(measEnd) {
+		return measEnd
+	}
+
+	return end
+}
 
 // capacityLatencies picks the calls that count for a step whose window runs from warmEnd to end.
 // Throughput counts the calls that started in the window and finished inside it. Latency takes
@@ -933,10 +960,7 @@ func measureCapacityStep(b *testing.B, cfg capacityConfig, s *Store, ctx context
 	wg.Wait()
 	b.StopTimer()
 
-	end := measEnd
-	if d := dryAt.Load(); d != 0 && time.Unix(0, d).Before(measEnd) {
-		end = time.Unix(0, d)
-	}
+	end := capacityWindowEnd(times, measEnd, dryAt.Load())
 
 	res := capacityStep{Errors: errs.Load(), RanDry: dryAt.Load() != 0, Buckets: map[string]float64{},
 		WALRecPerSec: -1, WALBytesPerSec: -1, FsyncPerSec: -1, ServerCores: -1, HostCores: -1}
@@ -1490,6 +1514,13 @@ func TestCapacityLatencies(t *testing.T) {
 		{{start: at(-1), end: at(0.5)}, {start: at(1), end: at(2)}},   // started in the warmup; counts
 		{{start: at(9), end: at(15)}, {start: at(10), end: at(10.1)}}, // still running at the end; after it
 	}
+
+	require.Equal(t, end, capacityWindowEnd(times, end, 0), "data never ran out")
+	require.Equal(t, warmEnd.Add(10*time.Second), capacityWindowEnd(times, end, at(5)), "the last call ends after the window")
+
+	early := [][]capacityOpTime{{{start: at(1), end: at(4)}}, {{start: at(2), end: at(6)}}}
+	require.Equal(t, time.Unix(0, at(6)), capacityWindowEnd(early, end, at(4.5)),
+		"the window runs until the last call handed out finishes, not when a worker found nothing left")
 
 	lats, done := capacityLatencies(times, warmEnd, end)
 	require.Equal(t, int64(1), done, "only the call that finished inside the window counts toward throughput")
