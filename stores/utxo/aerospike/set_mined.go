@@ -884,7 +884,8 @@ func extraRecordItems(records []aerospike.BatchRecordIfc, ids []*chainhash.Hash,
 }
 
 // clearLockedOnRecordsMulti clears the `locked` flag and deletes the `creating`
-// bin on the extra records of each item, then deletes `creating` on the master
+// bin on the extra records of each item that no create-first attempt owns, then
+// deletes `creating` on the master
 // of each item that sets master.
 //
 // Why this exists (issue #1037): a transaction created WithLocked(true) — by the
@@ -931,6 +932,17 @@ func (s *Store) clearLockedOnRecordsMulti(items []lockClearItem) error {
 	clearLockedOp := aerospike.PutOp(aerospike.NewBin(fields.Locked.String(), false))
 	// A nil value deletes the bin, matching clearCreatingFlag and setMined.
 	clearCreatingOp := aerospike.PutOp(aerospike.NewBin(fields.Creating.String(), nil))
+	// A page that is creating under an attempt token is owned by a create-first attempt, as its
+	// master is: its inputs may not be spent yet and a rollback deletes it, so only a roll-forward
+	// may open it. Its lock is still cleared, and it keeps `creating`, which withholds the master.
+	ownedPageOp := aerospike.ExpReadOp(ownedPageResult, aerospike.ExpAnd(
+		aerospike.ExpBinExists(fields.Creating.String()),
+		aerospike.ExpBinExists(fields.Attempt.String()),
+	), aerospike.ExpReadFlagDefault)
+	clearPageCreatingOp := aerospike.ExpWriteOp(fields.Creating.String(), aerospike.ExpCond(
+		aerospike.ExpBinExists(fields.Attempt.String()), aerospike.ExpUnknown(),
+		aerospike.ExpNilValue(),
+	), aerospike.ExpWriteFlagAllowDelete|aerospike.ExpWriteFlagEvalNoFail)
 
 	recordKey := func(txID *chainhash.Hash, idx uint32) (*aerospike.Key, error) {
 		key, err := aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySourceInternal(txID, idx))
@@ -960,7 +972,7 @@ func (s *Store) clearLockedOnRecordsMulti(items []lockClearItem) error {
 			continue
 		}
 
-		ops := append([]*aerospike.Operation{clearLockedOp, clearCreatingOp}, it.dah.ops()...)
+		ops := append([]*aerospike.Operation{ownedPageOp, clearLockedOp, clearPageCreatingOp}, it.dah.ops()...)
 
 		for i := uint32(1); i <= uint32(it.childCount); i++ { // nolint:gosec
 			key, err := recordKey(it.txID, i)
@@ -1000,6 +1012,10 @@ func (s *Store) clearLockedOnRecordsMulti(items []lockClearItem) error {
 		for i, br := range childRecords {
 			recErr := br.BatchRec().Err
 			if recErr == nil {
+				if rec := br.BatchRec().Record; rec != nil && rec.Bins[ownedPageResult] == true {
+					incomplete[childRefs[i].item] = true
+				}
+
 				continue
 			}
 
@@ -1081,6 +1097,9 @@ func (s *Store) clearLockedOnRecordsMulti(items []lockClearItem) error {
 
 	return errors.Join(errs...)
 }
+
+// ownedPageResult names the read that reports a page a create-first attempt owns.
+const ownedPageResult = "ownedPage"
 
 // failedClear is one record whose clear came back with an error.
 type failedClear struct {

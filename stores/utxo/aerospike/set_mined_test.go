@@ -485,6 +485,42 @@ func TestClearLockedOnRecordsMultiMasterItem(t *testing.T) {
 		require.False(t, hasCreating(t, client, store, txHash, 2), "its extra records are cleared")
 	})
 
+	// A page that is creating under an attempt token is not yet the transaction's: the attempt may
+	// not have spent its inputs and a rollback deletes the page, so a descendant must not spend it.
+	t.Run("page of a create-first attempt keeps creating and withholds the master", func(t *testing.T) {
+		txHash := create(t, 10, true)
+
+		for idx := uint32(1); idx <= 2; idx++ {
+			require.NoError(t, client.PutBins(nil, recordKey(t, store, txHash, idx),
+				aerospike.NewBin(fields.Creating.String(), true), aerospike.NewBin(fields.Locked.String(), true)))
+		}
+
+		require.NoError(t, client.PutBins(nil, recordKey(t, store, txHash, 2), aerospike.NewBin(fields.Attempt.String(), []byte{7})))
+
+		require.NoError(t, store.clearLockedOnRecordsMulti([]lockClearItem{{txID: txHash, childCount: 2, master: true}}))
+		require.True(t, hasCreating(t, client, store, txHash, 2), "the page an attempt owns stays closed")
+		require.False(t, hasCreating(t, client, store, txHash, 1), "a page no attempt owns is cleared")
+		require.True(t, hasCreating(t, client, store, txHash, 0), "a page that is still creating keeps creating on the master")
+
+		rec, err := client.Get(nil, recordKey(t, store, txHash, 2))
+		require.NoError(t, err)
+		require.Equal(t, false, rec.Bins[fields.Locked.String()], "the lock of every page is cleared")
+	})
+
+	t.Run("finalized page of a create-first attempt is unlocked and the master cleared", func(t *testing.T) {
+		txHash := create(t, 10, true)
+
+		require.NoError(t, client.PutBins(nil, recordKey(t, store, txHash, 1),
+			aerospike.NewBin(fields.Attempt.String(), []byte{7}), aerospike.NewBin(fields.Locked.String(), true)))
+
+		require.NoError(t, store.clearLockedOnRecordsMulti([]lockClearItem{{txID: txHash, childCount: 2, master: true}}))
+		require.False(t, hasCreating(t, client, store, txHash, 0), "a final page does not withhold the master")
+
+		rec, err := client.Get(nil, recordKey(t, store, txHash, 1))
+		require.NoError(t, err)
+		require.Equal(t, false, rec.Bins[fields.Locked.String()])
+	})
+
 	t.Run("missing extra record keeps creating on the master", func(t *testing.T) {
 		txHash := create(t, 10, true)
 
