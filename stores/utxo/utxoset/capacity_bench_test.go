@@ -484,7 +484,7 @@ type capacitySnap struct {
 type capacitySampler struct {
 	conn     *pgx.Conn
 	cpuStat  string
-	fsyncOld bool // the server has no WAL row in pg_stat_io: read pg_stat_wal.wal_sync instead
+	fsyncSQL string // the one query for WAL fsyncs, chosen when the sampler opens; empty when none works
 	samples  int
 	events   map[string]float64
 	busySum  float64
@@ -512,7 +512,28 @@ func newCapacitySampler(ctx context.Context, dsn, cpuStat string) (*capacitySamp
 		return nil, err
 	}
 
-	return &capacitySampler{conn: conn, cpuStat: cpuStat, events: map[string]float64{}}, nil
+	return &capacitySampler{conn: conn, cpuStat: cpuStat, events: map[string]float64{}, fsyncSQL: capacityFsyncSource(ctx, conn)}, nil
+}
+
+const (
+	capacityFsyncIO  = "SELECT coalesce(sum(fsyncs), 0)::bigint FROM pg_stat_io WHERE object = 'wal'"
+	capacityFsyncWAL = "SELECT wal_sync FROM pg_stat_wal"
+)
+
+// capacityFsyncSource picks where WAL fsyncs are read, once, so both snapshots of a step read the
+// same counter. pg_stat_io has WAL rows from Postgres 18 on; before that, pg_stat_wal.wal_sync.
+func capacityFsyncSource(ctx context.Context, conn *pgx.Conn) string {
+	var rows int64
+	if conn.QueryRow(ctx, "SELECT count(*) FROM pg_stat_io WHERE object = 'wal'").Scan(&rows) == nil && rows > 0 {
+		return capacityFsyncIO
+	}
+
+	var syncs int64
+	if conn.QueryRow(ctx, capacityFsyncWAL).Scan(&syncs) == nil {
+		return capacityFsyncWAL
+	}
+
+	return ""
 }
 
 func (cs *capacitySampler) snapshot(ctx context.Context) capacitySnap {
@@ -521,20 +542,8 @@ func (cs *capacitySampler) snapshot(ctx context.Context) capacitySnap {
 	snap.walOK = cs.conn.QueryRow(ctx, `SELECT (SELECT wal_records FROM pg_stat_wal),
 	                                  (pg_current_wal_lsn() - '0/0'::pg_lsn)::bigint`).Scan(&snap.walRecords, &snap.walLSN) == nil
 
-	if !cs.fsyncOld {
-		// pg_stat_io has WAL rows from Postgres 18 on; an older server has the view without them.
-		var rows int64
-
-		err := cs.conn.QueryRow(ctx, `SELECT count(*), coalesce(sum(fsyncs), 0)::bigint FROM pg_stat_io WHERE object = 'wal'`).Scan(&rows, &snap.fsyncs)
-		if err != nil || rows == 0 {
-			cs.fsyncOld = true
-		} else {
-			snap.fsyncOK = true
-		}
-	}
-
-	if cs.fsyncOld {
-		snap.fsyncOK = cs.conn.QueryRow(ctx, `SELECT wal_sync FROM pg_stat_wal`).Scan(&snap.fsyncs) == nil
+	if cs.fsyncSQL != "" {
+		snap.fsyncOK = cs.conn.QueryRow(ctx, cs.fsyncSQL).Scan(&snap.fsyncs) == nil
 	}
 
 	snap.serverUsec, snap.serverOK = cgroupUsageUsec(cs.cpuStat)
@@ -1307,7 +1316,7 @@ func capacityTable(op capacityOp, steps []capacityStep, peak int, limit, evidenc
 	_ = tw.Flush()
 
 	if peak < 0 {
-		fmt.Fprintf(&sb, "Peak: none, no step ran without errors (%s). Stopped: %s.\n", evidence, stopReason)
+		fmt.Fprintf(&sb, "Peak: none, no step ran without errors over a measured window (%s). Stopped: %s.\n", evidence, stopReason)
 
 		return sb.String()
 	}
@@ -1502,8 +1511,8 @@ func TestCapacityStride(t *testing.T) {
 }
 
 // Before Postgres 18, pg_stat_io has no WAL rows, so the sampler must read WAL fsyncs from
-// pg_stat_wal instead of reporting none. The test container runs Postgres 16.
-func TestCapacitySamplerFsyncFallback(t *testing.T) {
+// pg_stat_wal; the test container runs Postgres 16 with fsync off, so its counter stays at zero.
+func TestCapacitySamplerFsyncSource(t *testing.T) {
 	ctx := context.Background()
 
 	cs, err := newCapacitySampler(ctx, testDSN(t), "")
@@ -1515,8 +1524,26 @@ func TestCapacitySamplerFsyncFallback(t *testing.T) {
 
 	require.NoError(t, cs.conn.QueryRow(ctx, "SELECT current_setting('server_version_num')::int").Scan(&version))
 
+	want := capacityFsyncIO
+	if version < 180000 {
+		want = capacityFsyncWAL
+	}
+
+	require.Equal(t, want, cs.fsyncSQL, "server %d", version)
+
 	snap := cs.snapshot(ctx)
 	require.True(t, snap.walOK)
-	require.True(t, snap.fsyncOK, "fsyncs read from one view or the other")
-	require.Equal(t, version < 180000, cs.fsyncOld, "pg_stat_wal is read exactly when pg_stat_io has no WAL rows (server %d)", version)
+	require.True(t, snap.fsyncOK)
+
+	// The rate is the counter's change over the time between the two snapshots.
+	before := capacitySnap{at: time.Unix(0, 0), fsyncs: 100, fsyncOK: true}
+	after := capacitySnap{at: time.Unix(2, 0), fsyncs: 300, fsyncOK: true}
+	res := capacityStep{FsyncPerSec: -1, Buckets: map[string]float64{}}
+	capacityFillCounters(&res, &capacitySampler{events: map[string]float64{}}, before, after)
+	require.InDelta(t, 100, res.FsyncPerSec, 0.001)
+
+	after.fsyncOK = false
+	res.FsyncPerSec = -1
+	capacityFillCounters(&res, &capacitySampler{events: map[string]float64{}}, before, after)
+	require.Equal(t, -1.0, res.FsyncPerSec, "a reading that failed leaves the rate unread")
 }
