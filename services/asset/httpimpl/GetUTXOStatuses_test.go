@@ -1602,7 +1602,7 @@ type authFetchTestReceipts struct {
 	rows map[string]authFetchTestReceipt
 }
 
-func (r *authFetchTestReceipts) Redeem(_ context.Context, _ string, txid, requestHash string, run func() (paidStatusResponse, error)) (paidStatusResponse, error) {
+func (r *authFetchTestReceipts) Redeem(_ context.Context, _ string, txid, requestHash string, run func(bool) (paidStatusResponse, error)) (paidStatusResponse, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if previous, ok := r.rows[txid]; ok {
@@ -1614,7 +1614,7 @@ func (r *authFetchTestReceipts) Redeem(_ context.Context, _ string, txid, reques
 		}
 		return previous.response, nil
 	}
-	response, err := run()
+	response, err := run(false)
 	if err == nil {
 		response.CreatedAt = time.Now().UTC()
 		r.rows[txid] = authFetchTestReceipt{requestHash: requestHash, response: response}

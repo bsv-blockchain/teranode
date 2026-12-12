@@ -36,6 +36,8 @@ type paidStatusError string
 func (e paidStatusError) Error() string { return string(e) }
 
 const (
+	errStatusUncertain   paidStatusError = "payment acknowledgement unavailable"
+	errStatusLookup      paidStatusError = "accepted payment awaiting observation"
 	errPaymentReused     paidStatusError = "payment already redeemed"
 	errStatusExpired     paidStatusError = "paid observation expired"
 	errStatusReceiptBusy paidStatusError = "payment is being redeemed"
@@ -52,7 +54,7 @@ type paidStatusResponse struct {
 // existing response only to the same authenticated principal and operation. The
 // receipt store stamps completed observations and checks freshness on replays.
 type paidStatusReceipts interface {
-	Redeem(ctx context.Context, payer, txid, requestHash string, run func() (paidStatusResponse, error)) (paidStatusResponse, error)
+	Redeem(ctx context.Context, payer, txid, requestHash string, run func(alreadyPaid bool) (paidStatusResponse, error)) (paidStatusResponse, error)
 }
 
 // Keep only the bounded response needed to atomically persist the observation.
@@ -110,10 +112,12 @@ func newPaidUTXOStatusHandler(payee wallet.Interface, price int, receipts paidSt
 				http.Error(w, "Wallet did not accept the payment", http.StatusBadRequest)
 				return
 			}
-			if _, ok := r.Context().Value(receiptAttemptKey{}).(*receiptAttempt); !ok {
+			attempt, ok := r.Context().Value(receiptAttemptKey{}).(*receiptAttempt)
+			if !ok {
 				http.Error(w, "Missing payment receipt", http.StatusServiceUnavailable)
 				return
 			}
+			attempt.accepted = true
 			next.ServeHTTP(w, r)
 		}))
 
@@ -160,11 +164,23 @@ func newPaidUTXOStatusHandler(payee wallet.Interface, price int, receipts paidSt
 		}
 		txid := tx.TxID().String()
 
-		reply, err := receipts.Redeem(r.Context(), payer.ToDERHex(), txid, requestHash, func() (paidStatusResponse, error) {
+		reply, err := receipts.Redeem(r.Context(), payer.ToDERHex(), txid, requestHash, func(alreadyPaid bool) (paidStatusResponse, error) {
 			attempt := &receiptAttempt{txid: txid, label: fmt.Sprintf("utxo-status-%x", sha256.Sum256([]byte(txid+requestHash)))}
 			ctx := repository.WithOutpointLogRedaction(context.WithValue(r.Context(), receiptAttemptKey{}, attempt))
 			captured := &paidStatusCapture{header: make(http.Header), limit: maxRecords*utxoStatusRecordMaxBytes + 1024}
-			payment.ServeHTTP(captured, r.WithContext(ctx))
+			if alreadyPaid {
+				// A committed acceptance marker authorizes only this payer and batch.
+				attempt.accepted = true
+				next.ServeHTTP(captured, r.WithContext(ctx))
+			} else {
+				payment.ServeHTTP(captured, r.WithContext(ctx))
+			}
+			if attempt.uncertain {
+				return paidStatusResponse{}, errStatusUncertain
+			}
+			if attempt.accepted && (captured.Code != http.StatusOK || captured.overflow || captured.Body.Len() == 0) {
+				return paidStatusResponse{}, errStatusLookup
+			}
 			if attempt.invalidChallenge {
 				return paidStatusResponse{}, errStatusExpired
 			}
@@ -296,6 +312,10 @@ func writePaidStatusResponse(w http.ResponseWriter, reply paidStatusResponse, er
 	case errors.Is(err, errPaymentReused), errors.Is(err, errStatusExpired):
 		http.Error(w, "Payment expired or bound to another request", http.StatusConflict)
 		return
+	case errors.Is(err, errStatusUncertain), errors.Is(err, errStatusLookup):
+		w.Header().Set("Retry-After", "1")
+		http.Error(w, "Payment outcome pending. Retry with the same payment.", http.StatusServiceUnavailable)
+		return
 	case errors.Is(err, errStatusReceiptFull):
 		w.Header().Set("Retry-After", "1")
 		http.Error(w, "Paid status is busy", http.StatusServiceUnavailable)
@@ -314,8 +334,9 @@ func writePaidStatusResponse(w http.ResponseWriter, reply paidStatusResponse, er
 
 type receiptAttemptKey struct{}
 type receiptAttempt struct {
-	txid, label      string
-	invalidChallenge bool
+	txid, label         string
+	invalidChallenge    bool
+	uncertain, accepted bool
 }
 
 // Recording the request-bound label with the wallet payment lets a retry
@@ -381,20 +402,45 @@ func (w receiptWallet) InternalizeAction(ctx context.Context, args wallet.Intern
 	if !ok {
 		return nil, errors.NewProcessingError("missing paid request binding")
 	}
-	// A different replica may have accepted the payment before its wallet
-	// acknowledgement or receipt commit was lost.
+	// Recover an acceptance after a lost reply or failed database commit.
+	accepted, err := w.acceptedAction(ctx, a, origin)
+	if err != nil {
+		a.uncertain = true
+		return nil, err
+	}
+	if accepted {
+		return &wallet.InternalizeActionResult{Accepted: true}, nil
+	}
+	if err := ctx.Err(); err != nil {
+		a.uncertain = true
+		return nil, err
+	}
+	args.Labels = []string{a.label}
+	result, err := w.Interface.InternalizeAction(ctx, args, origin)
+	if err == nil && result != nil {
+		return result, nil
+	}
+	// A timeout or missing reply is not a refusal. The commit may have
+	// succeeded even after the calling client disconnected.
+	check, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	if accepted, _ := w.acceptedAction(check, a, origin); accepted {
+		return &wallet.InternalizeActionResult{Accepted: true}, nil
+	}
+	a.uncertain = true
+	return nil, errStatusUncertain
+}
+
+func (w receiptWallet) acceptedAction(ctx context.Context, a *receiptAttempt, origin string) (bool, error) {
 	one, includeLabels := uint32(1), true
 	rows, err := w.ListActions(ctx, wallet.ListActionsArgs{Labels: []string{a.label}, IncludeLabels: &includeLabels, Limit: &one}, origin)
 	if err != nil || rows == nil {
-		return nil, errors.NewServiceUnavailableError("unable to reconcile the payee wallet receipt")
+		return false, errors.NewServiceUnavailableError("unable to reconcile the payee wallet receipt")
 	}
-	if rows.TotalActions == 1 && len(rows.Actions) == 1 {
-		action := rows.Actions[0]
-		if action.Txid.String() == a.txid && slices.Contains(action.Labels, a.label) && !action.IsOutgoing && (action.Status == wallet.ActionStatusCompleted || action.Status == wallet.ActionStatusUnproven) {
-			return &wallet.InternalizeActionResult{Accepted: true}, nil
-		}
+	if rows.TotalActions != 1 || len(rows.Actions) != 1 {
+		return false, nil
 	}
-
-	args.Labels = []string{a.label}
-	return w.Interface.InternalizeAction(ctx, args, origin)
+	action := rows.Actions[0]
+	return action.Txid.String() == a.txid && slices.Contains(action.Labels, a.label) && !action.IsOutgoing &&
+		(action.Status == wallet.ActionStatusCompleted || action.Status == wallet.ActionStatusUnproven), nil
 }

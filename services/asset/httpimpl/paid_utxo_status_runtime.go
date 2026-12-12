@@ -44,6 +44,20 @@ func (t walletBearerTransport) RoundTrip(r *http.Request) (*http.Response, error
 	return resp, err
 }
 
+// Only the wallet's settlement call gets the longer budget. Keep the
+// parent deadline for every operation, including reading the response.
+type statusWalletWire struct{ substrates.WalletWire }
+
+func (w statusWalletWire) TransmitToWallet(ctx context.Context, frame []byte) ([]byte, error) {
+	timeout := 5 * time.Second
+	if len(frame) > 0 && substrates.Call(frame[0]) == substrates.CallInternalizeAction {
+		timeout = 15 * time.Second
+	}
+	call, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return w.WalletWire.TransmitToWallet(call, frame)
+}
+
 func (h *HTTP) registerPaidUTXOStatus(group *echo.Group, limits []echo.MiddlewareFunc) error {
 	price := h.settings.Asset.UTXOStatusPriceSatoshis
 	walletURL := h.settings.Asset.UTXOStatusWalletURL
@@ -87,8 +101,8 @@ func (h *HTTP) registerPaidUTXOStatus(group *echo.Group, limits []echo.Middlewar
 		expected = wallet.NetworkMainnet
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
-	client := &http.Client{Transport: walletBearerTransport{transport, token}, Timeout: 5 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	payee := &substrates.WalletWireTransceiver{Wire: substrates.NewHTTPWalletWire("teranode", strings.TrimRight(walletURL, "/"), client)}
+	client := &http.Client{Transport: walletBearerTransport{transport, token}, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	payee := &substrates.WalletWireTransceiver{Wire: statusWalletWire{substrates.NewHTTPWalletWire("teranode", strings.TrimRight(walletURL, "/"), client)}}
 	lookup := h.GetUTXOStatuses()
 	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		c := h.e.NewContext(r, w)

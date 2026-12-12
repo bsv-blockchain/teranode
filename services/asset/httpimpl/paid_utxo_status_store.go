@@ -127,7 +127,7 @@ func (s *postgresStatusReceipts) sweep(parent context.Context) {
 	}
 }
 
-func (s *postgresStatusReceipts) Redeem(ctx context.Context, payer, txid, key string, run func() (paidStatusResponse, error)) (paidStatusResponse, error) {
+func (s *postgresStatusReceipts) Redeem(ctx context.Context, payer, txid, key string, run func(alreadyPaid bool) (paidStatusResponse, error)) (paidStatusResponse, error) {
 	for delay := statusReceiptLockRetry; ; delay = min(2*delay, time.Second) {
 		result, err := s.redeemOnce(ctx, payer, txid, key, run)
 		if !errors.Is(err, errStatusReceiptBusy) {
@@ -151,7 +151,7 @@ func (s *postgresStatusReceipts) Redeem(ctx context.Context, payer, txid, key st
 	}
 }
 
-func (s *postgresStatusReceipts) redeemOnce(ctx context.Context, payer, txid, key string, run func() (paidStatusResponse, error)) (paidStatusResponse, error) {
+func (s *postgresStatusReceipts) redeemOnce(ctx context.Context, payer, txid, key string, run func(alreadyPaid bool) (paidStatusResponse, error)) (paidStatusResponse, error) {
 	var result paidStatusResponse
 	admitted, ownsPayer := false, false
 	defer func() {
@@ -162,7 +162,17 @@ func (s *postgresStatusReceipts) redeemOnce(ctx context.Context, payer, txid, ke
 			s.payers.Delete(payer)
 		}
 	}()
-	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+	conn, err := s.pool.Acquire(ctx)
+	if err != nil {
+		return result, err
+	}
+	defer conn.Release()
+	// Only transaction finalization may outlive a disconnect. The admission
+	// checks, wallet operation and lookup all retain the caller's context.
+	finalize, cancel := context.WithTimeout(context.WithoutCancel(ctx), 35*time.Second)
+	defer cancel()
+	var lookupErr error
+	err = pgx.BeginFunc(finalize, conn, func(tx pgx.Tx) error {
 		var locked bool
 		if err := tx.QueryRow(ctx, `SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))`, txid).Scan(&locked); err != nil {
 			return err
@@ -172,22 +182,23 @@ func (s *postgresStatusReceipts) redeemOnce(ctx context.Context, payer, txid, ke
 		}
 
 		var bound string
-		var fresh bool
-		err := tx.QueryRow(ctx, `SELECT request_hash, observed_at, response,
+		var fresh, pending bool
+		err := tx.QueryRow(ctx, `SELECT request_hash, observed_at, response, COALESCE(octet_length(response)=0,false),
 			observed_at > statement_timestamp() - $2::bigint * interval '1 second'
 			FROM teranode_paid_utxo_status WHERE txid=$1`, txid, int64(paidStatusFreshness/time.Second)).
-			Scan(&bound, &result.CreatedAt, &result.Body, &fresh)
+			Scan(&bound, &result.CreatedAt, &result.Body, &pending, &fresh)
 		if err == nil {
 			if key != bound {
 				return errPaymentReused
 			}
-			if len(result.Body) == 0 || !fresh {
+			if !fresh || result.Body == nil && !pending {
 				return errStatusExpired
 			}
-			result.Status = http.StatusOK
-			return nil
-		}
-		if !errors.Is(err, pgx.ErrNoRows) {
+			if !pending {
+				result.Status = http.StatusOK
+				return nil
+			}
+		} else if !errors.Is(err, pgx.ErrNoRows) {
 			return err
 		}
 
@@ -209,15 +220,31 @@ func (s *postgresStatusReceipts) redeemOnce(ctx context.Context, payer, txid, ke
 		}
 		// Release the permit after the transaction commits or rolls back.
 		admitted = true
-		result, err = run()
-		if err != nil {
+		result, err = run(pending)
+		if errors.Is(err, errStatusLookup) {
+			// A zero-length body records payment without an observation.
+			// NULL is an expired receipt. Failed retries never extend the window.
+			if pending {
+				return err
+			}
+			lookupErr = err
+			result.Body = []byte{}
+		} else if err != nil {
 			return err
 		}
+		write, stop := context.WithTimeout(finalize, 2*time.Second)
+		defer stop()
 		// PostgreSQL timestamps the completed observation. Transaction time
 		// would measure from before the wallet acceptance and lookup.
-		return tx.QueryRow(ctx, `INSERT INTO teranode_paid_utxo_status(txid,request_hash,observed_at,response)
-			VALUES ($1,$2,statement_timestamp(),$3) RETURNING observed_at`, txid, key, result.Body).Scan(&result.CreatedAt)
+		return tx.QueryRow(write, `INSERT INTO teranode_paid_utxo_status(txid,request_hash,observed_at,response)
+			VALUES ($1,$2,statement_timestamp(),$3)
+			ON CONFLICT (txid) DO UPDATE SET observed_at=EXCLUDED.observed_at, response=EXCLUDED.response
+			WHERE teranode_paid_utxo_status.request_hash=EXCLUDED.request_hash AND octet_length(teranode_paid_utxo_status.response)=0
+			RETURNING observed_at`, txid, key, result.Body).Scan(&result.CreatedAt)
 	})
+	if err == nil {
+		err = lookupErr
+	}
 	return result, err
 }
 

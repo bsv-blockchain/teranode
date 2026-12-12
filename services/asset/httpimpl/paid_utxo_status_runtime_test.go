@@ -20,6 +20,36 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type deadlineProbe struct{ timeout time.Duration }
+
+func (p *deadlineProbe) TransmitToWallet(ctx context.Context, _ []byte) ([]byte, error) {
+	end, _ := ctx.Deadline()
+	p.timeout = time.Until(end)
+	return nil, nil
+}
+
+func TestPaidStatusWalletDeadlines(t *testing.T) {
+	probe := &deadlineProbe{}
+	wire := statusWalletWire{probe}
+	for _, tc := range []struct {
+		call  substrates.Call
+		limit time.Duration
+	}{
+		{substrates.CallInternalizeAction, 15 * time.Second},
+		{substrates.CallListActions, 5 * time.Second},
+		{substrates.CallGetPublicKey, 5 * time.Second},
+	} {
+		_, err := wire.TransmitToWallet(t.Context(), []byte{byte(tc.call)})
+		require.NoError(t, err)
+		require.InDelta(t, tc.limit.Seconds(), probe.timeout.Seconds(), 0.5)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	_, err := wire.TransmitToWallet(ctx, []byte{byte(substrates.CallInternalizeAction)})
+	require.NoError(t, err)
+	require.LessOrEqual(t, probe.timeout, time.Second)
+}
+
 func TestRegisterPaidUTXOStatus(t *testing.T) {
 	for _, tc := range []struct {
 		name      string

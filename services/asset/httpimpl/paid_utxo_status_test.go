@@ -37,34 +37,44 @@ func TestPaidStatusWalletAcceptanceRecovery(t *testing.T) {
 		return &rows, nil
 	})
 	calls := 0
-	lost := errors.NewError("wallet ACK lost after commit")
+	lost := context.DeadlineExceeded
+	committed := true
 	payee.OnInternalizeAction().Do(func(_ context.Context, args wallet.InternalizeActionArgs, _ string) (*wallet.InternalizeActionResult, error) {
 		calls++
 		require.Equal(t, []string{binding.label}, args.Labels)
-		rows = wallet.ListActionsResult{TotalActions: 1, Actions: []wallet.Action{{Txid: id, Status: wallet.ActionStatusUnproven, Labels: args.Labels}}}
+		if committed {
+			rows = wallet.ListActionsResult{TotalActions: 1, Actions: []wallet.Action{{Txid: id, Status: wallet.ActionStatusUnproven, Labels: args.Labels}}}
+		}
 		return nil, lost
 	})
 	w := receiptWallet{payee}
 	_, err := w.InternalizeAction(t.Context(), wallet.InternalizeActionArgs{}, "")
 	require.ErrorContains(t, err, "missing paid request binding")
-	_, err = w.InternalizeAction(ctx, wallet.InternalizeActionArgs{}, "")
-	require.ErrorIs(t, err, lost)
 	reply, err := w.InternalizeAction(ctx, wallet.InternalizeActionArgs{}, "")
+	require.NoError(t, err)
+	require.True(t, reply.Accepted, "recover from the lost ACK in the same request")
+	require.False(t, binding.uncertain)
+	reply, err = w.InternalizeAction(ctx, wallet.InternalizeActionArgs{}, "")
 	require.NoError(t, err)
 	require.True(t, reply.Accepted)
 	require.Equal(t, 1, calls)
 
 	// A mislabeled, outgoing, different, or unaccepted wallet transaction
 	// cannot stand in for the original accepted remittance.
+	committed = false
+	saved := rows.Actions[0]
 	for _, change := range []func(*wallet.Action){
 		func(a *wallet.Action) { a.Labels = nil },
 		func(a *wallet.Action) { a.IsOutgoing = true },
 		func(a *wallet.Action) { a.Txid = chainhash.Hash{99} },
 		func(a *wallet.Action) { a.Status = wallet.ActionStatusUnsigned },
 	} {
+		rows.Actions[0] = saved
+		binding.uncertain = false
 		change(&rows.Actions[0])
 		reply, err = w.InternalizeAction(ctx, wallet.InternalizeActionArgs{}, "")
-		require.ErrorIs(t, err, lost)
+		require.ErrorIs(t, err, errStatusUncertain)
+		require.True(t, binding.uncertain)
 		require.Nil(t, reply)
 	}
 	payee.OnListActions().Do(func(context.Context, wallet.ListActionsArgs, string) (*wallet.ListActionsResult, error) {
@@ -73,6 +83,10 @@ func TestPaidStatusWalletAcceptanceRecovery(t *testing.T) {
 	_, err = w.InternalizeAction(ctx, wallet.InternalizeActionArgs{}, "")
 	require.ErrorContains(t, err, "unable to reconcile")
 	require.Equal(t, 5, calls)
+	response := httptest.NewRecorder()
+	writePaidStatusResponse(response, paidStatusResponse{}, errStatusUncertain, 7)
+	require.Equal(t, http.StatusServiceUnavailable, response.Code)
+	require.Empty(t, response.Header().Get("X-BSV-Payment-Satoshis-Paid"))
 }
 
 func TestPaidStatusQuoteBindingAndExpiry(t *testing.T) {
