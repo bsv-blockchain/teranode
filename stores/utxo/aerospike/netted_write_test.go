@@ -2109,9 +2109,11 @@ func (c ctxEndsWhen) Err() error {
 // still queued is reported as not run.
 func TestNettedListWriteDeadlines(t *testing.T) {
 	cases := []struct {
-		name            string
-		seed            byte
-		stop            func(t *testing.T, store *teranode_aerospike.Store, client *uaerospike.Client, parent *bt.Tx) (context.Context, func())
+		name string
+		seed byte
+		stop func(t *testing.T, store *teranode_aerospike.Store, client *uaerospike.Client, parent *bt.Tx) (context.Context, func())
+		// afterStamp ends the context once the settled record holds its delete height, in place of stop.
+		afterStamp      bool
 		wantErr         string
 		wantParentSpent bool
 	}{
@@ -2147,6 +2149,13 @@ func TestNettedListWriteDeadlines(t *testing.T) {
 
 				return ctxEndsWhen{Context: context.Background(), ended: reversed}, func() {}
 			},
+			wantErr:         "writing the conflicting flag",
+			wantParentSpent: false,
+		},
+		{
+			name:            "a deadline after the stamp leaves the creating bin",
+			seed:            0x43,
+			afterStamp:      true,
 			wantErr:         "clearing",
 			wantParentSpent: false,
 		},
@@ -2174,7 +2183,23 @@ func TestNettedListWriteDeadlines(t *testing.T) {
 			require.True(t, readRaw(t, client, store, child.TxIDChainHash()).Creating)
 			requireSpender(t, store, parent, 0, child, 0)
 
-			stopCtx, done := tc.stop(t, store, client, parent)
+			var (
+				stopCtx context.Context
+				done    = func() {}
+			)
+
+			if tc.afterStamp {
+				key, keyErr := aerospike.NewKey(store.GetNamespace(), store.GetName(), child.TxIDChainHash()[:])
+				require.NoError(t, keyErr)
+
+				stopCtx = ctxEndsWhen{Context: context.Background(), ended: func() bool {
+					rec, getErr := client.Get(nil, key, fields.DeleteAtHeight.String())
+					return getErr == nil && rec.Bins[fields.DeleteAtHeight.String()] != nil
+				}}
+			} else {
+				stopCtx, done = tc.stop(t, store, client, parent)
+			}
+
 			_, err := store.SettleUnfinished(stopCtx, child, *child.TxIDChainHash(), height)
 			done()
 
@@ -3725,6 +3750,19 @@ func TestReleaseSpendCheck(t *testing.T) {
 	held, err = store.HoldsSpendsForTest(ended, tx, *tx.TxIDChainHash())
 	require.Error(t, err)
 	require.False(t, held)
+
+	// The flag write behind a mark, a stamp and a release's clear starts nothing past the deadline.
+	unfinished := nettedSpendOutput(t, nettedOutside(t, 0x7d100742), 0)
+	_, err = store.CreateUnfinished(ctx, unfinished, 1600)
+	require.NoError(t, err)
+
+	marked, err := store.MarkUnfinishedConflictingForTest(ended, *unfinished.TxIDChainHash())
+	require.Error(t, err)
+	require.False(t, marked)
+
+	md, err := store.Get(ctx, unfinished.TxIDChainHash(), fields.Conflicting)
+	require.NoError(t, err)
+	require.False(t, md.Conflicting, "the mark was written past the deadline")
 
 	orphan := nettedSpendOutput(t, nettedOutside(t, 0x7d100741), 0)
 

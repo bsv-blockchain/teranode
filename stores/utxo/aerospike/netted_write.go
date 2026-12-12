@@ -1094,8 +1094,13 @@ func (s *Store) settledElsewhere(ctx context.Context, txid chainhash.Hash) (bool
 
 // setConflictingFiltered runs SetConflicting's script on txid's record under filter, setting its
 // conflicting flag to value. A retention of 0 stamps no delete height. done is false when the filter
-// left the record or it is gone.
+// left the record or it is gone. Past the deadline it writes nothing and answers an error.
 func (s *Store) setConflictingFiltered(ctx context.Context, txid chainhash.Hash, filter *aerospike.Expression, retention uint32, value bool) (done bool, err error) {
+	// The batch policy is cut to the deadline but never refuses a call, so the deadline is checked here.
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return false, errors.NewStorageError("[SettleUnfinished] writing the conflicting flag of %s stopped", txid, ctxErr)
+	}
+
 	key, aErr := aerospike.NewKey(s.namespace, s.setName, txid[:])
 	if aErr != nil {
 		return false, errors.NewProcessingError("[SettleUnfinished] key for %s", txid, aErr)

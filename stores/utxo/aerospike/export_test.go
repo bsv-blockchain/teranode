@@ -281,3 +281,8 @@ var LaneAuditWorkerCount = laneAuditWorkerCount
 func (s *Store) HoldsSpendsForTest(ctx context.Context, tx *bt.Tx, txid chainhash.Hash) (bool, error) {
 	return s.holdsSpends(ctx, tx, txid)
 }
+
+// MarkUnfinishedConflictingForTest runs the first write of a settle or a release on txid's record.
+func (s *Store) MarkUnfinishedConflictingForTest(ctx context.Context, txid chainhash.Hash) (bool, error) {
+	return s.markUnfinishedConflicting(ctx, txid)
+}
