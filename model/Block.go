@@ -2734,6 +2734,34 @@ func (b *Block) CheckBodyBoundToHeader(first, last *subtreepkg.Subtree) error {
 	return b.checkBodyBoundToHeader(b.Hash().String(), first, last, false)
 }
 
+// CheckBodyBoundToHeaderFromStore binds a fetched subtree list to its header using the
+// first and last subtree files. It does not need to load the middle subtrees.
+func (b *Block) CheckBodyBoundToHeaderFromStore(ctx context.Context, subtreeStore SubtreeStore) error {
+	if len(b.Subtrees) == 0 {
+		return errors.NewBlockCorruptError("[BLOCK][%s] missing subtree hashes", b.Hash().String())
+	}
+	for _, hash := range b.Subtrees {
+		if hash == nil {
+			return errors.NewBlockCorruptError("[BLOCK][%s] nil subtree hash", b.Hash().String())
+		}
+	}
+
+	first, err := readSubtreeBoundToKey(ctx, subtreeStore, b.Subtrees[0])
+	if err != nil {
+		return err
+	}
+
+	last := first
+	if len(b.Subtrees) > 1 {
+		last, err = readSubtreeBoundToKey(ctx, subtreeStore, b.Subtrees[len(b.Subtrees)-1])
+		if err != nil {
+			return err
+		}
+	}
+
+	return b.CheckBodyBoundToHeader(first, last)
+}
+
 // CheckBodyBoundToHeaderSerial performs the same binding without go-subtree's
 // parallel first-subtree Merkle builder, for a bounded background prepare.
 func (b *Block) CheckBodyBoundToHeaderSerial(first, last *subtreepkg.Subtree) error {

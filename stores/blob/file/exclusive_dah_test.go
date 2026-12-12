@@ -189,8 +189,8 @@ func TestExtendOnlySetDAHNeverUndoesPermanent(t *testing.T) {
 	})
 }
 
-// A subtree write can resume after a failed setMined attempt extends the same subtree's
-// deletion. An overwrite or a rejected duplicate must keep the later deletion height.
+// A subtree write can resume after a failed setMined attempt or a queued block extends the same
+// subtree's deletion. An overwrite or a rejected duplicate must keep the later deletion height.
 func TestDelayedSubtreeOverwriteKeepsFailedBlockExtension(t *testing.T) {
 	for _, tt := range []struct {
 		name           string
@@ -201,8 +201,10 @@ func TestDelayedSubtreeOverwriteKeepsFailedBlockExtension(t *testing.T) {
 		{name: string(fileformat.FileTypeSubtreeToCheck), fileType: fileformat.FileTypeSubtreeToCheck, allowOverwrite: true},
 		{name: string(fileformat.FileTypeSubtreeData), fileType: fileformat.FileTypeSubtreeData, allowOverwrite: true},
 		{name: string(fileformat.FileTypeSubtreeLaneBitmaps), fileType: fileformat.FileTypeSubtreeLaneBitmaps, allowOverwrite: true},
+		{name: string(fileformat.FileTypeSubtreeConflicting), fileType: fileformat.FileTypeSubtreeConflicting, allowOverwrite: true},
 		{name: string(fileformat.FileTypeLaneProof), fileType: fileformat.FileTypeLaneProof, allowOverwrite: true},
 		{name: "duplicate subtree to check without overwrite", fileType: fileformat.FileTypeSubtreeToCheck},
+		{name: "duplicate subtree meta without overwrite", fileType: fileformat.FileTypeSubtreeMeta},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := context.Background()

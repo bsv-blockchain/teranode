@@ -23,6 +23,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/blob/storetypes"
 	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
+	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/jarcoal/httpmock"
@@ -346,7 +347,7 @@ func TestSetTxMinedStatus_KeepsSubtreeFilesOfAFailedAttempt(t *testing.T) {
 			if tt.realStore {
 				// A file store over a real blockchain SQL store, holding only the subtree data: the
 				// missing subtree list fails the attempt.
-				fileStore, deletions := realSubtreeStore(t, f)
+				fileStore, deletions := realSubtreeStore(t, f.bv.logger, f.bv.settings)
 
 				data, err := f.subtreeStore.Get(ctx, subtreeHash[:], fileformat.FileTypeSubtreeData)
 				require.NoError(t, err)
@@ -430,20 +431,20 @@ func TestSetTxMinedStatus_KeepsSubtreeFilesOfAFailedAttempt(t *testing.T) {
 
 // realSubtreeStore returns a file store whose deletions are scheduled in a real blockchain SQL store,
 // and that SQL store.
-func realSubtreeStore(t *testing.T, f *setMinedFixture) (blob.Store, *blockchainsql.SQL) {
+func realSubtreeStore(t *testing.T, logger ulogger.Logger, tSettings *settings.Settings) (blob.Store, *blockchainsql.SQL) {
 	t.Helper()
 
 	sqlURL, err := url.Parse("sqlitememory:///")
 	require.NoError(t, err)
 
-	deletions, err := blockchainsql.New(f.bv.logger, sqlURL, f.bv.settings)
+	deletions, err := blockchainsql.New(logger, sqlURL, tSettings)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = deletions.Close(context.Background()) })
 
 	blobURL, err := url.Parse("file://" + t.TempDir())
 	require.NoError(t, err)
 
-	fileStore, err := blobfile.New(f.bv.logger, blobURL, options.WithBlobDeletionScheduler(sqlScheduler{deletions}))
+	fileStore, err := blobfile.New(logger, blobURL, options.WithBlobDeletionScheduler(sqlScheduler{deletions}))
 	require.NoError(t, err)
 
 	return fileStore, deletions

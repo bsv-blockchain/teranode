@@ -145,8 +145,9 @@ func (pq *BlockPriorityQueue) Len() int {
 	return len(pq.items)
 }
 
-// Add adds a block to the priority queue
-func (pq *BlockPriorityQueue) Add(blockFound processBlockFound, priority BlockPriority, height uint32) {
+// Add adds a block to the priority queue. It reports whether it made a new entry: false when the
+// hash was already queued and blockFound only added a source to that entry.
+func (pq *BlockPriorityQueue) Add(blockFound processBlockFound, priority BlockPriority, height uint32) bool {
 	pq.mu.Lock()
 	defer pq.mu.Unlock()
 
@@ -157,7 +158,7 @@ func (pq *BlockPriorityQueue) Add(blockFound processBlockFound, priority BlockPr
 		blockFound.reply = nil
 		existingItem.additionalSources = append(existingItem.additionalSources, blockFound)
 
-		return
+		return false
 	}
 
 	item := &PrioritizedBlock{
@@ -184,6 +185,8 @@ func (pq *BlockPriorityQueue) Add(blockFound processBlockFound, priority BlockPr
 		prometheusBlockPriorityQueueAdded.WithLabelValues(priorityToString(priority)).Inc()
 	}
 	updateQueueSizeMetrics(pq.items)
+
+	return true
 }
 
 // JoinReply makes reply get the outcome of the queued entry for hash, reporting whether an entry
@@ -491,7 +494,7 @@ func (pq *BlockPriorityQueue) IsPending(hash chainhash.Hash) bool {
 // MarkFetching records that an intake worker has started fetching an announced block, and
 // reports whether this worker holds the mark. Only the first fetcher does: a duplicate
 // announcement still fetching after the first one queued the block must not hold children
-// behind it. The holder calls UnmarkFetching once the block is queued or dropped.
+// behind it. The holder calls UnmarkFetching when its intake call returns.
 func (pq *BlockPriorityQueue) MarkFetching(hash *chainhash.Hash) bool {
 	pq.mu.Lock()
 	defer pq.mu.Unlock()

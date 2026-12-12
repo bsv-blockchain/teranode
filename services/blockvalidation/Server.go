@@ -201,6 +201,17 @@ type Server struct {
 	// to ensure chain-extending blocks are processed before fork blocks
 	blockPriorityQueue *BlockPriorityQueue
 
+	// queuedKeepSlotWeighted lets one queued block's keep run at a time; queuedKeepSlot creates it.
+	queuedKeepSlotWeighted *semaphore.Weighted
+	queuedKeepSlotOnce     sync.Once
+	// queuedKeepCheckedHeaders are the queued headers that passed checkedQueuedBlockHeight, up to
+	// queuedKeepCheckedMax.
+	queuedKeepCheckedHeaders *checkedHeaders
+	// queuedKeepWaitingChildren are queued blocks held until their parent passes its check.
+	queuedKeepWaitingChildren *waitingChildren
+	// queuedKeepBindWeighted bounds the queued blocks' subtree-list bindings running at once.
+	queuedKeepBindWeighted *semaphore.Weighted
+
 	// blockClassifier determines the priority of blocks for processing
 	blockClassifier *BlockClassifier
 
@@ -1181,7 +1192,7 @@ func (u *Server) processBlockFoundChannel(ctx context.Context, blockFound proces
 	}
 
 	// The fetching mark is claimed before the exists check, which must come after its in-flight
-	// check (see claimFetchMark). It is dropped once the block is queued or this call returns.
+	// check (see claimFetchMark). It is dropped when this call returns, which for a newly queued block is after its keep.
 	releaseFetchMark := u.claimFetchMark(blockFound.hash)
 	defer releaseFetchMark()
 
@@ -2597,6 +2608,9 @@ func (u *Server) finishProcessedBlock(workerID int, blockFound processBlockFound
 
 		u.clearBlockRetryAttempts(blockFound.hash)
 
+		// Queued children whose keep waited for this block run it again now it is stored.
+		u.releaseQueuedKeepChildren(context.Background(), blockFound.hash)
+
 		// The per-(hash, peerID) corrupt counter (bitcoin-sv/teranode#4692) is cleared on a
 		// genuine validation success inside processBlockFound (accountCorruptAttempt). It is NOT
 		// cleared here: a worker "success" also covers the exists / catchup / cap-exhausted
@@ -3729,7 +3743,8 @@ const (
 	recoveredPanicPathKafka      = "kafka"
 	recoveredPanicPathBlockFound = "block_found"
 
-	// The paths below count panics in errgroup goroutines, recovered by recoverChildPanic.
+	// The paths below count panics in errgroup goroutines, recovered by recoverChildPanic. A queued
+	// block's subtree keep counts its goroutines' panics under recoveredPanicPathBlockFound.
 	recoveredPanicPathCatchupFetch    = "catchup_fetch"    // catchup's fetch and validate pipeline
 	recoveredPanicPathBlockValidation = "block_validation" // fan-outs inside one block's validation
 	recoveredPanicPathService         = "service"          // service start and startup sweeps
@@ -3928,10 +3943,15 @@ func (u *Server) queueFetchedBlock(ctx context.Context, blockFound processBlockF
 		}
 	}
 
-	// Add to priority queue
-	u.blockPriorityQueue.Add(blockFound, priority, block.Height)
+	// Add to priority queue. Another announcer's copy of a queued block only adds a source and
+	// starts no second keep.
+	added := u.blockPriorityQueue.Add(blockFound, priority, block.Height)
 
 	u.logger.Infof("[queueFetchedBlock] Added block %s with priority %d at height %d", blockFound.hash.String(), priority, block.Height)
+
+	if added {
+		u.keepQueuedBlockSubtrees(ctx, block)
+	}
 
 	// A waiting caller is not answered here: its reply is on the queued item, and the worker
 	// answers it once the block is settled (answerQueuedBlock).
