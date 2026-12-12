@@ -1511,7 +1511,7 @@ func TestCapacityStride(t *testing.T) {
 }
 
 // Before Postgres 18, pg_stat_io has no WAL rows, so the sampler must read WAL fsyncs from
-// pg_stat_wal; the test container runs Postgres 16 with fsync off, so its counter stays at zero.
+// pg_stat_wal. The shared container starts with fsync off, so its counter stays at zero here.
 func TestCapacitySamplerFsyncSource(t *testing.T) {
 	ctx := context.Background()
 
@@ -1531,19 +1531,25 @@ func TestCapacitySamplerFsyncSource(t *testing.T) {
 
 	require.Equal(t, want, cs.fsyncSQL, "server %d", version)
 
-	snap := cs.snapshot(ctx)
-	require.True(t, snap.walOK)
-	require.True(t, snap.fsyncOK)
+	before := cs.snapshot(ctx)
+	require.True(t, before.walOK)
+	require.True(t, before.fsyncOK)
 
-	// The rate is the counter's change over the time between the two snapshots.
-	before := capacitySnap{at: time.Unix(0, 0), fsyncs: 100, fsyncOK: true}
-	after := capacitySnap{at: time.Unix(2, 0), fsyncs: 300, fsyncOK: true}
+	// The rate is the counter's change over the time between two readings.
 	res := capacityStep{FsyncPerSec: -1, Buckets: map[string]float64{}}
-	capacityFillCounters(&res, &capacitySampler{events: map[string]float64{}}, before, after)
+	capacityFillCounters(&res, &capacitySampler{events: map[string]float64{}},
+		capacitySnap{at: time.Unix(0, 0), fsyncs: 100, fsyncOK: true}, capacitySnap{at: time.Unix(2, 0), fsyncs: 300, fsyncOK: true})
 	require.InDelta(t, 100, res.FsyncPerSec, 0.001)
 
-	after.fsyncOK = false
+	// A second reading that fails leaves the rate unread and keeps the source.
+	require.NoError(t, cs.conn.Close(ctx))
+
+	failed := cs.snapshot(ctx)
+	require.False(t, failed.fsyncOK)
+	require.Equal(t, want, cs.fsyncSQL)
+
 	res.FsyncPerSec = -1
-	capacityFillCounters(&res, &capacitySampler{events: map[string]float64{}}, before, after)
-	require.Equal(t, -1.0, res.FsyncPerSec, "a reading that failed leaves the rate unread")
+	failed.at = before.at.Add(time.Second)
+	capacityFillCounters(&res, &capacitySampler{events: map[string]float64{}}, before, failed)
+	require.Equal(t, -1.0, res.FsyncPerSec)
 }
