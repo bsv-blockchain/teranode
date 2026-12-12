@@ -23,8 +23,9 @@ import (
 // An unfinished record (utxo.UnfinishedListWriter) is a single record with the creating bin set,
 // the bin a multi-record create holds until its last page is written. The Lua spend and the native
 // spend refuse any spend of a record with it, whatever the caller's flags, the subtree pre-check
-// reads such a record as missing, and setMined clears it. A single-record create never sets it
-// otherwise, so a single record that holds it is an unfinished one.
+// reads such a record as missing, and setMined clears it. An external create also holds the bin
+// until it finishes, even on one record, so an unfinished record is a single inline record that
+// holds it and is not external (unfinishedFilter, unfinishedShape).
 
 var _ utxo.UnfinishedListWriter = (*Store)(nil)
 
