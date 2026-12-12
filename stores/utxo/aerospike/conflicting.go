@@ -140,7 +140,7 @@ func (s *Store) setConflicting(ctx context.Context, txHashes []chainhash.Hash, s
 	for idx, tx := range txs {
 		// first make sure the parents have been updated that this transaction is conflicting
 		// if this fails, the transaction will not be marked as conflicting and the function will return an error
-		if err := s.updateParentConflictingChildren(tx); err != nil {
+		if err := s.updateParentConflictingChildren(ctx, tx); err != nil {
 			return nil, nil, err
 		}
 
@@ -276,7 +276,8 @@ func (s *Store) propagateConflictingDAHSignals(batchRecords []aerospike.BatchRec
 	return aggErr
 }
 
-func (s *Store) updateParentConflictingChildren(tx *bt.Tx) error {
+// Its batch's timeouts are cut to what is left of ctx's deadline, if it has one (boundedBatchPolicy).
+func (s *Store) updateParentConflictingChildren(ctx context.Context, tx *bt.Tx) error {
 	updateParentTxHashes := make(map[chainhash.Hash]struct{})
 	for _, input := range tx.Inputs {
 		updateParentTxHashes[*input.PreviousTxIDChainHash()] = struct{}{}
@@ -304,7 +305,7 @@ func (s *Store) updateParentConflictingChildren(tx *bt.Tx) error {
 		batchRecords = append(batchRecords, aerospike.NewBatchWrite(batchWritePolicy, key, op))
 	}
 
-	if err := s.client.BatchOperate(util.GetAerospikeBatchPolicy(s.settings), batchRecords); err != nil {
+	if err := s.client.BatchOperate(boundedBatchPolicy(ctx, util.GetAerospikeBatchPolicy(s.settings)), batchRecords); err != nil {
 		return errors.NewStorageError("could not update parent conflicting children", err)
 	}
 

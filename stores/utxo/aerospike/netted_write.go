@@ -542,7 +542,7 @@ func (s *Store) SettleUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash.
 	}
 
 	// A settle carried on after a stop repeats the parents' update, which adds T only once.
-	if err := s.updateParentConflictingChildren(tx); err != nil {
+	if err := s.updateParentConflictingChildren(ctx, tx); err != nil {
 		return false, err
 	}
 

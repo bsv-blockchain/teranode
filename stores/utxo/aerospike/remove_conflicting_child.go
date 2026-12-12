@@ -75,7 +75,8 @@ func (s *Store) RemoveFromConflictingChildren(ctx context.Context, removals []ut
 		batchRecords = append(batchRecords, aerospike.NewBatchWrite(batchWritePolicy, key, op))
 	}
 
-	if err := s.client.BatchOperate(util.GetAerospikeBatchPolicy(s.settings), batchRecords); err != nil {
+	// A release passes its deadline; the batch's timeouts are cut to what is left of it.
+	if err := s.client.BatchOperate(boundedBatchPolicy(ctx, util.GetAerospikeBatchPolicy(s.settings)), batchRecords); err != nil {
 		return errors.NewStorageError("batch-remove from conflictingCs failed", err)
 	}
 

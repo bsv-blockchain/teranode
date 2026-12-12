@@ -248,7 +248,7 @@ func (s *Store) create(ctx context.Context, tx *bt.Tx, blockHeight uint32, unfin
 	// when creating conflicting transactions, we must set the conflictingChildren in all the parents
 	// we should do this before we store the transaction, so we are sure the parents have been updated properly
 	if txMeta.Conflicting {
-		if err = s.updateParentConflictingChildren(tx); err != nil {
+		if err = s.updateParentConflictingChildren(ctx, tx); err != nil {
 			return nil, errors.NewProcessingError("failed to update parent conflicting children", err)
 		}
 	}
