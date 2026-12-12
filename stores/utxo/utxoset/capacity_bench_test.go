@@ -33,8 +33,9 @@ import (
 // so two Postgres builds that differ only in how they queue on the WAL measure the same. These
 // raise the workers, and in drain mode the batcher's concurrent flushes and the pool with them,
 // until two steps in a row gain under CAPACITY_MIN_GAIN_PCT, or a step errors, or its p99 blows up:
-// past CAPACITY_P99_LIMIT_MS, or CAPACITY_KNEE_P99_GROWTH times the step before for a gain under
-// CAPACITY_KNEE_GAIN_PCT. Every step runs on a freshly created schema with freshly made data.
+// past CAPACITY_P99_LIMIT_MS, or CAPACITY_KNEE_P99_GROWTH times what it was two steps before, over
+// two steps that each gained under CAPACITY_KNEE_GAIN_PCT. Every step runs on a freshly created
+// schema with freshly made data.
 //
 // They run only when UTXOSET_TEST_DSN names a server and UTXOSET_CAPACITY=1, and take tens of
 // minutes. One operation at a time, with a table per operation at the end:
@@ -1002,27 +1003,35 @@ func capacityShouldStop(steps []capacityStep, cfg capacityConfig) (bool, string)
 	// The same rule read over the last steps together, so a noisy step that clears the bar alone
 	// does not restart the count: 1% then 7% is two steps that together gained under 10%.
 	if n := cfg.flatSteps; len(steps) > n {
-		before := 0.0
-		for _, s := range steps[:len(steps)-n] {
-			before = math.Max(before, s.TxPerSec)
-		}
-
-		if best < before*(1+float64(n)*cfg.minGainPct/100) {
+		if before := capacityBestOf(steps[:len(steps)-n]); best < before*(1+float64(n)*cfg.minGainPct/100) {
 			return true, fmt.Sprintf("the last %d steps together gained under %.0f%%", n, float64(n)*cfg.minGainPct)
 		}
 	}
 
-	if len(steps) > 1 && cfg.kneeP99Growth > 0 {
-		prev := steps[len(steps)-2]
+	// The knee takes two weak steps in a row, so one noisy step cannot end the ramp early.
+	if len(steps) > 2 && cfg.kneeP99Growth > 0 {
+		prev, base := steps[len(steps)-2], steps[len(steps)-3]
 		gain := (last.TxPerSec/bestBefore - 1) * 100
+		prevGain := (prev.TxPerSec/capacityBestOf(steps[:len(steps)-2]) - 1) * 100
 
-		if prev.P99 > 0 && float64(last.P99) >= cfg.kneeP99Growth*float64(prev.P99) && gain < cfg.kneeGainPct {
-			return true, fmt.Sprintf("p99 blew up: %.1fx the step before for a %.0f%% gain",
-				float64(last.P99)/float64(prev.P99), gain)
+		if base.P99 > 0 && float64(last.P99) >= cfg.kneeP99Growth*float64(base.P99) &&
+			gain < cfg.kneeGainPct && prevGain < cfg.kneeGainPct {
+			return true, fmt.Sprintf("p99 blew up: %.1fx in two steps that gained %.0f%% and %.0f%%",
+				float64(last.P99)/float64(base.P99), prevGain, gain)
 		}
 	}
 
 	return false, ""
+}
+
+// capacityBestOf is the highest throughput among steps.
+func capacityBestOf(steps []capacityStep) float64 {
+	var best float64
+	for _, s := range steps {
+		best = math.Max(best, s.TxPerSec)
+	}
+
+	return best
 }
 
 // capacityPeak is the fastest step that ran without errors.
@@ -1276,8 +1285,12 @@ func TestCapacityShouldStop(t *testing.T) {
 		{"noisy flat steps", rates(100, 200, 202, 214), true},
 		{"errors", append(rates(100), capacityStep{TxPerSec: 300, Errors: 1}), true},
 		{"p99 past the limit", append(rates(100), capacityStep{TxPerSec: 300, P99: 3 * time.Second}), true},
-		{"p99 knee", []capacityStep{{TxPerSec: 100, P99: 10 * time.Millisecond}, {TxPerSec: 106, P99: 30 * time.Millisecond}}, true},
-		{"p99 rises with a real gain", []capacityStep{{TxPerSec: 100, P99: 10 * time.Millisecond}, {TxPerSec: 150, P99: 30 * time.Millisecond}}, false},
+		{"p99 knee over two weak steps", []capacityStep{{TxPerSec: 100, P99: 10 * time.Millisecond},
+			{TxPerSec: 108, P99: 15 * time.Millisecond}, {TxPerSec: 114, P99: 30 * time.Millisecond}}, true},
+		{"one noisy step is not a knee", []capacityStep{{TxPerSec: 50, P99: 5 * time.Millisecond}, {TxPerSec: 100, P99: 10 * time.Millisecond},
+			{TxPerSec: 99, P99: 38 * time.Millisecond}}, false},
+		{"p99 rises with a real gain", []capacityStep{{TxPerSec: 100, P99: 10 * time.Millisecond},
+			{TxPerSec: 150, P99: 15 * time.Millisecond}, {TxPerSec: 200, P99: 30 * time.Millisecond}}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := capacityConfig{minGainPct: 5, flatSteps: 2, p99Limit: 2 * time.Second, kneeGainPct: 10, kneeP99Growth: 2.5}
