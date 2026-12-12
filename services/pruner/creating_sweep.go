@@ -45,7 +45,7 @@ type handOff struct {
 // stored tx bytes and finalizes it. Spends are idempotent for the same spender, so
 // re-spending inputs an earlier attempt already spent is safe. The roll-forward does not
 // ignore locks: a locked parent is the hand-off barrier, so ErrTxLocked leaves the record
-// creating and it is retried on every pass. Only when pruner_creatingTxSweepBlockedAgeBlocks is set
+// creating and it is retried on every pass that takes it. Only when pruner_creatingTxSweepBlockedAgeBlocks is set
 // is such a record rolled back, and then only when it is older than that age and the sweep has seen
 // every parent that blocked it locked for that long too (blockedByParentsForLong). A tx that lost a double-spend (ErrSpent,
 // ErrTxConflicting, ErrFrozen, ErrUtxoHashMismatch), or that spends a missing parent or a vout
