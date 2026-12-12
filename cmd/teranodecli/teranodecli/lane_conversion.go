@@ -37,8 +37,9 @@ losers) in txid order. Within a block the order is subtree by subtree, in txid o
 from the block and subtree index an Aerospike record names. On utxoset each block is one subtree in
 txid order: its coins name no subtree, and a transaction known only from its coins must take the
 place it would with its containment row. Positions are this node's own, so the two stores need not
-order a block alike. The numbering is written to the assignment manifest at --manifest. A store
-synced at shadow numbers nothing.
+order a block alike. --count-only writes the numbering to the assignment manifest at --manifest; a
+run without it writes the manifest only when the store needs nothing numbered, and a dry run never
+writes one. A store synced at shadow numbers nothing.
 
 Before anything is written it checks the reserved lanes. Lane 254 may hold a coinbase's own
 position at one of its blocks, which includes both 2010 coinbases that two blocks hold. Lane 255
@@ -75,9 +76,10 @@ no segment and no position. A fault or a failed read stops it before the manifes
 without it. Run it again with the same --manifest after a failure: it continues the manifest, and
 refuses one that the frozen store no longer gives. A store synced at shadow gets the manifest of an empty segment.
 
-The scan builds its numbering index and the set of placed transactions in a new directory under
---work-dir (default: the directory of --manifest, or the system temp directory for a --dry-run
-without one) and removes it at the end, saying so if it cannot. The index takes disk in proportion
+The scan builds its numbering index, and a run that numbers a manifest from it also builds the set
+of placed transactions, in a new directory under --work-dir (default: the directory of --manifest,
+or the system temp directory for a --dry-run without one), and removes it at the end, saying so if
+it cannot. The index takes disk in proportion
 to the records the scan reads (on utxoset, every row of every table), the set in proportion to the
 transactions numbered. Memory holds one block's numbered txids at a time, and the whole suffix
 while it is sorted and written: up to five full copies of it (the list read, the sorted and the

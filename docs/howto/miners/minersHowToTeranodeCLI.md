@@ -501,9 +501,9 @@ writes no position, though opening the blockchain store can still make its norma
 writes no manifest.
 
 A run that scans builds a scratch index under `--work-dir`, by default the manifest's directory,
-and a run that writes a manifest also builds a set of placed transactions there. A run that stops
-before the scan, because the newest segment is already complete at the best block, and `--reopen`
-build neither. The index takes disk in proportion to the records scanned (on utxoset, every row of
+and a run that numbers a manifest from that index also builds a set of placed transactions there.
+A dry run builds only the index. A run that stops before the scan, because the newest segment is
+already complete at the best block, and `--reopen` build neither. The index takes disk in proportion to the records scanned (on utxoset, every row of
 every table), so point `--work-dir` at a volume with room for it.
 
 At `off`, a process that creates records, a seeder run that imports UTXOs (any run without
