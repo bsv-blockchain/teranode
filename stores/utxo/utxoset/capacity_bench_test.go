@@ -59,6 +59,25 @@ import (
 
 const capacityEnv = "UTXOSET_CAPACITY"
 
+// capacityStride is a step near 7919 that shares no factor with pop, so reading index i*stride%pop
+// for i from 0 to pop-1 visits every entry once while spreading consecutive reads apart.
+func capacityStride(pop int64) int64 {
+	gcd := func(a, b int64) int64 {
+		for b != 0 {
+			a, b = b, a%b
+		}
+
+		return a
+	}
+
+	stride := int64(7919)
+	for gcd(stride, pop) != 1 {
+		stride++
+	}
+
+	return stride
+}
+
 // capacityConfig is every knob of a capacity run, read once from the environment.
 type capacityConfig struct {
 	warmup, measure      time.Duration
@@ -269,10 +288,10 @@ func capacityOps(cfg capacityConfig) []capacityOp {
 				}
 
 				pop := int64(len(hashes))
+				stride := capacityStride(pop)
 
 				return capacityWork{n: math.MaxInt64, perCall: 1, call: func(ctx context.Context, i int64) error {
-					// A prime stride spreads consecutive reads across the population.
-					_, err := s.Get(ctx, hashes[(i%pop)*7919%pop])
+					_, err := s.Get(ctx, hashes[(i%pop)*stride%pop])
 					return err
 				}}
 			},
@@ -457,7 +476,7 @@ type capacitySnap struct {
 	serverUsec         int64
 	hostBusy, hostCPUs int64
 	serverOK, hostOK   bool
-	fsyncOK            bool
+	walOK, fsyncOK     bool
 }
 
 // capacitySampler reads the server's counters and wait events on a connection of its own, outside
@@ -499,8 +518,8 @@ func newCapacitySampler(ctx context.Context, dsn, cpuStat string) (*capacitySamp
 func (cs *capacitySampler) snapshot(ctx context.Context) capacitySnap {
 	snap := capacitySnap{at: time.Now(), client: processCPU()}
 
-	_ = cs.conn.QueryRow(ctx, `SELECT (SELECT wal_records FROM pg_stat_wal),
-	                                  (pg_current_wal_lsn() - '0/0'::pg_lsn)::bigint`).Scan(&snap.walRecords, &snap.walLSN)
+	snap.walOK = cs.conn.QueryRow(ctx, `SELECT (SELECT wal_records FROM pg_stat_wal),
+	                                  (pg_current_wal_lsn() - '0/0'::pg_lsn)::bigint`).Scan(&snap.walRecords, &snap.walLSN) == nil
 
 	if !cs.fsyncOld {
 		// pg_stat_io has WAL rows from Postgres 18 on; an older server has the view without them.
@@ -701,8 +720,13 @@ func runCapacityOp(b *testing.B, cfg capacityConfig, op capacityOp) string {
 			b.ReportMetric(float64(res.P50.Microseconds())/1000, "p50_ms")
 			b.ReportMetric(float64(res.P99.Microseconds())/1000, "p99_ms")
 			b.ReportMetric(res.BusyConns, "busy_conns")
-			b.ReportMetric(res.WALRecPerSec, "walrec/s")
-			b.ReportMetric(res.FsyncPerSec, "walfsync/s")
+			if res.WALRecPerSec >= 0 {
+				b.ReportMetric(res.WALRecPerSec, "walrec/s")
+			}
+
+			if res.FsyncPerSec >= 0 {
+				b.ReportMetric(res.FsyncPerSec, "walfsync/s")
+			}
 			b.ReportMetric(res.ClientCores, "client_cores")
 		})
 		if !ok || res.Workers == 0 {
@@ -728,7 +752,7 @@ func runCapacityOp(b *testing.B, cfg capacityConfig, op capacityOp) string {
 
 	peak := capacityPeak(results)
 	if peak < 0 {
-		return capacityTable(op, results, peak, "none", "every step had errors, first: "+results[0].FirstErr, stopReason)
+		return capacityTable(op, results, peak, "none", "no step ran without errors over a measured window; first error: "+results[0].FirstErr, stopReason)
 	}
 
 	limit, evidence := nameCapacityLimit(op, results, peak, listEnded, runtime.GOMAXPROCS(0))
@@ -739,7 +763,9 @@ func runCapacityOp(b *testing.B, cfg capacityConfig, op capacityOp) string {
 		b.ReportMetric(float64(p.Workers), "peak_workers")
 		b.ReportMetric(float64(p.Flushes), "peak_flushes")
 		b.ReportMetric(float64(p.P99.Microseconds())/1000, "peak_p99_ms")
-		b.ReportMetric(p.WALRecPerSec, "peak_walrec/s")
+		if p.WALRecPerSec >= 0 {
+			b.ReportMetric(p.WALRecPerSec, "peak_walrec/s")
+		}
 	})
 
 	return capacityTable(op, results, peak, limit, evidence, stopReason)
@@ -904,7 +930,7 @@ func measureCapacityStep(b *testing.B, cfg capacityConfig, s *Store, ctx context
 	}
 
 	res := capacityStep{Errors: errs.Load(), RanDry: dryAt.Load() != 0, Buckets: map[string]float64{},
-		ServerCores: -1, HostCores: -1}
+		WALRecPerSec: -1, WALBytesPerSec: -1, FsyncPerSec: -1, ServerCores: -1, HostCores: -1}
 
 	if v, ok := firstErr.Load().(string); ok {
 		res.FirstErr = v
@@ -936,8 +962,11 @@ func capacityFillCounters(res *capacityStep, cs *capacitySampler, before, after 
 		return
 	}
 
-	res.WALRecPerSec = float64(after.walRecords-before.walRecords) / secs
-	res.WALBytesPerSec = float64(after.walLSN-before.walLSN) / secs
+	// A counter that could not be read stays at -1, shown as "-", rather than reading as zero.
+	if before.walOK && after.walOK {
+		res.WALRecPerSec = float64(after.walRecords-before.walRecords) / secs
+		res.WALBytesPerSec = float64(after.walLSN-before.walLSN) / secs
+	}
 
 	if before.fsyncOK && after.fsyncOK {
 		res.FsyncPerSec = float64(after.fsyncs-before.fsyncs) / secs
@@ -1059,12 +1088,12 @@ func capacityBestOf(steps []capacityStep) float64 {
 	return best
 }
 
-// capacityPeak is the fastest step that ran without errors, or -1 when every step had errors.
+// capacityPeak is the fastest step that ran without errors over a measured window, or -1 when none did.
 func capacityPeak(steps []capacityStep) int {
 	peak := -1
 
 	for i, s := range steps {
-		if s.Errors == 0 && (peak < 0 || s.TxPerSec > steps[peak].TxPerSec) {
+		if s.Errors == 0 && s.Window > 0 && (peak < 0 || s.TxPerSec > steps[peak].TxPerSec) {
 			peak = i
 		}
 	}
@@ -1221,11 +1250,16 @@ func capacityBucketSummary(s capacityStep) string {
 }
 
 func capacityCores(v float64) string {
+	return capacityRate(v, 1, "%.1f")
+}
+
+// capacityRate formats v/scale, or "-" for a figure that could not be read.
+func capacityRate(v, scale float64, format string) string {
 	if v < 0 {
 		return "-"
 	}
 
-	return fmt.Sprintf("%.1f", v)
+	return fmt.Sprintf(format, v/scale)
 }
 
 // capacityTable is one operation's readable result.
@@ -1260,13 +1294,13 @@ func capacityTable(op capacityOp, steps []capacityStep, peak int, limit, evidenc
 			note = append(note, fmt.Sprintf("%d errors", s.Errors))
 		}
 
-		fmt.Fprintf(tw, "%d\t%d\t%d\t%d\t%.0f\t%s\t%.2f\t%.2f\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%.1f\t%.0f\t%s\t%s\t%s\t%s\t\n",
+		fmt.Fprintf(tw, "%d\t%d\t%d\t%d\t%.0f\t%s\t%.2f\t%.2f\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t\n",
 			i+1, s.Workers, s.Flushes, s.Pool, s.TxPerSec, gain,
 			float64(s.P50.Microseconds())/1000, float64(s.P99.Microseconds())/1000,
 			s.BusyConns, s.Backends,
 			s.Buckets[bucketCPU], s.Buckets[bucketWALIns], s.Buckets[bucketWALFlush], s.Buckets[bucketLocks],
 			s.Buckets[bucketReads], s.Buckets[bucketClient],
-			s.WALRecPerSec, s.WALBytesPerSec/1e6, s.FsyncPerSec,
+			capacityRate(s.WALRecPerSec, 1, "%.0f"), capacityRate(s.WALBytesPerSec, 1e6, "%.1f"), capacityRate(s.FsyncPerSec, 1, "%.0f"),
 			capacityCores(s.ClientCores), capacityCores(s.ServerCores), capacityCores(s.HostCores), strings.Join(note, "; "))
 	}
 
@@ -1420,14 +1454,17 @@ func TestNameCapacityLimit(t *testing.T) {
 }
 
 func TestCapacityPeak(t *testing.T) {
+	const sec = time.Second
+
 	for _, tc := range []struct {
 		name  string
 		steps []capacityStep
 		want  int
 	}{
-		{"fastest step", []capacityStep{{TxPerSec: 10}, {TxPerSec: 30}, {TxPerSec: 20}}, 1},
-		{"fastest step had errors", []capacityStep{{TxPerSec: 10}, {TxPerSec: 30, Errors: 1}}, 0},
-		{"every step had errors", []capacityStep{{TxPerSec: 10, Errors: 2}}, -1},
+		{"fastest step", []capacityStep{{TxPerSec: 10, Window: sec}, {TxPerSec: 30, Window: sec}, {TxPerSec: 20, Window: sec}}, 1},
+		{"fastest step had errors", []capacityStep{{TxPerSec: 10, Window: sec}, {TxPerSec: 30, Window: sec, Errors: 1}}, 0},
+		{"every step had errors", []capacityStep{{TxPerSec: 10, Window: sec, Errors: 2}}, -1},
+		{"data ran out in the warmup", []capacityStep{{Window: -sec}}, -1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.want, capacityPeak(tc.steps))
@@ -1449,4 +1486,37 @@ func TestCapacityLatencies(t *testing.T) {
 	require.Equal(t, int64(1), done, "only the call that finished inside the window counts toward throughput")
 	require.Equal(t, []int64{int64(time.Second), int64(6 * time.Second)}, lats,
 		"the call still running at the window's end keeps its latency")
+}
+
+func TestCapacityStride(t *testing.T) {
+	for _, pop := range []int64{1, 2, 7919, 2 * 7919, 7920, 200_000} {
+		stride := capacityStride(pop)
+		seen := make(map[int64]bool, pop)
+
+		for i := int64(0); i < pop; i++ {
+			seen[i*stride%pop] = true
+		}
+
+		require.Len(t, seen, int(pop), "population %d, stride %d", pop, stride)
+	}
+}
+
+// Before Postgres 18, pg_stat_io has no WAL rows, so the sampler must read WAL fsyncs from
+// pg_stat_wal instead of reporting none. The test container runs Postgres 16.
+func TestCapacitySamplerFsyncFallback(t *testing.T) {
+	ctx := context.Background()
+
+	cs, err := newCapacitySampler(ctx, testDSN(t), "")
+	require.NoError(t, err)
+
+	t.Cleanup(func() { _ = cs.conn.Close(ctx) })
+
+	var version int
+
+	require.NoError(t, cs.conn.QueryRow(ctx, "SELECT current_setting('server_version_num')::int").Scan(&version))
+
+	snap := cs.snapshot(ctx)
+	require.True(t, snap.walOK)
+	require.True(t, snap.fsyncOK, "fsyncs read from one view or the other")
+	require.Equal(t, version < 180000, cs.fsyncOld, "pg_stat_wal is read exactly when pg_stat_io has no WAL rows (server %d)", version)
 }
