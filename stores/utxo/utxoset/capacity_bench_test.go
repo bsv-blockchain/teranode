@@ -200,7 +200,7 @@ func capacityOps(cfg capacityConfig) []capacityOp {
 				"step value = concurrent flushes (BatcherMaxConcurrent), workers = %d per flush, pool = flushes + max(4, flushes/8)",
 				cfg.drainBatch, cfg.drainWorkersPerFlush),
 			batched:   true,
-			steps:     []int{2, 4, 8, 16, 32, 64, 128, 256, 512},
+			steps:     []int{2, 4, 8, 16, 32, 64, 128, 256, 512, 1024},
 			perCall:   1,
 			guessRate: 300,
 			tune: func(st *settings.Settings, flushes int) {
@@ -1080,6 +1080,10 @@ func nameCapacityLimit(op capacityOp, steps []capacityStep, peak int, listEnded 
 			p.BusyConns, p.Workers, evidence)
 	}
 
+	if listEnded && peak == len(steps)-1 {
+		return "not reached", "throughput still rose at the last step; add larger steps; " + evidence
+	}
+
 	if op.batched && p.Flushes > 0 && p.BusyConns < 0.5*float64(p.Flushes) {
 		return "the batcher", fmt.Sprintf("only %.0f of %d allowed flushes held a connection; %s", p.BusyConns, p.Flushes, evidence)
 	}
@@ -1095,10 +1099,6 @@ func nameCapacityLimit(op capacityOp, steps []capacityStep, peak int, listEnded 
 
 	if p.HostCPUs > 0 && p.HostCores >= 0.9*float64(p.HostCPUs) {
 		return "host CPU", evidence + "; client and server share the machine"
-	}
-
-	if listEnded && peak == len(steps)-1 {
-		return "not reached", "throughput still rose at the last step; add larger steps; " + evidence
 	}
 
 	grew, delta := "", 0.0
@@ -1366,6 +1366,7 @@ func TestNameCapacityLimit(t *testing.T) {
 		}, 1, true, "not reached"},
 		{"client CPU saturated", single, []capacityStep{clientBound}, 0, false, "the Go client (CPU)"},
 		{"drain flushes unused", drain, []capacityStep{unusedFlushes}, 0, false, "the batcher"},
+		{"drain still rising at the last step", drain, []capacityStep{unusedFlushes}, 0, true, "not reached"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, evidence := nameCapacityLimit(tc.op, tc.steps, tc.peak, tc.listEnded, 8)
