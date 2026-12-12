@@ -603,8 +603,9 @@ func (s *Store) SettleUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash.
 // any depth (fenceTree), so no finish lands on one while the walk runs. If one of those spenders is
 // already finished (a finish that landed for a child and not its parent, then a crash), nothing is
 // released: the walk takes the marks off again (unfenceTree), which also clears a mark a stopped walk
-// left, and answers released false, so a later write of tx finishes it. A record keeps its mark when
-// one of its spends was given back, so a settle that marked it carries on as before.
+// left, and answers released false, so a later write of tx finishes it. A record that is not the
+// stored spender of every one of its inputs keeps its mark, whether a settle gave a spend back or the
+// spend never landed, and a later write of that transaction carries the mark on.
 //
 // released is false when the record is finished: another writer finished it first, or a settle
 // did; or, as above, when a spender of it is finished. A record another kind of create holds answers
@@ -796,8 +797,9 @@ func (s *Store) fenceTree(ctx context.Context, txid chainhash.Hash) (tree []chai
 }
 
 // unfenceTree takes the conflicting mark off each record of tree and then off tx's, each only while it
-// still holds every spend it made (holdsSpends) and, filtered, is unfinished and marked with no delete
-// height. A record a settle gave a spend back or stamped keeps its mark, so the settle carries on.
+// is the stored spender of every one of its inputs (holdsSpends) and, filtered, is unfinished and marked
+// with no delete height. Any other record keeps its mark, this walk's own included: a settle gave a
+// spend back, the spend never landed, or a settle stamped it. A later write carries that mark on.
 func (s *Store) unfenceTree(ctx context.Context, tx *bt.Tx, txid chainhash.Hash, tree []chainhash.Hash) error {
 	filter := aerospike.ExpAnd(settledFilter(), aerospike.ExpNot(aerospike.ExpBinExists(fields.DeleteAtHeight.String())))
 
@@ -836,8 +838,18 @@ func (s *Store) unfenceTree(ctx context.Context, tx *bt.Tx, txid chainhash.Hash,
 
 // holdsSpends reports whether txid is still the spender of every input of tx, so no settle or release
 // has given one back. An input whose parent has no record counts as held, as a give-back skips it too.
+// Past the deadline it starts no read and answers no, so the caller starts no clear either.
 func (s *Store) holdsSpends(ctx context.Context, tx *bt.Tx, txid chainhash.Hash) (bool, error) {
-	for vin, input := range tx.Inputs {
+	for vin := 0; ; vin++ {
+		if err := ctx.Err(); err != nil {
+			return false, errors.NewStorageError("[ReleaseUnfinished] checking the spends of %s stopped", txid, err)
+		}
+
+		if vin == len(tx.Inputs) {
+			return true, nil
+		}
+
+		input := tx.Inputs[vin]
 		parent := input.PreviousTxIDChainHash()
 
 		key, keyErr := aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySource(parent, input.PreviousTxOutIndex, s.utxoBatchSize))
@@ -878,8 +890,6 @@ func (s *Store) holdsSpends(ctx context.Context, tx *bt.Tx, txid chainhash.Hash)
 			return false, nil
 		}
 	}
-
-	return true, nil
 }
 
 // releaseChildren is step 2 of ReleaseUnfinished: it releases each record that spends an output of

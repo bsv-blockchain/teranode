@@ -3701,6 +3701,38 @@ func TestReleaseLeavesARecordWhoseSpenderIsFinished(t *testing.T) {
 	}
 }
 
+// The release's spend check counts an input whose parent has no record as held, as a give-back skips
+// it, and stops at its deadline: an ended context starts no read, so no mark is cleared.
+func TestReleaseSpendCheck(t *testing.T) {
+	_, store := newNettedStore(t)
+	ctx := context.Background()
+
+	a := nettedOutside(t, 0x7d100740)
+	_, _, err := store.SpendAndCreate(ctx, a, 1599, utxostore.WithCreateOnly())
+	require.NoError(t, err)
+
+	tx := nettedSpendOutput(t, a, 0)
+	_, _, err = store.SpendAndCreate(ctx, tx, 1600)
+	require.NoError(t, err)
+
+	held, err := store.HoldsSpendsForTest(ctx, tx, *tx.TxIDChainHash())
+	require.NoError(t, err)
+	require.True(t, held)
+
+	ended, cancel := context.WithCancel(ctx)
+	cancel()
+
+	held, err = store.HoldsSpendsForTest(ended, tx, *tx.TxIDChainHash())
+	require.Error(t, err)
+	require.False(t, held)
+
+	orphan := nettedSpendOutput(t, nettedOutside(t, 0x7d100741), 0)
+
+	held, err = store.HoldsSpendsForTest(ctx, orphan, *orphan.TxIDChainHash())
+	require.NoError(t, err)
+	require.True(t, held, "an input whose parent has no record counts as held")
+}
+
 // conflictingBin reads tx's record's conflicting flag.
 func conflictingBin(t *testing.T, client *uaerospike.Client, store *teranode_aerospike.Store, tx *bt.Tx) bool {
 	t.Helper()
