@@ -1,0 +1,1277 @@
+package utxoset
+
+import (
+	"context"
+	"fmt"
+	"math"
+	"net/url"
+	"os"
+	"runtime"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"text/tabwriter"
+	"time"
+
+	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/jackc/pgx/v5"
+	"github.com/stretchr/testify/require"
+)
+
+// Capacity benchmarks: each operation is run at rising load until its throughput stops rising,
+// and the result is the peak and what ran out at the peak.
+//
+// The other benchmarks in this package run fixed settings, and at those settings Postgres is
+// mostly idle: the batch window, a single create connection or a cap of 16 flushes sets the rate,
+// so two Postgres builds that differ only in how they queue on the WAL measure the same. These
+// raise the workers, and in drain mode the batcher's concurrent flushes and the pool with them,
+// until two steps in a row gain under CAPACITY_MIN_GAIN_PCT, or a step errors, or its p99 passes
+// CAPACITY_P99_LIMIT_MS. Every step runs on a freshly created schema with freshly made data.
+//
+// They run only when UTXOSET_TEST_DSN names a server and UTXOSET_CAPACITY=1, and take tens of
+// minutes. One operation at a time, with a table per operation at the end:
+//
+//	UTXOSET_TEST_DSN='postgres://.../db' UTXOSET_CAPACITY=1 go test ./stores/utxo/utxoset/ \
+//	  -run '^$' -bench '^BenchmarkCapacity$/^spend_and_create_single$' -benchtime 1x -timeout 3h
+//
+// Settings, all optional: CAPACITY_STEPS (comma list for every operation) or
+// CAPACITY_STEPS_<OPERATION> (for one, such as CAPACITY_STEPS_SPEND_AND_CREATE_DRAIN), whose
+// values are workers, or concurrent flushes in drain mode; CAPACITY_WARMUP_SECONDS (2);
+// CAPACITY_STEP_SECONDS (10); CAPACITY_MIN_GAIN_PCT (5); CAPACITY_FLAT_STEPS (2);
+// CAPACITY_P99_LIMIT_MS (2000); CAPACITY_POOL_MAX (1200, keep it under the server's
+// max_connections); CAPACITY_MAX_ITEMS (3000000 prepared transactions per step);
+// CAPACITY_DRAIN_BATCH (500); CAPACITY_DRAIN_WORKERS_PER_FLUSH (8);
+// CAPACITY_SET_MINED_BATCH (1024); CAPACITY_GET_POPULATION (200000); and
+// CAPACITY_SERVER_CPU_STAT, the path to the server's cgroup v2 cpu.stat, which adds the
+// server's own CPU to the evidence when the client can read it.
+
+const capacityEnv = "UTXOSET_CAPACITY"
+
+// capacityConfig is every knob of a capacity run, read once from the environment.
+type capacityConfig struct {
+	warmup, measure      time.Duration
+	minGainPct           float64
+	flatSteps            int
+	p99Limit             time.Duration
+	poolMax              int
+	maxItems             int
+	drainBatch           int
+	drainWorkersPerFlush int
+	setMinedBatch        int
+	getPopulation        int
+	serverCPUStat        string
+}
+
+func loadCapacityConfig() capacityConfig {
+	return capacityConfig{
+		warmup:               time.Duration(capEnvInt("CAPACITY_WARMUP_SECONDS", 2)) * time.Second,
+		measure:              time.Duration(capEnvInt("CAPACITY_STEP_SECONDS", 10)) * time.Second,
+		minGainPct:           capEnvFloat("CAPACITY_MIN_GAIN_PCT", 5),
+		flatSteps:            capEnvInt("CAPACITY_FLAT_STEPS", 2),
+		p99Limit:             time.Duration(capEnvInt("CAPACITY_P99_LIMIT_MS", 2000)) * time.Millisecond,
+		poolMax:              capEnvInt("CAPACITY_POOL_MAX", 1200),
+		maxItems:             capEnvInt("CAPACITY_MAX_ITEMS", 3_000_000),
+		drainBatch:           capEnvInt("CAPACITY_DRAIN_BATCH", 500),
+		drainWorkersPerFlush: capEnvInt("CAPACITY_DRAIN_WORKERS_PER_FLUSH", 8),
+		setMinedBatch:        capEnvInt("CAPACITY_SET_MINED_BATCH", 1024),
+		getPopulation:        capEnvInt("CAPACITY_GET_POPULATION", 200_000),
+		serverCPUStat:        os.Getenv("CAPACITY_SERVER_CPU_STAT"),
+	}
+}
+
+func capEnvInt(name string, def int) int {
+	if v, err := strconv.Atoi(os.Getenv(name)); err == nil && v > 0 {
+		return v
+	}
+
+	return def
+}
+
+func capEnvFloat(name string, def float64) float64 {
+	if v, err := strconv.ParseFloat(os.Getenv(name), 64); err == nil && v > 0 {
+		return v
+	}
+
+	return def
+}
+
+func capEnvSteps(name string, def []int) []int {
+	raw := os.Getenv(name)
+	if raw == "" {
+		return def
+	}
+
+	var steps []int
+
+	for _, f := range strings.Split(raw, ",") {
+		if v, err := strconv.Atoi(strings.TrimSpace(f)); err == nil && v > 0 {
+			steps = append(steps, v)
+		}
+	}
+
+	if len(steps) == 0 {
+		return def
+	}
+
+	return steps
+}
+
+// capacityWork is one step's prepared calls: call(i) runs the i-th, each worth perCall
+// transactions, and n says how many there are.
+type capacityWork struct {
+	n       int64
+	perCall int
+	call    func(ctx context.Context, i int64) error
+}
+
+// capacityOp is one operation under test and how its load is raised.
+type capacityOp struct {
+	name    string
+	about   string
+	batched bool  // drain mode: a step's value is concurrent flushes, not workers
+	steps   []int // default ramp
+	perCall int   // transactions per call
+	// guessRate is transactions a second per worker, used only to size the first step's data.
+	guessRate float64
+	tune      func(st *settings.Settings, flushes int)
+	prepare   func(b *testing.B, s *Store, ctx context.Context, calls int) capacityWork
+}
+
+// shape gives a step's workers, concurrent flushes and pool size for its ramp value.
+func (op capacityOp) shape(cfg capacityConfig, level int) (workers, flushes, pool int) {
+	if op.batched {
+		flushes = level
+		workers = level * cfg.drainWorkersPerFlush
+		pool = level + max(4, level/8)
+	} else {
+		workers = level
+		pool = level
+	}
+
+	return workers, flushes, min(pool, cfg.poolMax)
+}
+
+// capacitySingleTune pins every batcher that could shape the result off, so each call is its
+// own database transaction whatever settings.conf the binary finds.
+func capacitySingleTune(st *settings.Settings, _ int) {
+	st.UtxoStore.StoreBatcherSize = 1
+	st.UtxoStore.GetBatcherSize = 1
+	st.BatcherDrainMode = false
+}
+
+func capacityOps(cfg capacityConfig) []capacityOp {
+	single := []int{8, 16, 32, 64, 128, 256, 512, 1024}
+
+	sacPrepare := func(b *testing.B, s *Store, ctx context.Context, calls int) capacityWork {
+		children := capacityChildren(capacityParents(b, s, ctx, calls), true)
+
+		return capacityWork{n: int64(len(children)), perCall: 1, call: func(ctx context.Context, i int64) error {
+			_, _, err := s.SpendAndCreate(ctx, children[i], 700_001)
+			return err
+		}}
+	}
+
+	return []capacityOp{
+		{
+			name:      "spend_and_create_single",
+			about:     "SpendAndCreate, one database transaction per call (store batcher size 1); pool = workers",
+			steps:     single,
+			perCall:   1,
+			guessRate: 1000,
+			tune:      capacitySingleTune,
+			prepare:   sacPrepare,
+		},
+		{
+			name: "spend_and_create_drain",
+			about: fmt.Sprintf("SpendAndCreate through the drain-mode batcher, batch size %d, background flushes; "+
+				"step value = concurrent flushes (BatcherMaxConcurrent), workers = %d per flush, pool = flushes + max(4, flushes/8)",
+				cfg.drainBatch, cfg.drainWorkersPerFlush),
+			batched:   true,
+			steps:     []int{2, 4, 8, 16, 32, 64, 128, 256, 512},
+			perCall:   1,
+			guessRate: 300,
+			tune: func(st *settings.Settings, flushes int) {
+				capacitySingleTune(st, flushes)
+				st.UtxoStore.StoreBatcherSize = cfg.drainBatch
+				st.UtxoStore.StoreBatcherDurationMillis = 25
+				st.UtxoStore.StoreBatcherDrainMode = true
+				st.UtxoStore.StoreBatcherGreedyAccumulate = false
+				st.UtxoStore.BatcherMaxConcurrent = flushes
+				st.BatcherBackground = true
+			},
+			prepare: sacPrepare,
+		},
+		{
+			name:      "create",
+			about:     "Create of a one-output transaction, one database transaction per call; pool = workers",
+			steps:     single,
+			perCall:   1,
+			guessRate: 1000,
+			tune:      capacitySingleTune,
+			prepare: func(_ *testing.B, s *Store, _ context.Context, calls int) capacityWork {
+				txs := make([]*bt.Tx, calls)
+				for i := range txs {
+					txs[i] = benchTx(1)
+				}
+
+				return capacityWork{n: int64(len(txs)), perCall: 1, call: func(ctx context.Context, i int64) error {
+					_, err := s.Create(ctx, txs[i], 700_000)
+					return err
+				}}
+			},
+		},
+		{
+			name:      "spend",
+			about:     "Spend of one output (SpendAndCreate with WithSpendOnly), one database transaction per call; pool = workers",
+			steps:     single,
+			perCall:   1,
+			guessRate: 1500,
+			tune:      capacitySingleTune,
+			prepare: func(b *testing.B, s *Store, ctx context.Context, calls int) capacityWork {
+				children := capacityChildren(capacityParents(b, s, ctx, calls), false)
+
+				return capacityWork{n: int64(len(children)), perCall: 1, call: func(ctx context.Context, i int64) error {
+					_, err := spendOnly(ctx, s, children[i], 700_001)
+					return err
+				}}
+			},
+		},
+		{
+			name: "get",
+			about: fmt.Sprintf("Get of a stored transaction, picked in turn from %d stored, get batcher off; pool = workers",
+				cfg.getPopulation),
+			steps:     single,
+			perCall:   1,
+			guessRate: 5000,
+			tune:      capacitySingleTune,
+			prepare: func(b *testing.B, s *Store, ctx context.Context, _ int) capacityWork {
+				parents := capacityParents(b, s, ctx, cfg.getPopulation)
+				hashes := make([]*chainhash.Hash, len(parents))
+
+				for i, p := range parents {
+					hashes[i] = p.TxIDChainHash()
+				}
+
+				pop := int64(len(hashes))
+
+				return capacityWork{n: math.MaxInt64, perCall: 1, call: func(ctx context.Context, i int64) error {
+					// A prime stride spreads consecutive reads across the population.
+					_, err := s.Get(ctx, hashes[(i%pop)*7919%pop])
+					return err
+				}}
+			},
+		},
+		{
+			name: "set_mined",
+			about: fmt.Sprintf("SetMinedMulti of %d transactions per call, on the longest chain; pool = workers; tx/s counts transactions",
+				cfg.setMinedBatch),
+			steps:     []int{1, 2, 4, 8, 16, 32, 64, 128, 256},
+			perCall:   cfg.setMinedBatch,
+			guessRate: 20_000,
+			tune:      capacitySingleTune,
+			prepare: func(b *testing.B, s *Store, ctx context.Context, calls int) capacityWork {
+				batch := int64(cfg.setMinedBatch)
+				parents := capacityParents(b, s, ctx, calls*cfg.setMinedBatch)
+				hashes := make([]*chainhash.Hash, len(parents))
+
+				for i, p := range parents {
+					hashes[i] = p.TxIDChainHash()
+				}
+
+				info := utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 700_001, OnLongestChain: true}
+
+				return capacityWork{n: int64(len(hashes)) / batch, perCall: cfg.setMinedBatch, call: func(ctx context.Context, i int64) error {
+					_, err := s.SetMinedMulti(ctx, hashes[i*batch:(i+1)*batch], info)
+					return err
+				}}
+			},
+		},
+	}
+}
+
+// capacityParents stores n one-output transactions through the create statement in batches of
+// a thousand from 16 goroutines: untimed setup, as fast as the store can take it.
+func capacityParents(b *testing.B, s *Store, ctx context.Context, n int) []*bt.Tx {
+	b.Helper()
+
+	require.NoError(b, s.ensureTxBodyPartition(ctx, 700_000))
+
+	const chunk = 1000
+
+	parents := make([]*bt.Tx, n)
+
+	var (
+		wg   sync.WaitGroup
+		next atomic.Int64
+		bad  atomic.Value
+	)
+
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+
+		go func() {
+			defer wg.Done()
+
+			for {
+				lo := int(next.Add(1)-1) * chunk
+				if lo >= n || bad.Load() != nil {
+					return
+				}
+
+				hi := min(lo+chunk, n)
+				batch := make([]*createItem, hi-lo)
+
+				for j := range batch {
+					parents[lo+j] = benchTx(1)
+					batch[j] = &createItem{tx: parents[lo+j], blockHeight: 700_000,
+						options: &utxo.CreateOptions{}, done: make(chan createResult, 1)}
+				}
+
+				s.sendCreateBatch(batch)
+
+				for _, it := range batch {
+					if res := <-it.done; res.err != nil {
+						bad.Store(res.err)
+					}
+				}
+			}
+		}()
+	}
+
+	wg.Wait()
+
+	if v := bad.Load(); v != nil {
+		b.Fatalf("capacity setup create: %v", v)
+	}
+
+	return parents
+}
+
+// capacityChildren builds one child per parent spending its only output, with one output of its
+// own when withOutput is set.
+func capacityChildren(parents []*bt.Tx, withOutput bool) []*bt.Tx {
+	children := make([]*bt.Tx, len(parents))
+
+	for i, parent := range parents {
+		child := bt.NewTx()
+		_ = child.FromUTXOs(&bt.UTXO{
+			TxIDHash: parent.TxIDChainHash(), Vout: 0,
+			LockingScript: parent.Outputs[0].LockingScript,
+			Satoshis:      parent.Outputs[0].Satoshis,
+		})
+
+		if withOutput {
+			child.AddOutput(&bt.Output{Satoshis: 1_000, LockingScript: parent.Outputs[0].LockingScript})
+		}
+
+		children[i] = child
+	}
+
+	return children
+}
+
+// Wait buckets: what each sampled backend was doing, grouped into the limits a step can name.
+const (
+	bucketCPU      = "cpu"        // running: no wait event
+	bucketWALIns   = "wal_insert" // copying its record into the WAL, or waiting for copies to finish
+	bucketWALFlush = "wal_flush"  // waiting for WAL to be written and fsynced, usually its commit
+	bucketLocks    = "locks"      // heavyweight row, transaction or relation locks, or a page lock
+	bucketReads    = "reads"      // reading a data page from disk
+	bucketClient   = "client"     // waiting on the Go side: idle in transaction or ClientRead
+	bucketOther    = "other"
+)
+
+var capacityBuckets = []string{bucketCPU, bucketWALIns, bucketWALFlush, bucketLocks, bucketReads, bucketClient, bucketOther}
+
+// capacityWaitBucket places one sampled "type/event" (or "CPU/running", or
+// "Client/idle-in-transaction") into a bucket. Stock Postgres and the WAL-lock fork name their
+// WAL waits differently, so the WAL names match on substrings.
+func capacityWaitBucket(ev string) string {
+	typ, name, _ := strings.Cut(ev, "/")
+	lower := strings.ToLower(name)
+
+	switch {
+	case typ == "CPU":
+		return bucketCPU
+	case typ == "Client":
+		return bucketClient
+	case strings.Contains(lower, "walinsert"):
+		return bucketWALIns
+	case strings.Contains(lower, "walwrite"), strings.Contains(lower, "walflush"), strings.Contains(lower, "walsync"),
+		strings.Contains(lower, "walbufmapping"):
+		return bucketWALFlush
+	case typ == "Lock", lower == "buffercontent", lower == "buffermapping", lower == "lockmanager", lower == "lock_manager":
+		return bucketLocks
+	case typ == "IO" && strings.HasPrefix(lower, "datafile"):
+		return bucketReads
+	default:
+		return bucketOther
+	}
+}
+
+// capacityStep is everything one step measured.
+type capacityStep struct {
+	Level, Workers, Flushes, Pool int
+	Items                         int64 // prepared calls
+	TxPerSec                      float64
+	P50, P99                      time.Duration
+	Calls, Errors                 int64
+	FirstErr                      string
+	Window                        time.Duration
+	RanDry                        bool
+	BusyConns                     float64 // mean acquired pool connections, client side
+	Backends                      float64 // mean sampled server backends active or idle in transaction
+	Buckets                       map[string]float64
+	TopWaits                      string
+	WALRecPerSec, WALBytesPerSec  float64
+	FsyncPerSec                   float64
+	ClientCores                   float64
+	ServerCores                   float64 // -1 when CAPACITY_SERVER_CPU_STAT is not set
+	HostCores                     float64 // -1 when /proc/stat cannot be read
+	HostCPUs                      int
+}
+
+// capacitySnap is one reading of every counter a step takes a difference of.
+type capacitySnap struct {
+	at                 time.Time
+	walRecords, walLSN int64
+	fsyncs             int64
+	client             time.Duration
+	serverUsec         int64
+	hostBusy, hostCPUs int64
+	serverOK, hostOK   bool
+	fsyncOK            bool
+}
+
+// capacitySampler reads the server's counters and wait events on a connection of its own, outside
+// the store's pool, so sampling neither takes nor waits for one of the connections under test.
+type capacitySampler struct {
+	conn     *pgx.Conn
+	cpuStat  string
+	fsyncOld bool // the server has no WAL row in pg_stat_io: read pg_stat_wal.wal_sync instead
+	samples  int
+	events   map[string]float64
+	busySum  float64
+	backends float64
+}
+
+func newCapacitySampler(ctx context.Context, dsn, cpuStat string) (*capacitySampler, error) {
+	u, err := url.Parse(dsn)
+	if err != nil {
+		return nil, err
+	}
+
+	// pgx.Connect would send pool settings to the server as runtime parameters.
+	q := u.Query()
+	for k := range q {
+		if strings.HasPrefix(k, "pool_") || k == "seeding" {
+			q.Del(k)
+		}
+	}
+
+	u.RawQuery = q.Encode()
+
+	conn, err := pgx.Connect(ctx, u.String())
+	if err != nil {
+		return nil, err
+	}
+
+	return &capacitySampler{conn: conn, cpuStat: cpuStat, events: map[string]float64{}}, nil
+}
+
+func (cs *capacitySampler) snapshot(ctx context.Context) capacitySnap {
+	snap := capacitySnap{at: time.Now(), client: processCPU()}
+
+	_ = cs.conn.QueryRow(ctx, `SELECT (SELECT wal_records FROM pg_stat_wal),
+	                                  (pg_current_wal_lsn() - '0/0'::pg_lsn)::bigint`).Scan(&snap.walRecords, &snap.walLSN)
+
+	if !cs.fsyncOld {
+		err := cs.conn.QueryRow(ctx, `SELECT coalesce(sum(fsyncs), 0)::bigint FROM pg_stat_io WHERE object = 'wal'`).Scan(&snap.fsyncs)
+		if err != nil {
+			cs.fsyncOld = true
+		} else {
+			snap.fsyncOK = true
+		}
+	}
+
+	if cs.fsyncOld {
+		snap.fsyncOK = cs.conn.QueryRow(ctx, `SELECT wal_sync FROM pg_stat_wal`).Scan(&snap.fsyncs) == nil
+	}
+
+	snap.serverUsec, snap.serverOK = cgroupUsageUsec(cs.cpuStat)
+	snap.hostBusy, snap.hostCPUs, snap.hostOK = hostCPUJiffies()
+
+	return snap
+}
+
+// sample records one reading of every client backend's wait event, and the pool's busy count.
+func (cs *capacitySampler) sample(ctx context.Context, busy int32) {
+	rows, err := cs.conn.Query(ctx, `
+		SELECT CASE WHEN state = 'idle in transaction' THEN 'Client/idle-in-transaction'
+		            ELSE coalesce(wait_event_type, 'CPU') || '/' || coalesce(wait_event, 'running') END,
+		       count(*)
+		  FROM pg_stat_activity
+		 WHERE backend_type = 'client backend'
+		   AND datname = current_database()
+		   AND pid <> pg_backend_pid()
+		   AND state IN ('active', 'idle in transaction')
+		 GROUP BY 1`)
+	if err != nil {
+		return
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var (
+			ev string
+			n  int64
+		)
+
+		if rows.Scan(&ev, &n) == nil {
+			cs.events[ev] += float64(n)
+			cs.backends += float64(n)
+		}
+	}
+
+	cs.samples++
+	cs.busySum += float64(busy)
+}
+
+// processCPU is the user plus system CPU this process has used.
+func processCPU() time.Duration {
+	var ru syscall.Rusage
+	if syscall.Getrusage(syscall.RUSAGE_SELF, &ru) != nil {
+		return 0
+	}
+
+	return time.Duration(ru.Utime.Nano() + ru.Stime.Nano())
+}
+
+// cgroupUsageUsec reads usage_usec from a cgroup v2 cpu.stat file.
+func cgroupUsageUsec(path string) (int64, bool) {
+	if path == "" {
+		return 0, false
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0, false
+	}
+
+	for _, line := range strings.Split(string(data), "\n") {
+		if v, ok := strings.CutPrefix(line, "usage_usec "); ok {
+			n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+			return n, err == nil
+		}
+	}
+
+	return 0, false
+}
+
+// hostCPUJiffies reads the whole machine's busy time and CPU count from /proc/stat (Linux only;
+// /proc/stat is not namespaced, so inside a container it still describes the host).
+func hostCPUJiffies() (busy, cpus int64, ok bool) {
+	data, err := os.ReadFile("/proc/stat")
+	if err != nil {
+		return 0, 0, false
+	}
+
+	for _, line := range strings.Split(string(data), "\n") {
+		f := strings.Fields(line)
+		if len(f) < 9 || !strings.HasPrefix(f[0], "cpu") {
+			continue
+		}
+
+		if f[0] != "cpu" {
+			cpus++
+			continue
+		}
+
+		// user nice system idle iowait irq softirq steal: everything but idle and iowait is busy.
+		for i, v := range f[1:9] {
+			if i == 3 || i == 4 {
+				continue
+			}
+
+			n, _ := strconv.ParseInt(v, 10, 64)
+			busy += n
+		}
+	}
+
+	return busy, cpus, cpus > 0
+}
+
+// BenchmarkCapacity ramps each operation until its throughput stops rising; see the comment at
+// the top of this file.
+func BenchmarkCapacity(b *testing.B) {
+	if os.Getenv(capacityEnv) != "1" || os.Getenv(externalDSNEnv) == "" {
+		b.Skipf("capacity benchmarks run only with %s=1 and %s set", capacityEnv, externalDSNEnv)
+	}
+
+	cfg := loadCapacityConfig()
+	header := capacityServerHeader(b, cfg)
+
+	var tables []string
+
+	for _, op := range capacityOps(cfg) {
+		b.Run(op.name, func(b *testing.B) {
+			tables = append(tables, runCapacityOp(b, cfg, op))
+		})
+	}
+
+	fmt.Print("\n" + header + "\n" + strings.Join(tables, "\n"))
+}
+
+// capacityServerHeader describes the server and client the run measured.
+func capacityServerHeader(b *testing.B, cfg capacityConfig) string {
+	b.Helper()
+
+	ctx := context.Background()
+
+	cs, err := newCapacitySampler(ctx, os.Getenv(externalDSNEnv), "")
+	require.NoError(b, err)
+
+	defer func() { _ = cs.conn.Close(ctx) }()
+
+	var parts []string
+
+	for _, name := range []string{"server_version", "max_connections", "shared_buffers", "synchronous_commit",
+		"full_page_writes", "wal_compression", "data_checksums", "wal_buffers"} {
+		var v string
+		if cs.conn.QueryRow(ctx, "SELECT current_setting($1)", name).Scan(&v) == nil {
+			parts = append(parts, name+"="+v)
+		}
+	}
+
+	_, hostCPUs, _ := hostCPUJiffies()
+
+	return fmt.Sprintf("Capacity run: %s\nClient: GOMAXPROCS=%d, host CPUs %d. Steps: %v warmup, %v measured; stop after %d steps under %.0f%% gain, on any error, or p99 over %v.\n",
+		strings.Join(parts, " "), runtime.GOMAXPROCS(0), hostCPUs, cfg.warmup, cfg.measure, cfg.flatSteps, cfg.minGainPct, cfg.p99Limit)
+}
+
+// runCapacityOp ramps one operation and returns its table.
+func runCapacityOp(b *testing.B, cfg capacityConfig, op capacityOp) string {
+	steps := capEnvSteps("CAPACITY_STEPS_"+strings.ToUpper(op.name), capEnvSteps("CAPACITY_STEPS", op.steps))
+
+	var (
+		results    []capacityStep
+		stopReason = "the step list ended"
+		listEnded  = true
+		prevRate   float64
+	)
+
+	for k, level := range steps {
+		workers, _, _ := op.shape(cfg, level)
+
+		hint := float64(workers) * op.guessRate
+		if prevRate > 0 {
+			hint = prevRate * 2.2 // the next step doubles the load
+		}
+
+		var res capacityStep
+
+		name := fmt.Sprintf("step%02d_workers%d", k+1, workers)
+		if op.batched {
+			name = fmt.Sprintf("step%02d_flushes%d", k+1, level)
+		}
+
+		ok := b.Run(name, func(b *testing.B) {
+			res = runCapacityStep(b, cfg, op, level, hint)
+			b.ReportMetric(res.TxPerSec, "tx/s")
+			b.ReportMetric(float64(res.P50.Microseconds())/1000, "p50_ms")
+			b.ReportMetric(float64(res.P99.Microseconds())/1000, "p99_ms")
+			b.ReportMetric(res.BusyConns, "busy_conns")
+			b.ReportMetric(res.WALRecPerSec, "walrec/s")
+			b.ReportMetric(res.FsyncPerSec, "walfsync/s")
+			b.ReportMetric(res.ClientCores, "client_cores")
+		})
+		if !ok || res.Workers == 0 {
+			stopReason, listEnded = "the step failed", false
+			break
+		}
+
+		results = append(results, res)
+		fmt.Fprintf(os.Stderr, "capacity %s %s: %.0f tx/s p99 %v busy %.0f backends %.0f %s\n",
+			op.name, name, res.TxPerSec, res.P99, res.BusyConns, res.Backends, res.TopWaits)
+
+		if stop, why := capacityShouldStop(results, cfg.minGainPct, cfg.flatSteps, cfg.p99Limit); stop {
+			stopReason, listEnded = why, false
+			break
+		}
+
+		prevRate = res.TxPerSec
+	}
+
+	if len(results) == 0 {
+		return fmt.Sprintf("== %s: no step completed\n", op.name)
+	}
+
+	peak := capacityPeak(results)
+	limit, evidence := nameCapacityLimit(op, results, peak, listEnded, runtime.GOMAXPROCS(0))
+	p := results[peak]
+
+	b.Run("peak", func(b *testing.B) {
+		b.ReportMetric(p.TxPerSec, "peak_tx/s")
+		b.ReportMetric(float64(p.Workers), "peak_workers")
+		b.ReportMetric(float64(p.Flushes), "peak_flushes")
+		b.ReportMetric(float64(p.P99.Microseconds())/1000, "peak_p99_ms")
+		b.ReportMetric(p.WALRecPerSec, "peak_walrec/s")
+	})
+
+	return capacityTable(op, results, peak, limit, evidence, stopReason)
+}
+
+// runCapacityStep opens a fresh store at the step's pool and batcher settings, prepares enough
+// data for the step, and measures it. A step that runs out of data with under half its window
+// measured is prepared again with three times as much, up to CAPACITY_MAX_ITEMS.
+func runCapacityStep(b *testing.B, cfg capacityConfig, op capacityOp, level int, hint float64) capacityStep {
+	b.Helper()
+
+	workers, flushes, pool := op.shape(cfg, level)
+
+	u, err := url.Parse(os.Getenv(externalDSNEnv))
+	require.NoError(b, err)
+
+	q := u.Query()
+	q.Set("pool_max_conns", strconv.Itoa(pool))
+	u.RawQuery = q.Encode()
+	b.Setenv(externalDSNEnv, u.String())
+
+	s, ctx := benchStoreWith(b, func(st *settings.Settings) { op.tune(st, flushes) })
+
+	maxCalls := max(cfg.maxItems/op.perCall, 1)
+	calls := int(hint*(cfg.warmup+cfg.measure).Seconds()*1.3) / op.perCall
+	calls = min(max(calls, 1000/op.perCall+1), maxCalls)
+
+	var res capacityStep
+
+	for attempt := 0; ; attempt++ {
+		work := op.prepare(b, s, ctx, calls)
+
+		// Every step starts from the same state: dirty pages written, so each measures its own
+		// full-page images rather than inheriting the setup's. Needs superuser; skipped otherwise.
+		_, _ = s.pool.Exec(ctx, "CHECKPOINT")
+
+		res = measureCapacityStep(b, cfg, s, ctx, work, workers)
+		res.Level, res.Workers, res.Flushes, res.Pool, res.Items = level, workers, flushes, pool, work.n
+
+		if !res.RanDry || res.Window >= cfg.measure/2 || calls >= maxCalls || attempt == 2 {
+			break
+		}
+
+		wipe(b, s, ctx)
+		calls = min(calls*3, maxCalls)
+	}
+
+	return res
+}
+
+type capacityOpTime struct{ end, lat int64 }
+
+// measureCapacityStep runs workers over work for the warmup and the measured window, and counts
+// only calls that started after the warmup and finished inside the window.
+func measureCapacityStep(b *testing.B, cfg capacityConfig, s *Store, ctx context.Context, work capacityWork, workers int) capacityStep {
+	b.Helper()
+
+	cs, err := newCapacitySampler(ctx, os.Getenv(externalDSNEnv), cfg.serverCPUStat)
+	require.NoError(b, err)
+
+	defer func() { _ = cs.conn.Close(ctx) }()
+
+	start := time.Now()
+	warmEnd := start.Add(cfg.warmup)
+	measEnd := warmEnd.Add(cfg.measure)
+
+	var (
+		wg       sync.WaitGroup
+		next     atomic.Int64
+		errs     atomic.Int64
+		firstErr atomic.Value
+		dryAt    atomic.Int64
+		times    = make([][]capacityOpTime, workers)
+	)
+
+	next.Store(-1)
+
+	b.ResetTimer()
+
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+
+		go func(w int) {
+			defer wg.Done()
+
+			for {
+				t0 := time.Now()
+				if !t0.Before(measEnd) {
+					return
+				}
+
+				i := next.Add(1)
+				if i >= work.n {
+					dryAt.CompareAndSwap(0, t0.UnixNano())
+					return
+				}
+
+				if err := work.call(ctx, i); err != nil {
+					errs.Add(1)
+					firstErr.CompareAndSwap(nil, err.Error())
+
+					return
+				}
+
+				t1 := time.Now()
+				if !t0.Before(warmEnd) {
+					times[w] = append(times[w], capacityOpTime{end: t1.UnixNano(), lat: int64(t1.Sub(t0))})
+				}
+			}
+		}(w)
+	}
+
+	// The sampler covers the measured window, or up to the moment the data ran out.
+	time.Sleep(time.Until(warmEnd))
+
+	before := cs.snapshot(ctx)
+	tick := time.NewTicker(250 * time.Millisecond)
+
+	for now := range tick.C {
+		if !now.Before(measEnd) || dryAt.Load() != 0 {
+			break
+		}
+
+		cs.sample(ctx, s.pool.Stat().AcquiredConns())
+	}
+
+	tick.Stop()
+
+	after := cs.snapshot(ctx)
+
+	wg.Wait()
+	b.StopTimer()
+
+	end := measEnd
+	if d := dryAt.Load(); d != 0 && time.Unix(0, d).Before(measEnd) {
+		end = time.Unix(0, d)
+	}
+
+	res := capacityStep{Errors: errs.Load(), RanDry: dryAt.Load() != 0, Buckets: map[string]float64{},
+		ServerCores: -1, HostCores: -1}
+
+	if v, ok := firstErr.Load().(string); ok {
+		res.FirstErr = v
+	}
+
+	var lats []int64
+
+	for _, ts := range times {
+		for _, t := range ts {
+			if t.end <= end.UnixNano() {
+				lats = append(lats, t.lat)
+			}
+		}
+	}
+
+	res.Window = end.Sub(warmEnd)
+	res.Calls = int64(len(lats))
+
+	if res.Window > 0 {
+		res.TxPerSec = float64(res.Calls) * float64(work.perCall) / res.Window.Seconds()
+	}
+
+	if len(lats) > 0 {
+		sort.Slice(lats, func(i, j int) bool { return lats[i] < lats[j] })
+		res.P50 = time.Duration(lats[len(lats)/2])
+		res.P99 = time.Duration(lats[min(len(lats)-1, len(lats)*99/100)])
+	}
+
+	capacityFillCounters(&res, cs, before, after)
+
+	return res
+}
+
+// capacityFillCounters turns two snapshots and the samples between them into rates and means.
+func capacityFillCounters(res *capacityStep, cs *capacitySampler, before, after capacitySnap) {
+	secs := after.at.Sub(before.at).Seconds()
+	if secs <= 0 {
+		return
+	}
+
+	res.WALRecPerSec = float64(after.walRecords-before.walRecords) / secs
+	res.WALBytesPerSec = float64(after.walLSN-before.walLSN) / secs
+
+	if before.fsyncOK && after.fsyncOK {
+		res.FsyncPerSec = float64(after.fsyncs-before.fsyncs) / secs
+	}
+
+	res.ClientCores = (after.client - before.client).Seconds() / secs
+
+	if before.serverOK && after.serverOK {
+		res.ServerCores = float64(after.serverUsec-before.serverUsec) / 1e6 / secs
+	}
+
+	if before.hostOK && after.hostOK {
+		res.HostCores = float64(after.hostBusy-before.hostBusy) / 100 / secs // USER_HZ is 100
+		res.HostCPUs = int(after.hostCPUs)
+	}
+
+	if cs.samples == 0 {
+		return
+	}
+
+	n := float64(cs.samples)
+	res.BusyConns = cs.busySum / n
+	res.Backends = cs.backends / n
+
+	type ev struct {
+		name string
+		mean float64
+	}
+
+	evs := make([]ev, 0, len(cs.events))
+
+	for name, total := range cs.events {
+		res.Buckets[capacityWaitBucket(name)] += total / n
+		evs = append(evs, ev{name, total / n})
+	}
+
+	sort.Slice(evs, func(i, j int) bool { return evs[i].mean > evs[j].mean })
+
+	var top []string
+
+	for i := 0; i < len(evs) && i < 3; i++ {
+		top = append(top, fmt.Sprintf("%s %.0f", evs[i].name, evs[i].mean))
+	}
+
+	res.TopWaits = strings.Join(top, ", ")
+}
+
+// capacityShouldStop is the ramp's stop rule. A step that errors, or whose p99 passes the limit,
+// stops it. So do flat steps in a row that each failed to beat the best step before them by
+// minGainPct; a step slower than the best counts as flat.
+func capacityShouldStop(steps []capacityStep, minGainPct float64, flatSteps int, p99Limit time.Duration) (bool, string) {
+	if len(steps) == 0 {
+		return false, ""
+	}
+
+	last := steps[len(steps)-1]
+
+	if last.Errors > 0 {
+		return true, fmt.Sprintf("%d errors at the last step, first: %s", last.Errors, last.FirstErr)
+	}
+
+	if p99Limit > 0 && last.P99 > p99Limit {
+		return true, fmt.Sprintf("p99 %v passed the %v limit", last.P99.Round(time.Millisecond), p99Limit)
+	}
+
+	var (
+		best float64
+		flat int
+	)
+
+	for i, s := range steps {
+		if i > 0 && s.TxPerSec < best*(1+minGainPct/100) {
+			flat++
+		} else {
+			flat = 0
+		}
+
+		best = math.Max(best, s.TxPerSec)
+	}
+
+	if flat >= flatSteps {
+		return true, fmt.Sprintf("%d steps in a row gained under %.0f%%", flat, minGainPct)
+	}
+
+	return false, ""
+}
+
+// capacityPeak is the fastest step that ran without errors.
+func capacityPeak(steps []capacityStep) int {
+	peak := -1
+
+	for i, s := range steps {
+		if s.Errors == 0 && (peak < 0 || s.TxPerSec > steps[peak].TxPerSec) {
+			peak = i
+		}
+	}
+
+	if peak < 0 {
+		return 0
+	}
+
+	return peak
+}
+
+var capacityBucketNames = map[string]string{
+	bucketCPU:      "Postgres CPU",
+	bucketWALIns:   "WAL insertion",
+	bucketWALFlush: "commit fsync",
+	bucketLocks:    "row or page locks",
+	bucketReads:    "data file reads",
+	bucketOther:    "other server waits",
+}
+
+// nameCapacityLimit names what ran out at the peak, from the evidence there and at the step after
+// it, which carries more load than the peak for no more throughput: the queue that grew there is
+// where the extra work waited. The checks run in order, and the first that holds names the limit.
+func nameCapacityLimit(op capacityOp, steps []capacityStep, peak int, listEnded bool, gomaxprocs int) (string, string) {
+	p := steps[peak]
+	n := p
+
+	if peak+1 < len(steps) {
+		n = steps[peak+1]
+	}
+
+	if listEnded && peak == len(steps)-1 {
+		return "not reached", "throughput still rose at the last step; add larger steps"
+	}
+
+	if c := math.Max(p.ClientCores, n.ClientCores); c >= 0.85*float64(gomaxprocs) {
+		return "the Go client (CPU)", fmt.Sprintf("the client used %.1f of its %d cores; this run cannot measure the store", c, gomaxprocs)
+	}
+
+	if n.HostCPUs > 0 && n.HostCores >= 0.9*float64(n.HostCPUs) {
+		return "host CPU", fmt.Sprintf("the machine used %.0f of %d cores (client %.1f); client and server share it", n.HostCores, n.HostCPUs, n.ClientCores)
+	}
+
+	if op.batched && p.Flushes > 0 && p.BusyConns < 0.5*float64(p.Flushes) {
+		return "the batcher", fmt.Sprintf("only %.0f of %d allowed flushes held a connection", p.BusyConns, p.Flushes)
+	}
+
+	demand := p.Workers
+	if op.batched {
+		demand = p.Flushes
+	}
+
+	if p.Pool < demand && p.BusyConns >= 0.95*float64(p.Pool) {
+		return "the connection pool", fmt.Sprintf("%.0f of %d pooled connections busy, %d wanted", p.BusyConns, p.Pool, demand)
+	}
+
+	grew, delta := "", 0.0
+
+	for _, k := range capacityBuckets {
+		d := n.Buckets[k]
+		if peak+1 < len(steps) {
+			d -= p.Buckets[k]
+		}
+
+		if d > delta {
+			grew, delta = k, d
+		}
+	}
+
+	if grew == "" {
+		for _, k := range capacityBuckets {
+			if p.Buckets[k] > delta {
+				grew, delta = k, p.Buckets[k]
+			}
+		}
+	}
+
+	evidence := capacityBucketSummary(p)
+	if peak+1 < len(steps) && grew != "" {
+		evidence += fmt.Sprintf("; the next step added %.0f backends to %s", delta, grew)
+	}
+
+	switch grew {
+	case "":
+		return "unknown", "no backend was sampled; check that the sampler can read pg_stat_activity"
+	case bucketClient:
+		if op.batched {
+			return "the batcher (its Go side)", evidence
+		}
+
+		return "the Go client", evidence + "; Postgres waits on the client, so this run cannot measure the store"
+	case bucketCPU:
+		if p.ServerCores >= 0 {
+			evidence += fmt.Sprintf("; the server used %.1f cores", p.ServerCores)
+		}
+	}
+
+	return capacityBucketNames[grew], evidence
+}
+
+func capacityBucketSummary(s capacityStep) string {
+	var parts []string
+
+	for _, k := range capacityBuckets {
+		if v := s.Buckets[k]; v >= 0.5 {
+			parts = append(parts, fmt.Sprintf("%s %.0f", k, v))
+		}
+	}
+
+	return fmt.Sprintf("at the peak %.0f backends sampled (%s)", s.Backends, strings.Join(parts, ", "))
+}
+
+func capacityCores(v float64) string {
+	if v < 0 {
+		return "-"
+	}
+
+	return fmt.Sprintf("%.1f", v)
+}
+
+// capacityTable is one operation's readable result.
+func capacityTable(op capacityOp, steps []capacityStep, peak int, limit, evidence, stopReason string) string {
+	var sb strings.Builder
+
+	fmt.Fprintf(&sb, "== %s: %s\n", op.name, op.about)
+
+	tw := tabwriter.NewWriter(&sb, 0, 0, 2, ' ', tabwriter.AlignRight)
+	fmt.Fprintln(tw, "step\tworkers\tflushes\tpool\ttx/s\tgain\tp50 ms\tp99 ms\tbusy conns\tbackends\tcpu\twal_insert\twal_flush\tlocks\treads\tclient\tWAL rec/s\tWAL MB/s\tfsync/s\tclient cores\tserver cores\thost cores\tnote\t")
+
+	best := 0.0
+
+	for i, s := range steps {
+		gain := "-"
+		if i > 0 && best > 0 {
+			gain = fmt.Sprintf("%+.0f%%", (s.TxPerSec/best-1)*100)
+		}
+
+		best = math.Max(best, s.TxPerSec)
+
+		var note []string
+		if i == peak {
+			note = append(note, "PEAK")
+		}
+
+		if s.RanDry {
+			note = append(note, fmt.Sprintf("data ran out, %v measured", s.Window.Round(100*time.Millisecond)))
+		}
+
+		if s.Errors > 0 {
+			note = append(note, fmt.Sprintf("%d errors", s.Errors))
+		}
+
+		fmt.Fprintf(tw, "%d\t%d\t%d\t%d\t%.0f\t%s\t%.2f\t%.2f\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%.0f\t%.1f\t%.0f\t%s\t%s\t%s\t%s\t\n",
+			i+1, s.Workers, s.Flushes, s.Pool, s.TxPerSec, gain,
+			float64(s.P50.Microseconds())/1000, float64(s.P99.Microseconds())/1000,
+			s.BusyConns, s.Backends,
+			s.Buckets[bucketCPU], s.Buckets[bucketWALIns], s.Buckets[bucketWALFlush], s.Buckets[bucketLocks],
+			s.Buckets[bucketReads], s.Buckets[bucketClient],
+			s.WALRecPerSec, s.WALBytesPerSec/1e6, s.FsyncPerSec,
+			capacityCores(s.ClientCores), capacityCores(s.ServerCores), capacityCores(s.HostCores), strings.Join(note, "; "))
+	}
+
+	_ = tw.Flush()
+
+	p := steps[peak]
+	fmt.Fprintf(&sb, "Peak: %.0f tx/s at step %d (workers %d, flushes %d, pool %d), p99 %v.\n",
+		p.TxPerSec, peak+1, p.Workers, p.Flushes, p.Pool, p.P99.Round(10*time.Microsecond))
+	fmt.Fprintf(&sb, "Limit: %s. Evidence: %s.\n", limit, evidence)
+	fmt.Fprintf(&sb, "Top waits at the peak: %s. Stopped: %s.\n", p.TopWaits, stopReason)
+
+	return sb.String()
+}
+
+// TestCapacityShouldStop pins the ramp's stop rule: a fall counts as flat, and errors or a p99
+// past the limit stop it at once.
+func TestCapacityShouldStop(t *testing.T) {
+	rates := func(v ...float64) []capacityStep {
+		out := make([]capacityStep, len(v))
+		for i, r := range v {
+			out[i] = capacityStep{TxPerSec: r}
+		}
+
+		return out
+	}
+
+	for _, tc := range []struct {
+		name  string
+		steps []capacityStep
+		stop  bool
+	}{
+		{"rising", rates(100, 200, 400), false},
+		{"one flat step", rates(100, 200, 204), false},
+		{"two flat steps", rates(100, 200, 204, 206), true},
+		{"a fall then a flat step", rates(100, 200, 150, 205), true},
+		{"flat then rising again", rates(100, 200, 204, 300), false},
+		{"errors", append(rates(100), capacityStep{TxPerSec: 300, Errors: 1}), true},
+		{"p99 past the limit", append(rates(100), capacityStep{TxPerSec: 300, P99: 3 * time.Second}), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stop, why := capacityShouldStop(tc.steps, 5, 2, 2*time.Second)
+			require.Equal(t, tc.stop, stop, why)
+		})
+	}
+}
+
+// TestCapacityWaitBucket pins how stock and fork wait events group into limits.
+func TestCapacityWaitBucket(t *testing.T) {
+	for ev, want := range map[string]string{
+		"CPU/running":                bucketCPU,
+		"Client/idle-in-transaction": bucketClient,
+		"Client/ClientRead":          bucketClient,
+		"LWLock/WALInsert":           bucketWALIns,
+		"LWLock/WalInsertFinish":     bucketWALIns,
+		"LWLock/WalInsertGroup":      bucketWALIns,
+		"LWLock/WALWrite":            bucketWALFlush,
+		"LWLock/WALFlush":            bucketWALFlush,
+		"IO/WalSync":                 bucketWALFlush,
+		"Lock/transactionid":         bucketLocks,
+		"Lock/tuple":                 bucketLocks,
+		"LWLock/BufferContent":       bucketLocks,
+		"IO/DataFileRead":            bucketReads,
+		"IPC/ProcArrayGroupUpdate":   bucketOther,
+	} {
+		require.Equal(t, want, capacityWaitBucket(ev), ev)
+	}
+}
+
+// TestNameCapacityLimit pins the limit naming: the queue that grows past the peak is the limit,
+// and a saturated client or an unfinished ramp is said plainly.
+func TestNameCapacityLimit(t *testing.T) {
+	single := capacityOp{name: "single"}
+	drain := capacityOp{name: "drain", batched: true}
+
+	step := func(workers int, rate float64, buckets map[string]float64) capacityStep {
+		return capacityStep{Workers: workers, Pool: workers, TxPerSec: rate, BusyConns: float64(workers),
+			Buckets: buckets, ServerCores: -1, HostCores: -1}
+	}
+
+	clientBound := step(64, 5000, map[string]float64{bucketCPU: 5})
+	clientBound.ClientCores = 7.5
+
+	unusedFlushes := step(512, 9000, map[string]float64{bucketWALFlush: 10})
+	unusedFlushes.Flushes, unusedFlushes.BusyConns = 64, 12
+
+	for _, tc := range []struct {
+		name      string
+		op        capacityOp
+		steps     []capacityStep
+		peak      int
+		listEnded bool
+		want      string
+	}{
+		{"WAL insertion queue grows", single, []capacityStep{
+			step(256, 20000, map[string]float64{bucketCPU: 60, bucketWALIns: 10}),
+			step(512, 19000, map[string]float64{bucketCPU: 64, bucketWALIns: 150}),
+		}, 0, false, "WAL insertion"},
+		{"CPU queue grows", single, []capacityStep{
+			step(64, 15000, map[string]float64{bucketCPU: 40, bucketWALFlush: 10}),
+			step(128, 15100, map[string]float64{bucketCPU: 100, bucketWALFlush: 12}),
+		}, 0, false, "Postgres CPU"},
+		{"client waits grow", single, []capacityStep{
+			step(64, 5000, map[string]float64{bucketCPU: 5, bucketClient: 20}),
+			step(128, 5100, map[string]float64{bucketCPU: 6, bucketClient: 90}),
+		}, 0, false, "the Go client"},
+		{"ramp never flattened", single, []capacityStep{
+			step(64, 5000, map[string]float64{bucketCPU: 5}),
+			step(128, 9000, map[string]float64{bucketCPU: 9}),
+		}, 1, true, "not reached"},
+		{"client CPU saturated", single, []capacityStep{clientBound}, 0, false, "the Go client (CPU)"},
+		{"drain flushes unused", drain, []capacityStep{unusedFlushes}, 0, false, "the batcher"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, evidence := nameCapacityLimit(tc.op, tc.steps, tc.peak, tc.listEnded, 8)
+			require.Equal(t, tc.want, got, evidence)
+		})
+	}
+}
