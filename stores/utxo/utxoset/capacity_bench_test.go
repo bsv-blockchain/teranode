@@ -43,7 +43,7 @@ import (
 //
 // Settings, all optional: CAPACITY_STEPS (comma list for every operation) or
 // CAPACITY_STEPS_<OPERATION> (for one, such as CAPACITY_STEPS_SPEND_AND_CREATE_DRAIN), whose
-// values are workers, or concurrent flushes in drain mode; CAPACITY_WARMUP_SECONDS (2);
+// values are workers, or concurrent flushes in drain mode; CAPACITY_WARMUP_SECONDS (3);
 // CAPACITY_STEP_SECONDS (10); CAPACITY_MIN_GAIN_PCT (5); CAPACITY_FLAT_STEPS (2);
 // CAPACITY_P99_LIMIT_MS (2000); CAPACITY_POOL_MAX (1200, keep it under the server's
 // max_connections); CAPACITY_MAX_ITEMS (3000000 prepared transactions per step);
@@ -71,7 +71,7 @@ type capacityConfig struct {
 
 func loadCapacityConfig() capacityConfig {
 	return capacityConfig{
-		warmup:               time.Duration(capEnvInt("CAPACITY_WARMUP_SECONDS", 2)) * time.Second,
+		warmup:               time.Duration(capEnvInt("CAPACITY_WARMUP_SECONDS", 3)) * time.Second,
 		measure:              time.Duration(capEnvInt("CAPACITY_STEP_SECONDS", 10)) * time.Second,
 		minGainPct:           capEnvFloat("CAPACITY_MIN_GAIN_PCT", 5),
 		flatSteps:            capEnvInt("CAPACITY_FLAT_STEPS", 2),
@@ -274,7 +274,7 @@ func capacityOps(cfg capacityConfig) []capacityOp {
 				cfg.setMinedBatch),
 			steps:     []int{1, 2, 4, 8, 16, 32, 64, 128, 256},
 			perCall:   cfg.setMinedBatch,
-			guessRate: 20_000,
+			guessRate: 50_000,
 			tune:      capacitySingleTune,
 			prepare: func(b *testing.B, s *Store, ctx context.Context, calls int) capacityWork {
 				batch := int64(cfg.setMinedBatch)
