@@ -653,7 +653,7 @@ func countLaneConversion(ctx context.Context, tally *audit.Tally, plan segmentPl
 	inBlocks, inSuffix := tally.Counts[audit.NumberInBlock], tally.Counts[audit.NumberInSuffix]
 
 	if opts.dryRun {
-		_, _ = fmt.Fprintf(out, "dry run: segment %d from position %d would number %d transactions in main-chain blocks and %d in its suffix; no manifest written, nothing recorded\n",
+		_, _ = fmt.Fprintf(out, "dry run: segment %d from position %d would number %d transactions in main-chain blocks and %d in its suffix; no manifest written, no segment recorded\n",
 			plan.header.Segment, plan.header.First, inBlocks, inSuffix)
 
 		return nil
@@ -664,7 +664,7 @@ func countLaneConversion(ctx context.Context, tally *audit.Tally, plan segmentPl
 		return err
 	}
 
-	_, _ = fmt.Fprintf(out, "count only: manifest %s numbers segment %d: %d positions in %d main-chain blocks (%d to %d) and %d in the suffix (to %d), manifest digest %s; nothing recorded in any store\n",
+	_, _ = fmt.Fprintf(out, "count only: manifest %s numbers segment %d: %d positions in %d main-chain blocks (%d to %d) and %d in the suffix (to %d), manifest digest %s; no segment and no position recorded\n",
 		opts.manifest, seg.ID, seg.PrefixLast+1-seg.First, blocks, seg.First, seg.PrefixLast, seg.Last-seg.PrefixLast, seg.Last, seg.ManifestDigest)
 
 	return nil
