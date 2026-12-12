@@ -1602,7 +1602,13 @@ func (u *Server) checkGoneSubtreeListed(ctx context.Context, block *model.Block,
 
 		asked++
 
-		peerCopy, err := u.fetchSingleBlock(ctx, block.Hash(), attempt.peerID, attempt.baseURL)
+		// Bounded like every other block fetch: a peer that stalls its answer must not hold the
+		// catch-up slot, and a timeout leaves this copy inconclusive.
+		fetchCtx, fetchCancel := context.WithTimeout(ctx, peerBlockFetchTimeout)
+		peerCopy, err := u.fetchSingleBlock(fetchCtx, block.Hash(), attempt.peerID, attempt.baseURL)
+
+		fetchCancel()
+
 		if err != nil {
 			u.logger.Warnf("[catchup:checkGoneSubtreeListed][%s] peer %s did not serve its copy of the block: %v", block.Hash().String(), attempt.peerID, err)
 			continue

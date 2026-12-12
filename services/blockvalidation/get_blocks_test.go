@@ -6617,6 +6617,12 @@ func TestFetchAndStoreSubtreeAndSubtreeData_EveryPeerAnswersNotFound(t *testing.
 
 			blockURL := fmt.Sprintf("%s/block/%s", altURL, block.Hash().String())
 
+			var (
+				copyFetched     bool
+				copyDeadline    time.Time
+				copyHasDeadline bool
+			)
+
 			// The catch-up peer's own copy always lists the subtree; only another peer's copy can refute it.
 			httpmock.RegisterResponder("GET", fmt.Sprintf("%s/block/%s", primaryURL, block.Hash().String()), httpmock.NewBytesResponder(http.StatusOK, blockBytes))
 
@@ -6626,7 +6632,12 @@ func TestFetchAndStoreSubtreeAndSubtreeData_EveryPeerAnswersNotFound(t *testing.
 			case "none":
 				httpmock.RegisterResponder("GET", blockURL, httpmock.NewStringResponder(http.StatusNotFound, "not found"))
 			default:
-				httpmock.RegisterResponder("GET", blockURL, httpmock.NewBytesResponder(http.StatusOK, blockBytes))
+				httpmock.RegisterResponder("GET", blockURL, func(req *http.Request) (*http.Response, error) {
+					copyFetched = true
+					copyDeadline, copyHasDeadline = req.Context().Deadline()
+
+					return httpmock.NewBytesResponse(http.StatusOK, blockBytes), nil
+				})
 			}
 
 			if tc.alt2Copy != "" {
@@ -6641,6 +6652,12 @@ func TestFetchAndStoreSubtreeAndSubtreeData_EveryPeerAnswersNotFound(t *testing.
 
 			_, err := server.fetchAndStoreSubtreeAndSubtreeData(ctx, block, &subtreeHash, primaryID, primaryURL, nil)
 			require.Error(t, err)
+
+			if copyFetched {
+				// A copy is fetched under the block-fetch deadline, so a stalling peer cannot hold catch-up.
+				require.True(t, copyHasDeadline)
+				require.LessOrEqual(t, time.Until(copyDeadline), peerBlockFetchTimeout)
+			}
 
 			if !tc.cancelAfter404 {
 				require.True(t, errors.Is(err, errors.ErrExternal), "every outcome here is still the all-peers-failed error")
