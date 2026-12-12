@@ -597,8 +597,15 @@ func (s *Store) SettleUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash.
 //     added it;
 //  5. the delete, filtered on the record being unfinished and conflicting.
 //
+// Before step 2 a release from the root marks every unfinished record that spends tx's outputs, at
+// any depth (fenceTree), so no finish lands on one while the walk runs. If one of those spenders is
+// already finished (a finish that landed for a child and not its parent, then a crash), nothing is
+// released: the walk takes the marks off again (unfenceTree), which also clears a mark a stopped walk
+// left, and answers released false, so a later write of tx finishes it.
+//
 // released is false when the record is finished: another writer finished it first, or a settle
-// did. A record another kind of create holds answers ErrTxCreating and is left as it is.
+// did; or, as above, when a spender of it is finished. A record another kind of create holds answers
+// ErrTxCreating and is left as it is.
 func (s *Store) ReleaseUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash.Hash, blockHeight uint32) (released bool, err error) {
 	return s.releaseUnfinished(ctx, tx, txid, nil, blockHeight)
 }
@@ -641,6 +648,17 @@ func (s *Store) releaseUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash
 
 	if err := s.settleStep(txid, 1); err != nil {
 		return false, err
+	}
+
+	if parent == nil {
+		tree, finished, err := s.fenceTree(ctx, txid)
+		if err != nil {
+			return false, err
+		}
+
+		if finished {
+			return false, s.unfenceTree(ctx, append(tree, txid))
+		}
 	}
 
 	if err := s.releaseChildren(ctx, txid, blockHeight); err != nil {
@@ -710,6 +728,82 @@ func (s *Store) fenceUnfinished(ctx context.Context, txid chainhash.Hash, state 
 	}
 
 	return false, false, errors.NewProcessingError("[SettleUnfinished] %s changed while it was settled", txid)
+}
+
+// fenceTree marks conflicting every unfinished record that spends an output of txid's record, and
+// every one that spends theirs, and returns them. finished is true, and the walk stops, at the first
+// spender found finished; a record another kind of create holds answers ErrTxCreating.
+func (s *Store) fenceTree(ctx context.Context, txid chainhash.Hash) (tree []chainhash.Hash, finished bool, err error) {
+	seen := map[chainhash.Hash]struct{}{txid: {}}
+
+	for queue := []chainhash.Hash{txid}; len(queue) > 0; queue = queue[1:] {
+		record, err := s.Get(ctx, &queue[0], fields.Utxos)
+		if errors.Is(err, errors.ErrTxNotFound) {
+			continue
+		}
+
+		if err != nil {
+			return tree, false, errors.NewStorageError("[ReleaseUnfinished] reading the spenders of %s failed", queue[0], err)
+		}
+
+		for _, sd := range record.SpendingDatas {
+			if sd == nil || sd.TxID == nil {
+				continue
+			}
+
+			if _, ok := seen[*sd.TxID]; ok {
+				continue
+			}
+
+			seen[*sd.TxID] = struct{}{}
+
+			state, err := s.readSettleState(ctx, *sd.TxID)
+
+			switch {
+			case errors.Is(err, errors.ErrTxNotFound):
+				continue
+			case err != nil:
+				return tree, false, err
+			case !state.creating:
+				return tree, true, nil
+			case !state.listShape:
+				return tree, false, errNotListRecord(*sd.TxID)
+			}
+
+			held, _, err := s.fenceUnfinished(ctx, *sd.TxID, state)
+			if errors.Is(err, errors.ErrTxNotFound) {
+				continue
+			}
+
+			if err != nil {
+				return tree, false, err
+			}
+
+			if !held {
+				// Finished by another writer between the read and the mark.
+				return tree, true, nil
+			}
+
+			tree = append(tree, *sd.TxID)
+			queue = append(queue, *sd.TxID)
+		}
+	}
+
+	return tree, false, nil
+}
+
+// unfenceTree takes the conflicting mark off each of txids whose record is still unfinished and
+// marked and has no delete height. A record a settle stamped with its delete height keeps its mark.
+func (s *Store) unfenceTree(ctx context.Context, txids []chainhash.Hash) error {
+	filter := aerospike.ExpAnd(settledFilter(), aerospike.ExpNot(aerospike.ExpBinExists(fields.DeleteAtHeight.String())))
+
+	for _, txid := range txids {
+		if _, err := s.setConflictingFiltered(ctx, txid, filter, 0, false); err != nil {
+			return err
+		}
+	}
+
+	return nil
 }
 
 // releaseChildren is step 2 of ReleaseUnfinished: it releases each record that spends an output of
@@ -887,14 +981,14 @@ func writtenAt(bins aerospike.BinMap) uint32 {
 // own spends: a settle stamps it once they are given back (stampSettled), and a release deletes the
 // record instead. marked is false when the filter left it.
 func (s *Store) markUnfinishedConflicting(ctx context.Context, txid chainhash.Hash) (marked bool, err error) {
-	return s.setConflictingFiltered(ctx, txid, unfinishedFilter(), 0)
+	return s.setConflictingFiltered(ctx, txid, unfinishedFilter(), 0, true)
 }
 
 // stampSettled is step 3 of SettleUnfinished: SetConflicting's script again, now with the delete
 // height, filtered on the record being unfinished and conflicting. stamped is false when the filter
 // left it.
 func (s *Store) stampSettled(ctx context.Context, txid chainhash.Hash) (stamped bool, err error) {
-	return s.setConflictingFiltered(ctx, txid, settledFilter(), s.settings.GetUtxoStoreSpentDeleteRetention())
+	return s.setConflictingFiltered(ctx, txid, settledFilter(), s.settings.GetUtxoStoreSpentDeleteRetention(), true)
 }
 
 // settledElsewhere answers a settle whose filtered write found txid's record changed: settled when
@@ -912,9 +1006,10 @@ func (s *Store) settledElsewhere(ctx context.Context, txid chainhash.Hash) (bool
 	return true, nil
 }
 
-// setConflictingFiltered runs SetConflicting's script on txid's record under filter. A retention of 0
-// stamps no delete height. done is false when the filter left the record or it is gone.
-func (s *Store) setConflictingFiltered(ctx context.Context, txid chainhash.Hash, filter *aerospike.Expression, retention uint32) (done bool, err error) {
+// setConflictingFiltered runs SetConflicting's script on txid's record under filter, setting its
+// conflicting flag to value. A retention of 0 stamps no delete height. done is false when the filter
+// left the record or it is gone.
+func (s *Store) setConflictingFiltered(ctx context.Context, txid chainhash.Hash, filter *aerospike.Expression, retention uint32, value bool) (done bool, err error) {
 	key, aErr := aerospike.NewKey(s.namespace, s.setName, txid[:])
 	if aErr != nil {
 		return false, errors.NewProcessingError("[SettleUnfinished] key for %s", txid, aErr)
@@ -924,7 +1019,7 @@ func (s *Store) setConflictingFiltered(ctx context.Context, txid chainhash.Hash,
 	policy.FilterExpression = filter
 
 	record := s.teranodeBatchRecord(policy, LuaPackage, key, subOpSetConflicting, "setConflicting",
-		true,
+		value,
 		int(s.GetBlockHeight()),
 		retention,
 	)

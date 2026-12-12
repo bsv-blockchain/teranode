@@ -224,7 +224,8 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 
 			// The parent's record is gone, so this child can never be finished: it is released, and the
 			// spends it made of outputs outside the list are given back.
-			if _, releaseErr := w.ReleaseUnfinished(reverseCtx, txs[i], txids[i], blockHeight); releaseErr != nil && !errors.Is(releaseErr, errors.ErrTxCreating) {
+			released, releaseErr := w.ReleaseUnfinished(reverseCtx, txs[i], txids[i], blockHeight)
+			if releaseErr != nil && !errors.Is(releaseErr, errors.ErrTxCreating) {
 				unchecked = append(unchecked, txids[i])
 				results[i] = SpendAndCreateMultiResult{Status: MultiTxFailed, Meta: results[i].Meta, Spends: results[i].Spends,
 					Err: errors.NewProcessingError("SpendAndCreateMulti: releasing %s, whose parent a release deleted, failed", txids[i], releaseErr)}
@@ -232,7 +233,8 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedLi
 				continue
 			}
 
-			gone[i] = true
+			// Not released when a spender of it is finished: its record stays, so it is not gone.
+			gone[i] = released
 		}
 	}
 
@@ -835,8 +837,7 @@ func anyInput(inputs []bool) bool {
 // ErrTxExists carrying ErrTxConflicting), it carries the release on and writes tx again, as the
 // validator does (releaseFencedRecord): a release that deletes the record after this call's spends
 // landed would otherwise leave them naming no record. A record another kind of create holds
-// (ErrTxCreating), or one another writer finished first, keeps the first answer. A nil w makes it a
-// plain SpendAndCreate.
+// (ErrTxCreating) keeps the first answer. A nil w makes it a plain SpendAndCreate.
 func spendAndCreateFound(ctx context.Context, s SpendAndCreateMultiStore, w UnfinishedListWriter, tx *bt.Tx, txid chainhash.Hash,
 	blockHeight uint32, opts ...CreateOption) (*meta.Data, []*Spend, error) {
 	// Each write can find the record marked again, by the release of one another list created after
@@ -847,10 +848,12 @@ func spendAndCreateFound(ctx context.Context, s SpendAndCreateMultiStore, w Unfi
 			return md, spends, err
 		}
 
-		released, releaseErr := w.ReleaseUnfinished(ctx, tx, txid, blockHeight)
+		// Released or not, tx is written again: a record another writer finished is met finished, and
+		// one left unfinished and unmarked, because a spender of it is finished, is finished by the write.
+		_, releaseErr := w.ReleaseUnfinished(ctx, tx, txid, blockHeight)
 
 		switch {
-		case errors.Is(releaseErr, errors.ErrTxCreating), releaseErr == nil && !released:
+		case errors.Is(releaseErr, errors.ErrTxCreating):
 			return md, spends, err
 		case releaseErr != nil:
 			w.ReportUncheckedReleases([]chainhash.Hash{txid})

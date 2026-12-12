@@ -1592,8 +1592,9 @@ func TestValidator_CreateConflicting_UnfinishedRecordOnAerospike(t *testing.T) {
 		// the transaction is valid now. outsideBlock: the transaction is submitted outside a block.
 		marked, outsideBlock bool
 		// unfinishedChild: an unfinished child claims an output and holds an outside coin, and no
-		// later level of the fallback reaches it.
-		unfinishedChild bool
+		// later level of the fallback reaches it. finishedChild: that child is finished, as after a
+		// crash between the finishes.
+		unfinishedChild, finishedChild bool
 		// deletedBeforeRead: another release deletes the marked record between this create and its read.
 		// recreatedBeforeRead: that release gave the spends back first, and another list creates T again.
 		recreatedBeforeRead bool
@@ -1616,6 +1617,7 @@ func TestValidator_CreateConflicting_UnfinishedRecordOnAerospike(t *testing.T) {
 		{name: "a fence another release deletes before the last read has the last spends given back", marked: true, remarks: utxo.MaxMarkedWrites - 1, deletedBeforeRead: true, deleteAtRead: utxo.MaxMarkedWrites},
 		{name: "a finished record deleted before the read is not written again", finished: true, deletedBeforeRead: true},
 		{name: "a settled record's unfinished child gives back its outside spend", unfinishedChild: true},
+		{name: "a fence stopped after its mark over a finished child is finished by the rewrite", marked: true, finishedChild: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -1676,10 +1678,11 @@ func TestValidator_CreateConflicting_UnfinishedRecordOnAerospike(t *testing.T) {
 				_, _, err = db.SetConflicting(ctx, []chainhash.Hash{*parent.TxIDChainHash()}, true)
 				require.NoError(t, err)
 			case tc.marked:
-				// The first write of a settle or a release: the conflicting bin, with no delete height.
-				key, keyErr := aerospike.NewKey(db.GetNamespace(), db.GetName(), tx.TxIDChainHash()[:])
-				require.NoError(t, keyErr)
-				require.Nil(t, db.GetClient().Put(nil, key, aerospike.BinMap{fields.Conflicting.String(): true}))
+				// The first write of a settle or a release: the conflicting bin, with no delete height. It
+				// comes after the child's claim, which a marked record refuses.
+				if !tc.finishedChild {
+					markConflictingBin(t, db, tx)
+				}
 			case tc.finished:
 				_, err = db.SpendInputs(ctx, tx, height, lane.None, []bool{true}, utxo.IgnoreFlags{})
 				require.NoError(t, err)
@@ -1699,7 +1702,7 @@ func TestValidator_CreateConflicting_UnfinishedRecordOnAerospike(t *testing.T) {
 			child := transactions.Create(t, transactions.WithPrivateKey(privateKey), transactions.WithInput(tx, 0),
 				transactions.WithInput(parent, 1), transactions.WithP2PKHOutputs(1, 500, publicKey))
 
-			if tc.unfinishedChild {
+			if tc.unfinishedChild || tc.finishedChild {
 				_, err = db.CreateUnfinished(ctx, child, height)
 				require.NoError(t, err)
 
@@ -1710,6 +1713,11 @@ func TestValidator_CreateConflicting_UnfinishedRecordOnAerospike(t *testing.T) {
 					{Vout: 0, SpendingData: spendpkg.NewSpendingData(child.TxIDChainHash(), 0), SpenderLanePosition: lane.None},
 				}}, height, false)
 				require.NoError(t, errs[0])
+
+				if tc.finishedChild {
+					require.NoError(t, db.FinishUnfinished(ctx, []chainhash.Hash{*child.TxIDChainHash()})[0])
+					markConflictingBin(t, db, tx)
+				}
 			}
 
 			var validatorStore utxo.Store = store
@@ -1800,6 +1808,13 @@ func TestValidator_CreateConflicting_UnfinishedRecordOnAerospike(t *testing.T) {
 				require.NotNil(t, resp.SpendingData)
 				require.Equal(t, *tx.TxIDChainHash(), *resp.SpendingData.TxID, "the transaction holds its input")
 
+				if tc.finishedChild {
+					claim, claimErr := db.GetSpend(ctx, &utxo.Spend{TxID: tx.TxIDChainHash(), Vout: 0})
+					require.NoError(t, claimErr)
+					require.NotNil(t, claim.SpendingData)
+					require.Equal(t, *child.TxIDChainHash(), *claim.SpendingData.TxID, "the finished child keeps its claim")
+				}
+
 				return
 			}
 
@@ -1834,6 +1849,15 @@ func TestValidator_CreateConflicting_UnfinishedRecordOnAerospike(t *testing.T) {
 			require.Equal(t, *other.TxIDChainHash(), *resp.SpendingData.TxID, "the parent output's spender")
 		})
 	}
+}
+
+// markConflictingBin sets tx's conflicting bin alone, as the first write of a settle or a release.
+func markConflictingBin(t *testing.T, db *teranode_aerospike.Store, tx *bt.Tx) {
+	t.Helper()
+
+	key, err := aerospike.NewKey(db.GetNamespace(), db.GetName(), tx.TxIDChainHash()[:])
+	require.NoError(t, err)
+	require.Nil(t, db.GetClient().Put(nil, key, aerospike.BinMap{fields.Conflicting.String(): true}))
 }
 
 // deleteBeforeReadStore deletes target's record right before the first read of its metadata, as a

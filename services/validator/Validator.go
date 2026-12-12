@@ -2328,7 +2328,10 @@ func (v *Validator) releaseFencedRecord(ctx context.Context, tx *bt.Tx, blockHei
 	releaseCtx, cancel := v.unfinishedWriteContext(ctx)
 	defer cancel()
 
-	released, err := utxo.ReleaseRefusedUnfinished(releaseCtx, v.utxoStore, tx, blockHeight)
+	// Released or not, the transaction is written again: a record another writer finished is then met
+	// finished, and one a release left unfinished and unmarked, because a spender of it is finished, is
+	// finished by the write.
+	_, err = utxo.ReleaseRefusedUnfinished(releaseCtx, v.utxoStore, tx, blockHeight)
 
 	switch {
 	case errors.Is(err, errors.ErrTxCreating):
@@ -2336,7 +2339,7 @@ func (v *Validator) releaseFencedRecord(ctx context.Context, tx *bt.Tx, blockHei
 	case err != nil:
 		return nil, false, errors.NewProcessingError("[Validate][%s] finishing the release of the tx's fenced record failed", txID, err)
 	default:
-		return nil, released, nil
+		return nil, true, nil
 	}
 }
 

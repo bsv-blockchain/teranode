@@ -3553,3 +3553,90 @@ func nettedAddInput(t *testing.T, tx, parent *bt.Tx, vout uint32) {
 	}))
 	tx.Inputs[len(tx.Inputs)-1].UnlockingScript = tests.Tx.Inputs[0].UnlockingScript
 }
+
+// A finish that landed for a descendant and not its parent (a crash) leaves the parent releasable by
+// no one: a release takes its marks off and answers not released, and a later write finishes it.
+func TestReleaseLeavesARecordWhoseSpenderIsFinished(t *testing.T) {
+	for _, row := range []struct {
+		name         string
+		seed         byte
+		levels       int
+		finished     int  // index in the list of the one record the stopped finish wrote
+		markedRepeat bool // the parent was left marked, and the list is repeated instead of a release
+	}{
+		{name: "a finished child", seed: 0xe4, levels: 3, finished: 2},
+		{name: "a finished grandchild under an unfinished child", seed: 0xe5, levels: 4, finished: 3},
+		{name: "a parent left marked, met by the list repeated", seed: 0xe6, levels: 3, finished: 2, markedRepeat: true},
+	} {
+		t.Run(row.name, func(t *testing.T) {
+			client, store := newNettedStore(t)
+			ctx := context.Background()
+
+			const height = 2400
+
+			w := deepWorkload(t, row.seed, row.levels, 1)
+			w.StoreRoots(t, store, height-1)
+
+			parent, finished := w.Txs[1], w.Txs[row.finished]
+
+			rec := newNettedRecorder(store)
+			rec.finishOnly = func(txid chainhash.Hash) bool { return txid == *finished.TxIDChainHash() }
+
+			_, _ = utxostore.DefaultSpendAndCreateMulti(ctx, rec, utxostore.UniformSpendAndCreateMultiWidths(8), w.Txs, height, utxostore.WithIgnoreLocked(true))
+
+			require.False(t, readRaw(t, client, store, finished.TxIDChainHash()).Creating, "the stopped finish wrote the descendant")
+			require.True(t, readRaw(t, client, store, parent.TxIDChainHash()).Creating, "the stopped finish left the parent")
+
+			unfinished := w.Txs[1:row.finished]
+
+			if row.markedRepeat {
+				key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), parent.TxIDChainHash()[:])
+				require.NoError(t, err)
+				require.NoError(t, client.Put(nil, key, aerospike.BinMap{fields.Conflicting.String(): true}))
+
+				results, listErr := utxostore.DefaultSpendAndCreateMulti(ctx, store, utxostore.UniformSpendAndCreateMultiWidths(8), w.Txs, height, utxostore.WithIgnoreLocked(true))
+				require.NoError(t, listErr)
+
+				for i, r := range results {
+					require.NotEqual(t, utxostore.MultiTxFailed, r.Status, "tx %d: %v", i, r.Err)
+				}
+			} else {
+				released, err := utxostore.ReleaseRefusedUnfinished(ctx, store, parent, height)
+				require.NoError(t, err)
+				require.False(t, released)
+
+				for _, tx := range unfinished {
+					require.True(t, readRaw(t, client, store, tx.TxIDChainHash()).Creating)
+					require.False(t, conflictingBin(t, client, store, tx), "%s keeps the release's mark", tx.TxIDChainHash())
+				}
+
+				for _, tx := range unfinished {
+					_, _, err := store.SpendAndCreate(ctx, tx, height, utxostore.WithIgnoreLocked(true))
+					require.True(t, err == nil || errors.Is(err, errors.ErrTxExists), "%v", err)
+				}
+			}
+
+			for _, tx := range unfinished {
+				require.False(t, readRaw(t, client, store, tx.TxIDChainHash()).Creating, "%s is finished by the later write", tx.TxIDChainHash())
+				require.False(t, conflictingBin(t, client, store, tx))
+			}
+
+			requireSpender(t, store, parent, 0, w.Txs[2], 0)
+		})
+	}
+}
+
+// conflictingBin reads tx's record's conflicting flag.
+func conflictingBin(t *testing.T, client *uaerospike.Client, store *teranode_aerospike.Store, tx *bt.Tx) bool {
+	t.Helper()
+
+	key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), tx.TxIDChainHash()[:])
+	require.NoError(t, err)
+
+	rec, getErr := client.Get(nil, key, fields.Conflicting.String())
+	require.NoError(t, getErr)
+
+	conflicting, _ := rec.Bins[fields.Conflicting.String()].(bool)
+
+	return conflicting
+}
