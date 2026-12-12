@@ -1671,6 +1671,7 @@ func TestSequentialSpendAndCreate(t *testing.T) {
 // countedLanePosition is a lane position source that counts how often it is asked.
 type countedLanePosition struct {
 	position uint64
+	readErr  error
 	calls    int
 }
 
@@ -4394,27 +4395,48 @@ func TestEndConflictingKeepsAFinalizeDeadlineOutOfItsError(t *testing.T) {
 type positionedRollForwarder struct {
 	*fakeRollForwarder
 	position uint64
+	readErr  error
 }
 
 func (p positionedRollForwarder) ReadRecordLanes(context.Context, *chainhash.Hash) (uint64, []uint32, error) {
-	return p.position, nil, nil
+	return p.position, nil, p.readErr
 }
 
 // Every roll-forward re-spends at the position the record holds and moves a slot that another spend
 // of the transaction wrote first. The Lua spend writes a slot once, so a re-spend that carried no
 // position would leave a fresh slot empty for good, and no later actor holds these spends.
 func TestRollForwardCarriesTheRecordsLanePosition(t *testing.T) {
-	position, other := lane.Pack(7, 3), lane.Pack(2, 2)
+	position, other, named := lane.Pack(7, 3), lane.Pack(2, 2), lane.Pack(4, 4)
 	tx := scriptedTwoInputTx(t)
 
+	spendOnly := []CreateOption{WithSpendOnly(), withCompleteCreating(), WithLanePosition(named)}
+	exists := errors.NewTxExistsError("exists")
+
+	// holds is the position the record holds. The caller's context ends once the spend returned.
 	for name, tc := range map[string]struct {
 		createFirst bool
 		createErr   error
 		opts        []CreateOption
+		holds       uint64
+		readErr     error
+		// wantLaneSpend is the position the re-spend carries; lane.None is a spend that carries none.
+		wantLaneSpend uint64
+		wantFollow    bool
+		wantFinalize  int
+		// spentBefore counts the spend a spend-first call makes before it finds the record.
+		spentBefore int
 	}{
-		"a spend-only call that completes the record": {opts: []CreateOption{WithSpendOnly(), withCompleteCreating()}},
-		"a spend-first create that finds the record":  {createErr: errors.NewTxExistsError("exists")},
-		"a create-first create that finds the record": {createFirst: true, createErr: errors.NewTxExistsError("exists")},
+		"a spend-only call that completes the record": {opts: spendOnly, holds: position, wantLaneSpend: position, wantFollow: true, wantFinalize: 1},
+		"a spend-first create that finds the record":  {createErr: exists, holds: position, wantLaneSpend: position, wantFollow: true, wantFinalize: 1},
+		"a create-first create that finds the record": {createFirst: true, createErr: exists, holds: position, wantLaneSpend: position, wantFollow: true, wantFinalize: 1},
+		// Only the spend-only call has a position of its own to fall back on.
+		"a spend-only call, the record holds none":     {opts: spendOnly, wantLaneSpend: named, wantFinalize: 1},
+		"a spend-first create, the record holds none":  {createErr: exists, wantFinalize: 1, spentBefore: 1},
+		"a create-first create, the record holds none": {createFirst: true, createErr: exists, wantFinalize: 1},
+		// A failed read is not a record with no position: the re-spend writes nothing.
+		"a spend-only call, the read fails":     {opts: spendOnly, readErr: errors.NewStorageError("down")},
+		"a spend-first create, the read fails":  {createErr: exists, readErr: errors.NewStorageError("down"), spentBefore: 1},
+		"a create-first create, the read fails": {createFirst: true, createErr: exists, readErr: errors.NewStorageError("down")},
 	} {
 		t.Run(name, func(t *testing.T) {
 			repeat := &Spend{SlotLaneHeld: true, SlotLanePosition: other, SpendingData: spend.NewSpendingData(&chainhash.Hash{9}, 0)}
@@ -4424,13 +4446,42 @@ func TestRollForwardCarriesTheRecordsLanePosition(t *testing.T) {
 			a.spends = []*Spend{repeat, fresh}
 			a.createErr = tc.createErr
 			a.existing = meta.Data{Creating: true, Attempt: []byte("attempt")}
-			a.recordPosition = position
+			a.recordPosition = tc.holds
+			a.readErr = tc.readErr
 
-			_, _, _ = SequentialSpendAndCreate(context.Background(), ulogger.TestLogger{}, a, tx, 100, tc.createFirst, tc.opts...)
+			ended, cancel := context.WithCancel(context.Background())
+			a.afterLaneSpend = cancel
 
-			require.Equal(t, 1, a.finalizeCalls, "the record is completed")
-			require.Equal(t, position, a.laneSpendPos, "the re-spend carries the position of the record")
+			_, _, err := SequentialSpendAndCreate(ended, ulogger.TestLogger{}, a, tx, 100, tc.createFirst, tc.opts...)
+
+			require.Equal(t, tc.wantFinalize, a.finalizeCalls)
+
+			if tc.readErr != nil {
+				require.ErrorIs(t, err, errors.ErrStorageError, "the failed read is returned, so the roll-forward is retried")
+				require.Equal(t, tc.spentBefore, a.laneSpendCalls+a.spendCalls, "no re-spend without the position of the record")
+
+				return
+			}
+
+			if tc.wantLaneSpend == lane.None {
+				require.Zero(t, a.laneSpendCalls, "no position to carry")
+				require.Equal(t, tc.spentBefore+1, a.spendCalls)
+				require.Empty(t, a.rewrites)
+
+				return
+			}
+
+			require.Equal(t, tc.wantLaneSpend, a.laneSpendPos, "the re-spend carries the position of the record")
+			require.Error(t, ended.Err(), "precondition: the caller's context ended before the follow")
+
+			if !tc.wantFollow {
+				require.Empty(t, a.rewrites, "a record with no position moves no slot")
+
+				return
+			}
+
 			require.Equal(t, [][]SlotLaneRewrite{{{Spend: repeat, From: other, To: position}}}, a.rewrites, "the slot another spend wrote follows the record")
+			require.Equal(t, []error{nil}, a.rewriteCtxErrs, "the follow runs under a context of its own")
 		})
 	}
 
@@ -4450,6 +4501,18 @@ func TestRollForwardCarriesTheRecordsLanePosition(t *testing.T) {
 		_, _, err = RollForwardCreating(context.Background(), ulogger.TestLogger{}, plain, tx, []byte{1}, 100)
 		require.NoError(t, err)
 		require.Equal(t, lane.None, plain.lastOpts.LanePosition, "a store that keeps no position names none")
+
+		gone := positionedRollForwarder{fakeRollForwarder: &fakeRollForwarder{spends: []*Spend{{}, {}}}, readErr: errors.NewTxNotFoundError("gone")}
+
+		_, _, err = RollForwardCreating(context.Background(), ulogger.TestLogger{}, gone, tx, []byte{1}, 100)
+		require.NoError(t, err, "a record that is gone holds no position, and the re-spend says what happened to it")
+
+		down := positionedRollForwarder{fakeRollForwarder: &fakeRollForwarder{spends: []*Spend{{}, {}}}, readErr: errors.NewStorageError("down")}
+
+		_, completed, err := RollForwardCreating(context.Background(), ulogger.TestLogger{}, down, tx, []byte{1}, 100)
+		require.ErrorIs(t, err, errors.ErrStorageError, "a failed read is not a record with no position")
+		require.False(t, completed)
+		require.Zero(t, down.spendCalls, "nothing is written without the position of the record")
 	})
 }
 
@@ -4498,6 +4561,8 @@ type adoptingStore struct {
 	recordPositions []uint64
 	// rewriteCtxErrs is the state of the context each rewrite ran under.
 	rewriteCtxErrs []error
+	// readErr fails every ReadRecordLanes.
+	readErr error
 	// recordOwed is the slot moves the record lists as owed, which ReadRecordLanes answers.
 	recordOwed []uint32
 	reads      int
@@ -4526,6 +4591,10 @@ func (a *adoptingStore) RewriteSlotLanePositions(ctx context.Context, rewrites [
 func (a *adoptingStore) ReadRecordLanes(context.Context, *chainhash.Hash) (uint64, []uint32, error) {
 	a.calls = append(a.calls, "read")
 	a.reads++
+
+	if a.readErr != nil {
+		return lane.None, nil, a.readErr
+	}
 
 	if len(a.recordPositions) > 0 {
 		position := a.recordPositions[0]
@@ -4656,11 +4725,17 @@ func TestSequentialSpendAndCreateAdoptsTheFirstInputsLanePosition(t *testing.T) 
 		repeat, first := held(other), fresh()
 		a := newStore(t, first, repeat)
 
-		_, _, err := SequentialSpendAndCreate(context.Background(), ulogger.TestLogger{}, a, tx, 100, false, WithSpendOnly(), WithLanePosition(recordOwn))
+		// A roll-forward makes this call near the end of its bound, so the move has its own context.
+		ended, cancel := context.WithCancel(context.Background())
+		a.afterLaneSpend = cancel
+
+		_, _, err := SequentialSpendAndCreate(ended, ulogger.TestLogger{}, a, tx, 100, false, WithSpendOnly(), WithLanePosition(recordOwn))
 		require.NoError(t, err)
 		require.Zero(t, a.createCalls)
 		require.Equal(t, []uint64{recordOwn}, a.rewrittenTo)
 		require.Equal(t, []SlotLaneRewrite{{Spend: repeat, From: other, To: recordOwn}}, a.rewrites[0])
+		require.Error(t, ended.Err())
+		require.Equal(t, []error{nil}, a.rewriteCtxErrs)
 	})
 
 	// Create-first writes the record before its spends, so the record's position wins: a slot that a
@@ -4721,6 +4796,16 @@ func TestSequentialSpendAndCreateAdoptsTheFirstInputsLanePosition(t *testing.T) 
 					return [][]SlotLaneRewrite{
 						{{Spend: lost, From: other, To: record}, {Spend: wrote, From: proposed, To: record}},
 						{{Spend: lost, From: record, To: elsewhere}, {Spend: wrote, From: record, To: elsewhere}},
+					}
+				}},
+			// The follow gives up after followRecordRounds rewrites and leaves the slots where they are.
+			"the record changes position in every round": {finalizeErr: MarkAlreadyFinal(errors.NewTxExistsError("already final")),
+				records: []uint64{record, elsewhere, lane.Pack(8, 8), lane.Pack(9, 9)}, reads: 1 + followRecordRounds,
+				want: func(lost, wrote *Spend) [][]SlotLaneRewrite {
+					return [][]SlotLaneRewrite{
+						{{Spend: lost, From: other, To: record}, {Spend: wrote, From: proposed, To: record}},
+						{{Spend: lost, From: record, To: elsewhere}, {Spend: wrote, From: record, To: elsewhere}},
+						{{Spend: lost, From: elsewhere, To: lane.Pack(8, 8)}, {Spend: wrote, From: elsewhere, To: lane.Pack(8, 8)}},
 					}
 				}},
 			"the record was rolled back while the slots moved": {finalizeErr: MarkAlreadyFinal(errors.NewTxExistsError("already final")),

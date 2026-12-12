@@ -380,17 +380,21 @@ func followRecordLanePositionAsRead(ctx context.Context, store any, txid *chainh
 }
 
 // recordLanePosition returns the position txid's record holds, read through the stores that store
-// wraps. It is lane.None when the record holds none, is gone or cannot be read, and when no store
-// reads one.
-func recordLanePosition(ctx context.Context, store any, txid *chainhash.Hash) uint64 {
+// wraps. It is lane.None when the record holds none or is gone, and when no store reads one. A read
+// that fails is an error: a re-spend that took it for no position would leave its slots empty.
+func recordLanePosition(ctx context.Context, store any, txid *chainhash.Hash) (uint64, error) {
 	for store != nil {
 		if reader, ok := store.(RecordLaneReader); ok {
 			position, _, err := reader.ReadRecordLanes(ctx, txid)
 			if err != nil {
-				return lane.None
+				if errors.Is(err, errors.ErrTxNotFound) {
+					return lane.None, nil
+				}
+
+				return lane.None, errors.NewStorageError("[recordLanePosition] reading %s's lane position", txid, err)
 			}
 
-			return position
+			return position, nil
 		}
 
 		wrapper, ok := store.(Unwrapper)
@@ -401,7 +405,7 @@ func recordLanePosition(ctx context.Context, store any, txid *chainhash.Hash) ui
 		store = wrapper.Unwrap()
 	}
 
-	return lane.None
+	return lane.None, nil
 }
 
 // What a same-spender repeat's reply said about its slot (CountLaneSlotRepeats).

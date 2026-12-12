@@ -551,7 +551,14 @@ func SequentialSpendAndCreate(ctx context.Context, logger ulogger.Logger, s Sequ
 				// A spend-only call names the position of a record already written, which a slot another
 				// validator spent first must follow.
 				if laneSpend {
-					if followErr := FollowRecordLanePosition(ctx, s, spends, spender); followErr != nil {
+					// The spends are written, so the move runs under a context of its own: a
+					// roll-forward calls this near the end of its lease bound.
+					fCtx, cancelFollow := rollbackContext(ctx, s)
+					followErr := FollowRecordLanePosition(fCtx, s, spends, spender)
+
+					cancelFollow()
+
+					if followErr != nil {
 						logger.Warnf("[SpendAndCreate][%s] slot lane positions not moved to the record's: %v", tx.TxIDChainHash(), followErr)
 					}
 				}
@@ -818,12 +825,17 @@ type recordRespend struct {
 }
 
 func (r *recordRespend) spend(ctx context.Context) ([]*Spend, error) {
-	r.position = recordLanePosition(ctx, r.s, r.tx.TxIDChainHash())
+	var err error
+
+	// A failed read ends the re-spend before it writes: without the position it would leave the
+	// slots empty, and the roll-forward is retried.
+	if r.position, err = recordLanePosition(ctx, r.s, r.tx.TxIDChainHash()); err != nil {
+		return nil, err
+	}
+
 	if r.position == lane.None {
 		r.position = r.fallback
 	}
-
-	var err error
 
 	r.spends, r.laneSpend, err = spendWithPosition(ctx, r.s, r.tx, r.blockHeight, r.position, r.flags)
 
@@ -2136,7 +2148,13 @@ func RollForwardCreating(ctx context.Context, logger ulogger.Logger, s CreatingR
 	}
 
 	if named.LanePosition == lane.None {
-		if position := recordLanePosition(ctx, s, tx.TxIDChainHash()); position != lane.None {
+		position, readErr := recordLanePosition(ctx, s, tx.TxIDChainHash())
+		if readErr != nil {
+			// Nothing is written yet and no lease is taken, so the caller retries.
+			return nil, false, readErr
+		}
+
+		if position != lane.None {
 			opts = append(opts[:len(opts):len(opts)], WithLanePosition(position))
 		}
 	}

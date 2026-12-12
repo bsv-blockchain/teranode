@@ -14,6 +14,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/bsv-blockchain/teranode/util/uaerospike"
 	"github.com/stretchr/testify/require"
 )
 
@@ -22,9 +23,9 @@ import (
 // exit: a position goes back only when no record carries it, and one that a spend may have written
 // into a parent's slot stays burned.
 
-// createFirstLaneStore returns a create-first store with no position source. A test builds its
+// createFirstLaneStore returns a create-first store with no position source, and its client. A test builds its
 // fixtures first, since every create takes a position, and then calls give.
-func createFirstLaneStore(t *testing.T) (*teranodeaerospike.Store, func(positions ...uint64) (*tests.ReturningLanePositions, func(*testing.T) tests.LaneReturns)) {
+func createFirstLaneStore(t *testing.T) (*uaerospike.Client, *teranodeaerospike.Store, func(positions ...uint64) (*tests.ReturningLanePositions, func(*testing.T) tests.LaneReturns)) {
 	t.Helper()
 
 	logger := ulogger.NewErrorTestLogger(t)
@@ -35,7 +36,7 @@ func createFirstLaneStore(t *testing.T) (*teranodeaerospike.Store, func(position
 	t.Cleanup(deferFn)
 	cleanDB(t, client)
 
-	return store, func(positions ...uint64) (*tests.ReturningLanePositions, func(*testing.T) tests.LaneReturns) {
+	return client, store, func(positions ...uint64) (*tests.ReturningLanePositions, func(*testing.T) tests.LaneReturns) {
 		source := tests.NewReturningLanePositions(positions...)
 		store.SetLanePositionSource(source)
 		t.Cleanup(func() { store.SetLanePositionSource(nil) })
@@ -52,7 +53,7 @@ func TestCreateFirstLane_SuccessLeavesThePositionOnTheRecord(t *testing.T) {
 	ctx := context.Background()
 	position := lane.Pack(210, 1)
 
-	store, give := createFirstLaneStore(t)
+	_, store, give := createFirstLaneStore(t)
 
 	parent := laneParent(t, 31, 1)
 	_, err := store.Create(ctx, parent, 100)
@@ -74,7 +75,7 @@ func TestCreateFirstLane_ARefusedSpendReturnsThePosition(t *testing.T) {
 	ctx := context.Background()
 	position := lane.Pack(211, 1)
 
-	store, give := createFirstLaneStore(t)
+	_, store, give := createFirstLaneStore(t)
 
 	parent := laneParent(t, 32, 1)
 	_, err := store.Create(ctx, parent, 100)
@@ -99,7 +100,7 @@ func TestCreateFirstLane_ARefusalBesideASpentInputKeepsThePositionBurned(t *test
 	ctx := context.Background()
 	position := lane.Pack(212, 1)
 
-	store, give := createFirstLaneStore(t)
+	_, store, give := createFirstLaneStore(t)
 
 	free := laneParent(t, 33, 1)
 	_, err := store.Create(ctx, free, 100)
@@ -139,7 +140,7 @@ func TestCreateFirstLane_ARefusalBesideASpentInputKeepsThePositionBurned(t *test
 func TestCreateFirstLane_ADuplicateKeepsItsPositionBurned(t *testing.T) {
 	ctx := context.Background()
 
-	store, give := createFirstLaneStore(t)
+	_, store, give := createFirstLaneStore(t)
 
 	parent := laneParent(t, 35, 1)
 	_, err := store.Create(ctx, parent, 100)
@@ -254,6 +255,10 @@ func TestCreateFirstLane_TheFinalizeReadsNoMasterWithoutAPositionSource(t *testi
 
 	require.False(t, store.LanePositionsOn(), "precondition: no source, so nothing takes a position")
 
+	position, _, err := store.ReadRecordLanes(ctx, child.TxIDChainHash())
+	require.NoError(t, err, "with lane positions off a roll-forward reads no position, so a record that is absent is no error")
+	require.Equal(t, lane.None, position)
+
 	md, _, err := store.SpendAndCreate(ctx, child, 101)
 	require.NoError(t, err)
 	require.Equal(t, lane.None, md.LanePosition, "no source names no position")
@@ -290,20 +295,13 @@ func TestCreateFirstLane_ARollForwardWritesTheRecordsPositionInTheParentsSlot(t 
 		t.Run(name, func(t *testing.T) {
 			ctx := context.Background()
 
-			logger := ulogger.NewErrorTestLogger(t)
-			tSettings := test.CreateBaseTestSettings(t)
-			tSettings.UtxoStore.UseCreateFirstOrder = true
-
-			client, store, _, deferFn := initAerospike(t, tSettings, logger)
-			t.Cleanup(deferFn)
-			cleanDB(t, client)
-
-			store.SetLanePositionSource(tests.NewReturningLanePositions(lane.Pack(216, 1), lane.Pack(216, 2)))
-			t.Cleanup(func() { store.SetLanePositionSource(nil) })
+			client, store, give := createFirstLaneStore(t)
 
 			parent := laneParent(t, 41, 1)
 			_, err := store.Create(ctx, parent, 100)
 			require.NoError(t, err)
+
+			give(lane.Pack(216, 1))
 
 			child := laneChild(t, parent, 0)
 			md, err := store.Create(ctx, child, 101, utxo.WithCreating(true))

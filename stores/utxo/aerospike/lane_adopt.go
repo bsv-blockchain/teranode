@@ -270,6 +270,11 @@ func decodeSlotMovesOwed(v interface{}) []uint32 {
 // ReadRecordLanes implements utxo.RecordLaneReader: one read of the master record's lanePos and
 // slotMovesOwed bins, under ctx's deadline.
 func (s *Store) ReadRecordLanes(ctx context.Context, txid *chainhash.Hash) (uint64, []uint32, error) {
+	// With lane positions off no record holds one, so nothing is read.
+	if !s.laneShadow() && !s.LanePositionsOn() {
+		return lane.None, nil, nil
+	}
+
 	key, kErr := aerospike.NewKey(s.namespace, s.setName, txid.CloneBytes())
 	if kErr != nil {
 		return lane.None, nil, errors.NewProcessingError("[ReadRecordLanes][%s] key", txid, kErr)
