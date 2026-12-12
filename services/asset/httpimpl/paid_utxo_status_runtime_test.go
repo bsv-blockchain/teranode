@@ -143,7 +143,7 @@ func TestPaidStatusRuntimeWalletAndReceipts(t *testing.T) {
 	}))
 	t.Cleanup(backend.Close)
 	cfg := &settings.Settings{ChainCfgParams: &chaincfg.TestNetParams, Asset: settings.AssetSettings{
-		APIPrefix: "/api/v1", UTXOStatusPriceSatoshis: 7, UTXOStatusWalletURL: backend.URL,
+		APIPrefix: "/api/v1", EnforcePostAuth: true, UTXOStatusPriceSatoshis: 7, UTXOStatusWalletURL: backend.URL,
 		UTXOStatusWalletToken: "fixture-only", UTXOStatusReceiptsDSN: store.pool.Config().ConnString(),
 	}}
 	h, err := New(ulogger.TestLogger{}, cfg, &repository.Repository{}, nil)
@@ -157,6 +157,9 @@ func TestPaidStatusRuntimeWalletAndReceipts(t *testing.T) {
 	rec := httptest.NewRecorder()
 	h.e.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/utxos/status", nil))
 	require.Equal(t, http.StatusServiceUnavailable, rec.Code, rec.Body.String())
+	rec = httptest.NewRecorder()
+	h.e.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/utxos/json", nil))
+	require.Equal(t, http.StatusUnauthorized, rec.Code)
 	rec = httptest.NewRecorder()
 	h.e.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
 	require.Equal(t, http.StatusOK, rec.Code)

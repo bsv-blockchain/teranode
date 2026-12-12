@@ -314,12 +314,19 @@ func TestGetUTXOStatusesChargesFreeBudgetPerRecord(t *testing.T) {
 	h, repo, c, rec := mockStatusHTTP(t, statusBody(outpoint, outpoint))
 	c.Request().Method = http.MethodPost
 
-	err := h.getUTXOStatuses(rate.NewLimiter(0, 1))(c)
+	budget := newFreeStatusBudget()
+	budget.global = rate.NewLimiter(0, 1)
+	err := h.getUTXOStatuses(budget)(c)
 
 	var httpErr *echo.HTTPError
 	require.ErrorAs(t, err, &httpErr)
 	require.Equal(t, http.StatusTooManyRequests, httpErr.Code)
-	require.Equal(t, "1", rec.Header().Get("Retry-After"))
+	require.Equal(t, "4", rec.Header().Get("Retry-After"))
+	budget = newFreeStatusBudget()
+	now := time.Now()
+	require.True(t, budget.allow("2001:db8::1", utxoStatusMaxRecords, now))
+	require.False(t, budget.allow("2001:db8::2", utxoStatusMaxRecords, now.Add(time.Second)))
+	require.True(t, budget.allow("192.0.2.10", utxoStatusMaxRecords, now.Add(time.Second)))
 	repo.AssertNotCalled(t, "GetBestBlockHeader")
 }
 

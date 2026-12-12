@@ -565,7 +565,7 @@ func New(logger ulogger.Logger, tSettings *settings.Settings, repo *repository.R
 			return nil, errors.NewConfigurationError("[Asset] asset_enforcePostAuth requires a non-empty asset_apiPrefix to scope the check to")
 		}
 
-		e.Use(postAuthMiddleware(apiPrefix, authHandler.PostAuthMiddleware))
+		e.Use(postAuthMiddleware(apiPrefix, tSettings.Asset.UTXOStatusPriceSatoshis > 0, authHandler.PostAuthMiddleware))
 	}
 
 	if h.settings.Dashboard.Enabled {
@@ -1021,12 +1021,13 @@ func assetCORSConfig(allowedOrigins []string) middleware.CORSConfig {
 const catchupTxsRoute = "/subtree/:hash/txs"
 
 // postAuthMiddleware applies the dashboard POST credential check to POST routes
-// under the API prefix, minus the peer-catchup route.
+// under the API prefix. Peer catchup and the paid status route carry
+// their own protocol credentials. Free status remains under dashboard auth.
 //
 // It is installed on the root Echo instance rather than on the API group:
 // echo.Group.Use copies the group's middleware into each route at registration
 // time, so a Use call placed after the POST routes protects nothing.
-func postAuthMiddleware(apiPrefix string, check echo.MiddlewareFunc) echo.MiddlewareFunc {
+func postAuthMiddleware(apiPrefix string, paidStatus bool, check echo.MiddlewareFunc) echo.MiddlewareFunc {
 	catchupPath := apiPrefix + catchupTxsRoute
 
 	return func(next echo.HandlerFunc) echo.HandlerFunc {
@@ -1034,7 +1035,7 @@ func postAuthMiddleware(apiPrefix string, check echo.MiddlewareFunc) echo.Middle
 
 		return func(c echo.Context) error {
 			path := c.Path()
-			if c.Request().Method != http.MethodPost || !strings.HasPrefix(path, apiPrefix) || path == catchupPath {
+			if c.Request().Method != http.MethodPost || !strings.HasPrefix(path, apiPrefix) || path == catchupPath || (paidStatus && path == apiPrefix+statusRoute) {
 				return next(c)
 			}
 

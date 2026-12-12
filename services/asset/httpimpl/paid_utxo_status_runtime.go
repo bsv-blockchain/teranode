@@ -18,8 +18,9 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/labstack/echo/v4"
 	"github.com/labstack/echo/v4/middleware"
-	"golang.org/x/time/rate"
 )
+
+const statusRoute = "/utxos/status"
 
 type paidStatusEndpoint struct {
 	handler http.Handler
@@ -69,8 +70,7 @@ func (h *HTTP) registerPaidUTXOStatus(group *echo.Group, limits []echo.Middlewar
 		}
 		if price == 0 {
 			h.logger.Warnf("Free UTXO status is the operator's choice and may be withdrawn")
-			budget := rate.NewLimiter(rate.Limit(utxoStatusMaxRecords), utxoStatusMaxRecords)
-			group.POST("/utxos/status", h.getUTXOStatuses(budget), limits...)
+			group.POST(statusRoute, h.getUTXOStatuses(newFreeStatusBudget()), limits...)
 		}
 		return nil
 	}
@@ -127,7 +127,7 @@ func (h *HTTP) registerPaidUTXOStatus(group *echo.Group, limits []echo.Middlewar
 		return nil
 	}
 	h.e.POST("/.well-known/auth", handler, limits...)
-	group.POST("/utxos/status", handler, limits...)
+	group.POST(statusRoute, handler, limits...)
 
 	ctx, stop := context.WithCancel(context.Background())
 	done := make(chan struct{})

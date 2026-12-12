@@ -222,7 +222,26 @@ func (h *HTTP) GetUTXOStatuses() func(c echo.Context) error {
 	return h.getUTXOStatuses(nil)
 }
 
-func (h *HTTP) getUTXOStatuses(freeBudget *rate.Limiter) echo.HandlerFunc {
+// Allow a full batch in a burst, but one address cannot consume the entire
+// sustained budget. Reuse Asset's bounded IP cache and IPv6 /64 grouping.
+type freeStatusBudget struct {
+	global  *rate.Limiter
+	clients *tieredRateLimiter
+}
+
+func newFreeStatusBudget() *freeStatusBudget {
+	return &freeStatusBudget{
+		global:  rate.NewLimiter(utxoStatusMaxRecords, utxoStatusMaxRecords),
+		clients: newTieredRateLimiter(utxoStatusMaxRecords/4, 1, 0, utxoStatusMaxRecords, "free-status"),
+	}
+}
+
+func (b *freeStatusBudget) allow(ip string, n int, now time.Time) bool {
+	client := b.clients.unverifiedBucket(unverifiedKey(ip), b.clients.defaultRate)
+	return client.AllowN(now, n) && b.global.AllowN(now, n)
+}
+
+func (h *HTTP) getUTXOStatuses(freeBudget *freeStatusBudget) echo.HandlerFunc {
 	return func(c echo.Context) error {
 		ctx, _, deferFn := tracing.Tracer("asset").Start(c.Request().Context(), "GetUTXOStatuses_http",
 			tracing.WithParentStat(AssetStat),
@@ -259,8 +278,8 @@ func (h *HTTP) getUTXOStatuses(freeBudget *rate.Limiter) echo.HandlerFunc {
 		if err := h.enforceBatchResponseBytes("GetUTXOStatuses", int64(numRecords)*utxoStatusRecordMaxBytes, h.settings.Asset.MaxBatchResponseBytes); err != nil {
 			return err
 		}
-		if freeBudget != nil && !freeBudget.AllowN(time.Now(), numRecords) {
-			c.Response().Header().Set("Retry-After", "1")
+		if freeBudget != nil && !freeBudget.allow(c.RealIP(), numRecords, time.Now()) {
+			c.Response().Header().Set("Retry-After", "4")
 			return echo.NewHTTPError(http.StatusTooManyRequests, "Free UTXO status record rate exceeded")
 		}
 
