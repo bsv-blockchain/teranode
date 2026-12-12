@@ -44,6 +44,7 @@ import (
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/clientip"
 	"github.com/bsv-blockchain/teranode/util/expiringmap"
 	"github.com/bsv-blockchain/teranode/util/health"
 	"github.com/bsv-blockchain/teranode/util/kafka"
@@ -1044,10 +1045,16 @@ const (
 	httpIdleTimeout       = 120 * time.Second
 )
 
-func (s *Server) setupHTTPServer() *echo.Echo {
+func (s *Server) setupHTTPServer() (*echo.Echo, error) {
 	e := echo.New()
 	e.HideBanner = true
 	e.HidePort = true
+
+	if s.settings != nil {
+		if err := clientip.Configure(e, s.settings.HTTPTrustedProxies, "http_trustedProxies"); err != nil {
+			return nil, errors.NewConfigurationError("[P2P] invalid trusted proxy configuration", err)
+		}
+	}
 
 	e.Server.ReadHeaderTimeout = httpReadHeaderTimeout
 	e.Server.ReadTimeout = httpReadTimeout
@@ -1086,7 +1093,7 @@ func (s *Server) setupHTTPServer() *echo.Echo {
 
 	e.GET("/p2p-ws", s.HandleWebSocket(s.notificationCh))
 
-	return e
+	return e, nil
 }
 
 func (s *Server) Start(ctx context.Context, readyCh chan<- struct{}) error {
@@ -1136,7 +1143,12 @@ func (s *Server) Start(ctx context.Context, readyCh chan<- struct{}) error {
 	warmCancel()
 	s.logger.Infof("[Start] node status cache warmed (height=%d, fsm_state=%s, storage=%q)", warmStatus.BestHeight, warmStatus.FSMState, warmStatus.Storage)
 
-	s.e = s.setupHTTPServer()
+	e, err := s.setupHTTPServer()
+	if err != nil {
+		return err
+	}
+
+	s.e = e
 
 	// StartHTTP binds the listener synchronously (serving happens in its own
 	// goroutine), so bind and TLS configuration errors fail startup here rather

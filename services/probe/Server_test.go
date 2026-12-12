@@ -174,7 +174,10 @@ func TestHealthRequiresToken(t *testing.T) {
 func TestEmptyTokenNeverAuthenticates(t *testing.T) {
 	srv := newTestServer(t, "")
 
-	ts := httptest.NewServer(srv.newRouter())
+	router, err := srv.newRouter()
+	require.NoError(t, err)
+
+	ts := httptest.NewServer(router)
 	defer ts.Close()
 
 	require.Equal(t, http.StatusUnauthorized, get(t, ts.URL+"/health", ""))
@@ -187,6 +190,20 @@ func TestEmptyTokenNeverAuthenticates(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, resp.Body.Close())
 	require.Equal(t, http.StatusUnauthorized, resp.StatusCode)
+}
+
+// TestStartRejectsInvalidTrustedProxies: a typo in http_trustedProxies must stop
+// the probe rather than fall back to some other trust rule.
+func TestStartRejectsInvalidTrustedProxies(t *testing.T) {
+	srv := newTestServer(t, testToken)
+	srv.settings.HTTPTrustedProxies = "not-a-cidr"
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	err := srv.Start(ctx, make(chan struct{}))
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "http_trustedProxies")
 }
 
 func TestStartRefusesEmptyToken(t *testing.T) {

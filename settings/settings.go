@@ -65,6 +65,7 @@ func NewSettings(alternativeContext ...string) *Settings {
 		SecurityLevelHTTP:   getInt("securityLevelHTTP", 0, alternativeContext...),
 		ServerCertFile:      getString("server_certFile", "", alternativeContext...),
 		ServerKeyFile:       getString("server_keyFile", "", alternativeContext...),
+		HTTPTrustedProxies:  getString("http_trustedProxies", "", alternativeContext...),
 		Logger:              getString("logger", "", alternativeContext...),
 		LogLevel:            getString("logLevel", "INFO", alternativeContext...),
 		PrettyLogs:          getBool("prettyLogs", true, alternativeContext...),

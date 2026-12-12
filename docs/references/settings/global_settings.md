@@ -88,6 +88,7 @@ This hierarchy exists because file-level operations are the foundation of blob s
 | SecurityLevelHTTP | int | 0 | securityLevelHTTP | **CRITICAL** - HTTP (0) vs HTTPS (non-zero) |
 | ServerCertFile | string | "" | server_certFile | **Required for HTTPS** - TLS certificate file |
 | ServerKeyFile | string | "" | server_keyFile | **Required for HTTPS** - TLS private key file |
+| HTTPTrustedProxies | string | "" | http_trustedProxies | Peers trusted to report the client IP in `X-Forwarded-For`: empty = private-network peers, `direct` = none, or pipe-separated CIDRs |
 
 ### gRPC Global Settings
 
@@ -189,6 +190,27 @@ global fallback, so once a per-service pool exists its value (`false` included) 
     - Requires valid `ServerKeyFile` (PEM format)
     - Applies to HTTP servers across all services
 
+### Client IP Behind a Proxy
+
+`http_trustedProxies` decides which direct peers every HTTP server (Asset, Propagation, Validator, P2P, Blockchain, Probe) trusts to report the client IP in `X-Forwarded-For`, and the scheme in `X-Forwarded-Proto`. Ban lists, HTTP rate limits and access logs key on that IP.
+
+| Value | Client IP |
+|-------|-----------|
+| empty (default) | From `X-Forwarded-For` when the direct peer is loopback, link-local or a private network (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `fc00::/7`); otherwise the direct peer |
+| `direct` | Always the direct peer; forwarding headers are ignored |
+| CIDR list, e.g. `203.0.113.0/24\|10.1.0.0/16` | From `X-Forwarded-For` when the direct peer is in a listed range or loopback; otherwise the direct peer |
+
+`X-Forwarded-For` is read right to left, skipping trusted hops; the first untrusted address is the client. A client that sends its own `X-Forwarded-For` straight to the node is not trusted, so it cannot choose its own ban or rate-limit key. `X-Real-IP` is not read: a proxy must set `X-Forwarded-For`.
+
+- **No proxy:** `direct` is the tightest choice, as long as no service forwards to another (see below). The default also works, but a peer on the node's private network could still set its own client IP.
+- **Source address rewritten to a private one:** some layer-4 paths rewrite internet clients to a private source address without adding `X-Forwarded-For`, such as a Kubernetes Service with `externalTrafficPolicy: Cluster`, a load balancer with IP targets and no client-IP preservation, or Docker Desktop / rootless Docker port publishing. Under the default every client then looks like a trusted proxy and can set its own IP. Preserve the source address (`externalTrafficPolicy: Local`, client-IP preservation), or use `direct` or a narrow CIDR list.
+- **Load balancer or ingress on a private network:** the default works.
+- **Load balancer on a public address, or in `100.64.0.0/10`:** list its ranges. Otherwise every client shares the balancer's IP and one rate-limit bucket, and banning one bans all.
+- Any other value fails service startup.
+- `asset_trustedProxyCIDRs`, when set, overrides this for the Asset server only.
+- The P2P HTTP rate limiter keys on the direct peer regardless of this setting.
+- **Service-to-service hops:** the Asset server forwards `POST /tx` and `/txs` to Propagation (`asset_propagation_proxy_enabled`, on by default). It replaces `X-Forwarded-For` with the one client IP it resolved itself, under its own trust settings, so whatever sits in front of Asset does not need listing at Propagation. Propagation's direct peer is the Asset server, so Propagation must trust it: the default covers a private or same-host Asset server; a CIDR list must include it; with `direct`, every transaction submitted through Asset shares one ban and rate-limit key at Propagation.
+
 ### gRPC Configuration
 
 - `GRPCMaxRetries` controls retry behavior for all gRPC clients
@@ -216,6 +238,7 @@ global fallback, so once a per-service pool exists its value (`false` included) 
 | SecurityLevelHTTP | 0 = HTTP, non-zero = HTTPS | Service startup |
 | ServerCertFile | Required when HTTPS enabled | TLS configuration |
 | ServerKeyFile | Required when HTTPS enabled | TLS configuration |
+| HTTPTrustedProxies | Empty, `direct`, or pipe-separated valid CIDRs | Service startup |
 | TracingCollectorURL | Must be valid URL when tracing enabled | Tracing functionality |
 | LogLevel | Must be valid level | Logging behavior |
 | HealthCheckHTTPListenAddress | Must be valid address | Health check availability |

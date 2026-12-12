@@ -381,7 +381,8 @@ func TestTokenNeverLogged(t *testing.T) {
 
 func TestAPIBeforeStartAnswersServiceUnavailable(t *testing.T) {
 	srv := newProbe(t, probeOpts{})
-	router := srv.newRouter()
+	router, err := srv.newRouter()
+	require.NoError(t, err)
 
 	for _, r := range restRoutes {
 		if r.path == "/health" {

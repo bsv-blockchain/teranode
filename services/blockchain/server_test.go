@@ -30,6 +30,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	utxosql "github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/kafka"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/labstack/echo/v4"
@@ -3812,4 +3813,24 @@ func TestBlobDeletionKeepLaterCallsAreBounded(t *testing.T) {
 	require.True(t, store.extendDeadline, "an extension is bounded")
 	require.WithinRange(t, store.extendBy, before.Add(extendBlobDeletionTimeout), time.Now().Add(extendBlobDeletionTimeout), "bounded at extendBlobDeletionTimeout")
 	require.Equal(t, 30*time.Second, extendBlobDeletionTimeout)
+}
+
+// TestStartHTTPRejectsInvalidTrustedProxies: a typo in http_trustedProxies must
+// stop the HTTP server rather than fall back to some other trust rule, and must
+// leave no listener bound.
+func TestStartHTTPRejectsInvalidTrustedProxies(t *testing.T) {
+	tSettings := test.CreateBaseTestSettings(t)
+	tSettings.Context = t.Name() // util.GetListener caches listeners per settings context
+	tSettings.BlockChain.HTTPListenAddress = "127.0.0.1:0"
+	tSettings.HTTPTrustedProxies = "not-a-cidr"
+
+	t.Cleanup(func() { util.CleanupListeners(tSettings.Context) })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	b := &Blockchain{logger: ulogger.TestLogger{}, settings: tSettings}
+
+	require.ErrorContains(t, b.startHTTP(ctx), "http_trustedProxies")
+	require.Empty(t, util.CleanupListeners(tSettings.Context), "a failed start must leave no listener bound")
 }
