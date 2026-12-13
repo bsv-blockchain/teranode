@@ -1295,8 +1295,8 @@ func capacityShouldStop(steps []capacityStep, cfg capacityConfig) (bool, string)
 	// A step the data budget cut short cannot be compared with the others, and the next one would
 	// be shorter still.
 	if cfg.measure > 0 && last.Window < cfg.measure/2 {
-		return true, fmt.Sprintf("the data ran out with %v of the %v window measured, after the step was loaded and run "+
-			"again up to three times or CAPACITY_MAX_ITEMS was reached", last.Window.Round(100*time.Millisecond), cfg.measure)
+		return true, fmt.Sprintf("the data ran out with %v of the %v window measured, after the step ran up to three "+
+			"times in all or CAPACITY_MAX_ITEMS was reached", last.Window.Round(100*time.Millisecond), cfg.measure)
 	}
 
 	if cfg.p99Limit > 0 && last.P99 > cfg.p99Limit {
@@ -2025,16 +2025,16 @@ func TestCapacityOperationsRun(t *testing.T) {
 				"spend":                   {"SELECT count(*) FROM spend_journal", 1},
 				"set_mined":               {"SELECT count(*) FROM tx_mined", int64(cfg.setMinedBatch)},
 			}[op.name]
+			require.Len(t, steps, 2)
+
 			if want.query == "" {
-				return // Get checks each read in its call
+				return // Get fails a read that returns no metadata in its call
 			}
 
 			var used int64
 			for _, s := range steps {
 				used += s.Used
 			}
-
-			require.Len(t, steps, 2)
 
 			conn, err := pgx.Connect(context.Background(), testDSN(t))
 			require.NoError(t, err)
