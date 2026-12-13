@@ -37,8 +37,8 @@ import (
 // raise the workers, and in drain mode the batcher's concurrent flushes and the pool with them,
 // until two steps in a row gain under CAPACITY_MIN_GAIN_PCT, or a step errors, or its p99 blows up:
 // past CAPACITY_P99_LIMIT_MS, or CAPACITY_KNEE_P99_GROWTH times what it was two steps before, over
-// two steps that each gained under CAPACITY_KNEE_GAIN_PCT. Each ramp starts a little below where
-// the operation peaked on a 128-thread box, so it usually runs five or six steps.
+// two steps that each gained under CAPACITY_KNEE_GAIN_PCT. Each ramp starts a step or two below
+// where the operation peaked on a 128-thread box, so it usually runs three to six steps.
 //
 // Each operation starts on an emptied schema. Its data is loaded untimed, topped up before a step
 // only when that step could run short, and used by its steps in turn: a step starts where the one
@@ -299,9 +299,9 @@ func capacityOps(cfg capacityConfig) []capacityOp {
 		{
 			name:      "spend",
 			about:     "Spend of one output (SpendAndCreate with WithSpendOnly), one database transaction per call; pool = workers",
-			steps:     []int{32, 64, 128, 256, 512, 1024},
+			steps:     []int{64, 128, 256, 512, 1024},
 			perCall:   1,
-			guessRate: 1200,
+			guessRate: 1000,
 			tune:      capacitySingleTune,
 			source:    capacityChildSource(false),
 		},
@@ -309,9 +309,9 @@ func capacityOps(cfg capacityConfig) []capacityOp {
 			name: "get",
 			about: fmt.Sprintf("Get of a stored transaction, picked in turn from %d stored, get batcher off; pool = workers",
 				cfg.getPopulation),
-			steps:     []int{128, 256, 512, 1024},
+			steps:     []int{256, 512, 1024},
 			perCall:   1,
-			guessRate: 1000,
+			guessRate: 600,
 			tune:      capacitySingleTune,
 			source: func() *capacitySource {
 				var (
@@ -349,9 +349,9 @@ func capacityOps(cfg capacityConfig) []capacityOp {
 			about: fmt.Sprintf("SetMinedMulti of %d transactions per call, on the longest chain, over %d stored transactions, "+
 				"each pass over them in a new block at the same height; pool = workers; tx/s counts transactions",
 				cfg.setMinedBatch, cfg.setMinedPopulation),
-			steps:     []int{8, 16, 32, 64, 128, 256},
+			steps:     []int{16, 32, 64, 128, 256},
 			perCall:   cfg.setMinedBatch,
-			guessRate: 30_000,
+			guessRate: 16_000,
 			tune:      capacitySingleTune,
 			source: func() *capacitySource {
 				var hashes []*chainhash.Hash
@@ -390,7 +390,7 @@ func capacityOps(cfg capacityConfig) []capacityOp {
 }
 
 // capacityParents stores n one-output transactions through the create statement in batches of
-// a thousand from 16 goroutines: untimed setup, as fast as the store can take it.
+// a thousand from 64 goroutines: untimed setup, as fast as the store can take it.
 func capacityParents(b *testing.B, s *Store, ctx context.Context, n int) []*bt.Tx {
 	b.Helper()
 
@@ -406,7 +406,7 @@ func capacityParents(b *testing.B, s *Store, ctx context.Context, n int) []*bt.T
 		bad  atomic.Value
 	)
 
-	for g := 0; g < 16; g++ {
+	for g := 0; g < 64; g++ {
 		wg.Add(1)
 
 		go func() {
