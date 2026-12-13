@@ -649,6 +649,9 @@ func (cs *capacitySampler) sample(ctx context.Context, busy int32) {
 	}
 	defer rows.Close()
 
+	// A query that fails partway adds nothing: its rows are merged only once all of them arrived.
+	got := map[string]float64{}
+
 	for rows.Next() {
 		var (
 			ev string
@@ -656,14 +659,18 @@ func (cs *capacitySampler) sample(ctx context.Context, busy int32) {
 		)
 
 		if rows.Scan(&ev, &n) == nil {
-			cs.events[ev] += float64(n)
-			cs.backends += float64(n)
+			got[ev] += float64(n)
 		}
 	}
 
 	if rows.Err() != nil {
 		cs.failed++
 		return
+	}
+
+	for ev, n := range got {
+		cs.events[ev] += n
+		cs.backends += n
 	}
 
 	cs.samples++
@@ -1131,8 +1138,8 @@ func measureCapacityStep(b *testing.B, cfg capacityConfig, s *Store, ctx context
 					return
 				}
 
-				// Warmup calls are kept too: they do not count, but one still running when the data
-				// runs out extends the window.
+				// Warmup calls are kept too: one that finishes inside the window counts toward
+				// throughput, and one still running when the data runs out extends the window.
 				times[w] = append(times[w], capacityOpTime{start: t0.UnixNano(), end: time.Now().UnixNano()})
 			}
 		}(w)
@@ -1280,6 +1287,13 @@ func capacityShouldStop(steps []capacityStep, cfg capacityConfig) (bool, string)
 		return true, fmt.Sprintf("%d errors at the last step, first: %s", last.Errors, last.FirstErr)
 	}
 
+	// A step the data budget cut short cannot be compared with the others, and the next one would
+	// be shorter still.
+	if cfg.measure > 0 && last.Window < cfg.measure/2 {
+		return true, fmt.Sprintf("the data ran out with %v of the %v window measured; raise CAPACITY_MAX_ITEMS",
+			last.Window.Round(100*time.Millisecond), cfg.measure)
+	}
+
 	if cfg.p99Limit > 0 && last.P99 > cfg.p99Limit {
 		return true, fmt.Sprintf("p99 %v passed the %v limit", last.P99.Round(time.Millisecond), cfg.p99Limit)
 	}
@@ -1419,11 +1433,17 @@ func nameCapacityLimit(op capacityOp, steps []capacityStep, peak int, listEnded 
 
 	grew, delta := "", 0.0
 
-	if peak+1 < len(steps) || peak > 0 {
-		other, sign, against := peak+1, 1.0, "the next step added"
-		if peak+1 >= len(steps) {
-			other, sign, against = peak-1, -1.0, "the peak added over the step before it"
-		}
+	other, sign, against := peak+1, 1.0, "the next step added"
+	if peak+1 >= len(steps) {
+		other, sign, against = peak-1, -1.0, "the peak added over the step before it"
+	}
+
+	if other >= 0 && steps[other].Samples == 0 {
+		evidence += "; the step beside the peak has no wait samples to compare with"
+		other = -1
+	}
+
+	if other >= 0 {
 
 		type growth struct {
 			bucket string
@@ -1591,7 +1611,7 @@ func TestCapacityShouldStop(t *testing.T) {
 	rates := func(v ...float64) []capacityStep {
 		out := make([]capacityStep, len(v))
 		for i, r := range v {
-			out[i] = capacityStep{TxPerSec: r}
+			out[i] = capacityStep{TxPerSec: r, Window: time.Second}
 		}
 
 		return out
@@ -1608,17 +1628,18 @@ func TestCapacityShouldStop(t *testing.T) {
 		{"a fall then a flat step", rates(100, 200, 150, 205), true},
 		{"flat then rising again", rates(100, 200, 204, 300), false},
 		{"noisy flat steps", rates(100, 200, 202, 214), true},
-		{"errors", append(rates(100), capacityStep{TxPerSec: 300, Errors: 1}), true},
-		{"p99 past the limit", append(rates(100), capacityStep{TxPerSec: 300, P99: 3 * time.Second}), true},
-		{"p99 knee over two weak steps", []capacityStep{{TxPerSec: 100, P99: 10 * time.Millisecond},
-			{TxPerSec: 108, P99: 15 * time.Millisecond}, {TxPerSec: 114, P99: 30 * time.Millisecond}}, true},
-		{"one noisy step is not a knee", []capacityStep{{TxPerSec: 50, P99: 5 * time.Millisecond}, {TxPerSec: 100, P99: 10 * time.Millisecond},
-			{TxPerSec: 99, P99: 38 * time.Millisecond}}, false},
-		{"p99 rises with a real gain", []capacityStep{{TxPerSec: 100, P99: 10 * time.Millisecond},
-			{TxPerSec: 150, P99: 15 * time.Millisecond}, {TxPerSec: 200, P99: 30 * time.Millisecond}}, false},
+		{"errors", append(rates(100), capacityStep{TxPerSec: 300, Errors: 1, Window: time.Second}), true},
+		{"data ran out early", append(rates(100), capacityStep{TxPerSec: 900, Window: 100 * time.Millisecond}), true},
+		{"p99 past the limit", append(rates(100), capacityStep{TxPerSec: 300, P99: 3 * time.Second, Window: time.Second}), true},
+		{"p99 knee over two weak steps", []capacityStep{{TxPerSec: 100, P99: 10 * time.Millisecond, Window: time.Second},
+			{TxPerSec: 108, P99: 15 * time.Millisecond, Window: time.Second}, {TxPerSec: 114, P99: 30 * time.Millisecond, Window: time.Second}}, true},
+		{"one noisy step is not a knee", []capacityStep{{TxPerSec: 50, P99: 5 * time.Millisecond, Window: time.Second}, {TxPerSec: 100, P99: 10 * time.Millisecond, Window: time.Second},
+			{TxPerSec: 99, P99: 38 * time.Millisecond, Window: time.Second}}, false},
+		{"p99 rises with a real gain", []capacityStep{{TxPerSec: 100, P99: 10 * time.Millisecond, Window: time.Second},
+			{TxPerSec: 150, P99: 15 * time.Millisecond, Window: time.Second}, {TxPerSec: 200, P99: 30 * time.Millisecond, Window: time.Second}}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := capacityConfig{minGainPct: 5, flatSteps: 2, p99Limit: 2 * time.Second, kneeGainPct: 10, kneeP99Growth: 2.5}
+			cfg := capacityConfig{measure: time.Second, minGainPct: 5, flatSteps: 2, p99Limit: 2 * time.Second, kneeGainPct: 10, kneeP99Growth: 2.5}
 			stop, why := capacityShouldStop(tc.steps, cfg)
 			require.Equal(t, tc.stop, stop, why)
 		})
@@ -1672,6 +1693,9 @@ func TestNameCapacityLimit(t *testing.T) {
 	unusedFlushes := step(512, 9000, map[string]float64{bucketWALFlush: 10})
 	unusedFlushes.Flushes, unusedFlushes.BusyConns = 64, 12
 
+	unsampledBefore := step(256, 8000, map[string]float64{})
+	unsampledBefore.Samples = 0
+
 	unsampled := step(512, 9000, map[string]float64{})
 	unsampled.Samples, unsampled.BusyConns, unsampled.SampleFailures = 0, 0, 3
 
@@ -1713,6 +1737,10 @@ func TestNameCapacityLimit(t *testing.T) {
 		{"drain flushes unused", drain, []capacityStep{unusedFlushes}, 0, false, "the batcher"},
 		{"drain still rising at the last step", drain, []capacityStep{unusedFlushes}, 0, true, "not reached"},
 		{"no samples taken", single, []capacityStep{unsampled}, 0, false, "unknown"},
+		{"step before the peak unsampled", single, []capacityStep{
+			unsampledBefore,
+			step(512, 9000, map[string]float64{bucketCPU: 10, bucketClient: 100}),
+		}, 1, false, "Postgres CPU"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, evidence := nameCapacityLimit(tc.op, tc.steps, tc.peak, tc.listEnded, 8)
@@ -1938,10 +1966,11 @@ func TestCapacityOperationsRun(t *testing.T) {
 	cfg.maxItems, cfg.poolMax, cfg.checkpointEveryStep = 20_000, 16, true
 	cfg.drainBatch, cfg.drainWorkersPerFlush = 50, 2
 	cfg.getPopulation, cfg.setMinedPopulation, cfg.setMinedBatch = 500, 2048, 64
+	cfg.minGainPct, cfg.flatSteps, cfg.p99Limit, cfg.kneeGainPct, cfg.kneeP99Growth = 5, 2, 2*time.Second, 10, 2.5
 
 	for _, op := range capacityOps(cfg) {
 		t.Run(op.name, func(t *testing.T) {
-			op.steps = []int{2}
+			op.steps = []int{2, 4} // two steps, so the second runs on where the first stopped
 
 			var table string
 
@@ -1954,19 +1983,30 @@ func TestCapacityOperationsRun(t *testing.T) {
 			})
 
 			require.Contains(t, table, "Peak: ", table)
+			require.Contains(t, table, "Stopped: the step list ended", table)
 			require.NotContains(t, table, "Peak: none", table)
 			require.NotContains(t, table, "errors", table)
 
-			if op.name == "set_mined" {
-				conn, err := pgx.Connect(context.Background(), testDSN(t))
-				require.NoError(t, err)
-
-				defer func() { _ = conn.Close(context.Background()) }()
-
-				var marked int64
-				require.NoError(t, conn.QueryRow(context.Background(), "SELECT count(*) FROM tx_mined").Scan(&marked))
-				require.Positive(t, marked, "the marks reached the store")
+			// Each operation starts on an emptied schema, so what is left is this operation's work.
+			check := map[string]string{
+				"create":                  "SELECT count(*) FROM tx_ident",
+				"spend_and_create_single": "SELECT count(*) FROM spend_journal",
+				"spend_and_create_drain":  "SELECT count(*) FROM spend_journal",
+				"spend":                   "SELECT count(*) FROM spend_journal",
+				"set_mined":               "SELECT count(*) FROM tx_mined",
+			}[op.name]
+			if check == "" {
+				return
 			}
+
+			conn, err := pgx.Connect(context.Background(), testDSN(t))
+			require.NoError(t, err)
+
+			defer func() { _ = conn.Close(context.Background()) }()
+
+			var rows int64
+			require.NoError(t, conn.QueryRow(context.Background(), check).Scan(&rows))
+			require.Positive(t, rows, "the calls reached the store: %s", check)
 		})
 	}
 }
