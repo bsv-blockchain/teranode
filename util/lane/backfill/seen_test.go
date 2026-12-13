@@ -136,6 +136,23 @@ func scratchWriterStopsOnAFailedFlush(t *testing.T, open func(t *testing.T, dir 
 	require.True(t, os.IsNotExist(err), "the scratch directory is removed")
 }
 
+// An addition after a background error returns it at once, not after the batch it would fill.
+func TestDiskSeenStopsAfterABackgroundError(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "seen")
+	s, err := OpenDiskSeen(dir, ScratchCacheMiB)
+	require.NoError(t, err)
+
+	var full error = syscall.ENOSPC
+	s.db.fault.Store(&full)
+
+	_, err = s.Add(chainhash.Hash{1})
+	require.ErrorContains(t, err, "no space left on device")
+	require.Error(t, s.Close(), "closing reports the error")
+
+	_, err = os.Stat(dir)
+	require.True(t, os.IsNotExist(err), "the scratch directory is removed")
+}
+
 // The default cache holds blocks beside the memtables pebble reserves from it: reading back flushed
 // additions leaves them in the cache, not read from disk again.
 func TestDiskSeenCachesBlocks(t *testing.T) {
