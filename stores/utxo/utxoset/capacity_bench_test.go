@@ -62,7 +62,8 @@ import (
 // warmup in drain mode); CAPACITY_STEP_SECONDS (4, the measured window; raise it and the warmups
 // for a longer, steadier run); CAPACITY_MIN_GAIN_PCT (5); CAPACITY_FLAT_STEPS
 // (2); CAPACITY_P99_LIMIT_MS (2000); CAPACITY_KNEE_GAIN_PCT (10); CAPACITY_KNEE_P99_GROWTH (2.5);
-// CAPACITY_POOL_MAX (1200, keep it under the server's max_connections); CAPACITY_MAX_ITEMS
+// CAPACITY_POOL_MAX (1200; keep it under the server's max_connections less the setup store's own pool,
+// which stays open beside each step's, and the sampler's one connection); CAPACITY_MAX_ITEMS
 // (6000000 calls loaded per operation at most; the Get and SetMinedMulti populations below are
 // set on their own and not counted); CAPACITY_DRAIN_BATCH (500);
 // CAPACITY_DRAIN_WORKERS_PER_FLUSH (8); CAPACITY_SET_MINED_BATCH (1024);
@@ -445,7 +446,7 @@ func capacityParents(b *testing.B, s *Store, ctx context.Context, n int) []*bt.T
 
 				for _, it := range batch {
 					if res := <-it.done; res.err != nil {
-						bad.Store(res.err)
+						bad.Store(res.err.Error()) // one concrete type, or a second failure panics
 					}
 				}
 			}
@@ -1013,7 +1014,7 @@ func capacityOpenStore(b *testing.B, ctx context.Context, pool int, tune func(*s
 
 			c, err := s.pool.Acquire(ctx)
 			if err != nil {
-				errs.CompareAndSwap(nil, err)
+				errs.CompareAndSwap(nil, err.Error()) // one concrete type, or a second failure panics
 				return
 			}
 
