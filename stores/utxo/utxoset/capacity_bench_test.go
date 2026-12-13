@@ -63,7 +63,9 @@ import (
 // CAPACITY_POOL_MAX (1200, keep it under the server's max_connections); CAPACITY_MAX_ITEMS
 // (6000000 calls loaded per operation at most); CAPACITY_DRAIN_BATCH (500);
 // CAPACITY_DRAIN_WORKERS_PER_FLUSH (8); CAPACITY_SET_MINED_BATCH (1024);
-// CAPACITY_SET_MINED_POPULATION (500000); CAPACITY_GET_POPULATION (200000); and
+// CAPACITY_SET_MINED_POPULATION (500000); CAPACITY_GET_POPULATION (200000);
+// CAPACITY_CHECKPOINT_EVERY_STEP (1; 0 checkpoints once per operation, which is faster but lets
+// the server's own checkpoints land inside measured steps and lowers the write-heavy peaks); and
 // CAPACITY_SERVER_CPU_STAT, the path to the server's cgroup v2 cpu.stat, which adds the
 // server's own CPU to the evidence when the client can read it.
 
