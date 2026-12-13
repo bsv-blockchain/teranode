@@ -483,7 +483,13 @@ func finishFoundRecord(ctx context.Context, s SequentialStore, tx *bt.Tx, blockH
 		txid = options.TxID
 	}
 
-	finishCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rollbackBound(s))
+	// A call the client refused for a connection permit sent nothing, so the store may send it again
+	// (WithPermitRetryUntil). The finish and the probe after it share one budget for that: the permit
+	// wait of one of the store's own batch calls, which the spend and the create of this call could
+	// each already take, so the relay's validator holds its transaction's lock no longer for it.
+	permitUntil := time.Now().Add(permitRetryBudget(s))
+
+	finishCtx, cancel := context.WithTimeout(WithPermitRetryUntil(context.WithoutCancel(ctx), permitUntil), rollbackBound(s))
 	defer cancel()
 
 	if err := w.FinishFoundUnfinished(finishCtx, tx, *txid); err != nil {
@@ -497,7 +503,7 @@ func finishFoundRecord(ctx context.Context, s SequentialStore, tx *bt.Tx, blockH
 		// A finish that timed out says no more than ErrTxNotFound whether a release deleted the
 		// record meanwhile, so every failure probes for it (ReverseMissing does) before it returns,
 		// under a bound of its own, as the finish may have used all of its own.
-		reverseCtx, cancelReverse := context.WithTimeout(context.WithoutCancel(ctx), rollbackBound(s))
+		reverseCtx, cancelReverse := context.WithTimeout(WithPermitRetryUntil(context.WithoutCancel(ctx), permitUntil), rollbackBound(s))
 		defer cancelReverse()
 
 		reversed, reverseErr := w.ReverseMissing(reverseCtx, tx, *txid, blockHeight)
@@ -590,6 +596,51 @@ func unspendDetached(ctx context.Context, logger ulogger.Logger, s SequentialSto
 	defer cancel()
 
 	return unspendWithRetry(rbCtx, logger, s, spends)
+}
+
+// permitRetryKey is the context key of WithPermitRetryUntil.
+type permitRetryKey struct{}
+
+// WithPermitRetryUntil returns ctx carrying until, the time after which a store sends no call again
+// that its client refused for a connection permit, even when ctx's own deadline is later.
+func WithPermitRetryUntil(ctx context.Context, until time.Time) context.Context {
+	return context.WithValue(ctx, permitRetryKey{}, until)
+}
+
+// PermitRetryUntil is the time WithPermitRetryUntil put on ctx, and whether it put one.
+func PermitRetryUntil(ctx context.Context) (time.Time, bool) {
+	until, ok := ctx.Value(permitRetryKey{}).(time.Time)
+
+	return until, ok
+}
+
+// WithPermitRetryBudget is WithPermitRetryUntil at s's PermitRetryBudget from now, found through any
+// wrapper (As). A caller that holds a transaction's lock for its call, as the validator does for a
+// settle or a release, then waits for connection permits no longer than one of the store's batch calls.
+// A store with no budget gets no retry.
+func WithPermitRetryBudget(ctx context.Context, s Store) context.Context {
+	var budget time.Duration
+
+	if b, ok := As[permitRetryBounded](s); ok {
+		budget = max(b.PermitRetryBudget(), 0)
+	}
+
+	return WithPermitRetryUntil(ctx, time.Now().Add(budget))
+}
+
+// permitRetryBounded is a store that says how long one combined SpendAndCreate's finish of a found
+// record may wait, in all, for connection permits.
+type permitRetryBounded interface {
+	PermitRetryBudget() time.Duration
+}
+
+// permitRetryBudget is s's PermitRetryBudget, or 0, no retry, for a store that has none.
+func permitRetryBudget(s any) time.Duration {
+	if b, ok := s.(permitRetryBounded); ok {
+		return max(b.PermitRetryBudget(), 0)
+	}
+
+	return 0
 }
 
 // rollbackBound is the store's SpendRollbackTimeout, or defaultSequentialRollbackTimeout when the store

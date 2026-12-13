@@ -374,6 +374,15 @@ type Store struct {
 	// nil outside tests. ReverseMissing stops there when it answers true.
 	reverseAfterProbe func(txid chainhash.Hash) bool
 
+	// permitRefused is a test-only hook that refuses the next attempt of a call permitRetry wraps as
+	// the client does when no connection permit comes, without sending it, when it answers true; nil
+	// outside tests.
+	permitRefused func() bool
+
+	// permitRetryBudgetOverride, when positive, is PermitRetryBudget in place of the batch policy's
+	// permit wait; zero outside tests.
+	permitRetryBudgetOverride time.Duration
+
 	// lockPutFn is a test-only override for the creation lock's s.client.PutBins; nil means use the real client.
 	lockPutFn func(*aerospike.WritePolicy, *aerospike.Key, ...*aerospike.Bin) aerospike.Error
 

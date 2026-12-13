@@ -999,3 +999,41 @@ func TestSequentialSpendAndCreateAdoptsTheFirstInputsLanePosition(t *testing.T) 
 		require.NoError(t, FollowRecordLanePosition(context.Background(), l, []*Spend{held(other)}, lane.None), "no record position, nothing to follow")
 	})
 }
+
+// budgetStore is a store with a connection-permit retry budget.
+type budgetStore struct {
+	MockUtxostore
+	budget time.Duration
+}
+
+func (s *budgetStore) PermitRetryBudget() time.Duration { return s.budget }
+
+// A settle or a release the validator runs under its transaction's lock retries a call the client
+// refused for a connection permit only within the store's budget, found through a decorator.
+func TestWithPermitRetryBudget(t *testing.T) {
+	cases := []struct {
+		name  string
+		store Store
+		want  time.Duration
+	}{
+		{name: "a store with a budget", store: &budgetStore{budget: 30 * time.Second}, want: 30 * time.Second},
+		{name: "a decorator over a store with a budget", store: &unwrappingStore{inner: &budgetStore{budget: 30 * time.Second}}, want: 30 * time.Second},
+		{name: "a store with none retries nothing", store: &MockUtxostore{}, want: 0},
+		{name: "a negative budget retries nothing", store: &budgetStore{budget: -time.Second}, want: 0},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			before := time.Now()
+			until, ok := PermitRetryUntil(WithPermitRetryBudget(context.Background(), tc.store))
+			after := time.Now()
+
+			require.True(t, ok)
+			require.False(t, until.Before(before.Add(tc.want)))
+			require.False(t, until.After(after.Add(tc.want)))
+		})
+	}
+
+	_, ok := PermitRetryUntil(context.Background())
+	require.False(t, ok, "a context nobody bounded carries no bound")
+}

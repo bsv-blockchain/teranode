@@ -666,22 +666,29 @@ func (c *Client) acquirePermit(policy any) aerospike.Error {
 		return nil
 	}
 
-	// Calculate semaphore timeout as a fraction of total timeout
-	// This ensures total operation time (semaphore wait + actual operation) stays within bounds
-	semaphoreTimeout := time.Duration(float64(totalTimeout) * semaphoreTimeoutFraction)
-	if semaphoreTimeout < minSemaphoreTimeout {
-		semaphoreTimeout = minSemaphoreTimeout
-	}
-
-	timer := time.NewTimer(semaphoreTimeout)
+	// The semaphore wait is a fraction of the total timeout, so the wait and the operation together
+	// stay within bounds.
+	timer := time.NewTimer(PermitWait(totalTimeout))
 	defer timer.Stop()
 
 	select {
 	case c.connSemaphore <- struct{}{}:
 		return nil
 	case <-timer.C:
-		return newPermitTimeoutError()
+		return NewPermitTimeoutError()
 	}
+}
+
+// PermitWait is how long a call whose policy has a TotalTimeout of totalTimeout waits for a
+// connection permit before it is refused with a PermitTimeoutError: semaphoreTimeoutFraction of it,
+// and at least minSemaphoreTimeout. A totalTimeout of 0 or less waits until a permit frees, and
+// PermitWait answers 0 for it.
+func PermitWait(totalTimeout time.Duration) time.Duration {
+	if totalTimeout <= 0 {
+		return 0
+	}
+
+	return max(time.Duration(float64(totalTimeout)*semaphoreTimeoutFraction), minSemaphoreTimeout)
 }
 
 // PermitTimeoutError is the error a wrapper method returns when it waited too
@@ -694,7 +701,8 @@ type PermitTimeoutError struct {
 	*aerospike.AerospikeError
 }
 
-func newPermitTimeoutError() *PermitTimeoutError {
+// NewPermitTimeoutError is the error a wrapper method returns when no connection permit came in time.
+func NewPermitTimeoutError() *PermitTimeoutError {
 	return &PermitTimeoutError{AerospikeError: &aerospike.AerospikeError{ResultCode: types.TIMEOUT}}
 }
 

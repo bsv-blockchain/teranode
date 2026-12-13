@@ -3785,3 +3785,131 @@ func conflictingBin(t *testing.T, client *uaerospike.Client, store *teranode_aer
 
 	return conflicting
 }
+
+// refuseFirstPermits makes the store's recovery calls meet n connection-permit refusals, as in a
+// permit storm, from when arm runs; n < 0 refuses every attempt.
+func refuseFirstPermits(store *teranode_aerospike.Store, n int64) (arm func(), refused *atomic.Int64) {
+	var armed atomic.Bool
+
+	refused = &atomic.Int64{}
+
+	store.SetPermitRefusedForTest(func() bool {
+		if !armed.Load() || (n >= 0 && refused.Load() >= n) {
+			return false
+		}
+
+		refused.Add(1)
+
+		return true
+	})
+
+	return func() { armed.Store(true) }, refused
+}
+
+// TestNettedListWritePermitRefusals pins that a recovery call the client refused for a connection
+// permit, which sent nothing, is sent again within its bound: the relay's finish of a found record and
+// a list's probe for a release end as they would with no refusal, and fail as before past the bound.
+func TestNettedListWritePermitRefusals(t *testing.T) {
+	t.Run("relay", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			refusals int64
+			wantErr  string
+		}{
+			{name: "a finish refused for a permit a few times finishes the found record", refusals: 3},
+			{name: "a finish refused past the budget fails as before", refusals: -1, wantErr: "could not be finished, and checking for its release"},
+		}
+
+		for n, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				client, store := newNettedStore(t)
+				ctx := context.Background()
+
+				const height = 1500
+
+				x := nettedOutside(t, 0x7e100100+uint32(n)*0x10)
+				_, _, err := store.SpendAndCreate(ctx, x, height-1, utxostore.WithCreateOnly())
+				require.NoError(t, err)
+
+				tx := nettedSpendOutput(t, x, 0)
+				tx.LockTime = 0x7e100101 + uint32(n)*0x10
+
+				_, err = store.CreateUnfinished(ctx, tx, height)
+				require.NoError(t, err)
+
+				// Far below the 120 s rollback bound the finish runs under, so the test shows the
+				// relay stops at the budget and not at that bound.
+				store.SetPermitRetryBudgetForTest(300 * time.Millisecond)
+
+				arm, refused := refuseFirstPermits(store, tc.refusals)
+				arm()
+
+				start := time.Now()
+				_, spends, err := store.SpendAndCreate(ctx, tx, height, utxostore.WithIgnoreLocked(true))
+				elapsed := time.Since(start)
+
+				require.Positive(t, refused.Load())
+				require.NotEmpty(t, spends, "the relay's spends stay with the record")
+				requireSpender(t, store, x, 0, tx, 0)
+
+				if tc.wantErr == "" {
+					require.True(t, errors.Is(err, errors.ErrTxExists), "main's answer for a transaction it already has: %v", err)
+					require.False(t, readRaw(t, client, store, tx.TxIDChainHash()).Creating, "the record is finished")
+
+					return
+				}
+
+				require.ErrorContains(t, err, tc.wantErr)
+				require.True(t, readRaw(t, client, store, tx.TxIDChainHash()).Creating, "the record is left for its next write")
+				require.Less(t, elapsed, 10*time.Second, "the relay waits for permits only within its budget")
+			})
+		}
+	})
+
+	t.Run("list", func(t *testing.T) {
+		cases := []struct {
+			name          string
+			seed          byte
+			refusals      int64
+			wantUnchecked bool
+		}{
+			{name: "a probe refused for a permit a few times checks the transaction", seed: 0x4c, refusals: 3},
+			{name: "a probe refused past the call's bound reports it unchecked as before", seed: 0x4d, refusals: -1, wantUnchecked: true},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				client, store := newNettedStore(t)
+				ctx := context.Background()
+
+				const height = 1600
+
+				w := tests.BuildMultiWorkload(t, tc.seed, 4, 3)
+				w.StoreRoots(t, store, height-1)
+
+				arm, refused := refuseFirstPermits(store, tc.refusals)
+
+				rec := newNettedRecorder(store)
+				rec.failSpend = w.Txs[3].TxIDChainHash()
+				rec.beforeReverse = func(context.Context, chainhash.Hash) { arm() }
+
+				widths := utxostore.UniformSpendAndCreateMultiWidths(64)
+				widths.CallBound = 2 * time.Second
+
+				results, err := utxostore.DefaultSpendAndCreateMulti(ctx, rec, widths, w.Txs, height, utxostore.WithIgnoreLocked(true))
+				require.NoError(t, err)
+				require.Positive(t, refused.Load(), "the probe met the refusals")
+				require.Equal(t, utxostore.MultiTxFailed, results[3].Status)
+				require.True(t, readRaw(t, client, store, w.Txs[3].TxIDChainHash()).Creating)
+
+				if tc.wantUnchecked {
+					require.Contains(t, rec.unchecked, *w.Txs[3].TxIDChainHash())
+
+					return
+				}
+
+				require.Empty(t, rec.unchecked, "every probe ran")
+			})
+		}
+	})
+}

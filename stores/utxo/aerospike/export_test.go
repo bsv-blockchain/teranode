@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/go-bt/v2"
@@ -162,6 +163,18 @@ func (s *Store) SetGiveBackBeforeRetryForTest(f func()) {
 // check on an outpoint-only spend and its undo, as New finds at start-up.
 func (s *Store) SetOutpointOnlyForTest(ready bool) {
 	s.outpointOnly.Store(ready)
+}
+
+// SetPermitRefusedForTest installs the hook that refuses an attempt of a call the store sends again
+// after a connection-permit refusal, as the client refuses it, when it answers true, and clears it
+// when given nil.
+func (s *Store) SetPermitRefusedForTest(f func() bool) {
+	s.permitRefused = f
+}
+
+// SetPermitRetryBudgetForTest sets PermitRetryBudget; zero takes it from the batch policy again.
+func (s *Store) SetPermitRetryBudgetForTest(d time.Duration) {
+	s.permitRetryBudgetOverride = d
 }
 
 // SetReverseAfterProbeForTest installs the hook ReverseMissing runs after its probe found no record,
