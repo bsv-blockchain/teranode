@@ -303,9 +303,9 @@ func capacityOps(cfg capacityConfig) []capacityOp {
 		{
 			name:      "spend",
 			about:     "Spend of one output (SpendAndCreate with WithSpendOnly), one database transaction per call; pool = workers",
-			steps:     []int{64, 128, 256, 512, 1024},
+			steps:     []int{128, 256, 512, 1024},
 			perCall:   1,
-			guessRate: 1000,
+			guessRate: 500,
 			tune:      capacitySingleTune,
 			source:    capacityChildSource(false),
 		},
