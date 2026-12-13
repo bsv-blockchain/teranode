@@ -306,7 +306,7 @@ func boundTimeouts(ctx context.Context, policy *aerospike.BasePolicy) {
 }
 
 // PermitRetryBudget is how long one combined SpendAndCreate's finish of a found record, and the probe
-// after it, may go on sending again the calls the client refused for a connection permit
+// after it, may go on starting repeats of the calls the client refused for a connection permit
 // (utxo.WithPermitRetryUntil): the permit wait of one batch call under the configured batch policy
 // (uaerospike.PermitWait), which that call's own spend and create could each already take.
 func (s *Store) PermitRetryBudget() time.Duration {
@@ -326,9 +326,10 @@ const (
 // permitRetryErr runs send, and runs it again while the client refuses it for a connection permit
 // (uaerospike.PermitTimeoutError), which sends nothing. No repeat starts after ctx's deadline, or
 // after the bound utxo.WithPermitRetryUntil put on ctx when that comes first; the last refusal is
-// answered then. The first attempt always runs and waits for its permit as the call did before, so the
-// bound limits only the repeats. A ctx with neither runs send once. send builds its policy itself, so each attempt's
-// timeouts are cut to what is left when it starts.
+// answered then. The first attempt always runs. Each attempt waits for its permit under its own
+// policy, so the bound limits when a repeat starts, not how long it waits. A ctx with neither runs send
+// once. send builds its policy itself, so each attempt's timeouts are cut to what is left when it
+// starts.
 func (s *Store) permitRetryErr(ctx context.Context, send func() error) error {
 	until, bounded := ctx.Deadline()
 	if bound, ok := utxo.PermitRetryUntil(ctx); ok && (!bounded || bound.Before(until)) {

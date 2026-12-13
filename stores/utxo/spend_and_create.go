@@ -486,8 +486,9 @@ func finishFoundRecord(ctx context.Context, s SequentialStore, tx *bt.Tx, blockH
 	// A call the client refused for a connection permit sent nothing, so the store may send it again
 	// (WithPermitRetryUntil). The finish and the probe after it share one budget for those repeats: the
 	// permit wait of one of the store's own batch calls, which the spend and the create of this call
-	// could each already take. Each call's first send still waits for its permit as before, so the
-	// repeats add at most that budget to the time the relay's validator holds its transaction's lock.
+	// could each already take. The budget limits when a repeat may start; each send, the first and the
+	// last repeat included, waits for its permit under its own policy, so a repeat started just before
+	// the budget ends can wait one more permit wait past it.
 	permitUntil := time.Now().Add(permitRetryBudget(s))
 
 	finishCtx, cancel := context.WithTimeout(WithPermitRetryUntil(context.WithoutCancel(ctx), permitUntil), rollbackBound(s))
@@ -617,9 +618,9 @@ func PermitRetryUntil(ctx context.Context) (time.Time, bool) {
 
 // WithPermitRetryBudget is WithPermitRetryUntil at s's PermitRetryBudget from now, found through any
 // wrapper (As). A caller that holds a transaction's lock for its call, as the validator does for a
-// settle or a release, then spends at most that budget sending again calls refused for a connection
-// permit; each call's first send waits for its permit as before. A store with no budget sends nothing
-// again.
+// settle or a release, then starts no repeat of a call refused for a connection permit once that
+// budget has passed. Each send waits for its permit under its own policy, so the last repeat can wait
+// one permit wait past the budget. A store with no budget sends nothing again.
 func WithPermitRetryBudget(ctx context.Context, s Store) context.Context {
 	var budget time.Duration
 
