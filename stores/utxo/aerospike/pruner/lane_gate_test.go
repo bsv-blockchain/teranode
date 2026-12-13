@@ -675,14 +675,21 @@ func TestLaneGateKeepsEverythingWithoutAReader(t *testing.T) {
 func gateOnAerospike(t *testing.T) (*Service, *uaerospike.Client, func(name string, num uint32, bins aerospike.BinMap) *aerospike.Key) {
 	t.Helper()
 
+	return gateOnAerospikeAt(t, settings.LaneMigrationRows)
+}
+
+// gateOnAerospikeAt is gateOnAerospike at the lane migration step.
+func gateOnAerospikeAt(t *testing.T, step settings.LaneMigration) (*Service, *uaerospike.Client, func(name string, num uint32, bins aerospike.BinMap) *aerospike.Key) {
+	t.Helper()
+
 	tSettings := createTestSettings()
-	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationRows
+	tSettings.UtxoStore.LaneMigration = step
 	tSettings.GlobalBlockHeightRetention = 288
 	tSettings.Pruner.UTXOPartitionQueries = 1
 	tSettings.Pruner.UTXOChunkSize = 1
 
 	service, client, _ := startPrunerService(t, tSettings)
-	require.True(t, service.laneGate, "rows gates the delete on the lane rule")
+	require.True(t, service.laneGate, "rows and lanes gate the delete on the lane rule")
 
 	installLaneIndex(t, laneIndexForTests(t))
 
@@ -772,6 +779,41 @@ func TestLaneGatePrunesOnAerospike(t *testing.T) {
 	n, err := service.Prune(ctx, 5, "<test-hash>")
 	require.NoError(t, err)
 	require.Zero(t, n)
+}
+
+// A pass at lanes, where every record keeps its create's unminedSince and no block IDs: a settled
+// record and a settled paged parent with its page go, and an unmined parent stays, pushed back.
+func TestLaneGatePrunesUnmarkedRecordsOnAerospikeAtLanes(t *testing.T) {
+	service, client, put := gateOnAerospikeAt(t, settings.LaneMigrationLanes)
+
+	signed := func(p uint64) int { return int(lane.ToSigned(p)) }
+
+	lanePos, slots, spent := fields.LanePosition.String(), fields.SpendingLanePositions.String(), fields.SpentUtxos.String()
+	totalExtra, unmined := fields.TotalExtraRecs.String(), fields.UnminedSince.String()
+
+	settled := put("settled", 0, aerospike.BinMap{totalExtra: 0, unmined: 3, lanePos: signed(laneSettledParent), spent: 1, slots: slotPositions(laneSettled)})
+	pagedMaster := put("settled paged", 0, aerospike.BinMap{totalExtra: 1, unmined: 3, lanePos: signed(laneSettledParent), spent: 1, slots: slotPositions(laneSettled)})
+	page := put("settled paged", 1, aerospike.BinMap{spent: 1, slots: slotPositions(laneSettled)})
+	kept := put("unmined parent", 0, aerospike.BinMap{totalExtra: 0, unmined: 3, lanePos: signed(laneUnminedParent), spent: 1, slots: slotPositions(laneSettled)})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	_, err := service.Prune(ctx, 5, "<test-hash>")
+	require.NoError(t, err)
+
+	for name, key := range map[string]*aerospike.Key{"settled": settled, "paged master": pagedMaster, "its page": page} {
+		exists, eerr := client.Exists(nil, key)
+		require.NoError(t, eerr)
+		require.False(t, exists, name)
+	}
+
+	exists, err := client.Exists(nil, kept)
+	require.NoError(t, err)
+	require.True(t, exists)
+
+	dah, _ := dahOf(t, client, kept)
+	require.Equal(t, 5+288, dah, "the unmined parent is pushed back, not cleared")
 }
 
 // A push-back applies only while the master's height is due and its version unchanged, so a store
