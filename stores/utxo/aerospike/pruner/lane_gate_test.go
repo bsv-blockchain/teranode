@@ -104,13 +104,21 @@ func (g *gateRecorder) batchOperate(_ *aerospike.BatchPolicy, records []aerospik
 func gateTestService(t *testing.T) (*Service, *gateRecorder) {
 	t.Helper()
 
+	return gateTestServiceAt(t, settings.LaneMigrationRows)
+}
+
+// gateTestServiceAt is gateTestService at step, rows or lanes.
+func gateTestServiceAt(t *testing.T, step settings.LaneMigration) (*Service, *gateRecorder) {
+	t.Helper()
+
 	svc := newTestService(t)
 	svc.settings.Pruner.SkipDeletions = false
-	svc.settings.UtxoStore.LaneMigration = settings.LaneMigrationRows
+	svc.settings.UtxoStore.LaneMigration = step
 	svc.fieldConflicting = fields.Conflicting.String()
 	svc.laneRetention = 288
 	svc.blockHeightRetention = 288
-	svc.laneGate = true
+	svc.laneGate = gatesOnLaneRule(step)
+	svc.unminedSinceStale = stopsMinedWrite(step)
 
 	rec := &gateRecorder{deleted: map[string]bool{}, written: map[string]bool{}, pages: map[string]aerospike.BinMap{}}
 	svc.batchOperateFn = rec.batchOperate
@@ -173,8 +181,8 @@ func lanePushbacks(t *testing.T, reason, outcome string) float64 {
 	return laneMetric(t, "teranode_lane_pruner_pushbacks_total", map[string]string{"store": lanereader.PruneStoreAerospike, "reason": reason, "outcome": outcome})
 }
 
-// At rows a record today deletes goes only when the lane rule deletes it too or it is a conflict
-// loser; a keep moves its delete height back, a passing cannot-judge reason writes nothing.
+// At rows and lanes a record today deletes goes only when the lane rule deletes it too or it is a
+// conflict loser; a keep moves its delete height back, a passing cannot-judge reason writes nothing.
 func TestLaneGateDecidesEachRecordTodayDeletes(t *testing.T) {
 	signed := func(p uint64) int { return int(lane.ToSigned(p)) }
 
@@ -209,9 +217,12 @@ func TestLaneGateDecidesEachRecordTodayDeletes(t *testing.T) {
 		failPageWrite bool
 		// dryRun sets pruner_skipDeletions; cancel cancels the pass's context before the push-back.
 		dryRun, cancel bool
-		lanes          string
-		reason         string
-		fate           string
+		// step is the migration step, rows when empty. At lanes every record keeps its create's
+		// unminedSince, which the lane rule alone judges.
+		step   settings.LaneMigration
+		lanes  string
+		reason string
+		fate   string
 	}{
 		{name: "settled", bins: spentBy(laneSettled), lanes: lanereader.PruneDelete, reason: lanereader.ReasonSettled, fate: fateDelete},
 		{name: "zero-output parent mined deep", bins: aerospike.BinMap{totalExtra: 0, lanePos: signed(laneSettledParent), spent: 0},
@@ -264,6 +275,15 @@ func TestLaneGateDecidesEachRecordTodayDeletes(t *testing.T) {
 		}, bins: spentBy(backfillSentinel), lanes: lanereader.PruneDelete, reason: lanereader.ReasonSettled, fate: fateDelete},
 		{name: "lane 255 position 1 without its genesis row", bins: spentBy(backfillSentinel),
 			lanes: lanereader.PruneCannotJudge, reason: lanereader.ReasonNotLoaded, fate: fateRetry},
+		{name: "settled parent still marked unmined, at lanes", step: settings.LaneMigrationLanes,
+			bins:  aerospike.BinMap{totalExtra: 0, unmined: 3, lanePos: signed(laneSettledParent), spent: 1, slots: slotPositions(laneSettled)},
+			lanes: lanereader.PruneDelete, reason: lanereader.ReasonSettled, fate: fateDelete},
+		{name: "unmined parent marked unmined, at lanes", step: settings.LaneMigrationLanes,
+			bins:  aerospike.BinMap{totalExtra: 0, unmined: 3, lanePos: signed(laneUnminedParent), spent: 1, slots: slotPositions(laneSettled)},
+			lanes: lanereader.PruneKeep, reason: lanereader.ReasonParentUnmined, fate: fatePush},
+		{name: "settled parent, unmined spender, marked unmined, at lanes", step: settings.LaneMigrationLanes,
+			bins:  aerospike.BinMap{totalExtra: 0, unmined: 3, lanePos: signed(laneSettledParent), spent: 1, slots: slotPositions(laneUnmined)},
+			lanes: lanereader.PruneKeep, reason: lanereader.ReasonSpenderUnmined, fate: fatePush},
 	}
 
 	for _, c := range cases {
@@ -280,7 +300,12 @@ func TestLaneGateDecidesEachRecordTodayDeletes(t *testing.T) {
 				height = 300
 			}
 
-			svc, rec := gateTestService(t)
+			step := c.step
+			if step == "" {
+				step = settings.LaneMigrationRows
+			}
+
+			svc, rec := gateTestServiceAt(t, step)
 			rec.failPages = c.failPages
 
 			parent := gateRecord(t, svc, c.name, 0, c.bins)
@@ -332,6 +357,10 @@ func TestLaneGateDecidesEachRecordTodayDeletes(t *testing.T) {
 				require.False(t, deleted)
 				require.True(t, written, "the delete height moves back")
 				require.Equal(t, pushed+1, lanePushbacks(t, c.reason, lanereader.PushbackPushed))
+
+				if page == nil {
+					require.Equal(t, []string{string(parent.Record.Key.Digest())}, rec.writes, "the push-back alone, no unmined clear")
+				}
 
 				if page != nil {
 					require.False(t, rec.deleted[string(page.Digest())])

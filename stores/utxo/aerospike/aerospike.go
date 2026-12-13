@@ -1759,7 +1759,7 @@ func (s *Store) ProcessExpiredPreservations(ctx context.Context, currentHeight u
 		ops = append(ops, aerospike.PutOp(aerospike.NewBin(fields.PreserveUntil.String(), nil)))
 
 		if blockHeightRetention > 0 {
-			ops = append(ops, s.buildDeleteAtHeightOps(currentHeight, blockHeightRetention, false)...)
+			ops = append(ops, s.buildDeleteAtHeightOps(currentHeight, blockHeightRetention, false, s.lanesDAH())...)
 			ops = append(ops, aerospike.GetBinOp(fields.DeleteAtHeight.String()))
 		}
 

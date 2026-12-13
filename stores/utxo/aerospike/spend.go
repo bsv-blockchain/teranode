@@ -189,9 +189,11 @@ func (s *Store) IncrementSpentRecordsMulti(ctx context.Context, txids []*chainha
 		}
 
 		batchRecords = append(batchRecords, s.teranodeBatchRecord(batchUDFPolicy, LuaPackage, key, subOpIncrementSpentExtraRec, "incrementSpentExtraRecs",
-			increment,
-			int(s.effectiveBlockHeight(blockHeight)),
-			s.settings.GetUtxoStoreSpentDeleteRetention(),
+			s.withLanesDAH(
+				increment,
+				int(s.effectiveBlockHeight(blockHeight)),
+				s.settings.GetUtxoStoreSpentDeleteRetention(),
+			)...,
 		))
 	}
 
@@ -1695,6 +1697,10 @@ func (s *Store) createBatchRecords(batchesByKey map[keyIgnoreLocked][]aerospike.
 			s.settings.GetUtxoStoreSpentDeleteRetention(),
 		}
 
+		if s.lanesDAH() {
+			args = append(args, true)
+		}
+
 		// Outpoint-only spends go native only once the dispatcher proved it skips the hash
 		// comparison for them; otherwise teranode.lua, which always does, takes them.
 		if batchKey.outpointOnly && !s.nativeOutpointOnly.Load() {
@@ -2553,9 +2559,11 @@ func (s *Store) sendIncrementBatch(batch []*batchIncrement) {
 		}
 
 		batchRecords[i] = s.teranodeBatchRecord(batchUDFPolicy, LuaPackage, aeroKey, subOpIncrementSpentExtraRec, "incrementSpentExtraRecs",
-			item.increment,
-			int(s.effectiveBlockHeight(item.blockHeight)),
-			s.settings.GetUtxoStoreSpentDeleteRetention(),
+			s.withLanesDAH(
+				item.increment,
+				int(s.effectiveBlockHeight(item.blockHeight)),
+				s.settings.GetUtxoStoreSpentDeleteRetention(),
+			)...,
 		)
 	}
 

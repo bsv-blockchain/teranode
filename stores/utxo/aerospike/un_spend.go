@@ -246,6 +246,15 @@ func (s *Store) unspendLua(ctx context.Context, spend *utxo.Spend) error {
 		args = append(args, true)
 	}
 
+	// At lanes the trailing lanesDAH follows skipUtxoHash, so skipUtxoHash is sent either way.
+	if s.lanesDAH() {
+		if !spend.OutpointOnly {
+			args = append(args, false)
+		}
+
+		args = append(args, true)
+	}
+
 	ret, aErr := s.executeTeranodeOp(policy, key, subOpUnspend, "unspend", args...)
 	if aErr != nil {
 		if e, ok := aErr.(*aerospike.AerospikeError); ok {

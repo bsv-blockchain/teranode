@@ -193,6 +193,10 @@ type Service struct {
 	// pass's wait for the lane index's tip (waitLaneIndex).
 	laneGate           bool
 	laneIndexWaitUntil atomic.Pointer[time.Time]
+	// unminedSinceStale is set at utxostore_laneMigration lanes, where nothing clears a record's
+	// unminedSince, so the bin no longer says a record is unmined: dropUnminedRecords protects nothing
+	// on it, clearUnminedDAH clears nothing, and the lane gate alone keeps an unmined record.
+	unminedSinceStale bool
 }
 
 // externalFileInfo holds information about external files to delete
@@ -303,6 +307,7 @@ func NewService(settings *settings.Settings, opts Options) (*Service, error) {
 		blockHeightRetention:           settings.GetUtxoStoreBlockHeightRetention(),
 		laneRetention:                  settings.GlobalBlockHeightRetention,
 		laneGate:                       gatesOnLaneRule(settings.UtxoStore.LaneMigration),
+		unminedSinceStale:              stopsMinedWrite(settings.UtxoStore.LaneMigration),
 		defensiveEnabled:               settings.Pruner.UTXODefensiveEnabled,
 		clearParentRefs:                opts.ClearParentRefs,
 		moveOwedSlots:                  opts.MoveOwedSlots,
@@ -1200,8 +1205,16 @@ func (s *Service) readMasters(keys []*aerospike.Key) ([]masterRead, error) {
 // With followMaster, at utxostore_laneMigration rows and lanes, a page whose master exists is dropped
 // too, with no write and not counted: it goes only with its master's delete, which takes its pages by
 // key, so a master the lane rule keeps never loses a page.
+//
+// At lanes (unminedSinceStale) every record keeps the unminedSince its create wrote, so nothing is
+// protected on it and nothing returned for clearUnminedDAH: the lane gate keeps an unmined record
+// and pushes its delete height back, where a clear here would erase the height its last spend set.
 func (s *Service) dropUnminedRecords(chunk []*aerospike.Result, followMaster bool) ([]*aerospike.Result, int, []*dahClear) {
 	isProtected := func(bins aerospike.BinMap) bool {
+		if s.unminedSinceStale {
+			return false
+		}
+
 		if v, ok := bins[s.fieldUnminedSince]; !ok || v == nil {
 			return false
 		}

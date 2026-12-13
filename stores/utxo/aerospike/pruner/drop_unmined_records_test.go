@@ -154,4 +154,23 @@ func TestDropUnminedRecords_Clears(t *testing.T) {
 		require.Zero(t, dropped)
 		require.Empty(t, clears)
 	})
+
+	// At lanes every record keeps its create's unminedSince: the lane gate judges it, nothing clears it.
+	t.Run("at lanes an unmined master is neither protected nor cleared, and its page follows it", func(t *testing.T) {
+		svc.unminedSinceStale = true
+		svc.readMastersFn = func(keys []*aerospike.Key) ([]masterRead, error) {
+			return []masterRead{{record: &aerospike.Record{Bins: aerospike.BinMap{svc.fieldUnminedSince: 7}}}}, nil
+		}
+
+		defer func() {
+			svc.unminedSinceStale = false
+			svc.readMastersFn = nil
+		}()
+
+		master := record(0, aerospike.BinMap{svc.fieldUnminedSince: 7, svc.fieldTotalExtraRecs: 1})
+		kept, dropped, clears := svc.dropUnminedRecords([]*aerospike.Result{master, record(1, aerospike.BinMap{})}, true)
+		require.Equal(t, []*aerospike.Result{master}, kept, "the master goes to the lane gate, its page with it")
+		require.Zero(t, dropped)
+		require.Empty(t, clears)
+	})
 }
