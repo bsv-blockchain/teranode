@@ -728,7 +728,29 @@ func TestRunLaneConversionCountOnly(t *testing.T) {
 
 	out, err = c.run(c.chain, uncounted, "uncounted", false)
 	require.ErrorContains(t, err, "assigns positions 2 to 5", out)
+	require.ErrorContains(t, err, "remove the manifest before running again")
 	require.Empty(t, c.segments())
+
+	// A block whose mined step has not finished stops a count even with its rows written: its
+	// transactions may name no block yet.
+	_, unfinished := c.storeBlock(false, true)
+	c.addRows(unfinished, 7)
+
+	withUnfinished := func(ctx context.Context, chain *audit.Chain, numbering *backfill.SourceIndex) (*audit.Tally, error) {
+		tally, err := scan(ctx, chain, numbering)
+		if tally != nil {
+			tally.Add(audit.Record{Kind: "test", Own: lane.Pack(3, 7), BlockIDs: []uint32{unfinished}, Parents: audit.ParentsPresent})
+		}
+
+		return tally, err
+	}
+
+	out, err = c.runWith(c.chain, withUnfinished, laneConversionOptions{manifest: filepath.Join(c.dir, "unfinished"), countOnly: true})
+	require.ErrorContains(t, err, "1 main-chain blocks have no mined_set", out)
+	require.NotContains(t, out, "gap: "+string(audit.BlocksGap), "the block has rows, so it is no gap")
+
+	_, err = os.Stat(filepath.Join(c.dir, "unfinished"))
+	require.True(t, os.IsNotExist(err), "no manifest written")
 
 	// The work directories are removed.
 	entries, err := os.ReadDir(c.dir)

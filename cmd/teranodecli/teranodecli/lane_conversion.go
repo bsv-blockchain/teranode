@@ -73,9 +73,9 @@ new --manifest path.
 --count-only writes the manifest of the numbering when the scan finds no fault and no read fails,
 gaps or not, prints how many positions it assigns in how many blocks and lists the gaps, and records
 no segment and no position. A fault or a failed read stops it before the manifest, as it stops a run
-without it, and so does a main-chain block whose mined step has not run, whose transactions it would
-count in the suffix. Run it again with the same --manifest after a failure: it continues the manifest, and
-refuses one that the frozen store no longer gives. A store synced at shadow gets the manifest of an empty segment.
+without it, and so does a main-chain block without mined_set: its mined step has not finished, so
+its transactions could be counted in the suffix. Run it again with the same --manifest after a
+failure: it continues the manifest, and refuses one that the frozen store no longer gives. A store synced at shadow gets the manifest of an empty segment.
 
 The scan builds its numbering index, and a run that numbers a manifest from it also builds the set
 of placed transactions, in a new directory under --work-dir (default: the directory of --manifest,
@@ -609,10 +609,11 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 		return errors.NewProcessingError("%s is incomplete: %d reads failed, one of them: %s; nothing was recorded, so run it again", laneConversionCommand, incomplete, tally.ReadFailure)
 	}
 
-	// A block whose mined step has not run names none of its transactions, so a count would put
-	// them in the suffix.
-	if n := tally.Counts[audit.BlocksGap]; opts.countOnly && n > 0 {
-		return errors.NewProcessingError("%d main-chain blocks have no rows because their mined step has not run, so their transactions would be counted in the suffix; nothing was recorded", n)
+	// A main-chain block without mined_set has not finished its mined step, so its transactions may
+	// name no block and a count would put them in the suffix: with rows or without, and on a store
+	// with no rows at all.
+	if n := unfinishedBlocks(chain); opts.countOnly && n > 0 {
+		return errors.NewProcessingError("%d main-chain blocks have no mined_set because their mined step has not run, so their transactions would be counted in the suffix; start teranode so the mined step runs, stop it, and run again; nothing was recorded", n)
 	}
 
 	if opts.countOnly {
@@ -632,7 +633,7 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 	}
 
 	if seg.Last >= seg.First {
-		return errors.NewProcessingError("manifest %s assigns positions %d to %d; this build writes no positions, so it records only a segment that assigns nothing", opts.manifest, seg.First, seg.Last)
+		return errors.NewProcessingError("manifest %s assigns positions %d to %d; this build writes no positions, so it records only a segment that assigns nothing; remove the manifest before running again", opts.manifest, seg.First, seg.Last)
 	}
 
 	if err = src.InsertLaneConversionSegment(ctx, seg); err != nil {
@@ -658,6 +659,19 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 
 // countLaneConversion writes the numbering's manifest, unless the run is a dry run, prints what it
 // assigns, and records no segment and no position.
+// unfinishedBlocks counts the walked main-chain blocks without mined_set.
+func unfinishedBlocks(chain *audit.Chain) int {
+	n := 0
+
+	for _, b := range chain.Blocks {
+		if !b.MinedSet {
+			n++
+		}
+	}
+
+	return n
+}
+
 func countLaneConversion(ctx context.Context, tally *audit.Tally, plan segmentPlan, index *backfill.SourceIndex, chain *audit.Chain, work string, opts laneConversionOptions, out io.Writer) error {
 	inBlocks, inSuffix := tally.Counts[audit.NumberInBlock], tally.Counts[audit.NumberInSuffix]
 

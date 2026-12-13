@@ -461,7 +461,7 @@ func TestAuditLaneCoverageNumbersTheStore(t *testing.T) {
 	// Block 11 at height 100, 12 at 101 and 13 at 102 are the main chain; 99 is off it.
 	paged, second, third, seeded, unmined, offMain := chainhash.Hash{0x10}, chainhash.Hash{0x20}, chainhash.Hash{0x30}, chainhash.Hash{0x40}, chainhash.Hash{0x50}, chainhash.Hash{0x60}
 	positioned, coinbase, coinbaseNoPosition, unreadable := chainhash.Hash{0x70}, chainhash.Hash{0x80}, chainhash.Hash{0x90}, chainhash.Hash{0xA0}
-	numbered, outside, slotted := chainhash.Hash{0xB0}, chainhash.Hash{0xC0}, chainhash.Hash{0xD0}
+	numbered, outside, slotted, rewound := chainhash.Hash{0xB0}, chainhash.Hash{0xC0}, chainhash.Hash{0xD0}, chainhash.Hash{0x71}
 
 	// The paged parent's spender was pruned: its slot is spent and holds no position. Its page is
 	// not numbered again.
@@ -473,6 +473,7 @@ func TestAuditLaneCoverageNumbersTheStore(t *testing.T) {
 	record(unmined, false, lane.None, nil, nil, nil, nil)
 	record(offMain, false, lane.None, list(99), list(100), list(0), nil)
 	record(positioned, false, lane.Pack(3, 5), list(11), list(100), list(0), nil)
+	record(rewound, false, lane.Pack(3, 9), list(11), list(100, 101), list(0, 0), nil) // a rewind trimmed only its block IDs
 	// The two 2010 coinbases: each is in two blocks; one holds its position at the second.
 	record(coinbase, true, lane.CoinbasePosition(13), list(11, 13), list(100, 102), list(0, 0), nil)
 	record(coinbaseNoPosition, true, lane.None, list(12, 13), list(101, 102), list(0, 0), nil)

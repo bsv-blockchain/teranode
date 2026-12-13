@@ -495,9 +495,9 @@ that fails part way continues from what it recorded when run again.
 
 The same scan also numbers the store: each transaction without a lane position, other than a
 coinbase, is given a lane 255 position. `--count-only` writes that numbering to the assignment
-manifest when the scan finds no fault and no read fails, gaps or not, except a main-chain block
-whose mined step has not run: it would count that block's transactions in the suffix. It records no segment and
-writes no position, though opening the blockchain store can still make its normal startup writes
+manifest when the scan finds no fault and no read fails, gaps or not. It refuses while a
+main-chain block's mined step is unfinished (`mined_set` false), since it would count that block's
+transactions in the suffix. It records no segment and writes no position, though opening the blockchain store can still make its normal startup writes
 (`--help` lists them). A run without it that finds transactions to number lists them as gaps and
 writes no manifest.
 

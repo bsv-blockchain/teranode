@@ -364,17 +364,23 @@ func auditLaneRecord(r *laneAuditReader, rec *aerospike.Record, tally *audit.Tal
 
 // numberingCopies is a master record as numbering reads it: the record itself, unmined, or once
 // for each block its block, height and subtree-index bins name, which line up entry for entry. It
-// returns false when they do not.
+// returns false when they do not, unless the record holds a position or is a coinbase.
 func numberingCopies(coinbase bool, own uint64, bins aerospike.BinMap) ([]backfill.Copy, bool) {
 	ids, idsOK := binUint32s(bins[fields.BlockIDs.String()])
 	heights, heightsOK := binUint32s(bins[fields.BlockHeights.String()])
 	subtrees, subtreesOK := binUint32s(bins[fields.SubtreeIdxs.String()])
 
+	record := backfill.Copy{Identity: true, Coinbase: coinbase, Own: own}
+
 	if !idsOK || !heightsOK || !subtreesOK || len(heights) != len(ids) || len(subtrees) != len(ids) {
+		// A positioned record or a coinbase takes no position from numbering wherever it was mined,
+		// so lists a rewind left apart do not stop it.
+		if lane.Valid(own) || coinbase {
+			return []backfill.Copy{record}, true
+		}
+
 		return nil, false
 	}
-
-	record := backfill.Copy{Identity: true, Coinbase: coinbase, Own: own}
 
 	if len(ids) == 0 {
 		return []backfill.Copy{record}, true
