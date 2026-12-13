@@ -1768,6 +1768,11 @@ func TestNameCapacityLimit(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			got, evidence := nameCapacityLimit(tc.op, tc.steps, tc.peak, tc.listEnded, 8, time.Second/2)
 			require.Equal(t, tc.want, got, evidence)
+
+			if got == "not reached" {
+				require.Contains(t, evidence, "the step list ended on its fastest step")
+				require.NotContains(t, evidence, "still rose")
+			}
 		})
 	}
 }
