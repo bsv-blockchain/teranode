@@ -306,9 +306,9 @@ func boundTimeouts(ctx context.Context, policy *aerospike.BasePolicy) {
 }
 
 // PermitRetryBudget is how long one combined SpendAndCreate's finish of a found record, and the probe
-// after it, may wait in all for connection permits (utxo.WithPermitRetryUntil): the permit wait of one
-// batch call under the configured batch policy (uaerospike.PermitWait), which that call's own spend
-// and create could each already take.
+// after it, may go on sending again the calls the client refused for a connection permit
+// (utxo.WithPermitRetryUntil): the permit wait of one batch call under the configured batch policy
+// (uaerospike.PermitWait), which that call's own spend and create could each already take.
 func (s *Store) PermitRetryBudget() time.Duration {
 	if s.permitRetryBudgetOverride > 0 {
 		return s.permitRetryBudgetOverride
@@ -324,9 +324,10 @@ const (
 )
 
 // permitRetryErr runs send, and runs it again while the client refuses it for a connection permit
-// (uaerospike.PermitTimeoutError), which sends nothing. No attempt starts after ctx's deadline, or
+// (uaerospike.PermitTimeoutError), which sends nothing. No repeat starts after ctx's deadline, or
 // after the bound utxo.WithPermitRetryUntil put on ctx when that comes first; the last refusal is
-// answered then. A ctx with neither runs send once. send builds its policy itself, so each attempt's
+// answered then. The first attempt always runs and waits for its permit as the call did before, so the
+// bound limits only the repeats. A ctx with neither runs send once. send builds its policy itself, so each attempt's
 // timeouts are cut to what is left when it starts.
 func (s *Store) permitRetryErr(ctx context.Context, send func() error) error {
 	until, bounded := ctx.Deadline()
@@ -343,11 +344,7 @@ func (s *Store) permitRetryErr(ctx context.Context, send func() error) error {
 			return err
 		}
 
-		if s.permitRefused != nil && s.permitRefused() {
-			err = uaerospike.NewPermitTimeoutError()
-		} else {
-			err = send()
-		}
+		err = send()
 
 		var refusal *uaerospike.PermitTimeoutError
 		if !bounded || !errors.As(err, &refusal) {
@@ -368,9 +365,26 @@ func (s *Store) permitRetryErr(ctx context.Context, send func() error) error {
 	}
 }
 
+// Calls the test-only permitRefused hook names: a client call permitRetry sends, and a give-back's
+// unspend.
+const (
+	permitCallStore   = "store"
+	permitCallUnspend = "unspend"
+)
+
+// refusedForTest reports whether the test-only permitRefused hook refuses call as the client does
+// when no connection permit comes.
+func (s *Store) refusedForTest(call string) bool {
+	return s.permitRefused != nil && s.permitRefused(call)
+}
+
 // permitRetry is permitRetryErr for a client call.
 func (s *Store) permitRetry(ctx context.Context, send func() aerospike.Error) aerospike.Error {
 	err := s.permitRetryErr(ctx, func() error {
+		if s.refusedForTest(permitCallStore) {
+			return uaerospike.NewPermitTimeoutError()
+		}
+
 		if aErr := send(); aErr != nil {
 			return aErr
 		}
@@ -1324,10 +1338,33 @@ func (s *Store) giveBackSpends(ctx context.Context, spends []*utxo.Spend, txid c
 // unspendGiveBack is a give-back's unspend: one send under giveBackWritePolicy, without the client's
 // overload retry (uaerospike.Client.ExecuteOnce). Unspend always runs as the UDF (useNativeForSubOp),
 // so this is the path executeTeranodeOp takes for it.
+//
+// A send the client refused for a connection permit is answered as that refusal itself
+// (uaerospike.PermitTimeoutError), so permitRetryErr sends it again: the store's error wrap keeps
+// only the message.
 func (s *Store) unspendGiveBack(ctx context.Context, sp *utxo.Spend) error {
-	return s.unspendLuaWith(ctx, sp, giveBackWritePolicy(ctx, util.GetAerospikeWritePolicy(s.settings, 0)), func(policy *aerospike.WritePolicy, key *aerospike.Key, args []any) (any, aerospike.Error) {
-		return s.client.ExecuteOnce(policy, key, LuaPackage, "unspend", udfValues(args)...)
+	var refusal *uaerospike.PermitTimeoutError
+
+	err := s.unspendLuaWith(ctx, sp, giveBackWritePolicy(ctx, util.GetAerospikeWritePolicy(s.settings, 0)), func(policy *aerospike.WritePolicy, key *aerospike.Key, args []any) (any, aerospike.Error) {
+		if s.refusedForTest(permitCallUnspend) {
+			refusal = uaerospike.NewPermitTimeoutError()
+
+			return nil, refusal
+		}
+
+		ret, aErr := s.client.ExecuteOnce(policy, key, LuaPackage, "unspend", udfValues(args)...)
+		if refused, ok := aErr.(*uaerospike.PermitTimeoutError); ok {
+			refusal = refused
+		}
+
+		return ret, aErr
 	})
+
+	if refusal != nil {
+		return refusal
+	}
+
+	return err
 }
 
 // giveBackWritePolicy is the write policy of a give-back's unspend: one send, with its timeouts cut to

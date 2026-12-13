@@ -165,10 +165,10 @@ func (s *Store) SetOutpointOnlyForTest(ready bool) {
 	s.outpointOnly.Store(ready)
 }
 
-// SetPermitRefusedForTest installs the hook that refuses an attempt of a call the store sends again
-// after a connection-permit refusal, as the client refuses it, when it answers true, and clears it
-// when given nil.
-func (s *Store) SetPermitRefusedForTest(f func() bool) {
+// SetPermitRefusedForTest installs the hook that refuses a send of the named call ("store" for a
+// client call, "unspend" for a give-back's unspend) as the client does when no connection permit
+// comes, when it answers true, and clears it when given nil.
+func (s *Store) SetPermitRefusedForTest(f func(call string) bool) {
 	s.permitRefused = f
 }
 

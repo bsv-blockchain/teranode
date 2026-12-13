@@ -2750,10 +2750,20 @@ func TestReleaseUnfinished(t *testing.T) {
 		wrong.Inputs[1].PreviousTxSatoshis++
 		require.Equal(t, *tx.TxIDChainHash(), *wrong.TxIDChainHash())
 
-		// The retry with the stored hash meets three connection-permit refusals, and is sent again.
-		arm, refused := refuseFirstPermits(store, 3)
-		store.SetGiveBackBeforeRetryForTest(arm)
-		t.Cleanup(func() { store.SetGiveBackBeforeRetryForTest(nil) })
+		// Every other unspend send is refused for a connection permit, three in all: x's, y's first,
+		// and y's retry with the stored hash. Each is sent again.
+		var unspends, refused atomic.Int64
+
+		store.SetPermitRefusedForTest(func(call string) bool {
+			if call != "unspend" || unspends.Add(1)%2 == 0 || refused.Load() >= 3 {
+				return false
+			}
+
+			refused.Add(1)
+
+			return true
+		})
+		t.Cleanup(func() { store.SetPermitRefusedForTest(nil) })
 
 		releaseCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 		defer cancel()
@@ -3802,7 +3812,7 @@ func refuseFirstPermits(store *teranode_aerospike.Store, n int64) (arm func(), r
 
 	refused = &atomic.Int64{}
 
-	store.SetPermitRefusedForTest(func() bool {
+	store.SetPermitRefusedForTest(func(string) bool {
 		if !armed.Load() || (n >= 0 && refused.Load() >= n) {
 			return false
 		}

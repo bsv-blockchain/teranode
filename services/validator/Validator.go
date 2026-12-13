@@ -2287,8 +2287,8 @@ func (v *Validator) laneShadow() bool {
 
 // unfinishedWriteContext bounds a settle or a release of an unfinished record as a list bounds its
 // own calls. The validator's context has no deadline, and the store's writes take none of their own.
-// The transaction's lock is held meanwhile, so a call the store sends again after a connection-permit
-// refusal stops sooner, at the store's permit budget (utxo.WithPermitRetryBudget).
+// The transaction's lock is held meanwhile, so the store stops sending again calls refused for a
+// connection permit at its permit budget (utxo.WithPermitRetryBudget), well before that bound.
 func (v *Validator) unfinishedWriteContext(ctx context.Context) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(utxo.WithPermitRetryBudget(ctx, v.utxoStore), v.settings.UtxoStore.EffectiveSpendWaitTimeout()+v.settings.UtxoStore.EffectiveSpendRollbackTimeout())
 }

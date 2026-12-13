@@ -374,10 +374,10 @@ type Store struct {
 	// nil outside tests. ReverseMissing stops there when it answers true.
 	reverseAfterProbe func(txid chainhash.Hash) bool
 
-	// permitRefused is a test-only hook that refuses the next attempt of a call permitRetry wraps as
-	// the client does when no connection permit comes, without sending it, when it answers true; nil
-	// outside tests.
-	permitRefused func() bool
+	// permitRefused is a test-only hook that refuses a send of the named call (permitCallStore,
+	// permitCallUnspend) as the client does when no connection permit comes, without sending it, when
+	// it answers true; nil outside tests.
+	permitRefused func(call string) bool
 
 	// permitRetryBudgetOverride, when positive, is PermitRetryBudget in place of the batch policy's
 	// permit wait; zero outside tests.
