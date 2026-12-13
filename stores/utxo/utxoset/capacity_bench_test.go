@@ -57,8 +57,9 @@ import (
 // Add /^spend_and_create_single$ to the -bench pattern for one operation. Settings, all
 // optional: CAPACITY_STEPS (comma list for every operation) or CAPACITY_STEPS_<OPERATION> (for
 // one, such as CAPACITY_STEPS_SPEND_AND_CREATE_DRAIN), whose values are workers, or concurrent
-// flushes in drain mode; CAPACITY_WARMUP_SECONDS (1); CAPACITY_STEP_SECONDS (4, the measured
-// window; raise both for a longer, steadier run); CAPACITY_MIN_GAIN_PCT (5); CAPACITY_FLAT_STEPS
+// flushes in drain mode; CAPACITY_WARMUP_SECONDS (1); CAPACITY_DRAIN_WARMUP_SECONDS (3, the
+// warmup in drain mode); CAPACITY_STEP_SECONDS (4, the measured window; raise it and the warmups
+// for a longer, steadier run); CAPACITY_MIN_GAIN_PCT (5); CAPACITY_FLAT_STEPS
 // (2); CAPACITY_P99_LIMIT_MS (2000); CAPACITY_KNEE_GAIN_PCT (10); CAPACITY_KNEE_P99_GROWTH (2.5);
 // CAPACITY_POOL_MAX (1200, keep it under the server's max_connections); CAPACITY_MAX_ITEMS
 // (6000000 calls loaded per operation at most); CAPACITY_DRAIN_BATCH (500);
@@ -93,6 +94,7 @@ func capacityStride(pop int64) int64 {
 // capacityConfig is every knob of a capacity run, read once from the environment.
 type capacityConfig struct {
 	warmup, measure      time.Duration
+	drainWarmup          time.Duration
 	minGainPct           float64
 	flatSteps            int
 	p99Limit             time.Duration
@@ -113,6 +115,7 @@ func loadCapacityConfig() capacityConfig {
 	return capacityConfig{
 		warmup:               time.Duration(capEnvInt("CAPACITY_WARMUP_SECONDS", 1)) * time.Second,
 		measure:              time.Duration(capEnvInt("CAPACITY_STEP_SECONDS", 4)) * time.Second,
+		drainWarmup:          time.Duration(capEnvInt("CAPACITY_DRAIN_WARMUP_SECONDS", 3)) * time.Second,
 		minGainPct:           capEnvFloat("CAPACITY_MIN_GAIN_PCT", 5),
 		flatSteps:            capEnvInt("CAPACITY_FLAT_STEPS", 2),
 		p99Limit:             time.Duration(capEnvInt("CAPACITY_P99_LIMIT_MS", 2000)) * time.Millisecond,
@@ -250,9 +253,9 @@ func capacityOps(cfg capacityConfig) []capacityOp {
 		{
 			name:      "spend_and_create_single",
 			about:     "SpendAndCreate, one database transaction per call (store batcher size 1); pool = workers",
-			steps:     []int{64, 128, 256, 512, 1024},
+			steps:     []int{128, 256, 512, 1024},
 			perCall:   1,
-			guessRate: 350,
+			guessRate: 200,
 			tune:      capacitySingleTune,
 			source:    capacityChildSource(true),
 		},
@@ -786,6 +789,13 @@ type capacityTimes struct {
 // its table. Its data is loaded through a setup store that stays open for the whole ramp.
 func runCapacityOp(b *testing.B, cfg capacityConfig, op capacityOp) (string, time.Duration) {
 	opStart := time.Now()
+
+	// The drain batcher runs about a tenth slower over the first seconds of a fresh store, so it
+	// warms up longer than the per-call operations, which settle within a second.
+	if op.batched {
+		cfg.warmup = cfg.drainWarmup
+	}
+
 	steps := capEnvSteps("CAPACITY_STEPS_"+strings.ToUpper(op.name), capEnvSteps("CAPACITY_STEPS", op.steps))
 
 	setup, ctx := benchStoreWith(b, nil)
