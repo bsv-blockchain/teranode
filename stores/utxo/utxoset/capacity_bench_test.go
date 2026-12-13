@@ -63,7 +63,8 @@ import (
 // for a longer, steadier run); CAPACITY_MIN_GAIN_PCT (5); CAPACITY_FLAT_STEPS
 // (2); CAPACITY_P99_LIMIT_MS (2000); CAPACITY_KNEE_GAIN_PCT (10); CAPACITY_KNEE_P99_GROWTH (2.5);
 // CAPACITY_POOL_MAX (1200, keep it under the server's max_connections); CAPACITY_MAX_ITEMS
-// (6000000 calls loaded per operation at most); CAPACITY_DRAIN_BATCH (500);
+// (6000000 calls loaded per operation at most; the Get and SetMinedMulti populations below are
+// set on their own and not counted); CAPACITY_DRAIN_BATCH (500);
 // CAPACITY_DRAIN_WORKERS_PER_FLUSH (8); CAPACITY_SET_MINED_BATCH (1024);
 // CAPACITY_SET_MINED_POPULATION (500000); CAPACITY_GET_POPULATION (200000);
 // CAPACITY_CHECKPOINT_EVERY_STEP (1; 0 checkpoints once per operation instead, which is faster
@@ -1425,7 +1426,7 @@ func nameCapacityLimit(op capacityOp, steps []capacityStep, peak int, listEnded 
 	}
 
 	if listEnded && peak == len(steps)-1 {
-		return "not reached", "throughput still rose at the last step; add larger steps; " + evidence
+		return "not reached", "the step list ended on its fastest step, before the stop rule found where throughput stops rising; add larger steps; " + evidence
 	}
 
 	if op.batched && p.Flushes > 0 && p.BusyConns < 0.5*float64(p.Flushes) {
