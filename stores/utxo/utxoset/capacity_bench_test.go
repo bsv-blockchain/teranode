@@ -103,6 +103,7 @@ type capacityConfig struct {
 	setMinedBatch        int
 	getPopulation        int
 	setMinedPopulation   int
+	checkpointEveryStep  bool
 	serverCPUStat        string
 }
 
@@ -122,6 +123,7 @@ func loadCapacityConfig() capacityConfig {
 		setMinedBatch:        capEnvInt("CAPACITY_SET_MINED_BATCH", 1024),
 		getPopulation:        capEnvInt("CAPACITY_GET_POPULATION", 200_000),
 		setMinedPopulation:   capEnvInt("CAPACITY_SET_MINED_POPULATION", 500_000),
+		checkpointEveryStep:  os.Getenv("CAPACITY_CHECKPOINT_EVERY_STEP") != "0",
 		serverCPUStat:        os.Getenv("CAPACITY_SERVER_CPU_STAT"),
 	}
 }
@@ -913,10 +915,12 @@ func runCapacityStep(b *testing.B, cfg capacityConfig, op capacityOp, level int,
 
 		// Every step starts with the dirty pages of the load and the steps before it written, so
 		// each measures its own full-page images.
-		t = time.Now()
-		_, err := s.pool.Exec(ctx, "CHECKPOINT")
-		require.NoError(b, err, "CHECKPOINT needs a superuser or the pg_checkpoint role")
-		checkpoint += time.Since(t)
+		if cfg.checkpointEveryStep || (first == 0 && attempt == 0) {
+			t = time.Now()
+			_, err := s.pool.Exec(ctx, "CHECKPOINT")
+			require.NoError(b, err, "CHECKPOINT needs a superuser or the pg_checkpoint role")
+			checkpoint += time.Since(t)
+		}
 
 		t = time.Now()
 		res = measureCapacityStep(b, cfg, s, ctx, capacityWork{first: first, n: src.n(), perCall: op.perCall,
