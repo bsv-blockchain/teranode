@@ -22,7 +22,9 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 )
 
@@ -35,26 +37,33 @@ import (
 // raise the workers, and in drain mode the batcher's concurrent flushes and the pool with them,
 // until two steps in a row gain under CAPACITY_MIN_GAIN_PCT, or a step errors, or its p99 blows up:
 // past CAPACITY_P99_LIMIT_MS, or CAPACITY_KNEE_P99_GROWTH times what it was two steps before, over
-// two steps that each gained under CAPACITY_KNEE_GAIN_PCT. Every step runs on a freshly created
-// schema with freshly made data.
+// two steps that each gained under CAPACITY_KNEE_GAIN_PCT. Each ramp starts a little below where
+// the operation peaked on a 128-thread box, so it usually runs five or six steps.
 //
-// They run only when UTXOSET_TEST_DSN names a server and UTXOSET_CAPACITY=1, and take tens of
-// minutes. Every step drops and recreates the store's tables in the database UTXOSET_TEST_DSN
-// names, as the rest of this package's tests do with that variable, so point it at a scratch
-// database, never at one holding a node's UTXO set. One operation at a time, with a table per operation at the end:
+// Each operation starts on an emptied schema. Its data is loaded untimed, topped up before a step
+// only when that step could run short, and used by its steps in turn: a step starts where the one
+// before it stopped, so later steps run on the rows the earlier ones left. Every step opens its
+// own store at its pool and batcher settings, with every pool connection opened before it starts.
+//
+// They run only when UTXOSET_TEST_DSN names a server and UTXOSET_CAPACITY=1. Every operation
+// drops and recreates the store's tables in the database UTXOSET_TEST_DSN names, as the rest of
+// this package's tests do with that variable, so point it at a scratch database, never at one
+// holding a node's UTXO set. A full run, all six operations, aims to finish within five minutes;
+// the summary prints the time each operation took and the total:
 //
 //	UTXOSET_TEST_DSN='postgres://.../db' UTXOSET_CAPACITY=1 go test ./stores/utxo/utxoset/ \
-//	  -run '^$' -bench '^BenchmarkCapacity$/^spend_and_create_single$' -benchtime 1x -timeout 3h
+//	  -run '^$' -bench '^BenchmarkCapacity$' -benchtime 1x -timeout 30m
 //
-// Settings, all optional: CAPACITY_STEPS (comma list for every operation) or
-// CAPACITY_STEPS_<OPERATION> (for one, such as CAPACITY_STEPS_SPEND_AND_CREATE_DRAIN), whose
-// values are workers, or concurrent flushes in drain mode; CAPACITY_WARMUP_SECONDS (3);
-// CAPACITY_STEP_SECONDS (10); CAPACITY_MIN_GAIN_PCT (5); CAPACITY_FLAT_STEPS (2);
-// CAPACITY_P99_LIMIT_MS (2000); CAPACITY_KNEE_GAIN_PCT (10); CAPACITY_KNEE_P99_GROWTH (2.5);
+// Add /^spend_and_create_single$ to the -bench pattern for one operation. Settings, all
+// optional: CAPACITY_STEPS (comma list for every operation) or CAPACITY_STEPS_<OPERATION> (for
+// one, such as CAPACITY_STEPS_SPEND_AND_CREATE_DRAIN), whose values are workers, or concurrent
+// flushes in drain mode; CAPACITY_WARMUP_SECONDS (1); CAPACITY_STEP_SECONDS (5, the measured
+// window; raise both for a longer, steadier run); CAPACITY_MIN_GAIN_PCT (5); CAPACITY_FLAT_STEPS
+// (2); CAPACITY_P99_LIMIT_MS (2000); CAPACITY_KNEE_GAIN_PCT (10); CAPACITY_KNEE_P99_GROWTH (2.5);
 // CAPACITY_POOL_MAX (1200, keep it under the server's max_connections); CAPACITY_MAX_ITEMS
-// (6000000 prepared transactions per step);
-// CAPACITY_DRAIN_BATCH (500); CAPACITY_DRAIN_WORKERS_PER_FLUSH (8);
-// CAPACITY_SET_MINED_BATCH (1024); CAPACITY_GET_POPULATION (200000); and
+// (6000000 calls loaded per operation at most); CAPACITY_DRAIN_BATCH (500);
+// CAPACITY_DRAIN_WORKERS_PER_FLUSH (8); CAPACITY_SET_MINED_BATCH (1024);
+// CAPACITY_SET_MINED_POPULATION (500000); CAPACITY_GET_POPULATION (200000); and
 // CAPACITY_SERVER_CPU_STAT, the path to the server's cgroup v2 cpu.stat, which adds the
 // server's own CPU to the evidence when the client can read it.
 
@@ -93,13 +102,14 @@ type capacityConfig struct {
 	drainWorkersPerFlush int
 	setMinedBatch        int
 	getPopulation        int
+	setMinedPopulation   int
 	serverCPUStat        string
 }
 
 func loadCapacityConfig() capacityConfig {
 	return capacityConfig{
-		warmup:               time.Duration(capEnvInt("CAPACITY_WARMUP_SECONDS", 3)) * time.Second,
-		measure:              time.Duration(capEnvInt("CAPACITY_STEP_SECONDS", 10)) * time.Second,
+		warmup:               time.Duration(capEnvInt("CAPACITY_WARMUP_SECONDS", 1)) * time.Second,
+		measure:              time.Duration(capEnvInt("CAPACITY_STEP_SECONDS", 5)) * time.Second,
 		minGainPct:           capEnvFloat("CAPACITY_MIN_GAIN_PCT", 5),
 		flatSteps:            capEnvInt("CAPACITY_FLAT_STEPS", 2),
 		p99Limit:             time.Duration(capEnvInt("CAPACITY_P99_LIMIT_MS", 2000)) * time.Millisecond,
@@ -111,6 +121,7 @@ func loadCapacityConfig() capacityConfig {
 		drainWorkersPerFlush: capEnvInt("CAPACITY_DRAIN_WORKERS_PER_FLUSH", 8),
 		setMinedBatch:        capEnvInt("CAPACITY_SET_MINED_BATCH", 1024),
 		getPopulation:        capEnvInt("CAPACITY_GET_POPULATION", 200_000),
+		setMinedPopulation:   capEnvInt("CAPACITY_SET_MINED_POPULATION", 500_000),
 		serverCPUStat:        os.Getenv("CAPACITY_SERVER_CPU_STAT"),
 	}
 }
@@ -152,12 +163,21 @@ func capEnvSteps(name string, def []int) []int {
 	return steps
 }
 
-// capacityWork is one step's prepared calls: call(i) runs the i-th, each worth perCall
-// transactions, and n says how many there are.
+// capacityWork is the calls a step can make: call(i) runs the i-th, each worth perCall
+// transactions. The step starts at first and may use calls up to n.
 type capacityWork struct {
-	n       int64
-	perCall int
-	call    func(ctx context.Context, i int64) error
+	first, n int64
+	perCall  int
+	call     func(ctx context.Context, i int64) error
+}
+
+// capacitySource is one operation's data, loaded untimed and used by every step of its ramp in
+// turn: a step starts where the step before it stopped. grow loads calls more through the
+// setup store; call runs the i-th through the store of the step under way.
+type capacitySource struct {
+	n    func() int64
+	grow func(b *testing.B, s *Store, ctx context.Context, calls int)
+	call func(ctx context.Context, s *Store, i int64) error
 }
 
 // capacityOp is one operation under test and how its load is raised.
@@ -167,10 +187,11 @@ type capacityOp struct {
 	batched bool  // drain mode: a step's value is concurrent flushes, not workers
 	steps   []int // default ramp
 	perCall int   // transactions per call
-	// guessRate is transactions a second per worker, used only to size the first step's data.
+	// guessRate is transactions a second per worker at the first step, used only to size the
+	// data loaded before it; later steps are sized from the step before.
 	guessRate float64
 	tune      func(st *settings.Settings, flushes int)
-	prepare   func(b *testing.B, s *Store, ctx context.Context, calls int) capacityWork
+	source    func() *capacitySource
 }
 
 // shape gives a step's workers, concurrent flushes and pool size for its ramp value.
@@ -195,27 +216,41 @@ func capacitySingleTune(st *settings.Settings, _ int) {
 	st.BatcherDrainMode = false
 }
 
-func capacityOps(cfg capacityConfig) []capacityOp {
-	single := []int{8, 16, 32, 64, 128, 256, 512, 1024}
+// capacityChildSource spends one-output parents loaded in advance: SpendAndCreate of a child
+// with one output when withOutput is set, a spend alone otherwise.
+func capacityChildSource(withOutput bool) func() *capacitySource {
+	return func() *capacitySource {
+		var children []*bt.Tx
 
-	sacPrepare := func(b *testing.B, s *Store, ctx context.Context, calls int) capacityWork {
-		children := capacityChildren(capacityParents(b, s, ctx, calls), true)
+		return &capacitySource{
+			n: func() int64 { return int64(len(children)) },
+			grow: func(b *testing.B, s *Store, ctx context.Context, calls int) {
+				children = append(children, capacityChildren(capacityParents(b, s, ctx, calls), withOutput)...)
+			},
+			call: func(ctx context.Context, s *Store, i int64) error {
+				if withOutput {
+					_, _, err := s.SpendAndCreate(ctx, children[i], 700_001)
+					return err
+				}
 
-		return capacityWork{n: int64(len(children)), perCall: 1, call: func(ctx context.Context, i int64) error {
-			_, _, err := s.SpendAndCreate(ctx, children[i], 700_001)
-			return err
-		}}
+				_, err := spendOnly(ctx, s, children[i], 700_001)
+
+				return err
+			},
+		}
 	}
+}
 
+func capacityOps(cfg capacityConfig) []capacityOp {
 	return []capacityOp{
 		{
 			name:      "spend_and_create_single",
 			about:     "SpendAndCreate, one database transaction per call (store batcher size 1); pool = workers",
-			steps:     single,
+			steps:     []int{64, 128, 256, 512, 1024},
 			perCall:   1,
-			guessRate: 1000,
+			guessRate: 350,
 			tune:      capacitySingleTune,
-			prepare:   sacPrepare,
+			source:    capacityChildSource(true),
 		},
 		{
 			name: "spend_and_create_drain",
@@ -223,9 +258,9 @@ func capacityOps(cfg capacityConfig) []capacityOp {
 				"step value = concurrent flushes (BatcherMaxConcurrent), workers = %d per flush, pool = flushes + max(4, flushes/8)",
 				cfg.drainBatch, cfg.drainWorkersPerFlush),
 			batched:   true,
-			steps:     []int{2, 4, 8, 16, 32, 64, 128, 256, 512, 1024},
+			steps:     []int{32, 64, 128, 256, 512, 1024},
 			perCall:   1,
-			guessRate: 300,
+			guessRate: 200,
 			tune: func(st *settings.Settings, flushes int) {
 				capacitySingleTune(st, flushes)
 				st.UtxoStore.StoreBatcherSize = cfg.drainBatch
@@ -235,91 +270,120 @@ func capacityOps(cfg capacityConfig) []capacityOp {
 				st.UtxoStore.BatcherMaxConcurrent = flushes
 				st.BatcherBackground = true
 			},
-			prepare: sacPrepare,
+			source: capacityChildSource(true),
 		},
 		{
 			name:      "create",
 			about:     "Create of a one-output transaction, one database transaction per call; pool = workers",
-			steps:     single,
+			steps:     []int{64, 128, 256, 512, 1024},
 			perCall:   1,
-			guessRate: 1000,
+			guessRate: 500,
 			tune:      capacitySingleTune,
-			prepare: func(_ *testing.B, s *Store, _ context.Context, calls int) capacityWork {
-				txs := make([]*bt.Tx, calls)
-				for i := range txs {
-					txs[i] = benchTx(1)
-				}
+			source: func() *capacitySource {
+				var txs []*bt.Tx
 
-				return capacityWork{n: int64(len(txs)), perCall: 1, call: func(ctx context.Context, i int64) error {
-					_, err := s.Create(ctx, txs[i], 700_000)
-					return err
-				}}
+				return &capacitySource{
+					n: func() int64 { return int64(len(txs)) },
+					grow: func(_ *testing.B, _ *Store, _ context.Context, calls int) {
+						for range calls {
+							txs = append(txs, benchTx(1))
+						}
+					},
+					call: func(ctx context.Context, s *Store, i int64) error {
+						_, err := s.Create(ctx, txs[i], 700_000)
+						return err
+					},
+				}
 			},
 		},
 		{
 			name:      "spend",
 			about:     "Spend of one output (SpendAndCreate with WithSpendOnly), one database transaction per call; pool = workers",
-			steps:     single,
+			steps:     []int{32, 64, 128, 256, 512, 1024},
 			perCall:   1,
-			guessRate: 1500,
+			guessRate: 1200,
 			tune:      capacitySingleTune,
-			prepare: func(b *testing.B, s *Store, ctx context.Context, calls int) capacityWork {
-				children := capacityChildren(capacityParents(b, s, ctx, calls), false)
-
-				return capacityWork{n: int64(len(children)), perCall: 1, call: func(ctx context.Context, i int64) error {
-					_, err := spendOnly(ctx, s, children[i], 700_001)
-					return err
-				}}
-			},
+			source:    capacityChildSource(false),
 		},
 		{
 			name: "get",
 			about: fmt.Sprintf("Get of a stored transaction, picked in turn from %d stored, get batcher off; pool = workers",
 				cfg.getPopulation),
-			steps:     single,
+			steps:     []int{128, 256, 512, 1024},
 			perCall:   1,
-			guessRate: 5000,
+			guessRate: 1000,
 			tune:      capacitySingleTune,
-			prepare: func(b *testing.B, s *Store, ctx context.Context, _ int) capacityWork {
-				parents := capacityParents(b, s, ctx, cfg.getPopulation)
-				hashes := make([]*chainhash.Hash, len(parents))
+			source: func() *capacitySource {
+				var (
+					hashes []*chainhash.Hash
+					stride int64
+				)
 
-				for i, p := range parents {
-					hashes[i] = p.TxIDChainHash()
+				return &capacitySource{
+					// Reads repeat over one population: none is used up.
+					n: func() int64 {
+						if len(hashes) == 0 {
+							return 0
+						}
+
+						return math.MaxInt64
+					},
+					grow: func(b *testing.B, s *Store, ctx context.Context, _ int) {
+						for _, p := range capacityParents(b, s, ctx, cfg.getPopulation) {
+							hashes = append(hashes, p.TxIDChainHash())
+						}
+
+						stride = capacityStride(int64(len(hashes)))
+					},
+					call: func(ctx context.Context, s *Store, i int64) error {
+						pop := int64(len(hashes))
+						_, err := s.Get(ctx, hashes[(i%pop)*stride%pop])
+
+						return err
+					},
 				}
-
-				pop := int64(len(hashes))
-				stride := capacityStride(pop)
-
-				return capacityWork{n: math.MaxInt64, perCall: 1, call: func(ctx context.Context, i int64) error {
-					_, err := s.Get(ctx, hashes[(i%pop)*stride%pop])
-					return err
-				}}
 			},
 		},
 		{
 			name: "set_mined",
-			about: fmt.Sprintf("SetMinedMulti of %d transactions per call, on the longest chain; pool = workers; tx/s counts transactions",
-				cfg.setMinedBatch),
-			steps:     []int{1, 2, 4, 8, 16, 32, 64, 128, 256},
+			about: fmt.Sprintf("SetMinedMulti of %d transactions per call, on the longest chain, over %d stored transactions, "+
+				"each pass over them in a new block at the same height; pool = workers; tx/s counts transactions",
+				cfg.setMinedBatch, cfg.setMinedPopulation),
+			steps:     []int{8, 16, 32, 64, 128, 256},
 			perCall:   cfg.setMinedBatch,
-			guessRate: 50_000,
+			guessRate: 30_000,
 			tune:      capacitySingleTune,
-			prepare: func(b *testing.B, s *Store, ctx context.Context, calls int) capacityWork {
+			source: func() *capacitySource {
+				var hashes []*chainhash.Hash
+
 				batch := int64(cfg.setMinedBatch)
-				parents := capacityParents(b, s, ctx, calls*cfg.setMinedBatch)
-				hashes := make([]*chainhash.Hash, len(parents))
 
-				for i, p := range parents {
-					hashes[i] = p.TxIDChainHash()
+				return &capacitySource{
+					// Loading a transaction per mark would take minutes at this rate, so the
+					// marks go round one population, each pass recording another block.
+					n: func() int64 {
+						if len(hashes) == 0 {
+							return 0
+						}
+
+						return math.MaxInt64
+					},
+					grow: func(b *testing.B, s *Store, ctx context.Context, _ int) {
+						pop := max(cfg.setMinedPopulation/cfg.setMinedBatch, 1) * cfg.setMinedBatch
+						for _, p := range capacityParents(b, s, ctx, pop) {
+							hashes = append(hashes, p.TxIDChainHash())
+						}
+					},
+					call: func(ctx context.Context, s *Store, i int64) error {
+						batches := int64(len(hashes)) / batch
+						k, pass := i%batches, i/batches
+						info := utxo.MinedBlockInfo{BlockID: uint32(1 + pass), BlockHeight: 700_001, OnLongestChain: true} //nolint:gosec // passes stay far below 2^32
+
+						_, err := s.SetMinedMulti(ctx, hashes[k*batch:(k+1)*batch], info)
+
+						return err
+					},
 				}
-
-				info := utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 700_001, OnLongestChain: true}
-
-				return capacityWork{n: int64(len(hashes)) / batch, perCall: cfg.setMinedBatch, call: func(ctx context.Context, i int64) error {
-					_, err := s.SetMinedMulti(ctx, hashes[i*batch:(i+1)*batch], info)
-					return err
-				}}
 			},
 		},
 	}
@@ -456,7 +520,9 @@ type capacityStep struct {
 	FirstErr                      string
 	Window                        time.Duration
 	RanDry                        bool
-	Samples                       int     // wait-event samples taken over the window
+	Samples                       int   // wait-event samples taken over the window
+	Used                          int64 // calls handed out, the ones in the warmup included
+	LoadTime, StepTime            time.Duration
 	BusyConns                     float64 // mean acquired pool connections, client side
 	Backends                      float64 // mean sampled server backends active or idle in transaction
 	Buckets                       map[string]float64
@@ -661,15 +727,22 @@ func BenchmarkCapacity(b *testing.B) {
 	cfg := loadCapacityConfig()
 	header := capacityServerHeader(b, cfg)
 
-	var tables []string
+	var (
+		tables []string
+		spent  []string
+		start  = time.Now()
+	)
 
 	for _, op := range capacityOps(cfg) {
 		b.Run(op.name, func(b *testing.B) {
-			tables = append(tables, runCapacityOp(b, cfg, op))
+			table, took := runCapacityOp(b, cfg, op)
+			tables = append(tables, table)
+			spent = append(spent, fmt.Sprintf("%s %v", op.name, took.Round(100*time.Millisecond)))
 		})
 	}
 
-	fmt.Print("\n" + header + "\n" + strings.Join(tables, "\n"))
+	fmt.Print("\n" + header + "\n" + strings.Join(tables, "\n") +
+		fmt.Sprintf("\nTotal: %v (%s).\n", time.Since(start).Round(100*time.Millisecond), strings.Join(spent, ", ")))
 }
 
 // capacityServerHeader describes the server and client the run measured.
@@ -699,15 +772,30 @@ func capacityServerHeader(b *testing.B, cfg capacityConfig) string {
 		strings.Join(parts, " "), runtime.GOMAXPROCS(0), hostCPUs, cfg.warmup, cfg.measure, cfg.flatSteps, cfg.minGainPct, cfg.p99Limit)
 }
 
-// runCapacityOp ramps one operation and returns its table.
-func runCapacityOp(b *testing.B, cfg capacityConfig, op capacityOp) string {
+// capacityTimes is where an operation's wall time went.
+type capacityTimes struct {
+	load, steps, total time.Duration
+}
+
+// runCapacityOp ramps one operation on one schema, reset when the operation starts, and returns
+// its table. Its data is loaded through a setup store that stays open for the whole ramp.
+func runCapacityOp(b *testing.B, cfg capacityConfig, op capacityOp) (string, time.Duration) {
+	opStart := time.Now()
 	steps := capEnvSteps("CAPACITY_STEPS_"+strings.ToUpper(op.name), capEnvSteps("CAPACITY_STEPS", op.steps))
 
+	setup, ctx := benchStoreWith(b, nil)
+
+	// benchStoreWith drops only some tables; tx_mined and the other side tables survive it.
+	wipe(b, setup, ctx)
+
 	var (
+		src        = op.source()
+		cursor     int64
 		results    []capacityStep
 		stopReason = "the step list ended"
 		listEnded  = true
 		prevRate   float64
+		times      capacityTimes
 	)
 
 	for k, level := range steps {
@@ -715,8 +803,10 @@ func runCapacityOp(b *testing.B, cfg capacityConfig, op capacityOp) string {
 
 		hint := float64(workers) * op.guessRate
 		if prevRate > 0 {
-			hint = prevRate * 2.2 // the next step doubles the load
+			hint = prevRate * 1.8 // the next step doubles the load, which at most nearly doubles the rate
 		}
+
+		need := max(int(hint*(cfg.warmup+cfg.measure).Seconds()*1.2)/op.perCall, 1000/op.perCall+1)
 
 		var res capacityStep
 
@@ -726,11 +816,12 @@ func runCapacityOp(b *testing.B, cfg capacityConfig, op capacityOp) string {
 		}
 
 		ok := b.Run(name, func(b *testing.B) {
-			res = runCapacityStep(b, cfg, op, level, hint)
+			res, cursor = runCapacityStep(b, cfg, op, level, src, setup, ctx, cursor, need)
 			b.ReportMetric(res.TxPerSec, "tx/s")
 			b.ReportMetric(float64(res.P50.Microseconds())/1000, "p50_ms")
 			b.ReportMetric(float64(res.P99.Microseconds())/1000, "p99_ms")
 			b.ReportMetric(res.BusyConns, "busy_conns")
+
 			if res.WALRecPerSec >= 0 {
 				b.ReportMetric(res.WALRecPerSec, "walrec/s")
 			}
@@ -738,8 +829,13 @@ func runCapacityOp(b *testing.B, cfg capacityConfig, op capacityOp) string {
 			if res.FsyncPerSec >= 0 {
 				b.ReportMetric(res.FsyncPerSec, "walfsync/s")
 			}
+
 			b.ReportMetric(res.ClientCores, "client_cores")
 		})
+
+		times.load += res.LoadTime
+		times.steps += res.StepTime
+
 		if !ok || res.Workers == 0 {
 			stopReason, listEnded = "the step failed", false
 			break
@@ -757,13 +853,15 @@ func runCapacityOp(b *testing.B, cfg capacityConfig, op capacityOp) string {
 		prevRate = res.TxPerSec
 	}
 
+	times.total = time.Since(opStart)
+
 	if len(results) == 0 {
-		return fmt.Sprintf("== %s: no step completed\n", op.name)
+		return fmt.Sprintf("== %s: no step completed\n", op.name), times.total
 	}
 
 	peak := capacityPeak(results)
 	if peak < 0 {
-		return capacityTable(op, results, peak, "none", "no step ran without errors over a measured window; first error: "+results[0].FirstErr, stopReason)
+		return capacityTable(op, results, peak, "none", "no step ran without errors over a measured window; first error: "+results[0].FirstErr, stopReason, times), times.total
 	}
 
 	limit, evidence := nameCapacityLimit(op, results, peak, listEnded, runtime.GOMAXPROCS(0))
@@ -774,21 +872,71 @@ func runCapacityOp(b *testing.B, cfg capacityConfig, op capacityOp) string {
 		b.ReportMetric(float64(p.Workers), "peak_workers")
 		b.ReportMetric(float64(p.Flushes), "peak_flushes")
 		b.ReportMetric(float64(p.P99.Microseconds())/1000, "peak_p99_ms")
+
 		if p.WALRecPerSec >= 0 {
 			b.ReportMetric(p.WALRecPerSec, "peak_walrec/s")
 		}
 	})
 
-	return capacityTable(op, results, peak, limit, evidence, stopReason)
+	return capacityTable(op, results, peak, limit, evidence, stopReason, times), times.total
 }
 
-// runCapacityStep opens a fresh store at the step's pool and batcher settings, prepares enough
-// data for the step, and measures it. A step that runs out of data with under half its window
-// measured is prepared again with three times as much, up to CAPACITY_MAX_ITEMS.
-func runCapacityStep(b *testing.B, cfg capacityConfig, op capacityOp, level int, hint float64) capacityStep {
+// runCapacityStep tops the operation's data up to need calls past first through the setup store,
+// opens a store at the step's pool and batcher settings on the same schema, and measures from
+// first. It returns the step and where the next step starts. A step that runs out of data with
+// under half its window measured is run again with three times as much, up to CAPACITY_MAX_ITEMS.
+func runCapacityStep(b *testing.B, cfg capacityConfig, op capacityOp, level int, src *capacitySource,
+	setup *Store, ctx context.Context, first int64, need int) (capacityStep, int64) {
 	b.Helper()
 
 	workers, flushes, pool := op.shape(cfg, level)
+	maxCalls := int64(max(cfg.maxItems/op.perCall, 1))
+
+	var (
+		res        capacityStep
+		load, step time.Duration
+	)
+
+	for attempt := 0; ; attempt++ {
+		if have := src.n() - first; have < int64(need) && src.n() < maxCalls {
+			t := time.Now()
+			src.grow(b, setup, ctx, int(min(int64(need)-have, maxCalls-src.n())))
+			load += time.Since(t)
+		}
+
+		s := capacityOpenStore(b, ctx, pool, func(st *settings.Settings) { op.tune(st, flushes) })
+
+		// Every step starts with the dirty pages of the load and the steps before it written, so
+		// each measures its own full-page images.
+		_, err := s.pool.Exec(ctx, "CHECKPOINT")
+		require.NoError(b, err, "CHECKPOINT needs a superuser or the pg_checkpoint role")
+
+		t := time.Now()
+		res = measureCapacityStep(b, cfg, s, ctx, capacityWork{first: first, n: src.n(), perCall: op.perCall,
+			call: func(ctx context.Context, i int64) error { return src.call(ctx, s, i) }}, workers)
+		step += time.Since(t)
+
+		require.NoError(b, s.Close(ctx))
+
+		first += res.Used
+
+		if !capacityRetryDry(res, cfg, int(min(src.n(), maxCalls)), int(maxCalls), attempt) {
+			break
+		}
+
+		need *= 3
+	}
+
+	res.Level, res.Workers, res.Flushes, res.Pool = level, workers, flushes, pool
+	res.LoadTime, res.StepTime = load, step
+
+	return res, first
+}
+
+// capacityOpenStore opens a store on the schema already in place, with a pool of size pool, and
+// opens every pool connection before returning, so a step does not spend its warmup connecting.
+func capacityOpenStore(b *testing.B, ctx context.Context, pool int, tune func(*settings.Settings)) *Store {
+	b.Helper()
 
 	u, err := url.Parse(testDSN(b))
 	require.NoError(b, err)
@@ -796,40 +944,50 @@ func runCapacityStep(b *testing.B, cfg capacityConfig, op capacityOp, level int,
 	q := u.Query()
 	q.Set("pool_max_conns", strconv.Itoa(pool))
 	u.RawQuery = q.Encode()
-	b.Setenv(externalDSNEnv, u.String())
 
-	s, ctx := benchStoreWith(b, func(st *settings.Settings) { op.tune(st, flushes) })
+	st := settings.NewSettings()
+	tune(st)
 
-	// benchStoreWith drops only some tables; tx_mined and the other side tables survive it, so
-	// without this a step would carry the rows of every step before it.
-	wipe(b, s, ctx)
+	s, err := New(ctx, ulogger.TestLogger{}, st, u)
+	require.NoError(b, err)
 
-	maxCalls := max(cfg.maxItems/op.perCall, 1)
-	calls := int(hint*(cfg.warmup+cfg.measure).Seconds()*1.3) / op.perCall
-	calls = min(max(calls, 1000/op.perCall+1), maxCalls)
+	conns := make([]*pgxpool.Conn, pool)
 
-	var res capacityStep
+	var (
+		wg   sync.WaitGroup
+		errs atomic.Value
+	)
 
-	for attempt := 0; ; attempt++ {
-		work := op.prepare(b, s, ctx, calls)
+	for i := range conns {
+		wg.Add(1)
 
-		// Every step starts from the same state: dirty pages written, so each measures its own
-		// full-page images rather than inheriting the setup's.
-		_, err := s.pool.Exec(ctx, "CHECKPOINT")
-		require.NoError(b, err, "CHECKPOINT needs a superuser or the pg_checkpoint role")
+		go func(i int) {
+			defer wg.Done()
 
-		res = measureCapacityStep(b, cfg, s, ctx, work, workers)
-		res.Level, res.Workers, res.Flushes, res.Pool, res.Items = level, workers, flushes, pool, work.n
+			c, err := s.pool.Acquire(ctx)
+			if err != nil {
+				errs.CompareAndSwap(nil, err)
+				return
+			}
 
-		if !capacityRetryDry(res, cfg, calls, maxCalls, attempt) {
-			break
-		}
-
-		wipe(b, s, ctx)
-		calls = min(calls*3, maxCalls)
+			conns[i] = c
+		}(i)
 	}
 
-	return res
+	wg.Wait()
+
+	for _, c := range conns {
+		if c != nil {
+			c.Release()
+		}
+	}
+
+	if v := errs.Load(); v != nil {
+		_ = s.Close(ctx)
+		b.Fatalf("opening %d pool connections: %v", pool, v)
+	}
+
+	return s
 }
 
 // capacityRetryDry says whether a step is prepared again with more data: it ran out with under
@@ -910,7 +1068,7 @@ func measureCapacityStep(b *testing.B, cfg capacityConfig, s *Store, ctx context
 		times    = make([][]capacityOpTime, workers)
 	)
 
-	next.Store(-1)
+	next.Store(work.first - 1)
 
 	b.ResetTimer()
 
@@ -990,6 +1148,8 @@ sampling:
 	if v, ok := firstErr.Load().(string); ok {
 		res.FirstErr = v
 	}
+
+	res.Used = min(next.Load()+1, work.n) - work.first
 
 	lats, done := capacityLatencies(times, warmEnd, end)
 
@@ -1319,7 +1479,7 @@ func capacityRate(v, scale float64, format string) string {
 }
 
 // capacityTable is one operation's readable result.
-func capacityTable(op capacityOp, steps []capacityStep, peak int, limit, evidence, stopReason string) string {
+func capacityTable(op capacityOp, steps []capacityStep, peak int, limit, evidence, stopReason string, times capacityTimes) string {
 	var sb strings.Builder
 
 	fmt.Fprintf(&sb, "== %s: %s\n", op.name, op.about)
@@ -1362,8 +1522,13 @@ func capacityTable(op capacityOp, steps []capacityStep, peak int, limit, evidenc
 
 	_ = tw.Flush()
 
+	timeLine := fmt.Sprintf("Time: %v (data loads %v, steps %v, schema reset, store opens and checkpoints %v).\n",
+		times.total.Round(100*time.Millisecond), times.load.Round(100*time.Millisecond), times.steps.Round(100*time.Millisecond),
+		(times.total - times.load - times.steps).Round(100*time.Millisecond))
+
 	if peak < 0 {
 		fmt.Fprintf(&sb, "Peak: none, no step ran without errors over a measured window (%s). Stopped: %s.\n", evidence, stopReason)
+		sb.WriteString(timeLine)
 
 		return sb.String()
 	}
@@ -1373,6 +1538,7 @@ func capacityTable(op capacityOp, steps []capacityStep, peak int, limit, evidenc
 		p.TxPerSec, peak+1, p.Workers, p.Flushes, p.Pool, p.P99.Round(10*time.Microsecond))
 	fmt.Fprintf(&sb, "Limit: %s. Evidence: %s.\n", limit, evidence)
 	fmt.Fprintf(&sb, "Top waits at the peak: %s. Stopped: %s.\n", p.TopWaits, stopReason)
+	sb.WriteString(timeLine)
 
 	return sb.String()
 }
@@ -1672,32 +1838,37 @@ func TestCapacityStepErrorIsNotRetried(t *testing.T) {
 
 	cfg := capacityLoopConfig()
 	cfg.maxItems = 1_000_000 // room to retry, so only the error stops it
-	prepared := 0
 
-	op := capacityOp{name: "failing", perCall: 1, guessRate: 1,
-		tune: func(*settings.Settings, int) {},
-		prepare: func(_ *testing.B, _ *Store, _ context.Context, _ int) capacityWork {
-			prepared++
+	var loaded, grows int
 
-			return capacityWork{n: 1, perCall: 1, call: func(context.Context, int64) error {
-				return errors.NewProcessingError("refused")
-			}}
+	op := capacityOp{name: "failing", perCall: 1, tune: func(*settings.Settings, int) {}}
+	src := &capacitySource{
+		n: func() int64 { return int64(loaded) },
+		grow: func(*testing.B, *Store, context.Context, int) {
+			grows++
+			loaded++ // one call per load, so the step runs out at once
 		},
+		call: func(context.Context, *Store, int64) error { return errors.NewProcessingError("refused") },
 	}
 
-	var res capacityStep
+	var (
+		res  capacityStep
+		next int64
+	)
 
 	testing.Benchmark(func(b *testing.B) {
 		if b.N > 1 {
 			return
 		}
 
-		res = runCapacityStep(b, cfg, op, 2, 1)
+		setup, ctx := benchStoreWith(b, nil)
+		res, next = runCapacityStep(b, cfg, op, 2, src, setup, ctx, 0, 1001)
 	})
 
 	require.Equal(t, int64(1), res.Errors)
 	require.True(t, res.RanDry)
-	require.Equal(t, 1, prepared, "a step with an error is not prepared again, so the error reaches the ramp")
+	require.Equal(t, int64(1), next, "the next step starts after the call this one used")
+	require.Equal(t, 1, grows, "a step with an error is not loaded and run again, so the error reaches the ramp")
 
 	stop, why := capacityShouldStop([]capacityStep{res}, cfg)
 	require.True(t, stop)
