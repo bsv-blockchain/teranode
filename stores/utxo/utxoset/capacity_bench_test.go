@@ -345,7 +345,12 @@ func capacityOps(cfg capacityConfig) []capacityOp {
 					},
 					call: func(ctx context.Context, s *Store, i int64) error {
 						pop := int64(len(hashes))
-						_, err := s.Get(ctx, hashes[(i%pop)*stride%pop])
+						h := hashes[(i%pop)*stride%pop]
+
+						meta, err := s.Get(ctx, h)
+						if err == nil && meta == nil {
+							return errors.NewProcessingError("no metadata returned for stored transaction %s", h)
+						}
 
 						return err
 					},
@@ -759,7 +764,7 @@ func BenchmarkCapacity(b *testing.B) {
 
 	for _, op := range capacityOps(cfg) {
 		b.Run(op.name, func(b *testing.B) {
-			table, took := runCapacityOp(b, cfg, op)
+			table, took, _ := runCapacityOp(b, cfg, op)
 			tables = append(tables, table)
 			spent = append(spent, fmt.Sprintf("%s %v", op.name, took.Round(100*time.Millisecond)))
 		})
@@ -803,7 +808,7 @@ type capacityTimes struct {
 
 // runCapacityOp ramps one operation on one schema, reset when the operation starts, and returns
 // its table. Its data is loaded through a setup store that stays open for the whole ramp.
-func runCapacityOp(b *testing.B, cfg capacityConfig, op capacityOp) (string, time.Duration) {
+func runCapacityOp(b *testing.B, cfg capacityConfig, op capacityOp) (string, time.Duration, []capacityStep) {
 	opStart := time.Now()
 
 	// The drain batcher runs about a tenth slower over the first seconds of a fresh store, so it
@@ -889,15 +894,15 @@ func runCapacityOp(b *testing.B, cfg capacityConfig, op capacityOp) (string, tim
 	times.total = time.Since(opStart)
 
 	if len(results) == 0 {
-		return fmt.Sprintf("== %s: no step completed\n", op.name), times.total
+		return fmt.Sprintf("== %s: no step completed\n", op.name), times.total, results
 	}
 
 	peak := capacityPeak(results, cfg.measure/2)
 	if peak < 0 {
-		return capacityTable(op, results, peak, "none", "no step ran without errors over at least half a measured window; first error: "+results[0].FirstErr, stopReason, times), times.total
+		return capacityTable(op, results, peak, "none", "no step ran without errors over at least half a measured window; first error: "+results[0].FirstErr, stopReason, times), times.total, results
 	}
 
-	limit, evidence := nameCapacityLimit(op, results, peak, listEnded, runtime.GOMAXPROCS(0))
+	limit, evidence := nameCapacityLimit(op, results, peak, listEnded, runtime.GOMAXPROCS(0), cfg.measure/2)
 	p := results[peak]
 
 	b.Run("peak", func(b *testing.B) {
@@ -911,7 +916,7 @@ func runCapacityOp(b *testing.B, cfg capacityConfig, op capacityOp) (string, tim
 		}
 	})
 
-	return capacityTable(op, results, peak, limit, evidence, stopReason, times), times.total
+	return capacityTable(op, results, peak, limit, evidence, stopReason, times), times.total, results
 }
 
 // runCapacityStep tops the operation's data up to need calls past first through the setup store,
@@ -1290,8 +1295,8 @@ func capacityShouldStop(steps []capacityStep, cfg capacityConfig) (bool, string)
 	// A step the data budget cut short cannot be compared with the others, and the next one would
 	// be shorter still.
 	if cfg.measure > 0 && last.Window < cfg.measure/2 {
-		return true, fmt.Sprintf("the data ran out with %v of the %v window measured; raise CAPACITY_MAX_ITEMS",
-			last.Window.Round(100*time.Millisecond), cfg.measure)
+		return true, fmt.Sprintf("the data ran out with %v of the %v window measured, after the step was loaded and run "+
+			"again up to three times or CAPACITY_MAX_ITEMS was reached", last.Window.Round(100*time.Millisecond), cfg.measure)
 	}
 
 	if cfg.p99Limit > 0 && last.P99 > cfg.p99Limit {
@@ -1385,7 +1390,7 @@ var capacityServerBuckets = []string{bucketCPU, bucketWALIns, bucketWALFlush, bu
 // extra work waited there. Backends waiting on the client (idle in a transaction between its
 // statements) are reported but name the limit only when no queue inside Postgres grew by a quarter
 // as much, because on a saturated machine every round trip slows and they grow whatever the limit is.
-func nameCapacityLimit(op capacityOp, steps []capacityStep, peak int, listEnded bool, gomaxprocs int) (string, string) {
+func nameCapacityLimit(op capacityOp, steps []capacityStep, peak int, listEnded bool, gomaxprocs int, minWindow time.Duration) (string, string) {
 	p := steps[peak]
 	evidence := capacityBucketSummary(p)
 
@@ -1431,16 +1436,20 @@ func nameCapacityLimit(op capacityOp, steps []capacityStep, peak int, listEnded 
 		return "host CPU", evidence
 	}
 
-	grew, delta := "", 0.0
+	grew := ""
 
 	other, sign, against := peak+1, 1.0, "the next step added"
 	if peak+1 >= len(steps) {
 		other, sign, against = peak-1, -1.0, "the peak added over the step before it"
 	}
 
-	if other >= 0 && steps[other].Samples == 0 {
-		evidence += "; the step beside the peak has no wait samples to compare with"
-		other = -1
+	// Growth is read only against a step measured like the peak: without errors, with wait samples
+	// and over at least minWindow.
+	if other >= 0 {
+		if s := steps[other]; s.Errors > 0 || s.Samples == 0 || s.Window < minWindow {
+			evidence += "; the step beside the peak had errors, no wait samples or under half a window measured, so nothing compares"
+			other = -1
+		}
 	}
 
 	if other >= 0 {
@@ -1476,7 +1485,7 @@ func nameCapacityLimit(op capacityOp, steps []capacityStep, peak int, listEnded 
 			parts = append(parts, fmt.Sprintf("%s %+.0f", g.bucket, g.d))
 
 			if grew == "" && g.bucket != bucketClient && g.d >= clientGrew/4 {
-				grew, delta = g.bucket, g.d
+				grew = g.bucket
 			}
 		}
 
@@ -1495,16 +1504,22 @@ func nameCapacityLimit(op capacityOp, steps []capacityStep, peak int, listEnded 
 		}
 	}
 
+	// No queue was seen to grow, so no wait names the limit; the largest one is only evidence.
 	if grew == "" {
+		largest, most := "", 0.0
+
 		for _, k := range capacityServerBuckets {
-			if p.Buckets[k] > delta {
-				grew, delta = k, p.Buckets[k]
+			if p.Buckets[k] > most {
+				largest, most = k, p.Buckets[k]
 			}
 		}
-	}
 
-	if grew == "" {
-		return "unknown", "no backend was seen waiting inside Postgres; " + evidence
+		if largest == "" {
+			return "unknown", "no backend was seen waiting inside Postgres; " + evidence
+		}
+
+		return "unknown", fmt.Sprintf("no queue inside Postgres was seen to grow beside the peak; the largest wait at the peak was %s; %s",
+			capacityBucketNames[largest], evidence)
 	}
 
 	if grew == bucketCPU && p.ServerCores >= 0 {
@@ -1678,7 +1693,7 @@ func TestNameCapacityLimit(t *testing.T) {
 
 	step := func(workers int, rate float64, buckets map[string]float64) capacityStep {
 		return capacityStep{Workers: workers, Pool: workers, TxPerSec: rate, BusyConns: float64(workers),
-			Buckets: buckets, ServerCores: -1, HostCores: -1, Samples: 16}
+			Buckets: buckets, ServerCores: -1, HostCores: -1, Samples: 16, Window: time.Second}
 	}
 
 	clientBound := step(64, 5000, map[string]float64{bucketCPU: 5})
@@ -1695,6 +1710,9 @@ func TestNameCapacityLimit(t *testing.T) {
 
 	unsampledBefore := step(256, 8000, map[string]float64{})
 	unsampledBefore.Samples = 0
+
+	cutShort := step(512, 8000, map[string]float64{bucketCPU: 10, bucketWALIns: 90})
+	cutShort.Window = time.Second / 10
 
 	unsampled := step(512, 9000, map[string]float64{})
 	unsampled.Samples, unsampled.BusyConns, unsampled.SampleFailures = 0, 0, 3
@@ -1740,10 +1758,14 @@ func TestNameCapacityLimit(t *testing.T) {
 		{"step before the peak unsampled", single, []capacityStep{
 			unsampledBefore,
 			step(512, 9000, map[string]float64{bucketCPU: 10, bucketClient: 100}),
-		}, 1, false, "Postgres CPU"},
+		}, 1, false, "unknown"},
+		{"step after the peak cut short", single, []capacityStep{
+			step(256, 9000, map[string]float64{bucketCPU: 10}),
+			cutShort,
+		}, 0, false, "unknown"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, evidence := nameCapacityLimit(tc.op, tc.steps, tc.peak, tc.listEnded, 8)
+			got, evidence := nameCapacityLimit(tc.op, tc.steps, tc.peak, tc.listEnded, 8, time.Second/2)
 			require.Equal(t, tc.want, got, evidence)
 		})
 	}
@@ -1950,8 +1972,8 @@ func TestCapacityStepErrorIsNotRetried(t *testing.T) {
 	require.Contains(t, why, "error")
 }
 
-// Every operation's real source runs one small step against the store, loading, calling and
-// advancing as in a full run, and reports a peak with no errors.
+// Every operation's real source runs two small steps against the store, as in a full run: a peak
+// with no errors, and one stored row per call, so the second step used fresh inputs.
 func TestCapacityOperationsRun(t *testing.T) {
 	capacityLoopDB(t)
 
@@ -1972,14 +1994,17 @@ func TestCapacityOperationsRun(t *testing.T) {
 		t.Run(op.name, func(t *testing.T) {
 			op.steps = []int{2, 4} // two steps, so the second runs on where the first stopped
 
-			var table string
+			var (
+				table string
+				steps []capacityStep
+			)
 
 			testing.Benchmark(func(b *testing.B) {
 				if b.N > 1 {
 					return
 				}
 
-				table, _ = runCapacityOp(b, cfg, op)
+				table, _, steps = runCapacityOp(b, cfg, op)
 			})
 
 			require.Contains(t, table, "Peak: ", table)
@@ -1987,17 +2012,29 @@ func TestCapacityOperationsRun(t *testing.T) {
 			require.NotContains(t, table, "Peak: none", table)
 			require.NotContains(t, table, "errors", table)
 
-			// Each operation starts on an emptied schema, so what is left is this operation's work.
-			check := map[string]string{
-				"create":                  "SELECT count(*) FROM tx_ident",
-				"spend_and_create_single": "SELECT count(*) FROM spend_journal",
-				"spend_and_create_drain":  "SELECT count(*) FROM spend_journal",
-				"spend":                   "SELECT count(*) FROM spend_journal",
-				"set_mined":               "SELECT count(*) FROM tx_mined",
+			// Each operation starts on an emptied schema, so the rows left are this operation's work: one
+			// per call, or per transaction marked. A step that repeated the inputs of the one before it
+			// would leave fewer.
+			want := map[string]struct {
+				query   string
+				perCall int64
+			}{
+				"create":                  {"SELECT count(*) FROM tx_ident", 1},
+				"spend_and_create_single": {"SELECT count(*) FROM spend_journal", 1},
+				"spend_and_create_drain":  {"SELECT count(*) FROM spend_journal", 1},
+				"spend":                   {"SELECT count(*) FROM spend_journal", 1},
+				"set_mined":               {"SELECT count(*) FROM tx_mined", int64(cfg.setMinedBatch)},
 			}[op.name]
-			if check == "" {
-				return
+			if want.query == "" {
+				return // Get checks each read in its call
 			}
+
+			var used int64
+			for _, s := range steps {
+				used += s.Used
+			}
+
+			require.Len(t, steps, 2)
 
 			conn, err := pgx.Connect(context.Background(), testDSN(t))
 			require.NoError(t, err)
@@ -2005,8 +2042,8 @@ func TestCapacityOperationsRun(t *testing.T) {
 			defer func() { _ = conn.Close(context.Background()) }()
 
 			var rows int64
-			require.NoError(t, conn.QueryRow(context.Background(), check).Scan(&rows))
-			require.Positive(t, rows, "the calls reached the store: %s", check)
+			require.NoError(t, conn.QueryRow(context.Background(), want.query).Scan(&rows))
+			require.Equal(t, used*want.perCall, rows, "%s after %d calls over two steps", want.query, used)
 		})
 	}
 }
