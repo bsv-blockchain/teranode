@@ -195,8 +195,7 @@ const indexBatchOps = 1 << 16
 // The order within a subtree is txid order: the store keeps which block and subtree a transaction
 // is in, not where in the subtree.
 type SourceIndex struct {
-	db  *pebble.DB
-	dir string
+	db *scratchDB
 }
 
 // OpenSourceIndex creates an empty index in dir, which must not exist. Close removes dir.
@@ -206,18 +205,18 @@ func OpenSourceIndex(dir string) (*SourceIndex, error) {
 		return nil, err
 	}
 
-	return &SourceIndex{db: db, dir: dir}, nil
+	return &SourceIndex{db: db}, nil
 }
 
 // Close closes the index and removes its directory.
 func (x *SourceIndex) Close() error {
-	return closeScratchDB(x.db, x.dir)
+	return x.db.close()
 }
 
 // IndexWriter writes to a SourceIndex in batches. One goroutine uses each writer; several writers
 // may write to one index at once.
 type IndexWriter struct {
-	db    *pebble.DB
+	db    *scratchDB
 	batch *pebble.Batch
 	ops   int
 }
@@ -282,7 +281,7 @@ func (w *IndexWriter) Flush() error {
 		return nil
 	}
 
-	if err := w.batch.Commit(pebble.NoSync); err != nil {
+	if err := w.db.commit(w.batch); err != nil {
 		return errors.NewStorageError("could not write the numbering index", err)
 	}
 
@@ -301,7 +300,12 @@ func (w *IndexWriter) Close() error {
 	}
 
 	err := w.Flush()
-	_ = w.batch.Close()
+
+	// After a background error a commit may still hold the batch.
+	if w.db.failed() == nil {
+		_ = w.batch.Close()
+	}
+
 	w.batch = nil
 
 	return err

@@ -5,10 +5,14 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/cockroachdb/pebble/v2/vfs"
+	"github.com/cockroachdb/pebble/v2/vfs/errorfs"
 	"github.com/stretchr/testify/require"
 )
 
@@ -44,6 +48,92 @@ func TestDiskSeen(t *testing.T) {
 
 	_, err = os.Stat(dir)
 	require.True(t, os.IsNotExist(err), "Close removes the directory")
+}
+
+// A scratch volume that fills makes every flush fail, and pebble retries it and then stalls writes
+// with no way to cancel them. Each writer returns the flush's error instead of hanging.
+func TestScratchWritersStopOnAFailedFlush(t *testing.T) {
+	cases := []struct {
+		name string
+		open func(t *testing.T, dir string) (write func(chainhash.Hash) error, closeDB func() error)
+	}{
+		{name: "placed transactions", open: func(t *testing.T, dir string) (func(chainhash.Hash) error, func() error) {
+			s, err := OpenDiskSeen(dir, ScratchCacheMiB)
+			require.NoError(t, err)
+
+			return func(txid chainhash.Hash) error { _, err := s.Add(txid); return err }, s.Close
+		}},
+		{name: "numbering index", open: func(t *testing.T, dir string) (func(chainhash.Hash) error, func() error) {
+			x, err := OpenSourceIndex(dir)
+			require.NoError(t, err)
+
+			w := x.Writer()
+
+			return func(txid chainhash.Hash) error { return w.AddCopy(txid, mined(1, 1, 0)) },
+				func() error { _ = w.Close(); return x.Close() }
+		}},
+	}
+
+	// A late failure comes after the writer already waits in the write stall.
+	for _, late := range []bool{false, true} {
+		for _, tc := range cases {
+			t.Run(tc.name+", late "+strconv.FormatBool(late), func(t *testing.T) {
+				scratchWriterStopsOnAFailedFlush(t, tc.open, late)
+			})
+		}
+	}
+}
+
+func scratchWriterStopsOnAFailedFlush(t *testing.T, open func(t *testing.T, dir string) (func(chainhash.Hash) error, func() error), late bool) {
+	full := &errorfs.Toggle{Injector: errorfs.InjectorFunc(func(op errorfs.Op) error {
+		if op.Kind == errorfs.OpCreate && strings.HasSuffix(op.Path, ".sst") {
+			if late {
+				time.Sleep(5 * time.Second)
+			}
+
+			return syscall.ENOSPC
+		}
+
+		return nil
+	})}
+
+	scratchFS = errorfs.Wrap(vfs.Default, full)
+	t.Cleanup(func() { scratchFS = nil })
+
+	dir := filepath.Join(t.TempDir(), "scratch")
+	write, closeDB := open(t, dir)
+
+	full.On()
+
+	done := make(chan error, 1)
+
+	go func() {
+		var txid chainhash.Hash
+
+		// Far past the memtables pebble holds before it stalls writes.
+		for range 8 * scratchMemTables * scratchMemTable / 32 {
+			_, _ = rand.Read(txid[:])
+
+			if err := write(txid); err != nil {
+				done <- err
+				return
+			}
+		}
+
+		done <- nil
+	}()
+
+	select {
+	case err := <-done:
+		require.ErrorContains(t, err, "no space left on device")
+	case <-time.After(2 * time.Minute):
+		require.FailNow(t, "the writer hangs on a volume that is full")
+	}
+
+	require.Error(t, closeDB(), "closing reports the failed flush")
+
+	_, err := os.Stat(dir)
+	require.True(t, os.IsNotExist(err), "the scratch directory is removed")
 }
 
 // The default cache holds blocks beside the memtables pebble reserves from it: reading back flushed

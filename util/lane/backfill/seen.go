@@ -2,11 +2,14 @@ package backfill
 
 import (
 	"os"
+	"sync"
+	"sync/atomic"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/cockroachdb/pebble/v2"
 	"github.com/cockroachdb/pebble/v2/bloom"
+	"github.com/cockroachdb/pebble/v2/vfs"
 )
 
 // diskSeenBatch is how many additions a DiskSeen holds in its batch before writing them on. It
@@ -35,10 +38,9 @@ const (
 // DiskSeen is a Seen kept in a pebble database of its own, for a numbering whose transactions do
 // not fit in memory. It keeps no log: a crash loses it, and each Number needs an empty one anyway.
 type DiskSeen struct {
-	db      *pebble.DB
+	db      *scratchDB
 	batch   *pebble.Batch
 	pending int
-	dir     string
 }
 
 // maxSeenCacheMiB is the largest block cache, 1 TiB, a DiskSeen accepts.
@@ -65,11 +67,15 @@ func OpenDiskSeen(dir string, cacheMiB int) (*DiskSeen, error) {
 		return nil, err
 	}
 
-	return &DiskSeen{db: db, batch: db.NewIndexedBatch(), dir: dir}, nil
+	return &DiskSeen{db: db, batch: db.NewIndexedBatch()}, nil
 }
 
 // Add implements Seen.
 func (s *DiskSeen) Add(txid chainhash.Hash) (bool, error) {
+	if err := s.db.failed(); err != nil {
+		return false, err
+	}
+
 	_, closer, err := s.batch.Get(txid[:])
 
 	switch {
@@ -85,7 +91,7 @@ func (s *DiskSeen) Add(txid chainhash.Hash) (bool, error) {
 	}
 
 	if s.pending++; s.pending >= diskSeenBatch {
-		if err = s.batch.Commit(pebble.NoSync); err != nil {
+		if err = s.db.commit(s.batch); err != nil {
 			return false, errors.NewStorageError("could not record the placed transactions", err)
 		}
 
@@ -97,15 +103,67 @@ func (s *DiskSeen) Add(txid chainhash.Hash) (bool, error) {
 
 // Close closes the database and removes its directory.
 func (s *DiskSeen) Close() error {
-	_ = s.batch.Close()
+	// After a background error a commit may still hold the batch.
+	if s.db.failed() == nil {
+		_ = s.batch.Close()
+	}
 
-	return closeScratchDB(s.db, s.dir)
+	return s.db.close()
+}
+
+// scratchFS is the file system of the scratch databases; nil is the operating system's. Tests set it
+// to inject disk errors.
+var scratchFS vfs.FS
+
+// scratchDB is a pebble database openScratchDB created. It keeps the first error of pebble's
+// background work, such as a flush or a compaction that fails on a full volume. Pebble retries a
+// failed flush without end, and once the memtables it holds reach the limit every write waits with
+// no way to cancel it. commit returns that error instead, even to a write already waiting.
+type scratchDB struct {
+	*pebble.DB
+	dir     string
+	fault   atomic.Pointer[error]
+	faulted chan struct{}
+	once    sync.Once
+	// abandoned is set when commit leaves a write waiting in the stall. That write holds pebble's
+	// commit lock, so closing the database would wait for it without end.
+	abandoned atomic.Bool
+}
+
+// failed returns the first background error, or nil.
+func (d *scratchDB) failed() error {
+	if err := d.fault.Load(); err != nil {
+		return errors.NewStorageError("the scratch database %s could not write to disk", d.dir, *err)
+	}
+
+	return nil
+}
+
+// commit writes a batch, or returns the first background error. A commit that waits in pebble's
+// write stall when that error comes is left waiting, and keeps the batch: after an error the owner
+// of the batch does not use or close it again.
+func (d *scratchDB) commit(b *pebble.Batch) error {
+	if err := d.failed(); err != nil {
+		return err
+	}
+
+	done := make(chan error, 1)
+
+	go func() { done <- b.Commit(pebble.NoSync) }()
+
+	select {
+	case err := <-done:
+		return err
+	case <-d.faulted:
+		d.abandoned.Store(true)
+		return d.failed()
+	}
 }
 
 // openScratchDB creates a pebble database in dir, which must not exist, for data the conversion
 // rebuilds on every run: it keeps no write-ahead log, its block cache is bounded, and every level
 // has a Bloom filter, so a lookup of a missing key rarely reads a block.
-func openScratchDB(dir string, merger *pebble.Merger, cacheBytes int64) (*pebble.DB, error) {
+func openScratchDB(dir string, merger *pebble.Merger, cacheBytes int64) (*scratchDB, error) {
 	if _, err := os.Stat(dir); !os.IsNotExist(err) {
 		return nil, errors.NewProcessingError("%s already exists; the conversion builds its scratch data in a new directory", dir)
 	}
@@ -124,12 +182,27 @@ func openScratchDB(dir string, merger *pebble.Merger, cacheBytes int64) (*pebble
 		opts.Levels[i].FilterPolicy = bloom.FilterPolicy(10)
 	}
 
+	if scratchFS != nil {
+		opts.FS = scratchFS
+	}
+
+	d := &scratchDB{dir: dir, faulted: make(chan struct{})}
+
+	opts.EventListener = &pebble.EventListener{BackgroundError: func(err error) {
+		if d.fault.CompareAndSwap(nil, &err) {
+			quietLogger{}.Errorf("scratch database %s: %v", dir, err)
+			d.once.Do(func() { close(d.faulted) })
+		}
+	}}
+
 	db, err := pebble.Open(dir, opts)
 	if err != nil {
 		return nil, errors.NewStorageError("could not create the scratch database %s", dir, err)
 	}
 
-	return db, nil
+	d.DB = db
+
+	return d, nil
 }
 
 // quietLogger drops pebble's routine lines, such as one per database opened, and passes on its
@@ -146,15 +219,21 @@ func (quietLogger) Fatalf(format string, args ...interface{}) {
 	pebble.DefaultLogger.Fatalf(format, args...)
 }
 
-// closeScratchDB closes a database openScratchDB created and removes its directory.
-func closeScratchDB(db *pebble.DB, dir string) error {
-	if err := db.Close(); err != nil {
-		return errors.NewStorageError("could not close the scratch database %s", dir, err)
+// close closes the database and removes its directory. After a background error it reports that
+// error, and still removes the directory. A database with a write left waiting is not closed: the
+// process is ending with the error, and its files go with the directory.
+func (d *scratchDB) close() error {
+	failed := d.failed()
+
+	if !d.abandoned.Load() {
+		if err := d.Close(); err != nil && failed == nil {
+			failed = errors.NewStorageError("could not close the scratch database %s", d.dir, err)
+		}
 	}
 
-	if err := os.RemoveAll(dir); err != nil {
-		return errors.NewStorageError("could not remove the scratch database %s", dir, err)
+	if err := os.RemoveAll(d.dir); err != nil {
+		return errors.NewStorageError("could not remove the scratch database %s", d.dir, err)
 	}
 
-	return nil
+	return failed
 }
