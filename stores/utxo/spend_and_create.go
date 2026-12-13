@@ -631,8 +631,8 @@ func WithPermitRetryBudget(ctx context.Context, s Store) context.Context {
 	return WithPermitRetryUntil(ctx, time.Now().Add(budget))
 }
 
-// permitRetryBounded is a store that says how long one combined SpendAndCreate's finish of a found
-// record may wait, in all, for connection permits.
+// permitRetryBounded is a store that says for how long a combined SpendAndCreate's finish of a found
+// record may go on starting repeats of a call refused for a connection permit.
 type permitRetryBounded interface {
 	PermitRetryBudget() time.Duration
 }
