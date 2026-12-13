@@ -793,6 +793,33 @@ func TestFillLaneCoverage(t *testing.T) {
 		}
 	})
 
+	t.Run("every owed move of a record is made once", func(t *testing.T) {
+		parent := laneParent(t, 55, 2)
+		create(parent, utxo.WithLanePosition(lane.Pack(9, 106)), stub)
+		owing := laneChild(t, parent, 0, 1)
+		spend(owing, lane.Pack(9, 107))
+		create(owing, utxo.WithLanePosition(lane.Pack(9, 108)), utxo.WithParentLanePositions([]uint64{lane.Pack(9, 106)}),
+			utxo.WithSlotMovesOwed([]uint32{0, 1}))
+
+		rec, aErr := client.Get(nil, recordKey(t, store, owing, 0), teranode_aerospike.LaneAuditBins...)
+		require.NoError(t, aErr)
+
+		parentKey, writes := recordKey(t, store, parent, 0), 0
+		t.Cleanup(store.WrapBatchOperateForTest(func(records []aerospike.BatchRecordIfc) {
+			for _, r := range records {
+				if _, isRead := r.(*aerospike.BatchRead); !isRead && bytes.Equal(r.BatchRec().Key.Digest(), parentKey.Digest()) {
+					writes++
+				}
+			}
+		}))
+
+		counts, err := store.FillLaneRecordForTest(ctx, rec, nil)
+		require.NoError(t, err)
+		require.Equal(t, 2, writes, "one slot write per move")
+		require.Equal(t, int64(2), counts[teranode_aerospike.FillOwedMoved])
+		require.Zero(t, counts[teranode_aerospike.FillOwedNotMoved])
+	})
+
 	t.Run("one run writes the genesis row once for many placeholders", func(t *testing.T) {
 		recs := make([]*aerospike.Record, 0, 2)
 
