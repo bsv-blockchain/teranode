@@ -265,9 +265,9 @@ func capacityOps(cfg capacityConfig) []capacityOp {
 				"step value = concurrent flushes (BatcherMaxConcurrent), workers = %d per flush, pool = flushes + max(4, flushes/8)",
 				cfg.drainBatch, cfg.drainWorkersPerFlush),
 			batched:   true,
-			steps:     []int{32, 64, 128, 256, 512, 1024},
+			steps:     []int{64, 128, 256, 512, 1024},
 			perCall:   1,
-			guessRate: 200,
+			guessRate: 100,
 			tune: func(st *settings.Settings, flushes int) {
 				capacitySingleTune(st, flushes)
 				st.UtxoStore.StoreBatcherSize = cfg.drainBatch
@@ -282,9 +282,9 @@ func capacityOps(cfg capacityConfig) []capacityOp {
 		{
 			name:      "create",
 			about:     "Create of a one-output transaction, one database transaction per call; pool = workers",
-			steps:     []int{64, 128, 256, 512, 1024},
+			steps:     []int{128, 256, 512, 1024},
 			perCall:   1,
-			guessRate: 500,
+			guessRate: 300,
 			tune:      capacitySingleTune,
 			source: func() *capacitySource {
 				var txs []*bt.Tx
@@ -356,9 +356,9 @@ func capacityOps(cfg capacityConfig) []capacityOp {
 			about: fmt.Sprintf("SetMinedMulti of %d transactions per call, on the longest chain, over %d stored transactions, "+
 				"each pass over them in a new block at the same height; pool = workers; tx/s counts transactions",
 				cfg.setMinedBatch, cfg.setMinedPopulation),
-			steps:     []int{16, 32, 64, 128, 256},
+			steps:     []int{32, 64, 128, 256},
 			perCall:   cfg.setMinedBatch,
-			guessRate: 16_000,
+			guessRate: 12_000,
 			tune:      capacitySingleTune,
 			source: func() *capacitySource {
 				var hashes []*chainhash.Hash
