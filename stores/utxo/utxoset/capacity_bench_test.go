@@ -523,6 +523,7 @@ type capacityStep struct {
 	Samples                       int   // wait-event samples taken over the window
 	Used                          int64 // calls handed out, the ones in the warmup included
 	LoadTime, StepTime            time.Duration
+	CheckpointTime, OpenTime      time.Duration
 	BusyConns                     float64 // mean acquired pool connections, client side
 	Backends                      float64 // mean sampled server backends active or idle in transaction
 	Buckets                       map[string]float64
@@ -774,7 +775,7 @@ func capacityServerHeader(b *testing.B, cfg capacityConfig) string {
 
 // capacityTimes is where an operation's wall time went.
 type capacityTimes struct {
-	load, steps, total time.Duration
+	load, steps, checkpoints, opens, total time.Duration
 }
 
 // runCapacityOp ramps one operation on one schema, reset when the operation starts, and returns
@@ -835,6 +836,8 @@ func runCapacityOp(b *testing.B, cfg capacityConfig, op capacityOp) (string, tim
 
 		times.load += res.LoadTime
 		times.steps += res.StepTime
+		times.checkpoints += res.CheckpointTime
+		times.opens += res.OpenTime
 
 		if !ok || res.Workers == 0 {
 			stopReason, listEnded = "the step failed", false
@@ -893,8 +896,8 @@ func runCapacityStep(b *testing.B, cfg capacityConfig, op capacityOp, level int,
 	maxCalls := int64(max(cfg.maxItems/op.perCall, 1))
 
 	var (
-		res        capacityStep
-		load, step time.Duration
+		res                           capacityStep
+		load, step, checkpoint, opens time.Duration
 	)
 
 	for attempt := 0; ; attempt++ {
@@ -904,19 +907,25 @@ func runCapacityStep(b *testing.B, cfg capacityConfig, op capacityOp, level int,
 			load += time.Since(t)
 		}
 
+		t := time.Now()
 		s := capacityOpenStore(b, ctx, pool, func(st *settings.Settings) { op.tune(st, flushes) })
+		opens += time.Since(t)
 
 		// Every step starts with the dirty pages of the load and the steps before it written, so
 		// each measures its own full-page images.
+		t = time.Now()
 		_, err := s.pool.Exec(ctx, "CHECKPOINT")
 		require.NoError(b, err, "CHECKPOINT needs a superuser or the pg_checkpoint role")
+		checkpoint += time.Since(t)
 
-		t := time.Now()
+		t = time.Now()
 		res = measureCapacityStep(b, cfg, s, ctx, capacityWork{first: first, n: src.n(), perCall: op.perCall,
 			call: func(ctx context.Context, i int64) error { return src.call(ctx, s, i) }}, workers)
 		step += time.Since(t)
 
+		t = time.Now()
 		require.NoError(b, s.Close(ctx))
+		opens += time.Since(t)
 
 		first += res.Used
 
@@ -928,7 +937,7 @@ func runCapacityStep(b *testing.B, cfg capacityConfig, op capacityOp, level int,
 	}
 
 	res.Level, res.Workers, res.Flushes, res.Pool = level, workers, flushes, pool
-	res.LoadTime, res.StepTime = load, step
+	res.LoadTime, res.StepTime, res.CheckpointTime, res.OpenTime = load, step, checkpoint, opens
 
 	return res, first
 }
@@ -1522,9 +1531,10 @@ func capacityTable(op capacityOp, steps []capacityStep, peak int, limit, evidenc
 
 	_ = tw.Flush()
 
-	timeLine := fmt.Sprintf("Time: %v (data loads %v, steps %v, schema reset, store opens and checkpoints %v).\n",
-		times.total.Round(100*time.Millisecond), times.load.Round(100*time.Millisecond), times.steps.Round(100*time.Millisecond),
-		(times.total - times.load - times.steps).Round(100*time.Millisecond))
+	round := func(d time.Duration) time.Duration { return d.Round(100 * time.Millisecond) }
+	timeLine := fmt.Sprintf("Time: %v (data loads %v, steps %v, checkpoints %v, store opens and closes %v, other %v).\n",
+		round(times.total), round(times.load), round(times.steps), round(times.checkpoints), round(times.opens),
+		round(times.total-times.load-times.steps-times.checkpoints-times.opens))
 
 	if peak < 0 {
 		fmt.Fprintf(&sb, "Peak: none, no step ran without errors over a measured window (%s). Stopped: %s.\n", evidence, stopReason)
