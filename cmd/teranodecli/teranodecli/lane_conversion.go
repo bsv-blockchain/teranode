@@ -73,7 +73,8 @@ new --manifest path.
 --count-only writes the manifest of the numbering when the scan finds no fault and no read fails,
 gaps or not, prints how many positions it assigns in how many blocks and lists the gaps, and records
 no segment and no position. A fault or a failed read stops it before the manifest, as it stops a run
-without it. Run it again with the same --manifest after a failure: it continues the manifest, and
+without it, and so does a main-chain block whose mined step has not run, whose transactions it would
+count in the suffix. Run it again with the same --manifest after a failure: it continues the manifest, and
 refuses one that the frozen store no longer gives. A store synced at shadow gets the manifest of an empty segment.
 
 The scan builds its numbering index, and a run that numbers a manifest from it also builds the set
@@ -606,6 +607,12 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 
 	if incomplete > 0 {
 		return errors.NewProcessingError("%s is incomplete: %d reads failed, one of them: %s; nothing was recorded, so run it again", laneConversionCommand, incomplete, tally.ReadFailure)
+	}
+
+	// A block whose mined step has not run names none of its transactions, so a count would put
+	// them in the suffix.
+	if n := tally.Counts[audit.BlocksGap]; opts.countOnly && n > 0 {
+		return errors.NewProcessingError("%d main-chain blocks have no rows because their mined step has not run, so their transactions would be counted in the suffix; nothing was recorded", n)
 	}
 
 	if opts.countOnly {

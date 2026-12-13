@@ -373,16 +373,32 @@ func TestRunLaneConversionRefusesWithoutWriting(t *testing.T) {
 }
 
 // A main-chain block stored but not yet through its mined step has no rows; completion waits for
-// it and says how to clear it.
+// it and says how to clear it. A count waits too: the block's transactions would land in the suffix.
 func TestRunLaneConversionRefusesABlockWithoutRows(t *testing.T) {
-	c := newLaneConversionHarness(t)
-	c.storeBlock(false, true)
+	cases := []struct {
+		name      string
+		countOnly bool
+		wantErr   string
+	}{
+		{name: "record", wantErr: "numbered or filled"},
+		{name: "count only", countOnly: true, wantErr: "mined step has not run"},
+	}
 
-	out, err := c.run(c.chain, c.scan(), "m", false)
-	require.ErrorContains(t, err, "numbered or filled", out)
-	require.Contains(t, out, "gap: "+string(audit.BlocksGap))
-	require.Contains(t, out, "start teranode so the mined step writes the block's rows, stop it, and run again")
-	require.Empty(t, c.segments())
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newLaneConversionHarness(t)
+			c.storeBlock(false, true)
+
+			out, err := c.runWith(c.chain, c.scan(), laneConversionOptions{manifest: filepath.Join(c.dir, "m"), countOnly: tc.countOnly})
+			require.ErrorContains(t, err, tc.wantErr, out)
+			require.Contains(t, out, "gap: "+string(audit.BlocksGap))
+			require.Contains(t, out, "start teranode so the mined step writes the block's rows, stop it, and run again")
+			require.Empty(t, c.segments())
+
+			_, err = os.Stat(filepath.Join(c.dir, "m"))
+			require.True(t, os.IsNotExist(err), "no manifest written")
+		})
+	}
 }
 
 // failingChain fails one write, as a run killed at that point leaves the store.
