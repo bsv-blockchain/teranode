@@ -1,6 +1,7 @@
 package subtreeprocessor
 
 import (
+	"context"
 	"sync"
 	"sync/atomic"
 
@@ -27,7 +28,8 @@ type bucketBatch struct {
 // before closeAndWait(), which closes the channels, joins the workers and
 // returns the first insert error.
 type bucketInserter struct {
-	m *SortedHashSet
+	ctx context.Context
+	m   *SortedHashSet
 	// Each channel carries one message per submit() call holding ALL of that
 	// submit's batches for the worker — one send per (submitter, worker)
 	// instead of one per (submitter, bucket). The per-bucket variant produced
@@ -44,8 +46,8 @@ type bucketInserter struct {
 }
 
 // newBucketInserter starts numWorkers insert workers for m. numWorkers is
-// clamped to [1, m.Partitions()].
-func newBucketInserter(m *SortedHashSet, numWorkers int) *bucketInserter {
+// clamped to [1, m.Partitions()]. Cancellation skips queued batches.
+func newBucketInserter(ctx context.Context, m *SortedHashSet, numWorkers int) *bucketInserter {
 	if numWorkers < 1 {
 		numWorkers = 1
 	}
@@ -55,6 +57,7 @@ func newBucketInserter(m *SortedHashSet, numWorkers int) *bucketInserter {
 	}
 
 	ins := &bucketInserter{
+		ctx:        ctx,
 		m:          m,
 		channels:   make([]chan []bucketBatch, numWorkers),
 		numWorkers: numWorkers,
@@ -72,6 +75,10 @@ func newBucketInserter(m *SortedHashSet, numWorkers int) *bucketInserter {
 
 			for batches := range ch {
 				for _, batch := range batches {
+					if ins.ctx.Err() != nil {
+						return
+					}
+
 					if err := ins.m.PutMultiBucket(int(batch.bucket), batch.hashes); err != nil {
 						ins.recordErr(err)
 						// Keep draining so submitters never block on a full
@@ -91,6 +98,9 @@ func (ins *bucketInserter) submit(buckets map[uint16][]chainhash.Hash) error {
 	if ins.closed.Load() {
 		return errors.NewProcessingError("bucketInserter is closed, submit rejected")
 	}
+	if err := ins.ctx.Err(); err != nil {
+		return err
+	}
 
 	perWorker := make([][]bucketBatch, ins.numWorkers)
 
@@ -105,11 +115,15 @@ func (ins *bucketInserter) submit(buckets map[uint16][]chainhash.Hash) error {
 
 	for w, batches := range perWorker {
 		if len(batches) > 0 {
-			ins.channels[w] <- batches
+			select {
+			case <-ins.ctx.Done():
+				return ins.ctx.Err()
+			case ins.channels[w] <- batches:
+			}
 		}
 	}
 
-	return nil
+	return ins.ctx.Err()
 }
 
 // closeAndWait closes the worker channels, joins the workers and returns the

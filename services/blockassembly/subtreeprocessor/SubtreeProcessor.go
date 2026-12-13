@@ -10699,7 +10699,7 @@ func (stp *SubtreeProcessor) createTransactionMap(ctx context.Context, blockSubt
 	// the pool to runnable parallelism. Under a cgroup CPU quota (the normal
 	// container/k8s deployment) NumCPU() reports host cores and would
 	// oversubscribe. Matches map.go and the errgroup limit at line ~2292.
-	inserter := newBucketInserter(transactionMap, workers)
+	inserter := newBucketInserter(ctx, transactionMap, workers)
 
 	// the group's context ends with g.Wait: the caller's is the one that says the build was cancelled
 	callerCtx := ctx
