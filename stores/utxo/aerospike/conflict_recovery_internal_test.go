@@ -348,9 +348,16 @@ func TestRestoreConflictSpendsCountsEachRestoredSpend(t *testing.T) {
 			chunked[i] = &copied
 		}
 
-		widest := 0
+		widest, oneReplica := 0, 0
 		s.batchOperateFn = func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
 			widest = max(widest, len(records))
+
+			for _, r := range records {
+				if read, ok := r.(*aerospike.BatchRead); ok && read.Policy.ReadModeAP != aerospike.ReadModeAPAll {
+					oneReplica++
+				}
+			}
+
 			return s.client.BatchOperate(policy, records)
 		}
 		t.Cleanup(func() { s.batchOperateFn = nil })
@@ -358,6 +365,7 @@ func TestRestoreConflictSpendsCountsEachRestoredSpend(t *testing.T) {
 		carried := laneSpendCount(t, "yes")
 		require.NoError(t, s.RestoreConflictSpends(ctx, chunked, 2))
 		require.Equal(t, 1, widest, "no batch may carry more keys than maxBatchKeys")
+		require.Zero(t, oneReplica, "spenders are read from every replica")
 		require.InDelta(t, carried+3, laneSpendCount(t, "yes"), 0, "every spend carried its spender's position")
 
 		key, err := aerospike.NewKey(s.namespace, s.setName, spends[0].TxID.CloneBytes())

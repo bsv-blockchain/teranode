@@ -282,7 +282,10 @@ func (s *Store) restoredSpenderPositions(ctx context.Context, spends []*utxo.Spe
 		}
 	}
 
+	// Every replica is read: a replica that answers not found while the cluster migrates would leave
+	// the restored slot empty. A restore is rare, so the wider read costs little.
 	readPolicy := as.NewBatchReadPolicy()
+	readPolicy.ReadModeAP = as.ReadModeAPAll
 	records := make([]as.BatchRecordIfc, len(spenders))
 
 	for i := range spenders {
