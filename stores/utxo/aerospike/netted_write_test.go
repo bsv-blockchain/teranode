@@ -2750,7 +2750,16 @@ func TestReleaseUnfinished(t *testing.T) {
 		wrong.Inputs[1].PreviousTxSatoshis++
 		require.Equal(t, *tx.TxIDChainHash(), *wrong.TxIDChainHash())
 
-		released, err := store.ReleaseUnfinished(ctx, wrong, *tx.TxIDChainHash(), height)
+		// The retry with the stored hash meets three connection-permit refusals, and is sent again.
+		arm, refused := refuseFirstPermits(store, 3)
+		store.SetGiveBackBeforeRetryForTest(arm)
+		t.Cleanup(func() { store.SetGiveBackBeforeRetryForTest(nil) })
+
+		releaseCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+
+		released, err := store.ReleaseUnfinished(releaseCtx, wrong, *tx.TxIDChainHash(), height)
+		require.Equal(t, int64(3), refused.Load())
 		require.NoError(t, err)
 		require.True(t, released)
 		requireUnspent(t, store, x, 0)

@@ -75,8 +75,9 @@ type UnfinishedListWriter interface {
 	// recorded long ago, as main leaves a transaction refused at an immature, frozen or hash-mismatched
 	// input: with no record. It marks the
 	// record conflicting first, so no finish lands, and releases each unfinished record that spends
-	// one of its outputs. released is false when the record is finished. A record another kind of
-	// create holds answers ErrTxCreating.
+	// one of its outputs. released is false when the record is finished, or when a record that spends
+	// one of its outputs is finished: the release then takes its marks off and leaves the record for a
+	// later write. A record another kind of create holds answers ErrTxCreating.
 	ReleaseUnfinished(ctx context.Context, tx *bt.Tx, txid chainhash.Hash, blockHeight uint32) (released bool, err error)
 }
 

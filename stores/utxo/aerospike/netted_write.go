@@ -1265,13 +1265,12 @@ func (s *Store) settleSpends(tx *bt.Tx) ([]*utxo.Spend, error) {
 // output) is repeated with the hash the output stores, so a spend another writer of tx made with the
 // right previous outputs is still given back; the ownership check leaves an output tx does not own.
 //
-// An unspend the client refuses for a connection permit sent nothing, and is sent again after a fresh
-// re-read until the deadline (permitRetryErr). Otherwise each unspend is sent once, with no client or
-// overload retry (unspendGiveBack), after a re-read and
-// a wait for a connection permit (a fraction of what is left of ctx's deadline, at least 100 ms, so
-// the send can start up to 100 ms past the deadline); a mismatched
-// input's retry with the stored hash reads the output first and re-reads the record after it
-// (unspendStored). An overload answer fails the give-back.
+// Each unspend is sent with no client or overload retry (unspendGiveBack), after a re-read and a wait
+// for a connection permit (a fraction of what is left of ctx's deadline, at least 100 ms, so the send
+// can start up to 100 ms past the deadline). An unspend the client refuses for a permit sent nothing,
+// and is sent again after a fresh re-read until the deadline (permitRetryErr). A mismatched input's
+// retry with the stored hash reads the output first and re-reads the record after it (unspendStored).
+// An overload answer fails the give-back.
 func (s *Store) giveBackSpends(ctx context.Context, spends []*utxo.Spend, txid chainhash.Hash, writtenAt uint32,
 	held func(context.Context, chainhash.Hash) (bool, error)) (bool, error) {
 	for _, sp := range spends {
@@ -1427,11 +1426,25 @@ func (s *Store) unspendStored(ctx context.Context, sp *utxo.Spend, txid chainhas
 		return false, errors.NewStorageError("[SettleUnfinished] giving back %s's spend of %s:%d stopped", txid, sp.TxID, sp.Vout, ctxErr)
 	}
 
-	if ok, heldErr := held(ctx, txid); heldErr != nil || !ok {
-		return false, heldErr
+	// As in giveBackSpends, the re-read and the unspend are sent again together after a permit refusal.
+	var stop bool
+
+	err = s.permitRetryErr(ctx, func() error {
+		ok, heldErr := held(ctx, txid)
+		if heldErr != nil || !ok {
+			stop = true
+
+			return heldErr
+		}
+
+		return s.unspendGiveBack(ctx, &withStored)
+	})
+
+	if stop {
+		return false, err
 	}
 
-	return true, s.unspendGiveBack(ctx, &withStored)
+	return true, err
 }
 
 // historicalSpend reports whether sp's output records a spend at least utxo.HistoricalSpendAge blocks
