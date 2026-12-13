@@ -657,8 +657,6 @@ func runLaneConversion(ctx context.Context, src laneConversionChain, scan laneAu
 	return nil
 }
 
-// countLaneConversion writes the numbering's manifest, unless the run is a dry run, prints what it
-// assigns, and records no segment and no position.
 // unfinishedBlocks counts the walked main-chain blocks without mined_set.
 func unfinishedBlocks(chain *audit.Chain) int {
 	n := 0
@@ -672,6 +670,8 @@ func unfinishedBlocks(chain *audit.Chain) int {
 	return n
 }
 
+// countLaneConversion writes the numbering's manifest, unless the run is a dry run, prints what it
+// assigns, and records no segment and no position.
 func countLaneConversion(ctx context.Context, tally *audit.Tally, plan segmentPlan, index *backfill.SourceIndex, chain *audit.Chain, work string, opts laneConversionOptions, out io.Writer) error {
 	inBlocks, inSuffix := tally.Counts[audit.NumberInBlock], tally.Counts[audit.NumberInSuffix]
 
