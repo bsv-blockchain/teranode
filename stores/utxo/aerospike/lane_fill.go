@@ -436,10 +436,33 @@ func (f *laneFill) planSlots(ctx context.Context, bins aerospike.BinMap, plan *f
 		spenders = append(spenders, e.spender)
 	}
 
-	positions, err := f.ownPositions(ctx, spenders)
+	positions, err := f.ownPositions(ctx, spenders, aerospike.ReadModeAPOne)
 	if err != nil {
 		return err
 	}
+
+	// A replica can answer not found for a record that exists while the cluster migrates, and a
+	// placeholder written on that answer stays for good, so a missing spender is read again from
+	// every replica before it gets one.
+	var missing []chainhash.Hash
+
+	for _, h := range spenders {
+		if _, ok := positions[h]; !ok {
+			missing = append(missing, h)
+		}
+	}
+
+	if len(missing) > 0 {
+		confirmed, cErr := f.ownPositions(ctx, missing, aerospike.ReadModeAPAll)
+		if cErr != nil {
+			return cErr
+		}
+
+		maps.Copy(positions, confirmed)
+	}
+
+	// The bin grows at most once, to cover the highest empty slot; empty is in index order.
+	widest := (empty[len(empty)-1].index + 1) * lane.PositionSize
 
 	grown := slots
 
@@ -458,8 +481,8 @@ func (f *laneFill) planSlots(ctx context.Context, bins aerospike.BinMap, plan *f
 			counts[FillSlotSpender]++
 		}
 
-		if need := (e.index + 1) * lane.PositionSize; len(grown) < need {
-			grown = append(append(make([]byte, 0, need), grown...), make([]byte, need-len(grown))...)
+		if len(grown) < widest {
+			grown = append(append(make([]byte, 0, widest), grown...), make([]byte, widest-len(grown))...)
 		} else if plan.slots == nil {
 			// The first change copies the bin, so the record's bins keep what was read.
 			grown = bytes.Clone(grown)
@@ -473,9 +496,9 @@ func (f *laneFill) planSlots(ctx context.Context, bins aerospike.BinMap, plan *f
 }
 
 // ownPositions reads the own lane position of each record in txids from its master record, in one
-// batch. A record that is missing is left out; one without a readable position maps to lane.None.
-// Any other failure is an error.
-func (f *laneFill) ownPositions(ctx context.Context, txids []chainhash.Hash) (map[chainhash.Hash]uint64, error) {
+// batch, with readMode. A record that is missing is left out; one without a readable position maps
+// to lane.None. Any other failure is an error.
+func (f *laneFill) ownPositions(ctx context.Context, txids []chainhash.Hash, readMode aerospike.ReadModeAP) (map[chainhash.Hash]uint64, error) {
 	distinct := make([]chainhash.Hash, 0, len(txids))
 	seen := make(map[chainhash.Hash]struct{}, len(txids))
 
@@ -487,6 +510,7 @@ func (f *laneFill) ownPositions(ctx context.Context, txids []chainhash.Hash) (ma
 	}
 
 	readPolicy := aerospike.NewBatchReadPolicy()
+	readPolicy.ReadModeAP = readMode
 	records := make([]aerospike.BatchRecordIfc, len(distinct))
 
 	for i := range distinct {
@@ -668,7 +692,8 @@ func (f *laneFill) planParentCopy(ctx context.Context, key *aerospike.Key, txid 
 		return nil
 	}
 
-	positions, err := f.ownPositions(ctx, parents)
+	// A parent read as missing leaves the copy unwritten, so a later run reads it again.
+	positions, err := f.ownPositions(ctx, parents, aerospike.ReadModeAPOne)
 	if err != nil {
 		return err
 	}
@@ -731,7 +756,10 @@ func (f *laneFill) planOwedMoves(ctx context.Context, key *aerospike.Key, txid c
 		kept    []uint32
 	)
 
+	// Every replica is read: a parent a migrating replica answers as not found would settle the
+	// move for good. Owed moves are few, so the wider read costs little.
 	readPolicy := aerospike.NewBatchReadPolicy()
+	readPolicy.ReadModeAP = aerospike.ReadModeAPAll
 
 	for _, in := range owed {
 		if int(in) >= len(inputs) {

@@ -767,6 +767,7 @@ func runLaneReopen(ctx context.Context, src laneConversionChain, opts laneConver
 // laneConversionGapHints says what an operator can do about a gap the run left. A gap with no hint
 // needs a later build's conversion, which numbers records.
 var laneConversionGapHints = map[audit.Count]string{
+	slotMarkerWithoutRow:       "slots hold lane 255 position 1 but the genesis block has no row for it, which happens when the blockchain database is restored apart from the UTXO store; restore both from the same point",
 	audit.SlotEmpty:            "spent slots the fill left empty; the fill: lines above say why. A record that changed while being filled can be filled by running again with every teranode process stopped, repeated while the fill: lines still count a changed record; a spender whose record holds no position cannot be filled by this build",
 	audit.ParentsMissing:       "parent copies the fill left missing; the fill: lines above say why. A record that changed while being filled can be filled by running again with every teranode process stopped, repeated while the fill: lines still count a changed record; the other reasons cannot be filled by this build",
 	audit.OwedMoves:            "slot moves still owed; the fill: lines above say why. A move the store refused, or one on a record that changed, can be made by running again with every teranode process stopped, repeated while the fill: lines still count it; the other reasons cannot be made by this build",

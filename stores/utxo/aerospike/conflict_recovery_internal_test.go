@@ -288,6 +288,19 @@ func TestRestoreConflictSpendsCountsEachRestoredSpend(t *testing.T) {
 		})
 	}
 
+	t.Run("a spend naming no spender is refused", func(t *testing.T) {
+		for _, migration := range []settings.LaneMigration{settings.LaneMigrationOff, settings.LaneMigrationShadow} {
+			s.settings.UtxoStore.LaneMigration = migration
+
+			data := *spends[0].SpendingData
+			data.TxID = nil
+			bare := *spends[0]
+			bare.SpendingData = &data
+
+			require.ErrorContains(t, s.RestoreConflictSpends(ctx, []*utxo.Spend{&bare}, 2), "invalid conflict restoration spend", string(migration))
+		}
+	})
+
 	t.Run("a failed batch counts nothing", func(t *testing.T) {
 		s.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
 

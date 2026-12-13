@@ -748,6 +748,51 @@ func TestFillLaneCoverage(t *testing.T) {
 		require.Equal(t, []interface{}{0}, owed, "the move stays owed")
 	})
 
+	t.Run("a record one replica misses is read again from every replica", func(t *testing.T) {
+		slotParent := laneParent(t, 53, 1)
+		create(slotParent, utxo.WithLanePosition(lane.Pack(7, 101)), stub)
+		slotSpender := laneChild(t, slotParent, 0)
+		create(slotSpender, utxo.WithLanePosition(lane.Pack(7, 102)), utxo.WithParentLanePositions([]uint64{lane.Pack(7, 101)}))
+		spend(slotSpender, lane.None)
+
+		owedParent := laneParent(t, 54, 1)
+		create(owedParent, utxo.WithLanePosition(lane.Pack(9, 103)), stub)
+		owing := laneChild(t, owedParent, 0)
+		spend(owing, lane.Pack(9, 104))
+		create(owing, utxo.WithLanePosition(lane.Pack(9, 105)), utxo.WithParentLanePositions([]uint64{lane.Pack(9, 103)}),
+			utxo.WithSlotMovesOwed([]uint32{0}))
+
+		for _, c := range []struct {
+			name           string
+			filled, missed *bt.Tx
+			want           teranode_aerospike.LaneFillCount
+		}{
+			{"a spender", slotParent, slotSpender, teranode_aerospike.FillSlotSpender},
+			{"an owed move's parent", owing, owedParent, teranode_aerospike.FillOwedMoved},
+		} {
+			missKey := recordKey(t, store, c.missed, 0)
+			restore := store.WrapBatchOperateForTest(func(records []aerospike.BatchRecordIfc) {
+				for _, r := range records {
+					read, ok := r.(*aerospike.BatchRead)
+					if rec := r.BatchRec(); ok && bytes.Equal(rec.Key.Digest(), missKey.Digest()) &&
+						(read.Policy == nil || read.Policy.ReadModeAP != aerospike.ReadModeAPAll) {
+						rec.Record, rec.Err, rec.ResultCode = nil, nil, types.KEY_NOT_FOUND_ERROR
+					}
+				}
+			})
+
+			rec, aErr := client.Get(nil, recordKey(t, store, c.filled, 0), teranode_aerospike.LaneAuditBins...)
+			require.NoError(t, aErr, c.name)
+
+			counts, err := store.FillLaneRecordForTest(ctx, rec, func(context.Context) error { return nil })
+			restore()
+			require.NoError(t, err, c.name)
+			require.Equal(t, int64(1), counts[c.want], c.name)
+			require.Zero(t, counts[teranode_aerospike.FillSlotSentinel], c.name)
+			require.Zero(t, counts[teranode_aerospike.FillOwedSettled], c.name)
+		}
+	})
+
 	t.Run("one run writes the genesis row once for many placeholders", func(t *testing.T) {
 		recs := make([]*aerospike.Record, 0, 2)
 

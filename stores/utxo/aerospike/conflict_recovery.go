@@ -219,7 +219,7 @@ func (s *Store) LoadConflictRecovery(ctx context.Context, id chainhash.Hash) (*u
 
 func (s *Store) RestoreConflictSpends(ctx context.Context, spends []*utxo.Spend, height uint32) error {
 	for _, sp := range spends {
-		if sp == nil || sp.SpendingData == nil {
+		if sp == nil || sp.SpendingData == nil || sp.SpendingData.TxID == nil {
 			return errors.NewProcessingError("invalid conflict restoration spend")
 		}
 	}

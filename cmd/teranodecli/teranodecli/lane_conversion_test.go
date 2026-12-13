@@ -287,7 +287,7 @@ func TestRunLaneConversionRefusesWithoutWriting(t *testing.T) {
 		},
 			wantErr: "numbered or filled", wantOut: "only a numbering conversion assigns"},
 		{name: "a conversion marker with no genesis row", markers: 2,
-			wantErr: "numbered or filled", wantOut: "gap: " + string(slotMarkerWithoutRow) + ": 2"},
+			wantErr: "numbered or filled", wantOut: "gap: " + string(slotMarkerWithoutRow) + ": 2\n  what to do: slots hold lane 255 position 1"},
 		// Position 9 is in no row of the first block, so the record is a fault.
 		{name: "a fault", extra: func(first uint32) []audit.Record {
 			return []audit.Record{{Kind: "test", Own: lane.Pack(3, 9), BlockIDs: []uint32{first}, Parents: audit.ParentsPresent}}
