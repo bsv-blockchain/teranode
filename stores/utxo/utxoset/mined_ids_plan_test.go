@@ -414,7 +414,6 @@ func pinnedStatements(journalPart, minedPart string) []pinnedStatement {
 		{name: "setLockedSQL", sql: setLockedSQL},
 		{name: "setMarkerSQL", sql: inline(setMarkerSQL, lit{1, pinLeaf}), leaf: true},
 		{name: "slabHasIdentitySQL", sql: inline(slabHasIdentitySQL, lit{3, pinLeaf}), leaf: true},
-		{name: "spendJournalIdentLockSQL", sql: spendJournalIdentLockSQL},
 		{name: "spendJournalLaneSQL", sql: spendJournalLaneSQL},
 		{name: "spendJournalSQL", sql: spendJournalSQL},
 		{name: "spendJournalTablesMissingVinSQL", sql: spendJournalTablesMissingVinSQL},
