@@ -9103,6 +9103,11 @@
 <td>Number of times a queue-full shed's store work was unwound (record deleted, then inputs unspent)</td>
 </tr>
 <tr>
+<td><code>teranode_validator_shed_rolled_forward_kept_total</code></td>
+<td>Counter</td>
+<td>Number of queue-full sheds of a record this attempt only rolled forward (another attempt created it). It is not unwound: it stays finalized and locked, and the unmined reload restores it</td>
+</tr>
+<tr>
 <td><code>teranode_validator_shed_unwind_failures_total</code></td>
 <td>Counter</td>
 <td>Number of shed unwinds whose delete or unspend returned an error; pair with <code>shed_unwind_residue_total</code>, <code>shed_unwind_aborted_total</code> and <code>shed_unwind_unverified_total</code> to see what the failure left behind</td>

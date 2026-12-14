@@ -7577,7 +7577,7 @@
 <td>bool</td>
 <td>false</td>
 <td>utxostore_trimExternalBelowCheckpoint</td>
-<td>aerospike only - for a large transaction mined at or below the hardcoded checkpoint, write only the outputs that can ever be spent, spent or not (.outputs), instead of the full transaction (.tx)</td>
+<td>aerospike only - for a large transaction mined at or below the hardcoded checkpoint, write only the outputs that can ever be spent, spent or not (.outputs), instead of the full transaction (.tx). A create that runs create-first (utxostore_useCreateFirstOrder) keeps .tx; teranodecli trim-external-txs converts it later</td>
 </tr>
 <tr>
 <td>SpendJournalRetentionBlocks</td>

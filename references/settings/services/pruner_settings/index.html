@@ -7927,6 +7927,13 @@
 <td>Skip all pruning until block height exceeds this value</td>
 </tr>
 <tr>
+<td>CreatingTxSweepBlockedAgeBlocks</td>
+<td>uint32</td>
+<td>0 (off)</td>
+<td>pruner_creatingTxSweepBlockedAgeBlocks</td>
+<td>Age in blocks after which the creating sweep rolls back a record that only a locked parent blocks, once the sweep has itself seen every such parent locked, and not creating, for that long. The sweep counts from the first pass in which it saw the parent locked and keeps that in memory: the height at which the parent was stored is not used, because no field records when the lock was taken. A restart of the pruner loses those notes, so nothing is rolled back by this rule until the parents have been watched that long again. A value at or below CreatingTxSweepMinAgeBlocks is raised to that value plus one. The rollback deletes the record and its transaction, unspends its inputs and holds the txid. 0 turns the rule off: the record is retried on every pass that takes it</td>
+</tr>
+<tr>
 <td>SkipDeletions</td>
 <td>bool</td>
 <td>false</td>
