@@ -69,9 +69,9 @@ import (
 //
 // At utxostore_laneMigration lanes it writes nothing, for every caller (block assembly's reorg,
 // reset, skipped-fork and restart repairs): the lane rows say whether a transaction is on the
-// longest chain, the last spend sets the delete height with no mined test, and the pruner keeps a
-// parent by the lane rule. The bin's other readers, such as the unmined iterator, see the value the
-// record was created with or was last marked with before the switch.
+// longest chain, and the pruner keeps a parent by the lane rule. The bin's other readers, such as
+// the unmined iterator, see the value the record was created with or was last marked with before
+// the switch.
 func (s *Store) MarkTransactionsOnLongestChain(ctx context.Context, txHashes []chainhash.Hash, onLongestChain bool) error {
 	if len(txHashes) == 0 || s.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes {
 		return nil

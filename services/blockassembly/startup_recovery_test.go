@@ -369,23 +369,25 @@ func TestBlockAssembly_ValidateUnminedTxInputs_CaseB_CounterConflictingOnChain(t
 		{"off: block IDs on the chain", settings.LaneMigrationOff, nil, 0,
 			&meta.Data{BlockIDs: []uint32{confirmedBlockID}}, map[uint32]bool{confirmedBlockID: true}, true, ""},
 		{"lanes: a row of the chain takes the position", settings.LaneMigrationLanes, rowsIdx, 1010,
-			&meta.Data{LanePosition: lane.Pack(1, 20)}, laneTestIDs(900, 1010), true, ""},
+			&meta.Data{LanePosition: lane.Pack(1, 20)}, counterChainIDs(900, 1010), true, ""},
 		{"lanes: block IDs alone do not confirm it", settings.LaneMigrationLanes, rowsIdx, 1003,
-			&meta.Data{BlockIDs: []uint32{1003}, LanePosition: lane.Pack(1, 61)}, laneTestIDs(900, 1003), false, ""},
+			&meta.Data{BlockIDs: []uint32{1003}, LanePosition: lane.Pack(1, 61)}, counterChainIDs(900, 1003), false, ""},
+		{"lanes: no rival needs no lane index", settings.LaneMigrationLanes, nil, 1010,
+			nil, counterChainIDs(900, 1010), false, ""},
 		{"lanes: no lane index fails closed", settings.LaneMigrationLanes, nil, 1010,
-			&meta.Data{LanePosition: lane.Pack(1, 20)}, laneTestIDs(900, 1010), false, "not ready"},
+			&meta.Data{LanePosition: lane.Pack(1, 20)}, counterChainIDs(900, 1010), false, "not ready"},
 		{"lanes: an index behind the best block fails closed", settings.LaneMigrationLanes, rowsIdx, 1011,
-			&meta.Data{LanePosition: lane.Pack(1, 70)}, laneTestIDs(900, 1011), false, "has not loaded the best block"},
+			&meta.Data{LanePosition: lane.Pack(1, 70)}, counterChainIDs(900, 1011), false, "has not loaded the best block"},
 		{"lanes: a counter with no lane position fails closed", settings.LaneMigrationLanes, rowsIdx, 1010,
-			&meta.Data{}, laneTestIDs(900, 1010), false, "has no lane position"},
+			&meta.Data{}, counterChainIDs(900, 1010), false, "has no lane position"},
 		{"lanes: an unread spilled row fails closed", settings.LaneMigrationLanes, unreadIdx, 1010,
-			&meta.Data{LanePosition: lane.Pack(1, 41)}, laneTestIDs(900, 1010), false, "is not loaded"},
+			&meta.Data{LanePosition: lane.Pack(1, 41)}, counterChainIDs(900, 1010), false, "is not loaded"},
 		{"lanes: a position below what the index saw fails closed", settings.LaneMigrationLanes, rowsIdx, 1010,
-			&meta.Data{LanePosition: lane.Pack(5, 20)}, laneTestIDs(900, 1010), false, "below what the lane index holds"},
+			&meta.Data{LanePosition: lane.Pack(5, 20)}, counterChainIDs(900, 1010), false, "below what the lane index holds"},
 		{"lanes: floors anchored above the best block fail closed", settings.LaneMigrationLanes, foldedIdx, 1003,
-			&meta.Data{LanePosition: lane.Pack(1, 20)}, laneTestIDs(900, 1003), false, "floors are not on the chain judged"},
+			&meta.Data{LanePosition: lane.Pack(1, 20)}, counterChainIDs(900, 1003), false, "floors are not on the chain judged"},
 		{"lanes: a main-chain block with no rows fails closed", settings.LaneMigrationLanes, pendingIdx, 1010,
-			&meta.Data{LanePosition: lane.Pack(1, 70)}, laneTestIDs(900, 1010), false, "main-chain block with no rows"},
+			&meta.Data{LanePosition: lane.Pack(1, 70)}, counterChainIDs(900, 1010), false, "main-chain block with no rows"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil)
@@ -403,9 +405,16 @@ func TestBlockAssembly_ValidateUnminedTxInputs_CaseB_CounterConflictingOnChain(t
 			mockStore.On("Get", mock.Anything, hashPtrMatcher(parentHash), fieldsContain(fields.Utxos)).
 				Return(&meta.Data{SpendingDatas: []*spend.SpendingData{spend.NewSpendingData(&txHash, 0)}}, nil)
 			// parent has a counter-conflicting child (not T).
+			// A row with no counter has only T itself in the contest.
+			children := []chainhash.Hash{counterHash}
+			if tc.counter == nil {
+				children = []chainhash.Hash{txHash}
+			} else {
+				mockStore.On("Get", mock.Anything, hashPtrMatcher(counterHash), mock.Anything).Return(tc.counter, nil)
+			}
+
 			mockStore.On("Get", mock.Anything, hashPtrMatcher(parentHash), fieldsContain(fields.ConflictingChildren)).
-				Return(&meta.Data{ConflictingChildren: []chainhash.Hash{counterHash}}, nil)
-			mockStore.On("Get", mock.Anything, hashPtrMatcher(counterHash), mock.Anything).Return(tc.counter, nil)
+				Return(&meta.Data{ConflictingChildren: children}, nil)
 
 			mockStp := &subtreeprocessor.MockSubtreeProcessor{}
 
@@ -443,9 +452,18 @@ func TestBlockAssembly_ValidateUnminedTxInputs_CaseB_CounterConflictingOnChain(t
 	}
 }
 
-// counterLaneIndex holds blocks 900 to 1010 on one chain, each with a coinbase, and takes lane 1
-// positions as takes says; blocks depth below 1010 are folded into the floors. over, when set, is the index's spill budget; pending, when set, is a block
+// counterLaneIndex holds blocks at heights 900 to 1010 on one chain, each with a coinbase and the ID
+// counterBlockID gives it, and takes lane 1 positions as takes says, by height; blocks depth below 1010 are folded into the floors. over, when set, is the index's spill budget; pending, when set, is a block
 // whose rows have not come.
+// counterBlockID is the ID of the fixture's block at height h, kept apart from h so that a height
+// read where an ID belongs fails.
+func counterBlockID(h uint32) uint32 { return h + 5000 }
+
+// counterChainIDs is the fixture's chain from height from to height to, as block IDs.
+func counterChainIDs(from, to uint32) map[uint32]bool {
+	return laneTestIDs(counterBlockID(from), counterBlockID(to))
+}
+
 func counterLaneIndex(t *testing.T, depth uint32, over *lane.Overflow, takes map[uint32][]uint64, pending uint32) *lane.Index {
 	t.Helper()
 
@@ -464,7 +482,7 @@ func counterLaneIndex(t *testing.T, depth uint32, over *lane.Overflow, takes map
 			require.NoError(t, err)
 		}
 
-		block := lane.IndexBlock{ID: h, Height: h, Hash: laneTestHash(h), Parent: laneTestHash(h - 1), TxCount: 1}
+		block := lane.IndexBlock{ID: counterBlockID(h), Height: h, Hash: laneTestHash(h), Parent: laneTestHash(h - 1), TxCount: 1}
 		if h == pending {
 			block.TxCount, block.RowsPending = 5, true
 		}

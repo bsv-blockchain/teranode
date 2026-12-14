@@ -5665,19 +5665,15 @@ func (b *BlockAssembler) counterConflictConfirmed(ctx context.Context, txHash ch
 	// At utxostore_laneMigration lanes no mined write fills block IDs, so the counter is confirmed
 	// when a row of the chain in bestBlockIDsMap takes its lane position. An index that cannot
 	// answer fails closed, as a failed read does.
-	var rows *lane.ChainView
+	atLanes := b.settings != nil && b.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes
 
 	minedField := fields.BlockIDs
-
-	if b.settings != nil && b.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes {
-		var err error
-
-		if rows, err = b.laneViewOfBestChain(txHash, parentHash, bestBlockIDsMap); err != nil {
-			return false, err
-		}
-
+	if atLanes {
 		minedField = fields.LanePosition
 	}
+
+	// The view is taken at the first rival there is to judge, so a parent with none needs no index.
+	var rows *lane.ChainView
 
 	for _, counterChild := range counterTxMeta.ConflictingChildren {
 		if counterChild.IsEqual(&txHash) {
@@ -5700,7 +5696,13 @@ func (b *BlockAssembler) counterConflictConfirmed(ctx context.Context, txHash ch
 			continue
 		}
 
-		if rows != nil {
+		if atLanes {
+			if rows == nil {
+				if rows, err = b.laneViewOfBestChain(txHash, parentHash, bestBlockIDsMap); err != nil {
+					return false, err
+				}
+			}
+
 			answer := rows.Lookup(counterMeta.LanePosition)
 
 			switch {
