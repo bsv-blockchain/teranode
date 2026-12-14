@@ -509,12 +509,9 @@ func (sm *svp2pBridge) prepareSubtreesFromSource(ctx context.Context, sb sourceB
 			// AddBlock(WithID, WithMinedSet(true)) and cause the setMinedChan worker to
 			// skip setTxMinedStatus (MinedSet guard in BlockValidation.go).
 			//
-			// Restart-safety + cross-path consistency: if this block's transactions were
-			// already created in a prior attempt (or by the blockvalidation catchup path),
-			// reuse the block id recorded in the UTXO store so the committed block matches
-			// the existing UTXO mined-info. Otherwise fall back to the idempotent per-hash
-			// AssignBlockID. Both paths converging on one id is what prevents orphaned
-			// (phantom) block ids that wedge sync in checkOldBlockIDs.
+			// Reuse a recorded id only when its committed block has this hash.
+			// Otherwise AssignBlockID reserves this block's own id; createUtxos
+			// merges it into any existing transaction metadata below.
 			reused, ok, reuseErr := sm.reuseBlockIDFromUTXO(ctx, bi, txOrder)
 			if reuseErr != nil {
 				return nil, nil, 0, reuseErr
@@ -1203,10 +1200,9 @@ func (sm *svp2pBridge) createUtxos(ctx context.Context, txMap *txmap.SyncedMap[c
 
 // reuseBlockIDFromUTXO returns an already-recorded block id for this block by
 // reading the BlockIDs of its first non-coinbase transaction from the UTXO
-// store. This recovers the id after a restart (when the blockchain service's
-// in-memory reservation is gone) or when another ingestion path created the
-// UTXOs first, keeping the committed block id consistent with the UTXO
-// mined-info. Returns ok=false when nothing is recorded yet.
+// store. Only a committed block proves ownership of that id: an uncommitted
+// id may still be reserved for a different block. Returns ok=false when no
+// committed id for this block is recorded yet.
 func (sm *svp2pBridge) reuseBlockIDFromUTXO(ctx context.Context, bi blockIdent, txOrder []chainhash.Hash) (uint32, bool, error) {
 	if len(txOrder) < 2 { // index 0 is the coinbase; need a real tx
 		return 0, false, nil
@@ -1234,13 +1230,13 @@ func (sm *svp2pBridge) reuseBlockIDFromUTXO(ctx context.Context, bi blockIdent, 
 				return id, true, nil
 			}
 		case errors.Is(getErr, errors.ErrBlockNotFound):
-			return id, true, nil
+			continue
 		case getErr != nil:
 			return 0, false, errors.NewProcessingError("[reuseBlockIDFromUTXO] failed to look up block id %d for block %s", id, bi.hash.String(), getErr)
 		}
 	}
 
-	sm.logger.Warnf("[reuseBlockIDFromUTXO] tx %s carries block ids %v that belong to other blocks; assigning a fresh id for block %s",
+	sm.logger.Warnf("[reuseBlockIDFromUTXO] tx %s carries block ids %v without a committed match; assigning this block's id for block %s",
 		txOrder[1].String(), meta.BlockIDs, bi.hash.String())
 
 	return 0, false, nil

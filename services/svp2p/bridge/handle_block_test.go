@@ -1578,20 +1578,25 @@ func TestCreateTxMap_RejectsABlockWhoseFirstTxIsNotACoinbase(t *testing.T) {
 }
 
 func TestSyncManager_createUtxos_RecordsSubtreeIdx(t *testing.T) {
-	for _, preExisting := range []bool{false, true} {
-		name := "created"
-		if preExisting {
-			name = "merged into existing record"
-		}
-
-		t.Run(name, func(t *testing.T) {
+	for i, tc := range []struct {
+		name        string
+		preExisting bool
+		priorID     uint32
+		wantIDs     []uint32
+		wantIdxs    []int
+	}{
+		{name: "created", wantIDs: []uint32{42}, wantIdxs: []int{3}},
+		{name: "merged into existing record", preExisting: true, wantIDs: []uint32{42}, wantIdxs: []int{3}},
+		{name: "merged alongside an uncommitted id", preExisting: true, priorID: 7, wantIDs: []uint32{7, 42}, wantIdxs: []int{0, 3}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 
 			logger := ulogger.TestLogger{}
 			tSettings := test.CreateBaseTestSettings(t)
 
-			storeURL, err := url.Parse("sqlitememory:///test_create_utxos_subtree_idx_" + name[:3])
+			storeURL, err := url.Parse(fmt.Sprintf("sqlitememory:///test_create_utxos_subtree_idx_%d", i))
 			require.NoError(t, err)
 
 			utxoStore, err := utxosql.New(ctx, logger, tSettings, storeURL)
@@ -1602,8 +1607,12 @@ func TestSyncManager_createUtxos_RecordsSubtreeIdx(t *testing.T) {
 			require.NoError(t, tx.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1000))
 			txHash := *tx.TxIDChainHash()
 
-			if preExisting {
-				_, err = utxoStore.Create(ctx, tx, 100)
+			if tc.preExisting {
+				if tc.priorID != 0 {
+					_, err = utxoStore.Create(ctx, tx, 100, utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: tc.priorID, BlockHeight: 100}))
+				} else {
+					_, err = utxoStore.Create(ctx, tx, 100)
+				}
 				require.NoError(t, err)
 			}
 
@@ -1619,8 +1628,8 @@ func TestSyncManager_createUtxos_RecordsSubtreeIdx(t *testing.T) {
 
 			got, err := utxoStore.Get(ctx, &txHash, fields.BlockIDs, fields.SubtreeIdxs)
 			require.NoError(t, err)
-			require.Equal(t, []uint32{42}, got.BlockIDs)
-			require.Equal(t, []int{3}, got.SubtreeIdxs)
+			require.Equal(t, tc.wantIDs, got.BlockIDs)
+			require.Equal(t, tc.wantIdxs, got.SubtreeIdxs)
 		})
 	}
 }
@@ -1668,7 +1677,7 @@ func TestReuseBlockIDFromUTXO_OnlyAcceptsAnIDThatBelongsToThisBlock(t *testing.T
 		utxoErr   error
 	}{
 		{name: "the id belongs to this block", blockIDs: []uint32{7}, stored: map[uint64]*model.Block{7: oursBlock}, wantID: 7, wantFound: true},
-		{name: "no block is stored under the id", blockIDs: []uint32{7}, stored: map[uint64]*model.Block{}, wantID: 7, wantFound: true},
+		{name: "an uncommitted id may be reserved for another block", blockIDs: []uint32{7}, stored: map[uint64]*model.Block{}},
 		{name: "the id belongs to another block", blockIDs: []uint32{7}, stored: map[uint64]*model.Block{7: otherBlock}},
 		{name: "a failed lookup fails the block", blockIDs: []uint32{7}, lookupErr: errors.NewServiceError("down")},
 		{name: "the second id is the one that fits", blockIDs: []uint32{7, 9}, stored: map[uint64]*model.Block{7: otherBlock, 9: oursBlock}, wantID: 9, wantFound: true},
