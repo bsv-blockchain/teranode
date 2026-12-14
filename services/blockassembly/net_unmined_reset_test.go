@@ -15,6 +15,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	blobopts "github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
@@ -161,6 +162,26 @@ func TestMarkNetUnminedMoveBackTxs_AFailedMarkFailsTheReset(t *testing.T) {
 	require.Error(t, err)
 	require.Len(t, store.chunks, 1)
 	require.Equal(t, 2, store.calls, "no call after the failed one")
+}
+
+// At utxostore_laneMigration lanes a reset reads no subtree and marks nothing: the moved-back
+// blocks' lane rows already read "not mined". Off and shadow still mark the net unmined.
+func TestMarkNetUnminedMoveBackTxs_AtLanesMarksNothing(t *testing.T) {
+	for _, tc := range []struct {
+		step settings.LaneMigration
+		want int
+	}{{settings.LaneMigrationOff, 3}, {settings.LaneMigrationShadow, 3}, {settings.LaneMigrationLanes, 0}} {
+		t.Run(string(tc.step), func(t *testing.T) {
+			ba, store, items := markerWithStore(t)
+			ba.settings.UtxoStore.LaneMigration = tc.step
+
+			txs := hashesNamed("l0", "l1", "l2")
+			back := &model.Block{Subtrees: []*chainhash.Hash{seedSubtreeWithTxs(t, items, txs...)}}
+
+			require.NoError(t, ba.markNetUnminedMoveBackTxs(t.Context(), []blockWithMeta{{block: back, meta: validBlockMeta()}}, nil))
+			require.Len(t, store.marked(), tc.want)
+		})
+	}
 }
 
 // Every block has several subtrees, read in parallel, and the forward block has

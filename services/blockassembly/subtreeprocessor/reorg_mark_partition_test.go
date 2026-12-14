@@ -11,8 +11,10 @@ import (
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/settings"
 	blob_memory "github.com/bsv-blockchain/teranode/stores/blob/memory"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/test"
@@ -350,5 +352,27 @@ func TestMarkNotOnLongestChain_InvalidGating(t *testing.T) {
 		err := stp.markNotOnLongestChain(ctx, []*model.Block{block}, nil, []chainhash.Hash{tx})
 		require.NoError(t, err)
 		mockBC.AssertCalled(t, "GetBlockHeaders", mock.Anything, mock.Anything, mock.Anything)
+	})
+
+	// At utxostore_laneMigration lanes a moved-back block's rows already read "not mined": no check, no write.
+	t.Run("at lanes nothing is read or marked", func(t *testing.T) {
+		mockBC := &blockchain.Mock{}
+
+		stp, store := newCheckMarkTestProcessor(t, mockBC)
+		stp.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+		tx := createMinedTx(t, ctx, store, 0, 42)
+
+		block := &model.Block{
+			ID:     42,
+			Height: 1,
+			Header: &model.BlockHeader{Version: 1, HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{}},
+		}
+
+		require.NoError(t, stp.markNotOnLongestChain(ctx, []*model.Block{block}, nil, []chainhash.Hash{tx}))
+		mockBC.AssertNotCalled(t, "GetBlockHeader", mock.Anything, mock.Anything)
+
+		txMeta, err := store.Get(ctx, &tx, fields.UnminedSince)
+		require.NoError(t, err)
+		require.Zero(t, txMeta.UnminedSince, "no unminedSince written")
 	})
 }

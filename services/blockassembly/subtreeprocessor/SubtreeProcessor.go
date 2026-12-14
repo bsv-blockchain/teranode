@@ -7097,6 +7097,12 @@ func partitionLongestChainMarks(markOnLongestChain, losingTxHashes, assemblyHash
 }
 
 func (stp *SubtreeProcessor) markNotOnLongestChain(ctx context.Context, moveBackBlocks []*model.Block, moveForwardBlocks []*model.Block, markNotOnLongestChain []chainhash.Hash) error {
+	// At utxostore_laneMigration lanes the moved-back block's lane rows name a block no longer on the
+	// chain, so its transactions read "not mined" with no write, and this mark and its check stop.
+	if stp.settings != nil && stp.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes {
+		return nil
+	}
+
 	if len(moveBackBlocks) == 1 && len(moveForwardBlocks) == 0 {
 		// special case: likely an invalidation; validate whether to update the transactions or not
 		_, blockHeaderMeta, err := stp.blockchainClient.GetBlockHeader(ctx, moveBackBlocks[0].Header.Hash())

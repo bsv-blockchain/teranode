@@ -8,6 +8,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/util/retry"
 )
@@ -333,7 +334,11 @@ func (s *Server) runPrunePhases(ctx context.Context, blockHeight uint32, blockHa
 	// Phase 1: Preserve parents of old unmined transactions
 	// This must run before Phase 2 to protect parents from deletion
 	phase1Failed := false
-	if s.utxoStore != nil && !s.settings.Pruner.SkipPreserveParents {
+	// At utxostore_laneMigration lanes nothing clears a record's unminedSince, so Phase 1 would
+	// preserve the parents of every transaction. The lane rule keeps them instead: the Aerospike
+	// pruner deletes a parent only once its own lane position and every spender's are settled.
+	phase1AtLanes := s.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes
+	if s.utxoStore != nil && !s.settings.Pruner.SkipPreserveParents && !phase1AtLanes {
 		s.logger.Debugf("[pruner][%s:%d] phase 1: preserving parents", blockHashStr, blockHeight)
 		startTime := time.Now()
 		if recordsProcessed, err := utxo.PreserveParentsOfOldUnminedTransactions(
@@ -360,6 +365,9 @@ func (s *Server) runPrunePhases(ctx context.Context, blockHeight uint32, blockHa
 		// pruner_skipPreserveParents made a choice; a missing coin store is
 		// a wiring failure while deletion keeps running unprotected.
 		s.logger.Warnf("[pruner][%s:%d] phase 1: no coin store wired - parents of unmined transactions are NOT protected from deletion", blockHashStr, blockHeight)
+	} else if phase1AtLanes {
+		prunerPreserveParentsFailing.Set(0)
+		s.logger.Debugf("[pruner][%s:%d] phase 1: not run at utxostore_laneMigration=lanes, the lane rule keeps parents", blockHashStr, blockHeight)
 	} else if s.settings.Pruner.SkipPreserveParents {
 		prunerPreserveParentsFailing.Set(0)
 		s.logger.Infof("[pruner][%s:%d] phase 1: skipped (pruner_skipPreserveParents=true)", blockHashStr, blockHeight)

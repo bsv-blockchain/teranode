@@ -12,6 +12,7 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/util/retry"
 	"golang.org/x/sync/errgroup"
 )
@@ -62,7 +63,14 @@ const (
 // for reports the error and is not. Chunks marked before the failure stay
 // marked, which is safe: each holds only net unmined transactions and marking is
 // idempotent.
+//
+// At utxostore_laneMigration lanes it reads and marks nothing: the moveBack blocks' lane rows name
+// blocks no longer on the chain, so their transactions read "not mined" with no write.
 func (b *BlockAssembler) markNetUnminedMoveBackTxs(ctx context.Context, moveBack, moveForward []blockWithMeta) error {
+	if b.settings != nil && b.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes {
+		return nil
+	}
+
 	var (
 		backBlocks    []*model.Block
 		forwardBlocks []*model.Block

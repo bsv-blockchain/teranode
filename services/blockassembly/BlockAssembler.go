@@ -34,6 +34,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/health"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/retry"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 	"github.com/ordishs/gocore"
@@ -4607,6 +4608,14 @@ func (b *BlockAssembler) fixUnminedSinceInconsistencies(ctx context.Context) err
 		return errors.NewServiceError("[BlockAssembler] no utxostore")
 	}
 
+	// At utxostore_laneMigration lanes nothing clears unminedSince and the lane rows say what is
+	// mined, so there is nothing to make consistent.
+	if b.settings != nil && b.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes {
+		b.logger.Infof("[fixUnminedSinceInconsistencies] not run at utxostore_laneMigration=lanes")
+
+		return nil
+	}
+
 	b.logger.Infof("[fixUnminedSinceInconsistencies] starting lightweight consistency scan")
 	start := time.Now()
 
@@ -5653,12 +5662,27 @@ func (b *BlockAssembler) counterConflictConfirmed(ctx context.Context, txHash ch
 		return false, nil
 	}
 
+	// At utxostore_laneMigration lanes no mined write fills block IDs, so the counter is confirmed
+	// when a row of the chain in bestBlockIDsMap takes its lane position. An index that cannot
+	// answer fails closed, as a failed read does.
+	var rows *lane.ChainView
+
+	minedField := fields.BlockIDs
+
+	if b.settings != nil && b.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes {
+		if rows = lanereader.Current().ViewOfIDs(bestBlockIDsMap); rows == nil {
+			return false, errors.NewProcessingError("[validateUnminedTxInputs][%s] the lane index is not ready to judge the contest on parent %s", txHash.String(), parentHash.String())
+		}
+
+		minedField = fields.LanePosition
+	}
+
 	for _, counterChild := range counterTxMeta.ConflictingChildren {
 		if counterChild.IsEqual(&txHash) {
 			continue
 		}
 
-		counterMeta, err := b.utxoStore.Get(ctx, &counterChild, fields.BlockIDs)
+		counterMeta, err := b.utxoStore.Get(ctx, &counterChild, minedField)
 		if err != nil {
 			if errors.Is(err, errors.ErrTxNotFound) || errors.Is(err, errors.ErrNotFound) {
 				// The counter's own record is gone, so it is on no block.
@@ -5671,6 +5695,24 @@ func (b *BlockAssembler) counterConflictConfirmed(ctx context.Context, txHash ch
 		}
 
 		if counterMeta == nil {
+			continue
+		}
+
+		if rows != nil {
+			answer := rows.Lookup(counterMeta.LanePosition)
+
+			switch {
+			case !lane.Valid(counterMeta.LanePosition):
+				return false, errors.NewProcessingError("[validateUnminedTxInputs][%s] counter-conflicting tx %s has no lane position", txHash.String(), counterChild.String())
+			case answer.Via == lane.ViaUnread:
+				return false, errors.NewProcessingError("[validateUnminedTxInputs][%s] the lane row deciding counter-conflicting tx %s is not loaded", txHash.String(), counterChild.String())
+			case answer.Mined:
+				b.logger.Warnf("[validateUnminedTxInputs][%s] input %s:%d has counter-conflicting tx %s taken by a lane row of the chain (blockID %d) — marking conflicting",
+					txHash.String(), parentHash.String(), vout, counterChild.String(), answer.BlockID)
+
+				return true, nil
+			}
+
 			continue
 		}
 

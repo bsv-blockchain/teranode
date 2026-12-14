@@ -27,11 +27,15 @@ import (
 	"github.com/bsv-blockchain/teranode/services/blockassembly/blockassembly_api"
 	"github.com/bsv-blockchain/teranode/services/blockassembly/subtreeprocessor"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/settings"
 	utxostore "github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/stores/utxo/spend"
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
+	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
@@ -327,7 +331,8 @@ func TestBlockAssembly_ValidateUnminedTxInputs_CaseA_SpentByDifferentTxCascades(
 
 // Case (b): an unmined transaction whose input is spent by ITSELF, but whose
 // parent has a counter-conflicting child confirmed on the current chain, must
-// also be marked conflicting.
+// also be marked conflicting. At utxostore_laneMigration lanes no mined write fills
+// block IDs, so the counter is confirmed when a row of the chain takes its lane position.
 func TestBlockAssembly_ValidateUnminedTxInputs_CaseB_CounterConflictingOnChain(t *testing.T) {
 	ctx := context.Background()
 
@@ -336,39 +341,78 @@ func TestBlockAssembly_ValidateUnminedTxInputs_CaseB_CounterConflictingOnChain(t
 	counterHash := chainhash.HashH([]byte("case-b-counter"))
 	const confirmedBlockID = uint32(42)
 
-	mockStore := new(utxostore.MockUtxostore)
-	// T metadata.
-	mockStore.On("Get", mock.Anything, hashPtrMatcher(txHash), mock.Anything).
-		Return(&meta.Data{TxInpoints: validationTestInpoints(t, parentHash), Conflicting: false}, nil)
-	// parent:0 is spent by T itself (matches) -> fall through to case 2.
-	mockStore.On("Get", mock.Anything, hashPtrMatcher(parentHash), fieldsContain(fields.Utxos)).
-		Return(&meta.Data{SpendingDatas: []*spend.SpendingData{spend.NewSpendingData(&txHash, 0)}}, nil)
-	// parent has a counter-conflicting child (not T).
-	mockStore.On("Get", mock.Anything, hashPtrMatcher(parentHash), fieldsContain(fields.ConflictingChildren)).
-		Return(&meta.Data{ConflictingChildren: []chainhash.Hash{counterHash}}, nil)
-	// the counter tx is confirmed on the current chain.
-	mockStore.On("Get", mock.Anything, hashPtrMatcher(counterHash), mock.Anything).
-		Return(&meta.Data{BlockIDs: []uint32{confirmedBlockID}}, nil)
-	// markAsConflicting(T): no descendants.
-	mockStore.On("SetConflicting", mock.Anything, []chainhash.Hash{txHash}, true).
-		Return([]*utxostore.Spend{{TxID: &txHash, Vout: 0}}, []chainhash.Hash{}, nil)
+	// laneTestIndex: block 1003 takes lane 1 position 20, block 1004 takes 61.
+	for _, tc := range []struct {
+		name        string
+		step        settings.LaneMigration
+		index       bool
+		counter     *meta.Data
+		chain       map[uint32]bool
+		wantInvalid bool
+		wantErr     bool
+	}{
+		{"off: block IDs on the chain", settings.LaneMigrationOff, false,
+			&meta.Data{BlockIDs: []uint32{confirmedBlockID}}, map[uint32]bool{confirmedBlockID: true}, true, false},
+		{"lanes: a row of the chain takes the position", settings.LaneMigrationLanes, true,
+			&meta.Data{LanePosition: lane.Pack(1, 20)}, laneTestIDs(900, 1010), true, false},
+		{"lanes: block IDs alone do not confirm it", settings.LaneMigrationLanes, true,
+			&meta.Data{BlockIDs: []uint32{1003}, LanePosition: lane.Pack(1, 61)}, laneTestIDs(900, 1003), false, false},
+		{"lanes: no lane index fails closed", settings.LaneMigrationLanes, false,
+			&meta.Data{LanePosition: lane.Pack(1, 20)}, laneTestIDs(900, 1010), false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil)
+			t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
 
-	mockStp := &subtreeprocessor.MockSubtreeProcessor{}
-	mockStp.On("Remove", mock.Anything, txHash).Return(nil).Once()
+			if tc.index {
+				lanereader.InstallIndex(ulogger.TestLogger{}, laneTestIndex(t), lane.DefaultSettleDepth)
+			}
 
-	ba := &BlockAssembler{
-		logger:           ulogger.TestLogger{},
-		settings:         createTestSettings(t),
-		utxoStore:        mockStore,
-		subtreeProcessor: mockStp,
+			mockStore := new(utxostore.MockUtxostore)
+			// T metadata.
+			mockStore.On("Get", mock.Anything, hashPtrMatcher(txHash), mock.Anything).
+				Return(&meta.Data{TxInpoints: validationTestInpoints(t, parentHash), Conflicting: false}, nil)
+			// parent:0 is spent by T itself (matches) -> fall through to case 2.
+			mockStore.On("Get", mock.Anything, hashPtrMatcher(parentHash), fieldsContain(fields.Utxos)).
+				Return(&meta.Data{SpendingDatas: []*spend.SpendingData{spend.NewSpendingData(&txHash, 0)}}, nil)
+			// parent has a counter-conflicting child (not T).
+			mockStore.On("Get", mock.Anything, hashPtrMatcher(parentHash), fieldsContain(fields.ConflictingChildren)).
+				Return(&meta.Data{ConflictingChildren: []chainhash.Hash{counterHash}}, nil)
+			mockStore.On("Get", mock.Anything, hashPtrMatcher(counterHash), mock.Anything).Return(tc.counter, nil)
+
+			mockStp := &subtreeprocessor.MockSubtreeProcessor{}
+
+			if tc.wantInvalid {
+				// markAsConflicting(T): no descendants.
+				mockStore.On("SetConflicting", mock.Anything, []chainhash.Hash{txHash}, true).
+					Return([]*utxostore.Spend{{TxID: &txHash, Vout: 0}}, []chainhash.Hash{}, nil)
+				mockStp.On("Remove", mock.Anything, txHash).Return(nil).Once()
+			}
+
+			tSettings := createTestSettings(t)
+			tSettings.UtxoStore.LaneMigration = tc.step
+
+			ba := &BlockAssembler{
+				logger:           ulogger.TestLogger{},
+				settings:         tSettings,
+				utxoStore:        mockStore,
+				subtreeProcessor: mockStp,
+			}
+
+			ok, err := ba.validateUnminedTxInputs(ctx, txHash, tc.chain, false)
+			if tc.wantErr {
+				require.Error(t, err)
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.Equal(t, !tc.wantInvalid, ok)
+
+			mockStore.AssertExpectations(t)
+			mockStp.AssertExpectations(t)
+		})
 	}
-
-	ok, err := ba.validateUnminedTxInputs(ctx, txHash, map[uint32]bool{confirmedBlockID: true}, false)
-	require.NoError(t, err)
-	assert.False(t, ok, "BA-STARTUP-007(b): tx must be invalid when a counter-conflicting tx is confirmed on chain")
-
-	mockStore.AssertExpectations(t)
-	mockStp.AssertExpectations(t)
 }
 
 // A tx spending several outputs of one parent reads the parent's spends and its

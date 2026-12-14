@@ -9,6 +9,7 @@ import (
 	"github.com/bsv-blockchain/aerospike-client-go/v8/types"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util"
@@ -65,8 +66,13 @@ import (
 // That is deliberate: the reset reloads the unmined transactions and re-marks the ones the master
 // restore (applyLongestChainChildDAH) left in a mined state with unmined_since set, so nothing is lost,
 // at the price of one transient page failure costing an incremental reorg. Do not swallow this error.
+//
+// At utxostore_laneMigration lanes it writes nothing, for every caller (block assembly's reorg,
+// reset, skipped-fork and restart repairs): the lane rows say whether a transaction is on the
+// longest chain, the last spend sets the delete height with no mined test, and the pruner keeps a
+// parent by the lane rule, so nothing reads the unminedSince this would write.
 func (s *Store) MarkTransactionsOnLongestChain(ctx context.Context, txHashes []chainhash.Hash, onLongestChain bool) error {
-	if len(txHashes) == 0 {
+	if len(txHashes) == 0 || s.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes {
 		return nil
 	}
 
