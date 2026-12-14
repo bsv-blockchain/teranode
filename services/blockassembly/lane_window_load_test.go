@@ -72,6 +72,16 @@ func (s *laneWindowStore) ReadLaneWindow(_ context.Context, w utxo.LaneWindow, f
 	return utxo.LaneWindowStats{Records: uint64(len(batch))}, fn(batch)
 }
 
+// LockUnmined locks through the SQL store's SetLocked, which has no conditional lock; no record a
+// test caps is mined.
+func (s *laneWindowStore) LockUnmined(ctx context.Context, hashes []chainhash.Hash) ([]chainhash.Hash, []chainhash.Hash, error) {
+	if err := s.Store.SetLocked(ctx, hashes, true); err != nil {
+		return nil, nil, err
+	}
+
+	return hashes, nil, nil
+}
+
 // add creates a record spending parent at the lane position in the SQL store, locked or not, and
 // adds it to the window, changed by edit when given. Records are created in seed order.
 func (s *laneWindowStore) add(t *testing.T, parent chainhash.Hash, seed uint64, pos uint64, locked bool, edit func(*utxo.LaneWindowRecord)) chainhash.Hash {
@@ -306,8 +316,8 @@ func TestLaneWindowReloadWithNoFloor(t *testing.T) {
 	require.Zero(t, laneWindowUnminedSince(t, store, mined), "repaired")
 }
 
-// A reset that validates inputs locks a capped record whose parents could not be read: the cap's
-// position check runs before validation, which would otherwise leave it out unlocked.
+// A reset that validates inputs locks a capped record whose parents could not be read, and a child of
+// a capped parent: the cap's position check runs before validation, which would leave them out unlocked.
 func TestLaneWindowReloadLocksCappedBeforeValidating(t *testing.T) {
 	idx := laneWindowIndex(t, 900, nil)
 	ba, store := setupLaneWindowReload(t, false, idx, 1005, laneWindowIDs(900, 1005))
@@ -316,9 +326,17 @@ func TestLaneWindowReloadLocksCappedBeforeValidating(t *testing.T) {
 		r.Tx.Skip, r.Tx.TxInpoints = true, nil
 	})
 
+	// A child of a capped parent the store does not hold, judged by the position it carries.
+	child := store.add(t, chainhash.HashH([]byte("capped-parent")), 2, lane.Pack(1, 40), false, func(r *utxo.LaneWindowRecord) {
+		r.ParentLanePositions = []uint64{lane.Pack(2, 400)}
+	})
+
 	require.NoError(t, ba.loadUnminedTransactions(t.Context(), true, true))
-	require.False(t, ba.subtreeProcessor.GetCurrentTxMap().Exists(capSkip))
-	require.True(t, laneWindowLocked(t, store, capSkip))
+
+	for _, h := range []chainhash.Hash{capSkip, child} {
+		require.False(t, ba.subtreeProcessor.GetCurrentTxMap().Exists(h))
+		require.True(t, laneWindowLocked(t, store, h))
+	}
 }
 
 // A reload that cannot judge what it reads fails, to be retried, rather than load a mined record
