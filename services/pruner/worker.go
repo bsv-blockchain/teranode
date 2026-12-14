@@ -197,6 +197,11 @@ func (s *Server) prunerProcessor(ctx context.Context) {
 			blockHeight := sig.blockHeight
 			blockHashStr := sig.blockHash.String()
 
+			// The creating sweep's first window at lanes reaches back to here (creating_window.go).
+			if s.creatingWin.firstNotified == 0 {
+				s.creatingWin.firstNotified = blockHeight
+			}
+
 			if !s.shouldPrune(ctx, sig) {
 				continue
 			}

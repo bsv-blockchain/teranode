@@ -36,7 +36,8 @@ import (
 //     service's state store, so it survives a restart.
 //
 // A start loses the window's top and the list. The first pass then reads
-// pruner_creatingTxSweepStartLookBack heights, and the band finds anything older within one cycle.
+// pruner_creatingTxSweepStartLookBack heights below the window top of the first block the pruner was
+// told of since the start, skipped or not, and the band finds anything older within one cycle.
 // Off and shadow keep today's query: there the mined write clears unminedSince, so the range holds
 // only the unmined pool.
 
@@ -45,6 +46,7 @@ const creatingSweepBandStartKey = "PrunerCreatingSweepBandStart"
 
 // Defaults of the lanes window settings whose 0 means "use the default".
 const (
+	defaultCreatingStartLookBack  = 36
 	defaultCreatingListLimit      = 200000
 	defaultCreatingBandCycle      = 144
 	defaultCreatingBandMaxHeights = 18
@@ -64,6 +66,9 @@ type creatingWindow struct {
 	// started says a pass has run since the start; nextFrom is the lower edge of the next window.
 	started  bool
 	nextFrom uint32
+
+	// firstNotified is the height of the first block notification this process received, skipped or not.
+	firstNotified uint32
 
 	// tipHeight and tipHash name the main-chain block at the last pass's height, to see a reorg.
 	tipHeight uint32
@@ -107,7 +112,19 @@ func (s *Server) lanesCreatingTxs(ctx context.Context, blockHeight, top uint32, 
 
 	from := w.nextFrom
 	if !w.started {
-		from = saturatingSub(top, p.CreatingTxSweepStartLookBack)
+		lookBack := p.CreatingTxSweepStartLookBack
+		if lookBack == 0 {
+			lookBack = defaultCreatingStartLookBack
+		}
+
+		// The first pass reaches back from the first block this process was told of, though the
+		// pruner skipped it, so a record filed while its passes were skipped is read once.
+		firstTop := top
+		if w.firstNotified != 0 {
+			firstTop = min(top, saturatingSub(w.firstNotified, blockHeight-top))
+		}
+
+		from = saturatingSub(firstTop, lookBack)
 	}
 
 	if fork, reorged := s.creatingReorgFork(ctx, blockHeight); reorged && fork < from {
