@@ -1357,10 +1357,11 @@ end
 --   rec: table - The record to update
 --   currentBlockHeight: number - The current block height
 --   blockHeightRetention: number - The number of blocks to retain the record for
---   lanesDAH: boolean - true at utxostore_laneMigration lanes, where the mined write is to stop: a fully spent master takes its delete height with no mined test, and the pruner's
---     lane rule keeps it while it or a spender is unmined, off the main chain or shallow. teranode
---     sends it only at lanes, so at off and shadow, and from a teranode that predates it, the rule
---     is exactly as before.
+--   lanesDAH: boolean - true at utxostore_laneMigration lanes, where the mined write is to stop: a
+--     fully spent master takes its delete height with no mined test, and the pruner's lane rule
+--     keeps it while it or a spender is unmined, off the main chain or shallow. teranode sends it
+--     only at lanes, so at off and shadow, and from a teranode that predates it, the rule is
+--     exactly as before.
 -- Returns:
 --   string - A signal indicating the action taken
 --   number - The number of extra records, when the signal concerns a paginated master
