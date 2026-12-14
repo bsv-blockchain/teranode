@@ -1483,6 +1483,11 @@ func (r *Reader) lanesView(ctx context.Context, hash chainhash.Hash) (v *lane.Ch
 // step can run again and insert rows after such a read. rereadInto drops from each index's map the
 // blocks that index does not hold.
 func (r *Reader) rereadDue(ctx context.Context, without map[uint32]chainhash.Hash) {
+	// A reader installed without a block source (InstallIndex) holds only what it was given.
+	if r.source == nil {
+		return
+	}
+
 	if !r.lockLoad(ctx) {
 		return
 	}
