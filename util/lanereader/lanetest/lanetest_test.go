@@ -23,6 +23,13 @@ func TestPlacement(t *testing.T) {
 
 	recentIDs := map[uint32]bool{lanetest.RowHeight: true, lanetest.Tip: true}
 
+	// A block the index has not loaded: above the anchor (numbered past it) it may hide a taker; below
+	// it (genesis, ID 0) it is an ancestor of the anchor, which the floor holds.
+	withUnloaded, withGenesis := map[uint32]bool{9_999: true}, map[uint32]bool{0: true}
+	for id := range mainIDs {
+		withUnloaded[id], withGenesis[id] = true, true
+	}
+
 	tests := []struct {
 		name    string
 		pos     uint64
@@ -40,6 +47,10 @@ func TestPlacement(t *testing.T) {
 		{"fork only", lanetest.ForkPos, lanereader.Placement{}, lanereader.Placement{}, lanereader.Placement{Mined: true, BlockID: lanetest.ForkBlock, Height: lanetest.ForkHeight}, mainIDs, []uint32{lanetest.ForkBlock}},
 		{"no position", 0, lanereader.Placement{Unjudged: lanereader.KindNoPosition}, lanereader.Placement{Unjudged: lanereader.KindNoPosition}, lanereader.Placement{Unjudged: lanereader.KindNoPosition}, mainIDs, nil},
 		{"ids without the anchor cannot read not mined", lanetest.UnminedPos, lanereader.Placement{}, lanereader.Placement{Unjudged: lanereader.KindNotLoaded}, lanereader.Placement{}, recentIDs, nil},
+		{"ids with an unloaded block above the anchor cannot read not mined", lanetest.UnminedPos, lanereader.Placement{}, lanereader.Placement{Unjudged: lanereader.KindNotLoaded}, lanereader.Placement{}, withUnloaded, nil},
+		{"ids with an unloaded block above the anchor still read a row", lanetest.RowPos, lanereader.Placement{Mined: true, BlockID: lanetest.RowHeight, Height: lanetest.RowHeight},
+			lanereader.Placement{Mined: true, BlockID: lanetest.RowHeight, Height: lanetest.RowHeight}, lanereader.Placement{Mined: true, BlockID: lanetest.RowHeight, Height: lanetest.RowHeight}, withUnloaded, []uint32{lanetest.RowHeight}},
+		{"ids with an unloaded ancestor below the anchor read not mined", lanetest.UnminedPos, lanereader.Placement{}, lanereader.Placement{}, lanereader.Placement{}, withGenesis, nil},
 	}
 
 	for _, tt := range tests {

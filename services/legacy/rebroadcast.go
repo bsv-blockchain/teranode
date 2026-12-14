@@ -243,7 +243,9 @@ type rebroadcastPruneResult struct {
 // At utxostore_laneMigration lanes (byLanes) the mined write has stopped, so a
 // tx mined since the switch lists no block: it counts as mined when the main
 // chain's lane rows or floor took its own lane position. A position the lane
-// index cannot judge keeps the tx, as a failed lookup does.
+// index cannot judge keeps the tx, as a failed lookup does, unless the
+// record is conflicting, which removes it as today whether or not a block
+// mined it.
 func lookupRebroadcasts(ctx context.Context, store utxo.Store, ivs []wire.InvVect, byLanes bool) ([]rebroadcastLookup, error) {
 	if store == nil || len(ivs) == 0 {
 		return nil, nil

@@ -11029,6 +11029,12 @@ func (stp *SubtreeProcessor) getBLockIDsMap(ctx context.Context, losingTxHashesM
 	blockIdsMap := make(map[uint32][]chainhash.Hash)
 	blockIdsMapMu := sync.Mutex{}
 
+	// At lanes, each loser's own lane position, for the fork chains the main index may not hold.
+	var (
+		lanePositions []uint64
+		laneLosers    []chainhash.Hash
+	)
+
 	g, gCtx := errgroup.WithContext(ctx)
 
 	for _, txHash := range losingTxHashesMap.Keys() {
@@ -11060,6 +11066,11 @@ func (stp *SubtreeProcessor) getBLockIDsMap(ctx context.Context, losingTxHashesM
 
 			blockIdsMapMu.Lock()
 
+			if byLanes {
+				lanePositions = append(lanePositions, txMeta.LanePosition)
+				laneLosers = append(laneLosers, txHash)
+			}
+
 			for _, blockID := range blockIDs {
 				if _, ok := blockIdsMap[blockID]; !ok {
 					blockIdsMap[blockID] = make([]chainhash.Hash, 0, 1024)
@@ -11078,7 +11089,52 @@ func (stp *SubtreeProcessor) getBLockIDsMap(ctx context.Context, losingTxHashesM
 		return nil, errors.NewProcessingError("error getting mined blocks for conflicting txs", err)
 	}
 
+	if len(lanePositions) > 0 {
+		if err := stp.addForkTakers(ctx, blockIdsMap, laneLosers, lanePositions); err != nil {
+			return nil, errors.NewProcessingError("error getting mined blocks for conflicting txs", err)
+		}
+	}
+
 	return blockIdsMap, nil
+}
+
+// addForkTakers adds, at lanes, the block of each recent fork chain whose row took a loser's lane
+// position: a record lists every block whose mined write ran, fork blocks included, and the main
+// index may not hold a fork. A fork whose tip is below the newest folded block is not asked.
+func (stp *SubtreeProcessor) addForkTakers(ctx context.Context, blockIdsMap map[uint32][]chainhash.Hash, losers []chainhash.Hash, positions []uint64) error {
+	reader := lanereader.Current()
+
+	snap := reader.Snapshot()
+	if snap == nil {
+		return errors.NewServiceError("the lane index is not ready to list the fork blocks that mined conflicting txs")
+	}
+
+	tips, err := stp.blockchainClient.GetChainTips(ctx)
+	if err != nil {
+		return errors.NewServiceError("error getting chain tips", err)
+	}
+
+	for _, tip := range tips {
+		if (tip.Status != "valid-fork" && tip.Status != "valid-headers") || tip.Height <= snap.AnchorHeight() {
+			continue
+		}
+
+		tipHash, err := chainhash.NewHashFromStr(tip.Hash)
+		if err != nil {
+			return errors.NewProcessingError("chain tip %s is not a hash", tip.Hash, err)
+		}
+
+		for i, p := range reader.PlaceAllOnChain(ctx, *tipHash, positions) {
+			switch {
+			case p.Unjudged != "":
+				return errors.NewServiceError("the lane index cannot say whether fork %s mined conflicting tx %s (%s)", tip.Hash, losers[i].String(), p.Unjudged)
+			case p.Mined && p.BlockID != 0 && !slices.Contains(blockIdsMap[p.BlockID], losers[i]):
+				blockIdsMap[p.BlockID] = append(blockIdsMap[p.BlockID], losers[i])
+			}
+		}
+	}
+
+	return nil
 }
 
 // unionBlockIDs is listed followed by each ID of more that listed does not hold.

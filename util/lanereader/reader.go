@@ -347,7 +347,26 @@ func (r *Reader) PlaceOnMain(pos uint64) Placement {
 // holds its chain's block IDs judges it (ViewOfIDs). It does not say whether a block of ids is held
 // without rows.
 func (r *Reader) PlaceOnIDs(ids map[uint32]bool, pos uint64) Placement {
-	return r.place(r.ViewOfIDs(ids), pos)
+	v := r.ViewOfIDs(ids)
+	p := r.place(v, pos)
+
+	if p.Mined || p.Unjudged != "" {
+		return p
+	}
+
+	// A block of ids this index has not loaded (a fork, or a block ahead of its follower) may have
+	// taken pos unseen. The store holds a block only after its parent, so the ids above the anchor
+	// are the ones numbered past it; the ids below it are the anchor's ancestors, which the floor holds.
+	s := v.Snapshot()
+	for id := range ids {
+		if id > s.AnchorID() {
+			if state, _ := s.Block(id); state == lane.BlockNotLoaded {
+				return Placement{Unjudged: KindNotLoaded}
+			}
+		}
+	}
+
+	return p
 }
 
 // PlaceOnChain answers where the chain ending at the stored block hash mined lane position pos,
@@ -1432,6 +1451,11 @@ func (r *Reader) prepare(ctx context.Context, hash chainhash.Hash) (*lane.ChainV
 
 	// Another check of the same block may have walked and found nothing while this waited.
 	if r.isUnreachable(hash, s.TipID()) {
+		return nil, KindNotLoaded
+	}
+
+	// A reader installed without a block source (InstallIndex) holds only what it was given.
+	if r.source == nil {
 		return nil, KindNotLoaded
 	}
 

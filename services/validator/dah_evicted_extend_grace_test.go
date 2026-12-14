@@ -412,10 +412,12 @@ func TestValidate_ExtendStepDAHEvictedParentGrace(t *testing.T) {
 	// the main chain's rows answers when its block list does not. A position the index cannot judge
 	// is retried; a main block without rows yet reads not mined, as before its mined write.
 	for _, tc := range []struct {
-		name      string
-		blockIDs  []uint32
-		position  uint64
-		rowless   bool
+		name     string
+		blockIDs []uint32
+		position uint64
+		rowless  bool
+		// staleTip: the index's tip is not the store's best block, as after a reorg it has not followed.
+		staleTip  bool
 		migration settings.LaneMigration
 		want      string
 	}{
@@ -426,14 +428,23 @@ func TestValidate_ExtendStepDAHEvictedParentGrace(t *testing.T) {
 		{name: "lanes, only a fork block took it", position: lanetest.ForkPos, migration: settings.LaneMigrationLanes, want: "missing"},
 		{name: "lanes, a main block without rows yet", position: lanetest.UnminedPos, rowless: true, migration: settings.LaneMigrationLanes, want: "missing"},
 		{name: "lanes, the index cannot judge it", position: lanetest.UnloadedPos, migration: settings.LaneMigrationLanes, want: "retry"},
+		{name: "lanes, a row took it on the follower's chain but not the best block's", position: lanetest.RowPos, staleTip: true, migration: settings.LaneMigrationLanes, want: "retry"},
 		{name: "shadow, a row took it but no list", position: lanetest.RowPos, migration: settings.LaneMigrationShadow, want: "missing"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			lanetest.Install(t, lanetest.Options{RowlessTip: tc.rowless})
-
 			tx := makeExtendGraceTx(t)
 			v, mockStore, _ := setupExtendGraceValidator(t, tx, chain, extendGraceSetup{childMeta: minedRecord(t, tx, tc.blockIDs...)})
 			v.settings.UtxoStore.LaneMigration = tc.migration
+
+			// The index's tip is the store's best block, the chain the grace asks about.
+			best, _, err := v.blockchainClient.GetBestBlockHeader(context.Background())
+			require.NoError(t, err)
+			tipHash := best.Hash()
+			if tc.staleTip {
+				tipHash = nil
+			}
+
+			lanetest.Install(t, lanetest.Options{RowlessTip: tc.rowless, TipHash: tipHash})
 
 			if tc.migration == settings.LaneMigrationLanes {
 				mockStore.On("Get", mock.Anything, tx.TxIDChainHash(), []fields.FieldName{fields.LanePosition}).Return(&meta.Data{LanePosition: tc.position}, nil)

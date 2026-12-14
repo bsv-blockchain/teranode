@@ -16,7 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// The index Install builds: a main chain of heights 1 to Tip, block ID = height, settle depth 100,
+// The index Install builds: a main chain of heights 1 to Tip, block ID = height (Options.ID), settle depth 100,
 // so blocks up to Anchor have folded into the floors. Main block h takes position h of Lane and its
 // coinbase position. ForkBlock, off the main chain at ForkHeight, takes ForkPos.
 const (
@@ -55,13 +55,34 @@ func Hash(id uint32) chainhash.Hash {
 type Options struct {
 	// RowlessTip adds main block Tip+1 with no rows yet, as before its mined step inserts them.
 	RowlessTip bool
+	// IDBase numbers main block h as h+IDBase, so a test can tell a block's ID from its height.
+	IDBase uint32
+	// TipHash, when set, is the main chain tip's hash, so a reader can find the tip by a real
+	// blockchain store's best block.
+	TipHash *chainhash.Hash
 }
+
+// ID is the ID of main block height h in the index Install builds with these options.
+func (o Options) ID(h uint32) uint32 { return h + o.IDBase }
 
 // Install installs the index as the process's lane reader and removes it when t ends.
 func Install(t testing.TB, opts Options) *lanereader.Reader {
 	t.Helper()
 
 	idx := lane.NewIndex(100)
+
+	tip := opts.ID(Tip)
+	if opts.RowlessTip {
+		tip = opts.ID(Tip + 1)
+	}
+
+	hashOf := func(id uint32) chainhash.Hash {
+		if id == tip && opts.TipHash != nil {
+			return *opts.TipHash
+		}
+
+		return Hash(id)
+	}
 
 	add := func(id, parent, height uint32, positions ...uint64) {
 		bm := roaring64.New()
@@ -73,23 +94,20 @@ func Install(t testing.TB, opts Options) *lanereader.Reader {
 		cb, err := lane.BuildMapRows(lane.CoinbaseLane, roaring64.BitmapOf(uint64(id)))
 		require.NoError(t, err)
 
-		require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: id, Height: height, Hash: Hash(id), Parent: Hash(parent)}, append(rows, cb...)))
+		require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: id, Height: height, Hash: hashOf(id), Parent: hashOf(parent)}, append(rows, cb...)))
 	}
 
 	for h := uint32(1); h <= Tip; h++ {
-		add(h, h-1, h, uint64(h))
+		add(opts.ID(h), opts.ID(h-1), h, uint64(h))
 	}
 
-	add(ForkBlock, ForkHeight-1, ForkHeight, 5_000)
-
-	tip := Tip
+	add(ForkBlock, opts.ID(ForkHeight-1), ForkHeight, 5_000)
 
 	if opts.RowlessTip {
-		tip = Tip + 1
-		require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: tip, Height: tip, Hash: Hash(tip), Parent: Hash(Tip)}, nil))
+		require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: tip, Height: Tip + 1, Hash: hashOf(tip), Parent: hashOf(opts.ID(Tip))}, nil))
 	}
 
-	require.NoError(t, idx.SetTip(Hash(tip)))
+	require.NoError(t, idx.SetTip(hashOf(tip)))
 
 	r := lanereader.InstallIndex(ulogger.TestLogger{}, idx, 100)
 

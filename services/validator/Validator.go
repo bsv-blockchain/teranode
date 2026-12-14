@@ -2497,29 +2497,47 @@ func (v *Validator) graceOnCurrentChain(ctx context.Context, hash *chainhash.Has
 		}
 	}
 
-	p, err := v.lanePlacement(ctx, hash, record)
-
-	switch {
-	case err != nil:
+	pos, err := v.lanePosition(ctx, hash, record)
+	if err != nil {
 		return false, err
-	case p.Unjudged != "":
+	}
+
+	// The chain of the best block now, as the block list check asks, not the follower's main chain,
+	// which trails a reorg until it publishes.
+	best, _, err := v.blockchainClient.GetBestBlockHeader(ctx)
+	if err != nil {
+		return false, err
+	}
+
+	p := lanereader.Current().PlaceOnChain(ctx, *best.Hash(), pos)
+	if p.Unjudged != "" {
 		return false, errors.NewServiceUnavailableError("the lane index cannot say whether %s is mined (%s)", hash, p.Unjudged)
 	}
 
 	return p.Mined, nil
 }
 
-// lanePlacement is where the main chain mined the stored record of hash, by its own lane position
-// (lanereader.Reader.PlaceOnMain), read from the store when record does not carry it.
-func (v *Validator) lanePlacement(ctx context.Context, hash *chainhash.Hash, record *meta.Data) (lanereader.Placement, error) {
-	pos := record.LanePosition
-	if pos == 0 {
-		stored, err := v.utxoStore.Get(ctx, hash, fields.LanePosition)
-		if err != nil {
-			return lanereader.Placement{}, err
-		}
+// lanePosition is the stored record of hash's own lane position, read from the store when record
+// does not carry it.
+func (v *Validator) lanePosition(ctx context.Context, hash *chainhash.Hash, record *meta.Data) (uint64, error) {
+	if record.LanePosition != 0 {
+		return record.LanePosition, nil
+	}
 
-		pos = stored.LanePosition
+	stored, err := v.utxoStore.Get(ctx, hash, fields.LanePosition)
+	if err != nil {
+		return 0, err
+	}
+
+	return stored.LanePosition, nil
+}
+
+// lanePlacement is where the main chain mined the stored record of hash, by its own lane position
+// (lanereader.Reader.PlaceOnMain).
+func (v *Validator) lanePlacement(ctx context.Context, hash *chainhash.Hash, record *meta.Data) (lanereader.Placement, error) {
+	pos, err := v.lanePosition(ctx, hash, record)
+	if err != nil {
+		return lanereader.Placement{}, err
 	}
 
 	return lanereader.Current().PlaceOnMain(pos), nil

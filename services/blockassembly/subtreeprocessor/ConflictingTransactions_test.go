@@ -288,13 +288,23 @@ func TestGetBlockIDsMapByLanes(t *testing.T) {
 		belowFloor:   {LanePosition: lanetest.FloorPos},
 	}
 
+	forkTip := &model.ChainTip{Hash: lanetest.Hash(lanetest.ForkBlock).String(), Height: lanetest.ForkHeight, Status: "valid-fork"}
+	// A fork tip the index cannot load fails the listing rather than leave its blocks out.
+	unloadedTip := &model.ChainTip{Hash: lanetest.Hash(9_999).String(), Height: lanetest.Tip, Status: "valid-fork"}
+	// Below the newest folded block, and not a validated fork: neither is asked.
+	skipped := []*model.ChainTip{{Hash: lanetest.Hash(9_998).String(), Height: lanetest.Anchor, Status: "valid-fork"}, {Hash: lanetest.Hash(9_997).String(), Height: lanetest.Tip, Status: "invalid"}}
+
 	for _, tc := range []struct {
 		name      string
 		migration lanesettings.LaneMigration
+		tips      []*model.ChainTip
 		want      map[uint32][]chainhash.Hash
+		wantErr   bool
 	}{
-		{"lanes", lanesettings.LaneMigrationLanes, map[uint32][]chainhash.Hash{100: {listedAndRow}, lanetest.RowHeight: {listedAndRow}, lanetest.ForkBlock: {forkOnly}}},
-		{"shadow", lanesettings.LaneMigrationShadow, map[uint32][]chainhash.Hash{100: {listedAndRow}}},
+		{name: "lanes", migration: lanesettings.LaneMigrationLanes, tips: append([]*model.ChainTip{forkTip}, skipped...),
+			want: map[uint32][]chainhash.Hash{100: {listedAndRow}, lanetest.RowHeight: {listedAndRow}, lanetest.ForkBlock: {forkOnly}}},
+		{name: "lanes, a fork tip the index cannot load", migration: lanesettings.LaneMigrationLanes, tips: []*model.ChainTip{unloadedTip}, wantErr: true},
+		{name: "shadow", migration: lanesettings.LaneMigrationShadow, want: map[uint32][]chainhash.Hash{100: {listedAndRow}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tSettings := test.CreateBaseTestSettings(t)
@@ -314,9 +324,22 @@ func TestGetBlockIDsMapByLanes(t *testing.T) {
 				mockUtxoStore.On("Get", mock.Anything, &h, read).Return(record, nil)
 			}
 
-			stp := &SubtreeProcessor{settings: tSettings, utxoStore: mockUtxoStore}
+			chainClient := &blockchain.Mock{}
+			if tc.tips != nil {
+				chainClient.On("GetChainTips", mock.Anything).Return(tc.tips, nil)
+			}
+
+			stp := &SubtreeProcessor{settings: tSettings, utxoStore: mockUtxoStore, blockchainClient: chainClient}
 
 			got, err := stp.getBLockIDsMap(t.Context(), losers)
+			chainClient.AssertExpectations(t)
+
+			if tc.wantErr {
+				require.Error(t, err)
+
+				return
+			}
+
 			require.NoError(t, err)
 			require.Len(t, got, len(tc.want))
 

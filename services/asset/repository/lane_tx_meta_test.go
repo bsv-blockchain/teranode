@@ -29,7 +29,9 @@ import (
 // chain's lane row names its block and height, and the block's proof file its subtree. A floor answer
 // is mined with no block; a position the index cannot judge is an error, never "not mined".
 func TestGetTxMetaPlaced(t *testing.T) {
-	lanetest.Install(t, lanetest.Options{})
+	opts := lanetest.Options{IDBase: 5_000}
+	lanetest.Install(t, opts)
+	rowID := opts.ID(lanetest.RowHeight)
 
 	header := &model.BlockHeader{Version: 1, Nonce: 250, HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{}}
 	proof, err := lane.EncodeProofFile(lane.ProofFile{BlockHash: *header.Hash(), Subtrees: []lane.SubtreeBitmaps{
@@ -48,9 +50,9 @@ func TestGetTxMetaPlaced(t *testing.T) {
 		wantErr   error
 	}{
 		{name: "lanes, a row took it", migration: settings.LaneMigrationLanes, record: &meta.Data{}, position: lanetest.RowPos,
-			want: &meta.Data{BlockIDs: []uint32{lanetest.RowHeight}, BlockHeights: []uint32{lanetest.RowHeight}, SubtreeIdxs: []int{1}}},
-		{name: "lanes, a coinbase is in the first subtree", migration: settings.LaneMigrationLanes, record: &meta.Data{}, position: lane.CoinbasePosition(lanetest.RowHeight),
-			want: &meta.Data{BlockIDs: []uint32{lanetest.RowHeight}, BlockHeights: []uint32{lanetest.RowHeight}, SubtreeIdxs: []int{0}}},
+			want: &meta.Data{BlockIDs: []uint32{rowID}, BlockHeights: []uint32{lanetest.RowHeight}, SubtreeIdxs: []int{1}}},
+		{name: "lanes, a coinbase is in the first subtree", migration: settings.LaneMigrationLanes, record: &meta.Data{}, position: lane.CoinbasePosition(rowID),
+			want: &meta.Data{BlockIDs: []uint32{rowID}, BlockHeights: []uint32{lanetest.RowHeight}, SubtreeIdxs: []int{0}}},
 		{name: "lanes, the floor took it", migration: settings.LaneMigrationLanes, record: &meta.Data{}, position: lanetest.FloorPos, want: &meta.Data{}, settled: true},
 		{name: "lanes, not mined", migration: settings.LaneMigrationLanes, record: &meta.Data{}, position: lanetest.UnminedPos, want: &meta.Data{}},
 		{name: "lanes, the index cannot judge it", migration: settings.LaneMigrationLanes, record: &meta.Data{}, position: lanetest.UnloadedPos, wantErr: errors.ErrServiceUnavailable},
@@ -72,7 +74,7 @@ func TestGetTxMetaPlaced(t *testing.T) {
 			require.NoError(t, subtreeStore.Set(context.Background(), header.Hash()[:], fileformat.FileTypeLaneProof, proof))
 
 			chain := &blockchain.Mock{}
-			chain.On("GetBlockByID", mock.Anything, uint64(lanetest.RowHeight)).Return(&model.Block{Header: header}, nil).Maybe()
+			chain.On("GetBlockByID", mock.Anything, uint64(rowID)).Return(&model.Block{Header: header}, nil).Maybe()
 
 			hash := &chainhash.Hash{7}
 			store := &utxo.MockUtxostore{}
