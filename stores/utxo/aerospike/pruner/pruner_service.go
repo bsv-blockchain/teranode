@@ -1179,9 +1179,9 @@ func (s *Service) readMasters(keys []*aerospike.Key) ([]masterRead, error) {
 }
 
 // dropUnminedRecords removes from the chunk every record that is currently unmined (unminedSince set)
-// and not conflicting, and returns the remaining records plus the number dropped. Below
-// utxostore_laneMigration lanes only: at lanes (unminedSinceStale) it drops and clears nothing, and
-// the lane gate judges each record instead.
+// and not conflicting, and returns the remaining records plus the number dropped. At
+// utxostore_laneMigration lanes (unminedSinceStale) it drops and clears nothing on unminedSince; it
+// still holds back pagination records as described below, and the lane gate judges the rest.
 //
 // This is defence in depth, not a guarantee. A transaction marked unmined by
 // MarkTransactionsOnLongestChain(false) keeps its deleteAtHeight, so the DAH query can return it.
