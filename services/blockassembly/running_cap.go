@@ -333,8 +333,7 @@ func (b *BlockAssembler) lockReloadRoots(ctx context.Context, r *reloadCap) erro
 // skips, which runs while the subtree processor is held; on utxoset a row another open transaction
 // holds would otherwise hold it until that transaction ends. A call cut short fails the reload, as a
 // refused one does. The lock sends reloadCapLockChunk hashes a call, so a set too large to lock
-// within one deadline makes progress as long as each chunk finishes within its own, and a retry finds
-// the chunks before a failure locked.
+// within one deadline makes progress as long as each chunk finishes within its own.
 var (
 	reloadCapLockTimeout = 10 * time.Second
 	reloadCapLockChunk   = 4096

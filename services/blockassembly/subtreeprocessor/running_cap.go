@@ -81,8 +81,8 @@ var capStoreTimeout = 10 * time.Second
 var capLockChunk = 4096
 
 // LockUnminedInChunks calls store's LockUnmined on hashes, chunk at a time, each call bounded by
-// timeout. A chunk that fails or outlives its deadline ends it with that chunk's error, and the
-// chunks before it stay locked.
+// timeout. A chunk that fails or outlives its deadline ends it with that chunk's error; the chunks
+// before it are not undone.
 func LockUnminedInChunks(ctx context.Context, store utxostore.Store, hashes []chainhash.Hash, chunk int, timeout time.Duration) ([]chainhash.Hash, []chainhash.Hash, error) {
 	var locked, forkMined []chainhash.Hash
 
@@ -112,7 +112,7 @@ func (stp *SubtreeProcessor) capLockUnmined(ctx context.Context, hashes []chainh
 }
 
 // capUnlock is the store's SetLocked(false), capLockChunk hashes at a time, each call bounded by
-// capStoreTimeout. A chunk that fails ends it, and the chunks before it stay unlocked.
+// capStoreTimeout. A chunk that fails ends it; the chunks before it are not undone.
 func (stp *SubtreeProcessor) capUnlock(ctx context.Context, hashes []chainhash.Hash) error {
 	for start := 0; start < len(hashes); start += capLockChunk {
 		if err := stp.unlockWithin(ctx, hashes[start:min(start+capLockChunk, len(hashes))]); err != nil {
