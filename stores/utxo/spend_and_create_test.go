@@ -4459,6 +4459,7 @@ func TestRollForwardCarriesTheRecordsLanePosition(t *testing.T) {
 			if tc.readErr != nil {
 				require.ErrorIs(t, err, errors.ErrStorageError, "the failed read is returned, so the roll-forward is retried")
 				require.Equal(t, tc.spentBefore, a.laneSpendCalls+a.spendCalls, "no re-spend without the position of the record")
+				require.Equal(t, a.unleaseCalls, a.leaseCalls, "no spend lease is left taken: nothing was sent under it")
 
 				return
 			}

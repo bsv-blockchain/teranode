@@ -798,6 +798,9 @@ func completeCreatingBySpend(ctx context.Context, logger ulogger.Logger, s Seque
 	// writes no slot there, so a re-spend that carried no position would leave those slots empty
 	// for good.
 	respend := &recordRespend{s: s, tx: tx, blockHeight: blockHeight, flags: flags, fallback: spender}
+	if err = respend.read(ctx); err != nil {
+		return nil, true, err
+	}
 
 	spends, _, err = rollForwardCreating(ctx, logger, s, tx, existing.Attempt, respend.spend)
 	if err == nil {
@@ -824,18 +827,27 @@ type recordRespend struct {
 	spends    []*Spend
 }
 
+// read takes the position the record holds, or the fallback when it holds none. It runs before the
+// roll-forward takes its spend lease: a failed read ends the call with nothing written and no lease
+// left behind, and without the position the re-spend would leave the slots empty.
+func (r *recordRespend) read(ctx context.Context) error {
+	position, err := recordLanePosition(ctx, r.s, r.tx.TxIDChainHash())
+	if err != nil {
+		return err
+	}
+
+	if position == lane.None {
+		position = r.fallback
+	}
+
+	r.position = position
+
+	return nil
+}
+
+// spend is the re-spend of the roll-forward, at the position read took.
 func (r *recordRespend) spend(ctx context.Context) ([]*Spend, error) {
 	var err error
-
-	// A failed read ends the re-spend before it writes: without the position it would leave the
-	// slots empty, and the roll-forward is retried.
-	if r.position, err = recordLanePosition(ctx, r.s, r.tx.TxIDChainHash()); err != nil {
-		return nil, err
-	}
-
-	if r.position == lane.None {
-		r.position = r.fallback
-	}
 
 	r.spends, r.laneSpend, err = spendWithPosition(ctx, r.s, r.tx, r.blockHeight, r.position, r.flags)
 
@@ -1048,6 +1060,9 @@ func (r *rollbackInTheWay) resolve(ctx context.Context, logger ulogger.Logger, s
 // every case: they are the spends of the record.
 func (r *rollbackInTheWay) rollForward(ctx context.Context, logger ulogger.Logger, s SequentialStore, tx *bt.Tx, blockHeight uint32, ignoreFlags IgnoreFlags, attempt []byte, spends []*Spend, existsErr error) error {
 	respend := &recordRespend{s: s, tx: tx, blockHeight: blockHeight, flags: ignoreFlags, fallback: lane.None}
+	if err := respend.read(ctx); err != nil {
+		return err
+	}
 
 	_, completed, err := rollForwardCreating(ctx, logger, s, tx, attempt, respend.spend)
 	if err != nil {
@@ -1791,6 +1806,11 @@ func sequentialCreateFirst(ctx context.Context, logger ulogger.Logger, s Sequent
 		}
 
 		respend := &recordRespend{s: s, tx: tx, blockHeight: blockHeight, flags: ignoreFlags, fallback: lane.None}
+		if readErr := respend.read(ctx); readErr != nil {
+			exists()
+
+			return nil, nil, readErr
+		}
 
 		spends, completed, rfErr := rollForwardCreating(ctx, logger, s, tx, existing.Attempt, respend.spend)
 		exists()
