@@ -875,7 +875,7 @@ from touching the next.
   `utxostore_spendRollbackTimeout`, which a retry of the same transaction meets before the parent
   has committed. A repeat finds the record, spends again and finalizes it, and the sweep does the
   same or rolls it back once an input can no longer be spent. One input with any other error
-  decides for the rollback. The sweep retries such a record on every pass. Only when
+  decides for the rollback. The sweep retries such a record on every pass that takes it. Only when
   `pruner_creatingTxSweepBlockedAgeBlocks` is above 0 (it is 0, off, by default) does it roll the
   record back for its age: the record must be older than that, and the sweep must itself have seen
   every parent that gave the transient answer locked, and not creating, for at least that many

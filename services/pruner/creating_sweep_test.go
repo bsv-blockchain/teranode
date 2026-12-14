@@ -812,7 +812,7 @@ type blockedPass struct {
 	parents []blockedParent
 }
 
-// A record that only a parent blocks is retried on every pass. With pruner_creatingTxSweepBlockedAgeBlocks
+// A record that only a parent blocks is retried on every pass that takes it. With pruner_creatingTxSweepBlockedAgeBlocks
 // above 0 it is rolled back when it is older than that age and the sweep has seen every parent that
 // blocks it locked for at least that age. The age of a parent is what the sweep itself saw: the
 // first pass that sees a parent locked only notes it. The height at which the parent was stored

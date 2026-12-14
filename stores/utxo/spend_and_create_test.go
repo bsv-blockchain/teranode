@@ -1671,7 +1671,6 @@ func TestSequentialSpendAndCreate(t *testing.T) {
 // countedLanePosition is a lane position source that counts how often it is asked.
 type countedLanePosition struct {
 	position uint64
-	readErr  error
 	calls    int
 }
 

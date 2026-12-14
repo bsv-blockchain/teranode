@@ -270,7 +270,8 @@ func decodeSlotMovesOwed(v interface{}) []uint32 {
 // ReadRecordLanes implements utxo.RecordLaneReader: one read of the master record's lanePos and
 // slotMovesOwed bins, under ctx's deadline.
 func (s *Store) ReadRecordLanes(ctx context.Context, txid *chainhash.Hash) (uint64, []uint32, error) {
-	// With lane positions off no record holds one, so nothing is read.
+	// With lane positions off this process neither writes nor carries a position, so it reads none:
+	// a re-spend it makes carries none, as its other spends do.
 	if !s.laneShadow() && !s.LanePositionsOn() {
 		return lane.None, nil, nil
 	}
