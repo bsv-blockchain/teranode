@@ -40,16 +40,28 @@ var probeLaneRecordPosition = lane.Pack(201, 1)
 // not leaves every spend on that route without the parent's position, which only means the child
 // gets no copy of it; countLaneParentPositions counts those spends under reason server.
 //
+// At utxostore_laneMigration lanes the same spend also carries lanesDAH, with a block height
+// retention of 1, and the probe reads back whether the fully spent, unmined record got a
+// deleteAtHeight (lanesDAHProven, reportLanesDAH). Its answer is only logged.
+//
 // Like probeConflictingIndex, the probe record is no transaction anything else reads: it carries no
 // txID, unminedSince or createdAt bin, so block assembly's unmined iterator and the pruner's
-// old-unmined query never pick it up, and its spend runs with a block height retention of 0, so it
-// never gets a deleteAtHeight. It is written without a TTL, because a namespace with expiration
-// disabled (nsup-period=0) refuses a write that carries one. The deferred delete removes it; a
-// process that dies in between leaves it behind, harmless but permanent.
+// old-unmined query never pick it up. Below lanes its spend runs with a block height retention of 0,
+// so it never gets a deleteAtHeight; at lanes it does, and the pruner skips a record with no txID.
+// It is written without a TTL, because a namespace with expiration disabled (nsup-period=0) refuses
+// a write that carries one. The deferred delete removes it; a process that dies in between leaves
+// it behind, harmless but permanent.
 func (s *Store) probeLaneSlotWrites(ctx context.Context) bool {
 	warn := func(format string, args ...interface{}) bool {
 		s.logger.Warnf("[lane] slot position probe: "+format+"; spends are counted as not carrying lane positions", args...)
 		return false
+	}
+
+	dahVerdict, retention := replayProbeUnavailable, uint32(0)
+	if s.lanesDAH() {
+		retention = 1
+
+		defer func() { s.reportLanesDAH(dahVerdict) }()
 	}
 
 	// Each probe answers for the server it reaches: a failed or older one leaves these false.
@@ -120,7 +132,7 @@ func (s *Store) probeLaneSlotWrites(ctx context.Context) bool {
 	})
 
 	record := s.teranodeBatchRecord(aerospike.NewBatchUDFPolicy(), LuaPackage, key, subOpSpendMulti, "spendMulti",
-		[]aerospike.MapValue{item}, false, false, uint32(1), uint32(0))
+		s.withLanesDAH([]aerospike.MapValue{item}, false, false, uint32(1), retention)...)
 
 	if err := s.batchOperate(util.GetAerospikeBatchPolicy(s.settings), []aerospike.BatchRecordIfc{record}); err != nil {
 		return warn("spend: %v", err)
@@ -143,9 +155,15 @@ func (s *Store) probeLaneSlotWrites(ctx context.Context) bool {
 			res.LanePosition, res.HasLanePosition, probeLaneRecordPosition)
 	}
 
-	rec, err := s.client.Get(nil, key, fields.SpendingLanePositions.String())
+	rec, err := s.client.Get(nil, key, fields.SpendingLanePositions.String(), fields.DeleteAtHeight.String())
 	if err != nil || rec == nil {
 		return warn("read back: %v", err)
+	}
+
+	if dah, ok := rec.Bins[fields.DeleteAtHeight.String()].(int); ok && dah == 1+int(retention) {
+		dahVerdict = replayProbeProven
+	} else {
+		dahVerdict = replayProbeMismatch
 	}
 
 	positions, err := decodeSpendingLanePositions(rec.Bins[fields.SpendingLanePositions.String()], 1)
@@ -192,6 +210,22 @@ func (s *Store) probeLaneSlotReplies(key *aerospike.Key, item aerospike.MapValue
 
 	s.logger.Warnf("[lane] slot position probe: a repeated spend's reply did not report the slot's position %#x; two validators racing on one transaction keep their own positions and may leave a parent's slot naming a position no record holds (teranode_lane_slot_repeats_total answer=unreported)",
 		probeLaneSlotPosition)
+}
+
+// reportLanesDAH stores and logs what the probe found at lanes: whether a fully spent unmined record
+// gets a deleteAtHeight on the route spends take. A server whose module predates lanesDAH keeps the
+// mined test, and once the mined write stops no such record is ever deleted.
+func (s *Store) reportLanesDAH(verdict replayProbeVerdict) {
+	s.lanesDAHProven.Store(verdict == replayProbeProven)
+
+	switch verdict {
+	case replayProbeProven:
+		s.logger.Infof("[lane] lanesDAH probe: the server sets a delete height on a fully spent unmined record at lanes")
+	case replayProbeMismatch:
+		s.logger.Errorf("[lane] lanesDAH probe: the server kept the mined test and set no delete height on a fully spent unmined record; at utxostore_laneMigration lanes such records are never deleted and Aerospike grows. Deploy the server build whose mod-teranode reads the lanesDAH argument to every server")
+	default:
+		s.logger.Warnf("[lane] lanesDAH probe: the probe could not finish (see above), which says nothing about the server build; it is not retried, so whether fully spent unmined records get a delete height at lanes is unchecked")
+	}
 }
 
 // withoutProbeBins is a probe record's bins without the ones that would make it a transaction other

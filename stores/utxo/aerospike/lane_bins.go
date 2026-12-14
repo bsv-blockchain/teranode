@@ -291,7 +291,8 @@ func (s *Store) laneShadow() bool {
 // keeps a record while it or a spender is unmined, off the main chain or shallow
 // (pruner/lane_gate.go). The spend, unspend, setConflicting and incrementSpentExtraRecs calls send
 // it as a trailing true only then, so at off and shadow they send exactly what they did, and a
-// server that predates the argument keeps the mined test.
+// server that predates the argument keeps the mined test, which the start-up probe logs as an error
+// (reportLanesDAH).
 func (s *Store) lanesDAH() bool {
 	return s.settings != nil && s.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes
 }

@@ -145,6 +145,35 @@ func TestLaneSlotProbeAnswersFalseWithoutProof(t *testing.T) {
 
 		require.False(t, s.probeLaneSlotWrites(ctx), "a refused probe spend proves nothing")
 	})
+
+	t.Run("at lanes, a server that keeps the mined test", func(t *testing.T) {
+		const minedTest = "local mined = lanesDAH == true or (hasBlockIDs and isOnLongestChain)"
+
+		s.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+		t.Cleanup(func() { s.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow })
+
+		require.Contains(t, string(teranodeLUA), minedTest)
+		registerLua(t, []byte(strings.Replace(string(teranodeLUA), minedTest, "local mined = (hasBlockIDs and isOnLongestChain)", 1)))
+		t.Cleanup(func() { registerLua(t, teranodeLUA) })
+
+		s.laneSlotWrites.Store(s.probeLaneSlotWrites(ctx))
+		require.False(t, s.lanesDAHProven.Load(), "the unmined probe record got no delete height")
+		require.True(t, s.LaneSlotPositionsRecorded(), "the slot verdict does not depend on it")
+
+		registerLua(t, teranodeLUA)
+
+		s.laneSlotWrites.Store(s.probeLaneSlotWrites(ctx))
+		require.True(t, s.lanesDAHProven.Load(), "the real script sets the delete height")
+
+		s.batchOperateFn = func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+			_ = s.client.BatchOperate(policy, records)
+			return aerospike.ErrNetwork
+		}
+		t.Cleanup(func() { s.batchOperateFn = nil })
+
+		s.probeLaneSlotWrites(ctx)
+		require.False(t, s.lanesDAHProven.Load(), "a failed probe spend proves nothing")
+	})
 }
 
 // laneParentReasonCount reads teranode_lane_spend_parent_positions_total{store="aerospike", reported="no", reason=reason}.
