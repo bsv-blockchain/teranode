@@ -1,6 +1,7 @@
 package pruner
 
 import (
+	"cmp"
 	"context"
 	"encoding/binary"
 	"slices"
@@ -24,7 +25,8 @@ import (
 //     reaches back to the height the chains forked at. The window has no page limit.
 //   - The list: every creating record the window or the band found, kept in memory by hash. A pass
 //     takes what it found first, then listed records in turn, up to pruner_creatingTxSweepMaxPerPass,
-//     reads the listed ones it takes by key, and drops those gone or no longer creating. A hold keeps
+//     keeping at least half the pass for listed records while any wait. It reads the listed ones it
+//     takes by key, and drops those gone or no longer creating. A hold keeps
 //     the creating state, so it stays listed until it expires and the sweep deletes it.
 //   - The band: a slice of the heights between the band's start and the window, walked upward and
 //     wrapping, sized so a cycle takes pruner_creatingTxSweepBandCycleBlocks passes, capped at
@@ -48,6 +50,10 @@ const (
 	// creatingForkSearchDepth bounds how far back a reorg's fork is looked for. A deeper fork reaches
 	// back that far, and the band finds the rest.
 	creatingForkSearchDepth = 1000
+
+	// creatingListReadBatch bounds one batch read of listed records, below Aerospike's default
+	// batch-max-requests of 5,000.
+	creatingListReadBatch = 1000
 )
 
 // creatingWindow is the sweep's state at lanes. The sweep runs on the pruner processor's goroutine
@@ -64,8 +70,9 @@ type creatingWindow struct {
 	list map[chainhash.Hash]uint64 // hash -> turn; lower turns are taken first
 	turn uint64
 
-	bandStart uint32 // 0 until read or recorded
-	bandNext  uint32
+	bandStart  uint32 // 0 until read or recorded
+	bandNext   uint32
+	bandAnchor uint32 // the lowest window lower edge read while bandStart is 0; the start to record
 }
 
 // lanesCreatingWindow reports whether the sweep reads the window, the list and the band.
@@ -123,6 +130,12 @@ func (s *Server) lanesCreatingTxs(ctx context.Context, blockHeight, top uint32, 
 	}
 
 	windowCount := len(found)
+
+	// Until the band's start is recorded, it is the lowest edge any window read, so a failed record
+	// never leaves a record the window found below the start a later pass records.
+	if w.bandStart == 0 && (w.bandAnchor == 0 || from < w.bandAnchor) {
+		w.bandAnchor = from
+	}
 
 	found = append(found, s.readCreatingBand(ctx, blockHeight, min(from, top))...)
 
@@ -194,31 +207,24 @@ func (s *Server) listCreating(found []utxo.CreatingTx, windowCount int) (fresh [
 	return fresh, unlistedFloor
 }
 
-// takeListed returns what the pass heals: the fresh records first, then listed records in turn order,
-// up to maxPerPass. It reads each listed record it takes by key and drops it from the list when it is
-// gone or no longer creating; a record whose read failed is taken and kept. Every listed record taken
-// goes to the back of the turn order, so a record that stays stuck does not hold back the others.
+// turnOf is a listed record and its place in the turn order.
+type turnOf struct {
+	hash chainhash.Hash
+	turn uint64
+}
+
+// takeListed returns what the pass heals, up to maxPerPass: the fresh records first, then listed records
+// in turn order. While records wait on the list, the fresh ones take at most half the pass, so the list
+// keeps moving when the window finds more than the pass heals. It reads each listed record it takes by
+// key and drops it from the list when it is gone or no longer creating; a record whose read failed is
+// taken and kept. Every listed record taken goes to the back of the turn order, so a record that stays
+// stuck does not hold back the others.
 func (s *Server) takeListed(ctx context.Context, blockHeight uint32, fresh []chainhash.Hash, maxPerPass int) []chainhash.Hash {
 	w := &s.creatingWin
-
-	taken := fresh
-	if len(taken) > maxPerPass {
-		taken = taken[:maxPerPass]
-	}
-
-	room := maxPerPass - len(taken)
-	if room <= 0 || len(w.list) == 0 {
-		return taken
-	}
 
 	freshSet := make(map[chainhash.Hash]struct{}, len(fresh))
 	for _, h := range fresh {
 		freshSet[h] = struct{}{}
-	}
-
-	type turnOf struct {
-		hash chainhash.Hash
-		turn uint64
 	}
 
 	queue := make([]turnOf, 0, len(w.list))
@@ -229,27 +235,28 @@ func (s *Server) takeListed(ctx context.Context, blockHeight uint32, fresh []cha
 		}
 	}
 
-	slices.SortFunc(queue, func(a, b turnOf) int {
-		switch {
-		case a.turn < b.turn:
-			return -1
-		case a.turn > b.turn:
-			return 1
-		default:
-			return 0
-		}
-	})
+	slices.SortFunc(queue, func(a, b turnOf) int { return cmp.Compare(a.turn, b.turn) })
 
-	if len(queue) > room {
-		queue = queue[:room]
+	reserved := min(len(queue), maxPerPass/2)
+
+	out := slices.Clone(fresh[:min(len(fresh), maxPerPass-reserved)])
+
+	queue = queue[:min(len(queue), maxPerPass-len(out))]
+
+	for chunk := range slices.Chunk(queue, creatingListReadBatch) {
+		out = append(out, s.readListed(ctx, blockHeight, chunk)...)
 	}
 
-	if len(queue) == 0 {
-		return taken
-	}
+	return out
+}
 
-	reads := make([]*utxo.UnresolvedMetaData, len(queue))
-	for i, q := range queue {
+// readListed reads one batch of listed records by key, drops those gone or no longer creating, moves the
+// rest to the back of the turn order and returns them.
+func (s *Server) readListed(ctx context.Context, blockHeight uint32, chunk []turnOf) []chainhash.Hash {
+	w := &s.creatingWin
+
+	reads := make([]*utxo.UnresolvedMetaData, len(chunk))
+	for i, q := range chunk {
 		reads[i] = &utxo.UnresolvedMetaData{Hash: q.hash, Idx: i, Fields: []fields.FieldName{fields.Creating}}
 	}
 
@@ -258,7 +265,7 @@ func (s *Server) takeListed(ctx context.Context, blockHeight uint32, fresh []cha
 		s.logger.Warnf("[pruner][creating-sweep][%d] reading %d listed records failed, they are taken as they are: %v", blockHeight, len(reads), batchErr)
 	}
 
-	out := slices.Clone(taken)
+	out := make([]chainhash.Hash, 0, len(reads))
 
 	for _, r := range reads {
 		if batchErr == nil {
@@ -285,7 +292,7 @@ func (s *Server) takeListed(ctx context.Context, blockHeight uint32, fresh []cha
 func (s *Server) readCreatingBand(ctx context.Context, blockHeight, below uint32) []utxo.CreatingTx {
 	w := &s.creatingWin
 
-	start, ok := s.creatingBandStart(ctx, blockHeight, below)
+	start, ok := s.creatingBandStart(ctx, blockHeight, w.bandAnchor)
 	if !ok || start >= below {
 		return nil
 	}
@@ -323,8 +330,9 @@ func (s *Server) readCreatingBand(ctx context.Context, blockHeight, below uint32
 
 // creatingBandStart returns the band's start height: the first window lower edge at lanes, recorded
 // once in the blockchain service's state store. It reads the record once per process and writes it
-// when there is none, with firstFrom, this pass's window lower edge. A read or write that fails leaves
-// the band out of this pass. With no blockchain client it keeps the height in memory only.
+// when there is none, with firstFrom, the lowest window lower edge this process has read. A read or
+// write that fails leaves the band out of this pass. With no blockchain client it keeps the height in
+// memory only.
 func (s *Server) creatingBandStart(ctx context.Context, blockHeight, firstFrom uint32) (uint32, bool) {
 	w := &s.creatingWin
 	if w.bandStart != 0 {
@@ -381,8 +389,8 @@ func isNoStateEntry(err error) bool {
 
 // creatingReorgFork reports the height the main chain forked from the block the last pass saw at its
 // height, when the chain has moved off it, and records the main-chain block at blockHeight for the
-// next pass. With no blockchain client, or when a read fails, it reports no reorg: the band still
-// finds what the window misses.
+// next pass. When a header read fails it keeps the block it last recorded, so the next pass compares
+// against it again. With no blockchain client it reports no reorg.
 func (s *Server) creatingReorgFork(ctx context.Context, blockHeight uint32) (uint32, bool) {
 	w := &s.creatingWin
 
@@ -392,18 +400,29 @@ func (s *Server) creatingReorgFork(ctx context.Context, blockHeight uint32) (uin
 
 	prevHeight, prevHash := w.tipHeight, w.tipHash
 
-	w.tipHeight, w.tipHash = 0, chainhash.Hash{}
+	headers, _, err := s.blockchainClient.GetBlockHeadersByHeight(ctx, blockHeight, blockHeight)
+	if err != nil || len(headers) != 1 {
+		s.logger.Warnf("[pruner][creating-sweep][%d] reading the main-chain block at this height failed, the next pass looks for a reorg since height %d: %v", blockHeight, prevHeight, err)
 
-	if headers, _, err := s.blockchainClient.GetBlockHeadersByHeight(ctx, blockHeight, blockHeight); err == nil && len(headers) == 1 {
-		w.tipHeight, w.tipHash = blockHeight, *headers[0].Hash()
+		return 0, false
 	}
 
 	if prevHeight == 0 {
+		w.tipHeight, w.tipHash = blockHeight, *headers[0].Hash()
+
 		return 0, false
 	}
 
 	now, _, err := s.blockchainClient.GetBlockHeadersByHeight(ctx, prevHeight, prevHeight)
-	if err != nil || len(now) != 1 || *now[0].Hash() == prevHash {
+	if err != nil || len(now) != 1 {
+		s.logger.Warnf("[pruner][creating-sweep][%d] reading the main-chain block at height %d failed, the next pass looks for a reorg again: %v", blockHeight, prevHeight, err)
+
+		return 0, false
+	}
+
+	w.tipHeight, w.tipHash = blockHeight, *headers[0].Hash()
+
+	if *now[0].Hash() == prevHash {
 		return 0, false
 	}
 

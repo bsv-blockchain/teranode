@@ -13,6 +13,7 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
@@ -29,6 +30,7 @@ type windowStore struct {
 	filed      map[chainhash.Hash]uint32
 	ranges     [][2]uint32
 	batchReads int
+	maxBatch   int
 	// rangeErrs is popped once per range read; a nil entry or an empty list reads.
 	rangeErrs []error
 }
@@ -85,6 +87,7 @@ func (w *windowStore) QueryCreatingTxsInRange(_ context.Context, from, before ui
 
 func (w *windowStore) BatchDecorate(_ context.Context, items []*utxo.UnresolvedMetaData, _ ...fields.FieldName) error {
 	w.batchReads += len(items)
+	w.maxBatch = max(w.maxBatch, len(items))
 
 	for _, item := range items {
 		md, ok := w.getResp[item.Hash]
@@ -122,22 +125,26 @@ func pass(t *testing.T, s *Server, w *windowStore, height uint32) (window [2]uin
 	return w.ranges[before], hashes
 }
 
-// Each pass reads the heights since the last pass's top less a margin of 3, up to the tip less the
-// minimum age, so a record filed at the newest height is found, and a skipped stretch is read once.
+// The first pass after a start reads exactly the 36 heights below its top. Each later pass reads the
+// heights since the last pass's top less a margin of 3, so a record at the newest height is found and a
+// skipped stretch is read once.
 func TestCreatingWindowReadsEachHeightOnce(t *testing.T) {
 	w := newWindowStore(t)
 	s := newWindowServer(t, w)
+
+	lowest := w.file(981_401, 3)
+	w.file(981_400, 4)
 
 	newest := w.file(981_437, 1)
 	skipped := w.file(981_441, 2)
 
 	window, taken := pass(t, s, w, 981_439)
 	require.Equal(t, [2]uint32{981_401, 981_437}, window, "the first pass after a start looks back 36 heights")
-	require.Empty(t, taken)
+	require.Equal(t, []chainhash.Hash{lowest}, taken, "the band starts at the first window's edge, so it reads nothing yet")
 
 	window, taken = pass(t, s, w, 981_440)
 	require.Equal(t, [2]uint32{981_434, 981_438}, window, "one new height and a margin of 3")
-	require.Equal(t, []chainhash.Hash{newest}, taken)
+	require.Equal(t, []chainhash.Hash{newest, lowest}, taken)
 
 	// Notifications for 981,441 to 981,445 were skipped.
 	window, taken = pass(t, s, w, 981_446)
@@ -161,20 +168,6 @@ func TestCreatingWindowReadsAFailedWindowAgain(t *testing.T) {
 	window, taken := pass(t, s, w, 981_441)
 	require.Equal(t, [2]uint32{981_434, 981_439}, window)
 	require.Contains(t, taken, missed)
-}
-
-// The first pass after a start reads exactly the 36 heights below its top: a record at the lowest of
-// them is found, one just below is not.
-func TestCreatingWindowFirstPassLooksBack36Heights(t *testing.T) {
-	w := newWindowStore(t)
-	s := newWindowServer(t, w)
-
-	inside := w.file(1_962, 1)
-	w.file(1_961, 2)
-
-	window, taken := pass(t, s, w, 2_000)
-	require.Equal(t, [2]uint32{1_962, 1_998}, window)
-	require.Equal(t, []chainhash.Hash{inside}, taken, "the band starts at the first window's edge, so it reads nothing yet")
 }
 
 // A record the sweep cannot heal is listed and read by key on every later pass, though the window
@@ -261,6 +254,46 @@ func TestCreatingWindowTakesListedRecordsInTurn(t *testing.T) {
 	require.Equal(t, map[chainhash.Hash]int{a: 2, b: 2, c: 2}, seen)
 }
 
+// While records wait on the list, the records the window finds take at most half the pass, so a full
+// list still has its entries read and retired.
+func TestCreatingWindowKeepsHalfThePassForListedRecords(t *testing.T) {
+	w := newWindowStore(t)
+	s := newWindowServer(t, w)
+	s.settings.Pruner.CreatingTxSweepListLimit = 1
+
+	listed := w.file(97, 1)
+	pass(t, s, w, 100)
+
+	w.file(105, 2)
+	w.file(106, 3)
+	w.file(107, 4)
+
+	taken, err := s.staleCreatingTxs(t.Context(), 110, 2, 2)
+	require.NoError(t, err)
+	require.Len(t, taken, 2)
+	require.Contains(t, taken, listed, "the full list's entry is still read")
+	require.Equal(t, 1, w.batchReads)
+}
+
+// Listed records are read by key in batches of at most 1,000, below Aerospike's batch limit.
+func TestCreatingWindowReadsListedRecordsInBatches(t *testing.T) {
+	w := newWindowStore(t)
+	s := newWindowServer(t, w)
+
+	for vout := range uint32(1_500) {
+		w.file(97, vout)
+	}
+
+	pass(t, s, w, 100)
+	require.Len(t, s.creatingWin.list, 1_500)
+
+	taken, err := s.staleCreatingTxs(t.Context(), 110, 2, 3_000)
+	require.NoError(t, err)
+	require.Len(t, taken, 1_500)
+	require.Equal(t, 1_500, w.batchReads)
+	require.Equal(t, creatingListReadBatch, w.maxBatch)
+}
+
 // A record the window finds while the list is full is still tried, and the next window starts no
 // higher than its height, so it is read again rather than lost.
 func TestCreatingWindowKeepsItsEdgeAtARecordTheFullListLeftOut(t *testing.T) {
@@ -324,6 +357,60 @@ func TestCreatingBandReachesAnOldRecordWithinItsCycle(t *testing.T) {
 	require.Equal(t, recorded, again, "the start is recorded once")
 }
 
+// A band start that could not be recorded is recorded later at the lowest window edge read, so a
+// record the first window found stays above it.
+func TestCreatingBandStartIsTheFirstWindowEdge(t *testing.T) {
+	chain := &failingChain{ClientI: newFloorChain(t, 0).client, fail: map[string]int{"SetState": 1}}
+
+	w := newWindowStore(t)
+	s := newWindowServer(t, w)
+	s.blockchainClient = chain
+
+	pass(t, s, w, 1_000)
+	pass(t, s, w, 1_001)
+
+	recorded, err := chain.GetState(t.Context(), creatingSweepBandStartKey)
+	require.NoError(t, err)
+	require.Equal(t, []byte{0xc2, 0x03, 0, 0}, recorded, "height 962, the first window's edge, not the second's")
+}
+
+// failingChain fails the next fail[name] calls of a blockchain method, then reads the real chain. For
+// GetBlockHeadersByHeight it fails only reads that start at failHeight.
+type failingChain struct {
+	blockchain.ClientI
+
+	fail       map[string]int
+	failHeight uint32
+}
+
+func (f *failingChain) failing(name string) error {
+	if f.fail[name] == 0 {
+		return nil
+	}
+
+	f.fail[name]--
+
+	return errors.NewServiceError("%s failed", name)
+}
+
+func (f *failingChain) SetState(ctx context.Context, key string, data []byte) error {
+	if err := f.failing("SetState"); err != nil {
+		return err
+	}
+
+	return f.ClientI.SetState(ctx, key, data)
+}
+
+func (f *failingChain) GetBlockHeadersByHeight(ctx context.Context, start, end uint32) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error) {
+	if start == f.failHeight {
+		if err := f.failing("GetBlockHeadersByHeight"); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	return f.ClientI.GetBlockHeadersByHeight(ctx, start, end)
+}
+
 // A missing state key reaches the pruner through the blockchain service's gRPC error wrapping, and is
 // still read as "nothing recorded"; any other failure is not.
 func TestCreatingBandStartReadsAMissingKeyOverGRPC(t *testing.T) {
@@ -352,25 +439,40 @@ func TestCreatingBandSlice(t *testing.T) {
 	}
 }
 
-// A reorg moves the window's lower edge back to the height the chains forked at.
+// A reorg moves the window's lower edge back to the height the chains forked at. If the pass after the
+// reorg cannot read the block it compares against, the next pass finds the fork instead.
 func TestCreatingWindowReachesBackToAFork(t *testing.T) {
-	chain := newFloorChain(t, 20)
+	for _, tc := range []struct {
+		name             string
+		failedReads      int
+		after, afterNext [2]uint32
+	}{
+		{name: "found at once", after: [2]uint32{10, 20}, afterNext: [2]uint32{17, 21}},
+		{name: "found after a failed read", failedReads: 1, after: [2]uint32{15, 20}, afterNext: [2]uint32{10, 21}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chain := newFloorChain(t, 20)
+			client := &failingChain{ClientI: chain.client, fail: map[string]int{}, failHeight: 20}
 
-	w := newWindowStore(t)
-	s := newWindowServer(t, w)
-	s.blockchainClient = chain.client
+			w := newWindowStore(t)
+			s := newWindowServer(t, w)
+			s.blockchainClient = client
 
-	window, _ := pass(t, s, w, 20)
-	require.Equal(t, [2]uint32{1, 18}, window)
+			window, _ := pass(t, s, w, 20)
+			require.Equal(t, [2]uint32{1, 18}, window)
 
-	// A longer chain forks off block 10 and becomes the main chain.
-	extendFork(t, chain, 10, 22)
+			// A longer chain forks off block 10 and becomes the main chain.
+			extendFork(t, chain, 10, 23)
 
-	window, _ = pass(t, s, w, 22)
-	require.Equal(t, [2]uint32{10, 20}, window, "the window reaches back to the fork, below its margin at 15")
+			client.fail["GetBlockHeadersByHeight"] = tc.failedReads
 
-	window, _ = pass(t, s, w, 23)
-	require.Equal(t, [2]uint32{17, 21}, window, "with no reorg it keeps its margin")
+			window, _ = pass(t, s, w, 22)
+			require.Equal(t, tc.after, window)
+
+			window, _ = pass(t, s, w, 23)
+			require.Equal(t, tc.afterNext, window)
+		})
+	}
 }
 
 // extendFork stores blocks from the main-chain block at forkHeight up to height on a new branch.
