@@ -102,9 +102,11 @@ type Reader struct {
 	logger      ulogger.Logger
 	source      Source
 	settleDepth uint32
-	// idsChecked is PlaceOnIDs' last check of a block-ID set for blocks above the anchor this index
-	// has not loaded, kept so the many lookups of one validation on one snapshot share it.
-	idsChecked atomic.Pointer[idsCheck]
+	// idsChecked holds PlaceOnIDs' checks of the block-ID sets in use, by the set's address, so the
+	// many lookups of one validation share one scan; each entry holds its set, so no other map can take
+	// that address while it is kept. Cleared when it reaches maxIDSets.
+	idsMu      sync.Mutex
+	idsChecked map[uintptr]*idsCheck
 	// startBlocks is how many main-chain blocks a build walks at least, maxWalk how far a walk back
 	// looks for a held block, and buildBatch and buildChunk a build's header batch and row chunk;
 	// the constants outside tests.
@@ -350,6 +352,8 @@ func (r *Reader) PlaceOnMain(pos uint64) Placement {
 // PlaceOnIDs answers where the chain whose blocks are ids mined lane position pos, as a caller that
 // holds its chain's block IDs judges it (ViewOfIDs). It does not say whether a block of ids is held
 // without rows.
+//
+// ids must not change once passed: the check of its blocks is kept for the set.
 func (r *Reader) PlaceOnIDs(ids map[uint32]bool, pos uint64) Placement {
 	v := r.ViewOfIDs(ids)
 	p := r.place(v, pos)
@@ -365,8 +369,10 @@ func (r *Reader) PlaceOnIDs(ids map[uint32]bool, pos uint64) Placement {
 	return p
 }
 
-// idsCheck is one block-ID set's unloadedAboveAnchor answer on one snapshot. It holds the set, so no
-// other map can take its address while it is kept.
+// maxIDSets bounds Reader.idsChecked: more block-ID sets than validations run at once.
+const maxIDSets = 64
+
+// idsCheck is one block-ID set's unloadedAboveAnchor answer on one snapshot.
 type idsCheck struct {
 	snap     *lane.IndexSnapshot
 	ids      map[uint32]bool
@@ -376,9 +382,16 @@ type idsCheck struct {
 // unloadedAboveAnchor reports whether ids holds a block above s's anchor that s has not loaded (a
 // fork, or a block ahead of the follower), which may have taken a position unseen. The store holds a
 // block only after its parent, so the ids above the anchor are the ones numbered past it; the ids
-// below it are the anchor's ancestors, which the floor holds. ids must not change once asked about.
+// below it are the anchor's ancestors, which the floor holds. ids must not change once asked about:
+// the answer is kept for the set until the snapshot changes.
 func (r *Reader) unloadedAboveAnchor(s *lane.IndexSnapshot, ids map[uint32]bool) bool {
-	if c := r.idsChecked.Load(); c != nil && c.snap == s && reflect.ValueOf(c.ids).UnsafePointer() == reflect.ValueOf(ids).UnsafePointer() {
+	key := reflect.ValueOf(ids).Pointer()
+
+	r.idsMu.Lock()
+	c := r.idsChecked[key]
+	r.idsMu.Unlock()
+
+	if c != nil && c.snap == s {
 		return c.unloaded
 	}
 
@@ -394,7 +407,13 @@ func (r *Reader) unloadedAboveAnchor(s *lane.IndexSnapshot, ids map[uint32]bool)
 		}
 	}
 
-	r.idsChecked.Store(&idsCheck{snap: s, ids: ids, unloaded: unloaded})
+	r.idsMu.Lock()
+	if r.idsChecked == nil || len(r.idsChecked) >= maxIDSets {
+		r.idsChecked = make(map[uintptr]*idsCheck, maxIDSets)
+	}
+
+	r.idsChecked[key] = &idsCheck{snap: s, ids: ids, unloaded: unloaded}
+	r.idsMu.Unlock()
 
 	return unloaded
 }
