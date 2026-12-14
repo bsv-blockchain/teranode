@@ -1382,7 +1382,7 @@ function setDeleteAtHeight(rec, currentBlockHeight, blockHeightRetention, lanesD
        return "", nil
     end
 
-    -- Check if all the UTXOs are spent and set the deleteAtHeight, but only for transactions that have been in at least one block
+    -- Check if all the UTXOs are spent and set the deleteAtHeight, but outside lanes only for transactions that have been in at least one block
     local blockIDs = rec[BIN_BLOCK_IDS]
     local totalExtraRecs = rec[BIN_TOTAL_EXTRA_RECS]
     local spentExtraRecs = rec[BIN_SPENT_EXTRA_RECS] or 0  -- Default to 0 if nil

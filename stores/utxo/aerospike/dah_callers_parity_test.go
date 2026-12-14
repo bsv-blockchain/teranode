@@ -26,10 +26,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// TestSpendDAHParity covers the spend path (Lua and expressions) for a record that already
-// carries a deleteAtHeight when the spend makes it fully spent. Lua's setDeleteAtHeight raises
-// but never lowers an existing DAH, and clears a stale DAH when the record is not eligible. At
-// utxostore_laneMigration lanes an unmined record is eligible too: nothing would ever mine it.
+// TestSpendDAHParity covers the spend path (Lua and expressions) when the spend makes a record fully
+// spent: an existing DAH is raised, never lowered, and a stale one cleared when the record is not
+// eligible. At lanes an unmined record is eligible too, since nothing would ever mine it.
 func TestSpendDAHParity(t *testing.T) {
 	t.Parallel()
 
