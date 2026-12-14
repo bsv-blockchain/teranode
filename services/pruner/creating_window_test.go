@@ -273,6 +273,17 @@ func TestCreatingWindowKeepsHalfThePassForListedRecords(t *testing.T) {
 	require.Len(t, taken, 2)
 	require.Contains(t, taken, listed, "the full list's entry is still read")
 	require.Equal(t, 1, w.batchReads)
+
+	// With a cap of 1 the one slot alternates, so a listed record that went final is read and retired.
+	w.getResp[listed].Creating = false
+
+	for height := uint32(111); height < 113; height++ {
+		_, err = s.staleCreatingTxs(t.Context(), height, 2, 1)
+		require.NoError(t, err)
+	}
+
+	require.Equal(t, 2, w.batchReads)
+	require.NotContains(t, s.creatingWin.list, listed)
 }
 
 // Listed records are read by key in batches of at most 1,000, below Aerospike's batch limit.

@@ -29,12 +29,14 @@ import (
 //     takes by key, and drops those gone or no longer creating. A hold keeps
 //     the creating state, so it stays listed until it expires and the sweep deletes it.
 //   - The band: a slice of the heights between the band's start and the window, walked upward and
-//     wrapping, sized so a cycle takes pruner_creatingTxSweepBandCycleBlocks passes, capped at
-//     pruner_creatingTxSweepBandMaxHeights. The start is the first window's lower edge at lanes,
-//     recorded once in the blockchain service's state store, so it survives a restart.
+//     wrapping. Its slice is sized so a cycle takes pruner_creatingTxSweepBandCycleBlocks passes, but
+//     never more than pruner_creatingTxSweepBandMaxHeights heights: past 144 x 18 = 2,592 heights at
+//     the defaults, the slice stays at 18 and a cycle takes range/18 passes, growing with the range.
+//     The start is the lowest window lower edge read at lanes, recorded once in the blockchain
+//     service's state store, so it survives a restart.
 //
 // A start loses the window's top and the list. The first pass then reads
-// pruner_creatingTxSweepStartLookBack heights, and the band finds anything older within its cycle.
+// pruner_creatingTxSweepStartLookBack heights, and the band finds anything older within one cycle.
 // Off and shadow keep today's query: there the mined write clears unminedSince, so the range holds
 // only the unmined pool.
 
@@ -73,6 +75,8 @@ type creatingWindow struct {
 	bandStart  uint32 // 0 until read or recorded
 	bandNext   uint32
 	bandAnchor uint32 // the lowest window lower edge read while bandStart is 0; the start to record
+
+	passes uint64 // passes that read listed records, to share an odd cap's last slot
 }
 
 // lanesCreatingWindow reports whether the sweep reads the window, the list and the band.
@@ -237,7 +241,9 @@ func (s *Server) takeListed(ctx context.Context, blockHeight uint32, fresh []cha
 
 	slices.SortFunc(queue, func(a, b turnOf) int { return cmp.Compare(a.turn, b.turn) })
 
-	reserved := min(len(queue), maxPerPass/2)
+	// An odd cap's last slot goes to the listed records on every other pass, so a cap of 1 alternates.
+	w.passes++
+	reserved := min(len(queue), (maxPerPass+int(w.passes%2))/2) //nolint:gosec // passes%2 is 0 or 1
 
 	out := slices.Clone(fresh[:min(len(fresh), maxPerPass-reserved)])
 
