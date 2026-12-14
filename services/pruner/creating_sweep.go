@@ -306,8 +306,10 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 					return nil
 				}
 
-				// Read only once the leases are stale: no list that wrote this record starts a finalize
-				// after that, so a child read as creating here stays creating.
+				// Read only once the leases are stale, so no list starts a write into the record after
+				// it. The age rule leaves the record alone if an output is read as spent, whatever the
+				// spender's state. A claim still being retried can land after the read, but its child
+				// cannot then become final.
 				if !unwinnable && s.outputSpent(ctx, blockHeight, md.Tx) {
 					return nil
 				}
