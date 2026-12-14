@@ -1463,10 +1463,10 @@ function setDeleteAtHeight(rec, currentBlockHeight, blockHeightRetention, lanesD
     -- At lanes the record holds no mined state, so the mined test is left to the pruner's lane rule.
     local mined = lanesDAH == true or (hasBlockIDs and isOnLongestChain)
 
-    -- This is a master record: only set deleteAtHeight if all UTXOs are spent and transaction is in at least one block
+    -- This is a master record: deleteAtHeight needs every UTXO spent and, except at lanes, a block on the longest chain
     local allSpent = (totalExtraRecs == spentExtraRecs) and (rec[BIN_SPENT_UTXOS] == rec[BIN_RECORD_UTXOS])
 
-    -- Set or update deleteAtHeight if all UTXOs are spent, transaction is in at least one block, AND on longest chain
+    -- Set or update deleteAtHeight if all UTXOs are spent and the record counts as mined (see mined above)
     if allSpent and mined then
         if not existingDeleteAtHeight or existingDeleteAtHeight < newDeleteHeight then
             assignDeleteAtHeight(rec, newDeleteHeight)
