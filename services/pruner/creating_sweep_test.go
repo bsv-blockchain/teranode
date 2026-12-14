@@ -2975,3 +2975,46 @@ func TestSweepCreatingTxsRetriesAChildOnceItsParentIsFoundFinal(t *testing.T) {
 	require.Equal(t, []chainhash.Hash{childHash, childHash}, store.spends, "the child is tried again after its parent")
 	require.Equal(t, []chainhash.Hash{childHash}, store.finalized)
 }
+
+// A record refused by two parents is queued once under each, so trying a parent retries it once.
+func TestSweepCreatingTxsQueuesAChildOnceUnderEachParent(t *testing.T) {
+	ns, err := nullstore.NewNullStore()
+	require.NoError(t, err)
+
+	grand := oneOutputTx(10)
+	grandHash := *grand.TxIDChainHash()
+	parentA := oneOutputTx(8)
+	hashA := *parentA.TxIDChainHash()
+	parentB := txWithParents(2, grandHash)
+	hashB := *parentB.TxIDChainHash()
+	child := txWithParents(1, hashA, hashB)
+	childHash := *child.TxIDChainHash()
+
+	// The child is refused by A and B, B by its own parent; A and B's parent are found final. The
+	// child is retried after A while B still refuses it, and once more after B.
+	store := &fakeSweepStore{
+		NullStore: ns,
+		stale:     []chainhash.Hash{childHash, hashB, hashA, grandHash},
+		getResp: map[chainhash.Hash]*meta.Data{
+			childHash: {Creating: true, Attempt: sweepToken, Tx: child},
+			hashB:     {Creating: true, Attempt: sweepToken, Tx: parentB},
+			hashA:     {Tx: parentA},
+			grandHash: {Tx: grand},
+		},
+		spendScript: []scriptedSpend{
+			{err: errors.ErrTxCreating, spends: []*utxo.Spend{{TxID: &hashA, Err: errors.ErrTxCreating}, {TxID: &hashB, Err: errors.ErrTxCreating}}},
+			{err: errors.ErrTxCreating, spends: []*utxo.Spend{{TxID: &grandHash, Err: errors.ErrTxCreating}}},
+			{err: errors.ErrTxCreating, spends: []*utxo.Spend{{TxID: &hashB, Err: errors.ErrTxCreating}}},
+		},
+	}
+
+	ba := blockassembly.NewMock()
+	ba.On("Store", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(true, nil)
+
+	s := newSweepServer(t, store)
+	s.blockAssemblyClient = ba
+	s.sweepCreatingTxs(context.Background(), 100)
+
+	require.Equal(t, []chainhash.Hash{childHash, hashB, childHash, hashB, childHash}, store.spends)
+	require.Equal(t, []chainhash.Hash{hashB, childHash}, store.finalized)
+}

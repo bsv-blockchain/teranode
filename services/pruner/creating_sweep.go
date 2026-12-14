@@ -395,7 +395,9 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 		waits[hash] = len(blockers) > 0
 
 		for _, parent := range blockers {
-			waitingOn[parent] = append(waitingOn[parent], hash)
+			if !slices.Contains(waitingOn[parent], hash) {
+				waitingOn[parent] = append(waitingOn[parent], hash)
+			}
 		}
 
 		// The record healed, was found healed by another actor, or failed for a reason of its own:
@@ -500,8 +502,10 @@ func creatingParents(rfErr error, spends []*utxo.Spend) []chainhash.Hash {
 // netted list writes a child's spend into a parent that is still creating, and finalizes them
 // together, so a child, or a descendant of it, can be final while the parent is not. The age rule
 // leaves such a parent to be completed, whatever the spender's state, because its rollback could
-// take a final record's input away. Once the parent's leases are stale no new spend reaches it,
-// since a spend of a creating record is refused, so the answer cannot change under the sweep.
+// take a final record's input away. Once the parent's leases are stale no list starts a write into
+// it, and a spend of a creating record is refused. A claim the client is still retrying can land
+// later, but its child is then past the deadline for its finalize and cannot spend this record
+// while it is creating, so the child stays tentative and is rolled back after the parent.
 func (s *Server) outputSpent(ctx context.Context, blockHeight uint32, tx *bt.Tx) bool {
 	for vout, out := range tx.Outputs {
 		hash, err := util.UTXOHashFromOutput(tx.TxIDChainHash(), out, uint32(vout)) //nolint:gosec // an output index fits uint32
