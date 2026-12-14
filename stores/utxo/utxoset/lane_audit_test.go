@@ -217,12 +217,13 @@ func TestAuditLaneCoverageCountsEveryKindUtxoset(t *testing.T) {
 	}
 
 	main, stampedAt := lane.Pack(3, 5), lane.Pack(3, 7)
-	families := []*bt.Tx{
+	families := make([]*bt.Tx, 0, 5)
+	families = append(families,
 		family([]uint64{stampedAt, stampedAt}, false, outpoint{stamped, 2}, outpoint{stamped, 3}), // one parent twice
 		family([]uint64{main, stampedAt}, false, outpoint{mainTx, 1}, outpoint{stamped, 4}),       // in order
 		family([]uint64{stampedAt, main}, true, outpoint{stamped, 5}, outpoint{mainTx, 1}),        // swapped
 		family([]uint64{main, stampedAt}, false, outpoint{mainTx, 1}, outpoint{stamped, 1}),       // made one entry short below
-	}
+	)
 
 	_, err = s.pool.Exec(ctx, `UPDATE tx_ident SET parent_lane_positions = $1 WHERE txid = $2`,
 		lane.AppendPositions(nil, []uint64{main}), families[3].TxIDChainHash()[:])

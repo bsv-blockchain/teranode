@@ -87,6 +87,10 @@ type capLockStore struct {
 	reads int
 	// unlockErr fails SetLocked(false) while set
 	unlockErr error
+	// hangLock holds LockUnmined from call hangFrom on (counted from 1; 0 holds every call), and
+	// hangUnlock SetLocked(false), until the call's context ends
+	hangLock, hangUnlock atomic.Bool
+	hangFrom             int
 }
 
 func (s *capLockStore) BatchDecorate(ctx context.Context, reads []*utxo.UnresolvedMetaData, fieldNames ...fields.FieldName) error {
@@ -118,11 +122,20 @@ func (s *capLockStore) failing() bool {
 	return s.fail != nil && (s.failAt == 0 || s.failAt == s.calls)
 }
 
-func (s *capLockStore) LockUnmined(_ context.Context, hashes []chainhash.Hash) ([]chainhash.Hash, []chainhash.Hash, error) {
+func (s *capLockStore) LockUnmined(ctx context.Context, hashes []chainhash.Hash) ([]chainhash.Hash, []chainhash.Hash, error) {
+	s.mu.Lock()
+	s.calls++
+	hang := s.hangLock.Load() && s.calls >= s.hangFrom
+	s.mu.Unlock()
+
+	if hang {
+		<-ctx.Done()
+
+		return nil, nil, ctx.Err()
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
-
-	s.calls++
 
 	if s.failing() {
 		for _, hash := range hashes[:min(s.lockFirst, len(hashes))] {
@@ -168,7 +181,13 @@ func (s *capLockStore) clearMined() {
 	s.mined = nil
 }
 
-func (s *capLockStore) SetLocked(_ context.Context, hashes []chainhash.Hash, value bool) error {
+func (s *capLockStore) SetLocked(ctx context.Context, hashes []chainhash.Hash, value bool) error {
+	if !value && s.hangUnlock.Load() {
+		<-ctx.Done()
+
+		return ctx.Err()
+	}
+
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -208,6 +227,25 @@ func (s *capLockStore) failWith(err error) {
 	defer s.mu.Unlock()
 
 	s.fail, s.failAt, s.lockFirst = err, 0, 0
+}
+
+// shortCapStoreTimeout cuts the cap's store deadline for t, so a held store call fails fast.
+func shortCapStoreTimeout(t *testing.T) {
+	t.Helper()
+
+	old := capStoreTimeout
+	capStoreTimeout = 50 * time.Millisecond
+
+	t.Cleanup(func() { capStoreTimeout = old })
+}
+
+// hangNextLock holds the nth LockUnmined call from now, and every one after it, until its deadline.
+func (s *capLockStore) hangNextLock(nth int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.hangFrom = s.calls + nth
+	s.hangLock.Store(true)
 }
 
 // failNextWith fails the nth lock call from now, after it locks lockFirst of its hashes.
@@ -545,6 +583,8 @@ func TestRunningCapEmptyBlockWaitsForTheNextBlock(t *testing.T) {
 // A lock that fails leaves the txs in the pool, what it locked still locked, and the next block's walk
 // drops them. A root a block mined as the lock landed is skipped by the store and stays in the pool.
 func TestRunningCapFailedLockKeepsTheTxsForTheNextBlock(t *testing.T) {
+	shortCapStoreTimeout(t)
+
 	stuck, child := capTxHash("stuck"), capTxHash("child")
 	refused := errors.NewStorageError("lock refused")
 
@@ -559,6 +599,8 @@ func TestRunningCapFailedLockKeepsTheTxsForTheNextBlock(t *testing.T) {
 		{"lock fails part way", func(f *capFixture) { f.store.failNextWith(refused, 1, 1) }, func(f *capFixture) { f.store.failWith(nil) }, 1, []chainhash.Hash{stuck}},
 		{"descendants' lock fails", func(f *capFixture) { f.store.failNextWith(refused, 2, 0) }, func(f *capFixture) { f.store.failWith(nil) }, 1, []chainhash.Hash{stuck}},
 		{"root mined as the lock landed", func(f *capFixture) { f.store.setMined(stuck) }, func(f *capFixture) { f.store.clearMined() }, 0, nil},
+		{"lock outlives its deadline", func(f *capFixture) { f.store.hangLock.Store(true) }, func(f *capFixture) { f.store.hangLock.Store(false) }, 1, nil},
+		{"descendants' lock outlives its deadline", func(f *capFixture) { f.store.hangNextLock(2) }, func(f *capFixture) { f.store.hangLock.Store(false) }, 1, []chainhash.Hash{stuck}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			f := newCapFixture(t, true)
@@ -607,6 +649,8 @@ func TestRunningCapMinedDescendantIsNotKept(t *testing.T) {
 // spending a dropped hash, at any depth. Their locks come after: at once on the dequeue path, retried
 // while they fail. At shadow before the conversion an arrival over the cap is only counted.
 func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) {
+	shortCapStoreTimeout(t)
+
 	t.Run("strict", func(t *testing.T) {
 		f := newCapFixture(t, true)
 
@@ -630,6 +674,12 @@ func TestRunningCapArrivalsOverTheCapAndLateDescendantsAreKeptOut(t *testing.T) 
 		f.store.failWith(errors.NewStorageError("lock refused"))
 		f.stp.lockPendingCapDrops(t.Context())
 		require.Equal(t, 4, f.stp.capPendingLock, "a failed lock stays pending")
+		f.store.failWith(nil)
+
+		f.store.hangLock.Store(true)
+		f.stp.lockPendingCapDrops(t.Context())
+		require.Equal(t, 4, f.stp.capPendingLock, "so does one that outlives its deadline")
+		f.store.hangLock.Store(false)
 
 		f.store.failWith(nil)
 		f.store.setMined(lateChild)
@@ -1123,14 +1173,17 @@ func TestRunningCapMinedDroppedParentReadmitsItsDroppedDescendants(t *testing.T)
 // the store reports that one mined; a failed store read or unlock retries at the next block, and one
 // validated under other rules than the next block's stays out.
 func TestRunningCapReadmitsWithASameBlockParentAndRetriesAFailedRead(t *testing.T) {
+	shortCapStoreTimeout(t)
+
 	for _, c := range []struct {
-		name                             string
-		failRead, otherEra, failedUnlock bool
+		name                                     string
+		failRead, otherEra, failedUnlock, hangUp bool
 	}{
 		{name: "same block"},
 		{name: "failed read", failRead: true},
 		{name: "validated under other rules", otherEra: true},
 		{name: "failed unlock", failedUnlock: true},
+		{name: "unlock outlives its deadline", failedUnlock: true, hangUp: true},
 	} {
 		failRead := c.failRead
 
@@ -1167,8 +1220,11 @@ func TestRunningCapReadmitsWithASameBlockParentAndRetriesAFailedRead(t *testing.
 
 			if c.failedUnlock {
 				f.store.mu.Lock()
-				f.store.unlockErr = errors.NewStorageError("unlock failed")
+				if !c.hangUp {
+					f.store.unlockErr = errors.NewStorageError("unlock failed")
+				}
 				f.store.mu.Unlock()
+				f.store.hangUnlock.Store(c.hangUp)
 			}
 
 			f.moveForward(t, f.block(t, capTestTip+1, 3, stuck, other))
@@ -1181,6 +1237,7 @@ func TestRunningCapReadmitsWithASameBlockParentAndRetriesAFailedRead(t *testing.
 				f.store.mu.Lock()
 				f.store.unlockErr = nil
 				f.store.mu.Unlock()
+				f.store.hangUnlock.Store(false)
 
 				f.moveForward(t, f.block(t, capTestTip+2, 2, capTxHash("next")))
 			}
@@ -1255,6 +1312,8 @@ func TestRunningCapExpiryReadmitsAChildOfAMinedParent(t *testing.T) {
 // its own position is over the cap or the store no longer holds it unmined; a failed or pending lock
 // keeps it, and one recorded with no cap published is dated by the next expiry's tip.
 func TestRunningCapDroppedSetExpires(t *testing.T) {
+	shortCapStoreTimeout(t)
+
 	f := newCapFixture(t, true)
 
 	locked, pending := capTxHash("locked"), capTxHash("pending")
@@ -1285,6 +1344,12 @@ func TestRunningCapDroppedSetExpires(t *testing.T) {
 	f.store.failWith(errors.NewStorageError("lock refused"))
 	f.stp.expireCapDrops(t.Context(), f.capView(capTestTip+capTestKeep))
 	require.Equal(t, int64(4), f.stp.capDroppedCount.Load(), "a failed lock keeps them")
+
+	f.store.failWith(nil)
+	f.store.hangLock.Store(true)
+	f.stp.expireCapDrops(t.Context(), f.capView(capTestTip+capTestKeep))
+	require.Equal(t, int64(4), f.stp.capDroppedCount.Load(), "so does one that outlives its deadline")
+	f.store.hangLock.Store(false)
 
 	f.store.failWith(nil)
 	f.stp.expireCapDrops(t.Context(), f.capView(capTestTip+capTestKeep))

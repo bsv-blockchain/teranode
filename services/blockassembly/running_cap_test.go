@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/bscript"
@@ -46,10 +47,18 @@ type capPositionStore struct {
 	// mined are mined on the longest chain, so LockUnmined skips them; lockFail fails it
 	mined    map[chainhash.Hash]bool
 	lockFail error
+	// lockHang holds LockUnmined until the call's context ends
+	lockHang bool
 }
 
 // LockUnmined locks through the SQL store's SetLocked, which has no conditional lock.
 func (s *capPositionStore) LockUnmined(ctx context.Context, hashes []chainhash.Hash) ([]chainhash.Hash, []chainhash.Hash, error) {
+	if s.lockHang {
+		<-ctx.Done()
+
+		return nil, nil, ctx.Err()
+	}
+
 	if s.lockFail != nil {
 		return nil, nil, s.lockFail
 	}
@@ -244,24 +253,36 @@ func TestRunningCapReloadLock(t *testing.T) {
 		}
 	}
 
-	t.Run("a failed lock fails the load, and the retry locks", func(t *testing.T) {
-		ba, utxoStore := newCapReloadTest(t, true, false, capReloadClient{})
+	for _, hang := range []bool{false, true} {
+		t.Run(fmt.Sprintf("a failed lock fails the load, and the retry locks, lock outlives its deadline %t", hang), func(t *testing.T) {
+			ba, utxoStore := newCapReloadTest(t, true, false, capReloadClient{})
 
-		stuck := createCapRecord(t, utxoStore, chainhash.HashH([]byte("stuck-parent")), 1, lane.Pack(3, 5), false)
-		utxoStore.lockFail = errors.NewStorageError("lock refused")
+			stuck := createCapRecord(t, utxoStore, chainhash.HashH([]byte("stuck-parent")), 1, lane.Pack(3, 5), false)
 
-		require.Error(t, ba.loadUnminedTransactions(t.Context(), false))
-		require.False(t, capRecordLocked(t, utxoStore, stuck))
+			if hang {
+				old := reloadCapLockTimeout
+				reloadCapLockTimeout = 50 * time.Millisecond
 
-		utxoStore.lockFail = nil
+				t.Cleanup(func() { reloadCapLockTimeout = old })
 
-		locked := testutil.ToFloat64(prometheusReloadCap.WithLabelValues(reloadCapLocked, reloadCapSkipped))
+				utxoStore.lockHang = true
+			} else {
+				utxoStore.lockFail = errors.NewStorageError("lock refused")
+			}
 
-		require.NoError(t, ba.loadUnminedTransactions(t.Context(), false))
-		require.True(t, capRecordLocked(t, utxoStore, stuck))
-		require.False(t, ba.subtreeProcessor.GetCurrentTxMap().Exists(stuck))
-		require.InDelta(t, 1, testutil.ToFloat64(prometheusReloadCap.WithLabelValues(reloadCapLocked, reloadCapSkipped))-locked, 0)
-	})
+			require.Error(t, ba.loadUnminedTransactions(t.Context(), false))
+			require.False(t, capRecordLocked(t, utxoStore, stuck))
+
+			utxoStore.lockFail, utxoStore.lockHang = nil, false
+
+			locked := testutil.ToFloat64(prometheusReloadCap.WithLabelValues(reloadCapLocked, reloadCapSkipped))
+
+			require.NoError(t, ba.loadUnminedTransactions(t.Context(), false))
+			require.True(t, capRecordLocked(t, utxoStore, stuck))
+			require.False(t, ba.subtreeProcessor.GetCurrentTxMap().Exists(stuck))
+			require.InDelta(t, 1, testutil.ToFloat64(prometheusReloadCap.WithLabelValues(reloadCapLocked, reloadCapSkipped))-locked, 0)
+		})
+	}
 }
 
 // The disk-sorted reload's drain reuses each record for the next batch, so a descendant it skips is
