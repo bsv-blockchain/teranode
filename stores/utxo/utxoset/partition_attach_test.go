@@ -11,6 +11,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/util/usql"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -505,4 +506,41 @@ func TestPrunerKeepsOneRangeAhead(t *testing.T) {
 
 	require.NoError(t, s.ensureSpendJournalPartition(ctx, (leaf+1)*SpendJournalPartitionBlocks), "the write path finds the leaf created ahead")
 	require.Equal(t, uint32(leaf+2), s.journalLeaf.Load())
+}
+
+// A range-ahead step that fails must not cost the pass its reclaim: the drops still run, the
+// failure is counted under "ahead", and the next pass tries the range again.
+func TestPrunerReclaimsWhenTheRangeAheadFails(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newTestStore(t)
+
+	svc, err := s.GetPrunerService()
+	require.NoError(t, err)
+
+	const leaf = 3000
+
+	height := uint32(leaf*SpendJournalPartitionBlocks + 10)
+	ahead := partitionSpec{parent: "spend_journal", child: fmt.Sprintf("spend_journal_%d", leaf+1)}
+
+	old := uint32(leaf - 2)
+	require.NoError(t, s.ensureSpendJournalPartition(ctx, old*SpendJournalPartitionBlocks))
+
+	// A standalone table of the name the step would create, which the attach refuses to adopt.
+	_, err = s.pool.Exec(ctx, `CREATE TABLE `+ahead.child+` (x int)`)
+	require.NoError(t, err)
+
+	failed := testutil.ToFloat64(pruneStepErrors.WithLabelValues("ahead"))
+
+	_, err = svc.Prune(ctx, height, "test")
+	require.Error(t, err, "the pass reports the failed step")
+	require.Equal(t, failed+1, testutil.ToFloat64(pruneStepErrors.WithLabelValues("ahead")))
+	require.False(t, tableExists(t, s, ctx, fmt.Sprintf("spend_journal_%d", old)), "the drops ran regardless")
+
+	_, err = s.pool.Exec(ctx, `DROP TABLE `+ahead.child)
+	require.NoError(t, err)
+
+	_, err = svc.Prune(ctx, height+1, "test")
+	require.NoError(t, err)
+	require.True(t, s.partitionAttached(ctx, ahead), "the next pass retries the range it could not create")
 }
