@@ -143,7 +143,8 @@ func (u *BlockValidation) sampleLaneBlock(ctx context.Context, blockHash chainha
 // sample slot until it returns. A sample past the bound is counted incomplete and left running, since
 // the Aerospike client does not follow its context; the next sample waits for the slot within its own
 // bound, so reads that never answer keep one sample waiting, never one per block. A panic in the
-// sample is recovered on that goroutine and counted incomplete.
+// sample is recovered on that goroutine and counted incomplete. Only a result that arrives within the
+// bound has its mismatches logged and counted, here on the worker.
 func (u *BlockValidation) boundedLaneSample(ctx context.Context, blockHash chainhash.Hash, timeout time.Duration) laneSampleResult {
 	sampleCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -158,7 +159,12 @@ func (u *BlockValidation) boundedLaneSample(ctx context.Context, blockHash chain
 		return laneSampleResult{state: lane.SampleIncomplete}
 	}
 
-	done := make(chan laneSampleResult, 1)
+	type finished struct {
+		res    laneSampleResult
+		report func()
+	}
+
+	done := make(chan finished, 1)
 
 	go func() {
 		defer func() { <-u.laneSampleSlot }()
@@ -166,16 +172,21 @@ func (u *BlockValidation) boundedLaneSample(ctx context.Context, blockHash chain
 		defer func() {
 			if r := recover(); r != nil {
 				u.logger.Errorf("[laneSample][%s] the sample panicked: %v", blockHash.String(), r)
-				done <- laneSampleResult{state: lane.SampleIncomplete}
+				done <- finished{res: laneSampleResult{state: lane.SampleIncomplete}}
 			}
 		}()
 
-		done <- u.runLaneSample(sampleCtx, blockHash)
+		res, report := u.runLaneSample(sampleCtx, blockHash)
+		done <- finished{res: res, report: report}
 	}()
 
 	select {
-	case res := <-done:
-		return res
+	case f := <-done:
+		if f.report != nil {
+			f.report()
+		}
+
+		return f.res
 	case <-sampleCtx.Done():
 		u.logger.Warnf("[laneSample][%s] not sampled: no result within %s", blockHash.String(), timeout)
 
@@ -183,11 +194,13 @@ func (u *BlockValidation) boundedLaneSample(ctx context.Context, blockHash chain
 	}
 }
 
-func (u *BlockValidation) runLaneSample(ctx context.Context, blockHash chainhash.Hash) laneSampleResult {
-	incomplete := func(what string, err error) laneSampleResult {
+// runLaneSample reads and compares blockHash's sample. It returns the result and, for a sample that
+// ran, report, which logs and counts its mismatches and unread members.
+func (u *BlockValidation) runLaneSample(ctx context.Context, blockHash chainhash.Hash) (laneSampleResult, func()) {
+	incomplete := func(what string, err error) (laneSampleResult, func()) {
 		u.logger.Warnf("[laneSample][%s] not sampled: %s: %v", blockHash.String(), what, err)
 
-		return laneSampleResult{state: lane.SampleIncomplete}
+		return laneSampleResult{state: lane.SampleIncomplete}, nil
 	}
 
 	_, meta, err := u.blockchainClient.GetBlockHeader(ctx, &blockHash)
@@ -200,7 +213,7 @@ func (u *BlockValidation) runLaneSample(ctx context.Context, blockHash chainhash
 	}
 
 	if meta.Invalid || !meta.MinedSet {
-		return laneSampleResult{state: lane.SampleSkipped}
+		return laneSampleResult{state: lane.SampleSkipped}, nil
 	}
 
 	block, err := u.blockchainClient.GetBlock(ctx, &blockHash)
@@ -229,15 +242,15 @@ func (u *BlockValidation) runLaneSample(ctx context.Context, blockHash chainhash
 	cmp := compareLaneMembership(meta.ID, false, res.picked, taken, answers, true)
 	res.mismatches = cmp.mismatches
 
-	for _, m := range res.mismatches {
-		u.logMembershipMismatch(block, meta.ID, m)
-	}
+	return res, func() {
+		for _, m := range res.mismatches {
+			u.logMembershipMismatch(block, meta.ID, m)
+		}
 
-	if res.unreadable > 0 {
-		u.logger.Warnf("[laneSample][%s] %d of %d sampled members could not be read, so they were not checked against the rows", blockHash.String(), res.unreadable, res.picked)
+		if res.unreadable > 0 {
+			u.logger.Warnf("[laneSample][%s] %d of %d sampled members could not be read, so they were not checked against the rows", blockHash.String(), res.unreadable, res.picked)
+		}
 	}
-
-	return res
 }
 
 // laneSampleMembers picks the members block's sample reads, laneSamplePicks's from each subtree, and

@@ -274,6 +274,7 @@ func TestLaneSampleChecksTheRows(t *testing.T) {
 	cases := []struct {
 		name  string
 		drop  int
+		late  bool
 		store func(f quickLaneCommitFixture) *sampleReadStore
 		want  laneSampleResult
 	}{
@@ -299,14 +300,26 @@ func TestLaneSampleChecksTheRows(t *testing.T) {
 				return &sampleReadStore{Store: f.store, panics: true}
 			},
 			want: laneSampleResult{state: lane.SampleIncomplete}},
+		{name: "a member the rows leave out, read past the time limit", drop: 3, late: true,
+			store: func(f quickLaneCommitFixture) *sampleReadStore {
+				return &sampleReadStore{Store: f.store, release: make(chan struct{})}
+			},
+			want: laneSampleResult{state: lane.SampleIncomplete}},
 	}
 
 	for i, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			f, positions := laneSampleFixture(t, "SAMPLE_"+string(rune('a'+i)), c.drop)
 
+			var store *sampleReadStore
 			if c.store != nil {
-				f.bv.utxoStore = c.store(f)
+				store = c.store(f)
+				f.bv.utxoStore = store
+			}
+
+			timeout := laneSampleTimeout
+			if c.late {
+				timeout = 2 * time.Second
 			}
 
 			var dropLane uint8
@@ -321,13 +334,20 @@ func TestLaneSampleChecksTheRows(t *testing.T) {
 			underBefore := membershipMetric(t, "teranode_lane_membership_mismatches_total", underLabels)
 			unreadableBefore := membershipMetric(t, "teranode_lane_membership_sampled_members_total", map[string]string{"result": lane.SampledUnreadable})
 
-			res := f.bv.sampleLaneBlock(context.Background(), *f.block.Hash(), laneSampleTimeout)
+			res := f.bv.sampleLaneBlock(context.Background(), *f.block.Hash(), timeout)
+
+			if c.late {
+				// The read answers after the bound, and the abandoned sample finishes its comparison.
+				require.Equal(t, int32(1), store.reads.Load())
+				close(store.release)
+				require.Eventually(t, func() bool { return len(f.bv.laneSampleSlot) == 0 }, 10*time.Second, 10*time.Millisecond)
+			}
 
 			mismatches := res.mismatches
 			res.mismatches = nil
 			require.Equal(t, c.want, res)
 
-			if c.drop < 0 {
+			if c.drop < 0 || c.late {
 				require.Empty(t, mismatches)
 				require.Equal(t, underBefore, membershipMetric(t, "teranode_lane_membership_mismatches_total", underLabels))
 			} else {
@@ -354,7 +374,7 @@ func TestLaneSampleSkipsABlockNotMined(t *testing.T) {
 
 // TestLaneSampleOffTheBlockPath: at lanes the setMined worker's run queues the sample once the block is
 // marked mined and returns without waiting for it; a store that never answers holds only the sample,
-// which counts every member unreadable at its timeout, and a full queue drops samples.
+// which is counted incomplete at its timeout with no member counts, and a full queue drops samples.
 func TestLaneSampleOffTheBlockPath(t *testing.T) {
 	old := laneSampleTimeout
 	laneSampleTimeout = 2 * time.Second
