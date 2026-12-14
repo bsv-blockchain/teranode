@@ -265,6 +265,12 @@ type Validator struct {
 	// of all validation operations and determine how strictly various rules are enforced.
 	settings *settings.Settings
 
+	// laneJudges holds, for the lane index snapshot laneJudgesSnap, one lane judge per candidate
+	// parent (laneJudge), so the validations of one candidate block load its chain's view once.
+	laneJudgesMu   sync.Mutex
+	laneJudgesSnap *lane.IndexSnapshot
+	laneJudges     map[chainhash.Hash]*lanereader.ParentJudge
+
 	// txValidator performs the core transaction-specific validation checks including structure validation,
 	// input/output verification, script execution, and consensus rule enforcement. This component
 	// implements the detailed validation logic that determines transaction validity.
@@ -2173,7 +2179,7 @@ func (v *Validator) getTransactionInputBlockHeightsAndExtendTx(ctx context.Conte
 	}
 
 	// get the utxo heights for each input
-	utxoHeights, allParentsMissing, err := v.resolveParentOutputs(ctx, tx, txID, validationOptions.PrefetchedOutputs, inputLanes)
+	utxoHeights, allParentsMissing, err := v.resolveParentOutputs(ctx, tx, txID, validationOptions.PrefetchedOutputs, inputLanes, validationOptions.CandidateParent)
 	if err != nil {
 		span.RecordError(err)
 		return nil, nil, allParentsMissing, err
@@ -2659,7 +2665,7 @@ func nonGenesisBlockIDs(blockIDs []uint32) []uint32 {
 // genuinely unspendable output and mint coins (GHSA-v76m-6vc7-g7c7). Overwriting
 // every input from the store's own outputs closes that.
 func (v *Validator) getUtxoBlockHeightsAndExtendTx(ctx context.Context, tx *bt.Tx, txID string, prefetched map[utxo.Outpoint]utxo.ParentOutput) ([]uint32, error) {
-	utxoHeights, _, err := v.resolveParentOutputs(ctx, tx, txID, prefetched, nil)
+	utxoHeights, _, err := v.resolveParentOutputs(ctx, tx, txID, prefetched, nil, nil)
 
 	return utxoHeights, err
 }
@@ -2672,7 +2678,7 @@ func (v *Validator) getUtxoBlockHeightsAndExtendTx(ctx context.Context, tx *bt.T
 //
 // inputLanes, when not nil, has one entry per input and receives each input's
 // parent's lane position from the same answers. No read is added for it.
-func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID string, prefetched map[utxo.Outpoint]utxo.ParentOutput, inputLanes []uint64) ([]uint32, bool, error) {
+func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID string, prefetched map[utxo.Outpoint]utxo.ParentOutput, inputLanes []uint64, candidate *chainhash.Hash) ([]uint32, bool, error) {
 	utxoHeights := make([]uint32, len(tx.Inputs))
 	answers := make([]utxo.ParentOutput, len(tx.Inputs))
 
@@ -2749,7 +2755,7 @@ func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID st
 		}
 
 		if v.stopsMinedWrites() {
-			height, err := v.laneParentHeight(txID, parentTxHash, answer)
+			height, err := v.laneParentHeight(ctx, txID, parentTxHash, answer, candidate)
 			if err != nil && laneUnjudged == nil {
 				laneUnjudged = err
 			}
@@ -2789,16 +2795,19 @@ func (v *Validator) stopsMinedWrites() bool {
 	return v.settings != nil && v.settings.UtxoStore.LaneMigration.StopsMinedWrites()
 }
 
-// laneParentHeight is a parent's height at lanes, from the main chain's lane rows by the parent's own
-// lane position. A row gives its block's height. A floor answer, mined at least the settle depth deep,
-// gives the record's lowest height when it has one (mined before the switch), else the index's anchor
-// height: past the last era start (Chronicle) every height from the switch to the anchor selects the
-// same script-era flags, so the stand-in is exact for them, and BIP68 runs only below Genesis, where
-// a floor answer with no recorded height is an error rather than a guess. Not mined, a main-chain block
-// still without rows included, is the unconfirmed sentinel, as today before a block's mined write
-// lands. A position the index cannot judge is an error, never "not mined". A coinbase outside the
+// laneParentHeight is a parent's height at lanes, from the lane rows of the candidate block's chain
+// (candidate, its parent's hash) or, with none, as for a mempool transaction, of the main chain, by
+// the parent's own lane position. It is the lowest of the record's height and the chain's answer, as
+// the record's chain-blind lowest height is at off. A row gives its block's height. A floor answer,
+// mined at least the settle depth deep, gives the record's height when it has one (mined before the
+// switch), else the index's anchor height: past the last era start (Chronicle) every height from the
+// switch to the anchor selects the same script-era flags, so the stand-in is exact for them, and
+// BIP68 runs only below Genesis, where a floor answer with no recorded height is an error rather than
+// a guess. Not mined keeps the record's height; with none, a block still without rows included, it is
+// the unconfirmed sentinel, as today before a block's mined write lands. A position the index cannot
+// judge, or a candidate chain it cannot load, is an error, never "not mined". A coinbase outside the
 // coinbase lane, created before lanes with its block in its record, keeps the record's answer.
-func (v *Validator) laneParentHeight(txID string, parent chainhash.Hash, answer utxo.ParentOutput) (uint32, error) {
+func (v *Validator) laneParentHeight(ctx context.Context, txID string, parent chainhash.Hash, answer utxo.ParentOutput, candidate *chainhash.Hash) (uint32, error) {
 	recorded := unconfirmedParentHeight
 	if answer.Status == utxo.ParentOutputMined {
 		recorded = answer.Height
@@ -2808,15 +2817,20 @@ func (v *Validator) laneParentHeight(txID string, parent chainhash.Hash, answer 
 		return recorded, nil
 	}
 
-	p := lanereader.Current().PlaceOnMain(answer.LanePosition)
+	var p lanereader.Placement
+	if candidate != nil {
+		p = v.laneJudge(ctx, *candidate).Place(answer.LanePosition)
+	} else {
+		p = lanereader.Current().PlaceOnMain(answer.LanePosition)
+	}
 
 	switch {
 	case p.Unjudged != "":
 		return recorded, errors.NewProcessingError("[Validate][%s] the lane index cannot say whether parent transaction %s is mined (%s)", txID, parent, p.Unjudged)
 	case !p.Mined:
-		return unconfirmedParentHeight, nil
+		return recorded, nil
 	case !p.Settled:
-		return p.Height, nil
+		return min(p.Height, recorded), nil
 	case recorded != unconfirmedParentHeight:
 		return recorded, nil
 	case p.AnchorHeight < v.settings.ChainCfgParams.GenesisActivationHeight:
@@ -2824,6 +2838,34 @@ func (v *Validator) laneParentHeight(txID string, parent chainhash.Hash, answer 
 	}
 
 	return p.AnchorHeight, nil
+}
+
+// maxLaneJudges bounds the candidate chains laneJudge keeps for one lane index snapshot.
+const maxLaneJudges = 16
+
+// laneJudge is the lane judge of the chain ending at candidate, shared by every validation against
+// that candidate while the lane index snapshot stays the same: loading a chain's view walks every
+// block the index holds, too costly once per transaction. A new snapshot starts the set again.
+func (v *Validator) laneJudge(ctx context.Context, candidate chainhash.Hash) *lanereader.ParentJudge {
+	r := lanereader.Current()
+	snap := r.Snapshot()
+
+	v.laneJudgesMu.Lock()
+	defer v.laneJudgesMu.Unlock()
+
+	if v.laneJudgesSnap != snap || len(v.laneJudges) >= maxLaneJudges {
+		v.laneJudgesSnap, v.laneJudges = snap, make(map[chainhash.Hash]*lanereader.ParentJudge)
+	}
+
+	judge, ok := v.laneJudges[candidate]
+	if !ok {
+		// The judge outlives this request, so its load must not end with this request's context;
+		// the load is bounded on its own (lanereader's prepareTimeout).
+		judge = r.ParentJudge(context.WithoutCancel(ctx), candidate)
+		v.laneJudges[candidate] = judge
+	}
+
+	return judge
 }
 
 // finishParentLanes ends a parent resolution in which no input gave a verdict: with the strict lane

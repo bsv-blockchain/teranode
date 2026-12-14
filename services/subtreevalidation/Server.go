@@ -925,7 +925,7 @@ func (u *Server) checkSubtreeFromBlock(ctx context.Context, request *subtreevali
 			validator.WithCreateConflicting(true),
 			validator.WithIgnoreLocked(true),
 			validator.WithCandidateParentMedianTime(candidateParentMedianTime),
-		}, candidateFork.options()...)
+		}, append(candidateFork.options(), laneChainOptions(laneChain)...)...)
 	}
 
 	// Check if the base URL is "legacy", which indicates that the subtree is coming from a block from the legacy service.

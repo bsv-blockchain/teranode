@@ -139,6 +139,9 @@ type ParentJudge struct {
 	rowless int
 }
 
+// Parent is the block hash whose chain the judge holds.
+func (j *ParentJudge) Parent() chainhash.Hash { return j.parent }
+
 // Place answers where the chain ending at the parent mined lane position pos, as PlaceOnChain does,
 // on the view the judge loads once: a caller placing many positions on one chain, such as subtree
 // validation's already-mined checks, loads it and counts its blocks without rows once.

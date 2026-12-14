@@ -812,7 +812,7 @@ func (u *Server) CheckBlockSubtrees(ctx context.Context, request *subtreevalidat
 	// Reuse the FSM state captured once at the top of CheckBlockSubtrees so this
 	// closure and processTransactionsInLevels cannot diverge across a transition:
 	// both build their options with blockTxValidatorOptions.
-	subtreeValidatorOptions := blockTxValidatorOptions(candidateBlockTime, candidateParentMedianTime, candidateFork, addTXToBlockAssembly)
+	subtreeValidatorOptions := blockTxValidatorOptions(candidateBlockTime, candidateParentMedianTime, candidateFork, laneChain, addTXToBlockAssembly)
 
 	validateSubtree := func(validateCtx context.Context, subtreeHash chainhash.Hash) (*subtreepkg.Subtree, error) {
 		v := ValidateSubtree{
@@ -930,11 +930,11 @@ func (u *Server) checkCachedSubtreesAgainstCandidateChain(ctx context.Context, b
 		return errors.NewProcessingError("[CheckBlockSubtrees][%s] candidate-parent MTP for cached-subtree check", block.Hash().String(), err)
 	}
 
-	atHeightOptions := validator.ProcessOptions(
+	atHeightOptions := validator.ProcessOptions(append([]validator.Option{
 		validator.WithSkipPolicyChecks(true),
 		validator.WithCandidateBlockTime(candidateBlockTime),
 		validator.WithCandidateParentMedianTime(candidateParentMedianTime),
-	)
+	}, laneChainOptions(laneChain)...)...)
 
 	for _, txHash := range conflictingTxHashes {
 		// A conflicting record may have been created by another candidate block at another
@@ -1677,11 +1677,11 @@ func (u *Server) processTransactionsInLevels(ctx context.Context, allTransaction
 		}
 	}
 
-	storedConflictingOptions := validator.ProcessOptions(
+	storedConflictingOptions := validator.ProcessOptions(append([]validator.Option{
 		validator.WithSkipPolicyChecks(true),
 		validator.WithCandidateBlockTime(candidateBlockTime),
 		validator.WithCandidateParentMedianTime(candidateParentMedianTime),
-	)
+	}, laneChainOptions(laneChain)...)...)
 
 	if err = u.checkStoredConflictingAtHeight(ctx, txHashes, txMetaSlice, allTransactions, blockHeight, storedConflictingOptions); err != nil {
 		return err
@@ -1739,7 +1739,7 @@ func (u *Server) processTransactionsInLevels(ctx context.Context, allTransaction
 	// from a single FSM read, so this pass and the validateSubtree closure cannot
 	// diverge across an FSM transition. Bulk catch-up disables the hand-off; a
 	// short catch-up from RUNNING can explicitly keep it on.
-	validatorOptions := blockTxValidatorOptions(candidateBlockTime, candidateParentMedianTime, candidateFork, addTXToBlockAssembly)
+	validatorOptions := blockTxValidatorOptions(candidateBlockTime, candidateParentMedianTime, candidateFork, laneChain, addTXToBlockAssembly)
 
 	// Pre-process validation options
 	processedValidatorOptions := validator.ProcessOptions(validatorOptions...)
@@ -2234,7 +2234,7 @@ func (c candidateForkMTPs) options() []validator.Option {
 // blockTxValidatorOptions are the options CheckBlockSubtrees validates a candidate block's
 // transactions with, on the level path (processTransactionsInLevels) and in its validateSubtree
 // closure, so the two cannot drift apart.
-func blockTxValidatorOptions(candidateBlockTime, candidateParentMedianTime uint32, candidateFork candidateForkMTPs, addTXToBlockAssembly bool) []validator.Option {
+func blockTxValidatorOptions(candidateBlockTime, candidateParentMedianTime uint32, candidateFork candidateForkMTPs, laneChain *lanereader.ParentJudge, addTXToBlockAssembly bool) []validator.Option {
 	opts := []validator.Option{
 		validator.WithSkipPolicyChecks(true),
 		validator.WithInBlock(true),
@@ -2246,6 +2246,7 @@ func blockTxValidatorOptions(candidateBlockTime, candidateParentMedianTime uint3
 	}
 
 	opts = append(opts, candidateFork.options()...)
+	opts = append(opts, laneChainOptions(laneChain)...)
 
 	if !addTXToBlockAssembly {
 		opts = append(opts, validator.WithAddTXToBlockAssembly(false))

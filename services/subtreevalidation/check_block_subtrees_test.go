@@ -34,6 +34,7 @@ import (
 	utxometa "github.com/bsv-blockchain/teranode/stores/utxo/meta"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/jarcoal/httpmock"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -2926,4 +2927,15 @@ func TestValidateSubtreeLeafCount(t *testing.T) {
 		require.Error(t, err)
 		require.True(t, errors.Is(err, errors.ErrNetworkInvalidResponse))
 	})
+}
+
+// The block-context validator options carry the candidate's parent, so the validator places a parent
+// transaction's lane position on the candidate's own chain; with no lane chain they name none.
+func TestBlockTxValidatorOptions_NamesTheCandidateParent(t *testing.T) {
+	parent := chainhash.HashH([]byte("candidate parent"))
+
+	opts := validator.ProcessOptions(blockTxValidatorOptions(0, 0, candidateForkMTPs{}, lanereader.Current().ParentJudge(context.Background(), parent), false)...)
+	require.Equal(t, &parent, opts.CandidateParent)
+
+	require.Nil(t, validator.ProcessOptions(blockTxValidatorOptions(0, 0, candidateForkMTPs{}, nil, false)...).CandidateParent)
 }

@@ -143,11 +143,11 @@ func (u *Server) processTransactionsBatched(ctx context.Context, checker validat
 		}
 	}
 
-	storedConflictingOptions := validator.ProcessOptions(
+	storedConflictingOptions := validator.ProcessOptions(append([]validator.Option{
 		validator.WithSkipPolicyChecks(true),
 		validator.WithCandidateBlockTime(candidateBlockTime),
 		validator.WithCandidateParentMedianTime(candidateParentMedianTime),
-	)
+	}, laneChainOptions(laneChain)...)...)
 
 	if err = u.checkStoredConflictingAtHeight(ctx, txHashes, txMetaSlice, allTransactions, blockHeight, storedConflictingOptions); err != nil {
 		return err
@@ -190,7 +190,7 @@ func (u *Server) processTransactionsBatched(ctx context.Context, checker validat
 		}
 	}
 
-	validatorOptions := validator.ProcessOptions(
+	validatorOptions := validator.ProcessOptions(append([]validator.Option{
 		validator.WithSkipPolicyChecks(true),
 		validator.WithInBlock(true),
 		validator.WithCreateConflicting(true),
@@ -199,7 +199,7 @@ func (u *Server) processTransactionsBatched(ctx context.Context, checker validat
 		validator.WithCandidateParentMedianTime(candidateParentMedianTime),
 		validator.WithUnconfirmedParentsAtCandidateHeight(true),
 		validator.WithAddTXToBlockAssembly(false),
-	)
+	}, laneChainOptions(laneChain)...)...)
 
 	for _, opt := range candidateFork.options() {
 		opt(validatorOptions)

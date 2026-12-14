@@ -48,6 +48,8 @@ func TestNonDefaultValidationOptions_CoversEveryWireField(t *testing.T) {
 				value = protoreflect.ValueOfBool(fd.Name() != "add_tx_to_block_assembly")
 			case protoreflect.Uint32Kind:
 				value = protoreflect.ValueOfUint32(1)
+			case protoreflect.BytesKind:
+				value = protoreflect.ValueOfBytes(make([]byte, 32))
 			default:
 				t.Fatalf("a new field kind reached ValidateTransactionRequest: extend nonDefaultValidationOptions and this test (field %s, kind %s)", fd.Name(), fd.Kind())
 			}
@@ -66,6 +68,6 @@ func TestNonDefaultValidationOptions_CoversEveryWireField(t *testing.T) {
 
 	// Without this the walk would pass vacuously on an empty or truncated
 	// descriptor, which is the failure mode the test exists to prevent.
-	require.Equal(t, 16, covered,
+	require.Equal(t, 17, covered,
 		"the guard is expected to cover 16 wire-settable fields; update this count deliberately when the proto changes")
 }

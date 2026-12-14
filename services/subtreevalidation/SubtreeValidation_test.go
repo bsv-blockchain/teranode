@@ -1911,22 +1911,24 @@ func TestBlessMissing_AlreadyMinedByLanes(t *testing.T) {
 		position  uint64
 		tip       *chainhash.Hash
 		want      error
+		recorded  []uint32
 	}{
-		{"lanes, a row of the chain took it", settings.LaneMigrationLanes, lanetest.RowPos, &mainTip, errors.ErrTxInvalid},
-		{"lanes, the floor took it", settings.LaneMigrationLanes, lanetest.FloorPos, &mainTip, errors.ErrTxInvalid},
-		{"lanes, its block is not on this chain", settings.LaneMigrationLanes, lanetest.RowPos, &belowRow, nil},
-		{"lanes, only a fork block took it", settings.LaneMigrationLanes, lanetest.ForkPos, &mainTip, nil},
-		{"lanes, the fork block of this chain took it", settings.LaneMigrationLanes, lanetest.ForkPos, &forkTip, errors.ErrTxInvalid},
-		{"lanes, not mined", settings.LaneMigrationLanes, lanetest.UnminedPos, &mainTip, nil},
-		{"lanes, the index cannot judge it", settings.LaneMigrationLanes, lanetest.UnloadedPos, &mainTip, errors.ErrProcessing},
-		{"lanes, the index cannot load the chain", settings.LaneMigrationLanes, lanetest.RowPos, &unloaded, errors.ErrProcessing},
-		{"lanes, no chain given", settings.LaneMigrationLanes, lanetest.RowPos, nil, errors.ErrProcessing},
-		{"shadow, a row took it but the record lists no block", settings.LaneMigrationShadow, lanetest.RowPos, &mainTip, nil},
+		{"lanes, a row of the chain took it", settings.LaneMigrationLanes, lanetest.RowPos, &mainTip, errors.ErrTxInvalid, nil},
+		{"lanes, the floor took it", settings.LaneMigrationLanes, lanetest.FloorPos, &mainTip, errors.ErrTxInvalid, nil},
+		{"lanes, its block is not on this chain", settings.LaneMigrationLanes, lanetest.RowPos, &belowRow, nil, nil},
+		{"lanes, only a fork block took it", settings.LaneMigrationLanes, lanetest.ForkPos, &mainTip, nil, nil},
+		{"lanes, the fork block of this chain took it", settings.LaneMigrationLanes, lanetest.ForkPos, &forkTip, errors.ErrTxInvalid, nil},
+		{"lanes, not mined", settings.LaneMigrationLanes, lanetest.UnminedPos, &mainTip, nil, nil},
+		{"lanes, the index cannot judge it", settings.LaneMigrationLanes, lanetest.UnloadedPos, &mainTip, errors.ErrProcessing, nil},
+		{"lanes, the index cannot load the chain", settings.LaneMigrationLanes, lanetest.RowPos, &unloaded, errors.ErrProcessing, nil},
+		{"lanes, the record lists a chain block though the index cannot judge it", settings.LaneMigrationLanes, lanetest.UnloadedPos, &mainTip, errors.ErrTxInvalid, []uint32{1}},
+		{"lanes, no chain given", settings.LaneMigrationLanes, lanetest.RowPos, nil, errors.ErrProcessing, nil},
+		{"shadow, a row took it but the record lists no block", settings.LaneMigrationShadow, lanetest.RowPos, &mainTip, nil, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server, _, txs, _ := newUnlockFailureServer(t, false, alwaysFail)
 			server.settings.UtxoStore.LaneMigration = tc.migration
-			server.validatorClient = minedValidator{Interface: server.validatorClient, lanePosition: tc.position}
+			server.validatorClient = minedValidator{Interface: server.validatorClient, blockIDs: tc.recorded, lanePosition: tc.position}
 
 			var judge *lanereader.ParentJudge
 			if tc.tip != nil {

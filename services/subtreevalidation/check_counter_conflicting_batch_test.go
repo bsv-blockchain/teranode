@@ -872,6 +872,13 @@ func Test_firstMinedOnChain_byLanes(t *testing.T) {
 
 	row, floor, unmined, unloaded := member(8101, lanetest.RowPos), member(8102, lanetest.FloorPos), member(8103, lanetest.UnminedPos), member(8104, lanetest.UnloadedPos)
 	fork := member(8105, lanetest.ForkPos)
+
+	recordedTx := buildTx(t, []outpoint{{tx: parentTx1, vout: 0}}, 1, 8106)
+	_, _, err := store.SpendAndCreate(ctx, recordedTx, 122, utxo.WithCreateOnly(), utxo.WithLanePosition(lanetest.UnloadedPos),
+		utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: 1, BlockHeight: 1}))
+	require.NoError(t, err)
+
+	recorded := *recordedTx.TxIDChainHash()
 	mainTip, forkTip := lanetest.Hash(lanetest.Tip), lanetest.Hash(lanetest.ForkBlock)
 
 	for _, tc := range []struct {
@@ -889,6 +896,7 @@ func Test_firstMinedOnChain_byLanes(t *testing.T) {
 		{"lanes, the index cannot judge it", settings.LaneMigrationLanes, []chainhash.Hash{unloaded}, chainIDs, &mainTip, nil, true},
 		{"lanes, a mined member wins over an unjudged one", settings.LaneMigrationLanes, []chainhash.Hash{row, unloaded}, chainIDs, &mainTip, &row, true},
 		{"lanes, no candidate chain is not mined", settings.LaneMigrationLanes, []chainhash.Hash{row}, map[uint32]bool{}, nil, nil, false},
+		{"lanes, the record lists a chain block though the index cannot judge it", settings.LaneMigrationLanes, []chainhash.Hash{recorded}, chainIDs, &mainTip, &recorded, false},
 		{"lanes, the fork block of this chain took it", settings.LaneMigrationLanes, []chainhash.Hash{fork}, chainIDs, &forkTip, &fork, false},
 		{"lanes, only a fork block took it", settings.LaneMigrationLanes, []chainhash.Hash{fork}, chainIDs, &mainTip, nil, false},
 		{"shadow, a row took it but the record lists no block", settings.LaneMigrationShadow, []chainhash.Hash{row}, chainIDs, &mainTip, nil, false},

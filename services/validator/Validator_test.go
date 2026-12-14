@@ -4775,6 +4775,8 @@ func TestLaneParentHeightAndLockedUnmined(t *testing.T) {
 	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
 	v := &Validator{settings: tSettings}
 
+	unloadedTip := lanetest.Hash(9_999)
+
 	preGenesis := test.CreateBaseTestSettings(t)
 	params := *preGenesis.ChainCfgParams
 	params.GenesisActivationHeight = lanetest.Anchor + 1
@@ -4789,25 +4791,33 @@ func TestLaneParentHeightAndLockedUnmined(t *testing.T) {
 		return utxostore.ParentOutput{Status: utxostore.ParentOutputNotMined, LanePosition: pos}
 	}
 
+	forkTip := lanetest.Hash(lanetest.ForkBlock)
+
 	for _, tc := range []struct {
-		name    string
-		v       *Validator
-		answer  utxostore.ParentOutput
-		want    uint32
-		wantErr bool
+		name      string
+		v         *Validator
+		answer    utxostore.ParentOutput
+		want      uint32
+		wantErr   bool
+		candidate *chainhash.Hash
 	}{
-		{"a row gives its block's height", v, unmined(lanetest.RowPos), lanetest.RowHeight, false},
-		{"a stale record height loses to the row", v, mined(lanetest.RowPos, 7), lanetest.RowHeight, false},
-		{"a floor keeps the record's height", v, mined(lanetest.FloorPos, lanetest.FloorHeight), lanetest.FloorHeight, false},
-		{"a floor with no recorded height stands in the anchor", v, unmined(lanetest.FloorPos), lanetest.Anchor, false},
-		{"a floor with no recorded height before Genesis is an error", vPreGenesis, unmined(lanetest.FloorPos), 0, true},
-		{"not mined is the unconfirmed sentinel", v, mined(lanetest.UnminedPos, 7), unconfirmedParentHeight, false},
-		{"a fork block's position is unconfirmed on main", v, unmined(lanetest.ForkPos), unconfirmedParentHeight, false},
-		{"a position the index cannot judge is an error", v, unmined(lanetest.UnloadedPos), 0, true},
-		{"a coinbase outside the coinbase lane keeps its record", v, utxostore.ParentOutput{Status: utxostore.ParentOutputMined, Height: 9, IsCoinbase: true}, 9, false},
+		{"a row gives its block's height", v, unmined(lanetest.RowPos), lanetest.RowHeight, false, nil},
+		{"a lower recorded height wins over the row, as at off", v, mined(lanetest.RowPos, 7), 7, false, nil},
+		{"a higher recorded height loses to the row", v, mined(lanetest.RowPos, lanetest.Tip), lanetest.RowHeight, false, nil},
+		{"a fork block on the candidate's chain gives its height", v, unmined(lanetest.ForkPos), lanetest.ForkHeight, false, &forkTip},
+		{"a fork block's position recorded before the switch keeps the record", v, mined(lanetest.ForkPos, 7), 7, false, nil},
+		{"the candidate's chain cannot be loaded is an error", v, unmined(lanetest.RowPos), 0, true, &unloadedTip},
+		{"a floor keeps the record's height", v, mined(lanetest.FloorPos, lanetest.FloorHeight), lanetest.FloorHeight, false, nil},
+		{"a floor with no recorded height stands in the anchor", v, unmined(lanetest.FloorPos), lanetest.Anchor, false, nil},
+		{"a floor with no recorded height before Genesis is an error", vPreGenesis, unmined(lanetest.FloorPos), 0, true, nil},
+		{"not mined keeps the record's height, as at off", v, mined(lanetest.UnminedPos, 7), 7, false, nil},
+		{"not mined with no record is the unconfirmed sentinel", v, unmined(lanetest.UnminedPos), unconfirmedParentHeight, false, nil},
+		{"a fork block's position is unconfirmed on main", v, unmined(lanetest.ForkPos), unconfirmedParentHeight, false, nil},
+		{"a position the index cannot judge is an error", v, unmined(lanetest.UnloadedPos), 0, true, nil},
+		{"a coinbase outside the coinbase lane keeps its record", v, utxostore.ParentOutput{Status: utxostore.ParentOutputMined, Height: 9, IsCoinbase: true}, 9, false, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := tc.v.laneParentHeight("tx", parent, tc.answer)
+			got, err := tc.v.laneParentHeight(context.Background(), "tx", parent, tc.answer, tc.candidate)
 			if tc.wantErr {
 				require.ErrorIs(t, err, errors.ErrProcessing)
 
@@ -4819,13 +4829,16 @@ func TestLaneParentHeightAndLockedUnmined(t *testing.T) {
 		})
 	}
 
+	// Validations against one candidate share one lane judge while the index snapshot holds.
+	require.Same(t, v.laneJudge(context.Background(), forkTip), v.laneJudge(context.Background(), forkTip))
+
 	// The resolution itself takes those heights at lanes, and the record's at off.
 	txs := transactions.CreateTestTransactionChainWithCount(t, 3)
 	child := txs[1]
 	spent := txs[0].Outputs[child.Inputs[0].PreviousTxOutIndex]
 	prefetched := map[utxostore.Outpoint]utxostore.ParentOutput{
 		{TxID: *child.Inputs[0].PreviousTxIDChainHash(), Vout: child.Inputs[0].PreviousTxOutIndex}: {
-			Status: utxostore.ParentOutputMined, Height: 7, LanePosition: lanetest.RowPos, Satoshis: spent.Satoshis, LockingScript: spent.LockingScript,
+			Status: utxostore.ParentOutputMined, Height: lanetest.Tip, LanePosition: lanetest.RowPos, Satoshis: spent.Satoshis, LockingScript: spent.LockingScript,
 		},
 	}
 
@@ -4835,8 +4848,8 @@ func TestLaneParentHeightAndLockedUnmined(t *testing.T) {
 	for _, tc := range []struct {
 		v    *Validator
 		want uint32
-	}{{v, lanetest.RowHeight}, {off, 7}} {
-		heights, _, err := tc.v.resolveParentOutputs(context.Background(), child, "tx", prefetched, nil)
+	}{{v, lanetest.RowHeight}, {off, lanetest.Tip}} {
+		heights, _, err := tc.v.resolveParentOutputs(context.Background(), child, "tx", prefetched, nil, nil)
 		require.NoError(t, err)
 		require.Equal(t, []uint32{tc.want}, heights)
 	}
@@ -4857,6 +4870,21 @@ func TestLaneParentHeightAndLockedUnmined(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, uint32(4_242), height)
 	chainMock.AssertExpectations(t)
+
+	// A chain call that never answers is cut off, on every try, so no caller holds its lock forever.
+	restore := coinbaseHeightTimeout
+	coinbaseHeightTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { coinbaseHeightTimeout = restore })
+
+	stalled := &blockchain.Mock{}
+	stalled.On("GetBlockByID", mock.Anything, uint64(9_998)).Run(func(args mock.Arguments) {
+		<-args.Get(0).(context.Context).Done()
+	}).Return(nil, context.DeadlineExceeded)
+
+	for range 2 {
+		_, err = LaneCoinbaseHeights(tSettings, stalled)(context.Background(), 9_998)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+	}
 
 	for _, tc := range []struct {
 		name   string

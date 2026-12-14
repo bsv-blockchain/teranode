@@ -534,6 +534,17 @@ func (u *Server) laneMinedIn(ctx context.Context, hash *chainhash.Hash, md *meta
 	return p.BlockID, p.Mined, nil
 }
 
+// laneChainOptions names laneChain's chain, the candidate block's parent's, to the validator, which
+// reads a parent transaction's height from that chain's lane rows at lanes. None leaves the validator
+// on the main chain.
+func laneChainOptions(laneChain *lanereader.ParentJudge) []validator.Option {
+	if laneChain == nil {
+		return nil
+	}
+
+	return []validator.Option{validator.WithCandidateParent(laneChain.Parent())}
+}
+
 // strictStorePosition refuses, under strict lane input, a record the store returned without a
 // valid own lane position. It is an authoritative answer for a record this node stores, which must
 // carry one; nothing repairs it.
@@ -722,21 +733,6 @@ func (u *Server) blessMissing(ctx context.Context, blockHash chainhash.Hash, sub
 		r.CompareBlocks(lanereader.ReaderSubtreeAlreadyMined, view, *tx.TxIDChainHash(), txMeta.LanePosition, txMeta.BlockIDs)
 	}
 
-	// At utxostore_laneMigration lanes the mined write has stopped, so the record lists no block it
-	// was mined in since the switch: its own lane position on the chain of blockIds answers instead.
-	if u.stopsMinedWrites() && len(blockIds) > 0 {
-		blockID, mined, err := u.laneMinedIn(ctx, tx.TxIDChainHash(), txMeta, laneChain)
-		if err != nil {
-			return nil, unlockFailed, err
-		}
-
-		if mined {
-			u.logger.Warnf("[blessMissingTransaction][%s/%s][%s] transaction is already mined on our chain, in block ID %d (0: a settled block below the lane floor)", blockHash.String(), subtreeHash.String(), tx.TxID(), blockID)
-
-			return nil, unlockFailed, errors.NewTxInvalidError("[blessMissingTransaction][%s/%s][%s] transaction is already mined on our chain", blockHash.String(), subtreeHash.String(), tx.TxID())
-		}
-	}
-
 	// check whether this transaction was already mined on our chain by comparing the block ids
 	if len(txMeta.BlockIDs) > 0 && len(blockIds) > 0 {
 		for _, blockID := range txMeta.BlockIDs {
@@ -751,6 +747,22 @@ func (u *Server) blessMissing(ctx context.Context, blockHash chainhash.Hash, sub
 
 				return nil, unlockFailed, errors.NewTxInvalidError("[blessMissingTransaction][%s/%s][%s] transaction is already mined on our chain", blockHash.String(), subtreeHash.String(), tx.TxID())
 			}
+		}
+	}
+
+	// At utxostore_laneMigration lanes the mined write has stopped, so the record lists no block it
+	// was mined in since the switch: its own lane position on the chain of blockIds answers instead.
+	// It comes after the record's list, so a lane error never hides a block the record proves.
+	if u.stopsMinedWrites() && len(blockIds) > 0 {
+		blockID, mined, err := u.laneMinedIn(ctx, tx.TxIDChainHash(), txMeta, laneChain)
+		if err != nil {
+			return nil, unlockFailed, err
+		}
+
+		if mined {
+			u.logger.Warnf("[blessMissingTransaction][%s/%s][%s] transaction is already mined on our chain, in block ID %d (0: a settled block below the lane floor)", blockHash.String(), subtreeHash.String(), tx.TxID(), blockID)
+
+			return nil, unlockFailed, errors.NewTxInvalidError("[blessMissingTransaction][%s/%s][%s] transaction is already mined on our chain", blockHash.String(), subtreeHash.String(), tx.TxID())
 		}
 	}
 

@@ -2,6 +2,7 @@ package validator
 
 import (
 	"context"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
@@ -105,6 +106,10 @@ type BlockByID interface {
 	GetBlockByID(ctx context.Context, id uint64) (*model.Block, error)
 }
 
+// coinbaseHeightTimeout bounds LaneCoinbaseHeights' blockchain call: its callers can hold a
+// transaction's lock and a context without a deadline. A variable so a test can shorten it.
+var coinbaseHeightTimeout = 10 * time.Second
+
 // LaneCoinbaseHeights is the coinbase height source for InputParents at utxostore_laneMigration lanes,
 // nil at off and shadow: a block's height from the process's lane index when it holds the block, else
 // from chain.
@@ -123,6 +128,9 @@ func LaneCoinbaseHeights(tSettings *settings.Settings, chain BlockByID) BlockHei
 		if chain == nil {
 			return 0, errors.NewServiceUnavailableError("no blockchain client to read block %d", blockID)
 		}
+
+		ctx, cancel := context.WithTimeout(ctx, coinbaseHeightTimeout)
+		defer cancel()
 
 		block, err := chain.GetBlockByID(ctx, uint64(blockID))
 		if err != nil {

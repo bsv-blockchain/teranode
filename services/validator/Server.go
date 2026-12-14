@@ -34,6 +34,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/services/blockassembly"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
@@ -746,6 +747,15 @@ func optionsFromValidateRequest(req *validator_api.ValidateTransactionRequest) (
 	if req.CandidateBaseId != nil {
 		opts.CandidateBaseID = *req.CandidateBaseId
 		opts.CandidateBaseSet = true
+	}
+
+	if req.CandidateParentHash != nil {
+		parent, err := chainhash.NewHash(req.CandidateParentHash)
+		if err != nil {
+			return nil, errors.NewInvalidArgumentError("candidate parent hash", err)
+		}
+
+		opts.CandidateParent = parent
 	}
 
 	return opts, nil
