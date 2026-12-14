@@ -25,7 +25,7 @@ import (
 // per-leaf autovacuum threshold below was sized for 48 blocks and is a soak-set value.
 const SpendJournalPartitionBlocks = 288
 
-// spendJournalHashWays is how many hash sub-partitions, on ukey, each journal leaf is split into.
+// spendJournalHashWays is how many hash sub-partitions, on txid, each journal leaf is split into.
 //
 // Every spend at the tip inserts into the one leaf covering the current height, so under load
 // thousands of backends queue on that one relation's extension lock, the lock PostgreSQL takes to
@@ -34,8 +34,11 @@ const SpendJournalPartitionBlocks = 288
 // it did. Sub-partitions are separate relations with separate extension locks, so the inserts
 // spread over this many of them, each with its own ukey index.
 //
-// ukey is the key because every journal read probes by it: a reader with one ukey reads one
-// sub-partition, and one joining a batch of keys prunes per key at run time.
+// txid, the parent's, is the key and not ukey, because every journal read matches txid by equality
+// while the spent-parent lookup (spentParentFactsSQL) matches ukey only as a range, "any output of
+// this transaction". Hashed on txid, all outputs of one transaction share a sub-partition, so each
+// key of a batch reads one sub-partition, pruned at run time. Hashed on ukey, that lookup read all
+// of them for every key.
 //
 // 1 keeps the unsplit leaf. It is a variable only so the benchmarks can compare widths.
 var spendJournalHashWays = 1
@@ -208,9 +211,6 @@ func (s *Store) ensureSpendJournalPartition(ctx context.Context, height uint32) 
 		return nil
 	}
 
-	lo := leaf * SpendJournalPartitionBlocks
-	hi := lo + SpendJournalPartitionBlocks
-
 	// The conflict-bookkeeping partition is created in the SAME statement, over the SAME range,
 	// and that is the invariant it rests on: a note lands at the store's current height, which
 	// is the height whose journal leaf the spend path has already ensured, so the partition a
@@ -233,8 +233,7 @@ func (s *Store) ensureSpendJournalPartition(ctx context.Context, height uint32) 
 	// table written on every double-spend is write amplification for nothing.
 	// Both partitions are built standalone and attached, so the spend path never takes either
 	// parent's strongest lock at a leaf boundary. See ensureAttachedPartition.
-	journal := fmt.Sprintf("spend_journal_%d", leaf)
-
+	//
 	// A leaf created below the oldest known, or on an empty table, becomes the oldest. Leaves
 	// are created in ascending height order, so on the block path this fires once, for the
 	// first leaf of a fresh store; the drop is what normally moves it. See oldestUndoLeaf.
@@ -242,30 +241,8 @@ func (s *Store) ensureSpendJournalPartition(ctx context.Context, height uint32) 
 		defer s.oldestUndoLeaf.CompareAndSwap(oldest, leaf+1)
 	}
 
-	if err := s.ensureAttachedPartition(ctx, partitionSpec{
-		parent: "spend_journal",
-		child:  journal,
-		key:    "spent_height",
-		lo:     lo,
-		hi:     hi,
-		with:     journalLeafStorage(spendJournalHashWays),
-		after:    []string{fmt.Sprintf(`CREATE INDEX %s_ukey ON %s (ukey)`, journal, journal)},
-		hashKey:  "ukey",
-		hashWays: spendJournalHashWays,
-	}); err != nil {
-		return errors.NewStorageError("[utxoset] create spend-journal partition %d", leaf, err)
-	}
-
-	notes := fmt.Sprintf("conflict_children_%d", leaf)
-	if err := s.ensureAttachedPartition(ctx, partitionSpec{
-		parent: "conflict_children",
-		child:  notes,
-		key:    "noted_height",
-		lo:     lo,
-		hi:     hi,
-		after:  []string{fmt.Sprintf(`CREATE UNIQUE INDEX %s_pair ON %s (parent_txid, child_txid)`, notes, notes)},
-	}); err != nil {
-		return errors.NewStorageError("[utxoset] create conflict-children partition %d", leaf, err)
+	if err := s.ensureJournalLeafPartitions(ctx, leaf); err != nil {
+		return err
 	}
 
 	// Only record the leaf once the DDL has actually succeeded. Marking it up front would
@@ -284,6 +261,43 @@ func (s *Store) ensureSpendJournalPartition(ctx context.Context, height uint32) 
 	// real one for the entire life of the branch.
 	//
 	// The pruner service drives it instead: see GetPrunerService in pruner.go.
+
+	return nil
+}
+
+// ensureJournalLeafPartitions creates and attaches the spend-journal leaf and the conflict-bookkeeping
+// partition for leaf, each only if absent. It touches no cache: the spend path's ensure and the
+// pruner's early creation (createPartitionsAhead) both call it.
+func (s *Store) ensureJournalLeafPartitions(ctx context.Context, leaf uint32) error {
+	lo := leaf * SpendJournalPartitionBlocks
+	hi := lo + SpendJournalPartitionBlocks
+	journal := fmt.Sprintf("spend_journal_%d", leaf)
+
+	if err := s.ensureAttachedPartition(ctx, partitionSpec{
+		parent:   "spend_journal",
+		child:    journal,
+		key:      "spent_height",
+		lo:       lo,
+		hi:       hi,
+		with:     journalLeafStorage(spendJournalHashWays),
+		after:    []string{fmt.Sprintf(`CREATE INDEX %s_ukey ON %s (ukey)`, journal, journal)},
+		hashKey:  "txid",
+		hashWays: spendJournalHashWays,
+	}); err != nil {
+		return errors.NewStorageError("[utxoset] create spend-journal partition %d", leaf, err)
+	}
+
+	notes := fmt.Sprintf("conflict_children_%d", leaf)
+	if err := s.ensureAttachedPartition(ctx, partitionSpec{
+		parent: "conflict_children",
+		child:  notes,
+		key:    "noted_height",
+		lo:     lo,
+		hi:     hi,
+		after:  []string{fmt.Sprintf(`CREATE UNIQUE INDEX %s_pair ON %s (parent_txid, child_txid)`, notes, notes)},
+	}); err != nil {
+		return errors.NewStorageError("[utxoset] create conflict-children partition %d", leaf, err)
+	}
 
 	return nil
 }

@@ -99,6 +99,18 @@ func (s *Store) ensureTxMinedPartition(ctx context.Context, height uint32) error
 		return errors.NewProcessingError("[utxoset] refusing to recreate dropped tx_mined partition %d for height %d (floor %d)", window, height, floor)
 	}
 
+	if err := s.ensureTxMinedWindowPartition(ctx, window); err != nil {
+		return err
+	}
+
+	s.minedWindow.Store(window + 1)
+
+	return nil
+}
+
+// ensureTxMinedWindowPartition creates and attaches the tx_mined partition for window, if absent. It
+// touches no cache and does not read the floor; its callers decide whether the window may exist.
+func (s *Store) ensureTxMinedWindowPartition(ctx context.Context, window uint32) error {
 	lo := window * TxMinedPartitionBlocks
 	hi := lo + TxMinedPartitionBlocks
 
@@ -115,8 +127,6 @@ func (s *Store) ensureTxMinedPartition(ctx context.Context, height uint32) error
 	}); err != nil {
 		return errors.NewStorageError("[utxoset] create tx_mined partition %d", window, err)
 	}
-
-	s.minedWindow.Store(window + 1)
 
 	return nil
 }

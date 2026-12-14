@@ -47,6 +47,64 @@ SELECT c.relispartition,
          ON i.inhrelid = c.oid AND i.inhparent = $1::regclass
  WHERE c.oid = to_regclass($2)`
 
+// PartitionAheadBlocks is how many blocks before a partition boundary the pruner creates the
+// partitions the next range needs: the spend-journal leaf and its conflict-bookkeeping partition,
+// the tx_body partition and the tx_mined partition.
+//
+// Without it the first write at a height in a new range creates them, on the write path. That write
+// holds its store's mutex for the DDL while every other write into the range waits behind it, and the
+// other stores wait on the advisory lock for it. MEASURED on developers-env at height 288 with 27
+// stores: the creating store's DDL took 0.26 to 0.51 s. Created ahead, the write path finds the
+// partition attached and only reads the catalog once.
+//
+// Six blocks is an hour on mainnet. The pruner service runs once per block and may skip heights,
+// and it does not run while the node catches up; any partition it misses is still created on demand.
+const PartitionAheadBlocks = 6
+
+// createPartitionsAhead creates, when height is within PartitionAheadBlocks of a partition boundary,
+// the partitions the range past that boundary needs, and returns how many tables it created or found
+// already there. Each is attempted once per process. A partition of the range height is already in
+// is left to the write paths.
+func (s *Store) createPartitionsAhead(ctx context.Context, height uint32) (int, error) {
+	next := height + PartitionAheadBlocks
+	done := 0
+
+	if leaf := next / SpendJournalPartitionBlocks; leaf != height/SpendJournalPartitionBlocks && s.aheadJournal.Load() != leaf+1 {
+		if err := s.ensureJournalLeafPartitions(ctx, leaf); err != nil {
+			return done, err
+		}
+
+		s.aheadJournal.Store(leaf + 1)
+		done += 2
+	}
+
+	if window := next / TxBodyPartitionBlocks; window != height/TxBodyPartitionBlocks && s.aheadBody.Load() != window+1 {
+		if err := s.ensureTxBodyWindowPartition(ctx, window); err != nil {
+			return done, err
+		}
+
+		s.aheadBody.Store(window + 1)
+		done++
+	}
+
+	// A window above the current one cannot be below the dropped floor, which only rises past
+	// windows the stamp has finished, so the floor read the write path makes is not needed here.
+	if window := next / TxMinedPartitionBlocks; window != height/TxMinedPartitionBlocks && s.aheadMined.Load() != window+1 {
+		if err := s.ensureTxMinedWindowPartition(ctx, window); err != nil {
+			return done, err
+		}
+
+		s.aheadMined.Store(window + 1)
+		done++
+	}
+
+	return done, nil
+}
+
+// partitionWaitLogThreshold is how long a store may wait for another store's partition attach before
+// the wait is logged.
+const partitionWaitLogThreshold = 50 * time.Millisecond
+
 // ensureAttachedPartition adds spec's partition to its parent without ever taking the
 // parent's strongest lock, and does nothing if the partition is already attached.
 //
@@ -103,6 +161,13 @@ func (s *Store) ensureAttachedPartition(ctx context.Context, spec partitionSpec)
 
 	switch {
 	case err == nil && isPartition && !detachPending:
+		// Another store created it while this one waited on the advisory lock: that wait is the
+		// stall a boundary costs a store that did not run the DDL, so a long one is logged.
+		if waited := time.Since(started); waited > partitionWaitLogThreshold {
+			s.logger.Infof("[utxoset] waited %s for partition %s of %s, which another store created",
+				waited.Round(time.Microsecond), spec.child, spec.parent)
+		}
+
 		return nil
 
 	case err == nil:
