@@ -729,10 +729,9 @@ func dahOf(t *testing.T, client *uaerospike.Client, key *aerospike.Key) (dah, ve
 	return dah, version
 }
 
-// A pass at rows, and at lanes where every master keeps its create's unminedSince, over real
-// records: both rules' deletes go, a conflict loser and an orphan page go, and a kept paged parent
-// and its page (in a chunk of its own) move to the pass's height plus retention, the page with the
-// version the query read and the master with the next.
+// A real pass at rows, and at lanes where every master keeps unminedSince: settled records, a loser
+// and an orphan page go; an unmined parent and a paged parent with an unmined spender stay, pushed to
+// the pass's height plus retention, a page with the version the query read and a master the next.
 func TestLaneGatePrunesOnAerospike(t *testing.T) {
 	for _, step := range []settings.LaneMigration{settings.LaneMigrationRows, settings.LaneMigrationLanes} {
 		t.Run(string(step), func(t *testing.T) {
@@ -758,10 +757,12 @@ func TestLaneGatePrunesOnAerospike(t *testing.T) {
 			goneMaster := put("deleted paged", 0, master(aerospike.BinMap{totalExtra: 1, lanePos: signed(laneSettledParent), spent: 1, slots: slotPositions(laneSettled)}))
 			gonePage := put("deleted paged", 1, aerospike.BinMap{spent: 1, slots: slotPositions(laneSettled)})
 			orphan := put("orphan", 1, aerospike.BinMap{spent: 0})
+			unminedParent := put("unmined parent", 0, master(aerospike.BinMap{totalExtra: 0, lanePos: signed(laneUnminedParent), spent: 1, slots: slotPositions(laneSettled)}))
 			loser := put("loser", 0, aerospike.BinMap{totalExtra: 0, fields.UnminedSince.String(): 3, fields.Conflicting.String(): true,
 				lanePos: signed(laneUnminedParent), spent: 0})
 
 			pushed := lanePushbacks(t, lanereader.ReasonSpenderUnmined, lanereader.PushbackPushed)
+			parentPushed := lanePushbacks(t, lanereader.ReasonParentUnmined, lanereader.PushbackPushed)
 
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
@@ -776,7 +777,7 @@ func TestLaneGatePrunesOnAerospike(t *testing.T) {
 			}
 
 			// The master's write bumps its version; its page takes the version the query read, none, so 0.
-			for name, want := range map[*aerospike.Key][2]int{keptMaster: {5 + 288, 1}, keptPage: {5 + 288, 0}} {
+			for name, want := range map[*aerospike.Key][2]int{keptMaster: {5 + 288, 1}, keptPage: {5 + 288, 0}, unminedParent: {5 + 288, 1}} {
 				exists, eerr := client.Exists(nil, name)
 				require.NoError(t, eerr)
 				require.True(t, exists)
@@ -786,6 +787,7 @@ func TestLaneGatePrunesOnAerospike(t *testing.T) {
 			}
 
 			require.Equal(t, pushed+1, lanePushbacks(t, lanereader.ReasonSpenderUnmined, lanereader.PushbackPushed))
+			require.Equal(t, parentPushed+1, lanePushbacks(t, lanereader.ReasonParentUnmined, lanereader.PushbackPushed))
 
 			// Nothing is due at 5 any more.
 			n, err := service.Prune(ctx, 5, "<test-hash>")
