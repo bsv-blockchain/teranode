@@ -396,10 +396,9 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 
 		waits[hash] = len(blockers) > 0
 
+		// A record listed twice under one parent is still queued once, by the queued set below.
 		for _, parent := range blockers {
-			if !slices.Contains(waitingOn[parent], hash) {
-				waitingOn[parent] = append(waitingOn[parent], hash)
-			}
+			waitingOn[parent] = append(waitingOn[parent], hash)
 		}
 
 		// The record healed, was found healed by another actor, or failed for a reason of its own:
