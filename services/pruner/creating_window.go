@@ -30,7 +30,8 @@ import (
 //     the creating state, so it stays listed until it expires and the sweep deletes it.
 //   - The band: a slice of the heights between the band's start and the window, walked upward and
 //     wrapping. A cycle walks up to where the window's lower edge stood when the cycle began. Its slice
-//     is sized so a cycle takes pruner_creatingTxSweepBandCycleBlocks passes, but never more than
+//     is that range over pruner_creatingTxSweepBandCycleBlocks, rounded up, so a cycle takes at most that
+//     many passes plus the one that reads below the start, but never more than
 //     pruner_creatingTxSweepBandMaxHeights heights: past 144 x 18 = 2,592 heights at
 //     the defaults, the slice stays at 18 and a cycle takes range/18 passes, growing with the range.
 //     The start is the lowest window lower edge read at lanes, recorded once in the blockchain

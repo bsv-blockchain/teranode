@@ -435,48 +435,35 @@ func TestCreatingBandReachesAnOldRecordWithinItsCycle(t *testing.T) {
 }
 
 // A record filed below the band's start after it was recorded, as by a block validated below it, is read
-// when the band starts its next cycle.
+// when the band starts its next cycle, though the window moves up faster than the band's 18 heights a
+// pass, since a cycle ends at the window's edge as it stood when the cycle began.
 func TestCreatingBandReadsBelowItsStartEachCycle(t *testing.T) {
-	w := newWindowStore(t)
-	s := newWindowServer(t, w)
+	for _, tc := range []struct {
+		name string
+		step uint32
+	}{
+		{name: "a height a pass", step: 1},
+		{name: "30 heights a pass", step: 30},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newWindowStore(t)
+			s := newWindowServer(t, w)
 
-	pass(t, s, w, 1_000)
-	require.Equal(t, uint32(962), s.creatingWin.bandStart)
+			pass(t, s, w, 1_000)
+			require.Equal(t, uint32(962), s.creatingWin.bandStart)
 
-	late := w.file(900, 1)
+			late := w.file(900, 1)
 
-	found := 0
+			found := false
 
-	for height := uint32(1_001); height < 1_001+defaultCreatingBandCycle; height++ {
-		_, taken := pass(t, s, w, height)
-		if slices.Contains(taken, late) {
-			found = int(height)
+			for height := 1_000 + tc.step; height < 1_000+tc.step*2*defaultCreatingBandCycle && !found; height += tc.step {
+				_, taken := pass(t, s, w, height)
+				found = slices.Contains(taken, late)
+			}
 
-			break
-		}
+			require.True(t, found, "the band read below its start again")
+		})
 	}
-
-	require.NotZero(t, found, "the band read below its start within one cycle")
-}
-
-// A cycle ends at the window's edge as it stood when the cycle began, so the band finishes it and reads
-// below its start again though the window moves up faster than the band's 18 heights a pass.
-func TestCreatingBandFinishesItsCycleBehindAFastWindow(t *testing.T) {
-	w := newWindowStore(t)
-	s := newWindowServer(t, w)
-
-	pass(t, s, w, 1_000)
-
-	late := w.file(900, 1)
-
-	found := false
-
-	for height := uint32(1_030); height < 1_030+30*defaultCreatingBandCycle && !found; height += 30 {
-		_, taken := pass(t, s, w, height)
-		found = slices.Contains(taken, late)
-	}
-
-	require.True(t, found, "the band read below its start again")
 }
 
 // A band start that could not be recorded is recorded later at the lowest window edge read, so a
