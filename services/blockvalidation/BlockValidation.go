@@ -335,9 +335,6 @@ type BlockValidation struct {
 	laneSampler *laneSampler
 	// laneSampleChecked, when set, is told each block's lanes sample result: a test hook.
 	laneSampleChecked func(blockHash chainhash.Hash, res laneSampleResult)
-	// laneSampleSlot is held while a block's sample runs, past its timeout too (boundedLaneSample).
-	laneSampleSlot     chan struct{}
-	laneSampleSlotOnce sync.Once
 	// quickLaneSlots bounds quick validation's lane position reads in flight across every block;
 	// see quickLaneReadSlots.
 	quickLaneSlots     chan struct{}

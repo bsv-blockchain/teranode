@@ -3,6 +3,7 @@ package blockvalidation
 import (
 	"context"
 	"net/url"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -274,7 +275,6 @@ func TestLaneSampleChecksTheRows(t *testing.T) {
 	cases := []struct {
 		name  string
 		drop  int
-		late  bool
 		store func(f quickLaneCommitFixture) *sampleReadStore
 		want  laneSampleResult
 	}{
@@ -300,26 +300,14 @@ func TestLaneSampleChecksTheRows(t *testing.T) {
 				return &sampleReadStore{Store: f.store, panics: true}
 			},
 			want: laneSampleResult{state: lane.SampleIncomplete}},
-		{name: "a member the rows leave out, read past the time limit", drop: 3, late: true,
-			store: func(f quickLaneCommitFixture) *sampleReadStore {
-				return &sampleReadStore{Store: f.store, release: make(chan struct{})}
-			},
-			want: laneSampleResult{state: lane.SampleIncomplete}},
 	}
 
 	for i, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
 			f, positions := laneSampleFixture(t, "SAMPLE_"+string(rune('a'+i)), c.drop)
 
-			var store *sampleReadStore
 			if c.store != nil {
-				store = c.store(f)
-				f.bv.utxoStore = store
-			}
-
-			timeout := laneSampleTimeout
-			if c.late {
-				timeout = 2 * time.Second
+				f.bv.utxoStore = c.store(f)
 			}
 
 			var dropLane uint8
@@ -334,20 +322,13 @@ func TestLaneSampleChecksTheRows(t *testing.T) {
 			underBefore := membershipMetric(t, "teranode_lane_membership_mismatches_total", underLabels)
 			unreadableBefore := membershipMetric(t, "teranode_lane_membership_sampled_members_total", map[string]string{"result": lane.SampledUnreadable})
 
-			res := f.bv.sampleLaneBlock(context.Background(), *f.block.Hash(), timeout)
-
-			if c.late {
-				// The read answers after the bound, and the abandoned sample finishes its comparison.
-				require.Equal(t, int32(1), store.reads.Load())
-				close(store.release)
-				require.Eventually(t, func() bool { return len(f.bv.laneSampleSlot) == 0 }, 10*time.Second, 10*time.Millisecond)
-			}
+			res := f.bv.sampleLaneBlock(context.Background(), *f.block.Hash(), laneSampleTimeout)
 
 			mismatches := res.mismatches
 			res.mismatches = nil
 			require.Equal(t, c.want, res)
 
-			if c.drop < 0 || c.late {
+			if c.drop < 0 {
 				require.Empty(t, mismatches)
 				require.Equal(t, underBefore, membershipMetric(t, "teranode_lane_membership_mismatches_total", underLabels))
 			} else {
@@ -373,20 +354,19 @@ func TestLaneSampleSkipsABlockNotMined(t *testing.T) {
 }
 
 // TestLaneSampleOffTheBlockPath: at lanes the setMined worker's run queues the sample once the block is
-// marked mined and returns without waiting for it; a store that never answers holds only the sample,
-// which is counted incomplete at its timeout with no member counts, and a full queue drops samples.
+// marked mined and returns without waiting for it; a store read that does not answer holds only the
+// sample worker, and while it does a full queue drops further samples.
 func TestLaneSampleOffTheBlockPath(t *testing.T) {
-	old := laneSampleTimeout
-	laneSampleTimeout = 2 * time.Second
-
-	t.Cleanup(func() { laneSampleTimeout = old })
-
 	f := newQuickLaneCommitFixtureOn(t, quickLaneStores()[1], "SAMPLE_OFF_PATH")
 	withSubtreeFiles(t, f)
 	storeWithBitmaps(t, f)
 
-	slow := &sampleReadStore{Store: f.store, release: make(chan struct{})}
-	t.Cleanup(func() { close(slow.release) })
+	slow := &sampleReadStore{Store: f.store, release: make(chan struct{}), err: errors.NewStorageError("aerospike: total timeout")}
+
+	var releaseOnce sync.Once
+
+	release := func() { releaseOnce.Do(func() { close(slow.release) }) }
+	t.Cleanup(release)
 
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)
@@ -394,33 +374,41 @@ func TestLaneSampleOffTheBlockPath(t *testing.T) {
 	f.bv.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
 	next := restartedBlockValidation(t, f, slow, f.bv.subtreeStore, f.bv.blockchainClient)
 
-	results := make(chan laneSampleResult, 8)
-	next.laneSampleChecked = func(_ chainhash.Hash, res laneSampleResult) { results <- res }
+	results := make(chan laneSampleResult, 1)
+	next.laneSampleChecked = func(_ chainhash.Hash, res laneSampleResult) {
+		select {
+		case results <- res:
+		default:
+		}
+	}
 	next.startLaneSampler(ctx)
 	require.NotNil(t, next.laneSampler)
 
-	start := time.Now()
 	require.NoError(t, next.setMinedAndSample(ctx, f.block.Hash(), false))
-	require.True(t, blockMined(t, f))
-	require.Less(t, time.Since(start), laneSampleTimeout, "the mined step does not wait for the sample")
+	require.True(t, blockMined(t, f), "the mined step finished while the sample's store read has not answered")
 
-	select {
-	case res := <-results:
-		require.Equal(t, laneSampleResult{state: lane.SampleIncomplete}, res)
-	case <-time.After(10 * time.Second):
-		t.Fatal("the sample never finished")
-	}
+	// The worker waits on the read, so the queue fills and drops the rest.
+	require.Eventually(t, func() bool { return slow.reads.Load() == 1 }, 10*time.Second, 10*time.Millisecond)
 
-	// The first sample is still stuck in the store and holds the one sample slot, so the next sample
-	// waits for it and every queued one behind it waits too: the queue fills and drops the rest.
 	droppedBefore := membershipMetric(t, "teranode_lane_membership_samples_total", map[string]string{"state": lane.SampleDropped})
 
 	for range laneSampleQueueSize + 4 {
 		next.queueLaneSample(f.block.Hash())
 	}
 
-	require.GreaterOrEqual(t, membershipMetric(t, "teranode_lane_membership_samples_total", map[string]string{"state": lane.SampleDropped}), droppedBefore+2)
-	require.Equal(t, int32(1), slow.reads.Load(), "a read the store has not answered keeps every later one from reaching it")
+	require.Equal(t, droppedBefore+4, membershipMetric(t, "teranode_lane_membership_samples_total", map[string]string{"state": lane.SampleDropped}))
+	require.Equal(t, int32(1), slow.reads.Load(), "one sample at a time reaches the store")
+	require.Empty(t, results)
+
+	// When the store gives up on the read, the sample counts every member unreadable.
+	release()
+
+	select {
+	case res := <-results:
+		require.Equal(t, laneSampleResult{state: lane.SampleRun, picked: 5, unreadable: 5}, res)
+	case <-time.After(10 * time.Second):
+		t.Fatal("the sample never finished")
+	}
 }
 
 // TestLaneSampleQueuedOnceMarkedMined: at lanes both routes that mark a block mined, the setMined
@@ -466,21 +454,21 @@ func TestLaneSampleQueuedOnceMarkedMined(t *testing.T) {
 	}
 }
 
-// faultyHeaderChain panics on every block header read, or, with stuck set, waits on it whatever
-// the context says.
+// faultyHeaderChain panics on every block header read, or, with stuck set, answers only when the
+// context ends, as a gRPC call to a blockchain service that never replies does.
 type faultyHeaderChain struct {
 	blockchain.ClientI
-	stuck chan struct{}
+	stuck bool
 }
 
-func (c faultyHeaderChain) GetBlockHeader(context.Context, *chainhash.Hash) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
-	if c.stuck == nil {
+func (c faultyHeaderChain) GetBlockHeader(ctx context.Context, _ *chainhash.Hash) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
+	if !c.stuck {
 		panic("header read")
 	}
 
-	<-c.stuck
+	<-ctx.Done()
 
-	return nil, nil, errors.NewProcessingError("header read released")
+	return nil, nil, ctx.Err()
 }
 
 // TestLaneSampleWorkerSurvivesAFault: a panic in one block's sample, or a read that never answers,
@@ -491,15 +479,12 @@ func TestLaneSampleWorkerSurvivesAFault(t *testing.T) {
 
 	t.Cleanup(func() { laneSampleTimeout = old })
 
-	stuck := make(chan struct{})
-	t.Cleanup(func() { close(stuck) })
-
 	for _, c := range []struct {
 		name  string
 		chain faultyHeaderChain
 	}{
 		{name: "a header read that panics"},
-		{name: "a header read that never answers", chain: faultyHeaderChain{stuck: stuck}},
+		{name: "a header read that never answers", chain: faultyHeaderChain{stuck: true}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			tSettings := quickTestSettings(t, true)
