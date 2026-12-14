@@ -398,10 +398,9 @@ func TestRestoreConflictSpendsCountsEachRestoredSpend(t *testing.T) {
 		require.NoError(t, s.Unspend(ctx, chunked))
 	})
 
-	// A restore that cannot read its spenders' positions writes nothing, rather than leave the slots
-	// empty for good; conflict processing retries or rolls back.
-	// A read that fails, one that comes back with neither a record nor a not-found result, and one
-	// that reports every spender not found by its result code, which restores without positions.
+	// A batch whose spender read fails writes nothing, rather than leave its slots empty for good;
+	// batches before it stay restored, and conflict processing retries or rolls back.
+	// Not-found by result code restores without positions.
 	notFoundByCode := func(records []aerospike.BatchRecordIfc) aerospike.Error {
 		for _, r := range records {
 			rec := r.BatchRec()
@@ -412,9 +411,12 @@ func TestRestoreConflictSpendsCountsEachRestoredSpend(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name string
-		read func(records []aerospike.BatchRecordIfc) aerospike.Error
-		want string // "" when the restore succeeds
+		name     string
+		read     func(records []aerospike.BatchRecordIfc) aerospike.Error
+		want     string // "" when the restore succeeds
+		batch    int    // spends per batch; 0 for one batch
+		readsOK  int    // spender reads that succeed before read fails them
+		restored int    // leading spends restored by the batches before the failure
 	}{
 		{name: "a failed spender read restores nothing", read: func([]aerospike.BatchRecordIfc) aerospike.Error { return aerospike.ErrNetwork }, want: "lane positions"},
 		{name: "a spender read with no record and no error restores nothing", read: func([]aerospike.BatchRecordIfc) aerospike.Error { return nil }, want: "no record and no error"},
@@ -426,13 +428,22 @@ func TestRestoreConflictSpendsCountsEachRestoredSpend(t *testing.T) {
 			return nil
 		}, want: "reading spender"},
 		{name: "spenders not found by result code are restored without positions", read: notFoundByCode},
+		{name: "a read failing in the second batch leaves the first restored", read: func([]aerospike.BatchRecordIfc) aerospike.Error { return aerospike.ErrNetwork },
+			want: "lane positions", batch: 2, readsOK: 1, restored: 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+			s.settings.UtxoStore.SpendBatcherSize = len(spends)
+			if tc.batch > 0 {
+				s.settings.UtxoStore.SpendBatcherSize = tc.batch
+			}
 
+			reads := 0
 			s.batchOperateFn = func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
 				if _, isRead := records[0].(*aerospike.BatchRead); isRead {
-					return tc.read(records)
+					if reads++; reads > tc.readsOK {
+						return tc.read(records)
+					}
 				}
 
 				return s.client.BatchOperate(policy, records)
@@ -461,11 +472,18 @@ func TestRestoreConflictSpendsCountsEachRestoredSpend(t *testing.T) {
 
 			s.batchOperateFn = nil
 
-			for _, sp := range spends {
+			for i, sp := range spends {
 				res, err := s.GetSpend(ctx, sp)
 				require.NoError(t, err)
-				require.Nil(t, res.SpendingData, "no spend was restored")
+
+				if i < tc.restored {
+					require.NotNil(t, res.SpendingData, "spend %d was restored by an earlier batch", i)
+				} else {
+					require.Nil(t, res.SpendingData, "spend %d was not restored", i)
+				}
 			}
+
+			require.NoError(t, s.Unspend(ctx, spends[:tc.restored]))
 		})
 	}
 }
