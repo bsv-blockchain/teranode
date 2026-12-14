@@ -134,18 +134,17 @@ type ParentJudge struct {
 	parent chainhash.Hash
 
 	once    sync.Once
+	loaded  atomic.Bool
 	view    *lane.ChainView
 	noView  string
 	rowless int
 }
 
-// LoadFailed reports whether the judge could not load its chain's view, loading it first if it has
-// not tried. The failure is kept for the judge's life, so a caller that shares a judge replaces a
-// failed one to try the load again.
+// LoadFailed reports whether the judge tried to load its chain's view and could not. It never loads.
+// The failure is kept for the judge's life, so a caller that shares a judge replaces a failed one to
+// try the load again.
 func (j *ParentJudge) LoadFailed() bool {
-	j.load()
-
-	return j.view == nil
+	return j.loaded.Load() && j.view == nil
 }
 
 // Parent is the block hash whose chain the judge holds.
@@ -169,6 +168,8 @@ func (j *ParentJudge) Place(pos uint64) Placement {
 
 func (j *ParentJudge) load() {
 	j.once.Do(func() {
+		defer j.loaded.Store(true)
+
 		if j.r == nil {
 			j.noView = KindNotReady
 

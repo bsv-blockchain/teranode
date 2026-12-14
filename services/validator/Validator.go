@@ -2682,6 +2682,19 @@ func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID st
 	utxoHeights := make([]uint32, len(tx.Inputs))
 	answers := make([]utxo.ParentOutput, len(tx.Inputs))
 
+	// At lanes one judge of the candidate's chain serves every input, so a failed load is tried once
+	// per resolution; it is then dropped from the shared set, and the next validation tries again.
+	var judge *lanereader.ParentJudge
+	if candidate != nil && v.stopsMinedWrites() {
+		judge = v.laneJudge(ctx, *candidate)
+
+		defer func() {
+			if judge.LoadFailed() {
+				v.dropLaneJudge(*candidate, judge)
+			}
+		}()
+	}
+
 	var (
 		storeIdxs []int
 		outpoints []utxo.Outpoint
@@ -2755,7 +2768,7 @@ func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID st
 		}
 
 		if v.stopsMinedWrites() {
-			height, err := v.laneParentHeight(ctx, txID, parentTxHash, answer, candidate)
+			height, err := v.laneParentHeight(txID, parentTxHash, answer, judge)
 			if err != nil && laneUnjudged == nil {
 				laneUnjudged = err
 			}
@@ -2796,7 +2809,7 @@ func (v *Validator) stopsMinedWrites() bool {
 }
 
 // laneParentHeight is a parent's height at lanes, from the lane rows of the candidate block's chain
-// (candidate, its parent's hash) or, with none, as for a mempool transaction, of the main chain, by
+// (judge, of its parent's chain) or, with none, as for a mempool transaction, of the main chain, by
 // the parent's own lane position. It is the lowest of the record's height and the chain's answer, as
 // the record's chain-blind lowest height is at off. A row gives its block's height. A floor answer,
 // mined at least the settle depth deep, gives the record's height when it has one (mined before the
@@ -2807,7 +2820,7 @@ func (v *Validator) stopsMinedWrites() bool {
 // the unconfirmed sentinel, as today before a block's mined write lands. A position the index cannot
 // judge, or a candidate chain it cannot load, is an error, never "not mined". A coinbase outside the
 // coinbase lane, created before lanes with its block in its record, keeps the record's answer.
-func (v *Validator) laneParentHeight(ctx context.Context, txID string, parent chainhash.Hash, answer utxo.ParentOutput, candidate *chainhash.Hash) (uint32, error) {
+func (v *Validator) laneParentHeight(txID string, parent chainhash.Hash, answer utxo.ParentOutput, judge *lanereader.ParentJudge) (uint32, error) {
 	recorded := unconfirmedParentHeight
 	if answer.Status == utxo.ParentOutputMined {
 		recorded = answer.Height
@@ -2818,11 +2831,8 @@ func (v *Validator) laneParentHeight(ctx context.Context, txID string, parent ch
 	}
 
 	var p lanereader.Placement
-	if candidate != nil {
-		judge := v.laneJudge(ctx, *candidate)
-		if p = judge.Place(answer.LanePosition); judge.LoadFailed() {
-			v.dropLaneJudge(*candidate, judge)
-		}
+	if judge != nil {
+		p = judge.Place(answer.LanePosition)
 	} else {
 		p = lanereader.Current().PlaceOnMain(answer.LanePosition)
 	}

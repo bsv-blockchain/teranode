@@ -67,6 +67,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/kafka"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/lanereader/lanetest"
 	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/bsv-blockchain/teranode/util/tracing"
@@ -4817,7 +4818,12 @@ func TestLaneParentHeightAndLockedUnmined(t *testing.T) {
 		{"a coinbase outside the coinbase lane keeps its record", v, utxostore.ParentOutput{Status: utxostore.ParentOutputMined, Height: 9, IsCoinbase: true}, 9, false, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := tc.v.laneParentHeight(context.Background(), "tx", parent, tc.answer, tc.candidate)
+			var judge *lanereader.ParentJudge
+			if tc.candidate != nil {
+				judge = tc.v.laneJudge(context.Background(), *tc.candidate)
+			}
+
+			got, err := tc.v.laneParentHeight("tx", parent, tc.answer, judge)
 			if tc.wantErr {
 				require.ErrorIs(t, err, errors.ErrProcessing)
 
@@ -4833,10 +4839,9 @@ func TestLaneParentHeightAndLockedUnmined(t *testing.T) {
 	// its load failed: that judge is dropped, so the next validation tries the load again.
 	require.Same(t, v.laneJudge(context.Background(), forkTip), v.laneJudge(context.Background(), forkTip))
 
-	failed := v.laneJudge(context.Background(), unloadedTip)
-	_, err := v.laneParentHeight(context.Background(), "tx", parent, unmined(lanetest.RowPos), &unloadedTip)
-	require.ErrorIs(t, err, errors.ErrProcessing)
-	require.NotSame(t, failed, v.laneJudge(context.Background(), unloadedTip))
+	neverLoaded := lanetest.Hash(9_998)
+	failed := v.laneJudge(context.Background(), neverLoaded)
+	require.False(t, failed.LoadFailed(), "a judge never tried has not failed")
 
 	// The resolution itself takes those heights at lanes, and the record's at off.
 	txs := transactions.CreateTestTransactionChainWithCount(t, 3)
@@ -4859,6 +4864,13 @@ func TestLaneParentHeightAndLockedUnmined(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, []uint32{tc.want}, heights)
 	}
+
+	// A candidate chain the index cannot load fails the resolution, and its judge, shared by every
+	// input of it, is then dropped so the next validation tries the load again.
+	_, _, resolveErr := v.resolveParentOutputs(context.Background(), child, "tx", prefetched, nil, &neverLoaded)
+	require.ErrorIs(t, resolveErr, errors.ErrProcessing)
+	require.True(t, failed.LoadFailed())
+	require.NotSame(t, failed, v.laneJudge(context.Background(), neverLoaded))
 
 	// A coinbase's height source: the lane index's block at lanes, the chain for a block it does not
 	// hold, and none at off.
