@@ -265,6 +265,11 @@ func TestLaneWindowReloadLoadsByRows(t *testing.T) {
 			// Capped, and its parents could not be read (a Skip record): locked all the same.
 			capSkip := store.add(t, p, 12, lane.Pack(2, 600), false, func(r *utxo.LaneWindowRecord) { r.Tx.Skip, r.Tx.TxInpoints = true, nil })
 			coinbase := store.add(t, p, 11, lane.Pack(1, 43), false, func(r *utxo.LaneWindowRecord) { r.Coinbase = true })
+			// A child of a capped parent whose own parents could not be read (a Skip record): locked too.
+			childSkip := store.add(t, chainhash.HashH([]byte("capped-parent")), 13, lane.Pack(1, 44), false, func(r *utxo.LaneWindowRecord) {
+				r.Tx.Skip, r.Tx.TxInpoints = true, nil
+				r.ParentLanePositions = []uint64{lane.Pack(2, 400)}
+			})
 
 			require.NoError(t, ba.loadUnminedTransactions(t.Context(), false))
 
@@ -281,7 +286,7 @@ func TestLaneWindowReloadLoadsByRows(t *testing.T) {
 				require.True(t, pool.Exists(h), "%s is loaded", h)
 			}
 
-			for _, h := range []chainhash.Hash{mined, oldParent, idle, reorged, child, loser, coinbase, capSkip} {
+			for _, h := range []chainhash.Hash{mined, oldParent, idle, reorged, child, loser, coinbase, capSkip, childSkip} {
 				require.False(t, pool.Exists(h), "%s is not loaded", h)
 			}
 
@@ -290,6 +295,7 @@ func TestLaneWindowReloadLoadsByRows(t *testing.T) {
 			require.True(t, laneWindowLocked(t, store, capSkip), "a capped record is locked when its parents could not be read")
 			require.True(t, laneWindowLocked(t, store, reorged), "a record a reorg moved back past the cap stays locked")
 			require.True(t, laneWindowLocked(t, store, child), "a child of a capped parent is locked")
+			require.True(t, laneWindowLocked(t, store, childSkip), "a child of a capped parent is locked when its parents could not be read")
 			require.False(t, laneWindowLocked(t, store, minedParentChild))
 
 			require.Zero(t, laneWindowUnminedSince(t, store, oldParent), "a record rows call mined goes to the repair")

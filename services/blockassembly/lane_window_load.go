@@ -292,6 +292,8 @@ func (l *laneWindowLoad) judgeBatch(batch []utxo.LaneWindowRecord) ([]*utxo.Unmi
 
 			if over {
 				outcome = laneRecCappedParent
+				// The cap skips and locks it, so a Skip record goes to the cap too, as in laneRecCapped.
+				rec.Tx.Skip = false
 			}
 
 			rec.Tx.ParentOverCap = over

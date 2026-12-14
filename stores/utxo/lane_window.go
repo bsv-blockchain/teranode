@@ -25,8 +25,9 @@ type LaneWindow struct {
 	FromHeight uint32
 
 	// Wants reports, from a record's own lane position, whether the reload may load it, so the store
-	// reads what loading needs (its parents, and an external transaction's file) only for such a
-	// record. nil wants every record. It is not asked of a pagination record, a utxoset row with no
+	// decodes and returns its parents, reads an external transaction's file and, on utxoset, reads
+	// the blocks it is mined in, only for such a record. The parents stored inline with a record are
+	// fetched for every record. nil wants every record. It is not asked of a pagination record, a utxoset row with no
 	// identity row, a conflict loser or a coinbase, which no reload loads.
 	Wants func(position uint64) bool
 
