@@ -241,6 +241,19 @@ func TestLaneAuditScanForAerospikeNumbers(t *testing.T) {
 	tally, err := scan(ctx, chain, index)
 	require.NoError(t, err)
 	require.Positive(t, tally.Counts[audit.NumberInBlock], "counts %v", tally.Counts)
+
+	// The conversion numbers its manifest from the index, not the tally.
+	m, err := backfill.CreateManifest(filepath.Join(t.TempDir(), "manifest"), backfill.Header{Segment: 1, First: 2, SourceTipBlockID: 11, SourceTipHash: chainhash.Hash{11}})
+	require.NoError(t, err)
+
+	t.Cleanup(func() { _ = m.Close() })
+
+	_, err = index.Number(ctx, m, chain, backfill.MemorySeen{})
+	require.NoError(t, err)
+
+	inBlock, err := m.BlockTxIDs(0)
+	require.NoError(t, err)
+	require.Contains(t, inBlock, *tx.TxIDChainHash())
 }
 
 // The Aerospike scan reads with the store's configured read policy, and a conversion's scan numbers

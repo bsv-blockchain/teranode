@@ -393,7 +393,8 @@ func numberManifest(ctx context.Context, path string, h backfill.Header, index *
 	}
 
 	// A set that cannot close or be removed is reported, as the numbering index is, and keeps the
-	// numbering: every addition it answered was read back from it.
+	// numbering: each duplicate check read the set before adding to it, and Add refuses once a
+	// background error is stored.
 	defer func() {
 		if closeErr := seen.Close(); closeErr != nil {
 			_, _ = fmt.Fprintf(out, "could not close the set of placed transactions in %s: %v\n", work, closeErr)
