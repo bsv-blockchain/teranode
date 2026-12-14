@@ -905,6 +905,48 @@ func (s *IndexSnapshot) OffMainTaker(pos uint64) (id, height uint32, ok, judged 
 	})
 }
 
+// Takers returns every loaded block, on the main chain or off it, whose row takes the packed lane
+// position pos. It names no settled block below a floor, which keeps no row. judged is false when a
+// spilled row that might have taken pos was not in the overflow's cache.
+func (s *IndexSnapshot) Takers(pos uint64) (ids []uint32, judged bool) {
+	if !Valid(pos) {
+		return nil, true
+	}
+
+	laneNum, p := Unpack(pos)
+
+	ls := s.lanes[laneNum]
+	if ls == nil {
+		return nil, true
+	}
+
+	unread, question := false, s.over.question()
+
+	ls.covering(p, func(r *indexRow) bool {
+		if _, loaded := s.blocks[r.blockID]; loaded && s.rowTakes(r, p, question, &unread) {
+			ids = append(ids, r.blockID)
+		}
+
+		return true
+	})
+
+	return ids, !unread
+}
+
+// LoadedWithoutRows is the number of loaded blocks, on any chain, that are not folded and have no
+// rows yet. A position such a block took is not in Takers. It walks every loaded block.
+func (s *IndexSnapshot) LoadedWithoutRows() int {
+	n := 0
+
+	for _, b := range s.blocks {
+		if !b.hasRows && !b.folded {
+			n++
+		}
+	}
+
+	return n
+}
+
 // takerWhere is a loaded block that took pos and that skip does not pass over, its height, whether
 // one was found, and whether the answer is judged: false when none was found and a spilled row that
 // might have taken pos was not in the overflow's cache.

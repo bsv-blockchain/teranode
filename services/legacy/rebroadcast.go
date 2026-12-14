@@ -12,6 +12,7 @@ import (
 	"github.com/bsv-blockchain/teranode/services/legacy/netsync"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
 )
 
 const (
@@ -238,12 +239,20 @@ type rebroadcastPruneResult struct {
 //
 // A tx whose only block was later orphaned by a reorg is dropped too early.
 // Reorgs are rare enough that this is accepted.
-func lookupRebroadcasts(ctx context.Context, store utxo.Store, ivs []wire.InvVect) ([]rebroadcastLookup, error) {
+//
+// At utxostore_laneMigration lanes (byLanes) the mined write has stopped, so a
+// tx mined since the switch lists no block: it counts as mined when the main
+// chain's lane rows or floor took its own lane position. A position the lane
+// index cannot judge keeps the tx, as a failed lookup does.
+func lookupRebroadcasts(ctx context.Context, store utxo.Store, ivs []wire.InvVect, byLanes bool) ([]rebroadcastLookup, error) {
 	if store == nil || len(ivs) == 0 {
 		return nil, nil
 	}
 
 	statusFields := []fields.FieldName{fields.BlockIDs, fields.Conflicting}
+	if byLanes {
+		statusFields = append(statusFields, fields.LanePosition)
+	}
 
 	items := make([]*utxo.UnresolvedMetaData, len(ivs))
 	for i, iv := range ivs {
@@ -267,7 +276,7 @@ func lookupRebroadcasts(ctx context.Context, store utxo.Store, ivs []wire.InvVec
 				results[i].status = rebroadcastNotFound
 			}
 		case item.Data == nil:
-		case len(item.Data.BlockIDs) > 0:
+		case len(item.Data.BlockIDs) > 0, byLanes && lanereader.Current().PlaceOnMain(item.Data.LanePosition).Mined:
 			results[i].status = rebroadcastMined
 		case item.Data.Conflicting:
 			results[i].status = rebroadcastConflicting
@@ -425,7 +434,7 @@ func (s *server) startRebroadcastRetry(q *rebroadcastQueue, done chan<- rebroadc
 		ctx, cancel := context.WithTimeout(s.ctx, rebroadcastPruneTimeout)
 		defer cancel()
 
-		results, err := lookupRebroadcasts(ctx, s.utxoStore, ivs)
+		results, err := lookupRebroadcasts(ctx, s.utxoStore, ivs, s.settings != nil && s.settings.UtxoStore.LaneMigration.StopsMinedWrites())
 		done <- rebroadcastLookupDone{results: results, err: err}
 	}()
 

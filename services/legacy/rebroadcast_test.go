@@ -272,7 +272,7 @@ func TestPruneRebroadcastQueue(t *testing.T) {
 		mustAdd(t, q, iv, nil)
 	}
 
-	lookup, err := lookupRebroadcasts(ctx, store, q.ivs())
+	lookup, err := lookupRebroadcasts(ctx, store, q.ivs(), false)
 	require.NoError(t, err)
 	require.Equal(t, 6, q.len(), "the lookup must not touch the queue")
 
@@ -294,7 +294,7 @@ func TestPruneRebroadcastQueue(t *testing.T) {
 		"the lookup must record the parents retry orders by")
 
 	t.Run("nil store keeps every entry", func(t *testing.T) {
-		lookup, err := lookupRebroadcasts(ctx, nil, q.ivs())
+		lookup, err := lookupRebroadcasts(ctx, nil, q.ivs(), false)
 		require.NoError(t, err)
 		require.Zero(t, q.applyLookup(lookup))
 		require.Equal(t, 3, q.len())
@@ -468,7 +468,7 @@ func TestLookupRebroadcasts_ParentsReadFailureKeepsMinedCheck(t *testing.T) {
 		}
 	}).Return(nil)
 
-	results, err := lookupRebroadcasts(context.Background(), store, []wire.InvVect{mined, unmined})
+	results, err := lookupRebroadcasts(context.Background(), store, []wire.InvVect{mined, unmined}, false)
 	require.NoError(t, err)
 	require.Len(t, results, 2)
 

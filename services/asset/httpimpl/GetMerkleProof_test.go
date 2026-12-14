@@ -46,6 +46,14 @@ func (m *MockRepositoryForMerkleProof) GetTxMeta(ctx context.Context, hash *chai
 	return args.Get(0).(*meta.Data), args.Error(1)
 }
 
+func (m *MockRepositoryForMerkleProof) GetTxMetaPlaced(ctx context.Context, hash *chainhash.Hash) (*meta.Data, bool, error) {
+	args := m.Called(ctx, hash)
+	if args.Get(0) == nil {
+		return nil, args.Bool(1), args.Error(2)
+	}
+	return args.Get(0).(*meta.Data), args.Bool(1), args.Error(2)
+}
+
 func (m *MockRepositoryForMerkleProof) GetTransaction(ctx context.Context, hash *chainhash.Hash) ([]byte, error) {
 	args := m.Called(ctx, hash)
 	if args.Get(0) == nil {

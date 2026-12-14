@@ -524,17 +524,33 @@ func (u *Server) firstMinedOnChain(ctx context.Context, members map[chainhash.Ha
 				return nil
 			}
 
-			for _, blockID := range memberMeta.BlockIDs {
-				if blockIds[blockID] {
+			minedOnChain := false
+
+			if u.stopsMinedWrites() {
+				// At lanes the member's own lane position on the rows of blockIds answers.
+				var err error
+				if _, minedOnChain, err = u.laneMinedIn(ctx, &member, memberMeta, blockIds); err != nil {
 					mu.Lock()
-					// keep the lowest hash, so the reported member does not depend on read timing
-					if mined == nil || member.String() < mined.String() {
-						mined = &member
+					if failed == nil || member.String() < failed.String() {
+						failed, failedErr = &member, err
 					}
 					mu.Unlock()
 
-					break
+					return nil
 				}
+			}
+
+			for _, blockID := range memberMeta.BlockIDs {
+				minedOnChain = minedOnChain || blockIds[blockID]
+			}
+
+			if minedOnChain {
+				mu.Lock()
+				// keep the lowest hash, so the reported member does not depend on read timing
+				if mined == nil || member.String() < mined.String() {
+					mined = &member
+				}
+				mu.Unlock()
 			}
 
 			return nil

@@ -46,6 +46,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/retry"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 	"github.com/ordishs/gocore"
@@ -2419,7 +2420,7 @@ func (stp *SubtreeProcessor) reset(blockHeader *model.BlockHeader, moveBackBlock
 					// is dropped by that drain regardless of cascade discovery, so
 					// the per-block transient set is not needed here.
 					losingTxHashesMap, allMarkedConflicting, err := utxostore.ProcessConflicting(ctx, stp.utxoStore, block.Height, *block.Hash(), conflictingNodes, processedConflictingHashesMap,
-						utxostore.NewAncestryGuard(stp.blockchainClient.CheckBlockIsAncestorOfBlock), stp.refusalHandler(block), utxostore.WithDeferredConflictCompletion(), utxostore.WithRecoveryChainGuard(stp.currentChainGuard()), stp.confirmedLoserHandler(block),
+						AncestryGuard(stp.blockchainClient, stp.settings), stp.refusalHandler(block), utxostore.WithDeferredConflictCompletion(), utxostore.WithRecoveryChainGuard(stp.currentChainGuard()), stp.confirmedLoserHandler(block),
 						utxostore.WithConflictEvictor(stp.txMetaEvictor.Evict))
 
 					// the store now says these are conflicting; subtree validation's txmeta cache must
@@ -8321,7 +8322,7 @@ func (stp *SubtreeProcessor) processConflictingTransactions(ctx context.Context,
 
 		var allMarkedConflicting []chainhash.Hash
 		losingTxHashesMap, allMarkedConflicting, err = utxostore.ProcessConflicting(ctx, stp.utxoStore, block.Height, *block.Hash(), conflictingNodes, processedConflictingHashesMap,
-			utxostore.NewAncestryGuard(stp.blockchainClient.CheckBlockIsAncestorOfBlock), stp.refusalHandler(block), utxostore.WithDeferredConflictCompletion(), utxostore.WithRecoveryChainGuard(stp.currentChainGuard()), stp.confirmedLoserHandler(block),
+			AncestryGuard(stp.blockchainClient, stp.settings), stp.refusalHandler(block), utxostore.WithDeferredConflictCompletion(), utxostore.WithRecoveryChainGuard(stp.currentChainGuard()), stp.confirmedLoserHandler(block),
 			utxostore.WithConflictEvictor(stp.txMetaEvictor.Evict))
 
 		// the store now says these are conflicting; subtree validation's txmeta cache must
@@ -11022,6 +11023,8 @@ func (stp *SubtreeProcessor) getSubtreeAndConflictingTransactionsMap(ctx context
 }
 
 func (stp *SubtreeProcessor) getBLockIDsMap(ctx context.Context, losingTxHashesMap txmap.TxMap) (map[uint32][]chainhash.Hash, error) {
+	byLanes := stp.settings != nil && stp.settings.UtxoStore.LaneMigration.StopsMinedWrites()
+
 	// get all the blocks these transactions were mined into
 	blockIdsMap := make(map[uint32][]chainhash.Hash)
 	blockIdsMapMu := sync.Mutex{}
@@ -11032,14 +11035,32 @@ func (stp *SubtreeProcessor) getBLockIDsMap(ctx context.Context, losingTxHashesM
 		txHash := txHash
 
 		g.Go(func() error {
-			txMeta, err := stp.utxoStore.Get(gCtx, &txHash, fields.BlockIDs)
+			read := []fields.FieldName{fields.BlockIDs}
+			if byLanes {
+				read = append(read, fields.LanePosition)
+			}
+
+			txMeta, err := stp.utxoStore.Get(gCtx, &txHash, read...)
 			if err != nil {
 				return errors.NewServiceError("error getting utxos for tx %s", txHash.String())
 			}
 
+			blockIDs := txMeta.BlockIDs
+
+			if byLanes {
+				// At lanes the mined write has stopped: the blocks whose rows took the loser's own lane
+				// position, on any chain, join the ones its record still lists from before the switch.
+				taking, unjudged := lanereader.Current().BlocksTaking(txMeta.LanePosition)
+				if unjudged != "" {
+					return errors.NewServiceError("the lane index cannot list the blocks that mined conflicting tx %s (%s)", txHash.String(), unjudged)
+				}
+
+				blockIDs = unionBlockIDs(blockIDs, taking)
+			}
+
 			blockIdsMapMu.Lock()
 
-			for _, blockID := range txMeta.BlockIDs {
+			for _, blockID := range blockIDs {
 				if _, ok := blockIdsMap[blockID]; !ok {
 					blockIdsMap[blockID] = make([]chainhash.Hash, 0, 1024)
 				}
@@ -11058,6 +11079,19 @@ func (stp *SubtreeProcessor) getBLockIDsMap(ctx context.Context, losingTxHashesM
 	}
 
 	return blockIdsMap, nil
+}
+
+// unionBlockIDs is listed followed by each ID of more that listed does not hold.
+func unionBlockIDs(listed, more []uint32) []uint32 {
+	out := listed
+
+	for _, id := range more {
+		if !slices.Contains(out, id) {
+			out = append(out, id)
+		}
+	}
+
+	return out
 }
 
 // On-disk subtree layout, replicated here so reads stay independent of the
@@ -11396,7 +11430,7 @@ func (stp *SubtreeProcessor) MarkRecoveredConflicts(ctx context.Context, hashes 
 // currentChainGuard protects transactions confirmed on the current chain during conflict recovery.
 // It resolves block IDs so a forward rollback accepts the winners' own block.
 func (stp *SubtreeProcessor) currentChainGuard() utxostore.CurrentChainGuard {
-	return CurrentChainGuard(stp.blockchainClient)
+	return CurrentChainGuard(stp.blockchainClient, stp.settings)
 }
 
 // lanePositionIn returns the lane position m keeps for hash when the pool keeps positions, or 0. A
@@ -11462,10 +11496,62 @@ func (stp *SubtreeProcessor) keepsLanePositions() bool {
 	return stp.settings != nil && stp.settings.UtxoStore.LaneMigration.Stamps()
 }
 
+// AncestryGuard builds conflict resolution's ancestry guard. At utxostore_laneMigration lanes, where
+// the mined write has stopped, it also judges a loser whose record lists no block by its own lane
+// position on the applying block's chain (laneOnChain).
+func AncestryGuard(client blockchain.ClientI, tSettings *settings.Settings) utxostore.AncestryGuard {
+	guard := utxostore.NewAncestryGuard(client.CheckBlockIsAncestorOfBlock)
+	if tSettings == nil || !tSettings.UtxoStore.LaneMigration.StopsMinedWrites() {
+		return guard
+	}
+
+	return guard.WithLanes(func(ctx context.Context, pos uint64, blockHash *chainhash.Hash) (bool, error) {
+		_, mined, err := laneOnChain(ctx, *blockHash, pos)
+
+		return mined, err
+	})
+}
+
+// laneOnChain answers whether the chain ending at block hash mined lane position pos, and in which
+// block (0 for a settled block below the lane floor), from the process's lane index, loading that
+// chain first. A position the index cannot judge, and a "not mined" while a block of the chain is
+// held without rows, are errors: a guard that read either as unconfirmed could demote a mined
+// transaction.
+func laneOnChain(ctx context.Context, hash chainhash.Hash, pos uint64) (uint32, bool, error) {
+	p := lanereader.Current().PlaceOnChain(ctx, hash, pos)
+
+	switch {
+	case p.Unjudged != "":
+		return 0, false, errors.NewServiceError("the lane index cannot say whether the chain of block %s mined lane position %d (%s)", hash.String(), pos, p.Unjudged)
+	case p.Rowless:
+		return 0, false, errors.NewServiceError("a block of the chain of block %s has no lane rows yet, and may have mined lane position %d", hash.String(), pos)
+	}
+
+	return p.BlockID, p.Mined, nil
+}
+
 // CurrentChainGuard builds the guard that protects transactions confirmed on the current chain
 // during conflict recovery. It resolves block IDs so a forward rollback accepts the winners' own
-// block. A header without meta resolves to an error, so the rollback takes no exemption from it.
-func CurrentChainGuard(client blockchain.ClientI) utxostore.CurrentChainGuard {
+// block. A header without meta resolves to an error, so the rollback takes no exemption from it. At
+// utxostore_laneMigration lanes it also judges a transaction whose record lists no block by its own
+// lane position on the best chain's rows.
+func CurrentChainGuard(client blockchain.ClientI, tSettings *settings.Settings) utxostore.CurrentChainGuard {
+	guard := currentChainGuard(client)
+	if tSettings == nil || !tSettings.UtxoStore.LaneMigration.StopsMinedWrites() {
+		return guard
+	}
+
+	return guard.WithLanes(func(ctx context.Context, pos uint64) (uint32, bool, error) {
+		best, _, err := client.GetBestBlockHeader(ctx)
+		if err != nil {
+			return 0, false, err
+		}
+
+		return laneOnChain(ctx, *best.Hash(), pos)
+	})
+}
+
+func currentChainGuard(client blockchain.ClientI) utxostore.CurrentChainGuard {
 	return utxostore.NewCurrentChainGuard(client.CheckBlockIsInCurrentChain).WithBlockID(func(ctx context.Context, hash chainhash.Hash) (uint32, error) {
 		_, meta, err := client.GetBlockHeader(ctx, &hash)
 		if err != nil {

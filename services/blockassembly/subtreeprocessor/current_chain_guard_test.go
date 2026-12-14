@@ -17,7 +17,7 @@ func TestCurrentChainGuard_NilMetaIsAnError(t *testing.T) {
 	hash := chainhash.HashH([]byte("no-meta"))
 	client.On("GetBlockHeader", mock.Anything, &hash).Return((*model.BlockHeader)(nil), (*model.BlockHeaderMeta)(nil), nil)
 
-	guard := CurrentChainGuard(client)
+	guard := CurrentChainGuard(client, nil)
 	require.NotNil(t, guard)
 
 	_, err := guard.BlockID(t.Context(), hash)

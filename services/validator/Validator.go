@@ -1394,7 +1394,7 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 			// the next block-assembly start restores the LOCK STATE for all of them
 			// (the record itself is intact on every cause listed above) — so the
 			// state is counted and logged rather than answered differently.
-			if txMetaData.Locked && len(txMetaData.BlockIDs) == 0 && !txMetaData.Conflicting {
+			if v.lockedUnmined(decoupledCtx, tx.TxIDChainHash(), txMetaData) {
 				prometheusValidatorExistingTxLockedUnmined.Inc()
 
 				v.logger.Warnf("[Validate][%s] resubmit of an existing transaction that is locked and unmined; returning success, recovery is the unmined reload's unlock (cause is indistinguishable between conflict resolution and an interrupted submission)", txID)
@@ -1470,7 +1470,7 @@ func (v *Validator) validateInternalSpends(ctx context.Context, tx *bt.Tx, block
 
 					read[*spend.TxID] = struct{}{}
 
-					parent, readErr := readInputParent(decoupledCtx, v.utxoStore, spend.TxID)
+					parent, readErr := readInputParent(decoupledCtx, v.utxoStore, spend.TxID, LaneCoinbaseHeights(v.settings, v.blockchainClient))
 					if readErr != nil {
 						err = errors.NewProcessingError("[Validate][%s] failed to read parent %s of a spent output", txID, spend.TxID.String(), readErr)
 						span.RecordError(err)
@@ -2424,13 +2424,19 @@ func (v *Validator) dahEvictedParentGrace(ctx context.Context, tx *bt.Tx, txID s
 
 	minedBlockIDs := nonGenesisBlockIDs(txMetaData.BlockIDs)
 
-	if len(minedBlockIDs) == 0 || txMetaData.Conflicting || txMetaData.Locked || txMetaData.Creating {
-		return nil, nil
-	}
-
 	// A record with no inpoints is checked against the chain below instead. A record
 	// with heights that do not pair up with its block ids cannot be.
 	listsInputs := len(txMetaData.TxInpoints.ParentTxHashes) > 0
+
+	// At utxostore_laneMigration lanes the mined write has stopped, so a record mined since the
+	// switch lists no block: one that lists its inputs is judged by its own lane position on the main
+	// chain's rows instead. A record with no inpoints, a snapshot import, is judged by its block list
+	// as before.
+	byLanes := listsInputs && v.stopsMinedWrites()
+
+	if (len(minedBlockIDs) == 0 && !byLanes) || txMetaData.Conflicting || txMetaData.Locked || txMetaData.Creating {
+		return nil, nil
+	}
 
 	if listsInputs && !recordSpendsTxInputs(txMetaData, tx) {
 		return nil, nil
@@ -2440,7 +2446,7 @@ func (v *Validator) dahEvictedParentGrace(ctx context.Context, tx *bt.Tx, txID s
 		return nil, nil
 	}
 
-	onCurrentChain, chainErr := v.blockchainClient.CheckBlockIsInCurrentChain(ctx, minedBlockIDs)
+	onCurrentChain, chainErr := v.graceOnCurrentChain(ctx, tx.TxIDChainHash(), txMetaData, minedBlockIDs, byLanes)
 	if chainErr != nil {
 		if ctx.Err() != nil {
 			return nil, nil
@@ -2476,6 +2482,63 @@ func (v *Validator) dahEvictedParentGrace(ctx context.Context, tx *bt.Tx, txID s
 	v.logger.Debugf("[Validate][%s] all parents absent, tx mined on current chain and not conflicting/locked/creating, assuming blessed (BlockIDs=%v)", txID, txMetaData.BlockIDs)
 
 	return txMetaData, nil
+}
+
+// graceOnCurrentChain reports whether the grace's record is mined on the current chain: by its block
+// list, or byLanes by its own lane position on the main chain's rows. A position the lane index
+// cannot judge, or a main-chain block still without rows that may hold it, is an error, so the grace
+// is retried rather than denied.
+func (v *Validator) graceOnCurrentChain(ctx context.Context, hash *chainhash.Hash, record *meta.Data, minedBlockIDs []uint32, byLanes bool) (bool, error) {
+	if !byLanes {
+		return v.blockchainClient.CheckBlockIsInCurrentChain(ctx, minedBlockIDs)
+	}
+
+	p, err := v.lanePlacement(ctx, hash, record)
+
+	switch {
+	case err != nil:
+		return false, err
+	case p.Unjudged != "":
+		return false, errors.NewServiceUnavailableError("the lane index cannot say whether %s is mined (%s)", hash, p.Unjudged)
+	case p.Rowless:
+		return false, errors.NewServiceUnavailableError("a main-chain block whose rows are not in yet may hold %s", hash)
+	}
+
+	return p.Mined, nil
+}
+
+// lanePlacement is where the main chain mined the stored record of hash, by its own lane position
+// (lanereader.Reader.PlaceOnMain), read from the store when record does not carry it.
+func (v *Validator) lanePlacement(ctx context.Context, hash *chainhash.Hash, record *meta.Data) (lanereader.Placement, error) {
+	pos := record.LanePosition
+	if pos == 0 {
+		stored, err := v.utxoStore.Get(ctx, hash, fields.LanePosition)
+		if err != nil {
+			return lanereader.Placement{}, err
+		}
+
+		pos = stored.LanePosition
+	}
+
+	return lanereader.Current().PlaceOnMain(pos), nil
+}
+
+// lockedUnmined reports whether the stored record of hash is locked, not conflicting, and not mined:
+// by its block list, or at lanes by its own lane position on the main chain's rows, since the mined
+// write has stopped there. A record the lane index cannot judge, or a read that fails, counts as
+// unmined, the answer that leads its callers to recovery.
+func (v *Validator) lockedUnmined(ctx context.Context, hash *chainhash.Hash, record *meta.Data) bool {
+	if !record.Locked || record.Conflicting {
+		return false
+	}
+
+	if !v.stopsMinedWrites() {
+		return len(record.BlockIDs) == 0
+	}
+
+	p, err := v.lanePlacement(ctx, hash, record)
+
+	return err != nil || !p.Mined
 }
 
 // recordSpendsTxInputs reports whether the stored record lists exactly the
@@ -2603,6 +2666,9 @@ func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID st
 		// transaction with an input this resolution finds invalid gets that verdict whatever its
 		// input order.
 		laneRefusal error
+		// laneUnjudged is the first parent whose height the lane index could not give, at lanes. Like
+		// laneRefusal it is returned only once every input has resolved without a verdict.
+		laneUnjudged error
 	)
 
 	for inputIdx, input := range tx.Inputs {
@@ -2662,6 +2728,15 @@ func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID st
 			return nil, false, errors.NewProcessingError("[Validate][%s] store gave no answer for parent transaction %s", txID, parentTxHash)
 		}
 
+		if v.stopsMinedWrites() {
+			height, err := v.laneParentHeight(txID, parentTxHash, answer)
+			if err != nil && laneUnjudged == nil {
+				laneUnjudged = err
+			}
+
+			utxoHeights[inputIdx] = height
+		}
+
 		input.PreviousTxSatoshis = answer.Satoshis
 		input.PreviousTxScript = answer.LockingScript
 
@@ -2680,7 +2755,55 @@ func (v *Validator) resolveParentOutputs(ctx context.Context, tx *bt.Tx, txID st
 		}
 	}
 
+	if laneUnjudged != nil && laneRefusal == nil {
+		return nil, false, laneUnjudged
+	}
+
 	return finishParentLanes(utxoHeights, laneRefusal)
+}
+
+// stopsMinedWrites reports whether this node runs at utxostore_laneMigration lanes, where the mined
+// write has stopped: a record mined since the switch lists no block, and the lane rows answer where it
+// was mined.
+func (v *Validator) stopsMinedWrites() bool {
+	return v.settings != nil && v.settings.UtxoStore.LaneMigration.StopsMinedWrites()
+}
+
+// laneParentHeight is a parent's height at lanes, from the main chain's lane rows by the parent's own
+// lane position. A row gives its block's height. A floor answer, mined at least the settle depth deep,
+// gives the record's lowest height when it has one (mined before the switch), else the index's anchor
+// height: past the last era start (Chronicle) every height from the switch to the anchor selects the
+// same script-era flags, so the stand-in is exact for them, and BIP68 runs only below Genesis, where
+// a floor answer with no recorded height is an error rather than a guess. Not mined, a main-chain block
+// still without rows included, is the unconfirmed sentinel, as today before a block's mined write
+// lands. A position the index cannot judge is an error, never "not mined". A coinbase outside the
+// coinbase lane, created before lanes with its block in its record, keeps the record's answer.
+func (v *Validator) laneParentHeight(txID string, parent chainhash.Hash, answer utxo.ParentOutput) (uint32, error) {
+	recorded := unconfirmedParentHeight
+	if answer.Status == utxo.ParentOutputMined {
+		recorded = answer.Height
+	}
+
+	if lanereader.UnjudgedCoinbase(answer.IsCoinbase, answer.LanePosition) {
+		return recorded, nil
+	}
+
+	p := lanereader.Current().PlaceOnMain(answer.LanePosition)
+
+	switch {
+	case p.Unjudged != "":
+		return recorded, errors.NewProcessingError("[Validate][%s] the lane index cannot say whether parent transaction %s is mined (%s)", txID, parent, p.Unjudged)
+	case !p.Mined:
+		return unconfirmedParentHeight, nil
+	case !p.Settled:
+		return p.Height, nil
+	case recorded != unconfirmedParentHeight:
+		return recorded, nil
+	case p.AnchorHeight < v.settings.ChainCfgParams.GenesisActivationHeight:
+		return recorded, errors.NewProcessingError("[Validate][%s] parent transaction %s is mined below the lane floor at %d, before Genesis, where its exact height is needed and no record holds it", txID, parent, p.AnchorHeight)
+	}
+
+	return p.AnchorHeight, nil
 }
 
 // finishParentLanes ends a parent resolution in which no input gave a verdict: with the strict lane
@@ -4657,7 +4780,7 @@ func (v *Validator) knownTxResubmission(ctx context.Context, tx *bt.Tx, spends [
 
 	v.logger.Debugf("[Validate][%s] inputs already spent by this same transaction, which the store holds; treating it as a resubmission", tx.TxIDChainHash())
 
-	if existing.Locked && len(existing.BlockIDs) == 0 {
+	if v.lockedUnmined(ctx, tx.TxIDChainHash(), existing) {
 		prometheusValidatorExistingTxLockedUnmined.Inc()
 
 		v.logger.Warnf("[Validate][%s] resubmit of an existing transaction that is locked and unmined; returning success, recovery is the unmined reload's unlock", tx.TxIDChainHash())
