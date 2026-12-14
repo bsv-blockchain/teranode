@@ -42,7 +42,8 @@ var probeLaneRecordPosition = lane.Pack(201, 1)
 //
 // At utxostore_laneMigration lanes the same spend also carries lanesDAH, with a block height
 // retention of 1, and the probe reads back whether the fully spent, unmined record got a
-// deleteAtHeight (lanesDAHProven, reportLanesDAH). Its answer is only logged.
+// deleteAtHeight (lanesDAHProven, reportLanesDAH). Its answer is only logged, and holds only for the
+// server that owns the probe key; a probe that could not finish says nothing about that server.
 //
 // Like probeConflictingIndex, the probe record is no transaction anything else reads: it carries no
 // txID, unminedSince or createdAt bin, so block assembly's unmined iterator and the pruner's
