@@ -4829,8 +4829,14 @@ func TestLaneParentHeightAndLockedUnmined(t *testing.T) {
 		})
 	}
 
-	// Validations against one candidate share one lane judge while the index snapshot holds.
+	// Validations against one candidate share one lane judge while the index snapshot holds, unless
+	// its load failed: that judge is dropped, so the next validation tries the load again.
 	require.Same(t, v.laneJudge(context.Background(), forkTip), v.laneJudge(context.Background(), forkTip))
+
+	failed := v.laneJudge(context.Background(), unloadedTip)
+	_, err := v.laneParentHeight(context.Background(), "tx", parent, unmined(lanetest.RowPos), &unloadedTip)
+	require.ErrorIs(t, err, errors.ErrProcessing)
+	require.NotSame(t, failed, v.laneJudge(context.Background(), unloadedTip))
 
 	// The resolution itself takes those heights at lanes, and the record's at off.
 	txs := transactions.CreateTestTransactionChainWithCount(t, 3)

@@ -139,6 +139,15 @@ type ParentJudge struct {
 	rowless int
 }
 
+// LoadFailed reports whether the judge could not load its chain's view, loading it first if it has
+// not tried. The failure is kept for the judge's life, so a caller that shares a judge replaces a
+// failed one to try the load again.
+func (j *ParentJudge) LoadFailed() bool {
+	j.load()
+
+	return j.view == nil
+}
+
 // Parent is the block hash whose chain the judge holds.
 func (j *ParentJudge) Parent() chainhash.Hash { return j.parent }
 

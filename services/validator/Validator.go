@@ -2819,7 +2819,10 @@ func (v *Validator) laneParentHeight(ctx context.Context, txID string, parent ch
 
 	var p lanereader.Placement
 	if candidate != nil {
-		p = v.laneJudge(ctx, *candidate).Place(answer.LanePosition)
+		judge := v.laneJudge(ctx, *candidate)
+		if p = judge.Place(answer.LanePosition); judge.LoadFailed() {
+			v.dropLaneJudge(*candidate, judge)
+		}
 	} else {
 		p = lanereader.Current().PlaceOnMain(answer.LanePosition)
 	}
@@ -2840,12 +2843,24 @@ func (v *Validator) laneParentHeight(ctx context.Context, txID string, parent ch
 	return p.AnchorHeight, nil
 }
 
+// dropLaneJudge forgets judge, whose load failed, so the next validation against candidate builds a
+// new one and tries the load again rather than repeat the failure while the snapshot holds.
+func (v *Validator) dropLaneJudge(candidate chainhash.Hash, judge *lanereader.ParentJudge) {
+	v.laneJudgesMu.Lock()
+	defer v.laneJudgesMu.Unlock()
+
+	if v.laneJudges[candidate] == judge {
+		delete(v.laneJudges, candidate)
+	}
+}
+
 // maxLaneJudges bounds the candidate chains laneJudge keeps for one lane index snapshot.
 const maxLaneJudges = 16
 
 // laneJudge is the lane judge of the chain ending at candidate, shared by every validation against
 // that candidate while the lane index snapshot stays the same: loading a chain's view walks every
-// block the index holds, too costly once per transaction. A new snapshot starts the set again.
+// block the index holds, too costly once per transaction. A new snapshot starts the set again, and a
+// judge whose load failed is dropped (dropLaneJudge).
 func (v *Validator) laneJudge(ctx context.Context, candidate chainhash.Hash) *lanereader.ParentJudge {
 	r := lanereader.Current()
 	snap := r.Snapshot()
