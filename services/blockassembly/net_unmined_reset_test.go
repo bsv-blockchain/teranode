@@ -167,19 +167,16 @@ func TestMarkNetUnminedMoveBackTxs_AFailedMarkFailsTheReset(t *testing.T) {
 // A reset marks the net unmined at every step: at utxostore_laneMigration lanes the store's mark
 // off the chain still removes the markOwed stamp of a creating record.
 func TestMarkNetUnminedMoveBackTxs_MarksAtEveryStep(t *testing.T) {
-	for _, tc := range []struct {
-		step settings.LaneMigration
-		want int
-	}{{settings.LaneMigrationOff, 3}, {settings.LaneMigrationShadow, 3}, {settings.LaneMigrationLanes, 3}} {
-		t.Run(string(tc.step), func(t *testing.T) {
+	for _, step := range []settings.LaneMigration{settings.LaneMigrationOff, settings.LaneMigrationShadow, settings.LaneMigrationLanes} {
+		t.Run(string(step), func(t *testing.T) {
 			ba, store, items := markerWithStore(t)
-			ba.settings.UtxoStore.LaneMigration = tc.step
+			ba.settings.UtxoStore.LaneMigration = step
 
 			txs := hashesNamed("l0", "l1", "l2")
 			back := &model.Block{Subtrees: []*chainhash.Hash{seedSubtreeWithTxs(t, items, txs...)}}
 
 			require.NoError(t, ba.markNetUnminedMoveBackTxs(t.Context(), []blockWithMeta{{block: back, meta: validBlockMeta()}}, nil))
-			require.Len(t, store.marked(), tc.want)
+			require.Len(t, store.marked(), len(txs))
 		})
 	}
 }
