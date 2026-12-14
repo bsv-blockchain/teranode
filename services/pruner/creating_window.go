@@ -1,0 +1,450 @@
+package pruner
+
+import (
+	"context"
+	"encoding/binary"
+	"slices"
+	"strings"
+
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+)
+
+// THE CREATING SWEEP AT LANES. At utxostore_laneMigration=lanes nothing clears unminedSince, so the
+// sweep's query over the whole range [1, tip-minAge) would read every record created since the switch,
+// about 0.8 million more a day on mainnet, to find a few creating ones. At lanes the sweep reads three
+// things instead, all on its own read side: no index, bin or write is added to the transaction path.
+//
+//   - The window: the heights since the last pass's top, less pruner_creatingTxSweepWindowMargin, up to
+//     tip-minAge. Take a pass at 981,440 whose last pass topped at 981,437 (exclusive): it reads
+//     981,434 to 981,437. A skipped notification stretch is read once by the next pass, and a reorg
+//     reaches back to the height the chains forked at. The window has no page limit.
+//   - The list: every creating record the window or the band found, kept in memory by hash. A pass
+//     takes what it found first, then listed records in turn, up to pruner_creatingTxSweepMaxPerPass,
+//     reads the listed ones it takes by key, and drops those gone or no longer creating. A hold keeps
+//     the creating state, so it stays listed until it expires and the sweep deletes it.
+//   - The band: a slice of the heights between the band's start and the window, walked upward and
+//     wrapping, sized so a cycle takes pruner_creatingTxSweepBandCycleBlocks passes, capped at
+//     pruner_creatingTxSweepBandMaxHeights. The start is the first window's lower edge at lanes,
+//     recorded once in the blockchain service's state store, so it survives a restart.
+//
+// A start loses the window's top and the list. The first pass then reads
+// pruner_creatingTxSweepStartLookBack heights, and the band finds anything older within its cycle.
+// Off and shadow keep today's query: there the mined write clears unminedSince, so the range holds
+// only the unmined pool.
+
+// creatingSweepBandStartKey names the state entry that records the band's start height.
+const creatingSweepBandStartKey = "PrunerCreatingSweepBandStart"
+
+// Defaults of the lanes window settings whose 0 means "use the default".
+const (
+	defaultCreatingListLimit      = 200000
+	defaultCreatingBandCycle      = 144
+	defaultCreatingBandMaxHeights = 18
+
+	// creatingForkSearchDepth bounds how far back a reorg's fork is looked for. A deeper fork reaches
+	// back that far, and the band finds the rest.
+	creatingForkSearchDepth = 1000
+)
+
+// creatingWindow is the sweep's state at lanes. The sweep runs on the pruner processor's goroutine
+// only, so it needs no lock.
+type creatingWindow struct {
+	// started says a pass has run since the start; nextFrom is the lower edge of the next window.
+	started  bool
+	nextFrom uint32
+
+	// tipHeight and tipHash name the main-chain block at the last pass's height, to see a reorg.
+	tipHeight uint32
+	tipHash   chainhash.Hash
+
+	list map[chainhash.Hash]uint64 // hash -> turn; lower turns are taken first
+	turn uint64
+
+	bandStart uint32 // 0 until read or recorded
+	bandNext  uint32
+}
+
+// lanesCreatingWindow reports whether the sweep reads the window, the list and the band.
+func (s *Server) lanesCreatingWindow() bool {
+	return s.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes
+}
+
+// staleCreatingTxs returns the hashes of the creating records this pass heals, at most maxPerPass.
+// At off and shadow it is today's query over [1, blockHeight-minAge).
+func (s *Server) staleCreatingTxs(ctx context.Context, blockHeight, minAge uint32, maxPerPass int) ([]chainhash.Hash, error) {
+	if !s.lanesCreatingWindow() {
+		return s.utxoStore.QueryStaleCreatingTxs(ctx, blockHeight-minAge, maxPerPass)
+	}
+
+	return s.lanesCreatingTxs(ctx, blockHeight, blockHeight-minAge, maxPerPass), nil
+}
+
+// lanesCreatingTxs reads the window and the band, lists what they found, and returns the records the
+// pass heals: those found first, then listed ones in turn. A failed read is logged and the pass heals
+// what it has; a window that failed is read again from the same edge by the next pass.
+func (s *Server) lanesCreatingTxs(ctx context.Context, blockHeight, top uint32, maxPerPass int) []chainhash.Hash {
+	w := &s.creatingWin
+	p := s.settings.Pruner
+
+	if w.list == nil {
+		w.list = make(map[chainhash.Hash]uint64)
+	}
+
+	from := w.nextFrom
+	if !w.started {
+		from = saturatingSub(top, p.CreatingTxSweepStartLookBack)
+	}
+
+	if fork, reorged := s.creatingReorgFork(ctx, blockHeight); reorged && fork < from {
+		s.logger.Infof("[pruner][creating-sweep][%d] the chain forked at %d since the last pass, the window reaches back to it", blockHeight, fork)
+		from = fork
+	}
+
+	from = max(from, 1)
+
+	var (
+		found      []utxo.CreatingTx
+		windowRead bool
+	)
+
+	if from < top {
+		window, err := s.utxoStore.QueryCreatingTxsInRange(ctx, from, top)
+		if err != nil {
+			s.logger.Errorf("[pruner][creating-sweep][%d] reading the window [%d, %d) failed, the next pass reads it again: %v", blockHeight, from, top, err)
+		} else {
+			found, windowRead = window, true
+		}
+	} else {
+		windowRead = true
+	}
+
+	windowCount := len(found)
+
+	found = append(found, s.readCreatingBand(ctx, blockHeight, min(from, top))...)
+
+	fresh, unlistedFloor := s.listCreating(found, windowCount)
+
+	w.started = true
+	if windowRead {
+		w.nextFrom = saturatingSub(top, p.CreatingTxSweepWindowMargin)
+		if unlistedFloor != 0 && unlistedFloor < w.nextFrom {
+			w.nextFrom = unlistedFloor
+		}
+	} else {
+		w.nextFrom = from
+	}
+
+	taken := s.takeListed(ctx, blockHeight, fresh, maxPerPass)
+
+	prunerCreatingSweepListed.Set(float64(len(w.list)))
+
+	s.logger.Debugf("[pruner][creating-sweep][%d] window [%d, %d) found %d, band found %d, %d listed, taking %d", blockHeight, from, top, windowCount, len(found)-windowCount, len(w.list), len(taken))
+
+	return taken
+}
+
+// listCreating puts the records found on the list and returns those not listed before, in the order
+// found. A window record that does not fit the list is still returned, so the pass may heal it, and
+// unlistedFloor is the lowest height of such a record, so the next window starts no higher. The first
+// windowCount records of found came from the window; a band record that does not fit is found again
+// by a later cycle.
+func (s *Server) listCreating(found []utxo.CreatingTx, windowCount int) (fresh []chainhash.Hash, unlistedFloor uint32) {
+	w := &s.creatingWin
+
+	limit := int(s.settings.Pruner.CreatingTxSweepListLimit)
+	if limit == 0 {
+		limit = defaultCreatingListLimit
+	}
+
+	seen := make(map[chainhash.Hash]struct{}, len(found))
+
+	for i, rec := range found {
+		if _, dup := seen[rec.Hash]; dup {
+			continue
+		}
+
+		seen[rec.Hash] = struct{}{}
+
+		if _, listed := w.list[rec.Hash]; listed {
+			continue
+		}
+
+		fresh = append(fresh, rec.Hash)
+
+		if len(w.list) >= limit {
+			if i < windowCount && rec.UnminedSince != 0 && (unlistedFloor == 0 || rec.UnminedSince < unlistedFloor) {
+				unlistedFloor = rec.UnminedSince
+			}
+
+			continue
+		}
+
+		w.list[rec.Hash] = w.turn
+		w.turn++
+	}
+
+	if unlistedFloor != 0 {
+		s.logger.Warnf("[pruner][creating-sweep] the list holds %d records, its limit, so a record the window found from height %d on is not listed and the next window reads it again", limit, unlistedFloor)
+	}
+
+	return fresh, unlistedFloor
+}
+
+// takeListed returns what the pass heals: the fresh records first, then listed records in turn order,
+// up to maxPerPass. It reads each listed record it takes by key and drops it from the list when it is
+// gone or no longer creating; a record whose read failed is taken and kept. Every listed record taken
+// goes to the back of the turn order, so a record that stays stuck does not hold back the others.
+func (s *Server) takeListed(ctx context.Context, blockHeight uint32, fresh []chainhash.Hash, maxPerPass int) []chainhash.Hash {
+	w := &s.creatingWin
+
+	taken := fresh
+	if len(taken) > maxPerPass {
+		taken = taken[:maxPerPass]
+	}
+
+	room := maxPerPass - len(taken)
+	if room <= 0 || len(w.list) == 0 {
+		return taken
+	}
+
+	freshSet := make(map[chainhash.Hash]struct{}, len(fresh))
+	for _, h := range fresh {
+		freshSet[h] = struct{}{}
+	}
+
+	type turnOf struct {
+		hash chainhash.Hash
+		turn uint64
+	}
+
+	queue := make([]turnOf, 0, len(w.list))
+
+	for h, t := range w.list {
+		if _, isFresh := freshSet[h]; !isFresh {
+			queue = append(queue, turnOf{hash: h, turn: t})
+		}
+	}
+
+	slices.SortFunc(queue, func(a, b turnOf) int {
+		switch {
+		case a.turn < b.turn:
+			return -1
+		case a.turn > b.turn:
+			return 1
+		default:
+			return 0
+		}
+	})
+
+	if len(queue) > room {
+		queue = queue[:room]
+	}
+
+	if len(queue) == 0 {
+		return taken
+	}
+
+	reads := make([]*utxo.UnresolvedMetaData, len(queue))
+	for i, q := range queue {
+		reads[i] = &utxo.UnresolvedMetaData{Hash: q.hash, Idx: i, Fields: []fields.FieldName{fields.Creating}}
+	}
+
+	batchErr := s.utxoStore.BatchDecorate(ctx, reads, fields.Creating)
+	if batchErr != nil {
+		s.logger.Warnf("[pruner][creating-sweep][%d] reading %d listed records failed, they are taken as they are: %v", blockHeight, len(reads), batchErr)
+	}
+
+	out := slices.Clone(taken)
+
+	for _, r := range reads {
+		if batchErr == nil {
+			switch {
+			case r.Err != nil && errors.Is(r.Err, errors.ErrTxNotFound):
+				delete(w.list, r.Hash)
+				continue
+			case r.Err == nil && r.Data != nil && !r.Data.Creating && !r.Data.Hold:
+				delete(w.list, r.Hash)
+				continue
+			}
+		}
+
+		w.list[r.Hash] = w.turn
+		w.turn++
+
+		out = append(out, r.Hash)
+	}
+
+	return out
+}
+
+// readCreatingBand reads the band's slice below the window's lower edge below, and moves the band on.
+func (s *Server) readCreatingBand(ctx context.Context, blockHeight, below uint32) []utxo.CreatingTx {
+	w := &s.creatingWin
+
+	start, ok := s.creatingBandStart(ctx, blockHeight, below)
+	if !ok || start >= below {
+		return nil
+	}
+
+	cycle := s.settings.Pruner.CreatingTxSweepBandCycleBlocks
+	if cycle == 0 {
+		cycle = defaultCreatingBandCycle
+	}
+
+	maxHeights := s.settings.Pruner.CreatingTxSweepBandMaxHeights
+	if maxHeights == 0 {
+		maxHeights = defaultCreatingBandMaxHeights
+	}
+
+	span := below - start
+	slice := min(max((span+cycle-1)/cycle, 1), maxHeights)
+
+	if w.bandNext < start || w.bandNext >= below {
+		w.bandNext = start
+	}
+
+	end := w.bandNext + min(slice, below-w.bandNext)
+
+	band, err := s.utxoStore.QueryCreatingTxsInRange(ctx, w.bandNext, end)
+	if err != nil {
+		s.logger.Errorf("[pruner][creating-sweep][%d] reading the band [%d, %d) failed, the next pass reads it again: %v", blockHeight, w.bandNext, end, err)
+
+		return nil
+	}
+
+	w.bandNext = end
+
+	return band
+}
+
+// creatingBandStart returns the band's start height: the first window lower edge at lanes, recorded
+// once in the blockchain service's state store. It reads the record once per process and writes it
+// when there is none, with firstFrom, this pass's window lower edge. A read or write that fails leaves
+// the band out of this pass. With no blockchain client it keeps the height in memory only.
+func (s *Server) creatingBandStart(ctx context.Context, blockHeight, firstFrom uint32) (uint32, bool) {
+	w := &s.creatingWin
+	if w.bandStart != 0 {
+		return w.bandStart, true
+	}
+
+	firstFrom = max(firstFrom, 1)
+
+	if s.blockchainClient == nil {
+		w.bandStart = firstFrom
+
+		return w.bandStart, true
+	}
+
+	data, err := s.blockchainClient.GetState(ctx, creatingSweepBandStartKey)
+
+	switch {
+	case err == nil && len(data) == 4 && binary.LittleEndian.Uint32(data) != 0:
+		w.bandStart = binary.LittleEndian.Uint32(data)
+
+		return w.bandStart, true
+	case err != nil && !isNoStateEntry(err):
+		s.logger.Warnf("[pruner][creating-sweep][%d] reading the band's start height failed, the band is left out of this pass: %v", blockHeight, err)
+
+		return 0, false
+	case err == nil:
+		s.logger.Errorf("[pruner][creating-sweep][%d] the recorded band start height holds %d bytes, not a height; the band is left out until it is repaired", blockHeight, len(data))
+
+		return 0, false
+	}
+
+	var buf [4]byte
+
+	binary.LittleEndian.PutUint32(buf[:], firstFrom)
+
+	if err = s.blockchainClient.SetState(ctx, creatingSweepBandStartKey, buf[:]); err != nil {
+		s.logger.Warnf("[pruner][creating-sweep][%d] recording the band's start height %d failed, the band is left out of this pass: %v", blockHeight, firstFrom, err)
+
+		return 0, false
+	}
+
+	s.logger.Infof("[pruner][creating-sweep][%d] recorded the band's start height %d, the first height the sweep read at lanes", blockHeight, firstFrom)
+
+	w.bandStart = firstFrom
+
+	return w.bandStart, true
+}
+
+// isNoStateEntry reports whether a state read failed only because the key holds nothing. The SQL
+// store answers a missing key with sql.ErrNoRows, which reaches a gRPC client as its text.
+func isNoStateEntry(err error) bool {
+	return errors.Is(err, errors.ErrNotFound) || strings.Contains(err.Error(), "no rows in result set")
+}
+
+// creatingReorgFork reports the height the main chain forked from the block the last pass saw at its
+// height, when the chain has moved off it, and records the main-chain block at blockHeight for the
+// next pass. With no blockchain client, or when a read fails, it reports no reorg: the band still
+// finds what the window misses.
+func (s *Server) creatingReorgFork(ctx context.Context, blockHeight uint32) (uint32, bool) {
+	w := &s.creatingWin
+
+	if s.blockchainClient == nil {
+		return 0, false
+	}
+
+	prevHeight, prevHash := w.tipHeight, w.tipHash
+
+	w.tipHeight, w.tipHash = 0, chainhash.Hash{}
+
+	if headers, _, err := s.blockchainClient.GetBlockHeadersByHeight(ctx, blockHeight, blockHeight); err == nil && len(headers) == 1 {
+		w.tipHeight, w.tipHash = blockHeight, *headers[0].Hash()
+	}
+
+	if prevHeight == 0 {
+		return 0, false
+	}
+
+	now, _, err := s.blockchainClient.GetBlockHeadersByHeight(ctx, prevHeight, prevHeight)
+	if err != nil || len(now) != 1 || *now[0].Hash() == prevHash {
+		return 0, false
+	}
+
+	depth := min(uint64(prevHeight), creatingForkSearchDepth)
+	lowest := prevHeight - uint32(depth) + 1 //nolint:gosec // depth is at most prevHeight
+
+	old, oldMetas, err := s.blockchainClient.GetBlockHeaders(ctx, &prevHash, depth)
+	if err != nil || len(old) != len(oldMetas) {
+		s.logger.Warnf("[pruner][creating-sweep][%d] the chain moved off block %s at height %d, and reading its ancestors failed, the window reaches back %d heights: %v", blockHeight, prevHash, prevHeight, depth, err)
+
+		return lowest, true
+	}
+
+	main, mainMetas, err := s.blockchainClient.GetBlockHeadersByHeight(ctx, lowest, prevHeight)
+	if err != nil || len(main) != len(mainMetas) {
+		s.logger.Warnf("[pruner][creating-sweep][%d] the chain moved off block %s at height %d, and reading the main chain below it failed, the window reaches back %d heights: %v", blockHeight, prevHash, prevHeight, depth, err)
+
+		return lowest, true
+	}
+
+	onMain := make(map[uint32]chainhash.Hash, len(main))
+	for i, h := range main {
+		onMain[mainMetas[i].Height] = *h.Hash()
+	}
+
+	for i, h := range old {
+		if hash, ok := onMain[oldMetas[i].Height]; ok && hash == *h.Hash() {
+			return oldMetas[i].Height, true
+		}
+	}
+
+	s.logger.Warnf("[pruner][creating-sweep][%d] the chain moved off block %s at height %d and forked more than %d heights below it, the window reaches back that far", blockHeight, prevHash, prevHeight, depth)
+
+	return lowest, true
+}
+
+// saturatingSub returns a-b, or 0 when b is larger.
+func saturatingSub(a, b uint32) uint32 {
+	if b >= a {
+		return 0
+	}
+
+	return a - b
+}

@@ -5,6 +5,7 @@ import (
 
 	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
 )
 
 // SupportsCreateFirst reports false: the Pebble store ignores CreateOptions.Creating,
@@ -20,6 +21,11 @@ func (s *Store) FinalizeTransaction(ctx context.Context, tx *bt.Tx, attempt, lea
 
 // QueryStaleCreatingTxs returns nothing: records are never created in a tentative state.
 func (s *Store) QueryStaleCreatingTxs(ctx context.Context, unminedSinceBefore uint32, limit int) ([]chainhash.Hash, error) {
+	return nil, nil
+}
+
+// QueryCreatingTxsInRange returns nothing: records are never created in a tentative state.
+func (s *Store) QueryCreatingTxsInRange(ctx context.Context, from, before uint32) ([]utxo.CreatingTx, error) {
 	return nil, nil
 }
 

@@ -132,6 +132,7 @@ var methodErrors = map[string]map[string]bool{
 	"PreserveTransactions":                 {StoreUTXO: true},
 	"PreviousOutputsDecorate":              {StoreUTXO: true},
 	"ProcessExpiredPreservations":          {StoreUTXO: true},
+	"QueryCreatingTxsInRange":              {StoreUTXO: true},
 	"QueryOldUnminedTransactions":          {StoreUTXO: true},
 	"QueryStaleCreatingTxs":                {StoreUTXO: true},
 	"ReAssignUTXO":                         {StoreUTXO: true},

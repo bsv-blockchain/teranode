@@ -1561,6 +1561,11 @@ func (t *TxMetaCache) QueryStaleCreatingTxs(ctx context.Context, unminedSinceBef
 	return t.utxoStore.QueryStaleCreatingTxs(ctx, unminedSinceBefore, limit)
 }
 
+// QueryCreatingTxsInRange delegates to the wrapped store.
+func (t *TxMetaCache) QueryCreatingTxsInRange(ctx context.Context, from, before uint32) ([]utxo.CreatingTx, error) {
+	return t.utxoStore.QueryCreatingTxsInRange(ctx, from, before)
+}
+
 // Close delegates to the wrapped UTXO store so its in-flight batched writes
 // are drained on shutdown. The cache itself holds only in-memory state; no
 // extra teardown is required here beyond letting it be garbage-collected

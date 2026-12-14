@@ -1,0 +1,462 @@
+package pruner
+
+import (
+	"cmp"
+	"context"
+	"fmt"
+	"slices"
+	"testing"
+
+	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/bscript"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/model"
+	"github.com/bsv-blockchain/teranode/settings"
+	"github.com/bsv-blockchain/teranode/stores/utxo"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
+	"github.com/bsv-blockchain/teranode/stores/utxo/nullstore"
+	"github.com/stretchr/testify/require"
+)
+
+// windowStore files creating records at unminedSince heights for the lanes window, on top of the
+// sweep's fake store, and records every range read.
+type windowStore struct {
+	*fakeSweepStore
+
+	filed      map[chainhash.Hash]uint32
+	ranges     [][2]uint32
+	batchReads int
+	// rangeErrs is popped once per range read; a nil entry or an empty list reads.
+	rangeErrs []error
+}
+
+func newWindowStore(t *testing.T) *windowStore {
+	t.Helper()
+
+	ns, err := nullstore.NewNullStore()
+	require.NoError(t, err)
+
+	return &windowStore{
+		fakeSweepStore: &fakeSweepStore{NullStore: ns, getResp: map[chainhash.Hash]*meta.Data{}},
+		filed:          map[chainhash.Hash]uint32{},
+	}
+}
+
+// file adds a creating record at height whose re-spend fails on a locked parent, so no pass heals it.
+func (w *windowStore) file(height uint32, vout uint32) chainhash.Hash {
+	tx := oneOutputTx(vout)
+	hash := *tx.TxIDChainHash()
+
+	w.filed[hash] = height
+	w.getResp[hash] = &meta.Data{Tx: tx, Creating: true, Attempt: sweepToken, UnminedSince: height}
+	w.spendErr = errors.NewTxLockedError("parent locked")
+
+	return hash
+}
+
+func (w *windowStore) QueryCreatingTxsInRange(_ context.Context, from, before uint32) ([]utxo.CreatingTx, error) {
+	w.ranges = append(w.ranges, [2]uint32{from, before})
+
+	if len(w.rangeErrs) > 0 {
+		err := w.rangeErrs[0]
+		w.rangeErrs = w.rangeErrs[1:]
+
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	var found []utxo.CreatingTx
+
+	for hash, height := range w.filed {
+		md, ok := w.getResp[hash]
+		if ok && (md.Creating || md.Hold) && height >= max(from, 1) && height < before {
+			found = append(found, utxo.CreatingTx{Hash: hash, UnminedSince: height})
+		}
+	}
+
+	slices.SortFunc(found, func(a, b utxo.CreatingTx) int { return cmp.Compare(a.UnminedSince, b.UnminedSince) })
+
+	return found, nil
+}
+
+func (w *windowStore) BatchDecorate(_ context.Context, items []*utxo.UnresolvedMetaData, _ ...fields.FieldName) error {
+	w.batchReads += len(items)
+
+	for _, item := range items {
+		md, ok := w.getResp[item.Hash]
+		if !ok {
+			item.Err = errors.NewTxNotFoundError("not found")
+
+			continue
+		}
+
+		snapshot := *md
+		item.Data = &snapshot
+	}
+
+	return nil
+}
+
+func newWindowServer(t *testing.T, store utxo.Store) *Server {
+	t.Helper()
+
+	s := newSweepServer(t, store)
+	s.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+	return s
+}
+
+// pass runs one sweep pass at height and returns the window range it read and what it took.
+func pass(t *testing.T, s *Server, w *windowStore, height uint32) (window [2]uint32, taken []chainhash.Hash) {
+	t.Helper()
+
+	before := len(w.ranges)
+	hashes, err := s.staleCreatingTxs(t.Context(), height, s.settings.Pruner.CreatingTxSweepMinAgeBlocks, 1000)
+	require.NoError(t, err)
+	require.Greater(t, len(w.ranges), before, "the pass read its window")
+
+	return w.ranges[before], hashes
+}
+
+// Each pass reads the heights since the last pass's top less a margin of 3, up to the tip less the
+// minimum age, so a record filed at the newest height is found, and a skipped stretch is read once.
+func TestCreatingWindowReadsEachHeightOnce(t *testing.T) {
+	w := newWindowStore(t)
+	s := newWindowServer(t, w)
+
+	newest := w.file(981_437, 1)
+	skipped := w.file(981_441, 2)
+
+	window, taken := pass(t, s, w, 981_439)
+	require.Equal(t, [2]uint32{981_401, 981_437}, window, "the first pass after a start looks back 36 heights")
+	require.Empty(t, taken)
+
+	window, taken = pass(t, s, w, 981_440)
+	require.Equal(t, [2]uint32{981_434, 981_438}, window, "one new height and a margin of 3")
+	require.Equal(t, []chainhash.Hash{newest}, taken)
+
+	// Notifications for 981,441 to 981,445 were skipped.
+	window, taken = pass(t, s, w, 981_446)
+	require.Equal(t, [2]uint32{981_435, 981_444}, window)
+	require.Contains(t, taken, skipped)
+}
+
+// A window whose read failed is read again from the same lower edge by the next pass.
+func TestCreatingWindowReadsAFailedWindowAgain(t *testing.T) {
+	w := newWindowStore(t)
+	s := newWindowServer(t, w)
+
+	missed := w.file(981_437, 1)
+
+	pass(t, s, w, 981_439)
+
+	w.rangeErrs = []error{errors.NewStorageError("the query failed")}
+	window, _ := pass(t, s, w, 981_440)
+	require.Equal(t, [2]uint32{981_434, 981_438}, window)
+
+	window, taken := pass(t, s, w, 981_441)
+	require.Equal(t, [2]uint32{981_434, 981_439}, window)
+	require.Contains(t, taken, missed)
+}
+
+// The first pass after a start reads exactly the 36 heights below its top: a record at the lowest of
+// them is found, one just below is not.
+func TestCreatingWindowFirstPassLooksBack36Heights(t *testing.T) {
+	w := newWindowStore(t)
+	s := newWindowServer(t, w)
+
+	inside := w.file(1_962, 1)
+	w.file(1_961, 2)
+
+	window, taken := pass(t, s, w, 2_000)
+	require.Equal(t, [2]uint32{1_962, 1_998}, window)
+	require.Equal(t, []chainhash.Hash{inside}, taken, "the band starts at the first window's edge, so it reads nothing yet")
+}
+
+// A record the sweep cannot heal is listed and read by key on every later pass, though the window
+// has moved past its height, until it is final or gone.
+func TestCreatingWindowListsARecordUntilItIsFinalOrGone(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		settle func(w *windowStore, hash chainhash.Hash)
+	}{
+		{name: "final", settle: func(w *windowStore, hash chainhash.Hash) { w.getResp[hash].Creating = false }},
+		{name: "gone", settle: func(w *windowStore, hash chainhash.Hash) { delete(w.getResp, hash) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := newWindowStore(t)
+			s := newWindowServer(t, w)
+
+			stuck := w.file(197, 1)
+
+			s.sweepCreatingTxs(t.Context(), 200)
+			require.Equal(t, []chainhash.Hash{stuck}, w.spends, "the window found it and the pass tried it")
+			require.Contains(t, s.creatingWin.list, stuck)
+			require.Zero(t, w.batchReads, "a record the window just found is not read again")
+
+			s.sweepCreatingTxs(t.Context(), 210)
+
+			reads := len(w.ranges)
+			s.sweepCreatingTxs(t.Context(), 220)
+			require.Equal(t, [2]uint32{205, 218}, w.ranges[reads], "the window no longer reaches its height")
+			require.Equal(t, 2, w.batchReads, "it was read by key on each pass")
+			require.Equal(t, []chainhash.Hash{stuck, stuck, stuck}, w.spends, "and tried again")
+
+			tc.settle(w, stuck)
+
+			s.sweepCreatingTxs(t.Context(), 221)
+			require.Equal(t, 3, w.batchReads)
+			require.Len(t, w.spends, 3, "a record that is %s is not tried", tc.name)
+			require.NotContains(t, s.creatingWin.list, stuck)
+		})
+	}
+}
+
+// A hold keeps the creating state, so it stays listed until it is gone.
+func TestCreatingWindowKeepsAHoldListed(t *testing.T) {
+	w := newWindowStore(t)
+	s := newWindowServer(t, w)
+
+	hold := w.file(97, 1)
+	w.getResp[hold] = &meta.Data{Hold: true, Creating: true}
+
+	_, taken := pass(t, s, w, 100)
+	require.Equal(t, []chainhash.Hash{hold}, taken)
+
+	pass(t, s, w, 120)
+	require.Equal(t, 1, w.batchReads, "precondition: the pass read it by key")
+	require.Contains(t, s.creatingWin.list, hold)
+
+	delete(w.getResp, hold)
+	pass(t, s, w, 121)
+	require.NotContains(t, s.creatingWin.list, hold)
+}
+
+// With more listed records than the per-pass cap, each pass takes the ones that waited longest, so a
+// record that stays stuck does not hold back the others.
+func TestCreatingWindowTakesListedRecordsInTurn(t *testing.T) {
+	w := newWindowStore(t)
+	s := newWindowServer(t, w)
+
+	a, b, c := w.file(97, 1), w.file(97, 2), w.file(97, 3)
+
+	pass(t, s, w, 100)
+
+	seen := map[chainhash.Hash]int{}
+
+	for height := uint32(110); height < 113; height++ {
+		taken, err := s.staleCreatingTxs(t.Context(), height, 2, 2)
+		require.NoError(t, err)
+		require.Len(t, taken, 2)
+
+		for _, h := range taken {
+			seen[h]++
+		}
+	}
+
+	require.Equal(t, map[chainhash.Hash]int{a: 2, b: 2, c: 2}, seen)
+}
+
+// A record the window finds while the list is full is still tried, and the next window starts no
+// higher than its height, so it is read again rather than lost.
+func TestCreatingWindowKeepsItsEdgeAtARecordTheFullListLeftOut(t *testing.T) {
+	w := newWindowStore(t)
+	s := newWindowServer(t, w)
+	s.settings.Pruner.CreatingTxSweepListLimit = 2
+
+	w.file(105, 1)
+	w.file(110, 2)
+	w.file(120, 3)
+
+	window, taken := pass(t, s, w, 140)
+	require.Equal(t, [2]uint32{102, 138}, window)
+	require.Len(t, taken, 3, "the record left off the list is still tried")
+	require.Len(t, s.creatingWin.list, 2)
+
+	window, _ = pass(t, s, w, 141)
+	require.Equal(t, [2]uint32{120, 139}, window, "the window starts at the record left out")
+}
+
+// The band walks the heights between the first window at lanes, recorded in the blockchain state,
+// and the window, so after a restart it reaches a record older than the look-back within its cycle.
+func TestCreatingBandReachesAnOldRecordWithinItsCycle(t *testing.T) {
+	chain := newFloorChain(t, 0)
+
+	first := newWindowServer(t, newWindowStore(t))
+	first.blockchainClient = chain.client
+
+	window, _ := pass(t, first, first.utxoStore.(*windowStore), 1_000)
+	require.Equal(t, uint32(962), window[0])
+
+	recorded, err := chain.client.GetState(t.Context(), creatingSweepBandStartKey)
+	require.NoError(t, err)
+	require.Equal(t, []byte{0xc2, 0x03, 0, 0}, recorded, "height 962 was recorded")
+
+	// The restart loses the list; the record filed at 1,000 is far below the new look-back.
+	w := newWindowStore(t)
+	old := w.file(1_000, 1)
+
+	restarted := newWindowServer(t, w)
+	restarted.blockchainClient = chain.client
+
+	found := 0
+
+	for height := uint32(1_300); height < 1_300+defaultCreatingBandCycle; height++ {
+		_, taken := pass(t, restarted, w, height)
+		if len(taken) > 0 {
+			require.Equal(t, []chainhash.Hash{old}, taken)
+
+			found = int(height)
+
+			break
+		}
+	}
+
+	require.NotZero(t, found, "the band reached the record within one cycle")
+	require.Equal(t, uint32(962), restarted.creatingWin.bandStart, "the restart read the recorded start")
+
+	again, err := chain.client.GetState(t.Context(), creatingSweepBandStartKey)
+	require.NoError(t, err)
+	require.Equal(t, recorded, again, "the start is recorded once")
+}
+
+// The band's slice is its range over the cycle, rounded up, and never more than 18 heights.
+func TestCreatingBandSlice(t *testing.T) {
+	for _, tc := range []struct {
+		below uint32
+		want  [2]uint32
+	}{
+		{below: 1_001, want: [2]uint32{1_000, 1_001}},
+		{below: 1_145, want: [2]uint32{1_000, 1_002}},
+		{below: 1_144, want: [2]uint32{1_000, 1_001}},
+		{below: 100_000, want: [2]uint32{1_000, 1_018}},
+	} {
+		w := newWindowStore(t)
+		s := newWindowServer(t, w)
+		s.creatingWin.bandStart = 1_000
+
+		s.readCreatingBand(t.Context(), 0, tc.below)
+		require.Equal(t, [][2]uint32{tc.want}, w.ranges, "below %d", tc.below)
+	}
+}
+
+// A reorg moves the window's lower edge back to the height the chains forked at.
+func TestCreatingWindowReachesBackToAFork(t *testing.T) {
+	chain := newFloorChain(t, 20)
+
+	w := newWindowStore(t)
+	s := newWindowServer(t, w)
+	s.blockchainClient = chain.client
+
+	window, _ := pass(t, s, w, 20)
+	require.Equal(t, [2]uint32{1, 18}, window)
+
+	// A longer chain forks off block 10 and becomes the main chain.
+	extendFork(t, chain, 10, 22)
+
+	window, _ = pass(t, s, w, 22)
+	require.Equal(t, [2]uint32{10, 20}, window, "the window reaches back to the fork, below its margin at 15")
+
+	window, _ = pass(t, s, w, 23)
+	require.Equal(t, [2]uint32{17, 21}, window, "with no reorg it keeps its margin")
+}
+
+// extendFork stores blocks from the main-chain block at forkHeight up to height on a new branch.
+func extendFork(t *testing.T, c *floorChain, forkHeight, height uint32) {
+	t.Helper()
+
+	coinbase, err := bt.NewTxFromString(model.CoinbaseHex)
+	require.NoError(t, err)
+
+	bits, err := model.NewNBitFromString("207fffff")
+	require.NoError(t, err)
+
+	prev := c.blocks[forkHeight]
+
+	for h := forkHeight + 1; h <= height; h++ {
+		blk := &model.Block{
+			Header: &model.BlockHeader{
+				Version:        1,
+				Timestamp:      1_729_259_727 + h,
+				Nonce:          2_000_000 + h,
+				HashPrevBlock:  &prev,
+				HashMerkleRoot: &chainhash.Hash{},
+				Bits:           *bits,
+			},
+			Height:           h,
+			CoinbaseTx:       coinbase,
+			TransactionCount: 1,
+		}
+
+		_, _, err := c.store.StoreBlock(t.Context(), blk, "")
+		require.NoError(t, err)
+
+		prev = *blk.Hash()
+	}
+
+	best, _, err := c.store.GetBestBlockHeader(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, prev, *best.Hash(), "precondition: the fork is the main chain")
+}
+
+// On a real Aerospike: a record the window found and could not heal is read by key from the list, healed
+// on a later pass once its parent unlocks, and dropped once the read finds it final.
+func TestCreatingWindowHealsAListedRecordOnAerospike(t *testing.T) {
+	ctx := t.Context()
+	store := newSweepAerospikeStore(t)
+
+	parent := bt.NewTx()
+	require.NoError(t, parent.From(fmt.Sprintf("%064x", 9301), 0, "51", 5_000_000))
+	require.NoError(t, parent.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 1_000_000))
+
+	_, err := store.Create(ctx, parent, 100)
+	require.NoError(t, err)
+
+	child := bt.NewTx()
+	require.NoError(t, child.From(parent.TxID(), 0, parent.Outputs[0].LockingScript.String(), parent.Outputs[0].Satoshis))
+	child.Inputs[0].UnlockingScript = bscript.NewFromBytes([]byte{bscript.OpTRUE})
+	require.NoError(t, child.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 900_000))
+
+	hash := *child.TxIDChainHash()
+
+	_, err = store.Create(ctx, child, 997, utxo.WithCreating(true))
+	require.NoError(t, err)
+	require.NoError(t, store.SetLocked(ctx, []chainhash.Hash{*parent.TxIDChainHash()}, true))
+
+	s := newWindowServer(t, store)
+
+	s.sweepCreatingTxs(ctx, 1000)
+	s.sweepCreatingTxs(ctx, 1010)
+	require.Contains(t, s.creatingWin.list, hash, "the window found it and the locked parent kept it creating")
+	require.Equal(t, uint32(1005), s.creatingWin.nextFrom, "precondition: the next window starts above its height")
+
+	require.NoError(t, store.SetLocked(ctx, []chainhash.Hash{*parent.TxIDChainHash()}, false))
+
+	s.sweepCreatingTxs(ctx, 1020)
+
+	done := &meta.Data{}
+	require.NoError(t, store.GetMeta(ctx, &hash, done))
+	require.False(t, done.Creating, "the pass took it from the list, past the window, and completed it")
+	require.Contains(t, s.creatingWin.list, hash, "it leaves the list on the next read")
+
+	s.sweepCreatingTxs(ctx, 1021)
+	require.NotContains(t, s.creatingWin.list, hash)
+}
+
+// At off and shadow the sweep issues today's query over the whole range, with the per-pass cap.
+func TestCreatingSweepOffAndShadowIssueTodaysQuery(t *testing.T) {
+	for _, m := range []settings.LaneMigration{settings.LaneMigrationOff, settings.LaneMigrationShadow} {
+		w := newWindowStore(t)
+		s := newSweepServer(t, w)
+		s.settings.UtxoStore.LaneMigration = m
+
+		s.sweepCreatingTxs(t.Context(), 500)
+
+		require.Equal(t, []uint32{498}, w.queryBefore, "%s", m)
+		require.Equal(t, 1000, w.lastLimit, "%s", m)
+		require.Empty(t, w.ranges, "%s reads no window", m)
+	}
+}

@@ -111,7 +111,7 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 
 	s.drainHandOffs(ctx, blockHeight, pass)
 
-	hashes, err := s.utxoStore.QueryStaleCreatingTxs(ctx, blockHeight-minAge, maxPerPass)
+	hashes, err := s.staleCreatingTxs(ctx, blockHeight, minAge, maxPerPass)
 	if err != nil {
 		s.logger.Errorf("[pruner][creating-sweep][%d] query failed: %v", blockHeight, err)
 		return

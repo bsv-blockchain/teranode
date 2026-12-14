@@ -107,6 +107,10 @@ type Server struct {
 	blockedParentLimit     int
 	blockedParentsFullSeen uint32
 
+	// creatingWin is the creating sweep's window, list and band at utxostore_laneMigration=lanes
+	// (creating_window.go). Read and written only by the sweep.
+	creatingWin creatingWindow
+
 	// The lane floor worker. laneFloorNotify holds one signal, the latest. laneFloorsAnchor is the
 	// anchor height it last wrote floors at, read and written only by the worker.
 	laneFloorNotify   chan pruneSignal
