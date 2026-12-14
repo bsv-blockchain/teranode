@@ -102,9 +102,9 @@ type Reader struct {
 	logger      ulogger.Logger
 	source      Source
 	settleDepth uint32
-	// idsChecked holds PlaceOnIDs' checks of the block-ID sets in use, by the set's address, so the
-	// many lookups of one validation share one scan; each entry holds its set, so no other map can take
-	// that address while it is kept. Cleared when it reaches maxIDSets.
+	// idsChecked holds PlaceOnIDs' checks of the block-ID sets in use, by the set's address, so most
+	// lookups of one validation reuse a scan; concurrent misses, a new snapshot or clearing it at
+	// maxIDSets can repeat one. Each entry holds its set, so no other map can take that address.
 	idsMu      sync.Mutex
 	idsChecked map[uintptr]*idsCheck
 	// startBlocks is how many main-chain blocks a build walks at least, maxWalk how far a walk back
