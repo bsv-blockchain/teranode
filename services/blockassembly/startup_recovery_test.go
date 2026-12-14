@@ -472,9 +472,6 @@ func TestBlockAssembly_ValidateUnminedTxInputs_CaseB_CounterConflictingOnChain(t
 	}
 }
 
-// counterLaneIndex holds blocks at heights 900 to 1010 on one chain, each with a coinbase and the ID
-// counterBlockID gives it, and takes lane 1 positions as takes says, by height; blocks depth below 1010 are folded into the floors. over, when set, is the index's spill budget; pending, when set, is a block
-// whose rows have not come.
 // counterBlockID is the ID of the fixture's block at height h, kept apart from h so that a height
 // read where an ID belongs fails.
 func counterBlockID(h uint32) uint32 { return h + 5000 }
@@ -484,6 +481,10 @@ func counterChainIDs(from, to uint32) map[uint32]bool {
 	return laneTestIDs(counterBlockID(from), counterBlockID(to))
 }
 
+// counterLaneIndex holds blocks at heights 900 to 1010 on one chain, each with a coinbase and the
+// ID counterBlockID gives it, and takes lane 1 positions as takes says, by height. Blocks depth
+// below 1010 fold into the floors; over, when set, is the spill budget; pending, when set, is the
+// height of a block whose rows have not come.
 func counterLaneIndex(t *testing.T, depth uint32, over *lane.Overflow, takes map[uint32][]uint64, pending uint32) *lane.Index {
 	t.Helper()
 
