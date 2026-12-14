@@ -949,17 +949,6 @@ func (s *Store) clearLockedOnRecordsMulti(items []lockClearItem) error {
 	clearLockedOp := aerospike.PutOp(aerospike.NewBin(fields.Locked.String(), false))
 	// A nil value deletes the bin, matching clearCreatingFlag and setMined.
 	clearCreatingOp := aerospike.PutOp(aerospike.NewBin(fields.Creating.String(), nil))
-	// A page that is creating under an attempt token is owned by a create-first attempt, as its
-	// master is: its inputs may not be spent yet and a rollback deletes it, so only a roll-forward
-	// may open it. Its lock is still cleared, and it keeps `creating`, which withholds the master.
-	ownedPageOp := aerospike.ExpReadOp(ownedPageResult, aerospike.ExpAnd(
-		aerospike.ExpBinExists(fields.Creating.String()),
-		aerospike.ExpBinExists(fields.Attempt.String()),
-	), aerospike.ExpReadFlagDefault)
-	clearPageCreatingOp := aerospike.ExpWriteOp(fields.Creating.String(), aerospike.ExpCond(
-		aerospike.ExpBinExists(fields.Attempt.String()), aerospike.ExpUnknown(),
-		aerospike.ExpNilValue(),
-	), aerospike.ExpWriteFlagAllowDelete|aerospike.ExpWriteFlagEvalNoFail)
 
 	recordKey := func(txID *chainhash.Hash, idx uint32) (*aerospike.Key, error) {
 		key, err := aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySourceInternal(txID, idx))
@@ -982,6 +971,11 @@ func (s *Store) clearLockedOnRecordsMulti(items []lockClearItem) error {
 		childRefs    []childRef
 	)
 
+	// The master decides whether a create-first attempt owns the transaction, not the page: a page
+	// can carry the token of an attempt that failed while its master is final, or no token while
+	// its master is owned.
+	owned, pageTokens, ownedErr := s.readOwnership(items, recordKey)
+
 	for n, it := range items {
 		// Guard against a non-positive childCount: uint32(negative) would wrap to
 		// ~4e9 and blow up the batch.
@@ -989,7 +983,12 @@ func (s *Store) clearLockedOnRecordsMulti(items []lockClearItem) error {
 			continue
 		}
 
-		ops := append([]*aerospike.Operation{ownedPageOp, clearLockedOp, clearPageCreatingOp}, it.dah.ops()...)
+		// The pages of an owned master are unlocked and keep `creating`: the attempt may not have
+		// spent its inputs and its rollback deletes them, so only its roll-forward opens them.
+		ops := append([]*aerospike.Operation{clearLockedOp, clearCreatingOp}, it.dah.ops()...)
+		if owned[n] {
+			ops = append([]*aerospike.Operation{clearLockedOp}, it.dah.ops()...)
+		}
 
 		for i := uint32(1); i <= uint32(it.childCount); i++ { // nolint:gosec
 			key, err := recordKey(it.txID, i)
@@ -997,7 +996,16 @@ func (s *Store) clearLockedOnRecordsMulti(items []lockClearItem) error {
 				return err
 			}
 
-			childRecords = append(childRecords, aerospike.NewBatchWrite(batchWritePolicy, key, ops...))
+			policy := batchWritePolicy
+			if !owned[n] {
+				// The page is opened only in the state the read saw: a page that an attempt wrote
+				// since then comes back FILTERED_OUT and stays closed.
+				policy = util.GetAerospikeBatchWritePolicy(s.settings)
+				policy.RecordExistsAction = aerospike.UPDATE_ONLY
+				policy.FilterExpression = attemptFilter(pageTokens[n][i-1])
+			}
+
+			childRecords = append(childRecords, aerospike.NewBatchWrite(policy, key, ops...))
 			childRefs = append(childRefs, childRef{item: n, idx: i})
 		}
 	}
@@ -1009,6 +1017,24 @@ func (s *Store) clearLockedOnRecordsMulti(items []lockClearItem) error {
 
 	incomplete := make([]bool, len(items))
 	missing := make(map[int][]uint32)
+
+	if ownedErr != nil {
+		otherErrs = append(otherErrs, ownedErr)
+	}
+
+	var withheld []string
+
+	for n := range items {
+		if owned[n] && items[n].childCount > 0 {
+			incomplete[n] = true
+
+			withheld = append(withheld, items[n].txID.String())
+		}
+	}
+
+	if len(withheld) > 0 {
+		s.logger.Warnf("[clearLockedOnRecordsMulti] %d transactions keep creating on their extra records: a create-first attempt owns the master, or it could not be read: %v", len(withheld), withheld)
+	}
 
 	// Extra records missing under an item that carries a DAH, counted and warned as the DAH write does.
 	var skipped missingPages
@@ -1029,10 +1055,6 @@ func (s *Store) clearLockedOnRecordsMulti(items []lockClearItem) error {
 		for i, br := range childRecords {
 			recErr := br.BatchRec().Err
 			if recErr == nil {
-				if rec := br.BatchRec().Record; rec != nil && rec.Bins[ownedPageResult] == true {
-					incomplete[childRefs[i].item] = true
-				}
-
 				continue
 			}
 
@@ -1049,6 +1071,8 @@ func (s *Store) clearLockedOnRecordsMulti(items []lockClearItem) error {
 				continue
 			}
 
+			// A page that an attempt wrote after the read comes back FILTERED_OUT and stays closed. It
+			// is reported with the other failures, so the mine is retried and reads it again.
 			failed = append(failed, failedClear{txID: items[ref.item].txID, idx: ref.idx, cause: recErr})
 		}
 	}
@@ -1115,8 +1139,139 @@ func (s *Store) clearLockedOnRecordsMulti(items []lockClearItem) error {
 	return errors.Join(errs...)
 }
 
-// ownedPageResult names the read that reports a page a create-first attempt owns.
-const ownedPageResult = "ownedPage"
+// readOwnership reads the attempt token of each extra record of every item that has extra records,
+// and then each item's master. It reports by item whether a create-first attempt owns the master:
+// creating with an attempt token or a rollback mark. A master that is missing, or a master or extra
+// record that cannot be read, counts as owned, so the pages stay closed; a failed read is returned.
+// pageTokens holds, by item and page, the token each extra record held, nil for none: the write that
+// opens a page is filtered on it (attemptFilter). The pages are read before the master, so a master
+// read as not owned vouches for the pages as read: an attempt that wrote a page after its read owns
+// the master by the time the master is read, or its page fails the filter of the write.
+func (s *Store) readOwnership(items []lockClearItem, recordKey func(*chainhash.Hash, uint32) (*aerospike.Key, error)) ([]bool, [][][]byte, error) {
+	owned := make([]bool, len(items))
+	pageTokens := make([][][]byte, len(items))
+
+	type readRef struct {
+		item int
+		idx  uint32
+	}
+
+	var (
+		pages, masters       []aerospike.BatchRecordIfc
+		pageRefs, masterRefs []readRef
+	)
+
+	for n, it := range items {
+		if it.childCount <= 0 {
+			continue
+		}
+
+		pageTokens[n] = make([][]byte, it.childCount)
+
+		for i := uint32(0); i <= uint32(it.childCount); i++ { // nolint:gosec
+			key, err := recordKey(it.txID, i)
+			if err != nil {
+				for m := range owned {
+					owned[m] = true
+				}
+
+				return owned, pageTokens, err
+			}
+
+			if i == 0 {
+				masters = append(masters, aerospike.NewBatchRead(aerospike.NewBatchReadPolicy(), key,
+					[]string{fields.Creating.String(), fields.Attempt.String(), fields.RollingBack.String()}))
+				masterRefs = append(masterRefs, readRef{item: n})
+
+				continue
+			}
+
+			pages = append(pages, aerospike.NewBatchRead(aerospike.NewBatchReadPolicy(), key, []string{fields.Attempt.String()}))
+			pageRefs = append(pageRefs, readRef{item: n, idx: i})
+		}
+	}
+
+	if len(masters) == 0 {
+		return owned, pageTokens, nil
+	}
+
+	var (
+		readFailed int
+		firstErr   error
+	)
+
+	// read runs one batch and hands each record that came back to use; a record that failed marks
+	// its item owned.
+	read := func(records []aerospike.BatchRecordIfc, refs []readRef, use func(readRef, *aerospike.BatchRecord)) error {
+		if err := s.batchOperate(util.GetAerospikeBatchPolicy(s.settings), records); err != nil {
+			for m := range owned {
+				owned[m] = true
+			}
+
+			return errors.NewStorageError("[clearLockedOnRecordsMulti] failed to read the masters and extra records of %d transactions", len(masters), err)
+		}
+
+		for i, record := range records {
+			br := record.BatchRec()
+
+			switch {
+			case br.Err != nil && isKeyNotFound(br.Err), br.Err == nil && br.Record == nil:
+				use(refs[i], nil)
+			case br.Err != nil:
+				owned[refs[i].item] = true
+
+				readFailed++
+
+				if firstErr == nil {
+					firstErr = br.Err
+				}
+			default:
+				use(refs[i], br)
+			}
+		}
+
+		return nil
+	}
+
+	if len(pages) > 0 {
+		// A missing page keeps no token, and its write comes back KEY_NOT_FOUND as before.
+		if err := read(pages, pageRefs, func(ref readRef, br *aerospike.BatchRecord) {
+			if br == nil {
+				return
+			}
+
+			if token, _ := br.Record.Bins[fields.Attempt.String()].([]byte); len(token) > 0 {
+				pageTokens[ref.item][ref.idx-1] = token
+			}
+		}); err != nil {
+			return owned, pageTokens, err
+		}
+	}
+
+	if err := read(masters, masterRefs, func(ref readRef, br *aerospike.BatchRecord) {
+		// A missing master vouches for no page.
+		if br == nil {
+			owned[ref.item] = true
+
+			return
+		}
+
+		bins := br.Record.Bins
+		if bins[fields.Creating.String()] != nil && (bins[fields.Attempt.String()] != nil || bins[fields.RollingBack.String()] != nil) {
+			owned[ref.item] = true
+		}
+	}); err != nil {
+		return owned, pageTokens, err
+	}
+
+	if readFailed > 0 {
+		// One error for all of them: the error of a setMined prints a bounded chain, and the
+		// failures of the clear that follows must still show in it.
+		return owned, pageTokens, errors.NewStorageError("[clearLockedOnRecordsMulti] failed to read %d masters and extra records, whose pages keep creating", readFailed, firstErr)
+	}
+
+	return owned, pageTokens, nil
+}
 
 // failedClear is one record whose clear came back with an error.
 type failedClear struct {

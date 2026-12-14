@@ -485,10 +485,11 @@ func TestClearLockedOnRecordsMultiMasterItem(t *testing.T) {
 		require.False(t, hasCreating(t, client, store, txHash, 2), "its extra records are cleared")
 	})
 
-	// A page that is creating under an attempt token is not yet the transaction's: the attempt may
-	// not have spent its inputs and a rollback deletes the page, so a descendant must not spend it.
-	t.Run("page of a create-first attempt keeps creating and withholds the master", func(t *testing.T) {
+	// The pages of a master that a create-first attempt owns are not yet the transaction's: the
+	// attempt may not have spent its inputs and its rollback deletes them, whatever token a page holds.
+	t.Run("pages of a master a create-first attempt owns keep creating", func(t *testing.T) {
 		txHash := create(t, 10, true)
+		require.NoError(t, client.PutBins(nil, recordKey(t, store, txHash, 0), aerospike.NewBin(fields.Attempt.String(), []byte{7})))
 
 		for idx := uint32(1); idx <= 2; idx++ {
 			require.NoError(t, client.PutBins(nil, recordKey(t, store, txHash, idx),
@@ -497,14 +498,27 @@ func TestClearLockedOnRecordsMultiMasterItem(t *testing.T) {
 
 		require.NoError(t, client.PutBins(nil, recordKey(t, store, txHash, 2), aerospike.NewBin(fields.Attempt.String(), []byte{7})))
 
-		require.NoError(t, store.clearLockedOnRecordsMulti([]lockClearItem{{txID: txHash, childCount: 2, master: true}}))
-		require.True(t, hasCreating(t, client, store, txHash, 2), "the page an attempt owns stays closed")
-		require.False(t, hasCreating(t, client, store, txHash, 1), "a page no attempt owns is cleared")
-		require.True(t, hasCreating(t, client, store, txHash, 0), "a page that is still creating keeps creating on the master")
+		for _, item := range []lockClearItem{{txID: txHash, childCount: 2}, {txID: txHash, childCount: 2, master: true}} {
+			require.NoError(t, store.clearLockedOnRecordsMulti([]lockClearItem{item}))
+			require.True(t, hasCreating(t, client, store, txHash, 1), "a page with no token stays closed")
+			require.True(t, hasCreating(t, client, store, txHash, 2), "a page with the attempt's token stays closed")
+			require.True(t, hasCreating(t, client, store, txHash, 0), "the owned master keeps creating")
+		}
 
-		rec, err := client.Get(nil, recordKey(t, store, txHash, 2))
+		rec, err := client.Get(nil, recordKey(t, store, txHash, 1))
 		require.NoError(t, err)
 		require.Equal(t, false, rec.Bins[fields.Locked.String()], "the lock of every page is cleared")
+	})
+
+	t.Run("pages of a missing master keep creating", func(t *testing.T) {
+		txHash := create(t, 10, false)
+		require.NoError(t, client.PutBins(nil, recordKey(t, store, txHash, 1), aerospike.NewBin(fields.Creating.String(), true)))
+
+		_, err := client.Delete(nil, recordKey(t, store, txHash, 0))
+		require.NoError(t, err)
+
+		require.NoError(t, store.clearLockedOnRecordsMulti([]lockClearItem{{txID: txHash, childCount: 2}}))
+		require.True(t, hasCreating(t, client, store, txHash, 1), "no master vouches for the page")
 	})
 
 	t.Run("finalized page of a create-first attempt is unlocked and the master cleared", func(t *testing.T) {
@@ -520,6 +534,88 @@ func TestClearLockedOnRecordsMultiMasterItem(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, false, rec.Bins[fields.Locked.String()])
 	})
+
+	// The master decides who owns the transaction. A page left creating under an old token by a
+	// failed create is the transaction's once its master is final, and the mine must open it.
+	t.Run("mine opens a page with a stale token under a final master", func(t *testing.T) {
+		txHash := create(t, 10, false)
+
+		require.NoError(t, client.PutBins(nil, recordKey(t, store, txHash, 2),
+			aerospike.NewBin(fields.Creating.String(), true), aerospike.NewBin(fields.Attempt.String(), []byte{7})))
+
+		_, err := store.SetMinedMulti(ctx, []*chainhash.Hash{txHash}, utxo.MinedBlockInfo{BlockID: 9, BlockHeight: 101, OnLongestChain: true})
+		require.NoError(t, err)
+		require.False(t, hasCreating(t, client, store, txHash, 2), "a page of a final master must be opened by the mine")
+	})
+
+	// The write that opens a page is filtered on the token the read saw: a page that an attempt
+	// writes in between, as a transaction deleted and created again would have, stays closed, and the
+	// failure is reported so that the mine is retried.
+	t.Run("a page an attempt writes after the read stays closed", func(t *testing.T) {
+		txHash := create(t, 10, true)
+		require.NoError(t, client.PutBins(nil, recordKey(t, store, txHash, 1), aerospike.NewBin(fields.Creating.String(), true)))
+
+		store.batchOperateFn = func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+			err := client.BatchOperate(policy, records)
+
+			if _, isRead := records[0].(*aerospike.BatchRead); isRead {
+				require.NoError(t, client.PutBins(nil, recordKey(t, store, txHash, 1), aerospike.NewBin(fields.Attempt.String(), []byte{8})))
+			}
+
+			return err
+		}
+
+		t.Cleanup(func() { store.batchOperateFn = nil })
+
+		err := store.clearLockedOnRecordsMulti([]lockClearItem{{txID: txHash, childCount: 2, master: true}})
+		require.ErrorIs(t, err, errors.ErrStorageError)
+		require.ErrorContains(t, err, txHash.String()+" records 1 (ResultCode: FILTERED_OUT")
+		require.True(t, hasCreating(t, client, store, txHash, 1), "the page the attempt wrote stays closed")
+		require.False(t, hasCreating(t, client, store, txHash, 2), "a page that did not change is opened")
+		require.True(t, hasCreating(t, client, store, txHash, 0), "a page that stays closed withholds the master")
+	})
+
+	// bins picks the read batch that fails by the number of bins it reads: one for the extra
+	// records, three for the masters. whole fails the batch, else only its first record.
+	for name, tc := range map[string]struct {
+		bins  int
+		whole bool
+	}{
+		"the read of the extra records fails": {bins: 1, whole: true},
+		"the read of a page fails":            {bins: 1},
+		"the read of the masters fails":       {bins: 3, whole: true},
+		"the read of the master fails":        {bins: 3},
+	} {
+		t.Run(name+": no page is opened", func(t *testing.T) {
+			txHash := create(t, 10, false)
+			require.NoError(t, client.PutBins(nil, recordKey(t, store, txHash, 1), aerospike.NewBin(fields.Creating.String(), true)))
+
+			store.batchOperateFn = func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+				if read, isRead := records[0].(*aerospike.BatchRead); !isRead || len(read.BinNames) != tc.bins {
+					return client.BatchOperate(policy, records)
+				}
+
+				timeout := &aerospike.AerospikeError{ResultCode: types.TIMEOUT}
+				if tc.whole {
+					return timeout
+				}
+
+				if err := client.BatchOperate(policy, records); err != nil {
+					return err
+				}
+
+				records[0].BatchRec().Err = timeout
+
+				return nil
+			}
+
+			t.Cleanup(func() { store.batchOperateFn = nil })
+
+			err := store.clearLockedOnRecordsMulti([]lockClearItem{{txID: txHash, childCount: 2}})
+			require.ErrorIs(t, err, errors.ErrStorageError)
+			require.True(t, hasCreating(t, client, store, txHash, 1), "a master that was not read vouches for no page")
+		})
+	}
 
 	t.Run("missing extra record keeps creating on the master", func(t *testing.T) {
 		txHash := create(t, 10, true)
@@ -1062,14 +1158,14 @@ func failStoredBlockIDRead(client *uaerospike.Client) func(*aerospike.BatchPolic
 	}
 }
 
-// failAfterReadAndClear lets the first two cleanup batches of a FILTERED_OUT tx
-// run for real (the count read, then the clear) and fails every later one, which
-// is SetLocked's unlock.
+// failAfterReadAndClear lets the first four cleanup batches of a FILTERED_OUT tx
+// run for real (the count read, the reads of the extra records and of the master,
+// then the clear) and fails every later one, which is SetLocked's unlock.
 func failAfterReadAndClear(client *uaerospike.Client) func(*aerospike.BatchPolicy, []aerospike.BatchRecordIfc) aerospike.Error {
 	var calls atomic.Int32
 
 	return func(policy *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
-		if calls.Add(1) <= 2 {
+		if calls.Add(1) <= 4 {
 			return client.BatchOperate(policy, records)
 		}
 
