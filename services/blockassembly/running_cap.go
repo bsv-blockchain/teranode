@@ -2,9 +2,11 @@ package blockassembly
 
 import (
 	"context"
+	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/services/blockassembly/subtreeprocessor"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/util/lane"
 )
@@ -330,9 +332,19 @@ func (b *BlockAssembler) lockReloadRoots(ctx context.Context, r *reloadCap) erro
 	return nil
 }
 
+// reloadCapLockTimeout bounds each store call of the reload's lock of the records the running cap
+// skips, which runs while the subtree processor is held; on utxoset a row another open transaction
+// holds would otherwise hold it until that transaction ends. A call cut short fails the reload, as a
+// refused one does. The lock sends reloadCapLockChunk hashes a call, so a set too large to lock
+// within one deadline makes progress as long as each chunk finishes within its own.
+var (
+	reloadCapLockTimeout = 10 * time.Second
+	reloadCapLockChunk   = 4096
+)
+
 // lockReloadSkipped locks r.toLock (LockUnmined) and forgets those the store did not lock.
 func (b *BlockAssembler) lockReloadSkipped(ctx context.Context, r *reloadCap) error {
-	locked, _, err := b.utxoStore.LockUnmined(ctx, r.toLock)
+	locked, _, err := subtreeprocessor.LockUnminedInChunks(ctx, b.utxoStore, r.toLock, reloadCapLockChunk, reloadCapLockTimeout)
 	if err != nil {
 		return errors.NewProcessingError("[loadUnminedTransactions] locking %d records the running cap skips", len(r.toLock), err)
 	}

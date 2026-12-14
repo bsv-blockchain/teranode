@@ -69,6 +69,67 @@ func (stp *SubtreeProcessor) runningCapMode() capMode {
 	}
 }
 
+// capStoreTimeout bounds each store call of a lock or unlock the running cap makes from the
+// processor goroutine, where a row another open transaction holds on utxoset would otherwise hold
+// block assembly until that transaction ends. A call cut short fails as a refused one does.
+var capStoreTimeout = 10 * time.Second
+
+// capLockChunk is the most hashes one of those store calls sends. On utxoset each call is one
+// database transaction, so a set too large to lock within one deadline makes progress as long as
+// each chunk finishes within its own; a chunk that does not fails the call. The deadlines bound each
+// wait, not the whole call: a large set takes as long as its chunks take.
+var capLockChunk = 4096
+
+// LockUnminedInChunks calls store's LockUnmined on hashes, chunk at a time, each call bounded by
+// timeout. A chunk that fails or outlives its deadline ends it with that chunk's error; the chunks
+// before it are not undone.
+func LockUnminedInChunks(ctx context.Context, store utxostore.Store, hashes []chainhash.Hash, chunk int, timeout time.Duration) ([]chainhash.Hash, []chainhash.Hash, error) {
+	var locked, forkMined []chainhash.Hash
+
+	for start := 0; start < len(hashes); start += chunk {
+		chunkLocked, chunkForkMined, err := lockUnminedWithin(ctx, store, hashes[start:min(start+chunk, len(hashes))], timeout)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		locked = append(locked, chunkLocked...)
+		forkMined = append(forkMined, chunkForkMined...)
+	}
+
+	return locked, forkMined, nil
+}
+
+func lockUnminedWithin(ctx context.Context, store utxostore.Store, hashes []chainhash.Hash, timeout time.Duration) ([]chainhash.Hash, []chainhash.Hash, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	return store.LockUnmined(ctx, hashes)
+}
+
+// capLockUnmined is LockUnminedInChunks with the cap's chunk and deadline.
+func (stp *SubtreeProcessor) capLockUnmined(ctx context.Context, hashes []chainhash.Hash) ([]chainhash.Hash, []chainhash.Hash, error) {
+	return LockUnminedInChunks(ctx, stp.utxoStore, hashes, capLockChunk, capStoreTimeout)
+}
+
+// capUnlock is the store's SetLocked(false), capLockChunk hashes at a time, each call bounded by
+// capStoreTimeout. A chunk that fails ends it; the chunks before it are not undone.
+func (stp *SubtreeProcessor) capUnlock(ctx context.Context, hashes []chainhash.Hash) error {
+	for start := 0; start < len(hashes); start += capLockChunk {
+		if err := stp.unlockWithin(ctx, hashes[start:min(start+capLockChunk, len(hashes))]); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func (stp *SubtreeProcessor) unlockWithin(ctx context.Context, hashes []chainhash.Hash) error {
+	ctx, cancel := context.WithTimeout(ctx, capStoreTimeout)
+	defer cancel()
+
+	return stp.utxoStore.SetLocked(ctx, hashes, false)
+}
+
 // laneCapView is the cap for the block the pool sits on: for each lane, the first position of its
 // cap grant, 0 for a lane that caps nothing.
 type laneCapView struct {
@@ -361,7 +422,7 @@ func (stp *SubtreeProcessor) dropOverCap(ctx context.Context, roots []chainhash.
 	// mined meanwhile stays in the pool for that block's move to take, and its descendants with it.
 	// Aerospike also skips a conflicting record, which stays in the pool as it would without the cap,
 	// for the conflict handling that marked it to take out.
-	lockedRoots, _, err := stp.utxoStore.LockUnmined(ctx, roots)
+	lockedRoots, _, err := stp.capLockUnmined(ctx, roots)
 	if err != nil {
 		// What locked stays locked, as below.
 		prometheusRunningCapLockFailures.Inc()
@@ -413,7 +474,7 @@ func (stp *SubtreeProcessor) dropPooledDescendants(ctx context.Context, roots, p
 	if len(descendants) != 0 {
 		var err error
 
-		lockedDescendants, _, err = stp.utxoStore.LockUnmined(ctx, descendants)
+		lockedDescendants, _, err = stp.capLockUnmined(ctx, descendants)
 		if err != nil {
 			// What locked stays locked: every one of them is unmined, and over the cap or spending one
 			// that is. They stay in the pool, and the caller retries. A block that mines one unlocks it:
@@ -811,7 +872,7 @@ func (stp *SubtreeProcessor) lockPendingCapDrops(ctx context.Context) {
 		return
 	}
 
-	locked, forkMined, err := stp.utxoStore.LockUnmined(ctx, pending)
+	locked, forkMined, err := stp.capLockUnmined(ctx, pending)
 	if err != nil {
 		stp.capLockFailedAt.Store(int64(time.Since(capLockClock)))
 		stp.capLockFailedSeq.Store(seq + 1)
@@ -930,7 +991,7 @@ func (stp *SubtreeProcessor) expireCapDrops(ctx context.Context, view *laneCapVi
 		return
 	}
 
-	locked, _, err := stp.utxoStore.LockUnmined(ctx, expired)
+	locked, _, err := stp.capLockUnmined(ctx, expired)
 	if err != nil {
 		prometheusRunningCapLockFailures.Inc()
 		stp.logger.Warnf("[runningCap] locking %d expiring dropped transactions failed, so they are kept and the next block retries: %v", len(expired), err)
@@ -1097,7 +1158,7 @@ func (stp *SubtreeProcessor) unlockReadmitted(ctx context.Context, hashes []chai
 		return
 	}
 
-	if err := stp.utxoStore.SetLocked(ctx, hashes, false); err != nil {
+	if err := stp.capUnlock(ctx, hashes); err != nil {
 		prometheusRunningCapReadmitUnlockFailures.Inc()
 		stp.logger.Warnf("[runningCap] unlocking %d dropped transactions put back in the pool failed, the next block retries: %v", len(hashes), err)
 
