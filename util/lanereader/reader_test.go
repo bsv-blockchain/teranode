@@ -1035,6 +1035,13 @@ func TestReaderPrepareLoadsAnAncestryTheFollowerHasNotSeen(t *testing.T) {
 		b2 := c.add(b1, takes(t, 6, 1, 2))
 		b3 := c.add(b2, takes(t, 6, 3))
 
+		// LoadChain puts the chain into the snapshot PlaceOnIDs judges a block-ID set on.
+		state, _ := r.Snapshot().Block(b3.id)
+		require.Equal(t, lane.BlockNotLoaded, state)
+		require.Empty(t, r.LoadChain(context.Background(), b3.hash))
+		state, _ = r.Snapshot().Block(b3.id)
+		require.NotEqual(t, lane.BlockNotLoaded, state)
+
 		v, ok := prepareView(r, context.Background(), b3.hash)
 		require.True(t, ok)
 		require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaRow, BlockID: b2.id, Height: 2}, v.Lookup(lane.Pack(6, 2)))

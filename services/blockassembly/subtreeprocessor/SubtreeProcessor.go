@@ -11117,7 +11117,7 @@ func (stp *SubtreeProcessor) addForkTakers(ctx context.Context, blockIdsMap map[
 	}
 
 	for _, tip := range tips {
-		if (tip.Status != "active" && tip.Status != "valid-fork" && tip.Status != "valid-headers") || tip.Height <= snap.AnchorHeight() {
+		if (tip.Status != "active" && tip.Status != "valid-fork") || tip.Height <= snap.AnchorHeight() {
 			continue
 		}
 

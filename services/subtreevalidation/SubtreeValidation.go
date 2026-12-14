@@ -512,6 +512,20 @@ func (u *Server) stopsMinedWrites() bool {
 	return u.settings != nil && u.settings.UtxoStore.LaneMigration.StopsMinedWrites()
 }
 
+// loadLaneChain loads, at lanes, the chain ending at hash into this process's lane index before its
+// block IDs are judged (laneMinedIn): a fork, or a block the follower has not reached, is otherwise
+// not held here, and every "not mined" answer on that chain would stay unjudged. A failed load is
+// left to those lookups, which then report it.
+func (u *Server) loadLaneChain(ctx context.Context, hash *chainhash.Hash) {
+	if !u.stopsMinedWrites() || hash == nil {
+		return
+	}
+
+	if why := lanereader.Current().LoadChain(ctx, *hash); why != "" {
+		u.logger.Debugf("[loadLaneChain] the lane index could not load the chain of %s (%s)", hash.String(), why)
+	}
+}
+
 // laneMinedIn answers, at lanes, whether a block of blockIds took the stored record's own lane
 // position, and which (0 for a settled block below the lane floor, which names none). It reads the
 // position into md when md lacks it. A position the lane index cannot judge is a processing error,

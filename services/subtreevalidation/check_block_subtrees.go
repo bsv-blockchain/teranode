@@ -641,6 +641,8 @@ func (u *Server) CheckBlockSubtrees(ctx context.Context, request *subtreevalidat
 	}
 
 	// BATCHED SUBTREE LOADING: Get blockIds once before batching
+	u.loadLaneChain(ctx, block.Header.HashPrevBlock)
+
 	blockHeaderIDs, err := u.blockchainClient.GetBlockHeaderIDs(ctx, block.Header.HashPrevBlock, uint64(u.settings.GetUtxoStoreBlockHeightRetention()*2))
 	if err != nil {
 		return nil, errors.WrapGRPC(errors.NewProcessingError("[CheckBlockSubtrees] Failed to get block headers from blockchain client", err))
@@ -902,6 +904,8 @@ func (u *Server) checkCachedSubtreesAgainstCandidateChain(ctx context.Context, b
 	// Anchored on the candidate's parent, so a side-fork candidate is measured
 	// against ITS ancestry rather than the node's current best chain. Same
 	// source as the full-validation path below.
+	u.loadLaneChain(ctx, block.Header.HashPrevBlock)
+
 	blockHeaderIDs, err := u.blockchainClient.GetBlockHeaderIDs(ctx, block.Header.HashPrevBlock, uint64(u.settings.GetUtxoStoreBlockHeightRetention()*2))
 	if err != nil {
 		return errors.NewProcessingError("[CheckBlockSubtrees][%s] failed to get block headers for cached-subtree check", block.Hash().String(), err)

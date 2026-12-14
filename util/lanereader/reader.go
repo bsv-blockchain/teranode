@@ -418,6 +418,18 @@ func (r *Reader) unloadedAboveAnchor(s *lane.IndexSnapshot, ids map[uint32]bool)
 	return unloaded
 }
 
+// LoadChain loads the chain ending at the stored block hash into the index, as lanesView does, so a
+// later PlaceOnIDs over that chain's block IDs finds its blocks. It returns why it could not, or "".
+func (r *Reader) LoadChain(ctx context.Context, hash chainhash.Hash) string {
+	if r == nil {
+		return KindNotReady
+	}
+
+	_, noView, _ := r.lanesView(ctx, hash)
+
+	return noView
+}
+
 // PlaceOnChain answers where the chain ending at the stored block hash mined lane position pos,
 // loading that chain first as block validation's checks do (lanesView). It waits for the load, up
 // to prepareTimeout; Rowless is set when a block of that chain is held without rows.

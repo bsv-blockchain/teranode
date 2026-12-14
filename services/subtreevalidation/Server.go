@@ -872,6 +872,8 @@ func (u *Server) checkSubtreeFromBlock(ctx context.Context, request *subtreevali
 		return false, errors.NewError("[CheckSubtree] failed to get lock for subtree %s due to timeout", hash.String())
 	}
 
+	u.loadLaneChain(ctx, previousBlockHash)
+
 	// get the previous block headers on this chain and pass into the validation
 	blockHeaderIDs, err := u.blockchainClient.GetBlockHeaderIDs(ctx, previousBlockHash, uint64(u.settings.GetUtxoStoreBlockHeightRetention()*2))
 	if err != nil {
