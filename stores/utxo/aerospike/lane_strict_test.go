@@ -6,8 +6,11 @@ import (
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/go-bt/v2"
+	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	teranodeaerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/tests"
 	"github.com/bsv-blockchain/teranode/ulogger"
@@ -138,4 +141,107 @@ func TestLaneStrictRefusesAParentWithoutAPosition(t *testing.T) {
 		require.True(t, ok, "the child holds a copy of the position the stored parent holds")
 		require.Equal(t, []interface{}{int(lane.ToSigned(position))}, copied)
 	})
+}
+
+// failingRepairStore fails the first repairs of a list's parent lane copies without sending them, as
+// a timeout would, and counts every repair.
+type failingRepairStore struct {
+	*teranodeaerospike.Store
+	failures int
+	calls    int
+}
+
+func (s *failingRepairStore) RepairParentLanePositions(ctx context.Context, txids []chainhash.Hash, own []uint64, parents, held [][]uint64) error {
+	s.calls++
+
+	if s.failures > 0 {
+		s.failures--
+		return errors.NewStorageError("injected repair timeout")
+	}
+
+	return s.Store.RepairParentLanePositions(ctx, txids, own, parents, held)
+}
+
+// At lanes block validation's parent check reads a chained child's copy of its parents' positions, so
+// a below-checkpoint list whose repair of the copy fails returns an error, and running it again writes
+// the copy. At off nothing is repaired, and at shadow a failed repair is dropped as before.
+func TestBelowCheckpointListFailsWhenItsCopyRepairFailsAtLanes(t *testing.T) {
+	ctx := context.Background()
+	tSettings := test.CreateBaseTestSettings(t)
+
+	client, store, _, deferFn := initAerospike(t, tSettings, ulogger.NewErrorTestLogger(t))
+	t.Cleanup(deferFn)
+
+	for k, tc := range []struct {
+		step    settings.LaneMigration
+		wantErr bool
+		calls   int
+	}{
+		{step: settings.LaneMigrationOff},
+		{step: settings.LaneMigrationShadow, calls: 1},
+		{step: settings.LaneMigrationLanes, wantErr: true, calls: 1},
+	} {
+		t.Run(string(tc.step), func(t *testing.T) {
+			tSettings.UtxoStore.LaneMigration = tc.step
+			t.Cleanup(func() { tSettings.UtxoStore.LaneMigration = settings.LaneMigrationOff })
+
+			// At off the daemon wires no lane position source, so the store takes no positions.
+			base := uint32(9_000 + 100*k) //nolint:gosec // a small test index
+			if tc.step != settings.LaneMigrationOff {
+				store.SetLanePositionSource(tests.NewScriptedLanePositions(lane.Pack(203, uint64(base)), lane.Pack(203, uint64(base+1)), lane.Pack(203, uint64(base+2)),
+					lane.Pack(203, uint64(base+3)), lane.Pack(203, uint64(base+4))))
+				t.Cleanup(func() { store.SetLanePositionSource(nil) })
+			}
+
+			grandparent := laneParent(t, 80+uint32(k), 1) //nolint:gosec // a small test index
+			_, _, err := store.SpendAndCreate(ctx, grandparent, 100, utxo.WithCreateOnly())
+			require.NoError(t, err)
+
+			parent := laneChild(t, grandparent, 0)
+			require.NoError(t, parent.PayToAddress("1A1zP1eP5QGefi2DMPTfTL5SLmv7DivfNa", 500))
+
+			// An earlier attempt stored the parent with an older position, so the child's copy, built
+			// from the position the list takes for the parent, is wrong until the repair writes it.
+			older := lane.Pack(203, uint64(base+50))
+			var createOpts []utxo.CreateOption
+			if tc.step != settings.LaneMigrationOff {
+				createOpts = append(createOpts, utxo.WithLanePosition(older))
+			}
+
+			_, err = store.Create(ctx, parent, 100, createOpts...)
+			require.NoError(t, err)
+
+			child := laneChild(t, parent, 1)
+			failing := &failingRepairStore{Store: store, failures: 1}
+
+			results, err := utxo.DefaultSpendAndCreateMulti(ctx, failing, utxo.UniformSpendAndCreateMultiWidths(2), []*bt.Tx{parent, child}, 101,
+				utxo.WithBelowCheckpoint(), utxo.WithIgnoreLocked(true))
+			require.Len(t, results, 2)
+			require.Equal(t, utxo.MultiTxExisted, results[0].Status, "%v", results[0].Err)
+			require.Equal(t, utxo.MultiTxCreated, results[1].Status, "%v", results[1].Err)
+			require.Equal(t, tc.calls, failing.calls)
+
+			if !tc.wantErr {
+				require.NoError(t, err)
+				return
+			}
+
+			require.ErrorIs(t, err, errors.ErrStorageError)
+
+			copied, ok := recordBin(t, client, store, child, 0, fields.ParentLanePositions)
+			require.True(t, ok)
+			require.NotEqual(t, []interface{}{int(lane.ToSigned(older))}, copied, "the failed repair left the wrong copy")
+
+			// The caller runs the list again: the child is stored, its spends answer the parent's
+			// real position, and the copy is written.
+			results, err = utxo.DefaultSpendAndCreateMulti(ctx, failing, utxo.UniformSpendAndCreateMultiWidths(2), []*bt.Tx{parent, child}, 101,
+				utxo.WithBelowCheckpoint(), utxo.WithIgnoreLocked(true))
+			require.NoError(t, err)
+			require.Equal(t, utxo.MultiTxExisted, results[1].Status, "%v", results[1].Err)
+
+			copied, ok = recordBin(t, client, store, child, 0, fields.ParentLanePositions)
+			require.True(t, ok)
+			require.Equal(t, []interface{}{int(lane.ToSigned(older))}, copied, "repaired to the parent's real position")
+		})
+	}
 }

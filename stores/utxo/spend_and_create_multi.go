@@ -357,6 +357,12 @@ func DefaultSpendAndCreateMulti(ctx context.Context, s SpendAndCreateMultiStore,
 // still gets a create-only call and a second-wave spend, so a create-only
 // record from the earlier attempt never meets a combined call, which would
 // read it as proof its spends were made.
+//
+// At utxostore_laneMigration lanes the list also returns an error, with every
+// transaction's result, when it could not write or check a chained child's copy
+// of its parents' lane positions (listLanes.settle). Every transaction may then
+// be written; the caller runs the whole list again, which finds the child stored
+// and writes its copy.
 func writeCreateThenSpend(ctx context.Context, s SpendAndCreateMultiStore, widths SpendAndCreateMultiWidths, txs []*bt.Tx,
 	list *SpendAndCreateMultiList, blockHeight uint32, items *listItems) ([]SpendAndCreateMultiResult, error) {
 	txids, parentsInList := list.TxIDs, list.ParentsInList
@@ -439,7 +445,7 @@ func writeCreateThenSpend(ctx context.Context, s SpendAndCreateMultiStore, width
 			}
 		}
 
-		lanes.settle(ctx, results)
+		_ = lanes.settle(ctx, results)
 
 		return results, ctx.Err()
 	}
@@ -475,7 +481,7 @@ func writeCreateThenSpend(ctx context.Context, s SpendAndCreateMultiStore, width
 			results[i] = SpendAndCreateMultiResult{}
 		}
 
-		lanes.settle(ctx, results)
+		_ = lanes.settle(ctx, results)
 
 		return results, err
 	}
@@ -531,12 +537,15 @@ func writeCreateThenSpend(ctx context.Context, s SpendAndCreateMultiStore, width
 			}
 		}
 
-		lanes.settle(ctx, results)
+		_ = lanes.settle(ctx, results)
 
 		return results, ctx.Err()
 	}
 
-	lanes.settle(ctx, results)
+	// At lanes a copy the list could not write or check fails the list; see settle.
+	if err := lanes.settle(ctx, results); err != nil {
+		return results, err
+	}
 
 	return results, nil
 }
@@ -559,6 +568,14 @@ type listLaneStore interface {
 // again, or a copy another attempt wrote, since the list saw it is left as it is.
 type ParentLanePositionsRepairer interface {
 	RepairParentLanePositions(ctx context.Context, txids []chainhash.Hash, own []uint64, parents, held [][]uint64) error
+}
+
+// ParentLaneCopiesReader is a store whose copies of their parents' lane positions block validation's
+// parent check reads (Aerospike at utxostore_laneMigration lanes). There a below-checkpoint list that
+// cannot write or check a chained child's copy fails, so its caller runs it again; elsewhere the copy
+// is shadow data, and a failed repair or read is counted and leaves the list's outcome as it is.
+type ParentLaneCopiesReader interface {
+	ParentLaneCopiesRead() bool
 }
 
 // listLaneRepairTimeout bounds the repair write of a list's copies. It runs on a context the
@@ -590,6 +607,9 @@ type listLanes struct {
 	stored map[int][]uint64
 	// storedOwn[i] is the own lane position such a child was read with, absent for none.
 	storedOwn map[int]uint64
+	// copiesRead is whether the store's parent check reads the copies (ParentLaneCopiesReader), so a
+	// copy the list could not write or check fails the list.
+	copiesRead bool
 }
 
 // storedCopiesOf keeps the own positions and copies existingLanePositions read for already stored
@@ -617,6 +637,10 @@ func takeListLanes(ctx context.Context, s SpendAndCreateMultiStore, list *SpendA
 
 	l := &listLanes{store: store, list: list, txs: txs, positions: positions,
 		copies: make([][]uint64, len(txs)), wrote: make([]bool, len(txs))}
+
+	if reader, ok := s.(ParentLaneCopiesReader); ok {
+		l.copiesRead = reader.ParentLaneCopiesRead()
+	}
 
 	for i, parents := range list.ParentsInList {
 		l.copies[i] = inListParentLanes(txs[i], parents, positions)
@@ -817,9 +841,14 @@ func (l *listLanes) created(i int, ok bool) {
 // position the list took for a parent that was already stored names a position that parent never
 // held, which no other attempt's spends can answer either; when the child's spends did not answer
 // the real ones, the copy is removed.
-func (l *listLanes) settle(ctx context.Context, results []SpendAndCreateMultiResult) {
+//
+// When the store's parent check reads the copies (copiesRead), it returns an error for a repair that
+// failed and for a stored chained child whose record the list could not read to check its copy, so
+// the caller runs the list again: that run finds the child stored and its repeated spends answer the
+// copy. Otherwise it returns nil.
+func (l *listLanes) settle(ctx context.Context, results []SpendAndCreateMultiResult) error {
 	if l == nil {
-		return
+		return nil
 	}
 
 	var (
@@ -828,6 +857,8 @@ func (l *listLanes) settle(ctx context.Context, results []SpendAndCreateMultiRes
 		own     []uint64
 		parents [][]uint64
 		held    [][]uint64
+		// unread counts the stored chained children whose record the list's read did not return.
+		unread int
 	)
 
 	for i := range l.positions {
@@ -881,6 +912,8 @@ func (l *listLanes) settle(ctx context.Context, results []SpendAndCreateMultiRes
 				parents = append(parents, nil)
 				held = append(held, stored)
 			}
+		} else if results[i].Status == MultiTxExisted && len(l.list.ParentsInList[i]) > 0 {
+			unread++
 		}
 
 		reason := LaneBurnListFailed
@@ -905,16 +938,29 @@ func (l *listLanes) settle(ctx context.Context, results []SpendAndCreateMultiRes
 		l.store.BurnLanePositions(l.list.Options.Caller, reason, n)
 	}
 
-	if len(txids) == 0 {
-		return
+	var repairErr error
+
+	if len(txids) > 0 {
+		// A failed repair is counted by the store.
+		repairCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), listLaneRepairTimeout)
+		defer cancel()
+
+		repairErr = l.store.RepairParentLanePositions(repairCtx, txids, own, parents, held)
 	}
 
-	// The copy is shadow data: a failed repair is counted by the store and leaves the list's
-	// outcome as it is.
-	repairCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), listLaneRepairTimeout)
-	defer cancel()
+	if !l.copiesRead {
+		return nil
+	}
 
-	_ = l.store.RepairParentLanePositions(repairCtx, txids, own, parents, held)
+	if repairErr != nil {
+		return errors.NewStorageError("[SpendAndCreateMulti] the copy of their parents' lane positions was not written on %d chained children, which the parent check reads; the list is to run again", len(txids), repairErr)
+	}
+
+	if unread > 0 {
+		return errors.NewStorageError("[SpendAndCreateMulti] %d stored chained children could not be read to check their copy of their parents' lane positions, which the parent check reads; the list is to run again", unread)
+	}
+
+	return nil
 }
 
 // listItems gives each transaction of a list the options it is written with: ItemOptions(i), with
