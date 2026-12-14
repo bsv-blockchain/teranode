@@ -3,6 +3,7 @@ package blockassembly
 import (
 	"context"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
@@ -10,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
+	"github.com/bsv-blockchain/go-bt/v2"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
@@ -19,8 +22,14 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	blobopts "github.com/bsv-blockchain/teranode/stores/blob/options"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
+	utxoaerospike "github.com/bsv-blockchain/teranode/stores/utxo/aerospike"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
+	testAerospike "github.com/bsv-blockchain/teranode/test/utils/aerospike"
+	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
+	"github.com/bsv-blockchain/teranode/util/test"
 	"github.com/stretchr/testify/require"
 )
 
@@ -44,6 +53,8 @@ type failingMarkStore struct {
 	failBlockIDs bool
 	// duringMark runs inside every unmined mark, while the scratch files exist.
 	duringMark func()
+	// lanePositions are the records' lane positions, read with fields.LanePosition.
+	lanePositions map[chainhash.Hash]uint64
 }
 
 func (s *failingMarkStore) BatchDecorate(_ context.Context, items []*utxo.UnresolvedMetaData, requested ...fields.FieldName) error {
@@ -57,6 +68,14 @@ func (s *failingMarkStore) BatchDecorate(_ context.Context, items []*utxo.Unreso
 
 		if wantBlockIDs && slices.Contains(s.onBestChain, it.Hash) {
 			it.Data = &meta.Data{BlockIDs: []uint32{s.blockID}}
+		}
+
+		if pos, ok := s.lanePositions[it.Hash]; ok && slices.Contains(requested, fields.LanePosition) {
+			if it.Data == nil {
+				it.Data = &meta.Data{}
+			}
+
+			it.Data.LanePosition = pos
 		}
 	}
 
@@ -369,6 +388,129 @@ func TestMarkNetUnminedMoveBackTxs_RemarksWhatTheBestChainMinedMeanwhile(t *test
 
 	require.ElementsMatch(t, txs, store.marked())
 	require.Equal(t, [][]chainhash.Hash{{txs[1]}}, store.remarked, "the one mined on the best chain is marked as on it again")
+}
+
+// At utxostore_laneMigration lanes no mined write fills block IDs, so a moveBack transaction is on the
+// best chain when a lane row of it takes its position. One the lane index cannot judge goes to the
+// recheck, neither marked again nor failing the reset.
+func TestMarkNetUnminedMoveBackTxs_AtLanesJudgesTheBestChainByLaneRows(t *testing.T) {
+	lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil)
+	t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
+
+	ba, store, items := markerWithStore(t)
+	ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+	best, _, err := ba.blockchainClient.GetBestBlockHeader(t.Context())
+	require.NoError(t, err)
+
+	_, bestMeta, err := ba.blockchainClient.GetBlockHeader(t.Context(), best.Hash())
+	require.NoError(t, err)
+
+	// The best block's row takes lane 1 positions 5 and 6.
+	rows, err := lane.BuildMapRows(1, roaring64.BitmapOf(5, 6))
+	require.NoError(t, err)
+
+	idx := lane.NewIndex(lane.DefaultSettleDepth)
+	require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: bestMeta.ID, Height: bestMeta.Height, Hash: *best.Hash(), Parent: *best.HashPrevBlock, TxCount: 1}, rows))
+	require.NoError(t, idx.SetTip(*best.Hash()))
+	lanereader.InstallIndex(ulogger.TestLogger{}, idx, lane.DefaultSettleDepth)
+
+	txs := hashesNamed("lr0", "lr1", "lr2")
+	store.lanePositions = map[chainhash.Hash]uint64{
+		txs[0]: lane.Pack(1, 9), // no row takes it
+		txs[1]: lane.Pack(1, 5), // the best block took it
+		txs[2]: lane.Pack(1, 3), // below what the index holds: it cannot tell
+	}
+
+	back := &model.Block{Subtrees: []*chainhash.Hash{seedSubtreeWithTxs(t, items, txs...)}}
+
+	require.NoError(t, ba.markNetUnminedMoveBackTxs(t.Context(), []blockWithMeta{{block: back, meta: validBlockMeta()}}, nil))
+
+	require.ElementsMatch(t, txs, store.marked())
+	require.Equal(t, [][]chainhash.Hash{{txs[1]}}, store.remarked, "the one a row of the best chain took is marked as on it again")
+	require.Equal(t, map[chainhash.Hash]struct{}{txs[2]: {}}, ba.skippedForkRecheck, "the one the index cannot judge is left for the recheck")
+
+	require.NoError(t, ba.recheckSkippedForkMarks(t.Context()))
+	require.Equal(t, map[chainhash.Hash]struct{}{txs[2]: {}}, ba.skippedForkRecheck, "a recheck the index still cannot judge keeps it owed")
+}
+
+// At utxostore_laneMigration lanes a reset's mark off removes a creating record's markOwed stamp and
+// writes no unminedSince, on a creating record or a mined one.
+func TestMarkNetUnminedMoveBackTxs_AtLanesRemovesOnlyTheStamp(t *testing.T) {
+	ctx := t.Context()
+
+	lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil)
+	t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
+
+	aerospikeURL, cleanup, err := testAerospike.InitAerospikeContainer()
+	test.SkipIfContainerUnavailable(t, err)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = cleanup() })
+
+	u, err := url.Parse(aerospikeURL)
+	require.NoError(t, err)
+
+	storeSettings := test.CreateBaseTestSettings(t)
+	store, err := utxoaerospike.New(ctx, ulogger.TestLogger{}, storeSettings, u)
+	require.NoError(t, err)
+	require.NoError(t, store.SetBlockHeight(1000))
+
+	storeSettings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+	// The parent carries a lane position, which a spend at lanes needs.
+	parent := laneTestTx(t, 7301)
+	_, err = store.Create(ctx, parent, 100, utxo.WithLanePosition(lane.Pack(1, 7301)))
+	require.NoError(t, err)
+
+	// stuck is a creating record whose only input a rival took, so the mark on stamps it markOwed.
+	stuck := laneTestChild(t, parent)
+	md, err := store.Create(ctx, stuck, 900, utxo.WithCreating(true))
+	require.NoError(t, err)
+
+	rival := laneTestChild(t, parent)
+	rival.Outputs[0].Satoshis = 400
+	_, err = store.Spend(ctx, rival, 901, utxo.IgnoreFlags{SkipUTXOHashCheck: true})
+	require.NoError(t, err)
+	require.NoError(t, store.ReleaseSpendLease(ctx, stuck.TxIDChainHash(), md.Attempt, md.Attempt))
+	require.Error(t, store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*stuck.TxIDChainHash()}, true))
+
+	items := setupBlockAssemblyTest(t)
+	setSubtreeRetryBackoff(t)
+
+	ba := items.blockAssembler
+	ba.utxoStore = store
+	ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+	best, _, err := ba.blockchainClient.GetBestBlockHeader(ctx)
+	require.NoError(t, err)
+
+	_, bestMeta, err := ba.blockchainClient.GetBlockHeader(ctx, best.Hash())
+	require.NoError(t, err)
+
+	// mined has no unminedSince, as a mined transaction's record has.
+	mined := laneTestTx(t, 7302)
+	_, err = store.Create(ctx, mined, 100, utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: bestMeta.ID, BlockHeight: 100, OnLongestChain: true}))
+	require.NoError(t, err)
+
+	read := func(tx *bt.Tx) *meta.Data {
+		got, err := store.Get(ctx, tx.TxIDChainHash(), fields.MarkOwed, fields.UnminedSince, fields.Creating)
+		require.NoError(t, err)
+
+		return got
+	}
+
+	stuckBefore := read(stuck)
+	require.True(t, stuckBefore.MarkOwed, "precondition: the creating record is stamped")
+	require.Zero(t, read(mined).UnminedSince, "precondition: the mined record has no unminedSince")
+
+	back := &model.Block{Subtrees: []*chainhash.Hash{seedSubtreeWithTxs(t, items, *stuck.TxIDChainHash(), *mined.TxIDChainHash())}}
+	require.NoError(t, ba.markNetUnminedMoveBackTxs(ctx, []blockWithMeta{{block: back, meta: validBlockMeta()}}, nil))
+
+	stuckAfter := read(stuck)
+	require.False(t, stuckAfter.MarkOwed, "the block left the chain, so the stamp is gone")
+	require.True(t, stuckAfter.Creating)
+	require.Equal(t, stuckBefore.UnminedSince, stuckAfter.UnminedSince, "no unminedSince written on the creating record")
+	require.Zero(t, read(mined).UnminedSince, "no unminedSince written on the mined record")
 }
 
 func TestMarkNetUnminedMoveBackTxs_AFailedCheckAgainstTheBestChainFailsTheReset(t *testing.T) {

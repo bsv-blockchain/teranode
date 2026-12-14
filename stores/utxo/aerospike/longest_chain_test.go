@@ -469,7 +469,7 @@ func TestMarkTransactionsOnLongestChain_KeepsEarlierUnminedSince(t *testing.T) {
 
 // At utxostore_laneMigration lanes a reorg or reset mark writes no unminedSince, either way: the
 // lane rows say what is mined. At shadow the same calls still write it.
-func TestMarkTransactionsOnLongestChain_AtLanesWritesNothing(t *testing.T) {
+func TestMarkTransactionsOnLongestChain_AtLanesWritesOnlyTheStamp(t *testing.T) {
 	t.Parallel()
 
 	for _, tc := range []struct {

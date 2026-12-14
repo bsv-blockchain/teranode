@@ -46,6 +46,7 @@ import (
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/retry"
 	"github.com/bsv-blockchain/teranode/util/tracing"
 	"github.com/ordishs/gocore"
@@ -7138,6 +7139,26 @@ func (stp *SubtreeProcessor) checkMarkNotOnLongestChain(ctx context.Context, inv
 		lastBlockHeaderIDs[header.ID] = true
 	}
 
+	// At utxostore_laneMigration lanes no mined write fills block IDs, so a transaction a lane row of
+	// the chain left after the invalid block takes stays on it, and one the lane index cannot judge is
+	// not marked: the mark off would remove the markOwed stamp of a creating record that may be mined.
+	var (
+		laneSnap *lane.IndexSnapshot
+		laneView *lane.ChainView
+		unjudged int
+	)
+
+	readFields := []fields.FieldName{fields.BlockIDs}
+
+	atLanes := stp.settings != nil && stp.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes
+	if atLanes {
+		readFields = append(readFields, fields.LanePosition)
+
+		if laneSnap = lanereader.Current().Snapshot(); laneSnap != nil {
+			laneView, _ = laneSnap.ViewFrom(*invalidBlock.Header.HashPrevBlock)
+		}
+	}
+
 	txMetas := make([]*meta.Data, len(markNotOnLongestChain))
 	g, gCtx := errgroup.WithContext(ctx)
 	// Use SafeSetLimit (matching every other SetLimit call in this file): it
@@ -7151,7 +7172,7 @@ func (stp *SubtreeProcessor) checkMarkNotOnLongestChain(ctx context.Context, inv
 	for idx, hash := range markNotOnLongestChain {
 		h := hash // per-iteration copy for pointer safety
 		g.Go(func() error {
-			txMeta, err := stp.utxoStore.Get(gCtx, &h, fields.BlockIDs)
+			txMeta, err := stp.utxoStore.Get(gCtx, &h, readFields...)
 			if err != nil {
 				return errors.NewProcessingError("[reorgBlocks] error getting transaction from utxo store", err)
 			}
@@ -7171,6 +7192,17 @@ func (stp *SubtreeProcessor) checkMarkNotOnLongestChain(ctx context.Context, inv
 		if txMeta == nil {
 			// transaction not found, not OK
 			return nil, errors.NewProcessingError("[reorgBlocks] transaction %s not found on longest chain", hash.String())
+		}
+
+		if atLanes && lane.Valid(txMeta.LanePosition) {
+			taken, judged := lanereader.JudgeTaken(laneSnap, laneView, txMeta.LanePosition)
+			if !judged {
+				unjudged++
+			}
+
+			if taken || !judged {
+				continue
+			}
 		}
 
 		if len(txMeta.BlockIDs) == 1 && txMeta.BlockIDs[0] == invalidBlock.ID {
@@ -7199,6 +7231,10 @@ func (stp *SubtreeProcessor) checkMarkNotOnLongestChain(ctx context.Context, inv
 				}
 			}
 		}
+	}
+
+	if unjudged > 0 {
+		stp.logger.Warnf("[reorgBlocks] the lane index cannot judge %d transactions of invalid block %s against the chain, so they are not marked off it", unjudged, invalidBlock.String())
 	}
 
 	return checkMarkNotOnLongestChain, nil

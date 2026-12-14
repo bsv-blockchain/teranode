@@ -13,8 +13,11 @@ import (
 	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
+	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
+	"github.com/bsv-blockchain/teranode/util/lane"
+	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/retry"
 )
 
@@ -567,11 +570,13 @@ func (b *BlockAssembler) recheckSkippedForkMarks(ctx context.Context) error {
 		hashes = append(hashes, hash)
 	}
 
+	// Cleared first, so a hash the check could not judge, which it adds back, stays owed.
+	b.skippedForkRecheck = nil
+
 	if _, err := b.remarkOnBestChain(ctx, hashes); err != nil {
+		b.addSkippedForkRecheck(hashes)
 		return errors.NewProcessingError("[recheckSkippedForkMarks] error checking %d transactions written off the longest chain", len(hashes), err)
 	}
-
-	b.skippedForkRecheck = nil
 
 	return nil
 }
@@ -1770,11 +1775,30 @@ func (b *BlockAssembler) branchOnlyTxs(ctx context.Context, hashes []chainhash.H
 // branchOnlyMeta is branchOnlyTxs returning each transaction's record, read with its block ids
 // and the extra fields asked for, and also the hashes whose transaction a block of the best chain
 // contains.
+//
+// At utxostore_laneMigration lanes no mined write fills block ids, so a transaction is also on the
+// best chain when a lane row of that chain takes its lane position. One the lane index cannot judge
+// is in neither result: it goes to skippedForkRecheck, whose recheck marks it on the longest chain
+// once the index finds it there, and nothing marks it off meanwhile.
 func (b *BlockAssembler) branchOnlyMeta(ctx context.Context, hashes []chainhash.Hash, staleIDs map[uint32]struct{}, best *model.BlockHeader, extra ...fields.FieldName) ([]*utxo.UnresolvedMetaData, []chainhash.Hash, error) {
 	kept := make([]*utxo.UnresolvedMetaData, 0, len(hashes))
-	var mined []chainhash.Hash
+	var mined, undecided []chainhash.Hash
 	requested := append([]fields.FieldName{fields.BlockIDs}, extra...)
 	onBest := make(map[uint32]bool)
+
+	var (
+		laneSnap *lane.IndexSnapshot
+		laneView *lane.ChainView
+	)
+
+	atLanes := b.settings != nil && b.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes
+	if atLanes {
+		requested = append(requested, fields.LanePosition)
+
+		if laneSnap = lanereader.Current().Snapshot(); laneSnap != nil {
+			laneView, _ = laneSnap.ViewFrom(*best.Hash())
+		}
+	}
 
 	for start := 0; start < len(hashes); start += resetExistenceChunkSize {
 		b.heartbeat.BeatIfStarted()
@@ -1822,8 +1846,24 @@ func (b *BlockAssembler) branchOnlyMeta(ctx context.Context, hashes []chainhash.
 				}
 			}
 
+			if atLanes && u.Data != nil && lane.Valid(u.Data.LanePosition) {
+				switch taken, judged := lanereader.JudgeTaken(laneSnap, laneView, u.Data.LanePosition); {
+				case taken:
+					mined = append(mined, chunk[i])
+					continue next
+				case !judged:
+					undecided = append(undecided, chunk[i])
+					continue next
+				}
+			}
+
 			kept = append(kept, u)
 		}
+	}
+
+	if len(undecided) > 0 {
+		b.logger.Warnf("[branchOnlyMeta] the lane index cannot judge %d of %d transactions against the best chain %s, first %s: left for the recheck", len(undecided), len(hashes), best.Hash(), undecided[0])
+		b.addSkippedForkRecheck(undecided)
 	}
 
 	return kept, mined, nil
