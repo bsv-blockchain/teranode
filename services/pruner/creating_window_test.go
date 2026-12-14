@@ -3,6 +3,7 @@ package pruner
 import (
 	"cmp"
 	"context"
+	"database/sql"
 	"fmt"
 	"slices"
 	"testing"
@@ -321,6 +322,14 @@ func TestCreatingBandReachesAnOldRecordWithinItsCycle(t *testing.T) {
 	again, err := chain.client.GetState(t.Context(), creatingSweepBandStartKey)
 	require.NoError(t, err)
 	require.Equal(t, recorded, again, "the start is recorded once")
+}
+
+// A missing state key reaches the pruner through the blockchain service's gRPC error wrapping, and is
+// still read as "nothing recorded"; any other failure is not.
+func TestCreatingBandStartReadsAMissingKeyOverGRPC(t *testing.T) {
+	require.True(t, isNoStateEntry(errors.UnwrapGRPC(errors.WrapGRPC(sql.ErrNoRows))))
+	require.True(t, isNoStateEntry(sql.ErrNoRows))
+	require.False(t, isNoStateEntry(errors.UnwrapGRPC(errors.WrapGRPC(errors.NewServiceError("connection refused")))))
 }
 
 // The band's slice is its range over the cycle, rounded up, and never more than 18 heights.
