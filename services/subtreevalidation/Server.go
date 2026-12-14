@@ -872,7 +872,8 @@ func (u *Server) checkSubtreeFromBlock(ctx context.Context, request *subtreevali
 		return false, errors.NewError("[CheckSubtree] failed to get lock for subtree %s due to timeout", hash.String())
 	}
 
-	u.loadLaneChain(ctx, previousBlockHash)
+	// The chain the already-mined checks judge lane positions on, at lanes.
+	chainTip := previousBlockHash
 
 	// get the previous block headers on this chain and pass into the validation
 	blockHeaderIDs, err := u.blockchainClient.GetBlockHeaderIDs(ctx, previousBlockHash, uint64(u.settings.GetUtxoStoreBlockHeightRetention()*2))
@@ -1031,7 +1032,7 @@ func (u *Server) checkSubtreeFromBlock(ctx context.Context, request *subtreevali
 			ctx,
 			v,
 			request.BlockHeight,
-			blockIds,
+			blockIds, chainTip,
 			validatorOptions...,
 		); err != nil {
 			return false, errors.NewProcessingError("[CheckSubtree] Failed to validate legacy subtree %s", hash.String(), err)
@@ -1077,7 +1078,7 @@ func (u *Server) checkSubtreeFromBlock(ctx context.Context, request *subtreevali
 		ctx,
 		v,
 		request.BlockHeight,
-		blockIds,
+		blockIds, chainTip,
 		peerValidatorOptions...,
 	); err != nil {
 		return false, errors.NewProcessingError("[CheckSubtree] Failed to validate subtree %s", hash.String(), err)

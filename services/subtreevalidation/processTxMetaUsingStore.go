@@ -204,6 +204,7 @@ func (u *Server) decorateReadPath(skipCachePopulation bool) (utxo.Store, []field
 //   - txHashes: Slice of transaction hashes to process
 //   - txMetaSlice: Pre-allocated slice to store retrieved metadata
 //   - blockIds: Block IDs of the current chain, used to resolve conflicting txs
+//   - chainTip: the block whose chain blockIds holds; at utxostore_laneMigration lanes the already-mined checks judge lane positions on its chain
 //   - batched: If true, uses batch operations for retrieval
 //   - failFast: If true, fails quickly when missing transaction threshold is exceeded
 //   - skipCachePopulation: If true, reads bypass the txmeta cache and ask for the
@@ -218,15 +219,15 @@ func (u *Server) decorateReadPath(skipCachePopulation bool) (utxo.Store, []field
 // individual GetMeta calls. It will return a ThresholdExceededError if failFast
 // is true and the number of missing transactions exceeds the configured threshold.
 func (u *Server) processTxMetaUsingStore(ctx context.Context, txHashes []chainhash.Hash, txMetaSlice []metaSliceItem,
-	blockIds map[uint32]bool, batched bool, failFast bool, skipCachePopulation bool) (int, error) {
-	return u.processTxMetaUsingStoreAllowing(ctx, txHashes, txMetaSlice, blockIds, batched, failFast, skipCachePopulation, 0)
+	blockIds map[uint32]bool, chainTip *chainhash.Hash, batched bool, failFast bool, skipCachePopulation bool) (int, error) {
+	return u.processTxMetaUsingStoreAllowing(ctx, txHashes, txMetaSlice, blockIds, chainTip, batched, failFast, skipCachePopulation, 0)
 }
 
 // processTxMetaUsingStoreAllowing is processTxMetaUsingStore with the fail-fast miss
 // threshold raised by missAllowance, for misses already explained, such as txs the
 // validator rejected as conflicting, which are not in the store either.
 func (u *Server) processTxMetaUsingStoreAllowing(ctx context.Context, txHashes []chainhash.Hash, txMetaSlice []metaSliceItem,
-	blockIds map[uint32]bool, batched bool, failFast bool, skipCachePopulation bool, missAllowance int) (int, error) {
+	blockIds map[uint32]bool, chainTip *chainhash.Hash, batched bool, failFast bool, skipCachePopulation bool, missAllowance int) (int, error) {
 	if len(txHashes) != len(txMetaSlice) {
 		return 0, errors.NewInvalidArgumentError("txHashes and txMetaSlice must be the same length")
 	}
@@ -377,7 +378,7 @@ func (u *Server) processTxMetaUsingStoreAllowing(ctx context.Context, txHashes [
 			})
 		}
 
-		if err := u.settleCollectedConflictingTxs(ctx, g.Wait(), &conflicting, txMetaSlice, blockIds); err != nil {
+		if err := u.settleCollectedConflictingTxs(ctx, g.Wait(), &conflicting, txMetaSlice, blockIds, chainTip); err != nil {
 			return int(missed.Load()), settledError(ctx, errProcessTxMetaSettle, err)
 		}
 
@@ -491,7 +492,7 @@ func (u *Server) processTxMetaUsingStoreAllowing(ctx context.Context, txHashes [
 			})
 		}
 
-		if err := u.settleCollectedConflictingTxs(ctx, g.Wait(), &conflicting, txMetaSlice, blockIds); err != nil {
+		if err := u.settleCollectedConflictingTxs(ctx, g.Wait(), &conflicting, txMetaSlice, blockIds, chainTip); err != nil {
 			return int(missed.Load()), settledError(ctx, errProcessTxMetaSettle, err)
 		}
 

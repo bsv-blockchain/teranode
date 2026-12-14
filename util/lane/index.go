@@ -440,9 +440,6 @@ func (s *IndexSnapshot) TipHeight() uint32 { return s.tipHeight }
 // AnchorHeight is the height of the newest folded block, 0 before any fold.
 func (s *IndexSnapshot) AnchorHeight() uint32 { return s.anchorHeight }
 
-// AnchorID is the newest folded block, valid when AnchorHeight is not 0.
-func (s *IndexSnapshot) AnchorID() uint32 { return s.anchorID }
-
 // TipID is the block ID of the main chain's tip.
 func (s *IndexSnapshot) TipID() uint32 { return s.tipID }
 

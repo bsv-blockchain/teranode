@@ -32,7 +32,6 @@ package lanereader
 
 import (
 	"context"
-	"reflect"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -102,11 +101,6 @@ type Reader struct {
 	logger      ulogger.Logger
 	source      Source
 	settleDepth uint32
-	// idsChecked holds PlaceOnIDs' checks of the block-ID sets in use, by the set's address, so most
-	// lookups of one validation reuse a scan; concurrent misses, a new snapshot or clearing it at
-	// maxIDSets can repeat one. Each entry holds its set, so no other map can take that address.
-	idsMu      sync.Mutex
-	idsChecked map[uintptr]*idsCheck
 	// startBlocks is how many main-chain blocks a build walks at least, maxWalk how far a walk back
 	// looks for a held block, and buildBatch and buildChunk a build's header batch and row chunk;
 	// the constants outside tests.
@@ -347,87 +341,6 @@ func (r *Reader) PlaceOnMain(pos uint64) Placement {
 	}
 
 	return p
-}
-
-// PlaceOnIDs answers where the chain whose blocks are ids mined lane position pos, as a caller that
-// holds its chain's block IDs judges it (ViewOfIDs). It does not say whether a block of ids is held
-// without rows.
-//
-// ids must not change once passed: the check of its blocks is kept for the set.
-func (r *Reader) PlaceOnIDs(ids map[uint32]bool, pos uint64) Placement {
-	v := r.ViewOfIDs(ids)
-	p := r.place(v, pos)
-
-	if p.Mined || p.Unjudged != "" {
-		return p
-	}
-
-	if r.unloadedAboveAnchor(v.Snapshot(), ids) {
-		return Placement{Unjudged: KindNotLoaded}
-	}
-
-	return p
-}
-
-// maxIDSets bounds Reader.idsChecked: more block-ID sets than validations run at once.
-const maxIDSets = 64
-
-// idsCheck is one block-ID set's unloadedAboveAnchor answer on one snapshot.
-type idsCheck struct {
-	snap     *lane.IndexSnapshot
-	ids      map[uint32]bool
-	unloaded bool
-}
-
-// unloadedAboveAnchor reports whether ids holds a block above s's anchor that s has not loaded (a
-// fork, or a block ahead of the follower), which may have taken a position unseen. The store holds a
-// block only after its parent, so the ids above the anchor are the ones numbered past it; the ids
-// below it are the anchor's ancestors, which the floor holds. ids must not change once asked about:
-// the answer is kept for the set until the snapshot changes.
-func (r *Reader) unloadedAboveAnchor(s *lane.IndexSnapshot, ids map[uint32]bool) bool {
-	key := reflect.ValueOf(ids).Pointer()
-
-	r.idsMu.Lock()
-	c := r.idsChecked[key]
-	r.idsMu.Unlock()
-
-	if c != nil && c.snap == s {
-		return c.unloaded
-	}
-
-	unloaded := false
-
-	for id := range ids {
-		if id > s.AnchorID() {
-			if state, _ := s.Block(id); state == lane.BlockNotLoaded {
-				unloaded = true
-
-				break
-			}
-		}
-	}
-
-	r.idsMu.Lock()
-	if r.idsChecked == nil || len(r.idsChecked) >= maxIDSets {
-		r.idsChecked = make(map[uintptr]*idsCheck, maxIDSets)
-	}
-
-	r.idsChecked[key] = &idsCheck{snap: s, ids: ids, unloaded: unloaded}
-	r.idsMu.Unlock()
-
-	return unloaded
-}
-
-// LoadChain loads the chain ending at the stored block hash into the index, as lanesView does, so a
-// later PlaceOnIDs over that chain's block IDs finds its blocks. It returns why it could not, or "".
-func (r *Reader) LoadChain(ctx context.Context, hash chainhash.Hash) string {
-	if r == nil {
-		return KindNotReady
-	}
-
-	_, noView, _ := r.lanesView(ctx, hash)
-
-	return noView
 }
 
 // PlaceOnChain answers where the chain ending at the stored block hash mined lane position pos,

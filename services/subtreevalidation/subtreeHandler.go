@@ -238,6 +238,13 @@ func (u *Server) validateAdmittedPeerSubtree(ctx context.Context, hash *chainhas
 		return 0, errors.NewProcessingError("[subtreesHandler] failed to get best block header meta during subtree validation")
 	}
 
+	// The chain the already-mined checks judge lane positions on, at lanes: the best block's, stored
+	// just before blockIds by the same update. None makes those checks fail rather than pass.
+	var chainTip *chainhash.Hash
+	if bestBlockHeader := u.bestBlockHeader.Load(); bestBlockHeader != nil {
+		chainTip = bestBlockHeader.Hash()
+	}
+
 	// Before the lock: a subtree that failed a moment ago from this URL is not fetched or
 	// validated again, and block validation, which does not consult the cache, is not made to
 	// wait on it.
@@ -275,7 +282,7 @@ func (u *Server) validateAdmittedPeerSubtree(ctx context.Context, hash *chainhas
 	// A nil subtree with no error means the subtree already existed in the store - another
 	// goroutine completed the write between TryLockIfFileNotExists and the in-store existence
 	// check. Nothing to clean up, and it is stored either way.
-	if _, err = u.ValidateSubtreeInternal(ctx, v, bestBlockHeaderMeta.Height+1, *blockIDsMap, validationOptions...); err != nil {
+	if _, err = u.ValidateSubtreeInternal(ctx, v, bestBlockHeaderMeta.Height+1, *blockIDsMap, chainTip, validationOptions...); err != nil {
 		u.recordFailedPeerSubtree(ctx, hash, v.BaseURL, err)
 
 		return 0, err
