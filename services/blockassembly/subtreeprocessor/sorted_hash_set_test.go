@@ -628,6 +628,11 @@ func TestSortedHashSet_FreezeContextEndsBetweenPartitions(t *testing.T) {
 		require.NoError(t, s.Put(chainhash.HashH([]byte(fmt.Sprintf("freeze-%d", i)))))
 	}
 
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.ErrorIs(t, s.FreezeContext(cancelled, 1), context.Canceled)
+	require.Nil(t, s.dir, "a freeze cancelled before it starts allocates no directory")
+
 	ctx := &cancelAfterCtx{Context: context.Background(), n: 3}
 
 	require.ErrorIs(t, s.FreezeContext(ctx, 1), context.Canceled)
