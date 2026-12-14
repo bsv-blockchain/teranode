@@ -789,15 +789,15 @@ func (v *ChainView) takenBelow(own []*indexRow, height uint32, skip func(uint32)
 	return byRow, byFloor, true
 }
 
-// BlocksWithoutRows counts the loaded blocks of the chain, not folded, that hold no row: blocks
-// loaded before their mined step inserted rows, and blocks stored without any. A position no row of
-// the chain takes may be in one of them, so a reader cannot call it unmined, or a block's rows
-// unrepeated, while any is left. It walks every block the index holds.
+// BlocksWithoutRows counts the blocks of the chain the index holds, folded ones included, that hold
+// no row: blocks loaded before their mined step inserted rows, and blocks stored without any. A
+// position no row of the chain takes may be in one of them, so a reader cannot call it unmined, or a
+// block's rows unrepeated, while any is left. It walks every block the index holds.
 func (v *ChainView) BlocksWithoutRows() int {
 	n := 0
 
 	for id, b := range v.snap.blocks {
-		if b.hasRows || b.folded {
+		if b.hasRows {
 			continue
 		}
 

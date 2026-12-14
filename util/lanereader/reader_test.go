@@ -2170,7 +2170,7 @@ func TestReaderCarriesOnFromItsFloorsPastAGap(t *testing.T) {
 }
 
 // A block loaded before its mined step and folded with no rows takes them when they land, however
-// late: its positions leave the floor's list.
+// late: its positions leave the floor's list. Until then the lanes checks are not judged.
 func TestReaderFoldsTheLateRowsOfAFoldedBlock(t *testing.T) {
 	engines(t, func(t *testing.T, store blockchainstore.Store) {
 		ctx := t.Context()
@@ -2178,18 +2178,39 @@ func TestReaderFoldsTheLateRowsOfAFoldedBlock(t *testing.T) {
 
 		b1 := c.mined(nil, takes(t, 4, 1))
 		pending := c.add(b1)
-		top := c.mined(pending)
+		top := c.mined(pending, takes(t, 5, 1))
 
 		r := newReader(ulogger.TestLogger{}, store, 2)
 		follow(t, r)
 
-		c.minedLine(top, 3)
+		// Every other block holds rows, so pending is the only block of the chain without any.
+		tip := top
+		for i := range 3 {
+			tip = c.mined(tip, takes(t, 5, uint64(2+i))) //nolint:gosec // a small test position
+		}
+
 		follow(t, r)
 		require.True(t, r.Snapshot().Folded(pending.id))
 		require.Equal(t, lane.Answer{}, r.MainView().Lookup(lane.Pack(4, 2)))
 
+		// Until its rows come, the lanes checks give no "not taken" on its chain.
+		verdict := r.ParentJudge(ctx, tip.hash).JudgeParent(chainhash.Hash{1}, lane.Pack(4, 2), false)
+		require.Equal(t, model.LaneParentVerdict{Unjudged: KindNoRows}, verdict)
+
+		taken, unjudged, err := r.BlockRepeats(ctx, tip.hash, takes(t, 4, 2))
+		require.NoError(t, err)
+		require.Zero(t, taken)
+		require.Equal(t, KindNoRows, unjudged)
+
+		// Once they are stored, the duplicate check reads them and finds the repeat.
 		require.NoError(t, store.InsertLaneMapRows(ctx, pending.id, takes(t, 4, 2)))
 		require.NoError(t, store.SetBlockMinedSet(ctx, &pending.hash, nil))
+
+		taken, unjudged, err = r.BlockRepeats(ctx, tip.hash, takes(t, 4, 2))
+		require.NoError(t, err)
+		require.Empty(t, unjudged)
+		require.Equal(t, uint64(1), taken)
+
 		r.rereadRows(ctx)
 
 		require.Equal(t, lane.Answer{Mined: true, Via: lane.ViaFloor}, r.MainView().Lookup(lane.Pack(4, 2)))
