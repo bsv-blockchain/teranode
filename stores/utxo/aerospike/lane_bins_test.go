@@ -7,6 +7,7 @@ import (
 
 	"github.com/bsv-blockchain/aerospike-client-go/v8"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
+	"github.com/bsv-blockchain/teranode/errors"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util/lane"
@@ -156,6 +157,37 @@ func TestRepairParentLanePositionsNeedsACopyPerRecord(t *testing.T) {
 
 	require.Error(t, s.RepairParentLanePositions(t.Context(), []chainhash.Hash{{1}}, []uint64{lane.Pack(1, 1)}, nil, nil))
 	require.Error(t, s.RepairParentLanePositions(t.Context(), []chainhash.Hash{{1}}, nil, [][]uint64{{lane.Pack(1, 1)}}, nil))
+}
+
+// A node refuses a batch over its batch-max-requests whole, so a large repair is sent in chunks, and a
+// chunk that fails fails the repair while the others are still sent.
+func TestRepairParentLanePositionsSendsChunks(t *testing.T) {
+	const n = 2*laneRepairChunk + 10
+
+	var sizes []int
+
+	s := &Store{settings: test.CreateBaseTestSettings(t), namespace: "test", setName: "txs",
+		batchOperateFn: func(_ *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+			sizes = append(sizes, len(records))
+			if len(sizes) == 2 {
+				return aerospike.ErrNetwork
+			}
+
+			return nil
+		}}
+
+	txids := make([]chainhash.Hash, n)
+	own := make([]uint64, n)
+	parents := make([][]uint64, n)
+
+	for i := range txids {
+		txids[i] = chainhash.Hash{byte(i), byte(i >> 8), 1}
+		own[i] = lane.Pack(2, uint64(i)) //nolint:gosec // a small test index
+		parents[i] = []uint64{lane.Pack(1, 1)}
+	}
+
+	require.ErrorIs(t, s.RepairParentLanePositions(t.Context(), txids, own, parents, nil), errors.ErrStorageError)
+	require.Equal(t, []int{laneRepairChunk, laneRepairChunk, 10}, sizes, "every chunk is sent, each under the limit")
 }
 
 // The repair and the read of a list's stored records are sent with their batch timeouts cut to the

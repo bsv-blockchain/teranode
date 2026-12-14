@@ -364,34 +364,45 @@ func (s *Store) RepairParentLanePositions(ctx context.Context, txids []chainhash
 		return nil
 	}
 
-	batchPolicy, err := s.deadlineBatchPolicy(ctx)
-	if err != nil {
-		utxo.CountLaneParentCopyRepairs(laneStoreName, 0, len(records))
-		return errors.NewContextCanceledError("[RepairParentLanePositions] no time left for %d parent lane copies", len(records), err)
-	}
-
-	err = s.batchOperate(batchPolicy, records)
-
 	written, failed := 0, 0
 
-	for _, r := range records {
-		var aErr *aerospike.AerospikeError
+	defer func() { utxo.CountLaneParentCopyRepairs(laneStoreName, written, failed) }()
 
-		switch recErr := r.BatchRec().Err; {
-		case err == nil && recErr == nil:
-			written++
-		case err == nil && errors.As(recErr, &aErr) && aErr.ResultCode == types.FILTERED_OUT:
-			// The record was replaced, or another attempt changed the copy, since it was read: it is
-			// left as it is.
-		default:
-			failed++
+	var sendErr error
+
+	// Sent in chunks well under a node's batch-max-requests (5,000 by default), which refuses a
+	// larger batch whole, so a list with many copies to repair can still repair them.
+	for start := 0; start < len(records); start += laneRepairChunk {
+		chunk := records[start:min(start+laneRepairChunk, len(records))]
+
+		batchPolicy, err := s.deadlineBatchPolicy(ctx)
+		if err != nil {
+			failed += len(records) - start
+			return errors.NewContextCanceledError("[RepairParentLanePositions] no time left for %d of %d parent lane copies", len(records)-start, len(records), err)
+		}
+
+		err = s.batchOperate(batchPolicy, chunk)
+		if err != nil && sendErr == nil {
+			sendErr = err
+		}
+
+		for _, r := range chunk {
+			var aErr *aerospike.AerospikeError
+
+			switch recErr := r.BatchRec().Err; {
+			case err == nil && recErr == nil:
+				written++
+			case err == nil && errors.As(recErr, &aErr) && aErr.ResultCode == types.FILTERED_OUT:
+				// The record was replaced, or another attempt changed the copy, since it was read: it
+				// is left as it is.
+			default:
+				failed++
+			}
 		}
 	}
 
-	utxo.CountLaneParentCopyRepairs(laneStoreName, written, failed)
-
-	if err != nil {
-		return errors.NewStorageError("[RepairParentLanePositions] writing %d parent lane copies", len(records), err)
+	if sendErr != nil {
+		return errors.NewStorageError("[RepairParentLanePositions] writing %d parent lane copies", len(records), sendErr)
 	}
 
 	if failed > 0 {
@@ -400,6 +411,9 @@ func (s *Store) RepairParentLanePositions(ctx context.Context, txids []chainhash
 
 	return nil
 }
+
+// laneRepairChunk is the most parent lane copies RepairParentLanePositions sends in one batch.
+const laneRepairChunk = 1024
 
 // countLaneCheckpointSpends counts the outputs of a spend that carried lane.CheckpointSpender, on a
 // server the start-up probe found writing the slot, as carried=checkpoint, and as not carried
