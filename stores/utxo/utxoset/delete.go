@@ -1,7 +1,10 @@
 package utxoset
 
 import (
+	"bytes"
+	"cmp"
 	"context"
+	"slices"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
@@ -91,14 +94,14 @@ WITH k AS (
 ),
 UTXOs AS (
     DELETE FROM utxo u
-     WHERE u.leaf = ANY ($5::smallint[])
+     WHERE u.leaf = $5::smallint
        AND u.ukey = ANY (ARRAY(
              SELECT c.ukey
                FROM k
               CROSS JOIN LATERAL (
                 SELECT x.ukey
                   FROM utxo x
-                 WHERE x.leaf = k.leaf AND x.ukey >= k.lo AND x.ukey <= k.hi AND x.txid = k.txid
+                 WHERE x.leaf = $5::smallint AND x.ukey >= k.lo AND x.ukey <= k.hi AND x.txid = k.txid
                 OFFSET 0
               ) AS c))
        AND (u.txid IN (SELECT unnest($2::bytea[]))) IS TRUE
@@ -118,7 +121,7 @@ undo AS (
 ),
 ident AS (
     DELETE FROM tx_ident i
-     WHERE i.leaf = ANY ($5::smallint[]) AND i.txid = ANY ($2::bytea[])
+     WHERE i.leaf = $5::smallint AND i.txid = ANY ($2::bytea[])
     RETURNING i.created_height, i.txid
 ),
 mined AS (
@@ -180,7 +183,7 @@ func (s *Store) Delete(ctx context.Context, hash *chainhash.Hash) error {
 const deleteLockSQL = `
 SELECT (SELECT count(*) FROM (
           SELECT 1 FROM tx_ident i
-           WHERE i.leaf = ANY ($1::smallint[]) AND i.txid = ANY ($2::bytea[])
+           WHERE i.leaf = $1::smallint AND i.txid = ANY ($2::bytea[])
              FOR UPDATE OF i) AS a),
        (SELECT count(*) FROM (
           SELECT 1 FROM tx_mined m
@@ -188,7 +191,8 @@ SELECT (SELECT count(*) FROM (
              FOR UPDATE OF m) AS b)`
 
 // deleteOnce is one attempt of Delete: the rows taken first, then the delete, in one database
-// transaction.
+// transaction. Each leaf's transactions go through the two statements together, leaves in
+// ascending order and transactions in key order, so two batches take their rows in one order.
 func (s *Store) deleteOnce(ctx context.Context, hashes []chainhash.Hash) error {
 	dbTx, err := s.pool.Begin(ctx)
 	if err != nil {
@@ -197,22 +201,22 @@ func (s *Store) deleteOnce(ctx context.Context, hashes []chainhash.Hash) error {
 
 	defer func() { _ = dbTx.Rollback(ctx) }()
 
-	leaves := make([]int16, 0, len(hashes))
-	txids := make([][]byte, 0, len(hashes))
+	for _, group := range deleteLeafGroups(hashes) {
+		txids := make([][]byte, 0, len(group.hashes))
 
-	for i := range hashes {
-		leaves = append(leaves, LeafFor(hashes[i][:]))
-		txids = append(txids, hashes[i][:])
-	}
+		for i := range group.hashes {
+			txids = append(txids, group.hashes[i][:])
+		}
 
-	var idents, mined int64
+		var idents, mined int64
 
-	if err := dbTx.QueryRow(ctx, deleteLockSQL, distinctLeaves(leaves), txids).Scan(&idents, &mined); err != nil {
-		return errors.NewStorageError("[utxoset][Delete] lock", err)
-	}
+		if err := dbTx.QueryRow(ctx, inline(deleteLockSQL, lit{1, int64(group.leaf)}), txids).Scan(&idents, &mined); err != nil {
+			return errors.NewStorageError("[utxoset][Delete] lock", err)
+		}
 
-	if err := s.deleteIn(ctx, dbTx, hashes); err != nil {
-		return err
+		if err := s.deleteIn(ctx, dbTx, group.hashes); err != nil {
+			return err
+		}
 	}
 
 	if err := dbTx.Commit(ctx); err != nil {
@@ -232,10 +236,52 @@ func (s *Store) deleteOnce(ctx context.Context, hashes []chainhash.Hash) error {
 // It does not retry a deadlock itself. Inside a caller's transaction a deadlock has already
 // aborted that transaction, so only the caller can run it again from the start.
 func (s *Store) deleteIn(ctx context.Context, q querier, hashes []chainhash.Hash) error {
-	if len(hashes) == 0 {
-		return nil
+	for _, group := range deleteLeafGroups(hashes) {
+		if err := s.deleteLeaf(ctx, q, group); err != nil {
+			return err
+		}
 	}
 
+	return nil
+}
+
+// deleteLeafGroup is the transactions of one identity leaf, in key order and without repeats.
+type deleteLeafGroup struct {
+	leaf   int16
+	hashes []chainhash.Hash
+}
+
+// deleteLeafGroups splits a batch by leaf, leaves ascending. The two delete statements carry the
+// leaf in their text: given a list of leaves, the planner reads a small leaf whole through its
+// primary key on leaf alone and tests every row against the batch.
+func deleteLeafGroups(hashes []chainhash.Hash) []deleteLeafGroup {
+	sorted := slices.Clone(hashes)
+	slices.SortFunc(sorted, func(a, b chainhash.Hash) int {
+		if la, lb := LeafFor(a[:]), LeafFor(b[:]); la != lb {
+			return cmp.Compare(la, lb)
+		}
+
+		return bytes.Compare(a[:], b[:])
+	})
+	sorted = slices.Compact(sorted)
+
+	var groups []deleteLeafGroup
+
+	for _, h := range sorted {
+		leaf := LeafFor(h[:])
+		if len(groups) == 0 || groups[len(groups)-1].leaf != leaf {
+			groups = append(groups, deleteLeafGroup{leaf: leaf})
+		}
+
+		groups[len(groups)-1].hashes = append(groups[len(groups)-1].hashes, h)
+	}
+
+	return groups
+}
+
+// deleteLeaf runs deleteTxSQL for the transactions of one leaf.
+func (s *Store) deleteLeaf(ctx context.Context, q querier, group deleteLeafGroup) error {
+	hashes := group.hashes
 	leaves := make([]int16, 0, len(hashes))
 	txids := make([][]byte, 0, len(hashes))
 	los := make([][16]byte, 0, len(hashes))
@@ -256,9 +302,7 @@ func (s *Store) deleteIn(ctx context.Context, q querier, hashes []chainhash.Hash
 	// mined-only delete is not silently reported as zero.
 	var removed int64
 
-	// $5 is the distinct leaves, at most NumLeaves of them, for the two filters on leaf: matched
-	// against the per-key array instead, each row would be compared with the whole batch.
-	if err := q.QueryRow(ctx, deleteTxSQL, leaves, txids, los, his, distinctLeaves(leaves)).Scan(&removed); err != nil {
+	if err := q.QueryRow(ctx, inline(deleteTxSQL, lit{5, int64(group.leaf)}), leaves, txids, los, his).Scan(&removed); err != nil {
 		return errors.NewStorageError("[utxoset][Delete] remove", err)
 	}
 

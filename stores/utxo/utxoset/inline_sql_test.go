@@ -32,5 +32,4 @@ func TestInline(t *testing.T) {
 
 	require.Panics(t, func() { inline("SELECT $1", lit{2, 1}) }, "a parameter the text does not have")
 	require.Panics(t, func() { inline("SELECT $1", lit{1, 1}, lit{1, 2}) }, "one parameter given twice")
-	require.Equal(t, []int16{0, 3, 7}, distinctLeaves([]int16{7, 3, 3, 0, 7}))
 }

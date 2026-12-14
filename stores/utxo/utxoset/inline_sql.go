@@ -52,28 +52,7 @@ func scanByDesign(ctx context.Context, pool *pgxpool.Pool) (pgx.Tx, error) {
 }
 
 // statementCacheCapacity is how many prepared statements the pool keeps per connection (store.go).
-const statementCacheCapacity = 2048
-
-// distinctLeaves returns each leaf of leaves once, in leaf order.
-func distinctLeaves(leaves []int16) []int16 {
-	var seen [NumLeaves]bool
-
-	out := make([]int16, 0, NumLeaves)
-
-	for _, l := range leaves {
-		if !seen[l] {
-			seen[l] = true
-		}
-	}
-
-	for l := range seen {
-		if seen[l] {
-			out = append(out, int16(l)) //nolint:gosec // l < NumLeaves
-		}
-	}
-
-	return out
-}
+const statementCacheCapacity = 512
 
 // maxLits is the most parameters one statement has written in.
 const maxLits = 4

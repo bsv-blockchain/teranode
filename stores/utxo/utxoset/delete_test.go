@@ -1,7 +1,9 @@
 package utxoset
 
 import (
+	"bytes"
 	"context"
+	"slices"
 	"testing"
 	"time"
 
@@ -248,6 +250,63 @@ func TestDeleteLeavesOtherTransactionsAlone(t *testing.T) {
 	require.Equal(t, 3, countWhere(t, s, ctx, `SELECT count(*) FROM utxo WHERE txid = $1`, kh[:]))
 	require.Equal(t, 1, countWhere(t, s, ctx, `SELECT count(*) FROM tx_ident WHERE txid = $1`, kh[:]))
 	require.Equal(t, 1, countWhere(t, s, ctx, `SELECT count(*) FROM tx_body WHERE txid = $1`, kh[:]))
+}
+
+// TestDeleteBatchGoesLeafByLeafInKeyOrder: the delete statements carry one leaf in their text, so
+// a batch is split by leaf, leaves ascending and keys ascending without repeats, which is also
+// the order its rows are locked in.
+func TestDeleteBatchGoesLeafByLeafInKeyOrder(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newTestStore(t)
+
+	// Two transactions in one leaf and one in another.
+	first := LeafFor(mkTx(t, 1, 5_000).TxIDChainHash()[:])
+	byLeaf := map[int16][]chainhash.Hash{}
+	var other int16 = -1
+
+	for salt := uint64(5_000); len(byLeaf[first]) < 2 || other < 0; salt++ {
+		tx := mkTx(t, 1, salt)
+		h := *tx.TxIDChainHash()
+		leaf := LeafFor(h[:])
+
+		switch {
+		case leaf == first && len(byLeaf[first]) < 2:
+		case leaf != first && other < 0:
+			other = leaf
+		default:
+			continue
+		}
+
+		_, err := s.Create(ctx, tx, 100)
+		require.NoError(t, err)
+
+		byLeaf[leaf] = append(byLeaf[leaf], h)
+	}
+
+	var batch []chainhash.Hash
+	for _, hs := range byLeaf {
+		batch = append(batch, hs...)
+	}
+
+	batch = append(batch, batch[0])
+	slices.Reverse(batch)
+
+	groups := deleteLeafGroups(batch)
+	require.Len(t, groups, 2)
+	require.Less(t, groups[0].leaf, groups[1].leaf)
+
+	for _, g := range groups {
+		require.Len(t, g.hashes, len(byLeaf[g.leaf]))
+		require.True(t, slices.IsSortedFunc(g.hashes, func(a, b chainhash.Hash) int { return bytes.Compare(a[:], b[:]) }))
+	}
+
+	require.NoError(t, s.deleteOnce(ctx, batch))
+
+	for _, h := range batch {
+		require.Equal(t, 0, countWhere(t, s, ctx, `SELECT count(*) FROM utxo WHERE txid = $1`, h[:]))
+		require.Equal(t, 0, countWhere(t, s, ctx, `SELECT count(*) FROM tx_ident WHERE txid = $1`, h[:]))
+	}
 }
 
 // TestDeleteRemovesMembershipRows: the rewind tool deletes a transaction outright; its

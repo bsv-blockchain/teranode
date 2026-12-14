@@ -330,9 +330,9 @@ func pinnedStatements(journalPart, minedPart string) []pinnedStatement {
 		{name: "createSeedPlanLaneSQL", sql: createSeedPlanLaneSQL},
 		{name: "createSeedPlanSQL", sql: createSeedPlanSQL},
 		{name: "decorateSQL", sql: decorateSQL},
-		{name: "deleteLockSQL", sql: deleteLockSQL},
+		{name: "deleteLockSQL", sql: inline(deleteLockSQL, lit{1, pinLeaf}), leaf: true},
 		{name: "deleteLosersSQL", sql: deleteLosersSQL},
-		{name: "deleteTxSQL", sql: deleteTxSQL},
+		{name: "deleteTxSQL", sql: inline(deleteTxSQL, lit{5, pinLeaf}), leaf: true},
 		{name: "existingTxidsSQL", sql: inline(existingTxidsSQL, lit{5, pinFloor}), floor: true},
 		{name: "fencedRowsSQL", sql: fencedRowsSQL},
 		{name: "findLosersSQL", sql: inline(findLosersSQL, lit{1, pinFloor}, lit{2, pinFloor + int64(TxMinedPartitionBlocks)}), floor: true},
@@ -544,8 +544,9 @@ func planIssues(root pinNode, st pinnedStatement, partial map[string]bool, mined
 		case isPinTable(rel) && (n.NodeType == "Index Scan" || n.NodeType == "Index Only Scan") &&
 			!keyedCond(n.IndexCond) && !partial[n.IndexName]:
 			issues = append(issues, "full index scan of "+rel)
-		case n.NodeType == "Bitmap Index Scan" && n.IndexCond == "" && !partial[n.IndexName]:
-			issues = append(issues, "full bitmap scan of "+n.IndexName)
+		case n.NodeType == "Bitmap Index Scan" && !strings.HasPrefix(n.IndexName, "pg_") &&
+			!keyedCond(n.IndexCond) && !partial[n.IndexName]:
+			issues = append(issues, "unkeyed bitmap scan of "+n.IndexName)
 		case n.NodeType == "Hash Join" || n.NodeType == "Merge Join":
 			issues = append(issues, n.NodeType)
 		case n.NodeType == "Nested Loop" && len(n.Plans) == 2 && !probesByKey(n.Plans[1]):
@@ -793,13 +794,20 @@ func TestStorePinsEveryStatementPlan(t *testing.T) {
 
 	freshFailed := check("new database analysed while empty", version < 170000)
 
-	// A live node after an operator's ANALYZE: the leaf partitions hold rows, and the 288-block
-	// partitions ahead of the tip, and preserved_parent, are analysed while still empty.
-	for i := 0; i < 500; i++ {
+	// A new node's first analyse: a few hundred rows in each leaf partition, small enough that
+	// reading one whole is cheap in the planner's view.
+	for i := 0; i < 4000; i++ {
 		_, err := s.Create(ctx, mkTx(t, 2, uint64(10_000+i)), 100)
 		require.NoError(t, err)
 	}
 
+	_, err = s.pool.Exec(ctx, "ANALYZE")
+	require.NoError(t, err)
+
+	smallFailed := check("small leaf partitions", false)
+
+	// A live node after an operator's ANALYZE: the leaf partitions hold rows, and the 288-block
+	// partitions ahead of the tip, and preserved_parent, are analysed while still empty.
 	populateLeaves(t, s, ctx, 200_000)
 
 	_, err = s.pool.Exec(ctx, "ANALYZE")
@@ -816,6 +824,7 @@ func TestStorePinsEveryStatementPlan(t *testing.T) {
 	populatedFailed := check("populated", false)
 
 	require.Empty(t, freshFailed, "new database analysed while empty")
+	require.Empty(t, smallFailed, "small leaf partitions")
 	require.Empty(t, emptyFailed, "partitions analysed while empty")
 	require.Empty(t, populatedFailed, "populated")
 }

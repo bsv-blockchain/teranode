@@ -335,9 +335,11 @@ func New(ctx context.Context, logger ulogger.Logger, tSettings *settings.Setting
 	cfg.ConnConfig.RuntimeParams["enable_hashjoin"] = "off"
 	cfg.ConnConfig.RuntimeParams["enable_mergejoin"] = "off"
 
-	// Each distinct statement text is prepared once per connection and kept. The written-in leaf
-	// and body flag multiply some texts by up to 16, and a floor change briefly holds two, so the
-	// default 512 would evict and re-prepare hot statements.
+	// Each distinct statement text is prepared once per connection and kept with its plan, about
+	// 140 KB each on Postgres 16 and 19. The written-in leaf and body flag make up to 386 live
+	// texts, and each 288-block floor step brings up to 112 new ones, which take the place of the
+	// old floor's texts as those go unused: pgx evicts the least recently used. A larger cache
+	// would hold the dead floors' plans on every connection instead.
 	cfg.ConnConfig.StatementCacheCapacity = statementCacheCapacity
 
 	// A test seam: a benchmark counts the statements and commits a write issues. nil in production.
