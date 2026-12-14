@@ -5713,6 +5713,10 @@ func (b *BlockAssembler) counterConflictConfirmed(ctx context.Context, txHash ch
 					txHash.String(), parentHash.String(), vout, counterChild.String(), answer.BlockID)
 
 				return true, nil
+			case !rows.FloorValid() && rows.Snapshot().AnchorHeight() > 0:
+				// The index folded rows into its floors at a block the chain does not hold, so a folded
+				// row of the chain may have taken the position.
+				return false, errors.NewProcessingError("[validateUnminedTxInputs][%s] the lane index's floors are not on the chain judged, so it cannot call counter-conflicting tx %s unmined", txHash.String(), counterChild.String())
 			case rows.Snapshot().BeforeStart(counterMeta.LanePosition):
 				// As the pruner's lane judge: a position below what the index saw of its lane may be mined.
 				return false, errors.NewProcessingError("[validateUnminedTxInputs][%s] counter-conflicting tx %s has a lane position below what the lane index holds", txHash.String(), counterChild.String())

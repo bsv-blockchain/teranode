@@ -344,15 +344,17 @@ func TestBlockAssembly_ValidateUnminedTxInputs_CaseB_CounterConflictingOnChain(t
 	const confirmedBlockID = uint32(42)
 
 	takes := map[uint32][]uint64{905: {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, 1003: {20}, 1004: {61}}
-	rowsIdx := func(t *testing.T) *lane.Index { return counterLaneIndex(t, nil, takes, 0) }
+	rowsIdx := func(t *testing.T) *lane.Index { return counterLaneIndex(t, lane.DefaultSettleDepth, nil, takes, 0) }
+	// Settle depth 5: blocks up to 1005 are folded, so the floors are anchored above block 1003.
+	foldedIdx := func(t *testing.T) *lane.Index { return counterLaneIndex(t, 5, nil, takes, 0) }
 	// Block 1009 took 40 and 42; its row's hole at 41 spills and cannot be read back.
 	unreadIdx := func(t *testing.T) *lane.Index {
-		return counterLaneIndex(t, lane.NewOverflow(0, func(context.Context, uint32) ([]lane.MapRow, error) {
+		return counterLaneIndex(t, lane.DefaultSettleDepth, lane.NewOverflow(0, func(context.Context, uint32) ([]lane.MapRow, error) {
 			return nil, context.DeadlineExceeded
 		}, time.Second), map[uint32][]uint64{1009: {40, 42}}, 0)
 	}
 	// Block 1006's rows have not come.
-	pendingIdx := func(t *testing.T) *lane.Index { return counterLaneIndex(t, nil, takes, 1006) }
+	pendingIdx := func(t *testing.T) *lane.Index { return counterLaneIndex(t, lane.DefaultSettleDepth, nil, takes, 1006) }
 
 	for _, tc := range []struct {
 		name        string
@@ -380,6 +382,8 @@ func TestBlockAssembly_ValidateUnminedTxInputs_CaseB_CounterConflictingOnChain(t
 			&meta.Data{LanePosition: lane.Pack(1, 41)}, laneTestIDs(900, 1010), false, "is not loaded"},
 		{"lanes: a position below what the index saw fails closed", settings.LaneMigrationLanes, rowsIdx, 1010,
 			&meta.Data{LanePosition: lane.Pack(5, 20)}, laneTestIDs(900, 1010), false, "below what the lane index holds"},
+		{"lanes: floors anchored above the best block fail closed", settings.LaneMigrationLanes, foldedIdx, 1003,
+			&meta.Data{LanePosition: lane.Pack(1, 20)}, laneTestIDs(900, 1003), false, "floors are not on the chain judged"},
 		{"lanes: a main-chain block with no rows fails closed", settings.LaneMigrationLanes, pendingIdx, 1010,
 			&meta.Data{LanePosition: lane.Pack(1, 70)}, laneTestIDs(900, 1010), false, "main-chain block with no rows"},
 	} {
@@ -440,14 +444,14 @@ func TestBlockAssembly_ValidateUnminedTxInputs_CaseB_CounterConflictingOnChain(t
 }
 
 // counterLaneIndex holds blocks 900 to 1010 on one chain, each with a coinbase, and takes lane 1
-// positions as takes says. over, when set, is the index's spill budget; pending, when set, is a block
+// positions as takes says; blocks depth below 1010 are folded into the floors. over, when set, is the index's spill budget; pending, when set, is a block
 // whose rows have not come.
-func counterLaneIndex(t *testing.T, over *lane.Overflow, takes map[uint32][]uint64, pending uint32) *lane.Index {
+func counterLaneIndex(t *testing.T, depth uint32, over *lane.Overflow, takes map[uint32][]uint64, pending uint32) *lane.Index {
 	t.Helper()
 
-	idx := lane.NewIndex(lane.DefaultSettleDepth)
+	idx := lane.NewIndex(depth)
 	if over != nil {
-		idx = lane.NewIndexWithOverflow(lane.DefaultSettleDepth, over)
+		idx = lane.NewIndexWithOverflow(depth, over)
 	}
 
 	for h := uint32(900); h <= 1010; h++ {
