@@ -748,8 +748,12 @@ func judgesParentsAtLanes(t *testing.T, c parentsAtLanesCase) {
 	require.ErrorIs(t, err, c.wantErr)
 	require.Equal(t, c.invalid, errors.Is(err, errors.ErrBlockInvalid), "an invalid block: %v", err)
 
-	// An invalid block is stored marked invalid, as today; a block not judged is not stored.
+	// An invalid block is stored marked invalid, as today; a block not judged is not stored, and the
+	// block-found queue tries it again.
 	require.Equal(t, c.invalid, exists)
+
+	_, retried := newRetryTestServer(t, 3).blockRetryDelay(block.Hash(), err)
+	require.Equal(t, !c.invalid, retried, "the queue tries the block again: %v", err)
 
 	if c.invalid {
 		_, meta, metaErr := blockchainClient.GetBlockHeader(ctx, block.Hash())
