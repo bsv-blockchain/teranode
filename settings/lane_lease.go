@@ -25,9 +25,9 @@ const (
 	LaneMigrationLanes LaneMigration = "lanes"
 )
 
-// StopsMinedWrites reports whether this step stops every write of mined state to the records (the
-// mined write, quick validation's mined stamp, heal and mined-at-create, and the coinbase's
-// mined-at-create): lanes only. An unknown value keeps them.
+// StopsMinedWrites reports whether this step stops the mined write, quick validation's stamp of
+// records that already exist, and the coinbase's mined-at-create: lanes only. Quick validation's
+// own creates below the checkpoint still carry the block. An unknown value keeps them.
 func (m LaneMigration) StopsMinedWrites() bool {
 	return m == LaneMigrationLanes
 }

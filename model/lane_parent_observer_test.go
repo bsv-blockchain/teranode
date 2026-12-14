@@ -157,11 +157,9 @@ func (j *scriptedJudge) JudgeParent(h chainhash.Hash, pos uint64, coinbase bool)
 	return j.verdict
 }
 
-// At lanes the records carry no mined block list, so the parent check answers from the lane index's
-// verdict on the block's chain: mined passes, a taker off the chain goes to the deeper ancestor check
-// as today's off-chain block IDs do, mined nowhere is incomplete as today's empty list is, and a
-// parent the index cannot place is a service error, retried and never passed. A record's own block
-// IDs decide only for the seeder's stand-in and for a coinbase the judge hands back.
+// At lanes the parent check maps the lane index's verdict onto today's outcomes, and a parent the
+// index cannot place is a service error, never passed. A record's block IDs decide only for the
+// seeder's stand-in and a coinbase the judge hands back.
 func TestParentCheckAtLanesAnswersFromTheJudge(t *testing.T) {
 	parent := missingParentTx{parentTxHash: chainhash.Hash{7}, txHash: chainhash.Hash{8}}
 	recent := map[uint32]struct{}{5: {}, 6: {}}
