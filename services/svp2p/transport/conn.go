@@ -316,21 +316,32 @@ const (
 // command, checked before go-wire sees the header. go-wire's own maxima follow
 // the block limit for every command, so they do not bound a small message.
 func (c *Conn) maxBufferedPayload(cmd string) uint64 {
+	// Match go-wire's process-wide message ceiling derived from the excessive
+	// block size before copying any payload off the socket.
+	maxPayload := c.MaxBlockPayload() / 1_000_000 * (1 << 20) * 2
+	var commandMax uint64
+
 	switch cmd {
 	case wire.CmdProtoconf:
-		return legacyMaxPayload
+		commandMax = legacyMaxPayload
 	case wire.CmdTx:
-		return MaxTxPayloadConsensus
+		commandMax = MaxTxPayloadConsensus
 	case wire.CmdExtendedTx:
 		// The protocol does not handle exttx. Keep its unsupported body small.
-		return uint64(wire.DefaultMaxRecvPayloadLength)
+		commandMax = uint64(wire.DefaultMaxRecvPayloadLength)
 	case wire.CmdGetBlockTxn:
-		return c.MaxBlockPayload()/minRealisticTxBytes*shortTxIDBytes + wire.MessageHeaderSize
+		commandMax = c.MaxBlockPayload()/minRealisticTxBytes*shortTxIDBytes + wire.MessageHeaderSize
 	case wire.CmdCmpctBlock:
-		return c.MaxBlockPayload()
+		commandMax = c.MaxBlockPayload()
 	default:
-		return uint64(wire.DefaultMaxRecvPayloadLength)
+		commandMax = uint64(wire.DefaultMaxRecvPayloadLength)
 	}
+
+	if commandMax < maxPayload {
+		return commandMax
+	}
+
+	return maxPayload
 }
 
 // maxTxPayload is the largest transaction this connection delivers, or the
