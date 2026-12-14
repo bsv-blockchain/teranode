@@ -844,16 +844,20 @@ func TestStoreLocksOnlyThePartitionsItReads(t *testing.T) {
 
 	txids := [][]byte{txid}
 
+	pinUpper := int64(pinFloor) + TxMinedPartitionBlocks
+
 	cases := []struct {
-		name string
-		sql  string
-		args []any
-		leaf bool
+		name  string
+		sql   string
+		args  []any
+		leaf  bool
+		upper int64
 	}{
-		{"identByTxidSQL", inline(identByTxidSQL, lit{1, pinLeaf}, litBool(3, true)), []any{txids}, true},
-		{"minedByTxidSQL", inline(minedByTxidSQL, lit{2, pinFloor}, litBool(3, true)), []any{txids}, false},
-		{"setLockedIdentSQL", inline(setLockedIdentSQL, lit{1, pinLeaf}), []any{txids, true, FlagLocked}, true},
-		{"releaseMinedLockSQL", inline(releaseMinedLockSQL, lit{3, pinFloor}), []any{txids, FlagLocked}, false},
+		{"identByTxidSQL", inline(identByTxidSQL, lit{1, pinLeaf}, litBool(3, true)), []any{txids}, true, 0},
+		{"minedByTxidSQL", inline(minedByTxidSQL, lit{2, pinFloor}, litBool(3, true)), []any{txids}, false, 0},
+		{"setLockedIdentSQL", inline(setLockedIdentSQL, lit{1, pinLeaf}), []any{txids, true, FlagLocked}, true, 0},
+		{"releaseMinedLockSQL", inline(releaseMinedLockSQL, lit{3, pinFloor}), []any{txids, FlagLocked}, false, 0},
+		{"findLosersSQL", inline(findLosersSQL, lit{1, pinFloor}, lit{2, pinUpper}), []any{[]int32{}, []int32{}}, false, pinUpper},
 	}
 
 	conn, err := s.pool.Acquire(ctx)
@@ -894,6 +898,10 @@ func TestStoreLocksOnlyThePartitionsItReads(t *testing.T) {
 
 			if upper, ok := minedUpper[rel]; ok && !c.leaf {
 				require.Greater(t, upper, pinFloor, "%s locked %s, below its floor", c.name, rel)
+
+				if c.upper > 0 {
+					require.Less(t, upper-TxMinedPartitionBlocks, c.upper, "%s locked %s, above its upper bound", c.name, rel)
+				}
 			}
 		}
 	}
