@@ -60,12 +60,7 @@ func TestMinBlockHeightSkipsPruning(t *testing.T) {
 	skipsBefore := getCounterValue(t, prunerSkipped, "below_min_height")
 
 	// Start the processor in a goroutine
-	done := make(chan struct{})
-
-	go func() {
-		server.prunerProcessor(ctx)
-		close(done)
-	}()
+	go server.prunerProcessor(ctx)
 
 	// Send a signal below the minimum height - should be skipped
 	server.pruneNotify <- pruneSignal{blockHeight: 50, blockHash: chainhash.Hash{}}
@@ -95,11 +90,6 @@ func TestMinBlockHeightSkipsPruning(t *testing.T) {
 	skipsAfter := getCounterValue(t, prunerSkipped, "below_min_height")
 	require.Equal(t, float64(2), skipsAfter-skipsBefore,
 		"prunerSkipped{reason=below_min_height} should have incremented by 2")
-
-	// The creating sweep's first window at lanes reaches back to the first block, skipped or not.
-	cancel()
-	<-done
-	require.Equal(t, uint32(50), server.creatingWin.firstNotified)
 }
 
 // TestMinBlockHeightZeroAllowsPruning verifies that with MinBlockHeight=0 (default),

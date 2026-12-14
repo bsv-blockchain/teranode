@@ -152,29 +152,50 @@ func TestCreatingWindowReadsEachHeightOnce(t *testing.T) {
 	require.Contains(t, taken, skipped)
 }
 
-// The first pass after a start reaches back from the first block the pruner was told of, though it
+// The first pass after a start reaches back from the lowest block the pruner was told of, though it
 // skipped that block's passes, and a look-back of 0 means the default of 36.
 func TestCreatingWindowFirstPassReachesBackFromTheFirstNotification(t *testing.T) {
 	for _, tc := range []struct {
-		name          string
-		lookBack      uint32
-		firstNotified uint32
-		want          [2]uint32
+		name     string
+		lookBack uint32
+		notified []uint32
+		want     [2]uint32
 	}{
-		{name: "no pass skipped", lookBack: 36, want: [2]uint32{962, 998}},
-		{name: "passes skipped since 990", lookBack: 36, firstNotified: 990, want: [2]uint32{952, 998}},
+		{name: "990 replaced in the queue before a pass ran", lookBack: 36, notified: []uint32{990, 995}, want: [2]uint32{952, 998}},
 		{name: "look-back 0", lookBack: 0, want: [2]uint32{962, 998}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			w := newWindowStore(t)
 			s := newWindowServer(t, w)
 			s.settings.Pruner.CreatingTxSweepStartLookBack = tc.lookBack
-			s.creatingWin.firstNotified = tc.firstNotified
+			s.pruneNotify = make(chan pruneSignal, 1)
+
+			for _, h := range tc.notified {
+				s.replacePruneSignal(pruneSignal{blockHeight: h})
+			}
+
+			if len(tc.notified) > 0 {
+				require.Equal(t, tc.notified[len(tc.notified)-1], (<-s.pruneNotify).blockHeight, "precondition: the queue kept the latest")
+			}
 
 			window, _ := pass(t, s, w, 1_000)
 			require.Equal(t, tc.want, window)
 		})
 	}
+}
+
+// The startup pruning signal counts too, though a block notification replaces it in the queue.
+func TestCreatingWindowCountsTheStartupSignal(t *testing.T) {
+	w := newWindowStore(t)
+	s := newWindowServer(t, w)
+	s.blockchainClient = newFloorChain(t, 20).client
+	s.settings.Pruner.BlockTrigger = settings.PrunerBlockTriggerOnBlockMined
+	s.pruneNotify = make(chan pruneSignal, 1)
+
+	s.triggerInitialPruning(t.Context())
+	s.replacePruneSignal(pruneSignal{blockHeight: 25})
+
+	require.Equal(t, uint32(20), s.lowestNotified.Load())
 }
 
 // A window whose read failed is read again from the same lower edge by the next pass.
