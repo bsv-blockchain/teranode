@@ -57,8 +57,8 @@ SELECT c.relispartition,
 // and the other stores wait on the advisory lock for it. MEASURED on developers-env at height 288
 // with 27 stores: the creating store's DDL took 0.26 to 0.51 s.
 //
-// It runs from the prune pass, the one per-block hook a deployment has a single instance of, so
-// the stores do not each do it. Each range is attempted once per process. The write paths keep
+// It runs from the prune pass, so the stores do not each do it. A range is created once per
+// process; an attempt that fails is retried on the next pass. The write paths keep
 // their on-demand creation for a jump of more than one range: catch-up, when the pruner service does
 // not run, a fresh start, and a reorg across a boundary. Nothing drops a range above the current
 // one: every drop rule cuts below the height less a retention, and a tx_mined range drops only
