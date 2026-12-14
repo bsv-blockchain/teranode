@@ -454,7 +454,7 @@ func TestNettedListWrite(t *testing.T) {
 }
 
 // A claim writes only into a record still creating under the caller's attempt: a wrong token, a
-// record that is no longer creating and a hold each answer ErrTxExists.
+// record rolling back and a final record each answer ErrTxExists, and a malformed claim writes nothing.
 func TestWriteClaimsTokenFilter(t *testing.T) {
 	_, store := newNettedStore(t)
 	ctx := context.Background()
@@ -507,6 +507,30 @@ func TestWriteClaimsTokenFilter(t *testing.T) {
 
 	errs = store.WriteClaims(ctx, []*bt.Tx{parent}, [][]byte{md.Attempt}, claim, height, true)
 	require.ErrorIs(t, errs[0], errors.ErrTxExists, "a final record is refused")
+
+	// A second claim on one output, and a claim whose input does not match the output, write nothing.
+	twin := spendableChildTx(t, grand, 0)
+	twin.Version = 8
+	twinMd, err := store.Create(ctx, twin, height, utxostore.WithCreating(true))
+	require.NoError(t, err)
+
+	twinHash, err := util.UTXOHashFromOutput(twin.TxIDChainHash(), twin.Outputs[0], 0)
+	require.NoError(t, err)
+
+	twice := []utxostore.PrefilledSpend{
+		{Vout: 0, SpendingData: spend.NewSpendingData(child.TxIDChainHash(), 0), SpenderLanePosition: lane.None, UTXOHash: twinHash},
+		{Vout: 0, SpendingData: spend.NewSpendingData(child.TxIDChainHash(), 1), SpenderLanePosition: lane.None, UTXOHash: twinHash},
+	}
+
+	errs = store.WriteClaims(ctx, []*bt.Tx{twin}, [][]byte{twinMd.Attempt}, [][]utxostore.PrefilledSpend{twice}, height, true)
+	require.ErrorIs(t, errs[0], errors.ErrProcessing, "two claims on one output are refused")
+	requireUnspent(t, store, twin, 0)
+
+	mismatched := []utxostore.PrefilledSpend{{Vout: 0, SpendingData: spend.NewSpendingData(child.TxIDChainHash(), 0), SpenderLanePosition: lane.None, UTXOHash: utxoHash}}
+
+	errs = store.WriteClaims(ctx, []*bt.Tx{twin}, [][]byte{twinMd.Attempt}, [][]utxostore.PrefilledSpend{mismatched}, height, true)
+	require.ErrorIs(t, errs[0], errors.ErrUtxoHashMismatch, "a claim whose input does not match the output is refused")
+	requireUnspent(t, store, twin, 0)
 }
 
 // refusableList stores a grandparent G and returns a list R, P, C: R spends G:0, P spends R:0 and

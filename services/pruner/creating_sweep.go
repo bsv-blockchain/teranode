@@ -2,6 +2,7 @@ package pruner
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/bsv-blockchain/go-bt/v2"
@@ -88,8 +89,8 @@ type handOff struct {
 //
 // Convergence above the cap. The query has no cursor: every pass asks for one page of at most
 // pruner_creatingTxSweepMaxPerPass records from the whole range. A record whose parent is still
-// creating is tried again in the same pass once the pass has healed another record, so a chain
-// whose records are all in one page heals in that pass. A record whose parent is outside the page
+// creating is tried again in the same pass once that parent has healed, so a chain whose records
+// are all in one page heals in that pass. A record whose parent is outside the page
 // waits for a pass that takes it after its parent has healed. What keeps it from stalling is that the store does not return the
 // same page twice: on a single-node Aerospike, 12 passes of 1000 over 4000 creating records shared
 // about a quarter of their hashes with the first page, which is what a random page would share,
@@ -141,13 +142,13 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 	// pruner_creatingTxSweepBlockedAgeBlocks. Many records can wait on one parent.
 	parentBlocked := make(map[chainhash.Hash]bool)
 
-	// heal heals one record of the page. It reports true when the record's roll-forward was refused
-	// only because a parent is still creating, which may roll forward later in this pass.
-	heal := func(hash chainhash.Hash) bool {
+	// heal heals one record of the page. It returns the parents still creating that refused the
+	// record's roll-forward, which may roll forward later in this pass, and nil otherwise.
+	heal := func(hash chainhash.Hash) []chainhash.Hash {
 		md, err := s.utxoStore.Get(ctx, &hash, fields.Creating, fields.RollingBack, fields.Attempt, fields.Reversed)
 		if err != nil {
 			s.logger.Warnf("[pruner][creating-sweep][%d] get %s failed: %v", blockHeight, hash, err)
-			return false
+			return nil
 		}
 
 		if md.Hold {
@@ -156,7 +157,7 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 				s.logger.Errorf("[pruner][creating-sweep][%d] clearing the hold of %s failed, will retry next block: %v", blockHeight, hash, clearErr)
 				prunerCreatingSweepFailures.Inc()
 
-				return false
+				return nil
 			}
 
 			if cleared {
@@ -165,12 +166,12 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 				s.logger.Infof("[pruner][creating-sweep][%d] deleted the expired hold of %s", blockHeight, hash)
 			}
 
-			return false
+			return nil
 		}
 
 		if !md.Creating {
 			// Finalized between the query and this get.
-			return false
+			return nil
 		}
 
 		if md.RollingBack && md.Reversed {
@@ -178,25 +179,25 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 				s.logger.Errorf("[pruner][creating-sweep][%d] ending the reversed rollback of %s failed, will retry next block: %v", blockHeight, hash, err)
 				prunerCreatingSweepFailures.Inc()
 
-				return false
+				return nil
 			}
 
 			progressed++
 
 			s.logger.Infof("[pruner][creating-sweep][%d] ended the reversed rollback of %s", blockHeight, hash)
 
-			return false
+			return nil
 		}
 
 		md, err = s.utxoStore.Get(ctx, &hash, fields.Tx, fields.Creating, fields.RollingBack, fields.Attempt, fields.Reversed, fields.MarkOwed, fields.BlockIDs, fields.Fee, fields.SizeInBytes, fields.TxInpoints, fields.UnminedSince, fields.LanePosition)
 		if err != nil {
 			s.logger.Warnf("[pruner][creating-sweep][%d] get of the transaction of %s failed: %v", blockHeight, hash, err)
-			return false
+			return nil
 		}
 
 		if !md.Creating || md.Hold {
 			// Finalized or replaced by a hold between the two gets.
-			return false
+			return nil
 		}
 
 		if md.Tx == nil {
@@ -205,11 +206,11 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 			s.logger.Errorf("[pruner][creating-sweep][%d] %s is creating and its record holds no transaction, so it cannot be completed or rolled back", blockHeight, hash)
 			prunerCreatingSweepFailures.Inc()
 
-			return false
+			return nil
 		}
 
 		if md.RollingBack && md.Reversed {
-			return false
+			return nil
 		}
 
 		if md.RollingBack {
@@ -218,7 +219,7 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 				s.logger.Errorf("[pruner][creating-sweep][%d] finishing rollback of %s failed, will retry next block: %v", blockHeight, hash, finishErr)
 				prunerCreatingSweepFailures.Inc()
 
-				return false
+				return nil
 			}
 
 			if finished {
@@ -227,7 +228,7 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 				s.logger.Infof("[pruner][creating-sweep][%d] finished abandoned rollback of %s", blockHeight, hash)
 			}
 
-			return false
+			return nil
 		}
 
 		if len(md.Attempt) == 0 {
@@ -241,23 +242,23 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 				s.logger.Warnf("[pruner][creating-sweep][%d] clearing the creating state of %s, which carries no attempt token, failed, will retry next block: %v", blockHeight, hash, finErr)
 				prunerCreatingSweepFailures.Inc()
 
-				return false
+				return nil
 			}
 
 			progressed++
 
 			s.logger.Infof("[pruner][creating-sweep][%d] cleared the creating state of %s, which carries no attempt token", blockHeight, hash)
 
-			return false
+			return nil
 		}
 
 		if md.MarkOwed || len(md.BlockIDs) > 0 {
-			complete, waits := s.completeBlockOwned(ctx, blockHeight, hash, md)
+			complete, blockers := s.completeBlockOwned(ctx, blockHeight, hash, md)
 			if complete {
 				progressed++
 			}
 
-			return waits
+			return blockers
 		}
 
 		// Re-spend the inputs only (the record already exists in the creating state) and
@@ -285,7 +286,7 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 
 				s.logger.Warnf("[pruner][creating-sweep][%d] completed %s as conflicting and did not announce it: %v", blockHeight, hash, rfErr)
 
-				return false
+				return nil
 			}
 
 			// A locked or creating parent is transient, and the record waits for it. Only when
@@ -301,7 +302,7 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 					s.logger.Warnf("[pruner][creating-sweep][%d] %s cannot be completed but a spender may still hold a lease on it, will retry next block: %v", blockHeight, hash, liveErr)
 					prunerCreatingSweepFailures.Inc()
 
-					return false
+					return nil
 				}
 
 				ended, rbErr := utxo.RollBackCreatingEnded(utxo.WithReversalCallHeight(ctx, blockHeight), s.logger, s.utxoStore, md.Tx, md.Attempt)
@@ -309,25 +310,25 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 					s.logger.Errorf("[pruner][creating-sweep][%d] rollback of %s failed, will retry next block: %v", blockHeight, hash, rbErr)
 					prunerCreatingSweepFailures.Inc()
 
-					return false
+					return nil
 				}
 
 				if ended {
 					progressed++ // loser unspent and held
 				}
 
-				return false
+				return nil
 			}
 
 			// A parent still creating may roll forward later in this pass.
-			if errors.Is(rfErr, errors.ErrTxCreating) {
-				return true
+			if blockers := creatingParents(rfErr, rfSpends); len(blockers) > 0 {
+				return blockers
 			}
 
 			s.logger.Warnf("[pruner][creating-sweep][%d] roll-forward of %s failed, will retry next block: %v", blockHeight, hash, rfErr)
 			prunerCreatingSweepFailures.Inc()
 
-			return false
+			return nil
 		}
 
 		if !completed {
@@ -335,7 +336,7 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 			// assembly and the unlock after it.
 			progressed++
 
-			return false
+			return nil
 		}
 
 		if s.blockAssemblyClient == nil {
@@ -347,7 +348,7 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 
 			prunerCreatingSweepFailures.Inc()
 
-			return false
+			return nil
 		}
 
 		entry := handOff{
@@ -363,17 +364,40 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 		if !s.completeHandOff(ctx, blockHeight, &entry, pass) {
 			s.queueHandOff(blockHeight, entry)
 
-			return false
+			return nil
 		}
 
 		progressed++
 
 		s.logger.Infof("[pruner][creating-sweep][%d] rolled forward %s", blockHeight, hash)
 
-		return false
+		return nil
 	}
 
-	var waiting []chainhash.Hash
+	// A record is final only after every parent it spends is final, so a record refused for a parent
+	// still creating is tried again in this pass once that parent has healed. A chain of tentative
+	// records in the page heals in one pass, parents before children, and each record is retried
+	// only when a parent that refused it heals.
+	waitingOn := make(map[chainhash.Hash][]chainhash.Hash)
+	waits := make(map[chainhash.Hash]bool)
+
+	var ready []chainhash.Hash
+
+	try := func(hash chainhash.Hash) {
+		before := progressed
+		blockers := heal(hash)
+
+		waits[hash] = len(blockers) > 0
+
+		for _, parent := range blockers {
+			waitingOn[parent] = append(waitingOn[parent], hash)
+		}
+
+		if len(blockers) == 0 && progressed > before {
+			ready = append(ready, waitingOn[hash]...)
+			delete(waitingOn, hash)
+		}
+	}
 
 	for _, hash := range hashes {
 		if ctx.Err() != nil {
@@ -381,40 +405,26 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 			return
 		}
 
-		if heal(hash) {
-			waiting = append(waiting, hash)
-		}
+		try(hash)
 	}
 
-	// A record is final only after every parent it spends is final, so a record refused for a parent
-	// still creating is tried again once a round of this pass has rolled something forward. A chain of
-	// tentative records in the page heals in one pass, parents before children.
-	for len(waiting) > 0 {
-		before := progressed
-
-		var still []chainhash.Hash
-
-		for _, hash := range waiting {
-			if ctx.Err() != nil {
-				s.logger.Infof("[pruner][creating-sweep][%d] context cancelled, aborting sweep: %v", blockHeight, ctx.Err())
-				return
-			}
-
-			if heal(hash) {
-				still = append(still, hash)
-			}
+	for len(ready) > 0 {
+		if ctx.Err() != nil {
+			s.logger.Infof("[pruner][creating-sweep][%d] context cancelled, aborting sweep: %v", blockHeight, ctx.Err())
+			return
 		}
 
-		waiting = still
+		hash := ready[0]
+		ready = ready[1:]
 
-		if progressed == before {
-			break
-		}
+		try(hash)
 	}
 
-	for _, hash := range waiting {
-		s.logger.Warnf("[pruner][creating-sweep][%d] %s waits for a parent that is still creating, will retry next block", blockHeight, hash)
-		prunerCreatingSweepFailures.Inc()
+	for _, hash := range hashes {
+		if waits[hash] {
+			s.logger.Warnf("[pruner][creating-sweep][%d] %s waits for a parent that is still creating, will retry next block", blockHeight, hash)
+			prunerCreatingSweepFailures.Inc()
+		}
 	}
 
 	// Zero progress on a non-empty page (especially a full one) means the page is stuck on
@@ -429,17 +439,17 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 // carries block IDs, or the markOwed stamp of a longest-chain mark. It reports whether the record
 // is complete. The record is never rolled back and never announced to block assembly, whatever the
 // roll-forward answers, and it is not unlocked here: the write that marks it mined unlocks it.
-func (s *Server) completeBlockOwned(ctx context.Context, blockHeight uint32, hash chainhash.Hash, md *meta.Data) (complete, waitsOnCreatingParent bool) {
-	if _, _, rfErr := utxo.RollForwardCreating(ctx, s.logger, s.utxoStore, md.Tx, md.Attempt, blockHeight, utxo.WithIgnoreLocked(true)); rfErr != nil {
+func (s *Server) completeBlockOwned(ctx context.Context, blockHeight uint32, hash chainhash.Hash, md *meta.Data) (complete bool, creatingBlockers []chainhash.Hash) {
+	if rfSpends, _, rfErr := utxo.RollForwardCreating(ctx, s.logger, s.utxoStore, md.Tx, md.Attempt, blockHeight, utxo.WithIgnoreLocked(true)); rfErr != nil {
 		if utxo.IsEndedConflicting(rfErr) {
 			s.logger.Warnf("[pruner][creating-sweep][%d] completed %s, which belongs to a block (owed the longest-chain mark %t, block IDs %d), as conflicting: %v", blockHeight, hash, md.MarkOwed, len(md.BlockIDs), rfErr)
 
-			return true, false
+			return true, nil
 		}
 
 		// A parent still creating may roll forward later in this pass.
-		if errors.Is(rfErr, errors.ErrTxCreating) {
-			return false, true
+		if blockers := creatingParents(rfErr, rfSpends); len(blockers) > 0 {
+			return false, blockers
 		}
 
 		if utxo.IsUnwinnableSpendError(rfErr) {
@@ -453,18 +463,37 @@ func (s *Server) completeBlockOwned(ctx context.Context, blockHeight uint32, has
 
 		prunerCreatingSweepFailures.Inc()
 
-		return false, false
+		return false, nil
 	}
 
 	s.logger.Infof("[pruner][creating-sweep][%d] completed %s, which belongs to a block (owed the longest-chain mark %t, block IDs %d), and did not announce it", blockHeight, hash, md.MarkOwed, len(md.BlockIDs))
 
-	return true, false
+	return true, nil
 }
 
-// outputSpent reports whether an output of the creating record of tx is spent, or cannot be read. A
-// netted list writes a child's spend into a parent that is still creating, and finalizes the two
-// together, so the child can be final while the parent is not. The age rule leaves such a parent to
-// be completed, because its rollback would take the child's input away.
+// creatingParents returns the parents whose spend refused a roll-forward because they are still
+// creating, when that is why it failed.
+func creatingParents(rfErr error, spends []*utxo.Spend) []chainhash.Hash {
+	if !errors.Is(rfErr, errors.ErrTxCreating) {
+		return nil
+	}
+
+	var parents []chainhash.Hash
+
+	for _, sp := range spends {
+		if sp != nil && sp.TxID != nil && errors.Is(sp.Err, errors.ErrTxCreating) && !slices.Contains(parents, *sp.TxID) {
+			parents = append(parents, *sp.TxID)
+		}
+	}
+
+	return parents
+}
+
+// outputSpent reports whether an output of the creating record of tx is spent by a transaction whose
+// record is final, or cannot be read. A netted list writes a child's spend into a parent that is
+// still creating, and finalizes the two together, so the child can be final while the parent is not.
+// The age rule leaves such a parent to be completed, because its rollback would take the final
+// child's input away. A child that is itself still creating goes with the parent's rollback.
 func (s *Server) outputSpent(ctx context.Context, blockHeight uint32, tx *bt.Tx) bool {
 	for vout, out := range tx.Outputs {
 		hash, err := util.UTXOHashFromOutput(tx.TxIDChainHash(), out, uint32(vout)) //nolint:gosec // an output index fits uint32
@@ -479,8 +508,13 @@ func (s *Server) outputSpent(ctx context.Context, blockHeight uint32, tx *bt.Tx)
 			return true
 		}
 
-		if resp != nil && resp.SpendingData != nil {
-			s.logger.Infof("[pruner][creating-sweep][%d] %s:%d is spent by %s, so %s is not rolled back for its age", blockHeight, tx.TxIDChainHash(), vout, resp.SpendingData.TxID, tx.TxIDChainHash())
+		if resp == nil || resp.SpendingData == nil || resp.SpendingData.TxID == nil {
+			continue
+		}
+
+		spender, err := s.utxoStore.Get(ctx, resp.SpendingData.TxID, fields.Creating)
+		if err != nil || !spender.Creating {
+			s.logger.Infof("[pruner][creating-sweep][%d] %s:%d is spent by %s, which is final or unreadable (%v), so %s is not rolled back for its age", blockHeight, tx.TxIDChainHash(), vout, resp.SpendingData.TxID, err, tx.TxIDChainHash())
 
 			return true
 		}
