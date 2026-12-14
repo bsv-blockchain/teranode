@@ -84,8 +84,8 @@ import (
 // the stamp again on the expression write path.
 //
 // At utxostore_laneMigration lanes it reads and writes nothing, in either direction: the lane rows
-// say whether a transaction is on the longest chain, the pruner keeps a parent by the lane rule, and
-// a creating record is left to the pruner's creating sweep, which completes it at every step.
+// say whether a transaction is on the longest chain, and the pruner keeps a parent by the lane rule.
+// It neither settles a creating record nor writes or removes its markOwed stamp.
 func (s *Store) MarkTransactionsOnLongestChain(ctx context.Context, txHashes []chainhash.Hash, onLongestChain bool) error {
 	if s.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes {
 		return nil

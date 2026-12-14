@@ -82,7 +82,8 @@ type handOff struct {
 // the roll-forward never marks it conflicting, because its block may be on the current chain. It
 // stays creating, and the sweep logs an error and counts a failure for it on every pass, until its
 // block leaves the longest chain: the mark off the chain removes the stamp, and the roll-forward
-// then completes a record with no block ID as conflicting.
+// then completes a record with no block ID as conflicting. At utxostore_laneMigration lanes the mark
+// writes nothing, so such a record keeps its stamp and stays creating.
 //
 // Convergence above the cap. The query has no cursor: every pass asks for one page of at most
 // pruner_creatingTxSweepMaxPerPass records from the whole range. A record whose parent is still
