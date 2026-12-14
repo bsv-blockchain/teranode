@@ -359,6 +359,21 @@ func TestGetBlockIDsMapByLanes(t *testing.T) {
 	}
 }
 
+// A loser is listed once per block, whether its block's slice listed it before the fork walk or a
+// second chain names the same block after the first added it.
+func TestBlockLosersAdd(t *testing.T) {
+	listed, found := chainhash.HashH([]byte("listed")), chainhash.HashH([]byte("found"))
+	byBlock := map[uint32][]chainhash.Hash{1: {listed}}
+	lister := newBlockLosers(byBlock)
+
+	lister.add(1, listed)
+	lister.add(2, found)
+	lister.add(2, found)
+	lister.add(1, found)
+
+	require.Equal(t, map[uint32][]chainhash.Hash{1: {listed, found}, 2: {found}}, byBlock)
+}
+
 func TestGetSubtreeAndConflictingTransactionsMap(t *testing.T) {
 	// Setup
 	blobStore := blob_memory.New()
