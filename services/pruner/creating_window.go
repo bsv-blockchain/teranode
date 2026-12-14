@@ -29,11 +29,14 @@ import (
 //     takes by key, and drops those gone or no longer creating. A hold keeps
 //     the creating state, so it stays listed until it expires and the sweep deletes it.
 //   - The band: a slice of the heights between the band's start and the window, walked upward and
-//     wrapping. Its slice is sized so a cycle takes pruner_creatingTxSweepBandCycleBlocks passes, but
-//     never more than pruner_creatingTxSweepBandMaxHeights heights: past 144 x 18 = 2,592 heights at
+//     wrapping. Its slice is sized so a cycle takes about pruner_creatingTxSweepBandCycleBlocks passes
+//     (the range over the cycle, plus a height for the range's growth), but never more than
+//     pruner_creatingTxSweepBandMaxHeights heights: past 144 x 18 = 2,592 heights at
 //     the defaults, the slice stays at 18 and a cycle takes range/18 passes, growing with the range.
 //     The start is the lowest window lower edge read at lanes, recorded once in the blockchain
-//     service's state store, so it survives a restart.
+//     service's state store, so it survives a restart. Each cycle, and the first band read after a
+//     start, also reads every height below the start once: records from before lanes, those a reorg
+//     window found there, and those of blocks validated below it.
 //
 // A start loses the window's top and the list. The first pass then reads
 // pruner_creatingTxSweepStartLookBack heights below the window top of the lowest block the pruner was
@@ -75,9 +78,10 @@ type creatingWindow struct {
 	list map[chainhash.Hash]uint64 // hash -> turn; lower turns are taken first
 	turn uint64
 
-	bandStart  uint32 // 0 until read or recorded
-	bandNext   uint32
-	bandAnchor uint32 // the lowest window lower edge read while bandStart is 0; the start to record
+	bandStart     uint32 // 0 until read or recorded
+	bandNext      uint32
+	bandFloorRead bool   // the heights below bandStart were read this cycle
+	bandAnchor    uint32 // the lowest window lower edge read while bandStart is 0; the start to record
 
 	passes uint64 // passes that read listed records, to share an odd cap's last slot
 }
@@ -310,11 +314,40 @@ func (s *Server) readListed(ctx context.Context, blockHeight uint32, chunk []tur
 }
 
 // readCreatingBand reads the band's slice below the window's lower edge below, and moves the band on.
+// Each cycle starts with one pass that reads every height below the band's start instead: that range
+// holds only records from before lanes, those a reorg window found there, and those of blocks validated
+// below the start, so it stays small.
 func (s *Server) readCreatingBand(ctx context.Context, blockHeight, below uint32) []utxo.CreatingTx {
 	w := &s.creatingWin
 
 	start, ok := s.creatingBandStart(ctx, blockHeight, w.bandAnchor)
-	if !ok || start >= below {
+	if !ok {
+		return nil
+	}
+
+	if w.bandNext < start || w.bandNext >= below {
+		w.bandNext = start
+		w.bandFloorRead = false
+	}
+
+	if !w.bandFloorRead {
+		if floorTop := min(start, below); floorTop > 1 {
+			floor, err := s.utxoStore.QueryCreatingTxsInRange(ctx, 1, floorTop)
+			if err != nil {
+				s.logger.Errorf("[pruner][creating-sweep][%d] reading below the band's start [1, %d) failed, the next pass reads it again: %v", blockHeight, floorTop, err)
+
+				return nil
+			}
+
+			w.bandFloorRead = true
+
+			return floor
+		}
+
+		w.bandFloorRead = true
+	}
+
+	if start >= below {
 		return nil
 	}
 
@@ -328,12 +361,12 @@ func (s *Server) readCreatingBand(ctx context.Context, blockHeight, below uint32
 		maxHeights = defaultCreatingBandMaxHeights
 	}
 
-	span := below - start
-	slice := min(max((span+cycle-1)/cycle, 1), maxHeights)
+	// The range grows by about a height a pass as the window moves up, so the slice is one height more
+	// than the range over the cycle, and at least 2, or the band would never reach the window and wrap.
+	maxHeights = max(maxHeights, 2)
 
-	if w.bandNext < start || w.bandNext >= below {
-		w.bandNext = start
-	}
+	span := uint64(below - start)
+	slice := uint32(min((span+uint64(cycle)-1)/uint64(cycle)+1, uint64(maxHeights))) //nolint:gosec // at most maxHeights
 
 	end := w.bandNext + min(slice, below-w.bandNext)
 
@@ -344,7 +377,13 @@ func (s *Server) readCreatingBand(ctx context.Context, blockHeight, below uint32
 		return nil
 	}
 
-	w.bandNext = end
+	// A slice that reaches the window ends the cycle: the next pass reads below the start again and
+	// the band restarts from it.
+	if end >= below {
+		w.bandNext, w.bandFloorRead = start, false
+	} else {
+		w.bandNext = end
+	}
 
 	return band
 }

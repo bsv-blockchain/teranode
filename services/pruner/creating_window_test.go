@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"math"
 	"slices"
 	"testing"
 
@@ -133,18 +134,19 @@ func TestCreatingWindowReadsEachHeightOnce(t *testing.T) {
 	s := newWindowServer(t, w)
 
 	lowest := w.file(981_401, 3)
-	w.file(981_400, 4)
+	below := w.file(981_400, 4)
 
 	newest := w.file(981_437, 1)
 	skipped := w.file(981_441, 2)
 
 	window, taken := pass(t, s, w, 981_439)
 	require.Equal(t, [2]uint32{981_401, 981_437}, window, "the first pass after a start looks back 36 heights")
-	require.Equal(t, []chainhash.Hash{lowest}, taken, "the band starts at the first window's edge, so it reads nothing yet")
+	require.Equal(t, [][2]uint32{{981_401, 981_437}, {1, 981_401}}, w.ranges, "and the band reads below its start")
+	require.Equal(t, []chainhash.Hash{lowest, below}, taken)
 
 	window, taken = pass(t, s, w, 981_440)
 	require.Equal(t, [2]uint32{981_434, 981_438}, window, "one new height and a margin of 3")
-	require.Equal(t, []chainhash.Hash{newest, lowest}, taken)
+	require.Equal(t, []chainhash.Hash{newest, lowest, below}, taken)
 
 	// Notifications for 981,441 to 981,445 were skipped.
 	window, taken = pass(t, s, w, 981_446)
@@ -401,20 +403,23 @@ func TestCreatingBandReachesAnOldRecordWithinItsCycle(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []byte{0xc2, 0x03, 0, 0}, recorded, "height 962 was recorded")
 
-	// The restart loses the list; the record filed at 1,000 is far below the new look-back.
+	// The restart loses the list; the record filed at 1,000 is far below the new look-back, and one a
+	// reorg window or a block validated below the start filed at 950 is below the band's start.
 	w := newWindowStore(t)
 	old := w.file(1_000, 1)
+	belowStart := w.file(950, 2)
 
 	restarted := newWindowServer(t, w)
 	restarted.blockchainClient = chain.client
 
+	_, taken := pass(t, restarted, w, 1_300)
+	require.Equal(t, []chainhash.Hash{belowStart}, taken, "the first band read after a start reads below the start")
+
 	found := 0
 
-	for height := uint32(1_300); height < 1_300+defaultCreatingBandCycle; height++ {
-		_, taken := pass(t, restarted, w, height)
-		if len(taken) > 0 {
-			require.Equal(t, []chainhash.Hash{old}, taken)
-
+	for height := uint32(1_301); height < 1_301+defaultCreatingBandCycle; height++ {
+		_, taken = pass(t, restarted, w, height)
+		if slices.Contains(taken, old) {
 			found = int(height)
 
 			break
@@ -427,6 +432,31 @@ func TestCreatingBandReachesAnOldRecordWithinItsCycle(t *testing.T) {
 	again, err := chain.client.GetState(t.Context(), creatingSweepBandStartKey)
 	require.NoError(t, err)
 	require.Equal(t, recorded, again, "the start is recorded once")
+}
+
+// A record filed below the band's start after it was recorded, as by a block validated below it, is read
+// when the band starts its next cycle.
+func TestCreatingBandReadsBelowItsStartEachCycle(t *testing.T) {
+	w := newWindowStore(t)
+	s := newWindowServer(t, w)
+
+	pass(t, s, w, 1_000)
+	require.Equal(t, uint32(962), s.creatingWin.bandStart)
+
+	late := w.file(900, 1)
+
+	found := 0
+
+	for height := uint32(1_001); height < 1_001+defaultCreatingBandCycle; height++ {
+		_, taken := pass(t, s, w, height)
+		if slices.Contains(taken, late) {
+			found = int(height)
+
+			break
+		}
+	}
+
+	require.NotZero(t, found, "the band read below its start within one cycle")
 }
 
 // A band start that could not be recorded is recorded later at the lowest window edge read, so a
@@ -491,20 +521,27 @@ func TestCreatingBandStartReadsAMissingKeyOverGRPC(t *testing.T) {
 	require.False(t, isNoStateEntry(errors.UnwrapGRPC(errors.WrapGRPC(errors.NewServiceError("connection refused")))))
 }
 
-// The band's slice is its range over the cycle, rounded up, and never more than 18 heights.
+// The band's slice is its range over the cycle, rounded up, plus a height for the range's growth, and
+// never more than 18 heights.
 func TestCreatingBandSlice(t *testing.T) {
 	for _, tc := range []struct {
-		below uint32
-		want  [2]uint32
+		below      uint32
+		cycle      uint32
+		maxHeights uint32
+		want       [2]uint32
 	}{
 		{below: 1_001, want: [2]uint32{1_000, 1_001}},
-		{below: 1_145, want: [2]uint32{1_000, 1_002}},
-		{below: 1_144, want: [2]uint32{1_000, 1_001}},
+		{below: 1_145, want: [2]uint32{1_000, 1_003}},
+		{below: 1_144, want: [2]uint32{1_000, 1_002}},
 		{below: 100_000, want: [2]uint32{1_000, 1_018}},
+		{below: 1_100, cycle: math.MaxUint32, want: [2]uint32{1_000, 1_002}},
+		{below: 100_000, maxHeights: 1, want: [2]uint32{1_000, 1_002}},
 	} {
 		w := newWindowStore(t)
 		s := newWindowServer(t, w)
-		s.creatingWin.bandStart = 1_000
+		s.settings.Pruner.CreatingTxSweepBandCycleBlocks = tc.cycle
+		s.settings.Pruner.CreatingTxSweepBandMaxHeights = tc.maxHeights
+		s.creatingWin.bandStart, s.creatingWin.bandNext, s.creatingWin.bandFloorRead = 1_000, 1_000, true
 
 		s.readCreatingBand(t.Context(), 0, tc.below)
 		require.Equal(t, [][2]uint32{tc.want}, w.ranges, "below %d", tc.below)
