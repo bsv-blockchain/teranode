@@ -301,11 +301,12 @@ func (s *Store) countLaneSpends(n int, carriedPosition bool) {
 
 // RepairParentLanePositions implements utxo.ParentLanePositionsRepairer: it rewrites the
 // parentLanePos bin of each record in txids with parents[i], the copy its spends answered, or removes
-// it for a nil entry, in one batch of update-only writes, so a record deleted meanwhile is not
-// created again. Each write carries a filter on own[i], the record's own lane position as the caller
-// saw it, so a record created again since is left, and one on held[i], the copy the caller had (nil:
-// none), so a copy that changed since is left. Neither is counted as failed. The batch is sent with its timeouts cut to ctx's deadline,
-// and not at all once it has passed. It is called only by a below-checkpoint list, for a child whose
+// it for a nil entry, with update-only writes, so a record deleted meanwhile is not created again.
+// The writes go in batches of at most laneRepairChunk. Each write carries a filter on own[i], the
+// record's own lane position as the caller saw it, so a record created again since is left, and one
+// on held[i], the copy the caller had (nil: none), so a copy that changed since is left. Neither is
+// counted as failed. Each batch is sent with its timeouts cut to ctx's deadline, and no batch is sent
+// once it has passed. It is called only by a below-checkpoint list, for a child whose
 // copy turned out missing or wrong. A record whose write fails keeps the copy it had; the counter
 // says how many.
 func (s *Store) RepairParentLanePositions(ctx context.Context, txids []chainhash.Hash, own []uint64, parents, held [][]uint64) error {
@@ -371,7 +372,8 @@ func (s *Store) RepairParentLanePositions(ctx context.Context, txids []chainhash
 	var sendErr error
 
 	// Sent in chunks well under a node's batch-max-requests (5,000 by default), which refuses a
-	// larger batch whole, so a list with many copies to repair can still repair them.
+	// larger batch whole. A failed chunk fails the repair; later chunks are still sent while ctx's
+	// deadline allows.
 	for start := 0; start < len(records); start += laneRepairChunk {
 		chunk := records[start:min(start+laneRepairChunk, len(records))]
 

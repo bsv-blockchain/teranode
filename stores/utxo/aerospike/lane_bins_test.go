@@ -159,35 +159,63 @@ func TestRepairParentLanePositionsNeedsACopyPerRecord(t *testing.T) {
 	require.Error(t, s.RepairParentLanePositions(t.Context(), []chainhash.Hash{{1}}, nil, [][]uint64{{lane.Pack(1, 1)}}, nil))
 }
 
-// A node refuses a batch over its batch-max-requests whole, so a large repair is sent in chunks, and a
-// chunk that fails fails the repair while the others are still sent.
+// A node refuses a batch over its batch-max-requests (5,000 by default) whole, so a large repair is
+// sent in chunks under it. A chunk that fails fails the repair, naming the send error, and the later
+// chunks are still sent while the deadline allows.
 func TestRepairParentLanePositionsSendsChunks(t *testing.T) {
-	const n = 2*laneRepairChunk + 10
+	const n, batchMaxRequests = 6_010, 5_000
 
-	var sizes []int
+	for _, tc := range []struct {
+		name     string
+		failCall int
+	}{
+		{name: "every chunk written"},
+		{name: "the second chunk fails", failCall: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sizes []int
 
-	s := &Store{settings: test.CreateBaseTestSettings(t), namespace: "test", setName: "txs",
-		batchOperateFn: func(_ *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
-			sizes = append(sizes, len(records))
-			if len(sizes) == 2 {
-				return aerospike.ErrNetwork
+			s := &Store{settings: test.CreateBaseTestSettings(t), namespace: "test", setName: "txs",
+				batchOperateFn: func(_ *aerospike.BatchPolicy, records []aerospike.BatchRecordIfc) aerospike.Error {
+					sizes = append(sizes, len(records))
+
+					// A node refuses an oversized batch whole.
+					if len(records) > batchMaxRequests || len(sizes) == tc.failCall {
+						return aerospike.ErrNetwork
+					}
+
+					return nil
+				}}
+
+			txids := make([]chainhash.Hash, n)
+			own := make([]uint64, n)
+			parents := make([][]uint64, n)
+
+			for i := range txids {
+				txids[i] = chainhash.Hash{byte(i), byte(i >> 8), 1}
+				own[i] = lane.Pack(2, uint64(i)) //nolint:gosec // a small test index
+				parents[i] = []uint64{lane.Pack(1, 1)}
 			}
 
-			return nil
-		}}
+			err := s.RepairParentLanePositions(t.Context(), txids, own, parents, nil)
 
-	txids := make([]chainhash.Hash, n)
-	own := make([]uint64, n)
-	parents := make([][]uint64, n)
+			total := 0
+			for _, size := range sizes {
+				require.LessOrEqual(t, size, batchMaxRequests)
+				total += size
+			}
 
-	for i := range txids {
-		txids[i] = chainhash.Hash{byte(i), byte(i >> 8), 1}
-		own[i] = lane.Pack(2, uint64(i)) //nolint:gosec // a small test index
-		parents[i] = []uint64{lane.Pack(1, 1)}
+			require.Equal(t, n, total, "every chunk is sent")
+
+			if tc.failCall == 0 {
+				require.NoError(t, err)
+				return
+			}
+
+			require.ErrorIs(t, err, errors.ErrStorageError)
+			require.ErrorContains(t, err, "writing 6010 parent lane copies", "the error names the failed send")
+		})
 	}
-
-	require.ErrorIs(t, s.RepairParentLanePositions(t.Context(), txids, own, parents, nil), errors.ErrStorageError)
-	require.Equal(t, []int{laneRepairChunk, laneRepairChunk, 10}, sizes, "every chunk is sent, each under the limit")
 }
 
 // The repair and the read of a list's stored records are sent with their batch timeouts cut to the
