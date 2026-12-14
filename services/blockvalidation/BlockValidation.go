@@ -331,6 +331,13 @@ type BlockValidation struct {
 
 	// laneMembershipChecked, when set, is told each block's lanes membership result: a test hook.
 	laneMembershipChecked func(block *model.Block, res membershipResult)
+	// laneSampler is the lanes sample check's queue, set at lanes only (startLaneSampler).
+	laneSampler *laneSampler
+	// laneSampleChecked, when set, is told each block's lanes sample result: a test hook.
+	laneSampleChecked func(blockHash chainhash.Hash, res laneSampleResult)
+	// laneSampleSlot is held while a sample read is in flight, past its timeout too (decorateLaneSample).
+	laneSampleSlot     chan struct{}
+	laneSampleSlotOnce sync.Once
 	// quickLaneSlots bounds quick validation's lane position reads in flight across every block;
 	// see quickLaneReadSlots.
 	quickLaneSlots     chan struct{}
@@ -700,6 +707,8 @@ func NewBlockValidation(ctx context.Context, logger ulogger.Logger, tSettings *s
 		}
 	}
 
+	bv.startLaneSampler(ctx)
+
 	go func() {
 		// update stats for the expiring maps every 5 seconds
 		ticker := time.NewTicker(5 * time.Second)
@@ -988,10 +997,7 @@ func (u *BlockValidation) start(ctx context.Context) error {
 					}
 				}()
 
-				err = u.setTxMinedStatus(ctx, blockHash, blockHeaderMeta.Invalid)
-				if err != nil && !blockHeaderMeta.Invalid {
-					err = u.retrySetMinedAfterHeal(ctx, blockHash, err)
-				}
+				err = u.setMinedAndSample(ctx, blockHash, blockHeaderMeta.Invalid)
 
 				if err != nil {
 					// Check if context is done before logging
