@@ -91,7 +91,7 @@ WITH k AS (
 ),
 UTXOs AS (
     DELETE FROM utxo u
-     WHERE u.leaf = ANY ($1::smallint[])
+     WHERE u.leaf = ANY ($5::smallint[])
        AND u.ukey = ANY (ARRAY(
              SELECT c.ukey
                FROM k
@@ -101,7 +101,7 @@ UTXOs AS (
                  WHERE x.leaf = k.leaf AND x.ukey >= k.lo AND x.ukey <= k.hi AND x.txid = k.txid
                 OFFSET 0
               ) AS c))
-       AND u.txid = ANY ($2::bytea[])
+       AND (u.txid IN (SELECT unnest($2::bytea[]))) IS TRUE
 ),
 undo AS (
     DELETE FROM spend_journal j
@@ -114,11 +114,11 @@ undo AS (
                  WHERE sj.ukey >= k.lo AND sj.ukey <= k.hi AND sj.txid = k.txid
                 OFFSET 0
               ) AS c))
-       AND j.txid = ANY ($2::bytea[])
+       AND (j.txid IN (SELECT unnest($2::bytea[]))) IS TRUE
 ),
 ident AS (
     DELETE FROM tx_ident i
-     WHERE i.leaf = ANY ($1::smallint[]) AND i.txid = ANY ($2::bytea[])
+     WHERE i.leaf = ANY ($5::smallint[]) AND i.txid = ANY ($2::bytea[])
     RETURNING i.created_height, i.txid
 ),
 mined AS (
@@ -207,7 +207,7 @@ func (s *Store) deleteOnce(ctx context.Context, hashes []chainhash.Hash) error {
 
 	var idents, mined int64
 
-	if err := dbTx.QueryRow(ctx, deleteLockSQL, leaves, txids).Scan(&idents, &mined); err != nil {
+	if err := dbTx.QueryRow(ctx, deleteLockSQL, distinctLeaves(leaves), txids).Scan(&idents, &mined); err != nil {
 		return errors.NewStorageError("[utxoset][Delete] lock", err)
 	}
 
@@ -256,7 +256,9 @@ func (s *Store) deleteIn(ctx context.Context, q querier, hashes []chainhash.Hash
 	// mined-only delete is not silently reported as zero.
 	var removed int64
 
-	if err := q.QueryRow(ctx, deleteTxSQL, leaves, txids, los, his).Scan(&removed); err != nil {
+	// $5 is the distinct leaves, at most NumLeaves of them, for the two filters on leaf: matched
+	// against the per-key array instead, each row would be compared with the whole batch.
+	if err := q.QueryRow(ctx, deleteTxSQL, leaves, txids, los, his, distinctLeaves(leaves)).Scan(&removed); err != nil {
 		return errors.NewStorageError("[utxoset][Delete] remove", err)
 	}
 

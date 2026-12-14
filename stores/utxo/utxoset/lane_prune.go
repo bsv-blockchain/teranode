@@ -245,7 +245,7 @@ type laneJournalRow struct {
 const laneJournalKeptSQL = `
 SELECT j.ukey, j.txid, j.spending_txid, j.flags%s
   FROM %s j, unnest($1::uuid[], $2::bytea[], $3::bytea[]) AS k(ukey, txid, spender)
- WHERE j.ukey = k.ukey AND j.txid = k.txid AND j.spending_txid = k.spender`
+ WHERE j.ukey >= k.ukey AND j.ukey <= k.ukey AND j.txid = k.txid AND j.spending_txid = k.spender`
 
 // laneJournalKeptQuery is the statement the kept rows' probe runs, laneJournalKeptSQL; a test swaps it
 // to make the probe fail.
@@ -302,8 +302,16 @@ func (l *laneJournalJudge) judgeLeafRows(ctx context.Context, leaf uint32) (lane
 		return c, err
 	}
 
-	// The scan holds one connection; the position reads take another.
-	q, err := l.s.pool.Query(ctx, fmt.Sprintf(laneJournalScanQuery, laneColumn, table))
+	// The scan holds one connection; the position reads take another. It reads the whole
+	// partition by design, so it runs with the planner's scans on.
+	scanTx, err := scanByDesign(ctx, l.s.pool)
+	if err != nil {
+		return c, errors.NewStorageError("[utxoset] lane rule: read journal partition %d", leaf, err)
+	}
+
+	defer func() { _ = scanTx.Rollback(context.WithoutCancel(ctx)) }()
+
+	q, err := scanTx.Query(ctx, fmt.Sprintf(laneJournalScanQuery, laneColumn, table))
 	if err != nil {
 		return c, errors.NewStorageError("[utxoset] lane rule: read journal partition %d", leaf, err)
 	}

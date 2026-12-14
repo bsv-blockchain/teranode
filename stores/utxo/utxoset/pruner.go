@@ -258,7 +258,15 @@ func (s *Store) observeReclaimHorizons(ctx context.Context, height uint32) error
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), horizonReadTimeout)
 	defer cancel()
 
-	rows, err := s.pool.Query(ctx, reclaimHorizonSQL, int64(TxMinedPartitionBlocks))
+	// A read of the catalog, which runs with the planner's scans on.
+	dbTx, err := scanByDesign(ctx, s.pool)
+	if err != nil {
+		return errors.NewStorageError("[utxoset] read reclaim horizons", err)
+	}
+
+	defer func() { _ = dbTx.Rollback(context.WithoutCancel(ctx)) }()
+
+	rows, err := dbTx.Query(ctx, reclaimHorizonSQL, int64(TxMinedPartitionBlocks))
 	if err != nil {
 		return errors.NewStorageError("[utxoset] read reclaim horizons", err)
 	}

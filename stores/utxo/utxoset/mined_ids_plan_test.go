@@ -3,12 +3,20 @@ package utxoset
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/stretchr/testify/require"
 )
 
@@ -265,4 +273,619 @@ func TestMinedIDsByTxidMatchesTheFullContainmentRead(t *testing.T) {
 	got, err = s.minedIDsByTxid(ctx, txids, 0)
 	require.NoError(t, err)
 	require.Equal(t, []uint32{90, 70, 60}, got[*txs[0].TxIDChainHash()], "block 80 taken back")
+}
+
+// pinBase, pinLeaf and pinFloor are the partitions and the values TestStorePinsEveryStatementPlan
+// writes into each statement where the store writes its own.
+const (
+	pinBase  = uint32(576_000)
+	pinLeaf  = int64(3)
+	pinFloor = int64(pinBase) + 2*int64(TxMinedPartitionBlocks)
+)
+
+// pinnedStatement is one statement of the package as the store runs it. leaf and floor say the
+// store writes a leaf or a tx_mined floor into its text; scanByDesign that it reads a whole table
+// by design and runs only inside scanByDesign, which turns the planner's scans back on.
+type pinnedStatement struct {
+	name         string
+	sql          string
+	leaf, floor  bool
+	scanByDesign bool
+}
+
+// notPlannedStatements are the package's statements that build the schema or set the session,
+// with no plan to pin.
+var notPlannedStatements = map[string]string{
+	"schemaSQL":       "DDL",
+	"partitionSQL":    "DDL",
+	"txIdentIndexSQL": "DDL",
+	"scanByDesignSQL": "sets the planner switches and reads no table",
+}
+
+func pinnedStatements(journalPart, minedPart string) []pinnedStatement {
+	parts := struct{ journal, mined string }{journalPart, minedPart}
+
+	return []pinnedStatement{
+		{name: "auditPairsSQL", sql: auditPairsSQL},
+		{name: "auditSampleSQL", sql: auditSampleSQL},
+		{name: "carriedBodySQL", sql: carriedBodySQL},
+		{name: "carryFloorSQL", sql: carryFloorSQL},
+		{name: "carryRecentlyMinedBodySQL", sql: carryRecentlyMinedBodySQL},
+		{name: "carryUnminedBodySQL", sql: carryUnminedBodySQL},
+		{name: "claimBlockSQL", sql: claimBlockSQL},
+		{name: "claimForApplySQL", sql: claimForApplySQL},
+		{name: "classifySQL", sql: classifySQL},
+		{name: "clearMarkerSQL", sql: inline(clearMarkerSQL, lit{1, pinLeaf}), leaf: true},
+		{name: "completeApplySQL", sql: completeApplySQL},
+		{name: "conflictChildrenSQL", sql: conflictChildrenSQL},
+		{name: "conflictingInputsSQL", sql: inline(conflictingInputsSQL, lit{1, pinLeaf}), leaf: true},
+		{name: "conflictingReadSQL", sql: conflictingReadSQL},
+		{name: "conflictingSQL", sql: conflictingSQL, scanByDesign: true},
+		{name: "copyForwardLaneSQL", sql: fmt.Sprintf(copyForwardLaneSQL, parts.journal)},
+		{name: "copyForwardSQL", sql: fmt.Sprintf(copyForwardSQL, parts.journal)},
+		{name: "createIdentPlanLaneSQL", sql: inline(createIdentPlanLaneSQL, lit{25, pinFloor}), floor: true},
+		{name: "createIdentPlanSQL", sql: inline(createIdentPlanSQL, lit{25, pinFloor}), floor: true},
+		{name: "createMinedPlanLaneSQL", sql: inline(createMinedPlanLaneSQL, lit{24, pinFloor}), floor: true},
+		{name: "createMinedPlanSQL", sql: inline(createMinedPlanSQL, lit{24, pinFloor}), floor: true},
+		{name: "createSeedPlanLaneSQL", sql: createSeedPlanLaneSQL},
+		{name: "createSeedPlanSQL", sql: createSeedPlanSQL},
+		{name: "decorateSQL", sql: decorateSQL},
+		{name: "deleteLockSQL", sql: deleteLockSQL},
+		{name: "deleteLosersSQL", sql: deleteLosersSQL},
+		{name: "deleteTxSQL", sql: deleteTxSQL},
+		{name: "existingTxidsSQL", sql: inline(existingTxidsSQL, lit{5, pinFloor}), floor: true},
+		{name: "fencedRowsSQL", sql: fencedRowsSQL},
+		{name: "findLosersSQL", sql: inline(findLosersSQL, lit{1, pinFloor}, lit{2, pinFloor + int64(TxMinedPartitionBlocks)}), floor: true},
+		{name: "floorsSQL", sql: floorsSQL},
+		{name: "forkOnlySQL", sql: inline(forkOnlySQL, lit{2, pinFloor}, lit{3, pinFloor + int64(TxMinedPartitionBlocks)}), floor: true},
+		{name: "getSpendSQL", sql: inline(getSpendSQL, lit{1, pinLeaf}), leaf: true},
+		{name: "identByTxidLaneSQL", sql: inline(identByTxidLaneSQL, lit{1, pinLeaf}, litBool(3, true)), leaf: true},
+		{name: "identByTxidSQL", sql: inline(identByTxidSQL, lit{1, pinLeaf}, litBool(3, true)), leaf: true},
+		{name: "identityHeldSQL", sql: identityHeldSQL},
+		{name: "inconsistentUnminedSQL", sql: inconsistentUnminedSQL},
+		{name: "intentDeleteSQL", sql: intentDeleteSQL},
+		{name: "intentInsertSQL", sql: intentInsertSQL},
+		{name: "intentSelectSQL", sql: intentSelectSQL},
+		{name: "invalidUTXOIndexSQL", sql: invalidUTXOIndexSQL},
+		{name: "judgeSuspectsSQL", sql: inline(judgeSuspectsSQL, lit{2, pinFloor}, lit{3, pinFloor + int64(TxMinedPartitionBlocks)}), floor: true},
+		{name: "laneAuditOwnPositionsSQL", sql: inline(laneAuditOwnPositionsSQL, lit{2, pinLeaf}), leaf: true},
+		{name: "laneAuditTxBlocksSQL", sql: laneAuditTxBlocksSQL},
+		{name: "laneJournalKeptSQL", sql: fmt.Sprintf(laneJournalKeptSQL, ", lane_position", parts.journal)},
+		{name: "laneJournalRowsSQL", sql: laneJournalRowsSQL},
+		{name: "laneJournalScanSQL", sql: fmt.Sprintf(laneJournalScanSQL, ", lane_position", parts.journal), scanByDesign: true},
+		{name: "lanePositionsSQL", sql: lanePositionsSQL},
+		{name: "laneWindowCarrySQL", sql: laneWindowCarrySQL},
+		{name: "laneWindowFirstSQL", sql: laneWindowFirstSQL},
+		{name: "laneWindowIdentSQL", sql: inline(laneWindowIdentSQL, lit{1, pinLeaf}), leaf: true},
+		{name: "laneWindowNextSQL", sql: laneWindowNextSQL},
+		{name: "markOnLongestChainSQL", sql: inline(markOnLongestChainSQL, lit{1, pinLeaf}), leaf: true},
+		{name: "minedByTxidLaneSQL", sql: inline(minedByTxidLaneSQL, lit{2, pinFloor}, litBool(3, true)), floor: true},
+		{name: "minedByTxidSQL", sql: inline(minedByTxidSQL, lit{2, pinFloor}, litBool(3, true)), floor: true},
+		{name: "minedIDsByTxidLaneSQL", sql: inline(minedIDsByTxidLaneSQL, lit{2, pinFloor}), floor: true},
+		{name: "minedIDsByTxidSQL", sql: inline(minedIDsByTxidSQL, lit{2, pinFloor}), floor: true},
+		{name: "minedPresentSQL", sql: minedPresentSQL},
+		{name: "nettedBodiesSQL", sql: nettedBodiesSQL},
+		{name: "nettedCoinsLaneSQL", sql: nettedCoinsLaneSQL},
+		{name: "nettedCoinsSQL", sql: nettedCoinsSQL},
+		{name: "nettedDeleteLaneSQL", sql: nettedDeleteLaneSQL},
+		{name: "nettedDeleteSQL", sql: nettedDeleteSQL},
+		{name: "nettedJournalLaneSQL", sql: nettedJournalLaneSQL},
+		{name: "nettedJournalSQL", sql: nettedJournalSQL},
+		{name: "nettedMinedLaneSQL", sql: nettedMinedLaneSQL},
+		{name: "nettedMinedSQL", sql: nettedMinedSQL},
+		{name: "nettedOwnSpentLaneSQL", sql: nettedOwnSpentLaneSQL},
+		{name: "nettedOwnSpentSQL", sql: nettedOwnSpentSQL},
+		{name: "noteConflictSQL", sql: noteConflictSQL},
+		{name: "noteConflictingChildrenSQL", sql: noteConflictingChildrenSQL},
+		{name: "parentCoinSQL", sql: parentCoinSQL},
+		{name: "parentKnownSQL", sql: parentKnownSQL},
+		{name: "partitionLeafSQL", sql: fmt.Sprintf(partitionLeafSQL, "spend_journal")},
+		{name: "partitionStateSQL", sql: partitionStateSQL},
+		{name: "preDropCheckSQL", sql: fmt.Sprintf(preDropCheckSQL, parts.mined), scanByDesign: true},
+		{name: "preserveClassifySQL", sql: inline(preserveClassifySQL, lit{1, pinLeaf}, lit{3, pinFloor}), floor: true, leaf: true},
+		{name: "preserveParentLaneCoinSQL", sql: inline(preserveParentLaneCoinSQL, lit{6, pinFloor}, lit{7, pinFloor + int64(TxMinedPartitionBlocks)}), floor: true},
+		{name: "preserveParentLaneParentCoinSQL", sql: inline(preserveParentLaneParentCoinSQL, lit{6, pinFloor}, lit{7, pinFloor + int64(TxMinedPartitionBlocks)}), floor: true},
+		{name: "preserveParentLaneParentSQL", sql: inline(preserveParentLaneParentSQL, lit{6, pinFloor}, lit{7, pinFloor + int64(TxMinedPartitionBlocks)}), floor: true},
+		{name: "preserveParentLaneSQL", sql: inline(preserveParentLaneSQL, lit{6, pinFloor}, lit{7, pinFloor + int64(TxMinedPartitionBlocks)}), floor: true},
+		{name: "preserveParentSQL", sql: inline(preserveParentSQL, lit{6, pinFloor}, lit{7, pinFloor + int64(TxMinedPartitionBlocks)}), floor: true},
+		{name: "preservedByTxidLaneSQL", sql: inline(preservedByTxidLaneSQL, litBool(2, true))},
+		{name: "preservedByTxidSQL", sql: inline(preservedByTxidSQL, litBool(2, true))},
+		{name: "reassignSQL", sql: inline(reassignSQL, lit{1, pinLeaf}), leaf: true},
+		{name: "recentlyMinedInpointsSQL", sql: recentlyMinedInpointsSQL},
+		{name: "reclaimCarriedBodySQL", sql: reclaimCarriedBodySQL, scanByDesign: true},
+		{name: "reclaimHorizonSQL", sql: reclaimHorizonSQL, scanByDesign: true},
+		{name: "recordMinedLaneParentSQL", sql: inline(recordMinedLaneParentSQL, lit{1, pinLeaf}, lit{6, pinFloor}), floor: true, leaf: true},
+		{name: "recordMinedLaneSQL", sql: inline(recordMinedLaneSQL, lit{1, pinLeaf}, lit{6, pinFloor}), floor: true, leaf: true},
+		{name: "recordMinedSQL", sql: inline(recordMinedSQL, lit{1, pinLeaf}, lit{6, pinFloor}), floor: true, leaf: true},
+		{name: "recoverySelectSQL", sql: recoverySelectSQL},
+		{name: "recoveryUpdateSQL", sql: recoveryUpdateSQL},
+		{name: "refusedSpendLanesSQL", sql: refusedSpendLanesSQL},
+		{name: "releaseIdentLockSQL", sql: inline(releaseIdentLockSQL, lit{1, pinLeaf}), leaf: true},
+		{name: "releaseMinedLockSQL", sql: inline(releaseMinedLockSQL, lit{3, pinFloor}), floor: true},
+		{name: "removeConflictingChildrenSQL", sql: removeConflictingChildrenSQL},
+		{name: "removeMinedBlockIDsSQL", sql: removeMinedBlockIDsSQL},
+		{name: "renewPreservedSQL", sql: renewPreservedSQL},
+		{name: "setConflictingIdentSQL", sql: inline(setConflictingIdentSQL, lit{1, pinLeaf}), leaf: true},
+		{name: "setConflictingMinedSQL", sql: setConflictingMinedSQL},
+		{name: "setConflictingSQL", sql: inline(setConflictingSQL, lit{1, pinLeaf}), leaf: true},
+		{name: "setFlagsSQL", sql: setFlagsSQL},
+		{name: "setLockedIdentSQL", sql: inline(setLockedIdentSQL, lit{1, pinLeaf}), leaf: true},
+		{name: "setLockedMinedSQL", sql: inline(setLockedMinedSQL, lit{4, pinFloor}), floor: true},
+		{name: "setLockedSQL", sql: setLockedSQL},
+		{name: "setMarkerSQL", sql: inline(setMarkerSQL, lit{1, pinLeaf}), leaf: true},
+		{name: "slabHasIdentitySQL", sql: inline(slabHasIdentitySQL, lit{3, pinLeaf}), leaf: true},
+		{name: "spendJournalIdentLockSQL", sql: spendJournalIdentLockSQL},
+		{name: "spendJournalLaneSQL", sql: spendJournalLaneSQL},
+		{name: "spendJournalSQL", sql: spendJournalSQL},
+		{name: "spendJournalTablesMissingVinSQL", sql: spendJournalTablesMissingVinSQL},
+		{name: "spendLanesSQL", sql: spendLanesSQL},
+		{name: "spenderLaneSQL", sql: spenderLaneSQL},
+		{name: "spenderSQL", sql: spenderSQL},
+		{name: "spendingDataSQL", sql: inline(spendingDataSQL, lit{1, pinLeaf}), leaf: true},
+		{name: "spendsMadeBySQL", sql: spendsMadeBySQL},
+		{name: "spentParentFactsLaneSQL", sql: inline(spentParentFactsLaneSQL, litBool(4, true))},
+		{name: "spentParentFactsSQL", sql: inline(spentParentFactsSQL, litBool(4, true))},
+		{name: "stampPageSQL", sql: inline(stampPageSQL, lit{3, pinLeaf}, lit{6, pinFloor}, lit{7, pinFloor + int64(TxMinedPartitionBlocks)}), floor: true, leaf: true},
+		{name: "stampUTXOsSQL", sql: stampUTXOsSQL},
+		{name: "storedParentLanesSQL", sql: storedParentLanesSQL},
+		{name: "storedTxsSQL", sql: storedTxsSQL},
+		{name: "stuckFlagLockIdentSQL", sql: inline(stuckFlagLockIdentSQL, lit{1, pinLeaf}), leaf: true},
+		{name: "stuckFlagLockMinedSQL", sql: inline(stuckFlagLockMinedSQL, lit{2, pinFloor}), floor: true},
+		{name: "stuckFlagLockUtxoSQL", sql: inline(stuckFlagLockUtxoSQL, lit{1, pinLeaf}), leaf: true},
+		{name: "stuckFlagVersionsSQL", sql: inline(stuckFlagVersionsSQL, lit{1, pinLeaf}, lit{3, pinFloor}), floor: true, leaf: true},
+		{name: "suspectsInSlabSQL", sql: inline(suspectsInSlabSQL, lit{3, pinLeaf}, lit{4, pinFloor}), floor: true, leaf: true},
+		{name: "tier2LaneSQL", sql: inline(tier2LaneSQL, lit{1, pinLeaf}, lit{5, pinFloor}, litBool(7, true)), floor: true, leaf: true},
+		{name: "tier2SQL", sql: inline(tier2SQL, lit{1, pinLeaf}, lit{5, pinFloor}, litBool(7, true)), floor: true, leaf: true},
+		{name: "txBodyWindowSQL", sql: txBodyWindowSQL},
+		{name: "txMinedWindowSQL", sql: txMinedWindowSQL},
+		{name: "unMineSQL", sql: unMineSQL},
+		{name: "unminedBelowSQL", sql: unminedBelowSQL},
+		{name: "unminedInpointsSQL", sql: unminedInpointsSQL},
+		{name: "unminedLaneSQL", sql: unminedLaneSQL},
+		{name: "unminedSQL", sql: unminedSQL},
+		{name: "unspendLaneSQL", sql: inline(unspendLaneSQL, lit{5, pinFloor}, lit{6, pinFloor + int64(TxMinedPartitionBlocks)}, lit{8, pinFloor}), floor: true},
+		{name: "unspendSQL", sql: inline(unspendSQL, lit{5, pinFloor}, lit{6, pinFloor + int64(TxMinedPartitionBlocks)}, lit{8, pinFloor}), floor: true},
+		{name: "utxoFactsLaneSQL", sql: inline(utxoFactsLaneSQL, litBool(5, true))},
+		{name: "utxoFactsSQL", sql: inline(utxoFactsSQL, litBool(5, true))},
+		{name: "utxoIndexStatsSQL", sql: utxoIndexStatsSQL},
+		{name: "zeroUndoProbeSQL", sql: zeroUndoProbeSQL},
+	}
+}
+
+// requireStatementInventory fails on a statement of the package that pinnedStatements does not
+// list, so a new statement is pinned, or listed as scanning by design, before it ships.
+func requireStatementInventory(t *testing.T, stmts []pinnedStatement) {
+	t.Helper()
+
+	listed := map[string]bool{}
+	for _, st := range stmts {
+		listed[st.name] = true
+	}
+
+	for name := range notPlannedStatements {
+		listed[name] = true
+	}
+
+	files, err := filepath.Glob("*.go")
+	require.NoError(t, err)
+
+	fset := token.NewFileSet()
+	found := map[string]bool{}
+
+	for _, f := range files {
+		if strings.HasSuffix(f, "_test.go") {
+			continue
+		}
+
+		parsed, err := parser.ParseFile(fset, f, nil, 0)
+		require.NoError(t, err)
+
+		for _, decl := range parsed.Decls {
+			gen, ok := decl.(*ast.GenDecl)
+			if !ok || (gen.Tok != token.CONST && gen.Tok != token.VAR) {
+				continue
+			}
+
+			for _, spec := range gen.Specs {
+				for _, id := range spec.(*ast.ValueSpec).Names {
+					if strings.HasSuffix(id.Name, "SQL") {
+						found[id.Name] = true
+						require.True(t, listed[id.Name], "%s (%s) is neither pinned nor listed as scanning by design", id.Name, f)
+					}
+				}
+			}
+		}
+	}
+
+	for name := range listed {
+		require.True(t, found[name], "%s is listed but the package has no such statement", name)
+	}
+}
+
+// pinTables are the tables a statement must reach by key, never by reading them whole.
+var pinTables = []string{"utxo", "tx_ident", "spend_journal", "tx_mined", "tx_body", "tx_body_carry",
+	"preserved_parent", "conflict_children"}
+
+func isPinTable(rel string) bool {
+	switch rel {
+	case "tx_mined_stamped", "tx_mined_floor", "tx_body_carry_floor":
+		return false
+	}
+
+	for _, table := range pinTables {
+		if rel == table || strings.HasPrefix(rel, table+"_") {
+			return true
+		}
+	}
+
+	return false
+}
+
+var leafPartition = regexp.MustCompile(`^(utxo_p|tx_ident_l)([0-9]+)$`)
+
+// planIssues lists what is wrong with one generic plan: a read of a whole table, a join method
+// the pool has switched off, a nested loop that rescans its inner side per outer row, an array
+// matched by a filter, and a partition below the floor or of another leaf where the store wrote
+// one into the text. A full read of a partial index is the intended plan of the iterators that
+// walk one, so it is allowed.
+func planIssues(root pinNode, st pinnedStatement, partial map[string]bool, minedUpper map[string]int64, allowOrderedLeafRead bool) []string {
+	var issues []string
+
+	walkPinPlan(root, func(n pinNode) {
+		rel := n.RelationName
+
+		if allowOrderedLeafRead && orderedLeafRead(n) {
+			return
+		}
+
+		switch {
+		case isPinTable(rel) && (n.NodeType == "Seq Scan" || n.NodeType == "Parallel Seq Scan"):
+			issues = append(issues, "seq scan of "+rel)
+		case isPinTable(rel) && (n.NodeType == "Index Scan" || n.NodeType == "Index Only Scan") &&
+			!keyedCond(n.IndexCond) && !partial[n.IndexName]:
+			issues = append(issues, "full index scan of "+rel)
+		case n.NodeType == "Bitmap Index Scan" && n.IndexCond == "" && !partial[n.IndexName]:
+			issues = append(issues, "full bitmap scan of "+n.IndexName)
+		case n.NodeType == "Hash Join" || n.NodeType == "Merge Join":
+			issues = append(issues, n.NodeType)
+		case n.NodeType == "Nested Loop" && len(n.Plans) == 2 && !probesByKey(n.Plans[1]):
+			issues = append(issues, "nested loop rescanning "+n.Plans[1].NodeType)
+		}
+
+		if isPinTable(rel) && n.NodeType != "Bitmap Heap Scan" && !keyedCond(n.IndexCond) &&
+			(strings.Contains(n.Filter, "ANY ($") || strings.Contains(n.JoinFilter, "ANY ($")) {
+			issues = append(issues, "array filter on "+rel)
+		}
+
+		if upper, ok := minedUpper[rel]; ok && st.floor && upper <= pinFloor {
+			issues = append(issues, "partition below the floor: "+rel)
+		}
+
+		if m := leafPartition.FindStringSubmatch(rel); m != nil && st.leaf && m[2] != strconv.FormatInt(pinLeaf, 10) {
+			issues = append(issues, "partition of another leaf: "+rel)
+		}
+	})
+
+	return issues
+}
+
+// orderedLeafRead is the plan Postgres 16 and earlier choose for leaf = L AND txid = ANY(...) on
+// a leaf partition analysed while empty: the index read on the leaf alone, the array as a filter.
+// Postgres 17 no longer builds that candidate.
+func orderedLeafRead(n pinNode) bool {
+	return leafPartition.MatchString(n.RelationName) && (n.NodeType == "Index Scan" || n.NodeType == "Index Only Scan") &&
+		!keyedCond(n.IndexCond) && strings.Contains(n.Filter, "txid = ANY ($")
+}
+
+// keyedCond reports an index condition that names a column picking out a few rows: a txid, a
+// ukey, a parent or a height. A condition on the leaf alone reads the whole leaf partition.
+func keyedCond(cond string) bool {
+	for _, col := range []string{"txid", "ukey", "parent_txid", "child_txid", "mined_height", "created_height", "window_start", "id ="} {
+		if strings.Contains(cond, col) {
+			return true
+		}
+	}
+
+	return false
+}
+
+// probesByKey reports an inner side that reaches its rows through an index, or computes one row.
+func probesByKey(n pinNode) bool {
+	keyed := false
+
+	walkPinPlan(n, func(c pinNode) {
+		if strings.Contains(c.NodeType, "Index") || (c.NodeType == "Result" && len(c.Plans) == 0) {
+			keyed = true
+		}
+	})
+
+	return keyed
+}
+
+// pinNode is the part of one EXPLAIN (FORMAT JSON) node the pin reads.
+type pinNode struct {
+	NodeType     string    `json:"Node Type"`
+	RelationName string    `json:"Relation Name"`
+	IndexName    string    `json:"Index Name"`
+	IndexCond    string    `json:"Index Cond"`
+	Filter       string    `json:"Filter"`
+	JoinFilter   string    `json:"Join Filter"`
+	Plans        []pinNode `json:"Plans"`
+}
+
+func walkPinPlan(n pinNode, visit func(pinNode)) {
+	visit(n)
+
+	for _, c := range n.Plans {
+		walkPinPlan(c, visit)
+	}
+}
+
+// explainGeneric returns the generic plan of st as one connection of the pool makes it, under
+// scanByDesign's settings where the store runs it under them.
+func explainGeneric(t *testing.T, ctx context.Context, conn *pgxpool.Conn, st pinnedStatement) (pinNode, string) {
+	t.Helper()
+
+	q := "BEGIN; "
+	if st.scanByDesign {
+		q += scanByDesignSQL + "; "
+	}
+
+	q += "EXPLAIN (GENERIC_PLAN, FORMAT JSON) " + st.sql + "; ROLLBACK"
+
+	res, err := conn.Conn().PgConn().Exec(ctx, q).ReadAll()
+	_, _ = conn.Conn().PgConn().Exec(ctx, "ROLLBACK").ReadAll()
+	require.NoError(t, err, st.name)
+
+	var raw string
+
+	for _, r := range res {
+		if len(r.Rows) > 0 && len(r.FieldDescriptions) == 1 && string(r.FieldDescriptions[0].Name) == "QUERY PLAN" {
+			raw = string(r.Rows[0][0])
+		}
+	}
+
+	var plans []struct {
+		Plan pinNode `json:"Plan"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(raw), &plans), st.name)
+	require.Len(t, plans, 1, st.name)
+
+	return plans[0].Plan, raw
+}
+
+// pinPartitions makes six 288-block partitions of each range-partitioned table from pinBase and
+// returns the first spend_journal and tx_mined partition, for the statements that name one.
+func pinPartitions(t *testing.T, s *Store, ctx context.Context) (journal, mined string) {
+	t.Helper()
+
+	for h := pinBase; h < pinBase+6*TxMinedPartitionBlocks; h += TxBodyPartitionBlocks {
+		require.NoError(t, s.ensureTxMinedPartition(ctx, h))
+		require.NoError(t, s.ensureTxBodyPartition(ctx, h))
+		require.NoError(t, s.ensureSpendJournalPartition(ctx, h))
+	}
+
+	first := func(parent string) string {
+		var name string
+		require.NoError(t, s.pool.QueryRow(ctx, `
+			SELECT c.relname FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
+			 WHERE i.inhparent = $1::regclass ORDER BY c.relname LIMIT 1`, parent).Scan(&name))
+
+		return name
+	}
+
+	return first("spend_journal"), first("tx_mined")
+}
+
+// minedPartitionUppers maps each tx_mined partition to the height its range ends below.
+func minedPartitionUppers(t *testing.T, s *Store, ctx context.Context) map[string]int64 {
+	t.Helper()
+
+	rows, err := s.pool.Query(ctx, `
+		SELECT c.relname, (regexp_match(pg_get_expr(c.relpartbound, c.oid), 'TO \(''?(-?[0-9]+)''?\)'))[1]::bigint
+		  FROM pg_inherits i JOIN pg_class c ON c.oid = i.inhrelid
+		 WHERE i.inhparent = 'tx_mined'::regclass`)
+	require.NoError(t, err)
+
+	uppers := map[string]int64{}
+
+	for rows.Next() {
+		var (
+			name  string
+			upper int64
+		)
+
+		require.NoError(t, rows.Scan(&name, &upper))
+		uppers[name] = upper
+	}
+
+	require.NoError(t, rows.Err())
+	require.GreaterOrEqual(t, len(uppers), 6)
+
+	return uppers
+}
+
+// populateLeaves writes n identity rows, one in ten off chain, and two UTXOs for each, straight
+// into tx_ident and utxo, so each leaf partition is the size at which reading it whole costs more
+// than probing it, as on a running node.
+func populateLeaves(t *testing.T, s *Store, ctx context.Context, n int) {
+	t.Helper()
+
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO tx_ident (leaf, txid, created_height, off_chain_since, flags)
+		SELECT (get_byte(h, 0) & 7)::smallint, h, 100, CASE WHEN i % 10 = 0 THEN 100 END, 0
+		  FROM generate_series(1, $1::int) AS g(i), LATERAL (SELECT sha256(int8send(i)) AS h) AS x`, n)
+	require.NoError(t, err)
+
+	_, err = s.pool.Exec(ctx, `
+		INSERT INTO utxo (satoshis, created_height, spendable_from, leaf, ukey, txid, script)
+		SELECT 1000, 100, 100, (get_byte(h, 0) & 7)::smallint,
+		       encode(substr(h, 1, 12) || int4send(v), 'hex')::uuid, h, '\x51'::bytea
+		  FROM generate_series(1, $1::int) AS g(i), LATERAL (SELECT sha256(int8send(i)) AS h) AS x,
+		       generate_series(0, 1) AS o(v)`, n)
+	require.NoError(t, err)
+}
+
+// TestStorePinsEveryStatementPlan plans every statement of the package on the pool's settings, in
+// the state that broke reused plans (tables analysed while empty) and populated, and fails on a
+// read of a whole table, a rescan, or a partition the statement's floor or leaf rules out.
+func TestStorePinsEveryStatementPlan(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newLaneStore(t)
+	require.NoError(t, s.PrepareLaneSchema(ctx))
+
+	journal, mined := pinPartitions(t, s, ctx)
+	stmts := pinnedStatements(journal, mined)
+	requireStatementInventory(t, stmts)
+
+	partial := map[string]bool{}
+	rows, err := s.pool.Query(ctx, `SELECT c.relname FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indpred IS NOT NULL`)
+	require.NoError(t, err)
+
+	for rows.Next() {
+		var name string
+		require.NoError(t, rows.Scan(&name))
+		partial[name] = true
+	}
+
+	require.NoError(t, rows.Err())
+
+	minedUpper := minedPartitionUppers(t, s, ctx)
+
+	var version int
+
+	require.NoError(t, s.pool.QueryRow(ctx, `SELECT current_setting('server_version_num')::int`).Scan(&version))
+
+	check := func(state string, allowOrderedLeafRead bool) []string {
+		conn, err := s.pool.Acquire(ctx)
+		require.NoError(t, err)
+
+		defer conn.Release()
+
+		var failed []string
+
+		for _, st := range stmts {
+			root, raw := explainGeneric(t, ctx, conn, st)
+			if st.scanByDesign {
+				continue
+			}
+
+			issues := planIssues(root, st, partial, minedUpper, allowOrderedLeafRead)
+
+			if (strings.Contains(st.sql, ") IS TRUE") || strings.Contains(st.sql, ") IS NOT TRUE")) &&
+				!strings.Contains(raw, "hashed SubPlan") {
+				issues = append(issues, "membership test not hashed, so rescanned per row")
+			}
+
+			if len(issues) > 0 {
+				failed = append(failed, fmt.Sprintf("%s: %s", st.name, strings.Join(issues, ", ")))
+			}
+		}
+
+		return failed
+	}
+
+	// A new database analysed while empty. On Postgres 16 and earlier the leaf reads take the
+	// ordered plan here (orderedLeafRead) until the first automatic ANALYZE of the partition.
+	_, err = s.pool.Exec(ctx, "ANALYZE")
+	require.NoError(t, err)
+
+	freshFailed := check("new database analysed while empty", version < 170000)
+
+	// A live node after an operator's ANALYZE: the leaf partitions hold rows, and the 288-block
+	// partitions ahead of the tip, and preserved_parent, are analysed while still empty.
+	for i := 0; i < 500; i++ {
+		_, err := s.Create(ctx, mkTx(t, 2, uint64(10_000+i)), 100)
+		require.NoError(t, err)
+	}
+
+	populateLeaves(t, s, ctx, 200_000)
+
+	_, err = s.pool.Exec(ctx, "ANALYZE")
+	require.NoError(t, err)
+
+	emptyFailed := check("partitions analysed while empty", false)
+
+	// Populated: rows across every leaf and every partition, then analysed.
+	populateMembershipWindows(t, s, ctx, pinBase, 30_000)
+
+	_, err = s.pool.Exec(ctx, "ANALYZE")
+	require.NoError(t, err)
+
+	populatedFailed := check("populated", false)
+
+	require.Empty(t, freshFailed, "new database analysed while empty")
+	require.Empty(t, emptyFailed, "partitions analysed while empty")
+	require.Empty(t, populatedFailed, "populated")
+}
+
+// TestStoreLocksOnlyThePartitionsItReads runs a leaf read and a floor read on the plan their
+// connection keeps and reads pg_locks from another connection before the transaction ends: the
+// other leaves and the partitions below the floor must hold no lock of theirs.
+func TestStoreLocksOnlyThePartitionsItReads(t *testing.T) {
+	parallelOnOwnDatabase(t)
+
+	s, ctx := newTestStore(t)
+	pinPartitions(t, s, ctx)
+	minedUpper := minedPartitionUppers(t, s, ctx)
+
+	txid := make([]byte, 32)
+	txid[0] = byte(pinLeaf)
+
+	txids := [][]byte{txid}
+
+	cases := []struct {
+		name string
+		sql  string
+		args []any
+		leaf bool
+	}{
+		{"identByTxidSQL", inline(identByTxidSQL, lit{1, pinLeaf}, litBool(3, true)), []any{txids}, true},
+		{"minedByTxidSQL", inline(minedByTxidSQL, lit{2, pinFloor}, litBool(3, true)), []any{txids}, false},
+		{"setLockedIdentSQL", inline(setLockedIdentSQL, lit{1, pinLeaf}), []any{txids, true, FlagLocked}, true},
+		{"releaseMinedLockSQL", inline(releaseMinedLockSQL, lit{3, pinFloor}), []any{txids, FlagLocked}, false},
+	}
+
+	conn, err := s.pool.Acquire(ctx)
+	require.NoError(t, err)
+
+	defer conn.Release()
+
+	for _, c := range cases {
+		args := c.args
+
+		for i := 0; i < 2; i++ {
+			rows, err := conn.Query(ctx, c.sql, args...)
+			require.NoError(t, err, c.name)
+			rows.Close()
+			require.NoError(t, rows.Err(), c.name)
+		}
+
+		tx, err := conn.Begin(ctx)
+		require.NoError(t, err)
+
+		rows, err := tx.Query(ctx, c.sql, args...)
+		require.NoError(t, err, c.name)
+		rows.Close()
+		require.NoError(t, rows.Err(), c.name)
+
+		var locked []string
+		require.NoError(t, s.pool.QueryRow(ctx, `
+			SELECT coalesce(array_agg(c.relname::text), '{}') FROM pg_locks l JOIN pg_class c ON c.oid = l.relation
+			 WHERE l.pid = $1 AND c.relkind = 'r'`, int32(conn.Conn().PgConn().PID())).Scan(&locked)) //nolint:gosec // a pid fits int32
+
+		require.NoError(t, tx.Rollback(ctx))
+		require.NotEmpty(t, locked, c.name)
+
+		for _, rel := range locked {
+			if m := leafPartition.FindStringSubmatch(rel); m != nil && c.leaf {
+				require.Equal(t, strconv.FormatInt(pinLeaf, 10), m[2], "%s locked %s", c.name, rel)
+			}
+
+			if upper, ok := minedUpper[rel]; ok && !c.leaf {
+				require.Greater(t, upper, pinFloor, "%s locked %s, below its floor", c.name, rel)
+			}
+		}
+	}
 }

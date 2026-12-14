@@ -168,7 +168,7 @@ func TestDeleteStatementNeverScansItsTables(t *testing.T) {
 		his = append(his, Pack(keys[i][:], ^uint32(0)))
 	}
 
-	root := explainUnderNoNestloop(t, s, ctx, deleteTxSQL, leaves, txids, los, his)
+	root := explainUnderNoNestloop(t, s, ctx, deleteTxSQL, leaves, txids, los, his, distinctLeaves(leaves))
 
 	walkPlan(root, func(n planNode) {
 		for _, table := range []string{"utxo", "spend_journal", "tx_ident", "tx_mined", "tx_body", "preserved_parent"} {

@@ -123,7 +123,7 @@ WITH k AS (
 del AS (
     DELETE FROM utxo u USING k
      WHERE u.leaf           = k.leaf
-       AND u.ukey           = k.ukey
+       AND u.ukey           >= k.ukey AND u.ukey <= k.ukey
        AND u.txid           = k.txid
        AND (u.flags & k.mask) < 1
        AND u.spendable_from <= k.spent_height
@@ -622,7 +622,7 @@ const copyForwardSQL = `
 WITH moved AS (
     DELETE FROM %s j
      USING unnest($1::uuid[], $2::bytea[], $3::bytea[]) AS k(ukey, txid, spender)
-     WHERE j.ukey = k.ukey AND j.txid = k.txid AND j.spending_txid = k.spender
+     WHERE j.ukey >= k.ukey AND j.ukey <= k.ukey AND j.txid = k.txid AND j.spending_txid = k.spender
     RETURNING j.spending_vin, j.satoshis, j.created_height, j.spendable_from, j.flags,
               j.mined_height, j.block_id, j.ukey, j.txid, j.spending_txid, j.script, j.hash_override
 )
@@ -644,7 +644,8 @@ SELECT $4::int, j.spending_vin, j.satoshis, j.created_height, j.spendable_from, 
  WHERE NOT EXISTS (
        SELECT 1 FROM spend_journal x
         WHERE x.spent_height >= $5::int
-          AND x.ukey = j.ukey AND x.txid = j.txid AND x.spending_txid = j.spending_txid)`
+          AND x.ukey = j.ukey AND x.txid = j.txid AND x.spending_txid = j.spending_txid
+        OFFSET 0)`
 
 // copyForwardLaneSQL is copyForwardSQL carrying the journal row's lane_position, for a leaf that has
 // the column on a database where spend_journal does (Store.laneCoinColumn).

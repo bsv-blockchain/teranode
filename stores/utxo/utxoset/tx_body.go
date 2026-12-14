@@ -315,7 +315,7 @@ SELECT i.txid, b.raw_tx
  WHERE i.off_chain_since IS NOT NULL
    AND i.created_height < $1::int
    AND b.raw_tx IS NOT NULL
-   AND NOT EXISTS (SELECT 1 FROM tx_body_carry c WHERE c.txid = i.txid)
+   AND NOT EXISTS (SELECT 1 FROM tx_body_carry c WHERE c.txid = i.txid OFFSET 0)
 ON CONFLICT (txid) DO NOTHING`
 
 // carryUnminedBodies carries the body of every waiting transaction created below bound into
@@ -388,7 +388,7 @@ SELECT b.txid, b.raw_tx
  WHERE b.created_height < $1::int
    AND b.created_height > $3::int
    AND b.raw_tx IS NOT NULL
-   AND NOT EXISTS (SELECT 1 FROM tx_body_carry c WHERE c.txid = b.txid)
+   AND NOT EXISTS (SELECT 1 FROM tx_body_carry c WHERE c.txid = b.txid OFFSET 0)
 ON CONFLICT (txid) DO NOTHING`
 
 // carryRecentlyMinedBodies carries the body of every transaction created below bound and
@@ -453,7 +453,19 @@ func (s *Store) reclaimCarriedBodies(ctx context.Context, height uint32) error {
 
 	var n int64
 
-	if err := s.pool.QueryRow(ctx, reclaimCarriedBodySQL, int32(height-s.bodyRetention)).Scan(&n); err != nil { //nolint:gosec // a height fits int32
+	// The reclaim reads all of tx_body_carry by design, so it runs with the planner's scans on.
+	dbTx, err := scanByDesign(ctx, s.pool)
+	if err != nil {
+		return errors.NewStorageError("[utxoset] reclaim carried bodies at height %d", height, err)
+	}
+
+	defer func() { _ = dbTx.Rollback(context.WithoutCancel(ctx)) }()
+
+	if err := dbTx.QueryRow(ctx, reclaimCarriedBodySQL, int32(height-s.bodyRetention)).Scan(&n); err != nil { //nolint:gosec // a height fits int32
+		return errors.NewStorageError("[utxoset] reclaim carried bodies at height %d", height, err)
+	}
+
+	if err := dbTx.Commit(ctx); err != nil {
 		return errors.NewStorageError("[utxoset] reclaim carried bodies at height %d", height, err)
 	}
 
