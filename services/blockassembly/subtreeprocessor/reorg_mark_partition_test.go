@@ -300,8 +300,8 @@ func (s *laneStore) Get(ctx context.Context, hash *chainhash.Hash, f ...fields.F
 }
 
 // At utxostore_laneMigration lanes no mined write fills block IDs, so a transaction a lane row of the
-// chain left after the invalid block takes stays on it, and one the lane index cannot judge is not
-// marked: the check still returns, so the reorg goes on.
+// chain left after the invalid block takes stays on it, and one the lane index cannot judge, or one with
+// no lane position, is not marked: the check still returns, so the reorg goes on.
 func TestCheckMarkNotOnLongestChain_AtLanesJudgesByLaneRows(t *testing.T) {
 	ctx := context.Background()
 
@@ -348,9 +348,9 @@ func TestCheckMarkNotOnLongestChain_AtLanesJudgesByLaneRows(t *testing.T) {
 
 	result, err := stp.checkMarkNotOnLongestChain(ctx, invalidBlock, []chainhash.Hash{taken, notTaken, unjudged, noPosition})
 	require.NoError(t, err)
-	require.ElementsMatch(t, []chainhash.Hash{notTaken, noPosition}, result)
+	require.Equal(t, []chainhash.Hash{notTaken}, result)
 
-	require.Equal(t, []chainhash.Hash{unjudged}, stp.TakeDeferredMarkOffs(), "the one the index cannot judge is kept for block assembly's recheck")
+	require.ElementsMatch(t, []chainhash.Hash{unjudged, noPosition}, stp.TakeDeferredMarkOffs(), "the ones the index cannot judge are kept for block assembly's recheck")
 	require.Empty(t, stp.TakeDeferredMarkOffs())
 }
 

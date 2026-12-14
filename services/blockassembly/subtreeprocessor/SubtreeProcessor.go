@@ -7208,7 +7208,9 @@ func (stp *SubtreeProcessor) checkMarkNotOnLongestChain(ctx context.Context, inv
 			return nil, errors.NewProcessingError("[reorgBlocks] transaction %s not found on longest chain", hash.String())
 		}
 
-		if atLanes && lane.Valid(txMeta.LanePosition) {
+		if atLanes {
+			// A transaction with no lane position is left for block assembly's recheck too, which
+			// reads its markOwed stamp before it marks it off on its block IDs.
 			taken, judged := lanereader.JudgeTaken(laneSnap, laneView, txMeta.LanePosition)
 			if !judged {
 				unjudged = append(unjudged, hash)

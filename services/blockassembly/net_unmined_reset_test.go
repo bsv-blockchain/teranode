@@ -57,6 +57,8 @@ type failingMarkStore struct {
 	duringMark func()
 	// lanePositions are the records' lane positions, read with fields.LanePosition.
 	lanePositions map[chainhash.Hash]uint64
+	// stamped are the records carrying markOwed, read with fields.MarkOwed.
+	stamped []chainhash.Hash
 }
 
 func (s *failingMarkStore) BatchDecorate(_ context.Context, items []*utxo.UnresolvedMetaData, requested ...fields.FieldName) error {
@@ -78,6 +80,14 @@ func (s *failingMarkStore) BatchDecorate(_ context.Context, items []*utxo.Unreso
 			}
 
 			it.Data.LanePosition = pos
+		}
+
+		if slices.Contains(s.stamped, it.Hash) && slices.Contains(requested, fields.MarkOwed) {
+			if it.Data == nil {
+				it.Data = &meta.Data{}
+			}
+
+			it.Data.MarkOwed = true
 		}
 	}
 
@@ -449,6 +459,26 @@ func TestMarkNetUnminedMoveBackTxs_AtLanesJudgesTheBestChainByLaneRows(t *testin
 	require.Empty(t, ba.skippedForkRecheck)
 }
 
+// At utxostore_laneMigration lanes a moveBack record with no lane position has only its block IDs, which
+// lanes does not write: one stamped markOwed goes to the recheck unmarked, and one without is marked off.
+func TestMarkNetUnminedMoveBackTxs_AtLanesDefersAStampedRecordWithNoLanePosition(t *testing.T) {
+	lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil)
+	t.Cleanup(func() { lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil) })
+
+	ba, store, items := markerWithStore(t)
+	ba.settings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+	txs := hashesNamed("np0", "np1")
+	store.stamped = []chainhash.Hash{txs[0]}
+
+	back := &model.Block{Subtrees: []*chainhash.Hash{seedSubtreeWithTxs(t, items, txs...)}}
+
+	require.NoError(t, ba.markNetUnminedMoveBackTxs(t.Context(), []blockWithMeta{{block: back, meta: validBlockMeta()}}, nil))
+
+	require.Equal(t, []chainhash.Hash{txs[1]}, store.marked())
+	require.Equal(t, map[chainhash.Hash]struct{}{txs[0]: {}}, ba.skippedForkRecheck)
+}
+
 // At utxostore_laneMigration lanes a reset's mark off removes a creating record's markOwed stamp and
 // writes no unminedSince, on a creating record or a mined one.
 func TestMarkNetUnminedMoveBackTxs_AtLanesRemovesOnlyTheStamp(t *testing.T) {
@@ -479,7 +509,7 @@ func TestMarkNetUnminedMoveBackTxs_AtLanesRemovesOnlyTheStamp(t *testing.T) {
 
 	// stuck is a creating record whose only input a rival took, so the mark on stamps it markOwed.
 	stuck := laneTestChild(t, parent)
-	md, err := store.Create(ctx, stuck, 900, utxo.WithCreating(true))
+	md, err := store.Create(ctx, stuck, 900, utxo.WithCreating(true), utxo.WithLanePosition(lane.Pack(1, 9)))
 	require.NoError(t, err)
 
 	rival := laneTestChild(t, parent)
@@ -501,6 +531,15 @@ func TestMarkNetUnminedMoveBackTxs_AtLanesRemovesOnlyTheStamp(t *testing.T) {
 
 	_, bestMeta, err := ba.blockchainClient.GetBlockHeader(ctx, best.Hash())
 	require.NoError(t, err)
+
+	// The best block's row takes lane 1 positions 1, 5 and 6, so stuck's position 9 is off the best chain.
+	rows, err := lane.BuildMapRows(1, roaring64.BitmapOf(1, 5, 6))
+	require.NoError(t, err)
+
+	idx := lane.NewIndex(lane.DefaultSettleDepth)
+	require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: bestMeta.ID, Height: bestMeta.Height, Hash: *best.Hash(), Parent: *best.HashPrevBlock, TxCount: 1}, rows))
+	require.NoError(t, idx.SetTip(*best.Hash()))
+	lanereader.InstallIndex(ulogger.TestLogger{}, idx, lane.DefaultSettleDepth)
 
 	// mined has no unminedSince, as a mined transaction's record has.
 	mined := laneTestTx(t, 7302)

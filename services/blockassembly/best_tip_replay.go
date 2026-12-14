@@ -1844,8 +1844,8 @@ func (b *BlockAssembler) branchOnlyTxs(ctx context.Context, hashes []chainhash.H
 // contains.
 //
 // At utxostore_laneMigration lanes no mined write fills block ids, so a transaction is also on the
-// best chain when a lane row of that chain takes its lane position. One the lane index cannot judge
-// is in neither result: it goes to skippedForkRecheck, whose recheck marks it on the longest chain
+// best chain when a lane row of that chain takes its lane position. One the lane index cannot judge,
+// or one stamped markOwed with no lane position, is in neither result: it goes to skippedForkRecheck, whose recheck marks it on the longest chain
 // once the index finds it there, and nothing marks it off meanwhile.
 func (b *BlockAssembler) branchOnlyMeta(ctx context.Context, hashes []chainhash.Hash, staleIDs map[uint32]struct{}, best *model.BlockHeader, extra ...fields.FieldName) ([]*utxo.UnresolvedMetaData, []chainhash.Hash, error) {
 	kept := make([]*utxo.UnresolvedMetaData, 0, len(hashes))
@@ -1860,7 +1860,7 @@ func (b *BlockAssembler) branchOnlyMeta(ctx context.Context, hashes []chainhash.
 
 	atLanes := b.settings != nil && b.settings.UtxoStore.LaneMigration == settings.LaneMigrationLanes
 	if atLanes {
-		requested = append(requested, fields.LanePosition)
+		requested = append(requested, fields.LanePosition, fields.MarkOwed)
 
 		if laneSnap = lanereader.Current().Snapshot(); laneSnap != nil {
 			laneView, _ = laneSnap.ViewFrom(*best.Hash())
@@ -1913,8 +1913,15 @@ func (b *BlockAssembler) branchOnlyMeta(ctx context.Context, hashes []chainhash.
 				}
 			}
 
-			if atLanes && u.Data != nil && lane.Valid(u.Data.LanePosition) {
-				switch taken, judged := lanereader.JudgeTaken(laneSnap, laneView, u.Data.LanePosition); {
+			if atLanes && u.Data != nil {
+				// A record with no lane position has only its block IDs to go by, which lanes does not
+				// write: one stamped markOwed is not marked off on them, as one the index cannot judge.
+				taken, judged := false, !u.Data.MarkOwed
+				if lane.Valid(u.Data.LanePosition) {
+					taken, judged = lanereader.JudgeTaken(laneSnap, laneView, u.Data.LanePosition)
+				}
+
+				switch {
 				case taken:
 					mined = append(mined, chunk[i])
 					continue next

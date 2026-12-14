@@ -518,6 +518,18 @@ func (v *ChainView) IDSet() bool { return v.ids != nil }
 // Snapshot is the view's snapshot.
 func (v *ChainView) Snapshot() *IndexSnapshot { return v.snap }
 
+// ForkBlocksWithoutRows reports whether a block of the view off the main chain has no rows, so a
+// position no row takes may be in it, as MainBlocksWithoutRows reports for the main chain.
+func (v *ChainView) ForkBlocksWithoutRows() bool {
+	for id := range v.fork {
+		if b, ok := v.snap.blocks[id]; ok && !b.hasRows {
+			return true
+		}
+	}
+
+	return false
+}
+
 // FloorValid reports whether the floors hold on the chain.
 func (v *ChainView) FloorValid() bool { return v.floorValid }
 

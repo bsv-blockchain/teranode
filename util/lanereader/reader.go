@@ -295,7 +295,7 @@ func (r *Reader) MinedOnMainChain(pos uint64) (mined bool, reason string) {
 // JudgeTaken answers whether lane position pos is taken on view, a chain of snap, for a caller
 // that must not act on a guess. judged is false when the index cannot tell: no snapshot or view, an
 // invalid position, an unread spilled row, a view whose floors or older blocks are not known, a
-// position below what the index holds, or a main-chain block whose rows have not come.
+// position below what the index holds, or a block of the view whose rows have not come.
 func JudgeTaken(snap *lane.IndexSnapshot, view *lane.ChainView, pos uint64) (taken, judged bool) {
 	if snap == nil || view == nil || !lane.Valid(pos) {
 		return false, false
@@ -308,6 +308,7 @@ func JudgeTaken(snap *lane.IndexSnapshot, view *lane.ChainView, pos uint64) (tak
 		return true, true
 	case a.Via == lane.ViaUnread,
 		view.Disconnected(),
+		view.ForkBlocksWithoutRows(),
 		!view.FloorValid() && snap.AnchorHeight() > 0,
 		snap.BeforeStart(pos),
 		snap.MainBlocksWithoutRows() > 0:
