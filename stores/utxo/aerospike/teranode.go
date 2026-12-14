@@ -89,7 +89,7 @@ const responseIdempotentLanePos = "idempotentLanePos"
 var teranodeLUA []byte
 
 var (
-	LuaPackage      = "teranode_v76" // N.B. Do not have any "." in this string
+	LuaPackage      = "teranode_v77" // N.B. Do not have any "." in this string
 	LuaPackageMined = LuaPackage + "_mined"
 )
 
@@ -437,6 +437,9 @@ type LuaMapResponse struct {
 	// which never counts as historical (utxo.IsHistoricalSpend). A native-op server that does not
 	// report it fails probeNativeReplayProtection.
 	IdempotentHeights map[int]uint32 `json:"-"`
+	// Kept is true when an unspend that carried keepBelowHeight left the spend in place, because
+	// the spend was recorded below it. The unspend is then a success that cleared nothing.
+	Kept bool `json:"kept,omitempty"`
 	// IdempotentLanePositions holds, for each idempotent index whose spend item carried the
 	// spender's lane position, the spender position the output's slot holds, 0 for none. A server
 	// that predates it sends none; laneSlotReplies says whether this one does.
@@ -488,6 +491,7 @@ func (r *LuaMapResponse) Reset() {
 	r.Status = ""
 	r.Idempotent = nil
 	r.IdempotentHeights = nil
+	r.Kept = false
 	r.IdempotentLanePositions = nil
 	r.LanePosition = 0
 	r.HasLanePosition = false
@@ -680,6 +684,10 @@ func (s *Store) parseLuaMapResponseInto(response interface{}, result *LuaMapResp
 
 			result.IdempotentHeights[idx] = uint32(height)
 		}
+	}
+
+	if kept, ok := respMap["kept"].(bool); ok {
+		result.Kept = kept
 	}
 
 	// Parse the slot positions of the idempotent matches, keyed by index. Each travels as a signed

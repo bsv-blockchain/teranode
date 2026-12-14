@@ -480,7 +480,7 @@ func TestMarkTransactionsOnLongestChain_AtLanesWritesNothing(t *testing.T) {
 			logger := ulogger.NewErrorTestLogger(t)
 			tSettings := test.CreateBaseTestSettings(t)
 
-			_, store, ctx, deferFn := initAerospike(t, tSettings, logger)
+			client, store, ctx, deferFn := initAerospike(t, tSettings, logger)
 			defer deferFn()
 
 			const createdAt = uint32(100)
@@ -521,6 +521,23 @@ func TestMarkTransactionsOnLongestChain_AtLanesWritesNothing(t *testing.T) {
 				require.Equal(t, createdAt, unminedMeta.UnminedSince, "mark on leaves the create's value")
 				require.Zero(t, minedMeta.UnminedSince, "mark off stamps nothing")
 			}
+
+			// The create-first settle and the markOwed stamp it writes are kept at every step.
+			seed := 8301
+			if tc.writes {
+				seed = 8302
+			}
+
+			paginated, _, _, _ := finalizingRecordThatLostAnInput(t, ctx, client, store, seed, nil)
+			hash := paginated.TxIDChainHash()
+			before := recordBins(t, client, store, hash, 0, fields.UnminedSince)[fields.UnminedSince.String()]
+
+			require.Error(t, store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*hash}, true))
+			require.Contains(t, recordBins(t, client, store, hash, 0, fields.MarkOwed), fields.MarkOwed.String(), "mark on settles and stamps the creating record")
+
+			require.NoError(t, store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*hash}, false))
+			require.NotContains(t, recordBins(t, client, store, hash, 0, fields.MarkOwed), fields.MarkOwed.String(), "mark off removes the stamp")
+			require.Equal(t, before, recordBins(t, client, store, hash, 0, fields.UnminedSince)[fields.UnminedSince.String()], "and keeps the record's unminedSince")
 		})
 	}
 }
