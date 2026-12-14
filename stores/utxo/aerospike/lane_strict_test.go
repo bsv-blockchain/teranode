@@ -188,8 +188,12 @@ func TestBelowCheckpointListFailsWhenItsCopyRepairFailsAtLanes(t *testing.T) {
 			// At off the daemon wires no lane position source, so the store takes no positions.
 			base := uint32(9_000 + 100*k) //nolint:gosec // a small test index
 			if tc.step != settings.LaneMigrationOff {
-				store.SetLanePositionSource(tests.NewScriptedLanePositions(lane.Pack(203, uint64(base)), lane.Pack(203, uint64(base+1)), lane.Pack(203, uint64(base+2)),
-					lane.Pack(203, uint64(base+3)), lane.Pack(203, uint64(base+4))))
+				positions := make([]uint64, 8)
+				for p := range positions {
+					positions[p] = lane.Pack(203, uint64(base)+uint64(p)) //nolint:gosec // a small test index
+				}
+
+				store.SetLanePositionSource(tests.NewScriptedLanePositions(positions...))
 				t.Cleanup(func() { store.SetLanePositionSource(nil) })
 			}
 
@@ -242,6 +246,15 @@ func TestBelowCheckpointListFailsWhenItsCopyRepairFailsAtLanes(t *testing.T) {
 			copied, ok = recordBin(t, client, store, child, 0, fields.ParentLanePositions)
 			require.True(t, ok)
 			require.Equal(t, []interface{}{int(lane.ToSigned(older))}, copied, "repaired to the parent's real position")
+
+			// A copy that does not decode cannot be checked or fenced on, so the list fails again.
+			key, err := aerospike.NewKey(store.GetNamespace(), store.GetName(), uaerospike.CalculateKeySourceInternal(child.TxIDChainHash(), 0))
+			require.NoError(t, err)
+			require.NoError(t, client.PutBins(nil, key, aerospike.NewBin(fields.ParentLanePositions.String(), "not a list")))
+
+			_, err = utxo.DefaultSpendAndCreateMulti(ctx, failing, utxo.UniformSpendAndCreateMultiWidths(2), []*bt.Tx{parent, child}, 101,
+				utxo.WithBelowCheckpoint(), utxo.WithIgnoreLocked(true))
+			require.ErrorIs(t, err, errors.ErrStorageError)
 		})
 	}
 }

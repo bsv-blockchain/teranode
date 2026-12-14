@@ -267,6 +267,7 @@ type listLaneFakeStore struct {
 	storedCopies map[chainhash.Hash][]uint64
 	readErr      error
 	unreadable   bool
+	malformed    bool
 	// cannotSay makes every spend answer none the way a route or server that cannot report does.
 	cannotSay bool
 	// lanesOff stands for utxostore_laneMigration off, copiesRead for lanes, where the parent check
@@ -653,7 +654,10 @@ func (s *listLaneReadingFake) ReadListLanes(_ context.Context, txids []chainhash
 
 	stored := make([]StoredListLanes, len(txids))
 	for i, h := range txids {
-		stored[i] = StoredListLanes{Own: s.real[h], Parents: s.storedCopies[h], Read: !s.unreadable}
+		stored[i] = StoredListLanes{Own: s.real[h], Parents: s.storedCopies[h], Read: !s.unreadable, CopyMalformed: s.malformed}
+		if s.malformed {
+			stored[i].Parents = nil
+		}
 	}
 
 	return stored, nil
@@ -671,6 +675,7 @@ func TestBelowCheckpointListReconcilesAStoredChildsCopy(t *testing.T) {
 		stored     []uint64
 		readErr    error
 		unreadable bool
+		malformed  bool
 		cannotSay  bool
 		wantRepair bool
 		want       []uint64
@@ -688,6 +693,8 @@ func TestBelowCheckpointListReconcilesAStoredChildsCopy(t *testing.T) {
 		{name: "at lanes the spends answer other positions", answered: true, stored: stale, lanes: true, wantRepair: true, want: []uint64{lane.Pack(4, 1)}},
 		{name: "at lanes the read fails", answered: true, stored: stale, readErr: errors.NewStorageError("down"), failed: 1, lanes: true, wantErr: true},
 		{name: "at lanes the record cannot be read", answered: true, stored: stale, unreadable: true, failed: 1, lanes: true, wantErr: true},
+		{name: "the copy does not decode", answered: true, stored: stale, malformed: true, failed: 1},
+		{name: "at lanes the copy does not decode", answered: true, stored: stale, malformed: true, failed: 1, lanes: true, wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			parent := multiTx(t, 1, 1, outsideOutpoint(1))
@@ -700,7 +707,7 @@ func TestBelowCheckpointListReconcilesAStoredChildsCopy(t *testing.T) {
 
 			fixture := newListLaneFakeStore([]uint64{lane.Pack(4, 1), lane.Pack(4, 2)}, real, child)
 			fixture.storedCopies = map[chainhash.Hash][]uint64{*child.TxIDChainHash(): tc.stored}
-			fixture.readErr, fixture.unreadable, fixture.cannotSay = tc.readErr, tc.unreadable, tc.cannotSay
+			fixture.readErr, fixture.unreadable, fixture.malformed, fixture.cannotSay = tc.readErr, tc.unreadable, tc.malformed, tc.cannotSay
 			fixture.copiesRead = tc.lanes
 			store := &listLaneReadingFake{listLaneFakeStore: fixture}
 

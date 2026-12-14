@@ -843,7 +843,7 @@ func (l *listLanes) created(i int, ok bool) {
 // the real ones, the copy is removed.
 //
 // When the store's parent check reads the copies (copiesRead), it returns an error for a repair that
-// failed and for a stored chained child whose record the list could not read to check its copy, so
+// failed and for a stored chained child whose copy the list could not read or decode to check it, so
 // the caller runs the list again: that run finds the child stored and its repeated spends answer the
 // copy. Otherwise it returns nil.
 func (l *listLanes) settle(ctx context.Context, results []SpendAndCreateMultiResult) error {
@@ -857,7 +857,7 @@ func (l *listLanes) settle(ctx context.Context, results []SpendAndCreateMultiRes
 		own     []uint64
 		parents [][]uint64
 		held    [][]uint64
-		// unread counts the stored chained children whose record the list's read did not return.
+		// unread counts the stored chained children whose copy the list's read did not return.
 		unread int
 	)
 
@@ -957,7 +957,7 @@ func (l *listLanes) settle(ctx context.Context, results []SpendAndCreateMultiRes
 	}
 
 	if unread > 0 {
-		return errors.NewStorageError("[SpendAndCreateMulti] %d stored chained children could not be read to check their copy of their parents' lane positions, which the parent check reads; the list is to run again", unread)
+		return errors.NewStorageError("[SpendAndCreateMulti] %d stored chained children could not be read, or hold a copy of their parents' lane positions that does not decode, so their copy, which the parent check reads, was not checked; the list is to run again", unread)
 	}
 
 	return nil
@@ -1077,10 +1077,12 @@ const (
 
 // StoredListLanes is what ListLaneReader read for one record: its own lane position and its copy of
 // its parents' positions, nil when it holds none. Read is false when the record could not be read.
+// CopyMalformed is true when the record holds a copy that does not decode; Parents is then nil.
 type StoredListLanes struct {
-	Own     uint64
-	Parents []uint64
-	Read    bool
+	Own           uint64
+	Parents       []uint64
+	Read          bool
+	CopyMalformed bool
 }
 
 // ListLaneReader is a store that reads, for records a below-checkpoint list found already stored,
@@ -1156,11 +1158,18 @@ func existingLanePositions(ctx context.Context, s SpendAndCreateMultiStore, txid
 					continue
 				}
 
-				read++
-
 				if lane.Valid(stored[k].Own) {
 					positions[i] = stored[k].Own
 				}
+
+				// A copy that does not decode cannot be checked, nor fenced on, so it counts as a
+				// failed read: the record still spends with its own position.
+				if stored[k].CopyMalformed {
+					failed++
+					continue
+				}
+
+				read++
 
 				copies[i] = stored[k].Parents
 			}
