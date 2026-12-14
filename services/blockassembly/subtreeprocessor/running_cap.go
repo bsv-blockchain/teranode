@@ -75,7 +75,9 @@ func (stp *SubtreeProcessor) runningCapMode() capMode {
 var capStoreTimeout = 10 * time.Second
 
 // capLockChunk is the most hashes one of those store calls sends. On utxoset each call is one
-// database transaction, so a set too large to lock within one deadline still locks chunk by chunk.
+// database transaction, so a set too large to lock within one deadline makes progress as long as
+// each chunk finishes within its own; a chunk that does not fails the call. The deadlines bound each
+// wait, not the whole call: a large set takes as long as its chunks take.
 var capLockChunk = 4096
 
 // LockUnminedInChunks calls store's LockUnmined on hashes, chunk at a time, each call bounded by
