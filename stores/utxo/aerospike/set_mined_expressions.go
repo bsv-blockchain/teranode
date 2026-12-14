@@ -573,8 +573,8 @@ func (s *Store) parseBlockIDsFromSlice(v []interface{}) []uint32 {
 //  2. If conflicting -> set DAH if there is none, otherwise no change
 //  3. If pagination record (totalExtraRecs not set) -> no change (Lua only signals here)
 //  4. If allSpent AND hasBlocks AND isOnLongestChain -> set DAH if none, raise it if lower;
-//     never lower an existing higher DAH. With lanes (utxostore_laneMigration lanes, where nothing
-//     writes mined state into the record) the test is allSpent alone, as Lua's lanesDAH makes it.
+//     never lower an existing higher DAH. With lanes (utxostore_laneMigration lanes, where the mined
+//     write is to stop) the test is allSpent alone, as Lua's lanesDAH makes it.
 //  5. Otherwise, clear an existing DAH
 //
 // The retention == 0 guard is the caller's: the ops are only added when retention > 0.
@@ -724,7 +724,7 @@ func (s *Store) buildDeleteAtHeightExpressionsFor(newDAH *aerospike.Expression, 
 		isOnLongestChainExp,
 	)
 
-	// At lanes the record holds no mined state; the pruner's lane rule keeps an unsettled record.
+	// At lanes the mined state is not relied on; the pruner's lane rule keeps an unsettled record.
 	if lanes {
 		shouldSetDAHMaster = allSpent
 	}

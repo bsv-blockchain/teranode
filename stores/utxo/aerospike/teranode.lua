@@ -1357,8 +1357,7 @@ end
 --   rec: table - The record to update
 --   currentBlockHeight: number - The current block height
 --   blockHeightRetention: number - The number of blocks to retain the record for
---   lanesDAH: boolean - true at utxostore_laneMigration lanes, where nothing writes mined state into
---     the record: a fully spent master takes its delete height with no mined test, and the pruner's
+--   lanesDAH: boolean - true at utxostore_laneMigration lanes, where the mined write is to stop: a fully spent master takes its delete height with no mined test, and the pruner's
 --     lane rule keeps it while it or a spender is unmined, off the main chain or shallow. teranode
 --     sends it only at lanes, so at off and shadow, and from a teranode that predates it, the rule
 --     is exactly as before.
@@ -1460,7 +1459,7 @@ function setDeleteAtHeight(rec, currentBlockHeight, blockHeightRetention, lanesD
     -- Cache blockIDs size check to avoid recalculation
     local hasBlockIDs = blockIDs and #blockIDs > 0
     local isOnLongestChain = (rec[BIN_UNMINED_SINCE] == nil)
-    -- At lanes the record holds no mined state, so the mined test is left to the pruner's lane rule.
+    -- At lanes the mined state is not relied on, so the mined test is left to the pruner's lane rule.
     local mined = lanesDAH == true or (hasBlockIDs and isOnLongestChain)
 
     -- This is a master record: deleteAtHeight needs every UTXO spent and, except at lanes, a block on the longest chain

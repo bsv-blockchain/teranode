@@ -28,7 +28,7 @@ import (
 
 // TestSpendDAHParity covers the spend path (Lua and expressions) when the spend makes a record fully
 // spent: an existing DAH is raised, never lowered, and a stale one cleared when the record is not
-// eligible. At lanes an unmined record is eligible too, since nothing would ever mine it.
+// eligible. At lanes an unmined record is eligible too, since the mined write is to stop there.
 func TestSpendDAHParity(t *testing.T) {
 	t.Parallel()
 

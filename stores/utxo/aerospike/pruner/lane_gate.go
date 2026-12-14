@@ -59,8 +59,8 @@ func gatesOnLaneRule(m settings.LaneMigration) bool {
 	return m == settings.LaneMigrationRows || m == settings.LaneMigrationLanes
 }
 
-// stopsMinedWrite reports whether nothing writes mined state into a record any more, so its
-// unminedSince no longer says it is unmined: at lanes.
+// stopsMinedWrite reports whether the stage is lanes, at which the mined write is to stop (a separate
+// change stops it), so a record's unminedSince is no longer cleared and no longer says it is unmined.
 func stopsMinedWrite(m settings.LaneMigration) bool {
 	return m == settings.LaneMigrationLanes
 }

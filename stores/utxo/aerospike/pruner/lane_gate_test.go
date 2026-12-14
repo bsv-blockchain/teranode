@@ -217,8 +217,8 @@ func TestLaneGateDecidesEachRecordTodayDeletes(t *testing.T) {
 		failPageWrite bool
 		// dryRun sets pruner_skipDeletions; cancel cancels the pass's context before the push-back.
 		dryRun, cancel bool
-		// step is the migration step, rows when empty. At lanes every record keeps its create's
-		// unminedSince, which the lane rule alone judges.
+		// step is the migration step, rows when empty. At lanes the records keep their create's
+		// unminedSince, as once the mined write stops, and the lane rule alone judges it.
 		step   settings.LaneMigration
 		lanes  string
 		reason string
@@ -742,7 +742,7 @@ func TestLaneGatePrunesOnAerospike(t *testing.T) {
 			lanePos, slots, spent := fields.LanePosition.String(), fields.SpendingLanePositions.String(), fields.SpentUtxos.String()
 			totalExtra := fields.TotalExtraRecs.String()
 
-			// master is a master's bins, marked unmined at lanes, where the mined write stops.
+			// master is a master's bins, marked unmined at lanes, as once the mined write stops.
 			master := func(bins aerospike.BinMap) aerospike.BinMap {
 				if step == settings.LaneMigrationLanes {
 					bins[fields.UnminedSince.String()] = 3

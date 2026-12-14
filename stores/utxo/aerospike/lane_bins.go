@@ -286,8 +286,8 @@ func (s *Store) laneShadow() bool {
 }
 
 // lanesDAH reports whether a fully spent record takes its delete height with no mined test: at
-// utxostore_laneMigration lanes, where nothing writes block IDs into a record or clears its
-// unmined-since mark. The pruner's lane rule then keeps a record while it or a spender is unmined,
+// utxostore_laneMigration lanes, the stage at which writing block IDs into a record and clearing
+// its unmined-since mark are to stop (a separate change stops them). The pruner's lane rule then keeps a record while it or a spender is unmined,
 // off the main chain or shallow (pruner/lane_gate.go). The spend, unspend, setConflicting and
 // incrementSpentExtraRecs calls send it as a trailing true only then, so at off and shadow they send
 // exactly what they did, and a server that predates the argument keeps the mined test.
