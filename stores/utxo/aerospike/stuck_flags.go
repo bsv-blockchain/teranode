@@ -49,6 +49,8 @@ var stuckFlagMasterBins = []string{
 	fields.BlockIDs.String(),
 	fields.LanePosition.String(),
 	fields.External.String(),
+	fields.Attempt.String(),
+	fields.RollingBack.String(),
 }
 
 // ReadStuckFlags implements utxo.StuckFlagClearer.
@@ -230,6 +232,8 @@ func (s *Store) readStuckFlags(ctx context.Context, hash chainhash.Hash, checkLo
 		}},
 	}
 
+	state.CreateFirst = createFirstOpen(master.Bins)
+
 	pages, counted := master.Bins[fields.TotalExtraRecs.String()].(int)
 	if !counted && state.Records[0].Creating {
 		// As the mined write's follow-up (readExtraRecordCounts) refuses it: without a count, clearing
@@ -270,8 +274,21 @@ func (s *Store) readStuckFlags(ctx context.Context, hash chainhash.Hash, checkLo
 	return state, fence, nil
 }
 
+// createFirstOpen reports whether a master's bins are those of a create-first attempt that has not
+// ended: creating with an attempt token, or rolling back. A final record can keep an attempt bin,
+// which holds the lease of the call that finalized it, so the token alone does not say so.
+func createFirstOpen(bins aerospike.BinMap) bool {
+	if bins[fields.RollingBack.String()] != nil {
+		return true
+	}
+
+	return bins[fields.Creating.String()] != nil && bins[fields.Attempt.String()] != nil
+}
+
 // masterDecisionFence matches a master whose block list and lane position, the bins a judgement reads,
-// are as they were read. A master that matches gets the same judgement, whatever happened to it since.
+// are as they were read, and that is not the record of a create-first attempt that has not ended
+// (createFirstOpen), which the check refuses. A master that matches gets the same judgement,
+// whatever happened to it since.
 func masterDecisionFence(bins aerospike.BinMap) (*aerospike.Expression, error) {
 	blockIDs, err := binUnchanged(bins, fields.BlockIDs.String())
 	if err != nil {
@@ -283,7 +300,15 @@ func masterDecisionFence(bins aerospike.BinMap) (*aerospike.Expression, error) {
 		return nil, err
 	}
 
-	return aerospike.ExpAnd(blockIDs, position), nil
+	notCreateFirst := aerospike.ExpAnd(
+		aerospike.ExpNot(aerospike.ExpBinExists(fields.RollingBack.String())),
+		aerospike.ExpOr(
+			aerospike.ExpNot(aerospike.ExpBinExists(fields.Creating.String())),
+			aerospike.ExpNot(aerospike.ExpBinExists(fields.Attempt.String())),
+		),
+	)
+
+	return aerospike.ExpAnd(blockIDs, position, notCreateFirst), nil
 }
 
 // binUnchanged matches a record whose bin name holds what bins holds for it, or is absent as there.

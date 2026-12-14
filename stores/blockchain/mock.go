@@ -761,6 +761,10 @@ func (m *MockStore) InsertLaneConversionSegment(ctx context.Context, seg lane.Co
 	panic(implementMe)
 }
 
+func (m *MockStore) ReopenLaneConversion(ctx context.Context, seg lane.ConversionSegment) error {
+	panic(implementMe)
+}
+
 func (m *MockStore) LaneConversionSegments(ctx context.Context) ([]lane.ConversionSegment, error) {
 	panic(implementMe)
 }

@@ -698,6 +698,12 @@ func (c *Client) insertLaneMapRowsInParts(ctx context.Context, blockHash *chainh
 // complete, false when none is recorded.
 func (c *Client) LaneConversionFinished(ctx context.Context) (bool, error) {
 	resp, err := c.client.GetLaneConversionFinished(ctx, &emptypb.Empty{})
+	// An older blockchain service lacks the method. A gRPC server that has no blockchain service at
+	// all (a wrong blockchain_grpcAddress) answers "unknown service", which is an error, not an answer.
+	if st := status.Convert(err); st.Code() == codes.Unimplemented && !strings.HasPrefix(st.Message(), "unknown service ") {
+		return false, &LaneConversionUnsupportedError{err: errors.UnwrapGRPC(err)}
+	}
+
 	if err != nil {
 		return false, errors.UnwrapGRPC(err)
 	}

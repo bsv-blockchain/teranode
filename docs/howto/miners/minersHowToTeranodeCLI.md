@@ -23,6 +23,7 @@ Usage: teranode-cli <command> [options]
     checkblockassembly   Check block assembly state by validating unmined transaction inputs (read-only)
     checkblocktemplate   Check block template
     clear-stuck-flags    Clear the locked and creating flags left on a mined transaction's records, for one transaction or a block (see --help)
+    convert-lane-history Record the historical lane conversion complete for a store synced at shadow, after a full audit (node must be stopped; see --help)
     diagnose             Diagnose node health and validate configuration
     export-blocks        Export blockchain to CSV
     filereader           File Reader
@@ -122,6 +123,10 @@ Usage: teranode-cli <command> [options]
 | `clear-stuck-flags`  | Clear the locked and creating flags left on a  | `--tx` - Transaction id                                          |
 |                      | mined transaction's records (TX_LOCKED or      | `--block` - Block hash: every transaction of the block          |
 |                      | TX_CREATING refusals; see --help)              | `--check-only` - Report and clear nothing (default: false)      |
+| `convert-lane-history`| Record the historical lane conversion        | `--manifest` - Assignment manifest path (required unless       |
+|                      | complete for a store synced at shadow, after   | `--dry-run`)                                                     |
+|                      | a full audit (node must be stopped; see        | `--dry-run` - Print the segment, record nothing                 |
+|                      | --help)                                        | `--reopen` - Record an empty, unfinished segment so off may start |
 | `free-spent-output`  | Free one output still spent by a transaction   | `--parent` - Parent transaction id (required)                    |
 |                      | the store has no record of (error 78 stall;    | `--vout` - Output index (default: 0)                             |
 |                      | see docs/topics/stores/utxo.md first)          | `--spender` - Spender transaction id (required)                  |
@@ -430,7 +435,8 @@ teranode-cli trim-external-txs [options]
 Aerospike UTXO store only. It converts the full transaction files (`.tx`) in the external blob
 store into outputs-only files (`.outputs`), for transactions mined only on blocks at or below the
 highest hardcoded checkpoint the stored best chain holds. `utxostore_trimExternalBelowCheckpoint`
-affects new creates only; this command is the backfill. A transaction with more than 1,024 inputs
+affects new creates only, and not a create that runs create-first (`utxostore_useCreateFirstOrder`),
+which keeps `.tx`; this command is the backfill for both. A transaction with more than 1,024 inputs
 keeps no parent references: its record gets the marker `utxostore_skipTxBodyBelowCheckpoint` writes.
 `--help` lists the records it skips.
 
@@ -471,6 +477,32 @@ Options:
 - `--parent-samples`: Records whose parent copy is checked entry by entry, one read per parent (default: 1000)
 
 A run limited with `--partitions` or `--tables` counts only what it read; the report prints its scope.
+
+### Convert Lane History
+
+```bash
+teranode-cli convert-lane-history --manifest <path> [options]
+```
+
+Records the historical lane conversion complete, which makes lane input strict at
+`utxostore_laneMigration=shadow` from the next start of every process. This build converts only a
+store synced at shadow, where every record already holds its lane position: it runs the
+`audit-lane-coverage` scan over the whole store and records an empty conversion segment at the best
+block. A store with gaps is listed and nothing is recorded. Stop every teranode process first. A run
+that fails part way continues from what it recorded when run again.
+
+At `off`, a process that creates records, a seeder run that imports UTXOs (any run without
+`-skipUTXOs`) and seedimport refuse to start while the conversion is complete. `--reopen` records an empty, unfinished segment above the complete one, so
+they may start; shadow is then not strict until a run without `--reopen` completes a segment again.
+
+Options:
+
+- `--manifest`: Path of the assignment manifest to write, or to continue after a failed run (required unless `--dry-run`)
+- `--dry-run`: Print the segment it would record, after the audit, or say the newest segment is already complete at the best block without one; write no manifest and record no segment
+- `--reopen`: Record an empty, unfinished segment above a complete one, with no audit
+- `--workers`, `--samples`, `--parent-samples`: as for `audit-lane-coverage`
+
+`teranode-cli convert-lane-history --help` has the full rules.
 
 ### Logs (Interactive Log Viewer)
 
