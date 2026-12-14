@@ -31,6 +31,7 @@ import (
 	"github.com/bsv-blockchain/teranode/util/lane"
 	"github.com/bsv-blockchain/teranode/util/lanereader"
 	"github.com/bsv-blockchain/teranode/util/test"
+	"github.com/jellydator/ttlcache/v3"
 	"github.com/ordishs/gocore"
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/mock"
@@ -749,11 +750,14 @@ func judgesParentsAtLanes(t *testing.T, c parentsAtLanesCase) {
 	require.Equal(t, c.invalid, errors.Is(err, errors.ErrBlockInvalid), "an invalid block: %v", err)
 
 	// An invalid block is stored marked invalid, as today; a block not judged is not stored, and the
-	// block-found queue tries it again.
+	// block-found worker queues it to be tried again.
 	require.Equal(t, c.invalid, exists)
 
-	_, retried := newRetryTestServer(t, 3).blockRetryDelay(block.Hash(), err)
-	require.Equal(t, !c.invalid, retried, "the queue tries the block again: %v", err)
+	worker := newRetryTestServer(t, 3)
+	worker.forkManager = NewForkManager(ulogger.TestLogger{}, worker.settings)
+	worker.processBlockNotify = ttlcache.New[chainhash.Hash, bool]()
+	worker.finishProcessedBlock(0, processBlockFound{hash: block.Hash(), baseURL: "http://peer", priority: PriorityNearFork}, err)
+	require.Equal(t, !c.invalid, worker.blockPriorityQueue.Contains(*block.Hash()), "the queue tries the block again: %v", err)
 
 	if c.invalid {
 		_, meta, metaErr := blockchainClient.GetBlockHeader(ctx, block.Hash())
