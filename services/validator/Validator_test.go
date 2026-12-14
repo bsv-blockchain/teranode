@@ -4819,7 +4819,44 @@ func TestLaneParentHeightAndLockedUnmined(t *testing.T) {
 		})
 	}
 
-	off := &Validator{settings: test.CreateBaseTestSettings(t)}
+	// The resolution itself takes those heights at lanes, and the record's at off.
+	txs := transactions.CreateTestTransactionChainWithCount(t, 3)
+	child := txs[1]
+	spent := txs[0].Outputs[child.Inputs[0].PreviousTxOutIndex]
+	prefetched := map[utxostore.Outpoint]utxostore.ParentOutput{
+		{TxID: *child.Inputs[0].PreviousTxIDChainHash(), Vout: child.Inputs[0].PreviousTxOutIndex}: {
+			Status: utxostore.ParentOutputMined, Height: 7, LanePosition: lanetest.RowPos, Satoshis: spent.Satoshis, LockingScript: spent.LockingScript,
+		},
+	}
+
+	off := &Validator{settings: test.CreateBaseTestSettings(t), logger: ulogger.TestLogger{}}
+	v.logger = ulogger.TestLogger{}
+
+	for _, tc := range []struct {
+		v    *Validator
+		want uint32
+	}{{v, lanetest.RowHeight}, {off, 7}} {
+		heights, _, err := tc.v.resolveParentOutputs(context.Background(), child, "tx", prefetched, nil)
+		require.NoError(t, err)
+		require.Equal(t, []uint32{tc.want}, heights)
+	}
+
+	// A coinbase's height source: the lane index's block at lanes, the chain for a block it does not
+	// hold, and none at off.
+	require.Nil(t, LaneCoinbaseHeights(off.settings, nil))
+
+	chainMock := &blockchain.Mock{}
+	chainMock.On("GetBlockByID", mock.Anything, uint64(9_999)).Return(&model.Block{Height: 4_242}, nil)
+
+	coinbaseHeight := LaneCoinbaseHeights(tSettings, chainMock)
+	height, err := coinbaseHeight(context.Background(), lanetest.RowHeight)
+	require.NoError(t, err)
+	require.Equal(t, lanetest.RowHeight, height)
+
+	height, err = coinbaseHeight(context.Background(), 9_999)
+	require.NoError(t, err)
+	require.Equal(t, uint32(4_242), height)
+	chainMock.AssertExpectations(t)
 
 	for _, tc := range []struct {
 		name   string
