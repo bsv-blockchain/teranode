@@ -442,7 +442,9 @@ func TestMarkNetUnminedMoveBackTxs_AtLanesJudgesTheBestChainByLaneRows(t *testin
 	require.Equal(t, [][]chainhash.Hash{{txs[1]}}, store.remarked, "the one a row of the best chain took is marked as on it instead")
 	require.Equal(t, map[chainhash.Hash]struct{}{txs[2]: {}}, ba.skippedForkRecheck, "the one the index cannot judge is left for the recheck")
 
-	require.NoError(t, ba.recheckSkippedForkMarks(t.Context()))
+	judged, err := ba.recheckSkippedForkMarks(t.Context())
+	require.NoError(t, err)
+	require.False(t, judged)
 	require.Equal(t, map[chainhash.Hash]struct{}{txs[2]: {}}, ba.skippedForkRecheck, "a recheck the index still cannot judge keeps it owed")
 
 	// The index now holds lane 1 from position 1, and no row takes 3: the recheck finishes the mark off.
@@ -454,7 +456,9 @@ func TestMarkNetUnminedMoveBackTxs_AtLanesJudgesTheBestChainByLaneRows(t *testin
 	require.NoError(t, idx.SetTip(*best.Hash()))
 	lanereader.InstallIndex(ulogger.TestLogger{}, idx, lane.DefaultSettleDepth)
 
-	require.NoError(t, ba.recheckSkippedForkMarks(t.Context()))
+	judged, err = ba.recheckSkippedForkMarks(t.Context())
+	require.NoError(t, err)
+	require.True(t, judged)
 	require.Equal(t, []chainhash.Hash{txs[0], txs[2]}, store.marked(), "the recheck marks it off once the index judges it off the best chain")
 	require.Empty(t, ba.skippedForkRecheck)
 }
@@ -477,6 +481,11 @@ func TestMarkNetUnminedMoveBackTxs_AtLanesDefersAStampedRecordWithNoLanePosition
 
 	require.Equal(t, []chainhash.Hash{txs[1]}, store.marked())
 	require.Equal(t, map[chainhash.Hash]struct{}{txs[0]: {}}, ba.skippedForkRecheck)
+
+	// Nothing can judge it, so a recheck of it waits out the back-off rather than run every idle tick.
+	ba.runOwedSkippedForkWork(t.Context())
+	require.Contains(t, ba.skippedForkRecheck, txs[0])
+	require.False(t, ba.skippedForkMarkDue(time.Now().Add(time.Second)), "a recheck that judged nothing is not due again at once")
 }
 
 // At utxostore_laneMigration lanes a reset's mark off removes a creating record's markOwed stamp and

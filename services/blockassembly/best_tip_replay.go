@@ -327,7 +327,7 @@ func (b *BlockAssembler) markSkippedForkTxs(ctx context.Context, beforeReload bo
 		goneSet[*fb.header.Hash()] = struct{}{}
 	}
 
-	if err = b.recheckSkippedForkMarks(ctx); err != nil {
+	if _, err = b.recheckSkippedForkMarks(ctx); err != nil {
 		return err
 	}
 
@@ -607,10 +607,11 @@ func (b *BlockAssembler) remarkOnBestChain(ctx context.Context, hashes []chainha
 }
 
 // recheckSkippedForkMarks finishes the check against the best chain of transactions an earlier
-// mark wrote off it without finishing (skippedForkRecheck).
-func (b *BlockAssembler) recheckSkippedForkMarks(ctx context.Context) error {
+// mark wrote off it without finishing (skippedForkRecheck). judged is false when it owed some and
+// could judge none of them.
+func (b *BlockAssembler) recheckSkippedForkMarks(ctx context.Context) (judged bool, err error) {
 	if len(b.skippedForkRecheck) == 0 {
-		return nil
+		return true, nil
 	}
 
 	hashes := make([]chainhash.Hash, 0, len(b.skippedForkRecheck))
@@ -629,12 +630,12 @@ func (b *BlockAssembler) recheckSkippedForkMarks(ctx context.Context) error {
 		check = b.markOffLongestChain
 	}
 
-	if _, err := check(ctx, hashes); err != nil {
+	if _, err = check(ctx, hashes); err != nil {
 		b.addSkippedForkRecheck(hashes)
-		return errors.NewProcessingError("[recheckSkippedForkMarks] error checking %d transactions written off the longest chain", len(hashes), err)
+		return false, errors.NewProcessingError("[recheckSkippedForkMarks] error checking %d transactions written off the longest chain", len(hashes), err)
 	}
 
-	return nil
+	return len(b.skippedForkRecheck) < len(hashes), nil
 }
 
 // takeDeferredMarkOffs moves onto skippedForkRecheck the transactions the subtree processor's reorg
@@ -1089,11 +1090,19 @@ func (b *BlockAssembler) runOwedSkippedForkWork(ctx context.Context) {
 
 	// Only a recheck is owed, for example after the replay's restamp failed: it needs no run of
 	// the mark, and not block assembly on the best tip.
-	if err := b.recheckSkippedForkMarks(ctx); err != nil {
+	judged, err := b.recheckSkippedForkMarks(ctx)
+	if err != nil {
 		prometheusBlockAssemblyProcessingStuck.WithLabelValues("skipped_fork_mark_unfinished").Inc()
 		b.noteSkippedForkMarkFailure(time.Now())
 		b.logger.Errorf("[BlockAssembler] recheck of skipped fork transactions unfinished, retrying at %s: %v", b.skippedForkMarkRetryAt.Format(time.RFC3339), err)
 
+		return
+	}
+
+	// A recheck that could judge none of them waits out the back-off rather than run on every idle
+	// tick: at utxostore_laneMigration lanes a stamped record with no lane position may never be judged.
+	if !judged {
+		b.noteSkippedForkMarkFailure(time.Now())
 		return
 	}
 
