@@ -1478,11 +1478,15 @@ func TestReaderCountsMissesOnADisconnectedForkNotLoaded(t *testing.T) {
 			r.compareDuplicates(v, KindNotReady, f5.hash, f5.id, true)
 		})
 
-		// The lanes duplicate check gives no "not taken" on the disconnected view.
+		// The lanes checks give no "not taken" on the disconnected view.
 		taken, unjudged, err := repeatsOn(s, takes(t, 2, 99), 0)
 		require.NoError(t, err)
 		require.Zero(t, taken)
 		require.Equal(t, KindNotLoaded, unjudged)
+
+		judge := &ParentJudge{r: r, view: s}
+		judge.once.Do(func() {})
+		require.Equal(t, model.LaneParentVerdict{Unjudged: KindNotLoaded}, judge.JudgeParent(chainhash.Hash{1}, lane.Pack(2, 99), false))
 	})
 }
 
@@ -1951,6 +1955,13 @@ func TestReaderStartsFromTheStoredFloors(t *testing.T) {
 			require.Empty(t, unjudged)
 			require.Equal(t, c.taken, taken)
 		}
+
+		// The parent check, with every block's rows read, answers "not mined" above the lane's floor
+		// and leaves a position in a lane the index never saw unjudged.
+		judge := &ParentJudge{r: r, view: v}
+		judge.once.Do(func() {})
+		require.Equal(t, model.LaneParentVerdict{}, judge.JudgeParent(chainhash.Hash{1}, lane.Pack(7, 1_101), false))
+		require.Equal(t, model.LaneParentVerdict{Unjudged: KindNotLoaded}, judge.JudgeParent(chainhash.Hash{1}, lane.Pack(9, 1), false))
 
 		full := newReader(ulogger.TestLogger{}, noStoredFloors{store}, 2)
 		follow(t, full)
