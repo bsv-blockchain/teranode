@@ -71,10 +71,10 @@ SELECT count(*) FROM tx_mined m
    AND m.block_id = $3::int`
 
 // fencedRowCount is the one count the three fenced decisions come from. n distinct ids in the
-// call: a count of n means every row exists, zero means none does, anything between is a mixed
-// batch, which is always the boundary error. A mixed batch is never split into a part that
-// succeeds and a part that fails, because a half-applied record-mined call is exactly the state
-// the mined-status worker cannot recover from.
+// batch: a count of n means every row exists, zero means none does, anything between is a mixed
+// batch, which is always the boundary error. Record mined counts each leaf's ids in that leaf's
+// own transaction, so in one call a leaf whose rows all exist can commit as a replay while a
+// leaf with a row absent is refused. Neither adds or deletes a row below the fence.
 func fencedRowCount(ctx context.Context, q querier, txids [][]byte, height, blockID uint32) (int64, error) {
 	var n int64
 
@@ -93,6 +93,11 @@ func fencedRowCount(ctx context.Context, q querier, txids [][]byte, height, bloc
 func boundaryError(site, format string, args ...any) error {
 	boundaryRefusals.WithLabelValues(site).Inc()
 
+	return newBoundaryError(site, format, args...)
+}
+
+// newBoundaryError is boundaryError without the count, for a caller that counts once per call.
+func newBoundaryError(site, format string, args ...any) error {
 	return errors.NewStorageError("[utxoset][boundary][%s] "+format, append([]any{site}, args...)...)
 }
 

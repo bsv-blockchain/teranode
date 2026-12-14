@@ -543,6 +543,28 @@ func TestParentLanePositionsOnAerospike(t *testing.T) {
 	require.NoError(t, answers[0].Err)
 	require.Equal(t, parentPosition, answers[0].LanePosition, "the parent read gives the parent's position")
 	require.False(t, answers[0].IsCoinbase)
+	require.True(t, answers[0].Unmined)
+
+	// It also says whether the parent is unmined on the longest chain: a fork block's mine leaves it
+	// unmined, and the longest-chain mark ends that.
+	forked := laneParent(t, 5, 1)
+	_, err = store.Create(ctx, forked, 100, utxo.WithLanePosition(lane.Pack(7, 97)))
+	require.NoError(t, err)
+
+	forkedOp := []utxo.Outpoint{{TxID: *forked.TxIDChainHash(), Vout: 0}}
+
+	_, err = store.SetMinedMulti(ctx, []*chainhash.Hash{forked.TxIDChainHash()}, utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 101, OnLongestChain: false})
+	require.NoError(t, err)
+
+	answers, err = store.ParentOutputsForValidation(ctx, forkedOp)
+	require.NoError(t, err)
+	require.True(t, answers[0].Unmined, "mined only on a fork")
+
+	require.NoError(t, store.MarkTransactionsOnLongestChain(ctx, []chainhash.Hash{*forked.TxIDChainHash()}, true))
+
+	answers, err = store.ParentOutputsForValidation(ctx, forkedOp)
+	require.NoError(t, err)
+	require.False(t, answers[0].Unmined, "mined on the longest chain")
 
 	// The same read says whether the parent is a coinbase, for the lanes shadow.
 	coinbase := laneCoinbase(t)
@@ -598,6 +620,10 @@ func TestParentLanePositionsOnAerospike(t *testing.T) {
 	require.NoError(t, answers[0].Err)
 	require.Zero(t, answers[0].LanePosition)
 	require.False(t, answers[0].IsCoinbase)
+
+	answers, err = offStore.ParentOutputsForValidation(ctx, []utxo.Outpoint{{TxID: *parent.TxIDChainHash(), Vout: 0}})
+	require.NoError(t, err)
+	require.False(t, answers[0].Unmined, "lane positions off: the unmined marker is not read")
 
 	child := laneChild(t, parent, 0)
 	md, err := store.Create(ctx, child, 101, utxo.WithLanePosition(childPosition), utxo.WithParentLanePositions([]uint64{parentPosition}))

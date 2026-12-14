@@ -141,7 +141,7 @@ func (stp *SubtreeProcessor) filterTxEra(batches []*TxBatch) {
 				position = b.positions[i]
 			}
 
-			if !stp.capAdmitLocked(capMode, capView, b.nodes[i].Hash, b.txInpoints[i], position) {
+			if !stp.capAdmitLocked(capMode, capView, b.nodes[i], b.txInpoints[i], position) {
 				continue
 			}
 
@@ -241,11 +241,14 @@ func (stp *SubtreeProcessor) RestartDroppedTxs() (finish func(reloaded bool)) {
 	stp.droppedCount.Store(0)
 
 	// The running cap's drops too: the reload skips every capped record and records it again
-	// (RecordReloadCapDrops).
+	// (RecordReloadCap).
 	prevCap := stp.capDropped
 	stp.capDropped = nil
 	stp.capDroppedCount.Store(0)
+	prometheusRunningCapDroppedSet.Set(0)
 	stp.capPendingLock = 0
+	stp.capReadmitFrom = nil
+	stp.capUnlockPending = nil
 	stp.droppedMu.Unlock()
 
 	return func(reloaded bool) {
@@ -257,7 +260,7 @@ func (stp *SubtreeProcessor) RestartDroppedTxs() (finish func(reloaded bool)) {
 		defer stp.droppedMu.Unlock()
 
 		for hash, d := range prevCap {
-			stp.recordCapDropLocked(hash, d.height, d.locked)
+			stp.recordCapDropLocked(hash, d)
 		}
 
 		// Not through recordDroppedLocked: these drops were counted when they happened.
@@ -381,6 +384,14 @@ func (stp *SubtreeProcessor) clearStrandedHeld() {
 	stp.droppedMu.Lock()
 	stp.strandedHeld = nil
 	stp.droppedMu.Unlock()
+}
+
+// strandedHeldHashes returns a copy of the held-back transactions this reorg's move-back dropped.
+func (stp *SubtreeProcessor) strandedHeldHashes() []chainhash.Hash {
+	stp.droppedMu.Lock()
+	defer stp.droppedMu.Unlock()
+
+	return append([]chainhash.Hash(nil), stp.strandedHeld...)
 }
 
 // strandedHeldNotMined returns the held-back transactions dropped by the reorg's move-backs that no

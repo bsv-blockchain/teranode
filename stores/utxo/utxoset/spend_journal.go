@@ -485,11 +485,17 @@ func (s *Store) dropSpendJournalPartitionsBelow(ctx context.Context, height uint
 			// and its DROP. Nothing to detach, just finish the job.
 		}
 
-		if _, err := s.pool.Exec(ctx, fmt.Sprintf(`DROP TABLE IF EXISTS %s`, l.name)); err != nil {
+		removed, err := s.dropStandalonePartition(ctx, l.name, "")
+		if err != nil {
 			return dropped, errors.NewStorageError("[utxoset] drop leaf %s", l.name, err)
+		}
+		if !removed {
+			continue
 		}
 
 		dropped++
+
+		partitionsDropped.WithLabelValues(l.parent).Inc()
 	}
 
 	// The oldest surviving journal leaf, for the create claims' floor. Recomputed from the
@@ -793,7 +799,9 @@ func (s *Store) copyForwardFrom(ctx context.Context, leaf, keepFrom uint32, c *c
 			return copied, errors.NewStorageError("[utxoset] copy forward unmined spends from journal leaf %d", leaf, err)
 		}
 
+		// Each statement commits on its own, so rows moved before a later failure are counted.
 		copied += tag.RowsAffected()
+		spendsCarriedForward.Add(float64(tag.RowsAffected()))
 	}
 
 	if copied > 0 {

@@ -208,3 +208,6 @@ func (s *Store) ExternalParentOutputsForTest(ctx context.Context, hash chainhash
 
 	return outputs.tx(), nil
 }
+
+// LaneAuditWorkerCount exposes laneAuditWorkerCount, whose result no scan makes observable.
+var LaneAuditWorkerCount = laneAuditWorkerCount

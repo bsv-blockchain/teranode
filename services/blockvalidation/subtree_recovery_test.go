@@ -313,8 +313,11 @@ func TestSetTxMinedStatus_KeepsSubtreeFilesOfAFailedAttempt(t *testing.T) {
 		cancelled bool
 		// requeued starts the attempt believing the block invalid, so it is re-queued, not failed.
 		requeued bool
+		// lanes runs at utxostore_laneMigration shadow, where the block's proof file is extended too.
+		lanes bool
 	}{
 		{name: "a failed attempt extends the block's subtree files", failing: true},
+		{name: "at lanes shadow a failed attempt extends the block's proof file too", failing: true, lanes: true},
 		{name: "a block above the best height counts from its own height", failing: true, belowBlock: true},
 		{name: "an attempt cancelled after it reads its subtree still extends its files", failing: true, cancelled: true},
 		{name: "a marked block extends nothing"},
@@ -327,6 +330,10 @@ func TestSetTxMinedStatus_KeepsSubtreeFilesOfAFailedAttempt(t *testing.T) {
 			f := newSetMinedFixture(t, 4)
 			subtreeHash := f.subtree.RootHash()
 			retention := f.bv.settings.GetSubtreeValidationBlockHeightRetention()
+
+			if tt.lanes {
+				f.bv.settings.UtxoStore.LaneMigration = settings.LaneMigrationShadow
+			}
 
 			// The best height is well past the block's, as on a node that kept syncing.
 			bestHeight := uint32(500)
@@ -406,12 +413,17 @@ func TestSetTxMinedStatus_KeepsSubtreeFilesOfAFailedAttempt(t *testing.T) {
 			if tt.belowBlock {
 				require.Greater(t, f.block.Height, bestHeight)
 			}
-			require.ElementsMatch(t, []setDAHCall{
+			wantCalls := []setDAHCall{
 				{key: *subtreeHash, fileType: fileformat.FileTypeSubtree, dah: want, extendOnly: true},
 				{key: *subtreeHash, fileType: fileformat.FileTypeSubtreeToCheck, dah: want, extendOnly: true},
 				{key: *subtreeHash, fileType: fileformat.FileTypeSubtreeData, dah: want, extendOnly: true},
 				{key: *subtreeHash, fileType: fileformat.FileTypeSubtreeLaneBitmaps, dah: want, extendOnly: true},
-			}, recording.calls)
+			}
+			if tt.lanes {
+				wantCalls = append(wantCalls, setDAHCall{key: *f.block.Hash(), fileType: fileformat.FileTypeLaneProof, dah: want, extendOnly: true})
+			}
+
+			require.ElementsMatch(t, wantCalls, recording.calls)
 		})
 	}
 }

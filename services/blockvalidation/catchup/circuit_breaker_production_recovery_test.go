@@ -116,3 +116,10 @@ func TestKnownDefect_PeerCircuitBreaker_ClosesAfterSuccessfulProbesWithProductio
 		require.Equal(t, StateClosed, breaker.GetState(), "peer breaker never closes with MaxHalfOpenRequests=%d, SuccessThreshold=%d", config.MaxHalfOpenRequests, config.SuccessThreshold)
 	})
 }
+
+// TestKnownDefect_PeerCircuitBreaker_RecoversFromAnyStateWithProductionConfig is the liveness
+// property of TestCircuitBreaker_RecoversFromAnyState under the production configuration. It
+// fails until GAP-BV-022 is fixed: one half-open slot never admits the two probes needed to close.
+func TestKnownDefect_PeerCircuitBreaker_RecoversFromAnyStateWithProductionConfig(t *testing.T) {
+	requireRecoversFromAnyState(t, productionPeerBreakerConfig(), 50)
+}

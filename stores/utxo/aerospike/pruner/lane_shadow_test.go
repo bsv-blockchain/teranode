@@ -340,6 +340,11 @@ func TestLaneShadowJudgesEveryDecisionOnAerospike(t *testing.T) {
 		"page reads":  lanePageReads(t),
 	}
 
+	wouldPush := map[string]float64{}
+	for _, reason := range []string{lanereader.ReasonSpenderShallow, lanereader.ReasonSpenderUnmined, lanereader.ReasonSpenderOffChain, lanereader.ReasonNoPosition, lanereader.ReasonCoinbase, lanereader.ReasonConflicting} {
+		wouldPush[reason] = lanePushbacks(t, reason, lanereader.PushbackWould)
+	}
+
 	pruneCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
@@ -361,6 +366,13 @@ func TestLaneShadowJudgesEveryDecisionOnAerospike(t *testing.T) {
 	require.Equal(t, before["fork"]+1, laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneKeep, lanereader.ReasonSpenderOffChain))
 	require.Equal(t, before["coinbase"]+1, laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneCannotJudge, lanereader.ReasonCoinbase))
 	require.Equal(t, before["page reads"]+1, lanePageReads(t))
+
+	// What rows would push back is only counted: each record today deletes that the lane rule keeps,
+	// or cannot judge for want of a position or as a coinbase. A conflict loser follows today's rule.
+	for reason, n := range map[string]float64{lanereader.ReasonSpenderShallow: 1, lanereader.ReasonSpenderUnmined: 1,
+		lanereader.ReasonSpenderOffChain: 1, lanereader.ReasonNoPosition: 1, lanereader.ReasonCoinbase: 1, lanereader.ReasonConflicting: 0} {
+		require.Equal(t, wouldPush[reason]+n, lanePushbacks(t, reason, lanereader.PushbackWould), reason)
+	}
 
 	require.Equal(t, checksBefore[lanereader.SlotCheckMismatch]+1, slotChecks(lanereader.SlotCheckMismatch), "the stale slot")
 	require.Equal(t, checksBefore[lanereader.SlotCheckOwed]+1, slotChecks(lanereader.SlotCheckOwed), "the owed slot")
@@ -513,12 +525,18 @@ func TestLaneShadowAtOffAddsNothing(t *testing.T) {
 	}
 
 	before := laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneDelete, lanereader.ReasonSettled)
+	wouldPush := lanePushbacks(t, lanereader.ReasonSpenderUnmined, lanereader.PushbackWould)
 
-	processed, _, err := svc.processRecordChunk(context.Background(), 1000, pagedMasterChunk(t, svc))
+	// A spender no block takes: at off nothing judges it, and today deletes the parent.
+	chunk := pagedMasterChunk(t, svc)
+	chunk[0].Record.Bins[fields.SpendingLanePositions.String()] = slotPositions(laneUnmined)
+
+	processed, _, err := svc.processRecordChunk(context.Background(), 1000, chunk)
 	require.NoError(t, err)
 	require.Equal(t, 1, processed)
 	require.Zero(t, calls, "no page read at off")
 	require.Equal(t, before, laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneDelete, lanereader.ReasonSettled))
+	require.Equal(t, wouldPush, lanePushbacks(t, lanereader.ReasonSpenderUnmined, lanereader.PushbackWould))
 }
 
 // TestLaneShadowReadsPagesBeforeTheDeleteAndJudgesAfter: at shadow the query adds the lane bins and
@@ -625,7 +643,7 @@ func TestLaneShadowReadsPagesBeforeTheDeleteAndJudgesAfter(t *testing.T) {
 	delete(page.Record.Bins, svc.fieldTotalExtraRecs)
 
 	for name, rec := range map[string]*aerospike.Result{"a page": page, "a master with totalExtraRecs 0": plain} {
-		lanes := svc.newLaneShadow([]*aerospike.Result{rec})
+		lanes := svc.newLaneShadow([]*aerospike.Result{rec}, 1000)
 		lanes.markDeleted(rec)
 		require.Equal(t, rec == page, lanes.deletesPages, name)
 		lanes.abandon()
@@ -1016,7 +1034,7 @@ func TestLaneShadowCountsADeletedPageWithoutItsMaster(t *testing.T) {
 
 	svc.batchOperateFn = func(*aerospike.BatchPolicy, []aerospike.BatchRecordIfc) error { return aerospike.ErrTimeout }
 	withMaster := append(pagedMasterChunk(t, svc), chunk[0])
-	shadow := svc.newLaneShadow(withMaster)
+	shadow := svc.newLaneShadow(withMaster, 1000)
 	for _, rec := range withMaster {
 		shadow.markDeleted(rec)
 	}
@@ -1024,7 +1042,7 @@ func TestLaneShadowCountsADeletedPageWithoutItsMaster(t *testing.T) {
 	require.Equal(t, before+1, laneMetric(t, "teranode_lane_pruner_unjudged_total", map[string]string{"store": lanereader.PruneStoreAerospike, "reason": "page_without_master"}),
 		"a page returned with its master is not counted twice")
 
-	svc.newLaneShadow(chunk).run()
+	svc.newLaneShadow(chunk, 1000).run()
 	require.Equal(t, before+1, laneMetric(t, "teranode_lane_pruner_unjudged_total", map[string]string{"store": lanereader.PruneStoreAerospike, "reason": "page_without_master"}),
 		"a page today keeps is not counted")
 }
@@ -1158,7 +1176,7 @@ func TestLaneShadowReadsPagesOfConcurrentChunksAtOnce(t *testing.T) {
 
 	for range 2 {
 		chunk := pagedMasterChunk(t, svc)
-		shadow := svc.newLaneShadow(chunk)
+		shadow := svc.newLaneShadow(chunk, 1000)
 		shadow.markDeleted(chunk[0])
 
 		done.Add(1)
@@ -1215,7 +1233,7 @@ func TestLaneShadowCountsAMiscountedRecordUnread(t *testing.T) {
 
 			unread := laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneCannotJudge, lanereader.ReasonSpenderUnread)
 
-			shadow := svc.newLaneShadow(chunk)
+			shadow := svc.newLaneShadow(chunk, 1000)
 			shadow.markDeleted(chunk[0])
 			shadow.readPages()
 			shadow.run()
@@ -1352,7 +1370,7 @@ func TestLaneShadowCountsThePageKeyBuildAsTheRulesTime(t *testing.T) {
 		rec.Record.Bins[svc.fieldTotalExtraRecs] = 20
 	}
 
-	lanes := svc.newLaneShadow(chunk)
+	lanes := svc.newLaneShadow(chunk, 1000)
 	before := lanes.judge.Elapsed()
 
 	lanes.readPages()
@@ -1462,9 +1480,11 @@ func TestLaneShadowCountsAFailedDeleteBatchUnjudged(t *testing.T) {
 }
 
 // TestLaneShadowReadsNoPageBeforeTheIndexIsReady: before the index's first snapshot every verdict is
-// not_ready, so a paged master's pages are not read for it.
+// not_ready, so a paged master's pages are not read for it, even when the index is ready by the time
+// the chunk is judged.
 func TestLaneShadowReadsNoPageBeforeTheIndexIsReady(t *testing.T) {
-	installLaneIndex(t, lane.NewIndex(100))
+	idx := lane.NewIndex(100)
+	installLaneIndex(t, idx)
 
 	svc := newTestService(t)
 	svc.fieldConflicting = fields.Conflicting.String()
@@ -1478,14 +1498,24 @@ func TestLaneShadowReadsNoPageBeforeTheIndexIsReady(t *testing.T) {
 
 	pages := laneMetric(t, "teranode_lane_pruner_extra_reads_total", map[string]string{"store": lanereader.PruneStoreAerospike, "kind": "page"})
 	notReady := laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneCannotJudge, lanereader.ReasonNotReady)
+	unread := laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneCannotJudge, lanereader.ReasonSpenderUnread)
 
 	chunk := pagedMasterChunk(t, svc)
-	shadow := svc.newLaneShadow(chunk)
+	shadow := svc.newLaneShadow(chunk, 1000)
 	shadow.markDeleted(chunk[0])
 	shadow.readPages()
+
+	// The index's first snapshot arrives before the chunk is judged.
+	rows, err := lane.BuildMapRows(250, roaring64.BitmapOf(1))
+	require.NoError(t, err)
+	require.NoError(t, idx.AddBlock(lane.IndexBlock{ID: 1, Height: 1, Hash: laneTestHash(1), Parent: laneTestHash(0)}, rows))
+	require.NoError(t, idx.SetTip(laneTestHash(1)))
+	require.NotNil(t, lanereader.Current().Snapshot(), "the index is ready")
+
 	shadow.run()
 
 	require.Equal(t, notReady+1, laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneCannotJudge, lanereader.ReasonNotReady))
+	require.Equal(t, unread, laneVerdicts(t, lanereader.PruneDelete, lanereader.PruneCannotJudge, lanereader.ReasonSpenderUnread), "not judged without its pages")
 	require.Equal(t, pages, laneMetric(t, "teranode_lane_pruner_extra_reads_total", map[string]string{"store": lanereader.PruneStoreAerospike, "kind": "page"}))
 }
 
@@ -1512,13 +1542,15 @@ func TestLaneShadowChecksAnUnminedSpendersSlot(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name  string
-		fail  int // the read that fails, 1 or 2; 0 for none
-		want  map[string]float64
-		calls int
+		name      string
+		fail      int // the read that fails, 1 or 2; 0 for none
+		cancelled bool
+		want      map[string]float64
+		calls     int
 		// first runs during the first read, as a read outliving its bound or a spent budget would.
 		first func(svc *Service)
 	}{
+		{name: "the pass is cancelled", cancelled: true, want: map[string]float64{lanereader.SlotCheckUnread: 4}},
 		{name: "the first read leaves a read stale", calls: 1, want: map[string]float64{lanereader.SlotCheckUnread: 4},
 			first: func(svc *Service) { svc.lanePageReadsStale.Add(1) }},
 		{name: "the first read spends the budget", calls: 1, want: map[string]float64{lanereader.SlotCheckUnread: 4},
@@ -1579,6 +1611,14 @@ func TestLaneShadowChecksAnUnminedSpendersSlot(t *testing.T) {
 			}
 
 			l := &laneShadow{s: svc, judge: lanereader.Current().PruneJudge(lanereader.PruneStoreAerospike, 288)}
+
+			if tc.cancelled {
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+
+				l.ctx = ctx
+			}
+
 			l.checkUnminedSlots(checks())
 			l.judge.Done()
 

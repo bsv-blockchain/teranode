@@ -98,6 +98,15 @@ func (s *Store) MarkTransactionsOnLongestChain(ctx context.Context, txHashes []c
 	// worker whose records a node rejects sub-op 14 for switches to them.
 	var exprOps []*aerospike.Operation
 
+	// While the running cap runs (lane positions kept), mark-on also unlocks the master, in the
+	// same write that removes unminedSince. The cap locks only while that bin exists (LockUnmined),
+	// and a fork block that mined the transaction can then become best; this mark is the write that
+	// takes it onto the longest chain, as setMined is for a block already on it.
+	var unlockOp *aerospike.Operation
+	if onLongestChain && s.settings.UtxoStore.LaneMigration.Stamps() {
+		unlockOp = aerospike.PutOp(aerospike.NewBin(fields.Locked.String(), false))
+	}
+
 	if onLongestChain {
 		unminedOp := aerospike.PutOp(aerospike.NewBin(fields.UnminedSince.String(), nil))
 
@@ -115,11 +124,17 @@ func (s *Store) MarkTransactionsOnLongestChain(ctx context.Context, txHashes []c
 				aerospike.GetBinOp(fields.UnminedSince.String()), // old value, for a restore
 				unminedOp,
 			)
+			if unlockOp != nil {
+				exprOps = append(exprOps, unlockOp)
+			}
 			// +1: the store height trails the block being validated, the allowance the spend path makes
 			exprOps = append(exprOps, s.buildDeleteAtHeightOps(currentBlockHeight+1, retention, true)...)
 			exprOps = append(exprOps, aerospike.GetBinOp(fields.DeleteAtHeight.String()))
 		} else {
 			exprOps = []*aerospike.Operation{unminedOp}
+			if unlockOp != nil {
+				exprOps = append(exprOps, unlockOp)
+			}
 		}
 	} else {
 		// Only stamp unminedSince when the bin is absent. ExpUnknown with EvalNoFail makes the
@@ -149,6 +164,9 @@ func (s *Store) MarkTransactionsOnLongestChain(ctx context.Context, txHashes []c
 			native = false
 		} else {
 			nativeOps = []*aerospike.Operation{aerospike.TeranodeModifyOp(nativeOpResultBin, payload)}
+			if unlockOp != nil {
+				nativeOps = append(nativeOps, unlockOp)
+			}
 		}
 	}
 

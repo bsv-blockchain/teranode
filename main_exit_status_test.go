@@ -2,6 +2,9 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/hex"
 	"net"
 	"net/http"
 	"os"
@@ -125,6 +128,7 @@ func startMainChild(t *testing.T, env ...string) *mainChild {
 		"health_check_httpListenAddress=127.0.0.1:0",
 		"blockchain_grpcListenAddress=127.0.0.1:0",
 		"blockchain_httpListenAddress=127.0.0.1:0",
+		"blockchain_requireAlertSystem=false",
 		"grpc_admin_api_key=exit-status-test-key-0123456789abcdef",
 		"profilerAddr=",
 		"prometheusEndpoint=",
@@ -164,7 +168,7 @@ func startMainChild(t *testing.T, env ...string) *mainChild {
 // and main turning it into the exit status.
 func TestMainExitsNonZeroWhenTheDaemonFails(t *testing.T) {
 	// An unsupported store scheme fails the blockchain service in
-	// startServices, before it binds anything, after RunDaemon has handed
+	// startServices, before blockchain binds anything, after RunDaemon has handed
 	// over to Start.
 	child := startMainChild(t, "blockchain_store=nosuchscheme:///exit_status")
 
@@ -236,6 +240,163 @@ func awaitReadiness(t *testing.T, child *mainChild, timeout time.Duration) bool 
 		case <-ctx.Done():
 			return false
 		case <-time.After(200 * time.Millisecond):
+		}
+	}
+}
+
+// TestMainSplitAlertStartup starts alert, alone or with P2P, before blockchain. Only
+// /health/alert may answer 200 while an earlier starter waits for blockchain, so blockchain
+// can pass its alert gate and alert can then start its service.
+func TestMainSplitAlertStartup(t *testing.T) {
+	// The ports are picked free, not reserved; an attempt that loses one is retried, as in
+	// TestMainExitsZeroOnRequestedShutdown. Nothing else is retried.
+	const attempts = 3
+
+	for _, tc := range []struct {
+		name string
+		args string
+	}{
+		{"alert_only", "-all=0 -alert=1 -blockchain=0"},
+		{"alert_with_p2p", "-all=0 -alert=1 -p2p=1 -blockchain=0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for attempt := 1; ; attempt++ {
+				if runSplitAlertStartup(t, tc.args, attempt < attempts) {
+					return
+				}
+
+				t.Logf("attempt %d lost a port to another process, retrying", attempt)
+			}
+		})
+	}
+}
+
+// runSplitAlertStartup runs one attempt of TestMainSplitAlertStartup. It returns false only
+// when canRetry is set and a child failed because a port was taken.
+func runSplitAlertStartup(t *testing.T, args string, canRetry bool) bool {
+	t.Helper()
+
+	grpcAddr := freeLocalAddr(t)
+	alertAddr := freeLocalAddr(t)
+	_, p2pPort, err := net.SplitHostPort(freeLocalAddr(t))
+	require.NoError(t, err)
+	_, cohostP2PPort, err := net.SplitHostPort(freeLocalAddr(t))
+	require.NoError(t, err)
+	_, keyBytes, err := ed25519.GenerateKey(rand.Reader)
+	require.NoError(t, err)
+	dataDir := t.TempDir()
+
+	alert := startMainChild(t,
+		mainSubprocessArgs+"="+args,
+		"health_check_httpListenAddress="+alertAddr,
+		"blockchain_grpcAddress="+grpcAddr,
+		"blockchain_maxRetries=100",
+		"blockchain_retrySleep=10",
+		"blockchain_store=sqlitememory:///split_alert_blockchain",
+		"alert_store=sqlitememory:///split_alert",
+		"utxostore=sqlitememory:///split_alert_utxo",
+		"dataFolder="+dataDir,
+		"p2p_peer_cache_dir="+dataDir,
+		"p2p_port="+cohostP2PPort,
+		"p2p_grpcListenAddress=127.0.0.1:0",
+		"p2p_httpListenAddress=127.0.0.1:0",
+		"p2p_bootstrap_peers=",
+		"alert_p2p_private_key="+hex.EncodeToString(keyBytes),
+		"ALERT_P2P_PORT="+p2pPort,
+		"alert_p2p_allow_private_ips=true",
+		"alert_protocol_id=/teranode-test/split-alert/1.0.0",
+		"alert_topic_name=teranode-test-split-alert",
+	)
+	t.Cleanup(func() {
+		if t.Failed() {
+			t.Logf("alert output:\n%s", alert.output())
+		}
+	})
+
+	lostPort := func(children ...*mainChild) bool {
+		for _, c := range children {
+			select {
+			case <-c.done:
+				if canRetry && strings.Contains(c.output(), "address already in use") {
+					return true
+				}
+			default:
+			}
+		}
+
+		return false
+	}
+
+	client := &http.Client{Timeout: time.Second}
+	ctx := t.Context()
+	alertURL := "http://" + alertAddr
+
+	if !pollUntil(alert, 10*time.Second, func() bool { return readinessOK(ctx, client, alertURL+"/health/alert") }) {
+		if lostPort(alert) {
+			return false
+		}
+
+		t.Fatalf("alert never answered /health/alert:\n%s", alert.output())
+	}
+
+	// Blockchain is not up yet, so alert is still starting: only /health/alert may answer 200.
+	require.False(t, readinessOK(ctx, client, alertURL+"/health/liveness"))
+	require.False(t, readinessOK(ctx, client, alertURL+"/health/readiness"))
+
+	blockchain := startMainChild(t,
+		"blockchain_requireAlertSystem=true",
+		"alert_healthAddress="+alertURL,
+		"alert_startupTimeout=10s",
+		"blockchain_store=sqlitememory:///split_blockchain",
+		"blockchain_grpcListenAddress="+grpcAddr,
+		"blockchain_grpcAddress="+grpcAddr,
+		"blockchain_httpListenAddress="+freeLocalAddr(t),
+	)
+
+	if !awaitReadiness(t, blockchain, 20*time.Second) {
+		if lostPort(blockchain, alert) {
+			return false
+		}
+
+		t.Fatalf("blockchain did not become ready:\n%s", blockchain.output())
+	}
+
+	// A process without the alert service never answers /health/alert, so pointing
+	// alert_healthAddress at it cannot satisfy the gate.
+	m := healthListening.FindStringSubmatch(blockchain.output())
+	require.NotNil(t, m)
+	require.False(t, readinessOK(ctx, client, "http://"+strings.TrimPrefix(m[1], "http://")+"/health/alert"))
+
+	require.Eventually(t, func() bool {
+		return strings.Contains(alert.output(), "Starting service Alert")
+	}, 20*time.Second, 20*time.Millisecond)
+	require.True(t, readinessOK(ctx, client, alertURL+"/health/alert"))
+
+	// The alert library dials the public bootstrap peers once its service starts; failures
+	// are logged and retried, not fatal. Stop alert here rather than wait for any peer.
+	require.NoError(t, alert.cmd.Process.Kill())
+	<-alert.done
+	require.NoError(t, blockchain.cmd.Process.Signal(syscall.SIGTERM))
+	require.Equal(t, 0, blockchain.exitCode(t, 20*time.Second), "blockchain output:\n%s", blockchain.output())
+
+	return true
+}
+
+// pollUntil polls cond every 20ms until it holds, the child exits, or timeout passes.
+func pollUntil(child *mainChild, timeout time.Duration, cond func() bool) bool {
+	deadline := time.After(timeout)
+
+	for {
+		if cond() {
+			return true
+		}
+
+		select {
+		case <-child.done:
+			return cond()
+		case <-deadline:
+			return false
+		case <-time.After(20 * time.Millisecond):
 		}
 	}
 }

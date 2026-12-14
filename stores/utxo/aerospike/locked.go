@@ -9,6 +9,7 @@ import (
 	"github.com/bsv-blockchain/go-batcher/v2/completion"
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/util"
 	"github.com/bsv-blockchain/teranode/util/uaerospike"
 )
@@ -19,9 +20,14 @@ type batchLocked struct {
 	txHash     chainhash.Hash
 	childIndex uint32 // This will default to 0 which is the master record
 	setValue   bool
-	group      *completion.Group
-	completed  atomic.Bool
-	result     error // written by the CAS winner, after the CAS and before group.Done(); see complete
+	// unminedOnly locks the master record only while it carries the unminedSince bin, which a mine
+	// on the longest chain removes; skipped reports one it did not lock, filtered out or not stored.
+	// skipped is written before complete.
+	unminedOnly bool
+	skipped     bool
+	group       *completion.Group
+	completed   atomic.Bool
+	result      error // written by the CAS winner, after the CAS and before group.Done(); see complete
 	// onError, if set, is invoked with the result the first time this item
 	// completes with a non-nil error. SetLocked uses it to fail-fast (cancel the
 	// shared wait on the first failing hash); nil for callers that don't need it.
@@ -44,6 +50,102 @@ func (b *batchLocked) complete(err error) {
 }
 
 func (s *Store) SetLocked(ctx context.Context, txHashes []chainhash.Hash, setValue bool) error {
+	_, err := s.setLockedItems(ctx, txHashes, setValue, false)
+
+	return err
+}
+
+// LockUnmined locks the master record of each transaction that carries the unminedSince bin and is
+// not conflicting, deciding in the server with a filter expression on the same write, and returns
+// them. setMined on the longest chain removes the bin and unlocks the master in one write, so
+// whichever lands second sees the other. A record filtered out or not stored is skipped; a
+// conflicting one is skipped because the lock would clear the deleteAtHeight it must keep. Its
+// pagination records are not locked.
+//
+// It reports which locked ones a fork block contains (forkMinedOf), from a second read.
+func (s *Store) LockUnmined(ctx context.Context, txHashes []chainhash.Hash) ([]chainhash.Hash, []chainhash.Hash, error) {
+	items, err := s.setLockedItems(ctx, txHashes, true, true)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	locked := make([]chainhash.Hash, 0, len(items))
+
+	for _, item := range items {
+		if !item.skipped {
+			locked = append(locked, item.txHash)
+		}
+	}
+
+	forkMined, err := s.forkMinedOf(ctx, locked)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	return locked, forkMined, nil
+}
+
+// forkMinedReadKeys is how many masters one batch read of forkMinedOf asks for, under the server's
+// 5,000-key batch limit.
+const forkMinedReadKeys = 4_096
+
+// forkMinedOf reads, after their lock, which of the locked masters a block contains while they still
+// carry unminedSince: a block off the longest chain. It reads after the lock, so a fork block's mine
+// that landed before the lock is seen. A mine on the longest chain between the two clears
+// unminedSince, so that transaction is not reported.
+func (s *Store) forkMinedOf(ctx context.Context, locked []chainhash.Hash) ([]chainhash.Hash, error) {
+	var forkMined []chainhash.Hash
+
+	readPolicy := aerospike.NewBatchReadPolicy()
+	bins := []string{fields.BlockIDs.String(), fields.UnminedSince.String()}
+
+	for start := 0; start < len(locked); start += forkMinedReadKeys {
+		chunk := locked[start:min(start+forkMinedReadKeys, len(locked))]
+		records := make([]aerospike.BatchRecordIfc, len(chunk))
+
+		for i := range chunk {
+			key, err := aerospike.NewKey(s.namespace, s.setName, uaerospike.CalculateKeySourceInternal(&chunk[i], 0))
+			if err != nil {
+				return nil, errors.NewProcessingError("[LockUnmined] key for %s", chunk[i], err)
+			}
+
+			records[i] = aerospike.NewBatchRead(readPolicy, key, bins)
+		}
+
+		policy, err := s.deadlineBatchPolicy(ctx)
+		if err != nil {
+			return nil, errors.NewContextCanceledError("[LockUnmined] no time left to read %d locked records", len(chunk), err)
+		}
+
+		if err := s.batchOperate(policy, records); err != nil {
+			return nil, errors.NewStorageError("[LockUnmined] reading the blocks of %d locked records", len(chunk), err)
+		}
+
+		for i, r := range records {
+			rec := r.BatchRec()
+			if rec.Err != nil {
+				if isKeyNotFound(rec.Err) {
+					continue
+				}
+
+				return nil, errors.NewStorageError("[LockUnmined] reading the blocks of %s", chunk[i], rec.Err)
+			}
+
+			if rec.Record == nil || rec.Record.Bins[fields.UnminedSince.String()] == nil {
+				continue
+			}
+
+			if ids, ok := rec.Record.Bins[fields.BlockIDs.String()].([]interface{}); ok && len(ids) > 0 {
+				forkMined = append(forkMined, chunk[i])
+			}
+		}
+	}
+
+	return forkMined, nil
+}
+
+// setLockedItems sends one batch item per hash through the locked batcher and waits for them.
+func (s *Store) setLockedItems(ctx context.Context, txHashes []chainhash.Hash, setValue, unminedOnly bool) ([]*batchLocked, error) {
 	items := make([]*batchLocked, len(txHashes))
 	group := completion.NewGroup(int32(len(txHashes)))
 
@@ -73,11 +175,12 @@ func (s *Store) SetLocked(ctx context.Context, txHashes []chainhash.Hash, setVal
 
 	for idx, txHash := range txHashes {
 		items[idx] = &batchLocked{
-			ctx:      ctx,
-			txHash:   txHash,
-			setValue: setValue,
-			group:    group,
-			onError:  failFast,
+			ctx:         ctx,
+			txHash:      txHash,
+			setValue:    setValue,
+			unminedOnly: unminedOnly,
+			group:       group,
+			onError:     failFast,
 		}
 	}
 
@@ -102,7 +205,7 @@ func (s *Store) SetLocked(ctx context.Context, txHashes []chainhash.Hash, setVal
 	// Parent-context cancellation takes precedence: surface the raw context
 	// error, not a wrapped teranode error type (matches the previous behavior).
 	if ctxErr := ctx.Err(); ctxErr != nil {
-		return ctxErr
+		return nil, ctxErr
 	}
 
 	// Fail-fast: the first failing hash captured its error and cancelled the
@@ -113,16 +216,16 @@ func (s *Store) SetLocked(ctx context.Context, txHashes []chainhash.Hash, setVal
 	mu.Unlock()
 
 	if fe != nil {
-		return fe
+		return nil, fe
 	}
 
 	// No hash failed and the parent ctx is fine, so a non-nil waitErr is the
 	// batcherWait timeout.
 	if waitErr != nil {
-		return errors.NewServiceUnavailableError("set locked did not complete within %s", s.batcherWait)
+		return nil, errors.NewServiceUnavailableError("set locked did not complete within %s", s.batcherWait)
 	}
 
-	return nil
+	return items, nil
 }
 
 // setLockedBatch sets the locked flag on the given transactions in a batch.
@@ -151,6 +254,17 @@ func (s *Store) setLockedBatch(batch []*batchLocked) {
 		handled        = make([]bool, len(batch))
 	)
 
+	// The unmined-only lock (LockUnmined) writes a master only while it carries unminedSince and is
+	// not conflicting: the lock clears deleteAtHeight, which a conflicting record must keep.
+	unminedOnlyPolicy := aerospike.NewBatchUDFPolicy()
+	unminedOnlyPolicy.FilterExpression = aerospike.ExpAnd(
+		aerospike.ExpBinExists(fields.UnminedSince.String()),
+		aerospike.ExpNot(aerospike.ExpAnd(
+			aerospike.ExpBinExists(fields.Conflicting.String()),
+			aerospike.ExpEq(aerospike.ExpBoolBin(fields.Conflicting.String()), aerospike.ExpBoolVal(true)),
+		)),
+	)
+
 	// Go through each batch item and set the tx to be locked
 	for idx, batchItem := range batch {
 		// We will do the master record first...
@@ -170,8 +284,13 @@ func (s *Store) setLockedBatch(batch []*batchLocked) {
 			continue
 		}
 
+		policy := batchUDFPolicy
+		if batchItem.unminedOnly {
+			policy = unminedOnlyPolicy
+		}
+
 		batchRecords[idx] = s.teranodeBatchRecord(
-			batchUDFPolicy, LuaPackage, key, subOpSetLocked, "setLocked",
+			policy, LuaPackage, key, subOpSetLocked, "setLocked",
 			batchItem.setValue,
 		)
 	}
@@ -222,6 +341,13 @@ func (s *Store) setLockedBatch(batch []*batchLocked) {
 			continue
 		}
 
+		if batchRec.Err != nil && batchItem.unminedOnly && (isFilteredOut(batchRec.Err) || isKeyNotFound(batchRec.Err)) {
+			batchItem.skipped = true
+			batchItem.complete(nil)
+
+			continue
+		}
+
 		if batchRec.Err != nil {
 			s.demoteNativeOnUnsupported(batchRec.Err)
 
@@ -251,6 +377,13 @@ func (s *Store) setLockedBatch(batch []*batchLocked) {
 		}
 
 		if res.Status != LuaStatusOK {
+			if res.ErrorCode == LuaErrorCodeTxNotFound && batchItem.unminedOnly {
+				batchItem.skipped = true
+				batchItem.complete(nil)
+
+				continue
+			}
+
 			if res.ErrorCode == LuaErrorCodeTxNotFound {
 				batchItem.complete(errors.NewTxNotFoundError("transaction not found: %s", describeLockedBatchItem(batchItem)))
 			} else {
@@ -259,8 +392,11 @@ func (s *Store) setLockedBatch(batch []*batchLocked) {
 			continue
 		}
 
+		// The unmined-only lock writes the master alone: a filter cannot see from a page whether the
+		// master was mined, so a page lock landing after a mine would stay. A page's outputs therefore
+		// stay spendable at the validator.
 		extraRecords := res.ChildCount
-		if extraRecords == 0 {
+		if extraRecords == 0 || batchItem.unminedOnly {
 			batchItem.complete(nil)
 			continue
 		}

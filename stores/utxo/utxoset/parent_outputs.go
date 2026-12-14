@@ -94,6 +94,7 @@ func (s *Store) ParentOutputsForValidation(ctx context.Context, outpoints []utxo
 		// position, for the lanes shadow (utxo.ParentOutput.IsCoinbase).
 		if s.laneShadow {
 			answers[i].IsCoinbase = data.IsCoinbase
+			answers[i].Unmined = data.UnminedSince != 0
 		}
 		fromCoins = append(fromCoins, i)
 	}

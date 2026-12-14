@@ -231,11 +231,17 @@ func (s *Store) dropTxBodyWindowsBelow(ctx context.Context, height uint32) (int,
 			// DROP. Nothing to detach, just finish the job.
 		}
 
-		if _, err := s.pool.Exec(ctx, fmt.Sprintf(`DROP TABLE IF EXISTS %s`, w.name)); err != nil {
+		removed, err := s.dropStandalonePartition(ctx, w.name, "")
+		if err != nil {
 			return dropped, errors.NewStorageError("[utxoset] drop tx_body partition %s", w.name, err)
+		}
+		if !removed {
+			continue
 		}
 
 		dropped++
+
+		partitionsDropped.WithLabelValues("tx_body").Inc()
 	}
 
 	if err := s.reclaimCarriedBodies(ctx, height); err != nil {
@@ -320,6 +326,8 @@ func (s *Store) carryUnminedBodies(ctx context.Context, bound uint32) (int64, er
 		return 0, errors.NewStorageError("[utxoset] carry bodies of unmined transactions below height %d", bound, err)
 	}
 
+	bodiesCarried.WithLabelValues("unmined").Add(float64(tag.RowsAffected()))
+
 	if n := tag.RowsAffected(); n > 0 {
 		s.logger.Infof("[utxoset] carried the bodies of %d unmined transactions created below height %d past their partition", n, bound)
 	}
@@ -393,6 +401,8 @@ func (s *Store) carryRecentlyMinedBodies(ctx context.Context, bound, floor uint3
 		return 0, errors.NewStorageError("[utxoset] carry bodies of transactions created below height %d and mined above height %d", bound, floor, err)
 	}
 
+	bodiesCarried.WithLabelValues("recently_mined").Add(float64(tag.RowsAffected()))
+
 	if n := tag.RowsAffected(); n > 0 {
 		s.logger.Infof("[utxoset] carried the bodies of %d transactions created below height %d and mined above height %d past their partition", n, bound, floor)
 	}
@@ -446,6 +456,8 @@ func (s *Store) reclaimCarriedBodies(ctx context.Context, height uint32) error {
 	if err := s.pool.QueryRow(ctx, reclaimCarriedBodySQL, int32(height-s.bodyRetention)).Scan(&n); err != nil { //nolint:gosec // a height fits int32
 		return errors.NewStorageError("[utxoset] reclaim carried bodies at height %d", height, err)
 	}
+
+	carriedBodiesReclaimed.Add(float64(n))
 
 	if n > 0 {
 		s.logger.Infof("[utxoset] dropped %d carried bodies of transactions mined %d or more blocks ago", n, s.bodyRetention)

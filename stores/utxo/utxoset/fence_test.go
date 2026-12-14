@@ -286,14 +286,19 @@ func TestPreservationSkipsAParentInAnUncompletedWindow(t *testing.T) {
 // the fence: an off-chain record inserts nothing and returns success with the submitted id; an
 // on-chain record whose rows all exist is a quiet replay; an on-chain record with a row absent
 // is the boundary error; an un-mine of an existing row is the boundary error; an un-mine of an
-// absent row is allowed and counted.
+// absent row is allowed and counted. Each outcome counts once per call, however many leaves it spans.
 func TestFencedRecordMinedAndUnMine(t *testing.T) {
 	s, ctx := newUncheckpointedStore(t)
 
-	tx := mkTx(t, 1, 5_000)
-	_, err := s.Create(ctx, tx, 99)
-	require.NoError(t, err)
-	_, err = s.SetMinedMulti(ctx, hashes(tx), utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 100, OnLongestChain: true})
+	tx, other := twoLeafTxs(t)
+	both := []*chainhash.Hash{tx.TxIDChainHash(), other.TxIDChainHash()}
+
+	for _, created := range []*bt.Tx{tx, other} {
+		_, err := s.Create(ctx, created, 99)
+		require.NoError(t, err)
+	}
+
+	_, err := s.SetMinedMulti(ctx, both, utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 100, OnLongestChain: true})
 	require.NoError(t, err)
 
 	stampThrough(t, s, ctx, 0, map[uint32]uint32{100: 7})
@@ -306,25 +311,28 @@ func TestFencedRecordMinedAndUnMine(t *testing.T) {
 	// success, the submitted id reported so the caller's coverage check passes.
 	offBefore := testutil.ToFloat64(fenceNoops.WithLabelValues("off_chain_insert"))
 
-	ids, err := s.SetMinedMulti(ctx, hashes(tx), utxo.MinedBlockInfo{BlockID: 9, BlockHeight: 100})
+	ids, err := s.SetMinedMulti(ctx, both, utxo.MinedBlockInfo{BlockID: 9, BlockHeight: 100})
 	require.NoError(t, err)
 	require.Contains(t, ids[*tx.TxIDChainHash()], uint32(9))
 	require.Equal(t, 1, minedRows(t, s, ctx, tx), "no row was inserted")
-	require.Equal(t, offBefore+1, testutil.ToFloat64(fenceNoops.WithLabelValues("off_chain_insert")))
+	require.Equal(t, 1, minedRows(t, s, ctx, other), "no row was inserted")
+	require.Equal(t, offBefore+1, testutil.ToFloat64(fenceNoops.WithLabelValues("off_chain_insert")),
+		"one call of two leaves counts once")
 
 	// A replay of the winner: quiet success.
-	ids, err = s.SetMinedMulti(ctx, hashes(tx), utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 100, OnLongestChain: true})
+	ids, err = s.SetMinedMulti(ctx, both, utxo.MinedBlockInfo{BlockID: 7, BlockHeight: 100, OnLongestChain: true})
 	require.NoError(t, err)
 	require.Equal(t, []uint32{7}, ids[*tx.TxIDChainHash()])
 
 	// A main-chain block below the fence with an absent row: the boundary error.
 	refusedBefore := testutil.ToFloat64(boundaryRefusals.WithLabelValues("record_mined"))
 
-	_, err = s.SetMinedMulti(ctx, hashes(tx), utxo.MinedBlockInfo{BlockID: 9, BlockHeight: 100, OnLongestChain: true})
+	_, err = s.SetMinedMulti(ctx, both, utxo.MinedBlockInfo{BlockID: 9, BlockHeight: 100, OnLongestChain: true})
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "[utxoset][boundary]")
 	require.Equal(t, refusedBefore+1, testutil.ToFloat64(boundaryRefusals.WithLabelValues("record_mined")))
 	require.Equal(t, 1, minedRows(t, s, ctx, tx))
+	require.Equal(t, 1, minedRows(t, s, ctx, other), "no leaf wrote below the fence")
 
 	// An un-mine of the winner: the boundary error, nothing deleted.
 	unmineRefused := testutil.ToFloat64(boundaryRefusals.WithLabelValues("un_mine"))

@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/bsv-blockchain/teranode/ulogger"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
 
@@ -38,9 +39,12 @@ func TestRebuildUTXOIndexRunsConcurrentlyAndOnce(t *testing.T) {
 
 	s, ctx := newTestStore(t)
 
+	rebuildsBefore := testutil.ToFloat64(indexRebuilds)
+
 	n, err := s.rebuildOneBloatedUTXOIndex(ctx, func(bytes, rows int64) bool { return true })
 	require.NoError(t, err)
 	require.Equal(t, 1, n)
+	require.GreaterOrEqual(t, testutil.ToFloat64(indexRebuilds)-rebuildsBefore, float64(1), "other tests only raise the shared counter")
 }
 
 // TestStatisticsRefreshIsSkippedWhileARebuildRuns pins one half of the rule that keeps the

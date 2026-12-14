@@ -1135,6 +1135,26 @@ func TestQuickValidatedBlockCommit(t *testing.T) {
 		require.Equal(t, storedRowsWant(t, f, storedLanePositions(t, store, txs)), storedRows(t, f))
 	})
 
+	// A catch-up worker failing on another block cancels the run's context while the commit is past
+	// AddBlock; the mined step still stores the rows and marks the block.
+	t.Run("a catch-up cancelled once the block is stored still gives it its rows and marks it", func(t *testing.T) {
+		f := newQuickLaneCommitFixture(t, "QUICK_LANE_CATCHUP_CANCELLED")
+		withSubtreeFiles(t, f)
+
+		attempt := quickValidateAttempt(t, f.bv, f.block, f.layout, f.kind, 0, len(f.layout))
+
+		ctx, cancel := context.WithCancel(attempt)
+		defer cancel()
+
+		f.bv.blockchainClient = &cancelAfterAddBlockChain{ClientI: f.client, cancel: cancel}
+
+		require.NoError(t, f.bv.commitBlock(ctx, f.block, "", "test"))
+		require.Error(t, ctx.Err(), "precondition: the catch-up was cancelled during the commit")
+
+		require.True(t, blockMined(t, f))
+		require.Equal(t, storedRowsWant(t, f, storedLanePositions(t, f.store, f.txs)), storedRows(t, f))
+	})
+
 	t.Run("a lane bitmaps file not written stores nothing, counted as write_failed", func(t *testing.T) {
 		f := newQuickLaneCommitFixture(t, "QUICK_LANE_WRITE_FAILS")
 		bv, client, kind, layout, block := f.bv, f.client, f.kind, f.layout, f.block
@@ -1151,6 +1171,19 @@ func TestQuickValidatedBlockCommit(t *testing.T) {
 		require.NoError(t, err)
 		require.False(t, exists, "not stored")
 	})
+}
+
+// cancelAfterAddBlockChain cancels the caller's context once AddBlock has stored the block.
+type cancelAfterAddBlockChain struct {
+	blockchain.ClientI
+	cancel context.CancelFunc
+}
+
+func (c *cancelAfterAddBlockChain) AddBlock(ctx context.Context, block *model.Block, peerID string, opts ...blockchainoptions.StoreBlockOption) error {
+	err := c.ClientI.AddBlock(ctx, block, peerID, opts...)
+	c.cancel()
+
+	return err
 }
 
 // laneBitmapsRefusingStore refuses every lane bitmaps file write, as a full disk would.

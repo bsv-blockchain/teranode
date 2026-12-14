@@ -431,7 +431,7 @@ func (f *recoveryBAStore) ResetBlockAssembly(_ context.Context) error {
 
 var _ blockassembly.Store = (*recoveryBAStore)(nil)
 
-func (f *recoveryBAStore) Store(ctx context.Context, _ *chainhash.Hash, _, _ uint64, _ subtree.TxInpoints, _ uint32, lanePosition uint64) (bool, error) {
+func (f *recoveryBAStore) Store(ctx context.Context, _ *chainhash.Hash, _, _ uint64, _ subtree.TxInpoints, _ uint32, lanePosition uint64, _ []uint64) (bool, error) {
 	f.lanePositions = append(f.lanePositions, lanePosition)
 
 	if f.onStore != nil {

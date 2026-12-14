@@ -268,7 +268,14 @@ func (m *MockSubtreeProcessor) RestartDroppedTxs() func(bool) {
 }
 
 // RecordReloadCap implements Interface.RecordReloadCap. A no-op.
-func (m *MockSubtreeProcessor) RecordReloadCap(uint32, *lane.Cap, []chainhash.Hash) {}
+func (m *MockSubtreeProcessor) RecordReloadCap(uint32, *lane.Cap, map[chainhash.Hash]*utxostore.UnminedTransaction) {
+}
+
+// HoldChildrenOfCappedParents implements Interface.HoldChildrenOfCappedParents: holds nothing.
+func (m *MockSubtreeProcessor) HoldChildrenOfCappedParents(_ context.Context, _ time.Duration, _ []subtree.Node, _ []*subtree.TxInpoints, _ []uint64, _ [][]uint64,
+	admit func([]bool) bool) (bool, error) {
+	return admit(nil), nil
+}
 
 // FilterUnminedTxEra implements Interface.FilterUnminedTxEra: admits everything.
 func (m *MockSubtreeProcessor) FilterUnminedTxEra(txs []*utxostore.UnminedTransaction, _ []uint32) []*utxostore.UnminedTransaction {

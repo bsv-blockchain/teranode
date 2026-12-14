@@ -5132,10 +5132,15 @@ func (b *BlockAssembler) loadUnminedTransactions(ctx context.Context, isReload b
 
 	iteratorClosed = true
 
-	// Before input validation, which would leave a record it cannot check out unlocked, the cap
-	// locks and skips the records its own positions decide (filterByPosition); filter, after the
-	// sort, finds their descendants by hash.
-	unminedTransactions = reloadCap.filterByPosition(unminedTransactions)
+	// Before input validation, which would leave a record it cannot check out unlocked, the cap skips
+	// the roots, the records over it by their own lane position or a parent position they carry, and
+	// locks them, so their descendants are judged only from the roots that locked; filter, after the
+	// sort, finds the descendants by hash.
+	unminedTransactions = reloadCap.filterRoots(unminedTransactions)
+
+	if err = b.lockReloadRoots(ctx, reloadCap); err != nil {
+		return err
+	}
 
 	if shouldValidateInputs {
 		unminedTransactions, lockedTransactions, err = b.validateLoadedUnminedTxs(ctx, unminedTransactions, lockedTransactions,
@@ -5195,7 +5200,8 @@ func (b *BlockAssembler) loadUnminedTransactions(ctx context.Context, isReload b
 
 	prometheusBlockAssemblerSortTransactionsTime.WithLabelValues(countBucket).Observe(time.Since(sortStart).Seconds())
 
-	// The running cap, in load order, so a parent is judged before its children.
+	// The running cap, in load order, so a parent is judged before its children; filterRoots and
+	// lockReloadRoots skipped and locked the roots before input validation.
 	unminedTransactions = reloadCap.filter(unminedTransactions)
 	lockedTransactions = reloadCap.unlockable(lockedTransactions)
 
@@ -6111,7 +6117,9 @@ func (b *BlockAssembler) loadUnminedSortedWithCap(ctx context.Context, it utxo.U
 				continue
 			}
 
-			if !reloadCap.keep(unminedTx.Node.Hash, unminedTx.LanePosition, nil, unminedTx.ParentOverCap, unminedTx.Locked) {
+			if !reloadCap.keep(unminedTx.Node.Hash, unminedTx.LanePosition, nil, unminedTx.ParentOverCap) {
+				reloadCap.skipRead(unminedTx)
+
 				continue
 			}
 
@@ -6151,6 +6159,12 @@ func (b *BlockAssembler) loadUnminedSortedWithCap(ctx context.Context, it utxo.U
 	laneToday.noteRead(uint64(totalProcessed)) //nolint:gosec // a count
 	laneToday.expect(0)
 
+	// the records over the cap were judged as they were read; they are locked before the drain judges
+	// their descendants, so those come only from the roots that locked
+	if err = b.lockReloadRoots(ctx, reloadCap); err != nil {
+		return err
+	}
+
 	// Fix data inconsistencies
 	if len(markAsMinedOnLongestChain) > 0 {
 		markStart := time.Now()
@@ -6182,8 +6196,8 @@ func (b *BlockAssembler) loadUnminedSortedWithCap(ctx context.Context, it utxo.U
 		// parents-first tiebreak sees every member of a group.
 		orderEqualCreatedAtRunsParentsFirstWithHeights(batch, validatedHeights)
 
-		// a record spending one the running cap skipped, before the era filter, as the in-memory
-		// path does, so one the era filter would also keep out is still locked
+		// a record spending one the running cap skipped, before the era filter as on the in-memory
+		// path, so one the era filter would also keep out is still locked
 		batch, validatedHeights = reloadCap.filterDescendants(batch, validatedHeights)
 
 		batch = b.subtreeProcessor.FilterUnminedTxEra(batch, validatedHeights)

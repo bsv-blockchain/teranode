@@ -377,6 +377,16 @@ func (m *MockUtxostore) SetLocked(ctx context.Context, txHashes []chainhash.Hash
 	return args.Error(0)
 }
 
+// LockUnmined mocks locking the transactions not mined on the longest chain.
+func (m *MockUtxostore) LockUnmined(ctx context.Context, txHashes []chainhash.Hash) ([]chainhash.Hash, []chainhash.Hash, error) {
+	args := m.Called(ctx, txHashes)
+
+	locked, _ := args.Get(0).([]chainhash.Hash)
+	forkMined, _ := args.Get(1).([]chainhash.Hash)
+
+	return locked, forkMined, args.Error(2)
+}
+
 // BeginConflictIntent records the intent in memory: the conflict-resolution WAL is
 // exercised against a real store in dedicated tests, so the many mock-based
 // ProcessConflicting/ReverseProcessConflicting tests need not set expectations

@@ -353,7 +353,10 @@ func TestMarkConflictingTxsInSubtrees(t *testing.T) {
 		bitmapsDAHs []laneBitmapsDAH
 	}{
 		{"lanes off", lanesettings.LaneMigrationOff, nil},
-		{"lanes at shadow", lanesettings.LaneMigrationShadow, []laneBitmapsDAH{{dah: 100 + retention, extendOnly: true}}},
+		{"lanes at shadow", lanesettings.LaneMigrationShadow, []laneBitmapsDAH{
+			{fileType: fileformat.FileTypeSubtreeLaneBitmaps, dah: 100 + retention, extendOnly: true},
+			{fileType: fileformat.FileTypeLaneProof, dah: 100 + retention, extendOnly: true},
+		}},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			// This test requires extensive setup and mocking
@@ -410,9 +413,11 @@ func TestMarkConflictingTxsInSubtrees(t *testing.T) {
 
 			// Create a block that includes this subtree
 			block := &model.Block{
+				Header:   &model.BlockHeader{Version: 1, HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{}},
 				Height:   123,
 				Subtrees: []*chainhash.Hash{subtreeHash},
 			}
+			require.NoError(t, blobStore.Set(context.Background(), block.Hash()[:], fileformat.FileTypeLaneProof, []byte("proof")))
 
 			// Create a mock TxMap for the losing transactions
 			losingTxMap := txmap.NewSplitSwissMap(1)
@@ -446,8 +451,8 @@ func TestMarkConflictingTxsInSubtrees(t *testing.T) {
 			// Note: IsConflicting is not a field or method on subtree.Subtree, so we need to check another way
 			// For example, we could check if the node is still in the subtree or if its status has changed
 
-			// The lane bitmaps file keeps the rewritten subtree file's delete-at height, never shortened,
-			// and is extended before the subtree file is written, so a stop between them keeps it longer.
+			// The lane bitmaps and proof files keep the rewritten subtree file's delete-at height, never
+			// shortened, and are extended before the subtree file is written, so a stop between keeps them longer.
 			require.Equal(t, c.bitmapsDAHs, blobStore.dahs)
 			require.Equal(t, []int{len(c.bitmapsDAHs)}, blobStore.subtreeWrites)
 
@@ -458,14 +463,15 @@ func TestMarkConflictingTxsInSubtrees(t *testing.T) {
 	}
 }
 
-// laneBitmapsDAH is one delete-at height given to a lane bitmaps file.
+// laneBitmapsDAH is one delete-at height given to a lane bitmaps or proof file.
 type laneBitmapsDAH struct {
+	fileType   fileformat.FileType
 	dah        uint32
 	extendOnly bool
 }
 
-// laneBitmapsDAHStore records each delete-at height given to a lane bitmaps file, and for each
-// subtree file write how many of those came before it.
+// laneBitmapsDAHStore records each delete-at height given to a lane bitmaps or proof file, and for
+// each subtree file write how many of those came before it.
 type laneBitmapsDAHStore struct {
 	blob.Store
 
@@ -485,9 +491,9 @@ func (s *laneBitmapsDAHStore) Set(ctx context.Context, key []byte, fileType file
 }
 
 func (s *laneBitmapsDAHStore) SetDAH(ctx context.Context, key []byte, fileType fileformat.FileType, dah uint32, opts ...blobOptions.FileOption) error {
-	if fileType == fileformat.FileTypeSubtreeLaneBitmaps {
+	if fileType == fileformat.FileTypeSubtreeLaneBitmaps || fileType == fileformat.FileTypeLaneProof {
 		s.mu.Lock()
-		s.dahs = append(s.dahs, laneBitmapsDAH{dah: dah, extendOnly: blobOptions.MergeOptions(nil, opts).ExtendOnly})
+		s.dahs = append(s.dahs, laneBitmapsDAH{fileType: fileType, dah: dah, extendOnly: blobOptions.MergeOptions(nil, opts).ExtendOnly})
 		s.mu.Unlock()
 	}
 

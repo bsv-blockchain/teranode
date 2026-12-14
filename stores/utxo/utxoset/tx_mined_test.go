@@ -1,12 +1,39 @@
 package utxoset
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/require"
 )
+
+func TestOverlappingPrunerDoesNotCountAPeersPartitionDrop(t *testing.T) {
+	s, ctx := newTestStore(t)
+	require.NoError(t, s.ensureTxMinedPartition(ctx, 100))
+
+	tip := stampThrough(t, s, ctx, 0, nil)
+	before := testutil.ToFloat64(partitionsDropped.WithLabelValues("tx_mined"))
+
+	s.dropHook = func(window string) {
+		// Someone else removed the table first and left its completion record and the floor behind.
+		_, err := s.pool.Exec(ctx, fmt.Sprintf(`DROP TABLE %s`, window))
+		require.NoError(t, err)
+		s.dropHook = nil
+	}
+
+	require.Zero(t, dropStamped(t, s, ctx, tip))
+	require.Equal(t, before, testutil.ToFloat64(partitionsDropped.WithLabelValues("tx_mined")))
+
+	var records int
+	require.NoError(t, s.pool.QueryRow(ctx, `SELECT count(*) FROM tx_mined_stamped WHERE window_start = 0`).Scan(&records))
+	require.Zero(t, records, "the completion record goes with the table")
+
+	floors, err := s.Floors(ctx)
+	require.NoError(t, err)
+	require.Equal(t, uint32(TxMinedPartitionBlocks), floors.DroppedFloor)
+}
 
 // TestUTXORowsCarryTheirParentsBlockFacts pins the two columns the read path relies on once
 // a transaction's tx_mined partition has been dropped: the height and block of the

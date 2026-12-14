@@ -4,8 +4,9 @@ package validator
 //
 // A resubmitted tx whose parents were all DAH-evicted (or lost with a store
 // partition) fails extension with ErrTxMissingParent. The grace accepts it when
-// its own record lists its inputs, is mined on the current chain and is not
-// conflicting, locked or creating. It must not fire on block paths, with any
+// its own record is mined on the current chain, is not conflicting, locked or
+// creating, and either lists its inputs or lists none and names its block at
+// that block's height. It must not fire on block paths, with any
 // parent present, for a UTXO-set snapshot record, on a store or chain fault, or
 // after the caller's context is done.
 //
@@ -17,6 +18,7 @@ import (
 	"context"
 	"net/url"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -33,6 +35,7 @@ import (
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	"github.com/bsv-blockchain/teranode/stores/utxo/meta"
+	utxosql "github.com/bsv-blockchain/teranode/stores/utxo/sql"
 	"github.com/bsv-blockchain/teranode/test/utils/transactions"
 	"github.com/bsv-blockchain/teranode/ulogger"
 	"github.com/bsv-blockchain/teranode/util/lane"
@@ -88,6 +91,13 @@ func minedRecord(t *testing.T, tx *bt.Tx, blockIDs ...uint32) *meta.Data {
 	require.NoError(t, err)
 
 	return &meta.Data{TxInpoints: inpoints, BlockIDs: blockIDs}
+}
+
+// thinRecord is a record with a block and no inputs: what utxoset answers from a
+// live UTXO once the tx's containment row is gone, and what a UTXO-set snapshot
+// record looks like. heights pairs with blockIDs.
+func thinRecord(blockIDs, heights []uint32) *meta.Data {
+	return &meta.Data{TxInpoints: subtree.NewTxInpoints(), BlockIDs: blockIDs, BlockHeights: heights}
 }
 
 // graceChain is a real sqlitememory blockchain: two main-chain blocks on
@@ -174,9 +184,28 @@ func (c *graceChain) extend(t *testing.T, parent *chainhash.Hash, count int, sal
 // grace asks about, and returns err or stalls instead when a test sets one.
 type graceChainClient struct {
 	blockchain.ClientI
-	asked [][]uint32
-	err   error
-	stall bool
+	asked        [][]uint32
+	err          error
+	stall        bool
+	askedHeights []uint32
+	heightErr    error
+	heightStall  bool
+}
+
+func (c *graceChainClient) GetBlockHeadersByHeight(ctx context.Context, startHeight, endHeight uint32) ([]*model.BlockHeader, []*model.BlockHeaderMeta, error) {
+	c.askedHeights = append(c.askedHeights, startHeight)
+
+	if c.heightStall {
+		stallUntilDone(ctx)
+
+		return nil, nil, errors.NewServiceError("height lookup interrupted", context.DeadlineExceeded)
+	}
+
+	if c.heightErr != nil {
+		return nil, nil, c.heightErr
+	}
+
+	return c.ClientI.GetBlockHeadersByHeight(ctx, startHeight, endHeight)
 }
 
 func (c *graceChainClient) CheckBlockIsInCurrentChain(ctx context.Context, blockIDs []uint32) (bool, error) {
@@ -203,6 +232,8 @@ type extendGraceSetup struct {
 	metaStall    bool
 	chainErr     error
 	chainStall   bool
+	heightErr    error
+	heightStall  bool
 }
 
 const extendGraceStallLimit = 5 * time.Second
@@ -220,7 +251,7 @@ func setupExtendGraceValidator(t *testing.T, tx *bt.Tx, chain *graceChain, cfg e
 	mockStore := &utxo.MockUtxostore{}
 	settings := test.CreateBaseTestSettings(t)
 
-	chainClient := &graceChainClient{ClientI: chain.client, err: cfg.chainErr, stall: cfg.chainStall}
+	chainClient := &graceChainClient{ClientI: chain.client, err: cfg.chainErr, stall: cfg.chainStall, heightErr: cfg.heightErr, heightStall: cfg.heightStall}
 
 	validator, err := New(ctx, logger, settings, mockStore, nil, nil, nil, nil, chainClient)
 	require.NoError(t, err)
@@ -267,24 +298,43 @@ func setupExtendGraceValidator(t *testing.T, tx *bt.Tx, chain *graceChain, cfg e
 func TestValidate_ExtendStepDAHEvictedParentGrace(t *testing.T) {
 	chain := newGraceChain(t)
 
-	t.Run("grace allowed when child mined on current chain and not flagged", func(t *testing.T) {
-		tx := makeExtendGraceTx(t)
-		v, mockStore, chainClient := setupExtendGraceValidator(t, tx, chain, extendGraceSetup{childMeta: minedRecord(t, tx, chain.mainIDs[1])})
+	for _, tc := range []struct {
+		name         string
+		record       func(tx *bt.Tx) *meta.Data
+		askedHeights []uint32
+	}{
+		{name: "record lists its inputs", record: func(tx *bt.Tx) *meta.Data { return minedRecord(t, tx, chain.mainIDs[1]) }},
+		// utxoset's answer from a live UTXO. A cmd/seedimport record for a tx mined in
+		// the seed block itself has this shape too, and says something true.
+		{
+			name:         "record without inputs names its block at its height",
+			record:       func(*bt.Tx) *meta.Data { return thinRecord([]uint32{chain.mainIDs[1]}, []uint32{2}) },
+			askedHeights: []uint32{2},
+		},
+	} {
+		t.Run("grace allowed when child mined on current chain and not flagged, "+tc.name, func(t *testing.T) {
+			tx := makeExtendGraceTx(t)
+			v, mockStore, chainClient := setupExtendGraceValidator(t, tx, chain, extendGraceSetup{childMeta: tc.record(tx)})
 
-		blessedBefore := testutil.ToFloat64(prometheusValidatorDAHGraceBlessed)
+			blessedBefore := testutil.ToFloat64(prometheusValidatorDAHGraceBlessed)
 
-		txMetaData, err := v.validateInternal(context.Background(), tx, 100, &Options{})
+			txMetaData, err := v.validateInternal(context.Background(), tx, 100, &Options{})
 
-		require.NoError(t, err)
-		require.NotNil(t, txMetaData)
-		require.Equal(t, []uint32{chain.mainIDs[1]}, txMetaData.BlockIDs)
-		require.Equal(t, blessedBefore+1, testutil.ToFloat64(prometheusValidatorDAHGraceBlessed), "a bless must count once")
-		// The verdict must come from the chain, asked about the child's own BlockIDs.
-		require.Equal(t, [][]uint32{{chain.mainIDs[1]}}, chainClient.asked)
-		// The grace must short-circuit BEFORE any spend is attempted: no Spend
-		// expectation is registered, so a Spend call would fail the test.
-		mockStore.AssertExpectations(t)
-	})
+			require.NoError(t, err)
+			require.NotNil(t, txMetaData)
+			require.Equal(t, []uint32{chain.mainIDs[1]}, txMetaData.BlockIDs)
+			require.Equal(t, blessedBefore+1, testutil.ToFloat64(prometheusValidatorDAHGraceBlessed), "a bless must count once")
+			// The verdict must come from the chain, asked about the child's own BlockIDs.
+			require.Equal(t, [][]uint32{{chain.mainIDs[1]}}, chainClient.asked)
+			require.Equal(t, tc.askedHeights, chainClient.askedHeights)
+			// The gRPC server encodes the blessed record for its reply.
+			_, err = txMetaData.Bytes()
+			require.NoError(t, err)
+			// The grace must short-circuit BEFORE any spend is attempted: no Spend
+			// expectation is registered, so a Spend call would fail the test.
+			mockStore.AssertExpectations(t)
+		})
+	}
 
 	for _, tc := range []struct {
 		name   string
@@ -424,26 +474,39 @@ func TestValidate_ExtendStepDAHEvictedParentGrace(t *testing.T) {
 		require.Empty(t, chainClient.asked)
 	})
 
-	t.Run("chain-check fault keeps missing parent and adds a node fault", func(t *testing.T) {
-		tx := makeExtendGraceTx(t)
-		v, mockStore, _ := setupExtendGraceValidator(t, tx, chain, extendGraceSetup{childMeta: minedRecord(t, tx, chain.mainIDs[1]), chainErr: errors.NewServiceError("blockchain unavailable")})
+	for _, tc := range []struct {
+		stage string
+		setup func(tx *bt.Tx) extendGraceSetup
+	}{
+		{"chain_check", func(tx *bt.Tx) extendGraceSetup {
+			return extendGraceSetup{childMeta: minedRecord(t, tx, chain.mainIDs[1]), chainErr: errors.NewServiceError("blockchain unavailable")}
+		}},
+		{"height_check", func(*bt.Tx) extendGraceSetup {
+			return extendGraceSetup{childMeta: thinRecord([]uint32{chain.mainIDs[1]}, []uint32{2}), heightErr: errors.NewServiceError("blockchain unavailable")}
+		}},
+	} {
+		t.Run(tc.stage+" fault keeps missing parent and adds a node fault", func(t *testing.T) {
+			tx := makeExtendGraceTx(t)
+			v, mockStore, _ := setupExtendGraceValidator(t, tx, chain, tc.setup(tx))
 
-		faultsBefore := testutil.ToFloat64(prometheusValidatorDAHGraceFault.WithLabelValues("chain_check"))
+			faultsBefore := testutil.ToFloat64(prometheusValidatorDAHGraceFault.WithLabelValues(tc.stage))
 
-		_, err := v.validateInternal(context.Background(), tx, 100, &Options{})
+			_, err := v.validateInternal(context.Background(), tx, 100, &Options{})
 
-		require.Error(t, err)
-		// Missing parent stays in the chain: the counters, the legacy orphan pool and
-		// the HTTP 422 mapping all key on it as "deferrable".
-		require.True(t, errors.Is(err, errors.ErrTxMissingParent), "a fault must stay deferrable, got: %v", err)
-		// SERVICE_UNAVAILABLE is on the RPC layer's node-fault list; SERVICE_ERROR is not,
-		// and would be reported to the submitter as a verdict on the transaction.
-		require.True(t, errors.Is(err, errors.ErrServiceUnavailable), "the fault must surface as a node-fault class, got: %v", err)
-		require.Contains(t, err.Error(), tx.Inputs[0].PreviousTxIDChainHash().String(), "the error must still name the missing parent")
-		require.Contains(t, errors.PublicError(err).Error(), tx.Inputs[0].PreviousTxIDChainHash().String(), "the submitter-facing error must name the missing parent")
-		require.Equal(t, faultsBefore+1, testutil.ToFloat64(prometheusValidatorDAHGraceFault.WithLabelValues("chain_check")), "a chain-check fault must count once")
-		mockStore.AssertExpectations(t)
-	})
+			require.Error(t, err)
+			// Missing parent stays in the chain: the counters, the legacy orphan pool and
+			// the HTTP 422 mapping all key on it as "deferrable".
+			require.True(t, errors.Is(err, errors.ErrTxMissingParent), "a fault must stay deferrable, got: %v", err)
+			// SERVICE_UNAVAILABLE is on the RPC layer's node-fault list; SERVICE_ERROR is not,
+			// and would be reported to the submitter as a verdict on the transaction.
+			require.True(t, errors.Is(err, errors.ErrServiceUnavailable), "the fault must surface as a node-fault class, got: %v", err)
+			require.Contains(t, err.Error(), tx.Inputs[0].PreviousTxIDChainHash().String(), "the error must still name the missing parent")
+			require.Contains(t, errors.PublicError(err).Error(), tx.Inputs[0].PreviousTxIDChainHash().String(), "the submitter-facing error must name the missing parent")
+			require.Equal(t, tx.Inputs[0].PreviousTxIDChainHash().String(), MissingParentTxID(err), "the parent must be found under the grace's wrapper")
+			require.Equal(t, faultsBefore+1, testutil.ToFloat64(prometheusValidatorDAHGraceFault.WithLabelValues(tc.stage)), "a fault must count once")
+			mockStore.AssertExpectations(t)
+		})
+	}
 
 	t.Run("store fault on meta read keeps missing parent and adds a node fault", func(t *testing.T) {
 		tx := makeExtendGraceTx(t)
@@ -570,6 +633,9 @@ func TestExtendGraceHonoursCallerContext(t *testing.T) {
 			return extendGraceSetup{childMeta: minedRecord(t, tx, chain.mainIDs[1]), chainStall: true}
 		}},
 		{"stalled meta read", func(*bt.Tx) extendGraceSetup { return extendGraceSetup{metaStall: true} }},
+		{"stalled height check", func(*bt.Tx) extendGraceSetup {
+			return extendGraceSetup{childMeta: thinRecord([]uint32{chain.mainIDs[1]}, []uint32{2}), heightStall: true}
+		}},
 	} {
 		t.Run(tc.name+" stops at the caller deadline", func(t *testing.T) {
 			tx := makeExtendGraceTx(t)
@@ -579,7 +645,8 @@ func TestExtendGraceHonoursCallerContext(t *testing.T) {
 			defer cancel()
 
 			faultsBefore := testutil.ToFloat64(prometheusValidatorDAHGraceFault.WithLabelValues("meta_read")) +
-				testutil.ToFloat64(prometheusValidatorDAHGraceFault.WithLabelValues("chain_check"))
+				testutil.ToFloat64(prometheusValidatorDAHGraceFault.WithLabelValues("chain_check")) +
+				testutil.ToFloat64(prometheusValidatorDAHGraceFault.WithLabelValues("height_check"))
 
 			start := time.Now()
 			txMetaData, err := v.validateInternal(ctx, tx, 100, &Options{})
@@ -592,7 +659,8 @@ func TestExtendGraceHonoursCallerContext(t *testing.T) {
 			require.False(t, errors.Is(err, errors.ErrServiceUnavailable), "a caller deadline is not a blockchain fault, got: %v", err)
 
 			faultsAfter := testutil.ToFloat64(prometheusValidatorDAHGraceFault.WithLabelValues("meta_read")) +
-				testutil.ToFloat64(prometheusValidatorDAHGraceFault.WithLabelValues("chain_check"))
+				testutil.ToFloat64(prometheusValidatorDAHGraceFault.WithLabelValues("chain_check")) +
+				testutil.ToFloat64(prometheusValidatorDAHGraceFault.WithLabelValues("height_check"))
 			require.Equal(t, faultsBefore, faultsAfter, "a caller deadline must not count as a grace fault")
 		})
 	}
@@ -675,8 +743,9 @@ func TestExtendGraceRequiresEveryParentAbsent(t *testing.T) {
 }
 
 // UTXO-set snapshot records (cmd/seeder, cmd/seedimport) carry a block id but
-// were never created from the tx's inputs. The grace must deny them before it
-// asks the chain, whatever id they carry.
+// were never created from the tx's inputs. The grace must deny them: seeder's
+// id 0 and a record whose inputs do not match before it asks the chain,
+// seedimport's because its block is not at the height it gives.
 func TestExtendGraceDeniesSnapshotRecords(t *testing.T) {
 	chain := newGraceChain(t)
 
@@ -687,17 +756,37 @@ func TestExtendGraceDeniesSnapshotRecords(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		record func(tx *bt.Tx) *meta.Data
+		// asked is the chain's id check, which a record that lists no inputs and
+		// pairs a height with each block passes before its height is checked.
+		asked        [][]uint32
+		askedHeights []uint32
 	}{
 		// cmd/seeder: block id 0, outputs only.
-		{"seeder record", func(*bt.Tx) *meta.Data { return &meta.Data{TxInpoints: subtree.NewTxInpoints(), BlockIDs: []uint32{0}} }},
-		// cmd/seedimport: a real main-chain block id, outputs only.
-		{"seedimport record", func(*bt.Tx) *meta.Data {
+		{name: "seeder record", record: func(*bt.Tx) *meta.Data { return thinRecord([]uint32{0}, []uint32{1}) }},
+		// cmd/seedimport: the seed block's id, with the height the tx was mined at,
+		// below the seed block.
+		{
+			name:         "seedimport record",
+			record:       func(*bt.Tx) *meta.Data { return thinRecord([]uint32{chain.mainIDs[1]}, []uint32{1}) },
+			asked:        [][]uint32{{chain.mainIDs[1]}},
+			askedHeights: []uint32{1},
+		},
+		// A record without inputs that pairs genesis at height 0 with a main-chain
+		// block at a height it is not at: genesis is no evidence of a block.
+		{
+			name:         "record without inputs on genesis and a block at the wrong height",
+			record:       func(*bt.Tx) *meta.Data { return thinRecord([]uint32{0, chain.mainIDs[1]}, []uint32{0, 1}) },
+			asked:        [][]uint32{{chain.mainIDs[1]}},
+			askedHeights: []uint32{1},
+		},
+		// A record without inputs whose heights do not pair up with its blocks.
+		{name: "record without inputs or heights", record: func(*bt.Tx) *meta.Data {
 			return &meta.Data{TxInpoints: subtree.NewTxInpoints(), BlockIDs: []uint32{chain.mainIDs[1]}}
 		}},
 		// Inpoints present, but on block id 0 only.
-		{"record on genesis id only", func(tx *bt.Tx) *meta.Data { return minedRecord(t, tx, 0) }},
+		{name: "record on genesis id only", record: func(tx *bt.Tx) *meta.Data { return minedRecord(t, tx, 0) }},
 		// Inpoints for another outpoint than the one this tx spends.
-		{"record for other inputs", func(tx *bt.Tx) *meta.Data {
+		{name: "record for other inputs", record: func(tx *bt.Tx) *meta.Data {
 			other := tx.Clone()
 			other.Inputs[0].PreviousTxOutIndex++
 
@@ -715,8 +804,68 @@ func TestExtendGraceDeniesSnapshotRecords(t *testing.T) {
 			require.Nil(t, txMetaData)
 			require.ErrorIs(t, err, errors.ErrTxMissingParent)
 			require.Equal(t, blessedBefore, testutil.ToFloat64(prometheusValidatorDAHGraceBlessed), "a snapshot record must not be blessed")
-			require.Empty(t, chainClient.asked, "a snapshot record is denied before the chain round-trip")
+			require.Equal(t, tc.asked, chainClient.asked)
+			require.Equal(t, tc.askedHeights, chainClient.askedHeights)
 			mockStore.AssertExpectations(t)
+		})
+	}
+}
+
+// On the SQL store a mined record lists its inputs and is blessed as before; a
+// seedimport record lists none and is denied by the height check.
+func TestExtendGraceOnTheSQLStore(t *testing.T) {
+	chain := newGraceChain(t)
+
+	for _, tc := range []struct {
+		name    string
+		write   func(ctx context.Context, store *utxosql.Store, tx *bt.Tx) error
+		blessed bool
+	}{
+		{"mined record", func(ctx context.Context, store *utxosql.Store, tx *bt.Tx) error {
+			_, err := store.Create(ctx, tx, 2, utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: chain.mainIDs[1], BlockHeight: 2, OnLongestChain: true}))
+
+			return err
+		}, true},
+		// cmd/seedimport: outputs only, the seed block's id with the height the tx was mined at.
+		{"seedimport record", func(ctx context.Context, store *utxosql.Store, tx *bt.Tx) error {
+			rebuilt := bt.NewTx()
+			rebuilt.Outputs = tx.Clone().Outputs
+			txid := *tx.TxIDChainHash()
+
+			_, _, err := store.SpendAndCreate(ctx, rebuilt, 1, utxo.WithCreateOnly(), utxo.WithTXID(&txid),
+				utxo.WithMinedBlockInfo(utxo.MinedBlockInfo{BlockID: chain.mainIDs[1], BlockHeight: 1, OnLongestChain: true}))
+
+			return err
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			tSettings := test.CreateBaseTestSettings(t)
+
+			storeURL, err := url.Parse("sqlitememory:///extend_grace_" + strings.ReplaceAll(tc.name, " ", "_"))
+			require.NoError(t, err)
+
+			store, err := utxosql.New(ctx, ulogger.TestLogger{}, tSettings, storeURL)
+			require.NoError(t, err)
+			require.NoError(t, store.SetBlockHeight(99))
+			require.NoError(t, store.SetMedianBlockTime(1_000_000_000))
+
+			tx := makeExtendGraceTx(t)
+			require.NoError(t, tc.write(ctx, store, tx))
+
+			validator, err := New(ctx, ulogger.TestLogger{}, tSettings, store, nil, nil, nil, nil, chain.client)
+			require.NoError(t, err)
+
+			got, err := validator.(*Validator).validateInternal(ctx, tx, 100, &Options{})
+			if tc.blessed {
+				require.NoError(t, err)
+				require.Equal(t, []uint32{chain.mainIDs[1]}, got.BlockIDs)
+
+				return
+			}
+
+			require.Nil(t, got)
+			require.ErrorIs(t, err, errors.ErrTxMissingParent)
 		})
 	}
 }

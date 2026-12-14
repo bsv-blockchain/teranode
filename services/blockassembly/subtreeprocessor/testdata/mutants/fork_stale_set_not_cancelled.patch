@@ -1,19 +1,12 @@
 diff --git a/services/blockassembly/subtreeprocessor/prepare_fork_block.go b/services/blockassembly/subtreeprocessor/prepare_fork_block.go
-index 89e157420..57f91f9d4 100644
 --- a/services/blockassembly/subtreeprocessor/prepare_fork_block.go
 +++ b/services/blockassembly/subtreeprocessor/prepare_fork_block.go
-@@ -343,13 +343,13 @@ func (stp *SubtreeProcessor) dropStaleForkLocked(tip chainhash.Hash) {
- 	for _, e := range stp.preparedFork {
- 		if e.tip == tip {
- 			kept = append(kept, e)
- 			continue
- 		}
+@@ -705,7 +705,7 @@
+ 	stp.retireForkLocked(stale...)
  
+ 	for _, e := range stale {
 -		e.cancel()
 +		_ = e // mutant: a set prepared for a moved tip keeps building
- 		stp.retireForkLocked(e)
  	}
- 
- 	clear(stp.preparedFork[len(kept):])
- 	stp.preparedFork = kept
  }
+ 
