@@ -340,6 +340,7 @@ func TestBlockAssembly_ValidateUnminedTxInputs_CaseB_CounterConflictingOnChain(t
 	parentHash := chainhash.HashH([]byte("case-b-parent"))
 	txHash := chainhash.HashH([]byte("case-b-tx"))
 	counterHash := chainhash.HashH([]byte("case-b-counter"))
+	earlierHash := chainhash.HashH([]byte("case-b-earlier"))
 	const confirmedBlockID = uint32(42)
 
 	takes := map[uint32][]uint64{905: {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, 1003: {20}, 1004: {61}}
@@ -361,32 +362,37 @@ func TestBlockAssembly_ValidateUnminedTxInputs_CaseB_CounterConflictingOnChain(t
 		index       func(t *testing.T) *lane.Index
 		best        uint32
 		counter     *meta.Data
+		earlier     *meta.Data
 		chain       map[uint32]bool
 		wantInvalid bool
 		wantErr     string
 	}{
 		{"off: block IDs on the chain", settings.LaneMigrationOff, nil, 0,
-			&meta.Data{BlockIDs: []uint32{confirmedBlockID}}, map[uint32]bool{confirmedBlockID: true}, true, ""},
+			&meta.Data{BlockIDs: []uint32{confirmedBlockID}}, nil, map[uint32]bool{confirmedBlockID: true}, true, ""},
 		{"lanes: a row of the chain takes the position", settings.LaneMigrationLanes, rowsIdx, 1010,
-			&meta.Data{LanePosition: lane.Pack(1, 20)}, counterChainIDs(900, 1010), true, ""},
+			&meta.Data{LanePosition: lane.Pack(1, 20)}, nil, counterChainIDs(900, 1010), true, ""},
 		{"lanes: block IDs alone do not confirm it", settings.LaneMigrationLanes, rowsIdx, 1003,
-			&meta.Data{BlockIDs: []uint32{counterBlockID(1003)}, LanePosition: lane.Pack(1, 61)}, counterChainIDs(900, 1003), false, ""},
+			&meta.Data{BlockIDs: []uint32{counterBlockID(1003)}, LanePosition: lane.Pack(1, 61)}, nil, counterChainIDs(900, 1003), false, ""},
+		{"off: a second rival on the chain confirms it", settings.LaneMigrationOff, nil, 0,
+			&meta.Data{BlockIDs: []uint32{confirmedBlockID}}, &meta.Data{BlockIDs: []uint32{7}}, map[uint32]bool{confirmedBlockID: true}, true, ""},
+		{"lanes: a second rival taken by a row confirms it", settings.LaneMigrationLanes, rowsIdx, 1010,
+			&meta.Data{LanePosition: lane.Pack(1, 20)}, &meta.Data{LanePosition: lane.Pack(1, 70)}, counterChainIDs(900, 1010), true, ""},
 		{"lanes: no rival needs no lane index", settings.LaneMigrationLanes, nil, 1010,
-			nil, counterChainIDs(900, 1010), false, ""},
+			nil, nil, counterChainIDs(900, 1010), false, ""},
 		{"lanes: no lane index fails closed", settings.LaneMigrationLanes, nil, 1010,
-			&meta.Data{LanePosition: lane.Pack(1, 20)}, counterChainIDs(900, 1010), false, "not ready"},
+			&meta.Data{LanePosition: lane.Pack(1, 20)}, nil, counterChainIDs(900, 1010), false, "not ready"},
 		{"lanes: an index behind the best block fails closed", settings.LaneMigrationLanes, rowsIdx, 1011,
-			&meta.Data{LanePosition: lane.Pack(1, 70)}, counterChainIDs(900, 1011), false, "has not loaded the best block"},
+			&meta.Data{LanePosition: lane.Pack(1, 70)}, nil, counterChainIDs(900, 1011), false, "has not loaded the best block"},
 		{"lanes: a counter with no lane position fails closed", settings.LaneMigrationLanes, rowsIdx, 1010,
-			&meta.Data{}, counterChainIDs(900, 1010), false, "has no lane position"},
+			&meta.Data{}, nil, counterChainIDs(900, 1010), false, "has no lane position"},
 		{"lanes: an unread spilled row fails closed", settings.LaneMigrationLanes, unreadIdx, 1010,
-			&meta.Data{LanePosition: lane.Pack(1, 41)}, counterChainIDs(900, 1010), false, "is not loaded"},
+			&meta.Data{LanePosition: lane.Pack(1, 41)}, nil, counterChainIDs(900, 1010), false, "is not loaded"},
 		{"lanes: a position below what the index saw fails closed", settings.LaneMigrationLanes, rowsIdx, 1010,
-			&meta.Data{LanePosition: lane.Pack(5, 20)}, counterChainIDs(900, 1010), false, "below what the lane index holds"},
+			&meta.Data{LanePosition: lane.Pack(5, 20)}, nil, counterChainIDs(900, 1010), false, "below what the lane index holds"},
 		{"lanes: floors anchored above the best block fail closed", settings.LaneMigrationLanes, foldedIdx, 1003,
-			&meta.Data{LanePosition: lane.Pack(1, 20)}, counterChainIDs(900, 1003), false, "floors are not on the chain judged"},
+			&meta.Data{LanePosition: lane.Pack(1, 20)}, nil, counterChainIDs(900, 1003), false, "floors are not on the chain judged"},
 		{"lanes: a main-chain block with no rows fails closed", settings.LaneMigrationLanes, pendingIdx, 1010,
-			&meta.Data{LanePosition: lane.Pack(1, 70)}, counterChainIDs(900, 1010), false, "main-chain block with no rows"},
+			&meta.Data{LanePosition: lane.Pack(1, 70)}, nil, counterChainIDs(900, 1010), false, "main-chain block with no rows"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			lanereader.Start(context.Background(), nil, test.CreateBaseTestSettings(t), nil)
@@ -406,6 +412,11 @@ func TestBlockAssembly_ValidateUnminedTxInputs_CaseB_CounterConflictingOnChain(t
 			// parent has a counter-conflicting child (not T).
 			// A row with no counter has only T itself in the contest.
 			children := []chainhash.Hash{counterHash}
+			if tc.earlier != nil {
+				// A rival that does not confirm is judged first, so the check must go on to the next.
+				children = []chainhash.Hash{earlierHash, counterHash}
+			}
+
 			if tc.counter == nil {
 				children = []chainhash.Hash{txHash}
 			} else {
@@ -416,6 +427,10 @@ func TestBlockAssembly_ValidateUnminedTxInputs_CaseB_CounterConflictingOnChain(t
 				}
 
 				mockStore.On("Get", mock.Anything, hashPtrMatcher(counterHash), fieldsContain(counterField)).Return(tc.counter, nil)
+
+				if tc.earlier != nil {
+					mockStore.On("Get", mock.Anything, hashPtrMatcher(earlierHash), fieldsContain(counterField)).Return(tc.earlier, nil)
+				}
 			}
 
 			mockStore.On("Get", mock.Anything, hashPtrMatcher(parentHash), fieldsContain(fields.ConflictingChildren)).
