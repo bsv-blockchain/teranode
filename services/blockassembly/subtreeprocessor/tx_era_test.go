@@ -286,15 +286,21 @@ func TestTxEra_BlockMovementDrainDropsOtherRulesAndDescendants(t *testing.T) {
 // TestTxEra_MoveBackKeepsOutABlockUnderOtherRules pins the reorg path: a block moved back
 // returns its transactions to the template, and they were validated at its height. A
 // block below the next block's rules (a reorg that keeps the next height past an
-// activation height) must not return them.
+// activation height) must not return them, and asks for the recheck that can, unless rechecked.
 func TestTxEra_MoveBackKeepsOutABlockUnderOtherRules(t *testing.T) {
 	for _, tt := range []struct {
 		name        string
 		blockHeight uint32
 		returned    bool
+		// verdict is the recheck's for the block's transactions: nil none, else whether they passed.
+		verdict   *bool
+		requested bool
 	}{
-		{"block under the next block's rules", 150, true},
-		{"block below Genesis, next block past it", 99, false},
+		{name: "block under the next block's rules", blockHeight: 150, returned: true},
+		{name: "block below Genesis, next block past it", blockHeight: 99, requested: true},
+		{name: "block above the era, after a reorg to a lower tip", blockHeight: 250},
+		{name: "block below Genesis, its transactions rechecked and passed", blockHeight: 99, verdict: new(true), returned: true},
+		{name: "block below Genesis, its transactions rechecked and refused", blockHeight: 99, verdict: new(false)},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			stp := newTestSubtreeProcessorForDequeueStaleness(t, context.Background())
@@ -322,6 +328,14 @@ func TestTxEra_MoveBackKeepsOutABlockUnderOtherRules(t *testing.T) {
 			_, _ = utxoStore.Create(t.Context(), coinbaseTx, 0)
 			stp.InitCurrentBlockHeader(blockHeader)
 
+			if tt.verdict != nil {
+				stp.TxEraVerdicts().With(100, func(passed map[chainhash.Hash]bool) {
+					for _, node := range st.Nodes[1:] {
+						passed[node.Hash] = *tt.verdict
+					}
+				})
+			}
+
 			// A child of one of the block's transactions, already in the template: if its
 			// parent is kept out, it must go too.
 			child := chainhash.HashH([]byte("tx-era-template-child-of-moved-back"))
@@ -345,6 +359,7 @@ func TestTxEra_MoveBackKeepsOutABlockUnderOtherRules(t *testing.T) {
 			_, ok := stp.currentTxMap.Get(child)
 			require.Equal(t, tt.returned, ok, "the template child of a moved-back transaction")
 			require.Equal(t, tt.returned, templateHolds(stp, child), "the template child of a moved-back transaction")
+			require.Equal(t, tt.requested, stp.TakeTxEraRecheckRequested(), "a recheck is asked for")
 		})
 	}
 }

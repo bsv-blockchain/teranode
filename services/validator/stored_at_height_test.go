@@ -137,6 +137,7 @@ func TestApplyParentOutputs(t *testing.T) {
 		})
 		require.NoError(t, err)
 		require.Equal(t, []uint32{42, unconfirmedParentHeight}, heights)
+		require.Equal(t, []uint32{42, 50}, UnconfirmedParentsAtHeight(heights, 50), "an unmined parent is in the block, for BIP68")
 
 		for i, want := range []uint64{7, 8} {
 			require.Equal(t, want, tx.Inputs[i].PreviousTxSatoshis, "input %d is overwritten", i)

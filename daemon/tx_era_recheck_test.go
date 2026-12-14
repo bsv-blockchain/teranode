@@ -10,10 +10,14 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/unlocker"
 	bec "github.com/bsv-blockchain/go-sdk/primitives/ec"
 	crypto "github.com/bsv-blockchain/go-sdk/primitives/hash"
+	"github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/services/blockassembly"
+	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/services/validator"
 	"github.com/bsv-blockchain/teranode/settings"
+	blockchainsql "github.com/bsv-blockchain/teranode/stores/blockchain/sql"
 	"github.com/bsv-blockchain/teranode/stores/utxo"
 	"github.com/bsv-blockchain/teranode/stores/utxo/fields"
 	utxosql "github.com/bsv-blockchain/teranode/stores/utxo/sql"
@@ -22,11 +26,23 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// faultyStore fails the reads of the records in fail, as a missing external blob does, and
-// passes everything else to the store.
+// storeFault is how faultyStore answers the read of a record.
+type storeFault int
+
+const (
+	// faultRead fails the read, as a missing external blob does.
+	faultRead storeFault = iota + 1
+	// faultNoBody answers without a body.
+	faultNoBody
+	// faultOtherBody answers with another transaction's body, as a fallback to outputs alone can.
+	faultOtherBody
+)
+
+// faultyStore answers the reads of the records in fail with their fault, and passes everything
+// else to the store.
 type faultyStore struct {
 	utxo.Store
-	fail map[chainhash.Hash]bool
+	fail map[chainhash.Hash]storeFault
 }
 
 func (s *faultyStore) BatchDecorate(ctx context.Context, items []*utxo.UnresolvedMetaData, f ...fields.FieldName) error {
@@ -35,8 +51,17 @@ func (s *faultyStore) BatchDecorate(ctx context.Context, items []*utxo.Unresolve
 	}
 
 	for _, item := range items {
-		if s.fail[item.Hash] {
+		switch s.fail[item.Hash] {
+		case faultRead:
 			item.Data, item.Err = nil, errors.NewStorageError("external blob missing")
+		case faultNoBody:
+			if item.Data != nil {
+				item.Data.Tx = nil
+			}
+		case faultOtherBody:
+			if item.Data != nil {
+				item.Data.Tx = bt.NewTx()
+			}
 		}
 	}
 
@@ -51,20 +76,6 @@ type faultyValidator struct {
 
 func (v faultyValidator) ValidateTransaction(*bt.Tx, uint32, []uint32, *validator.Options) error {
 	return v.err
-}
-
-// fixedMedianTimes answers every height with its own value times 600.
-type fixedMedianTimes struct{ calls int }
-
-func (m *fixedMedianTimes) GetMedianTimePastForHeights(_ context.Context, heights []uint32) ([]uint32, error) {
-	m.calls++
-
-	out := make([]uint32, len(heights))
-	for i, h := range heights {
-		out[i] = 1_600_000_000 + h*600
-	}
-
-	return out, nil
 }
 
 type storedTx struct {
@@ -173,13 +184,13 @@ func TestTxEraRechecker(t *testing.T) {
 		wantFault   bool
 		wantErr     string
 		cancelled   bool
-		failRead    []chainhash.Hash
+		storeFaults map[string]storeFault
 		validator   validator.TxValidatorI
 	}{
 		{name: "valid, parent mined", parents: []storedTx{{parent, 50}}, tx: child(0), at: 200},
 		{name: "valid, parent unmined", parents: []storedTx{{parent, 0}}, tx: child(0), at: 200},
 		{name: "broken signature", parents: []storedTx{{parent, 50}}, tx: brokenSignature, at: 200, wantVerdict: "signature"},
-		{name: "not in the store", parents: []storedTx{{parent, 50}}, tx: child(0), missing: true, at: 200, wantVerdict: "no transaction body"},
+		{name: "not in the store", parents: []storedTx{{parent, 50}}, tx: child(0), missing: true, at: 200, wantVerdict: "no such transaction"},
 		{name: "parent not in the store", tx: child(0), at: 200, wantVerdict: "TX_MISSING_PARENT"},
 		{name: "not final at the height", parents: []storedTx{{parent, 50}}, tx: nonFinal, at: 200, wantVerdict: "not final"},
 		{name: "final once the height is reached", parents: []storedTx{{parent, 50}}, tx: nonFinal, at: 251},
@@ -187,8 +198,10 @@ func TestTxEraRechecker(t *testing.T) {
 		{name: "spends a mature coinbase", parents: []storedTx{{coinbase, 150}}, tx: spendsCoinbase, at: 150 + uint32(params.CoinbaseMaturity)},
 		{name: "the parent's height decides: P2SH created before Genesis", parents: []storedTx{{p2shParent, genesis - 1}}, tx: p2shSpend, at: genesis + 1, wantVerdict: "false"},
 		{name: "the parent's height decides: P2SH output not yet mined", parents: []storedTx{{p2shParent, 0}}, tx: p2shSpend, at: genesis + 1},
-		{name: "a body whose read fails is a fault", parents: []storedTx{{parent, 50}}, tx: child(0), at: 200, failRead: []chainhash.Hash{*child(0).TxIDChainHash()}, wantFault: true},
-		{name: "a parent whose read fails is a fault", parents: []storedTx{{parent, 50}}, tx: child(0), at: 200, failRead: []chainhash.Hash{*parent.TxIDChainHash()}, wantFault: true},
+		{name: "a body whose read fails is a fault", parents: []storedTx{{parent, 50}}, tx: child(0), at: 200, storeFaults: map[string]storeFault{child(0).TxID(): faultRead}, wantFault: true},
+		{name: "a record without its body is a fault", parents: []storedTx{{parent, 50}}, tx: child(0), at: 200, storeFaults: map[string]storeFault{child(0).TxID(): faultNoBody}, wantFault: true},
+		{name: "a body that is another transaction's is a fault", parents: []storedTx{{parent, 50}}, tx: child(0), at: 200, storeFaults: map[string]storeFault{child(0).TxID(): faultOtherBody}, wantFault: true},
+		{name: "a parent whose read fails is a fault", parents: []storedTx{{parent, 50}}, tx: child(0), at: 200, storeFaults: map[string]storeFault{parent.TxID(): faultRead}, wantFault: true},
 		{name: "a node fault in the script check is a fault", parents: []storedTx{{parent, 50}}, tx: child(0), at: 200, validator: faultyValidator{err: errors.NewProcessingError("bdk exception")}, wantFault: true},
 		{name: "an invalid argument in the script check is a fault", parents: []storedTx{{parent, 50}}, tx: child(0), at: 200, validator: faultyValidator{err: errors.NewInvalidArgumentError("height")}, wantFault: true},
 		{name: "a failing store is an error, not a verdict", parents: []storedTx{{parent, 50}}, tx: child(0), at: 200, cancelled: true, wantErr: "context canceled"},
@@ -205,12 +218,15 @@ func TestTxEraRechecker(t *testing.T) {
 
 			store := newRecheckStore(t, appSettings, tt.at, stored...)
 
-			fail := map[chainhash.Hash]bool{}
-			for _, hash := range tt.failRead {
-				fail[hash] = true
+			fail := map[chainhash.Hash]storeFault{}
+			for txid, fault := range tt.storeFaults {
+				hash, err := chainhash.NewHashFromStr(txid)
+				require.NoError(t, err)
+
+				fail[*hash] = fault
 			}
 
-			r := &eraRechecker{tSettings: appSettings, utxoStore: &faultyStore{Store: store, fail: fail}, txValidator: validator.NewTxValidator(logger, appSettings), workers: 2}
+			r := newTestRechecker(appSettings, &faultyStore{Store: store, fail: fail}, nil)
 			if tt.validator != nil {
 				r.txValidator = tt.validator
 			}
@@ -242,53 +258,38 @@ func TestTxEraRechecker(t *testing.T) {
 		})
 	}
 
-	t.Run("a batch: one verdict per transaction, in order", func(t *testing.T) {
+	t.Run("a batch: one verdict per transaction, in order, whatever the groups it is read in", func(t *testing.T) {
 		valid := child(0)
 		store := newRecheckStore(t, appSettings, 200, storedTx{parent, 50}, storedTx{tx: valid}, storedTx{tx: brokenSignature})
 		missing := chainhash.HashH([]byte("not stored"))
 
-		verdicts, err := newTxEraRechecker(logger, appSettings, store, nil)(context.Background(),
-			[]chainhash.Hash{*brokenSignature.TxIDChainHash(), missing, *valid.TxIDChainHash()}, blockassembly.TxRecheckAt{Height: 200})
-		require.NoError(t, err)
-		require.Len(t, verdicts, 3)
-		require.Error(t, verdicts[0])
-		require.True(t, errors.Is(verdicts[1], errors.ErrTxNotFound))
-		require.NoError(t, verdicts[2])
+		for _, readBytes := range []int{txEraRecheckReadBytes, 1} {
+			r := newTestRechecker(appSettings, store, nil)
+			r.readBytes = readBytes
+
+			verdicts, err := r.recheck(context.Background(),
+				[]chainhash.Hash{*brokenSignature.TxIDChainHash(), missing, *valid.TxIDChainHash()}, blockassembly.TxRecheckAt{Height: 200})
+			require.NoError(t, err)
+			require.Len(t, verdicts, 3)
+			require.Error(t, verdicts[0])
+			require.True(t, errors.Is(verdicts[1], errors.ErrTxNotFound))
+			require.NoError(t, verdicts[2])
+		}
+
+		require.NotNil(t, newTxEraRechecker(logger, appSettings, store, nil))
 	})
 
-	t.Run("BIP68 between CSV and Genesis: the relative lock counts from the parent's height", func(t *testing.T) {
-		csvParams := *params
-		csvParams.CSVHeight = 1
-		csvParams.GenesisActivationHeight = 10_000
+	t.Run("a body is read without its parent outputs, and its bytes with them", func(t *testing.T) {
+		store := newRecheckStore(t, appSettings, 200, storedTx{parent, 50}, storedTx{tx: child(0)})
 
-		csvSettings := *appSettings
-		csvSettings.ChainCfgParams = &csvParams
-
-		// version 2, input 0 locked for 10 blocks after its parent
-		locked := child(0)
-		locked.Version = 2
-		locked.Inputs[0].SequenceNumber = 10
-		require.NoError(t, locked.FillAllInputs(context.Background(), &unlocker.Getter{PrivateKey: privateKey}))
-
-		for _, row := range []struct {
-			at    uint32
-			valid bool
-		}{{at: 59}, {at: 60, valid: true}} {
-			store := newRecheckStore(t, &csvSettings, row.at, storedTx{parent, 50}, storedTx{tx: locked})
-			mtps := &fixedMedianTimes{}
-
-			verdicts, err := newTxEraRechecker(logger, &csvSettings, store, mtps)(context.Background(),
-				[]chainhash.Hash{*locked.TxIDChainHash()}, blockassembly.TxRecheckAt{Height: row.at, ParentMedianTime: 1_700_000_000})
-			require.NoError(t, err)
-			require.Equal(t, 1, mtps.calls, "the parents' median times are read once")
-
-			if row.valid {
-				require.NoError(t, verdicts[0], "at %d", row.at)
-			} else {
-				require.Error(t, verdicts[0], "at %d", row.at)
-				require.False(t, errors.Is(verdicts[0], errors.ErrProcessing), "%v", verdicts[0])
-			}
-		}
+		verdicts := make([]error, 1)
+		txs, read, err := readTxsToRecheck(context.Background(), store, []chainhash.Hash{*child(0).TxIDChainHash()}, verdicts)
+		require.NoError(t, err)
+		require.NoError(t, verdicts[0])
+		require.Equal(t, extendedSize(child(0)), read)
+		require.Greater(t, read, child(0).Size(), "the store's body carries its parents' scripts")
+		require.Nil(t, txs[0].Inputs[0].PreviousTxScript, "the copy carries none; ApplyParentOutputs sets them")
+		require.Equal(t, child(0).TxID(), txs[0].TxID())
 	})
 
 	t.Run("a network the script engine does not know has no rechecker", func(t *testing.T) {
@@ -300,6 +301,26 @@ func TestTxEraRechecker(t *testing.T) {
 
 		require.Nil(t, newTxEraRechecker(logger, &other, nil, nil))
 	})
+}
+
+// newTestRechecker is the rechecker newTxEraRechecker returns, on store and chain, with two workers.
+func newTestRechecker(tSettings *settings.Settings, store utxo.Store, chain chainMedianTimes) *eraRechecker {
+	return &eraRechecker{
+		tSettings:   tSettings,
+		utxoStore:   store,
+		chain:       chain,
+		txValidator: validator.NewTxValidator(ulogger.TestLogger{}, tSettings),
+		workers:     2,
+		readBytes:   txEraRecheckReadBytes,
+	}
+}
+
+// TestNextRecheckGroup pins how many transactions a group reads after one read so many bytes.
+func TestNextRecheckGroup(t *testing.T) {
+	require.Equal(t, txEraRecheckMaxGroup, nextRecheckGroup(8*250, 8, txEraRecheckReadBytes), "small transactions: the most")
+	require.Equal(t, 4, nextRecheckGroup(8*(16<<20), 8, txEraRecheckReadBytes), "16 MiB each: four in 64 MiB")
+	require.Equal(t, 1, nextRecheckGroup(1<<30, 1, txEraRecheckReadBytes), "one larger than the budget: alone")
+	require.Equal(t, txEraRecheckMaxGroup, nextRecheckGroup(0, 0, txEraRecheckReadBytes), "nothing read")
 }
 
 // TestFirstVerdict pins the order a transaction's read errors are reported in: a fault on any
@@ -319,4 +340,199 @@ func mustAddress(t *testing.T, publicKey *bec.PublicKey) string {
 	require.NoError(t, err)
 
 	return address.AddressString
+}
+
+// chainBlocks builds n blocks on parentHash, the first at height first, 600 seconds apart plus skew.
+func chainBlocks(t *testing.T, parentHash *chainhash.Hash, first uint32, n int, skew uint32) []*model.Block {
+	t.Helper()
+
+	coinbase, err := bt.NewTxFromString(model.CoinbaseHex)
+	require.NoError(t, err)
+
+	tree, err := subtree.NewTreeByLeafCount(4)
+	require.NoError(t, err)
+	require.NoError(t, tree.AddNode(*coinbase.TxIDChainHash(), 0, 0))
+
+	nBits, err := model.NewNBitFromString("207fffff")
+	require.NoError(t, err)
+
+	blocks := make([]*model.Block, 0, n)
+	prev := parentHash
+
+	for i := range n {
+		block := &model.Block{
+			Header: &model.BlockHeader{
+				Version:        1,
+				Timestamp:      1_600_000_000 + 600*(first+uint32(i)) + skew, //nolint:gosec // test sizes are small
+				Nonce:          2573394689,
+				HashPrevBlock:  prev,
+				HashMerkleRoot: tree.RootHash(),
+				Bits:           *nBits,
+			},
+			CoinbaseTx:       coinbase,
+			TransactionCount: 1,
+			Subtrees:         []*chainhash.Hash{tree.RootHash()},
+		}
+
+		blocks = append(blocks, block)
+		prev = block.Hash()
+	}
+
+	return blocks
+}
+
+// chainReads is the blockchain client, counting its median time reads and, when truncate is set,
+// answering one fewer than asked.
+type chainReads struct {
+	chainMedianTimes
+	reads    int
+	truncate bool
+}
+
+func (c *chainReads) GetMedianTimePastForHeights(ctx context.Context, heights []uint32) ([]uint32, error) {
+	c.reads++
+
+	mtps, err := c.chainMedianTimes.GetMedianTimePastForHeights(ctx, heights)
+	if c.truncate && len(mtps) > 0 {
+		mtps = mtps[:len(mtps)-1]
+	}
+
+	return mtps, err
+}
+
+// TestTxEraRecheckerBIP68 pins the relative locks the recheck checks, as the validator does for a
+// block: from CSV until Genesis, against coin times read from the tip's own chain, with an unmined
+// parent in the same block; a coin time it cannot read is a fault, not a verdict.
+func TestTxEraRecheckerBIP68(t *testing.T) {
+	ctx := context.Background()
+
+	bip68Settings := func(csv, genesis uint32) *settings.Settings {
+		s := *settings.NewSettings()
+		params := *s.ChainCfgParams
+		params.CSVHeight, params.GenesisActivationHeight = csv, genesis
+		s.ChainCfgParams = &params
+
+		return &s
+	}
+	tSettings := bip68Settings(1, 10_000)
+
+	// chain A, heights 1 to 70, is the main chain; chain B leaves it after 20
+	chainA := chainBlocks(t, tSettings.ChainCfgParams.GenesisHash, 1, 70, 0)
+	chainB := chainBlocks(t, chainA[19].Hash(), 21, 20, 7_200)
+
+	blockStore, err := blockchainsql.New(ulogger.TestLogger{}, mustParseURL(t, "sqlitememory:///"+t.Name()), tSettings)
+	require.NoError(t, err)
+
+	for _, block := range append(append([]*model.Block(nil), chainA...), chainB...) {
+		_, _, err = blockStore.StoreBlock(ctx, block, "")
+		require.NoError(t, err)
+	}
+
+	client, err := blockchain.NewLocalClient(ulogger.TestLogger{}, tSettings, blockStore, nil, nil)
+	require.NoError(t, err)
+
+	medianTime := func(height uint32) uint32 {
+		mtps, mErr := client.GetMedianTimePastForHeights(ctx, []uint32{height})
+		require.NoError(t, mErr)
+
+		return mtps[0]
+	}
+
+	privateKey, publicKey := bec.PrivateKeyFromBytes([]byte("TX_ERA_RECHECKER_BIP68_KEY_32B!!"))
+
+	coinbase := transactions.Create(t,
+		transactions.WithCoinbaseData(1, "tx-era-recheck-bip68"),
+		transactions.WithP2PKHOutputs(1, 100_000_000, publicKey),
+	)
+	parent := transactions.Create(t,
+		transactions.WithInput(coinbase, 0, privateKey),
+		transactions.WithP2PKHOutputs(1, 99_000_000, publicKey),
+	)
+
+	spend := func(version, sequence uint32) *bt.Tx {
+		tx := transactions.Create(t, transactions.WithInput(parent, 0, privateKey), transactions.WithP2PKHOutputs(1, 98_000_000, publicKey))
+		tx.Version = version
+		tx.Inputs[0].SequenceNumber = sequence
+		require.NoError(t, tx.FillAllInputs(ctx, &unlocker.Getter{PrivateKey: privateKey}))
+
+		return tx
+	}
+
+	const typeFlag, disableFlag = uint32(1) << 22, uint32(1) << 31
+
+	tests := []struct {
+		name string
+		// minedAt is the parent's height, 0 when unmined; at the block checked; onB that the tip is
+		// chain B's.
+		minedAt  uint32
+		tx       *bt.Tx
+		at       uint32
+		settings *settings.Settings
+		onB      bool
+		nilChain bool
+		truncate bool
+		// want is "" for valid, "refused" for a verdict, "fault" for a processing-error verdict,
+		// "error" for a failed batch.
+		want      string
+		wantReads int
+	}{
+		{name: "height lock, one block early", minedAt: 50, tx: spend(2, 10), at: 59, want: "refused", wantReads: 1},
+		{name: "height lock, met", minedAt: 50, tx: spend(2, 10), at: 60, wantReads: 1},
+		{name: "unmined parent, no lock: in the same block", tx: spend(2, 0), at: 60},
+		{name: "unmined parent, one block lock", tx: spend(2, 1), at: 60, want: "refused"},
+		{name: "time lock, early", minedAt: 50, tx: spend(2, typeFlag|5), at: 54, want: "refused", wantReads: 1},
+		{name: "time lock, met", minedAt: 50, tx: spend(2, typeFlag|5), at: 55, wantReads: 1},
+		{name: "lock disabled", minedAt: 50, tx: spend(2, disableFlag|10), at: 51, wantReads: 1},
+		{name: "version 1 has no relative lock", minedAt: 50, tx: spend(1, 10), at: 51, wantReads: 1},
+		{name: "before CSV: not checked", minedAt: 50, tx: spend(2, 10), at: 51, settings: bip68Settings(100, 10_000)},
+		{name: "from Genesis: not checked", minedAt: 50, tx: spend(2, 10), at: 51, settings: bip68Settings(1, 51)},
+		{name: "no median time for the parent's height: a fault", minedAt: 5, tx: spend(2, 1), at: 60, want: "fault", wantReads: 1},
+		{name: "a tip off the main chain fails the batch", minedAt: 15, tx: spend(2, 1), at: 40, onB: true, want: "error", wantReads: 1},
+		{name: "no blockchain client fails the batch", minedAt: 50, tx: spend(2, 10), at: 60, nilChain: true, want: "error"},
+		{name: "a short answer fails the batch", minedAt: 50, tx: spend(2, 10), at: 60, truncate: true, want: "error", wantReads: 1},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rowSettings := tSettings
+			if tt.settings != nil {
+				rowSettings = tt.settings
+			}
+
+			store := newRecheckStore(t, rowSettings, tt.at, storedTx{parent, tt.minedAt}, storedTx{tx: tt.tx})
+
+			tip := chainA[tt.at-2].Hash()
+			if tt.onB {
+				tip = chainB[tt.at-22].Hash()
+			}
+
+			reads := &chainReads{chainMedianTimes: client, truncate: tt.truncate}
+
+			r := newTestRechecker(rowSettings, store, reads)
+			if tt.nilChain {
+				r.chain = nil
+			}
+
+			verdicts, err := r.recheck(ctx, []chainhash.Hash{*tt.tx.TxIDChainHash()},
+				blockassembly.TxRecheckAt{Height: tt.at, ParentMedianTime: medianTime(tt.at), TipHash: *tip})
+			require.Equal(t, tt.wantReads, reads.reads, "median time reads")
+
+			if tt.want == "error" {
+				require.Error(t, err)
+				return
+			}
+
+			require.NoError(t, err)
+
+			switch tt.want {
+			case "refused":
+				require.Error(t, verdicts[0])
+				require.False(t, errors.Is(verdicts[0], errors.ErrProcessing), "%v", verdicts[0])
+			case "fault":
+				require.True(t, errors.Is(verdicts[0], errors.ErrProcessing), "%v", verdicts[0])
+			default:
+				require.NoError(t, verdicts[0])
+			}
+		})
+	}
 }

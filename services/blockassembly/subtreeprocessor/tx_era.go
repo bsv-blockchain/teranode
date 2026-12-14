@@ -200,8 +200,8 @@ func (stp *SubtreeProcessor) TxEraVerdicts() *TxEraVerdicts {
 // the transactions its last reload rechecked (Retain), so it holds the unmined transactions
 // validated below the era, not every one ever rechecked; the dequeue reads them (rechecked). A
 // verdict holds for the whole era: a pass is not checked again after a reset onto a fork in the
-// same era with a lower median time, and a refusal for finality stays one after its lock time
-// passes, until the transaction is validated again. Block assembly has the same limit for an
+// same era with a lower median time, and a refusal for finality or an unmet relative lock (BIP68)
+// stays one after the lock passes, until the transaction is validated again. Block assembly has the same limit for an
 // in-era transaction, which it never rechecks.
 type TxEraVerdicts struct {
 	mu     sync.Mutex

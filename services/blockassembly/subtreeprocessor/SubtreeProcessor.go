@@ -7383,7 +7383,15 @@ func (stp *SubtreeProcessor) moveBackBlockBulkBuild(ctx context.Context, block *
 		for i := startIdx; i < len(subtreeNodes); i++ {
 			pos++
 
-			if !stp.admitTxLocked(era, subtreeNodes[i].Hash, &subtreeMetaTxInpoints[idx][i], block.Height) {
+			// as the dequeue does: a rechecked tx takes its verdict, and an unrechecked one below
+			// the era asks block assembly for the reload that rechecks it
+			height, recheck := stp.rechecked(era, subtreeNodes[i].Hash, block.Height)
+
+			if !stp.admitTxLocked(era, subtreeNodes[i].Hash, &subtreeMetaTxInpoints[idx][i], height) {
+				if recheck {
+					stp.txEraRecheckRequested.Store(true)
+				}
+
 				droppedFromBlock = true
 
 				if droppedAt == nil {

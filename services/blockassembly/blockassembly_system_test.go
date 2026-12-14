@@ -998,7 +998,13 @@ func TestTxRulesChange_RebuildsTheTemplate(t *testing.T) {
 				recheckedMu.Unlock()
 
 				require.Equal(t, 1, calls, "a verdict is remembered for the era")
-				require.Equal(t, tt.recheck == nil, inCandidate(oldRules), "and still decides the transaction")
+
+				// and still decides the transaction, once the candidate is rebuilt
+				if tt.recheck == nil {
+					require.Eventually(t, func() bool { return inCandidate(oldRules) }, 5*time.Second, 50*time.Millisecond)
+				} else {
+					require.False(t, inCandidate(oldRules))
+				}
 			}
 
 			child := chainhash.HashH([]byte("child-of-dropped-then-mined"))

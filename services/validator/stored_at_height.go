@@ -130,6 +130,13 @@ func parentOutputHeight(answer utxo.ParentOutput) uint32 {
 	return unconfirmedParentHeight
 }
 
+// UnconfirmedParentsAtHeight returns utxoHeights with each unconfirmed-parent sentinel replaced by
+// blockHeight, as the validator reads a parent not yet mined when it checks a block at blockHeight:
+// in the same block. BIP68 needs it, since the sentinel would make every relative lock unmet.
+func UnconfirmedParentsAtHeight(utxoHeights []uint32, blockHeight uint32) []uint32 {
+	return resolveUnconfirmedParentsAtCandidateHeight(utxoHeights, blockHeight)
+}
+
 // ApplyParentOutputs extends every input of tx from answers, the store's
 // ParentOutputsForValidation answers for its inputs in input order, and returns each input's
 // parent height, as the validator reads them when it accepts tx (resolveParentOutputs). Every

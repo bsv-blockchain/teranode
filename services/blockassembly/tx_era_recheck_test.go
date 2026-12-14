@@ -35,6 +35,8 @@ type recheckFixture struct {
 }
 
 func newRecheckFixture() *recheckFixture {
+	initPrometheusMetrics()
+
 	f := &recheckFixture{stp: &subtreeprocessor.MockSubtreeProcessor{}, refuse: map[chainhash.Hash]bool{}, fault: map[chainhash.Hash]bool{}}
 	f.stp.Era.Store(&[2]uint32{200, 299})
 
@@ -129,7 +131,8 @@ func TestRecheckOutOfEra(t *testing.T) {
 
 		require.Equal(t, []uint32{200, 150, 200, 300, 0}, heights, "only the passing one moves; above the era and untagged are left alone")
 		require.Equal(t, [][]chainhash.Hash{{txs[0].Node.Hash, txs[1].Node.Hash}}, f.call, "one call for the txs below the era")
-		require.Equal(t, []TxRecheckAt{{Height: 200, ParentMedianTime: recheckTipMedianTime}}, f.at, "the next block, on the tip's median time")
+		tip, _ := f.b.CurrentBlock()
+		require.Equal(t, []TxRecheckAt{{Height: 200, ParentMedianTime: recheckTipMedianTime, TipHash: *tip.Hash()}}, f.at, "the next block, on the tip and its median time")
 		require.Equal(t, 2, rl.checked)
 		require.Equal(t, 1, rl.failed)
 		require.Error(t, rl.sample)
@@ -306,6 +309,8 @@ func TestInputCount(t *testing.T) {
 func TestPollTxEraRecheck(t *testing.T) {
 	f := newRecheckFixture()
 	b := f.b
+	require.Equal(t, defaultTxEraRecheckMinInterval, b.txEraRecheckInterval())
+
 	b.txEraRecheckMinInterval = time.Hour
 
 	queued := func() int { return len(b.resetCh) }
@@ -345,17 +350,105 @@ func TestPollTxEraRecheck(t *testing.T) {
 	b.pollTxEraRecheck()
 	require.Equal(t, 2, queued())
 
-	// A reset that completes meets the request.
+	// A reset that completes meets the request, and the subtree processor's raised meanwhile.
+	f.stp.TxEraRecheckRequested.Store(true)
 	b.onResetDone(false, subtreeprocessor.ResetResponse{}, nil)
 	require.False(t, b.txEraRecheckPending)
+	require.False(t, f.stp.TxEraRecheckRequested.Load(), "the completed reset covered it")
+
+	// A reload that kept transactions out for a fault: still pending, waiting twice as long each
+	// time, up to the cap.
+	<-b.resetCh
+	<-b.resetCh
+
+	b.txEraRecheckMinInterval = time.Minute
+
+	for _, want := range []time.Duration{time.Minute, 2 * time.Minute, 4 * time.Minute} {
+		b.finishTxEraReload(&txEraReload{faulted: 1})
+		b.onResetDone(false, subtreeprocessor.ResetResponse{}, nil)
+		require.True(t, b.txEraRecheckPending)
+		require.Equal(t, want, b.txEraRecheckBackoff)
+	}
+
+	b.lastResetDone = time.Now().Add(-3 * time.Minute)
+	b.pollTxEraRecheck()
+	require.Zero(t, queued(), "within the backoff: not queued")
+
+	b.lastResetDone = time.Now().Add(-5 * time.Minute)
+	b.pollTxEraRecheck()
+	require.Equal(t, 1, queued(), "past the backoff: queued")
+
+	b.txEraRecheckBackoff = maxTxEraRecheckBackoff
+	b.finishTxEraReload(&txEraReload{faulted: 1})
+	b.onResetDone(false, subtreeprocessor.ResetResponse{}, nil)
+	require.Equal(t, maxTxEraRecheckBackoff, b.txEraRecheckBackoff, "capped")
+
+	// A clean reload ends it.
+	b.finishTxEraReload(&txEraReload{})
+	b.onResetDone(false, subtreeprocessor.ResetResponse{}, nil)
+	require.False(t, b.txEraRecheckPending)
+	require.Zero(t, b.txEraRecheckBackoff)
 
 	// Without a rechecker the request is left for nobody.
 	b.txRechecker = nil
-	<-b.resetCh
 	<-b.resetCh
 	f.stp.TxEraRecheckRequested.Store(true)
 	b.lastResetDone = time.Time{}
 	b.pollTxEraRecheck()
 	require.Zero(t, queued())
 	require.False(t, b.txEraRecheckPending)
+}
+
+// unlockFailingStore hands the load one locked transaction, which it does not hold, and fails, when
+// fail is set, the unlock that ends a load after every transaction is added.
+type unlockFailingStore struct {
+	utxostore.Store
+	batch []*utxostore.UnminedTransaction
+	fail  bool
+}
+
+func (s *unlockFailingStore) GetUnminedTxIterator() (utxostore.UnminedTxIterator, error) {
+	return &sliceUnminedIterator{batches: [][]*utxostore.UnminedTransaction{s.batch}}, nil
+}
+
+func (s *unlockFailingStore) SetLocked(context.Context, []chainhash.Hash, bool) error {
+	if s.fail {
+		return errors.NewStorageError("unlock refused")
+	}
+
+	return nil
+}
+
+// TestLoadUnminedTransactionsFinishesTheRecheckOnlyOnSuccess pins that a reload's recheck record
+// (the verdicts it keeps, the faults it counts) is applied only once every step of the reload,
+// the last unlock included, has succeeded.
+func TestLoadUnminedTransactionsFinishesTheRecheckOnlyOnSuccess(t *testing.T) {
+	for _, fail := range []bool{true, false} {
+		initPrometheusMetrics()
+
+		items := setupBlockAssemblyTest(t)
+		ba := items.blockAssembler
+		ba.utxoStore = &unlockFailingStore{Store: items.utxoStore, fail: fail, batch: []*utxostore.UnminedTransaction{
+			{Node: &subtree.Node{Hash: chainhash.HashH([]byte("locked")), Fee: 1, SizeInBytes: 250}, TxInpoints: &subtree.TxInpoints{}, Locked: true, UnminedSince: 1},
+		}}
+		ba.txEraLastFaulted.Store(7)
+
+		// an era, so the reload runs the recheck's filter
+		_, tip := ba.CurrentBlock()
+		ba.subtreeProcessor.SetTxEra(tip + 1)
+		_, _, hasEra := ba.subtreeProcessor.TxEra()
+		require.True(t, hasEra)
+
+		err := ba.loadUnminedTransactions(t.Context(), true)
+		require.Nil(t, ba.txEraReload, "the record is dropped either way")
+		require.NotNil(t, ba.reloadTxEraRecord(), "a load outside one has a record of its own")
+
+		if fail {
+			require.Error(t, err)
+			require.Equal(t, int64(7), ba.txEraLastFaulted.Load(), "a failed reload applies nothing")
+		} else {
+			require.NoError(t, err)
+			require.Zero(t, ba.txEraLastFaulted.Load(), "a reload that succeeded applies its record")
+		}
+	}
 }

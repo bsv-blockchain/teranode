@@ -17,6 +17,9 @@ type TxRecheckAt struct {
 	// ParentMedianTime is the median time past of the tip, the next block's parent: finality and
 	// BIP68 are judged against it from CSV on.
 	ParentMedianTime uint32
+	// TipHash is the tip's hash: the checker reads the coin times of BIP68 from the main chain,
+	// so it checks the tip is on it.
+	TipHash chainhash.Hash
 }
 
 // TxRechecker checks stored, unmined transactions again, as the validator would accept them in
@@ -24,7 +27,8 @@ type TxRecheckAt struct {
 // verdicts has one entry per hash: nil when the transaction is valid there, otherwise why not (an
 // invalid transaction, a missing parent, or one the store no longer holds). A verdict that is a
 // processing error (errors.ErrProcessing) means the check of that one transaction failed, such
-// as a read of its record: it is kept out of this reload and checked again by the next. err is set
+// as a read of its record: it is kept out of this reload, and block assembly runs another, backing
+// off while faults repeat (noteResetForTxEraRecheck). err is set
 // only when the check of the whole batch failed, such as a store call or ctx; the reload running
 // it then fails and is retried.
 //
@@ -38,9 +42,10 @@ type TxRecheckAt struct {
 type TxRechecker func(ctx context.Context, hashes []chainhash.Hash, at TxRecheckAt) (verdicts []error, err error)
 
 // A TxRechecker call checks at most txEraRecheckChunk transactions, and no more than
-// txEraRecheckChunkBytes of them or txEraRecheckChunkInputs inputs unless one alone is larger,
-// since the checker holds every body of the call and its parents' outputs at once. Block
-// assembly beats its heartbeat and checks for cancellation between calls.
+// txEraRecheckChunkBytes of them or txEraRecheckChunkInputs inputs unless one alone is larger.
+// The bytes are the transactions' own sizes (Node.SizeInBytes); the parent scripts the checker
+// reads with them are not known here, so the checker bounds what it holds at once by the bytes it
+// actually reads. Block assembly beats its heartbeat and checks for cancellation between calls.
 const (
 	txEraRecheckChunk       = 1024
 	txEraRecheckChunkBytes  = 32 << 20
@@ -51,6 +56,10 @@ const (
 // the end of one reset and a reload asked for by the dequeue (TakeTxEraRecheckRequested), so
 // the transactions in flight at an activation height share one reload.
 const defaultTxEraRecheckMinInterval = 30 * time.Second
+
+// maxTxEraRecheckBackoff caps the wait before another reload for transactions a reload kept out
+// for a fault: it doubles from txEraRecheckMinInterval while reloads keep faulting.
+const maxTxEraRecheckBackoff = 30 * time.Minute
 
 // WithTxRechecker makes block assembly recheck, under the next block's rules, each unmined
 // transaction a reload would keep out for being validated under an earlier era's rules, and
@@ -87,6 +96,17 @@ func newTxEraReload() *txEraReload {
 	return &txEraReload{below: make(map[chainhash.Hash]struct{})}
 }
 
+// reloadTxEraRecord returns the recheck record of the reload in progress, which
+// loadUnminedTransactions finishes once the whole reload has succeeded, or a record of its own for
+// a load that does not run through it.
+func (b *BlockAssembler) reloadTxEraRecord() *txEraReload {
+	if b.txEraReload != nil {
+		return b.txEraReload
+	}
+
+	return newTxEraReload()
+}
+
 // filterReloadTxEra rechecks the transactions of a reload batch validated under an earlier era's
 // rules (recheckOutOfEra), then keeps out of it the ones still under other rules than the next
 // block's, and their descendants (subtreeprocessor.FilterUnminedTxEra). heights has one entry per
@@ -110,9 +130,12 @@ func (b *BlockAssembler) filterReloadTxEra(ctx context.Context, rl *txEraReload,
 	return kept, nil
 }
 
-// finishTxEraReload ends the recheck of a reload that completed: it logs one summary and forgets
-// the verdicts of transactions the reload did not meet below the era.
+// finishTxEraReload ends the recheck of a reload that completed, every step of it: it logs one
+// summary, forgets the verdicts of transactions the reload did not meet below the era, and records
+// how many it kept out for a fault, for noteResetForTxEraRecheck.
 func (b *BlockAssembler) finishTxEraReload(rl *txEraReload) {
+	b.txEraLastFaulted.Store(int64(rl.faulted))
+
 	if !rl.started {
 		return
 	}
@@ -162,6 +185,8 @@ func (b *BlockAssembler) recheckOutOfEra(ctx context.Context, rl *txEraReload, t
 	at := TxRecheckAt{Height: rl.next}
 
 	if tipHeader != nil {
+		at.TipHash = *tipHeader.Hash()
+
 		mtp, err := b.ParentMedianTimePast(ctx, tipHeader.Hash())
 		if err != nil {
 			return nil, errors.NewProcessingError("[recheckOutOfEra] median time past of the tip at height %d", tip, err)
@@ -305,7 +330,7 @@ func (b *BlockAssembler) recordTxEraVerdicts(verdicts *subtreeprocessor.TxEraVer
 					rl.fault = verdict
 				}
 
-				b.logger.Warnf("[recheckOutOfEra][%s] could not be rechecked under the rules of height %d; kept out of this reload: %v", hash, rl.next, verdict)
+				b.logger.Debugf("[recheckOutOfEra][%s] could not be rechecked under the rules of height %d; kept out of this reload: %v", hash, rl.next, verdict)
 			default:
 				rl.checked++
 				rl.failed++
@@ -336,12 +361,7 @@ func (b *BlockAssembler) pollTxEraRecheck() {
 		b.txEraRecheckPending = true
 	}
 
-	interval := b.txEraRecheckMinInterval
-	if interval <= 0 {
-		interval = defaultTxEraRecheckMinInterval
-	}
-
-	if !b.txEraRecheckPending || time.Since(b.lastResetDone) < interval || b.DeepReorgHalted() {
+	if !b.txEraRecheckPending || time.Since(b.lastResetDone) < max(b.txEraRecheckInterval(), b.txEraRecheckBackoff) || b.DeepReorgHalted() {
 		return
 	}
 
@@ -355,13 +375,37 @@ func (b *BlockAssembler) pollTxEraRecheck() {
 	b.lastResetDone = time.Now()
 }
 
-// noteResetForTxEraRecheck records that a reset ended with resetErr. Its reload rechecked every
-// transaction a dequeue had kept out, so a request pending from before it is met when it
-// succeeded; either way the next recheck reset waits txEraRecheckMinInterval from now.
+// txEraRecheckInterval is txEraRecheckMinInterval, or its default.
+func (b *BlockAssembler) txEraRecheckInterval() time.Duration {
+	if b.txEraRecheckMinInterval > 0 {
+		return b.txEraRecheckMinInterval
+	}
+
+	return defaultTxEraRecheckMinInterval
+}
+
+// noteResetForTxEraRecheck records that a reset ended with resetErr; the next recheck reset waits
+// txEraRecheckMinInterval from now. A reset that succeeded reloaded, and so rechecked, every
+// transaction a dequeue had kept out, which meets a request pending from before it, the subtree
+// processor's included. Unless its reload kept transactions out for a fault: then the request
+// stays pending, and the wait doubles each time, up to maxTxEraRecheckBackoff, so a fault that
+// persists does not reset every interval.
 func (b *BlockAssembler) noteResetForTxEraRecheck(resetErr error) {
 	b.lastResetDone = time.Now()
 
-	if resetErr == nil {
-		b.txEraRecheckPending = false
+	if resetErr != nil {
+		return
 	}
+
+	b.subtreeProcessor.TakeTxEraRecheckRequested()
+
+	if b.txRechecker != nil && b.txEraLastFaulted.Swap(0) > 0 {
+		b.txEraRecheckPending = true
+		b.txEraRecheckBackoff = min(max(2*b.txEraRecheckBackoff, b.txEraRecheckInterval()), maxTxEraRecheckBackoff)
+
+		return
+	}
+
+	b.txEraRecheckPending = false
+	b.txEraRecheckBackoff = 0
 }

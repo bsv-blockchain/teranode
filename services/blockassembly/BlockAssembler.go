@@ -134,6 +134,13 @@ type BlockAssembler struct {
 	txEraRecheckPending     bool
 	lastResetDone           time.Time
 	txEraRecheckMinInterval time.Duration
+	// txEraRecheckBackoff is the wait before a recheck reset while reloads keep faulting, 0 when
+	// the last one did not; main loop only. txEraLastFaulted is how many transactions the last
+	// reload kept out for a fault (finishTxEraReload). txEraReload is the recheck record of the
+	// reload in progress (loadUnminedTransactions).
+	txEraRecheckBackoff time.Duration
+	txEraLastFaulted    atomic.Int64
+	txEraReload         *txEraReload
 
 	// undecidedMu guards undecidedSince: each unmined transaction whose input check the store
 	// has not answered, with the time it was first left undecided. One undecided for longer than
@@ -1976,16 +1983,7 @@ func (b *BlockAssembler) filterReloadByTxEra(ctx context.Context, txs []*utxo.Un
 		return nil, err
 	}
 
-	rl := newTxEraReload()
-
-	kept, err := b.filterReloadTxEra(ctx, rl, txs, heights)
-	if err != nil {
-		return nil, err
-	}
-
-	b.finishTxEraReload(rl)
-
-	return kept, nil
+	return b.filterReloadTxEra(ctx, b.reloadTxEraRecord(), txs, heights)
 }
 
 // reloadValidatedHeights returns the height each reloaded transaction was validated at, 0
@@ -4853,11 +4851,15 @@ func (b *BlockAssembler) loadUnminedTransactions(ctx context.Context, isReload b
 
 	// The reload filters under these rules; record them once it has succeeded.
 	loadTxEra := b.currentTxEra()
+	b.txEraReload = newTxEraReload()
 
 	defer func() {
 		if err == nil {
 			b.templateTxEra.Store(&loadTxEra)
+			b.finishTxEraReload(b.txEraReload)
 		}
+
+		b.txEraReload = nil
 	}()
 
 	// Set flag to indicate unmined transactions are being loaded
@@ -6127,7 +6129,7 @@ func (b *BlockAssembler) loadUnminedSorted(ctx context.Context, it utxo.UnminedT
 	}
 
 	addStart := time.Now()
-	eraReload := newTxEraReload()
+	eraReload := b.reloadTxEraRecord()
 
 	err = sorter.Drain(ctx, batchSize, func(batch []*utxo.UnminedTransaction, validatedHeights []uint32) error {
 		// One beat per drained batch (issue 1447): a 10M batch adds in about a
@@ -6174,8 +6176,6 @@ func (b *BlockAssembler) loadUnminedSorted(ctx context.Context, it utxo.UnminedT
 	if err != nil {
 		return errors.NewProcessingError("error merging sorted unmined transactions into the subtree processor", err)
 	}
-
-	b.finishTxEraReload(eraReload)
 
 	// See the same call in loadUnminedTransactions: the last batch's writes
 	// can sit below the disk tx map's flush threshold, unflushed.
