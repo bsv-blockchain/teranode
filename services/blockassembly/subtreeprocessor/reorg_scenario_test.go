@@ -768,7 +768,7 @@ func TestReorgScenario_SlowPathDrainsTheQueueAroundTheReorg(t *testing.T) {
 }
 
 // Transactions that arrive during the reorg are never lost or placed twice: what the drains took
-// follows the remainder in send order, and the rest is still queued.
+// follows the remainder in send order, and the rest is still queued, in send order too.
 func TestReorgScenario_SlowPathKeepsEveryTransactionSentDuringTheReorg(t *testing.T) {
 	sc := newReorgScenario(t, smallScenarioConfig())
 	require.Zero(t, sc.stp.settings.BlockAssembly.DoubleSpendWindow)
@@ -794,6 +794,17 @@ func TestReorgScenario_SlowPathKeepsEveryTransactionSentDuringTheReorg(t *testin
 
 	require.Equal(t, int64(sent-len(arrived)), sc.stp.QueueLength(), "everything else is still queued")
 	require.Equal(t, len(after), sc.stp.GetCurrentTxMap().Length())
+
+	// The undrained tail is exactly the rest, in send order: drain it and compare every hash.
+	require.NoError(t, sc.stp.dequeueDuringBlockMovement(nil, nil, nil, true))
+	require.Zero(t, sc.stp.QueueLength())
+
+	all := txHashes(assemblyNodes(sc.stp))
+	require.Len(t, all, len(prefix)+sent)
+
+	for i, h := range all[len(prefix):] {
+		require.Equal(t, sc.hash(kindIntake|scenarioID(i)), h, "arrival %d of %d sent", i, sent)
+	}
 }
 
 // A winning block's conflicting node demotes the pending transaction that spends the same output,
@@ -1284,17 +1295,6 @@ func TestReorgScenario_AwaitedStore_StoresBeforeTheMarksAndAnnouncesAfter(t *tes
 
 	require.NoError(t, sc.run(t))
 
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	require.NotEmpty(t, r.awaited, "the reorg waits for the stores of the subtrees it built")
-
-	for _, marks := range r.awaited {
-		require.Zero(t, marks, "every awaited store is sent before the first longest-chain mark")
-	}
-
-	r.mu.Unlock()
-
 	// nothing waits for the announcing send, so the listener may take it after the reorg returns
 	require.Eventually(t, func() bool {
 		r.mu.Lock()
@@ -1303,9 +1303,19 @@ func TestReorgScenario_AwaitedStore_StoresBeforeTheMarksAndAnnouncesAfter(t *tes
 		return len(r.announced) > 0
 	}, 5*time.Second, 10*time.Millisecond, "the reorg announces its subtrees")
 
+	// Copy under the lock and assert outside it: a failed require must not leave r.mu held.
 	r.mu.Lock()
+	awaited := slices.Clone(r.awaited)
+	announced := slices.Clone(r.announced)
+	r.mu.Unlock()
 
-	for _, marks := range r.announced {
+	require.NotEmpty(t, awaited, "the reorg waits for the stores of the subtrees it built")
+
+	for _, marks := range awaited {
+		require.Zero(t, marks, "every awaited store is sent before the first longest-chain mark")
+	}
+
+	for _, marks := range announced {
 		require.Positive(t, marks, "nothing is announced before the marks")
 	}
 }

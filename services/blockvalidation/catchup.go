@@ -837,6 +837,14 @@ func (u *Server) releaseCatchupLock(ctx *CatchupContext, err *error) {
 			// hold (handleExhaustedAncestorWalk). Matched by its data marker, like the case above.
 			errorType = "local_header_cap"
 			isPeerError = false
+		case !isLocalCatchupFault(*err) && isInheritedInvalidError(*err):
+			// The block is invalid only because this node holds its parent invalid. The serving
+			// peer delivered an honest descendant of a block we condemned, so it is not reported
+			// malicious and no peer-error text is stored. processCatchupChItem still records a
+			// generic catch-up failure for it (reportCatchupFailureForError) and rotates away from
+			// the peer. Must precede the consensus case below, which reports malicious.
+			errorType = "inherited_invalid"
+			isPeerError = false
 		case !isLocalCatchupFault(*err) && (errors.Is(*err, errors.ErrBlockInvalid) || errors.Is(*err, errors.ErrTxInvalid)):
 			// Gated on the same predicate validateBlocksOnChannel and
 			// processCatchupChItem use, rather than on the case ordering above it.
@@ -1303,7 +1311,7 @@ func (u *Server) findCommonAncestor(ctx context.Context, catchupCtx *CatchupCont
 	// Block validation relies on catchup aborting here for the invalid block's descendants.
 	for i := commonAncestorIndex; i < len(storedMetas); i++ {
 		if storedMetas[i].Invalid {
-			return errors.NewBlockInvalidError("[catchup][%s] offered block %s at height %d (common ancestor %s) is marked invalid, not catching up", catchupCtx.blockUpTo.Hash().String(), peerHeaders[i].Hash().String(), storedMetas[i].Height, commonAncestorHash.String())
+			return invalidStoredHeaderError(catchupCtx, peerHeaders[i:], storedMetas[i].Height, commonAncestorHash)
 		}
 	}
 
@@ -1351,7 +1359,7 @@ func (u *Server) findCommonAncestor(ctx context.Context, catchupCtx *CatchupCont
 // and returns a BlockInvalidError for the first one stored marked invalid. A failed lookup is our
 // own fault, so it is a ServiceError, which the caller retries without charging the peer.
 func (u *Server) rejectInvalidStoredHeader(ctx context.Context, catchupCtx *CatchupContext, headers []*model.BlockHeader, commonAncestorHash *chainhash.Hash) error {
-	for _, header := range headers {
+	for i, header := range headers {
 		_, meta, err := u.blockchainClient.GetBlockHeader(ctx, header.Hash())
 		if err != nil {
 			if errors.Is(err, errors.ErrBlockNotFound) {
@@ -1362,11 +1370,43 @@ func (u *Server) rejectInvalidStoredHeader(ctx context.Context, catchupCtx *Catc
 		}
 
 		if meta.Invalid {
-			return errors.NewBlockInvalidError("[catchup][%s] offered block %s at height %d (common ancestor %s) is marked invalid, not catching up", catchupCtx.blockUpTo.Hash().String(), header.Hash().String(), meta.Height, commonAncestorHash.String())
+			return invalidStoredHeaderError(catchupCtx, headers[i:], meta.Height, commonAncestorHash)
 		}
 	}
 
 	return nil
+}
+
+// invalidStoredHeaderError is the abort for an offered header this node stores as invalid. offered
+// starts at that header. The verdict is marked inherited only when the served headers prove the
+// announced block descends from it: they link from the invalid header, one chain, up to the
+// announced block. A short reply that stops before the announced block, or one with a break,
+// proves nothing, so the peer stays chargeable. The same holds when the invalid header is the
+// announced block itself.
+func invalidStoredHeaderError(catchupCtx *CatchupContext, offered []*model.BlockHeader, height uint32, commonAncestorHash *chainhash.Hash) error {
+	err := errors.NewBlockInvalidError("[catchup][%s] offered block %s at height %d (common ancestor %s) is marked invalid, not catching up", catchupCtx.blockUpTo.Hash().String(), offered[0].Hash().String(), height, commonAncestorHash.String())
+
+	if !headersReachBlock(offered, catchupCtx.blockUpTo.Hash()) {
+		return err
+	}
+
+	return markInheritedInvalid(err)
+}
+
+// headersReachBlock reports whether target is a strict descendant of headers[0] along headers: the
+// headers link one chain from headers[0] and target is one of them after the first.
+func headersReachBlock(headers []*model.BlockHeader, target *chainhash.Hash) bool {
+	for i := 1; i < len(headers); i++ {
+		if !headers[i].HashPrevBlock.IsEqual(headers[i-1].Hash()) {
+			return false
+		}
+
+		if headers[i].Hash().IsEqual(target) {
+			return true
+		}
+	}
+
+	return false
 }
 
 // lastOnCurrentChain returns the index of the last header in the stored prefix of peerHeaders
