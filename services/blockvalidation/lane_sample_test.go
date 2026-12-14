@@ -46,6 +46,14 @@ func TestLaneSamplePicks(t *testing.T) {
 			return c
 		}(), want: laneSampleSize},
 		{name: "exactly the sample size", counts: []uint64{laneSampleSize + 1}, want: laneSampleSize},
+		{name: "as many full subtrees as the sample size", counts: func() []uint64 {
+			c := make([]uint64, laneSampleSize)
+			for i := range c {
+				c[i] = 1024
+			}
+
+			return c
+		}(), want: laneSampleSize},
 	}
 
 	for _, c := range cases {
@@ -63,7 +71,7 @@ func TestLaneSamplePicks(t *testing.T) {
 				var before uint64
 
 				for i, n := range c.counts {
-					out[i] = laneSamplePicks(phase, i, before, n, total)
+					out[i] = laneSamplePicks(phase, i, len(c.counts), before, n, total)
 
 					members := n
 					if i == 0 {
@@ -93,9 +101,24 @@ func TestLaneSamplePicks(t *testing.T) {
 
 				got += uint64(len(idxs))
 
-				// Each subtree takes its share of the sample, within one of its exact proportion.
+				if len(c.counts) <= laneSampleSize && total > 0 {
+					require.NotEmpty(t, idxs, "subtree %d: a block of no more subtrees than the sample size has a pick in each", i)
+				}
+
+				// Each subtree takes its share of the sample, within one of its exact proportion: one
+				// pick and its part of the rest when every subtree can have one, else its part of all.
 				if total > 0 {
-					share := float64(min(total, laneSampleSize)) * float64(c.counts[i]) / float64(total)
+					size, k := float64(min(total, laneSampleSize)), float64(len(c.counts))
+					members := float64(c.counts[i])
+					if i == 0 {
+						members--
+					}
+
+					share := size * members / float64(total)
+					if k <= size && float64(total) > k {
+						share = 1 + (size-k)*(members-1)/(float64(total)-k)
+					}
+
 					require.InDelta(t, share, float64(len(idxs)), 1.01, "subtree %d", i)
 				}
 			}
@@ -203,6 +226,7 @@ type sampleReadStore struct {
 	fail, missing *chainhash.Hash
 	err           error
 	release       chan struct{}
+	panics        bool
 	reads         atomic.Int32
 }
 
@@ -214,6 +238,10 @@ func (s *sampleReadStore) BatchDecorate(ctx context.Context, items []*utxo.Unres
 	}
 
 	s.reads.Add(1)
+
+	if s.panics {
+		panic("aerospike client fault")
+	}
 
 	if s.release != nil {
 		<-s.release
@@ -266,6 +294,11 @@ func TestLaneSampleChecksTheRows(t *testing.T) {
 				return &sampleReadStore{Store: f.store, missing: f.txs[1].TxIDChainHash()}
 			},
 			want: laneSampleResult{state: lane.SampleRun, picked: 5, checked: 4, noRecord: 1}},
+		{name: "a read that panics", drop: -1,
+			store: func(f quickLaneCommitFixture) *sampleReadStore {
+				return &sampleReadStore{Store: f.store, panics: true}
+			},
+			want: laneSampleResult{state: lane.SampleIncomplete}},
 	}
 
 	for i, c := range cases {
@@ -288,7 +321,7 @@ func TestLaneSampleChecksTheRows(t *testing.T) {
 			underBefore := membershipMetric(t, "teranode_lane_membership_mismatches_total", underLabels)
 			unreadableBefore := membershipMetric(t, "teranode_lane_membership_sampled_members_total", map[string]string{"result": lane.SampledUnreadable})
 
-			res := f.bv.sampleLaneBlock(context.Background(), *f.block.Hash())
+			res := f.bv.sampleLaneBlock(context.Background(), *f.block.Hash(), laneSampleTimeout)
 
 			mismatches := res.mismatches
 			res.mismatches = nil
@@ -315,7 +348,7 @@ func TestLaneSampleSkipsABlockNotMined(t *testing.T) {
 	f, _ := laneSampleFixture(t, "SAMPLE_NOT_MINED", -1)
 	require.NoError(t, f.client.ClearBlockMinedSet(context.Background(), f.block.Hash()))
 
-	res := f.bv.sampleLaneBlock(context.Background(), *f.block.Hash())
+	res := f.bv.sampleLaneBlock(context.Background(), *f.block.Hash(), laneSampleTimeout)
 	require.Equal(t, laneSampleResult{state: lane.SampleSkipped}, res)
 }
 
@@ -323,10 +356,10 @@ func TestLaneSampleSkipsABlockNotMined(t *testing.T) {
 // marked mined and returns without waiting for it; a store that never answers holds only the sample,
 // which counts every member unreadable at its timeout, and a full queue drops samples.
 func TestLaneSampleOffTheBlockPath(t *testing.T) {
-	old := laneSampleReadTimeout
-	laneSampleReadTimeout = 200 * time.Millisecond
+	old := laneSampleTimeout
+	laneSampleTimeout = 2 * time.Second
 
-	t.Cleanup(func() { laneSampleReadTimeout = old })
+	t.Cleanup(func() { laneSampleTimeout = old })
 
 	f := newQuickLaneCommitFixtureOn(t, quickLaneStores()[1], "SAMPLE_OFF_PATH")
 	withSubtreeFiles(t, f)
@@ -349,16 +382,16 @@ func TestLaneSampleOffTheBlockPath(t *testing.T) {
 	start := time.Now()
 	require.NoError(t, next.setMinedAndSample(ctx, f.block.Hash(), false))
 	require.True(t, blockMined(t, f))
-	require.Less(t, time.Since(start), laneSampleReadTimeout, "the mined step does not wait for the sample")
+	require.Less(t, time.Since(start), laneSampleTimeout, "the mined step does not wait for the sample")
 
 	select {
 	case res := <-results:
-		require.Equal(t, laneSampleResult{state: lane.SampleRun, picked: 5, unreadable: 5}, res)
+		require.Equal(t, laneSampleResult{state: lane.SampleIncomplete}, res)
 	case <-time.After(10 * time.Second):
 		t.Fatal("the sample never finished")
 	}
 
-	// The first read is still stuck in the store and holds the one read slot, so the next sample
+	// The first sample is still stuck in the store and holds the one sample slot, so the next sample
 	// waits for it and every queued one behind it waits too: the queue fills and drops the rest.
 	droppedBefore := membershipMetric(t, "teranode_lane_membership_samples_total", map[string]string{"state": lane.SampleDropped})
 
@@ -413,37 +446,63 @@ func TestLaneSampleQueuedOnceMarkedMined(t *testing.T) {
 	}
 }
 
-// panickingHeaderChain panics on every block header read.
-type panickingHeaderChain struct {
+// faultyHeaderChain panics on every block header read, or, with stuck set, waits on it whatever
+// the context says.
+type faultyHeaderChain struct {
 	blockchain.ClientI
+	stuck chan struct{}
 }
 
-func (panickingHeaderChain) GetBlockHeader(context.Context, *chainhash.Hash) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
-	panic("header read")
+func (c faultyHeaderChain) GetBlockHeader(context.Context, *chainhash.Hash) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
+	if c.stuck == nil {
+		panic("header read")
+	}
+
+	<-c.stuck
+
+	return nil, nil, errors.NewProcessingError("header read released")
 }
 
-// TestLaneSampleWorkerSurvivesAPanic: a panic in one block's sample is caught and counted, and the
-// worker goes on to the next block.
-func TestLaneSampleWorkerSurvivesAPanic(t *testing.T) {
-	tSettings := quickTestSettings(t, true)
-	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+// TestLaneSampleWorkerSurvivesAFault: a panic in one block's sample, or a read that never answers,
+// is counted incomplete, and the worker goes on to the next block.
+func TestLaneSampleWorkerSurvivesAFault(t *testing.T) {
+	old := laneSampleTimeout
+	laneSampleTimeout = 200 * time.Millisecond
 
-	bv := newQuickTestBlockValidation(t, tSettings, nil)
-	bv.blockchainClient = panickingHeaderChain{}
+	t.Cleanup(func() { laneSampleTimeout = old })
 
-	ctx, cancel := context.WithCancel(context.Background())
-	t.Cleanup(cancel)
+	stuck := make(chan struct{})
+	t.Cleanup(func() { close(stuck) })
 
-	bv.startLaneSampler(ctx)
+	for _, c := range []struct {
+		name  string
+		chain faultyHeaderChain
+	}{
+		{name: "a header read that panics"},
+		{name: "a header read that never answers", chain: faultyHeaderChain{stuck: stuck}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			tSettings := quickTestSettings(t, true)
+			tSettings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
 
-	before := membershipMetric(t, "teranode_lane_membership_samples_total", map[string]string{"state": lane.SampleIncomplete})
+			bv := newQuickTestBlockValidation(t, tSettings, nil)
+			bv.blockchainClient = c.chain
 
-	bv.queueLaneSample(&chainhash.Hash{1})
-	bv.queueLaneSample(&chainhash.Hash{2})
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
 
-	require.Eventually(t, func() bool {
-		return membershipMetric(t, "teranode_lane_membership_samples_total", map[string]string{"state": lane.SampleIncomplete}) == before+2
-	}, 10*time.Second, 10*time.Millisecond)
+			bv.startLaneSampler(ctx)
+
+			before := membershipMetric(t, "teranode_lane_membership_samples_total", map[string]string{"state": lane.SampleIncomplete})
+
+			bv.queueLaneSample(&chainhash.Hash{1})
+			bv.queueLaneSample(&chainhash.Hash{2})
+
+			require.Eventually(t, func() bool {
+				return membershipMetric(t, "teranode_lane_membership_samples_total", map[string]string{"state": lane.SampleIncomplete}) == before+2
+			}, 10*time.Second, 10*time.Millisecond)
+		})
+	}
 }
 
 // TestLaneSampleOnlyAtLanes: at off and shadow no sampler starts and the setMined run queues

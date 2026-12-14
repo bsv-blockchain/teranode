@@ -30,8 +30,8 @@ import (
 // not an all-clear, and nothing here reports one.
 //
 // It is off the block's path: the setMined worker and quick validation's commit only queue the block
-// (queueLaneSample), a full queue drops it, and one worker reads at most one block at a time. A
-// restart loses the queued blocks; nothing samples them again.
+// (queueLaneSample), a full queue drops it, and one worker samples one block at a time, each within
+// laneSampleTimeout. A restart loses the queued blocks; nothing samples them again.
 
 // laneSampleSize is the most members one block's sample reads.
 const laneSampleSize = 1000
@@ -39,8 +39,9 @@ const laneSampleSize = 1000
 // laneSampleQueueSize is how many blocks wait for the sample worker before more are dropped.
 const laneSampleQueueSize = 64
 
-// laneSampleReadTimeout bounds the sample's store read. A var so a test can shorten it.
-var laneSampleReadTimeout = 30 * time.Second
+// laneSampleTimeout bounds one block's sample, from its header read to its last store read. The
+// worker reads it once, when it starts. A var so a test can shorten it.
+var laneSampleTimeout = 2 * time.Minute
 
 // A subtree file holds its root hash, fees, size and node count, then 48 bytes per node: the
 // transaction ID, its fee and its size (go-subtree Serialize).
@@ -49,9 +50,10 @@ const (
 	subtreeFileNodeBytes   = 32 + 8 + 8
 )
 
-// laneSampler is the sample worker's queue.
+// laneSampler is the sample worker's queue and the bound on each sample.
 type laneSampler struct {
-	queue chan chainhash.Hash
+	queue   chan chainhash.Hash
+	timeout time.Duration
 }
 
 // laneSampleResult is one block's sample: its state (lane.SampleRun and the others), how many
@@ -73,7 +75,7 @@ func (u *BlockValidation) startLaneSampler(ctx context.Context) {
 		return
 	}
 
-	s := &laneSampler{queue: make(chan chainhash.Hash, laneSampleQueueSize)}
+	s := &laneSampler{queue: make(chan chainhash.Hash, laneSampleQueueSize), timeout: laneSampleTimeout}
 	u.laneSampler = s
 
 	go func() {
@@ -82,7 +84,7 @@ func (u *BlockValidation) startLaneSampler(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case hash := <-s.queue:
-				u.sampleLaneBlockSafely(ctx, hash)
+				u.sampleLaneBlock(ctx, hash, s.timeout)
 			}
 		}
 	}()
@@ -120,22 +122,9 @@ func (u *BlockValidation) setMinedAndSample(ctx context.Context, blockHash *chai
 	return err
 }
 
-// sampleLaneBlockSafely is sampleLaneBlock with a panic caught, logged and counted incomplete, so a
-// fault in the sample never stops the process that validates blocks.
-func (u *BlockValidation) sampleLaneBlockSafely(ctx context.Context, blockHash chainhash.Hash) {
-	defer func() {
-		if r := recover(); r != nil {
-			lane.CountMembershipSample(lane.SampleIncomplete)
-			u.logger.Errorf("[laneSample][%s] the sample panicked: %v", blockHash.String(), r)
-		}
-	}()
-
-	u.sampleLaneBlock(ctx, blockHash)
-}
-
-// sampleLaneBlock runs the sample of blockHash, counts its result and returns it.
-func (u *BlockValidation) sampleLaneBlock(ctx context.Context, blockHash chainhash.Hash) laneSampleResult {
-	res := u.runLaneSample(ctx, blockHash)
+// sampleLaneBlock runs the sample of blockHash within timeout, counts its result and returns it.
+func (u *BlockValidation) sampleLaneBlock(ctx context.Context, blockHash chainhash.Hash, timeout time.Duration) laneSampleResult {
+	res := u.boundedLaneSample(ctx, blockHash, timeout)
 
 	lane.CountMembershipSample(res.state)
 	lane.CountMembershipSampledMembers(lane.SampledChecked, res.checked)
@@ -148,6 +137,50 @@ func (u *BlockValidation) sampleLaneBlock(ctx context.Context, blockHash chainha
 	}
 
 	return res
+}
+
+// boundedLaneSample is runLaneSample within timeout, run on a goroutine that holds the one
+// sample slot until it returns. A sample past the bound is counted incomplete and left running, since
+// the Aerospike client does not follow its context; the next sample waits for the slot within its own
+// bound, so reads that never answer keep one sample waiting, never one per block. A panic in the
+// sample is recovered on that goroutine and counted incomplete.
+func (u *BlockValidation) boundedLaneSample(ctx context.Context, blockHash chainhash.Hash, timeout time.Duration) laneSampleResult {
+	sampleCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	u.laneSampleSlotOnce.Do(func() { u.laneSampleSlot = make(chan struct{}, 1) })
+
+	select {
+	case u.laneSampleSlot <- struct{}{}:
+	case <-sampleCtx.Done():
+		u.logger.Warnf("[laneSample][%s] not sampled: an earlier sample still runs after %s", blockHash.String(), timeout)
+
+		return laneSampleResult{state: lane.SampleIncomplete}
+	}
+
+	done := make(chan laneSampleResult, 1)
+
+	go func() {
+		defer func() { <-u.laneSampleSlot }()
+
+		defer func() {
+			if r := recover(); r != nil {
+				u.logger.Errorf("[laneSample][%s] the sample panicked: %v", blockHash.String(), r)
+				done <- laneSampleResult{state: lane.SampleIncomplete}
+			}
+		}()
+
+		done <- u.runLaneSample(sampleCtx, blockHash)
+	}()
+
+	select {
+	case res := <-done:
+		return res
+	case <-sampleCtx.Done():
+		u.logger.Warnf("[laneSample][%s] not sampled: no result within %s", blockHash.String(), timeout)
+
+		return laneSampleResult{state: lane.SampleIncomplete}
+	}
 }
 
 func (u *BlockValidation) runLaneSample(ctx context.Context, blockHash chainhash.Hash) laneSampleResult {
@@ -226,7 +259,7 @@ func (u *BlockValidation) laneSampleMembers(ctx context.Context, block *model.Bl
 		}
 
 		hashes, members, err := u.readLaneSampleSubtree(ctx, hash, func(n uint64) []uint64 {
-			return laneSamplePicks(phase, i, before, n, total)
+			return laneSamplePicks(phase, i, len(block.Subtrees), before, n, total)
 		})
 		if err != nil {
 			return nil, errors.NewStorageError("subtree %d (%s)", i, hash.String(), err)
@@ -243,38 +276,55 @@ func (u *BlockValidation) laneSampleMembers(ctx context.Context, block *model.Bl
 	return picked, nil
 }
 
-// laneSamplePicks is the node indexes the sample reads from subtree i of a block, which holds n
-// nodes, with before members in the subtrees ahead of it and total members, the coinbase left out,
-// in all. Each subtree takes its share of min(total, laneSampleSize) in proportion to its members,
-// so a block of up to that many subtrees has members picked from every one, and a block of no more
-// members than that is read whole. Within a subtree the picks are evenly spaced, from an offset set
-// by phase, the block's hash, and the subtree's index.
+// laneSamplePicks is the node indexes the sample reads from subtree i of a block of subtrees
+// subtrees. Subtree i holds n nodes, with before members in the subtrees ahead of it, and the block
+// holds total members, the coinbase left out. Its sample is min(total, laneSampleSize) members, so a
+// block of no more members than that is read whole. A block of no more subtrees than that gives each
+// subtree one pick and spreads the rest in proportion to each subtree's other members; a block of more
+// subtrees spreads the whole sample in proportion to members. Within a subtree the picks are evenly
+// spaced, from an offset set by phase, the block's hash, and the subtree's index.
 //
 // Why evenly across subtrees rather than at random: a block's rows are built from one lane bitmaps
 // file per subtree, so a fault in one file hides only that subtree's members, and an even spread
 // reaches every subtree where a random pick can miss one. The offset from the block's hash makes a
 // rerun read the same members and moves the picks from block to block. Subtree 0's node 0 is never
 // picked: the file holds a placeholder there, not the coinbase's transaction ID.
-func laneSamplePicks(phase uint64, i int, before, n, total uint64) []uint64 {
+func laneSamplePicks(phase uint64, i, subtrees int, before, n, total uint64) []uint64 {
 	var first uint64
 	if i == 0 && n > 0 {
 		first = 1
 	}
 
-	if before >= total {
+	if before >= total || n <= first {
 		return nil
 	}
 
 	members := min(n-first, total-before)
 	size := min(total, laneSampleSize)
 
-	q := size*(before+members)/total - size*before/total
+	var q uint64
+
+	if k := uint64(subtrees); k <= size {
+		// One pick each, then the extra picks over the members past each subtree's first. Each
+		// subtree ahead holds at least one member, so before-i of them are past a first.
+		extra, rest := size-k, total-k
+		q = 1
+
+		if rest > 0 && before >= uint64(i) {
+			past := before - uint64(i)
+			q += extra*(past+members-1)/rest - extra*past/rest
+		}
+	} else {
+		q = size*(before+members)/total - size*before/total
+	}
+
+	q = min(q, members)
 	if q == 0 {
 		return nil
 	}
 
-	// q is at most members, since size is at most total, so the stride is at least 1, and the picks,
-	// each at least a stride past the last, stay distinct and below n.
+	// q is at most members, so the stride is at least 1, and the picks, each at least a stride past
+	// the last, stay distinct and below n.
 	stride := members / q
 	offset := (phase ^ (uint64(i) * 0x9e3779b97f4a7c15)) % stride
 
@@ -361,7 +411,7 @@ func (u *BlockValidation) readLaneSample(ctx context.Context, picked []chainhash
 		items[i] = &utxo.UnresolvedMetaData{Hash: picked[i], Idx: i}
 	}
 
-	if err := u.decorateLaneSample(ctx, items); err != nil {
+	if err := u.utxoStore.BatchDecorate(ctx, items, fields.LanePosition); err != nil {
 		u.logger.Warnf("[laneSample] reading the lane positions of %d sampled members: %v", len(items), err)
 		res.unreadable += uint64(len(items))
 
@@ -388,39 +438,6 @@ func (u *BlockValidation) readLaneSample(ctx context.Context, picked []chainhash
 	batch.Flush()
 
 	return positions.Routes()
-}
-
-// decorateLaneSample reads items' lane positions, bounded by laneSampleReadTimeout. The Aerospike
-// client does not follow its context, so a read past the bound is left running and its answer
-// dropped. It holds the one sample read slot until the store answers, so a store that stops
-// answering keeps one read waiting, never one per block.
-func (u *BlockValidation) decorateLaneSample(ctx context.Context, items []*utxo.UnresolvedMetaData) error {
-	readCtx, cancel := context.WithTimeout(ctx, laneSampleReadTimeout)
-	defer cancel()
-
-	u.laneSampleSlotOnce.Do(func() { u.laneSampleSlot = make(chan struct{}, 1) })
-
-	select {
-	case u.laneSampleSlot <- struct{}{}:
-	case <-readCtx.Done():
-		return errors.NewStorageError("waiting for an earlier sample read the store has not answered", readCtx.Err())
-	}
-
-	done := make(chan error, 1)
-
-	go func() {
-		defer func() { <-u.laneSampleSlot }()
-
-		done <- u.utxoStore.BatchDecorate(readCtx, items, fields.LanePosition)
-	}()
-
-	// Past the bound the read may still be writing items, so they are not read.
-	select {
-	case err := <-done:
-		return err
-	case <-readCtx.Done():
-		return errors.NewStorageError("the store did not answer within %s", laneSampleReadTimeout, readCtx.Err())
-	}
 }
 
 // sampledPositionsTaken is, per lane, the sampled positions in answers that rows, a block's stored
