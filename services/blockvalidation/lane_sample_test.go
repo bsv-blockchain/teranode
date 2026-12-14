@@ -225,6 +225,7 @@ func laneSampleFixture(t *testing.T, seed string, drop int) (quickLaneCommitFixt
 type sampleReadStore struct {
 	utxo.Store
 	fail, missing *chainhash.Hash
+	noPosition    *chainhash.Hash
 	err           error
 	release       chan struct{}
 	panics        bool
@@ -262,6 +263,8 @@ func (s *sampleReadStore) BatchDecorate(ctx context.Context, items []*utxo.Unres
 			it.Data, it.Err = nil, errors.NewStorageError("aerospike: read timed out")
 		case s.missing != nil && it.Hash == *s.missing:
 			it.Data, it.Err = nil, errors.NewTxNotFoundError("not found")
+		case s.noPosition != nil && it.Hash == *s.noPosition && it.Data != nil:
+			it.Data.LanePosition = lane.None
 		}
 	}
 
@@ -295,6 +298,11 @@ func TestLaneSampleChecksTheRows(t *testing.T) {
 				return &sampleReadStore{Store: f.store, missing: f.txs[1].TxIDChainHash()}
 			},
 			want: laneSampleResult{state: lane.SampleRun, picked: 5, checked: 4, noRecord: 1}},
+		{name: "a member whose record has no position", drop: -1,
+			store: func(f quickLaneCommitFixture) *sampleReadStore {
+				return &sampleReadStore{Store: f.store, noPosition: f.txs[3].TxIDChainHash()}
+			},
+			want: laneSampleResult{state: lane.SampleRun, picked: 5, checked: 4, noPosition: 1}},
 		{name: "a read that panics", drop: -1,
 			store: func(f quickLaneCommitFixture) *sampleReadStore {
 				return &sampleReadStore{Store: f.store, panics: true}
@@ -321,6 +329,7 @@ func TestLaneSampleChecksTheRows(t *testing.T) {
 			underLabels := map[string]string{"kind": lane.MembershipUnder, "route": lane.MembershipRouteSample}
 			underBefore := membershipMetric(t, "teranode_lane_membership_mismatches_total", underLabels)
 			unreadableBefore := membershipMetric(t, "teranode_lane_membership_sampled_members_total", map[string]string{"result": lane.SampledUnreadable})
+			noPositionBefore := membershipMetric(t, "teranode_lane_membership_sampled_members_total", map[string]string{"result": lane.MembershipNoPosition})
 
 			res := f.bv.sampleLaneBlock(context.Background(), *f.block.Hash(), laneSampleTimeout)
 
@@ -339,6 +348,8 @@ func TestLaneSampleChecksTheRows(t *testing.T) {
 
 			require.Equal(t, unreadableBefore+float64(c.want.unreadable),
 				membershipMetric(t, "teranode_lane_membership_sampled_members_total", map[string]string{"result": lane.SampledUnreadable}))
+			require.Equal(t, noPositionBefore+float64(c.want.noPosition),
+				membershipMetric(t, "teranode_lane_membership_sampled_members_total", map[string]string{"result": lane.MembershipNoPosition}))
 		})
 	}
 }
@@ -499,6 +510,7 @@ func TestLaneSampleWorkerSurvivesAFault(t *testing.T) {
 			bv.startLaneSampler(ctx)
 
 			before := membershipMetric(t, "teranode_lane_membership_samples_total", map[string]string{"state": lane.SampleIncomplete})
+			start := time.Now()
 
 			bv.queueLaneSample(&chainhash.Hash{1})
 			bv.queueLaneSample(&chainhash.Hash{2})
@@ -506,6 +518,7 @@ func TestLaneSampleWorkerSurvivesAFault(t *testing.T) {
 			require.Eventually(t, func() bool {
 				return membershipMetric(t, "teranode_lane_membership_samples_total", map[string]string{"state": lane.SampleIncomplete}) == before+2
 			}, 10*time.Second, 10*time.Millisecond)
+			require.Less(t, time.Since(start), 10*laneSampleTimeout, "each sample ends near its deadline")
 		})
 	}
 }
