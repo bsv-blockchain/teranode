@@ -14,9 +14,10 @@ import (
 // that a block re-includes no transaction already mined on its chain. At utxostore_laneMigration
 // shadow each is answered from the process's lane index beside today's answer and counted
 // (util/lanereader); neither changes a verdict. At lanes, where the mined write stops, the lane
-// index answers both (laneParentsContext, refuseRepeatedLaneRows). Loading the chain's rows and the duplicate
-// comparison run in the background; once the chain is in, each parent's lookup, about 100 ns,
-// runs on the parent check's own goroutine. At off there is no lane index and both do nothing.
+// index answers both (laneParentsContext, refuseRepeatedLaneRows), and each waits for the chain's
+// rows to load and for its verdict. At shadow the loading and the duplicate comparison run in the
+// background, and each parent's lookup runs on the parent check's own goroutine. At off there is no
+// lane index and both do nothing.
 
 // duplicatesTimeout bounds loading a block's ancestry for the duplicate check's shadow, waiting
 // for another load included. A variable so a test can shorten it.

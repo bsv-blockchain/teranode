@@ -12,8 +12,8 @@ import (
 )
 
 // prepareTimeout bounds how long loading a block's ancestry for its parent check may take,
-// waiting for another load included. The load runs beside the block's validation, never in its
-// way. A variable so a test can shorten it.
+// waiting for another load included. At shadow the load runs beside the block's validation; at
+// lanes the parent and duplicate checks wait for it. A variable so a test can shorten it.
 var prepareTimeout = 10 * time.Second
 
 // maxPendingParents bounds the parents a block's check holds while its ancestry loads; past it
@@ -120,7 +120,7 @@ func (b *BlockParents) ObserveParent(parentHash chainhash.Hash, lanePosition uin
 // (model.LaneParentJudge), for a block whose parent is parent. Unlike the shadow it acts on its
 // answer, so its first parent loads the chain, waiting up to prepareTimeout (lanesView); a block
 // whose parents are all in the block loads nothing. It counts nothing. On a nil Reader every parent
-// is not_ready.
+// is not_ready, except a coinbase outside the coinbase lane, which goes back to its record.
 func (r *Reader) ParentJudge(ctx context.Context, parent chainhash.Hash) *ParentJudge {
 	return &ParentJudge{r: r, ctx: ctx, parent: parent}
 }
