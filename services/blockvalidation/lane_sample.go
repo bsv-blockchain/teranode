@@ -82,7 +82,7 @@ func (u *BlockValidation) startLaneSampler(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case hash := <-s.queue:
-				u.sampleLaneBlock(ctx, hash)
+				u.sampleLaneBlockSafely(ctx, hash)
 			}
 		}
 	}()
@@ -120,6 +120,19 @@ func (u *BlockValidation) setMinedAndSample(ctx context.Context, blockHash *chai
 	return err
 }
 
+// sampleLaneBlockSafely is sampleLaneBlock with a panic caught, logged and counted incomplete, so a
+// fault in the sample never stops the process that validates blocks.
+func (u *BlockValidation) sampleLaneBlockSafely(ctx context.Context, blockHash chainhash.Hash) {
+	defer func() {
+		if r := recover(); r != nil {
+			lane.CountMembershipSample(lane.SampleIncomplete)
+			u.logger.Errorf("[laneSample][%s] the sample panicked: %v", blockHash.String(), r)
+		}
+	}()
+
+	u.sampleLaneBlock(ctx, blockHash)
+}
+
 // sampleLaneBlock runs the sample of blockHash, counts its result and returns it.
 func (u *BlockValidation) sampleLaneBlock(ctx context.Context, blockHash chainhash.Hash) laneSampleResult {
 	res := u.runLaneSample(ctx, blockHash)
@@ -145,6 +158,10 @@ func (u *BlockValidation) runLaneSample(ctx context.Context, blockHash chainhash
 	}
 
 	_, meta, err := u.blockchainClient.GetBlockHeader(ctx, &blockHash)
+	if err == nil && meta == nil {
+		err = errors.NewProcessingError("no block header meta")
+	}
+
 	if err != nil {
 		return incomplete("reading the block header", err)
 	}
@@ -236,8 +253,8 @@ func (u *BlockValidation) laneSampleMembers(ctx context.Context, block *model.Bl
 // Why evenly across subtrees rather than at random: a block's rows are built from one lane bitmaps
 // file per subtree, so a fault in one file hides only that subtree's members, and an even spread
 // reaches every subtree where a random pick can miss one. The offset from the block's hash makes a
-// rerun read the same members and moves the picks from block to block. Subtree 0's node 0, the
-// coinbase, is never picked: its record is not the block's to check.
+// rerun read the same members and moves the picks from block to block. Subtree 0's node 0 is never
+// picked: the file holds a placeholder there, not the coinbase's transaction ID.
 func laneSamplePicks(phase uint64, i int, before, n, total uint64) []uint64 {
 	var first uint64
 	if i == 0 && n > 0 {

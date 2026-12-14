@@ -10,7 +10,9 @@ import (
 	"github.com/bsv-blockchain/go-bt/v2/chainhash"
 	subtreepkg "github.com/bsv-blockchain/go-subtree"
 	"github.com/bsv-blockchain/teranode/errors"
+	"github.com/bsv-blockchain/teranode/model"
 	"github.com/bsv-blockchain/teranode/pkg/fileformat"
+	"github.com/bsv-blockchain/teranode/services/blockchain"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	blobfile "github.com/bsv-blockchain/teranode/stores/blob/file"
@@ -409,6 +411,39 @@ func TestLaneSampleQueuedOnceMarkedMined(t *testing.T) {
 			}
 		})
 	}
+}
+
+// panickingHeaderChain panics on every block header read.
+type panickingHeaderChain struct {
+	blockchain.ClientI
+}
+
+func (panickingHeaderChain) GetBlockHeader(context.Context, *chainhash.Hash) (*model.BlockHeader, *model.BlockHeaderMeta, error) {
+	panic("header read")
+}
+
+// TestLaneSampleWorkerSurvivesAPanic: a panic in one block's sample is caught and counted, and the
+// worker goes on to the next block.
+func TestLaneSampleWorkerSurvivesAPanic(t *testing.T) {
+	tSettings := quickTestSettings(t, true)
+	tSettings.UtxoStore.LaneMigration = settings.LaneMigrationLanes
+
+	bv := newQuickTestBlockValidation(t, tSettings, nil)
+	bv.blockchainClient = panickingHeaderChain{}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+
+	bv.startLaneSampler(ctx)
+
+	before := membershipMetric(t, "teranode_lane_membership_samples_total", map[string]string{"state": lane.SampleIncomplete})
+
+	bv.queueLaneSample(&chainhash.Hash{1})
+	bv.queueLaneSample(&chainhash.Hash{2})
+
+	require.Eventually(t, func() bool {
+		return membershipMetric(t, "teranode_lane_membership_samples_total", map[string]string{"state": lane.SampleIncomplete}) == before+2
+	}, 10*time.Second, 10*time.Millisecond)
 }
 
 // TestLaneSampleOnlyAtLanes: at off and shadow no sampler starts and the setMined run queues
