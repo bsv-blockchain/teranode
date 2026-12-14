@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -21,6 +22,7 @@ import (
 	"github.com/bsv-blockchain/teranode/services/blockassembly/mining"
 	"github.com/bsv-blockchain/teranode/services/blockassembly/subtreeprocessor"
 	"github.com/bsv-blockchain/teranode/services/blockchain"
+	"github.com/bsv-blockchain/teranode/services/blockchain/blockchain_api"
 	"github.com/bsv-blockchain/teranode/settings"
 	"github.com/bsv-blockchain/teranode/stores/blob"
 	"github.com/bsv-blockchain/teranode/stores/blob/memory"
@@ -1303,6 +1305,236 @@ func TestSendSubtreeNotification(t *testing.T) {
 
 		mockClient.AssertExpectations(t)
 	})
+	// A node far behind its peers must not announce subtrees: they can hold transactions the peers
+	// have already mined, and a peer that has pruned their records takes them back in as unmined.
+	t.Run("lag gate", func(t *testing.T) {
+		const tip = uint32(411)
+
+		type testPeer struct {
+			height    uint32
+			connected bool
+			banned    bool
+			legacy    bool
+		}
+
+		ahead := testPeer{height: tip + 40, connected: true}
+		level := testPeer{height: tip, connected: true}
+
+		registryWith := func(peers ...testPeer) func(*testing.T) blockchain.PeerRegistryClientI {
+			return func(t *testing.T) blockchain.PeerRegistryClientI {
+				registry := blockchain.NewLocalPeerRegistryClient(blockchain.NewCentralizedPeerRegistry(blockchain.DefaultBanConfig()))
+
+				for i, peer := range peers {
+					id := fmt.Sprintf("peer-%d", i)
+
+					info := &blockchain.PeerInfo{ID: id, Height: peer.height, IsConnected: peer.connected}
+					if peer.legacy {
+						info.TransportType = blockchain_api.TransportType_TRANSPORT_WIRE_PROTOCOL
+					}
+
+					require.NoError(t, registry.RegisterPeer(context.Background(), info))
+
+					if peer.banned {
+						_, isBanned, err := registry.AddBanScore(context.Background(), id, "test", 1000)
+						require.NoError(t, err)
+						require.True(t, isBanned)
+					}
+				}
+
+				return registry
+			}
+		}
+
+		tests := []struct {
+			name      string
+			registry  func(*testing.T) blockchain.PeerRegistryClientI
+			noTip     bool
+			tipHeight uint32 // the tip when not zero
+			announces bool
+			unchecked bool // announces without comparing any peer height
+		}{
+			{name: "only peer 40 blocks ahead", registry: registryWith(ahead), announces: false},
+			{name: "peer 3 blocks ahead", registry: registryWith(testPeer{height: tip + 3, connected: true}), announces: true},
+			{name: "peer 4 blocks ahead", registry: registryWith(testPeer{height: tip + 4, connected: true}), announces: false},
+			{name: "two of three peers ahead", registry: registryWith(ahead, ahead, level), announces: false},
+			{name: "one of two peers ahead", registry: registryWith(ahead, level), announces: true},
+			{name: "peer ahead but not connected", registry: registryWith(testPeer{height: tip + 40}), announces: true, unchecked: true},
+			{name: "peer ahead but banned", registry: registryWith(testPeer{height: tip + 40, connected: true, banned: true}), announces: true, unchecked: true},
+			{name: "legacy peer ahead", registry: registryWith(testPeer{height: tip + 40, connected: true, legacy: true}), announces: true, unchecked: true},
+			{name: "no peers", registry: registryWith(), announces: true, unchecked: true},
+			{name: "no registry", registry: func(*testing.T) blockchain.PeerRegistryClientI { return nil }, announces: true},
+			{name: "registry read fails", registry: func(*testing.T) blockchain.PeerRegistryClientI { return &failingPeerRegistry{} }, announces: true, unchecked: true},
+			{name: "no tip yet", registry: registryWith(ahead), noTip: true, announces: true, unchecked: true},
+			{name: "peer with no known height left out", registry: registryWith(ahead, testPeer{connected: true}), announces: false},
+			{name: "only peers with no known height", registry: registryWith(testPeer{connected: true}), announces: true, unchecked: true},
+			{name: "tip at the top of the height range", registry: registryWith(testPeer{height: 5, connected: true}), tipHeight: math.MaxUint32 - 1, announces: true, unchecked: true},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				server, _, subtree, _ := setup(t)
+				height := tip
+				if tt.tipHeight != 0 {
+					height = tt.tipHeight
+				}
+
+				if tt.noTip {
+					server.blockAssembler.bestBlock.Store(nil)
+				} else {
+					server.blockAssembler.setBestBlockHeader(&model.BlockHeader{HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{}}, height)
+				}
+
+				WithPeerRegistry(tt.registry(t))(server)
+
+				mockClient := &blockchain.Mock{}
+				mockClient.On("IsFSMCurrentState", mock.Anything, mock.Anything).Return(true, nil)
+
+				if tt.announces {
+					mockClient.On("SendNotification", mock.Anything, mock.Anything).Return(nil)
+				}
+
+				server.blockchainClient = mockClient
+
+				server.sendSubtreeNotification(context.Background(), *subtree.RootHash())
+
+				mockClient.AssertExpectations(t)
+
+				if !tt.announces {
+					mockClient.AssertNotCalled(t, "SendNotification", mock.Anything, mock.Anything)
+				}
+
+				require.Equal(t, tt.unchecked, server.announceLag.unchecked != "", "lag check recorded as unchecked")
+			})
+		}
+
+		// The gate holds its decision for the check interval, then reopens once the tip has caught up.
+		t.Run("reopens once caught up", func(t *testing.T) {
+			interval := subtreeAnnounceLagCheckInterval
+			t.Cleanup(func() { subtreeAnnounceLagCheckInterval = interval })
+
+			require.Equal(t, time.Second, interval, "BA-SUBTREE-027 holds each decision for one second")
+
+			subtreeAnnounceLagCheckInterval = time.Hour
+
+			server, _, subtree, _ := setup(t)
+			header := &model.BlockHeader{HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{}}
+			server.blockAssembler.setBestBlockHeader(header, tip)
+			WithPeerRegistry(registryWith(ahead)(t))(server)
+
+			mockClient := &blockchain.Mock{}
+			mockClient.On("IsFSMCurrentState", mock.Anything, mock.Anything).Return(true, nil)
+			mockClient.On("SendNotification", mock.Anything, mock.Anything).Return(nil)
+			server.blockchainClient = mockClient
+
+			server.sendSubtreeNotification(context.Background(), *subtree.RootHash())
+			mockClient.AssertNumberOfCalls(t, "SendNotification", 0)
+
+			server.blockAssembler.setBestBlockHeader(header, tip+40)
+			server.sendSubtreeNotification(context.Background(), *subtree.RootHash())
+			mockClient.AssertNumberOfCalls(t, "SendNotification", 0)
+
+			subtreeAnnounceLagCheckInterval = 0
+			server.sendSubtreeNotification(context.Background(), *subtree.RootHash())
+			mockClient.AssertNumberOfCalls(t, "SendNotification", 1)
+		})
+
+		// A failed registry read is held for the check interval too, so a broken registry is not
+		// read again on every announcement.
+		t.Run("holds a failed read for the interval", func(t *testing.T) {
+			interval := subtreeAnnounceLagCheckInterval
+			t.Cleanup(func() { subtreeAnnounceLagCheckInterval = interval })
+
+			subtreeAnnounceLagCheckInterval = time.Hour
+
+			server, _, subtree, _ := setup(t)
+			server.blockAssembler.setBestBlockHeader(&model.BlockHeader{HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{}}, tip)
+
+			registry := &failingPeerRegistry{}
+			WithPeerRegistry(registry)(server)
+
+			// An earlier read found the node behind; the failed read must reopen the gate for the interval.
+			server.announceLag.quiet = true
+
+			mockClient := &blockchain.Mock{}
+			mockClient.On("IsFSMCurrentState", mock.Anything, mock.Anything).Return(true, nil)
+			mockClient.On("SendNotification", mock.Anything, mock.Anything).Return(nil)
+			server.blockchainClient = mockClient
+
+			server.sendSubtreeNotification(context.Background(), *subtree.RootHash())
+			server.sendSubtreeNotification(context.Background(), *subtree.RootHash())
+
+			mockClient.AssertNumberOfCalls(t, "SendNotification", 2)
+			require.Equal(t, 1, registry.reads)
+		})
+
+		// A registry read that never answers is cut off by the timeout, and the subtree is announced.
+		t.Run("cuts off a read that hangs", func(t *testing.T) {
+			timeout := subtreeAnnounceLagCheckTimeout
+			t.Cleanup(func() { subtreeAnnounceLagCheckTimeout = timeout })
+
+			require.Equal(t, 2*time.Second, timeout, "BA-SUBTREE-027 bounds the registry read at two seconds")
+
+			subtreeAnnounceLagCheckTimeout = 10 * time.Millisecond
+
+			server, _, subtree, _ := setup(t)
+			server.blockAssembler.setBestBlockHeader(&model.BlockHeader{HashPrevBlock: &chainhash.Hash{}, HashMerkleRoot: &chainhash.Hash{}}, tip)
+			registry := &hangingPeerRegistry{}
+			WithPeerRegistry(registry)(server)
+
+			mockClient := &blockchain.Mock{}
+			mockClient.On("IsFSMCurrentState", mock.Anything, mock.Anything).Return(true, nil)
+			mockClient.On("SendNotification", mock.Anything, mock.Anything).Return(nil)
+			server.blockchainClient = mockClient
+
+			done := make(chan struct{})
+
+			go func() {
+				server.sendSubtreeNotification(context.Background(), *subtree.RootHash())
+				close(done)
+			}()
+
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				require.FailNow(t, "the registry read was not cut off at the timeout")
+			}
+
+			require.Positive(t, registry.allowed, "the registry read had no deadline")
+			require.LessOrEqual(t, registry.allowed, subtreeAnnounceLagCheckTimeout, "the registry read was given longer than the timeout")
+			mockClient.AssertNumberOfCalls(t, "SendNotification", 1)
+		})
+	})
+}
+
+// hangingPeerRegistry is a peer registry whose peer list read only returns when its context ends.
+// It records how long the read was given.
+type hangingPeerRegistry struct {
+	blockchain.PeerRegistryClientI
+
+	allowed time.Duration
+}
+
+func (r *hangingPeerRegistry) ListPeers(ctx context.Context, _ *blockchain_api.TransportType, _ float64, _ uint32, _ bool, _ bool) ([]*blockchain.PeerInfo, error) {
+	if deadline, ok := ctx.Deadline(); ok {
+		r.allowed = time.Until(deadline)
+	}
+
+	<-ctx.Done()
+
+	return nil, ctx.Err()
+}
+
+// failingPeerRegistry is a peer registry whose peer list cannot be read. It counts the reads.
+type failingPeerRegistry struct {
+	blockchain.PeerRegistryClientI
+
+	reads int
+}
+
+func (r *failingPeerRegistry) ListPeers(context.Context, *blockchain_api.TransportType, float64, uint32, bool, bool) ([]*blockchain.PeerInfo, error) {
+	r.reads++
+
+	return nil, errors.NewServiceError("peer registry unreachable")
 }
 
 // TestStoreSubtree_RaceConditionFix tests that the deletedTxs backup map prevents
@@ -3603,13 +3835,18 @@ type queuedRequest struct {
 // startQueueListener is a server whose Init, with blockassembly_storedPrefixTemplate on, made the
 // store queue and started its listener. The queue limit is 0 MB: one request is admitted at a time
 // (a request larger than the limit is admitted when nothing is held), so Held is at most one
-// request's bytes.
-func startQueueListener(t *testing.T) (*BlockAssembly, *subtreeprocessor.StoreQueue, *storePipeline) {
+// request's bytes. A test that passes tune, which runs after these settings, owns what its changes
+// (a higher StoreQueueMaxMB, say) do to that.
+func startQueueListener(t *testing.T, tune ...func(*settings.Settings)) (*BlockAssembly, *subtreeprocessor.StoreQueue, *storePipeline) {
 	t.Helper()
 
 	server, _ := setupServerWithSettings(t, func(s *settings.Settings) {
 		s.BlockAssembly.StoredPrefixTemplate = true
 		s.BlockAssembly.StoreQueueMaxMB = 0
+
+		for _, f := range tune {
+			f(s)
+		}
 	})
 	require.NotNil(t, server.storeQueue, "Init makes the queue when the flag is on")
 
@@ -3809,28 +4046,12 @@ func TestStoreQueueListener_ADroppedRequestLeavesNoGapInTheNotifications(t *test
 // a worker comes to it: the worker cancels it, never writes it, and the in-order sender announces the
 // request after it.
 func TestStoreQueueListener_AStaleRequestIsCancelledAtTakeAndTheNextOneIsAnnounced(t *testing.T) {
-	server, _ := setupServerWithSettings(t, func(s *settings.Settings) {
-		s.BlockAssembly.StoredPrefixTemplate = true
+	server, q, p := startQueueListener(t, func(s *settings.Settings) {
 		s.BlockAssembly.StoreQueueMaxMB = 1024
 		// 2 workers (meta stage plus writer stage), both held by the requests below
 		s.BlockAssembly.SubtreeStorageMetaWorkers = 1
 		s.BlockAssembly.SubtreeStorageWriters = 1
 	})
-	q := server.storeQueue
-	require.NotNil(t, q)
-
-	p := &storePipeline{announced: make(chan chainhash.Hash, 64)}
-	client := &blockchain.Mock{}
-	client.On("IsFSMCurrentState", mock.Anything, mock.Anything).Return(true, nil)
-	client.On("SendNotification", mock.Anything, mock.Anything).
-		Run(func(args mock.Arguments) {
-			n, _ := args.Get(1).(*blockchain.Notification)
-			p.announced <- chainhash.Hash(n.Hash)
-		}).
-		Return(nil)
-	server.blockchainClient = client
-	setForTest(t, &subtreeRetryBackoffUnit, time.Millisecond)
-	setForTest(t, &metaBuildBackoff, time.Millisecond)
 
 	fault := blobfault.New(server.subtreeStore)
 	release := make(chan struct{})
@@ -4121,47 +4342,65 @@ func storeStep(t *testing.T, step string) storeStepSample {
 }
 
 func TestStoreSubtreeData_TimesEachStoreStep(t *testing.T) {
-	server, store, subtree, txMap := setup(t)
-
-	fault := blobfault.New(store)
-	release := make(chan struct{})
-	entered := make(chan struct{}, 2)
-	fault.OnSet(subtree.RootHash()[:], fileformat.FileTypeSubtree, blobfault.Rule{Block: release, Entered: entered})
-	fault.OnSet(subtree.RootHash()[:], fileformat.FileTypeSubtreeMeta, blobfault.Rule{Block: release, Entered: entered})
-	server.subtreeStore = fault
-
-	steps := []string{"meta_build", "meta_write", "subtree_write"}
-	before := make(map[string]storeStepSample, len(steps))
-
-	for _, step := range steps {
-		before[step] = storeStep(t, step)
+	tests := []struct {
+		name      string
+		failTimes int
+	}{
+		{name: "writes that succeed"},
+		{name: "writes that fail go to the retry path and are still observed", failTimes: 1},
 	}
 
-	subtreeDone, allDone, err := server.storeSubtreeData(t.Context(), subtreeprocessor.NewSubtreeRequest{
-		Subtree:     subtree,
-		ParentTxMap: txMap,
-	}, make(chan *subtreeRetrySend, 10))
-	require.NoError(t, err)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			server, store, subtree, txMap := setup(t)
 
-	<-entered
-	<-entered
-	time.Sleep(200 * time.Millisecond)
-	close(release)
+			fault := blobfault.New(store)
+			release := make(chan struct{})
+			entered := make(chan struct{}, 2)
+			rule := blobfault.Rule{FailTimes: tt.failTimes, Block: release, Entered: entered}
+			fault.OnSet(subtree.RootHash()[:], fileformat.FileTypeSubtree, rule)
+			fault.OnSet(subtree.RootHash()[:], fileformat.FileTypeSubtreeMeta, rule)
+			server.subtreeStore = fault
 
-	require.True(t, <-subtreeDone)
-	<-allDone
+			steps := []string{"meta_build", "meta_write", "subtree_write"}
+			before := make(map[string]storeStepSample, len(steps))
 
-	for _, step := range steps {
-		// At least: the histogram is process-global, so a late store of another test may add one.
-		require.GreaterOrEqual(t, storeStep(t, step).count, before[step].count+1, "%s is observed by the store", step)
+			for _, step := range steps {
+				before[step] = storeStep(t, step)
+			}
+
+			retryChan := make(chan *subtreeRetrySend, 10)
+
+			subtreeDone, allDone, err := server.storeSubtreeData(t.Context(), subtreeprocessor.NewSubtreeRequest{
+				Subtree:     subtree,
+				ParentTxMap: txMap,
+			}, retryChan)
+			require.NoError(t, err)
+
+			<-entered
+			<-entered
+			time.Sleep(200 * time.Millisecond)
+			close(release)
+
+			require.Equal(t, tt.failTimes == 0, <-subtreeDone)
+			<-allDone
+
+			// each failed write (subtree, meta) is handed to the retry path, a good one is not
+			require.Len(t, retryChan, 2*tt.failTimes)
+
+			for _, step := range steps {
+				// At least: the histogram is process-global, so a late store of another test may add one.
+				require.GreaterOrEqual(t, storeStep(t, step).count, before[step].count+1, "%s is observed by the store", step)
+			}
+
+			require.GreaterOrEqual(t, storeStep(t, "subtree_write").sum-before["subtree_write"].sum, 0.2,
+				"the subtree write time includes the time the write was blocked")
+			require.GreaterOrEqual(t, storeStep(t, "meta_write").sum-before["meta_write"].sum, 0.2,
+				"the meta write time includes the time the write was blocked")
+			require.Greater(t, storeStep(t, "meta_build").sum-before["meta_build"].sum, 0.0,
+				"the meta build time is observed, not zero")
+		})
 	}
-
-	require.GreaterOrEqual(t, storeStep(t, "subtree_write").sum-before["subtree_write"].sum, 0.2,
-		"the subtree write time includes the time the write was blocked")
-	require.GreaterOrEqual(t, storeStep(t, "meta_write").sum-before["meta_write"].sum, 0.2,
-		"the meta write time includes the time the write was blocked")
-	require.Greater(t, storeStep(t, "meta_build").sum-before["meta_build"].sum, 0.0,
-		"the meta build time is observed, not zero")
 }
 
 // A meta build that fails stores no meta, so it adds no meta_build sample.
