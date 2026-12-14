@@ -2808,7 +2808,10 @@ func TestSweepCreatingTxsAgeRuleAndARecordAChildSpent(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
-			store := newSweepAerospikeStore(t, func(s *settings.Settings) { s.UtxoStore.NettedListWrite = true })
+			store := newSweepAerospikeStore(t, func(s *settings.Settings) {
+				s.UtxoStore.NettedListWrite = true
+				s.UtxoStore.SpendRollbackTimeout = time.Second
+			})
 
 			grand := bt.NewTx()
 			require.NoError(t, grand.From(fmt.Sprintf("%064x", 9102), 0, "51", 5_000_000))
@@ -2838,6 +2841,9 @@ func TestSweepCreatingTxsAgeRuleAndARecordAChildSpent(t *testing.T) {
 			require.True(t, md.Creating, "precondition: the parent is tentative")
 
 			require.NoError(t, store.SetLocked(ctx, []chainhash.Hash{*root.TxIDChainHash()}, true))
+
+			// A failed finalize keeps the list's leases until they go stale.
+			time.Sleep(3 * time.Second)
 
 			ba := blockassembly.NewMock()
 			ba.On("Store", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(true, nil)

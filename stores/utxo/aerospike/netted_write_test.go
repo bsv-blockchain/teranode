@@ -49,6 +49,8 @@ type nettedRecorder struct {
 	*teranode_aerospike.Store
 
 	failFinalize bool
+	// failFinalizeOf fails the finalize of only that transaction.
+	failFinalizeOf *chainhash.Hash
 	// failSpendOf fails the spend of that transaction's inputs with no answer, so its outcome is unknown.
 	failSpendOf *chainhash.Hash
 	// onCreate runs after every tentative create, and afterSpend after every spend of inputs.
@@ -127,7 +129,7 @@ func (r *nettedRecorder) SpendInputs(ctx context.Context, tx *bt.Tx, h uint32, l
 func (r *nettedRecorder) FinalizeTransaction(ctx context.Context, tx *bt.Tx, attempt, lease []byte) error {
 	defer r.record(callFinalize, time.Now())
 
-	if r.failFinalize {
+	if r.failFinalize || (r.failFinalizeOf != nil && tx.TxIDChainHash().IsEqual(r.failFinalizeOf)) {
 		return errors.NewStorageError("injected finalize failure")
 	}
 
@@ -349,7 +351,15 @@ func TestNettedListWrite(t *testing.T) {
 			}
 
 			require.Equal(t, utxostore.MultiTxFailed, r.Status, "tx %d", i)
-			requireTentativeWithoutLease(t, ctx, store, w.Txs[i])
+
+			// A failed finalize may still land, so the record keeps its lease until it goes stale.
+			got := &meta.Data{}
+			require.NoError(t, store.GetMeta(ctx, w.Txs[i].TxIDChainHash(), got))
+			require.True(t, got.Creating, "tx %d is tentative", i)
+
+			live, err := store.SpendLeasesLive(ctx, w.Txs[i].TxIDChainHash(), got.Attempt)
+			require.NoError(t, err)
+			require.True(t, live, "tx %d keeps its lease", i)
 		}
 
 		w.MarkMined(t, store, 1401, height+1)
@@ -423,6 +433,39 @@ func TestNettedListWrite(t *testing.T) {
 		require.True(t, live, "a spend that may still land keeps the lease")
 
 		requireTentativeWithoutLease(t, ctx, store, w.Txs[4])
+	})
+
+	t.Run("a finalize that failed keeps its lease and its parent's until they go stale", func(t *testing.T) {
+		_, store := newNettedStore(t)
+		ctx := context.Background()
+
+		const height = 1760
+
+		w := deepWorkload(t, 0x66, 3, 1)
+		w.StoreRoots(t, store, height-1)
+
+		// Txs: level 0 (a root), level 1 (P), level 2 (C). Only C's finalize fails, after it may have
+		// been sent, so C's lease must stay until it goes stale.
+		parent, child := w.Txs[1], w.Txs[2]
+
+		rec := newNettedRecorder(store)
+		rec.failFinalizeOf = child.TxIDChainHash()
+
+		results, err := utxostore.DefaultSpendAndCreateMulti(ctx, rec, utxostore.UniformSpendAndCreateMultiWidths(16), w.Txs, height, utxostore.WithIgnoreLocked(true))
+		require.NoError(t, err)
+		require.Equal(t, utxostore.MultiTxCreated, results[1].Status, "%v", results[1].Err)
+		require.Equal(t, utxostore.MultiTxFailed, results[2].Status)
+
+		got := &meta.Data{}
+		require.NoError(t, store.GetMeta(ctx, child.TxIDChainHash(), got))
+		require.True(t, got.Creating)
+
+		live, err := store.SpendLeasesLive(ctx, child.TxIDChainHash(), got.Attempt)
+		require.NoError(t, err)
+		require.True(t, live, "the child's lease stays while its finalize may land")
+
+		require.NoError(t, store.GetMeta(ctx, parent.TxIDChainHash(), got))
+		require.False(t, got.Creating, "precondition: the parent's own finalize landed")
 	})
 
 	t.Run("no finalize starts once the leases may be stale", func(t *testing.T) {

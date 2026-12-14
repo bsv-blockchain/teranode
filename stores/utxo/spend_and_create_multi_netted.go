@@ -419,6 +419,9 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w NettedListWr
 		// creates a record is its attempt token. No finalize starts after the leases may have gone
 		// stale: a parent whose lease is stale can be rolled back, and its child must not become final
 		// after the sweep has checked it.
+		// finalizeUnknown[i]: chained transaction i's finalize failed after it may have been sent.
+		finalizeUnknown := make([]bool, len(txs))
+
 		runDetachedWave(context.WithoutCancel(ctx), bound, widths.Create, finalize, func(waveCtx context.Context, i int) {
 			callCtx, cancel := context.WithDeadline(waveCtx, spendDeadline)
 			defer cancel()
@@ -440,10 +443,25 @@ func writeNetted(ctx context.Context, s SpendAndCreateMultiStore, w NettedListWr
 				finished[i] = true
 				_ = w.ReleaseSpendLease(callCtx, &txids[i], attempt[i], attempt[i])
 			default:
+				finalizeUnknown[i] = true
 				results[i] = SpendAndCreateMultiResult{Status: MultiTxFailed, Meta: results[i].Meta, Spends: results[i].Spends,
 					Err: errors.NewProcessingError("SpendAndCreateMulti: finalizing %s failed, left creating for recovery", txids[i], finErr)}
 			}
 		})
+
+		// A failed finalize may still land. Its record and its parents in the list keep their leases
+		// until they go stale, so no rollback of a parent starts while the child may still become final.
+		for _, i := range finalize {
+			if !finalizeUnknown[i] {
+				continue
+			}
+
+			inDoubt[i] = true
+
+			for _, p := range parentsInList[i] {
+				inDoubt[p] = true
+			}
+		}
 	}
 
 	release()
