@@ -30,6 +30,9 @@ import (
 //     chain) is it stamped, with utxo.BackdatedUnminedSince: current height minus
 //     unminedTxRetention, floored at 1.
 //
+// At utxostore_laneMigration lanes neither direction writes unmined_since or the delete height.
+// The create-first settle below still runs on a mark on, and a mark off still removes markOwed.
+//
 // Both rules protect the same invariant: a parent must not be pruned while an unmined child
 // still references it. The pruner's parent-preservation scan keys off unmined_since, while
 // the parent's deleteAtHeight was stamped when this transaction spent it and keeps counting.
