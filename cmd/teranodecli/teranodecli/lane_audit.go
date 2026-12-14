@@ -218,13 +218,15 @@ func laneAuditExecute(logger ulogger.Logger, tSettings *settings.Settings, f *la
 }
 
 // laneAuditAerospikeOptions is how the command runs the Aerospike scan, less its progress lines.
-func laneAuditAerospikeOptions(tSettings *settings.Settings, f *laneAuditFlags, partitions []int, external aerospike.LaneAuditBlobs) aerospike.LaneAuditOptions {
+// A conversion passes its numbering index; the audit passes nil.
+func laneAuditAerospikeOptions(tSettings *settings.Settings, f *laneAuditFlags, partitions []int, external aerospike.LaneAuditBlobs, numbering *backfill.SourceIndex) aerospike.LaneAuditOptions {
 	return aerospike.LaneAuditOptions{
 		Partitions:    partitions,
 		Workers:       *f.workers,
 		External:      external,
 		ParentSamples: *f.parentSamples,
 		ReadPolicy:    util.GetAerospikeReadPolicy(tSettings),
+		Numbering:     numbering,
 	}
 }
 
@@ -284,8 +286,7 @@ func laneAuditScanFor(ctx context.Context, logger ulogger.Logger, tSettings *set
 
 			started := time.Now()
 
-			opts := laneAuditAerospikeOptions(tSettings, f, partitions, external)
-			opts.Numbering = numbering
+			opts := laneAuditAerospikeOptions(tSettings, f, partitions, external, numbering)
 			opts.Progress = func(_ int, scanned int64) {
 				if n := done.Add(1); n%256 == 0 || int(n) == len(partitions) {
 					say(fmt.Sprintf("scanned %d of %d partitions, %d records, %.0f records a second\n",
