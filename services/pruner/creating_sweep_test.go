@@ -2976,11 +2976,9 @@ func TestSweepCreatingTxsRetriesAChildOnceItsParentIsFoundFinal(t *testing.T) {
 	require.Equal(t, []chainhash.Hash{childHash}, store.finalized)
 }
 
-// A record refused by two parents is queued once under each, so trying a parent retries it once.
-func TestSweepCreatingTxsQueuesAChildOnceUnderEachParent(t *testing.T) {
-	ns, err := nullstore.NewNullStore()
-	require.NoError(t, err)
-
+// A record refused by two parents waits in the queue at most once, so each retry follows a try of a
+// parent that refused it.
+func TestSweepCreatingTxsQueuesAChildOnce(t *testing.T) {
 	grand := oneOutputTx(10)
 	grandHash := *grand.TxIDChainHash()
 	parentA := oneOutputTx(8)
@@ -2990,31 +2988,66 @@ func TestSweepCreatingTxsQueuesAChildOnceUnderEachParent(t *testing.T) {
 	child := txWithParents(1, hashA, hashB)
 	childHash := *child.TxIDChainHash()
 
-	// The child is refused by A and B, B by its own parent; A and B's parent are found final. The
-	// child is retried after A while B still refuses it, and once more after B.
-	store := &fakeSweepStore{
-		NullStore: ns,
-		stale:     []chainhash.Hash{childHash, hashB, hashA, grandHash},
-		getResp: map[chainhash.Hash]*meta.Data{
-			childHash: {Creating: true, Attempt: sweepToken, Tx: child},
-			hashB:     {Creating: true, Attempt: sweepToken, Tx: parentB},
-			hashA:     {Tx: parentA},
-			grandHash: {Tx: grand},
-		},
-		spendScript: []scriptedSpend{
-			{err: errors.ErrTxCreating, spends: []*utxo.Spend{{TxID: &hashA, Err: errors.ErrTxCreating}, {TxID: &hashB, Err: errors.ErrTxCreating}}},
-			{err: errors.ErrTxCreating, spends: []*utxo.Spend{{TxID: &grandHash, Err: errors.ErrTxCreating}}},
-			{err: errors.ErrTxCreating, spends: []*utxo.Spend{{TxID: &hashB, Err: errors.ErrTxCreating}}},
-		},
+	refused := func(by ...chainhash.Hash) scriptedSpend {
+		s := scriptedSpend{err: errors.ErrTxCreating}
+		for i := range by {
+			s.spends = append(s.spends, &utxo.Spend{TxID: &by[i], Err: errors.ErrTxCreating})
+		}
+
+		return s
 	}
 
-	ba := blockassembly.NewMock()
-	ba.On("Store", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(true, nil)
+	for _, tc := range []struct {
+		name          string
+		stale         []chainhash.Hash
+		parentA       *meta.Data
+		script        []scriptedSpend
+		wantSpends    []chainhash.Hash
+		wantFinalized []chainhash.Hash
+	}{
+		{
+			// A is found final; the child is retried while B still refuses it, and once more after B.
+			name:          "a parent tried again after the child's retry",
+			stale:         []chainhash.Hash{childHash, hashB, hashA, grandHash},
+			parentA:       &meta.Data{Tx: parentA},
+			script:        []scriptedSpend{refused(hashA, hashB), refused(grandHash), refused(hashB)},
+			wantSpends:    []chainhash.Hash{childHash, hashB, childHash, hashB, childHash},
+			wantFinalized: []chainhash.Hash{hashB, childHash},
+		},
+		{
+			// A and B each fail for a reason of their own before the queue is drained.
+			name:       "two parents tried before the child's retry",
+			stale:      []chainhash.Hash{childHash, hashA, hashB},
+			parentA:    &meta.Data{Creating: true, Attempt: sweepToken, Tx: parentA},
+			script:     []scriptedSpend{refused(hashA, hashB), {err: errors.NewStorageError("a fails")}, {err: errors.NewStorageError("b fails")}, refused(hashA, hashB)},
+			wantSpends: []chainhash.Hash{childHash, hashA, hashB, childHash},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ns, err := nullstore.NewNullStore()
+			require.NoError(t, err)
 
-	s := newSweepServer(t, store)
-	s.blockAssemblyClient = ba
-	s.sweepCreatingTxs(context.Background(), 100)
+			store := &fakeSweepStore{
+				NullStore: ns,
+				stale:     tc.stale,
+				getResp: map[chainhash.Hash]*meta.Data{
+					childHash: {Creating: true, Attempt: sweepToken, Tx: child},
+					hashB:     {Creating: true, Attempt: sweepToken, Tx: parentB},
+					hashA:     tc.parentA,
+					grandHash: {Tx: grand},
+				},
+				spendScript: tc.script,
+			}
 
-	require.Equal(t, []chainhash.Hash{childHash, hashB, childHash, hashB, childHash}, store.spends)
-	require.Equal(t, []chainhash.Hash{hashB, childHash}, store.finalized)
+			ba := blockassembly.NewMock()
+			ba.On("Store", mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything, mock.Anything).Return(true, nil).Maybe()
+
+			s := newSweepServer(t, store)
+			s.blockAssemblyClient = ba
+			s.sweepCreatingTxs(context.Background(), 100)
+
+			require.Equal(t, tc.wantSpends, store.spends)
+			require.Equal(t, tc.wantFinalized, store.finalized)
+		})
+	}
 }

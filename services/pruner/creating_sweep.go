@@ -383,9 +383,11 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 
 	// A record refused for a parent still creating is tried again in this pass once that parent has
 	// been tried again. A chain of tentative records in the page heals in one pass, parents before
-	// children, and a record is retried only after a parent that refused it.
+	// children. A record waits in the queue at most once, so each retry follows a try of a parent
+	// that refused it.
 	waitingOn := make(map[chainhash.Hash][]chainhash.Hash)
 	waits := make(map[chainhash.Hash]bool)
+	queued := make(map[chainhash.Hash]bool)
 
 	var ready []chainhash.Hash
 
@@ -403,7 +405,13 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 		// The record healed, was found healed by another actor, or failed for a reason of its own:
 		// either way the records it refused are tried again once.
 		if len(blockers) == 0 {
-			ready = append(ready, waitingOn[hash]...)
+			for _, child := range waitingOn[hash] {
+				if !queued[child] {
+					queued[child] = true
+					ready = append(ready, child)
+				}
+			}
+
 			delete(waitingOn, hash)
 		}
 	}
@@ -425,6 +433,7 @@ func (s *Server) sweepCreatingTxs(ctx context.Context, blockHeight uint32) {
 
 		hash := ready[0]
 		ready = ready[1:]
+		delete(queued, hash)
 
 		try(hash)
 	}
@@ -510,6 +519,9 @@ func (s *Server) outputSpent(ctx context.Context, blockHeight uint32, tx *bt.Tx)
 	for vout, out := range tx.Outputs {
 		hash, err := util.UTXOHashFromOutput(tx.TxIDChainHash(), out, uint32(vout)) //nolint:gosec // an output index fits uint32
 		if err != nil {
+			s.logger.Warnf("[pruner][creating-sweep][%d] hashing %s:%d failed, the record is not rolled back for its age: %v", blockHeight, tx.TxIDChainHash(), vout, err)
+			prunerCreatingSweepFailures.Inc()
+
 			return true
 		}
 
